@@ -11,8 +11,11 @@
 //   modavd.chain.target     comma-separated package names (default: none)
 //   modavd.chain.window_mb  size of the code-pool window in MiB, 32..2040 (default 1024)
 //   modavd.chain.verify     0 / 1   extra self-checks and rcx-poisoning pads (default 0)
-//   modavd.chain.stats_sec  N       one "modavd_chain" logcat line every N seconds (0: none)
+//   modavd.chain.stats_sec  N       one "modavd_chain" logcat line every N seconds (0: none);
+//                                   the first lines of a process come sooner
 //   modavd.chain.disable    1       running processes stop chaining; new ones do not start
+//   modavd.chain.fastinv    0       every invalidation takes the chain lock (default: only
+//                                   those that reach guest pages a target was ever recorded on)
 //
 // modavd.chain and modavd.chain.verify are read when zygote starts.
 #ifndef MODAVD_BRIDGE_CHAIN_CHAIN_API_H_
