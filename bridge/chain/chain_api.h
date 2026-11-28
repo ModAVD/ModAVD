@@ -16,6 +16,9 @@
 //   modavd.chain.disable    1       running processes stop chaining; new ones do not start
 //   modavd.chain.fastinv    0       every invalidation takes the chain lock (default: only
 //                                   those that reach guest pages a target was ever recorded on)
+//   modavd.chain.fastpub    0       every publication takes the chain lock and is scanned under
+//                                   it (default: a light region takes it only when its pc has
+//                                   heavy code recorded; a heavy one is scanned before the lock)
 //
 // modavd.chain and modavd.chain.verify are read when zygote starts.
 #ifndef MODAVD_BRIDGE_CHAIN_CHAIN_API_H_
