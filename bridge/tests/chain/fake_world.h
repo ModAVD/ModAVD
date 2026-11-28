@@ -1,0 +1,321 @@
+/* Copyright 2026 qiyinxi. SPDX-License-Identifier: AGPL-3.0-or-later. */
+// A model of what the chainer's hooks see, for the host tests: guest pcs with
+// dispatch slots, memory that plays the code pool, and the translator's side of
+// each hooked call split into the same steps the real one has, so a test can
+// interleave two "threads" by calling the steps in the order it wants.
+//
+// Nothing here is the real translator; the model follows design.md sections 1 and 2
+// (publication order, what an invalidation does to slots and entries).
+#ifndef MODAVD_BRIDGE_TESTS_CHAIN_FAKE_WORLD_H_
+#define MODAVD_BRIDGE_TESTS_CHAIN_FAKE_WORLD_H_
+
+#include <stdint.h>
+#include <string.h>
+
+#include <map>
+#include <set>
+#include <vector>
+
+#include "../../chain/chain_table.h"
+#include "chain_test.h"
+
+namespace chain_test {
+
+struct ExitSpec {
+  uint64_t pc;
+  bool signal_check = false;
+};
+
+struct Region {
+  uint64_t pc = 0;
+  uint64_t code = 0;
+  uint32_t size = 0;
+  uint32_t guest_size = 0;
+  bool in_window = true;
+  std::vector<uint64_t> sites;     // address of each direct exit (the 48 B9)
+  std::vector<uint64_t> site_pcs;  // its target
+  std::vector<uint8_t> emitted;    // bytes as the "translator" wrote them
+};
+
+class World {
+ public:
+  static constexpr uint64_t kGuestBase = 0x7000100000ull;
+  static constexpr size_t kNumPcs = 1u << 14;
+  static constexpr size_t kWindowBytes = 8u << 20;
+  static constexpr size_t kOutsideBytes = 1u << 20;
+  static constexpr uint64_t kPage = 4096;
+
+  modavd_chain::Chainer core;
+  std::vector<Region> regions;
+
+  // mode: a modavd_chain::Mode value.
+  bool Init(int mode, uint32_t max_targets = 1u << 12, uint32_t max_sites = 1u << 14,
+            bool self_check = true) {
+    slots_.assign(kNumPcs, NotTranslated());
+    max_targets_ = max_targets;
+    const size_t stub_bytes = ((static_cast<size_t>(max_targets) * 16) + kPage - 1) & ~(kPage - 1);
+    backing_.assign(kWindowBytes + stub_bytes + kOutsideBytes + 2 * kPage, 0xcc);
+    window_ = (reinterpret_cast<uint64_t>(backing_.data()) + kPage - 1) & ~(kPage - 1);
+    stubs_ = window_ + kWindowBytes;
+    outside_ = stubs_ + stub_bytes;
+    next_in_ = window_;
+    next_out_ = outside_;
+    arena_.assign(modavd_chain::Chainer::ArenaBytes(max_targets, max_sites) / 8 + 1, 0);
+    modavd_chain::CoreConfig cfg;
+    cfg.mode = mode;
+    cfg.arena = reinterpret_cast<uint8_t*>(arena_.data());
+    cfg.arena_size = arena_.size() * 8;
+    cfg.max_targets = max_targets;
+    cfg.max_sites = max_sites;
+    cfg.window_begin = window_;
+    cfg.window_end = stubs_;
+    (void)self_check;
+    cfg.scan.text_begin = reinterpret_cast<uint64_t>(text_);
+    cfg.scan.text_end = cfg.scan.text_begin + sizeof(text_);
+    cfg.scan.expected_slot = &World::Oracle;
+    cfg.scan.ctx = this;
+    regions.clear();
+    regions.reserve(1u << 16);
+    entries_.clear();
+    translating_.clear();
+    max_guest_size_ = 0;
+    return core.Init(cfg);
+  }
+
+  // --- the guest side -----------------------------------------------------
+  static uint64_t Pc(size_t index) { return kGuestBase + 4 * index; }
+  uint64_t* Slot(uint64_t pc) { return &slots_[(pc - kGuestBase) / 4]; }
+  uint64_t SlotAddr(uint64_t pc) { return reinterpret_cast<uint64_t>(Slot(pc)); }
+  uint64_t SlotValue(uint64_t pc) { return *Slot(pc); }
+  uint64_t NotTranslated() const { return reinterpret_cast<uint64_t>(text_) + 16; }
+  uint64_t Translating() const { return reinterpret_cast<uint64_t>(text_) + 32; }
+  uint64_t Invalidating() const { return reinterpret_cast<uint64_t>(text_) + 48; }
+  uint64_t max_guest_size() const { return max_guest_size_; }
+  uint64_t window_begin() const { return window_; }
+  uint64_t window_end() const { return stubs_; }
+  uint64_t stubs_begin() const { return stubs_; }
+  uint64_t stubs_end() const { return outside_; }
+  bool IsHeavy(uint64_t value) const { return value >= window_ && value < outside_ + kOutsideBytes &&
+                                              !(value >= stubs_ && value < outside_); }
+
+  static uint64_t Oracle(void* ctx, uint64_t pc) {
+    World* w = static_cast<World*>(ctx);
+    if (pc < kGuestBase || pc >= kGuestBase + 4 * kNumPcs || (pc & 3) != 0) return 0;
+    return w->SlotAddr(pc);
+  }
+
+  // --- the translator's side, step by step --------------------------------
+  // LockForTranslation: the slot says "translating" until the region is published.
+  void BeginTranslation(uint64_t pc) {
+    *Slot(pc) = Translating();
+    translating_.insert(pc);
+  }
+
+  // CodePool::Add: the bytes of a heavy region with the given direct exits, in the
+  // window or (as after the window ran out) outside it. `lead` filler bytes shift
+  // the exits so that all four alignments come up.
+  Region& Emit(uint64_t pc, const std::vector<ExitSpec>& exits, bool in_window = true,
+               uint32_t guest_size = 16, unsigned lead = 0) {
+    Region r;
+    r.pc = pc;
+    r.guest_size = guest_size;
+    r.in_window = in_window;
+    std::vector<uint8_t> b(lead + 7, 0x90);
+    std::vector<size_t> offsets;
+    for (const ExitSpec& e : exits) {
+      b.push_back(0x48);
+      b.push_back(0xb8);
+      Append64(&b, e.pc);
+      if (e.signal_check) {
+        static const uint8_t check[15] = {0x80, 0xbd, 0x40, 0x03, 0x00, 0x00, 0x02, 0x75,
+                                          0x0e, 0xff, 0x25, 0x00, 0x00, 0x00, 0x00};
+        b.insert(b.end(), check, check + 15);
+        Append64(&b, reinterpret_cast<uint64_t>(text_) + 64);
+      }
+      offsets.push_back(b.size());
+      b.push_back(0x48);
+      b.push_back(0xb9);
+      Append64(&b, SlotAddr(e.pc));
+      b.push_back(0xff);
+      b.push_back(0x21);
+      b.push_back(0xc3);  // something that is not part of the exit
+      r.site_pcs.push_back(e.pc);
+    }
+    b.push_back(0xc3);
+    uint64_t& next = in_window ? next_in_ : next_out_;
+    next = (next + 15) & ~uint64_t{15};  // the pool aligns to 16
+    r.code = next;
+    r.size = static_cast<uint32_t>(b.size());
+    memcpy(reinterpret_cast<void*>(r.code), b.data(), b.size());
+    next += b.size();
+    for (size_t off : offsets) r.sites.push_back(r.code + off);
+    r.emitted = b;
+    regions.push_back(r);
+    return regions.back();
+  }
+
+  void HookBefore(const Region& r) {
+    last_accepted_ = core.BeforePublish(r.pc, SlotAddr(r.pc), r.code, r.size, true);
+  }
+  uint32_t last_accepted() const { return last_accepted_; }
+
+  // SetTranslatedAndUnlock: publish, unless the translation was invalidated while
+  // it was being made; then the slot goes back to "not translated" and the code is
+  // simply never used.
+  void OrigSetTranslated(const Region& r) {
+    translating_.erase(r.pc);
+    if (*Slot(r.pc) == Invalidating()) {
+      *Slot(r.pc) = NotTranslated();
+      return;
+    }
+    CHECK_EQ(*Slot(r.pc), Translating());
+    *Slot(r.pc) = r.code;
+    entries_[r.pc] = r.guest_size;
+    if (r.guest_size > max_guest_size_) max_guest_size_ = r.guest_size;
+  }
+
+  void HookAfter(const Region& r) { core.AfterPublish(r.pc, SlotAddr(r.pc), r.code, true); }
+
+  // The whole sequence on one "thread".
+  Region& Publish(uint64_t pc, const std::vector<ExitSpec>& exits, bool in_window = true,
+                  uint32_t guest_size = 16, unsigned lead = 0) {
+    BeginTranslation(pc);
+    Region& r = Emit(pc, exits, in_window, guest_size, lead);
+    HookBefore(r);
+    OrigSetTranslated(r);
+    HookAfter(r);
+    return r;
+  }
+
+  void InvBefore(uint64_t start, uint64_t end) { core.BeforeInvalidate(start, end, max_guest_size_); }
+
+  // TranslationCache::InvalidateGuestRange: every translation in progress is marked,
+  // every entry overlapping [start, end) loses its slot and its entry.
+  void OrigInvalidate(uint64_t start, uint64_t end) {
+    for (uint64_t pc : translating_) {
+      if (*Slot(pc) == Translating()) *Slot(pc) = Invalidating();
+    }
+    for (auto it = entries_.begin(); it != entries_.end();) {
+      const uint64_t pc = it->first;
+      if (pc < end && pc + it->second > start) {
+        *Slot(pc) = NotTranslated();
+        it = entries_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  void InvAfter(uint64_t start, uint64_t end) { core.AfterInvalidate(start, end, max_guest_size_); }
+
+  void Invalidate(uint64_t start, uint64_t end) {
+    InvBefore(start, end);
+    OrigInvalidate(start, end);
+    InvAfter(start, end);
+  }
+
+  // --- what a thread taking an exit would do --------------------------------
+  enum class Via { kSlot, kStub, kDirect, kBroken };
+  struct Landing {
+    Via via = Via::kBroken;
+    uint64_t host = 0;  // where execution continues
+  };
+
+  Landing Follow(uint64_t site) const {
+    Landing l;
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(site);
+    if (b[0] == 0x48 && b[1] == 0xb9 && b[10] == 0xff && b[11] == 0x21) {
+      uint64_t slot;
+      memcpy(&slot, b + 2, 8);
+      l.via = Via::kSlot;
+      l.host = *reinterpret_cast<const uint64_t*>(slot);
+    }
+    return l;
+  }
+
+  // The property the whole design is about: wherever an exit lands, it is where
+  // the target's dispatch slot says the target is right now. (While an
+  // invalidation is between its halves on another "thread" this may not hold for
+  // the targets it covers; tests call this at points where none is.)
+  void CheckExitsAgreeWithSlots() {
+    for (const Region& r : regions) {
+      for (size_t i = 0; i < r.sites.size(); ++i) {
+        const Landing l = Follow(r.sites[i]);
+        CHECK(l.via != Via::kBroken);
+        CHECK_EQ(l.host, SlotValue(r.site_pcs[i]));
+      }
+    }
+  }
+
+  size_t CountVia(Via via) const {
+    size_t n = 0;
+    for (const Region& r : regions) {
+      for (uint64_t site : r.sites) n += Follow(site).via == via ? 1 : 0;
+    }
+    return n;
+  }
+
+  // Bytes of everything that plays generated code (window and the part outside).
+  std::vector<uint8_t> SnapshotCode() const {
+    const uint8_t* w = reinterpret_cast<const uint8_t*>(window_);
+    std::vector<uint8_t> s(w, w + kWindowBytes);
+    const uint8_t* o = reinterpret_cast<const uint8_t*>(outside_);
+    s.insert(s.end(), o, o + kOutsideBytes);
+    return s;
+  }
+  // Extents of what has been emitted so far.
+  uint64_t in_used_end() const { return next_in_; }
+  uint64_t out_begin() const { return outside_; }
+  uint64_t out_used_end() const { return next_out_; }
+
+  // Outside its direct exits a region is, and stays, what the translator wrote.
+  void CheckBytesOutsideExits(const Region& r) const {
+    const uint8_t* now = reinterpret_cast<const uint8_t*>(r.code);
+    size_t at = 0;
+    for (uint64_t site : r.sites) {
+      const size_t off = static_cast<size_t>(site - r.code);
+      CHECK(memcmp(now + at, r.emitted.data() + at, off - at) == 0);
+      at = off + 12;
+    }
+    CHECK(memcmp(now + at, r.emitted.data() + at, r.size - at) == 0);
+    if (!r.in_window) CHECK(memcmp(now, r.emitted.data(), r.size) == 0);
+  }
+
+  std::vector<uint8_t> SnapshotStubs() const {
+    const uint8_t* s = reinterpret_cast<const uint8_t*>(stubs_);
+    return std::vector<uint8_t>(s, s + (outside_ - stubs_));
+  }
+
+ private:
+  static void Append64(std::vector<uint8_t>* b, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b->push_back(static_cast<uint8_t>(v >> (8 * i)));
+  }
+
+  uint8_t text_[4096] = {};
+  std::vector<uint64_t> slots_;
+  std::vector<uint8_t> backing_;
+  std::vector<uint64_t> arena_;
+  uint64_t window_ = 0, stubs_ = 0, outside_ = 0, next_in_ = 0, next_out_ = 0;
+  uint32_t max_targets_ = 0;
+  std::map<uint64_t, uint32_t> entries_;  // the translator's map: pc -> guest size
+  std::set<uint64_t> translating_;
+  uint64_t max_guest_size_ = 0;
+  uint32_t last_accepted_ = 0;
+};
+
+// Deterministic pseudo-random numbers for the stress cases.
+struct Rng {
+  uint64_t s;
+  explicit Rng(uint64_t seed) : s(seed) {}
+  uint64_t Next() {
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    return s;
+  }
+  uint64_t Below(uint64_t n) { return Next() % n; }
+};
+
+}  // namespace chain_test
+
+#endif  // MODAVD_BRIDGE_TESTS_CHAIN_FAKE_WORLD_H_

@@ -1,0 +1,278 @@
+/* Copyright 2026 qiyinxi. SPDX-License-Identifier: AGPL-3.0-or-later. */
+#include "chain_table.h"
+
+#include <string.h>
+
+namespace modavd_chain {
+
+// One record per guest pc that either has heavy code or is the target of a
+// rewritten exit. Records are never moved or freed.
+struct Chainer::Target {
+  uint64_t pc;
+  uint64_t slot;          // address of pc's dispatch slot
+  uint64_t host;          // heavy host entry the slot held when last checked; 0 = none
+  uint32_t first_site;    // index + 1 into sites_; 0 = none
+  uint32_t n_sites;
+  uint32_t next_in_page;  // index + 1 of the next target on the same guest 4 KiB page
+  uint8_t state;          // kUnlinked / kLinked / kSuspended
+  uint8_t pad[3];
+};
+
+namespace {
+
+constexpr size_t kScanBatch = 32;  // exits handled per pass; keeps the stack frame small
+constexpr uint64_t kPageShift = 12;
+
+inline uint32_t HashOf(uint64_t key) {
+  return static_cast<uint32_t>((key * 0x9e3779b97f4a7c15ull) >> 32);
+}
+
+// --- the three assumptions the links rest on, in one place ---------------------
+// (design.md section 5 and 11; verify.md section 3). Each has exactly one home so
+// that a different answer changes one function.
+
+// (1) "Slot writers are a closed set": a slot that held heavy code can only leave
+// that state through TranslationCache::InvalidateGuestRange, which the hooks
+// bracket. Every decision to link, relink or keep a link is this comparison.
+inline uint64_t LoadSlot(uint64_t slot) {
+  return __atomic_load_n(reinterpret_cast<const uint64_t*>(slot), __ATOMIC_ACQUIRE);
+}
+inline bool SlotHolds(uint64_t slot, uint64_t host) { return host != 0 && LoadSlot(slot) == host; }
+
+}  // namespace
+
+size_t Chainer::ArenaBytes(uint32_t max_targets, uint32_t max_sites) {
+  size_t n = static_cast<size_t>(max_targets) * 2 * sizeof(uint32_t) * 2;  // two hash tables
+  n += static_cast<size_t>(max_targets) * sizeof(Target);
+  (void)max_sites;
+  return n;
+}
+
+bool Chainer::Init(const CoreConfig& config) {
+  ready_ = false;
+  if (config.arena == nullptr || config.max_targets == 0 ||
+      (config.max_targets & (config.max_targets - 1)) != 0 ||
+      config.arena_size < ArenaBytes(config.max_targets, config.max_sites) ||
+      (reinterpret_cast<uintptr_t>(config.arena) & 7) != 0 ||
+      config.scan.expected_slot == nullptr) {
+    return false;
+  }
+  cfg_ = config;
+  const size_t nb = static_cast<size_t>(config.max_targets) * 2;
+  uint8_t* p = config.arena;
+  buckets_ = reinterpret_cast<uint32_t*>(p);
+  p += nb * sizeof(uint32_t);
+  page_buckets_ = reinterpret_cast<uint32_t*>(p);
+  p += nb * sizeof(uint32_t);
+  targets_ = reinterpret_cast<Target*>(p);
+  p += static_cast<size_t>(config.max_targets) * sizeof(Target);
+  bucket_mask_ = static_cast<uint32_t>(nb - 1);
+  n_targets_ = 0;
+  inflight_ = 0;
+  disable_reason_ = kNotDisabled;
+  c_ = Counters();
+  ready_ = true;
+  return true;
+}
+
+Chainer::Target* Chainer::Find(uint64_t pc) const {
+  for (uint32_t h = HashOf(pc) & bucket_mask_;; h = (h + 1) & bucket_mask_) {
+    const uint32_t v = buckets_[h];
+    if (v == 0) return nullptr;
+    if (targets_[v - 1].pc == pc) return &targets_[v - 1];
+  }
+}
+
+Chainer::Target* Chainer::FindOrCreate(uint64_t pc, uint64_t slot) {
+  uint32_t h = HashOf(pc) & bucket_mask_;
+  for (;; h = (h + 1) & bucket_mask_) {
+    const uint32_t v = buckets_[h];
+    if (v == 0) break;
+    if (targets_[v - 1].pc == pc) return &targets_[v - 1];
+  }
+  if (n_targets_ >= cfg_.max_targets) {
+    ++c_.table_full;
+    return nullptr;
+  }
+  const uint32_t index = n_targets_;
+  Target* t = &targets_[index];
+  t->pc = pc;
+  t->slot = slot;
+  t->host = 0;
+  t->first_site = 0;
+  t->n_sites = 0;
+  t->state = kUnlinked;
+  // Chain it into its guest page. The bucket holds the newest target of the page.
+  const uint64_t page = pc >> kPageShift;
+  uint32_t ph = HashOf(page ^ 0x5bd1e995u) & bucket_mask_;
+  for (;; ph = (ph + 1) & bucket_mask_) {
+    const uint32_t v = page_buckets_[ph];
+    if (v == 0 || (targets_[v - 1].pc >> kPageShift) == page) break;
+  }
+  t->next_in_page = page_buckets_[ph];
+  // The record is complete before anything points at it: a fork child that
+  // inherits a half-done insert sees either none of it or all of it.
+  page_buckets_[ph] = index + 1;
+  n_targets_ = index + 1;
+  buckets_[h] = index + 1;
+  c_.targets = n_targets_;
+  return t;
+}
+
+template <typename Fn>
+void Chainer::ForEachTargetInRange(uint64_t lo, uint64_t hi, Fn fn) {
+  if (hi <= lo || n_targets_ == 0) return;
+  const uint64_t first = lo >> kPageShift;
+  const uint64_t last = (hi - 1) >> kPageShift;
+  if (last - first >= n_targets_) {
+    // Wider than the table is long: walking every target is cheaper.
+    ++c_.inv_full_scans;
+    for (uint32_t i = 0; i < n_targets_; ++i) {
+      Target* t = &targets_[i];
+      if (t->pc >= lo && t->pc < hi) fn(t);
+    }
+    return;
+  }
+  for (uint64_t page = first;; ++page) {
+    uint32_t ph = HashOf(page ^ 0x5bd1e995u) & bucket_mask_;
+    uint32_t v;
+    for (;; ph = (ph + 1) & bucket_mask_) {
+      v = page_buckets_[ph];
+      if (v == 0 || (targets_[v - 1].pc >> kPageShift) == page) break;
+    }
+    while (v != 0) {
+      Target* t = &targets_[v - 1];
+      v = t->next_in_page;
+      if (t->pc >= lo && t->pc < hi) fn(t);
+    }
+    if (page == last) break;
+  }
+}
+
+uint32_t Chainer::BeforePublish(uint64_t pc, uint64_t slot, uint64_t code, uint32_t size,
+                                bool heavy) {
+  if (!ready_ || disabled()) return 0;
+
+  // Tripwire. A pc whose heavy code we know about is being published again. That
+  // is fine right after an invalidation that is still between its two halves on
+  // another thread; otherwise a slot left the heavy state behind our back.
+  Target* self = Find(pc);
+  if (self != nullptr && self->host != 0) {
+    if (inflight_ == 0) {
+      ++c_.tripwire;
+    } else {
+      ++c_.tripwire_benign;
+    }
+    self->host = 0;
+    self->state = kUnlinked;
+  }
+  if (!heavy) return 0;
+
+  ++c_.heavy_regions;
+  c_.heavy_bytes += size;
+  const bool in_window = InWindow(code, size);
+  if (!in_window) ++c_.heavy_outside;
+
+  if (self == nullptr) {
+    if (cfg_.scan.expected_slot(cfg_.scan.ctx, pc) != slot) {
+      ++c_.self_slot_mismatch;  // never becomes a link target
+    } else {
+      self = FindOrCreate(pc, slot);
+    }
+  }
+
+  const uint8_t* bytes = reinterpret_cast<const uint8_t*>(code);
+  ExitSite batch[kScanBatch];
+  ScanStats st;
+  size_t cursor = 0;
+  for (;;) {
+    const size_t n = ScanExits(bytes, size, cfg_.scan, batch, kScanBatch, &st, &cursor);
+    if (n < kScanBatch || disabled()) break;
+  }
+  c_.exits += st.accepted;
+  c_.exits_adjacent += st.adjacent;
+  c_.exits_signal += st.signal_check;
+  if (st.accepted > c_.exits_max_region) c_.exits_max_region = st.accepted;
+  c_.shape_unknown += st.no_anchor + st.bad_pc + st.bad_slot;
+  c_.slot_mismatch += st.slot_mismatch;
+  c_.scan_overflow += st.overflow;
+  return st.accepted;
+}
+
+void Chainer::AfterPublish(uint64_t pc, uint64_t slot, uint64_t code, bool heavy) {
+  if (!ready_ || disabled() || !heavy) return;
+  // "Published" means the slot holds exactly this code now. If the translation
+  // was invalidated while it was being made, the translator dropped it and the
+  // slot says something else; so does a slot that was invalidated again already.
+  if (!SlotHolds(slot, code)) {
+    ++c_.heavy_lost;
+    return;
+  }
+  ++c_.heavy_published;
+  Target* t = Find(pc);
+  if (t == nullptr || t->slot != slot) return;
+  t->host = code;
+}
+
+void Chainer::BeforeInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_size) {
+  if (!ready_ || disabled()) return;
+  ++inflight_;
+  ++c_.inv_calls;
+  const uint64_t bytes = end > start ? end - start : 0;
+  c_.inv_bytes += bytes;
+  if (bytes > c_.inv_max_bytes) c_.inv_max_bytes = bytes;
+  (void)max_guest_size;
+}
+
+void Chainer::AfterInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_size) {
+  if (!ready_ || disabled()) return;
+  // The translator has rewritten the slots. Whatever still has its heavy code was
+  // only swept in by the widened range. A target that is linked here was linked by
+  // another thread between our two halves (its region was published in that gap):
+  // if the invalidation took its slot, the link goes now, before the caller is
+  // told the range is invalid.
+  ForEachTargetInRange(Widen(start, max_guest_size), end, [this](Target* t) {
+    if (t->host == 0) return;
+    if (SlotHolds(t->slot, t->host)) {
+      return;
+    }
+    ++c_.inv_heavy_hit;
+    t->host = 0;
+    t->state = kUnlinked;
+  });
+  if (inflight_ != 0) --inflight_;
+}
+
+void Chainer::DisableAll(int reason) {
+  if (!ready_ || disabled()) return;
+  disable_reason_ = reason != kNotDisabled ? reason : kDisabledExternal;
+}
+
+void Chainer::ReconcileAfterFork() {
+  if (!ready_ || disabled()) return;
+  for (uint32_t i = 0; i < n_targets_; ++i) {
+    Target* t = &targets_[i];
+    if (t->host == 0) continue;
+    if (SlotHolds(t->slot, t->host)) {
+      continue;
+    }
+    t->host = 0;
+    t->state = kUnlinked;
+  }
+  inflight_ = 0;
+}
+
+Chainer::TargetView Chainer::Lookup(uint64_t pc) const {
+  TargetView v;
+  if (!ready_) return v;
+  const Target* t = Find(pc);
+  if (t == nullptr) return v;
+  v.found = true;
+  v.slot = t->slot;
+  v.host = t->host;
+  v.state = t->state;
+  v.sites = t->n_sites;
+  return v;
+}
+
+}  // namespace modavd_chain

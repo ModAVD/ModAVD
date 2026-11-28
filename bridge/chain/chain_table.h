@@ -1,0 +1,160 @@
+/* Copyright 2026 qiyinxi. SPDX-License-Identifier: AGPL-3.0-or-later. */
+// The chainer's bookkeeping: which guest pcs have heavy code, which rewritten exits
+// jump to which target, and the four operations the hooks drive it with.
+//
+// No OS calls, no allocation (the caller hands in zero-filled memory), no locking:
+// the caller serialises every call (chain_runtime.cc holds its chain lock; the
+// host tests are single-threaded and replay interleavings step by step).
+//
+// Memory it touches besides its own arena:
+//   - dispatch slots: read only, one atomic load at a time;
+#ifndef MODAVD_BRIDGE_CHAIN_CHAIN_TABLE_H_
+#define MODAVD_BRIDGE_CHAIN_CHAIN_TABLE_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "chain_scan.h"
+
+namespace modavd_chain {
+
+// What the hooks are allowed to do; follows modavd.chain.stage.
+enum Mode : int {
+  kModeObserve = 0,  // stages 0 and 1: scan and count, write nothing outside the arena
+};
+
+enum DisableReason : int {
+  kNotDisabled = 0,
+  kDisabledTripwire = 1,     // a linked target was being re-translated without an invalidation
+  kDisabledAudit = 2,        // verify mode found a link that does not match its slot
+  kDisabledSelfCheck = 3,    // verify mode: bytes just written do not decode
+  kDisabledExternal = 4,     // modavd.chain.disable
+  kDisabledPreZygoteFork = 5,
+  kDisabledUnknownFork = 6,  // a fork child that did not go through the fork guard
+  kDisabledSlotConflict = 7, // one guest pc with two slot addresses
+};
+
+struct Counters {
+  // translation
+  uint64_t heavy_regions = 0;    // heavy regions seen before publication
+  uint64_t heavy_bytes = 0;
+  uint64_t heavy_outside = 0;    // ... whose code is not inside the window
+  uint64_t heavy_published = 0;  // ... that really reached their slot
+  uint64_t heavy_lost = 0;       // ... dropped by the translator (invalidated meanwhile)
+  uint64_t exits = 0;            // direct exits accepted by the scanner
+  uint64_t exits_adjacent = 0;
+  uint64_t exits_signal = 0;
+  uint64_t exits_max_region = 0;
+  uint64_t shape_unknown = 0;    // 48 B9..FF 21 shapes rejected by R2/R3
+  uint64_t slot_mismatch = 0;    // rejected by R4
+  uint64_t scan_overflow = 0;    // accepted but beyond the per-region buffer
+  // tables
+  uint64_t targets = 0;
+  uint64_t table_full = 0;       // exits or regions not recorded: tables full
+  uint64_t slot_conflict = 0;
+  // invalidation
+  uint64_t inv_calls = 0;
+  uint64_t inv_bytes = 0;        // sum of (end - start)
+  uint64_t inv_max_bytes = 0;
+  uint64_t inv_heavy_hit = 0;    // heavy targets that lost their slot to an invalidation
+  uint64_t inv_full_scans = 0;   // ranges wide enough to walk every target
+  // anomalies
+  uint64_t tripwire = 0;         // heavy pc re-translated without an invalidation in flight
+  uint64_t tripwire_benign = 0;  // same, but an invalidation was in flight
+  uint64_t self_slot_mismatch = 0;
+};
+
+struct CoreConfig {
+  int mode = kModeObserve;
+  // Zero-filled, writable, at least Chainer::ArenaBytes(max_targets, max_sites).
+  uint8_t* arena = nullptr;
+  size_t arena_size = 0;
+  uint32_t max_targets = 0;  // power of two
+  uint32_t max_sites = 0;
+  // Only regions that lie completely inside [window_begin, window_end) are
+  // rewritten, and only targets inside it are linked to.
+  uint64_t window_begin = 0;
+  uint64_t window_end = 0;
+  ScanParams scan;
+};
+
+class Chainer {
+ public:
+  static size_t ArenaBytes(uint32_t max_targets, uint32_t max_sites);
+
+  // False (and the object stays unusable) when the configuration is inconsistent.
+  bool Init(const CoreConfig& config);
+  bool ready() const { return ready_; }
+
+  // The translator is about to publish host code [code, code+size) for guest pc.
+  // `slot` is the address of pc's dispatch slot, taken from the translator's own
+  // entry. heavy == false covers every other kind of entry (light code, no-exec):
+  // those are only looked at for the tripwire. Returns the number of direct exits the
+  // scanner accepted in the region.
+  uint32_t BeforePublish(uint64_t pc, uint64_t slot, uint64_t code, uint32_t size, bool heavy);
+  // The translator's SetTranslatedAndUnlock has returned.
+  void AfterPublish(uint64_t pc, uint64_t slot, uint64_t code, bool heavy);
+
+  // Around the translator's TranslationCache::InvalidateGuestRange(start, end).
+  // max_guest_size is the translator's own widening of the range, read by the
+  // caller just before each call.
+  void BeforeInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_size);
+  void AfterInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_size);
+
+  // Stops everything for good: every exit goes back to its stub, nothing is
+  // rewritten or linked afterwards. Idempotent.
+  void DisableAll(int reason);
+  bool disabled() const { return disable_reason_ != kNotDisabled; }
+  int disable_reason() const { return disable_reason_; }
+
+  // In a fork child: an invalidation that was between its two halves in the parent
+  // has nobody left to finish it. Re-derives every target's state from its slot.
+  void ReconcileAfterFork();
+
+  const Counters& counters() const { return c_; }
+  int mode() const { return cfg_.mode; }
+  unsigned invalidations_in_flight() const { return inflight_; }
+
+  // --- introspection for tests ---------------------------------------------
+  struct TargetView {
+    bool found = false;
+    uint64_t slot = 0;
+    uint64_t host = 0;
+    uint64_t stub = 0;
+    int state = 0;  // 0 unlinked, 1 linked, 2 suspended
+    uint32_t sites = 0;
+  };
+  TargetView Lookup(uint64_t pc) const;
+
+ private:
+  struct Target;
+  struct Site;
+  enum : uint8_t { kUnlinked = 0, kLinked = 1, kSuspended = 2 };
+
+  Target* Find(uint64_t pc) const;
+  Target* FindOrCreate(uint64_t pc, uint64_t slot);
+  template <typename Fn>
+  void ForEachTargetInRange(uint64_t lo, uint64_t hi, Fn fn);
+  bool InWindow(uint64_t begin, uint64_t size) const {
+    return begin >= cfg_.window_begin && begin + size <= cfg_.window_end && begin + size >= begin;
+  }
+  uint64_t Widen(uint64_t start, uint64_t max_guest_size) const {
+    return start > max_guest_size ? start - max_guest_size : 0;
+  }
+
+  CoreConfig cfg_;
+  bool ready_ = false;
+  int disable_reason_ = kNotDisabled;
+  unsigned inflight_ = 0;  // invalidations between BeforeInvalidate and AfterInvalidate
+
+  uint32_t* buckets_ = nullptr;       // pc hash -> target index + 1
+  uint32_t* page_buckets_ = nullptr;  // guest page hash -> first target index + 1
+  Target* targets_ = nullptr;
+  uint32_t n_targets_ = 0;
+  uint32_t bucket_mask_ = 0;
+  Counters c_;
+};
+
+}  // namespace modavd_chain
+
+#endif  // MODAVD_BRIDGE_CHAIN_CHAIN_TABLE_H_
