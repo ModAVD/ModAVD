@@ -441,7 +441,7 @@ void LogStats(int64_t now, int at_exit) {
       " chk=%llu"
       " aud=%llu/%llu emit=%llu/%llu/%llu lockheavy=%llu unl=%llu"
       " ftc=%llu ufork=%llu fgu=%llu live=%llu sync=%llu/%llu padw=%llu untr=%llu"
-      " invf=%llu/%llu mgs=%llu%s",
+      " invf=%llu/%llu invr=%llu/%llu/%llu/%llu/%llu mgs=%llu%s",
       KernelPid(), static_cast<long long>((now - g_enabled_ms) / 1000), g_stage,
       disabled ? reason : 0,
       (unsigned long long)Peek(&g_n.set_heavy), (unsigned long long)Peek(&g_n.set_light),
@@ -482,6 +482,9 @@ void LogStats(int64_t now, int at_exit) {
       (unsigned long long)Peek(&g_n.sync_calls), (unsigned long long)Peek(&g_n.sync_fail),
       (unsigned long long)c.pad_writes, (unsigned long long)c.inv_untracked,
       (unsigned long long)c.inv_fast, (unsigned long long)c.inv_fast_escalated,
+      (unsigned long long)c.inv_refused_range, (unsigned long long)c.inv_refused_pages,
+      (unsigned long long)c.inv_refused_bit, (unsigned long long)c.inv_refused_tickets,
+      (unsigned long long)c.inv_refused_unadopted,
       (unsigned long long)c.max_guest_seen,
       at_exit == 0 ? "" : (at_exit == 1 ? " exit=1" : " exit=2"));
 }

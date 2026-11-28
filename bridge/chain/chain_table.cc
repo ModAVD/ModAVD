@@ -625,19 +625,35 @@ void Chainer::AfterInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_s
 // half. A target recorded after that second read can only be linked by a check of
 // its slot that runs after the translator finished, so it is linked to code this
 // invalidation did not take.
-int Chainer::FastInvalidateBegin(uint64_t start, uint64_t end, uint64_t max_guest_size) {
-  if (!ready_ || !cfg_.fast_invalidate) return kFastRefused;
+int Chainer::FastInvalidateBegin(uint64_t start, uint64_t end, uint64_t max_guest_size,
+                                 int* why) {
+  int unused_why;
+  if (why == nullptr) why = &unused_why;
+  *why = kWhyNone;
+  if (!ready_ || !cfg_.fast_invalidate) {
+    *why = kWhyOff;
+    return kFastRefused;
+  }
   if (__atomic_load_n(&fast_off_, __ATOMIC_SEQ_CST) != 0) return kFastOff;
   // A ticket describes [start, start + len) with a 48-bit start and a 16-bit len.
-  if (end <= start || end - start > kFastMaxBytes || (start >> 48) != 0) return kFastRefused;
+  if (end <= start || end - start > kFastMaxBytes || (start >> 48) != 0) {
+    *why = kWhyRange;
+    return kFastRefused;
+  }
   NoteMaxGuestSize(max_guest_size);
   // At least the size of every heavy region that is linked right now: AfterPublish
   // links only after the caller noted the region's size (see NoteMaxGuestSize()).
   const uint64_t widening = __atomic_load_n(&max_guest_seen_, __ATOMIC_SEQ_CST);
   const uint64_t first = Widen(start, widening) >> kPageShift;
   const uint64_t last = (end - 1) >> kPageShift;
-  if (last - first >= kFastMaxPages) return kFastRefused;
-  if (AnyTargetPage(first, last)) return kFastRefused;
+  if (last - first >= kFastMaxPages) {
+    *why = kWhyPages;
+    return kFastRefused;
+  }
+  if (AnyTargetPage(first, last)) {
+    *why = kWhyBit;
+    return kFastRefused;
+  }
   const uint64_t word = (start << 16) | (end - start);
   for (unsigned n = 0, i = TicketHint() % kFastSlots; n < kFastSlots; ++n, i = (i + 1) % kFastSlots) {
     FastSlot* s = &fast_[i];
@@ -656,7 +672,20 @@ int Chainer::FastInvalidateBegin(uint64_t start, uint64_t end, uint64_t max_gues
     }
     return static_cast<int>(i);
   }
+  *why = kWhyTickets;
   return kFastRefused;  // more invalidations at once than there are tickets
+}
+
+void Chainer::CountFastRefusal(int why) {
+  if (!ready_ || disabled()) return;
+  switch (why) {
+    case kWhyRange: ++c_.inv_refused_range; break;
+    case kWhyPages: ++c_.inv_refused_pages; break;
+    case kWhyBit: ++c_.inv_refused_bit; break;
+    case kWhyTickets: ++c_.inv_refused_tickets; break;
+    case kWhyUnadopted: ++c_.inv_refused_unadopted; break;
+    default: break;  // kWhyOff: the switch is off, every call is refused
+  }
 }
 
 bool Chainer::FastInvalidateEnd(int ticket, uint64_t start, uint64_t end, uint64_t max_guest_size) {

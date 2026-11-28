@@ -100,6 +100,14 @@ struct Counters {
   uint64_t inv_fast = 0;           // invalidations that skipped the locked first half
   uint64_t inv_fast_escalated = 0; // ... whose second half had to take the lock after all
   uint64_t max_guest_seen = 0;     // widest widening seen so far (Snapshot() only)
+  // Invalidations the front sent down the locked path, by the reason it gave
+  // (Chainer::kWhy*; counted under the caller's lock by CountFastRefusal). The
+  // switch being off is not counted: then every call is refused.
+  uint64_t inv_refused_range = 0;     // a range one ticket cannot describe
+  uint64_t inv_refused_pages = 0;     // more than kFastMaxPages pages once widened
+  uint64_t inv_refused_bit = 0;       // a page whose filter bit is set (a target, or a hash collision)
+  uint64_t inv_refused_tickets = 0;   // all tickets out
+  uint64_t inv_refused_unadopted = 0; // a fork child that has not taken the state over yet
 };
 
 struct CoreConfig {
@@ -185,7 +193,16 @@ class Chainer {
   static constexpr uint64_t kFastMaxBytes = 0xffff; // longest range a ticket describes
   static constexpr uint64_t kFastMaxPages = 32;     // most pages a ticket is checked for
   enum : int { kFastRefused = -1, kFastOff = -2 };
-  int FastInvalidateBegin(uint64_t start, uint64_t end, uint64_t max_guest_size);
+  // Why FastInvalidateBegin() refused (through `why`, when given); kWhyUnadopted is
+  // the caller's own reason for not asking. Only for the counters.
+  enum : int {
+    kWhyNone = 0, kWhyOff, kWhyRange, kWhyPages, kWhyBit, kWhyTickets, kWhyUnadopted
+  };
+  int FastInvalidateBegin(uint64_t start, uint64_t end, uint64_t max_guest_size,
+                          int* why = nullptr);
+  // Counts a refusal by its reason. Caller holds its lock; nothing is counted once
+  // chaining is off (like the locked halves).
+  void CountFastRefusal(int why);
   bool FastInvalidateEnd(int ticket, uint64_t start, uint64_t end, uint64_t max_guest_size);
   void FastInvalidateFinish(int ticket, uint64_t start, uint64_t end, uint64_t max_guest_size);
 

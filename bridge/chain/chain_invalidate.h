@@ -37,8 +37,9 @@ namespace modavd_chain {
 
 template <class Env>
 inline void InvalidateAround(Chainer* core, Env* env, uint64_t start, uint64_t end) {
+  int why = Chainer::kWhyUnadopted;  // why the locked path runs, for the counters only
   if (env->OwnProcess()) {
-    const int ticket = core->FastInvalidateBegin(start, end, env->MaxGuestSize());
+    const int ticket = core->FastInvalidateBegin(start, end, env->MaxGuestSize(), &why);
     if (ticket == Chainer::kFastOff) {
       env->Original();
       return;
@@ -52,7 +53,10 @@ inline void InvalidateAround(Chainer* core, Env* env, uint64_t start, uint64_t e
       return;
     }
   }
-  env->Locked([&] { core->BeforeInvalidate(start, end, env->MaxGuestSize()); });
+  env->Locked([&] {
+    core->CountFastRefusal(why);
+    core->BeforeInvalidate(start, end, env->MaxGuestSize());
+  });
   env->Original();
   env->Locked([&] { core->AfterInvalidate(start, end, env->MaxGuestSize()); });
 }

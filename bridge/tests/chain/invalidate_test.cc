@@ -522,6 +522,81 @@ CHAIN_TEST(tickets_run_out_and_come_back) {
   CHECK_EQ(core.invalidations_in_flight(), 0);
 }
 
+CHAIN_TEST(refusals_are_counted_by_their_reason) {
+  // invr= on the st line (review-fastpath P3-3): when invf= is low on a device,
+  // this says which of the front's conditions sent the calls to the locked path.
+  auto w = FastWorld();
+  const uint64_t A = At(5, 10), B = At(2, 100);
+  w->Publish(A, {{B, false}});
+  w->Publish(B, {});
+  auto refused = [&](uint64_t start, uint64_t end, int expect_why) {
+    int why = -1;
+    CHECK_EQ(w->core.FastInvalidateBegin(start, end, w->max_guest_size(), &why),
+             Chainer::kFastRefused);
+    CHECK_EQ(why, expect_why);
+  };
+  int why = -1;
+  const int t = w->core.FastInvalidateBegin(kCold, kCold + 64, w->max_guest_size(), &why);
+  CHECK(t >= 0);
+  CHECK_EQ(why, Chainer::kWhyNone);
+  CHECK(w->core.FastInvalidateEnd(t, kCold, kCold + 64, w->max_guest_size()));
+  refused(kCold + 64, kCold, Chainer::kWhyRange);
+  refused(kCold, kCold + 0x10000, Chainer::kWhyRange);
+  refused(At(5, 500), At(5, 500) + 64, Chainer::kWhyBit);
+  // Through the hook: one of each, counted under the lock.
+  CHECK_EQ(Around(w.get(), kCold, kCold + 0x10000).locked, 2);              // range
+  CHECK_EQ(Around(w.get(), At(5, 500), At(5, 500) + 64).locked, 2);         // bit
+  CHECK_EQ(Around(w.get(), At(5, 500), At(5, 500) + 64).locked, 2);         // bit
+  CHECK_EQ(Around(w.get(), kCold, kCold + 64, /*own=*/false).locked, 2);    // unadopted
+  int tickets[Chainer::kFastSlots];
+  for (int i = 0; i < Chainer::kFastSlots; ++i) {
+    tickets[i] = w->core.FastInvalidateBegin(kCold + 4096 * i, kCold + 4096 * i + 64, 0);
+    CHECK(tickets[i] >= 0);
+  }
+  refused(kCold, kCold + 64, Chainer::kWhyTickets);
+  CHECK_EQ(Around(w.get(), kCold, kCold + 64).locked, 2);                   // tickets
+  for (int i = 0; i < Chainer::kFastSlots; ++i) {
+    CHECK(w->core.FastInvalidateEnd(tickets[i], kCold + 4096 * i, kCold + 4096 * i + 64, 0));
+  }
+  CHECK_EQ(Around(w.get(), kCold, kCold + 64).locked, 0);                   // not a refusal
+  Counters c = w->core.Snapshot();
+  CHECK_EQ(c.inv_refused_range, 1);
+  CHECK_EQ(c.inv_refused_pages, 0);
+  CHECK_EQ(c.inv_refused_bit, 2);
+  CHECK_EQ(c.inv_refused_tickets, 1);
+  CHECK_EQ(c.inv_refused_unadopted, 1);
+  // Every call that took the locked path from the start is one of them.
+  CHECK_EQ(c.inv_calls - c.inv_fast, 5);
+  // Widened past kFastMaxPages: its own world, the widening only ever grows.
+  auto wide = FastWorld();
+  wide->SetMaxGuestSize(40 * 4096);
+  why = -1;
+  CHECK_EQ(wide->core.FastInvalidateBegin(kCold, kCold + 64, wide->max_guest_size(), &why),
+           Chainer::kFastRefused);
+  CHECK_EQ(why, Chainer::kWhyPages);
+  CHECK_EQ(Around(wide.get(), kCold, kCold + 64).locked, 2);
+  CHECK_EQ(wide->core.Snapshot().inv_refused_pages, 1);
+  CHECK_EQ(wide->core.Snapshot().inv_refused_range + wide->core.Snapshot().inv_refused_bit, 0);
+  // The switch off: every call refused, none of them counted by reason.
+  auto off = std::make_unique<World>();
+  off->core_fast_invalidate = false;
+  off->fast_inv = true;
+  CHECK(off->Init(modavd_chain::kModeLink));
+  why = -1;
+  CHECK_EQ(off->core.FastInvalidateBegin(kCold, kCold + 64, 0, &why), Chainer::kFastRefused);
+  CHECK_EQ(why, Chainer::kWhyOff);
+  CHECK_EQ(Around(off.get(), kCold, kCold + 64).locked, 2);
+  const Counters o = off->core.Snapshot();
+  CHECK_EQ(o.inv_refused_range + o.inv_refused_pages + o.inv_refused_bit + o.inv_refused_tickets +
+               o.inv_refused_unadopted,
+           0);
+  // Once chaining is off nothing is counted, by reason or otherwise.
+  w->core.DisableAll(modavd_chain::kDisabledExternal);
+  Around(w.get(), kCold, kCold + 64, /*own=*/false);
+  c = w->core.Snapshot();
+  CHECK_EQ(c.inv_refused_unadopted, 1);
+}
+
 // --- the same operations on both paths -------------------------------------------
 
 namespace {
