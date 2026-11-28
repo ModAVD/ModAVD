@@ -157,6 +157,15 @@ CHAIN_TEST(an_impossible_request_runs_at_stage_zero) {
   CHECK_EQ(DecideStage(in).stage, 0);
 }
 
+CHAIN_TEST(the_fast_invalidation_switch_is_on_unless_the_property_says_zero) {
+  CHECK(IsNotZero(nullptr));  // unset
+  CHECK(IsNotZero(""));
+  CHECK(IsNotZero("1"));
+  CHECK(IsNotZero("00"));
+  CHECK(IsNotZero("off"));
+  CHECK(!IsNotZero("0"));
+}
+
 CHAIN_TEST(summary_lines_come_early_and_thin_out_to_the_configured_gap) {
   // stats_sec=60: 0.25 s after enable, then 0.25, 0.5, 1, 2, ... 32, 60, 60 s apart.
   int64_t gap = 0, at = NextStatsGapMs(0, 250, 60000);

@@ -543,7 +543,7 @@ CHAIN_TEST(a_publication_that_names_another_slot_is_not_recorded) {
   w->HookBefore(b);
   w->OrigSetTranslated(b);
   *w->Slot(Other) = b.code;  // some other slot that happens to hold B's code
-  w->core.AfterPublish(B, w->SlotAddr(Other), b.code, true);
+  w->core.AfterPublish(B, w->SlotAddr(Other), b.code, true, w->max_guest_size());
   CHECK_EQ(w->core.Lookup(B).host, 0);
   CHECK(w->Follow(a.sites[0]).via == Via::kStub);
   *w->Slot(Other) = w->NotTranslated();

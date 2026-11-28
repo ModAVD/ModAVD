@@ -30,6 +30,9 @@
 //     at most once a second the publication hook, on its way out and holding
 //     nothing, polls the kill switch and prints the summary line (there is no
 //     timer thread: an extra thread in a zygote-like process hangs its next fork);
+//   - the invalidation hook takes the chain lock only when a target was ever
+//     recorded on the guest pages it can reach (chain_invalidate.h); otherwise it
+//     costs a few loads and one compare-and-swap, no lock, no system call;
 //   - no thread-local storage (this library is dlopen()ed).
 //
 // The translator is a closed binary: only offsets into it, and hashes of the few
@@ -56,6 +59,7 @@
 
 #include "chain_api.h"
 #include "chain_config.h"
+#include "chain_invalidate.h"
 #include "chain_lock.h"
 #include "chain_probe.h"
 #include "chain_table.h"
@@ -408,13 +412,13 @@ void LogStats(int64_t now, int at_exit) {
   if (CoreOn()) {
     if (at_exit == 0) {
       Held held;
-      c = g_core.counters();
+      c = g_core.Snapshot();
       disabled = g_core.disabled();
       reason = g_core.disable_reason();
     } else {
       Held held{Held::AtExitTag()};
       if (held.held()) {
-        c = g_core.counters();
+        c = g_core.Snapshot();
         disabled = g_core.disabled();
         reason = g_core.disable_reason();
       } else {
@@ -436,7 +440,8 @@ void LogStats(int64_t now, int at_exit) {
       " trip=%llu/%llu selfmis=%llu conflict=%llu"
       " chk=%llu"
       " aud=%llu/%llu emit=%llu/%llu/%llu lockheavy=%llu unl=%llu"
-      " ftc=%llu ufork=%llu fgu=%llu live=%llu sync=%llu/%llu padw=%llu untr=%llu%s",
+      " ftc=%llu ufork=%llu fgu=%llu live=%llu sync=%llu/%llu padw=%llu untr=%llu"
+      " invf=%llu/%llu mgs=%llu%s",
       KernelPid(), static_cast<long long>((now - g_enabled_ms) / 1000), g_stage,
       disabled ? reason : 0,
       (unsigned long long)Peek(&g_n.set_heavy), (unsigned long long)Peek(&g_n.set_light),
@@ -476,6 +481,8 @@ void LogStats(int64_t now, int at_exit) {
       (unsigned long long)Peek(&g_n.fork_gave_up), (unsigned long long)c.published_live,
       (unsigned long long)Peek(&g_n.sync_calls), (unsigned long long)Peek(&g_n.sync_fail),
       (unsigned long long)c.pad_writes, (unsigned long long)c.inv_untracked,
+      (unsigned long long)c.inv_fast, (unsigned long long)c.inv_fast_escalated,
+      (unsigned long long)c.max_guest_seen,
       at_exit == 0 ? "" : (at_exit == 1 ? " exit=1" : " exit=2"));
 }
 
@@ -610,7 +617,14 @@ void WrapSetTranslatedAndUnlock(void* tc, uint64_t pc, void* entry, uint32_t gue
     const int saved_errno = errno;
     {
       Held held;
-      g_core.AfterPublish(pc, slot, host, true);
+      // The widening the lock-free front of the invalidation hook uses must cover
+      // this region before anything is linked to it (chain_table.h). The
+      // translator has folded guest_size into its max_guest_size_ by now; pass
+      // whichever is larger.
+      const uint64_t translator_max =
+          __atomic_load_n(reinterpret_cast<const uint64_t*>(g_tc + kTcMaxGuestSize), __ATOMIC_ACQUIRE);
+      g_core.AfterPublish(pc, slot, host, true,
+                          translator_max > guest_size ? translator_max : guest_size);
     }
     errno = saved_errno;
   }
@@ -618,28 +632,36 @@ void WrapSetTranslatedAndUnlock(void* tc, uint64_t pc, void* entry, uint32_t gue
   Tick();
 }
 
+// chain_invalidate.h on the real system. Locked(): errno comes out as it went in
+// (the lock's system calls are ours, not the translator's).
+struct InvalidateEnv {
+  void* tc;
+  uint64_t start, end;
+  bool OwnProcess() { return g_cl.OwnProcess(); }
+  uint64_t MaxGuestSize() {
+    return __atomic_load_n(reinterpret_cast<const uint64_t*>(g_tc + kTcMaxGuestSize), __ATOMIC_ACQUIRE);
+  }
+  void Original() { reinterpret_cast<InvalidateFn>(g_original[kHookInvalidate])(tc, start, end); }
+  template <class F>
+  void Locked(F f) {
+    const int saved_errno = errno;
+    {
+      Held held;
+      f();
+    }
+    errno = saved_errno;
+  }
+};
+
+// No logging and no Tick() in here: the callers may hold the translator's mapping
+// lock (review-conc C6).
 void WrapInvalidateGuestRange(void* tc, uint64_t start, uint64_t end) {
-  const auto original = reinterpret_cast<InvalidateFn>(g_original[kHookInvalidate]);
   if (!Active() || !CoreOn() || reinterpret_cast<uintptr_t>(tc) != g_tc) {
-    original(tc, start, end);
+    reinterpret_cast<InvalidateFn>(g_original[kHookInvalidate])(tc, start, end);
     return;
   }
-  const int saved_errno = errno;
-  const uint64_t* max_guest_size = reinterpret_cast<const uint64_t*>(g_tc + kTcMaxGuestSize);
-  {
-    Held held;
-    g_core.BeforeInvalidate(start, end, __atomic_load_n(max_guest_size, __ATOMIC_ACQUIRE));
-  }
-  errno = saved_errno;
-  original(tc, start, end);
-  const int after_errno = errno;
-  // Read again: it only grows, and the translator used the value it saw under its
-  // own lock, which is no larger than what we see now.
-  {
-    Held held;
-    g_core.AfterInvalidate(start, end, __atomic_load_n(max_guest_size, __ATOMIC_ACQUIRE));
-  }
-  errno = after_errno;
+  InvalidateEnv env{tc, start, end};
+  modavd_chain::InvalidateAround(&g_core, &env, start, end);
 }
 
 // Both code-pool hooks run with the translator's pool lock held: no chain lock, no
@@ -936,6 +958,10 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
   }
   g_verify = PropIsOne("modavd.chain.verify") ? 1 : 0;
   g_stats_sec = PropInt("modavd.chain.stats_sec", 0, 0, modavd_chain::kMaxStatsSec);
+  // The way back to "every invalidation takes the lock": modavd.chain.fastinv=0.
+  char fast_value[PROP_VALUE_MAX];
+  const bool fast_inv =
+      modavd_chain::IsNotZero(PropGet("modavd.chain.fastinv", fast_value) ? fast_value : nullptr);
   const int pid = KernelPid();
 
   // The fork mark first: without it nothing that needs the lock is set up.
@@ -999,6 +1025,7 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
                    ? reinterpret_cast<uint8_t*>(g_window.code_end + stub_bytes)
                    : nullptr;
     cfg.self_check = g_verify != 0;
+    cfg.fast_invalidate = fast_inv;
     cfg.slot_translating = translating;
     cfg.slot_invalidating = invalidating;
     cfg.arena = static_cast<uint8_t*>(arena);
@@ -1037,12 +1064,12 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
   // The last summary line, for the exits that go through exit() (see AtExit).
   const int atexit_rc = g_stats_sec > 0 ? atexit(&AtExit) : 0;
   CHAIN_LOG("enable: pid=%d pkg=%s stage=%d verify=%d stats_sec=%d tables=%d mark=%d "
-            "sync_core=%d amd=%d rcx_pads=%d window=%p+%lluM code_end=%p atexit=%d",
+            "sync_core=%d amd=%d rcx_pads=%d window=%p+%lluM code_end=%p fastinv=%d atexit=%d",
             pid, package, d.stage, g_verify, g_stats_sec, core ? 1 : 0, mark != nullptr ? 1 : 0,
             g_sync_core, in.vendor_amd ? 1 : 0, d.stage >= 3 && pad_bytes != 0 ? 1 : 0,
             reinterpret_cast<void*>(g_window.begin),
             static_cast<unsigned long long>((g_window.end - g_window.begin) >> 20),
-            reinterpret_cast<void*>(g_window.code_end), atexit_rc);
+            reinterpret_cast<void*>(g_window.code_end), core && fast_inv ? 1 : 0, atexit_rc);
   return 1;
 }
 

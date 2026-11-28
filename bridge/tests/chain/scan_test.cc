@@ -433,9 +433,11 @@ CHAIN_TEST(init_rejects_bad_configurations) {
   CHECK(!c.Init(cfg));
   // An unusable object ignores every call.
   c.BeforePublish(1, 2, 3, 4, true);
-  c.AfterPublish(1, 2, 3, true);
+  c.AfterPublish(1, 2, 3, true, 0);
   c.BeforeInvalidate(0, 100, 0);
   c.AfterInvalidate(0, 100, 0);
+  CHECK_EQ(c.FastInvalidateBegin(0, 100, 0), modavd_chain::Chainer::kFastRefused);
+  CHECK_EQ(c.invalidations_in_flight(), 0);
   c.DisableAll(modavd_chain::kDisabledExternal);
   CHECK(!c.ready());
 }

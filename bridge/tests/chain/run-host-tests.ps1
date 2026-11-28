@@ -7,6 +7,7 @@
 #   pwsh -File bridge\tests\chain\run-host-tests.ps1 [-Cxx <g++ or clang++>] [-OutDir <dir>]
 #        [-DumpDir <dir with real dumps, see dump_data.h>]
 #        [-Translators 'stock=<so>;hint=<so>;b2=<so>' (probe_test, see there)]
+#        [-Only 'invalidate_test,link_test' (just these programs)]
 #
 # Exit code 0 only when every test program built and every case passed. Cases that
 # need the real dumps or the real translator files are reported as skipped when
@@ -15,7 +16,8 @@ param(
   [string]$Cxx,
   [string]$OutDir,
   [string]$DumpDir = $env:MODAVD_CHAIN_DUMP,
-  [string]$Translators = $env:MODAVD_CHAIN_TRANSLATORS
+  [string]$Translators = $env:MODAVD_CHAIN_TRANSLATORS,
+  [string]$Only = ''
 )
 $ErrorActionPreference = 'Stop'
 $here  = $PSScriptRoot
@@ -37,6 +39,13 @@ $tests += 'window_test'
 $core += 'chain_patch.cc'
 $tests += 'rewrite_test'
 $tests += 'link_test'
+$tests += 'invalidate_test'
+if ($Only) {
+  $want = $Only -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+  $unknown = $want | Where-Object { $tests -notcontains $_ }
+  if ($unknown) { throw "-Only: no such test program: $($unknown -join ', ')" }
+  $tests = $tests | Where-Object { $want -contains $_ }
+}
 $coreSrc = $core | ForEach-Object { Join-Path $chain $_ }
 
 $flags = @('-std=c++17', '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing')

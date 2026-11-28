@@ -82,6 +82,11 @@ inline bool IsOne(const char* value) {
   return value != nullptr && value[0] == '1' && value[1] == '\0';
 }
 
+// modavd.chain.fastinv: on unless the property is exactly "0".
+inline bool IsNotZero(const char* value) {
+  return !(value != nullptr && value[0] == '0' && value[1] == '\0');
+}
+
 // The summary lines of a process come early at first and then thin out: the gap
 // to the next line, given the gap before the one printed now (0: this was the
 // first). `first` after the first line, then twice as long each time, never more

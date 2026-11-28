@@ -50,12 +50,16 @@ class World {
 
   modavd_chain::Chainer core;
   std::vector<Region> regions;
+  // Set before Init(): how many guest pcs (4 bytes apart) have a dispatch slot.
+  size_t num_pcs = kNumPcs;
+  // Set before Init(): false is modavd.chain.fastinv=0 (the core refuses every range).
+  bool core_fast_invalidate = true;
 
   // mode: a modavd_chain::Mode value.
   // poison: verify mode's rcx pads (link mode only).
   bool Init(int mode, uint32_t max_targets = 1u << 12, uint32_t max_sites = 1u << 14,
             bool self_check = true, bool poison = false) {
-    slots_.assign(kNumPcs, NotTranslated());
+    slots_.assign(num_pcs, NotTranslated());
     max_targets_ = max_targets;
     const size_t stub_bytes = ((static_cast<size_t>(max_targets) * 16) + kPage - 1) & ~(kPage - 1);
     const size_t pad_bytes = poison ? stub_bytes : 0;
@@ -78,6 +82,7 @@ class World {
     cfg.stubs = reinterpret_cast<uint8_t*>(stubs_);
     cfg.pads = poison ? reinterpret_cast<uint8_t*>(pads_) : nullptr;
     cfg.self_check = self_check;
+    cfg.fast_invalidate = core_fast_invalidate;
     cfg.slot_translating = Translating();
     cfg.slot_invalidating = Invalidating();
     cfg.test_after_write = &World::AfterWrite;
@@ -105,7 +110,7 @@ class World {
   uint64_t NotTranslated() const { return reinterpret_cast<uint64_t>(text_) + 16; }
   uint64_t Translating() const { return reinterpret_cast<uint64_t>(text_) + 32; }
   uint64_t Invalidating() const { return reinterpret_cast<uint64_t>(text_) + 48; }
-  uint64_t max_guest_size() const { return max_guest_size_; }
+  uint64_t max_guest_size() const { return __atomic_load_n(&max_guest_size_, __ATOMIC_ACQUIRE); }
   uint64_t window_begin() const { return window_; }
   uint64_t window_end() const { return stubs_; }
   uint64_t stubs_begin() const { return stubs_; }
@@ -121,7 +126,7 @@ class World {
 
   static uint64_t Oracle(void* ctx, uint64_t pc) {
     World* w = static_cast<World*>(ctx);
-    if (pc < kGuestBase || pc >= kGuestBase + 4 * kNumPcs || (pc & 3) != 0) return 0;
+    if (pc < kGuestBase || pc >= kGuestBase + 4 * w->num_pcs || (pc & 3) != 0) return 0;
     return w->SlotAddr(pc);
   }
 
@@ -203,10 +208,14 @@ class World {
     *Slot(r.pc) = r.code;
     entries_[r.pc] = r.guest_size;
     heavy_[r.pc] = r.heavy;
-    if (r.guest_size > max_guest_size_) max_guest_size_ = r.guest_size;
+    if (r.guest_size > max_guest_size_) __atomic_store_n(&max_guest_size_, uint64_t{r.guest_size}, __ATOMIC_RELEASE);
   }
 
-  void HookAfter(const Region& r) { core.AfterPublish(r.pc, SlotAddr(r.pc), r.code, r.heavy); }
+  void HookAfter(const Region& r) {
+    // As the runtime: the translator's max_guest_size_ now, or this region's size.
+    core.AfterPublish(r.pc, SlotAddr(r.pc), r.code, r.heavy,
+                      max_guest_size_ > r.guest_size ? max_guest_size_ : r.guest_size);
+  }
 
   // The whole sequence on one "thread".
   Region& Publish(uint64_t pc, const std::vector<ExitSpec>& exits, bool in_window = true,
@@ -219,7 +228,18 @@ class World {
     return r;
   }
 
-  void InvBefore(uint64_t start, uint64_t end) { core.BeforeInvalidate(start, end, max_guest_size_); }
+  // The first half of the invalidation hook, as chain_invalidate.h orders it. With
+  // fast_inv the lock-free front is asked first; the ticket it returns goes to
+  // InvAfter(). kFastRefused: the locked first half has run.
+  bool fast_inv = false;
+  int InvBefore(uint64_t start, uint64_t end) {
+    if (fast_inv) {
+      const int ticket = core.FastInvalidateBegin(start, end, max_guest_size_);
+      if (ticket != modavd_chain::Chainer::kFastRefused) return ticket;
+    }
+    core.BeforeInvalidate(start, end, max_guest_size_);
+    return modavd_chain::Chainer::kFastRefused;
+  }
 
   // TranslationCache::InvalidateGuestRange: every translation in progress is marked,
   // every entry overlapping [start, end) loses its slot and its entry.
@@ -227,7 +247,10 @@ class World {
     for (uint64_t pc : translating_) {
       if (*Slot(pc) == Translating()) *Slot(pc) = Invalidating();
     }
-    for (auto it = entries_.begin(); it != entries_.end();) {
+    // Like the translator: nothing that starts more than max_guest_size_ below the
+    // range can reach into it.
+    const uint64_t from = start > max_guest_size_ ? start - max_guest_size_ : 0;
+    for (auto it = entries_.lower_bound(from); it != entries_.end() && it->first < end;) {
       const uint64_t pc = it->first;
       // An entry being translated (an upgrade from the light tier) only got marked.
       if (pc < end && pc + it->second > start && translating_.count(pc) == 0) {
@@ -240,13 +263,24 @@ class World {
     }
   }
 
-  void InvAfter(uint64_t start, uint64_t end) { core.AfterInvalidate(start, end, max_guest_size_); }
+  void InvAfter(uint64_t start, uint64_t end, int ticket = modavd_chain::Chainer::kFastRefused) {
+    if (ticket == modavd_chain::Chainer::kFastOff) return;
+    if (ticket >= 0) {
+      if (!core.FastInvalidateEnd(ticket, start, end, max_guest_size_)) {
+        core.FastInvalidateFinish(ticket, start, end, max_guest_size_);
+      }
+      return;
+    }
+    core.AfterInvalidate(start, end, max_guest_size_);
+  }
 
   void Invalidate(uint64_t start, uint64_t end) {
-    InvBefore(start, end);
+    const int ticket = InvBefore(start, end);
     OrigInvalidate(start, end);
-    InvAfter(start, end);
+    InvAfter(start, end, ticket);
   }
+  // Tests of the widening: what the translator's max_guest_size_ is taken to be.
+  void SetMaxGuestSize(uint64_t v) { max_guest_size_ = v; }
 
   // --- what a thread taking an exit would do --------------------------------
   enum class Via { kSlot, kStub, kDirect, kBroken };

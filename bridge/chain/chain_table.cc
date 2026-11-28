@@ -63,12 +63,44 @@ inline void PublishRel32(uint64_t rel_addr, uint32_t value) {
 // linked exit lands; in verify mode it is the target's rcx pad, which loads a
 // non-canonical value first, so a reader of rcx faults instead of going wrong.
 
+constexpr size_t kFilterBitsPerTarget = 16;
+
+// 16 filter bits per possible target: with every target on a page of its own one
+// lookup in sixteen would still be a false "something is here" (which only costs
+// the locked path), and real code has many targets per page.
+inline size_t FilterBits(uint32_t max_targets) {
+  const size_t bits = static_cast<size_t>(max_targets) * kFilterBitsPerTarget;
+  return bits < 64 ? 64 : bits;
+}
+
+// Which filter bit a guest page gets. Guest code and the ranges a guest flushes
+// are both long runs of consecutive pages; a multiplicative hash maps two such
+// runs onto two copies of the same lattice, which either never meet or meet along
+// their whole length. A full mix makes a clash a matter of how full the filter is.
+inline uint32_t FilterHash(uint64_t page) {
+  uint64_t x = page;
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdull;
+  x ^= x >> 33;
+  x *= 0xc4ceb9fe1a85ec53ull;
+  x ^= x >> 33;
+  return static_cast<uint32_t>(x);
+}
+
+// Start of the probe for a free ticket: threads have different stacks, so each
+// tends to come back to the slot (and cache line) it used last time. No TLS.
+inline unsigned TicketHint() {
+  const uintptr_t here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  return static_cast<unsigned>((here >> 14) * 0x9e3779b1u >> 16);
+}
+
 }  // namespace
 
 size_t Chainer::ArenaBytes(uint32_t max_targets, uint32_t max_sites) {
   size_t n = static_cast<size_t>(max_targets) * 2 * sizeof(uint32_t) * 2;  // two hash tables
   n += static_cast<size_t>(max_targets) * sizeof(Target);
   n += static_cast<size_t>(max_sites) * sizeof(Site);
+  n += FilterBits(max_targets) / 8;
   return n;
 }
 
@@ -101,6 +133,9 @@ bool Chainer::Init(const CoreConfig& config) {
   targets_ = reinterpret_cast<Target*>(p);
   p += static_cast<size_t>(config.max_targets) * sizeof(Target);
   sites_ = reinterpret_cast<Site*>(p);
+  p += static_cast<size_t>(config.max_sites) * sizeof(Site);
+  page_filter_ = reinterpret_cast<uint64_t*>(p);
+  filter_mask_ = static_cast<uint32_t>(FilterBits(config.max_targets) - 1);
   n_sites_ = 0;
   bucket_mask_ = static_cast<uint32_t>(nb - 1);
   n_targets_ = 0;
@@ -108,6 +143,8 @@ bool Chainer::Init(const CoreConfig& config) {
   n_ranges_ = 0;
   untracked_ = 0;
   max_guest_seen_ = 0;
+  for (FastSlot& s : fast_) s = FastSlot();
+  fast_off_ = 0;
   disable_reason_ = kNotDisabled;
   c_ = Counters();
   ready_ = true;
@@ -142,6 +179,10 @@ Chainer::Target* Chainer::FindOrCreate(uint64_t pc, uint64_t slot) {
   t->n_sites = 0;
   t->state = kUnlinked;
   t->pad_ready = 0;
+  // Before anything else can find this target, let alone give it host code or link
+  // it: the lock-free front of the invalidation hooks reads this bit to decide
+  // that a page has nothing for it to do (FastInvalidateBegin / End).
+  MarkPage(pc >> kPageShift);
   // Stage 2 and up only: in the counting mode nothing outside the arena is written.
   if (cfg_.mode >= kModeRewrite && cfg_.stubs != nullptr) {
     EncodeStub(cfg_.stubs + static_cast<size_t>(index) * kStubLen, slot);
@@ -228,12 +269,59 @@ bool Chainer::PreparePad(Target* t) {
 }
 
 bool Chainer::InFlight(uint64_t pc) const {
-  if (inflight_ == 0) return false;
-  if (untracked_ != 0) return true;
-  for (unsigned i = 0; i < n_ranges_; ++i) {
-    if (pc >= Widen(ranges_[i].start, max_guest_seen_) && pc < ranges_[i].end) return true;
+  const uint64_t widening = __atomic_load_n(&max_guest_seen_, __ATOMIC_RELAXED);
+  if (inflight_ != 0) {
+    if (untracked_ != 0) return true;
+    for (unsigned i = 0; i < n_ranges_; ++i) {
+      if (pc >= Widen(ranges_[i].start, widening) && pc < ranges_[i].end) return true;
+    }
+  }
+  // Invalidations that went through the lock-free front: their tickets.
+  for (const FastSlot& s : fast_) {
+    const uint64_t word = __atomic_load_n(&s.range, __ATOMIC_SEQ_CST);
+    if (word == 0) continue;
+    const uint64_t start = word >> 16;
+    if (pc >= Widen(start, widening) && pc < start + (word & kFastMaxBytes)) return true;
   }
   return false;
+}
+
+unsigned Chainer::invalidations_in_flight() const {
+  unsigned n = inflight_;
+  for (const FastSlot& s : fast_) n += __atomic_load_n(&s.range, __ATOMIC_SEQ_CST) != 0 ? 1 : 0;
+  return n;
+}
+
+Counters Chainer::Snapshot() const {
+  Counters c = c_;
+  for (const FastSlot& s : fast_) {
+    const uint64_t calls = __atomic_load_n(&s.calls, __ATOMIC_RELAXED);
+    const uint64_t max_bytes = __atomic_load_n(&s.max_bytes, __ATOMIC_RELAXED);
+    c.inv_fast += calls;
+    c.inv_calls += calls;
+    c.inv_bytes += __atomic_load_n(&s.bytes, __ATOMIC_RELAXED);
+    if (max_bytes > c.inv_max_bytes) c.inv_max_bytes = max_bytes;
+  }
+  c.max_guest_seen = __atomic_load_n(&max_guest_seen_, __ATOMIC_RELAXED);
+  return c;
+}
+
+void Chainer::MarkPage(uint64_t page) {
+  const uint32_t bit = FilterHash(page) & filter_mask_;
+  const uint64_t mask = uint64_t{1} << (bit & 63);
+  uint64_t* word = &page_filter_[bit >> 6];
+  // The common case (the page already has a target) stays a plain load.
+  if ((__atomic_load_n(word, __ATOMIC_RELAXED) & mask) == 0) {
+    __atomic_fetch_or(word, mask, __ATOMIC_SEQ_CST);
+  }
+}
+
+bool Chainer::AnyTargetPage(uint64_t first_page, uint64_t last_page) const {
+  for (uint64_t page = first_page;; ++page) {
+    const uint32_t bit = FilterHash(page) & filter_mask_;
+    if ((__atomic_load_n(&page_filter_[bit >> 6], __ATOMIC_SEQ_CST) >> (bit & 63)) & 1) return true;
+    if (page == last_page) return false;
+  }
 }
 
 // Rewrites one exit of a region nobody can execute yet (its slot still says
@@ -414,8 +502,12 @@ uint32_t Chainer::BeforePublish(uint64_t pc, uint64_t slot, uint64_t code, uint3
   return st.accepted;
 }
 
-void Chainer::AfterPublish(uint64_t pc, uint64_t slot, uint64_t code, bool heavy) {
+void Chainer::AfterPublish(uint64_t pc, uint64_t slot, uint64_t code, bool heavy,
+                           uint64_t max_guest_size) {
   if (!ready_ || disabled() || !heavy) return;
+  // Before the Link() below: the lock-free front of the invalidation hooks widens
+  // by max_guest_seen_ and must reach back at least as far as this region is long.
+  NoteMaxGuestSize(max_guest_size);
   // "Published" means the slot holds exactly this code now. If the translation
   // was invalidated while it was being made, the translator dropped it and the
   // slot says something else; so does a slot that was invalidated again already.
@@ -465,14 +557,12 @@ void Chainer::BeforeInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_
   });
 }
 
-void Chainer::AfterInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_size) {
-  if (!ready_ || disabled()) return;
-  NoteMaxGuestSize(max_guest_size);
-  // The translator has rewritten the slots. Whatever still has its heavy code was
-  // only swept in by the widened range. A target that is linked here was linked by
-  // another thread between our two halves (its region was published in that gap):
-  // if the invalidation took its slot, the link goes now, before the caller is
-  // told the range is invalid.
+// The second half of an invalidation, on either path. The translator has rewritten
+// the slots. Whatever still has its heavy code was only swept in by the widened
+// range. A target that is linked here was linked by another thread between our two
+// halves (its region was published in that gap): if the invalidation took its
+// slot, the link goes now, before the caller is told the range is invalid.
+void Chainer::SettleRange(uint64_t start, uint64_t end, uint64_t max_guest_size) {
   ForEachTargetInRange(Widen(start, max_guest_size), end, [this](Target* t) {
     if (t->host == 0) return;
     if (SlotHolds(t->slot, t->host)) {
@@ -490,6 +580,12 @@ void Chainer::AfterInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_s
     t->host = 0;
     t->state = kUnlinked;
   });
+}
+
+void Chainer::AfterInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_size) {
+  if (!ready_ || disabled()) return;
+  NoteMaxGuestSize(max_guest_size);
+  SettleRange(start, end, max_guest_size);
   if (inflight_ != 0) --inflight_;
   bool found = false;
   for (unsigned i = 0; i < n_ranges_; ++i) {
@@ -502,9 +598,88 @@ void Chainer::AfterInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_s
   if (!found && untracked_ != 0) --untracked_;
 }
 
+// --- the lock-free front of the invalidation hooks -------------------------------
+// What the locked first half exists for, and why none of it is needed when no
+// target was ever recorded on the pages of the widened range:
+//   - it sends every *linked* target in the range back to its stub before the
+//     translator touches the slots: a linked target has a record, a record sets
+//     its page's filter bit before it can be found (FindOrCreate), so with every
+//     bit clear nothing in the range is linked;
+//   - it publishes the range as "in flight" so that a slot the translator is
+//     about to take is not mistaken for one that changed behind our back: the
+//     ticket does that, one word, readable by InFlight() under the caller's lock;
+//   - it counts the call: the ticket's holder counts it in the ticket's slot.
+// A target recorded (and possibly linked) after the bits were read is the race the
+// locked path has between its halves as well; FastInvalidateEnd() reads the bits
+// again after the translator is done and hands such a range to the locked second
+// half. A target recorded after that second read can only be linked by a check of
+// its slot that runs after the translator finished, so it is linked to code this
+// invalidation did not take.
+int Chainer::FastInvalidateBegin(uint64_t start, uint64_t end, uint64_t max_guest_size) {
+  if (!ready_ || !cfg_.fast_invalidate) return kFastRefused;
+  if (__atomic_load_n(&fast_off_, __ATOMIC_SEQ_CST) != 0) return kFastOff;
+  // A ticket describes [start, start + len) with a 48-bit start and a 16-bit len.
+  if (end <= start || end - start > kFastMaxBytes || (start >> 48) != 0) return kFastRefused;
+  NoteMaxGuestSize(max_guest_size);
+  // At least the size of every heavy region that is linked right now: AfterPublish
+  // links only after the caller noted the region's size (see NoteMaxGuestSize()).
+  const uint64_t widening = __atomic_load_n(&max_guest_seen_, __ATOMIC_SEQ_CST);
+  const uint64_t first = Widen(start, widening) >> kPageShift;
+  const uint64_t last = (end - 1) >> kPageShift;
+  if (last - first >= kFastMaxPages) return kFastRefused;
+  if (AnyTargetPage(first, last)) return kFastRefused;
+  const uint64_t word = (start << 16) | (end - start);
+  for (unsigned n = 0, i = TicketHint() % kFastSlots; n < kFastSlots; ++n, i = (i + 1) % kFastSlots) {
+    FastSlot* s = &fast_[i];
+    uint64_t expected = 0;
+    if (__atomic_load_n(&s->range, __ATOMIC_RELAXED) != 0 ||
+        !__atomic_compare_exchange_n(&s->range, &expected, word, false, __ATOMIC_SEQ_CST,
+                                     __ATOMIC_RELAXED)) {
+      continue;
+    }
+    // Ours until it is released: plain updates, atomic only for the reader.
+    const uint64_t bytes = end - start;
+    __atomic_store_n(&s->calls, __atomic_load_n(&s->calls, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->bytes, __atomic_load_n(&s->bytes, __ATOMIC_RELAXED) + bytes, __ATOMIC_RELAXED);
+    if (bytes > __atomic_load_n(&s->max_bytes, __ATOMIC_RELAXED)) {
+      __atomic_store_n(&s->max_bytes, bytes, __ATOMIC_RELAXED);
+    }
+    return static_cast<int>(i);
+  }
+  return kFastRefused;  // more invalidations at once than there are tickets
+}
+
+bool Chainer::FastInvalidateEnd(int ticket, uint64_t start, uint64_t end, uint64_t max_guest_size) {
+  // The translator widened by the max_guest_size_ it saw under its own lock, which
+  // is no larger than what the caller read after it returned.
+  NoteMaxGuestSize(max_guest_size);
+  const uint64_t widening = __atomic_load_n(&max_guest_seen_, __ATOMIC_SEQ_CST);
+  const uint64_t first = Widen(start, widening) >> kPageShift;
+  const uint64_t last = (end - 1) >> kPageShift;
+  if (last - first >= kFastMaxPages || AnyTargetPage(first, last)) return false;
+  // A plain store: a reader that still sees the ticket for a moment only treats
+  // this range as in flight a moment longer.
+  __atomic_store_n(&fast_[ticket].range, 0, __ATOMIC_RELEASE);
+  return true;
+}
+
+void Chainer::FastInvalidateFinish(int ticket, uint64_t start, uint64_t end,
+                                   uint64_t max_guest_size) {
+  ++c_.inv_fast_escalated;
+  if (ready_ && !disabled()) {
+    NoteMaxGuestSize(max_guest_size);
+    SettleRange(start, end, max_guest_size);
+  }
+  // Released under the caller's lock: whoever asks InFlight() about a target of
+  // this range either ran before the settling above (and sees the ticket) or after
+  // it (and finds the target without host code).
+  __atomic_store_n(&fast_[ticket].range, 0, __ATOMIC_SEQ_CST);
+}
+
 void Chainer::DisableAll(int reason) {
   if (!ready_ || disabled()) return;
   disable_reason_ = reason != kNotDisabled ? reason : kDisabledExternal;
+  __atomic_store_n(&fast_off_, 1, __ATOMIC_SEQ_CST);
   // By index, not through the hash: correct even on tables inherited half-updated
   // by a fork child.
   for (uint32_t i = 0; i < n_targets_; ++i) {
@@ -536,6 +711,8 @@ void Chainer::ReconcileAfterFork() {
   inflight_ = 0;
   n_ranges_ = 0;
   untracked_ = 0;
+  // Tickets held by threads that do not exist in this process.
+  for (FastSlot& s : fast_) __atomic_store_n(&s.range, 0, __ATOMIC_SEQ_CST);
 }
 
 unsigned Chainer::Audit(unsigned budget) {

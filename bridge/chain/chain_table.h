@@ -4,7 +4,9 @@
 //
 // No OS calls, no allocation (the caller hands in zero-filled memory), no locking:
 // the caller serialises every call (chain_runtime.cc holds its chain lock; the
-// host tests are single-threaded and replay interleavings step by step).
+// host tests are single-threaded and replay interleavings step by step). The one
+// exception is the lock-free front of the invalidation hooks, FastInvalidateBegin()
+// and FastInvalidateEnd(), and NoteMaxGuestSize(): any thread, any time.
 //
 // Memory it touches besides its own arena:
 //   - dispatch slots: read only, one atomic load at a time;
@@ -93,6 +95,11 @@ struct Counters {
   uint64_t unlink_writes = 0;    // rel32 stores that moved an exit off heavy code (to its stub)
   uint64_t pad_writes = 0;       // verify mode: rel32 stores retargeting an rcx pad
   uint64_t inv_untracked = 0;    // invalidations in flight beyond the range table (then any pc counts)
+  // the lock-free front (filled in by Snapshot(); inv_calls / inv_bytes / inv_max_bytes
+  // there include these calls)
+  uint64_t inv_fast = 0;           // invalidations that skipped the locked first half
+  uint64_t inv_fast_escalated = 0; // ... whose second half had to take the lock after all
+  uint64_t max_guest_seen = 0;     // widest widening seen so far (Snapshot() only)
 };
 
 struct CoreConfig {
@@ -120,6 +127,9 @@ struct CoreConfig {
   // mode on: a region is rewritten only while its slot holds one of them.
   uint64_t slot_translating = 0;
   uint64_t slot_invalidating = 0;
+  // False: FastInvalidateBegin() refuses every range, so every invalidation takes
+  // the caller's lock twice, as before the lock-free front existed.
+  bool fast_invalidate = true;
   // Tests only: called right after an exit has been written, before verify mode
   // reads it back.
   void (*test_after_write)(void* ctx, uint64_t site) = nullptr;
@@ -141,19 +151,56 @@ class Chainer {
   // those are only looked at for the tripwire. Returns the number of direct exits the
   // scanner accepted in the region.
   uint32_t BeforePublish(uint64_t pc, uint64_t slot, uint64_t code, uint32_t size, bool heavy);
-  // The translator's SetTranslatedAndUnlock has returned.
-  void AfterPublish(uint64_t pc, uint64_t slot, uint64_t code, bool heavy);
+  // The translator's SetTranslatedAndUnlock has returned. max_guest_size: the
+  // translator's max_guest_size_ as the caller sees it now, or the region's own
+  // guest size if that is larger; it is noted before anything is linked to the
+  // region (see NoteMaxGuestSize).
+  void AfterPublish(uint64_t pc, uint64_t slot, uint64_t code, bool heavy, uint64_t max_guest_size);
 
   // Around the translator's TranslationCache::InvalidateGuestRange(start, end).
   // max_guest_size is the translator's own widening of the range, read by the
   // caller just before each call.
   void BeforeInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_size);
   void AfterInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_size);
+
+  // --- the lock-free front of the two calls above -----------------------------
+  // Most invalidations cover guest pages no target was ever recorded on (a guest
+  // flushing its instruction cache line by line over code that has not run yet).
+  // For those the two halves above would find nothing to do, and these two calls
+  // establish exactly that without the caller's lock (chain_invalidate.h has the
+  // call order, NOTES.md section 7 the argument):
+  //
+  //   ticket = FastInvalidateBegin(start, end, max_guest_size)   any thread, no lock
+  //     kFastOff      chaining is off for good: just call the translator;
+  //     kFastRefused  take the locked path (BeforeInvalidate / AfterInvalidate);
+  //     >= 0          no target was ever recorded on the pages of the widened range,
+  //                   and the range is now published as "in flight";
+  //   ... the translator's InvalidateGuestRange ...
+  //   FastInvalidateEnd(ticket, ...)                             same thread, no lock
+  //     true          still none: done, the ticket is released;
+  //     false         a target was recorded there meanwhile: the caller takes its
+  //                   lock and calls FastInvalidateFinish(ticket, ...), which does
+  //                   what AfterInvalidate does and releases the ticket.
+  static constexpr int kFastSlots = 16;             // tickets that can be out at once
+  static constexpr uint64_t kFastMaxBytes = 0xffff; // longest range a ticket describes
+  static constexpr uint64_t kFastMaxPages = 32;     // most pages a ticket is checked for
+  enum : int { kFastRefused = -1, kFastOff = -2 };
+  int FastInvalidateBegin(uint64_t start, uint64_t end, uint64_t max_guest_size);
+  bool FastInvalidateEnd(int ticket, uint64_t start, uint64_t end, uint64_t max_guest_size);
+  void FastInvalidateFinish(int ticket, uint64_t start, uint64_t end, uint64_t max_guest_size);
+
   // The translator's max_guest_size_ as the caller sees it now (it only grows);
   // read before BeforePublish and Audit so that "is pc inside an invalidation in
-  // flight" uses at least the widening the translator used.
+  // flight" uses at least the widening the translator used, and after the
+  // translator has published a heavy region, before AfterPublish links it, so that
+  // the lock-free front widens by at least the size of anything that is linked.
+  // Any thread, with or without the caller's lock.
   void NoteMaxGuestSize(uint64_t max_guest_size) {
-    if (max_guest_size > max_guest_seen_) max_guest_seen_ = max_guest_size;
+    uint64_t seen = __atomic_load_n(&max_guest_seen_, __ATOMIC_RELAXED);
+    while (max_guest_size > seen &&
+           !__atomic_compare_exchange_n(&max_guest_seen_, &seen, max_guest_size, true,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+    }
   }
 
   // Stops everything for good: every exit goes back to its stub, nothing is
@@ -172,9 +219,15 @@ class Chainer {
   // disables everything. Returns the number of targets looked at.
   unsigned Audit(unsigned budget);
 
+  // What the locked calls counted. The invalidations that went through the
+  // lock-free front are not in here; Snapshot() adds them.
   const Counters& counters() const { return c_; }
+  // counters() plus the lock-free front's share of inv_calls / inv_bytes /
+  // inv_max_bytes, inv_fast and max_guest_seen. Caller holds its lock.
+  Counters Snapshot() const;
   int mode() const { return cfg_.mode; }
-  unsigned invalidations_in_flight() const { return inflight_; }
+  // Invalidations between their two halves, on either path.
+  unsigned invalidations_in_flight() const;
   uint64_t unlink_writes() const { return c_.unlink_writes; }
 
   // --- introspection for tests ---------------------------------------------
@@ -209,6 +262,9 @@ class Chainer {
   uint64_t LinkDest(const Target* t) const;
   bool PreparePad(Target* t);
   bool InFlight(uint64_t pc) const;
+  void SettleRange(uint64_t start, uint64_t end, uint64_t max_guest_size);
+  void MarkPage(uint64_t page);
+  bool AnyTargetPage(uint64_t first_page, uint64_t last_page) const;
   void RewriteExit(uint64_t code, const ExitSite& exit);
   void PointSitesAt(Target* t, uint64_t dest, bool off_heavy);
   void Unlink(Target* t);
@@ -227,7 +283,25 @@ class Chainer {
   Range ranges_[kMaxRanges] = {};
   unsigned n_ranges_ = 0;
   unsigned untracked_ = 0;
-  uint64_t max_guest_seen_ = 0;
+  uint64_t max_guest_seen_ = 0;  // atomic, see NoteMaxGuestSize()
+
+  // The lock-free front. A ticket is one word: 0 = free, otherwise
+  // (start << 16) | (end - start), written whole by one compare-and-swap and read
+  // whole by InFlight(), so a reader never sees half a range. The three counters
+  // are written only by the thread holding the ticket.
+  struct alignas(64) FastSlot {
+    uint64_t range;
+    uint64_t calls;
+    uint64_t bytes;
+    uint64_t max_bytes;
+  };
+  FastSlot fast_[kFastSlots] = {};
+  int fast_off_ = 0;  // atomic; set by DisableAll(): FastInvalidateBegin() answers kFastOff
+  // One bit per guest page hash, set (never cleared) before the first target on
+  // that page becomes visible anywhere else. A clear bit therefore means: no
+  // target on this page has ever been created, linked or given host code.
+  uint64_t* page_filter_ = nullptr;
+  uint32_t filter_mask_ = 0;
 
   uint32_t* buckets_ = nullptr;       // pc hash -> target index + 1
   uint32_t* page_buckets_ = nullptr;  // guest page hash -> first target index + 1

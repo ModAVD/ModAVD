@@ -126,7 +126,7 @@ class DumpWorld {
     const uint32_t accepted = core.BeforePublish(pc, SlotAddr(pc), p.code,
                                                  static_cast<uint32_t>(p.image.size()), true);
     SetSlot(pc, p.code);
-    core.AfterPublish(pc, SlotAddr(pc), p.code, true);
+    core.AfterPublish(pc, SlotAddr(pc), p.code, true, 0);
     return accepted;
   }
 
