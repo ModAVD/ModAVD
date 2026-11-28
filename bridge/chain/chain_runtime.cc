@@ -690,8 +690,7 @@ bool WriteGotSlot(uintptr_t slot, void* value) {
 
 // Reserves the window: address space only, nothing is committed and nothing is
 // accessible until a block is handed out.
-bool ReserveWindow(int window_mb, uint64_t stub_bytes) {
-  const uint64_t total = static_cast<uint64_t>(window_mb) << 20;
+bool ReserveWindow(uint64_t total, uint64_t stub_bytes) {
   void* p = mmap(nullptr, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (p == MAP_FAILED) return false;
   if (!g_window.Init(reinterpret_cast<uint64_t>(p), total, stub_bytes)) {
@@ -855,15 +854,15 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
   in.requested = requested;
   in.fork_mark = mark != nullptr;
   // Stubs from stage 2 on; in verify mode at stage 3 an rcx pad per target as well,
-  // right above them (review-abi P2-3).
-  uint64_t stub_bytes = 0, pad_bytes = 0;
-  if (requested >= 2) stub_bytes = static_cast<uint64_t>(kMaxTargets) * modavd_chain::kStubLen;
-  if (requested >= 3 && g_verify != 0) pad_bytes = static_cast<uint64_t>(kMaxTargets) * modavd_chain::kPadLen;
+  // right above them (review-abi P2-3). Everything follows from window_mb.
   const int window_mb = PropInt("modavd.chain.window_mb", modavd_chain::kDefaultWindowMb,
                                 modavd_chain::kMinWindowMb, modavd_chain::kMaxWindowMb);
+  const modavd_chain::WindowPlan plan =
+      modavd_chain::PlanWindow(window_mb, requested, g_verify != 0, kMaxTargets);
+  const uint64_t stub_bytes = plan.stub_bytes, pad_bytes = plan.pad_bytes;
   int window_errno = 0;
   if (requested >= 1) {
-    in.window = ReserveWindow(window_mb, stub_bytes + pad_bytes);
+    in.window = ReserveWindow(plan.total_bytes, stub_bytes + pad_bytes);
     if (!in.window) window_errno = errno;
   }
   if (requested >= 2 && in.window) {

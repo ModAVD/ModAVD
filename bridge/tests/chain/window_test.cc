@@ -5,6 +5,8 @@
 #include <memory>
 #include <thread>
 
+#include "../../chain/chain_config.h"
+#include "../../chain/chain_patch.h"
 #include "../../chain/chain_window.h"
 #include "chain_test.h"
 #include "fake_world.h"
@@ -119,6 +121,54 @@ CHAIN_TEST(stage1_tables_count_regions_outside_the_window_and_write_nothing) {
     CHECK(memcmp(reinterpret_cast<const void*>(r.code), r.emitted.data(), r.size) == 0);
   }
   w->CheckExitsAgreeWithSlots();
+}
+
+CHAIN_TEST(every_window_size_the_property_allows_keeps_everything_in_reach) {
+  // modavd.chain.window_mb can be any whole number of MiB from 32 to 2040. For each
+  // one, at every stage and in verify mode: the layout is accepted, and the
+  // longest jumps the chainer can ever write still fit a rel32 — from the first
+  // byte of code to the last stub and the last rcx pad, and from the last exit and
+  // the last pad back to the first byte of code.
+  constexpr uint32_t kTargets = 1u << 19;
+  const uint64_t base = 0x7e9000000000ull;
+  int sizes = 0;
+  for (int mb = modavd_chain::kMinWindowMb; mb <= modavd_chain::kMaxWindowMb; ++mb) {
+    ++sizes;
+    for (int stage = 1; stage <= modavd_chain::kMaxStage; ++stage) {
+      for (bool verify : {false, true}) {
+        const modavd_chain::WindowPlan p = modavd_chain::PlanWindow(mb, stage, verify, kTargets);
+        Window w;
+        if (!w.Init(base, p.total_bytes, p.stub_bytes + p.pad_bytes)) {
+          CHECK(false);
+          continue;
+        }
+        CHECK_EQ(w.end - w.begin, static_cast<uint64_t>(mb) << 20);
+        CHECK_EQ(w.code_end, w.end - p.stub_bytes - p.pad_bytes);
+        CHECK(w.capacity() >= uint64_t{16} << 20);
+        if (stage < 2) continue;
+        const uint64_t first_exit = w.begin;                         // an exit in the first code byte
+        const uint64_t last_exit = w.code_end - modavd_chain::kExitLen;
+        const uint64_t last_stub = w.code_end + p.stub_bytes - modavd_chain::kStubLen;
+        uint8_t exit_bytes[modavd_chain::kExitLen];
+        CHECK(modavd_chain::EncodeExit(exit_bytes, first_exit, last_stub));
+        CHECK(modavd_chain::EncodeExit(exit_bytes, last_exit, w.code_end));   // to the first stub
+        CHECK(modavd_chain::EncodeExit(exit_bytes, last_exit, w.begin));      // linked to the first region
+        CHECK(modavd_chain::EncodeExit(exit_bytes, first_exit, last_exit));   // linked to the last one
+        if (p.pad_bytes != 0) {
+          const uint64_t last_pad = w.end - modavd_chain::kPadLen;
+          uint8_t pad_bytes[modavd_chain::kPadLen];
+          CHECK(modavd_chain::EncodeExit(exit_bytes, first_exit, last_pad));
+          CHECK(modavd_chain::EncodePad(pad_bytes, last_pad, modavd_chain::kRcxPoison, w.begin));
+          CHECK(modavd_chain::EncodePad(pad_bytes, w.code_end + p.stub_bytes,
+                                        modavd_chain::kRcxPoison, last_exit));
+        }
+      }
+    }
+  }
+  CHECK_EQ(sizes, 2009);
+  // One page more than the limit of the window arithmetic is refused outright.
+  Window too_long;
+  CHECK(!too_long.Init(base, kWindowMaxBytes + kWindowPage, 8ull << 20));
 }
 
 int main() { return RunAll("window_test"); }

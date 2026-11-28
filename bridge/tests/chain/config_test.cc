@@ -157,4 +157,27 @@ CHAIN_TEST(an_impossible_request_runs_at_stage_zero) {
   CHECK_EQ(DecideStage(in).stage, 0);
 }
 
+CHAIN_TEST(window_plan_follows_the_property_stage_and_verify_mode) {
+  constexpr uint32_t kTargets = 1u << 19;  // chain_runtime.cc's kMaxTargets
+  // Out of range is clamped, as IntFromProperty does before it gets here.
+  CHECK_EQ(PlanWindow(1, 1, false, kTargets).total_bytes, uint64_t{kMinWindowMb} << 20);
+  CHECK_EQ(PlanWindow(99999, 1, false, kTargets).total_bytes, uint64_t{kMaxWindowMb} << 20);
+  for (int mb : {kMinWindowMb, 33, 100, 777, kDefaultWindowMb, 2039, kMaxWindowMb}) {
+    for (int stage = 0; stage <= kMaxStage; ++stage) {
+      for (bool verify : {false, true}) {
+        const WindowPlan p = PlanWindow(mb, stage, verify, kTargets);
+        CHECK_EQ(p.total_bytes, static_cast<uint64_t>(mb) << 20);
+        CHECK_EQ(p.stub_bytes, stage >= 2 ? uint64_t{8} << 20 : 0);
+        CHECK_EQ(p.pad_bytes, stage >= 3 && verify ? uint64_t{8} << 20 : 0);
+        // At least as much room for code as for stubs and pads, also at the minimum.
+        CHECK(p.total_bytes - p.stub_bytes - p.pad_bytes >= p.stub_bytes + p.pad_bytes);
+        CHECK(p.total_bytes - p.stub_bytes - p.pad_bytes >= uint64_t{16} << 20);
+      }
+    }
+  }
+  // A target count that is not a whole number of pages of stubs is rounded up.
+  CHECK_EQ(PlanWindow(64, 3, true, 1000).stub_bytes, 16384);
+  CHECK_EQ(PlanWindow(64, 3, true, 1000).pad_bytes, 16384);
+}
+
 int main() { return chain_test::RunAll("config_test"); }

@@ -7,7 +7,10 @@
 #define MODAVD_BRIDGE_CHAIN_CHAIN_CONFIG_H_
 
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
+
+#include "chain_patch.h"
 
 namespace modavd_chain {
 
@@ -18,6 +21,29 @@ constexpr int kDefaultWindowMb = 1024;
 constexpr int kMinWindowMb = 32;
 constexpr int kMaxWindowMb = 2040;
 constexpr int kMaxStatsSec = 3600;
+
+// How a window of modavd.chain.window_mb MiB is laid out for the stage a process
+// asks for (chain_window.h draws it): everything follows from the property, so any
+// value in [kMinWindowMb, kMaxWindowMb] gives a window whose every address is
+// within rel32 of every other, stubs and pads included (window_test.cc walks the
+// whole range).
+struct WindowPlan {
+  uint64_t total_bytes = 0;  // the reservation
+  uint64_t stub_bytes = 0;   // at its top: one stub per target, from stage 2 on
+  uint64_t pad_bytes = 0;    // above the stubs: one rcx pad per target, stage 3 in verify mode
+};
+inline WindowPlan PlanWindow(int window_mb, int requested_stage, bool verify, uint32_t max_targets) {
+  WindowPlan p;
+  const int mb = window_mb < kMinWindowMb ? kMinWindowMb
+                                          : (window_mb > kMaxWindowMb ? kMaxWindowMb : window_mb);
+  p.total_bytes = static_cast<uint64_t>(mb) << 20;
+  const auto whole_pages = [](uint64_t bytes) { return (bytes + 0xfff) & ~uint64_t{0xfff}; };
+  if (requested_stage >= 2) p.stub_bytes = whole_pages(static_cast<uint64_t>(max_targets) * kStubLen);
+  if (requested_stage >= 3 && verify) {
+    p.pad_bytes = whole_pages(static_cast<uint64_t>(max_targets) * kPadLen);
+  }
+  return p;
+}
 
 // A plain decimal number, nothing else. False for empty, signs, spaces, junk.
 inline bool ParseDecimal(const char* value, int* out) {
