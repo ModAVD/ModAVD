@@ -1,0 +1,19 @@
+{
+  "ddk_release": "20260828",
+  "image_base_url": "https://dl.google.com/android/repository/sys-img/google_apis/",
+  "targets": [
+    {
+      "id": "a14-api34-6.1",
+      "label": "Android 14 (API 34) Google APIs x86_64",
+      "api_level": "34",
+      "kmi": "android14-6.1",
+      "build_id": "9964412",
+      "kernel_release": "6.1.23-android14-4-00257-g7e35917775b8-ab9964412",
+      "probe_image": "x86_64-34_r14.zip",
+      "patches": [
+        "x86_64-seccomp-skip.patch",
+        "x86_64-do_syscall_64-fallback.patch"
+      ]
+    }
+  ]
+}
