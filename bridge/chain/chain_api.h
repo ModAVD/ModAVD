@@ -7,12 +7,14 @@
 // jumps. It is experimental and OFF unless the properties say otherwise:
 //
 //   modavd.chain            0 / 1   master switch (default 0)
-//   modavd.chain.stage      0..3    how far the hooks may go (default 0)
+//   modavd.chain.stage      0..3    how far the hooks may go (default 0; anything else is 0)
 //   modavd.chain.target     comma-separated package names (default: none)
-//   modavd.chain.window_mb  size of the code-pool window in MiB (default 1024)
-//   modavd.chain.verify     0 / 1   extra self-checks (default 0)
+//   modavd.chain.window_mb  size of the code-pool window in MiB, 32..2040 (default 1024)
+//   modavd.chain.verify     0 / 1   extra self-checks and rcx-poisoning pads (default 0)
 //   modavd.chain.stats_sec  N       one "modavd_chain" logcat line every N seconds (0: none)
-//   modavd.chain.disable    1       running processes stop chaining (see NOTES)
+//   modavd.chain.disable    1       running processes stop chaining; new ones do not start
+//
+// modavd.chain and modavd.chain.verify are read when zygote starts.
 #ifndef MODAVD_BRIDGE_CHAIN_CHAIN_API_H_
 #define MODAVD_BRIDGE_CHAIN_CHAIN_API_H_
 
