@@ -46,6 +46,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -227,38 +228,81 @@ constexpr uint64_t kSyncSignals = (1ull << (SIGSEGV - 1)) | (1ull << (SIGBUS - 1
                                   (1ull << (SIGILL - 1)) | (1ull << (SIGFPE - 1)) |
                                   (1ull << (SIGTRAP - 1)) | (1ull << (SIGABRT - 1));
 
+// A fork child was recognised. Both callbacks below run inside the chain lock's own
+// bookkeeping, where nothing may be logged: they leave a note, and the publication
+// hook prints the "fork:" line (and, with stats on, the child's first "st" line) on
+// its way out, holding nothing.
+enum { kNoteGuardedChild = 1, kNoteAdoptedChild = 2 };
+int g_note_fork = 0;      // one of the two above, 0 = nothing owed
+int g_note_fork_dis = 0;  // the disable reason at that moment
+int64_t g_next_tick_ms = 0;
+int64_t g_next_stats_ms = 0;
+int64_t g_stats_gap_ms = 0;
+
+void NoteForkChild(int kind) {
+  __atomic_store_n(&g_note_fork_dis, CoreOn() ? g_core.disable_reason() : 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_note_fork, kind, __ATOMIC_RELEASE);
+  // Its own lines, soon: a child that lives for a second would otherwise never
+  // print one.
+  __atomic_store_n(&g_stats_gap_ms, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_next_stats_ms, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_next_tick_ms, 0, __ATOMIC_RELEASE);
+}
+
 void OnAdopt() {
   // A copy of our process that did not come through a fork handler holding the
   // lock (a guest clone() in a process the companion's guard is not installed
   // in): reset, send every exit back to its stub, stay off.
   if (CoreOn()) g_core.DisableAll(modavd_chain::kDisabledUnknownFork);
   Bump(&g_n.unknown_fork);
+  NoteForkChild(kNoteAdoptedChild);
 }
 
 void OnSettle() {
   if (CoreOn() && g_core.invalidations_in_flight() != 0) g_core.ReconcileAfterFork();
+  NoteForkChild(kNoteGuardedChild);
 }
 
 class Held {
  public:
   Held() {
-    const uint64_t block = ~kSyncSignals;
-    syscall(SYS_rt_sigprocmask, SIG_BLOCK, &block, &saved_, sizeof(uint64_t));
+    Block();
     g_cl.Lock(&OnAdopt);
+    held_ = true;
     unlinks_ = g_core.unlink_writes();
   }
+  // For the line printed when the process exits: never waits for long and never
+  // adopts. held() says whether the tables may be read.
+  struct AtExitTag {};
+  explicit Held(AtExitTag) {
+    Block();
+    for (int i = 0; i < 200 && !held_ && g_cl.OwnProcess(); ++i) {
+      held_ = g_cl.RawTryLock();
+      if (!held_) sched_yield();
+    }
+    if (held_) unlinks_ = g_core.unlink_writes();
+  }
   ~Held() {
-    const bool moved = g_core.unlink_writes() != unlinks_;
-    g_cl.Unlock();
+    bool moved = false;
+    if (held_) {
+      moved = g_core.unlink_writes() != unlinks_;
+      g_cl.Unlock();
+    }
     syscall(SYS_rt_sigprocmask, SIG_SETMASK, &saved_, nullptr, sizeof(uint64_t));
     if (moved) SyncCores();
   }
   Held(const Held&) = delete;
   Held& operator=(const Held&) = delete;
+  bool held() const { return held_; }
 
  private:
+  void Block() {
+    const uint64_t block = ~kSyncSignals;
+    syscall(SYS_rt_sigprocmask, SIG_BLOCK, &block, &saved_, sizeof(uint64_t));
+  }
   uint64_t saved_ = 0;
   uint64_t unlinks_ = 0;
+  bool held_ = false;
 };
 
 void AtforkPrepare() {
@@ -342,9 +386,11 @@ EmitCell* EmitCellFor(int tid, bool create) {
 // The once-a-second chores, run by the publication hook when it finds them due,
 // on its way out.
 // ---------------------------------------------------------------------------
-int64_t g_next_tick_ms = 0;
-int64_t g_next_stats_ms = 0;
 int64_t g_enabled_ms = 0;
+// The first summary lines come early (a quarter of a second after the process was
+// enabled, then at twice the gap each time) until the gap reaches
+// modavd.chain.stats_sec: a process that lives for a second still leaves a line.
+constexpr int64_t kFirstStatsGapMs = 250;
 
 int64_t NowMs() {
   timespec ts;
@@ -352,15 +398,29 @@ int64_t NowMs() {
   return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
 }
 
-void LogStats(int64_t now) {
+// at_exit: 0 for the periodic line; 1 when the process is exiting (the line then
+// ends in exit=1, or exit=2 when the tables could not be read without waiting and
+// the fields that come from them are 0).
+void LogStats(int64_t now, int at_exit) {
   modavd_chain::Counters c;
   bool disabled = false;
   int reason = 0;
   if (CoreOn()) {
-    Held held;
-    c = g_core.counters();
-    disabled = g_core.disabled();
-    reason = g_core.disable_reason();
+    if (at_exit == 0) {
+      Held held;
+      c = g_core.counters();
+      disabled = g_core.disabled();
+      reason = g_core.disable_reason();
+    } else {
+      Held held{Held::AtExitTag()};
+      if (held.held()) {
+        c = g_core.counters();
+        disabled = g_core.disabled();
+        reason = g_core.disable_reason();
+      } else {
+        at_exit = 2;
+      }
+    }
   }
   // One line, key=value, stable order. Documented in NOTES.md.
   CHAIN_LOG(
@@ -376,7 +436,7 @@ void LogStats(int64_t now) {
       " trip=%llu/%llu selfmis=%llu conflict=%llu"
       " chk=%llu"
       " aud=%llu/%llu emit=%llu/%llu/%llu lockheavy=%llu unl=%llu"
-      " ftc=%llu ufork=%llu fgu=%llu live=%llu sync=%llu/%llu padw=%llu untr=%llu",
+      " ftc=%llu ufork=%llu fgu=%llu live=%llu sync=%llu/%llu padw=%llu untr=%llu%s",
       KernelPid(), static_cast<long long>((now - g_enabled_ms) / 1000), g_stage,
       disabled ? reason : 0,
       (unsigned long long)Peek(&g_n.set_heavy), (unsigned long long)Peek(&g_n.set_light),
@@ -415,7 +475,26 @@ void LogStats(int64_t now) {
       (unsigned long long)Peek(&g_n.foreign_tc), (unsigned long long)Peek(&g_n.unknown_fork),
       (unsigned long long)Peek(&g_n.fork_gave_up), (unsigned long long)c.published_live,
       (unsigned long long)Peek(&g_n.sync_calls), (unsigned long long)Peek(&g_n.sync_fail),
-      (unsigned long long)c.pad_writes, (unsigned long long)c.inv_untracked);
+      (unsigned long long)c.pad_writes, (unsigned long long)c.inv_untracked,
+      at_exit == 0 ? "" : (at_exit == 1 ? " exit=1" : " exit=2"));
+}
+
+// The line a recognised fork child owes (see NoteForkChild). Holding nothing.
+void FlushNotes() {
+  if (__atomic_load_n(&g_note_fork, __ATOMIC_ACQUIRE) == 0) return;
+  const int kind = __atomic_exchange_n(&g_note_fork, 0, __ATOMIC_ACQ_REL);
+  if (kind == 0) return;
+  const int saved_errno = errno;
+  // guarded=1: the fork went through a handler that held the chain lock (the
+  // companion's guard or our own atfork handler); the tables are a consistent copy
+  // and chaining goes on. guarded=0: it did not; this process took the state over
+  // by turning chaining off (dis=6).
+  CHAIN_LOG("fork: pid=%d ppid=%d guarded=%d dis=%d ufork=%llu fgu=%llu stage=%d",
+            KernelPid(), static_cast<int>(syscall(SYS_getppid)),
+            kind == kNoteGuardedChild ? 1 : 0, __atomic_load_n(&g_note_fork_dis, __ATOMIC_RELAXED),
+            (unsigned long long)Peek(&g_n.unknown_fork), (unsigned long long)Peek(&g_n.fork_gave_up),
+            g_stage);
+  errno = saved_errno;
 }
 
 // Called only by the publication hook, holding nothing (review-conc C6: not from
@@ -443,12 +522,32 @@ void Tick() {
       g_core.Audit(4096);
     }
   }
-  if (g_stats_sec > 0 && now >= __atomic_load_n(&g_next_stats_ms, __ATOMIC_RELAXED)) {
-    __atomic_store_n(&g_next_stats_ms, now + static_cast<int64_t>(g_stats_sec) * 1000,
-                     __ATOMIC_RELAXED);
-    LogStats(now);
+  if (g_stats_sec > 0) {
+    const int64_t full_gap = static_cast<int64_t>(g_stats_sec) * 1000;
+    if (now >= __atomic_load_n(&g_next_stats_ms, __ATOMIC_RELAXED)) {
+      const int64_t gap = modavd_chain::NextStatsGapMs(
+          __atomic_load_n(&g_stats_gap_ms, __ATOMIC_RELAXED), kFirstStatsGapMs, full_gap);
+      __atomic_store_n(&g_stats_gap_ms, gap, __ATOMIC_RELAXED);
+      __atomic_store_n(&g_next_stats_ms, now + gap, __ATOMIC_RELAXED);
+      LogStats(now, 0);
+    }
+    // While the lines are still closer together than a second, look again in time
+    // for the next one.
+    const int64_t next_stats = __atomic_load_n(&g_next_stats_ms, __ATOMIC_RELAXED);
+    if (next_stats < now + 1000) {
+      __atomic_store_n(&g_next_tick_ms, next_stats > now ? next_stats : now + 1, __ATOMIC_RELEASE);
+    }
   }
   errno = saved_errno;
+}
+
+// exit() in this process (a Java System.exit, a host library calling exit): the
+// last summary line. A process that ends in the guest's _exit, or is killed, never
+// gets here; the early lines above are what such a process leaves.
+void AtExit() {
+  if (!Active()) return;
+  FlushNotes();
+  if (g_stats_sec > 0) LogStats(NowMs(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -515,6 +614,7 @@ void WrapSetTranslatedAndUnlock(void* tc, uint64_t pc, void* entry, uint32_t gue
     }
     errno = saved_errno;
   }
+  FlushNotes();
   Tick();
 }
 
@@ -925,19 +1025,24 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
   }
   g_stage = d.stage;
   g_enabled_ms = NowMs();
-  g_next_tick_ms = g_enabled_ms + 1000;
-  g_next_stats_ms = g_enabled_ms + static_cast<int64_t>(g_stats_sec) * 1000;
+  g_stats_gap_ms = 0;
+  g_next_stats_ms = g_enabled_ms +
+                    modavd_chain::NextStatsGapMs(0, kFirstStatsGapMs,
+                                                 static_cast<int64_t>(g_stats_sec) * 1000);
+  g_next_tick_ms = g_stats_sec > 0 ? g_next_stats_ms : g_enabled_ms + 1000;
   __atomic_store_n(&g_sync_core, d.stage >= 3 && in.sync_core ? 1 : 0, __ATOMIC_RELEASE);
   __atomic_store_n(&g_window_on, in.window && d.stage >= 1 ? 1 : 0, __ATOMIC_RELEASE);
   __atomic_store_n(&g_core_on, core ? 1 : 0, __ATOMIC_RELEASE);
   __atomic_store_n(&g_active, 1, __ATOMIC_RELEASE);
+  // The last summary line, for the exits that go through exit() (see AtExit).
+  const int atexit_rc = g_stats_sec > 0 ? atexit(&AtExit) : 0;
   CHAIN_LOG("enable: pid=%d pkg=%s stage=%d verify=%d stats_sec=%d tables=%d mark=%d "
-            "sync_core=%d amd=%d rcx_pads=%d window=%p+%lluM code_end=%p",
+            "sync_core=%d amd=%d rcx_pads=%d window=%p+%lluM code_end=%p atexit=%d",
             pid, package, d.stage, g_verify, g_stats_sec, core ? 1 : 0, mark != nullptr ? 1 : 0,
             g_sync_core, in.vendor_amd ? 1 : 0, d.stage >= 3 && pad_bytes != 0 ? 1 : 0,
             reinterpret_cast<void*>(g_window.begin),
             static_cast<unsigned long long>((g_window.end - g_window.begin) >> 20),
-            reinterpret_cast<void*>(g_window.code_end));
+            reinterpret_cast<void*>(g_window.code_end), atexit_rc);
   return 1;
 }
 

@@ -82,6 +82,16 @@ inline bool IsOne(const char* value) {
   return value != nullptr && value[0] == '1' && value[1] == '\0';
 }
 
+// The summary lines of a process come early at first and then thin out: the gap
+// to the next line, given the gap before the one printed now (0: this was the
+// first). `first` after the first line, then twice as long each time, never more
+// than `full` (modavd.chain.stats_sec).
+inline int64_t NextStatsGapMs(int64_t current, int64_t first, int64_t full) {
+  if (full <= 0) return 0;
+  const int64_t next = current <= 0 ? first : current * 2;
+  return next > full ? full : next;
+}
+
 // Exact match against one entry of a comma-separated list.
 inline bool OnList(const char* list, const char* name) {
   if (list == nullptr || name == nullptr) return false;

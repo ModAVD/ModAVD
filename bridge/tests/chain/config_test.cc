@@ -157,6 +157,28 @@ CHAIN_TEST(an_impossible_request_runs_at_stage_zero) {
   CHECK_EQ(DecideStage(in).stage, 0);
 }
 
+CHAIN_TEST(summary_lines_come_early_and_thin_out_to_the_configured_gap) {
+  // stats_sec=60: 0.25 s after enable, then 0.25, 0.5, 1, 2, ... 32, 60, 60 s apart.
+  int64_t gap = 0, at = NextStatsGapMs(0, 250, 60000);
+  CHECK_EQ(at, 250);
+  const int64_t want[] = {250, 500, 1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000};
+  for (int64_t w : want) {
+    gap = NextStatsGapMs(gap, 250, 60000);
+    CHECK_EQ(gap, w);
+  }
+  // stats_sec=1 and a first gap that is already longer than the full one.
+  CHECK_EQ(NextStatsGapMs(0, 250, 1000), 250);
+  CHECK_EQ(NextStatsGapMs(250, 250, 1000), 500);
+  CHECK_EQ(NextStatsGapMs(500, 250, 1000), 1000);
+  CHECK_EQ(NextStatsGapMs(1000, 250, 1000), 1000);
+  CHECK_EQ(NextStatsGapMs(0, 250, 100), 100);
+  // Stats off (or a nonsense value): no gap at all.
+  CHECK_EQ(NextStatsGapMs(0, 250, 0), 0);
+  CHECK_EQ(NextStatsGapMs(500, 250, 0), 0);
+  CHECK_EQ(NextStatsGapMs(0, 250, -1), 0);
+  CHECK_EQ(NextStatsGapMs(500, 250, -60000), 0);
+}
+
 CHAIN_TEST(window_plan_follows_the_property_stage_and_verify_mode) {
   constexpr uint32_t kTargets = 1u << 19;  // chain_runtime.cc's kMaxTargets
   // Out of range is clamped, as IntFromProperty does before it gets here.
