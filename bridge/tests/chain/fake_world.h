@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <functional>
 #include <map>
 #include <set>
 #include <vector>
@@ -64,6 +65,10 @@ class World {
   uint64_t publish_locks = 0;
   bool last_locked = false;
   bool last_disabled = false;
+  // Another "thread"'s steps, run once inside the next AfterPublish() that reaches
+  // `in_after_publish_point` (chain_table.h, test_in_after_publish), then cleared.
+  std::function<void()> in_after_publish;
+  int in_after_publish_point = 0;
 
   // mode: a modavd_chain::Mode value.
   // poison: verify mode's rcx pads (link mode only).
@@ -97,7 +102,9 @@ class World {
     cfg.slot_translating = Translating();
     cfg.slot_invalidating = Invalidating();
     cfg.test_after_write = &World::AfterWrite;
+    cfg.test_in_after_publish = &World::InAfterPublish;
     cfg.test_ctx = this;
+    in_after_publish = nullptr;
     corrupt_write_ = 0;
     writes_ = 0;
     cfg.scan.text_begin = reinterpret_cast<uint64_t>(text_);
@@ -374,6 +381,18 @@ class World {
     }
   }
 
+  // Exits that jump straight to code their target's slot does not hold (any more).
+  size_t CountStaleDirect() const {
+    size_t n = 0;
+    for (const Region& r : regions) {
+      for (size_t i = 0; i < r.sites.size(); ++i) {
+        const Landing l = Follow(r.sites[i]);
+        if (l.via == Via::kDirect && l.host != slots_[(r.site_pcs[i] - kGuestBase) / 4]) ++n;
+      }
+    }
+    return n;
+  }
+
   size_t CountVia(Via via) const {
     size_t n = 0;
     for (const Region& r : regions) {
@@ -450,6 +469,13 @@ class World {
   static void AfterWrite(void* ctx, uint64_t site) {
     World* w = static_cast<World*>(ctx);
     if (++w->writes_ == w->corrupt_write_) reinterpret_cast<uint8_t*>(site)[11] ^= 0x01;
+  }
+  static void InAfterPublish(void* ctx, int point) {
+    World* w = static_cast<World*>(ctx);
+    if (!w->in_after_publish || point != w->in_after_publish_point) return;
+    std::function<void()> steps = std::move(w->in_after_publish);
+    w->in_after_publish = nullptr;
+    steps();
   }
   static void Append64(std::vector<uint8_t>* b, uint64_t v) {
     for (int i = 0; i < 8; ++i) b->push_back(static_cast<uint8_t>(v >> (8 * i)));

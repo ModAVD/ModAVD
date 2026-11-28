@@ -81,6 +81,14 @@ struct ScanStats {
 size_t ScanExits(const uint8_t* code, size_t size, const ScanParams& params, ExitSite* out,
                  size_t cap, ScanStats* stats, size_t* cursor = nullptr);
 
+// For an exit ScanExits() accepted from [code, code + size) earlier: whether the
+// bytes in front of it still name site.pc the way they did (R2 for site.shape,
+// including the literal of the signal-check shape). The 12 bytes of the exit
+// itself are not looked at here, and neither is R4 (it depends on the translation
+// table, not on these bytes).
+bool AnchorStillNames(const uint8_t* code, size_t size, const ScanParams& params,
+                      const ExitSite& site);
+
 }  // namespace modavd_chain
 
 #endif  // MODAVD_BRIDGE_CHAIN_CHAIN_SCAN_H_

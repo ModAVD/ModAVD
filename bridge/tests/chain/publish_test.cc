@@ -473,7 +473,9 @@ CHAIN_TEST(turned_off_part_way_counts_what_the_walk_counted) {
 }
 
 CHAIN_TEST(a_scan_whose_bytes_changed_is_not_used) {
-  for (int variant = 0; variant < 3; ++variant) {
+  // Exit 0 and 2 are adjacent to their movabs $pc, exit 1 has the signal check in
+  // between (pc 31 bytes in front of the 48 B9, the literal 8 bytes in front).
+  for (int variant = 0; variant < 9; ++variant) {
     Pair p;
     CHECK(p.Init(modavd_chain::kModeRewrite, true, false, true));
     const std::vector<ExitSpec> exits = {{World::Pc(20), false}, {World::Pc(21), true}, {World::Pc(22), false}};
@@ -487,13 +489,23 @@ CHAIN_TEST(a_scan_whose_bytes_changed_is_not_used) {
         CHECK_EQ(scan.n, 3u);
       }
       // What cannot happen in the process: the region changes after it was scanned.
-      uint8_t* site = reinterpret_cast<uint8_t*>(region.sites[1]);
+      const int which = variant == 3 ? 0 : variant == 6 ? 2 : 1;
+      uint8_t* site = reinterpret_cast<uint8_t*>(region.sites[which]);
       if (variant == 0) memset(site, 0x90, 12);                  // the exit is gone
       if (variant == 1) {                                         // it names another slot now
         const uint64_t other = w.SlotAddr(World::Pc(40));
         memcpy(site + 2, &other, 8);
       }
       if (variant == 2) site[11] = 0x20;                          // not a jmp *(%rcx) any more
+      // The exit's own 12 bytes as they were; what names its pc is not:
+      if (variant == 3 || variant == 4) {                         // another pc
+        const uint64_t other = World::Pc(41);
+        memcpy(site - (variant == 3 ? 8 : 31), &other, 8);
+      }
+      if (variant == 5) memset(site - 8, 0, 8);                   // a literal outside the text
+      if (variant == 6) site[-10] = 0x90;                         // no movabs $pc in front any more
+      if (variant == 7) site[-20] = 0x90;                         // not the signal check any more
+      if (variant == 8) site[-33] = 0x90;                         // no movabs $pc in front of the check
       uint32_t& accepted = &w == p.on.get() ? accepted_on : accepted_off;
       accepted = w.core.BeforePublish(region.pc, w.SlotAddr(region.pc), region.code, region.size, true,
                                       &w == p.on.get() ? &scan : nullptr);
@@ -504,6 +516,12 @@ CHAIN_TEST(a_scan_whose_bytes_changed_is_not_used) {
         for (uint8_t b : now) CHECK_EQ(b, 0x90);
       }
       if (variant == 2) CHECK_EQ(now[11], 0x20);
+      if (variant >= 3) {
+        uint64_t imm = 0;
+        CHECK(modavd_chain::DecodeExit(now, region.sites[which], &imm) == modavd_chain::ExitForm::kOriginal);
+        CHECK_EQ(imm, w.SlotAddr(exits[which].pc));
+      }
+      CHECK(!w.core.Lookup(World::Pc(41)).found);
     });
     CHECK_EQ(accepted_off, 2u);
     CHECK_EQ(accepted_on, 2u);
@@ -734,6 +752,152 @@ CHAIN_TEST(the_question_is_answered_while_another_thread_fills_the_table) {
   CHECK_EQ(wrong_yes.load(), 0u);
   CHECK(asked.load() > 20000);
   for (size_t i = 0; i < kHeavy; ++i) CHECK(w->core.PublishNeedsLock(World::Pc(2 * i)));
+}
+
+// Another thread's steps inside AfterPublish() (review-startup-cost.md P2-1, P3-1).
+// Thread A has published heavy code for p and, holding the lock, has seen p's slot
+// hold it. Before A gives p's record that code (point 0) or right after (point 1),
+// the slot leaves it — through an invalidation whose first half ran before A's
+// locked section ("hooked"), or behind the hooks' back ("rogue") — and thread B
+// translates p again in the light tier. B goes ahead at once only if it may skip
+// the lock; otherwise it waits for A, i.e. runs after AfterPublish() returns.
+// Whichever way B went, nothing may jump straight to A's code once the slot has
+// left it, and both worlds must count the same: a rogue change is a tripwire.
+CHAIN_TEST(a_slot_that_changes_inside_after_publish_is_not_linked) {
+  for (int mode : {modavd_chain::kModeObserve, modavd_chain::kModeRewrite, modavd_chain::kModeLink}) {
+    for (int point : {0, 1}) {
+      for (bool rogue : {false, true}) {
+        Pair p;
+        CHECK(p.Init(mode, true, false, true));
+        const uint64_t P = World::Pc(5), Q = World::Pc(6);
+        bool went_ahead[2] = {false, false};  // B published inside A's AfterPublish (off, on)
+        int ticket[2] = {Chainer::kFastRefused, Chainer::kFastRefused};
+        p.Both([&](World& w) {
+          const int k = &w == p.on.get() ? 1 : 0;
+          w.Publish(Q, {{P, false}});  // Q's exit goes to P
+          w.BeginTranslation(P);
+          Region& a = w.Emit(P, {});
+          w.HookBefore(a);
+          w.OrigSetTranslated(a);
+          if (!rogue) ticket[k] = w.InvBefore(P, P + 4);
+          Region* b = nullptr;
+          w.in_after_publish_point = point;
+          w.in_after_publish = [&] {
+            if (!rogue) w.OrigInvalidate(P, P + 4);
+            w.BeginTranslation(P);
+            b = &w.Emit(P, {}, true, 16, 0, /*heavy=*/false);
+            if (!w.core.PublishNeedsLock(P)) {
+              w.HookBefore(*b);
+              CHECK(!w.last_locked);
+              w.OrigSetTranslated(*b);
+              w.HookAfter(*b);
+              went_ahead[k] = true;
+            }
+          };
+          w.HookAfter(a);
+          CHECK(!w.in_after_publish);  // the steps ran
+          CHECK_EQ(w.CountStaleDirect(), 0u);
+          if (b != nullptr && !went_ahead[k]) {
+            w.HookBefore(*b);
+            w.OrigSetTranslated(*b);
+            w.HookAfter(*b);
+          }
+          CHECK_EQ(w.CountStaleDirect(), 0u);
+        });
+        p.CheckEverything();
+        if (!rogue) {
+          p.off->InvAfter(P, P + 4, ticket[0]);
+          p.on->InvAfter(P, P + 4, ticket[1]);
+          p.CheckEverything();
+        }
+        // Only the world that may skip the lock went ahead, and only while A's
+        // record did not have the code yet.
+        CHECK(!went_ahead[0]);
+        CHECK_EQ(went_ahead[1], point == 0);
+        p.Both([&](World& w) {
+          const Counters c = w.core.Snapshot();
+          CHECK_EQ(c.heavy_published, 1u);  // Q's
+          CHECK_EQ(c.heavy_lost, 1u);       // P's: the slot did not keep it
+          CHECK_EQ(c.tripwire, rogue ? 1u : 0u);
+          CHECK_EQ(c.tripwire_benign, 0u);
+          CHECK_EQ(c.inv_late, 0u);
+          CHECK_EQ(c.inv_heavy_hit, 0u);
+          CHECK_EQ(w.core.disable_reason(), rogue && mode == modavd_chain::kModeLink
+                                                ? modavd_chain::kDisabledTripwire
+                                                : modavd_chain::kNotDisabled);
+          CHECK_EQ(w.core.Lookup(P).host, 0u);
+          CHECK(!w.core.PublishNeedsLock(P) || &w == p.off.get());
+          CHECK_EQ(w.CountStaleDirect(), 0u);
+          if (!w.core.disabled()) w.CheckExitsAgreeWithSlots();
+        });
+      }
+    }
+  }
+}
+
+// The same race on two real threads, many times over, with nothing in between to
+// order the two sides but the two fences (AfterPublish(): store host, fence, look
+// at the slot; PublishNeedsLock(): fence after the slot store, read host). The
+// outcome that must never happen: B was told "no lock" and A kept the code anyway.
+// Without either fence x86 can produce it (store buffering); the one-thread model
+// above cannot show that.
+CHAIN_TEST(the_two_fences_keep_after_publish_and_a_lock_free_reader_apart) {
+  auto w = std::make_unique<World>();
+  CHECK(w->Init(modavd_chain::kModeObserve, 1u << 10, 1u << 12, /*self_check=*/false));
+  const uint64_t P = World::Pc(9);
+  const uint64_t code = w->window_begin() + 64;  // any value: observe mode links nothing
+  // P's record, as A's BeforePublish() would have made it.
+  w->BeginTranslation(P);
+  Region& r = w->Emit(P, {});
+  w->HookBefore(r);
+  CHECK(w->core.Lookup(P).found);
+  uint64_t* slot = w->Slot(P);
+  const uint64_t translating = w->Translating();
+  constexpr int kRounds = 1000000;
+  std::atomic<int> go{-1}, done{-1};
+  std::atomic<unsigned> b_delay{0};
+  std::atomic<int> b_needs_lock{0};
+  std::thread b([&] {
+    for (int i = 0; i < kRounds; ++i) {
+      while (go.load(std::memory_order_acquire) != i) {
+      }
+      for (unsigned k = b_delay.load(std::memory_order_relaxed); k != 0; --k) __asm__ volatile("");
+      __atomic_store_n(slot, translating, __ATOMIC_RELAXED);  // LockForTranslation
+      b_needs_lock.store(w->core.PublishNeedsLock(P) ? 1 : 0, std::memory_order_relaxed);
+      done.store(i, std::memory_order_release);
+    }
+  });
+  Rng rng(0x5b5b);
+  uint64_t bad = 0, a_kept = 0, b_saw = 0;
+  for (int i = 0; i < kRounds; ++i) {
+    __atomic_store_n(slot, code, __ATOMIC_RELAXED);  // A's region is published
+    const unsigned a_delay = static_cast<unsigned>(rng.Below(512));
+    b_delay.store(static_cast<unsigned>(rng.Below(512)), std::memory_order_relaxed);
+    go.store(i, std::memory_order_release);
+    for (unsigned k = a_delay; k != 0; --k) __asm__ volatile("");
+    w->core.AfterPublish(P, w->SlotAddr(P), code, true, 16);
+    while (done.load(std::memory_order_acquire) != i) {
+    }
+    const bool kept = w->core.Lookup(P).host != 0;
+    const bool b_locks = b_needs_lock.load(std::memory_order_relaxed) != 0;
+    if (kept && !b_locks) ++bad;
+    a_kept += kept ? 1 : 0;
+    b_saw += b_locks ? 1 : 0;
+    // Back to "no heavy code": an invalidation's second half finds the slot moved on.
+    if (kept) {
+      w->core.BeforeInvalidate(P, P + 4, 16);
+      w->core.AfterInvalidate(P, P + 4, 16);
+    }
+    CHECK_EQ(w->core.Lookup(P).host, 0u);
+  }
+  b.join();
+  printf("    rounds=%d a_kept=%llu b_took_the_lock=%llu both_missed=%llu\n", kRounds,
+         static_cast<unsigned long long>(a_kept), static_cast<unsigned long long>(b_saw),
+         static_cast<unsigned long long>(bad));
+  CHECK_EQ(bad, 0u);
+  // The two really raced: each side won some of the time.
+  CHECK(a_kept > 0);
+  CHECK(a_kept < static_cast<uint64_t>(kRounds));
 }
 
 namespace {

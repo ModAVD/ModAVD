@@ -95,4 +95,23 @@ size_t ScanExits(const uint8_t* code, size_t size, const ScanParams& params, Exi
   return n;
 }
 
+bool AnchorStillNames(const uint8_t* code, size_t size, const ScanParams& params,
+                      const ExitSite& site) {
+  const size_t p = site.offset;
+  if (code == nullptr || p + kExitLen > size) return false;
+  if (site.shape == kShapeAdjacent) {
+    return p >= kAdjacentPrefix && code[p - 10] == 0x48 && code[p - 9] == 0xb8 &&
+           Load64(code + p - 8) == site.pc;
+  }
+  // The scanner tries the adjacent shape first; with the check's last two bytes
+  // (00 00) right in front of the literal it cannot match here.
+  if (site.shape != kShapeSignalCheck || p < kSignalPrefix || code[p - 33] != 0x48 ||
+      code[p - 32] != 0xb8 || memcmp(code + p - 23, kSignalCheck, sizeof(kSignalCheck)) != 0) {
+    return false;
+  }
+  const uint64_t literal = Load64(code + p - 8);
+  return literal >= params.text_begin && literal < params.text_end &&
+         Load64(code + p - 31) == site.pc;
+}
+
 }  // namespace modavd_chain

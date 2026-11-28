@@ -18,7 +18,9 @@
 //
 // Any other region (light code, wrappers) has nothing for Chainer::BeforePublish()
 // to do unless its pc has a record that holds heavy code — the tripwire. That
-// question needs no lock (Chainer::PublishNeedsLock()). Three things still send
+// question needs no lock (Chainer::PublishNeedsLock(); a fence there and one in
+// Chainer::AfterPublish() make sure a record given heavy code while it is asked is
+// either seen here or not kept there). Three things still send
 // such a region the locked way, where everything is as it was before this file:
 //   - a fork child that has not taken the state over: taking the lock is what makes
 //     it do so, and until then nothing else can be trusted;

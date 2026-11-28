@@ -86,7 +86,8 @@ struct Counters {
   uint64_t inv_late = 0;         // targets found linked only after the invalidation
   uint64_t inv_full_scans = 0;   // ranges wide enough to walk every target
   // anomalies
-  uint64_t tripwire = 0;         // heavy pc re-translated without an invalidation in flight
+  uint64_t tripwire = 0;         // heavy pc re-translated (or its slot found moved on by
+                                 // AfterPublish) without an invalidation in flight
   uint64_t tripwire_benign = 0;  // same, but an invalidation was in flight
   uint64_t self_slot_mismatch = 0;
   uint64_t self_check_fail = 0;
@@ -147,6 +148,10 @@ struct CoreConfig {
   // Tests only: called right after an exit has been written, before verify mode
   // reads it back.
   void (*test_after_write)(void* ctx, uint64_t site) = nullptr;
+  // Tests only: called inside AfterPublish(), where another thread's steps can fall
+  // between its own: point 0 once the slot has been seen to hold the code, before
+  // the record is given it; point 1 right after, before the slot is looked at again.
+  void (*test_in_after_publish)(void* ctx, int point) = nullptr;
   void* test_ctx = nullptr;
   ScanParams scan;
 };
@@ -193,11 +198,19 @@ class Chainer {
   // the lock is taken; BeforePublish() then only records and rewrites them.
   void ScanForPublish(uint64_t code, uint32_t size, PublishScan* out) const;
   // For a publication that is not heavy, BeforePublish() does something only when
-  // pc has a record that holds heavy code (the tripwire). False: it has none right
-  // now, and cannot get one while this publication is under way (its slot says
-  // "translating"), so the caller may skip the lock and BeforePublish() altogether.
+  // pc has a record that holds heavy code (the tripwire). False: none that this
+  // thread sees after a full fence, which comes after its translator stored
+  // "translating" into the slot. A record that is given heavy code meanwhile is not
+  // kept, let alone linked: AfterPublish() looks at the slot again after a fence of
+  // its own, finds it moved on, and drops the code. So the caller may skip the lock
+  // and BeforePublish() altogether. Not "cannot get one while this publication is
+  // under way": AfterPublish() may have checked the slot before the translator took
+  // it and store the code after this answer (NOTES.md 7.3).
   bool PublishNeedsLock(uint64_t pc) const;
-  // The translator's SetTranslatedAndUnlock has returned. max_guest_size: the
+  // The translator's SetTranslatedAndUnlock has returned. Gives pc's record the code
+  // and links it only if the slot still holds it after that store and a full fence;
+  // otherwise counts the region lost (and a tripwire when no invalidation of pc is
+  // in flight). max_guest_size: the
   // translator's max_guest_size_ as the caller sees it now, or the region's own
   // guest size if that is larger; it is noted before anything is linked to the
   // region (see NoteMaxGuestSize).

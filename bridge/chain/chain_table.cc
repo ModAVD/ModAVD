@@ -227,6 +227,13 @@ bool Chainer::PublishNeedsLock(uint64_t pc) const {
   if (!cfg_.fast_publish) return true;
   // Off for good: BeforePublish() returns at once as well.
   if (__atomic_load_n(&fast_off_, __ATOMIC_SEQ_CST) != 0) return false;
+  // The caller's translator has just stored "translating" into pc's slot
+  // (LockForTranslation). That store goes before the reads below: it pairs with the
+  // fence AfterPublish() puts between giving a record its heavy code and looking at
+  // the slot again, so that at least one side sees the other (NOTES.md 7.3). On
+  // x86-64 the full fence orders the translator's own store too, whatever
+  // instruction made it.
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
   // Records are only ever added, never moved, and a bucket is written once, after
   // its record is complete: this walk sees the table as it was at some moment
   // during the call.
@@ -496,16 +503,21 @@ void Chainer::Link(Target* t) {
   if (t->first_site != 0) PointSitesAt(t, LinkDest(t), false);
 }
 
-// Every exit a scan made ahead of the lock found is still the 12 bytes it saw. By
-// construction it always is (the region is not published and belongs to the
-// caller); if it ever is not, the scan is dropped and the region scanned again
-// under the lock, so nothing is overwritten on the strength of a stale look.
+// Every exit a scan made ahead of the lock found is still the 12 bytes it saw, and
+// the bytes in front of it still name the same guest pc (R2). By construction they
+// always are (the region is not published and belongs to the caller, G4); if they
+// ever are not, the scan is dropped and the region scanned again under the lock.
+// So everything that is written (the exit) or recorded (its target, by pc and
+// slot) agrees with the region's bytes as they are now. What this does not cover
+// is the rest of the region: a shape that appeared or went away elsewhere would
+// change only the counters of a scan that is used anyway (NOTES.md 7.3).
 bool Chainer::ScanStillHolds(const PublishScan& scan) const {
+  const uint8_t* code = reinterpret_cast<const uint8_t*>(scan.code);
   for (uint32_t i = 0; i < scan.n; ++i) {
+    const ExitSite& site = scan.sites[i];
     uint64_t imm = 0;
-    const uint8_t* at = reinterpret_cast<const uint8_t*>(scan.code + scan.sites[i].offset);
-    if (DecodeExit(at, scan.code + scan.sites[i].offset, &imm) != ExitForm::kOriginal ||
-        imm != scan.sites[i].slot) {
+    if (DecodeExit(code + site.offset, scan.code + site.offset, &imm) != ExitForm::kOriginal ||
+        imm != site.slot || !AnchorStillNames(code, scan.size, cfg_.scan, site)) {
       return false;
     }
   }
@@ -621,10 +633,37 @@ void Chainer::AfterPublish(uint64_t pc, uint64_t slot, uint64_t code, bool heavy
     ++c_.heavy_lost;
     return;
   }
-  ++c_.heavy_published;
   Target* t = Find(pc);
-  if (t == nullptr || t->slot != slot) return;
+  if (t == nullptr || t->slot != slot) {
+    ++c_.heavy_published;
+    return;
+  }
+  if (cfg_.test_in_after_publish != nullptr) cfg_.test_in_after_publish(cfg_.test_ctx, 0);
   SetHost(t, code);
+  if (cfg_.test_in_after_publish != nullptr) cfg_.test_in_after_publish(cfg_.test_ctx, 1);
+  // The look at the slot above and the store just made are not one step: a light
+  // publication of this pc does not take the lock when it finds no heavy code in
+  // the record (PublishNeedsLock()), so its whole run can fall between them — the
+  // slot left this code, and that publication did not see the store. Hence: store,
+  // full fence, look again. The other side does "slot store (LockForTranslation),
+  // full fence, read host", so at least one of the two sees the other: either it
+  // sees this record's code and takes the lock (then it waits for us, and finds
+  // what we leave), or we see the slot has moved on. NOTES.md 7.3.
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (!SlotHolds(slot, code)) {
+    SetHost(t, 0);
+    ++c_.heavy_lost;
+    // Taken by an invalidation whose first half ran before this locked section:
+    // nothing more to do. Without one, the slot left heavy code behind the hooks'
+    // back, which is what the tripwire is there to report. Report it here: the
+    // light publication that would have tripped it may have skipped the lock.
+    if (!InFlight(pc)) {
+      ++c_.tripwire;
+      if (cfg_.mode >= kModeLink) DisableAll(kDisabledTripwire);
+    }
+    return;
+  }
+  ++c_.heavy_published;
   if (cfg_.mode < kModeLink) return;
   if (!InWindow(code, 1)) {
     ++c_.target_outside;
