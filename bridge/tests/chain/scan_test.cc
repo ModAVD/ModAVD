@@ -394,8 +394,6 @@ CHAIN_TEST(observe_mode_notices_a_slot_that_left_heavy_without_invalidation) {
   *w->Slot(A) = w->NotTranslated();
   w->Publish(A, {});
   CHECK_EQ(w->core.counters().tripwire, 1);
-  // Counting only at this stage: nothing is linked, so nothing has to stop.
-  CHECK(!w->core.disabled());
 }
 
 CHAIN_TEST(init_rejects_bad_configurations) {

@@ -9,6 +9,8 @@
 //   1  + code-pool blocks come out of one contiguous window and stay writable;
 //   2  + the direct exits of every heavy region are rewritten, before the region is
 //      published, into a jump to a per-target stub that does what the exit did;
+//   3  + exits are pointed straight at their target's heavy code while its dispatch
+//      slot holds that code, and back at the stub around every invalidation.
 // A lower stage never performs a write that belongs to a higher one.
 //
 // Where it hooks (all four are reached through the translator's PLT from every
@@ -68,6 +70,7 @@ struct Hook {
   const char* name;
 };
 enum { kHookSetTranslated, kHookInvalidate, kHookCreate, kHookDetach,
+       kHookEmitDirect, kHookLockUnsafe,
        kNumHooks };
 constexpr int kNumCoreHooks = kHookDetach + 1;
 constexpr Hook kHooks[kNumHooks] = {
@@ -75,12 +78,16 @@ constexpr Hook kHooks[kNumHooks] = {
     {0x240150, 0x18b560, "InvalidateGuestRange"},
     {0x23fda8, 0x2090d0, "ExecRegionAnonymousFactory::Create"},
     {0x23fda0, 0x2090a0, "ExecRegion::Detach"},
+    // verify mode only
+    {0x23fd50, 0x2021c0, "EmitDirectDispatch"},
+    {0x240130, 0x18aa10, "LockForTranslationUnsafe"},
 };
 
 constexpr uintptr_t kTranslationCache = 0x242fb8;  // the instance; its mutex comes first
 constexpr uintptr_t kTcFirstLevel = 0x80;          // -> first-level table (pointers to second-level tables)
 constexpr uintptr_t kTcMaxGuestSize = 0xa0;        // widening InvalidateGuestRange applies
 constexpr uintptr_t kEntrySlot = 0x0;              // GuestCodeEntry: address of the dispatch slot
+constexpr uintptr_t kEntryKind = 0x10;
 constexpr uint32_t kKindLight = 1;
 constexpr uint32_t kKindHeavy = 2;
 
@@ -91,7 +98,7 @@ constexpr uintptr_t kIndexProbe = 0x20221e;
 constexpr unsigned char kIndexProbeHead[3] = {0x41, 0x81, 0xe6};
 constexpr unsigned char kIndexProbeTail[3] = {0xff, 0xff, 0x00};
 
-constexpr int kMaxStage = 2;  // highest modavd.chain.stage this build implements
+constexpr int kMaxStage = 3;  // highest modavd.chain.stage this build implements
 
 
 constexpr uint32_t kMaxTargets = 1u << 19;
@@ -115,6 +122,9 @@ using SetTranslatedFn = void (*)(void* tc, uint64_t pc, void* entry, uint32_t gu
 using InvalidateFn = void (*)(void* tc, uint64_t start, uint64_t end);
 using CreateFn = ExecRegionRaw* (*)(ExecRegionRaw* result, uint64_t size);
 using DetachFn = void (*)(ExecRegionRaw* self);
+// The bool travels as a 32-bit register the callee tests whole; pass it through untouched.
+using EmitDirectFn = void (*)(void* assembler, uint64_t pc, uint32_t check_signals);
+using LockUnsafeFn = void (*)(void* tc, void* entry);
 
 // ---------------------------------------------------------------------------
 // State. Plain zero-initialised globals; anything two threads touch goes through
@@ -126,6 +136,7 @@ int g_installed = 0;
 uintptr_t g_base = 0;
 uintptr_t g_tc = 0;
 void* g_original[kNumHooks] = {};
+int g_verify_hooks = 0;
 modavd_chain::ScanParams g_scan;  // text range and the slot oracle
 int g_index_style = modavd_chain::kIndexUnknown;
 
@@ -156,6 +167,7 @@ struct HookCounters {
   uint64_t pool_blocks, pool_bytes;        // blocks the default code pool asked for
   uint64_t detach;
   uint64_t win_blocks, win_fallback, win_mprotect_fail, win_detach_kept;
+  uint64_t emit_calls, emit_mismatch, emit_table_full, lock_heavy;
   uint64_t foreign_tc;                     // a hook saw a TranslationCache that is not the instance
   uint64_t unknown_fork;
   uint64_t ticks;
@@ -357,6 +369,34 @@ uint64_t ExpectedSlot(void*, uint64_t pc) {
 }
 
 // ---------------------------------------------------------------------------
+// Verify mode: how many direct dispatches the translator emitted on this thread
+// since its last publication. No TLS, so a small table keyed by tid.
+// ---------------------------------------------------------------------------
+struct EmitCell {
+  int tid;
+  uint32_t count;
+};
+constexpr int kEmitCells = 64;
+EmitCell g_emit[kEmitCells] = {};
+int g_pending_disable = 0;  // a hook that may not take the chain lock asks for a disable
+
+EmitCell* EmitCellFor(int tid, bool create) {
+  for (int i = 0, h = static_cast<unsigned>(tid) % kEmitCells; i < kEmitCells;
+       ++i, h = (h + 1) % kEmitCells) {
+    int seen = __atomic_load_n(&g_emit[h].tid, __ATOMIC_ACQUIRE);
+    if (seen == tid) return &g_emit[h];
+    if (seen != 0) continue;
+    if (!create) return nullptr;
+    if (__atomic_compare_exchange_n(&g_emit[h].tid, &seen, tid, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE) ||
+        seen == tid) {
+      return &g_emit[h];
+    }
+  }
+  return nullptr;
+}
+
+// ---------------------------------------------------------------------------
 // The once-a-second chores, run by whichever hook finds them due, on its way out.
 // ---------------------------------------------------------------------------
 int64_t g_next_tick_ms = 0;
@@ -388,9 +428,12 @@ void LogStats(int64_t now) {
       " win=%llu/%lluB used=%llu/%llu fb=%llu mpf=%llu kept=%llu"
       " tg=%llu full=%llu"
       " sites=%llu unreach=%llu"
+      " lnk=%llu/%llu inpl=%llu bf=%llu/%llu tout=%llu"
       " inv=%llu/%lluB/max=%llu hit=%llu fullscan=%llu"
+      " susp=%llu rel=%llu late=%llu"
       " trip=%llu/%llu selfmis=%llu conflict=%llu"
       " chk=%llu"
+      " aud=%llu/%llu emit=%llu/%llu/%llu lockheavy=%llu unl=%llu"
       " ftc=%llu ufork=%llu",
       KernelPid(), static_cast<long long>((now - g_enabled_ms) / 1000), g_stage,
       disabled ? reason : 0,
@@ -412,12 +455,21 @@ void LogStats(int64_t now) {
       (unsigned long long)Peek(&g_n.win_detach_kept),
       (unsigned long long)c.targets, (unsigned long long)c.table_full,
       (unsigned long long)c.sites, (unsigned long long)c.left_unreachable,
+      (unsigned long long)c.linked_sites, (unsigned long long)c.linked_targets,
+      (unsigned long long)c.linked_inplace, (unsigned long long)c.backfilled,
+      (unsigned long long)c.backfill_targets, (unsigned long long)c.target_outside,
       (unsigned long long)c.inv_calls, (unsigned long long)c.inv_bytes,
       (unsigned long long)c.inv_max_bytes, (unsigned long long)c.inv_heavy_hit,
       (unsigned long long)c.inv_full_scans,
+      (unsigned long long)c.inv_suspended, (unsigned long long)c.inv_relinked,
+      (unsigned long long)c.inv_late,
       (unsigned long long)c.tripwire, (unsigned long long)c.tripwire_benign,
       (unsigned long long)c.self_slot_mismatch, (unsigned long long)c.slot_conflict,
       (unsigned long long)c.self_check_fail,
+      (unsigned long long)c.audit_checked, (unsigned long long)c.audit_fail,
+      (unsigned long long)Peek(&g_n.emit_calls), (unsigned long long)Peek(&g_n.emit_mismatch),
+      (unsigned long long)Peek(&g_n.emit_table_full), (unsigned long long)Peek(&g_n.lock_heavy),
+      (unsigned long long)c.disable_unlinked,
       (unsigned long long)Peek(&g_n.foreign_tc), (unsigned long long)Peek(&g_n.unknown_fork));
 }
 
@@ -436,8 +488,11 @@ void Tick() {
   if (CoreOn()) {
     // The way to stop a running process from outside: setprop modavd.chain.disable 1.
     int reason = PropIsOne("modavd.chain.disable") ? modavd_chain::kDisabledExternal : 0;
+    const int pending = __atomic_exchange_n(&g_pending_disable, 0, __ATOMIC_ACQ_REL);
+    if (pending != 0) reason = pending;
     Lock();
     if (reason != 0 && !g_core.disabled()) g_core.DisableAll(reason);
+    if (g_verify != 0) g_core.Audit(4096);
     Unlock();
   }
   if (g_stats_sec > 0 && now >= __atomic_load_n(&g_next_stats_ms, __ATOMIC_RELAXED)) {
@@ -477,9 +532,25 @@ void WrapSetTranslatedAndUnlock(void* tc, uint64_t pc, void* entry, uint32_t gue
     // Read before the call: the translator frees the entry when the translation
     // was invalidated under it.
     slot = *reinterpret_cast<const uint64_t*>(reinterpret_cast<uintptr_t>(entry) + kEntrySlot);
+    // Verify mode: direct dispatches emitted on this thread since its last
+    // publication, i.e. while this region was being translated.
+    uint32_t emitted = 0;
+    const bool counting = g_verify_hooks != 0 && g_verify != 0 &&
+                          Peek(&g_n.emit_table_full) == 0;
+    if (counting) {
+      if (EmitCell* cell = EmitCellFor(KernelTid(), false)) {
+        emitted = __atomic_exchange_n(&cell->count, 0, __ATOMIC_ACQ_REL);
+      }
+    }
     Lock();
-    g_core.BeforePublish(pc, slot, host, code.size, heavy);
+    const int pending = __atomic_exchange_n(&g_pending_disable, 0, __ATOMIC_ACQ_REL);
+    if (pending != 0) g_core.DisableAll(pending);
+    const uint32_t accepted = g_core.BeforePublish(pc, slot, host, code.size, heavy);
+    const bool compared = heavy && counting && !g_core.disabled();
     Unlock();
+    // Counted, not acted on: a pc below 4 GiB gets a shorter exit the scanner does
+    // not accept, so a difference alone is not proof of anything.
+    if (compared && emitted != accepted) Bump(&g_n.emit_mismatch);
     errno = saved_errno;
   }
   original(tc, pc, entry, guest_size, kind, code);
@@ -564,11 +635,38 @@ void WrapDetach(ExecRegionRaw* self) {
   original(self);
 }
 
+void WrapEmitDirectDispatch(void* assembler, uint64_t pc, uint32_t check_signals) {
+  if (Active() && g_verify != 0) {
+    Bump(&g_n.emit_calls);
+    if (EmitCell* cell = EmitCellFor(KernelTid(), true)) {
+      __atomic_fetch_add(&cell->count, 1, __ATOMIC_RELAXED);
+    } else {
+      Bump(&g_n.emit_table_full);
+    }
+  }
+  reinterpret_cast<EmitDirectFn>(g_original[kHookEmitDirect])(assembler, pc, check_signals);
+}
+
+// Runs under the translation-cache lock. An entry that already has heavy code must
+// never be locked for translation again (design.md 1.1); if it is, a slot is about
+// to leave the heavy state on a path the hooks do not bracket.
+void WrapLockForTranslationUnsafe(void* tc, void* entry) {
+  if (Active() && g_verify != 0 && entry != nullptr &&
+      *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(entry) + kEntryKind) ==
+          kKindHeavy) {
+    Bump(&g_n.lock_heavy);
+    __atomic_store_n(&g_pending_disable, modavd_chain::kDisabledTripwire, __ATOMIC_RELEASE);
+  }
+  reinterpret_cast<LockUnsafeFn>(g_original[kHookLockUnsafe])(tc, entry);
+}
+
 void* const kWrappers[kNumHooks] = {
     reinterpret_cast<void*>(&WrapSetTranslatedAndUnlock),
     reinterpret_cast<void*>(&WrapInvalidateGuestRange),
     reinterpret_cast<void*>(&WrapCreate),
     reinterpret_cast<void*>(&WrapDetach),
+    reinterpret_cast<void*>(&WrapEmitDirectDispatch),
+    reinterpret_cast<void*>(&WrapLockForTranslationUnsafe),
 };
 
 // ---------------------------------------------------------------------------
@@ -663,7 +761,8 @@ extern "C" __attribute__((visibility("hidden"))) int modavd_chain_install(void) 
               "chainer not installed", static_cast<unsigned long>(kIndexProbe));
     return 0;
   }
-  const int hooks = kNumCoreHooks;
+  g_verify_hooks = PropIsOne("modavd.chain.verify") ? 1 : 0;
+  const int hooks = g_verify_hooks != 0 ? kNumHooks : kNumCoreHooks;
   // All or nothing: every slot must hold exactly the function we expect to wrap.
   for (int i = 0; i < hooks; ++i) {
     void* now = __atomic_load_n(reinterpret_cast<void**>(tr.base + kHooks[i].got),
@@ -760,7 +859,8 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
   void* arena = mmap(nullptr, arena_bytes, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   modavd_chain::CoreConfig cfg;
-  cfg.mode = stage >= 2 ? modavd_chain::kModeRewrite : modavd_chain::kModeObserve;
+  cfg.mode = stage >= 3 ? modavd_chain::kModeLink
+                        : stage == 2 ? modavd_chain::kModeRewrite : modavd_chain::kModeObserve;
   cfg.stubs = stage >= 2 ? reinterpret_cast<uint8_t*>(g_window.code_end) : nullptr;
   cfg.self_check = g_verify != 0;
   cfg.arena = static_cast<uint8_t*>(arena);

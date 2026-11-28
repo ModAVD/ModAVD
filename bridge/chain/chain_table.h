@@ -11,6 +11,7 @@
 //   - generated code of a region that is not published yet: its direct exits are
 //     rewritten (chain_patch.h) — only inside [window_begin, window_end);
 //   - the stub area: one 16-byte stub per target;
+//   - the rel32 field of exits rewritten earlier, through PublishRel32() only.
 #ifndef MODAVD_BRIDGE_CHAIN_CHAIN_TABLE_H_
 #define MODAVD_BRIDGE_CHAIN_CHAIN_TABLE_H_
 
@@ -26,6 +27,7 @@ namespace modavd_chain {
 enum Mode : int {
   kModeObserve = 0,  // stages 0 and 1: scan and count, write nothing outside the arena
   kModeRewrite = 2,  // stage 2: rewrite exits of unpublished regions to stubs
+  kModeLink = 3,     // stage 3: link, backfill, unlink around invalidation
 };
 
 enum DisableReason : int {
@@ -59,17 +61,30 @@ struct Counters {
   uint64_t slot_conflict = 0;
   uint64_t sites = 0;            // rewritten exits
   uint64_t left_unreachable = 0; // not rewritten: stub out of rel32 reach
+  // linking
+  uint64_t linked_inplace = 0;   // exits that pointed at heavy code when first written
+  uint64_t backfilled = 0;       // exits repointed to a target that became heavy later
+  uint64_t backfill_targets = 0;
+  uint64_t target_outside = 0;   // heavy targets outside the window: never linked
+  uint64_t linked_targets = 0;   // gauge: targets currently linked
+  uint64_t linked_sites = 0;     // gauge: exits currently pointing at heavy code
   // invalidation
   uint64_t inv_calls = 0;
   uint64_t inv_bytes = 0;        // sum of (end - start)
   uint64_t inv_max_bytes = 0;
   uint64_t inv_heavy_hit = 0;    // heavy targets that lost their slot to an invalidation
+  uint64_t inv_suspended = 0;    // targets unlinked ahead of the translator's invalidation
+  uint64_t inv_relinked = 0;     // ... and linked again because their slot did not change
+  uint64_t inv_late = 0;         // targets found linked only after the invalidation
   uint64_t inv_full_scans = 0;   // ranges wide enough to walk every target
   // anomalies
   uint64_t tripwire = 0;         // heavy pc re-translated without an invalidation in flight
   uint64_t tripwire_benign = 0;  // same, but an invalidation was in flight
   uint64_t self_slot_mismatch = 0;
   uint64_t self_check_fail = 0;
+  uint64_t audit_checked = 0;
+  uint64_t audit_fail = 0;
+  uint64_t disable_unlinked = 0; // exits pointed back at their stub by DisableAll
 };
 
 struct CoreConfig {
@@ -123,6 +138,12 @@ class Chainer {
   // has nobody left to finish it. Re-derives every target's state from its slot.
   void ReconcileAfterFork();
 
+  // Verify mode. Checks up to `budget` targets (continuing where the last call
+  // stopped): a linked target's slot still holds its host code and each of its
+  // exits decodes to that; an unlinked one's exits decode to its stub. A mismatch
+  // disables everything. Returns the number of targets looked at.
+  unsigned Audit(unsigned budget);
+
   const Counters& counters() const { return c_; }
   int mode() const { return cfg_.mode; }
   unsigned invalidations_in_flight() const { return inflight_; }
@@ -155,6 +176,9 @@ class Chainer {
   }
   uint64_t StubOf(const Target* t) const;
   void RewriteExit(uint64_t code, const ExitSite& exit);
+  void PointSitesAt(Target* t, uint64_t dest);
+  void Unlink(Target* t);
+  void Link(Target* t);
 
   CoreConfig cfg_;
   bool ready_ = false;
@@ -168,6 +192,7 @@ class Chainer {
   uint32_t bucket_mask_ = 0;
   Site* sites_ = nullptr;
   uint32_t n_sites_ = 0;
+  uint32_t audit_cursor_ = 0;
   Counters c_;
 };
 

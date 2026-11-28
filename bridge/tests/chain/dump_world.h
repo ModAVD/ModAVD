@@ -127,6 +127,13 @@ class DumpWorld {
     return accepted;
   }
 
+  // An invalidation that takes exactly this pc, with the hooks around it.
+  void Invalidate(uint64_t pc) {
+    core.BeforeInvalidate(pc, pc + 4, 0);
+    SetSlot(pc, kNotTranslated);
+    core.AfterInvalidate(pc, pc + 4, 0);
+  }
+
   // Where a thread taking the exit at `site` continues, and by which route.
   enum class Via { kSlot, kStub, kDirect, kBroken };
   Via Follow(uint64_t site, uint64_t* host) const {

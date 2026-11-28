@@ -34,6 +34,7 @@ $tests = @('scan_test')
 $tests += 'window_test'
 $core += 'chain_patch.cc'
 $tests += 'rewrite_test'
+$tests += 'link_test'
 $coreSrc = $core | ForEach-Object { Join-Path $chain $_ }
 
 $flags = @('-std=c++17', '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing')
