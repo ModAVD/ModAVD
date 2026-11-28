@@ -38,6 +38,8 @@ inline uint64_t Rel32Dest(uint64_t rel_addr, uint32_t value) {
 
 // Writes the 12 rewritten bytes for an exit at `site` jumping to `dest`.
 bool EncodeExit(uint8_t out[kExitLen], uint64_t site, uint64_t dest);
+// The 12 bytes the translator writes: movabs $slot,%rcx; jmpq *(%rcx).
+void EncodeOriginalExit(uint8_t out[kExitLen], uint64_t slot);
 
 enum class ExitForm { kOriginal, kRewritten, kOther };
 // Classifies 12 bytes read at `site`. kOriginal: *value = slot immediate.

@@ -39,6 +39,7 @@ enum DisableReason : int {
   kDisabledPreZygoteFork = 5,
   kDisabledUnknownFork = 6,  // a fork child that did not go through the fork guard
   kDisabledSlotConflict = 7, // one guest pc with two slot addresses
+  kDisabledLiveRegion = 8,   // stage 3: a heavy region could already be entered when it was to be rewritten
 };
 
 struct Counters {
@@ -61,6 +62,7 @@ struct Counters {
   uint64_t slot_conflict = 0;
   uint64_t sites = 0;            // rewritten exits
   uint64_t left_unreachable = 0; // not rewritten: stub out of rel32 reach
+  uint64_t published_live = 0;   // heavy regions whose slot was not "translating": not rewritten
   // linking
   uint64_t linked_inplace = 0;   // exits that pointed at heavy code when first written
   uint64_t backfilled = 0;       // exits repointed to a target that became heavy later
@@ -102,6 +104,15 @@ struct CoreConfig {
   // every address in the window.
   uint8_t* stubs = nullptr;
   bool self_check = false;  // verify mode: decode everything right after writing it
+  // The two values a slot holds while nobody can enter its region yet (the
+  // translator's kEntryTranslating / kEntryInvalidating). Required from the rewrite
+  // mode on: a region is rewritten only while its slot holds one of them.
+  uint64_t slot_translating = 0;
+  uint64_t slot_invalidating = 0;
+  // Tests only: called right after an exit has been written, before verify mode
+  // reads it back.
+  void (*test_after_write)(void* ctx, uint64_t site) = nullptr;
+  void* test_ctx = nullptr;
   ScanParams scan;
 };
 

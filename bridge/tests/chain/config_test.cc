@@ -54,7 +54,7 @@ CHAIN_TEST(package_list_matches_whole_entries_only) {
 
 CHAIN_TEST(stage_decision_follows_what_could_be_set_up) {
   StageInputs all;
-  all.window = all.stubs = all.tables = all.fork_mark = true;
+  all.window = all.stubs = all.tables = all.fork_mark = all.entry_values = true;
   for (int s = 0; s <= kMaxStage; ++s) {
     StageInputs in = all;
     in.requested = s;
@@ -108,6 +108,20 @@ CHAIN_TEST(without_a_fork_mark_no_tables_and_at_most_stage_one) {
   const StageDecision d = DecideStage(in);
   CHECK(!d.tables);
   CHECK_EQ(d.stage, 1);
+}
+
+CHAIN_TEST(without_the_translators_slot_values_nothing_is_rewritten) {
+  // review-conc C3: the rewrite needs to know what "not enterable yet" looks like.
+  StageInputs in;
+  in.window = in.stubs = in.tables = in.fork_mark = true;
+  in.entry_values = false;
+  for (int s = 0; s <= kMaxStage; ++s) {
+    in.requested = s;
+    const StageDecision d = DecideStage(in);
+    CHECK_EQ(d.stage, s < 2 ? s : 1);
+    CHECK(d.tables);
+    CHECK_EQ(d.downgrades, s < 2 ? 0u : static_cast<unsigned>(kDownNoEntryValues));
+  }
 }
 
 CHAIN_TEST(an_impossible_request_runs_at_stage_zero) {

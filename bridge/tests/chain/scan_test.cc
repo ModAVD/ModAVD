@@ -416,6 +416,21 @@ CHAIN_TEST(init_rejects_bad_configurations) {
   cfg.scan.expected_slot = &SyntheticOracle;
   cfg.arena = nullptr;
   CHECK(!c.Init(cfg));
+  cfg.arena = reinterpret_cast<uint8_t*>(arena.data());
+  CHECK(c.Init(cfg));
+  // From the rewrite mode on, the two "not enterable yet" slot values are required.
+  std::vector<uint8_t> stubs(64 * 16);
+  cfg.mode = modavd_chain::kModeRewrite;
+  cfg.stubs = stubs.data();
+  cfg.window_begin = 0x10000;
+  cfg.window_end = 0x20000;
+  CHECK(!c.Init(cfg));
+  cfg.slot_translating = 0x100;
+  CHECK(!c.Init(cfg));
+  cfg.slot_invalidating = 0x200;
+  CHECK(c.Init(cfg));
+  cfg.arena = nullptr;
+  CHECK(!c.Init(cfg));
   // An unusable object ignores every call.
   c.BeforePublish(1, 2, 3, 4, true);
   c.AfterPublish(1, 2, 3, true);

@@ -76,6 +76,7 @@ enum Downgrade : unsigned {
   kDownStubsNotExec = 1u << 1,  // stub area could not be made executable: stage <= 1
   kDownNoTables = 1u << 2,      // table memory unavailable: counting only, stage <= 1
   kDownNoForkMark = 1u << 3,    // no MADV_WIPEONFORK: no tables, stage <= 1 (review-abi P1-1)
+  kDownNoEntryValues = 1u << 4, // "translating"/"invalidating" values unknown: stage <= 1 (review-conc C3)
 };
 
 struct StageInputs {
@@ -84,6 +85,7 @@ struct StageInputs {
   bool stubs = false;        // stub area executable (only asked for at stage >= 2)
   bool tables = false;       // table arena mapped
   bool fork_mark = false;    // MADV_WIPEONFORK page
+  bool entry_values = false; // the translator's "translating" / "invalidating" slot values
 };
 
 struct StageDecision {
@@ -109,6 +111,10 @@ inline StageDecision DecideStage(const StageInputs& in) {
   if (!in.fork_mark) d.downgrades |= kDownNoForkMark;
   if (in.fork_mark && !in.tables) d.downgrades |= kDownNoTables;
   if (!tables && stage > 1) stage = 1;
+  if (stage >= 2 && !in.entry_values) {
+    stage = 1;
+    d.downgrades |= kDownNoEntryValues;
+  }
   d.stage = stage;
   d.tables = tables;
   return d;

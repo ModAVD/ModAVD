@@ -83,7 +83,8 @@ bool Chainer::Init(const CoreConfig& config) {
   }
   if (config.mode >= kModeRewrite &&
       (config.stubs == nullptr || config.max_sites == 0 ||
-       config.window_begin >= config.window_end)) {
+       config.window_begin >= config.window_end || config.slot_translating == 0 ||
+       config.slot_invalidating == 0)) {
     return false;
   }
   cfg_ = config;
@@ -227,11 +228,18 @@ void Chainer::RewriteExit(uint64_t code, const ExitSite& exit) {
     return;
   }
   memcpy(reinterpret_cast<void*>(site), bytes, kExitLen);
+  if (cfg_.test_after_write != nullptr) cfg_.test_after_write(cfg_.test_ctx, site);
   if (cfg_.self_check) {
     uint64_t back = 0;
     uint8_t now[kExitLen];
     memcpy(now, reinterpret_cast<const void*>(site), kExitLen);
     if (DecodeExit(now, site, &back) != ExitForm::kRewritten || back != dest) {
+      // Not recorded as a site, so a disable could never send it back: put the
+      // translator's bytes back first. Still allowed, nobody can enter the region
+      // yet (review-conc C2).
+      uint8_t original[kExitLen];
+      EncodeOriginalExit(original, exit.slot);
+      memcpy(reinterpret_cast<void*>(site), original, kExitLen);
       ++c_.self_check_fail;
       DisableAll(kDisabledSelfCheck);
       return;
@@ -315,13 +323,28 @@ uint32_t Chainer::BeforePublish(uint64_t pc, uint64_t slot, uint64_t code, uint3
     }
   }
 
+  // Only code nobody can enter yet is rewritten with plain stores: its slot must
+  // still say "translating" (or "invalidating", if an invalidation caught it). The
+  // translator's own SetTranslatedAndUnlock asserts the same before it publishes,
+  // so on 0.2.3 this never fires; it guards a library that publishes differently
+  // (review-conc C3).
+  bool rewrite = cfg_.mode >= kModeRewrite && in_window;
+  if (rewrite) {
+    const uint64_t now = LoadSlot(slot);
+    if (now != cfg_.slot_translating && now != cfg_.slot_invalidating) {
+      ++c_.published_live;
+      rewrite = false;
+      if (cfg_.mode >= kModeLink) DisableAll(kDisabledLiveRegion);
+    }
+  }
+
   const uint8_t* bytes = reinterpret_cast<const uint8_t*>(code);
   ExitSite batch[kScanBatch];
   ScanStats st;
   size_t cursor = 0;
   for (;;) {
     const size_t n = ScanExits(bytes, size, cfg_.scan, batch, kScanBatch, &st, &cursor);
-    if (cfg_.mode >= kModeRewrite && in_window) {
+    if (rewrite) {
       for (size_t i = 0; i < n && !disabled(); ++i) RewriteExit(code, batch[i]);
     }
     if (n < kScanBatch || disabled()) break;

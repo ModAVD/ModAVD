@@ -32,9 +32,12 @@ struct Region {
   uint32_t size = 0;
   uint32_t guest_size = 0;
   bool in_window = true;
+  bool heavy = true;               // false: light-tier code, never scanned or rewritten
+  bool hooked = false;             // BeforePublish has run
   std::vector<uint64_t> sites;     // address of each direct exit (the 48 B9)
   std::vector<uint64_t> site_pcs;  // its target
   std::vector<uint8_t> emitted;    // bytes as the "translator" wrote them
+  std::vector<uint8_t> after_hook; // each exit's 12 bytes right after BeforePublish
 };
 
 class World {
@@ -71,6 +74,12 @@ class World {
     cfg.window_end = stubs_;
     cfg.stubs = reinterpret_cast<uint8_t*>(stubs_);
     cfg.self_check = self_check;
+    cfg.slot_translating = Translating();
+    cfg.slot_invalidating = Invalidating();
+    cfg.test_after_write = &World::AfterWrite;
+    cfg.test_ctx = this;
+    corrupt_write_ = 0;
+    writes_ = 0;
     cfg.scan.text_begin = reinterpret_cast<uint64_t>(text_);
     cfg.scan.text_end = cfg.scan.text_begin + sizeof(text_);
     cfg.scan.expected_slot = &World::Oracle;
@@ -79,6 +88,7 @@ class World {
     regions.reserve(1u << 16);
     entries_.clear();
     translating_.clear();
+    heavy_.clear();
     max_guest_size_ = 0;
     return core.Init(cfg);
   }
@@ -116,9 +126,10 @@ class World {
   // window or (as after the window ran out) outside it. `lead` filler bytes shift
   // the exits so that all four alignments come up.
   Region& Emit(uint64_t pc, const std::vector<ExitSpec>& exits, bool in_window = true,
-               uint32_t guest_size = 16, unsigned lead = 0) {
+               uint32_t guest_size = 16, unsigned lead = 0, bool heavy = true) {
     Region r;
     r.pc = pc;
+    r.heavy = heavy;
     r.guest_size = guest_size;
     r.in_window = in_window;
     std::vector<uint8_t> b(lead + 7, 0x90);
@@ -155,8 +166,14 @@ class World {
     return regions.back();
   }
 
-  void HookBefore(const Region& r) {
-    last_accepted_ = core.BeforePublish(r.pc, SlotAddr(r.pc), r.code, r.size, true);
+  void HookBefore(Region& r) {
+    last_accepted_ = core.BeforePublish(r.pc, SlotAddr(r.pc), r.code, r.size, r.heavy);
+    r.hooked = true;
+    r.after_hook.clear();
+    for (uint64_t site : r.sites) {
+      const uint8_t* b = reinterpret_cast<const uint8_t*>(site);
+      r.after_hook.insert(r.after_hook.end(), b, b + 12);
+    }
   }
   uint32_t last_accepted() const { return last_accepted_; }
 
@@ -167,21 +184,24 @@ class World {
     translating_.erase(r.pc);
     if (*Slot(r.pc) == Invalidating()) {
       *Slot(r.pc) = NotTranslated();
+      entries_.erase(r.pc);  // an upgrade's entry goes with it
+      heavy_.erase(r.pc);
       return;
     }
     CHECK_EQ(*Slot(r.pc), Translating());
     *Slot(r.pc) = r.code;
     entries_[r.pc] = r.guest_size;
+    heavy_[r.pc] = r.heavy;
     if (r.guest_size > max_guest_size_) max_guest_size_ = r.guest_size;
   }
 
-  void HookAfter(const Region& r) { core.AfterPublish(r.pc, SlotAddr(r.pc), r.code, true); }
+  void HookAfter(const Region& r) { core.AfterPublish(r.pc, SlotAddr(r.pc), r.code, r.heavy); }
 
   // The whole sequence on one "thread".
   Region& Publish(uint64_t pc, const std::vector<ExitSpec>& exits, bool in_window = true,
-                  uint32_t guest_size = 16, unsigned lead = 0) {
+                  uint32_t guest_size = 16, unsigned lead = 0, bool heavy = true) {
     BeginTranslation(pc);
-    Region& r = Emit(pc, exits, in_window, guest_size, lead);
+    Region& r = Emit(pc, exits, in_window, guest_size, lead, heavy);
     HookBefore(r);
     OrigSetTranslated(r);
     HookAfter(r);
@@ -198,8 +218,10 @@ class World {
     }
     for (auto it = entries_.begin(); it != entries_.end();) {
       const uint64_t pc = it->first;
-      if (pc < end && pc + it->second > start) {
+      // An entry being translated (an upgrade from the light tier) only got marked.
+      if (pc < end && pc + it->second > start && translating_.count(pc) == 0) {
         *Slot(pc) = NotTranslated();
+        heavy_.erase(pc);
         it = entries_.erase(it);
       } else {
         ++it;
@@ -298,12 +320,49 @@ class World {
     if (!r.in_window) CHECK(memcmp(now, r.emitted.data(), r.size) == 0);
   }
 
+  // After the hook, an exit's bytes may only change in its rel32 field, and only
+  // if it was rewritten (review-conc C4.4); outside the window not at all.
+  void CheckExitShapes(const Region& r) const {
+    if (!r.hooked) return;
+    for (size_t i = 0; i < r.sites.size(); ++i) {
+      const uint64_t site = r.sites[i];
+      const uint8_t* now = reinterpret_cast<const uint8_t*>(site);
+      const uint8_t* then = &r.after_hook[12 * i];
+      uint64_t ignored = 0;
+      const bool rewritten = modavd_chain::DecodeExit(then, site, &ignored) == modavd_chain::ExitForm::kRewritten;
+      const size_t rel = static_cast<size_t>(modavd_chain::ExitRelAddr(site) - site);
+      for (size_t k = 0; k < 12; ++k) {
+        if (rewritten && k >= rel && k < rel + 4) continue;
+        CHECK_EQ(now[k], then[k]);
+      }
+    }
+  }
+
+  // Makes the n-th exit write (1-based) come back wrong, as a concurrent writer or
+  // a bad store would; 0 = never.
+  void CorruptNthWrite(int n) {
+    corrupt_write_ = n;
+    writes_ = 0;
+  }
+  int writes() const { return writes_; }
+  // The slot holds published light-tier code (an upgrade to heavy may start).
+  bool HoldsLight(uint64_t pc) const {
+    auto it = heavy_.find(pc);
+    const uint64_t v = slots_[(pc - kGuestBase) / 4];
+    return it != heavy_.end() && !it->second && v != NotTranslated() && v != Translating() &&
+           v != Invalidating();
+  }
+
   std::vector<uint8_t> SnapshotStubs() const {
     const uint8_t* s = reinterpret_cast<const uint8_t*>(stubs_);
     return std::vector<uint8_t>(s, s + (outside_ - stubs_));
   }
 
  private:
+  static void AfterWrite(void* ctx, uint64_t site) {
+    World* w = static_cast<World*>(ctx);
+    if (++w->writes_ == w->corrupt_write_) reinterpret_cast<uint8_t*>(site)[11] ^= 0x01;
+  }
   static void Append64(std::vector<uint8_t>* b, uint64_t v) {
     for (int i = 0; i < 8; ++i) b->push_back(static_cast<uint8_t>(v >> (8 * i)));
   }
@@ -316,6 +375,8 @@ class World {
   uint32_t max_targets_ = 0;
   std::map<uint64_t, uint32_t> entries_;  // the translator's map: pc -> guest size
   std::set<uint64_t> translating_;
+  std::map<uint64_t, bool> heavy_;       // pc -> its slot holds heavy (true) or light code
+  int corrupt_write_ = 0, writes_ = 0;
   uint64_t max_guest_size_ = 0;
   uint32_t last_accepted_ = 0;
 };

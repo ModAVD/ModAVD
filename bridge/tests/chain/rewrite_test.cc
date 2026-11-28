@@ -345,6 +345,97 @@ CHAIN_TEST(disable_stops_rewriting) {
   w->CheckExitsAgreeWithSlots();
 }
 
+CHAIN_TEST(a_write_that_reads_back_wrong_is_undone_before_the_disable) {
+  // review-conc C2. The second exit of A reads back wrong. It was never recorded
+  // as a site, so the disable alone could not send it anywhere: in the link mode it
+  // would stay a direct jump into B for good. It has to be the translator's own
+  // bytes again.
+  for (int mode : {static_cast<int>(modavd_chain::kModeRewrite),
+                   static_cast<int>(modavd_chain::kModeLink)}) {
+    auto w = std::make_unique<World>();
+    CHECK(w->Init(mode));
+    const uint64_t A = World::Pc(10), B = World::Pc(20), C = World::Pc(30);
+    w->Publish(B, {});  // heavy: in the link mode an exit to B is linked as it is written
+    w->CorruptNthWrite(2);
+    Region& a = w->Publish(A, {{C, false}, {B, true}, {C, true}});
+    CHECK_EQ(w->writes(), 2);
+    CHECK(w->core.disabled());
+    CHECK_EQ(w->core.disable_reason(), modavd_chain::kDisabledSelfCheck);
+    CHECK_EQ(w->core.counters().self_check_fail, 1);
+    CHECK(w->Follow(a.sites[0]).via == World::Via::kStub);  // recorded; the disable kept it at its stub
+    for (size_t i : {size_t{1}, size_t{2}}) {
+      CHECK(memcmp(reinterpret_cast<const void*>(a.sites[i]), &a.emitted[a.sites[i] - a.code],
+                   kExitLen) == 0);
+      CHECK(w->Follow(a.sites[i]).via == World::Via::kSlot);
+    }
+    CHECK_EQ(w->CountVia(World::Via::kDirect), 0);
+    w->CheckExitsAgreeWithSlots();
+    // B goes away and comes back: nothing may still lead into its old code.
+    w->Invalidate(B, B + 4);
+    w->CheckExitsAgreeWithSlots();
+    w->Publish(B, {{A, false}});
+    w->CheckExitsAgreeWithSlots();
+    CHECK_EQ(w->CountVia(World::Via::kDirect), 0);
+  }
+}
+
+CHAIN_TEST(a_region_that_can_already_be_entered_is_not_rewritten) {
+  // review-conc C3. Plain stores are only fine while the slot still says
+  // "translating" or "invalidating".
+  for (int mode : {static_cast<int>(modavd_chain::kModeRewrite),
+                   static_cast<int>(modavd_chain::kModeLink)}) {
+    auto w = std::make_unique<World>();
+    CHECK(w->Init(mode));
+    const uint64_t A = World::Pc(10), B = World::Pc(20);
+    Region& r = w->Emit(A, {{B, false}, {B, true}});
+    *w->Slot(A) = r.code;  // a library that publishes before telling us
+    w->HookBefore(r);
+    CHECK(memcmp(reinterpret_cast<const void*>(r.code), r.emitted.data(), r.size) == 0);
+    CHECK_EQ(w->core.counters().published_live, 1);
+    CHECK_EQ(w->core.counters().exits, 2);  // still scanned and counted
+    CHECK_EQ(w->core.counters().sites, 0);
+    if (mode == modavd_chain::kModeLink) {
+      CHECK(w->core.disabled());
+      CHECK_EQ(w->core.disable_reason(), modavd_chain::kDisabledLiveRegion);
+    } else {
+      CHECK(!w->core.disabled());
+    }
+    w->CheckExitsAgreeWithSlots();
+  }
+  // A region an invalidation caught while it was being made cannot be entered
+  // either ("invalidating"): rewritten as usual, then dropped by the translator.
+  auto w = std::make_unique<World>();
+  CHECK(w->Init(modavd_chain::kModeRewrite));
+  const uint64_t C = World::Pc(30), B = World::Pc(20);
+  w->BeginTranslation(C);
+  Region& c = w->Emit(C, {{B, false}});
+  w->OrigInvalidate(C, C + 4);
+  CHECK_EQ(w->SlotValue(C), w->Invalidating());
+  w->HookBefore(c);
+  CHECK(w->Follow(c.sites[0]).via == World::Via::kStub);
+  CHECK_EQ(w->core.counters().published_live, 0);
+  w->OrigSetTranslated(c);
+  w->HookAfter(c);
+  CHECK_EQ(w->core.counters().heavy_lost, 1);
+  CHECK(!w->core.disabled());
+}
+
+CHAIN_TEST(light_regions_are_never_scanned_or_rewritten) {
+  auto w = std::make_unique<World>();
+  CHECK(w->Init(modavd_chain::kModeRewrite));
+  const uint64_t A = World::Pc(10), B = World::Pc(20);
+  Region& l = w->Publish(A, {{B, false}, {B, true}}, true, 16, 0, /*heavy=*/false);
+  CHECK(memcmp(reinterpret_cast<const void*>(l.code), l.emitted.data(), l.size) == 0);
+  CHECK_EQ(w->core.counters().heavy_regions, 0);
+  CHECK_EQ(w->core.counters().exits, 0);
+  CHECK_EQ(w->CountVia(World::Via::kSlot), 2);
+  // The same pc upgraded to heavy later is rewritten.
+  Region& h = w->Publish(A, {{B, false}});
+  CHECK(w->Follow(h.sites[0]).via == World::Via::kStub);
+  w->CheckExitsAgreeWithSlots();
+  CHECK(!w->core.disabled());
+}
+
 namespace {
 
 void DumpThroughChainer(const char* tag) {

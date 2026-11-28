@@ -32,6 +32,14 @@ bool EncodeExit(uint8_t out[kExitLen], uint64_t site, uint64_t dest) {
   return true;
 }
 
+void EncodeOriginalExit(uint8_t out[kExitLen], uint64_t slot) {
+  out[0] = 0x48;
+  out[1] = 0xb9;
+  memcpy(out + 2, &slot, sizeof(slot));
+  out[10] = 0xff;
+  out[11] = 0x21;
+}
+
 ExitForm DecodeExit(const uint8_t bytes[kExitLen], uint64_t site, uint64_t* value) {
   if (bytes[0] == 0x48 && bytes[1] == 0xb9 && bytes[10] == 0xff && bytes[11] == 0x21) {
     uint64_t slot;

@@ -93,6 +93,8 @@ class DumpWorld {
     cfg.window_end = stubs_;
     cfg.stubs = reinterpret_cast<uint8_t*>(stubs_);
     cfg.self_check = true;
+    cfg.slot_translating = kTranslating;
+    cfg.slot_invalidating = kInvalidating;
     cfg.scan.text_begin = dump.text_begin;
     cfg.scan.text_end = dump.text_end;
     cfg.scan.expected_slot = &DumpWorld::Oracle;
@@ -102,6 +104,7 @@ class DumpWorld {
 
   static constexpr uint64_t kNotTranslated = 0x1000;
   static constexpr uint64_t kTranslating = 0x2000;
+  static constexpr uint64_t kInvalidating = 0x3000;
 
   uint64_t SlotAddr(uint64_t pc) { return reinterpret_cast<uint64_t>(&slots_[index_.at(pc)]); }
   uint64_t SlotValue(uint64_t pc) { return slots_[index_.at(pc)]; }

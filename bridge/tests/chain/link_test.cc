@@ -430,6 +430,45 @@ CHAIN_TEST(retranslation_during_an_invalidation_in_flight_is_not_a_tripwire) {
   w->CheckExitsAgreeWithSlots();
 }
 
+CHAIN_TEST(retranslation_in_the_light_tier_unlinks_and_the_upgrade_links_again) {
+  // review-conc C4.2: on the device the code at an invalidated pc comes back
+  // through the light tier first, and only later as heavy code.
+  auto w = LinkWorld();
+  const uint64_t A = World::Pc(10), B = World::Pc(20), C = World::Pc(30);
+  Region& a = w->Publish(A, {{B, false}});
+  w->Publish(B, {{A, true}});
+  CHECK(w->Follow(a.sites[0]).via == Via::kDirect);
+  // A light region's exits are left exactly as the translator wrote them.
+  Region& l = w->Publish(C, {{A, false}, {B, true}}, true, 16, 0, /*heavy=*/false);
+  CHECK(memcmp(reinterpret_cast<const void*>(l.code), l.emitted.data(), l.size) == 0);
+  CHECK(w->Follow(l.sites[0]).via == Via::kSlot);
+  // B is invalidated; while T1 is between its halves T2 publishes B's light code.
+  w->InvBefore(B, B + 4);
+  w->OrigInvalidate(B, B + 4);
+  Region& bl = w->Publish(B, {}, true, 16, 1, /*heavy=*/false);
+  CHECK(!w->core.disabled());
+  CHECK_EQ(w->core.counters().tripwire, 0);
+  CHECK_EQ(w->core.counters().tripwire_benign, 1);
+  CHECK(w->Follow(a.sites[0]).via == Via::kStub);
+  CHECK_EQ(w->Follow(a.sites[0]).host, bl.code);
+  w->InvAfter(B, B + 4);
+  CHECK(w->Follow(a.sites[0]).via == Via::kStub);
+  CHECK_EQ(w->core.Lookup(B).host, 0);
+  w->CheckExitsAgreeWithSlots();
+  // The upgrade to heavy links A's exit again.
+  Region& bh = w->Publish(B, {{C, false}});
+  CHECK(w->Follow(a.sites[0]).via == Via::kDirect);
+  CHECK_EQ(w->Follow(a.sites[0]).host, bh.code);
+  // Light code of B published while nothing is in flight, B still heavy-linked:
+  // that would be a slot leaving the heavy state behind our back.
+  *w->Slot(B) = w->NotTranslated();
+  w->Publish(B, {}, true, 16, 2, /*heavy=*/false);
+  CHECK(w->core.disabled());
+  CHECK_EQ(w->core.disable_reason(), modavd_chain::kDisabledTripwire);
+  CHECK_EQ(w->CountVia(Via::kDirect), 0);
+  w->CheckExitsAgreeWithSlots();
+}
+
 CHAIN_TEST(retranslation_of_a_target_that_was_linked_in_the_gap) {
   // Both races at once: B is linked between the halves of T1's invalidation, the
   // translator takes its slot, and a third thread starts translating B again before
@@ -705,13 +744,20 @@ void Stress(uint64_t seed, int steps) {
         case 0: {
           if (w->regions.size() >= 3500) break;
           const uint64_t pc = World::Pc(rng.Below(kPcs));
-          if (w->SlotValue(pc) != w->NotTranslated()) break;  // AddAndLockForTranslation refuses
+          // New code goes to either tier; code in the light tier is upgraded now and
+          // then (review-conc C4.2: retranslation after an invalidation starts light).
+          bool heavy = true;
+          if (w->SlotValue(pc) == w->NotTranslated()) {
+            heavy = rng.Below(3) != 0;
+          } else if (!(w->HoldsLight(pc) && rng.Below(2) == 0)) {
+            break;  // AddAndLockForTranslation refuses
+          }
           w->BeginTranslation(pc);
           std::vector<ExitSpec> exits;
           const int n = static_cast<int>(rng.Below(5));
           for (int k = 0; k < n; ++k) exits.push_back({World::Pc(rng.Below(kPcs)), rng.Below(3) == 0});
           const uint32_t guest_size = 4 * static_cast<uint32_t>(1 + rng.Below(16));
-          w->Emit(pc, exits, rng.Below(16) != 0, guest_size, static_cast<unsigned>(rng.Below(4)));
+          w->Emit(pc, exits, rng.Below(16) != 0, guest_size, static_cast<unsigned>(rng.Below(4)), heavy);
           t.region = w->regions.size() - 1;
           t.step = 1;
           break;
@@ -750,8 +796,11 @@ void Stress(uint64_t seed, int steps) {
       }
     }
     // Outside their exits, regions never change (a few each step, all at the end).
+    // Inside them, once hooked, only a rewritten exit's rel32 (review-conc C4.4).
     for (int k = 0; k < 48 && !w->regions.empty(); ++k) {
-      w->CheckBytesOutsideExits(w->regions[rotate++ % w->regions.size()]);
+      const Region& r = w->regions[rotate++ % w->regions.size()];
+      w->CheckBytesOutsideExits(r);
+      w->CheckExitShapes(r);
     }
     // The invariant, after every step.
     size_t direct = 0;
@@ -788,7 +837,10 @@ void Stress(uint64_t seed, int steps) {
     if (t.step != 0) w->HookAfter(w->regions[t.region]);
   }
   w->CheckExitsAgreeWithSlots();
-  for (const Region& r : w->regions) w->CheckBytesOutsideExits(r);
+  for (const Region& r : w->regions) {
+    w->CheckBytesOutsideExits(r);
+    w->CheckExitShapes(r);
+  }
   const auto& c = w->core.counters();
   CHECK(!w->core.disabled());
   CHECK_EQ(c.tripwire, 0);

@@ -96,6 +96,13 @@ constexpr uintptr_t kEntrySlot = 0x0;              // GuestCodeEntry: address of
 constexpr uintptr_t kEntryKind = 0x10;
 constexpr uint32_t kKindLight = 1;
 constexpr uint32_t kKindHeavy = 2;
+// The values a dispatch slot holds while its region cannot be entered: the
+// translator keeps them in two variables (kEntryTranslating, kEntryInvalidating),
+// set by its constructors to its exported entry stubs.
+constexpr uintptr_t kEntryTranslatingVar = 0x241d10;
+constexpr uintptr_t kEntryInvalidatingVar = 0x241d20;
+constexpr uintptr_t kEntryTranslatingStub = 0x208fd0;   // ndk_translation_entry_Translating
+constexpr uintptr_t kEntryInvalidatingStub = 0x208ff0;  // ndk_translation_entry_Invalidating
 // chain_probe.h checks every one of these against the mapped library.
 
 constexpr uint32_t kMaxTargets = 1u << 19;
@@ -337,7 +344,7 @@ void LogStats(int64_t now) {
       " trip=%llu/%llu selfmis=%llu conflict=%llu"
       " chk=%llu"
       " aud=%llu/%llu emit=%llu/%llu/%llu lockheavy=%llu unl=%llu"
-      " ftc=%llu ufork=%llu fgu=%llu",
+      " ftc=%llu ufork=%llu fgu=%llu live=%llu",
       KernelPid(), static_cast<long long>((now - g_enabled_ms) / 1000), g_stage,
       disabled ? reason : 0,
       (unsigned long long)Peek(&g_n.set_heavy), (unsigned long long)Peek(&g_n.set_light),
@@ -374,7 +381,7 @@ void LogStats(int64_t now) {
       (unsigned long long)Peek(&g_n.emit_table_full), (unsigned long long)Peek(&g_n.lock_heavy),
       (unsigned long long)c.disable_unlinked,
       (unsigned long long)Peek(&g_n.foreign_tc), (unsigned long long)Peek(&g_n.unknown_fork),
-      (unsigned long long)Peek(&g_n.fork_gave_up));
+      (unsigned long long)Peek(&g_n.fork_gave_up), (unsigned long long)c.published_live);
 }
 
 // Called only by the publication hook, holding nothing (review-conc C6: not from
@@ -660,6 +667,7 @@ const char* DowngradeText(unsigned bit) {
     case modavd_chain::kDownStubsNotExec: return "the stub area cannot be made executable";
     case modavd_chain::kDownNoTables: return "table memory unavailable";
     case modavd_chain::kDownNoForkMark: return "no MADV_WIPEONFORK, fork children cannot be told apart";
+    case modavd_chain::kDownNoEntryValues: return "the translator's translating/invalidating values are not the expected ones";
     default: return "?";
   }
 }
@@ -827,6 +835,11 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   }
   in.tables = arena != MAP_FAILED;
+  // review-conc C3: a region is rewritten only while its slot says one of these.
+  const uint64_t translating = *reinterpret_cast<const uint64_t*>(g_base + kEntryTranslatingVar);
+  const uint64_t invalidating = *reinterpret_cast<const uint64_t*>(g_base + kEntryInvalidatingVar);
+  in.entry_values = translating == g_base + kEntryTranslatingStub &&
+                    invalidating == g_base + kEntryInvalidatingStub;
   modavd_chain::StageDecision d = modavd_chain::DecideStage(in);
   bool core = false;
   if (d.tables) {
@@ -835,6 +848,8 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
                             : d.stage == 2 ? modavd_chain::kModeRewrite : modavd_chain::kModeObserve;
     cfg.stubs = d.stage >= 2 ? reinterpret_cast<uint8_t*>(g_window.code_end) : nullptr;
     cfg.self_check = g_verify != 0;
+    cfg.slot_translating = translating;
+    cfg.slot_invalidating = invalidating;
     cfg.arena = static_cast<uint8_t*>(arena);
     cfg.arena_size = arena_bytes;
     cfg.max_targets = kMaxTargets;
