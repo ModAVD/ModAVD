@@ -6,6 +6,7 @@
 //   0  the translator calls four of its own functions through wrappers that forward
 //      unchanged and count (what is translated, what is invalidated, how the code
 //      pool grows, how many direct exits each heavy region has);
+//   1  + code-pool blocks come out of one contiguous window and stay writable;
 // A lower stage never performs a write that belongs to a higher one.
 //
 // Where it hooks (all four are reached through the translator's PLT from every
@@ -45,6 +46,7 @@
 
 #include "chain_api.h"
 #include "chain_table.h"
+#include "chain_window.h"
 
 #define CHAIN_LOG(...) __android_log_print(ANDROID_LOG_INFO, "modavd_chain", __VA_ARGS__)
 
@@ -87,11 +89,14 @@ constexpr uintptr_t kIndexProbe = 0x20221e;
 constexpr unsigned char kIndexProbeHead[3] = {0x41, 0x81, 0xe6};
 constexpr unsigned char kIndexProbeTail[3] = {0xff, 0xff, 0x00};
 
-constexpr int kMaxStage = 0;  // highest modavd.chain.stage this build implements
+constexpr int kMaxStage = 1;  // highest modavd.chain.stage this build implements
 
 
 constexpr uint32_t kMaxTargets = 1u << 19;
 constexpr uint32_t kMaxSites = 1u << 21;
+constexpr int kDefaultWindowMb = 1024;
+constexpr int kMinWindowMb = 16;
+constexpr int kMaxWindowMb = 2040;
 
 // The translator's types, as far as the calling convention needs them.
 struct HostCodePiece {  // trivially copyable, 16 bytes: passed in memory after five integer args
@@ -136,6 +141,8 @@ int g_core_on = 0;  // the tables are usable
 int* g_fork_mark = nullptr;
 int g_pid = 0;
 Chainer g_core;
+modavd_chain::Window g_window;
+int g_window_on = 0;
 
 constexpr int kMarkOwned = 1;      // *g_fork_mark: this process owns the state
 constexpr int kMarkAdopting = 2;   // ... a fork child is taking it over
@@ -146,6 +153,7 @@ struct HookCounters {
   uint64_t set_heavy, set_light, set_other, light_bytes;
   uint64_t pool_blocks, pool_bytes;        // blocks the default code pool asked for
   uint64_t detach;
+  uint64_t win_blocks, win_fallback, win_mprotect_fail, win_detach_kept;
   uint64_t foreign_tc;                     // a hook saw a TranslationCache that is not the instance
   uint64_t unknown_fork;
   uint64_t ticks;
@@ -375,6 +383,7 @@ void LogStats(int64_t now) {
       "st pid=%d up=%llds stage=%d dis=%d set=%llu/%llu/%llu lightB=%llu heavy=%llu/%lluB"
       " out=%llu pub=%llu lost=%llu exits=%llu(adj=%llu,sig=%llu,max=%llu) unk=%llu mis=%llu"
       " ovf=%llu pool=%llu/%lluB det=%llu"
+      " win=%llu/%lluB used=%llu/%llu fb=%llu mpf=%llu kept=%llu"
       " tg=%llu full=%llu"
       " inv=%llu/%lluB/max=%llu hit=%llu fullscan=%llu"
       " trip=%llu/%llu selfmis=%llu conflict=%llu"
@@ -391,6 +400,12 @@ void LogStats(int64_t now) {
       (unsigned long long)c.slot_mismatch, (unsigned long long)c.scan_overflow,
       (unsigned long long)Peek(&g_n.pool_blocks), (unsigned long long)Peek(&g_n.pool_bytes),
       (unsigned long long)Peek(&g_n.detach),
+      (unsigned long long)Peek(&g_n.win_blocks),
+      (unsigned long long)(g_window_on ? g_window.used() : 0),
+      (unsigned long long)(g_window_on ? g_window.used() >> 20 : 0),
+      (unsigned long long)(g_window_on ? g_window.capacity() >> 20 : 0),
+      (unsigned long long)Peek(&g_n.win_fallback), (unsigned long long)Peek(&g_n.win_mprotect_fail),
+      (unsigned long long)Peek(&g_n.win_detach_kept),
       (unsigned long long)c.targets, (unsigned long long)c.table_full,
       (unsigned long long)c.inv_calls, (unsigned long long)c.inv_bytes,
       (unsigned long long)c.inv_max_bytes, (unsigned long long)c.inv_heavy_hit,
@@ -502,6 +517,28 @@ ExecRegionRaw* WrapCreate(ExecRegionRaw* result, uint64_t size) {
   if (!Active()) return original(result, size);
   Bump(&g_n.pool_blocks);
   Bump(&g_n.pool_bytes, (size + 0xfff) & ~uint64_t{0xfff});
+  if (__atomic_load_n(&g_window_on, __ATOMIC_ACQUIRE) != 0) {
+    uint64_t rounded = 0;
+    const uint64_t block = g_window.Take(size, &rounded);
+    if (block == 0) {
+      Bump(&g_n.win_fallback);  // window used up: the translator's own allocator from here on
+    } else {
+      const int saved_errno = errno;
+      const int rc = mprotect(reinterpret_cast<void*>(block), rounded,
+                              PROT_READ | PROT_WRITE | PROT_EXEC);
+      errno = saved_errno;
+      if (rc == 0) {
+        Bump(&g_n.win_blocks);
+        result->begin = block;
+        result->size = rounded;
+        return result;
+      }
+      // Not allowed here after all: stop using the window, regions outside it are
+      // never rewritten.
+      Bump(&g_n.win_mprotect_fail);
+      __atomic_store_n(&g_window_on, 0, __ATOMIC_RELEASE);
+    }
+  }
   return original(result, size);
 }
 
@@ -512,6 +549,12 @@ void WrapDetach(ExecRegionRaw* self) {
     return;
   }
   Bump(&g_n.detach);
+  // A block of ours stays writable and executable; anything else (the translator's
+  // own blocks, the ELF-backed pool of function wrappers) is none of our business.
+  if (g_window.valid() && self != nullptr && g_window.ContainsCode(self->begin)) {
+    Bump(&g_n.win_detach_kept);
+    return;
+  }
   original(self);
 }
 
@@ -569,6 +612,19 @@ bool WriteGotSlot(uintptr_t slot, void* value) {
   __atomic_store_n(reinterpret_cast<void**>(slot), value, __ATOMIC_RELEASE);
   // The translator is BIND_NOW with RELRO: these pages are read-only once loaded.
   mprotect(reinterpret_cast<void*>(page), 0x1000, PROT_READ);
+  return true;
+}
+
+// Reserves the window: address space only, nothing is committed and nothing is
+// accessible until a block is handed out.
+bool ReserveWindow(int window_mb, uint64_t stub_bytes) {
+  const uint64_t total = static_cast<uint64_t>(window_mb) << 20;
+  void* p = mmap(nullptr, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (p == MAP_FAILED) return false;
+  if (!g_window.Init(reinterpret_cast<uint64_t>(p), total, stub_bytes)) {
+    munmap(p, total);
+    return false;
+  }
   return true;
 }
 
@@ -672,6 +728,18 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
     }
   }
 
+  uint64_t stub_bytes = 0;
+  const int window_mb = PropInt("modavd.chain.window_mb", kDefaultWindowMb, kMinWindowMb,
+                                kMaxWindowMb);
+  if (stage >= 1) {
+    if (ReserveWindow(window_mb, stub_bytes)) {
+      __atomic_store_n(&g_window_on, 1, __ATOMIC_RELEASE);
+    } else {
+      CHAIN_LOG("enable: could not reserve a %d MiB window (errno=%d); falling back to stage 0",
+                window_mb, errno);
+      stage = 0;
+    }
+  }
 
   // The tables: address space now, pages as they are used.
   const size_t arena_bytes = Chainer::ArenaBytes(kMaxTargets, kMaxSites);
@@ -683,6 +751,10 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
   cfg.arena_size = arena_bytes;
   cfg.max_targets = kMaxTargets;
   cfg.max_sites = kMaxSites;
+  if (stage >= 1) {
+    cfg.window_begin = g_window.begin;
+    cfg.window_end = g_window.code_end;
+  }
   cfg.scan = g_scan;
   const bool core = arena != MAP_FAILED && g_core.Init(cfg);
   if (!core) {
@@ -697,8 +769,12 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
   g_next_stats_ms = g_enabled_ms + static_cast<int64_t>(g_stats_sec) * 1000;
   __atomic_store_n(&g_core_on, core ? 1 : 0, __ATOMIC_RELEASE);
   __atomic_store_n(&g_active, 1, __ATOMIC_RELEASE);
-  CHAIN_LOG("enable: pid=%d pkg=%s stage=%d verify=%d stats_sec=%d tables=%d", g_pid, package,
-            stage, g_verify, g_stats_sec, core ? 1 : 0);
+  CHAIN_LOG("enable: pid=%d pkg=%s stage=%d verify=%d stats_sec=%d tables=%d window=%p+%lluM "
+            "code_end=%p",
+            g_pid, package, stage, g_verify, g_stats_sec, core ? 1 : 0,
+            reinterpret_cast<void*>(g_window.begin),
+            static_cast<unsigned long long>((g_window.end - g_window.begin) >> 20),
+            reinterpret_cast<void*>(g_window.code_end));
   return 1;
 }
 
