@@ -29,9 +29,19 @@ size_t ScanExits(const uint8_t* code, size_t size, const ScanParams& params, Exi
   if (code == nullptr) size = 0;
   for (; p + kExitLen <= size; ++p) {
     if (cursor != nullptr && out != nullptr && n == cap) break;  // batch full: resume here
-    if (!(code[p] == 0x48 && code[p + 1] == 0xb9 && code[p + 10] == 0xff && code[p + 11] == 0x21)) {
-      continue;
+    if (code[p + 1] != 0xb9) {
+      // No shape starts before the byte in front of the next B9: go there in one
+      // step (memchr), instead of testing every offset. The offsets skipped are
+      // exactly those the test below would have rejected.
+      const size_t last = size - kExitLen;  // the last offset a shape can start at
+      const void* hit = p < last ? memchr(code + p + 2, 0xb9, last - p) : nullptr;
+      if (hit == nullptr) {
+        p = last + 1;  // where the byte-by-byte walk would have stopped
+        break;
+      }
+      p = static_cast<size_t>(static_cast<const uint8_t*>(hit) - code) - 1;
     }
+    if (!(code[p] == 0x48 && code[p + 10] == 0xff && code[p + 11] == 0x21)) continue;
     ++st.pattern;
     ExitSite site;
     if (p >= kAdjacentPrefix && code[p - 10] == 0x48 && code[p - 9] == 0xb8) {

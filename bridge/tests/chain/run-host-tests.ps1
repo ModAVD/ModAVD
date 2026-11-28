@@ -40,6 +40,7 @@ $core += 'chain_patch.cc'
 $tests += 'rewrite_test'
 $tests += 'link_test'
 $tests += 'invalidate_test'
+$tests += 'publish_test'
 if ($Only) {
   $want = $Only -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
   $unknown = $want | Where-Object { $tests -notcontains $_ }

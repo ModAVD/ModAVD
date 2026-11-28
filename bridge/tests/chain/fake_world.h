@@ -16,6 +16,7 @@
 #include <set>
 #include <vector>
 
+#include "../../chain/chain_publish.h"
 #include "../../chain/chain_table.h"
 #include "chain_test.h"
 
@@ -54,6 +55,15 @@ class World {
   size_t num_pcs = kNumPcs;
   // Set before Init(): false is modavd.chain.fastinv=0 (the core refuses every range).
   bool core_fast_invalidate = true;
+  // Set before Init(): false is modavd.chain.fastpub=0 (every publication takes the
+  // lock and is scanned under it).
+  bool core_fast_publish = true;
+  // What the publication hook's environment says and counts (chain_publish.h).
+  bool own_process = true;
+  int pending_disable = 0;
+  uint64_t publish_locks = 0;
+  bool last_locked = false;
+  bool last_disabled = false;
 
   // mode: a modavd_chain::Mode value.
   // poison: verify mode's rcx pads (link mode only).
@@ -83,6 +93,7 @@ class World {
     cfg.pads = poison ? reinterpret_cast<uint8_t*>(pads_) : nullptr;
     cfg.self_check = self_check;
     cfg.fast_invalidate = core_fast_invalidate;
+    cfg.fast_publish = core_fast_publish;
     cfg.slot_translating = Translating();
     cfg.slot_invalidating = Invalidating();
     cfg.test_after_write = &World::AfterWrite;
@@ -181,9 +192,30 @@ class World {
     return regions.back();
   }
 
+  // The publication hook's first half, the code the runtime runs (chain_publish.h).
+  struct PublishEnv {
+    World* w;
+    bool OwnProcess() { return w->own_process; }
+    uint64_t MaxGuestSize() { return w->max_guest_size_; }
+    bool DisablePending() { return w->pending_disable != 0; }
+    int TakePendingDisable() {
+      const int reason = w->pending_disable;
+      w->pending_disable = 0;
+      return reason;
+    }
+    template <class F>
+    void Locked(F f) {
+      ++w->publish_locks;
+      f();
+    }
+  };
   void HookBefore(Region& r) {
-    core.NoteMaxGuestSize(max_guest_size_);  // as the runtime does before every publication
-    last_accepted_ = core.BeforePublish(r.pc, SlotAddr(r.pc), r.code, r.size, r.heavy);
+    PublishEnv env{this};
+    const modavd_chain::PublishFront front =
+        modavd_chain::PublishBefore(&core, &env, r.pc, SlotAddr(r.pc), r.code, r.size, r.heavy);
+    last_accepted_ = front.accepted;
+    last_locked = front.locked;
+    last_disabled = front.disabled;
     r.hooked = true;
     r.after_hook.clear();
     for (uint64_t site : r.sites) {

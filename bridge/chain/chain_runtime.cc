@@ -62,6 +62,7 @@
 #include "chain_invalidate.h"
 #include "chain_lock.h"
 #include "chain_probe.h"
+#include "chain_publish.h"
 #include "chain_table.h"
 #include "chain_window.h"
 
@@ -161,6 +162,7 @@ int g_window_on = 0;
 // Counters the hooks bump without the chain lock.
 struct HookCounters {
   uint64_t set_heavy, set_light, set_other, light_bytes;
+  uint64_t set_unlocked;                   // publications that needed neither the chain lock nor BeforePublish()
   uint64_t pool_blocks, pool_bytes;        // blocks the default code pool asked for
   uint64_t detach;
   uint64_t win_blocks, win_fallback, win_mprotect_fail, win_detach_kept;
@@ -441,7 +443,7 @@ void LogStats(int64_t now, int at_exit) {
       " chk=%llu"
       " aud=%llu/%llu emit=%llu/%llu/%llu lockheavy=%llu unl=%llu"
       " ftc=%llu ufork=%llu fgu=%llu live=%llu sync=%llu/%llu padw=%llu untr=%llu"
-      " invf=%llu/%llu invr=%llu/%llu/%llu/%llu/%llu mgs=%llu%s",
+      " invf=%llu/%llu invr=%llu/%llu/%llu/%llu/%llu mgs=%llu pubf=%llu%s",
       KernelPid(), static_cast<long long>((now - g_enabled_ms) / 1000), g_stage,
       disabled ? reason : 0,
       (unsigned long long)Peek(&g_n.set_heavy), (unsigned long long)Peek(&g_n.set_light),
@@ -485,7 +487,7 @@ void LogStats(int64_t now, int at_exit) {
       (unsigned long long)c.inv_refused_range, (unsigned long long)c.inv_refused_pages,
       (unsigned long long)c.inv_refused_bit, (unsigned long long)c.inv_refused_tickets,
       (unsigned long long)c.inv_refused_unadopted,
-      (unsigned long long)c.max_guest_seen,
+      (unsigned long long)c.max_guest_seen, (unsigned long long)Peek(&g_n.set_unlocked),
       at_exit == 0 ? "" : (at_exit == 1 ? " exit=1" : " exit=2"));
 }
 
@@ -563,6 +565,21 @@ void AtExit() {
 // ---------------------------------------------------------------------------
 // The wrappers.
 // ---------------------------------------------------------------------------
+// chain_publish.h on the real system. The caller saves and restores errno.
+struct PublishEnv {
+  bool OwnProcess() { return g_cl.OwnProcess(); }
+  uint64_t MaxGuestSize() {
+    return __atomic_load_n(reinterpret_cast<const uint64_t*>(g_tc + kTcMaxGuestSize), __ATOMIC_ACQUIRE);
+  }
+  bool DisablePending() { return __atomic_load_n(&g_pending_disable, __ATOMIC_ACQUIRE) != 0; }
+  int TakePendingDisable() { return __atomic_exchange_n(&g_pending_disable, 0, __ATOMIC_ACQ_REL); }
+  template <class F>
+  void Locked(F f) {
+    Held held;
+    f();
+  }
+};
+
 void WrapSetTranslatedAndUnlock(void* tc, uint64_t pc, void* entry, uint32_t guest_size,
                                 uint32_t kind, HostCodePiece code) {
   const auto original = reinterpret_cast<SetTranslatedFn>(g_original[kHookSetTranslated]);
@@ -599,20 +616,16 @@ void WrapSetTranslatedAndUnlock(void* tc, uint64_t pc, void* entry, uint32_t gue
         emitted = __atomic_exchange_n(&cell->count, 0, __ATOMIC_ACQ_REL);
       }
     }
-    uint32_t accepted = 0;
-    bool compared = false;
-    {
-      Held held;
-      const int pending = __atomic_exchange_n(&g_pending_disable, 0, __ATOMIC_ACQ_REL);
-      if (pending != 0) g_core.DisableAll(pending);
-      g_core.NoteMaxGuestSize(
-          __atomic_load_n(reinterpret_cast<const uint64_t*>(g_tc + kTcMaxGuestSize), __ATOMIC_ACQUIRE));
-      accepted = g_core.BeforePublish(pc, slot, host, code.size, heavy);
-      compared = heavy && counting && !g_core.disabled();
-    }
+    // chain_publish.h: a region that is not heavy takes the chain lock only when
+    // its pc has a record holding heavy code; a heavy one is scanned before the
+    // lock and recorded and rewritten under it.
+    PublishEnv env;
+    const modavd_chain::PublishFront front =
+        modavd_chain::PublishBefore(&g_core, &env, pc, slot, host, code.size, heavy);
+    if (!front.locked) Bump(&g_n.set_unlocked);
     // Counted, not acted on: a pc below 4 GiB gets a shorter exit the scanner does
     // not accept, so a difference alone is not proof of anything.
-    if (compared && emitted != accepted) Bump(&g_n.emit_mismatch);
+    if (heavy && counting && !front.disabled && emitted != front.accepted) Bump(&g_n.emit_mismatch);
     errno = saved_errno;
   }
   original(tc, pc, entry, guest_size, kind, code);
@@ -965,6 +978,10 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
   char fast_value[PROP_VALUE_MAX];
   const bool fast_inv =
       modavd_chain::IsNotZero(PropGet("modavd.chain.fastinv", fast_value) ? fast_value : nullptr);
+  // And to "every publication takes the lock and is scanned under it": modavd.chain.fastpub=0.
+  char fastpub_value[PROP_VALUE_MAX];
+  const bool fast_pub = modavd_chain::IsNotZero(
+      PropGet("modavd.chain.fastpub", fastpub_value) ? fastpub_value : nullptr);
   const int pid = KernelPid();
 
   // The fork mark first: without it nothing that needs the lock is set up.
@@ -1029,6 +1046,7 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
                    : nullptr;
     cfg.self_check = g_verify != 0;
     cfg.fast_invalidate = fast_inv;
+    cfg.fast_publish = fast_pub;
     cfg.slot_translating = translating;
     cfg.slot_invalidating = invalidating;
     cfg.arena = static_cast<uint8_t*>(arena);
@@ -1067,12 +1085,14 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
   // The last summary line, for the exits that go through exit() (see AtExit).
   const int atexit_rc = g_stats_sec > 0 ? atexit(&AtExit) : 0;
   CHAIN_LOG("enable: pid=%d pkg=%s stage=%d verify=%d stats_sec=%d tables=%d mark=%d "
-            "sync_core=%d amd=%d rcx_pads=%d window=%p+%lluM code_end=%p fastinv=%d atexit=%d",
+            "sync_core=%d amd=%d rcx_pads=%d window=%p+%lluM code_end=%p fastinv=%d fastpub=%d "
+            "atexit=%d",
             pid, package, d.stage, g_verify, g_stats_sec, core ? 1 : 0, mark != nullptr ? 1 : 0,
             g_sync_core, in.vendor_amd ? 1 : 0, d.stage >= 3 && pad_bytes != 0 ? 1 : 0,
             reinterpret_cast<void*>(g_window.begin),
             static_cast<unsigned long long>((g_window.end - g_window.begin) >> 20),
-            reinterpret_cast<void*>(g_window.code_end), core && fast_inv ? 1 : 0, atexit_rc);
+            reinterpret_cast<void*>(g_window.code_end), core && fast_inv ? 1 : 0,
+            core && fast_pub ? 1 : 0, atexit_rc);
   return 1;
 }
 

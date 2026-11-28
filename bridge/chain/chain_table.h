@@ -6,7 +6,9 @@
 // the caller serialises every call (chain_runtime.cc holds its chain lock; the
 // host tests are single-threaded and replay interleavings step by step). The one
 // exception is the lock-free front of the invalidation hooks, FastInvalidateBegin()
-// and FastInvalidateEnd(), and NoteMaxGuestSize(): any thread, any time.
+// and FastInvalidateEnd(), the two things a publication does without the lock,
+// ScanForPublish() and PublishNeedsLock(), and NoteMaxGuestSize(): any thread, any
+// time.
 //
 // Memory it touches besides its own arena:
 //   - dispatch slots: read only, one atomic load at a time;
@@ -138,11 +140,29 @@ struct CoreConfig {
   // False: FastInvalidateBegin() refuses every range, so every invalidation takes
   // the caller's lock twice, as before the lock-free front existed.
   bool fast_invalidate = true;
+  // False: PublishNeedsLock() says yes for every pc and ScanForPublish() scans
+  // nothing, so every publication takes the caller's lock and scans under it, as
+  // before those two existed.
+  bool fast_publish = true;
   // Tests only: called right after an exit has been written, before verify mode
   // reads it back.
   void (*test_after_write)(void* ctx, uint64_t site) = nullptr;
   void* test_ctx = nullptr;
   ScanParams scan;
+};
+
+// The direct exits of one heavy region, found before the caller takes its lock
+// (Chainer::ScanForPublish). Lives on the publishing thread's stack.
+struct PublishScan {
+  static constexpr size_t kBatch = 32;    // exits BeforePublish() handles per pass
+  static constexpr size_t kBatches = 3;   // 96 exits; the most seen in one region so far: 65
+  uint64_t code = 0;     // what was scanned; 0 = nothing
+  uint32_t size = 0;
+  uint32_t n = 0;        // exits in sites[]
+  uint32_t batches = 0;  // passes made; the last one came back short unless all kBatches are full
+  ScanStats stats_after[kBatches];  // the running counts after each pass
+  size_t cursor_after[kBatches];    // ... and where it stopped
+  ExitSite sites[kBatch * kBatches];
 };
 
 class Chainer {
@@ -158,7 +178,25 @@ class Chainer {
   // entry. heavy == false covers every other kind of entry (light code, no-exec):
   // those are only looked at for the tripwire. Returns the number of direct exits the
   // scanner accepted in the region.
-  uint32_t BeforePublish(uint64_t pc, uint64_t slot, uint64_t code, uint32_t size, bool heavy);
+  // `scan`: what ScanForPublish() found in this very region, or nullptr. It only
+  // saves the scan under the lock: the result, every counter included, is the same
+  // with and without it. It is used only if every exit in it still has the bytes
+  // the scan saw; otherwise the region is scanned again here.
+  uint32_t BeforePublish(uint64_t pc, uint64_t slot, uint64_t code, uint32_t size, bool heavy,
+                         const PublishScan* scan = nullptr);
+
+  // --- what a publication can do before, or instead of, taking the caller's lock --
+  // Both: any thread, no lock (NOTES.md section 7.3 has the argument).
+  //
+  // A heavy region that is not published yet belongs to the thread publishing it:
+  // nobody else reads or writes its bytes. So its exits can be looked for before
+  // the lock is taken; BeforePublish() then only records and rewrites them.
+  void ScanForPublish(uint64_t code, uint32_t size, PublishScan* out) const;
+  // For a publication that is not heavy, BeforePublish() does something only when
+  // pc has a record that holds heavy code (the tripwire). False: it has none right
+  // now, and cannot get one while this publication is under way (its slot says
+  // "translating"), so the caller may skip the lock and BeforePublish() altogether.
+  bool PublishNeedsLock(uint64_t pc) const;
   // The translator's SetTranslatedAndUnlock has returned. max_guest_size: the
   // translator's max_guest_size_ as the caller sees it now, or the region's own
   // guest size if that is larger; it is noted before anything is linked to the
@@ -266,6 +304,8 @@ class Chainer {
 
   Target* Find(uint64_t pc) const;
   Target* FindOrCreate(uint64_t pc, uint64_t slot);
+  static void SetHost(Target* t, uint64_t host);
+  bool ScanStillHolds(const PublishScan& scan) const;
   template <typename Fn>
   void ForEachTargetInRange(uint64_t lo, uint64_t hi, Fn fn);
   bool InWindow(uint64_t begin, uint64_t size) const {

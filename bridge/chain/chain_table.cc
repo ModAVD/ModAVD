@@ -39,7 +39,7 @@ struct Chainer::Site {
 
 namespace {
 
-constexpr size_t kScanBatch = 32;  // exits handled per pass; keeps the stack frame small
+constexpr size_t kScanBatch = PublishScan::kBatch;  // exits handled per pass
 constexpr uint64_t kPageShift = 12;
 
 inline uint32_t HashOf(uint64_t key) {
@@ -184,7 +184,7 @@ Chainer::Target* Chainer::FindOrCreate(uint64_t pc, uint64_t slot) {
   Target* t = &targets_[index];
   t->pc = pc;
   t->slot = slot;
-  t->host = 0;
+  SetHost(t, 0);
   t->first_site = 0;
   t->n_sites = 0;
   t->state = kUnlinked;
@@ -209,9 +209,66 @@ Chainer::Target* Chainer::FindOrCreate(uint64_t pc, uint64_t slot) {
   // inherits a half-done insert sees either none of it or all of it.
   page_buckets_[ph] = index + 1;
   n_targets_ = index + 1;
-  buckets_[h] = index + 1;
+  // PublishNeedsLock() walks this table without the lock: one store, after the
+  // record it leads to is whole.
+  __atomic_store_n(&buckets_[h], index + 1, __ATOMIC_RELEASE);
   c_.targets = n_targets_;
   return t;
+}
+
+// The one field of a record that is read without the lock (PublishNeedsLock()).
+void Chainer::SetHost(Target* t, uint64_t host) {
+  __atomic_store_n(&t->host, host, __ATOMIC_RELEASE);
+}
+
+// --- what a publication does without the lock (NOTES.md 7.3) ----------------------
+bool Chainer::PublishNeedsLock(uint64_t pc) const {
+  if (!ready_) return false;  // BeforePublish() would return at once
+  if (!cfg_.fast_publish) return true;
+  // Off for good: BeforePublish() returns at once as well.
+  if (__atomic_load_n(&fast_off_, __ATOMIC_SEQ_CST) != 0) return false;
+  // Records are only ever added, never moved, and a bucket is written once, after
+  // its record is complete: this walk sees the table as it was at some moment
+  // during the call.
+  for (uint32_t h = HashOf(pc) & bucket_mask_;; h = (h + 1) & bucket_mask_) {
+    const uint32_t v = __atomic_load_n(&buckets_[h], __ATOMIC_ACQUIRE);
+    if (v == 0) return false;  // no record: nothing the tripwire could be about
+    const Target* t = &targets_[v - 1];
+    if (t->pc == pc) return __atomic_load_n(&t->host, __ATOMIC_ACQUIRE) != 0;
+  }
+}
+
+void Chainer::ScanForPublish(uint64_t code, uint32_t size, PublishScan* out) const {
+  out->code = 0;
+  out->size = 0;
+  out->n = 0;
+  out->batches = 0;
+  if (!ready_ || !cfg_.fast_publish || code == 0 ||
+      __atomic_load_n(&fast_off_, __ATOMIC_SEQ_CST) != 0) {
+    return;
+  }
+  // In the batches BeforePublish() walks a region in, with the running counts
+  // after each: it stops after the batch in which chaining was turned off, and the
+  // counts must then be those of the part walked.
+  ScanStats st;
+  size_t cursor = 0;
+  for (uint32_t b = 0; b < PublishScan::kBatches; ++b) {
+    const size_t n = ScanExits(reinterpret_cast<const uint8_t*>(code), size, cfg_.scan,
+                               out->sites + b * PublishScan::kBatch, PublishScan::kBatch, &st,
+                               &cursor);
+    out->n += static_cast<uint32_t>(n);
+    out->stats_after[b] = st;
+    out->cursor_after[b] = cursor;
+    out->batches = b + 1;
+    if (n < PublishScan::kBatch) break;
+  }
+  out->code = code;
+  out->size = size;
+  // The buckets BeforePublish() will look these up in, on their way into the
+  // cache while the caller takes its lock. No effect on what it finds.
+  for (uint32_t i = 0; i < out->n; ++i) {
+    __builtin_prefetch(&buckets_[HashOf(out->sites[i].pc) & bucket_mask_]);
+  }
 }
 
 template <typename Fn>
@@ -439,8 +496,24 @@ void Chainer::Link(Target* t) {
   if (t->first_site != 0) PointSitesAt(t, LinkDest(t), false);
 }
 
+// Every exit a scan made ahead of the lock found is still the 12 bytes it saw. By
+// construction it always is (the region is not published and belongs to the
+// caller); if it ever is not, the scan is dropped and the region scanned again
+// under the lock, so nothing is overwritten on the strength of a stale look.
+bool Chainer::ScanStillHolds(const PublishScan& scan) const {
+  for (uint32_t i = 0; i < scan.n; ++i) {
+    uint64_t imm = 0;
+    const uint8_t* at = reinterpret_cast<const uint8_t*>(scan.code + scan.sites[i].offset);
+    if (DecodeExit(at, scan.code + scan.sites[i].offset, &imm) != ExitForm::kOriginal ||
+        imm != scan.sites[i].slot) {
+      return false;
+    }
+  }
+  return true;
+}
+
 uint32_t Chainer::BeforePublish(uint64_t pc, uint64_t slot, uint64_t code, uint32_t size,
-                                bool heavy) {
+                                bool heavy, const PublishScan* scan) {
   if (!ready_ || disabled()) return 0;
 
   // Tripwire. A pc whose heavy code we know about is being published again. That
@@ -458,7 +531,7 @@ uint32_t Chainer::BeforePublish(uint64_t pc, uint64_t slot, uint64_t code, uint3
       ++c_.tripwire_benign;
       if (cfg_.mode >= kModeLink) Unlink(self);
     }
-    self->host = 0;
+    SetHost(self, 0);
     self->state = kUnlinked;
   }
   if (!heavy) return 0;
@@ -492,10 +565,33 @@ uint32_t Chainer::BeforePublish(uint64_t pc, uint64_t slot, uint64_t code, uint3
   }
 
   const uint8_t* bytes = reinterpret_cast<const uint8_t*>(code);
-  ExitSite batch[kScanBatch];
   ScanStats st;
   size_t cursor = 0;
-  for (;;) {
+  bool walked = false;
+  // The walk is batch by batch, and it stops after the batch in which chaining was
+  // turned off. With a scan made ahead of the lock the batches are the ones
+  // ScanForPublish() cut, with the counts it noted after each, so the outcome is
+  // the walk's in every case.
+  if (scan != nullptr && scan->code == code && scan->size == size && scan->batches != 0 &&
+      ScanStillHolds(*scan)) {
+    for (uint32_t b = 0; b < scan->batches; ++b) {
+      const uint32_t first = b * static_cast<uint32_t>(kScanBatch);
+      const uint32_t n = scan->n - first < kScanBatch ? scan->n - first
+                                                       : static_cast<uint32_t>(kScanBatch);
+      if (rewrite) {
+        for (uint32_t i = 0; i < n && !disabled(); ++i) RewriteExit(code, scan->sites[first + i]);
+      }
+      st = scan->stats_after[b];
+      cursor = scan->cursor_after[b];
+      if (n < kScanBatch || disabled()) {
+        walked = true;
+        break;
+      }
+    }
+  }
+  // Without one, or past its last batch (a region with more exits than it holds).
+  ExitSite batch[kScanBatch];
+  while (!walked) {
     const size_t n = ScanExits(bytes, size, cfg_.scan, batch, kScanBatch, &st, &cursor);
     if (rewrite) {
       for (size_t i = 0; i < n && !disabled(); ++i) RewriteExit(code, batch[i]);
@@ -528,7 +624,7 @@ void Chainer::AfterPublish(uint64_t pc, uint64_t slot, uint64_t code, bool heavy
   ++c_.heavy_published;
   Target* t = Find(pc);
   if (t == nullptr || t->slot != slot) return;
-  t->host = code;
+  SetHost(t, code);
   if (cfg_.mode < kModeLink) return;
   if (!InWindow(code, 1)) {
     ++c_.target_outside;
@@ -587,7 +683,7 @@ void Chainer::SettleRange(uint64_t start, uint64_t end, uint64_t max_guest_size)
       ++c_.inv_late;
       Unlink(t);
     }
-    t->host = 0;
+    SetHost(t, 0);
     t->state = kUnlinked;
   });
 }
@@ -734,7 +830,7 @@ void Chainer::DisableAll(int reason) {
       PointSitesAt(t, StubOf(t), t->state == kLinked);
     }
     t->state = kUnlinked;
-    t->host = 0;
+    SetHost(t, 0);
   }
   c_.linked_targets = 0;
   c_.linked_sites = 0;
@@ -750,7 +846,7 @@ void Chainer::ReconcileAfterFork() {
       continue;
     }
     if (t->state == kLinked) Unlink(t);
-    t->host = 0;
+    SetHost(t, 0);
     t->state = kUnlinked;
   }
   inflight_ = 0;
