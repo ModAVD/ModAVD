@@ -32,6 +32,8 @@ New-Item -ItemType Directory -Force $OutDir | Out-Null
 $core = @('chain_scan.cc', 'chain_table.cc')
 $tests = @('scan_test')
 $tests += 'window_test'
+$core += 'chain_patch.cc'
+$tests += 'rewrite_test'
 $coreSrc = $core | ForEach-Object { Join-Path $chain $_ }
 
 $flags = @('-std=c++17', '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing')

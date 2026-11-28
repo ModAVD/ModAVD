@@ -7,6 +7,8 @@
 //      unchanged and count (what is translated, what is invalidated, how the code
 //      pool grows, how many direct exits each heavy region has);
 //   1  + code-pool blocks come out of one contiguous window and stay writable;
+//   2  + the direct exits of every heavy region are rewritten, before the region is
+//      published, into a jump to a per-target stub that does what the exit did;
 // A lower stage never performs a write that belongs to a higher one.
 //
 // Where it hooks (all four are reached through the translator's PLT from every
@@ -89,7 +91,7 @@ constexpr uintptr_t kIndexProbe = 0x20221e;
 constexpr unsigned char kIndexProbeHead[3] = {0x41, 0x81, 0xe6};
 constexpr unsigned char kIndexProbeTail[3] = {0xff, 0xff, 0x00};
 
-constexpr int kMaxStage = 1;  // highest modavd.chain.stage this build implements
+constexpr int kMaxStage = 2;  // highest modavd.chain.stage this build implements
 
 
 constexpr uint32_t kMaxTargets = 1u << 19;
@@ -385,8 +387,10 @@ void LogStats(int64_t now) {
       " ovf=%llu pool=%llu/%lluB det=%llu"
       " win=%llu/%lluB used=%llu/%llu fb=%llu mpf=%llu kept=%llu"
       " tg=%llu full=%llu"
+      " sites=%llu unreach=%llu"
       " inv=%llu/%lluB/max=%llu hit=%llu fullscan=%llu"
       " trip=%llu/%llu selfmis=%llu conflict=%llu"
+      " chk=%llu"
       " ftc=%llu ufork=%llu",
       KernelPid(), static_cast<long long>((now - g_enabled_ms) / 1000), g_stage,
       disabled ? reason : 0,
@@ -407,11 +411,13 @@ void LogStats(int64_t now) {
       (unsigned long long)Peek(&g_n.win_fallback), (unsigned long long)Peek(&g_n.win_mprotect_fail),
       (unsigned long long)Peek(&g_n.win_detach_kept),
       (unsigned long long)c.targets, (unsigned long long)c.table_full,
+      (unsigned long long)c.sites, (unsigned long long)c.left_unreachable,
       (unsigned long long)c.inv_calls, (unsigned long long)c.inv_bytes,
       (unsigned long long)c.inv_max_bytes, (unsigned long long)c.inv_heavy_hit,
       (unsigned long long)c.inv_full_scans,
       (unsigned long long)c.tripwire, (unsigned long long)c.tripwire_benign,
       (unsigned long long)c.self_slot_mismatch, (unsigned long long)c.slot_conflict,
+      (unsigned long long)c.self_check_fail,
       (unsigned long long)Peek(&g_n.foreign_tc), (unsigned long long)Peek(&g_n.unknown_fork));
 }
 
@@ -729,6 +735,7 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
   }
 
   uint64_t stub_bytes = 0;
+  if (stage >= 2) stub_bytes = static_cast<uint64_t>(kMaxTargets) * modavd_chain::kStubLen;
   const int window_mb = PropInt("modavd.chain.window_mb", kDefaultWindowMb, kMinWindowMb,
                                 kMaxWindowMb);
   if (stage >= 1) {
@@ -740,13 +747,22 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
       stage = 0;
     }
   }
+  if (stage >= 2 &&
+      mprotect(reinterpret_cast<void*>(g_window.code_end), stub_bytes,
+               PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+    CHAIN_LOG("enable: stub area cannot be made executable (errno=%d); falling back to stage 1",
+              errno);
+    stage = 1;
+  }
 
   // The tables: address space now, pages as they are used.
   const size_t arena_bytes = Chainer::ArenaBytes(kMaxTargets, kMaxSites);
   void* arena = mmap(nullptr, arena_bytes, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   modavd_chain::CoreConfig cfg;
-  cfg.mode = modavd_chain::kModeObserve;
+  cfg.mode = stage >= 2 ? modavd_chain::kModeRewrite : modavd_chain::kModeObserve;
+  cfg.stubs = stage >= 2 ? reinterpret_cast<uint8_t*>(g_window.code_end) : nullptr;
+  cfg.self_check = g_verify != 0;
   cfg.arena = static_cast<uint8_t*>(arena);
   cfg.arena_size = arena_bytes;
   cfg.max_targets = kMaxTargets;

@@ -8,12 +8,16 @@
 //
 // Memory it touches besides its own arena:
 //   - dispatch slots: read only, one atomic load at a time;
+//   - generated code of a region that is not published yet: its direct exits are
+//     rewritten (chain_patch.h) — only inside [window_begin, window_end);
+//   - the stub area: one 16-byte stub per target;
 #ifndef MODAVD_BRIDGE_CHAIN_CHAIN_TABLE_H_
 #define MODAVD_BRIDGE_CHAIN_CHAIN_TABLE_H_
 
 #include <stddef.h>
 #include <stdint.h>
 
+#include "chain_patch.h"
 #include "chain_scan.h"
 
 namespace modavd_chain {
@@ -21,6 +25,7 @@ namespace modavd_chain {
 // What the hooks are allowed to do; follows modavd.chain.stage.
 enum Mode : int {
   kModeObserve = 0,  // stages 0 and 1: scan and count, write nothing outside the arena
+  kModeRewrite = 2,  // stage 2: rewrite exits of unpublished regions to stubs
 };
 
 enum DisableReason : int {
@@ -52,6 +57,8 @@ struct Counters {
   uint64_t targets = 0;
   uint64_t table_full = 0;       // exits or regions not recorded: tables full
   uint64_t slot_conflict = 0;
+  uint64_t sites = 0;            // rewritten exits
+  uint64_t left_unreachable = 0; // not rewritten: stub out of rel32 reach
   // invalidation
   uint64_t inv_calls = 0;
   uint64_t inv_bytes = 0;        // sum of (end - start)
@@ -62,6 +69,7 @@ struct Counters {
   uint64_t tripwire = 0;         // heavy pc re-translated without an invalidation in flight
   uint64_t tripwire_benign = 0;  // same, but an invalidation was in flight
   uint64_t self_slot_mismatch = 0;
+  uint64_t self_check_fail = 0;
 };
 
 struct CoreConfig {
@@ -75,6 +83,10 @@ struct CoreConfig {
   // rewritten, and only targets inside it are linked to.
   uint64_t window_begin = 0;
   uint64_t window_end = 0;
+  // max_targets * kStubLen bytes, writable and executable, within rel32 reach of
+  // every address in the window.
+  uint8_t* stubs = nullptr;
+  bool self_check = false;  // verify mode: decode everything right after writing it
   ScanParams scan;
 };
 
@@ -141,6 +153,8 @@ class Chainer {
   uint64_t Widen(uint64_t start, uint64_t max_guest_size) const {
     return start > max_guest_size ? start - max_guest_size : 0;
   }
+  uint64_t StubOf(const Target* t) const;
+  void RewriteExit(uint64_t code, const ExitSite& exit);
 
   CoreConfig cfg_;
   bool ready_ = false;
@@ -152,6 +166,8 @@ class Chainer {
   Target* targets_ = nullptr;
   uint32_t n_targets_ = 0;
   uint32_t bucket_mask_ = 0;
+  Site* sites_ = nullptr;
+  uint32_t n_sites_ = 0;
   Counters c_;
 };
 

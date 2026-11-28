@@ -69,7 +69,8 @@ class World {
     cfg.max_sites = max_sites;
     cfg.window_begin = window_;
     cfg.window_end = stubs_;
-    (void)self_check;
+    cfg.stubs = reinterpret_cast<uint8_t*>(stubs_);
+    cfg.self_check = self_check;
     cfg.scan.text_begin = reinterpret_cast<uint64_t>(text_);
     cfg.scan.text_end = cfg.scan.text_begin + sizeof(text_);
     cfg.scan.expected_slot = &World::Oracle;
@@ -224,11 +225,27 @@ class World {
   Landing Follow(uint64_t site) const {
     Landing l;
     const uint8_t* b = reinterpret_cast<const uint8_t*>(site);
-    if (b[0] == 0x48 && b[1] == 0xb9 && b[10] == 0xff && b[11] == 0x21) {
-      uint64_t slot;
-      memcpy(&slot, b + 2, 8);
-      l.via = Via::kSlot;
-      l.host = *reinterpret_cast<const uint64_t*>(slot);
+    uint64_t value = 0;
+    switch (modavd_chain::DecodeExit(b, site, &value)) {
+      case modavd_chain::ExitForm::kOriginal:
+        l.via = Via::kSlot;
+        l.host = *reinterpret_cast<const uint64_t*>(value);
+        break;
+      case modavd_chain::ExitForm::kRewritten:
+        if (value >= stubs_ && value < outside_) {
+          uint64_t slot = 0;
+          if ((value - stubs_) % modavd_chain::kStubLen == 0 &&
+              modavd_chain::DecodeStub(reinterpret_cast<const uint8_t*>(value), &slot)) {
+            l.via = Via::kStub;
+            l.host = *reinterpret_cast<const uint64_t*>(slot);
+          }
+        } else {
+          l.via = Via::kDirect;
+          l.host = value;
+        }
+        break;
+      default:
+        break;
     }
     return l;
   }

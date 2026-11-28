@@ -18,6 +18,14 @@ struct Chainer::Target {
   uint8_t pad[3];
 };
 
+// One record per rewritten exit. Kept for good, also after the region it sits in
+// has been invalidated: a thread may still be running that code.
+struct Chainer::Site {
+  uint64_t rel;   // address of the 4-aligned rel32 field
+  uint32_t next;  // index + 1
+  uint32_t pad;
+};
+
 namespace {
 
 constexpr size_t kScanBatch = 32;  // exits handled per pass; keeps the stack frame small
@@ -44,7 +52,7 @@ inline bool SlotHolds(uint64_t slot, uint64_t host) { return host != 0 && LoadSl
 size_t Chainer::ArenaBytes(uint32_t max_targets, uint32_t max_sites) {
   size_t n = static_cast<size_t>(max_targets) * 2 * sizeof(uint32_t) * 2;  // two hash tables
   n += static_cast<size_t>(max_targets) * sizeof(Target);
-  (void)max_sites;
+  n += static_cast<size_t>(max_sites) * sizeof(Site);
   return n;
 }
 
@@ -57,6 +65,11 @@ bool Chainer::Init(const CoreConfig& config) {
       config.scan.expected_slot == nullptr) {
     return false;
   }
+  if (config.mode >= kModeRewrite &&
+      (config.stubs == nullptr || config.max_sites == 0 ||
+       config.window_begin >= config.window_end)) {
+    return false;
+  }
   cfg_ = config;
   const size_t nb = static_cast<size_t>(config.max_targets) * 2;
   uint8_t* p = config.arena;
@@ -66,6 +79,8 @@ bool Chainer::Init(const CoreConfig& config) {
   p += nb * sizeof(uint32_t);
   targets_ = reinterpret_cast<Target*>(p);
   p += static_cast<size_t>(config.max_targets) * sizeof(Target);
+  sites_ = reinterpret_cast<Site*>(p);
+  n_sites_ = 0;
   bucket_mask_ = static_cast<uint32_t>(nb - 1);
   n_targets_ = 0;
   inflight_ = 0;
@@ -102,6 +117,10 @@ Chainer::Target* Chainer::FindOrCreate(uint64_t pc, uint64_t slot) {
   t->first_site = 0;
   t->n_sites = 0;
   t->state = kUnlinked;
+  // Stage 2 and up only: in the counting mode nothing outside the arena is written.
+  if (cfg_.mode >= kModeRewrite && cfg_.stubs != nullptr) {
+    EncodeStub(cfg_.stubs + static_cast<size_t>(index) * kStubLen, slot);
+  }
   // Chain it into its guest page. The bucket holds the newest target of the page.
   const uint64_t page = pc >> kPageShift;
   uint32_t ph = HashOf(page ^ 0x5bd1e995u) & bucket_mask_;
@@ -149,6 +168,55 @@ void Chainer::ForEachTargetInRange(uint64_t lo, uint64_t hi, Fn fn) {
   }
 }
 
+uint64_t Chainer::StubOf(const Target* t) const {
+  return reinterpret_cast<uint64_t>(cfg_.stubs) +
+         static_cast<uint64_t>(t - targets_) * kStubLen;
+}
+
+// Rewrites one exit of a region nobody can execute yet (its slot still says
+// "translating"), so plain writes are fine here.
+void Chainer::RewriteExit(uint64_t code, const ExitSite& exit) {
+  Target* t = FindOrCreate(exit.pc, exit.slot);
+  if (t == nullptr) return;  // table full: the exit stays as the translator wrote it
+  if (t->slot != exit.slot) {
+    // R4 makes the slot a function of the pc, so this cannot happen while the
+    // table is what we think it is.
+    ++c_.slot_conflict;
+    DisableAll(kDisabledSlotConflict);
+    return;
+  }
+  if (n_sites_ >= cfg_.max_sites) {
+    ++c_.table_full;
+    return;
+  }
+  const uint64_t site = code + exit.offset;
+  uint64_t dest = StubOf(t);
+  uint8_t bytes[kExitLen];
+  if (!EncodeExit(bytes, site, dest)) {
+    ++c_.left_unreachable;
+    return;
+  }
+  memcpy(reinterpret_cast<void*>(site), bytes, kExitLen);
+  if (cfg_.self_check) {
+    uint64_t back = 0;
+    uint8_t now[kExitLen];
+    memcpy(now, reinterpret_cast<const void*>(site), kExitLen);
+    if (DecodeExit(now, site, &back) != ExitForm::kRewritten || back != dest) {
+      ++c_.self_check_fail;
+      DisableAll(kDisabledSelfCheck);
+      return;
+    }
+  }
+  const uint32_t index = n_sites_;
+  Site* s = &sites_[index];
+  s->rel = ExitRelAddr(site);
+  s->next = t->first_site;
+  n_sites_ = index + 1;
+  t->first_site = index + 1;
+  ++t->n_sites;
+  c_.sites = n_sites_;
+}
+
 uint32_t Chainer::BeforePublish(uint64_t pc, uint64_t slot, uint64_t code, uint32_t size,
                                 bool heavy) {
   if (!ready_ || disabled()) return 0;
@@ -187,6 +255,9 @@ uint32_t Chainer::BeforePublish(uint64_t pc, uint64_t slot, uint64_t code, uint3
   size_t cursor = 0;
   for (;;) {
     const size_t n = ScanExits(bytes, size, cfg_.scan, batch, kScanBatch, &st, &cursor);
+    if (cfg_.mode >= kModeRewrite && in_window) {
+      for (size_t i = 0; i < n && !disabled(); ++i) RewriteExit(code, batch[i]);
+    }
     if (n < kScanBatch || disabled()) break;
   }
   c_.exits += st.accepted;
@@ -272,6 +343,7 @@ Chainer::TargetView Chainer::Lookup(uint64_t pc) const {
   v.host = t->host;
   v.state = t->state;
   v.sites = t->n_sites;
+  if (cfg_.stubs != nullptr) v.stub = StubOf(t);
   return v;
 }
 
