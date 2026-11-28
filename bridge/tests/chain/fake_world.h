@@ -52,15 +52,18 @@ class World {
   std::vector<Region> regions;
 
   // mode: a modavd_chain::Mode value.
+  // poison: verify mode's rcx pads (link mode only).
   bool Init(int mode, uint32_t max_targets = 1u << 12, uint32_t max_sites = 1u << 14,
-            bool self_check = true) {
+            bool self_check = true, bool poison = false) {
     slots_.assign(kNumPcs, NotTranslated());
     max_targets_ = max_targets;
     const size_t stub_bytes = ((static_cast<size_t>(max_targets) * 16) + kPage - 1) & ~(kPage - 1);
-    backing_.assign(kWindowBytes + stub_bytes + kOutsideBytes + 2 * kPage, 0xcc);
+    const size_t pad_bytes = poison ? stub_bytes : 0;
+    backing_.assign(kWindowBytes + stub_bytes + pad_bytes + kOutsideBytes + 2 * kPage, 0xcc);
     window_ = (reinterpret_cast<uint64_t>(backing_.data()) + kPage - 1) & ~(kPage - 1);
     stubs_ = window_ + kWindowBytes;
-    outside_ = stubs_ + stub_bytes;
+    pads_ = stubs_ + stub_bytes;
+    outside_ = pads_ + pad_bytes;
     next_in_ = window_;
     next_out_ = outside_;
     arena_.assign(modavd_chain::Chainer::ArenaBytes(max_targets, max_sites) / 8 + 1, 0);
@@ -73,6 +76,7 @@ class World {
     cfg.window_begin = window_;
     cfg.window_end = stubs_;
     cfg.stubs = reinterpret_cast<uint8_t*>(stubs_);
+    cfg.pads = poison ? reinterpret_cast<uint8_t*>(pads_) : nullptr;
     cfg.self_check = self_check;
     cfg.slot_translating = Translating();
     cfg.slot_invalidating = Invalidating();
@@ -105,7 +109,13 @@ class World {
   uint64_t window_begin() const { return window_; }
   uint64_t window_end() const { return stubs_; }
   uint64_t stubs_begin() const { return stubs_; }
-  uint64_t stubs_end() const { return outside_; }
+  uint64_t stubs_end() const { return pads_; }
+  uint64_t pads_begin() const { return pads_; }
+  uint64_t pads_end() const { return outside_; }
+  unsigned Audit(unsigned budget) {
+    core.NoteMaxGuestSize(max_guest_size_);  // as the runtime's Tick() does
+    return core.Audit(budget);
+  }
   bool IsHeavy(uint64_t value) const { return value >= window_ && value < outside_ + kOutsideBytes &&
                                               !(value >= stubs_ && value < outside_); }
 
@@ -167,6 +177,7 @@ class World {
   }
 
   void HookBefore(Region& r) {
+    core.NoteMaxGuestSize(max_guest_size_);  // as the runtime does before every publication
     last_accepted_ = core.BeforePublish(r.pc, SlotAddr(r.pc), r.code, r.size, r.heavy);
     r.hooked = true;
     r.after_hook.clear();
@@ -242,6 +253,7 @@ class World {
   struct Landing {
     Via via = Via::kBroken;
     uint64_t host = 0;  // where execution continues
+    bool padded = false;  // through an rcx pad
   };
 
   Landing Follow(uint64_t site) const {
@@ -254,7 +266,17 @@ class World {
         l.host = *reinterpret_cast<const uint64_t*>(value);
         break;
       case modavd_chain::ExitForm::kRewritten:
-        if (value >= stubs_ && value < outside_) {
+        if (value >= pads_ && value < outside_) {
+          // verify mode: the rcx pad, then the target
+          uint64_t poison = 0, dest = 0;
+          if ((value - pads_) % modavd_chain::kPadLen == 0 &&
+              modavd_chain::DecodePad(reinterpret_cast<const uint8_t*>(value), value, &poison, &dest) &&
+              poison == modavd_chain::kRcxPoison) {
+            l.via = Via::kDirect;
+            l.host = dest;
+            l.padded = true;
+          }
+        } else if (value >= stubs_ && value < pads_) {
           uint64_t slot = 0;
           if ((value - stubs_) % modavd_chain::kStubLen == 0 &&
               modavd_chain::DecodeStub(reinterpret_cast<const uint8_t*>(value), &slot)) {
@@ -371,7 +393,7 @@ class World {
   std::vector<uint64_t> slots_;
   std::vector<uint8_t> backing_;
   std::vector<uint64_t> arena_;
-  uint64_t window_ = 0, stubs_ = 0, outside_ = 0, next_in_ = 0, next_out_ = 0;
+  uint64_t window_ = 0, stubs_ = 0, pads_ = 0, outside_ = 0, next_in_ = 0, next_out_ = 0;
   uint32_t max_targets_ = 0;
   std::map<uint64_t, uint32_t> entries_;  // the translator's map: pc -> guest size
   std::set<uint64_t> translating_;

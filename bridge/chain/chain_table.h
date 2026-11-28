@@ -10,7 +10,9 @@
 //   - dispatch slots: read only, one atomic load at a time;
 //   - generated code of a region that is not published yet: its direct exits are
 //     rewritten (chain_patch.h) — only inside [window_begin, window_end);
-//   - the stub area: one 16-byte stub per target;
+//   - the stub area: one 16-byte stub per target, and in verify mode one 16-byte
+//     rcx pad per target (written whole before anything points at it, retargeted
+//     through PublishRel32() afterwards);
 //   - the rel32 field of exits rewritten earlier, through PublishRel32() only.
 #ifndef MODAVD_BRIDGE_CHAIN_CHAIN_TABLE_H_
 #define MODAVD_BRIDGE_CHAIN_CHAIN_TABLE_H_
@@ -87,6 +89,10 @@ struct Counters {
   uint64_t audit_checked = 0;
   uint64_t audit_fail = 0;
   uint64_t disable_unlinked = 0; // exits pointed back at their stub by DisableAll
+  // live code
+  uint64_t unlink_writes = 0;    // rel32 stores that moved an exit off heavy code (to its stub)
+  uint64_t pad_writes = 0;       // verify mode: rel32 stores retargeting an rcx pad
+  uint64_t inv_untracked = 0;    // invalidations in flight beyond the range table (then any pc counts)
 };
 
 struct CoreConfig {
@@ -103,6 +109,11 @@ struct CoreConfig {
   // max_targets * kStubLen bytes, writable and executable, within rel32 reach of
   // every address in the window.
   uint8_t* stubs = nullptr;
+  // Verify mode, link mode: max_targets * kPadLen bytes like the stubs. When set,
+  // linked exits go through a per-target pad that loads rcx_poison into rcx
+  // (chain_patch.h) instead of jumping straight to the target.
+  uint8_t* pads = nullptr;
+  uint64_t rcx_poison = kRcxPoison;
   bool self_check = false;  // verify mode: decode everything right after writing it
   // The two values a slot holds while nobody can enter its region yet (the
   // translator's kEntryTranslating / kEntryInvalidating). Required from the rewrite
@@ -138,6 +149,12 @@ class Chainer {
   // caller just before each call.
   void BeforeInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_size);
   void AfterInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_size);
+  // The translator's max_guest_size_ as the caller sees it now (it only grows);
+  // read before BeforePublish and Audit so that "is pc inside an invalidation in
+  // flight" uses at least the widening the translator used.
+  void NoteMaxGuestSize(uint64_t max_guest_size) {
+    if (max_guest_size > max_guest_seen_) max_guest_seen_ = max_guest_size;
+  }
 
   // Stops everything for good: every exit goes back to its stub, nothing is
   // rewritten or linked afterwards. Idempotent.
@@ -158,6 +175,7 @@ class Chainer {
   const Counters& counters() const { return c_; }
   int mode() const { return cfg_.mode; }
   unsigned invalidations_in_flight() const { return inflight_; }
+  uint64_t unlink_writes() const { return c_.unlink_writes; }
 
   // --- introspection for tests ---------------------------------------------
   struct TargetView {
@@ -165,6 +183,7 @@ class Chainer {
     uint64_t slot = 0;
     uint64_t host = 0;
     uint64_t stub = 0;
+    uint64_t pad = 0;   // verify mode: the target's rcx pad
     int state = 0;  // 0 unlinked, 1 linked, 2 suspended
     uint32_t sites = 0;
   };
@@ -186,8 +205,12 @@ class Chainer {
     return start > max_guest_size ? start - max_guest_size : 0;
   }
   uint64_t StubOf(const Target* t) const;
+  uint64_t PadOf(const Target* t) const;
+  uint64_t LinkDest(const Target* t) const;
+  bool PreparePad(Target* t);
+  bool InFlight(uint64_t pc) const;
   void RewriteExit(uint64_t code, const ExitSite& exit);
-  void PointSitesAt(Target* t, uint64_t dest);
+  void PointSitesAt(Target* t, uint64_t dest, bool off_heavy);
   void Unlink(Target* t);
   void Link(Target* t);
 
@@ -195,6 +218,16 @@ class Chainer {
   bool ready_ = false;
   int disable_reason_ = kNotDisabled;
   unsigned inflight_ = 0;  // invalidations between BeforeInvalidate and AfterInvalidate
+  // Their ranges, so that one invalidation does not excuse a slot change anywhere
+  // else (review-conc C7). More at once than fit: "untracked", then any pc counts.
+  static constexpr unsigned kMaxRanges = 16;
+  struct Range {
+    uint64_t start, end;
+  };
+  Range ranges_[kMaxRanges] = {};
+  unsigned n_ranges_ = 0;
+  unsigned untracked_ = 0;
+  uint64_t max_guest_seen_ = 0;
 
   uint32_t* buckets_ = nullptr;       // pc hash -> target index + 1
   uint32_t* page_buckets_ = nullptr;  // guest page hash -> first target index + 1

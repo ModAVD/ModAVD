@@ -49,6 +49,18 @@ ExitForm DecodeExit(const uint8_t bytes[kExitLen], uint64_t site, uint64_t* valu
 void EncodeStub(uint8_t out[kStubLen], uint64_t slot);
 bool DecodeStub(const uint8_t bytes[kStubLen], uint64_t* slot);
 
+// Verify mode only (review-abi P2-3, premises.md 2.7): a linked exit goes through a
+// per-target pad that loads a non-canonical value into rcx before jumping to the
+// target, so a target that did read rcx (the slot address the original exit left
+// there) faults at once instead of computing with a wrong value.
+//   pad (16 bytes, 16-aligned)   48 B9 <poison:8> 90 E9 <rel32>
+// The rel32 field is at pad+12, 4-aligned: retargeting a pad is one aligned store.
+constexpr size_t kPadLen = 16;
+constexpr size_t kPadRelOffset = 12;
+constexpr uint64_t kRcxPoison = 0xdead00000000c0deull;  // not canonical: any use as an address faults
+bool EncodePad(uint8_t out[kPadLen], uint64_t pad, uint64_t poison, uint64_t dest);
+bool DecodePad(const uint8_t bytes[kPadLen], uint64_t pad, uint64_t* poison, uint64_t* dest);
+
 }  // namespace modavd_chain
 
 #endif  // MODAVD_BRIDGE_CHAIN_CHAIN_PATCH_H_

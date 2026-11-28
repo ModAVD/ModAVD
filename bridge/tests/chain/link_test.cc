@@ -5,6 +5,7 @@
 // step by step.
 #include <algorithm>
 #include <memory>
+#include <tuple>
 #include <set>
 
 #include "../../chain/chain_patch.h"
@@ -22,9 +23,10 @@ using Via = World::Via;
 
 namespace {
 
-std::unique_ptr<World> LinkWorld(uint32_t max_targets = 1u << 12, uint32_t max_sites = 1u << 14) {
+std::unique_ptr<World> LinkWorld(uint32_t max_targets = 1u << 12, uint32_t max_sites = 1u << 14,
+                                 bool poison = false) {
   auto w = std::make_unique<World>();
-  CHECK(w->Init(modavd_chain::kModeLink, max_targets, max_sites));
+  CHECK(w->Init(modavd_chain::kModeLink, max_targets, max_sites, true, poison));
   return w;
 }
 
@@ -631,6 +633,100 @@ CHAIN_TEST(audit_passes_on_a_healthy_table_and_catches_damage) {
   }
 }
 
+CHAIN_TEST(verify_mode_links_through_an_rcx_pad) {
+  // review-abi P2-3: in verify mode a linked exit reaches its target through the
+  // target's pad, which loads a non-canonical rcx first.
+  auto w = LinkWorld(1u << 12, 1u << 14, /*poison=*/true);
+  const uint64_t A = World::Pc(10), B = World::Pc(20);
+  Region& a = w->Publish(A, {{B, false}});
+  Region& b = w->Publish(B, {{A, true}});
+  for (const auto& [site, target, host] : {std::make_tuple(a.sites[0], B, b.code),
+                                          std::make_tuple(b.sites[0], A, a.code)}) {
+    const World::Landing l = w->Follow(site);
+    CHECK(l.via == Via::kDirect);
+    CHECK(l.padded);
+    CHECK_EQ(l.host, host);
+    CheckExitBytes(site, w->core.Lookup(target).pad);
+    uint64_t poison = 0, dest = 0;
+    const uint64_t pad = w->core.Lookup(target).pad;
+    CHECK(pad >= w->pads_begin() && pad < w->pads_end());
+    CHECK(modavd_chain::DecodePad(reinterpret_cast<const uint8_t*>(pad), pad, &poison, &dest));
+    CHECK_EQ(poison, modavd_chain::kRcxPoison);
+    CHECK_EQ(poison >> 47 != 0 && poison >> 47 != 0x1ffff, true);  // not canonical
+    CHECK_EQ(dest, host);
+  }
+  CHECK_EQ(w->core.counters().pad_writes, 0);  // each pad written whole once so far
+  // Invalidation: the exit goes back to the stub; the moves are counted so that the
+  // runtime can make other cores drop what they fetched (review-abi P2-2).
+  const uint64_t unlinks = w->core.unlink_writes();
+  w->Invalidate(B, B + 4);
+  CHECK_EQ(w->core.unlink_writes(), unlinks + 1);
+  CHECK(w->Follow(a.sites[0]).via == Via::kStub);
+  // Relinked to new code: the pad is retargeted with its rel32 only.
+  const uint64_t pad = w->core.Lookup(B).pad;
+  uint8_t head[12];
+  memcpy(head, reinterpret_cast<const void*>(pad), 12);
+  LiveCodeWatch watch(w.get());
+  Region& b2 = w->Publish(B, {});
+  watch.Verify();
+  CHECK(memcmp(head, reinterpret_cast<const void*>(pad), 12) == 0);
+  CHECK_EQ(w->core.counters().pad_writes, 1);
+  CHECK_EQ(w->Follow(a.sites[0]).host, b2.code);
+  CHECK(w->Follow(a.sites[0]).padded);
+  w->CheckExitsAgreeWithSlots();
+  CHECK(w->Audit(1000) > 0);
+  CHECK(!w->core.disabled());
+  // A pad that does not lead where the table says is damage.
+  uint32_t* rel = reinterpret_cast<uint32_t*>(pad + modavd_chain::kPadRelOffset);
+  *rel += 16;
+  w->Audit(1000);
+  CHECK(w->core.disabled());
+  CHECK_EQ(w->core.disable_reason(), modavd_chain::kDisabledAudit);
+  CHECK_EQ(w->CountVia(Via::kDirect), 0);
+  w->CheckExitsAgreeWithSlots();
+}
+
+CHAIN_TEST(an_unrelated_invalidation_does_not_excuse_a_changed_slot) {
+  // review-conc C7: "an invalidation is in flight" is per range now.
+  auto w = LinkWorld();
+  const uint64_t A = World::Pc(10), B = World::Pc(20), Far = World::Pc(5000);
+  w->Publish(A, {});
+  Region& b = w->Publish(B, {{A, false}});
+  CHECK(w->Follow(b.sites[0]).via == Via::kDirect);
+  w->InvBefore(Far, Far + 4);              // somebody invalidates far away, and stays between halves
+  *w->Slot(A) = w->NotTranslated();        // A's slot changes behind our back
+  w->Audit(1000);
+  CHECK(w->core.disabled());               // before: skipped because "something is in flight"
+  CHECK_EQ(w->core.disable_reason(), modavd_chain::kDisabledAudit);
+  CHECK(w->Follow(b.sites[0]).via == Via::kStub);
+  // The same with the range covering A (widened by the largest guest size seen)
+  // is the accepted window, not damage.
+  auto w2 = LinkWorld();
+  w2->Publish(A, {}, true, 16);
+  Region& b2 = w2->Publish(B, {{A, false}});
+  w2->InvBefore(A + 8, A + 12);            // reaches A through the widening of 16
+  CHECK(w2->Follow(b2.sites[0]).via == Via::kStub);  // suspended
+  w2->OrigInvalidate(A + 8, A + 12);
+  CHECK(w2->Audit(1000) > 0);
+  CHECK(!w2->core.disabled());
+  w2->InvAfter(A + 8, A + 12);
+  CHECK(!w2->core.disabled());
+  // More invalidations in flight than the table holds: then any pc is excused.
+  auto w3 = LinkWorld();
+  w3->Publish(A, {});
+  Region& b3 = w3->Publish(B, {{A, false}});
+  for (int i = 0; i < 20; ++i) w3->InvBefore(Far + 8 * i, Far + 8 * i + 4);
+  CHECK_EQ(w3->core.counters().inv_untracked, 4);
+  *w3->Slot(A) = w3->NotTranslated();
+  w3->Audit(1000);
+  CHECK(!w3->core.disabled());
+  for (int i = 0; i < 20; ++i) w3->InvAfter(Far + 8 * i, Far + 8 * i + 4);
+  CHECK_EQ(w3->core.invalidations_in_flight(), 0);
+  w3->Audit(1000);
+  CHECK(w3->core.disabled());              // nothing in flight any more: now it is damage
+  CHECK(w3->Follow(b3.sites[0]).via == Via::kStub);
+}
+
 CHAIN_TEST(fork_child_finishes_an_invalidation_nobody_is_left_to_finish) {
   {
     // Forked between the first half and the translator's invalidation: the slot is
@@ -712,8 +808,21 @@ namespace {
 // ones. After every single step: no exit may land anywhere but where its target's
 // slot points, except for targets inside the range of an invalidation whose
 // translator half has run and whose second half has not (the accepted window).
-void Stress(uint64_t seed, int steps) {
-  auto w = LinkWorld(1u << 10, 1u << 14);
+//
+// Options (review-conc C4.3): audits in the middle of the run; a disable at one
+// step, after which nothing may be linked and no code byte may change; a fork at
+// one step, after which only the forking thread goes on (every other actor
+// vanishes with whatever it was doing) and the strict invariant must hold at once;
+// verify mode's rcx pads.
+struct StressOpts {
+  int audit_every = 0;
+  int disable_at = -1;
+  int fork_at = -1;
+  bool poison = false;
+};
+
+void Stress(uint64_t seed, int steps, const StressOpts& o = StressOpts()) {
+  auto w = LinkWorld(1u << 10, 1u << 14, o.poison);
   Rng rng(seed);
   constexpr int kPcs = 160;
   struct Translator {
@@ -736,7 +845,31 @@ void Stress(uint64_t seed, int steps) {
     return false;
   };
   size_t max_direct = 0;
+  std::vector<uint8_t> frozen;  // code bytes at the disable
+  size_t regions_at_disable = 0;
+  bool forked = false;
   for (int s = 0; s < steps; ++s) {
+    if (s == o.disable_at) {
+      w->core.DisableAll(modavd_chain::kDisabledExternal);
+      const uint8_t* b = reinterpret_cast<const uint8_t*>(w->window_begin());
+      frozen.assign(b, b + (w->in_used_end() - w->window_begin()));
+      regions_at_disable = w->regions.size();
+    }
+    if (s == o.fork_at) {
+      // The child: only this thread is left. What the companion's guard / our
+      // atfork child handler do there: settle an invalidation left half done.
+      for (Translator& t : tr) t.step = 0;
+      for (Invalidator& i : inv) i.step = 0;
+      if (w->core.invalidations_in_flight() != 0) w->core.ReconcileAfterFork();
+      CHECK_EQ(w->core.invalidations_in_flight(), 0);
+      w->CheckExitsAgreeWithSlots();
+      CHECK_EQ(w->core.counters().linked_sites, w->CountVia(Via::kDirect));
+      forked = true;
+    }
+    if (o.audit_every > 0 && s % o.audit_every == 0) {
+      w->Audit(64);
+      if (o.disable_at < 0 || s < o.disable_at) CHECK(!w->core.disabled());
+    }
     const int actor = static_cast<int>(rng.Below(5));
     if (actor < 3) {
       Translator& t = tr[actor];
@@ -819,6 +952,15 @@ void Stress(uint64_t seed, int steps) {
       }
     }
     max_direct = std::max(max_direct, direct);
+    if (!frozen.empty()) {
+      // Disabled: nothing linked, nothing written, new regions left as they are.
+      CHECK_EQ(direct, 0);
+      CHECK(memcmp(reinterpret_cast<const void*>(w->window_begin()), frozen.data(), frozen.size()) == 0);
+      if (w->regions.size() > regions_at_disable) {
+        const Region& r = w->regions.back();
+        CHECK(memcmp(reinterpret_cast<const void*>(r.code), r.emitted.data(), r.size) == 0);
+      }
+    }
     const bool quiet = inv[0].step == 0 && inv[1].step == 0;
     if (quiet) {
       CHECK_EQ(w->core.invalidations_in_flight(), 0);
@@ -842,24 +984,37 @@ void Stress(uint64_t seed, int steps) {
     w->CheckExitShapes(r);
   }
   const auto& c = w->core.counters();
-  CHECK(!w->core.disabled());
   CHECK_EQ(c.tripwire, 0);
   CHECK_EQ(c.self_check_fail, 0);
-  CHECK(w->core.Audit(100000) > 0);
+  CHECK_EQ(c.audit_fail, 0);
+  if (o.disable_at >= 0) {
+    CHECK(w->core.disabled());
+    CHECK_EQ(w->core.disable_reason(), modavd_chain::kDisabledExternal);
+    CHECK_EQ(w->CountVia(Via::kDirect), 0);
+    printf("    seed %llx: disabled at step %d, %zu regions after it left alone\n",
+           static_cast<unsigned long long>(seed), o.disable_at, w->regions.size() - regions_at_disable);
+    CHECK(w->regions.size() > regions_at_disable + 50);
+    return;
+  }
+  CHECK(!w->core.disabled());
+  CHECK(w->Audit(100000) > 0);
   CHECK_EQ(c.audit_fail, 0);
   CHECK(!w->core.disabled());
   printf("    seed %llx: %zu regions, %llu exits rewritten, in place %llu, backfilled %llu, "
          "invalidations %llu (suspended %llu, relinked %llu, late %llu, benign tripwires %llu), "
-         "lost translations %llu, peak direct links %zu\n",
+         "lost translations %llu, peak direct links %zu, audited %llu%s%s\n",
          static_cast<unsigned long long>(seed), w->regions.size(),
          static_cast<unsigned long long>(c.sites), static_cast<unsigned long long>(c.linked_inplace),
          static_cast<unsigned long long>(c.backfilled), static_cast<unsigned long long>(c.inv_calls),
          static_cast<unsigned long long>(c.inv_suspended), static_cast<unsigned long long>(c.inv_relinked),
          static_cast<unsigned long long>(c.inv_late), static_cast<unsigned long long>(c.tripwire_benign),
-         static_cast<unsigned long long>(c.heavy_lost), max_direct);
+         static_cast<unsigned long long>(c.heavy_lost), max_direct,
+         static_cast<unsigned long long>(c.audit_checked), forked ? ", forked" : "",
+         o.poison ? ", rcx pads" : "");
+  if (o.poison) CHECK(c.pad_writes > 0);
   // The run must actually have exercised the interesting paths.
   CHECK(c.backfilled > 100);
-  CHECK(c.linked_inplace > 100);
+  CHECK(c.linked_inplace > 60);  // a third of the translations are light ones
   CHECK(c.inv_suspended > 100);
   CHECK(c.inv_relinked > 0);
   CHECK(c.inv_late > 0);
@@ -874,6 +1029,27 @@ void Stress(uint64_t seed, int steps) {
 CHAIN_TEST(random_interleavings_seed_1) { Stress(0x1badc0de1ull, 12000); }
 CHAIN_TEST(random_interleavings_seed_2) { Stress(0x2feedface2ull, 12000); }
 CHAIN_TEST(random_interleavings_seed_3) { Stress(0x3c0ffee003ull, 12000); }
+CHAIN_TEST(random_interleavings_with_audits_and_rcx_pads) {
+  StressOpts o;
+  o.audit_every = 37;
+  o.poison = true;
+  Stress(0x4a0d17ed04ull, 12000, o);
+}
+CHAIN_TEST(random_interleavings_disabled_in_the_middle) {
+  StressOpts o;
+  o.audit_every = 101;
+  o.disable_at = 6000;
+  Stress(0x5d15ab1e05ull, 12000, o);
+}
+CHAIN_TEST(random_interleavings_forked_in_the_middle) {
+  // Several fork points, so that some land between the halves of an invalidation.
+  for (int at : {2001, 4003, 6007, 8009}) {
+    StressOpts o;
+    o.audit_every = 53;
+    o.fork_at = at;
+    Stress(0x6f0124ed06ull + static_cast<uint64_t>(at), 12000, o);
+  }
+}
 
 namespace {
 

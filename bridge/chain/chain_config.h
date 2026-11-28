@@ -77,6 +77,7 @@ enum Downgrade : unsigned {
   kDownNoTables = 1u << 2,      // table memory unavailable: counting only, stage <= 1
   kDownNoForkMark = 1u << 3,    // no MADV_WIPEONFORK: no tables, stage <= 1 (review-abi P1-1)
   kDownNoEntryValues = 1u << 4, // "translating"/"invalidating" values unknown: stage <= 1 (review-conc C3)
+  kDownNoSyncCore = 1u << 5,    // no membarrier SYNC_CORE on a CPU without AMD's rule: stage <= 2 (review-abi P2-2)
 };
 
 struct StageInputs {
@@ -86,6 +87,8 @@ struct StageInputs {
   bool tables = false;       // table arena mapped
   bool fork_mark = false;    // MADV_WIPEONFORK page
   bool entry_values = false; // the translator's "translating" / "invalidating" slot values
+  bool sync_core = false;    // membarrier(PRIVATE_EXPEDITED_SYNC_CORE) registered
+  bool vendor_amd = false;   // AMD: an aligned single store to code needs no sync (premises.md 3.1)
 };
 
 struct StageDecision {
@@ -114,6 +117,13 @@ inline StageDecision DecideStage(const StageInputs& in) {
   if (stage >= 2 && !in.entry_values) {
     stage = 1;
     d.downgrades |= kDownNoEntryValues;
+  }
+  // Linking writes live code. On AMD the manual allows it without serialising the
+  // other cores; elsewhere only with membarrier SYNC_CORE after every move off
+  // heavy code.
+  if (stage >= 3 && !in.sync_core && !in.vendor_amd) {
+    stage = 2;
+    d.downgrades |= kDownNoSyncCore;
   }
   d.stage = stage;
   d.tables = tables;

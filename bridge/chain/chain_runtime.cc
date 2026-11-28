@@ -36,10 +36,12 @@
 // bytes the install checks compare (chain_probe.h), are recorded.
 
 #include <android/log.h>
+#include <cpuid.h>
 #include <elf.h>
 #include <errno.h>
 #include <link.h>
 #include <linux/futex.h>
+#include <linux/membarrier.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -161,6 +163,7 @@ struct HookCounters {
   uint64_t foreign_tc;                     // a hook saw a TranslationCache that is not the instance
   uint64_t unknown_fork;
   uint64_t fork_gave_up;                   // our fork handler did not take the lock (review-conc C1)
+  uint64_t sync_calls, sync_fail;          // membarrier SYNC_CORE after moves off heavy code
   uint64_t ticks;
 };
 HookCounters g_n = {};
@@ -192,6 +195,31 @@ struct RealOs {
 };
 modavd_chain::ChainLock<RealOs> g_cl;
 
+// review-abi P2-2 / premises.md 3.5: after exits were moved off heavy code (an
+// invalidation's first half, a late unlink, a disable), make every other thread
+// of this process serialise before the caller returns, so none of them enters the
+// old code again through an instruction it had already fetched. On AMD an aligned
+// store alone is documented to be enough for the switch itself; this only closes
+// the "already fetched" window. Registered at enable time; 0 = not available.
+int g_sync_core = 0;
+
+void SyncCores() {
+  if (__atomic_load_n(&g_sync_core, __ATOMIC_RELAXED) == 0) return;
+  const int saved_errno = errno;
+  if (syscall(__NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) == 0) {
+    Bump(&g_n.sync_calls);
+  } else {
+    Bump(&g_n.sync_fail);
+  }
+  errno = saved_errno;
+}
+
+bool CpuIsAmd() {
+  unsigned a = 0, b = 0, c = 0, d = 0;
+  if (__get_cpuid(0, &a, &b, &c, &d) == 0) return false;
+  return b == 0x68747541 && d == 0x69746e65 && c == 0x444d4163;  // "AuthenticAMD"
+}
+
 // Holding the lock with nothing on this thread able to interrupt us: every signal
 // that is not raised by our own instructions is blocked for the duration. Raw
 // syscall, kernel-sized set, so bionic's reserved signals are covered too.
@@ -217,16 +245,20 @@ class Held {
     const uint64_t block = ~kSyncSignals;
     syscall(SYS_rt_sigprocmask, SIG_BLOCK, &block, &saved_, sizeof(uint64_t));
     g_cl.Lock(&OnAdopt);
+    unlinks_ = g_core.unlink_writes();
   }
   ~Held() {
+    const bool moved = g_core.unlink_writes() != unlinks_;
     g_cl.Unlock();
     syscall(SYS_rt_sigprocmask, SIG_SETMASK, &saved_, nullptr, sizeof(uint64_t));
+    if (moved) SyncCores();
   }
   Held(const Held&) = delete;
   Held& operator=(const Held&) = delete;
 
  private:
   uint64_t saved_ = 0;
+  uint64_t unlinks_ = 0;
 };
 
 void AtforkPrepare() {
@@ -344,7 +376,7 @@ void LogStats(int64_t now) {
       " trip=%llu/%llu selfmis=%llu conflict=%llu"
       " chk=%llu"
       " aud=%llu/%llu emit=%llu/%llu/%llu lockheavy=%llu unl=%llu"
-      " ftc=%llu ufork=%llu fgu=%llu live=%llu",
+      " ftc=%llu ufork=%llu fgu=%llu live=%llu sync=%llu/%llu padw=%llu untr=%llu",
       KernelPid(), static_cast<long long>((now - g_enabled_ms) / 1000), g_stage,
       disabled ? reason : 0,
       (unsigned long long)Peek(&g_n.set_heavy), (unsigned long long)Peek(&g_n.set_light),
@@ -381,7 +413,9 @@ void LogStats(int64_t now) {
       (unsigned long long)Peek(&g_n.emit_table_full), (unsigned long long)Peek(&g_n.lock_heavy),
       (unsigned long long)c.disable_unlinked,
       (unsigned long long)Peek(&g_n.foreign_tc), (unsigned long long)Peek(&g_n.unknown_fork),
-      (unsigned long long)Peek(&g_n.fork_gave_up), (unsigned long long)c.published_live);
+      (unsigned long long)Peek(&g_n.fork_gave_up), (unsigned long long)c.published_live,
+      (unsigned long long)Peek(&g_n.sync_calls), (unsigned long long)Peek(&g_n.sync_fail),
+      (unsigned long long)c.pad_writes, (unsigned long long)c.inv_untracked);
 }
 
 // Called only by the publication hook, holding nothing (review-conc C6: not from
@@ -403,7 +437,11 @@ void Tick() {
     if (pending != 0) reason = pending;
     Held held;
     if (reason != 0 && !g_core.disabled()) g_core.DisableAll(reason);
-    if (g_verify != 0) g_core.Audit(4096);
+    if (g_verify != 0) {
+      g_core.NoteMaxGuestSize(
+          __atomic_load_n(reinterpret_cast<const uint64_t*>(g_tc + kTcMaxGuestSize), __ATOMIC_ACQUIRE));
+      g_core.Audit(4096);
+    }
   }
   if (g_stats_sec > 0 && now >= __atomic_load_n(&g_next_stats_ms, __ATOMIC_RELAXED)) {
     __atomic_store_n(&g_next_stats_ms, now + static_cast<int64_t>(g_stats_sec) * 1000,
@@ -458,6 +496,8 @@ void WrapSetTranslatedAndUnlock(void* tc, uint64_t pc, void* entry, uint32_t gue
       Held held;
       const int pending = __atomic_exchange_n(&g_pending_disable, 0, __ATOMIC_ACQ_REL);
       if (pending != 0) g_core.DisableAll(pending);
+      g_core.NoteMaxGuestSize(
+          __atomic_load_n(reinterpret_cast<const uint64_t*>(g_tc + kTcMaxGuestSize), __ATOMIC_ACQUIRE));
       accepted = g_core.BeforePublish(pc, slot, host, code.size, heavy);
       compared = heavy && counting && !g_core.disabled();
     }
@@ -668,6 +708,7 @@ const char* DowngradeText(unsigned bit) {
     case modavd_chain::kDownNoTables: return "table memory unavailable";
     case modavd_chain::kDownNoForkMark: return "no MADV_WIPEONFORK, fork children cannot be told apart";
     case modavd_chain::kDownNoEntryValues: return "the translator's translating/invalidating values are not the expected ones";
+    case modavd_chain::kDownNoSyncCore: return "membarrier SYNC_CORE unavailable and the CPU is not AMD";
     default: return "?";
   }
 }
@@ -813,17 +854,20 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
   modavd_chain::StageInputs in;
   in.requested = requested;
   in.fork_mark = mark != nullptr;
-  uint64_t stub_bytes = 0;
+  // Stubs from stage 2 on; in verify mode at stage 3 an rcx pad per target as well,
+  // right above them (review-abi P2-3).
+  uint64_t stub_bytes = 0, pad_bytes = 0;
   if (requested >= 2) stub_bytes = static_cast<uint64_t>(kMaxTargets) * modavd_chain::kStubLen;
+  if (requested >= 3 && g_verify != 0) pad_bytes = static_cast<uint64_t>(kMaxTargets) * modavd_chain::kPadLen;
   const int window_mb = PropInt("modavd.chain.window_mb", modavd_chain::kDefaultWindowMb,
                                 modavd_chain::kMinWindowMb, modavd_chain::kMaxWindowMb);
   int window_errno = 0;
   if (requested >= 1) {
-    in.window = ReserveWindow(window_mb, stub_bytes);
+    in.window = ReserveWindow(window_mb, stub_bytes + pad_bytes);
     if (!in.window) window_errno = errno;
   }
   if (requested >= 2 && in.window) {
-    in.stubs = mprotect(reinterpret_cast<void*>(g_window.code_end), stub_bytes,
+    in.stubs = mprotect(reinterpret_cast<void*>(g_window.code_end), stub_bytes + pad_bytes,
                         PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
   }
 
@@ -840,6 +884,11 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
   const uint64_t invalidating = *reinterpret_cast<const uint64_t*>(g_base + kEntryInvalidatingVar);
   in.entry_values = translating == g_base + kEntryTranslatingStub &&
                     invalidating == g_base + kEntryInvalidatingStub;
+  in.vendor_amd = CpuIsAmd();
+  if (requested >= 3) {
+    // Still single-threaded here; the registration is per process (mm).
+    in.sync_core = syscall(__NR_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) == 0;
+  }
   modavd_chain::StageDecision d = modavd_chain::DecideStage(in);
   bool core = false;
   if (d.tables) {
@@ -847,6 +896,9 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
     cfg.mode = d.stage >= 3 ? modavd_chain::kModeLink
                             : d.stage == 2 ? modavd_chain::kModeRewrite : modavd_chain::kModeObserve;
     cfg.stubs = d.stage >= 2 ? reinterpret_cast<uint8_t*>(g_window.code_end) : nullptr;
+    cfg.pads = d.stage >= 3 && pad_bytes != 0
+                   ? reinterpret_cast<uint8_t*>(g_window.code_end + stub_bytes)
+                   : nullptr;
     cfg.self_check = g_verify != 0;
     cfg.slot_translating = translating;
     cfg.slot_invalidating = invalidating;
@@ -876,12 +928,14 @@ extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize
   g_enabled_ms = NowMs();
   g_next_tick_ms = g_enabled_ms + 1000;
   g_next_stats_ms = g_enabled_ms + static_cast<int64_t>(g_stats_sec) * 1000;
+  __atomic_store_n(&g_sync_core, d.stage >= 3 && in.sync_core ? 1 : 0, __ATOMIC_RELEASE);
   __atomic_store_n(&g_window_on, in.window && d.stage >= 1 ? 1 : 0, __ATOMIC_RELEASE);
   __atomic_store_n(&g_core_on, core ? 1 : 0, __ATOMIC_RELEASE);
   __atomic_store_n(&g_active, 1, __ATOMIC_RELEASE);
   CHAIN_LOG("enable: pid=%d pkg=%s stage=%d verify=%d stats_sec=%d tables=%d mark=%d "
-            "window=%p+%lluM code_end=%p",
+            "sync_core=%d amd=%d rcx_pads=%d window=%p+%lluM code_end=%p",
             pid, package, d.stage, g_verify, g_stats_sec, core ? 1 : 0, mark != nullptr ? 1 : 0,
+            g_sync_core, in.vendor_amd ? 1 : 0, d.stage >= 3 && pad_bytes != 0 ? 1 : 0,
             reinterpret_cast<void*>(g_window.begin),
             static_cast<unsigned long long>((g_window.end - g_window.begin) >> 20),
             reinterpret_cast<void*>(g_window.code_end));

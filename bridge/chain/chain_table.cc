@@ -15,7 +15,8 @@ struct Chainer::Target {
   uint32_t n_sites;
   uint32_t next_in_page;  // index + 1 of the next target on the same guest 4 KiB page
   uint8_t state;          // kUnlinked / kLinked / kSuspended
-  uint8_t pad[3];
+  uint8_t pad_ready;      // verify mode: its rcx pad has been written whole once
+  uint8_t unused[2];
 };
 
 // One record per rewritten exit. Kept for good, also after the region it sits in
@@ -56,12 +57,11 @@ inline void PublishRel32(uint64_t rel_addr, uint32_t value) {
   __atomic_store_n(reinterpret_cast<uint32_t*>(rel_addr), value, __ATOMIC_RELEASE);
 }
 
-// (3) "rcx is dead on entry to a heavy region": a linked exit jumps straight to
-// the target's first instruction without loading rcx. If that ever turns out
-// wrong, return a per-target pad that does `movabs $slot,%rcx` and then jumps
-// (the stub area has room for a second 16-byte form per target), and nothing else
-// has to know.
-inline uint64_t LinkDest(uint64_t host) { return host; }
+// (3) "rcx is dead on entry to a heavy region" (premises.md 2: no counterexample in
+// 84,032 regions): a linked exit jumps straight to the target's first instruction
+// without loading rcx. Chainer::LinkDest() is the one place that decides where a
+// linked exit lands; in verify mode it is the target's rcx pad, which loads a
+// non-canonical value first, so a reader of rcx faults instead of going wrong.
 
 }  // namespace
 
@@ -87,6 +87,10 @@ bool Chainer::Init(const CoreConfig& config) {
        config.slot_invalidating == 0)) {
     return false;
   }
+  if (config.pads != nullptr &&
+      (config.mode < kModeLink || (reinterpret_cast<uintptr_t>(config.pads) & 15) != 0)) {
+    return false;
+  }
   cfg_ = config;
   const size_t nb = static_cast<size_t>(config.max_targets) * 2;
   uint8_t* p = config.arena;
@@ -101,6 +105,9 @@ bool Chainer::Init(const CoreConfig& config) {
   bucket_mask_ = static_cast<uint32_t>(nb - 1);
   n_targets_ = 0;
   inflight_ = 0;
+  n_ranges_ = 0;
+  untracked_ = 0;
+  max_guest_seen_ = 0;
   disable_reason_ = kNotDisabled;
   c_ = Counters();
   ready_ = true;
@@ -134,6 +141,7 @@ Chainer::Target* Chainer::FindOrCreate(uint64_t pc, uint64_t slot) {
   t->first_site = 0;
   t->n_sites = 0;
   t->state = kUnlinked;
+  t->pad_ready = 0;
   // Stage 2 and up only: in the counting mode nothing outside the arena is written.
   if (cfg_.mode >= kModeRewrite && cfg_.stubs != nullptr) {
     EncodeStub(cfg_.stubs + static_cast<size_t>(index) * kStubLen, slot);
@@ -190,6 +198,44 @@ uint64_t Chainer::StubOf(const Target* t) const {
          static_cast<uint64_t>(t - targets_) * kStubLen;
 }
 
+uint64_t Chainer::PadOf(const Target* t) const {
+  return reinterpret_cast<uint64_t>(cfg_.pads) + static_cast<uint64_t>(t - targets_) * kPadLen;
+}
+
+uint64_t Chainer::LinkDest(const Target* t) const {
+  return cfg_.pads != nullptr ? PadOf(t) : t->host;
+}
+
+// Points the target's pad at its current host code before any exit is pointed at
+// the pad. The first time the whole pad is written (nothing can reach it yet);
+// afterwards only its rel32, with the one store live code is ever written with: a
+// thread still inside the pad from an earlier link then continues at the new code,
+// which is what its slot says now.
+bool Chainer::PreparePad(Target* t) {
+  const uint64_t pad = PadOf(t);
+  uint8_t bytes[kPadLen];
+  if (!EncodePad(bytes, pad, cfg_.rcx_poison, t->host)) return false;
+  if (t->pad_ready == 0) {
+    memcpy(reinterpret_cast<void*>(pad), bytes, kPadLen);
+    t->pad_ready = 1;
+  } else {
+    uint32_t rel;
+    memcpy(&rel, bytes + kPadRelOffset, sizeof(rel));
+    PublishRel32(pad + kPadRelOffset, rel);
+    ++c_.pad_writes;
+  }
+  return true;
+}
+
+bool Chainer::InFlight(uint64_t pc) const {
+  if (inflight_ == 0) return false;
+  if (untracked_ != 0) return true;
+  for (unsigned i = 0; i < n_ranges_; ++i) {
+    if (pc >= Widen(ranges_[i].start, max_guest_seen_) && pc < ranges_[i].end) return true;
+  }
+  return false;
+}
+
 // Rewrites one exit of a region nobody can execute yet (its slot still says
 // "translating"), so plain writes are fine here.
 void Chainer::RewriteExit(uint64_t code, const ExitSite& exit) {
@@ -211,9 +257,9 @@ void Chainer::RewriteExit(uint64_t code, const ExitSite& exit) {
   bool linked = false;
   if (cfg_.mode >= kModeLink && t->state == kLinked) {
     if (SlotHolds(t->slot, t->host)) {
-      dest = LinkDest(t->host);
+      dest = LinkDest(t);  // the pad, if any, was pointed at t->host by Link()
       linked = true;
-    } else if (inflight_ == 0) {
+    } else if (!InFlight(t->pc)) {
       // Linked, the slot says otherwise, and no invalidation is under way.
       ++c_.tripwire;
       DisableAll(kDisabledTripwire);
@@ -257,33 +303,42 @@ void Chainer::RewriteExit(uint64_t code, const ExitSite& exit) {
   if (linked) ++c_.linked_inplace;
 }
 
-void Chainer::PointSitesAt(Target* t, uint64_t dest) {
+void Chainer::PointSitesAt(Target* t, uint64_t dest, bool off_heavy) {
   for (uint32_t v = t->first_site; v != 0;) {
     const Site* s = &sites_[v - 1];
     v = s->next;
     uint32_t rel;
     // Both the stub and any heavy code we link to are inside the window, so this
     // always fits; an exit that somehow would not is left where it points.
-    if (Rel32For(s->rel, dest, &rel)) PublishRel32(s->rel, rel);
+    if (!Rel32For(s->rel, dest, &rel)) continue;
+    PublishRel32(s->rel, rel);
+    // A move off heavy code: the caller makes other cores drop what they may
+    // already have fetched (membarrier SYNC_CORE) before it returns.
+    if (off_heavy) ++c_.unlink_writes;
   }
 }
 
 void Chainer::Unlink(Target* t) {
-  if (t->state == kLinked) {
+  const bool was_linked = t->state == kLinked;
+  if (was_linked) {
     --c_.linked_targets;
     c_.linked_sites -= t->n_sites;
   }
-  if (t->first_site != 0) PointSitesAt(t, StubOf(t));
+  if (t->first_site != 0) PointSitesAt(t, StubOf(t), was_linked);
   t->state = kUnlinked;
 }
 
 void Chainer::Link(Target* t) {
+  if (cfg_.pads != nullptr && !PreparePad(t)) {
+    ++c_.left_unreachable;  // cannot happen inside the window; never link without the pad
+    return;
+  }
   if (t->state != kLinked) {
     ++c_.linked_targets;
     c_.linked_sites += t->n_sites;
   }
   t->state = kLinked;
-  if (t->first_site != 0) PointSitesAt(t, LinkDest(t->host));
+  if (t->first_site != 0) PointSitesAt(t, LinkDest(t), false);
 }
 
 uint32_t Chainer::BeforePublish(uint64_t pc, uint64_t slot, uint64_t code, uint32_t size,
@@ -295,7 +350,7 @@ uint32_t Chainer::BeforePublish(uint64_t pc, uint64_t slot, uint64_t code, uint3
   // another thread; otherwise a slot left the heavy state behind our back.
   Target* self = Find(pc);
   if (self != nullptr && self->host != 0) {
-    if (inflight_ == 0) {
+    if (!InFlight(pc)) {
       ++c_.tripwire;
       if (cfg_.mode >= kModeLink) {
         DisableAll(kDisabledTripwire);
@@ -386,7 +441,14 @@ void Chainer::AfterPublish(uint64_t pc, uint64_t slot, uint64_t code, bool heavy
 
 void Chainer::BeforeInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_size) {
   if (!ready_ || disabled()) return;
+  NoteMaxGuestSize(max_guest_size);
   ++inflight_;
+  if (n_ranges_ < kMaxRanges) {
+    ranges_[n_ranges_++] = {start, end};
+  } else {
+    ++untracked_;
+    ++c_.inv_untracked;
+  }
   ++c_.inv_calls;
   const uint64_t bytes = end > start ? end - start : 0;
   c_.inv_bytes += bytes;
@@ -405,6 +467,7 @@ void Chainer::BeforeInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_
 
 void Chainer::AfterInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_size) {
   if (!ready_ || disabled()) return;
+  NoteMaxGuestSize(max_guest_size);
   // The translator has rewritten the slots. Whatever still has its heavy code was
   // only swept in by the widened range. A target that is linked here was linked by
   // another thread between our two halves (its region was published in that gap):
@@ -428,6 +491,15 @@ void Chainer::AfterInvalidate(uint64_t start, uint64_t end, uint64_t max_guest_s
     t->state = kUnlinked;
   });
   if (inflight_ != 0) --inflight_;
+  bool found = false;
+  for (unsigned i = 0; i < n_ranges_; ++i) {
+    if (ranges_[i].start == start && ranges_[i].end == end) {
+      ranges_[i] = ranges_[--n_ranges_];
+      found = true;
+      break;
+    }
+  }
+  if (!found && untracked_ != 0) --untracked_;
 }
 
 void Chainer::DisableAll(int reason) {
@@ -439,7 +511,7 @@ void Chainer::DisableAll(int reason) {
     Target* t = &targets_[i];
     if (cfg_.mode >= kModeLink && t->first_site != 0) {
       if (t->state == kLinked) c_.disable_unlinked += t->n_sites;
-      PointSitesAt(t, StubOf(t));
+      PointSitesAt(t, StubOf(t), t->state == kLinked);
     }
     t->state = kUnlinked;
     t->host = 0;
@@ -462,6 +534,8 @@ void Chainer::ReconcileAfterFork() {
     t->state = kUnlinked;
   }
   inflight_ = 0;
+  n_ranges_ = 0;
+  untracked_ = 0;
 }
 
 unsigned Chainer::Audit(unsigned budget) {
@@ -477,10 +551,17 @@ unsigned Chainer::Audit(unsigned budget) {
       // While an invalidation is between its halves a linked target may
       // legitimately have lost its slot; AfterInvalidate deals with it.
       if (!SlotHolds(t->slot, t->host)) {
-        if (inflight_ != 0) continue;
+        if (InFlight(t->pc)) continue;
         ok = false;
       }
-      want = LinkDest(t->host);
+      want = LinkDest(t);
+      if (cfg_.pads != nullptr) {
+        uint64_t poison = 0, dest = 0;
+        if (!DecodePad(reinterpret_cast<const uint8_t*>(PadOf(t)), PadOf(t), &poison, &dest) ||
+            poison != cfg_.rcx_poison || dest != t->host) {
+          ok = false;
+        }
+      }
     }
     for (uint32_t v = t->first_site; ok && v != 0;) {
       const Site* s = &sites_[v - 1];
@@ -515,6 +596,7 @@ Chainer::TargetView Chainer::Lookup(uint64_t pc) const {
   v.state = t->state;
   v.sites = t->n_sites;
   if (cfg_.stubs != nullptr) v.stub = StubOf(t);
+  if (cfg_.pads != nullptr) v.pad = PadOf(t);
   return v;
 }
 

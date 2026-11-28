@@ -68,6 +68,27 @@ void EncodeStub(uint8_t out[kStubLen], uint64_t slot) {
   memset(out + 12, 0xcc, kStubLen - 12);
 }
 
+bool EncodePad(uint8_t out[kPadLen], uint64_t pad, uint64_t poison, uint64_t dest) {
+  uint32_t rel;
+  if ((pad & 15) != 0 || !Rel32For(pad + kPadRelOffset, dest, &rel)) return false;
+  out[0] = 0x48;
+  out[1] = 0xb9;
+  memcpy(out + 2, &poison, sizeof(poison));
+  out[10] = 0x90;
+  out[11] = 0xe9;
+  memcpy(out + kPadRelOffset, &rel, sizeof(rel));
+  return true;
+}
+
+bool DecodePad(const uint8_t bytes[kPadLen], uint64_t pad, uint64_t* poison, uint64_t* dest) {
+  if (!(bytes[0] == 0x48 && bytes[1] == 0xb9 && bytes[10] == 0x90 && bytes[11] == 0xe9)) return false;
+  if (poison != nullptr) memcpy(poison, bytes + 2, sizeof(*poison));
+  uint32_t rel;
+  memcpy(&rel, bytes + kPadRelOffset, sizeof(rel));
+  if (dest != nullptr) *dest = Rel32Dest(pad + kPadRelOffset, rel);
+  return true;
+}
+
 bool DecodeStub(const uint8_t bytes[kStubLen], uint64_t* slot) {
   if (!(bytes[0] == 0x48 && bytes[1] == 0xb9 && bytes[10] == 0xff && bytes[11] == 0x21)) {
     return false;

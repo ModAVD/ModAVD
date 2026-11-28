@@ -54,7 +54,7 @@ CHAIN_TEST(package_list_matches_whole_entries_only) {
 
 CHAIN_TEST(stage_decision_follows_what_could_be_set_up) {
   StageInputs all;
-  all.window = all.stubs = all.tables = all.fork_mark = all.entry_values = true;
+  all.window = all.stubs = all.tables = all.fork_mark = all.entry_values = all.sync_core = true;
   for (int s = 0; s <= kMaxStage; ++s) {
     StageInputs in = all;
     in.requested = s;
@@ -122,6 +122,30 @@ CHAIN_TEST(without_the_translators_slot_values_nothing_is_rewritten) {
     CHECK(d.tables);
     CHECK_EQ(d.downgrades, s < 2 ? 0u : static_cast<unsigned>(kDownNoEntryValues));
   }
+}
+
+CHAIN_TEST(linking_needs_membarrier_sync_core_unless_the_cpu_is_amd) {
+  // review-abi P2-2 / premises.md 3: AMD documents unsynchronised aligned stores to
+  // code; Intel does not, so there stage 3 needs SYNC_CORE after moves off heavy code.
+  StageInputs in;
+  in.window = in.stubs = in.tables = in.fork_mark = in.entry_values = true;
+  in.requested = 3;
+  in.sync_core = false;
+  in.vendor_amd = false;
+  StageDecision d = DecideStage(in);
+  CHECK_EQ(d.stage, 2);
+  CHECK_EQ(d.downgrades, kDownNoSyncCore);
+  in.vendor_amd = true;
+  d = DecideStage(in);
+  CHECK_EQ(d.stage, 3);
+  CHECK_EQ(d.downgrades, 0);
+  in.vendor_amd = false;
+  in.sync_core = true;
+  CHECK_EQ(DecideStage(in).stage, 3);
+  in.requested = 2;
+  in.sync_core = false;
+  CHECK_EQ(DecideStage(in).stage, 2);  // stage 2 writes no live code
+  CHECK_EQ(DecideStage(in).downgrades, 0);
 }
 
 CHAIN_TEST(an_impossible_request_runs_at_stage_zero) {
