@@ -1,0 +1,122 @@
+/* Copyright 2026 qiyinxi. SPDX-License-Identifier: AGPL-3.0-or-later. */
+// Host tests for the property rules and the stage a process really runs at
+// (chain_config.h): review-conc C8 (an out-of-range stage), review-abi P1-1 (no
+// fork mark, no tables), and the fallbacks of the enable path (review-conc C4.1).
+#include "../../chain/chain_config.h"
+#include "chain_test.h"
+
+using namespace modavd_chain;
+
+CHAIN_TEST(stage_property_out_of_range_means_stage_zero) {
+  bool bad = false;
+  CHECK_EQ(StageFromProperty(nullptr, &bad), 0);
+  CHECK(!bad);
+  CHECK_EQ(StageFromProperty("", &bad), 0);
+  CHECK(!bad);
+  for (int s = 0; s <= kMaxStage; ++s) {
+    const char v[2] = {static_cast<char>('0' + s), '\0'};
+    CHECK_EQ(StageFromProperty(v, &bad), s);
+    CHECK(!bad);
+  }
+  for (const char* v : {"4", "10", "33", "-1", "3 ", " 3", "3x", "x", "999999999", "+3"}) {
+    CHECK_EQ(StageFromProperty(v, &bad), 0);
+    CHECK(bad);
+  }
+}
+
+CHAIN_TEST(sizes_default_when_unparsable_and_clamp_when_out_of_range) {
+  CHECK_EQ(IntFromProperty(nullptr, 1024, 32, 2040), 1024);
+  CHECK_EQ(IntFromProperty("", 1024, 32, 2040), 1024);
+  CHECK_EQ(IntFromProperty("abc", 1024, 32, 2040), 1024);
+  CHECK_EQ(IntFromProperty("12k", 1024, 32, 2040), 1024);
+  CHECK_EQ(IntFromProperty("8", 1024, 32, 2040), 32);
+  CHECK_EQ(IntFromProperty("4096", 1024, 32, 2040), 2040);
+  CHECK_EQ(IntFromProperty("512", 1024, 32, 2040), 512);
+  CHECK_EQ(IntFromProperty("0", 0, 0, 3600), 0);
+  CHECK(IsOne("1"));
+  CHECK(!IsOne("10"));
+  CHECK(!IsOne("true"));
+  CHECK(!IsOne(""));
+  CHECK(!IsOne(nullptr));
+}
+
+CHAIN_TEST(package_list_matches_whole_entries_only) {
+  CHECK(OnList("com.a,com.b", "com.a"));
+  CHECK(OnList("com.a,com.b", "com.b"));
+  CHECK(!OnList("com.a,com.b", "com"));
+  CHECK(!OnList("com.ab", "com.a"));
+  CHECK(!OnList("com.a", "com.ab"));
+  CHECK(!OnList("", "com.a"));
+  CHECK(!OnList("com.a", ""));
+  CHECK(OnList(",com.a,", "com.a"));
+  CHECK(!OnList(nullptr, "com.a"));
+}
+
+CHAIN_TEST(stage_decision_follows_what_could_be_set_up) {
+  StageInputs all;
+  all.window = all.stubs = all.tables = all.fork_mark = true;
+  for (int s = 0; s <= kMaxStage; ++s) {
+    StageInputs in = all;
+    in.requested = s;
+    const StageDecision d = DecideStage(in);
+    CHECK_EQ(d.stage, s);
+    CHECK(d.tables);
+    CHECK_EQ(d.downgrades, 0);
+  }
+  StageInputs in = all;
+  in.requested = 3;
+  in.window = false;
+  StageDecision d = DecideStage(in);
+  CHECK_EQ(d.stage, 0);
+  CHECK(d.tables);
+  CHECK((d.downgrades & kDownNoWindow) != 0);
+
+  in = all;
+  in.requested = 3;
+  in.stubs = false;
+  d = DecideStage(in);
+  CHECK_EQ(d.stage, 1);
+  CHECK((d.downgrades & kDownStubsNotExec) != 0);
+
+  in = all;
+  in.requested = 3;
+  in.tables = false;
+  d = DecideStage(in);
+  CHECK_EQ(d.stage, 1);
+  CHECK(!d.tables);
+  CHECK_EQ(d.downgrades, kDownNoTables);
+}
+
+CHAIN_TEST(without_a_fork_mark_no_tables_and_at_most_stage_one) {
+  // review-abi P1-1: no MADV_WIPEONFORK -> the lock cannot be made fork-safe, so
+  // nothing that uses it runs; the window (stage 1) needs no lock and stays.
+  for (int s = 0; s <= kMaxStage; ++s) {
+    StageInputs in;
+    in.requested = s;
+    in.window = in.stubs = true;
+    in.tables = false;  // the runtime does not even map the arena then
+    in.fork_mark = false;
+    const StageDecision d = DecideStage(in);
+    CHECK(!d.tables);
+    CHECK_EQ(d.stage, s < 1 ? s : 1);
+    CHECK_EQ(d.downgrades, kDownNoForkMark);
+  }
+  StageInputs in;
+  in.requested = 3;
+  in.window = in.stubs = in.tables = true;
+  in.fork_mark = false;
+  const StageDecision d = DecideStage(in);
+  CHECK(!d.tables);
+  CHECK_EQ(d.stage, 1);
+}
+
+CHAIN_TEST(an_impossible_request_runs_at_stage_zero) {
+  StageInputs in;
+  in.window = in.stubs = in.tables = in.fork_mark = true;
+  in.requested = 7;
+  CHECK_EQ(DecideStage(in).stage, 0);
+  in.requested = -2;
+  CHECK_EQ(DecideStage(in).stage, 0);
+}
+
+int main() { return chain_test::RunAll("config_test"); }

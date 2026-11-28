@@ -6,14 +6,16 @@
 #
 #   pwsh -File bridge\tests\chain\run-host-tests.ps1 [-Cxx <g++ or clang++>] [-OutDir <dir>]
 #        [-DumpDir <dir with real dumps, see dump_data.h>]
+#        [-Translators 'stock=<so>;hint=<so>;b2=<so>' (probe_test, see there)]
 #
 # Exit code 0 only when every test program built and every case passed. Cases that
-# need the real dumps are reported as skipped when -DumpDir / MODAVD_CHAIN_DUMP is
-# not given.
+# need the real dumps or the real translator files are reported as skipped when
+# -DumpDir / MODAVD_CHAIN_DUMP or -Translators / MODAVD_CHAIN_TRANSLATORS is not given.
 param(
   [string]$Cxx,
   [string]$OutDir,
-  [string]$DumpDir = $env:MODAVD_CHAIN_DUMP
+  [string]$DumpDir = $env:MODAVD_CHAIN_DUMP,
+  [string]$Translators = $env:MODAVD_CHAIN_TRANSLATORS
 )
 $ErrorActionPreference = 'Stop'
 $here  = $PSScriptRoot
@@ -30,7 +32,7 @@ if (-not $OutDir) { $OutDir = Join-Path ([IO.Path]::GetTempPath()) 'modavd-chain
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
 $core = @('chain_scan.cc', 'chain_table.cc')
-$tests = @('scan_test')
+$tests = @('scan_test', 'lock_test', 'config_test', 'probe_test')
 $tests += 'window_test'
 $core += 'chain_patch.cc'
 $tests += 'rewrite_test'
@@ -42,6 +44,7 @@ $flags = @('-std=c++17', '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-fno-stric
 if ($IsWindows -or $env:OS -eq 'Windows_NT') { $flags += '-static' }
 
 if ($DumpDir) { $env:MODAVD_CHAIN_DUMP = $DumpDir } else { Remove-Item Env:MODAVD_CHAIN_DUMP -ErrorAction SilentlyContinue }
+if ($Translators) { $env:MODAVD_CHAIN_TRANSLATORS = $Translators } else { Remove-Item Env:MODAVD_CHAIN_TRANSLATORS -ErrorAction SilentlyContinue }
 
 $failed = 0
 $summary = @()

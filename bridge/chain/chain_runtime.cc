@@ -24,14 +24,16 @@
 //   - zygote: only the GOT slots are written, and only when every check passes;
 //     a wrapper in a process the chainer is not on for is a load and a jump;
 //   - the chain lock is never held across a call into the translator, and no other
-//     lock is taken while it is held;
+//     lock is taken while it is held; asynchronous signals are blocked while it is
+//     held, so a handler on this thread can never wait for it (review-conc C5);
 //   - the hooks do not allocate and do not log per event: they bump counters, and
-//     at most once a second one of them, on its way out and holding nothing, polls
-//     the kill switch and prints the summary line (there is no timer thread:
-//     an extra thread in a zygote-like process hangs its next fork);
+//     at most once a second the publication hook, on its way out and holding
+//     nothing, polls the kill switch and prints the summary line (there is no
+//     timer thread: an extra thread in a zygote-like process hangs its next fork);
 //   - no thread-local storage (this library is dlopen()ed).
 //
-// The translator is a closed binary: only offsets into it are recorded here.
+// The translator is a closed binary: only offsets into it, and hashes of the few
+// bytes the install checks compare (chain_probe.h), are recorded.
 
 #include <android/log.h>
 #include <elf.h>
@@ -40,6 +42,7 @@
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -49,6 +52,9 @@
 #include <unistd.h>
 
 #include "chain_api.h"
+#include "chain_config.h"
+#include "chain_lock.h"
+#include "chain_probe.h"
 #include "chain_table.h"
 #include "chain_window.h"
 
@@ -90,22 +96,10 @@ constexpr uintptr_t kEntrySlot = 0x0;              // GuestCodeEntry: address of
 constexpr uintptr_t kEntryKind = 0x10;
 constexpr uint32_t kKindLight = 1;
 constexpr uint32_t kKindHeavy = 2;
-
-// "andl $0xffffff, %r14d" in EmitDirectDispatch. Its first immediate byte tells
-// the stock table index (ff) from the B2 table patch (fc); the build-id cannot,
-// the file patches keep it.
-constexpr uintptr_t kIndexProbe = 0x20221e;
-constexpr unsigned char kIndexProbeHead[3] = {0x41, 0x81, 0xe6};
-constexpr unsigned char kIndexProbeTail[3] = {0xff, 0xff, 0x00};
-
-constexpr int kMaxStage = 3;  // highest modavd.chain.stage this build implements
-
+// chain_probe.h checks every one of these against the mapped library.
 
 constexpr uint32_t kMaxTargets = 1u << 19;
 constexpr uint32_t kMaxSites = 1u << 21;
-constexpr int kDefaultWindowMb = 1024;
-constexpr int kMinWindowMb = 16;
-constexpr int kMaxWindowMb = 2040;
 
 // The translator's types, as far as the calling convention needs them.
 struct HostCodePiece {  // trivially copyable, 16 bytes: passed in memory after five integer args
@@ -145,21 +139,10 @@ int g_active = 0;  // the wrappers do more than forward
 int g_stage = 0;
 int g_verify = 0;
 int g_stats_sec = 0;
-int g_core_on = 0;  // the tables are usable
-// "Is this still the process the lock and the tables were set up in?" One int on a
-// page of its own with MADV_WIPEONFORK: it reads 0 in every child made by a
-// fork-like clone, whoever issued it, and keeps its value in threads and in
-// vfork-style children that share our memory. Without that madvise (kernel older
-// than 4.14) the pid is compared instead, which also fires for a vfork child.
-int* g_fork_mark = nullptr;
-int g_pid = 0;
+int g_core_on = 0;  // the tables are usable (and with them the chain lock)
 Chainer g_core;
 modavd_chain::Window g_window;
 int g_window_on = 0;
-
-constexpr int kMarkOwned = 1;      // *g_fork_mark: this process owns the state
-constexpr int kMarkAdopting = 2;   // ... a fork child is taking it over
-constexpr int kPidAdopting = -1;
 
 // Counters the hooks bump without the chain lock.
 struct HookCounters {
@@ -170,6 +153,7 @@ struct HookCounters {
   uint64_t emit_calls, emit_mismatch, emit_table_full, lock_heavy;
   uint64_t foreign_tc;                     // a hook saw a TranslationCache that is not the instance
   uint64_t unknown_fork;
+  uint64_t fork_gave_up;                   // our fork handler did not take the lock (review-conc C1)
   uint64_t ticks;
 };
 HookCounters g_n = {};
@@ -184,174 +168,91 @@ inline int KernelPid() { return static_cast<int>(syscall(SYS_getpid)); }
 inline int KernelTid() { return static_cast<int>(syscall(SYS_gettid)); }
 
 // ---------------------------------------------------------------------------
-// The chain lock. A three-state futex word and nothing else, so that a fork child
-// can simply reset it, whatever the parent's threads were doing.
+// The chain lock (chain_lock.h) on the real system.
 // ---------------------------------------------------------------------------
-int g_lock = 0;         // 0 free, 1 held, 2 held and somebody may be waiting
-int g_fork_holder = 0;  // tid holding the lock across a fork, 0 = none
-int g_fork_own = 0;     // 1: taken by our own atfork handler, 0: by the companion's guard
-
-void RawLock() {
-  int c = 0;
-  if (__atomic_compare_exchange_n(&g_lock, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-    return;
+struct RealOs {
+  static int Tid() { return KernelTid(); }
+  static int64_t NowNs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
   }
-  if (c != 2) c = __atomic_exchange_n(&g_lock, 2, __ATOMIC_ACQUIRE);
-  while (c != 0) {
-    syscall(SYS_futex, &g_lock, FUTEX_WAIT_PRIVATE, 2, nullptr, nullptr, 0);
-    c = __atomic_exchange_n(&g_lock, 2, __ATOMIC_ACQUIRE);
+  static void Yield() { sched_yield(); }
+  static void FutexWait(int* word, int expected) {
+    syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
   }
-}
+  static void FutexWake(int* word) { syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0); }
+};
+modavd_chain::ChainLock<RealOs> g_cl;
 
-bool RawTryLock() {
-  int c = 0;
-  return __atomic_compare_exchange_n(&g_lock, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
-}
+// Holding the lock with nothing on this thread able to interrupt us: every signal
+// that is not raised by our own instructions is blocked for the duration. Raw
+// syscall, kernel-sized set, so bionic's reserved signals are covered too.
+constexpr uint64_t kSyncSignals = (1ull << (SIGSEGV - 1)) | (1ull << (SIGBUS - 1)) |
+                                  (1ull << (SIGILL - 1)) | (1ull << (SIGFPE - 1)) |
+                                  (1ull << (SIGTRAP - 1)) | (1ull << (SIGABRT - 1));
 
-void RawUnlock() {
-  if (__atomic_exchange_n(&g_lock, 0, __ATOMIC_RELEASE) == 2) {
-    syscall(SYS_futex, &g_lock, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
-  }
-}
-
-inline bool OwnProcess() {
-  if (g_fork_mark != nullptr) return __atomic_load_n(g_fork_mark, __ATOMIC_ACQUIRE) == kMarkOwned;
-  return __atomic_load_n(&g_pid, __ATOMIC_ACQUIRE) == KernelPid();
-}
-
-// Makes this process the owner. With `exclusive` it first waits out, or wins
-// against, other threads of the same fork child trying the same; returns false to
-// the losers (somebody else has done the adopting).
-bool ClaimProcess(bool exclusive) {
-  if (g_fork_mark != nullptr) {
-    for (;;) {
-      int seen = __atomic_load_n(g_fork_mark, __ATOMIC_ACQUIRE);
-      if (seen == kMarkOwned) return false;
-      if (seen == kMarkAdopting) {
-        sched_yield();
-        continue;
-      }
-      if (!exclusive) break;
-      if (__atomic_compare_exchange_n(g_fork_mark, &seen, kMarkAdopting, false, __ATOMIC_ACQ_REL,
-                                      __ATOMIC_RELAXED)) {
-        return true;
-      }
-    }
-    __atomic_store_n(g_fork_mark, kMarkOwned, __ATOMIC_RELEASE);
-    return true;
-  }
-  const int pid = KernelPid();
-  for (;;) {
-    int owner = __atomic_load_n(&g_pid, __ATOMIC_ACQUIRE);
-    if (owner == pid) return false;
-    if (owner == kPidAdopting) {
-      sched_yield();
-      continue;
-    }
-    if (!exclusive) break;
-    if (__atomic_compare_exchange_n(&g_pid, &owner, kPidAdopting, false, __ATOMIC_ACQ_REL,
-                                    __ATOMIC_RELAXED)) {
-      return true;
-    }
-  }
-  __atomic_store_n(&g_pid, pid, __ATOMIC_RELEASE);
-  return true;
-}
-
-void FinishClaim() {
-  if (g_fork_mark != nullptr) {
-    __atomic_store_n(g_fork_mark, kMarkOwned, __ATOMIC_RELEASE);
-  } else {
-    __atomic_store_n(&g_pid, KernelPid(), __ATOMIC_RELEASE);
-  }
-}
-
-// A process that is a copy of ours but did not come through a fork handler (a
-// guest clone() in a process the companion's guard is not installed in): the lock
-// word and possibly half an update were copied with it. Take the conservative
-// exit: reset the lock, send every exit back to its stub, stay off.
-void AdoptUnknownFork() {
-  if (!ClaimProcess(/*exclusive=*/true)) return;
-  __atomic_store_n(&g_lock, 1, __ATOMIC_RELEASE);  // ours; nobody else can be queued yet
-  g_fork_holder = 0;
-  g_fork_own = 0;
+void OnAdopt() {
+  // A copy of our process that did not come through a fork handler holding the
+  // lock (a guest clone() in a process the companion's guard is not installed
+  // in): reset, send every exit back to its stub, stay off.
   if (CoreOn()) g_core.DisableAll(modavd_chain::kDisabledUnknownFork);
   Bump(&g_n.unknown_fork);
-  __atomic_store_n(&g_lock, 0, __ATOMIC_RELEASE);
-  FinishClaim();
 }
 
-void Lock() {
-  if (!OwnProcess()) AdoptUnknownFork();
-  RawLock();
-}
-inline void Unlock() { RawUnlock(); }
-
-// A fork handler (ours or the companion's guard) held the lock across the fork and
-// is about to release it. In the child the tables are a consistent copy; the only
-// thing that can be left over is an invalidation another thread was in the middle
-// of, which nobody will finish here.
-void SettleAfterGuardedFork() {
-  if (OwnProcess()) return;  // still the parent
-  ClaimProcess(/*exclusive=*/false);
+void OnSettle() {
   if (CoreOn() && g_core.invalidations_in_flight() != 0) g_core.ReconcileAfterFork();
 }
 
+class Held {
+ public:
+  Held() {
+    const uint64_t block = ~kSyncSignals;
+    syscall(SYS_rt_sigprocmask, SIG_BLOCK, &block, &saved_, sizeof(uint64_t));
+    g_cl.Lock(&OnAdopt);
+  }
+  ~Held() {
+    g_cl.Unlock();
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &saved_, nullptr, sizeof(uint64_t));
+  }
+  Held(const Held&) = delete;
+  Held& operator=(const Held&) = delete;
+
+ private:
+  uint64_t saved_ = 0;
+};
+
 void AtforkPrepare() {
-  if (!Active()) return;
-  const int tid = KernelTid();
-  if (__atomic_load_n(&g_fork_holder, __ATOMIC_ACQUIRE) == tid) return;  // the guard has it
-  Lock();
-  g_fork_own = 1;
-  __atomic_store_n(&g_fork_holder, tid, __ATOMIC_RELEASE);
+  if (!Active() || !CoreOn()) return;
+  const modavd_chain::PrepareResult r = g_cl.PrepareFork(&OnAdopt);
+  if (r == modavd_chain::PrepareResult::kOtherForking ||
+      r == modavd_chain::PrepareResult::kTimedOut) {
+    Bump(&g_n.fork_gave_up);  // the child adopts and stays off; the parent is unaffected
+  }
 }
-
 void AtforkParent() {
-  if (g_fork_own == 0 || __atomic_load_n(&g_fork_holder, __ATOMIC_ACQUIRE) != KernelTid()) return;
-  g_fork_own = 0;
-  __atomic_store_n(&g_fork_holder, 0, __ATOMIC_RELEASE);
-  Unlock();
+  if (!Active() || !CoreOn()) return;
+  g_cl.ParentAfterFork();
 }
-
 void AtforkChild() {
-  // Only the forking thread exists here, so the mark can only be its own.
-  if (g_fork_own == 0 || __atomic_load_n(&g_fork_holder, __ATOMIC_ACQUIRE) == 0) return;
-  SettleAfterGuardedFork();
-  g_fork_own = 0;
-  __atomic_store_n(&g_fork_holder, 0, __ATOMIC_RELEASE);
-  Unlock();
+  if (!Active() || !CoreOn()) return;
+  g_cl.ChildAfterFork(&OnSettle);
 }
 
 // ---------------------------------------------------------------------------
 // Properties.
 // ---------------------------------------------------------------------------
+bool PropGet(const char* name, char value[PROP_VALUE_MAX]) {
+  value[0] = '\0';
+  return __system_property_get(name, value) > 0;
+}
 bool PropIsOne(const char* name) {
-  char value[PROP_VALUE_MAX] = {};
-  return __system_property_get(name, value) > 0 && value[0] == '1' && value[1] == '\0';
+  char value[PROP_VALUE_MAX];
+  return PropGet(name, value) && modavd_chain::IsOne(value);
 }
-
 int PropInt(const char* name, int fallback, int lo, int hi) {
-  char value[PROP_VALUE_MAX] = {};
-  if (__system_property_get(name, value) <= 0) return fallback;
-  int v = 0;
-  const char* p = value;
-  if (*p < '0' || *p > '9') return fallback;
-  for (; *p >= '0' && *p <= '9' && v < 100000; ++p) v = v * 10 + (*p - '0');
-  if (*p != '\0') return fallback;
-  return v < lo ? lo : (v > hi ? hi : v);
-}
-
-// Exact match against one entry of a comma-separated list.
-bool OnList(const char* list, const char* name) {
-  const size_t want = strlen(name);
-  if (want == 0) return false;
-  for (const char* p = list; *p != '\0';) {
-    const char* comma = strchr(p, ',');
-    const size_t len = comma != nullptr ? static_cast<size_t>(comma - p) : strlen(p);
-    if (len == want && strncmp(p, name, len) == 0) return true;
-    p = comma != nullptr ? comma + 1 : p + len;
-  }
-  return false;
+  char value[PROP_VALUE_MAX];
+  return modavd_chain::IntFromProperty(PropGet(name, value) ? value : nullptr, fallback, lo, hi);
 }
 
 // ---------------------------------------------------------------------------
@@ -370,7 +271,9 @@ uint64_t ExpectedSlot(void*, uint64_t pc) {
 
 // ---------------------------------------------------------------------------
 // Verify mode: how many direct dispatches the translator emitted on this thread
-// since its last publication. No TLS, so a small table keyed by tid.
+// since its last publication. No TLS, so a small table keyed by tid. The count
+// covers every caller of EmitDirectDispatch (light tier and EmitSyscall too); it
+// is compared only at heavy publications and only counted, never acted on.
 // ---------------------------------------------------------------------------
 struct EmitCell {
   int tid;
@@ -397,7 +300,8 @@ EmitCell* EmitCellFor(int tid, bool create) {
 }
 
 // ---------------------------------------------------------------------------
-// The once-a-second chores, run by whichever hook finds them due, on its way out.
+// The once-a-second chores, run by the publication hook when it finds them due,
+// on its way out.
 // ---------------------------------------------------------------------------
 int64_t g_next_tick_ms = 0;
 int64_t g_next_stats_ms = 0;
@@ -414,11 +318,10 @@ void LogStats(int64_t now) {
   bool disabled = false;
   int reason = 0;
   if (CoreOn()) {
-    Lock();
+    Held held;
     c = g_core.counters();
     disabled = g_core.disabled();
     reason = g_core.disable_reason();
-    Unlock();
   }
   // One line, key=value, stable order. Documented in NOTES.md.
   CHAIN_LOG(
@@ -434,7 +337,7 @@ void LogStats(int64_t now) {
       " trip=%llu/%llu selfmis=%llu conflict=%llu"
       " chk=%llu"
       " aud=%llu/%llu emit=%llu/%llu/%llu lockheavy=%llu unl=%llu"
-      " ftc=%llu ufork=%llu",
+      " ftc=%llu ufork=%llu fgu=%llu",
       KernelPid(), static_cast<long long>((now - g_enabled_ms) / 1000), g_stage,
       disabled ? reason : 0,
       (unsigned long long)Peek(&g_n.set_heavy), (unsigned long long)Peek(&g_n.set_light),
@@ -470,11 +373,12 @@ void LogStats(int64_t now) {
       (unsigned long long)Peek(&g_n.emit_calls), (unsigned long long)Peek(&g_n.emit_mismatch),
       (unsigned long long)Peek(&g_n.emit_table_full), (unsigned long long)Peek(&g_n.lock_heavy),
       (unsigned long long)c.disable_unlinked,
-      (unsigned long long)Peek(&g_n.foreign_tc), (unsigned long long)Peek(&g_n.unknown_fork));
+      (unsigned long long)Peek(&g_n.foreign_tc), (unsigned long long)Peek(&g_n.unknown_fork),
+      (unsigned long long)Peek(&g_n.fork_gave_up));
 }
 
-// Called by a hook that holds nothing. Never from the code-pool hooks: those run
-// under the translator's pool lock.
+// Called only by the publication hook, holding nothing (review-conc C6: not from
+// the invalidation hook, whose callers may hold the translator's mapping lock).
 void Tick() {
   const int64_t now = NowMs();
   int64_t due = __atomic_load_n(&g_next_tick_ms, __ATOMIC_RELAXED);
@@ -490,10 +394,9 @@ void Tick() {
     int reason = PropIsOne("modavd.chain.disable") ? modavd_chain::kDisabledExternal : 0;
     const int pending = __atomic_exchange_n(&g_pending_disable, 0, __ATOMIC_ACQ_REL);
     if (pending != 0) reason = pending;
-    Lock();
+    Held held;
     if (reason != 0 && !g_core.disabled()) g_core.DisableAll(reason);
     if (g_verify != 0) g_core.Audit(4096);
-    Unlock();
   }
   if (g_stats_sec > 0 && now >= __atomic_load_n(&g_next_stats_ms, __ATOMIC_RELAXED)) {
     __atomic_store_n(&g_next_stats_ms, now + static_cast<int64_t>(g_stats_sec) * 1000,
@@ -542,12 +445,15 @@ void WrapSetTranslatedAndUnlock(void* tc, uint64_t pc, void* entry, uint32_t gue
         emitted = __atomic_exchange_n(&cell->count, 0, __ATOMIC_ACQ_REL);
       }
     }
-    Lock();
-    const int pending = __atomic_exchange_n(&g_pending_disable, 0, __ATOMIC_ACQ_REL);
-    if (pending != 0) g_core.DisableAll(pending);
-    const uint32_t accepted = g_core.BeforePublish(pc, slot, host, code.size, heavy);
-    const bool compared = heavy && counting && !g_core.disabled();
-    Unlock();
+    uint32_t accepted = 0;
+    bool compared = false;
+    {
+      Held held;
+      const int pending = __atomic_exchange_n(&g_pending_disable, 0, __ATOMIC_ACQ_REL);
+      if (pending != 0) g_core.DisableAll(pending);
+      accepted = g_core.BeforePublish(pc, slot, host, code.size, heavy);
+      compared = heavy && counting && !g_core.disabled();
+    }
     // Counted, not acted on: a pc below 4 GiB gets a shorter exit the scanner does
     // not accept, so a difference alone is not proof of anything.
     if (compared && emitted != accepted) Bump(&g_n.emit_mismatch);
@@ -556,9 +462,10 @@ void WrapSetTranslatedAndUnlock(void* tc, uint64_t pc, void* entry, uint32_t gue
   original(tc, pc, entry, guest_size, kind, code);
   if (core && heavy) {
     const int saved_errno = errno;
-    Lock();
-    g_core.AfterPublish(pc, slot, host, true);
-    Unlock();
+    {
+      Held held;
+      g_core.AfterPublish(pc, slot, host, true);
+    }
     errno = saved_errno;
   }
   Tick();
@@ -572,19 +479,20 @@ void WrapInvalidateGuestRange(void* tc, uint64_t start, uint64_t end) {
   }
   const int saved_errno = errno;
   const uint64_t* max_guest_size = reinterpret_cast<const uint64_t*>(g_tc + kTcMaxGuestSize);
-  Lock();
-  g_core.BeforeInvalidate(start, end, __atomic_load_n(max_guest_size, __ATOMIC_ACQUIRE));
-  Unlock();
+  {
+    Held held;
+    g_core.BeforeInvalidate(start, end, __atomic_load_n(max_guest_size, __ATOMIC_ACQUIRE));
+  }
   errno = saved_errno;
   original(tc, start, end);
   const int after_errno = errno;
   // Read again: it only grows, and the translator used the value it saw under its
   // own lock, which is no larger than what we see now.
-  Lock();
-  g_core.AfterInvalidate(start, end, __atomic_load_n(max_guest_size, __ATOMIC_ACQUIRE));
-  Unlock();
+  {
+    Held held;
+    g_core.AfterInvalidate(start, end, __atomic_load_n(max_guest_size, __ATOMIC_ACQUIRE));
+  }
   errno = after_errno;
-  Tick();
 }
 
 // Both code-pool hooks run with the translator's pool lock held: no chain lock, no
@@ -649,7 +557,8 @@ void WrapEmitDirectDispatch(void* assembler, uint64_t pc, uint32_t check_signals
 
 // Runs under the translation-cache lock. An entry that already has heavy code must
 // never be locked for translation again (design.md 1.1); if it is, a slot is about
-// to leave the heavy state on a path the hooks do not bracket.
+// to leave the heavy state on a path the hooks do not bracket. (rdi = this, rsi =
+// the entry, kind at +0x10, new entries start at kind 0: review-abi 1.2 / 1.3.)
 void WrapLockForTranslationUnsafe(void* tc, void* entry) {
   if (Active() && g_verify != 0 && entry != nullptr &&
       *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(entry) + kEntryKind) ==
@@ -677,6 +586,11 @@ struct Translator {
   uintptr_t text_begin = 0;
   uintptr_t text_end = 0;
   bool build_id_ok = false;
+  // Readable PT_LOAD ranges, as offsets from base, for the layout probes.
+  struct Seg {
+    uintptr_t begin, end;
+  } segs[8] = {};
+  int n_segs = 0;
 };
 
 int FindTranslator(struct dl_phdr_info* info, size_t, void* opaque) {
@@ -689,6 +603,9 @@ int FindTranslator(struct dl_phdr_info* info, size_t, void* opaque) {
   out->base = base;
   for (int i = 0; i < info->dlpi_phnum; ++i) {
     const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+    if (ph.p_type == PT_LOAD && (ph.p_flags & PF_R) != 0 && out->n_segs < 8) {
+      out->segs[out->n_segs++] = {ph.p_vaddr, ph.p_vaddr + ph.p_filesz};
+    }
     if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X) != 0 && out->text_begin == 0) {
       out->text_begin = base + ph.p_vaddr;
       out->text_end = out->text_begin + ph.p_memsz;
@@ -710,12 +627,17 @@ int FindTranslator(struct dl_phdr_info* info, size_t, void* opaque) {
   return 1;
 }
 
+// The page size from the system, and refuse a slot that straddles two pages (as
+// the companion's PatchOneGotSlot does; review-abi P3-5).
 bool WriteGotSlot(uintptr_t slot, void* value) {
-  const uintptr_t page = slot & ~uintptr_t{0xfff};
-  if (mprotect(reinterpret_cast<void*>(page), 0x1000, PROT_READ | PROT_WRITE) != 0) return false;
+  const long ps = sysconf(_SC_PAGESIZE);
+  const uintptr_t page_size = ps > 0 ? static_cast<uintptr_t>(ps) : 0x1000;
+  const uintptr_t page = slot & ~(page_size - 1);
+  if (((slot + sizeof(void*) - 1) & ~(page_size - 1)) != page) return false;
+  if (mprotect(reinterpret_cast<void*>(page), page_size, PROT_READ | PROT_WRITE) != 0) return false;
   __atomic_store_n(reinterpret_cast<void**>(slot), value, __ATOMIC_RELEASE);
   // The translator is BIND_NOW with RELRO: these pages are read-only once loaded.
-  mprotect(reinterpret_cast<void*>(page), 0x1000, PROT_READ);
+  mprotect(reinterpret_cast<void*>(page), page_size, PROT_READ);
   return true;
 }
 
@@ -730,6 +652,16 @@ bool ReserveWindow(int window_mb, uint64_t stub_bytes) {
     return false;
   }
   return true;
+}
+
+const char* DowngradeText(unsigned bit) {
+  switch (bit) {
+    case modavd_chain::kDownNoWindow: return "the window could not be reserved";
+    case modavd_chain::kDownStubsNotExec: return "the stub area cannot be made executable";
+    case modavd_chain::kDownNoTables: return "table memory unavailable";
+    case modavd_chain::kDownNoForkMark: return "no MADV_WIPEONFORK, fork children cannot be told apart";
+    default: return "?";
+  }
 }
 
 }  // namespace
@@ -750,15 +682,19 @@ extern "C" __attribute__((visibility("hidden"))) int modavd_chain_install(void) 
               "chainer not installed");
     return 0;
   }
-  const unsigned char* probe = reinterpret_cast<const unsigned char*>(tr.base + kIndexProbe);
-  int style = modavd_chain::kIndexUnknown;
-  if (memcmp(probe, kIndexProbeHead, 3) == 0 && memcmp(probe + 4, kIndexProbeTail, 3) == 0) {
-    if (probe[3] == 0xff) style = modavd_chain::kIndexStock;
-    if (probe[3] == 0xfc) style = modavd_chain::kIndexB2;
-  }
-  if (style == modavd_chain::kIndexUnknown) {
-    CHAIN_LOG("install: table index code at +0x%lx is neither the stock nor the B2 form; "
-              "chainer not installed", static_cast<unsigned long>(kIndexProbe));
+  const modavd_chain::ProbeResult probe =
+      modavd_chain::CheckTranslatorLayout([&tr](uint32_t vaddr, uint32_t len) -> const uint8_t* {
+        for (int i = 0; i < tr.n_segs; ++i) {
+          if (vaddr >= tr.segs[i].begin && vaddr + len <= tr.segs[i].end) {
+            return reinterpret_cast<const uint8_t*>(tr.base + vaddr);
+          }
+        }
+        return nullptr;
+      });
+  if (probe.style == modavd_chain::kIndexUnknown) {
+    CHAIN_LOG("install: translator code at +0x%x is not what the wrappers assume (%s); "
+              "chainer not installed", static_cast<unsigned>(probe.failed_vaddr),
+              probe.failed != nullptr ? probe.failed : "?");
     return 0;
   }
   g_verify_hooks = PropIsOne("modavd.chain.verify") ? 1 : 0;
@@ -775,7 +711,7 @@ extern "C" __attribute__((visibility("hidden"))) int modavd_chain_install(void) 
   }
   g_base = tr.base;
   g_tc = tr.base + kTranslationCache;
-  g_index_style = style;
+  g_index_style = probe.style;
   g_scan.text_begin = tr.text_begin;
   g_scan.text_end = tr.text_end;
   g_scan.expected_slot = &ExpectedSlot;
@@ -797,97 +733,140 @@ extern "C" __attribute__((visibility("hidden"))) int modavd_chain_install(void) 
   }
   // Our own fork handlers; the companion's guard, where it is active, takes the
   // chain lock first and these then stand back.
-  pthread_atfork(&AtforkPrepare, &AtforkParent, &AtforkChild);
+  const int atfork_rc = pthread_atfork(&AtforkPrepare, &AtforkParent, &AtforkChild);
   __atomic_store_n(&g_installed, 1, __ATOMIC_RELEASE);
-  CHAIN_LOG("install: ok pid=%d base=%p index=%s hooks=%d (forwarding until a process is enabled)",
+  CHAIN_LOG("install: ok pid=%d base=%p index=%s hooks=%d probes=%d atfork=%d "
+            "(forwarding until a process is enabled)",
             static_cast<int>(getpid()), reinterpret_cast<void*>(tr.base),
-            style == modavd_chain::kIndexB2 ? "b2" : "stock", hooks);
+            probe.style == modavd_chain::kIndexB2 ? "b2" : "stock", hooks,
+            static_cast<int>(sizeof(modavd_chain::kLayoutProbes) / sizeof(modavd_chain::kLayoutProbes[0]) +
+                             sizeof(modavd_chain::kIndexProbes) / sizeof(modavd_chain::kIndexProbes[0])),
+            atfork_rc);
+  if (atfork_rc != 0) {
+    // Not fatal: a child of a host fork() then adopts the state and stays off.
+    CHAIN_LOG("install: pthread_atfork failed (%d); fork children of enabled processes will "
+              "run unchained", atfork_rc);
+  }
   return 1;
 }
 
 extern "C" __attribute__((visibility("default"))) int modavd_chain_on_initialize(
     const char* package) {
-  if (__atomic_load_n(&g_installed, __ATOMIC_ACQUIRE) == 0 || package == nullptr) return 0;
-  if (Active()) return 1;  // inherited: an app-zygote child, or a second initialize()
-  if (!PropIsOne("modavd.chain")) return 0;
-  char targets[PROP_VALUE_MAX] = {};
-  if (__system_property_get("modavd.chain.target", targets) <= 0 || !OnList(targets, package)) {
+  if (package == nullptr) return 0;
+  if (__atomic_load_n(&g_installed, __ATOMIC_ACQUIRE) == 0) {
+    // Say so where someone looking for this package's enable: line will look
+    // (review-abi P3-4); the reason is in zygote's install: line.
+    char targets[PROP_VALUE_MAX];
+    if (PropIsOne("modavd.chain") && PropGet("modavd.chain.target", targets) &&
+        modavd_chain::OnList(targets, package)) {
+      CHAIN_LOG("enable: pkg=%s is a target but the chainer is not installed in this zygote "
+                "(see its install: line, or restart zygote after setting modavd.chain=1); not enabled",
+                package);
+    }
     return 0;
   }
-  int stage = PropInt("modavd.chain.stage", 0, 0, 3);
-  if (stage > kMaxStage) stage = kMaxStage;
+  if (Active()) return 1;  // inherited: an app-zygote child, or a second initialize()
+  if (!PropIsOne("modavd.chain")) return 0;
+  char targets[PROP_VALUE_MAX];
+  if (!PropGet("modavd.chain.target", targets) || !modavd_chain::OnList(targets, package)) {
+    return 0;
+  }
+  if (PropIsOne("modavd.chain.disable")) {
+    // Left set from an earlier test: starting and stopping a second later would only
+    // look like a failure (review-conc C10).
+    CHAIN_LOG("enable: pkg=%s modavd.chain.disable=1; not enabled", package);
+    return 0;
+  }
+  char stage_value[PROP_VALUE_MAX];
+  bool bad_stage = false;
+  const int requested =
+      modavd_chain::StageFromProperty(PropGet("modavd.chain.stage", stage_value) ? stage_value : nullptr,
+                                      &bad_stage);
+  if (bad_stage) {
+    CHAIN_LOG("enable: pkg=%s modavd.chain.stage='%s' is not 0..%d; using stage 0", package,
+              stage_value, modavd_chain::kMaxStage);
+  }
   g_verify = PropIsOne("modavd.chain.verify") ? 1 : 0;
-  g_stats_sec = PropInt("modavd.chain.stats_sec", 0, 0, 3600);
-  g_pid = KernelPid();
-  g_lock = 0;
-  g_fork_holder = 0;
-  g_fork_own = 0;
-  g_fork_mark = nullptr;
-  void* mark = mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (mark != MAP_FAILED) {
-    if (madvise(mark, 0x1000, MADV_WIPEONFORK) == 0) {
-      g_fork_mark = static_cast<int*>(mark);
-      *g_fork_mark = kMarkOwned;
-    } else {
-      munmap(mark, 0x1000);
-    }
-  }
+  g_stats_sec = PropInt("modavd.chain.stats_sec", 0, 0, modavd_chain::kMaxStatsSec);
+  const int pid = KernelPid();
 
-  uint64_t stub_bytes = 0;
-  if (stage >= 2) stub_bytes = static_cast<uint64_t>(kMaxTargets) * modavd_chain::kStubLen;
-  const int window_mb = PropInt("modavd.chain.window_mb", kDefaultWindowMb, kMinWindowMb,
-                                kMaxWindowMb);
-  if (stage >= 1) {
-    if (ReserveWindow(window_mb, stub_bytes)) {
-      __atomic_store_n(&g_window_on, 1, __ATOMIC_RELEASE);
+  // The fork mark first: without it nothing that needs the lock is set up.
+  int* mark = nullptr;
+  void* mark_page = mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (mark_page != MAP_FAILED) {
+    if (madvise(mark_page, 0x1000, MADV_WIPEONFORK) == 0) {
+      mark = static_cast<int*>(mark_page);
     } else {
-      CHAIN_LOG("enable: could not reserve a %d MiB window (errno=%d); falling back to stage 0",
-                window_mb, errno);
-      stage = 0;
+      munmap(mark_page, 0x1000);
     }
   }
-  if (stage >= 2 &&
-      mprotect(reinterpret_cast<void*>(g_window.code_end), stub_bytes,
-               PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-    CHAIN_LOG("enable: stub area cannot be made executable (errno=%d); falling back to stage 1",
-              errno);
-    stage = 1;
+  g_cl.Reset(mark);
+
+  modavd_chain::StageInputs in;
+  in.requested = requested;
+  in.fork_mark = mark != nullptr;
+  uint64_t stub_bytes = 0;
+  if (requested >= 2) stub_bytes = static_cast<uint64_t>(kMaxTargets) * modavd_chain::kStubLen;
+  const int window_mb = PropInt("modavd.chain.window_mb", modavd_chain::kDefaultWindowMb,
+                                modavd_chain::kMinWindowMb, modavd_chain::kMaxWindowMb);
+  int window_errno = 0;
+  if (requested >= 1) {
+    in.window = ReserveWindow(window_mb, stub_bytes);
+    if (!in.window) window_errno = errno;
+  }
+  if (requested >= 2 && in.window) {
+    in.stubs = mprotect(reinterpret_cast<void*>(g_window.code_end), stub_bytes,
+                        PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
   }
 
   // The tables: address space now, pages as they are used.
   const size_t arena_bytes = Chainer::ArenaBytes(kMaxTargets, kMaxSites);
-  void* arena = mmap(nullptr, arena_bytes, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  modavd_chain::CoreConfig cfg;
-  cfg.mode = stage >= 3 ? modavd_chain::kModeLink
-                        : stage == 2 ? modavd_chain::kModeRewrite : modavd_chain::kModeObserve;
-  cfg.stubs = stage >= 2 ? reinterpret_cast<uint8_t*>(g_window.code_end) : nullptr;
-  cfg.self_check = g_verify != 0;
-  cfg.arena = static_cast<uint8_t*>(arena);
-  cfg.arena_size = arena_bytes;
-  cfg.max_targets = kMaxTargets;
-  cfg.max_sites = kMaxSites;
-  if (stage >= 1) {
-    cfg.window_begin = g_window.begin;
-    cfg.window_end = g_window.code_end;
+  void* arena = MAP_FAILED;
+  if (in.fork_mark) {
+    arena = mmap(nullptr, arena_bytes, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   }
-  cfg.scan = g_scan;
-  const bool core = arena != MAP_FAILED && g_core.Init(cfg);
-  if (!core) {
-    // Without tables there is nothing to rewrite with; the window may stay.
-    if (arena != MAP_FAILED) munmap(arena, arena_bytes);
-    CHAIN_LOG("enable: tables unavailable; counting only");
-    if (stage > 1) stage = 1;
+  in.tables = arena != MAP_FAILED;
+  modavd_chain::StageDecision d = modavd_chain::DecideStage(in);
+  bool core = false;
+  if (d.tables) {
+    modavd_chain::CoreConfig cfg;
+    cfg.mode = d.stage >= 3 ? modavd_chain::kModeLink
+                            : d.stage == 2 ? modavd_chain::kModeRewrite : modavd_chain::kModeObserve;
+    cfg.stubs = d.stage >= 2 ? reinterpret_cast<uint8_t*>(g_window.code_end) : nullptr;
+    cfg.self_check = g_verify != 0;
+    cfg.arena = static_cast<uint8_t*>(arena);
+    cfg.arena_size = arena_bytes;
+    cfg.max_targets = kMaxTargets;
+    cfg.max_sites = kMaxSites;
+    if (in.window) {
+      cfg.window_begin = g_window.begin;
+      cfg.window_end = g_window.code_end;
+    }
+    cfg.scan = g_scan;
+    core = g_core.Init(cfg);
+    if (!core) {
+      in.tables = false;
+      d = modavd_chain::DecideStage(in);
+    }
   }
-  g_stage = stage;
+  if (!core && arena != MAP_FAILED) munmap(arena, arena_bytes);
+  for (unsigned bit = 1; bit != 0 && bit <= d.downgrades; bit <<= 1) {
+    if ((d.downgrades & bit) == 0) continue;
+    CHAIN_LOG("enable: pkg=%s %s (errno=%d); asked for stage %d, running at stage %d%s", package,
+              DowngradeText(bit), bit == modavd_chain::kDownNoWindow ? window_errno : 0, requested,
+              d.stage, core ? "" : ", counting only");
+  }
+  g_stage = d.stage;
   g_enabled_ms = NowMs();
   g_next_tick_ms = g_enabled_ms + 1000;
   g_next_stats_ms = g_enabled_ms + static_cast<int64_t>(g_stats_sec) * 1000;
+  __atomic_store_n(&g_window_on, in.window && d.stage >= 1 ? 1 : 0, __ATOMIC_RELEASE);
   __atomic_store_n(&g_core_on, core ? 1 : 0, __ATOMIC_RELEASE);
   __atomic_store_n(&g_active, 1, __ATOMIC_RELEASE);
-  CHAIN_LOG("enable: pid=%d pkg=%s stage=%d verify=%d stats_sec=%d tables=%d window=%p+%lluM "
-            "code_end=%p",
-            g_pid, package, stage, g_verify, g_stats_sec, core ? 1 : 0,
+  CHAIN_LOG("enable: pid=%d pkg=%s stage=%d verify=%d stats_sec=%d tables=%d mark=%d "
+            "window=%p+%lluM code_end=%p",
+            pid, package, d.stage, g_verify, g_stats_sec, core ? 1 : 0, mark != nullptr ? 1 : 0,
             reinterpret_cast<void*>(g_window.begin),
             static_cast<unsigned long long>((g_window.end - g_window.begin) >> 20),
             reinterpret_cast<void*>(g_window.code_end));
@@ -898,28 +877,16 @@ extern "C" __attribute__((visibility("default"))) void modavd_chain_pre_zygote_f
   if (!Active() || !CoreOn()) return;
   // Conservative (design.md 8.3 point 6, kept after verify.md corrected its
   // reason): children of an app-zygote run without chaining.
-  Lock();
+  Held held;
   g_core.DisableAll(modavd_chain::kDisabledPreZygoteFork);
-  Unlock();
 }
 
 extern "C" __attribute__((visibility("hidden"))) int modavd_chain_fork_trylock(void) {
-  if (!Active()) return 1;
-  if (!OwnProcess()) AdoptUnknownFork();
-  if (!RawTryLock()) return 0;
-  g_fork_own = 0;
-  __atomic_store_n(&g_fork_holder, KernelTid(), __ATOMIC_RELEASE);
-  return 1;
+  if (!Active() || !CoreOn()) return 1;  // nothing to hold
+  return g_cl.GuardTryLock(&OnAdopt) ? 1 : 0;
 }
 
 extern "C" __attribute__((visibility("hidden"))) void modavd_chain_fork_unlock(void) {
-  // Parent: only the thread that took it. Child: whoever is left is that thread.
-  if (!Active() || g_fork_own != 0 || __atomic_load_n(&g_fork_holder, __ATOMIC_ACQUIRE) == 0) {
-    return;
-  }
-  const bool child = !OwnProcess();
-  if (!child && __atomic_load_n(&g_fork_holder, __ATOMIC_ACQUIRE) != KernelTid()) return;
-  if (child) SettleAfterGuardedFork();
-  __atomic_store_n(&g_fork_holder, 0, __ATOMIC_RELEASE);
-  Unlock();
+  if (!Active() || !CoreOn()) return;
+  g_cl.GuardUnlock(&OnSettle);
 }
