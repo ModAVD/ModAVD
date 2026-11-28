@@ -54,7 +54,11 @@ struct CountingEnv {
   bool own = true;
   int locked = 0;
   int original = 0;
+  // Invalidations in flight as the last Locked() began and as it ended: a second
+  // half that runs inside the lock releases its ticket there.
+  unsigned in_flight_entering_lock = ~0u, in_flight_leaving_lock = ~0u;
   std::function<void()> while_translator_runs;  // "another thread", after the translator's half
+  std::function<void()> holds_the_lock_first;   // "another thread", got the lock just before us
   bool OwnProcess() { return own; }
   uint64_t MaxGuestSize() { return w->max_guest_size(); }
   void Original() {
@@ -64,19 +68,24 @@ struct CountingEnv {
   }
   template <class F>
   void Locked(F f) {
+    if (holds_the_lock_first) holds_the_lock_first();
     ++locked;
+    in_flight_entering_lock = w->core.invalidations_in_flight();
     f();
+    in_flight_leaving_lock = w->core.invalidations_in_flight();
   }
 };
 
 CountingEnv Around(World* w, uint64_t start, uint64_t end, bool own = true,
-                   std::function<void()> meanwhile = nullptr) {
+                   std::function<void()> meanwhile = nullptr,
+                   std::function<void()> lock_holder = nullptr) {
   CountingEnv env;
   env.w = w;
   env.start = start;
   env.end = end;
   env.own = own;
   env.while_translator_runs = std::move(meanwhile);
+  env.holds_the_lock_first = std::move(lock_holder);
   modavd_chain::InvalidateAround(&w->core, &env, start, end);
   return env;
 }
@@ -172,6 +181,10 @@ CHAIN_TEST(a_target_recorded_and_linked_while_the_translator_runs_is_settled_bef
     a2 = &w2->Publish(A, {{B, false}});
   });
   CHECK_EQ(env.locked, 1);
+  // ... and that one lock is where the second half runs: the ticket is still out
+  // when it is taken and released inside it.
+  CHECK_EQ(env.in_flight_entering_lock, 1u);
+  CHECK_EQ(env.in_flight_leaving_lock, 0u);
   CHECK_EQ(w2->core.Snapshot().inv_fast_escalated, 1);
   CHECK(a2 != nullptr && w2->Follow(a2->sites[0]).via == Via::kStub);
   CHECK_EQ(w2->core.invalidations_in_flight(), 0);
@@ -194,6 +207,88 @@ CHAIN_TEST(retranslation_while_a_ticket_is_out_is_not_a_tripwire) {
   CHECK_EQ(w->core.Lookup(B).state, 1);
   CHECK_EQ(w->core.invalidations_in_flight(), 0);
   CHECK(!w->core.disabled());
+  w->CheckExitsAgreeWithSlots();
+}
+
+CHAIN_TEST(a_lock_holder_between_end_and_finish_still_sees_the_ticket) {
+  // FastInvalidateEnd() has answered false (a target was recorded on the range's
+  // pages while the translator ran) and T1 waits for the lock; T3 gets it first and
+  // translates B anew. The ticket must still be out then, or T3 takes the slot
+  // change for one behind our back (Q1: stage 3 would turn chaining off, stages
+  // 0-2 would count it as trip=1/0). review-fastpath P2-1.
+  auto w = FastWorld();
+  const uint64_t A = At(5, 10), B = At(2, 100);
+  const int ticket = w->core.FastInvalidateBegin(B, B + 4, w->max_guest_size());  // T1
+  CHECK(ticket >= 0);
+  Region& a = w->Publish(A, {{B, false}});   // T2: records B
+  w->Publish(B, {});                          // T2: B published and linked in the gap
+  w->OrigInvalidate(B, B + 4);                // T1: slot taken
+  CHECK(!w->core.FastInvalidateEnd(ticket, B, B + 4, w->max_guest_size()));
+  CHECK_EQ(w->core.invalidations_in_flight(), 1);
+  Region& b2 = w->Publish(B, {});             // T3, holding the lock before T1 gets it
+  CHECK(!w->core.disabled());
+  CHECK_EQ(w->core.counters().tripwire, 0);
+  CHECK_EQ(w->core.counters().tripwire_benign, 1);
+  w->core.FastInvalidateFinish(ticket, B, B + 4, w->max_guest_size());  // T1
+  CHECK(!w->core.disabled());
+  CHECK_EQ(w->core.invalidations_in_flight(), 0);
+  CHECK(w->Follow(a.sites[0]).via == Via::kDirect);
+  CHECK_EQ(w->Follow(a.sites[0]).host, b2.code);
+  w->CheckExitsAgreeWithSlots();
+  // The same through the hook's own control flow, in the counting mode as well
+  // (there the tripwire only counts, so only the class it lands in tells).
+  for (int mode : {modavd_chain::kModeLink, modavd_chain::kModeObserve}) {
+    auto w2 = FastWorld(mode);
+    Region* a2 = nullptr;
+    bool retranslated = false;
+    CountingEnv env = Around(
+        w2.get(), B, B + 4, true,
+        [&] {
+          a2 = &w2->Publish(A, {{B, false}});
+          w2->Publish(B, {});
+          // The translator's half again (it ran before the publication here): the
+          // slot B was just given is taken.
+          w2->OrigInvalidate(B, B + 4);
+        },
+        [&] {
+          if (retranslated) return;
+          retranslated = true;
+          w2->Publish(B, {});
+        });
+    CHECK(retranslated);
+    CHECK_EQ(env.locked, 1);
+    CHECK(!w2->core.disabled());
+    CHECK_EQ(w2->core.counters().tripwire, 0);
+    CHECK_EQ(w2->core.counters().tripwire_benign, 1);
+    CHECK_EQ(w2->core.Snapshot().inv_fast_escalated, 1);
+    CHECK_EQ(w2->core.invalidations_in_flight(), 0);
+    CHECK(a2 != nullptr);
+    if (mode == modavd_chain::kModeLink) CHECK(w2->Follow(a2->sites[0]).via == Via::kDirect);
+    w2->CheckExitsAgreeWithSlots();
+  }
+}
+
+CHAIN_TEST(a_second_half_after_chaining_went_off_counts_nothing) {
+  // Chaining turned off between FastInvalidateEnd() and FastInvalidateFinish():
+  // the ticket is released, nothing is counted (like the locked halves, which
+  // return at once). review-fastpath P3-5.
+  auto w = FastWorld();
+  const uint64_t A = At(5, 10), B = At(2, 100);
+  const int ticket = w->core.FastInvalidateBegin(B, B + 4, w->max_guest_size());
+  CHECK(ticket >= 0);
+  w->Publish(A, {{B, false}});
+  w->Publish(B, {});
+  w->OrigInvalidate(B, B + 4);
+  CHECK(!w->core.FastInvalidateEnd(ticket, B, B + 4, w->max_guest_size()));
+  w->core.DisableAll(modavd_chain::kDisabledExternal);
+  const Counters before = w->core.Snapshot();
+  w->core.FastInvalidateFinish(ticket, B, B + 4, w->max_guest_size());
+  const Counters after = w->core.Snapshot();
+  CHECK_EQ(after.inv_fast_escalated, 0);
+  CHECK_EQ(after.inv_heavy_hit, before.inv_heavy_hit);
+  CHECK_EQ(after.inv_late, before.inv_late);
+  CHECK_EQ(after.inv_calls, 1);  // counted when the ticket was taken, before the switch-off
+  CHECK_EQ(w->core.invalidations_in_flight(), 0);
   w->CheckExitsAgreeWithSlots();
 }
 

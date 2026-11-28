@@ -3,6 +3,16 @@
 
 #include <string.h>
 
+// The lock-free front of the invalidation hooks (FastInvalidateBegin / End) is
+// argued for under the x86-64 memory model (NOTES.md 7.1, F6): the translator's
+// slot stores are its own locked instructions, not atomics of ours. On a weaker
+// model the argument needs at least a full fence before FastInvalidateEnd() reads
+// the filter again and a check that InvalidateGuestRange and SetTranslatedAndUnlock
+// serialise on the same translator lock; until somebody has done both, do not build.
+#if !defined(__x86_64__)
+#error "chain_table.cc: the lock-free invalidation front is only argued for x86-64"
+#endif
+
 namespace modavd_chain {
 
 // One record per guest pc that either has heavy code or is the target of a
@@ -656,6 +666,11 @@ bool Chainer::FastInvalidateEnd(int ticket, uint64_t start, uint64_t end, uint64
   const uint64_t widening = __atomic_load_n(&max_guest_seen_, __ATOMIC_SEQ_CST);
   const uint64_t first = Widen(start, widening) >> kPageShift;
   const uint64_t last = (end - 1) >> kPageShift;
+  // The ticket must still be out when this answers false: until the caller's
+  // FastInvalidateFinish() has settled the range under the lock, a lock holder that
+  // finds a target of this range with its slot taken tells the tripwire apart from
+  // this invalidation only by the ticket (Q1; invalidate_test
+  // a_lock_holder_between_end_and_finish_still_sees_the_ticket).
   if (last - first >= kFastMaxPages || AnyTargetPage(first, last)) return false;
   // A plain store: a reader that still sees the ticket for a moment only treats
   // this range as in flight a moment longer.
@@ -665,8 +680,9 @@ bool Chainer::FastInvalidateEnd(int ticket, uint64_t start, uint64_t end, uint64
 
 void Chainer::FastInvalidateFinish(int ticket, uint64_t start, uint64_t end,
                                    uint64_t max_guest_size) {
-  ++c_.inv_fast_escalated;
+  // Like the locked halves: once chaining is off nothing is counted.
   if (ready_ && !disabled()) {
+    ++c_.inv_fast_escalated;
     NoteMaxGuestSize(max_guest_size);
     SettleRange(start, end, max_guest_size);
   }
