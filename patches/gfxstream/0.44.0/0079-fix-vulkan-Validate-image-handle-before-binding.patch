@@ -1,0 +1,52 @@
+From 7fe797f130265d2530a264cbcac1bfa878900ef7 Mon Sep 17 00:00:00 2001
+From: Serdar Kocdemir <kocdemir@google.com>
+Date: Wed, 21 Oct 2026 16:15:27 +0100
+Subject: [PATCH 079/104] fix(vulkan): Validate image handle before binding
+
+Also fix the missing return value bug on validation checks.
+
+Bug: 575017323
+Test: CI
+Change-Id: Iadba6366637b5df35a4bdba7b124833bdf1a3a93
+(cherry picked from commit f9137083caa55f7bdec1620d4e63bf3fcc4813d0)
+---
+ host/vulkan/vk_decoder_global_state.cpp | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index c74ed9d2..c52ccb40 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -108,14 +108,21 @@ using gfxstream::host::GfxApiLogger;
+ #define STREAM_BLOB_FLAG_USE_CROSS_DEVICE 4
+ #define STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE 8
+ 
+-#define VALIDATE_REQUIRED_HANDLE(parameter) \
+-    validateRequiredHandle(__FUNCTION__, #parameter, parameter)
++#define VALIDATE_REQUIRED_HANDLE(parameter)                                                    \
++    do {                                                                                       \
++        VkResult validateResult = validateRequiredHandle(__FUNCTION__, #parameter, parameter); \
++        if (validateResult != VK_SUCCESS) {                                                    \
++            return validateResult;                                                             \
++        }                                                                                      \
++    } while (0)
+ 
+ template <typename T>
+-void validateRequiredHandle(const char* api_name, const char* parameter_name, T value) {
++VkResult validateRequiredHandle(const char* api_name, const char* parameter_name, T value) {
+     if (value == VK_NULL_HANDLE) {
+         GFXSTREAM_FATAL("Invalid required handle for %s param %s", api_name, parameter_name);
++        return VK_ERROR_VALIDATION_FAILED;
+     }
++    return VK_SUCCESS;
+ }
+ 
+ #define VALIDATE_NEW_HANDLE_INFO_ENTRY(objectMap, newEntry) \
+@@ -3509,6 +3516,7 @@ class VkDecoderGlobalState::Impl {
+         auto device = unbox_VkDevice(boxed_device);
+         auto vk = dispatch_VkDevice(boxed_device);
+ 
++        VALIDATE_REQUIRED_HANDLE(image);
+         VALIDATE_REQUIRED_HANDLE(memory);
+         VkResult result = vk->vkBindImageMemory(device, image, memory, memoryOffset);
+         if (result != VK_SUCCESS) {

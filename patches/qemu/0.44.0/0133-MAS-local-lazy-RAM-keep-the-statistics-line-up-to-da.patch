@@ -1,0 +1,335 @@
+From 9ad0e6fdbb1ea49d85be7e50879d6f61de32d77a Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 29 Nov 2026 02:29:46 +0100
+Subject: [PATCH 133/137] MAS local: lazy RAM: keep the statistics line up to
+ date
+
+On the first device run (ModAVD/ModAVD#254, 2026-11-29) the line
+"N of M MiB committed (...)" lagged far behind what was committed:
+
+- mode 1 logged 3616 MiB for minutes while 4094 MiB were committed. The
+  line came at every 512 MiB of growth, or at a commit a minute after
+  the last line; the growth after the 3616 step came within that minute
+  and then nothing was committed any more, so nothing was logged.
+- mode 2 logged 4070 MiB while 2980 were committed. Decommits never
+  wrote the line at all, so "once a minute while something happens"
+  (as the hardening notes said) only ever applied to commits.
+- right after a rehearsed wait was released the line said "waits 1,
+  0 ms": the wait's time is only added when it ends, a second later.
+
+Now:
+
+- The line is written whenever something changed (commit, decommit,
+  refusal, end of a wait) and the total moved by 512 MiB either way, or
+  the last line is a minute old.
+- A thread pool timer looks every 10 s, so the last change shows within
+  70 s even when nothing happens after it; it also ends a wait that is
+  over. Only created when lazy RAM is on.
+- The end of a wait ("host memory is back") is followed at once by the
+  line, with that wait counted in. A line written while a wait is going
+  on counts what it has waited so far and ends in "; waiting now".
+- At exit a last line "at exit: N of M MiB committed (...)"; it never
+  blocks on the lock (TryEnterCriticalSection).
+- The decisions read the clock through LAZY_RAM_NOW() (GetTickCount64),
+  so the harness can move time forward.
+
+Test: harness --stats (new): mode 1 growth after the last step is
+logged a minute later with what VirtualQuery counts, and not again
+without a change; mode 2 512 MiB given back are logged at once, the
+rest a minute later, with the total given back; the line at the first
+commit after a release carries the running wait; the line after "is
+back" has the final counts; the exit line does not wait for a held
+lock. The earlier modes pass unchanged. The emulator has not been
+rebuilt or run with this change.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Ic3d86b4ba01c7b02dfd9b3edad4e0112fa474b23
+---
+ util/lazy-ram-win32.inc.c | 150 +++++++++++++++++++++++++++++---------
+ 1 file changed, 114 insertions(+), 36 deletions(-)
+
+diff --git a/util/lazy-ram-win32.inc.c b/util/lazy-ram-win32.inc.c
+index f2b4b0eda..e54d8cd9f 100644
+--- a/util/lazy-ram-win32.inc.c
++++ b/util/lazy-ram-win32.inc.c
+@@ -31,7 +31,11 @@
+  * Every wait leaves "MAS: lazy RAM: waiting for host memory" in the log, a
+  * "still waiting" line every 5 s, and "host memory is back" at the end: once
+  * nothing has been refused for LAZY_RAM_QUIET_MS, at the next commit, host
+- * access to lazy RAM, decommit or refusal, whichever comes first.
++ * access to lazy RAM, decommit, refusal or statistics poll, whichever comes
++ * first. The statistics line ("N of M MiB committed") follows every change of
++ * LAZY_RAM_LOG_STEP either way at once, the end of every wait, and any other
++ * change within LAZY_RAM_STATS_MS plus one poll (a timer, so that the last
++ * change shows even when nothing happens after it); and once at exit.
+  */
+ #define LAZY_RAM_PIECE          ((size_t)2 << 20)
+ #define LAZY_RAM_MIN_SIZE       ((size_t)512 << 20)
+@@ -40,6 +44,16 @@
+ #define LAZY_RAM_HOST_RETRY_MS  50
+ #define LAZY_RAM_LOG_EVERY_MS   5000
+ #define LAZY_RAM_QUIET_MS       1000
++#define LAZY_RAM_LOG_STEP       ((uint64_t)512 << 20)
++#define LAZY_RAM_STATS_MS       60000
++
++/* The clock of every decision here; the harness moves it forward. */
++#ifndef LAZY_RAM_NOW
++#define LAZY_RAM_NOW() GetTickCount64()
++#endif
++
++/* How often the statistics timer looks; the harness makes it shorter. */
++static DWORD lazy_ram_poll_ms = 10000;
+ 
+ static struct {
+     int mode;
+@@ -51,6 +65,7 @@ static struct {
+     bool all;                   /* see qemu_win32_lazy_ram_commit_all() */
+     void (*wait_notifier)(int waiting);
+     volatile LONG host_waiters; /* host side threads waiting for memory */
++    HANDLE stats_timer;
+     /* under the lock */
+     void *spare;                /* emergency reserve, committed, never used */
+     uint64_t committed_bytes, logged_bytes, decommitted_bytes;
+@@ -59,6 +74,7 @@ static struct {
+     uint64_t refusals, waits, waited_ms, spare_used;
+     uint64_t wait_start, wait_last_refusal, wait_last_log, wait_refusals;
+     uint64_t stats_tick;
++    bool stats_dirty;           /* something to log since the last line */
+     /* rehearsal of a refused commit, see lazy_ram_test_refuses_locked() */
+     uint64_t test_limit, test_ms, test_since;
+ } lazy_ram;
+@@ -93,6 +109,48 @@ static void lazy_ram_spare_arm_locked(void)
+     }
+ }
+ 
++/*
++ * Lock held. The statistics line, when something changed since the last one
++ * and @force, or the total moved by LAZY_RAM_LOG_STEP either way, or the last
++ * line is LAZY_RAM_STATS_MS old. A wait that is going on is counted in with
++ * what it has waited so far. @prefix: "" or "at exit: ".
++ */
++static void lazy_ram_stats_locked(uint64_t now, bool force, const char *prefix)
++{
++    uint64_t c = lazy_ram.committed_bytes, l = lazy_ram.logged_bytes;
++    uint64_t waited = lazy_ram.waited_ms;
++
++    if (!force && (!lazy_ram.stats_dirty ||
++                   (c < l + LAZY_RAM_LOG_STEP && c + LAZY_RAM_LOG_STEP > l &&
++                    now - lazy_ram.stats_tick < LAZY_RAM_STATS_MS))) {
++        return;
++    }
++    lazy_ram.stats_dirty = false;
++    lazy_ram.stats_tick = now;
++    lazy_ram.logged_bytes = c;
++    if (lazy_ram.wait_start) {
++        waited += lazy_ram.wait_last_refusal - lazy_ram.wait_start;
++    } else if (!force) {
++        /*
++         * Not in the middle of a wait: that would take 32 MiB from it. (At
++         * the end of a wait lazy_ram_wait_over_locked() decides.)
++         */
++        lazy_ram_spare_arm_locked();
++    }
++    info_report("MAS: lazy RAM: %s%" PRIu64 " of %zu MiB committed "
++                "(pieces by guest %" PRIu64 ", host %" PRIu64
++                ", exception %" PRIu64 "; given back %" PRIu64
++                " MiB in total; waits %" PRIu64 ", %" PRIu64
++                " ms, %" PRIu64 " refused attempts, reserve used %"
++                PRIu64 " times%s)", prefix,
++                c >> 20, lazy_ram.size >> 20,
++                lazy_ram.by_guest, lazy_ram.by_host,
++                lazy_ram.by_exception, lazy_ram.decommitted_bytes >> 20,
++                lazy_ram.waits, waited, lazy_ram.refusals,
++                lazy_ram.spare_used,
++                lazy_ram.wait_start ? "; waiting now" : "");
++}
++
+ /*
+  * Lock held. A rehearsal of the refused commit for a device, without starving
+  * the rest of the process the way a real commit limit (a job object) would:
+@@ -108,7 +166,7 @@ static bool lazy_ram_test_refuses_locked(size_t len)
+     if (lazy_ram.committed_bytes + len <= lazy_ram.test_limit) {
+         return false;
+     }
+-    now = GetTickCount64();
++    now = LAZY_RAM_NOW();
+     if (!lazy_ram.test_since) {
+         lazy_ram.test_since = now;
+     }
+@@ -125,9 +183,10 @@ static void lazy_ram_wait_over_locked(uint64_t now, bool arm_spare);
+ /* Lock held. A commit was refused for piece @i. */
+ static void lazy_ram_refused_locked(size_t i, DWORD err, const char *who)
+ {
+-    uint64_t now = GetTickCount64();
++    uint64_t now = LAZY_RAM_NOW();
+ 
+     lazy_ram.refusals++;
++    lazy_ram.stats_dirty = true;
+     /*
+      * A refusal after LAZY_RAM_QUIET_MS without one is a new shortage: end
+      * the last wait first, so that its numbers stay its own and this one gets
+@@ -161,7 +220,8 @@ static void lazy_ram_refused_locked(size_t i, DWORD err, const char *who)
+  * Lock held. Ends the current wait, if there is one and nothing has been
+  * refused for LAZY_RAM_QUIET_MS as of @now: several vCPUs fail and succeed
+  * in turns while memory trickles in, and that should read as one wait in the
+- * log. @arm_spare: commit the emergency reserve again.
++ * log. The statistics line follows at once, with this wait counted in.
++ * @arm_spare: commit the emergency reserve again.
+  */
+ static void lazy_ram_wait_over_locked(uint64_t now, bool arm_spare)
+ {
+@@ -182,6 +242,8 @@ static void lazy_ram_wait_over_locked(uint64_t now, bool arm_spare)
+                 waited, lazy_ram.wait_refusals,
+                 lazy_ram.committed_bytes >> 20, lazy_ram.size >> 20,
+                 lazy_ram.spare ? "held" : "not available");
++    lazy_ram.stats_dirty = true;
++    lazy_ram_stats_locked(now, true, "");
+ }
+ 
+ /*
+@@ -194,8 +256,6 @@ static bool lazy_ram_try_commit_locked(size_t i, uint64_t *counter,
+     uint8_t *start = lazy_ram.base + i * LAZY_RAM_PIECE;
+     size_t len = lazy_ram_piece_len(i);
+ 
+-    uint64_t now;
+-
+     if (unlikely(lazy_ram.test_limit) && !test_bit(i, lazy_ram.committed) &&
+         lazy_ram_test_refuses_locked(len)) {
+         lazy_ram_refused_locked(i, ERROR_COMMITMENT_LIMIT,
+@@ -211,34 +271,11 @@ static bool lazy_ram_try_commit_locked(size_t i, uint64_t *counter,
+         lazy_ram.committed_bytes += len;
+     }
+     (*counter)++;
++    lazy_ram.stats_dirty = true;
+     if (unlikely(lazy_ram.wait_start)) {
+-        lazy_ram_wait_over_locked(GetTickCount64(), true);
+-    }
+-    /*
+-     * Every 512 MiB of growth, and once a minute while pieces are being
+-     * committed (in mode 2 the total goes down as well).
+-     */
+-    now = GetTickCount64();
+-    if (lazy_ram.committed_bytes >= lazy_ram.logged_bytes + (512u << 20) ||
+-        now - lazy_ram.stats_tick >= 60000) {
+-        lazy_ram.stats_tick = now;
+-        lazy_ram.logged_bytes = lazy_ram.committed_bytes;
+-        if (!lazy_ram.wait_start) {
+-            /* Not in the middle of a wait: that would take 32 MiB from it. */
+-            lazy_ram_spare_arm_locked();
+-        }
+-        info_report("MAS: lazy RAM: %" PRIu64 " of %zu MiB committed "
+-                    "(pieces by guest %" PRIu64 ", host %" PRIu64
+-                    ", exception %" PRIu64 "; given back %" PRIu64
+-                    " MiB in total; waits %" PRIu64 ", %" PRIu64
+-                    " ms, %" PRIu64 " refused attempts, reserve used %"
+-                    PRIu64 " times)",
+-                    lazy_ram.committed_bytes >> 20, lazy_ram.size >> 20,
+-                    lazy_ram.by_guest, lazy_ram.by_host,
+-                    lazy_ram.by_exception, lazy_ram.decommitted_bytes >> 20,
+-                    lazy_ram.waits, lazy_ram.waited_ms, lazy_ram.refusals,
+-                    lazy_ram.spare_used);
++        lazy_ram_wait_over_locked(LAZY_RAM_NOW(), true);
+     }
++    lazy_ram_stats_locked(LAZY_RAM_NOW(), false, "");
+     return true;
+ }
+ 
+@@ -338,11 +375,11 @@ static void lazy_ram_commit_for_host(size_t i, uint64_t *counter,
+ static void lazy_ram_wait_poll(void)
+ {
+     if (likely(!lazy_ram.wait_start) ||
+-        GetTickCount64() - lazy_ram.wait_last_refusal < LAZY_RAM_QUIET_MS) {
++        LAZY_RAM_NOW() - lazy_ram.wait_last_refusal < LAZY_RAM_QUIET_MS) {
+         return;
+     }
+     EnterCriticalSection(&lazy_ram.lock);
+-    lazy_ram_wait_over_locked(GetTickCount64(), true);
++    lazy_ram_wait_over_locked(LAZY_RAM_NOW(), true);
+     LeaveCriticalSection(&lazy_ram.lock);
+ }
+ 
+@@ -399,6 +436,7 @@ void qemu_win32_lazy_ram_ensure_resume(void)
+ int qemu_win32_lazy_ram_discard(void *addr, size_t len)
+ {
+     size_t first, last, i;
++    uint64_t now;
+     int ret = 0;
+ 
+     if (!len || !lazy_ram_has(addr) ||
+@@ -439,6 +477,7 @@ int qemu_win32_lazy_ram_discard(void *addr, size_t len)
+             clear_bit(i, lazy_ram.committed);
+             lazy_ram.committed_bytes -= piece;
+             lazy_ram.decommitted_bytes += piece;
++            lazy_ram.stats_dirty = true;
+         }
+     }
+     /*
+@@ -451,11 +490,42 @@ int qemu_win32_lazy_ram_discard(void *addr, size_t len)
+     if (!VirtualFree(addr, len, MEM_DECOMMIT)) {
+         ret = -EINVAL;
+     }
+-    lazy_ram_wait_over_locked(GetTickCount64(), true);
++    now = LAZY_RAM_NOW();
++    lazy_ram_wait_over_locked(now, true);
++    /* The total goes down here too; the line must follow it. */
++    lazy_ram_stats_locked(now, false, "");
+     LeaveCriticalSection(&lazy_ram.lock);
+     return ret;
+ }
+ 
++/*
++ * Timer (thread pool), every lazy_ram_poll_ms: what changed last shows in
++ * the statistics line, and a wait ends, also when nothing happens after it.
++ */
++static VOID CALLBACK lazy_ram_stats_timer(PVOID arg, BOOLEAN fired)
++{
++    uint64_t now;
++
++    if (!lazy_ram.base || (!lazy_ram.stats_dirty && !lazy_ram.wait_start)) {
++        return;
++    }
++    EnterCriticalSection(&lazy_ram.lock);
++    now = LAZY_RAM_NOW();
++    lazy_ram_wait_over_locked(now, true);
++    lazy_ram_stats_locked(now, false, "");
++    LeaveCriticalSection(&lazy_ram.lock);
++}
++
++/* The last word at exit. Never blocks: whoever holds the lock may be gone. */
++static void lazy_ram_at_exit(void)
++{
++    if (!lazy_ram.base || !TryEnterCriticalSection(&lazy_ram.lock)) {
++        return;
++    }
++    lazy_ram_stats_locked(LAZY_RAM_NOW(), true, "at exit: ");
++    LeaveCriticalSection(&lazy_ram.lock);
++}
++
+ /*
+  * Backstop for host code that reaches guest RAM without going through
+  * qemu_ram_ptr_length() / address_space_map(): the access violation on a
+@@ -508,7 +578,7 @@ static void *lazy_ram_alloc(size_t size)
+     lazy_ram.committed = bitmap_new(DIV_ROUND_UP(size, LAZY_RAM_PIECE));
+     lazy_ram.size = size;
+     lazy_ram.base = ptr;
+-    lazy_ram.stats_tick = GetTickCount64();
++    lazy_ram.stats_tick = LAZY_RAM_NOW();
+     EnterCriticalSection(&lazy_ram.lock);
+     lazy_ram_try_commit_locked(0, &unused, "first piece");
+     lazy_ram_spare_arm_locked();
+@@ -527,6 +597,14 @@ static void *lazy_ram_alloc(size_t size)
+         }
+     }
+     AddVectoredExceptionHandler(1, lazy_ram_exception);
++    if (!CreateTimerQueueTimer(&lazy_ram.stats_timer, NULL,
++                               lazy_ram_stats_timer, NULL, lazy_ram_poll_ms,
++                               lazy_ram_poll_ms, WT_EXECUTEDEFAULT)) {
++        lazy_ram.stats_timer = NULL;
++        warn_report("MAS: lazy RAM: no statistics timer (error %lu): the "
++                    "statistics line may lag", GetLastError());
++    }
++    atexit(lazy_ram_at_exit);
+     info_report("MAS: lazy RAM: reserved %zu MiB at %p, mode %d (commit on "
+                 "first touch%s), emergency reserve %s", size >> 20, ptr,
+                 lazy_ram.mode,

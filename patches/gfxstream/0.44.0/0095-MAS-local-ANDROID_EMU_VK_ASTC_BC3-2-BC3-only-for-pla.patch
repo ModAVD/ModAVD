@@ -1,0 +1,357 @@
+From ea650537c46107c255d0f7665f6d2f47267145ac Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 23:47:28 +0100
+Subject: [PATCH 095/104] MAS local: ANDROID_EMU_VK_ASTC_BC3=2, BC3 only for
+ plain sampled ASTC images
+
+MAS local (ModAVD/ModAVD#254), default off.
+
+=1 is kept as it is (every ASTC image, the 0.43.0 behaviour) so that it
+can still be compared. =2 is the new level: an ASTC image is transcoded to
+BC3 only when it is known to be safe, everything else is decoded to RGBA8
+as with the switch off, which only costs memory. This change adds the
+level and the first conditions; the next changes add the other ones.
+
+Here: a plain sampled texture. No create flags and no
+VkImageFormatListCreateInfo (no views of another format, no cube / array /
+sparse / alias use), VK_IMAGE_TILING_OPTIMAL, one sample, usage only
+SAMPLED / TRANSFER_SRC / TRANSFER_DST. BC3 cannot be an attachment or a
+storage image for the guest, and a MUTABLE_FORMAT image may be read
+through a view of another format, which a BC3 output image would turn into
+a BC3 view.
+
+Format queries and render pass attachments have no image:
+- render pass attachments use RGBA8 with =2 (an attachment image has
+  attachment usage, so it is RGBA8);
+- vkGetPhysicalDeviceFormatProperties(2) for a format whose images may get
+  either reports the features of RGBA8 AND those of BC3
+  (getOtherOutputFormatWithoutImage, intersectFormatProperties), so the
+  guest is not promised a feature that only one of them has. =0 and =1
+  report what they reported before.
+
+Test: astc_bc3_policy_unittest.cpp: "2" parses, a plain texture is
+transcoded, every extra usage (storage, colour / input / depth /
+transient attachment), every create flag tried, a format list, linear
+tiling and 4 samples keep RGBA8 with their reason; ETC2 / EAC are never
+transcoded in any mode. 9/9 pass, built by hand with the release flags;
+the changed sources pass a syntax-only compile. Not run in the emulator.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: I61bc0491dc3193009f5d52d2d281c3f473dc3620
+---
+ .../emulated_textures/astc_bc3_policy.cpp     | 44 ++++++++++++-
+ .../emulated_textures/astc_bc3_policy.h       | 25 +++++++-
+ .../astc_bc3_policy_unittest.cpp              | 61 ++++++++++++++++++-
+ .../compressed_image_info.cpp                 |  9 +++
+ .../emulated_textures/compressed_image_info.h |  6 ++
+ host/vulkan/vk_common_operations.cpp          |  4 +-
+ host/vulkan/vk_decoder_global_state.cpp       | 20 ++++++
+ 7 files changed, 163 insertions(+), 6 deletions(-)
+
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.cpp b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+index 4005e1d6..7cf62910 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+@@ -144,8 +144,32 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image) {
+             return {false, AstcBc3Reason::ModeOff};
+         case AstcBc3Mode::All:
+             return {true, AstcBc3Reason::ModeAll};
++        case AstcBc3Mode::ColorOnly:
++            break;
+     }
+-    return {false, AstcBc3Reason::ModeOff};
++    if (mode != AstcBc3Mode::ColorOnly) return {false, AstcBc3Reason::ModeOff};
++
++    // Each condition is a reason to keep RGBA8; the first one that applies is reported.
++    if (image.flags != 0) return {false, AstcBc3Reason::Flags};
++    if (image.hasFormatList) return {false, AstcBc3Reason::FormatList};
++    constexpr VkImageUsageFlags kPlainUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
++                                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                                              VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    if (image.usage & ~kPlainUsage) return {false, AstcBc3Reason::Usage};
++    if (image.tiling != VK_IMAGE_TILING_OPTIMAL) return {false, AstcBc3Reason::Tiling};
++    if (image.samples != VK_SAMPLE_COUNT_1_BIT) return {false, AstcBc3Reason::Samples};
++    return {true, AstcBc3Reason::Transcoded};
++}
++
++bool astcBc3PossibleForFormat(AstcBc3Mode mode, VkFormat format) {
++    switch (mode) {
++        case AstcBc3Mode::Off:
++            return false;
++        case AstcBc3Mode::All:
++        case AstcBc3Mode::ColorOnly:
++            return isAstcLdr(format);
++    }
++    return false;
+ }
+ 
+ const char* string_AstcBc3Mode(AstcBc3Mode mode) {
+@@ -154,6 +178,8 @@ const char* string_AstcBc3Mode(AstcBc3Mode mode) {
+             return "0 (off)";
+         case AstcBc3Mode::All:
+             return "1 (every ASTC image, 0.43.0 behaviour)";
++        case AstcBc3Mode::ColorOnly:
++            return "2 (only images safe as BC3, the rest RGBA8)";
+     }
+     return "unknown";
+ }
+@@ -166,6 +192,18 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
+             return "ANDROID_EMU_VK_ASTC_BC3 off";
+         case AstcBc3Reason::ModeAll:
+             return "ANDROID_EMU_VK_ASTC_BC3=1 transcodes every ASTC image";
++        case AstcBc3Reason::Transcoded:
++            return "plain sampled texture";
++        case AstcBc3Reason::Flags:
++            return "has create flags";
++        case AstcBc3Reason::FormatList:
++            return "has a view format list";
++        case AstcBc3Reason::Usage:
++            return "usage beyond sampled and transfer";
++        case AstcBc3Reason::Tiling:
++            return "not optimal tiling";
++        case AstcBc3Reason::Samples:
++            return "multisampled";
+     }
+     return "unknown";
+ }
+@@ -179,6 +217,10 @@ bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode) {
+         *mode = AstcBc3Mode::All;
+         return true;
+     }
++    if (value == "2") {
++        *mode = AstcBc3Mode::ColorOnly;
++        return true;
++    }
+     *mode = AstcBc3Mode::Off;
+     return false;
+ }
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.h b/host/vulkan/emulated_textures/astc_bc3_policy.h
+index 40c506df..c8deb94b 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.h
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.h
+@@ -36,6 +36,9 @@ enum class AstcBc3Mode {
+     // count. This is the behaviour of 0.43.0, kept unchanged for comparison; it is known to give
+     // wrong pictures (ModAVD/ModAVD#254).
+     All,
++    // 2: only images that are safe to store as BC3 are transcoded, every other ASTC image is
++    // decoded to RGBA8 as with Off. See decideAstcBc3() for the conditions.
++    ColorOnly,
+ };
+ 
+ // Why an image got the decoder it got. One value per image: the first condition that decided it.
+@@ -43,6 +46,14 @@ enum class AstcBc3Reason {
+     NotAstc,  // ETC2 / EAC (or anything else): their own shaders, never transcoded to BC3
+     ModeOff,  // ANDROID_EMU_VK_ASTC_BC3 unset or 0
+     ModeAll,  // ANDROID_EMU_VK_ASTC_BC3=1: every ASTC image
++    // ANDROID_EMU_VK_ASTC_BC3=2, transcoded: met every condition.
++    Transcoded,
++    // ANDROID_EMU_VK_ASTC_BC3=2, kept RGBA8 because of:
++    Flags,       // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
++    FormatList,  // a VkImageFormatListCreateInfo in pNext
++    Usage,       // usage other than SAMPLED / TRANSFER_SRC / TRANSFER_DST
++    Tiling,      // not VK_IMAGE_TILING_OPTIMAL
++    Samples,     // more than one sample
+ };
+ 
+ // The parts of a VkImageCreateInfo the decision looks at.
+@@ -67,8 +78,18 @@ struct AstcBc3Decision {
+     AstcBc3Reason reason = AstcBc3Reason::NotAstc;
+ };
+ 
++// With ColorOnly an ASTC image is transcoded only if it is a plain sampled texture: no create
++// flags and no format list (so no views of another format, no cube / array / sparse use),
++// VK_IMAGE_TILING_OPTIMAL, one sample, usage only SAMPLED / TRANSFER_SRC / TRANSFER_DST (no
++// attachment or storage use, which BC3 cannot have). Whatever is not known to be safe stays
++// RGBA8, which only costs memory.
+ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image);
+ 
++// Whether some image of `format` can be transcoded to BC3 in `mode`. Format queries have no
++// image; with ColorOnly an image of such a format can get BC3 or RGBA8, so they have to report
++// what both support.
++bool astcBc3PossibleForFormat(AstcBc3Mode mode, VkFormat format);
++
+ // ASTC LDR formats (the ones the emulation handles).
+ bool isAstcLdrSrgb(VkFormat format);
+ bool isAstcLdrUnorm(VkFormat format);
+@@ -85,8 +106,8 @@ VkFormat astcOutputFormat(VkFormat format, bool bc3);
+ const char* string_AstcBc3Mode(AstcBc3Mode mode);
+ const char* string_AstcBc3Reason(AstcBc3Reason reason);
+ 
+-// Parses ANDROID_EMU_VK_ASTC_BC3. Empty and "0" give Off. Returns false (and sets Off) for a
+-// value it does not know.
++// Parses ANDROID_EMU_VK_ASTC_BC3. Empty and "0" give Off, "1" All, "2" ColorOnly. Returns false
++// (and sets Off) for a value it does not know.
+ bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode);
+ 
+ }  // namespace vk
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+index d5b9404d..f42af67c 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -121,7 +121,9 @@ TEST(AstcBc3Policy, ParseMode) {
+     EXPECT_EQ(mode, AstcBc3Mode::Off);
+     EXPECT_TRUE(parseAstcBc3Mode("1", &mode));
+     EXPECT_EQ(mode, AstcBc3Mode::All);
+-    for (const char* bad : {"all", "srgb", "yes", "-1", "1 ", "9"}) {
++    EXPECT_TRUE(parseAstcBc3Mode("2", &mode));
++    EXPECT_EQ(mode, AstcBc3Mode::ColorOnly);
++    for (const char* bad : {"all", "srgb", "yes", "-1", "1 ", "9", "02"}) {
+         mode = AstcBc3Mode::All;
+         EXPECT_FALSE(parseAstcBc3Mode(bad, &mode)) << bad;
+         EXPECT_EQ(mode, AstcBc3Mode::Off) << bad;
+@@ -156,8 +158,63 @@ TEST(AstcBc3Policy, ModeAllIsTheOldBehaviour) {
+     }
+ }
+ 
++AstcBc3Reason colorOnly(const AstcBc3ImageDesc& image) {
++    const auto d = decideAstcBc3(AstcBc3Mode::ColorOnly, image);
++    EXPECT_EQ(d.bc3, d.reason == AstcBc3Reason::Transcoded);
++    return d.reason;
++}
++
++// =2 keeps everything that is not a plain sampled texture in RGBA8.
++TEST(AstcBc3Policy, ColorOnlyNeedsAPlainSampledImage) {
++    const VkFormat f = VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
++    EXPECT_EQ(colorOnly(colourTexture(f)), AstcBc3Reason::Transcoded);
++
++    auto image = colourTexture(f);
++    image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                  VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded);
++    for (VkImageUsageFlags extra :
++         {VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
++          VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
++          VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT}) {
++        image = colourTexture(f);
++        image.usage |= extra;
++        EXPECT_EQ(colorOnly(image), AstcBc3Reason::Usage) << extra;
++    }
++    for (VkImageCreateFlags flag :
++         {VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
++          VK_IMAGE_CREATE_SPARSE_BINDING_BIT, VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT,
++          VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, VK_IMAGE_CREATE_ALIAS_BIT}) {
++        image = colourTexture(f);
++        image.flags = flag;
++        EXPECT_EQ(colorOnly(image), AstcBc3Reason::Flags) << flag;
++    }
++    image = colourTexture(f);
++    image.hasFormatList = true;
++    EXPECT_EQ(colorOnly(image), AstcBc3Reason::FormatList);
++    image = colourTexture(f);
++    image.tiling = VK_IMAGE_TILING_LINEAR;
++    EXPECT_EQ(colorOnly(image), AstcBc3Reason::Tiling);
++    image = colourTexture(f);
++    image.samples = VK_SAMPLE_COUNT_4_BIT;
++    EXPECT_EQ(colorOnly(image), AstcBc3Reason::Samples);
++}
++
++TEST(AstcBc3Policy, PossibleForFormat) {
++    for (const auto& f : allAstcFormats()) {
++        EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::Off, f.srgb));
++        EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::All, f.srgb));
++        EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::All, f.unorm));
++        EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f.srgb));
++    }
++    for (VkFormat f : etc2EacFormats()) {
++        EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::All, f));
++        EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f));
++    }
++}
++
+ TEST(AstcBc3Policy, Etc2AndEacAreNeverTranscoded) {
+-    for (AstcBc3Mode mode : {AstcBc3Mode::Off, AstcBc3Mode::All}) {
++    for (AstcBc3Mode mode : {AstcBc3Mode::Off, AstcBc3Mode::All, AstcBc3Mode::ColorOnly}) {
+         for (VkFormat f : etc2EacFormats()) {
+             const auto d = decideAstcBc3(mode, colourTexture(f));
+             EXPECT_FALSE(d.bc3) << f;
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.cpp b/host/vulkan/emulated_textures/compressed_image_info.cpp
+index 2e10e1a5..64d72571 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.cpp
++++ b/host/vulkan/emulated_textures/compressed_image_info.cpp
+@@ -249,6 +249,15 @@ VkFormat CompressedImageInfo::getOutputFormatWithoutImage(VkFormat compFmt) {
+                            GpuDecompressionPipelineManager::astcBc3Mode() == AstcBc3Mode::All);
+ }
+ 
++// static
++VkFormat CompressedImageInfo::getOtherOutputFormatWithoutImage(VkFormat compFmt) {
++    const AstcBc3Mode mode = GpuDecompressionPipelineManager::astcBc3Mode();
++    if (mode == AstcBc3Mode::ColorOnly && astcBc3PossibleForFormat(mode, compFmt)) {
++        return astcOutputFormat(compFmt, true);
++    }
++    return VK_FORMAT_UNDEFINED;
++}
++
+ // static
+ VkFormat CompressedImageInfo::getOutputFormat(VkFormat compFmt, bool astcBc3) {
+     if (gfxstream::host::vk::isAstcLdr(compFmt)) {
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.h b/host/vulkan/emulated_textures/compressed_image_info.h
+index cd8265b8..57b61e0e 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.h
++++ b/host/vulkan/emulated_textures/compressed_image_info.h
+@@ -43,6 +43,12 @@ class CompressedImageInfo {
+     // ASTC goes to BC3 only when every ASTC image does (ANDROID_EMU_VK_ASTC_BC3=1).
+     static VkFormat getOutputFormatWithoutImage(VkFormat compFmt);
+ 
++    // With ANDROID_EMU_VK_ASTC_BC3=2 an image of an ASTC format is stored as BC3 or as RGBA8
++    // depending on the image, so format queries have to report only what both support. Returns
++    // the other format to intersect with (the BC3 one), or VK_FORMAT_UNDEFINED when
++    // getOutputFormatWithoutImage() is the only possible output format.
++    static VkFormat getOtherOutputFormatWithoutImage(VkFormat compFmt);
++
+     // Returns the image format used to store the compressed data. Each pixel in the compressed
+     // mipmaps will hold an entire compressed block.
+     static VkFormat getCompressedMipmapsFormat(VkFormat compFmt);
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index 889e3e5f..e7cb8b72 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -1757,7 +1757,9 @@ void VkEmulation::initFeatures(Features features) {
+     // MAS (Endfield, 10-16), off by default: ANDROID_EMU_VK_ASTC_BC3=1 makes the GPU ASTC
+     // emulation transcode into BC3 instead of RGBA8, a quarter of the decompressed texture memory
+     // (the emulated image keeps the raw ASTC blocks next to it either way). Which images is
+-    // decided per image (astc_bc3_policy.h, ModAVD/ModAVD#254).
++    // decided per image (astc_bc3_policy.h, ModAVD/ModAVD#254):
++    //   1: every ASTC image, the 0.43.0 behaviour, kept for comparison (wrong pictures).
++    //   2: only the images that are safe to store as BC3 (decideAstcBc3), the rest RGBA8.
+     {
+         const std::string value =
+             gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_BC3");
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 790ad348..1d30e8ad 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -11066,6 +11066,18 @@ class VkDecoderGlobalState::Impl {
+         pFormatProp->formatProperties.bufferFeatures &= kEmulatedTextureBufferFeatureMask;
+     }
+ 
++    // MAS local (ModAVD/ModAVD#254): keeps only the features `other` has as well.
++    static void intersectFormatProperties(VkFormatProperties* pFormatProp,
++                                          const VkFormatProperties& other) {
++        pFormatProp->linearTilingFeatures &= other.linearTilingFeatures;
++        pFormatProp->optimalTilingFeatures &= other.optimalTilingFeatures;
++        pFormatProp->bufferFeatures &= other.bufferFeatures;
++    }
++    static void intersectFormatProperties(VkFormatProperties2* pFormatProp,
++                                          const VkFormatProperties& other) {
++        intersectFormatProperties(&pFormatProp->formatProperties, other);
++    }
++
+     static const VkFormatFeatureFlags kSupportedFormatFeatureFlags =
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+         VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+@@ -11183,6 +11195,14 @@ class VkDecoderGlobalState::Impl {
+             getPhysicalDeviceFormatPropertiesFunc(
+                 physicalDevice, CompressedImageInfo::getOutputFormatWithoutImage(format),
+                 pFormatProperties);
++            // MAS local (ModAVD/ModAVD#254): with ANDROID_EMU_VK_ASTC_BC3=2 an image of this
++            // format can be stored as BC3 or as RGBA8; report only what both support.
++            const VkFormat other = CompressedImageInfo::getOtherOutputFormatWithoutImage(format);
++            if (other != VK_FORMAT_UNDEFINED) {
++                VkFormatProperties otherProps = {};
++                vk->vkGetPhysicalDeviceFormatProperties(physicalDevice, other, &otherProps);
++                intersectFormatProperties(pFormatProperties, otherProps);
++            }
+             maskFormatPropertiesForEmulatedTextures(pFormatProperties);
+             maskFormatPropertiesForUnsupportedExtensions(pFormatProperties);
+             return;

@@ -1,0 +1,562 @@
+From b5d8fd2fb21625e73d3d9258232308cf171243fe Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 23:54:05 +0100
+Subject: [PATCH 100/104] MAS local: log what each emulated texture format
+ gets, and ASTC BC3 / RGBA8 bytes once a minute
+
+MAS local (ModAVD/ModAVD#254).
+
+With =2 only part of the ASTC images go to BC3, so the saving has to be
+measured: =1 saved 2359 -> 1498 MB of write-combined commit in Arknights:
+Endfield and 1310 -> 745 MB in Honkai: Star Rail, but most of that may
+have been the UNORM / 3D / array images =2 now keeps in RGBA8. One run
+with these lines tells.
+
+- The first image of each (format, image type, reason) gets a line:
+    MAS: emulated texture <format> <type> -> <output format> (<reason>;
+    ANDROID_EMU_VK_ASTC_BC3=<mode>) first image WxHxD mips= layers=
+    usage= flags=
+  for ETC2 / EAC too ("not ASTC, own decoder"). The pipeline line only
+  names the first format of each shader, so the logs so far could not say
+  which formats a game uses or what each got.
+- At most once a minute, and only after something changed, from
+  vkQueueSubmit (one relaxed atomic load when nothing changed):
+    MAS: astc-bc3 mode= bc3Srgb=<n>/<bytes> bc3Unorm= rgba8Srgb=
+    rgba8Unorm= rgba8Why=<reason>:<n>/<bytes>,... wall=
+  live emulated ASTC images and their output images' bytes (memory
+  requirements; the original ASTC blocks kept next to them are not in
+  it), by BC3 / RGBA8 and SRGB / UNORM, and the RGBA8 ones by the reason
+  they were not transcoded (unorm, not2d, layers, flags, formatList,
+  usage, tiling, samples, edge; off in mode 0). Written in every mode, so
+  a run with the switch off shows how much =2 could save (an RGBA8 image
+  is 4 bytes a pixel, BC3 1).
+
+The counters live in a new header-only AstcBc3Stats
+(emulated_textures/astc_bc3_stats.h). CompressedImageInfo holds an
+AstcBc3StatsEntry (move-only) that takes the image out again in destroy()
+or its destructor; it is created by countInAstcBc3Stats(), which
+vkCreateImage calls after createCompressedMipmapImages(), so the temporary
+CompressedImageInfo of vkGetDeviceImageMemoryRequirements is not counted.
+This is a line of its own and not part of the "MAS: memory" line of
+mas/mem-shrink-254, which this branch is not based on; the code touches
+other lines than that branch does.
+
+Test: the line for a set of entries (paths, sRGB-ness, reasons), moving
+and releasing an entry counts it once, no line before a change, the
+first change at once, then at most one a minute and only after a change
+(fake clock); first-seen once per (format, type, reason); every reason and
+mode has a name. 19/19 pass, built by hand with the release flags; the
+changed sources pass a syntax-only compile. Not run in the emulator.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Ia30611e2de746252d938be82684aea7adf03fcba
+---
+ host/vulkan/emulated_textures/BUILD.bazel     |   1 +
+ .../astc_bc3_policy_unittest.cpp              |  89 ++++++
+ .../vulkan/emulated_textures/astc_bc3_stats.h | 265 ++++++++++++++++++
+ .../compressed_image_info.cpp                 |  23 ++
+ .../emulated_textures/compressed_image_info.h |  11 +
+ host/vulkan/vk_decoder_global_state.cpp       |   5 +
+ 6 files changed, 394 insertions(+)
+ create mode 100644 host/vulkan/emulated_textures/astc_bc3_stats.h
+
+diff --git a/host/vulkan/emulated_textures/BUILD.bazel b/host/vulkan/emulated_textures/BUILD.bazel
+index 2ff30d00..59c23981 100644
+--- a/host/vulkan/emulated_textures/BUILD.bazel
++++ b/host/vulkan/emulated_textures/BUILD.bazel
+@@ -17,6 +17,7 @@ cc_library(
+     ],
+     hdrs = [
+         "astc_bc3_policy.h",
++        "astc_bc3_stats.h",
+         "astc_texture.h",
+         "compressed_image_info.h",
+         "gpu_decompression_pipeline.h",
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+index bb753fea..5f946aee 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -19,8 +19,12 @@
+ #include <gtest/gtest.h>
+ 
+ #include <algorithm>
++#include <chrono>
++#include <string>
+ #include <vector>
+ 
++#include "emulated_textures/astc_bc3_stats.h"
++
+ namespace gfxstream {
+ namespace host {
+ namespace vk {
+@@ -363,6 +367,91 @@ TEST(AstcBc3Policy, FormatsSeenInTheGames) {
+     }
+ }
+ 
++AstcBc3Stats::Clock::time_point gFakeNow{};
++AstcBc3Stats::Clock::time_point fakeNow() { return gFakeNow; }
++
++std::string withoutWall(std::string line) { return line.substr(0, line.find(" wall=")); }
++
++TEST(AstcBc3Stats, CountsByPathSrgbAndReason) {
++    AstcBc3Stats stats(fakeNow);
++    EXPECT_EQ(withoutWall(stats.summaryLine(AstcBc3Mode::ColorOnly, "w")),
++              "MAS: astc-bc3 mode=2 bc3Srgb=0/0 bc3Unorm=0/0 rgba8Srgb=0/0 rgba8Unorm=0/0 "
++              "rgba8Why=-");
++    {
++        AstcBc3StatsEntry a(&stats, true, true, AstcBc3Reason::Transcoded, 1000);
++        AstcBc3StatsEntry b(&stats, true, true, AstcBc3Reason::Transcoded, 24);
++        AstcBc3StatsEntry c(&stats, false, false, AstcBc3Reason::UnormFormat, 4000);
++        AstcBc3StatsEntry d(&stats, false, true, AstcBc3Reason::MultiLayer, 600);
++        AstcBc3StatsEntry e(&stats, false, true, AstcBc3Reason::EdgeBlocks, 7);
++        EXPECT_EQ(withoutWall(stats.summaryLine(AstcBc3Mode::ColorOnly, "w")),
++                  "MAS: astc-bc3 mode=2 bc3Srgb=2/1024 bc3Unorm=0/0 rgba8Srgb=2/607 "
++                  "rgba8Unorm=1/4000 rgba8Why=unorm:1/4000,layers:1/600,edge:1/7");
++        // Moving keeps one count; the moved-from entry no longer counts.
++        AstcBc3StatsEntry moved(std::move(c));
++        EXPECT_FALSE(c.counted());
++        EXPECT_TRUE(moved.counted());
++        AstcBc3StatsEntry assigned;
++        assigned = std::move(moved);
++        EXPECT_EQ(withoutWall(stats.summaryLine(AstcBc3Mode::ColorOnly, "w")),
++                  "MAS: astc-bc3 mode=2 bc3Srgb=2/1024 bc3Unorm=0/0 rgba8Srgb=2/607 "
++                  "rgba8Unorm=1/4000 rgba8Why=unorm:1/4000,layers:1/600,edge:1/7");
++        // release() (CompressedImageInfo::destroy) and then the destructor count once.
++        d.release();
++        d.release();
++    }
++    EXPECT_EQ(withoutWall(stats.summaryLine(AstcBc3Mode::All, "w")),
++              "MAS: astc-bc3 mode=1 bc3Srgb=0/0 bc3Unorm=0/0 rgba8Srgb=0/0 rgba8Unorm=0/0 "
++              "rgba8Why=-");
++    AstcBc3StatsEntry off(&stats, false, true, AstcBc3Reason::ModeOff, 5);
++    EXPECT_EQ(withoutWall(stats.summaryLine(AstcBc3Mode::Off, "w")),
++              "MAS: astc-bc3 mode=0 bc3Srgb=0/0 bc3Unorm=0/0 rgba8Srgb=1/5 rgba8Unorm=0/0 "
++              "rgba8Why=off:1/5");
++}
++
++TEST(AstcBc3Stats, AtMostOneLineAMinuteAndOnlyAfterAChange) {
++    gFakeNow = AstcBc3Stats::Clock::time_point{} + std::chrono::hours(1);
++    AstcBc3Stats stats(fakeNow);
++    EXPECT_EQ(stats.takeLine(AstcBc3Mode::ColorOnly), "");  // nothing yet
++    AstcBc3StatsEntry a(&stats, true, true, AstcBc3Reason::Transcoded, 16);
++    EXPECT_NE(stats.takeLine(AstcBc3Mode::ColorOnly), "");  // the first change: at once
++    EXPECT_EQ(stats.takeLine(AstcBc3Mode::ColorOnly), "");  // no change since
++    AstcBc3StatsEntry b(&stats, true, true, AstcBc3Reason::Transcoded, 16);
++    gFakeNow += std::chrono::seconds(59);
++    EXPECT_EQ(stats.takeLine(AstcBc3Mode::ColorOnly), "");  // changed, but not a minute yet
++    gFakeNow += std::chrono::seconds(1);
++    const std::string line = stats.takeLine(AstcBc3Mode::ColorOnly);
++    EXPECT_NE(line.find("bc3Srgb=2/32 "), std::string::npos) << line;
++    EXPECT_NE(line.find(" wall=20"), std::string::npos) << line;
++    gFakeNow += std::chrono::minutes(5);
++    EXPECT_EQ(stats.takeLine(AstcBc3Mode::ColorOnly), "");  // nothing changed for 5 minutes
++    b.release();
++    EXPECT_NE(stats.takeLine(AstcBc3Mode::ColorOnly).find("bc3Srgb=1/16 "), std::string::npos);
++}
++
++TEST(AstcBc3Stats, FirstSeenOncePerFormatTypeAndReason) {
++    AstcBc3Stats stats(fakeNow);
++    const VkFormat f = VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
++    EXPECT_TRUE(stats.firstSeen(f, VK_IMAGE_TYPE_2D, AstcBc3Reason::Transcoded));
++    EXPECT_FALSE(stats.firstSeen(f, VK_IMAGE_TYPE_2D, AstcBc3Reason::Transcoded));
++    EXPECT_TRUE(stats.firstSeen(f, VK_IMAGE_TYPE_2D, AstcBc3Reason::MultiLayer));
++    EXPECT_TRUE(stats.firstSeen(f, VK_IMAGE_TYPE_3D, AstcBc3Reason::NotImage2D));
++    EXPECT_TRUE(stats.firstSeen(VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_IMAGE_TYPE_2D,
++                                AstcBc3Reason::UnormFormat));
++    EXPECT_FALSE(stats.firstSeen(VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_IMAGE_TYPE_2D,
++                                 AstcBc3Reason::UnormFormat));
++}
++
++TEST(AstcBc3Stats, EveryReasonHasNames) {
++    for (int i = 0; i <= static_cast<int>(AstcBc3Reason::EdgeBlocks); ++i) {
++        const auto reason = static_cast<AstcBc3Reason>(i);
++        EXPECT_STRNE(AstcBc3Stats::shortName(reason), "unknown") << i;
++        EXPECT_STRNE(string_AstcBc3Reason(reason), "unknown") << i;
++    }
++    for (AstcBc3Mode mode : {AstcBc3Mode::Off, AstcBc3Mode::All, AstcBc3Mode::ColorOnly}) {
++        EXPECT_STRNE(string_AstcBc3Mode(mode), "unknown");
++    }
++}
++
+ TEST(AstcBc3Policy, PossibleForFormat) {
+     for (const auto& f : allAstcFormats()) {
+         EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::Off, f.srgb));
+diff --git a/host/vulkan/emulated_textures/astc_bc3_stats.h b/host/vulkan/emulated_textures/astc_bc3_stats.h
+new file mode 100644
+index 00000000..d450c714
+--- /dev/null
++++ b/host/vulkan/emulated_textures/astc_bc3_stats.h
+@@ -0,0 +1,265 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++// MAS local (ModAVD/ModAVD#254): what the emulated ASTC images are stored as, so that one run
++// tells how much transcoding only the colour textures to BC3 saves. Header only, one instance per
++// process (the libraries are all linked into the one backend DLL).
++//
++// At most one line a minute, only after something changed, written from vkQueueSubmit:
++//   MAS: astc-bc3 mode=2 bc3Srgb=120/503316480 bc3Unorm=0/0 rgba8Srgb=7/58720256
++//       rgba8Unorm=310/1300234240 rgba8Why=unorm:310/1300234240,layers:7/58720256 wall=...
++// <images>/<bytes> of live emulated ASTC images by what they are stored as (BC3 or RGBA8) and
++// whether their format is SRGB; bytes are the output image's memory requirements (the original
++// ASTC blocks, kept next to it either way, are not in it). rgba8Why: the RGBA8 ones by the
++// reason they were not transcoded (AstcBc3Reason; "-" when there are none).
++//
++// The first image of each (format, image type, reason) also gets a line of its own, written by
++// CompressedImageInfo::countInAstcBc3Stats():
++//   MAS: emulated texture VK_FORMAT_ASTC_6x6_SRGB_BLOCK VK_IMAGE_TYPE_2D -> VK_FORMAT_BC3_SRGB_BLOCK
++//       (SRGB colour texture, ...; ANDROID_EMU_VK_ASTC_BC3=2 ...) first image 1024x1024x1 ...
++
++#include <time.h>
++#include <vulkan/vulkan.h>
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <mutex>
++#include <set>
++#include <string>
++#include <tuple>
++#include <utility>
++
++#include "emulated_textures/astc_bc3_policy.h"
++#include "gfxstream/common/logging.h"
++
++namespace gfxstream {
++namespace host {
++namespace vk {
++
++class AstcBc3Stats {
++   public:
++    using Clock = std::chrono::steady_clock;
++    using Now = Clock::time_point (*)();
++
++    explicit AstcBc3Stats(Now now = Clock::now) : mNow(now) {}
++
++    static AstcBc3Stats& get() {
++        static AstcBc3Stats stats;
++        return stats;
++    }
++
++    void imageCreated(bool bc3, bool srgb, AstcBc3Reason reason, uint64_t bytes) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        auto& c = cell(bc3, srgb);
++        ++c.images;
++        c.bytes += bytes;
++        if (!bc3) {
++            auto& r = mRgba8ByReason[reasonIndex(reason)];
++            ++r.images;
++            r.bytes += bytes;
++        }
++        mDirty.store(true, std::memory_order_relaxed);
++    }
++    void imageDestroyed(bool bc3, bool srgb, AstcBc3Reason reason, uint64_t bytes) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        auto& c = cell(bc3, srgb);
++        --c.images;
++        c.bytes -= bytes;
++        if (!bc3) {
++            auto& r = mRgba8ByReason[reasonIndex(reason)];
++            --r.images;
++            r.bytes -= bytes;
++        }
++        mDirty.store(true, std::memory_order_relaxed);
++    }
++
++    // True the first time a (format, type, reason) is seen: the caller logs it.
++    bool firstSeen(VkFormat format, VkImageType type, AstcBc3Reason reason) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        return mSeen.insert({format, type, reason}).second;
++    }
++
++    // Writes the line if something changed and the last one is a minute old (or there was
++    // none). Cheap when nothing changed: one relaxed load.
++    void maybeLog(AstcBc3Mode mode) {
++        const std::string line = takeLine(mode);
++        if (!line.empty()) GFXSTREAM_INFO("%s", line.c_str());
++    }
++
++    // The line maybeLog() would write now, or an empty string; counts as written.
++    std::string takeLine(AstcBc3Mode mode) {
++        if (!mDirty.load(std::memory_order_relaxed)) return {};
++        std::lock_guard<std::mutex> lock(mMutex);
++        const auto now = mNow();
++        if (mLogged && now - mLastLog < std::chrono::minutes(1)) return {};
++        mLogged = true;
++        mLastLog = now;
++        mDirty.store(false, std::memory_order_relaxed);
++        return summaryLineLocked(mode, wallClock().data());
++    }
++
++    std::string summaryLine(AstcBc3Mode mode, const char* wall) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        return summaryLineLocked(mode, wall);
++    }
++
++    static const char* shortName(AstcBc3Reason reason) {
++        switch (reason) {
++            case AstcBc3Reason::NotAstc:
++                return "notAstc";
++            case AstcBc3Reason::ModeOff:
++                return "off";
++            case AstcBc3Reason::ModeAll:
++                return "all";
++            case AstcBc3Reason::Transcoded:
++                return "bc3";
++            case AstcBc3Reason::UnormFormat:
++                return "unorm";
++            case AstcBc3Reason::NotImage2D:
++                return "not2d";
++            case AstcBc3Reason::MultiLayer:
++                return "layers";
++            case AstcBc3Reason::Flags:
++                return "flags";
++            case AstcBc3Reason::FormatList:
++                return "formatList";
++            case AstcBc3Reason::Usage:
++                return "usage";
++            case AstcBc3Reason::Tiling:
++                return "tiling";
++            case AstcBc3Reason::Samples:
++                return "samples";
++            case AstcBc3Reason::EdgeBlocks:
++                return "edge";
++        }
++        return "unknown";
++    }
++
++    // Local wall clock time, e.g. 2026-11-29T18:09:17.042 (same as the readback lines).
++    static std::array<char, 32> wallClock() {
++        const auto now = std::chrono::system_clock::now();
++        const time_t t = std::chrono::system_clock::to_time_t(now);
++        const int ms = static_cast<int>(
++            std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch())
++                .count() %
++            1000);
++        struct tm tm = {};
++#ifdef _WIN32
++        localtime_s(&tm, &t);
++#else
++        localtime_r(&t, &tm);
++#endif
++        std::array<char, 32> out{};
++        snprintf(out.data(), out.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%03d",
++                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
++                 tm.tm_sec, ms);
++        return out;
++    }
++
++   private:
++    static constexpr size_t kReasons = static_cast<size_t>(AstcBc3Reason::EdgeBlocks) + 1;
++    struct Cell {
++        int64_t images = 0;
++        int64_t bytes = 0;
++    };
++    static size_t reasonIndex(AstcBc3Reason reason) {
++        const size_t i = static_cast<size_t>(reason);
++        return i < kReasons ? i : 0;
++    }
++    Cell& cell(bool bc3, bool srgb) { return mCells[(bc3 ? 2 : 0) + (srgb ? 1 : 0)]; }
++
++    std::string summaryLineLocked(AstcBc3Mode mode, const char* wall) {
++        std::string why;
++        for (size_t i = 0; i < kReasons; ++i) {
++            const Cell& r = mRgba8ByReason[i];
++            if (!r.images && !r.bytes) continue;
++            char item[64];
++            snprintf(item, sizeof(item), "%s%s:%lld/%lld", why.empty() ? "" : ",",
++                     shortName(static_cast<AstcBc3Reason>(i)), static_cast<long long>(r.images),
++                     static_cast<long long>(r.bytes));
++            why += item;
++        }
++        const Cell& bs = cell(true, true);
++        const Cell& bu = cell(true, false);
++        const Cell& rs = cell(false, true);
++        const Cell& ru = cell(false, false);
++        char line[1024];
++        snprintf(line, sizeof(line),
++                 "MAS: astc-bc3 mode=%d bc3Srgb=%lld/%lld bc3Unorm=%lld/%lld "
++                 "rgba8Srgb=%lld/%lld rgba8Unorm=%lld/%lld rgba8Why=%s wall=%s",
++                 static_cast<int>(mode), static_cast<long long>(bs.images),
++                 static_cast<long long>(bs.bytes), static_cast<long long>(bu.images),
++                 static_cast<long long>(bu.bytes), static_cast<long long>(rs.images),
++                 static_cast<long long>(rs.bytes), static_cast<long long>(ru.images),
++                 static_cast<long long>(ru.bytes), why.empty() ? "-" : why.c_str(), wall);
++        return line;
++    }
++
++    Now mNow;
++    std::mutex mMutex;
++    std::atomic<bool> mDirty{false};
++    bool mLogged = false;
++    Clock::time_point mLastLog{};
++    std::array<Cell, 4> mCells{};
++    std::array<Cell, kReasons> mRgba8ByReason{};
++    std::set<std::tuple<VkFormat, VkImageType, AstcBc3Reason>> mSeen;
++};
++
++// What one image added to AstcBc3Stats; takes it out again when destroyed. Move-only.
++class AstcBc3StatsEntry {
++   public:
++    AstcBc3StatsEntry() = default;
++    AstcBc3StatsEntry(AstcBc3Stats* stats, bool bc3, bool srgb, AstcBc3Reason reason,
++                      uint64_t bytes)
++        : mStats(stats), mBc3(bc3), mSrgb(srgb), mReason(reason), mBytes(bytes) {
++        mStats->imageCreated(mBc3, mSrgb, mReason, mBytes);
++    }
++    AstcBc3StatsEntry(const AstcBc3StatsEntry&) = delete;
++    AstcBc3StatsEntry& operator=(const AstcBc3StatsEntry&) = delete;
++    AstcBc3StatsEntry(AstcBc3StatsEntry&& other) noexcept { *this = std::move(other); }
++    AstcBc3StatsEntry& operator=(AstcBc3StatsEntry&& other) noexcept {
++        if (this != &other) {
++            release();
++            mStats = other.mStats;
++            mBc3 = other.mBc3;
++            mSrgb = other.mSrgb;
++            mReason = other.mReason;
++            mBytes = other.mBytes;
++            other.mStats = nullptr;
++        }
++        return *this;
++    }
++    ~AstcBc3StatsEntry() { release(); }
++
++    bool counted() const { return mStats != nullptr; }
++    void release() {
++        if (mStats) mStats->imageDestroyed(mBc3, mSrgb, mReason, mBytes);
++        mStats = nullptr;
++    }
++
++   private:
++    AstcBc3Stats* mStats = nullptr;
++    bool mBc3 = false;
++    bool mSrgb = false;
++    AstcBc3Reason mReason = AstcBc3Reason::NotAstc;
++    uint64_t mBytes = 0;
++};
++
++}  // namespace vk
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.cpp b/host/vulkan/emulated_textures/compressed_image_info.cpp
+index 64d72571..c90d22cc 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.cpp
++++ b/host/vulkan/emulated_textures/compressed_image_info.cpp
+@@ -233,6 +233,8 @@ CompressedImageInfo::CompressedImageInfo(VkDevice device, const VkImageCreateInf
+       mAstcBc3(decideAstcBc3(GpuDecompressionPipelineManager::astcBc3Mode(),
+                              astcBc3ImageDesc(createInfo))),
+       mAstcDecoder(GpuDecompressionPipelineManager::astcDecoderFor(mAstcBc3)),
++      mGuestUsage(createInfo.usage),
++      mGuestFlags(createInfo.flags),
+       mOutputFormat(getOutputFormat(mCompressedFormat, mAstcBc3.bc3)),
+       mCompressedMipmapsFormat(getCompressedMipmapsFormat(mCompressedFormat)),
+       mImageType(createInfo.imageType),
+@@ -440,6 +442,26 @@ void CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
+     MemoryDiagnostics::get().emulatedImageCreated(mStatsDecodedBytes, mStatsCompressedBytes);
+ }
+ 
++void CompressedImageInfo::countInAstcBc3Stats(VulkanDispatch* vk) {
++    const AstcBc3Mode mode = GpuDecompressionPipelineManager::astcBc3Mode();
++    AstcBc3Stats& stats = AstcBc3Stats::get();
++    if (stats.firstSeen(mCompressedFormat, mImageType, mAstcBc3.reason)) {
++        GFXSTREAM_INFO(
++            "MAS: emulated texture %s %s -> %s (%s; ANDROID_EMU_VK_ASTC_BC3=%s) first image "
++            "%ux%ux%u mips=%u layers=%u usage=0x%x flags=0x%x",
++            string_VkFormat(mCompressedFormat), string_VkImageType(mImageType),
++            string_VkFormat(mOutputFormat), string_AstcBc3Reason(mAstcBc3.reason),
++            string_AstcBc3Mode(mode), mExtent.width, mExtent.height, mExtent.depth, mMipLevels,
++            mLayerCount, mGuestUsage, mGuestFlags);
++    }
++    if (!isAstc() || mAstcBc3Stats.counted() || mOutputImage == VK_NULL_HANDLE) return;
++    VkMemoryRequirements outputReqs = {};
++    vk->vkGetImageMemoryRequirements(mDevice, mOutputImage, &outputReqs);
++    mAstcBc3Stats = AstcBc3StatsEntry(&stats, mAstcBc3.bc3, isAstcLdrSrgb(mCompressedFormat),
++                                      mAstcBc3.reason, outputReqs.size);
++    stats.maybeLog(mode);
++}
++
+ void CompressedImageInfo::initAstcCpuDecompression(VulkanDispatch* vk,
+                                                    VkPhysicalDevice physicalDevice) {
+     mAstcTexture = std::make_unique<AstcTexture>(vk, mDevice, physicalDevice, mExtent, mBlock.width,
+@@ -601,6 +623,7 @@ VkImageCopy2 CompressedImageInfo::getCompressedMipmapsImageCopy(const VkImageCop
+ }
+ 
+ void CompressedImageInfo::destroy(VulkanDispatch* vk) {
++    mAstcBc3Stats.release();
+     for (const auto& image : mCompressedMipmaps) {
+         vk->vkDestroyImage(mDevice, image, nullptr);
+     }
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.h b/host/vulkan/emulated_textures/compressed_image_info.h
+index 57b61e0e..d6974ab0 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.h
++++ b/host/vulkan/emulated_textures/compressed_image_info.h
+@@ -21,6 +21,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "emulated_textures/astc_bc3_stats.h"
+ #include "emulated_textures/astc_texture.h"
+ #include "emulated_textures/gpu_decompression_pipeline.h"
+ #include "goldfish_vk_dispatch.h"
+@@ -82,6 +83,12 @@ class CompressedImageInfo {
+     // Creates the compressed mipmap images, that is the VkImages holding the compressed data
+     void createCompressedMipmapImages(VulkanDispatch* vk, const VkImageCreateInfo& createInfo);
+ 
++    // MAS local (ModAVD/ModAVD#254): counts this image in the ASTC / BC3 statistics until it is
++    // destroyed, and logs the first image of each (format, type, reason). Call once, for an image
++    // the guest created (not for the temporary one of a memory requirements query), after
++    // createCompressedMipmapImages().
++    void countInAstcBc3Stats(VulkanDispatch* vk);
++
+     // Initializes the resources needed to perform CPU decompression of ASTC textures
+     void initAstcCpuDecompression(VulkanDispatch* vk, VkPhysicalDevice physicalDevice);
+ 
+@@ -176,6 +183,10 @@ class CompressedImageInfo {
+     // and the dispatch are derived from these, so they are declared before mOutputFormat.
+     AstcBc3Decision mAstcBc3;
+     AstcDecoder mAstcDecoder = AstcDecoder::NewRgb;
++    AstcBc3StatsEntry mAstcBc3Stats;
++    // The guest's usage and flags, for the log line.
++    VkImageUsageFlags mGuestUsage = 0;
++    VkImageCreateFlags mGuestFlags = 0;
+     // The format that we decompressed the image to. E.g.: VK_FORMAT_R8G8B8A8_UINT
+     VkFormat mOutputFormat = VK_FORMAT_UNDEFINED;
+     // The format that we use to store the compressed data, since the original compressed format
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 1d30e8ad..1a7bd538 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -3395,6 +3395,8 @@ class VkDecoderGlobalState::Impl {
+         if (needDecompression) {
+             cmpInfo->setOutputImage(*pImage);
+             cmpInfo->createCompressedMipmapImages(vk, *pCreateInfo);
++            // MAS local (ModAVD/ModAVD#254): BC3 / RGBA8 statistics and the per-format line.
++            cmpInfo->countInAstcBc3Stats(vk);
+ 
+             if (deviceInfo->useAstcCpuDecompression && cmpInfo->isAstc()) {
+                 cmpInfo->initAstcCpuDecompression(m_vk, deviceInfo->physicalDevice);
+@@ -8162,6 +8164,9 @@ class VkDecoderGlobalState::Impl {
+                               const VkSubmitInfoType* pSubmits, VkFence fence) {
+         auto queue = unbox_VkQueue(boxed_queue);
+         auto vk = dispatch_VkQueue(boxed_queue);
++        // MAS local (ModAVD/ModAVD#254): the per-minute ASTC / BC3 line; one relaxed load when
++        // nothing changed.
++        AstcBc3Stats::get().maybeLog(GpuDecompressionPipelineManager::astcBc3Mode());
+ 
+         std::unordered_set<HandleType> acquiredColorBuffers;
+         std::unordered_set<HandleType> releasedColorBuffers;

@@ -1,0 +1,221 @@
+From 28c3f159d4922cd17aa4d2af4af51eaefd89a0d6 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 23:49:54 +0100
+Subject: [PATCH 098/104] MAS local: ANDROID_EMU_VK_ASTC_BC3=2 skips images
+ whose edge BC3 blocks read past the ASTC data
+
+MAS local (ModAVD/ModAVD#254).
+
+astc_to_bc3.comp decodes all 16 pixels of every 4x4 BC3 block and picks
+the block's endpoints from all of them, also from the pixels past the edge
+of the image. When roundUp(width, 4) > roundUp(width, ASTC block width)
+(5x5, 6x6, 10x10 ... blocks; e.g. width 6 with 6x6 blocks: the BC3 edge
+block covers columns 4-7, the ASTC data only 0-5), some of those pixels
+fall in an ASTC block that does not exist: imageLoad() past the end of the
+image that holds the blocks, which reads zeros with robustness, and an
+all-zero ASTC block decodes to the magenta error colour
+(astc_decompressor.glsl). That pulls the endpoints of the whole edge block
+off, so the last column / row of blocks gets the wrong colours. The RGBA8
+path does not have this: each pixel is written on its own and the
+out-of-range ones are dropped. Power-of-two sizes never hit it, nor do
+4x4, 8x8 and 12x12 blocks, so this is a small effect, not the cause of the
+wrong pictures (ModAVD/ModAVD#254 investigation, cause-data.md 2.4).
+
+The shader fix would be a one-line clamp of the decode position, but the
+SPIR-V (compiled/*.inl) cannot be rebuilt on this machine (no glslc). So
+=2 keeps such images in RGBA8 instead: astcBc3BlocksInsideAstcGrid()
+checks every mip level, width and height. =1 is unchanged.
+
+Test: the predicate equals a brute-force walk over the pixels the shader
+decodes for every ASTC block size, widths 1-130 and 13 heights; the
+failing widths up to 64 match the ones computed in the investigation
+(6x6: 5, 6, 17, 18, 29, 30, 41, 42, 53, 54; 10x10: 9, 10, 29, 30, 49, 50;
+5x5 includes 5, 9, 10, 13 ...; none for 4, 8, 12); every power-of-two
+size 1-4096 with its full mip chain passes for every block size; a 96x96
+6x6 image fails at its 6x6 level; 1920x1080 8x8 passes. 13/13 pass,
+built by hand with the release flags. Not run in the emulator.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: I83a943151b304adde8d79da3572bbf1eb2c3df45
+---
+ .../emulated_textures/astc_bc3_policy.cpp     | 26 ++++++++
+ .../emulated_textures/astc_bc3_policy.h       | 15 ++++-
+ .../astc_bc3_policy_unittest.cpp              | 66 +++++++++++++++++++
+ 3 files changed, 105 insertions(+), 2 deletions(-)
+
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.cpp b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+index c96413e1..1124aa0f 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+@@ -111,6 +111,24 @@ VkExtent2D astcBlockExtent(VkFormat format) {
+     }
+ }
+ 
++namespace {
++
++uint64_t roundUp(uint64_t x, uint64_t multiple) { return (x + multiple - 1) / multiple * multiple; }
++
++}  // namespace
++
++bool astcBc3BlocksInsideAstcGrid(VkExtent3D extent, uint32_t mipLevels, VkExtent2D astcBlock) {
++    if (astcBlock.width == 0 || astcBlock.height == 0) return false;
++    const uint32_t levels = mipLevels < 32 ? mipLevels : 32;
++    for (uint32_t i = 0; i < levels; ++i) {
++        const uint64_t w = extent.width >> i ? extent.width >> i : 1;
++        const uint64_t h = extent.height >> i ? extent.height >> i : 1;
++        if (roundUp(w, 4) > roundUp(w, astcBlock.width)) return false;
++        if (roundUp(h, 4) > roundUp(h, astcBlock.height)) return false;
++    }
++    return true;
++}
++
+ VkFormat astcOutputFormat(VkFormat format, bool bc3) {
+     if (isAstcLdrSrgb(format)) return bc3 ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_R8G8B8A8_SRGB;
+     if (isAstcLdrUnorm(format)) return bc3 ? VK_FORMAT_BC3_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
+@@ -175,6 +193,12 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image) {
+     if (image.usage & ~kPlainUsage) return {false, AstcBc3Reason::Usage};
+     if (image.tiling != VK_IMAGE_TILING_OPTIMAL) return {false, AstcBc3Reason::Tiling};
+     if (image.samples != VK_SAMPLE_COUNT_1_BIT) return {false, AstcBc3Reason::Samples};
++    // Edge blocks of sizes that are not multiples of 4 (5x5 / 6x6 / 10x10 ... blocks only): the
++    // shader cannot be rebuilt here to clamp its reads, so such images are kept out instead.
++    if (!astcBc3BlocksInsideAstcGrid(image.extent, image.mipLevels,
++                                     astcBlockExtent(image.format))) {
++        return {false, AstcBc3Reason::EdgeBlocks};
++    }
+     return {true, AstcBc3Reason::Transcoded};
+ }
+ 
+@@ -225,6 +249,8 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
+             return "not optimal tiling";
+         case AstcBc3Reason::Samples:
+             return "multisampled";
++        case AstcBc3Reason::EdgeBlocks:
++            return "edge BC3 blocks would read past the ASTC blocks";
+     }
+     return "unknown";
+ }
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.h b/host/vulkan/emulated_textures/astc_bc3_policy.h
+index def52822..7d23ba39 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.h
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.h
+@@ -56,6 +56,7 @@ enum class AstcBc3Reason {
+     Usage,       // usage other than SAMPLED / TRANSFER_SRC / TRANSFER_DST
+     Tiling,      // not VK_IMAGE_TILING_OPTIMAL
+     Samples,     // more than one sample
++    EdgeBlocks,  // a mip level's last BC3 block would read past the last ASTC block
+ };
+ 
+ // The parts of a VkImageCreateInfo the decision looks at.
+@@ -87,8 +88,9 @@ struct AstcBc3Decision {
+ // sampled texture: no create
+ // flags and no format list (so no views of another format, no cube / array / sparse use),
+ // VK_IMAGE_TILING_OPTIMAL, one sample, usage only SAMPLED / TRANSFER_SRC / TRANSFER_DST (no
+-// attachment or storage use, which BC3 cannot have). Whatever is not known to be safe stays
+-// RGBA8, which only costs memory.
++// attachment or storage use, which BC3 cannot have); and every mip level passes
++// astcBc3BlocksInsideAstcGrid(). Whatever is not known to be safe stays RGBA8, which only costs
++// memory.
+ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image);
+ 
+ // Whether some image of `format` can be transcoded to BC3 in `mode`. Format queries have no
+@@ -104,6 +106,15 @@ inline bool isAstcLdr(VkFormat format) { return isAstcLdrSrgb(format) || isAstcL
+ // Block size of an ASTC LDR format, {0, 0} for anything else.
+ VkExtent2D astcBlockExtent(VkFormat format);
+ 
++// The BC3 shader decodes all 16 pixels of every 4x4 block, also the ones past the edge of the
++// image, and uses them to pick the block's endpoints. A pixel past the last ASTC block reads
++// outside the image that holds the ASTC blocks (zeros with robustness: an all-zero ASTC block
++// decodes to the magenta error colour), which pulls the endpoints of the whole edge block off.
++// True if this cannot happen at any of the mip levels: for each level,
++// roundUp(width, 4) <= roundUp(width, blockWidth), and the same for the height. Always true
++// for power-of-two sizes and for 4x4, 8x8 and 12x12 blocks.
++bool astcBc3BlocksInsideAstcGrid(VkExtent3D extent, uint32_t mipLevels, VkExtent2D astcBlock);
++
+ // The format an emulated ASTC image (or a view of `format` on it) is stored in: BC3_SRGB /
+ // BC3_UNORM when transcoded, R8G8B8A8_SRGB / R8G8B8A8_UNORM when decoded; the sRGB-ness always
+ // follows `format`. Returns `format` unchanged if it is not an ASTC LDR format.
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+index 5e53275e..89cdfd07 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include <gtest/gtest.h>
+ 
++#include <algorithm>
+ #include <vector>
+ 
+ namespace gfxstream {
+@@ -236,6 +237,71 @@ TEST(AstcBc3Policy, ColorOnlyNeedsOneLayer) {
+     EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded);
+ }
+ 
++// Brute force: do the pixels the BC3 shader decodes for the BC3 blocks of the level (all of
++// [0, 4 * ceil(w / 4))) all fall in an ASTC block that exists ([0, ceil(w / B)) blocks)?
++bool simulatedInside(uint32_t w, uint32_t h, uint32_t bw, uint32_t bh) {
++    const uint32_t astcCols = (w + bw - 1) / bw, astcRows = (h + bh - 1) / bh;
++    for (uint32_t x = 0; x < (w + 3) / 4 * 4; ++x) {
++        if (x / bw >= astcCols) return false;
++    }
++    for (uint32_t y = 0; y < (h + 3) / 4 * 4; ++y) {
++        if (y / bh >= astcRows) return false;
++    }
++    return true;
++}
++
++TEST(AstcBc3Policy, EdgeBlocksMatchTheShaderFootprint) {
++    for (const auto& f : allAstcFormats()) {
++        for (uint32_t w = 1; w <= 130; ++w) {
++            for (uint32_t h : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 9u, 10u, 17u, 30u, 64u, 100u}) {
++                EXPECT_EQ(astcBc3BlocksInsideAstcGrid({w, h, 1}, 1, {f.w, f.h}),
++                          simulatedInside(w, h, f.w, f.h))
++                    << w << "x" << h << " block " << f.w << "x" << f.h;
++            }
++        }
++    }
++}
++
++TEST(AstcBc3Policy, EdgeBlocksKnownSizes) {
++    // Widths 1..64 that read past the ASTC blocks (cause-data.md 2.4, computed there offline).
++    auto failing = [](uint32_t bw) {
++        std::vector<uint32_t> out;
++        for (uint32_t w = 1; w <= 64; ++w) {
++            if (!astcBc3BlocksInsideAstcGrid({w, 4, 1}, 1, {bw, 4})) out.push_back(w);
++        }
++        return out;
++    };
++    EXPECT_TRUE(failing(4).empty());
++    EXPECT_TRUE(failing(8).empty());
++    EXPECT_TRUE(failing(12).empty());
++    EXPECT_EQ(failing(6),
++              (std::vector<uint32_t>{5, 6, 17, 18, 29, 30, 41, 42, 53, 54}));
++    EXPECT_EQ(failing(10), (std::vector<uint32_t>{9, 10, 29, 30, 49, 50}));
++    const auto five = failing(5);
++    for (uint32_t w : {5u, 9u, 10u, 13u, 14u, 15u, 25u, 29u, 30u, 33u, 34u, 35u, 45u}) {
++        EXPECT_NE(std::find(five.begin(), five.end(), w), five.end()) << w;
++    }
++    // Power-of-two sizes never fail, with their whole mip chain, for any block size.
++    for (const auto& f : allAstcFormats()) {
++        for (uint32_t s = 1; s <= 4096; s *= 2) {
++            auto image = colourTexture(f.srgb, s, s);
++            EXPECT_TRUE(astcBc3BlocksInsideAstcGrid(image.extent, image.mipLevels, {f.w, f.h}))
++                << s;
++            EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded) << f.srgb << " " << s;
++        }
++    }
++    // A level further down the chain can fail although level 0 passes: 96x96 with 6x6 blocks
++    // passes at 96, 48, 24 and 12 but not at 6.
++    EXPECT_TRUE(astcBc3BlocksInsideAstcGrid({96, 96, 1}, 4, {6, 6}));
++    EXPECT_FALSE(astcBc3BlocksInsideAstcGrid({96, 96, 1}, 5, {6, 6}));
++    auto image = colourTexture(VK_FORMAT_ASTC_6x6_SRGB_BLOCK, 96, 96);
++    EXPECT_EQ(colorOnly(image), AstcBc3Reason::EdgeBlocks);
++    // 1920x1080 with 8x8 blocks is fine.
++    image = colourTexture(VK_FORMAT_ASTC_8x8_SRGB_BLOCK, 1920, 1080);
++    EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded);
++    EXPECT_FALSE(astcBc3BlocksInsideAstcGrid({16, 16, 1}, 1, {0, 0}));
++}
++
+ TEST(AstcBc3Policy, PossibleForFormat) {
+     for (const auto& f : allAstcFormats()) {
+         EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::Off, f.srgb));

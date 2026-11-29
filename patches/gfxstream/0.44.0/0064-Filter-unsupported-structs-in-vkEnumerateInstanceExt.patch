@@ -1,0 +1,87 @@
+From 682af1044af3c68afba6382860798991affe15a4 Mon Sep 17 00:00:00 2001
+From: Jason Macnak <natsu@google.com>
+Date: Tue, 6 Oct 2026 07:57:10 -0700
+Subject: [PATCH 064/104] Filter unsupported structs in
+ vkEnumerateInstanceExtensionProperties
+
+... follow up to ag/42155732.
+
+Bug: b/562037606
+Test: cvd create --gpu_mode=gfxstream_guest_angle
+Low-Coverage-Reason: GfxstreamEnd2EndTests currently just running in bazel
+Change-Id: Ie7001389dd6588ed31f1e732e9783a7bbf913e11
+(cherry picked from commit eb3b62c12d1d27b6e953a7850f9007bc9252195d)
+---
+ host/vulkan/vk_decoder_global_state.cpp | 48 ++++++++++++++++++++++++-
+ 1 file changed, 47 insertions(+), 1 deletion(-)
+
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 8958d633..07282473 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -1262,11 +1262,43 @@ class VkDecoderGlobalState::Impl {
+                                                    VkSnapshotApiCallHandle, const char* pLayerName,
+                                                    uint32_t* pPropertyCount,
+                                                    VkExtensionProperties* pProperties) {
++        if (pPropertyCount == nullptr) {
++            return VK_INCOMPLETE;
++        }
++
+ #if defined(__linux__)
+         // TODO(b/401005629) always lock before the call on linux
+         std::lock_guard<std::mutex> lock(mMutex);
+ #endif
+-        return m_vk->vkEnumerateInstanceExtensionProperties(pLayerName, pPropertyCount, pProperties);
++        // Start with host extensions:
++        std::vector<VkExtensionProperties> properties;
++        VkResult result = enumerateInstanceExtensionProperties(m_vk, pLayerName, properties);
++        if (result != VK_SUCCESS) {
++            GFXSTREAM_ERROR("Failed to query host instance extensions.");
++            return result;
++        }
++
++        // Remove all extensions that are not supported by the host codegen to prevent
++        // guest to host compatibility issues:
++        const auto& supportedInstanceExtensions = GetInstanceExtensionsSupportedByCodegen();
++        properties.erase(
++            std::remove_if(properties.begin(), properties.end(),
++                           [&](const VkExtensionProperties& extension) {
++                               return supportedInstanceExtensions.find(extension.extensionName) ==
++                                      supportedInstanceExtensions.end();
++                           }),
++            properties.end());
++
++        if (pProperties == nullptr) {
++            *pPropertyCount = properties.size();
++        } else {
++            // return number of structures actually written to pProperties.
++            *pPropertyCount = std::min((uint32_t)properties.size(), *pPropertyCount);
++            if (*pPropertyCount > 0) {
++                std::memcpy(pProperties, properties.data(), *pPropertyCount * sizeof(VkExtensionProperties));
++            }
++        }
++        return *pPropertyCount < properties.size() ? VK_INCOMPLETE : VK_SUCCESS;
+     }
+ 
+     VkResult on_vkCreateInstance(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+@@ -7364,6 +7396,20 @@ class VkDecoderGlobalState::Impl {
+         return false;
+     }
+ 
++    // Convenience function to call vkEnumerateInstanceExtensionProperties and get the results as an
++    // std::vector
++    VkResult enumerateInstanceExtensionProperties(VulkanDispatch* vk, const char* pLayerName,
++                                                  std::vector<VkExtensionProperties>& properties) {
++        uint32_t propertyCount = 0;
++        VkResult result =
++            vk->vkEnumerateInstanceExtensionProperties(pLayerName, &propertyCount, nullptr);
++        if (result != VK_SUCCESS) return result;
++
++        properties.resize(propertyCount);
++        return vk->vkEnumerateInstanceExtensionProperties(pLayerName, &propertyCount,
++                                                          properties.data());
++    }
++
+     // Convenience function to call vkEnumerateDeviceExtensionProperties and get the results as an
+     // std::vector
+     VkResult enumerateDeviceExtensionProperties(VulkanDispatch* vk, VkPhysicalDevice physicalDevice,

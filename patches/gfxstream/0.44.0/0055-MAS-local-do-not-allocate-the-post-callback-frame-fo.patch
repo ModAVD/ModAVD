@@ -1,0 +1,54 @@
+From c1098f3152d1113dc4c34d73db987da57cce5ca7 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 20:21:42 +0100
+Subject: [PATCH 055/104] MAS local: do not allocate the post callback frame
+ for async readback
+
+setPostCallback() allocated a full frame per recorded display
+(m_onPost[].img, 3.7 MB at 720p, 8.3 MB at 1080p). Only the
+synchronous readback writes it: doNextReadbackSync(), or
+readbackColorBufferWithoutWorker() when there is no GL emulation, and
+GetPixels then copies from it. With the asynchronous readback (GLES 3
+and up, the usual case on Windows hosts) the frame stays in
+ReadbackWorkerGl's PBOs until getPixels(); img is passed to
+doNextReadback(), which ignores it, and to the post callback, whose
+asynchronous variant in qemu ignores the pixel pointer too (the 41 ms
+flush already passes nullptr there).
+
+img is now left null when asyncReadbackSupported() is true. That value
+only depends on the GLES version and is fixed once the FrameBuffer is
+up, before any recording starts. The GetPixels path without a worker
+already checks img for null.
+
+Saves about 3.7 MB of commit per instance at 720p.
+
+Test: by reading (all uses of img checked: postImpl's async branch,
+doPostCallback, sendReadbackWorkerCmd without a worker, flushReadPipeline,
+~onPost). frame_buffer.cpp passes a syntax-only compile with the flags
+of the release build. The emulator has not been rebuilt or run with
+this change.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Ic6d8291f6be632a6ac232b7aad462ff99c3c517c
+---
+ host/frame_buffer.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+index 84a8320a..a0a7f4c9 100644
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -1794,7 +1794,11 @@ void FrameBuffer::Impl::setPostCallback(Renderer::OnPostCallback onPost, void* o
+         m_onPost[displayId].displayId = displayId;
+         m_onPost[displayId].width = w;
+         m_onPost[displayId].height = h;
+-        m_onPost[displayId].img = new unsigned char[4 * w * h];
++        // Only the synchronous readback writes img. With the asynchronous one
++        // the frame stays in ReadbackWorkerGl's PBOs until getPixels(), and
++        // img is only passed along (and ignored), so it is not allocated:
++        // 3.7 MB at 720p (ModAVD/ModAVD#254).
++        m_onPost[displayId].img = asyncReadbackSupported() ? nullptr : new unsigned char[4 * w * h];
+         m_onPost[displayId].readBgra = useBgraReadback;
+         bool expectedReadbackThreadStarted = false;
+         if (m_readbackThreadStarted.compare_exchange_strong(expectedReadbackThreadStarted, true)) {

@@ -1,0 +1,154 @@
+From 9073080237d2cbd6531b3dd671a663067f17325d Mon Sep 17 00:00:00 2001
+From: Jason Macnak <natsu@google.com>
+Date: Wed, 14 Oct 2026 15:20:49 +0000
+Subject: [PATCH 072/104] gfxstream: check buffer sizes in replaceContents and
+ YUVConverter
+
+ColorBufferGl::replaceContents() previously ignored its numBytes
+parameter and forwarded newContents directly to subUpdate(), while
+YUVConverter::getDataSize() hardcoded 1-byte-per-sample strides with
+16-byte alignment for YV12 instead of delegating to getYUVOffsets().
+
+Make YUVConverter::getDataSize() compute the required byte size directly
+from getYUVOffsets() so YV12 (including 32-byte minigbm alignment) and
+P010 (2 bytes per sample) match the plane offsets used by readPixels()
+and drawConvertFromFormat(). Validate the buffer size in both
+YUVConverter::readPixels() and ColorBufferGl::replaceContents() before
+reading or writing YUV planes, and pass the actual vector size at
+in-file replaceContents() call sites.
+
+Bug: 511631253
+Test: gfxstream_framebuffer_tests
+Change-Id: I9e82d689cee89ed3673cfb9ac1c44ff124c843fd
+(cherry picked from commit b2f1e36777668b5213f61908dae2804bfa84f525)
+---
+ host/frame_buffer_unittest.cpp | 30 ++++++++++++++++++++++++++++++
+ host/gl/color_buffer_gl.cpp    | 13 +++++++++++--
+ host/gl/yuv_converter.cpp      | 25 +++++++++++++++++++------
+ 3 files changed, 60 insertions(+), 8 deletions(-)
+
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index 2f11be32..fe668231 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -36,6 +36,7 @@
+ #include "gfxstream/host/window_operations.h"
+ #include "gfxstream/system/System.h"
+ #include "host/gl/emulation_gl.h"
++#include "host/gl/yuv_converter.h"
+ #include "render_channel_impl.h"
+ #include "render_thread_info.h"
+ 
+@@ -323,6 +324,35 @@ TEST_F(FrameBufferTest, CreateOpenUpdateCloseColorBuffer_ReadYV12) {
+     mFb->closeColorBuffer(handle);
+ }
+ 
++TEST_F(FrameBufferTest, ColorBufferGlReplaceContentsRejectsUndersizedBuffer) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    // 100x100 YV12 requires 16-byte (or 32-byte under minigbm) luma/chroma row alignment
++    // (>= 17,600 bytes), whereas an unaligned 4:2:0 buffer is only 15,000 bytes (b/511631253).
++    constexpr uint32_t kYv12Width = 100;
++    constexpr uint32_t kYv12Height = 100;
++    gl::YUVConverter yv12Converter(kYv12Width, kYv12Height, GfxstreamFormat::YV12);
++    const uint32_t yv12NeededBytes = yv12Converter.getDataSize();
++    constexpr size_t kUnalignedYv12Bytes = kYv12Width * kYv12Height * 3 / 2;
++    EXPECT_GT(yv12NeededBytes, kUnalignedYv12Bytes);
++
++    // P010 uses 2 bytes per sample (3 * w * h bytes total).
++    gl::YUVConverter p010Converter(16, 16, GfxstreamFormat::P010);
++    EXPECT_EQ(p010Converter.getDataSize(), 16u * 16u * 3u);
++
++    auto yv12Cb = mFb->getEmulationGl()->createColorBuffer(
++        kYv12Width, kYv12Height, GfxstreamFormat::YV12, /*handle=*/1001);
++    ASSERT_NE(nullptr, yv12Cb);
++
++    std::vector<uint8_t> undersizedBuf(kUnalignedYv12Bytes, 0);
++    EXPECT_FALSE(yv12Cb->replaceContents(undersizedBuf.data(), undersizedBuf.size()));
++
++    std::vector<uint8_t> fullBuf(yv12NeededBytes, 0);
++    EXPECT_TRUE(yv12Cb->replaceContents(fullBuf.data(), fullBuf.size()));
++}
++
+ // bug: 110105029
+ // Tests that color buffer updates should not fail if there is a format change.
+ // Needed to accomodate format-changing behavior from the guest gralloc.
+diff --git a/host/gl/color_buffer_gl.cpp b/host/gl/color_buffer_gl.cpp
+index 501a979c..361b5f5e 100644
+--- a/host/gl/color_buffer_gl.cpp
++++ b/host/gl/color_buffer_gl.cpp
+@@ -885,6 +885,15 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+ }
+ 
+ bool ColorBufferGl::replaceContents(const void* newContents, size_t numBytes) {
++    const size_t needed = m_yuv_converter ? m_yuv_converter->getDataSize() : m_numBytes;
++    if (numBytes < needed) {
++        const std::string formatString = ToString(m_format);
++        GFXSTREAM_ERROR(
++            "ColorBufferGl::replaceContents failed for ColorBuffer:%d (%ux%u, %s): input buffer "
++            "size %zu bytes is smaller than required %zu bytes.",
++            mHndl, m_width, m_height, formatString.c_str(), numBytes, needed);
++        return false;
++    }
+     return subUpdate(0, 0, m_width, m_height, m_format, newContents);
+ }
+ 
+@@ -1364,7 +1373,7 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t
+             m_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
+             (EGLClientBuffer)SafePointerFromUInt(m_tex), NULL);
+ 
+-    replaceContents(prevContents.data(), m_numBytes);
++    replaceContents(prevContents.data(), prevContents.size());
+ 
+     return true;
+ }
+@@ -1412,7 +1421,7 @@ bool ColorBufferGl::importEglNativePixmap(void* pixmap, bool preserveContent) {
+     s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)m_eglImage);
+ 
+     if (preserveContent) {
+-        replaceContents(contents.data(), m_numBytes);
++        replaceContents(contents.data(), contents.size());
+     }
+ 
+     return true;
+diff --git a/host/gl/yuv_converter.cpp b/host/gl/yuv_converter.cpp
+index 3b2b738d..597177e4 100644
+--- a/host/gl/yuv_converter.cpp
++++ b/host/gl/yuv_converter.cpp
+@@ -812,15 +812,28 @@ void YUVConverter::restoreGLState() {
+ }
+ 
+ uint32_t YUVConverter::getDataSize() {
+-    uint32_t align = (mFormat == GfxstreamFormat::YV12) ? 16 : 1;
+-    uint32_t yStrideBytes = (mWidth + (align - 1)) & ~(align - 1);
+-    uint32_t uvStride = (yStrideBytes / 2 + (align - 1)) & ~(align - 1);
+-    uint32_t uvHeight = mHeight / 2;
+-    uint32_t dataSize = yStrideBytes * mHeight + 2 * (uvHeight * uvStride);
+-    return dataSize;
++    uint32_t yWidth = 0, yHeight = 0, yOffsetBytes = 0, yStridePixels = 0, yStrideBytes = 0;
++    uint32_t uWidth = 0, uHeight = 0, uOffsetBytes = 0, uStridePixels = 0, uStrideBytes = 0;
++    uint32_t vWidth = 0, vHeight = 0, vOffsetBytes = 0, vStridePixels = 0, vStrideBytes = 0;
++    getYUVOffsets(mWidth, mHeight, mFormat,
++                  &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
++                  &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
++                  &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes);
++
++    return yStrideBytes * yHeight + uStrideBytes * uHeight + vStrideBytes * vHeight;
+ }
+ 
+ void YUVConverter::readPixels(uint8_t* pixels, uint32_t pixels_size) {
++    const uint32_t needed = getDataSize();
++    if (pixels_size < needed) {
++        const std::string formatString = ToString(mFormat);
++        GFXSTREAM_ERROR(
++            "YUVConverter::readPixels failed for %dx%d (%s): output buffer size %u bytes is "
++            "smaller than required %u bytes.",
++            mWidth, mHeight, formatString.c_str(), pixels_size, needed);
++        return;
++    }
++
+     uint32_t yWidth, yHeight, yOffsetBytes, yStridePixels, yStrideBytes;
+     uint32_t uWidth, uHeight, uOffsetBytes, uStridePixels, uStrideBytes;
+     uint32_t vWidth, vHeight, vOffsetBytes, vStridePixels, vStrideBytes;

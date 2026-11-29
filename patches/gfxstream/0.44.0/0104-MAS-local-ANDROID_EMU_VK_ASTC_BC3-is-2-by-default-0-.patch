@@ -1,0 +1,783 @@
+From dd2cde1fa0f908f72a3d4dce6402a77780555985 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 29 Nov 2026 11:14:03 +0100
+Subject: [PATCH 104/104] MAS local: ANDROID_EMU_VK_ASTC_BC3 is 2 by default,
+ =0 is the way back
+
+MAS local (ModAVD/ModAVD#254).
+
+Mode 2 (only 2D, one-layer, plain sampled ASTC SRGB images as BC3, reads
+clamped to the level, host checked first) saved 370-416 MB of committed
+memory in Arknights: Endfield and 190-480 MB in Honkai: Star Rail on the
+fourth candidate without a visible difference, and its edge blocks were
+checked with the real shader on NVIDIA and AMD. Optimisations are on by
+default here, with a way back, so:
+
+- Unset or empty is now mode 2 (kAstcBc3DefaultMode). "0" is mode 0, what
+  unset was before: nothing transcoded, no host check, no pipeline built.
+  "1" and "2" mean what they did. Any other value is mode 0 with a
+  warning, not the default: whoever set it meant something else, and 0 is
+  the path every earlier build ran. parseAstcBc3Mode() no longer takes the
+  empty string; astcBc3SettingFromEnv() turns unset into the default and
+  says where the mode came from.
+- resolveAstcBc3Mode() gives mode 0 before any image for mode 1 / 2 when
+  - the ASTC emulation does not run on the GPU (astcBc3ConfigBlocker):
+    with CPU decoding the CPU's RGBA8 would be copied into the BC3 image
+    (review of mas/cand-1131, P3-5; this build only selects GPU or
+    disabled, so it is a guard), with no emulation there is nothing to do;
+  - VulkanSnapshots is on: snapshots save the output image and BC formats
+    have no snapshot transfer info, so BC3 images come back undefined and
+    a snapshot saved in another mode is read out of step (review of
+    mas/bc3-safe-254, P2-1, "before turning it on by default"). It is off
+    in advancedFeatures.ini and the manager boots with -no-snapshot;
+  - the host check fails. It is stricter now: an unknown minSubgroupSize
+    (no Vulkan 1.3, no VK_EXT_subgroup_size_control: old drivers) is
+    refused instead of allowed, and BC3 needs BLIT_SRC as well (the guest
+    is told the intersection of the RGBA8 and BC3 features, and a blit
+    reads the BC3 image; mandatory for BC formats anyway);
+  - the 2D AstcToBc3 compute pipeline does not build on the emulation's
+    device (GpuDecompressionPipelineManager::astcBc3PipelineBuilds(),
+    built once and destroyed): the host check only reads what the driver
+    reports, and a BC3 image whose pipeline fails is never decoded.
+  The host is only asked when the configuration allows the mode; mode 0
+  asks nothing. A refused host gets exactly what mode 0 gives the guest.
+- One startup line says the mode used and where it came from, and why a
+  requested mode was not used, e.g.
+    MAS: GPU ASTC emulation, ASTC BC3 mode 2 (only SRGB colour textures
+    that are safe as BC3, the rest RGBA8), from the default
+    (ANDROID_EMU_VK_ASTC_BC3 unset)
+  (one line in the log). A warning when the host refused or the value is
+  unknown, info otherwise. It replaces the "ANDROID_EMU_VK_ASTC_BC3=%s
+  not used" warning and the =2 info line; =1 keeps its old line too. The
+  per-format lines say "ASTC BC3 mode N" instead of naming the variable.
+- Format properties of ASTC SRGB formats in mode 2: only the optimal
+  tiling features are intersected with BC3's now. Only optimal images
+  are ever BC3 (decideAstcBc3), so the linear and buffer features stay
+  what mode 0 reports and the guest is told less that is new.
+
+ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES=1 is unchanged and works with the
+default as with =2.
+
+Test: unset is mode 2 from the default, =0 / =1 / =2 from the variable,
+unknown values mode 0; the default decides every image as =2 does; Off is
+never blocked; no GPU emulation and VulkanSnapshots block 1 and 2 before
+the host is asked; mode 0 never asks the host; a host that lacks
+something gives mode 0 and is flagged; the startup line word for word;
+host check: unknown minimum refused, 16 / 16 and 64 / 32 pass, Intel's
+8..32 refused, BC3 without BLIT_SRC refused, no BC at all refused. 34/34
+pass, built by hand with the release flags; the five changed sources
+pass a syntax-only compile with the build's flags; 28 mutants of the
+policy (12 from mas/cand-1131, 16 new) are all caught. Not built with the
+emulator, not run in it: the wiring in initFeatures, the trial pipeline
+and the format property change are only covered by the syntax compile.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: I135c57d31237ca2a1d81813d956183e434d135fc
+---
+ .../emulated_textures/astc_bc3_policy.cpp     | 102 ++++++++-
+ .../emulated_textures/astc_bc3_policy.h       |  81 +++++--
+ .../astc_bc3_policy_unittest.cpp              | 208 +++++++++++++++++-
+ .../compressed_image_info.cpp                 |   2 +-
+ .../gpu_decompression_pipeline.cpp            |  11 +
+ .../gpu_decompression_pipeline.h              |   6 +
+ host/vulkan/vk_common_operations.cpp          |  69 +++---
+ host/vulkan/vk_decoder_global_state.cpp       |   7 +-
+ 8 files changed, 427 insertions(+), 59 deletions(-)
+
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.cpp b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+index 2d620679..857fa8c3 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+@@ -246,7 +246,7 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
+         case AstcBc3Reason::NotAstc:
+             return "not ASTC, own decoder";
+         case AstcBc3Reason::ModeOff:
+-            return "ANDROID_EMU_VK_ASTC_BC3 off";
++            return "ASTC BC3 mode 0";
+         case AstcBc3Reason::ModeAll:
+             return "ANDROID_EMU_VK_ASTC_BC3=1 transcodes every ASTC image";
+         case AstcBc3Reason::Transcoded:
+@@ -275,7 +275,7 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
+ }
+ 
+ bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode) {
+-    if (value.empty() || value == "0") {
++    if (value == "0") {
+         *mode = AstcBc3Mode::Off;
+         return true;
+     }
+@@ -291,6 +291,86 @@ bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode) {
+     return false;
+ }
+ 
++AstcBc3Setting astcBc3SettingFromEnv(const std::string& value) {
++    AstcBc3Setting setting;
++    setting.value = value;
++    if (value.empty()) {
++        setting.mode = kAstcBc3DefaultMode;
++        setting.source = AstcBc3ModeSource::Default;
++    } else if (parseAstcBc3Mode(value, &setting.mode)) {
++        setting.source = AstcBc3ModeSource::Env;
++    } else {
++        // Unknown: the old behaviour, not the default. Whoever set it meant something other
++        // than the default, and 0 is the path every build before the default ran.
++        setting.mode = AstcBc3Mode::Off;
++        setting.source = AstcBc3ModeSource::EnvUnknown;
++    }
++    return setting;
++}
++
++std::string astcBc3ConfigBlocker(AstcBc3Mode mode, bool gpuAstcEmulation, bool vulkanSnapshots) {
++    if (mode == AstcBc3Mode::Off) return "";
++    if (!gpuAstcEmulation) return "ASTC is not emulated on the GPU";
++    if (vulkanSnapshots) return "VulkanSnapshots is on (snapshots cannot hold BC3 images)";
++    return "";
++}
++
++AstcBc3Mode resolveAstcBc3Mode(const AstcBc3Setting& setting, bool gpuAstcEmulation,
++                               bool vulkanSnapshots,
++                               const std::function<std::string()>& hostMissing,
++                               std::string* blocker, bool* hostRefused) {
++    *blocker = astcBc3ConfigBlocker(setting.mode, gpuAstcEmulation, vulkanSnapshots);
++    *hostRefused = false;
++    if (setting.mode == AstcBc3Mode::Off) return AstcBc3Mode::Off;
++    if (!blocker->empty()) return AstcBc3Mode::Off;
++    const std::string missing = hostMissing ? hostMissing() : std::string("no host check");
++    if (!missing.empty()) {
++        *blocker = "this GPU lacks: " + missing;
++        *hostRefused = true;
++        return AstcBc3Mode::Off;
++    }
++    return setting.mode;
++}
++
++namespace {
++
++// "2" for the mode's value in the line: string_AstcBc3Mode() starts with it.
++const char* modeNumber(AstcBc3Mode mode) {
++    switch (mode) {
++        case AstcBc3Mode::Off:
++            return "0";
++        case AstcBc3Mode::All:
++            return "1";
++        case AstcBc3Mode::ColorOnly:
++            return "2";
++    }
++    return "?";
++}
++
++}  // namespace
++
++std::string astcBc3ModeLine(const AstcBc3Setting& setting, AstcBc3Mode used,
++                            const std::string& blocker) {
++    std::string line = "MAS: GPU ASTC emulation, ASTC BC3 mode ";
++    line += string_AstcBc3Mode(used);
++    switch (setting.source) {
++        case AstcBc3ModeSource::Default:
++            line += ", from the default (ANDROID_EMU_VK_ASTC_BC3 unset)";
++            break;
++        case AstcBc3ModeSource::Env:
++            line += ", from ANDROID_EMU_VK_ASTC_BC3=" + setting.value;
++            break;
++        case AstcBc3ModeSource::EnvUnknown:
++            line += ", ANDROID_EMU_VK_ASTC_BC3=" + setting.value +
++                    " is not 0, 1 or 2 and is taken as 0";
++            break;
++    }
++    if (!blocker.empty()) {
++        line += std::string("; mode ") + modeNumber(setting.mode) + " not used: " + blocker;
++    }
++    return line;
++}
++
+ std::string astcBc3MissingHostSupport(AstcBc3Mode mode, const AstcBc3HostCaps& caps) {
+     if (mode == AstcBc3Mode::Off) return "";
+     std::string missing;
+@@ -320,21 +400,31 @@ std::string astcBc3MissingHostSupport(AstcBc3Mode mode, const AstcBc3HostCaps& c
+             }
+         }
+     }
+-    if (caps.minSubgroupSize != 0 && caps.minSubgroupSize < 16) {
++    // Not known: a driver without subgroup size control is an old one, and nothing says its
++    // compute shaders get 16 lanes or more. Refused, it only costs memory (it was allowed
++    // while =1 / =2 had to be set by hand).
++    if (caps.minSubgroupSize == 0) {
++        add("minSubgroupSize (Vulkan 1.3 or VK_EXT_subgroup_size_control)");
++    } else if (caps.minSubgroupSize < 16) {
+         add("compute subgroups of at least 16 lanes (minSubgroupSize " +
+             std::to_string(caps.minSubgroupSize) + ")");
+     }
+     if (!caps.textureCompressionBC) add("textureCompressionBC");
++    // BLIT_SRC: the guest is told ASTC can be blitted from (with BC3 possible, the reported
++    // features are the intersection of the RGBA8 and the BC3 ones), and a blit reads the output
++    // image. The spec makes all of these mandatory for BC formats when textureCompressionBC is
++    // reported, so this only refuses drivers that break that.
+     constexpr VkFormatFeatureFlags kBc3Features =
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+-        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
++        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
++        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+     if ((caps.bc3SrgbFeatures & kBc3Features) != kBc3Features) {
+-        add("BC3_SRGB sampled, filtered and copied");
++        add("BC3_SRGB sampled, filtered, blitted from and copied");
+     }
+     if (!caps.bc3SrgbImage) add("BC3_SRGB storage + block texel view images");
+     if (mode == AstcBc3Mode::All) {
+         if ((caps.bc3UnormFeatures & kBc3Features) != kBc3Features) {
+-            add("BC3_UNORM sampled, filtered and copied");
++            add("BC3_UNORM sampled, filtered, blitted from and copied");
+         }
+         if (!caps.bc3UnormImage) add("BC3_UNORM storage + block texel view images");
+     }
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.h b/host/vulkan/emulated_textures/astc_bc3_policy.h
+index c7ade6d2..8cb872ab 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.h
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.h
+@@ -22,33 +22,82 @@
+ #include <vulkan/vulkan.h>
+ 
+ #include <cstdint>
++#include <functional>
+ #include <string>
+ 
+ namespace gfxstream {
+ namespace host {
+ namespace vk {
+ 
+-// Values of ANDROID_EMU_VK_ASTC_BC3 (read once at startup):
++// Values of ANDROID_EMU_VK_ASTC_BC3 (read once at startup, VkEmulation::initFeatures):
+ enum class AstcBc3Mode {
+-    // Unset or 0: every emulated ASTC image is decoded to RGBA8.
++    // 0: every emulated ASTC image is decoded to RGBA8, the behaviour before ColorOnly became the
++    // default. Also what an unknown value gives, and what any mode falls back to when the host
++    // or the configuration cannot run it (astcBc3ConfigBlocker, astcBc3MissingHostSupport).
+     Off,
+     // 1: every emulated ASTC image is transcoded to BC3, whatever its format, type or layer
+     // count. This is the behaviour of 0.43.0, kept unchanged for comparison; it is known to give
+     // wrong pictures (ModAVD/ModAVD#254).
+     All,
+-    // 2: only images that are safe to store as BC3 are transcoded, every other ASTC image is
+-    // decoded to RGBA8 as with Off. See decideAstcBc3() for the conditions.
++    // 2, and the default (unset or empty): only images that are safe to store as BC3 are
++    // transcoded, every other ASTC image is decoded to RGBA8 as with Off. See decideAstcBc3() for
++    // the conditions.
+     ColorOnly,
+ };
+ 
++// The mode when ANDROID_EMU_VK_ASTC_BC3 is unset or empty.
++constexpr AstcBc3Mode kAstcBc3DefaultMode = AstcBc3Mode::ColorOnly;
++
++// Where the requested mode came from; the startup line says it (problem reports go by it).
++enum class AstcBc3ModeSource {
++    Default,     // ANDROID_EMU_VK_ASTC_BC3 unset or empty: kAstcBc3DefaultMode
++    Env,         // "0", "1" or "2"
++    EnvUnknown,  // any other value: Off (the old behaviour), with a warning
++};
++
++struct AstcBc3Setting {
++    AstcBc3Mode mode = AstcBc3Mode::Off;  // requested, before the configuration and host checks
++    AstcBc3ModeSource source = AstcBc3ModeSource::Default;
++    std::string value;  // the variable's value as read, for the log line
++};
++
++// ANDROID_EMU_VK_ASTC_BC3's value (empty when unset) -> the requested mode and its source.
++AstcBc3Setting astcBc3SettingFromEnv(const std::string& value);
++
++// Why `mode` cannot be used whatever the GPU offers, "" if it can (always "" for Off):
++//   - the ASTC emulation does not run on the GPU (`gpuAstcEmulation` false). With CPU decoding
++//     the RGBA8 the CPU decodes would be copied into the BC3 image; with no emulation there is
++//     nothing to transcode.
++//   - VulkanSnapshots is on (`vulkanSnapshots`): a snapshot saves the output image, and BC
++//     formats have no snapshot transfer info, so BC3 images would come back undefined, and a
++//     snapshot saved with another mode would be read out of step.
++std::string astcBc3ConfigBlocker(AstcBc3Mode mode, bool gpuAstcEmulation, bool vulkanSnapshots);
++
++// The mode VkEmulation::initFeatures sets: setting.mode, or Off if astcBc3ConfigBlocker() or
++// the host says no. `hostMissing` is only called for mode 1 / 2 that the configuration allows
++// (it queries the GPU and builds the pipeline) and returns what the host lacks, "" for nothing.
++// `blocker` gets why setting.mode was not used ("" if it was), `hostRefused` whether the host
++// was the reason (logged as a warning).
++AstcBc3Mode resolveAstcBc3Mode(const AstcBc3Setting& setting, bool gpuAstcEmulation,
++                               bool vulkanSnapshots,
++                               const std::function<std::string()>& hostMissing,
++                               std::string* blocker, bool* hostRefused);
++
++// The one startup line that says which mode is used and where it came from, for example
++//   MAS: GPU ASTC emulation, ASTC BC3 mode 2 (...), from the default (ANDROID_EMU_VK_ASTC_BC3
++//   unset)
++// `used` is the mode after the checks; `blocker` is why setting.mode was not used ("" if it was).
++std::string astcBc3ModeLine(const AstcBc3Setting& setting, AstcBc3Mode used,
++                            const std::string& blocker);
++
+ // Why an image got the decoder it got. One value per image: the first condition that decided it.
+ enum class AstcBc3Reason {
+     NotAstc,  // ETC2 / EAC (or anything else): their own shaders, never transcoded to BC3
+-    ModeOff,  // ANDROID_EMU_VK_ASTC_BC3 unset or 0
++    ModeOff,  // mode 0: =0, an unknown value, or the requested mode could not be used here
+     ModeAll,  // ANDROID_EMU_VK_ASTC_BC3=1: every ASTC image
+-    // ANDROID_EMU_VK_ASTC_BC3=2, transcoded: met every condition.
++    // mode 2 (=2 or the default), transcoded: met every condition.
+     Transcoded,
+-    // ANDROID_EMU_VK_ASTC_BC3=2, kept RGBA8 because of:
++    // mode 2, kept RGBA8 because of:
+     UnormFormat,  // ASTC *_UNORM_BLOCK: may hold data (normals, masks, weights, indices)
+     NotImage2D,   // 1D or 3D image
+     MultiLayer,   // more than one array layer (cube maps too)
+@@ -150,7 +199,7 @@ struct AstcBc3HostCaps {
+     VkShaderStageFlags subgroupStages = 0;
+     VkSubgroupFeatureFlags subgroupOperations = 0;
+     // VkPhysicalDeviceSubgroupSizeControlProperties::minSubgroupSize, 0 if not known (no
+-    // VK_EXT_subgroup_size_control and not Vulkan 1.3).
++    // VK_EXT_subgroup_size_control and not Vulkan 1.3). Not known is refused.
+     uint32_t minSubgroupSize = 0;
+     bool textureCompressionBC = false;  // VkPhysicalDeviceFeatures, as reported
+     // optimalTilingFeatures of BC3_UNORM / BC3_SRGB and of R32G32B32A32_UINT (the write view)
+@@ -168,10 +217,13 @@ struct AstcBc3HostCaps {
+ // separated, for the log line). What astc_to_bc3.comp needs: SPIR-V 1.3 (Vulkan 1.1), the
+ // GroupNonUniform, GroupNonUniformShuffle and GroupNonUniformClustered capabilities in compute
+ // shaders, and subgroups of at least 16 lanes, always (clusters of 16 lanes are one 4x4 block;
+-// a driver that may run compute shaders with fewer lanes, minSubgroupSize < 16, is refused too).
+-// What the output image needs: BC3 sampled with linear filtering and copied, BC3 images that
+-// can be created STORAGE + EXTENDED_USAGE + BLOCK_TEXEL_VIEW_COMPATIBLE, and R32G32B32A32_UINT
+-// storage images. =2 only uses BC3_SRGB, =1 both BC3 formats; Off needs nothing.
++// a driver that may run compute shaders with fewer lanes, minSubgroupSize < 16, is refused too,
++// and so is one that does not say its minimum: no Vulkan 1.3 and no
++// VK_EXT_subgroup_size_control, old drivers). What the output image needs: BC3 sampled with
++// linear filtering, blitted from (the guest blits from the image itself, which is the BC3 one)
++// and copied, BC3 images that can be created STORAGE + EXTENDED_USAGE +
++// BLOCK_TEXEL_VIEW_COMPATIBLE, and R32G32B32A32_UINT storage images. =2 only uses BC3_SRGB, =1
++// both BC3 formats; Off needs nothing.
+ std::string astcBc3MissingHostSupport(AstcBc3Mode mode, const AstcBc3HostCaps& caps);
+ 
+ // Parses ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES: empty and "0" give false, "1" true. Returns false
+@@ -186,8 +238,9 @@ VkFormat astcOutputFormat(VkFormat format, bool bc3);
+ const char* string_AstcBc3Mode(AstcBc3Mode mode);
+ const char* string_AstcBc3Reason(AstcBc3Reason reason);
+ 
+-// Parses ANDROID_EMU_VK_ASTC_BC3. Empty and "0" give Off, "1" All, "2" ColorOnly. Returns false
+-// (and sets Off) for a value it does not know.
++// Parses an explicit ANDROID_EMU_VK_ASTC_BC3 value: "0" gives Off, "1" All, "2" ColorOnly.
++// Returns false (and sets Off) for anything else, the empty string too: unset is not a value,
++// astcBc3SettingFromEnv() turns it into kAstcBc3DefaultMode.
+ bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode);
+ 
+ }  // namespace vk
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+index f4962d0a..d34a31e9 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -126,21 +126,194 @@ TEST(AstcBc3Policy, OutputFormatKeepsSrgb) {
+ 
+ TEST(AstcBc3Policy, ParseMode) {
+     AstcBc3Mode mode = AstcBc3Mode::All;
+-    EXPECT_TRUE(parseAstcBc3Mode("", &mode));
+-    EXPECT_EQ(mode, AstcBc3Mode::Off);
+     EXPECT_TRUE(parseAstcBc3Mode("0", &mode));
+     EXPECT_EQ(mode, AstcBc3Mode::Off);
+     EXPECT_TRUE(parseAstcBc3Mode("1", &mode));
+     EXPECT_EQ(mode, AstcBc3Mode::All);
+     EXPECT_TRUE(parseAstcBc3Mode("2", &mode));
+     EXPECT_EQ(mode, AstcBc3Mode::ColorOnly);
+-    for (const char* bad : {"all", "srgb", "yes", "-1", "1 ", "9", "02"}) {
++    // Unset is not a value: astcBc3SettingFromEnv() turns it into the default.
++    for (const char* bad : {"", "all", "srgb", "yes", "off", "-1", "1 ", " 2", "9", "02", "3"}) {
+         mode = AstcBc3Mode::All;
+         EXPECT_FALSE(parseAstcBc3Mode(bad, &mode)) << bad;
+         EXPECT_EQ(mode, AstcBc3Mode::Off) << bad;
+     }
+ }
+ 
++// Unset (or empty) is the safe tier, mode 2; =0 is the way back to RGBA8 for everything.
++TEST(AstcBc3Policy, SettingFromEnv) {
++    EXPECT_EQ(kAstcBc3DefaultMode, AstcBc3Mode::ColorOnly);
++    auto s = astcBc3SettingFromEnv("");
++    EXPECT_EQ(s.mode, AstcBc3Mode::ColorOnly);
++    EXPECT_EQ(s.source, AstcBc3ModeSource::Default);
++    s = astcBc3SettingFromEnv("0");
++    EXPECT_EQ(s.mode, AstcBc3Mode::Off);
++    EXPECT_EQ(s.source, AstcBc3ModeSource::Env);
++    s = astcBc3SettingFromEnv("1");
++    EXPECT_EQ(s.mode, AstcBc3Mode::All);
++    EXPECT_EQ(s.source, AstcBc3ModeSource::Env);
++    s = astcBc3SettingFromEnv("2");
++    EXPECT_EQ(s.mode, AstcBc3Mode::ColorOnly);
++    EXPECT_EQ(s.source, AstcBc3ModeSource::Env);
++    // Unknown values are not the default: they are the old behaviour.
++    for (const char* bad : {"all", "on", "off", "true", "-1", "1 ", " 2", "02", "3"}) {
++        s = astcBc3SettingFromEnv(bad);
++        EXPECT_EQ(s.mode, AstcBc3Mode::Off) << bad;
++        EXPECT_EQ(s.source, AstcBc3ModeSource::EnvUnknown) << bad;
++        EXPECT_EQ(s.value, bad);
++    }
++}
++
++// The default decides every image exactly as =2 does.
++TEST(AstcBc3Policy, DefaultDecidesLikeColorOnly) {
++    const AstcBc3Mode def = astcBc3SettingFromEnv("").mode;
++    for (const auto& f : allAstcFormats()) {
++        for (VkFormat format : {f.unorm, f.srgb}) {
++            std::vector<AstcBc3ImageDesc> images;
++            images.push_back(colourTexture(format));
++            auto d = colourTexture(format);
++            d.extent = {70, 70, 1};
++            d.mipLevels = 7;
++            images.push_back(d);
++            d = colourTexture(format);
++            d.arrayLayers = 6;
++            d.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
++            images.push_back(d);
++            d = colourTexture(format);
++            d.imageType = VK_IMAGE_TYPE_3D;
++            images.push_back(d);
++            d = colourTexture(format);
++            d.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++            images.push_back(d);
++            for (const auto& image : images) {
++                for (bool edges : {false, true}) {
++                    AstcBc3Options options;
++                    options.excludeEdgeBlocks = edges;
++                    const auto a = decideAstcBc3(def, image, options);
++                    const auto b = decideAstcBc3(AstcBc3Mode::ColorOnly, image, options);
++                    EXPECT_EQ(a.bc3, b.bc3) << format;
++                    EXPECT_EQ(a.reason, b.reason) << format;
++                }
++            }
++        }
++        EXPECT_EQ(astcBc3PossibleForFormat(def, f.srgb),
++                  astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f.srgb));
++        EXPECT_EQ(astcBc3PossibleForFormat(def, f.unorm),
++                  astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f.unorm));
++    }
++}
++
++TEST(AstcBc3Policy, ConfigBlocker) {
++    // Off is never blocked, whatever the configuration.
++    EXPECT_EQ(astcBc3ConfigBlocker(AstcBc3Mode::Off, false, true), "");
++    for (AstcBc3Mode mode : {AstcBc3Mode::All, AstcBc3Mode::ColorOnly}) {
++        EXPECT_EQ(astcBc3ConfigBlocker(mode, true, false), "");
++        EXPECT_NE(astcBc3ConfigBlocker(mode, false, false).find("not emulated on the GPU"),
++                  std::string::npos);
++        EXPECT_NE(astcBc3ConfigBlocker(mode, true, true).find("VulkanSnapshots"),
++                  std::string::npos);
++    }
++}
++
++// What initFeatures does with the setting: the host is asked only for a mode the configuration
++// allows, and any "no" gives Off, the same mode =0 gives.
++TEST(AstcBc3Policy, Resolve) {
++    int asked = 0;
++    auto hostOk = [&asked]() -> std::string {
++        ++asked;
++        return "";
++    };
++    auto hostLacks = [&asked]() -> std::string {
++        ++asked;
++        return "subgroupSize >= 16 (have 8)";
++    };
++    std::string blocker;
++    bool hostRefused = true;
++
++    // Unset: mode 2 on a host that can.
++    auto def = astcBc3SettingFromEnv("");
++    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, hostOk, &blocker, &hostRefused),
++              AstcBc3Mode::ColorOnly);
++    EXPECT_EQ(blocker, "");
++    EXPECT_FALSE(hostRefused);
++    EXPECT_EQ(asked, 1);
++
++    // Unset on a host that cannot: Off, said why, the host was asked.
++    asked = 0;
++    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, hostLacks, &blocker, &hostRefused),
++              AstcBc3Mode::Off);
++    EXPECT_EQ(blocker, "this GPU lacks: subgroupSize >= 16 (have 8)");
++    EXPECT_TRUE(hostRefused);
++    EXPECT_EQ(asked, 1);
++
++    // =0: Off without asking the host at all, even on one that could.
++    asked = 0;
++    const auto off = astcBc3SettingFromEnv("0");
++    EXPECT_EQ(resolveAstcBc3Mode(off, true, false, hostOk, &blocker, &hostRefused),
++              AstcBc3Mode::Off);
++    EXPECT_EQ(blocker, "");
++    EXPECT_FALSE(hostRefused);
++    // An unknown value: the same.
++    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("yes"), true, false, hostOk, &blocker,
++                                 &hostRefused),
++              AstcBc3Mode::Off);
++    EXPECT_EQ(blocker, "");
++    EXPECT_EQ(asked, 0);
++
++    // CPU decoding / no emulation, and VulkanSnapshots: Off before the host is asked.
++    for (const auto& s : {def, astcBc3SettingFromEnv("1"), astcBc3SettingFromEnv("2")}) {
++        EXPECT_EQ(resolveAstcBc3Mode(s, false, false, hostOk, &blocker, &hostRefused),
++                  AstcBc3Mode::Off);
++        EXPECT_NE(blocker, "");
++        EXPECT_FALSE(hostRefused);
++        EXPECT_EQ(resolveAstcBc3Mode(s, true, true, hostOk, &blocker, &hostRefused),
++                  AstcBc3Mode::Off);
++        EXPECT_NE(blocker.find("VulkanSnapshots"), std::string::npos);
++        EXPECT_FALSE(hostRefused);
++    }
++    EXPECT_EQ(asked, 0);
++
++    // =1 and =2 mean what they did.
++    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("1"), true, false, hostOk, &blocker,
++                                 &hostRefused),
++              AstcBc3Mode::All);
++    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("2"), true, false, hostOk, &blocker,
++                                 &hostRefused),
++              AstcBc3Mode::ColorOnly);
++    // No host check given: refused, never on by accident.
++    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, nullptr, &blocker, &hostRefused),
++              AstcBc3Mode::Off);
++    EXPECT_TRUE(hostRefused);
++}
++
++// The startup line, word for word (problem reports and the device test scripts go by it).
++TEST(AstcBc3Policy, ModeLine) {
++    const std::string two =
++        "MAS: GPU ASTC emulation, ASTC BC3 mode 2 (only SRGB colour textures that are safe as BC3, "
++        "the rest RGBA8)";
++    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv(""), AstcBc3Mode::ColorOnly, ""),
++              two + ", from the default (ANDROID_EMU_VK_ASTC_BC3 unset)");
++    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv("2"), AstcBc3Mode::ColorOnly, ""),
++              two + ", from ANDROID_EMU_VK_ASTC_BC3=2");
++    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv("0"), AstcBc3Mode::Off, ""),
++              "MAS: GPU ASTC emulation, ASTC BC3 mode 0 (off), from ANDROID_EMU_VK_ASTC_BC3=0");
++    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv("1"), AstcBc3Mode::All, ""),
++              "MAS: GPU ASTC emulation, ASTC BC3 mode 1 (every ASTC image, 0.43.0 behaviour), "
++              "from ANDROID_EMU_VK_ASTC_BC3=1");
++    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv("yes"), AstcBc3Mode::Off, ""),
++              "MAS: GPU ASTC emulation, ASTC BC3 mode 0 (off), ANDROID_EMU_VK_ASTC_BC3=yes is not "
++              "0, 1 or 2 and is taken as 0");
++    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv(""), AstcBc3Mode::Off,
++                              "this GPU lacks: textureCompressionBC"),
++              "MAS: GPU ASTC emulation, ASTC BC3 mode 0 (off), from the default "
++              "(ANDROID_EMU_VK_ASTC_BC3 unset); mode 2 not used: this GPU lacks: "
++              "textureCompressionBC");
++    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv("1"), AstcBc3Mode::Off,
++                              "ASTC is not emulated on the GPU"),
++              "MAS: GPU ASTC emulation, ASTC BC3 mode 0 (off), from ANDROID_EMU_VK_ASTC_BC3=1; "
++              "mode 1 not used: ASTC is not emulated on the GPU");
++}
++
+ TEST(AstcBc3Policy, OffDecodesEverythingToRgba8) {
+     for (const auto& f : allAstcFormats()) {
+         for (VkFormat format : {
+@@ -911,11 +1084,16 @@ TEST(AstcBc3Policy, HostCheck) {
+     EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::ColorOnly, goodHost()), "");
+     // Off needs nothing, not even a GPU that has anything.
+     EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::Off, AstcBc3HostCaps{}), "");
+-    // An unknown minimum (no subgroup size control) is fine; subgroups of 64 are fine.
++    // Subgroups of 64 with a minimum of 32 (the AMD iGPU here) are fine.
+     auto c = goodHost();
+-    c.minSubgroupSize = 0;
++    c.minSubgroupSize = 32;
+     c.subgroupSize = 64;
+     EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::ColorOnly, c), "");
++    // Exactly 16 is enough.
++    c = goodHost();
++    c.minSubgroupSize = 16;
++    c.subgroupSize = 16;
++    EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::ColorOnly, c), "");
+     // =2 never makes a BC3_UNORM image.
+     c = goodHost();
+     c.bc3UnormFeatures = 0;
+@@ -943,6 +1121,26 @@ TEST(AstcBc3Policy, HostCheck) {
+         {"subgroup clustered",
+          [](AstcBc3HostCaps* h) { h->subgroupOperations &= ~VK_SUBGROUP_FEATURE_CLUSTERED_BIT; }},
+         {"minSubgroupSize 8", [](AstcBc3HostCaps* h) { h->minSubgroupSize = 8; }},
++        // Old drivers (no subgroup size control, not 1.3): not known, refused.
++        {"minSubgroupSize (Vulkan 1.3 or VK_EXT_subgroup_size_control)",
++         [](AstcBc3HostCaps* h) { h->minSubgroupSize = 0; }},
++        // Intel: 8..32, refused also when it reports subgroupSize 32.
++        {"minSubgroupSize 8",
++         [](AstcBc3HostCaps* h) {
++             h->subgroupSize = 32;
++             h->minSubgroupSize = 8;
++         }},
++        {"BC3_SRGB sampled, filtered, blitted from",
++         [](AstcBc3HostCaps* h) { h->bc3SrgbFeatures &= ~VK_FORMAT_FEATURE_BLIT_SRC_BIT; }},
++        // No BC at all (the features come back 0).
++        {"BC3_SRGB sampled",
++         [](AstcBc3HostCaps* h) {
++             h->textureCompressionBC = false;
++             h->bc3SrgbFeatures = 0;
++             h->bc3UnormFeatures = 0;
++             h->bc3SrgbImage = false;
++             h->bc3UnormImage = false;
++         }},
+         {"textureCompressionBC", [](AstcBc3HostCaps* h) { h->textureCompressionBC = false; }},
+         {"BC3_SRGB sampled",
+          [](AstcBc3HostCaps* h) {
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.cpp b/host/vulkan/emulated_textures/compressed_image_info.cpp
+index 755301d0..7a48c96b 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.cpp
++++ b/host/vulkan/emulated_textures/compressed_image_info.cpp
+@@ -448,7 +448,7 @@ void CompressedImageInfo::countInAstcBc3Stats(VulkanDispatch* vk) {
+     AstcBc3Stats& stats = AstcBc3Stats::get();
+     if (stats.firstSeen(mCompressedFormat, mImageType, mAstcBc3.reason)) {
+         GFXSTREAM_INFO(
+-            "MAS: emulated texture %s %s -> %s (%s; ANDROID_EMU_VK_ASTC_BC3=%s) first image "
++            "MAS: emulated texture %s %s -> %s (%s; ASTC BC3 mode %s) first image "
+             "%ux%ux%u mips=%u layers=%u usage=0x%x flags=0x%x",
+             string_VkFormat(mCompressedFormat), string_VkImageType(mImageType),
+             string_VkFormat(mOutputFormat), string_AstcBc3Reason(mAstcBc3.reason),
+diff --git a/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp b/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp
+index a805575b..48efe0bb 100644
+--- a/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp
++++ b/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp
+@@ -266,6 +266,17 @@ AstcDecoder GpuDecompressionPipelineManager::astcDecoderFor(const AstcBc3Decisio
+     return decision.bc3 ? AstcDecoder::NewBc3 : activeAstcDecoder;
+ }
+ 
++// static
++bool GpuDecompressionPipelineManager::astcBc3PipelineBuilds(VulkanDispatch* vk, VkDevice device) {
++    if (!vk || device == VK_NULL_HANDLE) return false;
++    GpuDecompressionPipelineManager manager(vk, device);
++    // Every ASTC format shares the one AstcToBc3_2D shader and the ASTC pipeline layout.
++    const bool built = manager.get(VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_IMAGE_TYPE_2D,
++                                   AstcDecoder::NewBc3) != nullptr;
++    manager.clear();
++    return built;
++}
++
+ GpuDecompressionPipelineManager::GpuDecompressionPipelineManager(VulkanDispatch* vk,
+                                                                  VkDevice device)
+     : mVk(vk), mDevice(device) {}
+diff --git a/host/vulkan/emulated_textures/gpu_decompression_pipeline.h b/host/vulkan/emulated_textures/gpu_decompression_pipeline.h
+index 5aa5a524..befe65d0 100644
+--- a/host/vulkan/emulated_textures/gpu_decompression_pipeline.h
++++ b/host/vulkan/emulated_textures/gpu_decompression_pipeline.h
+@@ -115,6 +115,12 @@ class GpuDecompressionPipelineManager {
+     // (setAstcDecoder) otherwise. Chosen once per image; see CompressedImageInfo.
+     static AstcDecoder astcDecoderFor(const AstcBc3Decision& decision);
+ 
++    // MAS local (ModAVD/ModAVD#254): builds the 2D AstcToBc3 pipeline (the one mode 2 uses) once
++    // on `device` and destroys it again. False if the driver does not build it: the host check
++    // (astcBc3MissingHostSupport) only looks at what the driver reports, and a BC3 image whose
++    // pipeline fails is never decoded. Called once at startup, before any BC3 image.
++    static bool astcBc3PipelineBuilds(VulkanDispatch* vk, VkDevice device);
++
+     GpuDecompressionPipelineManager(VulkanDispatch* vk, VkDevice device);
+ 
+     // Returns the cached pipeline for the decompression of a given image format and type.
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index 5109ae92..a5e69f3e 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -1825,43 +1825,55 @@ void VkEmulation::initFeatures(Features features) {
+     mUseDeferredCommands = features.deferredCommands;
+     mUseCreateResourcesWithRequirements = features.createResourceWithRequirements;
+     mGuestRenderDoc = std::move(features.guestRenderDoc);
+-    // MAS (Endfield, 10-16), off by default: ANDROID_EMU_VK_ASTC_BC3=1 makes the GPU ASTC
+-    // emulation transcode into BC3 instead of RGBA8, a quarter of the decompressed texture memory
+-    // (the emulated image keeps the raw ASTC blocks next to it either way). Which images is
+-    // decided per image (astc_bc3_policy.h, ModAVD/ModAVD#254):
++    // MAS (Endfield, 10-16; ModAVD/ModAVD#254): the GPU ASTC emulation can transcode into BC3
++    // instead of RGBA8, a quarter of the decompressed texture memory (the emulated image keeps
++    // the raw ASTC blocks next to it either way). ANDROID_EMU_VK_ASTC_BC3 picks the mode, which
++    // images is decided per image (astc_bc3_policy.h):
++    //   unset / empty: the default, mode 2.
++    //   0: off, every ASTC image RGBA8 (the behaviour before mode 2 was the default; the way
++    //      back). Also what an unknown value gives.
+     //   1: every ASTC image, the 0.43.0 behaviour, kept for comparison (wrong pictures).
+     //   2: only the images that are safe to store as BC3 (decideAstcBc3), the rest RGBA8.
++    // Modes 1 and 2 are only used when the configuration allows it (astcBc3ConfigBlocker), the
++    // host GPU has what they need (astcBc3MissingHostSupport) and the BC3 pipeline builds;
++    // otherwise mode 0, decided here before any image, so it is all or nothing and the guest
++    // sees exactly what mode 0 shows it.
+     {
+-        const std::string value =
+-            gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_BC3");
+-        AstcBc3Mode mode = AstcBc3Mode::Off;
+-        if (!parseAstcBc3Mode(value, &mode)) {
+-            GFXSTREAM_WARNING("MAS: ignoring ANDROID_EMU_VK_ASTC_BC3=%s", value.c_str());
+-        }
+-        // Before any BC3 image: a host that cannot run astc_to_bc3.comp or hold its output
+-        // would get wrong pictures or failed vkCreateImage calls, so it gets RGBA8 for all.
+-        if (mode != AstcBc3Mode::Off) {
++        const AstcBc3Setting setting = astcBc3SettingFromEnv(
++            gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_BC3"));
++        // A host that cannot run astc_to_bc3.comp or hold its output would get wrong pictures
++        // or failed vkCreateImage calls, so it gets RGBA8 for all. Only asked for mode 1 / 2.
++        auto hostMissing = [&]() -> std::string {
+             const AstcBc3HostCaps caps = queryAstcBc3HostCaps(
+                 mIvk, mPhysicalDevice,
+                 mInstanceSupportsGetPhysicalDeviceProperties2 ? mGetPhysicalDeviceProperties2Func
+                                                               : nullptr,
+                 mVulkanApiVersionInUse, mDeviceInfo.physdevProps, mDeviceInfo.extensions);
+-            const std::string missing = astcBc3MissingHostSupport(mode, caps);
+-            if (!missing.empty()) {
+-                GFXSTREAM_WARNING(
+-                    "MAS: ANDROID_EMU_VK_ASTC_BC3=%s not used, this GPU lacks: %s. Every ASTC "
+-                    "image is decoded to RGBA8.",
+-                    value.c_str(), missing.c_str());
+-                mode = AstcBc3Mode::Off;
+-            } else {
+-                GFXSTREAM_INFO(
+-                    "MAS: ASTC BC3 host check passed (subgroupSize=%u minSubgroupSize=%u "
+-                    "ops=0x%x BC3_SRGB=0x%x BC3_UNORM=0x%x)",
+-                    caps.subgroupSize, caps.minSubgroupSize, caps.subgroupOperations,
+-                    caps.bc3SrgbFeatures, caps.bc3UnormFeatures);
++            const std::string missing = astcBc3MissingHostSupport(setting.mode, caps);
++            if (!missing.empty()) return missing;
++            GFXSTREAM_INFO(
++                "MAS: ASTC BC3 host check passed (subgroupSize=%u minSubgroupSize=%u "
++                "ops=0x%x BC3_SRGB=0x%x BC3_UNORM=0x%x)",
++                caps.subgroupSize, caps.minSubgroupSize, caps.subgroupOperations,
++                caps.bc3SrgbFeatures, caps.bc3UnormFeatures);
++            if (!GpuDecompressionPipelineManager::astcBc3PipelineBuilds(mDvk, mDevice)) {
++                return "an AstcToBc3 compute pipeline that builds";
+             }
+-        }
++            return "";
++        };
++        std::string blocker;
++        bool hostRefused = false;
++        const AstcBc3Mode mode = resolveAstcBc3Mode(
++            setting, mAstcLdrEmulationMode == AstcEmulationMode::Gpu,
++            mFeatures.VulkanSnapshots.enabled(), hostMissing, &blocker, &hostRefused);
+         GpuDecompressionPipelineManager::setAstcBc3Mode(mode);
++        // The one line that says the mode and where it came from (problem reports go by it).
++        const std::string modeLine = astcBc3ModeLine(setting, mode, blocker);
++        if (hostRefused || setting.source == AstcBc3ModeSource::EnvUnknown) {
++            GFXSTREAM_WARNING("%s", modeLine.c_str());
++        } else {
++            GFXSTREAM_INFO("%s", modeLine.c_str());
++        }
+         // The way back for the edge blocks (astc_bc3_policy.h, AstcBc3Options).
+         const std::string edges =
+             gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES");
+@@ -1879,9 +1891,6 @@ void VkEmulation::initFeatures(Features features) {
+         if (mode == AstcBc3Mode::All) {
+             // Same line as before, so that =1 runs can be compared.
+             GFXSTREAM_INFO("MAS: GPU ASTC emulation decodes to BC3 (ANDROID_EMU_VK_ASTC_BC3)");
+-        } else if (mode != AstcBc3Mode::Off) {
+-            GFXSTREAM_INFO("MAS: GPU ASTC emulation, ANDROID_EMU_VK_ASTC_BC3=%s",
+-                           string_AstcBc3Mode(mode));
+         }
+     }
+     mEnableYcbcrEmulation = features.enableYcbcrEmulation;
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 1a7bd538..2ce04859 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -11071,12 +11071,13 @@ class VkDecoderGlobalState::Impl {
+         pFormatProp->formatProperties.bufferFeatures &= kEmulatedTextureBufferFeatureMask;
+     }
+ 
+-    // MAS local (ModAVD/ModAVD#254): keeps only the features `other` has as well.
++    // MAS local (ModAVD/ModAVD#254): keeps only the optimal tiling features `other` has as well.
++    // Only VK_IMAGE_TILING_OPTIMAL images are ever stored as BC3 (decideAstcBc3), so the linear
++    // and buffer features stay what mode 0 reports: with mode 2 the default, what a guest is
++    // told changes only where it has to.
+     static void intersectFormatProperties(VkFormatProperties* pFormatProp,
+                                           const VkFormatProperties& other) {
+-        pFormatProp->linearTilingFeatures &= other.linearTilingFeatures;
+         pFormatProp->optimalTilingFeatures &= other.optimalTilingFeatures;
+-        pFormatProp->bufferFeatures &= other.bufferFeatures;
+     }
+     static void intersectFormatProperties(VkFormatProperties2* pFormatProp,
+                                           const VkFormatProperties& other) {
