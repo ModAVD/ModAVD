@@ -6,6 +6,13 @@
 
 ![ModAVD：基于 AOSP 的安卓模拟器](assets/banner.png)
 
+[![最新版本](https://img.shields.io/github/v/release/ModAVD/ModAVD?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/ModAVD/ModAVD/releases/latest)
+[![下载量](https://img.shields.io/github/downloads/ModAVD/ModAVD/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F)](https://github.com/ModAVD/ModAVD/releases)
+[![Stars](https://img.shields.io/github/stars/ModAVD/ModAVD?style=flat)](https://github.com/ModAVD/ModAVD/stargazers)
+[![QQ 群](https://img.shields.io/badge/QQ%E7%BE%A4-1121101737-12B7F5?logo=qq&logoColor=white)](https://qm.qq.com/q/LhFTP5ii4w)
+[![Discord](https://img.shields.io/badge/Discord-%E5%8A%A0%E5%85%A5-5865F2?logo=discord&logoColor=white)](https://discord.gg/jauZQgGBH2)
+[![Discussions](https://img.shields.io/github/discussions/ModAVD/ModAVD?label=Discussions)](https://github.com/ModAVD/ModAVD/discussions)
+
 基于 AOSP Android Emulator 37.2.10 的安卓模拟器，加了一批补丁后自己编译。目前支持 Windows，以后计划支持更多平台（见 [#27](https://github.com/ModAVD/ModAVD/issues/27)）。
 
 包里带管理器 `ModAVD.exe` 和命令行 `tools\modavd.exe`，用来建实例、开机关机；也可以接入 [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS) 这类自动化工具，由它们负责实例编排和任务流程。
@@ -21,6 +28,7 @@
 - [升级](#升级)
 - [许可证与源码](#许可证与源码)
 - [反馈](#反馈)
+- [交流](#交流)
 - [隐私](#隐私)
 - [赞赏](#赞赏)
 - [免责声明](#免责声明)
@@ -106,6 +114,16 @@ Issues 是公开的，谁都能下载附件。问题包里有日志、截图，�
 - 带崩溃转储的完整问题包请发邮件到 qiyinxi@foxmail.com，邮件里写上 Issue 编号。
 
 上传前请先看文档站的[反馈问题](https://modavd.github.io/guide/feedback)。想帮忙测试、改文档或提补丁，见 [CONTRIBUTING.md](CONTRIBUTING.md) 和文档站的[参与开发](https://modavd.github.io/develop/)。
+
+## 交流
+
+- QQ 群：[1121101737](https://qm.qq.com/q/LhFTP5ii4w)，用法交流、新版本消息和测试版招募。
+- [Discord](https://discord.gg/jauZQgGBH2)：同上，中英文都可以。
+- [GitHub Discussions](https://github.com/ModAVD/ModAVD/discussions)：使用问题、想法和经验分享。
+
+确认是 bug 的，请照上面「反馈」一节在 Issues 里提，群里的消息不会被跟踪。
+
+如果 ModAVD 对你有用，欢迎点个 Star。
 
 ## 隐私
 
