@@ -1,0 +1,264 @@
+{
+  "version": "0.44.0",
+  "manager": "0.44.0",
+  "issues": [
+    {
+      "issue": 301,
+      "prs": [
+        "ModAVDManager#225"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 298,
+      "prs": [
+        "ModAVDManager#223"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 297,
+      "prs": [
+        "ModAVD#308"
+      ],
+      "kind": "close",
+      "note": "模拟器源码补丁 qemu/0.44.0 的 0118，gfxstream/0.44.0 的 0047–0050。"
+    },
+    {
+      "issue": 296,
+      "prs": [
+        "ModAVD#308"
+      ],
+      "kind": "close",
+      "note": "模拟器源码补丁 qemu/0.44.0 的 0117。"
+    },
+    {
+      "issue": 295,
+      "prs": [
+        "ModAVDManager#226"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 294,
+      "prs": [
+        "ModAVDManager#222",
+        "ModAVD#304"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 292,
+      "prs": [
+        "ModAVDManager#218"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 291,
+      "prs": [
+        "ModAVDManager#218"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 290,
+      "prs": [
+        "ModAVDManager#216"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 289,
+      "prs": [
+        "ModAVDManager#215"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 285,
+      "prs": [
+        "ModAVD#308"
+      ],
+      "kind": "close",
+      "note": "模拟器源码补丁 gfxstream/0.44.0 的 0046、0051：默认开（200 微秒），设 ANDROID_EMU_ASG_AWAKE_SPIN_US=0 关掉。"
+    },
+    {
+      "issue": 283,
+      "prs": [
+        "ModAVDManager#214",
+        "ModAVD#308"
+      ],
+      "kind": "close",
+      "note": "管理器和命令行的图标随管理器 0.44.0；模拟器窗口和任务栏的图标是模拟器源码补丁 qemu/0.44.0 的 0120。安装程序的图标（ModAVD/ModAVD#284）随安装程序发，这一版不带安装程序。"
+    },
+    {
+      "issue": 281,
+      "prs": [
+        "ModAVDManager#212",
+        "ModAVDManager#227"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 280,
+      "prs": [
+        "ModAVDManager#213"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 274,
+      "prs": [
+        "ModAVDManager#212"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 273,
+      "prs": [
+        "ModAVDManager#211"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 272,
+      "prs": [
+        "ModAVDManager#211"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 271,
+      "prs": [
+        "ModAVDManager#211"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 270,
+      "prs": [
+        "ModAVDManager#211"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 268,
+      "prs": [
+        "ModAVD#293"
+      ],
+      "kind": "keep",
+      "note": "修在安装程序（tools/installer，ModAVD/ModAVD#293）。0.44.0 不带安装程序，等安装程序发出去的那一版再关。"
+    },
+    {
+      "issue": 259,
+      "prs": [
+        "ModAVDManager#217"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 258,
+      "prs": [
+        "ModAVDManager#206"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 257,
+      "prs": [
+        "ModAVD#267"
+      ],
+      "kind": "close",
+      "note": "模拟器源码补丁 qemu/0.44.0 的 0119：Windows 上块 I/O 线程池的空闲线程不再退出。"
+    },
+    {
+      "issue": 254,
+      "prs": [
+        "ModAVD#308",
+        "ModAVDManager#219"
+      ],
+      "kind": "keep",
+      "note": "0.44.0 带了降内存的几项：qemu/0.44.0 的 0123–0126（协程栈按需提交、截图共享内存的拷贝挪到单独的线程、帧缓冲用到时才分配），gfxstream/0.44.0 的 0052–0055（线程栈只保留不提交、读回不再多分配整帧缓冲）、0085–0093（流缓冲和内存池用完缩回）、0094–0104（ASTC 按图片转成 BC3，默认开，ANDROID_EMU_VK_ASTC_BC3=0 退回）；管理器 0.44.0 在开机后 30 分钟里每分钟记内存、缺页和换页。按需提交客体内存（qemu/0.44.0 的 0127–0137）随包带上但默认关。这个 issue 继续开着。"
+    },
+    {
+      "issue": 253,
+      "prs": [
+        "ModAVDManager#204"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 250,
+      "prs": [
+        "ModAVD#256"
+      ],
+      "kind": "close",
+      "note": "模拟器源码补丁 qemu/0.44.0 的 0122（收录自 incoming/250-uia-window-name）。"
+    },
+    {
+      "issue": 249,
+      "prs": [
+        "ModAVD#255"
+      ],
+      "kind": "close",
+      "note": "模拟器源码补丁 qemu/0.44.0 的 0121（收录自 incoming/249-rotate-window-geometry）。"
+    },
+    {
+      "issue": 167,
+      "prs": [
+        "ModAVDManager#209",
+        "ModAVDManager#211",
+        "ModAVDManager#212"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 124,
+      "prs": [
+        "ModAVDManager#221",
+        "ModAVDManager#224",
+        "ModAVDManager@83a228197dfaed7e65992958edd5ce98c5a554ae",
+        "ModAVDManager@e9f5688942919c14d08f4702cd6cabd038eb9d20"
+      ],
+      "kind": "close",
+      "note": "管理器 0.44.0 起可以按实例启用 KernelSU（实验），用的是 ModAVD/ModAVDKernelSU v3.3.1-a14-6.1 的正式模块。已知问题：启用的实例关机变慢（ModAVD/ModAVD#309），系统调用变慢（ModAVD/ModAVD#311）。"
+    },
+    {
+      "issue": 102,
+      "prs": [
+        "ModAVD#287",
+        "ModAVD#310"
+      ],
+      "kind": "close",
+      "note": "执行桥伴生库 libmodavd_gate.so 按 ModAVD/ModAVD#287 重编，新的哈希由 ModAVD/ModAVD#310 固定。"
+    },
+    {
+      "issue": 41,
+      "prs": [
+        "ModAVD#308"
+      ],
+      "kind": "keep",
+      "note": "0.44.0 从上游 gfxstream 回移了 29 个提交：gfxstream/0.44.0 的 0056–0084。KHR 别名直通还没上机核，这个 issue 继续开着。"
+    }
+  ]
+}

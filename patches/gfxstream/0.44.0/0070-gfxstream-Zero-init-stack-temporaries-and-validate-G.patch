@@ -1,0 +1,398 @@
+From c421f61102b03f3b278ef340f5c3f6473cc3db34 Mon Sep 17 00:00:00 2001
+From: sergiuferentz <sergiuferentz@google.com>
+Date: Tue, 13 Oct 2026 14:21:51 +0100
+Subject: [PATCH 070/104] gfxstream: Zero-init stack temporaries and validate
+ GLES1 getter enums
+
+Validate light, face, texEnv, and texGen enums in glGetLightxv,
+glGetMaterialxv, glGetTexEnvxv, glGetTexParameterxv, and glGetTexGenxvOES,
+and zero-initialize stack temporary arrays so early returns on invalid
+enums do not leak uninitialized stack memory.
+
+Also fix the switch fallthrough in glGetLightxv so 1-component queries
+do not overwrite params[1], convert glGetMaterialxv outputs with F2X,
+and avoid over-reading params in glMaterialxv for GL_SHININESS.
+
+Bug: 514120837
+Test: bazel test @gfxstream//host:gfxstream_framebuffer_tests --test_filter=*GetLightAndMaterial*
+Change-Id: I6f06a730f579f3bf521e146464ee7cec0bfc4d5e
+(cherry picked from commit cfc4807ca53ee104eeefb6f46e7dde910194ee24)
+---
+ host/frame_buffer_unittest.cpp                | 86 +++++++++++++++++++
+ .../gles_cm/gles_cm_context.cpp               | 40 +++++++--
+ .../gl/glestranslator/gles_cm/gles_cm_imp.cpp | 73 +++++++++++-----
+ 3 files changed, 167 insertions(+), 32 deletions(-)
+
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index 9c07bc30..89f865b4 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -1358,6 +1358,92 @@ TEST_F(FrameBufferTest, Gles1CompressedTexSubImage2DOverflowRejected) {
+     mFb->destroyEmulatedEglWindowSurface(surface);
+ }
+ 
++TEST_F(FrameBufferTest, Gles1GetLightAndMaterialInvalidEnumDoesNotLeakStack) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    HandleType ctx1 = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_CM);
++    ASSERT_NE((HandleType)0, ctx1);
++    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    ASSERT_NE((HandleType)0, surface);
++    EXPECT_TRUE(mFb->bindContext(ctx1, surface, surface));
++
++    auto& gl1 = mRenderThreadInfo->m_glInfo->m_glDec;
++    (void)gl1.glGetError();
++
++    // Invalid light index must fail with GL_INVALID_ENUM and leave params untouched.
++    GLfixed lightParams[4] = {-12345, -12345, -12345, -12345};
++    gl1.glGetLightxv(GL_LIGHT0 + 8, GL_AMBIENT, lightParams);
++    EXPECT_EQ((GLenum)GL_INVALID_ENUM, gl1.glGetError());
++    for (int i = 0; i < 4; ++i) {
++        EXPECT_EQ(-12345, lightParams[i]);
++    }
++
++    // 1-component light query (GL_SPOT_EXPONENT) must only write params[0] and not clobber params[1].
++    gl1.glLightx(GL_LIGHT0, GL_SPOT_EXPONENT, 5 << 16);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, gl1.glGetError());
++    GLfixed spotExpAndSentinel[2] = {-1, 0x77777777};
++    gl1.glGetLightxv(GL_LIGHT0, GL_SPOT_EXPONENT, spotExpAndSentinel);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, gl1.glGetError());
++    EXPECT_EQ(5 << 16, spotExpAndSentinel[0]);
++    EXPECT_EQ(0x77777777, spotExpAndSentinel[1]);
++
++    // Invalid material face must fail with GL_INVALID_ENUM and leave params untouched.
++    GLfixed matParams[4] = {-54321, -54321, -54321, -54321};
++    gl1.glGetMaterialxv(0, GL_AMBIENT, matParams);
++    EXPECT_EQ((GLenum)GL_INVALID_ENUM, gl1.glGetError());
++    for (int i = 0; i < 4; ++i) {
++        EXPECT_EQ(-54321, matParams[i]);
++    }
++
++    // Valid glGetMaterialxv must convert floats to fixed-point via F2X.
++    gl1.glGetMaterialxv(GL_FRONT, GL_DIFFUSE, matParams);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, gl1.glGetError());
++    EXPECT_EQ(0x10000, matParams[3]);
++
++    // GL_AMBIENT_AND_DIFFUSE is not a valid getter parameter for glGetMaterial(f/x)v per
++    // Section 6.1.3 of the GLES 1.1 spec, and must fail with GL_INVALID_ENUM leaving params untouched.
++    GLfixed ambientAndDiffuseParams[4] = {-999, -999, -999, -999};
++    gl1.glGetMaterialxv(GL_FRONT, GL_AMBIENT_AND_DIFFUSE, ambientAndDiffuseParams);
++    EXPECT_EQ((GLenum)GL_INVALID_ENUM, gl1.glGetError());
++    for (int i = 0; i < 4; ++i) {
++        EXPECT_EQ(-999, ambientAndDiffuseParams[i]);
++    }
++
++    // GL_EMISSION is not a valid glLightxv parameter and must fail with GL_INVALID_ENUM without
++    // reading past a 1-element buffer.
++    GLfixed oneFixed = 0x10000;
++    gl1.glLightxv(GL_LIGHT0, GL_EMISSION, &oneFixed);
++    EXPECT_EQ((GLenum)GL_INVALID_ENUM, gl1.glGetError());
++
++    // glTexEnviv + glGetTexEnviv / glGetTexEnvfv on GL_TEXTURE_ENV_COLOR must copy all 4 elements
++    // and convert properly across int/float types.
++    GLint envColorIn[4] = {10, 20, 30, 40};
++    gl1.glTexEnviv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, envColorIn);
++    GLint envColorOutI[4] = {};
++    gl1.glGetTexEnviv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, envColorOutI);
++    for (int i = 0; i < 4; ++i) {
++        EXPECT_EQ(envColorIn[i], envColorOutI[i]);
++    }
++    GLfixed envModeX[2] = {-1, 0x55555555};
++    gl1.glGetTexEnvxv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, envModeX);
++    EXPECT_EQ((GLfixed)GL_MODULATE, envModeX[0]);
++    EXPECT_EQ(0x55555555, envModeX[1]);
++
++    // glGetTexGenxvOES / glGetTexGenfvOES on GL_TEXTURE_GEN_MODE_OES must return the unscaled
++    // enum value and only write params[0].
++    gl1.glTexGeniOES(GL_TEXTURE_GEN_STR_OES, GL_TEXTURE_GEN_MODE_OES, GL_REFLECTION_MAP_OES);
++    GLfixed texGenModeX[2] = {-1, 0x66666666};
++    gl1.glGetTexGenxvOES(GL_TEXTURE_GEN_STR_OES, GL_TEXTURE_GEN_MODE_OES, texGenModeX);
++    EXPECT_EQ((GLfixed)GL_REFLECTION_MAP_OES, texGenModeX[0]);
++    EXPECT_EQ(0x66666666, texGenModeX[1]);
++
++    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
++    mFb->destroyEmulatedEglContext(ctx1);
++    mFb->destroyEmulatedEglWindowSurface(surface);
++}
++
+ }  // namespace
+ }  // namespace host
+ }  // namespace gfxstream
+diff --git a/host/gl/glestranslator/gles_cm/gles_cm_context.cpp b/host/gl/glestranslator/gles_cm/gles_cm_context.cpp
+index 95c116d6..87654b06 100644
+--- a/host/gl/glestranslator/gles_cm/gles_cm_context.cpp
++++ b/host/gl/glestranslator/gles_cm/gles_cm_context.cpp
+@@ -1064,8 +1064,15 @@ void GLEScmContext::texEnvi(GLenum target, GLenum pname, GLint param) {
+ }
+ 
+ void GLEScmContext::texEnviv(GLenum target, GLenum pname, const GLint* params) {
+-    mTexUnitEnvs[m_activeTexture][pname].val.intVal[0] = params[0];
+-    mTexUnitEnvs[m_activeTexture][pname].type = GL_INT;
++    if (pname == GL_TEXTURE_ENV_COLOR) {
++        for (int i = 0; i < 4; i++) {
++            mTexUnitEnvs[m_activeTexture][pname].val.intVal[i] = params[i];
++            mTexUnitEnvs[m_activeTexture][pname].type = GL_INT;
++        }
++    } else {
++        mTexUnitEnvs[m_activeTexture][pname].val.intVal[0] = params[0];
++        mTexUnitEnvs[m_activeTexture][pname].type = GL_INT;
++    }
+ 
+     if (m_coreProfileEngine) {
+         core().texEnviv(target, pname, params);
+@@ -1075,7 +1082,13 @@ void GLEScmContext::texEnviv(GLenum target, GLenum pname, const GLint* params) {
+ }
+ 
+ void GLEScmContext::getTexEnvfv(GLenum env, GLenum pname, GLfloat* params) {
+-    *params = mTexUnitEnvs[m_activeTexture][pname].val.floatVal[0];
++    const auto& entry = mTexUnitEnvs[m_activeTexture][pname];
++    int count = (pname == GL_TEXTURE_ENV_COLOR) ? 4 : 1;
++    for (int i = 0; i < count; i++) {
++        params[i] = (entry.type == GL_INT)
++                        ? static_cast<GLfloat>(entry.val.intVal[i])
++                        : entry.val.floatVal[i];
++    }
+ 
+     if (m_coreProfileEngine) {
+         core().getTexEnvfv(env, pname, params);
+@@ -1085,7 +1098,13 @@ void GLEScmContext::getTexEnvfv(GLenum env, GLenum pname, GLfloat* params) {
+ }
+ 
+ void GLEScmContext::getTexEnviv(GLenum env, GLenum pname, GLint* params) {
+-    *params = mTexUnitEnvs[m_activeTexture][pname].val.intVal[0];
++    const auto& entry = mTexUnitEnvs[m_activeTexture][pname];
++    int count = (pname == GL_TEXTURE_ENV_COLOR) ? 4 : 1;
++    for (int i = 0; i < count; i++) {
++        params[i] = (entry.type == GL_FLOAT)
++                        ? static_cast<GLint>(entry.val.floatVal[i])
++                        : entry.val.intVal[i];
++    }
+ 
+     if (m_coreProfileEngine) {
+         core().getTexEnviv(env, pname, params);
+@@ -1163,7 +1182,10 @@ void GLEScmContext::texGeniv(GLenum coord, GLenum pname, const GLint* params) {
+ }
+ 
+ void GLEScmContext::getTexGeniv(GLenum coord, GLenum pname, GLint* params) {
+-    *params = mTexGens[m_activeTexture][pname].val.intVal[0];
++    const auto& entry = mTexGens[m_activeTexture][pname];
++    *params = (entry.type == GL_FLOAT)
++                  ? static_cast<GLint>(entry.val.floatVal[0])
++                  : entry.val.intVal[0];
+ 
+     if (m_coreProfileEngine) {
+         core().getTexGeniv(coord, pname, params);
+@@ -1183,10 +1205,10 @@ void GLEScmContext::getTexGeniv(GLenum coord, GLenum pname, GLint* params) {
+ }
+ 
+ void GLEScmContext::getTexGenfv(GLenum coord, GLenum pname, GLfloat* params) {
+-    params[0] = mTexGens[m_activeTexture][pname].val.floatVal[0];
+-    params[1] = mTexGens[m_activeTexture][pname].val.floatVal[1];
+-    params[2] = mTexGens[m_activeTexture][pname].val.floatVal[2];
+-    params[3] = mTexGens[m_activeTexture][pname].val.floatVal[3];
++    const auto& entry = mTexGens[m_activeTexture][pname];
++    *params = (entry.type == GL_INT)
++                  ? static_cast<GLfloat>(entry.val.intVal[0])
++                  : entry.val.floatVal[0];
+ 
+     if (m_coreProfileEngine) {
+         core().getTexGenfv(coord, pname, params);
+diff --git a/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp b/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp
+index 0a2356eb..8d97d9ab 100644
+--- a/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp
++++ b/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp
+@@ -1338,7 +1338,8 @@ GL_API void GL_APIENTRY  glGetLightfv( GLenum light, GLenum pname, GLfloat *para
+ GL_API void GL_APIENTRY  glGetLightxv( GLenum light, GLenum pname, GLfixed *params) {
+     GET_CTX_CM()
+     GLES_CM_TRACE()
+-    GLfloat tmpParams[4];
++    SET_ERROR_IF(light < GL_LIGHT0 || light >= GL_LIGHT0 + GLEScmContext::kMaxLights, GL_INVALID_ENUM);
++    GLfloat tmpParams[4] = {};
+ 
+     ctx->getLightfv(light,pname,tmpParams);
+     switch (pname){
+@@ -1350,13 +1351,14 @@ GL_API void GL_APIENTRY  glGetLightxv( GLenum light, GLenum pname, GLfixed *para
+             [[fallthrough]];
+         case GL_SPOT_DIRECTION:
+             params[2] = F2X(tmpParams[2]);
++            params[1] = F2X(tmpParams[1]);
+             [[fallthrough]];
+         case GL_SPOT_EXPONENT:
+         case GL_SPOT_CUTOFF:
+         case GL_CONSTANT_ATTENUATION:
+         case GL_LINEAR_ATTENUATION:
+         case GL_QUADRATIC_ATTENUATION:
+-            params[1] = F2X(tmpParams[1]);
++            params[0] = F2X(tmpParams[0]);
+             break;
+         default:{
+             ctx->setGLerror(GL_INVALID_ENUM);
+@@ -1364,7 +1366,6 @@ GL_API void GL_APIENTRY  glGetLightxv( GLenum light, GLenum pname, GLfixed *para
+         }
+ 
+     }
+-    params[0] = F2X(tmpParams[0]);
+ }
+ 
+ GL_API void GL_APIENTRY  glGetMaterialfv( GLenum face, GLenum pname, GLfloat *params) {
+@@ -1376,20 +1377,20 @@ GL_API void GL_APIENTRY  glGetMaterialfv( GLenum face, GLenum pname, GLfloat *pa
+ GL_API void GL_APIENTRY  glGetMaterialxv( GLenum face, GLenum pname, GLfixed *params) {
+     GET_CTX_CM()
+     GLES_CM_TRACE()
+-    GLfloat tmpParams[4];
++    SET_ERROR_IF(face != GL_FRONT && face != GL_BACK, GL_INVALID_ENUM);
++    GLfloat tmpParams[4] = {};
+     ctx->getMaterialfv(face,pname,tmpParams);
+     switch(pname){
+     case GL_AMBIENT:
+     case GL_DIFFUSE:
+     case GL_SPECULAR:
+     case GL_EMISSION:
+-    case GL_AMBIENT_AND_DIFFUSE:
+-        params[3] = tmpParams[3];
+-        params[2] = tmpParams[2];
+-        params[1] = tmpParams[1];
++        params[3] = F2X(tmpParams[3]);
++        params[2] = F2X(tmpParams[2]);
++        params[1] = F2X(tmpParams[1]);
+         [[fallthrough]];
+     case GL_SHININESS:
+-        params[0] = tmpParams[0];
++        params[0] = F2X(tmpParams[0]);
+         break;
+     default:{
+             ctx->setGLerror(GL_INVALID_ENUM);
+@@ -1417,6 +1418,7 @@ GL_API void GL_APIENTRY  glGetPointerv( GLenum pname, void **params) {
+ GL_API void GL_APIENTRY  glGetTexEnvfv( GLenum env, GLenum pname, GLfloat *params) {
+     GET_CTX_CM()
+     GLES_CM_TRACE()
++    SET_ERROR_IF(!GLEScmValidate::texEnv(env,pname),GL_INVALID_ENUM);
+ 
+     ctx->getTexEnvfv(env, pname, params);
+ }
+@@ -1424,6 +1426,7 @@ GL_API void GL_APIENTRY  glGetTexEnvfv( GLenum env, GLenum pname, GLfloat *param
+ GL_API void GL_APIENTRY  glGetTexEnviv( GLenum env, GLenum pname, GLint *params) {
+     GET_CTX_CM()
+     GLES_CM_TRACE()
++    SET_ERROR_IF(!GLEScmValidate::texEnv(env,pname),GL_INVALID_ENUM);
+ 
+     ctx->getTexEnviv(env, pname, params);
+ }
+@@ -1431,15 +1434,19 @@ GL_API void GL_APIENTRY  glGetTexEnviv( GLenum env, GLenum pname, GLint *params)
+ GL_API void GL_APIENTRY  glGetTexEnvxv( GLenum env, GLenum pname, GLfixed *params) {
+     GET_CTX_CM()
+     GLES_CM_TRACE()
+-    GLfloat tmpParams[4];
++    SET_ERROR_IF(!GLEScmValidate::texEnv(env,pname),GL_INVALID_ENUM);
++    GLfloat tmpParams[4] = {};
+ 
+     ctx->getTexEnvfv(env, pname, tmpParams);
+ 
+-    if(pname == GL_TEXTURE_ENV_MODE) {
+-        params[0] = static_cast<GLfixed>(tmpParams[0]);
+-    } else {
+-        for(int i=0 ; i < 4 ; i++)
++    if (pname == GL_TEXTURE_ENV_COLOR) {
++        for(int i = 0; i < 4; i++) {
+             params[i] = F2X(tmpParams[i]);
++        }
++    } else if (pname == GL_RGB_SCALE || pname == GL_ALPHA_SCALE) {
++        params[0] = F2X(tmpParams[0]);
++    } else {
++        params[0] = static_cast<GLfixed>(tmpParams[0]);
+     }
+ }
+ 
+@@ -1481,7 +1488,7 @@ GL_API void GL_APIENTRY  glGetTexParameterxv( GLenum target, GLenum pname, GLfix
+         params[i] = F2X(texData->crop_rect[i]);
+     }
+     else {
+-      GLfloat tmpParam;
++      GLfloat tmpParam = 0.0f;
+       ctx->dispatcher().glGetTexParameterfv(target,pname,&tmpParam);
+       params[0] = static_cast<GLfixed>(tmpParam);
+     }
+@@ -1523,7 +1530,7 @@ GL_API void GL_APIENTRY  glLightModelx( GLenum pname, GLfixed param) {
+ GL_API void GL_APIENTRY  glLightModelxv( GLenum pname, const GLfixed *params) {
+     GET_CTX_CM()
+     GLES_CM_TRACE()
+-    GLfloat tmpParams[4];
++    GLfloat tmpParams[4] = {};
+     if(pname == GL_LIGHT_MODEL_TWO_SIDE) {
+         tmpParams[0] = X2F(params[0]);
+     } else if (pname == GL_LIGHT_MODEL_AMBIENT) {
+@@ -1556,13 +1563,12 @@ GL_API void GL_APIENTRY  glLightx( GLenum light, GLenum pname, GLfixed param) {
+ GL_API void GL_APIENTRY  glLightxv( GLenum light, GLenum pname, const GLfixed *params) {
+     GET_CTX_CM()
+     GLES_CM_TRACE()
+-    GLfloat tmpParams[4];
++    GLfloat tmpParams[4] = {};
+ 
+     switch (pname) {
+         case GL_AMBIENT:
+         case GL_DIFFUSE:
+         case GL_SPECULAR:
+-        case GL_EMISSION:
+         case GL_POSITION:
+             tmpParams[3] = X2F(params[3]);
+             [[fallthrough]];
+@@ -1652,10 +1658,24 @@ GL_API void GL_APIENTRY  glMaterialx( GLenum face, GLenum pname, GLfixed param)
+ GL_API void GL_APIENTRY  glMaterialxv( GLenum face, GLenum pname, const GLfixed *params) {
+     GET_CTX_CM()
+     GLES_CM_TRACE()
+-    GLfloat tmpParams[4];
++    GLfloat tmpParams[4] = {};
+ 
+-    for(int i=0; i< 4; i++) {
+-        tmpParams[i] = X2F(params[i]);
++    switch (pname) {
++    case GL_AMBIENT:
++    case GL_DIFFUSE:
++    case GL_AMBIENT_AND_DIFFUSE:
++    case GL_SPECULAR:
++    case GL_EMISSION:
++        for (int i = 0; i < 4; i++) {
++            tmpParams[i] = X2F(params[i]);
++        }
++        break;
++    case GL_SHININESS:
++        tmpParams[0] = X2F(params[0]);
++        break;
++    default:
++        ctx->setGLerror(GL_INVALID_ENUM);
++        return;
+     }
+ 
+     ctx->materialfv(face, pname, tmpParams);
+@@ -2907,20 +2927,27 @@ GL_API void GL_APIENTRY glTexGenxvOES (GLenum coord, GLenum pname, const GLfixed
+ GL_API void GL_APIENTRY glGetTexGenfvOES (GLenum coord, GLenum pname, GLfloat *params) {
+     GET_CTX_CM()
+     GLES_CM_TRACE()
++    SET_ERROR_IF(!GLEScmValidate::texGen(coord,pname),GL_INVALID_ENUM);
+     ctx->getTexGenfv(coord, pname, params);
+ }
+ GL_API void GL_APIENTRY glGetTexGenivOES (GLenum coord, GLenum pname, GLint *params) {
+     GET_CTX_CM()
+     GLES_CM_TRACE()
++    SET_ERROR_IF(!GLEScmValidate::texGen(coord,pname),GL_INVALID_ENUM);
+     ctx->getTexGeniv(coord, pname, params);
+ }
+ 
+ GL_API void GL_APIENTRY glGetTexGenxvOES (GLenum coord, GLenum pname, GLfixed *params) {
+     GET_CTX_CM()
+     GLES_CM_TRACE()
+-    GLfloat tmpParams[1];
++    SET_ERROR_IF(!GLEScmValidate::texGen(coord,pname),GL_INVALID_ENUM);
++    GLfloat tmpParams[4] = {};
+     ctx->getTexGenfv(coord, pname, tmpParams);
+-    params[0] = F2X(tmpParams[0]);
++    if (pname == GL_TEXTURE_GEN_MODE_OES) {
++        params[0] = static_cast<GLfixed>(tmpParams[0]);
++    } else {
++        params[0] = F2X(tmpParams[0]);
++    }
+ }
+ 
+ 

@@ -1,0 +1,911 @@
+From 5af8b58054c9fafd5b6de19c4fd97bf32f14977a Mon Sep 17 00:00:00 2001
+From: sergiuferentz <sergiuferentz@google.com>
+Date: Tue, 13 Oct 2026 13:46:20 +0100
+Subject: [PATCH 068/104] gfxstream: Validate GLES1 vertex and index buffer
+ capacity on draw
+
+Add GLESpointer::getDataCapacity() and glPointSizePointerWithDataSize,
+and validate enabled vertex attribute arrays and bound IBO offsets in
+GLEScmContext::drawArrays and GLEScmContext::drawElements before
+uploading to host VBOs or converting attributes.
+
+Harden GLEScontext::convertDirect and GLEScontext::convertIndirect with
+64-bit size calculations and capacity checks against getDataCapacity().
+
+Bug: 509613847
+Bug: 509614044
+Bug: 509613534
+Test: bazel test @gfxstream//host:gfxstream_framebuffer_tests --test_filter=*Gles1*
+Change-Id: Id07687f73894d42ed075f24e1b7609b70ec70091
+(cherry picked from commit 614bd856f51b93d1838f7b03de48bcb86943be4c)
+---
+ host/frame_buffer_unittest.cpp                | 131 ++++++++++++++++++
+ .../OpenGLESDispatch/gles1_extensions.entries |   1 +
+ ..._extensions_dispatch_logging_wrappers.impl |   5 +
+ .../gles1_extensions_functions.h              |   1 +
+ ...ions_static_translator_namespaced_header.h |   1 +
+ host/gl/gles1_dec/gles_v1_decoder.cpp         |  68 ++++++++-
+ host/gl/gles1_dec/gles_v1_decoder.h           |   2 +
+ .../gl/glestranslator/common/gles_context.cpp |  80 +++++++----
+ .../gl/glestranslator/common/gles_pointer.cpp |  14 ++
+ .../common/include/common/gles_pointer.h      |   1 +
+ .../gles_cm/core_profile_engine.cpp           |  48 +++++--
+ .../gles_cm/core_profile_engine.h             |   2 +-
+ .../gles_cm/gles_cm_context.cpp               | 117 +++++++++++++++-
+ .../glestranslator/gles_cm/gles_cm_context.h  |   1 +
+ .../gl/glestranslator/gles_cm/gles_cm_imp.cpp |  13 +-
+ 15 files changed, 442 insertions(+), 43 deletions(-)
+
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index f662e28e..b9068641 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -1095,6 +1095,105 @@ TEST_F(FrameBufferTest, DeletedVboInVertexPointerDoesNotUaf) {
+     mFb->destroyEmulatedEglWindowSurface(surface);
+ }
+ 
++TEST_F(FrameBufferTest, Gles1DrawArraysOutOfBoundsVertexPointerRejected) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    HandleType ctx1 = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_CM);
++    ASSERT_NE((HandleType)0, ctx1);
++    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    ASSERT_NE((HandleType)0, surface);
++    EXPECT_TRUE(mFb->bindContext(ctx1, surface, surface));
++
++    auto& gl1 = mRenderThreadInfo->m_glInfo->m_glDec;
++    GLfloat smallVerts[3] = {0.0f, 0.0f, 0.0f};
++    gl1.glEnableClientState(GL_VERTEX_ARRAY);
++    gl1.glVertexPointerData(&gl1, 3, GL_FLOAT, 0, smallVerts, sizeof(smallVerts));
++    (void)gl1.glGetError();
++
++    // Requesting 10000 vertices from a 1-vertex buffer must be rejected.
++    gl1.glDrawArrays(GL_TRIANGLES, 0, 10000);
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl1.glGetError());
++
++    // Negative first index must be rejected with GL_INVALID_VALUE.
++    gl1.glDrawArrays(GL_TRIANGLES, -1, 1);
++    EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl1.glGetError());
++
++    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
++    mFb->destroyEmulatedEglContext(ctx1);
++    mFb->destroyEmulatedEglWindowSurface(surface);
++}
++
++TEST_F(FrameBufferTest, Gles1DrawArraysNeededBytesExceedingInt32MaxRejected) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    HandleType ctx1 = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_CM);
++    ASSERT_NE((HandleType)0, ctx1);
++    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    ASSERT_NE((HandleType)0, surface);
++    EXPECT_TRUE(mFb->bindContext(ctx1, surface, surface));
++
++    auto& gl1 = mRenderThreadInfo->m_glInfo->m_glDec;
++    GLfloat smallVerts[6] = {
++        0.0f, 0.0f, 0.0f,
++        1.0f, 0.0f, 0.0f,
++    };
++    gl1.glEnableClientState(GL_VERTEX_ARRAY);
++    // Use a large stride (0x40000000) with a direct client pointer (capacity == 0) so that
++    // totalVerts (3) is within INT32_MAX / 16, but neededBytes ((3 - 1) * 0x40000000 + 12)
++    // exceeds INT32_MAX.
++    gl1.glVertexPointer(3, GL_FLOAT, 0x40000000, smallVerts);
++    (void)gl1.glGetError();
++
++    gl1.glDrawArrays(GL_TRIANGLES, 0, 3);
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl1.glGetError());
++
++    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
++    mFb->destroyEmulatedEglContext(ctx1);
++    mFb->destroyEmulatedEglWindowSurface(surface);
++}
++
++TEST_F(FrameBufferTest, Gles1DrawElementsOutOfBoundsIboOffsetRejected) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    HandleType ctx1 = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_CM);
++    ASSERT_NE((HandleType)0, ctx1);
++    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    ASSERT_NE((HandleType)0, surface);
++    EXPECT_TRUE(mFb->bindContext(ctx1, surface, surface));
++
++    auto& gl1 = mRenderThreadInfo->m_glInfo->m_glDec;
++    GLfloat verts[9] = {
++        0.0f, 0.0f, 0.0f,
++        1.0f, 0.0f, 0.0f,
++        0.0f, 1.0f, 0.0f,
++    };
++    gl1.glEnableClientState(GL_VERTEX_ARRAY);
++    gl1.glVertexPointerData(&gl1, 3, GL_FLOAT, 0, verts, sizeof(verts));
++
++    GLuint ibo = 0;
++    gl1.glGenBuffers(1, &ibo);
++    ASSERT_NE(0u, ibo);
++    gl1.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
++    GLushort indices[3] = {0, 1, 2};
++    gl1.glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
++    (void)gl1.glGetError();
++
++    // Out-of-bounds byte offset into the 6-byte IBO must be rejected.
++    gl1.glDrawElementsOffset(&gl1, GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, 0x100000);
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl1.glGetError());
++
++    gl1.glDeleteBuffers(1, &ibo);
++    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
++    mFb->destroyEmulatedEglContext(ctx1);
++    mFb->destroyEmulatedEglWindowSurface(surface);
++}
++
+ TEST_F(FrameBufferTest, DrawElementsDataExceedingDatalenRejected) {
+     if (!mFb->hasEmulationGl()) {
+         GTEST_SKIP() << "GL emulation not enabled.";
+@@ -1138,6 +1237,38 @@ TEST_F(FrameBufferTest, DrawElementsDataExceedingDatalenRejected) {
+     mFb->destroyEmulatedEglWindowSurface(surface);
+ }
+ 
++TEST_F(FrameBufferTest, Gles1ConvertIndirectLargeUintIndexRejected) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    HandleType ctx1 = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_CM);
++    ASSERT_NE((HandleType)0, ctx1);
++    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    ASSERT_NE((HandleType)0, surface);
++    EXPECT_TRUE(mFb->bindContext(ctx1, surface, surface));
++
++    auto& gl1 = mRenderThreadInfo->m_glInfo->m_glDec;
++    GLfixed fixedVerts[12] = {
++        0, 0, 0, 0x10000,
++        0x10000, 0, 0, 0x10000,
++        0, 0x10000, 0, 0x10000,
++    };
++    gl1.glEnableClientState(GL_VERTEX_ARRAY);
++    gl1.glVertexPointerData(&gl1, 4, GL_FIXED, 0, fixedVerts, sizeof(fixedVerts));
++    (void)gl1.glGetError();
++
++    // Index 0x40000000u would overflow 32-bit attribSize * maxElements in convertIndirect.
++    GLuint hugeIndices[3] = {0u, 1u, 0x40000000u};
++    gl1.glDrawElementsData(&gl1, GL_TRIANGLES, 3, GL_UNSIGNED_INT, hugeIndices,
++                           sizeof(hugeIndices));
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl1.glGetError());
++
++    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
++    mFb->destroyEmulatedEglContext(ctx1);
++    mFb->destroyEmulatedEglWindowSurface(surface);
++}
++
+ TEST_F(FrameBufferTest, Gles2ValidateAtt0PreDrawLargeUintIndexDoesNotOverflow) {
+     if (!mFb->hasEmulationGl()) {
+         GTEST_SKIP() << "GL emulation not enabled.";
+diff --git a/host/gl/OpenGLESDispatch/gles1_extensions.entries b/host/gl/OpenGLESDispatch/gles1_extensions.entries
+index 2a0a883c..af5e4a2e 100644
+--- a/host/gl/OpenGLESDispatch/gles1_extensions.entries
++++ b/host/gl/OpenGLESDispatch/gles1_extensions.entries
+@@ -19,6 +19,7 @@ void glColorPointerWithDataSize(GLint size, GLenum type, GLsizei stride, const G
+ void glNormalPointerWithDataSize(GLenum type, GLsizei stride, const GLvoid *pointer, GLsizei dataSize);
+ void glTexCoordPointerWithDataSize(GLint size, GLenum type, GLsizei stride, const GLvoid *pointer, GLsizei dataSize);
+ void glVertexPointerWithDataSize(GLint size, GLenum type, GLsizei stride, const GLvoid *pointer, GLsizei dataSize);
++void glPointSizePointerWithDataSize(GLenum type, GLsizei stride, const GLvoid *pointer, GLsizei dataSize);
+ void glPointSizePointerOES(GLenum type, GLsizei stride, const GLvoid *pointer);
+ void glBlendEquationSeparateOES(GLenum modeRGB, GLenum modeAlpha);
+ void glBlendFuncSeparateOES(GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha);
+diff --git a/host/gl/OpenGLESDispatch/gles1_extensions_dispatch_logging_wrappers.impl b/host/gl/OpenGLESDispatch/gles1_extensions_dispatch_logging_wrappers.impl
+index 62113066..89cea84a 100644
+--- a/host/gl/OpenGLESDispatch/gles1_extensions_dispatch_logging_wrappers.impl
++++ b/host/gl/OpenGLESDispatch/gles1_extensions_dispatch_logging_wrappers.impl
+@@ -85,6 +85,11 @@ void glVertexPointerWithDataSize_dispatchLoggingWrapper(GLint size, GLenum type,
+ 	GLDispatch::glVertexPointerWithDataSize_underlying(size, type, stride, pointer, dataSize);
+ }
+ 
++void glPointSizePointerWithDataSize_dispatchLoggingWrapper(GLenum type, GLsizei stride, const GLvoid * pointer, GLsizei dataSize) {
++	DISPATCH_DEBUG_LOG("glPointSizePointerWithDataSize(type:0x%X, stride:%d, pointer:%p, dataSize:%d)", type, stride, pointer, dataSize);
++	GLDispatch::glPointSizePointerWithDataSize_underlying(type, stride, pointer, dataSize);
++}
++
+ void glPointSizePointerOES_dispatchLoggingWrapper(GLenum type, GLsizei stride, const GLvoid * pointer) {
+ 	DISPATCH_DEBUG_LOG("glPointSizePointerOES(type:0x%X, stride:%d, pointer:%p)", type, stride, pointer);
+ 	GLDispatch::glPointSizePointerOES_underlying(type, stride, pointer);
+diff --git a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles1_extensions_functions.h b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles1_extensions_functions.h
+index f7751d8b..c1bf50ed 100644
+--- a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles1_extensions_functions.h
++++ b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles1_extensions_functions.h
+@@ -35,6 +35,7 @@
+   X(void, glNormalPointerWithDataSize, (GLenum type, GLsizei stride, const GLvoid * pointer, GLsizei dataSize), (type, stride, pointer, dataSize)) \
+   X(void, glTexCoordPointerWithDataSize, (GLint size, GLenum type, GLsizei stride, const GLvoid * pointer, GLsizei dataSize), (size, type, stride, pointer, dataSize)) \
+   X(void, glVertexPointerWithDataSize, (GLint size, GLenum type, GLsizei stride, const GLvoid * pointer, GLsizei dataSize), (size, type, stride, pointer, dataSize)) \
++  X(void, glPointSizePointerWithDataSize, (GLenum type, GLsizei stride, const GLvoid * pointer, GLsizei dataSize), (type, stride, pointer, dataSize)) \
+   X(void, glPointSizePointerOES, (GLenum type, GLsizei stride, const GLvoid * pointer), (type, stride, pointer)) \
+   X(void, glBlendEquationSeparateOES, (GLenum modeRGB, GLenum modeAlpha), (modeRGB, modeAlpha)) \
+   X(void, glBlendFuncSeparateOES, (GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha), (srcRGB, dstRGB, srcAlpha, dstAlpha)) \
+diff --git a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles1_extensions_static_translator_namespaced_header.h b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles1_extensions_static_translator_namespaced_header.h
+index 0321cf64..14091be5 100644
+--- a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles1_extensions_static_translator_namespaced_header.h
++++ b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles1_extensions_static_translator_namespaced_header.h
+@@ -35,6 +35,7 @@ GL_APICALL void GL_APIENTRY glColorPointerWithDataSize(GLint size, GLenum type,
+ GL_APICALL void GL_APIENTRY glNormalPointerWithDataSize(GLenum type, GLsizei stride, const GLvoid * pointer, GLsizei dataSize);
+ GL_APICALL void GL_APIENTRY glTexCoordPointerWithDataSize(GLint size, GLenum type, GLsizei stride, const GLvoid * pointer, GLsizei dataSize);
+ GL_APICALL void GL_APIENTRY glVertexPointerWithDataSize(GLint size, GLenum type, GLsizei stride, const GLvoid * pointer, GLsizei dataSize);
++GL_APICALL void GL_APIENTRY glPointSizePointerWithDataSize(GLenum type, GLsizei stride, const GLvoid * pointer, GLsizei dataSize);
+ GL_APICALL void GL_APIENTRY glPointSizePointerOES(GLenum type, GLsizei stride, const GLvoid * pointer);
+ GL_APICALL void GL_APIENTRY glBlendEquationSeparateOES(GLenum modeRGB, GLenum modeAlpha);
+ GL_APICALL void GL_APIENTRY glBlendFuncSeparateOES(GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha);
+diff --git a/host/gl/gles1_dec/gles_v1_decoder.cpp b/host/gl/gles1_dec/gles_v1_decoder.cpp
+index b2d08ee0..5ebf63cf 100644
+--- a/host/gl/gles1_dec/gles_v1_decoder.cpp
++++ b/host/gl/gles1_dec/gles_v1_decoder.cpp
+@@ -58,6 +58,9 @@ int gles1_decoder_extended_context::initDispatch(
+     glVertexPointerWithDataSize =
+             (glVertexPointerWithDataSize_server_proc_t)
+             getProc("glVertexPointerWithDataSize", userData);
++    glPointSizePointerWithDataSize =
++            (glPointSizePointerWithDataSize_server_proc_t)
++            getProc("glPointSizePointerWithDataSize", userData);
+     return 0;
+ }
+ 
+@@ -146,51 +149,98 @@ int GLESv1Decoder::s_glFinishRoundTrip(void *self)
+ void GLESv1Decoder::s_glVertexPointerOffset(void *self, GLint size, GLenum type, GLsizei stride, GLuint offset)
+ {
+     GLESv1Decoder *ctx = (GLESv1Decoder *)self;
++    GLint buffer = 0;
++    ctx->glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
++    if (buffer == 0) {
++        fprintf(stderr, "%s: dropping call with no GL_ARRAY_BUFFER bound\n", __func__);
++        return;
++    }
+     ctx->glVertexPointer(size, type, stride, SafePointerFromUInt(offset));
+ }
+ 
+ void GLESv1Decoder::s_glColorPointerOffset(void *self, GLint size, GLenum type, GLsizei stride, GLuint offset)
+ {
+     GLESv1Decoder *ctx = (GLESv1Decoder *)self;
++    GLint buffer = 0;
++    ctx->glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
++    if (buffer == 0) {
++        fprintf(stderr, "%s: dropping call with no GL_ARRAY_BUFFER bound\n", __func__);
++        return;
++    }
+     ctx->glColorPointer(size, type, stride, SafePointerFromUInt(offset));
+ }
+ 
+ void GLESv1Decoder::s_glTexCoordPointerOffset(void *self, GLint size, GLenum type, GLsizei stride, GLuint offset)
+ {
+     GLESv1Decoder *ctx = (GLESv1Decoder *)self;
++    GLint buffer = 0;
++    ctx->glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
++    if (buffer == 0) {
++        fprintf(stderr, "%s: dropping call with no GL_ARRAY_BUFFER bound\n", __func__);
++        return;
++    }
+     ctx->glTexCoordPointer(size, type, stride, SafePointerFromUInt(offset));
+ }
+ 
+ void GLESv1Decoder::s_glNormalPointerOffset(void *self, GLenum type, GLsizei stride, GLuint offset)
+ {
+     GLESv1Decoder *ctx = (GLESv1Decoder *)self;
++    GLint buffer = 0;
++    ctx->glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
++    if (buffer == 0) {
++        fprintf(stderr, "%s: dropping call with no GL_ARRAY_BUFFER bound\n", __func__);
++        return;
++    }
+     ctx->glNormalPointer(type, stride, SafePointerFromUInt(offset));
+ }
+ 
+ void GLESv1Decoder::s_glPointSizePointerOffset(void *self, GLenum type, GLsizei stride, GLuint offset)
+ {
+     GLESv1Decoder *ctx = (GLESv1Decoder *)self;
++    GLint buffer = 0;
++    ctx->glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
++    if (buffer == 0) {
++        fprintf(stderr, "%s: dropping call with no GL_ARRAY_BUFFER bound\n", __func__);
++        return;
++    }
+     ctx->glPointSizePointerOES(type, stride, SafePointerFromUInt(offset));
+ }
+ 
+ void GLESv1Decoder::s_glWeightPointerOffset(void * self, GLint size, GLenum type, GLsizei stride, GLuint offset)
+ {
+     GLESv1Decoder *ctx = (GLESv1Decoder *)self;
++    GLint buffer = 0;
++    ctx->glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
++    if (buffer == 0) {
++        fprintf(stderr, "%s: dropping call with no GL_ARRAY_BUFFER bound\n", __func__);
++        return;
++    }
+     ctx->glWeightPointerOES(size, type, stride, SafePointerFromUInt(offset));
+ }
+ 
+ void GLESv1Decoder::s_glMatrixIndexPointerOffset(void * self, GLint size, GLenum type, GLsizei stride, GLuint offset)
+ {
+     GLESv1Decoder *ctx = (GLESv1Decoder *)self;
++    GLint buffer = 0;
++    ctx->glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
++    if (buffer == 0) {
++        fprintf(stderr, "%s: dropping call with no GL_ARRAY_BUFFER bound\n", __func__);
++        return;
++    }
+     ctx->glMatrixIndexPointerOES(size, type, stride, SafePointerFromUInt(offset));
+ }
+ 
+ 
+ 
+ #define STORE_POINTER_DATA_OR_ABORT(location)    \
+-    if (ctx->m_contextData != NULL) {   \
++    if (ctx->m_contextData != NULL && datalen > 0) {   \
+         ctx->m_contextData->storePointerData((location), data, datalen); \
+     } else { \
++        if (ctx->m_contextData == NULL) { \
++            fprintf(stderr, "%s: dropping pointer data with null m_contextData\n", __func__); \
++        } else { \
++            fprintf(stderr, "%s: dropping pointer data with datalen 0\n", __func__); \
++        } \
+         return; \
+     }
+ 
+@@ -270,7 +320,15 @@ void GLESv1Decoder::s_glPointSizePointerData(void *self, GLenum type, GLsizei st
+ 
+     STORE_POINTER_DATA_OR_ABORT(GLDecoderContextData::POINTSIZE_LOCATION);
+ 
+-    ctx->glPointSizePointerOES(type, 0, ctx->m_contextData->pointerData(GLDecoderContextData::POINTSIZE_LOCATION));
++    if ((void*)ctx->glPointSizePointerWithDataSize != gles1_unimplemented) {
++        ctx->glPointSizePointerWithDataSize(type, 0,
++                ctx->m_contextData->pointerData(GLDecoderContextData::POINTSIZE_LOCATION),
++                datalen);
++    } else {
++        assert(0);
++        ctx->glPointSizePointerOES(type, 0,
++                ctx->m_contextData->pointerData(GLDecoderContextData::POINTSIZE_LOCATION));
++    }
+ }
+ 
+ void GLESv1Decoder::s_glWeightPointerData(void * self, GLint size, GLenum type, GLsizei stride, void * data, GLuint datalen)
+@@ -294,6 +352,12 @@ void GLESv1Decoder::s_glMatrixIndexPointerData(void * self, GLint size, GLenum t
+ void GLESv1Decoder::s_glDrawElementsOffset(void *self, GLenum mode, GLsizei count, GLenum type, GLuint offset)
+ {
+     GLESv1Decoder *ctx = (GLESv1Decoder *)self;
++    GLint buffer = 0;
++    ctx->glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &buffer);
++    if (buffer == 0) {
++        fprintf(stderr, "%s: dropping call with no GL_ELEMENT_ARRAY_BUFFER bound\n", __func__);
++        return;
++    }
+     ctx->glDrawElements(mode, count, type, SafePointerFromUInt(offset));
+ }
+ 
+diff --git a/host/gl/gles1_dec/gles_v1_decoder.h b/host/gl/gles1_dec/gles_v1_decoder.h
+index c61fb62f..5b0e65bd 100644
+--- a/host/gl/gles1_dec/gles_v1_decoder.h
++++ b/host/gl/gles1_dec/gles_v1_decoder.h
+@@ -29,12 +29,14 @@ typedef void (gles1_APIENTRY *glColorPointerWithDataSize_server_proc_t) (GLint,
+ typedef void (gles1_APIENTRY *glNormalPointerWithDataSize_server_proc_t) (GLenum, GLsizei, const GLvoid*, GLsizei);
+ typedef void (gles1_APIENTRY *glTexCoordPointerWithDataSize_server_proc_t) (GLint, GLenum, GLsizei, const GLvoid*, GLsizei);
+ typedef void (gles1_APIENTRY *glVertexPointerWithDataSize_server_proc_t) (GLint, GLenum, GLsizei, const GLvoid*, GLsizei);
++typedef void (gles1_APIENTRY *glPointSizePointerWithDataSize_server_proc_t) (GLenum, GLsizei, const GLvoid*, GLsizei);
+ 
+ struct gles1_decoder_extended_context : gles1_decoder_context_t {
+     glColorPointerWithDataSize_server_proc_t glColorPointerWithDataSize;
+     glNormalPointerWithDataSize_server_proc_t glNormalPointerWithDataSize;
+     glTexCoordPointerWithDataSize_server_proc_t glTexCoordPointerWithDataSize;
+     glVertexPointerWithDataSize_server_proc_t glVertexPointerWithDataSize;
++    glPointSizePointerWithDataSize_server_proc_t glPointSizePointerWithDataSize;
+ 
+     int initDispatch( void *(*getProc)(const char *name, void *userData), void *userData);
+ };
+diff --git a/host/gl/glestranslator/common/gles_context.cpp b/host/gl/glestranslator/common/gles_context.cpp
+index 5178f98c..deebf9c2 100644
+--- a/host/gl/glestranslator/common/gles_context.cpp
++++ b/host/gl/glestranslator/common/gles_context.cpp
+@@ -1039,10 +1039,10 @@ static void convertFixedDirectLoop(const char* dataIn,unsigned int strideIn,void
+ 
+ static void convertFixedIndirectLoop(const char* dataIn,unsigned int strideIn,void* dataOut,GLsizei count,GLenum indices_type,const GLvoid* indices,unsigned int strideOut,int attribSize) {
+     for(int i = 0 ;i < count ;i++) {
+-        GLuint index = getIndex(indices_type, indices, i);
++        size_t index = getIndex(indices_type, indices, i);
+ 
+-        const GLfixed* fixed_data = (GLfixed *)(dataIn  + index*strideIn);
+-        GLfloat* float_data = reinterpret_cast<GLfloat*>(static_cast<unsigned char*>(dataOut) + index*strideOut);
++        const GLfixed* fixed_data = (const GLfixed *)(dataIn + index * strideIn);
++        GLfloat* float_data = reinterpret_cast<GLfloat*>(static_cast<unsigned char*>(dataOut) + index * strideOut);
+ 
+         for(int j=0;j<attribSize;j++) {
+             float_data[j] = X2F(fixed_data[j]);
+@@ -1064,9 +1064,9 @@ static void convertByteDirectLoop(const char* dataIn,unsigned int strideIn,void*
+ 
+ static void convertByteIndirectLoop(const char* dataIn,unsigned int strideIn,void* dataOut,GLsizei count,GLenum indices_type,const GLvoid* indices,unsigned int strideOut,int attribSize) {
+     for(int i = 0 ;i < count ;i++) {
+-        GLuint index = getIndex(indices_type, indices, i);
+-        const GLbyte* bytes_data = (GLbyte *)(dataIn  + index*strideIn);
+-        GLshort* short_data = reinterpret_cast<GLshort*>(static_cast<unsigned char*>(dataOut) + index*strideOut);
++        size_t index = getIndex(indices_type, indices, i);
++        const GLbyte* bytes_data = (const GLbyte *)(dataIn + index * strideIn);
++        GLshort* short_data = reinterpret_cast<GLshort*>(static_cast<unsigned char*>(dataOut) + index * strideOut);
+ 
+         for(int j=0;j<attribSize;j++) {
+             short_data[j] = B2S(bytes_data[j]);
+@@ -1117,19 +1117,37 @@ int bytesRangesToIndices(RangeList& ranges,GLESpointer* p,GLuint* indices) {
+ }
+ 
+ void GLEScontext::convertDirect(GLESConversionArrays& cArrs,GLint first,GLsizei count,GLenum array_id,GLESpointer* p) {
+-
+     GLenum type    = p->getType();
+     int attribSize = p->getSize();
+-    unsigned int size = attribSize*count + first;
+-    unsigned int bytes = type == GL_FIXED ? sizeof(GLfixed):sizeof(GLbyte);
+-    cArrs.allocArr(size,type);
+-    int stride = p->getStride()?p->getStride():bytes*attribSize;
+-    const char* data = (const char*)p->getArrayData() + (first*stride);
++    if (first < 0 || count <= 0 || attribSize <= 0) {
++        cArrs.setArr(nullptr, 0, type == GL_FIXED ? GL_FLOAT : GL_SHORT);
++        return;
++    }
++    uint64_t totalVerts = static_cast<uint64_t>(first) + static_cast<uint64_t>(count);
++    uint64_t totalElems = totalVerts * static_cast<uint64_t>(attribSize);
++    unsigned int inElemBytes = (type == GL_FIXED ? sizeof(GLfixed) : sizeof(GLbyte)) * attribSize;
++    unsigned int outElemBytes = (type == GL_FIXED ? sizeof(GLfloat) : sizeof(GLshort)) * attribSize;
++    unsigned int stride = p->getStride() ? static_cast<unsigned int>(p->getStride()) : inElemBytes;
++    uint64_t neededInBytes = (totalVerts - 1) * static_cast<uint64_t>(stride) + inElemBytes;
++    const char* baseData = static_cast<const char*>(p->getData());
++    bool hasCapacityLimit = p->getAttribType() != GLESpointer::ARRAY || p->getDataCapacity() > 0;
++    if (!baseData || (hasCapacityLimit && neededInBytes > p->getDataCapacity()) ||
++        totalElems * sizeof(GLfloat) > static_cast<uint64_t>(INT32_MAX)) {
++        cArrs.setArr(nullptr, 0, type == GL_FIXED ? GL_FLOAT : GL_SHORT);
++        return;
++    }
++    cArrs.allocArr(static_cast<unsigned int>(totalElems), type);
++    if (first > 0) {
++        memset(cArrs.getCurrentData(), 0, static_cast<size_t>(first) * outElemBytes);
++    }
++    const char* data = baseData + static_cast<size_t>(first) * stride;
++    char* dataOut = static_cast<char*>(cArrs.getCurrentData()) + static_cast<size_t>(first) * outElemBytes;
++    unsigned int convertOutBytes = static_cast<unsigned int>(count) * outElemBytes;
+ 
+     if(type == GL_FIXED) {
+-        convertFixedDirectLoop(data,stride,cArrs.getCurrentData(),size*sizeof(GLfloat),attribSize*sizeof(GLfloat),attribSize);
++        convertFixedDirectLoop(data,stride,dataOut,convertOutBytes,outElemBytes,attribSize);
+     } else if(type == GL_BYTE) {
+-        convertByteDirectLoop(data,stride,cArrs.getCurrentData(),size*sizeof(GLshort),attribSize*sizeof(GLshort),attribSize);
++        convertByteDirectLoop(data,stride,dataOut,convertOutBytes,outElemBytes,attribSize);
+     }
+ }
+ 
+@@ -1157,6 +1175,9 @@ void GLEScontext::convertDirectVBO(GLESConversionArrays& cArrs,GLint first,GLsiz
+ }
+ 
+ unsigned int GLEScontext::findMaxIndex(GLsizei count,GLenum type,const GLvoid* indices) {
++    if (count <= 0) {
++        return 0;
++    }
+     // finding max index
+     if (!indices || !GLESvalidate::drawType(type)) {
+         GFXSTREAM_ERROR("%s called with invalid arguments (%d, %u, %p)", __func__, count, type,
+@@ -1186,19 +1207,30 @@ unsigned int GLEScontext::findMaxIndex(GLsizei count,GLenum type,const GLvoid* i
+ 
+ void GLEScontext::convertIndirect(GLESConversionArrays& cArrs,GLsizei count,GLenum indices_type,const GLvoid* indices,GLenum array_id,GLESpointer* p) {
+     GLenum type    = p->getType();
+-    int maxElements = findMaxIndex(count,indices_type,indices) + 1;
+-
+     int attribSize = p->getSize();
+-    int size = attribSize * maxElements;
+-    unsigned int bytes = type == GL_FIXED ? sizeof(GLfixed):sizeof(GLbyte);
+-    cArrs.allocArr(size,type);
+-    int stride = p->getStride()?p->getStride():bytes*attribSize;
+-
+-    const char* data = (const char*)p->getArrayData();
++    if (count <= 0 || attribSize <= 0) {
++        cArrs.setArr(nullptr, 0, type == GL_FIXED ? GL_FLOAT : GL_SHORT);
++        return;
++    }
++    uint64_t maxElements = static_cast<uint64_t>(findMaxIndex(count, indices_type, indices)) + 1;
++    uint64_t totalElems = maxElements * static_cast<uint64_t>(attribSize);
++    unsigned int inElemBytes = (type == GL_FIXED ? sizeof(GLfixed) : sizeof(GLbyte)) * attribSize;
++    unsigned int outElemBytes = (type == GL_FIXED ? sizeof(GLfloat) : sizeof(GLshort)) * attribSize;
++    unsigned int stride = p->getStride() ? static_cast<unsigned int>(p->getStride()) : inElemBytes;
++    uint64_t neededInBytes = (maxElements - 1) * static_cast<uint64_t>(stride) + inElemBytes;
++    const char* data = static_cast<const char*>(p->getData());
++    bool hasCapacityLimit = p->getAttribType() != GLESpointer::ARRAY || p->getDataCapacity() > 0;
++    if (!data || (hasCapacityLimit && neededInBytes > p->getDataCapacity()) ||
++        totalElems * sizeof(GLfloat) > static_cast<uint64_t>(INT32_MAX)) {
++        cArrs.setArr(nullptr, 0, type == GL_FIXED ? GL_FLOAT : GL_SHORT);
++        return;
++    }
++    cArrs.allocArr(static_cast<unsigned int>(totalElems), type);
++    memset(cArrs.getCurrentData(), 0, static_cast<size_t>(maxElements) * outElemBytes);
+     if(type == GL_FIXED) {
+-        convertFixedIndirectLoop(data,stride,cArrs.getCurrentData(),count,indices_type,indices,attribSize*sizeof(GLfloat),attribSize);
++        convertFixedIndirectLoop(data,stride,cArrs.getCurrentData(),count,indices_type,indices,outElemBytes,attribSize);
+     } else if(type == GL_BYTE){
+-        convertByteIndirectLoop(data,stride,cArrs.getCurrentData(),count,indices_type,indices,attribSize*sizeof(GLshort),attribSize);
++        convertByteIndirectLoop(data,stride,cArrs.getCurrentData(),count,indices_type,indices,outElemBytes,attribSize);
+     }
+ }
+ 
+diff --git a/host/gl/glestranslator/common/gles_pointer.cpp b/host/gl/glestranslator/common/gles_pointer.cpp
+index 2c61ddc2..5776a0b2 100644
+--- a/host/gl/glestranslator/common/gles_pointer.cpp
++++ b/host/gl/glestranslator/common/gles_pointer.cpp
+@@ -64,6 +64,20 @@ const GLvoid* GLESpointer::getData() const {
+     return nullptr;
+ }
+ 
++size_t GLESpointer::getDataCapacity() const {
++    switch (m_attribType) {
++        case ARRAY:
++            return m_dataSize > 0 ? static_cast<size_t>(m_dataSize) : 0;
++        case BUFFER:
++            return (m_buffer && m_buffOffset < m_buffer->getSize())
++                           ? static_cast<size_t>(m_buffer->getSize() - m_buffOffset)
++                           : 0;
++        case VALUE:
++            return m_valueCount > 0 ? static_cast<size_t>(m_valueCount) * sizeof(GLfloat) : 0;
++    }
++    return 0;
++}
++
+ void GLESpointer::redirectPointerData() {
+     m_ownData.resize(0);
+     m_data = getBufferData();
+diff --git a/host/gl/glestranslator/common/include/common/gles_pointer.h b/host/gl/glestranslator/common/include/common/gles_pointer.h
+index 1e241121..9968fe82 100644
+--- a/host/gl/glestranslator/common/include/common/gles_pointer.h
++++ b/host/gl/glestranslator/common/include/common/gles_pointer.h
+@@ -43,6 +43,7 @@ public:
+     GLboolean getNormalized() const { return m_normalize ? GL_TRUE : GL_FALSE; }
+     const GLvoid* getData() const;
+     GLsizei getDataSize() const { return m_dataSize; }
++    size_t getDataCapacity() const;
+     unsigned int getBufferOffset() const;
+     void redirectPointerData();
+     void getBufferConversions(const RangeList& rl, RangeList& rlOut);
+diff --git a/host/gl/glestranslator/gles_cm/core_profile_engine.cpp b/host/gl/glestranslator/gles_cm/core_profile_engine.cpp
+index 417912e1..6ba21be7 100644
+--- a/host/gl/glestranslator/gles_cm/core_profile_engine.cpp
++++ b/host/gl/glestranslator/gles_cm/core_profile_engine.cpp
+@@ -389,15 +389,18 @@ size_t CoreProfileEngine::sizeOfType(GLenum type) {
+ 
+ template <class T>
+ static GLsizei sNeededVboCount(GLsizei indicesCount, const T* indices) {
++    if (indicesCount <= 0 || !indices) {
++        return 0;
++    }
+     T maxIndex = 0;
+     for (GLsizei i = 0; i < indicesCount; i++) {
+         T index = indices[i];
+         maxIndex = (index > maxIndex) ? index : maxIndex;
+     }
+-    return (GLsizei)maxIndex + 1;
++    return static_cast<GLsizei>(static_cast<uint64_t>(maxIndex) + 1);
+ }
+ 
+-void CoreProfileEngine::setupArrayForDraw(
++bool CoreProfileEngine::setupArrayForDraw(
+     GLenum arrayType,
+     GLESpointer* p,
+     GLint first, GLsizei count,
+@@ -434,12 +437,14 @@ void CoreProfileEngine::setupArrayForDraw(
+ 
+         // And send the indices
+         gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_geometryDrawState.ibo);
+-        gl.glBufferData(GL_ELEMENT_ARRAY_BUFFER, indexSize * indicesCount, indices, GL_STREAM_DRAW);
++        gl.glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(indexSize) * indicesCount, indices, GL_STREAM_DRAW);
+     } else {
+         gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+         vboCount = count;
+     }
+ 
++    uint64_t totalVerts = static_cast<uint64_t>(first) + static_cast<uint64_t>(vboCount);
++
+     if (p->isEnable()) {
+         gl.glEnableVertexAttribArray(attribNum);
+         gl.glBindBuffer(GL_ARRAY_BUFFER, getVboFor(arrayType));
+@@ -453,13 +458,25 @@ void CoreProfileEngine::setupArrayForDraw(
+         GLenum dataType = convert ? currentArr.type : p->getType();
+         GLsizei stride = convert ? currentArr.stride : p->getStride();
+ 
++        size_t elemBytes = static_cast<size_t>(size) * sizeOfType(dataType);
+         GLsizei effectiveStride =
+             stride ? stride :
+-                     (size * sizeOfType(dataType));
++                     static_cast<GLsizei>(elemBytes);
+ 
+         char* bufData = convert ? (char*)currentArr.data : (char*)p->getData();
+-        uint32_t offset = first * effectiveStride;
+-        uint32_t bufSize = offset + vboCount * effectiveStride;
++        if (!bufData) {
++            mCtx->setGLerror(GL_INVALID_OPERATION);
++            gl.glBindVertexArray(0);
++            return false;
++        }
++        GLsizeiptr bufSize = (vboCount > 0 && totalVerts > 0)
++            ? static_cast<GLsizeiptr>((totalVerts - 1) * static_cast<uint64_t>(effectiveStride) + elemBytes)
++            : 0;
++        if (bufSize > static_cast<GLsizeiptr>(INT32_MAX)) {
++            mCtx->setGLerror(GL_INVALID_OPERATION);
++            gl.glBindVertexArray(0);
++            return false;
++        }
+ 
+         gl.glBufferData(GL_ARRAY_BUFFER, bufSize, bufData, GL_STREAM_DRAW);
+ 
+@@ -491,25 +508,31 @@ void CoreProfileEngine::setupArrayForDraw(
+             switch (arrayType) {
+                 case GL_COLOR_ARRAY:
+                     size = 4;
+-                    mCtx->getColor(count, buffer);
++                    mCtx->getColor(totalVerts, buffer);
+                     break;
+                 case GL_NORMAL_ARRAY:
+                     size = 3;
+-                    mCtx->getNormal(count, buffer);
++                    mCtx->getNormal(totalVerts, buffer);
+                     break;
+                 case GL_TEXTURE_COORD_ARRAY:
+                     size = 4;
+-                    mCtx->getMultiTexCoord(count, mCtx->getActiveTextureUnit(), buffer);
++                    mCtx->getMultiTexCoord(totalVerts, mCtx->getActiveTextureUnit(), buffer);
+                     break;
+                 default:
+                     fprintf(stderr, "Error: Invalid array type %d.\n", arrayType);
+                     mCtx->setGLerror(GL_INVALID_OPERATION);
+-                    return;
++                    gl.glBindVertexArray(0);
++                    return false;
+             }
+ 
+-            // We need a buffer large enough to hold `count` copies of the vertex attributes provided
++            // We need a buffer large enough to hold `totalVerts` copies of the vertex attributes provided
+             // above.
+-            GLsizei bufSize = count * size * sizeof(float);
++            GLsizeiptr bufSize = static_cast<GLsizeiptr>(totalVerts) * size * sizeof(float);
++            if (bufSize > static_cast<GLsizeiptr>(INT32_MAX)) {
++                mCtx->setGLerror(GL_INVALID_OPERATION);
++                gl.glBindVertexArray(0);
++                return false;
++            }
+             gl.glBufferData(GL_ARRAY_BUFFER, bufSize, buffer.data(), GL_STREAM_DRAW);
+             // Stride is set to 0 to indicate that our values are tightly packed -- the driver will
+             // do the calculation.
+@@ -521,6 +544,7 @@ void CoreProfileEngine::setupArrayForDraw(
+     }
+ 
+     gl.glBindVertexArray(0);
++    return true;
+ }
+ 
+ // API
+diff --git a/host/gl/glestranslator/gles_cm/core_profile_engine.h b/host/gl/glestranslator/gles_cm/core_profile_engine.h
+index decbf483..99564169 100644
+--- a/host/gl/glestranslator/gles_cm/core_profile_engine.h
++++ b/host/gl/glestranslator/gles_cm/core_profile_engine.h
+@@ -117,7 +117,7 @@ public:
+     }
+ 
+     // Utility functions
+-    void setupArrayForDraw(GLenum arrayType, GLESpointer* p, GLint first, GLsizei count, bool isIndexed, GLenum indicesType, const GLvoid* indices);
++    bool setupArrayForDraw(GLenum arrayType, GLESpointer* p, GLint first, GLsizei count, bool isIndexed, GLenum indicesType, const GLvoid* indices);
+ 
+     void preDrawTextureUnitEmulation();
+     void postDrawTextureUnitEmulation();
+diff --git a/host/gl/glestranslator/gles_cm/gles_cm_context.cpp b/host/gl/glestranslator/gles_cm/gles_cm_context.cpp
+index 4737a48d..95c116d6 100644
+--- a/host/gl/glestranslator/gles_cm/gles_cm_context.cpp
++++ b/host/gl/glestranslator/gles_cm/gles_cm_context.cpp
+@@ -1831,8 +1831,96 @@ void GLEScmContext::color4ub(GLubyte red, GLubyte green, GLubyte blue, GLubyte a
+     }
+ }
+ 
++static size_t sGles1DataTypeSize(GLenum type) {
++    switch (type) {
++        case GL_BYTE:
++        case GL_UNSIGNED_BYTE:
++            return 1;
++        case GL_SHORT:
++        case GL_UNSIGNED_SHORT:
++        case GL_HALF_FLOAT_OES:
++            return 2;
++        case GL_INT:
++        case GL_UNSIGNED_INT:
++        case GL_FLOAT:
++        case GL_FIXED:
++        default:
++            return 4;
++    }
++}
++
++bool GLEScmContext::validateArraysForDraw(GLint first, GLsizei count, bool isIndexed, GLenum indicesType, const GLvoid* indices) {
++    if (count <= 0) {
++        return true;
++    }
++    if (!isIndexed && first < 0) {
++        setGLerror(GL_INVALID_VALUE);
++        return false;
++    }
++
++    uint64_t startVertex = isIndexed ? 0 : static_cast<uint64_t>(first);
++    uint64_t vboCount = isIndexed
++                            ? static_cast<uint64_t>(findMaxIndex(count, indicesType, indices)) + 1
++                            : static_cast<uint64_t>(count);
++    uint64_t totalVerts = startVertex + vboCount;
++    if (totalVerts == 0 || totalVerts > static_cast<uint64_t>(INT32_MAX) / 16) {
++        setGLerror(GL_INVALID_OPERATION);
++        return false;
++    }
++
++    auto validatePointer = [&](GLESpointer* p) -> bool {
++        if (!p || !p->isEnable()) {
++            return true;
++        }
++        if (p->getData() == nullptr || p->getSize() <= 0) {
++            return false;
++        }
++        uint64_t elemBytes = static_cast<uint64_t>(p->getSize()) * sGles1DataTypeSize(p->getType());
++        uint64_t inStride = p->getStride() > 0 ? static_cast<uint64_t>(p->getStride()) : elemBytes;
++        uint64_t neededBytes = (totalVerts - 1) * inStride + elemBytes;
++        if (neededBytes > static_cast<uint64_t>(INT32_MAX)) {
++            return false;
++        }
++        bool hasCapacityLimit = p->getAttribType() != GLESpointer::ARRAY || p->getDataCapacity() > 0;
++        return !hasCapacityLimit || neededBytes <= p->getDataCapacity();
++    };
++
++    const GLenum kFixedArrays[] = {
++        GL_VERTEX_ARRAY,
++        GL_NORMAL_ARRAY,
++        GL_COLOR_ARRAY,
++        GL_POINT_SIZE_ARRAY_OES,
++    };
++    for (GLenum arrId : kFixedArrays) {
++        auto it = m_currVaoState.find(arrId);
++        if (it != m_currVaoState.end() && !validatePointer(it->second)) {
++            setGLerror(GL_INVALID_OPERATION);
++            return false;
++        }
++    }
++
++    if (m_coreProfileEngine) {
++        auto it = m_currVaoState.find(GL_TEXTURE_COORD_ARRAY);
++        if (it != m_currVaoState.end() && !validatePointer(it->second)) {
++            setGLerror(GL_INVALID_OPERATION);
++            return false;
++        }
++    } else if (m_texCoords) {
++        for (int i = 0; i < kMaxTextureUnits; ++i) {
++            if (!validatePointer(&m_texCoords[i])) {
++                setGLerror(GL_INVALID_OPERATION);
++                return false;
++            }
++        }
++    }
++
++    return true;
++}
++
+ void GLEScmContext::drawArrays(GLenum mode, GLint first, GLsizei count) {
+     if (!isArrEnabled(GL_VERTEX_ARRAY)) return;
++    if (count == 0) return;
++    if (!validateArraysForDraw(first, count, false, 0, nullptr)) return;
+ 
+     drawValidate();
+ 
+@@ -1859,7 +1947,11 @@ void GLEScmContext::drawArrays(GLenum mode, GLint first, GLsizei count) {
+                 array_id == GL_COLOR_ARRAY ||
+                 array_id == GL_POINT_SIZE_ARRAY_OES ||
+                 array_id == GL_TEXTURE_COORD_ARRAY) {
+-                core().setupArrayForDraw(array_id, p, first, count, false, 0, nullptr);
++                if (!core().setupArrayForDraw(array_id, p, first, count, false, 0, nullptr)) {
++                    dispatcher().glBindBuffer(GL_ARRAY_BUFFER, prev_vbo);
++                    dispatcher().glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prev_ibo);
++                    return;
++                }
+             }
+         }
+ 
+@@ -1884,14 +1976,29 @@ void GLEScmContext::drawArrays(GLenum mode, GLint first, GLsizei count) {
+ 
+ void GLEScmContext::drawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices) {
+     if (!isArrEnabled(GL_VERTEX_ARRAY)) return;
++    if (count == 0) return;
+ 
+     drawValidate();
+ 
+     if(isBindedBuffer(GL_ELEMENT_ARRAY_BUFFER)) { // if vbo is binded take the indices from the vbo
+         const unsigned char* buf = static_cast<unsigned char *>(getBindedBuffer(GL_ELEMENT_ARRAY_BUFFER));
+-        indices = buf + SafeUIntFromPointer(indices);
++        GLint iboSize = 0;
++        getBufferSize(GL_ELEMENT_ARRAY_BUFFER, &iboSize);
++        uint64_t offset = SafeUIntFromPointer(indices);
++        uint64_t indexSize = (type == GL_UNSIGNED_BYTE) ? 1 : (type == GL_UNSIGNED_SHORT ? 2 : 4);
++        if (!buf || iboSize < 0 || offset > static_cast<uint64_t>(iboSize) ||
++            static_cast<uint64_t>(count) * indexSize > static_cast<uint64_t>(iboSize) - offset) {
++            setGLerror(GL_INVALID_OPERATION);
++            return;
++        }
++        indices = buf + offset;
++    } else if (!indices) {
++        setGLerror(GL_INVALID_OPERATION);
++        return;
+     }
+ 
++    if (!validateArraysForDraw(0, count, true, type, indices)) return;
++
+     GLuint prev_vbo;
+     GLuint prev_ibo;
+     dispatcher().glGetIntegerv(GL_ARRAY_BUFFER_BINDING,
+@@ -1915,7 +2022,11 @@ void GLEScmContext::drawElements(GLenum mode, GLsizei count, GLenum type, const
+                 array_id == GL_COLOR_ARRAY ||
+                 array_id == GL_POINT_SIZE_ARRAY_OES ||
+                 array_id == GL_TEXTURE_COORD_ARRAY) {
+-                core().setupArrayForDraw(array_id, p, 0, count, true, type, indices);
++                if (!core().setupArrayForDraw(array_id, p, 0, count, true, type, indices)) {
++                    dispatcher().glBindBuffer(GL_ARRAY_BUFFER, prev_vbo);
++                    dispatcher().glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prev_ibo);
++                    return;
++                }
+             }
+         }
+ 
+diff --git a/host/gl/glestranslator/gles_cm/gles_cm_context.h b/host/gl/glestranslator/gles_cm/gles_cm_context.h
+index ccb68012..990363a9 100644
+--- a/host/gl/glestranslator/gles_cm/gles_cm_context.h
++++ b/host/gl/glestranslator/gles_cm/gles_cm_context.h
+@@ -197,6 +197,7 @@ protected:
+ 
+     bool needConvert(GLESConversionArrays& fArrs,GLint first,GLsizei count,GLenum type,const GLvoid* indices,bool direct,GLESpointer* p,GLenum array_id) override;
+ private:
++    bool validateArraysForDraw(GLint first, GLsizei count, bool isIndexed, GLenum indicesType, const GLvoid* indices);
+     void setupArrayPointerHelper(GLESConversionArrays& fArrs,GLint first,GLsizei count,GLenum type,const GLvoid* indices,bool direct,GLenum array_id,GLESpointer* p);
+     void setupArr(const GLvoid* arr,GLenum arrayType,GLenum dataType,GLint size,GLsizei stride,GLboolean normalized, int pointsIndex = -1, bool isInt = false);
+     void drawPoints(PointSizeIndices* points);
+diff --git a/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp b/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp
+index 887e6454..29b8f1b2 100644
+--- a/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp
++++ b/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp
+@@ -123,6 +123,8 @@ GL_API void GL_APIENTRY  glTexCoordPointerWithDataSize( GLint size, GLenum type,
+         GLsizei stride, const GLvoid *pointer, GLsizei dataSize);
+ GL_API void GL_APIENTRY  glVertexPointerWithDataSize( GLint size, GLenum type,
+         GLsizei stride, const GLvoid *pointer, GLsizei dataSize);
++GL_API void GL_APIENTRY  glPointSizePointerWithDataSize( GLenum type,
++        GLsizei stride, const GLvoid *pointer, GLsizei dataSize);
+ 
+ GL_API void GL_APIENTRY glBlendEquationOES(GLenum mode);
+ GL_API void GL_APIENTRY glBlendEquationSeparateOES (GLenum modeRGB, GLenum modeAlpha);
+@@ -316,6 +318,7 @@ static __translatorMustCastToProperFunctionPointerType getProcAddressGles1(const
+         (*s_glesExtensions)["glNormalPointerWithDataSize"] = (__translatorMustCastToProperFunctionPointerType)GLES1_NAMESPACED(glNormalPointerWithDataSize);
+         (*s_glesExtensions)["glTexCoordPointerWithDataSize"] = (__translatorMustCastToProperFunctionPointerType)GLES1_NAMESPACED(glTexCoordPointerWithDataSize);
+         (*s_glesExtensions)["glVertexPointerWithDataSize"] = (__translatorMustCastToProperFunctionPointerType)GLES1_NAMESPACED(glVertexPointerWithDataSize);
++        (*s_glesExtensions)["glPointSizePointerWithDataSize"] = (__translatorMustCastToProperFunctionPointerType)GLES1_NAMESPACED(glPointSizePointerWithDataSize);
+     }
+     __translatorMustCastToProperFunctionPointerType ret=NULL;
+     ProcTableMap::iterator val = s_glesExtensions->find(procName);
+@@ -900,7 +903,7 @@ GL_API void GL_APIENTRY  glDisableClientState( GLenum array) {
+ GL_API void GL_APIENTRY  glDrawArrays( GLenum mode, GLint first, GLsizei count) {
+     GET_CTX_CM()
+     GLES_CM_TRACE()
+-    SET_ERROR_IF(count < 0,GL_INVALID_VALUE)
++    SET_ERROR_IF(first < 0 || count < 0,GL_INVALID_VALUE)
+     SET_ERROR_IF(!GLEScmValidate::drawMode(mode),GL_INVALID_ENUM)
+ 
+     ctx->drawArrays(mode, first, count);
+@@ -1786,6 +1789,14 @@ GL_API void GL_APIENTRY  glPointSizePointerOES( GLenum type, GLsizei stride, con
+     ctx->setPointer(GL_POINT_SIZE_ARRAY_OES,1,type,stride,pointer, 0);
+ }
+ 
++GL_API void GL_APIENTRY  glPointSizePointerWithDataSize( GLenum type, GLsizei stride, const GLvoid *pointer, GLsizei dataSize) {
++    GET_CTX()
++    GLES_CM_TRACE()
++    SET_ERROR_IF(stride < 0,GL_INVALID_VALUE);
++    SET_ERROR_IF(!GLEScmValidate::pointPointerType(type),GL_INVALID_ENUM);
++    ctx->setPointer(GL_POINT_SIZE_ARRAY_OES,1,type,stride,pointer, dataSize);
++}
++
+ GL_API void GL_APIENTRY  glPointSizex( GLfixed size) {
+     GET_CTX()
+     GLES_CM_TRACE()

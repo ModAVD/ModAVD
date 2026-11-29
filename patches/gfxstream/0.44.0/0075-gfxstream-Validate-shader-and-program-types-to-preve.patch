@@ -1,0 +1,139 @@
+From c86b7a1db5e638f68c8ee69c6a711f0855ad247b Mon Sep 17 00:00:00 2001
+From: sergiuferentz <sergiuferentz@google.com>
+Date: Wed, 14 Oct 2026 16:02:54 +0100
+Subject: [PATCH 075/104] gfxstream: Validate shader and program types to
+ prevent type confusion
+
+In s_detachShader and ProgramData::postLoad, verify that looked-up
+objects in the SHADER_OR_PROGRAM namespace have type SHADER_DATA before
+casting to ShaderParser*.
+
+In s_getHostLocOrSetError, verify that the looked-up object has type
+PROGRAM_DATA before casting to ProgramData*.
+
+Bug: 511630350
+Test: bazel test @gfxstream//host:gfxstream_framebuffer_tests --test_filter=*DetachShader*
+Change-Id: I8c8a81d560f2ecf33397fe0808d1eb0f7788e12b
+(cherry picked from commit 3ffe87b92a46bd92f3b576ed7a6c25fcc319015c)
+---
+ host/frame_buffer_unittest.cpp                | 53 +++++++++++++++++++
+ .../gl/glestranslator/gles_v2/gles_v2_imp.cpp | 12 +++--
+ .../glestranslator/gles_v2/program_data.cpp   | 11 ++--
+ 3 files changed, 68 insertions(+), 8 deletions(-)
+
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index b4c74878..5af64520 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -1550,6 +1550,59 @@ TEST_F(FrameBufferTest, Gles3GetIntegeriVAndVertexAttribMaxIndexBoundsChecked) {
+     mFb->destroyEmulatedEglWindowSurface(surface);
+ }
+ 
++TEST_F(FrameBufferTest, Gles2DetachShaderWithProgramHandleDoesNotConfuseTypes) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_1);
++    ASSERT_NE((HandleType)0, ctx);
++    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    ASSERT_NE((HandleType)0, surface);
++    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
++
++    auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
++    GLuint prog1 = gl2.glCreateProgram_dec(&gl2);
++    GLuint prog2 = gl2.glCreateProgram_dec(&gl2);
++    ASSERT_NE(0u, prog1);
++    ASSERT_NE(0u, prog2);
++    (void)gl2.glGetError();
++
++    // 1. Attempting to attach a program handle as a shader must fail with GL_INVALID_OPERATION.
++    gl2.glAttachShader_dec(&gl2, prog1, prog2);
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl2.glGetError());
++
++    // 2. Attempting to detach a program handle as a shader must fail with GL_INVALID_OPERATION.
++    gl2.glDetachShader_dec(&gl2, prog1, prog2);
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl2.glGetError());
++
++    // 3. Attaching and detaching a valid shader handle exercises s_detachShader cleanly.
++    GLuint vs = gl2.glCreateShader_dec(&gl2, GL_VERTEX_SHADER);
++    ASSERT_NE(0u, vs);
++    gl2.glAttachShader_dec(&gl2, prog1, vs);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.glGetError());
++    gl2.glDetachShader_dec(&gl2, prog1, vs);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.glGetError());
++
++    // 4. Passing a shader handle instead of a program handle to program APIs must be
++    // rejected with GL_INVALID_OPERATION without type confusion.
++    gl2.glUseProgram_dec(&gl2, vs);
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl2.glGetError());
++
++    (void)gl2.glGetUniformLocation_dec(&gl2, vs, "u_test");
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl2.glGetError());
++
++    gl2.glProgramUniform1i_dec(&gl2, vs, 0, 1);
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl2.glGetError());
++
++    gl2.glDeleteShader_dec(&gl2, vs);
++    gl2.glDeleteProgram_dec(&gl2, prog1);
++    gl2.glDeleteProgram_dec(&gl2, prog2);
++    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
++    mFb->destroyEmulatedEglContext(ctx);
++    mFb->destroyEmulatedEglWindowSurface(surface);
++}
++
+ }  // namespace
+ }  // namespace host
+ }  // namespace gfxstream
+diff --git a/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp b/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp
+index e748d0b6..6b9ecf0a 100644
+--- a/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp
++++ b/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp
+@@ -445,8 +445,8 @@ static void s_detachShader(GLEScontext* ctx, GLuint program, GLuint shader) {
+     if (ctx && shader && ctx->shareGroup().get()) {
+         auto shaderData = ctx->shareGroup()->getObjectData(
+                 NamedObjectType::SHADER_OR_PROGRAM, shader);
+-        if (!shaderData) return;
+-        ShaderParser* shaderParser = (ShaderParser*)shaderData;
++        if (!shaderData || shaderData->getDataType() != SHADER_DATA) return;
++        ShaderParser* shaderParser = static_cast<ShaderParser*>(shaderData);
+         shaderParser->detachProgram(program);
+         if (shaderParser->getDeleteStatus()
+                 && !shaderParser->hasAttachedPrograms()) {
+@@ -3963,9 +3963,11 @@ static int s_getHostLocOrSetError(GLESv2Context* ctx, GLint location) {
+ static int s_getHostLocOrSetError(GLESv2Context* ctx, GLuint program,
+         GLint location) {
+     if (!ctx) return -1;
+-    ProgramData* pData = (ProgramData*)ctx->shareGroup()->getObjectDataPtr(
+-            NamedObjectType::SHADER_OR_PROGRAM, program).get();
+-    RET_AND_SET_ERROR_IF(!pData, GL_INVALID_OPERATION, -2);
++    auto objData = ctx->shareGroup()->getObjectDataPtr(
++            NamedObjectType::SHADER_OR_PROGRAM, program);
++    RET_AND_SET_ERROR_IF(!objData || objData->getDataType() != PROGRAM_DATA,
++                         GL_INVALID_OPERATION, -2);
++    ProgramData* pData = static_cast<ProgramData*>(objData.get());
+     return pData->getHostUniformLocation(location);
+ }
+ 
+diff --git a/host/gl/glestranslator/gles_v2/program_data.cpp b/host/gl/glestranslator/gles_v2/program_data.cpp
+index 95023ae5..499be018 100644
+--- a/host/gl/glestranslator/gles_v2/program_data.cpp
++++ b/host/gl/glestranslator/gles_v2/program_data.cpp
+@@ -370,9 +370,14 @@ void ProgramData::onSave(gfxstream::Stream* stream, unsigned int globalName) con
+ 
+ void ProgramData::postLoad(const getObjDataPtr_t& getObjDataPtr) {
+     for (auto& s : attachedShaders) {
+-        if (s.localName) {
+-            s.shader = (ShaderParser*)getObjDataPtr(
+-                    NamedObjectType::SHADER_OR_PROGRAM, s.localName).get();
++        if (!s.localName) continue;
++        ObjectData* od = getObjDataPtr(
++                NamedObjectType::SHADER_OR_PROGRAM, s.localName).get();
++        if (od && od->getDataType() == SHADER_DATA) {
++            s.shader = static_cast<ShaderParser*>(od);
++        } else {
++            s.shader = nullptr;
++            s.localName = 0;
+         }
+     }
+ }

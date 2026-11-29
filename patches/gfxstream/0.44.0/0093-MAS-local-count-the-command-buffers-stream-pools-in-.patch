@@ -1,0 +1,41 @@
+From cb74c90fc3e4cba8d152e8c6551537b30fd67015 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 23:22:35 +0100
+Subject: [PATCH 093/104] MAS local: count the command buffers' stream pools in
+ vkPoolBytes
+
+subDecode() (generated, vk_sub_decoder.cpp) frees its read stream's
+pool with pool->freeAll() directly instead of VulkanStream::clearPool(),
+so the storage that the per-command-buffer streams grew to never got
+into the statistics: vkPoolBytes counted them at their initial 4 KiB.
+Those streams are kept in a registry for reuse and never destroyed.
+
+on_vkQueueFlushCommandsGOOGLE() now calls readStream->accountPool()
+after subDecode(), which brings the counter up to date with what the
+pool holds (storage and kept large block). One comparison per flush
+when nothing changed. Statistics only; no change to what is allocated.
+
+Test: syntax only (vk_decoder_global_state.cpp with the release build's
+flags); the counting itself is the same accountPool() that clearPool()
+uses since the hold change.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Ide20ccca641856ea652d83d6369ddc1ada24b5b6
+---
+ host/vulkan/vk_decoder_global_state.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 3c5754f6..3b300336 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -9738,6 +9738,8 @@ class VkDecoderGlobalState::Impl {
+         VulkanMemReadingStream* readStream = readstream_VkCommandBuffer(boxed_commandBuffer);
+         subDecode(readStream, vk, apiCallHandle, boxed_commandBuffer, commandBuffer, dataSize,
+                   pData, context);
++        // MAS local (ModAVD/ModAVD#254): subDecode() frees the pool itself.
++        readStream->accountPool();
+     }
+ 
+     void on_vkQueueFlushCommandsFromAuxMemoryGOOGLE(gfxstream::base::BumpPool* pool,

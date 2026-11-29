@@ -1,0 +1,98 @@
+From 45df93a17166e6d44b8fdcf7c5ce792d051aeecc Mon Sep 17 00:00:00 2001
+From: Jason Macnak <natsu@google.com>
+Date: Mon, 12 Oct 2026 15:15:26 +0000
+Subject: [PATCH 059/104] Hold shared_ptr copies and mMutex across queue/fence
+ operations
+
+In VkDecoderGlobalState::Impl::on_vkQueueSubmit and on_vkQueueWaitIdle,
+take shared_ptr copies of queueMutex, pendingOps, and deviceOpTracker
+while holding mMutex rather than extracting raw .get() pointers that can
+dangle if another RenderThread concurrently destroys the VkDevice or
+VkInstance after mMutex is released.
+
+Similarly, in on_vkCreateFence, keep mMutex locked while calling
+deviceInfo->externalFencePool->pop(&localCreateInfo) so the unique_ptr
+owned by DeviceInfo cannot be reset concurrently.
+
+Requested by kocdemir@google.com.
+
+Bug: 509611213
+Test: Presubmit
+ORIGINAL_AUTHOR=kocdemir
+Change-Id: I165a5e94e345575eb6ec7b53105bf20e3b8ba742
+
+(cherry picked from commit c8debd3f01ba52668a642eb1f3543407c512bfbc)
+---
+ host/vulkan/vk_decoder_global_state.cpp | 20 +++++++++-----------
+ 1 file changed, 9 insertions(+), 11 deletions(-)
+
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 6c2bbc10..2747184e 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -3998,15 +3998,13 @@ class VkDecoderGlobalState::Impl {
+         if (exportSyncFd) {
+             // Remove VkExportFenceCreateInfo, since host doesn't need to create
+             // an exportable fence in this case
+-            ExternalFencePool<VulkanDispatch>* externalFencePool = nullptr;
+             vk_struct_chain_remove(exportFenceInfoPtr, &localCreateInfo);
+             {
+                 std::lock_guard<std::mutex> lock(mMutex);
+                 auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+                 if (!deviceInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
+-                externalFencePool = deviceInfo->externalFencePool.get();
++                *pFence = deviceInfo->externalFencePool->pop(&localCreateInfo);
+             }
+-            *pFence = externalFencePool->pop(&localCreateInfo);
+             if (*pFence != VK_NULL_HANDLE) {
+                 fenceReused = true;
+             }
+@@ -8082,10 +8080,10 @@ class VkDecoderGlobalState::Impl {
+         std::unordered_set<HandleType> acquiredColorBuffers;
+         std::unordered_set<HandleType> releasedColorBuffers;
+         VkDevice device = VK_NULL_HANDLE;
+-        std::mutex* queueMutex = nullptr;
+-        PhysicalQueuePendingOps* pendingOps = nullptr;
++        std::shared_ptr<std::mutex> queueMutex;
++        std::shared_ptr<PhysicalQueuePendingOps> pendingOps;
+         bool sharedQueue = false;
+-        DeviceOpTracker* deviceOpTracker = nullptr;
++        DeviceOpTrackerPtr deviceOpTracker;
+ 
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+@@ -8133,8 +8131,8 @@ class VkDecoderGlobalState::Impl {
+                 return VK_ERROR_INITIALIZATION_FAILED;
+             }
+             device = queueInfo->device;
+-            queueMutex = queueInfo->queueMutex.get();
+-            pendingOps = queueInfo->pendingOps.get();
++            queueMutex = queueInfo->queueMutex;
++            pendingOps = queueInfo->pendingOps;
+             sharedQueue = queueInfo->usingSharedPhysicalQueue;
+ 
+             auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+@@ -8143,7 +8141,7 @@ class VkDecoderGlobalState::Impl {
+                 return VK_ERROR_INITIALIZATION_FAILED;
+             }
+ 
+-            deviceOpTracker = deviceInfo->deviceOpTracker.get();
++            deviceOpTracker = deviceInfo->deviceOpTracker;
+ 
+             if (mRenderDocWithMultipleVkInstances && m_vkEmulation->supportsFrameBoundary()) {
+                 // Check if this is a frame boundary submission, only the first submit call
+@@ -8403,12 +8401,12 @@ class VkDecoderGlobalState::Impl {
+ 
+         if (!queue) return VK_SUCCESS;
+ 
+-        std::mutex* queueMutex;
++        std::shared_ptr<std::mutex> queueMutex;
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+             auto* queueInfo = gfxstream::base::find(mQueueInfo, queue);
+             if (!queueInfo) return VK_SUCCESS;
+-            queueMutex = queueInfo->queueMutex.get();
++            queueMutex = queueInfo->queueMutex;
+         }
+ 
+         // TODO(b/379862480): register and track gpu workload to wait only for the

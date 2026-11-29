@@ -1,0 +1,197 @@
+From 5808f1f49753ea29421f0529396c5dd78c3e1982 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Fri, 16 Oct 2026 11:43:15 +0100
+Subject: [PATCH 083/104] gfxstream: restore locking and ColorBuffer sweep in
+ GL thread resource drain
+
+When GL handling was moved into EmulationGl (0aa282321),
+FrameBuffer::Impl::drainGlRenderThreadResources() stopped acquiring
+FrameBuffer::Impl::m_lock and stopped calling sweepColorBuffersLocked()
+before draining thread-owned GL surfaces and contexts. In addition,
+EmulationGl::drainRenderThreadContexts() and
+EmulationGl::drainRenderThreadSurfaces() dropped their early returns on
+empty thread sets, and FrameBuffer::Impl::createEmulatedEglFenceSync()
+created and bound a fallback trivial context/surface via EmulationGl
+without acquiring m_lock or m_colorBufferMapLock.
+
+As a result:
+- Concurrent mWindows.erase() during thread teardown and
+  mWindows.find() in FrameBuffer::Impl::genHandleLocked() ->
+  EmulationGl::isHandleInUse() could race without m_lock and corrupt
+  the unordered_map buckets into a cycle.
+- Pending ColorBuffer deletions in m_outstandingMakeCurrentContextDestroys
+  were not swept when a RenderThread exited.
+- Every exiting RenderThread unnecessarily acquired
+  mContextStructureLock and bound getColorBufferContextHelper() even
+  when it owned no contexts or surfaces.
+
+Restore m_lock acquisition and sweepColorBuffersLocked() in
+FrameBuffer::Impl::drainGlRenderThreadResources(), restore the locked
+trivial context creation path in
+FrameBuffer::Impl::createEmulatedEglFenceSync() and
+FrameBuffer::Impl::createTrivialContext(), and restore early returns
+when m_contextSet or m_windowSet is empty.
+
+Bug: 574372142
+Test: OpenglRender_unittests --gtest_filter=FrameBufferTest.CleanupProcGLObjects
+Change-Id: Ic7d436618c65893714daa8ada9127daefbd86210
+
+[MAS backport: partial. The m_lock acquisition in
+drainGlRenderThreadResources() is already provided by local 087e2e4f, so
+that hunk keeps the local version and only adds sweepColorBuffersLocked().
+Taken: the ColorBuffer sweep on drain, the empty-set early returns (the
+drainRenderThreadSurfaces() check is placed by hand before the context
+bind, since the upstream context comes from 69799dc6c, not taken), and the
+locked trivial context creation path for the fence sync fallback.]
+(partially cherry picked from commit 63a4ee2880ef18516ca6de68a7f8bc94804f7469)
+---
+ host/frame_buffer.cpp          | 14 ++++++++++++++
+ host/frame_buffer_unittest.cpp | 35 ++++++++++++++++++++++++++++++++--
+ host/gl/emulation_gl.cpp       | 21 +++++++-------------
+ 3 files changed, 54 insertions(+), 16 deletions(-)
+
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+index 57be57cb..2fc48d3a 100644
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -4235,6 +4235,7 @@ void FrameBuffer::Impl::unregisterVulkanInstance(uint64_t /*id*/) const {}
+ void FrameBuffer::Impl::createTrivialContext(HandleType shared, HandleType* contextOut,
+                                              HandleType* surfOut) NO_THREAD_SAFETY_ANALYSIS {
+     AutoLock mutex(m_lock);
++    AutoLock colorBufferMapLock(m_colorBufferMapLock);
+     if (m_emulationGl) {
+         m_emulationGl->createTrivialContext(shared, contextOut, surfOut);
+     }
+@@ -4372,6 +4373,18 @@ void FrameBuffer::Impl::createEmulatedEglFenceSync(EGLenum type, int destroyWhen
+ 
+     if (m_emulationGl) {
+         if (outSync) {
++            gl::RenderThreadInfoGl* const info = gl::RenderThreadInfoGl::get();
++            if (!info) {
++                GFXSTREAM_FATAL("RenderThreadGL not available.");
++            }
++            if (!info->currContext) {
++                uint32_t syncContext;
++                uint32_t syncSurface;
++                createTrivialContext(0,  // There is no context to share.
++                                     &syncContext, &syncSurface);
++                bindContext(syncContext, syncSurface, syncSurface);
++                // This context is then cleaned up when the render thread exits.
++            }
+             *outSync = m_emulationGl->createEmulatedEglFenceSync(type, destroyWhenSignaled);
+         }
+     } else if (m_emulationVk) {
+@@ -4397,6 +4410,7 @@ void FrameBuffer::Impl::drainGlRenderThreadResources() NO_THREAD_SAFETY_ANALYSIS
+     // another thread (e.g. a ColorBuffer update from the media decoder)
+     // fails to make the context current and runs its GL calls without one.
+     AutoLock mutex(m_lock);
++    sweepColorBuffersLocked();
+     if (m_emulationGl) {
+         m_emulationGl->drainRenderThreadResources();
+     }
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index 23a9bfd5..80b0b62d 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -37,6 +37,7 @@
+ #include "gfxstream/system/System.h"
+ #include "host/gl/gles2_dec/gles2_opcodes.h"
+ #undef OP_last
++#include "host/gl/emulated_egl_fence_sync.h"
+ #include "host/gl/emulation_gl.h"
+ #include "host/gl/yuv_converter.h"
+ #include "host/vulkan/trivial_stream.h"
+@@ -1035,11 +1036,41 @@ TEST_F(FrameBufferTest, CleanupProcGLObjects) {
+     EXPECT_FALSE(mFb->getEmulationGl()->hasProcOwnedResources());
+     EXPECT_FALSE(mFb->getEmulationGl()->hasContextsOrWindowSurfaces());
+ 
+-    // Verify fallback thread context tracking when puid == 0
++    // Verify fallback thread context and surface tracking when puid == 0
+     HandleType threadContext = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_2);
+     EXPECT_NE((HandleType)0, threadContext);
++    HandleType threadSurface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    EXPECT_NE((HandleType)0, threadSurface);
+     EXPECT_TRUE(mFb->getEmulationGl()->hasContextsOrWindowSurfaces());
+-    mFb->getEmulationGl()->drainRenderThreadContexts();
++    mFb->drainGlRenderThreadResources();
++    EXPECT_FALSE(mFb->getEmulationGl()->hasContextsOrWindowSurfaces());
++}
++
++TEST_F(FrameBufferTest, CreateEmulatedEglFenceSyncWithoutCurrentContext) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    auto& glInfo = *mRenderThreadInfo->m_glInfo;
++    ASSERT_EQ(nullptr, glInfo.currContext);
++    ASSERT_FALSE(mFb->getEmulationGl()->hasContextsOrWindowSurfaces());
++
++    uint64_t sync = 0;
++    mFb->createEmulatedEglFenceSync(EGL_SYNC_FENCE_KHR, false, &sync);
++    EXPECT_NE(0u, sync);
++
++    EXPECT_NE(nullptr, glInfo.currContext);
++    EXPECT_EQ(1u, glInfo.m_contextSet.size());
++    EXPECT_EQ(1u, glInfo.m_windowSet.size());
++
++    gl::EmulatedEglFenceSync* fenceSync = gl::EmulatedEglFenceSync::getFromHandle(sync);
++    ASSERT_NE(nullptr, fenceSync);
++    fenceSync->decRef();
++
++    mFb->drainGlRenderThreadResources();
++    EXPECT_EQ(nullptr, glInfo.currContext);
++    EXPECT_TRUE(glInfo.m_contextSet.empty());
++    EXPECT_TRUE(glInfo.m_windowSet.empty());
+     EXPECT_FALSE(mFb->getEmulationGl()->hasContextsOrWindowSurfaces());
+ }
+ 
+diff --git a/host/gl/emulation_gl.cpp b/host/gl/emulation_gl.cpp
+index ba4f491e..b9179aa4 100644
+--- a/host/gl/emulation_gl.cpp
++++ b/host/gl/emulation_gl.cpp
+@@ -882,19 +882,6 @@ std::unique_ptr<EmulatedEglContext> EmulationGl::loadEmulatedEglContext(
+ }
+ 
+ uint64_t EmulationGl::createEmulatedEglFenceSync(EGLenum type, int destroyWhenSignaled) {
+-    RenderThreadInfoGl* const info = RenderThreadInfoGl::get();
+-    if (!info) {
+-        GFXSTREAM_FATAL("RenderThreadGL not available.");
+-    }
+-    if (!info->currContext) {
+-        uint32_t syncContext;
+-        uint32_t syncSurface;
+-        createTrivialContext(0,  // There is no context to share.
+-                             &syncContext, &syncSurface);
+-        bindContext(syncContext, syncSurface, syncSurface);
+-        // This context is then cleaned up when the render thread exits.
+-    }
+-
+     const bool hasNativeFence = type == EGL_SYNC_NATIVE_FENCE_ANDROID;
+     auto sync = EmulatedEglFenceSync::create(mEglDisplay, hasNativeFence, destroyWhenSignaled);
+     return sync ? (uint64_t)(uintptr_t)sync.release() : 0;
+@@ -1427,11 +1414,14 @@ void EmulationGl::getObjectCounts(size_t* contexts, size_t* windowSurfaces,
+ }
+ 
+ void EmulationGl::drainRenderThreadContexts() {
+-    gfxstream::base::AutoWriteLock contextLock(mContextStructureLock);
+     RenderThreadInfoGl* const tinfo = RenderThreadInfoGl::get();
+     if (!tinfo) {
+         GFXSTREAM_FATAL("RenderThreadGL not available.");
+     }
++    if (tinfo->m_contextSet.empty()) {
++        return;
++    }
++    gfxstream::base::AutoWriteLock contextLock(mContextStructureLock);
+     for (const HandleType contextHandle : tinfo->m_contextSet) {
+         mContexts.erase(contextHandle);
+     }
+@@ -1443,6 +1433,9 @@ void EmulationGl::drainRenderThreadSurfaces() {
+     if (!tinfo) {
+         GFXSTREAM_FATAL("RenderThreadGL not available.");
+     }
++    if (tinfo->m_windowSet.empty()) {
++        return;
++    }
+     RecursiveScopedContextBind bind(getColorBufferContextHelper());
+     for (const HandleType winHandle : tinfo->m_windowSet) {
+         const auto winIt = mWindows.find(winHandle);

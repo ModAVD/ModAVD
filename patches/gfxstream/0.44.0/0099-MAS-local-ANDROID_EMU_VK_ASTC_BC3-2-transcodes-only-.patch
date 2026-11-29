@@ -1,0 +1,203 @@
+From 97efa18fce94e1e0a954156122c7c27d429a27bf Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 23:51:05 +0100
+Subject: [PATCH 099/104] MAS local: ANDROID_EMU_VK_ASTC_BC3=2 transcodes only
+ ASTC SRGB images
+
+MAS local (ModAVD/ModAVD#254).
+
+BC3 stores the colour of a 4x4 block as BC1: two 5:6:5 endpoints and 4
+points on the line between them. Colour textures survive that: offline
+(the shader's algorithm in Python on crops of the "off" screenshots)
+35-42 dB, mean brightness within 0.6 %, chroma unchanged. Textures whose
+channels are independent data do not: terrain blend weights off by up to
+0.9 at material borders (17.5 % of the blocks of a sharp weight map off by
+more than 0.1, weights summing to 0.44-1.79), ids or layer indices in a
+5-bit channel (32 of 256 values come back exact; 99 % of the blocks across
+an id border get an id wrong), packed masks (AO error 3x that of encoding
+it alone), xyz normals (10 degrees mean). The errors come in whole 4x4
+blocks with straight edges. With =1 the ground in Arknights: Endfield
+turned from yellow gravel into stretched grey-white streaks with
+rectangular blocks and right-angled seams, some rock took another material
+and chroma halved, while corridors, characters and UI looked right. That
+matches data textures, not colour ones. The encoder itself was checked bit
+for bit and is right; a better BC1 encoder only gains 2-6 dB on such data,
+so the format, not the encoder, is the problem.
+
+Both games use a linear workflow: colour textures are ASTC SRGB, data
+textures ASTC UNORM (per-format logs of 11-28). The create info cannot tell
+UNORM colour (gamma-workflow games) from UNORM data, so =2 now transcodes
+only *_SRGB_BLOCK formats and keeps every UNORM one in RGBA8 (reason
+UnormFormat, checked first). Format queries for UNORM formats with =2 now
+report RGBA8 only; SRGB formats report RGBA8 AND BC3. =1 is unchanged.
+
+Test: every UNORM format keeps RGBA8 and every SRGB one is transcoded (as
+a plain 1024x1024 texture); a table of every format / type the games'
+logs showed (ASTC 4x4, 5x5, 6x6, 8x8 UNORM and SRGB, ASTC 4x4 UNORM 3D,
+ETC2 RGBA8 / RGB8 UNORM and SRGB) with the result of each mode and the
+output format. 15/15 pass, built by hand with the release flags; the
+changed sources pass a syntax-only compile. Not run in the emulator.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: I8f827a34e177ee04f9dd2f0341d2f1a5a4bb2364
+---
+ .../emulated_textures/astc_bc3_policy.cpp     | 19 +++++-
+ .../emulated_textures/astc_bc3_policy.h       |  5 +-
+ .../astc_bc3_policy_unittest.cpp              | 62 +++++++++++++++++++
+ 3 files changed, 82 insertions(+), 4 deletions(-)
+
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.cpp b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+index 1124aa0f..1ce6b9ff 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+@@ -169,6 +169,16 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image) {
+ 
+     // Each condition is a reason to keep RGBA8; the first one that applies is reported.
+     //
++    // UNORM: BC3 stores RGB as BC1, a line segment with 4 points per 4x4 block. Colour survives
++    // that (offline: 35-42 dB, mean brightness within 0.6 %), data with independent channels
++    // does not: terrain blend weights off by up to 0.9 at material borders, ids / layer indices
++    // in 5-bit channels (only 32 of 256 values exact), packed masks, xyz normals (10 degrees
++    // mean). With =1 the ground in Arknights: Endfield turned into grey streaks, rectangular
++    // blocks and right-angled seams, some rock got another material. Both games use a linear
++    // workflow: colour textures are SRGB, data textures UNORM (11-28 per-format logs). The
++    // create info cannot tell UNORM colour from UNORM data, so all UNORM stays RGBA8.
++    if (!isAstcLdrSrgb(image.format)) return {false, AstcBc3Reason::UnormFormat};
++    //
+     // 3D: the decompression writes the output image through createDefaultImageView(), which for
+     // a 3D image is a VK_IMAGE_VIEW_TYPE_3D view of format R32G32B32A32_UINT on the BC3 image.
+     // A non-compressed view of a BLOCK_TEXEL_VIEW_COMPATIBLE image must not be 3D
+@@ -207,8 +217,9 @@ bool astcBc3PossibleForFormat(AstcBc3Mode mode, VkFormat format) {
+         case AstcBc3Mode::Off:
+             return false;
+         case AstcBc3Mode::All:
+-        case AstcBc3Mode::ColorOnly:
+             return isAstcLdr(format);
++        case AstcBc3Mode::ColorOnly:
++            return isAstcLdrSrgb(format);
+     }
+     return false;
+ }
+@@ -220,7 +231,7 @@ const char* string_AstcBc3Mode(AstcBc3Mode mode) {
+         case AstcBc3Mode::All:
+             return "1 (every ASTC image, 0.43.0 behaviour)";
+         case AstcBc3Mode::ColorOnly:
+-            return "2 (only images safe as BC3, the rest RGBA8)";
++            return "2 (only SRGB colour textures that are safe as BC3, the rest RGBA8)";
+     }
+     return "unknown";
+ }
+@@ -234,7 +245,9 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
+         case AstcBc3Reason::ModeAll:
+             return "ANDROID_EMU_VK_ASTC_BC3=1 transcodes every ASTC image";
+         case AstcBc3Reason::Transcoded:
+-            return "plain sampled texture";
++            return "SRGB colour texture, 2D, one layer, plain sampled";
++        case AstcBc3Reason::UnormFormat:
++            return "UNORM, may hold data";
+         case AstcBc3Reason::NotImage2D:
+             return "1D or 3D image";
+         case AstcBc3Reason::MultiLayer:
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.h b/host/vulkan/emulated_textures/astc_bc3_policy.h
+index 7d23ba39..e33f6dac 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.h
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.h
+@@ -49,6 +49,7 @@ enum class AstcBc3Reason {
+     // ANDROID_EMU_VK_ASTC_BC3=2, transcoded: met every condition.
+     Transcoded,
+     // ANDROID_EMU_VK_ASTC_BC3=2, kept RGBA8 because of:
++    UnormFormat,  // ASTC *_UNORM_BLOCK: may hold data (normals, masks, weights, indices)
+     NotImage2D,  // 1D or 3D image
+     MultiLayer,  // more than one array layer (cube maps too)
+     Flags,      // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
+@@ -81,7 +82,9 @@ struct AstcBc3Decision {
+     AstcBc3Reason reason = AstcBc3Reason::NotAstc;
+ };
+ 
+-// With ColorOnly an ASTC image is transcoded only if it is a 2D image (the shader writes the BC3
++// With ColorOnly an ASTC image is transcoded only if its format is an ASTC *_SRGB_BLOCK one (the
++// game says it holds colour; UNORM images can hold data that BC3's colour half destroys), it is
++// a 2D image (the shader writes the BC3
+ // image through an R32G32B32A32_UINT view, and a non-compressed view of a block-texel-view-
+ // compatible image cannot be 3D; 1D cannot hold 4x4 blocks) with one array layer (such a view
+ // must have one layer unless maintenance6 is enabled, which the host does not do), and a plain
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+index 89cdfd07..bb753fea 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -302,12 +302,74 @@ TEST(AstcBc3Policy, EdgeBlocksKnownSizes) {
+     EXPECT_FALSE(astcBc3BlocksInsideAstcGrid({16, 16, 1}, 1, {0, 0}));
+ }
+ 
++TEST(AstcBc3Policy, ColorOnlyKeepsUnormInRgba8) {
++    for (const auto& f : allAstcFormats()) {
++        EXPECT_EQ(colorOnly(colourTexture(f.unorm)), AstcBc3Reason::UnormFormat) << f.unorm;
++        EXPECT_EQ(colorOnly(colourTexture(f.srgb)), AstcBc3Reason::Transcoded) << f.srgb;
++    }
++}
++
++// Every format / image type the 11-28 and 11-29 logs showed for Honkai: Star Rail (sr) and
++// Arknights: Endfield (ef), as the games create them (2D textures with a full mip chain), and
++// what each mode gives. ETC2 / EAC are listed because the 11-29 notes thought =1 had transcoded
++// them.
++TEST(AstcBc3Policy, FormatsSeenInTheGames) {
++    struct Case {
++        const char* seenIn;
++        VkFormat format;
++        VkImageType type;
++        bool bc3WithAll;
++        AstcBc3Reason withColorOnly;
++    };
++    const AstcBc3Reason T = AstcBc3Reason::Transcoded, U = AstcBc3Reason::UnormFormat,
++                        N = AstcBc3Reason::NotAstc, D = AstcBc3Reason::NotImage2D;
++    const Case cases[] = {
++        {"sr ef", VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_IMAGE_TYPE_2D, true, U},
++        {"sr", VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_IMAGE_TYPE_3D, true, U},
++        {"(3D SRGB)", VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_IMAGE_TYPE_3D, true, D},
++        {"ef", VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_IMAGE_TYPE_2D, true, T},
++        {"ef", VK_FORMAT_ASTC_5x5_UNORM_BLOCK, VK_IMAGE_TYPE_2D, true, U},
++        {"ef", VK_FORMAT_ASTC_5x5_SRGB_BLOCK, VK_IMAGE_TYPE_2D, true, T},
++        {"sr ef", VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_IMAGE_TYPE_2D, true, U},
++        {"sr ef", VK_FORMAT_ASTC_6x6_SRGB_BLOCK, VK_IMAGE_TYPE_2D, true, T},
++        {"sr", VK_FORMAT_ASTC_8x8_UNORM_BLOCK, VK_IMAGE_TYPE_2D, true, U},
++        {"sr", VK_FORMAT_ASTC_8x8_SRGB_BLOCK, VK_IMAGE_TYPE_2D, true, T},
++        {"sr", VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK, VK_IMAGE_TYPE_2D, false, N},
++        {"sr", VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, VK_IMAGE_TYPE_2D, false, N},
++        {"sr", VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_IMAGE_TYPE_2D, false, N},
++        {"sr", VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK, VK_IMAGE_TYPE_2D, false, N},
++    };
++    for (const auto& c : cases) {
++        auto image = colourTexture(c.format, 512, 512);
++        image.imageType = c.type;
++        if (c.type == VK_IMAGE_TYPE_3D) {
++            image.extent = {32, 32, 32};
++            image.mipLevels = 1;
++        }
++        const auto off = decideAstcBc3(AstcBc3Mode::Off, image);
++        const auto all = decideAstcBc3(AstcBc3Mode::All, image);
++        const auto two = decideAstcBc3(AstcBc3Mode::ColorOnly, image);
++        EXPECT_FALSE(off.bc3) << c.seenIn << " " << c.format;
++        EXPECT_EQ(all.bc3, c.bc3WithAll) << c.seenIn << " " << c.format;
++        EXPECT_EQ(two.reason, c.withColorOnly) << c.seenIn << " " << c.format << " " << c.type;
++        EXPECT_EQ(two.bc3, c.withColorOnly == T);
++        // The output format for each decision keeps the format's sRGB-ness.
++        if (isAstcLdr(c.format)) {
++            const bool srgb = isAstcLdrSrgb(c.format);
++            EXPECT_EQ(astcOutputFormat(c.format, two.bc3),
++                      two.bc3 ? (srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK)
++                              : (srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM));
++        }
++    }
++}
++
+ TEST(AstcBc3Policy, PossibleForFormat) {
+     for (const auto& f : allAstcFormats()) {
+         EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::Off, f.srgb));
+         EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::All, f.srgb));
+         EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::All, f.unorm));
+         EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f.srgb));
++        EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f.unorm));
+     }
+     for (VkFormat f : etc2EacFormats()) {
+         EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::All, f));

@@ -1,0 +1,116 @@
+From c47efaebcf73d86c0945181dc26c9df84bf6d7d2 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 20:21:06 +0100
+Subject: [PATCH 054/104] MAS local: after an overlapped copy, copy the newest
+ frame next
+
+ReadbackWorkerGl reads each posted frame into one of three PBOs and
+hands the previous one to a consumer in getPixels() (one frame behind,
+so the map does not wait for the readback just issued). While a copy
+runs (mIsCopying), doNextReadback() keeps mMapCopyIndex on the buffer
+being copied and reads the new frames into the other two. Only the next
+doNextReadback() outside a copy moved mMapCopyIndex forward again.
+
+Until now the screenshot shared memory was copied synchronously in the
+post path, so a post could not overlap its copy. qemu now copies on a
+thread of its own and copies again right away when frames came in
+during a copy. That second getPixels() found mMapCopyIndex still on the
+buffer it had just copied, and copied the same frame again with a new
+frame number; the newer frames only reached the shared memory with the
+next post, or the 41 ms flush.
+
+getPixels() now notes the readback count when it starts and, if
+readbacks came in by the time it ends, points mMapCopyIndex at the
+newest buffer read into other than the latest one
+(mPrevPrevReadPixelsIndex, kept by doNextReadback()). That is the frame
+a normal doNextReadback() would have picked: one behind the latest, so
+the map still does not wait for the readback just issued. The update
+happens under mLock, like every other write of mMapCopyIndex, and
+mIsCopying is cleared in the same critical section.
+
+mPrevPrevReadPixelsIndex only moves when the new readback goes to a
+different buffer than the one before: once mMapCopyIndex changes
+between two copies, two readbacks in a row can land in buffer 2, and
+"the one before the latest" would then be the latest itself.
+
+Test: a simulation of the index handling (a copy of doNextReadback()
+with one iteration, getPixels() split into start and end, and
+flushPipeline(); no GL), 2000 random interleavings of 2000 events:
+with the change, no readback targets the buffer being copied, no copy
+maps the latest readback, and every copy maps the newest buffer other
+than the latest one (except slot 3 right after a flush). Without the
+change all 2000 runs have copies of a stale buffer. The first version
+of this change, which did not skip repeated buffers, failed the
+"latest" check and was fixed before committing. readback_worker_gl.cpp
+passes a syntax-only compile with the flags of the release build. The
+emulator has not been rebuilt or run with this change.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: I10dcb5a12058622bb6609d4ecfd14af0299209e9
+---
+ host/gl/readback_worker_gl.cpp | 21 +++++++++++++++++++++
+ host/gl/readback_worker_gl.h   |  4 ++++
+ 2 files changed, 25 insertions(+)
+
+diff --git a/host/gl/readback_worker_gl.cpp b/host/gl/readback_worker_gl.cpp
+index 0f95288a..d2c2e27b 100644
+--- a/host/gl/readback_worker_gl.cpp
++++ b/host/gl/readback_worker_gl.cpp
+@@ -160,6 +160,12 @@ ReadbackWorkerGl::DoNextReadbackResult ReadbackWorkerGl::doNextReadback(uint32_t
+             readAt = r.mReadPixelsIndexOdd;
+         }
+         r.m_readbackCount++;
++        // The newest buffer other than the latest one. Two readbacks in a row
++        // can hit the same buffer (buffer 2, when getPixels() moved
++        // mMapCopyIndex between two copies), so only move it on a change.
++        if (readAt != r.mPrevReadPixelsIndex) {
++            r.mPrevPrevReadPixelsIndex = r.mPrevReadPixelsIndex;
++        }
+         r.mPrevReadPixelsIndex = readAt;
+ 
+         cb->touch();
+@@ -247,6 +253,7 @@ void ReadbackWorkerGl::getPixels(uint32_t displayId, void* buf, uint32_t bytes)
+     }
+     TrackedDisplay& display = it->second;
+     display.mIsCopying = true;
++    const uint32_t readbacksAtStart = display.m_readbackCount;
+     lock.unlock();
+ 
+     auto buffer = display.mBuffers[display.mMapCopyIndex];
+@@ -276,6 +283,20 @@ void ReadbackWorkerGl::getPixels(uint32_t displayId, void* buf, uint32_t bytes)
+ 
+     lock.lock();
+     display.mIsCopying = false;
++    // While we copied, doNextReadback() kept mMapCopyIndex on the buffer we
++    // were copying and read new frames into the other two. If frames came in,
++    // point the next copy at the newest readback that is not the latest one
++    // (the latest may still be in flight, as in the normal one-frame-behind
++    // case). Without this, a consumer that copies again right away, before the
++    // next post, would copy the same buffer a second time. That now happens
++    // whenever a copy overlaps posts, since the screenshot shared memory is
++    // copied on a thread of its own (ModAVD/ModAVD#254).
++    // mPrevPrevReadPixelsIndex is never the buffer of the latest readback
++    // (see doNextReadback()), so the copy stays one frame behind, as in the
++    // normal case.
++    if (display.m_readbackCount != readbacksAtStart) {
++        display.mMapCopyIndex = display.mPrevPrevReadPixelsIndex;
++    }
+     lock.unlock();
+ }
+ 
+diff --git a/host/gl/readback_worker_gl.h b/host/gl/readback_worker_gl.h
+index 13a4d034..a6d8fcde 100644
+--- a/host/gl/readback_worker_gl.h
++++ b/host/gl/readback_worker_gl.h
+@@ -91,6 +91,10 @@ class ReadbackWorkerGl : public ReadbackWorker {
+         uint32_t mReadPixelsIndexEven = 0;
+         uint32_t mReadPixelsIndexOdd = 1;
+         uint32_t mPrevReadPixelsIndex = 1;
++        // The newest buffer read into other than mPrevReadPixelsIndex; where
++        // getPixels() points the next copy after a copy that overlapped
++        // readbacks.
++        uint32_t mPrevPrevReadPixelsIndex = 0;
+         uint32_t mMapCopyIndex = 0;
+         bool mIsCopying = false;
+         uint32_t mBufferSize = 0;

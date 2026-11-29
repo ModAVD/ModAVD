@@ -1,0 +1,250 @@
+From 93e412c1882157d39f62378c6caab8f4c155b090 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 17:41:56 +0100
+Subject: [PATCH 051/104] MAS local: turn the ASG consumer awake spin on by
+ default (200 us)
+
+MAS local, not for upstream.
+
+ANDROID_EMU_ASG_AWAKE_SPIN_US (added as an experiment, default off) now
+defaults to 200 microseconds when it is not set. 0 turns it off and
+gives the stock reader; other values work as before, larger than 1 s
+are clamped. A value that does not start with a digit is ignored with
+a warning and the default is used (it used to mean off).
+
+Measured on one instance with Onmyoji (ModAVD/ModAVD#285): in the
+Soul menu the guest GL thread spent 58.5 % of its time sending
+ASG_NOTIFY_AVAILABLE pings with the switch off and 0.4 % at 200, and
+its CPU use went from 0.40 to 0.14 cores.
+
+The parsing moves into parseAsgAwakeSpinUs() in asg_awake.h so it can
+be tested on its own. The value is logged once per process when it is
+first read ("asg-awake: spin_us=200 (default; ...)"), so an emulator
+log shows which reader ran. gfxstream_ring_stream_unittests gets a
+test for the default, 0, clamping and junk values; its banner now
+prints the value in use, and its two runs are "not set" (awake spin)
+and "=0" (stock).
+
+Test: gfxstream_ring_stream_unittests built standalone and run 50
+times with the switch not set and with =0: 8 tests pass in both.
+address_space_graphics.cpp and ring_stream.cpp pass a syntax-only
+compile with the flags of the release build. The emulator has not been
+rebuilt or run with this change.
+
+Refs ModAVD/ModAVD#285
+
+Change-Id: Ia8784feedb3d3d9f3ae73e414b50f7222f307bcd
+---
+ host/address_space/address_space_graphics.cpp | 28 ++++++------
+ .../include/gfxstream/host/asg_awake.h        | 43 ++++++++++++++++---
+ host/ring_stream.cpp                          |  4 +-
+ host/ring_stream_unittest.cpp                 | 40 +++++++++++++++--
+ 4 files changed, 91 insertions(+), 24 deletions(-)
+
+diff --git a/host/address_space/address_space_graphics.cpp b/host/address_space/address_space_graphics.cpp
+index cda71b04..74f6136d 100644
+--- a/host/address_space/address_space_graphics.cpp
++++ b/host/address_space/address_space_graphics.cpp
+@@ -32,7 +32,7 @@
+ namespace gfxstream {
+ namespace host {
+ 
+-// MAS local experiment (ANDROID_EMU_ASG_AWAKE_SPIN_US / ANDROID_EMU_ASG_STATS),
++// MAS local (ANDROID_EMU_ASG_AWAKE_SPIN_US, on by default / ANDROID_EMU_ASG_STATS),
+ // see asg_awake.h.
+ namespace {
+ 
+@@ -41,23 +41,25 @@ std::atomic<uint64_t> sAsgAwakeSleepCount{0};
+ std::atomic<uint64_t> sAsgAwakeRecheckHitCount{0};
+ 
+ constexpr uint64_t kAsgStatsIntervalUs = 5000000ULL;
+-constexpr unsigned long kAsgAwakeSpinUsMax = 1000000UL;
+ 
+ uint32_t readAsgAwakeSpinUs() {
+     const std::string value =
+         gfxstream::base::getEnvironmentVariable("ANDROID_EMU_ASG_AWAKE_SPIN_US");
+-    if (value.empty()) {
+-        return 0;
+-    }
+-    char* end = nullptr;
+-    unsigned long parsed = strtoul(value.c_str(), &end, 10);
+-    if (end == value.c_str()) {
+-        return 0;
+-    }
+-    if (parsed > kAsgAwakeSpinUsMax) {
+-        parsed = kAsgAwakeSpinUsMax;
++    bool invalid = false;
++    const uint32_t spinUs = parseAsgAwakeSpinUs(value.c_str(), &invalid);
++    if (invalid) {
++        GFXSTREAM_WARNING("asg-awake: ignoring ANDROID_EMU_ASG_AWAKE_SPIN_US=%s, "
++                          "spin_us=%u (default)",
++                          value.c_str(), spinUs);
++    } else if (value.empty()) {
++        GFXSTREAM_INFO("asg-awake: spin_us=%u (default; ANDROID_EMU_ASG_AWAKE_SPIN_US=0 "
++                       "turns it off)",
++                       spinUs);
++    } else {
++        GFXSTREAM_INFO("asg-awake: spin_us=%u (ANDROID_EMU_ASG_AWAKE_SPIN_US=%s)%s", spinUs,
++                       value.c_str(), spinUs ? "" : ", off");
+     }
+-    return static_cast<uint32_t>(parsed);
++    return spinUs;
+ }
+ 
+ bool asgStatsEnabled() {
+diff --git a/host/address_space/include/gfxstream/host/asg_awake.h b/host/address_space/include/gfxstream/host/asg_awake.h
+index 7acd04cd..95658f62 100644
+--- a/host/address_space/include/gfxstream/host/asg_awake.h
++++ b/host/address_space/include/gfxstream/host/asg_awake.h
+@@ -15,12 +15,14 @@
+ #pragma once
+ 
+ #include <stdint.h>
++#include <stdlib.h>
+ 
+-// MAS local experiment: keep the ASG consumer "awake" (report RENDERING while
+-// it spins on an empty ring) so the guest skips ASG_NOTIFY_AVAILABLE pings.
++// MAS local: keep the ASG consumer "awake" (report RENDERING while it spins
++// on an empty ring) so the guest skips ASG_NOTIFY_AVAILABLE pings.
+ //
+-// ANDROID_EMU_ASG_AWAKE_SPIN_US=N (N > 0): spin up to N microseconds on an
+-//   empty ring before going to sleep. Unset or 0 keeps the stock behavior.
++// ANDROID_EMU_ASG_AWAKE_SPIN_US=N: spin up to N microseconds on an empty ring
++//   before going to sleep. Not set: kAsgAwakeSpinUsDefault (on). 0 keeps the
++//   stock behavior (off).
+ // ANDROID_EMU_ASG_STATS=1: log ping / sleep counters every 5 seconds
+ //   (prefix "asg-awake:").
+ // Both are read once per process.
+@@ -28,7 +30,38 @@
+ namespace gfxstream {
+ namespace host {
+ 
+-// Value of ANDROID_EMU_ASG_AWAKE_SPIN_US, 0 if unset or invalid.
++// Spin used when ANDROID_EMU_ASG_AWAKE_SPIN_US is not set.
++constexpr uint32_t kAsgAwakeSpinUsDefault = 200;
++// Larger values are clamped to this (1 s).
++constexpr uint32_t kAsgAwakeSpinUsMax = 1000000;
++
++// Turns a value of ANDROID_EMU_ASG_AWAKE_SPIN_US into the spin in
++// microseconds. nullptr or "" (not set) gives the default, "0" turns the
++// spin off, larger values are clamped to kAsgAwakeSpinUsMax. A value that
++// does not start with a digit gives the default and *invalid = true.
++inline uint32_t parseAsgAwakeSpinUs(const char* value, bool* invalid = nullptr) {
++    if (invalid) {
++        *invalid = false;
++    }
++    if (value == nullptr || value[0] == '\0') {
++        return kAsgAwakeSpinUsDefault;
++    }
++    if (value[0] < '0' || value[0] > '9') {
++        if (invalid) {
++            *invalid = true;
++        }
++        return kAsgAwakeSpinUsDefault;
++    }
++    const unsigned long long parsed = strtoull(value, nullptr, 10);
++    if (parsed > kAsgAwakeSpinUsMax) {
++        return kAsgAwakeSpinUsMax;
++    }
++    return static_cast<uint32_t>(parsed);
++}
++
++// The spin in microseconds from ANDROID_EMU_ASG_AWAKE_SPIN_US
++// (parseAsgAwakeSpinUs()); 0 means off. Read once per process, and the value
++// is logged once ("asg-awake: spin_us=...").
+ uint32_t asgAwakeSpinUs();
+ 
+ // The consumer really blocked in onUnavailableRead().
+diff --git a/host/ring_stream.cpp b/host/ring_stream.cpp
+index 18dcde4b..841fdc90 100644
+--- a/host/ring_stream.cpp
++++ b/host/ring_stream.cpp
+@@ -35,7 +35,7 @@
+ namespace gfxstream {
+ namespace {
+ 
+-// MAS local experiment (ANDROID_EMU_ASG_AWAKE_SPIN_US), see asg_awake.h.
++// MAS local (ANDROID_EMU_ASG_AWAKE_SPIN_US, on by default), see asg_awake.h.
+ // While spinning on an empty ring: read the clock every 32 spins and give up
+ // the time slice every 1024 spins; otherwise just a CPU pause.
+ constexpr uint32_t kAsgAwakeClockCheckMask = 31;
+@@ -204,7 +204,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+     uint32_t spins = 0;
+     bool inLargeXfer = true;
+ 
+-    // ANDROID_EMU_ASG_AWAKE_SPIN_US: 0 keeps the stock behavior below. N > 0
++    // ANDROID_EMU_ASG_AWAKE_SPIN_US (default 200): 0 keeps the stock behavior below. N > 0
+     // reports RENDERING (not CAN_CONSUME) while waiting so the guest does not
+     // ping after each write, spins up to N us on an empty ring, and does a
+     // NEED_NOTIFY + recheck handshake before sleeping.
+diff --git a/host/ring_stream_unittest.cpp b/host/ring_stream_unittest.cpp
+index 4f767f1a..74142219 100644
+--- a/host/ring_stream_unittest.cpp
++++ b/host/ring_stream_unittest.cpp
+@@ -31,8 +31,9 @@
+ // received Exit, the next loop pass overwrites EXIT with the waiting state
+ // before it returns (existing behavior; the guest is gone by then).
+ //
+-// Covers both reader modes: run once as is (stock), and once with
+-// ANDROID_EMU_ASG_AWAKE_SPIN_US=200 (read once per process).
++// Covers both reader modes: run once as is (awake spin, 200 us by default),
++// and once with ANDROID_EMU_ASG_AWAKE_SPIN_US=0 (stock reader). The switch is
++// read once per process.
+ 
+ #include <gtest/gtest.h>
+ 
+@@ -42,6 +43,7 @@
+ #include <condition_variable>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <deque>
+ #include <functional>
+@@ -293,8 +295,11 @@ bool FinishOrRecover(Reader* r, const char* what,
+ class RingStreamTest : public ::testing::Test {
+   protected:
+     static void SetUpTestSuite() {
+-        std::printf("[ RingStream ] ANDROID_EMU_ASG_AWAKE_SPIN_US=%u (%s reader)\n",
+-                    host::asgAwakeSpinUs(), host::asgAwakeSpinUs() ? "awake spin" : "stock");
++        const char* env = std::getenv("ANDROID_EMU_ASG_AWAKE_SPIN_US");
++        const bool set = env && env[0];
++        std::printf("[ RingStream ] spin_us=%u, %s reader (ANDROID_EMU_ASG_AWAKE_SPIN_US %s%s)\n",
++                    host::asgAwakeSpinUs(), host::asgAwakeSpinUs() ? "awake spin" : "stock",
++                    set ? "= " : "not set", set ? env : "");
+     }
+ 
+     // Abandon (leak) everything if the reader thread is stuck on it.
+@@ -538,5 +543,32 @@ TEST_F(RingStreamTest, DataQueuedBeforeDestroyIsStillRead) {
+     EXPECT_TRUE(r->patternOk());
+ }
+ 
++// ANDROID_EMU_ASG_AWAKE_SPIN_US: not set means the default spin (on), 0 is
++// off, junk falls back to the default, large values are clamped.
++TEST(AsgAwakeSpinUs, DefaultIsOnAndZeroTurnsItOff) {
++    EXPECT_EQ(200u, host::kAsgAwakeSpinUsDefault);
++
++    bool invalid = true;
++    EXPECT_EQ(host::kAsgAwakeSpinUsDefault, host::parseAsgAwakeSpinUs(nullptr, &invalid));
++    EXPECT_FALSE(invalid);
++    EXPECT_EQ(host::kAsgAwakeSpinUsDefault, host::parseAsgAwakeSpinUs("", &invalid));
++    EXPECT_FALSE(invalid);
++
++    EXPECT_EQ(0u, host::parseAsgAwakeSpinUs("0", &invalid));
++    EXPECT_FALSE(invalid);
++    EXPECT_EQ(50u, host::parseAsgAwakeSpinUs("50", &invalid));
++    EXPECT_FALSE(invalid);
++    EXPECT_EQ(200u, host::parseAsgAwakeSpinUs("200"));
++    EXPECT_EQ(host::kAsgAwakeSpinUsMax, host::parseAsgAwakeSpinUs("1000000"));
++    EXPECT_EQ(host::kAsgAwakeSpinUsMax, host::parseAsgAwakeSpinUs("99999999999999999999"));
++
++    for (const char* junk : {"off", "-5", " 7", "+1"}) {
++        invalid = false;
++        EXPECT_EQ(host::kAsgAwakeSpinUsDefault, host::parseAsgAwakeSpinUs(junk, &invalid))
++            << junk;
++        EXPECT_TRUE(invalid) << junk;
++    }
++}
++
+ }  // namespace
+ }  // namespace gfxstream

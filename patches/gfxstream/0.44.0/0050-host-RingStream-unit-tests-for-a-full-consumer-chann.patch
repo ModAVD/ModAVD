@@ -1,0 +1,254 @@
+From db5eba3dc26557e931697087129d5dad35a07096 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 17:23:39 +0100
+Subject: [PATCH 050/104] host: RingStream unit tests for a full consumer
+ channel and stray bytes
+
+The fake consumer channel now behaves like MessageChannel<ConsumerCommand,
+4>: at most 4 messages, and Exit is queued the way
+~AddressSpaceGraphicsContext now does it (trySend, dropping the oldest
+message while full, never blocking). The fake guest pings unless
+host_state is RENDERING, as the guest's AddressSpaceStream does, so the
+stock reader gets a Wakeup per chunk while it busy-waits.
+
+- DestroyWithFullChannelDuringPartialLargeXferFinishes: partial large
+  transfer with the channel full; destroy runs on its own thread and
+  must return (a blocking send times out here), then the reader must
+  finish.
+- DestroyWithStrayLargeXferBytesFinishes: bytes in the large transfer
+  ring while transfer_size is 0; type3Read() reads nothing, so only the
+  "no progress" exit check in readRaw() ends the loop.
+
+Also restore a check in DestroyDuringPartialLargeXferFinishes that a
+literal "\n" had turned into a comment.
+
+Run once as is and once with ANDROID_EMU_ASG_AWAKE_SPIN_US=200, 50
+repeats each: all 7 pass. With the old RingStream both new tests time
+out in both modes; with the "no progress" check removed only the stray
+bytes test fails; with a blocking Exit send only the full channel test
+fails.
+
+Refs ModAVD/ModAVD#297
+
+Change-Id: Iec0f1626f5beafd8c2dc8d475d267ac79ef8eb81
+---
+ host/ring_stream_unittest.cpp | 146 ++++++++++++++++++++++++++++++----
+ 1 file changed, 131 insertions(+), 15 deletions(-)
+
+diff --git a/host/ring_stream_unittest.cpp b/host/ring_stream_unittest.cpp
+index d2e439c7..4f767f1a 100644
+--- a/host/ring_stream_unittest.cpp
++++ b/host/ring_stream_unittest.cpp
+@@ -18,7 +18,8 @@
+ // before the consumer is destroyed).
+ //
+ // The "destroy" in these tests does what the emulator does when the guest
+-// closes a graphics context: queue Exit, then RenderThread::waitForFinished(),
++// closes a graphics context: queue Exit (never blocking, see
++// ~AddressSpaceGraphicsContext), then RenderThread::waitForFinished(),
+ // which calls RingStream::requestExit() and waits. Each test bounds that wait
+ // with its own timeout. If the reader is still stuck after the timeout, the
+ // test fails, unblocks it the way the guest would have (clearing
+@@ -69,24 +70,40 @@ constexpr auto kRecoverTimeout = 5s;
+ uint8_t PatternByte(size_t i) { return static_cast<uint8_t>(i % 251); }
+ 
+ // Stands in for MessageChannel<ConsumerCommand, 4> in the emulator's
+-// AddressSpaceGraphicsContext: Wakeup is sent with trySend (dropped when 4
+-// are queued), Exit is queued before destroy.
++// AddressSpaceGraphicsContext: at most 4 queued messages, Wakeup is sent with
++// trySend (dropped when 4 are queued), and the reader only takes messages
++// when it is about to sleep.
+ class FakeConsumerChannel {
+   public:
+     enum class Cmd { kWakeup, kExit };
++    static constexpr size_t kCapacity = 4;
+ 
+-    void trySendWakeup() {
++    bool trySend(Cmd cmd) {
+         std::lock_guard<std::mutex> lock(mMutex);
+-        if (mQueue.size() >= 4) return;
+-        mQueue.push_back(Cmd::kWakeup);
++        if (mQueue.size() >= kCapacity) return false;
++        mQueue.push_back(cmd);
+         mCv.notify_all();
++        return true;
+     }
+ 
+-    // Never blocks, so a stuck reader cannot hang the test thread here.
+-    void sendExit() {
++    void trySendWakeup() { (void)trySend(Cmd::kWakeup); }
++
++    bool tryReceive(Cmd* cmd) {
+         std::lock_guard<std::mutex> lock(mMutex);
+-        mQueue.push_back(Cmd::kExit);
++        if (mQueue.empty()) return false;
++        *cmd = mQueue.front();
++        mQueue.pop_front();
+         mCv.notify_all();
++        return true;
++    }
++
++    // Exit as ~AddressSpaceGraphicsContext queues it: never block (it runs
++    // with the global lock held), drop the oldest message until Exit fits.
++    void sendExit() {
++        Cmd dropped;
++        while (!trySend(Cmd::kExit)) {
++            (void)tryReceive(&dropped);
++        }
+     }
+ 
+     AsgOnUnavailableReadStatus receive() {
+@@ -96,6 +113,7 @@ class FakeConsumerChannel {
+         --mWaiters;
+         const Cmd cmd = mQueue.front();
+         mQueue.pop_front();
++        mCv.notify_all();
+         return cmd == Cmd::kExit ? AsgOnUnavailableReadStatus::kExit
+                                  : AsgOnUnavailableReadStatus::kContinue;
+     }
+@@ -105,6 +123,11 @@ class FakeConsumerChannel {
+         return mWaiters;
+     }
+ 
++    size_t size() {
++        std::lock_guard<std::mutex> lock(mMutex);
++        return mQueue.size();
++    }
++
+   private:
+     std::mutex mMutex;
+     std::condition_variable mCv;
+@@ -136,10 +159,11 @@ struct Harness {
+     }
+ 
+     // What the guest's AddressSpaceStream does after it wrote something:
+-    // ping unless the host says it is awake.
++    // ping unless host_state is RENDERING (per guest profiling it keeps
++    // pinging in CAN_CONSUME, so the stock reader gets a Wakeup per chunk
++    // while it busy-waits on a large transfer).
+     void guestNotifyIfNeeded() {
+-        const asg_host_state state = hostState();
+-        if (state != ASG_HOST_STATE_CAN_CONSUME && state != ASG_HOST_STATE_RENDERING) {
++        if (hostState() != ASG_HOST_STATE_RENDERING) {
+             channel.trySendWakeup();
+         }
+     }
+@@ -241,8 +265,8 @@ std::vector<uint8_t> MakePattern(size_t size) {
+ }
+ 
+ // What ~AddressSpaceGraphicsContext + RendererImpl::addressSpaceGraphicsConsumerDestroy
+-// do before they block: queue Exit, then RenderThread::waitForFinished()
+-// calls requestExit().
++// do before they block: queue Exit without blocking, then
++// RenderThread::waitForFinished() calls requestExit().
+ void DestroyConsumer(Harness* h) {
+     h->channel.sendExit();
+     h->stream->requestExit();
+@@ -296,7 +320,9 @@ TEST_F(RingStreamTest, DestroyDuringPartialLargeXferFinishes) {
+     h->guestWriteLarge(data.data(), kWritten);
+     // The guest is killed here: no more writes, transfer_size stays at
+     // what the host has not consumed yet.
+-    // No ASSERT before the destroy below: returning early would join a\n    // reader that is still blocked.\n    EXPECT_TRUE(r->waitReceived(kWritten, 5000ms)) << "reader got " << r->received();
++    // No ASSERT before the destroy below: returning early would join a
++    // reader that is still blocked.
++    EXPECT_TRUE(r->waitReceived(kWritten, 5000ms)) << "reader got " << r->received();
+     std::this_thread::sleep_for(20ms);  // reader now waits for the rest
+ 
+     DestroyConsumer(h.get());
+@@ -309,6 +335,96 @@ TEST_F(RingStreamTest, DestroyDuringPartialLargeXferFinishes) {
+     EXPECT_TRUE(r->patternOk());
+ }
+ 
++// Same, with the message channel full of Wakeups (the guest pinged after each
++// chunk while the reader busy-waited and took none). Queueing Exit must not
++// block the destroying thread, which holds the global lock in the emulator;
++// a blocking send there hung before requestExit() was reached.
++TEST_F(RingStreamTest, DestroyWithFullChannelDuringPartialLargeXferFinishes) {
++    auto h = std::make_unique<Harness>();
++    auto r = std::make_unique<Reader>(h.get());
++
++    constexpr uint32_t kTotal = 64 * 1024;
++    constexpr uint32_t kWritten = kTotal / 2;
++    const auto data = MakePattern(kTotal);
++
++    h->guestBeginLargeXfer(kTotal);
++    h->guestWriteLarge(data.data(), kWritten);
++    EXPECT_TRUE(r->waitReceived(kWritten, 5000ms)) << "reader got " << r->received();
++    std::this_thread::sleep_for(20ms);  // reader now waits for the rest
++    // Pings from more chunks, or from the guest's other writes.
++    while (h->channel.trySend(FakeConsumerChannel::Cmd::kWakeup)) {
++    }
++    EXPECT_EQ(FakeConsumerChannel::kCapacity, h->channel.size());
++
++    std::mutex mutex;
++    std::condition_variable cv;
++    bool destroyed = false;
++    std::thread destroyer([&] {
++        DestroyConsumer(h.get());
++        std::lock_guard<std::mutex> lock(mutex);
++        destroyed = true;
++        cv.notify_all();
++    });
++    auto waitDestroyed = [&](std::chrono::seconds t) {
++        std::unique_lock<std::mutex> lock(mutex);
++        return cv.wait_for(lock, t, [&] { return destroyed; });
++    };
++    auto unblockReader = [&] {
++        __atomic_store_n(&h->guest.ring_config->transfer_size, 0u, __ATOMIC_RELEASE);
++    };
++    if (!waitDestroyed(kExitTimeout)) {
++        ADD_FAILURE() << "queueing Exit still blocked " << kExitTimeout.count()
++                      << " s on a full channel";
++        unblockReader();  // the reader sleeps and drains the channel
++        if (!waitDestroyed(kRecoverTimeout)) {
++            ADD_FAILURE() << "destroy could not be unblocked; leaking it";
++            destroyer.detach();
++            r->detach();
++            return abandon(std::move(h), std::move(r));
++        }
++    }
++    destroyer.join();
++
++    const bool ok = FinishOrRecover(r.get(), "partial large transfer, full channel", unblockReader);
++    if (!ok) return abandon(std::move(h), std::move(r));
++
++    EXPECT_EQ(kWritten, r->received());
++    EXPECT_TRUE(r->patternOk());
++}
++
++// Bytes in the large transfer ring while transfer_size is 0 (the guest was
++// killed between writing them and announcing the size, or wrote garbage):
++// type3Read() reads nothing, so readRaw() loops on the same rings without
++// ever sleeping. Destroying the consumer must end that loop.
++TEST_F(RingStreamTest, DestroyWithStrayLargeXferBytesFinishes) {
++    auto h = std::make_unique<Harness>();
++    auto r = std::make_unique<Reader>(h.get());
++
++    const auto deadline = std::chrono::steady_clock::now() + 5s;
++    while (h->channel.waiters() == 0) {
++        if (std::chrono::steady_clock::now() > deadline) {
++            ADD_FAILURE() << "reader never went to sleep";
++            break;
++        }
++        std::this_thread::sleep_for(1ms);
++    }
++
++    constexpr uint32_t kStray = 1024;
++    const auto data = MakePattern(kStray);
++    ring_buffer_view_write(h->guest.to_host_large_xfer.ring, &h->guest.to_host_large_xfer.view,
++                           data.data(), kStray, 1);
++    h->channel.trySendWakeup();
++    std::this_thread::sleep_for(20ms);
++
++    DestroyConsumer(h.get());
++    const bool ok = FinishOrRecover(r.get(), "large xfer bytes, transfer_size 0", [&] {
++        __atomic_store_n(&h->guest.ring_config->transfer_size, kStray, __ATOMIC_RELEASE);
++    });
++    if (!ok) return abandon(std::move(h), std::move(r));
++
++    EXPECT_EQ(0u, r->received());
++}
++
+ // The guest announced a large transfer and was killed before writing the
+ // first chunk, while the reader was already past the large-transfer check
+ // in the same readRaw() call (it had slept and got a Wakeup). The awake-spin

@@ -1417,6 +1417,11 @@ def patch_platforms(path):
     return sorted(found) or ["all"]
 
 
+def platform_summary(platforms):
+    """The 平台 cell of a BASE.md directory row: each platform of the series' patches once, in order."""
+    return " / ".join(dict.fromkeys(p for item in platforms for p in item))
+
+
 def export_patches(args):
     out = Path(args.output)
     data = load(out / "snapshot.json")
@@ -1498,7 +1503,7 @@ def export_patches(args):
         lines = [f"# ModAVD {data['build']} 补丁", "", "按文件名顺序 git am --keep-cr；代码补丁许可证按所改文件的文件头。",
                  "图片和图标的版权与授权限制见仓库 README；不因代码的许可证而获得图片授权。新增补丁的许可证须在发版前逐项复核。", "",
                  "| 目录 | AOSP 仓库 | 基准 | 补丁数 | 平台 | 原分支头 |", "| --- | --- | --- | --- | --- | --- |"]
-        lines += [f"| `{s['dir']}` | `{s['upstream']}` | `{s['base']}` | {s['count']} | {' / '.join(dict.fromkeys(p for item in s['platforms'] for p in item))} | `{s['head']}` |" for s in series_log]
+        lines += [f"| `{s['dir']}` | `{s['upstream']}` | `{s['base']}` | {s['count']} | {platform_summary(s['platforms'])} | `{s['head']}` |" for s in series_log]
         (out / "patches/BASE.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -1594,22 +1599,33 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
     else:
         lines.insert(head + 2, f"| {version}（{build_id}） | " + " | ".join(want) + " |")
 
-    # directory table: | 目录 | AOSP 仓库 | 基准 | 补丁数 | 回放后的树 | 许可证 |, grouped by repository, newest first
+    # directory table: | 目录 | AOSP 仓库 | 基准 | 补丁数 | [平台 |] 回放后的树 | 许可证 |, grouped by repository, newest
+    # first (the 平台 column is there since ModAVD/ModAVD#266)
     head, end = table("| 目录 |")
+    with_platform = "平台" in cells(lines[head])
     for s in reversed(new):
         if any(f"`{s['dir']}`" in line for line in lines[head + 2:end]):
             continue
         group = s["dir"].split("/")[0] + "/"
         at = next((i for i in range(head + 2, end) if cells(lines[i])[0].startswith("`" + group)), end)
-        lines.insert(at, f"| `{s['dir']}` | `{s['upstream']}` | `{s['base']}` | {s['count']} | `{s['head']}` | "
+        platform = f" {platform_summary(s['platforms'])} |" if with_platform else ""
+        lines.insert(at, f"| `{s['dir']}` | `{s['upstream']}` | `{s['base']}` | {s['count']} |{platform} `{s['head']}` | "
                          f"{PLACEHOLDER}：按所改文件的文件头逐个归许可证，写法照下面几行 |")
         end += 1
 
-    # notes: the bullet list right under the directory table, newest first
+    # notes: newest first. The list starts at its first note about a directory (- `qemu/0.43.0` 的 …) or about a
+    # version (- 0.43.0 的 gfxstream 补丁…), wherever it is after the directory table: since ModAVD/ModAVD#266 a section
+    # with a bullet list of its own (## 平台判断和待实测) stands between them. A list without such a note has to be
+    # right under the table.
     head, end = table("| 目录 |")
-    at = end
-    while at < len(lines) and not lines[at].strip():
-        at += 1
+    known = {f"- `{p['dir']}` 的 " for p in published} | {f"- `{s['dir']}` 的 " for s in new}
+    version_note = re.compile(r"- \S+ 的 (?:" + "|".join(map(re.escape, columns)) + r") 补丁")
+    at = next((i for i in range(end, len(lines))
+               if any(lines[i].startswith(k) for k in known) or version_note.match(lines[i])), None)
+    if at is None:
+        at = end
+        while at < len(lines) and not lines[at].strip():
+            at += 1
     if at >= len(lines) or not lines[at].startswith("- "):
         raise ValueError("patches/BASE.md: no bullet list under the directory table")
     names = dict(zip((c.lower() for c in columns), columns))

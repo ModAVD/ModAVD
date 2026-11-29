@@ -1,0 +1,92 @@
+From 40adf319821ef484dd61ada5acef9bb59c7733bb Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 20:15:01 +0100
+Subject: [PATCH 052/104] MAS local: reserve, not commit, Thread stacks on
+ Windows
+
+Thread::start() passed the requested stack size to CreateThread()
+without STACK_SIZE_PARAM_IS_A_RESERVATION, so it was the size the stack
+is committed with up front. RenderThread asks for 2 MiB: every render
+thread committed 2 MiB of stack, with no guard page, that it mostly
+never touches. Enumerations of the emulator process found 16 to 21
+regions of exactly 2 MiB fully committed, as many as there were threads
+without a guard-paged stack.
+
+The size is now passed as a reservation and the stack grows through
+its guard page. The reservation keeps what each thread had before plus
+64 KiB: without the flag the reservation was the executable's default
+(1 MiB) or the size rounded up to a whole MiB, so 2 MiB becomes
+2 MiB + 64 KiB and SyncThread's 512 KiB becomes 1 MiB + 64 KiB (it had
+1 MiB reserved and 512 KiB committed). The extra 64 KiB holds the guard
+page and the stack overflow area, so no thread gets less usable stack.
+Passing only the flag would have cut SyncThread to a 512 KiB stack.
+Threads started with stack size 0 are unchanged.
+
+Expected saving: about 2 MiB of commit per render thread, 30-40 MB per
+instance; physical memory hardly changes.
+
+The copy of this class in qemu (android-emu-base) gets no stack size
+from any caller, so it is left alone.
+
+Test: a standalone program with the same calls (clang-cl from
+prebuilts). 2 MiB: before, 2048 KiB reserved and committed, no guard
+page, 20 threads add 41272 KiB PrivateUsage; after, 2112 KiB reserved,
+20 KiB committed with 3 guard pages, 2040 KiB of stack usable, 20
+threads add 668 KiB. 512 KiB: before, 1024 KiB reserved, 524 KiB
+committed, 20 threads 10680 KiB; after, 1088 KiB reserved, 1016 KiB
+usable, 20 threads 604 KiB. Thread_win32.cpp passes a syntax-only
+compile with the flags of the release build. The emulator has not been
+rebuilt or run with this change.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Icc1449a63436995c5cc658132226d4a1034986ac
+---
+ common/base/Thread_win32.cpp | 27 +++++++++++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/common/base/Thread_win32.cpp b/common/base/Thread_win32.cpp
+index 56caacdf..0916438a 100644
+--- a/common/base/Thread_win32.cpp
++++ b/common/base/Thread_win32.cpp
+@@ -25,6 +25,29 @@
+ namespace gfxstream {
+ namespace base {
+ 
++namespace {
++
++// Without STACK_SIZE_PARAM_IS_A_RESERVATION, the size given to CreateThread()
++// is how much stack is *committed* up front; the reservation is then the
++// executable's default (1 MiB here) or that size rounded up to a whole MiB.
++// RenderThread asks for 2 MiB, so every render thread committed 2 MiB that it
++// mostly never touches, with no guard page below it (ModAVD/ModAVD#254).
++//
++// Pass the size as a reservation instead and let the stack grow page by page
++// through its guard page. Reserve what was reserved before (at least 1 MiB)
++// plus 64 KiB for the guard page and the stack overflow area, so no thread
++// ends up with less usable stack than it had.
++SIZE_T stackReservation(int stackSize) {
++    if (stackSize <= 0) {
++        return 0;  // Executable defaults, as before.
++    }
++    constexpr SIZE_T kMiB = 1024 * 1024;
++    const SIZE_T rounded = (static_cast<SIZE_T>(stackSize) + kMiB - 1) / kMiB * kMiB;
++    return rounded + 64 * 1024;
++}
++
++}  // namespace
++
+ Thread::Thread(ThreadFlags flags, int stackSize, std::optional<std::string> nameOpt)
+     : mStackSize(stackSize), mFlags(flags), mNameOpt(std::move(nameOpt)) {}
+ 
+@@ -45,8 +68,8 @@ bool Thread::start() {
+     bool ret = true;
+     mStarted = true;
+     DWORD threadId = 0;
+-    mThread = CreateThread(NULL, mStackSize, &Thread::thread_main, this, 0,
+-                           &threadId);
++    mThread = CreateThread(NULL, stackReservation(mStackSize), &Thread::thread_main, this,
++                           mStackSize > 0 ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0, &threadId);
+     if (!mThread) {
+         // don't reset mStarted: we're artifically limiting the user's
+         // ability to retry the failed starts here.

@@ -1,0 +1,89 @@
+From d432f272a1ded58a158cfc6aa9975a157d553896 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Mon, 9 Nov 2026 04:22:26 +0000
+Subject: [PATCH 084/104] Preserve command buffer state and handle
+ vkCmdWaitEvents during GPU texture decompression
+
+When GPU-emulated compressed textures (ASTC, ETC2, EAC) transition to a
+shader-readable layout on a primary command buffer, Gfxstream's
+decompression compute pass previously called vkCmdPushConstants at
+offset 0..15. Under GuestAngle, ANGLE only uploads
+GraphicsDriverUniforms push constants when dirty across consecutive
+render passes on the same primary command buffer, so GPU texture
+decompression overwrote flipXY/negFlipXY with 0 and caused subsequent
+mip draws to collapse to y = 0.
+
+Fix command buffer state preservation and compressed image barrier
+handling across GPU texture decompression:
+
+- Replace push constants in ASTC/ETC2/EAC decompression shaders with
+  Vulkan specialization constants (blockSize, smallBlock, compFormat),
+  keying GpuDecompressionPipeline instances by (VkFormat, VkImageType,
+  AstcDecoder) with zero push constant ranges, and recompile the
+  embedded SPIR-V headers.
+- Replace the baseLayer push constant with cached per-(mipLevel,
+  baseLayer, layerCount) VkImageView and VkDescriptorSet pairs in
+  CompressedImageInfo, using the preallocated descriptor set fast path
+  for full-layer and 3D decompressions.
+- Fix 3D mipmap decompression dispatch depth to use per-mip extent.depth
+  instead of mip 0 depth.
+- Only update saved compute descriptor restoration state in
+  on_vkCmdBindDescriptorSets when pipelineBindPoint is
+  VK_PIPELINE_BIND_POINT_COMPUTE.
+- Route vkCmdWaitEvents{,2,2KHR} and vkCmdPipelineBarrier2KHR through
+  VkDecoderGlobalState in vk_sub_decoder.cpp, and expand barriers and
+  run GPU decompression with compute state restoration in
+  on_vkCmdWaitEvents (used by ANGLE on software renderers such as
+  Lavapipe).
+- Wire up gfxstream_emulated_textures_integration_tests in Bazel and add
+  regression tests covering push constant preservation, compute
+  descriptor restoration, and decompression via vkCmdWaitEvents.
+
+Bug: 512021931
+Bug: 582271074
+Test: bazel test --graphics_drivers=gles_angle_vulkan_lavapipe //host/vulkan/...
+Test: dEQP-GLES31.functional.copy_image.*
+Change-Id: I01fbbf7d19b554f23d2e3323d1010ecd03863210
+
+[MAS backport: partial. Only the on_vkCmdBindDescriptorSets change is
+taken: the saved compute descriptor restoration state is updated only for
+VK_PIPELINE_BIND_POINT_COMPUTE, so a later graphics bind can no longer make
+the decompression pass rebind the compute pipeline with graphics
+descriptor sets. Not taken: the specialization constant rewrite and
+recompiled SPIR-V, the per-mip view/descriptor set caches, the 3D mip
+depth fix, the vkCmdWaitEvents* / vkCmdPipelineBarrier2KHR sub-decoder
+routing (it needs Boxed<>, which this tree does not have) and the Bazel
+tests; their trigger is guest ANGLE, which this product does not use.]
+(partially cherry picked from commit a4447265ca06e4dfe55d8430bc58022f3b9a2f64)
+---
+ host/vulkan/vk_decoder_global_state.cpp | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index c52ccb40..37024c84 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -8999,15 +8999,16 @@ class VkDecoderGlobalState::Impl {
+             std::lock_guard<std::mutex> lock(mMutex);
+             auto* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
+             if (cmdBufferInfo) {
+-                cmdBufferInfo->descriptorLayout = layout;
+-
+                 cmdBufferInfo->allDescriptorSets.insert(pDescriptorSets,
+                                                         pDescriptorSets + descriptorSetCount);
+-                cmdBufferInfo->firstSet = firstSet;
+-                cmdBufferInfo->currentDescriptorSets.assign(pDescriptorSets,
+-                                                            pDescriptorSets + descriptorSetCount);
+-                cmdBufferInfo->dynamicOffsets.assign(pDynamicOffsets,
+-                                                     pDynamicOffsets + dynamicOffsetCount);
++                if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
++                    cmdBufferInfo->descriptorLayout = layout;
++                    cmdBufferInfo->firstSet = firstSet;
++                    cmdBufferInfo->currentDescriptorSets.assign(
++                        pDescriptorSets, pDescriptorSets + descriptorSetCount);
++                    cmdBufferInfo->dynamicOffsets.assign(pDynamicOffsets,
++                                                         pDynamicOffsets + dynamicOffsetCount);
++                }
+             }
+         }
+     }
