@@ -780,7 +780,7 @@ class ReleaseChecks(unittest.TestCase):
                      "LICENSES\\GPL-3.0.txt", "https://github.com/ModAVD/ModAVDExtras", "ModAVDExtras in modavd-src.tar.xz"]:
             self.assertIn(part, shim)
         for part in ["InstallerX Revived 26.09", "GNU General Public License", "LICENSES\\GPL-3.0.txt",
-                     "https://github.com/wxxsfxyzm/InstallerX-Revived"]:
+                     "https://github.com/wxxsfxyzm/InstallerX-Revived", "InstallerX-Revived-26.09-816ea54141c4.tar.xz"]:
             self.assertIn(part, installer_notice)
         self.assertEqual(text.count("(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll\n"), 1)
         self.assertEqual(text.count("(package root) components/installerx-revived.apk\n"), 1)
@@ -884,6 +884,71 @@ class ReleaseChecks(unittest.TestCase):
             (package / "LICENSES/LGPL-3.0.txt").write_bytes(b"LGPL-2.1\n")
             with self.assertRaisesRegex(ValueError, "not the LGPL-3.0 full text"):
                 release.check_lgpl(package)
+
+    def test_license_package_needs_gpl_text_for_installer(self):
+        """InstallerX-Revived is GPL-3.0-only: check_gpl enforces LICENSES/GPL-3.0.txt even without EXTRAS_DLL."""
+        package = self.folder()
+        with self.assertRaisesRegex(FileNotFoundError, r"GPL-3\.0\.txt is missing"):
+            release.check_gpl(package)
+        (package / "LICENSES").mkdir()
+        text = b"gpl3-full\n"
+        with mock.patch.dict(release.LGPL_TEXTS, {"GPL-3.0.txt": hashlib.sha256(text).hexdigest()}):
+            (package / "LICENSES/GPL-3.0.txt").write_bytes(text.replace(b"\n", b"\r\n"))
+            release.check_gpl(package)
+            (package / "LICENSES/GPL-3.0.txt").write_bytes(b"wrong\n")
+            with self.assertRaisesRegex(ValueError, "not the GPL-3.0 full text"):
+                release.check_gpl(package)
+
+    def test_installer_apk_requires_source_repo_and_manager_support(self):
+        """Shipping components/installerx-revived.apk requires the pinned upstream source checkout (for GPL-3.0 source
+        bundling) and a ModAVDManager commit that contains internal/emu/installerx.go."""
+        root = self.folder()
+        args = self.public_repos(root)
+        ix_apk = root / "InstallerX-Revived-online-26.09.apk"
+        ix_apk.write_bytes(b"ix-apk")
+        ix_repo = root / "installerx"
+        self.commit_files(ix_repo, {"LICENSE": b"GPL-3.0\n", "app/build.gradle.kts": b"plugins {}\n"}, "26.09")
+        ix_commit = release.git(ix_repo, "rev-parse", "26.09^{commit}")
+        with_ix = SimpleNamespace(**{**vars(args), "installer_apk": str(ix_apk), "installer_repo": str(ix_repo)})
+        # missing --installer-repo
+        with self.assertRaisesRegex(ValueError, "InstallerX-Revived checkout"):
+            release.public_sources(SimpleNamespace(**{**vars(args), "installer_apk": str(ix_apk)}))
+        # tag points at an unpinned commit
+        with self.assertRaisesRegex(ValueError, "tag 26\\.09 is at .* expected"):
+            release.public_sources(with_ix)
+        # pinned commit matches, but ModAVDManager v0.2.0 lacks internal/emu/installerx.go
+        with mock.patch.dict(release.INSTALLER_UPSTREAM, {"commit": ix_commit}):
+            with self.assertRaisesRegex(ValueError, r"has no internal/emu/installerx\.go"):
+                release.public_sources(with_ix)
+            # upgrade ModAVDManager to a tag that includes internal/emu/installerx.go
+            mgr_zip = root / "ModAVDManager-0.3.0-win-x64.zip"
+            programs = {"ModAVD.exe": b"gui3", "tools/modavd.exe": b"cli3"}
+            with zipfile.ZipFile(mgr_zip, "w") as z:
+                for name, data in programs.items():
+                    z.writestr(name, data)
+            listed = {**programs, mgr_zip.name: mgr_zip.read_bytes()}
+            self.commit_files(root / "mgr", {
+                "internal/emu/installerx.go": b"package emu\n",
+                "release/0.3.0.SHA256SUMS.txt": "".join(self.sums_line(n, d) for n, d in sorted(listed.items())).encode(),
+            }, "v0.3.0")
+            ready = SimpleNamespace(**{**vars(with_ix), "manager": str(mgr_zip)})
+            own = release.public_sources(ready)
+            self.assertEqual(own["installer"]["commit"], ix_commit)
+            self.assertEqual(own["installer"]["archive"], f"InstallerX-Revived-26.09-{ix_commit[:12]}.tar.xz")
+            self.assertIn(f"InstallerX-Revived 26.09 ({ix_commit[:12]})", release.describe_sources(own))
+            # archiving is reproducible and preserves the pinned tree
+            results = []
+            for n in "ab":
+                (root / n / "source").mkdir(parents=True)
+                results.append(release.installer_sources(root / n, root / n / "source", own["installer"]))
+            self.assertEqual(results[0], results[1])
+            with tarfile.open(root / "a/source" / own["installer"]["archive"]) as tar:
+                self.assertIn("InstallerX-Revived-26.09/LICENSE", tar.getnames())
+                self.assertIn("InstallerX-Revived-26.09/app/build.gradle.kts", tar.getnames())
+            src_text = release.installer_sources_text(own["installer"])
+            for part in ["7. 第三方应用组件", own["installer"]["archive"], ix_commit[:12],
+                         "InstallerX-Revived-online-26.09.apk", "GPL-3.0-only", "LICENSES\\GPL-3.0.txt"]:
+                self.assertIn(part, src_text)
 
     @staticmethod
     def commit_files(repo, files, tag=None):

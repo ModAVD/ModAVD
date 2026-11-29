@@ -33,6 +33,8 @@
     LauncherApk    = ''
     # 随包的应用安装器 APK（InstallerX-Revived），放成 components\installerx-revived.apk；哈希固定在 tools\pubrel\config\components.SHA256SUMS.txt
     InstallerApk   = ''
+    # InstallerX-Revived 上游源码克隆（只读对应 tag，GPL-3.0 随包源码归档用；带 InstallerApk 时必填）
+    InstallerRepo  = ''
     # 7-Zip 的 7z.exe；空着就找 PATH，再找 Program Files 下的
     SevenZip       = ''
 

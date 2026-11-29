@@ -48,6 +48,17 @@ IME_APK = "modavd-ime.apk"
 # Bundled guest package installer (InstallerX-Revived, ModAVD/ModAVD#294), shipped as components/<this name>; fixed
 # name so upgrades replace it in place and the manager finds it by name.
 INSTALLER_APK = "installerx-revived.apk"
+# Pinned upstream release for INSTALLER_APK (GPL-3.0-only): the source bundle archives this exact tag/commit so every
+# distributed binary is accompanied by its corresponding source (GPL-3.0 Section 6(d)).
+INSTALLER_UPSTREAM = {
+    "version": "26.09",
+    "tag": "26.09",
+    "commit": "816ea54141c452934de71f40813872ad88079e79",
+    "asset": "InstallerX-Revived-online-26.09.apk",
+    "url": "https://github.com/wxxsfxyzm/InstallerX-Revived",
+}
+# Path in ModAVDManager that deploys components/installerx-revived.apk into bridged guests.
+MANAGER_INSTALLER_FILE = "internal/emu/installerx.go"
 # Every APK under components/, pinned by SHA-256 (see pinned_components).
 COMPONENT_SUMS = HERE / "config/components.SHA256SUMS.txt"
 # ModAVDExtras' capture library (LGPL-3.0-or-later, mas-39+): tools such as MAA load it from <ModAVD root>\extras\, so
@@ -168,6 +179,13 @@ OWN_SOURCES_EXTRAS_TEXT = """\
                             按 LGPL-3.0-or-later 发布（不是 AGPL），全文是其中的 LICENSE（LGPL-3.0）和 COPYING（GPL-3.0），
                             另见其中的 NOTICE。用 CMake 和 MSVC 编（cmake -A x64，--config Release，/Brepro）。
                             https://github.com/ModAVD/ModAVDExtras
+"""
+INSTALLER_SOURCES_TEXT = """
+7. 第三方应用组件（GPL-3.0-only，不是 ModAVD 自己的程序，也不是 AOSP 的一部分）：
+   {name}   InstallerX Revived {version}（tag {tag}，提交 {commit}）的 git archive，原样。
+     对应主包里的 components\\installerx-revived.apk（上游 GitHub Release 原包 {asset}）。
+     按 GPL-3.0-only 发布，许可证全文见主包 LICENSES\\GPL-3.0.txt。
+     {url}
 """
 # changelog-collect: this version's 更新内容 comes from the changelog.d files of the public repositories (see
 # checks.fragment_item), one item each: the ones a repository has now and did not have at its previous release.
@@ -783,8 +801,11 @@ def preflight(args):
     check_agpl(args.package)
     components = pinned_components(args)
     lgpl = any(rel in EXTRAS_FILES for rel in components)
+    gpl_installer = ("components/" + INSTALLER_APK) in components
     if lgpl:
         check_lgpl(args.package)
+    elif gpl_installer:
+        check_gpl(args.package)
     additions = NOTICE_ADDITIONS.read_text(encoding="utf-8")
     for rel in components:
         # the entry is in the reviewed license package, or among the entries assemble adds (config/notice-additions.txt)
@@ -794,8 +815,9 @@ def preflight(args):
     if changed(REPO, *OWN_SOURCES_ROOT.values()):
         raise ValueError("Uncommitted changes under " + ", ".join(OWN_SOURCES_ROOT.values()) + "; commit first")
     own = checked_sources(args)
+    extra_texts = ", LGPL-3.0 / GPL-3.0 full texts" if lgpl else (", GPL-3.0 full text" if gpl_installer else "")
     print(f"Preflight OK: v{version} ({pkg_build_id(number)}, Emulator {upstream}), changes, changelog, release notes ({budget}), snapshot, baseline hashes, "
-          f"AGPL-3.0 full text{', LGPL-3.0 / GPL-3.0 full texts' if lgpl else ''}, "
+          f"AGPL-3.0 full text{extra_texts}, "
           f"pinned components ({', '.join(sorted(Path(r).name for r in components))}), disk budget, output path; "
           f"{describe_sources(own)}")
 
@@ -990,19 +1012,43 @@ def component_notes_command(args):
     print(f"{args.notes_output}: {COMPONENT_REPOS[args.component][0]} v{args.version}, {text.count(chr(10) + '| `')} files")
 
 
+def installer_release(apk, repo, upstream=INSTALLER_UPSTREAM):
+    """The pinned upstream InstallerX-Revived source for INSTALLER_APK: the checkout `repo` must carry the pinned tag
+    pointing at the pinned commit so sources() can archive its exact GPL-3.0 corresponding source."""
+    if not repo:
+        raise ValueError("--installer-apk needs the InstallerX-Revived checkout "
+                         "(release.ps1 -InstallerRepo, local configuration InstallerRepo)")
+    commit = tagged(repo, upstream["tag"])
+    if commit != upstream["commit"]:
+        raise ValueError(f"{repo}: tag {upstream['tag']} is at {commit[:12]}, expected {upstream['commit'][:12]}")
+    return {"repo": str(Path(repo).resolve()), "version": upstream["version"], "tag": upstream["tag"],
+            "commit": commit, "archive": f"InstallerX-Revived-{upstream['version']}-{commit[:12]}.tar.xz",
+            "asset": upstream["asset"], "url": upstream["url"]}
+
+
 def public_sources(args):
     """What the package takes from the public repositories, checked: the manager ZIP against the checksums at its
     tag, the IME APK against the tag that lists it, the extras DLL against the checksums of the ModAVDExtras version
-    extras_version reads, and package/ and bridge/ of the ModAVD release checkout unchanged since its HEAD. With --release-branch the
+    extras_version reads, the InstallerX-Revived source checkout at its pinned tag when --installer-apk is shipped,
+    and package/ and bridge/ of the ModAVD release checkout unchanged since its HEAD. With --release-branch the
     manager and the extras library may also be at the head of that branch of their repository, before their tags
     exist (component_ref). assemble records the result in the snapshot, so every later step uses the same revisions."""
     extras, shim = getattr(args, "extras_dll", None), getattr(args, "mumu_shim", None)
     if shim and not extras:
         raise ValueError("-MumuShim goes with -ExtrasDll: both come from the same ModAVDExtras release")
     branch = getattr(args, "release_branch", None)
+    installer = getattr(args, "installer_apk", None)
     own = {"manager": manager_release(args.manager, args.manager_repo, branch),
            "ime": ime_release(args.ime_apk, args.ime_repo) if getattr(args, "ime_apk", None) else None,
-           "extras": extras_release(extras, getattr(args, "extras_repo", None), branch, shim) if extras else None}
+           "extras": extras_release(extras, getattr(args, "extras_repo", None), branch, shim) if extras else None,
+           "installer": installer_release(installer, getattr(args, "installer_repo", None)) if installer else None}
+    if installer:
+        mgr = own["manager"]
+        try:
+            git(mgr["repo"], "cat-file", "-e", f"{mgr['commit']}:{MANAGER_INSTALLER_FILE}")
+        except RuntimeError:
+            raise ValueError(f"ModAVDManager {mgr['tag']} ({mgr['commit'][:12]}) has no {MANAGER_INSTALLER_FILE}: "
+                             f"shipping components/{INSTALLER_APK} requires a ModAVDManager build that deploys it") from None
     if getattr(args, "build", None) or getattr(args, "version", None):
         check_component_versions(own, public_version(args))
     repo = release_repository(args.repository, getattr(args, "protect", None))
@@ -1024,7 +1070,9 @@ def describe_sources(own):
     ime = f", ModAVDHostIME {own['ime']['tag']}" if own["ime"] else ""
     extras = (f", ModAVDExtras {at(own['extras'])}{' (with the MuMu shell)' if MUMU_SHIM in own['extras'].get('files', {}) else ''}"
               if own.get("extras") else "")
-    return (f"ModAVDManager {at(own['manager'])} (Go {own['manager']['go']}){ime}{extras}, "
+    installer = (f", InstallerX-Revived {own['installer']['version']} ({own['installer']['commit'][:12]})"
+                 if own.get("installer") else "")
+    return (f"ModAVDManager {at(own['manager'])} (Go {own['manager']['go']}){ime}{extras}{installer}, "
             f"ModAVD package/ and bridge/ at {own['modavd']['commit'][:12]}")
 
 
@@ -1051,6 +1099,20 @@ def check_lgpl(package):
         got = hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
         if got != expected:
             raise ValueError(f"{path} is not the {name[:-4]} full text: SHA-256 with LF line endings is {got}, expected {expected}")
+
+
+def check_gpl(package):
+    """INSTALLER_APK is GPL-3.0-only, and its NOTICE entry points to LICENSES/GPL-3.0.txt: the license package must
+    carry it with the pinned content (any line endings), even when EXTRAS_DLL is not shipped."""
+    name = "GPL-3.0.txt"
+    expected = LGPL_TEXTS[name]
+    path = Path(package) / "LICENSES" / name
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} is missing: components/{INSTALLER_APK} is GPL-3.0-only and its NOTICE entry "
+                                "points to LICENSES/GPL-3.0.txt; use a license package that has it (-Package)")
+    got = hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    if got != expected:
+        raise ValueError(f"{path} is not the GPL-3.0 full text: SHA-256 with LF line endings is {got}, expected {expected}")
 
 
 def owned(args, create=False):
@@ -1752,6 +1814,9 @@ def sources(args):
             text = text.replace(p.replace("/", "-") + "-" + old[p][:12], p.replace("/", "-") + "-" + new[p][:12])
         summary.append(own_sources(out, dest, data["own"]))
         text = text.rstrip("\n") + "\n" + own_sources_text(data["own"])
+        if data["own"].get("installer"):
+            summary.append(installer_sources(out, dest, data["own"]["installer"]))
+            text = text.rstrip("\n") + "\n" + installer_sources_text(data["own"]["installer"])
         (dest / "SOURCES.txt").write_text(text, encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Source assets: reused {sum(s['action']=='reused' for s in summary)}, archived {sum(s['action']=='archived' for s in summary)}")
@@ -1810,6 +1875,26 @@ def own_sources(out, dest, own):
         shutil.copyfileobj(src, target)
     return {"file": OWN_SOURCES_NAME, "action": "archived", "revisions": {folder: commit for folder, _, commit, _ in parts},
             "sha256": sha(dest / OWN_SOURCES_NAME)}
+
+
+def installer_sources_text(info):
+    """Section 7 of SOURCES.txt: corresponding GPL-3.0 source archive for InstallerX-Revived."""
+    return INSTALLER_SOURCES_TEXT.format(
+        name=info["archive"], version=info["version"], tag=info["tag"],
+        commit=info["commit"][:12], asset=info["asset"], url=info["url"])
+
+
+def installer_sources(out, dest, info):
+    """Reproducible git archive (.tar.xz) of the pinned InstallerX-Revived commit into dest."""
+    name = info["archive"]
+    work = out / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    tar = work / name[:-3]
+    git(info["repo"], "archive", "--format=tar", f"--prefix=InstallerX-Revived-{info['version']}/",
+        "-o", str(tar), info["commit"])
+    with open(tar, "rb") as src, lzma.open(dest / name, "wb", preset=6) as target:
+        shutil.copyfileobj(src, target)
+    return {"file": name, "action": "archived", "revision": info["commit"], "sha256": sha(dest / name)}
 
 
 def manifest_shape(root):
@@ -2176,7 +2261,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "component-notes"])
-    for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "ime-apk", "installer-apk", "output", "manager", "manager-repo", "ime-repo",
+    for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "ime-apk", "installer-apk", "installer-repo",
+                 "output", "manager", "manager-repo", "ime-repo",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
                  # changelog-collect: the AUTO-MAS version this release needs ("none" = no requirement)
                  "min-automas",

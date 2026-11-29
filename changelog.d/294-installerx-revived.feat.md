@@ -1,2 +1,2 @@
-内置 InstallerX-Revived 替代系统默认安装器，解决应用内更新完成弹窗回退为类名与默认图标的问题 (#294)
-Bundle InstallerX-Revived as the guest package installer, replacing the stock installer
+启用执行桥的实例改用 InstallerX-Revived 替代系统安装器，修复更新完成弹窗回退为类名与默认图标 (#294)
+Replace the stock package installer with InstallerX-Revived on bridged instances
