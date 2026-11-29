@@ -125,6 +125,13 @@ Issues 是公开的，谁都能下载附件。问题包里有日志、截图，�
 
 如果 ModAVD 对你有用，欢迎点个 Star。
 
+<a href="https://www.star-history.com/#ModAVD/ModAVD&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ModAVD/ModAVD&type=Date&theme=dark" />
+    <img alt="Star History" src="https://api.star-history.com/svg?repos=ModAVD/ModAVD&type=Date" width="600" />
+  </picture>
+</a>
+
 ## 隐私
 
 - 当前发布包中的模拟器程序不主动向 Google 上传使用统计和崩溃报告，不向 Google 检查更新，也不从 Google 下载特性开关。例外：带窗口运行时，如果打开扩展控制里的「位置」页，地图会访问 Google 地图服务。

@@ -125,6 +125,13 @@ Confirmed bugs go to Issues as described under Feedback above; messages in the g
 
 If ModAVD is useful to you, a Star is welcome.
 
+<a href="https://www.star-history.com/#ModAVD/ModAVD&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ModAVD/ModAVD&type=Date&theme=dark" />
+    <img alt="Star History" src="https://api.star-history.com/svg?repos=ModAVD/ModAVD&type=Date" width="600" />
+  </picture>
+</a>
+
 ## Privacy
 
 - The emulator program in the current release package does not upload usage statistics or crash reports to Google on its own, does not check Google for updates, and does not download feature flags from Google. Exception: when it runs in a window and you open the Location page of the extended controls, the map contacts Google Maps.
