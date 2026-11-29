@@ -617,17 +617,28 @@ class ReleaseChecks(unittest.TestCase):
         launcher.write_bytes(b"launcher")
         ime = path / release.IME_APK
         ime.write_bytes(b"ime")
+        installer = path / release.INSTALLER_APK
+        installer.write_bytes(b"installer")
         pins = path / "components.SHA256SUMS.txt"
         line = lambda f, name: release.sha(f) + "  components/" + name + "\n"
         pins.write_text(line(launcher, launcher.name), encoding="utf-8")
-        without = SimpleNamespace(apk=str(launcher), ime_apk="")
-        with_ime = SimpleNamespace(apk=str(launcher), ime_apk=str(ime))
+        without = SimpleNamespace(apk=str(launcher), ime_apk="", installer_apk="")
+        with_ime = SimpleNamespace(apk=str(launcher), ime_apk=str(ime), installer_apk="")
+        with_installer = SimpleNamespace(apk=str(launcher), ime_apk=str(ime), installer_apk=str(installer))
         self.assertEqual(list(release.pinned_components(without, pins)), ["components/" + launcher.name])
         # shipping an APK nobody pinned is refused
         with self.assertRaises(ValueError):
             release.pinned_components(with_ime, pins)
         pins.write_text(line(launcher, launcher.name) + line(ime, release.IME_APK), encoding="utf-8")
         self.assertEqual(sorted(release.pinned_components(with_ime, pins)), sorted(["components/" + launcher.name, "components/" + release.IME_APK]))
+        with self.assertRaises(ValueError):
+            release.pinned_components(with_installer, pins)
+        pins.write_text(line(launcher, launcher.name) + line(ime, release.IME_APK) + line(installer, release.INSTALLER_APK), encoding="utf-8")
+        self.assertEqual(sorted(release.pinned_components(with_installer, pins)),
+                         sorted(["components/" + launcher.name, "components/" + release.IME_APK, "components/" + release.INSTALLER_APK]))
+        with self.assertRaises(ValueError):
+            release.pinned_components(with_ime, pins)
+        pins.write_text(line(launcher, launcher.name) + line(ime, release.IME_APK), encoding="utf-8")
         # once pinned it has to come every time (else the incremental update deletes it), with exactly that content
         with self.assertRaises(ValueError):
             release.pinned_components(without, pins)
@@ -727,6 +738,7 @@ class ReleaseChecks(unittest.TestCase):
         (tree / "LICENSES/NOTICE.csv").write_text(release.render_csv(rows), encoding="utf-8")
         (tree / "LICENSES/Apache-2.0.txt").write_text("license text", encoding="utf-8")
         shipped = [*release.MODAVD_FILES.values(), "tools/modavd-bridge.ps1", release.EXTRAS_DLL, release.MUMU_SHIM,
+                   "components/" + release.INSTALLER_APK,
                    "sdk/emulator/emulator.exe", *(f"sdk/emulator/resources/modavd/{n}" for n in
                                                   ["libmodavd_bridge.so", "libmodavd_gate.so", "modavd_bridge.rc"])]
         for rel in shipped:
@@ -757,7 +769,8 @@ class ReleaseChecks(unittest.TestCase):
         self.assertLess(text.index("ModAVD arm64 execution bridge"), text.index("# PART 3."))
         # the extras DLL: its own entry, LGPL-3.0-or-later with both texts it needs
         extras = text[text.index("(package root) extras/modavd_extras.dll\n"):text.index("(package root) mumu-shim/")]
-        shim = text[text.index("(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll\n"):text.index("# PART 3.")]
+        shim = text[text.index("(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll\n"):text.index("(package root) components/installerx-revived.apk\n")]
+        installer_notice = text[text.index("(package root) components/installerx-revived.apk\n"):text.index("# PART 3.")]
         for part in ["ModAVDExtras capture library", "GNU Lesser General Public License", "LICENSES\\LGPL-3.0.txt",
                      "LICENSES\\GPL-3.0.txt", "https://github.com/ModAVD/ModAVDExtras", "ModAVDExtras in modavd-src.tar.xz"]:
             self.assertIn(part, extras)
@@ -766,16 +779,23 @@ class ReleaseChecks(unittest.TestCase):
                      "no\ncode from MuMu or MaaCore", "GNU Lesser General Public License", "LICENSES\\LGPL-3.0.txt",
                      "LICENSES\\GPL-3.0.txt", "https://github.com/ModAVD/ModAVDExtras", "ModAVDExtras in modavd-src.tar.xz"]:
             self.assertIn(part, shim)
+        for part in ["InstallerX Revived 26.09", "GNU General Public License", "LICENSES\\GPL-3.0.txt",
+                     "https://github.com/wxxsfxyzm/InstallerX-Revived", "InstallerX-Revived-26.09-816ea54141c4.tar.xz"]:
+            self.assertIn(part, installer_notice)
         self.assertEqual(text.count("(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll\n"), 1)
+        self.assertEqual(text.count("(package root) components/installerx-revived.apk\n"), 1)
         self.assertNotIn("{{", text)
         csv_rows = list(release.csv.reader(io.StringIO((tree / "LICENSES/NOTICE.csv").read_text(encoding="utf-8"))))
         self.assertEqual([csv_rows[1][0], csv_rows[1][5]], [release.ICON_ENTRY, release.ICON_CSV_NOTE])
         self.assertEqual(csv_rows[2][2], release.SCRIPT_CSV_LICENSE[1])
         self.assertTrue(csv_rows[1][3].endswith("(package root) ModAVD.exe"))
-        self.assertEqual(len(csv_rows), 8)
+        self.assertEqual(len(csv_rows), 9)
+        for row in csv_rows[1:]:
+            self.assertEqual(len(row), len(csv_rows[0]))
         self.assertEqual(csv_rows[6][2:4], ["LGPL-3.0-or-later", "(package root) extras/modavd_extras.dll"])
         self.assertNotIn("说明", text)
         self.assertEqual(csv_rows[7][2:4], ["LGPL-3.0-or-later", "(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll"])
+        self.assertEqual(csv_rows[8][2:4], ["GPL-3.0-only", "(package root) components/installerx-revived.apk"])
         # the files that are gone are out of the entry, in both texts; the rest of it stays in order
         for name in gone:
             self.assertNotIn(name, text)
@@ -866,6 +886,71 @@ class ReleaseChecks(unittest.TestCase):
             (package / "LICENSES/LGPL-3.0.txt").write_bytes(b"LGPL-2.1\n")
             with self.assertRaisesRegex(ValueError, "not the LGPL-3.0 full text"):
                 release.check_lgpl(package)
+
+    def test_license_package_needs_gpl_text_for_installer(self):
+        """InstallerX-Revived is GPL-3.0-only: check_gpl enforces LICENSES/GPL-3.0.txt even without EXTRAS_DLL."""
+        package = self.folder()
+        with self.assertRaisesRegex(FileNotFoundError, r"GPL-3\.0\.txt is missing"):
+            release.check_gpl(package)
+        (package / "LICENSES").mkdir()
+        text = b"gpl3-full\n"
+        with mock.patch.dict(release.LGPL_TEXTS, {"GPL-3.0.txt": hashlib.sha256(text).hexdigest()}):
+            (package / "LICENSES/GPL-3.0.txt").write_bytes(text.replace(b"\n", b"\r\n"))
+            release.check_gpl(package)
+            (package / "LICENSES/GPL-3.0.txt").write_bytes(b"wrong\n")
+            with self.assertRaisesRegex(ValueError, "not the GPL-3.0 full text"):
+                release.check_gpl(package)
+
+    def test_installer_apk_requires_source_repo_and_manager_support(self):
+        """Shipping components/installerx-revived.apk requires the pinned upstream source checkout (for GPL-3.0 source
+        bundling) and a ModAVDManager commit that contains internal/emu/installerx.go."""
+        root = self.folder()
+        args = self.public_repos(root)
+        ix_apk = root / "InstallerX-Revived-online-26.09.apk"
+        ix_apk.write_bytes(b"ix-apk")
+        ix_repo = root / "installerx"
+        self.commit_files(ix_repo, {"LICENSE": b"GPL-3.0\n", "app/build.gradle.kts": b"plugins {}\n"}, "26.09")
+        ix_commit = release.git(ix_repo, "rev-parse", "26.09^{commit}")
+        with_ix = SimpleNamespace(**{**vars(args), "installer_apk": str(ix_apk), "installer_repo": str(ix_repo)})
+        # missing --installer-repo
+        with self.assertRaisesRegex(ValueError, "InstallerX-Revived checkout"):
+            release.public_sources(SimpleNamespace(**{**vars(args), "installer_apk": str(ix_apk)}))
+        # tag points at an unpinned commit
+        with self.assertRaisesRegex(ValueError, "tag 26\\.09 is at .* expected"):
+            release.public_sources(with_ix)
+        # pinned commit matches, but ModAVDManager v0.2.0 lacks internal/emu/installerx.go
+        with mock.patch.dict(release.INSTALLER_UPSTREAM, {"commit": ix_commit}):
+            with self.assertRaisesRegex(ValueError, r"has no internal/emu/installerx\.go"):
+                release.public_sources(with_ix)
+            # upgrade ModAVDManager to a tag that includes internal/emu/installerx.go
+            mgr_zip = root / "ModAVDManager-0.3.0-win-x64.zip"
+            programs = {"ModAVD.exe": b"gui3", "tools/modavd.exe": b"cli3"}
+            with zipfile.ZipFile(mgr_zip, "w") as z:
+                for name, data in programs.items():
+                    z.writestr(name, data)
+            listed = {**programs, mgr_zip.name: mgr_zip.read_bytes()}
+            self.commit_files(root / "mgr", {
+                "internal/emu/installerx.go": b"package emu\n",
+                "release/0.3.0.SHA256SUMS.txt": "".join(self.sums_line(n, d) for n, d in sorted(listed.items())).encode(),
+            }, "v0.3.0")
+            ready = SimpleNamespace(**{**vars(with_ix), "manager": str(mgr_zip)})
+            own = release.public_sources(ready)
+            self.assertEqual(own["installer"]["commit"], ix_commit)
+            self.assertEqual(own["installer"]["archive"], f"InstallerX-Revived-26.09-{ix_commit[:12]}.tar.xz")
+            self.assertIn(f"InstallerX-Revived 26.09 ({ix_commit[:12]})", release.describe_sources(own))
+            # archiving is reproducible and preserves the pinned tree
+            results = []
+            for n in "ab":
+                (root / n / "source").mkdir(parents=True)
+                results.append(release.installer_sources(root / n, root / n / "source", own["installer"]))
+            self.assertEqual(results[0], results[1])
+            with tarfile.open(root / "a/source" / own["installer"]["archive"]) as tar:
+                self.assertIn("InstallerX-Revived-26.09/LICENSE", tar.getnames())
+                self.assertIn("InstallerX-Revived-26.09/app/build.gradle.kts", tar.getnames())
+            src_text = release.installer_sources_text(own["installer"])
+            for part in ["7. 第三方应用组件", own["installer"]["archive"], ix_commit[:12],
+                         "InstallerX-Revived-online-26.09.apk", "GPL-3.0-only", "LICENSES\\GPL-3.0.txt"]:
+                self.assertIn(part, src_text)
 
     @staticmethod
     def commit_files(repo, files, tag=None):
@@ -1361,6 +1446,67 @@ class ReleaseChecks(unittest.TestCase):
             self.assertNotIn("patches/example/mas36", text)
             self.assertEqual(ET.fromstring(text).find("project").get("revision"), revision)
         self.assertEqual(release.sha(out / "source/unchanged.tar.xz"), release.sha(payload))
+
+    def test_sources_mas30_repack_includes_installer_source(self):
+        """A mas30 repack carrying InstallerX-Revived still reuses and verifies baseline sources, and also bundles
+        the pinned InstallerX-Revived source archive and appends its entry to SOURCES.txt."""
+        root = self.folder()
+        tools, baseline, out, ix_repo = [root / name for name in ["tools", "baseline", "out", "installerx"]]
+        self.commit_files(ix_repo, {"LICENSE": b"GPL-3.0\n", "app/build.gradle.kts": b"plugins {}\n"}, "26.09")
+        ix_commit = release.git(ix_repo, "rev-parse", "26.09^{commit}")
+        archive_name = f"InstallerX-Revived-26.09-{ix_commit[:12]}.tar.xz"
+        manifest_xml = '<manifest>\n  <project path="external/example" revision="' + ("a" * 40) + '"/>\n</manifest>\n'
+        manifest = root / "manifest-mas30.xml"
+        manifest.write_text(manifest_xml, encoding="utf-8")
+        (tools / "config").mkdir(parents=True)
+        (tools / "config/source-projects.txt").write_text("", encoding="utf-8")
+        (baseline / "source").mkdir(parents=True)
+        payload = baseline / "source/unchanged.tar.xz"
+        payload.write_bytes(b"unchanged mas30 source archive")
+        base_manifest = baseline / "source/manifest-mas30.xml"
+        base_manifest.write_text(manifest_xml, encoding="utf-8")
+        base_sources = baseline / "source/SOURCES.txt"
+        base_sources.write_text("1. baseline mas30 sources\n", encoding="utf-8")
+        sums = "".join(f"{release.sha(p)}  {p.name}\n" for p in [payload, base_manifest, base_sources])
+        (tools / "config/mas30.SHA256SUMS.txt").write_text(sums, encoding="utf-8")
+        (baseline / "SHA256SUMS-sources.txt").write_text(sums, encoding="utf-8")
+        snapshot = {
+            "build": "mas30", "version": "0.30.1", "upstream": "37.2.10", "series": [],
+            "manifest_xml": manifest_xml,
+            "own": {"installer": {
+                "repo": str(ix_repo.resolve()), "version": "26.09", "tag": "26.09", "commit": ix_commit,
+                "archive": archive_name, "asset": "InstallerX-Revived-online-26.09.apk",
+                "url": "https://github.com/wxxsfxyzm/InstallerX-Revived",
+            }},
+        }
+        # baseline SOURCES.txt hash verification is preserved before rewriting
+        out_bad = root / "out-bad"
+        release.save(out_bad / "snapshot.json", snapshot)
+        base_sources.write_text("tampered baseline\n", encoding="utf-8")
+        with (mock.patch.object(release, "REPO", tools), mock.patch.object(release, "HERE", tools),
+              mock.patch.object(release, "MANIFEST_MAS30", manifest)):
+            with self.assertRaisesRegex(ValueError, "Reused source hash differs: SOURCES.txt"):
+                release.sources(SimpleNamespace(output=str(out_bad), baseline=str(baseline)))
+        base_sources.write_text("1. baseline mas30 sources\n", encoding="utf-8")
+
+        release.save(out / "snapshot.json", snapshot)
+        with (mock.patch.object(release, "REPO", tools), mock.patch.object(release, "HERE", tools),
+              mock.patch.object(release, "MANIFEST_MAS30", manifest)):
+            release.sources(SimpleNamespace(output=str(out), baseline=str(baseline)))
+        self.assertEqual(release.sha(out / "source/unchanged.tar.xz"), release.sha(payload))
+        self.assertEqual(release.sha(out / "source/manifest-mas30.xml"), release.sha(base_manifest))
+        ix_archive = out / "source" / archive_name
+        self.assertTrue(ix_archive.is_file())
+        with tarfile.open(ix_archive) as tar:
+            self.assertIn("InstallerX-Revived-26.09/LICENSE", tar.getnames())
+            self.assertIn("InstallerX-Revived-26.09/app/build.gradle.kts", tar.getnames())
+        sources_txt = (out / "source/SOURCES.txt").read_text(encoding="utf-8")
+        for part in ["1. baseline mas30 sources", "6. 第三方应用组件", archive_name, ix_commit[:12],
+                     "components\\installerx-revived.apk", "InstallerX-Revived-online-26.09.apk", "GPL-3.0-only"]:
+            self.assertIn(part, sources_txt)
+        assets_log = release.load(out / "logs/source-assets.json")
+        self.assertIn(archive_name, [e["file"] for e in assets_log if e["action"] == "archived"])
+        self.assertIn("unchanged.tar.xz", [e["file"] for e in assets_log if e["action"] == "reused"])
 
     def test_annotated_manifest_mas36(self):
         root = self.folder()
