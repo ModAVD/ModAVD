@@ -1,0 +1,1086 @@
+From f69993809df3da22e8e680543a18d6143099e883 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 23:45:26 +0100
+Subject: [PATCH 094/104] MAS local: choose the ASTC decoder per image, log
+ each pipeline's own decoder
+
+MAS local (ModAVD/ModAVD#254), no change in behaviour.
+
+ANDROID_EMU_VK_ASTC_BC3=1 (d027890c) switched the global ASTC decoder to
+NewBc3, and everything read that global: the output format of every
+emulated ASTC image, the format of views on them, format queries, render
+pass attachments, the shader and the dispatch size. To transcode only some
+images to BC3 (the next changes) the decision has to be made per image.
+
+- New astc_bc3_policy.{h,cpp}: AstcBc3Mode (Off, All), and
+  decideAstcBc3(mode, image), a pure function of the image's create info
+  (AstcBc3ImageDesc) that returns BC3 or not and why (AstcBc3Reason). Also
+  the ASTC format tables (SRGB / UNORM, block size) and the output format
+  mapping (BC3 or RGBA8, sRGB-ness kept from the ASTC format), so that they
+  can be unit tested without Vulkan.
+- CompressedImageInfo decides once in its constructor and keeps the
+  decision and the decoder it gives (mAstcBc3, mAstcDecoder, declared before
+  mOutputFormat). The output format, the pipeline (shader) and per-pixel vs
+  per-block dispatch follow from them. The temporary CompressedImageInfo of
+  vkGetDeviceImageMemoryRequirements gets the same decision, since it only
+  depends on the create info.
+- vkCreateImageView asks the image (getOutputFormatForView). Format queries
+  and render pass attachments, which have no image, use
+  getOutputFormatWithoutImage(): BC3 only in mode All.
+- GpuDecompressionPipelineManager::get() takes the decoder; the cache is
+  still keyed by shader, so BC3 and RGBA8 pipelines of one format coexist.
+  astcDecoder() (the global getter) is gone; astcDecoderFor(decision) gives
+  NewBc3 or the default decoder.
+- The "Created GPU decompression pipeline ... ASTC decoder:" line printed
+  the global setting, so with =1 the ETC2 / EAC pipelines said NewBc3
+  although they always use their own shaders and RGBA8 / R16 / RG16
+  outputs; that is how the 11-29 A/B notes came to say ETC2 was transcoded
+  too. It now prints the pipeline's decoder, "n/a" for ETC2 and EAC.
+- ANDROID_EMU_VK_ASTC_BC3 is parsed by parseAstcBc3Mode(): unset or 0 is
+  Off, 1 is All (every ASTC image, as before, with the same log line as
+  before); anything else is ignored with a warning (before: silently).
+
+Test: new astc_bc3_policy_unittest.cpp (in Vulkan_unittests): format
+tables for all 28 ASTC LDR formats, the output mapping, parsing, Off gives
+RGBA8 for everything, All gives BC3 for every ASTC image of every type,
+layer count and usage, ETC2 / EAC never. 7/7 pass, built by hand with the
+compile flags of the release build; compressed_image_info.cpp,
+gpu_decompression_pipeline.cpp, vk_decoder_global_state.cpp and
+vk_common_operations.cpp pass a syntax-only compile with them. Not run in
+the emulator.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: I2837834e0953b9d396582cb1d416c69dc68df793
+---
+ host/CMakeLists.txt                           |   1 +
+ host/vulkan/emulated_textures/Android.bp      |   1 +
+ host/vulkan/emulated_textures/BUILD.bazel     |   2 +
+ host/vulkan/emulated_textures/CMakeLists.txt  |   1 +
+ .../emulated_textures/astc_bc3_policy.cpp     | 188 +++++++++++++++++
+ .../emulated_textures/astc_bc3_policy.h       |  94 +++++++++
+ .../astc_bc3_policy_unittest.cpp              | 198 ++++++++++++++++++
+ .../compressed_image_info.cpp                 |  54 ++---
+ .../emulated_textures/compressed_image_info.h |  23 +-
+ .../gpu_decompression_pipeline.cpp            |  59 ++++--
+ .../gpu_decompression_pipeline.h              |  25 ++-
+ host/vulkan/emulated_textures/meson.build     |   1 +
+ host/vulkan/vk_common_operations.cpp          |  21 +-
+ host/vulkan/vk_decoder_global_state.cpp       |   9 +-
+ 14 files changed, 608 insertions(+), 69 deletions(-)
+ create mode 100644 host/vulkan/emulated_textures/astc_bc3_policy.cpp
+ create mode 100644 host/vulkan/emulated_textures/astc_bc3_policy.h
+ create mode 100644 host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+
+diff --git a/host/CMakeLists.txt b/host/CMakeLists.txt
+index 62fdf47f..59c65daa 100644
+--- a/host/CMakeLists.txt
++++ b/host/CMakeLists.txt
+@@ -338,6 +338,7 @@ endfunction()
+         vulkan/compositor_vk_unittest.cpp
+         vulkan/device_op_tracker_unittest.cpp
+         vulkan/display_vk_unittest.cpp
++        vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+         vulkan/swap_chain_state_vk_unittest.cpp
+         vulkan/vk_decoder_global_state_unittest.cpp
+         vulkan/vk_emulated_physical_device_memory_tests.cpp
+diff --git a/host/vulkan/emulated_textures/Android.bp b/host/vulkan/emulated_textures/Android.bp
+index 8a51d07f..a4fbdb2c 100644
+--- a/host/vulkan/emulated_textures/Android.bp
++++ b/host/vulkan/emulated_textures/Android.bp
+@@ -33,6 +33,7 @@ cc_library_static {
+         "libgfxstream_common_base",
+     ],
+     srcs: [
++        "astc_bc3_policy.cpp",
+         "astc_texture.cpp",
+         "compressed_image_info.cpp",
+         "gpu_decompression_pipeline.cpp",
+diff --git a/host/vulkan/emulated_textures/BUILD.bazel b/host/vulkan/emulated_textures/BUILD.bazel
+index c6fc0363..2ff30d00 100644
+--- a/host/vulkan/emulated_textures/BUILD.bazel
++++ b/host/vulkan/emulated_textures/BUILD.bazel
+@@ -9,12 +9,14 @@ package(
+ cc_library(
+     name = "gfxstream_host_vulkan_emulated_textures",
+     srcs = [
++        "astc_bc3_policy.cpp",
+         "astc_texture.cpp",
+         "compressed_image_info.cpp",
+         "gpu_decompression_pipeline.cpp",
+         "shaders/decompression_shaders.h",
+     ],
+     hdrs = [
++        "astc_bc3_policy.h",
+         "astc_texture.h",
+         "compressed_image_info.h",
+         "gpu_decompression_pipeline.h",
+diff --git a/host/vulkan/emulated_textures/CMakeLists.txt b/host/vulkan/emulated_textures/CMakeLists.txt
+index 6ade70a5..65c55cd8 100644
+--- a/host/vulkan/emulated_textures/CMakeLists.txt
++++ b/host/vulkan/emulated_textures/CMakeLists.txt
+@@ -14,6 +14,7 @@
+ 
+ add_library(
+     emulated_textures
++    "astc_bc3_policy.cpp"
+     "astc_texture.cpp"
+     "compressed_image_info.cpp"
+     "gpu_decompression_pipeline.cpp"
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.cpp b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+new file mode 100644
+index 00000000..4005e1d6
+--- /dev/null
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+@@ -0,0 +1,188 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "astc_bc3_policy.h"
++
++namespace gfxstream {
++namespace host {
++namespace vk {
++
++bool isAstcLdrSrgb(VkFormat format) {
++    switch (format) {
++        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
++        case VK_FORMAT_ASTC_5x4_SRGB_BLOCK:
++        case VK_FORMAT_ASTC_5x5_SRGB_BLOCK:
++        case VK_FORMAT_ASTC_6x5_SRGB_BLOCK:
++        case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
++        case VK_FORMAT_ASTC_8x5_SRGB_BLOCK:
++        case VK_FORMAT_ASTC_8x6_SRGB_BLOCK:
++        case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
++        case VK_FORMAT_ASTC_10x5_SRGB_BLOCK:
++        case VK_FORMAT_ASTC_10x6_SRGB_BLOCK:
++        case VK_FORMAT_ASTC_10x8_SRGB_BLOCK:
++        case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
++        case VK_FORMAT_ASTC_12x10_SRGB_BLOCK:
++        case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
++            return true;
++        default:
++            return false;
++    }
++}
++
++bool isAstcLdrUnorm(VkFormat format) {
++    switch (format) {
++        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_5x4_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_5x5_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_6x5_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_6x6_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_8x5_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_8x6_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_8x8_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_10x5_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_10x6_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_10x8_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_10x10_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_12x10_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_12x12_UNORM_BLOCK:
++            return true;
++        default:
++            return false;
++    }
++}
++
++VkExtent2D astcBlockExtent(VkFormat format) {
++    switch (format) {
++        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
++            return {4, 4};
++        case VK_FORMAT_ASTC_5x4_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_5x4_SRGB_BLOCK:
++            return {5, 4};
++        case VK_FORMAT_ASTC_5x5_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_5x5_SRGB_BLOCK:
++            return {5, 5};
++        case VK_FORMAT_ASTC_6x5_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_6x5_SRGB_BLOCK:
++            return {6, 5};
++        case VK_FORMAT_ASTC_6x6_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
++            return {6, 6};
++        case VK_FORMAT_ASTC_8x5_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_8x5_SRGB_BLOCK:
++            return {8, 5};
++        case VK_FORMAT_ASTC_8x6_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_8x6_SRGB_BLOCK:
++            return {8, 6};
++        case VK_FORMAT_ASTC_8x8_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
++            return {8, 8};
++        case VK_FORMAT_ASTC_10x5_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_10x5_SRGB_BLOCK:
++            return {10, 5};
++        case VK_FORMAT_ASTC_10x6_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_10x6_SRGB_BLOCK:
++            return {10, 6};
++        case VK_FORMAT_ASTC_10x8_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_10x8_SRGB_BLOCK:
++            return {10, 8};
++        case VK_FORMAT_ASTC_10x10_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
++            return {10, 10};
++        case VK_FORMAT_ASTC_12x10_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_12x10_SRGB_BLOCK:
++            return {12, 10};
++        case VK_FORMAT_ASTC_12x12_UNORM_BLOCK:
++        case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
++            return {12, 12};
++        default:
++            return {0, 0};
++    }
++}
++
++VkFormat astcOutputFormat(VkFormat format, bool bc3) {
++    if (isAstcLdrSrgb(format)) return bc3 ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_R8G8B8A8_SRGB;
++    if (isAstcLdrUnorm(format)) return bc3 ? VK_FORMAT_BC3_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
++    return format;
++}
++
++AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo) {
++    AstcBc3ImageDesc desc;
++    desc.format = createInfo.format;
++    desc.imageType = createInfo.imageType;
++    desc.extent = createInfo.extent;
++    desc.mipLevels = createInfo.mipLevels;
++    desc.arrayLayers = createInfo.arrayLayers;
++    desc.samples = createInfo.samples;
++    desc.tiling = createInfo.tiling;
++    desc.usage = createInfo.usage;
++    desc.flags = createInfo.flags;
++    for (auto* s = reinterpret_cast<const VkBaseInStructure*>(createInfo.pNext); s; s = s->pNext) {
++        if (s->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO &&
++            reinterpret_cast<const VkImageFormatListCreateInfo*>(s)->viewFormatCount > 0) {
++            desc.hasFormatList = true;
++        }
++    }
++    return desc;
++}
++
++AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image) {
++    if (!isAstcLdr(image.format)) return {false, AstcBc3Reason::NotAstc};
++    switch (mode) {
++        case AstcBc3Mode::Off:
++            return {false, AstcBc3Reason::ModeOff};
++        case AstcBc3Mode::All:
++            return {true, AstcBc3Reason::ModeAll};
++    }
++    return {false, AstcBc3Reason::ModeOff};
++}
++
++const char* string_AstcBc3Mode(AstcBc3Mode mode) {
++    switch (mode) {
++        case AstcBc3Mode::Off:
++            return "0 (off)";
++        case AstcBc3Mode::All:
++            return "1 (every ASTC image, 0.43.0 behaviour)";
++    }
++    return "unknown";
++}
++
++const char* string_AstcBc3Reason(AstcBc3Reason reason) {
++    switch (reason) {
++        case AstcBc3Reason::NotAstc:
++            return "not ASTC, own decoder";
++        case AstcBc3Reason::ModeOff:
++            return "ANDROID_EMU_VK_ASTC_BC3 off";
++        case AstcBc3Reason::ModeAll:
++            return "ANDROID_EMU_VK_ASTC_BC3=1 transcodes every ASTC image";
++    }
++    return "unknown";
++}
++
++bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode) {
++    if (value.empty() || value == "0") {
++        *mode = AstcBc3Mode::Off;
++        return true;
++    }
++    if (value == "1") {
++        *mode = AstcBc3Mode::All;
++        return true;
++    }
++    *mode = AstcBc3Mode::Off;
++    return false;
++}
++
++}  // namespace vk
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.h b/host/vulkan/emulated_textures/astc_bc3_policy.h
+new file mode 100644
+index 00000000..40c506df
+--- /dev/null
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.h
+@@ -0,0 +1,94 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++// MAS local (ModAVD/ModAVD#254): which emulated ASTC images the GPU decompression transcodes to
++// BC3 instead of decoding them to RGBA8 (ANDROID_EMU_VK_ASTC_BC3). The decision is made once per
++// image, from what vkCreateImage gets, by decideAstcBc3(); CompressedImageInfo keeps the result and
++// derives the output format, the shader and the dispatch from it. Pure functions, no Vulkan calls,
++// so that they can be unit tested.
++
++#include <vulkan/vulkan.h>
++
++#include <cstdint>
++#include <string>
++
++namespace gfxstream {
++namespace host {
++namespace vk {
++
++// Values of ANDROID_EMU_VK_ASTC_BC3 (read once at startup):
++enum class AstcBc3Mode {
++    // Unset or 0: every emulated ASTC image is decoded to RGBA8.
++    Off,
++    // 1: every emulated ASTC image is transcoded to BC3, whatever its format, type or layer
++    // count. This is the behaviour of 0.43.0, kept unchanged for comparison; it is known to give
++    // wrong pictures (ModAVD/ModAVD#254).
++    All,
++};
++
++// Why an image got the decoder it got. One value per image: the first condition that decided it.
++enum class AstcBc3Reason {
++    NotAstc,  // ETC2 / EAC (or anything else): their own shaders, never transcoded to BC3
++    ModeOff,  // ANDROID_EMU_VK_ASTC_BC3 unset or 0
++    ModeAll,  // ANDROID_EMU_VK_ASTC_BC3=1: every ASTC image
++};
++
++// The parts of a VkImageCreateInfo the decision looks at.
++struct AstcBc3ImageDesc {
++    VkFormat format = VK_FORMAT_UNDEFINED;
++    VkImageType imageType = VK_IMAGE_TYPE_2D;
++    VkExtent3D extent = {1, 1, 1};
++    uint32_t mipLevels = 1;
++    uint32_t arrayLayers = 1;
++    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
++    VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
++    VkImageUsageFlags usage = 0;
++    VkImageCreateFlags flags = 0;
++    // A VkImageFormatListCreateInfo with at least one format is chained in pNext.
++    bool hasFormatList = false;
++};
++
++AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo);
++
++struct AstcBc3Decision {
++    bool bc3 = false;
++    AstcBc3Reason reason = AstcBc3Reason::NotAstc;
++};
++
++AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image);
++
++// ASTC LDR formats (the ones the emulation handles).
++bool isAstcLdrSrgb(VkFormat format);
++bool isAstcLdrUnorm(VkFormat format);
++inline bool isAstcLdr(VkFormat format) { return isAstcLdrSrgb(format) || isAstcLdrUnorm(format); }
++
++// Block size of an ASTC LDR format, {0, 0} for anything else.
++VkExtent2D astcBlockExtent(VkFormat format);
++
++// The format an emulated ASTC image (or a view of `format` on it) is stored in: BC3_SRGB /
++// BC3_UNORM when transcoded, R8G8B8A8_SRGB / R8G8B8A8_UNORM when decoded; the sRGB-ness always
++// follows `format`. Returns `format` unchanged if it is not an ASTC LDR format.
++VkFormat astcOutputFormat(VkFormat format, bool bc3);
++
++const char* string_AstcBc3Mode(AstcBc3Mode mode);
++const char* string_AstcBc3Reason(AstcBc3Reason reason);
++
++// Parses ANDROID_EMU_VK_ASTC_BC3. Empty and "0" give Off. Returns false (and sets Off) for a
++// value it does not know.
++bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode);
++
++}  // namespace vk
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+new file mode 100644
+index 00000000..d5b9404d
+--- /dev/null
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -0,0 +1,198 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// MAS local (ModAVD/ModAVD#254): tests for the per-image ASTC -> BC3 decision.
++
++#include "emulated_textures/astc_bc3_policy.h"
++
++#include <gtest/gtest.h>
++
++#include <vector>
++
++namespace gfxstream {
++namespace host {
++namespace vk {
++namespace {
++
++struct AstcFormat {
++    VkFormat unorm;
++    VkFormat srgb;
++    uint32_t w, h;
++};
++
++const std::vector<AstcFormat>& allAstcFormats() {
++    static const std::vector<AstcFormat> formats = {
++        {VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK, 4, 4},
++        {VK_FORMAT_ASTC_5x4_UNORM_BLOCK, VK_FORMAT_ASTC_5x4_SRGB_BLOCK, 5, 4},
++        {VK_FORMAT_ASTC_5x5_UNORM_BLOCK, VK_FORMAT_ASTC_5x5_SRGB_BLOCK, 5, 5},
++        {VK_FORMAT_ASTC_6x5_UNORM_BLOCK, VK_FORMAT_ASTC_6x5_SRGB_BLOCK, 6, 5},
++        {VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_FORMAT_ASTC_6x6_SRGB_BLOCK, 6, 6},
++        {VK_FORMAT_ASTC_8x5_UNORM_BLOCK, VK_FORMAT_ASTC_8x5_SRGB_BLOCK, 8, 5},
++        {VK_FORMAT_ASTC_8x6_UNORM_BLOCK, VK_FORMAT_ASTC_8x6_SRGB_BLOCK, 8, 6},
++        {VK_FORMAT_ASTC_8x8_UNORM_BLOCK, VK_FORMAT_ASTC_8x8_SRGB_BLOCK, 8, 8},
++        {VK_FORMAT_ASTC_10x5_UNORM_BLOCK, VK_FORMAT_ASTC_10x5_SRGB_BLOCK, 10, 5},
++        {VK_FORMAT_ASTC_10x6_UNORM_BLOCK, VK_FORMAT_ASTC_10x6_SRGB_BLOCK, 10, 6},
++        {VK_FORMAT_ASTC_10x8_UNORM_BLOCK, VK_FORMAT_ASTC_10x8_SRGB_BLOCK, 10, 8},
++        {VK_FORMAT_ASTC_10x10_UNORM_BLOCK, VK_FORMAT_ASTC_10x10_SRGB_BLOCK, 10, 10},
++        {VK_FORMAT_ASTC_12x10_UNORM_BLOCK, VK_FORMAT_ASTC_12x10_SRGB_BLOCK, 12, 10},
++        {VK_FORMAT_ASTC_12x12_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK, 12, 12},
++    };
++    return formats;
++}
++
++// ETC2 / EAC: emulated too, but with their own shaders. ANDROID_EMU_VK_ASTC_BC3 must never touch
++// them (11-29 results.md item 5 read the pipeline log as if it did).
++const std::vector<VkFormat>& etc2EacFormats() {
++    static const std::vector<VkFormat> formats = {
++        VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK,   VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK,
++        VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK,
++        VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK,
++        VK_FORMAT_EAC_R11_UNORM_BLOCK,       VK_FORMAT_EAC_R11_SNORM_BLOCK,
++        VK_FORMAT_EAC_R11G11_UNORM_BLOCK,    VK_FORMAT_EAC_R11G11_SNORM_BLOCK,
++    };
++    return formats;
++}
++
++// A plain colour texture as a game uploads it: 2D, one layer, full mip chain, sampled and
++// written by copies.
++AstcBc3ImageDesc colourTexture(VkFormat format, uint32_t w = 1024, uint32_t h = 1024) {
++    AstcBc3ImageDesc d;
++    d.format = format;
++    d.imageType = VK_IMAGE_TYPE_2D;
++    d.extent = {w, h, 1};
++    d.mipLevels = 1;
++    for (uint32_t m = (w > h ? w : h); m > 1; m >>= 1) ++d.mipLevels;
++    d.arrayLayers = 1;
++    d.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    return d;
++}
++
++TEST(AstcBc3Policy, FormatTables) {
++    for (const auto& f : allAstcFormats()) {
++        EXPECT_TRUE(isAstcLdrUnorm(f.unorm)) << f.unorm;
++        EXPECT_FALSE(isAstcLdrSrgb(f.unorm)) << f.unorm;
++        EXPECT_TRUE(isAstcLdrSrgb(f.srgb)) << f.srgb;
++        EXPECT_FALSE(isAstcLdrUnorm(f.srgb)) << f.srgb;
++        EXPECT_EQ(astcBlockExtent(f.unorm).width, f.w);
++        EXPECT_EQ(astcBlockExtent(f.unorm).height, f.h);
++        EXPECT_EQ(astcBlockExtent(f.srgb).width, f.w);
++        EXPECT_EQ(astcBlockExtent(f.srgb).height, f.h);
++    }
++    for (VkFormat f : etc2EacFormats()) {
++        EXPECT_FALSE(isAstcLdr(f)) << f;
++        EXPECT_EQ(astcBlockExtent(f).width, 0u);
++    }
++    EXPECT_FALSE(isAstcLdr(VK_FORMAT_BC3_SRGB_BLOCK));
++    EXPECT_FALSE(isAstcLdr(VK_FORMAT_R8G8B8A8_SRGB));
++}
++
++// The sRGB-ness of the output always follows the ASTC format: SRGB -> BC3_SRGB / RGBA8_SRGB,
++// UNORM -> BC3_UNORM / RGBA8_UNORM. A view of the other variant on the same image maps the same
++// way (the output image is created MUTABLE_FORMAT).
++TEST(AstcBc3Policy, OutputFormatKeepsSrgb) {
++    for (const auto& f : allAstcFormats()) {
++        EXPECT_EQ(astcOutputFormat(f.unorm, false), VK_FORMAT_R8G8B8A8_UNORM);
++        EXPECT_EQ(astcOutputFormat(f.unorm, true), VK_FORMAT_BC3_UNORM_BLOCK);
++        EXPECT_EQ(astcOutputFormat(f.srgb, false), VK_FORMAT_R8G8B8A8_SRGB);
++        EXPECT_EQ(astcOutputFormat(f.srgb, true), VK_FORMAT_BC3_SRGB_BLOCK);
++    }
++    for (VkFormat f : etc2EacFormats()) {
++        EXPECT_EQ(astcOutputFormat(f, true), f);
++        EXPECT_EQ(astcOutputFormat(f, false), f);
++    }
++}
++
++TEST(AstcBc3Policy, ParseMode) {
++    AstcBc3Mode mode = AstcBc3Mode::All;
++    EXPECT_TRUE(parseAstcBc3Mode("", &mode));
++    EXPECT_EQ(mode, AstcBc3Mode::Off);
++    EXPECT_TRUE(parseAstcBc3Mode("0", &mode));
++    EXPECT_EQ(mode, AstcBc3Mode::Off);
++    EXPECT_TRUE(parseAstcBc3Mode("1", &mode));
++    EXPECT_EQ(mode, AstcBc3Mode::All);
++    for (const char* bad : {"all", "srgb", "yes", "-1", "1 ", "9"}) {
++        mode = AstcBc3Mode::All;
++        EXPECT_FALSE(parseAstcBc3Mode(bad, &mode)) << bad;
++        EXPECT_EQ(mode, AstcBc3Mode::Off) << bad;
++    }
++}
++
++TEST(AstcBc3Policy, OffDecodesEverythingToRgba8) {
++    for (const auto& f : allAstcFormats()) {
++        for (VkFormat format : {f.unorm, f.srgb}) {
++            const auto d = decideAstcBc3(AstcBc3Mode::Off, colourTexture(format));
++            EXPECT_FALSE(d.bc3);
++            EXPECT_EQ(d.reason, AstcBc3Reason::ModeOff);
++        }
++    }
++}
++
++// =1 must stay what 0.43.0 did: every ASTC image, also UNORM, 3D, 1D, arrays and attachments.
++TEST(AstcBc3Policy, ModeAllIsTheOldBehaviour) {
++    for (const auto& f : allAstcFormats()) {
++        for (VkFormat format : {f.unorm, f.srgb}) {
++            auto image = colourTexture(format, 30, 17);
++            image.arrayLayers = 6;
++            image.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
++            image.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++            for (VkImageType type : {VK_IMAGE_TYPE_1D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D}) {
++                image.imageType = type;
++                const auto d = decideAstcBc3(AstcBc3Mode::All, image);
++                EXPECT_TRUE(d.bc3) << format << " " << type;
++                EXPECT_EQ(d.reason, AstcBc3Reason::ModeAll);
++            }
++        }
++    }
++}
++
++TEST(AstcBc3Policy, Etc2AndEacAreNeverTranscoded) {
++    for (AstcBc3Mode mode : {AstcBc3Mode::Off, AstcBc3Mode::All}) {
++        for (VkFormat f : etc2EacFormats()) {
++            const auto d = decideAstcBc3(mode, colourTexture(f));
++            EXPECT_FALSE(d.bc3) << f;
++            EXPECT_EQ(d.reason, AstcBc3Reason::NotAstc) << f;
++        }
++    }
++}
++
++TEST(AstcBc3Policy, ImageDescFromCreateInfo) {
++    const VkFormat viewFormats[] = {VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_FORMAT_ASTC_4x4_UNORM_BLOCK};
++    VkImageFormatListCreateInfo list = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, 2,
++                                        viewFormats};
++    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++    ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
++    ci.imageType = VK_IMAGE_TYPE_2D;
++    ci.format = VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
++    ci.extent = {256, 128, 1};
++    ci.mipLevels = 9;
++    ci.arrayLayers = 1;
++    ci.samples = VK_SAMPLE_COUNT_1_BIT;
++    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
++    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
++    auto d = astcBc3ImageDesc(ci);
++    EXPECT_FALSE(d.hasFormatList);
++    EXPECT_EQ(d.format, ci.format);
++    EXPECT_EQ(d.extent.width, 256u);
++    EXPECT_EQ(d.mipLevels, 9u);
++    EXPECT_EQ(d.flags, ci.flags);
++    ci.pNext = &list;
++    EXPECT_TRUE(astcBc3ImageDesc(ci).hasFormatList);
++    list.viewFormatCount = 0;
++    EXPECT_FALSE(astcBc3ImageDesc(ci).hasFormatList);
++}
++
++}  // namespace
++}  // namespace vk
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.cpp b/host/vulkan/emulated_textures/compressed_image_info.cpp
+index 02b266ae..2e10e1a5 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.cpp
++++ b/host/vulkan/emulated_textures/compressed_image_info.cpp
+@@ -230,7 +230,10 @@ CompressedImageInfo::CompressedImageInfo(VkDevice device) : mDevice(device) {}
+ CompressedImageInfo::CompressedImageInfo(VkDevice device, const VkImageCreateInfo& createInfo,
+                                          GpuDecompressionPipelineManager* pipelineManager)
+     : mCompressedFormat(createInfo.format),
+-      mOutputFormat(getOutputFormat(mCompressedFormat)),
++      mAstcBc3(decideAstcBc3(GpuDecompressionPipelineManager::astcBc3Mode(),
++                             astcBc3ImageDesc(createInfo))),
++      mAstcDecoder(GpuDecompressionPipelineManager::astcDecoderFor(mAstcBc3)),
++      mOutputFormat(getOutputFormat(mCompressedFormat, mAstcBc3.bc3)),
+       mCompressedMipmapsFormat(getCompressedMipmapsFormat(mCompressedFormat)),
+       mImageType(createInfo.imageType),
+       mMipLevels(createInfo.mipLevels),
+@@ -241,7 +244,16 @@ CompressedImageInfo::CompressedImageInfo(VkDevice device, const VkImageCreateInf
+       mPipelineManager(pipelineManager) {}
+ 
+ // static
+-VkFormat CompressedImageInfo::getOutputFormat(VkFormat compFmt) {
++VkFormat CompressedImageInfo::getOutputFormatWithoutImage(VkFormat compFmt) {
++    return getOutputFormat(compFmt,
++                           GpuDecompressionPipelineManager::astcBc3Mode() == AstcBc3Mode::All);
++}
++
++// static
++VkFormat CompressedImageInfo::getOutputFormat(VkFormat compFmt, bool astcBc3) {
++    if (gfxstream::host::vk::isAstcLdr(compFmt)) {
++        return astcOutputFormat(compFmt, astcBc3);
++    }
+     switch (compFmt) {
+         case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
+         case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
+@@ -259,40 +271,6 @@ VkFormat CompressedImageInfo::getOutputFormat(VkFormat compFmt) {
+             return VK_FORMAT_R16G16_UNORM;
+         case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
+             return VK_FORMAT_R16G16_SNORM;
+-        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
+-        case VK_FORMAT_ASTC_5x4_UNORM_BLOCK:
+-        case VK_FORMAT_ASTC_5x5_UNORM_BLOCK:
+-        case VK_FORMAT_ASTC_6x5_UNORM_BLOCK:
+-        case VK_FORMAT_ASTC_6x6_UNORM_BLOCK:
+-        case VK_FORMAT_ASTC_8x5_UNORM_BLOCK:
+-        case VK_FORMAT_ASTC_8x6_UNORM_BLOCK:
+-        case VK_FORMAT_ASTC_8x8_UNORM_BLOCK:
+-        case VK_FORMAT_ASTC_10x5_UNORM_BLOCK:
+-        case VK_FORMAT_ASTC_10x6_UNORM_BLOCK:
+-        case VK_FORMAT_ASTC_10x8_UNORM_BLOCK:
+-        case VK_FORMAT_ASTC_10x10_UNORM_BLOCK:
+-        case VK_FORMAT_ASTC_12x10_UNORM_BLOCK:
+-        case VK_FORMAT_ASTC_12x12_UNORM_BLOCK:
+-            return GpuDecompressionPipelineManager::astcDecoder() == AstcDecoder::NewBc3
+-                       ? VK_FORMAT_BC3_UNORM_BLOCK
+-                       : VK_FORMAT_R8G8B8A8_UNORM;
+-        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
+-        case VK_FORMAT_ASTC_5x4_SRGB_BLOCK:
+-        case VK_FORMAT_ASTC_5x5_SRGB_BLOCK:
+-        case VK_FORMAT_ASTC_6x5_SRGB_BLOCK:
+-        case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
+-        case VK_FORMAT_ASTC_8x5_SRGB_BLOCK:
+-        case VK_FORMAT_ASTC_8x6_SRGB_BLOCK:
+-        case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
+-        case VK_FORMAT_ASTC_10x5_SRGB_BLOCK:
+-        case VK_FORMAT_ASTC_10x6_SRGB_BLOCK:
+-        case VK_FORMAT_ASTC_10x8_SRGB_BLOCK:
+-        case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
+-        case VK_FORMAT_ASTC_12x10_SRGB_BLOCK:
+-        case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
+-            return GpuDecompressionPipelineManager::astcDecoder() == AstcDecoder::NewBc3
+-                       ? VK_FORMAT_BC3_SRGB_BLOCK
+-                       : VK_FORMAT_R8G8B8A8_SRGB;
+         default:
+             return compFmt;
+     }
+@@ -679,7 +657,7 @@ VkResult CompressedImageInfo::initializeDecompressionPipeline(VulkanDispatch* vk
+         return VK_SUCCESS;
+     }
+ 
+-    mDecompPipeline = mPipelineManager->get(mCompressedFormat, mImageType);
++    mDecompPipeline = mPipelineManager->get(mCompressedFormat, mImageType, mAstcDecoder);
+     if (mDecompPipeline == nullptr) {
+         GFXSTREAM_ERROR("Failed to initialize GPU decompression pipeline");
+         return VK_ERROR_INITIALIZATION_FAILED;
+@@ -793,7 +771,7 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
+         vk->vkCmdPushConstants(commandBuffer, mDecompPipeline->pipelineLayout(),
+                                VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstant), &pushConstant);
+         // The old shader is per-block, the new shaders are per-pixel
+-        perPixel = GpuDecompressionPipelineManager::astcDecoder() != AstcDecoder::Old;
++        perPixel = mAstcDecoder != AstcDecoder::Old;
+     }
+     const uint32_t endMipLevel = std::min<uint32_t>(
+         range.baseMipLevel + range.levelCount,
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.h b/host/vulkan/emulated_textures/compressed_image_info.h
+index c186d7d7..cd8265b8 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.h
++++ b/host/vulkan/emulated_textures/compressed_image_info.h
+@@ -33,9 +33,15 @@ class CompressedImageInfo {
+    public:
+     // Static methods
+ 
+-    // Returns the format that this image will be converted to, if the original format isn't
+-    // natively supported by the GPU.
+-    static VkFormat getOutputFormat(VkFormat compFmt);
++    // Returns the format that an image (or a view) of `compFmt` is converted to, if the original
++    // format isn't natively supported by the GPU. `astcBc3` says whether an ASTC image is
++    // transcoded to BC3 (MAS, see astc_bc3_policy.h); it is ignored for ETC2 / EAC. For a view on
++    // an existing image use getOutputFormatForView(), which uses that image's decision.
++    static VkFormat getOutputFormat(VkFormat compFmt, bool astcBc3);
++
++    // The same, where there is no image to ask: format queries and render pass attachments.
++    // ASTC goes to BC3 only when every ASTC image does (ANDROID_EMU_VK_ASTC_BC3=1).
++    static VkFormat getOutputFormatWithoutImage(VkFormat compFmt);
+ 
+     // Returns the image format used to store the compressed data. Each pixel in the compressed
+     // mipmaps will hold an entire compressed block.
+@@ -119,6 +125,12 @@ class CompressedImageInfo {
+         return mCompressedMipmaps[level];
+     }
+     VkImage outputImage() { return mOutputImage; }
++    // The format of a view on the output image, for a view of `viewFormat` on the emulated image:
++    // follows this image's decision, since the output image holds BC3 or RGBA8 for all its views.
++    VkFormat getOutputFormatForView(VkFormat viewFormat) const {
++        return getOutputFormat(viewFormat, mAstcBc3.bc3);
++    }
++    const AstcBc3Decision& astcBc3Decision() const { return mAstcBc3; }
+     void setOutputImage(VkImage image) { mOutputImage = image; }
+     bool canDecompressOnCpu() { return mAstcTexture != nullptr; }
+     bool successfullyDecompressedOnCpu() const {
+@@ -153,6 +165,11 @@ class CompressedImageInfo {
+ 
+     // The original compressed format of this image. E.g.: VK_FORMAT_ASTC_4x4_UNORM_BLOCK
+     VkFormat mCompressedFormat = VK_FORMAT_UNDEFINED;
++    // MAS local (ModAVD/ModAVD#254): whether this (ASTC) image is transcoded to BC3, decided once
++    // from its create info, and the decoder that follows from it. The output format, the shader
++    // and the dispatch are derived from these, so they are declared before mOutputFormat.
++    AstcBc3Decision mAstcBc3;
++    AstcDecoder mAstcDecoder = AstcDecoder::NewRgb;
+     // The format that we decompressed the image to. E.g.: VK_FORMAT_R8G8B8A8_UINT
+     VkFormat mOutputFormat = VK_FORMAT_UNDEFINED;
+     // The format that we use to store the compressed data, since the original compressed format
+diff --git a/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp b/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp
+index e5e426e0..bce90a49 100644
+--- a/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp
++++ b/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp
+@@ -30,6 +30,9 @@ namespace {
+ // decompression first, before falling back to GPU decompression.
+ static AstcDecoder activeAstcDecoder = AstcDecoder::NewRgb;
+ 
++// MAS local (ModAVD/ModAVD#254): which ASTC images are transcoded to BC3 instead.
++static AstcBc3Mode activeAstcBc3Mode = AstcBc3Mode::Off;
++
+ struct ShaderGroup {
+     ShaderData shader1D;
+     ShaderData shader2D;
+@@ -60,7 +63,8 @@ DECLARE_SHADER_GROUP(Etc2RGBA8);
+ #undef DECLARE_SHADER_GROUP
+ 
+ // Returns the group of shaders that can decompress a given format, or null if none is found.
+-const ShaderGroup* getShaderGroup(VkFormat format) {
++// `astcDecoder` picks the group for ASTC formats.
++const ShaderGroup* getShaderGroup(VkFormat format, AstcDecoder astcDecoder) {
+     switch (format) {
+         case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
+         case VK_FORMAT_ASTC_5x4_UNORM_BLOCK:
+@@ -90,7 +94,7 @@ const ShaderGroup* getShaderGroup(VkFormat format) {
+         case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
+         case VK_FORMAT_ASTC_12x10_SRGB_BLOCK:
+         case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
+-            switch (activeAstcDecoder) {
++            switch (astcDecoder) {
+                 case AstcDecoder::Old:
+                     return &kShaderAstc;
+                 case AstcDecoder::NewRgb:
+@@ -98,6 +102,7 @@ const ShaderGroup* getShaderGroup(VkFormat format) {
+                 case AstcDecoder::NewBc3:
+                     return &kShaderAstcToBc3;
+             }
++            return nullptr;
+         case VK_FORMAT_EAC_R11_SNORM_BLOCK:
+             return &kShaderEacR11Snorm;
+ 
+@@ -126,8 +131,9 @@ const ShaderGroup* getShaderGroup(VkFormat format) {
+ }
+ 
+ // Returns the shader that can decompress a given image format and type
+-const ShaderData* getDecompressionShader(VkFormat format, VkImageType imageType) {
+-    const ShaderGroup* group = getShaderGroup(format);
++const ShaderData* getDecompressionShader(VkFormat format, VkImageType imageType,
++                                         AstcDecoder astcDecoder) {
++    const ShaderGroup* group = getShaderGroup(format, astcDecoder);
+     if (!group) return nullptr;
+ 
+     switch (imageType) {
+@@ -142,6 +148,8 @@ const ShaderData* getDecompressionShader(VkFormat format, VkImageType imageType)
+     }
+ }
+ 
++}  // namespace
++
+ const char* string_AstcDecoder(AstcDecoder decoder) {
+     switch (decoder) {
+         case AstcDecoder::Old:
+@@ -154,15 +162,14 @@ const char* string_AstcDecoder(AstcDecoder decoder) {
+     return "Unknown";
+ }
+ 
+-}  // namespace
+-
+ // static
+ std::unique_ptr<GpuDecompressionPipeline> GpuDecompressionPipeline::create(
+     VulkanDispatch* vk, VkDevice device, VkFormat compressedFormat,
+-    VkImageType imageType, VkDescriptorSetLayout descriptorSetLayout,
++    VkImageType imageType, AstcDecoder astcDecoder, VkDescriptorSetLayout descriptorSetLayout,
+     VkPipelineLayout pipelineLayout) {
+-    auto pipeline = std::unique_ptr<GpuDecompressionPipeline>(new GpuDecompressionPipeline(
+-        vk, device, compressedFormat, imageType, descriptorSetLayout, pipelineLayout));
++    auto pipeline = std::unique_ptr<GpuDecompressionPipeline>(
++        new GpuDecompressionPipeline(vk, device, compressedFormat, imageType, astcDecoder,
++                                     descriptorSetLayout, pipelineLayout));
+     if (!pipeline->initialize()) {
+         return nullptr;
+     }
+@@ -171,21 +178,28 @@ std::unique_ptr<GpuDecompressionPipeline> GpuDecompressionPipeline::create(
+ 
+ GpuDecompressionPipeline::GpuDecompressionPipeline(VulkanDispatch* vk, VkDevice device,
+                                                    VkFormat compressedFormat, VkImageType imageType,
++                                                   AstcDecoder astcDecoder,
+                                                    VkDescriptorSetLayout descriptorSetLayout,
+                                                    VkPipelineLayout pipelineLayout)
+     : mVk(vk),
+       mDevice(device),
+       mCompressedFormat(compressedFormat),
+       mImageType(imageType),
++      mAstcDecoder(astcDecoder),
+       mDescriptorSetLayout(descriptorSetLayout),
+       mPipelineLayout(pipelineLayout) {
++    // MAS local (ModAVD/ModAVD#254): print the decoder of this pipeline. This used to print the
++    // global setting, so ETC2 / EAC pipelines (which have their own shaders and never use it)
++    // said "NewBc3" when ANDROID_EMU_VK_ASTC_BC3=1. Pipelines are shared by every format that
++    // uses the same shader, so this line only names the first one.
+     GFXSTREAM_INFO("Created GPU decompression pipeline for format %s %s. ASTC decoder: %s",
+                    string_VkFormat(mCompressedFormat), string_VkImageType(imageType),
+-                   string_AstcDecoder(activeAstcDecoder));
++                   isAstc(mCompressedFormat) ? string_AstcDecoder(mAstcDecoder) : "n/a");
+ }
+ 
+ bool GpuDecompressionPipeline::initialize() {
+-    const ShaderData* shaderData = getDecompressionShader(mCompressedFormat, mImageType);
++    const ShaderData* shaderData =
++        getDecompressionShader(mCompressedFormat, mImageType, mAstcDecoder);
+     if (!shaderData) {
+         GFXSTREAM_WARNING("No decompression shader found for format %s and img type %s",
+                           string_VkFormat(mCompressedFormat), string_VkImageType(mImageType));
+@@ -231,15 +245,29 @@ GpuDecompressionPipeline::~GpuDecompressionPipeline() {
+ void GpuDecompressionPipelineManager::setAstcDecoder(AstcDecoder value) {
+     activeAstcDecoder = value;
+ }
+-AstcDecoder GpuDecompressionPipelineManager::astcDecoder() { return activeAstcDecoder; }
++
++// static
++void GpuDecompressionPipelineManager::setAstcBc3Mode(AstcBc3Mode mode) { activeAstcBc3Mode = mode; }
++
++// static
++AstcBc3Mode GpuDecompressionPipelineManager::astcBc3Mode() { return activeAstcBc3Mode; }
++
++// static
++AstcDecoder GpuDecompressionPipelineManager::astcDecoderFor(const AstcBc3Decision& decision) {
++    return decision.bc3 ? AstcDecoder::NewBc3 : activeAstcDecoder;
++}
+ 
+ GpuDecompressionPipelineManager::GpuDecompressionPipelineManager(VulkanDispatch* vk,
+                                                                  VkDevice device)
+     : mVk(vk), mDevice(device) {}
+ 
+ GpuDecompressionPipeline* GpuDecompressionPipelineManager::get(VkFormat compressedFormat,
+-                                                               VkImageType imageType) {
+-    auto& pipeline = mPipelines[getDecompressionShader(compressedFormat, imageType)];
++                                                               VkImageType imageType,
++                                                               AstcDecoder astcDecoder) {
++    // Keyed by shader: images of the same format can use different decoders (MAS, BC3 or RGBA8
++    // per image), and different formats share a shader.
++    auto& pipeline =
++        mPipelines[getDecompressionShader(compressedFormat, imageType, astcDecoder)];
+     if (!pipeline) {
+         VkDescriptorSetLayout descriptorSetLayout = getDescriptorSetLayout();
+         if (descriptorSetLayout == VK_NULL_HANDLE) return nullptr;
+@@ -248,7 +276,8 @@ GpuDecompressionPipeline* GpuDecompressionPipelineManager::get(VkFormat compress
+         if (pipelineLayout == VK_NULL_HANDLE) return nullptr;
+ 
+         pipeline = GpuDecompressionPipeline::create(mVk, mDevice, compressedFormat, imageType,
+-                                                    descriptorSetLayout, pipelineLayout);
++                                                    astcDecoder, descriptorSetLayout,
++                                                    pipelineLayout);
+     }
+     return pipeline.get();
+ }
+diff --git a/host/vulkan/emulated_textures/gpu_decompression_pipeline.h b/host/vulkan/emulated_textures/gpu_decompression_pipeline.h
+index 86580638..176275e3 100644
+--- a/host/vulkan/emulated_textures/gpu_decompression_pipeline.h
++++ b/host/vulkan/emulated_textures/gpu_decompression_pipeline.h
+@@ -18,6 +18,7 @@
+ #include <memory>
+ #include <unordered_map>
+ 
++#include "emulated_textures/astc_bc3_policy.h"
+ #include "goldfish_vk_dispatch.h"
+ #include "vulkan/vulkan.h"
+ 
+@@ -41,6 +42,10 @@ struct AstcPushConstant {
+     uint32_t smallBlock;
+ };
+ 
++enum class AstcDecoder{Old, NewRgb, NewBc3};
++
++const char* string_AstcDecoder(AstcDecoder decoder);
++
+ // Holds the Vulkan resources for the GPU decompression pipeline of a given emulated texture format.
+ // GpuDecompressionPipeline should be reused, use GpuDecompressionPipelineManager for that.
+ class GpuDecompressionPipeline {
+@@ -48,7 +53,7 @@ class GpuDecompressionPipeline {
+     // Factory method. Returns null if pipeline initialization failed.
+     static std::unique_ptr<GpuDecompressionPipeline> create(
+         VulkanDispatch* vk, VkDevice device, VkFormat compressedFormat,
+-        VkImageType imageType, VkDescriptorSetLayout descriptorSetLayout,
++        VkImageType imageType, AstcDecoder astcDecoder, VkDescriptorSetLayout descriptorSetLayout,
+         VkPipelineLayout pipelineLayout);
+ 
+     // GpuDecompressionPipeline is neither copyable nor movable.
+@@ -67,7 +72,7 @@ class GpuDecompressionPipeline {
+    private:
+     GpuDecompressionPipeline(VulkanDispatch* vk, VkDevice device,
+                              VkFormat compressedFormat, VkImageType imageType,
+-                             VkDescriptorSetLayout descriptorSetLayout,
++                             AstcDecoder astcDecoder, VkDescriptorSetLayout descriptorSetLayout,
+                              VkPipelineLayout pipelineLayout);
+ 
+     // Initializes the compute shader pipeline
+@@ -78,6 +83,7 @@ class GpuDecompressionPipeline {
+     VkDevice mDevice;
+     VkFormat mCompressedFormat;
+     VkImageType mImageType;
++    AstcDecoder mAstcDecoder;  // Only used for ASTC formats
+     VkDescriptorSetLayout mDescriptorSetLayout;
+     VkPipelineLayout mPipelineLayout;
+ 
+@@ -85,8 +91,6 @@ class GpuDecompressionPipeline {
+     VkPipeline mPipeline = VK_NULL_HANDLE;
+ };
+ 
+-enum class AstcDecoder{Old, NewRgb, NewBc3};
+-
+ // Acts as a cache for GpuDecompressionPipeline objects
+ // Currently no eviction strategy, but the maximum number of entries is bounded by the number of
+ // compressed formats that we emulate.
+@@ -95,14 +99,23 @@ class GpuDecompressionPipelineManager {
+    public:
+     // TODO(gregschlom) remove this once we fully remove the old decoder
+     static void setAstcDecoder(AstcDecoder value);
+-    static AstcDecoder astcDecoder();
++
++    // MAS local (ModAVD/ModAVD#254): set once at startup from ANDROID_EMU_VK_ASTC_BC3.
++    static void setAstcBc3Mode(AstcBc3Mode mode);
++    static AstcBc3Mode astcBc3Mode();
++
++    // The decoder of an ASTC image: NewBc3 if decideAstcBc3() said BC3 for it, the default decoder
++    // (setAstcDecoder) otherwise. Chosen once per image; see CompressedImageInfo.
++    static AstcDecoder astcDecoderFor(const AstcBc3Decision& decision);
+ 
+     GpuDecompressionPipelineManager(VulkanDispatch* vk, VkDevice device);
+ 
+     // Returns the cached pipeline for the decompression of a given image format and type.
++    // `astcDecoder` picks the shader for ASTC formats and is ignored for the other formats.
+     // If the pipeline doesn't exist yet, it will be created and initialized.
+     // Returns null if initialization of the pipeline failed.
+-    GpuDecompressionPipeline* get(VkFormat compressedFormat, VkImageType imageType);
++    GpuDecompressionPipeline* get(VkFormat compressedFormat, VkImageType imageType,
++                                  AstcDecoder astcDecoder);
+ 
+     // Erases everything from the cache
+     void clear();
+diff --git a/host/vulkan/emulated_textures/meson.build b/host/vulkan/emulated_textures/meson.build
+index 56eed177..61aaf7a3 100644
+--- a/host/vulkan/emulated_textures/meson.build
++++ b/host/vulkan/emulated_textures/meson.build
+@@ -2,6 +2,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ 
+ files_emulated_textures = files(
++  'astc_bc3_policy.cpp',
+   'astc_texture.cpp',
+   'compressed_image_info.cpp',
+   'gpu_decompression_pipeline.cpp',
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index 80ac4b13..889e3e5f 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -1756,10 +1756,23 @@ void VkEmulation::initFeatures(Features features) {
+     mGuestRenderDoc = std::move(features.guestRenderDoc);
+     // MAS (Endfield, 10-16), off by default: ANDROID_EMU_VK_ASTC_BC3=1 makes the GPU ASTC
+     // emulation transcode into BC3 instead of RGBA8, a quarter of the decompressed texture memory
+-    // (the emulated image keeps the raw ASTC blocks next to it either way).
+-    if (gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_BC3") == "1") {
+-        GpuDecompressionPipelineManager::setAstcDecoder(AstcDecoder::NewBc3);
+-        GFXSTREAM_INFO("MAS: GPU ASTC emulation decodes to BC3 (ANDROID_EMU_VK_ASTC_BC3)");
++    // (the emulated image keeps the raw ASTC blocks next to it either way). Which images is
++    // decided per image (astc_bc3_policy.h, ModAVD/ModAVD#254).
++    {
++        const std::string value =
++            gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_BC3");
++        AstcBc3Mode mode = AstcBc3Mode::Off;
++        if (!parseAstcBc3Mode(value, &mode)) {
++            GFXSTREAM_WARNING("MAS: ignoring ANDROID_EMU_VK_ASTC_BC3=%s", value.c_str());
++        }
++        GpuDecompressionPipelineManager::setAstcBc3Mode(mode);
++        if (mode == AstcBc3Mode::All) {
++            // Same line as before, so that =1 runs can be compared.
++            GFXSTREAM_INFO("MAS: GPU ASTC emulation decodes to BC3 (ANDROID_EMU_VK_ASTC_BC3)");
++        } else if (mode != AstcBc3Mode::Off) {
++            GFXSTREAM_INFO("MAS: GPU ASTC emulation, ANDROID_EMU_VK_ASTC_BC3=%s",
++                           string_AstcBc3Mode(mode));
++        }
+     }
+     mEnableYcbcrEmulation = features.enableYcbcrEmulation;
+     mGuestVulkanOnly = features.guestVulkanOnly;
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 3b300336..790ad348 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -3698,7 +3698,9 @@ class VkDecoderGlobalState::Impl {
+         if (deviceInfo->needEmulatedDecompression(pCreateInfo->format)) {
+             if (imageInfo->compressInfo && imageInfo->compressInfo->outputImage()) {
+                 createInfo = *pCreateInfo;
+-                createInfo.format = CompressedImageInfo::getOutputFormat(pCreateInfo->format);
++                // MAS: the image's own decision (BC3 or RGBA8 can differ per image).
++                createInfo.format =
++                    imageInfo->compressInfo->getOutputFormatForView(pCreateInfo->format);
+                 needEmulatedAlpha = CompressedImageInfo::needEmulatedAlpha(pCreateInfo->format);
+                 createInfo.image = imageInfo->compressInfo->outputImage();
+                 pCreateInfo = &createInfo;
+@@ -9051,7 +9053,8 @@ class VkDecoderGlobalState::Impl {
+                                pCreateInfo->pAttachments + pCreateInfo->attachmentCount);
+             for (auto& attachment : attachments) {
+                 if (needReformat && deviceInfo->needEmulatedDecompression(attachment.format)) {
+-                    attachment.format = CompressedImageInfo::getOutputFormat(attachment.format);
++                    attachment.format =
++                        CompressedImageInfo::getOutputFormatWithoutImage(attachment.format);
+                 }
+                 attachment.initialLayout =
+                     m_vkEmulation->adjustImageLayout(attachment.initialLayout);
+@@ -11178,7 +11181,7 @@ class VkDecoderGlobalState::Impl {
+         VkFormatProperties1or2* pFormatProperties) EXCLUDES(mMutex) {
+         if (isEmulatedCompressedTexture(format, physicalDevice, vk)) {
+             getPhysicalDeviceFormatPropertiesFunc(
+-                physicalDevice, CompressedImageInfo::getOutputFormat(format),
++                physicalDevice, CompressedImageInfo::getOutputFormatWithoutImage(format),
+                 pFormatProperties);
+             maskFormatPropertiesForEmulatedTextures(pFormatProperties);
+             maskFormatPropertiesForUnsupportedExtensions(pFormatProperties);

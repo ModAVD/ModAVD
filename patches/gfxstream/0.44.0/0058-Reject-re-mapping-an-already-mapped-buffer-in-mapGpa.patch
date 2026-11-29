@@ -1,0 +1,60 @@
+From 5415838b4177ae6cea5fdcd795ffcc5d44ecec1a Mon Sep 17 00:00:00 2001
+From: Jason Macnak <natsu@google.com>
+Date: Mon, 12 Oct 2026 15:16:25 +0000
+Subject: [PATCH 058/104] Reject re-mapping an already-mapped buffer in
+ mapGpaToBufferHandle
+
+In VkEmulation::mapGpaToBufferHandle, check whether memoryInfoPtr->gpa
+is already non-zero or whether gpa is already in mOccupiedGpas before
+mutating memoryInfoPtr->gpa.
+
+Previously, memoryInfoPtr->gpa was overwritten before the duplicate-GPA
+check and without checking whether the buffer handle already had an
+active GPA mapping. Calling rcMapGpaToBufferHandle twice on the same
+handle with different GPAs created two KVM memory regions while only
+retaining the second GPA in ExternalMemoryInfo::gpa, leaving the first
+KVM region mapped after freeExternalMemoryLocked().
+
+Requested by kocdemir@google.com.
+
+Bug: 509612899
+Test: Presubmit
+ORIGINAL_AUTHOR=kocdemir
+Change-Id: Ic927727975b346a6d97f9f23f1dd4658998ca2cd
+
+(cherry picked from commit e7e80f0e89c103b9c5779f1c9779d1dca2e12c30)
+---
+ host/vulkan/vk_common_operations.cpp | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index 22aecdaa..80ac4b13 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -4684,6 +4684,14 @@ int32_t VkEmulation::mapGpaToBufferHandle(uint32_t bufferHandle, uint64_t gpa, u
+         return VK_ERROR_MEMORY_MAP_FAILED;
+     }
+ 
++    if (memoryInfoPtr->gpa != 0u || mOccupiedGpas.find(gpa) != mOccupiedGpas.end()) {
++        GFXSTREAM_ERROR(
++            "rcMapGpaToBufferHandle: handle %u already mapped (gpa=0x%" PRIxPTR
++            ") or gpa 0x%" PRIx64 " already occupied; refusing.",
++            bufferHandle, memoryInfoPtr->gpa, gpa);
++        return VK_ERROR_MEMORY_MAP_FAILED;
++    }
++
+     memoryInfoPtr->gpa = gpa;
+     memoryInfoPtr->pageAlignedHva =
+         reinterpret_cast<uint8_t*>(memoryInfoPtr->mappedPtr) + memoryInfoPtr->bindOffset;
+@@ -4700,11 +4708,6 @@ int32_t VkEmulation::mapGpaToBufferHandle(uint32_t bufferHandle, uint64_t gpa, u
+                     memoryInfoPtr->mappedPtr, memoryInfoPtr->pageAlignedHva, memoryInfoPtr->gpa,
+                     memoryInfoPtr->gpa + memoryInfoPtr->sizeToPage);
+ 
+-    if (mOccupiedGpas.find(gpa) != mOccupiedGpas.end()) {
+-        // emugl::emugl_crash_reporter("FATAL: already mapped gpa 0x%lx! ", gpa);
+-        return VK_ERROR_MEMORY_MAP_FAILED;
+-    }
+-
+     get_gfxstream_vm_operations().map_user_memory(gpa, memoryInfoPtr->pageAlignedHva,
+                                                memoryInfoPtr->sizeToPage);
+ 

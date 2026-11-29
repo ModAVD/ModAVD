@@ -1,0 +1,303 @@
+From 4b73a89c758f5e07a47e356bdfcc1a67f990e76c Mon Sep 17 00:00:00 2001
+From: sergiuferentz <sergiuferentz@google.com>
+Date: Tue, 13 Oct 2026 14:21:50 +0100
+Subject: [PATCH 069/104] gfxstream: Validate dimensions and prevent overflow
+ in uncompressTexture
+
+Validate width, height, xoffset, yoffset, and imageSize in GLES1
+glCompressedTexSubImage2D and doCompressedTexImage2D, and use 64-bit
+arithmetic when computing output buffer sizes in uncompressTexture and
+compressed texture decoders. Also replace scalar delete with delete[].
+
+Bug: 509612052
+Test: bazel test @gfxstream//host:gfxstream_framebuffer_tests --test_filter=*CompressedTexSubImage2D*
+Change-Id: I03a650760bc6dadaca40afb41de3b16442dd65f5
+(cherry picked from commit 4db911a2ad70be0ac5cb02bec37ca04c4ec832e0)
+---
+ host/frame_buffer_unittest.cpp                | 36 ++++++++++++
+ .../glestranslator/common/palette_texture.cpp | 56 +++++++++++++------
+ .../glestranslator/common/texture_utils.cpp   | 33 ++++++-----
+ .../gl/glestranslator/gles_cm/gles_cm_imp.cpp |  8 ++-
+ 4 files changed, 100 insertions(+), 33 deletions(-)
+
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index b9068641..9c07bc30 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -1322,6 +1322,42 @@ TEST_F(FrameBufferTest, Gles2ValidateAtt0PreDrawLargeUintIndexDoesNotOverflow) {
+     mFb->destroyEmulatedEglWindowSurface(surface);
+ }
+ 
++TEST_F(FrameBufferTest, Gles1CompressedTexSubImage2DOverflowRejected) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    HandleType ctx1 = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_CM);
++    ASSERT_NE((HandleType)0, ctx1);
++    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    ASSERT_NE((HandleType)0, surface);
++    EXPECT_TRUE(mFb->bindContext(ctx1, surface, surface));
++
++    auto& gl1 = mRenderThreadInfo->m_glInfo->m_glDec;
++    std::vector<uint8_t> dummyData(1024 + 64, 0);
++    (void)gl1.glGetError();
++
++    // width = 0x40000010, height = 1 would overflow 32-bit width * height * 4 in uncompressTexture.
++    gl1.glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0x40000010, 1, GL_PALETTE8_RGBA8_OES,
++                                  static_cast<GLsizei>(dummyData.size()), dummyData.data());
++    EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl1.glGetError());
++
++    // imageSize smaller than the 1024-byte palette for GL_PALETTE8_RGBA8_OES must also be rejected.
++    gl1.glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_PALETTE8_RGBA8_OES, 16,
++                                  dummyData.data());
++    EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl1.glGetError());
++
++    // level > 0 in glCompressedTexSubImage2D must allocate for the full width x height rather
++    // than shifting width/height down by level and causing glTexSubImage2D to overread.
++    gl1.glCompressedTexSubImage2D(GL_TEXTURE_2D, 1, 0, 0, 8, 8, GL_PALETTE8_RGBA8_OES,
++                                  static_cast<GLsizei>(dummyData.size()), dummyData.data());
++    (void)gl1.glGetError();
++
++    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
++    mFb->destroyEmulatedEglContext(ctx1);
++    mFb->destroyEmulatedEglWindowSurface(surface);
++}
++
+ }  // namespace
+ }  // namespace host
+ }  // namespace gfxstream
+diff --git a/host/gl/glestranslator/common/palette_texture.cpp b/host/gl/glestranslator/common/palette_texture.cpp
+index 432683ff..96560192 100644
+--- a/host/gl/glestranslator/common/palette_texture.cpp
++++ b/host/gl/glestranslator/common/palette_texture.cpp
+@@ -14,7 +14,11 @@
+ * limitations under the License.
+ */
+ #include "common/palette_texture.h"
++#include <limits.h>
++#include <stddef.h>
++#include <stdint.h>
+ #include <stdio.h>
++#include <string.h>
+ 
+ 
+ 
+@@ -77,7 +81,7 @@ void getPaletteInfo(GLenum internalFormat,unsigned int& indexSizeBits,unsigned i
+ 
+ Color paletteColor(const unsigned char* pallete,unsigned int index,GLenum format)
+ {
+-        short s;
++        uint16_t s = 0;
+         switch(format) {
+         //RGB
+     case GL_PALETTE4_RGB8_OES:
+@@ -85,7 +89,7 @@ Color paletteColor(const unsigned char* pallete,unsigned int index,GLenum format
+             return Color(pallete[index],pallete[index+1],pallete[index+2],0);
+     case GL_PALETTE8_R5_G6_B5_OES:
+     case GL_PALETTE4_R5_G6_B5_OES:
+-            s = *((short *)(pallete+index));
++            memcpy(&s, pallete + index, sizeof(uint16_t));
+             return Color((s >> 11)*255/31,((s >> 5) & 0x3f)*255/63 ,(s & 0x1f)*255/31,0);
+ 
+         //RGBA
+@@ -94,11 +98,11 @@ Color paletteColor(const unsigned char* pallete,unsigned int index,GLenum format
+             return Color(pallete[index],pallete[index+1],pallete[index+2],pallete[index+3]);
+     case GL_PALETTE4_RGBA4_OES:
+     case GL_PALETTE8_RGBA4_OES:
+-            s = *((short *)(pallete+index));
++            memcpy(&s, pallete + index, sizeof(uint16_t));
+             return Color(((s >> 12) & 0xf)*255/15,((s >> 8) & 0xf)*255/15,((s >> 4) & 0xf)*255/15 ,(s & 0xf)*255/15);
+     case GL_PALETTE4_RGB5_A1_OES:
+     case GL_PALETTE8_RGB5_A1_OES:
+-            s = *((short *)(pallete+index));
++            memcpy(&s, pallete + index, sizeof(uint16_t));
+             return Color(((s >> 11) & 0x1f)*255/31,((s >> 6) & 0x1f)*255/31,((s >> 1) & 0x1f)*255/31 ,(s & 0x1) * 255);
+         default:
+             return Color(255,255,255,255);
+@@ -111,37 +115,55 @@ unsigned char* uncompressTexture(GLenum internalformat,GLenum& formatOut,GLsizei
+     unsigned int colorSizeBytes = 0; //the size of each color cell in the pallete
+ 
+     getPaletteInfo(internalformat,indexSizeBits,colorSizeBytes,formatOut);
+-    if(!data)
++    if (!data || width <= 0 || height <= 0 || level < 0 || imageSize < 0 ||
++        indexSizeBits == 0 || colorSizeBytes == 0)
+     {
+         return NULL;
+     }
+ 
+     const unsigned char* palette = static_cast<const unsigned char *>(data);
++    const unsigned char* dataEnd = palette + imageSize;
+ 
+     //the pallete positioned in the begininng of the data
+     // so we jump over it to get to the colos indices in the palette
+ 
+-    int nColors = 2 << (indexSizeBits -1); //2^indexSizeBits
+-    int paletteSizeBytes = nColors*colorSizeBytes;
+-    const unsigned char* imageIndices =  palette + paletteSizeBytes;
++    int nColors = 2 << (indexSizeBits - 1); //2^indexSizeBits
++    int paletteSizeBytes = nColors * colorSizeBytes;
++    if (imageSize < paletteSizeBytes) {
++        return NULL;
++    }
++    const unsigned char* imageIndices = palette + paletteSizeBytes;
+ 
+     //jumping to the the correct mipmap level
+     for(int i=0;i<level;i++) {
+-        imageIndices+= (width*height*indexSizeBits)/8;
+-        width  = width  >> 1;
+-        height = height >> 1;
++        uint64_t levelBytes =
++            (static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * indexSizeBits + 7) / 8;
++        if (levelBytes > static_cast<uint64_t>(dataEnd - imageIndices)) {
++            return NULL;
++        }
++        imageIndices += levelBytes;
++        width  = (width >> 1) ? (width >> 1) : 1;
++        height = (height >> 1) ? (height >> 1) : 1;
+     }
+ 
+     int colorSizeOut = (formatOut == GL_RGB? 3:4);
+-    int nPixels = width*height;
+-    unsigned char* pixelsOut = new unsigned char[nPixels*colorSizeOut];
++    uint64_t nPixels64 = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
++    uint64_t outBytes64 = nPixels64 * static_cast<uint64_t>(colorSizeOut);
++    if (outBytes64 == 0 || outBytes64 > static_cast<uint64_t>(INT32_MAX)) {
++        return NULL;
++    }
++    int nPixels = static_cast<int>(nPixels64);
++    unsigned char* pixelsOut = new unsigned char[static_cast<size_t>(outBytes64)];
+     if(!pixelsOut) return NULL;
++    memset(pixelsOut, 0, static_cast<size_t>(outBytes64));
+ 
+-    int leftBytes = ((palette + imageSize) /* the end of data pointer*/
+-                      - imageIndices);
+-    int leftPixels = (leftBytes * 8 )/indexSizeBits;
++    ptrdiff_t leftBytes = dataEnd - imageIndices;
++    if (leftBytes < 0) {
++        leftBytes = 0;
++    }
++    uint64_t leftPixels64 = (static_cast<uint64_t>(leftBytes) * 8) / indexSizeBits;
+ 
+-    int maxIndices = (leftPixels < nPixels) ? leftPixels:nPixels;
++    int maxIndices = (leftPixels64 < nPixels64) ? static_cast<int>(leftPixels64) : nPixels;
+ 
+     //filling the pixels array
+     for(int i =0 ; i < maxIndices ; i++) {
+diff --git a/host/gl/glestranslator/common/texture_utils.cpp b/host/gl/glestranslator/common/texture_utils.cpp
+index 8997cd75..a19008d7 100644
+--- a/host/gl/glestranslator/common/texture_utils.cpp
++++ b/host/gl/glestranslator/common/texture_utils.cpp
+@@ -404,6 +404,10 @@ void doCompressedTexImage2D(GLEScontext* ctx, GLenum target, GLint level,
+ 
+     glTexImage2DPtr_t glTexImage2DPtr;
+     glTexImage2DPtr = (glTexImage2DPtr_t)funcPtr;*/
++    SET_ERROR_IF(width < 0 || height < 0 ||
++                 width > ctx->getMaxTexSize() + 2 || height > ctx->getMaxTexSize() + 2 ||
++                 imageSize < 0,
++                 GL_INVALID_VALUE);
+     bool needUnpackBuffer = false;
+     if (ctx->getMajorVersion() >= 3) {
+         GLint unpackBuffer = 0;
+@@ -479,15 +483,15 @@ void doCompressedTexImage2D(GLEScontext* ctx, GLenum target, GLint level,
+             }
+         }
+ 
+-        const int32_t align = unpackAlignment - 1;
+-        const int32_t bpr = ((width * pixelSize) + align) & ~align;
+-        const size_t size = bpr * height;
++        const size_t align = static_cast<size_t>(unpackAlignment - 1);
++        const size_t bpr = ((static_cast<size_t>(width) * static_cast<size_t>(pixelSize)) + align) & ~align;
++        const size_t size = bpr * static_cast<size_t>(height);
+         std::unique_ptr<etc1_byte[]> pOut(new etc1_byte[size]);
+ 
+         int res =
+             etc2_decode_image(
+                     (const etc1_byte*)data, etcFormat, pOut.get(),
+-                    width, height, bpr);
++                    width, height, static_cast<int32_t>(bpr));
+         SET_ERROR_IF(res!=0, GL_INVALID_VALUE);
+ 
+         glTexImage2DPtr(target, level, convertedInternalFormat,
+@@ -511,9 +515,9 @@ void doCompressedTexImage2D(GLEScontext* ctx, GLenum target, GLint level,
+         bool srgb;
+         getAstcFormatInfo(internalformat, &blockWidth, &blockHeight, &srgb);
+ 
+-        const int32_t align = unpackAlignment - 1;
+-        const int32_t stride = ((width * 4) + align) & ~align;
+-        const size_t size = stride * height;
++        const size_t align = static_cast<size_t>(unpackAlignment - 1);
++        const size_t stride = ((static_cast<size_t>(width) * 4) + align) & ~align;
++        const size_t size = stride * static_cast<size_t>(height);
+ 
+         AlignedBuf<uint8_t, 64> alignedUncompressedData(size);
+ 
+@@ -528,7 +532,7 @@ void doCompressedTexImage2D(GLEScontext* ctx, GLenum target, GLint level,
+     } else if (isPaletteFormat(internalformat)) {
+         // TODO: fix the case when GL_PIXEL_UNPACK_BUFFER is bound
+         SET_ERROR_IF(
+-            level > log2(ctx->getMaxTexSize()) ||
++            level < -log2(ctx->getMaxTexSize()) ||
+             border !=0 || level > 0 ||
+             !GLESvalidate::texImgDim(
+                 width, height, ctx->getMaxTexSize() + 2),
+@@ -546,11 +550,12 @@ void doCompressedTexImage2D(GLEScontext* ctx, GLenum target, GLint level,
+             unsigned char* uncompressed =
+                 uncompressTexture(internalformat, uncompressedFrmt,
+                                   width, height, imageSize, data, i);
++            SET_ERROR_IF(!uncompressed, GL_INVALID_VALUE);
+             glTexImage2DPtr(target, i, uncompressedFrmt,
+                             tmpWidth, tmpHeight, border,
+                             uncompressedFrmt, GL_UNSIGNED_BYTE, uncompressed);
+-            tmpWidth /= 2;
+-            tmpHeight /= 2;
++            tmpWidth = (tmpWidth >> 1) ? (tmpWidth >> 1) : 1;
++            tmpHeight = (tmpHeight >> 1) ? (tmpHeight >> 1) : 1;
+             delete [] uncompressed;
+         }
+     } else if (isRgtcFormat(internalformat)) {
+@@ -595,13 +600,13 @@ void doCompressedTexImage2D(GLEScontext* ctx, GLenum target, GLint level,
+                 data = emulatedData.get();
+             }
+         }
+-        const int32_t align = unpackAlignment - 1;
+-        const int32_t bpr = ((width * pixelSize) + align) & ~align;
+-        const size_t size = bpr * height;
++        const size_t align = static_cast<size_t>(unpackAlignment - 1);
++        const size_t bpr = ((static_cast<size_t>(width) * pixelSize) + align) & ~align;
++        const size_t size = bpr * static_cast<size_t>(height);
+         std::unique_ptr<uint8_t[]> pOut(new uint8_t[size]);
+ 
+         int res =
+-            rgtc_decode_image((const uint8_t*)data, rgtcFormat, pOut.get(), width, height, bpr);
++            rgtc_decode_image((const uint8_t*)data, rgtcFormat, pOut.get(), width, height, static_cast<int32_t>(bpr));
+         SET_ERROR_IF(res != 0, GL_INVALID_VALUE);
+         glTexImage2DPtr(target, level, convertedInternalFormat, width, height, border, format, type,
+                         pOut.get());
+diff --git a/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp b/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp
+index 29b8f1b2..0a2356eb 100644
+--- a/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp
++++ b/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp
+@@ -755,6 +755,9 @@ GL_API void GL_APIENTRY  glCompressedTexSubImage2D( GLenum target, GLint level,
+     GLES_CM_TRACE()
+     SET_ERROR_IF(!(GLEScmValidate::texCompImgFrmt(format) && GLEScmValidate::textureTargetEx(target)),GL_INVALID_ENUM);
+     SET_ERROR_IF(level < 0 || level > log2(ctx->getMaxTexSize()),GL_INVALID_VALUE)
++    SET_ERROR_IF(xoffset < 0 || yoffset < 0 || imageSize < 0 ||
++                 !GLEScmValidate::texImgDim(width, height, ctx->getMaxTexSize() + 2),
++                 GL_INVALID_VALUE);
+     SET_ERROR_IF(!data,GL_INVALID_OPERATION);
+ 
+     if (shouldPassthroughCompressedFormat(ctx, format)) {
+@@ -762,9 +765,10 @@ GL_API void GL_APIENTRY  glCompressedTexSubImage2D( GLenum target, GLint level,
+                                              height, format, imageSize, data);
+     } else {
+         GLenum uncompressedFrmt;
+-        unsigned char* uncompressed = uncompressTexture(format,uncompressedFrmt,width,height,imageSize,data,level);
++        unsigned char* uncompressed = uncompressTexture(format,uncompressedFrmt,width,height,imageSize,data,0);
++        SET_ERROR_IF(!uncompressed, GL_INVALID_VALUE);
+         ctx->dispatcher().glTexSubImage2D(target,level,xoffset,yoffset,width,height,uncompressedFrmt,GL_UNSIGNED_BYTE,uncompressed);
+-        delete uncompressed;
++        delete[] uncompressed;
+     }
+ 
+     TextureData* texData = getTextureTargetData(target);

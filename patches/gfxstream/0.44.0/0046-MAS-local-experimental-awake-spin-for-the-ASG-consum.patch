@@ -1,0 +1,390 @@
+From fab0589b08195483242d3a1f0be8e3442f1bc3d6 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Fri, 27 Nov 2026 20:30:31 +0100
+Subject: [PATCH 046/104] MAS local: experimental awake spin for the ASG
+ consumer (default off)
+
+MAS local experiment, not for upstream and not in a release branch yet.
+
+simpleperf in the guest shows the GL thread spending 60-65 % of its time
+in goldfish_address_space.ko sending ASG_NOTIFY_AVAILABLE pings; each ping
+is an MMIO write and a VM exit, which is expensive under WHPX. The guest
+(AddressSpaceStream.cpp) pings after every write unless host_state is
+RENDERING, so it keeps pinging while the host is awake in CAN_CONSUME.
+
+New switch ANDROID_EMU_ASG_AWAKE_SPIN_US, read once per process. Unset or
+0 keeps the existing behavior. With N > 0, RingStream::readRaw():
+
+- reports ASG_HOST_STATE_RENDERING instead of CAN_CONSUME while it waits
+  on an empty ring, so the guest skips the ping after its writes;
+- spins up to N microseconds (from entering the wait) with _mm_pause,
+  reading the monotonic clock every 32 spins and yielding the time slice
+  every 1024 spins, before going to sleep;
+- before sleeping, stores NEED_NOTIFY with a seq_cst store (xchg on x86)
+  and rechecks the to_host ring, the large xfer ring and transfer_size.
+  If any is non-zero it goes back to RENDERING and keeps reading;
+  otherwise it blocks in onUnavailableRead(). The guest bumps write_pos
+  with a locked RMW before loading host_state, so either the recheck sees
+  the data or the guest sees NEED_NOTIFY and pings.
+
+Exit, snapshot and large xfer handling are unchanged; RENDERING is still
+set before returning data.
+
+Counters: sleeps and "recheck found data, did not sleep" (only counted
+with the switch on), and ASG_NOTIFY_AVAILABLE pings received by
+gfxstream's AddressSpaceGraphicsContext (always counted). With
+ANDROID_EMU_ASG_STATS=1, one INFO line prefixed "asg-awake:" is logged
+when a counter changed and at least 5 seconds passed since the last line.
+
+Change-Id: Iedd39591838c89c0cd9de67a213d5d65ec8918ba
+---
+ host/address_space/address_space_graphics.cpp | 105 ++++++++++++++++
+ .../include/gfxstream/host/asg_awake.h        |  46 +++++++
+ host/ring_stream.cpp                          | 118 +++++++++++++++++-
+ 3 files changed, 267 insertions(+), 2 deletions(-)
+ create mode 100644 host/address_space/include/gfxstream/host/asg_awake.h
+
+diff --git a/host/address_space/address_space_graphics.cpp b/host/address_space/address_space_graphics.cpp
+index fb5482be..4988f43c 100644
+--- a/host/address_space/address_space_graphics.cpp
++++ b/host/address_space/address_space_graphics.cpp
+@@ -14,18 +14,121 @@
+ 
+ #include "gfxstream/host/address_space_graphics.h"
+ 
++#include <stdlib.h>
++
++#include <atomic>
+ #include <memory>
+ #include <optional>
++#include <string>
+ 
+ #include "gfxstream/AlignedBuf.h"
+ #include "gfxstream/host/address_space_device.h"
+ #include "gfxstream/common/logging.h"
++#include "gfxstream/host/asg_awake.h"
+ #include "gfxstream/host/sub_allocator.h"
++#include "gfxstream/system/System.h"
+ #include "render-utils/address_space_operations.h"
+ 
+ namespace gfxstream {
+ namespace host {
+ 
++// MAS local experiment (ANDROID_EMU_ASG_AWAKE_SPIN_US / ANDROID_EMU_ASG_STATS),
++// see asg_awake.h.
++namespace {
++
++std::atomic<uint64_t> sAsgNotifyAvailableCount{0};
++std::atomic<uint64_t> sAsgAwakeSleepCount{0};
++std::atomic<uint64_t> sAsgAwakeRecheckHitCount{0};
++
++constexpr uint64_t kAsgStatsIntervalUs = 5000000ULL;
++constexpr unsigned long kAsgAwakeSpinUsMax = 1000000UL;
++
++uint32_t readAsgAwakeSpinUs() {
++    const std::string value =
++        gfxstream::base::getEnvironmentVariable("ANDROID_EMU_ASG_AWAKE_SPIN_US");
++    if (value.empty()) {
++        return 0;
++    }
++    char* end = nullptr;
++    unsigned long parsed = strtoul(value.c_str(), &end, 10);
++    if (end == value.c_str()) {
++        return 0;
++    }
++    if (parsed > kAsgAwakeSpinUsMax) {
++        parsed = kAsgAwakeSpinUsMax;
++    }
++    return static_cast<uint32_t>(parsed);
++}
++
++bool asgStatsEnabled() {
++    static const bool sEnabled =
++        gfxstream::base::getEnvironmentVariable("ANDROID_EMU_ASG_STATS") == "1";
++    return sEnabled;
++}
++
++}  // namespace
++
++uint32_t asgAwakeSpinUs() {
++    static const uint32_t sSpinUs = readAsgAwakeSpinUs();
++    return sSpinUs;
++}
++
++void asgAwakeNoteSleep() {
++    sAsgAwakeSleepCount.fetch_add(1, std::memory_order_relaxed);
++}
++
++void asgAwakeNoteRecheckHit() {
++    sAsgAwakeRecheckHitCount.fetch_add(1, std::memory_order_relaxed);
++}
++
++void asgNoteNotifyAvailable() {
++    sAsgNotifyAvailableCount.fetch_add(1, std::memory_order_relaxed);
++}
++
++void asgStatsMaybeLog() {
++    if (!asgStatsEnabled()) {
++        return;
++    }
++
++    static std::atomic<uint64_t> sLastLogUs{0};
++    static std::atomic<uint64_t> sLastPings{0};
++    static std::atomic<uint64_t> sLastSleeps{0};
++    static std::atomic<uint64_t> sLastRecheckHits{0};
++
++    const uint64_t nowUs = gfxstream::base::getHighResTimeUs();
++    uint64_t lastUs = sLastLogUs.load(std::memory_order_relaxed);
++    if (lastUs == 0) {
++        // First call opens the first window.
++        sLastLogUs.compare_exchange_strong(lastUs, nowUs, std::memory_order_relaxed);
++        return;
++    }
++    if (nowUs - lastUs < kAsgStatsIntervalUs) {
++        return;
++    }
++    // Only the thread that moves the window forward prints.
++    if (!sLastLogUs.compare_exchange_strong(lastUs, nowUs, std::memory_order_relaxed)) {
++        return;
++    }
++
++    const uint64_t pings = sAsgNotifyAvailableCount.load(std::memory_order_relaxed);
++    const uint64_t sleeps = sAsgAwakeSleepCount.load(std::memory_order_relaxed);
++    const uint64_t recheckHits = sAsgAwakeRecheckHitCount.load(std::memory_order_relaxed);
++    const uint64_t dPings = pings - sLastPings.exchange(pings, std::memory_order_relaxed);
++    const uint64_t dSleeps = sleeps - sLastSleeps.exchange(sleeps, std::memory_order_relaxed);
++    const uint64_t dRecheckHits =
++        recheckHits - sLastRecheckHits.exchange(recheckHits, std::memory_order_relaxed);
++    if (dPings == 0 && dSleeps == 0 && dRecheckHits == 0) {
++        return;
++    }
++
++    GFXSTREAM_INFO("asg-awake: window_ms=%llu pings=%llu sleeps=%llu no_sleep_recheck=%llu "
++                   "spin_us=%u",
++                   static_cast<unsigned long long>((nowUs - lastUs) / 1000),
++                   static_cast<unsigned long long>(dPings),
++                   static_cast<unsigned long long>(dSleeps),
++                   static_cast<unsigned long long>(dRecheckHits), asgAwakeSpinUs());
++}
++
+ struct AllocationCreateInfo {
+     bool virtioGpu;
+     bool hostmemRegisterFixed;
+@@ -610,6 +713,8 @@ void AddressSpaceGraphicsContext::perform(AddressSpaceDevicePingInfo* info) {
+         break;
+     }
+     case ASG_NOTIFY_AVAILABLE:
++        asgNoteNotifyAvailable();
++        asgStatsMaybeLog();
+         mConsumerMessages.trySend(ConsumerCommand::Wakeup);
+         info->metadata = 0;
+         break;
+diff --git a/host/address_space/include/gfxstream/host/asg_awake.h b/host/address_space/include/gfxstream/host/asg_awake.h
+new file mode 100644
+index 00000000..7acd04cd
+--- /dev/null
++++ b/host/address_space/include/gfxstream/host/asg_awake.h
+@@ -0,0 +1,46 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#pragma once
++
++#include <stdint.h>
++
++// MAS local experiment: keep the ASG consumer "awake" (report RENDERING while
++// it spins on an empty ring) so the guest skips ASG_NOTIFY_AVAILABLE pings.
++//
++// ANDROID_EMU_ASG_AWAKE_SPIN_US=N (N > 0): spin up to N microseconds on an
++//   empty ring before going to sleep. Unset or 0 keeps the stock behavior.
++// ANDROID_EMU_ASG_STATS=1: log ping / sleep counters every 5 seconds
++//   (prefix "asg-awake:").
++// Both are read once per process.
++
++namespace gfxstream {
++namespace host {
++
++// Value of ANDROID_EMU_ASG_AWAKE_SPIN_US, 0 if unset or invalid.
++uint32_t asgAwakeSpinUs();
++
++// The consumer really blocked in onUnavailableRead().
++void asgAwakeNoteSleep();
++// The consumer found data in the pre-sleep recheck and did not block.
++void asgAwakeNoteRecheckHit();
++// One ASG_NOTIFY_AVAILABLE ping was received (counted regardless of the switch).
++void asgNoteNotifyAvailable();
++
++// Prints one "asg-awake:" line if ANDROID_EMU_ASG_STATS=1, at least 5 seconds
++// passed since the last line and some counter changed. Cheap when disabled.
++void asgStatsMaybeLog();
++
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/ring_stream.cpp b/host/ring_stream.cpp
+index ece1981b..a13d8a07 100644
+--- a/host/ring_stream.cpp
++++ b/host/ring_stream.cpp
+@@ -17,6 +17,14 @@
+ #include <assert.h>
+ #include <memory.h>
+ 
++#include <thread>
++
++#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
++#include <immintrin.h>
++#define GFXSTREAM_ASG_AWAKE_MM_PAUSE 1
++#endif
++
++#include "gfxstream/host/asg_awake.h"
+ #include "gfxstream/host/dma_device.h"
+ #include "gfxstream/common/logging.h"
+ #include "gfxstream/host/stream_utils.h"
+@@ -27,6 +35,26 @@
+ namespace gfxstream {
+ namespace {
+ 
++// MAS local experiment (ANDROID_EMU_ASG_AWAKE_SPIN_US), see asg_awake.h.
++// While spinning on an empty ring: read the clock every 32 spins and give up
++// the time slice every 1024 spins; otherwise just a CPU pause.
++constexpr uint32_t kAsgAwakeClockCheckMask = 31;
++constexpr uint32_t kAsgAwakeYieldMask = 1023;
++
++inline void AsgAwakeSpinOnce(uint32_t spins) {
++    if ((spins & kAsgAwakeYieldMask) == 0) {
++        std::this_thread::yield();  // SwitchToThread() on Windows, sched_yield() elsewhere
++        return;
++    }
++#if defined(GFXSTREAM_ASG_AWAKE_MM_PAUSE)
++    _mm_pause();
++#elif defined(__aarch64__)
++    __asm__ __volatile__("yield");
++#else
++    std::this_thread::yield();
++#endif
++}
++
+ struct asg_context CreateContext(const AsgConsumerCreateInfo& info) {
+     struct asg_context context = asg_context_create(info.ring_storage, info.buffer, info.buffer_size);
+ 
+@@ -158,7 +186,17 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+     uint32_t spins = 0;
+     bool inLargeXfer = true;
+ 
+-    *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
++    // ANDROID_EMU_ASG_AWAKE_SPIN_US: 0 keeps the stock behavior below. N > 0
++    // reports RENDERING (not CAN_CONSUME) while waiting so the guest does not
++    // ping after each write, spins up to N us on an empty ring, and does a
++    // NEED_NOTIFY + recheck handshake before sleeping.
++    const uint32_t awakeSpinUs = host::asgAwakeSpinUs();
++    const asg_host_state waitingState =
++        awakeSpinUs ? ASG_HOST_STATE_RENDERING : ASG_HOST_STATE_CAN_CONSUME;
++    uint64_t awakeSpinStartUs = 0;  // 0: not inside a spin window
++    uint32_t awakeSpins = 0;
++
++    *(mContext.host_state) = waitingState;
+ 
+     while (count < wanted) {
+ 
+@@ -179,7 +217,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+             break;
+         }
+ 
+-        *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
++        *(mContext.host_state) = waitingState;
+ 
+         if (mShouldExit) {
+             return nullptr;
+@@ -232,6 +270,82 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+                 inLargeXfer = false;
+             }
+ 
++            if (awakeSpinUs) {
++                if (!awakeSpinStartUs) {
++                    awakeSpinStartUs = gfxstream::base::getHighResTimeUs();
++                    awakeSpins = 0;
++                }
++                AsgAwakeSpinOnce(++awakeSpins);
++                if (awakeSpins & kAsgAwakeClockCheckMask) {
++                    continue;
++                }
++
++                if (mShouldExit) {
++                    return nullptr;
++                }
++
++                if (mShouldExitForSnapshot && mInSnapshotOperation) {
++                    return nullptr;
++                }
++
++                if (gfxstream::base::getHighResTimeUs() - awakeSpinStartUs < awakeSpinUs) {
++                    continue;
++                }
++                // Spun N us without data. The next wait opens a new window.
++                awakeSpinStartUs = 0;
++
++                // Pre-sleep handshake. The guest bumps write_pos with a locked
++                // RMW and then loads host_state; we store NEED_NOTIFY with a
++                // seq_cst store (xchg on x86) and then load the rings. One side
++                // must see the other: either the recheck below sees the data,
++                // or the guest sees NEED_NOTIFY and pings (a queued Wakeup also
++                // survives until onUnavailableRead() receives it).
++                __atomic_store_n(&mContext.to_host->state,
++                                 static_cast<uint32_t>(ASG_HOST_STATE_NEED_NOTIFY),
++                                 __ATOMIC_SEQ_CST);
++                if (ring_buffer_available_read(mContext.to_host, 0) ||
++                    ring_buffer_available_read(mContext.to_host_large_xfer.ring,
++                                               &mContext.to_host_large_xfer.view) ||
++                    __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_SEQ_CST)) {
++                    *(mContext.host_state) = ASG_HOST_STATE_RENDERING;
++                    host::asgAwakeNoteRecheckHit();
++                    host::asgStatsMaybeLog();
++                    continue;
++                }
++
++                host::asgAwakeNoteSleep();
++                host::asgStatsMaybeLog();
++
++                bool sleeping = false;
++                do {
++                    const AsgOnUnavailableReadStatus status = mCallbacks.onUnavailableRead();
++                    switch (status) {
++                        case AsgOnUnavailableReadStatus::kContinue: {
++                            *(mContext.host_state) = ASG_HOST_STATE_RENDERING;
++                            break;
++                        }
++                        case AsgOnUnavailableReadStatus::kExit: {
++                            *(mContext.host_state) = ASG_HOST_STATE_EXIT;
++                            mShouldExit = true;
++                            break;
++                        }
++                        case AsgOnUnavailableReadStatus::kSleep: {
++                            sleeping = true;
++                            break;
++                        }
++                        case AsgOnUnavailableReadStatus::kPauseForSnapshot: {
++                            mShouldExitForSnapshot = true;
++                            break;
++                        }
++                        case AsgOnUnavailableReadStatus::kResumeAfterSnapshot: {
++                            mShouldExitForSnapshot = false;
++                            break;
++                        }
++                    }
++                } while (sleeping);
++                continue;
++            }
++
+             if (++spins < maxSpins) {
+                 ring_buffer_yield();
+                 continue;

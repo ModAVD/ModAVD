@@ -1,0 +1,205 @@
+From fc27889795b8485aab7ef33b4b25c0528b99cf24 Mon Sep 17 00:00:00 2001
+From: Bo Hu <bohu@google.com>
+Date: Tue, 13 Oct 2026 12:56:14 -0700
+Subject: [PATCH 073/104] vulkan: validate poolId in
+ getOrAllocateDescriptorSetFromPoolAndIdLocked
+
+Check that sBoxedHandleManager.get(poolId) returns a non-null
+BoxedHandleInfo before dereferencing setHandleInfo->underlying in
+getOrAllocateDescriptorSetFromPoolAndIdLocked(), and abort the batch
+update in on_vkQueueCommitDescriptorSetUpdatesGOOGLELocked() if any
+descriptor set lookup/allocation returns VK_NULL_HANDLE.
+
+Bug: 511889191
+Test: bazel test //host/vulkan:gfxstream_vk_decoder_global_state_tests
+Change-Id: Ib3dc9b88a6974dea0f59a0828150e760ae88c2aa
+(cherry picked from commit 074725ed67b5fa3bf5942c7995860ef6a92cb971)
+---
+ host/vulkan/vk_decoder_global_state.cpp       | 23 ++++-
+ host/vulkan/vk_decoder_global_state.h         |  1 +
+ .../vk_decoder_global_state_unittest.cpp      | 95 +++++++++++++++++++
+ 3 files changed, 116 insertions(+), 3 deletions(-)
+
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 07282473..b47532f9 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -247,6 +247,10 @@ class ScopedHideQueryOnlyStructs {
+ 
+ class VkDecoderGlobalState::Impl {
+    public:
++    friend struct VkDecoderGlobalStateTestPeer;
++
++    Impl() : m_vk(vkDispatch()), m_vkEmulation(nullptr) {}
++
+     Impl(VkEmulation* emulation)
+         : m_vk(vkDispatch()) {
+         if (!emulation || !m_vk) {
+@@ -9716,10 +9720,18 @@ class VkDecoderGlobalState::Impl {
+         uint64_t poolId, uint32_t pendingAlloc, bool* didAlloc) REQUIRES(mMutex) {
+         auto* poolInfo = gfxstream::base::find(mDescriptorPoolInfo, pool);
+         if (!poolInfo) {
+-            GFXSTREAM_FATAL("VkDescriptorPool:%p not found.", pool);
++            GFXSTREAM_ERROR("VkDescriptorPool:%p not found.", pool);
++            *didAlloc = false;
++            return VK_NULL_HANDLE;
+         }
+ 
+         BoxedHandleInfo* setHandleInfo = sBoxedHandleManager.get(poolId);
++        if (!setHandleInfo) {
++            GFXSTREAM_ERROR("Invalid descriptor set poolId 0x%" PRIx64 " for VkDescriptorPool:%p",
++                            poolId, pool);
++            *didAlloc = false;
++            return VK_NULL_HANDLE;
++        }
+ 
+         if (setHandleInfo->underlying) {
+             if (pendingAlloc) {
+@@ -9750,8 +9762,10 @@ class VkDecoderGlobalState::Impl {
+                 *didAlloc = true;
+                 return allocedSet;
+             } else {
+-                GFXSTREAM_FATAL("VkDescriptorPool:%p wanted to get set with id 0x%" PRIx64, pool, poolId);
+-                return nullptr;
++                GFXSTREAM_ERROR("VkDescriptorPool:%p wanted to get set with id 0x%" PRIx64, pool,
++                                poolId);
++                *didAlloc = false;
++                return VK_NULL_HANDLE;
+             }
+         }
+     }
+@@ -9812,6 +9826,9 @@ class VkDecoderGlobalState::Impl {
+             setsToUpdate[i] = getOrAllocateDescriptorSetFromPoolAndIdLocked(
+                 vk, device, pDescriptorPools[whichPool], pDescriptorSetLayouts[i], poolId,
+                 pendingAlloc, &didAllocThisTime);
++            if (setsToUpdate[i] == VK_NULL_HANDLE) {
++                return;
++            }
+ 
+             if (didAllocThisTime) didAlloc = true;
+         }
+diff --git a/host/vulkan/vk_decoder_global_state.h b/host/vulkan/vk_decoder_global_state.h
+index a05a4d27..b59be615 100644
+--- a/host/vulkan/vk_decoder_global_state.h
++++ b/host/vulkan/vk_decoder_global_state.h
+@@ -1053,6 +1053,7 @@ class VkDecoderGlobalState {
+     LIST_TRANSFORMED_TYPES(DEFINE_TRANSFORMED_TYPE_PROTOTYPE)
+ 
+    private:
++    friend struct VkDecoderGlobalStateTestPeer;
+     class Impl;
+     std::unique_ptr<Impl> mImpl;
+ };
+diff --git a/host/vulkan/vk_decoder_global_state_unittest.cpp b/host/vulkan/vk_decoder_global_state_unittest.cpp
+index aa517cca..0f12a934 100644
+--- a/host/vulkan/vk_decoder_global_state_unittest.cpp
++++ b/host/vulkan/vk_decoder_global_state_unittest.cpp
+@@ -22,6 +22,40 @@
+ namespace gfxstream {
+ namespace host {
+ namespace vk {
++
++struct VkDecoderGlobalStateTestPeer {
++    VkDecoderGlobalState::Impl impl;
++
++    void registerDescriptorPool(VkDescriptorPool pool) {
++        std::lock_guard<std::mutex> lock(impl.mMutex);
++        impl.mDescriptorPoolInfo[pool] = DescriptorPoolInfo{};
++    }
++
++    VkDescriptorSet getOrAllocateDescriptorSetFromPoolAndId(
++        VulkanDispatch* vk, VkDevice device, VkDescriptorPool pool, VkDescriptorSetLayout setLayout,
++        uint64_t poolId, uint32_t pendingAlloc, bool* didAlloc) {
++        std::lock_guard<std::mutex> lock(impl.mMutex);
++        return impl.getOrAllocateDescriptorSetFromPoolAndIdLocked(
++            vk, device, pool, setLayout, poolId, pendingAlloc, didAlloc);
++    }
++
++    void commitDescriptorSetUpdates(
++        gfxstream::base::BumpPool* pool, VulkanDispatch* vk, VkDevice device,
++        uint32_t descriptorPoolCount, const VkDescriptorPool* pDescriptorPools,
++        uint32_t descriptorSetCount, const VkDescriptorSetLayout* pDescriptorSetLayouts,
++        const uint64_t* pDescriptorSetPoolIds, const uint32_t* pDescriptorSetWhichPool,
++        const uint32_t* pDescriptorSetPendingAllocation,
++        const uint32_t* pDescriptorWriteStartingIndices, uint32_t pendingDescriptorWriteCount,
++        const VkWriteDescriptorSet* pPendingDescriptorWrites) {
++        std::lock_guard<std::mutex> lock(impl.mMutex);
++        impl.on_vkQueueCommitDescriptorSetUpdatesGOOGLELocked(
++            pool, kInvalidSnapshotApiCallHandle, vk, device, descriptorPoolCount, pDescriptorPools,
++            descriptorSetCount, pDescriptorSetLayouts, pDescriptorSetPoolIds,
++            pDescriptorSetWhichPool, pDescriptorSetPendingAllocation,
++            pDescriptorWriteStartingIndices, pendingDescriptorWriteCount, pPendingDescriptorWrites);
++    }
++};
++
+ namespace {
+ using ::testing::_;
+ using ::testing::InSequence;
+@@ -144,6 +178,67 @@ TEST_F(VkDecoderGlobalStateExternalFenceDeathTest, undestroyedFences) {
+             "fences still not destroyed."));
+ }
+ 
++TEST(VkDecoderGlobalStateDescriptorSetPoolIdTest, BogusPoolIdReturnsNullWithoutCrash) {
++    VkDecoderGlobalStateTestPeer peer;
++    VulkanDispatch vk = {};
++    VkDevice device = reinterpret_cast<VkDevice>(0x1111'0000);
++    VkDescriptorPool pool = reinterpret_cast<VkDescriptorPool>(0x2222'0000);
++    VkDescriptorSetLayout setLayout = reinterpret_cast<VkDescriptorSetLayout>(0x3333'0000);
++
++    peer.registerDescriptorPool(pool);
++
++    bool didAlloc = true;
++    constexpr uint64_t kBogusPoolId = 0xdeadbeef'cafebabeULL;
++    EXPECT_EQ(nullptr, sBoxedHandleManager.get(kBogusPoolId));
++
++    VkDescriptorSet result = peer.getOrAllocateDescriptorSetFromPoolAndId(
++        &vk, device, pool, setLayout, kBogusPoolId, /*pendingAlloc=*/1, &didAlloc);
++    EXPECT_EQ(VK_NULL_HANDLE, result);
++    EXPECT_FALSE(didAlloc);
++
++    gfxstream::base::BumpPool bumpPool;
++    uint32_t whichPool = 0;
++    uint32_t pendingAlloc = 1;
++    uint32_t writeStartIndex = 0;
++    VkWriteDescriptorSet write = {
++        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++    };
++    peer.commitDescriptorSetUpdates(
++        &bumpPool, &vk, device,
++        /*descriptorPoolCount=*/1, &pool,
++        /*descriptorSetCount=*/1, &setLayout, &kBogusPoolId, &whichPool, &pendingAlloc,
++        &writeStartIndex, /*pendingDescriptorWriteCount=*/1, &write);
++}
++
++TEST(VkDecoderGlobalStateDescriptorSetPoolIdTest, UnallocatedAndAllocatedPoolIdHandling) {
++    VkDecoderGlobalStateTestPeer peer;
++    VulkanDispatch vk = {};
++    VkDevice device = reinterpret_cast<VkDevice>(0x1111'0000);
++    VkDescriptorPool pool = reinterpret_cast<VkDescriptorPool>(0x2222'0000);
++    VkDescriptorSetLayout setLayout = reinterpret_cast<VkDescriptorSetLayout>(0x3333'0000);
++    VkDescriptorSet expectedSet = reinterpret_cast<VkDescriptorSet>(0x4444'0000);
++
++    peer.registerDescriptorPool(pool);
++
++    VkDescriptorSet boxedNullSet = new_boxed_non_dispatchable_VkDescriptorSet(VK_NULL_HANDLE);
++    uint64_t nullPoolId = reinterpret_cast<uint64_t>(boxedNullSet);
++    bool didAlloc = true;
++    EXPECT_EQ(VK_NULL_HANDLE,
++              peer.getOrAllocateDescriptorSetFromPoolAndId(
++                  &vk, device, pool, setLayout, nullPoolId, /*pendingAlloc=*/0, &didAlloc));
++    EXPECT_FALSE(didAlloc);
++    delete_VkDescriptorSet(boxedNullSet);
++
++    VkDescriptorSet boxedValidSet = new_boxed_non_dispatchable_VkDescriptorSet(expectedSet);
++    uint64_t validPoolId = reinterpret_cast<uint64_t>(boxedValidSet);
++    didAlloc = true;
++    EXPECT_EQ(expectedSet,
++              peer.getOrAllocateDescriptorSetFromPoolAndId(
++                  &vk, device, pool, setLayout, validPoolId, /*pendingAlloc=*/0, &didAlloc));
++    EXPECT_FALSE(didAlloc);
++    delete_VkDescriptorSet(boxedValidSet);
++}
++
+ }  // namespace
+ }  // namespace vk
+ }  // namespace host

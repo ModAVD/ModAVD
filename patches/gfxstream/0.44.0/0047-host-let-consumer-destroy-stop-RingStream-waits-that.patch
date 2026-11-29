@@ -1,0 +1,232 @@
+From 4d9366fc11a17de9efa721221677ce16ee2b9c13 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 17:03:30 +0100
+Subject: [PATCH 047/104] host: let consumer destroy stop RingStream waits that
+ never see Exit
+
+The ASG consumer is destroyed on a vCPU thread that holds the global lock:
+~AddressSpaceGraphicsContext queues Exit, then
+RendererImpl::addressSpaceGraphicsConsumerDestroy() blocks in
+RenderThread::waitForFinished(). RingStream only reads that Exit when it
+blocks in onUnavailableRead(), and several of its waits never get there:
+
+- readRaw(): "inLargeXfer && transfer_size != 0" busy-waits for the rest of
+  a large (type 3) transfer. If the guest process is killed mid-transfer,
+  transfer_size never reaches 0 and this spins forever (stock and upstream
+  code). Seen as a full emulator hang: the vCPU waits for the reader with
+  the global lock held, the main loop and the other vCPUs queue on the
+  lock, and the hang detector kills the process after 30 s.
+- readRaw() awake spin (ANDROID_EMU_ASG_AWAKE_SPIN_US): the pre-sleep
+  recheck counts transfer_size as data, so a stale transfer_size keeps it
+  spinning without ever sleeping; mShouldExit is only set from a received
+  Exit, so its check there could not help.
+- readRaw(): the reading branches can make no progress forever (unknown
+  transfer mode, a rejected type 1 transfer, large xfer bytes while
+  transfer_size is 0).
+- commitBuffer(): waits for the guest to drain from_host and only gives up
+  on host_state == EXIT, which nothing sets while it waits.
+
+Add RingStream::requestExit(), an atomic flag set by
+RenderThread::waitForFinished() before it blocks. readRaw() polls it at
+each of the waits above and in the stock sleep path (one atomic load, no
+lock; only where it would wait, so data already in the rings is still
+read first), commitBuffer() when from_host is full. Taking the request
+does what a received Exit does: host_state = EXIT, mShouldExit, readRaw()
+returns nullptr, RenderThread::main() leaves its loop and the usual
+cleanup (setFinished, exit signal, ring release by the caller) follows.
+Waits that could not have ended through Exit log one warning per stream.
+
+The pre-sleep recheck itself is unchanged; a hit there opens a new spin
+window that reaches the flag check within 32 spins.
+
+Refs ModAVD/ModAVD#297
+
+Change-Id: I5fd426537e201942cb77f9d744f4367c46c398c3
+---
+ host/render_thread.cpp |  8 ++++++++
+ host/render_thread.h   |  2 ++
+ host/ring_stream.cpp   | 43 +++++++++++++++++++++++++++++++++++++++---
+ host/ring_stream.h     | 28 +++++++++++++++++++++++++++
+ 4 files changed, 78 insertions(+), 3 deletions(-)
+
+diff --git a/host/render_thread.cpp b/host/render_thread.cpp
+index 03e6bb2a..45d0fc12 100644
+--- a/host/render_thread.cpp
++++ b/host/render_thread.cpp
+@@ -252,6 +252,14 @@ bool RenderThread::saveSnapshot(const SnapshotObjects& objects) {
+ 
+ void RenderThread::waitForFinished() {
+     mDecodersShouldStop.store(true, std::memory_order_relaxed);
++    // The ASG consumer is destroyed on a vCPU thread that holds the global
++    // lock while it waits here; make sure the ring reader stops waiting for
++    // the guest (e.g. for the rest of a large transfer whose sender was
++    // killed) instead of only relying on the Exit message, which it does
++    // not read while it spins.
++    if (mRingStream) {
++        mRingStream->requestExit();
++    }
+     AutoLock lock(mLock);
+     while (!mFinished.load(std::memory_order_relaxed)) {
+         mFinishedSignal.wait(&lock);
+diff --git a/host/render_thread.h b/host/render_thread.h
+index ceaa5056..f26f413e 100644
+--- a/host/render_thread.h
++++ b/host/render_thread.h
+@@ -52,6 +52,8 @@ class RenderThread : public gfxstream::base::Thread {
+ 
+     // Returns true iff the thread has finished.
+     bool isFinished() const { return mFinished.load(std::memory_order_relaxed); }
++    // Asks the thread to stop (decoders, and the RingStream reader through
++    // RingStream::requestExit()) and blocks until main() has finished.
+     void waitForFinished();
+ 
+     void pausePreSnapshot();
+diff --git a/host/ring_stream.cpp b/host/ring_stream.cpp
+index a13d8a07..18dcde4b 100644
+--- a/host/ring_stream.cpp
++++ b/host/ring_stream.cpp
+@@ -120,6 +120,23 @@ void RingStream::reloadRingConfig() {
+     *mContext.ring_config = mSavedRingConfig;
+ }
+ 
++bool RingStream::takeExitRequest(const char* hardWait) {
++    if (!mExitRequested.load(std::memory_order_acquire)) {
++        return false;
++    }
++    // Same state as receiving kExit from onUnavailableRead().
++    *(mContext.host_state) = ASG_HOST_STATE_EXIT;
++    mShouldExit = true;
++    if (hardWait && !mExitRequestLogged) {
++        mExitRequestLogged = true;
++        GFXSTREAM_WARNING("RingStream: exit requested while %s (transfer_size %u); leaving",
++                          hardWait,
++                          __atomic_load_n(&mContext.ring_config->transfer_size,
++                                          __ATOMIC_ACQUIRE));
++    }
++    return true;
++}
++
+ void* RingStream::allocBuffer(size_t minSize) {
+     if (mWriteBuffer.size() < minSize) {
+         mWriteBuffer.resize_noinit(minSize);
+@@ -142,7 +159,8 @@ int RingStream::commitBuffer(size_t size) {
+ 
+         // Check if the guest process crashed.
+         if (!avail) {
+-            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT) {
++            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT ||
++                takeExitRequest("waiting for the guest to drain from_host")) {
+                 return sent;
+             } else {
+                 ring_buffer_yield();
+@@ -263,6 +281,12 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+             }
+         } else {
+             if (inLargeXfer && 0 != __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_ACQUIRE)) {
++                // Busy wait for the rest of a large transfer. If the sender
++                // was killed, this never ends on its own and never reaches
++                // onUnavailableRead(), so it has to look at requestExit().
++                if (takeExitRequest("waiting for the rest of a large transfer")) {
++                    return nullptr;
++                }
+                 continue;
+             }
+ 
+@@ -280,7 +304,11 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+                     continue;
+                 }
+ 
+-                if (mShouldExit) {
++                // Every 32 spins. This also covers the pre-sleep recheck
++                // below: a hit there (data, or only a stale transfer_size
++                // whose sender was killed) opens a new spin window, which
++                // comes back here within 32 spins.
++                if (mShouldExit || takeExitRequest(nullptr)) {
+                     return nullptr;
+                 }
+ 
+@@ -353,7 +381,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+                 spins = 0;
+             }
+ 
+-            if (mShouldExit) {
++            if (mShouldExit || takeExitRequest(nullptr)) {
+                 return nullptr;
+             }
+ 
+@@ -395,6 +423,15 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+             }
+             continue;
+         }
++
++        // Only the two reading branches above get here. If they made no
++        // progress (unknown transfer mode, a rejected type 1 transfer, a
++        // partial type 1 entry, large xfer bytes while transfer_size is 0),
++        // the next pass sees the same rings, so this is a wait too.
++        if (count == 0 && mReadBufferLeft == 0 &&
++            takeExitRequest("the to_host rings could not be read")) {
++            return nullptr;
++        }
+     }
+ 
+     *inout_len = count;
+diff --git a/host/ring_stream.h b/host/ring_stream.h
+index 5a9de9e1..57ca8296 100644
+--- a/host/ring_stream.h
++++ b/host/ring_stream.h
+@@ -14,6 +14,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <functional>
+ #include <vector>
+ 
+@@ -46,6 +47,23 @@ class RingStream final : public IOStream {
+ 
+     void reloadRingConfig();
+ 
++    // Asks the reading thread to stop waiting for the guest. Safe to call from
++    // any thread while the stream is alive; sticky (never cleared).
++    //
++    // The ASG consumer is destroyed on a vCPU thread that holds the global
++    // lock and then waits for this stream's RenderThread to finish
++    // (RenderThread::waitForFinished() calls this first). The Exit message
++    // sent before that only reaches readRaw() when it blocks in
++    // onUnavailableRead(); several waits never get there: the wait for the
++    // rest of a large transfer whose sender was killed, the awake spin and
++    // its pre-sleep recheck, an unreadable to_host ring, and commitBuffer()
++    // waiting for the guest to drain from_host. Each of them polls this flag
++    // and leaves the same way a received Exit does (host_state = EXIT,
++    // readRaw() returns nullptr), so the RenderThread finishes and the usual
++    // cleanup runs. Data that is already in the rings is still read first:
++    // the flag is only looked at where readRaw() would otherwise wait.
++    void requestExit() { mExitRequested.store(true, std::memory_order_release); }
++
+   protected:
+     virtual void* allocBuffer(size_t minSize) override final;
+     virtual int commitBuffer(size_t size) override final;
+@@ -60,6 +78,12 @@ class RingStream final : public IOStream {
+     void type2Read(uint32_t available, size_t* count, char** current, const char* ptrEnd);
+     void type3Read(uint32_t available, size_t* count, char** current, const char* ptrEnd);
+ 
++    // Called on the reading thread at a wait point. If requestExit() was
++    // called, switches to the exit state (host_state = EXIT, mShouldExit) and
++    // returns true. |hardWait| names a wait that a received Exit could not
++    // have ended; it is logged once per stream.
++    bool takeExitRequest(const char* hardWait);
++
+     struct asg_context mContext;
+     struct asg_ring_config mSavedRingConfig;
+     ConsumerCallbacks mCallbacks;
+@@ -84,6 +108,10 @@ class RingStream final : public IOStream {
+     bool mShouldExit = false;
+     bool mShouldExitForSnapshot = false;
+     bool mInSnapshotOperation = false;
++
++    // Set by requestExit() on another thread, read on the reading thread.
++    std::atomic<bool> mExitRequested{false};
++    bool mExitRequestLogged = false;
+ };
+ 
+ }  // namespace gfxstream

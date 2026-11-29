@@ -1,0 +1,112 @@
+From 7eca902a4310e626e202905a8b6de9e3a4e38092 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 23:48:44 +0100
+Subject: [PATCH 097/104] MAS local: ANDROID_EMU_VK_ASTC_BC3=2 keeps ASTC
+ arrays and cube maps in RGBA8
+
+MAS local (ModAVD/ModAVD#254).
+
+For a 2D image the decompression writes through a VK_IMAGE_VIEW_TYPE_2D_ARRAY
+view of all the image's layers (createDefaultImageView with mLayerCount).
+On a BC3 output image that is a non-compressed view of a
+BLOCK_TEXEL_VIEW_COMPATIBLE image, which must have layerCount == 1 unless
+VK_KHR_maintenance6 is enabled and blockTexelViewCompatibleMultipleLayers
+is true (VUID-VkImageViewCreateInfo-image-09487, from memory). The host
+never enables maintenance6 (it is only in the generated marshalling code).
+The RTX 4070 SUPER here reports the property, so this may well work here,
+but it is not allowed and other drivers need not do it.
+
+=2 now requires arrayLayers == 1; arrays and cube maps (6 layers) keep
+RGBA8. One write view per layer, or enabling maintenance6 where it is
+supported, would lift this; the per-minute statistics (a later change)
+show how much memory it leaves on the table. =1 is unchanged.
+
+Test: 2, 6 (also with CUBE_COMPATIBLE), 16 and 2048 layers keep RGBA8 with
+reason MultiLayer; 1 layer is transcoded. 11/11 pass, built by hand with
+the release flags. Not run in the emulator.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Ifcb5398c305dd9a8d176961ad2d2c1f4e687c396
+---
+ host/vulkan/emulated_textures/astc_bc3_policy.cpp |  9 +++++++++
+ host/vulkan/emulated_textures/astc_bc3_policy.h   |  5 ++++-
+ .../astc_bc3_policy_unittest.cpp                  | 15 +++++++++++++++
+ 3 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.cpp b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+index f63f375e..c96413e1 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+@@ -160,6 +160,13 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image) {
+     // on 11-28, solid colour patches; a 32^3 LUT encoded correctly to BC3 only darkens by 1-2 %
+     // (offline), so the content was wrong, not just lossy. 1D images cannot hold BC blocks.
+     if (image.imageType != VK_IMAGE_TYPE_2D) return {false, AstcBc3Reason::NotImage2D};
++    // Arrays and cube maps: the write view is a 2D_ARRAY view of all the layers. Such a
++    // non-compressed view of a block-texel-view-compatible image needs layerCount == 1 unless
++    // VK_KHR_maintenance6 is enabled and blockTexelViewCompatibleMultipleLayers is true
++    // (VUID-VkImageViewCreateInfo-image-09487, from memory). The host does not enable
++    // maintenance6. The RTX 4070 SUPER here reports the property, so this is about other
++    // drivers, but it is not allowed. One write view per layer would lift this.
++    if (image.arrayLayers != 1) return {false, AstcBc3Reason::MultiLayer};
+     if (image.flags != 0) return {false, AstcBc3Reason::Flags};
+     if (image.hasFormatList) return {false, AstcBc3Reason::FormatList};
+     constexpr VkImageUsageFlags kPlainUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
+@@ -206,6 +213,8 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
+             return "plain sampled texture";
+         case AstcBc3Reason::NotImage2D:
+             return "1D or 3D image";
++        case AstcBc3Reason::MultiLayer:
++            return "more than one array layer";
+         case AstcBc3Reason::Flags:
+             return "has create flags";
+         case AstcBc3Reason::FormatList:
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.h b/host/vulkan/emulated_textures/astc_bc3_policy.h
+index b68ef0cf..def52822 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.h
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.h
+@@ -50,6 +50,7 @@ enum class AstcBc3Reason {
+     Transcoded,
+     // ANDROID_EMU_VK_ASTC_BC3=2, kept RGBA8 because of:
+     NotImage2D,  // 1D or 3D image
++    MultiLayer,  // more than one array layer (cube maps too)
+     Flags,      // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
+     FormatList,  // a VkImageFormatListCreateInfo in pNext
+     Usage,       // usage other than SAMPLED / TRANSFER_SRC / TRANSFER_DST
+@@ -81,7 +82,9 @@ struct AstcBc3Decision {
+ 
+ // With ColorOnly an ASTC image is transcoded only if it is a 2D image (the shader writes the BC3
+ // image through an R32G32B32A32_UINT view, and a non-compressed view of a block-texel-view-
+-// compatible image cannot be 3D; 1D cannot hold 4x4 blocks), and a plain sampled texture: no create
++// compatible image cannot be 3D; 1D cannot hold 4x4 blocks) with one array layer (such a view
++// must have one layer unless maintenance6 is enabled, which the host does not do), and a plain
++// sampled texture: no create
+ // flags and no format list (so no views of another format, no cube / array / sparse use),
+ // VK_IMAGE_TILING_OPTIMAL, one sample, usage only SAMPLED / TRANSFER_SRC / TRANSFER_DST (no
+ // attachment or storage use, which BC3 cannot have). Whatever is not known to be safe stays
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+index 67f220bd..5e53275e 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -221,6 +221,21 @@ TEST(AstcBc3Policy, ColorOnlyKeeps3DAnd1DInRgba8) {
+     EXPECT_EQ(colorOnly(image), AstcBc3Reason::NotImage2D);
+ }
+ 
++TEST(AstcBc3Policy, ColorOnlyNeedsOneLayer) {
++    const VkFormat f = VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
++    auto image = colourTexture(f, 256, 256);
++    for (uint32_t layers : {2u, 6u, 16u, 2048u}) {
++        image.arrayLayers = layers;
++        EXPECT_EQ(colorOnly(image), AstcBc3Reason::MultiLayer) << layers;
++    }
++    // A cube map: 6 layers and the cube flag; the layer count is reported first.
++    image.arrayLayers = 6;
++    image.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
++    EXPECT_EQ(colorOnly(image), AstcBc3Reason::MultiLayer);
++    image = colourTexture(f, 256, 256);
++    EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded);
++}
++
+ TEST(AstcBc3Policy, PossibleForFormat) {
+     for (const auto& f : allAstcFormats()) {
+         EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::Off, f.srgb));

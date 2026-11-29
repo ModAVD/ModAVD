@@ -1,5 +1,82 @@
 [
   {
+    "version": "v0.44.0",
+    "build": "0.44.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "启用执行桥的实例改用 InstallerX-Revived 替代系统安装器，修复更新完成弹窗回退为类名与默认图标 (#294)",
+        "实例设置新增「应用保活」。默认关闭，第三方应用退到后台满 60 秒后结束 (ModAVD/ModAVD#253)",
+        "问题包会判断开机期间电脑内存是否紧张，开机守护头 30 分钟每分钟记一次内存 (ModAVD/ModAVD#254)",
+        "带窗口开机时，模拟器窗口上盖一层开机画面，开机设置做完才撤 (ModAVD/ModAVDManager#217)",
+        "开机可带应用包名，开完机自动打开它（命令行、MCP、管理器）(ModAVD/ModAVD#289)",
+        "装了 Google Play 商店的实例，卡片上有图标，list 也标出 (ModAVD/ModAVD#298)",
+        "可以从 MuMu 或雷电实例导入游戏安装包、OBB 和选定的公开游戏资源 (ModAVD/ModAVD#167)",
+        "新增 KernelSU 实验功能：可按实例启用并导入模块；模块在客体内以 root 运行 (ModAVD/ModAVD#124)"
+      ],
+      "变更": [
+        "支持的显卡上，星铁、终末地等 Vulkan 游戏少占约 0.2–0.4 GB 内存和显存 (#254)",
+        "每台模拟器少占约 0.3 GB 提交内存，终末地里再少约 0.5 GB、明日方舟约 0.1 GB (#254)",
+        "模拟器窗口和任务栏换用 ModAVD 角色头像图标 (#283)",
+        "明日方舟、阴阳师等用 OpenGL ES 的游戏，在安卓里占用的 CPU 更少 (#285)",
+        "从终端或脚本启动管理器时，用法和参数错误输出到终端或重定向的文件，不再弹框 (ModAVD/ModAVD#258)",
+        "开机后的设置做完才报「运行中」，设置期间状态保持「开机中」 (ModAVD/ModAVDManager#217)",
+        "实例默认关掉通知提示音，通知照常显示 (ModAVD/ModAVD#280)",
+        "模拟器开机后要求 Windows 不对它做后台降速，大小核处理器上更不容易被排到小核 (ModAVD/ModAVD#290)",
+        "管理器、命令行和托盘换用 ModAVD 角色头像图标 (ModAVD/ModAVDManager#214)"
+      ],
+      "修复": [
+        "执行桥：只有 arm64 版本的游戏起子进程时，子进程偶尔卡死或崩溃的问题修好了 (#102)",
+        "来回点击旋转按钮时窗口不再逐次缩小，转回原方向后回到原位置 (#249)",
+        "读屏和自动化工具在窗口最小化后也能按实例名找到模拟器 (#250)",
+        "NVIDIA 显卡上长时间运行时，模拟器进程占用的内存不再每小时涨几十 MB (#257)",
+        "同时开着几台无头实例时，正常关掉一台后，其余的不再各多占一个 CPU 核 (#296)",
+        "应用在大量传输画面数据时被结束，模拟器不再卡住半分钟后自己退出 (#297)",
+        "合入上游的一批图形稳定性修复 (#41)",
+        "正常关机不再在安卓关完之前就结束模拟器 (ModAVD/ModAVD#291)",
+        "别的程序结束 adb 后，实例马上重新连上，脚本专用 adb server 也会重新起来 (ModAVD/ModAVD#292)",
+        "打开诊断模式时，日志里不再偶尔误报已有其它程序在采集 logcat (ModAVD/ModAVD#295)",
+        "开着带反作弊的游戏导致开不了机时，报错会说明原因和怎么办 (ModAVD/ModAVD#301)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Replace the stock package installer with InstallerX-Revived on bridged instances (#294)",
+        "New instance setting Keep background apps: off by default, so third-party apps stop after 60 seconds in the background (ModAVD/ModAVD#253)",
+        "The problem report now tells whether the computer ran short of memory during startup, with memory logged every minute (ModAVD/ModAVD#254)",
+        "A windowed start shows a boot screen over the emulator until it is ready; input is blocked meanwhile (ModAVD/ModAVDManager#217)",
+        "Start an instance with an app package name and it opens that app once ready (command line, MCP, ModAVD.exe) (ModAVD/ModAVD#289)",
+        "Instances with the Google Play Store show an icon on their card, and list marks them in its notes (ModAVD/ModAVD#298)",
+        "Game installers, OBB files and selected public game resources can be imported from MuMu or LDPlayer instances (ModAVD/ModAVD#167)",
+        "Added experimental per-instance KernelSU with module import; modules run as root in the guest (ModAVD/ModAVD#124)"
+      ],
+      "Changed": [
+        "On supported GPUs, Vulkan games such as Honkai: Star Rail and Arknights: Endfield use 0.2–0.4 GB less memory and VRAM (#254)",
+        "Each emulator commits about 0.3 GB less memory, plus about 0.5 GB less in Arknights: Endfield and 0.1 GB in Arknights (#254)",
+        "The emulator window and taskbar now use the ModAVD character portrait as their icon (#283)",
+        "Games that use OpenGL ES, such as Arknights and Onmyoji, use less CPU inside Android (#285)",
+        "Started from a terminal or a script, the manager prints usage and argument errors there instead of showing a dialog (ModAVD/ModAVD#258)",
+        "An instance reads online only once its post-boot setup is done (or after 60 s); until then it reads starting (ModAVD/ModAVDManager#217)",
+        "Instances now have the notification sound off by default; notifications still show (ModAVD/ModAVD#280)",
+        "The emulator now opts out of Windows background throttling, making efficiency-core placement less likely on hybrid CPUs (ModAVD/ModAVD#290)",
+        "The manager, CLI, and system tray now use the ModAVD character portrait as their icon (ModAVD/ModAVDManager#214)"
+      ],
+      "Fixed": [
+        "Execution bridge: arm64-only games no longer occasionally get a hung or crashed child process when they start one (#102)",
+        "Rotating back and forth no longer shrinks the window each time, and rotating back puts it where it was (#249)",
+        "Screen readers and automation tools find the emulator by its instance name even when it is minimized (#250)",
+        "On NVIDIA graphics cards, the emulator's memory use no longer grows by tens of MB an hour on long runs (#257)",
+        "With several headless instances running, stopping one normally no longer makes each of the others use an extra CPU core (#296)",
+        "Closing an app while it sends a lot of graphics data no longer freezes the emulator for half a minute before it quits (#297)",
+        "Includes a batch of upstream graphics stability fixes (#41)",
+        "Shutting down no longer ends the emulator before Android has finished shutting down (ModAVD/ModAVD#291)",
+        "After another program ends adb, instances reconnect at once and the script adb server is started again (ModAVD/ModAVD#292)",
+        "Turning diagnostics on no longer sometimes logs that another program is already collecting logcat (ModAVD/ModAVD#295)",
+        "When a game with anti-cheat keeps an instance from starting, the error now says so and what to do (ModAVD/ModAVD#301)"
+      ]
+    }
+  },
+  {
     "version": "v0.43.0",
     "build": "0.43.0",
     "min_automas": "5.9.0-beta.1",

@@ -1,0 +1,821 @@
+From bb0d7b87cac41ef424a6bbe59802b6fefff94602 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 22:45:44 +0100
+Subject: [PATCH 088/104] MAS local: log large stream buffers and count memory
+ once a minute
+
+Two things in the emulator's commit could not be told apart from the
+outside: which packet makes a stream buffer large, and what the
+write-combined commit (which follows the GPU memory one to one) is made
+of. This adds the logging for both.
+
+Lines when a buffer goes over 8 MB (rate limited together: the first 20,
+then one a minute, with the count of lines left out):
+- "MAS: readbuf grow|shrink tid= opcode= packetBytes= size=old->new
+  valid= suppressed=": ReadBuffer grows past 8 MB or comes back from
+  there. The opcode and size are those of the packet at the read
+  pointer, i.e. the one the buffer grows for.
+- "MAS: vk-pool grow|large-alloc tid= opcode= storage=old->new
+  largeAllocs= largeBytes= suppressed=": the Vulkan read stream's
+  BumpPool grew its storage past 8 MB, or a packet's allocations went
+  past the pool (over its large threshold). The opcode is the packet
+  just decoded (VkDecoder now tells the read stream each packet's
+  opcode).
+
+One line a minute, in the batch of the readback statistics (same wall
+clock), only when something is counted:
+  MAS: memory vkAllocBytes= vkAllocBlocks= vkTypes=<type>:<flags>:
+  <bytes>/<blocks>,... emulatedImages= emulatedDecodedBytes=
+  emulatedCompressedBytes= astcCpuContexts= readBufBytes=
+  readBufLargeGrows= vkPoolBytes= vkPoolLargeAllocs= wall=
+- vkAlloc / vkTypes: live guest vkAllocateMemory blocks by host memory
+  type index (after the guest-to-host type translation) with that
+  type's property flags, counted where the MemoryInfo entry is made and
+  in destroyMemoryWithExclusiveInfo(), which both free paths (vkFreeMemory
+  and device teardown) go through. Memory gfxstream allocates for its
+  own objects (color buffers, staging) is not in it.
+- emulated*: images whose compressed format is emulated, counted when
+  the compressed mipmap images are created and when the
+  CompressedImageInfo is destroyed: the decoded output image and the
+  images holding the original blocks (with alignment padding) apart,
+  from their memory requirements.
+- astcCpuContexts: AstcCpuDecompressor::liveContextCount(), registered
+  by the FrameBuffer (the decompressor library cannot be a dependency of
+  the header).
+- readBufBytes / vkPoolBytes: bytes held by all ReadBuffers and by the
+  storage of all Vulkan stream pools.
+
+The counters live in a new header-only MemoryDiagnostics
+(render-utils/memory_diagnostics.h, atomics, one instance in the
+backend). BumpPool gets largeAllocsThisGeneration() and
+largeBytesThisGeneration(). compressed_textures links
+gfxstream_common_logging now (the build and eviction lines of the
+previous change).
+
+Test: new memory_diagnostics_unittest.cpp (in
+gfxstream_read_buffer_unittests): nothing counted gives no line; the
+exact line for a set of counts (a type with nothing live is left out);
+the line budget (20, then one a minute, suppressed count) with a fake
+clock; ReadBuffer keeps readBufBytes and readBufLargeGrows in step
+through a 12 MB packet, the shrink and the destructor. BumpPool: the
+per-generation counts. 13/13 and 10/10 pass, built by hand with the
+compile flags of the release build. vulkan_stream.cpp, vk_decoder.cpp,
+vk_decoder_global_state.cpp, compressed_image_info.cpp, frame_buffer.cpp
+and the other users of the two diagnostics headers pass a syntax-only
+compile with the flags of the release build (the ASTC library only with
+the logging include path that its new CMake dependency adds). The
+emulator has not been rebuilt or run with this change.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: I1e9182c17429647bb28e71d475fa24f0bf35085c
+---
+ common/base/BumpPool_unittest.cpp             |  14 ++
+ common/base/include/gfxstream/BumpPool.h      |   6 +
+ host/BUILD.bazel                              |   1 +
+ host/CMakeLists.txt                           |   3 +-
+ host/frame_buffer.cpp                         |   4 +
+ .../include/render-utils/memory_diagnostics.h | 193 ++++++++++++++++++
+ .../render-utils/readback_diagnostics.h       |   3 +
+ host/memory_diagnostics_unittest.cpp          | 143 +++++++++++++
+ host/read_buffer.cpp                          |  26 +++
+ .../compressed_image_info.cpp                 |  13 ++
+ .../emulated_textures/compressed_image_info.h |   5 +
+ host/vulkan/vk_decoder.cpp                    |   1 +
+ host/vulkan/vk_decoder_global_state.cpp       |   5 +
+ host/vulkan/vulkan_stream.cpp                 |  36 +++-
+ host/vulkan/vulkan_stream.h                   |   4 +
+ 15 files changed, 454 insertions(+), 3 deletions(-)
+ create mode 100644 host/include/render-utils/memory_diagnostics.h
+ create mode 100644 host/memory_diagnostics_unittest.cpp
+
+diff --git a/common/base/BumpPool_unittest.cpp b/common/base/BumpPool_unittest.cpp
+index 8526f4fe..1347922b 100644
+--- a/common/base/BumpPool_unittest.cpp
++++ b/common/base/BumpPool_unittest.cpp
+@@ -144,5 +144,19 @@ TEST(BumpPool, DefaultThreshold) {
+     EXPECT_EQ(pool.largeAllocThreshold(), keepLarge ? 0u : BumpPool::kDefaultLargeAllocThreshold);
+ }
+ 
++// The per-generation counts the statistics read before freeAll().
++TEST(BumpPool, LargeAllocCountsPerGeneration) {
++    BumpPool pool(64, 1 * kMiB);
++    EXPECT_EQ(pool.largeAllocsThisGeneration(), 0u);
++    ASSERT_NE(pool.alloc(2 * kMiB + 3), nullptr);
++    ASSERT_NE(pool.alloc(100), nullptr);
++    ASSERT_NE(pool.alloc(5 * kMiB), nullptr);
++    EXPECT_EQ(pool.largeAllocsThisGeneration(), 2u);
++    EXPECT_EQ(pool.largeBytesThisGeneration(), 2 * kMiB + 8 + 5 * kMiB);
++    pool.freeAll();
++    EXPECT_EQ(pool.largeAllocsThisGeneration(), 0u);
++    EXPECT_EQ(pool.largeBytesThisGeneration(), 0u);
++}
++
+ }  // namespace base
+ }  // namespace gfxstream
+diff --git a/common/base/include/gfxstream/BumpPool.h b/common/base/include/gfxstream/BumpPool.h
+index 275e0fb0..1afe9127 100644
+--- a/common/base/include/gfxstream/BumpPool.h
++++ b/common/base/include/gfxstream/BumpPool.h
+@@ -78,6 +78,7 @@ public:
+                 return nullptr;
+             }
+             mLargePtrs.push_back(largePtr);
++            mLargeBytesThisGeneration += wantedSizeRoundedUp;
+             return largePtr;
+         }
+ 
+@@ -103,6 +104,7 @@ public:
+             free(ptr);
+         }
+         mLargePtrs.clear();
++        mLargeBytesThisGeneration = 0;
+         if (mNeedRealloc) {
+             mStorage.resize((mTotalWantedThisGeneration * 2) / sizeof(uint64_t));
+             mNeedRealloc = false;
+@@ -117,11 +119,15 @@ public:
+     // Bytes of the storage the next generation bumps from.
+     size_t storageBytes() const { return mStorage.size() * sizeof(uint64_t); }
+     size_t largeAllocThreshold() const { return mLargeAllocThreshold; }
++    // Allocations over the threshold since the last freeAll() (statistics).
++    size_t largeAllocsThisGeneration() const { return mLargePtrs.size(); }
++    size_t largeBytesThisGeneration() const { return mLargeBytesThisGeneration; }
+ 
+ private:
+     AlignedBuf<uint64_t, 8> mStorage;
+     const size_t mLargeAllocThreshold;
+     std::vector<void*> mLargePtrs;
++    size_t mLargeBytesThisGeneration = 0;
+     std::unordered_set<void*> mFallbackPtrs;
+     size_t mAllocPos = 0;
+     size_t mTotalWantedThisGeneration = 0;
+diff --git a/host/BUILD.bazel b/host/BUILD.bazel
+index ff6044c6..9fdd60b9 100644
+--- a/host/BUILD.bazel
++++ b/host/BUILD.bazel
+@@ -40,6 +40,7 @@ cc_library(
+         "include/render-utils/dma_device.h",
+         "include/render-utils/gralloc_enums.h",
+         "include/render-utils/logging_operations.h",
++        "include/render-utils/memory_diagnostics.h",
+         "include/render-utils/readback_diagnostics.h",
+         "include/render-utils/render_api.h",
+         "include/render-utils/render_api_functions.h",
+diff --git a/host/CMakeLists.txt b/host/CMakeLists.txt
+index f8f20ae3..62fdf47f 100644
+--- a/host/CMakeLists.txt
++++ b/host/CMakeLists.txt
+@@ -261,9 +261,10 @@ endfunction()
+         gtest_main)
+     discover_tests(gfxstream_ring_stream_unittests)
+ 
+-    # ReadBuffer growth and shrinking (ModAVD/ModAVD#254), no GPU needed###########
++    # ReadBuffer growth and shrinking, memory statistics (ModAVD/ModAVD#254)#######
+     add_executable(
+         gfxstream_read_buffer_unittests
++        memory_diagnostics_unittest.cpp
+         read_buffer_unittest.cpp)
+     target_link_libraries(
+         gfxstream_read_buffer_unittests
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+index 2fc48d3a..e0ff0f2c 100644
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -59,6 +59,8 @@
+ #include "gfxstream/system/System.h"
+ #include "host/gl/context_helper.h"
+ #include "render-utils/MediaNative.h"
++#include "gfxstream/host/astc_cpu_decompressor.h"
++#include "render-utils/memory_diagnostics.h"
+ #include "render-utils/readback_diagnostics.h"
+ #include "render_thread_info.h"
+ #include "sync_thread.h"
+@@ -1525,6 +1527,8 @@ FrameBuffer::Impl::Impl(FrameBuffer* framebuffer, int p_width, int p_height,
+         [this](Post&& post) {
+             return postWorkerFunc(post);
+         }) {
++    // MAS local (ModAVD/ModAVD#254): live ASTC CPU decoder contexts in the per-minute memory line.
++    MemoryDiagnostics::get().setAstcContextCounter(&vk::AstcCpuDecompressor::liveContextCount);
+     mDisplayActiveConfigId = 0;
+     mDisplayConfigs[0] = {p_width, p_height, 160, 160};
+     uint32_t displayId = 0;
+diff --git a/host/include/render-utils/memory_diagnostics.h b/host/include/render-utils/memory_diagnostics.h
+new file mode 100644
+index 00000000..6c4bffb1
+--- /dev/null
++++ b/host/include/render-utils/memory_diagnostics.h
+@@ -0,0 +1,193 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++// MAS local (ModAVD/ModAVD#254): counters for where the emulator's commit goes
++// outside the guest RAM, logged once a minute with the readback statistics
++// (ReadbackDiagnostics), and a rate limit for the lines about large stream
++// buffers. Header only; one instance per process (the libraries are all
++// linked into the one backend DLL).
++//
++// One line per minute, only when something is counted:
++//   MAS: memory vkAllocBytes=... vkAllocBlocks=... vkTypes=1:0x1:754800000/48,3:0xe:...
++//       emulatedImages=31 emulatedDecodedBytes=... emulatedCompressedBytes=...
++//       astcCpuContexts=4 readBufBytes=... readBufLargeGrows=1 vkPoolBytes=...
++//       vkPoolLargeAllocs=1 wall=...
++// vkTypes: host memory type index : property flags : live bytes / live blocks,
++// for every type with a live block.
++
++#include <stdint.h>
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <cstdio>
++#include <mutex>
++#include <string>
++
++#include "gfxstream/common/logging.h"
++
++namespace gfxstream {
++namespace host {
++
++class MemoryDiagnostics {
++   public:
++    static constexpr size_t kMaxMemoryTypes = 32;  // VK_MAX_MEMORY_TYPES
++    // Stream buffers / pool storage over this get a line of their own.
++    static constexpr size_t kLargeBufferBytes = 8 * 1024 * 1024;
++    // At most this many such lines, then one a minute.
++    static constexpr unsigned kLargeLinesAtFirst = 20;
++
++    using Clock = std::chrono::steady_clock;
++    using Now = Clock::time_point (*)();
++
++    explicit MemoryDiagnostics(Now now = Clock::now) : mNow(now) {}
++
++    static MemoryDiagnostics& get() {
++        static MemoryDiagnostics diagnostics;
++        return diagnostics;
++    }
++
++    // Guest vkAllocateMemory / vkFreeMemory, by host memory type.
++    void vkMemoryAllocated(uint32_t typeIndex, uint32_t propertyFlags, uint64_t bytes) {
++        if (typeIndex >= kMaxMemoryTypes) typeIndex = kMaxMemoryTypes - 1;
++        auto& type = mVkTypes[typeIndex];
++        type.bytes += static_cast<int64_t>(bytes);
++        ++type.blocks;
++        type.flags = propertyFlags;
++    }
++    void vkMemoryFreed(uint32_t typeIndex, uint64_t bytes) {
++        if (typeIndex >= kMaxMemoryTypes) typeIndex = kMaxMemoryTypes - 1;
++        auto& type = mVkTypes[typeIndex];
++        type.bytes -= static_cast<int64_t>(bytes);
++        --type.blocks;
++    }
++
++    // Images whose compressed format the host does not support: the decoded
++    // image and the images holding the original compressed blocks.
++    void emulatedImageCreated(uint64_t decodedBytes, uint64_t compressedBytes) {
++        ++mEmulatedImages;
++        mEmulatedDecodedBytes += static_cast<int64_t>(decodedBytes);
++        mEmulatedCompressedBytes += static_cast<int64_t>(compressedBytes);
++    }
++    void emulatedImageDestroyed(uint64_t decodedBytes, uint64_t compressedBytes) {
++        --mEmulatedImages;
++        mEmulatedDecodedBytes -= static_cast<int64_t>(decodedBytes);
++        mEmulatedCompressedBytes -= static_cast<int64_t>(compressedBytes);
++    }
++
++    // Bytes held by all render threads' ReadBuffers (signed deltas).
++    void readBufferResized(int64_t deltaBytes) { mReadBufBytes += deltaBytes; }
++    void readBufferLargeGrow() { ++mReadBufLargeGrows; }
++    // Bytes of storage of the Vulkan decoders' stream pools (signed deltas),
++    // and allocations that went past the pool (over its large threshold).
++    void vkPoolResized(int64_t deltaBytes) { mVkPoolBytes += deltaBytes; }
++    void vkPoolLargeAlloc() { ++mVkPoolLargeAllocs; }
++
++    // Live AstcCpuDecompressor contexts. Set by the FrameBuffer (the
++    // decompressor lives in a library this header cannot depend on).
++    void setAstcContextCounter(size_t (*counter)()) { mAstcContexts = counter; }
++
++    // Whether a line about a large buffer may be logged now: the first
++    // kLargeLinesAtFirst, then one a minute. |suppressed| gets how many were
++    // not logged since the last one that was.
++    bool takeLargeBufferLine(uint64_t* suppressed) {
++        std::lock_guard<std::mutex> lock(mLineMutex);
++        const auto now = mNow();
++        if (mLinesLogged < kLargeLinesAtFirst || now - mLastLine >= std::chrono::minutes(1)) {
++            ++mLinesLogged;
++            mLastLine = now;
++            *suppressed = mLinesSuppressed;
++            mLinesSuppressed = 0;
++            return true;
++        }
++        ++mLinesSuppressed;
++        return false;
++    }
++
++    // The per-minute line, or an empty string when nothing is counted.
++    std::string summaryLine(const char* wall) const {
++        std::string types;
++        int64_t totalBytes = 0, totalBlocks = 0;
++        for (size_t i = 0; i < kMaxMemoryTypes; ++i) {
++            const int64_t bytes = mVkTypes[i].bytes.load();
++            const int64_t blocks = mVkTypes[i].blocks.load();
++            if (!blocks && !bytes) continue;
++            totalBytes += bytes;
++            totalBlocks += blocks;
++            char item[96];
++            snprintf(item, sizeof(item), "%s%zu:0x%x:%lld/%lld", types.empty() ? "" : ",", i,
++                     mVkTypes[i].flags.load(), static_cast<long long>(bytes),
++                     static_cast<long long>(blocks));
++            types += item;
++        }
++        const auto counter = mAstcContexts.load();
++        const size_t astc = counter ? counter() : 0;
++        const int64_t images = mEmulatedImages.load();
++        const int64_t readBuf = mReadBufBytes.load();
++        const int64_t pool = mVkPoolBytes.load();
++        if (!totalBlocks && !totalBytes && !images && !astc && !readBuf && !pool) return {};
++        char line[512];
++        snprintf(line, sizeof(line),
++                 "MAS: memory vkAllocBytes=%lld vkAllocBlocks=%lld vkTypes=%s "
++                 "emulatedImages=%lld emulatedDecodedBytes=%lld emulatedCompressedBytes=%lld "
++                 "astcCpuContexts=%zu readBufBytes=%lld readBufLargeGrows=%llu vkPoolBytes=%lld "
++                 "vkPoolLargeAllocs=%llu wall=%s",
++                 static_cast<long long>(totalBytes), static_cast<long long>(totalBlocks),
++                 types.empty() ? "-" : types.c_str(), static_cast<long long>(images),
++                 static_cast<long long>(mEmulatedDecodedBytes.load()),
++                 static_cast<long long>(mEmulatedCompressedBytes.load()), astc,
++                 static_cast<long long>(readBuf),
++                 static_cast<unsigned long long>(mReadBufLargeGrows.load()),
++                 static_cast<long long>(pool),
++                 static_cast<unsigned long long>(mVkPoolLargeAllocs.load()), wall);
++        return line;
++    }
++
++    int64_t readBufBytes() const { return mReadBufBytes.load(); }
++    uint64_t readBufLargeGrows() const { return mReadBufLargeGrows.load(); }
++    int64_t vkPoolBytes() const { return mVkPoolBytes.load(); }
++    uint64_t vkPoolLargeAllocs() const { return mVkPoolLargeAllocs.load(); }
++
++    void logSummary(const char* wall) const {
++        const std::string line = summaryLine(wall);
++        if (!line.empty()) GFXSTREAM_INFO("%s", line.c_str());
++    }
++
++   private:
++    struct VkType {
++        std::atomic<int64_t> bytes{0};
++        std::atomic<int64_t> blocks{0};
++        std::atomic<uint32_t> flags{0};
++    };
++    std::array<VkType, kMaxMemoryTypes> mVkTypes{};
++    std::atomic<int64_t> mEmulatedImages{0};
++    std::atomic<int64_t> mEmulatedDecodedBytes{0};
++    std::atomic<int64_t> mEmulatedCompressedBytes{0};
++    std::atomic<int64_t> mReadBufBytes{0};
++    std::atomic<uint64_t> mReadBufLargeGrows{0};
++    std::atomic<int64_t> mVkPoolBytes{0};
++    std::atomic<uint64_t> mVkPoolLargeAllocs{0};
++    std::atomic<size_t (*)()> mAstcContexts{nullptr};
++
++    Now mNow;
++    std::mutex mLineMutex;
++    unsigned mLinesLogged = 0;
++    uint64_t mLinesSuppressed = 0;
++    Clock::time_point mLastLine{};
++};
++
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/include/render-utils/readback_diagnostics.h b/host/include/render-utils/readback_diagnostics.h
+index 6e7ac2d4..73cc7757 100644
+--- a/host/include/render-utils/readback_diagnostics.h
++++ b/host/include/render-utils/readback_diagnostics.h
+@@ -15,6 +15,7 @@
+ #include <vector>
+ 
+ #include "gfxstream/common/logging.h"
++#include "render-utils/memory_diagnostics.h"
+ 
+ namespace gfxstream {
+ namespace host {
+@@ -396,6 +397,8 @@ class ReadbackDiagnostics {
+                 static_cast<unsigned long long>(post.over[2]),
+                 static_cast<unsigned long long>(post.dropped), wall.data());
+         }
++        // MAS local (ModAVD/ModAVD#254): the memory counters, in the same batch.
++        MemoryDiagnostics::get().logSummary(wall.data());
+         if (!snapshot->resourcesChanged) return;
+         const auto& resources = snapshot->resources;
+         GFXSTREAM_INFO(
+diff --git a/host/memory_diagnostics_unittest.cpp b/host/memory_diagnostics_unittest.cpp
+new file mode 100644
+index 00000000..ae8ea38d
+--- /dev/null
++++ b/host/memory_diagnostics_unittest.cpp
+@@ -0,0 +1,143 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Tests for the per-minute memory line and the large-buffer line budget
++// (ModAVD/ModAVD#254), and for ReadBuffer's part of the counters.
++
++#include <gtest/gtest.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "read_buffer.h"
++#include "render-utils/memory_diagnostics.h"
++
++namespace gfxstream {
++namespace host {
++namespace {
++
++using Clock = MemoryDiagnostics::Clock;
++
++Clock::time_point gNow;
++Clock::time_point FakeNow() { return gNow; }
++
++size_t FourContexts() { return 4; }
++
++TEST(MemoryDiagnostics, EmptyWhenNothingCounted) {
++    MemoryDiagnostics d(&FakeNow);
++    EXPECT_EQ(d.summaryLine("W"), "");
++}
++
++TEST(MemoryDiagnostics, SummaryLine) {
++    MemoryDiagnostics d(&FakeNow);
++    d.vkMemoryAllocated(1, 0x1, 1000);
++    d.vkMemoryAllocated(1, 0x1, 500);
++    d.vkMemoryAllocated(3, 0xe, 64);
++    d.vkMemoryAllocated(4, 0x7, 10);
++    d.vkMemoryFreed(4, 10);  // type 4 has nothing live: not listed
++    d.emulatedImageCreated(2000, 300);
++    d.emulatedImageCreated(100, 20);
++    d.emulatedImageDestroyed(100, 20);
++    d.readBufferResized(131072);
++    d.readBufferLargeGrow();
++    d.vkPoolResized(4096);
++    d.vkPoolLargeAlloc();
++    d.setAstcContextCounter(&FourContexts);
++    EXPECT_EQ(d.summaryLine("2026-11-29T00:00:00.000"),
++              "MAS: memory vkAllocBytes=1564 vkAllocBlocks=3 vkTypes=1:0x1:1500/2,3:0xe:64/1 "
++              "emulatedImages=1 emulatedDecodedBytes=2000 emulatedCompressedBytes=300 "
++              "astcCpuContexts=4 readBufBytes=131072 readBufLargeGrows=1 vkPoolBytes=4096 "
++              "vkPoolLargeAllocs=1 wall=2026-11-29T00:00:00.000");
++}
++
++TEST(MemoryDiagnostics, LargeBufferLineBudget) {
++    gNow = Clock::time_point{} + std::chrono::hours(1);
++    MemoryDiagnostics d(&FakeNow);
++    uint64_t suppressed = 99;
++    for (unsigned i = 0; i < MemoryDiagnostics::kLargeLinesAtFirst; ++i) {
++        ASSERT_TRUE(d.takeLargeBufferLine(&suppressed));
++        EXPECT_EQ(suppressed, 0u);
++    }
++    EXPECT_FALSE(d.takeLargeBufferLine(&suppressed));
++    gNow += std::chrono::seconds(59);
++    EXPECT_FALSE(d.takeLargeBufferLine(&suppressed));
++    gNow += std::chrono::seconds(1);
++    EXPECT_TRUE(d.takeLargeBufferLine(&suppressed));
++    EXPECT_EQ(suppressed, 2u);
++    EXPECT_FALSE(d.takeLargeBufferLine(&suppressed));
++    gNow += std::chrono::minutes(1);
++    EXPECT_TRUE(d.takeLargeBufferLine(&suppressed));
++    EXPECT_EQ(suppressed, 1u);
++}
++
++// A fake stream with one packet of |size| bytes.
++class OnePacketStream : public IOStream {
++   public:
++    explicit OnePacketStream(uint32_t size) : IOStream(0), mData(size, 0) {
++        const uint32_t opcode = 20061;  // OP_vkCreatePipelineCache
++        std::memcpy(mData.data(), &opcode, 4);
++        std::memcpy(mData.data() + 4, &size, 4);
++    }
++    void* allocBuffer(size_t) override { return nullptr; }
++    int commitBuffer(size_t) override { return -1; }
++    int writeFully(const void*, size_t) override { return -1; }
++    const unsigned char* readFully(void*, size_t) override { return nullptr; }
++    void* getDmaForReading(uint64_t) override { return nullptr; }
++    void unlockDma(uint64_t) override {}
++
++   protected:
++    const unsigned char* readRaw(void* buf, size_t* inout_len) override {
++        const size_t n = std::min(*inout_len, mData.size() - mPos);
++        if (!n) return nullptr;
++        std::memcpy(buf, mData.data() + mPos, n);
++        mPos += n;
++        *inout_len = n;
++        return static_cast<const unsigned char*>(buf);
++    }
++    void onSave(gfxstream::Stream*) override {}
++    unsigned char* onLoad(gfxstream::Stream*) override { return nullptr; }
++
++   private:
++    std::vector<uint8_t> mData;
++    size_t mPos = 0;
++};
++
++// ReadBuffer keeps the global counters in step with its size.
++TEST(MemoryDiagnostics, ReadBufferCounters) {
++    auto& d = MemoryDiagnostics::get();
++    const int64_t bytesBefore = d.readBufBytes();
++    const uint64_t growsBefore = d.readBufLargeGrows();
++    {
++        ReadBuffer readBuf(128 * 1024, ReadBuffer::LargePackets::kShrink);
++        EXPECT_EQ(d.readBufBytes(), bytesBefore + 128 * 1024);
++        const uint32_t size = 12 * 1024 * 1024;
++        OnePacketStream stream(size);
++        ASSERT_GT(readBuf.getData(&stream, 8), 0);
++        ASSERT_GT(readBuf.getData(&stream, size), 0);
++        EXPECT_EQ(d.readBufBytes(), bytesBefore + static_cast<int64_t>(readBuf.size()));
++        EXPECT_EQ(d.readBufLargeGrows(), growsBefore + 1);
++        readBuf.consume(size);
++        readBuf.getData(&stream, 1);  // shrinks, then finds the stream empty
++        EXPECT_EQ(readBuf.size(), 128u * 1024);
++        EXPECT_EQ(d.readBufBytes(), bytesBefore + 128 * 1024);
++    }
++    EXPECT_EQ(d.readBufBytes(), bytesBefore);
++}
++
++}  // namespace
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/read_buffer.cpp b/host/read_buffer.cpp
+index a3754a8f..143fd201 100644
+--- a/host/read_buffer.cpp
++++ b/host/read_buffer.cpp
+@@ -24,6 +24,8 @@
+ 
+ #include "gfxstream/common/logging.h"
+ #include "gfxstream/system/System.h"
++#include "gfxstream/threads/Thread.h"
++#include "render-utils/memory_diagnostics.h"
+ 
+ namespace gfxstream {
+ namespace host {
+@@ -60,10 +62,12 @@ ReadBuffer::ReadBuffer(size_t bufsize, LargePackets largePackets) {
+             m_keepLarge = true;
+             break;
+     }
++    MemoryDiagnostics::get().readBufferResized(static_cast<int64_t>(m_size));
+ }
+ 
+ ReadBuffer::~ReadBuffer() {
+     free(m_buf);
++    MemoryDiagnostics::get().readBufferResized(-static_cast<int64_t>(m_size));
+ }
+ 
+ void ReadBuffer::setNeededFreeTailSize(size_t size) {
+@@ -77,8 +81,28 @@ bool ReadBuffer::reallocate(size_t newSize) {
+         GFXSTREAM_ERROR("Failed to alloc %zu bytes for ReadBuffer\n", newSize);
+         return false;
+     }
++    // One line (rate limited) when the buffer grows past, or comes back from,
++    // the large size. The unconsumed data starts with the next packet header.
++    auto& diagnostics = MemoryDiagnostics::get();
++    const bool grow = newSize > m_size;
++    if ((grow ? newSize : m_size) > MemoryDiagnostics::kLargeBufferBytes) {
++        if (grow) diagnostics.readBufferLargeGrow();
++        uint32_t opcode = 0, packetSize = 0;
++        if (m_validData >= 4) memcpy(&opcode, m_readPtr, 4);
++        if (m_validData >= 8) memcpy(&packetSize, m_readPtr + 4, 4);
++        uint64_t suppressed = 0;
++        if (diagnostics.takeLargeBufferLine(&suppressed)) {
++            GFXSTREAM_INFO(
++                "MAS: readbuf %s tid=%lu opcode=%u packetBytes=%u size=%zu->%zu valid=%zu "
++                "suppressed=%llu",
++                grow ? "grow" : "shrink", gfxstream::base::getCurrentThreadId(), opcode,
++                packetSize, m_size, newSize, m_validData,
++                static_cast<unsigned long long>(suppressed));
++        }
++    }
+     memcpy(new_buf, m_readPtr, m_validData);
+     free(m_buf);
++    diagnostics.readBufferResized(static_cast<int64_t>(newSize) - static_cast<int64_t>(m_size));
+     m_buf = new_buf;
+     m_readPtr = m_buf;
+     m_size = newSize;
+@@ -208,6 +232,8 @@ void ReadBuffer::onSave(gfxstream::Stream* stream) {
+ void ReadBuffer::onLoad(gfxstream::Stream* stream) {
+     const auto size = stream->getBe32();
+     if (size > m_size) {
++        MemoryDiagnostics::get().readBufferResized(static_cast<int64_t>(size) -
++                                                   static_cast<int64_t>(m_size));
+         m_size = size;
+         free(m_buf);
+         m_buf = (unsigned char*)malloc(m_size);
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.cpp b/host/vulkan/emulated_textures/compressed_image_info.cpp
+index d4740003..02b266ae 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.cpp
++++ b/host/vulkan/emulated_textures/compressed_image_info.cpp
+@@ -19,6 +19,7 @@
+ #include "emulated_textures/shaders/decompression_shaders.h"
+ #include "gfxstream/ArraySize.h"
+ #include "gfxstream/common/logging.h"
++#include "render-utils/memory_diagnostics.h"
+ #include "vk_format_utils.h"
+ 
+ namespace gfxstream {
+@@ -436,12 +437,20 @@ void CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
+     //   - mMemoryRequirements.memoryTypeBits is the intersection of all the memoryTypeBits
+     // Now, compute the offsets of each mipmap image as well as the total memory size we need.
+     mMipmapOffsets.resize(mMipLevels);
++    const VkDeviceSize outputSize = mMemoryRequirements.size;
+     for (size_t i = 0; i < mMipLevels; ++i) {
+         // This works because the alignment we request is the lcm of all alignments
+         mMipmapOffsets[i] =
+             nextAlignedOffset(mMemoryRequirements.size, mipmapsMemReqs[i].alignment);
+         mMemoryRequirements.size = mMipmapOffsets[i] + mipmapsMemReqs[i].size;
+     }
++
++    // MAS local (ModAVD/ModAVD#254): count the image in the per-minute memory line, the decoded
++    // image and the compressed blocks (with their alignment padding) apart.
++    mStatsDecodedBytes = outputSize;
++    mStatsCompressedBytes = mMemoryRequirements.size - outputSize;
++    mStatsCounted = true;
++    MemoryDiagnostics::get().emulatedImageCreated(mStatsDecodedBytes, mStatsCompressedBytes);
+ }
+ 
+ void CompressedImageInfo::initAstcCpuDecompression(VulkanDispatch* vk,
+@@ -616,6 +625,10 @@ void CompressedImageInfo::destroy(VulkanDispatch* vk) {
+         vk->vkDestroyImageView(mDevice, imageView, nullptr);
+     }
+     vk->vkDestroyImage(mDevice, mOutputImage, nullptr);
++    if (mStatsCounted) {
++        MemoryDiagnostics::get().emulatedImageDestroyed(mStatsDecodedBytes, mStatsCompressedBytes);
++        mStatsCounted = false;
++    }
+ }
+ 
+ std::vector<VkImageMemoryBarrier> CompressedImageInfo::getImageBarriers(
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.h b/host/vulkan/emulated_textures/compressed_image_info.h
+index 115d71c8..c186d7d7 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.h
++++ b/host/vulkan/emulated_textures/compressed_image_info.h
+@@ -188,6 +188,11 @@ class CompressedImageInfo {
+     std::vector<VkImageView> mCompressedMipmapsImageViews;
+     std::vector<VkImageView> mOutputImageViews;
+     bool mDecompPipelineInitialized = false;
++
++    // MAS local (ModAVD/ModAVD#254): what this image added to the memory statistics.
++    VkDeviceSize mStatsDecodedBytes = 0;
++    VkDeviceSize mStatsCompressedBytes = 0;
++    bool mStatsCounted = false;
+ };
+ 
+ }  // namespace vk
+diff --git a/host/vulkan/vk_decoder.cpp b/host/vulkan/vk_decoder.cpp
+index 2e124f9d..5a55cc3c 100644
+--- a/host/vulkan/vk_decoder.cpp
++++ b/host/vulkan/vk_decoder.cpp
+@@ -141,6 +141,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+         VulkanStream* vkStream = stream();
+         VulkanMemReadingStream* vkReadStream = readStream();
+         vkReadStream->setBuf((uint8_t*)(ptr + 8));
++        vkReadStream->setOpcode(opcode);  // MAS local (ModAVD/ModAVD#254), for clearPool()'s log
+         uint8_t* readStreamPtr = vkReadStream->getBuf();
+         uint8_t** readStreamPtrPtr = &readStreamPtr;
+         vkReadStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 37024c84..3c5754f6 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -57,6 +57,7 @@
+ #include "gfxstream/host/tracing.h"
+ #include "gfxstream/host/vm_operations.h"
+ #include "gfxstream/strings.h"
++#include "render-utils/memory_diagnostics.h"
+ #include "render-utils/stream.h"
+ #include "render_thread_info_vk.h"
+ #include "trivial_stream.h"
+@@ -7218,6 +7219,9 @@ class VkDecoderGlobalState::Impl {
+         memoryInfo.size = localAllocInfo.allocationSize;
+         memoryInfo.device = device;
+         memoryInfo.memoryIndex = localAllocInfo.memoryTypeIndex;
++        // MAS local (ModAVD/ModAVD#254): live guest allocations by host memory type.
++        MemoryDiagnostics::get().vkMemoryAllocated(memoryInfo.memoryIndex, memoryPropertyFlags,
++                                                   memoryInfo.size);
+ 
+         if (importCbInfoPtr) {
+             memoryInfo.boundColorBuffer = importCbInfoPtr->colorBuffer;
+@@ -7301,6 +7305,7 @@ class VkDecoderGlobalState::Impl {
+         }
+ 
+         deviceDispatch->vkFreeMemory(device, memory, nullptr);
++        MemoryDiagnostics::get().vkMemoryFreed(memoryInfo.memoryIndex, memoryInfo.size);
+     }
+ 
+     void freeMemoryLocked(VkDevice device, VulkanDispatch* deviceDispatch, VkDeviceMemory memory)
+diff --git a/host/vulkan/vulkan_stream.cpp b/host/vulkan/vulkan_stream.cpp
+index c1bf3e78..c2b067a9 100644
+--- a/host/vulkan/vulkan_stream.cpp
++++ b/host/vulkan/vulkan_stream.cpp
+@@ -19,6 +19,9 @@
+ 
+ #include "gfxstream/host/iostream.h"
+ #include "gfxstream/BumpPool.h"
++#include "gfxstream/common/logging.h"
++#include "gfxstream/threads/Thread.h"
++#include "render-utils/memory_diagnostics.h"
+ 
+ namespace gfxstream {
+ namespace host {
+@@ -36,9 +39,12 @@ VulkanStream::VulkanStream(IOStream* stream, const gfxstream::host::FeatureSet&
+     if (features.VulkanShaderFloat16Int8.enabled()) {
+         mFeatureBits |= VULKAN_STREAM_FEATURE_SHADER_FLOAT16_INT8_BIT;
+     }
++    host::MemoryDiagnostics::get().vkPoolResized(static_cast<int64_t>(mPool.storageBytes()));
+ }
+ 
+-VulkanStream::~VulkanStream() = default;
++VulkanStream::~VulkanStream() {
++    host::MemoryDiagnostics::get().vkPoolResized(-static_cast<int64_t>(mPool.storageBytes()));
++}
+ 
+ void VulkanStream::setStream(IOStream* stream) { mStream = stream; }
+ 
+@@ -156,7 +162,33 @@ void VulkanStream::commitWrite() {
+     mWritePos = 0;
+ }
+ 
+-void VulkanStream::clearPool() { mPool.freeAll(); }
++// MAS local (ModAVD/ModAVD#254): counts the pool storage and allocations that
++// went past the pool, and logs (rate limited) when either is over 8 MB, with
++// the opcode of the packet that was just decoded.
++void VulkanStream::clearPool() {
++    const size_t before = mPool.storageBytes();
++    const size_t largeAllocs = mPool.largeAllocsThisGeneration();
++    const size_t largeBytes = mPool.largeBytesThisGeneration();
++    mPool.freeAll();
++    const size_t after = mPool.storageBytes();
++    if (after == before && !largeAllocs) return;
++
++    auto& diagnostics = host::MemoryDiagnostics::get();
++    diagnostics.vkPoolResized(static_cast<int64_t>(after) - static_cast<int64_t>(before));
++    for (size_t i = 0; i < largeAllocs; ++i) diagnostics.vkPoolLargeAlloc();
++    const bool bigStorage = after > before && after > host::MemoryDiagnostics::kLargeBufferBytes;
++    if (!bigStorage && !largeAllocs) return;
++    uint64_t suppressed = 0;
++    if (diagnostics.takeLargeBufferLine(&suppressed)) {
++        GFXSTREAM_INFO(
++            "MAS: vk-pool %s tid=%lu opcode=%u storage=%zu->%zu largeAllocs=%zu largeBytes=%zu "
++            "suppressed=%llu",
++            bigStorage ? "grow" : "large-alloc", gfxstream::base::getCurrentThreadId(), mOpcode,
++            before, after, largeAllocs, largeBytes, static_cast<unsigned long long>(suppressed));
++    }
++}
++
++void VulkanStream::setOpcode(uint32_t opcode) { mOpcode = opcode; }
+ 
+ void VulkanStream::setHandleMapping(VulkanHandleMapping* mapping) {
+     mCurrentHandleMapping = mapping;
+diff --git a/host/vulkan/vulkan_stream.h b/host/vulkan/vulkan_stream.h
+index 61095ce7..fd59d86a 100644
+--- a/host/vulkan/vulkan_stream.h
++++ b/host/vulkan/vulkan_stream.h
+@@ -69,6 +69,9 @@ class VulkanStream : public gfxstream::StreamWithErrorLogger {
+     // Frees everything that got alloc'ed.
+     void clearPool();
+ 
++    // The opcode of the packet being decoded, for clearPool()'s log line.
++    void setOpcode(uint32_t opcode);
++
+     void setHandleMapping(VulkanHandleMapping* mapping);
+     void unsetHandleMapping();
+     VulkanHandleMapping* handleMapping() const;
+@@ -87,6 +90,7 @@ class VulkanStream : public gfxstream::StreamWithErrorLogger {
+     DefaultHandleMapping mDefaultHandleMapping;
+     VulkanHandleMapping* mCurrentHandleMapping;
+     uint32_t mFeatureBits = 0;
++    uint32_t mOpcode = 0;
+ };
+ 
+ class VulkanMemReadingStream : public VulkanStream {

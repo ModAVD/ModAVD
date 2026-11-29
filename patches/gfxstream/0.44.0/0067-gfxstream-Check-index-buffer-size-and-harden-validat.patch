@@ -1,0 +1,393 @@
+From ae5bc4e5841a53263c4729a21cedfffee112ab87 Mon Sep 17 00:00:00 2001
+From: sergiuferentz <sergiuferentz@google.com>
+Date: Tue, 13 Oct 2026 13:46:19 +0100
+Subject: [PATCH 067/104] gfxstream: Check index buffer size and harden
+ validateAtt0PreDraw
+
+Check that count * bpv fits within datalen in s_glDrawElementsData,
+s_glDrawElementsDataNullAEMU, and s_glDrawElementsInstancedDataAEMU
+before forwarding client-side index buffers to the translator.
+
+In GLESv2Context::validateAtt0PreDraw and drawWithEmulations, bound
+maximum synthesized attribute-0 vertex counts, use 64-bit size_t
+arithmetic for allocation and buffer upload, and resolve bound IBO
+offsets against the backing GLESbuffer instead of dereferencing integer
+offsets as host pointers. Also reject negative first indices in
+glDrawArrays and glDrawArraysInstanced.
+
+Bug: 509611780
+Bug: 509613936
+Test: bazel test @gfxstream//host:gfxstream_framebuffer_tests --test_filter=*DrawElementsData*:*ValidateAtt0*
+Change-Id: I8d1829688e0c1042b114cf0371464957ea8b7eba
+(cherry picked from commit 93691a75769702e6ae43df8e4c305a21f7381387)
+---
+ host/frame_buffer_unittest.cpp                | 96 +++++++++++++++++++
+ host/gl/gles1_dec/gles_v1_decoder.cpp         | 20 ++++
+ host/gl/gles2_dec/gles_v2_decoder.cpp         | 34 +++++++
+ .../gles_v2/gles_v2_context.cpp               | 73 +++++++++++---
+ .../gl/glestranslator/gles_v2/gles_v2_imp.cpp |  4 +-
+ .../glestranslator/gles_v2/gles_v30_imp.cpp   |  4 +-
+ 6 files changed, 214 insertions(+), 17 deletions(-)
+
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index 80c5bd7f..f662e28e 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -1095,6 +1095,102 @@ TEST_F(FrameBufferTest, DeletedVboInVertexPointerDoesNotUaf) {
+     mFb->destroyEmulatedEglWindowSurface(surface);
+ }
+ 
++TEST_F(FrameBufferTest, DrawElementsDataExceedingDatalenRejected) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    HandleType ctx1 = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_CM);
++    ASSERT_NE((HandleType)0, ctx1);
++    HandleType ctx2 = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
++    ASSERT_NE((HandleType)0, ctx2);
++    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    ASSERT_NE((HandleType)0, surface);
++
++    GLfloat verts[12] = {
++        0.0f, 0.0f, 0.0f, 1.0f,
++        1.0f, 0.0f, 0.0f, 1.0f,
++        0.0f, 1.0f, 0.0f, 1.0f,
++    };
++    GLushort smallIndices[3] = {0, 1, 2};
++
++    // GLES1 s_glDrawElementsData with count * 2 > datalen must return without OOB read.
++    EXPECT_TRUE(mFb->bindContext(ctx1, surface, surface));
++    auto& gl1 = mRenderThreadInfo->m_glInfo->m_glDec;
++    gl1.glEnableClientState(GL_VERTEX_ARRAY);
++    gl1.glVertexPointerData(&gl1, 4, GL_FLOAT, 0, verts, sizeof(verts));
++    gl1.glDrawElementsData(&gl1, GL_TRIANGLES, 100000, GL_UNSIGNED_SHORT, smallIndices,
++                           sizeof(smallIndices));
++
++    // GLES2/3 s_glDrawElementsData and s_glDrawElementsInstancedDataAEMU with count * 2 > datalen.
++    EXPECT_TRUE(mFb->bindContext(ctx2, surface, surface));
++    auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
++    gl2.glEnableVertexAttribArray(0);
++    gl2.glVertexAttribPointerData(&gl2, 0, 4, GL_FLOAT, GL_FALSE, 0, verts, sizeof(verts));
++    gl2.glDrawElementsData(&gl2, GL_TRIANGLES, 100000, GL_UNSIGNED_SHORT, smallIndices,
++                           sizeof(smallIndices));
++    gl2.glDrawElementsInstancedDataAEMU(&gl2, GL_TRIANGLES, 100000, GL_UNSIGNED_SHORT, smallIndices,
++                                        1, sizeof(smallIndices));
++
++    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
++    mFb->destroyEmulatedEglContext(ctx1);
++    mFb->destroyEmulatedEglContext(ctx2);
++    mFb->destroyEmulatedEglWindowSurface(surface);
++}
++
++TEST_F(FrameBufferTest, Gles2ValidateAtt0PreDrawLargeUintIndexDoesNotOverflow) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    HandleType ctx2 = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_2);
++    ASSERT_NE((HandleType)0, ctx2);
++    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    ASSERT_NE((HandleType)0, surface);
++    EXPECT_TRUE(mFb->bindContext(ctx2, surface, surface));
++
++    auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
++    GLfloat verts[12] = {
++        0.0f, 0.0f, 0.0f, 1.0f,
++        1.0f, 0.0f, 0.0f, 1.0f,
++        0.0f, 1.0f, 0.0f, 1.0f,
++    };
++    // Leave attribute 0 disabled and enable attribute 1 with a client array so
++    // drawWithEmulations enters both needClientVBOSetup and needAtt0PreDrawValidation().
++    gl2.glDisableVertexAttribArray(0);
++    gl2.glEnableVertexAttribArray(1);
++    gl2.glVertexAttribPointerData(&gl2, 1, 4, GL_FLOAT, GL_FALSE, 0, verts, sizeof(verts));
++    (void)gl2.glGetError();
++
++    // Huge GL_UNSIGNED_INT index must be rejected with GL_OUT_OF_MEMORY instead of overflowing 4 * newLen.
++    GLuint hugeIndices[3] = {0u, 1u, 0x40000000u};
++    gl2.glDrawElementsData(&gl2, GL_TRIANGLES, 3, GL_UNSIGNED_INT, hugeIndices,
++                           sizeof(hugeIndices));
++    EXPECT_EQ((GLenum)GL_OUT_OF_MEMORY, gl2.glGetError());
++
++    // Bound IBO with non-zero byte offset must resolve against the IBO buffer rather than
++    // dereferencing the integer offset as a host pointer.
++    GLuint ibo = 0;
++    gl2.glGenBuffers(1, &ibo);
++    ASSERT_NE(0u, ibo);
++    gl2.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
++    GLushort paddedIndices[5] = {0xffff, 0xffff, 0, 1, 2};
++    gl2.glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(paddedIndices), paddedIndices, GL_STATIC_DRAW);
++    (void)gl2.glGetError();
++
++    gl2.glDrawElementsOffset(&gl2, GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, 4);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.glGetError());
++
++    // Out-of-bounds IBO offset must fail with GL_INVALID_OPERATION.
++    gl2.glDrawElementsOffset(&gl2, GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, 0x10000);
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl2.glGetError());
++
++    gl2.glDeleteBuffers(1, &ibo);
++    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
++    mFb->destroyEmulatedEglContext(ctx2);
++    mFb->destroyEmulatedEglWindowSurface(surface);
++}
++
+ }  // namespace
+ }  // namespace host
+ }  // namespace gfxstream
+diff --git a/host/gl/gles1_dec/gles_v1_decoder.cpp b/host/gl/gles1_dec/gles_v1_decoder.cpp
+index b8fce8ad..b2d08ee0 100644
+--- a/host/gl/gles1_dec/gles_v1_decoder.cpp
++++ b/host/gl/gles1_dec/gles_v1_decoder.cpp
+@@ -300,6 +300,26 @@ void GLESv1Decoder::s_glDrawElementsOffset(void *self, GLenum mode, GLsizei coun
+ void GLESv1Decoder::s_glDrawElementsData(void *self, GLenum mode, GLsizei count, GLenum type, void * data, GLuint datalen)
+ {
+     GLESv1Decoder *ctx = (GLESv1Decoder *)self;
++    size_t bpv = 0;
++    switch (type) {
++        case GL_UNSIGNED_BYTE:
++            bpv = 1;
++            break;
++        case GL_UNSIGNED_SHORT:
++            bpv = 2;
++            break;
++        case GL_UNSIGNED_INT:
++            bpv = 4;
++            break;
++        default:
++            break;
++    }
++    if (count > 0 && bpv > 0 &&
++        (static_cast<uint64_t>(count) * bpv > static_cast<uint64_t>(datalen) || data == nullptr)) {
++        fprintf(stderr, "%s: dropping draw call: count=%d, bpv=%zu exceeds datalen=%u or data is null\n",
++                __func__, count, bpv, datalen);
++        return;
++    }
+     ctx->glDrawElements(mode, count, type, data);
+ }
+ 
+diff --git a/host/gl/gles2_dec/gles_v2_decoder.cpp b/host/gl/gles2_dec/gles_v2_decoder.cpp
+index fe2bacb7..264c8278 100644
+--- a/host/gl/gles2_dec/gles_v2_decoder.cpp
++++ b/host/gl/gles2_dec/gles_v2_decoder.cpp
+@@ -336,9 +336,29 @@ void GLESv2Decoder::s_glVertexAttribPointerOffset(void *self, GLuint indx, GLint
+ }
+ 
+ 
++static size_t sDrawElementsBytesPerIndex(GLenum type) {
++    switch (type) {
++        case GL_UNSIGNED_BYTE:
++            return 1;
++        case GL_UNSIGNED_SHORT:
++            return 2;
++        case GL_UNSIGNED_INT:
++            return 4;
++        default:
++            return 0;
++    }
++}
++
+ void GLESv2Decoder::s_glDrawElementsData(void *self, GLenum mode, GLsizei count, GLenum type, void * data, GLuint datalen)
+ {
+     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
++    size_t bpv = sDrawElementsBytesPerIndex(type);
++    if (count > 0 && bpv > 0 &&
++        (static_cast<uint64_t>(count) * bpv > static_cast<uint64_t>(datalen) || data == nullptr)) {
++        fprintf(stderr, "%s: dropping draw call: count=%d, bpv=%zu exceeds datalen=%u or data is null\n",
++                __func__, count, bpv, datalen);
++        return;
++    }
+     ctx->glDrawElements(mode, count, type, data);
+ }
+ 
+@@ -352,6 +372,13 @@ void GLESv2Decoder::s_glDrawElementsOffset(void *self, GLenum mode, GLsizei coun
+ void GLESv2Decoder::s_glDrawElementsDataNullAEMU(void *self, GLenum mode, GLsizei count, GLenum type, void * data, GLuint datalen)
+ {
+     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
++    size_t bpv = sDrawElementsBytesPerIndex(type);
++    if (count > 0 && bpv > 0 &&
++        (static_cast<uint64_t>(count) * bpv > static_cast<uint64_t>(datalen) || data == nullptr)) {
++        fprintf(stderr, "%s: dropping draw call: count=%d, bpv=%zu exceeds datalen=%u or data is null\n",
++                __func__, count, bpv, datalen);
++        return;
++    }
+     ctx->glDrawElementsNullAEMU(mode, count, type, data);
+ }
+ 
+@@ -643,6 +670,13 @@ void GLESv2Decoder::s_glDrawElementsInstancedOffsetAEMU(void* self, GLenum mode,
+ 
+ void GLESv2Decoder::s_glDrawElementsInstancedDataAEMU(void* self, GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei primcount, GLsizei datalen) {
+     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
++    size_t bpv = sDrawElementsBytesPerIndex(type);
++    if (count > 0 && bpv > 0 &&
++        (datalen < 0 || static_cast<uint64_t>(count) * bpv > static_cast<uint64_t>(datalen) || indices == nullptr)) {
++        fprintf(stderr, "%s: dropping draw call: count=%d, bpv=%zu exceeds datalen=%d or indices is null\n",
++                __func__, count, bpv, datalen);
++        return;
++    }
+     ctx->glDrawElementsInstanced(mode, count, type, indices, primcount);
+ }
+ 
+diff --git a/host/gl/glestranslator/gles_v2/gles_v2_context.cpp b/host/gl/glestranslator/gles_v2/gles_v2_context.cpp
+index 5302a62e..533d130c 100644
+--- a/host/gl/glestranslator/gles_v2/gles_v2_context.cpp
++++ b/host/gl/glestranslator/gles_v2/gles_v2_context.cpp
+@@ -460,21 +460,30 @@ bool GLESv2Context::needAtt0PreDrawValidation()
+     return !isArrEnabled(0);
+ }
+ 
++static constexpr unsigned int kMaxAtt0Vertices = 16 * 1024 * 1024;
++
+ void GLESv2Context::validateAtt0PreDraw(unsigned int count)
+ {
+     if (count == 0) {
+         return;
+     }
++    if (count > kMaxAtt0Vertices) {
++        setGLerror(GL_OUT_OF_MEMORY);
++        return;
++    }
+ 
+     if (count > m_att0ArrayLength) {
+-        const unsigned newLen = std::max(count, 2 * m_att0ArrayLength);
+-        m_att0Array.reset(new GLfloat[4 * newLen]);
++        const uint64_t doubled = 2ULL * static_cast<uint64_t>(m_att0ArrayLength);
++        const uint64_t newLen64 = std::min<uint64_t>(
++            kMaxAtt0Vertices, std::max<uint64_t>(count, doubled));
++        const unsigned int newLen = static_cast<unsigned int>(newLen64);
++        m_att0Array.reset(new GLfloat[4 * static_cast<size_t>(newLen)]);
+         m_att0ArrayLength = newLen;
+         m_attribute0valueChanged = true;
+     }
+     if (m_attribute0valueChanged) {
+-        for(unsigned int i = 0; i<m_att0ArrayLength; i++) {
+-            memcpy(m_att0Array.get()+i*4, m_attribute0value,
++        for(size_t i = 0; i < m_att0ArrayLength; i++) {
++            memcpy(m_att0Array.get() + i * 4, m_attribute0value,
+                     sizeof(m_attribute0value));
+         }
+         m_attribute0valueChanged = false;
+@@ -484,7 +493,11 @@ void GLESv2Context::validateAtt0PreDraw(unsigned int count)
+     s_glDispatch.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, (GLint*)&prevArrayBuffer);
+ 
+     s_glDispatch.glBindBuffer(GL_ARRAY_BUFFER, m_emulatedClientVBOs[0]);
+-    s_glDispatch.glBufferData(GL_ARRAY_BUFFER, m_att0ArrayLength * sizeof(GLfloat), m_att0Array.get(), GL_STREAM_DRAW);
++    s_glDispatch.glBufferData(
++        GL_ARRAY_BUFFER,
++        static_cast<GLsizeiptr>(m_att0ArrayLength) * 4 * sizeof(GLfloat),
++        m_att0Array.get(),
++        GL_STREAM_DRAW);
+ 
+     s_glDispatch.glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, 0);
+     s_glDispatch.glEnableVertexAttribArray(0);
+@@ -518,11 +531,49 @@ void GLESv2Context::drawWithEmulations(
+     }
+ 
+     bool needClientVBOSetup = !vertexAttributesBufferBacked();
+-
+-    bool needClientIBOSetup =
++    bool isIndexed =
+         (cmd != DrawCallCmd::Arrays &&
+-         cmd != DrawCallCmd::ArraysInstanced) &&
++         cmd != DrawCallCmd::ArraysInstanced);
++    bool needClientIBOSetup =
++        isIndexed &&
+         !isBindedBuffer(GL_ELEMENT_ARRAY_BUFFER);
++
++    uint64_t att0Count = 0;
++    if (needClientVBOSetup && needAtt0PreDrawValidation() && count > 0) {
++        if (isIndexed) {
++            if (isBindedBuffer(GL_ELEMENT_ARRAY_BUFFER)) {
++                const unsigned char* buf =
++                    static_cast<const unsigned char*>(getBindedBuffer(GL_ELEMENT_ARRAY_BUFFER));
++                GLint iboSize = 0;
++                getBufferSize(GL_ELEMENT_ARRAY_BUFFER, &iboSize);
++                uint64_t offset = SafeUIntFromPointer(indices);
++                uint64_t bpv = (type == GL_UNSIGNED_BYTE) ? 1 : (type == GL_UNSIGNED_SHORT ? 2 : 4);
++                if (!buf || iboSize < 0 || offset > static_cast<uint64_t>(iboSize) ||
++                    static_cast<uint64_t>(count) * bpv > static_cast<uint64_t>(iboSize) - offset) {
++                    setGLerror(GL_INVALID_OPERATION);
++                    return;
++                }
++                att0Count = static_cast<uint64_t>(findMaxIndex(count, type, buf + offset)) + 1;
++            } else {
++                if (!indices) {
++                    setGLerror(GL_INVALID_OPERATION);
++                    return;
++                }
++                att0Count = static_cast<uint64_t>(findMaxIndex(count, type, indices)) + 1;
++            }
++        } else {
++            if (first < 0) {
++                setGLerror(GL_INVALID_VALUE);
++                return;
++            }
++            att0Count = static_cast<uint64_t>(first) + static_cast<uint64_t>(count);
++        }
++        if (att0Count > kMaxAtt0Vertices) {
++            setGLerror(GL_OUT_OF_MEMORY);
++            return;
++        }
++    }
++
+     bool needPointEmulation = mode == GL_POINTS && !isGles2Gles();
+ 
+ #ifdef __APPLE__
+@@ -556,11 +607,7 @@ void GLESv2Context::drawWithEmulations(
+             s_glDispatch.glResumeTransformFeedback();
+         }
+         if (needAtt0PreDrawValidation()) {
+-            if (indices) {
+-                validateAtt0PreDraw(findMaxIndex(count, type, indices));
+-            } else {
+-                validateAtt0PreDraw(count);
+-            }
++            validateAtt0PreDraw(static_cast<unsigned int>(att0Count));
+         }
+     }
+ 
+diff --git a/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp b/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp
+index 7d7f20bd..e748d0b6 100644
+--- a/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp
++++ b/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp
+@@ -1653,7 +1653,7 @@ static void s_glDrawPost(GLESv2Context* ctx, GLenum mode) {
+ 
+ GL_APICALL void  GL_APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count){
+     GET_CTX_V2();
+-    SET_ERROR_IF(count < 0,GL_INVALID_VALUE)
++    SET_ERROR_IF(first < 0 || count < 0,GL_INVALID_VALUE)
+     SET_ERROR_IF(!GLESv2Validate::drawMode(mode),GL_INVALID_ENUM);
+ 
+     if (ctx->vertexAttributesBufferBacked()) {
+@@ -1670,7 +1670,7 @@ GL_APICALL void  GL_APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei coun
+ 
+ GL_APICALL void  GL_APIENTRY glDrawArraysNullAEMU(GLenum mode, GLint first, GLsizei count) {
+     GET_CTX_V2();
+-    SET_ERROR_IF(count < 0,GL_INVALID_VALUE)
++    SET_ERROR_IF(first < 0 || count < 0,GL_INVALID_VALUE)
+     SET_ERROR_IF(!GLESv2Validate::drawMode(mode),GL_INVALID_ENUM);
+ 
+     if (ctx->vertexAttributesBufferBacked()) {
+diff --git a/host/gl/glestranslator/gles_v2/gles_v30_imp.cpp b/host/gl/glestranslator/gles_v2/gles_v30_imp.cpp
+index 5d4cb854..1d798d0e 100644
+--- a/host/gl/glestranslator/gles_v2/gles_v30_imp.cpp
++++ b/host/gl/glestranslator/gles_v2/gles_v30_imp.cpp
+@@ -341,7 +341,7 @@ GL_APICALL void GL_APIENTRY glVertexAttribDivisor(GLuint index, GLuint divisor)
+ 
+ GL_APICALL void GL_APIENTRY glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei primcount) {
+     GET_CTX_V2();
+-    SET_ERROR_IF(count < 0,GL_INVALID_VALUE)
++    SET_ERROR_IF(first < 0 || count < 0 || primcount < 0,GL_INVALID_VALUE)
+     SET_ERROR_IF(!(GLESv2Validate::drawMode(mode)),GL_INVALID_ENUM);
+     if (ctx->vertexAttributesBufferBacked()) {
+         s_glDrawPre(ctx, mode);
+@@ -357,7 +357,7 @@ GL_APICALL void GL_APIENTRY glDrawArraysInstanced(GLenum mode, GLint first, GLsi
+ 
+ GL_APICALL void GL_APIENTRY glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void * indices, GLsizei primcount) {
+     GET_CTX_V2();
+-    SET_ERROR_IF(count < 0,GL_INVALID_VALUE)
++    SET_ERROR_IF(count < 0 || primcount < 0,GL_INVALID_VALUE)
+     SET_ERROR_IF(!(GLESv2Validate::drawMode(mode) && GLESv2Validate::drawType(type)),GL_INVALID_ENUM);
+ 
+     if (ctx->isBindedBuffer(GL_ELEMENT_ARRAY_BUFFER) &&

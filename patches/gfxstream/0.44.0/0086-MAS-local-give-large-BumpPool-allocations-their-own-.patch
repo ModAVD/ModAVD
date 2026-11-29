@@ -1,0 +1,223 @@
+From 037041a3c9bc707fb5cd30c349186bf7fea32543 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 22:32:39 +0100
+Subject: [PATCH 086/104] MAS local: give large BumpPool allocations their own
+ malloc
+
+BumpPool serves a generation (one packet in the Vulkan decoder: alloc()s
+until the next freeAll()) from its storage. What does not fit gets a
+fallback malloc, and freeAll() then resizes the storage to twice the
+total of the whole generation. The storage never shrinks.
+
+VkDecoder unmarshals each packet into its read stream's pool
+(VulkanStream::alloc() -> mPool), and the pool is freed after every
+packet (clearPool()). For vkCreatePipelineCache the initial data is
+copied into it (reservedunmarshal_VkPipelineCacheCreateInfo allocates
+pInitialData of initialDataSize bytes). Endfield's 123 MB pipeline cache
+therefore left 246 MB of storage behind in that stream, allocated with
+_aligned_malloc, never touched again (0.16 MB resident), for the life of
+the render thread. That matches the second 246 MB block seen in the
+process (same size as the ReadBuffer, a self pointer at the block start:
+the _aligned_malloc header).
+
+An allocation over largeAllocThreshold bytes (8 MB by default) now gets
+a malloc of its own, freed by the next freeAll() whether or not the
+storage is resized, and does not count toward the next generation's
+storage. Allocations up to the threshold behave as before. The pointers
+stay valid until freeAll(), as before. The decoder's own m_pool and the
+other BumpPools get the same rule.
+
+ANDROID_EMU_BUMPPOOL_KEEP_LARGE=1 (threshold 0) restores the old
+behaviour. storageBytes() is added for the statistics.
+
+Saves 246 MB of commit while Endfield runs (almost nothing resident).
+
+Test: BumpPool_unittest.cpp, 6 new tests: a 20 MB allocation leaves the
+storage at its size and the next generation bumps from the same place;
+large, fallback and pool allocations all stay valid and 8-byte aligned
+until freeAll(); in a mixed generation only the small allocations count
+(storage = 2 x 6 KiB); an allocation of exactly the threshold stays in
+the pool; threshold 0 grows to 40 MB as before; the default threshold
+follows the environment. 9/9 pass, also with
+ANDROID_EMU_BUMPPOOL_KEEP_LARGE=1, built by hand with the compile flags
+of the release build and linked against its gtest. 7 mutations of
+BumpPool.h, all caught. The emulator has not been rebuilt or run with
+this change.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Ic336eb01a84f7b37862d18f18d8c114134075061
+---
+ common/base/BumpPool_unittest.cpp        | 70 ++++++++++++++++++++++++
+ common/base/include/gfxstream/BumpPool.h | 46 +++++++++++++++-
+ 2 files changed, 115 insertions(+), 1 deletion(-)
+
+diff --git a/common/base/BumpPool_unittest.cpp b/common/base/BumpPool_unittest.cpp
+index 97251420..8526f4fe 100644
+--- a/common/base/BumpPool_unittest.cpp
++++ b/common/base/BumpPool_unittest.cpp
+@@ -74,5 +74,75 @@ TEST(BumpPool, OverflowReturnsNullptr) {
+     EXPECT_EQ(static_cast<uint8_t*>(p2), static_cast<uint8_t*>(p1) + sizeof(uint64_t));
+ }
+ 
++// ModAVD/ModAVD#254: allocations over the threshold get their own malloc and
++// do not grow the storage of the next generation.
++constexpr size_t kMiB = 1024 * 1024;
++
++TEST(BumpPool, LargeAllocDoesNotGrowStorage) {
++    BumpPool pool(64, 8 * kMiB);
++    void* small = pool.alloc(8);
++    ASSERT_NE(small, nullptr);
++    void* large = pool.alloc(20 * kMiB);
++    ASSERT_NE(large, nullptr);
++    std::memset(large, 0x5A, 20 * kMiB);
++    pool.freeAll();
++    EXPECT_EQ(pool.storageBytes(), 64u);
++    // The next generation bumps from the same storage again.
++    EXPECT_EQ(pool.alloc(8), small);
++}
++
++TEST(BumpPool, LargeAllocsLiveUntilFreeAll) {
++    BumpPool pool(64, 1 * kMiB);
++    uint8_t* a = static_cast<uint8_t*>(pool.alloc(2 * kMiB));
++    uint8_t* b = static_cast<uint8_t*>(pool.alloc(100));       // fallback (over 64)
++    uint8_t* c = static_cast<uint8_t*>(pool.alloc(3 * kMiB + 1));
++    uint8_t* d = static_cast<uint8_t*>(pool.alloc(16));
++    ASSERT_TRUE(a && b && c && d);
++    std::memset(a, 1, 2 * kMiB);
++    std::memset(b, 2, 100);
++    std::memset(c, 3, 3 * kMiB + 1);
++    std::memset(d, 4, 16);
++    EXPECT_EQ(a[2 * kMiB - 1], 1);
++    EXPECT_EQ(b[99], 2);
++    EXPECT_EQ(c[3 * kMiB], 3);
++    EXPECT_EQ(d[15], 4);
++    EXPECT_EQ(reinterpret_cast<uintptr_t>(c) % sizeof(uint64_t), 0u);
++    pool.freeAll();
++}
++
++// Only the small allocations of a generation decide the next storage size.
++TEST(BumpPool, MixedGenerationOnlySmallPartCounts) {
++    BumpPool pool(64, 8 * kMiB);
++    ASSERT_NE(pool.alloc(2048), nullptr);
++    ASSERT_NE(pool.alloc(20 * kMiB), nullptr);
++    ASSERT_NE(pool.alloc(2048), nullptr);
++    ASSERT_NE(pool.alloc(2048), nullptr);
++    pool.freeAll();
++    EXPECT_EQ(pool.storageBytes(), 2u * 3 * 2048);
++}
++
++// At the threshold it is still a pool allocation (fallback, counted).
++TEST(BumpPool, AllocAtThresholdStaysInPool) {
++    BumpPool pool(64, 1 * kMiB);
++    ASSERT_NE(pool.alloc(1 * kMiB), nullptr);
++    pool.freeAll();
++    EXPECT_EQ(pool.storageBytes(), 2 * kMiB);
++}
++
++// Threshold 0 (ANDROID_EMU_BUMPPOOL_KEEP_LARGE=1) is the old behaviour.
++TEST(BumpPool, ThresholdZeroIsOldBehaviour) {
++    BumpPool pool(64, 0);
++    ASSERT_NE(pool.alloc(20 * kMiB), nullptr);
++    pool.freeAll();
++    EXPECT_EQ(pool.storageBytes(), 40 * kMiB);
++}
++
++TEST(BumpPool, DefaultThreshold) {
++    const char* keep = getenv("ANDROID_EMU_BUMPPOOL_KEEP_LARGE");
++    const bool keepLarge = keep && std::strcmp(keep, "1") == 0;
++    BumpPool pool;
++    EXPECT_EQ(pool.largeAllocThreshold(), keepLarge ? 0u : BumpPool::kDefaultLargeAllocThreshold);
++}
++
+ }  // namespace base
+ }  // namespace gfxstream
+diff --git a/common/base/include/gfxstream/BumpPool.h b/common/base/include/gfxstream/BumpPool.h
+index 6eba9220..275e0fb0 100644
+--- a/common/base/include/gfxstream/BumpPool.h
++++ b/common/base/include/gfxstream/BumpPool.h
+@@ -21,6 +21,8 @@
+ #include <unordered_set>
+ 
+ #include <inttypes.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ namespace gfxstream {
+ namespace base {
+@@ -30,9 +32,31 @@ namespace base {
+ // BUT it's necessary to preserve previous pointer values in between the first
+ // alloc() after a freeAll(), and the freeAll() itself, allowing some sloppy use of
+ // malloc in the first pass while we find out how much data was needed.
++//
++// MAS local (ModAVD/ModAVD#254): an allocation over |largeAllocThreshold|
++// bytes gets a malloc of its own, freed by the next freeAll(), and does not
++// count toward the size of the storage for the next generation. Before, one
++// 123 MB vkCreatePipelineCache initial data blob left 246 MB of storage
++// behind in the decoder's stream for the life of the render thread.
++// ANDROID_EMU_BUMPPOOL_KEEP_LARGE=1 (or a threshold of 0) restores the old
++// behaviour: every allocation counts, the storage grows to twice the total.
+ class BumpPool : public Allocator {
+ public:
+-    BumpPool(size_t startingBytes = 4096) : mStorage(startingBytes / sizeof(uint64_t))  { }
++    static constexpr size_t kDefaultLargeAllocThreshold = 8 * 1024 * 1024;
++
++    // kDefaultLargeAllocThreshold, or 0 with ANDROID_EMU_BUMPPOOL_KEEP_LARGE=1.
++    static size_t defaultLargeAllocThreshold() {
++        static const size_t threshold = [] {
++            const char* keep = getenv("ANDROID_EMU_BUMPPOOL_KEEP_LARGE");
++            return (keep && strcmp(keep, "1") == 0) ? size_t(0) : kDefaultLargeAllocThreshold;
++        }();
++        return threshold;
++    }
++
++    BumpPool(size_t startingBytes = 4096,
++             size_t largeAllocThreshold = defaultLargeAllocThreshold())
++        : mStorage(startingBytes / sizeof(uint64_t)),
++          mLargeAllocThreshold(largeAllocThreshold) { }
+     // All memory allocated by this pool
+     // is automatically deleted when the pool
+     // is deconstructed.
+@@ -48,6 +72,15 @@ public:
+         size_t wantedSizeRoundedUp =
+             sizeof(uint64_t) * ((wantedSize + padding) / (sizeof(uint64_t)));
+ 
++        if (mLargeAllocThreshold && wantedSizeRoundedUp > mLargeAllocThreshold) {
++            void* largePtr = malloc(wantedSizeRoundedUp);
++            if (!largePtr) {
++                return nullptr;
++            }
++            mLargePtrs.push_back(largePtr);
++            return largePtr;
++        }
++
+         if (wantedSizeRoundedUp > mStorage.size() * sizeof(uint64_t) - mAllocPos) {
+             void* fallbackPtr = malloc(wantedSizeRoundedUp);
+             if (!fallbackPtr) {
+@@ -66,6 +99,10 @@ public:
+ 
+     void freeAll() {
+         mAllocPos = 0;
++        for (auto ptr : mLargePtrs) {
++            free(ptr);
++        }
++        mLargePtrs.clear();
+         if (mNeedRealloc) {
+             mStorage.resize((mTotalWantedThisGeneration * 2) / sizeof(uint64_t));
+             mNeedRealloc = false;
+@@ -76,8 +113,15 @@ public:
+         }
+         mTotalWantedThisGeneration = 0;
+     }
++
++    // Bytes of the storage the next generation bumps from.
++    size_t storageBytes() const { return mStorage.size() * sizeof(uint64_t); }
++    size_t largeAllocThreshold() const { return mLargeAllocThreshold; }
++
+ private:
+     AlignedBuf<uint64_t, 8> mStorage;
++    const size_t mLargeAllocThreshold;
++    std::vector<void*> mLargePtrs;
+     std::unordered_set<void*> mFallbackPtrs;
+     size_t mAllocPos = 0;
+     size_t mTotalWantedThisGeneration = 0;

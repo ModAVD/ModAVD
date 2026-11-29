@@ -1,0 +1,125 @@
+From 4f274359b9b5385803d5b8aa8f5785f6f30eceea Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 23:48:09 +0100
+Subject: [PATCH 096/104] MAS local: ANDROID_EMU_VK_ASTC_BC3=2 keeps 1D and 3D
+ ASTC images in RGBA8
+
+MAS local (ModAVD/ModAVD#254).
+
+The decompression shader writes the output image through the view that
+createDefaultImageView() makes: for a 3D image a VK_IMAGE_VIEW_TYPE_3D
+view of format R32G32B32A32_UINT. On a BC3 image (created
+BLOCK_TEXEL_VIEW_COMPATIBLE) a non-compressed view must not be 3D
+(VUID-VkImageViewCreateInfo-image-04739, from memory: there is no copy of
+the spec here to check), so with =1 the BC3 3D images hold undefined
+content. Honkai: Star Rail has ASTC 4x4 UNORM 3D images; with =1 its
+scenes were 20-40 % darker with some ground near black (11-29), and on
+11-28 there were solid colour patches. Offline, a 32^3 colour LUT that is
+encoded correctly to BC3 only darkens the picture by 1-2 %, so the content
+was wrong, not lossy. (The 11-28 run with 2D images only did not show the
+patches, but its world screenshots were taken elsewhere, so it does not
+prove the darkening is gone.)
+
+=2 now requires VK_IMAGE_TYPE_2D; 1D images (which cannot hold 4x4 blocks)
+and 3D images keep RGBA8. =1 is unchanged.
+
+Test: every ASTC format, UNORM and SRGB, as a 3D and as a 1D image stays
+RGBA8 with =2 (reason NotImage2D). 10/10 pass, built by hand with the
+release flags. Not run in the emulator.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Ica5a036bb5cb183beb885b0173dd27d5df0dc55f
+---
+ .../emulated_textures/astc_bc3_policy.cpp     | 12 +++++++++++
+ .../emulated_textures/astc_bc3_policy.h       |  7 +++++--
+ .../astc_bc3_policy_unittest.cpp              | 21 +++++++++++++++++++
+ 3 files changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.cpp b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+index 7cf62910..f63f375e 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+@@ -150,6 +150,16 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image) {
+     if (mode != AstcBc3Mode::ColorOnly) return {false, AstcBc3Reason::ModeOff};
+ 
+     // Each condition is a reason to keep RGBA8; the first one that applies is reported.
++    //
++    // 3D: the decompression writes the output image through createDefaultImageView(), which for
++    // a 3D image is a VK_IMAGE_VIEW_TYPE_3D view of format R32G32B32A32_UINT on the BC3 image.
++    // A non-compressed view of a BLOCK_TEXEL_VIEW_COMPATIBLE image must not be 3D
++    // (VUID-VkImageViewCreateInfo-image-04739, from memory, not checked against the spec text),
++    // so what lands in the image is not defined. With
++    // =1, Honkai: Star Rail (which has ASTC 4x4 UNORM 3D images) got 20-40 % darker scenes and,
++    // on 11-28, solid colour patches; a 32^3 LUT encoded correctly to BC3 only darkens by 1-2 %
++    // (offline), so the content was wrong, not just lossy. 1D images cannot hold BC blocks.
++    if (image.imageType != VK_IMAGE_TYPE_2D) return {false, AstcBc3Reason::NotImage2D};
+     if (image.flags != 0) return {false, AstcBc3Reason::Flags};
+     if (image.hasFormatList) return {false, AstcBc3Reason::FormatList};
+     constexpr VkImageUsageFlags kPlainUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
+@@ -194,6 +204,8 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
+             return "ANDROID_EMU_VK_ASTC_BC3=1 transcodes every ASTC image";
+         case AstcBc3Reason::Transcoded:
+             return "plain sampled texture";
++        case AstcBc3Reason::NotImage2D:
++            return "1D or 3D image";
+         case AstcBc3Reason::Flags:
+             return "has create flags";
+         case AstcBc3Reason::FormatList:
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.h b/host/vulkan/emulated_textures/astc_bc3_policy.h
+index c8deb94b..b68ef0cf 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.h
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.h
+@@ -49,7 +49,8 @@ enum class AstcBc3Reason {
+     // ANDROID_EMU_VK_ASTC_BC3=2, transcoded: met every condition.
+     Transcoded,
+     // ANDROID_EMU_VK_ASTC_BC3=2, kept RGBA8 because of:
+-    Flags,       // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
++    NotImage2D,  // 1D or 3D image
++    Flags,      // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
+     FormatList,  // a VkImageFormatListCreateInfo in pNext
+     Usage,       // usage other than SAMPLED / TRANSFER_SRC / TRANSFER_DST
+     Tiling,      // not VK_IMAGE_TILING_OPTIMAL
+@@ -78,7 +79,9 @@ struct AstcBc3Decision {
+     AstcBc3Reason reason = AstcBc3Reason::NotAstc;
+ };
+ 
+-// With ColorOnly an ASTC image is transcoded only if it is a plain sampled texture: no create
++// With ColorOnly an ASTC image is transcoded only if it is a 2D image (the shader writes the BC3
++// image through an R32G32B32A32_UINT view, and a non-compressed view of a block-texel-view-
++// compatible image cannot be 3D; 1D cannot hold 4x4 blocks), and a plain sampled texture: no create
+ // flags and no format list (so no views of another format, no cube / array / sparse use),
+ // VK_IMAGE_TILING_OPTIMAL, one sample, usage only SAMPLED / TRANSFER_SRC / TRANSFER_DST (no
+ // attachment or storage use, which BC3 cannot have). Whatever is not known to be safe stays
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+index f42af67c..67f220bd 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -200,6 +200,27 @@ TEST(AstcBc3Policy, ColorOnlyNeedsAPlainSampledImage) {
+     EXPECT_EQ(colorOnly(image), AstcBc3Reason::Samples);
+ }
+ 
++// Star Rail's ASTC 4x4 3D images (and any 1D image) stay RGBA8 with =2, in every format.
++TEST(AstcBc3Policy, ColorOnlyKeeps3DAnd1DInRgba8) {
++    for (const auto& f : allAstcFormats()) {
++        for (VkFormat format : {f.unorm, f.srgb}) {
++            auto image = colourTexture(format, 32, 32);
++            image.mipLevels = 1;
++            image.extent.depth = 32;
++            image.imageType = VK_IMAGE_TYPE_3D;
++            EXPECT_FALSE(decideAstcBc3(AstcBc3Mode::ColorOnly, image).bc3) << format;
++            image.extent = {64, 1, 1};
++            image.imageType = VK_IMAGE_TYPE_1D;
++            EXPECT_FALSE(decideAstcBc3(AstcBc3Mode::ColorOnly, image).bc3) << format;
++        }
++    }
++    auto image = colourTexture(VK_FORMAT_ASTC_4x4_SRGB_BLOCK, 32, 32);
++    image.mipLevels = 1;
++    image.extent.depth = 32;
++    image.imageType = VK_IMAGE_TYPE_3D;
++    EXPECT_EQ(colorOnly(image), AstcBc3Reason::NotImage2D);
++}
++
+ TEST(AstcBc3Policy, PossibleForFormat) {
+     for (const auto& f : allAstcFormats()) {
+         EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::Off, f.srgb));
