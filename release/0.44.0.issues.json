@@ -238,8 +238,7 @@
         "ModAVDManager#221",
         "ModAVDManager#224",
         "ModAVDManager@83a228197dfaed7e65992958edd5ce98c5a554ae",
-        "ModAVDManager@e9f5688942919c14d08f4702cd6cabd038eb9d20",
-        "ModAVDManager#229"
+        "ModAVDManager@e9f5688942919c14d08f4702cd6cabd038eb9d20"
       ],
       "kind": "close",
       "note": "管理器 0.44.0 起可以按实例启用 KernelSU（实验），用的是 ModAVD/ModAVDKernelSU v3.3.1-a14-6.1 的正式模块。已知问题：启用的实例关机变慢（ModAVD/ModAVD#309），系统调用变慢（ModAVD/ModAVD#311）。"
