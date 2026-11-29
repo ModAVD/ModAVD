@@ -6,6 +6,13 @@
 
 ![ModAVD – An AOSP-based Android emulator](assets/banner-en.png)
 
+[![Release](https://img.shields.io/github/v/release/ModAVD/ModAVD)](https://github.com/ModAVD/ModAVD/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/ModAVD/ModAVD/total)](https://github.com/ModAVD/ModAVD/releases)
+[![Stars](https://img.shields.io/github/stars/ModAVD/ModAVD?style=flat)](https://github.com/ModAVD/ModAVD/stargazers)
+[![QQ group](https://img.shields.io/badge/QQ_group-1121101737-12B7F5?logo=qq&logoColor=white)](https://qm.qq.com/q/LhFTP5ii4w)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/jauZQgGBH2)
+[![Discussions](https://img.shields.io/github/discussions/ModAVD/ModAVD?label=Discussions)](https://github.com/ModAVD/ModAVD/discussions)
+
 ModAVD is an Android emulator built from the AOSP Android Emulator 37.2.10 plus a set of patches. It runs on Windows today; support for more platforms is planned (see [#27](https://github.com/ModAVD/ModAVD/issues/27)).
 
 The package includes a manager (`ModAVD.exe`) and a CLI (`tools\modavd.exe`) for creating instances and starting and stopping them. Automation tools such as [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS) can drive it too and handle instance orchestration and task flows.
@@ -21,6 +28,7 @@ The package includes a manager (`ModAVD.exe`) and a CLI (`tools\modavd.exe`) for
 - [Upgrade](#upgrade)
 - [Licenses and source code](#licenses-and-source-code)
 - [Feedback](#feedback)
+- [Community](#community)
 - [Privacy](#privacy)
 - [Support](#support)
 - [Disclaimer](#disclaimer)
@@ -106,6 +114,16 @@ Issues are public and anyone can download attachments. The report contains logs 
 - Send the full report with crash dumps by e-mail to qiyinxi@foxmail.com, and put the issue number in the mail.
 
 Please read [Report a problem](https://modavd.github.io/en/guide/feedback) on the docs site before you upload anything. To help with testing, documentation or patches, see [CONTRIBUTING.en.md](CONTRIBUTING.en.md) and [Contributing](https://modavd.github.io/en/develop/) on the docs site.
+
+## Community
+
+- QQ group: [1121101737](https://qm.qq.com/q/LhFTP5ii4w), for usage tips, release news and beta tester calls (mostly in Chinese).
+- [Discord](https://discord.gg/jauZQgGBH2): the same, in English or Chinese.
+- [GitHub Discussions](https://github.com/ModAVD/ModAVD/discussions): questions, ideas and tips, in English or Chinese.
+
+Confirmed bugs go to Issues as described under Feedback above; messages in the group are not tracked.
+
+If ModAVD is useful to you, a Star is welcome.
 
 ## Privacy
 
