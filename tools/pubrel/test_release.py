@@ -59,6 +59,16 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(release.patch_platforms(windows), ["windows"])
         self.assertEqual(release.patch_platforms(generic), ["all"])
 
+    def test_platform_summary_in_fixed_order(self):
+        """patches/BASE.md writes a series with both kinds as `windows / all`, whichever patch comes first (the
+        0.44.0 gfxstream series starts with an `all` patch and came out as `all / windows`)."""
+        self.assertEqual(release.platform_summary([["all"], ["windows"], ["all"]]), "windows / all")
+        self.assertEqual(release.platform_summary([["windows"], ["all"]]), "windows / all")
+        self.assertEqual(release.platform_summary([["linux"], ["macos"], ["all"], ["windows", "macos"]]),
+                         "windows / all / macos / linux")
+        self.assertEqual(release.platform_summary([["all"], ["all"]]), "all")
+        self.assertEqual(release.platform_summary([["windows"]]), "windows")
+
     def test_relative_paths_cannot_escape(self):
         for value in ["../other", "a/../../other", "C:/source", "/source", "a\\other"]:
             with self.assertRaises(ValueError):
