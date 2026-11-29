@@ -174,3 +174,30 @@ You should have received a copy of the GNU Lesser General Public License
 supplements (LICENSES\GPL-3.0.txt) along with this library. If not, see
 <https://www.gnu.org/licenses/>.
 
+===========================================================
+Notices for file(s):
+(package root) components/installerx-revived.apk
+The notices is included for the library: InstallerX Revived 26.09 (com.rosan.installer.x.revived)
+
+===========================================================
+[ModAVD]
+components/installerx-revived.apk is the unmodified upstream release APK
+(InstallerX-Revived-online-26.09.apk) of InstallerX Revived 26.09, installed
+into the instance's writable system overlay as its package installer. Source
+code: https://github.com/wxxsfxyzm/InstallerX-Revived (tag 26.09, commit
+816ea54141c452934de71f40813872ad88079e79).
+
+Copyright (C) iamr0s and InstallerX Revived Contributors
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, version 3 of the License.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with
+this program (LICENSES\GPL-3.0.txt). If not, see
+<https://www.gnu.org/licenses/>.
+

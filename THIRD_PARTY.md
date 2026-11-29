@@ -76,6 +76,7 @@ Qt 的预编译文件来自 AOSP，Google 没有记录对应的确切提交，�
 | 文件 | 许可证 |
 |---|---|
 | `components\de.jrpie.android.launcher_57.apk`（µLauncher 0.2.12，F-Droid 发布的原包） | MIT；按它的构建文件，APK 里还有 AndroidX、Material Components、Kotlin 标准库、kotlinx.serialization，都是 Apache-2.0 |
+| `components\installerx-revived.apk`（InstallerX Revived 26.09，上游 GitHub Release 原包 `InstallerX-Revived-online-26.09.apk`） | GPL-3.0-only，Copyright iamr0s 及 InstallerX Revived 贡献者；许可证全文在 `LICENSES\GPL-3.0.txt`。源码在 [wxxsfxyzm/InstallerX-Revived](https://github.com/wxxsfxyzm/InstallerX-Revived)（tag `26.09`，提交 `816ea54141c4`） |
 | `补全组件.bat`、`收集问题信息.bat`、`tools\*.ps1`、`LICENSES\NOTICE.*` | Apache-2.0，Copyright 2026 qiyinxi |
 | `ModAVD.exe`（管理器）、`tools\modavd.exe`（命令行、MCP），0.36.0 起 | AGPL-3.0-or-later，Copyright 2026 qiyinxi；静态链接的 Go 运行时和标准库是 BSD-3-Clause；`ModAVD.exe` 的程序图标同上文「程序图标」。源码在 [ModAVD/ModAVDManager](https://github.com/ModAVD/ModAVDManager) |
 | `components\modavd-ime.apk`（宿主输入法），0.36.0 起 | AGPL-3.0-or-later，Copyright 2026 qiyinxi。源码在 [ModAVD/ModAVDHostIME](https://github.com/ModAVD/ModAVDHostIME) |

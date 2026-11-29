@@ -45,6 +45,9 @@ PLATFORM = "win-x64"
 # The guest half of the host input method channel (mas-35+), shipped as components/<this name>; the name never
 # changes, MAS finds it by name. It goes in only when release.ps1 gets -ImeApk.
 IME_APK = "modavd-ime.apk"
+# Bundled guest package installer (InstallerX-Revived, ModAVD/ModAVD#294), shipped as components/<this name>; fixed
+# name so upgrades replace it in place and the manager finds it by name.
+INSTALLER_APK = "installerx-revived.apk"
 # Every APK under components/, pinned by SHA-256 (see pinned_components).
 COMPONENT_SUMS = HERE / "config/components.SHA256SUMS.txt"
 # ModAVDExtras' capture library (LGPL-3.0-or-later, mas-39+): tools such as MAA load it from <ModAVD root>\extras\, so
@@ -692,7 +695,8 @@ def pinned_components(args, pinned_path=COMPONENT_SUMS):
         raise ValueError(f"{Path(pinned_path).name}: every line must be a distinct components/<file name> "
                          f"(case-insensitive); {EXTRAS_DLL} and {MUMU_SHIM} are checked against ModAVDExtras' own "
                          "release checksums, not pinned here")
-    ime, extras = getattr(args, "ime_apk", None), getattr(args, "extras_dll", None)
+    ime, installer = getattr(args, "ime_apk", None), getattr(args, "installer_apk", None)
+    extras = getattr(args, "extras_dll", None)
     shim = getattr(args, "mumu_shim", None)
     if bool(shim) != bool(extras):
         raise ValueError("-ExtrasDll and -MumuShim go together: both come from the same ModAVDExtras commit")
@@ -702,8 +706,10 @@ def pinned_components(args, pinned_path=COMPONENT_SUMS):
     given = {"components/" + Path(args.apk).name: Path(args.apk)}
     if ime:
         given["components/" + IME_APK] = Path(ime)
-    if len({r.casefold() for r in given}) != 1 + bool(ime):
-        raise ValueError("desktop APK name collides with the IME APK")
+    if installer:
+        given["components/" + INSTALLER_APK] = Path(installer)
+    if len({r.casefold() for r in given}) != 1 + bool(ime) + bool(installer):
+        raise ValueError("desktop APK name collides with another pinned APK under components/")
     for rel, src in given.items():
         if not src.is_file():
             raise FileNotFoundError(src)
@@ -713,7 +719,7 @@ def pinned_components(args, pinned_path=COMPONENT_SUMS):
             raise ValueError(f"{rel} differs from its pinned SHA-256 ({src})")
     missing = sorted(set(pinned) - set(given))
     if missing:
-        raise ValueError(f"Pinned components missing from this release (pass -ImeApk / -Apk): {missing}")
+        raise ValueError(f"Pinned components missing from this release (pass -ImeApk / -InstallerApk / -Apk): {missing}")
     if extras:
         given[EXTRAS_DLL] = Path(extras)
         given[MUMU_SHIM] = Path(shim)
@@ -2170,7 +2176,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "component-notes"])
-    for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "ime-apk", "output", "manager", "manager-repo", "ime-repo",
+    for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "ime-apk", "installer-apk", "output", "manager", "manager-repo", "ime-repo",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
                  # changelog-collect: the AUTO-MAS version this release needs ("none" = no requirement)
                  "min-automas",

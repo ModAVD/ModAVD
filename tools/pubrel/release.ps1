@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 [CmdletBinding()]
 param(
     # emulator build: masN up to mas41, then 0.N (0.N.0 also taken), the version the emulator was built for
@@ -42,6 +42,8 @@ param(
     # host input method APK, shipped as components\modavd-ime.apk; '' = not shipped. Every APK in the package is pinned
     # in config\components.SHA256SUMS.txt: an unpinned one is refused, a pinned one that is missing fails the release.
     [string]$ImeApk = '',
+    # guest package installer APK (InstallerX-Revived), shipped as components\installerx-revived.apk (InstallerApk)
+    [string]$InstallerApk = '',
     # ModAVDExtras' capture library modavd_extras.dll, shipped as extras\modavd_extras.dll. Required: every package carries
     # it. Nothing in ModAVD pins it: its version is the one in CMakeLists.txt at the head of release/<X>.<Y> of -ExtrasRepo
     # (local configuration ExtrasRepo; once tagged, the tag v<version>), and release/<version>.SHA256SUMS.txt at that commit
@@ -100,6 +102,7 @@ if (-not $OutputRoot) { $OutputRoot = Join-Path (Use-Local TempRoot $null '-Outp
 $Baseline = Use-Local Baseline $Baseline '-Baseline'
 $Package = Use-Local LicensePackage $Package '-Package'
 $Apk = Use-Local LauncherApk $Apk '-Apk'
+$InstallerApk = Use-Local InstallerApk $InstallerApk '-InstallerApk' -Optional
 $ManagerRepo = Use-Local ManagerRepo $ManagerRepo '-ManagerRepo'
 $ImeRepo = Use-Local ImeRepo $ImeRepo '-ImeRepo' -Optional:(-not $ImeApk)
 $ExtrasRepo = Use-Local ExtrasRepo $ExtrasRepo '-ExtrasRepo' -Optional:(-not $ExtrasDll)
@@ -152,6 +155,7 @@ function Step([int]$StepNumber, [string]$Title, [scriptblock]$Action) {
 if (-not $Snapshot) { $Snapshot = Join-Path $Sdk 'build-info.json' }
 $texts = @('--patch', $Patch) + $versionArgs + @('--changelog', $Changelog)
 $componentArgs = @(if ($ImeApk) { '--ime-apk', $ImeApk, '--ime-repo', $ImeRepo })
+if ($InstallerApk) { $componentArgs += @('--installer-apk', $InstallerApk) }
 if ($ExtrasDll) { $componentArgs += @('--extras-dll', $ExtrasDll, '--extras-repo', $ExtrasRepo) }
 if ($MumuShim) { $componentArgs += @('--mumu-shim', $MumuShim) }
 # 还没打 tag 的管理器、截图库取各自仓库 upstream 的发版分支头（release_tools.py 的 component_ref）

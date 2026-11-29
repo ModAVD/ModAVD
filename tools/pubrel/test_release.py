@@ -617,17 +617,28 @@ class ReleaseChecks(unittest.TestCase):
         launcher.write_bytes(b"launcher")
         ime = path / release.IME_APK
         ime.write_bytes(b"ime")
+        installer = path / release.INSTALLER_APK
+        installer.write_bytes(b"installer")
         pins = path / "components.SHA256SUMS.txt"
         line = lambda f, name: release.sha(f) + "  components/" + name + "\n"
         pins.write_text(line(launcher, launcher.name), encoding="utf-8")
-        without = SimpleNamespace(apk=str(launcher), ime_apk="")
-        with_ime = SimpleNamespace(apk=str(launcher), ime_apk=str(ime))
+        without = SimpleNamespace(apk=str(launcher), ime_apk="", installer_apk="")
+        with_ime = SimpleNamespace(apk=str(launcher), ime_apk=str(ime), installer_apk="")
+        with_installer = SimpleNamespace(apk=str(launcher), ime_apk=str(ime), installer_apk=str(installer))
         self.assertEqual(list(release.pinned_components(without, pins)), ["components/" + launcher.name])
         # shipping an APK nobody pinned is refused
         with self.assertRaises(ValueError):
             release.pinned_components(with_ime, pins)
         pins.write_text(line(launcher, launcher.name) + line(ime, release.IME_APK), encoding="utf-8")
         self.assertEqual(sorted(release.pinned_components(with_ime, pins)), sorted(["components/" + launcher.name, "components/" + release.IME_APK]))
+        with self.assertRaises(ValueError):
+            release.pinned_components(with_installer, pins)
+        pins.write_text(line(launcher, launcher.name) + line(ime, release.IME_APK) + line(installer, release.INSTALLER_APK), encoding="utf-8")
+        self.assertEqual(sorted(release.pinned_components(with_installer, pins)),
+                         sorted(["components/" + launcher.name, "components/" + release.IME_APK, "components/" + release.INSTALLER_APK]))
+        with self.assertRaises(ValueError):
+            release.pinned_components(with_ime, pins)
+        pins.write_text(line(launcher, launcher.name) + line(ime, release.IME_APK), encoding="utf-8")
         # once pinned it has to come every time (else the incremental update deletes it), with exactly that content
         with self.assertRaises(ValueError):
             release.pinned_components(without, pins)
@@ -727,6 +738,7 @@ class ReleaseChecks(unittest.TestCase):
         (tree / "LICENSES/NOTICE.csv").write_text(release.render_csv(rows), encoding="utf-8")
         (tree / "LICENSES/Apache-2.0.txt").write_text("license text", encoding="utf-8")
         shipped = [*release.MODAVD_FILES.values(), "tools/modavd-bridge.ps1", release.EXTRAS_DLL, release.MUMU_SHIM,
+                   "components/" + release.INSTALLER_APK,
                    "sdk/emulator/emulator.exe", *(f"sdk/emulator/resources/modavd/{n}" for n in
                                                   ["libmodavd_bridge.so", "libmodavd_gate.so", "modavd_bridge.rc"])]
         for rel in shipped:
@@ -757,7 +769,8 @@ class ReleaseChecks(unittest.TestCase):
         self.assertLess(text.index("ModAVD arm64 execution bridge"), text.index("# PART 3."))
         # the extras DLL: its own entry, LGPL-3.0-or-later with both texts it needs
         extras = text[text.index("(package root) extras/modavd_extras.dll\n"):text.index("(package root) mumu-shim/")]
-        shim = text[text.index("(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll\n"):text.index("# PART 3.")]
+        shim = text[text.index("(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll\n"):text.index("(package root) components/installerx-revived.apk\n")]
+        installer_notice = text[text.index("(package root) components/installerx-revived.apk\n"):text.index("# PART 3.")]
         for part in ["ModAVDExtras capture library", "GNU Lesser General Public License", "LICENSES\\LGPL-3.0.txt",
                      "LICENSES\\GPL-3.0.txt", "https://github.com/ModAVD/ModAVDExtras", "ModAVDExtras in modavd-src.tar.xz"]:
             self.assertIn(part, extras)
@@ -766,16 +779,21 @@ class ReleaseChecks(unittest.TestCase):
                      "no\ncode from MuMu or MaaCore", "GNU Lesser General Public License", "LICENSES\\LGPL-3.0.txt",
                      "LICENSES\\GPL-3.0.txt", "https://github.com/ModAVD/ModAVDExtras", "ModAVDExtras in modavd-src.tar.xz"]:
             self.assertIn(part, shim)
+        for part in ["InstallerX Revived 26.09", "GNU General Public License", "LICENSES\\GPL-3.0.txt",
+                     "https://github.com/wxxsfxyzm/InstallerX-Revived"]:
+            self.assertIn(part, installer_notice)
         self.assertEqual(text.count("(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll\n"), 1)
+        self.assertEqual(text.count("(package root) components/installerx-revived.apk\n"), 1)
         self.assertNotIn("{{", text)
         csv_rows = list(release.csv.reader(io.StringIO((tree / "LICENSES/NOTICE.csv").read_text(encoding="utf-8"))))
         self.assertEqual([csv_rows[1][0], csv_rows[1][5]], [release.ICON_ENTRY, release.ICON_CSV_NOTE])
         self.assertEqual(csv_rows[2][2], release.SCRIPT_CSV_LICENSE[1])
         self.assertTrue(csv_rows[1][3].endswith("(package root) ModAVD.exe"))
-        self.assertEqual(len(csv_rows), 8)
+        self.assertEqual(len(csv_rows), 9)
         self.assertEqual(csv_rows[6][2:4], ["LGPL-3.0-or-later", "(package root) extras/modavd_extras.dll"])
         self.assertNotIn("说明", text)
         self.assertEqual(csv_rows[7][2:4], ["LGPL-3.0-or-later", "(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll"])
+        self.assertEqual(csv_rows[8][2:4], ["GPL-3.0-only", "(package root) components/installerx-revived.apk"])
         # the files that are gone are out of the entry, in both texts; the rest of it stays in order
         for name in gone:
             self.assertNotIn(name, text)
