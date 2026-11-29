@@ -790,6 +790,8 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(csv_rows[2][2], release.SCRIPT_CSV_LICENSE[1])
         self.assertTrue(csv_rows[1][3].endswith("(package root) ModAVD.exe"))
         self.assertEqual(len(csv_rows), 9)
+        for row in csv_rows[1:]:
+            self.assertEqual(len(row), len(csv_rows[0]))
         self.assertEqual(csv_rows[6][2:4], ["LGPL-3.0-or-later", "(package root) extras/modavd_extras.dll"])
         self.assertNotIn("说明", text)
         self.assertEqual(csv_rows[7][2:4], ["LGPL-3.0-or-later", "(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll"])

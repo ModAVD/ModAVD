@@ -48,10 +48,10 @@ mas30、mas32 是旧写法 `v37.2.10-masN`，保持不变，算作 `0.N.0`；`0.
 默认只在本地执行到隐私扫描。SDK 和管理器包通过参数指定，源码树、源码基准、说明和许可证目录等外部输入用参数或本机配置给（见 [tools/pubrel/README.md](tools/pubrel/README.md)「外部输入」）：
 
 ```powershell
-pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sdk <SDK根目录> -Manager <ModAVDManager-版本-win-x64.zip> -ImeApk <modavd-ime.apk> -ExtrasDll <modavd_extras.dll> -MumuShim <external_renderer_ipc.dll>
+pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sdk <SDK根目录> -Manager <含 InstallerX 部署支持的 ModAVDManager-版本-win-x64.zip> -ImeApk <modavd-ime.apk> -InstallerApk <InstallerX-Revived-online-26.09.apk> -InstallerRepo <InstallerX-Revived 源码克隆> -ExtrasDll <modavd_extras.dll> -MumuShim <external_renderer_ipc.dll>
 ```
 
-`-ImeApk`、`-ExtrasDll`、`-MumuShim` 打包时都必须给：宿主输入法 APK 的哈希钉在 `tools/pubrel/config/components.SHA256SUMS.txt` 里，钉了没给就停；截图库和 MuMu 兼容外壳每个包都带，没给就停。
+`-ImeApk`、`-InstallerApk`（配 `-InstallerRepo`）、`-ExtrasDll`、`-MumuShim` 打包时都必须给：宿主输入法和应用安装器 APK 的哈希钉在 `tools/pubrel/config/components.SHA256SUMS.txt` 里，钉了没给就停（`-InstallerApk` 和 `-InstallerRepo` 也可写进本机配置，`-InstallerRepo` 用于把固定提交的 GPL-3.0 对应源码打进源码总包）；截图库和 MuMu 兼容外壳每个包都带，没给就停。
 
 0.39.0 起包里有 ModAVDExtras 的截图库 `extras\modavd_extras.dll`（LGPL-3.0-or-later）：`-ExtrasDll` 给它 Release 里的附件（还没发版时给发版分支头上 CI 编出的那份）。本仓库不钉它的版本和哈希，和管理器一样发版时自动取：版本取 ModAVDExtras `release/0.<N>` 头上 `CMakeLists.txt` 写的那一版（打了 tag 就认 tag），DLL 要和那个提交的 `release/<版本>.SHA256SUMS.txt` 对上，对不上就停。截图库发新版不用再改本仓库。同一版 ModAVDExtras 的 MuMu 兼容外壳 `external_renderer_ipc.dll` 放成 `mumu-shim\shell\sdk\external_renderer_ipc.dll`（`-MumuShim`），给单独装的 MAA 用：在 MAA 里把 MuMu 路径填成 `<ModAVD 根目录>\mumu-shim`；它和截图库要出自 ModAVDExtras 同一个提交的校验表，两个要一起给。管理器、截图库还没打 tag 时，取它们发版分支头上的提交（见上面「发版分支」和 [tools/pubrel/README.md](tools/pubrel/README.md)「组件还没打 tag 时」）。
 
