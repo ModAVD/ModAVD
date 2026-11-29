@@ -181,7 +181,7 @@ OWN_SOURCES_EXTRAS_TEXT = """\
                             https://github.com/ModAVD/ModAVDExtras
 """
 INSTALLER_SOURCES_TEXT = """
-7. 第三方应用组件（GPL-3.0-only，不是 ModAVD 自己的程序，也不是 AOSP 的一部分）：
+{section}. 第三方应用组件（GPL-3.0-only，不是 ModAVD 自己的程序，也不是 AOSP 的一部分）：
    {name}   InstallerX Revived {version}（tag {tag}，提交 {commit}）的 git archive，原样。
      对应主包里的 components\\installerx-revived.apk（上游 GitHub Release 原包 {asset}）。
      按 GPL-3.0-only 发布，许可证全文见主包 LICENSES\\GPL-3.0.txt。
@@ -1766,12 +1766,17 @@ def sources(args):
     if unsupported:
         raise ValueError(f"Other manifest projects changed; review prebuilt source attachments first: {unsupported}")
     replaced = {p.replace("/", "-") + "-" + old[p][:12] + ".tar.xz" for p in source_projects if new[p] != old[p]}
+    installer = (data.get("own") or {}).get("installer")
     summary = []
     sums = baseline_sums(baseline)
     for name, expected in sums.items():
         if name.endswith(".zip") or name in replaced:
             continue
         if data["build"] != "mas30" and name in {"manifest-mas30.xml", "manifest-aosp-base.xml", "SOURCES.txt"}:
+            continue
+        if data["build"] == "mas30" and installer and name == "SOURCES.txt":
+            if sha(baseline / "source" / name) != expected:
+                raise ValueError(f"Reused source hash differs: {name}")
             continue
         copy(baseline / "source" / name, dest / name)
         if sha(dest / name) != expected:
@@ -1814,10 +1819,13 @@ def sources(args):
             text = text.replace(p.replace("/", "-") + "-" + old[p][:12], p.replace("/", "-") + "-" + new[p][:12])
         summary.append(own_sources(out, dest, data["own"]))
         text = text.rstrip("\n") + "\n" + own_sources_text(data["own"])
-        if data["own"].get("installer"):
-            summary.append(installer_sources(out, dest, data["own"]["installer"]))
-            text = text.rstrip("\n") + "\n" + installer_sources_text(data["own"]["installer"])
         (dest / "SOURCES.txt").write_text(text, encoding="utf-8")
+    if installer:
+        summary.append(installer_sources(out, dest, installer))
+        sources_txt = dest / "SOURCES.txt"
+        base_text = (sources_txt if sources_txt.is_file() else baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
+        section = 7 if data["build"] != "mas30" else 6
+        sources_txt.write_text(base_text.rstrip("\n") + "\n" + installer_sources_text(installer, section=section), encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Source assets: reused {sum(s['action']=='reused' for s in summary)}, archived {sum(s['action']=='archived' for s in summary)}")
 
@@ -1877,10 +1885,10 @@ def own_sources(out, dest, own):
             "sha256": sha(dest / OWN_SOURCES_NAME)}
 
 
-def installer_sources_text(info):
-    """Section 7 of SOURCES.txt: corresponding GPL-3.0 source archive for InstallerX-Revived."""
+def installer_sources_text(info, section=7):
+    """Section of SOURCES.txt for the corresponding GPL-3.0 source archive of InstallerX-Revived."""
     return INSTALLER_SOURCES_TEXT.format(
-        name=info["archive"], version=info["version"], tag=info["tag"],
+        section=section, name=info["archive"], version=info["version"], tag=info["tag"],
         commit=info["commit"][:12], asset=info["asset"], url=info["url"])
 
 

@@ -1445,6 +1445,67 @@ class ReleaseChecks(unittest.TestCase):
             self.assertEqual(ET.fromstring(text).find("project").get("revision"), revision)
         self.assertEqual(release.sha(out / "source/unchanged.tar.xz"), release.sha(payload))
 
+    def test_sources_mas30_repack_includes_installer_source(self):
+        """A mas30 repack carrying InstallerX-Revived still reuses and verifies baseline sources, and also bundles
+        the pinned InstallerX-Revived source archive and appends its entry to SOURCES.txt."""
+        root = self.folder()
+        tools, baseline, out, ix_repo = [root / name for name in ["tools", "baseline", "out", "installerx"]]
+        self.commit_files(ix_repo, {"LICENSE": b"GPL-3.0\n", "app/build.gradle.kts": b"plugins {}\n"}, "26.09")
+        ix_commit = release.git(ix_repo, "rev-parse", "26.09^{commit}")
+        archive_name = f"InstallerX-Revived-26.09-{ix_commit[:12]}.tar.xz"
+        manifest_xml = '<manifest>\n  <project path="external/example" revision="' + ("a" * 40) + '"/>\n</manifest>\n'
+        manifest = root / "manifest-mas30.xml"
+        manifest.write_text(manifest_xml, encoding="utf-8")
+        (tools / "config").mkdir(parents=True)
+        (tools / "config/source-projects.txt").write_text("", encoding="utf-8")
+        (baseline / "source").mkdir(parents=True)
+        payload = baseline / "source/unchanged.tar.xz"
+        payload.write_bytes(b"unchanged mas30 source archive")
+        base_manifest = baseline / "source/manifest-mas30.xml"
+        base_manifest.write_text(manifest_xml, encoding="utf-8")
+        base_sources = baseline / "source/SOURCES.txt"
+        base_sources.write_text("1. baseline mas30 sources\n", encoding="utf-8")
+        sums = "".join(f"{release.sha(p)}  {p.name}\n" for p in [payload, base_manifest, base_sources])
+        (tools / "config/mas30.SHA256SUMS.txt").write_text(sums, encoding="utf-8")
+        (baseline / "SHA256SUMS-sources.txt").write_text(sums, encoding="utf-8")
+        snapshot = {
+            "build": "mas30", "version": "0.30.1", "upstream": "37.2.10", "series": [],
+            "manifest_xml": manifest_xml,
+            "own": {"installer": {
+                "repo": str(ix_repo.resolve()), "version": "26.09", "tag": "26.09", "commit": ix_commit,
+                "archive": archive_name, "asset": "InstallerX-Revived-online-26.09.apk",
+                "url": "https://github.com/wxxsfxyzm/InstallerX-Revived",
+            }},
+        }
+        # baseline SOURCES.txt hash verification is preserved before rewriting
+        out_bad = root / "out-bad"
+        release.save(out_bad / "snapshot.json", snapshot)
+        base_sources.write_text("tampered baseline\n", encoding="utf-8")
+        with (mock.patch.object(release, "REPO", tools), mock.patch.object(release, "HERE", tools),
+              mock.patch.object(release, "MANIFEST_MAS30", manifest)):
+            with self.assertRaisesRegex(ValueError, "Reused source hash differs: SOURCES.txt"):
+                release.sources(SimpleNamespace(output=str(out_bad), baseline=str(baseline)))
+        base_sources.write_text("1. baseline mas30 sources\n", encoding="utf-8")
+
+        release.save(out / "snapshot.json", snapshot)
+        with (mock.patch.object(release, "REPO", tools), mock.patch.object(release, "HERE", tools),
+              mock.patch.object(release, "MANIFEST_MAS30", manifest)):
+            release.sources(SimpleNamespace(output=str(out), baseline=str(baseline)))
+        self.assertEqual(release.sha(out / "source/unchanged.tar.xz"), release.sha(payload))
+        self.assertEqual(release.sha(out / "source/manifest-mas30.xml"), release.sha(base_manifest))
+        ix_archive = out / "source" / archive_name
+        self.assertTrue(ix_archive.is_file())
+        with tarfile.open(ix_archive) as tar:
+            self.assertIn("InstallerX-Revived-26.09/LICENSE", tar.getnames())
+            self.assertIn("InstallerX-Revived-26.09/app/build.gradle.kts", tar.getnames())
+        sources_txt = (out / "source/SOURCES.txt").read_text(encoding="utf-8")
+        for part in ["1. baseline mas30 sources", "6. 第三方应用组件", archive_name, ix_commit[:12],
+                     "components\\installerx-revived.apk", "InstallerX-Revived-online-26.09.apk", "GPL-3.0-only"]:
+            self.assertIn(part, sources_txt)
+        assets_log = release.load(out / "logs/source-assets.json")
+        self.assertIn(archive_name, [e["file"] for e in assets_log if e["action"] == "archived"])
+        self.assertIn("unchanged.tar.xz", [e["file"] for e in assets_log if e["action"] == "reused"])
+
     def test_annotated_manifest_mas36(self):
         root = self.folder()
         published = release.REPO / "manifests/manifest-mas36.xml"
