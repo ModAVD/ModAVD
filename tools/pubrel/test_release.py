@@ -1843,6 +1843,42 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(text2.count("Pkg.BuildId=0.42.0"), 1)
         self.assertEqual(dirs2, {"external/qemu": {"dir": "qemu/0.42.0", "new": False}})
 
+    def test_patch_records_with_the_platform_column_and_section(self):
+        """Since ModAVD/ModAVD#266 the directory table has a 平台 column and a section with a bullet list of its own
+        stands between it and the notes (0.44.0 stopped on both): the new row gets the 平台 cell, and the notes go to
+        the top of the notes list, not to the section's list."""
+        old = {"repo": "external/qemu", "upstream": "platform/external/qemu", "base": "a" * 40, "head": "b" * 40,
+               "dir": "qemu/0.43.0", "count": 2, "tree": "c" * 40, "platforms": [["windows"], ["all"]]}
+        s = {**old, "head": "d" * 40, "dir": "qemu/0.44.0", "count": 3, "tree": "e" * 40,
+             "platforms": [["windows"], ["all"], ["macos"]], "trees": [], "authors": [], "path": "patches/qemu/0.44.0"}
+        section = ("## 平台判断和待实测\n\n补丁平台按实际改动的文件标注。\n\n以下判断仍需实测：\n"
+                   "- QEMU 的 0001（某项）：要测。\n- gfxstream 中涉及 Vulkan 的补丁先按 `all` 记录。\n\n以后的补丁照现有习惯标平台。\n\n")
+        base_md = ("| 版本 | qemu |\n| --- | --- |\n| 0.43.0（`Pkg.BuildId=0.43.0`） | qemu/0.43.0 |\n\n"
+                   "| 目录 | AOSP 仓库 | 基准 | 补丁数 | 平台 | 分支头 | 许可证 |\n| --- | --- | --- | --- | --- | --- | --- |\n"
+                   f"| `qemu/0.43.0` | `platform/external/qemu` | `{'a' * 40}` | 2 | windows / all | `{'b' * 40}` | GPL-2.0 |\n\n\n"
+                   + section + "- `qemu/0.43.0` 的 0001–0002 是 0.43.0 的。\n- 其余说明。\n\n## qemu 补丁的许可证\n\n正文。\n")
+        root = self.folder()
+        number = release.build_number("0.44")
+        with mock.patch.object(release, "leading_same", return_value=2):
+            records, text, dirs = release.merge_patch_records([s], [old], base_md, root, root, "0.44.0", number)
+        lines = text.split("\n")
+        release_cells = lambda line: [c.strip() for c in line.strip().strip("|").split("|")]
+        row = next(line for line in lines if line.startswith("| `qemu/0.44.0` |"))
+        self.assertEqual(len(release_cells(row)), 7)
+        self.assertEqual(release_cells(row)[3:6], ["3", "windows / all / macos", "`" + "d" * 40 + "`"])
+        self.assertIn(release.PLACEHOLDER, release_cells(row)[6])
+        checks.check_base_row(text, records[0])
+        checks.check_base_row(text, records[1])
+        # the section is kept as it was, and the new note heads the notes list after it
+        self.assertIn(section, text)
+        note = "- `qemu/0.44.0` 的 0001–0002 与 `qemu/0.43.0` 是同一批提交"
+        self.assertEqual(lines[lines.index("- `qemu/0.43.0` 的 0001–0002 是 0.43.0 的。") - 1][:len(note)], note)
+        self.assertLess(text.index("以后的补丁照现有习惯标平台。"), text.index(note))
+        # running again on its own output adds nothing
+        with mock.patch.object(release, "leading_same", return_value=2):
+            _, text2, _ = release.merge_patch_records([s], records, text, root, root, "0.44.0", number)
+        self.assertEqual(text2, text)
+
     def test_patch_records_refuse_a_stale_directory(self):
         root = self.folder()
         series, checkout = self.published_checkout(root)
