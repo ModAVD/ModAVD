@@ -40,6 +40,10 @@ $PSNativeCommandUseErrorActionPreference = $false
 $ManagerRepo = Use-Local ManagerRepo $ManagerRepo '-ManagerRepo'
 $ExtrasRepo = Use-Local ExtrasRepo $ExtrasRepo '-ExtrasRepo'
 $ImeRepo = Use-Local ImeRepo $ImeRepo '-ImeRepo'
+# 输入法签名命令里要带的 build-tools、android.jar（本机配置的 ImeBuildTools、ImeAndroidJar；没配就不带，release-local.ps1 自己看 ANDROID_HOME）
+$imeBuildTools = Use-Local ImeBuildTools $null '-ImeBuildTools' -Optional
+$imeAndroidJar = Use-Local ImeAndroidJar $null '-ImeAndroidJar' -Optional
+$imeToolArgs = (@(if ($imeBuildTools) { " -BuildTools $imeBuildTools" }) + @(if ($imeAndroidJar) { " -AndroidJar $imeAndroidJar" })) -join ''
 $KernelsuRepo = Use-Local KernelsuRepo $KernelsuRepo '-KernelsuRepo'
 if (-not $Repository) { $Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
 if (-not $Python) { $Python = $env:MODAVD_PYTHON }
@@ -115,7 +119,7 @@ foreach ($c in @($plan | Where-Object { $_.action -eq 'bump' -and $_.key -ne 'ke
     $todo += switch ($c.key) {
         'manager' { "管理器：PR 合进 $releaseBranch 以后，在发版分支头本机 build.ps1 mkzip，写 release/$Version.SHA256SUMS.txt，再用 release_tools.py component-notes --component manager 生成 release/$Version.md，提交进 $releaseBranch" }
         'extras' { "截图库：PR 合进 $releaseBranch 以后，等 CI 出 windows-libs，按产物写 release/$Version.SHA256SUMS.txt 和 component-notes 的 release/$Version.md，提交进 $releaseBranch" }
-        'ime' { "输入法：PR 合进 $releaseBranch 以后，在 $releaseBranch 的头提交上本机正式签名（不用等 tag、不建草稿）：ModAVDHostIME 的 scripts\release-local.ps1 -SignOnly -Commit <$releaseBranch 头> -Out <目录>\modavd-ime.apk -FormalKeyStore … -FormalKeyAlias … -FormalKeyPassFile …，它打印这份 APK 的 SHA-256；用这个哈希写 release/$Version.SHA256SUMS.txt，提交进 $releaseBranch（签名后别再往 $releaseBranch 进输入法的提交，进了就重签）；签好的 APK 给 release.ps1 -ImeApk，ModAVD 的 components.SHA256SUMS.txt 换成它的哈希；tag 和草稿由 publish-release.ps1 第 2 步用这份 APK 建" }
+        'ime' { "输入法：PR 合进 $releaseBranch 以后，在 $releaseBranch 的头提交上本机正式签名（不用等 tag、不建草稿）：ModAVDHostIME 的 scripts\release-local.ps1 -SignOnly -Commit <$releaseBranch 头> -Out <目录>\modavd-ime.apk -FormalKeyStore … -FormalKeyAlias … -FormalKeyPassFile …$imeToolArgs，它打印这份 APK 的 SHA-256；用这个哈希写 release/$Version.SHA256SUMS.txt，提交进 $releaseBranch（签名后别再往 $releaseBranch 进输入法的提交，进了就重签）；签好的 APK 给 release.ps1 -ImeApk，ModAVD 的 components.SHA256SUMS.txt 换成它的哈希；tag 和草稿由 publish-release.ps1 第 2 步用这份 APK 建" }
     }
 }
 $ksu = @($plan | Where-Object { $_.key -eq 'kernelsu' -and $_.action -eq 'bump' }) | Select-Object -First 1

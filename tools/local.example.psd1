@@ -24,6 +24,9 @@
     # ModAVDManager、ModAVDHostIME、ModAVDExtras 的工作克隆（只读 tag，先 git fetch upstream --tags）
     ManagerRepo    = ''
     ImeRepo        = ''
+    # 可选：chain-components.ps1 打印的输入法签名命令带的 build-tools 36.1.0 目录和 android-36 的 android.jar
+    ImeBuildTools  = ''
+    ImeAndroidJar  = ''
     ExtrasRepo     = ''
     # ModAVDKernelSU 的工作克隆：管理器钉的 KernelSU 模块按它的 tag 记进包，chain-components.ps1 看它 main 上的新提交
     KernelsuRepo   = ''
