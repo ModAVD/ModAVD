@@ -1417,9 +1417,15 @@ def patch_platforms(path):
     return sorted(found) or ["all"]
 
 
+PLATFORM_ORDER = ("windows", "all", "macos", "linux")
+
+
 def platform_summary(platforms):
-    """The 平台 cell of a BASE.md directory row: each platform of the series' patches once, in order."""
-    return " / ".join(dict.fromkeys(p for item in platforms for p in item))
+    """The 平台 cell of a BASE.md directory row: each platform of the series' patches once, in a fixed order
+    (patches/BASE.md「平台判断和待实测」: a series with both is `windows / all`), not the order the patches name them."""
+    found = {p for item in platforms for p in item}
+    rank = {p: i for i, p in enumerate(PLATFORM_ORDER)}
+    return " / ".join(sorted(found, key=lambda p: (rank.get(p, len(rank)), p)))
 
 
 def export_patches(args):
