@@ -45,6 +45,7 @@ PLATFORM = "win-x64"
 # The guest half of the host input method channel (mas-35+), shipped as components/<this name>; the name never
 # changes, MAS finds it by name. It goes in only when release.ps1 gets -ImeApk.
 IME_APK = "modavd-ime.apk"
+IME_MANIFEST = "ime/AndroidManifest.xml"
 # Bundled guest package installer (InstallerX-Revived, ModAVD/ModAVD#294), shipped as components/<this name>; fixed
 # name so upgrades replace it in place and the manager finds it by name.
 INSTALLER_APK = "installerx-revived.apk"
@@ -961,8 +962,11 @@ def manager_release(zip_path, repo, branch=None):
             "go": go_toolchain(git(repo, "show", f"{commit}:go.mod"))}
 
 
-def ime_release(apk, repo):
-    """The ModAVDHostIME tag whose release/<version>.SHA256SUMS.txt lists this APK as modavd-ime.apk."""
+def ime_release(apk, repo, branch=None):
+    """The ModAVDHostIME tag whose release/<version>.SHA256SUMS.txt lists this APK as modavd-ime.apk; before that tag
+    exists, with `branch` (release/<X>.<Y> of the ModAVD version), the head of upstream's branch, whose versionName is
+    the version and whose checksum list has the APK (component_ref). The APK is signed locally from that commit, and
+    the serial release tags exactly that commit before it publishes."""
     digest = sha(apk)
     for tag in git(repo, "tag", "--list", "v*").split():
         version = tag[1:]
@@ -971,7 +975,28 @@ def ime_release(apk, repo):
         except RuntimeError:
             continue
         if parse_sums(text, f"{tag}:release/{version}.SHA256SUMS.txt").get(IME_APK) == digest:
-            return {"repo": str(Path(repo).resolve()), "version": version, "tag": tag, "commit": tagged(repo, tag)}
+            return {"repo": str(Path(repo).resolve()), "version": version, "tag": tag, "commit": tagged(repo, tag), "tagged": True}
+    head = None
+    if branch:
+        try:
+            head = git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{branch}^{{commit}}")
+        except RuntimeError:
+            pass
+    if head:
+        try:
+            found = re.findall(IME_VERSION_NAME_RE, git(repo, "show", f"{head}:{IME_MANIFEST}"))
+        except RuntimeError:
+            found = []
+        if len(found) == 1:
+            version = found[0]
+            commit, where, is_tagged = component_ref(repo, version, branch, IME_MANIFEST, IME_VERSION_NAME_RE)
+            try:
+                text = git(repo, "show", f"{commit}:release/{version}.SHA256SUMS.txt")
+            except RuntimeError:
+                text = ""
+            if text and parse_sums(text, f"{branch}:release/{version}.SHA256SUMS.txt").get(IME_APK) == digest:
+                return {"repo": str(Path(repo).resolve()), "version": version, "tag": "v" + version, "commit": commit,
+                        "tagged": is_tagged}
     raise ValueError(f"No tag of {repo} lists {Path(apk).name} (SHA-256 {digest}) as {IME_APK} in release/<version>.SHA256SUMS.txt; "
                      f"use the APK of a published release and fetch the tags (git -C {repo} fetch upstream --tags)")
 
@@ -1440,7 +1465,7 @@ def public_sources(args):
     branch = getattr(args, "release_branch", None)
     installer = getattr(args, "installer_apk", None)
     own = {"manager": manager_release(args.manager, args.manager_repo, branch),
-           "ime": ime_release(args.ime_apk, args.ime_repo) if getattr(args, "ime_apk", None) else None,
+           "ime": ime_release(args.ime_apk, args.ime_repo, branch) if getattr(args, "ime_apk", None) else None,
            "extras": extras_release(extras, getattr(args, "extras_repo", None), branch, shim) if extras else None,
            "installer": installer_release(installer, getattr(args, "installer_repo", None)) if installer else None}
     own["kernelsu"] = kernelsu_release(own["manager"], getattr(args, "kernelsu_repo", None))
@@ -1469,7 +1494,7 @@ def public_sources(args):
 def describe_sources(own):
     def at(part):
         return part["tag"] if part.get("tagged", True) else f"{part['tag']} (NOT TAGGED YET: release branch head {part['commit'][:12]})"
-    ime = f", ModAVDHostIME {own['ime']['tag']}" if own["ime"] else ""
+    ime = f", ModAVDHostIME {at(own['ime'])}" if own["ime"] else ""
     extras = (f", ModAVDExtras {at(own['extras'])}{' (with the MuMu shell)' if MUMU_SHIM in own['extras'].get('files', {}) else ''}"
               if own.get("extras") else "")
     installer = (f", InstallerX-Revived {own['installer']['version']} ({own['installer']['commit'][:12]})"
