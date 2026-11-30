@@ -1,5 +1,38 @@
 [
   {
+    "version": "v0.44.1",
+    "build": "0.44.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "已配置 KernelSU 的实例会在卡片和 `modavd list` 中带标记 (ModAVD/ModAVDManager#236)",
+        "问题包记下明日方舟每次启动的结果、资源出错当场的文件状态和内核日志、关机时是否在下载 (ModAVD/ModAVD#89)"
+      ],
+      "变更": [
+        "帧率只有 15 / 30 / 60 三档，原来设的其他值开机时自动调整（比如 36 调成 30） (ModAVD/ModAVD#286)"
+      ],
+      "修复": [
+        "KernelSU 组件状态现在会显示模块是否匹配正式发布的校验值 (ModAVD/ModAVDManager#234)",
+        "KernelSU 组件状态里，旧版无法确定的模块来源会显示为未知 (ModAVD/ModAVDManager#235)",
+        "启用 KernelSU 后关机不再等卸载超时，下次开机也不再检查数据分区 (ModAVD/ModAVD#309)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Instance cards and `modavd list` now indicate when KernelSU is configured (ModAVD/ModAVDManager#236)",
+        "Problem reports log each Arknights start, its resource file state at a load error, the kernel log, downloads at shutdown (ModAVD/ModAVD#89)"
+      ],
+      "Changed": [
+        "Frame rate has three steps, 15 / 30 / 60; another value set earlier is changed at the next start (36 becomes 30) (ModAVD/ModAVD#286)"
+      ],
+      "Fixed": [
+        "KernelSU component status now shows whether the module matches the official release checksum (ModAVD/ModAVDManager#234)",
+        "KernelSU component status shows unknown for a module source that an older version could not determine (ModAVD/ModAVDManager#235)",
+        "With KernelSU on, shutdown no longer stalls unmounting /data and the next boot skips the disk check (ModAVD/ModAVD#309)"
+      ]
+    }
+  },
+  {
     "version": "v0.44.0",
     "build": "0.44.0",
     "min_automas": "5.9.0-beta.1",

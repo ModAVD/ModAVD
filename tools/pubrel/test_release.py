@@ -1057,6 +1057,42 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "uncommitted changes under package/"):
             release.public_sources(args)
 
+    def test_untagged_ime_comes_from_the_release_branch(self):
+        """The IME signed locally from the head of its release branch, before the serial release tags it: that head's
+        versionName and checksum list decide, as for the manager; without the branch only a tag lists an APK."""
+        root = self.folder()
+        args = self.public_repos(root)
+        ime, branch = root / "ime", "release/0.40"
+        apk = root / "next" / "modavd-ime.apk"
+        apk.parent.mkdir()
+        apk.write_bytes(b"apk4")
+        self.commit_files(ime, {"ime/AndroidManifest.xml": b'<manifest\n    android:versionCode="4001"\n    android:versionName="0.40.1">\n',
+                                "release/0.40.1.SHA256SUMS.txt": self.sums_line(release.IME_APK, b"apk4").encode()})
+        head = release.git(ime, "rev-parse", "HEAD")
+        next_args = SimpleNamespace(**{**vars(args), "ime_apk": str(apk), "release_branch": branch})
+        with self.assertRaisesRegex(ValueError, "No tag"):
+            release.public_sources(next_args)
+        release.git(ime, "update-ref", "refs/remotes/upstream/" + branch, head)
+        got = release.public_sources(next_args)["ime"]
+        self.assertEqual({k: got[k] for k in ("version", "tag", "commit", "tagged")},
+                         {"version": "0.40.1", "tag": "v0.40.1", "commit": head, "tagged": False})
+        self.assertIn(f"ModAVDHostIME v0.40.1 (NOT TAGGED YET: release branch head {head[:12]})",
+                      release.describe_sources(release.public_sources(next_args)))
+        with self.assertRaisesRegex(ValueError, r"Not tagged yet: ime v0\.40\.1"):
+            release.checked_sources(SimpleNamespace(**{**vars(next_args), "require_tags": True}))
+        # another APK is not the one the branch lists
+        other = root / "other" / "modavd-ime.apk"
+        other.parent.mkdir()
+        other.write_bytes(b"local")
+        with self.assertRaisesRegex(ValueError, "No tag"):
+            release.public_sources(SimpleNamespace(**{**vars(next_args), "ime_apk": str(other)}))
+        # the tagged release still wins for its APK
+        self.assertEqual(release.public_sources(SimpleNamespace(**{**vars(args), "release_branch": branch}))["ime"]["tag"], "v1.0.0")
+        # once tagged, the tag counts
+        release.git(ime, "tag", "v0.40.1", head)
+        got = release.public_sources(next_args)["ime"]
+        self.assertEqual((got["commit"], got["tagged"]), (head, True))
+
     def test_untagged_components_come_from_the_release_branch(self):
         """Before a manager or extras version is tagged, it is taken at the head of upstream's release branch, checked
         against the checksums committed there; a tag, once it exists, wins."""
