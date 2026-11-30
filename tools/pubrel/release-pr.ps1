@@ -3,7 +3,7 @@
 release-pr.ps1: the two machine-read parts of a ModAVD release PR (ModAVD/ModAVD#134), generated from the publish
 plan (the maintainer's .psd1, the same file the local publish script reads):
 
-  - release/<version>.issues.json in the release checkout, from the plan's Version, Manager and Issues. Commit it with
+  - release/<version>.issues.json in the release checkout, from the plan's Version, Manager, Components and Issues. Commit it with
     the release PR. After the release is published, .github/workflows/close-released-issues.yml reads it on the tagged
     commit and closes the issues whose fixing PRs are in the release.
   - with -BodyFile: the "Reviewed-Head: <40 hex>" line in the release PR body file, from the plan's ReviewedHead (fill
@@ -15,6 +15,9 @@ plan (the maintainer's .psd1, the same file the local publish script reads):
 The plan's Issues entries are @{ Issue = 103; Prs = @('ModAVDManager#54'); Kind = 'close'; Note = '' }; Prs are
 "<repository>#<number>" or "<repository>@<commit>", empty for an emulator source patch (then Note says which); Kind is
 close, comment (already closed) or keep (comment, leave open). The format of issues.json is in release_ci.py.
+The plan's Components (ModAVD#341) is @{ extras = '0.45.0'; ime = '1.0.0'; kernelsu = '0.45.0' }: the version of each
+other component this release ships (the ones it keeps, too); a fix in ModAVDExtras, ModAVDHostIME or ModAVDKernelSU is
+checked against that tag.
 #>
 param(
     [Parameter(Mandatory)][string]$PlanFile,
@@ -38,7 +41,13 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) "release-pr-$PID-$([guid]::NewGuid()
 try {
     [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $items -Depth 4), [Text.UTF8Encoding]::new($false))
     $out = Join-Path $Repository "release\$version.issues.json"
-    & $Python -I -B -X utf8 $tool issues-json --version $version --manager ([string]$plan.Manager) --input $tmp --output $out
+    $componentArgs = @()
+    if ($plan.ContainsKey('Components') -and $plan.Components) {
+        $map = [ordered]@{}
+        foreach ($k in @($plan.Components.Keys | Sort-Object)) { $map[[string]$k] = [string]$plan.Components[$k] }
+        $componentArgs = @('--components', (ConvertTo-Json -InputObject $map -Compress))
+    }
+    & $Python -I -B -X utf8 $tool issues-json --version $version --manager ([string]$plan.Manager) @componentArgs --input $tmp --output $out
     if ($LASTEXITCODE) { throw "release_ci.py issues-json failed ($LASTEXITCODE)" }
 } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
 

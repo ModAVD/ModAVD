@@ -403,6 +403,75 @@ class IssuesFile(unittest.TestCase):
             self.assertFalse(Path(str(out) + "2").exists())
 
 
+class ComponentIssues(unittest.TestCase):
+    """ModAVD#341: fixes in ModAVDExtras, ModAVDHostIME, ModAVDKernelSU count when they are in that component's tag
+    of this release (issues.json components); a component kept at an older tag leaves them for later."""
+
+    def scenario(self, components):
+        s = Scenario()
+        g = s.gh
+        for name in ("ModAVDExtras", "ModAVDHostIME", "ModAVDKernelSU"):
+            repo = f"{ci.OWNER}/{name}"
+            g.commit(repo, name + "0")
+            fix = g.commit(repo, name + "fix", [name + "0"])
+            later = g.commit(repo, name + "later", [name + "fix"])
+            g.refs[(repo, "heads/main")] = later
+            g.refs[(repo, "tags/v0.41.0")] = h(name + "0")     # the previous release: before the fix
+            g.refs[(repo, f"tags/{TAG}")] = fix                  # this release: has the fix
+            g.pulls[(repo, 5)] = merged(5, fix)
+            g.pulls[(repo, 6)] = merged(6, later)
+        s.entries = [entry(301, ["ModAVDExtras#5"]), entry(302, ["ModAVDHostIME#5"]), entry(303, ["ModAVDKernelSU#5"]),
+                     entry(304, ["ModAVDKernelSU#6"])]
+        for n in range(301, 305):
+            g.issues[n] = {"state": "open", "title": f"Issue {n}", "labels": [ci.PENDING]}
+        data = {"version": VER, "manager": VER, "issues": s.entries}
+        if components is not None:
+            data["components"] = components
+        s.write(data)
+        return s
+
+    def actions(self, s):
+        code, lines = s.run(dry_run=True)
+        self.assertEqual(code, 0, "\n".join(lines))
+        return {n: next(line for line in lines if line.startswith(f"| #{n} ")) for n in range(301, 305)}
+
+    def test_fix_in_the_component_tag_of_this_release(self):
+        rows = self.actions(self.scenario({"extras": VER, "ime": VER, "kernelsu": VER}))
+        for n in (301, 302, 303):
+            self.assertIn("关掉", rows[n])
+        self.assertIn("跳过", rows[304])
+        self.assertIn(f"不在 {TAG} 里", rows[304])
+
+    def test_component_kept_at_an_older_tag(self):
+        rows = self.actions(self.scenario({"extras": "0.41.0", "ime": VER, "kernelsu": "0.41.0"}))
+        self.assertIn("不在 v0.41.0 里", rows[301])
+        self.assertIn("关掉", rows[302])
+        self.assertIn("不在 v0.41.0 里", rows[303])
+
+    def test_without_components_a_component_fix_is_not_taken(self):
+        rows = self.actions(self.scenario(None))
+        for n in (301, 302, 303):
+            self.assertIn("components 没写", rows[n])
+
+    def test_tag_not_made_yet(self):
+        rows = self.actions(self.scenario({"extras": "0.42.9", "ime": VER, "kernelsu": VER}))
+        self.assertIn("还没有 v0.42.9", rows[301])
+
+    def test_issues_file_components(self):
+        data = {"version": VER, "manager": VER, "components": {"extras": VER, "kernelsu": "3.3.1-a14-6.1"}, "issues": []}
+        self.assertEqual(ci.load_issues(json.loads(ci.dump_issues(data))), data)
+        for bad in ({"manager": VER}, {"extras": "v0.42.0"}, {"ime": 1}, []):
+            with self.assertRaisesRegex(ValueError, "components"):
+                ci.load_issues({"version": VER, "manager": VER, "components": bad, "issues": []})
+        with tempfile.TemporaryDirectory() as d:
+            src, out = Path(d) / "in.json", Path(d) / "out.json"
+            src.write_text("[]", encoding="utf-8")
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(ci.main(["issues-json", "--version", VER, "--manager", VER, "--components", '{"ime": "1.0.0"}',
+                                          "--input", str(src), "--output", str(out)]), 0)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["components"], {"ime": "1.0.0"})
+
+
 class ReviewedHead(unittest.TestCase):
     A, B = "a" * 40, "b" * 40
 
