@@ -13,8 +13,7 @@
       ],
       "修复": [
         "KernelSU 组件状态现在会显示模块是否匹配正式发布的校验值 (ModAVD/ModAVDManager#234)",
-        "彻底移除 KernelSU 时会清理 ModAVD 安装的 meta-overlayfs 残留 (ModAVD/ModAVDManager#234)",
-        "彻底移除 KernelSU 时保留无法确认归属的模块数据并支持重试，旧版无法确定的模块来源会显示为未知 (ModAVD/ModAVDManager#235)",
+        "KernelSU 组件状态里，旧版无法确定的模块来源会显示为未知 (ModAVD/ModAVDManager#235)",
         "启用 KernelSU 后关机不再等卸载超时，下次开机也不再检查数据分区 (ModAVD/ModAVD#309)"
       ]
     },
@@ -28,8 +27,7 @@
       ],
       "Fixed": [
         "KernelSU component status now shows whether the module matches the official release checksum (ModAVD/ModAVDManager#234)",
-        "Purging KernelSU now cleans up meta-overlayfs files installed by ModAVD (ModAVD/ModAVDManager#234)",
-        "Removing KernelSU keeps module data of unclear ownership and can be retried; unclear old module sources show as unknown (ModAVD/ModAVDManager#235)",
+        "KernelSU component status shows unknown for a module source that an older version could not determine (ModAVD/ModAVDManager#235)",
         "With KernelSU on, shutdown no longer stalls unmounting /data and the next boot skips the disk check (ModAVD/ModAVD#309)"
       ]
     }
