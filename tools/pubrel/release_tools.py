@@ -197,7 +197,17 @@ MANAGER_VERSION_RE = r'(?m)^(?:var|const)\s+Version\s*=\s*"([^"]+)"'
 FRAGMENT_REPOS = (("repository", "ModAVD", "", None),
                   ("manager_repo", "ModAVDManager", "ModAVD/ModAVDManager", (MANAGER_VERSION_FILE, MANAGER_VERSION_RE)),
                   ("extras_repo", "ModAVDExtras", "ModAVD/ModAVDExtras", (EXTRAS_VERSION_FILE, EXTRAS_VERSION_RE)),
-                  ("ime_repo", "ModAVDHostIME", "ModAVD/ModAVDHostIME", None))
+                  ("ime_repo", "ModAVDHostIME", "ModAVD/ModAVDHostIME", None),
+                  ("kernelsu_repo", "ModAVDKernelSU", "ModAVD/ModAVDKernelSU", None))
+COMPONENT_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+# ModAVDKernelSU: the module the manager downloads is pinned in its profile (tag, file, size, SHA-256); the repository
+# has only main, and a release tag v0.N.P goes on a commit of main whose targets.json pins the same module.
+KERNELSU_REPO = "ModAVD/ModAVDKernelSU"
+KERNELSU_PROFILE_FILE = "internal/kernelsu/profile.go"
+KERNELSU_URL_RE = (r'(?m)^\s*OfficialLKMDownloadURL\s*=\s*"https://github\.com/ModAVD/ModAVDKernelSU/releases/download/'
+                   r'(v[0-9A-Za-z.-]+)/([0-9A-Za-z._-]+\.ko)"')
+KERNELSU_SIZE_RE = r"(?m)^\s*OfficialLKMSize\s*=\s*([1-9][0-9]*)\s*$"
+KERNELSU_SHA_RE = r'(?m)^\s*OfficialLKMSHA256\s*=\s*"([0-9a-f]{64})"'
 # Written by hand (changelog-collect --note, with its English --note-en): what the user has to do for this version.
 # Kept when collecting again.
 NOTE_CATEGORY = "说明"
@@ -362,6 +372,34 @@ def public_version(args):
     if int(getattr(args, "patch", 0) or 0):
         raise ValueError("--version gives the whole version; leave --patch out (release.ps1 -Patch)")
     return version
+
+
+def next_version(build, previous_tag, previous_build):
+    """This release's version from the previous release (tag v0.N.P built from `previous_build`) and this build
+    (ModAVD#341, maintainer 11-30): the emulator rebuilt (another build) -> 0.(N+1).0, not rebuilt -> 0.N.(P+1).
+    Every component that ships new commits in this release takes the same version; the others keep theirs."""
+    x, n, p = checks.version_key(previous_tag)
+    return f"{x}.{n + 1}.0" if build_number(build) != previous_build else f"{x}.{n}.{p + 1}"
+
+
+def previous_package(repo, changelog):
+    """(tag, build) of the newest released ModAVD version: the highest release tag of the checkout `repo` and the build
+    changelog.json records for it."""
+    tags = release_tags(repo)
+    tag = max(tags, key=lambda t: tags[t][0], default=None)
+    if not tag:
+        raise ValueError(f"{repo} has no release tag; fetch the tags first (git -C {repo} fetch upstream --tags)")
+    entry = next((e for e in load(changelog) if e.get("version") == tag), None)
+    if not entry:
+        raise ValueError(f"changelog.json has no entry for {tag}, the newest release of {repo}")
+    return tag, entry["build"]
+
+
+def next_version_command(args):
+    """`next-version --build B [--repository R] [--changelog C]`: print this release's version (next_version)."""
+    repo = args.repository or str(REPO)
+    tag, build = previous_package(repo, args.changelog or str(HERE / "config/changelog.json"))
+    print(next_version(args.build, tag, build))
 
 
 def package_name(version):
@@ -549,6 +587,25 @@ def collect_sources(args, version):
         repo = getattr(args, argument, None)
         if argument == "repository":
             sources.append((name, repo or str(HERE.parent.parent), "HEAD", prefix, version))
+        elif argument == "kernelsu_repo":
+            # only main: a new module ships when the manager of this release pins tag v<version> (chain-components.ps1
+            # writes it on the manager's release branch); it is read at that tag, or before it exists at main's head
+            if not repo:
+                continue
+            manager = getattr(args, "manager_repo", None)
+            try:
+                head = git(manager, "rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{branch}^{{commit}}") if manager and branch else None
+            except RuntimeError:
+                head = None
+            pin = kernelsu_pin(manager, head) if head else None
+            if not pin or pin[0] != "v" + version:
+                print(f"{name}: the manager's upstream/{branch} does not pin v{version}, taken as not rebuilt for this release")
+                continue
+            try:
+                commit = git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/v{version}^{{commit}}")
+            except RuntimeError:
+                commit = git(repo, "rev-parse", "--verify", "--quiet", "refs/remotes/upstream/main^{commit}")
+            sources.append((name, repo, commit, prefix, version))
         elif repo and branch:
             try:
                 head = git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{branch}^{{commit}}")
@@ -815,6 +872,11 @@ def preflight(args):
     if changed(REPO, *OWN_SOURCES_ROOT.values()):
         raise ValueError("Uncommitted changes under " + ", ".join(OWN_SOURCES_ROOT.values()) + "; commit first")
     own = checked_sources(args)
+    entries = read_changelog(args.changelog, version, number)
+    lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp_parked(args))
+    print("组件版本表 / component versions (v" + version + "):\n" + "\n".join(lines))
+    if stop:
+        raise ValueError("版本号不合规 / the versions break the rules: " + "; ".join(stop))
     extra_texts = ", LGPL-3.0 / GPL-3.0 full texts" if lgpl else (", GPL-3.0 full text" if gpl_installer else "")
     print(f"Preflight OK: v{version} ({pkg_build_id(number)}, Emulator {upstream}), changes, changelog, release notes ({budget}), snapshot, baseline hashes, "
           f"AGPL-3.0 full text{extra_texts}, "
@@ -986,6 +1048,345 @@ def check_component_versions(own, version):
                          f"rebuilt for a release takes the release's version (set it in the component's release branch)")
 
 
+def kernelsu_pin(manager_repo, manager_commit):
+    """(tag, file, size, sha256) of the KernelSU module the manager at `manager_commit` downloads (KERNELSU_PROFILE_FILE
+    pins it); None for a manager without KernelSU."""
+    try:
+        text = git(manager_repo, "show", f"{manager_commit}:{KERNELSU_PROFILE_FILE}")
+    except RuntimeError:
+        return None
+    url, size, digest = (re.findall(p, text) for p in (KERNELSU_URL_RE, KERNELSU_SIZE_RE, KERNELSU_SHA_RE))
+    if len(url) != 1 or len(size) != 1 or len(digest) != 1:
+        raise ValueError(f"{manager_repo}: {KERNELSU_PROFILE_FILE} at {manager_commit[:12]} does not pin exactly one "
+                         f"{KERNELSU_REPO} module (OfficialLKMDownloadURL / OfficialLKMSize / OfficialLKMSHA256)")
+    return url[0][0], url[0][1], int(size[0]), digest[0]
+
+
+def kernelsu_target_pin(repo, commit, file):
+    """(lkm_size, lkm_sha256) that targets.json at `commit` pins for the module named `file`; None when no target names it
+    or its pin is still null (not verified on a device)."""
+    try:
+        targets = json.loads(git(repo, "show", f"{commit}:targets.json"))["targets"]
+    except (RuntimeError, ValueError, KeyError, TypeError):
+        raise ValueError(f"{repo}: no readable targets.json at {commit[:12]}") from None
+    for t in targets:
+        if f"{t.get('id')}_kernelsu-{t.get('ksu_version')}_kernelsu.ko" == file:
+            if t.get("lkm_size") is None or t.get("lkm_sha256") is None:
+                return None
+            return int(t["lkm_size"]), t["lkm_sha256"]
+    return None
+
+
+def kernelsu_release(manager, repo):
+    """The ModAVDKernelSU release the shipped manager downloads its module from (the pins stay in the manager's
+    KERNELSU_PROFILE_FILE; a new module is pinned on the manager's release branch with its version). Recorded in the
+    snapshot like the other components: at its tag when that exists, else (a v0.N.P tag still to be made by the serial
+    release) at the head of upstream/main, whose targets.json must pin exactly the size and SHA-256 the manager pins.
+    None for a manager without KernelSU."""
+    pin = kernelsu_pin(manager["repo"], manager["commit"])
+    if pin is None:
+        return None
+    tag, file, size, digest = pin
+    if not repo:
+        raise ValueError(f"ModAVDManager {manager['tag']} downloads the KernelSU module of {KERNELSU_REPO} {tag}: give "
+                         "its checkout (release.ps1 -KernelsuRepo, local configuration KernelsuRepo)")
+    try:
+        commit, is_tagged = git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"), True
+    except RuntimeError:
+        if not COMPONENT_VERSION_RE.fullmatch(tag[1:]):
+            raise ValueError(f"{repo} has no tag {tag}; fetch the tags first (git -C {repo} fetch upstream --tags)") from None
+        try:
+            commit, is_tagged = git(repo, "rev-parse", "--verify", "--quiet", "refs/remotes/upstream/main^{commit}"), False
+        except RuntimeError:
+            raise ValueError(f"{repo} has neither tag {tag} nor upstream/main; fetch first (git -C {repo} fetch upstream --tags)") from None
+    # the old tags (v3.3.1-a14-6.1) were made by hand before targets.json pinned the release build; v0.N.P ones by its
+    # release workflow, which checks the build against targets.json at the tag
+    if COMPONENT_VERSION_RE.fullmatch(tag[1:]) and kernelsu_target_pin(repo, commit, file) != (size, digest):
+        raise ValueError(f"{repo}: targets.json at {tag if is_tagged else 'upstream/main'} ({commit[:12]}) does not pin "
+                         f"{file} as the manager does ({size} bytes, {digest}): pin the same module on both sides")
+    return {"repo": str(Path(repo).resolve()), "version": tag[1:], "tag": tag, "commit": commit, "tagged": is_tagged,
+            "file": file, "size": size, "sha256": digest}
+
+
+def fragment_names_missing(repo, commit, ref):
+    """changelog.d files at `ref` that `commit` does not have (by name)."""
+    return sorted(set(fragment_blobs(repo, ref)) - set(fragment_blobs(repo, commit)))
+
+
+def commits_missing(repo, commit, ref):
+    """Subjects of the commits on `ref` that `commit` does not have, merges aside."""
+    return [line for line in git(repo, "log", "--no-merges", "--format=%s", f"{commit}..{ref}").splitlines() if line]
+
+
+def latest_release(repo):
+    """The highest release tag (release_tags) of `repo`, or None."""
+    tags = release_tags(repo)
+    return max(tags, key=lambda t: tags[t][0], default=None)
+
+
+def emulator_version_problem(version, number, entries):
+    """The middle number of the version moves with an emulator rebuild only (RELEASING.md「版本号」): against the
+    previous release in changelog.json (entries[1]), a new build is 0.<higher>.0 and the same build only moves the
+    last number. '' when it holds (or there is no previous entry)."""
+    if len(entries) < 2:
+        return ""
+    prev = entries[1]
+    pv, now = checks.version_key(prev["version"]), checks.version_key("v" + version)
+    if number != prev["build"]:
+        if now[:2] <= pv[:2] or now[2] != 0:
+            return (f"模拟器重编了（构建 {number}，上一版 {prev['version']} 是 {prev['build']}），版本号要进第二位、第三位归零："
+                    f"v{version} 不对")
+    elif now[:2] != pv[:2] or now[2] <= pv[2]:
+        return (f"模拟器没重编（构建和上一版 {prev['version']} 一样是 {number}），版本号只动第三位：v{version} 不对")
+    return ""
+
+
+COMPONENT_TABLE = (("manager", "管理器"), ("extras", "截图库"), ("ime", "宿主输入法"), ("kernelsu", "KernelSU 模块"))
+# the emulator source repositories of E:\aosp-like trees whose parked branch the table compares with the last release
+AOSP_REPOS = ("external/qemu", "hardware/google/gfxstream", "external/crashpad")
+
+
+def aosp_parked(args):
+    """[{"repo", "path", "branch", "since"}] for component_table: each --aosp-park <repo>=<branch> (the parked development
+    branch of the emulator source checkout --emu-src, the local configuration AospParkBranches) with the head the
+    previous release recorded in patches/series.json of the release checkout."""
+    parks, emu_src = getattr(args, "aosp_park", None) or [], getattr(args, "emu_src", None)
+    if not parks or not emu_src:
+        return []
+    repo = release_repository(args.repository, getattr(args, "protect", None))
+    published = {s["repo"]: s["head"] for s in load(Path(repo) / "patches/series.json")}
+    out = []
+    for item in parks:
+        name, _, branch = item.partition("=")
+        if name not in AOSP_REPOS or not branch or name not in published:
+            raise ValueError(f"--aosp-park takes <repo>=<branch> for one of {', '.join(AOSP_REPOS)}: {item!r}")
+        out.append({"repo": name, "path": str(Path(emu_src) / safe_rel(name)), "branch": branch, "since": published[name]})
+    return out
+
+
+def subject_lines(subjects, indent="      ", most=10):
+    return [indent + s for s in subjects[:most]] + ([f"{indent}……还有 {len(subjects) - most} 个"] if len(subjects) > most else [])
+
+
+def component_table(own, version, number, entries, repository=None, aosp=(), main_ref="refs/remotes/upstream/main"):
+    """The component version table preflight prints, and why the versions break the rules ([] = they do not).
+    Each component: the version (tag) this package ships, the newest release of its repository, and what its main has
+    that the shipped commit does not (commits, up to 10 subjects, and changelog.d files); a component that ships an
+    older version while main has new commits is marked (chain-components.ps1 should have moved it to this version).
+    The emulator: this build against the previous release's, and the commits each parked branch of `aosp`
+    ([{"repo", "path", "branch", "since"}]: the source checkout, its parked branch, the previous release's head) has
+    beyond the previous release: whether to rebuild is the maintainer's call, the table only shows it.
+    It stops on a version that breaks the rules: the middle number (emulator_version_problem), a ModAVD v<version>
+    tag that already exists, a component older than its repository's newest release, a component still to be tagged
+    whose tag already exists."""
+    lines, stop = [], []
+    emulator = f"0.{number}.0" if type(number) is int else number
+    prev = entries[1] if len(entries) > 1 else None
+    if prev:
+        lines.append(f"  模拟器：构建 {emulator}，{'本版重编' if prev['build'] != number else '沿用'}（上一版 {prev['version']} 是 {prev['build']}）")
+    else:
+        lines.append(f"  模拟器：构建 {emulator}")
+    for a in aosp:
+        try:
+            ahead = commits_missing(a["path"], a["since"], a["branch"])
+        except (RuntimeError, OSError) as e:
+            lines.append(f"      {a['repo']} {a['branch']}：查不了（{e}）")
+            continue
+        lines.append(f"      {a['repo']} {a['branch']} 比上一版（{a['since'][:12]}）多 {len(ahead)} 个提交"
+                     + ("  <<< 这一版没重编，要不要带由你定" if ahead and prev and prev["build"] == number else ""))
+        lines += subject_lines(ahead, "        ")
+    why = emulator_version_problem(version, number, entries)
+    if why:
+        stop.append(why)
+    if repository and ("v" + version) in release_tags(repository):
+        stop.append(f"ModAVD 已经有 tag v{version}：这一版发过了")
+    for key, name in COMPONENT_TABLE:
+        part = (own or {}).get(key)
+        if not part:
+            lines.append(f"  {name}：包里没有")
+            continue
+        repo, commit = part["repo"], part["commit"]
+        pending = part.get("tagged") is False
+        new = pending or part["version"] == version
+        state = "本版新版本，还没打 tag" if pending else ("本版新版本" if new else "沿用上一版")
+        tags = release_tags(repo)
+        latest = max(tags, key=lambda t: tags[t][0], default=None)
+        lines.append(f"  {name}：{part['tag']}（{commit[:12]}，{state}），仓库最新发布 {latest or '没有'}")
+        if pending and part["tag"] in tags:
+            stop.append(f"{name} 要新打的 {part['tag']} 已经有了（{tags[part['tag']][1][:12]}）")
+        if latest and COMPONENT_VERSION_RE.fullmatch(part["version"]) and not pending \
+                and checks.version_key(latest) > checks.version_key(part["tag"]):
+            stop.append(f"{name} 带的是 {part['tag']}，比仓库最新发布的 {latest} 旧")
+        try:
+            git(repo, "rev-parse", "--verify", "--quiet", main_ref + "^{commit}")
+        except RuntimeError:
+            lines.append(f"      没有 {main_ref}，查不了 main（先 git -C {repo} fetch upstream）")
+            continue
+        subjects, fragments = commits_missing(repo, commit, main_ref), fragment_names_missing(repo, commit, main_ref)
+        lines[-1] += (f"；main 上包里没有的提交 {len(subjects)} 个、changelog.d {len(fragments)} 个"
+                      + ("  <<< main 有新提交，这一版却沿用旧版本" if subjects and not new else ""))
+        lines += subject_lines(subjects) + [f"      changelog.d/{f}" for f in fragments]
+    return lines, stop
+
+
+# ---------------------------------------------------------------- chain-components (ModAVD#341)
+# Each component the package ships: the GitHub repository and the file its version is written in.
+# ModAVDKernelSU writes none: its tag goes on main, and the manager's profile pins the module.
+CHAIN_COMPONENTS = (("manager", "ModAVDManager", MANAGER_VERSION_FILE), ("extras", "ModAVDExtras", EXTRAS_VERSION_FILE),
+                    ("ime", "ModAVDHostIME", "ime/AndroidManifest.xml"), ("kernelsu", "ModAVDKernelSU", None))
+IME_VERSION_NAME_RE = r'android:versionName="([^"]*)"'
+
+
+def ime_version_code(version):
+    """versionCode of the host IME rebuilt for package version 0.N.P: N*100+P (agents/版本与仓库.md)."""
+    x, n, p = checks.version_key("v" + version)
+    if x != 0 or not 0 <= p < 100:
+        raise ValueError(f"the host IME versionCode is N*100+P of a 0.N.P version with P < 100: {version}")
+    return n * 100 + p
+
+
+def sub_once(pattern, repl, text, what):
+    new, count = re.subn(pattern, repl, text)
+    if count != 1:
+        raise ValueError(f"{what}: expected exactly one match, found {count}")
+    return new
+
+
+def bump_version_text(component, text, version):
+    """`text` of the component's version file with this release's version written in: the manager's buildinfo.go,
+    ModAVDExtras' CMakeLists.txt, the host IME's AndroidManifest.xml (versionName 0.N.P, versionCode N*100+P)."""
+    checks.version_key("v" + version)
+    if component == "manager":
+        return sub_once(r'(?m)^((?:var|const)\s+Version\s*=\s*")[^"]+(")', rf"\g<1>{version}\g<2>", text, MANAGER_VERSION_FILE)
+    if component == "extras":
+        return sub_once(r"(?m)^(project\(ModAVDExtras VERSION )\d+\.\d+\.\d+", rf"\g<1>{version}", text, EXTRAS_VERSION_FILE)
+    if component == "ime":
+        text = sub_once(r'(android:versionCode=")[0-9]+(")', rf"\g<1>{ime_version_code(version)}\g<2>", text, "versionCode")
+        return sub_once(r'(android:versionName=")[^"]*(")', rf"\g<1>{version}\g<2>", text, "versionName")
+    raise ValueError(f"{component} writes no version")
+
+
+def bump_kernelsu_pin(text, tag, file, size, digest):
+    """The manager's internal/kernelsu/profile.go with the module of ModAVDKernelSU `tag` pinned (URL, size, SHA-256)."""
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or not re.fullmatch(r"[0-9A-Za-z._-]+\.ko", file) \
+            or not re.fullmatch(r"[0-9a-f]{64}", digest) or int(size) <= 0:
+        raise ValueError(f"not a module pin: {tag} {file} {size} {digest}")
+    url = f"https://github.com/{KERNELSU_REPO}/releases/download/{tag}/{file}"
+    text = sub_once(r'(?m)^(\s*OfficialLKMDownloadURL\s*=\s*")[^"]*(")', rf"\g<1>{url}\g<2>", text, "OfficialLKMDownloadURL")
+    text = sub_once(r"(?m)^(\s*OfficialLKMSize\s*=\s*)[0-9]+([ \t]*)$", rf"\g<1>{int(size)}\g<2>", text, "OfficialLKMSize")
+    return sub_once(r'(?m)^(\s*OfficialLKMSHA256\s*=\s*")[0-9a-f]{64}(")', rf"\g<1>{digest}\g<2>", text, "OfficialLKMSHA256")
+
+
+def chain_plan(repos, version, release_branch, main_ref="refs/remotes/upstream/main"):
+    """What chain-components.ps1 does for each component (ModAVD#341, maintainer 11-30: the release script moves the
+    versions itself). repos: {key: checkout}. A list in CHAIN_COMPONENTS order of dicts:
+      key, name, repo; since: its last release (the highest v<X>.<Y>.<Z> tag; ModAVDKernelSU: the tag the manager's main
+      pins), since_commit; main: head of upstream/main; commits: subjects on main since then, merges aside;
+      action: reuse (no new commit: keeps its last release) / bump (new commits: release/<X>.<Y> gets this version) /
+      prepared (release/<X>.<Y> already says this version) / stop (why says why);
+      branch (bump, prepared): missing / at-main / behind (an ancestor of main, moved to main) / prepared;
+      kernelsu: (tag, file, size, sha256) of the module to pin (on the kernelsu entry and, when it moves, the manager's).
+    ModAVDKernelSU moves only to a module pinned in targets.json at main (lkm_* not null: verified on a device); new
+    commits without one keep the last module (why says so). When it moves, the manager moves too: its pin changes."""
+    plan = {}
+    for key, name, _ in CHAIN_COMPONENTS:
+        repo = repos.get(key)
+        item = {"key": key, "name": name, "repo": repo, "since": None, "since_commit": None, "main": None, "commits": [],
+                "action": "reuse", "branch": None, "why": "", "kernelsu": None}
+        plan[key] = item
+        if not repo:
+            item.update(action="stop", why="没有它的工作克隆（本机配置）")
+            continue
+        try:
+            item["main"] = git(repo, "rev-parse", "--verify", "--quiet", main_ref + "^{commit}")
+        except RuntimeError:
+            item.update(action="stop", why=f"没有 {main_ref}：先 git -C {repo} fetch upstream --tags")
+            continue
+        if key == "kernelsu":
+            pinned = kernelsu_pin(repos["manager"], main_ref) if repos.get("manager") else None
+            if not pinned:
+                item.update(action="stop", why="管理器 main 上没有 KernelSU 钉值，查不了上一版")
+                continue
+            item["since"] = pinned[0]
+            try:
+                item["since_commit"] = git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/{pinned[0]}^{{commit}}")
+            except RuntimeError:
+                item.update(action="stop", why=f"没有管理器钉的 tag {pinned[0]}：先 git -C {repo} fetch upstream --tags")
+                continue
+        else:
+            item["since"] = latest_release(repo)
+            if item["since"]:
+                item["since_commit"] = release_tags(repo)[item["since"]][1]
+        if item["since_commit"]:
+            item["commits"] = commits_missing(repo, item["since_commit"], item["main"])
+        else:
+            item["commits"] = [s for s in git(repo, "log", "--no-merges", "--format=%s", item["main"]).splitlines() if s]
+        if not item["commits"]:
+            continue
+        if key == "kernelsu":
+            file = pinned[1]
+            pin = kernelsu_target_pin(repo, item["main"], file)
+            if pin is None:
+                item["why"] = (f"main 有 {len(item['commits'])} 个新提交，但 targets.json 没钉 {file}（还没上机验证），"
+                               f"沿用 {item['since']}")
+                continue
+            item["kernelsu"] = ("v" + version, file, pin[0], pin[1])
+        item["action"] = "bump"
+    ksu, mgr = plan["kernelsu"], plan["manager"]
+    if ksu["action"] == "bump" and mgr["action"] != "stop":
+        mgr["kernelsu"] = ksu["kernelsu"]
+        if mgr["action"] == "reuse":
+            mgr.update(action="bump", why="KernelSU 模块换了，管理器的钉值跟着改")
+    patterns = {"manager": MANAGER_VERSION_RE, "extras": EXTRAS_VERSION_RE, "ime": IME_VERSION_NAME_RE}
+    for key, _, version_file in CHAIN_COMPONENTS:
+        item = plan[key]
+        if item["action"] != "bump" or key == "kernelsu":
+            continue
+        repo = item["repo"]
+        try:
+            head = git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{release_branch}^{{commit}}")
+        except RuntimeError:
+            item["branch"] = "missing"
+            continue
+        try:
+            found = re.findall(patterns[key], git(repo, "show", f"{head}:{version_file}"))
+        except RuntimeError:
+            found = []
+        if found == [version]:
+            item.update(action="prepared", branch="prepared")
+        elif head == item["main"]:
+            item["branch"] = "at-main"
+        elif git(repo, "merge-base", head, item["main"]) == head:
+            item["branch"] = "behind"
+        else:
+            item.update(action="stop", branch="diverged",
+                        why=f"upstream/{release_branch} 有 main 上没有的提交，又不是这一版的版本号：人工处理")
+    return [plan[key] for key, _, _ in CHAIN_COMPONENTS]
+
+
+def chain_plan_command(args):
+    """`chain-plan --version V --release-branch B --manager-repo .. --extras-repo .. --ime-repo .. --kernelsu-repo ..
+    --output plan.json`: chain_plan as JSON for chain-components.ps1."""
+    checks.version_key("v" + args.version)
+    repos = {"manager": args.manager_repo, "extras": args.extras_repo, "ime": args.ime_repo, "kernelsu": args.kernelsu_repo}
+    plan = chain_plan(repos, args.version, args.release_branch)
+    Path(args.output).write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def chain_edit_command(args):
+    """`chain-edit --component manager|extras|ime --version V --sums <file>`: write the version into that file in place;
+    `chain-edit --component kernelsu-pin --sums <profile.go> --kernelsu-pin <tag>,<file>,<size>,<sha256>`: the pin."""
+    path = Path(args.sums)
+    text = path.read_bytes().decode("utf-8")
+    if args.component == "kernelsu-pin":
+        tag, file, size, digest = args.kernelsu_pin.split(",")
+        new = bump_kernelsu_pin(text, tag, file, int(size), digest)
+    else:
+        new = bump_version_text(args.component, text, args.version)
+    path.write_bytes(new.encode("utf-8"))
+    print(f"{path}: {args.component} -> {args.version or args.kernelsu_pin}")
+
+
 def component_notes(component, version, sums_text):
     """The release page of a component repository (its release/<version>.md): it ships with the ModAVD release of the
     same version, whose notes say what changed, so this only points there and lists the checksums."""
@@ -1042,6 +1443,7 @@ def public_sources(args):
            "ime": ime_release(args.ime_apk, args.ime_repo) if getattr(args, "ime_apk", None) else None,
            "extras": extras_release(extras, getattr(args, "extras_repo", None), branch, shim) if extras else None,
            "installer": installer_release(installer, getattr(args, "installer_repo", None)) if installer else None}
+    own["kernelsu"] = kernelsu_release(own["manager"], getattr(args, "kernelsu_repo", None))
     if installer:
         mgr = own["manager"]
         try:
@@ -1072,7 +1474,8 @@ def describe_sources(own):
               if own.get("extras") else "")
     installer = (f", InstallerX-Revived {own['installer']['version']} ({own['installer']['commit'][:12]})"
                  if own.get("installer") else "")
-    return (f"ModAVDManager {at(own['manager'])} (Go {own['manager']['go']}){ime}{extras}{installer}, "
+    kernelsu = f", ModAVDKernelSU {at(own['kernelsu'])} ({own['kernelsu']['file']})" if own.get("kernelsu") else ""
+    return (f"ModAVDManager {at(own['manager'])} (Go {own['manager']['go']}){ime}{extras}{installer}{kernelsu}, "
             f"ModAVD package/ and bridge/ at {own['modavd']['commit'][:12]}")
 
 
@@ -2290,9 +2693,9 @@ def cached_privacy_scan(privacy, files, allowlist, cache_path, write_only=False)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
-                                            "changelog-collect", "component-notes"])
+                                            "changelog-collect", "component-notes", "next-version", "chain-plan", "chain-edit"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "ime-apk", "installer-apk", "installer-repo",
-                 "output", "manager", "manager-repo", "ime-repo",
+                 "output", "manager", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
                  # changelog-collect: the AUTO-MAS version this release needs ("none" = no requirement)
                  "min-automas",
@@ -2311,6 +2714,8 @@ def main():
     # preflight: every component must be tagged (release.ps1 -DraftRelease)
     parser.add_argument("--require-tags", action="store_true")
     parser.add_argument("--keep-incoming", action="append", default=[])
+    # preflight: <repo>=<branch>, the parked development branch of each emulator source repository (AospParkBranches)
+    parser.add_argument("--aosp-park", action="append", default=[])
     # privacy-release with --privacy-cache: scan everything and only write the cache (release.ps1 -DraftRelease)
     parser.add_argument("--privacy-cache-write-only", action="store_true")
     # Directories the release checkout must not be in (source trees, backups, production); repeatable.
@@ -2325,7 +2730,8 @@ def main():
                 "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay, "incoming": incoming,
                 "sources": sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
                 "privacy-release": privacy_release, "changelog-collect": collect_command,
-                "component-notes": component_notes_command}
+                "component-notes": component_notes_command, "next-version": next_version_command,
+                "chain-plan": chain_plan_command, "chain-edit": chain_edit_command}
     try:
         # -Build 0.42 and 0.42.0 are the same build: every command, the snapshot and the ownership marker see 0.42.0
         if args.build is not None:

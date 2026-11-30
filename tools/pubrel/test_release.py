@@ -2500,6 +2500,199 @@ class ReleaseChecks(unittest.TestCase):
             release.read_changelog(log, "0.41.0", 40)
 
 
+KSU_FILE = "a14-api34-6.1_kernelsu-v3.3.1_kernelsu.ko"
+KSU_OLD, KSU_NEW = "1" * 64, "2" * 64
+
+
+def profile_go(tag, size, digest):
+    return (f'package kernelsu\n\nconst (\n\tComponentVersion  = "3.3.1"\n\tOfficialLKMSize        = {size}\n'
+            f'\tOfficialLKMSHA256      = "{digest}"\n\tOfficialLKMDownloadURL = "https://github.com/ModAVD/ModAVDKernelSU/'
+            f'releases/download/{tag}/{KSU_FILE}"\n)\n').encode()
+
+
+def targets_json(size, digest):
+    return json.dumps({"targets": [{"id": "a14-api34-6.1", "ksu_version": "v3.3.1", "lkm_size": size,
+                                    "lkm_sha256": digest}]}).encode()
+
+
+class ChainRelease(unittest.TestCase):
+    """ModAVD#341: the package version from the previous release, the component versions chain-components.ps1 moves,
+    the KernelSU module recorded from the manager's pin, and the component table preflight prints."""
+    commit_files = staticmethod(ReleaseChecks.commit_files)
+
+    def folder(self):
+        p = WORK / ("chain_" + self._testMethodName)
+        p.mkdir(parents=True)
+        return p
+
+    def main_here(self, repo):
+        release.git(repo, "update-ref", "refs/remotes/upstream/main", "HEAD")
+
+    def repos(self, root):
+        """manager v0.44.0 pinning KernelSU v3.3.1-a14-6.1; extras v0.3.1; ime v1.0.0; kernelsu with the old tag.
+        upstream/main of each is its tag."""
+        r = {k: root / k for k in ("manager", "extras", "ime", "kernelsu")}
+        self.commit_files(r["manager"], {"internal/buildinfo/buildinfo.go": b'package buildinfo\n\nvar Version = "0.44.0"\n',
+                                         "internal/kernelsu/profile.go": profile_go("v3.3.1-a14-6.1", 100, KSU_OLD)}, "v0.44.0")
+        self.commit_files(r["extras"], {"CMakeLists.txt": b"project(ModAVDExtras VERSION 0.3.1 LANGUAGES C)\n"}, "v0.3.1")
+        self.commit_files(r["ime"], {"ime/AndroidManifest.xml": b'<manifest\n    android:versionCode="1"\n    android:versionName="1.0">\n'}, "v1.0.0")
+        self.commit_files(r["kernelsu"], {"targets.json": targets_json(100, KSU_OLD)}, "v3.3.1-a14-6.1")
+        for repo in r.values():
+            self.main_here(repo)
+        return {k: str(v) for k, v in r.items()}
+
+    def test_next_version(self):
+        self.assertEqual(release.next_version("0.44", "v0.44.0", "0.44.0"), "0.44.1")
+        self.assertEqual(release.next_version("0.45", "v0.44.0", "0.44.0"), "0.45.0")
+        self.assertEqual(release.next_version("0.44", "v0.44.3", "0.44.0"), "0.44.4")
+        self.assertEqual(release.next_version("0.46", "v0.44.3", "0.44.0"), "0.45.0")
+        root = self.folder()
+        self.commit_files(root / "modavd", {"a": b"1"}, "v0.44.0")
+        log = root / "changelog.json"
+        release.save(log, [{"version": "v0.44.0", "build": "0.44.0"}])
+        self.assertEqual(release.previous_package(str(root / "modavd"), log), ("v0.44.0", "0.44.0"))
+        release.save(log, [{"version": "v0.43.0", "build": "0.43.0"}])
+        with self.assertRaisesRegex(ValueError, "no entry for v0.44.0"):
+            release.previous_package(str(root / "modavd"), log)
+
+    def test_emulator_version_rule(self):
+        prev = {"version": "v0.44.0", "build": "0.44.0"}
+        ok = [("0.44.1", "0.44.0"), ("0.45.0", "0.45.0")]
+        bad = [("0.45.0", "0.44.0"), ("0.44.0", "0.44.0"), ("0.44.1", "0.45.0"), ("0.45.1", "0.45.0")]
+        for version, build in ok:
+            self.assertEqual(release.emulator_version_problem(version, build, [{}, prev]), "", (version, build))
+        for version, build in bad:
+            self.assertTrue(release.emulator_version_problem(version, build, [{}, prev]), (version, build))
+        self.assertEqual(release.emulator_version_problem("0.1.0", "0.1.0", [{}]), "")
+
+    def test_version_files(self):
+        self.assertEqual(release.ime_version_code("0.45.0"), 4500)
+        self.assertEqual(release.ime_version_code("0.44.12"), 4412)
+        with self.assertRaises(ValueError):
+            release.ime_version_code("0.44.100")
+        self.assertEqual(release.bump_version_text("manager", 'x\nvar Version = "0.44.0"\n', "0.45.0"), 'x\nvar Version = "0.45.0"\n')
+        self.assertEqual(release.bump_version_text("extras", "project(ModAVDExtras VERSION 0.3.1 LANGUAGES C)\n", "0.45.0"),
+                         "project(ModAVDExtras VERSION 0.45.0 LANGUAGES C)\n")
+        self.assertEqual(release.bump_version_text("ime", '<m android:versionCode="1"\n android:versionName="1.0">', "0.45.1"),
+                         '<m android:versionCode="4501"\n android:versionName="0.45.1">')
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            release.bump_version_text("manager", 'var Version = "1"\nvar Version = "2"\n', "0.45.0")
+        with self.assertRaises(ValueError):
+            release.bump_version_text("kernelsu", "", "0.45.0")
+        text = release.bump_kernelsu_pin(profile_go("v3.3.1-a14-6.1", 100, KSU_OLD).decode(), "v0.45.0", KSU_FILE, 200, KSU_NEW)
+        self.assertEqual(text, profile_go("v0.45.0", 200, KSU_NEW).decode())
+        with self.assertRaises(ValueError):
+            release.bump_kernelsu_pin(text, "v3.3.1-a14-6.1", KSU_FILE, 200, KSU_NEW)
+
+    def test_chain_plan(self):
+        root = self.folder()
+        r = self.repos(root)
+        # nothing new anywhere: every component keeps its release
+        plan = {i["key"]: i for i in release.chain_plan(r, "0.44.1", "release/0.44")}
+        self.assertEqual({k: i["action"] for k, i in plan.items()}, dict.fromkeys(plan, "reuse"))
+        self.assertEqual(plan["kernelsu"]["since"], "v3.3.1-a14-6.1")
+        # a new commit on the IME's main: it moves, onto a release branch still to be made
+        self.commit_files(Path(r["ime"]), {"README.md": b"docs\n"})
+        self.main_here(r["ime"])
+        # a KernelSU commit without a pin yet (not verified on a device): kept, and said so
+        self.commit_files(Path(r["kernelsu"]), {"targets.json": targets_json(None, None)})
+        self.main_here(r["kernelsu"])
+        plan = {i["key"]: i for i in release.chain_plan(r, "0.44.1", "release/0.44")}
+        self.assertEqual((plan["ime"]["action"], plan["ime"]["branch"], plan["ime"]["commits"]), ("bump", "missing", ["x"]))
+        self.assertEqual((plan["kernelsu"]["action"], plan["manager"]["action"]), ("reuse", "reuse"))
+        self.assertIn("还没上机验证", plan["kernelsu"]["why"])
+        # pinned now: KernelSU moves to v0.44.1, and the manager with it (its pin changes)
+        self.commit_files(Path(r["kernelsu"]), {"targets.json": targets_json(200, KSU_NEW)})
+        self.main_here(r["kernelsu"])
+        plan = {i["key"]: i for i in release.chain_plan(r, "0.44.1", "release/0.44")}
+        pin = ("v0.44.1", KSU_FILE, 200, KSU_NEW)
+        self.assertEqual((plan["kernelsu"]["action"], plan["kernelsu"]["kernelsu"]), ("bump", pin))
+        self.assertEqual((plan["manager"]["action"], plan["manager"]["kernelsu"], plan["manager"]["branch"]), ("bump", pin, "missing"))
+        self.assertEqual(plan["extras"]["action"], "reuse")
+        # release branches: at main, behind main (fast-forward), already prepared, diverged
+        mgr = Path(r["manager"])
+        release.git(mgr, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
+        self.assertEqual(release.chain_plan(r, "0.44.1", "release/0.44")[0]["branch"], "at-main")
+        self.commit_files(mgr, {"main.go": b"package main\n"})
+        self.main_here(mgr)
+        self.assertEqual(release.chain_plan(r, "0.44.1", "release/0.44")[0]["branch"], "behind")
+        release.git(mgr, "checkout", "-q", "-b", "prep", "refs/remotes/upstream/release/0.44")
+        self.commit_files(mgr, {"internal/buildinfo/buildinfo.go": b'package buildinfo\n\nvar Version = "0.44.1"\n'})
+        release.git(mgr, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
+        self.assertEqual(release.chain_plan(r, "0.44.1", "release/0.44")[0]["action"], "prepared")
+        self.commit_files(mgr, {"internal/buildinfo/buildinfo.go": b'package buildinfo\n\nvar Version = "0.44.9"\n'})
+        release.git(mgr, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
+        first = release.chain_plan(r, "0.44.1", "release/0.44")[0]
+        self.assertEqual((first["action"], first["branch"]), ("stop", "diverged"))
+
+    def test_kernelsu_recorded_from_the_manager_pin(self):
+        root = self.folder()
+        r = self.repos(root)
+        mgr = {"repo": r["manager"], "commit": release.git(r["manager"], "rev-parse", "HEAD"), "tag": "v0.44.0"}
+        got = release.kernelsu_release(mgr, r["kernelsu"])
+        self.assertEqual((got["tag"], got["tagged"], got["file"], got["size"]), ("v3.3.1-a14-6.1", True, KSU_FILE, 100))
+        with self.assertRaisesRegex(ValueError, "KernelsuRepo"):
+            release.kernelsu_release(mgr, None)
+        # a manager without KernelSU
+        self.commit_files(root / "old", {"go.mod": b"module x\n"})
+        self.assertIsNone(release.kernelsu_release({"repo": str(root / "old"), "commit": "HEAD", "tag": "v0.1.0"}, None))
+        # the manager pins v0.45.0, not tagged yet: taken at upstream/main, whose targets.json must pin the same
+        self.commit_files(Path(r["manager"]), {"internal/kernelsu/profile.go": profile_go("v0.45.0", 200, KSU_NEW)})
+        mgr["commit"] = release.git(r["manager"], "rev-parse", "HEAD")
+        with self.assertRaisesRegex(ValueError, "does not pin"):
+            release.kernelsu_release(mgr, r["kernelsu"])
+        self.commit_files(Path(r["kernelsu"]), {"targets.json": targets_json(200, KSU_NEW)})
+        self.main_here(r["kernelsu"])
+        got = release.kernelsu_release(mgr, r["kernelsu"])
+        self.assertEqual((got["version"], got["tagged"], got["commit"]), ("0.45.0", False, release.git(r["kernelsu"], "rev-parse", "HEAD")))
+        release.check_component_versions({"kernelsu": got}, "0.45.0")
+        with self.assertRaisesRegex(ValueError, "Not tagged yet and not at this release's version"):
+            release.check_component_versions({"kernelsu": got}, "0.44.1")
+
+    def test_component_table(self):
+        root = self.folder()
+        r = self.repos(root)
+        modavd = root / "modavd"
+        self.commit_files(modavd, {"a": b"1"}, "v0.44.0")
+        own = {}
+        for key, tag, version in (("manager", "v0.44.0", "0.44.0"), ("extras", "v0.3.1", "0.3.1"), ("ime", "v1.0.0", "1.0.0")):
+            own[key] = {"repo": r[key], "version": version, "tag": tag, "tagged": True,
+                        "commit": release.git(r[key], "rev-parse", f"{tag}^{{commit}}")}
+        entries = [{"version": "v0.44.1", "build": "0.44.0"}, {"version": "v0.44.0", "build": "0.44.0"}]
+        lines, stop = release.component_table(own, "0.44.1", "0.44.0", entries, str(modavd))
+        self.assertEqual(stop, [])
+        self.assertIn("KernelSU 模块：包里没有", "\n".join(lines))
+        # main moved on past the shipped extras: marked, not stopped (chain-components.ps1 moves versions)
+        self.commit_files(Path(r["extras"]), {"changelog.d/9-x.fix.md": "修好了\nFixed\n".encode()})
+        self.main_here(r["extras"])
+        lines, stop = release.component_table(own, "0.44.1", "0.44.0", entries, str(modavd))
+        text = "\n".join(lines)
+        self.assertEqual(stop, [])
+        self.assertIn("截图库：v0.3.1", text)
+        self.assertIn("main 有新提交，这一版却沿用旧版本", text)
+        self.assertIn("changelog.d/9-x.fix.md", text)
+        # the rules: middle number, a ModAVD tag that exists, an older component than the newest release, a pending tag that exists
+        _, stop = release.component_table(own, "0.45.0", "0.44.0", entries, str(modavd))
+        self.assertTrue(any("只动第三位" in s for s in stop), stop)
+        _, stop = release.component_table(own, "0.44.0", "0.44.0", entries, str(modavd))
+        self.assertTrue(any("已经有 tag v0.44.0" in s for s in stop), stop)
+        release.git(r["ime"], "tag", "v1.1.0")
+        _, stop = release.component_table(own, "0.44.1", "0.44.0", entries, str(modavd))
+        self.assertTrue(any("比仓库最新发布的 v1.1.0 旧" in s for s in stop), stop)
+        pending = {**own["extras"], "version": "0.3.1", "tag": "v0.3.1", "tagged": False}
+        _, stop = release.component_table({"extras": pending}, "0.44.1", "0.44.0", entries, str(modavd))
+        self.assertTrue(any("要新打的 v0.3.1 已经有了" in s for s in stop), stop)
+        # the emulator: commits of a parked branch beyond the previous release are listed
+        src = root / "qemu"
+        self.commit_files(src, {"a.c": b"1"})
+        since = release.git(src, "rev-parse", "HEAD")
+        self.commit_files(src, {"a.c": b"2"})
+        aosp = [{"repo": "external/qemu", "path": str(src), "branch": "HEAD", "since": since}]
+        lines, _ = release.component_table(own, "0.44.1", "0.44.0", entries, str(modavd), aosp)
+        self.assertIn("external/qemu HEAD 比上一版", "\n".join(lines))
+        self.assertIn("这一版没重编，要不要带由你定", "\n".join(lines))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", required=True, type=Path)
