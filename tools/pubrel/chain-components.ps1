@@ -5,7 +5,7 @@
 # 0.N.(P+1)（release_tools.py next-version；-Version 只用来覆盖）。模拟器本体要不要重编由人定，不在这里。
 #
 # 要重发的组件（不带 -Apply 只打印，什么都不改）：
-#   - 管理器、截图库、输入法：组件仓库 upstream 的 release/<X>.<Y> 没有就在 main 头上建、落后 main 就快进到 main；
+#   - 管理器、截图库、输入法：组件仓库 upstream 的 release/<X>.<Y> 没有就在 main 头上建；落后 main 时不快进（release/* 只能经 PR 改），由下面改版本号的 PR 带上 main 的新提交、用合并提交合；
 #     在 <WorkRoot>\<仓库> 开 worktree（分支 release-prep/<版本>，从 main 头），改版本号（管理器 internal/buildinfo/buildinfo.go，
 #     截图库 CMakeLists.txt，输入法 ime/AndroidManifest.xml 的 versionName 0.N.P、versionCode N*100+P），提交，推到 fork，
 #     开 PR 进 release/<X>.<Y>（标签 enhancement，正文 Refs ModAVD/ModAVD#341）。
@@ -84,7 +84,7 @@ Write-Host "组件（这一版 $Version，发版分支 $releaseBranch）："
 foreach ($c in $plan) {
     $what = switch ($c.action) {
         'reuse' { "沿用 $($c.since)" }
-        'bump' { "重发 v$Version$(switch ($c.branch) { 'missing' { "（在 main 头上建 $releaseBranch）" } 'behind' { "（$releaseBranch 快进到 main）" } default { '' } })" }
+        'bump' { "重发 v$Version$(switch ($c.branch) { 'missing' { "（在 main 头上建 $releaseBranch）" } 'behind' { "（$releaseBranch 落后 main：改版本号的 PR 带上 main 的新提交，用合并提交合）" } default { '' } })" }
         'prepared' { "$releaseBranch 已经是 $Version，跳过" }
         'stop' { "停：$($c.why)" }
     }
@@ -107,15 +107,17 @@ foreach ($c in @($plan | Where-Object { $_.action -eq 'bump' -and $_.key -ne 'ke
     if ($fork -eq 'ModAVD') { throw "$($c.repo) 的 origin 是组织仓库，不往那里推：改成你的 fork" }
     $versionFile = @{ manager = 'internal/buildinfo/buildinfo.go'; extras = 'CMakeLists.txt'; ime = 'ime/AndroidManifest.xml' }[$c.key]
     $s = [pscustomobject]@{ C = $c; Full = $full; Fork = $fork; Wt = (Join-Path $WorkRoot $c.name); VersionFile = $versionFile
-        KsuPin = $(if ($c.kernelsu) { $c.kernelsu -join ',' } else { '' }); Kind = ''; What = '' }
+        KsuPin = $(if ($c.kernelsu) { $c.kernelsu -join ',' } else { '' }); Kind = ''; What = ''; MergeCommit = $false }
     $main12 = $c.main.Substring(0, 12)
     if ($c.branch -eq 'missing') { $steps.Add(($s | Select-Object *) ); $steps[-1].Kind = 'branch-create'; $steps[-1].What = "${full}：在 main 头 $main12 上建 $releaseBranch" }
-    elseif ($c.branch -eq 'behind') { $steps.Add(($s | Select-Object *)); $steps[-1].Kind = 'branch-ff'; $steps[-1].What = "${full}：$releaseBranch 快进到 main 头 $main12" }
+    # 落后 main 时不直接快进：组织仓库的 release/* 有规则「只能经 PR 改」（11-30 第一次实跑 HTTP 422）。
+    # 改版本号的 PR 从 main 头开，本身就带着 main 上的新提交；合的时候用合并提交（gh pr merge --merge），不用 squash。
+    $s.MergeCommit = ($c.branch -eq 'behind')
     $edit = "$versionFile 改成 $Version"
     if ($c.key -eq 'ime') { $p = $Version -split '\.'; $edit += "（versionCode $([int]$p[1] * 100 + [int]$p[2])）" }
     if ($c.kernelsu) { $edit += "，internal/kernelsu/profile.go 钉 ModAVDKernelSU $($c.kernelsu[0])（$($c.kernelsu[2]) 字节，$($c.kernelsu[3].Substring(0, 12))…）" }
     $steps.Add(($s | Select-Object *)); $steps[-1].Kind = 'commit'; $steps[-1].What = "$($c.name)：在 $($s.Wt) 开 $prepBranch（从 $main12），$edit，提交"
-    $steps.Add(($s | Select-Object *)); $steps[-1].Kind = 'pr'; $steps[-1].What = "$($c.name)：推 $prepBranch 到 fork $fork，开 PR 进 $full $releaseBranch（enhancement）"
+    $steps.Add(($s | Select-Object *)); $steps[-1].Kind = 'pr'; $steps[-1].What = "$($c.name)：推 $prepBranch 到 fork $fork，开 PR 进 $full $releaseBranch（enhancement）$(if ($s.MergeCommit) { "；$releaseBranch 落后 main，这个 PR 带着 main 上的新提交，要用合并提交合（gh pr merge --merge），别 squash" })"
     $todo += switch ($c.key) {
         'manager' { "管理器：PR 合进 $releaseBranch 以后，在发版分支头本机 build.ps1 mkzip，写 release/$Version.SHA256SUMS.txt，再用 release_tools.py component-notes --component manager 生成 release/$Version.md，提交进 $releaseBranch" }
         'extras' { "截图库：PR 合进 $releaseBranch 以后，等 CI 出 windows-libs，按产物写 release/$Version.SHA256SUMS.txt 和 component-notes 的 release/$Version.md，提交进 $releaseBranch" }
@@ -142,22 +144,23 @@ foreach ($s in $steps) {
             & $GhExe api "repos/$($s.Full)/git/refs" -f "ref=refs/heads/$releaseBranch" -f "sha=$($s.C.main)" --jq .ref
             if ($LASTEXITCODE) { throw "建 $($s.Full) 的 $releaseBranch 失败" }
         }
-        'branch-ff' {
-            & $GhExe api -X PATCH "repos/$($s.Full)/git/refs/heads/$releaseBranch" -f "sha=$($s.C.main)" -F force=false --jq .object.sha
-            if ($LASTEXITCODE) { throw "快进 $($s.Full) 的 $releaseBranch 失败" }
-        }
         'commit' {
             if (Test-Path -LiteralPath $s.Wt) { throw "$($s.Wt) 已经在了：上次没跑完？看一眼，删掉 worktree 再重跑" }
             Invoke-Git $s.C.repo worktree add -q -b $prepBranch $s.Wt $s.C.main | Out-Null
             Invoke-Tool chain-edit --component $s.C.key --version $Version --sums (Join-Path $s.Wt $s.VersionFile) | Out-Null
             if ($s.KsuPin) { Invoke-Tool chain-edit --component kernelsu-pin --kernelsu-pin $s.KsuPin --sums (Join-Path $s.Wt 'internal/kernelsu/profile.go') | Out-Null }
+            if ($s.C.key -eq 'manager') {
+                # 版本号进了 Windows 资源：不重新生成 syso，CI 的 TestSysoUpToDate 会挂（0.44.1 实跑，ModAVDManager#237）
+                Push-Location $s.Wt
+                try { & go generate ./cmd/modavd-gui; if ($LASTEXITCODE) { throw "go generate ./cmd/modavd-gui 返回 $LASTEXITCODE" } } finally { Pop-Location }
+            }
             Invoke-Git $s.Wt add -A | Out-Null
             Invoke-Git $s.Wt commit -q -m "发版准备：$($s.C.name) $Version" -m 'Refs ModAVD/ModAVD#341' | Out-Null
         }
         'pr' {
             Invoke-Git $s.Wt push -q origin "${prepBranch}:refs/heads/$prepBranch" | Out-Null
             & $GhExe pr create --repo $s.Full --base $releaseBranch --head "$($s.Fork):$prepBranch" --title "发版准备：$($s.C.name) $Version" `
-                --body "这一版 ModAVD $Version 带 $($s.C.name) 的新提交，版本号改成 $Version（tools/pubrel/chain-components.ps1）。`n`nRefs ModAVD/ModAVD#341" --label enhancement
+                --body "这一版 ModAVD $Version 带 $($s.C.name) 的新提交，版本号改成 $Version（tools/pubrel/chain-components.ps1）。$(if ($s.MergeCommit) { "$releaseBranch 落后 main，这个 PR 从 main 头开、带着 main 上的新提交：用合并提交合（gh pr merge --merge），别 squash，免得发版分支和 main 的提交对不上。" })`n`nRefs ModAVD/ModAVD#341" --label enhancement
             if ($LASTEXITCODE) { throw "开 $($s.Full) 的 PR 失败" }
         }
     }
