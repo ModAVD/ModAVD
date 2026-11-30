@@ -22,9 +22,19 @@ def allowed(name: str, email: str) -> bool:
     return bool(ALLOWED_AUTHOR.fullmatch(identity) or any(rx.fullmatch(email) for rx in ALLOWED_NOREPLY))
 
 
-def commits(base: str, head: str, cwd: str = ".") -> list[str]:
-    spec = f"{base}..{head}"
-    out = subprocess.check_output(["git", "rev-list", "--no-merges", spec], cwd=cwd, text=True, encoding="utf-8")
+# Commits already on main are public and cannot change any more. A PR from main into a release branch carries
+# them again, including the squash commits GitHub wrote with the contributor's account email, so they are skipped.
+MAIN_REF = "refs/remotes/origin/main"
+
+
+def published(cwd: str = ".") -> list[str]:
+    found = subprocess.run(["git", "rev-parse", "--verify", "-q", MAIN_REF], cwd=cwd, capture_output=True)
+    return [MAIN_REF] if found.returncode == 0 else []
+
+
+def commits(base: str, head: str, cwd: str = ".", exclude: list[str] | None = None) -> list[str]:
+    spec = [f"{base}..{head}"] + [f"^{ref}" for ref in exclude or []]
+    out = subprocess.check_output(["git", "rev-list", "--no-merges", *spec], cwd=cwd, text=True, encoding="utf-8")
     return [x for x in out.splitlines() if x]
 
 
@@ -51,7 +61,7 @@ def main() -> int:
     if not base or not head:
         base, head = "origin/main", "HEAD"
     try:
-        ids = commits(base, head)
+        ids = commits(base, head, exclude=published())
     except subprocess.CalledProcessError as exc:
         print(f"cannot inspect {base}..{head}: git exited {exc.returncode}")
         return 1
