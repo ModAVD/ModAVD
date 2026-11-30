@@ -41,10 +41,6 @@ ModAVD is an Android emulator for Windows, with more platforms planned.
 - Updating ModAVD keeps your existing instances, games, and sign-in state.
 - ModAVD works with automation tools such as AUTO-MAS and MAA.
 
-| Clone instances | Display settings per instance | Keep your instances when you update |
-| --- | --- | --- |
-| ![](assets/readme/clone.png) | ![](assets/readme/display.png) | ![](assets/readme/retain.png) |
-
 <!-- Add the manager instance list screenshot when available. -->
 
 | Instance settings | Emulator window |
