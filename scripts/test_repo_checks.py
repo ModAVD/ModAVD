@@ -49,6 +49,34 @@ class RepoChecksTest(unittest.TestCase):
             commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
             self.assertTrue(repo_checks.check_commit(commit, str(root)))
 
+    def test_skips_commits_already_on_main(self):
+        # A PR from main into a release branch carries main's squash commits, whose author email is the
+        # contributor's account setting; only the release branch's own new commits are checked.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def git(*args, **env):
+                return subprocess.check_output(["git", *args], cwd=root, text=True,
+                                               env=dict(os.environ, **env)).strip()
+
+            git("init", "-q", "-b", "release")
+            git("config", "user.name", "qiyinxi")
+            git("config", "user.email", "qiyinxi@foxmail.com")
+            git("commit", "-q", "--allow-empty", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            git("commit", "-q", "--allow-empty", "-m", "squash", GIT_AUTHOR_NAME="Someone",
+                GIT_AUTHOR_EMAIL="someone@example.com")
+            git("update-ref", repo_checks.MAIN_REF, "HEAD")
+            git("commit", "-q", "--allow-empty", "-m", "bump", GIT_AUTHOR_NAME="Other",
+                GIT_AUTHOR_EMAIL="other@example.com")
+            head = git("rev-parse", "HEAD")
+            self.assertEqual(len(repo_checks.commits(base, head, str(root))), 2)
+            ids = repo_checks.commits(base, head, str(root), repo_checks.published(str(root)))
+            self.assertEqual(ids, [head])
+            self.assertTrue(repo_checks.check_commit(ids[0], str(root)))
+            git("update-ref", "-d", repo_checks.MAIN_REF)
+            self.assertEqual(repo_checks.published(str(root)), [])
+
 
 if __name__ == "__main__":
     unittest.main()

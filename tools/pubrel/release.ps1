@@ -7,7 +7,9 @@ param(
     [Parameter(Mandatory)][string]$Sdk,
     [ValidateRange(0, 999)][int]$Patch = 0,
     # public version X.Y.Z, counted on its own since 0.41 (the build is only recorded next to it); with it -Patch is
-    # left out. Without it the version is 0.<N>.<Patch> from -Build (masN or 0.N), as up to 0.40.
+    # left out. Without it (ModAVD#341) the tools work it out from the newest ModAVD release tag: the emulator rebuilt
+    # (another -Build than that release's) -> 0.(N+1).0, not rebuilt -> 0.N.(P+1) (release_tools.py next-version);
+    # give it only to override that. With a masN build and -Patch, 0.<N>.<Patch> as up to 0.40.
     [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')][string]$Version,
     # Paths not given here come from the local configuration (tools\local.ps1, keys in tools\local.example.psd1);
     # one that is in neither place stops the run. AOSP emulator source tree (EmuSrc).
@@ -56,6 +58,9 @@ param(
     # the same release/<version>.SHA256SUMS.txt must list both.
     [string]$MumuShim = '',
     [string]$ExtrasRepo,
+    # ModAVDKernelSU checkout (KernelsuRepo): the module the manager pins in internal/kernelsu/profile.go is recorded in
+    # the snapshot at its tag, or before a v0.N.P tag exists at the head of upstream/main (targets.json must pin the same)
+    [string]$KernelsuRepo,
     [string]$Changelog = (Join-Path $PSScriptRoot 'config\changelog.json'),
     [string]$Snapshot,
     # privacy-private-rules.json, kept outside this repository (PrivateRules, else MODAVD_PRIVATE_RULES): the release
@@ -91,6 +96,14 @@ $major = if ($Build.StartsWith('mas')) { 0 } else { [int]($Build -split '\.')[0]
 # PowerShell 的变量名不分大小写：下面的 $version 就是参数 $Version，先把给的值另存
 $givenVersion = $Version
 if ($givenVersion -and $Patch) { throw '-Version 已经是完整版本号，不再和 -Patch 一起用' }
+if (-not $givenVersion -and -not $Patch -and -not $Build.StartsWith('mas')) {
+    # ModAVD#341：版本号由工具按上一版算（模拟器重编进第二位，没重编进第三位），-Version 只用来覆盖
+    $nvPython = if ($Python) { $Python } elseif ($env:MODAVD_PYTHON) { $env:MODAVD_PYTHON } else { (Get-Command python.exe -ErrorAction Stop).Source }
+    $nvRepo = if ($Repository) { $Repository } else { (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
+    $givenVersion = (& $nvPython -I (Join-Path $PSScriptRoot 'release_tools.py') next-version --build $Build --repository $nvRepo --changelog $Changelog | Select-Object -Last 1)
+    if ($LASTEXITCODE -or $givenVersion -notmatch '^\d+\.\d+\.\d+$') { throw "算不出这一版的版本号（release_tools.py next-version）：$givenVersion；给 -Version" }
+    Write-Host "版本号：$givenVersion（按上一版和 -Build $Build 算的；要别的就给 -Version）"
+}
 $versionArgs = @(if ($givenVersion) { '--version', $givenVersion })
 $version = if ($givenVersion) { $givenVersion } else { "$major.$number.$Patch" }
 # 发版分支按公开版本号的前两位：0.41.x 在 release/0.41
@@ -109,6 +122,10 @@ $InstallerRepo = Use-Local InstallerRepo $InstallerRepo '-InstallerRepo' -Option
 $ManagerRepo = Use-Local ManagerRepo $ManagerRepo '-ManagerRepo'
 $ImeRepo = Use-Local ImeRepo $ImeRepo '-ImeRepo' -Optional:(-not $ImeApk)
 $ExtrasRepo = Use-Local ExtrasRepo $ExtrasRepo '-ExtrasRepo' -Optional:(-not $ExtrasDll)
+$KernelsuRepo = Use-Local KernelsuRepo $KernelsuRepo '-KernelsuRepo' -Optional
+# E:\aosp 各源码仓库停放的开发分支（本机配置 AospParkBranches）：预检的版本表列出它们比上一版多的提交
+$parks = Use-Local AospParkBranches $null '' -Optional
+$parkArgs = @(if ($parks) { '--emu-src'; $EmuSrc; foreach ($k in @($parks.Keys)) { '--aosp-park'; "$k=$($parks[$k])" } })
 if (-not $Repository) { $Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
 if (-not $MinFreeGB) { $MinFreeGB = [int](Use-Local MinFreeGB $null '-MinFreeGB' -Optional) }
 if (-not $MinFreeGB) { $MinFreeGB = 120 }
@@ -161,13 +178,14 @@ $componentArgs = @(if ($ImeApk) { '--ime-apk', $ImeApk, '--ime-repo', $ImeRepo }
 if ($InstallerApk) { $componentArgs += @('--installer-apk', $InstallerApk, '--installer-repo', $InstallerRepo) }
 if ($ExtrasDll) { $componentArgs += @('--extras-dll', $ExtrasDll, '--extras-repo', $ExtrasRepo) }
 if ($MumuShim) { $componentArgs += @('--mumu-shim', $MumuShim) }
+if ($KernelsuRepo) { $componentArgs += @('--kernelsu-repo', $KernelsuRepo) }
 # 还没打 tag 的管理器、截图库取各自仓库 upstream 的发版分支头（release_tools.py 的 component_ref）
 $public = @('--repository', $Repository, '--manager', $Manager, '--manager-repo', $ManagerRepo,
     '--release-branch', $releaseBranch) + $protectArgs
 # 建草稿的那一轮只收已经打了 tag 的组件
 $tagArgs = @(if ($DraftRelease) { '--require-tags' })
 Run-Python (@('preflight') + $tagArgs + @('--build', $Build, '--sdk', $Sdk, '--snapshot', $Snapshot, '--min-free-gb', $MinFreeGB,
-    '--baseline', $Baseline, '--package', $Package, '--apk', $Apk, '--output', $out) + $public + $componentArgs + $texts)
+    '--baseline', $Baseline, '--package', $Package, '--apk', $Apk, '--output', $out) + $public + $componentArgs + $parkArgs + $texts)
 if (Test-Path -LiteralPath $out) {
     if (-not $Force) { throw "输出已存在：$out（-Force 只清理本脚本创建并标记的同名输出目录）" }
     # Reject junctions/symlinks at every level; validate the ownership marker and exact path before Remove-Item.
