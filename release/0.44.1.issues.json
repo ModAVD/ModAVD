@@ -13,8 +13,8 @@
         "ModAVDManager#234",
         "ModAVDManager#235"
       ],
-      "kind": "close",
-      "note": ""
+      "kind": "keep",
+      "note": "0.44.1 带了这两处改动，但回归实测彻底移除后 meta-overlayfs 目录和 metamodule 链接仍然留着，会提示未清完，重试也一样。原因：清理在换回原版启动文件重新开机之后做，这时 ksu_file 这个 SELinux 标签无效，检查 modules.img 是否为空的 loop 挂载读不了文件（内核日志 Buffer I/O error on dev loop，avc denied read），脚本按无法确认保留。不丢数据。这个 issue 继续开着，等修复。"
     },
     {
       "issue": 322,
