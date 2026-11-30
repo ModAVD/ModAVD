@@ -14,7 +14,7 @@
 #     由这里一起改，所以 KernelSU 换了模块，管理器也跟着重发。钉值还是 null 的新提交只报出来，沿用上一版。
 #   - release/<X>.<Y> 上已经是这一版版本号的（上次跑过、PR 已合）跳过；分支有 main 上没有的提交、版本号又不对的停下，人工处理。
 # 改版本号以后还要人做的（打印出来）：管理器本机 build.ps1 mkzip、写 release/<版本>.SHA256SUMS.txt 和
-# component-notes 生成的 release/<版本>.md；截图库等 CI 的 windows-libs 产物再写校验表；输入法本机签名（README「发版和核对」）。
+# component-notes 生成的 release/<版本>.md；截图库等 CI 的 windows-libs 产物再写校验表；输入法本机签名（ModAVDHostIME 的 release-local.ps1 -SignOnly -Commit，README「发版和核对」）。
 #   pwsh -NoProfile -File tools\pubrel\chain-components.ps1 -Build 0.45 [-Apply] [-Yes] [-Version X.Y.Z] [-WorkRoot <目录>] [-NoFetch]
 [CmdletBinding()]
 param(
@@ -115,7 +115,7 @@ foreach ($c in @($plan | Where-Object { $_.action -eq 'bump' -and $_.key -ne 'ke
     $todo += switch ($c.key) {
         'manager' { "管理器：PR 合进 $releaseBranch 以后，在发版分支头本机 build.ps1 mkzip，写 release/$Version.SHA256SUMS.txt，再用 release_tools.py component-notes --component manager 生成 release/$Version.md，提交进 $releaseBranch" }
         'extras' { "截图库：PR 合进 $releaseBranch 以后，等 CI 出 windows-libs，按产物写 release/$Version.SHA256SUMS.txt 和 component-notes 的 release/$Version.md，提交进 $releaseBranch" }
-        'ime' { "输入法：PR 合进 $releaseBranch 以后，照 ModAVDHostIME README「发版和核对」本机编、正式签名，写 release/$Version.SHA256SUMS.txt，提交进 $releaseBranch；签好的 APK 给 release.ps1 -ImeApk，ModAVD 的 components.SHA256SUMS.txt 换成它的哈希" }
+        'ime' { "输入法：PR 合进 $releaseBranch 以后，在 $releaseBranch 的头提交上本机正式签名（不用等 tag、不建草稿）：ModAVDHostIME 的 scripts\release-local.ps1 -SignOnly -Commit <$releaseBranch 头> -Out <目录>\modavd-ime.apk -FormalKeyStore … -FormalKeyAlias … -FormalKeyPassFile …，它打印这份 APK 的 SHA-256；用这个哈希写 release/$Version.SHA256SUMS.txt，提交进 $releaseBranch（签名后别再往 $releaseBranch 进输入法的提交，进了就重签）；签好的 APK 给 release.ps1 -ImeApk，ModAVD 的 components.SHA256SUMS.txt 换成它的哈希；tag 和草稿由 publish-release.ps1 第 2 步用这份 APK 建" }
     }
 }
 $ksu = @($plan | Where-Object { $_.key -eq 'kernelsu' -and $_.action -eq 'bump' }) | Select-Object -First 1
