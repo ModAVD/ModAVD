@@ -43,10 +43,6 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 - 更新 ModAVD 时会保留已有的实例、游戏和登录状态。
 - ModAVD 可以接入 AUTO-MAS、MAA 等自动化工具。
 
-| 复制实例 | 每台实例的显示设置 | 更新后接着用 |
-| --- | --- | --- |
-| ![](assets/readme/clone.png) | ![](assets/readme/display.png) | ![](assets/readme/retain.png) |
-
 <!-- 管理器实例列表截图待补。 -->
 
 | 实例设置 | 模拟器窗口 |
