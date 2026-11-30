@@ -1,4 +1,4 @@
-# 本机配置示例（tools\local.ps1 读它）。复制成同目录的 local.psd1 再填（local.psd1 不进 git），
+﻿# 本机配置示例（tools\local.ps1 读它）。复制成同目录的 local.psd1 再填（local.psd1 不进 git），
 # 或者放在仓库外、用环境变量 MODAVD_TOOLS_CONFIG 指过去。
 # 留空（''、@()）就是没设：用到它的命令要你在命令行上给对应参数，否则报错。路径一律写绝对路径。
 @{
@@ -31,6 +31,10 @@
     LicensePackage = ''
     # 随包的桌面 APK，放成 components\<文件名>；哈希固定在 tools\pubrel\config\components.SHA256SUMS.txt
     LauncherApk    = ''
+    # 随包的应用安装器 APK（InstallerX-Revived），放成 components\installerx-revived.apk；哈希固定在 tools\pubrel\config\components.SHA256SUMS.txt
+    InstallerApk   = ''
+    # InstallerX-Revived 上游源码克隆（只读对应 tag，GPL-3.0 随包源码归档用；带 InstallerApk 时必填）
+    InstallerRepo  = ''
     # 7-Zip 的 7z.exe；空着就找 PATH，再找 Program Files 下的
     SevenZip       = ''
 

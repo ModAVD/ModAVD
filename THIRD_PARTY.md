@@ -28,6 +28,7 @@
 | SeaBIOS / SeaVGABIOS | rel-1.11.1（QEMU `roms/seabios` 0551a4be），与 QEMU 2.12.0 发行包里的同名文件逐字节相同 | LGPL-3.0（SeaVGABIOS 是 SeaBIOS 项目的一部分，源码在同一棵树的 `vgasrc/`） | 固件 | `lib\pc-bios\bios*.bin`、`vgabios-*.bin` |
 | iPXE | QEMU `roms/ipxe` 0600d3ae | GPL-2.0-or-later | 固件 | `lib\pc-bios\efi-*.rom` |
 | QEMU 选项 ROM、键盘映射 | 同 QEMU | GPL-2.0 | 固件和数据 | `lib\pc-bios\*.bin`（上面以外的）、`lib\pc-bios\keymaps\` |
+| InstallerX Revived | 26.09（提交 `816ea54141c4`） | GPL-3.0-only | 上游原包，部署进启用执行桥的实例作为系统应用安装器 | 包根 `components\installerx-revived.apk`（对应源码 `InstallerX-Revived-26.09-816ea54141c4.tar.xz`） |
 
 Qt 的预编译文件来自 AOSP，Google 没有记录对应的确切提交，所以源码包里放的是 Qt 6.5.3 官方源码；AOSP 的 Qt 构建脚本 `android/build/python/aemu/prebuilts/qt.py` 在 QEMU 仓库的源码包里。
 
@@ -76,6 +77,7 @@ Qt 的预编译文件来自 AOSP，Google 没有记录对应的确切提交，�
 | 文件 | 许可证 |
 |---|---|
 | `components\de.jrpie.android.launcher_57.apk`（µLauncher 0.2.12，F-Droid 发布的原包） | MIT；按它的构建文件，APK 里还有 AndroidX、Material Components、Kotlin 标准库、kotlinx.serialization，都是 Apache-2.0 |
+| `components\installerx-revived.apk`（InstallerX Revived 26.09，上游 GitHub Release 原包 `InstallerX-Revived-online-26.09.apk`） | GPL-3.0-only，Copyright iamr0s 及 InstallerX Revived 贡献者；许可证全文在 `LICENSES\GPL-3.0.txt`。对应源码归档 `InstallerX-Revived-26.09-816ea54141c4.tar.xz` 随同一 Release 的源码包发布，上游仓库在 [wxxsfxyzm/InstallerX-Revived](https://github.com/wxxsfxyzm/InstallerX-Revived)（tag `26.09`，提交 `816ea54141c4`） |
 | `补全组件.bat`、`收集问题信息.bat`、`tools\*.ps1`、`LICENSES\NOTICE.*` | Apache-2.0，Copyright 2026 qiyinxi |
 | `ModAVD.exe`（管理器）、`tools\modavd.exe`（命令行、MCP），0.36.0 起 | AGPL-3.0-or-later，Copyright 2026 qiyinxi；静态链接的 Go 运行时和标准库是 BSD-3-Clause；`ModAVD.exe` 的程序图标同上文「程序图标」。源码在 [ModAVD/ModAVDManager](https://github.com/ModAVD/ModAVDManager) |
 | `components\modavd-ime.apk`（宿主输入法），0.36.0 起 | AGPL-3.0-or-later，Copyright 2026 qiyinxi。源码在 [ModAVD/ModAVDHostIME](https://github.com/ModAVD/ModAVDHostIME) |

@@ -1,5 +1,9 @@
 # ModAVD 发版框架
 
+**简体中文** | [English](README.en.md)
+
+<!-- README.md 和 README.en.md 逐节对应：改了其中一份，请在同一个 PR 里把另一份也改了。 -->
+
 入口以 PowerShell 7 运行，辅助代码只用 Python 3.12 标准库；需要 Git、7-Zip，创建草稿时另需已登录的 `gh`。
 发版检查清单见仓库根目录的 [RELEASING.md](../../RELEASING.md)，这里是工具本身的说明。
 
@@ -42,6 +46,8 @@ arm64 执行桥的三个载荷文件（`emulator/resources/modavd/`）不是 AOS
 | 源码基准（`Baseline`） | 没变的源码归档直接复用，逐个核对 `config/mas30.SHA256SUMS.txt` 里冻结的哈希。可以用 mas30 Release 的源码包做：`ModAVD-37.2.10-mas30-sources.zip` 里那个文件夹的内容放进 `<Baseline>\source\`，仓库里的 `release/37.2.10-mas30.sources.SHA256SUMS.txt` 复制成 `<Baseline>\SHA256SUMS-sources.txt`（这个做法按代码推出，还没照着从头做过一遍） |
 | 说明和许可证（`LicensePackage`） | 已审核的 `LICENSES\`（`NOTICE.txt`、`NOTICE.csv`、各许可证全文）。预检要求 `LICENSES\AGPL-3.0.txt` 在，且换行统一成 LF 后的 SHA-256 是 `release_tools.py` 的 `AGPL_SHA256`（就是 `package/LICENSE`），否则停。目前只在维护者本机 |
 | 桌面 APK（`LauncherApk`） | `components\` 下的桌面，文件名和 SHA-256 固定在 `config/components.SHA256SUMS.txt` |
+| 应用安装器 APK（`InstallerApk` / `-InstallerApk`） | 上游 [InstallerX-Revived](https://github.com/wxxsfxyzm/InstallerX-Revived) Release 附件 `InstallerX-Revived-online-26.09.apk`，放成 `components\installerx-revived.apk`，SHA-256 固定在 `config/components.SHA256SUMS.txt` |
+| InstallerX-Revived 源码克隆（`InstallerRepo` / `-InstallerRepo`） | 上游仓库克隆，只读固定 tag（`26.09`，提交 `816ea54141c4`），用于把对应 GPL-3.0 源码打进源码总包；带 `-InstallerApk` 时必填 |
 | 管理器（`-Manager`） | ModAVDManager 的 Release 附件 `ModAVDManager-<版本>-win-x64.zip` |
 | 宿主输入法（`-ImeApk`） | ModAVDHostIME 的 Release 附件 `modavd-ime.apk`；不给就不带 |
 | 截图库（`-ExtrasDll`） | ModAVDExtras 的 Release 附件 `modavd_extras.dll`，放成 `extras\modavd_extras.dll`；每个包都带，必须给 |
@@ -51,21 +57,21 @@ arm64 执行桥的三个载荷文件（`emulator/resources/modavd/`）不是 AOS
 
 ## 发版
 
-公告的「更新内容」不手写。用户看得见的改动，各自的 PR 里带一个说明文件（`changelog.d/<名字>.<feat|fix|change|remove>.md`，一行话，写法见 [changelog.d/README.md](../../changelog.d/README.md)）；发版时把上一版以后新加的文件汇总进 `config/changelog.json`（[#216](https://github.com/ModAVD/ModAVD/issues/216)）：
+公告的「更新内容」和英文的「What's new」都不手写。用户看得见的改动，各自的 PR 里带一个说明文件（`changelog.d/<名字>.<feat|fix|change|remove>.md`，两行：先中文、再英文，写法见 [changelog.d/README.md](../../changelog.d/README.md)）；发版时把上一版以后新加的文件汇总进 `config/changelog.json`（[#216](https://github.com/ModAVD/ModAVD/issues/216)、[#261](https://github.com/ModAVD/ModAVD/issues/261)）：
 
 ```powershell
-pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version 0.42.0 [-Note "更新前先把实例都关机"] [-MinAutoMas 5.9.0-beta.1]
+pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version 0.42.0 [-Note "更新前先把实例都关机" -NoteEn "Shut down the instances before updating"] [-MinAutoMas 5.9.0-beta.1]
 ```
 
-- 读四个仓库的 `changelog.d`：ModAVD 的发版克隆读 HEAD；管理器、截图库、输入法读各自 `upstream` 的 `release/<X>.<Y>` 头（路径取 `-ManagerRepo`、`-ExtrasRepo`、`-ImeRepo` 或本机配置，先 `git fetch upstream --tags`）。没有这条发版分支的组件算这一版没重新打包，不出条目。
-- 「新加的」指这个提交有、上一版（往回最近的那个 `v*` tag）没有的文件。已经发过的文件改了内容会报错：以后的改动另起一个文件。
-- 文件名里的类型就是分类：`feat` 新增，`fix` 修复，`change` 变更，`remove` 移除。条目是文件里那一行，末尾补上加这个文件的 PR（合并提交标题末尾的编号），写成 `(#N)` 或 `(ModAVD/ModAVDManager#N)`；那一行自己以 issue 或 PR 编号结尾的就不补。
-- 文件不合格（名字不对、不止一行、超过 60 字、有 `--`）会一次全报出来，回去改文件再跑。ModAVD 自己的 `changelog.d` 在 CI 的 `checks.py metadata` 里也查。
+- 读四个仓库的 `changelog.d`：ModAVD 的发版克隆读 HEAD；管理器、截图库、输入法读各自 `upstream` 的 `release/<X>.<Y>` 头（路径取 `-ManagerRepo`、`-ExtrasRepo`、`-ImeRepo` 或本机配置，先 `git fetch upstream --tags`）。没有这条发版分支的组件算这一版没重新打包，不出条目；管理器、截图库在这个分支头上写的版本号（`internal/buildinfo/buildinfo.go`、`CMakeLists.txt`）不是这一版的，也算没重新打包（重新打包的组件取这一版的版本号）。输入法不写版本号，它只在重新打包时才有发版分支。
+- 「新加的」指这个提交有、上一版没有的文件。上一版按版本号找，不按提交的先后关系（[#277](https://github.com/ModAVD/ModAVD/issues/277)）：只认正好是 `vX.Y.Z` 的 tag（ModAVD 早期的 `v37.2.10-mas32` 这类、带后缀的都不算），取比这一版小的最大那个；输入法不知道版本号，取不在这个提交上的最大那个。发版提交只在 `release/<X>.<Y>` 上，只用 squash 合并时回不到 main，下一版从 main 切的分支走不到它的 tag，所以不能往回找最近的 tag。比选中的上一版大、又不在这个提交上的 tag（这一版已经从别的提交发过，或者已经有更新的版本）会报错停下，不会拿错的上一版去比。已经发过的文件改了中文那一行会报错：以后的改动另起一个文件；只补或改英文那一行可以（0.43 及以前发的文件只有中文，后来补了英文）。
+- 文件名里的类型就是分类：`feat` 新增，`fix` 修复，`change` 变更，`remove` 移除。中文条目是文件第一行，末尾补上加这个文件的 PR（合并提交标题末尾的编号），写成 `(#N)` 或 `(ModAVD/ModAVDManager#N)`；那一行自己以 issue 或 PR 编号结尾的就不补。英文条目是第二行，没写编号的补上和中文同一个编号。
+- 文件不合格（名字不对、不是正好两行、第一行没有中文或超过 60 字、第二行有中文或超过 120 个字符、有 `--`）会一次全报出来，回去改文件再跑。ModAVD 自己的 `changelog.d` 在 CI 的 `checks.py metadata` 里也查。
 - 每个仓库还会列出上一版以后没带说明文件的提交，过一眼有没有漏掉用户看得见的改动。
-- 「说明」类用 `-Note` 手写，只写这一版要用户动手的事；重新汇总时留着。`-MinAutoMas` 不给就沿用上一版的，`none` 表示没有要求；它只进第一行机读注释，公告正文不写。构建号是 `0.N.0` 的版本，`min_automas` 至少要 `5.9.0-beta.1`：AUTO-MAS 5.8.0 及以前开机前按 `Pkg.BuildId=mas-N` 查内测包版本，认不出 `0.N.0` 就拦住开机，低了汇总和预检都会停。
-- 写出来的是 `changelog.json` 最前面本版那一条，`{"version": "v0.42.0", "build": "0.42.0", "min_automas": "5.9.0-beta.1", "changes": {"修复": ["…"]}}`（0.41 及以前的条目是 `"build": 41` 这样的整数，照旧留着），重跑会整条换掉。第一行机读注释带 `changelog.json` 最前面最多 10 条，给 AUTO-MAS 跳版本时合并显示；整行超过 8000 字预检就停，这时只能删掉最老的几条或者缩短旧条目。
+- 「说明」类用 `-Note` 手写，只写这一版要用户动手的事，每条 `-Note` 配一条英文 `-NoteEn`（顺序一样）；重新汇总时留着。`-MinAutoMas` 不给就沿用上一版的，`none` 表示没有要求；它只进第一行机读注释，公告正文不写。构建号是 `0.N.0` 的版本，`min_automas` 至少要 `5.9.0-beta.1`：AUTO-MAS 5.8.0 及以前开机前按 `Pkg.BuildId=mas-N` 查内测包版本，认不出 `0.N.0` 就拦住开机，低了汇总和预检都会停。
+- 写出来的是 `changelog.json` 最前面本版那一条，`{"version": "v0.42.0", "build": "0.42.0", "min_automas": "5.9.0-beta.1", "changes": {"修复": ["…"]}, "changes_en": {"Fixed": ["…"]}}`（0.41 及以前的条目是 `"build": 41` 这样的整数，照旧留着；0.43 及以前的条目没有 `changes_en`，也照旧留着，只有要发的这一版必须有），重跑会整条换掉。英文分类是 New、Changed、Fixed、Removed、Notes，和中文一一对应、条数一样。`changes_en` 不进机读注释。第一行机读注释带 `changelog.json` 最前面最多 10 条，给 AUTO-MAS 跳版本时合并显示；整行超过 8000 字预检就停，这时只能删掉最老的几条或者缩短旧条目。
 
-公告里除了「更新内容」只有开头一行：基于的上游版本、各组件的版本（本版重新打包的会标出来）和文档站的链接。怎么更新、已知问题、回归怎么测的都不写进公告；这一版有要用户动手的事，用 `-Note` 写成一条「说明」。
+公告里除了「更新内容」只有开头一行：基于的上游版本、各组件的版本（本版重新打包的会标出来）和文档站的链接。分隔行以下、下载表之前是英文的「What's new」：同样意思的开头一行和同样分类的英文条目。它只在 GitHub 的发布页上，不同步到 Mirror 酱，也不算进 4000 字。怎么更新、已知问题、回归怎么测的都不写进公告；这一版有要用户动手的事，用 `-Note` 写成一条「说明」。
 
 管理器、截图库、输入法这一版重新打包了，版本号就取这一版 ModAVD 的版本号，没重新打包的不动；还没打 tag 的组件版本号对不上，预检就停。它们自己仓库的 Release 说明也不手写，在组件的发版分支上生成：
 
@@ -86,7 +92,7 @@ python -I tools/pubrel/release_tools.py notes-budget --build 0.42 --version 0.42
 再检查本次 NOTICE、组件来源和许可证；在测试机上跑发版前回归（[ModAVDE2E](https://github.com/ModAVD/ModAVDE2E)），结果自己留着，不进公告。
 
 ```powershell
-pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version 0.42.0 -Sdk <SDK 根目录> -Manager <下载的 ModAVDManager-0.3.0-win-x64.zip> -ImeApk <下载的 modavd-ime.apk> -ExtrasDll <下载的 modavd_extras.dll> -MumuShim <下载的 external_renderer_ipc.dll>
+pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version 0.42.0 -Sdk <SDK 根目录> -Manager <含 InstallerX 部署支持的 ModAVDManager-<版本>-win-x64.zip> -ImeApk <下载的 modavd-ime.apk> -InstallerApk <下载的 InstallerX-Revived-online-26.09.apk> -InstallerRepo <InstallerX-Revived 源码克隆> -ExtrasDll <下载的 modavd_extras.dll> -MumuShim <下载的 external_renderer_ipc.dll>
 ```
 
 默认只生成本地产物和隐私报告，输出 `<TempRoot>\pubrel\0.42.0-v0.42.0`。
@@ -123,6 +129,7 @@ pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version 0.42.0 -Sdk 
 | `-Baseline` | 源码基准（`Baseline`），见「外部输入」 |
 | `-Package` / `-Apk` | 已审核的说明/许可证目录（`LicensePackage`）、桌面 APK（`LauncherApk`） |
 | `-ImeApk` | 宿主输入法 APK，放成 `components\modavd-ime.apk`；默认空，即不带。包里每个 APK 都要在 `config/components.SHA256SUMS.txt` 固定 SHA-256：没固定的被拒，固定过的漏带或内容不同也被拒（漏带会让增量更新删掉用户机器上的文件）。预检还查 NOTICE.txt 里有它的条目。固定文件每行 `<小写 sha256>  components/<文件名>`（两个空格，不分大小写也不能重名；`Get-FileHash` 的输出要先转小写）。固定是全局的：IME 一旦写进去，重新打包 mas35 以前的构建要临时改回。另外要在 `-ImeRepo` 某个 tag 的 `release/<版本>.SHA256SUMS.txt` 里找得到这个 APK（列成 `modavd-ime.apk`），源码包放的就是那个 tag |
+| `-InstallerApk` / `-InstallerRepo` | 应用安装器 APK（`InstallerApk`，上游附件 `InstallerX-Revived-online-26.09.apk`），放成 `components\installerx-revived.apk`，SHA-256 固定在 `config/components.SHA256SUMS.txt`（固定了就必须带）；`-InstallerRepo`（本机配置 `InstallerRepo`）是 InstallerX-Revived 源码克隆，带 `-InstallerApk` 时必填。预检核对 tag `26.09` 指向固定提交 `816ea54141c4`、`LICENSES\GPL-3.0.txt` 全文、NOTICE 条目，以及所带 ModAVDManager 提交里包含 `internal/emu/installerx.go`；源码步骤把对应源码归档成 `InstallerX-Revived-26.09-816ea54141c4.tar.xz` 放进源码总包并记入 `SOURCES.txt` 第 7 节 |
 | `-ExtrasDll` | ModAVDExtras 的截图库，放成 `extras\modavd_extras.dll`（0.39.0 起；MAA 这类工具从 ModAVD 根目录的 `extras\` 载入它，路径不变）；每个包都带（已发过的文件下一版不能没有，否则增量更新会删掉用户的文件），命令行没给就停。本仓库不钉它，和管理器一样：版本是 `-ExtrasRepo` 的 `upstream/release/0.<N>` 头上 `CMakeLists.txt` 写的（打了 tag `v<版本>` 就认 tag；没取到这个分支时，找校验表列着这个 DLL 的那个 tag），那个提交的 `release/<版本>.SHA256SUMS.txt` 要把这个 DLL 列成 `modavd_extras.dll`，源码包放的就是那个提交。发版分支在时，旧一版的 DLL 对不上就停。DLL 是 LGPL-3.0-or-later：NOTICE 条目在 `config/notice-additions.*`，预检还查许可证包里有 `LICENSES\LGPL-3.0.txt`、`LICENSES\GPL-3.0.txt`（换行统一成 LF 后的 SHA-256 是 `LGPL_TEXTS`）。截图库发新版，本仓库什么都不用改 |
 | `-MumuShim` | ModAVDExtras 的 MuMu 兼容外壳，放成 `mumu-shim\shell\sdk\external_renderer_ipc.dll`（单独装的 MAA 只认 MuMu 的截图接口，会到 MuMu 路径下载入 `shell\sdk\external_renderer_ipc.dll`；用户在 MAA 里把 MuMu 路径填成 `<ModAVD 根目录>\mumu-shim`）；和 `-ExtrasDll` 一起，必须给。和截图库同一版：`-ExtrasRepo` 同一个提交的 `release/<版本>.SHA256SUMS.txt` 要把它列成 `external_renderer_ipc.dll`。NOTICE 条目、许可证全文的检查和截图库相同。这是 MAA、MaaFramework 原生支持 ModAVD 以前的过渡办法；以后从包里拿掉时要记得，增量更新会把用户根目录里的这个文件删掉（AUTO-MAS 往同一路径拷的那份也一样） |
 | `-ExtrasRepo` | ModAVDExtras 的克隆（`ExtrasRepo`；不带截图库时可以不给）；只读 tag 和 `upstream` 的发版分支，都没取下来就停 |
@@ -149,13 +156,13 @@ pwsh -NoProfile -File tools/pubrel/release-pr.ps1 -PlanFile <清单.psd1> -BodyF
 ```
 
 - `release/<版本>.issues.json`：`{"version": "0.42.0", "manager": "0.42.0", "issues": [{"issue": 103, "prs": ["ModAVDManager#54"], "kind": "close", "note": ""}]}`。
-  `prs` 写「仓库#号」或「仓库@提交」，模拟器源码补丁没有 PR 就留空、在 `note` 写是哪个补丁；`kind` 是 `close`（关掉、附发布链接）、`comment`（已经关了，补一条「已随发布」）、`keep`（`note` 当评论发、不关）。带 `pending-release` 的 issue 都要写进来。格式由 `release_ci.py` 的 `load_issues` 核对，写错了生成时就报。
+  `prs` 写「仓库#号」或「仓库@提交」，模拟器源码补丁没有 PR 就留空、在 `note` 写是哪个补丁；`kind` 是 `close`（关掉、附发布链接）、`comment`（已经关了，补一条「已随发布」）、`keep`（`note` 当评论发、不关）。带 `0-pending-release` 的 issue 都要写进来。格式由 `release_ci.py` 的 `load_issues` 核对，写错了生成时就报。
 - PR 正文里单独一行 `Reviewed-Head: <40 位提交>`，正好一行，写审过的那个头。审过以后 PR 又进了提交，就重新审、重新写这一行。
 
 两个 workflow（核对逻辑都在 `release_ci.py`，单测 `test_release_ci.py` 在 `check.yml` 里跑）：
 
 - `verify-release.yml`：建好草稿以后手动触发 `gh workflow run verify-release.yml --repo ModAVD/ModAVD -f version=<版本>`。在 GitHub 的机器上下载草稿的附件、算 SHA-256，核：附件正好是两个 zip 和 `SHA256SUMS.txt`，和发版提交（草稿的目标，要在 `release/0.<N>` 上；tag 已在的要指向它）上的 `release/<版本>.SHA256SUMS.txt` 对上，GitHub 记的摘要也一样；Release 标题和说明（`release/<版本>.md`）对上；合并成这个提交、合进 `release/0.<N>` 的发版 PR 正好一个，正文的 `Reviewed-Head` 是这个 PR 的提交、树和合并提交相同。过了才发布。草稿只有能写仓库内容的令牌看得见，所以下载那个 job 是 `contents: write`，它不检出、不跑仓库里的代码，只用 `gh` 和 `sha256sum`，把哈希交给只读的核对 job。
-- `close-released-issues.yml`：网页上点发布（`release: published`）时自动跑，也可以 `gh workflow run close-released-issues.yml --repo ModAVD/ModAVD -f version=<版本>` 重跑。只用 `GITHUB_TOKEN`（`issues: write`，其余只读）。读 tag 所在提交上的 `release/<版本>.issues.json`，逐条核修它的 PR：ModAVDManager 的 PR 合并提交要在 `v<manager>` 这个 tag 里；ModAVD 的要是发版提交的祖先（GitHub 记的合并提交因为 main 改写过不在 main 上时，改按 main 上标题以「 (#号)」结尾、树相同的那一个提交，不是正好一个就跳过）；ModAVDE2E、ModAVDHostIME 合了就算；「仓库@提交」直接核这个提交。都过了的按 `kind` 关掉或评论（评论附发布页链接），去掉 `pending-release`；核不过的不动、留着标签，列在 job summary 里，下一版再核。重跑只做还没做的：评论里已经有发布链接的不再评论，关或评论失败的不去标签。发布时触发的是 tag 所在提交上的这个文件：发版分支在它合进 main 以前切的，发布时不会跑，要手动触发。
+- `close-released-issues.yml`：网页上点发布（`release: published`）时自动跑，也可以 `gh workflow run close-released-issues.yml --repo ModAVD/ModAVD -f version=<版本>` 重跑。只用 `GITHUB_TOKEN`（`issues: write`，其余只读）。读 tag 所在提交上的 `release/<版本>.issues.json`，逐条核修它的 PR：ModAVDManager 的 PR 合并提交要在 `v<manager>` 这个 tag 里；ModAVD 的要是发版提交的祖先（GitHub 记的合并提交因为 main 改写过不在 main 上时，改按 main 上标题以「 (#号)」结尾、树相同的那一个提交，不是正好一个就跳过）；ModAVDE2E、ModAVDHostIME 合了就算；「仓库@提交」直接核这个提交。都过了的按 `kind` 关掉或评论（评论附发布页链接），去掉 `0-pending-release`；核不过的不动、留着标签，列在 job summary 里，下一版再核。重跑只做还没做的：评论里已经有发布链接的不再评论，关或评论失败的不去标签。发布时触发的是 tag 所在提交上的这个文件：发版分支在它合进 main 以前切的，发布时不会跑，要手动触发。
 
 推三个源码仓库（ModAVDQemu、ModAVDGfxstream、ModAVDCrashpad）的 `release/0.<N>` 和 tag、换默认分支要能跨仓库写的凭据，还没上 CI，照旧在本机做。
 
@@ -165,7 +172,7 @@ pwsh -NoProfile -File tools/pubrel/release-pr.ps1 -PlanFile <清单.psd1> -BodyF
 - 主包根目录有 `modavd-manifest.json`：版本、构建号、上游版本、平台、最低 AUTO-MAS 版本，和包里其余每个文件的大小、SHA-256。`verify-zip` 核对主包与组包目录逐文件一致（带外层文件夹就报错）、清单与文件一一对应。
 - 源码总包 `ModAVD-0.33.0-sources.zip`（和平台无关，不带平台），用 7-Zip `-tzip -mx0 -mcu=on`，外层文件夹同名。内部源码归档保持原文件名和字节；另附内部 `SHA256SUMS.txt`。
 - 外层 `SHA256SUMS.txt` 只列主包和源码总包两个 ZIP。
-- `release-notes.md`：第一行机读注释，然后是更新公告（一行各组件的版本，和更新内容），再是分隔行 `<!-- modavd:github-only -->`，以下是下载表、源码说明。分隔行以上同步到 Mirror 酱、在 AUTO-MAS 里显示，限 4000 字，不能有哈希。
+- `release-notes.md`：第一行机读注释，然后是更新公告（一行各组件的版本，和更新内容），再是分隔行 `<!-- modavd:github-only -->`，以下是英文的「What's new」（同样的开头一行和更新内容）、下载表、源码说明。分隔行以上只有中文，同步到 Mirror 酱、在 AUTO-MAS 里显示，限 4000 字，不能有哈希。
 - `release-assets.json` 记录供仓库 CI 使用的大小与哈希。
 - `patches/`：要进发版提交的补丁。`series.json`、`BASE.md` 是发版克隆（`-Repository`）里那两份加上这一版，直接覆盖仓库里的：
   - 和已发布的某个系列仓库、基准、分支头都相同的，沿用那个目录（比如 Crashpad 一直是 `crashpad/module-version22`），不加新目录；它的导出放在 `work/patches-reused/` 给回放和 incoming 核对用，不在 `patches/` 里。
@@ -193,6 +200,7 @@ NOTICE.txt 里每个 `(package root)` 文件都要在包里。以后往包里加
 归档根目录另有本仓库 HEAD 的 `LICENSE`（`package/LICENSE`，AGPL-3.0 全文，核对 `AGPL_SHA256`）和 `NOTICE`（`config/own-sources-NOTICE.txt`：哪些是自研的、例外和第三方部分、各部分的公开位置）（`OWN_SOURCES_ROOT`）；
 时间戳、属主沿用 `git archive`，根目录两个文件取三个提交里最新的提交时间，可复现。`SOURCES.txt` 第 6 节写明各部分的 tag 和提交。
 `LICENSE`、`NOTICE` 有没提交的改动时预检就停。随包脚本本身就是源码，随主包原样发出，不进这个归档。
+带 `-InstallerApk` 时，源码总包另附第三方应用组件 InstallerX-Revived 26.09（GPL-3.0-only）的 `git archive` 归档 `InstallerX-Revived-26.09-816ea54141c4.tar.xz`，记入 `SOURCES.txt` 第 7 节。
 
 自研部分（管理器和命令行、执行桥、宿主输入法、随包脚本）按 AGPL-3.0-or-later 发布，公开位置：
 管理器 https://github.com/ModAVD/ModAVDManager，输入法 https://github.com/ModAVD/ModAVDHostIME，随包脚本（装执行桥的 `modavd-bridge.ps1`）https://github.com/ModAVD/ModAVD/tree/main/package，
@@ -234,7 +242,7 @@ python -I tools/pubrel/test_release.py --work <全新临时目录>
 python -I tools/pubrel/test_release_ci.py
 ```
 
-两条都在 CI（`check.yml`）里跑。第二条是两个发版 workflow 的核对逻辑（`release_ci.py`），用假的 GitHub，不连网：关 issue 的各种核不过（PR 没合、合并提交不在这一版或管理器 tag 里、main 改写后找不到或找到不止一个、不认识的仓库、还开着的 `comment`）、没有 `pending-release` 的不去标签、跳过的不动、重跑不重复评论、关或评论失败时留着标签再跑接着做、Release 没发布或没有 `issues.json` 就不动、`issues.json` 读 tag 所在提交上的那份、`issues.json` 的格式；核草稿的附件哈希、GitHub 摘要、附件多了少了、`SHA256SUMS.txt` 的内容、标题和说明、发版提交不在发版分支上、tag 指向别处、发版 PR 找不到、`Reviewed-Head` 没有或不止一行、不是 PR 的提交、树不同；分页的下一页链接不能离开 API。
+两条都在 CI（`check.yml`）里跑。第二条是两个发版 workflow 的核对逻辑（`release_ci.py`），用假的 GitHub，不连网：关 issue 的各种核不过（PR 没合、合并提交不在这一版或管理器 tag 里、main 改写后找不到或找到不止一个、不认识的仓库、还开着的 `comment`）、没有 `0-pending-release` 的不去标签、跳过的不动、重跑不重复评论、关或评论失败时留着标签再跑接着做、Release 没发布或没有 `issues.json` 就不动、`issues.json` 读 tag 所在提交上的那份、`issues.json` 的格式；核草稿的附件哈希、GitHub 摘要、附件多了少了、`SHA256SUMS.txt` 的内容、标题和说明、发版提交不在发版分支上、tag 指向别处、发版 PR 找不到、`Reviewed-Head` 没有或不止一行、不是 PR 的提交、树不同；分页的下一页链接不能离开 API。
 
 不需要维护者的私有规则：涉及私有规则的几项用测试里自造的规则。
-覆盖输出所有权、路径越界、incoming 在 `core.autocrlf=true` 的检出里也删得掉、补丁记录在已发布的 `series.json` / `BASE.md` 上追加（沿用目录、重跑不重复、重新打包）、公告长度在打包前就算出来、发版克隆不许落在受保护目录、ASCII / UTF-16 / UTF-8 / tar 隐私拦截、私有规则从仓库外加载（指了不存在就报错、没加载到发版扫描就停）、白名单边界、表格哈希/大小/重复/缺项、ZIP 原始反斜杠/内容错误、主包带了外层文件夹、清单缺漏或内容不符、版本号、公告的机读行/分隔行/长度/哈希、「更新内容」从各仓库 `changelog.d` 汇总（只取上一版以后新加的、补上加文件的 PR 编号、没有发版分支的组件不出条目、发过的文件改了或文件不合格一次报全、重跑留着手写的「说明」、版本号放不进去时不动文件）、公告里的组件版本行、组件仓库的 Release 短页、重新打包的组件版本号要等于这一版、changelog.json 的顺序和构建号（构建号和版本号可以不同）、许可证包缺 AGPL-3.0 全文或内容不对、带截图库时缺 LGPL-3.0 / GPL-3.0 全文或内容不对、固定的组件（APK 没固定的被拒、固定了没给或文件不在、内容不同；`components/` 以外一律不许钉，截图库和外壳也不钉；截图库和外壳要一起给、真打包时必须给）、公开来源的核对（管理器包或其中的 exe 和 tag 上的校验表不符、tag 不在、输入法 APK 没有 tag 列着、截图库的版本按发版分支头的 `CMakeLists.txt` 取、旧一版的 DLL 被拒、没有发版分支时按列着它的 tag 找、和那里的校验表不符或 tag / 校验表不在、发版克隆的 `package/` 有改动）、还没打 tag 的组件（取发版分支头、文件和那里的校验表不符或版本号不是这一版就停、打了 tag 以后认 tag、建草稿的那一轮不收）、随包脚本按原字节取出、`modavd-src` 的布局（根目录 LICENSE / NOTICE，各仓库各占一个文件夹，ModAVD 只有 `bridge/`）和可复现（`package/LICENSE` / `config/own-sources-NOTICE.txt` 有没提交的改动时这一项跳过）。
+覆盖输出所有权、路径越界、incoming 在 `core.autocrlf=true` 的检出里也删得掉、补丁记录在已发布的 `series.json` / `BASE.md` 上追加（沿用目录、重跑不重复、重新打包）、公告长度在打包前就算出来、发版克隆不许落在受保护目录、ASCII / UTF-16 / UTF-8 / tar 隐私拦截、私有规则从仓库外加载（指了不存在就报错、没加载到发版扫描就停）、白名单边界、表格哈希/大小/重复/缺项、ZIP 原始反斜杠/内容错误、主包带了外层文件夹、清单缺漏或内容不符、版本号、公告的机读行/分隔行/长度/哈希、「更新内容」从各仓库 `changelog.d` 汇总（只取上一版以后新加的、上一版按版本号找（发版 tag 不在 main 的历史上、早期的 `v37.2.10-masNN` 和带后缀的 tag 不算、比上一版新的 tag 不在这个提交上就停）、版本号不是这一版的组件不出条目、中英两行都要有、英文只在分隔行以下也不算进 4000 字、补上加文件的 PR 编号、没有发版分支的组件不出条目、发过的文件改了或文件不合格一次报全、重跑留着手写的「说明」、版本号放不进去时不动文件）、公告里的组件版本行、组件仓库的 Release 短页、重新打包的组件版本号要等于这一版、changelog.json 的顺序和构建号（构建号和版本号可以不同）、许可证包缺 AGPL-3.0 全文或内容不对、带截图库时缺 LGPL-3.0 / GPL-3.0 全文或内容不对、固定的组件（APK 没固定的被拒、固定了没给或文件不在、内容不同；`components/` 以外一律不许钉，截图库和外壳也不钉；截图库和外壳要一起给、真打包时必须给）、公开来源的核对（管理器包或其中的 exe 和 tag 上的校验表不符、tag 不在、输入法 APK 没有 tag 列着、截图库的版本按发版分支头的 `CMakeLists.txt` 取、旧一版的 DLL 被拒、没有发版分支时按列着它的 tag 找、和那里的校验表不符或 tag / 校验表不在、发版克隆的 `package/` 有改动）、还没打 tag 的组件（取发版分支头、文件和那里的校验表不符或版本号不是这一版就停、打了 tag 以后认 tag、建草稿的那一轮不收）、随包脚本按原字节取出、`modavd-src` 的布局（根目录 LICENSE / NOTICE，各仓库各占一个文件夹，ModAVD 只有 `bridge/`）和可复现（`package/LICENSE` / `config/own-sources-NOTICE.txt` 有没提交的改动时这一项跳过）。

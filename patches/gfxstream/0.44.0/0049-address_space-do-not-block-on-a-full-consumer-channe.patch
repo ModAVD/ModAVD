@@ -1,0 +1,64 @@
+From db070f633d6ad490d5dc7d383517466eda0e78d2 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 17:23:39 +0100
+Subject: [PATCH 049/104] address_space: do not block on a full consumer
+ channel when destroying
+
+~AddressSpaceGraphicsContext runs on a vCPU thread with the global lock
+held and queued Exit with the blocking MessageChannel::send(). The
+channel holds 4 messages, and RingStream only takes one when it is about
+to sleep. While it busy-waits, for example for the rest of a large
+transfer whose guest process was killed, it takes none, and the guest's
+ASG_NOTIFY_AVAILABLE pings can fill the channel. send() then waits
+forever before destroy() is reached, so RingStream's exit request (set
+in RenderThread::waitForFinished()) is never set either.
+
+Queue Exit with trySend() and, while the channel is full, drop the
+oldest queued message with tryReceive(). The consumer is being
+destroyed, so a lost Wakeup or snapshot message does not matter. Only
+switching to trySend() would not be enough: the consumer could drain
+the Wakeups and go to sleep before destroy() sets the exit request, and
+nothing would wake it. Stop if the channel was stopped.
+
+The emulator build uses its own copy of this file (external/qemu
+android/android-emu/android/emulation/address_space_graphics.cpp),
+which gets the same change.
+
+Test: syntax-only compile with the flags of the release build.
+
+Refs ModAVD/ModAVD#297
+
+Change-Id: Ia73ab9b6e3a980dfc71a1219f29b457bca6d1933
+---
+ host/address_space/address_space_graphics.cpp | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/host/address_space/address_space_graphics.cpp b/host/address_space/address_space_graphics.cpp
+index 4988f43c..cda71b04 100644
+--- a/host/address_space/address_space_graphics.cpp
++++ b/host/address_space/address_space_graphics.cpp
+@@ -664,7 +664,23 @@ AddressSpaceGraphicsContext::AddressSpaceGraphicsContext(
+ AddressSpaceGraphicsContext::~AddressSpaceGraphicsContext() {
+     if (mCurrentConsumer) {
+         mExiting = 1;
+-        mConsumerMessages.send(ConsumerCommand::Exit);
++        // This runs on a vCPU thread with the global lock held, so it must
++        // not block. The channel holds 4 messages and the consumer only
++        // takes them when it is about to sleep; while it busy-waits (e.g.
++        // for the rest of a large transfer whose sender was killed) the
++        // guest's Wakeup pings can fill it, and a blocking send() would
++        // wait forever before destroy() can tell the consumer to leave.
++        // Drop the oldest queued message until Exit fits: the consumer is
++        // being destroyed, so a lost Wakeup or snapshot message no longer
++        // matters, and Exit has to be queued in case the consumer drains
++        // the channel and goes to sleep before destroy() asks it to exit.
++        ConsumerCommand dropped;
++        while (!mConsumerMessages.trySend(ConsumerCommand::Exit)) {
++            if (mConsumerMessages.isStopped()) {
++                break;
++            }
++            mConsumerMessages.tryReceive(&dropped);
++        }
+         mConsumerInterface.destroy(mCurrentConsumer);
+     }
+ 

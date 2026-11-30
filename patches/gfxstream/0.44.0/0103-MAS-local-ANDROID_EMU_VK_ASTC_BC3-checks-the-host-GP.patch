@@ -1,0 +1,377 @@
+From f438d4d41326acbbb474ac6c7b9ce86e22e64c3b Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 29 Nov 2026 02:23:12 +0100
+Subject: [PATCH 103/104] MAS local: ANDROID_EMU_VK_ASTC_BC3 checks the host
+ GPU first, RGBA8 if it lacks something
+
+MAS local (ModAVD/ModAVD#254).
+
+=1 and =2 used the BC3 path on any host. astc_to_bc3.comp needs SPIR-V
+1.3 (Vulkan 1.1), the GroupNonUniform, GroupNonUniformShuffle and
+GroupNonUniformClustered capabilities (what its SPIR-V declares) in
+compute shaders, and subgroups of at least 16 lanes: 16 consecutive lanes
+are one 4x4 block (subgroupClustered*(..., 16), subgroupShuffle), so
+smaller subgroups give wrong blocks. The output image is BC3 with STORAGE
+through EXTENDED_USAGE and BLOCK_TEXEL_VIEW_COMPATIBLE, written through
+R32G32B32A32_UINT storage views; a host that cannot create that fails
+vkCreateImage, which goes back to the guest. Review of mas/bc3-safe-254,
+P2-2: to be done before turning it on by default.
+
+initFeatures() now gathers those (queryAstcBc3HostCaps: subgroup
+properties and, with Vulkan 1.3 or VK_EXT_subgroup_size_control, the
+minimum subgroup size; textureCompressionBC as reported; the optimal
+tiling features of BC3_UNORM, BC3_SRGB and R32G32B32A32_UINT;
+vkGetPhysicalDeviceImageFormatProperties for the output image as
+getOutputCreateInfo() makes it) and astcBc3MissingHostSupport() says what
+is missing. If anything is, the mode is set to 0 and one warning line
+lists all of it; otherwise one info line with the subgroup size and the
+BC3 features. =2 needs BC3_SRGB only, =1 both formats.
+
+A driver that may run compute shaders with fewer than 16 lanes
+(minSubgroupSize < 16, e.g. Intel's 8) is refused too, although for
+SPIR-V 1.3 without the varying-size flag the builtin should equal
+subgroupSize; this is the conservative side until it is tested on such a
+GPU (a required subgroup size would lift it).
+
+Test: the RTX 4070 SUPER-like host passes both modes, Off needs nothing,
+an unknown minimum and subgroups of 64 pass, =2 does not need BC3_UNORM;
+each missing piece alone (versions, subgroup properties, size 8 / 4,
+compute stage, basic / shuffle / clustered, minimum 8,
+textureCompressionBC, filtered sampling, transfer, the image query,
+R32G32B32A32_UINT storage) refuses both modes and is named; several are
+all listed on one line. 29/29 pass, built by hand with the release flags;
+vk_common_operations.cpp passes a syntax-only compile with the build's
+flags. Not run in the emulator.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: I9535b42902a6ac29d17e701812215e97a84bdb3e
+---
+ .../emulated_textures/astc_bc3_policy.cpp     | 53 +++++++++++
+ .../emulated_textures/astc_bc3_policy.h       | 35 +++++++
+ .../astc_bc3_policy_unittest.cpp              | 89 ++++++++++++++++++
+ host/vulkan/vk_common_operations.cpp          | 94 +++++++++++++++++++
+ 4 files changed, 271 insertions(+)
+
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.cpp b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+index 6f7faea8..2d620679 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+@@ -291,6 +291,59 @@ bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode) {
+     return false;
+ }
+ 
++std::string astcBc3MissingHostSupport(AstcBc3Mode mode, const AstcBc3HostCaps& caps) {
++    if (mode == AstcBc3Mode::Off) return "";
++    std::string missing;
++    auto add = [&missing](const std::string& what) {
++        if (!missing.empty()) missing += "; ";
++        missing += what;
++    };
++    if (caps.instanceApiVersion < VK_API_VERSION_1_1 || caps.deviceApiVersion < VK_API_VERSION_1_1) {
++        add("Vulkan 1.1 instance and device");
++    }
++    if (!caps.subgroupPropertiesKnown) {
++        add("subgroup properties (vkGetPhysicalDeviceProperties2)");
++    } else {
++        if (caps.subgroupSize < 16) {
++            add("subgroupSize >= 16 (have " + std::to_string(caps.subgroupSize) + ")");
++        }
++        if (!(caps.subgroupStages & VK_SHADER_STAGE_COMPUTE_BIT)) add("subgroups in compute");
++        const struct {
++            VkSubgroupFeatureFlags bit;
++            const char* name;
++        } ops[] = {{VK_SUBGROUP_FEATURE_BASIC_BIT, "basic"},
++                   {VK_SUBGROUP_FEATURE_SHUFFLE_BIT, "shuffle"},
++                   {VK_SUBGROUP_FEATURE_CLUSTERED_BIT, "clustered"}};
++        for (const auto& op : ops) {
++            if (!(caps.subgroupOperations & op.bit)) {
++                add(std::string("subgroup ") + op.name + " operations");
++            }
++        }
++    }
++    if (caps.minSubgroupSize != 0 && caps.minSubgroupSize < 16) {
++        add("compute subgroups of at least 16 lanes (minSubgroupSize " +
++            std::to_string(caps.minSubgroupSize) + ")");
++    }
++    if (!caps.textureCompressionBC) add("textureCompressionBC");
++    constexpr VkFormatFeatureFlags kBc3Features =
++        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
++        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
++    if ((caps.bc3SrgbFeatures & kBc3Features) != kBc3Features) {
++        add("BC3_SRGB sampled, filtered and copied");
++    }
++    if (!caps.bc3SrgbImage) add("BC3_SRGB storage + block texel view images");
++    if (mode == AstcBc3Mode::All) {
++        if ((caps.bc3UnormFeatures & kBc3Features) != kBc3Features) {
++            add("BC3_UNORM sampled, filtered and copied");
++        }
++        if (!caps.bc3UnormImage) add("BC3_UNORM storage + block texel view images");
++    }
++    if (!(caps.rgba32uiFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
++        add("R32G32B32A32_UINT storage images");
++    }
++    return missing;
++}
++
+ bool parseAstcBc3ExcludeEdges(const std::string& value, bool* exclude) {
+     *exclude = value == "1";
+     return value.empty() || value == "0" || value == "1";
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.h b/host/vulkan/emulated_textures/astc_bc3_policy.h
+index 8a0bfea1..c7ade6d2 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.h
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.h
+@@ -139,6 +139,41 @@ inline uint32_t astcBc3SourceTexel(uint32_t pos, uint32_t size) {
+     return pos < size ? pos : size - 1;
+ }
+ 
++// What the host GPU offers that the BC3 path needs, gathered once at startup
++// (VkEmulation::initFeatures) before ANDROID_EMU_VK_ASTC_BC3=1 / =2 takes effect.
++struct AstcBc3HostCaps {
++    uint32_t instanceApiVersion = 0;  // the instance the emulation created
++    uint32_t deviceApiVersion = 0;    // VkPhysicalDeviceProperties::apiVersion
++    // VkPhysicalDeviceSubgroupProperties (needs vkGetPhysicalDeviceProperties2 and Vulkan 1.1)
++    bool subgroupPropertiesKnown = false;
++    uint32_t subgroupSize = 0;
++    VkShaderStageFlags subgroupStages = 0;
++    VkSubgroupFeatureFlags subgroupOperations = 0;
++    // VkPhysicalDeviceSubgroupSizeControlProperties::minSubgroupSize, 0 if not known (no
++    // VK_EXT_subgroup_size_control and not Vulkan 1.3).
++    uint32_t minSubgroupSize = 0;
++    bool textureCompressionBC = false;  // VkPhysicalDeviceFeatures, as reported
++    // optimalTilingFeatures of BC3_UNORM / BC3_SRGB and of R32G32B32A32_UINT (the write view)
++    VkFormatFeatureFlags bc3UnormFeatures = 0;
++    VkFormatFeatureFlags bc3SrgbFeatures = 0;
++    VkFormatFeatureFlags rgba32uiFeatures = 0;
++    // vkGetPhysicalDeviceImageFormatProperties() succeeds for the output image as
++    // CompressedImageInfo creates it: 2D, optimal, SAMPLED | TRANSFER_SRC | TRANSFER_DST |
++    // STORAGE, MUTABLE_FORMAT | EXTENDED_USAGE | BLOCK_TEXEL_VIEW_COMPATIBLE.
++    bool bc3UnormImage = false;
++    bool bc3SrgbImage = false;
++};
++
++// Empty if the BC3 path can run on this host in `mode`, otherwise what is missing ("; "
++// separated, for the log line). What astc_to_bc3.comp needs: SPIR-V 1.3 (Vulkan 1.1), the
++// GroupNonUniform, GroupNonUniformShuffle and GroupNonUniformClustered capabilities in compute
++// shaders, and subgroups of at least 16 lanes, always (clusters of 16 lanes are one 4x4 block;
++// a driver that may run compute shaders with fewer lanes, minSubgroupSize < 16, is refused too).
++// What the output image needs: BC3 sampled with linear filtering and copied, BC3 images that
++// can be created STORAGE + EXTENDED_USAGE + BLOCK_TEXEL_VIEW_COMPATIBLE, and R32G32B32A32_UINT
++// storage images. =2 only uses BC3_SRGB, =1 both BC3 formats; Off needs nothing.
++std::string astcBc3MissingHostSupport(AstcBc3Mode mode, const AstcBc3HostCaps& caps);
++
+ // Parses ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES: empty and "0" give false, "1" true. Returns false
+ // (and sets false) for a value it does not know.
+ bool parseAstcBc3ExcludeEdges(const std::string& value, bool* exclude);
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+index 7da2abf8..f4962d0a 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -883,6 +883,95 @@ TEST(AstcBc3Policy, Etc2AndEacAreNeverTranscoded) {
+     }
+ }
+ 
++// Roughly what the RTX 4070 SUPER here reports (subgroup size control: 32..32).
++AstcBc3HostCaps goodHost() {
++    AstcBc3HostCaps c;
++    c.instanceApiVersion = VK_API_VERSION_1_1;
++    c.deviceApiVersion = VK_API_VERSION_1_3;
++    c.subgroupPropertiesKnown = true;
++    c.subgroupSize = 32;
++    c.subgroupStages = VK_SHADER_STAGE_ALL;
++    c.subgroupOperations = 0xff;
++    c.minSubgroupSize = 32;
++    c.textureCompressionBC = true;
++    const VkFormatFeatureFlags bc =
++        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
++        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
++        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
++    c.bc3UnormFeatures = bc;
++    c.bc3SrgbFeatures = bc;
++    c.rgba32uiFeatures = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
++    c.bc3UnormImage = true;
++    c.bc3SrgbImage = true;
++    return c;
++}
++
++TEST(AstcBc3Policy, HostCheck) {
++    EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::All, goodHost()), "");
++    EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::ColorOnly, goodHost()), "");
++    // Off needs nothing, not even a GPU that has anything.
++    EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::Off, AstcBc3HostCaps{}), "");
++    // An unknown minimum (no subgroup size control) is fine; subgroups of 64 are fine.
++    auto c = goodHost();
++    c.minSubgroupSize = 0;
++    c.subgroupSize = 64;
++    EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::ColorOnly, c), "");
++    // =2 never makes a BC3_UNORM image.
++    c = goodHost();
++    c.bc3UnormFeatures = 0;
++    c.bc3UnormImage = false;
++    EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::ColorOnly, c), "");
++    EXPECT_NE(astcBc3MissingHostSupport(AstcBc3Mode::All, c).find("BC3_UNORM"), std::string::npos);
++
++    // Each missing piece alone refuses both modes and names itself.
++    struct Case {
++        const char* expect;
++        void (*breakIt)(AstcBc3HostCaps*);
++    };
++    const Case cases[] = {
++        {"Vulkan 1.1", [](AstcBc3HostCaps* h) { h->instanceApiVersion = VK_API_VERSION_1_0; }},
++        {"Vulkan 1.1", [](AstcBc3HostCaps* h) { h->deviceApiVersion = VK_API_VERSION_1_0; }},
++        {"subgroup properties", [](AstcBc3HostCaps* h) { h->subgroupPropertiesKnown = false; }},
++        {"subgroupSize >= 16 (have 8)", [](AstcBc3HostCaps* h) { h->subgroupSize = 8; }},
++        {"subgroupSize >= 16 (have 4)", [](AstcBc3HostCaps* h) { h->subgroupSize = 4; }},
++        {"subgroups in compute",
++         [](AstcBc3HostCaps* h) { h->subgroupStages = VK_SHADER_STAGE_FRAGMENT_BIT; }},
++        {"subgroup basic",
++         [](AstcBc3HostCaps* h) { h->subgroupOperations &= ~VK_SUBGROUP_FEATURE_BASIC_BIT; }},
++        {"subgroup shuffle",
++         [](AstcBc3HostCaps* h) { h->subgroupOperations &= ~VK_SUBGROUP_FEATURE_SHUFFLE_BIT; }},
++        {"subgroup clustered",
++         [](AstcBc3HostCaps* h) { h->subgroupOperations &= ~VK_SUBGROUP_FEATURE_CLUSTERED_BIT; }},
++        {"minSubgroupSize 8", [](AstcBc3HostCaps* h) { h->minSubgroupSize = 8; }},
++        {"textureCompressionBC", [](AstcBc3HostCaps* h) { h->textureCompressionBC = false; }},
++        {"BC3_SRGB sampled",
++         [](AstcBc3HostCaps* h) {
++             h->bc3SrgbFeatures &= ~VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++         }},
++        {"BC3_SRGB sampled",
++         [](AstcBc3HostCaps* h) { h->bc3SrgbFeatures &= ~VK_FORMAT_FEATURE_TRANSFER_DST_BIT; }},
++        {"BC3_SRGB storage", [](AstcBc3HostCaps* h) { h->bc3SrgbImage = false; }},
++        {"R32G32B32A32_UINT", [](AstcBc3HostCaps* h) { h->rgba32uiFeatures = 0; }},
++    };
++    for (const auto& k : cases) {
++        for (AstcBc3Mode mode : {AstcBc3Mode::All, AstcBc3Mode::ColorOnly}) {
++            auto h = goodHost();
++            k.breakIt(&h);
++            const std::string missing = astcBc3MissingHostSupport(mode, h);
++            EXPECT_NE(missing.find(k.expect), std::string::npos)
++                << k.expect << " / got: " << missing;
++        }
++    }
++    // Several at once are all listed, "; " separated (one log line).
++    AstcBc3HostCaps none;
++    const std::string all = astcBc3MissingHostSupport(AstcBc3Mode::All, none);
++    for (const char* what : {"Vulkan 1.1", "subgroup properties", "textureCompressionBC",
++                             "BC3_SRGB", "BC3_UNORM", "R32G32B32A32_UINT"}) {
++        EXPECT_NE(all.find(what), std::string::npos) << what;
++    }
++    EXPECT_NE(all.find("; "), std::string::npos);
++}
++
+ TEST(AstcBc3Policy, ImageDescFromCreateInfo) {
+     const VkFormat viewFormats[] = {VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_FORMAT_ASTC_4x4_UNORM_BLOCK};
+     VkImageFormatListCreateInfo list = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, 2,
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index deb61f23..5109ae92 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -1716,6 +1716,77 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+     return emulation;
+ }
+ 
++// MAS local (ModAVD/ModAVD#254): what astcBc3MissingHostSupport() looks at.
++static AstcBc3HostCaps queryAstcBc3HostCaps(
++    VulkanDispatch* ivk, VkPhysicalDevice physicalDevice,
++    PFN_vkGetPhysicalDeviceProperties2KHR getProperties2, uint32_t instanceApiVersion,
++    const VkPhysicalDeviceProperties& props,
++    const std::vector<VkExtensionProperties>& deviceExtensions) {
++    AstcBc3HostCaps caps;
++    caps.instanceApiVersion = instanceApiVersion;
++    caps.deviceApiVersion = props.apiVersion;
++    if (getProperties2 && instanceApiVersion >= VK_API_VERSION_1_1 &&
++        props.apiVersion >= VK_API_VERSION_1_1) {
++        VkPhysicalDeviceProperties2 props2 = {
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
++        };
++        VkPhysicalDeviceSubgroupProperties subgroup = {
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
++        };
++        VkPhysicalDeviceSubgroupSizeControlProperties sizeControl = {
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
++        };
++        // Chained by hand: vk_append_struct() only knows the structs registered in
++        // vk_struct_id.h, and the size control one is not.
++        props2.pNext = &subgroup;
++        const bool sizeControlKnown =
++            props.apiVersion >= VK_API_VERSION_1_3 ||
++            vk_util::extensionSupported(deviceExtensions,
++                                        VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
++        if (sizeControlKnown) {
++            subgroup.pNext = &sizeControl;
++        }
++        getProperties2(physicalDevice, &props2);
++        caps.subgroupPropertiesKnown = true;
++        caps.subgroupSize = subgroup.subgroupSize;
++        caps.subgroupStages = subgroup.supportedStages;
++        caps.subgroupOperations = subgroup.supportedOperations;
++        if (sizeControlKnown) caps.minSubgroupSize = sizeControl.minSubgroupSize;
++    }
++    VkPhysicalDeviceFeatures features = {};
++    ivk->vkGetPhysicalDeviceFeatures(physicalDevice, &features);
++    caps.textureCompressionBC = features.textureCompressionBC == VK_TRUE;
++    VkFormatProperties formatProps = {};
++    ivk->vkGetPhysicalDeviceFormatProperties(physicalDevice, VK_FORMAT_BC3_UNORM_BLOCK,
++                                             &formatProps);
++    caps.bc3UnormFeatures = formatProps.optimalTilingFeatures;
++    formatProps = {};
++    ivk->vkGetPhysicalDeviceFormatProperties(physicalDevice, VK_FORMAT_BC3_SRGB_BLOCK,
++                                             &formatProps);
++    caps.bc3SrgbFeatures = formatProps.optimalTilingFeatures;
++    formatProps = {};
++    ivk->vkGetPhysicalDeviceFormatProperties(physicalDevice, VK_FORMAT_R32G32B32A32_UINT,
++                                             &formatProps);
++    caps.rgba32uiFeatures = formatProps.optimalTilingFeatures;
++    // The output image as CompressedImageInfo::getOutputCreateInfo() makes it for a BC3 image
++    // with =2's guest usage. EXTENDED_USAGE needs Vulkan 1.1 (maintenance2) to be queried.
++    if (instanceApiVersion >= VK_API_VERSION_1_1 && props.apiVersion >= VK_API_VERSION_1_1) {
++        auto imageOk = [&](VkFormat format) {
++            VkImageFormatProperties imageProps = {};
++            return ivk->vkGetPhysicalDeviceImageFormatProperties(
++                       physicalDevice, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
++                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
++                       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
++                           VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT,
++                       &imageProps) == VK_SUCCESS;
++        };
++        caps.bc3UnormImage = imageOk(VK_FORMAT_BC3_UNORM_BLOCK);
++        caps.bc3SrgbImage = imageOk(VK_FORMAT_BC3_SRGB_BLOCK);
++    }
++    return caps;
++}
++
+ void VkEmulation::initFeatures(Features features) {
+     std::lock_guard<std::mutex> lock(mMutex);
+ 
+@@ -1767,6 +1838,29 @@ void VkEmulation::initFeatures(Features features) {
+         if (!parseAstcBc3Mode(value, &mode)) {
+             GFXSTREAM_WARNING("MAS: ignoring ANDROID_EMU_VK_ASTC_BC3=%s", value.c_str());
+         }
++        // Before any BC3 image: a host that cannot run astc_to_bc3.comp or hold its output
++        // would get wrong pictures or failed vkCreateImage calls, so it gets RGBA8 for all.
++        if (mode != AstcBc3Mode::Off) {
++            const AstcBc3HostCaps caps = queryAstcBc3HostCaps(
++                mIvk, mPhysicalDevice,
++                mInstanceSupportsGetPhysicalDeviceProperties2 ? mGetPhysicalDeviceProperties2Func
++                                                              : nullptr,
++                mVulkanApiVersionInUse, mDeviceInfo.physdevProps, mDeviceInfo.extensions);
++            const std::string missing = astcBc3MissingHostSupport(mode, caps);
++            if (!missing.empty()) {
++                GFXSTREAM_WARNING(
++                    "MAS: ANDROID_EMU_VK_ASTC_BC3=%s not used, this GPU lacks: %s. Every ASTC "
++                    "image is decoded to RGBA8.",
++                    value.c_str(), missing.c_str());
++                mode = AstcBc3Mode::Off;
++            } else {
++                GFXSTREAM_INFO(
++                    "MAS: ASTC BC3 host check passed (subgroupSize=%u minSubgroupSize=%u "
++                    "ops=0x%x BC3_SRGB=0x%x BC3_UNORM=0x%x)",
++                    caps.subgroupSize, caps.minSubgroupSize, caps.subgroupOperations,
++                    caps.bc3SrgbFeatures, caps.bc3UnormFeatures);
++            }
++        }
+         GpuDecompressionPipelineManager::setAstcBc3Mode(mode);
+         // The way back for the edge blocks (astc_bc3_policy.h, AstcBc3Options).
+         const std::string edges =

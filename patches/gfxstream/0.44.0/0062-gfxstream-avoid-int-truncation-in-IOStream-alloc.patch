@@ -1,0 +1,98 @@
+From 8e45669cbbe2016c6972749bdb7a3c4013afb6bd Mon Sep 17 00:00:00 2001
+From: Bo Hu <bohu@google.com>
+Date: Tue, 13 Oct 2026 16:08:08 -0700
+Subject: [PATCH 062/104] gfxstream: avoid int truncation in IOStream::alloc
+
+Use size_t instead of int for allocLen in IOStream::alloc(size_t len)
+so allocations >= 2 GiB are not truncated to a negative int and
+sign-extended when passed to allocBuffer(size_t) and assigned to
+m_bufsize / m_free.
+
+Bug: 511890672
+Test: bazel test //host:gfxstream_unittest --test_filter=*AllocDoesNotTruncateSizeToInt*
+Change-Id: I283db02e93d39f13a40f734924a47196d9af3857
+(cherry picked from commit 93c4e787d1c18c14a6dec24b599ad4e825ac9c84)
+---
+ host/BUILD.bazel                              |  1 +
+ host/gfxstream_unittest.cpp                   | 34 +++++++++++++++++++
+ .../include/gfxstream/host/iostream.h         |  4 +--
+ 3 files changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/host/BUILD.bazel b/host/BUILD.bazel
+index 13b06d2b..f08332d5 100644
+--- a/host/BUILD.bazel
++++ b/host/BUILD.bazel
+@@ -277,6 +277,7 @@ cc_test(
+         ":gfxstream_backend_shared",
+         ":gfxstream_backend_static",
+         "//common/base:gfxstream_common_base",
++        "//host/iostream:gfxstream_host_iostream",
+         "//host/testlibs/oswindow:gfxstream_oswindow_test_support",
+         "//host/testlibs/support:gfxstream_host_testing_support",
+         "@com_google_googletest//:gtest",
+diff --git a/host/gfxstream_unittest.cpp b/host/gfxstream_unittest.cpp
+index 788e92ba..788452ee 100644
+--- a/host/gfxstream_unittest.cpp
++++ b/host/gfxstream_unittest.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include <vector>
+ 
++#include "gfxstream/host/iostream.h"
+ #include "gfxstream/host/testing/OSWindow.h"
+ #include "gfxstream/system/System.h"
+ #include "gfxstream/virtio-gpu-gfxstream-renderer-unstable.h"
+@@ -256,3 +257,36 @@ TEST_F(GfxStreamBackendTest, RenderThreadTracking) {
+     EXPECT_EQ(stream_renderer_get_metrics(&metrics), 0);
+     EXPECT_EQ(metrics.render_thread_count, initialRenderThreads);
+ }
++
++namespace {
++class FakeIOStream : public gfxstream::IOStream {
++   public:
++    explicit FakeIOStream(size_t bufSize) : IOStream(bufSize) {}
++
++    void* allocBuffer(size_t minSize) override {
++        lastRequestedMinSize = minSize;
++        return &dummyByte;
++    }
++    int commitBuffer(size_t size) override { return 0; }
++    int writeFully(const void* buf, size_t len) override { return 0; }
++    const unsigned char* readFully(void* buf, size_t len) override { return nullptr; }
++    void* getDmaForReading(uint64_t guest_paddr) override { return nullptr; }
++    void unlockDma(uint64_t guest_paddr) override {}
++
++    size_t lastRequestedMinSize = 0;
++    unsigned char dummyByte = 0;
++
++   protected:
++    const unsigned char* readRaw(void* buf, size_t* inout_len) override { return nullptr; }
++    void onSave(gfxstream::Stream* stream) override {}
++    unsigned char* onLoad(gfxstream::Stream* stream) override { return nullptr; }
++};
++}  // namespace
++
++TEST(IOStreamTest, AllocDoesNotTruncateSizeToInt) {
++    FakeIOStream stream(16);
++    const size_t largeLen = 0x80000004ULL;
++    unsigned char* ptr = stream.alloc(largeLen);
++    EXPECT_NE(ptr, nullptr);
++    EXPECT_EQ(stream.lastRequestedMinSize, largeLen);
++}
+diff --git a/host/iostream/include/gfxstream/host/iostream.h b/host/iostream/include/gfxstream/host/iostream.h
+index c423f832..1b5b2b6c 100644
+--- a/host/iostream/include/gfxstream/host/iostream.h
++++ b/host/iostream/include/gfxstream/host/iostream.h
+@@ -56,10 +56,10 @@ public:
+         }
+ 
+         if (!m_buf || len > m_bufsize) {
+-            int allocLen = m_bufsize < len ? len : m_bufsize;
++            size_t allocLen = m_bufsize < len ? len : m_bufsize;
+             m_buf = (unsigned char *)allocBuffer(allocLen);
+             if (!m_buf) {
+-                GFXSTREAM_ERROR("Alloc (%u bytes) failed\n", allocLen);
++                GFXSTREAM_ERROR("Alloc (%zu bytes) failed\n", allocLen);
+                 return NULL;
+             }
+             m_bufsize = m_free = allocLen;

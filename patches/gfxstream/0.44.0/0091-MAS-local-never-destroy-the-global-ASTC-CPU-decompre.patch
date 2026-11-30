@@ -1,0 +1,49 @@
+From ff45047d729c4610052e9a7789ed35477fc3b6a5 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 23:22:30 +0100
+Subject: [PATCH 091/104] MAS local: never destroy the global ASTC CPU
+ decompressor
+
+AstcCpuDecompressor::get() is a function-local static, so its
+destructor runs among the DLL's static destructors at process exit. It
+takes the decompressor's mutex to stop the eviction thread and the
+worker threads. On Windows, ExitProcess ends every other thread first;
+if one of them was ended while holding that mutex (the eviction thread
+freeing contexts, or a render thread in decompress()), the destructor
+waits for it forever and the emulator does not exit. The singleton is
+created at every boot (renderControl asks for it when the guest queries
+the GL extensions), so the eviction thread is always there.
+
+The global instance is now allocated with new and never destroyed: the
+threads and the memory go with the process. Instances made with
+create() (tests) are destroyed as before.
+
+Test: astc_unittests 7/7 pass (they use create()).
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Id6e3b0ed24815eaedb94fb7bbee6fd60c08bb90d
+---
+ host/compressed_textures/astc_cpu_decompressor_impl.cpp | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/host/compressed_textures/astc_cpu_decompressor_impl.cpp b/host/compressed_textures/astc_cpu_decompressor_impl.cpp
+index fdc02d28..c4f702f4 100644
+--- a/host/compressed_textures/astc_cpu_decompressor_impl.cpp
++++ b/host/compressed_textures/astc_cpu_decompressor_impl.cpp
+@@ -416,8 +416,13 @@ AstcCpuDecompressorOptions globalOptions() {
+ }  // namespace
+ 
+ AstcCpuDecompressor& AstcCpuDecompressor::get() {
+-    static AstcCpuDecompressorImpl instance(globalOptions());
+-    return instance;
++    // MAS local (ModAVD/ModAVD#254): never destroyed. Its destructor waits for the eviction and
++    // worker threads under mMutex, and at process exit Windows ends all other threads before the
++    // static destructors run: a thread ended while holding mMutex (the eviction thread freeing
++    // contexts, or a render thread in decompress()) would make the exit hang. The threads and
++    // the memory go with the process.
++    static AstcCpuDecompressorImpl* const instance = new AstcCpuDecompressorImpl(globalOptions());
++    return *instance;
+ }
+ 
+ std::unique_ptr<AstcCpuDecompressor> AstcCpuDecompressor::create(

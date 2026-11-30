@@ -50,6 +50,25 @@ class ReleaseChecks(unittest.TestCase):
         finally:
             privacy.use_rules(previous)
 
+    def test_patch_platforms_from_changed_paths(self):
+        root = self.folder()
+        windows = root / "windows.patch"
+        windows.write_text("diff --git a/block/file-win32.c b/block/file-win32.c\n", encoding="utf-8")
+        generic = root / "generic.patch"
+        generic.write_text("diff --git a/ui/console.c b/ui/console.c\n", encoding="utf-8")
+        self.assertEqual(release.patch_platforms(windows), ["windows"])
+        self.assertEqual(release.patch_platforms(generic), ["all"])
+
+    def test_platform_summary_in_fixed_order(self):
+        """patches/BASE.md writes a series with both kinds as `windows / all`, whichever patch comes first (the
+        0.44.0 gfxstream series starts with an `all` patch and came out as `all / windows`)."""
+        self.assertEqual(release.platform_summary([["all"], ["windows"], ["all"]]), "windows / all")
+        self.assertEqual(release.platform_summary([["windows"], ["all"]]), "windows / all")
+        self.assertEqual(release.platform_summary([["linux"], ["macos"], ["all"], ["windows", "macos"]]),
+                         "windows / all / macos / linux")
+        self.assertEqual(release.platform_summary([["all"], ["all"]]), "all")
+        self.assertEqual(release.platform_summary([["windows"]]), "windows")
+
     def test_relative_paths_cannot_escape(self):
         for value in ["../other", "a/../../other", "C:/source", "/source", "a\\other"]:
             with self.assertRaises(ValueError):
@@ -608,17 +627,28 @@ class ReleaseChecks(unittest.TestCase):
         launcher.write_bytes(b"launcher")
         ime = path / release.IME_APK
         ime.write_bytes(b"ime")
+        installer = path / release.INSTALLER_APK
+        installer.write_bytes(b"installer")
         pins = path / "components.SHA256SUMS.txt"
         line = lambda f, name: release.sha(f) + "  components/" + name + "\n"
         pins.write_text(line(launcher, launcher.name), encoding="utf-8")
-        without = SimpleNamespace(apk=str(launcher), ime_apk="")
-        with_ime = SimpleNamespace(apk=str(launcher), ime_apk=str(ime))
+        without = SimpleNamespace(apk=str(launcher), ime_apk="", installer_apk="")
+        with_ime = SimpleNamespace(apk=str(launcher), ime_apk=str(ime), installer_apk="")
+        with_installer = SimpleNamespace(apk=str(launcher), ime_apk=str(ime), installer_apk=str(installer))
         self.assertEqual(list(release.pinned_components(without, pins)), ["components/" + launcher.name])
         # shipping an APK nobody pinned is refused
         with self.assertRaises(ValueError):
             release.pinned_components(with_ime, pins)
         pins.write_text(line(launcher, launcher.name) + line(ime, release.IME_APK), encoding="utf-8")
         self.assertEqual(sorted(release.pinned_components(with_ime, pins)), sorted(["components/" + launcher.name, "components/" + release.IME_APK]))
+        with self.assertRaises(ValueError):
+            release.pinned_components(with_installer, pins)
+        pins.write_text(line(launcher, launcher.name) + line(ime, release.IME_APK) + line(installer, release.INSTALLER_APK), encoding="utf-8")
+        self.assertEqual(sorted(release.pinned_components(with_installer, pins)),
+                         sorted(["components/" + launcher.name, "components/" + release.IME_APK, "components/" + release.INSTALLER_APK]))
+        with self.assertRaises(ValueError):
+            release.pinned_components(with_ime, pins)
+        pins.write_text(line(launcher, launcher.name) + line(ime, release.IME_APK), encoding="utf-8")
         # once pinned it has to come every time (else the incremental update deletes it), with exactly that content
         with self.assertRaises(ValueError):
             release.pinned_components(without, pins)
@@ -718,6 +748,7 @@ class ReleaseChecks(unittest.TestCase):
         (tree / "LICENSES/NOTICE.csv").write_text(release.render_csv(rows), encoding="utf-8")
         (tree / "LICENSES/Apache-2.0.txt").write_text("license text", encoding="utf-8")
         shipped = [*release.MODAVD_FILES.values(), "tools/modavd-bridge.ps1", release.EXTRAS_DLL, release.MUMU_SHIM,
+                   "components/" + release.INSTALLER_APK,
                    "sdk/emulator/emulator.exe", *(f"sdk/emulator/resources/modavd/{n}" for n in
                                                   ["libmodavd_bridge.so", "libmodavd_gate.so", "modavd_bridge.rc"])]
         for rel in shipped:
@@ -748,7 +779,8 @@ class ReleaseChecks(unittest.TestCase):
         self.assertLess(text.index("ModAVD arm64 execution bridge"), text.index("# PART 3."))
         # the extras DLL: its own entry, LGPL-3.0-or-later with both texts it needs
         extras = text[text.index("(package root) extras/modavd_extras.dll\n"):text.index("(package root) mumu-shim/")]
-        shim = text[text.index("(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll\n"):text.index("# PART 3.")]
+        shim = text[text.index("(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll\n"):text.index("(package root) components/installerx-revived.apk\n")]
+        installer_notice = text[text.index("(package root) components/installerx-revived.apk\n"):text.index("# PART 3.")]
         for part in ["ModAVDExtras capture library", "GNU Lesser General Public License", "LICENSES\\LGPL-3.0.txt",
                      "LICENSES\\GPL-3.0.txt", "https://github.com/ModAVD/ModAVDExtras", "ModAVDExtras in modavd-src.tar.xz"]:
             self.assertIn(part, extras)
@@ -757,16 +789,23 @@ class ReleaseChecks(unittest.TestCase):
                      "no\ncode from MuMu or MaaCore", "GNU Lesser General Public License", "LICENSES\\LGPL-3.0.txt",
                      "LICENSES\\GPL-3.0.txt", "https://github.com/ModAVD/ModAVDExtras", "ModAVDExtras in modavd-src.tar.xz"]:
             self.assertIn(part, shim)
+        for part in ["InstallerX Revived 26.09", "GNU General Public License", "LICENSES\\GPL-3.0.txt",
+                     "https://github.com/wxxsfxyzm/InstallerX-Revived", "InstallerX-Revived-26.09-816ea54141c4.tar.xz"]:
+            self.assertIn(part, installer_notice)
         self.assertEqual(text.count("(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll\n"), 1)
+        self.assertEqual(text.count("(package root) components/installerx-revived.apk\n"), 1)
         self.assertNotIn("{{", text)
         csv_rows = list(release.csv.reader(io.StringIO((tree / "LICENSES/NOTICE.csv").read_text(encoding="utf-8"))))
         self.assertEqual([csv_rows[1][0], csv_rows[1][5]], [release.ICON_ENTRY, release.ICON_CSV_NOTE])
         self.assertEqual(csv_rows[2][2], release.SCRIPT_CSV_LICENSE[1])
         self.assertTrue(csv_rows[1][3].endswith("(package root) ModAVD.exe"))
-        self.assertEqual(len(csv_rows), 8)
+        self.assertEqual(len(csv_rows), 9)
+        for row in csv_rows[1:]:
+            self.assertEqual(len(row), len(csv_rows[0]))
         self.assertEqual(csv_rows[6][2:4], ["LGPL-3.0-or-later", "(package root) extras/modavd_extras.dll"])
         self.assertNotIn("说明", text)
         self.assertEqual(csv_rows[7][2:4], ["LGPL-3.0-or-later", "(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll"])
+        self.assertEqual(csv_rows[8][2:4], ["GPL-3.0-only", "(package root) components/installerx-revived.apk"])
         # the files that are gone are out of the entry, in both texts; the rest of it stays in order
         for name in gone:
             self.assertNotIn(name, text)
@@ -857,6 +896,71 @@ class ReleaseChecks(unittest.TestCase):
             (package / "LICENSES/LGPL-3.0.txt").write_bytes(b"LGPL-2.1\n")
             with self.assertRaisesRegex(ValueError, "not the LGPL-3.0 full text"):
                 release.check_lgpl(package)
+
+    def test_license_package_needs_gpl_text_for_installer(self):
+        """InstallerX-Revived is GPL-3.0-only: check_gpl enforces LICENSES/GPL-3.0.txt even without EXTRAS_DLL."""
+        package = self.folder()
+        with self.assertRaisesRegex(FileNotFoundError, r"GPL-3\.0\.txt is missing"):
+            release.check_gpl(package)
+        (package / "LICENSES").mkdir()
+        text = b"gpl3-full\n"
+        with mock.patch.dict(release.LGPL_TEXTS, {"GPL-3.0.txt": hashlib.sha256(text).hexdigest()}):
+            (package / "LICENSES/GPL-3.0.txt").write_bytes(text.replace(b"\n", b"\r\n"))
+            release.check_gpl(package)
+            (package / "LICENSES/GPL-3.0.txt").write_bytes(b"wrong\n")
+            with self.assertRaisesRegex(ValueError, "not the GPL-3.0 full text"):
+                release.check_gpl(package)
+
+    def test_installer_apk_requires_source_repo_and_manager_support(self):
+        """Shipping components/installerx-revived.apk requires the pinned upstream source checkout (for GPL-3.0 source
+        bundling) and a ModAVDManager commit that contains internal/emu/installerx.go."""
+        root = self.folder()
+        args = self.public_repos(root)
+        ix_apk = root / "InstallerX-Revived-online-26.09.apk"
+        ix_apk.write_bytes(b"ix-apk")
+        ix_repo = root / "installerx"
+        self.commit_files(ix_repo, {"LICENSE": b"GPL-3.0\n", "app/build.gradle.kts": b"plugins {}\n"}, "26.09")
+        ix_commit = release.git(ix_repo, "rev-parse", "26.09^{commit}")
+        with_ix = SimpleNamespace(**{**vars(args), "installer_apk": str(ix_apk), "installer_repo": str(ix_repo)})
+        # missing --installer-repo
+        with self.assertRaisesRegex(ValueError, "InstallerX-Revived checkout"):
+            release.public_sources(SimpleNamespace(**{**vars(args), "installer_apk": str(ix_apk)}))
+        # tag points at an unpinned commit
+        with self.assertRaisesRegex(ValueError, "tag 26\\.09 is at .* expected"):
+            release.public_sources(with_ix)
+        # pinned commit matches, but ModAVDManager v0.2.0 lacks internal/emu/installerx.go
+        with mock.patch.dict(release.INSTALLER_UPSTREAM, {"commit": ix_commit}):
+            with self.assertRaisesRegex(ValueError, r"has no internal/emu/installerx\.go"):
+                release.public_sources(with_ix)
+            # upgrade ModAVDManager to a tag that includes internal/emu/installerx.go
+            mgr_zip = root / "ModAVDManager-0.3.0-win-x64.zip"
+            programs = {"ModAVD.exe": b"gui3", "tools/modavd.exe": b"cli3"}
+            with zipfile.ZipFile(mgr_zip, "w") as z:
+                for name, data in programs.items():
+                    z.writestr(name, data)
+            listed = {**programs, mgr_zip.name: mgr_zip.read_bytes()}
+            self.commit_files(root / "mgr", {
+                "internal/emu/installerx.go": b"package emu\n",
+                "release/0.3.0.SHA256SUMS.txt": "".join(self.sums_line(n, d) for n, d in sorted(listed.items())).encode(),
+            }, "v0.3.0")
+            ready = SimpleNamespace(**{**vars(with_ix), "manager": str(mgr_zip)})
+            own = release.public_sources(ready)
+            self.assertEqual(own["installer"]["commit"], ix_commit)
+            self.assertEqual(own["installer"]["archive"], f"InstallerX-Revived-26.09-{ix_commit[:12]}.tar.xz")
+            self.assertIn(f"InstallerX-Revived 26.09 ({ix_commit[:12]})", release.describe_sources(own))
+            # archiving is reproducible and preserves the pinned tree
+            results = []
+            for n in "ab":
+                (root / n / "source").mkdir(parents=True)
+                results.append(release.installer_sources(root / n, root / n / "source", own["installer"]))
+            self.assertEqual(results[0], results[1])
+            with tarfile.open(root / "a/source" / own["installer"]["archive"]) as tar:
+                self.assertIn("InstallerX-Revived-26.09/LICENSE", tar.getnames())
+                self.assertIn("InstallerX-Revived-26.09/app/build.gradle.kts", tar.getnames())
+            src_text = release.installer_sources_text(own["installer"])
+            for part in ["7. 第三方应用组件", own["installer"]["archive"], ix_commit[:12],
+                         "InstallerX-Revived-online-26.09.apk", "GPL-3.0-only", "LICENSES\\GPL-3.0.txt"]:
+                self.assertIn(part, src_text)
 
     @staticmethod
     def commit_files(repo, files, tag=None):
@@ -1353,6 +1457,67 @@ class ReleaseChecks(unittest.TestCase):
             self.assertEqual(ET.fromstring(text).find("project").get("revision"), revision)
         self.assertEqual(release.sha(out / "source/unchanged.tar.xz"), release.sha(payload))
 
+    def test_sources_mas30_repack_includes_installer_source(self):
+        """A mas30 repack carrying InstallerX-Revived still reuses and verifies baseline sources, and also bundles
+        the pinned InstallerX-Revived source archive and appends its entry to SOURCES.txt."""
+        root = self.folder()
+        tools, baseline, out, ix_repo = [root / name for name in ["tools", "baseline", "out", "installerx"]]
+        self.commit_files(ix_repo, {"LICENSE": b"GPL-3.0\n", "app/build.gradle.kts": b"plugins {}\n"}, "26.09")
+        ix_commit = release.git(ix_repo, "rev-parse", "26.09^{commit}")
+        archive_name = f"InstallerX-Revived-26.09-{ix_commit[:12]}.tar.xz"
+        manifest_xml = '<manifest>\n  <project path="external/example" revision="' + ("a" * 40) + '"/>\n</manifest>\n'
+        manifest = root / "manifest-mas30.xml"
+        manifest.write_text(manifest_xml, encoding="utf-8")
+        (tools / "config").mkdir(parents=True)
+        (tools / "config/source-projects.txt").write_text("", encoding="utf-8")
+        (baseline / "source").mkdir(parents=True)
+        payload = baseline / "source/unchanged.tar.xz"
+        payload.write_bytes(b"unchanged mas30 source archive")
+        base_manifest = baseline / "source/manifest-mas30.xml"
+        base_manifest.write_text(manifest_xml, encoding="utf-8")
+        base_sources = baseline / "source/SOURCES.txt"
+        base_sources.write_text("1. baseline mas30 sources\n", encoding="utf-8")
+        sums = "".join(f"{release.sha(p)}  {p.name}\n" for p in [payload, base_manifest, base_sources])
+        (tools / "config/mas30.SHA256SUMS.txt").write_text(sums, encoding="utf-8")
+        (baseline / "SHA256SUMS-sources.txt").write_text(sums, encoding="utf-8")
+        snapshot = {
+            "build": "mas30", "version": "0.30.1", "upstream": "37.2.10", "series": [],
+            "manifest_xml": manifest_xml,
+            "own": {"installer": {
+                "repo": str(ix_repo.resolve()), "version": "26.09", "tag": "26.09", "commit": ix_commit,
+                "archive": archive_name, "asset": "InstallerX-Revived-online-26.09.apk",
+                "url": "https://github.com/wxxsfxyzm/InstallerX-Revived",
+            }},
+        }
+        # baseline SOURCES.txt hash verification is preserved before rewriting
+        out_bad = root / "out-bad"
+        release.save(out_bad / "snapshot.json", snapshot)
+        base_sources.write_text("tampered baseline\n", encoding="utf-8")
+        with (mock.patch.object(release, "REPO", tools), mock.patch.object(release, "HERE", tools),
+              mock.patch.object(release, "MANIFEST_MAS30", manifest)):
+            with self.assertRaisesRegex(ValueError, "Reused source hash differs: SOURCES.txt"):
+                release.sources(SimpleNamespace(output=str(out_bad), baseline=str(baseline)))
+        base_sources.write_text("1. baseline mas30 sources\n", encoding="utf-8")
+
+        release.save(out / "snapshot.json", snapshot)
+        with (mock.patch.object(release, "REPO", tools), mock.patch.object(release, "HERE", tools),
+              mock.patch.object(release, "MANIFEST_MAS30", manifest)):
+            release.sources(SimpleNamespace(output=str(out), baseline=str(baseline)))
+        self.assertEqual(release.sha(out / "source/unchanged.tar.xz"), release.sha(payload))
+        self.assertEqual(release.sha(out / "source/manifest-mas30.xml"), release.sha(base_manifest))
+        ix_archive = out / "source" / archive_name
+        self.assertTrue(ix_archive.is_file())
+        with tarfile.open(ix_archive) as tar:
+            self.assertIn("InstallerX-Revived-26.09/LICENSE", tar.getnames())
+            self.assertIn("InstallerX-Revived-26.09/app/build.gradle.kts", tar.getnames())
+        sources_txt = (out / "source/SOURCES.txt").read_text(encoding="utf-8")
+        for part in ["1. baseline mas30 sources", "6. 第三方应用组件", archive_name, ix_commit[:12],
+                     "components\\installerx-revived.apk", "InstallerX-Revived-online-26.09.apk", "GPL-3.0-only"]:
+            self.assertIn(part, sources_txt)
+        assets_log = release.load(out / "logs/source-assets.json")
+        self.assertIn(archive_name, [e["file"] for e in assets_log if e["action"] == "archived"])
+        self.assertIn("unchanged.tar.xz", [e["file"] for e in assets_log if e["action"] == "reused"])
+
     def test_annotated_manifest_mas36(self):
         root = self.folder()
         published = release.REPO / "manifests/manifest-mas36.xml"
@@ -1688,6 +1853,42 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(text2.count("Pkg.BuildId=0.42.0"), 1)
         self.assertEqual(dirs2, {"external/qemu": {"dir": "qemu/0.42.0", "new": False}})
 
+    def test_patch_records_with_the_platform_column_and_section(self):
+        """Since ModAVD/ModAVD#266 the directory table has a 平台 column and a section with a bullet list of its own
+        stands between it and the notes (0.44.0 stopped on both): the new row gets the 平台 cell, and the notes go to
+        the top of the notes list, not to the section's list."""
+        old = {"repo": "external/qemu", "upstream": "platform/external/qemu", "base": "a" * 40, "head": "b" * 40,
+               "dir": "qemu/0.43.0", "count": 2, "tree": "c" * 40, "platforms": [["windows"], ["all"]]}
+        s = {**old, "head": "d" * 40, "dir": "qemu/0.44.0", "count": 3, "tree": "e" * 40,
+             "platforms": [["windows"], ["all"], ["macos"]], "trees": [], "authors": [], "path": "patches/qemu/0.44.0"}
+        section = ("## 平台判断和待实测\n\n补丁平台按实际改动的文件标注。\n\n以下判断仍需实测：\n"
+                   "- QEMU 的 0001（某项）：要测。\n- gfxstream 中涉及 Vulkan 的补丁先按 `all` 记录。\n\n以后的补丁照现有习惯标平台。\n\n")
+        base_md = ("| 版本 | qemu |\n| --- | --- |\n| 0.43.0（`Pkg.BuildId=0.43.0`） | qemu/0.43.0 |\n\n"
+                   "| 目录 | AOSP 仓库 | 基准 | 补丁数 | 平台 | 分支头 | 许可证 |\n| --- | --- | --- | --- | --- | --- | --- |\n"
+                   f"| `qemu/0.43.0` | `platform/external/qemu` | `{'a' * 40}` | 2 | windows / all | `{'b' * 40}` | GPL-2.0 |\n\n\n"
+                   + section + "- `qemu/0.43.0` 的 0001–0002 是 0.43.0 的。\n- 其余说明。\n\n## qemu 补丁的许可证\n\n正文。\n")
+        root = self.folder()
+        number = release.build_number("0.44")
+        with mock.patch.object(release, "leading_same", return_value=2):
+            records, text, dirs = release.merge_patch_records([s], [old], base_md, root, root, "0.44.0", number)
+        lines = text.split("\n")
+        release_cells = lambda line: [c.strip() for c in line.strip().strip("|").split("|")]
+        row = next(line for line in lines if line.startswith("| `qemu/0.44.0` |"))
+        self.assertEqual(len(release_cells(row)), 7)
+        self.assertEqual(release_cells(row)[3:6], ["3", "windows / all / macos", "`" + "d" * 40 + "`"])
+        self.assertIn(release.PLACEHOLDER, release_cells(row)[6])
+        checks.check_base_row(text, records[0])
+        checks.check_base_row(text, records[1])
+        # the section is kept as it was, and the new note heads the notes list after it
+        self.assertIn(section, text)
+        note = "- `qemu/0.44.0` 的 0001–0002 与 `qemu/0.43.0` 是同一批提交"
+        self.assertEqual(lines[lines.index("- `qemu/0.43.0` 的 0001–0002 是 0.43.0 的。") - 1][:len(note)], note)
+        self.assertLess(text.index("以后的补丁照现有习惯标平台。"), text.index(note))
+        # running again on its own output adds nothing
+        with mock.patch.object(release, "leading_same", return_value=2):
+            _, text2, _ = release.merge_patch_records([s], records, text, root, root, "0.44.0", number)
+        self.assertEqual(text2, text)
+
     def test_patch_records_refuse_a_stale_directory(self):
         root = self.folder()
         series, checkout = self.published_checkout(root)
@@ -1883,7 +2084,8 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn('"build":41', machine)
 
     def write_changelog_for_fields(self, changelog):
-        release.save(changelog, [{"version": "v0.41.1", "build": 41, "min_automas": "5.7.0", "changes": {"修复": ["x"]}}])
+        release.save(changelog, [{"version": "v0.41.1", "build": 41, "min_automas": "5.7.0", "changes": {"修复": ["x"]},
+                                  "changes_en": {"Fixed": ["x"]}}])
         return changelog
 
     def test_notes_budget_before_packaging(self):
@@ -1891,7 +2093,8 @@ class ReleaseChecks(unittest.TestCase):
         after packaging. preflight and notes-budget measure them from changelog.json alone."""
         path = self.folder()
         changelog = path / "changelog.json"
-        entry = lambda b, item: {"version": f"v0.{b}.0", "build": b, "min_automas": None, "changes": {"修复": [item]}}
+        entry = lambda b, item, en="Fixed one thing": {"version": f"v0.{b}.0", "build": b, "min_automas": None,
+                                                       "changes": {"修复": [item]}, "changes_en": {"Fixed": [en]}}
         release.save(changelog, [entry(39, "修好一处")] + [entry(b, "旧版") for b in range(38, 29, -1)])
         machine, upper = release.notes_budget("0.39.0", 39, "37.2.10", changelog)
         # measured with the longest component line there can be, before the components are known
@@ -1905,6 +2108,22 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual((machine, upper), (len(rendered[0]), sum(len(line) + 1 for line in rendered[1:rendered.index(checks.SEPARATOR)]) - 1))
         self.assertNotIn("WARNING", release.describe_budget(machine, upper))
         self.assertIn("WARNING: announcement", release.describe_budget(machine, 3700))
+        # the English goes below the separator only: MirrorChyan, AUTO-MAS and the machine line see Chinese alone, and
+        # however long it is, the announcement's length stays the same
+        above, below = text.split(checks.SEPARATOR)
+        self.assertNotIn("Fixed one thing", above)
+        self.assertIn("\n## What's new\n\nModAVD 0.39.0, built on Google AOSP Android Emulator 37.2.10. Components: "
+                      "emulator 0.39.0 (updated in this release), manager 0.999.999 (updated in this release), ", below)
+        self.assertIn("\n### Fixed\n\n- Fixed one thing\n\n## 下载\n", below)
+        self.assertLess(below.index("## What's new"), below.index("## 下载"))
+        release.save(changelog, [entry(39, "修好一处", "long " * 1000)] + [entry(b, "旧版") for b in range(38, 29, -1)])
+        self.assertEqual(release.notes_budget("0.39.0", 39, "37.2.10", changelog), (machine, upper))
+        # this version's entry needs its English; older entries (released before it existed) do not
+        release.save(changelog, [{k: v for k, v in entry(39, "修好一处").items() if k != "changes_en"}, entry(38, "旧版")])
+        with self.assertRaisesRegex(ValueError, "no English items"):
+            release.notes_budget("0.39.0", 39, "37.2.10", changelog)
+        release.save(changelog, [entry(39, "修好一处")] + [{k: v for k, v in entry(38, "旧版").items() if k != "changes_en"}])
+        release.notes_budget("0.39.0", 39, "37.2.10", changelog)
         # this version's items count in both; older ones only in the machine line
         release.save(changelog, [entry(39, "长" * 3990)] + [entry(b, "旧版") for b in range(38, 29, -1)])
         with self.assertRaisesRegex(ValueError, r"announcement above the separator would be \d+ chars, limit 4000"):
@@ -1967,33 +2186,55 @@ class ReleaseChecks(unittest.TestCase):
             if tag:
                 git(repo, "tag", tag)
             return git(repo, "rev-parse", "HEAD")
-        # one file: the type is the category, the text one line for users
-        self.assertEqual(checks.fragment_item("210-resize_crash.fix.md", "﻿调高分辨率后开机不再卡死退出。\r\n".encode("utf-8")),
-                         ("修复", "调高分辨率后开机不再卡死退出"))
-        self.assertEqual(checks.fragment_item("a.feat.md", ("长" * 60 + " (#185)").encode("utf-8")), ("新增", "长" * 60 + " (#185)"))
-        self.assertEqual(checks.fragment_item("a.remove.md", "不再带说明.txt（ModAVD/ModAVDManager#12）".encode("utf-8"))[0], "移除")
-        for name, data in [("Bad.fix.md", b"x"), ("a.docs.md", b"x"), ("a.fix.txt", b"x"), ("a.fix.md", b""), ("a.fix.md", b"a -- b"),
-                           ("a.fix.md", "长".encode("utf-8") * 61), ("a.fix.md", b"one\ntwo"), ("a.fix.md", b"\xff\xfe")]:
+        # one file: the type is the category, the text two lines for users, Chinese then English
+        en = "\nStarting no longer hangs after raising the resolution"
+        self.assertEqual(checks.fragment_item("210-resize_crash.fix.md", "﻿调高分辨率后开机不再卡死退出。\r\nStarting no "
+                                              "longer hangs after raising the resolution.\r\n".encode("utf-8")),
+                         ("修复", "调高分辨率后开机不再卡死退出", "Starting no longer hangs after raising the resolution"))
+        self.assertEqual(checks.fragment_item("a.feat.md", ("长" * 60 + " (#185)\n" + "e" * 120 + " (#185)").encode("utf-8")),
+                         ("新增", "长" * 60 + " (#185)", "e" * 120 + " (#185)"))
+        self.assertEqual(checks.fragment_item("a.remove.md", ("不再带说明.txt（ModAVD/ModAVDManager#12）" + en).encode("utf-8"))[0], "移除")
+        for name, data in [("Bad.fix.md", "修好\nfixed"), ("a.docs.md", "修好\nfixed"), ("a.fix.txt", "修好\nfixed"), ("a.fix.md", ""),
+                           ("a.fix.md", "修 -- 好\nfixed"), ("a.fix.md", "修好\nfixed -- now"), ("a.fix.md", "长" * 61 + en),
+                           ("a.fix.md", "三\n行\nthree"), ("a.fix.md", "修好\n\nfixed"), ("a.fix.md", "修好\n。"),
+                           # the English line is required, at most 120 chars, and in English; the Chinese one comes first
+                           ("a.fix.md", "调高分辨率后开机不再卡死退出\n"), ("a.fix.md", "修好\n" + "e" * 121),
+                           ("a.fix.md", "修好\n修好了"), ("a.fix.md", "Fixed\n修好"), ("a.fix.md", "Fixed\nFixed"),
+                           ("a.fix.md", b"\xff\xfe")]:
             with self.assertRaises(ValueError, msg=(name, data)):
-                checks.fragment_item(name, data)
+                checks.fragment_item(name, data if isinstance(data, bytes) else data.encode("utf-8"))
+        with self.assertRaisesRegex(ValueError, r"changelog\.d/a\.fix\.md: 要正好两行.*needs exactly two lines"):
+            checks.fragment_item("a.fix.md", "调高分辨率后开机不再卡死退出".encode("utf-8"))
+        with self.assertRaisesRegex(ValueError, r"changelog\.d/a\.fix\.md: 第 2 行.* line 2 \(英文 / English\) needs at most 120"):
+            checks.fragment_item("a.fix.md", ("修好\n" + "e" * 121).encode("utf-8"))
         # a repository: what it has now and did not have at its previous release (the nearest tag below)
         mgr = root / "manager"
+        # released with one Chinese line only (before 0.44): its English line may be added later
         commit(mgr, {"changelog.d/README.md": "怎么写", "changelog.d/old.fix.md": "上一版修的\n"}, "上一版 (#1)", tag="v0.41.0")
-        commit(mgr, {"changelog.d/210-resize.fix.md": "调高分辨率后开机不再卡死退出。\n"}, "开机前查出谁拿着截图共享内存 (#168)")
-        commit(mgr, {"changelog.d/tray.feat.md": "双击托盘图标隐藏或显示管理器窗口 (#188)\n", "main.go": "x"}, "托盘双击 (#170)")
+        commit(mgr, {"changelog.d/210-resize.fix.md": "调高分辨率后开机不再卡死退出。\nStarting no longer hangs after raising the resolution.\n"},
+               "开机前查出谁拿着截图共享内存 (#168)")
+        commit(mgr, {"changelog.d/tray.feat.md": "双击托盘图标隐藏或显示管理器窗口 (#188)\nDouble-click the tray icon to hide or show the manager\n",
+                     "main.go": "x"}, "托盘双击 (#170)")
         commit(mgr, {"main_test.go": "x"}, "test: 慢的机器上不再偶尔失败 (#171)")
-        head = commit(mgr, {"changelog.d/direct.change.md": "没起名的实例显示 emu-N"}, "直接提交的改动")
+        commit(mgr, {"changelog.d/old.fix.md": "上一版修的\nFixed in the previous release\n"}, "补上英文 (#172)")
+        head = commit(mgr, {"changelog.d/direct.change.md": "没起名的实例显示 emu-N\nAn instance without a name shows as emu-N (#5)",
+                            release.MANAGER_VERSION_FILE: 'package buildinfo\n\nvar Version = "0.41.1"\n'},
+                      "直接提交的改动")
         items, since = release.new_fragments(mgr, "HEAD", "ModAVD/ModAVDManager")
         self.assertEqual(since, "v0.41.0")
-        # by file name; the pull request that added the file, unless the line names an issue itself or there is none
-        self.assertEqual(items, [("修复", "调高分辨率后开机不再卡死退出 (ModAVD/ModAVDManager#168)"),
-                                 ("变更", "没起名的实例显示 emu-N"), ("新增", "双击托盘图标隐藏或显示管理器窗口 (#188)")])
-        self.assertEqual(release.commits_without_fragment(mgr, since, head), ["test: 慢的机器上不再偶尔失败 (#171)"])
+        # by file name; the pull request that added the file, unless the line names an issue itself or there is none;
+        # the English line takes the Chinese line's reference unless it names its own
+        self.assertEqual(items, [("修复", "调高分辨率后开机不再卡死退出 (ModAVD/ModAVDManager#168)",
+                                  "Starting no longer hangs after raising the resolution (ModAVD/ModAVDManager#168)"),
+                                 ("变更", "没起名的实例显示 emu-N", "An instance without a name shows as emu-N (#5)"),
+                                 ("新增", "双击托盘图标隐藏或显示管理器窗口 (#188)", "Double-click the tray icon to hide or show the manager (#188)")])
+        self.assertEqual(release.commits_without_fragment(mgr, since, head),
+                         ["补上英文 (#172)", "test: 慢的机器上不再偶尔失败 (#171)"])
         self.assertEqual(checks.check_fragments(mgr), 4)
         # without a release yet everything there is new; without the folder there is nothing
         fresh = root / "fresh"
-        commit(fresh, {"changelog.d/a.remove.md": "不再带说明.txt"}, "x (#5)")
-        self.assertEqual(release.new_fragments(fresh, "HEAD", ""), ([("移除", "不再带说明.txt (#5)")], None))
+        commit(fresh, {"changelog.d/a.remove.md": "不再带说明.txt（#3）\nNo more readme text file"}, "x (#5)")
+        self.assertEqual(release.new_fragments(fresh, "HEAD", ""), ([("移除", "不再带说明.txt（#3）", "No more readme text file (#3)")], None))
         bare = root / "bare"
         commit(bare, {"a.txt": "x"}, "x")
         self.assertEqual(release.new_fragments(bare, "HEAD", ""), ([], None))
@@ -2002,7 +2243,9 @@ class ReleaseChecks(unittest.TestCase):
         # the command: the ModAVD checkout at HEAD, the components at the head of upstream's release branch
         pub = root / "pub"
         commit(pub, {"changelog.d/README.md": "怎么写"}, "上一版", tag="v0.41.0")
-        commit(pub, {"changelog.d/185-maximize.feat.md": "带窗口的实例：标题栏加回最大化 / 还原按钮 (#185)"}, "发版：补丁 (#211)")
+        commit(pub, {"changelog.d/185-maximize.feat.md": "带窗口的实例：标题栏加回最大化 / 还原按钮 (#185)\n"
+                                                         "Windowed instances: the title bar has the maximize / restore button again"},
+               "发版：补丁 (#211)")
         git(mgr, "update-ref", "refs/remotes/upstream/release/0.41", head)
         log = root / "changelog.json"
         old = {"version": "v0.41.0", "build": 41, "min_automas": "5.7.0", "changes": {"修复": ["旧版"]}}
@@ -2013,44 +2256,181 @@ class ReleaseChecks(unittest.TestCase):
                 release.collect_command(SimpleNamespace(**{"build": "mas41", "patch": 0, "version": version, "changelog": str(log),
                                                            "repository": str(pub), "manager_repo": str(mgr), "extras_repo": str(fresh),
                                                            "ime_repo": None, "release_branch": "release/0.41", "note": [],
-                                                           "min_automas": None, **more}))
+                                                           "note_en": [], "min_automas": None, **more}))
             return printed.getvalue()
         said = collect("0.41.1")
         changes = {"新增": ["带窗口的实例：标题栏加回最大化 / 还原按钮 (#185)", "双击托盘图标隐藏或显示管理器窗口 (#188)"],
                    "变更": ["没起名的实例显示 emu-N"], "修复": ["调高分辨率后开机不再卡死退出 (ModAVD/ModAVDManager#168)"]}
-        self.assertEqual(release.load(log), [{"version": "v0.41.1", "build": 41, "min_automas": "5.7.0", "changes": changes}, old])
+        changes_en = {"New": ["Windowed instances: the title bar has the maximize / restore button again (#185)",
+                              "Double-click the tray icon to hide or show the manager (#188)"],
+                      "Changed": ["An instance without a name shows as emu-N (#5)"],
+                      "Fixed": ["Starting no longer hangs after raising the resolution (ModAVD/ModAVDManager#168)"]}
+        self.assertEqual(release.load(log), [{"version": "v0.41.1", "build": 41, "min_automas": "5.7.0", "changes": changes,
+                                              "changes_en": changes_en}, old])
         self.assertEqual(list(release.load(log)[0]["changes"]), ["新增", "变更", "修复"])
-        self.assertIn("ModAVDManager since v0.41.0: 3 new changelog.d files, 1 commits without one\n    test: 慢的机器上不再偶尔失败 (#171)", said)
+        self.assertEqual(list(release.load(log)[0]["changes_en"]), ["New", "Changed", "Fixed"])
+        self.assertIn("ModAVDManager since v0.41.0: 3 new changelog.d files, 2 commits without one\n    补上英文 (#172)", said)
         self.assertIn("ModAVDExtras: no upstream/release/0.41", said)
         self.assertIn("- 没起名的实例显示 emu-N", said)
-        # collecting again replaces the entry; the hand-written 说明 and the AUTO-MAS version stay unless given anew
-        collect("0.41.1", note=["更新前先把实例都关机"], min_automas="5.8.0")
+        self.assertIn("### Changed\n\n- An instance without a name shows as emu-N (#5)", said)
+        # collecting again replaces the entry; the hand-written 说明 (with its English) and the AUTO-MAS version stay
+        # unless given anew
+        with self.assertRaisesRegex(ValueError, "each --note needs its English --note-en"):
+            collect("0.41.1", note=["更新前先把实例都关机"])
+        collect("0.41.1", note=["更新前先把实例都关机"], note_en=["Shut down the instances before updating"], min_automas="5.8.0")
         collect("0.41.1")
         entry = release.load(log)[0]
-        self.assertEqual((entry["min_automas"], entry["changes"]), ("5.8.0", {**changes, "说明": ["更新前先把实例都关机"]}))
+        self.assertEqual((entry["min_automas"], entry["changes"], entry["changes_en"]),
+                         ("5.8.0", {**changes, "说明": ["更新前先把实例都关机"]},
+                          {**changes_en, "Notes": ["Shut down the instances before updating"]}))
         collect("0.41.1", min_automas="none", manager_repo=None)
         entry = release.load(log)[0]
         self.assertEqual((entry["min_automas"], entry["changes"]), (None, {"新增": changes["新增"][:1], "说明": ["更新前先把实例都关机"]}))
+        self.assertEqual(entry["changes_en"], {"New": changes_en["New"][:1], "Notes": ["Shut down the instances before updating"]})
         self.assertEqual([e["version"] for e in release.load(log)], ["v0.41.1", "v0.41.0"])
         # a version that is not the newest and has no entry is refused, and the file stays as it was
         before = log.read_bytes()
         with self.assertRaisesRegex(ValueError, "newest first"):
-            release.collect_changelog(log, "0.40.9", 40, {"修复": ["x"]})
+            release.collect_changelog(log, "0.40.9", 40, {"修复": [("x", "x")]})
         with self.assertRaisesRegex(ValueError, "Nothing to announce"):
             release.collect_changelog(log, "0.41.2", 41, {"修复": []})
         self.assertEqual(log.read_bytes(), before)
+        # an entry whose 说明 has no English (written before 0.44) wants it given again
+        release.save(log, [{**old, "version": "v0.41.1", "changes": {"说明": ["旧的说明"]}}, old])
+        with self.assertRaisesRegex(ValueError, "have no English"):
+            release.collect_changelog(log, "0.41.1", 41, {"修复": [("x", "x")]})
 
-        # once released (tagged) nothing is new; a released file that changes, or a file that is no fragment, stops it
+        # once released (tagged) nothing is new for the next version, while collecting the tagged version again still
+        # compares with the one before; a released file whose Chinese line changes, or a file that is no fragment,
+        # stops it; adding or changing the English line of a released file is fine
         git(mgr, "tag", "v0.41.1")
-        self.assertEqual(release.new_fragments(mgr, "HEAD", "p"), ([], "v0.41.1"))
-        commit(mgr, {"changelog.d/old.fix.md": "改了已经发过的", "changelog.d/notes.txt": "x", "changelog.d/long.fix.md": "长" * 61,
-                     "changelog.d/next.fix.md": "下一版修的"}, "下一版 (#9)")
+        self.assertEqual(release.new_fragments(mgr, "HEAD", "p", "0.41.2"), ([], "v0.41.1"))
+        self.assertEqual(release.new_fragments(mgr, "HEAD", "p", "0.41.1")[1], "v0.41.0")
+        self.assertEqual(len(release.new_fragments(mgr, "HEAD", "p", "0.41.1")[0]), 3)
+        commit(mgr, {"changelog.d/210-resize.fix.md": "调高分辨率后开机不再卡死退出。\nNo more hang at start after a resolution change\n"},
+               "英文改一下 (#10)")
+        self.assertEqual(release.new_fragments(mgr, "HEAD", "p", "0.41.2"), ([], "v0.41.1"))
+        commit(mgr, {"changelog.d/old.fix.md": "改了已经发过的\nFixed in the previous release", "changelog.d/notes.txt": "x",
+                     "changelog.d/long.fix.md": "长" * 61 + "\nlong", "changelog.d/next.fix.md": "下一版修的",
+                     "changelog.d/wide.fix.md": "下一版修的\n" + "e" * 121}, "下一版 (#9)")
         with self.assertRaises(ValueError) as stopped:
-            release.new_fragments(mgr, "HEAD", "p")
-        for part in ["changelog.d/old.fix.md differs from v0.41.1", "changelog.d/notes.txt: the name must be", "changelog.d/long.fix.md: needs one line"]:
+            release.new_fragments(mgr, "HEAD", "p", "0.41.2")
+        for part in ["changelog.d/old.fix.md: 中文那一行和已经发过的 v0.41.1 不同", "its Chinese line differs from v0.41.1",
+                     "changelog.d/notes.txt: 文件名要是", "the name must be", "changelog.d/long.fix.md: 第 1 行",
+                     "changelog.d/next.fix.md: 要正好两行", "needs exactly two lines", "changelog.d/wide.fix.md: 第 2 行"]:
             self.assertIn(part, str(stopped.exception))
         with self.assertRaises(ValueError):
             checks.check_fragments(mgr)
+
+    def test_previous_release_by_version(self):
+        """The previous release is the release tag of the highest version below this one, not the nearest tag going
+        back: ModAVDManager's v0.43.0 is on release/0.43 only, so release/0.44, cut from main, does not descend from it
+        (ModAVD#277). Legacy and suffixed tags are no release; a component at another version is not rebuilt; the host
+        IME, which writes no version, is compared with its highest release tag that is not on the commit itself."""
+        root = self.folder()
+        git = release.git
+        def commit(repo, files, message, tag=None):
+            repo.mkdir(exist_ok=True)
+            for rel, text in files.items():
+                (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                (repo / rel).write_bytes(text.encode("utf-8"))
+            if not (repo / ".git").exists():
+                git(repo, "init", "-q")
+            git(repo, "add", "-A")
+            git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", message)
+            if tag:
+                git(repo, "tag", tag)
+            return git(repo, "rev-parse", "HEAD")
+        def cut(repo, branch, files, message, tag=None):
+            """a release commit on a new `branch` off the checked-out one, which stays checked out (squash merges only:
+            it never comes back)"""
+            main = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+            git(repo, "checkout", "-q", "-b", branch)
+            head = commit(repo, files, message, tag)
+            git(repo, "checkout", "-q", main)
+            return head
+        manager_version = lambda v: {release.MANAGER_VERSION_FILE: f'package buildinfo\n\nvar Version = "{v}"\n'}
+
+        # ModAVDManager: v0.42.0 is on main, v0.43.0 only on release/0.43
+        mgr = root / "manager"
+        commit(mgr, {"changelog.d/README.md": "怎么写", "changelog.d/a42.fix.md": "0.42 修的\nFixed in 0.42",
+                     **manager_version("0.42.0")}, "0.42 (#1)", tag="v0.42.0")
+        commit(mgr, {"changelog.d/a43.feat.md": "0.43 加的\nAdded in 0.43"}, "0.43 的功能 (#2)")
+        cut(mgr, "release/0.43", {**manager_version("0.43.0"), "release/0.43.0.SHA256SUMS.txt": "x"}, "发版：0.43.0 (#3)",
+            tag="v0.43.0")
+        # main goes on: the English line of a released file may change, a new file is the next release's
+        commit(mgr, {"changelog.d/a43.feat.md": "0.43 加的\nAdded in 0.43, in better English"}, "英文改一下 (#4)")
+        commit(mgr, {"changelog.d/a44.fix.md": "0.44 修的\nFixed in 0.44"}, "0.44 的修复 (#5)")
+        head = cut(mgr, "release/0.44", manager_version("0.44.0"), "发版：0.44.0 (#6)")
+        git(mgr, "update-ref", "refs/remotes/upstream/release/0.44", head)
+        # going back by ancestry finds v0.42.0, which would announce 0.43 again
+        self.assertEqual(git(mgr, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", head), "v0.42.0")
+        self.assertEqual(release.previous_release(mgr, head, "0.44.0"), "v0.43.0")
+        self.assertEqual(release.new_fragments(mgr, head, "ModAVD/ModAVDManager", "0.44.0"),
+                         ([("修复", "0.44 修的 (ModAVD/ModAVDManager#5)", "Fixed in 0.44 (ModAVD/ModAVDManager#5)")], "v0.43.0"))
+
+        # ModAVD: the legacy v37.2.10-masNN tags and a pre-release are no release (nor above the previous one)
+        emu = root / "emu"
+        commit(emu, {"changelog.d/README.md": "怎么写", "changelog.d/old.fix.md": "很早修的\nFixed long ago"}, "mas32",
+               tag="v37.2.10-mas32")
+        git(emu, "tag", "v37.2.10-mas30")
+        commit(emu, {"changelog.d/b43.fix.md": "0.43 修的\nFixed in 0.43"}, "0.43 (#10)", tag="v0.43.0")
+        commit(emu, {"changelog.d/b44.feat.md": "0.44 加的\nAdded in 0.44"}, "0.44 (#11)", tag="v0.44.0-rc1")
+        git(emu, "tag", "v37.2.10-mas33")
+        self.assertEqual(sorted(release.release_tags(emu)), ["v0.43.0"])
+        self.assertEqual(release.new_fragments(emu, "HEAD", "", "0.44.0"),
+                         ([("新增", "0.44 加的 (#11)", "Added in 0.44 (#11)")], "v0.43.0"))
+        self.assertEqual(release.new_fragments(emu, "HEAD", "", None)[1], "v0.43.0")
+
+        # ModAVDExtras at its own 0.3.1 on release/0.44: not rebuilt, so nothing of it is announced
+        extras = root / "extras"
+        cmake = lambda v: {release.EXTRAS_VERSION_FILE: f"project(ModAVDExtras VERSION {v} LANGUAGES C)\n"}
+        commit(extras, {"changelog.d/README.md": "怎么写", **cmake("0.3.1")}, "0.3.1", tag="v0.3.1")
+        commit(extras, {"changelog.d/c.fix.md": "截图库修的\nFixed in the capture library"}, "截图库 (#12)")
+        git(extras, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
+        # ModAVDHostIME writes no version and is at 1.0.x, above 0.44.0; already tagged at the head of its branch
+        ime = root / "ime"
+        commit(ime, {"changelog.d/README.md": "怎么写", "changelog.d/d.feat.md": "输入法加的\nAdded in the IME"}, "1.0.0 (#1)",
+               tag="v1.0.0")
+        commit(ime, {"changelog.d/e.fix.md": "输入法修的\nFixed in the IME"}, "输入法 (#13)", tag="v1.0.1")
+        git(ime, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
+
+        log = root / "changelog.json"
+        released = {"version": "v0.43.0", "build": "0.43.0", "min_automas": "5.9.0-beta.1",
+                    "changes": {"新增": ["0.43 加的"]}, "changes_en": {"New": ["Added in 0.43"]}}
+        release.save(log, [released])
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            release.collect_command(SimpleNamespace(build="0.44", patch=0, version="0.44.0", changelog=str(log),
+                                                    repository=str(emu), manager_repo=str(mgr), extras_repo=str(extras),
+                                                    ime_repo=str(ime), release_branch="release/0.44", note=[], note_en=[],
+                                                    min_automas=None))
+        said = printed.getvalue()
+        entry = release.load(log)[0]
+        self.assertEqual((entry["version"], entry["changes"]),
+                         ("v0.44.0", {"新增": ["0.44 加的 (#11)"],
+                                      "修复": ["0.44 修的 (ModAVD/ModAVDManager#5)", "输入法修的 (ModAVD/ModAVDHostIME#13)"]}))
+        self.assertEqual(release.load(log)[1:], [released])
+        for part in ["ModAVD since v0.43.0: 1 new", "ModAVDManager since v0.43.0: 1 new", "ModAVDHostIME since v1.0.0: 1 new",
+                     "ModAVDExtras: upstream/release/0.44 is at 0.3.1, not 0.44.0, taken as not rebuilt"]:
+            self.assertIn(part, said)
+
+        # a released Chinese line is still checked, against the new previous release
+        commit(mgr, {"changelog.d/a43.feat.md": "0.43 加的，又改了\nAdded in 0.43"}, "改了发过的 (#7)")
+        changed = cut(mgr, "release/0.44-again", manager_version("0.44.0"), "发版 (#8)")
+        with self.assertRaisesRegex(ValueError, r"a43\.feat\.md: 中文那一行和已经发过的 v0\.43\.0 不同"):
+            release.new_fragments(mgr, changed, "p", "0.44.0")
+        # collected again once tagged, the release still compares with the one before
+        git(emu, "tag", "v0.44.0")
+        self.assertEqual(release.new_fragments(emu, "HEAD", "", "0.44.0")[1], "v0.43.0")
+        # a release tag above the previous one that is not on the commit is refused, not compared against
+        commit(emu, {"a.txt": "x"}, "发版以后")
+        with self.assertRaisesRegex(ValueError, r"v0\.44\.0 is newer than the previous release v0\.43\.0 but not on the commit"):
+            release.new_fragments(emu, "HEAD", "", "0.44.0")
+        self.assertEqual(release.new_fragments(emu, "HEAD", "", "0.44.1"), ([], "v0.44.0"))
+        git(emu, "tag", "v0.45.0", "HEAD~1")
+        with self.assertRaisesRegex(ValueError, r"v0\.45\.0 比上一版 v0\.44\.0 新"):
+            release.new_fragments(emu, "HEAD", "", "0.44.1")
 
     def test_component_takes_the_release_version(self):
         """A component rebuilt for a release takes the release's version, and its release page only points at the
@@ -2107,6 +2487,17 @@ class ReleaseChecks(unittest.TestCase):
             release.save(log, bad)
             with self.assertRaises(ValueError):
                 release.read_changelog(log, "0.41.0", 40)
+        # changes_en, when there, is the English of every item: same categories by their English names, same counts
+        release.save(log, [{**entry("v0.41.0", 40), "changes_en": {"Fixed": ["a"]}}, entry("v0.40.0", 40)])
+        release.read_changelog(log, "0.41.0", 40)
+        for english in [{}, {"修复": ["a"]}, {"Fixed": []}, {"Fixed": ["a", "b"]}, {"Fixed": ["a"], "New": ["b"]},
+                        {"Fixed": ["a -- b"]}, {"Fixed": ["a\nb"]}, {"Fixed": [""]}, {"Fixed": "a"}, ["a"]]:
+            release.save(log, [{**entry("v0.41.0", 40), "changes_en": english}])
+            with self.assertRaises(ValueError, msg=english):
+                release.read_changelog(log, "0.41.0", 40)
+        release.save(log, [{**entry("v0.41.0", 40), "changes_en": {"Fixed": ["a"]}, "extra": 1}])
+        with self.assertRaisesRegex(ValueError, "needs exactly"):
+            release.read_changelog(log, "0.41.0", 40)
 
 
 if __name__ == "__main__":

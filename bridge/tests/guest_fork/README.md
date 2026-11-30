@@ -1,6 +1,10 @@
 <!-- Copyright 2026 Ji Mao Cai -->
 # ARM64 guest fork fixture
 
+**简体中文** | [English](README.en.md)
+
+<!-- README.md 和 README.en.md 逐节对应：改了其中一份，请在同一个 PR 里把另一份也改了。 -->
+
 只在自己的独立、空闲 API 34 测试实例运行。包名固定为 `org.modavd.tests.guestfork`，APK 只含 ARM64 JNI 库；不向游戏注入代码。每次启动各做 3 轮 imported libc fork、显式 guest `SYS_clone(0x1200011)`、`SYS_clone(0x1300011)`，共 9 个 case。子进程只经 pipe 返回检查信息后退出，不返回 ART；raw tid 输出使用两侧 PROT_NONE 的独立 mmap 页。fixture 自身的 poll/wait 有期限，仍需外部超时限制启动和观察。
 
 ## 构建
@@ -101,6 +105,15 @@ try:
         (name, r) for name in names for r in range(3)}
     assert all(code == "0" and case_pid == pid for _, _, code, case_pid in cases)
     assert log.count("host fork atfork parent: held=1") == 3
+    # Every imported fork round passed the loader guard: one marker before its case line.
+    log_lines, previous, guarded = log.splitlines(), 0, 0
+    for index, line in enumerate(log_lines):
+        if "case=" not in line:
+            continue
+        window, previous = log_lines[previous:index], index + 1
+        if "case=imported-libc-fork " in line:
+            guarded += sum(bool(re.search(r"host fork loader guard: result=[1-9]\d* ", w)) for w in window) == 1
+    assert guarded == 3
     for flags in ["1200011", "1300011"]:
         assert log.count("raw clone tid outputs: flags=" + flags + " safe=1 ") == 3
         assert len(re.findall(r"raw clone guard: flags=" + flags +
@@ -117,10 +130,10 @@ finally:
             cleanup_errors.append(error)
     if cleanup_errors:
         raise RuntimeError("test package/property cleanup incomplete")
-print("PASS: ARM64, one PID, 9 functional cases, host-atfork=3, raw1200011=3, raw1300011=3")
+print("PASS: ARM64, one PID, 9 functional cases, host-atfork=3, loader-guard=3, raw1200011=3, raw1300011=3")
 ```
 
-验收必须联合功能与日志：imported fork 的 3 条独立 host-atfork held=1；显式 1200011 与 1300011 各 3 条 checker safe=1 和 raw held=1，并逐 case/round 关联同 PID。公共 `fork` 的 dladdr 在 guest libc 不代表其内部一定走 raw GOT。本 API 34 实物 proxy 的 `__clone_for_fork` thunk 转到宿主 Bionic fork；普通 imported fork 不能计为 raw GOT 覆盖。隔离 mmap 通过也不代表所有 guest pthread/tid 地址都通过保守 TLS/pthread/host-stack VMA 检查。
+验收必须联合功能与日志：imported fork 的 3 条独立 host-atfork held=1，且每轮在它的 case 行之前恰有一条 `host fork loader guard: result=<子进程>`（宿主 fork 在 loader 锁里发出，见 [bridge/README](../../README.md)）；显式 1200011 与 1300011 各 3 条 checker safe=1 和 raw held=1，并逐 case/round 关联同 PID。公共 `fork` 的 dladdr 在 guest libc 不代表其内部一定走 raw GOT。本 API 34 实物 proxy 的 `__clone_for_fork` thunk 转到宿主 Bionic fork；普通 imported fork 不能计为 raw GOT 覆盖。隔离 mmap 通过也不代表所有 guest pthread/tid 地址都通过保守 TLS/pthread/host-stack VMA 检查。
 
 ## 已有记录与边界
 

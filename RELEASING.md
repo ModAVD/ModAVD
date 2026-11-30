@@ -1,5 +1,9 @@
 # ModAVD 发版检查清单
 
+**简体中文** | [English](RELEASING.en.md)
+
+<!-- RELEASING.md 和 RELEASING.en.md 逐节对应：改了其中一份，请在同一个 PR 里把另一份也改了。 -->
+
 构建和包装入口在本仓库的 [`tools/`](tools/README.md)：`tools/build/build-sdk.ps1`、`tools/pubrel/release.ps1`（说明见 [tools/pubrel/README.md](tools/pubrel/README.md)）；发版前回归在 [ModAVDE2E](https://github.com/ModAVD/ModAVDE2E)。
 本机路径（源码树、临时目录、外部输入）用参数或本机配置给，见 [tools/README.md](tools/README.md)「本机配置」；外部构建方法见文档站的[从源码构建](https://modavd.github.io/develop/build)。
 
@@ -34,20 +38,20 @@ mas30、mas32 是旧写法 `v37.2.10-masN`，保持不变，算作 `0.N.0`；`0.
 - [ ] 先预览构建命令，再另行安排实际构建：`pwsh -NoProfile -File tools/build/build-sdk.ps1 -Build 0.42 -WhatIf`。实际构建去掉 `-WhatIf`，并行度最多 16；目标 SDK 已存在时停止。
 - [ ] 确认 SDK 中 `source.properties` 的 `Pkg.BuildId=0.42.0`（产物目录 `sdk-0.42.0`），并保留构建入口生成的 `build-info.json`。
 - [ ] **在测试机上跑回归**：启动/关机、WHPX、GLES/GuestAngle、MAA/MaaFW 共享内存截图与点击、已有游戏及相关修复；记录结果。运行器和套件在 [ModAVDE2E](https://github.com/ModAVD/ModAVDE2E)，改了什么跑什么（`-Scope`），先 `-DryRun` 看会跑哪些项；结果表 `results.md` 自己留着，不进 Release 说明。计划内关闭实例先执行 `adb -P <独立端口> -s emulator-<实例端口> shell sync`，再 `emu kill`。
-- [ ] 「更新内容」不手写，从各 PR 带的说明文件汇总：`pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version <版本>` 把四个仓库 `changelog.d` 里上一版以后新加的文件每个写成一条，进 `tools/pubrel/config/changelog.json` 最前面本版那一条。它同时列出没带说明文件的提交，过一眼有没有漏的；漏了就补一个文件再跑。用法见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版」。
+- [ ] 「更新内容」和英文的「What's new」不手写，从各 PR 带的说明文件（两行：先中文、再英文）汇总：`pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version <版本>` 把四个仓库 `changelog.d` 里上一版以后新加的文件每个写成一条中文、一条英文，进 `tools/pubrel/config/changelog.json` 最前面本版那一条。它同时列出没带说明文件的提交，过一眼有没有漏的；漏了就补一个文件再跑。用法见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版」。
 - [ ] 这一版重新打包的组件，版本号设成这一版的版本号，`release/<版本>.md` 用 `release_tools.py component-notes` 生成。
 - [ ] 汇总完看长度：`python -I tools/pubrel/release_tools.py notes-budget --build 0.42 [--sdk <SDK根目录>]` 报出机读行（限 8000 字，带 `changelog.json` 最前面最多 10 版的改动）和分隔行以上的公告（限 4000 字）各多长，超了就报错，过了 90% 会提醒。`release.ps1` 的预检也查这一项，不用等到第 7 步。
-- [ ] 怎么更新、已知问题不写进 Release 说明：新发现的问题建 issue、打上 `bug`；这一版有要用户动手的事（比如更新前要先关实例），用 `collect-changelog.ps1 -Note` 写成一条「说明」。
+- [ ] 怎么更新、已知问题不写进 Release 说明：新发现的问题建 issue、打上 `bug`；这一版有要用户动手的事（比如更新前要先关实例），用 `collect-changelog.ps1 -Note` 写成一条「说明」，英文用 `-NoteEn` 一起给。
 
 ## 生成和核对
 
 默认只在本地执行到隐私扫描。SDK 和管理器包通过参数指定，源码树、源码基准、说明和许可证目录等外部输入用参数或本机配置给（见 [tools/pubrel/README.md](tools/pubrel/README.md)「外部输入」）：
 
 ```powershell
-pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sdk <SDK根目录> -Manager <ModAVDManager-版本-win-x64.zip> -ImeApk <modavd-ime.apk> -ExtrasDll <modavd_extras.dll> -MumuShim <external_renderer_ipc.dll>
+pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sdk <SDK根目录> -Manager <含 InstallerX 部署支持的 ModAVDManager-版本-win-x64.zip> -ImeApk <modavd-ime.apk> -InstallerApk <InstallerX-Revived-online-26.09.apk> -InstallerRepo <InstallerX-Revived 源码克隆> -ExtrasDll <modavd_extras.dll> -MumuShim <external_renderer_ipc.dll>
 ```
 
-`-ImeApk`、`-ExtrasDll`、`-MumuShim` 打包时都必须给：宿主输入法 APK 的哈希钉在 `tools/pubrel/config/components.SHA256SUMS.txt` 里，钉了没给就停；截图库和 MuMu 兼容外壳每个包都带，没给就停。
+`-ImeApk`、`-InstallerApk`（配 `-InstallerRepo`）、`-ExtrasDll`、`-MumuShim` 打包时都必须给：宿主输入法和应用安装器 APK 的哈希钉在 `tools/pubrel/config/components.SHA256SUMS.txt` 里，钉了没给就停（`-InstallerApk` 和 `-InstallerRepo` 也可写进本机配置，`-InstallerRepo` 用于把固定提交的 GPL-3.0 对应源码打进源码总包）；截图库和 MuMu 兼容外壳每个包都带，没给就停。
 
 0.39.0 起包里有 ModAVDExtras 的截图库 `extras\modavd_extras.dll`（LGPL-3.0-or-later）：`-ExtrasDll` 给它 Release 里的附件（还没发版时给发版分支头上 CI 编出的那份）。本仓库不钉它的版本和哈希，和管理器一样发版时自动取：版本取 ModAVDExtras `release/0.<N>` 头上 `CMakeLists.txt` 写的那一版（打了 tag 就认 tag），DLL 要和那个提交的 `release/<版本>.SHA256SUMS.txt` 对上，对不上就停。截图库发新版不用再改本仓库。同一版 ModAVDExtras 的 MuMu 兼容外壳 `external_renderer_ipc.dll` 放成 `mumu-shim\shell\sdk\external_renderer_ipc.dll`（`-MumuShim`），给单独装的 MAA 用：在 MAA 里把 MuMu 路径填成 `<ModAVD 根目录>\mumu-shim`；它和截图库要出自 ModAVDExtras 同一个提交的校验表，两个要一起给。管理器、截图库还没打 tag 时，取它们发版分支头上的提交（见上面「发版分支」和 [tools/pubrel/README.md](tools/pubrel/README.md)「组件还没打 tag 时」）。
 
@@ -58,13 +62,13 @@ pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sd
    输出的 `patches/series.json`、`patches/BASE.md` 是发版克隆里那两份加上这一版：和已发布的系列基准、分支头都相同的，沿用已发布的目录（导出放到 `work/patches-reused/`，不进 `patches/`）；其余的是新目录，在 `series.json` 最前面加一条，`BASE.md` 的版本表、目录表各加一行、目录表下面加一句说明。新补丁的许可证、做了什么只能人写，留成「发布前填写」，`checks.py metadata` 见到就失败。`logs/patch-dirs.json` 记每个仓库用哪个目录、是不是新的。
 5. **源码总包与清单**：没变的源码文件逐个验哈希后复用，只给变化的源项目重新归档。用 `7z a -tzip -mx0 -mcu=on` 生成和平台无关的 `ModAVD-0.34.0-sources.zip`，外层文件夹同名；包括对应源码、`SOURCES.txt`、两份 manifest 和包内的 `SHA256SUMS.txt`。清单同时同步到本仓库 `manifests/`，不再分别上传附件。
 6. **两层校验表**：包内那份只列逐个源码文件，排除自身；外层 `SHA256SUMS.txt` **只列主包和源码总包这两行**。
-7. **Release 说明**：第一行是机读注释（版本、构建号、上游版本、最低 AUTO-MAS 版本、`changelog.json` 最前面最多 10 版的改动摘要）；接着是更新公告（一行各组件的版本，和从各 PR 的说明文件汇总的更新内容）；然后一行 `<!-- modavd:github-only -->`；以下是两个 ZIP 的字节数和 SHA-256、源码包的文件数和总大小。逐个源码文件的 SHA-256 不进说明，见源码包内和本仓库 `release/` 的 `<版本>.sources.SHA256SUMS.txt`。分隔行以上会同步到 Mirror 酱、在 AUTO-MAS 里显示，限 4000 字，不放哈希。
+7. **Release 说明**：第一行是机读注释（版本、构建号、上游版本、最低 AUTO-MAS 版本、`changelog.json` 最前面最多 10 版的改动摘要）；接着是更新公告（一行各组件的版本，和从各 PR 的说明文件汇总的更新内容）；然后一行 `<!-- modavd:github-only -->`；以下先是英文的「What's new」（同样的开头一行和英文的更新内容），再是两个 ZIP 的字节数和 SHA-256、源码包的文件数和总大小。逐个源码文件的 SHA-256 不进说明，见源码包内和本仓库 `release/` 的 `<版本>.sources.SHA256SUMS.txt`。分隔行以上只有中文，会同步到 Mirror 酱、在 AUTO-MAS 里显示，限 4000 字，不放哈希；英文在分隔行以下，只在 GitHub 上显示，不算进 4000 字。
 8. **隐私**：主包、补丁、全部源码成员及发布元数据均须通过，用 `scripts/privacy.py` 的通用规则加上维护者仓库外的私有规则（`-PrivateRules`，没加载到就停）；通用规则也在仓库 CI 中运行。新命中要核对来源，白名单固定具体文件/内容，不按姓氏全局放行。报告必须是 0 失败。上次扫过干净、内容没变的文件按本机缓存跳过（扫描器或规则一变就全部重扫，`-NoPrivacyCache` 强制全扫）；带 `-DraftRelease` 真要上传的那一轮不读缓存、全部重扫，扫完照样写缓存。见 [tools/pubrel/README.md](tools/pubrel/README.md)「共享校验与隐私规则」。
 
 - [ ] 把输出 `patches/` 下的新目录和 `BASE.md`、`series.json`（直接覆盖仓库里的，它们就是在仓库那两份上加的）、manifest，以及生成的 Release 说明纳入待审核的发版提交；填完 `BASE.md` 里的「发布前填写」（新补丁按所改文件归许可证、写清新增了什么）；核对 `series.json` 中的基准、数量和树。
 - [ ] 在 `release/` 一起保存 `<版本>.md`、`<版本>.SHA256SUMS.txt`（外层）、`<版本>.sources.SHA256SUMS.txt`（包内）和 `<版本>.assets.json`（字节数与摘要），`<版本>` 不带 `v`，例如 `0.34.0.md`。后者来自包装输出的 `release-assets.json`，不要从旧版手工抄数字。
 - [ ] `checks.py`、`privacy.py`、白名单只有 `scripts/` 这一份，CI 和发版工具共用。`privacy-private-rules.json`（带真名、私人邮箱、主机名、本机目录的规则）只放在维护者本机、仓库外面，绝不提交。
-- [ ] 发版 PR 一起带上 `release/<版本>.issues.json`（这一版要关、要补评论的 issue，带 `pending-release` 的都写上），用 `tools/pubrel/release-pr.ps1 -PlanFile <清单>` 从发版清单生成；审过以后在 PR 正文写上一行 `Reviewed-Head: <审过的头，40 位>`（同一个脚本加 `-BodyFile` 生成）。格式见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版 PR 和 GitHub 上的两个 workflow」。
+- [ ] 发版 PR 一起带上 `release/<版本>.issues.json`（这一版要关、要补评论的 issue，带 `0-pending-release` 的都写上），用 `tools/pubrel/release-pr.ps1 -PlanFile <清单>` 从发版清单生成；审过以后在 PR 正文写上一行 `Reviewed-Head: <审过的头，40 位>`（同一个脚本加 `-BodyFile` 生成）。格式见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版 PR 和 GitHub 上的两个 workflow」。
 - [ ] CI 补丁回放、一致性与隐私检查全部通过。需要本地复验时，使用下一节的同一组命令。
 
 ## 草稿与发布
@@ -81,7 +85,7 @@ pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sd
 - [ ] 草稿建好后触发 `gh workflow run verify-release.yml --repo ModAVD/ModAVD -f version=<版本>`（[#134](https://github.com/ModAVD/ModAVD/issues/134)）：它在 GitHub 上下载附件，和 `release/0.<N>` 上发版提交的 `release/<版本>.SHA256SUMS.txt`、`release/<版本>.md` 核对，再核发版 PR 正文写的审过的头和合并提交的树相同。没过不发布。
 - [ ] **人工过目草稿后再发布**：目标标签/提交、版本号、两层校验表、附件字节数与摘要、源码对应关系、许可证、隐私报告、issue 链接、升级说明和分隔行以上的公告均正确。
 - [ ] 经维护者确认后通过 GitHub 页面发布；自动脚本只创建草稿，不发布、不改仓库设置。
-- [ ] 发布时 `close-released-issues.yml` 自动跑：按 tag 所在提交上的 `release/<版本>.issues.json` 逐条核修它的 PR 进了这一版，过了的关掉（或补评论）、附发布链接、去掉 `pending-release`；核不过的留着标签，列在 job summary 里。看一眼 summary；失败了修好以后 `gh workflow run close-released-issues.yml --repo ModAVD/ModAVD -f version=<版本>` 重跑，只补还没做的。`release: published` 用的是 tag 所在提交上的 workflow 文件，所以发版分支上要有 `close-released-issues.yml`（发布脚本第 1 步会核）；没有就只能发布后手动跑上面那条。
+- [ ] 发布时 `close-released-issues.yml` 自动跑：按 tag 所在提交上的 `release/<版本>.issues.json` 逐条核修它的 PR 进了这一版，过了的关掉（或补评论）、附发布链接、去掉 `0-pending-release`；核不过的留着标签，列在 job summary 里。看一眼 summary；失败了修好以后 `gh workflow run close-released-issues.yml --repo ModAVD/ModAVD -f version=<版本>` 重跑，只补还没做的。`release: published` 用的是 tag 所在提交上的 workflow 文件，所以发版分支上要有 `close-released-issues.yml`（发布脚本第 1 步会核）；没有就只能发布后手动跑上面那条。
 - [ ] 三个源码仓库的 `release/0.<N>` 和 tag、默认分支暂时还在本机推（要能跨仓库写的凭据，没上 CI）。
 - [ ] 发布后要改公告（例如补一条已知问题）就直接编辑 Release；分隔行和第一行机读注释不要删。
 

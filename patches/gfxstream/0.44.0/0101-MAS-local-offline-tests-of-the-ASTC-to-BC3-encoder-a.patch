@@ -1,0 +1,541 @@
+From 021447bd377376ee27079507d43b0219f596265a Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 23:56:25 +0100
+Subject: [PATCH 101/104] MAS local: offline tests of the ASTC to BC3 encoder
+ algorithm
+
+MAS local (ModAVD/ModAVD#254), tests only.
+
+The SPIR-V of astc_to_bc3.comp cannot be run here, so the test transcribes
+the shader's encoder to C++ line by line (float32 power iteration from the
+bounding box diagonal, the lane-order tie break of the endpoint pick, 565
+rounding, the [1,3,2,0] and [1,7,6,5,4,3,2,0] look-up tables, the
+endpoint swap with index ^ 1, the alpha indices split over the two words)
+and checks it against a plain BC3 decoder:
+- constant blocks: only the 565 rounding (<= 4 / 2 / 4), alpha exact;
+- two colours that 565 holds exactly come back exactly (2000 blocks);
+- a grey ramp keeps its brightness (no transfer curve in the encoder, so
+  the BC3_SRGB view's decode is the only one), error within half a palette
+  step plus the endpoint rounding;
+- 20000 random blocks: colour0 >= colour1 (never BC1's 3-colour mode),
+  alpha endpoints are the block's max / min, every alpha within
+  (max - min) / 14 + 1 (so the split 3-bit indices land where they
+  should);
+- a block with three unrelated 0/255 channels (a mask or id map) is off by
+  at least 128 somewhere: what =2 keeps away from BC3.
+This checks the algorithm, not the compiled shader; GLSL round() at .5 is
+implementation-defined and std::round is used.
+
+Also clang-format on the new files (whitespace only).
+
+Test: 24/24 pass, built by hand with the release flags. Not run in the
+emulator.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Ieee353557fb60b8306bb1d7ddab5e4837c39db33
+---
+ .../emulated_textures/astc_bc3_policy.h       |  16 +-
+ .../astc_bc3_policy_unittest.cpp              | 334 ++++++++++++++++--
+ .../vulkan/emulated_textures/astc_bc3_stats.h |  13 +-
+ 3 files changed, 327 insertions(+), 36 deletions(-)
+
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.h b/host/vulkan/emulated_textures/astc_bc3_policy.h
+index e33f6dac..b747f73b 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.h
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.h
+@@ -50,14 +50,14 @@ enum class AstcBc3Reason {
+     Transcoded,
+     // ANDROID_EMU_VK_ASTC_BC3=2, kept RGBA8 because of:
+     UnormFormat,  // ASTC *_UNORM_BLOCK: may hold data (normals, masks, weights, indices)
+-    NotImage2D,  // 1D or 3D image
+-    MultiLayer,  // more than one array layer (cube maps too)
+-    Flags,      // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
+-    FormatList,  // a VkImageFormatListCreateInfo in pNext
+-    Usage,       // usage other than SAMPLED / TRANSFER_SRC / TRANSFER_DST
+-    Tiling,      // not VK_IMAGE_TILING_OPTIMAL
+-    Samples,     // more than one sample
+-    EdgeBlocks,  // a mip level's last BC3 block would read past the last ASTC block
++    NotImage2D,   // 1D or 3D image
++    MultiLayer,   // more than one array layer (cube maps too)
++    Flags,        // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
++    FormatList,   // a VkImageFormatListCreateInfo in pNext
++    Usage,        // usage other than SAMPLED / TRANSFER_SRC / TRANSFER_DST
++    Tiling,       // not VK_IMAGE_TILING_OPTIMAL
++    Samples,      // more than one sample
++    EdgeBlocks,   // a mip level's last BC3 block would read past the last ASTC block
+ };
+ 
+ // The parts of a VkImageCreateInfo the decision looks at.
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+index 5f946aee..1a197a18 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -14,12 +14,14 @@
+ 
+ // MAS local (ModAVD/ModAVD#254): tests for the per-image ASTC -> BC3 decision.
+ 
+-#include "emulated_textures/astc_bc3_policy.h"
+-
+ #include <gtest/gtest.h>
+ 
++#include "emulated_textures/astc_bc3_policy.h"
++
+ #include <algorithm>
+ #include <chrono>
++#include <cmath>
++#include <cstdlib>
+ #include <string>
+ #include <vector>
+ 
+@@ -85,10 +87,14 @@ AstcBc3ImageDesc colourTexture(VkFormat format, uint32_t w = 1024, uint32_t h =
+ 
+ TEST(AstcBc3Policy, FormatTables) {
+     for (const auto& f : allAstcFormats()) {
+-        EXPECT_TRUE(isAstcLdrUnorm(f.unorm)) << f.unorm;
+-        EXPECT_FALSE(isAstcLdrSrgb(f.unorm)) << f.unorm;
+-        EXPECT_TRUE(isAstcLdrSrgb(f.srgb)) << f.srgb;
+-        EXPECT_FALSE(isAstcLdrUnorm(f.srgb)) << f.srgb;
++        EXPECT_TRUE(isAstcLdrUnorm(f.unorm)) << f
++        .unorm;
++        EXPECT_FALSE(isAstcLdrSrgb(f.unorm)) << f
++        .unorm;
++        EXPECT_TRUE(isAstcLdrSrgb(f.srgb)) << f
++        .srgb;
++        EXPECT_FALSE(isAstcLdrUnorm(f.srgb)) << f
++        .srgb;
+         EXPECT_EQ(astcBlockExtent(f.unorm).width, f.w);
+         EXPECT_EQ(astcBlockExtent(f.unorm).height, f.h);
+         EXPECT_EQ(astcBlockExtent(f.srgb).width, f.w);
+@@ -137,7 +143,11 @@ TEST(AstcBc3Policy, ParseMode) {
+ 
+ TEST(AstcBc3Policy, OffDecodesEverythingToRgba8) {
+     for (const auto& f : allAstcFormats()) {
+-        for (VkFormat format : {f.unorm, f.srgb}) {
++        for (VkFormat format : {
++                 f
++                 .unorm, f
++                 .srgb
++             }) {
+             const auto d = decideAstcBc3(AstcBc3Mode::Off, colourTexture(format));
+             EXPECT_FALSE(d.bc3);
+             EXPECT_EQ(d.reason, AstcBc3Reason::ModeOff);
+@@ -148,7 +158,11 @@ TEST(AstcBc3Policy, OffDecodesEverythingToRgba8) {
+ // =1 must stay what 0.43.0 did: every ASTC image, also UNORM, 3D, 1D, arrays and attachments.
+ TEST(AstcBc3Policy, ModeAllIsTheOldBehaviour) {
+     for (const auto& f : allAstcFormats()) {
+-        for (VkFormat format : {f.unorm, f.srgb}) {
++        for (VkFormat format : {
++                 f
++                 .unorm, f
++                 .srgb
++             }) {
+             auto image = colourTexture(format, 30, 17);
+             image.arrayLayers = 6;
+             image.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+@@ -171,7 +185,8 @@ AstcBc3Reason colorOnly(const AstcBc3ImageDesc& image) {
+ 
+ // =2 keeps everything that is not a plain sampled texture in RGBA8.
+ TEST(AstcBc3Policy, ColorOnlyNeedsAPlainSampledImage) {
+-    const VkFormat f = VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
++    const VkFormat f
++    = VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
+     EXPECT_EQ(colorOnly(colourTexture(f)), AstcBc3Reason::Transcoded);
+ 
+     auto image = colourTexture(f);
+@@ -208,7 +223,11 @@ TEST(AstcBc3Policy, ColorOnlyNeedsAPlainSampledImage) {
+ // Star Rail's ASTC 4x4 3D images (and any 1D image) stay RGBA8 with =2, in every format.
+ TEST(AstcBc3Policy, ColorOnlyKeeps3DAnd1DInRgba8) {
+     for (const auto& f : allAstcFormats()) {
+-        for (VkFormat format : {f.unorm, f.srgb}) {
++        for (VkFormat format : {
++                 f
++                 .unorm, f
++                 .srgb
++             }) {
+             auto image = colourTexture(format, 32, 32);
+             image.mipLevels = 1;
+             image.extent.depth = 32;
+@@ -227,7 +246,8 @@ TEST(AstcBc3Policy, ColorOnlyKeeps3DAnd1DInRgba8) {
+ }
+ 
+ TEST(AstcBc3Policy, ColorOnlyNeedsOneLayer) {
+-    const VkFormat f = VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
++    const VkFormat f
++    = VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+     auto image = colourTexture(f, 256, 256);
+     for (uint32_t layers : {2u, 6u, 16u, 2048u}) {
+         image.arrayLayers = layers;
+@@ -258,9 +278,16 @@ TEST(AstcBc3Policy, EdgeBlocksMatchTheShaderFootprint) {
+     for (const auto& f : allAstcFormats()) {
+         for (uint32_t w = 1; w <= 130; ++w) {
+             for (uint32_t h : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 9u, 10u, 17u, 30u, 64u, 100u}) {
+-                EXPECT_EQ(astcBc3BlocksInsideAstcGrid({w, h, 1}, 1, {f.w, f.h}),
++                EXPECT_EQ(astcBc3BlocksInsideAstcGrid({w, h, 1}, 1,
++                                                      {
++                                                          f
++                                                          .w, f
++                                                          .h
++                                                      }),
+                           simulatedInside(w, h, f.w, f.h))
+-                    << w << "x" << h << " block " << f.w << "x" << f.h;
++                    << w << "x" << h << " block " << f
++                .w << "x" << f
++                .h;
+             }
+         }
+     }
+@@ -278,8 +305,7 @@ TEST(AstcBc3Policy, EdgeBlocksKnownSizes) {
+     EXPECT_TRUE(failing(4).empty());
+     EXPECT_TRUE(failing(8).empty());
+     EXPECT_TRUE(failing(12).empty());
+-    EXPECT_EQ(failing(6),
+-              (std::vector<uint32_t>{5, 6, 17, 18, 29, 30, 41, 42, 53, 54}));
++    EXPECT_EQ(failing(6), (std::vector<uint32_t>{5, 6, 17, 18, 29, 30, 41, 42, 53, 54}));
+     EXPECT_EQ(failing(10), (std::vector<uint32_t>{9, 10, 29, 30, 49, 50}));
+     const auto five = failing(5);
+     for (uint32_t w : {5u, 9u, 10u, 13u, 14u, 15u, 25u, 29u, 30u, 33u, 34u, 35u, 45u}) {
+@@ -289,9 +315,13 @@ TEST(AstcBc3Policy, EdgeBlocksKnownSizes) {
+     for (const auto& f : allAstcFormats()) {
+         for (uint32_t s = 1; s <= 4096; s *= 2) {
+             auto image = colourTexture(f.srgb, s, s);
+-            EXPECT_TRUE(astcBc3BlocksInsideAstcGrid(image.extent, image.mipLevels, {f.w, f.h}))
+-                << s;
+-            EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded) << f.srgb << " " << s;
++            EXPECT_TRUE(astcBc3BlocksInsideAstcGrid(image.extent, image.mipLevels, {
++                f
++                .w, f
++                .h
++            })) << s;
++            EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded) << f
++            .srgb << " " << s;
+         }
+     }
+     // A level further down the chain can fail although level 0 passes: 96x96 with 6x6 blocks
+@@ -308,8 +338,10 @@ TEST(AstcBc3Policy, EdgeBlocksKnownSizes) {
+ 
+ TEST(AstcBc3Policy, ColorOnlyKeepsUnormInRgba8) {
+     for (const auto& f : allAstcFormats()) {
+-        EXPECT_EQ(colorOnly(colourTexture(f.unorm)), AstcBc3Reason::UnormFormat) << f.unorm;
+-        EXPECT_EQ(colorOnly(colourTexture(f.srgb)), AstcBc3Reason::Transcoded) << f.srgb;
++        EXPECT_EQ(colorOnly(colourTexture(f.unorm)), AstcBc3Reason::UnormFormat) << f
++        .unorm;
++        EXPECT_EQ(colorOnly(colourTexture(f.srgb)), AstcBc3Reason::Transcoded) << f
++        .srgb;
+     }
+ }
+ 
+@@ -430,7 +462,8 @@ TEST(AstcBc3Stats, AtMostOneLineAMinuteAndOnlyAfterAChange) {
+ 
+ TEST(AstcBc3Stats, FirstSeenOncePerFormatTypeAndReason) {
+     AstcBc3Stats stats(fakeNow);
+-    const VkFormat f = VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
++    const VkFormat f
++    = VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
+     EXPECT_TRUE(stats.firstSeen(f, VK_IMAGE_TYPE_2D, AstcBc3Reason::Transcoded));
+     EXPECT_FALSE(stats.firstSeen(f, VK_IMAGE_TYPE_2D, AstcBc3Reason::Transcoded));
+     EXPECT_TRUE(stats.firstSeen(f, VK_IMAGE_TYPE_2D, AstcBc3Reason::MultiLayer));
+@@ -452,6 +485,265 @@ TEST(AstcBc3Stats, EveryReasonHasNames) {
+     }
+ }
+ 
++// ---------------------------------------------------------------------------------------------
++// The BC3 encoder of shaders/astc_to_bc3.comp, transcribed line by line to C++ (float32, the same
++// endpoint rule, look-up tables and bit packing; one 4x4 block, texel i = 4 * y + x is subgroup
++// lane i of the cluster). The SPIR-V cannot be run here, so this checks the algorithm, not the
++// compiled shader. GLSL round() is implementation-defined at .5; std::round is used.
++struct Rgba {
++    uint32_t r, g, b, a;
++};
++struct Bc3Block {
++    uint32_t w[4];  // result.rgba of the shader
++};
++
++uint32_t bitfieldExtract(uint32_t v, int offset, int bits) {
++    return (v >> offset) & ((1u << bits) - 1);
++}
++uint32_t pack565(const float c[3]) {
++    const uint32_t r = static_cast<uint32_t>(std::round(c[0] * 31.0f / 255.0f));
++    const uint32_t g = static_cast<uint32_t>(std::round(c[1] * 63.0f / 255.0f));
++    const uint32_t b = static_cast<uint32_t>(std::round(c[2] * 31.0f / 255.0f));
++    return (r << 11) | (g << 5) | b;
++}
++
++Bc3Block shaderEncode(const Rgba texels[16]) {
++    // computeEndpoints
++    uint32_t sum[3] = {0, 0, 0}, mn[3] = {255, 255, 255}, mx[3] = {0, 0, 0};
++    for (int i = 0; i < 16; ++i) {
++        const uint32_t c[3] = {texels[i].r, texels[i].g, texels[i].b};
++        for (int k = 0; k < 3; ++k) {
++            sum[k] += c[k];
++            mn[k] = std::min(mn[k], c[k]);
++            mx[k] = std::max(mx[k], c[k]);
++        }
++    }
++    float minE[3], maxE[3];
++    if (mn[0] == mx[0] && mn[1] == mx[1] && mn[2] == mx[2]) {
++        for (int k = 0; k < 3; ++k) minE[k] = maxE[k] = static_cast<float>(mn[k]);
++    } else {
++        int avg[3];
++        for (int k = 0; k < 3; ++k) avg[k] = static_cast<int>((sum[k] + 8) >> 4);
++        int c1[3] = {0, 0, 0}, c2[3] = {0, 0, 0};  // rr rg rb, gg gb bb
++        for (int i = 0; i < 16; ++i) {
++            const int d[3] = {static_cast<int>(texels[i].r) - avg[0],
++                              static_cast<int>(texels[i].g) - avg[1],
++                              static_cast<int>(texels[i].b) - avg[2]};
++            c1[0] += d[0] * d[0];
++            c1[1] += d[0] * d[1];
++            c1[2] += d[0] * d[2];
++            c2[0] += d[1] * d[1];
++            c2[1] += d[1] * d[2];
++            c2[2] += d[2] * d[2];
++        }
++        const float m[3][3] = {{float(c1[0]), float(c1[1]), float(c1[2])},
++                               {float(c1[1]), float(c2[0]), float(c2[1])},
++                               {float(c1[2]), float(c2[1]), float(c2[2])}};
++        float axis[3] = {float(mx[0] - mn[0]), float(mx[1] - mn[1]), float(mx[2] - mn[2])};
++        for (int it = 0; it < 4; ++it) {
++            float n[3];
++            for (int r = 0; r < 3; ++r)
++                n[r] = m[r][0] * axis[0] + m[r][1] * axis[1] + m[r][2] * axis[2];
++            for (int r = 0; r < 3; ++r) axis[r] = n[r];
++        }
++        const float magn =
++            std::max(std::max(std::fabs(axis[0]), std::fabs(axis[1])), std::fabs(axis[2]));
++        if (magn < 4.0f) {
++            axis[0] = 0.299f;
++            axis[1] = 0.587f;
++            axis[2] = 0.114f;
++        } else {
++            for (float& a : axis) a /= magn;
++        }
++        float dist[16], dmin = 0, dmax = 0;
++        for (int i = 0; i < 16; ++i) {
++            dist[i] = float(texels[i].r) * axis[0] + float(texels[i].g) * axis[1] +
++                      float(texels[i].b) * axis[2];
++            dmin = i ? std::min(dmin, dist[i]) : dist[i];
++            dmax = i ? std::max(dmax, dist[i]) : dist[i];
++        }
++        int iMin = 0, iMax = 0;  // subgroupClusteredMax of the lane ids: the last one
++        for (int i = 0; i < 16; ++i) {
++            if (dist[i] == dmin) iMin = i;
++            if (dist[i] == dmax) iMax = i;
++        }
++        const uint32_t* tmin = &texels[iMin].r;
++        const uint32_t* tmax = &texels[iMax].r;
++        for (int k = 0; k < 3; ++k) {
++            minE[k] = float(tmin[k]);
++            maxE[k] = float(tmax[k]);
++        }
++    }
++    uint32_t ex = pack565(minE), ey = pack565(maxE);
++    uint32_t colorIndices = 0;
++    for (int i = 0; i < 16; ++i) {
++        uint32_t index = 0;
++        if (ex != ey) {
++            const float line[3] = {maxE[0] - minE[0], maxE[1] - minE[1], maxE[2] - minE[2]};
++            const float c[3] = {float(texels[i].r) - minE[0], float(texels[i].g) - minE[1],
++                                float(texels[i].b) - minE[2]};
++            const float x = (c[0] * line[0] + c[1] * line[1] + c[2] * line[2]) /
++                            (line[0] * line[0] + line[1] * line[1] + line[2] * line[2]);
++            const int idx = static_cast<int>(std::round(std::clamp(x * 3.0f, 0.0f, 3.0f)));
++            index = bitfieldExtract(45u, idx * 2, 2);
++        }
++        if (ex > ey) index ^= 1;
++        colorIndices |= index << (2 * i);
++    }
++    if (ex > ey) std::swap(ex, ey);
++    // encodeAlpha
++    uint32_t amin = 255, amax = 0;
++    for (int i = 0; i < 16; ++i) {
++        amin = std::min(amin, texels[i].a);
++        amax = std::max(amax, texels[i].a);
++    }
++    uint32_t packed0 = 0, packed1 = 0;
++    for (uint32_t t = 0; t < 16; ++t) {
++        uint32_t index = 0;
++        if (amin != amax) {
++            const float x = float(texels[t].a - amin) / float(amax - amin);
++            const int idx = static_cast<int>(std::round(std::clamp(x * 7.0f, 0.0f, 7.0f)));
++            index = bitfieldExtract(36984433u, idx * 4, 3);
++        }
++        packed0 |= t < 5 ? 0 : (index << 29) >> (45 - 3 * t);
++        packed1 |= t > 5 ? 0 : index << (3 * t + 16);
++    }
++    Bc3Block out;
++    out.w[0] = (amax & 0xff) | ((amin & 0xff) << 8) | packed1;
++    out.w[1] = packed0;
++    out.w[2] = ey | (ex << 16);
++    out.w[3] = colorIndices;
++    return out;
++}
++
++// A plain BC3 decoder (the format as specified, not the shader).
++void bc3Decode(const Bc3Block& b, Rgba out[16]) {
++    const uint32_t a0 = b.w[0] & 0xff, a1 = (b.w[0] >> 8) & 0xff;
++    uint32_t alpha[8] = {a0, a1};
++    if (a0 > a1) {
++        for (uint32_t i = 1; i < 7; ++i) alpha[i + 1] = ((7 - i) * a0 + i * a1 + 3) / 7;
++    } else {
++        for (uint32_t i = 1; i < 5; ++i) alpha[i + 1] = ((5 - i) * a0 + i * a1 + 2) / 5;
++        alpha[6] = 0;
++        alpha[7] = 255;
++    }
++    const uint64_t abits = (uint64_t(b.w[1]) << 32 | b.w[0]) >> 16;
++    auto expand = [](uint32_t c, Rgba* o) {
++        const uint32_t r = c >> 11, g = (c >> 5) & 63, bl = c & 31;
++        o->r = (r << 3) | (r >> 2);
++        o->g = (g << 2) | (g >> 4);
++        o->b = (bl << 3) | (bl >> 2);
++    };
++    Rgba pal[4];
++    expand(b.w[2] & 0xffff, &pal[0]);
++    expand(b.w[2] >> 16, &pal[1]);
++    // BC2 / BC3 colour blocks are always decoded in the 4-colour mode.
++    pal[2] = {(2 * pal[0].r + pal[1].r + 1) / 3, (2 * pal[0].g + pal[1].g + 1) / 3,
++              (2 * pal[0].b + pal[1].b + 1) / 3, 0};
++    pal[3] = {(pal[0].r + 2 * pal[1].r + 1) / 3, (pal[0].g + 2 * pal[1].g + 1) / 3,
++              (pal[0].b + 2 * pal[1].b + 1) / 3, 0};
++    for (int i = 0; i < 16; ++i) {
++        out[i] = pal[(b.w[3] >> (2 * i)) & 3];
++        out[i].a = alpha[(abits >> (3 * i)) & 7];
++    }
++}
++
++uint32_t maxAbsDiff(const Rgba a[16], const Rgba b[16], bool alpha) {
++    uint32_t m = 0;
++    for (int i = 0; i < 16; ++i) {
++        auto d = [](uint32_t x, uint32_t y) { return x > y ? x - y : y - x; };
++        m = std::max({m, d(a[i].r, b[i].r), d(a[i].g, b[i].g), d(a[i].b, b[i].b)});
++        if (alpha) m = std::max(m, d(a[i].a, b[i].a));
++    }
++    return m;
++}
++
++uint32_t lcg(uint32_t* s) { return *s = *s * 1664525u + 1013904223u; }
++
++TEST(AstcToBc3Encoder, ConstantBlocks) {
++    uint32_t seed = 1;
++    for (int n = 0; n < 2000; ++n) {
++        const uint32_t v = lcg(&seed);
++        Rgba t[16], d[16];
++        for (auto& x : t) x = {v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255};
++        const Bc3Block b = shaderEncode(t);
++        bc3Decode(b, d);
++        // 565 quantization only: <= 4 for 5 bits, <= 2 for 6 bits; alpha exact.
++        for (int i = 0; i < 16; ++i) {
++            EXPECT_LE(std::abs(int(d[i].r) - int(t[i].r)), 4);
++            EXPECT_LE(std::abs(int(d[i].g) - int(t[i].g)), 2);
++            EXPECT_LE(std::abs(int(d[i].b) - int(t[i].b)), 4);
++            EXPECT_EQ(d[i].a, t[i].a);
++        }
++    }
++}
++
++// Two colours that 565 holds exactly come back exactly, whichever order the endpoints get.
++TEST(AstcToBc3Encoder, TwoExactColours) {
++    auto exact = [](uint32_t r5, uint32_t g6, uint32_t b5) {
++        return Rgba{(r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2), 255};
++    };
++    uint32_t seed = 7;
++    for (int n = 0; n < 2000; ++n) {
++        const Rgba c0 = exact(lcg(&seed) % 32, lcg(&seed) % 64, lcg(&seed) % 32);
++        const Rgba c1 = exact(lcg(&seed) % 32, lcg(&seed) % 64, lcg(&seed) % 32);
++        Rgba t[16], d[16];
++        for (int i = 0; i < 16; ++i) t[i] = (lcg(&seed) >> 16) & 1 ? c0 : c1;
++        bc3Decode(shaderEncode(t), d);
++        EXPECT_EQ(maxAbsDiff(t, d, true), 0u) << n;
++    }
++}
++
++// The encoder works on the stored values: no sRGB curve anywhere, so SRGB and UNORM images
++// encode the same bytes and the sampler's own sRGB decode (BC3_SRGB views) is the only one.
++// A grey ramp therefore stays a ramp with errors only from the 4-point quantization.
++TEST(AstcToBc3Encoder, GreyRampHasNoTransferCurve) {
++    Rgba t[16], d[16];
++    for (int i = 0; i < 16; ++i)
++        t[i] = {uint32_t(64 + 8 * i), uint32_t(64 + 8 * i), uint32_t(64 + 8 * i), uint32_t(16 * i)};
++    bc3Decode(shaderEncode(t), d);
++    int64_t signedSum = 0;
++    for (int i = 0; i < 16; ++i) signedSum += int(d[i].g) - int(t[i].g);
++    // 120 over 4 points 40 apart: at most half a step, plus the 5-bit endpoint rounding.
++    EXPECT_LE(maxAbsDiff(t, d, false), 24u);
++    EXPECT_LE(std::abs(signedSum), 16 * 4);  // no brightness shift
++    for (int i = 0; i < 16; ++i) EXPECT_LE(std::abs(int(d[i].a) - int(t[i].a)), 18);  // 240 / 14
++}
++
++TEST(AstcToBc3Encoder, Colour0IsNotBelowColour1AndAlphaPackingIsRight) {
++    uint32_t seed = 3;
++    for (int n = 0; n < 20000; ++n) {
++        Rgba t[16], d[16];
++        for (auto& x : t) {
++            const uint32_t v = lcg(&seed);
++            x = {v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255};
++        }
++        const Bc3Block b = shaderEncode(t);
++        EXPECT_GE(b.w[2] & 0xffff, b.w[2] >> 16);  // colour0 >= colour1: never BC1's 3-colour mode
++        // Alpha: endpoints are the block's max and min, each index the nearest of 8 levels.
++        bc3Decode(b, d);
++        uint32_t amin = 255, amax = 0;
++        for (auto& x : t) amin = std::min(amin, x.a), amax = std::max(amax, x.a);
++        EXPECT_EQ(b.w[0] & 0xff, amax);
++        EXPECT_EQ((b.w[0] >> 8) & 0xff, amin);
++        for (int i = 0; i < 16; ++i) {
++            EXPECT_LE(std::abs(int(d[i].a) - int(t[i].a)), int(amax - amin) / 14 + 1) << n;
++        }
++    }
++}
++
++// What =2 avoids: three unrelated channels in one block (a mask or an id map) cannot be
++// represented by one colour line, while the same values in alpha would come back exactly.
++TEST(AstcToBc3Encoder, IndependentChannelsAreLost) {
++    Rgba t[16], d[16];
++    for (int i = 0; i < 16; ++i) {
++        const uint32_t x = i % 4, y = i / 4;
++        t[i] = {x < 2 ? 255u : 0u, y < 2 ? 255u : 0u, (x + y) % 2 ? 255u : 0u, 255};
++    }
++    bc3Decode(shaderEncode(t), d);
++    EXPECT_GE(maxAbsDiff(t, d, false), 128u);
++}
++
+ TEST(AstcBc3Policy, PossibleForFormat) {
+     for (const auto& f : allAstcFormats()) {
+         EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::Off, f.srgb));
+diff --git a/host/vulkan/emulated_textures/astc_bc3_stats.h b/host/vulkan/emulated_textures/astc_bc3_stats.h
+index d450c714..698435f0 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_stats.h
++++ b/host/vulkan/emulated_textures/astc_bc3_stats.h
+@@ -27,8 +27,9 @@
+ //
+ // The first image of each (format, image type, reason) also gets a line of its own, written by
+ // CompressedImageInfo::countInAstcBc3Stats():
+-//   MAS: emulated texture VK_FORMAT_ASTC_6x6_SRGB_BLOCK VK_IMAGE_TYPE_2D -> VK_FORMAT_BC3_SRGB_BLOCK
+-//       (SRGB colour texture, ...; ANDROID_EMU_VK_ASTC_BC3=2 ...) first image 1024x1024x1 ...
++//   MAS: emulated texture VK_FORMAT_ASTC_6x6_SRGB_BLOCK VK_IMAGE_TYPE_2D
++//       -> VK_FORMAT_BC3_SRGB_BLOCK (SRGB colour texture, ...; ANDROID_EMU_VK_ASTC_BC3=2 ...)
++//       first image 1024x1024x1 ...
+ 
+ #include <time.h>
+ #include <vulkan/vulkan.h>
+@@ -155,8 +156,7 @@ class AstcBc3Stats {
+         const auto now = std::chrono::system_clock::now();
+         const time_t t = std::chrono::system_clock::to_time_t(now);
+         const int ms = static_cast<int>(
+-            std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch())
+-                .count() %
++            std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() %
+             1000);
+         struct tm tm = {};
+ #ifdef _WIN32
+@@ -165,9 +165,8 @@ class AstcBc3Stats {
+         localtime_r(&t, &tm);
+ #endif
+         std::array<char, 32> out{};
+-        snprintf(out.data(), out.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%03d",
+-                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
+-                 tm.tm_sec, ms);
++        snprintf(out.data(), out.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%03d", tm.tm_year + 1900,
++                 tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, ms);
+         return out;
+     }
+ 

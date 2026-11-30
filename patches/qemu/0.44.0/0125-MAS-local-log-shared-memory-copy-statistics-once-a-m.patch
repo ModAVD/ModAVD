@@ -1,0 +1,306 @@
+From 194b191f814a1d86955854329d8ea66198764070 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 20:12:41 +0100
+Subject: [PATCH 125/137] MAS local: log shared memory copy statistics once a
+ minute
+
+The only numbers about the per-frame readback were gfxstream's
+host-frame-submit line: totals since start, a maxUs that is never
+reset, no wall clock, and one figure for everything from issuing the
+GPU readback to the end of the copy. That could not say how often a
+long frame happened, when, or which step was slow.
+
+LatestFrameCopier now counts per window (a minute) and logs one line
+after the copy that ends the window, while frames are copied:
+
+  MAS: shm-copy wall=2026-11-29T18:09:17.042 mode=thread windowSec=60.0
+    frames=1800 copies=1790 coalesced=10 dropped=0 totalCopies=53210
+    waitAvgUs=45 waitMaxUs=900 copyAvgUs=780 copyMaxUs=61000
+    over5ms=3 over20ms=1 over50ms=1 over100ms=0
+
+- wall: local time, so a line can be matched with the host and guest
+  logs.
+- frames: frames notified by the renderer; coalesced: frames folded
+  into a copy that was already pending (the shared memory skipped
+  them); dropped: frames before start or after stop.
+- wait: from the first frame of a pending copy to the start of the
+  copy, i.e. how long the copy thread took to get to it.
+- copy: the renderer's read-pixels call (queueing on the gfxstream
+  readback thread, mapping the PBO and the memcpy). gfxstream's own
+  lines split the mapping and the memcpy.
+- over*ms: copies longer than 5, 20, 50 and 100 ms in the window.
+
+With ANDROID_EMU_SHM_SYNC_COPY=1 the line says mode=sync; wait is 0
+there and copy is time the post path spent on it.
+
+Test: the standalone LatestFrameCopier test checks the line of two
+300 ms windows (frames, copies, coalesced, total, wait and copy
+maxima, the over-threshold counts, the reset between windows, the wall
+clock format) and the sync-mode line. All pass. VideoFrameSharer.cpp
+passes a syntax-only compile with the flags of the release build. The
+emulator has not been rebuilt or run with this change.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Ib5f0a03287f1e0719381d4a92f5d22e9edbc832b
+---
+ .../recording/video/LatestFrameCopier.h       | 159 +++++++++++++++++-
+ .../recording/video/VideoFrameSharer.cpp      |   4 +-
+ 2 files changed, 157 insertions(+), 6 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-recording/src/android/recording/video/LatestFrameCopier.h b/android/android-ui/modules/aemu-recording/src/android/recording/video/LatestFrameCopier.h
+index 013d021ee..32152ba1c 100644
+--- a/android/android-ui/modules/aemu-recording/src/android/recording/video/LatestFrameCopier.h
++++ b/android/android-ui/modules/aemu-recording/src/android/recording/video/LatestFrameCopier.h
+@@ -14,9 +14,16 @@
+ 
+ #pragma once
+ 
++#include <stdint.h>
++#include <stdio.h>
++#include <time.h>
++
++#include <algorithm>
++#include <chrono>
+ #include <condition_variable>
+ #include <functional>
+ #include <mutex>
++#include <string>
+ #include <thread>
+ #include <utility>
+ 
+@@ -38,19 +45,46 @@ namespace recording {
+ // After stop() returns, no copy is running and frames notified later are
+ // dropped, in both modes, until start() is called again. That lets the owner
+ // stop the copier before whatever the copy function calls into goes away.
++//
++// With a log function, one line of statistics is logged after the first copy
++// that ends a window (a minute by default), see formatWindow().
+ class LatestFrameCopier {
+ public:
++    using Clock = std::chrono::steady_clock;
+     using CopyFn = std::function<void()>;
++    using LogFn = std::function<void(const std::string&)>;
+     enum class Mode { Async, Sync };
+ 
++    // Counters of one log window.
++    struct Window {
++        uint64_t frames = 0;     // notify() calls taken (not dropped)
++        uint64_t coalesced = 0;  // frames folded into an already pending copy
++        uint64_t dropped = 0;    // frames before start() or after stop()
++        uint64_t copies = 0;
++        // From the first frame of a pending copy to the start of the copy.
++        uint64_t waitSumUs = 0, waitMaxUs = 0;
++        // The copy function: the renderer's read-pixels call, which includes
++        // waiting for its readback thread, mapping and the memcpy.
++        uint64_t copySumUs = 0, copyMaxUs = 0;
++        uint64_t copyOver[4] = {};  // copies over kOverUs[i]
++    };
++    static constexpr uint64_t kOverUs[4] = {5000, 20000, 50000, 100000};
++
+     // "1" selects the synchronous copy; anything else, or unset, the thread.
+     static Mode modeFromEnv(const char* value) {
+         return value && value[0] == '1' && value[1] == '\0' ? Mode::Sync
+                                                             : Mode::Async;
+     }
+ 
+-    LatestFrameCopier(CopyFn copy, Mode mode)
+-        : mCopy(std::move(copy)), mMode(mode) {}
++    LatestFrameCopier(CopyFn copy,
++                      Mode mode,
++                      LogFn log = {},
++                      Clock::duration logEvery = std::chrono::minutes(1))
++        : mCopy(std::move(copy)),
++          mMode(mode),
++          mLog(std::move(log)),
++          mLogEvery(logEvery),
++          mWindowStart(Clock::now()) {}
+     ~LatestFrameCopier() { stop(); }
+ 
+     LatestFrameCopier(const LatestFrameCopier&) = delete;
+@@ -93,15 +127,18 @@ public:
+     // Called by the renderer for each frame that reached the readback
+     // pipeline, from a render thread or the main loop.
+     void notify() {
++        const auto now = Clock::now();
+         if (mMode == Mode::Sync) {
+             {
+                 std::lock_guard<std::mutex> lock(mLock);
+                 if (mStopped) {
++                    ++mWindow.dropped;
+                     return;
+                 }
++                ++mWindow.frames;
+                 ++mSyncCopies;
+             }
+-            mCopy();
++            runCopy(now);
+             {
+                 std::lock_guard<std::mutex> lock(mLock);
+                 --mSyncCopies;
+@@ -111,14 +148,77 @@ public:
+         }
+         {
+             std::lock_guard<std::mutex> lock(mLock);
+-            if (mStopped || mStopping || mPending) {
++            if (mStopped || mStopping) {
++                ++mWindow.dropped;
++                return;
++            }
++            ++mWindow.frames;
++            if (mPending) {
++                ++mWindow.coalesced;
+                 return;
+             }
+             mPending = true;
++            mPendingSince = now;
+         }
+         mWake.notify_one();
+     }
+ 
++    // Example (fields after the wall clock are counts and microseconds of the
++    // window):
++    // MAS: shm-copy wall=2026-11-29T18:09:17.042 mode=thread windowSec=60.0
++    //   frames=1800 copies=1790 coalesced=10 dropped=0 totalCopies=53210
++    //   waitAvgUs=45 waitMaxUs=900 copyAvgUs=780 copyMaxUs=61000
++    //   over5ms=3 over20ms=1 over50ms=1 over100ms=0
++    static std::string formatWindow(const Window& w,
++                                    Mode mode,
++                                    double windowSec,
++                                    uint64_t totalCopies,
++                                    const std::string& wall) {
++        const auto avg = [](uint64_t sum, uint64_t n) -> unsigned long long {
++            return n ? sum / n : 0;
++        };
++        char buf[512];
++        snprintf(buf, sizeof(buf),
++                 "MAS: shm-copy wall=%s mode=%s windowSec=%.1f frames=%llu "
++                 "copies=%llu coalesced=%llu dropped=%llu totalCopies=%llu "
++                 "waitAvgUs=%llu waitMaxUs=%llu copyAvgUs=%llu copyMaxUs=%llu "
++                 "over5ms=%llu over20ms=%llu over50ms=%llu over100ms=%llu",
++                 wall.c_str(), mode == Mode::Sync ? "sync" : "thread",
++                 windowSec, (unsigned long long)w.frames,
++                 (unsigned long long)w.copies, (unsigned long long)w.coalesced,
++                 (unsigned long long)w.dropped,
++                 (unsigned long long)totalCopies, avg(w.waitSumUs, w.copies),
++                 (unsigned long long)w.waitMaxUs, avg(w.copySumUs, w.copies),
++                 (unsigned long long)w.copyMaxUs,
++                 (unsigned long long)w.copyOver[0],
++                 (unsigned long long)w.copyOver[1],
++                 (unsigned long long)w.copyOver[2],
++                 (unsigned long long)w.copyOver[3]);
++        return buf;
++    }
++
++    // Local wall clock time, e.g. 2026-11-29T18:09:17.042.
++    static std::string wallClockNow() {
++        const auto now = std::chrono::system_clock::now();
++        const time_t t = std::chrono::system_clock::to_time_t(now);
++        const int ms = static_cast<int>(
++                std::chrono::duration_cast<std::chrono::milliseconds>(
++                        now.time_since_epoch())
++                        .count() %
++                1000);
++        struct tm tm = {};
++#ifdef _WIN32
++        localtime_s(&tm, &t);
++#else
++        localtime_r(&t, &tm);
++#endif
++        char buf[40];
++        snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03d",
++                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
++                 tm.tm_min, tm.tm_sec, ms);
++        return buf;
++    }
++
+ private:
+     void run() {
+         std::unique_lock<std::mutex> lock(mLock);
+@@ -128,14 +228,57 @@ private:
+                 return;
+             }
+             mPending = false;
++            const auto since = mPendingSince;
+             lock.unlock();
+-            mCopy();
++            runCopy(since);
+             lock.lock();
+         }
+     }
+ 
++    // |since|: when the oldest frame this copy covers was notified.
++    void runCopy(Clock::time_point since) {
++        const auto start = Clock::now();
++        mCopy();
++        const auto end = Clock::now();
++        const auto us = [](Clock::duration d) {
++            return static_cast<uint64_t>(std::max<int64_t>(
++                    0, std::chrono::duration_cast<std::chrono::microseconds>(d)
++                               .count()));
++        };
++        const uint64_t waitUs = us(start - since);
++        const uint64_t copyUs = us(end - start);
++        std::string line;
++        {
++            std::lock_guard<std::mutex> lock(mLock);
++            ++mTotalCopies;
++            auto& w = mWindow;
++            ++w.copies;
++            w.waitSumUs += waitUs;
++            w.waitMaxUs = std::max(w.waitMaxUs, waitUs);
++            w.copySumUs += copyUs;
++            w.copyMaxUs = std::max(w.copyMaxUs, copyUs);
++            for (int i = 0; i < 4; ++i) {
++                w.copyOver[i] += copyUs > kOverUs[i];
++            }
++            if (mLog && end - mWindowStart >= mLogEvery) {
++                const double sec =
++                        std::chrono::duration<double>(end - mWindowStart)
++                                .count();
++                line = formatWindow(w, mMode, sec, mTotalCopies,
++                                    wallClockNow());
++                w = Window();
++                mWindowStart = end;
++            }
++        }
++        if (!line.empty()) {
++            mLog(line);
++        }
++    }
++
+     const CopyFn mCopy;
+     const Mode mMode;
++    const LogFn mLog;
++    const Clock::duration mLogEvery;
+ 
+     std::mutex mLock;
+     std::condition_variable mWake;  // mPending or mStopping changed.
+@@ -145,6 +288,12 @@ private:
+     bool mStopping = false;   // The thread is asked to exit.
+     bool mStopped = true;     // Not started, or stopped: drop frames.
+     int mSyncCopies = 0;      // Synchronous copies in progress.
++    Clock::time_point mPendingSince;  // First frame of the pending copy.
++
++    // Statistics, under mLock.
++    Window mWindow;
++    Clock::time_point mWindowStart;
++    uint64_t mTotalCopies = 0;
+ };
+ 
+ }  // namespace recording
+diff --git a/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp b/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp
+index 06aa0e558..a76deb88d 100644
+--- a/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp
++++ b/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp
+@@ -51,7 +51,9 @@ VideoFrameSharer::VideoFrameSharer(uint32_t fbWidth,
+       mPixelBufferSize(getPixelBytes(mVideo)),
+       mMemory(handle, sizeof(mVideo) + getPixelBytes(mVideo)),
+       mCopier([this] { copyFrame(); },
+-              LatestFrameCopier::modeFromEnv(getenv("ANDROID_EMU_SHM_SYNC_COPY"))) {}
++              LatestFrameCopier::modeFromEnv(getenv("ANDROID_EMU_SHM_SYNC_COPY")),
++              // One line a minute while frames are copied.
++              [](const std::string& line) { LOG(INFO) << line.c_str(); }) {}
+ 
+ VideoFrameSharer::~VideoFrameSharer() {
+     stop();

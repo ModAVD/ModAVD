@@ -1,0 +1,122 @@
+From 9fd8874912a640153f8ce78cb0c69d090782c370 Mon Sep 17 00:00:00 2001
+From: Serdar Kocdemir <kocdemir@google.com>
+Date: Thu, 19 Nov 2026 16:33:04 +0000
+Subject: [PATCH 081/104] Fix upstream build, EGL readback teardown, testenv
+ LD_LIBRARY_PATH, and boxed-handle tests
+
+Follow-up fixes on top of the goog/emu-main-dev cherry-pick chain for upstream
+Bazel/CMake builds and presubmit tests:
+
+- Fix -Werror build errors in unit tests: remove unused lambda captures in
+  host/frame_buffer_unittest.cpp and host/ring_stream_unittest.cpp, and mark
+  StubSnapshotRenderer final in host/virtio_gpu_resource_unittest.cpp.
+- Add DisplaySurfaceGl::unbindContext() and ReadbackWorker::deinit() /
+  ReadbackWorkerGl::deinit(), called on ReadbackCmd::Exit in
+  FrameBuffer::Impl::sendReadbackWorkerCmd(), so the readback thread unbinds
+  its EGL context before exiting instead of failing EglContext::~EglContext()
+  during teardown (FrameBufferTest.ComposePostsTargetColorBufferWhenNeedPostIsTrue).
+- Deduplicate driverDirectory when prepending to LD_LIBRARY_PATH in
+  SetupGraphicsTestEnvironment() (matching AddWindowsDllSearchDir on Windows)
+  so long test suites inside Bazel linux-sandbox do not overflow Linux
+  MAX_ARG_STRLEN (128 KiB) and fail execve() with E2BIG, and use _exit(127)
+  instead of exit(0) after a failed execl() in KumquatInstance::SetUp() to
+  avoid deadlocking in Lavapipe's atexit handler.
+- Port the standalone BoxedHandleTypeTagValidationTest suite and
+  VkDecoderGlobalStateSyncFdFenceTest.AcquireSyncFdFenceRejectsSemaphoreHandle
+  into upstream's VkDecoderGlobalStateTest harness.
+- Remove warning message for try unbox calls
+
+[MAS backport: partial. Only the EGL readback teardown is taken:
+ReadbackWorker::deinit(), called on ReadbackCmd::Exit in
+FrameBuffer::Impl::sendReadbackWorkerCmd(), so the readback thread drops
+its context before it exits. Adapted to this tree: ReadbackWorkerGl::init()
+here still binds through the flush surface's ContextHelper::setupContext(),
+which pushes the previous context even when the bind fails, so deinit()
+calls teardownContext() whenever init() ran (instead of the upstream
+DisplaySurfaceGl::unbindContext() only after a successful bind), keeping
+the helper's per-thread stack balanced. Not taken: the unit test -Werror
+fixes, testenv LD_LIBRARY_PATH and kumquat changes, the ported
+boxed-handle tests and the try_unbox log removal.]
+(cherry picked from commit 0eb17af5d0216fce174aa63abe6098367931a20f)
+---
+ host/common/include/gfxstream/host/readback_worker.h |  2 ++
+ host/frame_buffer.cpp                                |  1 +
+ host/gl/readback_worker_gl.cpp                       | 10 ++++++++++
+ host/gl/readback_worker_gl.h                         |  6 ++++++
+ 4 files changed, 19 insertions(+)
+
+diff --git a/host/common/include/gfxstream/host/readback_worker.h b/host/common/include/gfxstream/host/readback_worker.h
+index 9b3d53bb..69bd84e1 100644
+--- a/host/common/include/gfxstream/host/readback_worker.h
++++ b/host/common/include/gfxstream/host/readback_worker.h
+@@ -30,6 +30,8 @@ class ReadbackWorker {
+ 
+     virtual void init() = 0;
+ 
++    virtual void deinit() {}
++
+     // Enables readback of the given display.
+     virtual void initReadbackForDisplay(uint32_t displayId, uint32_t w, uint32_t h) = 0;
+ 
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+index a0a7f4c9..2606e3a7 100644
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -1664,6 +1664,7 @@ WorkerProcessingResult FrameBuffer::Impl::sendReadbackWorkerCmd(const Readback&
+         m_readbackWorker->deinitReadbackForDisplay(readback.displayId);
+         return WorkerProcessingResult::Continue;
+     case ReadbackCmd::Exit:
++        m_readbackWorker->deinit();
+         return WorkerProcessingResult::Stop;
+     }
+     return WorkerProcessingResult::Stop;
+diff --git a/host/gl/readback_worker_gl.cpp b/host/gl/readback_worker_gl.cpp
+index d2c2e27b..7fc293b0 100644
+--- a/host/gl/readback_worker_gl.cpp
++++ b/host/gl/readback_worker_gl.cpp
+@@ -44,11 +44,21 @@ ReadbackWorkerGl::ReadbackWorkerGl(std::unique_ptr<DisplaySurfaceGl> surface,
+       mFlushSurface(std::move(flushSurface)) {}
+ 
+ void ReadbackWorkerGl::init() {
++    // The context stays bound to the readback thread until deinit().
++    mContextSetUp = true;
+     if (!mFlushSurface->getContextHelper()->setupContext()) {
+         GFXSTREAM_ERROR("Failed to make ReadbackWorkerGl flush surface current.");
+     }
+ }
+ 
++void ReadbackWorkerGl::deinit() {
++    if (!mContextSetUp) {
++        return;
++    }
++    mFlushSurface->getContextHelper()->teardownContext();
++    mContextSetUp = false;
++}
++
+ ReadbackWorkerGl::~ReadbackWorkerGl() {
+     // Context not available on exit
+ }
+diff --git a/host/gl/readback_worker_gl.h b/host/gl/readback_worker_gl.h
+index a6d8fcde..dc66f505 100644
+--- a/host/gl/readback_worker_gl.h
++++ b/host/gl/readback_worker_gl.h
+@@ -51,6 +51,9 @@ class ReadbackWorkerGl : public ReadbackWorker {
+     // will run getPixels)
+     void init() override;
+ 
++    // GL teardown (must be called on the readback thread before it exits)
++    void deinit() override;
++
+     // doNextReadback(): Call this from the emugl FrameBuffer::post thread
+     // or similar rendering thread.
+     // This will trigger an async glReadPixels of the current framebuffer.
+@@ -108,6 +111,9 @@ class ReadbackWorkerGl : public ReadbackWorker {
+ 
+     std::unique_ptr<DisplaySurfaceGl> mSurface;
+     std::unique_ptr<DisplaySurfaceGl> mFlushSurface;
++    // init() pushed an entry on the context helper's stack (even if the bind failed),
++    // so deinit() must pop it with teardownContext().
++    bool mContextSetUp = false;
+ 
+     std::map<uint32_t, TrackedDisplay> mTrackedDisplays;
+ 
