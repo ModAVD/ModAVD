@@ -6,7 +6,7 @@ ModAVD 在 AOSP `emu-main-dev` 上改了三个仓库。每个目录是该仓库�
 
 | 版本 | qemu | gfxstream | Crashpad |
 | --- | --- | --- | --- |
-| 0.44.0（`Pkg.BuildId=0.44.0`） | qemu/0.44.0 | gfxstream/0.44.0 | crashpad/module-version22 |
+| 0.44.0（`Pkg.BuildId=0.44.0`；0.44.1 相同） | qemu/0.44.0 | gfxstream/0.44.0 | crashpad/module-version22 |
 | 0.43.0（`Pkg.BuildId=0.43.0`） | qemu/0.43.0 | gfxstream/0.42.0 | crashpad/module-version22 |
 | 0.42.0（`Pkg.BuildId=0.42.0`） | qemu/0.42.0 | gfxstream/0.42.0 | crashpad/module-version22 |
 | 0.41.0（`Pkg.BuildId=mas-41`） | qemu/mas41 | gfxstream/mas41 | crashpad/module-version22 |
