@@ -149,6 +149,11 @@ foreach ($s in $steps) {
             Invoke-Git $s.C.repo worktree add -q -b $prepBranch $s.Wt $s.C.main | Out-Null
             Invoke-Tool chain-edit --component $s.C.key --version $Version --sums (Join-Path $s.Wt $s.VersionFile) | Out-Null
             if ($s.KsuPin) { Invoke-Tool chain-edit --component kernelsu-pin --kernelsu-pin $s.KsuPin --sums (Join-Path $s.Wt 'internal/kernelsu/profile.go') | Out-Null }
+            if ($s.C.key -eq 'manager') {
+                # 版本号进了 Windows 资源：不重新生成 syso，CI 的 TestSysoUpToDate 会挂（0.44.1 实跑，ModAVDManager#237）
+                Push-Location $s.Wt
+                try { & go generate ./cmd/modavd-gui; if ($LASTEXITCODE) { throw "go generate ./cmd/modavd-gui 返回 $LASTEXITCODE" } } finally { Pop-Location }
+            }
             Invoke-Git $s.Wt add -A | Out-Null
             Invoke-Git $s.Wt commit -q -m "发版准备：$($s.C.name) $Version" -m 'Refs ModAVD/ModAVD#341' | Out-Null
         }
