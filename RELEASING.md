@@ -9,8 +9,8 @@
 
 ## 版本号
 
-版本号 `0.<N>.<P>` 用 `release.ps1 -Version` 给：0 表示内测阶段；模拟器本体重新编译才加 N，模拟器没重编（只换管理器、截图库、输入法等，或只重新打包）只加 P，比如 0.40.1 之后只换了管理器和截图库就发 0.40.2。
-管理器、截图库、输入法从 0.41.0 的下一版起跟整包走（[#216](https://github.com/ModAVD/ModAVD/issues/216)）：这一版重新打包了，版本号就取这一版的版本号；没重新打包的不动。比如 0.42.3 只重新编译了管理器，管理器就是 0.42.3，截图库还是 0.42.0。
+版本号 `0.<N>.<P>` 由工具自己算，不用手填（[#341](https://github.com/ModAVD/ModAVD/issues/341)）：0 表示内测阶段；按上一版的 tag 和它记在 `changelog.json` 的构建号，模拟器本体重新编译了（`-Build` 和上一版不同）就是 `0.(N+1).0`，没重编（只换管理器、截图库、输入法、KernelSU 模块等，或只重新打包）就是 `0.N.(P+1)`。`release.ps1`、`collect-changelog.ps1`、`chain-components.ps1` 不给 `-Version` 时都这样算（`release_tools.py next-version`），`-Version` 只用来覆盖；预检对不上这条规矩、或者 `v<版本>` 已经有了就停。
+管理器、截图库、输入法、KernelSU 模块跟整包走（[#216](https://github.com/ModAVD/ModAVD/issues/216)、[#341](https://github.com/ModAVD/ModAVD/issues/341)）：上次发布以后 main 有新提交的，这一版重新发，版本号取这一版的版本号；没有新提交的沿用上一版，不动。比如 0.42.3 只有管理器有新提交，管理器就是 0.42.3，截图库还是 0.42.0。输入法的 `versionCode` 是 `N*100+P`。冻结时由 `tools/pubrel/chain-components.ps1` 判断、改版本号（见下面「发版分支」）。
 模拟器构建号从 0.42.0 起写成这次重编对应的版本号 `0.N.0`（`source.properties` 的 `Pkg.BuildId=0.42.0`，`modavd-manifest.json`、公告机读行和 `changelog.json` 的 `build` 写同样的字符串 `"0.42.0"`）；口头和命令行参数叫 `0.N`（`-Build 0.42`），盘上一律写三段，只随模拟器重编变，重新打包的 0.42.3 还是 `0.42.0`（[#219](https://github.com/ModAVD/ModAVD/issues/219)）。公告、标题和 PR 里不写构建号。
 0.40.0 带的管理器 0.8.0 装包时还要求版本中间那位等于构建号，所以 0.40.0 之后先发 0.40.1（mas-40，带不再要这个对应的管理器 0.9.0）；装了 0.40.1 以后的根目录才能用「更新」装上版本号和构建号对不上的包。
 tag 是 `v0.<N>.<P>`，标题是 `ModAVD 0.<N>.<P>`；Release 说明第一句写明基于的 Google AOSP Android Emulator 版本和包里各组件的版本。
@@ -23,12 +23,12 @@ mas30、mas32 是旧写法 `v37.2.10-masN`，保持不变，算作 `0.N.0`；`0.
 
 发版在单独的分支上做，和 main 上的开发分开（[#175](https://github.com/ModAVD/ModAVD/issues/175)）：
 
-- 冻结时，本仓库和 ModAVDManager、ModAVDExtras 各从 main 切出 `release/0.<N>`（和三个源码仓库的叫法一样）。ModAVDHostIME 很少变，有改动要发时才切。main 照常合 PR。
+- 冻结时，本仓库从 main 切出 `release/0.<N>`（和三个源码仓库的叫法一样）；组件由 `pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.<N>` 处理：先不加 `-Apply` 看它打印的表（每个组件上次发布的 tag、main 上之后的提交、这一版重发还是沿用），再加 `-Apply` 照做。上次发布以后 main 有新提交的组件（ModAVDManager、ModAVDExtras、ModAVDHostIME），在 main 头上建或快进它的 `release/0.<N>`，把版本号改成这一版，推到 fork、开 PR 进那条分支；ModAVDKernelSU 只有 main，`targets.json` 钉了新模块（上机验证过）才重发，tag 由发布脚本打在 main 头上，管理器这一版的发版分支上 `internal/kernelsu/profile.go` 的钉值一起改（所以管理器也跟着重发）。main 照常合 PR。
 - 要进这一版的修复先合进 main，再开 PR 挑到 `release/0.<N>`。
 - 组件的发版准备提交（版本号、`release/<版本>.md`、`release/<版本>.SHA256SUMS.txt`）落在组件自己的 `release/0.<N>` 上；组件各用各的版本号和 tag。
 - 本仓库的钉版本（`tools/pubrel/config/components.SHA256SUMS.txt`，只钉第三方的 APK）、补丁系列、清单、`release/<版本>.*` 落在本仓库的 `release/0.<N>` 上，tag 打在这条分支的头上。
-- 打包和回归不用等组件发版：`release.ps1` 取组件发版分支头上的提交。回归通过的那个输出就是发出去的包。
-- 发布按顺序做，前一步没过就停：ModAVDExtras → ModAVDHostIME（有变才发）→ ModAVDManager → 三个源码仓库 → 本仓库。每个组件先把 tag 打在包里记的那个提交上，等它的 `release` workflow 出草稿、附件和校验表对上，再发布。没变的组件沿用旧 tag。
+- 打包和回归不用等组件发版：`release.ps1` 取组件发版分支头上的提交（KernelSU 模块取管理器钉的 tag，还没打就取 ModAVDKernelSU 的 main 头）。预检打一张组件版本表：模拟器构建和停放分支（本机配置 `AospParkBranches`）比上一版多的提交、每个组件这一版带的 tag、仓库最新发布、main 上包里没有的提交和 `changelog.d`；表只给人看，版本号不合规才停。回归通过的那个输出就是发出去的包。
+- 发布（维护者跑本机的发布脚本）：组件按 ModAVDKernelSU → ModAVDExtras → ModAVDHostIME → ModAVDManager 的顺序先把 tag 打在包里记的那个提交上、出**草稿**（管理器、截图库、KernelSU 由各自的 `release` workflow 出；输入法用本机签好的那份 APK 建草稿，再跑它的 `verify-release.yml` 核），核过附件；再推三个源码仓库、建本仓库的草稿，停一次给维护者过目（列出所有组件草稿）。维护者说「发」以后不再停：组件草稿依次转正式、核附件没变，最后发本仓库。这一声「发」就覆盖这一版带出的所有组件 Release。没变的组件沿用旧 tag。
 - 补丁版 `0.<N>.<P>` 接着在 `release/0.<N>` 上做。
 - 发完以后，每个仓库开 PR 把 `release/0.<N>` 并回 main。
 
@@ -39,7 +39,7 @@ mas30、mas32 是旧写法 `v37.2.10-masN`，保持不变，算作 `0.N.0`；`0.
 - [ ] 确认 SDK 中 `source.properties` 的 `Pkg.BuildId=0.42.0`（产物目录 `sdk-0.42.0`），并保留构建入口生成的 `build-info.json`。
 - [ ] **在测试机上跑回归**：启动/关机、WHPX、GLES/GuestAngle、MAA/MaaFW 共享内存截图与点击、已有游戏及相关修复；记录结果。运行器和套件在 [ModAVDE2E](https://github.com/ModAVD/ModAVDE2E)，改了什么跑什么（`-Scope`），先 `-DryRun` 看会跑哪些项；结果表 `results.md` 自己留着，不进 Release 说明。计划内关闭实例先执行 `adb -P <独立端口> -s emulator-<实例端口> shell sync`，再 `emu kill`。
 - [ ] 「更新内容」和英文的「What's new」不手写，从各 PR 带的说明文件（两行：先中文、再英文）汇总：`pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version <版本>` 把四个仓库 `changelog.d` 里上一版以后新加的文件每个写成一条中文、一条英文，进 `tools/pubrel/config/changelog.json` 最前面本版那一条。它同时列出没带说明文件的提交，过一眼有没有漏的；漏了就补一个文件再跑。用法见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版」。
-- [ ] 这一版重新打包的组件，版本号设成这一版的版本号，`release/<版本>.md` 用 `release_tools.py component-notes` 生成。
+- [ ] 跑 `tools/pubrel/chain-components.ps1`（见「发版分支」），合掉它开的 PR；按它最后打印的「之后要人做的」给每个重发的组件补 `release/<版本>.SHA256SUMS.txt` 和 `release_tools.py component-notes` 生成的 `release/<版本>.md`（管理器本机 `build.ps1 mkzip`，截图库取 CI 产物，输入法本机签名）。
 - [ ] 汇总完看长度：`python -I tools/pubrel/release_tools.py notes-budget --build 0.42 [--sdk <SDK根目录>]` 报出机读行（限 8000 字，带 `changelog.json` 最前面最多 10 版的改动）和分隔行以上的公告（限 4000 字）各多长，超了就报错，过了 90% 会提醒。`release.ps1` 的预检也查这一项，不用等到第 7 步。
 - [ ] 怎么更新、已知问题不写进 Release 说明：新发现的问题建 issue、打上 `bug`；这一版有要用户动手的事（比如更新前要先关实例），用 `collect-changelog.ps1 -Note` 写成一条「说明」，英文用 `-NoteEn` 一起给。
 
@@ -73,7 +73,7 @@ pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sd
 
 ## 草稿与发布
 
-先按「发版分支」的顺序把这一版新发的组件发掉：tag 打在包里记的那个提交上（预检的输出里有，也记在输出目录 `snapshot.json` 的 `own` 里），它们的 Release 发布以后再建本仓库的草稿。
+组件的 tag 和草稿、本仓库的草稿、「发」以后的转正式都由维护者本机的发布脚本按「发版分支」的顺序做（tag 打在包里记的那个提交上，预检的输出里有，也记在输出目录 `snapshot.json` 的 `own` 里）。下面的 `-DraftRelease` 是不经发布脚本、组件都已发布时的老办法。
 
 然后显式添加 `-DraftRelease` 重新生成并创建草稿：它只收组件都打了 tag 的包，隐私扫描不读缓存、全部重扫，草稿的 tag 指向 `release/0.<N>`。已有本地输出时可以使用 `-Force`，它只重建有匹配所有权标记的本次输出目录；失败时保留现场。
 

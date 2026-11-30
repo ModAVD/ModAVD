@@ -25,6 +25,11 @@
     ManagerRepo    = ''
     ImeRepo        = ''
     ExtrasRepo     = ''
+    # ModAVDKernelSU 的工作克隆：管理器钉的 KernelSU 模块按它的 tag 记进包，chain-components.ps1 看它 main 上的新提交
+    KernelsuRepo   = ''
+    # 模拟器源码树（EmuSrc）里各源码仓库停放的开发分支：release.ps1 预检的版本表列出它们比上一版多的提交；
+    # 发布脚本发完一版会把源码树切到新的停放分支并改这里。例：@{ 'external/qemu' = 'mas/rel44'; 'hardware/google/gfxstream' = 'mas/rel44'; 'external/crashpad' = 'mas/module-version22' }
+    AospParkBranches = @{}
     # 源码基准目录：没变的源码归档逐个核对冻结的哈希后复用（做法见 tools\pubrel\README.md「外部输入」）
     Baseline       = ''
     # 已审核的许可证目录（里面有 LICENSES\）
