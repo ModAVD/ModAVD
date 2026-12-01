@@ -185,33 +185,28 @@ function Sha256File([string]$Path) {
     return (-join ($bytes | ForEach-Object { $_.ToString('x2') }))
 }
 
-# 跑 adb，返回退出码、stdout、stderr。stderr 走文件：PS 5.1 下把原生命令的 stderr
-# 用 2>&1 并进成功流，在 $ErrorActionPreference='Stop' 时会直接抛异常。
+# 跑 adb，返回退出码、stdout、stderr。直接取错误记录里的消息，避开 PowerShell 写文件时加的错误位置和源码。
 function Invoke-Adb {
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
-    # 跑 adb 和抓它的 stderr 都是宿主侧的脚手架，不是被 -WhatIf 预览的那个操作：
-    # 真正会改客体的每一步都各自过 ShouldProcess。重定向运算符本身也认 $WhatIfPreference，
-    # 不在这里关掉的话 -WhatIf 下连 stderr 文件都不会建。函数作用域，不外泄。
-    $WhatIfPreference = $false
-    # Windows PowerShell 5.1 在 ErrorActionPreference=Stop 下，会把原生命令写到 stderr 的每一行
-    # （adb push 的「1 file pushed」就写在 stderr）当成终止错误抛出，哪怕已经重定向到文件；
-    # PowerShell 7.2 起不这样。函数作用域里放成 Continue，stderr 照样进文件，由调用方看退出码。
+    # 5.1 的原生命令 stderr 在 Stop 下会抛异常；新版可按设置为非零退出码另造错误。这里都由调用方看退出码。
     $ErrorActionPreference = 'Continue'
-    $errFile = Join-Path $script:WorkDir ('adb-err-' + [guid]::NewGuid().ToString('N') + '.txt')
-    $code = -1
-    $out = ''
-    $err = ''
-    try {
-        $raw = & $script:AdbExe @Arguments 2>$errFile
-        $code = $LASTEXITCODE
-        if ($null -ne $raw) { $out = ($raw | Out-String) }
-        if (Test-Path -LiteralPath $errFile) { $err = [IO.File]::ReadAllText($errFile) }
-        # 5.1 把 stderr 写成格式化的错误记录（「adb.exe : <原文>」加 CategoryInfo 等行），还原成原文
-        $err = (($err -split "`r?`n") | Where-Object { $_.Trim() -and $_ -notmatch '^\s*\+ (CategoryInfo|FullyQualifiedErrorId)\s*:' -and $_ -notmatch '^\s*\+\s*$' } | ForEach-Object { $_ -replace '^\S+\.exe : ', '' }) -join "`n"
-    } finally {
-        if (Test-Path -LiteralPath $errFile) { Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue }
+    $PSNativeCommandUseErrorActionPreference = $false
+    $raw = & $script:AdbExe @Arguments 2>&1
+    $code = $LASTEXITCODE
+    $stdout = [Collections.Generic.List[string]]::new()
+    $stderr = [Collections.Generic.List[string]]::new()
+    foreach ($line in $raw) {
+        if ($line -is [System.Management.Automation.ErrorRecord]) {
+            $stderr.Add($line.Exception.Message)
+        } else {
+            $stdout.Add($line)
+        }
     }
-    return [pscustomobject]@{ Code = $code; Out = $out.Trim(); Err = $err.Trim() }
+    return [pscustomobject]@{
+        Code = $code
+        Out = ($stdout -join [Environment]::NewLine).Trim()
+        Err = ($stderr -join "`n").Trim()
+    }
 }
 
 function Invoke-Device { param([Parameter(Mandatory = $true)][string[]]$Arguments) return (Invoke-Adb ($script:Dev + $Arguments)) }
