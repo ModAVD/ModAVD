@@ -1,0 +1,253 @@
+From d485e702960ae50320630e84ac0cb4c9447b9e70 Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 11:27:42 +0800
+Subject: [PATCH 138/149] =?UTF-8?q?=E8=AE=A9=E6=A8=A1=E6=8B=9F=E5=99=A8?=
+ =?UTF-8?q?=E7=AA=97=E5=8F=A3=E8=B7=9F=E9=9A=8F=E5=BA=94=E7=94=A8=E5=AE=9E?=
+ =?UTF-8?q?=E9=99=85=E4=BD=BF=E7=94=A8=E7=9A=84=E5=B1=8F=E5=B9=95=E6=96=B9?=
+ =?UTF-8?q?=E5=90=91?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../modules/aemu-ui-qt/CMakeLists.txt         |  1 +
+ .../android/skin/qt/emulator-qt-window.cpp    | 18 +++++
+ .../src/android/skin/qt/emulator-qt-window.h  |  3 +
+ .../android/skin/qt/lean-display-rotation.cpp | 69 +++++++++++++++++++
+ .../android/skin/qt/lean-display-rotation.h   | 25 +++++++
+ .../src/android/skin/qt/tool-window.cpp       | 29 +++++---
+ .../src/android/skin/qt/tool-window.h         |  1 +
+ 7 files changed, 136 insertions(+), 10 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.h
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+index 9d1a2834f..16756c5a6 100644
+--- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+@@ -29,6 +29,7 @@ android_qt_lib(
+       android/skin/qt/FramelessDetector.cpp
+       android/skin/qt/GlassesStatusOverlay.cpp
+       android/skin/qt/init-qt.cpp
++      android/skin/qt/lean-display-rotation.cpp
+       android/skin/qt/lean-rotate.cpp
+       android/skin/qt/lean-title-bar.cpp
+       android/skin/qt/lean-volume.cpp
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index e04ea17be..363ba4b31 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -5035,7 +5035,25 @@ void EmulatorQtWindow::slot_nestedWarningMessageAccepted() {
+     }
+ }
+ 
++void EmulatorQtWindow::followGuestRotation(SkinRotation rot) {
++    mFollowGuestRotation = true;
++    if (rot != mOrientation) {
++        if ((rot & 1) != (mOrientation & 1)) {
++            prepareLeanRotation();
++        }
++        applySkinRotation(rot);
++    }
++}
++
+ void EmulatorQtWindow::rotateSkin(SkinRotation rot) {
++    // The virtual sensors report the physical pose. A fixed-orientation app
++    // can draw in a different orientation in the lean window.
++    if (!mFollowGuestRotation) {
++        applySkinRotation(rot);
++    }
++}
++
++void EmulatorQtWindow::applySkinRotation(SkinRotation rot) {
+     // Hack. Notify the parent container that we're rotating, so it doesn't
+     // start a regular scaling timer: we know that the scale is correct as
+     // it was correct before the rotation.
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index d6b77b5b9..44421e21b 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -261,6 +261,7 @@ public:
+     void prepareLeanRotation();
+     // The rotation the window shows now, and the one it started at (from
+     // hw.initialOrientation), for the rotate button.
++    void followGuestRotation(SkinRotation rot);
+     SkinRotation skinRotation() const { return mOrientation; }
+     SkinRotation initialSkinRotation() const { return mInitialOrientation; }
+     // The rotate button set the guest's USER_ROTATION to |userRotation|: the
+@@ -814,6 +815,8 @@ private:
+     bool mPreviouslyFramed = false;
+     bool mHaveBeenFrameless;
+     unsigned int mHardRefreshCountDown = 0;
++    void applySkinRotation(SkinRotation rot);
++    bool mFollowGuestRotation = false;
+     SkinRotation mOrientation;  // Rotation of the main window
+     // What mOrientation started at, from hw.initialOrientation (ModAVD#225).
+     SkinRotation mInitialOrientation = SKIN_ROTATION_0;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
+new file mode 100644
+index 000000000..efcff81ea
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
+@@ -0,0 +1,69 @@
++// Copyright 2026 jinghero
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/skin/qt/lean-display-rotation.h"
++
++#include <QProcess>
++#include <QRegularExpression>
++#include <QTimer>
++
++#include <utility>
++
++void watchLeanDisplayRotation(QObject* owner, const QString& adb,
++                              const QString& port, const QString& serial,
++                              std::function<void(int)> onRotation) {
++    // Subscribe from just before the snapshot so an app switch during the
++    // query is included. A reconnect takes a new snapshot.
++    auto* stream = new QProcess(owner);
++    stream->setProgram(adb);
++    stream->setArguments({"-P", port, "-s", serial, "shell",
++            "since=$(date +%s.%N) || exit 1; "
++            "dumpsys input | sed -n '/^[[:space:]]*Viewport INTERNAL: displayId=0,/p'; "
++            "exec logcat -b system --uid=1000 -v raw -T \"$since\" "
++            "-e '^Override config changes=.* for displayId=0$' "
++            "WindowManager:I '*:S'"});
++    stream->setStandardErrorFile(QProcess::nullDevice());
++    QObject::connect(stream, &QProcess::readyReadStandardOutput, stream,
++                     [stream, onRotation = std::move(onRotation)] {
++        static const QRegularExpression snapshot(
++                R"(^Viewport INTERNAL: displayId=0, .* orientation=([0-3]),)");
++        static const QRegularExpression notification(
++                R"(^Override config changes=.* mDisplayRotation=ROTATION_(0|90|180|270) .* for displayId=0$)");
++        int rotation = -1;
++        while (stream->canReadLine()) {
++            const QString line = QString::fromUtf8(stream->readLine()).trimmed();
++            auto match = snapshot.match(line);
++            if (match.hasMatch()) {
++                rotation = match.captured(1).toInt();
++            } else if ((match = notification.match(line)).hasMatch()) {
++                rotation = match.captured(1).toInt() / 90;
++            }
++        }
++        if (rotation >= 0) {
++            onRotation(rotation);
++        }
++    });
++
++    const auto reconnect = [stream] {
++        QTimer::singleShot(5000, stream, [stream] { stream->start(); });
++    };
++    QObject::connect(stream, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
++                     stream, reconnect);
++    QObject::connect(stream, &QProcess::errorOccurred, stream,
++                     [reconnect](QProcess::ProcessError error) {
++        if (error == QProcess::FailedToStart) {
++            reconnect();
++        }
++    });
++    stream->start();
++}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.h
+new file mode 100644
+index 000000000..1837e353a
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.h
+@@ -0,0 +1,25 @@
++// Copyright 2026 jinghero
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <functional>
++
++#include <QString>
++
++class QObject;
++
++// Observe display 0 of the specified guest for the lifetime of owner.
++void watchLeanDisplayRotation(QObject* owner, const QString& adb,
++                              const QString& port, const QString& serial,
++                              std::function<void(int)> onRotation);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+index 058f2093f..089ab6111 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+@@ -93,6 +93,7 @@
+ #include "android/skin/qt/extended-pages/virtual-sensors-page.h"
+ #include "android/skin/qt/extended-window.h"
+ #include "android/lean-title-bar-logic.h"
++#include "android/skin/qt/lean-display-rotation.h"
+ #include "android/skin/qt/lean-rotate.h"
+ #include "android/skin/qt/lean-title-bar.h"
+ #include "android/skin/qt/lean-volume.h"
+@@ -1068,18 +1069,26 @@ void ToolWindow::rotateLeanWindow(int rotation) {
+     // the safe shutdown puts it back to the start's.
+     mEmulatorWindow->noteLeanGuestUserRotation(
+             android::lean_title_bar::guestUserRotation(rotation));
+-    if (!sUiEmuAgent || !sUiEmuAgent->sensors ||
+-        rotation == mEmulatorWindow->skinRotation()) {
++    if (sUiEmuAgent && sUiEmuAgent->sensors) {
++        sUiEmuAgent->sensors->setCoarseOrientation(
++                skin_rotation_to_coarse_orientation(static_cast<SkinRotation>(rotation)));
++    }
++    if (mWatchingLeanRotation) {
+         return;
+     }
+-    const auto to = static_cast<SkinRotation>(rotation);
+-    // The window keeps its centre and stays on the screen once it has turned.
+-    mEmulatorWindow->prepareLeanRotation();
+-    // The way ROTATE_LEFT / ROTATE_RIGHT turn it: the device's orientation,
+-    // which the virtual sensors page passes on to the window (rotateSkin).
+-    sUiEmuAgent->sensors->setCoarseOrientation(
+-            skin_rotation_to_coarse_orientation(to));
+-    skin_winsys_touch_qt_extended_virtual_sensors();
++    // Boot sync has finished. An app may override the user rotation, so turn
++    // the skin only when the default display actually changes.
++    auto* adb = mEmulatorWindow->getAdbInterface();
++    if (!adb || adb->serialString().empty()) {
++        return;
++    }
++    mWatchingLeanRotation = true;
++    watchLeanDisplayRotation(this, QString::fromStdString(adb->adbPath()),
++            qEnvironmentVariable("ANDROID_ADB_SERVER_PORT"),
++            QString::fromStdString(adb->serialString()), [this](int rotation) {
++        const auto skin = static_cast<SkinRotation>((4 - rotation) % 4);
++        mEmulatorWindow->followGuestRotation(skin);
++    });
+ }
+ 
+ void ToolWindow::positionLeanTitleBar() {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
+index 1e099060b..c9c5cd9a4 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
+@@ -252,6 +252,7 @@ private:
+             mTouchpadWindow;
+     std::unique_ptr<Ui::ToolControls> mToolsUi;
+     LeanTitleBar* mLeanTitleBar = nullptr;
++    bool mWatchingLeanRotation = false;
+     bool mStartedAdbStopProcess = false;
+     ShortcutKeyStore<QtUICommand> mShortcutKeyStore;
+     bool mIsExtendedWindowVisibleOnShow = false;

@@ -1,0 +1,223 @@
+From d436779f0e5c3467a113e42a74ee07a64a8f9e78 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 16:58:17 +0100
+Subject: [PATCH 117/149] ui: do not share the windowless main loop wake event
+ between emulators
+
+On Windows the main thread of a windowless emulator (the headless
+program, or the Qt one with -no-window) waits in
+skin_winsys_enter_main_loop() on a manual-reset event until
+skin_winsys_quit_request() sets sMainLoopShouldExit and signals it.
+The event was created with the name "winsys-qt::sWakeEvent", so every
+windowless emulator in the logon session opened the same kernel
+object, and nothing ever reset it. The first one to shut down normally
+signaled it for good: the main thread of every other one still running
+then returned from WaitForSingleObject() at once, found its own flag
+false and waited again, a busy loop of about one core each, mostly in
+the kernel. Every one started while any of them still held the event
+spun from its first second, until all of them had exited. On a running
+instance, signaling the event from another process made its main
+thread spin within a second and resetting it stopped it; a normal
+shutdown of an instance was seen to leave the event signaled.
+
+The event is now unnamed, so it is private to the process. Nothing
+opens it by name: the only users are the wait and the SetEvent() in
+skin_winsys_quit_request() of the same process. It is created on first
+use by either thread, so a quit request that comes before the main
+thread reaches the loop no longer calls SetEvent(NULL) and leaves the
+main thread waiting forever, and the loop looks at the flag before
+each wait. If CreateEvent() fails, or a wait does not return
+WAIT_OBJECT_0, the error is logged and the main thread polls the flag
+every 100 ms instead of spinning. In the Qt program sMainLoopShouldExit
+becomes std::atomic<bool> as in the headless one, since the loop now
+reads it from the main thread before waiting.
+
+Upstream has the same code. Windows with a window, Linux and macOS are
+unchanged.
+
+Test: both files pass a syntax-only compile with the flags of the
+release build. The wait logic, copied into a standalone program, wakes
+at once on a quit request, returns at once when the request came
+first, and polls without using CPU with no event or a bad handle. The
+emulator has not been rebuilt or run with this change.
+
+Refs ModAVD/ModAVD#296
+
+Change-Id: Iee526330f1d50d471e69ed661cf84b0d79deb6b9
+---
+ .../src/android/skin/winsys-headless.cpp      | 55 +++++++++++++-----
+ .../src/android/skin/qt/winsys-qt.cpp         | 58 ++++++++++++++-----
+ 2 files changed, 86 insertions(+), 27 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-headless/src/android/skin/winsys-headless.cpp b/android/android-ui/modules/aemu-ui-headless/src/android/skin/winsys-headless.cpp
+index e39fc4023..c6711c7b0 100644
+--- a/android/android-ui/modules/aemu-ui-headless/src/android/skin/winsys-headless.cpp
++++ b/android/android-ui/modules/aemu-ui-headless/src/android/skin/winsys-headless.cpp
+@@ -89,7 +89,44 @@ static GlobalState* globalState() {
+ static std::atomic<bool> sMainLoopShouldExit(false);
+ 
+ #ifdef _WIN32
+-static HANDLE sWakeEvent;
++// Wakes the main thread once sMainLoopShouldExit is set. It must stay
++// unnamed: under the old name "winsys-qt::sWakeEvent" every headless
++// emulator in the logon session opened the same manual-reset event, the
++// first one to quit left it signaled for good, and the main thread of every
++// other one (and of every one started later) spun on it at a full core.
++// Created on first use by either thread, so quit_request() can never run
++// before it exists.
++static HANDLE wakeEvent() {
++    static const HANDLE sEvent = [] {
++        HANDLE event = CreateEvent(NULL,    // Default security attributes
++                                   TRUE,    // Manual reset
++                                   FALSE,   // Initially nonsignaled
++                                   NULL);   // Unnamed: this process only
++        if (!event) {
++            derror("winsys: CreateEvent() failed: %lu\n", GetLastError());
++        }
++        return event;
++    }();
++    return sEvent;
++}
++
++// Returns once sMainLoopShouldExit is set. Looks at the flag before every
++// wait, and never spins: without a usable event it polls the flag instead.
++static void waitForMainLoopExit() {
++    const HANDLE event = wakeEvent();
++    bool waitFailed = false;
++    while (!sMainLoopShouldExit) {
++        if (event && !waitFailed) {
++            if (WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0) {
++                continue;
++            }
++            derror("winsys: WaitForSingleObject() failed: %lu\n",
++                   GetLastError());
++            waitFailed = true;
++        }
++        Sleep(100);
++    }
++}
+ #endif
+ 
+ static void enableSigChild() {
+@@ -132,17 +169,7 @@ extern void skin_winsys_enter_main_loop(bool no_window) {
+     android::startHeadlessSessionEndWatch(
+             [] { return android::emulation::AdbInterface::getGlobal(); });
+ 
+-    sWakeEvent = CreateEvent(NULL,   // Default security attributes
+-                             TRUE,   // Manual reset
+-                             FALSE,  // Initially nonsignaled
+-                             TEXT("winsys-qt::sWakeEvent"));  // Object name
+-
+-    while (1) {
+-        WaitForSingleObject(sWakeEvent, INFINITE);
+-        if (sMainLoopShouldExit)
+-            break;
+-        // Loop and wait again
+-    }
++    waitForMainLoopExit();
+ #else
+     while (1) {
+         sigset_t mask;
+@@ -302,7 +329,9 @@ extern void skin_winsys_quit_request() {
+     }
+ 
+ #ifdef _WIN32
+-    if (!SetEvent(sWakeEvent)) {
++    // Without an event the main thread polls the flag set above.
++    const HANDLE event = wakeEvent();
++    if (event && !SetEvent(event)) {
+         derror("%s %s: SetEvent() failed!\n", __FILE__, __FUNCTION__);
+     }
+ #else
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/winsys-qt.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/winsys-qt.cpp
+index d304e0245..76c50e42e 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/winsys-qt.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/winsys-qt.cpp
+@@ -39,6 +39,7 @@
+ #include <QStringList>
+ #include <QThread>
+ #include <QVariant>
++#include <atomic>
+ #include <cstdint>
+ #include <functional>
+ #include <memory>
+@@ -137,10 +138,47 @@ static GlobalState* globalState() {
+     return &sGlobalState;
+ }
+ 
+-static bool sMainLoopShouldExit = false;
++static std::atomic<bool> sMainLoopShouldExit(false);
+ 
+ #ifdef _WIN32
+-static HANDLE sWakeEvent;
++// Wakes the main thread of a -no-window emulator once sMainLoopShouldExit is
++// set. It must stay unnamed: under the old name "winsys-qt::sWakeEvent"
++// every windowless emulator in the logon session opened the same
++// manual-reset event, the first one to quit left it signaled for good, and
++// the main thread of every other one (and of every one started later) spun
++// on it at a full core. Created on first use by either thread, so
++// quit_request() can never run before it exists.
++static HANDLE wakeEvent() {
++    static const HANDLE sEvent = [] {
++        HANDLE event = CreateEvent(NULL,    // Default security attributes
++                                   TRUE,    // Manual reset
++                                   FALSE,   // Initially nonsignaled
++                                   NULL);   // Unnamed: this process only
++        if (!event) {
++            derror("winsys: CreateEvent() failed: %lu\n", GetLastError());
++        }
++        return event;
++    }();
++    return sEvent;
++}
++
++// Returns once sMainLoopShouldExit is set. Looks at the flag before every
++// wait, and never spins: without a usable event it polls the flag instead.
++static void waitForMainLoopExit() {
++    const HANDLE event = wakeEvent();
++    bool waitFailed = false;
++    while (!sMainLoopShouldExit) {
++        if (event && !waitFailed) {
++            if (WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0) {
++                continue;
++            }
++            derror("winsys: WaitForSingleObject() failed: %lu\n",
++                   GetLastError());
++            waitFailed = true;
++        }
++        Sleep(100);
++    }
++}
+ #endif
+ 
+ #ifdef Q_OS_LINUX
+@@ -189,17 +227,7 @@ extern void skin_winsys_enter_main_loop(bool no_window) {
+     if (no_window) {
+         D("Starting QEMU main loop\n");
+ #ifdef _WIN32
+-        sWakeEvent = CreateEvent(NULL,   // Default security attributes
+-                                 TRUE,   // Manual reset
+-                                 FALSE,  // Initially nonsignaled
+-                                 TEXT("winsys-qt::sWakeEvent"));  // Object name
+-
+-        while (1) {
+-            WaitForSingleObject(sWakeEvent, INFINITE);
+-            if (sMainLoopShouldExit)
+-                break;
+-            // Loop and wait again
+-        }
++        waitForMainLoopExit();
+ #else
+         while (1) {
+             sigset_t mask;
+@@ -587,7 +615,9 @@ extern void skin_winsys_quit_request() {
+     } else if (auto nowindow = EmulatorNoQtNoWindow::getInstance()) {
+         sMainLoopShouldExit = true;
+ #ifdef _WIN32
+-        if (!SetEvent(sWakeEvent)) {
++        // Without an event the main thread polls the flag set above.
++        const HANDLE event = wakeEvent();
++        if (event && !SetEvent(event)) {
+             derror("%s %s: SetEvent() failed!\n", __FILE__, __FUNCTION__);
+         }
+ #else
