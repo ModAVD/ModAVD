@@ -2489,9 +2489,15 @@ def text_fields(version, number, upstream, changelog, own=None):
     if "changes_en" not in log[0]:
         raise ValueError(f"changelog.json: v{version} 没有英文条目（changes_en），重新跑 collect-changelog.ps1 / the v{version} "
                          f"entry has no English items (changes_en): collect it again with collect-changelog.ps1")
-    machine = {"version": "v" + version, "build": number, "upstream": upstream, "min_automas": log[0]["min_automas"],
-               "changes": {e["version"]: e["changes"] for e in log[:checks.MACHINE_VERSIONS]}}
-    return {"MACHINE": checks.machine_line(machine), "VERSION": version, "UPSTREAM": upstream,
+    machine = {"version": "v" + version, "build": number, "upstream": upstream, "min_automas": log[0]["min_automas"]}
+    # Newest first, as many versions as fit: up to MACHINE_VERSIONS, the oldest dropped while the line is over
+    # MAX_MACHINE_CHARS (0.45.0: ten versions came to 8264). Only this version alone being too long is left over.
+    for count in range(min(checks.MACHINE_VERSIONS, len(log)), 0, -1):
+        machine["changes"] = {e["version"]: e["changes"] for e in log[:count]}
+        line = checks.machine_line(machine)
+        if len(line) <= checks.MAX_MACHINE_CHARS:
+            break
+    return {"MACHINE": line, "VERSION": version, "UPSTREAM": upstream,
             "COMPONENTS": render_components(version, number, own), "CHANGES": render_changes(log[0]["changes"]),
             "COMPONENTS_EN": render_components(version, number, own, english=True),
             "CHANGES_EN": render_changes_en(log[0]["changes_en"])}
@@ -2522,8 +2528,8 @@ def notes_budget(version, number, upstream, changelog):
     upper = len("\n".join(lines[1:lines.index(checks.SEPARATOR)])) if checks.SEPARATOR in lines else 0
     over = []
     if machine > checks.MAX_MACHINE_CHARS:
-        over.append(f"the machine-readable line would be {machine} chars, limit {checks.MAX_MACHINE_CHARS} (it carries the "
-                    f"changelog.json items of the last {checks.MACHINE_VERSIONS} versions: shorten them)")
+        over.append(f"the machine-readable line would be {machine} chars, limit {checks.MAX_MACHINE_CHARS} even with this "
+                    f"version's changelog.json items alone: shorten them at their issues and collect again")
     if upper > checks.MAX_ANNOUNCEMENT_CHARS:
         over.append(f"the announcement above the separator would be {upper} chars, limit {checks.MAX_ANNOUNCEMENT_CHARS} "
                     f"(this version's changelog.json items: shorten them at their issues and collect again)")
