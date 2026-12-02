@@ -38,11 +38,13 @@ int main(int argc, char** argv) {
   };
   QVector<Touch> touches;
   QVector<int> nativeUps;
+  int penUps = 0;
   QVector<std::pair<int, bool>> keys;
   ModavdKeymap map(
       path, {[&](T t, int id, QPointF p) { touches.append({t, id, p}); },
              [&](int key, bool down) { keys.append({key, down}); }, [] {},
-             [&](int id, QPointF) { nativeUps.append(id); }});
+             [&](int id, QPointF) { nativeUps.append(id); },
+             [&] { ++penUps; }});
   assert(map.reload());
   map.viewportChanged({1280, 720}, 0);
   auto button = [&](int id, QString code, int mods, bool down,
@@ -91,6 +93,10 @@ int main(int argc, char** argv) {
   const auto ctrlDown = std::make_pair((int)LINUX_KEY_LEFTCTRL, true);
   const auto ctrlUp = std::make_pair((int)LINUX_KEY_LEFTCTRL, false);
   keys.clear();
+  assert(key(0x11d, 2, true));
+  assert(key(0x11d, 2, false));  // Left Ctrl went down before the window acquired focus.
+  assert(!key(C, 0, false));
+  assert(keys.isEmpty());
   assert(key(C, 2, true));
   const auto first = map.nativeTouch(1, 0, T::Down, {50, 90});
   assert(first && *first != 0 && *first != 1);
@@ -137,6 +143,29 @@ int main(int argc, char** argv) {
   assert(nativeUps.isEmpty());
   map.guestState(true, false);
   assert(nativeUps == QVector<int>{*first});
+  assert(key(C, 2, true));
+  assert(map.nativePen(T::Move, false));
+  assert(keys.isEmpty());
+  assert(map.nativePen(T::Down, true));
+  assert(keys.size() == 1 && keys.last() == ctrlDown);
+  assert(map.nativePen(T::Move, true));
+  assert(map.nativePen(T::Up, false));
+  assert(key(C, 0, false));
+  assert(keys.size() == 2 && keys.last() == ctrlUp);
+  keys.clear();
+  assert(map.nativePen(T::Down, true));
+  assert(key(C, 2, true));
+  assert(keys.size() == 1 && keys.last() == ctrlDown);
+  map.setEditing(true);
+  assert(!map.nativePen(T::Move, true));
+  assert(map.nativePen(T::Up, false));
+  assert(!map.nativePen(T::Down, true));
+  map.setEditing(false);
+  assert(key(C, 0, false));
+  assert(map.nativePen(T::Down, true));
+  map.inputLost();
+  assert(penUps == 1 && !map.nativePen(T::Up, false));
+  keys.clear();
   assert(!key(X, 0, true));
   assert(key(C, 2, true));
   assert(keys.size() == 1 && keys.first() == ctrlDown);

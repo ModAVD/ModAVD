@@ -1,6 +1,6 @@
-From 403fc4a3804422b6ac940f31c08f0d217ca9d096 Mon Sep 17 00:00:00 2001
+From 59ad61f2133aa69b6f90a8d89a5d5a5aec3d83a1 Mon Sep 17 00:00:00 2001
 From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
-Date: Wed, 2 Dec 2026 23:09:17 +0800
+Date: Wed, 2 Dec 2026 23:49:49 +0800
 Subject: [PATCH] whpx: edit keymaps in the emulator window
 
 ---
@@ -9,12 +9,12 @@ Subject: [PATCH] whpx: edit keymaps in the emulator window
  .../src/android/skin/qt/lean-title-bar.h      |    4 +-
  .../android/skin/qt/modavd-keymap-capture.cpp |  233 +++
  .../android/skin/qt/modavd-keymap-capture.h   |   21 +
- .../android/skin/qt/modavd-keymap-editor.cpp  | 1300 +++++++++++++++++
+ .../android/skin/qt/modavd-keymap-editor.cpp  | 1318 +++++++++++++++++
  .../android/skin/qt/modavd-keymap-editor.h    |   22 +
  .../android/skin/qt/modavd-keymap-save.cpp    |  304 ++++
  .../src/android/skin/qt/modavd-keymap-save.h  |   31 +
  .../src/android/skin/qt/tool-window.cpp       |    5 +-
- 10 files changed, 1936 insertions(+), 4 deletions(-)
+ 10 files changed, 1954 insertions(+), 4 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.h
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
@@ -395,10 +395,10 @@ index 0000000000..b84cdb23d2
 +QJsonObject captureModavdKeymapTrigger(QWidget* parent, QString direction, bool hold);
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
 new file mode 100644
-index 0000000000..0f390c4380
+index 0000000000..6842e44a13
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
-@@ -0,0 +1,1300 @@
+@@ -0,0 +1,1318 @@
 +// Copyright 2026 ModAVD contributors
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -793,6 +793,7 @@ index 0000000000..0f390c4380
 +
 +    QPushButton* button(QHBoxLayout* row, const QString& caption,
 +                        const std::function<void()>& click);
++    void closeToGuest(DialogCode result, bool switchToGameControls = false);
 +    void reloadDraft();
 +    void refresh();
 +    void refreshBinding();
@@ -878,13 +879,7 @@ index 0000000000..0f390c4380
 +        adjustSize();
 +    });
 +    button(quick, ui("Return to game controls", "返回游戏控制"), [this] {
-+        proceed([this] {
-+            QDialog::reject();
-+            mWindow->returnToGameControls();
-+            auto* guest = mWindow->containerWindow();
-+            guest->activateWindow();
-+            guest->setFocus(Qt::OtherFocusReason);
-+        });
++        proceed([this] { closeToGuest(Rejected, true); });
 +    });
 +    quick->addStretch();
 +    layout->addLayout(quick);
@@ -1000,7 +995,7 @@ index 0000000000..0f390c4380
 +    mEnable = button(finishing, ui("Save and enable", "保存并启用"), [this] {
 +        save(true, [this](bool applied) {
 +            if (applied) {
-+                QDialog::accept();
++                closeToGuest(Accepted);
 +            }
 +        });
 +    });
@@ -1065,7 +1060,30 @@ index 0000000000..0f390c4380
 +}
 +
 +void KeymapEditor::reject() {
-+    proceed([this] { QDialog::reject(); });
++    proceed([this] { closeToGuest(Rejected); });
++}
++
++void KeymapEditor::closeToGuest(DialogCode result, bool switchToGameControls) {
++    const QPointer<EmulatorContainer> guest = mWindow ? mWindow->containerWindow() : nullptr;
++    const auto* active = QApplication::activeWindow();
++    const bool editorWasVisible = isVisible();
++    const bool editorOwnedFocus = active == this ||
++        (active && active->parentWidget() == this && !active->isVisible());
++    QDialog::done(result);
++    if (!editorWasVisible || !mWindow || !guest || !guest->isVisible() || guest->isMinimized() ||
++        QCoreApplication::closingDown() || mWindow->safeShutdownInProgress()) {
++        return;
++    }
++    if (switchToGameControls) {
++        mWindow->returnToGameControls();
++    }
++    if (QApplication::activeModalWidget()) {
++        return;
++    }
++    if (editorOwnedFocus && QApplication::applicationState() == Qt::ApplicationActive) {
++        guest->activateWindow();
++    }
++    guest->setFocus(Qt::OtherFocusReason);
 +}
 +
 +void KeymapEditor::showEvent(QShowEvent* event) {
