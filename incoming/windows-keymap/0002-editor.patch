@@ -1,20 +1,20 @@
-From ff24893942e7fc2284cd578a8b26befd7173edfd Mon Sep 17 00:00:00 2001
+From 7090ebddcff5a7210b13361c6b933f4586d4a928 Mon Sep 17 00:00:00 2001
 From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
-Date: Wed, 2 Dec 2026 21:37:59 +0800
+Date: Wed, 2 Dec 2026 22:12:20 +0800
 Subject: [PATCH] whpx: edit keymaps in the emulator window
 
 ---
  .../modules/aemu-ui-qt/CMakeLists.txt         |    3 +
  .../src/android/skin/qt/lean-title-bar.cpp    |   17 +-
  .../src/android/skin/qt/lean-title-bar.h      |    4 +-
- .../android/skin/qt/modavd-keymap-capture.cpp |  232 +++
+ .../android/skin/qt/modavd-keymap-capture.cpp |  233 +++
  .../android/skin/qt/modavd-keymap-capture.h   |   21 +
  .../android/skin/qt/modavd-keymap-editor.cpp  | 1297 +++++++++++++++++
  .../android/skin/qt/modavd-keymap-editor.h    |   22 +
  .../android/skin/qt/modavd-keymap-save.cpp    |  304 ++++
  .../src/android/skin/qt/modavd-keymap-save.h  |   31 +
  .../src/android/skin/qt/tool-window.cpp       |    5 +-
- 10 files changed, 1932 insertions(+), 4 deletions(-)
+ 10 files changed, 1933 insertions(+), 4 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.h
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
@@ -129,10 +129,10 @@ index 95c8a86d26..f02701e82d 100644
      bool mVolumeAvailable = true;
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp
 new file mode 100644
-index 0000000000..f754072028
+index 0000000000..fb99bea457
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,233 @@
 +// Copyright 2026 ModAVD contributors
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -260,7 +260,8 @@ index 0000000000..f754072028
 +            return;
 +        }
 +        if (bare) {
-+            if (mDirection.isEmpty() && mDown.size() == 1 && names.isEmpty()) {
++            if (mDirection.isEmpty() && names.isEmpty() &&
++                (mDown.size() == 1 || mBare == code)) {
 +                mBare = code;
 +            } else {
 +                mBare.clear();

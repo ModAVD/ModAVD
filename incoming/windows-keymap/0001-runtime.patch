@@ -1,6 +1,6 @@
-From 1a38bb93baa67be64665f0c028ebbff0a1cc0274 Mon Sep 17 00:00:00 2001
+From defe14c73e20cf81bd3dfdffd721a3e56a5fdc4b Mon Sep 17 00:00:00 2001
 From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
-Date: Wed, 2 Dec 2026 21:37:58 +0800
+Date: Wed, 2 Dec 2026 22:12:20 +0800
 Subject: [PATCH] whpx: route window keymaps to owned guest inputs
 
 ---
@@ -8,14 +8,14 @@ Subject: [PATCH] whpx: route window keymaps to owned guest inputs
  .../android-emu/android/multitouch-screen.c   |  10 +-
  .../src/android/skin/winsys-headless.cpp      |   2 +
  .../modules/aemu-ui-qt/CMakeLists.txt         |   1 +
- .../android/skin/qt/emulator-qt-window.cpp    | 231 +++++++-
+ .../android/skin/qt/emulator-qt-window.cpp    | 236 +++++++-
  .../src/android/skin/qt/emulator-qt-window.h  |  17 +
- .../src/android/skin/qt/modavd-keymap.cpp     | 534 ++++++++++++++++++
+ .../src/android/skin/qt/modavd-keymap.cpp     | 541 ++++++++++++++++++
  .../src/android/skin/qt/modavd-keymap.h       | 104 ++++
  .../skin/qt/native-event-filter-factory.cpp   |  27 +
  .../src/android/skin/qt/winsys-qt.cpp         |  11 +
  .../include/android/skin/winsys.h             |   1 +
- 11 files changed, 924 insertions(+), 26 deletions(-)
+ 11 files changed, 936 insertions(+), 26 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
 
@@ -97,7 +97,7 @@ index b54d50f883..8a36e9ef1f 100644
        android/skin/qt/extended-window.cpp
        android/skin/qt/extended.ui
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index c71ae24b84..dd59bd9798 100644
+index c71ae24b84..e8523ab23f 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 @@ -121,6 +121,8 @@
@@ -456,6 +456,18 @@ index c71ae24b84..dd59bd9798 100644
      if (mHostImeTextMode) {
          QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
      }
+@@ -4614,6 +4797,11 @@ public:
+ };
+ 
+ void EmulatorQtWindow::wheelEvent(QWheelEvent* event) {
++    if (mKeymap && isActiveWindow() &&
++        (!event->angleDelta().isNull() || !event->pixelDelta().isNull()) &&
++        keymapContentRect().contains(event->position().toPoint())) {
++        mKeymap->prepareNativeInput();
++    }
+     if (mIgnoreWheelEvent) {
+         event->ignore();
+         return;
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 index 44421e21b3..646e6fd0d7 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
@@ -507,10 +519,10 @@ index 44421e21b3..646e6fd0d7 100644
      // Sizes the window for a guest screen that went from |guestBefore| to
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
 new file mode 100644
-index 0000000000..0b523350be
+index 0000000000..b2158cec23
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
-@@ -0,0 +1,534 @@
+@@ -0,0 +1,541 @@
 +// Copyright 2026 ModAVD contributors. SPDX-License-Identifier: Apache-2.0
 +#include "android/skin/qt/modavd-keymap.h"
 +
@@ -856,10 +868,11 @@ index 0000000000..0b523350be
 +    return plain;
 +}
 +
-+void ModavdKeymap::flushModifiers() {
++void ModavdKeymap::prepareNativeInput() {
 +    for (auto it = mPresses.begin(); it != mPresses.end(); ++it) {
 +        if (it->owner == Owner::Modifier && !it->guestDown &&
 +            !(it->rule >= 0 && mRules[it->rule].immediate)) {
++            it->isolated = false;
 +            it->guestDown = true;
 +            mOutput.key(modifierKey(it.key()), true);
 +        }
@@ -893,6 +906,7 @@ index 0000000000..0b523350be
 +    if (mTextMode && !(mouseKey(code) && !mods && !reserved)) return false;
 +    int waitingMods = 0;
 +    bool alone = !otherHeld;
++    bool nativeHeld = false;
 +    bool sameModifierDown = false;
 +    bool siblingIsolated = false;
 +    for (auto& held : mPresses) {
@@ -900,6 +914,7 @@ index 0000000000..0b523350be
 +            waitingMods |= held.modifier;
 +            continue;
 +        }
++        nativeHeld |= held.owner == Owner::Native || held.guestDown;
 +        if (bit && held.modifier == bit && held.owner == Owner::Modifier) {
 +            sameModifierDown = true;
 +            siblingIsolated |= held.isolated;
@@ -917,7 +932,11 @@ index 0000000000..0b523350be
 +            if (mRules[i].modifier == bit) { p.rule = i; break; }
 +        p.isolated = sameModifierDown ? siblingIsolated : alone;
 +        mPresses[id] = p;
-+        if (p.rule >= 0 && mRules[p.rule].immediate && !sameModifierDown) start(p.rule);
++        if (p.rule >= 0 && mRules[p.rule].immediate) {
++            if (!sameModifierDown) start(p.rule);
++        } else if (nativeHeld) {
++            prepareNativeInput();
++        }
 +        return true;
 +    }
 +    p.rule = reserved ? -1 : match(code, mods, &p.direction);
@@ -925,7 +944,7 @@ index 0000000000..0b523350be
 +        mRules[p.rule].action != Action::Back && mRules[p.rule].action != Action::Home)
 +        p.rule = -1;
 +    if (p.rule < 0) {
-+        flushModifiers();
++        prepareNativeInput();
 +        mPresses[id] = p;
 +        return false;
 +    }
@@ -1047,7 +1066,7 @@ index 0000000000..0b523350be
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
 new file mode 100644
-index 0000000000..2be745e1d5
+index 0000000000..77ed0be5a4
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
 @@ -0,0 +1,104 @@
@@ -1083,6 +1102,7 @@ index 0000000000..2be745e1d5
 +    void setEditing(bool editing);
 +    void setPaused(bool paused);
 +    void setTextMode(bool textMode);
++    void prepareNativeInput();
 +    void guestState(bool running, bool reset);
 +    void cancel();
 +    bool editing() const { return mEditing; }
@@ -1132,7 +1152,6 @@ index 0000000000..2be745e1d5
 +    void move(int rule, QPointF position);
 +    void updateJoystick(int rule);
 +    void tick();
-+    void flushModifiers();
 +    bool release(int id, bool complete);
 +    void setError(const QString& error);
 +

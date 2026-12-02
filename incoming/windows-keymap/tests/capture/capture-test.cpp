@@ -85,6 +85,38 @@ int main(int argc, char** argv) {
             }
         }
     }
+    for (const auto& m : modifiers) {
+        for (bool hold : {false, true}) {
+            for (bool releaseLeftFirst : {false, true}) {
+                const auto trigger = capture(parent, hold, [&](QDialog& d) {
+                    key(d, QEvent::KeyPress, m.key, m.left);
+                    key(d, QEvent::KeyPress, m.key, m.right, m.flag);
+                    const int first = releaseLeftFirst ? m.left : m.right;
+                    const int last = releaseLeftFirst ? m.right : m.left;
+                    key(d, QEvent::KeyRelease, m.key, first);
+                    check(d.isVisible(), "same-family modifier accepted before both sides released");
+                    key(d, QEvent::KeyRelease, m.key, last);
+                });
+                check(trigger == QJsonObject{{"type", "modifier"}, {"key", m.name},
+                            {"mode", hold ? "immediateHold" : "isolatedTap"}},
+                      "same-family modifier did not capture after both sides released");
+            }
+        }
+    }
+    const auto rearmed = capture(parent, false, [&](QDialog& d) {
+        key(d, QEvent::KeyPress, Qt::Key_Shift, 0x2a);
+        key(d, QEvent::KeyPress, Qt::Key_Control, 0x1d, Qt::ShiftModifier);
+        key(d, QEvent::KeyRelease, Qt::Key_Control, 0x1d, Qt::ShiftModifier);
+        check(d.isVisible(), "opposite-family release accepted a bare modifier");
+        key(d, QEvent::KeyPress, Qt::Key_Shift, 0x36, Qt::ShiftModifier);
+        key(d, QEvent::KeyRelease, Qt::Key_Shift, 0x2a);
+        key(d, QEvent::KeyRelease, Qt::Key_Shift, 0x36);
+        check(d.isVisible(), "second physical side rearmed an invalidated modifier");
+        key(d, QEvent::KeyPress, Qt::Key_Shift, 0x36);
+        key(d, QEvent::KeyRelease, Qt::Key_Shift, 0x36);
+    });
+    check(rearmed == QJsonObject{{"type", "modifier"}, {"key", "Shift"}, {"mode", "isolatedTap"}},
+          "fresh modifier press did not rearm capture after all keys released");
     for (bool mouseFirst : {false, true}) {
         const auto chord = capture(parent, false, [&](QDialog& d) {
             key(d, QEvent::KeyPress, Qt::Key_Shift, 0x36);

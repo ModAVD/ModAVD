@@ -85,6 +85,44 @@ int main(int argc, char** argv) {
   assert(key(C, 0, false));
   assert(keys.size() == 4);
   assert(keys.last() == std::make_pair((int)LINUX_KEY_BACK, false));
+  const int X = 0x2d;
+  const auto ctrlDown = std::make_pair((int)LINUX_KEY_LEFTCTRL, true);
+  const auto ctrlUp = std::make_pair((int)LINUX_KEY_LEFTCTRL, false);
+  keys.clear();
+  assert(!key(X, 0, true));
+  assert(key(C, 2, true));
+  assert(keys.size() == 1 && keys.first() == ctrlDown);
+  assert(!key(X, 2, true, true));
+  assert(key(C, 0, false));
+  assert(!key(X, 0, false));
+  assert(keys.size() == 2 && keys.last() == ctrlUp);
+
+  keys.clear();
+  assert(!key(X, 0, true));
+  assert(key(LShift, 1, true));
+  assert(touches.last().phase == T::Down);
+  map.prepareNativeInput();  // A wheel while sprinting cannot forward Shift.
+  assert(!key(X, 1, false));
+  assert(key(LShift, 0, false));
+  assert(touches.last().phase == T::Up && keys.isEmpty());
+
+  assert(key(C, 2, true));
+  map.prepareNativeInput();
+  map.prepareNativeInput();
+  assert(keys.size() == 1 && keys.first() == ctrlDown);
+  assert(key(C, 0, false));
+  assert(keys.size() == 2 && keys.last() == ctrlUp);
+  keys.clear();
+  assert(key(C, 2, true));
+  map.cancel();  // Wheel delivery after focus loss cannot revive the candidate.
+  map.prepareNativeInput();
+  assert(key(C, 0, false));
+  map.setTextMode(true);
+  assert(!key(C, 2, true));
+  map.prepareNativeInput();
+  assert(!key(C, 0, false));
+  assert(keys.isEmpty());
+  map.setTextMode(false);
   assert(key(LShift, 1, true));
   auto n = touches.size();
   assert(key(RShift, 1, true));
