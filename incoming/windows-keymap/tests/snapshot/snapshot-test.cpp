@@ -83,7 +83,9 @@ int main(int argc, char** argv) {
             profile["id"].toString() != "p" && binding["id"].toString() != "b" &&
             binding["trigger"].toObject()["code"] == "Space", "Reopened snapshot differs");
 
-    draft["enabled"] = false;
+    // Deleting the last selected profile in an enabled editor leaves the
+    // source's enabled preference on the draft until it is saved.
+    require(draft["enabled"].toBool(), "Fixture must start enabled");
     draft["profiles"] = QJsonArray{};
     draft["activeProfileId"] = "";
     const QString empty = dir.filePath("empty.snapshot.json");
