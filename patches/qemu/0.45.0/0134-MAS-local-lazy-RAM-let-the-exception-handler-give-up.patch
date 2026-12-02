@@ -1,0 +1,225 @@
+From d9b475d1949b560bd02252f9f3b7329ce2f2f2b9 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 29 Nov 2026 02:30:23 +0100
+Subject: [PATCH 134/149] MAS local: lazy RAM: let the exception handler give
+ up on a fault that comes back
+
+The vectored exception handler commits the piece of an access violation
+in lazy RAM and continues. If the access faults again right after the
+commit (say somebody made the page PAGE_NOACCESS or PAGE_GUARD) the
+thread looped for ever in silence, a full core busy, only the
+"exception" count growing (review P3-1).
+
+Now the handler keeps, per thread, the page of the last fault: the same
+page again within a second of the last return counts on, and the 17th
+fault in a row (16 commits tried, like the vCPU path's
+WHPX_LAZY_RAM_GIVE_UP) goes on to the next handler, that is the crash
+handler, with one line (at most 10 per run):
+
+  MAS: lazy RAM: access violation at <p> (RAM offset <n> KiB, read)
+  keeps coming back after the commit (17 times in a row on thread <id>
+  (vCPU 1, holding the big QEMU lock); state 0x1000, protection 0x1):
+  handing it to the crash handler
+
+The thread is described by a new hook,
+qemu_win32_lazy_ram_set_thread_describer(); WHPX sets it when lazy RAM
+is on: "vCPU N", "QEMU main loop" (the thread that initialised the
+accelerator) or "not a vCPU", and whether it holds the big QEMU lock.
+
+Test: harness --hardening (new): 17 raised access violations in a row
+on one address: 16 continue, the 17th reaches the __except block, one
+line naming the thread; repeats more than a second apart and faults
+alternating between two pages are not taken for a loop; a committed
+page made PAGE_NOACCESS ends (the commit makes it accessible again on
+this Windows). The emulator has not been rebuilt or run with this
+change.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: I42fc9ded7d9cf027a1c199f68812cdc7daa6e07d
+---
+ include/qemu/osdep.h      |  8 +++++
+ target/i386/whpx-all.c    | 20 +++++++++++
+ util/lazy-ram-win32.inc.c | 73 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 101 insertions(+)
+
+diff --git a/include/qemu/osdep.h b/include/qemu/osdep.h
+index a6bfc203e..df3b561b6 100644
+--- a/include/qemu/osdep.h
++++ b/include/qemu/osdep.h
+@@ -323,6 +323,14 @@ void qemu_win32_lazy_ram_ensure(void *addr, size_t len);
+  * so whoever watches those for hangs must stand down in between.
+  */
+ void qemu_win32_lazy_ram_set_wait_notifier(void (*notifier)(int waiting));
++/*
++ * @describe writes a few words about the calling thread into @buf ("vCPU 2,
++ * holding the big QEMU lock"), for the log lines of a host side thread that
++ * has waited long for memory and of the exception handler giving up. It is
++ * called from those threads, also from an exception handler.
++ */
++void qemu_win32_lazy_ram_set_thread_describer(void (*describe)(char *buf,
++                                                                size_t len));
+ /*
+  * The conservative way out for a user of guest RAM that cannot be made to go
+  * through qemu_win32_lazy_ram_ensure() (snapshot save and load work on whole
+diff --git a/target/i386/whpx-all.c b/target/i386/whpx-all.c
+index 3a23a4609..2e9d1457e 100644
+--- a/target/i386/whpx-all.c
++++ b/target/i386/whpx-all.c
+@@ -1815,6 +1815,22 @@ enum {
+ };
+ 
+ static int whpx_lazy_ram_mode;
++static DWORD whpx_lazy_ram_main_thread;
++
++/* For the lazy RAM log lines: which thread waits, and with which lock. */
++static void whpx_lazy_ram_describe_thread(char *buf, size_t len)
++{
++    const char *bql = qemu_mutex_iothread_locked() ? "holding" : "not holding";
++
++    if (current_cpu) {
++        snprintf(buf, len, "vCPU %d, %s the big QEMU lock",
++                 current_cpu->cpu_index, bql);
++    } else if (GetCurrentThreadId() == whpx_lazy_ram_main_thread) {
++        snprintf(buf, len, "QEMU main loop, %s the big QEMU lock", bql);
++    } else {
++        snprintf(buf, len, "not a vCPU, %s the big QEMU lock", bql);
++    }
++}
+ 
+ static int whpx_lazy_ram_fault(struct whpx_vcpu *vcpu)
+ {
+@@ -2949,6 +2965,10 @@ static int whpx_accel_init(MachineState *ms)
+         const char *lazy = getenv("ANDROID_EMU_LAZY_RAM");
+         if (lazy && (lazy[0] == '1' || lazy[0] == '2') && !lazy[1]) {
+             whpx_lazy_ram_mode = lazy[0] - '0';
++            /* This thread goes on to run the main loop (vl.c). */
++            whpx_lazy_ram_main_thread = GetCurrentThreadId();
++            qemu_win32_lazy_ram_set_thread_describer(
++                whpx_lazy_ram_describe_thread);
+             qemu_win32_lazy_ram_set_mode(whpx_lazy_ram_mode);
+         }
+     }
+diff --git a/util/lazy-ram-win32.inc.c b/util/lazy-ram-win32.inc.c
+index e54d8cd9f..cc573fde1 100644
+--- a/util/lazy-ram-win32.inc.c
++++ b/util/lazy-ram-win32.inc.c
+@@ -46,6 +46,7 @@
+ #define LAZY_RAM_QUIET_MS       1000
+ #define LAZY_RAM_LOG_STEP       ((uint64_t)512 << 20)
+ #define LAZY_RAM_STATS_MS       60000
++#define LAZY_RAM_EXCEPTION_GIVE_UP 16
+ 
+ /* The clock of every decision here; the harness moves it forward. */
+ #ifndef LAZY_RAM_NOW
+@@ -64,6 +65,7 @@ static struct {
+     DWORD no_ensure_thread;     /* see qemu_win32_lazy_ram_ensure_suspend() */
+     bool all;                   /* see qemu_win32_lazy_ram_commit_all() */
+     void (*wait_notifier)(int waiting);
++    void (*describe_thread)(char *buf, size_t len);
+     volatile LONG host_waiters; /* host side threads waiting for memory */
+     HANDLE stats_timer;
+     /* under the lock */
+@@ -79,6 +81,13 @@ static struct {
+     uint64_t test_limit, test_ms, test_since;
+ } lazy_ram;
+ 
++/* The exception handler's last address on this thread. */
++static __thread struct {
++    uintptr_t page;
++    uint64_t last;
++    unsigned n;
++} lazy_ram_my_exception;
++
+ void qemu_win32_lazy_ram_set_mode(int mode)
+ {
+     lazy_ram.mode = mode;
+@@ -89,6 +98,24 @@ void qemu_win32_lazy_ram_set_wait_notifier(void (*notifier)(int waiting))
+     lazy_ram.wait_notifier = notifier;
+ }
+ 
++void qemu_win32_lazy_ram_set_thread_describer(void (*describe)(char *buf,
++                                                                size_t len))
++{
++    lazy_ram.describe_thread = describe;
++}
++
++/* "thread 1234 (vCPU 2, holding the big QEMU lock)" */
++static void lazy_ram_describe_thread(char *buf, size_t len)
++{
++    char what[128] = "";
++
++    if (lazy_ram.describe_thread) {
++        lazy_ram.describe_thread(what, sizeof(what));
++    }
++    snprintf(buf, len, "thread %lu%s%s%s", GetCurrentThreadId(),
++             what[0] ? " (" : "", what, what[0] ? ")" : "");
++}
++
+ static inline bool lazy_ram_has(const void *p)
+ {
+     return lazy_ram.base && (const uint8_t *)p >= lazy_ram.base &&
+@@ -526,6 +553,48 @@ static void lazy_ram_at_exit(void)
+     LeaveCriticalSection(&lazy_ram.lock);
+ }
+ 
++/*
++ * Review P3-1: an access violation that comes back on the same page right
++ * after the commit (somebody made it PAGE_NOACCESS or PAGE_GUARD) would
++ * loop for ever. LAZY_RAM_EXCEPTION_GIVE_UP times in a row on one thread,
++ * each within a second of the last, and the exception goes on to the crash
++ * handler, with a line in the log.
++ */
++static bool lazy_ram_exception_gives_up(const EXCEPTION_RECORD *rec,
++                                        void *where)
++{
++    uintptr_t page = (uintptr_t)where & ~(uintptr_t)4095;
++    static volatile LONG reported;
++
++    if (lazy_ram_my_exception.page != page ||
++        LAZY_RAM_NOW() - lazy_ram_my_exception.last >= 1000) {
++        lazy_ram_my_exception.page = page;
++        lazy_ram_my_exception.n = 1;
++        return false;
++    }
++    if (++lazy_ram_my_exception.n <= LAZY_RAM_EXCEPTION_GIVE_UP) {
++        return false;
++    }
++    lazy_ram_my_exception.page = 0;
++    lazy_ram_my_exception.n = 0;
++    if (InterlockedIncrement(&reported) <= 10) {
++        MEMORY_BASIC_INFORMATION mbi = { 0 };
++        char me[192];
++
++        VirtualQuery(where, &mbi, sizeof(mbi));
++        lazy_ram_describe_thread(me, sizeof(me));
++        error_report("MAS: lazy RAM: access violation at %p (RAM offset %zu "
++                     "KiB, %s) keeps coming back after the commit (%u times "
++                     "in a row on %s; state 0x%lx, protection 0x%lx): "
++                     "handing it to the crash handler", where,
++                     (size_t)(((uint8_t *)where - lazy_ram.base) >> 10),
++                     rec->ExceptionInformation[0] ? "write" : "read",
++                     (unsigned)LAZY_RAM_EXCEPTION_GIVE_UP + 1, me,
++                     (unsigned long)mbi.State, (unsigned long)mbi.Protect);
++    }
++    return true;
++}
++
+ /*
+  * Backstop for host code that reaches guest RAM without going through
+  * qemu_ram_ptr_length() / address_space_map(): the access violation on a
+@@ -547,10 +616,14 @@ static LONG CALLBACK lazy_ram_exception(EXCEPTION_POINTERS *info)
+     if (rec->ExceptionInformation[0] == 8 || !lazy_ram_has(where)) {
+         return EXCEPTION_CONTINUE_SEARCH;
+     }
++    if (lazy_ram_exception_gives_up(rec, where)) {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
+     /* Not trusting the bit: commit again, it costs one system call. */
+     lazy_ram_commit_for_host(((uint8_t *)where - lazy_ram.base) /
+                              LAZY_RAM_PIECE, &lazy_ram.by_exception,
+                              "host (exception handler)", false);
++    lazy_ram_my_exception.last = LAZY_RAM_NOW();
+     return EXCEPTION_CONTINUE_EXECUTION;
+ }
+ 

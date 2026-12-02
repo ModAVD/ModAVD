@@ -1,0 +1,196 @@
+From 0bf562c673803b365c2bb2ba050b9632b900e22d Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 20:13:30 +0100
+Subject: [PATCH 128/149] MAS local: lazy RAM: do not commit blocks the guest
+ only reports as free
+
+The free page report queue maps every reported block to learn its host
+address, and after boot the guest reports all of its free memory once
+(the user log in ModAVD/ModAVD#254 shows 2052 MiB reported right after
+boot of a 4 GiB guest). Committing in qemu_ram_ptr_length() for those
+mappings would commit the whole guest again.
+
+Suspend the host side commit while the report queue is handled, and in
+mode 1 discard only the pieces that are committed: DiscardVirtualMemory
+refuses a range that is merely reserved. Mode 2 decommits as before and
+counts what it gave back by the piece.
+
+Syntax-checked only, like the commit before.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Idc8a96fa58e44826271db93d45441e55829714f1
+---
+ exec.c                     |  2 +-
+ hw/virtio/virtio-balloon.c |  7 +++++
+ include/qemu/osdep.h       | 16 +++++++++---
+ util/oslib-win32.c         | 53 ++++++++++++++++++++++++++++++++------
+ 4 files changed, 66 insertions(+), 12 deletions(-)
+
+diff --git a/exec.c b/exec.c
+index fc1fe1f38..12e74f3d4 100644
+--- a/exec.c
++++ b/exec.c
+@@ -4337,7 +4337,7 @@ int ram_block_discard_range(RAMBlock *rb, uint64_t start, size_t length)
+          * well; the guest's next touch of the range exits and commits it
+          * again, zero-filled.
+          */
+-        ret = qemu_win32_lazy_ram_decommit(host_startaddr, length);
++        ret = qemu_win32_lazy_ram_discard(host_startaddr, length);
+         if (ret == -ENOTSUP) {
+             ret = qemu_win32_discard_memory(host_startaddr, length);
+         }
+diff --git a/hw/virtio/virtio-balloon.c b/hw/virtio/virtio-balloon.c
+index d928b2c13..e7a46c2b5 100644
+--- a/hw/virtio/virtio-balloon.c
++++ b/hw/virtio/virtio-balloon.c
+@@ -223,6 +223,10 @@ static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
+     VirtIOBalloon *dev = VIRTIO_BALLOON(vdev);
+     VirtQueueElement *elem;
+ 
++#ifdef _WIN32
++    /* Mapping a reported block must not commit lazily committed RAM. */
++    qemu_win32_lazy_ram_ensure_suspend();
++#endif
+     while ((elem = virtqueue_pop(vq, sizeof(VirtQueueElement)))) {
+         unsigned int i;
+ 
+@@ -291,6 +295,9 @@ skip_element:
+         virtio_notify(vdev, vq);
+         g_free(elem);
+     }
++#ifdef _WIN32
++    qemu_win32_lazy_ram_ensure_resume();
++#endif
+ }
+ 
+ static void virtio_balloon_handle_output(VirtIODevice *vdev, VirtQueue *vq)
+diff --git a/include/qemu/osdep.h b/include/qemu/osdep.h
+index dd5175717..494439679 100644
+--- a/include/qemu/osdep.h
++++ b/include/qemu/osdep.h
+@@ -300,10 +300,20 @@ bool qemu_win32_lazy_ram_fault(void *hva);
+  */
+ void qemu_win32_lazy_ram_ensure(void *addr, size_t len);
+ /*
+- * Decommit a page-aligned range of lazy RAM. 0 on success, -ENOTSUP when
+- * the range is not lazy RAM or the mode does not decommit.
++ * The guest reported a page-aligned range as free. Mode 2 decommits it;
++ * mode 1 discards the physical pages of the pieces that are committed and
++ * leaves the reserved ones alone. 0 on success, -ENOTSUP when the range is
++ * not lazy RAM (the caller discards it as before).
+  */
+-int qemu_win32_lazy_ram_decommit(void *addr, size_t len);
++int qemu_win32_lazy_ram_discard(void *addr, size_t len);
++/*
++ * Between these two calls qemu_win32_lazy_ram_ensure() does nothing on the
++ * calling thread: the free page report queue maps the reported blocks only
++ * to learn their addresses, and the guest reports every free block once
++ * after boot, most of them never touched.
++ */
++void qemu_win32_lazy_ram_ensure_suspend(void);
++void qemu_win32_lazy_ram_ensure_resume(void);
+ #endif
+ 
+ extern bool insufficientMemMessage;
+diff --git a/util/oslib-win32.c b/util/oslib-win32.c
+index c6fcad9a1..0f179a748 100644
+--- a/util/oslib-win32.c
++++ b/util/oslib-win32.c
+@@ -90,6 +90,7 @@ static struct {
+     size_t size;
+     unsigned long *committed;
+     CRITICAL_SECTION lock;
++    DWORD no_ensure_thread;     /* see qemu_win32_lazy_ram_ensure_suspend() */
+     /* statistics, under the lock */
+     uint64_t committed_bytes, logged_bytes, decommitted_bytes;
+     uint64_t by_guest, by_host, by_exception, waits;
+@@ -176,6 +177,10 @@ void qemu_win32_lazy_ram_ensure(void *addr, size_t len)
+     if (!len || !lazy_ram_has(addr)) {
+         return;
+     }
++    if (unlikely(lazy_ram.no_ensure_thread) &&
++        lazy_ram.no_ensure_thread == GetCurrentThreadId()) {
++        return;
++    }
+     first = ((uint8_t *)addr - lazy_ram.base) / LAZY_RAM_PIECE;
+     last = (MIN((size_t)((uint8_t *)addr - lazy_ram.base) + len,
+                 lazy_ram.size) - 1) / LAZY_RAM_PIECE;
+@@ -191,26 +196,59 @@ void qemu_win32_lazy_ram_ensure(void *addr, size_t len)
+     }
+ }
+ 
+-int qemu_win32_lazy_ram_decommit(void *addr, size_t len)
++void qemu_win32_lazy_ram_ensure_suspend(void)
++{
++    lazy_ram.no_ensure_thread = GetCurrentThreadId();
++}
++
++void qemu_win32_lazy_ram_ensure_resume(void)
++{
++    lazy_ram.no_ensure_thread = 0;
++}
++
++int qemu_win32_lazy_ram_discard(void *addr, size_t len)
+ {
+     size_t first, last, i;
+     int ret = 0;
+ 
+-    if (lazy_ram.mode < 2 || !len || !lazy_ram_has(addr) ||
++    if (!len || !lazy_ram_has(addr) ||
+         !lazy_ram_has((uint8_t *)addr + len - 1)) {
+         return -ENOTSUP;
+     }
+     first = ((uint8_t *)addr - lazy_ram.base) / LAZY_RAM_PIECE;
+     last = ((uint8_t *)addr + len - 1 - lazy_ram.base) / LAZY_RAM_PIECE;
+     if (first == 0) {
+-        return -ENOTSUP;    /* the first piece stays committed, see below */
++        return 0;       /* the first piece stays committed, see below */
++    }
++    if (lazy_ram.mode < 2) {
++        /*
++         * Pieces are only ever committed whole in this mode, so a clear bit
++         * means reserved: nothing to give back, and DiscardVirtualMemory
++         * would refuse the range.
++         */
++        for (i = first; i <= last; i++) {
++            uint8_t *from = MAX((uint8_t *)addr,
++                                lazy_ram.base + i * LAZY_RAM_PIECE);
++            uint8_t *to = MIN((uint8_t *)addr + len,
++                              lazy_ram.base + (i + 1) * LAZY_RAM_PIECE);
++
++            if (test_bit(i, lazy_ram.committed) &&
++                qemu_win32_discard_memory(from, to - from)) {
++                ret = -EINVAL;
++            }
++        }
++        return ret;
+     }
+     EnterCriticalSection(&lazy_ram.lock);
+     for (i = first; i <= last; i++) {
+         if (test_bit(i, lazy_ram.committed)) {
++            size_t piece = MIN(LAZY_RAM_PIECE,
++                               lazy_ram.size - i * LAZY_RAM_PIECE);
++
++            /* Counted by the piece: exact when blocks are 2 MiB or more. */
+             clear_bit(i, lazy_ram.committed);
+-            lazy_ram.committed_bytes -=
+-                MIN(LAZY_RAM_PIECE, lazy_ram.size - i * LAZY_RAM_PIECE);
++            lazy_ram.committed_bytes -= piece;
++            lazy_ram.decommitted_bytes += piece;
+         }
+     }
+     /*
+@@ -218,10 +256,9 @@ int qemu_win32_lazy_ram_decommit(void *addr, size_t len)
+      * nothing touches these pages now. A piece that is only partly inside
+      * the range keeps its other pages; its bit is clear, so the next toucher
+      * commits the whole piece again (which leaves committed pages alone).
++     * Decommitting pages that were never committed is not an error.
+      */
+-    if (VirtualFree(addr, len, MEM_DECOMMIT)) {
+-        lazy_ram.decommitted_bytes += len;
+-    } else {
++    if (!VirtualFree(addr, len, MEM_DECOMMIT)) {
+         ret = -EINVAL;
+     }
+     LeaveCriticalSection(&lazy_ram.lock);

@@ -1,0 +1,191 @@
+From 08c2b85915423365fb73a8d5cb0e42b9d2da7767 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Wed, 2 Dec 2026 05:55:38 +0100
+Subject: [PATCH 144/149] MAS local: lean title bar: the rotation watcher's adb
+ inherits only stdio
+
+On Windows, with the window that follows the guest's display rotation
+(ModAVD/ModAVD#387), "adb root" from the host never returned while the
+emulator ran with a window: the bridge update the manager runs on the
+first windowed boot after an update timed out after 5 minutes, every
+later "adb shell" to that instance hung, and the shutdown fell back to
+sync_kill. The same instance with the 0.44.0 qemu passed in 5 seconds.
+
+watchLeanDisplayRotation() starts a long-lived "adb shell ... exec
+logcat" with QProcess. QProcess calls CreateProcess with
+bInheritHandles = TRUE, so that adb client inherits every inheritable
+handle in the emulator. Sockets are inheritable by default on Windows,
+and nothing in the emulator clears the flag, so the client also gets a
+copy of the connection the adb server opened to the emulator's adb
+port. When adbd restarts ("adb root" / "adb unroot"), the emulator
+closes its end, but the copy in the adb client keeps the connection
+open: the adb server never sees the device go away and "adb root"
+waits for that forever, while the client's own shell rides on the same
+dead connection and never exits either.
+
+Pass a STARTUPINFOEX with PROC_THREAD_ATTRIBUTE_HANDLE_LIST through
+QProcess::setCreateProcessArgumentsModifier(), listing just the
+child's standard handles (as android::base::Command does for the
+emulator's other child processes). The attribute list lives in an
+object owned by the modifier, which QProcess keeps until it is
+destroyed, so it outlives CreateProcess; it is rebuilt on every
+(re)start and freed on the next one or with the QProcess. If building
+it fails, Qt's arguments are left unchanged with a warning. Other
+platforms are unchanged. The watcher still reconnects 5 seconds after
+the stream ends or fails to start, and goes away with its owner.
+
+On the device (Windows 11, 2026-12-02, a windowed instance): before
+this change "adb root" did not return in 30 s. The guest's adbd had
+restarted at once (new pid, service.adb.root=1); on the host the adb
+server's connection to the adb port stayed ESTABLISHED, and the
+watcher's adb.exe held handles with the same values as the emulator's
+adb-port sockets (inherited), one of which the emulator had already
+closed. Killing that adb.exe let "adb root" return and the connection
+go away. The same stream started from the host instead (not a child of
+the emulator) never made "adb root" hang with the 0.44.0 qemu. With
+this change the watcher's adb holds only its own socket to the adb
+server, and all 12 "adb root" / "adb unroot" returned, 7 of them with
+the watcher connected (1-12 s; the two 12 s ones, "timeout expired
+while waiting for device", show up the same with the 0.44.0 qemu). The
+manager's bridge update on a windowed boot took about 5 s and the boot
+succeeded, the window still follows "wm user-rotation lock 1/0", and
+the watcher's adb goes away with the emulator on a normal and on a
+forced shutdown.
+
+Refs ModAVD/ModAVD#387
+
+Change-Id: Iad72230e4010c2f8dcef08a08dcaf78bd1bd19c4
+---
+ .../android/skin/qt/lean-display-rotation.cpp | 113 ++++++++++++++++++
+ 1 file changed, 113 insertions(+)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
+index efcff81ea..7ea89fccc 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
+@@ -19,12 +19,125 @@
+ 
+ #include <utility>
+ 
++#ifdef _WIN32
++#include <QtGlobal>
++
++#include <algorithm>
++#include <memory>
++#include <vector>
++
++#include <windows.h>
++
++namespace {
++
++// QProcess starts the child with bInheritHandles = TRUE, so the adb client
++// would inherit every inheritable handle of the emulator, not just its three
++// standard handles. Sockets are inheritable by default on Windows, and that
++// includes the connection the adb server opened to the emulator's adb port.
++// The adb client below stays up for the whole session; with a copy of that
++// socket in it, closing the connection in the emulator (adbd restarts after
++// "adb root" / "adb unroot") no longer reaches the adb server, so the server
++// waits for a disconnect that never comes. Limit the inherited handles to the
++// child's standard handles, as android::base::Command does.
++class StdHandlesOnly {
++public:
++    StdHandlesOnly() = default;
++    StdHandlesOnly(const StdHandlesOnly&) = delete;
++    StdHandlesOnly& operator=(const StdHandlesOnly&) = delete;
++    ~StdHandlesOnly() { reset(); }
++
++    // Called by QProcess right before CreateProcess. Everything handed to
++    // CreateProcess lives in this object until the next start or until the
++    // QProcess (which owns the modifier, and so this object) goes away.
++    void apply(QProcess::CreateProcessArguments* args) {
++        reset();
++        const STARTUPINFOW* qtInfo = args->startupInfo;
++        if (!qtInfo || !(qtInfo->dwFlags & STARTF_USESTDHANDLES)) {
++            return;
++        }
++        for (HANDLE h : {qtInfo->hStdInput, qtInfo->hStdOutput,
++                         qtInfo->hStdError}) {
++            // The list may not hold an invalid handle or the same one twice.
++            if (h && h != INVALID_HANDLE_VALUE &&
++                std::find(mHandles.begin(), mHandles.end(), h) ==
++                        mHandles.end()) {
++                mHandles.push_back(h);
++            }
++        }
++        if (mHandles.empty()) {
++            return;
++        }
++        SIZE_T size = 0;
++        if (!InitializeProcThreadAttributeList(nullptr, 1, 0, &size) &&
++            GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
++            fail("size");
++            return;
++        }
++        mStorage.reset(new char[size]);
++        auto* list =
++                reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(mStorage.get());
++        if (!InitializeProcThreadAttributeList(list, 1, 0, &size)) {
++            fail("init");
++            return;
++        }
++        mList = list;
++        if (!UpdateProcThreadAttribute(list, 0,
++                                       PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
++                                       mHandles.data(),
++                                       mHandles.size() * sizeof(HANDLE),
++                                       nullptr, nullptr)) {
++            fail("update");
++            return;
++        }
++        ZeroMemory(&mInfo, sizeof(mInfo));
++        mInfo.StartupInfo = *qtInfo;
++        mInfo.StartupInfo.cb = sizeof(mInfo);
++        mInfo.lpAttributeList = list;
++        args->startupInfo = &mInfo.StartupInfo;
++        args->flags |= EXTENDED_STARTUPINFO_PRESENT;
++    }
++
++private:
++    // Leave Qt's arguments alone: the watcher still works, it just inherits
++    // too much, as it did before.
++    void fail(const char* step) {
++        qWarning("lean display rotation: cannot limit the adb client's "
++                 "handles (%s, error %lu)",
++                 step, static_cast<unsigned long>(GetLastError()));
++        reset();
++    }
++
++    void reset() {
++        if (mList) {
++            DeleteProcThreadAttributeList(mList);
++            mList = nullptr;
++        }
++        mStorage.reset();
++        mHandles.clear();
++    }
++
++    std::vector<HANDLE> mHandles;
++    std::unique_ptr<char[]> mStorage;
++    LPPROC_THREAD_ATTRIBUTE_LIST mList = nullptr;
++    STARTUPINFOEXW mInfo = {};
++};
++
++}  // namespace
++#endif  // _WIN32
++
+ void watchLeanDisplayRotation(QObject* owner, const QString& adb,
+                               const QString& port, const QString& serial,
+                               std::function<void(int)> onRotation) {
+     // Subscribe from just before the snapshot so an app switch during the
+     // query is included. A reconnect takes a new snapshot.
+     auto* stream = new QProcess(owner);
++#ifdef _WIN32
++    stream->setCreateProcessArgumentsModifier(
++            [handles = std::make_shared<StdHandlesOnly>()](
++                    QProcess::CreateProcessArguments* args) {
++                handles->apply(args);
++            });
++#endif
+     stream->setProgram(adb);
+     stream->setArguments({"-P", port, "-s", serial, "shell",
+             "since=$(date +%s.%N) || exit 1; "

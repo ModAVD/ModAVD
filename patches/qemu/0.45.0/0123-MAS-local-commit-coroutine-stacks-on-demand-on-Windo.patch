@@ -1,0 +1,94 @@
+From 1fe52188749961434a70c518aea282bb920ddd05 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 20:10:10 +0100
+Subject: [PATCH 123/149] MAS local: commit coroutine stacks on demand on
+ Windows
+
+On Windows every coroutine stack was committed in full when it was
+created. The first argument of CreateFiber() is the size the stack is
+committed with, not the size it may grow to, so CreateFiber(1 MiB)
+(COROUTINE_STACK_SIZE on 64-bit) commits the whole 1 MiB and leaves no
+room for a guard page. Coroutines are pooled and never freed: the global
+release pool keeps up to 128 (POOL_BATCH_SIZE * 2), a thread keeps up to
+64 of its own, and a thread that finds its pool empty takes over the
+whole global pool. Block requests are created on the vCPU threads and
+finish on the main loop (ioeventfd is off on Windows), so all of these
+pools fill up. Enumerations of the emulator process found 322 to 439
+private regions of exactly 1 MiB, fully committed and without a guard
+page, which matches.
+
+Create the fiber with CreateFiberEx() instead: reserve
+COROUTINE_STACK_SIZE + 64 KiB and commit 64 KiB. The stack grows page
+by page through its guard page like a thread stack (SwitchToFiber()
+swaps the stack limits in the TEB). The extra 64 KiB of reservation
+holds the guard page and the pages Windows keeps back for stack
+overflow handling, so a coroutine can still use at least
+COROUTINE_STACK_SIZE bytes. A coroutine that runs past its stack now
+gets STATUS_STACK_OVERFLOW instead of writing below the allocation.
+
+What is committed now is what each coroutine stack has touched, about
+76 KiB for one that stayed small. Expected saving: roughly 0.3 GB of
+commit per instance; physical memory hardly changes, since untouched
+pages never used any.
+
+Other 1 MiB regions are not stacks and stay as they are:
+qemu_try_memalign() on Windows is VirtualAlloc(MEM_COMMIT) too, so the
+qcow2 L2 cache (1 MiB per image by default, qemu_try_blockalign()) and
+other aligned buffers look the same in an enumeration. They are used
+as heap memory and cannot be committed lazily without an exception
+handler. After this change the coroutine stacks are 1088 KiB
+reservations with a guard page, so what remains at exactly 1 MiB fully
+committed is those buffers.
+
+Test: a standalone program with the same calls (built with clang-cl
+from prebuilts): CreateFiber(1 MiB) has 1024 KiB committed and no guard
+page, 300 such fibers add 301 MiB of PrivateUsage; the new call starts
+with 76 KiB committed and 3 guard pages, can use 1040 KiB of stack
+(committed then 1056 KiB), 300 fibers add 23 MiB, and runaway recursion
+ends with 0xC00000FD after 1071 KiB. coroutine-win32.c passes a
+syntax-only compile with the flags of the release build. The emulator
+has not been rebuilt or run with this change.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: I35c2b9795a8f6aec93e51df8e823875045132c78
+---
+ util/coroutine-win32.c | 20 ++++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/util/coroutine-win32.c b/util/coroutine-win32.c
+index 1d1f45cfd..11577c561 100644
+--- a/util/coroutine-win32.c
++++ b/util/coroutine-win32.c
+@@ -70,13 +70,29 @@ static void CALLBACK coroutine_trampoline(void *co_)
+     }
+ }
+ 
++/*
++ * The first argument of CreateFiber() is the size the stack is *committed*
++ * with, not the size it may grow to: CreateFiber(1 MiB) commits the whole
++ * 1 MiB up front, with no room left for a guard page, for every coroutine,
++ * and pooled coroutines are never freed. Reserve the address space instead
++ * and commit only the top of it; the stack then grows page by page through
++ * its guard page, like a thread stack.
++ *
++ * The reservation is COROUTINE_STACK_SIZE plus one 64 KiB allocation unit:
++ * the guard page and the pages Windows holds back for stack overflow
++ * handling come out of the extra part, so a coroutine can still use at least
++ * COROUTINE_STACK_SIZE bytes of stack, as before.
++ */
++#define COROUTINE_STACK_COMMIT  (64 * 1024)
++#define COROUTINE_STACK_RESERVE (COROUTINE_STACK_SIZE + 64 * 1024)
++
+ Coroutine *qemu_coroutine_new(void)
+ {
+-    const size_t stack_size = COROUTINE_STACK_SIZE;
+     CoroutineWin32 *co;
+ 
+     co = g_malloc0(sizeof(*co));
+-    co->fiber = CreateFiber(stack_size, coroutine_trampoline, &co->base);
++    co->fiber = CreateFiberEx(COROUTINE_STACK_COMMIT, COROUTINE_STACK_RESERVE,
++                              0, coroutine_trampoline, &co->base);
+     return &co->base;
+ }
+ 
