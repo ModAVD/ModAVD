@@ -2164,8 +2164,20 @@ class ReleaseChecks(unittest.TestCase):
         release.save(changelog, [entry(39, "长" * 3990)] + [entry(b, "旧版") for b in range(38, 29, -1)])
         with self.assertRaisesRegex(ValueError, r"announcement above the separator would be \d+ chars, limit 4000"):
             release.notes_budget("0.39.0", 39, "37.2.10", changelog)
+        # 0.45.0: older versions that no longer fit are left out of the machine line, newest kept, never more than ten
         release.save(changelog, [entry(39, "修好一处")] + [entry(b, "旧" * 900) for b in range(38, 29, -1)])
-        with self.assertRaisesRegex(ValueError, r"machine-readable line would be \d+ chars, limit 8000"):
+        machine, _ = release.notes_budget("0.39.0", 39, "37.2.10", changelog)
+        self.assertLessEqual(machine, 8000)
+        fields = release.text_fields("0.39.0", 39, "37.2.10", changelog)
+        kept = list(checks.check_announcement(release.render_notes({**fields, **release.SAMPLE_ASSETS}), "v0.39.0", 39)["changes"])
+        self.assertEqual(kept, [f"v0.{b}.0" for b in range(39, 39 - len(kept), -1)])
+        self.assertTrue(1 < len(kept) < 10)
+        release.save(changelog, [entry(39, "修好一处")] + [entry(b, "旧版") for b in range(38, 25, -1)])
+        fields = release.text_fields("0.39.0", 39, "37.2.10", changelog)
+        self.assertEqual(len(checks.check_announcement(release.render_notes({**fields, **release.SAMPLE_ASSETS}))["changes"]), 10)
+        # only this version alone over the limit stops it
+        release.save(changelog, [entry(39, "长" * 8000)] + [entry(38, "旧版")])
+        with self.assertRaisesRegex(ValueError, r"machine-readable line would be \d+ chars, limit 8000 even with this version"):
             release.notes_budget("0.39.0", 39, "37.2.10", changelog)
         with self.assertRaisesRegex(ValueError, r"Machine-readable line is \d+ chars"):
             checks.check_announcement(release.render_notes({**release.text_fields("0.39.0", 39, "37.2.10", changelog),
