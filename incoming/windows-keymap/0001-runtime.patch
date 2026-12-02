@@ -1,6 +1,6 @@
-From 96b04372a7d847a724412f55cd6ff9f27c790dfe Mon Sep 17 00:00:00 2001
+From d7b2b69ee0263049b53b3984f9cdd8320704b6d4 Mon Sep 17 00:00:00 2001
 From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
-Date: Wed, 2 Dec 2026 23:49:49 +0800
+Date: Wed, 2 Dec 2026 23:56:40 +0800
 Subject: [PATCH] whpx: route window keymaps to owned guest inputs
 
 ---
@@ -13,13 +13,13 @@ Subject: [PATCH] whpx: route window keymaps to owned guest inputs
  .../modules/aemu-ui-qt/CMakeLists.txt         |   1 +
  .../android/skin/qt/emulator-qt-window.cpp    | 357 +++++++---
  .../src/android/skin/qt/emulator-qt-window.h  |  18 +
- .../src/android/skin/qt/modavd-keymap.cpp     | 609 ++++++++++++++++++
+ .../src/android/skin/qt/modavd-keymap.cpp     | 614 ++++++++++++++++++
  .../src/android/skin/qt/modavd-keymap.h       | 121 ++++
  .../skin/qt/native-event-filter-factory.cpp   |  27 +
  .../src/android/skin/qt/winsys-qt.cpp         |  11 +
  .../include/android/skin/winsys.h             |   1 +
  .../aemu-ui-window/src/android/skin/ui.c      |   2 +
- 15 files changed, 1142 insertions(+), 76 deletions(-)
+ 15 files changed, 1147 insertions(+), 76 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
 
@@ -776,10 +776,10 @@ index 44421e21b3..8511827176 100644
      // Sizes the window for a guest screen that went from |guestBefore| to
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
 new file mode 100644
-index 0000000000..4d29576a99
+index 0000000000..39b81753e7
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
-@@ -0,0 +1,609 @@
+@@ -0,0 +1,614 @@
 +// Copyright 2026 ModAVD contributors. SPDX-License-Identifier: Apache-2.0
 +#include "android/skin/qt/modavd-keymap.h"
 +
@@ -1223,7 +1223,12 @@ index 0000000000..4d29576a99
 +    }
 +    if (repeat) {
 +        auto it = mPresses.constFind(id);
-+        return it != mPresses.cend() && it->owner != Owner::Native;
++        if (it != mPresses.cend()) return it->owner != Owner::Native;
++        // Windows sets bit 30 on the second side's first WM_KEYDOWN because
++        // VK_SHIFT, VK_CONTROL and VK_MENU describe both physical switches.
++        if (!bit || !std::any_of(mPresses.cbegin(), mPresses.cend(), [bit](const Press& p) {
++                return p.modifier == bit && p.owner == Owner::Modifier;
++            })) return false;
 +    }
 +    if (mPresses.contains(id)) release(id, false);  // Key up went to another app.
 +    if (!inContent || !ready()) return false;

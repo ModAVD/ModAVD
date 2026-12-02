@@ -98,6 +98,18 @@ int main(int argc, char** argv) {
   assert(!key(C, 0, false));
   assert(keys.isEmpty());
   assert(key(C, 2, true));
+  assert(key(0x11d, 2, true, true));
+  assert(!key(X, 2, true));
+  assert(keys.size() == 2 && keys.contains(ctrlDown) &&
+         keys.contains(std::make_pair((int)LINUX_KEY_RIGHTCTRL, true)));
+  assert(key(C, 2, false));
+  assert(keys.last() == ctrlUp);
+  assert(!key(X, 2, true, true));
+  assert(!key(X, 2, false));
+  assert(key(0x11d, 0, false));
+  assert(keys.size() == 4 && keys.last() == std::make_pair((int)LINUX_KEY_RIGHTCTRL, false));
+  keys.clear();
+  assert(key(C, 2, true));
   const auto first = map.nativeTouch(1, 0, T::Down, {50, 90});
   assert(first && *first != 0 && *first != 1);
   assert(keys.size() == 1 && keys.first() == ctrlDown);
