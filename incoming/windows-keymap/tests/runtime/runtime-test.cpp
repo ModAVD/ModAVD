@@ -37,10 +37,12 @@ int main(int argc, char** argv) {
     QPointF pos;
   };
   QVector<Touch> touches;
+  QVector<int> nativeUps;
   QVector<std::pair<int, bool>> keys;
   ModavdKeymap map(
       path, {[&](T t, int id, QPointF p) { touches.append({t, id, p}); },
-             [&](int key, bool down) { keys.append({key, down}); }, [] {}});
+             [&](int key, bool down) { keys.append({key, down}); }, [] {},
+             [&](int id, QPointF) { nativeUps.append(id); }});
   assert(map.reload());
   map.viewportChanged({1280, 720}, 0);
   auto button = [&](int id, QString code, int mods, bool down,
@@ -89,6 +91,52 @@ int main(int argc, char** argv) {
   const auto ctrlDown = std::make_pair((int)LINUX_KEY_LEFTCTRL, true);
   const auto ctrlUp = std::make_pair((int)LINUX_KEY_LEFTCTRL, false);
   keys.clear();
+  assert(key(C, 2, true));
+  const auto first = map.nativeTouch(1, 0, T::Down, {50, 90});
+  assert(first && *first != 0 && *first != 1);
+  assert(keys.size() == 1 && keys.first() == ctrlDown);
+  assert(map.nativeTouch(1, 0, T::Move, {55, 90}) == first);
+  assert(map.nativeTouch(1, 0, T::Up, {55, 90}) == first);
+  assert(key(C, 0, false));
+  assert(keys.size() == 2 && keys.last() == ctrlUp);
+  keys.clear();
+  assert(map.nativeTouch(1, 0, T::Down, {30, 50}) == first);
+  const auto second = map.nativeTouch(2, 0, T::Down, {20, 30});
+  assert(second && second != first);
+  map.setPaused(true);
+  map.setPaused(false);
+  assert(map.nativeTouch(1, 0, T::Up, {30, 50}) == first);
+  assert(key(C, 2, true));
+  assert(keys.size() == 1 && keys.first() == ctrlDown);
+  map.cancelNativeTouches(2);
+  assert(nativeUps == QVector<int>{*second});
+  assert(!map.nativeTouch(2, 0, T::Up, {20, 30}));
+  assert(key(C, 0, false));
+  assert(keys.size() == 2 && keys.last() == ctrlUp);
+  keys.clear();
+  assert(key(C, 2, true));
+  assert(keys.isEmpty());
+  assert(key(C, 0, false));
+  assert(keys.size() == 2 && keys.last() == std::make_pair((int)LINUX_KEY_BACK, false));
+  keys.clear();
+  assert(map.nativeTouch(1, 9, T::Down, {50, 80}) == first);
+  map.setEditing(true);
+  assert(!map.nativeTouch(1, 10, T::Down, {60, 80}));
+  assert(!map.nativeTouch(1, 9, T::Move, {70, 80}));
+  assert(map.nativeTouch(1, 9, T::Up, {70, 80}) == first);
+  map.setEditing(false);
+  assert(!map.nativeTouch(1, 10, T::Move, {60, 80}));
+  assert(!map.nativeTouch(1, 10, T::Up, {60, 80}));
+  assert(map.nativeTouch(1, 0, T::Down, {30, 50}) == first);
+  map.inputLost();
+  assert(nativeUps.last() == *first);
+  assert(!map.nativeTouch(1, 0, T::Up, {30, 50}));
+  assert(map.nativeTouch(1, 0, T::Down, {30, 50}) == first);
+  nativeUps.clear();
+  map.guestState(false, false);
+  assert(nativeUps.isEmpty());
+  map.guestState(true, false);
+  assert(nativeUps == QVector<int>{*first});
   assert(!key(X, 0, true));
   assert(key(C, 2, true));
   assert(keys.size() == 1 && keys.first() == ctrlDown);

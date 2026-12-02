@@ -1,6 +1,6 @@
-From 7090ebddcff5a7210b13361c6b933f4586d4a928 Mon Sep 17 00:00:00 2001
+From 403fc4a3804422b6ac940f31c08f0d217ca9d096 Mon Sep 17 00:00:00 2001
 From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
-Date: Wed, 2 Dec 2026 22:12:20 +0800
+Date: Wed, 2 Dec 2026 23:09:17 +0800
 Subject: [PATCH] whpx: edit keymaps in the emulator window
 
 ---
@@ -9,12 +9,12 @@ Subject: [PATCH] whpx: edit keymaps in the emulator window
  .../src/android/skin/qt/lean-title-bar.h      |    4 +-
  .../android/skin/qt/modavd-keymap-capture.cpp |  233 +++
  .../android/skin/qt/modavd-keymap-capture.h   |   21 +
- .../android/skin/qt/modavd-keymap-editor.cpp  | 1297 +++++++++++++++++
+ .../android/skin/qt/modavd-keymap-editor.cpp  | 1300 +++++++++++++++++
  .../android/skin/qt/modavd-keymap-editor.h    |   22 +
  .../android/skin/qt/modavd-keymap-save.cpp    |  304 ++++
  .../src/android/skin/qt/modavd-keymap-save.h  |   31 +
  .../src/android/skin/qt/tool-window.cpp       |    5 +-
- 10 files changed, 1933 insertions(+), 4 deletions(-)
+ 10 files changed, 1936 insertions(+), 4 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.h
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
@@ -395,10 +395,10 @@ index 0000000000..b84cdb23d2
 +QJsonObject captureModavdKeymapTrigger(QWidget* parent, QString direction, bool hold);
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
 new file mode 100644
-index 0000000000..6c92261c29
+index 0000000000..0f390c4380
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
-@@ -0,0 +1,1297 @@
+@@ -0,0 +1,1300 @@
 +// Copyright 2026 ModAVD contributors
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -879,8 +879,11 @@ index 0000000000..6c92261c29
 +    });
 +    button(quick, ui("Return to game controls", "返回游戏控制"), [this] {
 +        proceed([this] {
-+            mWindow->returnToGameControls();
 +            QDialog::reject();
++            mWindow->returnToGameControls();
++            auto* guest = mWindow->containerWindow();
++            guest->activateWindow();
++            guest->setFocus(Qt::OtherFocusReason);
 +        });
 +    });
 +    quick->addStretch();
