@@ -1,13 +1,13 @@
-From 06595b56b46d730ac7f890d8fc5b8b589950692c Mon Sep 17 00:00:00 2001
+From d27ad87099ecd7bf7780bfb793ee921c5adaa5f1 Mon Sep 17 00:00:00 2001
 From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 09:33:28 +0800
+Date: Thu, 3 Dec 2026 09:46:30 +0800
 Subject: [PATCH] whpx: preserve imported LDPlayer joystick motion
 
 ---
  .../android/skin/qt/modavd-keymap-editor.cpp  |  18 +-
- .../src/android/skin/qt/modavd-keymap.cpp     | 193 +++++++++++++++---
- .../src/android/skin/qt/modavd-keymap.h       |  19 +-
- 3 files changed, 195 insertions(+), 35 deletions(-)
+ .../src/android/skin/qt/modavd-keymap.cpp     | 199 +++++++++++++++---
+ .../src/android/skin/qt/modavd-keymap.h       |  20 +-
+ 3 files changed, 202 insertions(+), 35 deletions(-)
 
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
 index 4147f8d953..02ea18c8f0 100644
@@ -81,7 +81,7 @@ index 4147f8d953..02ea18c8f0 100644
          const auto viewport = selectedProfile(mDraft).value("viewport").toObject();
          const QSize size(viewport.value("width").toInt(),
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
-index 39b81753e7..64ac1b34ba 100644
+index 39b81753e7..d11fb3b35f 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
 @@ -9,8 +9,18 @@
@@ -135,7 +135,15 @@ index 39b81753e7..64ac1b34ba 100644
          QStringList codes;
          if (trigger == "button") {
              r.code = t["code"].toString();
-@@ -423,6 +432,8 @@ void ModavdKeymap::prepareNativeInput() {
+@@ -328,6 +337,7 @@ void ModavdKeymap::inputLost() {
+ }
+ 
+ void ModavdKeymap::cancel() {
++    mEarliestWheelDown.clear();
+     const auto ids = mContacts.keys();
+     for (int i : ids) end(i);
+     for (auto it = mPresses.begin(); it != mPresses.end();) {
+@@ -423,6 +433,8 @@ void ModavdKeymap::prepareNativeInput() {
  
  bool ModavdKeymap::input(int id, const QString& code, int mods, bool down,
                           bool repeat, bool inContent, bool reserved, bool otherHeld) {
@@ -144,7 +152,7 @@ index 39b81753e7..64ac1b34ba 100644
      const int bit = modifier(code);
      if (!down) {
          const bool consumed = release(id, !(mods & bit));
-@@ -529,7 +540,7 @@ bool ModavdKeymap::release(int id, bool complete) {
+@@ -529,7 +541,7 @@ bool ModavdKeymap::release(int id, bool complete) {
          }
          if (!last) return true;
      } else if (mRules[p.rule].action == Action::Hold) end(p.rule);
@@ -153,7 +161,7 @@ index 39b81753e7..64ac1b34ba 100644
      return true;
  }
  
-@@ -543,7 +554,7 @@ void ModavdKeymap::start(int rule) {
+@@ -543,7 +555,7 @@ void ModavdKeymap::start(int rule) {
          return;
      }
      if (mContacts.contains(rule)) {
@@ -162,7 +170,7 @@ index 39b81753e7..64ac1b34ba 100644
          return;
      }
      // The guest has ten slots. Keep its primary and secondary mouse fingers
-@@ -555,10 +566,15 @@ void ModavdKeymap::start(int rule) {
+@@ -555,10 +567,15 @@ void ModavdKeymap::start(int rule) {
          if (!taken) break;
      }
      if (id == -24) { setError("slots"); return; }
@@ -173,7 +181,7 @@ index 39b81753e7..64ac1b34ba 100644
 +    mContacts[rule] = {id, r.from, mNow()};
 +    if (r.action == Action::LdPlayerJoystick) {
 +        auto& c = mContacts[rule];
-+        c.start = nextWheelSample(c.start);
++        c.start = std::max(nextWheelSample(c.start), mEarliestWheelDown.value(rule));
 +        c.wheel.emplace();
 +        c.wheel->due = c.start;
 +    } else mOutput.touch(Touch::Down, id, r.from);
@@ -182,7 +190,7 @@ index 39b81753e7..64ac1b34ba 100644
  }
  
  void ModavdKeymap::end(int rule) {
-@@ -566,8 +582,10 @@ void ModavdKeymap::end(int rule) {
+@@ -566,8 +583,10 @@ void ModavdKeymap::end(int rule) {
      if (it == mContacts.end()) return;
      const Contact c = it.value();
      mContacts.erase(it);
@@ -195,7 +203,7 @@ index 39b81753e7..64ac1b34ba 100644
      if (mError == "slots") setError({});
  }
  
-@@ -579,26 +597,147 @@ void ModavdKeymap::move(int rule, QPointF position) {
+@@ -579,26 +598,152 @@ void ModavdKeymap::move(int rule, QPointF position) {
  }
  
  void ModavdKeymap::updateJoystick(int rule) {
@@ -254,6 +262,7 @@ index 39b81753e7..64ac1b34ba 100644
 +    const QPointF center = mRules[rule].from;
 +    if (w.pendingDown) {
 +        w.pendingDown = false;
++        mEarliestWheelDown.remove(rule);
 +        w.heading = w.requested;
 +        mOutput.touch(Touch::Down, contact.id, center);
 +        w.due += 8;
@@ -261,7 +270,8 @@ index 39b81753e7..64ac1b34ba 100644
 +    }
 +    const qint64 elapsedFrames = 1 + (now - w.due) / 8;
 +    int steps = int(std::min<qint64>(16, elapsedFrames));
-+    w.due += elapsedFrames * 8;
++    const qint64 sampleTime = w.due + (elapsedFrames - 1) * 8;
++    w.due = sampleTime + 8;
 +    QPointF from = contact.position - center;
 +    // The first five 8 ms samples move slowly in the starting direction,
 +    // even if the physical key has already been released or replaced.
@@ -286,12 +296,18 @@ index 39b81753e7..64ac1b34ba 100644
 +        w.phase = reverse ? WheelMotion::Phase::Turning : WheelMotion::Phase::Settled;
 +        w.frame = 0;
 +    }
++    if (released && (w.phase != WheelMotion::Phase::Opening || w.frame + steps >= 14)) {
++        // A new contact can start six samples after a natural lift, if the
++        // next key is still down. No timer runs during an unoccupied gap.
++        mEarliestWheelDown.insert(rule, sampleTime + 48);
++        end(rule);
++        return;
++    }
 +    if (w.phase == WheelMotion::Phase::Opening) {
 +        // A short press still reaches the edge. A held key stops at frame
 +        // ten and resumes on the release curve when the physical key lifts.
 +        if (released) {
 +            w.frame += steps;
-+            if (w.frame >= 14) { end(rule); return; }
 +            move(rule, center + w.heading * ((w.frame - 4) / 9.));
 +        } else {
 +            w.frame = std::max(w.frame, std::min(10, w.frame + steps));
@@ -299,9 +315,6 @@ index 39b81753e7..64ac1b34ba 100644
 +            if (w.frame >= 10) w.due = 0;
 +            else move(rule, center + w.turnFrom);
 +        }
-+    } else if (released) {
-+        end(rule);
-+        return;
 +    } else if (w.phase == WheelMotion::Phase::Turning) {
 +        w.frame = std::min(5, w.frame + steps);
 +        if (w.frame == 5) { w.phase = WheelMotion::Phase::Settled; w.due = 0; }
@@ -353,7 +366,7 @@ index 39b81753e7..64ac1b34ba 100644
          if (!r.duration) continue;
          const qint64 age = now - mContacts[rule].start;
          if (r.action == Action::Swipe) {
-@@ -609,6 +748,8 @@ void ModavdKeymap::tick() {
+@@ -609,6 +754,8 @@ void ModavdKeymap::tick() {
          else next = std::min(next, std::min(r.action == Action::Swipe ? 16 : 10000,
                                               int(r.duration - age)));
      }
@@ -365,7 +378,7 @@ index 39b81753e7..64ac1b34ba 100644
 +    } else mTimer.stop();
  }
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
-index eda3e54c4b..3ea69b5bba 100644
+index eda3e54c4b..e99057ca88 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
 @@ -1,7 +1,6 @@
@@ -433,3 +446,11 @@ index eda3e54c4b..3ea69b5bba 100644
      QJsonObject mDocument, mProfile;
      QVector<Rule> mRules;
      QHash<int, Press> mPresses;
+@@ -109,6 +120,7 @@ private:
+     bool mNativePenDown = false;
+     bool mPendingPenUp = false;
+     QHash<int, Contact> mContacts;
++    QHash<int, qint64> mEarliestWheelDown;
+     QVector<Contact> mPendingTouchUps;
+     QVector<int> mPendingKeyUps;
+     QSize mSize;

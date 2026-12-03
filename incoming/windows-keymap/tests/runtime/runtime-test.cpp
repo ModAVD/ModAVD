@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 
 #include "android/skin/linux_keycodes.h"
 #include "android/skin/qt/modavd-keymap.h"
@@ -39,7 +40,7 @@ void testWheelSampling(const QString& path) {
   for (int phase = 0; phase < 8; ++phase) {
     const int first = 8 - phase;
     for (int duration : {2, 5, 8, 24}) {
-      base += 512;
+      base += 1024;
       samples.clear();
       for (int t = 0; t <= 160; ++t) {
         simulatedNow = base + phase + t;
@@ -54,8 +55,35 @@ void testWheelSampling(const QString& path) {
         assert(samples.last().time - samples.first().time == 112);
       }
     }
+    struct Edge { int time, scan; bool down; };
+    auto restart = [&](std::initializer_list<Edge> edges, bool secondContact) {
+      base += 1024;
+      samples.clear();
+      auto edge = edges.begin();
+      for (int t = 0; t <= 640; ++t) {
+        simulatedNow = base + phase + t;
+        poll();
+        if (edge != edges.end() && edge->time == t) {
+          key(edge->scan, edge->down);
+          ++edge;
+        }
+      }
+      QVector<qint64> down, up;
+      for (const auto& sample : samples) {
+        if (sample.phase == T::Down) down.append(sample.time);
+        if (sample.phase == T::Up) up.append(sample.time);
+      }
+      assert(down.size() == (secondContact ? 2 : 1) && up.size() == down.size());
+      if (secondContact) assert(down[1] - up[0] == 48);
+    };
+    restart({{0, W, true}, {25, W, false}, {121, W, true}, {416, W, false}}, true);
+    restart({{0, W, true}, {25, W, false}, {131, S, true}, {146, S, false}}, false);
+    restart({{0, W, true}, {260, W, false}, {300, S, true}, {540, S, false}}, true);
+    const int D = 0x20;
+    restart({{0, W, true}, {85, D, true}, {207, W, false}, {295, D, false},
+             {315, S, true}, {540, S, false}}, true);
     for (int release : {50, 53}) {
-      base += 512;
+      base += 1024;
       samples.clear();
       for (int t = 0; t <= 340; ++t) {
         simulatedNow = base + phase + t;
@@ -451,7 +479,7 @@ int main(int argc, char** argv) {
   QThread::msleep(160);  // Stall the event loop beyond the pending UP.
   assert(key(W, 0, true));
   assert(touches.last().phase == T::Up);
-  wait(20);
+  wait(75);  // A stalled UP still precedes the next contact.
   assert(touches.last().phase != T::Up);
   map.cancel();
   assert(key(W, 0, false));
