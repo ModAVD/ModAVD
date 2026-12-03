@@ -7,6 +7,7 @@
 #include <QSaveFile>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QThread>
 #include <cassert>
 #include <cstdio>
 
@@ -308,6 +309,103 @@ int main(int argc, char** argv) {
   assert(touches.size() == n + 1 && touches.last().phase == T::Up);
   assert(key(W, 0, true, true));
   assert(key(W, 0, false));
+  // The imported LDPlayer wheel keeps a short tap alive through its travel.
+  auto wheel = rules[0].toObject();
+  auto wheelAction = wheel["action"].toObject();
+  wheelAction["type"] = "ldPlayerJoystick";
+  wheel["action"] = wheelAction;
+  rules[0] = wheel;
+  p["bindings"] = rules;
+  doc["profiles"] = QJsonArray{p};
+  auto publish = [&] {
+    doc["revision"] = doc["revision"].toInt() + 1;
+    assert(save.open(QIODevice::WriteOnly));
+    assert(save.write(QJsonDocument(doc).toJson()) > 0);
+    assert(save.commit());
+    assert(map.reload());
+  };
+  auto wait = [&](int ms) {
+    QTimer::singleShot(ms, &app, &QCoreApplication::quit);
+    app.exec();
+  };
+  publish();
+  touches.clear();
+  assert(key(W, 0, true));
+  assert(touches.size() == 1 && touches[0].phase == T::Down);
+  assert(key(W, 0, false));
+  assert(touches.size() == 1);
+  wait(180);
+  assert(touches.size() >= 5 && touches.last().phase == T::Up);
+  const QPointF edge = touches.last().pos;
+  assert(edge.y() < touches[1].pos.y() && touches[1].pos.y() < touches[0].pos.y());
+  for (const auto& touch : touches) assert(touch.id == touches.first().id);
+  touches.clear();
+  assert(key(W, 0, true));
+  assert(key(W, 0, false));
+  assert(key(W, 0, true));
+  wait(180);
+  assert(touches.last().phase == T::Move && touches.last().pos == edge);
+  for (int i = 1; i < touches.size(); ++i) assert(touches[i].phase == T::Move);
+  n = touches.size();
+  wait(40);
+  assert(touches.size() == n);
+  assert(key(S, 0, true));
+  wait(100);
+  assert(touches.size() >= n + 2 && touches.last().pos.y() > touches.first().pos.y());
+  assert(key(S, 0, false));
+  wait(100);
+  assert(qAbs(touches.last().pos.y() - edge.y()) < 1e-10);
+  assert(key(W, 0, false));
+  wait(40);
+  assert(touches.last().phase == T::Up);
+
+  // Both quarter turns from up-right have the same physical angle on a
+  // landscape display. Each reaches its new diagonal in a single move.
+  for (int opposite : {S, 0x1e}) {
+    assert(key(W, 0, true));
+    assert(key(0x20, 0, true));  // D
+    wait(120);
+    n = touches.size();
+    assert(key(opposite, 0, true));
+    wait(60);
+    assert(touches.size() == n + 1);
+    const auto old = touches[n - 1].pos;
+    const auto turned = touches[n].pos;
+    assert(opposite == S ? turned.x() == old.x() && turned.y() > old.y()
+                         : turned.y() == old.y() && turned.x() < old.x());
+    map.cancel();
+    assert(key(opposite, 0, false));
+    assert(key(0x20, 0, false));
+    assert(key(W, 0, false));
+  }
+
+  assert(key(W, 0, true));
+  assert(key(W, 0, false));
+  QThread::msleep(160);  // Stall the event loop beyond the pending UP.
+  assert(key(W, 0, true));
+  assert(touches.last().phase == T::Down && touches[touches.size()-2].phase == T::Up);
+  map.cancel();
+  assert(key(W, 0, false));
+
+  // Interrupt a pending release, then wait beyond the original deadline.
+  for (int interrupt = 0; interrupt < 5; ++interrupt) {
+    assert(key(W, 0, true));
+    assert(key(W, 0, false));
+    switch (interrupt) {
+    case 0: map.inputLost(); break;
+    case 1: map.setPaused(true); map.setPaused(false); break;
+    case 2: publish(); break;
+    case 3: map.guestState(true, true); break;
+    case 4:
+      assert(button(-8, "MouseForward", 0, true));
+      assert(button(-8, "MouseForward", 0, false));
+      break;
+    }
+    assert(touches.last().phase == T::Up);
+    n = touches.size();
+    wait(160);
+    assert(touches.size() == n);
+  }
   assert(save.open(QIODevice::WriteOnly));
   save.write("{");
   assert(save.commit());
