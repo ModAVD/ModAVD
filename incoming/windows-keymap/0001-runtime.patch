@@ -1,6 +1,6 @@
-From d7b2b69ee0263049b53b3984f9cdd8320704b6d4 Mon Sep 17 00:00:00 2001
+From b2f3d585547813adc5dbb68edeccbef2484a1522 Mon Sep 17 00:00:00 2001
 From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
-Date: Wed, 2 Dec 2026 23:56:40 +0800
+Date: Thu, 3 Dec 2026 10:17:22 +0800
 Subject: [PATCH] whpx: route window keymaps to owned guest inputs
 
 ---
@@ -11,15 +11,15 @@ Subject: [PATCH] whpx: route window keymaps to owned guest inputs
  .../src/android/skin/keyboard.c               |  43 +-
  .../src/android/skin/winsys-headless.cpp      |   2 +
  .../modules/aemu-ui-qt/CMakeLists.txt         |   1 +
- .../android/skin/qt/emulator-qt-window.cpp    | 357 +++++++---
+ .../android/skin/qt/emulator-qt-window.cpp    | 353 +++++++---
  .../src/android/skin/qt/emulator-qt-window.h  |  18 +
  .../src/android/skin/qt/modavd-keymap.cpp     | 614 ++++++++++++++++++
  .../src/android/skin/qt/modavd-keymap.h       | 121 ++++
- .../skin/qt/native-event-filter-factory.cpp   |  27 +
+ .../skin/qt/native-event-filter-factory.cpp   |  17 +
  .../src/android/skin/qt/winsys-qt.cpp         |  11 +
  .../include/android/skin/winsys.h             |   1 +
  .../aemu-ui-window/src/android/skin/ui.c      |   2 +
- 15 files changed, 1147 insertions(+), 76 deletions(-)
+ 15 files changed, 1133 insertions(+), 76 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
 
@@ -205,7 +205,7 @@ index b54d50f883..8a36e9ef1f 100644
        android/skin/qt/extended-window.cpp
        android/skin/qt/extended.ui
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index c71ae24b84..01c2eafe96 100644
+index 7e5b90ea69..20bda902e0 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 @@ -121,6 +121,8 @@
@@ -217,7 +217,7 @@ index c71ae24b84..01c2eafe96 100644
  #include <QWindow>
  #include <Qt>
  #include <QtCore>
-@@ -1010,6 +1012,7 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+@@ -1015,6 +1017,7 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
          if (stage == Snapshotter::Stage::Start) {
              runOnUiThread([this, op]() {
                  AutoLock lock(mSnapshotStateLock);
@@ -225,7 +225,7 @@ index c71ae24b84..01c2eafe96 100644
                  mShouldShowSnapshotModalOverlay = true;
                  QTimer::singleShot(500, QApplication::instance(), [this, op]() {
                      AutoLock lock(mSnapshotStateLock);
-@@ -1072,6 +1075,69 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+@@ -1077,6 +1080,69 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
          queueSkinEvent(createMouseTrackingSkinEvent(kEventMouseStartTracking));
      }
  
@@ -295,7 +295,7 @@ index c71ae24b84..01c2eafe96 100644
      // Follow what the guest input method reports. The callback runs on the
      // thread that holds the VM lock; the destructor removes it before |this|
      // goes away. The cursor QRect carries the guest's left, top, right and
-@@ -1100,6 +1166,7 @@ EmulatorQtWindow* EmulatorQtWindow::getInstance() {
+@@ -1105,6 +1171,7 @@ EmulatorQtWindow* EmulatorQtWindow::getInstance() {
  }
  
  EmulatorQtWindow::~EmulatorQtWindow() {
@@ -303,7 +303,7 @@ index c71ae24b84..01c2eafe96 100644
      // adb commands of the safe shutdown may still complete; they no longer
      // reach the window.
      mSafeShutdown->detach();
-@@ -1135,6 +1202,7 @@ EmulatorQtWindow::~EmulatorQtWindow() {
+@@ -1140,6 +1207,7 @@ EmulatorQtWindow::~EmulatorQtWindow() {
  }
  
  void EmulatorQtWindow::focusOutEvent(QFocusEvent* event) {
@@ -311,7 +311,7 @@ index c71ae24b84..01c2eafe96 100644
      for (auto& key : mHeldModifiers) {
          SkinEvent skin_event = createSkinEvent(kEventKeyUp);
          skin_event.u.key.keycode = key;
-@@ -1261,6 +1329,7 @@ void EmulatorQtWindow::slot_gpuWarningMessageAccepted() {
+@@ -1266,6 +1334,7 @@ void EmulatorQtWindow::slot_gpuWarningMessageAccepted() {
  }
  
  void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
@@ -319,7 +319,7 @@ index c71ae24b84..01c2eafe96 100644
      // make sure to use the close button on tool window. Once Qt quits, the
      // tool window may be gone already; see slot_clearInstance.
      if (mToolWindow && !mToolWindow->isLeanToolbar() && isMainThreadRunning() &&
-@@ -2169,6 +2238,7 @@ void EmulatorQtWindow::setPauseAvdWhenMinimized(bool pause) {
+@@ -2174,6 +2243,7 @@ void EmulatorQtWindow::setPauseAvdWhenMinimized(bool pause) {
  }
  
  void EmulatorQtWindow::showMinimized() {
@@ -327,7 +327,7 @@ index c71ae24b84..01c2eafe96 100644
  #ifndef _WIN32
      // For Mac and Linux, ensure that the window has a frame and
      // minimize buttons while it is minimized.
-@@ -2215,68 +2285,112 @@ void EmulatorQtWindow::showMinimized() {
+@@ -2220,68 +2290,112 @@ void EmulatorQtWindow::showMinimized() {
  
  void EmulatorQtWindow::handleTouchPoints(const QTouchEvent& touch,
                                           uint32_t displayId) {
@@ -489,7 +489,7 @@ index c71ae24b84..01c2eafe96 100644
              handleTouchPoints(*touchEvent);
              return true;
          }
-@@ -2372,6 +2486,10 @@ void EmulatorQtWindow::startThread(StartFunction f, int argc, char** argv) {
+@@ -2377,6 +2491,10 @@ void EmulatorQtWindow::startThread(StartFunction f, int argc, char** argv) {
  }
  
  void EmulatorQtWindow::slot_clearInstance() {
@@ -500,7 +500,7 @@ index c71ae24b84..01c2eafe96 100644
      // Qt is quitting. When Windows ends the session, it then closes the
      // windows itself, after the tool window below is gone: the close events
      // must not read the tool window or quit again.
-@@ -2614,6 +2732,7 @@ void EmulatorQtWindow::queueSkinEvent(SkinEvent event) {
+@@ -2619,6 +2737,7 @@ void EmulatorQtWindow::queueSkinEvent(SkinEvent event) {
  
  void EmulatorQtWindow::slot_updateRotation(SkinRotation rotation) {
      mOrientation = rotation;
@@ -508,7 +508,7 @@ index c71ae24b84..01c2eafe96 100644
      mScreenMaskChanged = true;
      emit(layoutChanged(rotation));
  
-@@ -2627,6 +2746,7 @@ void EmulatorQtWindow::slot_releaseBitmap(SkinSurface* s,
+@@ -2632,6 +2751,7 @@ void EmulatorQtWindow::slot_releaseBitmap(SkinSurface* s,
                                            QSemaphore* semaphore) {
      QSemaphoreReleaser semReleaser(semaphore);
      if (mBackingSurface == s) {
@@ -516,7 +516,7 @@ index c71ae24b84..01c2eafe96 100644
          mBackingSurface = NULL;
          mBackingBitmapChanged = true;
      }
-@@ -2694,7 +2814,9 @@ void EmulatorQtWindow::slot_requestUpdate(QRect rect, QSemaphore* semaphore) {
+@@ -2699,7 +2819,9 @@ void EmulatorQtWindow::slot_requestUpdate(QRect rect, QSemaphore* semaphore) {
  void EmulatorQtWindow::slot_setDeviceGeometry(QRect rect,
                                                QSemaphore* semaphore) {
      QSemaphoreReleaser semReleaser(semaphore);
@@ -526,18 +526,7 @@ index c71ae24b84..01c2eafe96 100644
  }
  
  void EmulatorQtWindow::slot_setWindowPos(int x, int y, QSemaphore* semaphore) {
-@@ -2837,6 +2959,10 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
-     // x86 AVD. This cannot be done on the construction of the window since the
-     // Qt UI thread has not been properly initialized yet.
-     if (mFirstShowWindowCall) {
-+        if (mKeymap && (!QApplication::focusWidget() ||
-+                        QApplication::focusWidget()->objectName() == "modavdKeymapButton")) {
-+            mContainer.setFocus(Qt::OtherFocusReason);
-+        }
-         showWin32DeprecationWarning();
-         showAvdArchWarning();
-         checkShouldShowGpuWarning();
-@@ -3481,6 +3607,11 @@ void EmulatorQtWindow::handleMouseEvent(SkinEventType type,
+@@ -3486,6 +3608,11 @@ void EmulatorQtWindow::handleMouseEvent(SkinEventType type,
  void EmulatorQtWindow::handlePenEvent(SkinEventType type,
                                        const QTabletEvent* event,
                                        bool skipSync) {
@@ -549,7 +538,7 @@ index c71ae24b84..01c2eafe96 100644
      SkinEvent skin_event = createSkinEvent(type);
      skin_event.u.pen.tracking_id = event->uniqueId();
      skin_event.u.pen.pressure =
-@@ -3496,6 +3627,7 @@ void EmulatorQtWindow::handlePenEvent(SkinEventType type,
+@@ -3501,6 +3628,7 @@ void EmulatorQtWindow::handlePenEvent(SkinEventType type,
      skin_event.u.pen.x_global = event->globalPos().x();
      skin_event.u.pen.y_global = event->globalPos().y();
      skin_event.u.pen.skip_sync = skipSync;
@@ -557,7 +546,7 @@ index c71ae24b84..01c2eafe96 100644
  
      queueSkinEvent(std::move(skin_event));
  }
-@@ -3725,7 +3857,11 @@ void EmulatorQtWindow::onHostImeState(bool connected,
+@@ -3730,7 +3858,11 @@ void EmulatorQtWindow::onHostImeState(bool connected,
      mHostImeHasCursor = hasCursor;
      mHostImeGuestCursor = guestCursor;
  #ifdef _WIN32
@@ -570,7 +559,7 @@ index c71ae24b84..01c2eafe96 100644
  #else
      // Elsewhere the native event filters still forward keys themselves with
      // keycode forwarding on, so they would reach the guest twice.
-@@ -3745,6 +3881,7 @@ void EmulatorQtWindow::setHostImeTextMode(bool on) {
+@@ -3750,6 +3882,7 @@ void EmulatorQtWindow::setHostImeTextMode(bool on) {
      if (on == mHostImeTextMode) {
          return;
      }
@@ -578,7 +567,7 @@ index c71ae24b84..01c2eafe96 100644
      QInputMethod* inputMethod = QGuiApplication::inputMethod();
      if (on) {
          // Once the input method is on it may take the releases of keys held
-@@ -4120,34 +4257,102 @@ QVariant EmulatorQtWindow::hostImeQuery(Qt::InputMethodQuery query) const {
+@@ -4125,34 +4258,102 @@ QVariant EmulatorQtWindow::hostImeQuery(Qt::InputMethodQuery query) const {
      }
  }
  
@@ -704,7 +693,7 @@ index c71ae24b84..01c2eafe96 100644
      const int lineHeight = mContainer.fontMetrics().height();
      // Without a cursor from the guest: the display's bottom left corner.
      QRect area(qRound(display.left()), qRound(display.bottom()) - lineHeight, 1,
-@@ -4175,6 +4380,7 @@ QRect EmulatorQtWindow::hostImeCursorRect() const {
+@@ -4180,6 +4381,7 @@ QRect EmulatorQtWindow::hostImeCursorRect() const {
  }
  
  void EmulatorQtWindow::hostImeUpdateCursor() {
@@ -712,7 +701,7 @@ index c71ae24b84..01c2eafe96 100644
      if (mHostImeTextMode) {
          QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
      }
-@@ -4614,6 +4820,11 @@ public:
+@@ -4619,6 +4821,11 @@ public:
  };
  
  void EmulatorQtWindow::wheelEvent(QWheelEvent* event) {
@@ -725,7 +714,7 @@ index c71ae24b84..01c2eafe96 100644
          event->ignore();
          return;
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
-index 44421e21b3..8511827176 100644
+index b0db6304e8..119fa466c8 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 @@ -27,6 +27,7 @@
@@ -1522,33 +1511,16 @@ index 0000000000..eda3e54c4b
 +    QString mError;
 +};
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
-index 9ef7f8a93f..6a64ab8176 100644
+index 9ef7f8a93f..b0b60700b6 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
-@@ -124,6 +124,7 @@ private:
- 
- #include <windows.h>
- #include "android/skin/qt/windows-boot-cover.h"
-+#include <QApplication>
- #include "host-common/FeatureControl.h"
- #include "android/skin/keycode.h"
- #include "android/skin/qt/emulator-qt-window.h"
-@@ -169,6 +170,23 @@ public:
+@@ -169,6 +169,14 @@ public:
                      // Qt still receives system shortcuts such as Alt+F4.
                      return false;
                  }
-+                const auto focus = QApplication::focusWidget();
-+                const bool onKeymapButton =
-+                        focus && focus->objectName() == "modavdKeymapButton";
-+                // The title bar and guest can share one HWND. Reserve the
-+                // button's activation and traversal keys while it has focus.
-+                if (onKeymapButton && (ev->wParam == VK_TAB ||
-+                    ev->wParam == VK_SPACE || ev->wParam == VK_RETURN)) return false;
 +                if (window && window->routeKeymapScan(nativeScancode, true,
 +                        (ev->lParam & (1 << 30)) != 0,
-+                        ev->hwnd == reinterpret_cast<HWND>(window->hostImeKeyWindow()) ||
-+                        (onKeymapButton &&
-+                         ev->hwnd == reinterpret_cast<HWND>(focus->effectiveWinId())))) {
++                        ev->hwnd == reinterpret_cast<HWND>(window->hostImeKeyWindow()))) {
 +                    if (result) *result = 0;
 +                    return true;
 +                }
@@ -1557,7 +1529,7 @@ index 9ef7f8a93f..6a64ab8176 100644
                  const bool imeTextMode = window && window->isHostImeTextMode();
                  const bool imeKey = imeTextMode && ev->wParam == VK_PROCESSKEY;
                  // Modifiers before the rename below; Qt reports no
-@@ -226,6 +244,15 @@ public:
+@@ -226,6 +234,15 @@ public:
                  // the usual way still has to be released in the guest.
                  EmulatorQtWindow* window = EmulatorQtWindow::getInstance();
                  if (window) {
