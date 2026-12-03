@@ -9,6 +9,7 @@
 #include <QTimer>
 #include <QThread>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 
 #include "android/skin/linux_keycodes.h"
@@ -331,11 +332,10 @@ int main(int argc, char** argv) {
   publish();
   touches.clear();
   assert(key(W, 0, true));
-  assert(touches.size() == 1 && touches[0].phase == T::Down);
+  assert(touches.isEmpty());
   assert(key(W, 0, false));
-  assert(touches.size() == 1);
   wait(180);
-  assert(touches.size() >= 5 && touches.last().phase == T::Up);
+  assert(touches.size() >= 5 && touches.first().phase == T::Down && touches.last().phase == T::Up);
   const QPointF edge = touches.last().pos;
   assert(edge.y() < touches[1].pos.y() && touches[1].pos.y() < touches[0].pos.y());
   for (const auto& touch : touches) assert(touch.id == touches.first().id);
@@ -359,20 +359,22 @@ int main(int argc, char** argv) {
   wait(40);
   assert(touches.last().phase == T::Up);
 
-  // Both quarter turns from up-right have the same physical angle on a
-  // landscape display. Each reaches its new diagonal in a single move.
+  // Starting up-right, adding down switches diagonals. Adding left
+  // instead cancels both horizontal keys and leaves up held.
   for (int opposite : {S, 0x1e}) {
     assert(key(W, 0, true));
     assert(key(0x20, 0, true));  // D
     wait(120);
     n = touches.size();
     assert(key(opposite, 0, true));
-    wait(60);
-    assert(touches.size() == n + 1);
+    wait(100);
+    assert(touches.size() >= n + 2 && touches.size() <= n + 4);
     const auto old = touches[n - 1].pos;
-    const auto turned = touches[n].pos;
+    const auto turned = touches.last().pos;
+    const auto approach = turned - touches[n].pos;
+    assert(std::hypot(approach.x()*1280, approach.y()*720) <= 2.01);
     assert(opposite == S ? turned.x() == old.x() && turned.y() > old.y()
-                         : turned.y() == old.y() && turned.x() < old.x());
+                         : qAbs(turned.y() - edge.y()) < 1e-10 && turned.x() < old.x());
     map.cancel();
     assert(key(opposite, 0, false));
     assert(key(0x20, 0, false));
@@ -383,13 +385,23 @@ int main(int argc, char** argv) {
   assert(key(W, 0, false));
   QThread::msleep(160);  // Stall the event loop beyond the pending UP.
   assert(key(W, 0, true));
-  assert(touches.last().phase == T::Down && touches[touches.size()-2].phase == T::Up);
+  assert(touches.last().phase == T::Up);
+  wait(20);
+  assert(touches.last().phase != T::Up);
   map.cancel();
   assert(key(W, 0, false));
+
+  n = touches.size();
+  assert(key(W, 0, true));
+  map.inputLost();
+  assert(key(W, 0, false));
+  wait(40);
+  assert(touches.size() == n);  // Cancel before the first polling sample.
 
   // Interrupt a pending release, then wait beyond the original deadline.
   for (int interrupt = 0; interrupt < 5; ++interrupt) {
     assert(key(W, 0, true));
+    wait(20);
     assert(key(W, 0, false));
     switch (interrupt) {
     case 0: map.inputLost(); break;
