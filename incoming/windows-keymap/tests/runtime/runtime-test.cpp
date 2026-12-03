@@ -140,17 +140,6 @@ int main(int argc, char** argv) {
              [&](int id, QPointF) { nativeUps.append(id); },
              [&] { ++penUps; }});
   assert(map.reload());
-#ifdef _WIN32
-  auto exclusive = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), GENERIC_READ,
-                               0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  assert(exclusive != INVALID_HANDLE_VALUE);
-  assert(!map.reload() && map.document().isEmpty());
-  CloseHandle(exclusive);
-  QEventLoop retryLoop;
-  QTimer::singleShot(400, &retryLoop, &QEventLoop::quit);
-  retryLoop.exec();
-  assert(map.document()["revision"].toInteger() == 5);
-#endif
   map.viewportChanged({1280, 720}, 0);
   auto button = [&](int id, QString code, int mods, bool down,
                     bool repeat = false) {
@@ -161,6 +150,41 @@ int main(int argc, char** argv) {
   };
   const int W = 0x11, Q = 0x10, S = 0x1f, C = 0x1d, LShift = 0x2a,
             RShift = 0x36;
+#ifdef _WIN32
+  for (bool keepLocked : {false, true}) {
+    assert(key(W, 0, true) && key(C, 2, true));
+    assert(!key(0x2d, 2, true) && !key(0x2d, 2, false));
+    assert(keys.size() == 1 && keys.first() == std::make_pair((int)LINUX_KEY_LEFTCTRL, true));
+    auto exclusive = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), GENERIC_READ,
+                                 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(exclusive != INVALID_HANDLE_VALUE);
+    assert(!map.reload() && map.document() == doc);
+    assert(touches.size() == 2 && touches.last().phase == T::Move && keys.size() == 1);
+    assert(key(S, 2, true) && key(S, 2, false));  // Mapped input still runs during the retry.
+    if (!keepLocked) CloseHandle(exclusive);
+
+    QEventLoop retryLoop;
+    QTimer notifications;
+    QObject::connect(&notifications, &QTimer::timeout, [&] {
+      if (!map.document().isEmpty()) assert(!map.reload());
+    });
+    if (keepLocked) notifications.start(25);  // Repeated notifications must not postpone the retry.
+    QTimer::singleShot(400, &retryLoop, &QEventLoop::quit);
+    retryLoop.exec();
+    if (keepLocked) {
+      CloseHandle(exclusive);
+      assert(map.document().isEmpty() && touches.size() == 5 && touches.last().phase == T::Up);
+      assert(keys.size() == 2 && keys.last() == std::make_pair((int)LINUX_KEY_LEFTCTRL, false));
+    } else {
+      assert(map.document() == doc && touches.size() == 4 && keys.size() == 1);
+    }
+    assert(key(W, 2, false) && key(C, 0, false));
+    assert(touches.size() == 5 && keys.size() == 2);
+    assert(map.reload());
+    touches.clear();
+    keys.clear();
+  }
+#endif
   assert(key(W, 0, true));
   assert(touches.size() == 2);
   int walk = touches[0].id;

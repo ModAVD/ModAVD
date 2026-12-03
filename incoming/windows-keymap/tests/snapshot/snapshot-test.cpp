@@ -35,6 +35,7 @@ int main(int argc, char** argv) {
     require(dir.isValid(), "Could not create test directory");
     qunsetenv("MODAVD_KEYMAP_ROOT");
     qunsetenv("MODAVD_KEYMAP_INSTANCE");
+    qunsetenv("MODAVD_KEYMAP_MANAGED_CONTEXT");
     qputenv("MODAVD_KEYMAP_CLI", QString::fromLocal8Bit(argv[1]).toUtf8());
     const QString source = dir.filePath("source.snapshot.json");
     qputenv("MODAVD_KEYMAP_DOCUMENT", source.toUtf8());
@@ -114,6 +115,26 @@ int main(int argc, char** argv) {
     }
     const QString managed = avd + "/modavd-keymap.json";
     qputenv("MODAVD_KEYMAP_DOCUMENT", managed.toUtf8());
+    require(modavd::keymap::isStandaloneSnapshot(), "Legacy launch without explicit ownership claimed an instance");
+    qputenv("MODAVD_KEYMAP_MANAGED_CONTEXT", "{");
+    require(modavd::keymap::isStandaloneSnapshot(), "Invalid managed context claimed an instance");
+    const auto owner = [&](const QString& document) {
+        return QJsonDocument(QJsonObject{{"root", dir.path()}, {"instance", 1}, {"document", document}})
+                .toJson(QJsonDocument::Compact);
+    };
+    qputenv("MODAVD_KEYMAP_DOCUMENT", source.toUtf8());
+    qputenv("MODAVD_KEYMAP_MANAGED_CONTEXT", owner(managed));
+    require(modavd::keymap::isStandaloneSnapshot(), "Inherited context claimed a standalone snapshot");
+    qputenv("MODAVD_KEYMAP_MANAGED_CONTEXT", owner(source));
+    require(!modavd::keymap::isStandaloneSnapshot(), "Editor inferred storage layout instead of using the owner");
+    qputenv("MODAVD_KEYMAP_ROOT", dir.filePath("another-root").toUtf8());
+    require(modavd::keymap::isStandaloneSnapshot(), "Mismatched root claimed a document");
+    qputenv("MODAVD_KEYMAP_ROOT", dir.path().toUtf8());
+    qputenv("MODAVD_KEYMAP_INSTANCE", "2");
+    require(modavd::keymap::isStandaloneSnapshot(), "Mismatched instance claimed a document");
+    qputenv("MODAVD_KEYMAP_INSTANCE", "1");
+    qputenv("MODAVD_KEYMAP_DOCUMENT", managed.toUtf8());
+    qputenv("MODAVD_KEYMAP_MANAGED_CONTEXT", owner(managed));
     require(!modavd::keymap::isStandaloneSnapshot(), "New managed document classified as snapshot");
     const auto cli = [&](QStringList args, QByteArray input) {
         QProcess child;

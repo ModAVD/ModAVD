@@ -1,11 +1,11 @@
-From a16325b5bbc21cc1bf9f1b7fc2c6786b44ff6c51 Mon Sep 17 00:00:00 2001
+From b08b379f1cd1d79960c30a66b680c79848d9c65b Mon Sep 17 00:00:00 2001
 From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 10:28:38 +0800
+Date: Thu, 3 Dec 2026 17:53:45 +0800
 Subject: [PATCH] whpx: edit keymaps in the emulator window
 
 ---
  .../modules/aemu-ui-qt/CMakeLists.txt         |    3 +
- .../src/android/skin/qt/lean-title-bar.cpp    |   16 +-
+ .../src/android/skin/qt/lean-title-bar.cpp    |   15 +-
  .../src/android/skin/qt/lean-title-bar.h      |    4 +-
  .../android/skin/qt/modavd-keymap-capture.cpp |  233 +++
  .../android/skin/qt/modavd-keymap-capture.h   |   21 +
@@ -14,7 +14,7 @@ Subject: [PATCH] whpx: edit keymaps in the emulator window
  .../android/skin/qt/modavd-keymap-save.cpp    |  304 ++++
  .../src/android/skin/qt/modavd-keymap-save.h  |   31 +
  .../src/android/skin/qt/tool-window.cpp       |    5 +-
- 10 files changed, 1949 insertions(+), 5 deletions(-)
+ 10 files changed, 1948 insertions(+), 5 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.h
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
@@ -37,7 +37,7 @@ index 8a36e9ef1f..335f5b28d1 100644
        android/skin/qt/multi-display-widget.cpp
        android/skin/qt/native-event-filter-factory.cpp
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
-index b2341f3290..dfc36c8eb9 100644
+index b2341f3290..781a937206 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
 @@ -40,6 +40,7 @@
@@ -48,15 +48,7 @@ index b2341f3290..dfc36c8eb9 100644
  #include "android/lean-window-frame.h"
  
  namespace {
-@@ -60,6 +61,7 @@ QString themeStyleSheet(const tb::Palette& p) {
-                    "#leanTitleBar QPushButton { background: %1; border: 0; }"
-                    "#leanTitleBar QPushButton:hover { background: %3; }"
-                    "#leanTitleBar QPushButton[leanHot=\"true\"] { background: %3; }"
-+                   "#leanTitleBar #modavdKeymapButton:focus { border: 1px solid %2; }"
-                    "#leanTitleBar QPushButton:pressed { background: %4; }"
-                    "#leanTitleBar QPushButton:disabled { background: %1; }"
-                    "#leanTitleBar #leanClose:hover { background: %6; }"
-@@ -151,7 +153,7 @@ bool LeanTitleBar::darkTheme() {
+@@ -151,7 +152,7 @@ bool LeanTitleBar::darkTheme() {
                             theme == tb::Theme::System ? systemAppsLight() : true);
  }
  
@@ -65,7 +57,7 @@ index b2341f3290..dfc36c8eb9 100644
      : QWidget(window), mWindow(window) {
      setObjectName(QStringLiteral("leanTitleBar"));
      setAttribute(Qt::WA_StyledBackground);
-@@ -176,6 +178,12 @@ LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown)
+@@ -176,6 +177,12 @@ LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown)
      mTitle->setTextFormat(Qt::PlainText);
      layout->addWidget(mTitle, 1, Qt::AlignVCenter);
  
@@ -78,7 +70,7 @@ index b2341f3290..dfc36c8eb9 100644
      // The screenshot and volume icons are drawn at the window buttons' size,
      // as on the side toolbar.
      mScreenshot = addButton("screen_shot", QString::fromUtf8("截图"),
-@@ -252,7 +260,7 @@ void LeanTitleBar::applyTheme() {
+@@ -252,7 +259,7 @@ void LeanTitleBar::applyTheme() {
      }
      mDark = dark;
      setStyleSheet(themeStyleSheet(tb::palette(mDark)));
@@ -87,7 +79,7 @@ index b2341f3290..dfc36c8eb9 100644
                                  mMinimize, mMaximize, mClose}) {
          if (button) {
              updateButtonIcon(button);
-@@ -290,7 +298,8 @@ QPushButton* LeanTitleBar::addButton(const char* icon,
+@@ -290,7 +297,8 @@ QPushButton* LeanTitleBar::addButton(const char* icon,
  
  int LeanTitleBar::buttonsLeft() const {
      // The first button shown; back or home may be hidden for some AVDs.
@@ -97,7 +89,7 @@ index b2341f3290..dfc36c8eb9 100644
                              static_cast<QWidget*>(mVolume),
                              static_cast<QWidget*>(mRotate),
                              static_cast<QWidget*>(mBack),
-@@ -326,6 +335,7 @@ void LeanTitleBar::setBootCovered(bool covered) {
+@@ -326,6 +334,7 @@ void LeanTitleBar::setBootCovered(bool covered) {
  
  void LeanTitleBar::updateGuestButtons() {
      const bool enabled = mButtonsEnabled && !mBootCovered;

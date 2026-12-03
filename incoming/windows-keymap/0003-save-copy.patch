@@ -1,13 +1,13 @@
-From 9ad7099372df68923d9cd6e5aa732cceb2ce3aed Mon Sep 17 00:00:00 2001
+From 130f8ec2231e1c7bf4d129c188dcf1e9d53c81eb Mon Sep 17 00:00:00 2001
 From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 10:28:38 +0800
+Date: Thu, 3 Dec 2026 17:53:45 +0800
 Subject: [PATCH] whpx: save a standalone snapshot or recover draft profiles
 
 ---
  .../android/skin/qt/modavd-keymap-editor.cpp  |  67 +++++++++-
- .../android/skin/qt/modavd-keymap-save.cpp    | 126 +++++++++++++++++-
+ .../android/skin/qt/modavd-keymap-save.cpp    | 124 +++++++++++++++++-
  .../src/android/skin/qt/modavd-keymap-save.h  |   3 +
- 3 files changed, 193 insertions(+), 3 deletions(-)
+ 3 files changed, 191 insertions(+), 3 deletions(-)
 
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
 index b476a37b82..477120ba24 100644
@@ -182,7 +182,7 @@ index b476a37b82..477120ba24 100644
                  ui("Paused for this session. %1", "本次会话已暂停。%1").arg(error));
              return;
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
-index 044439611a..91fc55337b 100644
+index 044439611a..a5eca72d44 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
 @@ -13,6 +13,7 @@
@@ -203,22 +203,20 @@ index 044439611a..91fc55337b 100644
  
  #ifdef _WIN32
  #include <windows.h>
-@@ -249,6 +252,127 @@ bool hasEditorContext() {
+@@ -249,6 +252,125 @@ bool hasEditorContext() {
  #endif
  }
  
 +bool isStandaloneSnapshot() {
 +    const QString root = qEnvironmentVariable("MODAVD_KEYMAP_ROOT");
++    const QString document = documentPath();
 +    bool validInstance = false;
 +    const int instance = qEnvironmentVariableIntValue("MODAVD_KEYMAP_INSTANCE", &validInstance);
-+    if (!QDir::isAbsolutePath(root) || !validInstance || instance < 0) {
-+        return true;
-+    }
-+    const QString managed = QDir(root).filePath(
-+        QStringLiteral("avd/mas_%1.avd/modavd-keymap.json").arg(instance));
-+    return QString::compare(QDir::cleanPath(QDir::fromNativeSeparators(documentPath())),
-+                            QDir::cleanPath(QDir::fromNativeSeparators(managed)),
-+                            Qt::CaseInsensitive) != 0;
++    const auto owner = QJsonDocument::fromJson(
++        qEnvironmentVariable("MODAVD_KEYMAP_MANAGED_CONTEXT").toUtf8()).object();
++    return !validInstance || instance < 0 || !QDir::isAbsolutePath(root) ||
++           !QDir::isAbsolutePath(document) || owner.value("root").toString() != root ||
++           owner.value("instance").toInt(-1) != instance || owner.value("document").toString() != document;
 +}
 +
 +void saveDraftCopy(QObject* owner, const QString& path, const QJsonObject& document,
@@ -331,7 +329,7 @@ index 044439611a..91fc55337b 100644
  QJsonObject loadDocument(QString* error) {
      QFile file(documentPath());
      if (!file.exists()) {
-@@ -276,7 +400,7 @@ void saveDocument(QObject* owner, const QJsonObject& document,
+@@ -276,7 +398,7 @@ void saveDocument(QObject* owner, const QJsonObject& document,
      bool validInstance = false;
      const int instance =
          qEnvironmentVariableIntValue("MODAVD_KEYMAP_INSTANCE", &validInstance);

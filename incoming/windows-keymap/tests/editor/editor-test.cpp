@@ -3,6 +3,7 @@
 #include <QElapsedTimer>
 #include <QFileDialog>
 #include <QInputDialog>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QPushButton>
 #include <QTemporaryDir>
@@ -26,6 +27,33 @@ T* control(QDialog* editor, const char* en, const char* zh) {
     }
     std::fprintf(stderr, "Missing editor control: %s\n", en);
     std::exit(1);
+}
+
+void enterProfileName(QPushButton* button, const QStringList& invalid, const QString& final) {
+    qsizetype index = 0;
+    QString label;
+    QTimer steps;
+    QObject::connect(&steps, &QTimer::timeout, [&] {
+        auto* name = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+        if (!name) fail("Expected a profile name dialog");
+        if (index == 0) label = name->labelText();
+        else if (name->textValue() != invalid.at(index - 1) || name->labelText() == label)
+            fail("Invalid name or error message missing from the input dialog");
+        if (index < invalid.size()) {
+            name->setTextValue(invalid.at(index++));
+            name->accept();
+        } else {
+            steps.stop();
+            if (final.isNull()) name->reject();
+            else {
+                name->setTextValue(final);
+                name->accept();
+            }
+        }
+    });
+    steps.start(0);
+    button->click();
+    if (steps.isActive()) fail("Invalid name accepted into the draft");
 }
 
 int main(int argc, char** argv) {
@@ -65,6 +93,16 @@ int main(int argc, char** argv) {
         control<QPushButton>(editor, "New", "新建")->click();
     }
 
+    auto* rename = control<QPushButton>(editor, "Rename", "重命名");
+    const QString boundary = QString::fromUtf8("🚀").repeated(128);
+    enterProfileName(rename, {}, "Task");
+    enterProfileName(rename, {firstName}, "taSK");
+    enterProfileName(control<QPushButton>(editor, "Duplicate", "复制"),
+                     {QStringLiteral("tasK")}, {});
+    enterProfileName(control<QPushButton>(editor, "New", "新建"),
+                     {"", " spaced", QStringLiteral("spaced\u00a0"), QStringLiteral("a\u0080b"),
+                      boundary + "a", "TASK"}, boundary);
+
     for (bool on : {true, false}) {
         const auto target = dir.filePath(on ? "on.snapshot.json" : "off.snapshot.json");
         enabled->click();
@@ -84,6 +122,10 @@ int main(int argc, char** argv) {
         QFile saved(target);
         if (!saved.open(QIODevice::ReadOnly)) fail("Snapshot was not saved");
         const auto copy = QJsonDocument::fromJson(saved.readAll()).object();
+        QStringList names;
+        for (const auto row : copy.value("profiles").toArray())
+            names.append(row.toObject().value("name").toString());
+        if (names != QStringList{firstName, "taSK", boundary}) fail("Unexpected saved profile names");
         if (copy.value("enabled") != on || copy.value("activeProfileId").toString().isEmpty() ||
             QFile::exists(source)) fail("Saved copy or original has the wrong state");
     }
