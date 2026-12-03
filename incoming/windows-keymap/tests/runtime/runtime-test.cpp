@@ -16,6 +16,66 @@
 #include "android/skin/linux_keycodes.h"
 #include "android/skin/qt/modavd-keymap.h"
 
+namespace {
+qint64 simulatedNow;
+
+void testWheelSampling(const QString& path) {
+  using T = ModavdKeymap::Touch;
+  struct Sample { T phase; QPointF pos; qint64 time; };
+  QVector<Sample> samples;
+  ModavdKeymap map(path,
+      {[&](T t, int, QPointF p) { samples.append({t, p, simulatedNow}); },
+       [](int, bool) {}, [] {}}, [] { return simulatedNow; });
+  assert(map.reload());
+  map.viewportChanged({1280, 720}, 0);
+  auto key = [&](int scan, bool down) {
+    assert(map.input(scan, modavdKeymapCodeForScan(scan), 0, down, false, true, false));
+  };
+  // An unmapped release dispatches overdue timer work before reading the
+  // key, just as an input event queued ahead of a late Qt timer would.
+  auto poll = [&] { map.input(0x12, "KeyE", 0, false, false, true, false); };
+  const int W = 0x11, S = 0x1f;
+  qint64 base = 8000;
+  for (int phase = 0; phase < 8; ++phase) {
+    const int first = 8 - phase;
+    for (int duration : {2, 5, 8, 24}) {
+      base += 512;
+      samples.clear();
+      for (int t = 0; t <= 160; ++t) {
+        simulatedNow = base + phase + t;
+        poll();
+        if (t == 0) key(W, true);
+        if (t == duration) key(W, false);
+      }
+      assert(samples.isEmpty() == (duration < first));
+      if (!samples.isEmpty()) {
+        assert(samples.first().phase == T::Down && samples.last().phase == T::Up);
+        assert(samples.first().time == base + phase + first);
+        assert(samples.last().time - samples.first().time == 112);
+      }
+    }
+    for (int release : {50, 53}) {
+      base += 512;
+      samples.clear();
+      for (int t = 0; t <= 340; ++t) {
+        simulatedNow = base + phase + t;
+        poll();
+        if (t == 0) key(W, true);
+        if (t == 25) key(S, true);
+        if (t == release) key(S, false);
+        if (t == 260) key(W, false);
+      }
+      // Once the lead-in finishes, only a direction still held at that
+      // sample is visible. Different phases of the same tap can disagree.
+      assert(samples.first().phase == T::Down && samples.last().phase == T::Up);
+      const bool reversed = std::any_of(samples.cbegin(), samples.cend(),
+          [&](const Sample& sample) { return sample.pos.y() > samples.first().pos.y(); });
+      assert(reversed == (first + 48 <= release));
+    }
+  }
+}
+}  // namespace
+
 int main(int argc, char** argv) {
   QCoreApplication app(argc, argv);
   assert(argc == 2);
@@ -40,15 +100,11 @@ int main(int argc, char** argv) {
     QPointF pos;
   };
   QVector<Touch> touches;
-  std::function<void()> onTouch;
   QVector<int> nativeUps;
   int penUps = 0;
   QVector<std::pair<int, bool>> keys;
   ModavdKeymap map(
-      path, {[&](T t, int id, QPointF p) {
-               touches.append({t, id, p});
-               if (onTouch) onTouch();
-             },
+      path, {[&](T t, int id, QPointF p) { touches.append({t, id, p}); },
              [&](int key, bool down) { keys.append({key, down}); }, [] {},
              [&](int id, QPointF) { nativeUps.append(id); },
              [&] { ++penUps; }});
@@ -338,6 +394,7 @@ int main(int argc, char** argv) {
   touches.clear();
   assert(key(W, 0, true));
   assert(touches.isEmpty());
+  wait(24);
   assert(key(W, 0, false));
   wait(180);
   assert(touches.size() >= 5 && touches.first().phase == T::Down && touches.last().phase == T::Up);
@@ -364,33 +421,14 @@ int main(int argc, char** argv) {
   wait(40);
   assert(touches.last().phase == T::Up);
 
-  // Release the opposite key just after the fifth opening sample. The
-  // sampled reversal must reach the guest before the original key wins again.
-  touches.clear();
-  bool releasedOpposite = false;
-  onTouch = [&] {
-    if (touches.size() == 6) QTimer::singleShot(0, [&] {
-      releasedOpposite = key(S, 0, false);
-    });
-  };
-  assert(key(W, 0, true));
-  assert(key(S, 0, true));
-  wait(220);
-  onTouch = {};
-  assert(releasedOpposite);
-  assert(std::any_of(touches.cbegin(), touches.cend(),
-                     [&](const Touch& t) { return t.pos.y() > touches.first().pos.y(); }));
-  assert(qAbs(touches.last().pos.y() - edge.y()) < 1e-10);
-  assert(key(W, 0, false));
-  wait(50);
-  assert(touches.last().phase == T::Up);
+  testWheelSampling(path);
 
   // Starting up-right, adding down switches diagonals. Adding left
   // instead cancels both horizontal keys and leaves up held.
   for (int opposite : {S, 0x1e}) {
     assert(key(W, 0, true));
     assert(key(0x20, 0, true));  // D
-    wait(120);
+    wait(180);
     n = touches.size();
     assert(key(opposite, 0, true));
     wait(100);
@@ -408,6 +446,7 @@ int main(int argc, char** argv) {
   }
 
   assert(key(W, 0, true));
+  wait(24);
   assert(key(W, 0, false));
   QThread::msleep(160);  // Stall the event loop beyond the pending UP.
   assert(key(W, 0, true));
