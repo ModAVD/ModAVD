@@ -1,13 +1,13 @@
-From 19c417f5a70c463cc2d0490a89c0f87b71e433d2 Mon Sep 17 00:00:00 2001
+From 28f4704dfb81c610aeaf5dbaf853ffad8b2a824b Mon Sep 17 00:00:00 2001
 From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 09:08:04 +0800
+Date: Thu, 3 Dec 2026 09:17:46 +0800
 Subject: [PATCH] whpx: preserve imported LDPlayer joystick motion
 
 ---
  .../android/skin/qt/modavd-keymap-editor.cpp  |  18 +-
- .../src/android/skin/qt/modavd-keymap.cpp     | 163 ++++++++++++++++--
+ .../src/android/skin/qt/modavd-keymap.cpp     | 172 ++++++++++++++++--
  .../src/android/skin/qt/modavd-keymap.h       |  12 +-
- 3 files changed, 168 insertions(+), 25 deletions(-)
+ 3 files changed, 177 insertions(+), 25 deletions(-)
 
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
 index 4147f8d953..02ea18c8f0 100644
@@ -81,7 +81,7 @@ index 4147f8d953..02ea18c8f0 100644
          const auto viewport = selectedProfile(mDraft).value("viewport").toObject();
          const QSize size(viewport.value("width").toInt(),
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
-index 39b81753e7..dd071fd124 100644
+index 39b81753e7..94c44d0a0f 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
 @@ -131,8 +131,8 @@ bool ModavdKeymap::parseRules(const QJsonObject& p, QVector<Rule>* rules) const
@@ -162,7 +162,7 @@ index 39b81753e7..dd071fd124 100644
      if (mError == "slots") setError({});
  }
  
-@@ -579,19 +588,114 @@ void ModavdKeymap::move(int rule, QPointF position) {
+@@ -579,19 +588,123 @@ void ModavdKeymap::move(int rule, QPointF position) {
  }
  
  void ModavdKeymap::updateJoystick(int rule) {
@@ -206,7 +206,7 @@ index 39b81753e7..dd071fd124 100644
 +    wheel.requested = offset;
 +    wheel.settleDue = 0;
 +    if (!wheel.due) {
-+        wheel.due = c.start + ((mClock.elapsed() - c.start) / 8 + 1) * 8;
++        wheel.due = mClock.elapsed() + 4;
 +        tick();
 +    }
 +}
@@ -225,7 +225,6 @@ index 39b81753e7..dd071fd124 100644
 +    int steps = int(std::min<qint64>(16, elapsedFrames));
 +    w.due += elapsedFrames * 8;
 +    QPointF from = contact.position - center;
-+    const bool released = w.requested.isNull();
 +    // The first five 8 ms samples move slowly in the starting direction,
 +    // even if the physical key has already been released or replaced.
 +    if (w.phase == WheelMotion::Phase::Opening && w.frame < 5) {
@@ -234,17 +233,23 @@ index 39b81753e7..dd071fd124 100644
 +        steps -= leading;
 +        from = w.heading * (w.frame * .022);
 +        w.turnFrom = from;
++        // A turn held at the last leading sample is emitted once even if
++        // its key is released before the next sample.
++        if (w.frame == 5 && w.requested != w.heading) w.firstTurn = w.requested;
 +        if (!steps) { move(rule, center + from); return; }
 +    }
-+    if (!released && w.requested != w.heading) {
++    const QPointF nextHeading = w.firstTurn.isNull() ? w.requested : w.firstTurn;
++    w.firstTurn = {};
++    const bool released = nextHeading.isNull();
++    if (!released && nextHeading != w.heading) {
 +        // Compare compass directions before scaling either axis to the viewport.
 +        const auto sign = [](double v) { return (v > 0) - (v < 0); };
-+        const bool reverse = sign(w.heading.x() * w.requested.x()) +
-+                             sign(w.heading.y() * w.requested.y()) < 0;
++        const bool reverse = sign(w.heading.x() * nextHeading.x()) +
++                             sign(w.heading.y() * nextHeading.y()) < 0;
 +        // A rapid opposite re-press starts from the last held sample.
 +        // The release curve moves the finger independently of that origin.
 +        if (w.phase != WheelMotion::Phase::Opening) w.turnFrom = from;
-+        w.heading = w.requested;
++        w.heading = nextHeading;
 +        w.phase = reverse ? WheelMotion::Phase::Turning : WheelMotion::Phase::Settled;
 +        w.frame = 0;
 +    }
@@ -271,6 +276,10 @@ index 39b81753e7..dd071fd124 100644
 +    } else {
 +        w.due = 0;
 +    }
++    if (!w.due && nextHeading != w.requested) {
++        move(rule, center + nextHeading);
++        w.due = now + 8;
++    }
 +    if (!w.due) {
 +        // Android extrapolates the last two touch samples. Approach the last
 +        // two guest pixels separately so a game cannot retain a point beyond
@@ -286,7 +295,7 @@ index 39b81753e7..dd071fd124 100644
  }
  
  void ModavdKeymap::tick() {
-@@ -599,6 +703,27 @@ void ModavdKeymap::tick() {
+@@ -599,6 +712,27 @@ void ModavdKeymap::tick() {
      int next = 10001;
      for (int rule : mContacts.keys()) {
          const auto& r = mRules[rule];
@@ -315,7 +324,7 @@ index 39b81753e7..dd071fd124 100644
          const qint64 age = now - mContacts[rule].start;
          if (r.action == Action::Swipe) {
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
-index eda3e54c4b..d052e5e6f2 100644
+index eda3e54c4b..d594dbd421 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
 @@ -52,7 +52,7 @@ public:
@@ -334,7 +343,7 @@ index eda3e54c4b..d052e5e6f2 100644
 +    struct WheelMotion {
 +        enum class Phase { Opening, Turning, Settled };
 +        Phase phase = Phase::Opening;
-+        QPointF heading, requested, turnFrom;  // offsets from the center
++        QPointF heading, requested, turnFrom, firstTurn;  // offsets from the center
 +        int frame = 0, settleFrame = 0;
 +        bool pendingDown = true;
 +        qint64 due = 0, settleDue = 0;

@@ -8,6 +8,7 @@
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QThread>
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -39,11 +40,15 @@ int main(int argc, char** argv) {
     QPointF pos;
   };
   QVector<Touch> touches;
+  std::function<void()> onTouch;
   QVector<int> nativeUps;
   int penUps = 0;
   QVector<std::pair<int, bool>> keys;
   ModavdKeymap map(
-      path, {[&](T t, int id, QPointF p) { touches.append({t, id, p}); },
+      path, {[&](T t, int id, QPointF p) {
+               touches.append({t, id, p});
+               if (onTouch) onTouch();
+             },
              [&](int key, bool down) { keys.append({key, down}); }, [] {},
              [&](int id, QPointF) { nativeUps.append(id); },
              [&] { ++penUps; }});
@@ -357,6 +362,27 @@ int main(int argc, char** argv) {
   assert(qAbs(touches.last().pos.y() - edge.y()) < 1e-10);
   assert(key(W, 0, false));
   wait(40);
+  assert(touches.last().phase == T::Up);
+
+  // Release the opposite key just after the fifth opening sample. The
+  // sampled reversal must reach the guest before the original key wins again.
+  touches.clear();
+  bool releasedOpposite = false;
+  onTouch = [&] {
+    if (touches.size() == 6) QTimer::singleShot(0, [&] {
+      releasedOpposite = key(S, 0, false);
+    });
+  };
+  assert(key(W, 0, true));
+  assert(key(S, 0, true));
+  wait(220);
+  onTouch = {};
+  assert(releasedOpposite);
+  assert(std::any_of(touches.cbegin(), touches.cend(),
+                     [&](const Touch& t) { return t.pos.y() > touches.first().pos.y(); }));
+  assert(qAbs(touches.last().pos.y() - edge.y()) < 1e-10);
+  assert(key(W, 0, false));
+  wait(50);
   assert(touches.last().phase == T::Up);
 
   // Starting up-right, adding down switches diagonals. Adding left
