@@ -151,6 +151,41 @@ int main(int argc, char** argv) {
   const int W = 0x11, Q = 0x10, S = 0x1f, C = 0x1d, LShift = 0x2a,
             RShift = 0x36;
 #ifdef _WIN32
+  // A full set of held contacts survives a successful retry of the same document.
+  {
+    QJsonArray holds;
+    for (int digit = 1; digit <= 9; ++digit) {
+      auto code = QStringLiteral("Digit%1").arg(digit);
+      holds.append(QJsonObject{{"id", code},
+          {"trigger", QJsonObject{{"type", "button"}, {"device", "keyboard"}, {"code", code}}},
+          {"action", QJsonObject{{"type", "hold"}, {"point", QJsonArray{0.5, 0.5}}}}});
+    }
+    auto profile = profiles.first().toObject();
+    profile["bindings"] = holds;
+    auto crowded = doc;
+    crowded["profiles"] = QJsonArray{profile};
+    assert(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    file.write(QJsonDocument(crowded).toJson());
+    file.close();
+    assert(map.reload());
+    for (int digit = 1; digit <= 9; ++digit) assert(key(digit + 1, 0, true));
+    assert(touches.size() == 8 && map.status(false) == "No free touch point");
+    auto lock = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), GENERIC_READ,
+                            0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(lock != INVALID_HANDLE_VALUE && !map.reload());
+    CloseHandle(lock);
+    QEventLoop wait;
+    QTimer::singleShot(400, &wait, &QEventLoop::quit);
+    wait.exec();
+    assert(touches.size() == 8 && map.status(false) == "No free touch point");
+    for (int digit = 1; digit <= 9; ++digit) assert(key(digit + 1, 0, false));
+    assert(touches.size() == 16);
+    touches.clear();
+    assert(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    file.write(QJsonDocument(doc).toJson());
+    file.close();
+    assert(map.reload());
+  }
   for (bool keepLocked : {false, true}) {
     assert(key(W, 0, true) && key(C, 2, true));
     assert(!key(0x2d, 2, true) && !key(0x2d, 2, false));

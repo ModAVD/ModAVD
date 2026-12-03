@@ -1,6 +1,6 @@
-From 941a0e10ef05f0af2ae3c5d1a7088f7292805093 Mon Sep 17 00:00:00 2001
+From 5441be56aaae22dad183f1822985c364fcaf045f Mon Sep 17 00:00:00 2001
 From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 17:53:47 +0800
+Date: Thu, 3 Dec 2026 18:13:46 +0800
 Subject: [PATCH] whpx: keep keymap overlays visible and recover editor changes
 
 ---
@@ -8,9 +8,9 @@ Subject: [PATCH] whpx: keep keymap overlays visible and recover editor changes
  .../src/android/skin/qt/emulator-qt-window.h  |  1 +
  .../android/skin/qt/modavd-keymap-editor.cpp  | 87 ++++++++++++++-----
  .../android/skin/qt/modavd-keymap-save.cpp    | 48 +++++++---
- .../src/android/skin/qt/modavd-keymap.cpp     | 18 +++-
+ .../src/android/skin/qt/modavd-keymap.cpp     | 20 ++++-
  .../src/android/skin/qt/modavd-keymap.h       |  3 +
- 6 files changed, 122 insertions(+), 39 deletions(-)
+ 6 files changed, 123 insertions(+), 40 deletions(-)
 
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 index 20bda902e0..1bde682b4a 100644
@@ -337,7 +337,7 @@ index a5eca72d44..6735e327c2 100644
      }
  #else
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
-index d11fb3b35f..138661e9cc 100644
+index d11fb3b35f..47e69e83b5 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
 @@ -108,6 +108,9 @@ ModavdKeymap::ModavdKeymap(QString path, Output output, Clock clock)
@@ -361,7 +361,7 @@ index d11fb3b35f..138661e9cc 100644
      QFile file(mPath);
      QJsonObject doc;
      if (mPath.isEmpty() || !file.exists()) {
-@@ -215,9 +222,16 @@ bool ModavdKeymap::reload() {
+@@ -215,10 +222,17 @@ bool ModavdKeymap::reload() {
                 {"activeProfileId", ""}, {"profiles", QJsonArray()}};
      } else {
          if (!mWatcher.files().contains(mPath)) mWatcher.addPath(mPath);
@@ -376,10 +376,12 @@ index d11fb3b35f..138661e9cc 100644
 +            return false;
 +        }
      }
+-    if (!doc.isEmpty() && mDocument == doc && mError.isEmpty()) return true;
 +    mReadRetry.stop();
-     if (!doc.isEmpty() && mDocument == doc && mError.isEmpty()) return true;
++    if (!doc.isEmpty() && mDocument == doc) return true;
      cancel();
      QJsonObject active;
+     const auto activeId = doc["activeProfileId"].toString();
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
 index e99057ca88..5e20b2e9f5 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
