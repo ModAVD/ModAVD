@@ -8,11 +8,15 @@ set(ui "${QEMU_SOURCE_DIR}/android/android-ui/modules")
 set(src "${ui}/aemu-ui-qt/src")
 set(skin "${src}/android/skin/qt")
 add_executable(keymap-editor-test editor-test.cpp host/android/skin/qt/emulator-qt-window.h
+    "${skin}/lean-title-bar.cpp"
+    "${ui}/aemu-ui-window/src/android/lean-title-bar-logic.cpp"
+    "${ui}/aemu-ui-window/src/android/lean-window-frame.cpp"
     "${skin}/modavd-keymap-editor.cpp" "${skin}/modavd-keymap-capture.cpp"
     "${skin}/modavd-keymap-save.cpp" "${skin}/modavd-keymap.cpp")
 set_target_properties(keymap-editor-test PROPERTIES AUTOMOC ON)
 target_compile_features(keymap-editor-test PRIVATE cxx_std_17)
-target_include_directories(keymap-editor-test PRIVATE host "${src}" "${ui}/aemu-ui-common/include")
+target_include_directories(keymap-editor-test PRIVATE host "${src}" "${ui}/aemu-ui-common/include"
+    "${ui}/aemu-ui-window/include")
 target_link_libraries(keymap-editor-test PRIVATE Qt6::Widgets)
 if(MSVC)
     target_compile_options(keymap-editor-test PRIVATE /utf-8 /Zc:__cplusplus /permissive-)

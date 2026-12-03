@@ -1,0 +1,330 @@
+From 22b613b136ea21186899d2dc9e552944e6e4572b Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 10:37:36 +0800
+Subject: [PATCH] whpx: keep keymap overlays visible and recover editor changes
+
+---
+ .../android/skin/qt/emulator-qt-window.cpp    |  4 ++
+ .../src/android/skin/qt/emulator-qt-window.h  |  1 +
+ .../android/skin/qt/modavd-keymap-editor.cpp  | 39 +++++++++++----
+ .../android/skin/qt/modavd-keymap-save.cpp    | 48 +++++++++++++------
+ .../src/android/skin/qt/modavd-keymap.cpp     | 15 +++++-
+ .../src/android/skin/qt/modavd-keymap.h       |  3 ++
+ 6 files changed, 84 insertions(+), 26 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 20bda902e0..1bde682b4a 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -4283,6 +4283,10 @@ const QJsonObject& EmulatorQtWindow::keymapDocument() const {
+     return mKeymap ? mKeymap->document() : empty;
+ }
+ 
++bool EmulatorQtWindow::keymapHintsVisible() const {
++    return mKeymap && mKeymap->hintsVisible();
++}
++
+ QString EmulatorQtWindow::keymapStatus() const {
+     const bool zh = QLocale::system().language() == QLocale::Chinese;
+     return mKeymap ? mKeymap->status(zh) :
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 119fa466c8..b058412e47 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -332,6 +332,7 @@ public:
+     QSize keymapGuestSize() const;
+     int keymapGuestRotation() const;
+     QString keymapStatus() const;
++    bool keymapHintsVisible() const;
+     const QJsonObject& keymapDocument() const;
+     void setKeymapEditing(bool editing);
+     bool keymapEditing() const;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+index 4243b5ab2c..9796fdd8a8 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+@@ -254,22 +254,29 @@ bool viewportMatches(const EmulatorQtWindow* window, const QJsonObject& profile)
+ 
+ class Canvas : public QWidget {
+    public:
+-    explicit Canvas(EmulatorQtWindow* window) : QWidget(window) {
+-        setAttribute(Qt::WA_NoSystemBackground);
++    explicit Canvas(EmulatorQtWindow* window)
++        : QWidget(window, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus |
++                          Qt::WindowTransparentForInput | Qt::NoDropShadowWindowHint) {
++        setAttribute(Qt::WA_ShowWithoutActivating);
++        setAttribute(Qt::WA_TranslucentBackground);
+         setMouseTracking(true);
+         hide();
+     }
+ 
+     void display(QRect content, QJsonArray bindings, QString selected, bool editing,
+                  qreal opacity) {
+-        setGeometry(content);
++        auto* guest = parentWidget();
++        if (mEditing != editing) setWindowFlag(Qt::WindowTransparentForInput, !editing);
++        setGeometry(QRect(guest->mapToGlobal(content.topLeft()), content.size()));
++        const QRegion visible = guest->visibleRegion().intersected(content).translated(-content.topLeft());
++        if (visible == rect()) clearMask();
++        else setMask(visible);
+         mBindings = std::move(bindings);
+         mSelected = std::move(selected);
+         mEditing = editing;
+         mOpacity = opacity;
+-        setAttribute(Qt::WA_TransparentForMouseEvents, !mEditing);
+-        setVisible(!content.isEmpty() && (mEditing || !mBindings.isEmpty()));
+-        raise();
++        setVisible(guest->isVisible() && !guest->window()->isMinimized() &&
++                   !visible.isEmpty() && (mEditing || !mBindings.isEmpty()));
+         update();
+     }
+ 
+@@ -278,6 +285,8 @@ class Canvas : public QWidget {
+    protected:
+     void paintEvent(QPaintEvent*) override {
+         QPainter painter(this);
++        // A fully transparent pixel in a layered Windows window passes clicks through.
++        if (mEditing) painter.fillRect(rect(), QColor(0, 0, 0, 1));
+         painter.setRenderHint(QPainter::Antialiasing);
+         painter.setOpacity(mEditing ? 1 : mOpacity);
+         for (const auto& entry : mBindings) {
+@@ -630,6 +639,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+ 
+     mCanvas->movePoint = [this](QPointF at, bool released) { movePoint(at, released); };
+     mWindow->installEventFilter(this);
++    mWindow->containerWindow()->installEventFilter(this);
+     connect(mWindow, &EmulatorQtWindow::keymapStatusChanged, this, [this] {
+         updateRuntimeStatus();
+         refreshCanvas();
+@@ -708,8 +718,8 @@ void KeymapEditor::closeToGuest(DialogCode result, bool switchToGameControls) {
+     }
+     if (editorOwnedFocus && QApplication::applicationState() == Qt::ApplicationActive) {
+         guest->activateWindow();
++        guest->setFocus(Qt::OtherFocusReason);
+     }
+-    guest->setFocus(Qt::OtherFocusReason);
+ }
+ 
+ void KeymapEditor::showEvent(QShowEvent* event) {
+@@ -727,8 +737,9 @@ void KeymapEditor::hideEvent(QHideEvent* event) {
+ }
+ 
+ bool KeymapEditor::eventFilter(QObject* source, QEvent* event) {
+-    if (source == mWindow &&
++    if (mWindow && (source == mWindow || source == mWindow->containerWindow()) &&
+         (event->type() == QEvent::Resize || event->type() == QEvent::Show ||
++         event->type() == QEvent::Hide || event->type() == QEvent::WindowStateChange ||
+          event->type() == QEvent::Move)) {
+         refreshCanvas();
+     }
+@@ -847,7 +858,7 @@ void KeymapEditor::refreshCanvas() {
+     const bool editing = isVisible();
+     const auto& document = editing ? mDraft : mWindow->keymapDocument();
+     const auto profile = selectedProfile(document);
+-    const bool show = (editing || document.value("showHints").toBool()) &&
++    const bool show = (editing || mWindow->keymapHintsVisible()) &&
+                       viewportMatches(mWindow, profile);
+     mCanvas->display(mWindow->keymapContentRect(),
+                      show ? profile.value("bindings").toArray() : QJsonArray(),
+@@ -909,9 +920,17 @@ void KeymapEditor::addProfile(bool duplicate) {
+         return;
+     }
+     bool ok = false;
+-    const QString proposed =
++    const QString base =
+         duplicate ? ui("%1 copy", "%1 副本").arg(profile.value("name").toString())
+                   : ui("New profile", "新方案");
++    QSet<QString> names;
++    for (const auto entry : mDraft.value("profiles").toArray()) {
++        names.insert(entry.toObject().value("name").toString().toCaseFolded());
++    }
++    QString proposed = base;
++    for (int n = 2; names.contains(proposed.toCaseFolded()); ++n) {
++        proposed = QStringLiteral("%1 %2").arg(base).arg(n);
++    }
+     const QString name =
+         QInputDialog::getText(this, windowTitle(), ui("Profile name", "方案名称"),
+                               QLineEdit::Normal, proposed, &ok)
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+index 91fc55337b..1833c6ec2e 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+@@ -41,11 +41,7 @@ QString message(const char* english, const char* chinese) {
+ 
+ QString documentPath() { return qEnvironmentVariable("MODAVD_KEYMAP_DOCUMENT"); }
+ 
+-QJsonObject parseDocument(const QByteArray& bytes) {
+-    if (bytes.size() > kMaxDocumentBytes) {
+-        return {};
+-    }
+-    const QJsonObject document = QJsonDocument::fromJson(bytes).object();
++QJsonObject checkedDocument(const QJsonObject& document) {
+     if (document.value("schemaVersion").toInt() != 1 ||
+         document.value("revision").toInteger(-1) < 0 ||
+         !document.value("enabled").isBool() ||
+@@ -57,6 +53,9 @@ QJsonObject parseDocument(const QByteArray& bytes) {
+ }
+ 
+ #ifdef _WIN32
++// The CLI wraps a compact document in {"ok":true,"data":...} and a newline.
++constexpr auto kMaxReplyBytes = kMaxDocumentBytes + sizeof("{\"ok\":true,\"data\":}\n");
++
+ class ChildProcessScope {
+    public:
+     ChildProcessScope() : mJob(CreateJobObjectW(nullptr, nullptr)) {
+@@ -146,7 +145,7 @@ class SaveProcess : public QProcess {
+         });
+         connect(this, &QProcess::readyReadStandardOutput, this, [this] {
+             mOutput += readAllStandardOutput();
+-            if (mOutput.size() > kMaxDocumentBytes) {
++            if (mOutput.size() > kMaxReplyBytes) {
+                 abortSave(message("The response from ModAVD is too large.",
+                                   "ModAVD 返回的数据过大。"));
+             }
+@@ -166,16 +165,35 @@ class SaveProcess : public QProcess {
+                     }
+                     mOutput += readAllStandardOutput();
+                     mErrors += readAllStandardError();
++                    if (mOutput.size() > kMaxReplyBytes) {
++                        complete({}, message("The response from ModAVD is too large.",
++                                             "ModAVD 返回的数据过大。"));
++                        return;
++                    }
++                    const auto reply = QJsonDocument::fromJson(mOutput).object();
+                     if (status != NormalExit || code != 0) {
+-                        const QString details =
+-                            QString::fromUtf8(mErrors.left(2048)).trimmed();
++                        const auto error = reply.value("error").toObject();
++                        const auto reason = error.value("details").toObject().value("reason");
++                        if (reason == "revision_conflict") {
++                            complete({}, message("The saved profiles changed. Save a copy of your draft before reloading.",
++                                                 "方案已被其他操作更新。请先另存草稿，再重新加载。"));
++                            return;
++                        }
++                        if (reason == "locked") {
++                            complete({}, message("The instance configuration is busy. Try saving again.",
++                                                 "实例配置正被占用，请稍后重试保存。"));
++                            return;
++                        }
++                        const QString details = error.value("message").toString(
++                            QString::fromUtf8(mErrors.left(2048)).trimmed()).left(2048);
+                         complete({}, details.isEmpty()
+                                          ? message("ModAVD could not save the draft.",
+                                                    "ModAVD 无法保存草稿。")
+                                          : details);
+                         return;
+                     }
+-                    const QJsonObject saved = parseDocument(mOutput);
++                    const QJsonObject saved = reply.value("ok").toBool()
++                        ? checkedDocument(reply.value("data").toObject()) : QJsonObject();
+                     complete(
+                         saved,
+                         saved.isEmpty()
+@@ -195,7 +213,7 @@ class SaveProcess : public QProcess {
+         }
+     }
+ 
+-    void begin(const QString& cli, const QStringList& args, QByteArray bytes) {
++    void begin(const QString& cli, const QStringList& args, QByteArray bytes, int timeoutMs = 10000) {
+         connect(this, &QProcess::started, this, [this, bytes = std::move(bytes)] {
+             if (!mChild.resume()) {
+                 abortSave(message("Could not isolate the ModAVD keymap CLI.",
+@@ -210,8 +228,8 @@ class SaveProcess : public QProcess {
+             closeWriteChannel();
+         });
+         mExecutable = QDir::toNativeSeparators(cli);
+-        mDeadline.start(10000);
+-        start(cli, args);
++        mDeadline.start(timeoutMs);
++        start(cli, args + QStringList{"--json"});
+     }
+ 
+    private:
+@@ -384,7 +402,9 @@ QJsonObject loadDocument(QString* error) {
+         *error = message("Could not read the keymap document.", "无法读取按键映射文件。");
+         return {};
+     }
+-    const QJsonObject document = parseDocument(file.read(kMaxDocumentBytes + 1));
++    const auto bytes = file.read(kMaxDocumentBytes + 1);
++    const auto document = bytes.size() <= kMaxDocumentBytes
++        ? checkedDocument(QJsonDocument::fromJson(bytes).object()) : QJsonObject();
+     if (document.isEmpty()) {
+         *error = message("The keymap document has an invalid or unsupported format.",
+                          "按键映射文件的格式无效或不受支持。");
+@@ -413,7 +433,7 @@ void saveDocument(QObject* owner, const QJsonObject& document,
+                        {"--root", root, "keymap", "save", QString::number(instance),
+                         "--expect-revision",
+                         QString::number(document.value("revision").toInteger())},
+-                       bytes);
++                       bytes, 15000);  // The CLI waits up to ten seconds for the instance config lock.
+         return;
+     }
+ #else
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+index d11fb3b35f..6a835fb439 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+@@ -108,6 +108,9 @@ ModavdKeymap::ModavdKeymap(QString path, Output output, Clock clock)
+     mTimer.setTimerType(Qt::PreciseTimer);
+     QObject::connect(&mTimer, &QTimer::timeout, &mTimer, [this] { tick(); });
+     if (!mPath.isEmpty()) {
++        mReadRetry.setSingleShot(true);
++        QObject::connect(&mReadRetry, &QTimer::timeout, &mReadRetry,
++                         [this] { readDocument(false); });
+         mWatcher.addPath(QFileInfo(mPath).absolutePath());
+         QObject::connect(&mWatcher, &QFileSystemWatcher::fileChanged, &mWatcher,
+                          [this] { reload(); });
+@@ -208,6 +211,11 @@ void ModavdKeymap::setError(const QString& error) {
+ }
+ 
+ bool ModavdKeymap::reload() {
++    return readDocument(true);
++}
++
++bool ModavdKeymap::readDocument(bool retryOnReadError) {
++    mReadRetry.stop();
+     QFile file(mPath);
+     QJsonObject doc;
+     if (mPath.isEmpty() || !file.exists()) {
+@@ -215,8 +223,11 @@ bool ModavdKeymap::reload() {
+                {"activeProfileId", ""}, {"profiles", QJsonArray()}};
+     } else {
+         if (!mWatcher.files().contains(mPath)) mWatcher.addPath(mPath);
+-        if (file.open(QIODevice::ReadOnly) && file.size() <= 8 * 1024 * 1024)
+-            doc = QJsonDocument::fromJson(file.read(8 * 1024 * 1024 + 1)).object();
++        if (file.open(QIODevice::ReadOnly) && file.size() <= 8 * 1024 * 1024) {
++            const auto bytes = file.read(8 * 1024 * 1024 + 1);
++            if (file.error() == QFileDevice::NoError) doc = QJsonDocument::fromJson(bytes).object();
++        }
++        if (retryOnReadError && file.error() != QFileDevice::NoError) mReadRetry.start(200);
+     }
+     if (!doc.isEmpty() && mDocument == doc && mError.isEmpty()) return true;
+     cancel();
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+index e99057ca88..5e20b2e9f5 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+@@ -43,6 +43,7 @@ public:
+     void cancel();
+     bool editing() const { return mEditing; }
+     bool compatible() const;
++    bool hintsVisible() const { return ready() && !mTextMode && mDocument["showHints"].toBool(); }
+     const QJsonObject& document() const { return mDocument; }
+     QString status(bool chinese) const;
+ 
+@@ -89,6 +90,7 @@ private:
+         std::optional<WheelMotion> wheel;
+     };
+ 
++    bool readDocument(bool retryOnReadError);
+     bool parseRules(const QJsonObject& profile, QVector<Rule>* rules) const;
+     bool ready() const;
+     int match(const QString& code, int mods, int* direction) const;
+@@ -104,6 +106,7 @@ private:
+     QString mPath;
+     Output mOutput;
+     QFileSystemWatcher mWatcher;
++    QTimer mReadRetry;
+     QTimer mTimer;
+     Clock mNow;
+     qint64 mNextTick = 0;

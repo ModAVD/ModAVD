@@ -13,6 +13,9 @@
 #include <cmath>
 #include <cstdio>
 #include <initializer_list>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "android/skin/linux_keycodes.h"
 #include "android/skin/qt/modavd-keymap.h"
@@ -137,6 +140,17 @@ int main(int argc, char** argv) {
              [&](int id, QPointF) { nativeUps.append(id); },
              [&] { ++penUps; }});
   assert(map.reload());
+#ifdef _WIN32
+  auto exclusive = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), GENERIC_READ,
+                               0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  assert(exclusive != INVALID_HANDLE_VALUE);
+  assert(!map.reload() && map.document().isEmpty());
+  CloseHandle(exclusive);
+  QEventLoop retryLoop;
+  QTimer::singleShot(400, &retryLoop, &QEventLoop::quit);
+  retryLoop.exec();
+  assert(map.document()["revision"].toInteger() == 5);
+#endif
   map.viewportChanged({1280, 720}, 0);
   auto button = [&](int id, QString code, int mods, bool down,
                     bool repeat = false) {

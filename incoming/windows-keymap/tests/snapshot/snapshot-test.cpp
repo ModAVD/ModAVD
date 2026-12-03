@@ -7,6 +7,9 @@
 #include <QTemporaryDir>
 #include <cstdio>
 #include <cstdlib>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "android/skin/qt/modavd-keymap-save.h"
 
@@ -139,5 +142,36 @@ int main(int argc, char** argv) {
             imported["activeProfileId"] == "p" && all.last().toObject()["id"] != "p" &&
             all.last().toObject()["bindings"].toArray().first().toObject()["id"] != "b",
             "Import did not preserve the winner and create an independent copy");
+    const auto saveManaged = [&](const QJsonObject& draft, QJsonObject& result) {
+        QString error;
+        QEventLoop loop;
+        modavd::keymap::saveDocument(&app, draft, [&](QJsonObject saved, QString problem) {
+            result = saved;
+            error = problem;
+            loop.quit();
+        });
+        loop.exec();
+        return error;
+    };
+    QJsonObject result;
+    require(saveManaged(imported, result).isEmpty() && result["revision"].toInt() == 3,
+            "Managed save did not read the CLI result");
+    const auto current = result;
+    auto conflict = saveManaged(imported, result);
+    require(conflict.contains("copy") || conflict.contains(QStringLiteral("另存草稿")),
+            "Revision conflict did not offer draft recovery");
+#ifdef _WIN32
+    const QString lockPath = dir.filePath("avd/.mas_1.config.lock");
+    HANDLE h = CreateFileW(reinterpret_cast<LPCWSTR>(lockPath.utf16()), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    OVERLAPPED lock{};
+    require(h != INVALID_HANDLE_VALUE && LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0, MAXDWORD, MAXDWORD, &lock), "Could not take the instance config lock");
+    auto busy = saveManaged(current, result);
+    CloseHandle(h);
+    require(busy.contains("busy") || busy.contains(QStringLiteral("配置正被占用")),
+            "Temporary config lock was reported as a revision conflict or process timeout");
+#endif
     return 0;
 }

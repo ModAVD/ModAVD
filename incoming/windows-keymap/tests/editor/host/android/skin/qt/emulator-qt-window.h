@@ -13,6 +13,7 @@ public:
     int keymapGuestRotation() const { return 0; }
     QRect keymapContentRect() const { return rect(); }
     QJsonObject keymapDocument() const { return {}; }
+    bool keymapHintsVisible() const { return false; }
     QString keymapStatus() const { return {}; }
     bool safeShutdownInProgress() const { return false; }
     bool reloadKeymap() { return false; }

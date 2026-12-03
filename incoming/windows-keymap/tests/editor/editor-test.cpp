@@ -11,6 +11,7 @@
 #include <cstdlib>
 
 #include "android/skin/qt/emulator-qt-window.h"
+#include "android/skin/qt/lean-title-bar.h"
 #include "android/skin/qt/modavd-keymap-editor.h"
 
 [[noreturn]] void fail(const char* message) {
@@ -41,20 +42,28 @@ int main(int argc, char** argv) {
 
     EmulatorContainer container;
     EmulatorQtWindow window(&container);
-    QPushButton entry(&container);
-    attachModavdKeymapEditor(&entry, &window);
-    entry.click();
+    LeanTitleBar title(&container, false, true);
+    auto* entry = title.keymapButton();
+    if (!entry || entry->focusPolicy() != Qt::NoFocus) fail("Title button took keyboard focus");
+    attachModavdKeymapEditor(entry, &window);
+    if (!entry->toolTip().isEmpty() || entry->accessibleName() != modavdKeymapEditorTitle())
+        fail("Title button lost its accessible name or gained a hover tooltip");
+    entry->click();
     auto* editor = container.findChild<QDialog*>();
     if (!editor) fail("Editor did not open");
     auto* enabled = control<QCheckBox>(editor, "Enable mapping in copy", "在副本中启用映射");
     if (!enabled->isVisible() || enabled->isEnabled()) fail("Empty document allowed enabling");
-    QTimer::singleShot(0, [] {
-        auto* name = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
-        if (!name) fail("Expected a profile name dialog");
-        name->setTextValue("Test profile");
-        name->accept();
-    });
-    control<QPushButton>(editor, "New", "新建")->click();
+    QString firstName;
+    for (int n = 1; n <= 2; ++n) {
+        QTimer::singleShot(0, [&, n] {
+            auto* name = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+            if (!name) fail("Expected a profile name dialog");
+            if (n == 1) firstName = name->textValue();
+            else if (name->textValue() != firstName + " 2") fail("Duplicate default profile name");
+            name->accept();
+        });
+        control<QPushButton>(editor, "New", "新建")->click();
+    }
 
     for (bool on : {true, false}) {
         const auto target = dir.filePath(on ? "on.snapshot.json" : "off.snapshot.json");
