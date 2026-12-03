@@ -1,0 +1,73 @@
+From 78cc9924a4d01d70711e68935fd095f7ecdc6642 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 17:23:18 +0100
+Subject: [PATCH 118/149] asg: do not block on a full consumer channel when
+ destroying a context
+
+~AddressSpaceGraphicsContext runs on a vCPU thread with the global lock
+held and queued Exit with the blocking MessageChannel::send(). The
+channel holds 4 messages, and the consumer (gfxstream's RingStream)
+only takes one when it is about to sleep. While it busy-waits, for
+example for the rest of a large transfer whose guest process was
+killed, it takes none, and the guest's ASG_NOTIFY_AVAILABLE pings
+(trySend(Wakeup)) can fill the channel. send() then waits forever, the
+vCPU never reaches destroy(), and the consumer is never told to leave:
+the main loop and the other vCPUs queue on the global lock until the
+hang detector kills the process. gfxstream's RingStream exit request
+(set in RenderThread::waitForFinished()) cannot help, because it is
+set after this send().
+
+Queue Exit with trySend() and, while the channel is full, drop the
+oldest queued message with tryReceive(). The consumer is being
+destroyed, so a lost Wakeup or snapshot message does not matter. Only
+switching to trySend() would not be enough: the consumer could drain
+the 4 Wakeups and go to sleep in onUnavailableRead() before destroy()
+sets the exit request, and nothing would wake it. Stop if the channel
+was stopped (nothing stops it today).
+
+Upstream has the same code, and gfxstream carries a copy of this file
+(host/address_space/address_space_graphics.cpp) with the same send().
+
+Test: syntax-only compile with the flags of the release build. The
+same queueing, in gfxstream's standalone RingStream unit test with a
+fake 4-slot channel, lets destroy finish with a full channel while the
+reader busy-waits on a partial large transfer; with a blocking send
+that test times out. The emulator has not been rebuilt or run with
+this change.
+
+Refs ModAVD/ModAVD#297
+
+Change-Id: Ifa24429bef2fb46d95802af1b2a41e6a52ccdbc2
+---
+ .../emulation/address_space_graphics.cpp       | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/android/android-emu/android/emulation/address_space_graphics.cpp b/android/android-emu/android/emulation/address_space_graphics.cpp
+index eb46b40ef..8eb95acac 100644
+--- a/android/android-emu/android/emulation/address_space_graphics.cpp
++++ b/android/android-emu/android/emulation/address_space_graphics.cpp
+@@ -655,7 +655,23 @@ AddressSpaceGraphicsContext::AddressSpaceGraphicsContext(
+ AddressSpaceGraphicsContext::~AddressSpaceGraphicsContext() {
+     if (mCurrentConsumer) {
+         mExiting = 1;
+-        mConsumerMessages.send(ConsumerCommand::Exit);
++        // This runs on a vCPU thread with the global lock held, so it must
++        // not block. The channel holds 4 messages and the consumer only
++        // takes them when it is about to sleep; while it busy-waits (e.g.
++        // for the rest of a large transfer whose sender was killed) the
++        // guest's Wakeup pings can fill it, and a blocking send() would
++        // wait forever before destroy() can tell the consumer to leave.
++        // Drop the oldest queued message until Exit fits: the consumer is
++        // being destroyed, so a lost Wakeup or snapshot message no longer
++        // matters, and Exit has to be queued in case the consumer drains
++        // the channel and goes to sleep before destroy() asks it to exit.
++        ConsumerCommand dropped;
++        while (!mConsumerMessages.trySend(ConsumerCommand::Exit)) {
++            if (mConsumerMessages.isStopped()) {
++                break;
++            }
++            mConsumerMessages.tryReceive(&dropped);
++        }
+         mConsumerInterface.destroy(mCurrentConsumer);
+     }
+ 
