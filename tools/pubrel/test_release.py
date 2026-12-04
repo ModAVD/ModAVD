@@ -2789,6 +2789,12 @@ class ChainRelease(unittest.TestCase):
         plan = {i["key"]: i for i in release.chain_plan(r, "0.44.1", "release/0.44")}
         self.assertEqual({k: i["action"] for k, i in plan.items()}, dict.fromkeys(plan, "reuse"))
         self.assertEqual(plan["kernelsu"]["since"], "v3.3.1-a14-6.1")
+        self.assertEqual(plan["ime"]["since"], "v1.0.0")
+        # The host IME moved from its standalone v1.0.0 numbering to the package's v0.N.P numbering.
+        self.commit_files(Path(r["ime"]), {"ime/AndroidManifest.xml": b'<manifest android:versionName="0.44.0"/>\n'}, "v0.44.0")
+        self.main_here(r["ime"])
+        plan = {i["key"]: i for i in release.chain_plan(r, "0.44.1", "release/0.44")}
+        self.assertEqual((plan["ime"]["since"], plan["ime"]["action"], plan["ime"]["commits"]), ("v0.44.0", "reuse", []))
         # a new commit on the IME's main: it moves, onto a release branch still to be made
         self.commit_files(Path(r["ime"]), {"README.md": b"docs\n"})
         self.main_here(r["ime"])
@@ -2797,6 +2803,7 @@ class ChainRelease(unittest.TestCase):
         self.main_here(r["kernelsu"])
         plan = {i["key"]: i for i in release.chain_plan(r, "0.44.1", "release/0.44")}
         self.assertEqual((plan["ime"]["action"], plan["ime"]["branch"], plan["ime"]["commits"]), ("bump", "missing", ["x"]))
+        self.assertEqual(release.new_fragments(r["ime"], "HEAD", "ModAVD/ModAVDHostIME"), ([], "v0.44.0"))
         self.assertEqual((plan["kernelsu"]["action"], plan["manager"]["action"]), ("reuse", "reuse"))
         self.assertIn("还没上机验证", plan["kernelsu"]["why"])
         # pinned now: KernelSU moves to v0.44.1, and the manager with it (its pin changes)
@@ -2877,6 +2884,14 @@ class ChainRelease(unittest.TestCase):
         release.git(r["ime"], "tag", "v1.1.0")
         _, stop = release.component_table(own, "0.44.1", "0.44.0", entries, str(modavd))
         self.assertTrue(any("比仓库最新发布的 v1.1.0 旧" in s for s in stop), stop)
+        release.git(r["ime"], "tag", "-d", "v1.1.0")
+        self.commit_files(Path(r["ime"]), {"ime/AndroidManifest.xml": b'<manifest android:versionName="0.44.0"/>\n'}, "v0.44.0")
+        self.main_here(r["ime"])
+        _, stop = release.component_table(own, "0.44.1", "0.44.0", entries, str(modavd))
+        self.assertTrue(any("比仓库最新发布的 v0.44.0 旧" in s for s in stop), stop)
+        own["ime"] = {**own["ime"], "version": "0.44.0", "tag": "v0.44.0", "commit": release.git(r["ime"], "rev-parse", "HEAD")}
+        _, stop = release.component_table(own, "0.44.1", "0.44.0", entries, str(modavd))
+        self.assertEqual(stop, [])
         pending = {**own["extras"], "version": "0.3.1", "tag": "v0.3.1", "tagged": False}
         _, stop = release.component_table({"extras": pending}, "0.44.1", "0.44.0", entries, str(modavd))
         self.assertTrue(any("要新打的 v0.3.1 已经有了" in s for s in stop), stop)
