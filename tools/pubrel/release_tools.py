@@ -428,8 +428,8 @@ def sdk_upstream(sdk):
     return m[1]
 
 
-def release_tags(repo):
-    """{tag: (version as numbers, commit)} of the release tags of `repo`: exactly v<X>.<Y>.<Z> (checks.version_key).
+def release_tags(repo, *, component=None):
+    """{tag: (release order, commit)} of the release tags of `repo`: exactly v<X>.<Y>.<Z> (checks.version_key).
     Any other v* tag (ModAVD's legacy v37.2.10-mas32, a pre-release or other suffix) is no release here."""
     tags = {}
     for tag in git(repo, "for-each-ref", "--format=%(refname:strip=2)", "refs/tags/v*").splitlines():
@@ -437,11 +437,14 @@ def release_tags(repo):
             key = checks.version_key(tag)
         except ValueError:
             continue
+        if component == "ime" and tag == "v1.0.0":
+            # This standalone IME release predates the package-aligned v0.N.P releases.
+            key = (-1, 0, 0)
         tags[tag] = (key, git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"))
     return tags
 
 
-def previous_release(repo, commit, version=None):
+def previous_release(repo, commit, version=None, *, component=None):
     """The release tag that `commit` (a full commit id), released as `version`, is compared with: by version, not by
     ancestry. With squash merges only, a release commit made on release/<X>.<Y> never comes back to main, so the next
     release branch, cut from main, does not descend from it (ModAVD#277). It is the release tag (release_tags) of the
@@ -450,7 +453,7 @@ def previous_release(repo, commit, version=None):
     A release tag above the chosen one that is not on `commit` means `commit` is not the newest release of its
     repository: this version was already released from another commit, or a newer one exists. That is refused, so a
     wrong previous release is never compared against silently."""
-    tags = release_tags(repo)
+    tags = release_tags(repo, component=component)
     if version is None:
         below = [t for t, (_, at) in tags.items() if at != commit]
     else:
@@ -491,7 +494,7 @@ def new_fragments(repo, commit, prefix, version=None):
     differs from then is refused, like a file that is not a valid fragment. Its English line may be added or changed
     (files released when they had only the Chinese line got one later)."""
     commit = git(repo, "rev-parse", "--verify", "--quiet", commit + "^{commit}")
-    since = previous_release(repo, commit, version)
+    since = previous_release(repo, commit, version, component="ime" if prefix == "ModAVD/ModAVDHostIME" else None)
     now, before = fragment_blobs(repo, commit), (fragment_blobs(repo, since) if since else {})
     blob = lambda name, ref: run("git", "-C", repo, "--no-optional-locks", "cat-file", "blob", ref[name])
     items, bad = [], []
@@ -1195,9 +1198,8 @@ def commits_missing(repo, commit, ref):
     return [line for line in git(repo, "log", "--no-merges", "--format=%s", f"{commit}..{ref}").splitlines() if line]
 
 
-def latest_release(repo):
-    """The highest release tag (release_tags) of `repo`, or None."""
-    tags = release_tags(repo)
+def latest_release(tags):
+    """The newest tag in the mapping returned by release_tags, or None."""
     return max(tags, key=lambda t: tags[t][0], default=None)
 
 
@@ -1286,14 +1288,16 @@ def component_table(own, version, number, entries, repository=None, aosp=(), mai
         pending = part.get("tagged") is False
         new = pending or part["version"] == version
         state = "本版新版本，还没打 tag" if pending else ("本版新版本" if new else "沿用上一版")
-        tags = release_tags(repo)
-        latest = max(tags, key=lambda t: tags[t][0], default=None)
+        tags = release_tags(repo, component=key)
+        latest = latest_release(tags)
         lines.append(f"  {name}：{part['tag']}（{commit[:12]}，{state}），仓库最新发布 {latest or '没有'}")
         if pending and part["tag"] in tags:
             stop.append(f"{name} 要新打的 {part['tag']} 已经有了（{tags[part['tag']][1][:12]}）")
-        if latest and COMPONENT_VERSION_RE.fullmatch(part["version"]) and not pending \
-                and checks.version_key(latest) > checks.version_key(part["tag"]):
-            stop.append(f"{name} 带的是 {part['tag']}，比仓库最新发布的 {latest} 旧")
+        if latest and COMPONENT_VERSION_RE.fullmatch(part["version"]) and not pending:
+            tag = part["tag"]
+            shipped_order = tags[tag][0] if tag in tags else checks.version_key(tag)
+            if tags[latest][0] > shipped_order:
+                stop.append(f"{name} 带的是 {tag}，比仓库最新发布的 {latest} 旧")
         try:
             git(repo, "rev-parse", "--verify", "--quiet", main_ref + "^{commit}")
         except RuntimeError:
@@ -1357,7 +1361,7 @@ def bump_kernelsu_pin(text, tag, file, size, digest):
 def chain_plan(repos, version, release_branch, main_ref="refs/remotes/upstream/main"):
     """What chain-components.ps1 does for each component (ModAVD#341, maintainer 11-30: the release script moves the
     versions itself). repos: {key: checkout}. A list in CHAIN_COMPONENTS order of dicts:
-      key, name, repo; since: its last release (the highest v<X>.<Y>.<Z> tag; ModAVDKernelSU: the tag the manager's main
+      key, name, repo; since: its last release (by release_tags order; ModAVDKernelSU: the tag the manager's main
       pins), since_commit; main: head of upstream/main; commits: subjects on main since then, merges aside;
       action: reuse (no new commit: keeps its last release) / bump (new commits: release/<X>.<Y> gets this version) /
       prepared (release/<X>.<Y> already says this version) / stop (why says why);
@@ -1391,9 +1395,10 @@ def chain_plan(repos, version, release_branch, main_ref="refs/remotes/upstream/m
                 item.update(action="stop", why=f"没有管理器钉的 tag {pinned[0]}：先 git -C {repo} fetch upstream --tags")
                 continue
         else:
-            item["since"] = latest_release(repo)
+            tags = release_tags(repo, component=key)
+            item["since"] = latest_release(tags)
             if item["since"]:
-                item["since_commit"] = release_tags(repo)[item["since"]][1]
+                item["since_commit"] = tags[item["since"]][1]
         if item["since_commit"]:
             item["commits"] = commits_missing(repo, item["since_commit"], item["main"])
         else:
