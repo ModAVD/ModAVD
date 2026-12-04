@@ -52,7 +52,7 @@ $stageGate = Join-Path $PSScriptRoot '..\gate\stage-payload.ps1'
 # 用哈希表展开：数组展开时 '-Payload' 只是一个普通字符串，会按位置绑到 -Sdk 或 -Payload 上
 $gateArgs = if ($GatePayload) { @{ Payload = $GatePayload } } else { @{} }
 Write-Host "并行上限：$Jobs；工作目录：$qemu"
-Write-Host "$Python -I $helper snapshot --build $Build --emu-src $sourceRoot --snapshot $snapshot"
+Write-Host "$Python -I -X utf8 $helper snapshot --build $Build --emu-src $sourceRoot --snapshot $snapshot"
 Write-Host "CMAKE_BUILD_PARALLEL_LEVEL=$Jobs"
 Write-Host "$Python $($buildArgs -join ' ')"
 Write-Host "robocopy $distribution $target\emulator /E /COPY:DAT /DCOPY:DAT /R:1 /W:1 /XJ"
@@ -68,7 +68,7 @@ $real = (Get-Item -LiteralPath $sourceRoot).ResolveLinkTarget($true)
 $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($(if ($real) { $real.FullName } else { $sourceRoot })))
 if ($drive.AvailableFreeSpace -lt $MinFreeGB * 1GB) { throw "$($drive.Name) 至少需 $MinFreeGB GiB 可用空间（-MinFreeGB），现在 $([int]($drive.AvailableFreeSpace / 1GB)) GiB / $($drive.Name) needs at least $MinFreeGB GiB free (-MinFreeGB), now $([int]($drive.AvailableFreeSpace / 1GB)) GiB" }
 New-Item -ItemType Directory -Path $logDir | Out-Null
-& $Python -I $helper snapshot --build $Build --emu-src $sourceRoot --snapshot $snapshot
+& $Python -I -X utf8 $helper snapshot --build $Build --emu-src $sourceRoot --snapshot $snapshot
 if ($LASTEXITCODE) { throw '读取源码提交快照失败 / Failed to read the source commit snapshot' }
 $oldUtf8 = $env:PYTHONUTF8
 $oldParallel = $env:CMAKE_BUILD_PARALLEL_LEVEL
@@ -87,7 +87,7 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $distribution 'emulator.exe'))) { throw "缺少构建产物 / Build output is missing: $distribution" }
     # Capture again to detect changed commits/files during the long build, before labeling any binary.
     $after = Join-Path $logDir 'build-info-after.json'
-    & $Python -I $helper snapshot --build $Build --emu-src $sourceRoot --snapshot $after
+    & $Python -I -X utf8 $helper snapshot --build $Build --emu-src $sourceRoot --snapshot $after
     if ($LASTEXITCODE -or (Get-FileHash $snapshot).Hash -ne (Get-FileHash $after).Hash) { throw '编译期间源码改变；拒绝标记 SDK / The source changed during the build; refusing to mark the SDK' }
     if (Test-Path -LiteralPath $target) { throw "编译期间目标已被创建 / The target was created during the build: $target" }
     New-Item -ItemType Directory -Path $target | Out-Null
