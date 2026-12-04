@@ -1,3 +1,3 @@
 f67124dad5009016dd1fce379d79b20ea93a46cefb5759002f3fa149d50b018f  components/de.jrpie.android.launcher_57.apk
 fe7ac4737885a0426042222e27ed0a637e481e72c742ebe09142fd51448ae85b  components/installerx-revived.apk
-9657f78f62038741cc134aa556edff667375e22bb949165304f098b2ea1dec34  components/modavd-ime.apk
+5cfefb086a5fae8dcb03b255235fca91b158797e2ff1f62386fe8e7b2e0615d5  components/modavd-ime.apk
