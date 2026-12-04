@@ -107,7 +107,7 @@ if (-not $givenVersion -and -not $Patch -and -not $Build.StartsWith('mas')) {
     # ModAVD#341：版本号由工具按上一版算（模拟器重编进第二位，没重编进第三位），-Version 只用来覆盖
     $nvPython = if ($Python) { $Python } elseif ($env:MODAVD_PYTHON) { $env:MODAVD_PYTHON } else { (Get-Command python.exe -ErrorAction Stop).Source }
     $nvRepo = if ($Repository) { $Repository } else { (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
-    $givenVersion = (& $nvPython -I (Join-Path $PSScriptRoot 'release_tools.py') next-version --build $Build --repository $nvRepo --changelog $Changelog | Select-Object -Last 1)
+    $givenVersion = (& $nvPython -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') next-version --build $Build --repository $nvRepo --changelog $Changelog | Select-Object -Last 1)
     if ($LASTEXITCODE -or $givenVersion -notmatch '^\d+\.\d+\.\d+$') { throw "算不出这一版的版本号（release_tools.py next-version）：$givenVersion；给 -Version" }
     Write-Host "版本号：$givenVersion（按上一版和 -Build $Build 算的；要别的就给 -Version）"
 }
@@ -170,7 +170,7 @@ if (-not $SevenZip) { throw '找不到 7-Zip：给 -SevenZip，或者写进本�
 
 $helper = Join-Path $PSScriptRoot 'release_tools.py'
 function Run-Python([string[]]$Arguments) {
-    & $Python -I $helper @Arguments
+    & $Python -I -X utf8 $helper @Arguments
     if ($LASTEXITCODE -ne 0) { throw "release_tools.py 返回 $LASTEXITCODE" }
 }
 # -CommunityManager latest：取 ModAVD/ModAVD-NuxtUI 最新的 Release（含预发布，不含草稿），把它的 win-x64 ZIP 和 SHA256SUMS.txt
@@ -191,7 +191,7 @@ function Get-LatestCommunityManager {
         $zips = @(Get-ChildItem -LiteralPath $dir -File -Filter 'ModAVD-NuxtUI-*-win-x64.zip')
         if ($zips.Count -ne 1) { Write-Warning "社区版管理器：$repo $tag 的 win-x64 ZIP 不是正好一个（$($zips.Count) 个），包里不带"; return '' }
         $zipPath = $zips[0].FullName
-        $checked = (& $Python -I $helper community-check --community-manager $zipPath 2>&1 | Out-String).Trim()
+        $checked = (& $Python -I -X utf8 $helper community-check --community-manager $zipPath 2>&1 | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { Write-Warning "社区版管理器：$repo $tag 核不过（$checked），包里不带"; return '' }
         $info = ($checked -split "`n" | Select-Object -Last 1) | ConvertFrom-Json
         # NOTICE 按文件名里的版本写 tag v<版本>：和 Release 的 tag 对不上就不带，免得 NOTICE 指错源码
