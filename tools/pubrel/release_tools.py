@@ -134,6 +134,18 @@ ICON_CSV_NOTE = ("Added by ModAVD: missing from the AOSP-generated notices. The 
 # at tag v<version> of a ModAVDManager checkout (--manager-repo): path in the ZIP -> package path.
 MODAVD_FILES = {"tools/modavd.exe": "tools/modavd.exe", "ModAVD.exe": "ModAVD.exe"}
 MANAGER_ZIP = re.compile(r"ModAVDManager-(\d+\.\d+\.\d+)-win-x64\.zip")
+# The community manager (ModAVD/ModAVD-NuxtUI, maintained by the community, not by ModAVD), optional
+# (--community-manager, release.ps1 -CommunityManager): the newest release there, whatever its version, taken as it is.
+# Only its program goes into the package, at the root next to ModAVD.exe, with its NOTICE as COMMUNITY_NOTICE; its own
+# tools/modavd.exe, modavd-manager.json and LICENSE stay out (they would replace ModAVD's). The ZIP and the program are
+# checked against the SHA256SUMS.txt of that release, downloaded next to the ZIP (gh release download puts it there).
+COMMUNITY_ZIP = re.compile(r"ModAVD-NuxtUI-((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.]+)?)-win-x64\.zip")
+COMMUNITY_EXE = "ModAVD-NuxtUI(beta).exe"
+COMMUNITY_NOTICE = "LICENSES/ModAVD-NuxtUI-NOTICE.txt"
+COMMUNITY_REPO = "ModAVD/ModAVD-NuxtUI"
+# its NOTICE entry, appended after config/notice-additions.* only when the package carries it
+NOTICE_COMMUNITY = HERE / "config/notice-community-manager.txt"
+NOTICE_COMMUNITY_CSV = HERE / "config/notice-community-manager.csv"
 # The bundled script, read from package/ of the ModAVD release checkout (--repository) at its HEAD, where package/**
 # is stored byte for byte (-text), into tools/. Up to 0.38.1 the package also had three batch files at its root and
 # three more scripts; what they did is in the manager and tools/modavd.exe now (ModAVD/ModAVD#45).
@@ -869,12 +881,17 @@ def preflight(args):
         # the entry is in the reviewed license package, or among the entries assemble adds (config/notice-additions.txt)
         if f"(package root) {rel}" not in notice and f"\n(package root) {rel}\n" not in additions:
             raise ValueError(f"LICENSES/NOTICE.txt has no entry for {rel}")
+    if getattr(args, "community_manager", None) and f"\n(package root) {COMMUNITY_EXE}\n" not in NOTICE_COMMUNITY.read_text(encoding="utf-8"):
+        raise ValueError(f"LICENSES/NOTICE.txt has no entry for {COMMUNITY_EXE}")
     # modavd-src takes LICENSE and NOTICE from HEAD
     if changed(REPO, *OWN_SOURCES_ROOT.values()):
         raise ValueError("Uncommitted changes under " + ", ".join(OWN_SOURCES_ROOT.values()) + "; commit first")
     own = checked_sources(args)
     entries = read_changelog(args.changelog, version, number)
     lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp_parked(args))
+    c = own.get("community")
+    lines.append(f"  社区版管理器：{c['repo']} {c['tag']}，{c['file']} SHA-256 {c['sha256']}（不由 ModAVD 维护，取它当时最新的 Release）"
+                 if c else "  社区版管理器：包里没有")
     print("组件版本表 / component versions (v" + version + "):\n" + "\n".join(lines))
     if stop:
         raise ValueError("版本号不合规 / the versions break the rules: " + "; ".join(stop))
@@ -960,6 +977,41 @@ def manager_release(zip_path, repo, branch=None):
                              f"release/{version}.SHA256SUMS.txt at {tag} lists {listed.get(name)}")
     return {"repo": str(Path(repo).resolve()), "version": version, "tag": "v" + version, "commit": commit, "tagged": is_tagged,
             "go": go_toolchain(git(repo, "show", f"{commit}:go.mod"))}
+
+
+def community_release(zip_path):
+    """The community manager's release ZIP (ModAVD-NuxtUI-<version>-win-x64.zip, COMMUNITY_ZIP) and the SHA256SUMS.txt
+    of the same release next to it: the ZIP and COMMUNITY_EXE in it are the ones that list names, the ZIP has its NOTICE,
+    and its LICENSE is the AGPL-3.0 full text (it is a copy of the manager). Nothing pins which release: the one given."""
+    path = Path(zip_path or "")
+    m = COMMUNITY_ZIP.fullmatch(path.name)
+    if not m:
+        raise ValueError(f"--community-manager must be ModAVD-NuxtUI-<version>-win-x64.zip (its GitHub Release asset), got {zip_path!r}")
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    sums_path = path.with_name("SHA256SUMS.txt")
+    if not sums_path.is_file():
+        raise FileNotFoundError(f"{sums_path}: the SHA256SUMS.txt of the same {COMMUNITY_REPO} release goes next to the ZIP")
+    listed = read_sums(sums_path)
+    got = {path.name: sha(path)}
+    with zipfile.ZipFile(path) as z:
+        missing = [n for n in (COMMUNITY_EXE, "NOTICE", "LICENSE") if n not in z.namelist()]
+        if missing:
+            raise ValueError(f"{path.name} has no {', '.join(missing)}")
+        got[COMMUNITY_EXE] = hashlib.sha256(z.read(COMMUNITY_EXE)).hexdigest()
+        notice = z.read("NOTICE")
+        license_text = z.read("LICENSE")
+    for name, digest in got.items():
+        if listed.get(name) != digest:
+            raise ValueError(f"{name} in {path} does not match its SHA256SUMS.txt: SHA-256 {digest}, listed {listed.get(name)}")
+    if hashlib.sha256(license_text.replace(b"\r\n", b"\n")).hexdigest() != AGPL_SHA256:
+        raise ValueError(f"{path.name}: LICENSE is not the AGPL-3.0 full text; its NOTICE entry here says AGPL-3.0-or-later")
+    try:
+        notice.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(f"{path.name}: NOTICE is not UTF-8 text") from None
+    return {"repo": COMMUNITY_REPO, "version": m[1], "tag": "v" + m[1], "zip": path.name, "zip_sha256": got[path.name],
+            "file": COMMUNITY_EXE, "sha256": got[COMMUNITY_EXE], "notice_sha256": hashlib.sha256(notice).hexdigest()}
 
 
 def ime_release(apk, repo, branch=None):
@@ -1469,6 +1521,8 @@ def public_sources(args):
            "extras": extras_release(extras, getattr(args, "extras_repo", None), branch, shim) if extras else None,
            "installer": installer_release(installer, getattr(args, "installer_repo", None)) if installer else None}
     own["kernelsu"] = kernelsu_release(own["manager"], getattr(args, "kernelsu_repo", None))
+    community = getattr(args, "community_manager", None)
+    own["community"] = community_release(community) if community else None
     if installer:
         mgr = own["manager"]
         try:
@@ -1500,7 +1554,9 @@ def describe_sources(own):
     installer = (f", InstallerX-Revived {own['installer']['version']} ({own['installer']['commit'][:12]})"
                  if own.get("installer") else "")
     kernelsu = f", ModAVDKernelSU {at(own['kernelsu'])} ({own['kernelsu']['file']})" if own.get("kernelsu") else ""
-    return (f"ModAVDManager {at(own['manager'])} (Go {own['manager']['go']}){ime}{extras}{installer}{kernelsu}, "
+    community = (f", community manager {own['community']['repo']} {own['community']['tag']} "
+                 f"({own['community']['file']} {own['community']['sha256']})" if own.get("community") else "")
+    return (f"ModAVDManager {at(own['manager'])} (Go {own['manager']['go']}){ime}{extras}{installer}{kernelsu}{community}, "
             f"ModAVD package/ and bridge/ at {own['modavd']['commit'][:12]}")
 
 
@@ -1580,7 +1636,7 @@ def assemble(args):
         else:
             copy(sdk / rel, dest / "sdk/emulator" / rel)
     (out / "removed-files.txt").write_text("\n".join(sorted(removed)) + "\n", encoding="utf-8")
-    copy_public_files(own, args.manager, dest)
+    copy_public_files(own, args.manager, dest, getattr(args, "community_manager", None))
     copy_pinned_components(args, own, dest)
     for p in (Path(args.package) / "LICENSES").iterdir():
         if p.is_file():
@@ -1592,7 +1648,7 @@ def assemble(args):
         content = text.read_text(encoding="utf-8-sig").replace("ModAVD-37.2.10-mas30", name).replace("37.2.10-mas30", version)
         content = content.replace("mas-30", pkg_build_id(number)).replace("mas30", args.build)
         text.write_text(content, encoding="utf-8")
-    extend_texts(dest, own["manager"]["go"])
+    extend_texts(dest, own["manager"]["go"], community=own.get("community"))
     check_notice_coverage(dest)
     for name0 in ["NOTICE.txt", "NOTICE.csv"]:
         copy(dest / "LICENSES" / name0, dest / "sdk/emulator" / name0)
@@ -1613,9 +1669,11 @@ def copy_pinned_components(args, own, dest, pinned_path=COMPONENT_SUMS):
             raise ValueError(f"{rel} in the package differs from its pinned SHA-256")
 
 
-def copy_public_files(own, manager, dest):
+def copy_public_files(own, manager, dest, community=None):
     """Into the package tree `dest`: the bundled script, byte for byte from package/ at the recorded ModAVD commit,
-    and the programs from the manager ZIP (both checked by public_sources)."""
+    and the programs from the manager ZIP (both checked by public_sources); with `community` (the community manager's
+    ZIP, checked by community_release into own["community"]) only COMMUNITY_EXE at the root and its NOTICE as
+    COMMUNITY_NOTICE, checked again against what was recorded."""
     scripts = {"tools/" + n: n for n in PACKAGE_TOOLS}
     for rel, name in scripts.items():
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -1625,6 +1683,17 @@ def copy_public_files(own, manager, dest):
         for built, rel in MODAVD_FILES.items():
             (dest / rel).parent.mkdir(parents=True, exist_ok=True)
             (dest / rel).write_bytes(z.read(built))
+    if community:
+        recorded = own.get("community")
+        if not recorded:
+            raise ValueError("--community-manager was not checked (public_sources records it)")
+        with zipfile.ZipFile(community) as z:
+            for built, rel, key in [(COMMUNITY_EXE, COMMUNITY_EXE, "sha256"), ("NOTICE", COMMUNITY_NOTICE, "notice_sha256")]:
+                data = z.read(built)
+                if hashlib.sha256(data).hexdigest() != recorded[key]:
+                    raise ValueError(f"{built} in {Path(community).name} changed since it was checked")
+                (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+                (dest / rel).write_bytes(data)
 
 
 def render_csv(rows):
@@ -1633,10 +1702,15 @@ def render_csv(rows):
     return buf.getvalue()
 
 
-def extend_texts(dest, go):
+def extend_texts(dest, go, community=None):
     """Bring the P3-reviewed NOTICE.txt / NOTICE.csv up to what this package ships: ICON_NOTICE_EDITS
     (and the icon entry's name and note in NOTICE.csv), SCRIPT_NOTICE_EDITS (and SCRIPT_CSV_LICENSE), NOTICE_GONE_FILES out of their entries, NOTICE_MORE_FILES into entries already there, config/notice-additions.* at the end of Part 2
-    (`go`: the Go version the manager was built with). Every anchor has to be there exactly once."""
+    (`go`: the Go version the manager was built with), and after them config/notice-community-manager.* when the
+    package carries the community manager (`community`: own["community"], whose tag they name). Every anchor has to
+    be there exactly once."""
+    def fill(text):
+        text = text.replace("{{GO_VERSION}}", go)
+        return text.replace("{{COMMUNITY_TAG}}", community["tag"]) if community else text
     path = dest / "LICENSES/NOTICE.txt"
     text = path.read_text(encoding="utf-8-sig")
     for old, new in ICON_NOTICE_EDITS + SCRIPT_NOTICE_EDITS:
@@ -1663,7 +1737,9 @@ def extend_texts(dest, go):
     part3 = list(re.finditer(r"^#{20,}\n# PART 3\. ", text, re.M))
     if len(part3) != 1:
         raise ValueError("NOTICE.txt: the Part 3 heading not found exactly once")
-    additions = NOTICE_ADDITIONS.read_text(encoding="utf-8").replace("{{GO_VERSION}}", go).rstrip("\n") + "\n\n"
+    additions = fill(NOTICE_ADDITIONS.read_text(encoding="utf-8")).rstrip("\n") + "\n\n"
+    if community:
+        additions += fill(NOTICE_COMMUNITY.read_text(encoding="utf-8")).rstrip("\n") + "\n\n"
     path.write_text(text[:part3[0].start()] + additions + text[part3[0].start():], encoding="utf-8")
 
     path = dest / "LICENSES/NOTICE.csv"
@@ -1697,9 +1773,14 @@ def extend_texts(dest, go):
         if len(hits) != 1:
             raise ValueError(f"NOTICE.csv: entry {lib!r} not found exactly once")
         hits[0][files_col] += " " + " ".join(files)
-    added = list(csv.reader(io.StringIO(NOTICE_ADDITIONS_CSV.read_text(encoding="utf-8").replace("{{GO_VERSION}}", go))))
+    added = list(csv.reader(io.StringIO(fill(NOTICE_ADDITIONS_CSV.read_text(encoding="utf-8")))))
     if added[0] != rows[0]:
         raise ValueError("config/notice-additions.csv: header differs from NOTICE.csv")
+    if community:
+        more = list(csv.reader(io.StringIO(fill(NOTICE_COMMUNITY_CSV.read_text(encoding="utf-8")))))
+        if more[0] != rows[0]:
+            raise ValueError("config/notice-community-manager.csv: header differs from NOTICE.csv")
+        added += more[1:]
     path.write_text(render_csv(rows + added[1:]), encoding="utf-8")
 
 
@@ -2724,9 +2805,10 @@ def cached_privacy_scan(privacy, files, allowlist, cache_path, write_only=False)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
-                                            "changelog-collect", "component-notes", "next-version", "chain-plan", "chain-edit"])
+                                            "changelog-collect", "component-notes", "next-version", "chain-plan", "chain-edit",
+                                            "community-check"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "ime-apk", "installer-apk", "installer-repo",
-                 "output", "manager", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
+                 "output", "manager", "community-manager", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
                  # changelog-collect: the AUTO-MAS version this release needs ("none" = no requirement)
                  "min-automas",
@@ -2762,7 +2844,9 @@ def main():
                 "sources": sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
                 "privacy-release": privacy_release, "changelog-collect": collect_command,
                 "component-notes": component_notes_command, "next-version": next_version_command,
-                "chain-plan": chain_plan_command, "chain-edit": chain_edit_command}
+                "chain-plan": chain_plan_command, "chain-edit": chain_edit_command,
+                # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
+                "community-check": lambda a: print(json.dumps(community_release(a.community_manager)))}
     try:
         # -Build 0.42 and 0.42.0 are the same build: every command, the snapshot and the ownership marker see 0.42.0
         if args.build is not None:

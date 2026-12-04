@@ -1,0 +1,2 @@
+External Library Name,Link to License,License Name,Binaries using the license,URL,ModAVD note
+ModAVD-NuxtUI community manager {{COMMUNITY_TAG}} (ModAVD-NuxtUI(beta).exe),https://www.gnu.org/licenses/agpl-3.0.html,AGPL-3.0-or-later,(package root) ModAVD-NuxtUI(beta).exe,https://github.com/ModAVD/ModAVD-NuxtUI,"Added by ModAVD: maintained by the community, not by ModAVD; unmodified program of its release {{COMMUNITY_TAG}}, source at that tag. Its own NOTICE (icon, Go runtime BSD-3-Clause, Unicode CLDR data Unicode-3.0, Fluent UI icon MIT) is LICENSES\ModAVD-NuxtUI-NOTICE.txt."

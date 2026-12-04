@@ -88,7 +88,7 @@ It reports the length of the machine-readable line (limit 8000 characters, carry
 Then check this release's NOTICE, the component sources and the licenses; run the pre-release regression on a test machine ([ModAVDE2E](https://github.com/ModAVD/ModAVDE2E)), and keep the results to yourself, not in the notice.
 
 ```powershell
-pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version 0.42.0 -Sdk <SDK root> -Manager <ModAVDManager-<version>-win-x64.zip with InstallerX deployment support> -ImeApk <downloaded modavd-ime.apk> -InstallerApk <downloaded InstallerX-Revived-online-26.09.apk> -InstallerRepo <InstallerX-Revived source clone> -ExtrasDll <downloaded modavd_extras.dll> -MumuShim <downloaded external_renderer_ipc.dll>
+pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version 0.42.0 -Sdk <SDK root> -Manager <ModAVDManager-<version>-win-x64.zip with InstallerX deployment support> -ImeApk <downloaded modavd-ime.apk> -InstallerApk <downloaded InstallerX-Revived-online-26.09.apk> -InstallerRepo <InstallerX-Revived source clone> -ExtrasDll <downloaded modavd_extras.dll> -MumuShim <downloaded external_renderer_ipc.dll> -CommunityManager latest
 ```
 
 By default it generates only the local output and the privacy report, into `<TempRoot>\pubrel\0.42.0-v0.42.0`.
