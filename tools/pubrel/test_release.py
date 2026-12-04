@@ -723,8 +723,9 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"Not tagged yet: extras v0\.1\.3;"):
             release.check_tagged(draft, {**pending, "manager": tagged["manager"]})
 
-    def test_texts_extended_and_every_package_file_named(self):
-        tree = self.folder()
+    def notice_tree(self, tree):
+        """A package tree at `tree` with reviewed-style NOTICE.txt / NOTICE.csv and the files they name, as extend_texts
+        gets it. Returns (notice, rows, gone): the NOTICE.txt text, the NOTICE.csv rows, the files it no longer ships."""
         sep = "=" * 59
         def entry(lib, files, body="body"):
             return "\n".join([sep, "Notices for file(s):", *files, f"The notices is included for the library: {lib}", "", sep, body, "", ""])
@@ -754,6 +755,11 @@ class ReleaseChecks(unittest.TestCase):
         for rel in shipped:
             (tree / rel).parent.mkdir(parents=True, exist_ok=True)
             (tree / rel).write_bytes(b"x")
+        return notice, rows, gone
+
+    def test_texts_extended_and_every_package_file_named(self):
+        tree = self.folder()
+        notice, rows, gone = self.notice_tree(tree)
         # the reviewed NOTICE names files this package does not have
         with self.assertRaisesRegex(ValueError, "does not have: tools/collect-info.ps1, tools/fetch-components.ps1, 收集问题信息.bat, 补全组件.bat, 说明.txt$"):
             release.check_notice_coverage(tree)
@@ -859,6 +865,150 @@ class ReleaseChecks(unittest.TestCase):
                                                   encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "does not have: tools/old.ps1$"):
             release.check_notice_coverage(tree)
+
+    def test_texts_name_the_community_manager_only_when_shipped(self):
+        """extend_texts appends config/notice-community-manager.* (with the release's tag) only for a package that carries
+        the community manager; without it the texts are what they were."""
+        root = self.folder()
+        without, shipped = root / "without", root / "with"
+        for tree in (without, shipped):
+            tree.mkdir()
+            self.notice_tree(tree)
+        release.extend_texts(without, "go1.26.5")
+        release.check_notice_coverage(without)
+        text = (without / "LICENSES/NOTICE.txt").read_text(encoding="utf-8")
+        table = (without / "LICENSES/NOTICE.csv").read_text(encoding="utf-8")
+        self.assertNotIn("NuxtUI", text)
+        self.assertNotIn("NuxtUI", table)
+        # the program at the root without its entry: refused
+        (without / release.COMMUNITY_EXE).write_bytes(b"x")
+        with self.assertRaisesRegex(ValueError, r"no entry for: ModAVD-NuxtUI\(beta\)\.exe$"):
+            release.check_notice_coverage(without)
+
+        tag = "v0.45.0-nuxtui.1"
+        (shipped / release.COMMUNITY_EXE).write_bytes(b"x")
+        (shipped / release.COMMUNITY_NOTICE).write_bytes(b"notice")
+        release.extend_texts(shipped, "go1.26.5", community={"tag": tag})
+        release.check_notice_coverage(shipped)
+        text2 = (shipped / "LICENSES/NOTICE.txt").read_text(encoding="utf-8")
+        block = release.NOTICE_COMMUNITY.read_text(encoding="utf-8").replace("{{COMMUNITY_TAG}}", tag).rstrip("\n") + "\n\n"
+        # the same texts plus its entry, after config/notice-additions.txt and before Part 3
+        self.assertEqual(text2.replace(block, ""), text)
+        self.assertEqual(text2.count(f"(package root) {release.COMMUNITY_EXE}\n"), 1)
+        self.assertLess(text2.index("ModAVD arm64 execution bridge"), text2.index(block))
+        self.assertLess(text2.index(block), text2.index("# PART 3."))
+        for part in [f"ModAVD-NuxtUI community manager {tag} (ModAVD-NuxtUI(beta).exe)", "not by the ModAVD project",
+                     "LICENSES\\ModAVD-NuxtUI-NOTICE.txt", "GNU Affero General Public License", f"at tag {tag}"]:
+            self.assertIn(part, block)
+        self.assertNotIn("{{", text2)
+        rows = list(release.csv.reader(io.StringIO(table)))
+        rows2 = list(release.csv.reader(io.StringIO((shipped / "LICENSES/NOTICE.csv").read_text(encoding="utf-8"))))
+        self.assertEqual(rows2[:-1], rows)
+        self.assertEqual(rows2[-1][:4], [f"ModAVD-NuxtUI community manager {tag} (ModAVD-NuxtUI(beta).exe)",
+                                         "https://www.gnu.org/licenses/agpl-3.0.html", "AGPL-3.0-or-later",
+                                         f"(package root) {release.COMMUNITY_EXE}"])
+        self.assertEqual(len(rows2[-1]), len(rows2[0]))
+        self.assertNotIn("{{", rows2[-1][5])
+
+    def community_zip(self, root, version="0.45.0-nuxtui.1", files=None):
+        """A community manager release asset ModAVD-NuxtUI-<version>-win-x64.zip in `root` (as its release builds it:
+        the program, its own copy of the command line, LICENSE, NOTICE) and that release's SHA256SUMS.txt next to it."""
+        root.mkdir(parents=True, exist_ok=True)
+        if files is None:
+            files = {release.COMMUNITY_EXE: b"nuxt", "tools/modavd.exe": b"cli-community", "modavd-manager.json": b"{}",
+                     "LICENSE": (release.REPO / "package/LICENSE").read_bytes(), "NOTICE": "Copyright 社区\n".encode(),
+                     "LICENSES/Go-LICENSE.txt": b"bsd"}
+        path = root / f"ModAVD-NuxtUI-{version}-win-x64.zip"
+        with zipfile.ZipFile(path, "w") as z:
+            for name, data in files.items():
+                z.writestr(name, data)
+        (root / "SHA256SUMS.txt").write_text(self.sums_line(release.COMMUNITY_EXE, files.get(release.COMMUNITY_EXE, b"")) +
+                                             self.sums_line("modavd.exe", files.get("tools/modavd.exe", b"")) +
+                                             self.sums_line(path.name, path.read_bytes()), encoding="utf-8")
+        return path
+
+    def test_community_release_checked_against_its_checksums(self):
+        root = self.folder()
+        good = self.community_zip(root / "good")
+        info = release.community_release(str(good))
+        self.assertEqual({k: info[k] for k in ("repo", "version", "tag", "zip", "file", "sha256")},
+                         {"repo": "ModAVD/ModAVD-NuxtUI", "version": "0.45.0-nuxtui.1", "tag": "v0.45.0-nuxtui.1",
+                          "zip": good.name, "file": release.COMMUNITY_EXE, "sha256": hashlib.sha256(b"nuxt").hexdigest()})
+        self.assertEqual(info["zip_sha256"], release.sha(good))
+        self.assertEqual(info["notice_sha256"], hashlib.sha256("Copyright 社区\n".encode()).hexdigest())
+        # a plain release version too
+        self.assertEqual(release.community_release(str(self.community_zip(root / "plain", "0.46.0")))["tag"], "v0.46.0")
+        # no ZIP given, or not one named like its release asset
+        for name in [None, "", str(root / "x.zip")]:
+            with self.assertRaisesRegex(ValueError, "must be ModAVD-NuxtUI-<version>-win-x64.zip"):
+                release.community_release(name)
+        for name in ["ModAVD-NuxtUI-latest-win-x64.zip", "ModAVD-NuxtUI-0.45-win-x64.zip", "ModAVDManager-0.45.0-win-x64.zip",
+                     "ModAVD-NuxtUI-0.45.0-win-arm64.zip", "ModAVD-NuxtUI-0.45.0-nuxtui.1-win-x64.zip.part"]:
+            other = root / "names" / name
+            other.parent.mkdir(exist_ok=True)
+            other.write_bytes(good.read_bytes())
+            (other.parent / "SHA256SUMS.txt").write_bytes((good.parent / "SHA256SUMS.txt").read_bytes())
+            with self.assertRaisesRegex(ValueError, "must be ModAVD-NuxtUI-<version>-win-x64.zip"):
+                release.community_release(str(other))
+        # the ZIP missing, or its SHA256SUMS.txt not next to it
+        with self.assertRaises(FileNotFoundError):
+            release.community_release(str(root / "gone" / good.name))
+        nosums = self.community_zip(root / "nosums")
+        (nosums.parent / "SHA256SUMS.txt").unlink()
+        with self.assertRaisesRegex(FileNotFoundError, "SHA256SUMS.txt"):
+            release.community_release(str(nosums))
+        # SHA256SUMS.txt lists another program, another ZIP, or not the ZIP at all
+        sums = good.parent / "SHA256SUMS.txt"
+        listed = sums.read_text(encoding="utf-8")
+        for broken, what in [(listed.replace(hashlib.sha256(b"nuxt").hexdigest(), "0" * 64), r"ModAVD-NuxtUI\(beta\)\.exe"),
+                             (listed.replace(release.sha(good), "1" * 64), re.escape(good.name)),
+                             ("".join(l + "\n" for l in listed.splitlines() if not l.endswith(good.name)), re.escape(good.name))]:
+            sums.write_text(broken, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, what + " in .* does not match its SHA256SUMS.txt"):
+                release.community_release(str(good))
+        sums.write_text(listed, encoding="utf-8")
+        release.community_release(str(good))
+        # a ZIP without the program or its NOTICE; a LICENSE that is not the AGPL-3.0 full text (CRLF is fine)
+        agpl = (release.REPO / "package/LICENSE").read_bytes().replace(b"\r\n", b"\n")
+        base = {release.COMMUNITY_EXE: b"nuxt", "LICENSE": agpl, "NOTICE": b"n"}
+        for drop in [release.COMMUNITY_EXE, "NOTICE", "LICENSE"]:
+            path = self.community_zip(root / ("no-" + drop.replace("(", "").replace(")", "")), files={k: v for k, v in base.items() if k != drop})
+            with self.assertRaisesRegex(ValueError, f"has no {re.escape(drop)}"):
+                release.community_release(str(path))
+        path = self.community_zip(root / "mit", files={**base, "LICENSE": b"MIT License\n"})
+        with self.assertRaisesRegex(ValueError, "LICENSE is not the AGPL-3.0 full text"):
+            release.community_release(str(path))
+        release.community_release(str(self.community_zip(root / "crlf", files={**base, "LICENSE": agpl.replace(b"\n", b"\r\n")})))
+
+    def test_community_manager_only_program_and_notice_copied(self):
+        """With --community-manager the package gets its program at the root and its NOTICE under LICENSES/, nothing else
+        of its ZIP: tools/modavd.exe stays ModAVD's own, modavd-manager.json and its LICENSE stay out."""
+        root = self.folder()
+        args = self.public_repos(root)
+        self.assertIsNone(release.public_sources(args)["community"])
+        zip_path = self.community_zip(root / "community")
+        args.community_manager = str(zip_path)
+        own = release.public_sources(args)
+        self.assertEqual((own["community"]["tag"], own["community"]["sha256"]), ("v0.45.0-nuxtui.1", hashlib.sha256(b"nuxt").hexdigest()))
+        self.assertIn(f"community manager ModAVD/ModAVD-NuxtUI v0.45.0-nuxtui.1 ({release.COMMUNITY_EXE} {own['community']['sha256']})",
+                      release.describe_sources(own))
+        self.assertNotIn("community", release.describe_sources({**own, "community": None}))
+        dest = root / "tree"
+        release.copy_public_files(own, args.manager, dest, args.community_manager)
+        self.assertEqual(sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()),
+                         ["LICENSES/ModAVD-NuxtUI-NOTICE.txt", release.COMMUNITY_EXE, "ModAVD.exe",
+                          "tools/modavd-bridge.ps1", "tools/modavd.exe"])
+        self.assertEqual((dest / release.COMMUNITY_EXE).read_bytes(), b"nuxt")
+        self.assertEqual((dest / release.COMMUNITY_NOTICE).read_bytes(), "Copyright 社区\n".encode())
+        self.assertEqual((dest / "tools/modavd.exe").read_bytes(), b"cli")
+        # not checked by public_sources, or the ZIP replaced after it was checked: refused
+        with self.assertRaisesRegex(ValueError, "was not checked"):
+            release.copy_public_files({**own, "community": None}, args.manager, root / "tree2", args.community_manager)
+        with zipfile.ZipFile(zip_path, "w") as z:
+            z.writestr(release.COMMUNITY_EXE, b"other")
+            z.writestr("NOTICE", "Copyright 社区\n".encode())
+        with self.assertRaisesRegex(ValueError, r"ModAVD-NuxtUI\(beta\)\.exe in .* changed since it was checked"):
+            release.copy_public_files(own, args.manager, root / "tree3", args.community_manager)
 
     def test_license_package_needs_agpl_full_text(self):
         package = self.folder()
