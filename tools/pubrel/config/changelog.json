@@ -1,5 +1,38 @@
 [
   {
+    "version": "v0.46.0",
+    "build": "0.46.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "整包附带社区版管理器 ModAVD-NuxtUI(beta).exe（社区维护，非官方） (#440)"
+      ],
+      "变更": [
+        "Windows 10 上的实例也支持 AVX 等指令集了 (#439)"
+      ],
+      "修复": [
+        "Windows 10 搭配 AMD 处理器时，部分游戏帧率很低的问题已修复 (#439)",
+        "无头准备阶段未装好执行桥时，补开的带窗口实例会再尝试安装一次 (ModAVD/ModAVDManager#282)",
+        "InstallerX 部署中断后实例起不来时，可关机后恢复原版安装器，用户数据保留 (ModAVD/ModAVDManager#280)",
+        "截图不再偶尔拿到上下两半来自不同画面的撕裂帧 (ModAVD/ModAVD#431)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "The package now includes the community manager ModAVD-NuxtUI(beta).exe (maintained by the community, not official) (#440)"
+      ],
+      "Changed": [
+        "Instances on Windows 10 now support AVX and related instruction sets (#439)"
+      ],
+      "Fixed": [
+        "Fixed very low frame rates in some games on Windows 10 with AMD processors (#439)",
+        "If headless setup leaves the execution bridge pending, the follow-up windowed boot makes one more install attempt (ModAVD/ModAVDManager#282)",
+        "An instance stuck after an interrupted InstallerX deployment can be recovered while shut down, keeping user data (ModAVD/ModAVDManager#280)",
+        "Screenshots no longer occasionally come out torn, with the top and bottom from different frames (ModAVD/ModAVD#431)"
+      ]
+    }
+  },
+  {
     "version": "v0.45.0",
     "build": "0.45.0",
     "min_automas": "5.9.0-beta.1",
