@@ -14,14 +14,6 @@
       "note": "修改是模拟器源码补丁（没有 PR；WHPX 给客体不变 TSC、Windows 10 也保留 XSAVE），随 0.46.0 重编的模拟器一起发。"
     },
     {
-      "issue": 431,
-      "prs": [
-        "ModAVDExtras#37"
-      ],
-      "kind": "close",
-      "note": "模拟器那一半（写帧时按序号标「正在写」）是源码补丁（没有 PR），随 0.46.0 重编的模拟器一起发。"
-    },
-    {
       "issue": 418,
       "prs": [
         "ModAVDManager#280"
