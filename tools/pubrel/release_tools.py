@@ -212,6 +212,9 @@ FRAGMENT_REPOS = (("repository", "ModAVD", "", None),
                   ("extras_repo", "ModAVDExtras", "ModAVD/ModAVDExtras", (EXTRAS_VERSION_FILE, EXTRAS_VERSION_RE)),
                   ("ime_repo", "ModAVDHostIME", "ModAVD/ModAVDHostIME", None),
                   ("kernelsu_repo", "ModAVDKernelSU", "ModAVD/ModAVDKernelSU", None))
+# Next to changelog.json: {"v0.45.0": {"ModAVD": ["262-installer.feat.md"]}}, the changelog.d files a release holds
+# back (the feature is not in that release), by repository name of FRAGMENT_REPOS (ModAVD#354; new_fragments).
+HELD_FILE = "changelog-held.json"
 COMPONENT_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 # ModAVDKernelSU: the module the manager downloads is pinned in its profile (tag, file, size, SHA-256); the repository
 # has only main, and a release tag v0.N.P goes on a commit of main whose targets.json pins the same module.
@@ -484,7 +487,7 @@ def fragment_blobs(repo, ref):
     return blobs
 
 
-def new_fragments(repo, commit, prefix, version=None):
+def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None):
     """([(category, Chinese item, English item), ...] by file name, the previous release's tag or None) for the
     changelog.d files `commit` (released as `version`, None when not known) has and the previous release
     (previous_release) did not have. The items are the file's two lines; a line that names no issue or pull request
@@ -492,13 +495,25 @@ def new_fragments(repo, commit, prefix, version=None):
     `(<prefix>#N)`.
     A file the previous release had is not announced again, so a later change takes a new name: one whose Chinese line
     differs from then is refused, like a file that is not a valid fragment. Its English line may be added or changed
-    (files released when they had only the Chinese line got one later)."""
+    (files released when they had only the Chinese line got one later).
+    held ({"v0.45.0": [file name, ...]}, this repository's part of changelog-held.json, ModAVD#354): files a release
+    held back (the feature is not in it). They stay in changelog.d on the release branch, so merging it back to main
+    takes nothing away; this version leaves out the ones held for it, and a file the previous release held counts as
+    new now (it was in that release's tree but not in its notes). hold_for: the ModAVD release tag whose held files
+    are left out (default v<version>; the host IME is collected without a version)."""
+    held = held or {}
+    hold_for = hold_for or ("v" + version if version else None)
     commit = git(repo, "rev-parse", "--verify", "--quiet", commit + "^{commit}")
     since = previous_release(repo, commit, version, component="ime" if prefix == "ModAVD/ModAVDHostIME" else None)
     now, before = fragment_blobs(repo, commit), (fragment_blobs(repo, since) if since else {})
+    for name in held.get(since, []) if since else []:
+        before.pop(name, None)
+    holding = set(held.get(hold_for, [])) if hold_for else set()
     blob = lambda name, ref: run("git", "-C", repo, "--no-optional-locks", "cat-file", "blob", ref[name])
     items, bad = [], []
     for name in sorted(now):
+        if name in holding:
+            continue
         if name in before:
             if before[name] != now[name] and checks.fragment_first_line(blob(name, before)) != checks.fragment_first_line(blob(name, now)):
                 bad.append(f"{checks.FRAGMENT_DIR}/{name}: 中文那一行和已经发过的 {since} 不同，新的改动要另起一个文件 / "
@@ -641,18 +656,50 @@ def collect_command(args):
     component checkouts (--manager-repo, --extras-repo, --ime-repo at upstream's --release-branch); --note adds a
     hand-written 说明 item (with its English --note-en), --min-automas sets the AUTO-MAS version."""
     version = public_version(args)
-    changes = {}
+    held_path = Path(args.changelog).with_name(HELD_FILE)
+    held = load(held_path) if held_path.is_file() else {}
+    tag = "v" + version
+    given = getattr(args, "hold", None) or []
+    if given:
+        held = {k: v for k, v in held.items() if k != tag}
+        wanted = {}
+        for item in given:
+            if item == "none":
+                continue
+            repo_name, sep, file_name = item.partition(":")
+            if not sep or repo_name not in {n for _, n, _, _ in FRAGMENT_REPOS} or "/" in file_name or not file_name:
+                raise ValueError(f"--hold 写成 <仓库>:<changelog.d 里的文件名>，仓库是 "
+                                 f"{', '.join(n for _, n, _, _ in FRAGMENT_REPOS)}：{item} / --hold takes "
+                                 f"<repository>:<file name in changelog.d>")
+            wanted.setdefault(repo_name, []).append(file_name)
+        if wanted:
+            held[tag] = {k: sorted(set(v)) for k, v in sorted(wanted.items())}
+    holding = held.get(tag, {})
+    changes, seen = {}, {}
     for name, repo, commit, prefix, released_as in collect_sources(args, version):
-        items, since = new_fragments(repo, commit, prefix, released_as)
+        mine = {t: v[name] for t, v in held.items() if name in v}
+        seen[name] = set(fragment_blobs(repo, git(repo, "rev-parse", "--verify", "--quiet", commit + "^{commit}")))
+        items, since = new_fragments(repo, commit, prefix, released_as, mine, tag)
+        if holding.get(name):
+            print(f"{name}: held back for {tag} (changelog-held.json): " + ", ".join(holding[name]))
         for category, zh, en in items:
             changes.setdefault(category, []).append((zh, en))
         silent = commits_without_fragment(repo, since, commit)
         print(f"{name} since {since or 'the beginning'}: {len(items)} new {checks.FRAGMENT_DIR} files, "
               f"{len(silent)} commits without one" + "".join(f"\n    {subject}" for subject in silent[:30])
               + (f"\n    ... {len(silent) - 30} more" if len(silent) > 30 else ""))
+    missing = [f"{r}:{f}" for r, files in holding.items() for f in files if f not in seen.get(r, set())]
+    if missing:
+        raise ValueError(f"要不带的说明文件这一版没有（仓库没在汇总里，或文件名写错）：{', '.join(missing)} / held files that are "
+                         f"not in this release: {', '.join(missing)}")
     known = ... if args.min_automas is None else (None if args.min_automas == "none" else args.min_automas)
     entry = collect_changelog(args.changelog, version, build_number(args.build), changes, args.note, known,
                               getattr(args, "note_en", None))
+    if given:
+        if held:
+            save(held_path, {k: held[k] for k in sorted(held, key=checks.version_key, reverse=True)})
+        elif held_path.is_file():
+            held_path.unlink()
     print(f"\n{Path(args.changelog).name}: v{version}\n\n{render_changes(entry['changes'])}\n\n"
           f"{render_changes_en(entry['changes_en'])}")
 
@@ -1467,6 +1514,34 @@ def chain_edit_command(args):
         new = bump_version_text(args.component, text, args.version)
     path.write_bytes(new.encode("utf-8"))
     print(f"{path}: {args.component} -> {args.version or args.kernelsu_pin}")
+
+
+# Scripts each component repository carries as a byte-for-byte copy of ModAVD main's (its CI "Shared scripts are
+# ModAVD's" job fails otherwise; 0.44.1 hit it three times on the release branches, ModAVD#354).
+SHARED_SCRIPTS = ("scripts/privacy.py", "scripts/repo_checks.py", "scripts/test_repo_checks.py")
+
+
+def chain_sync(modavd, worktree, ref="refs/remotes/upstream/main"):
+    """Copy SHARED_SCRIPTS from `ref` of the ModAVD checkout `modavd` into the component `worktree` where its copy (at
+    HEAD) is another blob; a script the component does not carry is left out. Returns the paths written."""
+    written = []
+    for rel in SHARED_SCRIPTS:
+        try:
+            have = git(worktree, "rev-parse", "--verify", "--quiet", f"HEAD:{rel}")
+        except RuntimeError:
+            continue
+        want = git(modavd, "rev-parse", "--verify", "--quiet", f"{ref}:{rel}")
+        if have != want:
+            data = subprocess.run(["git", "-C", str(modavd), "cat-file", "blob", want], capture_output=True, check=True).stdout
+            (Path(worktree) / rel).write_bytes(data)
+            written.append(rel)
+    return written
+
+
+def chain_sync_command(args):
+    """`chain-sync --repository <ModAVD checkout> --sums <component worktree>`: chain_sync against upstream/main."""
+    for rel in chain_sync(args.repository, args.sums):
+        print(f"{rel}: copied from ModAVD upstream/main")
 
 
 def component_notes(component, version, sums_text):
@@ -2811,7 +2886,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "component-notes", "next-version", "chain-plan", "chain-edit",
-                                            "community-check"])
+                                            "chain-sync", "community-check"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
@@ -2824,6 +2899,8 @@ def main():
     parser.add_argument("--note", action="append", default=[])
     # changelog-collect: the English of each --note, in the same order
     parser.add_argument("--note-en", action="append", default=[])
+    # changelog-collect: <repository>:<changelog.d file> this release holds back (ModAVD#354); "none" clears; repeatable
+    parser.add_argument("--hold", action="append", default=[])
     # release/<X>.<Y> of the ModAVD version: the manager and the extras library may be at the head of this branch
     # before their tags exist
     parser.add_argument("--release-branch")
@@ -2849,7 +2926,7 @@ def main():
                 "sources": sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
                 "privacy-release": privacy_release, "changelog-collect": collect_command,
                 "component-notes": component_notes_command, "next-version": next_version_command,
-                "chain-plan": chain_plan_command, "chain-edit": chain_edit_command,
+                "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
                 # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
                 "community-check": lambda a: print(json.dumps(community_release(a.community_manager)))}
     try:

@@ -32,6 +32,18 @@ mas30、mas32 是旧写法 `v37.2.10-masN`，保持不变，算作 `0.N.0`；`0.
 - 补丁版 `0.<N>.<P>` 接着在 `release/0.<N>` 上做。
 - 发完以后，每个仓库开 PR 把 `release/0.<N>` 并回 main。
 
+## 发版链（一条命令）
+
+从改组件版本号到开好本仓库的发版 PR，由一条命令做（[#354](https://github.com/ModAVD/ModAVD/issues/354)）：
+
+```powershell
+pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.<N> [-Note <说明> -NoteEn <英文>] [-Hold <仓库>:<changelog.d 文件名>]
+```
+
+它依次做：`chain-components.ps1 -Apply` 改组件版本号、开 PR；等检查过了用合并提交合；给这一版重发的组件出产物（管理器本机 `build.ps1` + `mkzip`；截图库取发版分支头那个提交的 CI，要的任务没成功先重跑一次，还不行就停下说明；输入法本机正式签名），开 PR 写组件的 `release/<版本>.SHA256SUMS.txt` 和 `release/<版本>.md`、合掉；在本仓库的 `release-prep/<版本>` 上汇总更新内容、把输入法的哈希钉进 `components.SHA256SUMS.txt`；`release.ps1` 打包（输入记成指纹，任何一项变了才重打，比如组件发版分支上改了更新说明）；在本机回放三个源码仓库的 `release/0.<N>` 和 tag；按 issue 时间线找修它的 PR、写发布清单；拼两个发版提交；推 fork、开发版 PR。停下以后照提示处理再跑同一条命令，做过的跳过。
+
+只在这几处等人：输入法签名密钥没配、`BASE.md` 的「发布前填写」、找不到修它的 PR 的 issue（写进 `-IssuesFile`）、检查没过或合并被拦。回归过了合发版 PR，再由维护者跑发布脚本。阶段、参数和试跑见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版链」。下面「发版前」「生成和核对」里组件、汇总、打包、发版提交那几步就是它内部做的，单独跑时照那里。
+
 ## 发版前
 
 - [ ] 确定构建号、已提交的待编译源码、对应 manifest、补丁基准及第三方组件来源。更新许可证声明。
@@ -40,7 +52,7 @@ mas30、mas32 是旧写法 `v37.2.10-masN`，保持不变，算作 `0.N.0`；`0.
 - [ ] **在测试机上跑回归**：启动/关机、WHPX、GLES/GuestAngle、MAA/MaaFW 共享内存截图与点击、已有游戏及相关修复；记录结果。运行器和套件在 [ModAVDE2E](https://github.com/ModAVD/ModAVDE2E)，改了什么跑什么（`-Scope`），先 `-DryRun` 看会跑哪些项；结果表 `results.md` 自己留着，不进 Release 说明。计划内关闭实例先执行 `adb -P <独立端口> -s emulator-<实例端口> shell sync`，再 `emu kill`。
 - [ ] **回归做完后，把这一版的回归结果（性能为主）整理成文档站「[测试结果](https://modavd.github.io/guide/test-results)」页的一节**：开 [modavd.github.io](https://github.com/ModAVD/modavd.github.io) 的 PR（页面是该仓库的 `docs/guide/test-results.md` 和英文的 `docs/en/guide/test-results.md`，在最前面加这一版的一节，写法照已有的几节），发布后再合。
 - [ ] 「更新内容」和英文的「What's new」不手写，从各 PR 带的说明文件（两行：先中文、再英文）汇总：`pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version <版本>` 把四个仓库 `changelog.d` 里上一版以后新加的文件每个写成一条中文、一条英文，进 `tools/pubrel/config/changelog.json` 最前面本版那一条。它同时列出没带说明文件的提交，过一眼有没有漏的；漏了就补一个文件再跑。用法见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版」。
-- [ ] 跑 `tools/pubrel/chain-components.ps1`（见「发版分支」），合掉它开的 PR；按它最后打印的「之后要人做的」给每个重发的组件补 `release/<版本>.SHA256SUMS.txt` 和 `release_tools.py component-notes` 生成的 `release/<版本>.md`（管理器本机 `build.ps1 mkzip`，截图库取 CI 产物，输入法本机签名）。
+- [ ] 跑 `tools/pubrel/release-chain.ps1`（见「发版链」）：组件改版本号和合 PR、组件产物和校验表、更新内容汇总、打包、发版提交、发版 PR 都由它做。不用它时：`tools/pubrel/chain-components.ps1`（见「发版分支」）改版本号，合掉它开的 PR，再给每个重发的组件补 `release/<版本>.SHA256SUMS.txt` 和 `release_tools.py component-notes` 生成的 `release/<版本>.md`（管理器本机 `build.ps1 mkzip`，截图库取 CI 产物，输入法本机签名）。
 - [ ] 汇总完看长度：`python -I tools/pubrel/release_tools.py notes-budget --build 0.42 [--sdk <SDK根目录>]` 报出机读行（限 8000 字，从本版往前带 `changelog.json` 的改动，最多 10 版，放不下的旧版自动不带）和分隔行以上的公告（限 4000 字）各多长，超了就报错，过了 90% 会提醒。`release.ps1` 的预检也查这一项，不用等到第 7 步。
 - [ ] 怎么更新、已知问题不写进 Release 说明：新发现的问题建 issue、打上 `bug`；这一版有要用户动手的事（比如更新前要先关实例），用 `collect-changelog.ps1 -Note` 写成一条「说明」，英文用 `-NoteEn` 一起给。
 
