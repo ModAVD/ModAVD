@@ -1,0 +1,59 @@
+{
+  "version": "0.47.1",
+  "manager": "0.47.1",
+  "components": {
+    "extras": "0.46.0",
+    "ime": "0.46.0",
+    "kernelsu": "0.46.0"
+  },
+  "issues": [
+    {
+      "issue": 427,
+      "prs": [
+        "ModAVDManager#292"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 429,
+      "prs": [
+        "ModAVDManager#292"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 453,
+      "prs": [
+        "ModAVDManager#307"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 461,
+      "prs": [
+        "ModAVDManager#309"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 462,
+      "prs": [
+        "ModAVDManager#305"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 463,
+      "prs": [
+        "ModAVDManager#306"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}
