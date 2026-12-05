@@ -686,8 +686,9 @@ function Write-Plan([object[]]$sources, [object[]]$issues) {
 
 # 发版提交：打包带出的改动一个；补丁系列、BASE.md、release/<版本>.* 一个。BASE.md 的「发布前填写」要读补丁来写，有就停
 function Write-ReleaseCommits {
-    $paths = @('manifests', 'incoming' | Where-Object { (Test-Path -LiteralPath (Join-Path $Wt $_)) -or (Try-Git $Wt ls-tree -d HEAD $_) })
-    Invoke-Git $Wt add -A '--' @paths | Out-Null
+    # 按暂存区挑，不按 HEAD：release.ps1 收录 incoming/ 时已经 git rm 了，目录和暂存区里都没有它，git add 会报 pathspec 不匹配
+    $paths = @('manifests', 'incoming' | Where-Object { (Test-Path -LiteralPath (Join-Path $Wt $_)) -or (Try-Git $Wt ls-files '--' $_) })
+    if ($paths) { Invoke-Git $Wt add -A '--' @paths | Out-Null }
     if (Invoke-Git $Wt diff --cached --name-only) {
         Invoke-Git $Wt commit -q -m "发版：ModAVD $Version 打包带出的改动" | Out-Null
         Ok "提交 $(Invoke-Git $Wt rev-parse --short=12 HEAD)：打包带出的改动（$((Invoke-Git $Wt show --name-only --format= HEAD) -join '、')）"
