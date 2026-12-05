@@ -1,5 +1,68 @@
 [
   {
+    "version": "v0.47.0",
+    "build": "0.47.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "可在 Windows 标题栏编辑键鼠映射、另存启用或停用的快照，并使用导入的雷电默认方向盘 (#405)",
+        "设置页集中显示版本和更新进度，支持加密保存 GitHub token (ModAVD/ModAVDManager#294)",
+        "关机实例的代理对话框沿用最近一次应用名单 (ModAVD/ModAVDManager#286)",
+        "从 MuMu 或雷电导入游戏时，可覆盖更新已安装的游戏和同名资源 (ModAVD/ModAVD#437)",
+        "离线管理、导入和导出按键方案。窗口编辑保存到所属实例，命令行支持校验、替换和撤销替换 (ModAVD/ModAVDManager#270)",
+        "支持从雷电固定横屏方案导入默认方向盘 (ModAVD/ModAVDManager#270)",
+        "可从本机雷电安装中选择按键方案，预览后导入副本 (ModAVD/ModAVDManager#270)",
+        "预览雷电按键方案，导入可转换的字母、数字和空格按住操作 (ModAVD/ModAVDManager#270)"
+      ],
+      "变更": [
+        "精简实例卡片布局并让画面区域承担主要操作 (ModAVD/ModAVDManager#285)"
+      ],
+      "修复": [
+        "截图（MAA 等工具、管理器卡片画面）不再偶尔拿到上下错位的撕裂帧 (#431)",
+        "新建实例首次开机最多等 10 分钟，给慢电脑留足初始化时间 (ModAVD/ModAVD#393)",
+        "从模拟器导入游戏时区分同一台电脑上的多个 MuMu 安装 (ModAVD/ModAVDManager#291)",
+        "开机途中收到关机请求时取消开机任务，避免误报已就绪或启动失败 (ModAVD/ModAVDManager#297)",
+        "修复彻底移除 KernelSU 时检查模块镜像失败后可能导致下次开机回放数据盘日志的问题 (ModAVD/ModAVDManager#281)",
+        "从托盘退出时关闭当前根目录的管理器窗口，并恢复被隐藏的实例窗口 (ModAVD/ModAVDManager#293)",
+        "关机中不再保留可能过时的卡片画面 (ModAVD/ModAVDManager#283)",
+        "管理器新建竖屏按键方案时按实例画布预填模拟器的旋转角度 (ModAVD/ModAVDManager#270)",
+        "雷电导入会跳过与方向盘或组合键冲突的按键，并支持已验证的两点按住映射 (ModAVD/ModAVDManager#270)"
+      ],
+      "移除": [
+        "移除实例菜单中重复的磁盘回收和磁盘占用入口 (ModAVD/ModAVDManager#284)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Edit keymaps in the Windows title bar, save enabled or disabled snapshots, and use imported LDPlayer joysticks (#405)",
+        "Settings shows update versions and progress and supports saving an encrypted GitHub token (ModAVD/ModAVDManager#294)",
+        "Reuse the latest observed app list in the proxy dialog for stopped instances (ModAVD/ModAVDManager#286)",
+        "Imports from MuMu or LDPlayer can now update installed games and overwrite matching resource files (ModAVD/ModAVD#437)",
+        "Manage, import and export keymaps offline. Save edits to the owning instance. Validate, replace and undo via the CLI (ModAVD/ModAVDManager#270)",
+        "Import default directional wheels from fixed-landscape LDPlayer profiles (ModAVD/ModAVDManager#270)",
+        "Choose a keymap from a local LDPlayer installation, preview it, and import a copy (ModAVD/ModAVDManager#270)",
+        "Preview LDPlayer profiles and import supported letter, digit, and Space holds (ModAVD/ModAVDManager#270)"
+      ],
+      "Changed": [
+        "Streamline instance cards and make the screen area the primary action (ModAVD/ModAVDManager#285)"
+      ],
+      "Fixed": [
+        "Screenshots (MAA and other tools, manager card previews) no longer occasionally get torn frames (#431)",
+        "New instances get up to 10 minutes for their first boot on slower PCs (ModAVD/ModAVD#393)",
+        "Game import distinguishes multiple MuMu installations on the same PC (ModAVD/ModAVDManager#291)",
+        "Shutting down during boot cancels startup instead of showing a false success or launch failure (ModAVD/ModAVDManager#297)",
+        "Fixed data-disk journal replay on the next boot when the module image check failed during a full KernelSU removal (ModAVD/ModAVDManager#281)",
+        "Tray exit closes this root's manager windows and restores hidden instance windows (ModAVD/ModAVDManager#293)",
+        "Clear a possibly stale card frame while an instance is shutting down (ModAVD/ModAVDManager#283)",
+        "New portrait keymaps default to the emulator rotation for the instance’s display canvas (ModAVD/ModAVDManager#270)",
+        "LDPlayer import skips keys shared with directional wheels or chords and supports verified two-point holds (ModAVD/ModAVDManager#270)"
+      ],
+      "Removed": [
+        "Remove the redundant disk reclaim and disk usage entries from instance menus (ModAVD/ModAVDManager#284)"
+      ]
+    }
+  },
+  {
     "version": "v0.46.0",
     "build": "0.46.0",
     "min_automas": "5.9.0-beta.1",
