@@ -213,14 +213,18 @@ function Wait-PrChecks([string]$full, [int]$number) {
         Start-Sleep -Seconds $PollSeconds
     }
 }
-# 合一个 PR（合并提交）；被权限拦下就把命令交给人
-function Merge-Pr([string]$full, [int]$number) {
+# 合一个 PR（合并提交）；被权限拦下就把命令交给人。给了 $expectHead（核过的那个头）就只合它：PR 的头变了就停，不换成新头
+function Merge-Pr([string]$full, [int]$number, [string]$expectHead = '') {
     $pr = Get-GhJson pr view $number --repo $full --json 'state,headRefOid,mergeCommit,url'
+    if ($expectHead -and $pr.headRefOid -ne $expectHead) {
+        Stop-Chain "$($pr.url) 的头是 $($pr.headRefOid.Substring(0, 12))，不是核过的 $($expectHead.Substring(0, 12))（中间有人推过）：看一眼再跑"
+    }
     if ($pr.state -eq 'MERGED') { Ok "$($pr.url) 已经合了"; return }
     if ($pr.state -ne 'OPEN') { Stop-Chain "$($pr.url) 是 $($pr.state)，不是开着的" }
     if ($DryRun) { Note "（试跑，不合）$($pr.url)"; return }
     Wait-PrChecks $full $number
-    $cmd = @('pr', 'merge', "$number", '--repo', $full, '--merge', '--match-head-commit', $pr.headRefOid)
+    $sha = if ($expectHead) { $expectHead } else { $pr.headRefOid }
+    $cmd = @('pr', 'merge', "$number", '--repo', $full, '--merge', '--match-head-commit', $sha)
     & $GhExe @cmd
     if ($LASTEXITCODE) { Stop-Chain "合 $($pr.url) 失败（权限或规则拦下就由你合）：gh $($cmd -join ' ')" }
     # 有合并队列的分支上 gh 只是排进队列（或开自动合并）：等它真合了
@@ -433,7 +437,7 @@ function Publish-ComponentFiles([string]$k, [string]$head, $art) {
             Stop-Chain "$($o.url) 还开着，但它不是直接在发版分支头 $($head.Substring(0, 12)) 上，或者内容和这次的产物不一样：看一眼，关掉它再跑"
         }
         Ok "$($c.Name)：沿用开着的 $($o.url)（基线和内容都和这次一样）"
-        Merge-Pr $full $o.number
+        Merge-Pr $full $o.number $o.headRefOid
         return
     }
     if ($DryRun) { Note "（试跑，不推、不开 PR、不合）$full $branch → $ReleaseBranch"; return }
@@ -448,7 +452,7 @@ function Publish-ComponentFiles([string]$k, [string]$head, $art) {
         $pr = Find-Pr $full $branch $ReleaseBranch $fork
         if (-not $pr) { Stop-Chain "开了 $full 的 PR 却找不到它（$branch）" }
     }
-    Merge-Pr $full $pr.number
+    Merge-Pr $full $pr.number ("$(Invoke-Git $wt rev-parse HEAD)".Trim())
 }
 
 # ModAVD 的发版 worktree：分支 release-prep/<版本>，从 upstream 的 release/0.<N>（没有就从 main 头）；那条分支前进了就并进来
