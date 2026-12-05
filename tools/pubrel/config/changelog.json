@@ -1,5 +1,40 @@
 [
   {
+    "version": "v0.47.1",
+    "build": "0.47.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "Windows 画面弹窗直接绘制共享内存帧，支持 2–30 帧/秒，默认 15 帧/秒 (ModAVD/ModAVDManager#292)"
+      ],
+      "变更": [
+        "管理器的卡片缩略图和画面弹窗统一使用共享内存截图 (ModAVD/ModAVDManager#292)",
+        "更新时自动关掉 AI 助手开着的 modavd mcp，不用再手动关 (ModAVD/ModAVD#461)",
+        "实例卡片标记改成细框、无底色，ADB 改成字母 A；鼠标操作不再出现焦点框；名称提示不再写编号 (ModAVD/ModAVDManager#305)",
+        "卡片视图不再显示开机中等状态标签，开机失败时点画面区查看原因 (ModAVD/ModAVDManager#306)"
+      ],
+      "修复": [
+        "问题包里的 mas-avd.json 去不掉应用清单时不再附上，避免清单泄露 (ModAVD/ModAVDManager#302)",
+        "更新源选 Mirror 酱时，查更新失败会同时显示 Mirror 酱的原因，不再只报 GitHub token 失效 (ModAVD/ModAVD#453)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "The Windows screen viewer draws shared-memory frames directly and supports 2–30 fps, with a default of 15 fps (ModAVD/ModAVDManager#292)"
+      ],
+      "Changed": [
+        "Manager thumbnails and the screen viewer use shared-memory capture (ModAVD/ModAVDManager#292)",
+        "Updating now stops the modavd mcp servers an AI assistant left running; no need to close them first (ModAVD/ModAVD#461)",
+        "Card marks get thin frames, ADB is the letter A, focus rings are keyboard-only, and the name tooltip drops the index (ModAVD/ModAVDManager#305)",
+        "Cards no longer show a status label; for a failed boot, click the screen for the reason (ModAVD/ModAVDManager#306)"
+      ],
+      "Fixed": [
+        "A diagnostics report now leaves out mas-avd.json when its app list cannot be removed, so the list no longer leaks (ModAVD/ModAVDManager#302)",
+        "With MirrorChyan as the update source, a failed check shows MirrorChyan's reason, not just an expired GitHub token (ModAVD/ModAVD#453)"
+      ]
+    }
+  },
+  {
     "version": "v0.47.0",
     "build": "0.47.0",
     "min_automas": "5.9.0-beta.1",
