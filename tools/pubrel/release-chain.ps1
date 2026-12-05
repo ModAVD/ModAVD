@@ -617,6 +617,12 @@ function Invoke-Replay {
     , $sources
 }
 
+# 这次打包导出的一个补丁目录：新目录在 patches\ 下；发版分支里已经有的（比如提交以后重打包）release.ps1 导出到 work\patches-reused\
+function Get-PatchExport([string]$dir) {
+    foreach ($p in (Join-Path $Output "patches\$dir"), (Join-Path $Output "work\patches-reused\$dir")) { if (Test-Path -LiteralPath $p) { return $p } }
+    Stop-Chain "打包输出 $Output 里没有 $dir 的补丁（patches\ 和 work\patches-reused\ 下都没有）"
+}
+
 # 这一版关的 issue：带 0-pending-release 的（或 -IssueNumbers），逐个从时间线找修它的、已合的 PR（ModAVD 和组件仓库，去掉发版 PR），
 # 找不到就在新补丁目录的提交说明里找「ModAVD/ModAVD#N」（模拟器源码补丁没有 PR）；-IssuesFile 里写了的按它的
 function Find-Issues([object[]]$sources) {
@@ -628,10 +634,11 @@ function Find-Issues([object[]]$sources) {
     if ($override.Count) { Note "按 $IssuesFile 的：$(($override.Keys | Sort-Object | ForEach-Object { "#$_" }) -join '、')" }
     $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
     $patchText = (@($sources | Where-Object { -not ($prevSeries | Where-Object dir -eq $_.Dir) } | ForEach-Object {
-                Get-ChildItem -LiteralPath (Join-Path $Output "patches\$($_.Dir)") -Filter *.patch | ForEach-Object { [IO.File]::ReadAllText($_.FullName) } }) -join "`n")
+                Get-ChildItem -LiteralPath (Get-PatchExport $_.Dir) -Filter *.patch | ForEach-Object { [IO.File]::ReadAllText($_.FullName) } }) -join "`n")
     $repos = @('ModAVD', 'ModAVDManager', 'ModAVDExtras', 'ModAVDHostIME', 'ModAVDKernelSU')
     $out = @(); $missing = @()
-    foreach ($n in @($nums | Sort-Object -Unique)) {
+    # gh 给的号是 Int64，$override 的键是 Int32：ContainsKey 按类型比，先都转成 [int]
+    foreach ($n in @($nums | ForEach-Object { [int]$_ } | Sort-Object -Unique)) {
         if ($override.ContainsKey($n)) { $out += , $override[$n]; Note "#$n：按 $IssuesFile"; continue }
         $issue = Get-GhJson issue view $n --repo "$Org/ModAVD" --json 'state,title'
         $kind = if ($issue.state -eq 'CLOSED') { 'comment' } else { 'close' }
@@ -706,9 +713,10 @@ function Write-ReleaseCommits {
     Copy-Item -LiteralPath (Join-Path $Output 'patches\series.json') -Destination (Join-Path $Wt 'patches\series.json') -Force
     foreach ($d in $newDirs) {
         $dst = Join-Path $Wt "patches\$d"
+        $src = Get-PatchExport $d
         if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
         New-Item -ItemType Directory -Force (Split-Path $dst -Parent) | Out-Null
-        Copy-Item -LiteralPath (Join-Path $Output "patches\$d") -Destination $dst -Recurse
+        Copy-Item -LiteralPath $src -Destination $dst -Recurse
     }
     New-Item -ItemType Directory -Force (Join-Path $Wt 'release') | Out-Null
     foreach ($pair in @(@('release-notes.md', "$Version.md"), @('SHA256SUMS.txt', "$Version.SHA256SUMS.txt"), @('release-assets.json', "$Version.assets.json"),
