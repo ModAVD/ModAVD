@@ -25,12 +25,12 @@ release-chain.ps1：发版链从「改组件版本号」到「开好 ModAVD 发�
   7. issues：带 0-pending-release 的 issue 逐个找修它的 PR（issue 时间线里引用它、已合的组件和 ModAVD PR，去掉发版 PR），
      找不到 PR 的在这一版新补丁的提交说明里找；都找不到就停，写进 -IssuesFile 再跑。写发布清单 <WorkRoot>\publish-<版本>.psd1。
   8. release-commit：打包带出的改动（manifests、收录的 incoming）一个提交；补丁系列、BASE.md、release/<版本>.*（说明、两份
-     校验表、assets、release-pr.ps1 生成的 issues.json）一个提交。BASE.md 里新补丁的「发布前填写」只能人写：有就停在这里，
+     校验表、assets、release-pr.ps1 生成的 issues.json）一个提交。BASE.md 里新补丁的「发布前填写」（许可证、做了什么）要读补丁来写：有就停在这里，
      在 worktree 里写好再跑（写过的不会被盖掉）。
   9. pr：推 release-prep/<版本> 到 fork（只快进），开 ModAVD 的发版 PR（进 release/0.<N>，标签 enhancement），正文用私有规则扫过 0 失败
      才发；把 PR 号和头写进清单，正文加 Reviewed-Head 一行。
 
-只在这几处停下等人：输入法签名密钥没配、BASE.md 的「发布前填写」、找不到修它的 PR 的 issue、检查没过或合并被拦。
+只在这几处停下：输入法签名密钥没配、检查没过或合并被拦；BASE.md 的「发布前填写」、找不到修它的 PR 的 issue（这两种由跑这条链的人或代理补上再跑）。
 不发 Release、不打 tag、不推 upstream（发布照旧是 publish-release.ps1，由维护者跑）。
 -DryRun：什么都不离开本机，不推、不开 PR、不合、不改 GitHub（要做的打出来）；组件只看发版分支上已有的东西，产物照样本机编、
   签名、下载 CI 产物来核对；本机的 worktree、打包输出、源码仓库回放照做（源码仓库给 -SrcRoot 指到试跑用的副本）。
@@ -657,7 +657,7 @@ function Write-Plan([object[]]$sources, [object[]]$issues) {
     Import-PowerShellDataFile -LiteralPath $PlanPath | Out-Null
 }
 
-# 发版提交：打包带出的改动一个；补丁系列、BASE.md、release/<版本>.* 一个。BASE.md 的「发布前填写」只能人写，有就停
+# 发版提交：打包带出的改动一个；补丁系列、BASE.md、release/<版本>.* 一个。BASE.md 的「发布前填写」要读补丁来写，有就停
 function Write-ReleaseCommits {
     $paths = @('manifests', 'incoming' | Where-Object { (Test-Path -LiteralPath (Join-Path $Wt $_)) -or (Try-Git $Wt ls-tree -d HEAD $_) })
     Invoke-Git $Wt add -A '--' @paths | Out-Null
@@ -670,7 +670,7 @@ function Write-ReleaseCommits {
     $newDirs = @($dirs.Values | ForEach-Object { $_.dir } | Where-Object { $d = $_; -not ($prevSeries | Where-Object dir -eq $d) })
     $baseMd = Join-Path $Wt 'patches\BASE.md'
     $baseText = [IO.File]::ReadAllText($baseMd, $Utf8)
-    # 人在 worktree 里填过的 BASE.md 不盖掉：新目录都已经写进去了就不再拷
+    # 在 worktree 里填过的 BASE.md 不盖掉：新目录都已经写进去了就不再拷
     if (@($newDirs | Where-Object { -not $baseText.Contains("``$_``") })) { Copy-Item -LiteralPath (Join-Path $Output 'patches\BASE.md') -Destination $baseMd -Force }
     Copy-Item -LiteralPath (Join-Path $Output 'patches\series.json') -Destination (Join-Path $Wt 'patches\series.json') -Force
     foreach ($d in $newDirs) {
@@ -688,7 +688,7 @@ function Write-ReleaseCommits {
     if ($LASTEXITCODE) { Stop-Chain "release-pr.ps1 返回 $LASTEXITCODE" }
     $ph = @(Select-String -LiteralPath $baseMd -SimpleMatch $Placeholder)
     if ($ph) {
-        Stop-Chain "$baseMd 里还有 $($ph.Count) 处「$Placeholder」（第 $(($ph.LineNumber) -join '、') 行）：新补丁的许可证、各做了什么只能人写。照上面几行的写法在这个文件里写好（不用提交）"
+        Stop-Chain "$baseMd 里还有 $($ph.Count) 处「$Placeholder」（第 $(($ph.LineNumber) -join '、') 行）：读 patches 下这一版新补丁和它们所改文件的文件头，照上面几行的写法写上许可证、各做了什么（不用提交）再跑"
     }
     Invoke-Git $Wt add -A '--' patches release | Out-Null
     if (Invoke-Git $Wt diff --cached --name-only) {
