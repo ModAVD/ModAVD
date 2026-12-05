@@ -24,9 +24,14 @@
     # ModAVDManager、ModAVDHostIME、ModAVDExtras 的工作克隆（只读 tag，先 git fetch upstream --tags）
     ManagerRepo    = ''
     ImeRepo        = ''
-    # 可选：chain-components.ps1 打印的输入法签名命令带的 build-tools 36.1.0 目录和 android-36 的 android.jar
+    # 可选：release-chain.ps1 给输入法签名时带的 build-tools 36.1.0 目录和 android-36 的 android.jar（空着由 release-local.ps1 看 ANDROID_HOME）
     ImeBuildTools  = ''
     ImeAndroidJar  = ''
+    # 输入法正式签名（release-chain.ps1 调 ModAVDHostIME 的 scripts\release-local.ps1 -SignOnly）：密钥库、别名、口令文件。
+    # 都只在本机；空着时 release-chain.ps1 停在签名那一步，告诉你要配哪几个键
+    ImeKeyStore    = ''
+    ImeKeyAlias    = ''
+    ImeKeyPassFile = ''
     ExtrasRepo     = ''
     # ModAVDKernelSU 的工作克隆：管理器钉的 KernelSU 模块按它的 tag 记进包，chain-components.ps1 看它 main 上的新提交
     KernelsuRepo   = ''
@@ -45,6 +50,9 @@
     InstallerRepo  = ''
     # 7-Zip 的 7z.exe；空着就找 PATH，再找 Program Files 下的
     SevenZip       = ''
+    # 三个源码仓库（qemu、gfxstream、crashpad）本地回放的目录，下面是没有 remote 的 qemu\、gfxstream\、crashpad\：
+    # release-chain.ps1 按这一版的补丁回放 release/0.<N> 和 tag，发布脚本从这里推（清单的 SrcRoot）
+    SrcRoot        = ''
 
     # ---- arm64 执行桥载荷（tools\gate\stage-payload.ps1）
     # 已冻结的载荷目录，里面就是 libmodavd_bridge.so、libmodavd_gate.so、modavd_bridge.rc；给了就只认它

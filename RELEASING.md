@@ -32,6 +32,18 @@ mas30、mas32 是旧写法 `v37.2.10-masN`，保持不变，算作 `0.N.0`；`0.
 - 补丁版 `0.<N>.<P>` 接着在 `release/0.<N>` 上做。
 - 发完以后，每个仓库开 PR 把 `release/0.<N>` 并回 main。
 
+## 发版链（一条命令）
+
+从改组件版本号到开好本仓库的发版 PR，由一条命令做（[#354](https://github.com/ModAVD/ModAVD/issues/354)）：
+
+```powershell
+pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.<N> [-Note <说明> -NoteEn <英文>] [-Hold <仓库>:<changelog.d 文件名>]
+```
+
+它依次做：`chain-components.ps1 -Apply` 改组件版本号、开 PR；等检查过了用合并提交合；给这一版重发的组件出产物（管理器本机 `build.ps1` + `mkzip`；截图库取发版分支头那个提交的 CI，要的任务没成功先重跑一次，还不行就停下说明；输入法本机正式签名），开 PR 写组件的 `release/<版本>.SHA256SUMS.txt` 和 `release/<版本>.md`、合掉；在本仓库的 `release-prep/<版本>` 上汇总更新内容、把输入法的哈希钉进 `components.SHA256SUMS.txt`；`release.ps1` 打包（输入记成指纹，任何一项变了才重打，比如组件发版分支上改了更新说明）；在本机回放三个源码仓库的 `release/0.<N>` 和 tag；按 issue 时间线找修它的 PR、写发布清单；拼两个发版提交；推 fork、开发版 PR。停下以后照提示处理再跑同一条命令，做过的跳过。
+
+只在这几处停下：输入法签名密钥没配、检查没过或合并被拦；`BASE.md` 有「发布前填写」（读新补丁，写上许可证和做了什么）、有 issue 找不到修它的 PR（写进 `-IssuesFile`），这两种由跑这条链的人或代理补上再跑，不用等维护者。回归过了合发版 PR，再由维护者跑发布脚本。阶段、参数和试跑见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版链」。下面「发版前」「生成和核对」里组件、汇总、打包、发版提交那几步就是它内部做的，单独跑时照那里。
+
 ## 发版前
 
 - [ ] 确定构建号、已提交的待编译源码、对应 manifest、补丁基准及第三方组件来源。更新许可证声明。
@@ -40,7 +52,7 @@ mas30、mas32 是旧写法 `v37.2.10-masN`，保持不变，算作 `0.N.0`；`0.
 - [ ] **在测试机上跑回归**：启动/关机、WHPX、GLES/GuestAngle、MAA/MaaFW 共享内存截图与点击、已有游戏及相关修复；记录结果。运行器和套件在 [ModAVDE2E](https://github.com/ModAVD/ModAVDE2E)，改了什么跑什么（`-Scope`），先 `-DryRun` 看会跑哪些项；结果表 `results.md` 自己留着，不进 Release 说明。计划内关闭实例先执行 `adb -P <独立端口> -s emulator-<实例端口> shell sync`，再 `emu kill`。
 - [ ] **回归做完后，把这一版的回归结果（性能为主）整理成文档站「[测试结果](https://modavd.github.io/guide/test-results)」页的一节**：开 [modavd.github.io](https://github.com/ModAVD/modavd.github.io) 的 PR（页面是该仓库的 `docs/guide/test-results.md` 和英文的 `docs/en/guide/test-results.md`，在最前面加这一版的一节，写法照已有的几节），发布后再合。
 - [ ] 「更新内容」和英文的「What's new」不手写，从各 PR 带的说明文件（两行：先中文、再英文）汇总：`pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version <版本>` 把四个仓库 `changelog.d` 里上一版以后新加的文件每个写成一条中文、一条英文，进 `tools/pubrel/config/changelog.json` 最前面本版那一条。它同时列出没带说明文件的提交，过一眼有没有漏的；漏了就补一个文件再跑。用法见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版」。
-- [ ] 跑 `tools/pubrel/chain-components.ps1`（见「发版分支」），合掉它开的 PR；按它最后打印的「之后要人做的」给每个重发的组件补 `release/<版本>.SHA256SUMS.txt` 和 `release_tools.py component-notes` 生成的 `release/<版本>.md`（管理器本机 `build.ps1 mkzip`，截图库取 CI 产物，输入法本机签名）。
+- [ ] 跑 `tools/pubrel/release-chain.ps1`（见「发版链」）：组件改版本号和合 PR、组件产物和校验表、更新内容汇总、打包、发版提交、发版 PR 都由它做。不用它时：`tools/pubrel/chain-components.ps1`（见「发版分支」）改版本号，合掉它开的 PR，再给每个重发的组件补 `release/<版本>.SHA256SUMS.txt` 和 `release_tools.py component-notes` 生成的 `release/<版本>.md`（管理器本机 `build.ps1 mkzip`，截图库取 CI 产物，输入法本机签名）。
 - [ ] 汇总完看长度：`python -I tools/pubrel/release_tools.py notes-budget --build 0.42 [--sdk <SDK根目录>]` 报出机读行（限 8000 字，从本版往前带 `changelog.json` 的改动，最多 10 版，放不下的旧版自动不带）和分隔行以上的公告（限 4000 字）各多长，超了就报错，过了 90% 会提醒。`release.ps1` 的预检也查这一项，不用等到第 7 步。
 - [ ] 怎么更新、已知问题不写进 Release 说明：新发现的问题建 issue、打上 `bug`；这一版有要用户动手的事（比如更新前要先关实例），用 `collect-changelog.ps1 -Note` 写成一条「说明」，英文用 `-NoteEn` 一起给。
 
@@ -62,7 +74,7 @@ pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sd
 2. **主包 ZIP**：`ModAVD-0.34.0-win-x64.zip`，**没有外层文件夹**，包根就是 ModAVD 根目录（Mirror 酱按路径比文件，外层文件夹带版本号会让增量等于全量）。文件名带平台，以后可能有 `linux-x64`。条目使用 `/`，7-Zip `-mcu=on`，中文文件名带 UTF-8 标志。完成后不再替换 ZIP 内的单个文件；任何改动都重新走完整流程。
 3. **验证主包**：逐文件 SHA-256 与组包目录一致，排除文件不在包内，条目直接从包根开始（带外层文件夹就报错），路径和编码全部通过，清单与包里的文件一一对应。
 4. **补丁**：从构建快照记录的提交导出，提交说明无联合作者尾注。外部贡献者的补丁保留本人署名（GitHub noreply 地址）；从上游 `git cherry-pick -x` 来的提交（说明里有 `(cherry picked from commit <40 位>)`，作者不是在本地提交它的人）保留上游原作者；其余作者为 `qiyinxi <qiyinxi@foxmail.com>`。`scripts/checks.py` 只认这三种，上游作者只在带 cherry-pick 那一行的提交上算数。在独立临时仓库用 `git am --keep-cr` 回放，每个提交的源码树和作者与原提交相同。已合并的 `incoming/<主题>/*.patch` 必须都在新系列里（patch-id 相同；收录时 rebase 过的，按作者和标题对上），核对后从仓库删掉（按发版克隆自己的换行设置 `git rm`，`core.autocrlf=true` 的检出也行）、进发版提交；留到以后再发的主题用 `-KeepIncoming <主题>` 指明。
-   输出的 `patches/series.json`、`patches/BASE.md` 是发版克隆里那两份加上这一版：和已发布的系列基准、分支头都相同的，沿用已发布的目录（导出放到 `work/patches-reused/`，不进 `patches/`）；其余的是新目录，在 `series.json` 最前面加一条，`BASE.md` 的版本表、目录表各加一行、目录表下面加一句说明。新补丁的许可证、做了什么只能人写，留成「发布前填写」，`checks.py metadata` 见到就失败。`logs/patch-dirs.json` 记每个仓库用哪个目录、是不是新的。
+   输出的 `patches/series.json`、`patches/BASE.md` 是发版克隆里那两份加上这一版：和已发布的系列基准、分支头都相同的，沿用已发布的目录（导出放到 `work/patches-reused/`，不进 `patches/`）；其余的是新目录，在 `series.json` 最前面加一条，`BASE.md` 的版本表、目录表各加一行、目录表下面加一句说明。新补丁的许可证、做了什么要读补丁和所改文件的文件头来写，打包不自动写，留成「发布前填写」，`checks.py metadata` 见到就失败。`logs/patch-dirs.json` 记每个仓库用哪个目录、是不是新的。
 5. **源码总包与清单**：没变的源码文件逐个验哈希后复用，只给变化的源项目重新归档。用 `7z a -tzip -mx0 -mcu=on` 生成和平台无关的 `ModAVD-0.34.0-sources.zip`，外层文件夹同名；包括对应源码、`SOURCES.txt`、两份 manifest 和包内的 `SHA256SUMS.txt`。清单同时同步到本仓库 `manifests/`，不再分别上传附件。
 6. **两层校验表**：包内那份只列逐个源码文件，排除自身；外层 `SHA256SUMS.txt` **只列主包和源码总包这两行**。
 7. **Release 说明**：第一行是机读注释（版本、构建号、上游版本、最低 AUTO-MAS 版本、`changelog.json` 从本版往前、放得下的最多 10 版的改动摘要）；接着是更新公告（一行各组件的版本，和从各 PR 的说明文件汇总的更新内容）；然后一行 `<!-- modavd:github-only -->`；以下先是英文的「What's new」（同样的开头一行和英文的更新内容），再是两个 ZIP 的字节数和 SHA-256、源码包的文件数和总大小。逐个源码文件的 SHA-256 不进说明，见源码包内和本仓库 `release/` 的 `<版本>.sources.SHA256SUMS.txt`。分隔行以上只有中文，会同步到 Mirror 酱、在 AUTO-MAS 里显示，限 4000 字，不放哈希；英文在分隔行以下，只在 GitHub 上显示，不算进 4000 字。

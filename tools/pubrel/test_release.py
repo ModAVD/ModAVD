@@ -2520,6 +2520,64 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             checks.check_fragments(mgr)
 
+    def test_changelog_held_back(self):
+        """A changelog.d file a release holds back (--hold, kept in changelog-held.json next to changelog.json,
+        ModAVD#354) stays in the tree but out of that release's notes, and counts as new for the next release; a rerun
+        keeps the hold, "none" clears it, a file the release does not have is refused."""
+        root = self.folder()
+        git = release.git
+        def commit(repo, files, message, tag=None):
+            repo.mkdir(exist_ok=True)
+            for rel, text in files.items():
+                (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                (repo / rel).write_bytes(text.encode("utf-8"))
+            if not (repo / ".git").exists():
+                git(repo, "init", "-q")
+            git(repo, "add", "-A")
+            git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", message)
+            if tag:
+                git(repo, "tag", tag)
+        pub = root / "pub"
+        commit(pub, {"changelog.d/README.md": "怎么写", "changelog.d/old.fix.md": "上一版修的\nFixed before"}, "上一版 (#1)", tag="v0.41.0")
+        commit(pub, {"changelog.d/a.feat.md": "加了安装程序\nAn installer", "changelog.d/b.fix.md": "修好了\nFixed"}, "两条 (#2)")
+        log = root / "config" / "changelog.json"
+        log.parent.mkdir()
+        held = log.with_name(release.HELD_FILE)
+        release.save(log, [{"version": "v0.41.0", "build": 41, "min_automas": "5.7.0", "changes": {"修复": ["旧版"]}}])
+        def collect(version, **more):
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                release.collect_command(SimpleNamespace(**{"build": "mas41", "patch": 0, "version": version, "changelog": str(log),
+                                                           "repository": str(pub), "manager_repo": None, "extras_repo": None,
+                                                           "ime_repo": None, "release_branch": "release/0.41", "note": [],
+                                                           "note_en": [], "min_automas": None, "hold": [], **more}))
+            return printed.getvalue()
+        said = collect("0.41.1", hold=["ModAVD:a.feat.md"])
+        self.assertIn("held back for v0.41.1 (changelog-held.json): a.feat.md", said)
+        self.assertEqual(release.load(log)[0]["changes"], {"修复": ["修好了 (#2)"]})
+        self.assertEqual(release.load(held), {"v0.41.1": {"ModAVD": ["a.feat.md"]}})
+        collect("0.41.1")
+        self.assertEqual(release.load(log)[0]["changes"], {"修复": ["修好了 (#2)"]})
+        before = (log.read_bytes(), held.read_bytes())
+        for bad, why in [(["ModAVD:nope.fix.md"], "not in this release"), (["a.feat.md"], "--hold takes"),
+                         (["ModAVDManager:a.feat.md"], "not in this release")]:
+            with self.assertRaisesRegex(ValueError, why):
+                collect("0.41.1", hold=bad)
+        self.assertEqual((log.read_bytes(), held.read_bytes()), before)
+        # released with the hold: the next release announces the held file (it was not in the notes), not the others
+        git(pub, "tag", "v0.41.1")
+        commit(pub, {"x.txt": "x"}, "别的 (#3)")
+        collect("0.41.2")
+        self.assertEqual(release.load(log)[0]["changes"], {"新增": ["加了安装程序 (#2)"]})
+        self.assertEqual(release.load(log)[0]["changes_en"], {"New": ["An installer (#2)"]})
+        # "none" clears this version's hold and keeps the others; no hold left removes the file
+        release.save(held, {"v0.41.2": {"ModAVD": ["b.fix.md"]}, "v0.41.1": {"ModAVD": ["a.feat.md"]}})
+        collect("0.41.2", hold=["none"])
+        self.assertEqual(release.load(held), {"v0.41.1": {"ModAVD": ["a.feat.md"]}})
+        release.save(held, {"v0.41.2": {"ModAVD": ["a.feat.md"]}})
+        collect("0.41.2", hold=["none"], note=["更新前先关机"], note_en=["Shut down first"])
+        self.assertFalse(held.exists())
+
     def test_previous_release_by_version(self):
         """The previous release is the release tag of the highest version below this one, not the nearest tag going
         back: ModAVDManager's v0.43.0 is on release/0.43 only, so release/0.44, cut from main, does not descend from it

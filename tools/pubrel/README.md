@@ -68,6 +68,7 @@ pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version 0.
 - 文件名里的类型就是分类：`feat` 新增，`fix` 修复，`change` 变更，`remove` 移除。中文条目是文件第一行，末尾补上加这个文件的 PR（合并提交标题末尾的编号），写成 `(#N)` 或 `(ModAVD/ModAVDManager#N)`；那一行自己以 issue 或 PR 编号结尾的就不补。英文条目是第二行，没写编号的补上和中文同一个编号。
 - 文件不合格（名字不对、不是正好两行、第一行没有中文或超过 60 字、第二行有中文或超过 120 个字符、有 `--`）会一次全报出来，回去改文件再跑。ModAVD 自己的 `changelog.d` 在 CI 的 `checks.py metadata` 里也查。
 - 每个仓库还会列出上一版以后没带说明文件的提交，过一眼有没有漏掉用户看得见的改动。
+- 某个说明文件这一版先不发（比如回归测出来没修好）：`-Hold <仓库>:<文件名>`（仓库是 ModAVD、ModAVDManager、ModAVDExtras、ModAVDHostIME、ModAVDKernelSU，可以给多个），汇总时跳过它，记进 `config/changelog.json` 旁边的 `changelog-held.json`；下一版汇总时它照旧算新加的。重跑不给 `-Hold` 就沿用记着的，`-Hold none` 清掉。
 - 「说明」类用 `-Note` 手写，只写这一版要用户动手的事，每条 `-Note` 配一条英文 `-NoteEn`（顺序一样）；重新汇总时留着。`-MinAutoMas` 不给就沿用上一版的，`none` 表示没有要求；它只进第一行机读注释，公告正文不写。构建号是 `0.N.0` 的版本，`min_automas` 至少要 `5.9.0-beta.1`：AUTO-MAS 5.8.0 及以前开机前按 `Pkg.BuildId=mas-N` 查内测包版本，认不出 `0.N.0` 就拦住开机，低了汇总和预检都会停。
 - 写出来的是 `changelog.json` 最前面本版那一条，`{"version": "v0.42.0", "build": "0.42.0", "min_automas": "5.9.0-beta.1", "changes": {"修复": ["…"]}, "changes_en": {"Fixed": ["…"]}}`（0.41 及以前的条目是 `"build": 41` 这样的整数，照旧留着；0.43 及以前的条目没有 `changes_en`，也照旧留着，只有要发的这一版必须有），重跑会整条换掉。英文分类是 New、Changed、Fixed、Removed、Notes，和中文一一对应、条数一样。`changes_en` 不进机读注释。第一行机读注释从本版往前带 `changelog.json` 的条目，给 AUTO-MAS 跳版本时合并显示：最多 10 版，整行不超过 8000 字，放不下的旧版自动不带；只有本版一条就超过 8000 字时预检才停。
 
@@ -101,6 +102,32 @@ pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version 0.42.0 -Sdk 
 随包脚本和执行桥源码取发版克隆（`-Repository`，默认就是这份工具所在的克隆）当前提交的 `package/`、`bridge/`。
 发版前先把发版克隆更新到 ModAVD 的发版分支 `release/<X>.<Y>`（版本号的前两位，比如 0.41.x 是 `release/0.41`；见 [RELEASING.md](../../RELEASING.md)「发版分支」），`ManagerRepo`、`ImeRepo`、`ExtrasRepo` 三个克隆 `git fetch upstream --tags`。
 
+### 发版链（release-chain.ps1）
+
+从改组件版本号到开好 ModAVD 的发版 PR 是一条命令（[#354](https://github.com/ModAVD/ModAVD/issues/354)）：
+
+```powershell
+pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.0] [-Sdk <SDK 根目录>] [-Note … -NoteEn …] [-Hold <仓库>:<文件名>] [-IssuesFile <清单片段.psd1>] [-Until <阶段>] [-DryRun]
+```
+
+按阶段做，前一步没过就停；照提示处理以后再跑同一条命令，做过的认出来跳过（状态在 `<WorkRoot>\chain-state.json`，默认 `<TempRoot>\rel-<版本>`；每一步都按 GitHub 和磁盘上的实际情况再核一遍）。`-Until <阶段>` 做完那一阶段就停。
+
+| 阶段 | 做什么 |
+| --- | --- |
+| `components` | `chain-components.ps1 -Apply -Yes`（下一节）：改版本号、照 ModAVD main 同步共享脚本、开 PR；再跑时接着用上次的提交、不重开 PR |
+| `merge-prep` | 等这些 PR 的检查过了，合并提交合（`gh pr merge --merge --match-head-commit`）；被权限或规则拦下就停，把命令交给人 |
+| `artifacts` | 每个这一版重发的组件出产物：管理器在发版分支头上本机 `build.ps1` + `mkzip`；截图库取那个提交的 `ci.yml`（`windows-libs` 产物，Linux、macOS 库的哈希从 posix 两个任务的日志取），要的任务没成功就 `gh run rerun --failed` 一次，还不行停下说是哪个任务（macOS 排不到编译机时可以 `-SkipExtrasAsset libmodavd_extras.dylib`，这一版不带它，清单写进 `SkipAssets`）；输入法用本机配置 `ImeKeyStore`、`ImeKeyAlias`、`ImeKeyPassFile` 调 `release-local.ps1 -SignOnly` 正式签名，没配就停。发版分支头上的 `release/<版本>.SHA256SUMS.txt` 和这次的产物不一样（或还没有）就在发版分支头上开 `release-files/<版本>` 写校验表和 `component-notes` 的说明、同步共享脚本，开 PR、等检查、合。之后只改了 `release/` 的提交，产物沿用 |
+| `changelog` | 在 `<WorkRoot>\ModAVD`（ModAVD 的 worktree，分支 `release-prep/<版本>`，从 upstream 的 `release/<X>.<Y>`，没有就从 main 头）跑 `collect-changelog.ps1`；输入法重签了就把哈希钉进 `config/components.SHA256SUMS.txt`；提交 |
+| `package` | 用这个 worktree 的 `release.ps1` 打包，输出 `<WorkRoot>\package\<构建>-v<版本>`。输入（worktree 里 `package/`、`bridge/`、`scripts/`、`tools/pubrel/` 的树、组件发版分支头和 tag、各产物和 SDK 的哈希、社区版管理器）记成指纹：没变就不重打，任何一项变了（比如组件发版分支上改了更新说明）就重打，后面跟着重拼 |
+| `replay` | 本机配置 `SrcRoot` 下三个没有 remote 的源码仓库：新补丁目录从基准 `git am`，沿用的指上一版分支头；打 `v<版本>`；逐提交核树（对 `EmuSrc` 里编译时的提交）、最后的树、`Co-authored-by`、超过 100 MB 的文件 |
+| `issues` | 带 `0-pending-release` 的 issue 逐个从时间线找修它的、已合的 PR（ModAVD 和四个组件仓库，标题以「发版」开头的不算），找不到就在新补丁目录的提交说明里找 `ModAVD/ModAVD#N`；都找不到就停，写进 `-IssuesFile`（`@{ Issues = @( @{ Issue = 431; Prs = @(); Kind = 'keep'; Note = '…' } ) }`）再跑。写发布清单 `<WorkRoot>\publish-<版本>.psd1` |
+| `release-commit` | 打包带出的改动（`manifests/`、收录的 `incoming/`）一个提交；补丁系列、`BASE.md`、`release/<版本>.*`（含 `release-pr.ps1` 生成的 `issues.json`）一个提交。`BASE.md` 里有「发布前填写」就停：在 worktree 里写好（不用提交）再跑，写过的不会被盖掉 |
+| `pr` | 推 `release-prep/<版本>` 到 fork（只快进），开 PR 进 `release/<X>.<Y>`（标签 `enhancement`），正文私有规则扫过才发；PR 号和头写进清单，正文带 `Reviewed-Head`。PR 开着再跑只换 `Reviewed-Head`，正文里人写的不动 |
+
+不发 Release、不打 tag、不推 upstream；之后照旧是回归、合发版 PR、维护者跑发布脚本（`-PlanFile <WorkRoot>\publish-<版本>.psd1`）。
+
+试跑：`-DryRun` 什么都不离开本机（不推、不开 PR、不合、不改 GitHub，要做的打出来），产物照样本机编、签名、下载 CI 产物来核对，worktree、打包、源码仓库回放照做。拿已经发过的版本试，要给本机副本：仓库副本去掉那一版的 tag（`-Repository` 和各 `-…Repo` 指过去，`-NoFetch` 不让 upstream 的 tag 回来），`-SrcRoot` 指去掉了那一版分支的源码仓库副本，`-ModavdBase` 给发版 worktree 的起点，`-IssueNumbers` 给要核的 issue。
+
 ### 冻结：组件版本（chain-components.ps1）
 
 ```powershell
@@ -112,7 +139,7 @@ pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.45 -Apply   # �
 - 上次发布（组件仓库最大的 `vX.Y.Z` tag；KernelSU 是管理器 main 钉的那个 tag）以后 `upstream/main` 有新提交（合并提交不算）的就重发，没有就沿用。只改文档、CI 的提交也算：维护者要的就是「main 有新提交就跟着发」，表里列着标题，看一眼。
 - 管理器、截图库、输入法：`release/<X>.<Y>` 没有就在 main 头上建（`gh api`）；落后 main 时不快进（组织仓库的 `release/*` 规则只许经 PR 改），由改版本号的 PR 从 main 头开、带上 main 的新提交，这个 PR 用合并提交合（`gh pr merge --merge`），别 squash；在 `<WorkRoot>\<仓库>`（默认 `<TempRoot>\chain-<版本>`）开 worktree，分支 `release-prep/<版本>` 从 main 头，改版本号（`internal/buildinfo/buildinfo.go`、`CMakeLists.txt`、`ime/AndroidManifest.xml` 的 `versionName` 和 `versionCode = N*100+P`），提交，推到 fork（`origin`），开 PR 进 `release/<X>.<Y>`（标签 `enhancement`，正文 `Refs ModAVD/ModAVD#341`）。发版分支已经是这一版版本号的跳过；分支上有 main 没有的提交、版本号又不对的停下，人工处理。
 - KernelSU 模块：`targets.json` 在 main 头上钉了模块（`lkm_size`、`lkm_sha256` 不是 null，就是上机验证过）才重发：tag `v<版本>` 由发布脚本打在 main 头上，它的 `release.yml` 编、核钉值、出草稿；管理器的 `internal/kernelsu/profile.go`（下载地址、大小、SHA-256）在同一个准备提交里改成新的，所以管理器也跟着重发。钉值还是 null 的新提交只报一句，沿用上一版的模块。
-- 改完版本号还要人做的，脚本最后列出来：管理器本机 `build.ps1 mkzip`、写 `release/<版本>.SHA256SUMS.txt` 和 `component-notes` 的 `release/<版本>.md`；截图库等 CI 出 `windows-libs` 再写校验表；输入法照它的 README 本机签名、写校验表，签好的 APK 给 `-ImeApk`，本仓库 `config/components.SHA256SUMS.txt` 换成它的哈希。
+- 改完版本号以后的合 PR、组件产物和校验表、汇总、打包、发版 PR 由 `release-chain.ps1` 接着做（上一节），它第一步就跑这个脚本。组件 PR 照 ModAVD main 带上共享脚本（`scripts/privacy.py`、`repo_checks.py`、`test_repo_checks.py`，`release_tools.py chain-sync`），组件 CI 的「Shared scripts are ModAVD's」不会因为它们挂。再跑一次时，上次留下的 `release-prep/<版本>` 提交接着用，已经开着的 PR 不重开。
 - 判断逻辑在 `release_tools.py` 的 `chain-plan`（JSON）、改文件在 `chain-edit`，单测在 `test_release.py` 的 `ChainRelease`。
 
 预检（`release.ps1` 第一步）另外打一张组件版本表，给人看一眼：模拟器这一版的构建和上一版的、E:\aosp 这类源码树里停放的开发分支（本机配置 `AospParkBranches`，`@{ 'external/qemu' = 'mas/rel44'; ... }`）比上一版 `patches/series.json` 记的头多出的提交；每个组件这一版带的 tag、仓库最新的发布、`upstream/main` 上包里没有的提交和 `changelog.d`（有新提交却沿用旧版本的标出来）。只有版本号不合规才停：第二位的规矩、ModAVD 的 `v<版本>` 已经有了、组件带的比它仓库最新发布的旧、要新打的组件 tag 已经有了。
@@ -196,7 +223,7 @@ pwsh -NoProfile -File tools/pubrel/release-pr.ps1 -PlanFile <清单.psd1> -BodyF
 - `patches/`：要进发版提交的补丁。`series.json`、`BASE.md` 是发版克隆（`-Repository`）里那两份加上这一版，直接覆盖仓库里的：
   - 和已发布的某个系列仓库、基准、分支头都相同的，沿用那个目录（比如 Crashpad 一直是 `crashpad/module-version22`），不加新目录；它的导出放在 `work/patches-reused/` 给回放和 incoming 核对用，不在 `patches/` 里。
   - 其余的是新目录（`patches/<仓库>/<构建号>/`，0.42 起如 `qemu/0.42.0`，以前是 `qemu/masN`）：`series.json` 最前面加一条；`BASE.md` 版本表加一行（同一构建再发一个版本，比如重新打包，按构建号找到那一行，只补「；<版本> 相同」），目录表在同一仓库的旧行上面加一行，目录表下面的说明加一句（和上一个目录前几个补丁相同、从第几个起是新增的，按 patch-id 算）。
-  - 新补丁的许可证、新增的补丁做了什么只能人写，留成「发布前填写」：填完再提交，`checks.py metadata` 见到它就失败。版本表下面的许可证表、回放示例也按需要手改。
+  - 新补丁的许可证、新增的补丁做了什么要读补丁和所改文件的文件头来写，打包不自动写，留成「发布前填写」：填完再提交，`checks.py metadata` 见到它就失败。版本表下面的许可证表、回放示例也按需要手改。
   - 发版克隆里已经是加过这一版的（重跑一遍），不会重复加。`logs/patch-dirs.json` 记每个仓库这一版用哪个目录、是不是新的。
 
 `config/sdk-inventory.csv` 是审核过的包装政策：目前 SDK 文件集固定，移除 103 个文件。新 SDK 增减文件会停止，需先审核并更新政策。

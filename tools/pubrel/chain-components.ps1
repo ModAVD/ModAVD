@@ -13,8 +13,9 @@
 #     main 头上（release.yml 出草稿）；管理器这一版的发版分支上 internal/kernelsu/profile.go 的钉值（下载地址、大小、SHA-256）
 #     由这里一起改，所以 KernelSU 换了模块，管理器也跟着重发。钉值还是 null 的新提交只报出来，沿用上一版。
 #   - release/<X>.<Y> 上已经是这一版版本号的（上次跑过、PR 已合）跳过；分支有 main 上没有的提交、版本号又不对的停下，人工处理。
-# 改版本号以后还要人做的（打印出来）：管理器本机 build.ps1 mkzip、写 release/<版本>.SHA256SUMS.txt 和
-# component-notes 生成的 release/<版本>.md；截图库等 CI 的 windows-libs 产物再写校验表；输入法本机签名（ModAVDHostIME 的 release-local.ps1 -SignOnly -Commit，README「发版和核对」）。
+# 改版本号的提交里，组件带的共享脚本（scripts/privacy.py、repo_checks.py、test_repo_checks.py）照 ModAVD upstream/main 逐字节同步。
+# 改完版本号以后的事（合 PR、管理器本机编、截图库取 CI 产物、输入法本机签名、校验表和发布说明、汇总、打包、开发版 PR）
+# 由 release-chain.ps1 接着做，它第一步就调本脚本（ModAVD#354）。
 #   pwsh -NoProfile -File tools\pubrel\chain-components.ps1 -Build 0.45 [-Apply] [-Yes] [-Version X.Y.Z] [-WorkRoot <目录>] [-NoFetch]
 [CmdletBinding()]
 param(
@@ -40,10 +41,6 @@ $PSNativeCommandUseErrorActionPreference = $false
 $ManagerRepo = Use-Local ManagerRepo $ManagerRepo '-ManagerRepo'
 $ExtrasRepo = Use-Local ExtrasRepo $ExtrasRepo '-ExtrasRepo'
 $ImeRepo = Use-Local ImeRepo $ImeRepo '-ImeRepo'
-# 输入法签名命令里要带的 build-tools、android.jar（本机配置的 ImeBuildTools、ImeAndroidJar；没配就不带，release-local.ps1 自己看 ANDROID_HOME）
-$imeBuildTools = Use-Local ImeBuildTools $null '-ImeBuildTools' -Optional
-$imeAndroidJar = Use-Local ImeAndroidJar $null '-ImeAndroidJar' -Optional
-$imeToolArgs = (@(if ($imeBuildTools) { " -BuildTools $imeBuildTools" }) + @(if ($imeAndroidJar) { " -AndroidJar $imeAndroidJar" })) -join ''
 $KernelsuRepo = Use-Local KernelsuRepo $KernelsuRepo '-KernelsuRepo'
 if (-not $Repository) { $Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
 if (-not $Python) { $Python = $env:MODAVD_PYTHON }
@@ -70,6 +67,8 @@ $repos = [ordered]@{ manager = $ManagerRepo; extras = $ExtrasRepo; ime = $ImeRep
 
 if (-not $NoFetch) {
     foreach ($r in $repos.Values) { Invoke-Git $r fetch -q upstream --tags --prune | Out-Null }
+    # 共享脚本（chain-sync）取 ModAVD 的 upstream/main
+    Invoke-Git $Repository fetch -q upstream main | Out-Null
 }
 $planFile = Join-Path ([IO.Path]::GetTempPath()) "chain-plan-$PID.json"
 try {
@@ -118,12 +117,10 @@ foreach ($c in @($plan | Where-Object { $_.action -eq 'bump' -and $_.key -ne 'ke
     if ($c.kernelsu) { $edit += "，internal/kernelsu/profile.go 钉 ModAVDKernelSU $($c.kernelsu[0])（$($c.kernelsu[2]) 字节，$($c.kernelsu[3].Substring(0, 12))…）" }
     $steps.Add(($s | Select-Object *)); $steps[-1].Kind = 'commit'; $steps[-1].What = "$($c.name)：在 $($s.Wt) 开 $prepBranch（从 $main12），$edit，提交"
     $steps.Add(($s | Select-Object *)); $steps[-1].Kind = 'pr'; $steps[-1].What = "$($c.name)：推 $prepBranch 到 fork $fork，开 PR 进 $full $releaseBranch（enhancement）$(if ($s.MergeCommit) { "；$releaseBranch 落后 main，这个 PR 带着 main 上的新提交，要用合并提交合（gh pr merge --merge），别 squash" })"
-    $todo += switch ($c.key) {
-        'manager' { "管理器：PR 合进 $releaseBranch 以后，在发版分支头本机 build.ps1 mkzip，写 release/$Version.SHA256SUMS.txt，再用 release_tools.py component-notes --component manager 生成 release/$Version.md，提交进 $releaseBranch" }
-        'extras' { "截图库：PR 合进 $releaseBranch 以后，等 CI 出 windows-libs，按产物写 release/$Version.SHA256SUMS.txt 和 component-notes 的 release/$Version.md，提交进 $releaseBranch" }
-        'ime' { "输入法：PR 合进 $releaseBranch 以后，在 $releaseBranch 的头提交上本机正式签名（不用等 tag、不建草稿）：ModAVDHostIME 的 scripts\release-local.ps1 -SignOnly -Commit <$releaseBranch 头> -Out <目录>\modavd-ime.apk -FormalKeyStore … -FormalKeyAlias … -FormalKeyPassFile …$imeToolArgs，它打印这份 APK 的 SHA-256；用这个哈希写 release/$Version.SHA256SUMS.txt，提交进 $releaseBranch（签名后别再往 $releaseBranch 进输入法的提交，进了就重签）；签好的 APK 给 release.ps1 -ImeApk，ModAVD 的 components.SHA256SUMS.txt 换成它的哈希；tag 和草稿由 publish-release.ps1 第 2 步用这份 APK 建" }
-    }
 }
+# 合这些 PR、出组件产物（管理器本机编、截图库取 CI、输入法本机签名）、写校验表和发布说明、汇总更新内容、打包、开发版 PR：
+# 都由 release-chain.ps1 接着做（ModAVD#354），它第一步就是跑这个脚本，不用单独跑
+if ($steps.Count) { $todo += "改版本号的 PR 由 release-chain.ps1 接着合、出产物、打包、开发版 PR（同样的 -Build；单独跑本脚本时接着跑它）" }
 $ksu = @($plan | Where-Object { $_.key -eq 'kernelsu' -and $_.action -eq 'bump' }) | Select-Object -First 1
 if ($ksu) { $todo += "KernelSU 模块：ModAVDKernelSU 的 v$Version 由 publish-release.ps1 打在 main 头 $($ksu.main.Substring(0, 12)) 上（release.yml 出草稿）；管理器的钉值在上面管理器的 PR 里改" }
 
@@ -131,7 +128,7 @@ if (-not $steps.Count) { Write-Host '没有要改的：各组件都沿用上一�
 Write-Host ''
 Write-Host "要做的（$(if ($Apply) { '-Apply：照做' } else { '没加 -Apply：只打印，什么都没改' })）："
 foreach ($s in $steps) { Write-Host "  - $($s.What)" }
-Write-Host '之后要人做的：'
+Write-Host '接下来：'
 foreach ($t in $todo) { Write-Host "  - $t" }
 if (-not $Apply) { return }
 if (-not $GhExe) { throw '找不到 gh' }
@@ -145,7 +142,16 @@ foreach ($s in $steps) {
             if ($LASTEXITCODE) { throw "建 $($s.Full) 的 $releaseBranch 失败" }
         }
         'commit' {
-            if (Test-Path -LiteralPath $s.Wt) { throw "$($s.Wt) 已经在了：上次没跑完？看一眼，删掉 worktree 再重跑" }
+            # 再跑一次（PR 开了还没合，发版分支还不是这一版）：上次的提交还在就接着用
+            if (Test-Path -LiteralPath $s.Wt) {
+                $branch = (& $GitExe -C $s.Wt branch --show-current 2>$null)
+                $subject = (& $GitExe -C $s.Wt log -1 --format=%s 2>$null)
+                $dirty = (& $GitExe -C $s.Wt status --porcelain 2>$null)
+                if ($branch -eq $prepBranch -and $subject -eq "发版准备：$($s.C.name) $Version" -and -not $dirty) {
+                    Write-Host "   $($s.Wt) 里已经有这个提交，接着用" -ForegroundColor Green; continue
+                }
+                throw "$($s.Wt) 已经在了，但不是上次留下的 $prepBranch 提交：看一眼，删掉 worktree 再重跑"
+            }
             Invoke-Git $s.C.repo worktree add -q -b $prepBranch $s.Wt $s.C.main | Out-Null
             Invoke-Tool chain-edit --component $s.C.key --version $Version --sums (Join-Path $s.Wt $s.VersionFile) | Out-Null
             if ($s.KsuPin) { Invoke-Tool chain-edit --component kernelsu-pin --kernelsu-pin $s.KsuPin --sums (Join-Path $s.Wt 'internal/kernelsu/profile.go') | Out-Null }
@@ -154,15 +160,19 @@ foreach ($s in $steps) {
                 Push-Location $s.Wt
                 try { & go generate ./cmd/modavd-gui; if ($LASTEXITCODE) { throw "go generate ./cmd/modavd-gui 返回 $LASTEXITCODE" } } finally { Pop-Location }
             }
+            # 共享脚本照 ModAVD main 逐字节带上，不然组件 CI 的「Shared scripts are ModAVD's」挂（0.44.1 挂了三次，ModAVD#354）
+            Invoke-Tool chain-sync --repository $Repository --sums $s.Wt
             Invoke-Git $s.Wt add -A | Out-Null
             Invoke-Git $s.Wt commit -q -m "发版准备：$($s.C.name) $Version" -m 'Refs ModAVD/ModAVD#341' | Out-Null
         }
         'pr' {
             Invoke-Git $s.Wt push -q origin "${prepBranch}:refs/heads/$prepBranch" | Out-Null
+            $open = (& $GhExe pr list --repo $s.Full --head $prepBranch --base $releaseBranch --state open --json number,headRepositoryOwner --jq ".[] | select(.headRepositoryOwner.login == `"$($s.Fork)`") | .number" 2>$null)
+            if ($open) { Write-Host "   $($s.Full)#$open 已经开着，不再开" -ForegroundColor Green; continue }
             & $GhExe pr create --repo $s.Full --base $releaseBranch --head "$($s.Fork):$prepBranch" --title "发版准备：$($s.C.name) $Version" `
                 --body "这一版 ModAVD $Version 带 $($s.C.name) 的新提交，版本号改成 $Version（tools/pubrel/chain-components.ps1）。$(if ($s.MergeCommit) { "$releaseBranch 落后 main，这个 PR 从 main 头开、带着 main 上的新提交：用合并提交合（gh pr merge --merge），别 squash，免得发版分支和 main 的提交对不上。" })`n`nRefs ModAVD/ModAVD#341" --label enhancement
             if ($LASTEXITCODE) { throw "开 $($s.Full) 的 PR 失败" }
         }
     }
 }
-Write-Host "完成。worktree 在 $WorkRoot；PR 合了以后照上面「之后要人做的」补校验表。" -ForegroundColor Green
+Write-Host "完成。worktree 在 $WorkRoot；release-chain.ps1 接着合 PR、出产物。" -ForegroundColor Green
