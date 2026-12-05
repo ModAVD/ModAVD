@@ -28,7 +28,8 @@ release-chain.ps1：发版链从「改组件版本号」到「开好 ModAVD 发�
      校验表、assets、release-pr.ps1 生成的 issues.json）一个提交。BASE.md 里新补丁的「发布前填写」（许可证、做了什么）要读补丁来写：有就停在这里，
      在 worktree 里写好再跑（写过的不会被盖掉）。
   9. pr：推 release-prep/<版本> 到 fork（只快进），开 ModAVD 的发版 PR（进 release/0.<N>，标签 enhancement），正文用私有规则扫过 0 失败
-     才发；把 PR 号和头写进清单，正文加 Reviewed-Head 一行。
+     才发；把 PR 号写进清单。开 PR 时不写 Reviewed-Head：回归过了，用 -ReviewedHead <回归测的那个头> 再跑一次，它等于现在的头
+     才写进清单和正文。之后头变了（重打包、改了提交），再跑时旧标记作废、从正文里去掉，要按新包重新回归再标。
 
 只在这几处停下：输入法签名密钥没配、检查没过或合并被拦；BASE.md 的「发布前填写」、找不到修它的 PR 的 issue（这两种由跑这条链的人或代理补上再跑）。
 不发 Release、不打 tag、不推 upstream（发布照旧是 publish-release.ps1，由维护者跑）。
@@ -64,6 +65,9 @@ param(
     # written to the plan's SkipAssets, e.g. libmodavd_extras.dylib
     [string[]]$SkipExtrasAsset = @(),
     [ValidateSet('components', 'merge-prep', 'artifacts', 'changelog', 'package', 'replay', 'issues', 'release-commit', 'pr')][string]$Until,
+    # after the regression passed: the release PR head the regressed package was made from (40 hex); written to the plan
+    # and the PR body only when it is the current head
+    [ValidatePattern('^([0-9a-f]{40})?$')][string]$ReviewedHead,
     [switch]$DryRun,
     # don't fetch upstream (a dry run against local copies whose upstream must not come back)
     [switch]$NoFetch,
@@ -409,10 +413,29 @@ function Publish-ComponentFiles([string]$k, [string]$head, $art) {
     Invoke-Tool chain-sync --repository $Repository --sums $wt | Out-Null
     Invoke-Git $wt add -A | Out-Null
     $changed = @(Invoke-Git $wt diff --cached --name-only)
-    if (-not $changed) { Ok "$($c.Name)：发版分支头上的文件已经是这样"; return }
+    # 上次推了、还没合进去的 release-files PR（检查没过、排队超时）：再跑先认它，不另开
+    $open = @(Get-GhJson pr list --repo $full --base $ReleaseBranch --state open --json 'number,headRefName,headRefOid,headRepositoryOwner,url' |
+        Where-Object { $_.headRepositoryOwner.login -eq $fork -and $_.headRefName -match "^release-files/$([regex]::Escape($Version))(-\d+)?$" })
+    if (-not $changed) {
+        if ($open) { Warn "$($c.Name)：发版分支头上的文件已经是这样，$(($open | ForEach-Object url) -join '、') 用不上了，关掉它" }
+        Ok "$($c.Name)：发版分支头上的文件已经是这样"; return
+    }
     $title = "发版：$($c.Name) $Version 校验表和发布说明"
     Invoke-Git $wt commit -q -m $title -m "Refs ModAVD/ModAVD#354" | Out-Null
     Note "$($c.Name)：$wt 提交 $(Invoke-Git $wt rev-parse --short=12 HEAD)（$($changed -join '、')）"
+    if ($open.Count -gt 1) { Stop-Chain "$full 有好几个开着的 release-files PR：$(($open | ForEach-Object url) -join '、')。只留一个（或都关掉）再跑" }
+    if ($open.Count -eq 1) {
+        $o = $open[0]
+        Try-Git $c.Repo fetch -q origin "refs/heads/$($o.headRefName)" | Out-Null
+        $parent = "$(Try-Git $c.Repo rev-parse "$($o.headRefOid)^")".Trim()
+        $tree = "$(Try-Git $c.Repo rev-parse "$($o.headRefOid)^{tree}")".Trim()
+        if ($parent -ne $head -or $tree -ne "$(Invoke-Git $wt rev-parse 'HEAD^{tree}')".Trim()) {
+            Stop-Chain "$($o.url) 还开着，但它不是直接在发版分支头 $($head.Substring(0, 12)) 上，或者内容和这次的产物不一样：看一眼，关掉它再跑"
+        }
+        Ok "$($c.Name)：沿用开着的 $($o.url)（基线和内容都和这次一样）"
+        Merge-Pr $full $o.number
+        return
+    }
     if ($DryRun) { Note "（试跑，不推、不开 PR、不合）$full $branch → $ReleaseBranch"; return }
     & $GitExe -C $wt push -q origin "HEAD:refs/heads/$branch"
     if ($LASTEXITCODE) { Stop-Chain "推 $branch 到 $($c.Name) 的 fork 没成（只快进）" }
@@ -639,7 +662,7 @@ function Write-Plan([object[]]$sources, [object[]]$issues) {
     $lines = @('@{',
         "    # ModAVD $Version 的发布清单：tools\pubrel\release-chain.ps1 生成（$((Get-Date).ToString('yyyy-MM-dd HH:mm'))），再跑会重写",
         "    Version = $(Q $Version)",
-        "    ReleasePr = $(if ($pr -and $pr.number) { $pr.number } else { 0 }); ReviewedHead = $(Q $(if ($pr) { $pr.head } else { '' })); Output = $(Q $Output)",
+        "    ReleasePr = $(if ($pr -and $pr.number) { $pr.number } else { 0 }); ReviewedHead = $(Q $(if ($pr -and $State.reviewed -and $State.reviewed -eq $pr.head) { $State.reviewed } else { '' })); Output = $(Q $Output)",
         "    SeriesFallback = $(Q (Join-Path $Output 'patches\series.json'))",
         "    SrcRoot = $(Q $SrcRoot)",
         "    PrevBranch = $(Q $PrevBranch)",
@@ -699,7 +722,8 @@ function Write-ReleaseCommits {
     if ($left) { Stop-Chain "$Wt 还有没提交的改动：$($left -join '；')" }
 }
 
-# 发版 PR：推 release-prep/<版本> 到 fork（只快进），开进 release/0.<N>；已经开着的只更新 Reviewed-Head（正文里人写的回归不动）
+# 发版 PR：推 release-prep/<版本> 到 fork（只快进），开进 release/0.<N>；已经开着的只动 Reviewed-Head 那一行（正文里人写的回归不动）。
+# Reviewed-Head 只在给了 -ReviewedHead、而且它就是现在的头时写；头变了，旧的标记作废
 function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
     $full = "$Org/ModAVD"; $fork = Get-Fork $Repository
     if (-not (Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch")) {
@@ -715,11 +739,28 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
     }
     $pr = if ($DryRun) { $null } else { Find-Pr $full $RelBranch $ReleaseBranch $fork }
     if ($pr -and $pr.state -eq 'MERGED') { Stop-Chain "发版 PR $($pr.url) 已经合了；要改就另开" }
+    if ($ReviewedHead -and $ReviewedHead -ne $head) {
+        Stop-Chain "-ReviewedHead $($ReviewedHead.Substring(0, 12)) 不是发版 PR 现在的头 $($head.Substring(0, 12))（之后重打过包或改过提交）：按现在的包回归，再用这个头标"
+    }
+    if ($ReviewedHead) { $State.reviewed = $head; Ok "回归标记：$($head.Substring(0, 12))" }
+    elseif ($State.reviewed -and $State.reviewed -ne $head) {
+        Warn "发版 PR 的头从 $($State.reviewed.Substring(0, 12)) 变成了 $($head.Substring(0, 12))：之前标的回归作废，按现在的包重新回归后用 -ReviewedHead 再标"
+        $State.reviewed = ''
+    }
     $State.pr = @{ number = $(if ($pr) { [int]$pr.number } else { 0 }); head = $head }; Save-State
     Write-Plan $sources $issues
+    $reviewed = [bool]($State.reviewed -and $State.reviewed -eq $head)
     $body = Join-Path $WorkRoot 'pr-release.md'
-    if ($pr) { Write-Lf $body ((Get-GhJson pr view $pr.number --repo $full --json body).body) }
-    else {
+    if ($pr) {
+        # 正文里旧的 Reviewed-Head 先去掉：标的就是现在的头，下面 release-pr.ps1 再写回去；标的是旧头，换成一句作废说明
+        $text = (Get-GhJson pr view $pr.number --repo $full --json body).body
+        $text = [regex]::Replace($text, '(?m)^Reviewed-Head:[ \t]*(\S*)[ \t]*\r?$', {
+                param($m)
+                $old = $m.Groups[1].Value
+                if ($old -and $old -ne $head) { "（$($old.Substring(0, [Math]::Min(12, $old.Length))) 之后包或提交变过：上面的回归针对旧的头，按现在的包重新回归后再标）" } else { '' }
+            })
+        Write-Lf $body $text
+    } else {
         $own = (Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json).own
         $sums = Parse-Sums ([IO.File]::ReadAllText((Join-Path $Output 'SHA256SUMS.txt'), $Utf8))
         $base = if (Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch") { "refs/remotes/upstream/$ReleaseBranch" } else { 'refs/remotes/upstream/main' }
@@ -732,16 +773,18 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + @('', '## 这一版关的 issue', '',
             "发布时由 ``release/$Version.issues.json`` 核对后关：") + @($issues | ForEach-Object {
                 "- ModAVD/ModAVD#$($_.Issue)（$($_.Kind)）：$(if (@($_.Prs).Count) { (@($_.Prs) | ForEach-Object { "ModAVD/$_" }) -join '、' } else { $_.Note })" }) +
-        @('', '## 回归', '', '（回归后补）', '', "Reviewed-Head: $head", '')
+        @('', '## 回归', '', '（回归后补；回归过了用 `-ReviewedHead <这个 PR 的头>` 再跑一次发版链，才写 Reviewed-Head）', '')
         Write-Lf $body ($text -join "`n")
     }
-    & $PwshExe -NoProfile -File (Join-Path $Wt 'tools\pubrel\release-pr.ps1') -PlanFile $PlanPath -Repository $Wt -BodyFile $body -Python $Python
-    if ($LASTEXITCODE) { Stop-Chain "release-pr.ps1 -BodyFile 返回 $LASTEXITCODE" }
+    $rp = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release-pr.ps1'), '-PlanFile', $PlanPath, '-Repository', $Wt, '-Python', $Python)
+    if ($reviewed) { $rp += @('-BodyFile', $body) }
+    & $PwshExe @rp
+    if ($LASTEXITCODE) { Stop-Chain "release-pr.ps1 返回 $LASTEXITCODE" }
     if (Invoke-Git $Wt status --porcelain) { Stop-Chain "release-pr.ps1 改了 $Wt 里的 issues.json：清单和提交里的对不上，重跑 release-commit" }
     Test-Privacy @($body)
     if ($pr) {
         Invoke-GhChange pr edit $pr.number --repo $full --body-file $body | Out-Null
-        Ok "发版 PR $($pr.url)：Reviewed-Head 换成 $($head.Substring(0, 12))"
+        Ok "发版 PR $($pr.url)：$(if ($reviewed) { "Reviewed-Head $($head.Substring(0, 12))" } else { '还没标回归（没有 Reviewed-Head）' })"
     } else {
         Invoke-GhChange pr create --repo $full --base $ReleaseBranch --head "${fork}:$RelBranch" --title "发版：ModAVD $Version" --body-file $body --label enhancement | Out-Null
         if (-not $DryRun) {
@@ -910,7 +953,11 @@ try {
     Open-ReleasePr $sources $issues
     Done 'pr'
     Write-Host ''
-    Write-Host "做完了。接下来：发版回归（测 $Output 里的包）→ 回归过了合发版 PR → publish-release.ps1 -PlanFile $PlanPath" -ForegroundColor Green
+    if ($State.reviewed -and $State.reviewed -eq $State.pr.head) {
+        Write-Host "做完了，回归已标在 $($State.reviewed.Substring(0, 12))。接下来：合发版 PR → publish-release.ps1 -PlanFile $PlanPath" -ForegroundColor Green
+    } else {
+        Write-Host "做完了。接下来：发版回归（测 $Output 里的包，PR 头 $($State.pr.head)）→ 回归过了加 -ReviewedHead $($State.pr.head) 再跑一次 → 合发版 PR → publish-release.ps1 -PlanFile $PlanPath" -ForegroundColor Green
+    }
 } finally {
     Stop-Transcript | Out-Null
 }
