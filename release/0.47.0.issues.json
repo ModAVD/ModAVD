@@ -1,0 +1,97 @@
+{
+  "version": "0.47.0",
+  "manager": "0.47.0",
+  "components": {
+    "extras": "0.46.0",
+    "ime": "0.46.0",
+    "kernelsu": "0.46.0"
+  },
+  "issues": [
+    {
+      "issue": 393,
+      "prs": [
+        "ModAVDManager#290"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 417,
+      "prs": [
+        "ModAVDManager#281"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 422,
+      "prs": [
+        "ModAVDManager#293"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 428,
+      "prs": [
+        "ModAVDManager#294"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 430,
+      "prs": [
+        "ModAVDManager#285"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 431,
+      "prs": [],
+      "kind": "keep",
+      "note": "0.47.0 默认同步拷贝后，无头实例的截图不再有撕裂帧；带窗口的实例还有少量撕裂（约为 0.46.0 的一半），这个 issue 留着继续查。"
+    },
+    {
+      "issue": 432,
+      "prs": [
+        "ModAVDManager#284"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 433,
+      "prs": [
+        "ModAVDManager#283"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 434,
+      "prs": [
+        "ModAVDManager#286"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 435,
+      "prs": [
+        "ModAVDManager#285"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 437,
+      "prs": [
+        "ModAVDManager#295"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}

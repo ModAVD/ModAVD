@@ -1,0 +1,184 @@
+From b924c1d7151a2c39fdde9119cbd936408fde5b30 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 23:24:38 +0100
+Subject: [PATCH 132/160] MAS local: lazy RAM: end a wait when it is over, not
+ at the next commit
+
+A wait for host memory ("waiting for host memory" ... "host memory is
+back") only ended at a successful commit at least 1 s
+(LAZY_RAM_QUIET_MS) after the last refusal. The commits right after a
+wait (the waiter itself, the vCPUs it let through) are nearly always
+within that second, and in mode 1 there are few commits once the
+guest's working set is in, so "is back" came minutes late or never.
+Until then wait_start stayed set: the next shortage was logged as
+"still waiting ... after <seconds since the old one> s" instead of a
+new "waiting" line, its refusals and time went into the old wait's
+numbers, and the emergency reserve was only committed again at that
+late end, so the next host waiter started without it.
+
+- lazy_ram_wait_over_locked() takes the time and ends the wait only if
+  there is one (the check moved inside).
+- A refusal first ends a wait that has been quiet for 1 s, then starts
+  a new one with its own "waiting" line and count. It does not commit
+  the reserve again at that moment (that would take 32 MiB right when
+  the host refuses).
+- Every host access to lazy RAM (qemu_win32_lazy_ram_ensure(), also
+  for pieces already committed) and every decommit in mode 2 end a wait
+  that is over. The check before taking the lock is one load of
+  wait_start (and the tick count while a wait is open), so the
+  fast path stays a load and a branch.
+- The statistics line no longer commits the reserve again in the
+  middle of a wait (review P3-2): it would take the 32 MiB from the
+  wait.
+
+Host side waits stay without a limit (review P2-1, a product
+decision, unchanged).
+
+Test: the harness (util/lazy-ram-win32.inc.c compiled as is) has two
+new steps: after a wait, no "is back" before the quiet second, then a
+host access to an already committed piece ends it (line logged,
+wait_start cleared, reserve committed again) without any commit; a
+refusal after 1 s of quiet ends the open wait and opens a new one
+(two waits counted, a second "waiting" line). 0 failures; with the
+file as of the previous commit the new steps fail 7 checks. --simulate
+0 failures. 6 mutations of the new code: 5 caught; the sixth (the unlocked quiet-time check in the poll left out) only costs taking the lock, the check under the lock decides. Syntax check of
+oslib-win32.c with the release build's flags: 0 errors. The emulator
+has not been rebuilt or run with this change.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: I091a397a32212ab3bb2d3d36ae0c8f57798cd6e2
+---
+ util/lazy-ram-win32.inc.c | 56 ++++++++++++++++++++++++++++++++-------
+ 1 file changed, 46 insertions(+), 10 deletions(-)
+
+diff --git a/util/lazy-ram-win32.inc.c b/util/lazy-ram-win32.inc.c
+index 102347183..f2b4b0eda 100644
+--- a/util/lazy-ram-win32.inc.c
++++ b/util/lazy-ram-win32.inc.c
+@@ -29,7 +29,9 @@
+  *    first.
+  *
+  * Every wait leaves "MAS: lazy RAM: waiting for host memory" in the log, a
+- * "still waiting" line every 5 s, and "host memory is back" at the end.
++ * "still waiting" line every 5 s, and "host memory is back" at the end: once
++ * nothing has been refused for LAZY_RAM_QUIET_MS, at the next commit, host
++ * access to lazy RAM, decommit or refusal, whichever comes first.
+  */
+ #define LAZY_RAM_PIECE          ((size_t)2 << 20)
+ #define LAZY_RAM_MIN_SIZE       ((size_t)512 << 20)
+@@ -118,12 +120,20 @@ static bool lazy_ram_test_refuses_locked(size_t len)
+     return false;
+ }
+ 
++static void lazy_ram_wait_over_locked(uint64_t now, bool arm_spare);
++
+ /* Lock held. A commit was refused for piece @i. */
+ static void lazy_ram_refused_locked(size_t i, DWORD err, const char *who)
+ {
+     uint64_t now = GetTickCount64();
+ 
+     lazy_ram.refusals++;
++    /*
++     * A refusal after LAZY_RAM_QUIET_MS without one is a new shortage: end
++     * the last wait first, so that its numbers stay its own and this one gets
++     * a "waiting" line of its own. The reserve is not taken back right now.
++     */
++    lazy_ram_wait_over_locked(now, false);
+     if (!lazy_ram.wait_start) {
+         lazy_ram.wait_start = now;
+         lazy_ram.wait_last_log = now;
+@@ -148,21 +158,24 @@ static void lazy_ram_refused_locked(size_t i, DWORD err, const char *who)
+ }
+ 
+ /*
+- * Lock held, a commit went through. The wait is over once nothing has been
+- * refused for LAZY_RAM_QUIET_MS: several vCPUs fail and succeed in turns
+- * while memory trickles in, and that should read as one wait in the log.
++ * Lock held. Ends the current wait, if there is one and nothing has been
++ * refused for LAZY_RAM_QUIET_MS as of @now: several vCPUs fail and succeed
++ * in turns while memory trickles in, and that should read as one wait in the
++ * log. @arm_spare: commit the emergency reserve again.
+  */
+-static void lazy_ram_wait_over_locked(void)
++static void lazy_ram_wait_over_locked(uint64_t now, bool arm_spare)
+ {
+-    uint64_t now = GetTickCount64();
+     uint64_t waited = lazy_ram.wait_last_refusal - lazy_ram.wait_start;
+ 
+-    if (now - lazy_ram.wait_last_refusal < LAZY_RAM_QUIET_MS) {
++    if (!lazy_ram.wait_start ||
++        now - lazy_ram.wait_last_refusal < LAZY_RAM_QUIET_MS) {
+         return;
+     }
+     lazy_ram.waited_ms += waited;
+     lazy_ram.wait_start = 0;
+-    lazy_ram_spare_arm_locked();
++    if (arm_spare) {
++        lazy_ram_spare_arm_locked();
++    }
+     info_report("MAS: lazy RAM: host memory is back: waited %" PRIu64
+                 " ms, %" PRIu64 " refused attempts; %" PRIu64
+                 " of %zu MiB committed, emergency reserve %s",
+@@ -199,7 +212,7 @@ static bool lazy_ram_try_commit_locked(size_t i, uint64_t *counter,
+     }
+     (*counter)++;
+     if (unlikely(lazy_ram.wait_start)) {
+-        lazy_ram_wait_over_locked();
++        lazy_ram_wait_over_locked(GetTickCount64(), true);
+     }
+     /*
+      * Every 512 MiB of growth, and once a minute while pieces are being
+@@ -210,7 +223,10 @@ static bool lazy_ram_try_commit_locked(size_t i, uint64_t *counter,
+         now - lazy_ram.stats_tick >= 60000) {
+         lazy_ram.stats_tick = now;
+         lazy_ram.logged_bytes = lazy_ram.committed_bytes;
+-        lazy_ram_spare_arm_locked();
++        if (!lazy_ram.wait_start) {
++            /* Not in the middle of a wait: that would take 32 MiB from it. */
++            lazy_ram_spare_arm_locked();
++        }
+         info_report("MAS: lazy RAM: %" PRIu64 " of %zu MiB committed "
+                     "(pieces by guest %" PRIu64 ", host %" PRIu64
+                     ", exception %" PRIu64 "; given back %" PRIu64
+@@ -312,6 +328,24 @@ static void lazy_ram_commit_for_host(size_t i, uint64_t *counter,
+     }
+ }
+ 
++/*
++ * Called without the lock. Ends a wait that is over although nothing is
++ * committed any more (mode 1 once the guest's working set is in), so that
++ * "is back" is logged and the reserve re-armed about LAZY_RAM_QUIET_MS after
++ * the last refusal, not only at the next commit. The unlocked reads are only
++ * a hint, checked again under the lock.
++ */
++static void lazy_ram_wait_poll(void)
++{
++    if (likely(!lazy_ram.wait_start) ||
++        GetTickCount64() - lazy_ram.wait_last_refusal < LAZY_RAM_QUIET_MS) {
++        return;
++    }
++    EnterCriticalSection(&lazy_ram.lock);
++    lazy_ram_wait_over_locked(GetTickCount64(), true);
++    LeaveCriticalSection(&lazy_ram.lock);
++}
++
+ void qemu_win32_lazy_ram_ensure(void *addr, size_t len)
+ {
+     size_t first, last, i;
+@@ -323,6 +357,7 @@ void qemu_win32_lazy_ram_ensure(void *addr, size_t len)
+         lazy_ram.no_ensure_thread == GetCurrentThreadId()) {
+         return;
+     }
++    lazy_ram_wait_poll();
+     first = ((uint8_t *)addr - lazy_ram.base) / LAZY_RAM_PIECE;
+     last = (MIN((size_t)((uint8_t *)addr - lazy_ram.base) + len,
+                 lazy_ram.size) - 1) / LAZY_RAM_PIECE;
+@@ -416,6 +451,7 @@ int qemu_win32_lazy_ram_discard(void *addr, size_t len)
+     if (!VirtualFree(addr, len, MEM_DECOMMIT)) {
+         ret = -EINVAL;
+     }
++    lazy_ram_wait_over_locked(GetTickCount64(), true);
+     LeaveCriticalSection(&lazy_ram.lock);
+     return ret;
+ }
