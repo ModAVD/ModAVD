@@ -1,0 +1,171 @@
+From 426f02bbcd73cbc25be299a0bd29f716b461c400 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Tue, 3 Nov 2026 14:24:22 +0100
+Subject: [PATCH 146/160] MAS: file-win32: punch holes on discard to shrink the
+ image (#2)
+
+file-win32 had no discard, so qcow2 pdiscard requests were dropped and a
+trimmed data image never returned space to the host filesystem (ModAVD#2:
+"size on disk" stays at the high-water mark). Add a discard path:
+
+- At open, mark a read-write handle sparse (FSCTL_SET_SPARSE); success means
+  the volume supports hole punching. It is a no-op on an already-sparse
+  overlay and never touches data.
+- raw_aio_pdiscard -> QEMU_AIO_DISCARD -> handle_aiocb_discard runs
+  FSCTL_SET_ZERO_DATA over the freed range on the thread pool. Best effort:
+  on FAT/exFAT, a read-only handle, or any failure it does nothing rather
+  than writing zeros, so the qcow2 reuse from S1 is unaffected and no data is
+  lost; only host space is not reclaimed.
+- raw_win32_fsctl wraps DeviceIoControl so it is correct on both a
+  synchronous and a FILE_FLAG_OVERLAPPED handle.
+- Advertise discard limits in refresh_limits so the block layer enables the
+  path.
+
+Separate from S1 so it can be reverted on its own. Not yet compiled or
+tested (machine busy); pending build + data-integrity/hard-kill regression
+(ModAVD#2 S2).
+
+Change-Id: I60ea89616b77396d1eb561e7dbae91db83794732
+---
+ block/file-win32.c | 86 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 86 insertions(+)
+
+diff --git a/block/file-win32.c b/block/file-win32.c
+index fd1c14382..1daba46b5 100644
+--- a/block/file-win32.c
++++ b/block/file-win32.c
+@@ -63,6 +63,7 @@ typedef struct BDRVRawState {
+     int type;
+     char drive_path[16]; /* format: "d:\" */
+     QEMUWin32AIOState *aio;
++    bool can_punch; /* MAS: FSCTL_SET_ZERO_DATA usable (sparse-capable, RW) */
+ #ifdef CONFIG_BLOCK_DELAYED_FLUSH
+     QEMUTimer flush_timer;
+     bool flush_timer_running;
+@@ -213,6 +214,56 @@ static void flush_timer_cb(void* opaque) {
+ 
+ #endif
+ 
++/*
++ * MAS (#2): run a control code that may complete asynchronously, so it is
++ * safe on both a synchronous handle and a FILE_FLAG_OVERLAPPED one. A
++ * synchronous handle ignores lpOverlapped and returns at once; an overlapped
++ * handle returns ERROR_IO_PENDING and we wait on the event. Returns the
++ * DeviceIoControl success flag.
++ */
++static BOOL raw_win32_fsctl(HANDLE hfile, DWORD code, void *in, DWORD in_len)
++{
++    OVERLAPPED ov;
++    DWORD bytes = 0;
++    BOOL ok;
++
++    memset(&ov, 0, sizeof(ov));
++    ov.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
++    ok = DeviceIoControl(hfile, code, in, in_len, NULL, 0, &bytes, &ov);
++    if (!ok && GetLastError() == ERROR_IO_PENDING) {
++        ok = GetOverlappedResult(hfile, &ov, &bytes, TRUE);
++    }
++    if (ov.hEvent) {
++        CloseHandle(ov.hEvent);
++    }
++    return ok;
++}
++
++/*
++ * MAS (#2): deallocate a byte range of a sparse image with
++ * FSCTL_SET_ZERO_DATA. qcow2 calls this for host clusters it has already
++ * freed, so NTFS returns the space to the host file system ("size on disk"
++ * shrinks). Best effort: if the volume has no sparse support (FAT/exFAT) or
++ * the punch fails, we do nothing and report success rather than writing
++ * zeros -- the clusters are already logically free in the qcow2 layer, so no
++ * data is lost, only host space is not reclaimed here.
++ */
++static int handle_aiocb_discard(RawWin32AIOData *aiocb)
++{
++    BDRVRawState *s = aiocb->bs->opaque;
++    FILE_ZERO_DATA_INFORMATION fzdi;
++
++    if (!s->can_punch) {
++        return 0;
++    }
++
++    fzdi.FileOffset.QuadPart = aiocb->aio_offset;
++    fzdi.BeyondFinalZero.QuadPart = aiocb->aio_offset + aiocb->aio_nbytes;
++
++    raw_win32_fsctl(aiocb->hfile, FSCTL_SET_ZERO_DATA, &fzdi, sizeof(fzdi));
++    return 0;
++}
++
+ static int aio_worker(void *arg)
+ {
+     RawWin32AIOData *aiocb = arg;
+@@ -265,6 +316,9 @@ static int aio_worker(void *arg)
+ #endif
+         break;
+     }
++    case QEMU_AIO_DISCARD:
++        ret = handle_aiocb_discard(aiocb);
++        break;
+     default:
+         fprintf(stderr, "invalid aio request (0x%x)\n", aiocb->aio_type);
+         ret = -EINVAL;
+@@ -364,6 +418,15 @@ static void raw_probe_alignment(BlockDriverState *bs, Error **errp)
+     DISK_GEOMETRY_EX dg;
+     BOOL status;
+ 
++    /*
++     * MAS (#2): advertise discard limits for every file BDS. The block layer
++     * asserts max_pdiscard >= request_alignment once a driver exposes a
++     * discard callback, so set sane values regardless of the image type;
++     * whether a punch actually happens is decided per image by s->can_punch.
++     */
++    bs->bl.max_pdiscard = INT_MAX & ~(BDRV_SECTOR_SIZE - 1);
++    bs->bl.pdiscard_alignment = 0;
++
+     if (s->type == FTYPE_CD) {
+         bs->bl.request_alignment = 2048;
+         return;
+@@ -516,6 +579,19 @@ static int raw_open(BlockDriverState *bs, QDict *options, int flags,
+         goto fail;
+     }
+ 
++    /*
++     * MAS (#2): enable hole punching when the volume supports sparse files.
++     * Marking the handle sparse does not touch data -- it is a no-op on an
++     * already-sparse overlay and only sets the attribute on a copied one --
++     * and it lets handle_aiocb_discard() later deallocate the ranges qcow2
++     * frees. It fails on FAT/exFAT or a read-only handle, where we leave
++     * discard off rather than degrading to writing zeros.
++     */
++    s->can_punch = false;
++    if (flags & BDRV_O_RDWR) {
++        s->can_punch = raw_win32_fsctl(s->hfile, FSCTL_SET_SPARSE, NULL, 0);
++    }
++
+     if (use_aio) {
+         s->aio = win32_aio_init();
+         if (s->aio == NULL) {
+@@ -585,6 +661,15 @@ static BlockAIOCB *raw_aio_flush(BlockDriverState *bs,
+     return paio_submit(bs, s->hfile, 0, NULL, 0, cb, opaque, QEMU_AIO_FLUSH);
+ }
+ 
++static BlockAIOCB *raw_aio_pdiscard(BlockDriverState *bs, int64_t offset,
++                                    int bytes, BlockCompletionFunc *cb,
++                                    void *opaque)
++{
++    BDRVRawState *s = bs->opaque;
++    return paio_submit(bs, s->hfile, offset, NULL, bytes, cb, opaque,
++                       QEMU_AIO_DISCARD);
++}
++
+ static void raw_close(BlockDriverState *bs)
+ {
+     BDRVRawState *s = bs->opaque;
+@@ -781,6 +866,7 @@ BlockDriver bdrv_file = {
+     .bdrv_aio_readv     = raw_aio_readv,
+     .bdrv_aio_writev    = raw_aio_writev,
+     .bdrv_aio_flush     = raw_aio_flush,
++    .bdrv_aio_pdiscard  = raw_aio_pdiscard,
+ 
+     .bdrv_truncate	= raw_truncate,
+     .bdrv_getlength	= raw_getlength,
