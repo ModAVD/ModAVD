@@ -686,12 +686,15 @@ function Write-Plan([object[]]$sources, [object[]]$issues) {
 
 # 发版提交：打包带出的改动一个；补丁系列、BASE.md、release/<版本>.* 一个。BASE.md 的「发布前填写」要读补丁来写，有就停
 function Write-ReleaseCommits {
-    # 按暂存区挑，不按 HEAD：release.ps1 收录 incoming/ 时已经 git rm 了，目录和暂存区里都没有它，git add 会报 pathspec 不匹配
-    $paths = @('manifests', 'incoming' | Where-Object { (Test-Path -LiteralPath (Join-Path $Wt $_)) -or (Try-Git $Wt ls-files '--' $_) })
-    if ($paths) { Invoke-Git $Wt add -A '--' @paths | Out-Null }
-    if (Invoke-Git $Wt diff --cached --name-only) {
-        Invoke-Git $Wt commit -q -m "发版：ModAVD $Version 打包带出的改动" | Out-Null
-        Ok "提交 $(Invoke-Git $Wt rev-parse --short=12 HEAD)：打包带出的改动（$((Invoke-Git $Wt show --name-only --format= HEAD) -join '、')）"
+    # git add 只给目录或暂存区里有的：release.ps1 收录 incoming/ 时已经 git rm 了，两处都没有它，git add 会报 pathspec 不匹配。
+    # 提交再加上 HEAD 里有的，暂存好的删除才进得来
+    $addPaths = @('manifests', 'incoming' | Where-Object { (Test-Path -LiteralPath (Join-Path $Wt $_)) -or (Try-Git $Wt ls-files '--' $_) })
+    $paths = @('manifests', 'incoming' | Where-Object { $addPaths -contains $_ -or (Try-Git $Wt ls-tree -d HEAD $_) })
+    # 每个提交只看、只提交自己的路径：暂存区里别的东西（比如上一轮停下时留下的）不混进来
+    if ($addPaths) { Invoke-Git $Wt add -A '--' @addPaths | Out-Null }
+    if ($paths -and (Invoke-Git $Wt diff --cached --name-only '--' @paths)) {
+        Invoke-Git $Wt commit -q -m "发版：ModAVD $Version 打包带出的改动" '--' @paths | Out-Null
+        Ok "提交 $(Invoke-Git $Wt rev-parse --short=12 HEAD)：打包带出的改动（$((Invoke-Git $Wt show --name-only --format= HEAD | ForEach-Object { ($_ -split '/')[0..1] -join '/' } | Select-Object -Unique) -join '、')）"
     }
     $dirs = Get-Content -LiteralPath (Join-Path $Output 'logs\patch-dirs.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
     $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
@@ -719,8 +722,8 @@ function Write-ReleaseCommits {
         Stop-Chain "$baseMd 里还有 $($ph.Count) 处「$Placeholder」（第 $(($ph.LineNumber) -join '、') 行）：读 patches 下这一版新补丁和它们所改文件的文件头，照上面几行的写法写上许可证、各做了什么（不用提交）再跑"
     }
     Invoke-Git $Wt add -A '--' patches release | Out-Null
-    if (Invoke-Git $Wt diff --cached --name-only) {
-        Invoke-Git $Wt commit -q -m "发版：ModAVD $Version 补丁系列和发版文件" | Out-Null
+    if (Invoke-Git $Wt diff --cached --name-only '--' patches release) {
+        Invoke-Git $Wt commit -q -m "发版：ModAVD $Version 补丁系列和发版文件" '--' patches release | Out-Null
         Ok "提交 $(Invoke-Git $Wt rev-parse --short=12 HEAD)：补丁系列和发版文件"
     } else { Ok '补丁系列和发版文件没变' }
     $left = @(Invoke-Git $Wt status --porcelain)
@@ -901,8 +904,8 @@ try {
         if ($new -ne $text) { [IO.File]::WriteAllText($pin, $new, $Utf8); $imeNote = "，输入法换成 $Version 的 APK" }
     }
     Invoke-Git $Wt add -A '--' tools/pubrel/config | Out-Null
-    if (Invoke-Git $Wt diff --cached --name-only) {
-        Invoke-Git $Wt commit -q -m "发版准备：$Version 更新内容汇总$imeNote" | Out-Null
+    if (Invoke-Git $Wt diff --cached --name-only '--' tools/pubrel/config) {
+        Invoke-Git $Wt commit -q -m "发版准备：$Version 更新内容汇总$imeNote" '--' tools/pubrel/config | Out-Null
         Ok "提交 $(Invoke-Git $Wt rev-parse --short=12 HEAD)：发版准备：$Version 更新内容汇总$imeNote"
     } else { Ok '更新内容和钉值都没变' }
     Done 'changelog'
