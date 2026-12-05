@@ -1,0 +1,1600 @@
+From 8ae7a6f3ac900bccf36ddbcd9e0c5dfa643a127b Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 10:17:22 +0800
+Subject: [PATCH 154/160] whpx: route window keymaps to owned guest inputs
+
+---
+ android-qemu2-glue/qemu-setup.cpp             |  12 +
+ .../android-emu/android/multitouch-screen.c   |  10 +-
+ .../include/android/skin/event.h              |   2 +
+ .../src/android/skin/generic-event.cpp        |   2 +
+ .../src/android/skin/keyboard.c               |  43 +-
+ .../src/android/skin/winsys-headless.cpp      |   2 +
+ .../modules/aemu-ui-qt/CMakeLists.txt         |   1 +
+ .../android/skin/qt/emulator-qt-window.cpp    | 353 +++++++---
+ .../src/android/skin/qt/emulator-qt-window.h  |  18 +
+ .../src/android/skin/qt/modavd-keymap.cpp     | 614 ++++++++++++++++++
+ .../src/android/skin/qt/modavd-keymap.h       | 121 ++++
+ .../skin/qt/native-event-filter-factory.cpp   |  17 +
+ .../src/android/skin/qt/winsys-qt.cpp         |  11 +
+ .../include/android/skin/winsys.h             |   1 +
+ .../aemu-ui-window/src/android/skin/ui.c      |   2 +
+ 15 files changed, 1133 insertions(+), 76 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+
+diff --git a/android-qemu2-glue/qemu-setup.cpp b/android-qemu2-glue/qemu-setup.cpp
+index 49e6cb7fe..a4f96b592 100644
+--- a/android-qemu2-glue/qemu-setup.cpp
++++ b/android-qemu2-glue/qemu-setup.cpp
+@@ -135,6 +135,7 @@ extern "C" {
+ #include "qemu/thread.h"
+ #include "sysemu/device_tree.h"
+ #include "sysemu/sysemu.h"
++#include "sysemu/reset.h"
+ 
+ extern char* android_op_ports;
+ 
+@@ -251,6 +252,17 @@ bool qemu_android_emulation_early_setup() {
+ 
+     // Make sure we override the ctrl-C handler as soon as possible.
+     qemu_set_ctrlc_handler(&skin_winsys_quit_request);
++#ifdef _WIN32
++    if (std::getenv("MODAVD_KEYMAP_DOCUMENT") &&
++        !getConsoleAgents()->settings->android_cmdLineOptions()->no_window) {
++        qemu_add_vm_change_state_handler([](void*, int running, RunState) {
++            skin_winsys_keymap_guest_state(running != 0, false);
++        }, nullptr);
++        qemu_register_reset([](void*) {
++            skin_winsys_keymap_guest_state(runstate_is_running(), true);
++        }, nullptr);
++    }
++#endif
+ 
+     // Ensure charpipes i/o are handled properly.
+     main_loop_register_poll_callback(qemu_charpipe_poll);
+diff --git a/android/android-emu/android/multitouch-screen.c b/android/android-emu/android/multitouch-screen.c
+index 880fe53d9..770de7663 100644
+--- a/android/android-emu/android/multitouch-screen.c
++++ b/android/android-emu/android/multitouch-screen.c
+@@ -770,9 +770,15 @@ void multitouch_update(MTESource source,
+         }
+         _touch_down(mts_state, &data->u.multi_touch_point, dx, dy);
+     } else if (data->type == kEventTouchUpdate) {
+-        _touch_update(mts_state, &data->u.multi_touch_point, dx, dy, slot_index);
++        // A full device can refuse a contact's down. Its later events still
++        // arrive with that source id and have no guest slot to update.
++        if (slot_index >= 0) {
++            _touch_update(mts_state, &data->u.multi_touch_point, dx, dy, slot_index);
++        }
+     } else if (data->type == kEventTouchEnd) {
+-        _touch_release(mts_state, slot_index);
++        if (slot_index >= 0) {
++            _touch_release(mts_state, slot_index);
++        }
+     } else {
+         assert(1 == 2 && "Event type not supported");
+         return;
+diff --git a/android/android-ui/modules/aemu-ui-common/include/android/skin/event.h b/android/android-ui/modules/aemu-ui-common/include/android/skin/event.h
+index ad6e038ae..38293ef7a 100644
+--- a/android/android-ui/modules/aemu-ui-common/include/android/skin/event.h
++++ b/android/android-ui/modules/aemu-ui-common/include/android/skin/event.h
+@@ -58,6 +58,8 @@ typedef enum {
+     kEventAddDisplay,
+     kEventRemoveDisplay,
+     kEventSetFoldedSkin,
++    kEventKeymapModifierDown,
++    kEventKeymapModifierUp,
+ } SkinEventType;
+ 
+ // The numeric values represent the bit positions in the button state
+diff --git a/android/android-ui/modules/aemu-ui-common/src/android/skin/generic-event.cpp b/android/android-ui/modules/aemu-ui-common/src/android/skin/generic-event.cpp
+index 51e322d08..d6a51d323 100644
+--- a/android/android-ui/modules/aemu-ui-common/src/android/skin/generic-event.cpp
++++ b/android/android-ui/modules/aemu-ui-common/src/android/skin/generic-event.cpp
+@@ -70,6 +70,8 @@ SkinEvent createSkinEvent(SkinEventType t) {
+     e.type = t;
+     switch (t) {
+         case kEventKeyDown:
++        case kEventKeymapModifierDown:
++        case kEventKeymapModifierUp:
+         case kEventKeyUp:
+             e.u.key = {};
+             break;
+diff --git a/android/android-ui/modules/aemu-ui-common/src/android/skin/keyboard.c b/android/android-ui/modules/aemu-ui-common/src/android/skin/keyboard.c
+index 5d73e7ee2..b63769511 100644
+--- a/android/android-ui/modules/aemu-ui-common/src/android/skin/keyboard.c
++++ b/android/android-ui/modules/aemu-ui-common/src/android/skin/keyboard.c
+@@ -45,6 +45,7 @@ struct SkinKeyboard {
+     SkinKeycodeBuffer keycodes[1];
+ 
+     bool hw_arc;
++    int keymap_modifiers;
+ };
+ 
+ #define DEFAULT_ANDROID_CHARMAP "qwerty2"
+@@ -266,9 +267,36 @@ static void process_modifier_key(SkinKeyboard* kb, SkinEvent* ev, int down) {
+     }
+ }
+ 
++static int keymap_modifier_bit(int code) {
++    switch (code) {
++        case LINUX_KEY_RIGHTSHIFT: return kKeyModRShift;
++        case LINUX_KEY_RIGHTCTRL: return kKeyModRCtrl;
++        case LINUX_KEY_RIGHTALT: return kKeyModRAlt;
++        default: return keycode_to_mod(code);
++    }
++}
++
++static int held_keymap_modifier_groups(const SkinKeyboard* kb) {
++    const int groups[] = {kKeyModLShift | kKeyModRShift, kKeyModLCtrl | kKeyModRCtrl,
++                          kKeyModLAlt | kKeyModRAlt};
++    int mask = 0;
++    for (unsigned i = 0; i < sizeof(groups) / sizeof(groups[0]); ++i)
++        if (kb->keymap_modifiers & groups[i]) mask |= groups[i];
++    return mask;
++}
++
+ void skin_keyboard_process_event(SkinKeyboard* kb, SkinEvent* ev, int down) {
++    if (ev->type == kEventKeymapModifierDown || ev->type == kEventKeymapModifierUp) {
++        const int bit = keymap_modifier_bit(ev->u.key.keycode);
++        if (down) kb->keymap_modifiers |= bit;
++        else kb->keymap_modifiers &= ~bit;
++        skin_keyboard_add_key_event(kb, ev->u.key.keycode, down);
++        skin_keyboard_flush(kb);
++        return;
++    }
+     if (ev->type == kEventTextInput &&
+         !feature_is_enabled(kFeature_QtRawKeyboardInput)) {
++        const int first = kb->keycodes->keycode_count;
+         SkinKeyMod mod = 0;
+         if (kb->hw_arc) {
+             /* skin_keyboard_process_unicode_event will generate capslock
+@@ -323,6 +351,18 @@ void skin_keyboard_process_event(SkinKeyboard* kb, SkinEvent* ev, int down) {
+             skin_keyboard_add_key_event(kb, LINUX_KEY_LEFTSHIFT, 1);
+         }
+ 
++        if (kb->keymap_modifiers) {
++            // Text and charmap conversion can generate modifier pairs around a
++            // character. A host-owned modifier stays down until its physical up.
++            const int held = held_keymap_modifier_groups(kb);
++            int keep = first;
++            for (int i = first; i < kb->keycodes->keycode_count; ++i) {
++                const int code = kb->keycodes->keycodes[i];
++                if (!(keymap_modifier_bit(code & 0x3ff) & held))
++                    kb->keycodes->keycodes[keep++] = code;
++            }
++            kb->keycodes->keycode_count = keep;
++        }
+         skin_keyboard_flush(kb);
+     } else if (ev->type == kEventKeyDown || ev->type == kEventKeyUp) {
+         int keycode = ev->u.key.keycode;
+@@ -348,7 +388,8 @@ void skin_keyboard_process_event(SkinKeyboard* kb, SkinEvent* ev, int down) {
+         }
+ 
+         /* first, try the keyboard-mode-independent keys */
+-        const int code = skin_keyboard_key_to_code(kb, keycode, mod, down);
++        const int code = skin_keyboard_key_to_code(kb, keycode,
++                kb->keymap_modifiers ? mod & ~held_keymap_modifier_groups(kb) : mod, down);
+         if (code == 0) {
+             return;
+         }
+diff --git a/android/android-ui/modules/aemu-ui-headless/src/android/skin/winsys-headless.cpp b/android/android-ui/modules/aemu-ui-headless/src/android/skin/winsys-headless.cpp
+index c6711c7b0..88de26ca9 100644
+--- a/android/android-ui/modules/aemu-ui-headless/src/android/skin/winsys-headless.cpp
++++ b/android/android-ui/modules/aemu-ui-headless/src/android/skin/winsys-headless.cpp
+@@ -318,6 +318,8 @@ extern WinsysPreferredGlesApiLevel skin_winsys_get_preferred_gles_apilevel() {
+     return WINSYS_GLESAPILEVEL_PREFERENCE_AUTO;
+ }
+ 
++void skin_winsys_keymap_guest_state(bool, bool) {}
++
+ extern void skin_winsys_quit_request() {
+     D(__FUNCTION__);
+ 
+diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+index b54d50f88..8a36e9ef1 100644
+--- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+@@ -23,6 +23,7 @@ android_qt_lib(
+       android/skin/qt/emulator-container.cpp
+       android/skin/qt/emulator-overlay.cpp
+       android/skin/qt/emulator-qt-window.cpp
++      android/skin/qt/modavd-keymap.cpp
+       android/skin/qt/event-qt.cpp
+       android/skin/qt/extended-window.cpp
+       android/skin/qt/extended.ui
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 7e5b90ea6..20bda902e 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -121,6 +121,8 @@
+ #include <QTabletEvent>
+ #include <QToolTip>
+ #include <QTouchEvent>
++#include <QContextMenuEvent>
++#include <QLocale>
+ #include <QWindow>
+ #include <Qt>
+ #include <QtCore>
+@@ -1015,6 +1017,7 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+         if (stage == Snapshotter::Stage::Start) {
+             runOnUiThread([this, op]() {
+                 AutoLock lock(mSnapshotStateLock);
++                if (mKeymap) mKeymap->inputLost();
+                 mShouldShowSnapshotModalOverlay = true;
+                 QTimer::singleShot(500, QApplication::instance(), [this, op]() {
+                     AutoLock lock(mSnapshotStateLock);
+@@ -1077,6 +1080,69 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+         queueSkinEvent(createMouseTrackingSkinEvent(kEventMouseStartTracking));
+     }
+ 
++#ifdef _WIN32
++    const auto keymapPath = qEnvironmentVariable("MODAVD_KEYMAP_DOCUMENT");
++    if (QDir::isAbsolutePath(keymapPath) &&
++        !getConsoleAgents()->settings->android_cmdLineOptions()->grpc_ui) {
++        ModavdKeymap::Output output;
++        output.touch = [this](ModavdKeymap::Touch phase, int id, QPointF position) {
++            const QRect display = keymapContentRect();
++            const QPoint local(display.left() + qRound(position.x() * (display.width() - 1)),
++                               display.top() + qRound(position.y() * (display.height() - 1)));
++            const QPoint global = mapToGlobal(local);
++            const bool up = phase == ModavdKeymap::Touch::Up;
++            auto event = createSkinEvent(up ? kEventTouchEnd :
++                phase == ModavdKeymap::Touch::Down ? kEventTouchBegin : kEventTouchUpdate);
++            auto& p = event.u.multi_touch_point;
++            p.id = id;
++            p.x = local.x();
++            p.y = local.y();
++            p.x_global = global.x();
++            p.y_global = global.y();
++            p.pressure = up ? 0 : MTS_PRESSURE_RANGE_MAX / 2;
++            p.touch_minor = p.touch_major = 4;
++            p.display_id = 0;
++            p.skip_sync = false;
++            queueSkinEvent(std::move(event));
++        };
++        output.key = [this](int key, bool down) {
++            const bool navigation = key == LINUX_KEY_BACK || key == LINUX_KEY_HOME;
++            const auto type = navigation ? (down ? kEventKeyDown : kEventKeyUp)
++                                         : (down ? kEventKeymapModifierDown : kEventKeymapModifierUp);
++            auto event = createSkinEvent(type);
++            event.u.key.keycode = key;
++            event.u.key.mod = 0;
++            queueSkinEvent(std::move(event));
++        };
++        output.nativeUp = [this](int id, QPointF position) {
++            auto event = createSkinEvent(kEventTouchEnd);
++            auto& point = event.u.multi_touch_point;
++            point.id = id;
++            point.x = qRound(position.x());
++            point.y = qRound(position.y());
++            const auto global = mapToGlobal(position.toPoint());
++            point.x_global = global.x();
++            point.y_global = global.y();
++            point.display_id = 0;
++            point.pressure = 0;
++            point.skip_sync = false;
++            queueSkinEvent(std::move(event));
++        };
++        output.nativePenUp = [this] {
++            auto event = mLastKeymapPen;
++            event.type = kEventPenRelease;
++            event.u.pen.pressure = 0;
++            event.u.pen.button_pressed = false;
++            event.u.pen.skip_sync = false;
++            mPenTouchState = TouchState::NOT_TOUCHING;
++            queueSkinEvent(std::move(event));
++        };
++        output.changed = [this] { emit keymapStatusChanged(); };
++        mKeymap = std::make_unique<ModavdKeymap>(keymapPath, std::move(output));
++        mKeymap->guestState(false, false);
++        mKeymap->reload();
++    }
++#endif
+     // Follow what the guest input method reports. The callback runs on the
+     // thread that holds the VM lock; the destructor removes it before |this|
+     // goes away. The cursor QRect carries the guest's left, top, right and
+@@ -1105,6 +1171,7 @@ EmulatorQtWindow* EmulatorQtWindow::getInstance() {
+ }
+ 
+ EmulatorQtWindow::~EmulatorQtWindow() {
++    if (mKeymap) mKeymap->inputLost();
+     // adb commands of the safe shutdown may still complete; they no longer
+     // reach the window.
+     mSafeShutdown->detach();
+@@ -1140,6 +1207,7 @@ EmulatorQtWindow::~EmulatorQtWindow() {
+ }
+ 
+ void EmulatorQtWindow::focusOutEvent(QFocusEvent* event) {
++    if (mKeymap) mKeymap->inputLost();
+     for (auto& key : mHeldModifiers) {
+         SkinEvent skin_event = createSkinEvent(kEventKeyUp);
+         skin_event.u.key.keycode = key;
+@@ -1266,6 +1334,7 @@ void EmulatorQtWindow::slot_gpuWarningMessageAccepted() {
+ }
+ 
+ void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
++    if (mKeymap) mKeymap->inputLost();
+     // make sure to use the close button on tool window. Once Qt quits, the
+     // tool window may be gone already; see slot_clearInstance.
+     if (mToolWindow && !mToolWindow->isLeanToolbar() && isMainThreadRunning() &&
+@@ -2174,6 +2243,7 @@ void EmulatorQtWindow::setPauseAvdWhenMinimized(bool pause) {
+ }
+ 
+ void EmulatorQtWindow::showMinimized() {
++    if (mKeymap) mKeymap->inputLost();
+ #ifndef _WIN32
+     // For Mac and Linux, ensure that the window has a frame and
+     // minimize buttons while it is minimized.
+@@ -2220,68 +2290,112 @@ void EmulatorQtWindow::showMinimized() {
+ 
+ void EmulatorQtWindow::handleTouchPoints(const QTouchEvent& touch,
+                                          uint32_t displayId) {
+-    unsigned char nrOfPoints = 0;
+-    unsigned char lastValidTouchPointIndex = 0;
+-    for (int i = touch.touchPoints().count() - 1; i >= 0; --i) {
+-        if (touch.touchPoints()[i].state() != QEventPoint::Stationary) {
+-            lastValidTouchPointIndex = i;
+-            break;
++    QVector<SkinEvent> changes;
++    const auto device = reinterpret_cast<quintptr>(touch.pointingDevice());
++    for (const auto& elem : touch.points()) {
++        auto type = kEventTouchUpdate;
++        auto phase = ModavdKeymap::Touch::Move;
++        switch (elem.state()) {
++            case QEventPoint::Pressed:
++                type = kEventTouchBegin;
++                phase = ModavdKeymap::Touch::Down;
++                break;
++            case QEventPoint::Released:
++                type = kEventTouchEnd;
++                phase = ModavdKeymap::Touch::Up;
++                break;
++            case QEventPoint::Updated: break;
++            default: continue;
+         }
+-    }
+-    for (auto const& elem : touch.touchPoints()) {
+-        SkinEvent skin_event;
+-        bool eventSet = false;
+-        if (elem.state() == QEventPoint::Pressed) {
+-            skin_event = createSkinEvent(kEventTouchBegin);
+-            eventSet = true;
+-        } else if (elem.state() == QEventPoint::Updated) {
+-            skin_event = createSkinEvent(kEventTouchUpdate);
+-            eventSet = true;
+-        } else if (elem.state() == QEventPoint::Released) {
+-            skin_event = createSkinEvent(kEventTouchEnd);
+-            eventSet = true;
++        int id = elem.id();
++        if (mKeymap && displayId == 0) {
++            auto owned = mKeymap->nativeTouch(device, id, phase, elem.position());
++            if (!owned) continue;
++            id = *owned;
+         }
+-        if (eventSet) {
+-            bool lasElementFound = false;
+-            skin_event.u.multi_touch_point.x = elem.pos().x();
+-            skin_event.u.multi_touch_point.y = elem.pos().y();
+-            skin_event.u.multi_touch_point.x_global = elem.screenPos().x();
+-            skin_event.u.multi_touch_point.y_global = elem.screenPos().y();
+-            skin_event.u.multi_touch_point.id = elem.id();
+-            skin_event.u.multi_touch_point.pressure =
+-                    (int)(elem.pressure() * MTS_PRESSURE_RANGE_MAX);
+-            skin_event.u.multi_touch_point.touch_minor =
+-                    std::min(elem.ellipseDiameters().rheight(),
+-                             elem.ellipseDiameters().rwidth());
+-            skin_event.u.multi_touch_point.touch_major =
+-                    std::max(elem.ellipseDiameters().rheight(),
+-                             elem.ellipseDiameters().rwidth());
+-            skin_event.u.multi_touch_point.orientation = elem.rotation();
+-            if (nrOfPoints == lastValidTouchPointIndex) {
+-                skin_event.u.multi_touch_point.skip_sync = false;
+-                lasElementFound = true;
+-            } else {
+-                skin_event.u.multi_touch_point.skip_sync = true;
+-            }
+-            skin_event.u.multi_touch_point.display_id = displayId;
+ 
+-            queueSkinEvent(std::move(skin_event));
+-            if (lasElementFound) {
++        auto event = createSkinEvent(type);
++        auto& p = event.u.multi_touch_point;
++        p.x = elem.position().x();
++        p.y = elem.position().y();
++        p.x_global = elem.globalPosition().x();
++        p.y_global = elem.globalPosition().y();
++        p.id = id;
++        p.pressure = int(elem.pressure() * MTS_PRESSURE_RANGE_MAX);
++        p.touch_minor = std::min(elem.ellipseDiameters().height(), elem.ellipseDiameters().width());
++        p.touch_major = std::max(elem.ellipseDiameters().height(), elem.ellipseDiameters().width());
++        p.orientation = elem.rotation();
++        p.display_id = displayId;
++        p.skip_sync = true;
++        changes.append(event);
++    }
++    if (!changes.empty()) changes.last().u.multi_touch_point.skip_sync = false;
++    for (auto& event : changes) queueSkinEvent(std::move(event));
++}
++
++bool EmulatorQtWindow::event(QEvent* ev) {
++    if (mKeymap) {
++        switch (ev->type()) {
++            case QEvent::Hide:
++            case QEvent::WindowDeactivate:
++                mKeymap->inputLost();
++                break;
++            case QEvent::ContextMenu:
++                if (mKeymap->editing() || (mKeymapSuppressMenu &&
++                    static_cast<QContextMenuEvent*>(ev)->reason() == QContextMenuEvent::Mouse)) {
++                    mKeymapSuppressMenu = false;
++                    return true;
++                }
++                break;
++            case QEvent::MouseButtonPress:
++            case QEvent::MouseButtonDblClick:
++            case QEvent::MouseButtonRelease: {
++                auto* mouse = static_cast<QMouseEvent*>(ev);
++                if (mKeymap->editing()) return true;
++                if (mouse->source() != Qt::MouseEventNotSynthesized) break;
++                const bool down = ev->type() != QEvent::MouseButtonRelease;
++                QString code;
++                switch (mouse->button()) {
++                    case Qt::RightButton: code = "MouseRight"; break;
++                    case Qt::BackButton: code = "MouseBack"; break;
++                    case Qt::ForwardButton: code = "MouseForward"; break;
++                    default: break;
++                }
++                const auto qtMods = mouse->modifiers();
++                int mods = (qtMods.testFlag(Qt::ShiftModifier) ? ModavdKeymap::Shift : 0) |
++                           (qtMods.testFlag(Qt::ControlModifier) ? ModavdKeymap::Control : 0) |
++                           (qtMods.testFlag(Qt::AltModifier) ? ModavdKeymap::Alt : 0);
++                const bool used = mKeymap->input(-int(mouse->button()), code, mods, down,
++                    false, keymapContentRect().contains(mouse->position().toPoint()),
++                    qtMods.testFlag(Qt::MetaModifier));
++                if (down && mouse->button() == Qt::RightButton) mKeymapSuppressMenu = used;
++                if (used) return true;
+                 break;
+             }
++            case QEvent::MouseMove:
++            case QEvent::Wheel:
++            case QEvent::KeyPress:
++            case QEvent::KeyRelease:
++                if (mKeymap->editing()) return true;
++                break;
++            default: break;
+         }
+-        ++nrOfPoints;
+     }
+-}
+-
+-bool EmulatorQtWindow::event(QEvent* ev) {
+     if (ev->type() == QEvent::TouchBegin || ev->type() == QEvent::TouchUpdate ||
+-        ev->type() == QEvent::TouchEnd) {
++        ev->type() == QEvent::TouchEnd || ev->type() == QEvent::TouchCancel) {
+         QTouchEvent* touchEvent = static_cast<QTouchEvent*>(ev);
+         // b/216383452 Only process multitouch events generated from touch
+         // screen.
+         if (touchEvent->device()->type() ==
+             QInputDevice::DeviceType::TouchScreen) {
++            if (ev->type() == QEvent::TouchCancel) {
++                if (mKeymap) {
++                    mKeymap->cancelNativeTouches(
++                            reinterpret_cast<quintptr>(touchEvent->pointingDevice()));
++                    return true;
++                }
++                return QFrame::event(ev);
++            }
+             handleTouchPoints(*touchEvent);
+             return true;
+         }
+@@ -2377,6 +2491,10 @@ void EmulatorQtWindow::startThread(StartFunction f, int argc, char** argv) {
+ }
+ 
+ void EmulatorQtWindow::slot_clearInstance() {
++    if (mKeymap) {
++        mKeymap->inputLost();
++        mKeymap.reset();
++    }
+     // Qt is quitting. When Windows ends the session, it then closes the
+     // windows itself, after the tool window below is gone: the close events
+     // must not read the tool window or quit again.
+@@ -2619,6 +2737,7 @@ void EmulatorQtWindow::queueSkinEvent(SkinEvent event) {
+ 
+ void EmulatorQtWindow::slot_updateRotation(SkinRotation rotation) {
+     mOrientation = rotation;
++    if (mKeymap) mKeymap->viewportChanged(keymapGuestSize(), keymapGuestRotation());
+     mScreenMaskChanged = true;
+     emit(layoutChanged(rotation));
+ 
+@@ -2632,6 +2751,7 @@ void EmulatorQtWindow::slot_releaseBitmap(SkinSurface* s,
+                                           QSemaphore* semaphore) {
+     QSemaphoreReleaser semReleaser(semaphore);
+     if (mBackingSurface == s) {
++        if (mKeymap) mKeymap->viewportChanged({}, keymapGuestRotation());
+         mBackingSurface = NULL;
+         mBackingBitmapChanged = true;
+     }
+@@ -2699,7 +2819,9 @@ void EmulatorQtWindow::slot_requestUpdate(QRect rect, QSemaphore* semaphore) {
+ void EmulatorQtWindow::slot_setDeviceGeometry(QRect rect,
+                                               QSemaphore* semaphore) {
+     QSemaphoreReleaser semReleaser(semaphore);
++    if (rect == mDeviceGeometry) return;
+     mDeviceGeometry = rect;
++    if (mKeymap) emit keymapStatusChanged();
+ }
+ 
+ void EmulatorQtWindow::slot_setWindowPos(int x, int y, QSemaphore* semaphore) {
+@@ -3486,6 +3608,11 @@ void EmulatorQtWindow::handleMouseEvent(SkinEventType type,
+ void EmulatorQtWindow::handlePenEvent(SkinEventType type,
+                                       const QTabletEvent* event,
+                                       bool skipSync) {
++    if (mKeymap) {
++        const auto phase = type == kEventPenPress ? ModavdKeymap::Touch::Down :
++                type == kEventPenRelease ? ModavdKeymap::Touch::Up : ModavdKeymap::Touch::Move;
++        if (!mKeymap->nativePen(phase, event->pressure() > 0 || event->buttons() != Qt::NoButton)) return;
++    }
+     SkinEvent skin_event = createSkinEvent(type);
+     skin_event.u.pen.tracking_id = event->uniqueId();
+     skin_event.u.pen.pressure =
+@@ -3501,6 +3628,7 @@ void EmulatorQtWindow::handlePenEvent(SkinEventType type,
+     skin_event.u.pen.x_global = event->globalPos().x();
+     skin_event.u.pen.y_global = event->globalPos().y();
+     skin_event.u.pen.skip_sync = skipSync;
++    if (mKeymap) mLastKeymapPen = skin_event;
+ 
+     queueSkinEvent(std::move(skin_event));
+ }
+@@ -3730,7 +3858,11 @@ void EmulatorQtWindow::onHostImeState(bool connected,
+     mHostImeHasCursor = hasCursor;
+     mHostImeGuestCursor = guestCursor;
+ #ifdef _WIN32
+-    const bool textMode = connected && active;
++    if (!connected || !active || (changes & ModavdImePipe::kFocusChanged))
++        mKeymapGameOverride = false;
++    if (mKeymap && !connected && (changes & ModavdImePipe::kConnectionChanged))
++        mKeymap->inputLost();
++    const bool textMode = connected && active && !mKeymapGameOverride;
+ #else
+     // Elsewhere the native event filters still forward keys themselves with
+     // keycode forwarding on, so they would reach the guest twice.
+@@ -3750,6 +3882,7 @@ void EmulatorQtWindow::setHostImeTextMode(bool on) {
+     if (on == mHostImeTextMode) {
+         return;
+     }
++    if (mKeymap) mKeymap->setTextMode(on);
+     QInputMethod* inputMethod = QGuiApplication::inputMethod();
+     if (on) {
+         // Once the input method is on it may take the releases of keys held
+@@ -4125,34 +4258,102 @@ QVariant EmulatorQtWindow::hostImeQuery(Qt::InputMethodQuery query) const {
+     }
+ }
+ 
++QRect EmulatorQtWindow::keymapContentRect() const {
++    if (!mBackingSurface || !mBackingSurface->bitmap ||
++        mBackingSurface->w <= 0 || mBackingSurface->h <= 0) return rect();
++    if (hasSkin() && !mInZoomMode && mDeviceGeometry.isValid()) return mDeviceGeometry;
++    return QRect(0, 0, mBackingSurface->w, mBackingSurface->h);
++}
++
++QSize EmulatorQtWindow::keymapGuestSize() const {
++    if (!mBackingSurface || !mBackingSurface->bitmap ||
++        mBackingSurface->w <= 0 || mBackingSurface->h <= 0) return {};
++    if (hasSkin() && !mInZoomMode && mDeviceGeometry.isValid()) {
++        const auto* hw = getConsoleAgents()->settings->hw();
++        QSize size(hw->hw_lcd_width, hw->hw_lcd_height);
++        return (mOrientation & 1) ? size.transposed() : size;
++    }
++    return mBackingSurface->bitmap->size();
++}
++
++int EmulatorQtWindow::keymapGuestRotation() const { return int(mOrientation) * 90; }
++
++const QJsonObject& EmulatorQtWindow::keymapDocument() const {
++    static const QJsonObject empty;
++    return mKeymap ? mKeymap->document() : empty;
++}
++
++QString EmulatorQtWindow::keymapStatus() const {
++    const bool zh = QLocale::system().language() == QLocale::Chinese;
++    return mKeymap ? mKeymap->status(zh) :
++           zh ? QStringLiteral("未配置按键映射") : QStringLiteral("Key mapping unavailable");
++}
++
++bool EmulatorQtWindow::reloadKeymap() {
++    return mKeymap && mKeymap->reload() && mKeymap->compatible();
++}
++
++void EmulatorQtWindow::setKeymapEditing(bool editing) {
++    if (mKeymap) mKeymap->setEditing(editing);
++}
++
++bool EmulatorQtWindow::keymapEditing() const { return mKeymap && mKeymap->editing(); }
++
++void EmulatorQtWindow::setKeymapPaused(bool paused) {
++    if (mKeymap) mKeymap->setPaused(paused);
++}
++
++void EmulatorQtWindow::keymapGuestState(bool running, bool reset) {
++    if (mKeymap) mKeymap->guestState(running, reset);
++}
++
++void EmulatorQtWindow::returnToGameControls() {
++    if (mHostImeTextMode) {
++        mKeymapGameOverride = true;
++        setHostImeTextMode(false);
++    }
++}
++
++bool EmulatorQtWindow::routeKeymapScan(int scan, bool down, bool repeat, bool target) {
++#ifdef _WIN32
++    if (!mKeymap) return false;
++    const auto pressed = [](int vk) { return (GetKeyState(vk) & 0x8000) != 0; };
++    const int mods = (pressed(VK_SHIFT) ? ModavdKeymap::Shift : 0) |
++                     (pressed(VK_CONTROL) ? ModavdKeymap::Control : 0) |
++                     (pressed(VK_MENU) ? ModavdKeymap::Alt : 0);
++    const bool reserved = pressed(VK_LWIN) || pressed(VK_RWIN) ||
++        (scan == 1 && (mods & (ModavdKeymap::Control | ModavdKeymap::Alt))) ||
++        ((scan == 0xf || scan == 0x39) && (mods & ModavdKeymap::Alt));
++    const QString code = modavdKeymapCodeForScan(scan);
++    bool otherHeld = false;
++    if (down && !repeat && (code == "Shift" || code == "Control" || code == "Alt")) {
++        BYTE keys[256];
++        // Includes switches pressed before this window acquired focus.
++        const int self = code == "Shift" ? VK_SHIFT : code == "Alt" ? VK_MENU : VK_CONTROL;
++        if (GetKeyboardState(keys)) {
++            for (int vk = 1; vk < 256; ++vk) {
++                if (vk == self || (self == VK_SHIFT && (vk == VK_LSHIFT || vk == VK_RSHIFT)) ||
++                    (self == VK_CONTROL && (vk == VK_LCONTROL || vk == VK_RCONTROL)) ||
++                    (self == VK_MENU && (vk == VK_LMENU || vk == VK_RMENU))) continue;
++                if (keys[vk] & 0x80) { otherHeld = true; break; }
++            }
++        }
++    }
++    return mKeymap->input(scan, code, mods, down, repeat,
++                          target && isActiveWindow() && !mMouseGrabbed &&
++                          !mShouldShowSnapshotModalOverlay, reserved, otherHeld);
++#else
++    return false;
++#endif
++}
++
+ // The guest's cursor rectangle in the container's coordinates: the inverse of
+ // the mouse mapping (skin_surface_reverse_map(), then the display's place in
+ // the layout). Skin rotation turns the layout and the guest together, and
+ // zoom mode scrolls this widget inside the container.
+ QRect EmulatorQtWindow::hostImeCursorRect() const {
+-    // The guest display in this widget's coordinates, and its size in guest
+-    // pixels.
+-    QRectF display(rect());
+-    QSizeF guest;
+-    if (mBackingSurface && mBackingSurface->bitmap &&
+-        mBackingSurface->w > 0 && mBackingSurface->h > 0) {
+-        if (hasSkin() && !mInZoomMode && mDeviceGeometry.isValid()) {
+-            // A device frame: the display is where the GL subwindow is,
+-            // which outside zoom mode has the same place in the container
+-            // as in this widget.
+-            const auto hw = getConsoleAgents()->settings->hw();
+-            const bool sideways = mOrientation == SKIN_ROTATION_90 ||
+-                                  mOrientation == SKIN_ROTATION_270;
+-            guest = sideways ? QSizeF(hw->hw_lcd_height, hw->hw_lcd_width)
+-                             : QSizeF(hw->hw_lcd_width, hw->hw_lcd_height);
+-            display = QRectF(mDeviceGeometry);
+-        } else {
+-            // No frame: the display fills the layout, which this widget
+-            // shows scaled to its size.
+-            guest = QSizeF(mBackingSurface->bitmap->size());
+-            display = QRectF(0, 0, mBackingSurface->w, mBackingSurface->h);
+-        }
+-    }
++    const QRectF display = keymapContentRect();
++    const QSizeF guest = keymapGuestSize();
+     const int lineHeight = mContainer.fontMetrics().height();
+     // Without a cursor from the guest: the display's bottom left corner.
+     QRect area(qRound(display.left()), qRound(display.bottom()) - lineHeight, 1,
+@@ -4180,6 +4381,7 @@ QRect EmulatorQtWindow::hostImeCursorRect() const {
+ }
+ 
+ void EmulatorQtWindow::hostImeUpdateCursor() {
++    if (mKeymap) mKeymap->viewportChanged(keymapGuestSize(), keymapGuestRotation());
+     if (mHostImeTextMode) {
+         QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
+     }
+@@ -4619,6 +4821,11 @@ public:
+ };
+ 
+ void EmulatorQtWindow::wheelEvent(QWheelEvent* event) {
++    if (mKeymap && isActiveWindow() &&
++        (!event->angleDelta().isNull() || !event->pixelDelta().isNull()) &&
++        keymapContentRect().contains(event->position().toPoint())) {
++        mKeymap->prepareNativeInput();
++    }
+     if (mIgnoreWheelEvent) {
+         event->ignore();
+         return;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index b0db6304e..119fa466c 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -27,6 +27,7 @@
+ // #include "android/skin/qt/car-cluster-window.h"
+ #include "android/skin/qt/emulator-container.h"
+ #include "android/skin/qt/emulator-overlay.h"
++#include "android/skin/qt/modavd-keymap.h"
+ #include "android/skin/qt/error-dialog.h"
+ // #include "android/skin/qt/extended-pages/car-cluster-connector/car-cluster-connector.h"
+ // #include "android/skin/qt/multi-display-widget.h"
+@@ -224,6 +225,7 @@ signals:
+     void runOnUiThread(RunOnUiThreadFunc f, QSemaphore* semaphore = NULL);
+     void updateRotation(SkinRotation rotation);
+     void layoutChanged(SkinRotation rot);
++    void keymapStatusChanged();
+ 
+     void showMessage(QString text, Ui::OverlayMessageType icon, int timeoutMs);
+     void showMessageWithDismissCallback(QString text,
+@@ -326,6 +328,18 @@ public:
+     // took it (VK_PROCESSKEY in text mode), and Qt drops it.
+     void hostImeNativeKeyUp(quint32 nativeScancode, bool takenByIme);
+     // The native window that gets this window's key messages.
++    QRect keymapContentRect() const;
++    QSize keymapGuestSize() const;
++    int keymapGuestRotation() const;
++    QString keymapStatus() const;
++    const QJsonObject& keymapDocument() const;
++    void setKeymapEditing(bool editing);
++    bool keymapEditing() const;
++    void setKeymapPaused(bool paused);
++    void returnToGameControls();
++    bool reloadKeymap();
++    void keymapGuestState(bool running, bool reset);
++    bool routeKeymapScan(int scan, bool down, bool repeat, bool target);
+     WId hostImeKeyWindow() const { return mContainer.effectiveWinId(); }
+ 
+     void panHorizontal(bool left);
+@@ -575,6 +589,10 @@ private:
+     void hostImeReleaseRawKey(const HostImeKey& key);
+     void hostImeUpdateCursor();
+     QRect hostImeCursorRect() const;
++    std::unique_ptr<ModavdKeymap> mKeymap;
++    SkinEvent mLastKeymapPen{};
++    bool mKeymapSuppressMenu = false;
++    bool mKeymapGameOverride = false;
+ 
+     void maskWindowFrame();
+     // Sizes the window for a guest screen that went from |guestBefore| to
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+new file mode 100644
+index 000000000..39b81753e
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+@@ -0,0 +1,614 @@
++// Copyright 2026 ModAVD contributors. SPDX-License-Identifier: Apache-2.0
++#include "android/skin/qt/modavd-keymap.h"
++
++#include "android/skin/linux_keycodes.h"
++#include <QFile>
++#include <QFileInfo>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QSet>
++#include <algorithm>
++#include <cmath>
++
++namespace {
++int modifier(const QString& code) {
++    if (code == "Control") return ModavdKeymap::Control;
++    if (code == "Alt") return ModavdKeymap::Alt;
++    if (code == "Shift") return ModavdKeymap::Shift;
++    return 0;
++}
++
++int modifierKey(int scan) {
++    switch (scan) {
++        case 0x2a: return LINUX_KEY_LEFTSHIFT;
++        case 0x36: return LINUX_KEY_RIGHTSHIFT;
++        case 0x1d: return LINUX_KEY_LEFTCTRL;
++        case 0x11d: return LINUX_KEY_RIGHTCTRL;
++        case 0x38: return LINUX_KEY_LEFTALT;
++        case 0x138: return LINUX_KEY_RIGHTALT;
++    }
++    return 0;
++}
++
++bool ordinaryKey(const QString& code) {
++    if (code.size() == 4 && code.startsWith("Key"))
++        return code.back() >= 'A' && code.back() <= 'Z';
++    if (code.size() == 6 && code.startsWith("Digit"))
++        return code.back() >= '0' && code.back() <= '9';
++    static const QSet<QString> keys = {"Space", "Enter", "Tab", "Escape",
++        "Backspace", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"};
++    return keys.contains(code);
++}
++
++bool mouseKey(const QString& code) {
++    return code == "MouseBack" || code == "MouseForward" || code == "MouseRight";
++}
++
++bool point(const QJsonValue& value, QPointF* out) {
++    const auto a = value.toArray();
++    if (a.size() != 2) return false;
++    const double x = a[0].toDouble(-1), y = a[1].toDouble(-1);
++    if (x < 0 || x > 1 || y < 0 || y > 1) return false;
++    *out = QPointF(x, y);
++    return true;
++}
++
++bool validRotation(int rotation) {
++    return rotation == 0 || rotation == 90 || rotation == 180 || rotation == 270;
++}
++}  // namespace
++
++QString modavdKeymapCodeForScan(int scan) {
++    const char* row = nullptr;
++    if (scan >= 0x10 && scan <= 0x19) row = "QWERTYUIOP" + (scan - 0x10);
++    if (scan >= 0x1e && scan <= 0x26) row = "ASDFGHJKL" + (scan - 0x1e);
++    if (scan >= 0x2c && scan <= 0x32) row = "ZXCVBNM" + (scan - 0x2c);
++    if (row) return QStringLiteral("Key") + QLatin1Char(*row);
++    if (scan >= 2 && scan <= 11)
++        return QStringLiteral("Digit") + QString::number((scan - 1) % 10);
++    switch (scan) {
++        case 0x1: return "Escape";
++        case 0xe: return "Backspace";
++        case 0xf: return "Tab";
++        case 0x1c: return "Enter";
++        case 0x39: return "Space";
++        case 0x148: return "ArrowUp";
++        case 0x150: return "ArrowDown";
++        case 0x14b: return "ArrowLeft";
++        case 0x14d: return "ArrowRight";
++        case 0x2a: case 0x36: return "Shift";
++        case 0x1d: case 0x11d: return "Control";
++        case 0x38: case 0x138: return "Alt";
++        default: return {};
++    }
++}
++
++bool modavdKeymapViewportMatches(const QJsonObject& v, QSize size, int rotation) {
++    const int w = v["width"].toInt(), h = v["height"].toInt();
++    if (w < 1 || h < 1 || size.isEmpty() || !validRotation(rotation) ||
++        v["displayId"].toInt(-1) != 0 || v["rotation"].toInt(-1) != rotation)
++        return false;
++    // At most one pixel of rounding on the scaled short edge.
++    return std::abs(qint64(w) * size.height() - qint64(h) * size.width()) <=
++           std::max(w, h);
++}
++
++ModavdKeymap::ModavdKeymap(QString path, Output output)
++    : mPath(std::move(path)), mOutput(std::move(output)) {
++    mClock.start();
++    mTimer.setTimerType(Qt::PreciseTimer);
++    QObject::connect(&mTimer, &QTimer::timeout, &mTimer, [this] { tick(); });
++    if (!mPath.isEmpty()) {
++        mWatcher.addPath(QFileInfo(mPath).absolutePath());
++        QObject::connect(&mWatcher, &QFileSystemWatcher::fileChanged, &mWatcher,
++                         [this] { reload(); });
++        QObject::connect(&mWatcher, &QFileSystemWatcher::directoryChanged, &mWatcher,
++                         [this] {
++            if (!mWatcher.files().contains(mPath) && QFileInfo::exists(mPath)) reload();
++        });
++    }
++}
++
++bool ModavdKeymap::parseRules(const QJsonObject& p, QVector<Rule>* rules) const {
++    const auto viewport = p["viewport"].toObject();
++    const QSize size(viewport["width"].toInt(), viewport["height"].toInt());
++    if (!modavdKeymapViewportMatches(viewport, size, viewport["rotation"].toInt(-1)))
++        return false;
++    if (!p["bindings"].isArray() || p["bindings"].toArray().size() > 256) return false;
++    QSet<QString> triggers, ids;
++    int immediateMods = 0, chordMods = 0;
++    for (const auto entry : p["bindings"].toArray()) {
++        const auto binding = entry.toObject();
++        const QString id = binding["id"].toString();
++        if (id.isEmpty() || ids.contains(id)) return false;
++        ids.insert(id);
++        const auto a = binding["action"].toObject(), t = binding["trigger"].toObject();
++        const QString type = a["type"].toString(), trigger = t["type"].toString();
++        Rule r;
++        if (type == "tap" || type == "hold") {
++            r.action = type == "tap" ? Action::Tap : Action::Hold;
++            if (!point(a["point"], &r.from)) return false;
++        } else if (type == "swipe") {
++            r.action = Action::Swipe;
++            if (!point(a["from"], &r.from) || !point(a["to"], &r.to)) return false;
++        } else if (type == "joystick") {
++            r.action = Action::Joystick;
++            r.radius = a["radius"].toDouble();
++            if (!point(a["center"], &r.from) || r.radius <= 0 || r.radius > .5)
++                return false;
++            const double pixels = r.radius * std::min(size.width(), size.height());
++            if (pixels / size.width() > std::min(r.from.x(), 1-r.from.x()) + 1e-12 ||
++                pixels / size.height() > std::min(r.from.y(), 1-r.from.y()) + 1e-12)
++                return false;
++        } else if (type == "systemKey") {
++            if (a["key"] == "BACK") r.action = Action::Back;
++            else if (a["key"] == "HOME") r.action = Action::Home;
++            else return false;
++        } else return false;
++        if (r.action == Action::Tap || r.action == Action::Swipe) {
++            r.duration = a["durationMs"].toInt();
++            if (r.duration < 1 || r.duration > 10000) return false;
++        }
++
++        if ((r.action == Action::Joystick) != (trigger == "directional")) return false;
++        QStringList codes;
++        if (trigger == "button") {
++            r.code = t["code"].toString();
++            if (t["device"] == "mouse" ? !mouseKey(r.code) :
++                t["device"] != "keyboard" || !ordinaryKey(r.code)) return false;
++            if (t.contains("modifiers") && !t["modifiers"].isArray()) return false;
++            for (const auto v : t["modifiers"].toArray()) {
++                const int bit = modifier(v.toString());
++                if (!bit || (r.mods & bit)) return false;
++                r.mods |= bit;
++            }
++            chordMods |= r.mods;
++            codes.append(r.code);
++        } else if (trigger == "directional") {
++            for (const auto* name : {"up", "down", "left", "right"}) {
++                const auto code = t[name].toString();
++                if (!ordinaryKey(code)) return false;
++                r.directions.append(code);
++            }
++            codes = r.directions;
++        } else if (trigger == "modifier") {
++            r.code = t["key"].toString();
++            r.modifier = modifier(r.code);
++            if (!r.modifier) return false;
++            r.immediate = t["mode"] == "immediateHold";
++            if (!r.immediate && t["mode"] != "isolatedTap") return false;
++            if (r.immediate != (r.action == Action::Hold)) return false;
++            if (r.immediate) immediateMods |= r.modifier;
++            codes.append(r.code);
++        } else return false;
++        for (const auto& code : codes) {
++            const QString key = QString::number(r.mods) + code;
++            if (triggers.contains(key)) return false;
++            triggers.insert(key);
++        }
++        rules->append(r);
++    }
++    return !(immediateMods & chordMods);
++}
++
++void ModavdKeymap::setError(const QString& error) {
++    if (mError != error) {
++        mError = error;
++        mOutput.changed();
++    }
++}
++
++bool ModavdKeymap::reload() {
++    QFile file(mPath);
++    QJsonObject doc;
++    if (mPath.isEmpty() || !file.exists()) {
++        doc = {{"schemaVersion", 1}, {"revision", 0}, {"enabled", false},
++               {"activeProfileId", ""}, {"profiles", QJsonArray()}};
++    } else {
++        if (!mWatcher.files().contains(mPath)) mWatcher.addPath(mPath);
++        if (file.open(QIODevice::ReadOnly) && file.size() <= 8 * 1024 * 1024)
++            doc = QJsonDocument::fromJson(file.read(8 * 1024 * 1024 + 1)).object();
++    }
++    if (!doc.isEmpty() && mDocument == doc && mError.isEmpty()) return true;
++    cancel();
++    QJsonObject active;
++    const auto activeId = doc["activeProfileId"].toString();
++    for (const auto p : doc["profiles"].toArray()) {
++        if (!activeId.isEmpty() && p.toObject()["id"] == activeId) active = p.toObject();
++    }
++    QVector<Rule> rules;
++    const auto rev = doc["revision"].toInteger(-1);
++    const bool valid = doc["schemaVersion"].toInt() == 1 && rev >= 0 &&
++        rev <= 9007199254740991LL && doc["profiles"].isArray() &&
++        doc["profiles"].toArray().size() <= 128 && doc["enabled"].isBool() &&
++        doc["activeProfileId"].isString() &&
++        (active.isEmpty() ? (activeId.isEmpty() && !doc["enabled"].toBool())
++                          : parseRules(active, &rules));
++    if (!valid) {
++        // A mixed or unreadable document cannot identify the desired profile.
++        mRules.clear();
++        mProfile = {};
++        mDocument = {};
++        mError = "file";
++        mOutput.changed();
++        return false;
++    }
++    mDocument = doc;
++    mProfile = active;
++    mRules = std::move(rules);
++    mError.clear();
++    mDeferredModifiers = 0;
++    for (const auto& r : mRules) mDeferredModifiers |= r.modifier | r.mods;
++    mOutput.changed();
++    return true;
++}
++
++bool ModavdKeymap::compatible() const {
++    return !mDocument["enabled"].toBool() ||
++        modavdKeymapViewportMatches(mProfile["viewport"].toObject(), mSize, mRotation);
++}
++
++bool ModavdKeymap::ready() const {
++    return mDocument["enabled"].toBool() && mGuestRunning && !mPaused && !mEditing && compatible();
++}
++
++QString ModavdKeymap::status(bool zh) const {
++    if (mError == "file") return zh ? QStringLiteral("已暂停，无法读取或应用方案") : "Paused: invalid or unreadable profile";
++    if (mEditing) return zh ? QStringLiteral("编辑中") : "Editing";
++    if (mPaused || !mDocument["enabled"].toBool())
++        return zh ? QStringLiteral("已暂停") : "Paused";
++    if (!mGuestRunning) return zh ? QStringLiteral("模拟器已暂停") : "Guest paused";
++    if (!ready()) return zh ? QStringLiteral("已暂停，请适配当前画面") : "Paused: adapt to the current display";
++    if (mTextMode) return zh ? QStringLiteral("文字输入") : "Text input";
++    if (mError == "slots") return zh ? QStringLiteral("触点已满") : "No free touch point";
++    return zh ? QStringLiteral("已生效 · %1（版本 %2）").arg(mProfile["name"].toString()).arg(mDocument["revision"].toInteger())
++              : QStringLiteral("Active · %1 (revision %2)").arg(mProfile["name"].toString()).arg(mDocument["revision"].toInteger());
++}
++
++void ModavdKeymap::viewportChanged(QSize size, int rotation) {
++    if (size == mSize && rotation == mRotation) return;
++    cancel();
++    mSize = size;
++    mRotation = rotation;
++    mOutput.changed();
++}
++
++void ModavdKeymap::setEditing(bool value) {
++    if (mEditing == value) return;
++    cancel();
++    mEditing = value;
++    mOutput.changed();
++}
++
++void ModavdKeymap::setPaused(bool value) {
++    if (mPaused == value) return;
++    cancel();
++    mPaused = value;
++    mOutput.changed();
++}
++
++void ModavdKeymap::setTextMode(bool value) {
++    if (mTextMode == value) return;
++    cancel();
++    mTextMode = value;
++    mOutput.changed();
++}
++
++void ModavdKeymap::guestState(bool running, bool reset) {
++    if (!reset && running == mGuestRunning) return;
++    mGuestRunning = running;
++    inputLost();
++    if (running) {
++        // QEMU drops keyboard input while the VM is stopped. Release the old
++        // guest contacts and modifiers before accepting any new press.
++        for (const auto& c : std::as_const(mPendingTouchUps))
++            mOutput.touch(Touch::Up, c.id, c.position);
++        for (int key : std::as_const(mPendingKeyUps)) mOutput.key(key, false);
++        for (const auto& raw : std::as_const(mPendingNativeUps))
++            mOutput.nativeUp(raw.first, raw.second);
++        mPendingNativeUps.clear();
++        if (mPendingPenUp) {
++            mPendingPenUp = false;
++            mOutput.nativePenUp();
++        }
++        mPendingTouchUps.clear();
++        mPendingKeyUps.clear();
++    }
++    mOutput.changed();
++}
++
++void ModavdKeymap::inputLost() {
++    cancelNativeTouches();
++    if (mNativePenDown) {
++        mNativePenDown = false;
++        if (mGuestRunning) mOutput.nativePenUp();
++        else mPendingPenUp = true;
++    }
++    cancel();
++}
++
++void ModavdKeymap::cancel() {
++    const auto ids = mContacts.keys();
++    for (int i : ids) end(i);
++    for (auto it = mPresses.begin(); it != mPresses.end();) {
++        if (it->owner == Owner::Native) {
++            it = mPresses.erase(it);
++            continue;
++        }
++        if (it->guestDown) {
++            if (mGuestRunning) mOutput.key(modifierKey(it.key()), false);
++            else mPendingKeyUps.append(modifierKey(it.key()));
++        }
++        it->owner = Owner::Wait;
++        it->isolated = it->guestDown = false;
++        ++it;
++    }
++    mTimer.stop();
++}
++
++int ModavdKeymap::match(const QString& code, int mods, int* direction) const {
++    int plain = -1;
++    for (int i = 0; i < mRules.size(); ++i) {
++        const auto& r = mRules[i];
++        if (r.code == code && !r.modifier && !code.isEmpty()) {
++            if (r.mods == mods) { *direction = -1; return i; }
++            if (!r.mods) { plain = i; *direction = -1; }
++        }
++        const int d = r.directions.indexOf(code);
++        if (d >= 0) { plain = i; *direction = d; }
++    }
++    return plain;
++}
++
++std::optional<int> ModavdKeymap::nativeTouch(quintptr device, int id, Touch phase, QPointF position) {
++    auto point = std::find_if(mNativeTouches.begin(), mNativeTouches.end(),
++        [=](const NativeContact& p) { return p.device == device && p.point == id; });
++    if (phase == Touch::Down) {
++        if (mEditing || !mGuestRunning || point != mNativeTouches.end()) return {};
++        point = std::find_if(mNativeTouches.begin(), mNativeTouches.end(),
++                             [](const NativeContact& p) { return !p.device; });
++        if (point == mNativeTouches.end()) return {};
++        *point = {device, id, position};
++    } else {
++        if (point == mNativeTouches.end()) return {};
++        if (phase == Touch::Up) {
++            *point = {};
++        } else {
++            if (mEditing) return {};
++            point->pos = position;
++        }
++    }
++    prepareNativeInput();
++    // Mouse uses source ids 0 and 1. Host device point ids can overlap across devices.
++    return 16 + int(point - mNativeTouches.begin());
++}
++
++bool ModavdKeymap::nativePen(Touch phase, bool inContact) {
++    if (!mGuestRunning) return false;
++    if (phase == Touch::Down) {
++        if (mEditing || mNativePenDown) return false;
++        mNativePenDown = true;
++    } else if (phase == Touch::Up) {
++        if (!mNativePenDown) return false;
++        mNativePenDown = false;
++    } else {
++        if (mEditing) return false;
++        if (!mNativePenDown) return !inContact;  // Ordinary pen hover.
++    }
++    prepareNativeInput();
++    return true;
++}
++
++void ModavdKeymap::cancelNativeTouches(std::optional<quintptr> device) {
++    for (unsigned i = 0; i < mNativeTouches.size(); ++i) {
++        auto& point = mNativeTouches[i];
++        if (!point.device || (device && point.device != *device)) continue;
++        const int id = 16 + i;
++        if (mGuestRunning) mOutput.nativeUp(id, point.pos);
++        else mPendingNativeUps.append({id, point.pos});
++        point = {};
++    }
++}
++
++void ModavdKeymap::prepareNativeInput() {
++    for (auto it = mPresses.begin(); it != mPresses.end(); ++it) {
++        if (it->owner == Owner::Modifier && !it->guestDown &&
++            !(it->rule >= 0 && mRules[it->rule].immediate)) {
++            it->isolated = false;
++            it->guestDown = true;
++            mOutput.key(modifierKey(it.key()), true);
++        }
++    }
++}
++
++bool ModavdKeymap::input(int id, const QString& code, int mods, bool down,
++                         bool repeat, bool inContent, bool reserved, bool otherHeld) {
++    const int bit = modifier(code);
++    if (!down) {
++        const bool consumed = release(id, !(mods & bit));
++        // The modifier can have gone down before this window received focus.
++        // Windows clears the aggregate bit only on release of the last side.
++        if (bit && !(mods & bit)) {
++            for (auto& held : mPresses) {
++                if (held.owner == Owner::Action && (mRules[held.rule].mods & bit) &&
++                    mRules[held.rule].action == Action::Hold) {
++                    end(held.rule);
++                    held.owner = Owner::Wait;
++                }
++            }
++        }
++        return consumed;
++    }
++    if (repeat) {
++        auto it = mPresses.constFind(id);
++        if (it != mPresses.cend()) return it->owner != Owner::Native;
++        // Windows sets bit 30 on the second side's first WM_KEYDOWN because
++        // VK_SHIFT, VK_CONTROL and VK_MENU describe both physical switches.
++        if (!bit || !std::any_of(mPresses.cbegin(), mPresses.cend(), [bit](const Press& p) {
++                return p.modifier == bit && p.owner == Owner::Modifier;
++            })) return false;
++    }
++    if (mPresses.contains(id)) release(id, false);  // Key up went to another app.
++    if (!inContent || !ready()) return false;
++    if (mTextMode && !(mouseKey(code) && !mods && !reserved)) return false;
++    int waitingMods = 0;
++    bool nativeHeld = mNativePenDown || std::any_of(mNativeTouches.begin(), mNativeTouches.end(),
++                                  [](const NativeContact& p) { return p.device != 0; });
++    bool alone = !otherHeld && !nativeHeld;
++    bool sameModifierDown = false;
++    bool siblingIsolated = false;
++    for (auto& held : mPresses) {
++        if (held.owner == Owner::Wait) {
++            waitingMods |= held.modifier;
++            continue;
++        }
++        nativeHeld |= held.owner == Owner::Native || held.guestDown;
++        if (bit && held.modifier == bit && held.owner == Owner::Modifier) {
++            sameModifierDown = true;
++            siblingIsolated |= held.isolated;
++        } else {
++            alone = false;
++            held.isolated = false;
++        }
++    }
++    Press p;
++    p.modifier = bit;
++    p.order = ++mOrder;
++    if (!reserved && bit && (bit & mDeferredModifiers)) {
++        p.owner = Owner::Modifier;
++        for (int i = 0; i < mRules.size(); ++i)
++            if (mRules[i].modifier == bit) { p.rule = i; break; }
++        p.isolated = sameModifierDown ? siblingIsolated : alone;
++        mPresses[id] = p;
++        if (p.rule >= 0 && mRules[p.rule].immediate) {
++            if (!sameModifierDown) start(p.rule);
++        } else if (nativeHeld) {
++            prepareNativeInput();
++        }
++        return true;
++    }
++    p.rule = reserved ? -1 : match(code, mods, &p.direction);
++    if (p.rule >= 0 && mTextMode &&
++        mRules[p.rule].action != Action::Back && mRules[p.rule].action != Action::Home)
++        p.rule = -1;
++    if (p.rule < 0) {
++        prepareNativeInput();
++        mPresses[id] = p;
++        return false;
++    }
++    if (mRules[p.rule].mods & waitingMods) {
++        p.owner = Owner::Wait;
++        mPresses[id] = p;
++        return true;
++    }
++    p.owner = Owner::Action;
++    mPresses[id] = p;
++    start(p.rule);
++    return true;
++}
++
++bool ModavdKeymap::release(int id, bool complete) {
++    const auto it = mPresses.find(id);
++    if (it == mPresses.end()) return false;
++    const auto p = it.value();
++    mPresses.erase(it);
++    if (p.guestDown) mOutput.key(modifierKey(id), false);
++    if (p.owner == Owner::Native || p.owner == Owner::Wait)
++        return p.owner == Owner::Wait;
++    if (p.owner == Owner::Modifier) {
++        bool last = true;
++        for (const auto& other : mPresses)
++            if (other.owner == Owner::Modifier && other.modifier == p.modifier)
++                last = false;
++        if (last && p.rule >= 0) {
++            if (mRules[p.rule].immediate) end(p.rule);
++            else if (p.isolated && complete) start(p.rule);
++        } else if (last && p.rule < 0 && !p.guestDown && p.isolated && complete) {
++            mOutput.key(modifierKey(id), true);
++            mOutput.key(modifierKey(id), false);
++        }
++        if (!last) return true;
++    } else if (mRules[p.rule].action == Action::Hold) end(p.rule);
++    else if (mRules[p.rule].action == Action::Joystick) updateJoystick(p.rule);
++    return true;
++}
++
++void ModavdKeymap::start(int rule) {
++    const auto& r = mRules[rule];
++    if (r.action == Action::Back || r.action == Action::Home) {
++        cancel();
++        const int key = r.action == Action::Home ? LINUX_KEY_HOME : LINUX_KEY_BACK;
++        mOutput.key(key, true);
++        mOutput.key(key, false);
++        return;
++    }
++    if (mContacts.contains(rule)) {
++        if (r.action == Action::Joystick) updateJoystick(rule);
++        return;
++    }
++    // The guest has ten slots. Keep its primary and secondary mouse fingers
++    // available; negative source ids are distinct from Qt touch-screen ids.
++    int id = -16;
++    for (; id > -24; --id) {
++        bool taken = false;
++        for (const auto& contact : mContacts) taken |= contact.id == id;
++        if (!taken) break;
++    }
++    if (id == -24) { setError("slots"); return; }
++    mContacts[rule] = {id, r.from, mClock.elapsed()};
++    mOutput.touch(Touch::Down, id, r.from);
++    if (r.action == Action::Joystick) updateJoystick(rule);
++    if (r.duration) tick();
++}
++
++void ModavdKeymap::end(int rule) {
++    auto it = mContacts.find(rule);
++    if (it == mContacts.end()) return;
++    const Contact c = it.value();
++    mContacts.erase(it);
++    if (mGuestRunning) mOutput.touch(Touch::Up, c.id, c.position);
++    else mPendingTouchUps.append(c);
++    if (mError == "slots") setError({});
++}
++
++void ModavdKeymap::move(int rule, QPointF position) {
++    auto it = mContacts.find(rule);
++    if (it == mContacts.end() || it->position == position) return;
++    it->position = position;
++    mOutput.touch(Touch::Move, it->id, position);
++}
++
++void ModavdKeymap::updateJoystick(int rule) {
++    const Press *horizontal = nullptr, *vertical = nullptr;
++    for (const auto& p : std::as_const(mPresses)) {
++        if (p.owner != Owner::Action || p.rule != rule) continue;
++        auto& newest = p.direction < 2 ? vertical : horizontal;
++        if (!newest || newest->order < p.order) newest = &p;
++    }
++    if (!horizontal && !vertical) { end(rule); return; }
++    const auto& r = mRules[rule];
++    const double radius = r.radius * std::min(mSize.width(), mSize.height()) /
++                          (horizontal && vertical ? std::sqrt(2.) : 1.);
++    const int x = !horizontal ? 0 : (horizontal->direction == 2 ? -1 : 1);
++    const int y = !vertical ? 0 : (vertical->direction == 0 ? -1 : 1);
++    move(rule, r.from + QPointF(x * radius / mSize.width(), y * radius / mSize.height()));
++}
++
++void ModavdKeymap::tick() {
++    const qint64 now = mClock.elapsed();
++    int next = 10001;
++    for (int rule : mContacts.keys()) {
++        const auto& r = mRules[rule];
++        if (!r.duration) continue;
++        const qint64 age = now - mContacts[rule].start;
++        if (r.action == Action::Swipe) {
++            const double t = std::min(1., double(age) / r.duration);
++            move(rule, r.from + (r.to - r.from) * t);
++        }
++        if (age >= r.duration) end(rule);
++        else next = std::min(next, std::min(r.action == Action::Swipe ? 16 : 10000,
++                                             int(r.duration - age)));
++    }
++    if (next <= 10000) mTimer.start(next);
++    else mTimer.stop();
++}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+new file mode 100644
+index 000000000..eda3e54c4
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+@@ -0,0 +1,121 @@
++// Copyright 2026 ModAVD contributors. SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <QElapsedTimer>
++#include <QFileSystemWatcher>
++#include <QHash>
++#include <QJsonObject>
++#include <QPointF>
++#include <optional>
++#include <array>
++#include <QSize>
++#include <QTimer>
++#include <functional>
++
++QString modavdKeymapCodeForScan(int scan);
++bool modavdKeymapViewportMatches(const QJsonObject& viewport, QSize size,
++                                 int rotation);
++
++class ModavdKeymap final {
++public:
++    enum class Touch { Down, Move, Up };
++    enum Modifier { Shift = 1, Control = 2, Alt = 4 };
++    struct Output {
++        std::function<void(Touch, int, QPointF)> touch;
++        std::function<void(int, bool)> key;
++        std::function<void()> changed;
++        std::function<void(int, QPointF)> nativeUp;
++        std::function<void()> nativePenUp;
++    };
++
++    ModavdKeymap(QString path, Output output);
++    bool reload();
++    void viewportChanged(QSize size, int rotation);
++    void setEditing(bool editing);
++    void setPaused(bool paused);
++    void setTextMode(bool textMode);
++    void prepareNativeInput();
++    std::optional<int> nativeTouch(quintptr device, int id, Touch phase, QPointF position);
++    bool nativePen(Touch phase, bool inContact);
++    void cancelNativeTouches(std::optional<quintptr> device = {});
++    void inputLost();
++    void guestState(bool running, bool reset);
++    void cancel();
++    bool editing() const { return mEditing; }
++    bool compatible() const;
++    const QJsonObject& document() const { return mDocument; }
++    QString status(bool chinese) const;
++
++    // id identifies the physical switch, including left/right modifiers.
++    // Mouse ids are negative. Only a new press in the content area can bind.
++    bool input(int id, const QString& code, int mods, bool down, bool repeat,
++               bool inContent, bool reserved, bool otherHeld = false);
++
++private:
++    enum class Action { Tap, Hold, Swipe, Joystick, Back, Home };
++    struct Rule {
++        QString code;
++        QStringList directions;  // up, down, left, right
++        int mods = 0;
++        int modifier = 0;
++        bool immediate = false;
++        Action action = Action::Tap;
++        QPointF from, to;
++        double radius = 0;
++        int duration = 0;
++    };
++    enum class Owner { Native, Action, Modifier, Wait };
++    struct Press {
++        Owner owner = Owner::Native;
++        int rule = -1;
++        int modifier = 0;
++        int direction = -1;
++        quint64 order = 0;
++        bool guestDown = false;
++        bool isolated = false;
++    };
++    struct Contact {
++        int id;
++        QPointF position;
++        qint64 start;
++    };
++
++    bool parseRules(const QJsonObject& profile, QVector<Rule>* rules) const;
++    bool ready() const;
++    int match(const QString& code, int mods, int* direction) const;
++    void start(int rule);
++    void end(int rule);
++    void move(int rule, QPointF position);
++    void updateJoystick(int rule);
++    void tick();
++    bool release(int id, bool complete);
++    void setError(const QString& error);
++
++    QString mPath;
++    Output mOutput;
++    QFileSystemWatcher mWatcher;
++    QTimer mTimer;
++    QElapsedTimer mClock;
++    QJsonObject mDocument, mProfile;
++    QVector<Rule> mRules;
++    QHash<int, Press> mPresses;
++    struct NativeContact {
++        quintptr device = 0;
++        int point = 0;
++        QPointF pos;
++    };
++    std::array<NativeContact, 10> mNativeTouches{};
++    QVector<std::pair<int, QPointF>> mPendingNativeUps;
++    bool mNativePenDown = false;
++    bool mPendingPenUp = false;
++    QHash<int, Contact> mContacts;
++    QVector<Contact> mPendingTouchUps;
++    QVector<int> mPendingKeyUps;
++    QSize mSize;
++    int mRotation = 0;
++    int mDeferredModifiers = 0;
++    quint64 mOrder = 0;
++    bool mEditing = false, mPaused = false, mTextMode = false;
++    bool mGuestRunning = true;
++    QString mError;
++};
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
+index 9ef7f8a93..b0b60700b 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
+@@ -169,6 +169,14 @@ public:
+                     // Qt still receives system shortcuts such as Alt+F4.
+                     return false;
+                 }
++                if (window && window->routeKeymapScan(nativeScancode, true,
++                        (ev->lParam & (1 << 30)) != 0,
++                        ev->hwnd == reinterpret_cast<HWND>(window->hostImeKeyWindow()))) {
++                    if (result) *result = 0;
++                    return true;
++                }
++                // The editor and its capture control receive the original Qt event.
++                if (window && window->keymapEditing()) return false;
+                 const bool imeTextMode = window && window->isHostImeTextMode();
+                 const bool imeKey = imeTextMode && ev->wParam == VK_PROCESSKEY;
+                 // Modifiers before the rename below; Qt reports no
+@@ -226,6 +234,15 @@ public:
+                 // the usual way still has to be released in the guest.
+                 EmulatorQtWindow* window = EmulatorQtWindow::getInstance();
+                 if (window) {
++                    if (window->routeKeymapScan((ev->lParam >> 16) & 0x1ff,
++                                                false, false, false)) {
++                        if (result) *result = 0;
++                        return true;
++                    }
++                    if (window->keymapEditing()) {
++                        window->hostImeNativeKeyUp((ev->lParam >> 16) & 0x1ff, true);
++                        return false;
++                    }
+                     window->hostImeNativeKeyUp(
+                             (ev->lParam >> 16) & 0x1ff,
+                             window->isHostImeTextMode() &&
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/winsys-qt.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/winsys-qt.cpp
+index 76c50e42e..05a8a01cc 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/winsys-qt.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/winsys-qt.cpp
+@@ -608,6 +608,17 @@ extern WinsysPreferredGlesApiLevel skin_winsys_get_preferred_gles_apilevel() {
+                                WINSYS_GLESAPILEVEL_PREFERENCE_AUTO);
+ }
+ 
++void skin_winsys_keymap_guest_state(bool running, bool reset) {
++    // Called with the VM lock held. Resolve the window on its own thread.
++    if (auto* app = QCoreApplication::instance()) {
++        QMetaObject::invokeMethod(app, [running, reset] {
++            if (auto* window = EmulatorQtWindow::getInstance()) {
++                window->keymapGuestState(running, reset);
++            }
++        }, Qt::QueuedConnection);
++    }
++}
++
+ extern void skin_winsys_quit_request() {
+     D(__FUNCTION__);
+     if (auto window = EmulatorQtWindow::getInstance()) {
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/skin/winsys.h b/android/android-ui/modules/aemu-ui-window/include/android/skin/winsys.h
+index c6db02bc1..245490fe2 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/skin/winsys.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/skin/winsys.h
+@@ -131,6 +131,7 @@ void skin_winsys_show_virtual_scene_controls(bool show);
+ 
+ // Stop main window and quit program. Must be called from inside event loop.
+ void skin_winsys_quit_request(void);
++void skin_winsys_keymap_guest_state(bool running, bool reset);
+ 
+ // Kill the skin-related objects
+ void skin_winsys_destroy(void);
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/skin/ui.c b/android/android-ui/modules/aemu-ui-window/src/android/skin/ui.c
+index 2fdb122b0..432a6f739 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/skin/ui.c
++++ b/android/android-ui/modules/aemu-ui-window/src/android/skin/ui.c
+@@ -292,12 +292,14 @@ bool skin_ui_process_events(SkinUI* ui) {
+             break;
+ 
+         case kEventKeyDown:
++        case kEventKeymapModifierDown:
+             DE("EVENT: kEventKeyDown scancode=%d mod=0x%x",
+                ev.u.key.keycode, ev.u.key.mod);
+             skin_keyboard_process_event(ui->keyboard, &ev, 1);
+             break;
+ 
+         case kEventKeyUp:
++        case kEventKeymapModifierUp:
+             DE("EVENT: kEventKeyUp scancode=%d mod=0x%x",
+                ev.u.key.keycode, ev.u.key.mod);
+             skin_keyboard_process_event(ui->keyboard, &ev, 0);

@@ -1,0 +1,454 @@
+From 51a4f34dbcf3f4fbc077355d62288b5bf13bbe4b Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:10:36 +0800
+Subject: [PATCH 140/160] =?UTF-8?q?windows:=20=E5=BC=80=E6=9C=BA=E6=97=B6?=
+ =?UTF-8?q?=E4=BF=9D=E7=95=99=E7=AA=97=E5=8F=A3=E6=8C=89=E9=92=AE=E5=B9=B6?=
+ =?UTF-8?q?=E6=9A=82=E6=97=B6=E7=A6=81=E7=94=A8=E5=AE=89=E5=8D=93=E6=93=8D?=
+ =?UTF-8?q?=E4=BD=9C?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../modules/aemu-ui-qt/CMakeLists.txt         |   4 +-
+ .../android/skin/qt/emulator-container.cpp    |  11 ++
+ .../android/skin/qt/emulator-qt-window.cpp    |   4 +
+ .../src/android/skin/qt/lean-title-bar.cpp    |  42 ++++-
+ .../src/android/skin/qt/lean-title-bar.h      |   3 +
+ .../skin/qt/native-event-filter-factory.cpp   |   5 +
+ .../android/skin/qt/windows-boot-cover.cpp    | 176 ++++++++++++++++++
+ .../src/android/skin/qt/windows-boot-cover.h  |  24 +++
+ 8 files changed, 261 insertions(+), 8 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-boot-cover.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-boot-cover.h
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+index 16756c5a6..b54d50f88 100644
+--- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+@@ -125,7 +125,9 @@ endif()
+ 
+ if(WINDOWS_MSVC_X86_64)
+   target_sources(
+-    aemu-ui-qt PRIVATE src/android/skin/qt/windows-lean-frame.cpp
++    aemu-ui-qt PRIVATE src/android/skin/qt/windows-boot-cover.cpp
++                       src/android/skin/qt/windows-boot-cover.h
++                       src/android/skin/qt/windows-lean-frame.cpp
+                        src/android/skin/qt/windows-lean-frame.h
+                        src/android/skin/qt/windows-native-window.cpp
+                        src/android/skin/qt/windows-native-window.h)
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+index 4fcf023af..eb586ac4c 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+@@ -67,6 +67,7 @@ class QStyle;
+ #include <QPushButton>
+ 
+ #include "android/skin/qt/lean-title-bar.h"
++#include "android/skin/qt/windows-boot-cover.h"
+ #include "android/skin/qt/windows-lean-frame.h"
+ #include "android/skin/qt/windows-native-window.h"
+ #endif
+@@ -127,6 +128,9 @@ static WindowsLeanFrame::Geometry leanFrameGeometry(
+ 
+ EmulatorContainer::EmulatorContainer(EmulatorQtWindow* window)
+     : mEmulatorWindow(window), mMessages(this) {
++#ifdef _WIN32
++    installWindowsBootCover(this, window);
++#endif
+     mEventBuffer.reserve(kEventBufferSize);
+     setFrameShape(QFrame::NoFrame);
+     setWidget(window);
+@@ -296,6 +300,9 @@ EmulatorContainer::~EmulatorContainer() {
+ 
+ bool EmulatorContainer::event(QEvent* e) {
+ #ifdef _WIN32
++    if (e->type() == QEvent::ScreenChangeInternal) {
++        updateLeanMargins();
++    }
+     if (e->type() == QEvent::WinIdChange && mLeanFrame) {
+         // A new native window gets the frame once Qt is done with it.
+         QTimer::singleShot(0, this, [this] { applyLeanFrame(); });
+@@ -578,6 +585,7 @@ bool EmulatorContainer::viewportEvent(QEvent* event) {
+ 
+ void EmulatorContainer::showEvent(QShowEvent* event) {
+ #ifdef _WIN32
++    updateLeanMargins();
+     if (mLeanFrame) {
+         applyLeanFrame();
+         if (!mLeanFrameThemeConnected) {
+@@ -719,6 +727,9 @@ void EmulatorContainer::updateLeanMargins() {
+         inset = QMargins(logical(over.left), logical(over.top),
+                          logical(over.right), logical(over.bottom));
+     }
++    publishBootContentTop(internalWinId(),
++                          qRound((inset.top() + mLeanTitleBarHeight) *
++                                 devicePixelRatioF()));
+ #endif
+     const bool changed = inset != mLeanInset;
+     mLeanInset = inset;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 363ba4b31..c71ae24b8 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -153,6 +153,7 @@
+ #include "android/skin/qt/mac-native-window.h"
+ #else  // windows
+ #include <windows.h>
++#include "android/skin/qt/windows-boot-cover.h"
+ #endif
+ 
+ using android::base::AutoLock;
+@@ -4817,6 +4818,9 @@ void EmulatorQtWindow::startSafeShutdown() {
+ }
+ 
+ void EmulatorQtWindow::hideForSafeShutdown() {
++#ifdef _WIN32
++    publishWindowsBootClosing();
++#endif
+     // The windows go away at once; Android keeps shutting down behind them
+     // and the process exits on its own (or after the bounded sync).
+     mHiddenForSafeShutdown = true;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+index 1fbc5756a..d00a8875f 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+@@ -18,6 +18,7 @@
+ #include <QEvent>
+ #include <QFontMetrics>
+ #include <QFrame>
++#include <QGraphicsOpacityEffect>
+ #include <QHBoxLayout>
+ #include <QIcon>
+ #include <QLabel>
+@@ -173,17 +174,44 @@ int LeanTitleBar::buttonsLeft() const {
+ 
+ void LeanTitleBar::setButtonsEnabled(bool enabled) {
+     mButtonsEnabled = enabled;
+-    for (QPushButton* button :
+-         {mScreenshot, mBack, mHome, mMinimize, mMaximize, mClose}) {
++    for (QPushButton* button : {mMinimize, mMaximize, mClose}) {
++        button->setEnabled(enabled);
++    }
++    updateGuestButtons();
++    if (!enabled) {
++        setMaximizeButtonMouse(false, false);
++    }
++}
++
++void LeanTitleBar::setBootCovered(bool covered) {
++    if (mBootCovered == covered) {
++        return;
++    }
++    mBootCovered = covered;
++    updateGuestButtons();
++    for (QPushButton* button : {mScreenshot, mRotate, mBack, mHome, mVolume}) {
++        if (!button) {
++            continue;
++        }
++        if (covered) {
++            auto* dim = new QGraphicsOpacityEffect(button);
++            dim->setOpacity(0.4);
++            button->setGraphicsEffect(dim);
++        } else {
++            button->setGraphicsEffect(nullptr);
++        }
++    }
++}
++
++void LeanTitleBar::updateGuestButtons() {
++    const bool enabled = mButtonsEnabled && !mBootCovered;
++    for (QPushButton* button : {mScreenshot, mBack, mHome}) {
+         button->setEnabled(enabled);
+     }
+     if (mVolume) {
+         mVolume->setEnabled(enabled && mVolumeAvailable);
+     }
+     mRotate->setEnabled(enabled && mRotateAvailable);
+-    if (!enabled) {
+-        setMaximizeButtonMouse(false, false);
+-    }
+ }
+ 
+ void LeanTitleBar::setVolumeAvailable(bool available, const QString& reason) {
+@@ -191,7 +219,7 @@ void LeanTitleBar::setVolumeAvailable(bool available, const QString& reason) {
+     if (!mVolume) {
+         return;
+     }
+-    mVolume->setEnabled(mButtonsEnabled && available);
++    updateGuestButtons();
+     // Only a greyed-out button says why on hover.
+     mVolume->setToolTip(available ? QString() : reason);
+     mVolume->setAccessibleName(available ? QString::fromUtf8("音量") : reason);
+@@ -199,7 +227,7 @@ void LeanTitleBar::setVolumeAvailable(bool available, const QString& reason) {
+ 
+ void LeanTitleBar::setRotateAvailable(bool available, const QString& reason) {
+     mRotateAvailable = available;
+-    mRotate->setEnabled(mButtonsEnabled && available);
++    updateGuestButtons();
+     // As the volume button: only a greyed-out button says why on hover.
+     mRotate->setToolTip(available ? QString() : reason);
+     mRotate->setAccessibleName(available ? QString::fromUtf8("旋转屏幕")
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+index e84637f20..95c8a86d2 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+@@ -44,6 +44,7 @@ public:
+     // Where the buttons start, in logical pixels from the left edge.
+     int buttonsLeft() const;
+     void setButtonsEnabled(bool enabled);
++    void setBootCovered(bool covered);
+ 
+     QPushButton* screenshotButton() const { return mScreenshot; }
+     // Null without sound.
+@@ -83,6 +84,7 @@ protected:
+ 
+ private:
+     QPushButton* addButton(const char* icon, const QString& tip, int iconSize);
++    void updateGuestButtons();
+     void updateTitle();
+     void updateIcon();
+ 
+@@ -95,6 +97,7 @@ private:
+     QPushButton* mRotate = nullptr;
+     bool mRotateAvailable = true;
+     bool mButtonsEnabled = true;
++    bool mBootCovered = false;
+     QPushButton* mBack = nullptr;
+     QPushButton* mHome = nullptr;
+     QFrame* mDivider = nullptr;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
+index f8193ccf2..9ef7f8a93 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
+@@ -123,6 +123,7 @@ private:
+ #else  // windows
+ 
+ #include <windows.h>
++#include "android/skin/qt/windows-boot-cover.h"
+ #include "host-common/FeatureControl.h"
+ #include "android/skin/keycode.h"
+ #include "android/skin/qt/emulator-qt-window.h"
+@@ -164,6 +165,10 @@ public:
+                 // In host IME text mode, a key the input method took arrives
+                 // as VK_PROCESSKEY; leave it to the input method.
+                 EmulatorQtWindow* window = EmulatorQtWindow::getInstance();
++                if (window && windowsBootCoverActive(window->hostImeKeyWindow())) {
++                    // Qt still receives system shortcuts such as Alt+F4.
++                    return false;
++                }
+                 const bool imeTextMode = window && window->isHostImeTextMode();
+                 const bool imeKey = imeTextMode && ev->wParam == VK_PROCESSKEY;
+                 // Modifiers before the rename below; Qt reports no
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-boot-cover.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-boot-cover.cpp
+new file mode 100644
+index 000000000..13fe9a4aa
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-boot-cover.cpp
+@@ -0,0 +1,176 @@
++// Copyright 2026 jinghero
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/skin/qt/windows-boot-cover.h"
++
++#include <windows.h>
++
++#include <QAbstractNativeEventFilter>
++#include <QApplication>
++#include <QKeyEvent>
++#include <QTimer>
++
++#include "android/skin/qt/emulator-container.h"
++#include "android/skin/qt/emulator-qt-window.h"
++#include "android/skin/qt/lean-title-bar.h"
++#include "android/skin/qt/tool-window.h"
++
++namespace {
++
++// The manager owns the cover HWND and its target property. QEMU acknowledges
++// on its own HWND only after disabling input. Destruction of the cover drops
++// its property even if the manager exits without sending the release message.
++constexpr wchar_t kTop[] = L"ModAVD.BootContentTop";
++constexpr wchar_t kTarget[] = L"ModAVD.BootCoverTarget";
++constexpr wchar_t kAccepted[] = L"ModAVD.BootCoverAccepted";
++
++class WindowsBootCover final : public QObject, public QAbstractNativeEventFilter {
++public:
++    WindowsBootCover(EmulatorContainer* container, EmulatorQtWindow* guest)
++        : QObject(container), mContainer(container), mGuest(guest) {
++        qApp->installNativeEventFilter(this);
++        connect(&mWatch, &QTimer::timeout, this, [this] {
++            if (GetPropW(mCover, kTarget) != mOwner || owner() != mOwner) {
++                release();
++            }
++        });
++    }
++
++    bool nativeEventFilter(const QByteArray& type, void* message,
++                           qintptr* result) override {
++        const auto* msg = static_cast<MSG*>(message);
++        if (type != "windows_generic_MSG" || msg->message != mChanged ||
++            !mChanged || !msg->hwnd || msg->hwnd != owner()) {
++            return false;
++        }
++        HWND cover = reinterpret_cast<HWND>(msg->wParam);
++        if (cover && GetPropW(cover, kTarget) == msg->hwnd) {
++            bind(msg->hwnd, cover);
++        } else if (mCover && cover == mCover) {
++            release();
++        }
++        // Posted messages do not always have a result slot in Qt.
++        if (result) {
++            *result = 0;
++        }
++        return true;
++    }
++
++protected:
++    bool eventFilter(QObject* target, QEvent* event) override {
++        switch (event->type()) {
++            case QEvent::ShortcutOverride:
++            case QEvent::KeyPress:
++            case QEvent::KeyRelease: {
++                const auto* key = static_cast<QKeyEvent*>(event);
++                if (key->modifiers() == Qt::AltModifier &&
++                    (key->key() == Qt::Key_F4 || key->key() == Qt::Key_Space)) {
++                    return false;
++                }
++                break;
++            }
++            case QEvent::Wheel:
++            case QEvent::InputMethod:
++                break;
++            default:
++                return false;
++        }
++        auto* widget = qobject_cast<QWidget*>(target);
++        if (!widget || widget->window() != mContainer) {
++            return false;
++        }
++        event->accept();
++        return true;
++    }
++
++private:
++    HWND owner() const {
++        return reinterpret_cast<HWND>(mContainer->internalWinId());
++    }
++
++    void bind(HWND window, HWND cover) {
++        auto* tools = mGuest->toolWindow();
++        if (!tools || (ToolWindow::inWindowNav() && !tools->leanTitleBar())) {
++            return;
++        }
++        if (tools->leanTitleBar()) {
++            tools->leanTitleBar()->setBootCovered(true);
++        }
++        mOwner = window;
++        mCover = cover;
++        if (!mWatch.isActive()) {
++            qApp->installEventFilter(this);
++            mWatch.start(100);
++        }
++        SetPropW(mOwner, kAccepted, mCover);
++    }
++
++    void release() {
++        mWatch.stop();
++        qApp->removeEventFilter(this);
++        if (owner() == mOwner) {
++            RemovePropW(mOwner, kAccepted);
++        }
++        mCover = nullptr;
++        mOwner = nullptr;
++        auto* tools = mGuest->toolWindow();
++        if (tools && tools->leanTitleBar()) {
++            tools->leanTitleBar()->setBootCovered(false);
++        }
++    }
++
++    const UINT mChanged = RegisterWindowMessageW(L"ModAVD.BootCoverChanged");
++    EmulatorContainer* const mContainer;
++    EmulatorQtWindow* const mGuest;
++    HWND mOwner = nullptr;
++    HWND mCover = nullptr;
++    QTimer mWatch;
++};
++}  // namespace
++
++void installWindowsBootCover(EmulatorContainer* container, EmulatorQtWindow* guest) {
++    new WindowsBootCover(container, guest);
++}
++
++void publishBootContentTop(WId window, int physicalPixels) {
++    if (window) {
++        // Zero denotes an older QEMU. Full toolbar mode has zero inset.
++        SetPropW(reinterpret_cast<HWND>(window), kTop,
++                 reinterpret_cast<HANDLE>(static_cast<INT_PTR>(physicalPixels + 1)));
++    }
++}
++
++bool windowsBootCoverActive(WId window) {
++    return window && GetPropW(reinterpret_cast<HWND>(window), kAccepted);
++}
++
++void publishWindowsBootClosing() {
++    // Keep the event alive until the process exits, including the interval
++    // after the last window disappears while Android finishes shutting down.
++    static HANDLE closing = nullptr;
++    if (closing) {
++        return;
++    }
++    FILETIME created, exited, kernel, user;
++    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
++        return;
++    }
++    const quint64 birth = (quint64(created.dwHighDateTime) << 32) |
++                          created.dwLowDateTime;
++    const auto name = QStringLiteral("Local\\ModAVD.BootClosing.%1.%2")
++                              .arg(GetCurrentProcessId()).arg(birth).toStdWString();
++    closing = CreateEventW(nullptr, TRUE, TRUE, name.c_str());
++    if (closing) {
++        SetEvent(closing);
++    }
++}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-boot-cover.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-boot-cover.h
+new file mode 100644
+index 000000000..72648d1d2
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-boot-cover.h
+@@ -0,0 +1,24 @@
++// Copyright 2026 jinghero
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <QtGui/qwindowdefs.h>
++
++class EmulatorContainer;
++class EmulatorQtWindow;
++
++void installWindowsBootCover(EmulatorContainer* container, EmulatorQtWindow* guest);
++void publishBootContentTop(WId window, int physicalPixels);
++bool windowsBootCoverActive(WId window);
++void publishWindowsBootClosing();

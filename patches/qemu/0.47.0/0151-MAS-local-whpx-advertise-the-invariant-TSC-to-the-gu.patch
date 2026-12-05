@@ -1,0 +1,97 @@
+From 6c337b27ddc77c58b0c8bb38b6ed6e932cad3130 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Fri, 4 Dec 2026 11:39:16 +0100
+Subject: [PATCH 151/160] MAS local: whpx: advertise the invariant TSC to the
+ guest
+
+Some hosts' hypervisors leave CPUID 0x80000007 EDX bit 8 (invariant TSC)
+out of the guest's CPUID (seen on Windows 10 19044 with a Ryzen 7 9700X).
+A Linux guest on an AMD CPU with more than one vCPU then marks the TSC
+unstable at boot ("TSCs unsynchronized") and, without kvm-clock, falls
+back to the HPET; every clock read exits to QEMU and games drop to about
+13 fps. Trap leaf 0x80000007 and set the bit. ANDROID_EMU_WHPX_INVTSC=0
+clears it instead, to reproduce those hosts for comparison.
+
+Refs ModAVD/ModAVD#439
+
+Change-Id: I94c9075cb7f745efb426619ebcb0507bcf581356
+---
+ target/i386/whpx-all.c | 51 +++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 50 insertions(+), 1 deletion(-)
+
+diff --git a/target/i386/whpx-all.c b/target/i386/whpx-all.c
+index 2e9d1457e..b2bb926d7 100644
+--- a/target/i386/whpx-all.c
++++ b/target/i386/whpx-all.c
+@@ -222,6 +222,47 @@ static bool whpx_has_xsave_supervisor(void)
+     return whpx_xsave_cap.XsaveSupervisorSupport;
+ }
+ 
++/*
++ * MAS (ModAVD/ModAVD#439): advertise the invariant TSC (CPUID 0x80000007
++ * EDX bit 8) to the guest. Some hosts' hypervisors leave it out (seen on
++ * Windows 10 19044 with a Ryzen 7 9700X; Windows 11 26200 with a Ryzen 9
++ * 7950X3D has it). Without it a Linux guest on an AMD CPU with more than one
++ * vCPU marks the TSC unstable at boot ("TSCs unsynchronized", from
++ * unsynchronized_tsc()) without measuring anything, and WHPX offers no
++ * kvm-clock, so the guest falls back to the HPET: every clock read exits to
++ * QEMU, and games drop to a fraction of their frame rate. The guest TSCs are
++ * kept in step by the WHPX TSC patches (mas/whpx-tsc-sync), and the kernel's
++ * boot-time TSC synchronization check still runs with the bit set.
++ *
++ *   (unset) or ANDROID_EMU_WHPX_INVTSC=1  set the bit
++ *   ANDROID_EMU_WHPX_INVTSC=0             clear it (what such hosts give;
++ *                                         for comparison runs)
++ */
++static uint32_t whpx_cpuid_80000007_edx(uint64_t default_edx)
++{
++    static int mode = -1;
++    static int logged;
++    uint32_t edx = (uint32_t)default_edx;
++
++    if (mode < 0) {
++        const char *env = getenv("ANDROID_EMU_WHPX_INVTSC");
++        mode = (env && env[0] == '0') ? 0 : 1;
++    }
++    if (mode) {
++        edx |= CPUID_APM_INVTSC;
++    } else {
++        edx &= ~CPUID_APM_INVTSC;
++    }
++    if (!atomic_xchg(&logged, 1)) {
++        printf("WHPX: CPUID 0x80000007 EDX invariant TSC: hypervisor %s,"
++               " guest %s%s\n",
++               (default_edx & CPUID_APM_INVTSC) ? "has it" : "lacks it",
++               (edx & CPUID_APM_INVTSC) ? "has it" : "lacks it",
++               mode ? "" : " (ANDROID_EMU_WHPX_INVTSC=0)");
++    }
++    return edx;
++}
++
+ /*
+  * VP support
+  */
+@@ -2070,6 +2111,13 @@ static int whpx_vcpu_run(CPUState *cpu)
+                     rdx = vcpu->exit_ctx.CpuidAccess.DefaultResultRdx;
+                     rbx = vcpu->exit_ctx.CpuidAccess.DefaultResultRbx;
+                     break;
++                case 0x80000007:
++                    rax = vcpu->exit_ctx.CpuidAccess.DefaultResultRax;
++                    rcx = vcpu->exit_ctx.CpuidAccess.DefaultResultRcx;
++                    rbx = vcpu->exit_ctx.CpuidAccess.DefaultResultRbx;
++                    rdx = whpx_cpuid_80000007_edx(
++                        vcpu->exit_ctx.CpuidAccess.DefaultResultRdx);
++                    break;
+                 default:
+                     rax = vcpu->exit_ctx.CpuidAccess.DefaultResultRax;
+                     rcx = vcpu->exit_ctx.CpuidAccess.DefaultResultRcx;
+@@ -2930,7 +2978,8 @@ static int whpx_accel_init(MachineState *ms)
+         goto error;
+     }
+ 
+-    UINT32 cpuidExitList[] = {1, 7, WHPX_CPUID_SIGNATURE, 0x80000001};
++    UINT32 cpuidExitList[] = {1, 7, WHPX_CPUID_SIGNATURE, 0x80000001,
++                              0x80000007};
+     hr = whp_dispatch.WHvSetPartitionProperty(
+         whpx->partition,
+         WHvPartitionPropertyCodeCpuidExitList,
