@@ -44,13 +44,28 @@ def digest(path):
         return hashlib.file_digest(incoming, "sha256").hexdigest()
 
 
-def version_fields(version, build):
-    if not isinstance(version, str) or type(build) is not int:
-        raise RuntimeError("Package version and build must be a string and integer")
+def package_identity(version, build):
+    if not isinstance(version, str):
+        raise RuntimeError("Package version must be X.Y.Z")
     match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
-    if not match or build <= 0 or int(match[2]) != build:
-        raise RuntimeError("--version must be X.Y.Z and --build must equal Y (the ModAVD core build)")
-    return ".".join(match.groups())
+    if not match or any(int(part) > (1 << 63) - 1 for part in match.groups()):
+        raise RuntimeError("Package version must be X.Y.Z")
+    version = ".".join(match.groups())
+    if type(build) is int and 0 < build <= (1 << 31) - 1 and build == int(match[2]):
+        return version, build
+    if isinstance(build, str) and version != "0.0.0" and build.removeprefix("v") == version:
+        return version, version
+    raise RuntimeError(
+        "--build must be the full package version (X.Y.Z), or an integer equal to Y for a legacy mas-Y core"
+    )
+
+
+def build_arg(value):
+    return int(value) if re.fullmatch(r"[0-9]+", value) else value
+
+
+def core_build_id(build):
+    return f"mas-{build}" if type(build) is int else build
 
 
 def source_state(source, revision):
@@ -121,7 +136,7 @@ def guest_payload(source, temporary, env):
 def build(args):
     if sys.platform != "darwin" or platform.machine() != "arm64":
         raise RuntimeError("Build requires an Apple Silicon Mac and the macOS SDK")
-    version = version_fields(args.version, args.build)
+    version, build_id = package_identity(args.version, args.build)
     if args.notary_profile and args.sign_identity == "-":
         raise RuntimeError("Notarization requires an explicit Developer ID Application signing identity")
     signing = ["/usr/bin/codesign", "--force", "--sign", args.sign_identity]
@@ -169,7 +184,7 @@ def build(args):
         shutil.copy2(tools / "modavd-manager", binaries / "ModAVD")
         info = {"CFBundleName": "ModAVD", "CFBundleDisplayName": "ModAVD", "CFBundleExecutable": "ModAVD",
                 "CFBundleIdentifier": "org.modavd.manager", "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": state["managerVersion"], "CFBundleVersion": str(args.build),
+                "CFBundleShortVersionString": state["managerVersion"], "CFBundleVersion": str(build_id),
                 "LSMinimumSystemVersion": "13.0", "NSHighResolutionCapable": True}
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         run([*signing, stage / "ModAVD.app"], env=env, timeout=120)
@@ -194,7 +209,7 @@ def build(args):
         if source_state(source, args.revision) != state:
             raise RuntimeError("Manager source changed during the build")
         receipt = {"schema": 2, "upstream": UPSTREAM, **state, "toolchain": TOOLCHAIN,
-                   "platform": "macos-arm64", "version": version, "build": args.build,
+                   "platform": "macos-arm64", "version": version, "build": build_id,
                    "signature": "ad-hoc-integrity" if args.sign_identity == "-" else "identity-signed",
                    "appNotarized": bool(args.notary_profile), "checks": "skipped" if args.skip_checks else "test-and-vet",
                    "builtBinarySha256": built_hashes, "guestPayloads": payloads}
@@ -220,7 +235,7 @@ def main():
     parser.add_argument("--source", type=Path, default=ROOT / ".macos-work/manager")
     parser.add_argument("--revision", required=True, help="Exact clean ModAVDManager commit; never a moving branch")
     parser.add_argument("--version", help="ModAVD package version X.Y.Z (Manager version comes from its buildinfo)")
-    parser.add_argument("--build", type=int, help="ModAVD core build Y from X.Y.Z")
+    parser.add_argument("--build", type=build_arg, help="Full core version X.Y.Z, or legacy integer Y")
     parser.add_argument("--output", type=Path, default=ROOT / ".macos-work/manager-dist")
     parser.add_argument("--developer-dir", type=Path)
     parser.add_argument("--sign-identity", default="-", help="Explicit local codesign identity; default is ad hoc")

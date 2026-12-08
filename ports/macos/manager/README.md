@@ -5,7 +5,7 @@
 ```sh
 ports/macos/manager/build.sh \
   --source /path/to/clean/ModAVDManager --revision FULL_MANAGER_COMMIT_SHA \
-  --version 0.38.2 --build 38 --output /path/to/new/manager-dist
+  --version 0.42.0 --build 0.42.0 --output /path/to/new/manager-dist
 ```
 
 `--revision` 必须是精确的 40 位提交，`--source` 必须是该提交的干净 checkout。缺失源码时可克隆到一个新目录；已有 checkout 只读验证，不切分支、不打补丁、不清理修改。未跟踪或会影响构建的额外 ignored 文件会被拒绝；两份已存在的客体 gzip 会被临时 overlay 完整替换。构建输出必须是新的目录，且不能与源码互相包含。
@@ -25,7 +25,7 @@ manager-dist/
   SHA256SUMS.json
 ```
 
-Manager 自身版本与协议取自该提交的 `internal/buildinfo`，不以 `-X` 改写。`CFBundleShortVersionString` 与该 Manager 版本一致；`CFBundleVersion` 使用显式包构建号。`--version X.Y.Z --build Y` 声明整个 ModAVD 包的版本，两者分别记录在 schema 2 构建收据中；不能混同 Manager 版本和模拟器构建号。
+Manager 自身版本与协议取自该提交的 `internal/buildinfo`，不以 `-X` 改写。`CFBundleShortVersionString` 与该 Manager 版本一致；`CFBundleVersion` 使用显式包构建号。`--version X.Y.Z --build X.Y.Z` 声明整包和新版核心的版本。旧核心使用 `--version X.Y.Z --build Y`，对应 `Pkg.BuildId=mas-Y`。版本与构建号按各自格式写入 schema 2 构建收据。
 
 每个入口采用本地 ad-hoc 签名，`.app` 做严格 deep 校验。独立 Manager 入口和 `.app` 来自同一个构建二进制，分别按各自上下文签名；应用签名绑定其 Info.plist，签名后的字节可以不同。构建直接检查两种入口都嵌入本次生成的双 ABI gzip。收据包含签名前二进制摘要、精确提交/tree、工具链、包版本、双 ABI 客体摘要与最终文件摘要。构建前后再次确认源码状态，生成物只在仓外临时目录存在，成功后原子发布到新输出目录。检查失败会保留输入，不覆盖用户目录。
 
