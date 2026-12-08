@@ -4,10 +4,10 @@ This is a local, explicit release procedure. It does not change GitHub Actions,
 upload assets, create tags or publish a release. Stage 13 supplies `package.py`
 and the Manager builder; the Manager native updater must already be integrated.
 
-Use a clean, exact Manager commit and the pinned Go toolchain. Build the package
-with a ModAVD version `X.Y.Z` and core build `Y`. Its `source.properties` must
-declare `Pkg.BuildId=mas-Y`, and the headless QEMU must contain the real
-`free-page-reporting` implementation. The assembler's `official-validation`
+Use a clean, exact Manager commit and the pinned Go toolchain. For a versioned
+core, use `--version X.Y.Z --build X.Y.Z` and `Pkg.BuildId=X.Y.Z`. For a legacy
+core, `--build Y` matches `Pkg.BuildId=mas-Y`. The headless QEMU must contain
+the real `free-page-reporting` implementation. The assembler's `official-validation`
 profile is for local SDK acceptance only; it cannot produce a release update.
 Never edit the official SDK's properties to impersonate a custom core.
 
@@ -21,8 +21,8 @@ directory and retain at least 20 GiB free throughout:
 python3 ports/macos/package.py verify --output /absolute/path/ModAVD
 python3 ports/macos/release.py \
   --source /absolute/path/ModAVD \
-  --output /absolute/path/assets/ModAVD-0.38.2-macos-arm64.zip
-shasum -a 256 /absolute/path/assets/ModAVD-0.38.2-macos-arm64.zip
+  --output /absolute/path/assets/ModAVD-0.42.0-macos-arm64.zip
+shasum -a 256 /absolute/path/assets/ModAVD-0.42.0-macos-arm64.zip
 ```
 
 The ZIP is the updater payload, without an enclosing directory. It includes the

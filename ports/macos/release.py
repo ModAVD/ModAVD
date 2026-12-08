@@ -36,13 +36,13 @@ MAX_BYTES = 4 * 1024**3
 def release_identity(source, files, distribution=False):
     """Do not advertise official SDK validation builds as installable ModAVD releases."""
     version = json.loads((source / "modavd-manifest.json").read_text())
-    match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", str(version.get("version", "")))
-    if (not match or version.get("platform") != "macos-arm64"
-            or type(version.get("build")) is not int or version["build"] != int(match[2])
-            or version["build"] <= 0):
-        raise RuntimeError("源包版本、构建号或平台无效")
+    builder = assembler.manager_module()
+    normalized, build_id = builder.package_identity(version.get("version"), version.get("build"))
+    if (version.get("platform") != assembler.PLATFORM or version["version"] != normalized
+            or version["build"] != build_id or version.get("profile") != "custom"):
+        raise RuntimeError("源包必须是版本和构建号匹配的 macOS ARM64 自编核心包")
     props = assembler.properties(source / "sdk/emulator/source.properties")
-    if props.get("Pkg.BuildId") != "mas-" + str(version["build"]):
+    if props.get("Pkg.BuildId") != builder.core_build_id(build_id):
         raise RuntimeError("官方 SDK 验证包不能发布为 ModAVD 更新；需要版本匹配的自编核心")
     qemu = source / "sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless"
     if not assembler.contains(qemu, b"free-page-reporting"):
