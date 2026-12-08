@@ -4,12 +4,12 @@
 
 ## 构建管理器
 
-见 [manager/README.md](manager/README.md)。必须固定完整的 Manager 提交 SHA，不能使用旧的整体移植补丁或移动分支名。示例中的包版本和构建号应换成本次实际版本；ModAVD 的 `X.Y.Z` 中 `Y` 就是核心构建号。
+见 [manager/README.md](manager/README.md)。必须固定完整的 Manager 提交 SHA，不能使用旧的整体移植补丁或移动分支名。示例中的包版本和构建号应换成本次实际版本；新版核心使用 `X.Y.Z`，旧版核心使用整型 `Y`。
 
 ```sh
 python3 ports/macos/manager/build.py \
   --source /path/to/clean/ModAVDManager --revision MANAGER_COMMIT_SHA \
-  --version 0.38.2 --build 38 --output /path/to/new/manager-dist
+  --version 0.42.0 --build 0.42.0 --output /path/to/new/manager-dist
 ```
 
 ## 准备 SDK 输入
@@ -28,11 +28,11 @@ python3 ports/macos/package.py assemble \
   --manager /path/to/manager-dist \
   --manager-source /path/to/clean/ModAVDManager --manager-revision MANAGER_COMMIT_SHA \
   --runtime-root /path/to/isolated-runtime \
-  --version 0.38.2 --build 38 --output /path/to/new/ModAVD
+  --version 0.42.0 --build 0.42.0 --output /path/to/new/ModAVD
 python3 ports/macos/package.py verify --output /path/to/new/ModAVD
 ```
 
-`custom` 要求核心自身已声明 `Pkg.BuildId=mas-38`（与示例构建号一致），包含自编核心能力标记。核心收据的 `source` 对象记录真实仓库、提交和构建输入；`files` 覆盖每个非目录项：普通文件可用 SHA256 字符串，或含 `type: file`、`mode`、`sha256` 的对象；符号链接使用 `type: symlink`、`target`、`sha256`（目标 UTF-8 字节的摘要）。收据不代替可复现构建或发布者签名，不得修改 `source.properties` 冒充另一个构建。
+`custom` 要求核心包含自编核心能力标记，并声明与构建号匹配的 `Pkg.BuildId`。上述示例要求 `Pkg.BuildId=0.42.0`；旧版 `--version 0.38.2 --build 38` 对应 `Pkg.BuildId=mas-38`。核心收据的 `source` 对象记录真实仓库、提交和构建输入；`files` 覆盖每个非目录项：普通文件可用 SHA256 字符串，或含 `type: file`、`mode`、`sha256` 的对象；符号链接使用 `type: symlink`、`target`、`sha256`（目标 UTF-8 字节的摘要）。收据不代替可复现构建或发布者签名，不得修改 `source.properties` 冒充另一个构建。
 
 没有自编核心时，可明确使用 `--profile official-validation`，选择未改写的 Google 官方 emulator 37.2.13 / build 16740729。该模式逐项核验 Mach-O 签名；官方 SDK 顶层目录不作为自编包的签名单元验收。`custom` 则额外要求整个 emulator 目录通过严格签名验证，与原生更新协议一致。官方验证包可用来进行 SDK 和 Manager 机器验收；它不具备自编核心身份，不能作为生产更新发布。官方输入的签名与内容核对也不等于对全部移植优化完成验收。
 

@@ -291,7 +291,7 @@ def validate_inputs(args):
         if directory.is_symlink() or not directory.is_dir():
             fail(f"Input is not a real directory: {directory}")
     builder = manager_module()
-    version = builder.version_fields(args.version, args.build)
+    version, build_id = builder.package_identity(args.version, args.build)
     for name in ("emulator", "qemu-img", "qemu/darwin-aarch64/qemu-system-aarch64", "qemu/darwin-aarch64/qemu-system-aarch64-headless"):
         arm64_executable(emulator / name)
     props = properties(emulator / "source.properties")
@@ -299,7 +299,7 @@ def validate_inputs(args):
         if props.get("Pkg.BuildId") != "16740729" or props.get("Pkg.Revision") not in ("37.2.13", "37.2.13.0"):
             fail("official-validation requires unchanged official emulator 37.2.13 / build 16740729")
     else:
-        if props.get("Pkg.BuildId") != f"mas-{args.build}" or not props.get("Pkg.Revision"):
+        if props.get("Pkg.BuildId") != builder.core_build_id(build_id) or not props.get("Pkg.Revision"):
             fail("Custom core BuildId must already match --build; it is never rewritten")
         with (emulator / "qemu/darwin-aarch64/qemu-system-aarch64-headless").open("rb") as incoming:
             tail = b""
@@ -326,7 +326,8 @@ def validate_inputs(args):
     state = builder.source_state(args.manager_source, args.manager_revision)
     if (receipt.get("schema") != 2 or receipt.get("upstream") != builder.UPSTREAM or
             receipt.get("platform") != PLATFORM or receipt.get("version") != version or
-            receipt.get("build") != args.build or any(receipt.get(k) != v for k, v in state.items()) or
+            type(receipt.get("build")) is not type(build_id) or receipt["build"] != build_id or
+            any(receipt.get(k) != v for k, v in state.items()) or
             set(receipt.get("guestPayloads", {})) != {"x86_64", "arm64-v8a"}):
         fail("Manager receipt differs from the exact source/platform/package identity")
     binaries = receipt.get("builtBinarySha256", {})
@@ -346,7 +347,7 @@ def validate_inputs(args):
         arm64_executable(manager / name)
     info = plistlib.loads((manager / "ModAVD.app/Contents/Info.plist").read_bytes())
     if (info.get("CFBundleExecutable") != "ModAVD" or info.get("CFBundleShortVersionString") != state["managerVersion"] or
-            info.get("CFBundleVersion") != str(args.build)):
+            info.get("CFBundleVersion") != str(build_id)):
         fail("Manager plist and build receipt disagree")
     lock = json.loads((ROOT / "ports/macos/runtime/components.lock.json").read_text())
     receipts = {}
@@ -381,7 +382,7 @@ def validate_inputs(args):
     verify_signatures(manager)
     verify_signatures(manager / "ModAVD.app", bundle=True)
     verify_signatures(runtime / "sdk/platform-tools")
-    return version, core, receipt, lock, receipts
+    return version, build_id, core, receipt, lock, receipts
 
 
 def copy_file(source, destination, stats):
@@ -492,12 +493,13 @@ def verify(output):
             manifest.get("schema") != 2 or manifest.get("owner") != marker.get("owner") or
             manifest.get("platform") != PLATFORM or manifest.get("profile") not in ("custom", "official-validation")):
         fail("Package marker and inventory disagree")
-    version = manager_module().version_fields(manifest.get("version", ""), manifest.get("build", 0))
+    version, build_id = manager_module().package_identity(manifest.get("version"), manifest.get("build"))
     identity = json.loads((output / "modavd-manifest.json").read_text())
     if any(identity.get(key) != manifest.get(key) for key in ("platform", "version", "build", "channel", "profile")):
         fail("Package manifest and runtime identity disagree")
-    if version != manifest["version"]:
-        fail("Package version must use its normalized X.Y.Z form")
+    if (version != manifest["version"] or build_id != manifest["build"]
+            or type(identity.get("build")) is not type(build_id)):
+        fail("Package version and build must use their normalized forms")
     if inventory(output, immutable_only=True) != manifest.get("files"):
         fail("Package payload differs from its inventory")
     verify_signatures(output / "sdk/emulator", bundle=manifest.get("profile") == "custom")
@@ -532,7 +534,7 @@ def assemble(args):
     for source in (args.emulator, args.manager, args.runtime_root, args.manager_source):
         if output.is_relative_to(source) or source.is_relative_to(output):
             fail("Output and input paths must not overlap")
-    version, core, manager, lock, receipts = validate_inputs(args)
+    version, build_id, core, manager, lock, receipts = validate_inputs(args)
     output.parent.mkdir(parents=True, exist_ok=True)
     space(output.parent)
     with tempfile.TemporaryDirectory(prefix=f".{output.name}.assembling-", dir=output.parent) as directory:
@@ -578,10 +580,10 @@ def assemble(args):
             + ("官方 37.2.13 仅用于机器验收，不是 ModAVD 自编核心，不能当作生产更新包。\n"
                if args.profile == "official-validation" else "自编核心身份见 provenance/core.json。\n")
             + "来源、平台、版本与逐文件摘要见 PACKAGE-MANIFEST.json；分享前检查自己生成的问题包。\n")
-        write_json(stage / "modavd-manifest.json", {"schema": 1, "version": version, "build": args.build,
+        write_json(stage / "modavd-manifest.json", {"schema": 1, "version": version, "build": build_id,
                                                     "platform": PLATFORM, "channel": "local-development", "profile": args.profile})
         manifest = {"schema": 2, "owner": owner, "createdAt": dt.datetime.now(dt.timezone.utc).isoformat(),
-                    "platform": PLATFORM, "channel": "local-development", "version": version, "build": args.build,
+                    "platform": PLATFORM, "channel": "local-development", "version": version, "build": build_id,
                     "profile": args.profile, "emulatorProperties": core["sourceProperties"], "core": core,
                     "manager": manager, "ime": IME if args.ime_apk else {"included": False, "optional": True},
                     "launcher": LAUNCHER if args.launcher_apk else {"included": False, "optional": True},
@@ -609,7 +611,7 @@ def main():
     parser.add_argument("--profile", choices=("custom", "official-validation"))
     parser.add_argument("--core-receipt", type=Path, help="Custom core: source object plus complete file SHA256 map")
     parser.add_argument("--version")
-    parser.add_argument("--build", type=int)
+    parser.add_argument("--build", type=manager_module().build_arg)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     for key, value in vars(args).items():
