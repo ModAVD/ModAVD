@@ -1,0 +1,45 @@
+# macOS ARM64 打包
+
+这里仅放生产构建与装配工具。管理器来自指定的干净 ModAVDManager 提交，SDK 与核心来自明确选择的本地输入；装配不启动模拟器、不接受许可、不下载组件，也不覆盖已有包。构建和复制期间保留至少 20 GiB 可用空间。Python 3.11+、Go 1.26.5 和 macOS SDK 用于构建；运行包中的组件、诊断和问题包功能直接使用 Go CLI，不需要 Python。
+
+## 构建管理器
+
+见 [manager/README.md](manager/README.md)。必须固定完整的 Manager 提交 SHA，不能使用旧的整体移植补丁或移动分支名。示例中的包版本和构建号应换成本次实际版本。新版核心使用 `X.Y.Z`，旧版使用整型 `Y`。整包版本和核心构建号可独立变化。
+
+```sh
+python3 ports/macos/manager/build.py \
+  --source /path/to/clean/ModAVDManager --revision eb558334c8b6df582c205baf0ae05e349b8a8936 \
+  --version 0.42.1 --build 0.42.0 --output /path/to/new/manager-dist
+```
+
+## 准备 SDK 输入
+
+在隔离的 ModAVD 运行根目录，通过对应的 Manager 执行 `tools/modavd --root <runtime-root> components fetch`。该根目录需有可识别的 `sdk/emulator`。组件目录、归档大小、SHA-1、SHA-256、所需文件和许可摘要都由固定 Manager 提交的 macOS SDK 目录定义。组件解压和验收后，Manager 把 `.modavd-sdk-receipt.json` 连同组件目录一起发布。
+
+装配器使用同一 Manager 提交验证复制到暂存区的 SDK、完整文件清单和对应的许可文本。已有组件如果缺少收据，依然可以用于运行模拟器；为装配准备新输入时，应在隔离根目录通过新版 Manager 重新获取组件，并明确接受适用条款。装配需要本机有构建器固定版本的 Go 工具链。
+
+## 装配
+
+```sh
+python3 ports/macos/package.py assemble \
+  --emulator /path/to/emulator --profile custom --core-receipt /path/core-receipt.json \
+  --manager /path/to/manager-dist \
+  --manager-source /path/to/clean/ModAVDManager --manager-revision eb558334c8b6df582c205baf0ae05e349b8a8936 \
+  --runtime-root /path/to/isolated-runtime \
+  --version 0.42.1 --build 0.42.0 --output /path/to/new/ModAVD
+python3 ports/macos/package.py verify --output /path/to/new/ModAVD
+```
+
+`custom` 要求核心自身声明与 `--build` 对应的 `Pkg.BuildId`，并包含自编核心能力标记。示例使用 `Pkg.BuildId=0.42.0`；旧整型构建号 38 对应 `Pkg.BuildId=mas-38`。已完成的旧版整包仍可校验。重新装配需要用新版构建器生成 schema 3 的 Manager 收据。核心收据的 `source` 对象记录真实仓库、提交和构建输入；`files` 覆盖每个非目录项：普通文件可用 SHA256 字符串，或含 `type: file`、`mode`、`sha256` 的对象；符号链接使用 `type: symlink`、`target`、`sha256`（目标 UTF-8 字节的摘要）。收据不代替可复现构建或发布者签名，不得修改 `source.properties` 冒充另一个构建。
+
+没有自编核心时，可明确使用 `--profile official-validation`，选择未改写的 Google 官方 emulator 37.2.13 / build 16740729。该模式逐项核验 Mach-O 签名；官方 SDK 顶层目录不作为自编包的签名单元验收。`custom` 则额外要求整个 emulator 目录通过严格签名验证，与原生更新协议一致。用于更新归档的核心须使用带文件签名的 bundle 结构（如 `Resources/Info.plist` 和 `_CodeSignature`）。更新归档无法保留目录级签名 xattr。官方验证包可用来进行 SDK 和 Manager 机器验收；它不具备自编核心身份，不能作为生产更新发布。官方输入的签名与内容核对也不等于对全部移植优化完成验收。
+
+IME 和桌面 APK 可用 `--ime-apk /path/modavd-ime.apk`、`--launcher-apk /path/launcher.apk` 显式加入。它们是可选项，仅接受 `components.lock.json` 固定的大小与 SHA256；随选中的桌面一起保存其许可。省略时不会下载，清单记录未包含。
+
+输出含 `.app`、`tools/modavd`、`tools/modavd-manager`、SDK、许可与来源清单。路径统一使用 `macos-arm64`。应用默认使用系统浏览器；此构建不加入旧 WKWebView 辅助程序、Python 维护命令、QA 工具、游戏、用户 AVD 或凭据。
+
+## 完整性与发布边界
+
+装配核对精确 Manager 源码/构建收据、SDK 逐文件摘要、ARM64 Mach-O、代码签名和包清单。拒绝特殊文件、大小写冲突、越出所属目录单元的链接、输入输出嵌套与已有输出路径。文件优先 APFS clone，失败后检查空间再复制；新目录原子发布。`PACKAGE-MANIFEST.json` schema 3 核对随更新替换的程序文件。装配时显式选中的 APK 也纳入清单。已有本地组件和用户数据可独立维护。SDK 在装配时由 Manager 按组件收据验收。旧版 schema 2 仍可用原有整包范围校验。
+
+代码签名使用输入已有签名和 Manager 本地 ad-hoc 签名，校验的是完整性。Developer ID、公证、下载隔离与远端发布须按发行流程单独完成；装配成功不声明这些验收已通过。机器验收结果、截图和日志保存在仓库外并提交对应 issue。
