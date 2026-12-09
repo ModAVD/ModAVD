@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
 import json
 import os
@@ -13,7 +12,6 @@ import platform
 import plistlib
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -23,6 +21,8 @@ UPSTREAM = "https://github.com/ModAVD/ModAVDManager.git"
 TOOLCHAIN = "go1.26.5"
 RESERVE = 20 * 1024**3
 RECEIPT = ".modavd-manager-build.json"
+RECEIPT_SCHEMA = 3
+PROXY_MACHINES = {"x86_64": 62, "arm64-v8a": 183}
 
 
 def run(argv, *, cwd=None, env=None, capture=False, timeout=1200):
@@ -44,20 +44,20 @@ def digest(path):
         return hashlib.file_digest(incoming, "sha256").hexdigest()
 
 
+def version_string(value, field):
+    match = re.fullmatch(r"v?(0|[1-9][0-9]{0,18})\.(0|[1-9][0-9]{0,18})\.(0|[1-9][0-9]{0,18})", value) if isinstance(value, str) else None
+    if not match or not any(int(part) for part in match.groups()) or any(int(part) > (1 << 63) - 1 for part in match.groups()):
+        raise RuntimeError(f"{field} must be a nonzero X.Y.Z version")
+    return ".".join(match.groups())
+
+
 def package_identity(version, build):
-    if not isinstance(version, str):
-        raise RuntimeError("Package version must be X.Y.Z")
-    match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
-    if not match or any(int(part) > (1 << 63) - 1 for part in match.groups()):
-        raise RuntimeError("Package version must be X.Y.Z")
-    version = ".".join(match.groups())
-    if type(build) is int and 0 < build <= (1 << 31) - 1 and build == int(match[2]):
+    version = version_string(version, "--version")
+    if type(build) is int and 0 < build <= (1 << 31) - 1:
         return version, build
-    if isinstance(build, str) and version != "0.0.0" and build.removeprefix("v") == version:
-        return version, version
-    raise RuntimeError(
-        "--build must be the full package version (X.Y.Z), or an integer equal to Y for a legacy mas-Y core"
-    )
+    if isinstance(build, str):
+        return version, version_string(build, "--build")
+    raise RuntimeError("--build must be X.Y.Z or a positive legacy integer up to 2147483647")
 
 
 def build_arg(value):
@@ -80,9 +80,14 @@ def source_state(source, revision):
     if git("status", "--porcelain", "--untracked-files=all"):
         raise RuntimeError("Manager checkout must be clean; local changes were retained")
     ignored = git("ls-files", "--others", "--ignored", "--exclude-standard").splitlines()
-    replaced = {"internal/guest/proxyd/modavd-proxyd.gz", "internal/guest/proxyd/modavd-proxyd-arm64.gz"}
-    if any(path not in replaced for path in ignored):
-        raise RuntimeError("Ignored build inputs exist outside the two replaced guest payloads; choose a clean checkout")
+    generated_guest_files = {
+        "internal/guest/proxyd/modavd-proxyd",
+        "internal/guest/proxyd/modavd-proxyd-arm64",
+        "internal/guest/proxyd/modavd-proxyd.gz",
+        "internal/guest/proxyd/modavd-proxyd-arm64.gz",
+    }
+    if any(path not in generated_guest_files for path in ignored):
+        raise RuntimeError("Ignored build inputs exist outside generated guest payloads; choose a clean checkout")
     if not (source / "go.mod").read_text().startswith("module modavd\n"):
         raise RuntimeError("Not a ModAVDManager module")
     text = (source / "internal/buildinfo/buildinfo.go").read_text()
@@ -106,31 +111,60 @@ def prepare(source, revision):
     return source_state(source, revision)
 
 
-def guest_payload(source, temporary, env):
-    replacement = {}
-    receipts = {}
-    for arch, abi, machine, filename in (("amd64", "x86_64", 62, "modavd-proxyd.gz"),
-                                         ("arm64", "arm64-v8a", 183, "modavd-proxyd-arm64.gz")):
-        target = temporary / ("proxyd-" + arch)
-        guest_env = {**env, "GOOS": "linux", "GOARCH": arch, "CGO_ENABLED": "0"}
-        run(["go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w", "-o", target,
-             "./cmd/modavd-proxyd"], cwd=source, env=guest_env)
-        payload = target.read_bytes()
-        if (len(payload) > 64 << 20 or payload[:6] != b"\x7fELF\x02\x01" or
-                len(payload) < 20 or struct.unpack_from("<H", payload, 18)[0] != machine or
-                struct.unpack_from("<H", payload, 16)[0] not in (2, 3)):
-            raise RuntimeError("Built guest daemon has the wrong ELF ABI: " + abi)
-        compressed = temporary / filename
-        # GzipFile fixes both filename and timestamp, independent of the temp path.
-        with compressed.open("wb") as output:
-            with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as archive:
-                archive.write(payload)
-        replacement[str(source / "internal/guest/proxyd" / filename)] = str(compressed)
-        receipts[abi] = {"machine": machine, "bytes": len(payload),
-                         "sha256": hashlib.sha256(payload).hexdigest(), "gzipSha256": digest(compressed)}
-    overlay = temporary / "overlay.json"
-    overlay.write_text(json.dumps({"Replace": replacement}) + "\n")
-    return overlay, receipts
+def source_snapshot(source, revision, temporary):
+    archive_path = temporary / "source.tar"
+    snapshot = temporary / "source"
+    run(["git", "-C", source, "archive", "--format=tar", "--output", archive_path, revision])
+    snapshot.mkdir()
+    run(["/usr/bin/tar", "-xf", archive_path, "-C", snapshot])
+    archive_path.unlink()
+    return snapshot
+
+
+def validate_guest_receipts(payloads):
+    if not isinstance(payloads, dict) or set(payloads) != set(PROXY_MACHINES):
+        raise RuntimeError("Manager build requires receipts for both guest proxy ABIs")
+    names = set()
+    for abi, machine in PROXY_MACHINES.items():
+        entry = payloads[abi]
+        if (not isinstance(entry, dict) or entry.get("machine") != machine
+                or type(entry.get("bytes")) is not int or not 20 <= entry["bytes"] <= 64 << 20
+                or not isinstance(entry.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+                or not isinstance(entry.get("filename"), str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", entry["filename"])
+                or entry["filename"] in names):
+            raise RuntimeError("Manager receipt has an invalid guest payload identity: " + abi)
+        names.add(entry["filename"])
+
+
+def build_guest_payloads(snapshot, env):
+    helper = "./internal/tools/macosproxyd"
+    if not (snapshot / helper / "main.go").is_file():
+        raise RuntimeError("Select a Manager revision with its macosproxyd build entry point")
+    try:
+        result = run(["go", "run", helper], cwd=snapshot, env=env, capture=True)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(error.stderr.strip() or "Manager guest payload build failed") from error
+    payloads = json.loads(result.stdout)
+    validate_guest_receipts(payloads)
+    embedded = []
+    for entry in payloads.values():
+        path = snapshot / "internal/guest/proxyd" / entry["filename"]
+        if path.stat().st_size != entry["bytes"]:
+            raise RuntimeError("Manager guest proxy does not match its receipt: " + entry["filename"])
+        binary = path.read_bytes()
+        if hashlib.sha256(binary).hexdigest() != entry["sha256"]:
+            raise RuntimeError("Manager guest proxy does not match its receipt: " + entry["filename"])
+        embedded.append(binary)
+    return payloads, embedded
+
+
+def build_environment(developer_dir=None):
+    env = os.environ.copy()
+    env.update(GOTOOLCHAIN=TOOLCHAIN, GOOS="darwin", GOARCH="arm64", CGO_ENABLED="1",
+               GOFLAGS="", GOENV="off", GOWORK="off", MACOSX_DEPLOYMENT_TARGET="13.0")
+    if developer_dir is not None:
+        env["DEVELOPER_DIR"] = str(developer_dir)
+    return env
 
 
 def build(args):
@@ -147,27 +181,25 @@ def build(args):
         raise RuntimeError("Source and output must not overlap")
     output.parent.mkdir(parents=True, exist_ok=True)
     space(output.parent)
-    env = os.environ.copy()
-    env.update(GOTOOLCHAIN=TOOLCHAIN, GOOS="darwin", GOARCH="arm64", CGO_ENABLED="1",
-               GOFLAGS="", GOENV="off", GOWORK="off", MACOSX_DEPLOYMENT_TARGET="13.0")
-    if args.developer_dir is not None:
-        env["DEVELOPER_DIR"] = str(args.developer_dir)
+    env = build_environment(args.developer_dir)
     # Everything is generated outside the source checkout, including go:embed inputs.
     with tempfile.TemporaryDirectory(prefix=".modavd-manager-", dir=output.parent) as directory:
         temporary = Path(directory)
         stage = temporary / "dist"
         tools = stage / "tools"
         tools.mkdir(parents=True)
-        overlay, payloads = guest_payload(source, temporary, env)
-        if not args.skip_checks:
-            run(["go", "test", "-overlay", overlay, "./..."], cwd=source, env=env)
-            run(["go", "vet", "-overlay", overlay, "./..."], cwd=source, env=env)
+        snapshot = source_snapshot(source, args.revision, temporary)
+        payloads, embedded = build_guest_payloads(snapshot, env)
+        if args.skip_checks:
+            run(["go", "test", "-run", "^TestProxyDaemon$", "./internal/guest"], cwd=snapshot, env=env)
+        else:
+            run(["go", "test", "./..."], cwd=snapshot, env=env)
+            run(["go", "vet", "./..."], cwd=snapshot, env=env)
         built_hashes = {}
-        embedded = [Path(path).read_bytes() for path in json.loads(overlay.read_text())["Replace"].values()]
         for name, package in (("modavd", "."), ("modavd-manager", "./cmd/modavd-gui")):
             space(output.parent)
-            run(["go", "build", "-overlay", overlay, "-trimpath", "-buildvcs=false", "-ldflags=-s -w",
-                 "-o", tools / name, package], cwd=source, env=env)
+            run(["go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w",
+                 "-o", tools / name, package], cwd=snapshot, env=env)
             binary = (tools / name).read_bytes()
             if any(payload not in binary for payload in embedded):
                 raise RuntimeError("Built host executable lacks a generated guest payload: " + name)
@@ -179,7 +211,7 @@ def build(args):
         shutil.copy2(tools / "modavd-manager", binaries / "ModAVD")
         info = {"CFBundleName": "ModAVD", "CFBundleDisplayName": "ModAVD", "CFBundleExecutable": "ModAVD",
                 "CFBundleIdentifier": "org.modavd.manager", "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": state["managerVersion"], "CFBundleVersion": str(build_id),
+                "CFBundleShortVersionString": state["managerVersion"], "CFBundleVersion": version,
                 "LSMinimumSystemVersion": "13.0", "NSHighResolutionCapable": True}
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         run(["/usr/bin/codesign", "--force", "--sign", "-", stage / "ModAVD.app"], env=env, timeout=60)
@@ -192,9 +224,9 @@ def build(args):
                 shutil.copy2(source / name, stage / name)
         if source_state(source, args.revision) != state:
             raise RuntimeError("Manager source changed during the build")
-        receipt = {"schema": 2, "upstream": UPSTREAM, **state, "toolchain": TOOLCHAIN,
+        receipt = {"schema": RECEIPT_SCHEMA, "upstream": UPSTREAM, **state, "toolchain": TOOLCHAIN,
                    "platform": "macos-arm64", "version": version, "build": build_id,
-                   "signature": "ad-hoc-integrity", "checks": "skipped" if args.skip_checks else "test-and-vet",
+                   "signature": "ad-hoc-integrity", "checks": "proxy-daemon-only" if args.skip_checks else "test-and-vet",
                    "builtBinarySha256": built_hashes, "guestPayloads": payloads}
         (stage / RECEIPT).write_text(json.dumps(receipt, indent=2) + "\n")
         checksums = {p.relative_to(stage).as_posix(): digest(p) for p in sorted(stage.rglob("*")) if p.is_file()}
@@ -221,7 +253,7 @@ def main():
     parser.add_argument("--build", type=build_arg, help="Full core version X.Y.Z, or legacy integer Y")
     parser.add_argument("--output", type=Path, default=ROOT / ".macos-work/manager-dist")
     parser.add_argument("--developer-dir", type=Path)
-    parser.add_argument("--skip-checks", action="store_true", help="Build already verified source; recorded in receipt")
+    parser.add_argument("--skip-checks", action="store_true", help="Skip the full suite; the guest proxy smoke test still runs")
     args = parser.parse_args()
     args.source = args.source.expanduser().resolve()
     args.output = Path(os.path.abspath(args.output.expanduser()))

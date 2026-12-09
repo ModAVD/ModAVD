@@ -1,7 +1,9 @@
 # macOS SDK 装配输入
 
-生产装配使用 `components.lock.json` 中的 macOS platform-tools 37.0.1 和 Android 15 Google APIs ARM64 API35 r9。目录结构是独立根目录下的 `sdk/platform-tools/`、`sdk/system-images/android-35/google_apis/arm64-v8a/` 及 `receipts/`。
+官方组件目录由固定 ModAVDManager 提交中的 `internal/root.DarwinComponents` 提供。运行侧下载和装配验收使用同一目录和关键文件检查。此目录只保留用于核对的许可全文。
 
-条款全文在 `licenses/`。获取组件前必须展示并取得用户对相应条款的明确接受；装配脚本不替用户同意，也不复制其他用户的许可状态。使用 Manager 现有组件下载/导入流程或已验证的本地构建输入，保留官方归档大小、SHA1/SHA256、逐文件摘要及接受记录。收据字段和装配命令见 [打包说明](../README.md)。
+通过 Manager 的 `components fetch` 准备隔离运行根。Manager 在解压前核对同一份归档的大小、SHA-1 和 SHA-256，验收解压文件后将 schema 1 收据写入暂存目录，再和组件一起发布。收据包含平台、组件标识与版本、归档大小与双摘要、明确接受的许可标识与摘要及时间，以及每个安装文件的大小、权限和 SHA-256。
 
-这里不要求旧 Python runtime/QA 脚本进入生产包。`official-validation` 核心只是官方 SDK 机器验收用途，不是自编核心发布；现有 SDK、AVD、ADB 密钥与默认服务不会由装配工具启动或修改。
+装配器从固定 Manager 源码构建 `internal/tools/macossdk`。工具导出目录，并校验暂存区中复制后的两份组件与收据。包里保留组件收据、许可文本、权威目录快照和装配清单中的 SDK 摘要。组件收据记录本机的许可接受时间，装配时验证，独立存放在 SDK 组件目录。更新归档只分发权威目录与发行清单，保留安装根原有 SDK 和本机收据。整包程序清单不盘点独立安装的 SDK 文件。含有本机许可记录的完整装配目录用于本地验收，公开更新 ZIP 不携带这些收据。
+
+原有 SDK 目录缺收据时无需为运行模拟器而重装。需要装配时，可在新的隔离根目录重新获取组件；已有官方 ZIP 可以放入其 `downloads/` 目录，经校验后复用。许可仍须由使用者在新版 Manager 中接受。
