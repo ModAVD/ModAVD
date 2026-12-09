@@ -230,7 +230,7 @@ def build(args):
                 "CFBundleShortVersionString": state["managerVersion"], "CFBundleVersion": version,
                 "LSMinimumSystemVersion": "13.0", "NSHighResolutionCapable": True}
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
-        run([*signing, stage / "ModAVD.app"], env=env, timeout=60)
+        run([*signing, stage / "ModAVD.app"], env=env, timeout=120)
         # Bundle signing binds Info.plist; the standalone entry keeps its own signature.
         run(["/usr/bin/codesign", "--verify", "--deep", "--strict", stage / "ModAVD.app"], timeout=60)
         for name in ("modavd", "modavd-manager"):

@@ -83,9 +83,9 @@ class Smoke:
                         PYTHONDONTWRITEBYTECODE="1", GIT_CONFIG_NOSYSTEM="1", NO_PROXY="127.0.0.1", MODAVD_LANG="zh-CN",
                         GOOS="darwin", GOARCH="arm64", CGO_ENABLED="1")
 
-    def run(self, *args, cwd=None, reject=None, stdin=None):
+    def run(self, *args, cwd=None, reject=None, stdin=None, umask=0o022):
         result = subprocess.run([str(arg) for arg in args], cwd=cwd, env=self.env, text=True, capture_output=True,
-                                input=stdin, timeout=600)
+                                input=stdin, timeout=600, umask=umask)
         text = result.stdout + result.stderr
         if reject is None:
             require(result.returncode == 0, f"Command failed: {args!r}\n{text[-5000:]}")
@@ -223,11 +223,16 @@ class Smoke:
             "0700030021000200040000000000000000"))
         (resources / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "local.modavd.sdk-smoke",
             "CFBundleExecutable": "emulator", "CFBundlePackageType": "BNDL"}))
+        link = resources / "linked-class"
+        link.symlink_to("X.class")
         self.sign(core, deep=True)
         receipt = core.with_suffix(".json")
-        write_json(receipt, {"source": {"fixture": "synthetic C executable"},
-                             "files": {path.relative_to(core).as_posix(): digest(path)
-                                       for path in core.rglob("*") if path.is_file()}})
+        files = {path.relative_to(core).as_posix(): digest(path)
+                 for path in core.rglob("*") if path.is_file() and not path.is_symlink()}
+        files[link.relative_to(core).as_posix()] = {
+            "type": "symlink", "target": "X.class", "sha256": hashlib.sha256(b"X.class").hexdigest(),
+        }
+        write_json(receipt, {"source": {"fixture": "synthetic C executable"}, "files": files})
         return core, receipt
 
     def assemble(self, manager, version, build_id, core, receipt, output, reject=None):
@@ -346,8 +351,12 @@ class Smoke:
                      for path in (installed / "sdk" / item["destination"]).rglob("*") if path.is_file()]
         before = {path: digest(path) for path in sdk_files}
         command = (installed / "tools/modavd", "--root", installed, "--json", "update")
-        self.run(*command, "prepare", "--package", archive, "--sha256", digest(archive))
-        result = json.loads(self.run(*command, "install"))
+        link = installed / "sdk/emulator/Resources/linked-class"
+        require(stat.S_IMODE(link.lstat().st_mode) == 0o755, "Producer link must use umask 022")
+        self.run(*command, "prepare", "--package", archive, "--sha256", digest(archive), umask=0o077)
+        result = json.loads(self.run(*command, "install", umask=0o077))
+        require(stat.S_IMODE(link.lstat().st_mode) == 0o700 and os.readlink(link) == "X.class",
+                "Updated link must keep its target and reflect installer umask 077")
         require(result["ok"] and result["data"]["updated"] and result["data"]["current_build"] == "0.42.0", "Native update did not install the target build")
         self.run(*command, "recover")
         installed_version = json.loads((installed / "modavd-manifest.json").read_text())["version"]
@@ -356,7 +365,7 @@ class Smoke:
         require({path: digest(path) for path in before} == before and user_file.read_bytes() == b"synthetic instance data",
                 "Update changed the installed SDK receipts or instance data")
         require(local_component.read_bytes() == b"local component data", "Update changed a local-only component")
-        print("Offline native update preserved SDK files, receipts, local components and instance data.", flush=True)
+        print("Offline update verified across umasks and preserved SDK files, receipts, components and AVD data.", flush=True)
 
     def execute(self):
         self.snapshot()
