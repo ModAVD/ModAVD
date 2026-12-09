@@ -28,9 +28,11 @@ ROOT = Path(__file__).resolve().parents[2]
 RESERVE = 20 * 1024**3
 MARKER = ".modavd-macos-package.json"
 MANIFEST = "PACKAGE-MANIFEST.json"
+SDK_CATALOGUE = "provenance/runtime/sdk-catalogue.json"
 PLATFORM = "macos-arm64"
-IMAGE = "system-images/android-35/google_apis/arm64-v8a"
-PAYLOAD_DIRS = ("sdk", "tools", "ModAVD.app", "components", "provenance", "licenses")
+PROGRAM_DIRS = ("sdk/emulator", "tools", "ModAVD.app", "provenance", "licenses")
+LEGACY_DIRS = ("sdk", "tools", "ModAVD.app", "components", "provenance", "licenses")
+INVENTORY_SCHEMA = 3
 PAYLOAD_FILES = (MARKER, "README.zh-CN.txt", "modavd-manifest.json")
 SIGNATURE_XATTRS = frozenset(("com.apple.cs.CodeDirectory", "com.apple.cs.CodeRequirements",
                              "com.apple.cs.CodeSignature", "com.apple.cs.CodeEntitlements"))
@@ -186,22 +188,31 @@ def arm64_executable(path):
 
 
 def macho(path):
+    """Identify supported Mach-O files and reject unsupported native formats."""
     with path.open("rb") as source:
-        header = source.read(4096)
-    architectures = []
-    if header[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf") and len(header) >= 8:
-        endian = "<" if header[:4] == b"\xcf\xfa\xed\xfe" else ">"
-        architectures = [struct.unpack_from(endian + "I", header, 4)[0]]
-    elif header[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf", b"\xbe\xba\xfe\xca", b"\xbf\xba\xfe\xca") and len(header) >= 8:
-        endian = ">" if header[0] == 0xCA else "<"
-        stride = 32 if header[:4] in (b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca") else 20
-        count = struct.unpack_from(endian + "I", header, 4)[0]
-        if count > 64 or 8 + stride * count > len(header):
-            fail(f"Invalid fat Mach-O header: {path}")
-        architectures = [struct.unpack_from(endian + "I", header, 8 + stride * i)[0] for i in range(count)]
-    if architectures and 0x0100000C not in architectures:
-        fail(f"Mach-O lacks ARM64 code: {path}")
-    return bool(architectures)
+        header = source.read(32)
+    magic = header[:4]
+    if magic in (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe"):
+        fail(f"32-bit Mach-O is unsupported: {path}")
+    if magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
+        endian = "<" if magic == b"\xcf\xfa\xed\xfe" else ">"
+        if len(header) < 32 or struct.unpack_from(endian + "I", header, 4)[0] != 0x0100000C:
+            fail(f"Mach-O lacks ARM64 code or has an invalid header: {path}")
+        return True
+    if magic in (b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca", b"\xbe\xba\xfe\xca"):
+        fail(f"Unsupported fat Mach-O format: {path}")
+    if magic != b"\xca\xfe\xba\xbe":
+        return False
+    result = subprocess.run(["/usr/bin/lipo", "-archs", str(path)], capture_output=True, timeout=30)
+    if result.returncode == 0:
+        if not any(arch == b"arm64" or arch.partition(b".")[0] == b"arm64e" for arch in result.stdout.split()):
+            fail(f"Mach-O lacks ARM64 code: {path}")
+        return True
+    if path.suffix == ".class":
+        kind = subprocess.run(["/usr/bin/file", "-b", str(path)], capture_output=True, check=True, timeout=30)
+        if kind.stdout.startswith(b"compiled Java class data,"):
+            return False
+    fail(f"Invalid fat Mach-O header: {path}")
 
 
 def verify_signatures(directory, bundle=False):
@@ -301,14 +312,9 @@ def validate_inputs(args):
     else:
         if props.get("Pkg.BuildId") != builder.core_build_id(build_id) or not props.get("Pkg.Revision"):
             fail("Custom core BuildId must already match --build; it is never rewritten")
-        with (emulator / "qemu/darwin-aarch64/qemu-system-aarch64-headless").open("rb") as incoming:
-            tail = b""
-            while data := incoming.read(1 << 20):
-                if b"free-page-reporting" in tail + data:
-                    break
-                tail = data[-32:]
-            else:
-                fail("Custom core lacks the free-page-reporting capability marker")
+        headless = emulator / "qemu/darwin-aarch64/qemu-system-aarch64-headless"
+        if not contains(headless, b"free-page-reporting"):
+            fail("Custom core lacks the free-page-reporting capability marker")
         if args.core_receipt is None:
             fail("Custom builds require --core-receipt with source identity and complete file hashes")
     core = {"profile": args.profile, "sourceProperties": props,
@@ -324,56 +330,24 @@ def validate_inputs(args):
             fail("Core lacks license inventory: " + name)
     receipt = json.loads((manager / builder.RECEIPT).read_text())
     state = builder.source_state(args.manager_source, args.manager_revision)
-    if (receipt.get("schema") != 2 or receipt.get("upstream") != builder.UPSTREAM or
+    if (receipt.get("schema") != builder.RECEIPT_SCHEMA or receipt.get("upstream") != builder.UPSTREAM or
             receipt.get("platform") != PLATFORM or receipt.get("version") != version or
             type(receipt.get("build")) is not type(build_id) or receipt["build"] != build_id or
-            any(receipt.get(k) != v for k, v in state.items()) or
-            set(receipt.get("guestPayloads", {})) != {"x86_64", "arm64-v8a"}):
-        fail("Manager receipt differs from the exact source/platform/package identity")
+            any(receipt.get(k) != v for k, v in state.items())):
+        fail("Manager receipt differs from the exact source/platform/package identity; rebuild with manager/build.py")
+    builder.validate_guest_receipts(receipt.get("guestPayloads"))
     binaries = receipt.get("builtBinarySha256", {})
     if (set(binaries) != {"modavd", "modavd-manager"} or
             any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in binaries.values())):
         fail("Manager receipt lacks the built host executable identities")
-    for abi, machine in (("x86_64", 62), ("arm64-v8a", 183)):
-        payload = receipt["guestPayloads"][abi]
-        if (not isinstance(payload, dict) or payload.get("machine") != machine or
-                type(payload.get("bytes")) is not int or not 20 <= payload["bytes"] <= 64 << 20 or
-                any(not isinstance(payload.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", payload[key])
-                    for key in ("sha256", "gzipSha256"))):
-            fail("Manager receipt has an invalid guest payload identity: " + abi)
     checksums = json.loads((manager / "SHA256SUMS.json").read_text())
     verify_receipt(manager, {**checksums, "SHA256SUMS.json": digest(manager / "SHA256SUMS.json")})
     for name in ("tools/modavd", "tools/modavd-manager", "ModAVD.app/Contents/MacOS/ModAVD"):
         arm64_executable(manager / name)
     info = plistlib.loads((manager / "ModAVD.app/Contents/Info.plist").read_bytes())
     if (info.get("CFBundleExecutable") != "ModAVD" or info.get("CFBundleShortVersionString") != state["managerVersion"] or
-            info.get("CFBundleVersion") != str(build_id)):
+            info.get("CFBundleVersion") != version):
         fail("Manager plist and build receipt disagree")
-    lock = json.loads((ROOT / "ports/macos/runtime/components.lock.json").read_text())
-    receipts = {}
-    for name in ("platform-tools", "system-image"):
-        config = lock["components"][name]
-        component = json.loads((runtime / "receipts" / (name + ".json")).read_text())
-        if (component.get("archiveSha1") != config["sha1"] or component.get("revision") != config["revision"] or
-                not re.fullmatch(r"[0-9a-f]{64}", component.get("archiveSha256", "")) or
-                config.get("sha256", component["archiveSha256"]) != component["archiveSha256"]):
-            fail("SDK receipt differs from fixed archive: " + name)
-        accepted = json.loads((runtime / "receipts" / (config["license"] + ".json")).read_text())
-        if accepted.get("id") != config["license"] or not accepted.get("acceptedAt") or accepted.get("sha256") != config["licenseTextSha256"]:
-            fail("Missing explicit license receipt: " + config["license"])
-        license_file = ROOT / "ports/macos/runtime/licenses" / (config["license"] + ".txt")
-        if digest(license_file) != config["licenseTextSha256"]:
-            fail("License text differs from fixed archive metadata")
-        destination = runtime / "sdk" / config["destination"]
-        verify_receipt(destination, component.get("files", {}))
-        values = properties(destination / "source.properties")
-        if values.get("Pkg.Revision") != config["revision"] or any(values.get(k) != v for k, v in config.get("requiredProperties", {}).items()):
-            fail("SDK source.properties differs from the ARM64/API35 profile")
-        receipts[name] = component
-    arm64_executable(runtime / "sdk/platform-tools/adb")
-    for name in ("system.img", "vendor.img", "kernel-ranchu", "ramdisk.img"):
-        if not (runtime / "sdk" / IMAGE / name).is_file():
-            fail("API35 image lacks " + name)
     if args.ime_apk:
         check_apk(args.ime_apk, IME, "IME")
     if args.launcher_apk:
@@ -381,8 +355,7 @@ def validate_inputs(args):
     verify_signatures(emulator, bundle=args.profile == "custom")
     verify_signatures(manager)
     verify_signatures(manager / "ModAVD.app", bundle=True)
-    verify_signatures(runtime / "sdk/platform-tools")
-    return version, build_id, core, receipt, lock, receipts
+    return version, build_id, core, receipt
 
 
 def copy_file(source, destination, stats):
@@ -402,7 +375,7 @@ def copy_file(source, destination, stats):
             fail(f"Copy destination already exists: {destination}")
         space(destination.parent, before.st_size)
         with source.open("rb") as src, destination.open("xb") as dst:
-            while chunk := src.read(1 << 20):
+            while chunk := src.read(16 << 20):
                 space(destination.parent, len(chunk))
                 dst.write(chunk)
         stats["copiedFiles"] += 1
@@ -442,25 +415,46 @@ def copy_tree(source, destination, stats):
             set_xattr(target, name, base64.b64decode(value))
 
 
-def inventory(root, immutable_only=False):
+def local_sdk_receipts(root):
+    path = root / SDK_CATALOGUE
+    if not path.exists():
+        return set()
+    if path.resolve(strict=True) != root.resolve(strict=True) / SDK_CATALOGUE or not path.is_file():
+        fail("SDK catalogue must be a regular package file")
+    catalogue = json.loads(path.read_text())
+    receipt = relative_name(catalogue["receiptFile"])
+    if len(receipt.parts) != 1:
+        fail("Invalid SDK receipt filename in the catalogue")
+    return {
+        (Path("sdk") / relative_name(component["destination"]) / receipt).as_posix()
+        for component in catalogue["components"]
+    }
+
+
+def inventory(root, *, legacy=False, include_components=False):
+    sdk_receipts = local_sdk_receipts(root) if legacy else set()
     paths = []
-    if immutable_only:
-        for name in PAYLOAD_FILES:
-            path = root / name
-            if path.is_symlink() or not path.is_file():
-                fail("Missing package metadata: " + name)
-            paths.append(path)
-        for name in PAYLOAD_DIRS:
-            path = root / name
-            if path.is_symlink() or not path.is_dir():
-                fail("Missing package directory: " + name)
+    for name in PAYLOAD_FILES:
+        path = root / name
+        if path.is_symlink() or not path.is_file():
+            fail("Missing package metadata: " + name)
+        paths.append(path)
+    directories = LEGACY_DIRS if legacy else PROGRAM_DIRS
+    if include_components and not legacy:
+        directories += ("components",)
+    for name in directories:
+        path = root / name
+        if path.resolve() != root.resolve() / name or not path.is_dir():
+            fail("Missing or linked package directory: " + name)
+        if legacy:
             paths.extend([path, *entries(path)])
-    else:
-        paths = entries(root)
+        else:
+            # The update transport represents files and links, not directory metadata.
+            paths.extend(p for p in entries(path) if p.is_symlink() or not p.is_dir())
     result, folded = {}, {}
     for path in paths:
         name = path.relative_to(root).as_posix()
-        if name == MANIFEST:
+        if name == MANIFEST or name in sdk_receipts:
             continue
         relative_name(name)
         if name.lower() in folded and folded[name.lower()] != name:
@@ -490,7 +484,7 @@ def verify(output):
     marker = json.loads((output / MARKER).read_text())
     manifest = json.loads((output / MANIFEST).read_text())
     if (marker.get("schema") != 1 or marker.get("tool") != "ModAVD macOS local assembler" or
-            manifest.get("schema") != 2 or manifest.get("owner") != marker.get("owner") or
+            manifest.get("schema") not in (2, INVENTORY_SCHEMA) or manifest.get("owner") != marker.get("owner") or
             manifest.get("platform") != PLATFORM or manifest.get("profile") not in ("custom", "official-validation")):
         fail("Package marker and inventory disagree")
     version, build_id = manager_module().package_identity(manifest.get("version"), manifest.get("build"))
@@ -500,12 +494,18 @@ def verify(output):
     if (version != manifest["version"] or build_id != manifest["build"]
             or type(identity.get("build")) is not type(build_id)):
         fail("Package version and build must use their normalized forms")
-    if inventory(output, immutable_only=True) != manifest.get("files"):
+    legacy = manifest["schema"] == 2
+    files = manifest.get("files")
+    if not isinstance(files, dict):
+        fail("Package inventory lacks a file map")
+    include_components = any(name.startswith("components/") for name in files)
+    if inventory(output, legacy=legacy, include_components=include_components) != files:
         fail("Package payload differs from its inventory")
     verify_signatures(output / "sdk/emulator", bundle=manifest.get("profile") == "custom")
     verify_signatures(output / "ModAVD.app", bundle=True)
     verify_signatures(output / "tools")
-    verify_signatures(output / "sdk/platform-tools")
+    if legacy:
+        verify_signatures(output / "sdk/platform-tools")
     return manifest
 
 
@@ -527,6 +527,48 @@ def rename_exclusive(source, destination):
         raise OSError(error, os.strerror(error), str(destination))
 
 
+def sdk_tool_result(builder, command):
+    try:
+        return json.loads(builder.run(command, capture=True).stdout)
+    except subprocess.CalledProcessError as error:
+        fail(error.stderr.strip() or "Manager SDK tool failed")
+
+
+def stage_sdk(args, temporary, stage, stats):
+    builder = manager_module()
+    snapshot = builder.source_snapshot(args.manager_source, args.manager_revision, temporary)
+    tool = temporary / "macossdk"
+    env = builder.build_environment()
+    env.update(GOTOOLCHAIN="local", GOPROXY="off", GOSUMDB="off")
+    version = builder.run(["go", "env", "GOVERSION"], cwd=snapshot, env=env, capture=True).stdout.strip()
+    if version != builder.TOOLCHAIN:
+        fail(f"SDK verification requires {builder.TOOLCHAIN} on PATH, found {version}")
+    builder.run(["go", "build", "-trimpath", "-buildvcs=false", "-o", tool, "./internal/tools/macossdk"],
+                cwd=snapshot, env=env)
+    catalogue = sdk_tool_result(builder, [tool, "catalogue"])
+    if catalogue.get("schema") != 1 or catalogue.get("platform") != PLATFORM:
+        fail("Manager returned an unsupported SDK catalogue")
+
+    for component in catalogue["components"]:
+        relative = relative_name(component["destination"])
+        source = args.runtime_root / "sdk" / relative
+        if source.resolve(strict=True) != source or not source.is_dir():
+            fail(f"SDK component must be a real directory: {source}")
+        copy_tree(source, stage / "sdk" / relative, stats)
+
+    for license_id in sorted({component["license"]["id"] for component in catalogue["components"]}):
+        filename = relative_name(license_id + ".txt")
+        target = stage / "licenses" / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        copy_file(ROOT / "ports/macos/runtime/licenses" / filename, target, stats)
+
+    result = sdk_tool_result(builder, [tool, "verify", stage / "sdk", stage / "licenses"])
+    arm64_executable(stage / "sdk/platform-tools/adb")
+    verify_signatures(stage / "sdk/platform-tools")
+    write_json(stage / SDK_CATALOGUE, catalogue)
+    return result
+
+
 def assemble(args):
     output = args.output
     if os.path.lexists(output):
@@ -534,7 +576,7 @@ def assemble(args):
     for source in (args.emulator, args.manager, args.runtime_root, args.manager_source):
         if output.is_relative_to(source) or source.is_relative_to(output):
             fail("Output and input paths must not overlap")
-    version, build_id, core, manager, lock, receipts = validate_inputs(args)
+    version, build_id, core, manager = validate_inputs(args)
     output.parent.mkdir(parents=True, exist_ok=True)
     space(output.parent)
     with tempfile.TemporaryDirectory(prefix=f".{output.name}.assembling-", dir=output.parent) as directory:
@@ -542,10 +584,9 @@ def assemble(args):
         owner = uuid.uuid4().hex
         write_json(stage / MARKER, {"schema": 1, "tool": "ModAVD macOS local assembler", "owner": owner})
         stats = {"clonedFiles": 0, "copiedFiles": 0}
+        sdk_components = stage_sdk(args, Path(directory), stage, stats)
         for source, relative in ((args.emulator, "sdk/emulator"), (args.manager / "tools", "tools"),
-                                 (args.manager / "ModAVD.app", "ModAVD.app"),
-                                 (args.runtime_root / "sdk/platform-tools", "sdk/platform-tools"),
-                                 (args.runtime_root / "sdk" / IMAGE, "sdk/" + IMAGE)):
+                                 (args.manager / "ModAVD.app", "ModAVD.app")):
             print("Assembling " + relative, flush=True)
             copy_tree(source, stage / relative, stats)
         (stage / "components").mkdir()
@@ -562,11 +603,6 @@ def assemble(args):
             path = args.manager / name
             if path.is_file():
                 extras.append((path, "provenance/manager/" + name))
-        extras.append((ROOT / "ports/macos/runtime/components.lock.json", "provenance/runtime/components.lock.json"))
-        for name in ("platform-tools", "system-image", "android-sdk-license", "android-sdk-arm-dbt-license"):
-            extras.append((args.runtime_root / "receipts" / (name + ".json"), "provenance/runtime/" + name + ".json"))
-        for name in ("android-sdk-license", "android-sdk-arm-dbt-license"):
-            extras.append((ROOT / "ports/macos/runtime/licenses" / (name + ".txt"), "licenses/" + name + ".txt"))
         for source, relative in extras:
             target = stage / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -582,17 +618,16 @@ def assemble(args):
             + "来源、平台、版本与逐文件摘要见 PACKAGE-MANIFEST.json；分享前检查自己生成的问题包。\n")
         write_json(stage / "modavd-manifest.json", {"schema": 1, "version": version, "build": build_id,
                                                     "platform": PLATFORM, "channel": "local-development", "profile": args.profile})
-        manifest = {"schema": 2, "owner": owner, "createdAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+        manifest = {"schema": INVENTORY_SCHEMA, "owner": owner, "createdAt": dt.datetime.now(dt.timezone.utc).isoformat(),
                     "platform": PLATFORM, "channel": "local-development", "version": version, "build": build_id,
                     "profile": args.profile, "emulatorProperties": core["sourceProperties"], "core": core,
                     "manager": manager, "ime": IME if args.ime_apk else {"included": False, "optional": True},
                     "launcher": LAUNCHER if args.launcher_apk else {"included": False, "optional": True},
-                    "sdkComponents": {name: {"revision": receipt["revision"], "archiveSha1": receipt["archiveSha1"],
-                                               "archiveSha256": receipt["archiveSha256"]} for name, receipt in receipts.items()},
-                    "validation": "not_run_by_assembler", "copyStatistics": stats, "files": inventory(stage)}
+                    "sdkComponents": sdk_components,
+                    "validation": "not_run_by_assembler", "copyStatistics": stats, "files": inventory(stage, include_components=bool(args.ime_apk or args.launcher_apk))}
         write_json(stage / MANIFEST, manifest)
         verify(stage)
-        # Recheck the original receipts and clean source after the full copy too.
+        # Recheck the original Manager and core inputs before publishing.
         validate_inputs(args)
         rename_exclusive(stage, output)
     print(json.dumps({"output": str(output), "version": version, "profile": args.profile, **stats}, indent=2))
@@ -605,7 +640,7 @@ def main():
     parser.add_argument("--manager", type=Path)
     parser.add_argument("--manager-source", type=Path)
     parser.add_argument("--manager-revision")
-    parser.add_argument("--runtime-root", type=Path, help="Isolated root with sdk/ and verified component/license receipts/")
+    parser.add_argument("--runtime-root", type=Path, help="Isolated root with SDK components prepared by Manager fetch")
     parser.add_argument("--ime-apk", type=Path)
     parser.add_argument("--launcher-apk", type=Path)
     parser.add_argument("--profile", choices=("custom", "official-validation"))
