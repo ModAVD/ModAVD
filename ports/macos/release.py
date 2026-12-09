@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import ctypes
 import hashlib
 import importlib.util
 import json
@@ -27,10 +25,24 @@ SPEC.loader.exec_module(assembler)
 TRANSPORT = "modavd-update-manifest.json"
 DIRECTORIES = ("sdk/emulator", "ModAVD.app", "tools", "components", "licenses", "provenance")
 ROOT_FILES = ("modavd-manifest.json", "README.zh-CN.txt", assembler.MARKER, assembler.MANIFEST)
-SIGNATURE_XATTRS = frozenset(("com.apple.cs.CodeDirectory", "com.apple.cs.CodeRequirements",
-                             "com.apple.cs.CodeSignature", "com.apple.cs.CodeEntitlements"))
 MAX_FILES = 19999  # transport manifest occupies the remaining updater entry
 MAX_BYTES = 4 * 1024**3
+
+
+def distribution_team(path, timeout=30):
+    details = subprocess.run(["/usr/bin/codesign", "--display", "--verbose=4", str(path)],
+                             capture_output=True, text=True, check=True, timeout=timeout).stderr
+    identity = re.search(r"^TeamIdentifier=([A-Z0-9]{10})$", details, re.M)
+    authority = re.search(r"^Authority=Developer ID Application:[ \t]+\S", details, re.M)
+    flags = re.findall(r"^CodeDirectory\b[^\r\n]*\bflags=0x([0-9a-fA-F]+)\(([^)\r\n]*)\)", details, re.M)
+    timestamp = re.search(r"^Timestamp=[ \t]*\S", details, re.M)
+    if not identity or not authority:
+        raise RuntimeError("公开发行需要 Developer ID Application 和 TeamIdentifier：" + str(path))
+    if not flags or any(not int(bits, 16) & 0x10000 or "runtime" not in labels.split(",") for bits, labels in flags):
+        raise RuntimeError("公开发行需要 Hardened Runtime：" + str(path))
+    if not timestamp:
+        raise RuntimeError("公开发行需要安全时间戳：" + str(path))
+    return identity[1]
 
 
 def release_identity(source, files, distribution=False):
@@ -40,7 +52,7 @@ def release_identity(source, files, distribution=False):
     normalized, build_id = builder.package_identity(version.get("version"), version.get("build"))
     if (version.get("platform") != assembler.PLATFORM or version["version"] != normalized
             or version["build"] != build_id or version.get("profile") != "custom"):
-        raise RuntimeError("源包必须是版本和构建号匹配的 macOS ARM64 自编核心包")
+        raise RuntimeError("源包的格式或自编核心身份无效")
     props = assembler.properties(source / "sdk/emulator/source.properties")
     if props.get("Pkg.BuildId") != builder.core_build_id(build_id):
         raise RuntimeError("官方 SDK 验证包不能发布为 ModAVD 更新；需要版本匹配的自编核心")
@@ -57,41 +69,27 @@ def release_identity(source, files, distribution=False):
         raise RuntimeError("应用入口必须是 ModAVD")
     # Signatures are verified again after streaming, before publishing the ZIP.
     deadline = time.monotonic() + 600
+    teams = set()
     for unit in ("ModAVD.app", "sdk/emulator"):
-        subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(source / unit)], check=True, timeout=120)
-    team = None
+        path = source / unit
+        subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(path)], check=True, timeout=120)
+        if distribution:
+            teams.add(distribution_team(path))
     for name, entry in files.items():
         path = source / name
-        if entry["type"] == "file" and is_macho(path):
+        if entry["type"] == "file" and assembler.macho(path):
             if time.monotonic() > deadline:
                 raise RuntimeError("代码签名总校验超过 10 分钟")
-            if not assembler.macho(path):
-                raise RuntimeError("原生文件缺少 ARM64 代码：" + name)
             subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(path)], check=True, timeout=30)
             if distribution:
-                details = subprocess.run(["/usr/bin/codesign", "--display", "--verbose=4", str(path)],
-                                         capture_output=True, text=True, check=True, timeout=30).stderr
-                identity = re.search(r"(?m)^TeamIdentifier=([A-Z0-9]+)$", details)
-                if "Authority=Developer ID Application:" not in details or not identity:
-                    raise RuntimeError("公开发行的每个原生文件都需要 Developer ID：" + name)
-                if team is None:
-                    team = identity[1]
-                elif team != identity[1]:
-                    raise RuntimeError("公开发行原生文件的 TeamIdentifier 不一致：" + name)
+                teams.add(distribution_team(path))
     if distribution:
+        if len(teams) != 1:
+            raise RuntimeError("公开发行的应用、独立工具和核心必须使用同一 TeamIdentifier")
         app = source / "ModAVD.app"
-        details = subprocess.run(["/usr/bin/codesign", "--display", "--verbose=4", str(app)],
-                                 capture_output=True, text=True, check=True, timeout=30).stderr
-        if "Authority=Developer ID Application:" not in details or "TeamIdentifier=not set" in details or "runtime" not in details:
-            raise RuntimeError("公开发行需要 Developer ID Application 和 hardened runtime 签名")
         subprocess.run(["/usr/bin/xcrun", "stapler", "validate", str(app)], check=True, timeout=120)
         subprocess.run(["/usr/sbin/spctl", "--assess", "--type", "execute", str(app)], check=True, timeout=120)
     return version
-
-
-def is_macho(path):
-    with path.open("rb") as incoming:
-        return incoming.read(4) in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
 
 
 def check_paths(files, units):
@@ -123,7 +121,9 @@ def check_paths(files, units):
     for name, item in files.items():
         if item["type"] != "symlink":
             continue
-        unit = next(unit for unit in units if name.startswith(unit + "/"))
+        unit = next((unit for unit in units if name.startswith(unit + "/")), None)
+        if unit is None:
+            raise RuntimeError("更新链接缺少所属单元：" + name)
         stack, todo = name.split("/")[:-1], item["target"].split("/")
         floor, expansions = len(unit.split("/")), 0
         while todo:
@@ -151,44 +151,6 @@ def check_paths(files, units):
     return size
 
 
-def signature_xattrs(path):
-    """ZIP lacks generic-code signature attributes; retain only these keys."""
-    if sys.platform != "darwin":
-        return {}
-    library = ctypes.CDLL(None, use_errno=True)
-    library.listxattr.argtypes = (ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
-    library.listxattr.restype = ctypes.c_ssize_t
-    library.getxattr.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
-                                 ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int)
-    library.getxattr.restype = ctypes.c_ssize_t
-    encoded = os.fsencode(path)
-    count = library.listxattr(encoded, None, 0, 1)  # XATTR_NOFOLLOW
-    if count < 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), str(path))
-    if count > 65536:
-        raise RuntimeError("扩展属性名称列表过长：" + path.name)
-    names = ctypes.create_string_buffer(max(1, count))
-    actual = library.listxattr(encoded, names, count, 1)
-    if actual < 0 or actual > count:
-        raise RuntimeError("读取时扩展属性发生变化：" + path.name)
-    attributes = {os.fsdecode(name) for name in names.raw[:actual].split(b"\x00") if name}
-    unsupported = {name for name in attributes if name.startswith("com.apple.cs.")} - SIGNATURE_XATTRS
-    if unsupported:
-        raise RuntimeError("发现尚未支持的代码签名属性：" + ", ".join(sorted(unsupported)))
-    result = {}
-    for name in sorted(attributes & SIGNATURE_XATTRS):
-        size = library.getxattr(encoded, os.fsencode(name), None, 0, 0, 1)
-        if size < 0 or size > 1024**2:
-            raise RuntimeError("代码签名属性不可读或超过1MiB：" + path.name)
-        value = ctypes.create_string_buffer(max(1, size))
-        read = library.getxattr(encoded, os.fsencode(name), value, size, 0, 1)
-        if read != size:
-            raise RuntimeError("读取时代码签名属性发生变化：" + path.name)
-        result[name] = base64.b64encode(value.raw[:size]).decode("ascii")
-    return result
-
-
 def record(path, unit):
     info = path.lstat()
     mode = stat.S_IMODE(info.st_mode)
@@ -210,25 +172,32 @@ def record(path, unit):
         raise RuntimeError("更新负载仅接受普通文件和内部链接：" + path.name)
     result = {"type": "file", "mode": mode, "size": info.st_size,
               "sha256": assembler.digest(path)}
-    attributes = signature_xattrs(path)
+    attributes = assembler.signature_xattrs(path)
     if attributes:
         result["xattrs"] = attributes
     return result
 
 
-def collect(source):
+def collect(source, *, include_components=False):
     units, files = [], {}
     for name in DIRECTORIES:
+        if name == "components" and not include_components:
+            continue
         unit = source / name
         if not unit.exists() and name not in ("sdk/emulator", "ModAVD.app", "tools"):
             continue
         if unit.is_symlink() or not unit.is_dir():
             raise RuntimeError("缺少更新目录单元：" + name)
         before_count = len(files)
-        for path in assembler.entries(unit):
+        for path in (unit, *assembler.entries(unit)):
+            relative = path.relative_to(source).as_posix()
             if path.is_dir() and not path.is_symlink():
+                if assembler.signature_xattrs(path):
+                    raise RuntimeError("更新格式不支持目录级签名属性，请使用标准签名包：" + relative)
                 continue
-            files[path.relative_to(source).as_posix()] = record(path, unit)
+            if relative.startswith("provenance/runtime/") and relative.endswith("-license.json"):
+                raise RuntimeError("更新负载不能携带本机 SDK 许可收据：" + relative)
+            files[relative] = record(path, unit)
         if len(files) > before_count:
             units.append(name)
         elif name in ("sdk/emulator", "ModAVD.app", "tools"):
@@ -243,15 +212,20 @@ def collect(source):
     return units, dict(sorted(files.items()))
 
 
-def create(source, output, distribution=False):
+def create(source, output, distribution=False, notary_profile=None):
+    if distribution != bool(notary_profile):
+        raise RuntimeError("公开发行必须同时指定 --distribution 和 --notary-profile")
     source = Path(source).expanduser().resolve(strict=True)
     output = Path(output).expanduser().absolute()
     if output.is_symlink() or output.exists():
         raise RuntimeError("更新归档已存在，拒绝覆盖")
     if output.resolve().is_relative_to(source):
         raise RuntimeError("更新归档必须放在源包目录之外")
-    assembler.verify(source)
-    units, files = collect(source)
+    source_manifest = assembler.verify(source)
+    if source_manifest["schema"] != assembler.INVENTORY_SCHEMA:
+        raise RuntimeError("请先使用新版装配器生成独立于 SDK 的程序清单")
+    include_components = any(name.startswith("components/") for name in source_manifest["files"])
+    units, files = collect(source, include_components=include_components)
     version = release_identity(source, files, distribution)
     expected_name = "ModAVD-" + version["version"].removeprefix("v") + "-macos-arm64.zip"
     if output.name != expected_name:
@@ -293,7 +267,7 @@ def create(source, output, distribution=False):
                             outgoing.write(chunk)
                     if checksum.hexdigest() != expected["sha256"]:
                         raise RuntimeError("生成归档时文件发生变化：" + relative)
-                    if signature_xattrs(path) != expected.get("xattrs", {}):
+                    if assembler.signature_xattrs(path) != expected.get("xattrs", {}):
                         raise RuntimeError("生成归档时代码签名属性发生变化：" + relative)
                 after = path.lstat()
                 if (before.st_ino, before.st_mode, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_mode, after.st_size, after.st_mtime_ns):
@@ -304,12 +278,13 @@ def create(source, output, distribution=False):
         release_identity(source, files, distribution)
         if temporary.stat().st_size > MAX_BYTES:
             raise RuntimeError("最终 ZIP 超过 4 GiB")
+        submission = assembler.manager_module().submit_notary(temporary, notary_profile) if distribution else None
         checksum = assembler.digest(temporary)
         os.link(temporary, output)
         return {"output": str(output), "sha256": checksum, "bytes": output.stat().st_size,
                 "files": len(files), "units": units, "version": version["version"], "build": version["build"],
                 "platform": "macos-arm64", "profile": "distribution" if distribution else "local-development",
-                "published": False}
+                "notarySubmission": submission, "published": False}
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -319,9 +294,10 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--distribution", action="store_true", help="额外检查 Developer ID、hardened runtime、公证票据和 Gatekeeper")
+    parser.add_argument("--notary-profile", help="公证完整更新 ZIP 的 notarytool keychain profile")
     args = parser.parse_args()
     try:
-        print(json.dumps(create(args.source, args.output, args.distribution), ensure_ascii=False, indent=2))
+        print(json.dumps(create(args.source, args.output, args.distribution, args.notary_profile), ensure_ascii=False, indent=2))
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, "更新归档生成失败：" + str(error) + "\n")
 
