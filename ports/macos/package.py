@@ -461,7 +461,9 @@ def inventory(root, *, legacy=False, include_components=False):
             fail("Case-ambiguous package paths: " + name)
         folded[name.lower()] = name
         info = path.lstat()
-        record = {"mode": stat.S_IMODE(info.st_mode)}
+        record = {}
+        if legacy or stat.S_ISREG(info.st_mode):
+            record["mode"] = stat.S_IMODE(info.st_mode)
         if path.is_symlink():
             target = os.readlink(path)
             record.update(type="symlink", target=target, sha256=hashlib.sha256(target.encode()).hexdigest())
@@ -498,6 +500,11 @@ def verify(output):
     files = manifest.get("files")
     if not isinstance(files, dict):
         fail("Package inventory lacks a file map")
+    if not legacy:
+        # Earlier schema 3 manifests may carry the producer's symlink umask.
+        for entry in files.values():
+            if isinstance(entry, dict) and entry.get("type") == "symlink":
+                entry.pop("mode", None)
     include_components = any(name.startswith("components/") for name in files)
     if inventory(output, legacy=legacy, include_components=include_components) != files:
         fail("Package payload differs from its inventory")
