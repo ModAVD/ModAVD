@@ -32,7 +32,7 @@ python3 ports/macos/package.py verify --output /path/to/new/ModAVD
 
 `custom` 要求核心自身声明与 `--build` 对应的 `Pkg.BuildId`，并包含自编核心能力标记。示例使用 `Pkg.BuildId=0.42.0`；旧整型构建号 38 对应 `Pkg.BuildId=mas-38`。已完成的旧版整包仍可校验。重新装配需要用新版构建器生成 schema 3 的 Manager 收据。核心收据的 `source` 对象记录真实仓库、提交和构建输入；`files` 覆盖每个非目录项：普通文件可用 SHA256 字符串，或含 `type: file`、`mode`、`sha256` 的对象；符号链接使用 `type: symlink`、`target`、`sha256`（目标 UTF-8 字节的摘要）。收据不代替可复现构建或发布者签名，不得修改 `source.properties` 冒充另一个构建。
 
-没有自编核心时，可明确使用 `--profile official-validation`，选择未改写的 Google 官方 emulator 37.2.13 / build 16740729。该模式逐项核验 Mach-O 签名；官方 SDK 顶层目录不作为自编包的签名单元验收。`custom` 则额外要求整个 emulator 目录通过严格签名验证，与原生更新协议一致。官方验证包可用来进行 SDK 和 Manager 机器验收；它不具备自编核心身份，不能作为生产更新发布。官方输入的签名与内容核对也不等于对全部移植优化完成验收。
+没有自编核心时，可明确使用 `--profile official-validation`，选择未改写的 Google 官方 emulator 37.2.13 / build 16740729。该模式逐项核验 Mach-O 签名；官方 SDK 顶层目录不作为自编包的签名单元验收。`custom` 则额外要求整个 emulator 目录通过严格签名验证，与原生更新协议一致。用于更新归档的核心须使用带文件签名的 bundle 结构（如 `Resources/Info.plist` 和 `_CodeSignature`）。更新归档无法保留目录级签名 xattr。官方验证包可用来进行 SDK 和 Manager 机器验收；它不具备自编核心身份，不能作为生产更新发布。官方输入的签名与内容核对也不等于对全部移植优化完成验收。
 
 IME 和桌面 APK 可用 `--ime-apk /path/modavd-ime.apk`、`--launcher-apk /path/launcher.apk` 显式加入。它们是可选项，仅接受 `components.lock.json` 固定的大小与 SHA256；随选中的桌面一起保存其许可。省略时不会下载，清单记录未包含。
 
