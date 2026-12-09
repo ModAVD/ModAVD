@@ -1,5 +1,553 @@
 [
   {
+    "version": "v0.47.1",
+    "build": "0.47.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "Windows 画面弹窗直接绘制共享内存帧，支持 2–30 帧/秒，默认 15 帧/秒 (ModAVD/ModAVDManager#292)"
+      ],
+      "变更": [
+        "管理器的卡片缩略图和画面弹窗统一使用共享内存截图 (ModAVD/ModAVDManager#292)",
+        "更新时自动关掉 AI 助手开着的 modavd mcp，不用再手动关 (ModAVD/ModAVD#461)",
+        "实例卡片标记改成细框、无底色，ADB 改成字母 A；鼠标操作不再出现焦点框；名称提示不再写编号 (ModAVD/ModAVDManager#305)",
+        "卡片视图不再显示开机中等状态标签，开机失败时点画面区查看原因 (ModAVD/ModAVDManager#306)"
+      ],
+      "修复": [
+        "问题包里的 mas-avd.json 去不掉应用清单时不再附上，避免清单泄露 (ModAVD/ModAVDManager#302)",
+        "更新源选 Mirror 酱时，查更新失败会同时显示 Mirror 酱的原因，不再只报 GitHub token 失效 (ModAVD/ModAVD#453)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "The Windows screen viewer draws shared-memory frames directly and supports 2–30 fps, with a default of 15 fps (ModAVD/ModAVDManager#292)"
+      ],
+      "Changed": [
+        "Manager thumbnails and the screen viewer use shared-memory capture (ModAVD/ModAVDManager#292)",
+        "Updating now stops the modavd mcp servers an AI assistant left running; no need to close them first (ModAVD/ModAVD#461)",
+        "Card marks get thin frames, ADB is the letter A, focus rings are keyboard-only, and the name tooltip drops the index (ModAVD/ModAVDManager#305)",
+        "Cards no longer show a status label; for a failed boot, click the screen for the reason (ModAVD/ModAVDManager#306)"
+      ],
+      "Fixed": [
+        "A diagnostics report now leaves out mas-avd.json when its app list cannot be removed, so the list no longer leaks (ModAVD/ModAVDManager#302)",
+        "With MirrorChyan as the update source, a failed check shows MirrorChyan's reason, not just an expired GitHub token (ModAVD/ModAVD#453)"
+      ]
+    }
+  },
+  {
+    "version": "v0.47.0",
+    "build": "0.47.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "可在 Windows 标题栏编辑键鼠映射、另存启用或停用的快照，并使用导入的雷电默认方向盘 (#405)",
+        "设置页集中显示版本和更新进度，支持加密保存 GitHub token (ModAVD/ModAVDManager#294)",
+        "关机实例的代理对话框沿用最近一次应用名单 (ModAVD/ModAVDManager#286)",
+        "从 MuMu 或雷电导入游戏时，可覆盖更新已安装的游戏和同名资源 (ModAVD/ModAVD#437)",
+        "离线管理、导入和导出按键方案。窗口编辑保存到所属实例，命令行支持校验、替换和撤销替换 (ModAVD/ModAVDManager#270)",
+        "支持从雷电固定横屏方案导入默认方向盘 (ModAVD/ModAVDManager#270)",
+        "可从本机雷电安装中选择按键方案，预览后导入副本 (ModAVD/ModAVDManager#270)",
+        "预览雷电按键方案，导入可转换的字母、数字和空格按住操作 (ModAVD/ModAVDManager#270)"
+      ],
+      "变更": [
+        "精简实例卡片布局并让画面区域承担主要操作 (ModAVD/ModAVDManager#285)"
+      ],
+      "修复": [
+        "无头实例的截图（MAA 等工具、管理器卡片画面）不再拿到上下错位的撕裂帧，带窗口的实例也少了约一半 (#431)",
+        "新建实例首次开机最多等 10 分钟，给慢电脑留足初始化时间 (ModAVD/ModAVD#393)",
+        "从模拟器导入游戏时区分同一台电脑上的多个 MuMu 安装 (ModAVD/ModAVDManager#291)",
+        "开机途中收到关机请求时取消开机任务，避免误报已就绪或启动失败 (ModAVD/ModAVDManager#297)",
+        "修复彻底移除 KernelSU 时检查模块镜像失败后可能导致下次开机回放数据盘日志的问题 (ModAVD/ModAVDManager#281)",
+        "从托盘退出时关闭当前根目录的管理器窗口，并恢复被隐藏的实例窗口 (ModAVD/ModAVDManager#293)",
+        "关机中不再保留可能过时的卡片画面 (ModAVD/ModAVDManager#283)",
+        "管理器新建竖屏按键方案时按实例画布预填模拟器的旋转角度 (ModAVD/ModAVDManager#270)",
+        "雷电导入会跳过与方向盘或组合键冲突的按键，并支持已验证的两点按住映射 (ModAVD/ModAVDManager#270)"
+      ],
+      "移除": [
+        "移除实例菜单中重复的磁盘回收和磁盘占用入口 (ModAVD/ModAVDManager#284)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Edit keymaps in the Windows title bar, save enabled or disabled snapshots, and use imported LDPlayer joysticks (#405)",
+        "Settings shows update versions and progress and supports saving an encrypted GitHub token (ModAVD/ModAVDManager#294)",
+        "Reuse the latest observed app list in the proxy dialog for stopped instances (ModAVD/ModAVDManager#286)",
+        "Imports from MuMu or LDPlayer can now update installed games and overwrite matching resource files (ModAVD/ModAVD#437)",
+        "Manage, import and export keymaps offline. Save edits to the owning instance. Validate, replace and undo via the CLI (ModAVD/ModAVDManager#270)",
+        "Import default directional wheels from fixed-landscape LDPlayer profiles (ModAVD/ModAVDManager#270)",
+        "Choose a keymap from a local LDPlayer installation, preview it, and import a copy (ModAVD/ModAVDManager#270)",
+        "Preview LDPlayer profiles and import supported letter, digit, and Space holds (ModAVD/ModAVDManager#270)"
+      ],
+      "Changed": [
+        "Streamline instance cards and make the screen area the primary action (ModAVD/ModAVDManager#285)"
+      ],
+      "Fixed": [
+        "Headless instances' screenshots (MAA, card previews) no longer get torn frames; windowed ones get about half as many (#431)",
+        "New instances get up to 10 minutes for their first boot on slower PCs (ModAVD/ModAVD#393)",
+        "Game import distinguishes multiple MuMu installations on the same PC (ModAVD/ModAVDManager#291)",
+        "Shutting down during boot cancels startup instead of showing a false success or launch failure (ModAVD/ModAVDManager#297)",
+        "Fixed data-disk journal replay on the next boot when the module image check failed during a full KernelSU removal (ModAVD/ModAVDManager#281)",
+        "Tray exit closes this root's manager windows and restores hidden instance windows (ModAVD/ModAVDManager#293)",
+        "Clear a possibly stale card frame while an instance is shutting down (ModAVD/ModAVDManager#283)",
+        "New portrait keymaps default to the emulator rotation for the instance’s display canvas (ModAVD/ModAVDManager#270)",
+        "LDPlayer import skips keys shared with directional wheels or chords and supports verified two-point holds (ModAVD/ModAVDManager#270)"
+      ],
+      "Removed": [
+        "Remove the redundant disk reclaim and disk usage entries from instance menus (ModAVD/ModAVDManager#284)"
+      ]
+    }
+  },
+  {
+    "version": "v0.46.0",
+    "build": "0.46.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "整包附带社区版管理器 ModAVD-NuxtUI(beta).exe（社区维护，非官方） (#440)"
+      ],
+      "变更": [
+        "Windows 10 上的实例也支持 AVX 等指令集了 (#439)"
+      ],
+      "修复": [
+        "Windows 10 搭配 AMD 处理器时，部分游戏帧率很低的问题已修复 (#439)",
+        "无头准备阶段未装好执行桥时，补开的带窗口实例会再尝试安装一次 (ModAVD/ModAVDManager#282)",
+        "InstallerX 部署中断后实例起不来时，可关机后恢复原版安装器，用户数据保留 (ModAVD/ModAVDManager#280)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "The package now includes the community manager ModAVD-NuxtUI(beta).exe (maintained by the community, not official) (#440)"
+      ],
+      "Changed": [
+        "Instances on Windows 10 now support AVX and related instruction sets (#439)"
+      ],
+      "Fixed": [
+        "Fixed very low frame rates in some games on Windows 10 with AMD processors (#439)",
+        "If headless setup leaves the execution bridge pending, the follow-up windowed boot makes one more install attempt (ModAVD/ModAVDManager#282)",
+        "An instance stuck after an interrupted InstallerX deployment can be recovered while shut down, keeping user data (ModAVD/ModAVDManager#280)"
+      ]
+    }
+  },
+  {
+    "version": "v0.45.0",
+    "build": "0.45.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "导出日志时显示预计大小，问题包超过 GitHub 附件上限 25 MB 时提示少选几台实例 (ModAVD/ModAVDManager#259)",
+        "Windows 问题包会保留卡顿前后的宿主占用，并在摘要中列出实例所在磁盘的异常事件 (ModAVD/ModAVDManager#253)",
+        "点管理器左上角的 ModAVD 用默认浏览器打开 GitHub 页 (ModAVD/ModAVD#382)",
+        "模拟器标题栏跟着管理器的浅色、深色主题配色 (ModAVD/ModAVD#386)",
+        "导出日志时可以选择包含哪些实例，实例列表默认收起，一行写明选了哪些 (ModAVD/ModAVDManager#259)"
+      ],
+      "变更": [
+        "卡片上的标记改成小方块：代理用猫头、KernelSU 写 K，靠右排；运行中、已关机不再写字 (ModAVD/ModAVD#305)",
+        "管理器窗口的 Edge 配置不再各自下载几百 MB 组件，旧版和已删根目录留下的配置会自动清掉 (ModAVD/ModAVDManager#261)",
+        "实例里关掉系统的流量提醒和流量上限，应用通知照常 (ModAVD/ModAVD#359)",
+        "管理器的实例卡片在使用共享内存截图时刷新更快 (ModAVD/ModAVDManager#260)",
+        "「组件」里的状态、分组和折叠统一成一种样子；商店服务和 KernelSU 各占一行，点开才有说明和按钮 (ModAVD/ModAVDManager#259)",
+        "强制关机加上卡死时才用的提示，悬停可查看风险 (ModAVD/ModAVDManager#260)",
+        "语言、时区只在新建时按电脑设一次，之后在安卓里改；实例设置里不再有这两项 (ModAVD/ModAVD#372)",
+        "升级后安卓里的时区不再每次开机被改回（随新版模拟器生效） (ModAVD/ModAVD#372)",
+        "声音设置改成三选一：一直开启、只在带窗口时开启（无头开机不带声卡）、不开启 (ModAVD/ModAVD#373)",
+        "新建和设置实例时，可在「显示」一行选择分辨率、DPI 和方向 (ModAVD/ModAVDManager#248)",
+        "新建实例和实例设置可在「性能」一行选择内存、CPU 和帧率 (ModAVD/ModAVDManager#248)",
+        "实例卡片的 ADB 地址改成配置行右端的小标签，点一下就能复制；配置改成核数在前 (ModAVD/ModAVDManager#260)",
+        "卡片下面不再有提示框，卡片一样高；失败原因看状态标签的悬停提示，点它去「问题反馈」 (ModAVD/ModAVD#377)",
+        "实例卡片名字下不再显示 mas_N 和编号；无头运行的实例在名字旁显示一个小标识，编号移到悬停提示 (ModAVD/ModAVDManager#260)",
+        "切换更新源成功时不弹提示，设置只显示有用的更新状态，组件下载源在补全时选择 (ModAVD/ModAVDManager#259)",
+        "开机画面和管理器显示同一条进度，从启动一路涨到开好，等安卓开机按这台实例最近的开机用时估算 (ModAVD/ModAVDManager#268)",
+        "导入游戏窗口的说明写清能搬什么、搬不了什么 (ModAVD/ModAVD#394)",
+        "顶栏改为组件、问题反馈、设置三个入口；不能开机时组件、有任务失败时问题反馈红色闪烁，主页不再弹横幅 (ModAVD/ModAVDManager#259)"
+      ],
+      "修复": [
+        "「回收磁盘空间」能用了：实例里删掉的文件占的空间会还给电脑，开机后也会自动回收 (#2)",
+        "执行桥安装日志不再把 PowerShell 的错误位置混进 adb 输出 (#392)",
+        "模拟器窗口里按住 Ctrl 不再冒出两个触点示意，需要时可在模拟器设置里重新打开 (#340)",
+        "电脑整体卡住一阵时，模拟器不再自己退出，恢复后接着运行 (#352)",
+        "竖屏实例中的应用切到横屏时，模拟器窗口会跟着转。退出应用后，窗口跟随桌面转回 (#387)",
+        "应用安装器部署中断后可以恢复，保留实例用户数据 (ModAVD/ModAVDManager#238)",
+        "装有 Google Play 商店的实例用字母 G 标记 (ModAVD/ModAVDManager#260)",
+        "删除实例后会清理残留的开机遮罩和崩溃归档锁文件 (ModAVD/ModAVDManager#256)",
+        "更新执行桥要重启时，开机画面和进度一直保留到最后一次开机完成 (ModAVD/ModAVDManager#268)",
+        "同时打开多个 ModAVD 根目录时，各自的托盘只操作自己的管理器窗口 (ModAVD/ModAVDManager#261)",
+        "带窗口开机时顶栏不再被盖住，截图、旋转、返回、主页暂时灰显 (ModAVD/ModAVD#330)",
+        "实例卡住、一直显示「关机中」时，菜单里的「强制关机」可以点了 (ModAVD/ModAVD#352)",
+        "竖屏实例里的横屏应用可以请求安卓切换方向 (ModAVD/ModAVDManager#248)",
+        "旧竖屏实例开机后，桌面保持竖直显示 (ModAVD/ModAVDManager#248)",
+        "竖屏实例的开机画面和进度条更大，窗口转向时保持同一构图 (ModAVD/ModAVD#364)",
+        "管理器卡片完整显示竖屏画面，居中并在两侧补黑边 (ModAVD/ModAVDManager#260)",
+        "实例运行中，设置里不再说方向要下次开机才生效 (ModAVD/ModAVD#384)",
+        "通过管理器或命令行启动实例后，支持保存模拟器标题栏所选方向；需要配套模拟器 (ModAVD/ModAVDManager#248)",
+        "共享内存截图随客体画面一起转向 (ModAVD/ModAVDManager#260)",
+        "从 MuMu 导入游戏：装在 MuMu 自带游戏目录里的游戏（如明日方舟专版）现在可以导入 (ModAVD/ModAVD#390)",
+        "导入游戏：资源目录里有读不了的文件（如崩溃记录）时跳过它们，不再整个失败 (ModAVD/ModAVD#390)",
+        "导入游戏时可识别明日方舟专版，以及使用独立卸载项的 MuMu 普通版和国际版 (ModAVD/ModAVDManager#254)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Exporting logs shows the expected size, and says to tick fewer instances when the report is over GitHub's 25 MB limit (ModAVD/ModAVDManager#259)",
+        "Windows diagnostic bundles include host activity around a stall and disk errors for the drive holding the instances (ModAVD/ModAVDManager#253)",
+        "Click ModAVD at the top left to open its GitHub page in your default browser (ModAVD/ModAVD#382)",
+        "The emulator title bar follows the manager's light or dark theme (ModAVD/ModAVD#386)",
+        "Choose which instances to include when exporting logs. The list is folded to one line saying which are ticked (ModAVD/ModAVDManager#259)"
+      ],
+      "Changed": [
+        "Card marks are small squares at the right: a cat head for the proxy, K for KernelSU; no Running or Shut down label (ModAVD/ModAVD#305)",
+        "Manager window Edge profiles no longer download components; those left by old versions and removed roots are deleted (ModAVD/ModAVDManager#261)",
+        "Instances turn off the system's data warning and data limit; app notifications still show (ModAVD/ModAVD#359)",
+        "Instance previews refresh faster when screenshots come from shared memory (ModAVD/ModAVDManager#260)",
+        "Components uses one style for status, lists and folds. Google Play and KernelSU are one row each; open one for more (ModAVD/ModAVDManager#259)",
+        "Force stop shows when to use it. Hover over it to see the risks (ModAVD/ModAVDManager#260)",
+        "Language and time zone are set once from this computer when an instance is created; change them in Android after that (ModAVD/ModAVD#372)",
+        "Android time zone is no longer reset at every start after the upgrade (takes effect with the new emulator) (ModAVD/ModAVD#372)",
+        "Sound is now one of three: always on, only with a window (headless starts get no sound card), or off (ModAVD/ModAVD#373)",
+        "Choose resolution, DPI, and orientation together under Display when creating or editing an instance (ModAVD/ModAVDManager#248)",
+        "Choose memory, CPU, and frame rate together under Performance when creating or editing an instance (ModAVD/ModAVDManager#248)",
+        "The ADB address is now a small tag on the card's specs line that copies on click; specs list cores first (ModAVD/ModAVDManager#260)",
+        "Cards have no box under them; a failure's reason is on the status label hover text, click it for Problem reports (ModAVD/ModAVD#377)",
+        "Cards drop mas_N and the number under the name; headless is a small mark by the name, and the number shows on hover (ModAVD/ModAVDManager#260)",
+        "Switch update sources without a success toast. See key update status and pick a component source when fetching (ModAVD/ModAVDManager#259)",
+        "Boot screen and manager show one progress bar from launch to ready; the boot wait follows recent boot times (ModAVD/ModAVDManager#268)",
+        "The game import dialog now says what can be moved and what cannot (ModAVD/ModAVD#394)",
+        "Top bar: Components, Problem reports, Settings. A red glow when instances cannot start or a task failed. No banner (ModAVD/ModAVDManager#259)"
+      ],
+      "Fixed": [
+        "\"Reclaim disk space\" now works: space freed inside an instance goes back to the PC, also automatically after it starts (#2)",
+        "Bridge installation logs now keep PowerShell error locations out of adb output (#392)",
+        "Holding Ctrl in the emulator window no longer shows two touch points by default; turn it back on in emulator settings (#340)",
+        "When the whole PC stalls for a while, the emulator no longer quits on its own and carries on once the PC recovers (#352)",
+        "The emulator window follows landscape apps on portrait instances and turns back when you return to the home screen (#387)",
+        "Recover from interrupted package installer deployments and preserve instance user data (ModAVD/ModAVDManager#238)",
+        "A G marks instances with the Google Play Store installed (ModAVD/ModAVDManager#260)",
+        "Deleting an instance now removes its boot overlay and crash archive lock files (ModAVD/ModAVDManager#256)",
+        "When an execution bridge update restarts the instance, the boot screen and progress stay until the final boot is done (ModAVD/ModAVDManager#268)",
+        "When multiple ModAVD roots are open, each tray icon controls its own manager windows (ModAVD/ModAVDManager#261)",
+        "Windowed starts keep the title bar visible; Screenshot, Rotate, Back and Home stay greyed out until ready (ModAVD/ModAVD#330)",
+        "When an instance hangs and stays on Shutting down, Force stop in its menu can now be used (ModAVD/ModAVD#352)",
+        "Landscape apps can request a display rotation in portrait instances (ModAVD/ModAVDManager#248)",
+        "The home screen stays upright after an older portrait instance boots (ModAVD/ModAVDManager#248)",
+        "Portrait instances get larger boot artwork and a wider progress bar, with the same layout when the window turns (ModAVD/ModAVD#364)",
+        "Manager cards show the full portrait screen centered with black bars on both sides (ModAVD/ModAVDManager#260)",
+        "The running-instance note no longer says orientation waits for the next start (ModAVD/ModAVD#384)",
+        "Instances started from the manager or CLI remember the orientation chosen on the title bar with a matching emulator (ModAVD/ModAVDManager#248)",
+        "Shared-memory screenshots now follow the Android display orientation (ModAVD/ModAVDManager#260)",
+        "Fixes importing games that MuMu keeps in its own game directory, such as Arknights Edition (ModAVD/ModAVD#390)",
+        "Skip unreadable files, such as crash dumps, when importing a game's resources instead of failing (ModAVD/ModAVD#390)",
+        "Game import detects MuMu Arknights Edition and standard and global installs with separate uninstall entries (ModAVD/ModAVDManager#254)"
+      ]
+    }
+  },
+  {
+    "version": "v0.44.1",
+    "build": "0.44.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "已配置 KernelSU 的实例会在卡片和 `modavd list` 中带标记 (ModAVD/ModAVDManager#236)",
+        "问题包记下明日方舟每次启动的结果、资源出错当场的文件状态和内核日志、关机时是否在下载 (ModAVD/ModAVD#89)"
+      ],
+      "变更": [
+        "帧率只有 15 / 30 / 60 三档，原来设的其他值开机时自动调整（比如 36 调成 30） (ModAVD/ModAVD#286)"
+      ],
+      "修复": [
+        "KernelSU 组件状态现在会显示模块是否匹配正式发布的校验值 (ModAVD/ModAVDManager#234)",
+        "KernelSU 组件状态里，旧版无法确定的模块来源会显示为未知 (ModAVD/ModAVDManager#235)",
+        "启用 KernelSU 后关机不再等卸载超时，下次开机也不再检查数据分区 (ModAVD/ModAVD#309)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Instance cards and `modavd list` now indicate when KernelSU is configured (ModAVD/ModAVDManager#236)",
+        "Problem reports log each Arknights start, its resource file state at a load error, the kernel log, downloads at shutdown (ModAVD/ModAVD#89)"
+      ],
+      "Changed": [
+        "Frame rate has three steps, 15 / 30 / 60; another value set earlier is changed at the next start (36 becomes 30) (ModAVD/ModAVD#286)"
+      ],
+      "Fixed": [
+        "KernelSU component status now shows whether the module matches the official release checksum (ModAVD/ModAVDManager#234)",
+        "KernelSU component status shows unknown for a module source that an older version could not determine (ModAVD/ModAVDManager#235)",
+        "With KernelSU on, shutdown no longer stalls unmounting /data and the next boot skips the disk check (ModAVD/ModAVD#309)"
+      ]
+    }
+  },
+  {
+    "version": "v0.44.0",
+    "build": "0.44.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "启用执行桥的实例改用 InstallerX-Revived 替代系统安装器，修复更新完成弹窗回退为类名与默认图标 (#294)",
+        "实例设置新增「应用保活」。默认关闭，第三方应用退到后台满 60 秒后结束 (ModAVD/ModAVD#253)",
+        "问题包会判断开机期间电脑内存是否紧张，开机守护头 30 分钟每分钟记一次内存 (ModAVD/ModAVD#254)",
+        "带窗口开机时，模拟器窗口上盖一层开机画面，开机设置做完才撤 (ModAVD/ModAVDManager#217)",
+        "开机可带应用包名，开完机自动打开它（命令行、MCP、管理器）(ModAVD/ModAVD#289)",
+        "装了 Google Play 商店的实例，卡片上有图标，list 也标出 (ModAVD/ModAVD#298)",
+        "可以从 MuMu 或雷电实例导入游戏安装包、OBB 和选定的公开游戏资源 (ModAVD/ModAVD#167)",
+        "新增 KernelSU 实验功能：可按实例启用并导入模块；模块在客体内以 root 运行 (ModAVD/ModAVD#124)"
+      ],
+      "变更": [
+        "支持的显卡上，星铁、终末地等 Vulkan 游戏少占约 0.2–0.4 GB 内存和显存 (#254)",
+        "每台模拟器少占约 0.3 GB 提交内存，终末地里再少约 0.5 GB、明日方舟约 0.1 GB (#254)",
+        "模拟器窗口和任务栏换用 ModAVD 角色头像图标 (#283)",
+        "明日方舟、阴阳师等用 OpenGL ES 的游戏，在安卓里占用的 CPU 更少 (#285)",
+        "从终端或脚本启动管理器时，用法和参数错误输出到终端或重定向的文件，不再弹框 (ModAVD/ModAVD#258)",
+        "开机后的设置做完才报「运行中」，设置期间状态保持「开机中」 (ModAVD/ModAVDManager#217)",
+        "实例默认关掉通知提示音，通知照常显示 (ModAVD/ModAVD#280)",
+        "模拟器开机后要求 Windows 不对它做后台降速，大小核处理器上更不容易被排到小核 (ModAVD/ModAVD#290)",
+        "管理器、命令行和托盘换用 ModAVD 角色头像图标 (ModAVD/ModAVDManager#214)"
+      ],
+      "修复": [
+        "执行桥：只有 arm64 版本的游戏起子进程时，子进程偶尔卡死或崩溃的问题修好了 (#102)",
+        "来回点击旋转按钮时窗口不再逐次缩小，转回原方向后回到原位置 (#249)",
+        "读屏和自动化工具在窗口最小化后也能按实例名找到模拟器 (#250)",
+        "NVIDIA 显卡上长时间运行时，模拟器进程占用的内存不再每小时涨几十 MB (#257)",
+        "同时开着几台无头实例时，正常关掉一台后，其余的不再各多占一个 CPU 核 (#296)",
+        "应用在大量传输画面数据时被结束，模拟器不再卡住半分钟后自己退出 (#297)",
+        "合入上游的一批图形稳定性修复 (#41)",
+        "正常关机不再在安卓关完之前就结束模拟器 (ModAVD/ModAVD#291)",
+        "别的程序结束 adb 后，实例马上重新连上，脚本专用 adb server 也会重新起来 (ModAVD/ModAVD#292)",
+        "打开诊断模式时，日志里不再偶尔误报已有其它程序在采集 logcat (ModAVD/ModAVD#295)",
+        "开着带反作弊的游戏导致开不了机时，报错会说明原因和怎么办 (ModAVD/ModAVD#301)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Replace the stock package installer with InstallerX-Revived on bridged instances (#294)",
+        "New instance setting Keep background apps: off by default, so third-party apps stop after 60 seconds in the background (ModAVD/ModAVD#253)",
+        "The problem report now tells whether the computer ran short of memory during startup, with memory logged every minute (ModAVD/ModAVD#254)",
+        "A windowed start shows a boot screen over the emulator until it is ready; input is blocked meanwhile (ModAVD/ModAVDManager#217)",
+        "Start an instance with an app package name and it opens that app once ready (command line, MCP, ModAVD.exe) (ModAVD/ModAVD#289)",
+        "Instances with the Google Play Store show an icon on their card, and list marks them in its notes (ModAVD/ModAVD#298)",
+        "Game installers, OBB files and selected public game resources can be imported from MuMu or LDPlayer instances (ModAVD/ModAVD#167)",
+        "Added experimental per-instance KernelSU with module import; modules run as root in the guest (ModAVD/ModAVD#124)"
+      ],
+      "Changed": [
+        "On supported GPUs, Vulkan games such as Honkai: Star Rail and Arknights: Endfield use 0.2–0.4 GB less memory and VRAM (#254)",
+        "Each emulator commits about 0.3 GB less memory, plus about 0.5 GB less in Arknights: Endfield and 0.1 GB in Arknights (#254)",
+        "The emulator window and taskbar now use the ModAVD character portrait as their icon (#283)",
+        "Games that use OpenGL ES, such as Arknights and Onmyoji, use less CPU inside Android (#285)",
+        "Started from a terminal or a script, the manager prints usage and argument errors there instead of showing a dialog (ModAVD/ModAVD#258)",
+        "An instance reads online only once its post-boot setup is done (or after 60 s); until then it reads starting (ModAVD/ModAVDManager#217)",
+        "Instances now have the notification sound off by default; notifications still show (ModAVD/ModAVD#280)",
+        "The emulator now opts out of Windows background throttling, making efficiency-core placement less likely on hybrid CPUs (ModAVD/ModAVD#290)",
+        "The manager, CLI, and system tray now use the ModAVD character portrait as their icon (ModAVD/ModAVDManager#214)"
+      ],
+      "Fixed": [
+        "Execution bridge: arm64-only games no longer occasionally get a hung or crashed child process when they start one (#102)",
+        "Rotating back and forth no longer shrinks the window each time, and rotating back puts it where it was (#249)",
+        "Screen readers and automation tools find the emulator by its instance name even when it is minimized (#250)",
+        "On NVIDIA graphics cards, the emulator's memory use no longer grows by tens of MB an hour on long runs (#257)",
+        "With several headless instances running, stopping one normally no longer makes each of the others use an extra CPU core (#296)",
+        "Closing an app while it sends a lot of graphics data no longer freezes the emulator for half a minute before it quits (#297)",
+        "Includes a batch of upstream graphics stability fixes (#41)",
+        "Shutting down no longer ends the emulator before Android has finished shutting down (ModAVD/ModAVD#291)",
+        "After another program ends adb, instances reconnect at once and the script adb server is started again (ModAVD/ModAVD#292)",
+        "Turning diagnostics on no longer sometimes logs that another program is already collecting logcat (ModAVD/ModAVD#295)",
+        "When a game with anti-cheat keeps an instance from starting, the error now says so and what to do (ModAVD/ModAVD#301)"
+      ]
+    }
+  },
+  {
+    "version": "v0.43.0",
+    "build": "0.43.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "窗口标题栏加了旋转按钮，一点就在横屏和竖屏之间切换 (#225)",
+        "管理器和命令行有了英文界面：按系统语言自动选，设置里可以改 (ModAVD/ModAVD#165)",
+        "管理器和命令行能复制实例，新实例带着游戏、登录状态和设置 (ModAVD/ModAVD#239)",
+        "管理器和命令行可以一次新建多台实例，也可以勾选几台一起删除 (ModAVD/ModAVD#240)",
+        "实例设置可以单独设 DPI，也可以改成竖屏 (ModAVD/ModAVDManager#200)"
+      ],
+      "变更": [
+        "管理器卡片缩略图走截图共享内存，窗口失焦时也会低频刷新 (ModAVD/ModAVD#230)"
+      ],
+      "修复": [
+        "点过标题栏的最大化按钮后，鼠标移开时按钮高亮会正常消失 (#214)",
+        "设置页的安卓当前语言只显示首选语言，时区没设过时不再整行显示读取失败 (ModAVD/ModAVDManager#195)"
+      ]
+    }
+  },
+  {
+    "version": "v0.42.0",
+    "build": "0.42.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "开了声音的实例，标题栏有音量按钮，一点就唤起安卓系统的音量面板 (#226)",
+        "窗口标题栏加了截图按钮，一点就把当前画面存到图片文件夹 (#231)",
+        "实例设置里可以打开声音，开了以后模拟器有声音 (ModAVD/ModAVD#226)"
+      ],
+      "修复": [
+        "修复图形资源异常时的清理错误，补充截图和内存排查日志 (#209)",
+        "模拟器连续开很久以后不再突然变得很卡 (ModAVD/ModAVD#110)"
+      ],
+      "说明": [
+        "需要 AUTO-MAS 5.9.0-beta.1 或更新版本"
+      ]
+    }
+  },
+  {
+    "version": "v0.41.1",
+    "build": 41,
+    "min_automas": "5.7.0",
+    "changes": {
+      "新增": [
+        "终末地下载资源也走下载盘，不再被频繁落盘拖慢 (ModAVD/ModAVD#35)",
+        "实例内存可以选 8 GB (ModAVD/ModAVDManager#181)"
+      ],
+      "修复": [
+        "新建的实例用浏览器装安装包不再提示不允许安装未知应用 (ModAVD/ModAVD#218)",
+        "开机时不再先进桌面再黑屏重来一遍 (ModAVD/ModAVD#220)",
+        "1080p 实例的桌面底部不再多出一条任务栏 (ModAVD/ModAVD#221)",
+        "新装的崩坏：星穹铁道默认用 Vulkan 显示模式，首次启动不再闪退 (ModAVD/ModAVD#222)"
+      ]
+    }
+  },
+  {
+    "version": "v0.41.0",
+    "build": 41,
+    "min_automas": "5.7.0",
+    "changes": {
+      "新增": [
+        "带窗口的实例，标题栏加了最大化 / 还原按钮。（[#185](https://github.com/ModAVD/ModAVD/issues/185)）",
+        "截图库能按返回、主页、多任务这类按键了，客体里不用装东西；MAA、MaaFramework 还没有接入。",
+        "开机后记下安卓的时钟源；退回慢的那种时自动存下内核日志，问题包会带上。（[#110](https://github.com/ModAVD/ModAVD/issues/110)）"
+      ],
+      "变更": [
+        "模拟器重新编过；包里的管理器和命令行升到 0.12.0，详见 [ModAVDManager 的 Release](https://github.com/ModAVD/ModAVDManager/releases/tag/v0.12.0)；截图库和 MuMu 兼容外壳升到 v0.3.1。"
+      ],
+      "修复": [
+        "调高分辨率后开机，模拟器不再在开机后设置期间卡死退出；MAA 这类截图工具不用重开也能接着截图。（[#210](https://github.com/ModAVD/ModAVD/issues/210)）",
+        "新建实例时语言没设成，不再算新建失败，下次开机再设。（[#206](https://github.com/ModAVD/ModAVD/issues/206)）"
+      ]
+    }
+  },
+  {
+    "version": "v0.40.3",
+    "build": 40,
+    "min_automas": "5.7.0",
+    "changes": {
+      "新增": [
+        "新建的实例语言和时区跟随这台电脑；已有实例不变，可以在实例设置里改。（[#166](https://github.com/ModAVD/ModAVD/issues/166)）",
+        "截图库 v0.3.0 能经模拟器控制台输入文字，客体里不用装东西；MAA、MaaFramework 还没有接入。"
+      ],
+      "变更": [
+        "模拟器没有重编；包里的管理器和命令行升到 0.11.0，详见 [ModAVDManager 的 Release](https://github.com/ModAVD/ModAVDManager/releases/tag/v0.11.0)。",
+        "管理器里点「更新」：下载期间实例照常能用，关实例前列出名字再确认一次。下一次更新起生效。（[#170](https://github.com/ModAVD/ModAVD/issues/170)）"
+      ],
+      "修复": [
+        "有实例开着时在管理器里点「更新」不再报「还有程序在用」；从旧版更新前请先把实例关机。",
+        "Windows 的时区名是本地化的时，新建的实例不再一律用 GMT。（[#141](https://github.com/ModAVD/ModAVD/issues/141)）"
+      ]
+    }
+  },
+  {
+    "version": "v0.40.2",
+    "build": 40,
+    "min_automas": "5.7.0",
+    "changes": {
+      "新增": [
+        "截图库 v0.2.0 能点击了：自动化工具可以直接经模拟器控制台在触屏上按下、移动、抬起，最多 10 根手指，客体里不用装东西。MAA、MaaFramework 还没有接入。",
+        "开着的实例也登记到默认的 adb server（5037），`adb devices` 和 MAA 这类工具能直接看到，不用再手动 `adb connect`；不想登记就在 mas-avd.json 里写 `\"shareDefaultAdbServer\": false`。（[#196](https://github.com/ModAVD/ModAVD/issues/196)）",
+        "双击托盘图标隐藏或恢复管理器窗口。（[#188](https://github.com/ModAVD/ModAVD/issues/188)）"
+      ],
+      "变更": [
+        "模拟器没有重编；包里的管理器和命令行升到 0.10.0，详见 [ModAVDManager 的 Release](https://github.com/ModAVD/ModAVDManager/releases/tag/v0.10.0)。",
+        "要先装执行桥的带窗口实例，装桥那几次开机一律无头，窗口不再弹出、关掉好几次；新建实例去掉「编号」选项，卡片不再显示运行时长。",
+        "开机守护每分钟看一次模拟器内存，变化大时提前记一行，模拟器退出时写汇总。（[#159](https://github.com/ModAVD/ModAVD/issues/159)）"
+      ],
+      "修复": [
+        "关掉模拟器窗口或在安卓里关机后，卡片不再先显示好几秒「开机中」。",
+        "整包更新更稳：只读 DLL 被占着时换包前就停（[#191](https://github.com/ModAVD/ModAVD/issues/191)）；从目录链接进入的根目录能自更新（[#195](https://github.com/ModAVD/ModAVD/issues/195)）；断网时能接着装已经下好的新版；按区间更新不再把大文件整块放进内存（[#182](https://github.com/ModAVD/ModAVD/issues/182)）。"
+      ]
+    }
+  },
+  {
+    "version": "v0.40.1",
+    "build": 40,
+    "min_automas": "5.7.0",
+    "changes": {
+      "新增": [
+        "包里带上 MuMu 兼容外壳：单独装的 MAA 把 MuMu 路径填成 `<根目录>\\mumu-shim`、实例编号填 ModAVD 的编号，就能用 ModAVD 的共享内存截图。",
+        "实例卡片显示数据盘实际占了多少电脑硬盘。"
+      ],
+      "变更": [
+        "只重新打包：模拟器还是 mas-40；包里的管理器和命令行升到 0.9.0，截图库升到 v0.1.3，详见 [ModAVDManager 的 Release](https://github.com/ModAVD/ModAVDManager/releases/tag/v0.9.0)。下一版起版本号和模拟器构建号分开。",
+        "没起名的实例显示 emu-N，不再显示文件名 mas_N；包里不再带说明.txt。",
+        "问题包和开机守护日志记下模拟器占的内存，以及电脑上占内存最多的程序。"
+      ],
+      "修复": [
+        "更新时根目录的截图库被 MAA 这类程序载入着，以前换到一半才失败；现在换包前就停，什么都不动，提示先关掉它。"
+      ]
+    }
+  },
+  {
+    "version": "v0.40.0",
+    "build": 40,
+    "min_automas": "5.7.0",
+    "changes": {
+      "新增": [
+        "老板键：每台带窗口的实例一个全局快捷键（编号 0–9 默认 Ctrl+Alt+Shift+编号），按一下藏起窗口、再按叫回；关掉管理器窗口后管理器留在托盘。（[#101](https://github.com/ModAVD/ModAVD/issues/101)）",
+        "实例帧率可以在 1–60 之间任选，不再只有 30 / 60。（[#180](https://github.com/ModAVD/ModAVD/issues/180)）",
+        "数据盘默认自动扩盘：一开始就是 256 GB，电脑上只按实际写入占空间；已有实例下次开机自动扩到 256 GB，数据不动。也可以改成指定大小。（[#153](https://github.com/ModAVD/ModAVD/issues/153)）"
+      ],
+      "变更": [
+        "明日方舟的下载目录放到单独的下载盘上，下资源从约 11 MiB/s 提到约 90 MiB/s；模拟器被强行结束时下载目录整个回到几秒前，游戏接着下。（[#35](https://github.com/ModAVD/ModAVD/issues/35)）",
+        "modavd update 从 GitHub 更新时只下变了的文件，不用 Mirror 酱 CDK。（[#171](https://github.com/ModAVD/ModAVD/issues/171)）",
+        "带窗口的实例放开系统的最大化和贴边吸附，比例对不上时画面居中留黑边。（[#161](https://github.com/ModAVD/ModAVD/issues/161)）",
+        "模拟器重新编译（mas-39 到 mas-40）；包里的管理器和命令行升到 0.8.0，截图库升到 v0.1.2。"
+      ],
+      "修复": [
+        "Windows 注销、重启或关机时，没有窗口的实例也先 sync、再让安卓关机，不再直接断电。（[#64](https://github.com/ModAVD/ModAVD/issues/64)）",
+        "带窗口的实例被别的窗口挡住时，点标题栏就能把它激活、提到最前。（[#160](https://github.com/ModAVD/ModAVD/issues/160)）"
+      ]
+    }
+  },
+  {
+    "version": "v0.39.1",
+    "build": 39,
+    "min_automas": "5.7.0",
+    "changes": {
+      "新增": [
+        "管理器「设置」里的「更新」能用了：下载核对后正常关掉实例，交给命令行换包，换好自动重新打开管理器。更新到这一版本身还是照原来的办法。"
+      ],
+      "变更": [
+        "只重新打包：模拟器还是 mas-39；包里的管理器和命令行升到 0.7.0，详见 [ModAVDManager 的 Release](https://github.com/ModAVD/ModAVDManager/releases/tag/v0.7.0)。",
+        "Windows 上由管理器或命令行开机时多带两项设置，小块同步写盘快约 1.5 倍：明日方舟下资源约 7.5 → 11.5 MiB/s，下载时模拟器占的 CPU 从约 6 个核降到约 4 个。（[#35](https://github.com/ModAVD/ModAVD/issues/35)）",
+        "开机前不再按空闲内存拦着；模拟器真分不到内存时报内存不足。问题包多收管理器日志、adb 日志和 Windows 保留的端口。"
+      ],
+      "修复": [
+        "Windows 10.0.26300 上新建、开机要等满 300 秒才失败：管理器看不到已经在运行的私有 adb server。安卓开好而 adb 连不上时，现在 60 秒内就报出原因；补全组件挪目录被安全软件占着时先重试，再改用复制。（[#172](https://github.com/ModAVD/ModAVD/issues/172)）"
+      ]
+    }
+  },
+  {
+    "version": "v0.39.0",
+    "build": 39,
+    "min_automas": "5.7.0",
+    "changes": {
+      "新增": [
+        "World of Airports 3.7.3（新版 Unity 6000.3、只有 arm64 版本）能跑了：管理器和命令行开机时多挂一个 ARM 转译层补丁，客体 Vulkan 驱动补丁多修一处；按实例的实验开关「报告 GLES 3.2」让 Play 商店能装上。（[#131](https://github.com/ModAVD/ModAVD/issues/131)）",
+        "包里多了截图库 extras\\modavd_extras.dll（[ModAVDExtras](https://github.com/ModAVD/ModAVDExtras) v0.1.1）：自动化工具可以从根目录的 extras\\ 载入它，直接读模拟器共享的画面，不经 adb。MAA、AUTO-MAS 还没有接入，现在的截图方式照旧能用。"
+      ],
+      "变更": [
+        "模拟器重新编译（mas-38 到 mas-39）：Windows 上一次读写的多段缓冲首尾相接时，直接一次读写，不再先复制或逐段调用（[#126](https://github.com/ModAVD/ModAVD/pull/126)）；gfxstream、Crashpad 没变。",
+        "包里的管理器和命令行升到 0.6.0，详见 [ModAVDManager 的 Release](https://github.com/ModAVD/ModAVDManager/releases)；开机进度里的「客体 Vulkan 修复」改叫「客体库补丁」。"
+      ],
+      "修复": [
+        "不用永久 cache 时（disk.cachePartition=no 或 -no-cache），正常关机后临时目录里不再留下 cache 的 .qcow2 写层。（[#123](https://github.com/ModAVD/ModAVD/pull/123)）",
+        "实例的 config.ini 读不到或没写 abi.type 时，客体 Vulkan 驱动补丁不再被跳过。（[#130](https://github.com/ModAVD/ModAVD/issues/130)）"
+      ],
+      "说明": [
+        "「报告 GLES 3.2」只改报给应用的版本，实际渲染还是 GLES 3.1：走 Vulkan 的游戏能用，真要 GLES 3.2 渲染的应用装得上、打不开。默认关，只在要用的实例上开，有问题先关掉；真正支持 GLES 3.2 由 [#152](https://github.com/ModAVD/ModAVD/issues/152) 跟着。",
+        "这次的磁盘读写改动没有让明日方舟下资源变快（回归里约 8.9 MB/s，和以前差不多），下载慢的问题还在查。（[#35](https://github.com/ModAVD/ModAVD/issues/35)）"
+      ]
+    }
+  },
+  {
     "version": "v0.38.2",
     "build": 38,
     "min_automas": "5.7.0",
@@ -39,19 +587,16 @@
       "变更": [
         "模拟器重新编译（mas-37 到 mas-38），同步了上游 gfxstream 的一批改动。",
         "窗口标题改成实例名；精简窗口自己画标题栏，右边是 ◁ ○ − ×（返回、桌面、最小化、关机），画面右侧那一列去掉了，也不再有最大化。（[#58](https://github.com/ModAVD/ModAVD/issues/58)、[#59](https://github.com/ModAVD/ModAVD/issues/59)）",
-        "write-combined 内存仍默认按 cached 分配，改用上游 gfxstream 的写法，行为不变。（[#37](https://github.com/ModAVD/ModAVD/issues/37)）",
         "包里的管理器和命令行升到 0.4.0，详见 [ModAVDManager 的 Release](https://github.com/ModAVD/ModAVDManager/releases)；新建实例默认 1080p；正在新建的实例 stop 默认提示忙（[#103](https://github.com/ModAVD/ModAVD/issues/103)）；exFAT / FAT32 上的根目录不能自动换包，请手动下载整包。"
       ],
       "修复": [
         "点 × 改走安卓自己的正常关机（先 sync 再关机），前台应用会先收到关机通知；暂停中的实例先恢复再关。（[#60](https://github.com/ModAVD/ModAVD/issues/60)）",
         "图形：游戏进程退出后按进程回收 EGL 资源（[#38](https://github.com/ModAVD/ModAVD/issues/38)）；ASTC / ETC2 压缩纹理能正确解压，没有原生 ASTC 的显卡上不再花屏或全黑（[#39](https://github.com/ModAVD/ModAVD/issues/39)）；游戏进程被杀后渲染线程不再一直等它，不会因此卡死整台模拟器（[#40](https://github.com/ModAVD/ModAVD/issues/40)）。",
         "FAT32 / exFAT 上首次建数据盘按实际需要的空间检查，不再固定要上限的 1.2 倍。（[#3](https://github.com/ModAVD/ModAVD/issues/3)）",
-        "加载快照、手动开 CUDA 硬解 VPX 时的几处媒体解码问题修了（默认配置碰不到）。（[#43](https://github.com/ModAVD/ModAVD/issues/43)）",
         "整个根目录搬走以后，装过执行桥的实例也能开机了；老实例先在原位置用新版开关机一次再搬。（[#99](https://github.com/ModAVD/ModAVD/issues/99)）"
       ],
       "说明": [
-        "点 × 以后模拟器进程还会在后台跑一会儿（通常几秒到十几秒，最长约半分钟），请不要结束它。",
-        "FAT32 / exFAT 卷上新的首次建盘空间检查还没实测，只有单元测试；碰到问题请新开 issue。"
+        "点 × 以后模拟器进程还会在后台跑一会儿（通常几秒到十几秒，最长约半分钟），请不要结束它。"
       ]
     }
   },
@@ -72,69 +617,6 @@
       ],
       "说明": [
         "升级后打开管理器，窗口出来以后会在后台删掉管理器旧的浏览器配置目录 %LOCALAPPDATA%\\ModAVD\\ui-edge；同一台电脑上还开着旧版管理器时先跳过，下次打开再删。里面是以前同步进去的收藏夹、历史记录和密码的副本，你自己的 Edge 和 Microsoft 账户里的数据不受影响。（[#90](https://github.com/ModAVD/ModAVD/issues/90)）"
-      ]
-    }
-  },
-  {
-    "version": "v0.37.0",
-    "build": 37,
-    "min_automas": "5.7.0",
-    "changes": {
-      "新增": [
-        "《如鸢》国服（com.lingxigames.yuan.cn）能跑了：执行桥的名单加上了它，并且保护转译层自己发起的 vfork / clone，冷启动不再卡死。修复时在测试实例上连续冷启动 20 次都正常，MaaYuan 的日常任务也能跑；这一版的发布前回归没有单独测《如鸢》。（[#20](https://github.com/ModAVD/ModAVD/issues/20)、[#25](https://github.com/ModAVD/ModAVD/pull/25)）",
-        "用管理器 ModAVD.exe 或命令行 tools\\modavd.exe 新建实例时，会在后台不弹窗口地开一次机，把首次设置、执行桥和宿主输入法都装好再正常关机，才算新建完成；之后第一次开机和平常一样快。新建过程中实例显示为「新建中」，带按实际做完的步骤算的百分比，AUTO-MAS 发起的新建在管理器里也看得到；中途失败的，在管理器里点「重试初始化」接着做完。",
-        "管理器里的「开机」一律带窗口，去掉了「重启」和「显示窗口 / 隐藏窗口」；命令行去掉了 restart，改用先 stop 再 start。实例开着时不再切换有窗口 / 无窗口：命令行要的开机方式和它现在不一样时会报错，不再悄悄接管或重启。",
-        "命令行 tools\\modavd.exe 多了 components（补全组件：下载 adb 和系统镜像）、collect-info（收集问题信息）、report-config（复制配置信息）三个命令，做的事和包里同名的 .bat 一样；还有 update，可以从 GitHub 或 Mirror 酱更新整个 ModAVD 包。"
-      ],
-      "变更": [
-        "L3 缓存分大小两组的处理器（例如 7950X3D）上，多开时按各组还空着的核数给新实例选组，不再全都挤在大 L3 那组；只开一台时和以前一样。下载时模拟器的忙等循环数按宿主的余量设上限，几台同时下载不会把一组核心占满；逻辑核数不到实例核数两倍的电脑上，只开一台时下载会比以前慢一些。（[#34](https://github.com/ModAVD/ModAVD/issues/34)）",
-        "包里的管理器 ModAVD.exe 和命令行 tools\\modavd.exe 从 0.1.0 升到 0.3.0，各版的改动见 [ModAVDManager 的 Release](https://github.com/ModAVD/ModAVDManager/releases)。",
-        "模拟器窗口的侧边栏只留下 −、×、◁、○，去掉了没用的电源键和音量键（实例本来就不出声音）。Windows 上 −、× 在系统标题栏上，◁、○ 在画面右侧和画面等高的一列里、贴着底边，提示是「返回」「主页」。设了环境变量 ANDROID_EMU_FULL_TOOLBAR=1 的照旧显示完整的官方工具栏，行为和以前一样。（[#32](https://github.com/ModAVD/ModAVD/issues/32)）"
-      ],
-      "修复": [
-        "点模拟器窗口的 × 不再等于直接断电：窗口马上消失，安卓在后台正常关机；15 秒内没关完，先把数据写回磁盘再退出。以前点 × 时游戏最后几秒写的文件可能丢失或变成 0 字节。Alt+F4 和任务栏的「关闭窗口」走同一条路。（[#32](https://github.com/ModAVD/ModAVD/issues/32)）",
-        "《阴阳师》等只有 arm64 版本的游戏冷启动时偶尔卡住：执行桥现在也保护转译层自己发起的 vfork / clone，子进程不会再卡在转译层的内部锁上。装过执行桥的实例，升级后第一次用管理器或命令行开机时会自动换上新的执行桥。（[#25](https://github.com/ModAVD/ModAVD/pull/25)）",
-        "宿主输入法一次提交的长文字，要么整段送进安卓，要么整段不送，不会再只送进前半段。（[#17](https://github.com/ModAVD/ModAVD/pull/17)）",
-        "老实例第一次开机把数据盘从 ext4 转成 qcow2 时，转换失败会保留原来的镜像、照常开机，不会再用转了一半的文件换掉原盘。（[#11](https://github.com/ModAVD/ModAVD/pull/11)）",
-        "用管理器或命令行开机时，等 /sdcard 真能写进文件再返回；以前刚开完机马上往 /sdcard 写文件可能失败。",
-        "图形：同步读回画面失败时，不再把旧画面当成新的一帧交给截图和录屏。（[#12](https://github.com/ModAVD/ModAVD/pull/12)）",
-        "图形：按需增长的暂存缓冲按缓冲本身的大小判断够不够用；以前驱动多分配了一点内存时，略超出缓冲大小的请求也会被当成够用。（[#10](https://github.com/ModAVD/ModAVD/pull/10)）",
-        "磁盘读写在非缓存模式下保持缓冲区对齐，读出错时如实报错，不再当成读到了文件末尾。默认配置不走这条路。（[#9](https://github.com/ModAVD/ModAVD/pull/9)）"
-      ],
-      "说明": [
-        "点 × 以后，模拟器进程还会在后台运行 5–20 秒（安卓在关机），任务管理器里还能看到它，请不要结束它。这段时间里用管理器或命令行重开同一台，会等它关完再开机。",
-        "Windows 标题栏上会多出一个灰色、点不了的最大化按钮，× 的悬停提示是系统的「关闭」；以后改成自己画标题栏（[#58](https://github.com/ModAVD/ModAVD/issues/58)）。没有窗口的实例（例如 AUTO-MAS 后台运行的）不受这次改动影响。"
-      ]
-    }
-  },
-  {
-    "version": "v0.36.0",
-    "build": 36,
-    "min_automas": "5.7.0",
-    "changes": {
-      "新增": [
-        "只有 arm64 版本、带加固的游戏可以跑起来了（先验的是《阴阳师》）：包里多了一个执行桥，装进实例以后，游戏加固库装在系统库里的钩子能正确执行并返回。不修改游戏的任何文件，也不修改安卓自带的转译层。",
-        "执行桥不用自己装：用管理器 ModAVD.exe 或命令行 tools\\modavd.exe 开机时，实例会自动装上（新建的和已有的都一样，第一次要多关机再开机一两次，约 1–2 分钟）。只用 AUTO-MAS 开机的实例暂时不会自动装，用管理器开一次机就装上。装过桥的实例照常用 AUTO-MAS 开机，桥一直在。",
-        "执行桥只对《阴阳师》的各渠道包生效：官服、雷电 / MuMu 下载的官服、bilibili、华为、OPPO、vivo、应用宝。别的应用一启动就回到原来的转译层，和没装桥一样。",
-        "包根多了实例管理器 ModAVD.exe（双击打开，新建、设置、开关实例，看画面、装 APK、看日志）和命令行 tools\\modavd.exe（也能当 MCP 服务器给 AI 助手用）。和 AUTO-MAS 管的是同一批实例。",
-        "数据盘可以改大，游戏数据不动：用命令行 tools\\modavd.exe 的 set 命令（modavd help set 看用法），下次开机生效，只能改大。",
-        "用管理器 ModAVD.exe 或命令行 tools\\modavd.exe 开机的实例，会自动装上宿主输入法并设成默认输入法：在模拟器窗口里点到输入框，就能直接用 Windows 输入法打中文等文字。默认输入法只在第一次装好时改一次，而且只替换镜像自带的键盘，之后换成别的输入法不会被改回。用 AUTO-MAS 开机的实例暂时不会自动装。",
-        "装了执行桥的实例，图形命令改走共享内存（asg）传给电脑显卡，不再经内核管道逐条写入：《阴阳师》庭院从 44–48 fps 提到 60 fps，战斗约 57 fps。装桥后下次冷启动生效，卸桥时改回；别的实例不变。"
-      ],
-      "变更": [
-        "以后新建的实例少占约 0.7 GB 磁盘：建数据盘时 inode 最多 1,048,576 个，64 GB 分区的 inode 表从 1024 MiB 降到 256 MiB。已有实例不变。（[#6](https://github.com/ModAVD/ModAVD/issues/6)）",
-        "ModAVD 自己的程序和随包脚本（管理器、命令行、arm64 执行桥、宿主输入法、补全组件和问题收集等脚本）都按 AGPL-3.0-or-later 发布（随包脚本以前是 Apache-2.0），源码在 [ModAVDManager](https://github.com/ModAVD/ModAVDManager)、[ModAVDHostIME](https://github.com/ModAVD/ModAVDHostIME) 两个仓库和 ModAVD 仓库的 [package](https://github.com/ModAVD/ModAVD/tree/main/package)、[bridge](https://github.com/ModAVD/ModAVD/tree/main/bridge) 目录，这一版的源码也都在 Release 的附件里。"
-      ],
-      "修复": [
-        "以后按 16 GB 建的数据盘可以完整地改大。之前的版本按 16 GB 及以下建的盘结构有缺陷，只能改到约 30 GB。",
-        "修好模拟器偶尔整个退出的问题：adb 断开又重连的那一下（例如实例重启后），模拟器注销网络监听时可能读到空指针而崩溃。这是官方模拟器代码里的问题，以前的版本都有，发版前回归里遇到一次。"
-      ],
-      "说明": [
-        "退回更早的版本之前，请先在装过桥的实例上把桥卸掉，见「怎么更新」。不先卸可能让那台实例跑不了任何只有 arm64 版本的应用，而且界面上看不出来。",
-        "arm64 执行桥只在《阴阳师》官服上实测过；其他渠道包是同一个游戏、同一套加固，一并放进了名单。其它只有 arm64 版本的游戏机理相同，要逐个验证后才会加进清单。",
-        "0.36.0 之前按 16 GB 及以下建的实例，数据盘只能改到约 30 GB，更大要新建实例再搬游戏。管理器的设置里还没有数据盘大小这一项，要用命令行改。",
-        "装了宿主输入法的实例带窗口时，应用自己收起输入框以后（例如聊天框点「发送」后输入框消失），窗口仍停在打字状态，键盘上的字母、数字键不会传给游戏；回一下桌面再切回来即可恢复。",
-        "《阴阳师》走菜单（探索、御魂选层等）约 44 fps，进出战斗读条时会停顿 1 秒上下：这是游戏主逻辑在 arm64 转译下的开销，不是显卡或磁盘。同一台电脑上开着别的模拟器时更明显（实测同机三台模拟器挂机时庭院和战斗约 50 fps）。"
       ]
     }
   }

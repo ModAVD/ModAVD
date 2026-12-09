@@ -1,0 +1,63 @@
+From c3d74bb4f705e1816e9eef818f3ba20561247f37 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Fri, 27 Nov 2026 11:00:42 +0100
+Subject: [PATCH 119/153] MAS local: keep idle block I/O pool workers on
+ Windows
+
+The committed memory of the emulator process crept up over a session.
+The NVIDIA OpenGL driver (nvoglv64.dll 32.0.16.1088, which carries its
+own mimalloc) leaves a 72 KiB per-thread heap behind for every thread
+that exits in the process, and never gives it back. In a 37 minute run
+545 such heaps piled up, and 487 of them came from the workers of the
+block layer thread pool: a worker that waits 10 s without a request
+exits (qemu_sem_timedwait(&pool->sem, 10000) times out with an empty
+queue), and the next burst of disk I/O starts a new one. On Windows
+all file I/O goes through this pool (file-win32.c submits each request
+with thread_pool_submit_aio()), so workers came and went all day long.
+
+On Windows an idle worker now waits on the semaphore without a time
+limit and stays until the pool is freed. Nothing else changes: a
+submit still spawns a worker only when none is idle and cur_threads is
+below max_threads, and thread_pool_free() sets stopping and posts the
+semaphore once per live worker, so each one wakes, sees stopping and
+exits through the same path as before. Other hosts keep the 10 s
+timeout.
+
+The cost is that up to max_threads (64 on 64-bit Windows) idle workers
+stay for the life of the pool instead of going after 10 s; each holds
+only its stack.
+
+Test: none in the build (test-thread-pool is listed in TEST_NEED_QEMU
+in qemu-test.cmake, which is not built).
+
+Refs ModAVD/ModAVD#257
+
+Change-Id: I83a5bf95cee84810a947c3d9296bbd1f152c71e6
+---
+ util/thread-pool.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/util/thread-pool.c b/util/thread-pool.c
+index 99da794eb..7250fd792 100644
+--- a/util/thread-pool.c
++++ b/util/thread-pool.c
+@@ -89,7 +89,19 @@ static void *worker_thread(void *opaque)
+         do {
+             pool->idle_threads++;
+             qemu_mutex_unlock(&pool->lock);
++#ifdef _WIN32
++            /* MAS local: idle workers stay instead of exiting after 10 s.
++             * Some GL drivers leave a per-thread heap behind for every
++             * thread that exits, and I/O comes in bursts, so the pool
++             * would start and end workers all day long.  The cost is
++             * up to max_threads idle threads; thread_pool_free() still
++             * wakes each of them through the semaphore to stop.
++             */
++            qemu_sem_wait(&pool->sem);
++            ret = 0;
++#else
+             ret = qemu_sem_timedwait(&pool->sem, 10000);
++#endif
+             qemu_mutex_lock(&pool->lock);
+             pool->idle_threads--;
+         } while (ret == -1 && !QTAILQ_EMPTY(&pool->request_list));

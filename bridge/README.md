@@ -1,8 +1,12 @@
 # arm64 执行桥
 
-让只有 arm64 版本、带加固的游戏（《阴阳师》各渠道包、《如鸢》国服）能在 ModAVD 的 x86_64 系统镜像上跑起来。执行桥从 0.36.0 起随 Release 主包提供，装在 `sdk\emulator\resources\modavd\`；用 ModAVD 管理器或命令行开机时自动装进实例。《如鸢》的 raw clone 保护由本 PR 新增，以合并后首次包含该改动的 Release 为发布起点；这里不预告尚未发布的版本号。
+**简体中文** | [English](README.en.md)
 
-**不修改、不打补丁、不绕过游戏或它的加固库，也不干预任何完整性或防篡改校验。** 这是转译层的兼容性工程：让游戏自己装的钩子正确执行并返回。Intel Houdini 本来就是这么做的，同一个游戏在 Houdini 上就能跑。Google 的转译层二进制我们一个字节都不改。
+<!-- README.md 和 README.en.md 逐节对应：改了其中一份，请在同一个 PR 里把另一份也改了。 -->
+
+让只有 arm64 版本、带加固的游戏（《阴阳师》各渠道包、《如鸢》国服）能在 ModAVD 的 x86_64 系统镜像上跑起来。执行桥从 0.36.0 起随 Release 主包提供，装在 `sdk\emulator\resources\modavd\`；用 ModAVD 管理器或命令行开机时自动装进实例。《如鸢》国服的 raw clone 保护从第一个包含它的 Release 起提供。
+
+**不修改、不打补丁、不绕过游戏或它的加固库，也不干预任何完整性或防篡改校验。** 这是转译层的兼容性工程：让游戏自己装的钩子正确执行并返回。Intel Houdini 本来就是这么做的，同一个游戏在 Houdini 上就能跑。执行桥本身不改 Google 的转译层。管理器开机后另外把一份在本机生成的补丁副本挂到原路径上，只改提示类指令（SEVL、SEV、WFE、WFI）的解码，镜像文件不动，改过的二进制不分发。
 
 ## 为什么会崩
 
@@ -36,7 +40,7 @@ Google 的 native bridge 让 ART 和系统库保持原生 x86_64，只转译应�
 
 预检保存和恢复入口 errno；naked 入口保存六个 GP 参数和 RAX/AL，检查返回后还原原 RSP。unsafe 分支随后直接尾跳原 syscall，原 clone 返回时不经过伴生库的 C++ 尾声。关闭保护时也直接尾跳。
 
-本 API 34 镜像实测区分两路。普通 ARM64 guest libc `fork()` 的公共符号归属 `/system/lib64/arm64/libc.so`，其内部 `__clone_for_fork` 经 Google `libndk_translation_proxy_libc.so` 的 thunk 调宿主 Bionic `fork()`，子进程再重置当前 guest thread。精确 proxy 的静态调用链与独立 host-atfork 父回调标记一致；这条路使用 `pthread_atfork` 的 prepare/parent/child，不套 raw clone 的 loader callback。公共 fork 的 dladdr 归属本身不能证明内部分流。显式 guest `SYS_clone` 则可走转译层 syscall GOT：本次增加的是该路对安全 tid 输出的 SETTID 覆盖，包括 `0x1200011`（CHILD_SETTID、CHILD_CLEARTID、SIGCHLD）及带 PARENT_SETTID 的 `0x1300011`。不能把普通导入 fork 的成功计为 raw GOT 覆盖，其他镜像或输出地址也不能仅由本次结果推断。
+本 API 34 镜像实测区分两路。普通 ARM64 guest libc `fork()` 的公共符号归属 `/system/lib64/arm64/libc.so`，其内部 `__clone_for_fork` 经 Google `libndk_translation_proxy_libc.so` 的 thunk 调宿主 Bionic `fork()`，子进程再重置当前 guest thread。精确 proxy 的静态调用链与独立 host-atfork 父回调标记一致；这条路使用 `pthread_atfork` 的 prepare/parent/child；伴生库另把 proxy 的 `fork@LIBC` GOT 槽接到一层包装上，让宿主 `fork()` 也在 loader callback 里发出（见下文）。公共 fork 的 dladdr 归属本身不能证明内部分流。显式 guest `SYS_clone` 则可走转译层 syscall GOT：本次增加的是该路对安全 tid 输出的 SETTID 覆盖，包括 `0x1200011`（CHILD_SETTID、CHILD_CLEARTID、SIGCHLD）及带 PARENT_SETTID 的 `0x1300011`。不能把普通导入 fork 的成功计为 raw GOT 覆盖，其他镜像或输出地址也不能仅由本次结果推断。
 
 保护的三把转译锁分别属于默认 code pool、TranslationCache 和子进程重置需要的 thread table。偏移只对经过 build-id 核对的 API 34 转译层启用，未知版本不使用这些偏移。GOT 安装在公开 loader 作用域内序列化，重入、detach 和已安装状态再次检查；syscall 原值先于 wrapper 发布，并明确拒绝将 wrapper 自身保存为原值。
 
@@ -44,7 +48,13 @@ Google 的 native bridge 让 ART 和系统库保持原生 x86_64，只转译应�
 
 保护先在三锁下确认缓存静止：进行中计数必须为 0，主 map 的每个实际 dispatch slot 都不能是上述三种入口。取锁忙和 cache Busy 分开返回；Busy 时先释放本次三锁、退出 loader callback，再短暂 nanosleep 给 worker 收尾，然后重试。结构或 stub 无法判定是 Unknown：持三锁时永久关闭本进程的新 guard admission，退出锁和 loader 后明确告警，本次立即执行未保护原调用，不再重复扫描 Unknown，也不自动重新启用。已持锁者的 owner/held 和已初始化指针不会被禁用动作改写。主 map 的只读布局及 stub 符号由精确 API 34 build-id `553ba82b76bb5a11fd1d67b2c7e01b75` 限定，实例地址与 TranslationCache mutex 交叉核对；符号缺失不启用。宿主 Bionic fork prepare 使用相同完整条件。父子进程都不改写缓存；子进程包括超时回退分支都执行 ForkChild，释放它继承的 guard 锁，父分支只释放本线程取得的锁。释放时在 unlock 前清 held/owner，避免清掉下一位持锁者的新状态。
 
-另一轮冷启动还复现了子进程在 `ResetAllExecRegions` 的 `dlopen` 中等待继承的 linker 互斥锁。raw clone 保护因此先进入公开的 `dl_iterate_phdr`，利用它在 callback 期间持有的 linker 递归锁，再在 callback 内仅尝试一次三把转译锁及缓存检查。失败就立即释放已取得的转译锁、退出 callback，让等待 loader 的转译线程可以继续，随后在外层重试；成功才发出原 raw clone。父子进程都先退出 callback，正常释放本次新增的一层 linker 锁，再执行 `ForkParent` / `ForkChild`。这个子集保留原宿主缓存 tid，满足 linker 递归解锁的 owner 检查；不会清空或重建 linker 的内部锁。普通 Bionic `fork()` 仍用原 `pthread_atfork` 路径，不套这个 callback。
+另一轮冷启动还复现了子进程在 `ResetAllExecRegions` 的 `dlopen` 中等待继承的 linker 互斥锁。raw clone 保护因此先进入公开的 `dl_iterate_phdr`，利用它在 callback 期间持有的 linker 递归锁，再在 callback 内仅尝试一次三把转译锁及缓存检查。失败就立即释放已取得的转译锁、退出 callback，让等待 loader 的转译线程可以继续，随后在外层重试；成功才发出原 raw clone。父子进程都先退出 callback，正常释放本次新增的一层 linker 锁，再执行 `ForkParent` / `ForkChild`。这个子集保留原宿主缓存 tid，满足 linker 递归解锁的 owner 检查；不会清空或重建 linker 的内部锁。
+
+普通 guest `fork()` 走的宿主 Bionic `fork()` 原来只带三把转译锁、不带 linker 锁：fork 那一刻别的线程在 dlopen 或 `dl_iterate_phdr` 里，子进程就继承一把被占着的 linker 锁，卡在 `ResetAllExecRegions` 的 dlopen 上（[Issue #102](https://github.com/ModAVD/ModAVD/issues/102) 的 ①）。现在 proxy 的 `fork@LIBC` 槽指向一层包装，也套上面的 callback：在 callback 里只尝试一次三把转译锁和缓存检查，成功才调真正的 `fork()`；prepare 看到本线程已经持有这三把锁就不再取，parent / child 回调照原样释放。拿不到锁时和 raw clone 一样退出 callback、在外层退让重试；200 ms 预算用完或保护已关闭，就照旧直接调 `fork()`，由 prepare 自己再试。锁序是先 linker 锁、后 `fork()` 里的 atfork 列表锁；Bionic 自己在 dlopen 时库的构造函数注册 atfork 回调、dlclose 时 `__cxa_finalize` 注销回调，也都是这个顺序，所以进 linker 的 atfork prepare / parent 回调本来就会和并发的 dlopen / dlclose 死锁；在 guest_fork fixture 进程里枚举到的宿主回调（scudo、arc4random、libbinder、伴生库自己的）都不进 linker。
+
+和 raw clone 不同的是，`fork()` 会让内核把子进程的新 tid 写进线程的缓存 tid（`CLONE_CHILD_SETTID`），而 linker 递归锁按缓存 tid 核对主人，对不上就解不开、锁留在子进程里（fixture 上实测：子进程随后卡在下一次 dlopen）。所以子进程里缓存 tid 先临时写回父线程的值，解完这一层 linker 锁再改回自己的。写回由伴生库构造函数里注册的 atfork child 回调做，它排在 Bionic 自己的回调之后、后加载库的回调之前，所以后面进 linker 的 child 回调能递归拿锁、不会等自己；写回期间屏蔽异步信号。缓存 tid 的位置（`pthread_internal_t::tid`，紧跟两个链表指针）只在核对过的宿主 libc / linker build-id 上启用（其他构建不套包装），每次使用前还和内核 tid 核对，对不上就照旧直接 `fork()`。
+
+raw clone 不经过 Bionic `fork()`，原来也就没有它在子进程里关 fdsan 的那一步（AOSP `libc/bionic/fork.cpp`：`android_fdsan_set_error_level(ANDROID_FDSAN_ERROR_LEVEL_DISABLED)`）。内核先复制 fd 表、后复制内存，这期间别的父线程新开的 fd 在子进程里是关着的，fdsan 表里却记着主人；子进程的 linker 打开库文件复用这个号、用完 close，就被 fdsan abort（Issue #102 的 ②）。现在受保护 raw clone 的子进程分支也先把 fdsan 报错级别设成关闭，再 `ForkChild`；子进程本来马上就 exec。带 `CLONE_FILES`（和父进程共用 fd 表）的没有这个空档，fdsan 保持原样。tid 输出检查不通过、直接尾跳原调用的那一路不经过这里。
 
 其余系统调用经 x86_64 汇编尾跳原样转发，保留零到六个可变参数、64 位返回值和 errno；受保护 clone 使用其原始五个参数。名单外应用撤回全部五个 GOT 槽。没有修改 Google 二进制或游戏文件，也没有改变 clone 标志和参数。父线程在 `CLONE_VFORK` 等待子进程期间仍持有 linker 和三把转译锁，需要这些锁的父线程会暂停；子进程若卡在其他未覆盖的资源上，可能扩大到整个进程停顿。原 200 ms 预算限制取锁或 cache Busy 的重试，超时告警并执行未保护原调用，原挂起风险仍在；公开 `dl_iterate_phdr` 等待 linker 本身是阻塞的，所以整个保护函数没有 200 ms 硬上限。
 
@@ -111,7 +121,7 @@ pwsh -File bridge\scripts\build-nbshim.ps1 [-OutDir <目录>]
 
 ## 装进实例
 
-- **0.36.0 起不用自己装**：用 ModAVD 管理器 `ModAVD.exe` 或命令行 `tools\modavd.exe start` 开机时，新建的和已有的实例都会自动带好桥：开机前放上开机标记，开机流程做完后桥还没装就装上，没生效就关机冷启动（不在客体里热重启），最多三轮。第一次开机要多 1–2 分钟。装好以后照常用 AUTO-MAS 开机，桥一直在。
+- **0.36.0 起不用自己装**：用 ModAVD 管理器 `ModAVD.exe` 或命令行 `tools\modavd.exe start` 开机时，新建的和已有的实例都会自动带好桥：开机前放上开机标记，开机流程做完后桥还没装就装上，没生效就关机冷启动（不在客体里热重启），最多三轮。第一次开机要多 1–2 分钟。装好以后照常开机就行（管理器、命令行或 AUTO-MAS 都可以），桥一直在。
 - 只用 AUTO-MAS 开机、从没用管理器开过的实例，这一版还不会自动装：用管理器把它开一次机就行。
 - 不想要桥：新建时用 `tools\modavd.exe create --no-bridge`，或者对已有实例运行 `tools\modavd.exe bridge <编号> uninstall`，之后开机都不再自动装（再 `install` 就恢复）；`start --no-bridge` 只管这一次。只读检查用 `bridge <编号> verify`（实例要开着）。
 - **退回 0.36.0 以前的版本之前，先在每一台实例上运行一次 `tools\modavd.exe bridge <编号> uninstall`**，看到结果是「没装」再换包。不先卸就退版，那台实例可能变成系统属性指着一个已经不存在的库，所有只有 arm64 版本的应用都跑不起来，界面上也看不出来。

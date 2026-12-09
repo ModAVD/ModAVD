@@ -1,0 +1,152 @@
+From a39cac72d1989df0bb1b1ccc9754442fe23bf737 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 23:22:16 +0100
+Subject: [PATCH 090/104] MAS local: stream buffers: failed shrink, normal
+ size, leak on bad_alloc
+
+Three small things from the review of the large-buffer changes:
+
+- ReadBuffer: when the smaller buffer for a shrink cannot be allocated
+  (commit nearly used up), the large buffer was kept, but getData()
+  tried again and logged "Failed to alloc" on every call, possibly
+  hundreds of lines a second. A failed shrink is now logged once per
+  buffer, as a warning, and the next try is 2 s (kLargeHoldUs) later.
+  A failed grow is an error as before.
+- ReadBuffer::growSize() set the normal size before the allocation; on
+  failure it was left bigger than the buffer. getData() now records it
+  after reallocate() succeeded. No effect in practice (a failed grow
+  ends the render thread), only the state stays consistent.
+- BumpPool: a large allocation was malloc'ed before its pointer was
+  added to the list, so a bad_alloc from push_back leaked the block.
+  The list now reserves room first.
+
+Test: read_buffer_unittests 17/17 and bump_pool_unittests 16/16 still
+pass (a failed malloc is not simulated there); the mutation "grown
+normal size not recorded" is caught.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Ifc1d01beb7b3e930c40388c0165ed788a924e7e9
+---
+ common/base/include/gfxstream/BumpPool.h |  2 ++
+ host/read_buffer.cpp                     | 31 ++++++++++++++++++------
+ host/read_buffer.h                       |  7 ++++--
+ 3 files changed, 31 insertions(+), 9 deletions(-)
+
+diff --git a/common/base/include/gfxstream/BumpPool.h b/common/base/include/gfxstream/BumpPool.h
+index c5027ecd..83a121eb 100644
+--- a/common/base/include/gfxstream/BumpPool.h
++++ b/common/base/include/gfxstream/BumpPool.h
+@@ -90,6 +90,8 @@ public:
+             sizeof(uint64_t) * ((wantedSize + padding) / (sizeof(uint64_t)));
+ 
+         if (mLargeAllocThreshold && wantedSizeRoundedUp > mLargeAllocThreshold) {
++            // Room for the entry first, so a bad_alloc cannot leak the block.
++            mLargePtrs.reserve(mLargePtrs.size() + 1);
+             if (mLargePtrs.empty()) {
+                 noteLargeGeneration();
+             }
+diff --git a/host/read_buffer.cpp b/host/read_buffer.cpp
+index 0388fc31..4d6b7be3 100644
+--- a/host/read_buffer.cpp
++++ b/host/read_buffer.cpp
+@@ -75,11 +75,22 @@ void ReadBuffer::setNeededFreeTailSize(size_t size) {
+     m_neededFreeTailSize = size;
+ }
+ 
+-bool ReadBuffer::reallocate(size_t newSize) {
++bool ReadBuffer::reallocate(size_t newSize, bool shrink) {
+     assert(newSize >= m_validData);
+     const auto new_buf = (unsigned char*)malloc(newSize);
+     if (!new_buf) {
+-        GFXSTREAM_ERROR("Failed to alloc %zu bytes for ReadBuffer\n", newSize);
++        if (!shrink) {
++            GFXSTREAM_ERROR("Failed to alloc %zu bytes for ReadBuffer\n", newSize);
++            return false;
++        }
++        // Keep using the large buffer and try again in kLargeHoldUs, instead
++        // of failing (and logging) on every getData() while memory is short.
++        if (!m_shrinkFailureLogged) {
++            m_shrinkFailureLogged = true;
++            GFXSTREAM_WARNING("MAS: readbuf cannot alloc %zu bytes to shrink to, keeping %zu",
++                              newSize, m_size);
++        }
++        m_holdUntilUs = m_nowUs() + kLargeHoldUs;
+         return false;
+     }
+     // One line (rate limited) when the buffer grows past, or comes back from,
+@@ -110,7 +121,8 @@ bool ReadBuffer::reallocate(size_t newSize) {
+     return true;
+ }
+ 
+-size_t ReadBuffer::growSize(size_t needed, size_t minSizeToRead) {
++size_t ReadBuffer::growSize(size_t needed, size_t minSizeToRead, bool* normal) {
++    *normal = false;
+     // The old rule: make sure we can fit at least two of the requested
+     // packets into the new buffer to minimize the reallocations and
+     // memmove()-ing stuff around.
+@@ -123,11 +135,11 @@ size_t ReadBuffer::growSize(size_t needed, size_t minSizeToRead) {
+         return doubled;
+     }
+     if (doubled <= kLargePacketThreshold) {
+-        m_normalSize = doubled;
++        *normal = true;
+         return doubled;
+     }
+     if (needed <= kLargePacketThreshold) {
+-        m_normalSize = kLargePacketThreshold;
++        *normal = true;
+         return kLargePacketThreshold;
+     }
+     // A large packet: just enough for it. m_normalSize stays, the buffer goes
+@@ -197,7 +209,7 @@ int ReadBuffer::getData(IOStream* stream, size_t minSize) {
+             normal = false;
+         }
+         // On failure the large buffer is kept and used as it is.
+-        if (target && target < m_size && reallocate(target) && normal) {
++        if (target && target < m_size && reallocate(target, /*shrink=*/true) && normal) {
+             m_normalSize = target;
+         }
+     }
+@@ -213,9 +225,14 @@ int ReadBuffer::getData(IOStream* stream, size_t minSize) {
+             memmove(m_buf, m_readPtr, m_validData);
+         } else {
+             // Not enough space even with moving, reallocate.
+-            if (!reallocate(growSize(needed, minSizeToRead))) {
++            bool normal = false;
++            const size_t target = growSize(needed, minSizeToRead, &normal);
++            if (!reallocate(target, /*shrink=*/false)) {
+                 return -1;
+             }
++            if (normal) {
++                m_normalSize = target;
++            }
+         }
+         // We can read more now, let's request it in case all data is ready
+         // for reading.
+diff --git a/host/read_buffer.h b/host/read_buffer.h
+index bc42ee38..9e8c8f6e 100644
+--- a/host/read_buffer.h
++++ b/host/read_buffer.h
+@@ -77,9 +77,11 @@ public:
+     void onSave(gfxstream::Stream* stream);
+ private:
+     // Moves the unconsumed data into a new buffer of |newSize| bytes.
+-    bool reallocate(size_t newSize);
++    // |shrink|: giving back a large buffer (a failure is not an error).
++    bool reallocate(size_t newSize, bool shrink);
+     // The size to grow to when the buffer has to hold |needed| bytes.
+-    size_t growSize(size_t needed, size_t minSizeToRead);
++    // |normal| is set when that size becomes the normal size once allocated.
++    size_t growSize(size_t needed, size_t minSizeToRead, bool* normal);
+     // A large packet (not seen before) is at the read pointer.
+     void noteLargePacket();
+     // Whether the large buffer is to be kept for now.
+@@ -104,6 +106,7 @@ private:
+     uint64_t m_lastLargeUs = 0;
+     // Keep the large buffer until then; 0 when not holding.
+     uint64_t m_holdUntilUs = 0;
++    bool m_shrinkFailureLogged = false;
+ };
+ 
+ }  // namespace host

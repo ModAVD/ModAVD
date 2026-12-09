@@ -13,6 +13,14 @@ Public License, version 3 or (at your option) any later version
   ModAVDHostIME/   the host input method components\modavd-ime.apk
                    (org.modavd.ime).
                    Public repository: https://github.com/ModAVD/ModAVDHostIME
+  ModAVDExtras/    the capture library extras\modavd_extras.dll (from 0.39.0)
+                   and the MuMu compatibility shell
+                   mumu-shim\shell\sdk\external_renderer_ipc.dll.
+                   Not AGPL: they are licensed under the GNU Lesser General Public
+                   License, version 3 or later (LGPL-3.0-or-later); the full
+                   texts are ModAVDExtras/LICENSE (LGPL-3.0) and
+                   ModAVDExtras/COPYING (GPL-3.0), see also ModAVDExtras/NOTICE.
+                   Public repository: https://github.com/ModAVD/ModAVDExtras
   ModAVD/bridge/   the arm64 execution bridge in sdk\emulator\resources\modavd
                    (libmodavd_bridge.so, libmodavd_gate.so, modavd_bridge.rc).
                    Public: https://github.com/ModAVD/ModAVD/tree/main/bridge
@@ -30,10 +38,9 @@ Exceptions and third-party parts:
     it is not built into ModAVD.exe or modavd.exe.
   - The icons ModAVDManager/cmd/modavd-gui/modavd.ico, rsrc_windows_amd64.syso
     (the same icon as a Windows resource) and the images in
-    ModAVDManager/internal/ui/web/assets/ are fan art of Eyjafjalla from
-    Arknights; the character is copyright Shanghai Hypergryph Network
-    Technology Co., Ltd. They are not covered by the AGPL or any other license
-    here, and no license to them is granted.
+    ModAVDManager/internal/ui/web/assets/ are ModAVD's own icon. They are not
+    covered by the AGPL or any other license here, and no license to them is
+    granted.
   - ModAVD/bridge/nbshim/jni/native_bridge_shim.cc declares the
     NativeBridgeCallbacks structure following AOSP libnativebridge's
     native_bridge.h (Apache License 2.0), so that libnativebridge and the
@@ -57,6 +64,12 @@ Copyright 2026 qiyinxi
                    公开仓库：https://github.com/ModAVD/ModAVDManager
   ModAVDHostIME/   宿主输入法 components\modavd-ime.apk（org.modavd.ime）。
                    公开仓库：https://github.com/ModAVD/ModAVDHostIME
+  ModAVDExtras/    截图库 extras\modavd_extras.dll（0.39.0 起）和 MuMu 兼容外壳
+                   mumu-shim\shell\sdk\external_renderer_ipc.dll。它们不是 AGPL，按 GNU Lesser
+                   General Public License 第 3 版或任何更新的版本授权（LGPL-3.0-or-later），
+                   全文是 ModAVDExtras/LICENSE（LGPL-3.0）和 ModAVDExtras/COPYING（GPL-3.0），
+                   另见 ModAVDExtras/NOTICE。
+                   公开仓库：https://github.com/ModAVD/ModAVDExtras
   ModAVD/bridge/   sdk\emulator\resources\modavd 里的 arm64 执行桥。
                    公开位置：https://github.com/ModAVD/ModAVD/tree/main/bridge
 
@@ -69,8 +82,8 @@ https://github.com/ModAVD/ModAVD/tree/main/package
   - ModAVDManager/internal/avd/testdata/instances_ref.py 复制自 AUTO-MAS，版权归
     AUTO-MAS 的作者，按 AGPL-3.0-or-later 许可；只供测试运行，不编进程序。
   - 管理器的图标（modavd.ico、rsrc_windows_amd64.syso 和 internal/ui/web/assets/
-    下的图片）是《明日方舟》艾雅法拉的同人创作，角色版权归上海鹰角网络所有，不在
-    AGPL 或这里任何其他许可证的范围内，也不授予任何许可。
+    下的图片）是 ModAVD 自己的图标，不在 AGPL 或这里任何其他许可证的范围内，也不
+    授予任何许可。
   - native_bridge_shim.cc 里的 NativeBridgeCallbacks 结构体按 AOSP libnativebridge
     的 native_bridge.h（Apache License 2.0）的布局声明。
   - libmodavd_gate.so 静态链接 NDK 的 LLVM libc++ / libc++abi（Apache-2.0 WITH

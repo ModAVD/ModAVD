@@ -1,0 +1,49 @@
+From 6d2413f65d87349e54c6ddb40565e98b1430d5b9 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Wed, 2 Dec 2026 15:18:28 +0100
+Subject: [PATCH 149/153] MAS local: crashreport: build the HangDetector tests
+ on Windows
+
+Upstream builds no crashreport test on Windows ("Windows tests have
+been disabled due to stability issues"). Add a target with only the
+HangDetector tests, android-emu-hangdetector_unittests, with the same
+dependencies as android-emu-crashreport-testing; the other crashreport
+tests stay off on Windows.
+
+Refs ModAVD/ModAVD#352
+
+Change-Id: Icfc0f9b8fcb0f2e1eb76678e6a9758106ca310f1
+---
+ android/emu/crashreport/CMakeLists.txt | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/android/emu/crashreport/CMakeLists.txt b/android/emu/crashreport/CMakeLists.txt
+index bad3e7a73..396b71440 100644
+--- a/android/emu/crashreport/CMakeLists.txt
++++ b/android/emu/crashreport/CMakeLists.txt
+@@ -159,6 +159,25 @@ android_add_executable(
+ android_upload_symbols(TARGET crash-me DIRECTORY ${ANDROID_SYMBOL_DIR})
+ if(WINDOWS_MSVC_X86_64)
+   message(WARNING "Windows tests have been disabled due to stability issues")
++  # MAS (ModAVD#352): the HangDetector tests on their own.
++  android_add_test(
++    TARGET android-emu-hangdetector_unittests
++    SRC android/crashreport/HangDetector_unittest.cpp
++    SOURCE_DIR test
++    DEPS android-emu-agents
++         android-emu-base
++         android-emu-base-headers
++         android-emu-base-process
++         android-emu-crashreport
++         android-emu-test-launcher
++         android-emu-utils
++         breakpad_common
++         breakpad_processor
++         crashpad_client
++         crashpad_handler_lib
++         nlohmann_json::nlohmann_json)
++  target_compile_options(android-emu-hangdetector_unittests
++                         PRIVATE -Wno-extern-c-compat)
+ else()
+   android_add_test(
+     TARGET android-emu-crashreport-testing

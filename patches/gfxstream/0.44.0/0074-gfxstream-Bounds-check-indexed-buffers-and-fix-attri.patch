@@ -1,0 +1,209 @@
+From d86da26255f0b0363b7aa7f45ab3738f320efb8d Mon Sep 17 00:00:00 2001
+From: sergiuferentz <sergiuferentz@google.com>
+Date: Wed, 14 Oct 2026 16:02:29 +0100
+Subject: [PATCH 074/104] gfxstream: Bounds-check indexed buffers and fix
+ attrib index off-by-one
+
+Bounds-check the index parameter in GLEScontext::getIndexedBuffer and
+TransformFeedbackData::getIndexedBuffer against the backing container size.
+
+Fix off-by-one '>' comparisons against kMaxVertexAttributes to '>='
+across GLEScontext and GLESv2Context so attribute index 16 does not
+access past the 16-element attribute vector.
+
+Bug: 509610810
+Test: bazel test @gfxstream//host:gfxstream_framebuffer_tests --test_filter=*GetIntegeriV*
+Change-Id: I1daf32e9b5f0881fed3bcd8ed6a5715891b509a6
+(cherry picked from commit 5d28884980bfc907ab990d93ec9ae4ca6d6bb4b6)
+---
+ host/frame_buffer_unittest.cpp                | 50 +++++++++++++++++++
+ .../gl/glestranslator/common/gles_context.cpp | 10 ++--
+ .../gles_v2/gles_v2_context.cpp               |  8 +--
+ .../glestranslator/gles_v2/gles_v31_imp.cpp   |  3 ++
+ .../gles_v2/transform_feedback_data.cpp       |  1 +
+ 5 files changed, 65 insertions(+), 7 deletions(-)
+
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index fe668231..b4c74878 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -1500,6 +1500,56 @@ TEST_F(FrameBufferTest, Gles1GetLightAndMaterialInvalidEnumDoesNotLeakStack) {
+     mFb->destroyEmulatedEglWindowSurface(surface);
+ }
+ 
++TEST_F(FrameBufferTest, Gles3GetIntegeriVAndVertexAttribMaxIndexBoundsChecked) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_1);
++    ASSERT_NE((HandleType)0, ctx);
++    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    ASSERT_NE((HandleType)0, surface);
++    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
++
++    auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
++    const GLenum kIndexedTargets[] = {
++        GL_TRANSFORM_FEEDBACK_BUFFER_BINDING,
++        GL_UNIFORM_BUFFER_BINDING,
++        GL_ATOMIC_COUNTER_BUFFER_BINDING,
++        GL_SHADER_STORAGE_BUFFER_BINDING,
++    };
++    for (GLenum target : kIndexedTargets) {
++        GLint val32 = -1;
++        gl2.glGetIntegeri_v(target, 0x7fffffffu, &val32);
++        EXPECT_EQ(0, val32);
++
++        GLint64 val64 = -1;
++        gl2.glGetInteger64i_v(target, 0x7fffffffu, &val64);
++        EXPECT_EQ(0, val64);
++    }
++
++    // Attribute index 16 (== kMaxVertexAttributes) must not index past the 16-element
++    // VAO attribute vector.
++    constexpr GLuint kOutOfBoundsAttrib = 16;
++    GLfloat verts[4] = {0.0f, 0.0f, 0.0f, 1.0f};
++    (void)gl2.glGetError();
++    gl2.glEnableVertexAttribArray(kOutOfBoundsAttrib);
++    EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.glGetError());
++    gl2.glDisableVertexAttribArray(kOutOfBoundsAttrib);
++    EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.glGetError());
++    gl2.glVertexAttribPointerData(&gl2, kOutOfBoundsAttrib, 4, GL_FLOAT, GL_FALSE, 0, verts,
++                                  sizeof(verts));
++    EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.glGetError());
++    gl2.glVertexAttribBinding(kOutOfBoundsAttrib, 0);
++    EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.glGetError());
++    gl2.glVertexAttribFormat(kOutOfBoundsAttrib, 4, GL_FLOAT, GL_FALSE, 0);
++    EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.glGetError());
++
++    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
++    mFb->destroyEmulatedEglContext(ctx);
++    mFb->destroyEmulatedEglWindowSurface(surface);
++}
++
+ }  // namespace
+ }  // namespace host
+ }  // namespace gfxstream
+diff --git a/host/gl/glestranslator/common/gles_context.cpp b/host/gl/glestranslator/common/gles_context.cpp
+index deebf9c2..2e3dc5f3 100644
+--- a/host/gl/glestranslator/common/gles_context.cpp
++++ b/host/gl/glestranslator/common/gles_context.cpp
+@@ -976,7 +976,7 @@ const GLvoid* GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsi
+         glesPointer = m_currVaoState[arrType];
+     } else {
+         uint32_t attribIndex = (uint32_t)arrType;
+-        if (attribIndex > kMaxVertexAttributes) return nullptr;
++        if (attribIndex >= kMaxVertexAttributes) return nullptr;
+         glesPointer = m_currVaoState.attribInfo().data() + (uint32_t)arrType;
+     }
+ 
+@@ -1001,7 +1001,7 @@ const GLvoid* GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsi
+         return  static_cast<const unsigned char*>(vbo->getData()) +  offset;
+     }
+     glesPointer->setArray(size,type,stride,data,dataSize,normalize,isInt);
+-    return data;
++    return glesPointer->getArrayData();
+ }
+ 
+ void GLEScontext::enableArr(GLenum arr,bool enable) {
+@@ -1015,7 +1015,7 @@ bool GLEScontext::isArrEnabled(GLenum arr) {
+     if (m_currVaoState.it->second.legacy) {
+         return m_currVaoState[arr]->isEnable();
+     } else {
+-        if ((uint32_t)arr > kMaxVertexAttributes) return false;
++        if ((uint32_t)arr >= kMaxVertexAttributes) return false;
+         return m_currVaoState.attribInfo()[(uint32_t)arr].isEnable();
+     }
+ }
+@@ -1466,12 +1466,16 @@ GLuint GLEScontext::getBuffer(GLenum target) {
+ GLuint GLEScontext::getIndexedBuffer(GLenum target, GLuint index) {
+     switch (target) {
+     case GL_UNIFORM_BUFFER:
++        if (index >= m_indexedUniformBuffers.size()) return 0;
+         return m_indexedUniformBuffers[index].buffer;
+     case GL_ATOMIC_COUNTER_BUFFER:
++        if (index >= m_indexedAtomicCounterBuffers.size()) return 0;
+         return m_indexedAtomicCounterBuffers[index].buffer;
+     case GL_SHADER_STORAGE_BUFFER:
++        if (index >= m_indexedShaderStorageBuffers.size()) return 0;
+         return m_indexedShaderStorageBuffers[index].buffer;
+     default:
++        if (index >= m_currVaoState.bufferBindings().size()) return 0;
+         return m_currVaoState.bufferBindings()[index].buffer;
+     }
+ }
+diff --git a/host/gl/glestranslator/gles_v2/gles_v2_context.cpp b/host/gl/glestranslator/gles_v2/gles_v2_context.cpp
+index 533d130c..8a2028a5 100644
+--- a/host/gl/glestranslator/gles_v2/gles_v2_context.cpp
++++ b/host/gl/glestranslator/gles_v2/gles_v2_context.cpp
+@@ -225,13 +225,13 @@ void GLESv2Context::addVertexArrayObject(GLuint array) {
+ 
+ void GLESv2Context::enableArr(GLenum arrType, bool enable) {
+     uint32_t index = (uint32_t)arrType;
+-    if (index > kMaxVertexAttributes) return;
++    if (index >= kMaxVertexAttributes) return;
+     m_currVaoState.attribInfo()[index].enable(enable);
+ }
+ 
+ const GLESpointer* GLESv2Context::getPointer(GLenum arrType) {
+     uint32_t index = (uint32_t)arrType;
+-    if (index > kMaxVertexAttributes) return nullptr;
++    if (index >= kMaxVertexAttributes) return nullptr;
+     return m_currVaoState.attribInfo().data() + index;
+ }
+ 
+@@ -750,13 +750,13 @@ void GLESv2Context::setVertexAttribDivisor(GLuint bindingindex, GLuint divisor)
+ }
+ 
+ void GLESv2Context::setVertexAttribBindingIndex(GLuint attribindex, GLuint bindingindex) {
+-    if (attribindex > kMaxVertexAttributes) return;
++    if (attribindex >= kMaxVertexAttributes) return;
+ 
+     m_currVaoState.attribInfo()[attribindex].setBindingIndex(bindingindex);
+ }
+ 
+ void GLESv2Context::setVertexAttribFormat(GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint reloffset, bool isInt) {
+-    if (attribindex > kMaxVertexAttributes) return;
++    if (attribindex >= kMaxVertexAttributes) return;
+     m_currVaoState.attribInfo()[attribindex].setFormat(size, type, normalized == GL_TRUE, reloffset, isInt);
+ }
+ 
+diff --git a/host/gl/glestranslator/gles_v2/gles_v31_imp.cpp b/host/gl/glestranslator/gles_v2/gles_v31_imp.cpp
+index 241cfd82..b8a2c253 100644
+--- a/host/gl/glestranslator/gles_v2/gles_v31_imp.cpp
++++ b/host/gl/glestranslator/gles_v2/gles_v31_imp.cpp
+@@ -611,6 +611,7 @@ EXTERN_PART GL_APICALL void GL_APIENTRY glBindVertexBuffer(GLuint bindingindex,
+ 
+ GL_APICALL void GL_APIENTRY glVertexAttribBinding(GLuint attribindex, GLuint bindingindex) {
+     GET_CTX_V2();
++    SET_ERROR_IF((!GLESv2Validate::arrayIndex(ctx, attribindex)), GL_INVALID_VALUE);
+     SET_ERROR_IF_DISPATCHER_NOT_SUPPORT(glVertexAttribBinding);
+     ctx->setVertexAttribBindingIndex(attribindex, bindingindex);
+     ctx->dispatcher().glVertexAttribBinding(attribindex, bindingindex);
+@@ -618,6 +619,7 @@ GL_APICALL void GL_APIENTRY glVertexAttribBinding(GLuint attribindex, GLuint bin
+ 
+ GL_APICALL void GL_APIENTRY glVertexAttribFormat(GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset) {
+     GET_CTX_V2();
++    SET_ERROR_IF((!GLESv2Validate::arrayIndex(ctx, attribindex)), GL_INVALID_VALUE);
+     SET_ERROR_IF_DISPATCHER_NOT_SUPPORT(glVertexAttribFormat);
+     ctx->setVertexAttribFormat(attribindex, size, type, normalized, relativeoffset, false);
+     ctx->dispatcher().glVertexAttribFormat(attribindex, size, type, normalized, relativeoffset);
+@@ -625,6 +627,7 @@ GL_APICALL void GL_APIENTRY glVertexAttribFormat(GLuint attribindex, GLint size,
+ 
+ GL_APICALL void GL_APIENTRY glVertexAttribIFormat(GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset) {
+     GET_CTX_V2();
++    SET_ERROR_IF((!GLESv2Validate::arrayIndex(ctx, attribindex)), GL_INVALID_VALUE);
+     SET_ERROR_IF_DISPATCHER_NOT_SUPPORT(glVertexAttribIFormat);
+     ctx->setVertexAttribFormat(attribindex, size, type, GL_FALSE, relativeoffset, true);
+     ctx->dispatcher().glVertexAttribIFormat(attribindex, size, type, relativeoffset);
+diff --git a/host/gl/glestranslator/gles_v2/transform_feedback_data.cpp b/host/gl/glestranslator/gles_v2/transform_feedback_data.cpp
+index 2d94d9e2..3dad16f0 100644
+--- a/host/gl/glestranslator/gles_v2/transform_feedback_data.cpp
++++ b/host/gl/glestranslator/gles_v2/transform_feedback_data.cpp
+@@ -86,5 +86,6 @@ void TransformFeedbackData::unbindBuffer(GLuint buffer) {
+ }
+ 
+ GLuint TransformFeedbackData::getIndexedBuffer(GLuint index) {
++    if (index >= m_indexedTransformFeedbackBuffers.size()) return 0;
+     return m_indexedTransformFeedbackBuffers[index].buffer;
+ }

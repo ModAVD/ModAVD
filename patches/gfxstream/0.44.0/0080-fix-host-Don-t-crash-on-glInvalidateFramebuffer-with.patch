@@ -1,0 +1,142 @@
+From 4488017b5c822256d102cdd0948eae5b808d806c Mon Sep 17 00:00:00 2001
+From: jpcottin <jpcottin@google.com>
+Date: Fri, 6 Nov 2026 21:33:00 -0800
+Subject: [PATCH 080/104] fix(host): Don't crash on glInvalidateFramebuffer
+ with 0 attachments
+
+glInvalidateFramebuffer() and glInvalidateSubFramebuffer() took &v[0]
+of an empty std::vector when numAttachments was 0, which is a legal
+no-op. With libc++ hardening that is a trap, so any guest app making
+this call killed the emulator.
+
+Build the vector from the pointer range, pass .data() to the
+dispatcher, and reject a negative count with GL_INVALID_VALUE, as the
+GLES 3.0 spec requires. A negative count used to become a huge
+std::vector size.
+
+Bug: 582922278
+Test: OpenglRender_unittests; the new test crashes without the fix
+Flag: EXEMPT BUGFIX
+Change-Id: I9a3ab1dd96d555ee415a2adc6a3f32362082856e
+(cherry picked from commit e30c05e6e4b8b7b4b4e71fa7513fa67aeb176212)
+---
+ host/frame_buffer_unittest.cpp                | 53 +++++++++++++++++++
+ .../glestranslator/gles_v2/gles_v30_imp.cpp   | 13 +++--
+ 2 files changed, 62 insertions(+), 4 deletions(-)
+
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index eb7b6d0d..23a9bfd5 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -1381,6 +1381,59 @@ TEST_F(FrameBufferTest, Gles2ValidateAtt0PreDrawLargeUintIndexDoesNotOverflow) {
+     mFb->destroyEmulatedEglWindowSurface(surface);
+ }
+ 
++TEST_F(FrameBufferTest, Gles3InvalidateFramebufferWithZeroAttachments) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    HandleType ctx3 = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
++    ASSERT_NE((HandleType)0, ctx3);
++    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    ASSERT_NE((HandleType)0, surface);
++    EXPECT_TRUE(mFb->bindContext(ctx3, surface, surface));
++
++    auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
++    gl2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    (void)gl2.glGetError();
++
++    // A count of 0 is a legal no-op. It used to index an empty std::vector, which hardened libc++
++    // turns into a trap that kills the emulator (b/582922278). The decoder always passes a
++    // non-null pointer, even for an empty list, so try that as well as a null one.
++    const GLenum unusedAttachment = GL_COLOR;
++    gl2.glInvalidateFramebuffer(GL_FRAMEBUFFER, 0, nullptr);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.glGetError());
++    gl2.glInvalidateFramebuffer(GL_FRAMEBUFFER, 0, &unusedAttachment);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.glGetError());
++    gl2.glInvalidateSubFramebuffer(GL_FRAMEBUFFER, 0, nullptr, 0, 0, 1, 1);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.glGetError());
++    gl2.glInvalidateSubFramebuffer(GL_FRAMEBUFFER, 0, &unusedAttachment, 0, 0, 1, 1);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.glGetError());
++
++    // A negative count is GL_INVALID_VALUE.
++    gl2.glInvalidateFramebuffer(GL_FRAMEBUFFER, -1, nullptr);
++    EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.glGetError());
++    gl2.glInvalidateSubFramebuffer(GL_FRAMEBUFFER, -1, nullptr, 0, 0, 1, 1);
++    EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.glGetError());
++
++    // Non-empty lists still reach the driver intact: GL_COLOR/GL_DEPTH/GL_STENCIL are translated
++    // for the emulated default framebuffer, and user FBO attachments are passed through as is.
++    const GLenum defaultFbAttachments[] = {GL_COLOR, GL_DEPTH, GL_STENCIL};
++    gl2.glInvalidateFramebuffer(GL_FRAMEBUFFER, 3, defaultFbAttachments);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.glGetError());
++    GLuint fbo = 0;
++    gl2.glGenFramebuffers(1, &fbo);
++    gl2.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++    const GLenum fboAttachment = GL_COLOR_ATTACHMENT0;
++    gl2.glInvalidateSubFramebuffer(GL_FRAMEBUFFER, 1, &fboAttachment, 0, 0, 1, 1);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.glGetError());
++    gl2.glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    gl2.glDeleteFramebuffers(1, &fbo);
++
++    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
++    mFb->destroyEmulatedEglContext(ctx3);
++    mFb->destroyEmulatedEglWindowSurface(surface);
++}
++
+ TEST_F(FrameBufferTest, Gles1CompressedTexSubImage2DOverflowRejected) {
+     if (!mFb->hasEmulationGl()) {
+         GTEST_SKIP() << "GL emulation not enabled.";
+diff --git a/host/gl/glestranslator/gles_v2/gles_v30_imp.cpp b/host/gl/glestranslator/gles_v2/gles_v30_imp.cpp
+index 1d798d0e..07060108 100644
+--- a/host/gl/glestranslator/gles_v2/gles_v30_imp.cpp
++++ b/host/gl/glestranslator/gles_v2/gles_v30_imp.cpp
+@@ -623,8 +623,9 @@ GL_APICALL void GL_APIENTRY glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint sr
+ 
+ static std::vector<GLenum> sGetEmulatedAttachmentList(GLESv2Context* ctx, GLenum target,
+                                                       GLsizei numAttachments, const GLenum* attachments) {
+-    std::vector<GLenum> res(numAttachments);
+-    memcpy(&res[0], attachments, numAttachments * sizeof(GLenum));
++    // numAttachments can be 0 (a legal no-op), and attachments can then be null: don't index
++    // into the empty vector (b/582922278). The callers reject a negative count.
++    std::vector<GLenum> res(attachments, attachments + numAttachments);
+ 
+     if (!ctx->hasEmulatedDefaultFBO() ||
+         !ctx->isDefaultFBOBound(target)) return res;
+@@ -644,6 +645,7 @@ GL_APICALL void GL_APIENTRY glInvalidateFramebuffer(GLenum target, GLsizei numAt
+     SET_ERROR_IF(target != GL_FRAMEBUFFER &&
+                  target != GL_READ_FRAMEBUFFER &&
+                  target != GL_DRAW_FRAMEBUFFER, GL_INVALID_ENUM);
++    SET_ERROR_IF(numAttachments < 0, GL_INVALID_VALUE);
+ 
+     GLint maxColorAttachments;
+     glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &maxColorAttachments);
+@@ -658,7 +660,8 @@ GL_APICALL void GL_APIENTRY glInvalidateFramebuffer(GLenum target, GLsizei numAt
+ 
+     std::vector<GLenum> emulatedAttachments = sGetEmulatedAttachmentList(ctx, target, numAttachments, attachments);
+     if (ctx->dispatcher().glInvalidateFramebuffer) {
+-        ctx->dispatcher().glInvalidateFramebuffer(target, numAttachments, &emulatedAttachments[0]);
++        ctx->dispatcher().glInvalidateFramebuffer(target, numAttachments,
++                                                  emulatedAttachments.data());
+     } else {
+         // If we are missing glInvalidateFramebuffer, just don't do anything and hope things work out.
+     }
+@@ -669,6 +672,7 @@ GL_APICALL void GL_APIENTRY glInvalidateSubFramebuffer(GLenum target, GLsizei nu
+     SET_ERROR_IF(target != GL_FRAMEBUFFER &&
+             target != GL_READ_FRAMEBUFFER &&
+             target != GL_DRAW_FRAMEBUFFER, GL_INVALID_ENUM);
++    SET_ERROR_IF(numAttachments < 0, GL_INVALID_VALUE);
+ 
+     GLint maxColorAttachments;
+     glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &maxColorAttachments);
+@@ -683,7 +687,8 @@ GL_APICALL void GL_APIENTRY glInvalidateSubFramebuffer(GLenum target, GLsizei nu
+ 
+     std::vector<GLenum> emulatedAttachments = sGetEmulatedAttachmentList(ctx, target, numAttachments, attachments);
+     if (ctx->dispatcher().glInvalidateSubFramebuffer) {
+-        ctx->dispatcher().glInvalidateSubFramebuffer(target, numAttachments, &emulatedAttachments[0], x, y, width, height);
++        ctx->dispatcher().glInvalidateSubFramebuffer(
++            target, numAttachments, emulatedAttachments.data(), x, y, width, height);
+     } else {
+         // If we are missing glInvalidateSubFramebuffer, just don't do anything and hope things work out.
+     }

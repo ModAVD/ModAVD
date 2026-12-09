@@ -1,0 +1,56 @@
+From 1db3b80db6f537c0c98c5ab0cdc1588cd3a9272e Mon Sep 17 00:00:00 2001
+From: Jeongik Cha <jeongik@google.com>
+Date: Wed, 4 Nov 2026 23:41:31 +0900
+Subject: [PATCH 056/104] Omit DMA_BUF export in allocExternalMemory for
+ AndroidAHB
+
+In AndroidAHB mode, ColorBuffer and Buffer allocations in
+allocExternalMemory export AHardwareBuffer handles using
+VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID.
+Appending VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT whenever the
+host driver advertises VK_EXT_external_memory_dma_buf causes export
+handle types in VkExportMemoryAllocateInfo to diverge from buffer
+creation handle types and routes drivers away from AHardwareBuffer
+allocation.
+
+Omit VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT when the external
+memory mode is AndroidAHB in allocExternalMemory, leaving mappable
+host-visible blob allocation strategies unchanged. Also clean up the
+created VkBuffer and return false when allocation or binding fails in
+setupVkBuffer instead of calling vkBindBufferMemory with a null handle
+or converting a negative VkResult to true.
+
+Bug: 565499334
+Test: Run vkcube --wsi wayland and weston-simple-egl in guest VM
+Change-Id: If9402e8ea57e2f35d4a0a9944e22bc2b32769c4d
+(cherry picked from commit 410f402b59fc4b411f5322bf4899b305e2c5b8d1)
+---
+ host/vulkan/vk_common_operations.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index 6e6340fc..22aecdaa 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -4840,7 +4840,9 @@ bool VkEmulation::setupVkBuffer(uint64_t size, uint32_t bufferHandle, bool vulka
+     bool allocRes = allocExternalMemory(vk, &res.memory, deviceAlignment, dedicated_buffer);
+ 
+     if (!allocRes) {
+-        GFXSTREAM_WARNING("Failed to allocate ColorBuffer with Vulkan backing.");
++        GFXSTREAM_WARNING("Failed to allocate Buffer %d with Vulkan backing.", bufferHandle);
++        vk->vkDestroyBuffer(mDevice, res.buffer, nullptr);
++        return false;
+     }
+ 
+     res.memory.pageOffset = reinterpret_cast<uint64_t>(res.memory.mappedPtr) % kPageSize;
+@@ -4852,7 +4854,9 @@ bool VkEmulation::setupVkBuffer(uint64_t size, uint32_t bufferHandle, bool vulka
+     if (bindBufferMemoryRes != VK_SUCCESS) {
+         GFXSTREAM_ERROR("Failed to bind buffer memory. Error: %s\n",
+                         string_VkResult(bindBufferMemoryRes));
+-        return bindBufferMemoryRes;
++        vk->vkDestroyBuffer(mDevice, res.buffer, nullptr);
++        freeExternalMemoryLocked(vk, &res.memory);
++        return false;
+     }
+ 
+     bool isHostVisibleMemory = memoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;

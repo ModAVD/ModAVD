@@ -1,0 +1,627 @@
+From 130d6a353d33048b3c273318ccaa295916f1c43e Mon Sep 17 00:00:00 2001
+From: sergiuferentz <sergiuferentz@google.com>
+Date: Wed, 14 Oct 2026 18:56:07 +0100
+Subject: [PATCH 076/104] gfxstream: Reject raw array-of-pointers GLES2 opcodes
+
+The emugen-generated GLES2 decoder exposed four raw wire opcodes
+(OP_glShaderSource, OP_glGetUniformIndices,
+OP_glTransformFeedbackVaryings, OP_glCreateShaderProgramv) that
+cast flat InputBuffer payloads to pointer arrays (const GLchar* const*,
+const char**). On 64-bit hosts, this caused guest-authored 64-bit
+values to be dereferenced as host virtual addresses, creating arbitrary
+host memory read and DoS vulnerabilities.
+
+All four raw entry points are already marked "flag unsupported" in
+codegen/gles2/gles2.attrib, and legitimate guests exclusively use the
+packed AEMU variants (OP_glShaderString, OP_glGetUniformIndicesAEMU,
+OP_glTransformFeedbackVaryingsAEMU, OP_glCreateShaderProgramvAEMU).
+
+Mark the raw opcodes and glGetError with "flag custom_decoder" in
+gles2.attrib (and gles1.attrib to keep glGetError_server_proc_t
+consistent) and reject them in GLESv2Decoder with GL_INVALID_OPERATION
+without dereferencing the pointer arrays.
+
+Bug: 510366366
+Test: bazel test @gfxstream//host:gfxstream_framebuffer_tests --test_filter=*Gles2RawArrayOfPointers*
+Change-Id: I3d703b2413bb5467443b09ed70b75ccc43c91f43
+(cherry picked from commit 45a55c8146b560ca7a9336214db62898fe4bef6a)
+---
+ codegen/gles1/gles1.attrib                 |  3 +
+ codegen/gles2/gles2.attrib                 |  6 ++
+ host/BUILD.bazel                           |  1 +
+ host/frame_buffer_unittest.cpp             | 72 +++++++++++++++++++
+ host/gl/gles1_dec/gles1_dec.cpp            |  2 +-
+ host/gl/gles1_dec/gles1_server_context.cpp |  2 +-
+ host/gl/gles1_dec/gles1_server_context.h   |  3 +-
+ host/gl/gles1_dec/gles1_server_proc.h      |  3 +-
+ host/gl/gles1_dec/gles_v1_decoder.cpp      |  8 +++
+ host/gl/gles1_dec/gles_v1_decoder.h        |  1 +
+ host/gl/gles2_dec/gles2_dec.cpp            |  8 +--
+ host/gl/gles2_dec/gles2_server_context.cpp |  8 +--
+ host/gl/gles2_dec/gles2_server_context.h   | 12 ++--
+ host/gl/gles2_dec/gles2_server_proc.h      | 12 ++--
+ host/gl/gles2_dec/gles_v2_decoder.cpp      | 81 +++++++++++++++++++++-
+ host/gl/gles2_dec/gles_v2_decoder.h        |  8 +++
+ 16 files changed, 209 insertions(+), 21 deletions(-)
+
+diff --git a/codegen/gles1/gles1.attrib b/codegen/gles1/gles1.attrib
+index 9dc17593..27f0c6df 100644
+--- a/codegen/gles1/gles1.attrib
++++ b/codegen/gles1/gles1.attrib
+@@ -707,3 +707,6 @@ glExtGetProgramBinarySourceQCOM
+ glReadnPixelsEXT
+     dir data out
+     len data bufSize
++
++glGetError
++    flag custom_decoder
+diff --git a/codegen/gles2/gles2.attrib b/codegen/gles2/gles2.attrib
+index 2218c349..490abdf0 100644
+--- a/codegen/gles2/gles2.attrib
++++ b/codegen/gles2/gles2.attrib
+@@ -443,6 +443,7 @@ glMultiDrawElementsEXT
+ #void glShaderSource(GLuint shader, GLsizei count, GLstr *string, const GLint *length)
+ glShaderSource
+     flag unsupported
++    flag custom_decoder
+ 
+ 
+ #void glGetPerfMonitorGroupsAMD(GLint *numGroups, GLsizei groupsSize, GLuint *groups)
+@@ -737,6 +738,7 @@ glGetUniformBlockIndex
+ 
+ glGetUniformIndices
+     flag unsupported
++    flag custom_decoder
+ 
+ glGetUniformIndicesAEMU
+     dir packedUniformNames in
+@@ -1090,6 +1092,7 @@ glGetProgramPipelineInfoLog
+ 
+ glCreateShaderProgramv
+     flag unsupported
++    flag custom_decoder
+ 
+ glCreateShaderProgramvAEMU
+     len packedStrings packedLen
+@@ -1517,3 +1520,6 @@ glColorMaskiEXT
+     flag custom_decoder
+ glIsEnablediEXT
+     flag custom_decoder
++
++glGetError
++    flag custom_decoder
+diff --git a/host/BUILD.bazel b/host/BUILD.bazel
+index f08332d5..ff6044c6 100644
+--- a/host/BUILD.bazel
++++ b/host/BUILD.bazel
+@@ -231,6 +231,7 @@ cc_test(
+         "//host/common:gfxstream_host_common",
+         "//host/features:gfxstream_host_features",
+         "//host/gl:gfxstream_opengl_server",
++        "//host/gl/gles2_dec:gfxstream_gles2_dec",
+         "//host/testlibs/oswindow:gfxstream_oswindow_test_support",
+         "//host/testlibs/support:gfxstream_host_testing_support",
+         "@com_google_googletest//:gtest",
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index 5af64520..eb7b6d0d 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -35,8 +35,11 @@
+ #include "gfxstream/host/testing/ShaderUtils.h"
+ #include "gfxstream/host/window_operations.h"
+ #include "gfxstream/system/System.h"
++#include "host/gl/gles2_dec/gles2_opcodes.h"
++#undef OP_last
+ #include "host/gl/emulation_gl.h"
+ #include "host/gl/yuv_converter.h"
++#include "host/vulkan/trivial_stream.h"
+ #include "render_channel_impl.h"
+ #include "render_thread_info.h"
+ 
+@@ -1603,6 +1606,75 @@ TEST_F(FrameBufferTest, Gles2DetachShaderWithProgramHandleDoesNotConfuseTypes) {
+     mFb->destroyEmulatedEglWindowSurface(surface);
+ }
+ 
++TEST_F(FrameBufferTest, Gles2RawArrayOfPointersOpcodesRejectedWithInvalidOperation) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
++    ASSERT_NE((HandleType)0, ctx);
++    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    ASSERT_NE((HandleType)0, surface);
++    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
++
++    auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
++    vk::TrivialStream ioStream;
++    ChecksumCalculator checksumCalc;
++    (void)gl2.getGLerror();
++
++    struct RawPointerArrayCase {
++        uint32_t opcode;
++        uint32_t lastWord;
++    };
++    const RawPointerArrayCase kCases[] = {
++        {OP_glShaderSource, 0},                                   // size_length = 0
++        {OP_glGetUniformIndices, 0},                              // size_uniformIndices = 0
++        {OP_glTransformFeedbackVaryings, GL_INTERLEAVED_ATTRIBS}, // bufferMode
++    };
++    for (const auto& testCase : kCases) {
++        uint32_t packet[8] = {
++            testCase.opcode,
++            32,                  // packetLen
++            1,                   // shader / program
++            1,                   // count / uniformCount
++            8,                   // byte size of pointer array
++            0xdeadbeefu,         // bogus pointer low 32 bits
++            0xdeadbeefu,         // bogus pointer high 32 bits
++            testCase.lastWord,
++        };
++        EXPECT_EQ(sizeof(packet), gl2.decode(packet, sizeof(packet), &ioStream, &checksumCalc));
++        EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl2.getGLerror());
++        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
++    }
++
++    // OP_glCreateShaderProgramv with bogus guest pointer address 0xdeadbeefdeadbeef.
++    // Also verify OP_glGetError over the wire drains the pending GL_INVALID_OPERATION.
++    {
++        uint32_t packet[7] = {
++            OP_glCreateShaderProgramv,
++            28,                // packetLen
++            GL_VERTEX_SHADER,  // type
++            1,                 // count
++            8,                 // size_strings
++            0xdeadbeefu,       // bogus pointer low 32 bits
++            0xdeadbeefu,       // bogus pointer high 32 bits
++        };
++        EXPECT_EQ(sizeof(packet), gl2.decode(packet, sizeof(packet), &ioStream, &checksumCalc));
++        EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl2.getGLerror());
++        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
++
++        EXPECT_EQ(sizeof(packet), gl2.decode(packet, sizeof(packet), &ioStream, &checksumCalc));
++        uint32_t getErrPacket[2] = {OP_glGetError, 8};
++        EXPECT_EQ(sizeof(getErrPacket),
++                  gl2.decode(getErrPacket, sizeof(getErrPacket), &ioStream, &checksumCalc));
++        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
++    }
++
++    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
++    mFb->destroyEmulatedEglContext(ctx);
++    mFb->destroyEmulatedEglWindowSurface(surface);
++}
++
+ }  // namespace
+ }  // namespace host
+ }  // namespace gfxstream
+diff --git a/host/gl/gles1_dec/gles1_dec.cpp b/host/gl/gles1_dec/gles1_dec.cpp
+index 10a0a47b..0c940571 100644
+--- a/host/gl/gles1_dec/gles1_dec.cpp
++++ b/host/gl/gles1_dec/gles1_dec.cpp
+@@ -1855,7 +1855,7 @@ size_t gles1_decoder_context_t::decode(void *buf, size_t len, IOStream *stream,
+ 			}
+ #endif  // ifdef CHECK_GL_ERRORS
+ 			DECODER_DEBUG_LOG("gles1(%p): glGetError()", stream);
+-			GLenum function_call_retval = 			this->glGetError();
++			GLenum function_call_retval = 			this->glGetError_dec(this);
+ 			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(GLenum));
+ 			if (useChecksum) {
+ 				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+diff --git a/host/gl/gles1_dec/gles1_server_context.cpp b/host/gl/gles1_dec/gles1_server_context.cpp
+index 34ed8e5f..2784640b 100644
+--- a/host/gl/gles1_dec/gles1_server_context.cpp
++++ b/host/gl/gles1_dec/gles1_server_context.cpp
+@@ -105,7 +105,7 @@ int gles1_server_context_t::initDispatchByName(void *(*getProc)(const char *, vo
+ 	glClipPlanex = (glClipPlanex_server_proc_t) getProc("glClipPlanex", userData);
+ 	glGenBuffers = (glGenBuffers_dec_server_proc_t) getProc("glGenBuffers", userData);
+ 	glGenTextures = (glGenTextures_dec_server_proc_t) getProc("glGenTextures", userData);
+-	glGetError = (glGetError_server_proc_t) getProc("glGetError", userData);
++	glGetError = (glGetError_dec_server_proc_t) getProc("glGetError", userData);
+ 	glGetFixedv = (glGetFixedv_server_proc_t) getProc("glGetFixedv", userData);
+ 	glGetIntegerv = (glGetIntegerv_server_proc_t) getProc("glGetIntegerv", userData);
+ 	glGetLightxv = (glGetLightxv_server_proc_t) getProc("glGetLightxv", userData);
+diff --git a/host/gl/gles1_dec/gles1_server_context.h b/host/gl/gles1_dec/gles1_server_context.h
+index 35443d36..82e87fad 100644
+--- a/host/gl/gles1_dec/gles1_server_context.h
++++ b/host/gl/gles1_dec/gles1_server_context.h
+@@ -109,7 +109,8 @@ struct gles1_server_context_t {
+ 	glGenBuffers_server_proc_t glGenBuffers_dec;
+ 	glGenTextures_dec_server_proc_t glGenTextures;
+ 	glGenTextures_server_proc_t glGenTextures_dec;
+-	glGetError_server_proc_t glGetError;
++	glGetError_dec_server_proc_t glGetError;
++	glGetError_server_proc_t glGetError_dec;
+ 	glGetFixedv_server_proc_t glGetFixedv;
+ 	glGetIntegerv_server_proc_t glGetIntegerv;
+ 	glGetLightxv_server_proc_t glGetLightxv;
+diff --git a/host/gl/gles1_dec/gles1_server_proc.h b/host/gl/gles1_dec/gles1_server_proc.h
+index bc8df8a0..775fd5bc 100644
+--- a/host/gl/gles1_dec/gles1_server_proc.h
++++ b/host/gl/gles1_dec/gles1_server_proc.h
+@@ -111,7 +111,8 @@ typedef void (gles1_APIENTRY *glGenBuffers_server_proc_t) (void *ctx, GLsizei, G
+ typedef void (gles1_APIENTRY *glGenBuffers_dec_server_proc_t) (GLsizei, GLuint*);
+ typedef void (gles1_APIENTRY *glGenTextures_server_proc_t) (void *ctx, GLsizei, GLuint*);
+ typedef void (gles1_APIENTRY *glGenTextures_dec_server_proc_t) (GLsizei, GLuint*);
+-typedef GLenum (gles1_APIENTRY *glGetError_server_proc_t) ();
++typedef GLenum (gles1_APIENTRY *glGetError_server_proc_t) (void *ctx);
++typedef GLenum (gles1_APIENTRY *glGetError_dec_server_proc_t) ();
+ typedef void (gles1_APIENTRY *glGetFixedv_server_proc_t) (GLenum, GLfixed*);
+ typedef void (gles1_APIENTRY *glGetIntegerv_server_proc_t) (GLenum, GLint*);
+ typedef void (gles1_APIENTRY *glGetLightxv_server_proc_t) (GLenum, GLenum, GLfixed*);
+diff --git a/host/gl/gles1_dec/gles_v1_decoder.cpp b/host/gl/gles1_dec/gles_v1_decoder.cpp
+index 5ebf63cf..84dff77e 100644
+--- a/host/gl/gles1_dec/gles_v1_decoder.cpp
++++ b/host/gl/gles1_dec/gles_v1_decoder.cpp
+@@ -136,9 +136,17 @@ int GLESv1Decoder::initGL(get_proc_func_t getProcFunc, void *getProcFuncData)
+     glDeleteFramebuffersOES_dec = s_glDeleteFramebuffersOES;
+     glDeleteVertexArraysOES_dec = s_glDeleteVertexArraysOES;
+ 
++    glGetError_dec = s_glGetError;
++
+     return 0;
+ }
+ 
++GLenum GLESv1Decoder::s_glGetError(void *self)
++{
++    GLESv1Decoder *ctx = (GLESv1Decoder *)self;
++    return ctx->glGetError();
++}
++
+ int GLESv1Decoder::s_glFinishRoundTrip(void *self)
+ {
+     GLESv1Decoder *ctx = (GLESv1Decoder *)self;
+diff --git a/host/gl/gles1_dec/gles_v1_decoder.h b/host/gl/gles1_dec/gles_v1_decoder.h
+index 5b0e65bd..3e86f603 100644
+--- a/host/gl/gles1_dec/gles_v1_decoder.h
++++ b/host/gl/gles1_dec/gles_v1_decoder.h
+@@ -51,6 +51,7 @@ public:
+     void setContextData(GLDecoderContextData *contextData) { m_contextData = contextData; }
+ 
+ private:
++    static GLenum gles1_APIENTRY s_glGetError(void *self);
+     static void gles1_APIENTRY s_glGetCompressedTextureFormats(void * self, GLint cont, GLint *data);
+     static void gles1_APIENTRY s_glVertexPointerData(void *self, GLint size, GLenum type, GLsizei stride, void *data, GLuint datalen);
+     static void gles1_APIENTRY s_glVertexPointerOffset(void *self, GLint size, GLenum type, GLsizei stride, GLuint offset);
+diff --git a/host/gl/gles2_dec/gles2_dec.cpp b/host/gl/gles2_dec/gles2_dec.cpp
+index 15f609e8..0c29b963 100644
+--- a/host/gl/gles2_dec/gles2_dec.cpp
++++ b/host/gl/gles2_dec/gles2_dec.cpp
+@@ -1447,7 +1447,7 @@ size_t gles2_decoder_context_t::decode(void *buf, size_t len, IOStream *stream,
+ 			}
+ #endif  // ifdef CHECK_GL_ERRORS
+ 			DECODER_DEBUG_LOG("gles2(%p): glGetError()", stream);
+-			GLenum function_call_retval = 			this->glGetError();
++			GLenum function_call_retval = 			this->glGetError_dec(this);
+ 			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(GLenum));
+ 			if (useChecksum) {
+ 				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+@@ -2469,7 +2469,7 @@ size_t gles2_decoder_context_t::decode(void *buf, size_t len, IOStream *stream,
+ 			}
+ #endif  // ifdef CHECK_GL_ERRORS
+ 			DECODER_DEBUG_LOG("gles2(%p): glShaderSource(shader:%u count:%d string:%p(%u) length:%p(%u) )", stream, var_shader, var_count, (const GLchar* const*)(inptr_string.get()), size_string, (const GLint*)(inptr_length.get()), size_length);
+-			this->glShaderSource(var_shader, var_count, (const GLchar* const*)(inptr_string.get()), (const GLint*)(inptr_length.get()));
++			this->glShaderSource_dec(this, var_shader, var_count, (const GLchar* const*)(inptr_string.get()), (const GLint*)(inptr_length.get()));
+ 			SET_LASTCALL("glShaderSource");
+ 			gfxstream::base::endTrace();
+ 			break;
+@@ -5617,7 +5617,7 @@ size_t gles2_decoder_context_t::decode(void *buf, size_t len, IOStream *stream,
+ 			}
+ #endif  // ifdef CHECK_GL_ERRORS
+ 			DECODER_DEBUG_LOG("gles2(%p): glGetUniformIndices(program:%u uniformCount:%d uniformNames:%p(%u) uniformIndices:%p(%u) )", stream, var_program, var_uniformCount, (const GLchar**)(inptr_uniformNames.get()), size_uniformNames, (GLuint*)(inptr_uniformIndices.get()), size_uniformIndices);
+-			this->glGetUniformIndices(var_program, var_uniformCount, (const GLchar**)(inptr_uniformNames.get()), (GLuint*)(inptr_uniformIndices.get()));
++			this->glGetUniformIndices_dec(this, var_program, var_uniformCount, (const GLchar**)(inptr_uniformNames.get()), (GLuint*)(inptr_uniformIndices.get()));
+ 			SET_LASTCALL("glGetUniformIndices");
+ 			gfxstream::base::endTrace();
+ 			break;
+@@ -8518,7 +8518,7 @@ size_t gles2_decoder_context_t::decode(void *buf, size_t len, IOStream *stream,
+ 			}
+ #endif  // ifdef CHECK_GL_ERRORS
+ 			DECODER_DEBUG_LOG("gles2(%p): glCreateShaderProgramv(type:0x%08x count:%d strings:%p(%u) )", stream, var_type, var_count, (const char**)(inptr_strings.get()), size_strings);
+-			GLuint function_call_retval = 			this->glCreateShaderProgramv(var_type, var_count, (const char**)(inptr_strings.get()));
++			GLuint function_call_retval = 			this->glCreateShaderProgramv_dec(this, var_type, var_count, (const char**)(inptr_strings.get()));
+ 			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(GLuint));
+ 			if (useChecksum) {
+ 				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+diff --git a/host/gl/gles2_dec/gles2_server_context.cpp b/host/gl/gles2_dec/gles2_server_context.cpp
+index 115f6704..10a839fd 100644
+--- a/host/gl/gles2_dec/gles2_server_context.cpp
++++ b/host/gl/gles2_dec/gles2_server_context.cpp
+@@ -84,7 +84,7 @@ int gles2_server_context_t::initDispatchByName(void *(*getProc)(const char *, vo
+ 	glGetAttribLocation = (glGetAttribLocation_dec_server_proc_t) getProc("glGetAttribLocation", userData);
+ 	glGetBooleanv = (glGetBooleanv_server_proc_t) getProc("glGetBooleanv", userData);
+ 	glGetBufferParameteriv = (glGetBufferParameteriv_server_proc_t) getProc("glGetBufferParameteriv", userData);
+-	glGetError = (glGetError_server_proc_t) getProc("glGetError", userData);
++	glGetError = (glGetError_dec_server_proc_t) getProc("glGetError", userData);
+ 	glGetFloatv = (glGetFloatv_server_proc_t) getProc("glGetFloatv", userData);
+ 	glGetFramebufferAttachmentParameteriv = (glGetFramebufferAttachmentParameteriv_server_proc_t) getProc("glGetFramebufferAttachmentParameteriv", userData);
+ 	glGetIntegerv = (glGetIntegerv_server_proc_t) getProc("glGetIntegerv", userData);
+@@ -122,7 +122,7 @@ int gles2_server_context_t::initDispatchByName(void *(*getProc)(const char *, vo
+ 	glSampleCoverage = (glSampleCoverage_server_proc_t) getProc("glSampleCoverage", userData);
+ 	glScissor = (glScissor_server_proc_t) getProc("glScissor", userData);
+ 	glShaderBinary = (glShaderBinary_server_proc_t) getProc("glShaderBinary", userData);
+-	glShaderSource = (glShaderSource_server_proc_t) getProc("glShaderSource", userData);
++	glShaderSource = (glShaderSource_dec_server_proc_t) getProc("glShaderSource", userData);
+ 	glStencilFunc = (glStencilFunc_server_proc_t) getProc("glStencilFunc", userData);
+ 	glStencilFuncSeparate = (glStencilFuncSeparate_server_proc_t) getProc("glStencilFuncSeparate", userData);
+ 	glStencilMask = (glStencilMask_server_proc_t) getProc("glStencilMask", userData);
+@@ -258,7 +258,7 @@ int gles2_server_context_t::initDispatchByName(void *(*getProc)(const char *, vo
+ 	glGetBufferPointerv = (glGetBufferPointerv_server_proc_t) getProc("glGetBufferPointerv", userData);
+ 	glUniformBlockBinding = (glUniformBlockBinding_dec_server_proc_t) getProc("glUniformBlockBinding", userData);
+ 	glGetUniformBlockIndex = (glGetUniformBlockIndex_dec_server_proc_t) getProc("glGetUniformBlockIndex", userData);
+-	glGetUniformIndices = (glGetUniformIndices_server_proc_t) getProc("glGetUniformIndices", userData);
++	glGetUniformIndices = (glGetUniformIndices_dec_server_proc_t) getProc("glGetUniformIndices", userData);
+ 	glGetUniformIndicesAEMU = (glGetUniformIndicesAEMU_server_proc_t) getProc("glGetUniformIndicesAEMU", userData);
+ 	glGetActiveUniformBlockiv = (glGetActiveUniformBlockiv_dec_server_proc_t) getProc("glGetActiveUniformBlockiv", userData);
+ 	glGetActiveUniformBlockName = (glGetActiveUniformBlockName_dec_server_proc_t) getProc("glGetActiveUniformBlockName", userData);
+@@ -374,7 +374,7 @@ int gles2_server_context_t::initDispatchByName(void *(*getProc)(const char *, vo
+ 	glIsProgramPipeline = (glIsProgramPipeline_server_proc_t) getProc("glIsProgramPipeline", userData);
+ 	glUseProgramStages = (glUseProgramStages_dec_server_proc_t) getProc("glUseProgramStages", userData);
+ 	glActiveShaderProgram = (glActiveShaderProgram_dec_server_proc_t) getProc("glActiveShaderProgram", userData);
+-	glCreateShaderProgramv = (glCreateShaderProgramv_server_proc_t) getProc("glCreateShaderProgramv", userData);
++	glCreateShaderProgramv = (glCreateShaderProgramv_dec_server_proc_t) getProc("glCreateShaderProgramv", userData);
+ 	glCreateShaderProgramvAEMU = (glCreateShaderProgramvAEMU_server_proc_t) getProc("glCreateShaderProgramvAEMU", userData);
+ 	glProgramUniform1f = (glProgramUniform1f_dec_server_proc_t) getProc("glProgramUniform1f", userData);
+ 	glProgramUniform2f = (glProgramUniform2f_dec_server_proc_t) getProc("glProgramUniform2f", userData);
+diff --git a/host/gl/gles2_dec/gles2_server_context.h b/host/gl/gles2_dec/gles2_server_context.h
+index 871879a3..44e9b797 100644
+--- a/host/gl/gles2_dec/gles2_server_context.h
++++ b/host/gl/gles2_dec/gles2_server_context.h
+@@ -104,7 +104,8 @@ struct gles2_server_context_t {
+ 	glGetAttribLocation_server_proc_t glGetAttribLocation_dec;
+ 	glGetBooleanv_server_proc_t glGetBooleanv;
+ 	glGetBufferParameteriv_server_proc_t glGetBufferParameteriv;
+-	glGetError_server_proc_t glGetError;
++	glGetError_dec_server_proc_t glGetError;
++	glGetError_server_proc_t glGetError_dec;
+ 	glGetFloatv_server_proc_t glGetFloatv;
+ 	glGetFramebufferAttachmentParameteriv_server_proc_t glGetFramebufferAttachmentParameteriv;
+ 	glGetIntegerv_server_proc_t glGetIntegerv;
+@@ -153,7 +154,8 @@ struct gles2_server_context_t {
+ 	glSampleCoverage_server_proc_t glSampleCoverage;
+ 	glScissor_server_proc_t glScissor;
+ 	glShaderBinary_server_proc_t glShaderBinary;
+-	glShaderSource_server_proc_t glShaderSource;
++	glShaderSource_dec_server_proc_t glShaderSource;
++	glShaderSource_server_proc_t glShaderSource_dec;
+ 	glStencilFunc_server_proc_t glStencilFunc;
+ 	glStencilFuncSeparate_server_proc_t glStencilFuncSeparate;
+ 	glStencilMask_server_proc_t glStencilMask;
+@@ -299,7 +301,8 @@ struct gles2_server_context_t {
+ 	glUniformBlockBinding_server_proc_t glUniformBlockBinding_dec;
+ 	glGetUniformBlockIndex_dec_server_proc_t glGetUniformBlockIndex;
+ 	glGetUniformBlockIndex_server_proc_t glGetUniformBlockIndex_dec;
+-	glGetUniformIndices_server_proc_t glGetUniformIndices;
++	glGetUniformIndices_dec_server_proc_t glGetUniformIndices;
++	glGetUniformIndices_server_proc_t glGetUniformIndices_dec;
+ 	glGetUniformIndicesAEMU_server_proc_t glGetUniformIndicesAEMU;
+ 	glGetActiveUniformBlockiv_dec_server_proc_t glGetActiveUniformBlockiv;
+ 	glGetActiveUniformBlockiv_server_proc_t glGetActiveUniformBlockiv_dec;
+@@ -435,7 +438,8 @@ struct gles2_server_context_t {
+ 	glUseProgramStages_server_proc_t glUseProgramStages_dec;
+ 	glActiveShaderProgram_dec_server_proc_t glActiveShaderProgram;
+ 	glActiveShaderProgram_server_proc_t glActiveShaderProgram_dec;
+-	glCreateShaderProgramv_server_proc_t glCreateShaderProgramv;
++	glCreateShaderProgramv_dec_server_proc_t glCreateShaderProgramv;
++	glCreateShaderProgramv_server_proc_t glCreateShaderProgramv_dec;
+ 	glCreateShaderProgramvAEMU_server_proc_t glCreateShaderProgramvAEMU;
+ 	glProgramUniform1f_dec_server_proc_t glProgramUniform1f;
+ 	glProgramUniform1f_server_proc_t glProgramUniform1f_dec;
+diff --git a/host/gl/gles2_dec/gles2_server_proc.h b/host/gl/gles2_dec/gles2_server_proc.h
+index fb23010b..6f3776bb 100644
+--- a/host/gl/gles2_dec/gles2_server_proc.h
++++ b/host/gl/gles2_dec/gles2_server_proc.h
+@@ -106,7 +106,8 @@ typedef int (gles2_APIENTRY *glGetAttribLocation_server_proc_t) (void *ctx, GLui
+ typedef int (gles2_APIENTRY *glGetAttribLocation_dec_server_proc_t) (GLuint, const GLchar*);
+ typedef void (gles2_APIENTRY *glGetBooleanv_server_proc_t) (GLenum, GLboolean*);
+ typedef void (gles2_APIENTRY *glGetBufferParameteriv_server_proc_t) (GLenum, GLenum, GLint*);
+-typedef GLenum (gles2_APIENTRY *glGetError_server_proc_t) ();
++typedef GLenum (gles2_APIENTRY *glGetError_server_proc_t) (void *ctx);
++typedef GLenum (gles2_APIENTRY *glGetError_dec_server_proc_t) ();
+ typedef void (gles2_APIENTRY *glGetFloatv_server_proc_t) (GLenum, GLfloat*);
+ typedef void (gles2_APIENTRY *glGetFramebufferAttachmentParameteriv_server_proc_t) (GLenum, GLenum, GLenum, GLint*);
+ typedef void (gles2_APIENTRY *glGetIntegerv_server_proc_t) (GLenum, GLint*);
+@@ -155,7 +156,8 @@ typedef void (gles2_APIENTRY *glRenderbufferStorage_server_proc_t) (GLenum, GLen
+ typedef void (gles2_APIENTRY *glSampleCoverage_server_proc_t) (GLclampf, GLboolean);
+ typedef void (gles2_APIENTRY *glScissor_server_proc_t) (GLint, GLint, GLsizei, GLsizei);
+ typedef void (gles2_APIENTRY *glShaderBinary_server_proc_t) (GLsizei, const GLuint*, GLenum, const GLvoid*, GLsizei);
+-typedef void (gles2_APIENTRY *glShaderSource_server_proc_t) (GLuint, GLsizei, const GLchar* const*, const GLint*);
++typedef void (gles2_APIENTRY *glShaderSource_server_proc_t) (void *ctx, GLuint, GLsizei, const GLchar* const*, const GLint*);
++typedef void (gles2_APIENTRY *glShaderSource_dec_server_proc_t) (GLuint, GLsizei, const GLchar* const*, const GLint*);
+ typedef void (gles2_APIENTRY *glStencilFunc_server_proc_t) (GLenum, GLint, GLuint);
+ typedef void (gles2_APIENTRY *glStencilFuncSeparate_server_proc_t) (GLenum, GLenum, GLint, GLuint);
+ typedef void (gles2_APIENTRY *glStencilMask_server_proc_t) (GLuint);
+@@ -301,7 +303,8 @@ typedef void (gles2_APIENTRY *glUniformBlockBinding_server_proc_t) (void *ctx, G
+ typedef void (gles2_APIENTRY *glUniformBlockBinding_dec_server_proc_t) (GLuint, GLuint, GLuint);
+ typedef GLuint (gles2_APIENTRY *glGetUniformBlockIndex_server_proc_t) (void *ctx, GLuint, const GLchar*);
+ typedef GLuint (gles2_APIENTRY *glGetUniformBlockIndex_dec_server_proc_t) (GLuint, const GLchar*);
+-typedef void (gles2_APIENTRY *glGetUniformIndices_server_proc_t) (GLuint, GLsizei, const GLchar**, GLuint*);
++typedef void (gles2_APIENTRY *glGetUniformIndices_server_proc_t) (void *ctx, GLuint, GLsizei, const GLchar**, GLuint*);
++typedef void (gles2_APIENTRY *glGetUniformIndices_dec_server_proc_t) (GLuint, GLsizei, const GLchar**, GLuint*);
+ typedef void (gles2_APIENTRY *glGetUniformIndicesAEMU_server_proc_t) (void *ctx, GLuint, GLsizei, const GLchar*, GLsizei, GLuint*);
+ typedef void (gles2_APIENTRY *glGetActiveUniformBlockiv_server_proc_t) (void *ctx, GLuint, GLuint, GLenum, GLint*);
+ typedef void (gles2_APIENTRY *glGetActiveUniformBlockiv_dec_server_proc_t) (GLuint, GLuint, GLenum, GLint*);
+@@ -437,7 +440,8 @@ typedef void (gles2_APIENTRY *glUseProgramStages_server_proc_t) (void *ctx, GLui
+ typedef void (gles2_APIENTRY *glUseProgramStages_dec_server_proc_t) (GLuint, GLbitfield, GLuint);
+ typedef void (gles2_APIENTRY *glActiveShaderProgram_server_proc_t) (void *ctx, GLuint, GLuint);
+ typedef void (gles2_APIENTRY *glActiveShaderProgram_dec_server_proc_t) (GLuint, GLuint);
+-typedef GLuint (gles2_APIENTRY *glCreateShaderProgramv_server_proc_t) (GLenum, GLsizei, const char**);
++typedef GLuint (gles2_APIENTRY *glCreateShaderProgramv_server_proc_t) (void *ctx, GLenum, GLsizei, const char**);
++typedef GLuint (gles2_APIENTRY *glCreateShaderProgramv_dec_server_proc_t) (GLenum, GLsizei, const char**);
+ typedef GLuint (gles2_APIENTRY *glCreateShaderProgramvAEMU_server_proc_t) (void *ctx, GLenum, GLsizei, const char*, GLuint);
+ typedef void (gles2_APIENTRY *glProgramUniform1f_server_proc_t) (void *ctx, GLuint, GLint, GLfloat);
+ typedef void (gles2_APIENTRY *glProgramUniform1f_dec_server_proc_t) (GLuint, GLint, GLfloat);
+diff --git a/host/gl/gles2_dec/gles_v2_decoder.cpp b/host/gl/gles2_dec/gles_v2_decoder.cpp
+index 264c8278..35b8a34f 100644
+--- a/host/gl/gles2_dec/gles_v2_decoder.cpp
++++ b/host/gl/gles2_dec/gles_v2_decoder.cpp
+@@ -27,6 +27,7 @@
+ #include <GLES3/gl3.h>
+ #include <GLES3/gl31.h>
+ 
++#include "gfxstream/common/logging.h"
+ #include "gfxstream/host/address_space_operations.h"
+ #include "gfxstream/host/dma_device.h"
+ #include "gfxstream/host/vm_operations.h"
+@@ -86,6 +87,37 @@ GLESv2Decoder::~GLESv2Decoder()
+ {
+ }
+ 
++void GLESv2Decoder::setGLerror(GLenum err) {
++    if (m_pendingError == GL_NO_ERROR) {
++        m_pendingError = err;
++    }
++}
++
++GLenum GLESv2Decoder::getGLerror() {
++    if (m_pendingError != GL_NO_ERROR) {
++        GLenum err = m_pendingError;
++        m_pendingError = GL_NO_ERROR;
++        return err;
++    }
++    return this->glGetError();
++}
++
++void GLESv2Decoder::rejectUnsupportedOpcode(const char* rawOpcode,
++                                            const char* replacementOpcode) {
++    // These raw wire opcodes pass arrays of pointers (e.g. const char**). In the GLES
++    // guest-to-host wire protocol, the guest cannot pass host virtual memory addresses;
++    // legitimate guests always emit the packed AEMU/String variants instead. Calling the raw
++    // opcode over the wire attempts to reinterpret guest bytes as host addresses (b/510366366),
++    // so reject with GL_INVALID_OPERATION without dereferencing the pointer array.
++    GFXSTREAM_ERROR("gles2: unsupported raw %s; use %s", rawOpcode, replacementOpcode);
++    setGLerror(GL_INVALID_OPERATION);
++}
++
++GLenum GLESv2Decoder::s_glGetError(void* self) {
++    GLESv2Decoder* ctx = static_cast<GLESv2Decoder*>(self);
++    return ctx->getGLerror();
++}
++
+ void *GLESv2Decoder::s_getProc(const char *name, void *userData)
+ {
+     GLESv2Decoder *ctx = (GLESv2Decoder *) userData;
+@@ -164,6 +196,8 @@ int GLESv2Decoder::initGL(get_proc_func_t getProcFunc, void *getProcFuncData)
+ 
+     glBufferDataSyncAEMU = s_glBufferDataSyncAEMU;
+ 
++    OVERRIDE_DEC(glGetError)
++
+     OVERRIDE_DEC(glCreateShader)
+     OVERRIDE_DEC(glCreateProgram)
+ 
+@@ -198,6 +232,7 @@ int GLESv2Decoder::initGL(get_proc_func_t getProcFunc, void *getProcFuncData)
+     OVERRIDE_DEC(glDeleteProgramPipelines)
+ 
+     // Shaders and programs
++    OVERRIDE_DEC(glShaderSource)
+     OVERRIDE_DEC(glCompileShader)
+     OVERRIDE_DEC(glAttachShader)
+     OVERRIDE_DEC(glDetachShader)
+@@ -223,6 +258,7 @@ int GLESv2Decoder::initGL(get_proc_func_t getProcFunc, void *getProcFuncData)
+     OVERRIDE_DEC(glProgramBinaryOES)
+     OVERRIDE_DEC(glUniformBlockBinding)
+     OVERRIDE_DEC(glGetUniformBlockIndex)
++    OVERRIDE_DEC(glGetUniformIndices)
+     OVERRIDE_DEC(glGetActiveUniformBlockiv)
+     OVERRIDE_DEC(glGetActiveUniformBlockName)
+     OVERRIDE_DEC(glGetUniformuiv)
+@@ -235,6 +271,7 @@ int GLESv2Decoder::initGL(get_proc_func_t getProcFunc, void *getProcFuncData)
+     OVERRIDE_DEC(glGetFragDataLocation)
+     OVERRIDE_DEC(glUseProgramStages)
+     OVERRIDE_DEC(glActiveShaderProgram)
++    OVERRIDE_DEC(glCreateShaderProgramv)
+     OVERRIDE_DEC(glProgramUniform1f)
+     OVERRIDE_DEC(glProgramUniform2f)
+     OVERRIDE_DEC(glProgramUniform3f)
+@@ -1056,7 +1093,49 @@ SNAPSHOT_PROGRAM_CALL(glGetActiveUniformBlockiv, (void* self,  GLuint program, G
+ SNAPSHOT_PROGRAM_CALL(glGetActiveUniformBlockName, (void* self,  GLuint program, GLuint uniformBlockIndex, GLsizei bufSize, GLsizei* length, GLchar* uniformBlockName), (program, uniformBlockIndex, bufSize, length, uniformBlockName))
+ SNAPSHOT_PROGRAM_CALL(glGetUniformuiv, (void* self,  GLuint program, GLint location, GLuint* params), (program, location, params))
+ SNAPSHOT_PROGRAM_CALL(glGetActiveUniformsiv, (void* self,  GLuint program, GLsizei uniformCount, const GLuint* uniformIndices, GLenum pname, GLint* params), (program, uniformCount, uniformIndices, pname, params))
+-SNAPSHOT_PROGRAM_CALL(glTransformFeedbackVaryings, (void* self,  GLuint program, GLsizei count, const char** varyings, GLenum bufferMode), (program, count, varyings, bufferMode))
++
++void GLESv2Decoder::s_glShaderSource(void* self, GLuint shader, GLsizei count,
++                                     const GLchar* const* string, const GLint* length) {
++    GLESv2Decoder* ctx = static_cast<GLESv2Decoder*>(self);
++    (void)shader;
++    (void)count;
++    (void)string;
++    (void)length;
++    ctx->rejectUnsupportedOpcode("OP_glShaderSource", "OP_glShaderString");
++}
++
++void GLESv2Decoder::s_glGetUniformIndices(void* self, GLuint program, GLsizei uniformCount,
++                                          const GLchar** uniformNames, GLuint* uniformIndices) {
++    GLESv2Decoder* ctx = static_cast<GLESv2Decoder*>(self);
++    (void)program;
++    (void)uniformCount;
++    (void)uniformNames;
++    (void)uniformIndices;
++    ctx->rejectUnsupportedOpcode("OP_glGetUniformIndices", "OP_glGetUniformIndicesAEMU");
++}
++
++void GLESv2Decoder::s_glTransformFeedbackVaryings(void* self, GLuint program, GLsizei count,
++                                                  const char** varyings, GLenum bufferMode) {
++    GLESv2Decoder* ctx = static_cast<GLESv2Decoder*>(self);
++    (void)program;
++    (void)count;
++    (void)varyings;
++    (void)bufferMode;
++    ctx->rejectUnsupportedOpcode("OP_glTransformFeedbackVaryings",
++                                 "OP_glTransformFeedbackVaryingsAEMU");
++}
++
++GLuint GLESv2Decoder::s_glCreateShaderProgramv(void* self, GLenum type, GLsizei count,
++                                               const char** strings) {
++    GLESv2Decoder* ctx = static_cast<GLESv2Decoder*>(self);
++    (void)type;
++    (void)count;
++    (void)strings;
++    ctx->rejectUnsupportedOpcode("OP_glCreateShaderProgramv",
++                                 "OP_glCreateShaderProgramvAEMU");
++    return 0;
++}
++
+ SNAPSHOT_PROGRAM_CALL(glGetTransformFeedbackVarying, (void* self,  GLuint program, GLuint index, GLsizei bufSize, GLsizei* length, GLsizei* size, GLenum* type, char* name), (program, index, bufSize, length, size, type, name))
+ SNAPSHOT_PROGRAM_CALL(glProgramParameteri, (void* self,  GLuint program, GLenum pname, GLint value), (program, pname, value))
+ SNAPSHOT_PROGRAM_CALL(glProgramBinary, (void* self,  GLuint program, GLenum binaryFormat, const void* binary, GLsizei length), (program, binaryFormat, binary, length))
+diff --git a/host/gl/gles2_dec/gles_v2_decoder.h b/host/gl/gles2_dec/gles_v2_decoder.h
+index 05c1c7b0..8c911ee0 100644
+--- a/host/gl/gles2_dec/gles_v2_decoder.h
++++ b/host/gl/gles2_dec/gles_v2_decoder.h
+@@ -48,14 +48,20 @@ public:
+     ~GLESv2Decoder();
+     int initGL(get_proc_func_t getProcFunc, void *getProcFuncData);
+     void setContextData(GLDecoderContextData *contextData) { m_contextData = contextData; }
++    void setGLerror(GLenum err);
++    GLenum getGLerror();
+ protected:
+  snapshot::GLSnapshotState* m_snapshot;
+ 
+ private:
++    void rejectUnsupportedOpcode(const char* rawOpcode, const char* replacementOpcode);
++
+     GLDecoderContextData *m_contextData;
+     gfxstream::host::SharedLibrary* m_GL2library;
++    GLenum m_pendingError = GL_NO_ERROR;
+ 
+     static void *s_getProc(const char *name, void *userData);
++    static GLenum gles2_APIENTRY s_glGetError(void *self);
+     static void gles2_APIENTRY s_glGetCompressedTextureFormats(void *self, int count, GLint *formats);
+     static void gles2_APIENTRY s_glVertexAttribPointerData(void *self, GLuint indx, GLint size, GLenum type,
+                                       GLboolean normalized, GLsizei stride,  void * data, GLuint datalen);
+@@ -159,6 +165,7 @@ private:
+     static void gles2_APIENTRY s_glDeleteProgramPipelines(void* self, GLsizei n, const GLuint *pipelines);
+ 
+     // Shaders and programs=======================================
++    static void gles2_APIENTRY s_glShaderSource(void* self, GLuint shader, GLsizei count, const GLchar* const* string, const GLint* length);
+     static void gles2_APIENTRY s_glShaderString(void *self, GLuint shader, const GLchar* string, GLsizei len);
+     static void gles2_APIENTRY s_glCompileShader(void* self, GLuint shader);
+     static void gles2_APIENTRY s_glAttachShader(void* self, GLuint program, GLuint shader);
+@@ -191,6 +198,7 @@ private:
+ 
+     static void gles2_APIENTRY s_glUniformBlockBinding(void* self, GLuint program, GLuint uniformBlockIndex, GLuint uniformBlockBinding);
+     static GLuint gles2_APIENTRY s_glGetUniformBlockIndex(void* self, GLuint program, const GLchar* uniformBlockName);
++    static void gles2_APIENTRY s_glGetUniformIndices(void* self, GLuint program, GLsizei uniformCount, const GLchar** uniformNames, GLuint* uniformIndices);
+     static void gles2_APIENTRY s_glGetUniformIndicesAEMU(void* self, GLuint program, GLsizei uniformCount, const GLchar* packedNames, GLsizei packedLen, GLuint* uniformIndices);
+ 
+     static void gles2_APIENTRY s_glGetActiveUniformBlockiv(void* self, GLuint program, GLuint uniformBlockIndex, GLenum pname, GLint *params);

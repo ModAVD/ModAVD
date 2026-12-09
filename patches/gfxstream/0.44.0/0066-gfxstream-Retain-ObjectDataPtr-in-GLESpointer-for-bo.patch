@@ -1,0 +1,203 @@
+From 452f44b7f51b8b589d1f8eaa0625612657547c46 Mon Sep 17 00:00:00 2001
+From: sergiuferentz <sergiuferentz@google.com>
+Date: Tue, 13 Oct 2026 13:46:19 +0100
+Subject: [PATCH 066/104] gfxstream: Retain ObjectDataPtr in GLESpointer for
+ bound VBOs
+
+GLESpointer previously cached a raw GLESbuffer* pointer from
+ShareGroup::getObjectData(). Deleting the buffer via glDeleteBuffers
+dropped the ShareGroup's shared_ptr while leaving GLESpointer::m_buffer
+dangling across subsequent draw calls.
+
+Store an ObjectDataPtr in GLESpointer alongside m_buffer so the
+underlying GLESbuffer remains alive while referenced by any vertex
+attribute pointer.
+
+Bug: 509610916
+Test: bazel test @gfxstream//host:gfxstream_framebuffer_tests --test_filter=*DeletedVbo*
+Change-Id: I206a2b348ee7ba20280be834834130030a7ef5d1
+(cherry picked from commit f6e90c6642d0b33c3324ec4b3f7689178c71a2a1)
+---
+ host/frame_buffer_unittest.cpp                | 36 +++++++++++++++++++
+ .../gl/glestranslator/common/gles_context.cpp | 12 ++++---
+ .../gl/glestranslator/common/gles_pointer.cpp | 12 ++++---
+ .../common/include/common/gles_context.h      |  6 ++--
+ .../common/include/common/gles_pointer.h      |  5 +--
+ 5 files changed, 57 insertions(+), 14 deletions(-)
+
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index b70eb523..80c5bd7f 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -1059,6 +1059,42 @@ TEST_F(FrameBufferTest, CrossVersionTranslatorCallRejected) {
+     mFb->destroyEmulatedEglWindowSurface(surface);
+ }
+ 
++TEST_F(FrameBufferTest, DeletedVboInVertexPointerDoesNotUaf) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    HandleType ctx1 = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_CM);
++    ASSERT_NE((HandleType)0, ctx1);
++    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    ASSERT_NE((HandleType)0, surface);
++    EXPECT_TRUE(mFb->bindContext(ctx1, surface, surface));
++
++    auto& gl1 = mRenderThreadInfo->m_glInfo->m_glDec;
++    GLuint vbo = 0;
++    gl1.glGenBuffers(1, &vbo);
++    ASSERT_NE(0u, vbo);
++    gl1.glBindBuffer(GL_ARRAY_BUFFER, vbo);
++
++    GLfixed verts[9] = {
++        0, 0, 0,
++        0x10000, 0, 0,
++        0, 0x10000, 0,
++    };
++    gl1.glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
++    gl1.glEnableClientState(GL_VERTEX_ARRAY);
++    gl1.glVertexPointerOffset(&gl1, 3, GL_FIXED, 0, 0);
++
++    // Deleting the VBO must not leave GLESpointer with a dangling GLESbuffer* pointer.
++    gl1.glDeleteBuffers(1, &vbo);
++    gl1.glDrawArrays(GL_TRIANGLES, 0, 3);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, gl1.glGetError());
++
++    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
++    mFb->destroyEmulatedEglContext(ctx1);
++    mFb->destroyEmulatedEglWindowSurface(surface);
++}
++
+ }  // namespace
+ }  // namespace host
+ }  // namespace gfxstream
+diff --git a/host/gl/glestranslator/common/gles_context.cpp b/host/gl/glestranslator/common/gles_context.cpp
+index 5415d3d0..5178f98c 100644
+--- a/host/gl/glestranslator/common/gles_context.cpp
++++ b/host/gl/glestranslator/common/gles_context.cpp
+@@ -982,10 +982,12 @@ const GLvoid* GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsi
+ 
+     if(bufferName) {
+         unsigned int offset = SafeUIntFromPointer(data);
+-        GLESbuffer* vbo = static_cast<GLESbuffer*>(
+-                m_shareGroup
+-                        ->getObjectData(NamedObjectType::VERTEXBUFFER,
+-                                        bufferName));
++        ObjectDataPtr vboObj = m_shareGroup->getObjectDataPtr(
++                NamedObjectType::VERTEXBUFFER, bufferName);
++        if (!vboObj) {
++            return nullptr;
++        }
++        GLESbuffer* vbo = static_cast<GLESbuffer*>(vboObj.get());
+         if(offset >= vbo->getSize() || ((int)(vbo->getSize() - offset) < size)) {
+ #ifdef _DEBUG
+             GFXSTREAM_ERROR("Warning: Invalid pointer offset %u, arrType %d, type %d", offset,
+@@ -994,7 +996,7 @@ const GLvoid* GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsi
+             return nullptr;
+         }
+ 
+-        glesPointer->setBuffer(size,type,stride,vbo,bufferName,offset,normalize, isInt);
++        glesPointer->setBuffer(size,type,stride,std::move(vboObj),bufferName,offset,normalize, isInt);
+ 
+         return  static_cast<const unsigned char*>(vbo->getData()) +  offset;
+     }
+diff --git a/host/gl/glestranslator/common/gles_pointer.cpp b/host/gl/glestranslator/common/gles_pointer.cpp
+index 59773cdd..2c61ddc2 100644
+--- a/host/gl/glestranslator/common/gles_pointer.cpp
++++ b/host/gl/glestranslator/common/gles_pointer.cpp
+@@ -110,6 +110,7 @@ void GLESpointer::setArray(GLint size,
+     m_stride = stride;
+     m_dataSize = dataSize;
+     m_data = data;
++    m_bufferObject.reset();
+     m_buffer = nullptr;
+     m_bufferName = 0;
+     m_buffOffset = 0;
+@@ -121,7 +122,7 @@ void GLESpointer::setArray(GLint size,
+ void GLESpointer::setBuffer(GLint size,
+                             GLenum type,
+                             GLsizei stride,
+-                            GLESbuffer* buf,
++                            ObjectDataPtr bufObj,
+                             GLuint bufferName,
+                             int offset,
+                             bool normalize,
+@@ -132,7 +133,8 @@ void GLESpointer::setBuffer(GLint size,
+     m_stride = stride;
+     m_dataSize = 0;
+     m_data = nullptr;
+-    m_buffer = buf;
++    m_bufferObject = std::move(bufObj);
++    m_buffer = static_cast<GLESbuffer*>(m_bufferObject.get());
+     m_bufferName = bufferName;
+     m_buffOffset = offset;
+     m_normalize = normalize;
+@@ -145,6 +147,7 @@ void GLESpointer::setValue(unsigned int count, const GLfloat* val) {
+     m_valueCount = count;
+     m_attribType = VALUE;
+     m_data = nullptr;
++    m_bufferObject.reset();
+     m_buffer = nullptr;
+ }
+ 
+@@ -176,9 +179,10 @@ GLESpointer::GLESpointer(gfxstream::Stream* stream) {
+ }
+ 
+ void GLESpointer::restoreBufferObj(
+-        std::function<GLESbuffer*(GLuint)> getBufferObj) {
++        std::function<ObjectDataPtr(GLuint)> getBufferObj) {
+     if (m_attribType != BUFFER) return;
+-    m_buffer = getBufferObj(m_bufferName);
++    m_bufferObject = getBufferObj(m_bufferName);
++    m_buffer = static_cast<GLESbuffer*>(m_bufferObject.get());
+ }
+ 
+ void GLESpointer::onLoad(gfxstream::Stream* stream) {
+diff --git a/host/gl/glestranslator/common/include/common/gles_context.h b/host/gl/glestranslator/common/include/common/gles_context.h
+index a7a579ec..0f09cd23 100644
+--- a/host/gl/glestranslator/common/include/common/gles_context.h
++++ b/host/gl/glestranslator/common/include/common/gles_context.h
+@@ -668,9 +668,9 @@ protected:
+     GLuint m_textureEmulationVBO = 0;
+     GLuint m_textureEmulationSamplerLoc = 0;
+ 
+-    std::function<GLESbuffer*(GLuint)> getBufferObj
+-            = [this] (GLuint bufferName) -> GLESbuffer* {
+-                return (GLESbuffer*)m_shareGroup->getObjectData(
++    std::function<ObjectDataPtr(GLuint)> getBufferObj
++            = [this] (GLuint bufferName) -> ObjectDataPtr {
++                return m_shareGroup->getObjectDataPtr(
+                     NamedObjectType::VERTEXBUFFER,
+                     (ObjectLocalName)bufferName);
+             };
+diff --git a/host/gl/glestranslator/common/include/common/gles_pointer.h b/host/gl/glestranslator/common/include/common/gles_pointer.h
+index dd6579a4..1e241121 100644
+--- a/host/gl/glestranslator/common/include/common/gles_pointer.h
++++ b/host/gl/glestranslator/common/include/common/gles_pointer.h
+@@ -57,7 +57,7 @@ public:
+     void setBuffer(GLint size,
+                    GLenum type,
+                    GLsizei stride,
+-                   GLESbuffer* buf,
++                   ObjectDataPtr bufObj,
+                    GLuint bufferName,
+                    int offset,
+                    bool normalize = false,
+@@ -79,7 +79,7 @@ public:
+     bool isIntPointer() const;
+     void enable(bool b);
+     void onSave(gfxstream::Stream* stream) const;
+-    void restoreBufferObj(std::function<GLESbuffer*(GLuint)> getBufferObj);
++    void restoreBufferObj(std::function<ObjectDataPtr(GLuint)> getBufferObj);
+ private:
+     GLint m_size = 4;
+     GLenum m_type = GL_FLOAT;
+@@ -89,6 +89,7 @@ private:
+     AttribType m_attribType = ARRAY;
+     GLsizei m_dataSize = 0;
+     const GLvoid* m_data = nullptr;
++    ObjectDataPtr m_bufferObject;
+     GLESbuffer* m_buffer = nullptr;
+     GLuint m_bufferName = 0;
+     unsigned int m_buffOffset = 0;

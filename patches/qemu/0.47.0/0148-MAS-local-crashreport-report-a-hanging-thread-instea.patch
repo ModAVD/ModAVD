@@ -1,0 +1,1031 @@
+From 2f56b239fbe26f58a25c8efb28ed09e7d8804a01 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Wed, 2 Dec 2026 15:18:28 +0100
+Subject: [PATCH 148/160] MAS local: crashreport: report a hanging thread
+ instead of crashing
+
+When the whole host stalls (a graphics driver or the hypervisor holding
+the vCPUs in WHvRunVirtualProcessor), the HangDetector saw two
+15-second checks go unanswered and called GenerateDumpAndDie(): the
+emulator was not deadlocked and would have carried on once the host
+did, but the crash threw away everything the guest had not written
+back yet, like pulling the plug.
+
+By default the detector now reports a hang and keeps watching
+(HangDetector::OnHang::kKeepWatching, set by CrashReporter):
+
+- At the same moment as before (the second unanswered check) it logs
+  the same ERROR line, unchanged ("detected a hanging thread '%s'. No
+  response for %d ms"; ModAVD's manager collects host samples when it
+  sees it), then CrashReporter::GenerateDump() keeps one minidump
+  without ending the process, and the looper stays watched.
+- While that hang lasts: no more ERROR lines, and a WARNING "thread
+  '%s' still not responding after N ms" at most once a minute
+  (Timing::stillHangingLogInterval). When the looper runs its
+  heartbeat again: a WARNING "thread '%s' is responding again after
+  N ms", the count is cleared and checks start over, so the next hang
+  is reported too. Neither line contains "detected a hanging thread"
+  or "No response for".
+- A predicate (-detect-image-hang only) that holds is reported once
+  instead of every 5 seconds.
+- The heuristic that ignores a check run more than twice the timeout
+  late (the host slept) is unchanged.
+
+GenerateDump() used to only add the message to the annotations. It now
+calls CRASHPAD_SIMULATE_CRASH() (DumpWithoutCrash() on Windows), at
+most once per process, only when the crash handler is running, and on
+a detached thread of its own: DumpWithoutCrash() waits for
+crashpad_handler without a timeout while the handler suspends the
+whole process, and the hang callback runs on the detector's thread
+holding HangDetector::mLock, which pause() and the stop() on the exit
+path need. It logs an INFO line when it starts and one when the
+request returns; crashpad logs on its own when it could not reach the
+handler. One per process because every instance writes to the same
+database, which keeps only the newest few reports, and a real crash
+must not be pushed out. The message goes into the annotations only
+with that dump: they hold 8 KiB, and hangs reported again and again
+must not leave out the reason of a later real crash. Where C++
+exceptions are enabled (Windows), a thread that cannot be started
+logs a warning and a later hang tries again; elsewhere the build has
+-fno-exceptions and no try is used. The annotation stream is now
+written under a mutex, as the detector's thread writes to it besides
+the others.
+
+Two environment variables, read once when the detector is created,
+each only when it is exactly that value:
+
+  ANDROID_EMU_HANG_CRASH=1  the old behaviour: GenerateDumpAndDie() at
+                            the second unanswered check
+  ANDROID_EMU_HANG_DUMP=0   log only: no minidump, no annotation
+
+This also fixes an upstream bug that the crash used to hide.
+LooperWatcher::process() locked the watcher's mutex with a unique_lock,
+then called mLock->unlock() after the first hang line, and the
+unique_lock unlocked it again when it went out of scope; the re-check
+after that line was posted without the lock. With the MSVC runtime the
+second unlock leaves the mutex's count at -1, so the next thread to
+lock it never releases it: either the looper (its heartbeat), and the
+detector's thread then blocks for good holding HangDetector::mLock, or
+the detector's thread, and the vCPU or the main loop blocks for good
+in taskComplete() once the host lets it go. It now unlocks and locks
+again through the unique_lock and posts the re-check holding the lock.
+The fix applies with ANDROID_EMU_HANG_CRASH=1 too; that mode otherwise
+behaves as upstream (besides an INFO line saying it is on).
+
+Test: HangDetector_unittest.cpp, new HangDetectorLooperTest with a fake
+looper whose heartbeat runs when the test says: one report per hang,
+no more hang lines or heartbeats meanwhile; the recovery line, then
+the next hang is reported; the looper answering between the first and
+the second check (the double unlock) wedges neither it nor the
+detector; kStop calls back at the second line and logs no recovery or
+still-hanging line; the still-hanging line at most once per interval;
+a predicate reported once with kKeepWatching and every time with
+kStop; a detector thread held up by three times the timeout reports
+nothing. Built outside the tree against the existing archives and run
+20 times on Windows, and each of 8 mutations of the detector fails its
+test; the emulator has not been rebuilt or run with this change.
+
+Refs ModAVD/ModAVD#352
+
+Change-Id: I8011b042995f6a2b2b244677db239a08808841bd
+---
+ .../android/crashreport/CrashReporter.h       |   8 +
+ .../android/crashreport/HangDetector.h        |  46 +-
+ .../src/android/crashreport/CrashReporter.cpp |  77 +++-
+ .../src/android/crashreport/HangDetector.cpp  | 142 +++++-
+ .../crashreport/HangDetector_unittest.cpp     | 429 ++++++++++++++++++
+ 5 files changed, 675 insertions(+), 27 deletions(-)
+
+diff --git a/android/emu/crashreport/include/android/crashreport/CrashReporter.h b/android/emu/crashreport/include/android/crashreport/CrashReporter.h
+index 9e6db5c7f..7ed249b15 100644
+--- a/android/emu/crashreport/include/android/crashreport/CrashReporter.h
++++ b/android/emu/crashreport/include/android/crashreport/CrashReporter.h
+@@ -18,6 +18,7 @@
+ #include <functional>
+ #include <iosfwd>
+ #include <memory>
++#include <mutex>
+ #include <ostream>
+ #include <string>
+ #include <unordered_map>
+@@ -84,6 +85,12 @@ public:
+     // The following two functions write a dump of current process state.
+     // Both pass the |message| to the dump writer, so it is sent together with
+     // the dump file
++    // MAS (ModAVD#352): GenerateDump() returns at once and writes the dump
++    // from a thread of its own, at most once per process, and only when the
++    // crash handler is running; any other call does nothing, not even the
++    // annotation. The hang detector calls it unless
++    // ANDROID_EMU_HANG_CRASH=1 (then GenerateDumpAndDie()) or
++    // ANDROID_EMU_HANG_DUMP=0 (then nothing but the log line).
+     // GenerateDumpAndDie() also doesn't return - it terminates process in a
+     // fastest possible way. The process doesn't show/print any message to the
+     // user with the possible exception of "Segmentation fault".
+@@ -114,6 +121,7 @@ private:
+     std::vector<std::unique_ptr<Annotation>> mAnnotations;
+     DefaultAnnotationStreambuf mAnnotationBuf{"internal-msg"};
+     std::ostream mAnnotationLog{&mAnnotationBuf};
++    std::mutex mAnnotationLogLock;  // MAS (ModAVD#352)
+     bool mInitialized{false};
+ };
+ 
+diff --git a/android/emu/crashreport/include/android/crashreport/HangDetector.h b/android/emu/crashreport/include/android/crashreport/HangDetector.h
+index c7fc0f818..e9c44a713 100644
+--- a/android/emu/crashreport/include/android/crashreport/HangDetector.h
++++ b/android/emu/crashreport/include/android/crashreport/HangDetector.h
+@@ -57,14 +57,49 @@ public:
+         const std::chrono::milliseconds hangLoopIterationTimeout;
+         // Timeout between hang checks.
+         const std::chrono::milliseconds hangCheckTimeout;
++        // MAS (ModAVD#352): with OnHang::kKeepWatching, the shortest time
++        // between two "still not responding" lines for one looper.
++        const std::chrono::milliseconds stillHangingLogInterval =
++                std::chrono::minutes(1);
++    };
++
++    // MAS (ModAVD#352): what happens once |hangCallback| has been called for
++    // a looper that stopped responding.
++    enum class OnHang {
++        // Upstream: the callback is not expected to return (it crashes the
++        // process), the looper is not checked again.
++        kStop,
++        // The callback returns and the looper stays watched: while it hangs,
++        // a "still not responding" line at most once per
++        // |stillHangingLogInterval|, one line when it responds again, then
++        // its checks start over so the next hang is reported too. A
++        // predicate that holds is reported once.
++        kKeepWatching,
+     };
+ 
+     using HangCallback = std::function<void(std::string_view message)>;
+     using HangPredicate = std::function<bool()>;
+ 
+-    HangDetector(HangCallback&& hangCallback, Timing timing = defaultTiming());
++    // MAS (ModAVD#352): what a looper watcher logged, so tests need not
++    // parse the log. |duration| is how long the looper has not responded.
++    enum class Event { kHang, kStillHanging, kRecovered };
++    using EventListener = std::function<void(Event event,
++                                             std::chrono::milliseconds duration,
++                                             std::string_view message)>;
++
++    static constexpr Timing defaultTiming() {
++        return {.hangLoopIterationTimeout = std::chrono::seconds(5),
++                .hangCheckTimeout = std::chrono::seconds(15)};
++    }
++
++    HangDetector(HangCallback&& hangCallback,
++                 Timing timing = defaultTiming(),
++                 OnHang onHang = OnHang::kStop);
+     ~HangDetector();
+ 
++    // Called on the detector's thread, after the line is logged.
++    void setEventListenerForTesting(EventListener&& listener);
++
+     void addWatchedLooper(
+             base::Looper* looper,
+             std::chrono::milliseconds taskTimeout = std::chrono::seconds(15));
+@@ -86,11 +121,6 @@ private:
+     void workerThread();
+ 
+ private:
+-    static constexpr Timing defaultTiming() {
+-        return {.hangLoopIterationTimeout = std::chrono::seconds(5),
+-                .hangCheckTimeout = std::chrono::seconds(15)};
+-    }
+-
+     std::chrono::milliseconds hangTimeoutMs();
+ 
+     // A class that watches a single looper.
+@@ -99,8 +129,12 @@ private:
+     const HangCallback mHangCallback;
+ 
+     const Timing mTiming;
++    const OnHang mOnHang;
++    EventListener mEventListener;
+     std::vector<std::unique_ptr<LooperWatcher>> mLoopers;
+     std::vector<std::pair<HangPredicate, std::string>> mPredicates;
++    // Parallel to |mPredicates|: the callback was called for it.
++    std::vector<bool> mPredicateReported;
+     std::vector<std::unique_ptr<StatefulHangdetector>> mRegistered;
+ 
+     int mPaused = 0;
+diff --git a/android/emu/crashreport/src/android/crashreport/CrashReporter.cpp b/android/emu/crashreport/src/android/crashreport/CrashReporter.cpp
+index b51dac350..f2b7641c2 100644
+--- a/android/emu/crashreport/src/android/crashreport/CrashReporter.cpp
++++ b/android/emu/crashreport/src/android/crashreport/CrashReporter.cpp
+@@ -16,10 +16,14 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <atomic>
++#include <exception>
+ #include <fstream>
+ #include <map>
++#include <mutex>
+ #include <ostream>
+ #include <string>
++#include <thread>
+ #include <utility>
+ #include <vector>
+ 
+@@ -37,6 +41,7 @@
+ #include "client/crash_report_database.h"
+ #include "client/crashpad_client.h"
+ #include "client/settings.h"
++#include "client/simulate_crash.h"
+ #include "host-common/crash-handler.h"
+ #include "mini_chromium/base/files/file_path.h"
+ #include "util/misc/uuid.h"
+@@ -85,9 +90,37 @@ void CrashReporter::AppendDump(const char* message) {
+ 
+ HangDetector& CrashReporter::hangDetector() {
+     if (!mHangDetector) {
+-        mHangDetector = std::make_unique<HangDetector>([](auto message) {
+-            CrashReporter::get()->GenerateDumpAndDie(c_str(message));
+-        });
++        // MAS (ModAVD#352): a thread that stops responding no longer ends the
++        // emulator. When the whole host stalls (graphics driver, hypervisor)
++        // the emulator is not deadlocked and carries on once the host does;
++        // killing it only loses what the guest has not written back yet.
++        // Log it, keep one minidump, keep watching.
++        //   ANDROID_EMU_HANG_CRASH=1: upstream behaviour, dump and die.
++        //   ANDROID_EMU_HANG_DUMP=0: log only, no minidump.
++        if (System::get()->envGet("ANDROID_EMU_HANG_CRASH") == "1") {
++            dinfo("ANDROID_EMU_HANG_CRASH=1: a hanging thread ends the "
++                  "emulator.");
++            mHangDetector = std::make_unique<HangDetector>([](auto message) {
++                CrashReporter::get()->GenerateDumpAndDie(c_str(message));
++            });
++        } else {
++            const bool dump =
++                    System::get()->envGet("ANDROID_EMU_HANG_DUMP") != "0";
++            if (!dump) {
++                dinfo("ANDROID_EMU_HANG_DUMP=0: no minidump for a hanging "
++                      "thread.");
++            }
++            // Without a dump nothing more than the ERROR line already in the
++            // log: annotations repeated at every hang would fill up.
++            mHangDetector = std::make_unique<HangDetector>(
++                    [dump](auto message) {
++                        if (dump) {
++                            CrashReporter::get()->GenerateDump(c_str(message));
++                        }
++                    },
++                    HangDetector::defaultTiming(),
++                    HangDetector::OnHang::kKeepWatching);
++        }
+     }
+ 
+     return *mHangDetector;
+@@ -97,7 +130,40 @@ CrashReporter* CrashReporter::get() {
+ }
+ 
+ void CrashReporter::GenerateDump(const char* message) {
+-    mAnnotationLog << message;
++    // MAS (ModAVD#352): a minidump without ending the process, at most one
++    // per process: they all go to one database that keeps only the newest
++    // few, and must not push out the dump of a real crash. The message goes
++    // into the annotations only with that dump: they are 8 KiB, and the
++    // reason of a later real crash must still fit.
++    //
++    // The caller may be the hang detector's thread holding its locks, and
++    // DumpWithoutCrash() waits for crashpad_handler without a timeout while
++    // the handler suspends the whole process to write the dump. So it runs
++    // on a thread of its own and this returns at once.
++    static std::atomic<bool> sDumpStarted{false};
++    if (!active() || sDumpStarted.exchange(true)) {
++        return;
++    }
++    passDumpMessage(message);
++    auto dump = [] {
++        dinfo("Writing a minidump of the emulator without ending it.");
++        CRASHPAD_SIMULATE_CRASH();
++        // It also returns when crashpad_handler could not be reached; that
++        // is logged on its own.
++        dinfo("Request for a minidump of the running emulator returned.");
++    };
++#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
++    try {
++        std::thread(dump).detach();
++    } catch (const std::exception& e) {
++        sDumpStarted.store(false);
++        dwarning("Could not start a thread for the minidump: %s", e.what());
++    }
++#else
++    // Built with -fno-exceptions (not Windows): failing to start a thread
++    // aborts, as any other std::thread here does.
++    std::thread(dump).detach();
++#endif
+ }
+ 
+ static const char* formatConsent(CrashConsent::Consent c) {
+@@ -151,6 +217,9 @@ void CrashReporter::SetExitMode(const char* message) {
+ }
+ 
+ void CrashReporter::passDumpMessage(const char* message) {
++    // MAS (ModAVD#352): the hang detector's thread writes here too now,
++    // while other threads may append theirs.
++    std::lock_guard<std::mutex> l(mAnnotationLogLock);
+     mAnnotationLog << message;
+ }
+ 
+diff --git a/android/emu/crashreport/src/android/crashreport/HangDetector.cpp b/android/emu/crashreport/src/android/crashreport/HangDetector.cpp
+index c1be76137..4be64408c 100644
+--- a/android/emu/crashreport/src/android/crashreport/HangDetector.cpp
++++ b/android/emu/crashreport/src/android/crashreport/HangDetector.cpp
+@@ -31,14 +31,17 @@ class HangDetector::LooperWatcher {
+ public:
+     LooperWatcher(base::Looper* looper,
+                   std::chrono::milliseconds hangTimeout,
+-                  std::chrono::milliseconds hangCheckTimeout);
++                  std::chrono::milliseconds hangCheckTimeout,
++                  std::chrono::milliseconds stillHangingLogInterval,
++                  OnHang onHang);
+     ~LooperWatcher();
+ 
+     LooperWatcher(LooperWatcher&&) = default;
+ 
+     void startHangCheck();
+     void cancelHangCheck();
+-    void process(const HangCallback& hangCallback);
++    void process(const HangCallback& hangCallback,
++                 const EventListener& eventListener);
+ 
+ private:
+     void startHangCheckLocked();
+@@ -56,15 +59,30 @@ private:
+ 
+     static constexpr int kMaxHangCount = 2;
+     int mHangCount = 0;
++
++    // MAS (ModAVD#352), used with OnHang::kKeepWatching.
++    const OnHang mOnHang;
++    const std::chrono::milliseconds mStillHangingLogInterval;
++    // When the heartbeat that went unanswered was posted.
++    std::chrono::high_resolution_clock::time_point mHangStartTime;
++    // When the hang was reported or last said to go on.
++    std::chrono::high_resolution_clock::time_point mHangLogTime;
++    // When the looper last ran a heartbeat.
++    std::chrono::high_resolution_clock::time_point mTaskCompleteTime;
++    bool mHangReported = false;
+ };
+ 
+ HangDetector::LooperWatcher::LooperWatcher(
+         base::Looper* looper,
+         std::chrono::milliseconds hangTimeout,
+-        std::chrono::milliseconds hangCheckTimeout)
++        std::chrono::milliseconds hangCheckTimeout,
++        std::chrono::milliseconds stillHangingLogInterval,
++        OnHang onHang)
+     : mLooper(looper),
+       mTimeout(hangTimeout),
+-      mhangCheckTimeout(hangCheckTimeout) {
++      mhangCheckTimeout(hangCheckTimeout),
++      mOnHang(onHang),
++      mStillHangingLogInterval(stillHangingLogInterval) {
+     mLooper->addExitListener([this](base::Looper* looper) {
+         {
+             std::unique_lock<std::mutex> l(*mLock);
+@@ -94,9 +112,14 @@ void HangDetector::LooperWatcher::cancelHangCheck() {
+     }
+     mIsTaskRunning = false;
+     mLastCheckTime = std::chrono::high_resolution_clock::now();
++    // MAS (ModAVD#352): a canceled check is not a looper that responded
++    // again. The next check resets the count anyway.
++    mHangCount = 0;
++    mHangReported = false;
+ }
+ 
+-void HangDetector::LooperWatcher::process(const HangCallback& hangCallback) {
++void HangDetector::LooperWatcher::process(const HangCallback& hangCallback,
++                                          const EventListener& eventListener) {
+     std::unique_lock<std::mutex> l(*mLock);
+ 
+     if (mIsLooperExited) {
+@@ -105,6 +128,28 @@ void HangDetector::LooperWatcher::process(const HangCallback& hangCallback) {
+     }
+ 
+     const auto now = std::chrono::high_resolution_clock::now();
++    const bool keepWatching = mOnHang == OnHang::kKeepWatching;
++    if (mIsTaskRunning && keepWatching && mHangReported) {
++        // MAS (ModAVD#352): reported already and its heartbeats are still
++        // queued: wait for them, saying once in a while that it goes on.
++        if (now - mHangLogTime < mStillHangingLogInterval) {
++            return;
++        }
++        mHangLogTime = now;
++        const auto hungFor =
++                std::chrono::duration_cast<std::chrono::milliseconds>(
++                        now - mHangStartTime);
++        const auto message = base::StringFormat(
++                "thread '%s' still not responding after %lld ms",
++                mLooper->name().data(),
++                static_cast<long long>(hungFor.count()));
++        l.unlock();
++        dwarning("%s", message);
++        if (eventListener) {
++            eventListener(Event::kStillHanging, hungFor, message);
++        }
++        return;
++    }
+     if (mIsTaskRunning) {
+         // Heuristic: If the looper watcher itself took much longer than
+         // mTimeout to fire again, it's possible there was a system-wide
+@@ -122,26 +167,66 @@ void HangDetector::LooperWatcher::process(const HangCallback& hangCallback) {
+             const auto message = base::StringFormat(
+                     "detected a hanging thread '%s'. No response for %d ms",
+                     mLooper->name().data(), timePassed.count());
+-            ++mHangCount;
+-            mLock->unlock();
++            if (mHangCount == 0) {
++                mHangStartTime = mLastCheckTime;
++            }
++            const int hangCount = ++mHangCount;
++            // MAS (ModAVD#352): unlock through |l|. Upstream called
++            // mLock->unlock() and |l| unlocked again when it went out of
++            // scope; with the MSVC runtime the next thread to lock the mutex
++            // then never releases it. Only the crash right after hid that.
++            l.unlock();
+ 
+             derror("%s%s", message,
+                    android::base::IsDebuggerAttached()
+                            ? ", ignored (debugger attached)"
+                            : "");
++            if (eventListener) {
++                eventListener(Event::kHang, timePassed, message);
++            }
+ 
+-            if (mHangCount >= kMaxHangCount && hangCallback &&
++            if (hangCount >= kMaxHangCount && hangCallback &&
+                 !android::base::IsDebuggerAttached()) {
+                 hangCallback(message);
++                if (keepWatching) {
++                    l.lock();
++                    mHangReported = hangCount == mHangCount;
++                    mHangLogTime = std::chrono::high_resolution_clock::now();
++                }
+             } else {
+                 // Start another hang check in case something happened to
+                 // this previous event.
+-                startHangCheckLocked();
++                l.lock();
++                if (!mIsLooperExited) {
++                    startHangCheckLocked();
++                }
++            }
++        }
++    } else {
++        // MAS (ModAVD#352): it ran the heartbeat after a hang was logged.
++        std::string recovered;
++        std::chrono::milliseconds hungFor(0);
++        if (keepWatching && mHangCount > 0) {
++            hungFor = std::chrono::duration_cast<std::chrono::milliseconds>(
++                    mTaskCompleteTime - mHangStartTime);
++            recovered = base::StringFormat(
++                    "thread '%s' is responding again after %lld ms",
++                    mLooper->name().data(),
++                    static_cast<long long>(hungFor.count()));
++            mHangCount = 0;
++            mHangReported = false;
++        }
++        if (now > mLastCheckTime + mhangCheckTimeout) {
++            mHangCount = 0;
++            startHangCheckLocked();
++        }
++        if (!recovered.empty()) {
++            l.unlock();
++            dwarning("%s", recovered);
++            if (eventListener) {
++                eventListener(Event::kRecovered, hungFor, recovered);
+             }
+         }
+-    } else if (now > mLastCheckTime + mhangCheckTimeout) {
+-        mHangCount = 0;
+-        startHangCheckLocked();
+     }
+ }
+ 
+@@ -156,12 +241,18 @@ void HangDetector::LooperWatcher::startHangCheckLocked() {
+ 
+ void HangDetector::LooperWatcher::taskComplete() {
+     std::unique_lock<std::mutex> l(*mLock);
++    if (mIsTaskRunning) {
++        mTaskCompleteTime = std::chrono::high_resolution_clock::now();
++    }
+     mIsTaskRunning = false;
+ }
+ 
+-HangDetector::HangDetector(HangCallback&& hangCallback, Timing timing)
++HangDetector::HangDetector(HangCallback&& hangCallback,
++                           Timing timing,
++                           OnHang onHang)
+     : mHangCallback(std::move(hangCallback)),
+       mTiming(timing),
++      mOnHang(onHang),
+       mWorkerThread([this]() { workerThread(); }) {
+     mWorkerThread.start();
+ }
+@@ -173,8 +264,10 @@ HangDetector::~HangDetector() {
+ void HangDetector::addWatchedLooper(base::Looper* looper,
+                                     std::chrono::milliseconds taskTimeout) {
+     std::unique_lock<std::mutex> l(mLock);
+-    mLoopers.emplace_back(
+-            new LooperWatcher(looper, taskTimeout, mTiming.hangCheckTimeout));
++    mLoopers.emplace_back(new LooperWatcher(looper, taskTimeout,
++                                            mTiming.hangCheckTimeout,
++                                            mTiming.stillHangingLogInterval,
++                                            mOnHang));
+     if (!mPaused && !mStopping) {
+         mLoopers.back()->startHangCheck();
+     }
+@@ -239,11 +332,18 @@ void HangDetector::workerThread() {
+             continue;
+         }
+         for (auto&& lw : mLoopers) {
+-            lw->process(mHangCallback);
++            lw->process(mHangCallback, mEventListener);
+         }
+ 
+         // Check to see if any of the predicates evaluate to true.
+-        for (const auto& predicate : mPredicates) {
++        for (size_t i = 0; i < mPredicates.size(); ++i) {
++            const auto& predicate = mPredicates[i];
++            // MAS (ModAVD#352): a predicate stays true once it is (see
++            // addPredicateCheck()); when the process lives on, report it
++            // once instead of every iteration.
++            if (mOnHang == OnHang::kKeepWatching && mPredicateReported[i]) {
++                continue;
++            }
+             if (predicate.first()) {
+                 const auto message = base::StringFormat(
+                         "Failed hang detection predicate: '%s'",
+@@ -255,16 +355,24 @@ void HangDetector::workerThread() {
+                                : "");
+                 if (mHangCallback && !android::base::IsDebuggerAttached()) {
+                     mHangCallback(message);
++                    mPredicateReported[i] = true;
+                 }
+             }
+         }
+     }
+ }
++
++void HangDetector::setEventListenerForTesting(EventListener&& listener) {
++    std::unique_lock<std::mutex> l(mLock);
++    mEventListener = std::move(listener);
++}
++
+ HangDetector& HangDetector::addPredicateCheck(HangPredicate&& predicate,
+                                               std::string&& msg) {
+     std::unique_lock<std::mutex> l(mLock);
+     mPredicates.emplace_back(
+             std::make_pair(std::move(predicate), std::move(msg)));
++    mPredicateReported.push_back(false);
+     return *this;
+ }
+ 
+diff --git a/android/emu/crashreport/test/android/crashreport/HangDetector_unittest.cpp b/android/emu/crashreport/test/android/crashreport/HangDetector_unittest.cpp
+index b9827acea..a023fe272 100644
+--- a/android/emu/crashreport/test/android/crashreport/HangDetector_unittest.cpp
++++ b/android/emu/crashreport/test/android/crashreport/HangDetector_unittest.cpp
+@@ -21,7 +21,16 @@
+ #include "aemu/base/Debug.h"  // for IsDebugge...
+ #include "aemu/base/Log.h"    // for base
+ 
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <future>
++#include <memory>
++#include <mutex>
++#include <string>
+ #include <string_view>
++#include <thread>
++#include <vector>
+ 
+ #include "aemu/base/async/ThreadLooper.h"                   // for ThreadLooper
+ #include "android/emulation/control/AndroidAgentFactory.h"  // for injectCon...
+@@ -85,3 +94,423 @@ TEST_F(HangDetectorTest, DISABLED_BlockedLooperTriggersHang) {
+     mHangDetector.addWatchedLooper(looper);
+     waitUntilUnlocked();
+ }
++
++// MAS (ModAVD#352): a looper that hangs and comes back, with
++// OnHang::kKeepWatching (the emulator's default) and OnHang::kStop
++// (ANDROID_EMU_HANG_CRASH=1). Nothing here waits for an exact time: the
++// detector checks every 10 ms, a hang takes 500 ms to count, and every wait
++// for something that should happen is bounded by kWait. Both are generous
++// for a loaded build machine.
++namespace {
++
++using namespace std::chrono_literals;
++using Clock = std::chrono::high_resolution_clock;
++using Event = HangDetector::Event;
++
++// Only reached when something is wrong.
++constexpr std::chrono::milliseconds kWait = 60s;
++// A heartbeat unanswered this long is a hang.
++constexpr std::chrono::milliseconds kTimeout = 500ms;
++constexpr std::chrono::milliseconds kIteration = 10ms;
++
++constexpr char kLooperName[] = "fake looper";
++// What ModAVD's manager looks for in the log (ModAVDManager
++// internal/emu/hostwatch_windows.go): only the hang line may contain them.
++constexpr char kHangMark1[] = "detected a hanging thread";
++constexpr char kHangMark2[] = "No response for";
++
++// A looper whose heartbeat runs only when the test says so: a vCPU or the
++// main loop that stops responding, then responds again.
++class FakeLooper : public Looper {
++public:
++    std::string_view name() const override { return kLooperName; }
++    bool onLooperThread() const override { return false; }
++    Duration nowMs(ClockType) override { return 0; }
++    DurationNs nowNs(ClockType) override { return 0; }
++    int runWithDeadlineMs(Duration) override { return 0; }
++    void forceQuit() override {}
++    Timer* createTimer(Timer::Callback, void*, ClockType) override {
++        return nullptr;
++    }
++    FdWatch* createFdWatch(int, FdWatch::Callback, void*) override {
++        return nullptr;
++    }
++    TaskPtr createTask(TaskCallback&& callback) override {
++        {
++            std::lock_guard<std::mutex> l(mState->lock);
++            mState->callback = callback;
++        }
++        return TaskPtr(new FakeTask(this, std::move(callback), mState));
++    }
++    void scheduleCallback(TaskCallback&&) override {}
++
++    // Heartbeats posted so far.
++    int schedules() const {
++        std::lock_guard<std::mutex> l(mState->lock);
++        return mState->schedules;
++    }
++
++    bool pending() const {
++        std::lock_guard<std::mutex> l(mState->lock);
++        return mState->pending;
++    }
++
++    bool waitForSchedules(int n) {
++        std::unique_lock<std::mutex> l(mState->lock);
++        return mState->cv.wait_for(l, kWait,
++                                   [&] { return mState->schedules >= n; });
++    }
++
++    // Runs the posted heartbeat on the calling thread, as the looper does
++    // once it responds again. False if none is posted.
++    bool runPending() {
++        TaskCallback callback;
++        {
++            std::lock_guard<std::mutex> l(mState->lock);
++            if (!mState->pending) {
++                return false;
++            }
++            mState->pending = false;
++            callback = mState->callback;
++        }
++        callback();
++        return true;
++    }
++
++private:
++    struct State {
++        mutable std::mutex lock;
++        std::condition_variable cv;
++        TaskCallback callback;
++        int schedules = 0;
++        bool pending = false;
++    };
++
++    // Outlives the looper: the watcher cancels its task from the looper's
++    // exit listener, after this class is gone.
++    class FakeTask : public Looper::Task {
++    public:
++        FakeTask(Looper* looper,
++                 TaskCallback&& callback,
++                 std::shared_ptr<State> state)
++            : Task(looper, std::move(callback)), mState(std::move(state)) {}
++
++        void schedule() override {
++            std::lock_guard<std::mutex> l(mState->lock);
++            ++mState->schedules;
++            mState->pending = true;
++            mState->cv.notify_all();
++        }
++
++        void cancel() override {
++            std::lock_guard<std::mutex> l(mState->lock);
++            mState->pending = false;
++        }
++
++    private:
++        const std::shared_ptr<State> mState;
++    };
++
++    const std::shared_ptr<State> mState = std::make_shared<State>();
++};
++
++struct Logged {
++    Event event;
++    std::chrono::milliseconds duration;
++    std::string message;
++    Clock::time_point at;
++};
++
++class HangDetectorLooperTest : public ::testing::Test {
++protected:
++    void TearDown() override {
++        if (!mDetector) {
++            mLooper.reset();
++            return;
++        }
++        // Stop the detector even after a failed wait, so that nothing calls
++        // back into this fixture once it is gone. stop() never returns when
++        // a watcher lock was left broken (the double unlock): the detector's
++        // thread is then blocked on a lock for good and calls nothing back.
++        HangDetector* detector = mDetector.get();
++        auto stopped = std::make_shared<std::promise<void>>();
++        auto done = stopped->get_future();
++        std::thread([detector, stopped] {
++            detector->stop();
++            stopped->set_value();
++        }).detach();
++        const bool detectorStuck =
++                done.wait_for(kWait) != std::future_status::ready;
++        EXPECT_FALSE(detectorStuck) << "stop() did not return";
++        if (detectorStuck || mLooperStuck) {
++            // A thread still waits on the detector's or the watcher's
++            // locks: leave both behind rather than destroy them under it.
++            mDetector.release();
++            mLooper.release();
++            return;
++        }
++        // The looper goes first: its exit listener uses the watcher.
++        mLooper.reset();
++        mDetector.reset();
++    }
++
++    void start(HangDetector::OnHang onHang,
++               std::chrono::milliseconds stillHangingLogInterval = 1h) {
++        mDetector = std::make_unique<HangDetector>(
++                [this](std::string_view message) {
++                    std::lock_guard<std::mutex> l(mLock);
++                    if (mReports == 0) {
++                        mHangsAtFirstReport = countLocked(Event::kHang);
++                    }
++                    ++mReports;
++                    mCv.notify_all();
++                },
++                HangDetector::Timing{
++                        .hangLoopIterationTimeout = kIteration,
++                        .hangCheckTimeout = 2 * kIteration,
++                        .stillHangingLogInterval = stillHangingLogInterval},
++                onHang);
++        mDetector->setEventListenerForTesting(
++                [this](Event event, std::chrono::milliseconds duration,
++                       std::string_view message) {
++                    std::lock_guard<std::mutex> l(mLock);
++                    mLogged.push_back({event, duration, std::string(message),
++                                       Clock::now()});
++                    mCv.notify_all();
++                });
++    }
++
++    void watch() { mDetector->addWatchedLooper(mLooper.get(), kTimeout); }
++
++    int countLocked(Event event) const {
++        int n = 0;
++        for (const auto& logged : mLogged) {
++            n += logged.event == event;
++        }
++        return n;
++    }
++
++    int count(Event event) {
++        std::lock_guard<std::mutex> l(mLock);
++        return countLocked(event);
++    }
++
++    std::vector<Logged> logged(Event event) {
++        std::lock_guard<std::mutex> l(mLock);
++        std::vector<Logged> result;
++        for (const auto& logged : mLogged) {
++            if (logged.event == event) {
++                result.push_back(logged);
++            }
++        }
++        return result;
++    }
++
++    int reports() {
++        std::lock_guard<std::mutex> l(mLock);
++        return mReports;
++    }
++
++    // Waits for |pred| (called with mLock held).
++    template <class Pred>
++    bool waitFor(Pred pred) {
++        std::unique_lock<std::mutex> l(mLock);
++        return mCv.wait_for(l, kWait, pred);
++    }
++
++    // Runs the heartbeat on a thread of its own, so a watcher lock left
++    // broken blocks that thread for good and not the test.
++    bool runPendingOnLooperThread() {
++        auto done = std::make_shared<std::promise<bool>>();
++        auto result = done->get_future();
++        FakeLooper* looper = mLooper.get();
++        std::thread([looper, done] { done->set_value(looper->runPending()); })
++                .detach();
++        if (result.wait_for(kWait) != std::future_status::ready) {
++            // Blocked on the watcher's lock: TearDown() must not destroy it.
++            mLooperStuck = true;
++            return false;
++        }
++        return result.get();
++    }
++
++    static bool contains(const std::string& s, const char* part) {
++        return s.find(part) != std::string::npos;
++    }
++
++    std::unique_ptr<HangDetector> mDetector;
++    std::unique_ptr<FakeLooper> mLooper = std::make_unique<FakeLooper>();
++    bool mLooperStuck = false;
++
++    std::mutex mLock;
++    std::condition_variable mCv;
++    std::vector<Logged> mLogged;
++    int mReports = 0;
++    int mHangsAtFirstReport = -1;
++};
++
++#define SKIP_UNDER_DEBUGGER()                                   \
++    do {                                                        \
++        if (android::base::IsDebuggerAttached()) {              \
++            printf("This test cannot be run under a debugger."); \
++            return;                                             \
++        }                                                       \
++    } while (0)
++
++}  // namespace
++
++TEST_F(HangDetectorLooperTest, KeepWatchingReportsAHangOnce) {
++    SKIP_UNDER_DEBUGGER();
++    start(HangDetector::OnHang::kKeepWatching);
++    watch();
++    ASSERT_TRUE(waitFor([&] { return mReports >= 1; }));
++
++    // The same hang goes on: no second report, no more hang lines and no
++    // more heartbeats piling up on the looper.
++    std::this_thread::sleep_for(4 * kTimeout);
++    EXPECT_EQ(1, reports());
++    {
++        std::lock_guard<std::mutex> l(mLock);
++        EXPECT_EQ(2, mHangsAtFirstReport);
++    }
++    EXPECT_EQ(2, count(Event::kHang));
++    EXPECT_EQ(0, count(Event::kRecovered));
++    EXPECT_EQ(2, mLooper->schedules());
++    for (const auto& hang : logged(Event::kHang)) {
++        EXPECT_TRUE(contains(hang.message, kHangMark1)) << hang.message;
++        EXPECT_TRUE(contains(hang.message, kHangMark2)) << hang.message;
++        EXPECT_TRUE(contains(hang.message, kLooperName)) << hang.message;
++    }
++}
++
++TEST_F(HangDetectorLooperTest, KeepWatchingLogsRecoveryAndTheNextHang) {
++    SKIP_UNDER_DEBUGGER();
++    start(HangDetector::OnHang::kKeepWatching);
++    watch();
++    ASSERT_TRUE(waitFor([&] { return mReports >= 1; }));
++
++    ASSERT_TRUE(runPendingOnLooperThread());
++    ASSERT_TRUE(waitFor([&] { return countLocked(Event::kRecovered) >= 1; }));
++    const auto recovered = logged(Event::kRecovered);
++    ASSERT_EQ(1u, recovered.size());
++    // Two checks went unanswered before the report.
++    EXPECT_GE(recovered[0].duration, 2 * kTimeout);
++    EXPECT_TRUE(contains(recovered[0].message, kLooperName));
++    EXPECT_FALSE(contains(recovered[0].message, kHangMark1));
++    EXPECT_FALSE(contains(recovered[0].message, kHangMark2));
++
++    // Checks start over: a new heartbeat, and its hang is reported again.
++    ASSERT_TRUE(mLooper->waitForSchedules(3));
++    ASSERT_TRUE(waitFor([&] { return mReports >= 2; }));
++    EXPECT_EQ(4, count(Event::kHang));
++    EXPECT_EQ(1, count(Event::kRecovered));
++}
++
++// Upstream unlocked the watcher's mutex twice after the first hang line.
++// With the MSVC runtime the next thread to lock it never releases it: here
++// the looper running its heartbeat, then the detector's thread wanting the
++// lock for its next check.
++TEST_F(HangDetectorLooperTest, RespondingAfterTheFirstHangLineDoesNotWedge) {
++    SKIP_UNDER_DEBUGGER();
++    start(HangDetector::OnHang::kKeepWatching);
++    watch();
++    ASSERT_TRUE(waitFor([&] { return countLocked(Event::kHang) >= 1; }));
++    // The detector posts a second heartbeat after the first hang line.
++    ASSERT_TRUE(mLooper->waitForSchedules(2));
++
++    ASSERT_TRUE(runPendingOnLooperThread());
++    ASSERT_TRUE(waitFor([&] { return countLocked(Event::kRecovered) >= 1; }));
++    EXPECT_EQ(0, reports());
++
++    // And the detector's thread keeps checking.
++    ASSERT_TRUE(mLooper->waitForSchedules(3));
++    ASSERT_TRUE(waitFor([&] { return countLocked(Event::kHang) >= 2; }));
++}
++
++TEST_F(HangDetectorLooperTest, StopCallsBackOnTheSecondHangLine) {
++    SKIP_UNDER_DEBUGGER();
++    start(HangDetector::OnHang::kStop);
++    watch();
++    ASSERT_TRUE(waitFor([&] { return mReports >= 1; }));
++    {
++        std::lock_guard<std::mutex> l(mLock);
++        EXPECT_EQ(2, mHangsAtFirstReport);
++    }
++
++    // Upstream behaviour otherwise: no new lines.
++    ASSERT_TRUE(runPendingOnLooperThread());
++    std::this_thread::sleep_for(4 * kTimeout);
++    EXPECT_EQ(0, count(Event::kRecovered));
++    EXPECT_EQ(0, count(Event::kStillHanging));
++}
++
++TEST_F(HangDetectorLooperTest, KeepWatchingSaysAHangGoesOnAtMostOncePerInterval) {
++    SKIP_UNDER_DEBUGGER();
++    constexpr std::chrono::milliseconds kInterval = 500ms;
++    // Clock reads around the logging: allow a little.
++    constexpr std::chrono::milliseconds kSlack = 50ms;
++    start(HangDetector::OnHang::kKeepWatching, kInterval);
++    watch();
++    ASSERT_TRUE(waitFor([&] { return countLocked(Event::kStillHanging) >= 2; }));
++
++    const auto hangs = logged(Event::kHang);
++    const auto still = logged(Event::kStillHanging);
++    ASSERT_EQ(2u, hangs.size());
++    EXPECT_EQ(1, reports());
++    EXPECT_GE(still[0].at - hangs[1].at, kInterval - kSlack);
++    EXPECT_GE(still[1].at - still[0].at, kInterval - kSlack);
++    EXPECT_GT(still[1].duration, still[0].duration);
++    EXPECT_GE(still[0].duration, 2 * kTimeout + kInterval - kSlack);
++    for (const auto& line : still) {
++        EXPECT_TRUE(contains(line.message, kLooperName)) << line.message;
++        EXPECT_FALSE(contains(line.message, kHangMark1)) << line.message;
++        EXPECT_FALSE(contains(line.message, kHangMark2)) << line.message;
++    }
++}
++
++TEST_F(HangDetectorLooperTest, KeepWatchingReportsAPredicateOnce) {
++    SKIP_UNDER_DEBUGGER();
++    start(HangDetector::OnHang::kKeepWatching);
++    mDetector->addPredicateCheck([] { return true; }, "Always dead");
++    ASSERT_TRUE(waitFor([&] { return mReports >= 1; }));
++    std::this_thread::sleep_for(50 * kIteration);
++    EXPECT_EQ(1, reports());
++}
++
++TEST_F(HangDetectorLooperTest, StopReportsAPredicateEachTime) {
++    SKIP_UNDER_DEBUGGER();
++    start(HangDetector::OnHang::kStop);
++    mDetector->addPredicateCheck([] { return true; }, "Always dead");
++    ASSERT_TRUE(waitFor([&] { return mReports >= 3; }));
++}
++
++// A detector thread that runs late by more than twice the timeout (the host
++// slept) does not count the time as a hang, upstream behaviour.
++TEST_F(HangDetectorLooperTest, KeepWatchingIgnoresAHostSleep) {
++    SKIP_UNDER_DEBUGGER();
++    start(HangDetector::OnHang::kKeepWatching);
++    // Holds up the detector's thread right after the heartbeat is posted.
++    auto sleepOnce = std::make_shared<std::atomic<bool>>(true);
++    FakeLooper* looper = mLooper.get();
++    mDetector->addPredicateCheck(
++            [sleepOnce, looper] {
++                if (looper->pending() && sleepOnce->exchange(false)) {
++                    std::this_thread::sleep_for(3 * kTimeout);
++                }
++                return false;
++            },
++            "Host sleep");
++    watch();
++
++    std::this_thread::sleep_for(5 * kTimeout);
++    EXPECT_FALSE(sleepOnce->load());
++    EXPECT_EQ(0, count(Event::kHang));
++    EXPECT_EQ(0, reports());
++
++    // It responds: nothing was logged, so no recovery line either. The
++    // next heartbeat that goes unanswered is a hang again.
++    ASSERT_TRUE(runPendingOnLooperThread());
++    ASSERT_TRUE(mLooper->waitForSchedules(2));
++    ASSERT_TRUE(waitFor([&] { return countLocked(Event::kHang) >= 1; }));
++    EXPECT_EQ(0, count(Event::kRecovered));
++}

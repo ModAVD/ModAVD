@@ -1,0 +1,105 @@
+From fc38c71b01b2992b0e6cb74484848bfb01602e7e Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 23:22:34 +0100
+Subject: [PATCH 092/104] MAS local: free idle ASTC contexts outside the lock
+
+Eviction erased the idle cache entries, and so freed their contexts
+(astcenc_context_free) and logged the "freed" line, while holding the
+mutex that decompress() takes for the whole decode. A game that starts
+uploading ASTC again right when several contexts expire waited for all
+of that on the render thread.
+
+The cache now hands the idle contexts out of evictIdle(); they are
+freed and the line is logged after the mutex is unlocked, both by the
+eviction thread and by evictIdleContexts(). The live count still goes
+down under the lock, when the entry leaves the cache. decompress() can
+never get a context that is being freed: it is out of the cache before
+the lock is dropped.
+
+Test: astc_unittests 7/7 pass, including the 4-thread decode while the
+background thread evicts every millisecond; the 7 mutations of the
+earlier commit are all caught again.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Iacb430410652fe4f1d4f8d2763bc6bfe34bfbbb0
+---
+ .../astc_cpu_decompressor_impl.cpp            | 38 +++++++++++++------
+ 1 file changed, 27 insertions(+), 11 deletions(-)
+
+diff --git a/host/compressed_textures/astc_cpu_decompressor_impl.cpp b/host/compressed_textures/astc_cpu_decompressor_impl.cpp
+index c4f702f4..a074b12a 100644
+--- a/host/compressed_textures/astc_cpu_decompressor_impl.cpp
++++ b/host/compressed_textures/astc_cpu_decompressor_impl.cpp
+@@ -21,6 +21,7 @@
+ #include <optional>
+ #include <thread>
+ #include <unordered_map>
++#include <vector>
+ 
+ #include "gfxstream/common/logging.h"
+ #include "gfxstream/host/astc_cpu_decompressor.h"
+@@ -153,14 +154,14 @@ class AstcDecoderContextCache {
+         return {value.context.get(), value.error};
+     }
+ 
+-    // Frees the entries last used |idle| or longer before |now|. Returns how many contexts were
+-    // freed.
+-    size_t evictIdle(Clock::time_point now, Clock::duration idle) {
+-        size_t freed = 0;
++    // Takes the entries last used |idle| or longer before |now| out of the cache. Returns their
++    // contexts; the caller frees them (outside the lock).
++    std::vector<AstcencContextUniquePtr> evictIdle(Clock::time_point now, Clock::duration idle) {
++        std::vector<AstcencContextUniquePtr> freed;
+         for (auto it = mContexts.begin(); it != mContexts.end();) {
+             if (now - it->second.lastUse >= idle) {
+                 if (it->second.context) {
+-                    ++freed;
++                    freed.push_back(std::move(it->second.context));
+                     --gLiveContexts;
+                 }
+                 it = mContexts.erase(it);
+@@ -359,14 +360,26 @@ class AstcCpuDecompressorImpl : public AstcCpuDecompressor {
+     }
+ 
+     size_t evictIdleContexts() override {
+-        std::lock_guard lock(mMutex);
+-        return evictIdleLocked();
++        std::vector<AstcencContextUniquePtr> idle;
++        {
++            std::lock_guard lock(mMutex);
++            idle = takeIdleLocked();
++        }
++        return release(std::move(idle));
+     }
+ 
+    private:
+-    size_t evictIdleLocked() {
+-        if (mKeepAll) return 0;
+-        const size_t freed = mContextCache->evictIdle(mNow(), mIdleTimeout);
++    // The idle contexts, taken out of the cache under mMutex. They are freed (and logged) by
++    // release() after mMutex is unlocked, so a decompress() waiting for the lock does not also
++    // wait for astcenc_context_free() and the log line.
++    std::vector<AstcencContextUniquePtr> takeIdleLocked() {
++        if (mKeepAll) return {};
++        return mContextCache->evictIdle(mNow(), mIdleTimeout);
++    }
++
++    static size_t release(std::vector<AstcencContextUniquePtr>&& contexts) {
++        const size_t freed = contexts.size();
++        contexts.clear();
+         if (freed) {
+             GFXSTREAM_INFO("MAS: astc-cpu freed %zu idle context(s), %zu live", freed,
+                            gLiveContexts.load());
+@@ -390,7 +403,10 @@ class AstcCpuDecompressorImpl : public AstcCpuDecompressor {
+                 mEvictionCondition.wait_until(lock, deadline);
+                 continue;
+             }
+-            evictIdleLocked();
++            auto idle = takeIdleLocked();
++            lock.unlock();
++            release(std::move(idle));
++            lock.lock();
+         }
+     }
+ 

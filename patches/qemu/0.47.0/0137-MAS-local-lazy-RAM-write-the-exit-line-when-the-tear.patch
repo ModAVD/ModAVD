@@ -1,0 +1,139 @@
+From 209af5edbbb2bbf72c102ba17608ac13c018aab4 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 29 Nov 2026 08:58:15 +0100
+Subject: [PATCH 137/160] MAS local: lazy RAM: write the exit line when the
+ teardown frees the RAM
+
+On the device (2026-11-29, five normal shutdowns with
+ANDROID_EMU_LAZY_RAM=1|2) the "at exit:" statistics line never showed.
+The atexit() callback does run, but by then it has nothing to say: on a
+normal shutdown main_impl() in vl.c tears the machine down after the
+main loop (mc->teardown = pc_memory_teardown, "bug: 120951634 Eagerly
+tear down the MemoryRegion here"), which drops the last reference to
+pc.ram; with ram_blocks_exiting set, qemu_ram_free() reclaims the block
+at once and qemu_anon_ram_free() cleared lazy_ram.base, so
+lazy_ram_at_exit() returned at its first check.
+
+lazy_ram_release(), called by qemu_anon_ram_free() for the lazy RAM
+block only, now writes the line there (same text: "MAS: lazy RAM: at
+exit: N of M MiB committed (...)"), under the lock, with the vCPUs
+stopped and the log still open, and clears the base under the lock. It
+also deletes the statistics timer without waiting for it, and the timer
+checks the base again once it has the lock, so no statistics line comes
+after the exit line. atexit() stays for an exit() before the teardown,
+where the RAM is still there. A killed process has no exit line.
+
+The comment above lazy_ram_stats_locked() said a forced line needs a
+change since the last one; @force logs unconditionally. Fixed the
+comment. Nothing else changes; with the switch off lazy_ram.base is
+NULL and lazy_ram_release() returns at once, as the old check did.
+
+Change-Id: I2c6eb2cc370dbd1dcc7ebbd6d7eca7662f9a9aeb
+---
+ util/lazy-ram-win32.inc.c | 50 ++++++++++++++++++++++++++++++++++-----
+ util/oslib-win32.c        |  4 +---
+ 2 files changed, 45 insertions(+), 9 deletions(-)
+
+diff --git a/util/lazy-ram-win32.inc.c b/util/lazy-ram-win32.inc.c
+index 32a46b40c..8641cc886 100644
+--- a/util/lazy-ram-win32.inc.c
++++ b/util/lazy-ram-win32.inc.c
+@@ -36,7 +36,9 @@
+  * first. The statistics line ("N of M MiB committed") follows every change of
+  * LAZY_RAM_LOG_STEP either way at once, the end of every wait, and any other
+  * change within LAZY_RAM_STATS_MS plus one poll (a timer, so that the last
+- * change shows even when nothing happens after it); and once at exit.
++ * change shows even when nothing happens after it); and once at exit, when
++ * the machine teardown frees the RAM (lazy_ram_release()), or from atexit()
++ * if the process exits without freeing it. A killed process has no such line.
+  */
+ #define LAZY_RAM_PIECE          ((size_t)2 << 20)
+ #define LAZY_RAM_MIN_SIZE       ((size_t)512 << 20)
+@@ -152,10 +154,12 @@ static void lazy_ram_spare_arm_locked(void)
+ }
+ 
+ /*
+- * Lock held. The statistics line, when something changed since the last one
+- * and @force, or the total moved by LAZY_RAM_LOG_STEP either way, or the last
+- * line is LAZY_RAM_STATS_MS old. A wait that is going on is counted in with
+- * what it has waited so far. @prefix: "" or "at exit: ".
++ * Lock held. The statistics line: always if @force; otherwise only when
++ * something changed since the last one and either the total moved by
++ * LAZY_RAM_LOG_STEP either way or the last line is LAZY_RAM_STATS_MS old.
++ * A wait that is going on is counted in with what it has waited so far.
++ * Without @force and outside a wait it also re-arms the emergency reserve.
++ * @prefix: "" or "at exit: ".
+  */
+ static void lazy_ram_stats_locked(uint64_t now, bool force, const char *prefix)
+ {
+@@ -665,13 +669,21 @@ static VOID CALLBACK lazy_ram_stats_timer(PVOID arg, BOOLEAN fired)
+         return;
+     }
+     EnterCriticalSection(&lazy_ram.lock);
++    if (!lazy_ram.base) {       /* freed meanwhile, see lazy_ram_release() */
++        LeaveCriticalSection(&lazy_ram.lock);
++        return;
++    }
+     now = LAZY_RAM_NOW();
+     lazy_ram_wait_over_locked(now, true);
+     lazy_ram_stats_locked(now, false, "");
+     LeaveCriticalSection(&lazy_ram.lock);
+ }
+ 
+-/* The last word at exit. Never blocks: whoever holds the lock may be gone. */
++/*
++ * The last word at exit if the RAM was never freed (an exit() before the
++ * machine teardown). Never blocks: whoever holds the lock may be gone.
++ * After lazy_ram_release() there is nothing left to say here.
++ */
+ static void lazy_ram_at_exit(void)
+ {
+     if (!lazy_ram.base || !TryEnterCriticalSection(&lazy_ram.lock)) {
+@@ -681,6 +693,32 @@ static void lazy_ram_at_exit(void)
+     LeaveCriticalSection(&lazy_ram.lock);
+ }
+ 
++/*
++ * qemu_anon_ram_free() of @ptr: true if it is the lazy RAM, which is then
++ * forgotten (the caller releases the range). On a normal shutdown this is
++ * pc_memory_teardown(), called by main_impl() in vl.c after the main loop,
++ * with the vCPUs stopped and the log still open; it clears lazy_ram.base, so
++ * the atexit() callback that follows has nothing left to log. The last
++ * statistics line is written here instead. Runs on the thread that frees the
++ * RAM; nobody waits while holding lazy_ram.lock, so taking it is fine.
++ */
++static bool lazy_ram_release(void *ptr)
++{
++    if (!ptr || ptr != lazy_ram.base) {
++        return false;
++    }
++    if (lazy_ram.stats_timer) {
++        /* No wait for a callback that runs now: it checks the base. */
++        DeleteTimerQueueTimer(NULL, lazy_ram.stats_timer, NULL);
++        lazy_ram.stats_timer = NULL;
++    }
++    EnterCriticalSection(&lazy_ram.lock);
++    lazy_ram_stats_locked(LAZY_RAM_NOW(), true, "at exit: ");
++    lazy_ram.base = NULL;
++    LeaveCriticalSection(&lazy_ram.lock);
++    return true;
++}
++
+ /*
+  * Review P3-1: an access violation that comes back on the same page right
+  * after the commit (somebody made it PAGE_NOACCESS or PAGE_GUARD) would
+diff --git a/util/oslib-win32.c b/util/oslib-win32.c
+index 0a6feabe9..4f02316f4 100644
+--- a/util/oslib-win32.c
++++ b/util/oslib-win32.c
+@@ -164,9 +164,7 @@ void qemu_anon_ram_free(void *ptr, size_t size)
+ {
+     trace_qemu_anon_ram_free(ptr, size);
+     if (ptr) {
+-        if (ptr == lazy_ram.base) {
+-            lazy_ram.base = NULL;
+-        }
++        lazy_ram_release(ptr);  /* the lazy RAM's last statistics line */
+         VirtualFree(ptr, 0, MEM_RELEASE);
+     }
+ }

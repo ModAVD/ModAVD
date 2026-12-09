@@ -1,0 +1,36 @@
+===========================================================
+Notices for file(s):
+(package root) ModAVD-NuxtUI(beta).exe
+The notices is included for the library: ModAVD-NuxtUI community manager {{COMMUNITY_TAG}} (ModAVD-NuxtUI(beta).exe)
+
+===========================================================
+[ModAVD]
+ModAVD-NuxtUI(beta).exe is the community edition of the instance manager
+(a preview of a new interface), maintained by the community in
+https://github.com/ModAVD/ModAVD-NuxtUI, not by the ModAVD project. It is
+the program of that repository's release {{COMMUNITY_TAG}}, unmodified
+(ModAVD-NuxtUI-*-win-x64.zip of that GitHub Release); the source code is
+that repository at tag {{COMMUNITY_TAG}}. It is a copy of ModAVD.exe with
+another interface and is licensed like it.
+
+Its NOTICE, shipped unchanged as LICENSES\ModAVD-NuxtUI-NOTICE.txt, names
+the copyright holder and the parts under other terms: the program icon (not
+licensed), the Go runtime and standard library (BSD-3-Clause; the text is
+in the Go entry above), the Unicode CLDR 49 windowsZones data (Unicode-3.0)
+and the Fluent UI System Icons puzzle icon (MIT), with the full texts of
+the last two.
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or (at your
+option) any later version.
+
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
+License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program (LICENSES\AGPL-3.0.txt). If not, see
+<https://www.gnu.org/licenses/>.
+

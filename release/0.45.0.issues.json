@@ -1,0 +1,368 @@
+{
+  "version": "0.45.0",
+  "manager": "0.45.0",
+  "components": {
+    "extras": "0.45.0",
+    "ime": "0.45.0",
+    "kernelsu": "0.45.0"
+  },
+  "issues": [
+    {
+      "issue": 352,
+      "prs": [
+        "ModAVDManager#271"
+      ],
+      "kind": "close",
+      "note": "模拟器那一半（卡死检测默认只记录不结束进程）是源码补丁（没有 PR），随 0.45.0 重编的模拟器一起发。"
+    },
+    {
+      "issue": 394,
+      "prs": [
+        "ModAVDManager#262"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 391,
+      "prs": [
+        "ModAVDManager#260"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 390,
+      "prs": [
+        "ModAVDManager#255"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 386,
+      "prs": [
+        "ModAVDManager#267"
+      ],
+      "kind": "close",
+      "note": "模拟器那一半是源码补丁（没有 PR），随 0.45.0 重编的模拟器一起发。"
+    },
+    {
+      "issue": 384,
+      "prs": [
+        "ModAVD#387",
+        "ModAVDManager#248",
+        "ModAVDManager#262",
+        "ModAVDManager#267"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 383,
+      "prs": [
+        "ModAVDManager#268"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 382,
+      "prs": [
+        "ModAVDManager#262"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 381,
+      "prs": [
+        "ModAVDManager#259"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 380,
+      "prs": [
+        "ModAVDManager#259"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 379,
+      "prs": [
+        "ModAVDManager#259"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 378,
+      "prs": [
+        "ModAVDManager#259"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 377,
+      "prs": [
+        "ModAVDManager#260"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 376,
+      "prs": [
+        "ModAVDManager#260"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 375,
+      "prs": [
+        "ModAVDManager#248"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 374,
+      "prs": [
+        "ModAVDManager#248",
+        "ModAVDManager#264"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 373,
+      "prs": [
+        "ModAVDManager#264"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 372,
+      "prs": [
+        "ModAVDManager#265"
+      ],
+      "kind": "close",
+      "note": "模拟器那一半（开机不再改安卓时区）是源码补丁（没有 PR），随 0.45.0 重编的模拟器一起发。"
+    },
+    {
+      "issue": 371,
+      "prs": [
+        "ModAVDManager#265"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 370,
+      "prs": [
+        "ModAVDManager#260"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 369,
+      "prs": [
+        "ModAVDManager#259"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 368,
+      "prs": [
+        "ModAVDManager#259"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 367,
+      "prs": [
+        "ModAVDManager#259"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 365,
+      "prs": [
+        "ModAVDManager#260"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 364,
+      "prs": [
+        "ModAVDManager#266"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 363,
+      "prs": [
+        "ModAVDManager#248"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 362,
+      "prs": [
+        "ModAVD#387",
+        "ModAVDManager#248",
+        "ModAVDManager#260"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 361,
+      "prs": [
+        "ModAVDManager#260"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 360,
+      "prs": [
+        "ModAVDManager#248"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 359,
+      "prs": [
+        "ModAVDManager#263"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 351,
+      "prs": [
+        "ModAVDManager#253"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 346,
+      "prs": [
+        "ModAVDManager#245"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 340,
+      "prs": [
+        "ModAVD#396"
+      ],
+      "kind": "close",
+      "note": "修改是模拟器源码补丁（没有 PR），随 0.45.0 重编的模拟器一起发。"
+    },
+    {
+      "issue": 335,
+      "prs": [
+        "ModAVDManager#253"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 330,
+      "prs": [
+        "ModAVD#387",
+        "ModAVDManager#266"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 329,
+      "prs": [
+        "ModAVDManager#261"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 327,
+      "prs": [
+        "ModAVDManager#268"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 326,
+      "prs": [
+        "ModAVD#392"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 325,
+      "prs": [
+        "ModAVDManager#256"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 316,
+      "prs": [
+        "ModAVDManager#259"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 315,
+      "prs": [
+        "ModAVDManager#260"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 307,
+      "prs": [
+        "ModAVDManager#238"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 2,
+      "prs": [],
+      "kind": "close",
+      "note": "修改是模拟器源码补丁（没有 PR；virtio-blk 回移 DISCARD/WRITE_ZEROES、Windows 上对虚拟盘文件打洞、只在 qcow2 v3 覆盖层上开 discard），随 0.45.0 重编的模拟器一起发。"
+    },
+    {
+      "issue": 268,
+      "prs": [
+        "ModAVD#293"
+      ],
+      "kind": "keep",
+      "note": "修在安装程序（tools/installer，ModAVD/ModAVD#293）。0.45.0 也不带安装程序，等安装程序发出去的那一版再关。"
+    }
+  ]
+}

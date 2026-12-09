@@ -17,7 +17,7 @@ CATEGORIES = ("新增", "变更", "修复", "移除", "说明")
 MACHINE_VERSIONS = 10
 MAX_ANNOUNCEMENT_CHARS = 4000
 MAX_MACHINE_CHARS = 8000
-# What the release tools leave where only a person can fill in (changes.md, and the new rows release_tools.py adds to
+# What the release tools leave where only a person can fill in (the new rows release_tools.py adds to
 # patches/BASE.md); the metadata check refuses it, so a release commit cannot go in unfilled.
 PLACEHOLDER = "发布前填写"
 MANIFEST = "modavd-manifest.json"
@@ -97,16 +97,22 @@ def check_incoming(root):
 
 
 def version_key(value):
-    """v0.<N>.<P>: stage (0 while in testing), build N (Pkg.BuildId mas-N), repack count P."""
+    """v<X>.<Y>.<Z> as numbers, for ordering. Up to 0.40 Y was the emulator build (Pkg.BuildId mas-Y) and Z the repack
+    count; since then the version counts on its own and the build is only the "build" field next to it."""
     m = re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value if isinstance(value, str) else "")
     if not m:
         raise ValueError(f"Version must look like v0.33.0: {value!r}")
     return tuple(int(x) for x in m.groups())
 
 
-def build_of(value):
-    """The build number N of v0.<N>.<P>."""
-    return version_key(value)[1]
+def is_build(value):
+    """The emulator build as the manifest, the machine line and changelog.json write it: up to 0.41 the number N of
+    Pkg.BuildId mas-N, a positive integer (not a bool); from 0.42 the version the emulator was built for, the string
+    "0.N.0", the same as Pkg.BuildId. Published releases keep their integers, so both stay valid."""
+    if type(value) is int:
+        return value >= 1
+    return isinstance(value, str) and re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.0", value) is not None \
+        and value != "0.0.0"
 
 
 def check_min_automas(value):
@@ -130,6 +136,77 @@ def check_changes(changes):
                     raise ValueError(f"{version}: items must be non-empty single lines without '--': {item!r}")
 
 
+# changelog.d/<name>.<type>.md: two lines that tell users what a pull request changes, added by that pull request:
+# Chinese first, then the same in English. The release tools collect the files added since the previous release into
+# the release's 更新内容 (Chinese, above the separator, synced to MirrorChyan) and What's new (English, below it)
+# (tools/pubrel/release_tools.py changelog-collect); the type is the category.
+FRAGMENT_DIR = "changelog.d"
+FRAGMENT_README = "README.md"
+FRAGMENT_TYPES = {"feat": "新增", "fix": "修复", "change": "变更", "remove": "移除"}
+FRAGMENT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*\.(" + "|".join(FRAGMENT_TYPES) + r")\.md")
+# An issue or pull request the line names itself, at its end: (#185), (ModAVD/ModAVDManager#168).
+FRAGMENT_REF = re.compile(r"\s*[（(](?:ModAVD/[A-Za-z0-9]+)?#[1-9][0-9]*[)）]$")
+MAX_FRAGMENT_CHARS = 60
+MAX_FRAGMENT_EN_CHARS = 120
+# Chinese characters and full-width punctuation: the first line needs some, the English line has none.
+HAN = re.compile(r"[　-〿㐀-䶿一-鿿＀-￯]")
+
+
+def fragment_first_line(data):
+    """The first line of a changelog.d file as written (the Chinese one), for comparing with a released copy."""
+    text = data.decode("utf-8-sig", "replace").strip()
+    return text.splitlines()[0].strip() if text else ""
+
+
+def fragment_item(name, data):
+    """(category, Chinese line, English line) of the changelog.d file `name` with the bytes `data`: UTF-8, exactly two
+    lines that cannot end an HTML comment, the first Chinese of at most MAX_FRAGMENT_CHARS, the second English of at most
+    MAX_FRAGMENT_EN_CHARS (a reference at the end of a line not counted)."""
+    where = f"{FRAGMENT_DIR}/{name}"
+    m = FRAGMENT_NAME.fullmatch(name)
+    if not m:
+        raise ValueError(f"{where}: 文件名要是 <小写名字>.<{'|'.join(FRAGMENT_TYPES)}>.md / "
+                         f"the name must be <lowercase-name>.<{'|'.join(FRAGMENT_TYPES)}>.md")
+    try:
+        text = data.decode("utf-8-sig").strip()
+    except UnicodeDecodeError:
+        raise ValueError(f"{where}: 不是 UTF-8 / not UTF-8") from None
+    lines = [line.strip() for line in text.splitlines()]
+    if len(lines) != 2 or not all(lines):
+        raise ValueError(f"{where}: 要正好两行，第一行中文、第二行英文，中间不空行（现在 {len(lines)} 行） / "
+                         f"needs exactly two lines, Chinese first, then English, no blank line between "
+                         f"(it has {len(lines)})")
+    zh, en = lines
+    if not FRAGMENT_REF.search(zh):
+        zh = zh.rstrip("。")
+    if not FRAGMENT_REF.search(en):
+        en = en.rstrip(".")
+    for line, limit, number, label in [(zh, MAX_FRAGMENT_CHARS, 1, "中文 / Chinese"),
+                                       (en, MAX_FRAGMENT_EN_CHARS, 2, "英文 / English")]:
+        body = FRAGMENT_REF.sub("", line)
+        if not body or "--" in line or len(body) > limit:
+            raise ValueError(f"{where}: 第 {number} 行（{label}）不超过 {limit} 字、不能有 '--'（现在 {len(body)} 字） / "
+                             f"line {number} ({label}) needs at most {limit} chars without '--' "
+                             f"(it has {len(body)}): {line!r}")
+    if not HAN.search(zh):
+        raise ValueError(f"{where}: 第 1 行要写中文 / line 1 must be the Chinese line: {zh!r}")
+    if HAN.search(en):
+        raise ValueError(f"{where}: 第 2 行要写英文，不能有中文字符 / line 2 must be the English line, "
+                         f"without Chinese characters: {en!r}")
+    return FRAGMENT_TYPES[m[1]], zh, en
+
+
+def check_fragments(root):
+    """Every file of changelog.d (its README aside) is a valid fragment; returns how many there are."""
+    folder = Path(root) / FRAGMENT_DIR
+    count = 0
+    for path in sorted(folder.iterdir()) if folder.is_dir() else []:
+        if path.name != FRAGMENT_README:
+            fragment_item(path.name, path.read_bytes())
+            count += 1
+    return count
+
+
 def machine_line(data):
     text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     if "--" in text:
@@ -150,7 +227,7 @@ def check_announcement(text, version=None, build=None):
     if set(data) != {"version", "build", "upstream", "min_automas", "changes"}:
         raise ValueError("Machine line needs exactly version/build/upstream/min_automas/changes")
     key = version_key(data["version"])
-    if data["build"] != key[1] or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(data["upstream"])):
+    if not is_build(data["build"]) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(data["upstream"])):
         raise ValueError("Machine line build/upstream invalid")
     check_min_automas(data["min_automas"])
     check_changes(data["changes"])
@@ -175,8 +252,9 @@ def check_manifest(tree):
     data = json.loads((tree / MANIFEST).read_text(encoding="utf-8"))
     if data.get("schema") != 1 or set(data) != {"schema", "version", "build", "upstream", "platform", "min_automas", "files"}:
         raise ValueError("Manifest fields differ from schema 1")
-    if build_of(data["version"]) != data["build"]:
-        raise ValueError("Manifest build differs from version")
+    version_key(data["version"])
+    if not is_build(data["build"]):
+        raise ValueError(f"Manifest build must be a positive integer (Pkg.BuildId mas-N) or \"0.N.0\": {data['build']!r}")
     if not re.fullmatch(r"(?:win|linux)-(?:x64|arm64)", str(data["platform"])):
         raise ValueError(f"Manifest platform invalid: {data['platform']!r}")
     check_min_automas(data["min_automas"])
@@ -263,6 +341,8 @@ def metadata(root):
         if hashes != {name: a["sha256"] for name, a in assets.items()}:
             raise ValueError("Size manifest hashes differ from checksum files")
     check_base(root)
+    if count := check_fragments(root):
+        print(f"Changelog fragments OK: {count}")
     if count := check_incoming(root):
         print(f"Incoming patches OK: {count}")
 
@@ -282,6 +362,16 @@ def check_base_row(base_text, s):
         raise ValueError(f"series.json and BASE.md patch counts differ: {s['dir']}")
 
 
+def check_platforms(s):
+    """Every exported patch has a valid platform list."""
+    platforms = s.get("platforms")
+    allowed = {"windows", "macos", "linux", "all"}
+    if not isinstance(platforms, list) or len(platforms) != int(s["count"]):
+        raise ValueError(f"series.json platforms must have one entry per patch: {s['dir']}")
+    if any(not isinstance(item, list) or not item or any(value not in allowed for value in item) for item in platforms):
+        raise ValueError(f"Invalid patch platform: {s['dir']}")
+
+
 def replay(root, work):
     if work.exists():
         raise ValueError("Replay workspace already exists; choose a fresh directory")
@@ -292,9 +382,12 @@ def replay(root, work):
     for s in series:
         if not re.fullmatch(r"platform/[a-zA-Z0-9_/-]+", s["upstream"]) or any(not re.fullmatch(r"[0-9a-f]{40}", s[k]) for k in ["base", "head", "tree"]):
             raise ValueError("Invalid AOSP project/base")
+        check_platforms(s)
         check_base_row(base_text, s)
         directory = s["dir"]
-        if not re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+", directory):
+        # from 0.42 new series directories are named after the version (qemu/0.42.0): the second part may have dots,
+        # but not start with one (so never . or ..)
+        if not re.fullmatch(r"[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", directory):
             raise ValueError("Unsafe series directory")
         repo = work / directory.replace("/", "-")
         repo.mkdir()

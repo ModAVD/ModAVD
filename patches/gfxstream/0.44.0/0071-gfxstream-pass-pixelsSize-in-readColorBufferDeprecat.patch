@@ -1,0 +1,97 @@
+From 0154585ea2d8f7cf64e50fa869d7aa0676864e8e Mon Sep 17 00:00:00 2001
+From: Jason Macnak <natsu@google.com>
+Date: Wed, 14 Oct 2026 15:20:50 +0000
+Subject: [PATCH 071/104] gfxstream: pass pixelsSize in
+ readColorBufferDeprecated and zero buffers
+
+FrameBuffer::Impl::readColorBufferDeprecated() dropped its pixelsSize
+argument when forwarding to readColorBuffer(), allowing outPixelsSize to
+default to UINT64_MAX and bypassing the output buffer size validation
+added in ag/40190735. In addition, ChannelStream and RingStream used
+resize_noinit() on mWriteBuffer, leaving newly allocated reply buffer
+bytes uninitialized if a decoder handler failed early before filling the
+reply buffer.
+
+Forward pixelsSize to readColorBuffer() and use resize() to
+zero-initialize mWriteBuffer allocations in ChannelStream and
+RingStream.
+
+Bug: 288556299
+Test: gfxstream_framebuffer_tests
+Change-Id: I1242d01a5fe90e7b1c2729bd430349aaeeac651d
+(cherry picked from commit cccaad583e3a5395e7499871a16a4ac047054d60)
+---
+ host/channel_stream.cpp        |  4 ++--
+ host/frame_buffer_unittest.cpp | 26 ++++++++++++++++++++++++++
+ host/ring_stream.cpp           |  2 +-
+ 3 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/host/channel_stream.cpp b/host/channel_stream.cpp
+index e8f143a3..a8b7fbc1 100644
+--- a/host/channel_stream.cpp
++++ b/host/channel_stream.cpp
+@@ -28,12 +28,12 @@ using IoResult = RenderChannel::IoResult;
+ 
+ ChannelStream::ChannelStream(RenderChannelImpl* channel, size_t bufSize)
+     : IOStream(bufSize), mChannel(channel) {
+-    mWriteBuffer.resize_noinit(bufSize);
++    mWriteBuffer.resize(bufSize);
+ }
+ 
+ void* ChannelStream::allocBuffer(size_t minSize) {
+     if (mWriteBuffer.size() < minSize) {
+-        mWriteBuffer.resize_noinit(minSize);
++        mWriteBuffer.resize(minSize);
+     }
+     return mWriteBuffer.data();
+ }
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index 89f865b4..2f11be32 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -370,6 +370,32 @@ TEST_F(FrameBufferTest, CreateOpenUpdateCloseColorBuffer_RGB565) {
+     mFb->closeColorBuffer(colorBufferHandle);
+ }
+ 
++TEST_F(FrameBufferTest, ReadColorBufferDeprecatedRejectsUndersizedBuffer) {
++    HandleType handle = mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
++    ASSERT_NE((HandleType)0, handle);
++    EXPECT_EQ(0, mFb->openColorBuffer(handle));
++
++    TestTexture forUpdate = createTestPatternRGBA8888(mWidth, mHeight);
++    mFb->updateColorBuffer(handle, 0, 0, mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM,
++                           forUpdate.data());
++
++    const size_t fullBytes = static_cast<size_t>(mWidth) * mHeight * 4;
++    const size_t smallBytes = 16;
++    constexpr uint8_t kSentinel = 0xAA;
++    std::vector<uint8_t> bufWithGuard(fullBytes, kSentinel);
++
++    // Passing pixelsSize smaller than width * height * bpp must not write past pixelsSize
++    // (b/288556299).
++    mFb->readColorBufferDeprecated(handle, 0, 0, mWidth, mHeight, GL_RGBA, GL_UNSIGNED_BYTE,
++                                   bufWithGuard.data(), smallBytes);
++
++    for (size_t i = smallBytes; i < bufWithGuard.size(); ++i) {
++        ASSERT_EQ(kSentinel, bufWithGuard[i]) << "OOB write at byte " << i;
++    }
++
++    mFb->closeColorBuffer(handle);
++}
++
+ // Tests obtaining EGL configs from FrameBuffer.
+ TEST_F(FrameBufferTest, Configs) {
+     EGLint numConfigs = 0;
+diff --git a/host/ring_stream.cpp b/host/ring_stream.cpp
+index 841fdc90..32d94839 100644
+--- a/host/ring_stream.cpp
++++ b/host/ring_stream.cpp
+@@ -139,7 +139,7 @@ bool RingStream::takeExitRequest(const char* hardWait) {
+ 
+ void* RingStream::allocBuffer(size_t minSize) {
+     if (mWriteBuffer.size() < minSize) {
+-        mWriteBuffer.resize_noinit(minSize);
++        mWriteBuffer.resize(minSize);
+     }
+     return mWriteBuffer.data();
+ }

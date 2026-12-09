@@ -1,0 +1,175 @@
+From 2d7e41ef74e527c86f528986b4bf534b73fca575 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Fri, 4 Dec 2026 10:22:47 +0100
+Subject: [PATCH 150/153] MAS local: recording: mark frames being written in
+ the shared memory (seqlock)
+
+The shared memory screenshot path copies the whole frame in place and only
+afterwards bumps VideoInfo::frameNumber, so a reader cannot tell a frame that
+is being written from a complete one and can read a torn frame.
+
+Make frameNumber a seqlock sequence number: it is incremented before the pixels
+are written (odd: being written) and once more after the pixels and tsUs are
+written (even: complete). It starts at 0, advances by 2 per frame and wraps at
+2^32 (even stays even). The stores are atomic with a release fence / release
+store around the pixel copy. The counter is now a per-instance member instead
+of the process-wide static, and copyFrame() takes a mutex so that only one
+writer runs at a time (ANDROID_EMU_SHM_SYNC_COPY=1 can call it from several
+render threads).
+
+Compatibility: the 24 byte header layout and size are unchanged. Bit 31 of
+VideoInfo::fps in the shared memory is set (kSeqlockFlag) to tell readers that
+frameNumber is a seqlock sequence number; the low bits are still the
+framerate (60). Older emulators do not set it and their frameNumber is a plain
+counter, so a new reader uses the bit to pick the protocol.
+
+Refs ModAVD/ModAVD#431
+---
+ .../recording/video/VideoFrameSharer.cpp      | 34 ++++++++++++++--
+ .../recording/video/VideoFrameSharer.h        | 39 +++++++++++++++----
+ 2 files changed, 62 insertions(+), 11 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp b/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp
+index a76deb88d..120e14aa9 100644
+--- a/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp
++++ b/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp
+@@ -41,7 +41,20 @@ using std::placeholders::_1;
+ using std::placeholders::_2;
+ using std::placeholders::_3;
+ 
+-std::atomic<uint64_t> VideoFrameSharer::sFrameCounter{1};
++namespace {
++
++// frameNumber is read by other processes while it is written, so it is
++// stored atomically. std::atomic_ref needs C++20; frameNumber is 4-byte
++// aligned in the header and the type is lock-free, so the cast is sound.
++static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t) &&
++                      std::atomic<uint32_t>::is_always_lock_free,
++              "frameNumber must be a lock-free atomic");
++
++std::atomic<uint32_t>& asAtomic(uint32_t& v) {
++    return *reinterpret_cast<std::atomic<uint32_t>*>(&v);
++}
++
++}  // namespace
+ 
+ VideoFrameSharer::VideoFrameSharer(uint32_t fbWidth,
+                                    uint32_t fbHeight,
+@@ -80,6 +93,9 @@ bool VideoFrameSharer::initialize() {
+     }
+ 
+     memcpy(mMemory.get(), &mVideo, sizeof(mVideo));
++    // Tell readers that frameNumber is a seqlock sequence number, see
++    // kSeqlockFlag. mVideo.fps itself stays the plain framerate.
++    static_cast<VideoInfo*>(mMemory.get())->fps |= kSeqlockFlag;
+     mReadPixels = android_getReadPixelsFunc();
+     LOG(INFO) << "Initialized handle: " << mHandle;
+     return true;
+@@ -131,15 +147,27 @@ void VideoFrameSharer::frameAvailable() {
+ }
+ 
+ void VideoFrameSharer::copyFrame() {
++    // Seqlock writer (see kSeqlockFlag): one writer at a time.
++    std::lock_guard<std::mutex> lock(mCopyLock);
+     VideoInfo* info = (VideoInfo*)mMemory.get();
+     uint8_t* bPixels = (uint8_t*)mMemory.get() + sizeof(mVideo);
++    auto& seq = asAtomic(info->frameNumber);
++
++    // Odd: a frame is being written. The release fence keeps the pixel
++    // stores after this one.
++    seq.store(++mSeq, std::memory_order_relaxed);
++    std::atomic_thread_fence(std::memory_order_release);
++
+     // TODO: enable displayId > 0
+     mReadPixels(bPixels, mPixelBufferSize, 0);
+ 
+     // Update frame information.
+-    info->frameNumber = sFrameCounter++;
+     info->tsUs = base::System::get()->getUnixTimeUs();
+-    DD("Marshall, frame: %d, ts: %d", info->frameNumber, info->tsUs);
++
++    // Even: the frame is complete. The release store publishes the pixels
++    // and tsUs.
++    seq.store(++mSeq, std::memory_order_release);
++    DD("Marshall, frame: %d, ts: %d", mSeq, (int)info->tsUs);
+ }
+ 
+ size_t VideoFrameSharer::getPixelBytes(VideoInfo info) {
+diff --git a/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.h b/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.h
+index 6df0e5971..7d42dc924 100644
+--- a/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.h
++++ b/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.h
+@@ -18,6 +18,7 @@
+ #include <stdint.h>                            // for uint32_t, uint64_t
+ #include <atomic>                              // for atomic
+ #include <memory>                              // for unique_ptr
++#include <mutex>                               // for mutex
+ #include <string>                              // for string, basic_string
+ #include "aemu/base/memory/SharedMemory.h"  // for SharedMemory
+ #include "android/recording/video/LatestFrameCopier.h"
+@@ -43,22 +44,40 @@ class Producer;
+ // convert the incoming video format to I420 and copy it to the shared memory
+ // location. It will produce AT MOST "fps" frames per second.
+ //
+-// Note, that the existing frame will be overwritten, this can cause encoder
+-// artifacts. See https://en.wikipedia.org/wiki/Screen_tearing for background
+-// information on vsync issues. Vsync is tracked in b/77969099.
++// Note, that the existing frame is overwritten in place. To let readers tell
++// a complete frame from one that is being written (screen tearing, see
++// https://en.wikipedia.org/wiki/Screen_tearing), VideoInfo::frameNumber is a
++// seqlock sequence number, see kSeqlockFlag below.
+ //
+ // The process on the other side can feed this data to the WebRTC system that
+ // will take care of the actual encoding and serialization of the video frames.
+ class VideoFrameSharer {
+ public:
++    // The 24 byte header of the shared memory, the pixels follow it. Its
++    // layout and size must not change: readers find the pixels at offset 24.
+     struct VideoInfo {
+         uint32_t width;
+         uint32_t height;
+-        uint32_t fps;          // Target framerate.
+-        uint32_t frameNumber;  // Frames are ordered
+-        uint64_t tsUs;         // Timestamp when this frame was received.
++        // Target framerate. In the shared memory bit 31 is kSeqlockFlag, the
++        // low 31 bits are the framerate.
++        uint32_t fps;
++        // Seqlock sequence number, see kSeqlockFlag. Frames are ordered.
++        uint32_t frameNumber;
++        uint64_t tsUs;  // Timestamp when this frame was received.
+     };
+ 
++    // Set in bit 31 of VideoInfo::fps in the shared memory: this emulator
++    // writes frameNumber as a seqlock sequence number. Starts at 0, is
++    // incremented before the pixels are written (odd: frame being written,
++    // pixels may be torn) and once more after the pixels and tsUs are written
++    // (even: complete frame). It advances by 2 per frame and wraps at 2^32
++    // (even stays even). A reader copies the pixels only when it sees the same
++    // even value before and after the copy. Older emulators do not set the
++    // bit: their frameNumber is a plain increasing counter, where an odd value
++    // does not mean the frame is being written. In memory mVideo.fps is the
++    // plain framerate, only the header in the shared memory has the flag.
++    static constexpr uint32_t kSeqlockFlag = 0x80000000u;
++
+     VideoFrameSharer(uint32_t fbWidth,
+                      uint32_t fbHeight,
+                      const std::string& handle);
+@@ -86,12 +105,16 @@ private:
+     size_t mPixelBufferSize;
+     // start() registered the frame callback; stop() only undoes a real start.
+     bool mStarted = false;
++    // The seqlock needs a single writer. With ANDROID_EMU_SHM_SYNC_COPY=1
++    // copyFrame() can run on several render threads at once.
++    std::mutex mCopyLock;
++    // Last sequence number written to VideoInfo::frameNumber, guarded by
++    // mCopyLock.
++    uint32_t mSeq = 0;
+     // Copies the newest frame on its own thread (ModAVD/ModAVD#254), or on
+     // the renderer's thread with ANDROID_EMU_SHM_SYNC_COPY=1. Declared last:
+     // it calls copyFrame(), which uses the members above.
+     LatestFrameCopier mCopier;
+-
+-    static std::atomic<uint64_t> sFrameCounter;
+ };
+ }  // namespace recording
+ }  // namespace android

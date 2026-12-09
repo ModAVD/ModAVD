@@ -28,6 +28,7 @@
 | SeaBIOS / SeaVGABIOS | rel-1.11.1（QEMU `roms/seabios` 0551a4be），与 QEMU 2.12.0 发行包里的同名文件逐字节相同 | LGPL-3.0（SeaVGABIOS 是 SeaBIOS 项目的一部分，源码在同一棵树的 `vgasrc/`） | 固件 | `lib\pc-bios\bios*.bin`、`vgabios-*.bin` |
 | iPXE | QEMU `roms/ipxe` 0600d3ae | GPL-2.0-or-later | 固件 | `lib\pc-bios\efi-*.rom` |
 | QEMU 选项 ROM、键盘映射 | 同 QEMU | GPL-2.0 | 固件和数据 | `lib\pc-bios\*.bin`（上面以外的）、`lib\pc-bios\keymaps\` |
+| InstallerX Revived | 26.09（提交 `816ea54141c4`） | GPL-3.0-only | 上游原包，部署进启用执行桥的实例作为系统应用安装器 | 包根 `components\installerx-revived.apk`（对应源码 `InstallerX-Revived-26.09-816ea54141c4.tar.xz`） |
 
 Qt 的预编译文件来自 AOSP，Google 没有记录对应的确切提交，所以源码包里放的是 Qt 6.5.3 官方源码；AOSP 的 Qt 构建脚本 `android/build/python/aemu/prebuilts/qt.py` 在 QEMU 仓库的源码包里。
 
@@ -67,23 +68,35 @@ Qt 的预编译文件来自 AOSP，Google 没有记录对应的确切提交，�
 - Microsoft Visual C++ 2022 运行库 14.42.34433（根目录和 `qemu\windows-x86_64\` 下的 `concrt140`、`msvcp140*`、`vccorlib140`、`vcruntime140*`）；
 - `lib64\gles_angle\d3dcompiler_47.dll`（文件版本 10.0.22621.755，Direct3D 着色器编译器，随 AOSP 的 ANGLE 预编译件原样附带）。依据是 Windows SDK 许可条款第 2.a 节「Distributable Code」：列在 REDIST.TXT 清单上的文件可以随自己的程序以目标代码形式分发；清单在许可条款给出的 http://go.microsoft.com/fwlink/?LinkId=524842 。这里只引用条款和清单地址，没有附原文。
 
-## 程序图标（同人创作）
+## 程序图标
 
-`emulator.exe`、`emulator-check.exe`、`qemu\windows-x86_64\qemu-system-x86_64.exe`、`qemu-system-x86_64-headless.exe` 里编进去的程序图标和窗口图标，是 ModAVD 换上的同人创作图像，画的是《明日方舟》的艾雅法拉，角色版权归上海鹰角网络所有。这些图像**不随 Apache-2.0、GPL 或本包里的任何其他许可证授权**。见 `NOTICE.txt` 第 2 部分「ModAVD program icon (fan art)」和仓库 README 的「图标与美术」。
+`emulator.exe`、`emulator-check.exe`、`qemu\windows-x86_64\qemu-system-x86_64.exe`、`qemu-system-x86_64-headless.exe` 里编进去的程序图标和窗口图标，是 ModAVD 换上的自己的图标。这些图像**不随 Apache-2.0、GPL 或本包里的任何其他许可证授权**。见 `NOTICE.txt` 第 2 部分的程序图标条目和仓库 README 的「图标与美术」。
 
 ## 包根目录的其他文件
 
 | 文件 | 许可证 |
 |---|---|
 | `components\de.jrpie.android.launcher_57.apk`（µLauncher 0.2.12，F-Droid 发布的原包） | MIT；按它的构建文件，APK 里还有 AndroidX、Material Components、Kotlin 标准库、kotlinx.serialization，都是 Apache-2.0 |
-| `补全组件.bat`、`收集问题信息.bat`、`tools\*.ps1`、`说明.txt`、`LICENSES\NOTICE.*` | Apache-2.0，Copyright 2026 qiyinxi |
-| `ModAVD.exe`（管理器）、`tools\modavd.exe`（命令行、MCP），0.36.0 起 | AGPL-3.0-or-later，Copyright 2026 qiyinxi；静态链接的 Go 运行时和标准库是 BSD-3-Clause；`ModAVD.exe` 的程序图标是同人创作，同上文「程序图标」。源码在 [ModAVD/ModAVDManager](https://github.com/ModAVD/ModAVDManager) |
+| `components\installerx-revived.apk`（InstallerX Revived 26.09，上游 GitHub Release 原包 `InstallerX-Revived-online-26.09.apk`） | GPL-3.0-only，Copyright iamr0s 及 InstallerX Revived 贡献者；许可证全文在 `LICENSES\GPL-3.0.txt`。对应源码归档 `InstallerX-Revived-26.09-816ea54141c4.tar.xz` 随同一 Release 的源码包发布，上游仓库在 [wxxsfxyzm/InstallerX-Revived](https://github.com/wxxsfxyzm/InstallerX-Revived)（tag `26.09`，提交 `816ea54141c4`） |
+| `补全组件.bat`、`收集问题信息.bat`、`tools\*.ps1`、`LICENSES\NOTICE.*` | Apache-2.0，Copyright 2026 qiyinxi |
+| `ModAVD.exe`（管理器）、`tools\modavd.exe`（命令行、MCP），0.36.0 起 | AGPL-3.0-or-later，Copyright 2026 qiyinxi；静态链接的 Go 运行时和标准库是 BSD-3-Clause；`ModAVD.exe` 的程序图标同上文「程序图标」。源码在 [ModAVD/ModAVDManager](https://github.com/ModAVD/ModAVDManager) |
 | `components\modavd-ime.apk`（宿主输入法），0.36.0 起 | AGPL-3.0-or-later，Copyright 2026 qiyinxi。源码在 [ModAVD/ModAVDHostIME](https://github.com/ModAVD/ModAVDHostIME) |
 | `sdk\emulator\resources\modavd\*`（arm64 执行桥：`libmodavd_bridge.so`、`libmodavd_gate.so`、`modavd_bridge.rc`），0.36.0 起 | AGPL-3.0-or-later，Copyright 2026 qiyinxi；`libmodavd_gate.so` 静态链接的 Android NDK 的 LLVM libc++ / libc++abi 是 Apache-2.0 WITH LLVM-exception。源码在本仓库的 [bridge/](bridge/) |
+| `extras\modavd_extras.dll`（截图库），0.39.0 起 | LGPL-3.0-or-later，Copyright 2026 qiyinxi；静态链接 Microsoft 的 C 运行库。源码在 [ModAVD/ModAVDExtras](https://github.com/ModAVD/ModAVDExtras) |
+| `mumu-shim\shell\sdk\external_renderer_ipc.dll`（MuMu 兼容外壳） | LGPL-3.0-or-later，Copyright 2026 qiyinxi；静态链接 Microsoft 的 C 运行库，不含 MuMu 或 MaaCore 的代码。源码在 [ModAVD/ModAVDExtras](https://github.com/ModAVD/ModAVDExtras) |
 
 `补全组件.bat` 那一行是 `37.2.10-mas30` 的情况。0.36.0 起，其中包根的 `.bat` 和 `tools\*.ps1`（源码在本仓库的 [package/](package/)）改按 AGPL-3.0-or-later 发布；见 README 的[许可证与源码](README.md#许可证与源码)。0.38.2 起包里不再有 `.bat`，`tools\` 下的脚本只剩装执行桥的 `modavd-bridge.ps1`，补全组件、收集问题信息由管理器和命令行做。
 
-最后三行是 ModAVD 自己的程序，源码都在同一个 Release 的源码包（`ModAVD-<版本>-sources.zip`）里的 `modavd-src-<提交>.tar.xz`，`LICENSE` 和 `NOTICE` 在归档里；许可证全文是包里的 `LICENSES\AGPL-3.0.txt`。
+最后四行是 ModAVD 自己的程序，源码都在同一个 Release 的源码包（`ModAVD-<版本>-sources.zip`）里的 `modavd-src.tar.xz`（0.36.0 时叫 `modavd-src-<提交>.tar.xz`），`LICENSE` 和 `NOTICE` 在归档里；许可证全文是包里的 `LICENSES\AGPL-3.0.txt`，截图库是 `LICENSES\LGPL-3.0.txt` 和它所补充的 `LICENSES\GPL-3.0.txt`。
+
+## 安装程序
+
+`ModAVD-<版本>-win-x64-setup.exe` 装进去的文件和 zip 主包逐个相同，另外带着 Inno Setup 自己的部分。安装程序的脚本在本仓库的 [tools/installer/](tools/installer/)。
+
+| 文件 | 许可证 |
+|---|---|
+| 安装程序本身、装好后目录里的 `unins000.exe`（Inno Setup 6 的安装和卸载模块） | Inno Setup License，Copyright Jordan Russell、Martijn Laan；允许再分发，要求保留版权声明和网址。见 https://jrsoftware.org/files/is/license.txt |
+| 简体中文界面文字（[tools/installer/ChineseSimplified.isl](tools/installer/ChineseSimplified.isl)） | 原样取自 Inno Setup 官方仓库 [jrsoftware/issrc](https://github.com/jrsoftware/issrc) 的 `Files/Languages/ChineseSimplified.isl`（提交 `6ef32198e`），译者 Zhenghan Yang（Kira）；按 Inno Setup 仓库的 `license.txt` |
 
 ## 不在包里的
 

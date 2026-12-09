@@ -14,11 +14,11 @@
 
 <#
 .SYNOPSIS
-魔改 AVD：给一台实例装上 / 卸掉 arm64 执行桥（阴阳师等只有 arm64 版本、带加固的游戏要靠它）。
+ModAVD：给一台实例装上 / 卸掉 arm64 执行桥（阴阳师等只有 arm64 版本、带加固的游戏要靠它）。
 
 .DESCRIPTION
 装进客体的是三个我们自己的文件，外加往 /vendor/build.prop 追加的一行。
-Google 的翻译层 /system/lib64/libndk_translation.so 一个字节都不改。
+本脚本不改 Google 的翻译层 /system/lib64/libndk_translation.so。管理器开机后另挂一份本机生成的补丁副本，只改提示类指令（SEVL、SEV、WFE、WFI）的解码，镜像文件不动。
 
   /system/lib64/libmodavd_bridge.so     native bridge 入口 shim（标签 u:object_r:system_lib_file:s0，644）
   /system/lib64/libmodavd_gate.so       执行桥伴生库（同上）
@@ -185,33 +185,28 @@ function Sha256File([string]$Path) {
     return (-join ($bytes | ForEach-Object { $_.ToString('x2') }))
 }
 
-# 跑 adb，返回退出码、stdout、stderr。stderr 走文件：PS 5.1 下把原生命令的 stderr
-# 用 2>&1 并进成功流，在 $ErrorActionPreference='Stop' 时会直接抛异常。
+# 跑 adb，返回退出码、stdout、stderr。直接取错误记录里的消息，避开 PowerShell 写文件时加的错误位置和源码。
 function Invoke-Adb {
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
-    # 跑 adb 和抓它的 stderr 都是宿主侧的脚手架，不是被 -WhatIf 预览的那个操作：
-    # 真正会改客体的每一步都各自过 ShouldProcess。重定向运算符本身也认 $WhatIfPreference，
-    # 不在这里关掉的话 -WhatIf 下连 stderr 文件都不会建。函数作用域，不外泄。
-    $WhatIfPreference = $false
-    # Windows PowerShell 5.1 在 ErrorActionPreference=Stop 下，会把原生命令写到 stderr 的每一行
-    # （adb push 的「1 file pushed」就写在 stderr）当成终止错误抛出，哪怕已经重定向到文件；
-    # PowerShell 7.2 起不这样。函数作用域里放成 Continue，stderr 照样进文件，由调用方看退出码。
+    # 5.1 的原生命令 stderr 在 Stop 下会抛异常；新版可按设置为非零退出码另造错误。这里都由调用方看退出码。
     $ErrorActionPreference = 'Continue'
-    $errFile = Join-Path $script:WorkDir ('adb-err-' + [guid]::NewGuid().ToString('N') + '.txt')
-    $code = -1
-    $out = ''
-    $err = ''
-    try {
-        $raw = & $script:AdbExe @Arguments 2>$errFile
-        $code = $LASTEXITCODE
-        if ($null -ne $raw) { $out = ($raw | Out-String) }
-        if (Test-Path -LiteralPath $errFile) { $err = [IO.File]::ReadAllText($errFile) }
-        # 5.1 把 stderr 写成格式化的错误记录（「adb.exe : <原文>」加 CategoryInfo 等行），还原成原文
-        $err = (($err -split "`r?`n") | Where-Object { $_.Trim() -and $_ -notmatch '^\s*\+ (CategoryInfo|FullyQualifiedErrorId)\s*:' -and $_ -notmatch '^\s*\+\s*$' } | ForEach-Object { $_ -replace '^\S+\.exe : ', '' }) -join "`n"
-    } finally {
-        if (Test-Path -LiteralPath $errFile) { Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue }
+    $PSNativeCommandUseErrorActionPreference = $false
+    $raw = & $script:AdbExe @Arguments 2>&1
+    $code = $LASTEXITCODE
+    $stdout = [Collections.Generic.List[string]]::new()
+    $stderr = [Collections.Generic.List[string]]::new()
+    foreach ($line in $raw) {
+        if ($line -is [System.Management.Automation.ErrorRecord]) {
+            $stderr.Add($line.Exception.Message)
+        } else {
+            $stdout.Add($line)
+        }
     }
-    return [pscustomobject]@{ Code = $code; Out = $out.Trim(); Err = $err.Trim() }
+    return [pscustomobject]@{
+        Code = $code
+        Out = ($stdout -join [Environment]::NewLine).Trim()
+        Err = ($stderr -join "`n").Trim()
+    }
 }
 
 function Invoke-Device { param([Parameter(Mandatory = $true)][string[]]$Arguments) return (Invoke-Adb ($script:Dev + $Arguments)) }
@@ -420,7 +415,7 @@ if (-not $PSBoundParameters.ContainsKey('AdbPort')) {
         } catch { Warn "读不了 $meta（$($_.Exception.Message)），按默认 20050" }
     }
 }
-if ($AdbPort -eq 5037) { Die '拒绝 adb 的默认端口 5037（-AdbPort）。魔改 AVD 一律用自己的私有 server。' 2 }
+if ($AdbPort -eq 5037) { Die '拒绝 adb 的默认端口 5037（-AdbPort）。ModAVD 一律用自己的私有 server。' 2 }
 if ($AdbPort -lt 1 -or $AdbPort -gt 65535) { Die "-AdbPort 不是合法端口：$AdbPort" 2 }
 
 # 提示「重跑」时照用户这一次实际给的参数拼命令：改过端口、路径的人照抄也不会跑错
@@ -523,8 +518,12 @@ if ($script:AvdDir) {
 $script:EmuBuild = 0
 $sprops = Join-Path $Root 'sdk\emulator\source.properties'
 if (Test-Path -LiteralPath $sprops) {
-    $bm = Select-String -LiteralPath $sprops -Pattern '^Pkg\.BuildId=mas-(\d+)'
-    if ($bm) { $script:EmuBuild = [int]$bm.Matches[0].Groups[1].Value }
+    # 构建号：到 0.41 是 mas-N（按 0.N.0 算），0.42 起是版本号 0.N.0；这里只拿来和 0.36.0 比，记成 N
+    $bm = Select-String -LiteralPath $sprops -Pattern '^Pkg\.BuildId=(?:mas-(\d+)|(\d+)\.(\d+)\.(\d+))'
+    if ($bm) {
+        $g = $bm.Matches[0].Groups
+        $script:EmuBuild = if ($g[1].Success) { [int]$g[1].Value } elseif ([int]$g[2].Value -gt 0) { [int]::MaxValue } else { [int]$g[3].Value }
+    }
 }
 
 function Set-WritableMarker {

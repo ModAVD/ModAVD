@@ -1,0 +1,69 @@
+{
+  "version": "0.44.1",
+  "manager": "0.44.1",
+  "components": {
+    "extras": "0.44.1",
+    "ime": "0.44.1",
+    "kernelsu": "0.44.1"
+  },
+  "issues": [
+    {
+      "issue": 323,
+      "prs": [
+        "ModAVDManager#234",
+        "ModAVDManager#235"
+      ],
+      "kind": "keep",
+      "note": "0.44.1 带了这两处改动，但回归实测彻底移除后 meta-overlayfs 目录和 metamodule 链接仍然留着，会提示未清完，重试也一样。原因：清理在换回原版启动文件重新开机之后做，这时 ksu_file 这个 SELinux 标签无效，检查 modules.img 是否为空的 loop 挂载读不了文件（内核日志 Buffer I/O error on dev loop，avc denied read），脚本按无法确认保留。不丢数据。这个 issue 继续开着，等修复。"
+    },
+    {
+      "issue": 322,
+      "prs": [
+        "ModAVDManager#234",
+        "ModAVDManager#235"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 309,
+      "prs": [
+        "ModAVDKernelSU#4"
+      ],
+      "kind": "close",
+      "note": "KernelSU 模块 v0.44.1 带这个修复，管理器 0.44.1 钉的就是它。"
+    },
+    {
+      "issue": 305,
+      "prs": [
+        "ModAVDManager#236"
+      ],
+      "kind": "keep",
+      "note": "0.44.1 起实例卡片和 modavd list 标出已配置 KernelSU 的实例。别的状态要不要标记，在这里接着讨论。"
+    },
+    {
+      "issue": 286,
+      "prs": [
+        "ModAVDManager#231"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 268,
+      "prs": [
+        "ModAVD#293"
+      ],
+      "kind": "keep",
+      "note": "修在安装程序（tools/installer，ModAVD/ModAVD#293）。0.44.1 也不带安装程序，等安装程序发出去的那一版再关。"
+    },
+    {
+      "issue": 89,
+      "prs": [
+        "ModAVDManager#233"
+      ],
+      "kind": "keep",
+      "note": "0.44.1 的问题包会记明日方舟每次启动的结果、资源出错当场的文件状态和内核日志、关机时是否在下载。根因还没查清，这个 issue 继续开着，等带这些记录的问题包。"
+    }
+  ]
+}

@@ -46,7 +46,7 @@ The notices is included for the library: ModAVD manager and command line (modavd
 ModAVD.exe (the instance manager) and tools\modavd.exe (the command line and
 MCP server), written in Go by the ModAVD project. Both contain the Go runtime
 and standard library (see the next entry); the icon of ModAVD.exe is covered
-by "ModAVD program icon (fan art)" above. Source code:
+by "ModAVD program icon" above. Source code:
 https://github.com/ModAVD/ModAVDManager; the source of this build is
 ModAVDManager in modavd-src.tar.xz, in the sources ZIP of the same GitHub
 Release.
@@ -106,4 +106,100 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+===========================================================
+Notices for file(s):
+(package root) extras/modavd_extras.dll
+The notices is included for the library: ModAVDExtras capture library (modavd_extras.dll)
+
+===========================================================
+[ModAVD]
+extras/modavd_extras.dll is ModAVD's capture library (ModAVDExtras), written
+by the ModAVD project: automation tools load it from the extras folder to
+read an instance's frames from the emulator's shared memory without adb.
+Apart from the Microsoft C runtime, which it links statically, it contains
+no third-party code. Source code: https://github.com/ModAVD/ModAVDExtras;
+the source of this build is ModAVDExtras in modavd-src.tar.xz, in the
+sources ZIP of the same GitHub Release.
+
+Copyright 2026 qiyinxi
+
+This library is free software: you can redistribute it and/or modify it
+under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or (at your
+option) any later version.
+
+This library is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public
+License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+(LICENSES\LGPL-3.0.txt) and of the GNU General Public License that it
+supplements (LICENSES\GPL-3.0.txt) along with this library. If not, see
+<https://www.gnu.org/licenses/>.
+
+===========================================================
+Notices for file(s):
+(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll
+The notices is included for the library: ModAVDExtras MuMu compatibility shell (external_renderer_ipc.dll)
+
+===========================================================
+[ModAVD]
+mumu-shim/shell/sdk/external_renderer_ipc.dll is ModAVD's compatibility
+shell (ModAVDExtras), written by the ModAVD project: MAA loads it when its
+MuMu path is set to the mumu-shim folder, and it reads an instance's frames
+from the emulator's shared memory. Its exported function names match the
+ones MaaCore looks up in MuMu's external_renderer_ipc.dll; it contains no
+code from MuMu or MaaCore. Apart from the Microsoft C runtime, which it
+links statically, it contains no third-party code. Source code:
+https://github.com/ModAVD/ModAVDExtras; the source of this build is
+ModAVDExtras in modavd-src.tar.xz, in the sources ZIP of the same GitHub
+Release.
+
+Copyright 2026 qiyinxi
+
+This library is free software: you can redistribute it and/or modify it
+under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or (at your
+option) any later version.
+
+This library is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public
+License for more details.
+
+You should have received a copy of the GNU Lesser General Public License
+(LICENSES\LGPL-3.0.txt) and of the GNU General Public License that it
+supplements (LICENSES\GPL-3.0.txt) along with this library. If not, see
+<https://www.gnu.org/licenses/>.
+
+===========================================================
+Notices for file(s):
+(package root) components/installerx-revived.apk
+The notices is included for the library: InstallerX Revived 26.09 (com.rosan.installer.x.revived)
+
+===========================================================
+[ModAVD]
+components/installerx-revived.apk is the unmodified upstream release APK
+(InstallerX-Revived-online-26.09.apk) of InstallerX Revived 26.09, installed
+into the instance's writable system overlay as its package installer. Source
+code: https://github.com/wxxsfxyzm/InstallerX-Revived (tag 26.09, commit
+816ea54141c452934de71f40813872ad88079e79); the corresponding source archive is
+InstallerX-Revived-26.09-816ea54141c4.tar.xz, in the sources ZIP of the same
+GitHub Release.
+
+Copyright (C) iamr0s and InstallerX Revived Contributors
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, version 3 of the License.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with
+this program (LICENSES\GPL-3.0.txt). If not, see
+<https://www.gnu.org/licenses/>.
 

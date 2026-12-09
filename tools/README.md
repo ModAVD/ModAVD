@@ -1,13 +1,18 @@
 # 发版和编译工具
 
+**简体中文** | [English](README.en.md)
+
+<!-- README.md 和 README.en.md 逐节对应：改了其中一份，请在同一个 PR 里把另一份也改了。 -->
+
 维护者和平台负责人用的工具，不随包发出。入口都是 PowerShell 7（`pwsh`），辅助代码只用 Python 3.12 标准库。
 发版前回归（端到端测试）在单独的仓库 [ModAVDE2E](https://github.com/ModAVD/ModAVDE2E)：它在装好的整包上测、跨好几个仓库，
 要测试机和游戏实例，不跟着这个仓库发版。
 
 | 目录 | 做什么 |
 | --- | --- |
-| [`build/`](build/) | `build-sdk.ps1`：从 AOSP 模拟器源码树增量编出 `sdk-masN`，记下编译时各仓库的提交，放进执行桥载荷 |
+| [`build/`](build/) | `build-sdk.ps1`：从 AOSP 模拟器源码树增量编出 `sdk-0.N.0`（0.41 及以前 `sdk-masN`），记下编译时各仓库的提交，放进执行桥载荷 |
 | [`gate/`](gate/README.md) | `stage-payload.ps1`：核对 arm64 执行桥三个载荷文件的固定哈希，放进 SDK 树 |
+| [`installer/`](installer/README.md) | `build-installer.ps1`：把发版 zip 编成 Inno Setup 安装程序 `ModAVD-<版本>-win-x64-setup.exe`（还没接进发版流程） |
 | [`pubrel/`](pubrel/README.md) | `release.ps1`：组包、导出并回放补丁、源码包、Release 说明、隐私扫描，可选创建 GitHub 草稿 |
 
 CI 用的检查（`checks.py`、`privacy.py`、白名单）在仓库的 [`scripts/`](../scripts/)，发版工具直接用那一份。

@@ -1,0 +1,284 @@
+From dcbb841543b11e7d6196a44975e99c3d84402fce Mon Sep 17 00:00:00 2001
+From: Bo Hu <bohu@google.com>
+Date: Wed, 14 Oct 2026 22:00:45 -0700
+Subject: [PATCH 077/104] gfxstream: harden snapshot deserialization and
+ compressed mipmap bounds
+
+Fix six host-side bounds and type-validation issues in snapshot loading
+and Vulkan compressed texture emulation:
+
+1. ReadBuffer::onLoad(): replace the debug-only assert(m_validData <=
+   m_size) with an unconditional runtime check and null check on m_buf
+   before reading into m_readPtr (b/511535922).
+
+2. IOStream::load(), ChannelStream::onLoad()/commitBuffer(), and
+   RingStream::onLoad(): clamp m_bufsize and m_free against the loaded
+   mWriteBuffer capacity so a crafted snapshot cannot cause alloc() or
+   commitBuffer() to read/write past mWriteBuffer (b/511538962).
+
+3. RingStream::onLoad() / LoadAsgContext(): clamp the snapshot-supplied
+   ASG buffer_size against the host-allocated mBufSize before reading
+   into context->buffer, and clamp mSavedRingConfig.buffer_size so
+   reloadRingConfig() cannot re-inject the oversized value (b/511538932).
+
+4. GLESv2Context::GLESv2Context(stream) and validateAtt0PreDraw(): cap
+   m_att0ArrayLength at kMaxAtt0ArrayLength and compute
+   4 * m_att0ArrayLength in size_t to prevent 32-bit multiplication
+   overflow before new GLfloat[] and stream->read() (b/511536609).
+
+5. ObjectData(stream): enforce the concrete subclass ObjectDataType tag
+   for ShaderParser (SHADER_DATA) and ProgramData (PROGRAM_DATA) on
+   snapshot load instead of trusting the stream, and validate
+   getDataType() == SHADER_DATA in ProgramData::postLoad() before
+   casting to ShaderParser*. The snapshot wire format is unchanged
+   (b/511540429).
+
+6. CompressedImageInfo: bounds-check compressedMipmap(level), clamp
+   getImageSubresourceRange() against mMipLevels/mLayerCount to prevent
+   unsigned underflow, bound decompress() descriptor set iteration, guard
+   mipmapExtent() shift >= 32, and skip out-of-range mip levels in the
+   VkDecoderGlobalState image view / copy handlers (b/509611425).
+
+Drive-by: on_vkCmdCopyBufferToImage2[KHR] built VkCopyBufferToImageInfo2
+from an uninitialized local, leaving sType/pNext/srcBuffer/dstImageLayout
+as garbage. Initialize it from the guest-supplied struct.
+
+Bug: 511535922
+Bug: 511538962
+Bug: 511538932
+Bug: 511536609
+Bug: 511540429
+Bug: 509611425
+Test: ninja -C external/qemu/objs gfxstream_backend Vulkan_unittests gfxstream_backend_unittests
+Test: Vulkan_unittests
+Change-Id: Ic4372c82cec15afaf403db501c6718b99077f95e
+
+[MAS backport: partial. Only the host/vulkan runtime changes are taken:
+item 6 (CompressedImageInfo mip/layer bounds, decompress() descriptor
+set bound, mipmapExtent() shift guard, skipping out-of-range mip levels
+in the VkDecoderGlobalState image view / copy handlers) and the
+VkCopyBufferToImageInfo2[KHR] initialization drive-by. Items 1-5
+(snapshot deserialization in ReadBuffer, IOStream, ChannelStream,
+RingStream, GLESv2Context, ObjectData/ShaderParser/ProgramData) are not
+taken: snapshots are not used here.]
+(cherry picked from commit 558665f47ca6dfe3d358766679afe3947882822a)
+---
+ .../compressed_image_info.cpp                 | 32 +++++++++++++------
+ .../emulated_textures/compressed_image_info.h |  7 +++-
+ host/vulkan/vk_decoder_global_state.cpp       | 31 ++++++++++++++----
+ 3 files changed, 53 insertions(+), 17 deletions(-)
+
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.cpp b/host/vulkan/emulated_textures/compressed_image_info.cpp
+index add9dd74..d4740003 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.cpp
++++ b/host/vulkan/emulated_textures/compressed_image_info.cpp
+@@ -631,7 +631,7 @@ std::vector<VkImageMemoryBarrier> CompressedImageInfo::getImageBarriers(
+     mipmapBarrier.subresourceRange.levelCount = 1;
+     imageBarriers.insert(imageBarriers.begin(), range.levelCount, mipmapBarrier);
+     for (uint32_t j = 0; j < range.levelCount; j++) {
+-        imageBarriers[j].image = mCompressedMipmaps[range.baseMipLevel + j];
++        imageBarriers[j].image = compressedMipmap(range.baseMipLevel + j);
+     }
+ 
+     // Add a barrier for the output image
+@@ -644,11 +644,19 @@ std::vector<VkImageMemoryBarrier> CompressedImageInfo::getImageBarriers(
+ VkImageSubresourceRange CompressedImageInfo::getImageSubresourceRange(
+     const VkImageSubresourceRange& range) const {
+     VkImageSubresourceRange result = range;
+-    if (result.levelCount == VK_REMAINING_MIP_LEVELS) {
+-        result.levelCount = mMipLevels - range.baseMipLevel;
+-    }
+-    if (result.layerCount == VK_REMAINING_ARRAY_LAYERS) {
+-        result.layerCount = mLayerCount - range.baseArrayLayer;
++    if (result.baseMipLevel >= mMipLevels) {
++        result.baseMipLevel = mMipLevels;
++        result.levelCount = 0;
++    } else if (result.levelCount == VK_REMAINING_MIP_LEVELS ||
++               result.levelCount > mMipLevels - result.baseMipLevel) {
++        result.levelCount = mMipLevels - result.baseMipLevel;
++    }
++    if (result.baseArrayLayer >= mLayerCount) {
++        result.baseArrayLayer = mLayerCount;
++        result.layerCount = 0;
++    } else if (result.layerCount == VK_REMAINING_ARRAY_LAYERS ||
++               result.layerCount > mLayerCount - result.baseArrayLayer) {
++        result.layerCount = mLayerCount - result.baseArrayLayer;
+     }
+     return result;
+ }
+@@ -774,7 +782,10 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
+         // The old shader is per-block, the new shaders are per-pixel
+         perPixel = GpuDecompressionPipelineManager::astcDecoder() != AstcDecoder::Old;
+     }
+-    for (uint32_t i = range.baseMipLevel; i < range.baseMipLevel + range.levelCount; i++) {
++    const uint32_t endMipLevel = std::min<uint32_t>(
++        range.baseMipLevel + range.levelCount,
++        static_cast<uint32_t>(mDecompDescriptorSets.size()));
++    for (uint32_t i = range.baseMipLevel; i < endMipLevel; i++) {
+         vk->vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                     mDecompPipeline->pipelineLayout(), 0, 1,
+                                     mDecompDescriptorSets.data() + i, 0, nullptr);
+@@ -785,10 +796,11 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
+ }
+ 
+ VkExtent3D CompressedImageInfo::mipmapExtent(uint32_t level) const {
++    const uint32_t shift = std::min<uint32_t>(level, 31);
+     return {
+-        .width = std::max<uint32_t>(mExtent.width >> level, 1),
+-        .height = std::max<uint32_t>(mExtent.height >> level, 1),
+-        .depth = std::max<uint32_t>(mExtent.depth >> level, 1),
++        .width = std::max<uint32_t>(mExtent.width >> shift, 1),
++        .height = std::max<uint32_t>(mExtent.height >> shift, 1),
++        .depth = std::max<uint32_t>(mExtent.depth >> shift, 1),
+     };
+ }
+ 
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.h b/host/vulkan/emulated_textures/compressed_image_info.h
+index 9db6cab3..115d71c8 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.h
++++ b/host/vulkan/emulated_textures/compressed_image_info.h
+@@ -112,7 +112,12 @@ class CompressedImageInfo {
+     bool isEtc2() const;
+     bool isAstc() const;
+     VkDevice device() const { return mDevice; }
+-    VkImage compressedMipmap(uint32_t level) { return mCompressedMipmaps[level]; }
++    VkImage compressedMipmap(uint32_t level) const {
++        if (level >= mCompressedMipmaps.size()) {
++            return VK_NULL_HANDLE;
++        }
++        return mCompressedMipmaps[level];
++    }
+     VkImage outputImage() { return mOutputImage; }
+     void setOutputImage(VkImage image) { mOutputImage = image; }
+     bool canDecompressOnCpu() { return mAstcTexture != nullptr; }
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index b47532f9..16b62687 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -3702,6 +3702,9 @@ class VkDecoderGlobalState::Impl {
+             needEmulatedAlpha = false;
+             createInfo.image = imageInfo->compressInfo->compressedMipmap(
+                 pCreateInfo->subresourceRange.baseMipLevel);
++            if (createInfo.image == VK_NULL_HANDLE) {
++                return VK_ERROR_INITIALIZATION_FAILED;
++            }
+             createInfo.subresourceRange.baseMipLevel = 0;
+             pCreateInfo = &createInfo;
+         }
+@@ -5542,10 +5545,12 @@ class VkDecoderGlobalState::Impl {
+             if (srcImg->compressInfo) {
+                 srcImageMip =
+                     srcImg->compressInfo->compressedMipmap(pRegions[r].srcSubresource.mipLevel);
++                if (srcImageMip == VK_NULL_HANDLE) continue;
+             }
+             if (dstImg->compressInfo) {
+                 dstImageMip =
+                     dstImg->compressInfo->compressedMipmap(pRegions[r].dstSubresource.mipLevel);
++                if (dstImageMip == VK_NULL_HANDLE) continue;
+             }
+             VkImageCopy region = CompressedImageInfo::getCompressedMipmapsImageCopy(
+                 pRegions[r], srcImg->compressInfo.get(), dstImg->compressInfo.get());
+@@ -5574,8 +5579,10 @@ class VkDecoderGlobalState::Impl {
+         CompressedImageInfo& cmpInfo = *imageInfo->compressInfo;
+         for (uint32_t r = 0; r < regionCount; r++) {
+             uint32_t mipLevel = pRegions[r].imageSubresource.mipLevel;
++            VkImage mipImage = cmpInfo.compressedMipmap(mipLevel);
++            if (mipImage == VK_NULL_HANDLE) continue;
+             VkBufferImageCopy region = cmpInfo.getBufferImageCopy(pRegions[r]);
+-            vk->vkCmdCopyImageToBuffer(commandBuffer, cmpInfo.compressedMipmap(mipLevel),
++            vk->vkCmdCopyImageToBuffer(commandBuffer, mipImage,
+                                        srcImageLayout, dstBuffer, 1, &region);
+         }
+     }
+@@ -5605,10 +5612,12 @@ class VkDecoderGlobalState::Impl {
+             if (srcImg->compressInfo) {
+                 srcImageMip = srcImg->compressInfo->compressedMipmap(
+                     pCopyImageInfo->pRegions[r].srcSubresource.mipLevel);
++                if (srcImageMip == VK_NULL_HANDLE) continue;
+             }
+             if (dstImg->compressInfo) {
+                 dstImageMip = dstImg->compressInfo->compressedMipmap(
+                     pCopyImageInfo->pRegions[r].dstSubresource.mipLevel);
++                if (dstImageMip == VK_NULL_HANDLE) continue;
+             }
+ 
+             VkCopyImageInfo2 inf2 = *pCopyImageInfo;
+@@ -5642,11 +5651,13 @@ class VkDecoderGlobalState::Impl {
+         CompressedImageInfo& cmpInfo = *imageInfo->compressInfo;
+         for (uint32_t r = 0; r < pCopyImageToBufferInfo->regionCount; r++) {
+             uint32_t mipLevel = pCopyImageToBufferInfo->pRegions[r].imageSubresource.mipLevel;
++            VkImage mipImage = cmpInfo.compressedMipmap(mipLevel);
++            if (mipImage == VK_NULL_HANDLE) continue;
+             VkBufferImageCopy2 region = cmpInfo.getBufferImageCopy(pCopyImageToBufferInfo->pRegions[r]);
+             VkCopyImageToBufferInfo2 inf = *pCopyImageToBufferInfo;
+             inf.regionCount = 1;
+             inf.pRegions = &region;
+-            inf.srcImage = cmpInfo.compressedMipmap(mipLevel);
++            inf.srcImage = mipImage;
+ 
+             vk->vkCmdCopyImageToBuffer2(commandBuffer, &inf);
+         }
+@@ -5677,10 +5688,12 @@ class VkDecoderGlobalState::Impl {
+             if (srcImg->compressInfo) {
+                 srcImageMip = srcImg->compressInfo->compressedMipmap(
+                     pCopyImageInfo->pRegions[r].srcSubresource.mipLevel);
++                if (srcImageMip == VK_NULL_HANDLE) continue;
+             }
+             if (dstImg->compressInfo) {
+                 dstImageMip = dstImg->compressInfo->compressedMipmap(
+                     pCopyImageInfo->pRegions[r].dstSubresource.mipLevel);
++                if (dstImageMip == VK_NULL_HANDLE) continue;
+             }
+ 
+             VkCopyImageInfo2KHR inf2 = *pCopyImageInfo;
+@@ -5714,11 +5727,13 @@ class VkDecoderGlobalState::Impl {
+         CompressedImageInfo& cmpInfo = *imageInfo->compressInfo;
+         for (uint32_t r = 0; r < pCopyImageToBufferInfo->regionCount; r++) {
+             uint32_t mipLevel = pCopyImageToBufferInfo->pRegions[r].imageSubresource.mipLevel;
++            VkImage mipImage = cmpInfo.compressedMipmap(mipLevel);
++            if (mipImage == VK_NULL_HANDLE) continue;
+             VkBufferImageCopy2KHR region = cmpInfo.getBufferImageCopy(pCopyImageToBufferInfo->pRegions[r]);
+             VkCopyImageToBufferInfo2KHR inf = *pCopyImageToBufferInfo;
+             inf.regionCount = 1;
+             inf.pRegions = &region;
+-            inf.srcImage = cmpInfo.compressedMipmap(mipLevel);
++            inf.srcImage = mipImage;
+ 
+             vk->vkCmdCopyImageToBuffer2KHR(commandBuffer, &inf);
+         }
+@@ -5888,8 +5903,10 @@ class VkDecoderGlobalState::Impl {
+ 
+         for (uint32_t r = 0; r < regionCount; r++) {
+             uint32_t mipLevel = pRegions[r].imageSubresource.mipLevel;
++            VkImage mipImage = cmpInfo.compressedMipmap(mipLevel);
++            if (mipImage == VK_NULL_HANDLE) continue;
+             VkBufferImageCopy region = cmpInfo.getBufferImageCopy(pRegions[r]);
+-            vk->vkCmdCopyBufferToImage(commandBuffer, srcBuffer, cmpInfo.compressedMipmap(mipLevel),
++            vk->vkCmdCopyBufferToImage(commandBuffer, srcBuffer, mipImage,
+                                        dstImageLayout, 1, &region);
+         }
+ 
+@@ -5951,9 +5968,10 @@ class VkDecoderGlobalState::Impl {
+         CompressedImageInfo& cmpInfo = *imageInfo->compressInfo;
+ 
+         for (uint32_t r = 0; r < pCopyBufferToImageInfo->regionCount; r++) {
+-            VkCopyBufferToImageInfo2 inf;
++            VkCopyBufferToImageInfo2 inf = *pCopyBufferToImageInfo;
+             uint32_t mipLevel = pCopyBufferToImageInfo->pRegions[r].imageSubresource.mipLevel;
+             inf.dstImage = cmpInfo.compressedMipmap(mipLevel);
++            if (inf.dstImage == VK_NULL_HANDLE) continue;
+             VkBufferImageCopy2 region = cmpInfo.getBufferImageCopy(pCopyBufferToImageInfo->pRegions[r]);
+             inf.regionCount = 1;
+             inf.pRegions = &region;
+@@ -6008,9 +6026,10 @@ class VkDecoderGlobalState::Impl {
+ 
+         CompressedImageInfo& cmpInfo = *imageInfo->compressInfo;
+         for (uint32_t r = 0; r < pCopyBufferToImageInfo->regionCount; r++) {
+-            VkCopyBufferToImageInfo2KHR inf;
++            VkCopyBufferToImageInfo2KHR inf = *pCopyBufferToImageInfo;
+             uint32_t mipLevel = pCopyBufferToImageInfo->pRegions[r].imageSubresource.mipLevel;
+             inf.dstImage = cmpInfo.compressedMipmap(mipLevel);
++            if (inf.dstImage == VK_NULL_HANDLE) continue;
+             VkBufferImageCopy2KHR region = cmpInfo.getBufferImageCopy(pCopyBufferToImageInfo->pRegions[r]);
+             inf.regionCount = 1;
+             inf.pRegions = &region;
