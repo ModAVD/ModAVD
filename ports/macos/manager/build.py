@@ -167,10 +167,25 @@ def build_environment(developer_dir=None):
     return env
 
 
+def submit_notary(archive, profile, env=None):
+    result = run(["/usr/bin/xcrun", "notarytool", "submit", archive,
+                  "--keychain-profile", profile, "--wait", "--output-format", "json"],
+                 env=env, capture=True, timeout=1200)
+    receipt = json.loads(result.stdout)
+    if receipt.get("status") != "Accepted" or not receipt.get("id"):
+        raise RuntimeError("Apple did not accept notarization: " + str(receipt.get("id", "unknown submission")))
+    return receipt["id"]
+
+
 def build(args):
     if sys.platform != "darwin" or platform.machine() != "arm64":
         raise RuntimeError("Build requires an Apple Silicon Mac and the macOS SDK")
     version, build_id = package_identity(args.version, args.build)
+    if args.notary_profile and args.sign_identity == "-":
+        raise RuntimeError("Notarization requires an explicit Developer ID Application signing identity")
+    signing = ["/usr/bin/codesign", "--force", "--sign", args.sign_identity]
+    if args.sign_identity != "-":
+        signing += ["--options", "runtime", "--timestamp"]
     source = args.source
     space(source.parent)
     state = prepare(source, args.revision)
@@ -204,7 +219,8 @@ def build(args):
             if any(payload not in binary for payload in embedded):
                 raise RuntimeError("Built host executable lacks a generated guest payload: " + name)
             built_hashes[name] = hashlib.sha256(binary).hexdigest()
-            run(["/usr/bin/codesign", "--force", "--sign", "-", tools / name], env=env, timeout=60)
+            identifier = "org.modavd.cli" if name == "modavd" else "org.modavd.manager-cli"
+            run([*signing, "--identifier", identifier, tools / name], env=env, timeout=120)
         contents = stage / "ModAVD.app/Contents"
         binaries = contents / "MacOS"
         binaries.mkdir(parents=True)
@@ -214,11 +230,19 @@ def build(args):
                 "CFBundleShortVersionString": state["managerVersion"], "CFBundleVersion": version,
                 "LSMinimumSystemVersion": "13.0", "NSHighResolutionCapable": True}
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
-        run(["/usr/bin/codesign", "--force", "--sign", "-", stage / "ModAVD.app"], env=env, timeout=60)
+        run([*signing, stage / "ModAVD.app"], env=env, timeout=120)
         # Bundle signing binds Info.plist; the standalone entry keeps its own signature.
         run(["/usr/bin/codesign", "--verify", "--deep", "--strict", stage / "ModAVD.app"], timeout=60)
         for name in ("modavd", "modavd-manager"):
             run(["/usr/bin/codesign", "--verify", "--strict", tools / name], timeout=60)
+        submission_id = None
+        if args.notary_profile:
+            submission = temporary / "notarize.zip"
+            run(["/usr/bin/ditto", "-c", "-k", "--keepParent", stage, submission], env=env, timeout=120)
+            submission_id = submit_notary(submission, args.notary_profile, env)
+            run(["/usr/bin/xcrun", "stapler", "staple", stage / "ModAVD.app"], env=env, timeout=120)
+            run(["/usr/bin/xcrun", "stapler", "validate", stage / "ModAVD.app"], env=env, timeout=120)
+            run(["/usr/sbin/spctl", "--assess", "--type", "execute", stage / "ModAVD.app"], timeout=120)
         for name in ("LICENSE", "NOTICE"):
             if (source / name).is_file():
                 shutil.copy2(source / name, stage / name)
@@ -226,7 +250,8 @@ def build(args):
             raise RuntimeError("Manager source changed during the build")
         receipt = {"schema": RECEIPT_SCHEMA, "upstream": UPSTREAM, **state, "toolchain": TOOLCHAIN,
                    "platform": "macos-arm64", "version": version, "build": build_id,
-                   "signature": "ad-hoc-integrity", "checks": "proxy-daemon-only" if args.skip_checks else "test-and-vet",
+                   "signature": "ad-hoc-integrity" if args.sign_identity == "-" else "identity-signed",
+                   "appNotarized": submission_id is not None, "notarySubmission": submission_id, "checks": "proxy-daemon-only" if args.skip_checks else "test-and-vet",
                    "builtBinarySha256": built_hashes, "guestPayloads": payloads}
         (stage / RECEIPT).write_text(json.dumps(receipt, indent=2) + "\n")
         checksums = {p.relative_to(stage).as_posix(): digest(p) for p in sorted(stage.rglob("*")) if p.is_file()}
@@ -253,6 +278,8 @@ def main():
     parser.add_argument("--build", type=build_arg, help="Full core version X.Y.Z, or legacy integer Y")
     parser.add_argument("--output", type=Path, default=ROOT / ".macos-work/manager-dist")
     parser.add_argument("--developer-dir", type=Path)
+    parser.add_argument("--sign-identity", default="-", help="Explicit local codesign identity; default is ad hoc")
+    parser.add_argument("--notary-profile", help="Explicit notarytool keychain profile; submits only when provided")
     parser.add_argument("--skip-checks", action="store_true", help="Skip the full suite; the guest proxy smoke test still runs")
     args = parser.parse_args()
     args.source = args.source.expanduser().resolve()
