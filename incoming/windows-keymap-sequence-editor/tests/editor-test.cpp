@@ -1,6 +1,7 @@
 // Copyright 2026 ModAVD contributors. SPDX-License-Identifier: Apache-2.0
 #undef NDEBUG
 #include <cassert>
+#include <limits>
 #include <QApplication>
 #include <QComboBox>
 #include <QDialog>
@@ -11,6 +12,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QListWidget>
 #include <QMessageBox>
 #include <QMenu>
@@ -194,4 +196,64 @@ int main(int argc, char** argv) {
     });
     button(dialog, "Cancel", "取消")->click();
     assert(!dialog->isVisible() && readMap(path) == beforeCancel);
+    qunsetenv("MODAVD_KEYMAP_MANAGED_CONTEXT");
+    EmulatorContainer snapshotWindow;
+    EmulatorQtWindow snapshotGuest(&snapshotWindow);
+    QPushButton snapshotEntry(&snapshotWindow);
+    attachModavdKeymapEditor(&snapshotEntry, &snapshotGuest);
+    snapshotWindow.show();
+    snapshotEntry.click();
+    auto* snapshot = snapshotWindow.findChild<QDialog*>();
+    auto* snapshotList = snapshot->findChild<QListWidget*>();
+    auto* snapshotCanvas = snapshotGuest.findChild<QWidget*>(QString(), Qt::FindDirectChildrenOnly);
+    auto rejectsSequence = [&](QJsonObject bad) {
+        auto badBinding = binding;
+        badBinding["action"] = bad;
+        profile["bindings"] = QJsonArray{badBinding};
+        document["profiles"] = QJsonArray{profile};
+        const auto original = QJsonDocument(document).toJson();
+        writeFile(path, original);
+        button(snapshot, "Reload", "重新加载")->click();
+        snapshotList->setCurrentRow(0);
+        snapshotCanvas->repaint();
+        auto* menu = button(snapshot, "Edit step", "编辑步骤");
+        assert(!menu->isVisible() && !snapshot->findChild<QSpinBox*>()->isVisible());
+        for (auto* combo : snapshot->findChildren<QComboBox*>()) {
+            if (!combo->accessibleName().isEmpty()) assert(combo->count() == 0);
+        }
+        bool visibleError = false;
+        for (auto* label : snapshot->findChildren<QLabel*>()) {
+            if (label->isVisible() && (label->text().contains("Invalid tap sequence") ||
+                label->text().contains("连续点按无效"))) visibleError = true;
+        }
+        assert(visibleError && !button(snapshot, "Record binding", "录入按键")->isEnabled());
+        action(menu->menu(), "Insert wait", "插入等待")->trigger();
+        clickPoint(snapshotCanvas, {50, 50});
+        assert(!button(snapshot, "Undo", "撤销")->isEnabled());
+        button(snapshot, "Remove control", "移除控件")->click();
+        assert(snapshotList->count() == 0);
+        button(snapshot, "Undo", "撤销")->click();
+        snapshotList->setCurrentRow(0);
+        assert(snapshotList->count() == 1 && !menu->isVisible());
+        assert(readMap(path) == document && !snapshotGuest.reloadKeymap());
+    };
+    auto invalidSteps = [&](QJsonArray values) {
+        rejectsSequence({{"type", "sequence"}, {"steps", values}});
+    };
+    many.append(longTap);
+    invalidSteps(many);  // 65 steps
+    while (many.size() < 1024) many.append(longTap);
+    invalidSteps(many);
+    slow.append(result[0]); // over one minute, all step durations individually valid
+    invalidSteps(slow);
+    for (double value : {double(std::numeric_limits<int>::max()), 1e100, -1e100, 0.5}) {
+        longTap["durationMs"] = value;
+        invalidSteps({longTap, longTap, longTap});
+    }
+    invalidSteps({result[2]}); // waits only
+    auto outside = result[0].toObject();
+    outside["point"] = QJsonArray{-0.1, 1};
+    invalidSteps({outside});
+    rejectsSequence({{"type", "sequence"}, {"steps", QJsonArray{result[0]}},
+                     {"point", QJsonArray{0.1, 0.1}}});
 }
