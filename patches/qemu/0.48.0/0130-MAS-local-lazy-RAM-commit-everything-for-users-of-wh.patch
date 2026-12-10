@@ -1,0 +1,178 @@
+From f9f1d74e7afb7575fcc3b95a7a8c95fc3bbe4c4c Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 21:14:51 +0100
+Subject: [PATCH 130/162] MAS local: lazy RAM: commit everything for users of
+ whole RAM blocks
+
+The kernel refuses a buffer that is only reserved (ReadFile fails with
+ERROR_NOACCESS), so every path that lets the kernel read or write guest
+RAM has to commit first. Device I/O does, through address_space_map() /
+qemu_ram_ptr_length() with the length. Two users of guest RAM do not go
+that way:
+
+Snapshot save and load take the host address of whole RAM blocks and
+read files straight into guest pages (and write them out of guest
+pages). The manager starts the emulator with -no-snapshot, so this is
+not reached in normal use; if it is, all of the lazy RAM is committed
+first and free page reports only discard from then on, which is the
+behaviour of RAM committed at start. Hooked where the walk starts
+(ram_save_setup(), ram_load(), qemu_ram_foreach_block() and the
+migrate variant), logged once.
+
+The address space device looks its ping info up with whpx_gpa2hva() and
+keeps the pointer. It only touches it from user mode, where the exception
+handler would do; commit the piece at the lookup anyway.
+
+Checked in the harness (all 4 GiB committed, kernel read succeeds, a
+report no longer decommits). Not built into the emulator, not run in it.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: I3dc2dbdcb7b60f300c7a5e501e149b5f2877c57e
+---
+ android-qemu2-glue/qemu-vm-operations-impl.cpp | 10 ++++++++++
+ exec.c                                         | 11 +++++++++++
+ include/qemu/osdep.h                           |  8 ++++++++
+ migration/ram.c                                | 16 ++++++++++++++++
+ util/lazy-ram-win32.inc.c                      | 18 ++++++++++++++++++
+ 5 files changed, 63 insertions(+)
+
+diff --git a/android-qemu2-glue/qemu-vm-operations-impl.cpp b/android-qemu2-glue/qemu-vm-operations-impl.cpp
+index c302244bb..9df4dca30 100644
+--- a/android-qemu2-glue/qemu-vm-operations-impl.cpp
++++ b/android-qemu2-glue/qemu-vm-operations-impl.cpp
+@@ -1121,6 +1121,16 @@ static void* physical_memory_get_addr(uint64_t gpa) {
+     }
+     bool found;
+     void* res = gpa2hva_call(gpa, &found);
++#ifdef _WIN32
++    // Lazily committed guest RAM (ANDROID_EMU_LAZY_RAM, default off): this
++    // lookup does not go through qemu_ram_ptr_length(), and the callers (the
++    // address space device's ping info) keep the pointer. They pass no
++    // length; what they read and write is a small struct, so its piece (2
++    // MiB) is committed here and the exception handler covers the rest.
++    if (found && res) {
++        qemu_win32_lazy_ram_ensure(res, 1);
++    }
++#endif
+     return found ? res : nullptr;
+ }
+ 
+diff --git a/exec.c b/exec.c
+index 12e74f3d4..bb4ffa879 100644
+--- a/exec.c
++++ b/exec.c
+@@ -4238,6 +4238,13 @@ int qemu_ram_foreach_block(RAMBlockIterFunc func, void *opaque)
+     RAMBlock *block;
+     int ret = 0;
+ 
++#ifdef _WIN32
++    /*
++     * Whoever asks for the host addresses of whole blocks (snapshots, the
++     * VFIO helpers) may hand them to the kernel: no lazy commit for those.
++     */
++    qemu_win32_lazy_ram_commit_all("a walk over the RAM blocks");
++#endif
+     rcu_read_lock();
+     RAMBLOCK_FOREACH(block) {
+         ret = func(block->idstr, block->host, block->offset,
+@@ -4255,6 +4262,10 @@ int qemu_ram_foreach_migrate_block_with_file_info(RAMBlockIterFuncWithFileInfo f
+     RAMBlock *block;
+     int ret = 0;
+ 
++#ifdef _WIN32
++    /* As in qemu_ram_foreach_block(): the snapshot code gets whole blocks. */
++    qemu_win32_lazy_ram_commit_all("a walk over the RAM blocks");
++#endif
+     rcu_read_lock();
+     RAMBLOCK_FOREACH(block) {
+         ret = 0;
+diff --git a/include/qemu/osdep.h b/include/qemu/osdep.h
+index d96fde9ee..a6bfc203e 100644
+--- a/include/qemu/osdep.h
++++ b/include/qemu/osdep.h
+@@ -323,6 +323,14 @@ void qemu_win32_lazy_ram_ensure(void *addr, size_t len);
+  * so whoever watches those for hangs must stand down in between.
+  */
+ void qemu_win32_lazy_ram_set_wait_notifier(void (*notifier)(int waiting));
++/*
++ * The conservative way out for a user of guest RAM that cannot be made to go
++ * through qemu_win32_lazy_ram_ensure() (snapshot save and load work on whole
++ * RAM blocks and let the kernel read and write them): commit all of the lazy
++ * RAM now and stop decommitting, so it behaves like RAM committed at start
++ * from here on. Logged once with @why. A no-op when lazy RAM is off.
++ */
++void qemu_win32_lazy_ram_commit_all(const char *why);
+ /*
+  * The guest reported a page-aligned range as free. Mode 2 decommits it;
+  * mode 1 discards the physical pages of the pieces that are committed and
+diff --git a/migration/ram.c b/migration/ram.c
+index 109cf9568..8d03366be 100644
+--- a/migration/ram.c
++++ b/migration/ram.c
+@@ -2265,6 +2265,14 @@ static int ram_save_setup(QEMUFile *f, void *opaque)
+     RAMState **rsp = opaque;
+     RAMBlock *block;
+ 
++#ifdef _WIN32
++    /*
++     * Lazily committed guest RAM (default off): the savers walk all of RAM
++     * and hand guest pages straight to file writes, which the kernel refuses
++     * for pages that are only reserved.
++     */
++    qemu_win32_lazy_ram_commit_all("a snapshot save");
++#endif
+     /* migration has already setup the bitmap, reuse it. */
+     if (!migration_in_colo_state()) {
+         if (ram_init_all(rsp) != 0) {
+@@ -2909,6 +2917,14 @@ static int ram_load(QEMUFile *f, void *opaque, int version_id)
+ 
+     seq_iter++;
+ 
++#ifdef _WIN32
++    /*
++     * Lazily committed guest RAM (default off): the loaders read files
++     * straight into guest pages, which the kernel refuses for pages that
++     * are only reserved.
++     */
++    qemu_win32_lazy_ram_commit_all("a snapshot load");
++#endif
+     if (version_id != 4) {
+         ret = -EINVAL;
+     }
+diff --git a/util/lazy-ram-win32.inc.c b/util/lazy-ram-win32.inc.c
+index ae78cab36..c225aa5ea 100644
+--- a/util/lazy-ram-win32.inc.c
++++ b/util/lazy-ram-win32.inc.c
+@@ -46,6 +46,7 @@ static struct {
+     unsigned long *committed;
+     CRITICAL_SECTION lock;
+     DWORD no_ensure_thread;     /* see qemu_win32_lazy_ram_ensure_suspend() */
++    bool all;                   /* see qemu_win32_lazy_ram_commit_all() */
+     void (*wait_notifier)(int waiting);
+     volatile LONG host_waiters; /* host side threads waiting for memory */
+     /* under the lock */
+@@ -288,6 +289,23 @@ void qemu_win32_lazy_ram_ensure(void *addr, size_t len)
+     }
+ }
+ 
++void qemu_win32_lazy_ram_commit_all(const char *why)
++{
++    if (!lazy_ram.base || lazy_ram.all) {
++        return;
++    }
++    lazy_ram.all = true;
++    info_report("MAS: lazy RAM: committing all %zu MiB of guest RAM for %s; "
++                "from here on it stays committed%s", lazy_ram.size >> 20, why,
++                lazy_ram.mode >= 2 ? " and free page reports only discard" :
++                "");
++    if (lazy_ram.mode > 1) {
++        /* Callers hold the big QEMU lock, like the free page report queue. */
++        lazy_ram.mode = 1;
++    }
++    qemu_win32_lazy_ram_ensure(lazy_ram.base, lazy_ram.size);
++}
++
+ void qemu_win32_lazy_ram_ensure_suspend(void)
+ {
+     lazy_ram.no_ensure_thread = GetCurrentThreadId();
