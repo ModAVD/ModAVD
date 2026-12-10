@@ -15,7 +15,6 @@
         "厂商键位预览会显示可导入的操作，也会标出使用按键引用、松键或多指的宏 (ModAVD/ModAVDManager#333)"
       ],
       "修复": [
-        "安卓还没开完时关闭模拟器窗口，会先同步数据，再由 Android init 关机，避免等框架关机超时 (#474)",
         "客体刚自己重启完就关机，不再白等二十多秒后被强制结束 (ModAVD/ModAVD#320)",
         "彻底移除 KernelSU 时，现在可清理已核实为空的 meta-overlayfs 镜像和残留目录 (ModAVD/ModAVDManager#332)",
         "关机任务已结束、模拟器仍在运行时，残留的关机记录不再误取消开机任务 (ModAVD/ModAVDManager#321)",
@@ -40,7 +39,6 @@
         "Preview importable vendor controls and see which macros use key references, release actions or multiple touches (ModAVD/ModAVDManager#333)"
       ],
       "Fixed": [
-        "Closing the emulator during Android boot now syncs guest data and asks init to shut down promptly (#474)",
         "Shutting down right after the guest rebooted itself no longer waits over 20 s and then force-stops it (ModAVD/ModAVD#320)",
         "Full KernelSU removal now cleans up verified empty meta-overlayfs images and their leftover directories (ModAVD/ModAVDManager#332)",
         "A stale stop record no longer cancels startup after shutdown ends while the emulator is still running (ModAVD/ModAVDManager#321)",
