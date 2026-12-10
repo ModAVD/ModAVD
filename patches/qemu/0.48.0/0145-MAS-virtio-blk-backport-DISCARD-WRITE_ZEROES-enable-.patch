@@ -1,0 +1,449 @@
+From 5adcd00d1729a7fdacf454a3e98478c5f3a0856b Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Tue, 3 Nov 2026 14:24:12 +0100
+Subject: [PATCH 145/162] MAS: virtio-blk: backport DISCARD/WRITE_ZEROES,
+ enable discard on /data (#2)
+
+Backport the QEMU 4.0 virtio-blk DISCARD/WRITE_ZEROES series onto 2.12 so a
+guest FITRIM on /data reaches the block layer and the qcow2 overlay can free
+host clusters (ModAVD#2: the data image only grows, never shrinks).
+
+- standard-headers/linux/virtio_blk.h: add the DISCARD/WRITE_ZEROES feature
+  bits, the discard + write-zeroes config fields, the DISCARD/WRITE_ZEROES
+  request types, and struct virtio_blk_discard_write_zeroes.
+- hw/virtio/virtio-blk.h: add host_features and the two max_*_sectors fields.
+- hw/block/virtio-blk.c: handle the new request types (one segment each),
+  fill the discard/write-zeroes config, merge host_features in get_features,
+  validate the limits at realize, and add the device properties.
+  virtio_blk_handle_rw_error() gains an acct_failed flag so discard, which
+  does no accounting, does not touch the acct cookie. Unlike upstream the
+  discard/write-zeroes properties default OFF, so only a disk that opts in
+  advertises the feature.
+- android-qemu2-glue/main.cpp: on the userdata disk only, add discard=unmap
+  to the drive and discard=on,discard_granularity=65536,
+  max-discard-sectors=131072 to the device (64 MiB cap so a large FITRIM does
+  not stall the iothread-less Windows main loop). write-zeroes stays off:
+  /data is on dm-default-key, so zeroes would reclaim nothing.
+  ANDROID_EMU_USERDATA_NO_DISCARD=1 disables it.
+
+Not yet compiled or tested (machine busy); pending build + hard-kill
+regression (ModAVD#2 S1).
+
+Change-Id: I7cae3ae812d0e0d12bde1785d8e3bbc9fca7952e
+---
+ android-qemu2-glue/main.cpp                 |  16 ++
+ hw/block/virtio-blk.c                       | 209 +++++++++++++++++++-
+ include/hw/virtio/virtio-blk.h              |   3 +
+ include/standard-headers/linux/virtio_blk.h |  54 +++++
+ 4 files changed, 278 insertions(+), 4 deletions(-)
+
+diff --git a/android-qemu2-glue/main.cpp b/android-qemu2-glue/main.cpp
+index c74920aa0..570a34e14 100644
+--- a/android-qemu2-glue/main.cpp
++++ b/android-qemu2-glue/main.cpp
+@@ -892,6 +892,22 @@ private:
+                     "1") {
+                     deviceParam += ",write-cache=off,config-wce=off";
+                 }
++                // MAS (#2): reclaim deleted space on /data only. discard=unmap
++                // sets BDRV_O_UNMAP so the qcow2/file layer actually frees host
++                // clusters; the device advertises VIRTIO_BLK_F_DISCARD (off by
++                // default on every other disk). 64 KiB granularity matches the
++                // qcow2 cluster, and max-discard-sectors caps one request at
++                // 64 MiB so a large FITRIM does not stall the main loop (no
++                // iothread on Windows). write-zeroes stays off: /data is on
++                // dm-default-key, so zeroes would hit the disk as ciphertext.
++                // ANDROID_EMU_USERDATA_NO_DISCARD=1 restores the old behaviour.
++                if (System::get()->envGet("ANDROID_EMU_USERDATA_NO_DISCARD") !=
++                    "1") {
++                    driveParam += ",discard=unmap";
++                    deviceParam +=
++                            ",discard=on,discard_granularity=65536"
++                            ",max-discard-sectors=131072";
++                }
+                 break;
+             case IMAGE_TYPE_SD_CARD:
+                 if (m_hw->hw_sdCard_path != NULL &&
+diff --git a/hw/block/virtio-blk.c b/hw/block/virtio-blk.c
+index e00279088..713a29f44 100644
+--- a/hw/block/virtio-blk.c
++++ b/hw/block/virtio-blk.c
+@@ -62,7 +62,7 @@ static void virtio_blk_req_complete(VirtIOBlockReq *req, unsigned char status)
+ }
+ 
+ static int virtio_blk_handle_rw_error(VirtIOBlockReq *req, int error,
+-    bool is_read)
++    bool is_read, bool acct_failed)
+ {
+     BlockErrorAction action = blk_get_error_action(req->dev->blk,
+                                                    is_read, error);
+@@ -76,7 +76,9 @@ static int virtio_blk_handle_rw_error(VirtIOBlockReq *req, int error,
+         s->rq = req;
+     } else if (action == BLOCK_ERROR_ACTION_REPORT) {
+         virtio_blk_req_complete(req, VIRTIO_BLK_S_IOERR);
+-        block_acct_failed(blk_get_stats(s->blk), &req->acct);
++        if (acct_failed) {
++            block_acct_failed(blk_get_stats(s->blk), &req->acct);
++        }
+         virtio_blk_free_request(req);
+     }
+ 
+@@ -114,7 +116,7 @@ static void virtio_blk_rw_complete(void *opaque, int ret)
+              * the memory until the request is completed (which will
+              * happen on the other side of the migration).
+              */
+-            if (virtio_blk_handle_rw_error(req, -ret, is_read)) {
++            if (virtio_blk_handle_rw_error(req, -ret, is_read, true)) {
+                 continue;
+             }
+         }
+@@ -133,7 +135,7 @@ static void virtio_blk_flush_complete(void *opaque, int ret)
+ 
+     aio_context_acquire(blk_get_aio_context(s->conf.conf.blk));
+     if (ret) {
+-        if (virtio_blk_handle_rw_error(req, -ret, 0)) {
++        if (virtio_blk_handle_rw_error(req, -ret, 0, true)) {
+             goto out;
+         }
+     }
+@@ -479,6 +481,108 @@ static bool virtio_blk_sect_range_ok(VirtIOBlock *dev,
+     return true;
+ }
+ 
++static void virtio_blk_discard_write_zeroes_complete(void *opaque, int ret)
++{
++    VirtIOBlockReq *req = opaque;
++    VirtIOBlock *s = req->dev;
++    bool is_write_zeroes = (virtio_ldl_p(VIRTIO_DEVICE(s), &req->out.type) &
++                            ~VIRTIO_BLK_T_BARRIER) == VIRTIO_BLK_T_WRITE_ZEROES;
++
++    aio_context_acquire(blk_get_aio_context(s->conf.conf.blk));
++    if (ret) {
++        if (virtio_blk_handle_rw_error(req, -ret, false, is_write_zeroes)) {
++            goto out;
++        }
++    }
++
++    virtio_blk_req_complete(req, VIRTIO_BLK_S_OK);
++    if (is_write_zeroes) {
++        block_acct_done(blk_get_stats(s->blk), &req->acct);
++    }
++    virtio_blk_free_request(req);
++
++out:
++    aio_context_release(blk_get_aio_context(s->conf.conf.blk));
++}
++
++static uint8_t virtio_blk_handle_discard_write_zeroes(VirtIOBlockReq *req,
++    struct virtio_blk_discard_write_zeroes *dwz_hdr, bool is_write_zeroes)
++{
++    VirtIOBlock *s = req->dev;
++    VirtIODevice *vdev = VIRTIO_DEVICE(s);
++    uint64_t sector;
++    uint32_t num_sectors, flags, max_sectors;
++    uint8_t err_status;
++    int bytes;
++
++    sector = virtio_ldq_p(vdev, &dwz_hdr->sector);
++    num_sectors = virtio_ldl_p(vdev, &dwz_hdr->num_sectors);
++    flags = virtio_ldl_p(vdev, &dwz_hdr->flags);
++    max_sectors = is_write_zeroes ? s->conf.max_write_zeroes_sectors :
++                  s->conf.max_discard_sectors;
++
++    /*
++     * max_sectors is at most BDRV_REQUEST_MAX_SECTORS, this check
++     * make us sure that "num_sectors << BDRV_SECTOR_BITS" can fit in
++     * the integer variable.
++     */
++    if (unlikely(num_sectors > max_sectors)) {
++        err_status = VIRTIO_BLK_S_IOERR;
++        goto err;
++    }
++
++    bytes = num_sectors << BDRV_SECTOR_BITS;
++
++    if (unlikely(!virtio_blk_sect_range_ok(s, sector, bytes))) {
++        err_status = VIRTIO_BLK_S_IOERR;
++        goto err;
++    }
++
++    /*
++     * The device MUST set the status byte to VIRTIO_BLK_S_UNSUPP for discard
++     * and write zeroes commands if any unknown flag is set.
++     */
++    if (unlikely(flags & ~VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP)) {
++        err_status = VIRTIO_BLK_S_UNSUPP;
++        goto err;
++    }
++
++    if (is_write_zeroes) { /* VIRTIO_BLK_T_WRITE_ZEROES */
++        int blk_aio_flags = 0;
++
++        if (flags & VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP) {
++            blk_aio_flags |= BDRV_REQ_MAY_UNMAP;
++        }
++
++        block_acct_start(blk_get_stats(s->blk), &req->acct, bytes,
++                         BLOCK_ACCT_WRITE);
++
++        blk_aio_pwrite_zeroes(s->blk, sector << BDRV_SECTOR_BITS,
++                              bytes, blk_aio_flags,
++                              virtio_blk_discard_write_zeroes_complete, req);
++    } else { /* VIRTIO_BLK_T_DISCARD */
++        /*
++         * The device MUST set the status byte to VIRTIO_BLK_S_UNSUPP for
++         * discard commands if the unmap flag is set.
++         */
++        if (unlikely(flags & VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP)) {
++            err_status = VIRTIO_BLK_S_UNSUPP;
++            goto err;
++        }
++
++        blk_aio_pdiscard(s->blk, sector << BDRV_SECTOR_BITS, bytes,
++                         virtio_blk_discard_write_zeroes_complete, req);
++    }
++
++    return VIRTIO_BLK_S_OK;
++
++err:
++    if (is_write_zeroes) {
++        block_acct_invalid(blk_get_stats(s->blk), BLOCK_ACCT_WRITE);
++    }
++    return err_status;
++}
++
+ static int virtio_blk_handle_request(VirtIOBlockReq *req, MultiReqBuffer *mrb)
+ {
+     uint32_t type;
+@@ -565,6 +669,47 @@ static int virtio_blk_handle_request(VirtIOBlockReq *req, MultiReqBuffer *mrb)
+     case VIRTIO_BLK_T_FLUSH:
+         virtio_blk_handle_flush(req, mrb);
+         break;
++    /*
++     * VIRTIO_BLK_T_DISCARD and VIRTIO_BLK_T_WRITE_ZEROES are defined with
++     * VIRTIO_BLK_T_OUT flag set. We masked this flag in the switch statement,
++     * so we must mask it for these requests, then we will check if it is set.
++     */
++    case VIRTIO_BLK_T_DISCARD & ~VIRTIO_BLK_T_OUT:
++    case VIRTIO_BLK_T_WRITE_ZEROES & ~VIRTIO_BLK_T_OUT:
++    {
++        struct virtio_blk_discard_write_zeroes dwz_hdr;
++        size_t out_len = iov_size(iov, out_num);
++        bool is_write_zeroes = (type & ~VIRTIO_BLK_T_BARRIER) ==
++                               VIRTIO_BLK_T_WRITE_ZEROES;
++        uint8_t err_status;
++
++        /*
++         * Unsupported if VIRTIO_BLK_T_OUT is not set or the request contains
++         * more than one segment.
++         */
++        if (unlikely(!(type & VIRTIO_BLK_T_OUT) ||
++                     out_len > sizeof(dwz_hdr))) {
++            virtio_blk_req_complete(req, VIRTIO_BLK_S_UNSUPP);
++            virtio_blk_free_request(req);
++            return 0;
++        }
++
++        if (unlikely(iov_to_buf(iov, out_num, 0, &dwz_hdr,
++                                sizeof(dwz_hdr)) != sizeof(dwz_hdr))) {
++            virtio_error(vdev, "virtio-blk discard/write_zeroes header"
++                         " too short");
++            return -1;
++        }
++
++        err_status = virtio_blk_handle_discard_write_zeroes(req, &dwz_hdr,
++                                                            is_write_zeroes);
++        if (err_status != VIRTIO_BLK_S_OK) {
++            virtio_blk_req_complete(req, err_status);
++            virtio_blk_free_request(req);
++        }
++
++        break;
++    }
+     case VIRTIO_BLK_T_SCSI_CMD:
+         virtio_blk_handle_scsi(req);
+         break;
+@@ -783,6 +928,24 @@ static void virtio_blk_update_config(VirtIODevice *vdev, uint8_t *config)
+     blkcfg.alignment_offset = 0;
+     blkcfg.wce = blk_enable_write_cache(s->blk);
+     virtio_stw_p(vdev, &blkcfg.num_queues, s->conf.num_queues);
++    if (virtio_has_feature(s->host_features, VIRTIO_BLK_F_DISCARD)) {
++        virtio_stl_p(vdev, &blkcfg.max_discard_sectors,
++                     s->conf.max_discard_sectors);
++        virtio_stl_p(vdev, &blkcfg.discard_sector_alignment,
++                     blk_size >> BDRV_SECTOR_BITS);
++        /*
++         * We support only one segment per request since multiple segments
++         * are not widely used and there are no userspace APIs that allow
++         * applications to submit multiple segments in a single call.
++         */
++        virtio_stl_p(vdev, &blkcfg.max_discard_seg, 1);
++    }
++    if (virtio_has_feature(s->host_features, VIRTIO_BLK_F_WRITE_ZEROES)) {
++        virtio_stl_p(vdev, &blkcfg.max_write_zeroes_sectors,
++                     s->conf.max_write_zeroes_sectors);
++        blkcfg.write_zeroes_may_unmap = 1;
++        virtio_stl_p(vdev, &blkcfg.max_write_zeroes_seg, 1);
++    }
+     memcpy(config, &blkcfg, sizeof(struct virtio_blk_config));
+ }
+ 
+@@ -803,6 +966,9 @@ static uint64_t virtio_blk_get_features(VirtIODevice *vdev, uint64_t features,
+ {
+     VirtIOBlock *s = VIRTIO_BLK(vdev);
+ 
++    /* Firstly sync all virtio-blk possible supported features */
++    features |= s->host_features;
++
+     virtio_add_feature(&features, VIRTIO_BLK_F_SEG_MAX);
+     virtio_add_feature(&features, VIRTIO_BLK_F_GEOMETRY);
+     virtio_add_feature(&features, VIRTIO_BLK_F_TOPOLOGY);
+@@ -955,6 +1121,25 @@ static void virtio_blk_device_realize(DeviceState *dev, Error **errp)
+         return;
+     }
+ 
++    if (virtio_has_feature(s->host_features, VIRTIO_BLK_F_DISCARD) &&
++        (!conf->max_discard_sectors ||
++         conf->max_discard_sectors > BDRV_REQUEST_MAX_SECTORS)) {
++        error_setg(errp, "invalid max-discard-sectors property (%" PRIu32 ")"
++                   ", must be between 1 and %d",
++                   conf->max_discard_sectors, (int)BDRV_REQUEST_MAX_SECTORS);
++        return;
++    }
++
++    if (virtio_has_feature(s->host_features, VIRTIO_BLK_F_WRITE_ZEROES) &&
++        (!conf->max_write_zeroes_sectors ||
++         conf->max_write_zeroes_sectors > BDRV_REQUEST_MAX_SECTORS)) {
++        error_setg(errp, "invalid max-write-zeroes-sectors property (%" PRIu32
++                   "), must be between 1 and %d",
++                   conf->max_write_zeroes_sectors,
++                   (int)BDRV_REQUEST_MAX_SECTORS);
++        return;
++    }
++
+     blkconf_serial(&conf->conf, &conf->serial);
+     if (!blkconf_apply_backend_options(&conf->conf,
+                                        blk_is_read_only(conf->conf.blk), true,
+@@ -1045,6 +1230,22 @@ static Property virtio_blk_properties[] = {
+     DEFINE_PROP_UINT16("queue-size", VirtIOBlock, conf.queue_size, 128),
+     DEFINE_PROP_LINK("iothread", VirtIOBlock, conf.iothread, TYPE_IOTHREAD,
+                      IOThread *),
++    /*
++     * MAS: upstream defaults discard/write-zeroes on. We default them off and
++     * enable discard only on the userdata device (see android-qemu2-glue),
++     * so system/vendor/cache/sdcard keep their previous feature set and only
++     * /data gains the DISCARD path that #2 relies on. write-zeroes stays off:
++     * /data sits on dm-default-key, so zeroes would be written as ciphertext
++     * and reclaim nothing.
++     */
++    DEFINE_PROP_BIT64("discard", VirtIOBlock, host_features,
++                      VIRTIO_BLK_F_DISCARD, false),
++    DEFINE_PROP_BIT64("write-zeroes", VirtIOBlock, host_features,
++                      VIRTIO_BLK_F_WRITE_ZEROES, false),
++    DEFINE_PROP_UINT32("max-discard-sectors", VirtIOBlock,
++                       conf.max_discard_sectors, BDRV_REQUEST_MAX_SECTORS),
++    DEFINE_PROP_UINT32("max-write-zeroes-sectors", VirtIOBlock,
++                       conf.max_write_zeroes_sectors, BDRV_REQUEST_MAX_SECTORS),
+     DEFINE_PROP_END_OF_LIST(),
+ };
+ 
+diff --git a/include/hw/virtio/virtio-blk.h b/include/hw/virtio/virtio-blk.h
+index 5117431d9..59f5168df 100644
+--- a/include/hw/virtio/virtio-blk.h
++++ b/include/hw/virtio/virtio-blk.h
+@@ -40,6 +40,8 @@ struct VirtIOBlkConf
+     uint32_t request_merging;
+     uint16_t num_queues;
+     uint16_t queue_size;
++    uint32_t max_discard_sectors;
++    uint32_t max_write_zeroes_sectors;
+ };
+ 
+ struct VirtIOBlockDataPlane;
+@@ -57,6 +59,7 @@ typedef struct VirtIOBlock {
+     bool dataplane_disabled;
+     bool dataplane_started;
+     struct VirtIOBlockDataPlane *dataplane;
++    uint64_t host_features;
+ } VirtIOBlock;
+ 
+ typedef struct VirtIOBlockReq {
+diff --git a/include/standard-headers/linux/virtio_blk.h b/include/standard-headers/linux/virtio_blk.h
+index ab16ec5fd..fd1d0635d 100644
+--- a/include/standard-headers/linux/virtio_blk.h
++++ b/include/standard-headers/linux/virtio_blk.h
+@@ -38,6 +38,8 @@
+ #define VIRTIO_BLK_F_BLK_SIZE	6	/* Block size of disk is available*/
+ #define VIRTIO_BLK_F_TOPOLOGY	10	/* Topology information is available */
+ #define VIRTIO_BLK_F_MQ		12	/* support more than one vq */
++#define VIRTIO_BLK_F_DISCARD	13	/* DISCARD is supported */
++#define VIRTIO_BLK_F_WRITE_ZEROES	14	/* WRITE ZEROES is supported */
+ 
+ /* Legacy feature bits */
+ #ifndef VIRTIO_BLK_NO_LEGACY
+@@ -84,6 +86,39 @@ struct virtio_blk_config {
+ 
+ 	/* number of vqs, only available when VIRTIO_BLK_F_MQ is set */
+ 	uint16_t num_queues;
++
++	/* the next 3 entries are guarded by VIRTIO_BLK_F_DISCARD */
++	/*
++	 * The maximum discard sectors (in 512-byte sectors) for
++	 * one segment.
++	 */
++	uint32_t max_discard_sectors;
++	/*
++	 * The maximum number of discard segments in a
++	 * discard command.
++	 */
++	uint32_t max_discard_seg;
++	/* Discard commands must be aligned to this number of sectors. */
++	uint32_t discard_sector_alignment;
++
++	/* the next 3 entries are guarded by VIRTIO_BLK_F_WRITE_ZEROES */
++	/*
++	 * The maximum number of write zeroes sectors (in 512-byte sectors) in
++	 * one segment.
++	 */
++	uint32_t max_write_zeroes_sectors;
++	/*
++	 * The maximum number of segments in a write zeroes
++	 * command.
++	 */
++	uint32_t max_write_zeroes_seg;
++	/*
++	 * Set if a VIRTIO_BLK_T_WRITE_ZEROES request may result in the
++	 * deallocation of one or more of the sectors.
++	 */
++	uint8_t write_zeroes_may_unmap;
++
++	uint8_t unused1[3];
+ } QEMU_PACKED;
+ 
+ /*
+@@ -112,6 +147,25 @@ struct virtio_blk_config {
+ /* Get device ID command */
+ #define VIRTIO_BLK_T_GET_ID    8
+ 
++/* Discard command */
++#define VIRTIO_BLK_T_DISCARD	11
++
++/* Write zeroes command */
++#define VIRTIO_BLK_T_WRITE_ZEROES	13
++
++/* Discard/write zeroes range for each request. */
++struct virtio_blk_discard_write_zeroes {
++	/* discard/write zeroes start sector */
++	uint64_t sector;
++	/* number of discard/write zeroes sectors */
++	uint32_t num_sectors;
++	/* flags for this range */
++	uint32_t flags;
++};
++
++/* Unmap this range (only valid for write zeroes command) */
++#define VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP	0x00000001
++
+ #ifndef VIRTIO_BLK_NO_LEGACY
+ /* Barrier before this op. */
+ #define VIRTIO_BLK_T_BARRIER	0x80000000

@@ -1,5 +1,58 @@
 [
   {
+    "version": "v0.48.0",
+    "build": "0.48.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "Windows 键位支持按一次键依次点按多个位置，可在点按间等待，失焦或暂停时停止 (#482)",
+        "支持将雷电方案中的普通定点键导入为按住触摸（ModAVD/ModAVD#402）",
+        "按键方案可保存和交换由轻按与等待组成的单次序列（ModAVD/ModAVD#402）",
+        "macOS 获取 SDK 组件时同时保存校验与许可收据，供离线装配核对 (ModAVD/ModAVDManager#331)"
+      ],
+      "变更": [
+        "Windows 画面弹窗设为 30 帧时，遇到画面未变化会稍等片刻补取一次，减少漏帧 (ModAVD/ModAVDManager#324)",
+        "厂商键位预览会显示可导入的操作，也会标出使用按键引用、松键或多指的宏 (ModAVD/ModAVDManager#333)"
+      ],
+      "修复": [
+        "客体刚自己重启完就关机，不再白等二十多秒后被强制结束 (ModAVD/ModAVD#320)",
+        "彻底移除 KernelSU 时，现在可清理已核实为空的 meta-overlayfs 镜像和残留目录 (ModAVD/ModAVDManager#332)",
+        "关机任务已结束、模拟器仍在运行时，残留的关机记录不再误取消开机任务 (ModAVD/ModAVDManager#321)",
+        "开机时拖动模拟器窗口，开机画面不再和窗口错开、松手后才对齐 (ModAVD/ModAVDManager#301)",
+        "导出日志后按实际 ZIP 大小提示是否超过附件上限，去掉压缩前大小估算 (ModAVD/ModAVDManager#320)",
+        "管理器检测明确填写 http:// 的代理时先试 HTTP，省去等 SOCKS5 握手超时 (ModAVD/ModAVDManager#319)",
+        "Windows 刚关掉模拟器就更新时，遇到旧目录被短暂占用会稍等重试 (ModAVD/ModAVDManager#325)",
+        "导入游戏时，父目录勾选后会显示随它一起导入的子项，取消勾选后可单独选择子项 (ModAVD/ModAVDManager#318)",
+        "开机画面不再偶尔变成黑底、文字层层叠在一起 (ModAVD/ModAVD#472)",
+        "修复明日方舟 B 服下载资源很慢（只有几 MB/s）的问题 (ModAVD/ModAVD#473)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Windows key bindings can run timed tap sequences that stop on focus loss or pause (#482)",
+        "Import ordinary fixed-point keys from LDPlayer profiles as touch holds (ModAVD/ModAVD#402)",
+        "Keymap profiles can save and exchange one-shot sequences of taps and waits (ModAVD/ModAVD#402)",
+        "macOS component downloads publish verification and license receipts for offline packaging (ModAVD/ModAVDManager#331)"
+      ],
+      "Changed": [
+        "At 30 fps, the Windows viewer briefly waits and retries an unchanged frame to reduce missed frames (ModAVD/ModAVDManager#324)",
+        "Preview importable vendor controls and see which macros use key references, release actions or multiple touches (ModAVD/ModAVDManager#333)"
+      ],
+      "Fixed": [
+        "Shutting down right after the guest rebooted itself no longer waits over 20 s and then force-stops it (ModAVD/ModAVD#320)",
+        "Full KernelSU removal now cleans up verified empty meta-overlayfs images and their leftover directories (ModAVD/ModAVDManager#332)",
+        "A stale stop record no longer cancels startup after shutdown ends while the emulator is still running (ModAVD/ModAVDManager#321)",
+        "The boot screen now moves together with the emulator window when it is dragged during boot (ModAVD/ModAVDManager#301)",
+        "Log exports use the actual ZIP size for attachment warnings and drop the pre-compression estimate (ModAVD/ModAVDManager#320)",
+        "The manager probes explicitly entered http:// proxies with HTTP first, avoiding a SOCKS5 timeout (ModAVD/ModAVDManager#319)",
+        "On Windows, updating just after closing the emulator retries briefly if its old directory is still in use (ModAVD/ModAVDManager#325)",
+        "Game import shows what a selected folder includes. Deselect it to choose entries individually (ModAVD/ModAVDManager#318)",
+        "The boot screen no longer turns black at times with its text piling up (ModAVD/ModAVD#472)",
+        "Fixed very slow resource downloads (a few MB/s) in the Bilibili build of Arknights (ModAVD/ModAVD#473)"
+      ]
+    }
+  },
+  {
     "version": "v0.47.1",
     "build": "0.47.0",
     "min_automas": "5.9.0-beta.1",
