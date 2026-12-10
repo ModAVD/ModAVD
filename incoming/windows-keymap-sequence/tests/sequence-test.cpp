@@ -155,14 +155,19 @@ void timerWithoutFurtherInput() {
     assert((phases == QVector<Touch>{Touch::Down, Touch::Up, Touch::Down, Touch::Up}));
 }
 
-void occupiedSlots() {
-    Fixture f({wait, tap});
+QJsonArray holdBindings(const QString& letters) {
     QJsonArray holds;
-    for (const auto letter : QStringLiteral("ABCDEFGH")) {
+    for (const auto letter : letters) {
         QJsonObject trigger{{"type", "button"}, {"device", "keyboard"}, {"code", "Key" + QString(letter)}};
         QJsonObject hold{{"type", "hold"}, {"point", QJsonArray{.4, .5}}};
         holds.append(QJsonObject{{"id", QString(letter)}, {"trigger", trigger}, {"action", hold}});
     }
+    return holds;
+}
+
+void occupiedSlots() {
+    Fixture f({wait, tap});
+    const auto holds = holdBindings("ABCDEFGH");
     writeMap(f.path, {wait, tap}, 2, holds);
     assert(f.map.reload());
     f.key(true);
@@ -184,6 +189,42 @@ void occupiedSlots() {
     f.advance(11);
     for (int i = 1; i < 8; ++i) hold(i, false);
     assert(f.events.size() == 18);
+}
+
+void simultaneousSlotHandoff(bool competingTap) {
+    Fixture f({tap});
+    auto bindings = holdBindings("ABCDEFG");
+    const QJsonObject wait11{{"type", "wait"}, {"durationMs", 11}};
+    auto addSequence = [&](QString key, QJsonObject nextTap) {
+        const QJsonObject trigger{{"type", "button"}, {"device", "keyboard"}, {"code", key}};
+        const QJsonObject action{{"type", "sequence"}, {"steps", QJsonArray{wait11, nextTap}}};
+        bindings.append(QJsonObject{{"id", key}, {"trigger", trigger}, {"action", action}});
+    };
+    addSequence("KeyZ", second);
+    if (competingTap) addSequence("KeyY", tap);
+    writeMap(f.path, {tap}, 2, bindings);
+    assert(f.map.reload());
+
+    auto press = [&](const QString& key) {
+        assert(f.map.input(key.back().unicode(), key, 0, true, false, true, false));
+    };
+    for (const auto letter : QStringLiteral("ABCDEFG")) press("Key" + QString(letter));
+    f.key(true);  // R owns the eighth finger.
+    if (competingTap) press("KeyY");  // Z precedes Y in the profile, even when pressed later.
+    press("KeyZ");
+    assert(f.events.size() == 8);
+    const auto r = f.events.last();
+    f.advance(11);
+    assert(f.events.size() == 10);
+    const auto up = f.events[8], down = f.events[9];
+    assert(up.phase == Touch::Up && up.finger == r.finger && up.position == r.position);
+    assert(down.phase == Touch::Down && down.finger == r.finger && down.position == QPointF(.8, .9));
+    assert(up.time == now && down.time == now);
+    f.advance(13);
+    assert(f.events.size() == 11 && f.events.last().phase == Touch::Up);
+    assert(f.events.last().finger == down.finger && f.events.last().position == down.position);
+    f.advance(100);
+    assert(f.events.size() == 11);
 }
 
 void invalidSteps() {
@@ -239,6 +280,8 @@ int main(int argc, char** argv) {
     orderedTaps();
     timerWithoutFurtherInput();
     occupiedSlots();
+    simultaneousSlotHandoff(false);
+    simultaneousSlotHandoff(true);
     for (auto stop : {Stop::Focus, Stop::Pause, Stop::Emergency, Stop::Guest, Stop::Reload,
                       Stop::Editor, Stop::Viewport}) {
         cancelAt(stop, false);

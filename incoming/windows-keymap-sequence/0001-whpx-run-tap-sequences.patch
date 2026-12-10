@@ -1,6 +1,6 @@
-From 7c184adcecedb5cf449f77c91a8d78f77005b88e Mon Sep 17 00:00:00 2001
+From 059c6a3106c65b984d5914aa8c43735dd00bc280 Mon Sep 17 00:00:00 2001
 From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
-Date: Thu, 10 Dec 2026 23:53:05 +0800
+Date: Fri, 11 Dec 2026 00:31:27 +0800
 Subject: [PATCH] =?UTF-8?q?whpx:=20=E8=AE=A9=E4=B8=80=E4=B8=AA=E6=8C=89?=
  =?UTF-8?q?=E9=94=AE=E6=8C=89=E9=A1=BA=E5=BA=8F=E7=82=B9=E6=8C=89=E5=A4=9A?=
  =?UTF-8?q?=E4=B8=AA=E4=BD=8D=E7=BD=AE?=
@@ -10,9 +10,9 @@ Content-Transfer-Encoding: 8bit
 
 ---
  .../android/skin/qt/modavd-keymap-editor.cpp  |  5 ++
- .../src/android/skin/qt/modavd-keymap.cpp     | 79 ++++++++++++++++---
- .../src/android/skin/qt/modavd-keymap.h       | 14 +++-
- 3 files changed, 87 insertions(+), 11 deletions(-)
+ .../src/android/skin/qt/modavd-keymap.cpp     | 88 ++++++++++++++++---
+ .../src/android/skin/qt/modavd-keymap.h       | 15 +++-
+ 3 files changed, 97 insertions(+), 11 deletions(-)
 
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
 index 944e8b048b..09dfa24700 100644
@@ -38,7 +38,7 @@ index 944e8b048b..09dfa24700 100644
              return;
          }
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
-index 47e69e83b5..d2223f037e 100644
+index 47e69e83b5..080bcb6f1e 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
 @@ -140,6 +140,28 @@ bool ModavdKeymap::parseRules(const QJsonObject& p, QVector<Rule>* rules) const
@@ -78,7 +78,7 @@ index 47e69e83b5..d2223f037e 100644
      mEarliestWheelDown.clear();
      const auto ids = mContacts.keys();
      for (int i : ids) end(i);
-@@ -568,10 +591,48 @@ void ModavdKeymap::start(int rule) {
+@@ -568,10 +591,47 @@ void ModavdKeymap::start(int rule) {
          mOutput.key(key, false);
          return;
      }
@@ -106,7 +106,6 @@ index 47e69e83b5..d2223f037e 100644
 +
 +void ModavdKeymap::advanceSequence(int rule, qint64 now) {
 +    auto run = mSequences.find(rule);
-+    end(rule);
 +    const auto& steps = mRules[rule].steps;
 +    if (run->nextStep == steps.size()) {
 +        mSequences.erase(run);
@@ -127,7 +126,7 @@ index 47e69e83b5..d2223f037e 100644
      // The guest has ten slots. Keep its primary and secondary mouse fingers
      // available; negative source ids are distinct from Qt touch-screen ids.
      int id = -16;
-@@ -580,16 +641,9 @@ void ModavdKeymap::start(int rule) {
+@@ -580,16 +640,9 @@ void ModavdKeymap::start(int rule) {
          for (const auto& contact : mContacts) taken |= contact.id == id;
          if (!taken) break;
      }
@@ -147,12 +146,22 @@ index 47e69e83b5..d2223f037e 100644
  }
  
  void ModavdKeymap::end(int rule) {
-@@ -768,6 +822,11 @@ void ModavdKeymap::tick() {
+@@ -768,6 +821,21 @@ void ModavdKeymap::tick() {
          else next = std::min(next, std::min(r.action == Action::Swipe ? 16 : 10000,
                                               int(r.duration - age)));
      }
-+    for (int rule : mSequences.keys()) {
-+        if (mSequences.value(rule).due <= now) advanceSequence(rule, now);
++    // Release every expired tap before allocating fingers for the next steps.
++    QVector<int> dueRules;
++    for (auto run = mSequences.cbegin(); run != mSequences.cend(); ++run) {
++        if (run->due > now) {
++            next = std::min(next, int(run->due - now));
++            continue;
++        }
++        dueRules.append(run.key());
++        end(run.key());
++    }
++    for (int rule : dueRules) {
++        advanceSequence(rule, now);
 +        const auto run = mSequences.constFind(rule);
 +        if (run != mSequences.cend()) next = std::min(next, int(run->due - now));
 +    }
@@ -160,10 +169,18 @@ index 47e69e83b5..d2223f037e 100644
          mNextTick = now + next;
          mTimer.start(next);
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
-index 5e20b2e9f5..27e1554508 100644
+index 5e20b2e9f5..1a2d443605 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
-@@ -53,7 +53,15 @@ public:
+@@ -4,6 +4,7 @@
+ #include <QFileSystemWatcher>
+ #include <QHash>
+ #include <QJsonObject>
++#include <QMap>
+ #include <QPointF>
+ #include <optional>
+ #include <array>
+@@ -53,7 +54,15 @@ public:
                 bool inContent, bool reserved, bool otherHeld = false);
  
  private:
@@ -180,7 +197,7 @@ index 5e20b2e9f5..27e1554508 100644
      struct Rule {
          QString code;
          QStringList directions;  // up, down, left, right
-@@ -61,6 +69,7 @@ private:
+@@ -61,6 +70,7 @@ private:
          int modifier = 0;
          bool immediate = false;
          Action action = Action::Tap;
@@ -188,7 +205,7 @@ index 5e20b2e9f5..27e1554508 100644
          QPointF from, to;
          double radius = 0;
          int duration = 0;
-@@ -95,6 +104,8 @@ private:
+@@ -95,6 +105,8 @@ private:
      bool ready() const;
      int match(const QString& code, int mods, int* direction) const;
      void start(int rule);
@@ -197,11 +214,11 @@ index 5e20b2e9f5..27e1554508 100644
      void end(int rule);
      void move(int rule, QPointF position);
      void updateJoystick(int rule);
-@@ -123,6 +134,7 @@ private:
+@@ -123,6 +135,7 @@ private:
      bool mNativePenDown = false;
      bool mPendingPenUp = false;
      QHash<int, Contact> mContacts;
-+    QHash<int, SequenceRun> mSequences;
++    QMap<int, SequenceRun> mSequences;  // binding order breaks ties for touch slots
      QHash<int, qint64> mEarliestWheelDown;
      QVector<Contact> mPendingTouchUps;
      QVector<int> mPendingKeyUps;
