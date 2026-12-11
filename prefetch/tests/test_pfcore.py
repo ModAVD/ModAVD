@@ -3,7 +3,7 @@
 """Differential test: pfcore.h (through the pfhost test program) against an independent Python implementation.
 
 PFHOST=<pfhost program> python -I tests/test_pfcore.py [N cases]
-(scripts/build-prefetch.ps1 builds pfhost and runs this; on Linux: gcc -std=c11 -o pfhost tests/pfhost.c)
+(scripts/build-prefetch.ps1 builds pfhost and runs this; on Linux: gcc -std=gnu11 -o pfhost tests/pfhost.c)
 """
 import os
 import random

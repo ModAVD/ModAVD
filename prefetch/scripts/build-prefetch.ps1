@@ -29,7 +29,8 @@ New-Item -ItemType Directory -Force $OutDir | Out-Null
 
 if (-not $SkipHostTests) {
   $exe = Join-Path $OutDir ($IsWindows -or $env:OS -eq 'Windows_NT' ? 'pfhost.exe' : 'pfhost')
-  & $HostCc -std=c11 -g -O1 -Wall -Wextra -Werror -o $exe (Join-Path $tests 'pfhost.c')
+  # gnu11 as for the guest: glibc hides strdup under plain c11
+  & $HostCc -std=gnu11 -g -O1 -Wall -Wextra -Werror -o $exe (Join-Path $tests 'pfhost.c')
   if ($LASTEXITCODE -ne 0) { throw "host test build failed (exit $LASTEXITCODE)" }
   & $exe selftest
   if ($LASTEXITCODE -ne 0) { throw "pfhost selftest failed (exit $LASTEXITCODE)" }

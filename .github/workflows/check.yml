@@ -31,7 +31,7 @@ jobs:
         run: python3 scripts/privacy.py .
       - name: Test the launch prefetch logic on the host
         run: |
-          gcc -std=c11 -O1 -Wall -Wextra -Werror -o "$RUNNER_TEMP/pfhost" prefetch/tests/pfhost.c
+          gcc -std=gnu11 -O1 -Wall -Wextra -Werror -o "$RUNNER_TEMP/pfhost" prefetch/tests/pfhost.c
           "$RUNNER_TEMP/pfhost" selftest
           PFHOST="$RUNNER_TEMP/pfhost" python3 -I prefetch/tests/test_pfcore.py 400
 
