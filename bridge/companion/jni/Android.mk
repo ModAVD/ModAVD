@@ -3,6 +3,10 @@ LOCAL_PATH := $(call my-dir)
 include $(CLEAR_VARS)
 LOCAL_MODULE    := modavd_gate
 LOCAL_SRC_FILES := native_to_guest_companion.cc
+# The experimental pretranslator (bridge/pretrans), off unless modavd.pt is set.
+# Same rule as below: no thread_local in any of these files.
+LOCAL_SRC_FILES += ../../pretrans/pt_runtime.cc ../../pretrans/pt_format.cc ../../pretrans/pt_modules.cc
+LOCAL_SRC_FILES += ../../pretrans/pt_record.cc ../../pretrans/pt_plan.cc
 # DO NOT add -ftls-model=initial-exec here. It was tried and it bricks the device's
 # arm64 support outright: libnativebridge dlopen()s the translator, we are its
 # DT_NEEDED, and a dlopened library carrying initial-exec TLS relocations is

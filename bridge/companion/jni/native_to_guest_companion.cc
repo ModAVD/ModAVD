@@ -62,6 +62,16 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "ModAvdGate", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "ModAvdGate", __VA_ARGS__)
 
+// The experimental pretranslator (bridge/pretrans, see pt_api.h) is linked into this
+// library; off unless modavd.pt is set. Declared weak so the tests that compile this
+// file on its own still link: without it the pointers are null and every use below
+// is skipped.
+extern "C" {
+__attribute__((weak)) int modavd_pt_install(void);
+__attribute__((weak)) void modavd_pt_fork_pause(void);
+__attribute__((weak)) void modavd_pt_fork_resume(void);
+}
+
 namespace {
 
 // berberis::GuestArgumentBuffer is only ever used as an opaque pointer in the
@@ -1980,6 +1990,9 @@ enum class ForkAttempt { kReady, kLockBusy, kCacheBusy, kUnknown, kDisabled };
 
 ForkAttempt TryForkLocks(CacheScanStats* measured = nullptr) {
   if (!g_fork_safety.load(std::memory_order_acquire)) return ForkAttempt::kDisabled;
+  // The pretranslator's workers start no new region while a fork is being prepared,
+  // so the cache can become quiescent (they finish the region they are in).
+  if (modavd_pt_fork_pause != nullptr) modavd_pt_fork_pause();
   int got = 0;
   for (; got < kNumForkLocks; ++got) {
     if (pthread_mutex_trylock(g_fork_locks[got]) != 0) break;
@@ -2056,6 +2069,7 @@ void ForkRelease() {
   g_fork_held = false;
   g_fork_owner = 0;
   for (int i = kNumForkLocks; i > 0; --i) pthread_mutex_unlock(g_fork_locks[i - 1]);
+  if (modavd_pt_fork_resume != nullptr) modavd_pt_fork_resume();
 }
 
 void ForkParent() {
@@ -2717,6 +2731,11 @@ __attribute__((constructor)) static void ModAvdGateAutoInit() {
   if (!InstallTranslatorHooks()) {
     LOGE("could not install any libndk_translation GOT trigger at load time");
   }
+  // Experimental pretranslator: with modavd.pt set at zygote start, wraps the
+  // translator's publication GOT slot (SetTranslatedAndUnlock) here. It decides per
+  // process later, from the shim's initialize(); the gate's own slots and its detach
+  // are independent of it.
+  if (modavd_pt_install != nullptr) modavd_pt_install();
   int rc = modavd_gate_init();
   if (rc == 1) {
     LOGI("auto-init deferred (translator not mapped yet); dlopen wrapper will retry");
