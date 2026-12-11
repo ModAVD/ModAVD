@@ -5,11 +5,17 @@
 // The headers are read from the mapped FILE (the path and file offset maps gives),
 // not from memory: the guest linker maps and unmaps temporary header pages while it
 // loads, and the file does not change under us. The caller supplies the reads (on the
-// device: open + pread, which cannot fault). What a file says is cached per (device,
-// inode, path, file offset) in the scan scratch, so a scan only opens files it has
-// not looked at before.
+// device: open + pread, which cannot fault); a file is opened once for all the reads
+// one header takes. What a file says is cached per (device, inode, path, file offset)
+// in the scan scratch, so a scan only opens files it has not looked at before; one
+// that cannot be read is tried again on the next scans, kMaxHeaderTries times in all.
+//
+// Only listed libraries are looked at (ScanEnv::modules, from modavd.pt.modules): a
+// .so file by its file name, before anything is read; a library inside an APK by its
+// DT_SONAME.
 //
 // A module is accepted only when
+//   - it is listed,
 //   - every executable PT_LOAD it declares is mapped, readable, from the same file
 //     at the address AND the file offset the header implies, and
 //   - the translator treats that code as executable guest code (`exec`: on the
@@ -41,6 +47,8 @@ struct MapsLine {
 bool ParseMapsLine(const char* line, size_t len, MapsLine* out);
 
 constexpr int kMaxExecSegs = 4;
+constexpr uint32_t kMaxSoname = 64;  // longer DT_SONAMEs are not kept (the module is unnamed)
+constexpr int kMaxHeaderTries = 3;   // a file that cannot be read is given up after this many
 
 // What an arm64 shared object's headers say, wherever it is mapped.
 struct ElfImage {
@@ -52,7 +60,19 @@ struct ElfImage {
   uint64_t exec_lo, exec_hi;  // ELF vaddrs: lowest and one past the highest exec byte
   uint8_t build_id[kMaxBuildId];
   uint32_t build_id_len;
+  char soname[kMaxSoname];  // DT_SONAME, NUL-terminated; only when asked for (want_soname)
+  uint32_t soname_len;      // 0: none, not asked for, or unreadable
 };
+
+// Is `name` (len bytes, e.g. "libil2cpp.so") an entry of the comma-separated list?
+// nullptr lists everything; entries match exactly; an empty name is never listed.
+bool ModuleNameListed(const char* list, const char* name, size_t len);
+// The part of a path after its last '/'.
+const char* PathBase(const char* path, size_t len, size_t* base_len);
+// Can a manifest module be listed: a .so file by its file name. A library inside an
+// APK (file_offset != 0 or an .apk path) needs its DT_SONAME, which only the scan
+// reads: true here, and the scan's table (listed modules only) decides.
+bool ModuleIdMayBeListed(const char* list, const ModuleId& id);
 
 enum ElfVerdict {
   kElfArm64 = 0,    // an arm64 ET_DYN we can use
@@ -65,27 +85,35 @@ enum ElfVerdict {
 // false when they are not all there. Never faults.
 using ImageReadFn = bool (*)(void* ctx, uint64_t offset, void* buf, size_t len);
 
-// Parses the ELF read through `read`; *out only for kElfArm64.
-ElfVerdict ParseArm64Elf(ImageReadFn read, void* ctx, ElfImage* out);
+// Parses the ELF read through `read`; *out only for kElfArm64. want_soname: also
+// read the DT_SONAME (from PT_DYNAMIC; a missing or unreadable one leaves it empty).
+ElfVerdict ParseArm64Elf(ImageReadFn read, void* ctx, ElfImage* out, bool want_soname = false);
 
 // What a scan needs from the device.
-//   read(path, offset, buf, len): bytes of the mapped file `path` (NUL-terminated, as
-//     maps names it) at file offset `offset`; false when they cannot all be read.
-//     Never faults.
+//   open(path): the mapped file `path` (NUL-terminated, as maps names it); a handle
+//     >= 0, or < 0 when it cannot be opened.
+//   pread(handle, offset, buf, len): len bytes at file offset `offset`; false when
+//     they cannot all be read. Never faults.
+//   close(handle).
 //   stat(path): size and mtime; false when the file is gone.
 //   exec(addr, len): does the translator treat every page of [addr, addr + len) as
 //     executable guest code.
-using FileReadFn = bool (*)(void* ctx, const char* path, uint64_t offset, void* buf, size_t len);
+using FileOpenFn = int (*)(void* ctx, const char* path);
+using FilePreadFn = bool (*)(void* ctx, int handle, uint64_t offset, void* buf, size_t len);
+using FileCloseFn = void (*)(void* ctx, int handle);
 using StatFn = bool (*)(void* ctx, const char* path, uint64_t* size, int64_t* mtime_ns);
 using ExecFn = bool (*)(void* ctx, uint64_t addr, uint64_t len);
 
 struct ScanEnv {
-  FileReadFn read;
-  void* read_ctx;
+  FileOpenFn open;
+  FilePreadFn pread;
+  FileCloseFn close;
+  void* file_ctx;
   StatFn stat;
   void* stat_ctx;
   ExecFn exec;
   void* exec_ctx;
+  const char* modules;  // ModuleNameListed's list; nullptr: every arm64 module
 };
 
 struct Module {
@@ -103,11 +131,11 @@ struct ModuleTable {
   Module m[kMaxTableModules];
   // What the last scan looked at, for the log line. Each candidate (a readable .so
   // mapping at file offset 0, or an APK mapping that does not continue the one
-  // before) lands in exactly one of: a module, unreadable, not_elf, not_arm64,
-  // unmapped_exec, not_guest_exec, stat_failed, duplicates, overflow.
-  int candidates, unreadable, not_elf, not_arm64, unmapped_exec, not_guest_exec, stat_failed,
-      duplicates, overflow;
-  int header_reads;  // candidates whose headers were read from the file (not cached)
+  // before) lands in exactly one of: a module, unlisted, unreadable, not_elf,
+  // not_arm64, unmapped_exec, not_guest_exec, stat_failed, duplicates, overflow.
+  int candidates, unlisted, unreadable, not_elf, not_arm64, unmapped_exec, not_guest_exec,
+      stat_failed, duplicates, overflow;
+  int header_reads;  // files opened for a header in this scan (not cached, or a retry)
 
   // The module whose executable segments contain pc, or nullptr.
   const Module* Find(uint64_t pc) const;
@@ -125,6 +153,7 @@ struct ScanScratch {
   struct CachedHeader {
     uint64_t dev, inode, offset, path_hash;
     uint32_t verdict;  // ElfVerdict + 1; 0 = empty slot
+    uint32_t tries;    // kElfUnreadable: reads tried so far (given up at kMaxHeaderTries)
     ElfImage image;    // for kElfArm64
   };
   MapsLine lines[kMaxLines];

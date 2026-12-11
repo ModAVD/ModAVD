@@ -23,7 +23,7 @@
 //     before it checks Paused() (seq_cst), and the forking thread sets the pause
 //     before it reads busy[] (BeginForkPause / WaitIdle): one of the two always sees
 //     the other, so once WaitIdle returns true no worker is inside the translator and
-//     none will enter it until EndForkPause.
+//     none will enter it until EndForkPause. How long a fork waits: ForkGate below.
 //
 // Pure: the OS is a template parameter (Env); plan_test.cc runs it with fakes.
 #ifndef MODAVD_BRIDGE_PRETRANS_PT_PLAN_H_
@@ -79,6 +79,7 @@ struct PlanModule {
   uint32_t first, count;  // jobs[first, first + count), sorted by key
   uint32_t cursor;        // next unclaimed, under the plan mutex
   uint32_t state;         // ModState, atomic
+  uint32_t unlisted;      // not on modavd.pt.modules: no jobs, gone from the start
   int n_exec;
   uint64_t exec_begin[kMaxExecSegs], exec_end[kMaxExecSegs];
   uint64_t load_bias;
@@ -94,6 +95,7 @@ struct PlanCounters {
   uint64_t notexec, fail;
   uint64_t skipped_gone;               // jobs never run because their module went away
   uint64_t modules_mapped, modules_ready, modules_gone, modules_mismatch;
+  uint64_t modules_unlisted;           // in the manifest, not on modavd.pt.modules (no jobs)
   uint64_t dup_pc;                     // manifest pcs that appeared twice (second dropped)
   uint64_t pauses, pause_timeouts;
 };
@@ -106,6 +108,9 @@ class Plan {
     bool light = true;          // light jobs for light-only entries
     bool heavy = true;          // heavy jobs for heavy entries
     bool heavy_at_gearup = false;  // key heavy jobs by heavy_seq instead of first_seq
+    // modavd.pt.modules (nullptr: all): a manifest module that cannot be on it
+    // (ModuleIdMayBeListed) gets no jobs.
+    const char* modules = nullptr;
   };
 
   // Turns a parsed manifest into jobs. jobs: capacity >= m.n_entries.
@@ -193,6 +198,17 @@ class Plan {
     }
     return false;
   }
+  // For a log line: a worker inside a job and the job it took, or -1.
+  int64_t BusyJob(int* worker) const {
+    for (int w = 0; w < kMaxWorkers; ++w) {
+      if (__atomic_load_n(&busy_[w], __ATOMIC_SEQ_CST) != 0) {
+        *worker = w;
+        return __atomic_load_n(&cur_job_[w], __ATOMIC_RELAXED);
+      }
+    }
+    *worker = -1;
+    return -1;
+  }
   // Waits (bounded) until no worker is inside a job. True when idle.
   template <class Env>
   bool WaitIdle(Env* env, int64_t deadline_ns) {
@@ -249,6 +265,7 @@ class Plan {
   uint32_t fork_pause_ = 0;
   int64_t pause_until_ = 0;
   uint32_t busy_[kMaxWorkers] = {};
+  int64_t cur_job_[kMaxWorkers] = {};  // the job a busy worker took (for logs only)
   uint32_t last_kind_[kMaxWorkers] = {};
   uint64_t stack_lo_[kMaxWorkers] = {}, stack_hi_[kMaxWorkers] = {};
   PlanCounters c_ = {};
@@ -304,6 +321,7 @@ ClaimResult Plan::Claim(Env* env, int w, uint32_t* job) {
     // Only the hook races with us here (pending -> game); the mutex orders workers.
     if (CasJob(j, kJobPending, kJobClaimed)) {
       *job = j;
+      __atomic_store_n(&cur_job_[w], static_cast<int64_t>(j), __ATOMIC_RELAXED);
       r = kClaimJob;
       break;
     }
@@ -408,6 +426,102 @@ void RunWorker(Plan* p, Env* env, Tr* tr, int w) {
     env->AfterJob(w);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Host fork() (pthread_atfork): how long the forking thread waits for the workers.
+//
+// What a worker inside the translator can hold: the Translating mark of the region
+// it translates (for the whole translation: well under a millisecond for the light
+// tier, milliseconds to tens of milliseconds for the heavy one, longer when the
+// worker is starved of CPU or the guest pages come in from a slow disk) and, for
+// moments, the translator's mutexes (translation cache, code pool). A child forked
+// then keeps them with no thread to give them back: it hangs the first time it runs
+// that region or needs that mutex. So a fork waits until no worker is inside the
+// translator -- they start nothing new once a fork is pending, and a heavy job does
+// not start its second half -- and it may wait long, because nothing the workers
+// need is held by the forking thread while it waits:
+//   - our atfork prepare runs before the chainer's (registered earlier, pthread_atfork
+//     runs prepare handlers last-in first-out) and before libc's malloc handlers, and
+//     fork() is not called from inside the translator;
+//   - the companion's fork guard (registered later, so its prepare runs before ours)
+//     calls GuardPrepare(held=false) BEFORE it tries the translator locks: the
+//     workers are out by the time it takes them. When the guard holds those locks
+//     already (its clone wrapper took them), it calls GuardPrepare(held=true) and
+//     nothing is waited for: it found the cache quiescent under the cache mutex, so
+//     no worker is in the middle of a region, and a busy worker may be blocked on one
+//     of the held locks -- waiting for it could only run out the clock.
+// The wait is still bounded (kForkWaitNs, far above any region): a worker still
+// inside after it (blocked on something we cannot see) lets the fork go ahead,
+// counted (pause_timeouts) and logged by the caller. The child has the pretranslator
+// off in any case (no threads, the mark page reads 0); a host fork's child normally
+// execs at once and never runs translated code, the one way what the worker held
+// could bite.
+//
+// One pause per fork per thread: whichever of GuardPrepare / AtforkPrepare comes
+// first on the forking thread begins it, AtforkParent ends it. Threads with a fork
+// pending are kept in a small table (no thread_local in this library).
+// ---------------------------------------------------------------------------
+constexpr int64_t kForkWaitNs = 5000000000ll;
+constexpr int kMaxForkers = 16;
+
+enum ForkWait {
+  kForkAlready = 0,  // this fork on this thread is paused already (the guard did it)
+  kForkIdle,         // every worker is outside the translator
+  kForkHeld,         // the guard holds the translator locks: not waited for (see above)
+  kForkTimedOut,     // a worker is still inside after kForkWaitNs
+  kForkNoSlot,       // more simultaneous forks than kMaxForkers: not paused at all
+};
+
+class ForkGate {
+ public:
+  template <class Env>
+  ForkWait GuardPrepare(Plan* p, Env* env, int tid, bool held) {
+    const int m = Mark(tid);
+    if (m == 0) return kForkAlready;
+    if (m < 0) return kForkNoSlot;
+    p->BeginForkPause();
+    if (held) return kForkHeld;
+    return p->WaitIdle(env, env->NowNs() + kForkWaitNs) ? kForkIdle : kForkTimedOut;
+  }
+  template <class Env>
+  ForkWait AtforkPrepare(Plan* p, Env* env, int tid) {
+    return GuardPrepare(p, env, tid, false);
+  }
+  // True when this thread had a pause (now ended).
+  bool AtforkParent(Plan* p, int tid) {
+    for (int i = 0; i < kMaxForkers; ++i) {
+      int want = tid;
+      if (tid != 0 && __atomic_compare_exchange_n(&tids_[i], &want, 0, false, __ATOMIC_ACQ_REL,
+                                                  __ATOMIC_ACQUIRE)) {
+        p->EndForkPause();
+        return true;
+      }
+    }
+    return false;
+  }
+  bool Pending(int tid) const {
+    for (int i = 0; i < kMaxForkers; ++i) {
+      if (tid != 0 && __atomic_load_n(&tids_[i], __ATOMIC_ACQUIRE) == tid) return true;
+    }
+    return false;
+  }
+
+ private:
+  // 1: marked now; 0: was marked already; -1: no room (or no tid).
+  int Mark(int tid) {
+    if (tid == 0) return -1;
+    if (Pending(tid)) return 0;  // only this thread marks or unmarks its own tid
+    for (int i = 0; i < kMaxForkers; ++i) {
+      int free_slot = 0;
+      if (__atomic_compare_exchange_n(&tids_[i], &free_slot, tid, false, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE)) {
+        return 1;
+      }
+    }
+    return -1;
+  }
+  int tids_[kMaxForkers] = {};
+};
 
 }  // namespace modavd_pt
 

@@ -27,6 +27,10 @@
 //   modavd.pt.scan_sec     1..600 how long replay looks for the recorded modules (default 60)
 //   modavd.pt.replay_sec   10..3600 when replay gives up on what is left (default 180)
 //   modavd.pt.stats_sec    0..3600 a "modavd_pt" st line every N seconds (default 5)
+//   modavd.pt.modules      comma-separated library file names that are recorded and
+//                          replayed (a library inside an APK: its DT_SONAME); "*" all.
+//                          Default libil2cpp.so,libunity.so,libmain.so: the game's
+//                          own code, not the protection libraries or the system's
 #ifndef MODAVD_BRIDGE_PRETRANS_PT_API_H_
 #define MODAVD_BRIDGE_PRETRANS_PT_API_H_
 
@@ -34,10 +38,10 @@
 extern "C" {
 #endif
 
-// Companion constructor, in zygote. Wraps the translator's SetTranslatedAndUnlock
-// GOT slot (only when it still holds the original) when modavd.pt is on and the
-// translator is the one build the offsets were taken from. Returns 1 when the
-// wrapper is in.
+// Companion constructor, in zygote, after the chainer's install. Wraps the
+// translator's SetTranslatedAndUnlock GOT slot (when it holds the original or the
+// chainer's stand-in from this library) when modavd.pt is on and the translator is
+// the one build the offsets were taken from. Returns 1 when the wrapper is in.
 int modavd_pt_install(void);
 
 // Shim, from the native bridge's initialize(), before the translator initialises.
@@ -50,9 +54,17 @@ void modavd_pt_pre_zygote_fork(void);
 // Companion fork guard, at every attempt to take the translator locks for a fork:
 // workers start no new region for the next 500 ms (renewed by every attempt) or
 // until modavd_pt_fork_resume, which the guard calls when it lets the locks go.
-// Host forks (pthread_atfork) are covered separately inside the pretranslator.
 void modavd_pt_fork_pause(void);
 void modavd_pt_fork_resume(void);
+
+// Companion fork guard, in its host-fork prepare handler (it runs before ours):
+// locks_held 0, before it tries the translator locks: pauses the workers for this
+// fork and waits (up to 5 s) until none is inside the translator, so the cache can
+// be quiescent and nothing they hold goes to the child; locks_held 1, when it holds
+// the translator locks for this fork already: pauses without waiting (a worker may be
+// blocked on one of them). Our own atfork parent handler ends the pause. See
+// ForkGate in pt_plan.h.
+void modavd_pt_fork_prepare(int locks_held);
 
 #ifdef __cplusplus
 }

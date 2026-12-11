@@ -117,8 +117,10 @@ raw clone 不经过 Bionic `fork()`，原来也就没有它在子进程里关 fd
 伴生库里还编进了一个试验功能（`pretrans/`）：上一次启动时记下哪些客体代码被转译过、哪些升到了优化档（按模块内的 ELF 偏移），下一次启动在空闲核上用几个后台线程调转译层自己的函数，抢在游戏线程前面把它们翻好。只存位置，不存翻好的代码。进展和上机结果见 [Issue #505](https://github.com/ModAVD/ModAVD/issues/505)。
 
 - 默认关。`modavd.pt` 设成 `record` / `replay` / `auto` 并重启 zygote 才装挂钩，而且只对 `modavd.pt.target` 名单里的包生效；这份名单和上面执行桥的名单无关。全部属性见 `pretrans/pt_api.h`，日志标签是 `modavd_pt`。
-- 只认 API 34 的 ndk_translation 0.2.3：build-id、9 段代码的哈希、`SetTranslatedAndUnlock` 的 GOT 槽里还是原函数，有一项对不上就整体不装；转译层不是 two-gear 模式时只录不放。
+- 只认 API 34 的 ndk_translation 0.2.3：build-id、9 段代码的哈希、`SetTranslatedAndUnlock` 的 GOT 槽里是原函数或者链接器（`chain/`）的替身，有一项对不上就整体不装；和链接器同时开时包在链接器的替身外面。转译层不是 two-gear 模式时只录不放。
+- 只录、只放 `modavd.pt.modules` 名单里的库（按文件名，APK 里的库按 `DT_SONAME`），默认 `libil2cpp.so,libunity.so,libmain.so`：游戏自己的代码，不碰旁边带保护、反作弊的库，也不碰系统库。
 - 清单写在应用自己的 `code_cache/modavd-pt/` 下，每个进程一份。
+- 宿主 `fork()` 时等工作线程都退出转译层再 fork（最多 5 秒），子进程里预转译是关的。
 - `modavd.pt` 不是 off 时，这个 GOT 槽在所有被转译的进程里都包着一层（名单外只转发）；启用了预转译的进程即使不在执行桥名单上，也保留 `preZygoteFork` 回调。
 - 宿主测试不用设备和 NDK：`pwsh -File bridge\tests\pretrans\run-host-tests.ps1 -Cxx <g++ 或 clang++>`。
 

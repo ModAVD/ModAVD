@@ -272,6 +272,38 @@ PT_TEST(build_makes_one_job_per_entry_in_key_order) {
   CHECK_EQ(z.plan->module_state(0), kModGone);
 }
 
+// modavd.pt.modules at replay: a recorded .so not on the list gets no jobs and is
+// never waited for; a library inside an APK is left to the scan (its name is the
+// DT_SONAME, which only the scan reads).
+PT_TEST(build_leaves_out_unlisted_modules) {
+  ManifestFx mf(3, 4, 2);  // lib0.so, lib1.so, lib2.so
+  snprintf(mf.m.modules[2].path, sizeof(mf.m.modules[2].path), "/data/app/x/base.apk");
+  mf.m.modules[2].path_len = static_cast<uint32_t>(strlen(mf.m.modules[2].path));
+  mf.m.modules[2].file_offset = 0x3c000;
+  Plan::Options o;
+  o.modules = "lib1.so,libunity.so";
+  PlanFx f(mf.m, o);
+  Plan& p = *f.plan;
+  CHECK_EQ(p.n_jobs(), 8u);
+  CHECK_EQ(p.counters().modules_unlisted, 1u);
+  CHECK_EQ(p.module(0).unlisted, 1u);
+  CHECK_EQ(p.module(0).count, 0u);
+  CHECK_EQ(p.module_state(0), kModGone);
+  CHECK_EQ(p.module(1).unlisted, 0u);
+  CHECK_EQ(p.module_state(1), kModWaiting);
+  CHECK_EQ(p.module(2).unlisted, 0u);  // inside an APK: the scan decides
+  CHECK_EQ(p.module_state(2), kModWaiting);
+  CHECK_EQ(p.counters().jobs_light + p.counters().jobs_heavy, 8u);
+  for (uint32_t j = 0; j < p.n_jobs(); ++j) CHECK(p.job(j).module != 0);
+  // The left-out module never holds up the end.
+  for (int i = 1; i < 3; ++i) p.GiveUp(i, false);
+  CHECK(p.Finished());
+  // No list: all of them.
+  PlanFx all(mf.m);
+  CHECK_EQ(all.plan->n_jobs(), 12u);
+  CHECK_EQ(all.plan->counters().modules_unlisted, 0u);
+}
+
 PT_TEST(build_refuses_bad_storage) {
   ManifestFx mf(1, 600, 2);
   Plan p;
@@ -690,6 +722,198 @@ PT_TEST(a_fork_pause_finds_every_worker_outside_the_translator) {
   CHECK(p.counters().done_light + p.counters().done_heavy > 0);
   printf("    pauses=%d done=%llu/%llu\n", pauses, (unsigned long long)p.counters().done_light,
          (unsigned long long)p.counters().done_heavy);
+}
+
+// ---------------------------------------------------------------------------
+// Host fork(): ForkGate.
+// ---------------------------------------------------------------------------
+namespace {
+
+// A translator whose first region takes first_ms, and which needs `lock` (a
+// translator mutex the fork guard may be holding) for every region.
+struct SlowTr {
+  Plan* plan;
+  int first_ms = 0;
+  std::mutex* lock = nullptr;
+  std::atomic<int> inside{0};
+  std::atomic<int> calls{0};
+  explicit SlowTr(Plan* p) : plan(p) {}
+  bool IsExecutable(uint64_t, uint64_t) { return true; }
+  void FirstGear(uint64_t pc) {
+    inside.fetch_add(1);
+    const int n = calls.fetch_add(1);
+    if (lock != nullptr) {  // needs it for a moment, like AddAndLockForTranslation
+      lock->lock();
+      lock->unlock();
+    }
+    if (n == 0 && first_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(first_ms));
+    uint64_t here = 0;
+    plan->ObservePublish(pc, kKindLight, reinterpret_cast<uint64_t>(&here));
+    inside.fetch_sub(1);
+  }
+  void* LockGearUp(uint64_t) { return nullptr; }
+  void GearUp(uint64_t, void*) {}
+};
+
+void RunSlowWorker(Plan* p, SlowTr* tr, std::atomic<int>* ready) {
+  uint64_t here = 0;
+  const uint64_t sp = reinterpret_cast<uint64_t>(&here);
+  p->SetWorkerStack(0, sp - (256u << 10), sp + 4096);
+  ready->fetch_add(1);
+  TestEnv env;
+  RunWorker(p, &env, tr, 0);
+}
+
+// A clock that jumps a second at every look: a bounded wait runs out at once.
+struct JumpingClock : TestEnv {
+  int64_t t = 0;
+  int64_t NowNs() { return t += 1000000000ll; }
+};
+
+// One module of light jobs, ready to be claimed.
+struct ReadyPlan {
+  ManifestFx mf;
+  PlanFx f;
+  explicit ReadyPlan(uint32_t jobs) : mf(1, jobs, 0), f(mf.m) {
+    f.plan->MapModule(0, Now(mf.m.modules[0], Bias(0)));
+    f.plan->ObservePublish(Bias(0) + 0x10000 + 4 * jobs, kKindLight, kGameSp);
+    f.plan->CloseScan();
+  }
+};
+
+int64_t MsSince(int64_t t0) { return (Now() - t0) / 1000000; }
+
+}  // namespace
+
+// The old atfork prepare gave up after 200 ms and forked with the worker still
+// inside the translator. Now the fork waits the region out (up to kForkWaitNs), and
+// no new region starts until the parent handler.
+PT_TEST(a_fork_waits_out_a_region_longer_than_200ms) {
+  ReadyPlan rp(4);
+  Plan& p = *rp.f.plan;
+  SlowTr tr(&p);
+  tr.first_ms = 400;
+  std::atomic<int> ready{0};
+  std::thread worker(RunSlowWorker, &p, &tr, &ready);
+  while (tr.inside.load() == 0) std::this_thread::yield();
+  ForkGate gate;
+  TestEnv env;
+  const int64_t t0 = Now();
+  CHECK_EQ(gate.AtforkPrepare(&p, &env, 101), kForkIdle);
+  const int64_t waited = MsSince(t0);
+  CHECK(waited >= 250);  // well past the old 200 ms
+  CHECK_EQ(tr.inside.load(), 0);
+  CHECK(!p.AnyBusy());
+  // "fork": nothing starts while it is pending.
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  CHECK_EQ(tr.calls.load(), 1);
+  CHECK(gate.AtforkParent(&p, 101));
+  const int64_t deadline = Now() + 10000000000ll;
+  while (!p.Finished() && Now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  CHECK(p.Finished());
+  CHECK_EQ(tr.calls.load(), 4);
+  p.Stop();
+  worker.join();
+  CHECK_EQ(p.counters().pauses, 1u);
+  CHECK_EQ(p.counters().pause_timeouts, 0u);
+  CHECK_EQ(p.counters().done_light, 4u);
+  printf("    waited %lld ms for a 400 ms region\n", static_cast<long long>(waited));
+}
+
+// The companion's guard holds the translator locks already: a busy worker may be
+// blocked on one of them, so waiting could only run out the clock. Pause, no wait;
+// our own atfork prepare on the same thread then does nothing more.
+PT_TEST(the_guard_holding_the_locks_is_not_waited_for) {
+  ReadyPlan rp(3);
+  Plan& p = *rp.f.plan;
+  std::mutex translator_lock;
+  SlowTr tr(&p);
+  tr.lock = &translator_lock;
+  translator_lock.lock();  // the guard took it
+  std::atomic<int> ready{0};
+  std::thread worker(RunSlowWorker, &p, &tr, &ready);
+  while (tr.inside.load() == 0) std::this_thread::yield();
+  CHECK(p.AnyBusy());  // blocked on the guard's lock, inside a job
+  ForkGate gate;
+  TestEnv env;
+  const int64_t t0 = Now();
+  CHECK_EQ(gate.GuardPrepare(&p, &env, 202, true), kForkHeld);
+  CHECK_EQ(gate.AtforkPrepare(&p, &env, 202), kForkAlready);
+  CHECK(MsSince(t0) < 1000);
+  CHECK(gate.Pending(202));
+  // Waiting instead would only have timed out (a clock that runs out at once).
+  JumpingClock clock;
+  CHECK_EQ(gate.GuardPrepare(&p, &clock, 303, false), kForkTimedOut);
+  CHECK_EQ(p.counters().pause_timeouts, 1u);
+  int w = -2;
+  const int64_t j = p.BusyJob(&w);
+  CHECK_EQ(w, 0);
+  CHECK(j >= 0 && p.job(static_cast<uint32_t>(j)).state == kJobClaimed);
+  CHECK(gate.AtforkParent(&p, 303));
+  CHECK(gate.AtforkParent(&p, 202));
+  CHECK(!gate.Pending(202));
+  translator_lock.unlock();  // the guard lets go after the fork
+  const int64_t deadline = Now() + 10000000000ll;
+  while (!p.Finished() && Now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  CHECK(p.Finished());
+  p.Stop();
+  worker.join();
+  CHECK_EQ(p.counters().pauses, 2u);
+  CHECK_EQ(p.counters().done_light, 3u);
+}
+
+// Each fork on each thread pauses once and is ended once, whoever began it.
+PT_TEST(one_pause_per_fork_per_thread) {
+  ReadyPlan rp(4);
+  Plan& p = *rp.f.plan;
+  ForkGate gate;
+  TestEnv env;
+  uint32_t j = 0;
+  CHECK_EQ(gate.GuardPrepare(&p, &env, 7, false), kForkIdle);
+  CHECK_EQ(p.Claim(&env, 0, &j), kClaimPaused);
+  CHECK_EQ(gate.AtforkPrepare(&p, &env, 7), kForkAlready);   // the guard did it
+  CHECK_EQ(gate.GuardPrepare(&p, &env, 7, true), kForkAlready);
+  CHECK_EQ(gate.AtforkPrepare(&p, &env, 8), kForkIdle);      // another thread forks too
+  CHECK_EQ(p.counters().pauses, 2u);
+  CHECK(gate.AtforkParent(&p, 7));
+  CHECK(!gate.AtforkParent(&p, 7));
+  CHECK_EQ(p.Claim(&env, 0, &j), kClaimPaused);  // thread 8's fork is still pending
+  CHECK(gate.AtforkParent(&p, 8));
+  CHECK_EQ(p.Claim(&env, 0, &j), kClaimJob);
+  p.Finish(&env, 0, j, kOutDone);
+  CHECK(!gate.AtforkParent(&p, 99));  // never paused
+  // No tid, or more forks at once than the table holds: not paused at all (and so
+  // nothing that a parent handler would have to end).
+  CHECK_EQ(gate.AtforkPrepare(&p, &env, 0), kForkNoSlot);
+  for (int t = 1000; t < 1000 + kMaxForkers; ++t) CHECK_EQ(gate.AtforkPrepare(&p, &env, t), kForkIdle);
+  CHECK_EQ(gate.AtforkPrepare(&p, &env, 5000), kForkNoSlot);
+  CHECK_EQ(p.counters().pauses, 2u + kMaxForkers);
+  for (int t = 1000; t < 1000 + kMaxForkers; ++t) CHECK(gate.AtforkParent(&p, t));
+  CHECK(!gate.AtforkParent(&p, 5000));
+  CHECK_EQ(p.Claim(&env, 0, &j), kClaimJob);
+  p.Finish(&env, 0, j, kOutDone);
+}
+
+// A worker that never leaves (stuck on something we cannot see): the fork goes
+// ahead after kForkWaitNs, counted, and the busy job is there for the log line.
+PT_TEST(a_worker_that_never_leaves_is_given_up_on_after_the_limit) {
+  ReadyPlan rp(2);
+  Plan& p = *rp.f.plan;
+  TestEnv env;
+  uint32_t j = 0;
+  CHECK_EQ(p.Claim(&env, 1, &j), kClaimJob);  // inside, and stays there
+  ForkGate gate;
+  JumpingClock clock;
+  CHECK_EQ(gate.AtforkPrepare(&p, &clock, 9), kForkTimedOut);
+  CHECK(clock.t >= kForkWaitNs);
+  CHECK_EQ(p.counters().pause_timeouts, 1u);
+  int w = -2;
+  CHECK_EQ(p.BusyJob(&w), static_cast<int64_t>(j));
+  CHECK_EQ(w, 1);
+  CHECK(gate.AtforkParent(&p, 9));
+  p.Finish(&env, 1, j, kOutDone);
+  CHECK_EQ(p.BusyJob(&w), -1);
+  CHECK_EQ(w, -1);
 }
 
 int main() { return pt_test::RunAll("plan_test"); }

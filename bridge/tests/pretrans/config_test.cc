@@ -127,6 +127,55 @@ PT_TEST(process_name) {
   CHECK(files[1] == "com.hypergryph.arknights_GP7Service.ptm");
 }
 
+// A name counts once two reads in a row agree (ART writes it over argv in place).
+PT_TEST(process_name_settles_on_two_equal_reads) {
+  const char* pkg = "com.hypergryph.arknights";
+  ProcessNamer n;
+  CHECK(!n.Feed(pkg, "zygote64", "zygote64"));
+  CHECK(!n.Feed(pkg, "zygote64", "zygote64"));        // still zygote's: never
+  CHECK(!n.Feed(pkg, "<pre-initialized>", "zygote64"));
+  CHECK(!n.Feed(pkg, "com.hyper", "zygote64"));       // caught half written
+  CHECK(!n.Feed(pkg, pkg, "zygote64"));               // differs from the read before
+  CHECK(n.Feed(pkg, pkg, "zygote64"));                // the same twice: settled
+  CHECK(strcmp(n.name(), pkg) == 0);
+  // A placeholder in between starts over.
+  ProcessNamer m;
+  CHECK(!m.Feed(pkg, "com.hypergryph.arknights:GP7Service", ""));
+  CHECK(!m.Feed(pkg, "<pre-initialized>", ""));
+  CHECK(!m.Feed(pkg, "com.hypergryph.arknights:GP7Service", ""));
+  CHECK(m.Feed(pkg, "com.hypergryph.arknights:GP7Service", ""));
+  CHECK(strcmp(m.name(), "com.hypergryph.arknights:GP7Service") == 0);
+  // Two different names in a row: neither yet.
+  ProcessNamer k;
+  CHECK(!k.Feed(pkg, "com.hypergryph.arknights:a", ""));
+  CHECK(!k.Feed(pkg, "com.hypergryph.arknights:b", ""));
+  CHECK(k.Feed(pkg, "com.hypergryph.arknights:b", ""));
+  CHECK(strcmp(k.name(), "com.hypergryph.arknights:b") == 0);
+  // A half-written read that would have been taken on its own is not, now.
+  ProcessNamer h;
+  CHECK(!h.Feed(pkg, "com.hyper", ""));
+  CHECK(!h.Feed(pkg, pkg, ""));
+  CHECK(h.Feed(pkg, pkg, ""));
+  CHECK(strcmp(h.name(), pkg) == 0);
+}
+
+PT_TEST(module_list_property) {
+  CHECK(strcmp(ModulesFromProperty(nullptr), "libil2cpp.so,libunity.so,libmain.so") == 0);
+  CHECK(strcmp(ModulesFromProperty(""), kDefaultModules) == 0);
+  CHECK(ModulesFromProperty("*") == nullptr);
+  CHECK(strcmp(ModulesFromProperty("libil2cpp.so,libxlua.so"), "libil2cpp.so,libxlua.so") == 0);
+}
+
+// Who is in the SetTranslatedAndUnlock GOT slot when we come to wrap it.
+PT_TEST(got_slot) {
+  const uintptr_t original = 0x18aba0, ours = 0x5000, chainer = 0x6000;
+  CHECK_EQ(ClassifyGotSlot(original, original, ours, false), kSlotOriginal);
+  CHECK_EQ(ClassifyGotSlot(chainer, original, ours, true), kSlotOurLibrary);
+  CHECK_EQ(ClassifyGotSlot(ours, original, ours, true), kSlotOurs);
+  CHECK_EQ(ClassifyGotSlot(0x7000, original, ours, false), kSlotForeign);
+  CHECK_EQ(ClassifyGotSlot(0, original, ours, true), kSlotForeign);
+}
+
 namespace {
 
 std::vector<uint8_t> ReadFile(const std::string& path) {

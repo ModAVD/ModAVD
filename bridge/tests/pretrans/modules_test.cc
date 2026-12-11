@@ -13,24 +13,45 @@
 #include <vector>
 
 #include "pt_test.h"
+#include "pt_config.h"
 #include "pt_modules.h"
 
 using namespace modavd_pt;
 
 namespace {
 
-// Files by path: regions of bytes at file offsets.
+// Files by path: regions of bytes at file offsets. Counts opens (by path), preads and
+// closes, and which handles are open.
 struct FakeFiles {
   std::map<std::string, std::map<uint64_t, std::vector<uint8_t>>> files;
   std::map<std::string, std::pair<uint64_t, int64_t>> stats;
-  int reads = 0;
+  std::map<std::string, int> opens_of;
+  std::vector<std::string> handles;  // handle -> path ("" once closed)
+  int opens = 0, failed_opens = 0, preads = 0, closes = 0;
   void Put(const std::string& path, uint64_t offset, const std::vector<uint8_t>& bytes) {
     files[path][offset] = bytes;
   }
-  static bool Read(void* ctx, const char* path, uint64_t offset, void* buf, size_t len) {
+  int open_now() const {
+    int n = 0;
+    for (const auto& h : handles) n += h.empty() ? 0 : 1;
+    return n;
+  }
+  static int Open(void* ctx, const char* path) {
     auto* f = static_cast<FakeFiles*>(ctx);
-    ++f->reads;
-    auto it = f->files.find(path);
+    ++f->opens_of[path];
+    if (f->files.find(path) == f->files.end()) {
+      ++f->failed_opens;
+      return -1;
+    }
+    ++f->opens;
+    f->handles.push_back(path);
+    return static_cast<int>(f->handles.size() - 1);
+  }
+  static bool Pread(void* ctx, int h, uint64_t offset, void* buf, size_t len) {
+    auto* f = static_cast<FakeFiles*>(ctx);
+    ++f->preads;
+    if (h < 0 || static_cast<size_t>(h) >= f->handles.size() || f->handles[h].empty()) return false;
+    auto it = f->files.find(f->handles[h]);
     if (it == f->files.end()) return false;
     for (auto& r : it->second) {
       if (offset >= r.first && offset + len <= r.first + r.second.size()) {
@@ -39,6 +60,11 @@ struct FakeFiles {
       }
     }
     return false;
+  }
+  static void Close(void* ctx, int h) {
+    auto* f = static_cast<FakeFiles*>(ctx);
+    ++f->closes;
+    if (h >= 0 && static_cast<size_t>(h) < f->handles.size()) f->handles[h].clear();
   }
   static bool Stat(void* ctx, const char* path, uint64_t* size, int64_t* mtime) {
     auto* f = static_cast<FakeFiles*>(ctx);
@@ -79,13 +105,28 @@ struct ScratchDeleter {
 struct Device {
   FakeFiles files;
   FakeShadow shadow;
+  const char* modules = nullptr;  // modavd.pt.modules in force; nullptr: every module
   // Zeroed, no constructor: how the runtime gets it (mmap).
   std::unique_ptr<ScanScratch, ScratchDeleter> scratch{
       static_cast<ScanScratch*>(calloc(1, sizeof(ScanScratch)))};
   std::unique_ptr<ModuleTable> Scan(const std::string& maps) {
     std::unique_ptr<ModuleTable> t(new ModuleTable());
-    const ScanEnv env = {&FakeFiles::Read, &files, &FakeFiles::Stat, &files, &FakeShadow::Exec, &shadow};
+    ScanEnv env = {};
+    env.open = &FakeFiles::Open;
+    env.pread = &FakeFiles::Pread;
+    env.close = &FakeFiles::Close;
+    env.file_ctx = &files;
+    env.stat = &FakeFiles::Stat;
+    env.stat_ctx = &files;
+    env.exec = &FakeShadow::Exec;
+    env.exec_ctx = &shadow;
+    env.modules = modules;
     ScanModules(maps.data(), maps.size(), env, scratch.get(), t.get());
+    // Every candidate lands in exactly one place, and no file is left open.
+    CHECK_EQ(t->candidates, t->n + t->unlisted + t->unreadable + t->not_elf + t->not_arm64 +
+                                t->unmapped_exec + t->not_guest_exec + t->stat_failed +
+                                t->duplicates + t->overflow);
+    CHECK_EQ(files.open_now(), 0);
     return t;
   }
 };
@@ -184,6 +225,32 @@ void PutPackedFile(Device* d, const char* path) {
   d->files.Put(path, 0, f);
 }
 
+// A spread-out shared object that names itself: PT_DYNAMIC at file offset 0x400 with
+// DT_STRTAB at `strtab_vaddr` (0x600 is inside the first PT_LOAD), DT_STRSZ 0x100 and
+// DT_SONAME 1. soname nullptr: no DT_SONAME entry.
+std::vector<uint8_t> SonamePage(const char* soname, uint64_t strtab_vaddr = 0x600) {
+  std::vector<Phdr> ph = SoPhdrs();
+  ph.push_back({2, 6, 0x400, 0x400, 0x40, 0x40});
+  std::vector<uint8_t> b = HeaderPage(183, 3, ph);
+  size_t at = 0x400;
+  auto dyn = [&b, &at](uint64_t tag, uint64_t val) {
+    W64(b, at, tag);
+    W64(b, at + 8, val);
+    at += 16;
+  };
+  dyn(5, strtab_vaddr);
+  dyn(10, 0x100);
+  if (soname != nullptr) dyn(14, 1);
+  dyn(0, 0);
+  if (soname != nullptr) memcpy(&b[0x601], soname, strlen(soname) + 1);
+  return b;
+}
+
+void PutSonameFile(Device* d, const char* path, uint64_t F, const char* soname) {
+  d->files.Put(path, F, SonamePage(soname));
+  d->files.Put(path, F + 0x2000, std::vector<uint8_t>(0x5000, 0xd5));
+}
+
 // Reads an image from a byte vector (ParseArm64Elf on its own).
 struct Bytes {
   std::vector<uint8_t> b;
@@ -195,9 +262,9 @@ struct Bytes {
   }
 };
 
-ElfVerdict Parse(const std::vector<uint8_t>& b, ElfImage* e) {
+ElfVerdict Parse(const std::vector<uint8_t>& b, ElfImage* e, bool soname = false) {
   Bytes x{b};
-  return ParseArm64Elf(&Bytes::Read, &x, e);
+  return ParseArm64Elf(&Bytes::Read, &x, e, soname);
 }
 
 }  // namespace
@@ -303,6 +370,76 @@ PT_TEST(arm64_elf_header) {
   std::vector<uint8_t> tiny = HeaderPage(183, 3, SoPhdrs());
   tiny.resize(100);
   CHECK_EQ(Parse(tiny, &e), kElfNotArm64);
+}
+
+// What a library inside an APK goes by for modavd.pt.modules.
+PT_TEST(dt_soname) {
+  ElfImage e;
+  CHECK_EQ(Parse(SonamePage("libunity.so"), &e, true), kElfArm64);
+  CHECK(std::string(e.soname) == "libunity.so");
+  CHECK_EQ(e.soname_len, 11u);
+  CHECK_EQ(e.build_id_len, 20u);
+  // Only when asked for.
+  CHECK_EQ(Parse(SonamePage("libunity.so"), &e), kElfArm64);
+  CHECK_EQ(e.soname_len, 0u);
+  // None, and still a module: no PT_DYNAMIC; no DT_SONAME; a string table no PT_LOAD
+  // holds; a name longer than we keep; an empty name; a dynamic section cut short.
+  CHECK_EQ(Parse(HeaderPage(183, 3, SoPhdrs()), &e, true), kElfArm64);
+  CHECK_EQ(e.soname_len, 0u);
+  CHECK_EQ(Parse(SonamePage(nullptr), &e, true), kElfArm64);
+  CHECK_EQ(e.soname_len, 0u);
+  CHECK_EQ(Parse(SonamePage("libx.so", 0x900000), &e, true), kElfArm64);
+  CHECK_EQ(e.soname_len, 0u);
+  const std::string long_name(kMaxSoname, 'a');
+  CHECK_EQ(Parse(SonamePage(long_name.c_str()), &e, true), kElfArm64);
+  CHECK_EQ(e.soname_len, 0u);
+  const std::string longest(kMaxSoname - 1, 'b');
+  CHECK_EQ(Parse(SonamePage(longest.c_str()), &e, true), kElfArm64);
+  CHECK_EQ(e.soname_len, kMaxSoname - 1);
+  CHECK_EQ(Parse(SonamePage(""), &e, true), kElfArm64);
+  CHECK_EQ(e.soname_len, 0u);
+  std::vector<uint8_t> cut = SonamePage("libunity.so");
+  cut.resize(0x410);  // the dynamic section starts at 0x400 and is 0x40 long
+  CHECK_EQ(Parse(cut, &e, true), kElfArm64);
+  CHECK_EQ(e.soname_len, 0u);
+  // DT_SONAME past DT_STRSZ.
+  std::vector<uint8_t> past = SonamePage("libunity.so");
+  W64(past, 0x400 + 16 + 8, 1);  // DT_STRSZ = 1
+  CHECK_EQ(Parse(past, &e, true), kElfArm64);
+  CHECK_EQ(e.soname_len, 0u);
+}
+
+PT_TEST(module_lists) {
+  const char* list = "libil2cpp.so,libunity.so,libmain.so";
+  CHECK(ModuleNameListed(list, "libil2cpp.so", 12));
+  CHECK(ModuleNameListed(list, "libmain.so", 10));
+  CHECK(!ModuleNameListed(list, "libil2cpp", 9));
+  CHECK(!ModuleNameListed(list, "il2cpp.so", 9));
+  CHECK(!ModuleNameListed(list, "libil2cpp.so.1", 14));
+  CHECK(!ModuleNameListed(list, "", 0));
+  CHECK(!ModuleNameListed(list, nullptr, 0));
+  CHECK(ModuleNameListed(nullptr, "libc.so", 7));     // no list: everything
+  CHECK(!ModuleNameListed("", "libc.so", 7));
+  CHECK(!ModuleNameListed(",,", "libc.so", 7));
+  CHECK(ModuleNameListed(",libc.so,", "libc.so", 7));
+  size_t n = 0;
+  const char* base = PathBase("/data/app/x/lib/arm64/libunity.so", 33, &n);
+  CHECK(std::string(base, n) == "libunity.so");
+  base = PathBase("libunity.so", 11, &n);
+  CHECK(std::string(base, n) == "libunity.so");
+  base = PathBase("/x/", 3, &n);
+  CHECK_EQ(n, 0u);
+  // A manifest module: a .so by its file name; one inside an APK cannot be told here.
+  ModuleId id = {};
+  snprintf(id.path, sizeof(id.path), "/data/app/x/lib/arm64/libtersafe2.so");
+  id.path_len = static_cast<uint32_t>(strlen(id.path));
+  CHECK(!ModuleIdMayBeListed(list, id));
+  CHECK(ModuleIdMayBeListed(nullptr, id));
+  CHECK(ModuleIdMayBeListed("libtersafe2.so", id));
+  snprintf(id.path, sizeof(id.path), "/data/app/x/base.apk");
+  id.path_len = static_cast<uint32_t>(strlen(id.path));
+  id.file_offset = 0x3c000;
+  CHECK(ModuleIdMayBeListed(list, id));
 }
 
 PT_TEST(a_loaded_module_is_found_and_only_its_code_resolves) {
@@ -505,13 +642,18 @@ PT_TEST(headers_are_read_once_per_file) {
   CHECK_EQ(first->n, 1);
   CHECK_EQ(first->header_reads, 3);
   CHECK_EQ(first->unreadable, 1);
-  const int reads = d.files.reads;
+  CHECK_EQ(d.files.opens_of[path], 1);
+  CHECK_EQ(d.files.opens_of["/system/lib64/libm.so"], 1);
+  const int preads = d.files.preads;
   // Again: only the unreadable one is tried again.
   const auto second = d.Scan(maps);
   CHECK_EQ(second->n, 1);
   CHECK_EQ(second->not_arm64, 1);
   CHECK_EQ(second->header_reads, 1);
-  CHECK_EQ(d.files.reads, reads + 1);
+  CHECK_EQ(d.files.opens_of[path], 1);
+  CHECK_EQ(d.files.opens_of["/system/lib64/libm.so"], 1);
+  CHECK_EQ(d.files.opens_of["/system/lib64/libgone.so"], 2);
+  CHECK_EQ(d.files.preads, preads);  // it could not even be opened
   // The file replaced (another inode under the same path): read again.
   const auto third = d.Scan(LoadSo(&d, B, path, 0, "r--p", true, 5555));
   CHECK_EQ(third->n, 1);
@@ -533,6 +675,125 @@ PT_TEST(headers_are_read_once_per_file) {
   const auto m2 = fresh.Scan(many);
   CHECK_EQ(m2->not_elf, 900);
   CHECK_EQ(m2->header_reads, 900 - ScanScratch::kCacheFill);
+}
+
+// The ELF header, the program headers, the build-id note and, inside an APK, the
+// dynamic section and the name: one open for all of it.
+PT_TEST(a_file_is_opened_once_for_its_whole_header) {
+  Device d;
+  const uint64_t B = 0x7000000000ull;
+  const char* apk = "/data/app/x/base.apk";
+  PutSonameFile(&d, apk, 0x3c000, "libil2cpp.so");
+  d.files.stats[apk] = {1, 1};
+  d.modules = "libil2cpp.so";
+  d.shadow.Set(B + 0x12000, B + 0x17000);
+  // In an APK the text line is a candidate of its own too (it does not continue the
+  // header line): two candidates, two opens, never one per read.
+  const std::string maps = Line(B, B + 0x2000, "r--p", 0x3c000, apk) +
+                           Line(B + 0x12000, B + 0x17000, "r--p", 0x3c000 + 0x2000, apk);
+  const auto t = d.Scan(maps);
+  CHECK_EQ(t->n, 1);
+  CHECK_EQ(t->not_elf, 1);
+  CHECK_EQ(t->candidates, 2);
+  CHECK_EQ(t->header_reads, 2);
+  CHECK_EQ(d.files.opens_of[apk], 2);
+  CHECK_EQ(d.files.closes, 2);
+  CHECK(d.files.preads >= 5 + 1);  // the library: ELF header, phdrs, note, dynamic, name
+  // Cached: nothing is opened again.
+  CHECK_EQ(d.Scan(maps)->n, 1);
+  CHECK_EQ(d.files.opens_of[apk], 2);
+}
+
+// A file that cannot be read is tried again on later scans, a few times, then left
+// alone (counted as unreadable every time).
+PT_TEST(an_unreadable_file_is_tried_a_few_times_then_left_alone) {
+  const uint64_t B = 0x7000000000ull;
+  const char* path = "/data/app/x/lib/arm64/libil2cpp.so";
+  {
+    Device d;  // no such file: open fails
+    const std::string maps = LoadSo(&d, B, path);
+    for (int scan = 1; scan <= kMaxHeaderTries + 2; ++scan) {
+      const auto t = d.Scan(maps);
+      CHECK_EQ(t->unreadable, 1);
+      CHECK_EQ(t->header_reads, scan <= kMaxHeaderTries ? 1 : 0);
+    }
+    CHECK_EQ(d.files.opens_of[path], kMaxHeaderTries);
+  }
+  {
+    Device d;  // opens, but there is nothing at offset 0
+    d.files.Put(path, 0x100000, std::vector<uint8_t>(16, 1));
+    const std::string maps = LoadSo(&d, B, path);
+    for (int scan = 1; scan <= kMaxHeaderTries + 2; ++scan) CHECK_EQ(d.Scan(maps)->unreadable, 1);
+    CHECK_EQ(d.files.opens_of[path], kMaxHeaderTries);
+    CHECK_EQ(d.files.closes, kMaxHeaderTries);
+  }
+  {
+    Device d;  // readable by the second try: taken, and cached from then on
+    const std::string maps = LoadSo(&d, B, path);
+    CHECK_EQ(d.Scan(maps)->unreadable, 1);
+    PutSoFile(&d, path);
+    d.files.stats[path] = {1, 1};
+    const auto t = d.Scan(maps);
+    CHECK_EQ(t->n, 1);
+    CHECK_EQ(t->header_reads, 1);
+    CHECK_EQ(d.Scan(maps)->header_reads, 0);
+    CHECK_EQ(d.files.opens_of[path], 2);
+  }
+}
+
+// modavd.pt.modules: a .so file not on the list is never opened; a library inside an
+// APK goes by its DT_SONAME (none: not listed).
+PT_TEST(only_listed_libraries_are_looked_at) {
+  const uint64_t B = 0x7000000000ull, C = 0x7100000000ull, D = 0x7200000000ull, E = 0x7300000000ull,
+                 F = 0x7400000000ull, G = 0x7500000000ull;
+  const char* il2cpp = "/data/app/x/lib/arm64/libil2cpp.so";
+  const char* tersafe = "/data/app/x/lib/arm64/libtersafe2.so";
+  const char* libc = "/system/lib64/arm64/libc.so";
+  const char* apk = "/data/app/x/base.apk";
+  auto setup = [&](Device* d) {
+    for (const char* p : {il2cpp, tersafe, libc}) {
+      PutSoFile(d, p);
+      d->files.stats[p] = {1, 1};
+    }
+    PutSonameFile(d, apk, 0x3c000, "libunity.so");
+    PutSonameFile(d, apk, 0x200000, "libtprt.so");
+    PutSoFile(d, apk, 0x400000);  // no PT_DYNAMIC: no name
+    d->files.stats[apk] = {1, 1};
+    return LoadSo(d, B, il2cpp) + LoadSo(d, C, tersafe) + LoadSo(d, D, libc) + LoadSo(d, E, apk, 0x3c000) +
+           LoadSo(d, F, apk, 0x200000) + LoadSo(d, G, apk, 0x400000);
+  };
+  Device d;
+  d.modules = ModulesFromProperty(nullptr);  // unset: libil2cpp.so,libunity.so,libmain.so
+  const std::string maps = setup(&d);
+  const auto t = d.Scan(maps);
+  CHECK_EQ(t->n, 2);
+  CHECK_EQ(t->unlisted, 4);  // libtersafe2, libc (not opened); libtprt, the nameless one (by DT_SONAME)
+  CHECK(t->Find(B + 0x12000) != nullptr);
+  CHECK(t->Find(E + 0x12000) != nullptr);
+  CHECK(t->Find(C + 0x12000) == nullptr);
+  CHECK(t->Find(D + 0x12000) == nullptr);
+  CHECK(t->Find(F + 0x12000) == nullptr);
+  CHECK(t->Find(G + 0x12000) == nullptr);
+  CHECK_EQ(d.files.opens_of[tersafe], 0);
+  CHECK_EQ(d.files.opens_of[libc], 0);
+  CHECK_EQ(d.files.opens_of[il2cpp], 1);
+  // The next scan: the same verdicts from the cache.
+  const auto again = d.Scan(maps);
+  CHECK_EQ(again->n, 2);
+  CHECK_EQ(again->unlisted, 4);
+  // No list ("*"): every arm64 module.
+  Device all;
+  all.modules = nullptr;
+  const auto u = all.Scan(setup(&all));
+  CHECK_EQ(u->n, 6);
+  CHECK_EQ(u->unlisted, 0);
+  // A list naming the protection library takes it (and only what is listed).
+  Device one;
+  one.modules = "libtersafe2.so,libtprt.so";
+  const auto o = one.Scan(setup(&one));
+  CHECK_EQ(o->n, 2);
+  CHECK(o->Find(C + 0x12000) != nullptr);
+  CHECK(o->Find(F + 0x12000) != nullptr);
 }
 
 PT_TEST(lines_out_of_order_are_put_in_order) {
@@ -559,15 +820,17 @@ PT_TEST(a_real_arm64_library) {
   while ((n = fread(buf, 1, sizeof(buf), f)) > 0) file.insert(file.end(), buf, buf + n);
   fclose(f);
   ElfImage e;
-  CHECK_EQ(Parse(file, &e), kElfArm64);
+  CHECK_EQ(Parse(file, &e, true), kElfArm64);
   CHECK(e.n_exec >= 1);
   CHECK(e.exec_lo < e.exec_hi);
-  printf("    real: %s exec=[0x%llx,0x%llx) build_id_len=%u\n", path, (unsigned long long)e.exec_lo,
-         (unsigned long long)e.exec_hi, e.build_id_len);
+  CHECK(std::string(e.soname) == "libm.so");
+  printf("    real: %s exec=[0x%llx,0x%llx) build_id_len=%u soname=%s\n", path,
+         (unsigned long long)e.exec_lo, (unsigned long long)e.exec_hi, e.build_id_len, e.soname);
   // Map its PT_LOADs the way the guest linker would (all r--p on the host), mark the
   // executable ones in the bitmap, and scan.
   const char* dev_path = "/system/lib64/arm64/libm.so";
   Device d;
+  d.modules = "libm.so";
   d.files.Put(dev_path, 0, file);
   d.files.stats[dev_path] = {file.size(), 1};
   const uint64_t B = 0x7000000000ull;

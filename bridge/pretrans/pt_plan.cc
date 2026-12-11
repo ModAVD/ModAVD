@@ -33,6 +33,13 @@ bool Plan::Build(const Manifest& m, const Options& opt, Job* jobs, uint32_t job_
     memset(&pm, 0, sizeof(pm));
     pm.id = m.modules[i];
     pm.first = n_jobs_;
+    if (!ModuleIdMayBeListed(opt.modules, pm.id)) {
+      // Not on modavd.pt.modules (recorded with another list): no jobs, never waited for.
+      pm.unlisted = 1;
+      pm.state = kModGone;
+      Inc(&c_.modules_unlisted);
+      continue;
+    }
     for (uint32_t k = 0; k < m.module_count[i]; ++k) {
       const Entry& e = m.entries[m.module_first[i] + k];
       const bool heavy = (e.flags & kEntryHeavy) != 0;

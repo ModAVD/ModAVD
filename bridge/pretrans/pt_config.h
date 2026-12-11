@@ -127,6 +127,58 @@ inline bool ProcessNameFor(const char* package, const char* cmdline, const char*
   return true;
 }
 
+// ART puts the new name over argv in place, so a read can catch it half written, and
+// "<pre-initialized>" comes and goes. A name is taken once two reads in a row (the
+// caller reads every 50 ms) give the same one.
+class ProcessNamer {
+ public:
+  static constexpr size_t kCap = 224;
+  // One read of /proc/self/cmdline. True once the name has settled; name() has it.
+  bool Feed(const char* package, const char* cmdline, const char* zygote_cmdline) {
+    char now[kCap];
+    if (!ProcessNameFor(package, cmdline, zygote_cmdline, now, sizeof(now))) {
+      have_ = false;
+      return false;
+    }
+    if (have_ && strcmp(now, last_) == 0) return true;
+    memcpy(last_, now, strlen(now) + 1);
+    have_ = true;
+    return false;
+  }
+  const char* name() const { return last_; }
+
+ private:
+  char last_[kCap] = {};
+  bool have_ = false;
+};
+
+// modavd.pt.modules: which libraries are recorded and replayed, by file name (a .so
+// file's name; for a library inside an APK, its DT_SONAME). Unset or empty: the Unity
+// game code, not the protection / anti-cheat libraries next to it, nor the system's.
+// "*": every arm64 module.
+constexpr char kDefaultModules[] = "libil2cpp.so,libunity.so,libmain.so";
+// The list ScanModules / Plan take: nullptr for "*".
+inline const char* ModulesFromProperty(const char* value) {
+  if (value == nullptr || value[0] == '\0') return kDefaultModules;
+  if (strcmp(value, "*") == 0) return nullptr;
+  return value;
+}
+
+// What the translator's SetTranslatedAndUnlock GOT slot holds when we come to wrap it.
+enum GotSlot {
+  kSlotOriginal = 0,  // the translator's own function
+  kSlotOurLibrary,    // another wrapper in this library: the chainer's stand-in
+  kSlotOurs,          // our own wrapper already (wrapping it again would loop)
+  kSlotForeign,       // someone we do not know
+};
+inline GotSlot ClassifyGotSlot(uintptr_t now, uintptr_t original, uintptr_t our_wrapper,
+                               bool now_in_our_library) {
+  if (now == original) return kSlotOriginal;
+  if (now == our_wrapper) return kSlotOurs;
+  if (now != 0 && now_in_our_library) return kSlotOurLibrary;
+  return kSlotForeign;
+}
+
 // The manifest's file name: the process name with anything but [A-Za-z0-9._-]
 // turned into '_' (":remote" processes of the same package get their own file).
 // False when the name is empty or does not fit.

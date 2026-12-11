@@ -74,6 +74,7 @@ __attribute__((weak)) void modavd_chain_fork_unlock(void);
 __attribute__((weak)) int modavd_pt_install(void);
 __attribute__((weak)) void modavd_pt_fork_pause(void);
 __attribute__((weak)) void modavd_pt_fork_resume(void);
+__attribute__((weak)) void modavd_pt_fork_prepare(int locks_held);
 }
 
 namespace {
@@ -2057,7 +2058,16 @@ void YieldForkAttempt(ForkAttempt result) {
 void ForkPrepare() {
   if (!g_fork_safety.load(std::memory_order_acquire)) return;
   // ProxyForkWrapper already took every lock on this thread under the loader lock.
-  if (g_fork_held.load() && g_fork_owner.load() == gettid()) return;
+  if (g_fork_held.load() && g_fork_owner.load() == gettid()) {
+    // The pretranslator pauses its workers without waiting for them: the cache was
+    // quiescent when the locks were taken, and a busy worker may be blocked on one.
+    if (modavd_pt_fork_prepare != nullptr) modavd_pt_fork_prepare(1);
+    return;
+  }
+  // The pretranslator's workers leave the translator first (it waits for them far
+  // longer than kForkLockWaitNs), while none of the locks below is held: then they wait
+  // for nothing of ours and the cache can be quiescent when we take them.
+  if (modavd_pt_fork_prepare != nullptr) modavd_pt_fork_prepare(0);
   const long deadline = MonoNs() + kForkLockWaitNs;
   for (;;) {
     const ForkAttempt result = TryForkLocks();

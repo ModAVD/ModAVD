@@ -12,9 +12,10 @@
 //     log, scans /proc/self/maps, writes the manifest) or replays (reads the
 //     manifest, finds the modules, starts the workers, logs);
 //   - replay: K worker threads that call the translator.
-// Our hook sits in the translator's SetTranslatedAndUnlock GOT slot (in front of the
-// original) and every publication we cause goes through that slot too, so the hook
-// sees them like any other.
+// Our hook sits in the translator's SetTranslatedAndUnlock GOT slot, in front of the
+// original or of the chainer's stand-in when modavd.chain installed one first, and
+// every publication we cause goes through that slot too, so the hook (and the
+// chainer) see them like any other.
 
 #include <android/log.h>
 #include <dlfcn.h>
@@ -80,7 +81,7 @@ using IsExecutableFn = bool (*)(const void* shadow, uint64_t pc, uint64_t size);
 
 int g_installed = 0;
 uintptr_t g_base = 0;
-SetTranslatedFn g_next = nullptr;  // what our wrapper forwards to
+SetTranslatedFn g_next = nullptr;  // what our wrapper forwards to: the original or the chainer's
 FirstGearFn g_first_gear = nullptr;
 HeavyFn g_heavy = nullptr;
 LockGearUpFn g_lock_gear_up = nullptr;
@@ -110,6 +111,8 @@ struct Config {
   int threads = 1, nice = 5;
   bool light = true, heavy = true, heavy_at_gearup = false;
   int record_sec = 120, flush_sec = 5, scan_sec = 60, replay_sec = 180, stats_sec = 5;
+  char modules_value[PROP_VALUE_MAX] = {};  // modavd.pt.modules as set
+  const char* modules = kDefaultModules;     // the list in force; nullptr: every module
 } g_cfg;
 
 char g_pkg[128];
@@ -317,10 +320,12 @@ bool FileStat(void*, const char* path, uint64_t* size, int64_t* mtime_ns) {
 
 // A mapped file's headers, read from the file: open + pread cannot fault, while the
 // mapping can vanish under us (the guest linker maps and unmaps header pages as it
-// loads).
-bool FileRead(void*, const char* path, uint64_t offset, void* buf, size_t len) {
+// loads). One open per header (ScanModules does every read of it through that).
+int FileOpen(void*, const char* path) {
   const int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
+  return fd >= 0 ? fd : -1;
+}
+bool FilePread(void*, int fd, uint64_t offset, void* buf, size_t len) {
   size_t at = 0;
   while (at < len) {
     const ssize_t r = pread64(fd, static_cast<char*>(buf) + at, len - at,
@@ -329,9 +334,9 @@ bool FileRead(void*, const char* path, uint64_t offset, void* buf, size_t len) {
     if (r <= 0) break;
     at += static_cast<size_t>(r);
   }
-  close(fd);
   return at == len;
 }
+void FileClose(void*, int fd) { close(fd); }
 
 // The translator's own record of executable guest code (a lock-free bitmap). Guest
 // code is mapped without PROT_EXEC on the host, so maps cannot tell.
@@ -375,7 +380,13 @@ bool ScanNow() {
   const int64_t t0 = NowNs();
   const ssize_t n = ReadWhole("/proc/self/maps", &g_maps, &g_maps_cap);
   if (n <= 0) return false;
-  const ScanEnv env = {&FileRead, nullptr, &FileStat, nullptr, &GuestExecutable, nullptr};
+  ScanEnv env = {};
+  env.open = &FileOpen;
+  env.pread = &FilePread;
+  env.close = &FileClose;
+  env.stat = &FileStat;
+  env.exec = &GuestExecutable;
+  env.modules = g_cfg.modules;
   ScanModules(g_maps, static_cast<size_t>(n), env, g_scratch, g_table);
   g_scan_ns += static_cast<uint64_t>(NowNs() - t0);
   ++g_scans;
@@ -386,10 +397,10 @@ bool ScanNow() {
 void TableText(char* out, size_t cap) {
   const ModuleTable& t = *g_table;
   snprintf(out, cap,
-           "table=%d cand=%d hdr_reads=%d unread=%d notelf=%d notarm64=%d unmapped=%d notguest=%d "
-           "statfail=%d dup=%d over=%d",
-           t.n, t.candidates, t.header_reads, t.unreadable, t.not_elf, t.not_arm64, t.unmapped_exec,
-           t.not_guest_exec, t.stat_failed, t.duplicates, t.overflow);
+           "table=%d cand=%d unlisted=%d hdr_reads=%d unread=%d notelf=%d notarm64=%d unmapped=%d "
+           "notguest=%d statfail=%d dup=%d over=%d",
+           t.n, t.candidates, t.unlisted, t.header_reads, t.unreadable, t.not_elf, t.not_arm64,
+           t.unmapped_exec, t.not_guest_exec, t.stat_failed, t.duplicates, t.overflow);
 }
 
 // argv[0] as /proc/self/cmdline has it now; "" when it cannot be read.
@@ -519,7 +530,7 @@ void RecordLoop() {
       ++writes;
       written_rows = book.size();
       written_heavy = book.heavy_rows();
-      char table[256];
+      char table[288];
       TableText(table, sizeof(table));
       PT_LOG("rec: pid=%d up=%lldms events=%u ovf=%u rows=%u heavy=%u kept=%u anon=%u "
              "mods=%u/%d skipmods=%u bytes=%zu write=%s writes=%d/%d io_ms=%llu scan_ms=%llu "
@@ -546,13 +557,13 @@ void LogStats(const char* tag) {
   for (int w = 0; w < g_n_workers; ++w) cpu += __atomic_load_n(&g_worker_cpu_ns[w], __ATOMIC_RELAXED);
   auto P = [](const uint64_t& f) { return (unsigned long long)__atomic_load_n(&f, __ATOMIC_RELAXED); };
   PT_LOG("%s pid=%d up=%lldms jobs=%llu/%llu done=%llu/%llu game=%llu/%llu glh=%llu "
-         "already=%llu/%llu notexec=%llu fail=%llu gone=%llu mods=%llu/%llu/%llu/%llu "
+         "already=%llu/%llu notexec=%llu fail=%llu gone=%llu mods=%llu/%llu/%llu/%llu unlisted=%llu "
          "dup=%llu pause=%llu/%llu threads=%d cpu_ms=%llu ctl_cpu_ms=%llu io_ms=%llu scan_ms=%llu scans=%llu",
          tag, getpid(), static_cast<long long>(UpMs()), P(c.jobs_light), P(c.jobs_heavy),
          P(c.done_light), P(c.done_heavy), P(c.game_light), P(c.game_heavy), P(c.game_light_of_heavy),
          P(c.already_light), P(c.already_heavy), P(c.notexec), P(c.fail), P(c.skipped_gone),
          P(c.modules_mapped), P(c.modules_ready), P(c.modules_gone), P(c.modules_mismatch),
-         P(c.dup_pc), P(c.pauses), P(c.pause_timeouts), g_n_workers,
+         P(c.modules_unlisted), P(c.dup_pc), P(c.pauses), P(c.pause_timeouts), g_n_workers,
          (unsigned long long)(cpu / 1000000), (unsigned long long)(ThreadCpuNs() / 1000000),
          (unsigned long long)(g_io_ns / 1000000), (unsigned long long)(g_scan_ns / 1000000),
          (unsigned long long)g_scans);
@@ -592,6 +603,7 @@ int ReplayLoop(bool auto_mode) {
   opt.light = g_cfg.light;
   opt.heavy = g_cfg.heavy;
   opt.heavy_at_gearup = g_cfg.heavy_at_gearup;
+  opt.modules = g_cfg.modules;
   const uint32_t n_slots = Pow2AtLeast(2ull * manifest->n_entries);
   auto* jobs = static_cast<Job*>(mem.Map(sizeof(Job) * (manifest->n_entries + 1), kSeenByHook));
   auto* hkeys = static_cast<uint64_t*>(mem.Map(sizeof(uint64_t) * n_slots, kSeenByHook));
@@ -605,10 +617,18 @@ int ReplayLoop(bool auto_mode) {
   // The plan copied what it needs from the manifest.
   mem.Release(manifest);
   mem.Release(entries);
-  PT_LOG("load: pid=%d file=%s bytes=%zd parse=ok entries=%u mods=%u jobs=%llu/%llu io_ms=%llu",
+  PT_LOG("load: pid=%d file=%s bytes=%zd parse=ok entries=%u mods=%u jobs=%llu/%llu unlisted=%llu "
+         "io_ms=%llu",
          getpid(), Basename(g_file), n, n_entries, n_modules,
          (unsigned long long)g_plan.counters().jobs_light,
-         (unsigned long long)g_plan.counters().jobs_heavy, (unsigned long long)(g_io_ns / 1000000));
+         (unsigned long long)g_plan.counters().jobs_heavy,
+         (unsigned long long)g_plan.counters().modules_unlisted, (unsigned long long)(g_io_ns / 1000000));
+  for (int i = 0; i < g_plan.n_modules(); ++i) {
+    if (g_plan.module(i).unlisted != 0) {
+      PT_LOG("mod: pid=%d i=%d unlisted path=%s (not on modavd.pt.modules)", getpid(), i,
+             Basename(g_plan.module(i).id.path));
+    }
+  }
   // The hook may look at the plan from here on; auto mode stops recording and its
   // log is not needed any more.
   __atomic_store_n(&g_record_on, 0, __ATOMIC_RELEASE);
@@ -681,7 +701,7 @@ int ReplayLoop(bool auto_mode) {
         g_plan.CloseScan();
         Futex(g_plan.gen_word(), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr);
         scanning = false;
-        char table[256];
+        char table[288];
         TableText(table, sizeof(table));
         PT_LOG("scan: pid=%d up=%lldms scans=%llu scan_ms=%llu %s", getpid(),
                static_cast<long long>(UpMs()), (unsigned long long)g_scans,
@@ -714,17 +734,21 @@ int ReplayLoop(bool auto_mode) {
 void RunControl() {
   // The process name ART gives this process arrives only after the first
   // translations: until then /proc/self/cmdline still says what zygote's said
-  // ("zygote64"). Wait for it; the package initialize() was given is the base.
+  // ("zygote64"). Wait for it (two reads in a row must agree: ProcessNamer); the
+  // package initialize() was given is the base.
   char cmdline[256] = {};
   const char* name_from = "cmdline";
   bool named = false;
+  ProcessNamer namer;
   for (int i = 0; i < 200 && !named; ++i) {
     ReadCmdline(cmdline, sizeof(cmdline));
-    named = ProcessNameFor(g_pkg, cmdline, g_zygote_cmdline, g_proc, sizeof(g_proc));
+    named = namer.Feed(g_pkg, cmdline, g_zygote_cmdline);
     if (__atomic_load_n(&g_stopping, __ATOMIC_ACQUIRE) != 0) return;
     if (!named) SleepMs(50);
   }
-  if (!named) {
+  if (named) {
+    snprintf(g_proc, sizeof(g_proc), "%s", namer.name());
+  } else {
     // Not renamed after 10 s: the package's own file, i.e. the main process's.
     snprintf(g_proc, sizeof(g_proc), "%s", g_pkg);
     name_from = "package";
@@ -786,29 +810,62 @@ void* ControlMain(void*) {
 // ---------------------------------------------------------------------------
 // fork.
 // ---------------------------------------------------------------------------
-// Pauses taken by prepare handlers and not yet ended by a parent handler. Two
-// threads may fork at the same time; each parent handler ends one pause.
-uint32_t g_fork_paused = 0;
+// Host fork(): how long and when the forking thread waits for the workers, and why
+// that cannot deadlock, is ForkGate's comment (pt_plan.h). Our atfork handlers are
+// registered after the chainer's (install order), so this prepare runs before its.
+ForkGate g_gate;
+
+int Tid() { return static_cast<int>(syscall(SYS_gettid)); }
+
+bool ForkWatched() {
+  return Active() && OwnProcess() && __atomic_load_n(&g_plan_on, __ATOMIC_ACQUIRE) != 0;
+}
+
+// Before fork(), in the parent: say so when a worker could not be waited out.
+void LogForkWait(const char* who, ForkWait r, int64_t t0) {
+  if (r != kForkTimedOut && r != kForkNoSlot) return;
+  const int saved_errno = errno;
+  if (r == kForkNoSlot) {
+    PT_LOG("fork: pid=%d tid=%d %s: more than %d forks at once; this one does not pause the workers",
+           getpid(), Tid(), who, kMaxForkers);
+  } else {
+    int w = -1;
+    const int64_t j = g_plan.BusyJob(&w);
+    const bool known = j >= 0 && static_cast<uint64_t>(j) < g_plan.n_jobs();
+    PT_LOG("fork: pid=%d tid=%d %s: worker %d still inside the translator after %lld ms (pc=%p %s); "
+           "forking anyway. The child runs without the pretranslator; if it runs translated code it "
+           "may hang there",
+           getpid(), Tid(), who, w, static_cast<long long>((NowNs() - t0) / 1000000),
+           known ? reinterpret_cast<void*>(g_plan.job(static_cast<uint32_t>(j)).pc) : nullptr,
+           known ? (g_plan.job(static_cast<uint32_t>(j)).kind == kJobHeavy ? "heavy" : "light") : "?");
+  }
+  errno = saved_errno;
+}
 
 void AtforkPrepare() {
-  if (!Active() || !OwnProcess() || __atomic_load_n(&g_plan_on, __ATOMIC_ACQUIRE) == 0) return;
-  g_plan.BeginForkPause();
-  __atomic_fetch_add(&g_fork_paused, 1u, __ATOMIC_ACQ_REL);
+  if (!ForkWatched()) return;
+  const int saved_errno = errno;
   RealEnv env;
-  // Bounded: a worker in the middle of a heavy region needs a few milliseconds.
-  g_plan.WaitIdle(&env, NowNs() + 200000000);
+  const int64_t t0 = NowNs();
+  // Nothing to do when the companion's guard already paused (and waited) for this fork.
+  LogForkWait("atfork", g_gate.AtforkPrepare(&g_plan, &env, Tid()), t0);
+  errno = saved_errno;
 }
 void AtforkParent() {
-  uint32_t n = __atomic_load_n(&g_fork_paused, __ATOMIC_ACQUIRE);
-  while (n != 0 && !__atomic_compare_exchange_n(&g_fork_paused, &n, n - 1, true, __ATOMIC_ACQ_REL,
-                                                __ATOMIC_ACQUIRE)) {
+  // Not gated on g_plan_on: a pause begun before the replay ended is still ended here.
+  if (g_gate.AtforkParent(&g_plan, Tid())) {
+    const int saved_errno = errno;
+    Futex(g_plan.gen_word(), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr);
+    errno = saved_errno;
   }
-  if (n == 0) return;
-  g_plan.EndForkPause();
-  Futex(g_plan.gen_word(), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr);
 }
 void AtforkChild() {
-  // Our threads are gone here; the wiped mark page already keeps the hook quiet.
+  // Off in the child, whatever happened at the fork: our threads are gone (and the
+  // wiped mark page already keeps the hook quiet). No logging here: the child has one
+  // thread and a log lock another thread held stays held.
+  __atomic_store_n(&g_plan_on, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_record_on, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_active, 0, __ATOMIC_RELEASE);
 }
 
 // ---------------------------------------------------------------------------
@@ -862,6 +919,14 @@ bool WriteGotSlot(uintptr_t slot, void* value) {
   return true;
 }
 
+// Is p inside this library (the companion, which the chainer is linked into too)?
+bool InThisLibrary(const void* p) {
+  Dl_info a = {}, b = {};
+  return dladdr(p, &a) != 0 &&
+         dladdr(reinterpret_cast<const void*>(&WrapSetTranslatedAndUnlock), &b) != 0 &&
+         a.dli_fbase != nullptr && a.dli_fbase == b.dli_fbase;
+}
+
 }  // namespace
 
 extern "C" __attribute__((visibility("hidden"))) int modavd_pt_install(void) {
@@ -904,11 +969,23 @@ extern "C" __attribute__((visibility("hidden"))) int modavd_pt_install(void) {
     return 0;
   }
   void* now = __atomic_load_n(reinterpret_cast<void**>(tr.base + kGotSetTranslated), __ATOMIC_ACQUIRE);
-  // Nothing else in this library wraps that slot: anything but the original means
-  // someone we do not know about got there first.
-  if (now != reinterpret_cast<void*>(tr.base + kOffSetTranslated)) {
-    PT_LOG("install: GOT slot of SetTranslatedAndUnlock holds %p, not the original; not installed",
-           now);
+  // The original, or the chainer's stand-in (installed just before us, from the same
+  // library): we wrap whichever it is, and every publication reaches both. Anything
+  // else is someone we do not know about.
+  const GotSlot slot = ClassifyGotSlot(reinterpret_cast<uintptr_t>(now), tr.base + kOffSetTranslated,
+                                       reinterpret_cast<uintptr_t>(&WrapSetTranslatedAndUnlock),
+                                       InThisLibrary(now));
+  if (slot != kSlotOriginal && slot != kSlotOurLibrary) {
+    PT_LOG("install: GOT slot of SetTranslatedAndUnlock holds %p, %s; not installed", now,
+           slot == kSlotOurs ? "our own wrapper already" : "neither the original nor this library's");
+    return 0;
+  }
+  // Before the slot is ours: without our fork handlers a host fork could not wait for
+  // the workers, so no handlers, no pretranslator. (Registered after the chainer's,
+  // so our prepare runs before its: see ForkGate.)
+  const int atfork_rc = pthread_atfork(&AtforkPrepare, &AtforkParent, &AtforkChild);
+  if (atfork_rc != 0) {
+    PT_LOG("install: pthread_atfork failed (%d); not installed", atfork_rc);
     return 0;
   }
   g_base = tr.base;
@@ -921,17 +998,18 @@ extern "C" __attribute__((visibility("hidden"))) int modavd_pt_install(void) {
   g_shadow_instance = reinterpret_cast<GetInstanceFn>(tr.base + kOffShadowGetInstance);
   g_is_executable = reinterpret_cast<IsExecutableFn>(tr.base + kOffIsExecutable);
   if (!WriteGotSlot(tr.base + kGotSetTranslated, reinterpret_cast<void*>(&WrapSetTranslatedAndUnlock))) {
+    // The handlers stay registered; they do nothing in a process that is never enabled.
     PT_LOG("install: could not write the translator GOT (errno=%d); not installed", errno);
     return 0;
   }
-  const int atfork_rc = pthread_atfork(&AtforkPrepare, &AtforkParent, &AtforkChild);
   // What an app process's cmdline says until ART renames it (inherited from here).
   ReadCmdline(g_zygote_cmdline, sizeof(g_zygote_cmdline));
   __atomic_store_n(&g_installed, 1, __ATOMIC_RELEASE);
-  PT_LOG("install: ok pid=%d base=%p next=original probes=%d atfork=%d zygote=%s (inactive until a "
-         "process is enabled)",
+  PT_LOG("install: ok pid=%d base=%p next=%s probes=%d zygote=%s (inactive until a process is "
+         "enabled)",
          static_cast<int>(getpid()), reinterpret_cast<void*>(tr.base),
-         static_cast<int>(sizeof(kPtProbes) / sizeof(kPtProbes[0])), atfork_rc, g_zygote_cmdline);
+         slot == kSlotOriginal ? "original" : "chainer",
+         static_cast<int>(sizeof(kPtProbes) / sizeof(kPtProbes[0])), g_zygote_cmdline);
   return 1;
 }
 
@@ -974,6 +1052,8 @@ extern "C" __attribute__((visibility("default"))) int modavd_pt_on_initialize(co
   g_cfg.scan_sec = PropInt("modavd.pt.scan_sec", 60, 1, 600);
   g_cfg.replay_sec = PropInt("modavd.pt.replay_sec", 180, 10, 3600);
   g_cfg.stats_sec = PropInt("modavd.pt.stats_sec", 5, 0, 3600);
+  PropGet("modavd.pt.modules", g_cfg.modules_value);
+  g_cfg.modules = ModulesFromProperty(g_cfg.modules_value);
 
   // The fork mark: 1 in this process, 0 in any fork child (whose threads are gone).
   void* mark_page = mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1001,11 +1081,11 @@ extern "C" __attribute__((visibility("default"))) int modavd_pt_on_initialize(co
   g_enabled_ns = NowNs();
   __atomic_store_n(&g_active, 1, __ATOMIC_RELEASE);
   PT_LOG("enable: pid=%d pkg=%s mode=%s threads=%d nice=%d light=%d heavy=%d heavy_at=%s "
-         "record_sec=%d flush_sec=%d scan_sec=%d replay_sec=%d stats_sec=%d cpus=%d dir=%s",
+         "record_sec=%d flush_sec=%d scan_sec=%d replay_sec=%d stats_sec=%d modules=%s cpus=%d dir=%s",
          static_cast<int>(getpid()), package, ModeName(mode), g_cfg.threads, g_cfg.nice,
          g_cfg.light ? 1 : 0, g_cfg.heavy ? 1 : 0, g_cfg.heavy_at_gearup ? "gearup" : "first",
-         g_cfg.record_sec, g_cfg.flush_sec, g_cfg.scan_sec, g_cfg.replay_sec, g_cfg.stats_sec, cpus,
-         g_dir);
+         g_cfg.record_sec, g_cfg.flush_sec, g_cfg.scan_sec, g_cfg.replay_sec, g_cfg.stats_sec,
+         g_cfg.modules != nullptr ? g_cfg.modules : "*", cpus, g_dir);
   return 1;
 }
 
@@ -1023,6 +1103,16 @@ extern "C" __attribute__((visibility("default"))) void modavd_pt_pre_zygote_fork
   __atomic_store_n(&g_plan_on, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&g_active, 0, __ATOMIC_RELEASE);
   PT_LOG("stop: pid=%d preZygoteFork; off in this process and its children", static_cast<int>(getpid()));
+}
+
+extern "C" __attribute__((visibility("hidden"))) void modavd_pt_fork_prepare(int locks_held) {
+  if (!ForkWatched()) return;
+  const int saved_errno = errno;
+  RealEnv env;
+  const int64_t t0 = NowNs();
+  LogForkWait(locks_held != 0 ? "guard(held)" : "guard",
+              g_gate.GuardPrepare(&g_plan, &env, Tid(), locks_held != 0), t0);
+  errno = saved_errno;
 }
 
 extern "C" __attribute__((visibility("hidden"))) void modavd_pt_fork_pause(void) {

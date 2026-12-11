@@ -10,12 +10,14 @@ namespace modavd_pt {
 namespace {
 
 constexpr uint64_t kPage = 0x1000;
-constexpr uint32_t kPtLoad = 1, kPtNote = 4;
+constexpr uint32_t kPtLoad = 1, kPtDynamic = 2, kPtNote = 4;
 constexpr uint32_t kPfX = 1;
 constexpr uint16_t kEmAarch64 = 183;
 constexpr uint16_t kEtDyn = 3;
 constexpr uint32_t kNtGnuBuildId = 3;
 constexpr int kMaxPhdrs = 64;
+constexpr uint64_t kDtNull = 0, kDtStrtab = 5, kDtStrsz = 10, kDtSoname = 14;
+constexpr size_t kMaxDynamic = 4096;  // bytes of PT_DYNAMIC looked at (256 entries)
 
 bool Hex(const char*& p, const char* end, uint64_t* v) {
   uint64_t r = 0;
@@ -65,6 +67,33 @@ bool Contains(const char* s, size_t n, const char* needle) {
 
 }  // namespace
 
+bool ModuleNameListed(const char* list, const char* name, size_t len) {
+  if (list == nullptr) return true;
+  if (name == nullptr || len == 0) return false;
+  for (const char* p = list; *p != '\0';) {
+    const char* comma = strchr(p, ',');
+    const size_t n = comma != nullptr ? static_cast<size_t>(comma - p) : strlen(p);
+    if (n == len && memcmp(p, name, len) == 0) return true;
+    p = comma != nullptr ? comma + 1 : p + n;
+  }
+  return false;
+}
+
+const char* PathBase(const char* path, size_t len, size_t* base_len) {
+  size_t at = len;
+  while (at > 0 && path[at - 1] != '/') --at;
+  *base_len = len - at;
+  return path + at;
+}
+
+bool ModuleIdMayBeListed(const char* list, const ModuleId& id) {
+  if (list == nullptr) return true;
+  if (id.file_offset != 0 || !EndsWith(id.path, id.path_len, ".so")) return true;  // inside an APK
+  size_t n = 0;
+  const char* base = PathBase(id.path, id.path_len, &n);
+  return ModuleNameListed(list, base, n);
+}
+
 bool ParseMapsLine(const char* line, size_t len, MapsLine* out) {
   const char* p = line;
   const char* end = line + len;
@@ -106,7 +135,68 @@ bool ParseMapsLine(const char* line, size_t len, MapsLine* out) {
   return true;
 }
 
-ElfVerdict ParseArm64Elf(ImageReadFn read, void* ctx, ElfImage* out) {
+namespace {
+
+// The DT_SONAME of an image whose program headers are `ph` (phnum of them): the
+// dynamic section is read at its file offset, the string table found through the
+// PT_LOAD that holds its vaddr. Leaves img->soname empty when anything is missing.
+void ReadSoname(ImageReadFn read, void* ctx, const uint8_t* ph, int phnum, ElfImage* img) {
+  uint64_t dyn_off = 0, dyn_size = 0;
+  for (int i = 0; i < phnum; ++i) {
+    const uint8_t* q = ph + i * 56;
+    if (U32(q) == kPtDynamic) {
+      dyn_off = U64(q + 8);
+      dyn_size = U64(q + 32);
+      break;
+    }
+  }
+  if (dyn_size < 16) return;
+  const size_t want = static_cast<size_t>(dyn_size < kMaxDynamic ? dyn_size : kMaxDynamic) & ~size_t{15};
+  uint8_t dyn[kMaxDynamic];
+  if (!read(ctx, dyn_off, dyn, want)) return;
+  uint64_t strtab = 0, strsz = 0, soname = 0;
+  bool have_strtab = false, have_soname = false;
+  for (size_t at = 0; at + 16 <= want; at += 16) {
+    const uint64_t tag = U64(dyn + at), val = U64(dyn + at + 8);
+    if (tag == kDtNull) break;
+    if (tag == kDtStrtab) {
+      strtab = val;
+      have_strtab = true;
+    } else if (tag == kDtStrsz) {
+      strsz = val;
+    } else if (tag == kDtSoname) {
+      soname = val;
+      have_soname = true;
+    }
+  }
+  if (!have_strtab || !have_soname || soname >= strsz) return;
+  // The string table's vaddr, as a file offset.
+  uint64_t str_off = 0;
+  bool found = false;
+  for (int i = 0; i < phnum && !found; ++i) {
+    const uint8_t* q = ph + i * 56;
+    const uint64_t offset = U64(q + 8), vaddr = U64(q + 16), filesz = U64(q + 32);
+    if (U32(q) == kPtLoad && strtab >= vaddr && strtab - vaddr < filesz) {
+      str_off = offset + (strtab - vaddr);
+      found = true;
+    }
+  }
+  if (!found || str_off > ~uint64_t{0} - soname) return;
+  const uint64_t left = strsz - soname;
+  const size_t len = static_cast<size_t>(left < kMaxSoname ? left : kMaxSoname);
+  char name[kMaxSoname];
+  if (!read(ctx, str_off + soname, name, len)) return;
+  const void* nul = memchr(name, '\0', len);
+  if (nul == nullptr) return;  // longer than we keep, or not a string
+  const size_t n = static_cast<size_t>(static_cast<const char*>(nul) - name);
+  if (n == 0) return;
+  memcpy(img->soname, name, n + 1);
+  img->soname_len = static_cast<uint32_t>(n);
+}
+
+}  // namespace
+
+ElfVerdict ParseArm64Elf(ImageReadFn read, void* ctx, ElfImage* out, bool want_soname) {
   uint8_t eh[64];
   if (!read(ctx, 0, eh, sizeof(eh))) return kElfUnreadable;
   if (eh[0] != 0x7f || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F') return kElfNotElf;
@@ -172,6 +262,7 @@ ElfVerdict ParseArm64Elf(ImageReadFn read, void* ctx, ElfImage* out) {
       }
     }
   }
+  if (want_soname) ReadSoname(read, ctx, ph, phnum, &img);
   *out = img;
   return kElfArm64;
 }
@@ -195,17 +286,17 @@ const Module* ModuleTable::FindIdentity(const ModuleId& id) const {
 
 namespace {
 
-// The ELF image of a mapped file: reads relative to the file offset of its header.
+// The ELF image of an open file: reads relative to the file offset of its header.
 struct FileImage {
   const ScanEnv* env;
-  const char* path;
+  int handle;
   uint64_t base;
 };
 
 bool ReadFileImage(void* ctx, uint64_t offset, void* buf, size_t len) {
   const auto* f = static_cast<const FileImage*>(ctx);
   if (offset > ~uint64_t{0} - f->base) return false;
-  return f->env->read(f->env->read_ctx, f->path, f->base + offset, buf, len);
+  return f->env->pread(f->env->file_ctx, f->handle, f->base + offset, buf, len);
 }
 
 uint32_t CacheSlot(uint64_t dev, uint64_t inode, uint64_t offset, uint64_t path_hash) {
@@ -216,43 +307,55 @@ uint32_t CacheSlot(uint64_t dev, uint64_t inode, uint64_t offset, uint64_t path_
   return static_cast<uint32_t>(h >> 40) & (ScanScratch::kCacheSlots - 1);
 }
 
-// What the file behind this candidate line says, from the cache or read now.
-// Unreadable files are not cached: they are tried again on the next scan.
+// What the file behind this candidate line says, from the cache or read now (one
+// open for all of it). A file that cannot be read is tried again on later scans,
+// kMaxHeaderTries times in all, then taken as unreadable for good.
 ElfVerdict Header(ScanScratch* s, const ScanEnv& env, const MapsLine& l, const char* path,
-                  ModuleTable* table, ElfImage* out) {
+                  bool want_soname, ModuleTable* table, ElfImage* out) {
   const uint64_t path_hash = Fnv1a64(reinterpret_cast<const uint8_t*>(path), l.path_len);
   const bool cacheable = l.inode != 0;
-  int empty = -1;
+  ScanScratch::CachedHeader* slot = nullptr;  // where the answer goes (or already is)
   if (cacheable) {
     uint32_t at = CacheSlot(l.dev, l.inode, l.offset, path_hash);
     for (int probe = 0; probe < ScanScratch::kCacheSlots; ++probe) {
       ScanScratch::CachedHeader& c = s->cache[at];
       if (c.verdict == 0) {
-        empty = static_cast<int>(at);
+        if (s->cache_used < ScanScratch::kCacheFill) slot = &c;
         break;
       }
       if (c.dev == l.dev && c.inode == l.inode && c.offset == l.offset && c.path_hash == path_hash) {
         const ElfVerdict v = static_cast<ElfVerdict>(c.verdict - 1);
-        if (v == kElfArm64) *out = c.image;
-        return v;
+        if (v != kElfUnreadable || c.tries >= static_cast<uint32_t>(kMaxHeaderTries)) {
+          if (v == kElfArm64) *out = c.image;
+          return v;
+        }
+        slot = &c;  // unreadable so far: try again
+        break;
       }
       at = (at + 1) & (ScanScratch::kCacheSlots - 1);
     }
   }
   ++table->header_reads;
-  FileImage file = {&env, path, l.offset};
   ElfImage image;
-  const ElfVerdict v = ParseArm64Elf(&ReadFileImage, &file, &image);
-  if (v == kElfUnreadable) return v;
-  if (empty >= 0 && s->cache_used < ScanScratch::kCacheFill) {
-    ScanScratch::CachedHeader& c = s->cache[empty];
-    c.dev = l.dev;
-    c.inode = l.inode;
-    c.offset = l.offset;
-    c.path_hash = path_hash;
-    if (v == kElfArm64) c.image = image;
-    c.verdict = static_cast<uint32_t>(v) + 1;
-    ++s->cache_used;
+  ElfVerdict v = kElfUnreadable;
+  const int handle = env.open(env.file_ctx, path);
+  if (handle >= 0) {
+    FileImage file = {&env, handle, l.offset};
+    v = ParseArm64Elf(&ReadFileImage, &file, &image, want_soname);
+    env.close(env.file_ctx, handle);
+  }
+  if (slot != nullptr) {
+    if (slot->verdict == 0) {
+      ++s->cache_used;
+      slot->dev = l.dev;
+      slot->inode = l.inode;
+      slot->offset = l.offset;
+      slot->path_hash = path_hash;
+      slot->tries = 0;
+    }
+    if (v == kElfUnreadable) ++slot->tries;
+    if (v == kElfArm64) slot->image = image;
+    slot->verdict = static_cast<uint32_t>(v) + 1;
   }
   if (v == kElfArm64) *out = image;
   return v;
@@ -286,7 +389,7 @@ void ScanModules(const char* maps, size_t len, const ScanEnv& env, ScanScratch* 
                  ModuleTable* table) {
   s->n_lines = 0;
   table->n = 0;
-  table->candidates = table->unreadable = table->not_elf = table->not_arm64 = 0;
+  table->candidates = table->unlisted = table->unreadable = table->not_elf = table->not_arm64 = 0;
   table->unmapped_exec = table->not_guest_exec = table->stat_failed = 0;
   table->duplicates = table->overflow = table->header_reads = 0;
   bool sorted = true;
@@ -326,12 +429,26 @@ void ScanModules(const char* maps, size_t len, const ScanEnv& env, ScanScratch* 
     }
     if (Contains(l.path, l.path_len, " (deleted)")) continue;
     ++table->candidates;
+    // A .so file that is not listed is not even opened.
+    if (!apk) {
+      size_t base_len = 0;
+      const char* base = PathBase(l.path, l.path_len, &base_len);
+      if (!ModuleNameListed(env.modules, base, base_len)) {
+        ++table->unlisted;
+        continue;
+      }
+    }
     char path[kMaxPath + 1];
     memcpy(path, l.path, l.path_len);
     path[l.path_len] = '\0';
     ElfImage img = {};
-    switch (Header(s, env, l, path, table, &img)) {
+    switch (Header(s, env, l, path, apk, table, &img)) {
       case kElfArm64:
+        // A library inside an APK goes by its DT_SONAME.
+        if (apk && !ModuleNameListed(env.modules, img.soname, img.soname_len)) {
+          ++table->unlisted;
+          continue;
+        }
         break;
       case kElfUnreadable:
         ++table->unreadable;
