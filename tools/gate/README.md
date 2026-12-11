@@ -100,6 +100,7 @@ shim 的关键行：
 | `modavd.nb.real` | `libndk_translation.so` | 真翻译层的库名或路径 |
 | `modavd.nb.companion` | `libmodavd_gate.so` | 设 `0` / `off` 不加载伴生库（只留转发） |
 | `modavd.ndk.nosigsegv.<包名>` | 不设 | 设 `1`：这个包的进程启动时去掉转译层的 `accurate-sigsegv`。管理器每次开机按实例 `modavd.toml` 的 `ndk_fast_sigsegv` 设，见 [bridge/README.md](../../bridge/README.md) |
-| `modavd.gate.target` | 编进伴生库的名单 | 设了就整体替换名单；`none` 等于关掉 |
+| `modavd.gate.target` | 不设 | 设了就整体替换名单，压过下一行和编进伴生库的名单；`none` 等于关掉。排障用 |
+| `modavd.gate.managed` / `modavd.gate.on.<包名>` | 不设 | `managed` 为 `1` 时，名单就是 `on.<包名>` 为 `1` 的那些包。管理器每次开机按实例 `modavd.toml` 的 `bridge_games` 设；都不设就用编进伴生库的名单，见 [bridge/README.md](../../bridge/README.md) |
 | `modavd.gate.slotstrict` | `0` | 槽校验改成强制。只作诊断，别当修法 |
 | `modavd.gate.logsig` / `probe` / `revprobe` | `0` | 信号路径逐点日志 / 只观察不桥接 |
