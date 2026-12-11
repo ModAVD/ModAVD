@@ -2,7 +2,7 @@
 // What the pretranslator calls in ndk_translation 0.2.3 (build-id 553ba82b...) and
 // the install-time checks that the mapped library is laid out that way. Offsets
 // and FNV-1a hashes only; the hashes are the same in the stock, HINT and B2
-// libraries (tests/pretrans/probe_hash.py prints them; probe_test.cc checks the
+// libraries (tests/pretrans/probe_hash.py prints them; config_test.cc checks the
 // real files when given).
 //
 // Every function below is reached directly (base + offset), except

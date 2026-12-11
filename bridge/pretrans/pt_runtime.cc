@@ -1,7 +1,7 @@
 /* Copyright 2026 qiyinxi. SPDX-License-Identifier: AGPL-3.0-or-later. */
 // Pretranslator for ndk_translation 0.2.3 (build-id 553ba82b...): the Android side.
-// EXPERIMENTAL, off by default; see pt_api.h for the properties and NOTES.md (kept
-// next to the worktree) for the design, the invariants and the log lines.
+// EXPERIMENTAL, off by default; see pt_api.h for the properties and the section on
+// pretranslation in bridge/README.md for what it does and how it is gated.
 //
 // Threads, all in the app process, none in zygote:
 //   - the publication hook (any thread that publishes a translation): appends to the

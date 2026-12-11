@@ -5,7 +5,7 @@
 # pt_runtime.cc) with a host C++17 compiler. No Android device, no NDK.
 #
 #   pwsh -File bridge\tests\pretrans\run-host-tests.ps1 [-Cxx <g++ or clang++>] [-OutDir <dir>]
-#        [-Translators '<so>;<so>;...' (probe_test: the real libndk_translation.so files)]
+#        [-Translators '<so>;<so>;...' (config_test: the real libndk_translation.so files)]
 #        [-ArmElf '<an arm64 .so>' (modules_test: parse a real file)]
 #        [-Only 'plan_test,format_test'] [-Jobs 4 (parallel compiles)]
 #

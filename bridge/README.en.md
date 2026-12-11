@@ -22,6 +22,7 @@ On an x86_64 image, native x86 ART executes `call [GOT slot]` and jumps into an 
 | --- | --- | --- |
 | `nbshim/` | `libmodavd_bridge.so` | Our own native bridge entry point. `ro.dalvik.vm.native.bridge` points to it, and `libnativebridge` opens it and fetches `NativeBridgeItf`. It opens the real translation layer, copies the real struct over byte by byte using the length for its version (v6 = 144, v7 = 160, v8 = 168 bytes), forwards each entry, and brings up the companion library |
 | `companion/` | `libmodavd_gate.so` | The bridge proper. Using the interfaces the translation layer itself exports (`WrapGuestFunctionImpl`, `RunGuestCall`, `GuestMapShadow`, `MakeTrampolineCallable`), it adds from the outside the missing path "native x86 calls a translated arm64 function through a rewritten GOT slot" |
+| `pretrans/` | compiled into `libmodavd_gate.so` | The experimental "start-up code manifest + parallel pretranslation" feature, off by default; see "Pretranslation" below |
 | `nbshim/modavd_bridge.rc` | — | Re-registers the arm64 `binfmt_misc` for the new property value (the one that ships with the image recognizes only `libndk_translation.so`, so once the property changes, arm64 executables silently fail to run); loads zram at boot on instances that have been remounted |
 
 Two generations of translation layer are supported: ndk_translation 0.2.3 on the API 34 image (this is what ModAVD uses) and Berberis 16 on API 36.1. Symbols are resolved by name from the already mapped images, not tied to a build-id.
@@ -98,6 +99,16 @@ The text that can be reproduced publicly is in [`tests/guest_fork/`](tests/guest
 The first `am start -W` hit one process attach timeout, and there was no fixture START/guard in that window; the later non-`-W` diagnostic launches and strict retries passed. The cause has not been located, so it cannot be claimed to be absolutely unrelated to this change, nor can the failure be attributed to the guard. The above are functional/routing results of the project's own fixture and do not replace Ruyuan or long-term regression.
 
 Passing native tests must still be backed by real-game verification: Ruyuan cold start up to the resource update prompt, running the older games that are on the list, and restoring `5/5` for apps not on the list. A protocol page or a resource update prompt proves only that startup succeeded up to that stage, and cannot replace regression covering login, the courtyard, battles and long-term running.
+
+## Pretranslation (experimental, off by default)
+
+The companion library also carries an experimental feature (`pretrans/`): one start records which guest code was translated and which of it reached the optimizing tier (as ELF offsets inside each module); the next start uses a few background threads on idle cores to call the translation layer's own functions and translate that code ahead of the game's threads. Only positions are stored, never translated code. Progress and on-device results are tracked in [Issue #505](https://github.com/ModAVD/ModAVD/issues/505).
+
+- Off by default. The hook is installed only when `modavd.pt` is `record` / `replay` / `auto` at zygote start, and it acts only on the packages listed in `modavd.pt.target`; that list is unrelated to the bridge's list above. All properties are in `pretrans/pt_api.h`; the log tag is `modavd_pt`.
+- Only for ndk_translation 0.2.3 on API 34: the build-id, the hashes of 9 pieces of code, and the `SetTranslatedAndUnlock` GOT slot still holding the original function must all match, otherwise nothing is installed; when the translation layer is not in two-gear mode it records but does not replay.
+- The manifest is written under the app's own `code_cache/modavd-pt/`, one file per process.
+- While `modavd.pt` is not off, that GOT slot is wrapped in every translated process (it only forwards outside the list); a process with pretranslation enabled keeps the `preZygoteFork` callback even when it is not on the bridge's list.
+- The host tests need neither a device nor the NDK: `pwsh -File bridge\tests\pretrans\run-host-tests.ps1 -Cxx <g++ or clang++>`.
 
 ## Signal order
 

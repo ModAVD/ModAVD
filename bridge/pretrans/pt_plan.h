@@ -13,7 +13,7 @@
 // its executable segments (the module has run, so the guest linker is done with it).
 // Workers take the claimable job with the smallest key over all ready modules.
 //
-// Concurrency (the invariants are numbered in NOTES.md section 6):
+// Concurrency:
 //   - the publication hook (any thread) calls ObservePublish: lock-free, no system
 //     call; it moves a module from mapped to ready, and marks a pending job "taken by
 //     the game" when the game publishes that pc at the job's tier first;
