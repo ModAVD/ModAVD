@@ -32,6 +32,16 @@ Google 的 native bridge 让 ART 和系统库保持原生 x86_64，只转译应�
 - 属性 `modavd.gate.target` 设了就整体替换名单；`setprop modavd.gate.target none` 等于关掉。
 - 名单外的应用在进程派生后把转发回调和伴生库改过的槽位都撤回原样，行为和没装桥时一样。
 
+## 按游戏关掉 accurate-sigsegv
+
+镜像在 `/system/build.prop` 里给转译层打开了 `accurate-sigsegv`（`ro.ndk_translation.flags`）。关掉它，最高档转译代码不再为每条可能出错的访存拆块：NEON 循环耗时降到 0.59–0.66 倍、标量浮点 0.85 倍；明日方舟在 6 核的负载机器上到主页快约 8 %。代价是靠 SIGSEGV 处理函数改上下文再恢复执行的程序会在这档代码里卡死，所以只能按游戏、验证过再关（ModAVD/ModAVD#488）。
+
+- 名单是每个包名一个属性：`modavd.ndk.nosigsegv.<包名>` 为 `1` 就关。非 `ro.` 属性的值最多 91 字节，放不下几个包名，属性名没有这个限制。管理器每次开机按实例 `modavd.toml` 的 `[guest] ndk_fast_sigsegv` 设这些属性，默认一个都不设。
+- shim 在应用进程调转译层的 `initialize` 之前，从 `private_dir` 认出包名、查这个属性；在名单里就把转译层当前的标志（环境变量 → 去掉 `ro.` 的属性 → `ro.` 属性，和转译层自己的顺序一样）去掉 `accurate-sigsegv`，写进环境变量 `NDK_TRANSLATION_FLAGS`（Berberis 16 是 `BERBERIS_FLAGS`），别的标志原样保留。只影响这个应用进程和它派生、执行的子进程，不改全局属性。
+- 转译层在应用进程里第一次用到标志时才读（`initialize` 里），不在 zygote 里读，所以每次启动游戏都按当时的名单。
+- 生效时 logcat 里有一行 `ModAvdNB: cb=initialize pkg=<包名> nosigsegv: NDK_TRANSLATION_FLAGS="…" (was "…" from …)`，不管调试日志开没开。
+- 字符串处理在 `nbshim/jni/flag_edit.h`，宿主测试 `nbshim/test/flag_edit_test.cc`（CI 里跑）。
+
 ## API 34 的 raw clone 保护
 
 《如鸢》国服的启动路径会经过旧版转译层的 `CloneGuestThread`：它把空栈的 `CLONE_VM | CLONE_VFORK` 请求转成独立地址空间的 raw clone，直接经 `syscall` 调用宿主内核。这个调用不经过 Bionic `fork()`，原来的 `pthread_atfork` 回调不会运行；子进程会继承其他父线程持有的转译层互斥锁，父线程则停在 `kernel_clone` 等子进程退出。调查见 [Issue #20](https://github.com/ModAVD/ModAVD/issues/20)。

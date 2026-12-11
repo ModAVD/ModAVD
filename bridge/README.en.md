@@ -32,6 +32,16 @@ Two generations of translation layer are supported: ndk_translation 0.2.3 on the
 - If the property `modavd.gate.target` is set, it replaces the whole list; `setprop modavd.gate.target none` turns the bridge off.
 - After a process is forked, for apps not on the list the forwarding callbacks and the slots the companion library modified are restored to their original state, so behavior is the same as without the bridge.
 
+## Turning accurate-sigsegv off per game
+
+The image turns the translation layer's `accurate-sigsegv` on in `/system/build.prop` (`ro.ndk_translation.flags`). With it off, the optimizing tier no longer splits a block at every memory access that may fault: NEON loops take 0.59–0.66 of the time and scalar float 0.85; Arknights reached its home screen about 8 % sooner on a loaded 6-core host. The price is that a program whose SIGSEGV handler edits the context and resumes hangs in that tier, so it can only be turned off per game, after checking that game (ModAVD/ModAVD#488).
+
+- The list is one property per package: `modavd.ndk.nosigsegv.<package>` set to `1` turns it off. A non-`ro.` property value holds at most 91 bytes, a few package names; a property name has no such limit. The manager sets these properties at every boot from `[guest] ndk_fast_sigsegv` in the instance's `modavd.toml`; by default it sets none.
+- Before the shim calls the translation layer's `initialize` in an app process, it takes the package from `private_dir` and looks the property up. For a listed package it takes the translation layer's current flags (environment variable, then the property without `ro.`, then the `ro.` property, the translation layer's own order), drops `accurate-sigsegv` and writes the rest into the environment variable `NDK_TRANSLATION_FLAGS` (`BERBERIS_FLAGS` for Berberis 16); every other flag stays. Only that app process and what it forks or executes see it; no global property changes.
+- The translation layer reads its flags the first time it needs one in the app process (inside `initialize`), not in zygote, so every start of a game follows the list as it is then.
+- When it applies, logcat has a line `ModAvdNB: cb=initialize pkg=<package> nosigsegv: NDK_TRANSLATION_FLAGS="…" (was "…" from …)`, whether the debug log is on or not.
+- The string handling is in `nbshim/jni/flag_edit.h`, with a host test in `nbshim/test/flag_edit_test.cc` (run in CI).
+
 ## Raw clone protection on API 34
 
 The startup path of the Ruyuan China-server build goes through `CloneGuestThread` of the old translation layer: it turns a `CLONE_VM | CLONE_VFORK` request with an empty stack into a raw clone with a separate address space and calls the host kernel directly through `syscall`. This call does not go through Bionic `fork()`, so the existing `pthread_atfork` callbacks do not run; the child inherits translation layer mutexes held by other parent threads, while the parent thread sits in `kernel_clone` waiting for the child to exit. The investigation is in [Issue #20](https://github.com/ModAVD/ModAVD/issues/20).
