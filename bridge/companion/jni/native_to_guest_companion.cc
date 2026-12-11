@@ -1246,10 +1246,10 @@ void RefreshHookedSlotTableIfModulesGrew() {
 // below invalidates it, so the fast path is a single relaxed atomic load with no
 // syscall. The child handler only stores to an atomic — it creates NO thread,
 // which is what previously bootlooped the device during zygote specialization.
-// The built-in package list and the matching rule are in gate_list.h.
+// The built-in package list, the matching rule and the choice between the three
+// sources of the list are in gate_list.h.
 static_assert(PROP_VALUE_MAX == modavd_gate::kPropValueMax,
-              "gate_list.h sizes the gate buffers by PROP_VALUE_MAX");
-using GateListBuffer = char[modavd_gate::kGateListCap];
+              "gate_list.h sizes its property buffers by PROP_VALUE_MAX");
 
 constexpr int kGateUnknown = 0;
 constexpr int kGateTarget = 1;
@@ -1262,21 +1262,40 @@ std::atomic<bool> g_detached{false};
 
 void GateForgetAfterFork() { g_gate_state.store(kGateUnknown, std::memory_order_relaxed); }
 
-// `modavd.gate.target` is a COMMA-SEPARATED allow-list. It is non-persistent, and
-// nothing in the product sets it at boot, so an UNSET property falls back to the
-// list compiled in above — that is what makes the bridge work out of the box
-// after an install. Setting the property overrides the built-in list entirely, so
-// `setprop modavd.gate.target none` is the kill switch (no process is named
-// "none"). PROP_VALUE_MAX is 92 bytes, i.e. roughly four package names, so the
-// property cannot hold the whole built-in list; if an override ever needs more,
-// add a second property rather than reading a file (the constructor must not open
-// file descriptors in zygote). `target` receives the list that was used; taking it
-// as an array of exactly kGateListCap is what lets the copy below go unchecked.
-bool OnGateList(const char* name, GateListBuffer& target) {
-  if (__system_property_get("modavd.gate.target", target) <= 0 || target[0] == '\0') {
-    memcpy(target, modavd_gate::kDefaultGateTargets, sizeof(modavd_gate::kDefaultGateTargets));
+// Which list applies (gate_list.h, DecideGate), first set wins:
+//   modavd.gate.target   a comma-separated list replacing everything, "none" = off
+//                        (debugging; non-persistent, nothing in the product sets it);
+//   modavd.gate.managed  "1" when the manager booted the instance: then a package is
+//                        on the list exactly when modavd.gate.on.<package> is "1"
+//                        (the manager sets these at every boot from modavd.toml);
+//   neither              the list compiled in, so an instance started some other way
+//                        still works out of the box.
+// All properties, never a file: this runs early in a freshly forked process and
+// must not open file descriptors or allocate. The decision carries what was read,
+// for the log line.
+modavd_gate::GateDecision OnGateList(const char* name) {
+  return modavd_gate::DecideGate(&__system_property_get, name);
+}
+
+// "gate: ..." / "detach: ..." log line tail: which source decided, and on what.
+void LogGateDecision(const char* head, const char* proc, const modavd_gate::GateDecision& d,
+                     const char* verdict) {
+  const char* source = modavd_gate::GateSourceName(d.source);
+  switch (d.source) {
+    case modavd_gate::GateSource::kOverride:
+      LOGI("%s: pid=%d proc=%s source=%s target=%s -> %s", head, getpid(), proc, source, d.list,
+           verdict);
+      break;
+    case modavd_gate::GateSource::kManaged:
+      LOGI("%s: pid=%d proc=%s source=%s target=%s=%s -> %s", head, getpid(), proc, source,
+           d.prop[0] != '\0' ? d.prop : "(no package)", d.value[0] != '\0' ? d.value : "(unset)",
+           verdict);
+      break;
+    case modavd_gate::GateSource::kBuiltIn:
+      LOGI("%s: pid=%d proc=%s source=%s target=%s -> %s", head, getpid(), proc, source,
+           modavd_gate::kDefaultGateTargets, verdict);
+      break;
   }
-  return modavd_gate::GateListMatches(target, name);
 }
 
 bool IsTargetProcess() {
@@ -1297,13 +1316,11 @@ bool IsTargetProcess() {
   char lt[PROP_VALUE_MAX] = {};
   __system_property_get("modavd.gate.logsig", lt);
   g_logtrace.store(lt[0] == '1', std::memory_order_relaxed);
-  GateListBuffer target = {};
-  const bool match = OnGateList(proc, target);
-  const int state = match ? kGateTarget : kGateOther;
+  const modavd_gate::GateDecision decision = OnGateList(proc);
+  const int state = decision.match ? kGateTarget : kGateOther;
   g_gate_state.store(state, std::memory_order_release);
   if (state == kGateTarget || g_logtrace.load(std::memory_order_relaxed)) {
-    LOGI("gate: pid=%d proc=%s target=%s -> %s", getpid(), proc, target,
-         state == kGateTarget ? "ARM" : "passthrough");
+    LogGateDecision("gate", proc, decision, state == kGateTarget ? "ARM" : "passthrough");
   }
   return state == kGateTarget;
 }
@@ -1731,8 +1748,8 @@ int RestoreTranslatorSlot(const char* symbol, void* real) {
 extern "C" __attribute__((visibility("default"))) int modavd_gate_detach_unless_target(
     const char* pkg) {
   if (pkg == nullptr || pkg[0] == '\0') return 1;  // unknown: keep today's behaviour
-  GateListBuffer target = {};
-  if (OnGateList(pkg, target)) return 1;
+  const modavd_gate::GateDecision decision = OnGateList(pkg);
+  if (decision.match) return 1;
   g_detached.store(true, std::memory_order_release);
   g_gate_state.store(kGateOther, std::memory_order_release);
   int n = 0;
@@ -1744,8 +1761,8 @@ extern "C" __attribute__((visibility("default"))) int modavd_gate_detach_unless_
     n += RestoreTranslatorSlot("syscall", reinterpret_cast<void*>(
         modavd_original_syscall.load(std::memory_order_acquire)));
   }
-  LOGI("detach: pid=%d pkg=%s not on the gate list; translator GOT restored %d/5", getpid(), pkg,
-       n);
+  LOGI("detach: pid=%d pkg=%s not on the gate list (source=%s); translator GOT restored %d/5",
+       getpid(), pkg, modavd_gate::GateSourceName(decision.source), n);
   return 0;
 }
 

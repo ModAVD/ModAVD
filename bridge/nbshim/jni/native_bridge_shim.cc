@@ -730,7 +730,7 @@ __attribute__((constructor)) void ShimCtor() {
   //
   // Failure is deliberately non-fatal: the bridge keeps working, the device keeps
   // arm64, and the only loss is the companion's gate — i.e. stock behaviour, which
-  // is what an unset modavd.gate.target gives anyway.
+  // is what `setprop modavd.gate.target none` gives anyway.
   char companion[PROP_VALUE_MAX] = {0};
   if (__system_property_get("modavd.nb.companion", companion) <= 0 || companion[0] == '\0') {
     strncpy(companion, "libmodavd_gate.so", sizeof(companion) - 1);
