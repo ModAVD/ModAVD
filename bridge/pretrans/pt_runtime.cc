@@ -36,13 +36,13 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/system_properties.h>
-#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "pt_api.h"
 #include "pt_config.h"
 #include "pt_format.h"
+#include "pt_io.h"
 #include "pt_modules.h"
 #include "pt_plan.h"
 #include "pt_probe.h"
@@ -116,9 +116,12 @@ char g_pkg[128];
 char g_dir[256];          // <code_cache>/modavd-pt
 char g_file[256 + 224];   // the manifest
 char g_proc[224];
+char g_zygote_cmdline[64];  // /proc/self/cmdline in zygote (install), e.g. "zygote64"
 
 EventLog g_log;
 constexpr uint32_t kLogCapacity = 1u << 21;
+void* g_log_mem = nullptr;  // the log's storage: emptied, never unmapped (the hook writes it)
+size_t g_log_bytes = 0;
 Plan g_plan;
 
 // Statistics the plan does not keep.
@@ -262,9 +265,13 @@ struct RealTr {
   }
 };
 
+// Synchronous: raised by the thread itself and delivered to it. Blocking one turns a
+// fault (or a seccomp trap, SIGSYS) into a kill the process's handlers (the
+// translator's, debuggerd's) never see.
 constexpr uint64_t kSyncSignals = (1ull << (SIGSEGV - 1)) | (1ull << (SIGBUS - 1)) |
                                   (1ull << (SIGILL - 1)) | (1ull << (SIGFPE - 1)) |
-                                  (1ull << (SIGTRAP - 1)) | (1ull << (SIGABRT - 1));
+                                  (1ull << (SIGTRAP - 1)) | (1ull << (SIGABRT - 1)) |
+                                  (1ull << (SIGSYS - 1));
 
 // Our threads take no asynchronous standard signal: a process-directed one (guest
 // or host) goes to a thread that can handle it. Real-time signals (bionic's
@@ -300,20 +307,36 @@ void* WorkerMain(void* arg) {
 // ---------------------------------------------------------------------------
 // The control thread.
 // ---------------------------------------------------------------------------
-bool SelfRead(void*, uint64_t addr, void* buf, size_t len) {
-  // Never faults: the guest linker maps and unmaps header pages while it loads.
-  iovec local{buf, len};
-  iovec remote{reinterpret_cast<void*>(addr), len};
-  const ssize_t n = syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0);
-  return n == static_cast<ssize_t>(len);
-}
-
 bool FileStat(void*, const char* path, uint64_t* size, int64_t* mtime_ns) {
   struct stat st;
   if (stat(path, &st) != 0) return false;
   *size = static_cast<uint64_t>(st.st_size);
   *mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
   return true;
+}
+
+// A mapped file's headers, read from the file: open + pread cannot fault, while the
+// mapping can vanish under us (the guest linker maps and unmaps header pages as it
+// loads).
+bool FileRead(void*, const char* path, uint64_t offset, void* buf, size_t len) {
+  const int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  size_t at = 0;
+  while (at < len) {
+    const ssize_t r = pread64(fd, static_cast<char*>(buf) + at, len - at,
+                              static_cast<off64_t>(offset + at));
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    at += static_cast<size_t>(r);
+  }
+  close(fd);
+  return at == len;
+}
+
+// The translator's own record of executable guest code (a lock-free bitmap). Guest
+// code is mapped without PROT_EXEC on the host, so maps cannot tell.
+bool GuestExecutable(void*, uint64_t addr, uint64_t len) {
+  return g_is_executable(g_shadow, addr, len);
 }
 
 // The whole of a small /proc or data file. Returns bytes read, buffer grown with
@@ -342,32 +365,41 @@ ssize_t ReadWhole(const char* path, char** buf, size_t* cap) {
   return static_cast<ssize_t>(n);
 }
 
+// The control thread's: given back when it ends (ControlMain).
 char* g_maps = nullptr;
 size_t g_maps_cap = 0;
 ModuleTable* g_table = nullptr;
+ScanScratch* g_scratch = nullptr;  // maps lines and the header cache, kept across scans
 
 bool ScanNow() {
   const int64_t t0 = NowNs();
   const ssize_t n = ReadWhole("/proc/self/maps", &g_maps, &g_maps_cap);
   if (n <= 0) return false;
-  ScanModules(g_maps, static_cast<size_t>(n), &SelfRead, nullptr, &FileStat, nullptr, g_table);
+  const ScanEnv env = {&FileRead, nullptr, &FileStat, nullptr, &GuestExecutable, nullptr};
+  ScanModules(g_maps, static_cast<size_t>(n), env, g_scratch, g_table);
   g_scan_ns += static_cast<uint64_t>(NowNs() - t0);
   ++g_scans;
   return true;
 }
 
-// The process name ART gives us via setArgV0; "<pre-initialized>" until then.
-bool ProcessName(char* out, size_t cap) {
-  char buf[256];
+// What the last scan made of the candidates, for the rec: and scan: lines.
+void TableText(char* out, size_t cap) {
+  const ModuleTable& t = *g_table;
+  snprintf(out, cap,
+           "table=%d cand=%d hdr_reads=%d unread=%d notelf=%d notarm64=%d unmapped=%d notguest=%d "
+           "statfail=%d dup=%d over=%d",
+           t.n, t.candidates, t.header_reads, t.unreadable, t.not_elf, t.not_arm64, t.unmapped_exec,
+           t.not_guest_exec, t.stat_failed, t.duplicates, t.overflow);
+}
+
+// argv[0] as /proc/self/cmdline has it now; "" when it cannot be read.
+void ReadCmdline(char* out, size_t cap) {
+  out[0] = '\0';
   const int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
-  const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  if (fd < 0) return;
+  const ssize_t n = read(fd, out, cap - 1);
   close(fd);
-  if (n <= 0) return false;
-  buf[n] = '\0';
-  if (buf[0] == '\0' || buf[0] == '<') return false;
-  snprintf(out, cap, "%s", buf);
-  return true;
+  out[n > 0 ? n : 0] = '\0';
 }
 
 void* MapZeroed(size_t bytes) {
@@ -387,39 +419,64 @@ const char* Basename(const char* path) {
   return s != nullptr ? s + 1 : path;
 }
 
-bool WriteAtomically(const char* path, const uint8_t* data, size_t len) {
-  char tmp[sizeof(g_file) + 16];
-  snprintf(tmp, sizeof(tmp), "%s.tmp%d", path, static_cast<int>(getpid()));
-  const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (fd < 0) return false;
-  size_t at = 0;
-  while (at < len) {
-    const ssize_t w = write(fd, data + at, len - at);
-    if (w < 0 && errno == EINTR) continue;
-    if (w <= 0) break;
-    at += static_cast<size_t>(w);
+// pt_io.h's OS.
+struct RealOs {
+  int Mkdir(const char* dir) { return (mkdir(dir, 0700) == 0 || errno == EEXIST) ? 0 : -errno; }
+  int Open(const char* path) {
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    return fd >= 0 ? fd : -errno;
   }
-  const bool ok = at == len && fsync(fd) == 0;
-  close(fd);
-  if (!ok || rename(tmp, path) != 0) {
-    unlink(tmp);
-    return false;
+  long Write(int fd, const void* p, size_t n) {
+    for (;;) {
+      const ssize_t w = write(fd, p, n);
+      if (w >= 0) return static_cast<long>(w);
+      if (errno != EINTR) return -errno;
+    }
   }
-  return true;
+  int Fsync(int fd) { return fsync(fd) == 0 ? 0 : -errno; }
+  int Close(int fd) { return close(fd) == 0 ? 0 : -errno; }
+  int Rename(const char* from, const char* to) { return rename(from, to) == 0 ? 0 : -errno; }
+  int Unlink(const char* path) { return unlink(path) == 0 ? 0 : -errno; }
+  void* Map(size_t bytes) { return MapZeroed(bytes); }
+  void Unmap(void* p, size_t bytes) { munmap(p, bytes); }
+  void Drop(void* p, size_t bytes) { madvise(p, bytes, MADV_DONTNEED); }
+};
+
+// The recording is over or not needed: the log's pages go back. It stays mapped: a
+// hook that read g_record_on just before it was cleared may still write one slot.
+void DropLog() {
+  if (g_log_mem != nullptr) madvise(g_log_mem, g_log_bytes, MADV_DONTNEED);
+}
+
+// The write= field of a rec: line for a write that was tried.
+void WriteText(char* out, size_t cap, const WriteResult& wr) {
+  if (wr.ok) {
+    snprintf(out, cap, "ok");
+  } else if (strcmp(wr.step, "mkdir") == 0) {
+    snprintf(out, cap, "failed:mkdir errno=%d (%s) dir=%s", wr.err, strerror(wr.err), g_dir);
+  } else if (wr.err != 0) {
+    snprintf(out, cap, "failed:%s errno=%d (%s) file=%s", wr.step, wr.err, strerror(wr.err), g_file);
+  } else {
+    snprintf(out, cap, "failed:%s file=%s", wr.step, g_file);
+  }
 }
 
 int64_t UpMs() { return (NowNs() - g_enabled_ns) / 1000000; }
 
 // --- record ---------------------------------------------------------------
 void RecordLoop() {
+  RealOs os;
+  // All of these are the control thread's: unmapped when the recording ends, however
+  // it ends (Regions gives them back on every return).
+  Regions<RealOs> mem(&os);
   const uint32_t cap = kDefaultMaxRecord;
-  auto* rows = static_cast<BookRow*>(MapZeroed(sizeof(BookRow) * cap));
+  auto* rows = static_cast<BookRow*>(mem.Map(sizeof(BookRow) * cap, kControlOnly));
   const uint32_t n_slots = Pow2AtLeast(2ull * cap);
-  auto* slots = static_cast<uint32_t*>(MapZeroed(sizeof(uint32_t) * n_slots));
-  auto* entries = static_cast<Entry*>(MapZeroed(sizeof(Entry) * cap));
-  auto* manifest = static_cast<Manifest*>(MapZeroed(sizeof(Manifest)));
+  auto* slots = static_cast<uint32_t*>(mem.Map(sizeof(uint32_t) * n_slots, kControlOnly));
+  auto* entries = static_cast<Entry*>(mem.Map(sizeof(Entry) * cap, kControlOnly));
+  auto* manifest = static_cast<Manifest*>(mem.Map(sizeof(Manifest), kControlOnly));
   const size_t file_cap = kHeaderBytes + kMaxModules * kModuleBytes + static_cast<size_t>(cap) * kEntryBytes;
-  auto* file = static_cast<uint8_t*>(MapZeroed(file_cap));
+  auto* file = static_cast<uint8_t*>(mem.Map(file_cap, kControlOnly));
   Book book;
   if (rows == nullptr || slots == nullptr || entries == nullptr || manifest == nullptr ||
       file == nullptr || !book.Init(rows, cap, slots, n_slots)) {
@@ -431,7 +488,7 @@ void RecordLoop() {
   const int64_t t0 = NowNs();
   int64_t next_flush = t0 + static_cast<int64_t>(g_cfg.flush_sec) * 1000000000;
   uint32_t written_rows = 0, written_heavy = 0;
-  int writes = 0;
+  int writes = 0, written = 0;
   for (;;) {
     const bool stop = __atomic_load_n(&g_stopping, __ATOMIC_ACQUIRE) != 0;
     const bool last = stop || NowNs() - t0 >= static_cast<int64_t>(g_cfg.record_sec) * 1000000000;
@@ -445,31 +502,40 @@ void RecordLoop() {
       BuildManifest(book, *g_table, kTranslatorBuildId,
                     static_cast<uint64_t>(time(nullptr)) * 1000, manifest, entries, cap, &bs);
       size_t len = 0;
+      char why[640];
       const int64_t w0 = NowNs();
-      bool ok = manifest->n_entries > 0 && Serialize(*manifest, file, file_cap, &len);
-      if (ok) {
-        mkdir(g_dir, 0700);
-        ok = WriteAtomically(g_file, file, len);
+      if (manifest->n_entries == 0) {
+        // No recorded pc lies in a module we recognise: nothing worth a file (the
+        // table= counters say what the candidates were).
+        snprintf(why, sizeof(why), "empty");
+      } else if (!Serialize(*manifest, file, file_cap, &len)) {
+        snprintf(why, sizeof(why), "failed:serialize");
+      } else {
+        const WriteResult wr = WriteFileAtomically(&os, g_dir, g_file, file, len, static_cast<int>(getpid()));
+        WriteText(why, sizeof(why), wr);
+        if (wr.ok) ++written;
       }
       g_io_ns += static_cast<uint64_t>(NowNs() - w0);
       ++writes;
       written_rows = book.size();
       written_heavy = book.heavy_rows();
+      char table[256];
+      TableText(table, sizeof(table));
       PT_LOG("rec: pid=%d up=%lldms events=%u ovf=%u rows=%u heavy=%u kept=%u anon=%u "
-             "mods=%u/%d skipmods=%u bytes=%zu write=%s writes=%d io_ms=%llu scan_ms=%llu "
-             "scans=%llu badpc=%llu full=%llu",
+             "mods=%u/%d skipmods=%u bytes=%zu write=%s writes=%d/%d io_ms=%llu scan_ms=%llu "
+             "scans=%llu badpc=%llu full=%llu %s",
              getpid(), static_cast<long long>(UpMs()), cursor, g_log.overflow(), book.size(),
              book.heavy_rows(), bs.kept, bs.anonymous, bs.modules, g_table->n, bs.too_many_modules,
-             len, ok ? "ok" : "failed", writes, (unsigned long long)(g_io_ns / 1000000),
+             len, why, written, writes, (unsigned long long)(g_io_ns / 1000000),
              (unsigned long long)(g_scan_ns / 1000000), (unsigned long long)g_scans,
-             (unsigned long long)book.bad_pc(), (unsigned long long)book.full());
+             (unsigned long long)book.bad_pc(), (unsigned long long)book.full(), table);
     }
     if (last) break;
     SleepMs(200);
   }
   g_ctl_cpu_ns = ThreadCpuNs();
-  PT_LOG("end: pid=%d mode=record up=%lldms rows=%u heavy=%u writes=%d ctl_cpu_ms=%llu",
-         getpid(), static_cast<long long>(UpMs()), book.size(), book.heavy_rows(), writes,
+  PT_LOG("end: pid=%d mode=record up=%lldms rows=%u heavy=%u writes=%d/%d ctl_cpu_ms=%llu",
+         getpid(), static_cast<long long>(UpMs()), book.size(), book.heavy_rows(), written, writes,
          (unsigned long long)(g_ctl_cpu_ns / 1000000));
 }
 
@@ -494,6 +560,11 @@ void LogStats(const char* tag) {
 
 // 0: replay ran; 1: no usable manifest (auto: record instead).
 int ReplayLoop(bool auto_mode) {
+  RealOs os;
+  // The manifest and its entries are the control thread's (unmapped as soon as the
+  // plan has what it needs); the jobs and their hash are read by the hook while
+  // g_plan_on is set and a moment after, so they are only emptied when this returns.
+  Regions<RealOs> mem(&os);
   char* data = nullptr;
   size_t cap = 0;
   const int64_t r0 = NowNs();
@@ -503,8 +574,8 @@ int ReplayLoop(bool auto_mode) {
     free(data);
     return 1;
   }
-  auto* manifest = static_cast<Manifest*>(MapZeroed(sizeof(Manifest)));
-  auto* entries = static_cast<Entry*>(MapZeroed(sizeof(Entry) * kMaxEntries));
+  auto* manifest = static_cast<Manifest*>(mem.Map(sizeof(Manifest), kControlOnly));
+  auto* entries = static_cast<Entry*>(mem.Map(sizeof(Entry) * kMaxEntries, kControlOnly));
   ParseError e = manifest != nullptr && entries != nullptr
                      ? Parse(reinterpret_cast<const uint8_t*>(data), static_cast<size_t>(n),
                              kTranslatorBuildId, manifest, entries, kMaxEntries)
@@ -522,24 +593,28 @@ int ReplayLoop(bool auto_mode) {
   opt.heavy = g_cfg.heavy;
   opt.heavy_at_gearup = g_cfg.heavy_at_gearup;
   const uint32_t n_slots = Pow2AtLeast(2ull * manifest->n_entries);
-  auto* jobs = static_cast<Job*>(MapZeroed(sizeof(Job) * (manifest->n_entries + 1)));
-  auto* hkeys = static_cast<uint64_t*>(MapZeroed(sizeof(uint64_t) * n_slots));
-  auto* hvals = static_cast<uint32_t*>(MapZeroed(sizeof(uint32_t) * n_slots));
+  auto* jobs = static_cast<Job*>(mem.Map(sizeof(Job) * (manifest->n_entries + 1), kSeenByHook));
+  auto* hkeys = static_cast<uint64_t*>(mem.Map(sizeof(uint64_t) * n_slots, kSeenByHook));
+  auto* hvals = static_cast<uint32_t*>(mem.Map(sizeof(uint32_t) * n_slots, kSeenByHook));
   if (jobs == nullptr || hkeys == nullptr || hvals == nullptr ||
       !g_plan.Build(*manifest, opt, jobs, manifest->n_entries + 1, hkeys, hvals, n_slots)) {
     PT_LOG("load: pid=%d no memory for the plan; not replaying", getpid());
     return 0;
   }
+  const uint32_t n_entries = manifest->n_entries, n_modules = manifest->n_modules;
+  // The plan copied what it needs from the manifest.
+  mem.Release(manifest);
+  mem.Release(entries);
   PT_LOG("load: pid=%d file=%s bytes=%zd parse=ok entries=%u mods=%u jobs=%llu/%llu io_ms=%llu",
-         getpid(), Basename(g_file), n, manifest->n_entries, manifest->n_modules,
+         getpid(), Basename(g_file), n, n_entries, n_modules,
          (unsigned long long)g_plan.counters().jobs_light,
          (unsigned long long)g_plan.counters().jobs_heavy, (unsigned long long)(g_io_ns / 1000000));
-  // The hook may look at the plan from here on; auto mode stops recording.
+  // The hook may look at the plan from here on; auto mode stops recording and its
+  // log is not needed any more.
   __atomic_store_n(&g_record_on, 0, __ATOMIC_RELEASE);
+  DropLog();
   __atomic_store_n(&g_plan_on, 1, __ATOMIC_RELEASE);
 
-  g_tc = g_tc_instance();
-  g_shadow = g_shadow_instance();
   int started = 0;
   for (int w = 0; w < g_cfg.threads; ++w) {
     pthread_attr_t attr;
@@ -606,6 +681,11 @@ int ReplayLoop(bool auto_mode) {
         g_plan.CloseScan();
         Futex(g_plan.gen_word(), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr);
         scanning = false;
+        char table[256];
+        TableText(table, sizeof(table));
+        PT_LOG("scan: pid=%d up=%lldms scans=%llu scan_ms=%llu %s", getpid(),
+               static_cast<long long>(UpMs()), (unsigned long long)g_scans,
+               (unsigned long long)(g_scan_ns / 1000000), table);
       }
     }
     if (!scanning && g_plan.Finished()) break;
@@ -628,46 +708,53 @@ int ReplayLoop(bool auto_mode) {
     PT_LOG("load: pid=%d no recorded module matched; %s removed, the next start records", getpid(),
            Basename(g_file));
   }
-  return 0;
+  return 0;  // mem empties the jobs and their hash (they stay mapped)
 }
 
-void* ControlMain(void*) {
-  BlockAsyncSignals();
-  prctl(PR_SET_NAME, "modavd-pt", 0, 0, 0);
-  setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), g_cfg.nice);
-  // The name ART gives the process arrives a little after the first translations.
-  char manifest_name[224];
+void RunControl() {
+  // The process name ART gives this process arrives only after the first
+  // translations: until then /proc/self/cmdline still says what zygote's said
+  // ("zygote64"). Wait for it; the package initialize() was given is the base.
+  char cmdline[256] = {};
+  const char* name_from = "cmdline";
   bool named = false;
   for (int i = 0; i < 200 && !named; ++i) {
-    named = ProcessName(g_proc, sizeof(g_proc)) && ManifestName(g_proc, manifest_name, sizeof(manifest_name));
+    ReadCmdline(cmdline, sizeof(cmdline));
+    named = ProcessNameFor(g_pkg, cmdline, g_zygote_cmdline, g_proc, sizeof(g_proc));
+    if (__atomic_load_n(&g_stopping, __ATOMIC_ACQUIRE) != 0) return;
     if (!named) SleepMs(50);
-    if (__atomic_load_n(&g_stopping, __ATOMIC_ACQUIRE) != 0) return nullptr;
   }
   if (!named) {
-    PT_LOG("start: pid=%d no process name after 10 s; stopped", getpid());
-    __atomic_store_n(&g_record_on, 0, __ATOMIC_RELEASE);
-    return nullptr;
+    // Not renamed after 10 s: the package's own file, i.e. the main process's.
+    snprintf(g_proc, sizeof(g_proc), "%s", g_pkg);
+    name_from = "package";
+  }
+  char manifest_name[224];
+  if (!ManifestName(g_proc, manifest_name, sizeof(manifest_name))) {
+    PT_LOG("start: pid=%d process name '%s' makes no file name; stopped", getpid(), g_proc);
+    return;
   }
   snprintf(g_file, sizeof(g_file), "%s/%s", g_dir, manifest_name);
+  g_tc = g_tc_instance();
+  g_shadow = g_shadow_instance();
   g_table = static_cast<ModuleTable*>(MapZeroed(sizeof(ModuleTable)));
+  g_scratch = static_cast<ScanScratch*>(MapZeroed(sizeof(ScanScratch)));
   const int tmode = *reinterpret_cast<const int*>(g_base + kOffModeVar);
-  PT_LOG("start: pid=%d proc=%s mode=%s file=%s translation_mode=%d", getpid(), g_proc,
-         ModeName(g_mode), g_file, tmode);
-  if (g_table == nullptr) {
-    __atomic_store_n(&g_record_on, 0, __ATOMIC_RELEASE);
-    return nullptr;
+  PT_LOG("start: pid=%d proc=%s name_from=%s cmdline=%s mode=%s file=%s translation_mode=%d", getpid(),
+         g_proc, name_from, cmdline, ModeName(g_mode), g_file, tmode);
+  if (g_table == nullptr || g_scratch == nullptr) {
+    PT_LOG("start: pid=%d no memory for the module table; stopped", getpid());
+    return;
   }
   Mode mode = g_mode;
   if (mode == kModeReplay || mode == kModeAuto) {
     if (tmode != kModeTwoGear) {
       PT_LOG("start: pid=%d translation mode %d is not two-gear; not replaying", getpid(), tmode);
-      if (mode == kModeReplay) return nullptr;
-      mode = kModeRecord;
+      if (mode == kModeReplay) return;
     } else if (ReplayLoop(mode == kModeAuto) == 0) {
-      __atomic_store_n(&g_record_on, 0, __ATOMIC_RELEASE);
-      return nullptr;
+      return;
     } else if (mode == kModeReplay) {
-      return nullptr;
+      return;
     }
     mode = kModeRecord;
   }
@@ -675,6 +762,24 @@ void* ControlMain(void*) {
     // auto mode turned to recording late: the log has been filling all along.
     RecordLoop();
   }
+}
+
+void* ControlMain(void*) {
+  BlockAsyncSignals();
+  prctl(PR_SET_NAME, "modavd-pt", 0, 0, 0);
+  setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), g_cfg.nice);
+  RunControl();
+  // However it ended: nothing records any more, and what was the control thread's
+  // goes back. The log stays mapped (a hook may still be in it); its pages go.
+  __atomic_store_n(&g_record_on, 0, __ATOMIC_RELEASE);
+  DropLog();
+  free(g_maps);
+  g_maps = nullptr;
+  g_maps_cap = 0;
+  if (g_table != nullptr) munmap(g_table, sizeof(ModuleTable));
+  if (g_scratch != nullptr) munmap(g_scratch, sizeof(ScanScratch));
+  g_table = nullptr;
+  g_scratch = nullptr;
   return nullptr;
 }
 
@@ -820,10 +925,13 @@ extern "C" __attribute__((visibility("hidden"))) int modavd_pt_install(void) {
     return 0;
   }
   const int atfork_rc = pthread_atfork(&AtforkPrepare, &AtforkParent, &AtforkChild);
+  // What an app process's cmdline says until ART renames it (inherited from here).
+  ReadCmdline(g_zygote_cmdline, sizeof(g_zygote_cmdline));
   __atomic_store_n(&g_installed, 1, __ATOMIC_RELEASE);
-  PT_LOG("install: ok pid=%d base=%p next=original probes=%d atfork=%d (inactive until a process is enabled)",
+  PT_LOG("install: ok pid=%d base=%p next=original probes=%d atfork=%d zygote=%s (inactive until a "
+         "process is enabled)",
          static_cast<int>(getpid()), reinterpret_cast<void*>(tr.base),
-         static_cast<int>(sizeof(kPtProbes) / sizeof(kPtProbes[0])), atfork_rc);
+         static_cast<int>(sizeof(kPtProbes) / sizeof(kPtProbes[0])), atfork_rc, g_zygote_cmdline);
   return 1;
 }
 
@@ -883,6 +991,8 @@ extern "C" __attribute__((visibility("default"))) int modavd_pt_on_initialize(co
       return 0;
     }
     g_log.Init(static_cast<Event*>(log), kLogCapacity);
+    g_log_mem = log;
+    g_log_bytes = sizeof(Event) * kLogCapacity;
     // auto records from the start too: if the manifest turns out to be unusable the
     // recording has the whole start-up.
     __atomic_store_n(&g_record_on, 1, __ATOMIC_RELEASE);

@@ -76,6 +76,57 @@ constexpr int kMaxThreads = 4;
 // keep a core), two from four cores up.
 inline int DefaultThreads(int online_cpus) { return online_cpus >= 4 ? 2 : 1; }
 
+// Is this still the command line the process inherited from zygote? ART renames an
+// app process only after the native bridge's initialize(): /proc/self/cmdline says
+// what zygote's said ("zygote64") until the nice name is set, then
+// "<pre-initialized>" for a moment in ActivityThread.main, then the process name.
+// zygote_cmdline: what it said in zygote itself (empty when unknown).
+inline bool NotNamedYet(const char* cmdline, const char* zygote_cmdline) {
+  if (cmdline == nullptr || cmdline[0] == '\0' || cmdline[0] == '<') return true;
+  if (zygote_cmdline != nullptr && zygote_cmdline[0] != '\0' && strcmp(cmdline, zygote_cmdline) == 0) {
+    return true;
+  }
+  static const char* const kInherited[] = {
+      "zygote", "zygote64", "zygote32", "usap32", "usap64", "app_process", "app_process32",
+      "app_process64", "/system/bin/app_process", "/system/bin/app_process32",
+      "/system/bin/app_process64",
+  };
+  for (const char* k : kInherited) {
+    if (strcmp(cmdline, k) == 0) return true;
+  }
+  return false;
+}
+
+// The process name a manifest is kept under, from the package initialize() was given
+// (never from zygote's name): the package itself for the main process,
+// "<package>:<service>" for a service process of it, and "<package>:<name>" when ART
+// named the process something that does not start with the package. False while
+// cmdline is still the inherited one (NotNamedYet) or when the name does not fit.
+inline bool ProcessNameFor(const char* package, const char* cmdline, const char* zygote_cmdline,
+                           char* out, size_t cap) {
+  if (package == nullptr || package[0] == '\0' || out == nullptr || cap == 0) return false;
+  if (NotNamedYet(cmdline, zygote_cmdline)) return false;
+  const size_t p = strlen(package);
+  const size_t c = strlen(cmdline);
+  size_t need;
+  if (strcmp(cmdline, package) == 0) {
+    need = p;
+    if (need + 1 > cap) return false;
+    memcpy(out, package, p + 1);
+  } else if (c > p + 1 && strncmp(cmdline, package, p) == 0 && cmdline[p] == ':') {
+    need = c;
+    if (need + 1 > cap) return false;
+    memcpy(out, cmdline, c + 1);
+  } else {
+    need = p + 1 + c;
+    if (need + 1 > cap) return false;
+    memcpy(out, package, p);
+    out[p] = ':';
+    memcpy(out + p + 1, cmdline, c + 1);
+  }
+  return true;
+}
+
 // The manifest's file name: the process name with anything but [A-Za-z0-9._-]
 // turned into '_' (":remote" processes of the same package get their own file).
 // False when the name is empty or does not fit.

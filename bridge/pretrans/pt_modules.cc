@@ -3,6 +3,8 @@
 
 #include <string.h>
 
+#include <algorithm>
+
 namespace modavd_pt {
 
 namespace {
@@ -44,11 +46,6 @@ void Spaces(const char*& p, const char* end) {
   while (p < end && *p == ' ') ++p;
 }
 
-template <class T>
-bool ReadT(ReadFn read, void* ctx, uint64_t addr, T* out) {
-  return read(ctx, addr, out, sizeof(T));
-}
-
 uint16_t U16(const uint8_t* p) { uint16_t v; memcpy(&v, p, 2); return v; }
 uint32_t U32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 uint64_t U64(const uint8_t* p) { uint64_t v; memcpy(&v, p, 8); return v; }
@@ -86,10 +83,12 @@ bool ParseMapsLine(const char* line, size_t len, MapsLine* out) {
   p += 4;
   if (!Skip(p, end, ' ') || !Hex(p, end, &m.offset) || !Skip(p, end, ' ')) return false;
   if (!Hex(p, end, &dev_major) || !Skip(p, end, ':') || !Hex(p, end, &dev_minor)) return false;
+  if (dev_major > 0xffffffffull || dev_minor > 0xffffffffull) return false;
   if (!Skip(p, end, ' ')) return false;
   // The inode is decimal.
   int digits = 0;
   while (p < end && *p >= '0' && *p <= '9') {
+    if (digits >= 20) return false;
     inode = inode * 10 + static_cast<uint64_t>(*p - '0');
     ++p;
     ++digits;
@@ -101,29 +100,29 @@ bool ParseMapsLine(const char* line, size_t len, MapsLine* out) {
   while (m.path_len > 0 && (m.path[m.path_len - 1] == '\r' || m.path[m.path_len - 1] == ' ')) {
     --m.path_len;
   }
-  (void)inode;
+  m.dev = (dev_major << 32) | dev_minor;
+  m.inode = inode;
   *out = m;
   return true;
 }
 
-bool ReadArm64Elf(ReadFn read, void* ctx, uint64_t header_addr, ElfInfo* out) {
+ElfVerdict ParseArm64Elf(ImageReadFn read, void* ctx, ElfImage* out) {
   uint8_t eh[64];
-  if (!read(ctx, header_addr, eh, sizeof(eh))) return false;
-  if (eh[0] != 0x7f || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F') return false;
-  if (eh[4] != 2 || eh[5] != 1) return false;  // ELFCLASS64, little-endian
-  if (U16(eh + 16) != kEtDyn || U16(eh + 18) != kEmAarch64) return false;
+  if (!read(ctx, 0, eh, sizeof(eh))) return kElfUnreadable;
+  if (eh[0] != 0x7f || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F') return kElfNotElf;
+  if (eh[4] != 2 || eh[5] != 1) return kElfNotArm64;  // ELFCLASS64, little-endian
+  if (U16(eh + 16) != kEtDyn || U16(eh + 18) != kEmAarch64) return kElfNotArm64;
   const uint64_t phoff = U64(eh + 32);
   const uint16_t phentsize = U16(eh + 54);
   const uint16_t phnum = U16(eh + 56);
-  if (phentsize != 56 || phnum == 0 || phnum > kMaxPhdrs || phoff > 0x10000) return false;
+  if (phentsize != 56 || phnum == 0 || phnum > kMaxPhdrs || phoff > 0x10000) return kElfNotArm64;
   uint8_t ph[kMaxPhdrs * 56];
-  if (!read(ctx, header_addr + phoff, ph, static_cast<size_t>(phnum) * 56)) return false;
+  if (!read(ctx, phoff, ph, static_cast<size_t>(phnum) * 56)) return kElfNotArm64;
 
-  ElfInfo info = {};
+  ElfImage img = {};
   bool have_first = false;
-  uint64_t first_vaddr = 0;
-  uint64_t note_vaddr = 0, note_size = 0;
-  info.exec_lo = ~uint64_t{0};
+  uint64_t note_offset = 0, note_size = 0;
+  img.exec_lo = ~uint64_t{0};
   for (int i = 0; i < phnum; ++i) {
     const uint8_t* q = ph + i * 56;
     const uint32_t type = U32(q), flags = U32(q + 4);
@@ -132,28 +131,29 @@ bool ReadArm64Elf(ReadFn read, void* ctx, uint64_t header_addr, ElfInfo* out) {
     if (type == kPtLoad) {
       if (offset == 0 && !have_first) {
         have_first = true;
-        first_vaddr = vaddr;
+        img.first_vaddr = vaddr;
       }
       if ((flags & kPfX) != 0) {
-        if (info.n_exec >= kMaxExecSegs || memsz == 0 || filesz > memsz) return false;
-        info.exec[info.n_exec++] = {vaddr, filesz, memsz};
-        if (vaddr < info.exec_lo) info.exec_lo = vaddr;
-        if (vaddr + memsz > info.exec_hi) info.exec_hi = vaddr + memsz;
+        if (img.n_exec >= kMaxExecSegs || memsz == 0 || filesz > memsz) return kElfNotArm64;
+        // A segment is mapped page by page: its address and file offset must agree
+        // within the page, or no mapping of the file can hold it.
+        if (((vaddr ^ offset) & (kPage - 1)) != 0) return kElfNotArm64;
+        img.exec[img.n_exec++] = {vaddr, offset, filesz, memsz};
+        if (vaddr < img.exec_lo) img.exec_lo = vaddr;
+        if (vaddr + memsz > img.exec_hi) img.exec_hi = vaddr + memsz;
       }
     } else if (type == kPtNote && note_size == 0) {
-      note_vaddr = vaddr;
+      note_offset = offset;
       note_size = filesz;
     }
   }
-  // The header must sit at file offset 0 of a PT_LOAD, page-aligned in memory.
-  if (!have_first || info.n_exec == 0 || (first_vaddr & (kPage - 1)) != 0) return false;
-  if ((header_addr & (kPage - 1)) != 0 || header_addr < first_vaddr) return false;
-  info.load_bias = header_addr - first_vaddr;
-  if (info.exec_hi > 0xffffffffull) return false;  // entries store 32-bit offsets
+  // The header must sit at file offset 0 of a page-aligned PT_LOAD.
+  if (!have_first || img.n_exec == 0 || (img.first_vaddr & (kPage - 1)) != 0) return kElfNotArm64;
+  if (img.exec_hi > 0xffffffffull) return kElfNotArm64;  // entries store 32-bit offsets
 
   if (note_size >= 16 && note_size <= 4096) {
     uint8_t notes[4096];
-    if (read(ctx, info.load_bias + note_vaddr, notes, note_size)) {
+    if (read(ctx, note_offset, notes, note_size)) {
       size_t at = 0;
       while (at + 12 <= note_size) {
         const uint32_t namesz = U32(notes + at), descsz = U32(notes + at + 4),
@@ -164,16 +164,16 @@ bool ReadArm64Elf(ReadFn read, void* ctx, uint64_t header_addr, ElfInfo* out) {
         if (namesz > 4096 || descsz > 4096 || next > note_size) break;
         if (type == kNtGnuBuildId && namesz == 4 && memcmp(notes + name_at, "GNU", 4) == 0 &&
             descsz > 0 && descsz <= kMaxBuildId) {
-          memcpy(info.build_id, notes + desc_at, descsz);
-          info.build_id_len = descsz;
+          memcpy(img.build_id, notes + desc_at, descsz);
+          img.build_id_len = descsz;
           break;
         }
         at = next;
       }
     }
   }
-  *out = info;
-  return true;
+  *out = img;
+  return kElfArm64;
 }
 
 const Module* ModuleTable::Find(uint64_t pc) const {
@@ -195,23 +195,86 @@ const Module* ModuleTable::FindIdentity(const ModuleId& id) const {
 
 namespace {
 
-struct Lines {
-  static constexpr int kMax = 16384;
-  MapsLine l[kMax];
-  int n;
+// The ELF image of a mapped file: reads relative to the file offset of its header.
+struct FileImage {
+  const ScanEnv* env;
+  const char* path;
+  uint64_t base;
 };
 
-// Is [begin, end) covered by executable mappings of this path?
-bool CoveredExec(const Lines& lines, const char* path, size_t path_len, uint64_t begin,
-                 uint64_t end) {
-  uint64_t at = begin;
-  // maps is sorted by address; walk forward from the line containing `at`.
-  for (int i = 0; i < lines.n && at < end; ++i) {
-    const MapsLine& l = lines.l[i];
-    if (l.end <= at || l.start > at) continue;
-    if (!l.x || !l.r || l.path_len != path_len || memcmp(l.path, path, path_len) != 0) {
-      return false;
+bool ReadFileImage(void* ctx, uint64_t offset, void* buf, size_t len) {
+  const auto* f = static_cast<const FileImage*>(ctx);
+  if (offset > ~uint64_t{0} - f->base) return false;
+  return f->env->read(f->env->read_ctx, f->path, f->base + offset, buf, len);
+}
+
+uint32_t CacheSlot(uint64_t dev, uint64_t inode, uint64_t offset, uint64_t path_hash) {
+  uint64_t h = path_hash;
+  h = (h ^ dev) * 0x9e3779b97f4a7c15ull;
+  h = (h ^ inode) * 0x9e3779b97f4a7c15ull;
+  h = (h ^ offset) * 0x9e3779b97f4a7c15ull;
+  return static_cast<uint32_t>(h >> 40) & (ScanScratch::kCacheSlots - 1);
+}
+
+// What the file behind this candidate line says, from the cache or read now.
+// Unreadable files are not cached: they are tried again on the next scan.
+ElfVerdict Header(ScanScratch* s, const ScanEnv& env, const MapsLine& l, const char* path,
+                  ModuleTable* table, ElfImage* out) {
+  const uint64_t path_hash = Fnv1a64(reinterpret_cast<const uint8_t*>(path), l.path_len);
+  const bool cacheable = l.inode != 0;
+  int empty = -1;
+  if (cacheable) {
+    uint32_t at = CacheSlot(l.dev, l.inode, l.offset, path_hash);
+    for (int probe = 0; probe < ScanScratch::kCacheSlots; ++probe) {
+      ScanScratch::CachedHeader& c = s->cache[at];
+      if (c.verdict == 0) {
+        empty = static_cast<int>(at);
+        break;
+      }
+      if (c.dev == l.dev && c.inode == l.inode && c.offset == l.offset && c.path_hash == path_hash) {
+        const ElfVerdict v = static_cast<ElfVerdict>(c.verdict - 1);
+        if (v == kElfArm64) *out = c.image;
+        return v;
+      }
+      at = (at + 1) & (ScanScratch::kCacheSlots - 1);
     }
+  }
+  ++table->header_reads;
+  FileImage file = {&env, path, l.offset};
+  ElfImage image;
+  const ElfVerdict v = ParseArm64Elf(&ReadFileImage, &file, &image);
+  if (v == kElfUnreadable) return v;
+  if (empty >= 0 && s->cache_used < ScanScratch::kCacheFill) {
+    ScanScratch::CachedHeader& c = s->cache[empty];
+    c.dev = l.dev;
+    c.inode = l.inode;
+    c.offset = l.offset;
+    c.path_hash = path_hash;
+    if (v == kElfArm64) c.image = image;
+    c.verdict = static_cast<uint32_t>(v) + 1;
+    ++s->cache_used;
+  }
+  if (v == kElfArm64) *out = image;
+  return v;
+}
+
+// Is [begin, end) mapped, readable, from this file, with `file_offset` at `begin`
+// and the file offsets running on with the addresses?
+bool Covered(const ScanScratch& s, const char* path, size_t path_len, uint64_t begin, uint64_t end,
+             uint64_t file_offset) {
+  // The first line that ends past `begin` (the lines are sorted by address).
+  int lo = 0, hi = s.n_lines;
+  while (lo < hi) {
+    const int mid = lo + (hi - lo) / 2;
+    if (s.lines[mid].end <= begin) lo = mid + 1;
+    else hi = mid;
+  }
+  uint64_t at = begin;
+  for (int i = lo; i < s.n_lines && at < end; ++i) {
+    const MapsLine& l = s.lines[i];
+    if (l.start > at) return false;  // a hole
+    if (!l.r || l.path_len != path_len || memcmp(l.path, path, path_len) != 0) return false;
+    if (l.offset + (at - l.start) != file_offset + (at - begin)) return false;
     at = l.end;
   }
   return at >= end;
@@ -219,23 +282,33 @@ bool CoveredExec(const Lines& lines, const char* path, size_t path_len, uint64_t
 
 }  // namespace
 
-void ScanModules(const char* maps, size_t len, ReadFn read, void* read_ctx, StatFn stat,
-                 void* stat_ctx, ModuleTable* table) {
-  // Big: kept off the (small) thread stack. One caller at a time.
-  static Lines lines;
-  lines.n = 0;
+void ScanModules(const char* maps, size_t len, const ScanEnv& env, ScanScratch* s,
+                 ModuleTable* table) {
+  s->n_lines = 0;
   table->n = 0;
-  table->candidates = table->not_elf = table->not_arm64 = table->unmapped_exec = 0;
-  table->stat_failed = table->duplicates = table->overflow = 0;
+  table->candidates = table->unreadable = table->not_elf = table->not_arm64 = 0;
+  table->unmapped_exec = table->not_guest_exec = table->stat_failed = 0;
+  table->duplicates = table->overflow = table->header_reads = 0;
+  bool sorted = true;
+  uint64_t prev_end = 0;
   for (size_t at = 0; at < len;) {
     const char* nl = static_cast<const char*>(memchr(maps + at, '\n', len - at));
     const size_t line_len = nl != nullptr ? static_cast<size_t>(nl - (maps + at)) : len - at;
     MapsLine l;
-    if (lines.n < Lines::kMax && ParseMapsLine(maps + at, line_len, &l)) lines.l[lines.n++] = l;
+    if (s->n_lines < ScanScratch::kMaxLines && ParseMapsLine(maps + at, line_len, &l)) {
+      if (l.start < prev_end) sorted = false;
+      prev_end = l.end;
+      s->lines[s->n_lines++] = l;
+    }
     at += line_len + 1;
   }
-  for (int i = 0; i < lines.n; ++i) {
-    const MapsLine& l = lines.l[i];
+  // The kernel lists maps in address order; anything else is put in order.
+  if (!sorted) {
+    std::sort(s->lines, s->lines + s->n_lines,
+              [](const MapsLine& a, const MapsLine& b) { return a.start < b.start; });
+  }
+  for (int i = 0; i < s->n_lines; ++i) {
+    const MapsLine& l = s->lines[i];
     if (!l.r || l.path_len == 0 || l.path[0] != '/' || l.path_len > kMaxPath) continue;
     // Shared objects, and the libraries an APK carries uncompressed.
     if (!EndsWith(l.path, l.path_len, ".so") && !EndsWith(l.path, l.path_len, ".apk")) continue;
@@ -244,7 +317,7 @@ void ScanModules(const char* maps, size_t len, ReadFn read, void* read_ctx, Stat
     const bool apk = EndsWith(l.path, l.path_len, ".apk");
     if (!apk && l.offset != 0) continue;
     if (apk && i > 0) {
-      const MapsLine& prev = lines.l[i - 1];
+      const MapsLine& prev = s->lines[i - 1];
       if (prev.end == l.start && prev.path_len == l.path_len &&
           memcmp(prev.path, l.path, l.path_len) == 0 &&
           prev.offset + (prev.end - prev.start) == l.offset) {
@@ -252,42 +325,68 @@ void ScanModules(const char* maps, size_t len, ReadFn read, void* read_ctx, Stat
       }
     }
     if (Contains(l.path, l.path_len, " (deleted)")) continue;
-    uint8_t magic[4];
     ++table->candidates;
-    if (!read(read_ctx, l.start, magic, 4) || magic[0] != 0x7f || magic[1] != 'E' ||
-        magic[2] != 'L' || magic[3] != 'F') {
-      ++table->not_elf;
-      continue;
+    char path[kMaxPath + 1];
+    memcpy(path, l.path, l.path_len);
+    path[l.path_len] = '\0';
+    ElfImage img = {};
+    switch (Header(s, env, l, path, table, &img)) {
+      case kElfArm64:
+        break;
+      case kElfUnreadable:
+        ++table->unreadable;
+        continue;
+      case kElfNotElf:
+        ++table->not_elf;
+        continue;
+      case kElfNotArm64:
+        ++table->not_arm64;
+        continue;
     }
-    ElfInfo info;
-    if (!ReadArm64Elf(read, read_ctx, l.start, &info)) {
-      ++table->not_arm64;
-      continue;
-    }
-    Module mod = {};
-    bool ok = true;
-    for (int k = 0; k < info.n_exec; ++k) {
-      const uint64_t begin = info.load_bias + info.exec[k].vaddr;
-      const uint64_t file_end = begin + info.exec[k].filesz;
-      mod.exec_begin[k] = begin;
-      mod.exec_end[k] = info.load_bias + info.exec[k].vaddr + info.exec[k].memsz;
-      if (!CoveredExec(lines, l.path, l.path_len, begin & ~(kPage - 1), file_end)) ok = false;
-    }
-    if (!ok) {
+    // This line holds the ELF header: the PT_LOAD at file offset 0 starts here.
+    if ((l.start & (kPage - 1)) != 0 || l.start < img.first_vaddr) {
       ++table->unmapped_exec;
       continue;
     }
-    mod.n_exec = info.n_exec;
-    mod.load_bias = info.load_bias;
-    memcpy(mod.id.path, l.path, l.path_len);
-    mod.id.path[l.path_len] = '\0';
+    const uint64_t bias = l.start - img.first_vaddr;
+    Module mod = {};
+    bool covered = true;
+    for (int k = 0; k < img.n_exec; ++k) {
+      const ElfImage::Seg& seg = img.exec[k];
+      const uint64_t begin = bias + seg.vaddr;
+      const uint64_t page = begin & ~(kPage - 1);
+      mod.exec_begin[k] = begin;
+      mod.exec_end[k] = begin + seg.memsz;
+      // From the page the segment starts in to the end of its file contents, at the
+      // file offsets the header gives (ELF header at l.offset in the file).
+      if (!Covered(*s, l.path, l.path_len, page, begin + seg.filesz, l.offset + seg.offset - (begin - page))) {
+        covered = false;
+      }
+    }
+    if (!covered) {
+      ++table->unmapped_exec;
+      continue;
+    }
+    bool guest_exec = true;
+    for (int k = 0; k < img.n_exec; ++k) {
+      if (img.exec[k].filesz != 0 && !env.exec(env.exec_ctx, bias + img.exec[k].vaddr, img.exec[k].filesz)) {
+        guest_exec = false;
+      }
+    }
+    if (!guest_exec) {
+      ++table->not_guest_exec;
+      continue;
+    }
+    mod.n_exec = img.n_exec;
+    mod.load_bias = bias;
+    memcpy(mod.id.path, path, l.path_len + 1);
     mod.id.path_len = static_cast<uint32_t>(l.path_len);
     mod.id.file_offset = l.offset;
-    memcpy(mod.id.build_id, info.build_id, info.build_id_len);
-    mod.id.build_id_len = info.build_id_len;
-    mod.id.exec_lo = info.exec_lo;
-    mod.id.exec_hi = info.exec_hi;
-    if (!stat(stat_ctx, mod.id.path, &mod.id.file_size, &mod.id.mtime_ns)) {
+    memcpy(mod.id.build_id, img.build_id, img.build_id_len);
+    mod.id.build_id_len = img.build_id_len;
+    mod.id.exec_lo = img.exec_lo;
+    mod.id.exec_hi = img.exec_hi;
+    if (!env.stat(env.stat_ctx, mod.id.path, &mod.id.file_size, &mod.id.mtime_ns)) {
       ++table->stat_failed;
       continue;
     }

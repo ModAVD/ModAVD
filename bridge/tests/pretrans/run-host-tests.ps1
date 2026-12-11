@@ -34,7 +34,7 @@ if (-not $OutDir) { $OutDir = Join-Path ([IO.Path]::GetTempPath()) 'modavd-pt-te
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
 $core = @('pt_format.cc', 'pt_modules.cc', 'pt_record.cc', 'pt_plan.cc') | ForEach-Object { Join-Path $pt $_ }
-$tests = @('format_test', 'modules_test', 'record_test', 'plan_test', 'config_test')
+$tests = @('format_test', 'modules_test', 'record_test', 'plan_test', 'config_test', 'io_test')
 if ($Only) {
   $want = $Only -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
   $unknown = $want | Where-Object { $tests -notcontains $_ }

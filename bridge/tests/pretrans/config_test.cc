@@ -81,6 +81,52 @@ PT_TEST(manifest_name) {
   CHECK(!ManifestName("0123456789012345678901234567890123456789012345678901234567890", out, sizeof(out)));
 }
 
+// The merged run on the device: the control thread started 28 ms after initialize(),
+// while cmdline still said "zygote64", and every process of the package (main,
+// :GP7Service, :GP7Worker, :pushcore) would have written zygote64.ptm.
+PT_TEST(process_name) {
+  const char* pkg = "com.hypergryph.arknights";
+  char out[224];
+  // Still zygote's, or ART's placeholder: not yet.
+  for (const char* early : {"zygote64", "zygote", "usap64", "<pre-initialized>", "", "app_process64"}) {
+    CHECK(NotNamedYet(early, "zygote64"));
+    CHECK(!ProcessNameFor(pkg, early, "zygote64", out, sizeof(out)));
+  }
+  CHECK(NotNamedYet("main_zygote", "main_zygote"));  // whatever zygote itself was called
+  CHECK(!NotNamedYet("main_zygote", "zygote64"));
+  CHECK(NotNamedYet(nullptr, nullptr));
+  CHECK(!NotNamedYet(pkg, nullptr));
+  // Named: the package from initialize() is the base.
+  CHECK(ProcessNameFor(pkg, pkg, "zygote64", out, sizeof(out)));
+  CHECK(strcmp(out, pkg) == 0);
+  CHECK(ProcessNameFor(pkg, "com.hypergryph.arknights:GP7Service", "zygote64", out, sizeof(out)));
+  CHECK(strcmp(out, "com.hypergryph.arknights:GP7Service") == 0);
+  CHECK(ProcessNameFor(pkg, "com.other.app", "", out, sizeof(out)));
+  CHECK(strcmp(out, "com.hypergryph.arknights:com.other.app") == 0);
+  CHECK(ProcessNameFor(pkg, "com.hypergryph.arknights.remote", "", out, sizeof(out)));
+  CHECK(strcmp(out, "com.hypergryph.arknights:com.hypergryph.arknights.remote") == 0);
+  // Does not fit, or no package.
+  char small[25];
+  CHECK(ProcessNameFor(pkg, pkg, "", small, sizeof(small)));
+  CHECK(!ProcessNameFor(pkg, "com.hypergryph.arknights:x", "", small, sizeof(small)));
+  CHECK(!ProcessNameFor(pkg, "other", "", small, sizeof(small)));
+  CHECK(!ProcessNameFor("", pkg, "", out, sizeof(out)));
+  CHECK(!ProcessNameFor(nullptr, pkg, "", out, sizeof(out)));
+  // Every process of the package gets a file of its own, none is zygote's.
+  std::vector<std::string> files;
+  for (const char* p : {"com.hypergryph.arknights", "com.hypergryph.arknights:GP7Service",
+                        "com.hypergryph.arknights:GP7Worker", "com.hypergryph.arknights:pushcore"}) {
+    char file[224];
+    CHECK(ProcessNameFor(pkg, p, "zygote64", out, sizeof(out)));
+    CHECK(ManifestName(out, file, sizeof(file)));
+    CHECK(strncmp(file, pkg, strlen(pkg)) == 0);
+    for (const std::string& f : files) CHECK(f != file);
+    files.push_back(file);
+  }
+  CHECK(files[0] == "com.hypergryph.arknights.ptm");
+  CHECK(files[1] == "com.hypergryph.arknights_GP7Service.ptm");
+}
+
 namespace {
 
 std::vector<uint8_t> ReadFile(const std::string& path) {

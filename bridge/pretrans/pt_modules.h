@@ -1,14 +1,23 @@
 /* Copyright 2026 qiyinxi. SPDX-License-Identifier: AGPL-3.0-or-later. */
 // Which arm64 ELF modules are mapped in this process, and where their code is:
-// /proc/self/maps parsing and ELF header parsing, both pure. The guest runs in the
-// same address space as the translator, so a guest module's headers are read
-// straight from memory; the caller supplies a `read` that cannot fault (on the
-// device: process_vm_readv on our own pid) because the guest linker maps and
-// unmaps temporary header pages while it loads.
+// /proc/self/maps parsing and ELF header parsing, both pure.
 //
-// A module is accepted only when every executable PT_LOAD it declares is actually
-// mapped executable from the same file at the address the header implies. That
-// rejects the linker's temporary header mappings and half-loaded modules.
+// The headers are read from the mapped FILE (the path and file offset maps gives),
+// not from memory: the guest linker maps and unmaps temporary header pages while it
+// loads, and the file does not change under us. The caller supplies the reads (on the
+// device: open + pread, which cannot fault). What a file says is cached per (device,
+// inode, path, file offset) in the scan scratch, so a scan only opens files it has
+// not looked at before.
+//
+// A module is accepted only when
+//   - every executable PT_LOAD it declares is mapped, readable, from the same file
+//     at the address AND the file offset the header implies, and
+//   - the translator treats that code as executable guest code (`exec`: on the
+//     device GuestMapShadow::IsExecutable).
+// ndk_translation maps guest code without PROT_EXEC on the host (maps shows it
+// r--p), so the host permission says nothing about it; the translator's own bitmap
+// does. Together this rejects the linker's temporary header mappings, other
+// read-only mappings of the same file and half-loaded modules.
 #ifndef MODAVD_BRIDGE_PRETRANS_PT_MODULES_H_
 #define MODAVD_BRIDGE_PRETRANS_PT_MODULES_H_
 
@@ -21,6 +30,8 @@ namespace modavd_pt {
 
 struct MapsLine {
   uint64_t start, end, offset;
+  uint64_t dev;    // major << 32 | minor
+  uint64_t inode;
   bool r, w, x;
   const char* path;  // points into the parsed text, not NUL-terminated
   size_t path_len;
@@ -31,23 +42,51 @@ bool ParseMapsLine(const char* line, size_t len, MapsLine* out);
 
 constexpr int kMaxExecSegs = 4;
 
-struct ElfInfo {
-  uint64_t load_bias;   // runtime address = load_bias + ELF vaddr
+// What an arm64 shared object's headers say, wherever it is mapped.
+struct ElfImage {
+  uint64_t first_vaddr;  // vaddr of the PT_LOAD at file offset 0 (it holds the ELF header)
   int n_exec;
   struct Seg {
-    uint64_t vaddr, filesz, memsz;
+    uint64_t vaddr, offset, filesz, memsz;  // offset: in the file, from the ELF header
   } exec[kMaxExecSegs];
   uint64_t exec_lo, exec_hi;  // ELF vaddrs: lowest and one past the highest exec byte
   uint8_t build_id[kMaxBuildId];
   uint32_t build_id_len;
 };
 
-// read(addr, buf, len): true and the bytes, or false (never faults).
-using ReadFn = bool (*)(void* ctx, uint64_t addr, void* buf, size_t len);
+enum ElfVerdict {
+  kElfArm64 = 0,    // an arm64 ET_DYN we can use
+  kElfUnreadable,   // the first 64 bytes could not be read
+  kElfNotElf,       // no ELF magic
+  kElfNotArm64,     // an ELF, but not ours (x86-64, ET_EXEC, malformed, unreadable headers)
+};
 
-// Parses the arm64 ET_DYN ELF whose header is mapped at header_addr. False for
-// anything else (host x86-64 libraries included), or when a read fails.
-bool ReadArm64Elf(ReadFn read, void* ctx, uint64_t header_addr, ElfInfo* out);
+// read(ctx, offset, buf, len): len bytes at `offset` bytes past the ELF header;
+// false when they are not all there. Never faults.
+using ImageReadFn = bool (*)(void* ctx, uint64_t offset, void* buf, size_t len);
+
+// Parses the ELF read through `read`; *out only for kElfArm64.
+ElfVerdict ParseArm64Elf(ImageReadFn read, void* ctx, ElfImage* out);
+
+// What a scan needs from the device.
+//   read(path, offset, buf, len): bytes of the mapped file `path` (NUL-terminated, as
+//     maps names it) at file offset `offset`; false when they cannot all be read.
+//     Never faults.
+//   stat(path): size and mtime; false when the file is gone.
+//   exec(addr, len): does the translator treat every page of [addr, addr + len) as
+//     executable guest code.
+using FileReadFn = bool (*)(void* ctx, const char* path, uint64_t offset, void* buf, size_t len);
+using StatFn = bool (*)(void* ctx, const char* path, uint64_t* size, int64_t* mtime_ns);
+using ExecFn = bool (*)(void* ctx, uint64_t addr, uint64_t len);
+
+struct ScanEnv {
+  FileReadFn read;
+  void* read_ctx;
+  StatFn stat;
+  void* stat_ctx;
+  ExecFn exec;
+  void* exec_ctx;
+};
 
 struct Module {
   ModuleId id;
@@ -57,16 +96,18 @@ struct Module {
   uint64_t exec_end[kMaxExecSegs];
 };
 
-// stat(path) -> size and mtime; false when the file is gone.
-using StatFn = bool (*)(void* ctx, const char* path, uint64_t* size, int64_t* mtime_ns);
-
 constexpr int kMaxTableModules = 512;
 
 struct ModuleTable {
   int n;
   Module m[kMaxTableModules];
-  // Counters of what was looked at, for the log line.
-  int candidates, not_elf, not_arm64, unmapped_exec, stat_failed, duplicates, overflow;
+  // What the last scan looked at, for the log line. Each candidate (a readable .so
+  // mapping at file offset 0, or an APK mapping that does not continue the one
+  // before) lands in exactly one of: a module, unreadable, not_elf, not_arm64,
+  // unmapped_exec, not_guest_exec, stat_failed, duplicates, overflow.
+  int candidates, unreadable, not_elf, not_arm64, unmapped_exec, not_guest_exec, stat_failed,
+      duplicates, overflow;
+  int header_reads;  // candidates whose headers were read from the file (not cached)
 
   // The module whose executable segments contain pc, or nullptr.
   const Module* Find(uint64_t pc) const;
@@ -74,9 +115,27 @@ struct ModuleTable {
   const Module* FindIdentity(const ModuleId& id) const;
 };
 
+// What a scan keeps between calls: the parsed maps lines and the header cache.
+// Large: the caller allocates it zeroed (no constructor runs) and passes the same
+// one to every scan; one scanning thread at a time.
+struct ScanScratch {
+  static constexpr int kMaxLines = 16384;
+  static constexpr int kCacheSlots = 1024;  // a power of two
+  static constexpr int kCacheFill = kCacheSlots * 3 / 4;
+  struct CachedHeader {
+    uint64_t dev, inode, offset, path_hash;
+    uint32_t verdict;  // ElfVerdict + 1; 0 = empty slot
+    ElfImage image;    // for kElfArm64
+  };
+  MapsLine lines[kMaxLines];
+  int n_lines;
+  int cache_used;
+  CachedHeader cache[kCacheSlots];
+};
+
 // Builds the table from the whole maps text. `table` is reset first.
-void ScanModules(const char* maps, size_t len, ReadFn read, void* read_ctx, StatFn stat,
-                 void* stat_ctx, ModuleTable* table);
+void ScanModules(const char* maps, size_t len, const ScanEnv& env, ScanScratch* scratch,
+                 ModuleTable* table);
 
 }  // namespace modavd_pt
 

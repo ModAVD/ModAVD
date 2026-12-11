@@ -359,6 +359,32 @@ PT_TEST(who_got_there_first) {
   CHECK_EQ(p.WorkerOfStack(0x4fff), -1);
 }
 
+// When a replay ends, its jobs and their hash are emptied (MADV_DONTNEED: zero pages
+// from then on) but stay mapped, because a hook that saw g_plan_on just before it was
+// cleared may still look. Zeros must read as "nothing here" and change nothing.
+PT_TEST(an_emptied_plan_is_nothing_to_the_hook) {
+  ManifestFx mf(2, 50, 4);
+  PlanFx f(mf.m);
+  Plan& p = *f.plan;
+  for (int i = 0; i < 2; ++i) CHECK(p.MapModule(i, Now(mf.m.modules[i], Bias(i))));
+  CHECK(p.ObservePublish(Bias(0) + 0x10000 + 4, kKindLight, kGameSp));  // both ready
+  CHECK(p.ObservePublish(Bias(1) + 0x10000 + 4, kKindLight, kGameSp));
+  const PlanCounters before = p.counters();
+  CHECK_EQ(before.game_light, 2u);
+  memset(f.jobs.data(), 0, f.jobs.size() * sizeof(Job));
+  memset(f.keys.data(), 0, f.keys.size() * sizeof(uint64_t));
+  memset(f.vals.data(), 0, f.vals.size() * sizeof(uint32_t));
+  for (int i = 0; i < 2; ++i) {
+    for (uint32_t k = 0; k < 50; ++k) {
+      CHECK(!p.ObservePublish(Bias(i) + 0x10000 + 4 * k, kKindLight, kGameSp));
+      CHECK(!p.ObservePublish(Bias(i) + 0x10000 + 4 * k, kKindHeavy, kGameSp));
+    }
+  }
+  const PlanCounters after = p.counters();
+  CHECK(memcmp(&before, &after, sizeof(before)) == 0);
+  for (const Job& j : f.jobs) CHECK_EQ(j.state, 0u);
+}
+
 PT_TEST(claim_takes_the_smallest_key_over_ready_modules) {
   ManifestFx mf(3, 4, 0);  // keys: module i entry k -> 3k + i
   PlanFx f(mf.m);
