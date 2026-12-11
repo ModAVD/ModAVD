@@ -47,6 +47,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <elf.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <link.h>
 #include <sys/mman.h>
@@ -58,6 +59,8 @@
 #include <time.h>
 #include <sys/syscall.h>
 #include <android/fdsan.h>
+
+#include "gate_list.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "ModAvdGate", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "ModAvdGate", __VA_ARGS__)
@@ -302,14 +305,27 @@ uintptr_t LookupExport(const TranslatorDyn& dyn, const char* name) {
 // error. Used to (a) never arm in the zygote itself (fork-COW would spread into every
 // app) and (b) arm ONLY in the configured target package when loaded process-wide via
 // zygote preload.
-void GetProcName(char* out, size_t cap) {
-  if (cap == 0) return;
+//
+// `out` is kProcNameCap bytes, so "<pkg>_zygote" fits whole for any package Android
+// allows (ModAVD/ModAVD#515: 128 bytes cut "_zygote" off a 121-byte package and the
+// app-zygote then matched nothing). A name that still does not fit comes back as
+// kTruncated and is not matched. open/read/close rather than fopen: no heap, and the
+// O_CLOEXEC descriptor never outlives this call, which matters in a just-forked process.
+long ReadCmdlineFd(void* ctx, char* buf, size_t n) {
+  for (;;) {
+    const ssize_t got = read(*static_cast<int*>(ctx), buf, n);
+    if (got < 0 && errno == EINTR) continue;
+    return static_cast<long>(got);
+  }
+}
+
+modavd_gate::ProcNameRead GetProcName(char (&out)[modavd_gate::kProcNameCap]) {
   out[0] = '\0';
-  FILE* f = fopen("/proc/self/cmdline", "r");
-  if (f == nullptr) return;
-  size_t n = fread(out, 1, cap - 1, f);
-  fclose(f);
-  out[(n < cap) ? n : (cap - 1)] = '\0';
+  int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return modavd_gate::ProcNameRead::kEmpty;
+  const modavd_gate::ProcNameRead r = modavd_gate::ReadProcName(&ReadCmdlineFd, &fd, out, sizeof(out));
+  close(fd);
+  return r;
 }
 
 // One generic integer signature: int64 return + 6 int64/pointer args, all in the
@@ -1244,21 +1260,10 @@ void RefreshHookedSlotTableIfModulesGrew() {
 // below invalidates it, so the fast path is a single relaxed atomic load with no
 // syscall. The child handler only stores to an atomic — it creates NO thread,
 // which is what previously bootlooped the device during zygote specialization.
-// Packages the bridge arms for when `modavd.gate.target` is unset. Keep this list
-// to titles whose behaviour under the bridge is known: every entry is a process
-// that gets a process-wide SIGSEGV handler, and an unknown one is a regression
-// waiting to be blamed on something else.
-//
-// 10-30: every 《阴阳师》 channel package MaaYYs knows (resource_pack\*\pipeline\
-// 启动游戏.json) — official/TapTap, the 雷电/MuMu download, bilibili, Huawei, OPPO,
-// vivo, 应用宝. They are the same game with the same hardening; only
-// com.netease.onmyoji has been measured. Without the bridge none of them starts at
-// all, so listing the rest cannot make them worse than stock.
-constexpr char kDefaultGateTargets[] =
-    "com.netease.onmyoji,com.netease.onmyoji.wyzymnqsd_cps,com.netease.onmyoji.bili,"
-    "com.netease.onmyoji.huawei,com.netease.onmyoji.nearme.gamecenter,"
-    "com.netease.onmyoji.vivo,com.tencent.tmgp.yys.zqb,com.lingxigames.yuan.cn";
-static_assert(sizeof(kDefaultGateTargets) <= 256, "Default targets must fit the gate buffers");
+// The built-in package list, the matching rule and the choice between the three
+// sources of the list are in gate_list.h.
+static_assert(PROP_VALUE_MAX == modavd_gate::kPropValueMax,
+              "gate_list.h sizes its property buffers by PROP_VALUE_MAX");
 
 constexpr int kGateUnknown = 0;
 constexpr int kGateTarget = 1;
@@ -1271,53 +1276,63 @@ std::atomic<bool> g_detached{false};
 
 void GateForgetAfterFork() { g_gate_state.store(kGateUnknown, std::memory_order_relaxed); }
 
-// `modavd.gate.target` is a COMMA-SEPARATED allow-list. It is non-persistent, and
-// nothing in the product sets it at boot, so an UNSET property falls back to the
-// list compiled in above — that is what makes the bridge work out of the box
-// after an install. Setting the property overrides the built-in list entirely, so
-// `setprop modavd.gate.target none` is the kill switch (no process is named
-// "none"). PROP_VALUE_MAX is 92 bytes, i.e. roughly four package names, so the
-// property cannot hold the whole built-in list; if an override ever needs more,
-// add a second property rather than reading a file (the constructor must not open
-// file descriptors in zygote). `target` receives the list that was used.
-bool OnGateList(const char* name, char* target, size_t target_cap) {
-  if (__system_property_get("modavd.gate.target", target) <= 0 || target[0] == '\0') {
-    const size_t n = sizeof(kDefaultGateTargets) < target_cap ? sizeof(kDefaultGateTargets) : target_cap;
-    memcpy(target, kDefaultGateTargets, n);
-    target[n - 1] = '\0';
+// Which list applies (gate_list.h, DecideGate), first set wins:
+//   modavd.gate.target   a comma-separated list replacing everything, "none" = off
+//                        (debugging; non-persistent, nothing in the product sets it);
+//   modavd.gate.managed  "1" when the manager booted the instance: then a package is
+//                        on the list exactly when modavd.gate.on.<package> is "1"
+//                        (the manager sets these at every boot from modavd.toml);
+//   neither              the list compiled in, so an instance started some other way
+//                        still works out of the box.
+// All properties, never a file: this runs early in a freshly forked process and
+// must not open file descriptors or allocate. The decision carries what was read,
+// for the log line.
+modavd_gate::GateDecision OnGateList(const char* name) {
+  return modavd_gate::DecideGate(&__system_property_get, name);
+}
+
+// "gate: ..." / "detach: ..." log line tail: which source decided, and on what.
+void LogGateDecision(const char* head, const char* proc, const modavd_gate::GateDecision& d,
+                     const char* verdict) {
+  const char* source = modavd_gate::GateSourceName(d.source);
+  switch (d.source) {
+    case modavd_gate::GateSource::kOverride:
+      LOGI("%s: pid=%d proc=%s source=%s target=%s -> %s", head, getpid(), proc, source, d.list,
+           verdict);
+      break;
+    case modavd_gate::GateSource::kManaged:
+      LOGI("%s: pid=%d proc=%s source=%s target=%s=%s -> %s", head, getpid(), proc, source,
+           d.prop[0] != '\0' ? d.prop : "(no package)", d.value[0] != '\0' ? d.value : "(unset)",
+           verdict);
+      break;
+    case modavd_gate::GateSource::kBuiltIn:
+      LOGI("%s: pid=%d proc=%s source=%s target=%s -> %s", head, getpid(), proc, source,
+           modavd_gate::kDefaultGateTargets, verdict);
+      break;
   }
-  bool match = false;
-  // Walk the comma-separated list without allocating. An entry matches the
-  // package's MAIN process, any of its sub-processes, and its app-zygote:
-  //
-  //   <pkg>            the main process
-  //   <pkg>:<name>     a sub-process declared with android:process=":name"
-  //   <pkg>_zygote     an app-zygote
-  //
-  // The sub-process form is not an edge case — it is how the hardening behaves.
-  // Measured: with only the exact name matched, com.netease.onmyoji ran fine while
-  // com.netease.onmyoji:PushService crash-looped with the identical signature
-  // (SEGV_ACCERR, same hook offset), because it loads libunisec too and was not
-  // armed. A per-package gate has to cover the whole package.
-  for (const char* p = target; *p != '\0' && !match;) {
-    const char* comma = strchr(p, ',');
-    const size_t len = comma != nullptr ? static_cast<size_t>(comma - p) : strlen(p);
-    if (len != 0 && strncmp(name, p, len) == 0) {
-      const char suffix = name[len];
-      match = suffix == '\0' || suffix == ':' || strcmp(name + len, "_zygote") == 0;
-    }
-    p = comma != nullptr ? comma + 1 : p + len;
-  }
-  return match;
 }
 
 bool IsTargetProcess() {
   if (g_detached.load(std::memory_order_acquire)) return false;
   const int cached = g_gate_state.load(std::memory_order_acquire);
   if (cached != kGateUnknown) return cached == kGateTarget;
-  char proc[128];
-  GetProcName(proc, sizeof(proc));
-  if (proc[0] == '\0') return false;
+  char proc[modavd_gate::kProcNameCap];
+  const modavd_gate::ProcNameRead read = GetProcName(proc);
+  if (read == modavd_gate::ProcNameRead::kEmpty) return false;
+  if (read == modavd_gate::ProcNameRead::kTruncated) {
+    // Longer than any package Android allows plus "_zygote": unknown, so the same as
+    // an unreadable name — not armed and not cached, i.e. the stock translator, which
+    // is also what every app off the list gets. Arming would put a process-wide SIGSEGV
+    // handler into a process we cannot name; matching the cut-off start could hit a
+    // shorter listed package. Logged once per process.
+    static std::atomic<int> logged_pid{0};
+    const int pid = getpid();
+    if (logged_pid.exchange(pid, std::memory_order_relaxed) != pid) {
+      LOGI("gate: pid=%d proc=%s... longer than %zu bytes, not matched -> passthrough", pid, proc,
+           sizeof(proc) - 1);
+    }
+    return false;
+  }
   // The real zygote keeps renaming itself as children specialize, so its answer
   // must not be cached. An app-zygote ("<pkg>_zygote") does NOT rename, so it is
   // cacheable — and it must also be treated as the target, or an app that starts
@@ -1329,13 +1344,11 @@ bool IsTargetProcess() {
   char lt[PROP_VALUE_MAX] = {};
   __system_property_get("modavd.gate.logsig", lt);
   g_logtrace.store(lt[0] == '1', std::memory_order_relaxed);
-  char target[256] = {};
-  const bool match = OnGateList(proc, target, sizeof(target));
-  const int state = match ? kGateTarget : kGateOther;
+  const modavd_gate::GateDecision decision = OnGateList(proc);
+  const int state = decision.match ? kGateTarget : kGateOther;
   g_gate_state.store(state, std::memory_order_release);
   if (state == kGateTarget || g_logtrace.load(std::memory_order_relaxed)) {
-    LOGI("gate: pid=%d proc=%s target=%s -> %s", getpid(), proc, target,
-         state == kGateTarget ? "ARM" : "passthrough");
+    LogGateDecision("gate", proc, decision, state == kGateTarget ? "ARM" : "passthrough");
   }
   return state == kGateTarget;
 }
@@ -1763,8 +1776,8 @@ int RestoreTranslatorSlot(const char* symbol, void* real) {
 extern "C" __attribute__((visibility("default"))) int modavd_gate_detach_unless_target(
     const char* pkg) {
   if (pkg == nullptr || pkg[0] == '\0') return 1;  // unknown: keep today's behaviour
-  char target[256] = {};
-  if (OnGateList(pkg, target, sizeof(target))) return 1;
+  const modavd_gate::GateDecision decision = OnGateList(pkg);
+  if (decision.match) return 1;
   g_detached.store(true, std::memory_order_release);
   g_gate_state.store(kGateOther, std::memory_order_release);
   int n = 0;
@@ -1776,8 +1789,8 @@ extern "C" __attribute__((visibility("default"))) int modavd_gate_detach_unless_
     n += RestoreTranslatorSlot("syscall", reinterpret_cast<void*>(
         modavd_original_syscall.load(std::memory_order_acquire)));
   }
-  LOGI("detach: pid=%d pkg=%s not on the gate list; translator GOT restored %d/5", getpid(), pkg,
-       n);
+  LOGI("detach: pid=%d pkg=%s not on the gate list (source=%s); translator GOT restored %d/5",
+       getpid(), pkg, modavd_gate::GateSourceName(decision.source), n);
   return 0;
 }
 
@@ -2456,8 +2469,8 @@ extern "C" __attribute__((visibility("default"))) int modavd_gate_init() {
   // zygote.  Retrying here also makes a direct System.load() neutral-harness
   // run work if libnativeloader was not visible during the constructor.
   if (!g_ndk_hooks_installed.load(std::memory_order_acquire)) InstallTranslatorHooks();
-  char proc[128];
-  GetProcName(proc, sizeof(proc));
+  char proc[modavd_gate::kProcNameCap];
+  (void)GetProcName(proc);  // a cut-off name is refused by IsTargetProcess below
   if (proc[0] == '\0' || strstr(proc, "zygote") != nullptr) {
     // The zygote itself, or a just-forked child not yet specialized: wait, never arm here.
     return 5;

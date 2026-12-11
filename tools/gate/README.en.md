@@ -84,6 +84,7 @@ Optional properties (it runs without any of them, and none is persistent):
 | `modavd.nb.real` | `libndk_translation.so` | Library name or path of the real translation layer |
 | `modavd.nb.companion` | `libmodavd_gate.so` | Set `0` / `off` to not load the companion library (forwarding only) |
 | `modavd.ndk.nosigsegv.<package>` | not set | Set `1`: that package's processes start without the translation layer's `accurate-sigsegv`. The manager sets it at every boot from `ndk_fast_sigsegv` in the instance's `modavd.toml`, see [bridge/README.en.md](../../bridge/README.en.md) |
-| `modavd.gate.target` | the list compiled into the companion library | If set, it replaces the list as a whole; `none` means off |
+| `modavd.gate.target` | not set | If set, it replaces the list as a whole, ahead of the next row and of the list compiled into the companion library; `none` means off. For troubleshooting |
+| `modavd.gate.managed` / `modavd.gate.on.<package>` | not set | When `managed` is `1`, the list is exactly the packages whose `on.<package>` is `1`. The manager sets them at every boot from `bridge_games` in the instance's `modavd.toml`; with none of them set, the list compiled into the companion library applies, see [bridge/README.en.md](../../bridge/README.en.md) |
 | `modavd.gate.slotstrict` | `0` | Make the slot check strict. For diagnosis only, not a fix |
 | `modavd.gate.logsig` / `probe` / `revprobe` | `0` | Per-point log of the signal path / observe only, no bridging |

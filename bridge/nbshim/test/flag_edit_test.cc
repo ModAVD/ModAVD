@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <initializer_list>
+
 #include "flag_edit.h"
 
 namespace {
@@ -33,6 +35,18 @@ void ExpectName(const char* pkg, size_t cap, bool want_ok, const char* want) {
   if (ok != want_ok || strcmp(out, want) != 0) {
     printf("FAIL PropertyNameFor(\"%s\", cap %zu) = %d \"%s\", want %d \"%s\"\n", pkg != nullptr ? pkg : "(null)", cap,
            ok ? 1 : 0, out, want_ok ? 1 : 0, want);
+    ++g_failures;
+  }
+}
+
+// PackageFromPrivateDir into the shim's own buffer size.
+void ExpectPkg(const char* dir, bool want_ok, const char* want) {
+  char out[modavd_nb::kPackageCap];
+  memset(out, 'x', sizeof(out));
+  const bool ok = modavd_nb::PackageFromPrivateDir(dir, out, sizeof(out));
+  if (ok != want_ok || strcmp(out, want) != 0) {
+    printf("FAIL PackageFromPrivateDir(\"%.60s...\") = %d \"%.60s...\", want %d \"%.60s...\"\n",
+           dir != nullptr ? dir : "(null)", ok ? 1 : 0, out, want_ok ? 1 : 0, want);
     ++g_failures;
   }
 }
@@ -81,6 +95,46 @@ int main() {
   ExpectName("a.b", 24, false, "");
   ExpectName("", 64, false, "");
   ExpectName(nullptr, 64, false, "");
+
+  // ---- the package out of initialize()'s private_dir (ModAVD/ModAVD#515) ----------
+  ExpectPkg("/data/user/0/com.hypergryph.arknights/code_cache", true, "com.hypergryph.arknights");
+  ExpectPkg("/data/user/10/com.a.b/code_cache//", true, "com.a.b");
+  ExpectPkg("/data/user/0/com.a.b/cache", false, "");
+  ExpectPkg("/data/user/0/nodot/code_cache", false, "");
+  ExpectPkg("/data/user/0/com.a-b/code_cache", false, "");
+  ExpectPkg("/data/user/0//code_cache", false, "");
+  ExpectPkg("/code_cache", false, "");
+  ExpectPkg(nullptr, false, "");
+  // long packages: 121 (the manager's longest), 223 (Android's), 255 (the gate's) fit
+  // the shim's buffer; 128 bytes used to drop the 128-character one and longer
+  for (size_t len : {static_cast<size_t>(121), static_cast<size_t>(127), static_cast<size_t>(128),
+                     static_cast<size_t>(223), modavd_nb::kPackageCap - 1}) {
+    char pkg[300];
+    memset(pkg, 'p', len);
+    pkg[0] = 'c';
+    pkg[1] = '.';
+    pkg[len] = '\0';
+    char dir[400];
+    snprintf(dir, sizeof(dir), "/data/user/0/%s/code_cache", pkg);
+    ExpectPkg(dir, true, pkg);
+    // and the per-package property name built from it fits too
+    char name[sizeof("modavd.ndk.nosigsegv.") + modavd_nb::kPackageCap];
+    if (!modavd_nb::PropertyNameFor("modavd.ndk.nosigsegv.", pkg, name, sizeof(name))) {
+      printf("FAIL PropertyNameFor for a %zu-character package\n", len);
+      ++g_failures;
+    }
+  }
+  // one past the buffer: refused whole (no cut-off name), the caller keeps today's path
+  {
+    char pkg[300];
+    memset(pkg, 'p', modavd_nb::kPackageCap);
+    pkg[0] = 'c';
+    pkg[1] = '.';
+    pkg[modavd_nb::kPackageCap] = '\0';
+    char dir[400];
+    snprintf(dir, sizeof(dir), "/data/user/0/%s/code_cache", pkg);
+    ExpectPkg(dir, false, "");
+  }
 
   if (g_failures != 0) {
     printf("%d failure(s)\n", g_failures);
