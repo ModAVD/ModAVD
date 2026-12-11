@@ -116,6 +116,59 @@ void CheckLine(bool ok, const char* what, int line) {
 }
 #define CHECK(ok) CheckLine(ok, #ok, __LINE__)
 
+// --- a fake /proc/self/cmdline for ReadProcName ------------------------------------
+
+struct FakeCmdline {
+  const char* data;
+  size_t len;
+  size_t pos;
+  size_t chunk;  // at most this many bytes per read, like a short read; 0 = no limit
+  bool fail;     // read() returns -1
+};
+
+long FakeRead(void* ctx, char* buf, size_t n) {
+  FakeCmdline* f = static_cast<FakeCmdline*>(ctx);
+  if (f->fail) return -1;
+  size_t k = f->len - f->pos;
+  if (k > n) k = n;
+  if (f->chunk != 0 && k > f->chunk) k = f->chunk;
+  memcpy(buf, f->data + f->pos, k);
+  f->pos += k;
+  return static_cast<long>(k);
+}
+
+// Reads `len` bytes of cmdline through ReadProcName into a kProcNameCap buffer (the
+// companion's), `chunk` bytes per read.
+modavd_gate::ProcNameRead ReadName(const char* data, size_t len, size_t chunk, char* out,
+                                   size_t cap = modavd_gate::kProcNameCap) {
+  FakeCmdline f = {data, len, 0, chunk, false};
+  return modavd_gate::ReadProcName(&FakeRead, &f, out, cap);
+}
+
+// argv[0] = `name` (plus the NUL and a second argument, as a real cmdline has), read
+// the way the companion reads it, then decided: what IsTargetProcess does with a
+// readable name. A cut-off name (kTruncated) is not matched at all, so "not a target".
+bool TargetFromCmdline(const char* name, size_t chunk, modavd_gate::ProcNameRead* how) {
+  char data[1024];
+  const size_t n = strlen(name);
+  memcpy(data, name, n + 1);
+  memcpy(data + n + 1, "arg", 4);
+  char proc[modavd_gate::kProcNameCap];
+  memset(proc, 'x', sizeof(proc));
+  const modavd_gate::ProcNameRead r = ReadName(data, n + 5, chunk, proc);
+  if (how != nullptr) *how = r;
+  if (r != modavd_gate::ProcNameRead::kOk) return false;
+  return modavd_gate::DecideGate(&FakeGet, proc).match;
+}
+
+void MakePkg(char* out, size_t len, char fill) {
+  // "c." then `fill`: a valid-looking package of exactly `len` characters
+  memset(out, fill, len);
+  out[0] = 'c';
+  out[1] = '.';
+  out[len] = '\0';
+}
+
 }  // namespace
 
 int main() {
@@ -407,6 +460,119 @@ int main() {
           "com.example.aaaaaaa,com.example.bbbbbbb,com.example.ccccccc,com.example.ddddddd,com.lastone,com.cutoff");
   EXPECT_DECISION("com.lastone", true, kOverride);
   EXPECT_DECISION("com.cutoff", false, kOverride);
+
+  // ---- the process name as the companion reads it (ModAVD/ModAVD#515) --------------
+  // From /proc/self/cmdline into the companion's buffer, then decided. Before the fix
+  // the buffer was 128 bytes and a 121-byte package's "_zygote" was cut off.
+  using modavd_gate::ProcNameRead;
+  using modavd_gate::kProcNameCap;
+  using modavd_gate::kMaxPackageLen;
+  CHECK(kProcNameCap == kMaxPackageLen + 7 + 1);
+  for (size_t chunk : {static_cast<size_t>(0), static_cast<size_t>(1), static_cast<size_t>(7),
+                       static_cast<size_t>(100)}) {
+    ProcNameRead how = ProcNameRead::kEmpty;
+    // 121 bytes, the longest the manager takes (the reviewer's example), and 223, the
+    // longest Android takes, and 255, the longest the gate looks up: each with its
+    // main process, a sub-process with a long name, and its app-zygote.
+    for (size_t len : {static_cast<size_t>(121), static_cast<size_t>(223), kMaxPackageLen}) {
+      char pkg[300];
+      MakePkg(pkg, len, 'p');
+      char prop[400];
+      snprintf(prop, sizeof(prop), "modavd.gate.on.%s", pkg);
+      char name[700];
+      ClearProps();
+      SetProp("modavd.gate.managed", "1");
+      SetProp(prop, "1");
+      CHECK(TargetFromCmdline(pkg, chunk, &how) && how == ProcNameRead::kOk);
+      snprintf(name, sizeof(name), "%s_zygote", pkg);
+      CHECK(TargetFromCmdline(name, chunk, &how) && how == ProcNameRead::kOk);
+      snprintf(name, sizeof(name), "%s:remote", pkg);
+      CHECK(TargetFromCmdline(name, chunk, &how) && how == ProcNameRead::kOk);
+      // a sub-process name long enough to be cut off: the package part is whole
+      char sub[400];
+      memset(sub, 's', 399);
+      sub[399] = '\0';
+      snprintf(name, sizeof(name), "%s:%s", pkg, sub);
+      CHECK(TargetFromCmdline(name, chunk, &how) && how == ProcNameRead::kOk);
+      // the package one shorter is a different package, also when read
+      pkg[len - 1] = '\0';
+      snprintf(name, sizeof(name), "%s_zygote", pkg);
+      CHECK(!TargetFromCmdline(name, chunk, &how) && how == ProcNameRead::kOk);
+      // the same through a list (override / built-in matching)
+      MakePkg(pkg, len, 'p');
+      snprintf(name, sizeof(name), "%s_zygote", pkg);
+      char proc[kProcNameCap];
+      CHECK(ReadName(name, strlen(name) + 1, chunk, proc) == ProcNameRead::kOk);
+      CHECK(strcmp(proc, name) == 0);
+      Expect(pkg, proc, true);
+    }
+    // Exactly at the edge: kProcNameCap - 1 characters fit, with or without the NUL the
+    // file normally ends in.
+    {
+      char pkg[300];
+      MakePkg(pkg, kMaxPackageLen, 'e');
+      char name[400];
+      snprintf(name, sizeof(name), "%s_zygote", pkg);
+      CHECK(strlen(name) == kProcNameCap - 1);
+      char proc[kProcNameCap];
+      CHECK(ReadName(name, strlen(name) + 1, chunk, proc) == ProcNameRead::kOk);
+      CHECK(strcmp(proc, name) == 0);
+      CHECK(ReadName(name, strlen(name), chunk, proc) == ProcNameRead::kOk);  // no NUL, EOF
+      CHECK(strcmp(proc, name) == 0);
+      // one character more: cut off, so unknown, even though its start is listed
+      char longer[500];
+      snprintf(longer, sizeof(longer), "%sx", name);
+      CHECK(ReadName(longer, strlen(longer) + 1, chunk, proc) == ProcNameRead::kTruncated);
+      CHECK(strlen(proc) == kProcNameCap - 1);
+      CHECK(ReadName(longer, strlen(longer), chunk, proc) == ProcNameRead::kTruncated);
+      ClearProps();
+      SetProp("modavd.gate.managed", "1");
+      char prop[400];
+      snprintf(prop, sizeof(prop), "modavd.gate.on.%s", pkg);
+      SetProp(prop, "1");
+      CHECK(TargetFromCmdline(name, chunk, &how) && how == ProcNameRead::kOk);
+      CHECK(!TargetFromCmdline(longer, chunk, &how) && how == ProcNameRead::kTruncated);
+      // a list entry equal to the cut-off start would have matched it: why it is refused
+      Expect(name, proc, true);
+    }
+    // ':' exactly in the last byte that fits: the package part is whole
+    {
+      char pkg[300];
+      MakePkg(pkg, kProcNameCap - 2, 'q');
+      char name[400];
+      snprintf(name, sizeof(name), "%s:remoteremote", pkg);
+      char proc[kProcNameCap];
+      CHECK(ReadName(name, strlen(name) + 1, chunk, proc) == ProcNameRead::kOk);
+      Expect(pkg, proc, true);
+      // and one later: no ':' in the buffer, cut off
+      MakePkg(pkg, kProcNameCap - 1, 'q');
+      snprintf(name, sizeof(name), "%s:remote", pkg);
+      CHECK(ReadName(name, strlen(name) + 1, chunk, proc) == ProcNameRead::kTruncated);
+    }
+  }
+  // The old 128-byte buffer: "<121-byte pkg>_zygote" does not fit, and is now reported
+  // as cut off instead of being matched as "<pkg>_zygo".
+  {
+    char pkg[200];
+    MakePkg(pkg, 121, 'p');
+    char name[300];
+    snprintf(name, sizeof(name), "%s_zygote", pkg);
+    char proc[128];
+    CHECK(ReadName(name, strlen(name) + 1, 0, proc, sizeof(proc)) == ProcNameRead::kTruncated);
+  }
+  // Only argv[0], not the arguments after it; nothing readable is kEmpty.
+  {
+    char proc[kProcNameCap];
+    const char two[] = "com.a.b\0--arg";
+    CHECK(ReadName(two, sizeof(two), 3, proc) == ProcNameRead::kOk && strcmp(proc, "com.a.b") == 0);
+    CHECK(ReadName("", 0, 0, proc) == ProcNameRead::kEmpty && proc[0] == '\0');
+    CHECK(ReadName("\0x", 2, 0, proc) == ProcNameRead::kEmpty);
+    FakeCmdline bad = {"com.a.b", 7, 0, 0, true};
+    CHECK(modavd_gate::ReadProcName(&FakeRead, &bad, proc, sizeof(proc)) == ProcNameRead::kEmpty &&
+          proc[0] == '\0');
+    CHECK(modavd_gate::ReadProcName(nullptr, &bad, proc, sizeof(proc)) == ProcNameRead::kEmpty);
+    CHECK(modavd_gate::ReadProcName(&FakeRead, &bad, nullptr, 10) == ProcNameRead::kEmpty);
+  }
 
   // A null getter or name is "not on the list".
   ClearProps();

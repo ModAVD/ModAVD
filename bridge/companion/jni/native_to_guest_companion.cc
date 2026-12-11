@@ -47,6 +47,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <elf.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <link.h>
 #include <sys/mman.h>
@@ -304,14 +305,27 @@ uintptr_t LookupExport(const TranslatorDyn& dyn, const char* name) {
 // error. Used to (a) never arm in the zygote itself (fork-COW would spread into every
 // app) and (b) arm ONLY in the configured target package when loaded process-wide via
 // zygote preload.
-void GetProcName(char* out, size_t cap) {
-  if (cap == 0) return;
+//
+// `out` is kProcNameCap bytes, so "<pkg>_zygote" fits whole for any package Android
+// allows (ModAVD/ModAVD#515: 128 bytes cut "_zygote" off a 121-byte package and the
+// app-zygote then matched nothing). A name that still does not fit comes back as
+// kTruncated and is not matched. open/read/close rather than fopen: no heap, and the
+// O_CLOEXEC descriptor never outlives this call, which matters in a just-forked process.
+long ReadCmdlineFd(void* ctx, char* buf, size_t n) {
+  for (;;) {
+    const ssize_t got = read(*static_cast<int*>(ctx), buf, n);
+    if (got < 0 && errno == EINTR) continue;
+    return static_cast<long>(got);
+  }
+}
+
+modavd_gate::ProcNameRead GetProcName(char (&out)[modavd_gate::kProcNameCap]) {
   out[0] = '\0';
-  FILE* f = fopen("/proc/self/cmdline", "r");
-  if (f == nullptr) return;
-  size_t n = fread(out, 1, cap - 1, f);
-  fclose(f);
-  out[(n < cap) ? n : (cap - 1)] = '\0';
+  int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return modavd_gate::ProcNameRead::kEmpty;
+  const modavd_gate::ProcNameRead r = modavd_gate::ReadProcName(&ReadCmdlineFd, &fd, out, sizeof(out));
+  close(fd);
+  return r;
 }
 
 // One generic integer signature: int64 return + 6 int64/pointer args, all in the
@@ -1302,9 +1316,23 @@ bool IsTargetProcess() {
   if (g_detached.load(std::memory_order_acquire)) return false;
   const int cached = g_gate_state.load(std::memory_order_acquire);
   if (cached != kGateUnknown) return cached == kGateTarget;
-  char proc[128];
-  GetProcName(proc, sizeof(proc));
-  if (proc[0] == '\0') return false;
+  char proc[modavd_gate::kProcNameCap];
+  const modavd_gate::ProcNameRead read = GetProcName(proc);
+  if (read == modavd_gate::ProcNameRead::kEmpty) return false;
+  if (read == modavd_gate::ProcNameRead::kTruncated) {
+    // Longer than any package Android allows plus "_zygote": unknown, so the same as
+    // an unreadable name — not armed and not cached, i.e. the stock translator, which
+    // is also what every app off the list gets. Arming would put a process-wide SIGSEGV
+    // handler into a process we cannot name; matching the cut-off start could hit a
+    // shorter listed package. Logged once per process.
+    static std::atomic<int> logged_pid{0};
+    const int pid = getpid();
+    if (logged_pid.exchange(pid, std::memory_order_relaxed) != pid) {
+      LOGI("gate: pid=%d proc=%s... longer than %zu bytes, not matched -> passthrough", pid, proc,
+           sizeof(proc) - 1);
+    }
+    return false;
+  }
   // The real zygote keeps renaming itself as children specialize, so its answer
   // must not be cached. An app-zygote ("<pkg>_zygote") does NOT rename, so it is
   // cacheable — and it must also be treated as the target, or an app that starts
@@ -2441,8 +2469,8 @@ extern "C" __attribute__((visibility("default"))) int modavd_gate_init() {
   // zygote.  Retrying here also makes a direct System.load() neutral-harness
   // run work if libnativeloader was not visible during the constructor.
   if (!g_ndk_hooks_installed.load(std::memory_order_acquire)) InstallTranslatorHooks();
-  char proc[128];
-  GetProcName(proc, sizeof(proc));
+  char proc[modavd_gate::kProcNameCap];
+  (void)GetProcName(proc);  // a cut-off name is refused by IsTargetProcess below
   if (proc[0] == '\0' || strstr(proc, "zygote") != nullptr) {
     // The zygote itself, or a just-forked child not yet specialized: wait, never arm here.
     return 5;

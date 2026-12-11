@@ -280,37 +280,9 @@ const char* Str(const char* s) { return s != nullptr ? s : "(null)"; }
 // constructor failed.
 // ---------------------------------------------------------------------------
 
-// The package name out of the app's code-cache directory, which is what ART passes
-// to initialize(): /data/user/<n>/<pkg>/code_cache.  False for anything that does
-// not look like that; the caller then keeps today's behaviour.
-constexpr char kCodeCache[] = "/code_cache";
-
-bool PackageFromPrivateDir(const char* dir, char* out, size_t cap) {
-  if (dir == nullptr || cap == 0) return false;
-  size_t end = strlen(dir);
-  while (end > 0 && dir[end - 1] == '/') --end;
-  const size_t kc = sizeof(kCodeCache) - 1;
-  if (end < kc || strncmp(dir + end - kc, kCodeCache, kc) != 0) return false;
-  end -= kc;
-  size_t start = end;
-  while (start > 0 && dir[start - 1] != '/') --start;
-  const size_t len = end - start;
-  if (len == 0 || len >= cap) return false;
-  bool dot = false;
-  for (size_t i = start; i < end; ++i) {
-    const char c = dir[i];
-    if (c == '.') {
-      dot = true;
-    } else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                 c == '_')) {
-      return false;
-    }
-  }
-  if (!dot) return false;
-  memcpy(out, dir + start, len);
-  out[len] = '\0';
-  return true;
-}
+// The package name out of initialize()'s private_dir: modavd_nb::PackageFromPrivateDir
+// (flag_edit.h, host-tested), into a modavd_nb::kPackageCap buffer.
+using modavd_nb::PackageFromPrivateDir;
 
 void ShimPreZygoteFork();  // defined below; ShimInitialize may have to keep it installed
 
@@ -365,7 +337,7 @@ constexpr FlagSource kFlagSources[] = {
 };
 
 void DropAccurateSigsegvIfListed(const char* private_dir) {
-  char pkg[128];
+  char pkg[modavd_nb::kPackageCap];
   if (!PackageFromPrivateDir(private_dir, pkg, sizeof(pkg))) return;
   char name[sizeof(kNoSigsegvPrefix) + sizeof(pkg)];
   if (!modavd_nb::PropertyNameFor(kNoSigsegvPrefix, pkg, name, sizeof(name))) return;
@@ -422,7 +394,7 @@ bool ShimInitialize(const void* runtime_cbs, const char* private_dir,
   // runs the stock translator: no wrapped callbacks, no first-chance SIGSEGV
   // handler, no GOT triggers, no logging.
   const GateDetachFn detach = __atomic_load_n(&g_companion_detach, __ATOMIC_ACQUIRE);
-  char pkg[128];
+  char pkg[modavd_nb::kPackageCap];
   const bool have_pkg = PackageFromPrivateDir(private_dir, pkg, sizeof(pkg));
   // The chainer has its own switch and its own package list (modavd.chain.*), not
   // the gate's: decided here as well, before this process translates anything.

@@ -93,12 +93,62 @@ inline bool GateListMatches(const char* list, const char* name) {
 constexpr char kGateTargetProp[] = "modavd.gate.target";
 constexpr char kGateManagedProp[] = "modavd.gate.managed";
 constexpr char kGateOnPrefix[] = "modavd.gate.on.";
-constexpr char kAppZygoteSuffix[] = "_zygote";
+constexpr char kAppZygoteSuffix[] = "_zygote";  // sizeof() counts the NUL
 
-// Longest package (or process name before ':') a per-package property is built for;
-// the companion's process names are 128 bytes at most. A longer one is off.
+// Longest package (or process name before ':') a per-package property is built for. A
+// longer one is off. Android itself refuses package names past 223 characters
+// (FrameworkParsingPackageUtils.MAX_FILE_NAME_SIZE), so this cuts off no real package.
 constexpr size_t kMaxPackageLen = 255;
 constexpr size_t kGateOnNameCap = sizeof(kGateOnPrefix) + kMaxPackageLen;
+
+// --- reading the process name (/proc/self/cmdline) ---------------------------------
+//
+// The buffer the companion reads its process name into: the longest package plus
+// "_zygote" plus the NUL, so "<pkg>_zygote" always fits whole. "<pkg>:<sub>" may not
+// (the sub-process name has no limit), but only the part before ':' is ever looked at.
+constexpr size_t kProcNameCap = kMaxPackageLen + sizeof(kAppZygoteSuffix);
+
+enum class ProcNameRead {
+  kOk,         // out holds argv[0] whole, or at least the whole package part before ':'
+  kEmpty,      // nothing readable
+  kTruncated,  // argv[0] is longer than the buffer and has no ':' in it: out holds only
+               // its start, which must not be matched (it could equal a shorter package
+               // or miss the "_zygote" suffix); the caller treats it as unknown
+};
+
+// read(2)'s shape on an already opened /proc/self/cmdline, bytes or <= 0 at the end. A
+// parameter so the host test can hand in short reads; the companion passes read().
+using CmdlineReadFn = long (*)(void* ctx, char* buf, size_t n);
+
+// Reads argv[0] into `out` (`cap` bytes, kProcNameCap in the companion) and says
+// whether it may be matched. Reads until the buffer is full or the file ends, so a
+// short read is not mistaken for the whole name. No heap; `out` is always terminated.
+inline ProcNameRead ReadProcName(CmdlineReadFn rd, void* ctx, char* out, size_t cap) {
+  if (out == nullptr || cap == 0) return ProcNameRead::kEmpty;
+  out[0] = '\0';
+  if (rd == nullptr || cap < 2) return ProcNameRead::kEmpty;
+  size_t n = 0;
+  bool at_end = false;
+  while (n < cap) {
+    const long got = rd(ctx, out + n, cap - n);
+    if (got <= 0) {
+      at_end = true;
+      break;
+    }
+    n += static_cast<size_t>(got) < cap - n ? static_cast<size_t>(got) : cap - n;
+    if (memchr(out, '\0', n) != nullptr) break;  // argv[0] is complete
+  }
+  if (memchr(out, '\0', n) != nullptr) {
+    return out[0] != '\0' ? ProcNameRead::kOk : ProcNameRead::kEmpty;
+  }
+  if (at_end && n < cap) {  // the whole file, without a trailing NUL
+    out[n] = '\0';
+    return n != 0 ? ProcNameRead::kOk : ProcNameRead::kEmpty;
+  }
+  // Full buffer, no NUL: argv[0] goes on past it. Keep what fits (for a log line).
+  out[cap - 1] = '\0';
+  return strchr(out, ':') != nullptr ? ProcNameRead::kOk : ProcNameRead::kTruncated;
+}
 
 // __system_property_get's shape: writes at most kPropValueMax bytes (NUL included) to
 // `value`, returns the length, 0 when the property is not set. A parameter so the host
