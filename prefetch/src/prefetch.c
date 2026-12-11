@@ -23,7 +23,8 @@
  *   --root PATH               more directories to scan (repeatable)
  *   --verbose
  * replay: reads the ranges in manifest order, skipping files that are gone or whose size or mtime changed.
- *   --threads N (2)  --method auto|readahead|fadvise|read (auto: read for FUSE paths, readahead otherwise)
+ *   --threads N (2)  --method read|auto|readahead|fadvise (read: pread into a buffer, default; auto: read for FUSE paths, readahead otherwise;
+ *   readahead and fadvise only hint, and measured on an instance the cache held only about half of the ranges afterwards)
  *   --chunk-kb N (4096)  --rate-mb-s N (0 = unlimited)  --max-mb N (0 = all of it)  --deadline S (120)
  *   --keep-free-mb N (0 = off)  only read into memory that is free now: plan cut to MemFree - N
  *   --nice N (10)  --ioprio idle|be0..be7|none (be7)  --sched idle|other (other)
@@ -704,7 +705,7 @@ int main(int argc, char **argv) {
         return do_record(&o);
     }
     if (!strcmp(cmd, "replay")) {
-        g_ro = (rep_opts){.threads = 2, .nice_v = 10, .ioprio_class = IOPRIO_CLASS_BE, .ioprio_level = 7, .method = M_AUTO,
+        g_ro = (rep_opts){.threads = 2, .nice_v = 10, .ioprio_class = IOPRIO_CLASS_BE, .ioprio_level = 7, .method = M_READ,
                           .chunk = 4u << 20, .deadline = 120};
         for (int i = 3; i < argc; i++) {
             if (opt_val(argc, argv, &i, "--threads", &v)) g_ro.threads = atoi(v);

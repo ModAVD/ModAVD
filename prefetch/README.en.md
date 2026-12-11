@@ -6,7 +6,7 @@
 
 The first start of a game after a cold boot is slower than a second start in the same boot: measured on Arknights on 12-11, about 3.7 seconds, about 2.2 seconds of it before the title page shows, with 200–300 MB more read from the disk ([ModAVD/ModAVD#509](https://github.com/ModAVD/ModAVD/issues/509)). The launch prefetch reads the file ranges the game read at its last start into the guest's page cache ahead of time, after a boot.
 
-**Not yet verified on an instance**: the program here has only had its logic tested on the host and been built with the NDK; the parts close to the system (`mmap` / `mincore` / `readahead` / `pread` / `ioprio_set`, the thread pool, walking the directories) have not run in an instance. How to verify it there: see "Verifying on an instance" below.
+**Verified on an instance** in the combined on-instance run: the program works there (replay with the default `read` method gets 100 % on `--verify`, and the disk read from a cold boot until before the game starts dropped from 109–181 MB to 50–80 MB). The benefit of prefetch alone was not measured separately. How to verify it: see "Verifying on an instance" below.
 
 ## How it is wired in
 
@@ -43,7 +43,7 @@ All run as root in the guest.
 
 The manifest is written to a temporary file and renamed, so a replay never reads half of one.
 
-**replay**: reads the ranges in manifest order. Each file is checked first: one that is gone or whose size or modification time (with nanoseconds) changed is skipped as a whole. By default FUSE paths are read with `pread` into a buffer, the others with `readahead()`.
+**replay**: reads the ranges in manifest order. Each file is checked first: one that is gone or whose size or modification time (with nanoseconds) changed is skipped as a whole. By default everything is read with `pread` into a buffer (`--method read`). `readahead()` and `posix_fadvise()` are only hints and do not guarantee the data ends up in the cache: in the combined on-instance run the former default, `auto` (`pread` for FUSE paths, `readahead()` for the rest), got only 49 % on `--verify`, while `read` for everything got 100 %, so the default is now `read`. `auto` can still be chosen.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -53,7 +53,7 @@ The manifest is written to a temporary file and renamed, so a replay never reads
 | `--max-mb` | 0 (all) | read at most this much (cut in manifest order) |
 | `--keep-free-mb` | 0 (off) | only read into memory that is free now: the plan is cut to MemFree minus this |
 | `--deadline` | 120 | seconds; then it stops |
-| `--method` | auto | `auto` / `readahead` / `fadvise` / `read` |
+| `--method` | read | `read` / `auto` / `readahead` / `fadvise` |
 | `--nice` `--ioprio` `--sched` | 10 / be7 / other | priorities (ioprio may have no effect with the none scheduler virtio-blk usually has; use `--rate-mb-s` to hold it back) |
 | `--verify` | off | after reading, ask `mincore` how much of those ranges is cached |
 | `--dry-run` | off | check the files only, read nothing |
@@ -93,7 +93,7 @@ On a running instance, turn the manager's own daemon off first (instance setting
 
 1. `record <package> --verbose` (right after playing): candidate files, files with cached pages, files read through the FUSE view, total MB (Arknights is expected at 250–450 MB, capped at 400). No files with cached pages although the game has run means `mincore` does not work on this kernel or this kind of file.
 2. `replay <package> --dry-run`: every file passes, 0 skipped.
-3. `drop-caches`, then `replay <package> --verify`: verify should be above 95 %, and `Cached` should grow by about the planned amount; then try `--method readahead` / `read` / `fadvise` one by one, to see whether `readahead()` fills the FUSE layer.
+3. `drop-caches`, then `replay <package> --verify`: verify should be above 95 %, and `Cached` should grow by about the planned amount (the default `read` measured 100 %); then compare `--method auto` / `readahead` / `fadvise` (`auto` measured 49 %).
 4. Shut down and boot again: `replay --dry-run` should skip nothing (the random parts of the app folder names stay the same across reboots).
 5. A/B: cold boots alternating without and with the prefetch, then a cold start of the game; compare when the title page shows, when the home page is reached, the disk reads and the major faults; then a set that starts the game right after the boot. Criteria: the title page at least 1 s earlier, the home page 1.5–2.5 s earlier; the later part (CPU-bound) unchanged; no more swapped out than without. Repeat on a small (3 GB) instance.
 

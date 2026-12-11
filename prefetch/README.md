@@ -6,7 +6,7 @@
 
 冷开机后第一次启动游戏，比同一次开机里再启动一次慢：12-11 在明日方舟上量的是约 3.7 秒，其中约 2.2 秒在标题页出现之前，多读 200–300 MB（[ModAVD/ModAVD#509](https://github.com/ModAVD/ModAVD/issues/509)）。启动预读在开机后把游戏上一次启动读过的文件区间提前读进客体的页缓存。
 
-**还没上机验证**：这里的程序只在宿主上测过逻辑、用 NDK 编过；`mmap` / `mincore` / `readahead` / `pread` / `ioprio_set`、线程池、遍历目录这些贴着系统的部分都没在实例里跑过。上机怎么验见下面「上机验证」。
+**上机验证**：合并上机实测里程序在实例上跑通（回放默认的 `read` 方式 `--verify` 100 %，预读后冷开机到启动游戏前的读盘量由 109–181 MB 降到 50–80 MB）。录制的 A/B 单独收益还没单独量，上机怎么验见下面「上机验证」。
 
 ## 怎么接进来的
 
@@ -43,7 +43,7 @@ modavd-prefetch show   <清单文件>
 
 清单先写临时文件再改名，回放读不到半份。
 
-**replay**：按清单顺序读。每个文件先核对：不在、大小变了、修改时间（含纳秒）变了就整个跳过。默认 FUSE 路径用 `pread` 读进缓冲区，其余用 `readahead()`。
+**replay**：按清单顺序读。每个文件先核对：不在、大小变了、修改时间（含纳秒）变了就整个跳过。默认用 `pread` 读进缓冲区（`--method read`）。`readahead()` 和 `posix_fadvise()` 只是提示、不保证读进缓存：合并上机实测里默认的 `auto`（FUSE 路径 `pread`，其余 `readahead()`）读完 `--verify` 只有 49 %，全用 `read` 是 100 %，所以默认改成 `read`。`auto` 还能选。
 
 | 选项 | 默认 | 意思 |
 | --- | --- | --- |
@@ -53,7 +53,7 @@ modavd-prefetch show   <清单文件>
 | `--max-mb` | 0（全部） | 最多读多少（按清单顺序截断） |
 | `--keep-free-mb` | 0（关） | 只读进现在空着的内存：计划截到 MemFree 减这么多 |
 | `--deadline` | 120 | 秒，到时间停 |
-| `--method` | auto | `auto` / `readahead` / `fadvise` / `read` |
+| `--method` | read | `read` / `auto` / `readahead` / `fadvise` |
 | `--nice` `--ioprio` `--sched` | 10 / be7 / other | 优先级（virtio-blk 常用的调度器 none 上 ioprio 可能没效果，要压就用 `--rate-mb-s`） |
 | `--verify` | 关 | 读完用 `mincore` 看这些区间有多少在缓存里 |
 | `--dry-run` | 关 | 只核对文件，不读 |
@@ -93,7 +93,7 @@ pwsh -File prefetch\scripts\build-prefetch.ps1 -HostTests          # 只跑宿�
 
 1. `record <包名> --verbose`（游戏刚玩过）：候选文件数、有缓存页的文件数、经 FUSE 视图读到的文件数、总 MB（明日方舟预计 250–450 MB，按 400 封顶）。有缓存页的文件数是 0 而游戏明明跑过，就是 `mincore` 在这个内核或这类文件上没用。
 2. `replay <包名> --dry-run`：全部核对通过，跳过 0。
-3. `drop-caches` 再 `replay <包名> --verify`：verify 应在 95 % 以上，`Cached` 的增量接近计划量；再分别试 `--method readahead` / `read` / `fadvise`，看 `readahead()` 能不能填 FUSE 那层。
+3. `drop-caches` 再 `replay <包名> --verify`：verify 应在 95 % 以上，`Cached` 的增量接近计划量（默认的 `read` 实测是 100 %）；再分别试 `--method auto` / `readahead` / `fadvise` 对照（`auto` 实测 49 %）。
 4. 关机再开，`replay --dry-run` 应该没有跳过（应用目录名里的随机串重启不变）。
 5. A/B：不预读和预读两组交替冷开机冷启动游戏，比标题页出现的时刻、到主页的时刻、读盘量和主缺页；再做一组开机后很快就开游戏的。判据：标题页早 1 秒以上、到主页早 1.5–2.5 秒；后半段（CPU 瓶颈）不该变；预读组不比对照组多换出。小内存（3 GB）实例也要做一遍。
 
