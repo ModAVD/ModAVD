@@ -29,7 +29,9 @@ Two generations of translation layer are supported: ndk_translation 0.2.3 on the
 
 ## Only applies to apps on the list
 
-- The list is a comma-separated set of package names compiled into the companion library (`kDefaultGateTargets` in `companion/jni/native_to_guest_companion.cc`). It contains the 7 Onmyoji channel packages and the Ruyuan China-server package `com.lingxigames.yuan.cn`; Ruyuan is on the list to enable the fork compatibility protection described below.
+- The list is a comma-separated set of package names compiled into the companion library (`kDefaultGateTargets` in `companion/jni/gate_list.h`, together with the matching rule; the host test `companion/test/gate_list_test.cc` runs in CI). It contains the 7 Onmyoji channel packages, the Ruyuan China-server package `com.lingxigames.yuan.cn`, and the Arknights official `com.hypergryph.arknights` and bilibili `com.hypergryph.arknights.bilibili` packages; Ruyuan is on the list to enable the fork compatibility protection described below.
+- Arknights runs without the bridge; it is on the list only for the fork protection below as well. The translation layer translates on demand on every thread that runs guest code, and pretranslation ([#506](https://github.com/ModAVD/ModAVD/issues/506)) adds background threads in the game's process that do nothing but translate. When the game's ARM code issues the clone system call directly, it does not go through the host `fork()`, so no callback can make those threads stop first, and the child may inherit a translation-layer lock that is held and hang. Only processes on the list get the guard on the translation layer's `syscall` slot.
+- The list can be at most 511 bytes (the companion's list buffers are 512 bytes, checked at compile time).
 - If the property `modavd.gate.target` is set, it replaces the whole list; `setprop modavd.gate.target none` turns the bridge off.
 - After a process is forked, for apps not on the list the forwarding callbacks and the slots the companion library modified are restored to their original state, so behavior is the same as without the bridge.
 

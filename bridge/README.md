@@ -29,7 +29,9 @@ Google 的 native bridge 让 ART 和系统库保持原生 x86_64，只转译应�
 
 ## 只对名单里的应用生效
 
-- 名单是逗号分隔的包名，编进伴生库（`companion/jni/native_to_guest_companion.cc` 的 `kDefaultGateTargets`），包含《阴阳师》的 7 个渠道包和《如鸢》国服 `com.lingxigames.yuan.cn`；如鸢加入名单是为了启用下述 fork 兼容保护。
+- 名单是逗号分隔的包名，编进伴生库（`companion/jni/gate_list.h` 的 `kDefaultGateTargets`，匹配规则也在那里，宿主测试 `companion/test/gate_list_test.cc` 在 CI 里跑），包含《阴阳师》的 7 个渠道包、《如鸢》国服 `com.lingxigames.yuan.cn`，以及《明日方舟》官服 `com.hypergryph.arknights` 和 B 服 `com.hypergryph.arknights.bilibili`；如鸢加入名单是为了启用下述 fork 兼容保护。
+- 明日方舟不靠执行桥也能跑，加进名单同样只为下述 fork 保护：转译层在每个跑客体代码的线程上按需翻译，预转译（[#506](https://github.com/ModAVD/ModAVD/issues/506)）又在游戏进程里加了专门翻译的后台线程。游戏的 ARM 代码直接发 clone 系统调用时不经过宿主 `fork()`，没有任何回调能先让这些线程停下，子进程可能继承一把被拿着的转译层锁而卡死；只有名单里的进程有转译层 `syscall` 槽上的保护。
+- 名单最长 511 字节（伴生库里放名单的缓冲区是 512 字节，编译时检查）。
 - 属性 `modavd.gate.target` 设了就整体替换名单；`setprop modavd.gate.target none` 等于关掉。
 - 名单外的应用在进程派生后把转发回调和伴生库改过的槽位都撤回原样，行为和没装桥时一样。
 

@@ -59,6 +59,8 @@
 #include <sys/syscall.h>
 #include <android/fdsan.h>
 
+#include "gate_list.h"
+
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "ModAvdGate", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "ModAvdGate", __VA_ARGS__)
 
@@ -1244,21 +1246,10 @@ void RefreshHookedSlotTableIfModulesGrew() {
 // below invalidates it, so the fast path is a single relaxed atomic load with no
 // syscall. The child handler only stores to an atomic — it creates NO thread,
 // which is what previously bootlooped the device during zygote specialization.
-// Packages the bridge arms for when `modavd.gate.target` is unset. Keep this list
-// to titles whose behaviour under the bridge is known: every entry is a process
-// that gets a process-wide SIGSEGV handler, and an unknown one is a regression
-// waiting to be blamed on something else.
-//
-// 10-30: every 《阴阳师》 channel package MaaYYs knows (resource_pack\*\pipeline\
-// 启动游戏.json) — official/TapTap, the 雷电/MuMu download, bilibili, Huawei, OPPO,
-// vivo, 应用宝. They are the same game with the same hardening; only
-// com.netease.onmyoji has been measured. Without the bridge none of them starts at
-// all, so listing the rest cannot make them worse than stock.
-constexpr char kDefaultGateTargets[] =
-    "com.netease.onmyoji,com.netease.onmyoji.wyzymnqsd_cps,com.netease.onmyoji.bili,"
-    "com.netease.onmyoji.huawei,com.netease.onmyoji.nearme.gamecenter,"
-    "com.netease.onmyoji.vivo,com.tencent.tmgp.yys.zqb,com.lingxigames.yuan.cn";
-static_assert(sizeof(kDefaultGateTargets) <= 256, "Default targets must fit the gate buffers");
+// The built-in package list and the matching rule are in gate_list.h.
+static_assert(PROP_VALUE_MAX == modavd_gate::kPropValueMax,
+              "gate_list.h sizes the gate buffers by PROP_VALUE_MAX");
+using GateListBuffer = char[modavd_gate::kGateListCap];
 
 constexpr int kGateUnknown = 0;
 constexpr int kGateTarget = 1;
@@ -1279,36 +1270,13 @@ void GateForgetAfterFork() { g_gate_state.store(kGateUnknown, std::memory_order_
 // "none"). PROP_VALUE_MAX is 92 bytes, i.e. roughly four package names, so the
 // property cannot hold the whole built-in list; if an override ever needs more,
 // add a second property rather than reading a file (the constructor must not open
-// file descriptors in zygote). `target` receives the list that was used.
-bool OnGateList(const char* name, char* target, size_t target_cap) {
+// file descriptors in zygote). `target` receives the list that was used; taking it
+// as an array of exactly kGateListCap is what lets the copy below go unchecked.
+bool OnGateList(const char* name, GateListBuffer& target) {
   if (__system_property_get("modavd.gate.target", target) <= 0 || target[0] == '\0') {
-    const size_t n = sizeof(kDefaultGateTargets) < target_cap ? sizeof(kDefaultGateTargets) : target_cap;
-    memcpy(target, kDefaultGateTargets, n);
-    target[n - 1] = '\0';
+    memcpy(target, modavd_gate::kDefaultGateTargets, sizeof(modavd_gate::kDefaultGateTargets));
   }
-  bool match = false;
-  // Walk the comma-separated list without allocating. An entry matches the
-  // package's MAIN process, any of its sub-processes, and its app-zygote:
-  //
-  //   <pkg>            the main process
-  //   <pkg>:<name>     a sub-process declared with android:process=":name"
-  //   <pkg>_zygote     an app-zygote
-  //
-  // The sub-process form is not an edge case — it is how the hardening behaves.
-  // Measured: with only the exact name matched, com.netease.onmyoji ran fine while
-  // com.netease.onmyoji:PushService crash-looped with the identical signature
-  // (SEGV_ACCERR, same hook offset), because it loads libunisec too and was not
-  // armed. A per-package gate has to cover the whole package.
-  for (const char* p = target; *p != '\0' && !match;) {
-    const char* comma = strchr(p, ',');
-    const size_t len = comma != nullptr ? static_cast<size_t>(comma - p) : strlen(p);
-    if (len != 0 && strncmp(name, p, len) == 0) {
-      const char suffix = name[len];
-      match = suffix == '\0' || suffix == ':' || strcmp(name + len, "_zygote") == 0;
-    }
-    p = comma != nullptr ? comma + 1 : p + len;
-  }
-  return match;
+  return modavd_gate::GateListMatches(target, name);
 }
 
 bool IsTargetProcess() {
@@ -1329,8 +1297,8 @@ bool IsTargetProcess() {
   char lt[PROP_VALUE_MAX] = {};
   __system_property_get("modavd.gate.logsig", lt);
   g_logtrace.store(lt[0] == '1', std::memory_order_relaxed);
-  char target[256] = {};
-  const bool match = OnGateList(proc, target, sizeof(target));
+  GateListBuffer target = {};
+  const bool match = OnGateList(proc, target);
   const int state = match ? kGateTarget : kGateOther;
   g_gate_state.store(state, std::memory_order_release);
   if (state == kGateTarget || g_logtrace.load(std::memory_order_relaxed)) {
@@ -1763,8 +1731,8 @@ int RestoreTranslatorSlot(const char* symbol, void* real) {
 extern "C" __attribute__((visibility("default"))) int modavd_gate_detach_unless_target(
     const char* pkg) {
   if (pkg == nullptr || pkg[0] == '\0') return 1;  // unknown: keep today's behaviour
-  char target[256] = {};
-  if (OnGateList(pkg, target, sizeof(target))) return 1;
+  GateListBuffer target = {};
+  if (OnGateList(pkg, target)) return 1;
   g_detached.store(true, std::memory_order_release);
   g_gate_state.store(kGateOther, std::memory_order_release);
   int n = 0;
