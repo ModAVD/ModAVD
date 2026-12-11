@@ -519,7 +519,12 @@ function Get-PackageFiles {
 # 打包输入的指纹：任何一项变了就重打
 function Get-PackageFingerprint($files) {
     $in = [ordered]@{ version = "$BuildFull $Version"; sdk = (Sha (Join-Path $Sdk 'build-info.json')) }
-    foreach ($p in 'package', 'bridge', 'prefetch', 'scripts', 'tools/pubrel') { $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim() }
+    foreach ($p in 'package', 'bridge', 'prefetch', 'scripts', 'tools/pubrel', 'tools/gate') { $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim() }
+    # 桥和启动预读不是 AOSP 编出来的，复用的 SDK 树里可能还是旧的同名文件：按实际内容进指纹（assemble 再对固定的哈希）
+    $payloadDir = Join-Path $Sdk 'emulator\resources\modavd'
+    $in['payload'] = if (Test-Path -LiteralPath $payloadDir) {
+        @(Get-ChildItem -LiteralPath $payloadDir -File | Sort-Object Name | ForEach-Object { "$($_.Name)=$(Sha $_.FullName)" }) -join ';'
+    } else { '' }
     foreach ($k in $Components.Keys) {
         $in["${k}:branch"] = "$(Try-Git $Components[$k].Repo rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch")".Trim()
         $in["${k}:tag"] = Get-LatestTag $Components[$k].Repo

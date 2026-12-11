@@ -1682,6 +1682,29 @@ def check_gpl(package):
         raise ValueError(f"{path} is not the GPL-3.0 full text: SHA-256 with LF line endings is {got}, expected {expected}")
 
 
+PAYLOAD_SUMS = HERE.parent / "gate" / "payload.SHA256SUMS.txt"
+
+
+def check_payload(emulator, sums=None):
+    """The execution bridge and the launch prefetch program are not AOSP build outputs: stage-payload.ps1 puts them
+    into the SDK tree against tools/gate/payload.SHA256SUMS.txt. A reused SDK tree can still hold an older file under
+    the same name, and the inventory only compares names, so check the actual files against this commit's pins."""
+    lines = [l for l in Path(sums or PAYLOAD_SUMS).read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+    if not lines:
+        raise ValueError(f"{sums or PAYLOAD_SUMS} pins nothing")
+    for line in lines:
+        m = re.fullmatch(r"([0-9a-f]{64}) [ *](\S+)", line.strip())
+        if not m:
+            raise ValueError(f"Bad line in {sums or PAYLOAD_SUMS}: {line!r}")
+        path = Path(emulator) / safe_rel(m.group(2))
+        if not path.is_file():
+            raise FileNotFoundError(f"{path} is missing: run tools/gate/stage-payload.ps1 -Sdk <SDK root>")
+        got = sha(path)
+        if got != m.group(1):
+            raise ValueError(f"{path} is not the pinned payload: SHA-256 {got}, expected {m.group(1)}; "
+                             "run tools/gate/stage-payload.ps1 -Sdk <SDK root> again")
+
+
 def owned(args, create=False):
     no_links(args.output)
     marker = Path(args.output) / ".modavd-release.json"
@@ -1711,6 +1734,7 @@ def assemble(args):
     actual = {p.relative_to(sdk).as_posix() for p in sdk.rglob("*") if p.is_file()}
     if expected != actual:
         raise ValueError(f"SDK inventory changed; review packaging policy first. Missing={sorted(expected-actual)}, added={sorted(actual-expected)}")
+    check_payload(sdk)
     removed = []
     for r in rows:
         rel = safe_rel(r["文件"])

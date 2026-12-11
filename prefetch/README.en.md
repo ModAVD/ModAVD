@@ -45,6 +45,8 @@ The manifest is written to a temporary file and renamed, so a replay never reads
 
 **replay**: reads the ranges in manifest order. Each file is checked first: one that is gone or whose size or modification time (with nanoseconds) changed is skipped as a whole. By default everything is read with `pread` into a buffer (`--method read`). `readahead()` and `posix_fadvise()` are only hints and do not guarantee the data ends up in the cache: in the combined on-instance run the former default, `auto` (`pread` for FUSE paths, `readahead()` for the rest), got only 49 % on `--verify`, while `read` for everything got 100 %, so the default is now `read`. `auto` can still be chosen.
 
+The result is reported as it happened: with ead the byte count is what pread returned, and a file shorter than its ranges (end of file reached) counts as a short read. Exit status 0 means everything planned was read in full; 4 a partial replay (--deadline reached, stopped by a signal, a read error or a short read); 5 nothing read although something was planned; 3 an unusable manifest. The last line ends with complete / PARTIAL / NOTHING READ.
+
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--threads` | 2 | concurrency |

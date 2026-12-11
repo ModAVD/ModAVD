@@ -45,6 +45,8 @@ modavd-prefetch show   <清单文件>
 
 **replay**：按清单顺序读。每个文件先核对：不在、大小变了、修改时间（含纳秒）变了就整个跳过。默认用 `pread` 读进缓冲区（`--method read`）。`readahead()` 和 `posix_fadvise()` 只是提示、不保证读进缓存：合并上机实测里默认的 `auto`（FUSE 路径 `pread`，其余 `readahead()`）读完 `--verify` 只有 49 %，全用 `read` 是 100 %，所以默认改成 `read`。`auto` 还能选。
 
+读完按实际结果报：ead 方式按 pread 实际读到的字节记账，文件比清单短（读到文件尾）记一次短读。退出码 0 是计划的都读全了；4 是只读了一部分（到了 --deadline、被信号停下、读出错或短读）；5 是计划了却一个字节都没读到；3 是清单不能用。最后一行末尾写 complete / PARTIAL / NOTHING READ。
+
 | 选项 | 默认 | 意思 |
 | --- | --- | --- |
 | `--threads` | 2 | 并发 |

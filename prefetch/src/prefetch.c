@@ -29,6 +29,9 @@
  *   --keep-free-mb N (0 = off)  only read into memory that is free now: plan cut to MemFree - N
  *   --nice N (10)  --ioprio idle|be0..be7|none (be7)  --sched idle|other (other)
  *   --verify (after reading, mincore() says how much of it is cached)  --dry-run (check files only)  --verbose
+ *   Exit status: 0 every planned range read in full; 4 partial (deadline or signal, a read error, or a file shorter
+ *   than its ranges: some was read); 5 nothing read although something was planned; 3 no usable manifest.
+ *   With --method read the byte count is what pread() returned; readahead and fadvise count what was asked for.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -443,7 +446,7 @@ static rep_opts g_ro;
 static pf_list g_list;
 static uint64_t g_t0;
 static _Atomic size_t g_next;
-static _Atomic uint64_t g_bytes, g_ranges, g_files_ok, g_skip[4], g_ioerr;
+static _Atomic uint64_t g_bytes, g_ranges, g_files_ok, g_files_part, g_skip[4], g_ioerr, g_short;
 static volatile sig_atomic_t g_stop;
 static uint8_t *g_done;
 
@@ -500,9 +503,12 @@ static void *worker(void *arg) {
             continue;
         }
         if (method == M_READ && !buf && !(buf = (char *)malloc(g_ro.chunk))) method = M_READAHEAD;
-        for (size_t k = 0; k < f->n && !g_stop; k++) {
+        int whole = 1; /* every range of this file read in full */
+        size_t k = 0;
+        for (; k < f->n && !g_stop; k++) {
             uint64_t off = f->r[k].off, left = f->r[k].len;
-            while (left && !g_stop) {
+            while (left) {
+                if (g_stop) break;
                 uint64_t n = left < g_ro.chunk ? left : g_ro.chunk;
                 uint64_t el = now_ns() - g_t0;
                 if (g_ro.deadline > 0 && (double)el > g_ro.deadline * 1e9) {
@@ -512,24 +518,33 @@ static void *worker(void *arg) {
                 uint64_t w = pf_throttle_wait_ns(atomic_load(&g_bytes), el, g_ro.rate_bps);
                 if (w) sleep_ns(w);
                 int rc = 0;
+                uint64_t got = n;
                 if (method == M_READAHEAD) rc = (int)readahead(fd, (off64_t)off, (size_t)n);
                 else if (method == M_FADVISE) rc = posix_fadvise(fd, (off_t)off, (off_t)n, POSIX_FADV_WILLNEED);
                 else {
                     ssize_t r = pread(fd, buf, (size_t)n, (off_t)off);
+                    if (r < 0 && errno == EINTR) continue;
                     rc = r < 0 ? -1 : 0;
+                    got = r > 0 ? (uint64_t)r : 0;
                 }
                 if (rc) {
                     atomic_fetch_add(&g_ioerr, 1);
                     break; /* the rest of this range is not worth retrying */
                 }
-                atomic_fetch_add(&g_bytes, n);
-                off += n;
-                left -= n;
+                if (!got) {
+                    atomic_fetch_add(&g_short, 1); /* end of file before the range ends: the file got shorter */
+                    break;
+                }
+                atomic_fetch_add(&g_bytes, got);
+                off += got;
+                left -= got;
             }
+            if (left) whole = 0;
             atomic_fetch_add(&g_ranges, 1);
         }
+        if (k < f->n) whole = 0; /* stopped before the last range */
         g_done[i] = 1;
-        atomic_fetch_add(&g_files_ok, 1);
+        atomic_fetch_add(whole ? &g_files_ok : &g_files_part, 1);
         close(fd);
     }
     free(buf);
@@ -610,12 +625,17 @@ static int do_replay(const char *manifest) {
     uint64_t by = atomic_load(&g_bytes);
     printf("replay: MemFree %ld -> %ld MB, Cached %ld -> %ld MB (kernel numbers, before / after)\n", free_kb >> 10, meminfo_kb("MemFree") >> 10,
            cached_kb >> 10, meminfo_kb("Cached") >> 10);
+    uint64_t part = atomic_load(&g_files_part), ioerr = atomic_load(&g_ioerr), shortr = atomic_load(&g_short);
+    /* complete: every file that was still there read in full; nothing: something planned and not a byte read */
+    int rc = g_ro.dry ? 0 : (planned && !by) ? 5 : (g_stop || part || ioerr || shortr) ? 4 : 0;
     printf("replay: %s %s: %" PRIu64 " of %zu files, %" PRIu64 " ranges, %.1f MB %s in %.2f s (%.0f MB/s), skipped: gone %" PRIu64
-           " size %" PRIu64 " mtime %" PRIu64 ", io errors %" PRIu64 ", planned %.1f MB%s\n",
+           " size %" PRIu64 " mtime %" PRIu64 ", io errors %" PRIu64 ", short reads %" PRIu64 ", partial files %" PRIu64
+           ", planned %.1f MB%s, %s\n",
            g_list.pkg, g_ro.dry ? "(dry run)" : "", atomic_load(&g_files_ok), g_list.n, atomic_load(&g_ranges), (double)by / 1048576.0,
-           g_ro.dry ? "to read" : "requested", el, el > 0 ? (double)by / 1048576.0 / el : 0.0, atomic_load(&g_skip[PF_SKIP_MISSING]),
-           atomic_load(&g_skip[PF_SKIP_SIZE]), atomic_load(&g_skip[PF_SKIP_MTIME]), atomic_load(&g_ioerr),
-           (double)planned / 1048576.0, g_stop ? ", STOPPED (deadline or signal)" : "");
+           g_ro.dry ? "to read" : g_ro.method == M_READ ? "read" : "requested", el, el > 0 ? (double)by / 1048576.0 / el : 0.0,
+           atomic_load(&g_skip[PF_SKIP_MISSING]), atomic_load(&g_skip[PF_SKIP_SIZE]), atomic_load(&g_skip[PF_SKIP_MTIME]), ioerr, shortr,
+           part, (double)planned / 1048576.0, g_stop ? ", STOPPED (deadline or signal)" : "",
+           rc == 0 ? "complete" : rc == 4 ? "PARTIAL" : "NOTHING READ");
     if (g_ro.verify && !g_ro.dry) {
         uint64_t rq, rs;
         verify(&rq, &rs);
@@ -623,7 +643,7 @@ static int do_replay(const char *manifest) {
                (double)rs / 1048576.0, (double)rq / 1048576.0, rq ? 100.0 * (double)rs / (double)rq : 0.0);
     }
     pf_list_free(&g_list);
-    return 0;
+    return rc;
 }
 
 /* ================================================================= main */

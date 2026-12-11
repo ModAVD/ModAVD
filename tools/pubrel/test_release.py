@@ -1065,6 +1065,25 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not the GPL-3.0 full text"):
                 release.check_gpl(package)
 
+    def test_payload_checked_by_content(self):
+        """assemble checks the bridge and prefetch files in the SDK tree against tools/gate/payload.SHA256SUMS.txt:
+        an older file under the same name in a reused SDK tree is refused."""
+        emulator = self.folder()
+        sums = emulator / "sums.txt"
+        good = b"prefetch-new"
+        sums.write_text(f"{hashlib.sha256(good).hexdigest()}  resources/modavd/modavd-prefetch\n", encoding="utf-8")
+        with self.assertRaisesRegex(FileNotFoundError, "modavd-prefetch is missing"):
+            release.check_payload(emulator, sums)
+        (emulator / "resources/modavd").mkdir(parents=True)
+        (emulator / "resources/modavd/modavd-prefetch").write_bytes(b"prefetch-old")
+        with self.assertRaisesRegex(ValueError, "not the pinned payload"):
+            release.check_payload(emulator, sums)
+        (emulator / "resources/modavd/modavd-prefetch").write_bytes(good)
+        release.check_payload(emulator, sums)
+        # the real pin file parses and names every payload file under resources/modavd
+        names = [l.split()[1] for l in release.PAYLOAD_SUMS.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertIn("resources/modavd/modavd-prefetch", names)
+
     def test_installer_apk_requires_source_repo_and_manager_support(self):
         """Shipping components/installerx-revived.apk requires the pinned upstream source checkout (for GPL-3.0 source
         bundling) and a ModAVDManager commit that contains internal/emu/installerx.go."""
