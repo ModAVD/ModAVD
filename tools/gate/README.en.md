@@ -70,6 +70,7 @@ The key lines of the shim:
 - `shim-ctor companion libmodavd_gate.so loaded handle=...`: the companion library is up as well.
 - `shim-ctor companion dlopen(...) failed -> ... (bridge still up, gate absent)`: the companion library is missing. The bridge entry is there but the execution bridge does not work; the game still crashes as before, but arm64 itself is still fine.
 - `shim-ctor FAILED` / `shim-ctor INERT`: the real translation layer was not opened. `version` then stays 0, and `libnativebridge` cleanly gives up before ART calls `initialize`: the device boots normally and x86_64 is fine, there is just no arm64.
+- `cb=initialize pkg=<package> nosigsegv: NDK_TRANSLATION_FLAGS="…" (was "…" from …)`: this app process had the translation layer's `accurate-sigsegv` taken off by the list (see the property below); printed whether `modavd.nb.log` is on or not.
 
 Optional properties (it runs without any of them, and none is persistent):
 
@@ -78,6 +79,7 @@ Optional properties (it runs without any of them, and none is persistent):
 | `modavd.nb.log` | on | Set `0` / `false` / `off` to turn off the shim's per-call log; the constructor's log is always printed |
 | `modavd.nb.real` | `libndk_translation.so` | Library name or path of the real translation layer |
 | `modavd.nb.companion` | `libmodavd_gate.so` | Set `0` / `off` to not load the companion library (forwarding only) |
+| `modavd.ndk.nosigsegv.<package>` | not set | Set `1`: that package's processes start without the translation layer's `accurate-sigsegv`. The manager sets it at every boot from `ndk_fast_sigsegv` in the instance's `modavd.toml`, see [bridge/README.en.md](../../bridge/README.en.md) |
 | `modavd.gate.target` | the list compiled into the companion library | If set, it replaces the list as a whole; `none` means off |
 | `modavd.gate.slotstrict` | `0` | Make the slot check strict. For diagnosis only, not a fix |
 | `modavd.gate.logsig` / `probe` / `revprobe` | `0` | Per-point log of the signal path / observe only, no bridging |
