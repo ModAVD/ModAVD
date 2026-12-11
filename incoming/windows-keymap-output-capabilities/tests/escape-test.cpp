@@ -46,9 +46,13 @@ int main(int argc, char** argv) {
     press(touch, true);
     press(hold, true);
     press(hold, true, true);
+    assert((keys == QList<bool>{true}));
     press(pulse, true);
+    // The pulse releases the shared guest key before either physical key is up.
+    assert((keys == QList<bool>{true, false}));
     press(pulse, true, true);
     press(hold, false);
+    assert((keys == QList<bool>{true, false}));
     press(pulse, false);
     assert((keys == QList<bool>{true, false}));
     assert((touches == QList<ModavdKeymap::Touch>{ModavdKeymap::Touch::Down}));
