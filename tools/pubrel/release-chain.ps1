@@ -18,7 +18,7 @@ release-chain.ps1：发版链从「改组件版本号」到「开好 ModAVD 发�
   4. changelog：ModAVD 的发版 worktree（<WorkRoot>\ModAVD，分支 release-prep/<版本>，从 upstream 的 release/0.<N>；没有这条分支就从
      main 头建）里跑 collect-changelog.ps1（-Note、-NoteEn、-MinAutoMas、-Hold 照传），输入法重签了就把它的哈希钉进
      tools/pubrel/config/components.SHA256SUMS.txt，提交。
-  5. package：用这个 worktree 的 release.ps1 打包。输入（worktree 里 package/、bridge/、scripts/、tools/pubrel/ 的树，组件发版
+  5. package：用这个 worktree 的 release.ps1 打包。输入（worktree 里 package/、bridge/、prefetch/、scripts/、tools/pubrel/ 的树，组件发版
      分支头，组件产物、SDK、社区版管理器参数）记成指纹：指纹没变、输出还在就不重打；任何一项变了（比如组件发版分支上改了
      更新说明）自动重打，后面的发版文件跟着重拼。
   6. replay：按这一版的补丁在本机配置 SrcRoot 的三个源码仓库里回放 release/0.<N> 和 tag v<版本>（不推），逐提交核树、作者。
@@ -519,7 +519,12 @@ function Get-PackageFiles {
 # 打包输入的指纹：任何一项变了就重打
 function Get-PackageFingerprint($files) {
     $in = [ordered]@{ version = "$BuildFull $Version"; sdk = (Sha (Join-Path $Sdk 'build-info.json')) }
-    foreach ($p in 'package', 'bridge', 'scripts', 'tools/pubrel') { $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim() }
+    foreach ($p in 'package', 'bridge', 'prefetch', 'scripts', 'tools/pubrel', 'tools/gate') { $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim() }
+    # 桥和启动预读不是 AOSP 编出来的，复用的 SDK 树里可能还是旧的同名文件：按实际内容进指纹（assemble 再对固定的哈希）
+    $payloadDir = Join-Path $Sdk 'emulator\resources\modavd'
+    $in['payload'] = if (Test-Path -LiteralPath $payloadDir) {
+        @(Get-ChildItem -LiteralPath $payloadDir -File | Sort-Object Name | ForEach-Object { "$($_.Name)=$(Sha $_.FullName)" }) -join ';'
+    } else { '' }
     foreach ($k in $Components.Keys) {
         $in["${k}:branch"] = "$(Try-Git $Components[$k].Repo rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch")".Trim()
         $in["${k}:tag"] = Get-LatestTag $Components[$k].Repo
