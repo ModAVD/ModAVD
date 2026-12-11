@@ -62,11 +62,15 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "ModAvdGate", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "ModAvdGate", __VA_ARGS__)
 
-// The experimental pretranslator (bridge/pretrans, see pt_api.h) is linked into this
-// library; off unless modavd.pt is set. Declared weak so the tests that compile this
-// file on its own still link: without it the pointers are null and every use below
-// is skipped.
+// The experimental chainer (bridge/chain, see chain_api.h) and pretranslator
+// (bridge/pretrans, see pt_api.h) are linked into this library; off unless
+// modavd.chain=1 / modavd.pt is set. Declared weak so the tests that compile this
+// file on its own still link: without them the pointers are null and every use
+// below is skipped.
 extern "C" {
+__attribute__((weak)) int modavd_chain_install(void);
+__attribute__((weak)) int modavd_chain_fork_trylock(void);
+__attribute__((weak)) void modavd_chain_fork_unlock(void);
 __attribute__((weak)) int modavd_pt_install(void);
 __attribute__((weak)) void modavd_pt_fork_pause(void);
 __attribute__((weak)) void modavd_pt_fork_resume(void);
@@ -1998,8 +2002,14 @@ ForkAttempt TryForkLocks(CacheScanStats* measured = nullptr) {
     if (pthread_mutex_trylock(g_fork_locks[got]) != 0) break;
   }
   ForkAttempt result = ForkAttempt::kLockBusy;
+  // The chainer's lock joins the set: taken last, never waited for, so a child
+  // inherits its tables and the code they describe in step with each other.
+  bool chain_held = false;
   if (got == kNumForkLocks && !g_fork_safety.load(std::memory_order_acquire)) {
     result = ForkAttempt::kDisabled;
+  } else if (got == kNumForkLocks && modavd_chain_fork_trylock != nullptr &&
+             !(chain_held = modavd_chain_fork_trylock() != 0)) {
+    // Busy: release everything and let the caller retry, as for a translator lock.
   } else if (got == kNumForkLocks) {
     CacheScanStats stats;
     const long begin = MonoNs();
@@ -2020,6 +2030,7 @@ ForkAttempt TryForkLocks(CacheScanStats* measured = nullptr) {
       result = ForkAttempt::kUnknown;
     }
   }
+  if (chain_held) modavd_chain_fork_unlock();
   while (got > 0) pthread_mutex_unlock(g_fork_locks[--got]);
   return result;
 }
@@ -2068,6 +2079,8 @@ void ForkRelease() {
   // soon as the last mutex is released; this release must never erase it.
   g_fork_held = false;
   g_fork_owner = 0;
+  // No-op unless TryForkLocks took the chain lock for this fork.
+  if (modavd_chain_fork_unlock != nullptr) modavd_chain_fork_unlock();
   for (int i = kNumForkLocks; i > 0; --i) pthread_mutex_unlock(g_fork_locks[i - 1]);
   if (modavd_pt_fork_resume != nullptr) modavd_pt_fork_resume();
 }
@@ -2731,10 +2744,15 @@ __attribute__((constructor)) static void ModAvdGateAutoInit() {
   if (!InstallTranslatorHooks()) {
     LOGE("could not install any libndk_translation GOT trigger at load time");
   }
+  // Experimental chainer: with modavd.chain=1 at zygote start, four more translator
+  // GOT slots get forwarding wrappers here. It decides per process later, from the
+  // shim's initialize(); the gate's own slots and its detach are independent of it.
+  if (modavd_chain_install != nullptr) modavd_chain_install();
   // Experimental pretranslator: with modavd.pt set at zygote start, wraps the
-  // translator's publication GOT slot (SetTranslatedAndUnlock) here. It decides per
-  // process later, from the shim's initialize(); the gate's own slots and its detach
-  // are independent of it.
+  // translator's publication GOT slot (SetTranslatedAndUnlock) here, in front of the
+  // chainer's stand-in when that is in (so it must run after the chainer's install).
+  // It decides per process later, from the shim's initialize(); the gate's own slots
+  // and its detach are independent of it.
   if (modavd_pt_install != nullptr) modavd_pt_install();
   int rc = modavd_gate_init();
   if (rc == 1) {

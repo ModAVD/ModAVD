@@ -3,8 +3,12 @@ LOCAL_PATH := $(call my-dir)
 include $(CLEAR_VARS)
 LOCAL_MODULE    := modavd_gate
 LOCAL_SRC_FILES := native_to_guest_companion.cc
+# The experimental chainer (bridge/chain), off unless modavd.chain=1. Same rule as
+# below: no thread_local in any of these files.
+LOCAL_SRC_FILES += ../../chain/chain_runtime.cc ../../chain/chain_scan.cc ../../chain/chain_table.cc
+LOCAL_SRC_FILES += ../../chain/chain_patch.cc
 # The experimental pretranslator (bridge/pretrans), off unless modavd.pt is set.
-# Same rule as below: no thread_local in any of these files.
+# Same rule: no thread_local in any of these files.
 LOCAL_SRC_FILES += ../../pretrans/pt_runtime.cc ../../pretrans/pt_format.cc ../../pretrans/pt_modules.cc
 LOCAL_SRC_FILES += ../../pretrans/pt_record.cc ../../pretrans/pt_plan.cc
 # DO NOT add -ftls-model=initial-exec here. It was tried and it bricks the device's

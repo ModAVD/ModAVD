@@ -22,7 +22,8 @@ On an x86_64 image, native x86 ART executes `call [GOT slot]` and jumps into an 
 | --- | --- | --- |
 | `nbshim/` | `libmodavd_bridge.so` | Our own native bridge entry point. `ro.dalvik.vm.native.bridge` points to it, and `libnativebridge` opens it and fetches `NativeBridgeItf`. It opens the real translation layer, copies the real struct over byte by byte using the length for its version (v6 = 144, v7 = 160, v8 = 168 bytes), forwards each entry, and brings up the companion library |
 | `companion/` | `libmodavd_gate.so` | The bridge proper. Using the interfaces the translation layer itself exports (`WrapGuestFunctionImpl`, `RunGuestCall`, `GuestMapShadow`, `MakeTrampolineCallable`), it adds from the outside the missing path "native x86 calls a translated arm64 function through a rewritten GOT slot" |
-| `pretrans/` | compiled into `libmodavd_gate.so` | The experimental "start-up code manifest + parallel pretranslation" feature, off by default; see "Pretranslation" below |
+| `chain/` | built into `libmodavd_gate.so` | The translation layer's in-process direct chainer (ModAVD/ModAVD#489): rewrites the exits between optimized-tier code into direct jumps. Only for ndk_translation 0.2.3; it has its own switch, the `modavd.chain.*` properties (the manager sets them at every start from `ndk_direct_chain` in the instance's `modavd.toml`), separate from the bridge's list above; described in `chain/README.md` (Chinese only) |
+| `pretrans/` | built into `libmodavd_gate.so` | The experimental "start-up code manifest + parallel pretranslation" feature, off by default; see "Pretranslation" below |
 | `nbshim/modavd_bridge.rc` | — | Re-registers the arm64 `binfmt_misc` for the new property value (the one that ships with the image recognizes only `libndk_translation.so`, so once the property changes, arm64 executables silently fail to run); loads zram at boot on instances that have been remounted |
 
 Two generations of translation layer are supported: ndk_translation 0.2.3 on the API 34 image (this is what ModAVD uses) and Berberis 16 on API 36.1. Symbols are resolved by name from the already mapped images, not tied to a build-id.
@@ -32,6 +33,17 @@ Two generations of translation layer are supported: ndk_translation 0.2.3 on the
 - The list is a comma-separated set of package names compiled into the companion library (`kDefaultGateTargets` in `companion/jni/native_to_guest_companion.cc`). It contains the 7 Onmyoji channel packages and the Ruyuan China-server package `com.lingxigames.yuan.cn`; Ruyuan is on the list to enable the fork compatibility protection described below.
 - If the property `modavd.gate.target` is set, it replaces the whole list; `setprop modavd.gate.target none` turns the bridge off.
 - After a process is forked, for apps not on the list the forwarding callbacks and the slots the companion library modified are restored to their original state, so behavior is the same as without the bridge.
+
+## Turning accurate-sigsegv off per game
+
+The image turns the translation layer's `accurate-sigsegv` on in `/system/build.prop` (`ro.ndk_translation.flags`). With it off, the optimizing tier no longer splits a block at every memory access that may fault: NEON loops take 0.59–0.66 of the time and scalar float 0.85; Arknights reached its home screen about 8 % sooner on a loaded 6-core host. The price is that a program whose SIGSEGV handler edits the context and resumes hangs in that tier, so it can only be turned off per game, after checking that game (ModAVD/ModAVD#488). Arknights ran a full round of daily tasks without it with no hang or crash, and the manager turns it off for Arknights by default.
+
+- The list is one property per package: `modavd.ndk.nosigsegv.<package>` set to `1` turns it off. A non-`ro.` property value holds at most 91 bytes, a few package names; a property name has no such limit. The manager sets these properties at every boot from `[guest] ndk_fast_sigsegv` in the instance's `modavd.toml`; by default for Arknights, official server `com.hypergryph.arknights` and Bilibili server `com.hypergryph.arknights.bilibili`. With the list set empty it sets none.
+- Before the shim calls the translation layer's `initialize` in an app process, it takes the package from `private_dir` and looks the property up. For a listed package it takes the translation layer's current flags (environment variable, then the property without `ro.`, then the `ro.` property, the translation layer's own order), drops `accurate-sigsegv` and writes the rest into the environment variable `NDK_TRANSLATION_FLAGS`; every other flag stays. Only that app process and what it forks or executes see it; no global property changes.
+- The translation layer reads its flags the first time it needs one in the app process (inside `initialize`), not in zygote, so every start of a game follows the list as it is then.
+- It works with ndk_translation 0.2.3 on the API 34 image only (the one ModAVD ships). Berberis 16 (API 36.1) is not supported: by disassembly, its library reads its flags in `.init_array` as soon as it is loaded, so they are cached in zygote and `BERBERIS_FLAGS` set in the app process comes too late; the shim leaves it alone.
+- When it applies, logcat has a line `ModAvdNB: cb=initialize pkg=<package> nosigsegv: NDK_TRANSLATION_FLAGS="…" (was "…" from …)`, whether the debug log is on or not.
+- The string handling is in `nbshim/jni/flag_edit.h`, with a host test in `nbshim/test/flag_edit_test.cc` (run in CI).
 
 ## Raw clone protection on API 34
 

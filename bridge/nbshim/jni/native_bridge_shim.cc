@@ -53,8 +53,11 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/system_properties.h>
+#include <stdlib.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#include "flag_edit.h"
 
 #define LOG_TAG "ModAvdNB"
 
@@ -156,6 +159,13 @@ size_t g_real_bytes = 0;                        // how much of *g_real the ctor 
 using GateDetachFn = int (*)(const char* pkg);
 GateDetachFn g_companion_detach = nullptr;
 
+// The companion's experimental chainer (bridge/chain/chain_api.h), both optional:
+// modavd_chain_on_initialize decides per package whether it is on in this process,
+// modavd_chain_pre_zygote_fork turns it off again before an app-zygote forks.
+using ChainOnInitializeFn = int (*)(const char* pkg);
+using ChainPreZygoteForkFn = void (*)();
+ChainOnInitializeFn g_chain_on_initialize = nullptr;
+ChainPreZygoteForkFn g_chain_pre_zygote_fork = nullptr;
 // The companion's experimental pretranslator (bridge/pretrans/pt_api.h), both
 // optional: modavd_pt_on_initialize decides per package whether it is on in this
 // process (and gets the code-cache directory it keeps its manifest in),
@@ -312,6 +322,92 @@ bool PackageFromPrivateDir(const char* dir, char* out, size_t cap) {
 
 void ShimPreZygoteFork();  // defined below; ShimInitialize may have to keep it installed
 
+// ---------------------------------------------------------------------------
+// accurate-sigsegv off for listed packages (ModAVD/ModAVD#488).
+//
+// The image turns the translator's accurate-sigsegv flag on for everything
+// (ro.ndk_translation.flags=accurate-sigsegv in /system/build.prop).  Without it the
+// optimizing tier stops splitting a block at every memory access that may fault:
+// NEON loops took 0.59-0.66 of the time and scalar float 0.85 (11-27), and Arknights
+// reached its home screen 8 % sooner with 15 % less game CPU on a loaded 6-core host
+// (12-11).  The price: code whose SIGSEGV handler edits the context and resumes hangs
+// in that tier (a probe doing exactly that hung every time), so it can only be turned
+// off per game, after that game has been checked.
+//
+// How ndk_translation 0.2.3 (API 34, the one ModAVD ships) reads it: the environment
+// variable first, an empty value counting as set; then the property without the "ro."
+// prefix, then the ro. one.  It reads them the first time a flag is asked for, which
+// is inside initialize(), in the app process and not in zygote: a setprop between two
+// starts of a game took effect without restarting zygote, and the flag word read out
+// of the game's memory followed it (11-27).  initialize() below is therefore the last
+// moment to change it and the first at which the package is known.
+//
+// Berberis 16 (API 36.1) is left alone: its library asks for a flag from .init_array
+// (host_platform::kPlatformCapabilities, the same as open-source platform.cc), so it
+// has read and cached its flags in zygote when the library was loaded, and an app
+// process inherits that.  BERBERIS_FLAGS set here would come too late and the log
+// line would lie.
+//
+// The list is one property per package, modavd.ndk.nosigsegv.<package> = 1, which the
+// manager sets at every boot from the instance's modavd.toml: a non-ro property value
+// holds at most 91 bytes, three or four package names, while a name has no such
+// limit.  For a listed package the effective flags, when they hold accurate-sigsegv,
+// are put into NDK_TRANSLATION_FLAGS without that flag, so any other flag the image
+// sets stays.  Only this process (and what it forks or execs) sees the variable;
+// nothing global changes.
+// ---------------------------------------------------------------------------
+
+constexpr char kNoSigsegvPrefix[] = "modavd.ndk.nosigsegv.";
+constexpr char kAccurateSigsegv[] = "accurate-sigsegv";
+
+struct FlagSource {
+  const char* env;      // read first, an empty value counts
+  const char* prop;     // then this, the ro. name without "ro."
+  const char* ro_prop;  // then the image's own
+};
+
+// 0.2.3 (API 34) only: Berberis 16 reads its flags in zygote (see above).  An image
+// without these properties is left alone.
+constexpr FlagSource kFlagSources[] = {
+    {"NDK_TRANSLATION_FLAGS", "ndk_translation.flags", "ro.ndk_translation.flags"},
+};
+
+void DropAccurateSigsegvIfListed(const char* private_dir) {
+  char pkg[128];
+  if (!PackageFromPrivateDir(private_dir, pkg, sizeof(pkg))) return;
+  char name[sizeof(kNoSigsegvPrefix) + sizeof(pkg)];
+  if (!modavd_nb::PropertyNameFor(kNoSigsegvPrefix, pkg, name, sizeof(name))) return;
+  char on[PROP_VALUE_MAX] = {0};
+  if (__system_property_get(name, on) <= 0 || strcmp(on, "1") != 0) return;
+  for (const FlagSource& src : kFlagSources) {
+    // a copy: setenv may move the string getenv points at
+    char was[256] = {0};
+    const char* from = src.env;
+    const char* env = getenv(src.env);
+    if (env != nullptr) {
+      if (strlen(env) >= sizeof(was)) continue;
+      strcpy(was, env);
+    } else if (__system_property_get(src.prop, was) > 0) {
+      from = src.prop;
+    } else if (__system_property_get(src.ro_prop, was) > 0) {
+      from = src.ro_prop;
+    } else {
+      continue;  // this generation is not on the image
+    }
+    char edited[256];
+    if (!modavd_nb::DropFlag(was, kAccurateSigsegv, edited, sizeof(edited))) continue;
+    if (setenv(src.env, edited, 1) != 0) {
+      NB_LOGE("cb=initialize pkg=%s nosigsegv: setenv(%s) failed, flags stay \"%s\" pid=%d", pkg,
+              src.env, was, static_cast<int>(getpid()));
+      continue;
+    }
+    // Always logged, also for a package the gate detaches: which games run without
+    // accurate-sigsegv is the first thing to know when one of them hangs.
+    NB_LOGI("cb=initialize pkg=%s nosigsegv: %s=\"%s\" (was \"%s\" from %s) pid=%d", pkg, src.env,
+            edited, was, from, static_cast<int>(getpid()));
+  }
+}
+
 bool ShimInitialize(const void* runtime_cbs, const char* private_dir,
                     const char* instruction_set) {
   // THE question phase 1 exists to answer: is this called once in zygote, or once
@@ -323,6 +419,8 @@ bool ShimInitialize(const void* runtime_cbs, const char* private_dir,
     NB_LOGF("cb=initialize REFUSED: no real translator — arm64 support is off");
     return false;
   }
+  // Before either path below calls the translator's initialize, which reads its flags.
+  DropAccurateSigsegvIfListed(private_dir);
   // 分流 (10-30).  This is the first callback in a freshly forked app process, ahead
   // of the translator's own initialisation and of ART asking for signal handlers.
   // For a package that is not on the companion's gate list, hand libnativebridge the
@@ -334,14 +432,18 @@ bool ShimInitialize(const void* runtime_cbs, const char* private_dir,
   const GateDetachFn detach = __atomic_load_n(&g_companion_detach, __ATOMIC_ACQUIRE);
   char pkg[128];
   const bool have_pkg = PackageFromPrivateDir(private_dir, pkg, sizeof(pkg));
-  // The pretranslator has its own switch and its own package list (modavd.pt.*), not
+  // The chainer has its own switch and its own package list (modavd.chain.*), not
   // the gate's: decided here as well, before this process translates anything.
+  const ChainOnInitializeFn chain = __atomic_load_n(&g_chain_on_initialize, __ATOMIC_ACQUIRE);
+  const bool chain_on = have_pkg && chain != nullptr && chain(pkg) != 0;
+  // So has the pretranslator (modavd.pt.*); it also gets the code-cache directory.
   const PtOnInitializeFn pt = __atomic_load_n(&g_pt_on_initialize, __ATOMIC_ACQUIRE);
   const bool pt_on = have_pkg && pt != nullptr && pt(pkg, private_dir) != 0;
   if (detach != nullptr && have_pkg && detach(pkg) == 0) {
     memcpy(&NativeBridgeItf, g_real, g_real_bytes);
-    // Still ours when the pretranslator is on: it must hear about an app-zygote's fork.
-    if (pt_on) NativeBridgeItf.preZygoteFork = ShimPreZygoteFork;
+    // Still ours when the chainer or the pretranslator is on: each must hear about an
+    // app-zygote's fork.
+    if (chain_on || pt_on) NativeBridgeItf.preZygoteFork = ShimPreZygoteFork;
     __atomic_store_n(&g_log_on, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_log_pid, static_cast<int>(getpid()), __ATOMIC_RELAXED);
     NB_LOGI("cb=initialize pkg=%s not on the gate list: stock translator from here on pid=%d",
@@ -430,8 +532,13 @@ void ShimPreZygoteFork() {
   // Runs in an app-zygote immediately before fork().  Keep it allocation-free and
   // fd-free; the trace macro only reads /proc/self/cmdline and closes the fd.
   NB_TRACE("preZygoteFork", g_n_pre_zygote_fork, "ppid=%d", static_cast<int>(getppid()));
+  // The pretranslator first: it joins its threads, which may be calling into the
+  // translator and so through the chainer's stand-ins.
   const PtPreZygoteForkFn pt_fork = __atomic_load_n(&g_pt_pre_zygote_fork, __ATOMIC_ACQUIRE);
   if (pt_fork != nullptr) pt_fork();  // joins the pretranslator's threads, if any
+  const ChainPreZygoteForkFn chain_fork =
+      __atomic_load_n(&g_chain_pre_zygote_fork, __ATOMIC_ACQUIRE);
+  if (chain_fork != nullptr) chain_fork();  // no-op unless the chainer is on here
   if (!Ready() || g_real->preZygoteFork == nullptr) return;
   g_real->preZygoteFork();
 }
@@ -662,13 +769,22 @@ __attribute__((constructor)) void ShimCtor() {
     // Optional export too: an older companion without it leaves every app on the shim.
     const auto dt = reinterpret_cast<GateDetachFn>(dlsym(ch, "modavd_gate_detach_unless_target"));
     __atomic_store_n(&g_companion_detach, dt, __ATOMIC_RELEASE);
-    // Optional as well: a companion without the pretranslator simply has neither.
+    // Optional as well: a companion without the chainer or the pretranslator simply
+    // has neither pair.
+    const auto ci =
+        reinterpret_cast<ChainOnInitializeFn>(dlsym(ch, "modavd_chain_on_initialize"));
+    const auto cz =
+        reinterpret_cast<ChainPreZygoteForkFn>(dlsym(ch, "modavd_chain_pre_zygote_fork"));
+    __atomic_store_n(&g_chain_on_initialize, ci, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_chain_pre_zygote_fork, cz, __ATOMIC_RELEASE);
     const auto pi = reinterpret_cast<PtOnInitializeFn>(dlsym(ch, "modavd_pt_on_initialize"));
     const auto pz = reinterpret_cast<PtPreZygoteForkFn>(dlsym(ch, "modavd_pt_pre_zygote_fork"));
     __atomic_store_n(&g_pt_on_initialize, pi, __ATOMIC_RELEASE);
     __atomic_store_n(&g_pt_pre_zygote_fork, pz, __ATOMIC_RELEASE);
-    NB_LOGI("shim-ctor companion %s loaded handle=%p first-chance=%p detach=%p pt=%p/%p", companion,
-            ch, reinterpret_cast<void*>(fc), reinterpret_cast<void*>(dt), reinterpret_cast<void*>(pi),
+    NB_LOGI("shim-ctor companion %s loaded handle=%p first-chance=%p detach=%p chain=%p/%p "
+            "pt=%p/%p",
+            companion, ch, reinterpret_cast<void*>(fc), reinterpret_cast<void*>(dt),
+            reinterpret_cast<void*>(ci), reinterpret_cast<void*>(cz), reinterpret_cast<void*>(pi),
             reinterpret_cast<void*>(pz));
   }
 }
