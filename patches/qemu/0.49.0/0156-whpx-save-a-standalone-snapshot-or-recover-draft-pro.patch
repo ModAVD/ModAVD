@@ -1,0 +1,355 @@
+From 8193697bd6c0e42c9014af19d800a6774fbefcda Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 17:53:45 +0800
+Subject: [PATCH 156/163] whpx: save a standalone snapshot or recover draft
+ profiles
+
+---
+ .../android/skin/qt/modavd-keymap-editor.cpp  |  67 +++++++++-
+ .../android/skin/qt/modavd-keymap-save.cpp    | 124 +++++++++++++++++-
+ .../src/android/skin/qt/modavd-keymap-save.h  |   3 +
+ 3 files changed, 191 insertions(+), 3 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+index b476a37b8..477120ba2 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+@@ -17,6 +17,7 @@
+ #include <QCheckBox>
+ #include <QComboBox>
+ #include <QDialog>
++#include <QFileDialog>
+ #include <QFormLayout>
+ #include <QHBoxLayout>
+ #include <QInputDialog>
+@@ -414,6 +415,7 @@ class KeymapEditor : public QDialog {
+     void changeParameter(int value);
+     void proceed(const std::function<void()>& next);
+     void save(bool enable, const std::function<void(bool)>& next = {});
++    void saveCopy(const std::function<void()>& next = {});
+     void pause();
+ 
+     QJsonArray bindings() const;
+@@ -431,6 +433,7 @@ class KeymapEditor : public QDialog {
+     std::optional<Drag> mDrag;
+     bool mBusy = false;
+     bool mCollapsed = false;
++    bool mSnapshotPaused = false;
+ 
+     QLabel* mRuntime = nullptr;
+     QLabel* mNotice = nullptr;
+@@ -452,6 +455,7 @@ class KeymapEditor : public QDialog {
+     QSlider* mOpacity = nullptr;
+     QPushButton* mSave = nullptr;
+     QPushButton* mEnable = nullptr;
++    QPushButton* mCopy = nullptr;
+     QPushButton* mPause = nullptr;
+     QPushButton* mCancel = nullptr;
+ };
+@@ -591,6 +595,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+     mCancel = button(finishing, ui("Cancel", "取消"), [this] { reject(); });
+     mSave = button(finishing, ui("Save", "保存"),
+                    [this] { save(mSaved.value("enabled").toBool()); });
++    mCopy = button(finishing, ui("Save a copy…", "另存副本…"), [this] { saveCopy(); });
+     mEnable = button(finishing, ui("Save and enable", "保存并启用"), [this] {
+         save(true, [this](bool applied) {
+             if (applied) {
+@@ -598,6 +603,10 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+             }
+         });
+     });
++    const bool standalone = modavd::keymap::isStandaloneSnapshot();
++    mSave->setVisible(!standalone);
++    mEnable->setVisible(!standalone);
++    mCopy->setVisible(standalone);
+     layout->addLayout(finishing);
+     setMinimumWidth(320);
+     setTabOrder(mProfiles, mClone);
+@@ -650,6 +659,7 @@ void KeymapEditor::openEditor() {
+ }
+ 
+ void KeymapEditor::reloadDraft() {
++    mCopy->setVisible(modavd::keymap::isStandaloneSnapshot());
+     mLoadError.clear();
+     mSaved = modavd::keymap::loadDocument(&mLoadError);
+     mNotice->clear();
+@@ -760,6 +770,7 @@ void KeymapEditor::refresh() {
+     mOpacity->setEnabled(mHints->isChecked());
+     mSave->setEnabled(!mBusy && valid && mDraft != mSaved);
+     mEnable->setEnabled(!mBusy && hasProfile && compatible);
++    mCopy->setEnabled(!mBusy && valid);
+     mPause->setEnabled(!mBusy && valid);
+     mCancel->setEnabled(!mBusy);
+     if (!valid) {
+@@ -1179,14 +1190,20 @@ void KeymapEditor::proceed(const std::function<void()>& next) {
+                     ui("This draft has unsaved changes.", "草稿中有未保存的修改。"),
+                     QMessageBox::NoButton, this);
+     auto* saveButton =
+-        box.addButton(ui("Save and continue", "保存并继续"), QMessageBox::AcceptRole);
++        box.addButton(modavd::keymap::isStandaloneSnapshot()
++                          ? ui("Save a copy and continue", "另存副本并继续")
++                          : ui("Save and continue", "保存并继续"), QMessageBox::AcceptRole);
+     auto* discard =
+         box.addButton(ui("Discard changes", "放弃修改"), QMessageBox::DestructiveRole);
+     auto* cancel = box.addButton(ui("Keep editing", "继续编辑"), QMessageBox::RejectRole);
+     box.setDefaultButton(cancel);
+     box.exec();
+     if (box.clickedButton() == saveButton) {
+-        save(mSaved.value("enabled").toBool(), [next](bool) { next(); });
++        if (modavd::keymap::isStandaloneSnapshot()) {
++            saveCopy(next);
++        } else {
++            save(mSaved.value("enabled").toBool(), [next](bool) { next(); });
++        }
+     } else if (box.clickedButton() == discard) {
+         mUndo.clear();
+         applyDraft(mSaved);
+@@ -1235,6 +1252,7 @@ void KeymapEditor::save(bool enable, const std::function<void(bool)>& next) {
+             mBusy = false;
+             if (!error.isEmpty()) {
+                 refresh();
++                mCopy->show();
+                 mNotice->setText(error);
+                 return;
+             }
+@@ -1247,6 +1265,7 @@ void KeymapEditor::save(bool enable, const std::function<void(bool)>& next) {
+             const bool applied =
+                 reloaded &&
+                 (!enablesMapping || viewportMatches(mWindow, selectedProfile(saved)));
++            mCopy->hide();
+             mSaved = std::move(saved);
+             mUndo.clear();
+             applyDraft(mSaved);
+@@ -1259,10 +1278,51 @@ void KeymapEditor::save(bool enable, const std::function<void(bool)>& next) {
+         });
+ }
+ 
++void KeymapEditor::saveCopy(const std::function<void()>& next) {
++    if (mBusy || mDraft.isEmpty()) {
++        return;
++    }
++    const bool standalone = modavd::keymap::isStandaloneSnapshot();
++    QFileDialog picker(this, standalone ? ui("Save a keymap snapshot", "另存按键映射快照")
++                                        : ui("Export draft profiles", "导出草稿方案"));
++    picker.setAcceptMode(QFileDialog::AcceptSave);
++    picker.setNameFilter(standalone
++        ? ui("Keymap snapshots (*.snapshot.json)", "按键映射快照 (*.snapshot.json)")
++        : ui("ModAVD keymaps (*.modavd-keymap.json)", "ModAVD 按键方案 (*.modavd-keymap.json)"));
++    picker.setDefaultSuffix(standalone ? "snapshot.json" : "modavd-keymap.json");
++    picker.setOption(QFileDialog::DontConfirmOverwrite);
++    if (!picker.exec()) {
++        return;
++    }
++    const QString path = picker.selectedFiles().first();
++    mBusy = true;
++    refresh();
++    modavd::keymap::saveDraftCopy(this, path, mDraft, [this, next, path](QString error) {
++        mBusy = false;
++        if (error.isEmpty() && modavd::keymap::isStandaloneSnapshot()) {
++            mSaved = mDraft;
++        }
++        refresh();
++        mNotice->setText(error.isEmpty() ? ui("Saved a copy to %1", "副本已保存到 %1").arg(path)
++                                         : error);
++        if (error.isEmpty() && next) {
++            next();
++        }
++    });
++}
++
+ void KeymapEditor::pause() {
+     if (mBusy || mSaved.isEmpty()) {
+         return;
+     }
++    if (modavd::keymap::isStandaloneSnapshot()) {
++        mSnapshotPaused = !mSnapshotPaused;
++        mWindow->setKeymapPaused(mSnapshotPaused);
++        mPause->setText(mSnapshotPaused ? ui("Resume", "恢复") : ui("Pause", "暂停"));
++        mNotice->setText(mSnapshotPaused ? ui("Paused for this session.", "本次会话已暂停。")
++                                         : ui("Session pause cleared.", "已取消本次会话暂停。"));
++        return;
++    }
+     mWindow->setKeymapPaused(true);
+     if (!mSaved.value("enabled").toBool()) {
+         const auto& runtime = mWindow->keymapDocument();
+@@ -1282,6 +1342,9 @@ void KeymapEditor::pause() {
+         mBusy = false;
+         if (!error.isEmpty()) {
+             refresh();
++            if (mDraft != mSaved) {
++                mCopy->show();
++            }
+             mNotice->setText(
+                 ui("Paused for this session. %1", "本次会话已暂停。%1").arg(error));
+             return;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+index 044439611..a5eca72d4 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+@@ -13,6 +13,7 @@
+ // limitations under the License.
+ #include "android/skin/qt/modavd-keymap-save.h"
+ 
++#include <QCoreApplication>
+ #include <QDir>
+ #include <QFile>
+ #include <QFileInfo>
+@@ -20,7 +21,9 @@
+ #include <QJsonDocument>
+ #include <QLocale>
+ #include <QProcess>
++#include <QTemporaryFile>
+ #include <QTimer>
++#include <QUuid>
+ 
+ #ifdef _WIN32
+ #include <windows.h>
+@@ -249,6 +252,125 @@ bool hasEditorContext() {
+ #endif
+ }
+ 
++bool isStandaloneSnapshot() {
++    const QString root = qEnvironmentVariable("MODAVD_KEYMAP_ROOT");
++    const QString document = documentPath();
++    bool validInstance = false;
++    const int instance = qEnvironmentVariableIntValue("MODAVD_KEYMAP_INSTANCE", &validInstance);
++    const auto owner = QJsonDocument::fromJson(
++        qEnvironmentVariable("MODAVD_KEYMAP_MANAGED_CONTEXT").toUtf8()).object();
++    return !validInstance || instance < 0 || !QDir::isAbsolutePath(root) ||
++           !QDir::isAbsolutePath(document) || owner.value("root").toString() != root ||
++           owner.value("instance").toInt(-1) != instance || owner.value("document").toString() != document;
++}
++
++void saveDraftCopy(QObject* owner, const QString& path, const QJsonObject& document,
++                      std::function<void(QString)> finished) {
++#ifdef _WIN32
++    const bool standalone = isStandaloneSnapshot();
++    const QString suffix = standalone ? ".snapshot.json" : ".modavd-keymap.json";
++    if (!QDir::isAbsolutePath(path) ||
++        !path.endsWith(suffix, Qt::CaseInsensitive) ||
++        QFileInfo(path).exists() ||
++        QString::compare(QDir::cleanPath(path), QDir::cleanPath(documentPath()),
++                         Qt::CaseInsensitive) == 0) {
++        finished(message("Choose a new %1 file.", "请选择新的 %1 文件。").arg(suffix));
++        return;
++    }
++    if (!standalone && document.value("profiles").toArray().isEmpty()) {
++        finished(message("Add a profile before exporting.", "请先添加方案再导出。"));
++        return;
++    }
++    QString cli = qEnvironmentVariable("MODAVD_KEYMAP_CLI");
++    if (cli.isEmpty() && standalone) {
++        cli = QDir(QCoreApplication::applicationDirPath())
++                  .absoluteFilePath("../../../../tools/modavd.exe");
++    }
++    if (!QDir::isAbsolutePath(cli) || !QFileInfo(cli).isFile()) {
++        finished(message("The ModAVD keymap CLI is unavailable. Your draft is still open.",
++                         "ModAVD 按键映射命令行不可用，草稿仍然保留。"));
++        return;
++    }
++    auto draft = document;
++    if (draft.value("activeProfileId") == QStringLiteral("")) {
++        draft.insert("enabled", false);
++    }
++    draft.remove("replacementBackup");
++    draft.insert("revision", 0);
++    const auto bytes = QJsonDocument(draft).toJson(QJsonDocument::Compact);
++    if (bytes.size() > kMaxDocumentBytes) {
++        finished(message("The keymap document is too large.", "按键映射文件过大。"));
++        return;
++    }
++    auto* process = new SaveProcess(owner, [path, standalone, finished = std::move(finished)](
++                                               QJsonObject copy, QString error) {
++        if (!error.isEmpty()) {
++            finished(error);
++            return;
++        }
++        if (standalone) {
++            const auto active = copy.value("activeProfileId");
++            auto profiles = copy.value("profiles").toArray();
++            for (auto entry : profiles) {
++                auto profile = entry.toObject();
++                const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
++                if (profile.value("id") == active) {
++                    copy.insert("activeProfileId", id);
++                }
++                profile.insert("id", id);
++                auto bindings = profile.value("bindings").toArray();
++                for (auto row : bindings) {
++                    auto binding = row.toObject();
++                    binding.insert("id", QUuid::createUuid().toString(QUuid::WithoutBraces));
++                    row = binding;
++                }
++                profile.insert("bindings", bindings);
++                entry = profile;
++            }
++            copy.insert("profiles", profiles);
++        } else {
++            // Import assigns new profile and binding IDs at the destination.
++            copy = {{"format", "modavd-keymap"}, {"schemaVersion", 1},
++                    {"profiles", copy.value("profiles")}};
++        }
++        const auto output = QJsonDocument(copy).toJson(QJsonDocument::Compact);
++        if (output.size() > kMaxDocumentBytes) {
++            finished(message("The keymap document is too large.", "按键映射文件过大。"));
++            return;
++        }
++        QString temp;
++        {
++            QTemporaryFile file(QFileInfo(path).absolutePath() + "/.modavd-XXXXXX.tmp");
++            if (file.open() && file.write(output) == output.size() && file.flush()) {
++                temp = file.fileName();
++                file.setAutoRemove(false);
++            }
++        }
++        // Destroy QTemporaryFile to release its Windows handle before renaming.
++        // Without REPLACE_EXISTING a competing creator keeps its file.
++        if (!temp.isEmpty()) {
++            if (MoveFileExW(reinterpret_cast<LPCWSTR>(temp.utf16()),
++                            reinterpret_cast<LPCWSTR>(path.utf16()), MOVEFILE_WRITE_THROUGH)) {
++                finished({});
++                return;
++            }
++            QFile::remove(temp);
++        }
++        finished(message("Could not create the copy. Your draft is still open.",
++                         "无法创建副本，草稿仍然保留。"));
++    });
++    // The GUI launcher forwards keymap callbacks only with the --root prefix.
++    // validate never opens an instance or resolves this root.
++    const auto root = qEnvironmentVariable("MODAVD_KEYMAP_ROOT", QFileInfo(cli).absolutePath());
++    process->begin(cli, {"--root", root, "keymap", "validate"}, bytes);
++#else
++    Q_UNUSED(owner);
++    Q_UNUSED(path);
++    Q_UNUSED(document);
++    finished(message("Keymap snapshots require Windows.", "按键映射快照需要 Windows。"));
++#endif
++}
++
+ QJsonObject loadDocument(QString* error) {
+     QFile file(documentPath());
+     if (!file.exists()) {
+@@ -276,7 +398,7 @@ void saveDocument(QObject* owner, const QJsonObject& document,
+     bool validInstance = false;
+     const int instance =
+         qEnvironmentVariableIntValue("MODAVD_KEYMAP_INSTANCE", &validInstance);
+-    if (QDir::isAbsolutePath(cli) && QFileInfo(cli).isFile() &&
++    if (!isStandaloneSnapshot() && QDir::isAbsolutePath(cli) && QFileInfo(cli).isFile() &&
+         QDir::isAbsolutePath(root) && validInstance && instance >= 0) {
+         const QByteArray bytes = QJsonDocument(document).toJson(QJsonDocument::Compact);
+         if (bytes.size() > kMaxDocumentBytes) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
+index a039e6ec1..8ac5495bd 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
+@@ -24,6 +24,9 @@ namespace modavd::keymap {
+ constexpr qint64 kMaxDocumentBytes = 8 * 1024 * 1024;
+ 
+ bool hasEditorContext();
++bool isStandaloneSnapshot();
++void saveDraftCopy(QObject* owner, const QString& path, const QJsonObject& document,
++                      std::function<void(QString)> finished);
+ QJsonObject loadDocument(QString* error);
+ void saveDocument(QObject* owner, const QJsonObject& document,
+                   std::function<void(QJsonObject, QString)> finished);
