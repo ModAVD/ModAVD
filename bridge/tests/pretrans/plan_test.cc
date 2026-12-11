@@ -802,8 +802,8 @@ PT_TEST(a_fork_waits_out_a_region_longer_than_200ms) {
   CHECK_EQ(gate.AtforkPrepare(&p, &env, 101), kForkIdle);
   const int64_t waited = MsSince(t0);
   CHECK(waited >= 250);  // well past the old 200 ms
+  // (busy[] may blink: a paused worker announces itself, sees the pause, backs off.)
   CHECK_EQ(tr.inside.load(), 0);
-  CHECK(!p.AnyBusy());
   // "fork": nothing starts while it is pending.
   std::this_thread::sleep_for(std::chrono::milliseconds(30));
   CHECK_EQ(tr.calls.load(), 1);
@@ -901,7 +901,10 @@ PT_TEST(a_worker_that_never_leaves_is_given_up_on_after_the_limit) {
   Plan& p = *rp.f.plan;
   TestEnv env;
   uint32_t j = 0;
-  CHECK_EQ(p.Claim(&env, 1, &j), kClaimJob);  // inside, and stays there
+  CHECK_EQ(p.Claim(&env, 1, &j), kClaimJob);
+  p.Finish(&env, 1, j, kOutDone);
+  CHECK_EQ(p.Claim(&env, 1, &j), kClaimJob);  // the second job: inside, and stays there
+  CHECK_EQ(j, 1u);
   ForkGate gate;
   JumpingClock clock;
   CHECK_EQ(gate.AtforkPrepare(&p, &clock, 9), kForkTimedOut);

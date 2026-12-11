@@ -402,11 +402,13 @@ PT_TEST(dt_soname) {
   cut.resize(0x410);  // the dynamic section starts at 0x400 and is 0x40 long
   CHECK_EQ(Parse(cut, &e, true), kElfArm64);
   CHECK_EQ(e.soname_len, 0u);
-  // DT_SONAME past DT_STRSZ.
-  std::vector<uint8_t> past = SonamePage("libunity.so");
-  W64(past, 0x400 + 16 + 8, 1);  // DT_STRSZ = 1
-  CHECK_EQ(Parse(past, &e, true), kElfArm64);
-  CHECK_EQ(e.soname_len, 0u);
+  // DT_SONAME at or past the end of the string table (DT_STRSZ), or no DT_STRSZ.
+  for (uint64_t strsz : {1u, 0u}) {
+    std::vector<uint8_t> past = SonamePage("libunity.so");
+    W64(past, 0x400 + 16 + 8, strsz);
+    CHECK_EQ(Parse(past, &e, true), kElfArm64);
+    CHECK_EQ(e.soname_len, 0u);
+  }
 }
 
 PT_TEST(module_lists) {
