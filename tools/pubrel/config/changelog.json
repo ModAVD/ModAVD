@@ -1,5 +1,28 @@
 [
   {
+    "version": "v0.49.0",
+    "build": "0.49.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "Windows 模拟器的键位编辑器支持新建连续点按，逐步取点、插入等待、调整时长和顺序 (#492)",
+        "每个实例新增设置文件 modavd.toml，可手改高级开关，下次开机生效 (ModAVD/ModAVD#491)"
+      ],
+      "变更": [
+        "雷电方案预览会指出两点宏的重按行为不兼容 (ModAVD/ModAVD#402)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "The Windows keymap editor can create tap sequences, pick points, insert waits, and edit step timing and order (#492)",
+        "Each instance gets a settings file, modavd.toml, for advanced switches edited by hand; changes apply at the next start (ModAVD/ModAVD#491)"
+      ],
+      "Changed": [
+        "LDPlayer previews flag two-point macros with incompatible repeat behavior (ModAVD/ModAVD#402)"
+      ]
+    }
+  },
+  {
     "version": "v0.48.0",
     "build": "0.48.0",
     "min_automas": "5.9.0-beta.1",

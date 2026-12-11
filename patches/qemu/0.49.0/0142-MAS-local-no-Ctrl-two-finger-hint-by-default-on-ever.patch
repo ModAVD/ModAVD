@@ -1,0 +1,94 @@
+From 098b0424367f999444005f420d2120afd21862e8 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Tue, 1 Dec 2026 22:28:13 +0100
+Subject: [PATCH 142/163] MAS local: no Ctrl two-finger hint by default on
+ every AVD
+
+Holding Ctrl in the emulator window shows the two-finger pinch hint (two
+touch points and a line); Ctrl+Shift shows the pan hint. Desktop users
+hit it with Ctrl+C, Ctrl+V and any other Ctrl shortcut and take it for
+a fault. Upstream 3ac8c1278 ("Disable pinch-to-zoom by default on
+desktop emulator") only turns it off for desktop AVDs at API 36 and up,
+and only when set/disablePinchToZoom is not saved yet, so the Android 14
+phone images never get it.
+
+"Not saved yet" is not enough here: the extended window is built on
+every boot (ToolWindow::injectAgents), and its settings page reads the
+value with a false fallback and writes it straight back
+(on_set_disablePinchToZoom_toggled), so every instance that has booted
+once already has false saved.
+
+The window now sets set/disablePinchToZoom=true once, the first time it
+starts without the new marker set/masPinchToZoomOffApplied, and saves
+the marker; after that a choice made with the "Disable pinch to zoom"
+switch stands, and turning the switch off brings the hint and the Ctrl
+drag gesture back. Both readers (the window and the settings page) and
+the member default fall back to true. The SHOW_MULTITOUCH entry in the
+help page is kept.
+
+Nothing else changes: Ctrl+letter in host IME text mode, clicks, drags
+and the wheel take other paths. Not rebuilt or run yet.
+
+Refs ModAVD/ModAVD#340
+
+Change-Id: I9bc59ff6ced1aebcdd8fccb5797d3c65744c10c1
+---
+ .../skin/qt/extended-pages/settings-page.cpp        |  2 +-
+ .../src/android/skin/qt/emulator-qt-window.cpp      | 13 +++++++++----
+ .../src/android/skin/qt/emulator-qt-window.h        |  2 +-
+ 3 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ext-pages/settings/src/android/skin/qt/extended-pages/settings-page.cpp b/android/android-ui/modules/aemu-ext-pages/settings/src/android/skin/qt/extended-pages/settings-page.cpp
+index c1973caa3..1ba6d4305 100644
+--- a/android/android-ui/modules/aemu-ext-pages/settings/src/android/skin/qt/extended-pages/settings-page.cpp
++++ b/android/android-ui/modules/aemu-ext-pages/settings/src/android/skin/qt/extended-pages/settings-page.cpp
+@@ -527,7 +527,7 @@ SettingsPage::SettingsPage(QWidget* parent)
+     on_set_pauseAvdWhenMinimized_toggled(pauseAvdWhenMinimized);
+ 
+     const auto disablePinchToZoom =
+-            settings.value(Ui::Settings::DISABLE_PINCH_TO_ZOOM, false).toBool();
++            settings.value(Ui::Settings::DISABLE_PINCH_TO_ZOOM, true).toBool();
+     mUi->set_disablePinchToZoom->setChecked(disablePinchToZoom);
+     on_set_disablePinchToZoom_toggled(disablePinchToZoom);
+ 
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index c71ae24b8..7e5b90ea6 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -979,14 +979,19 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+     mIgnoreWheelEvent =
+             settings.value(Ui::Settings::DISABLE_MOUSE_WHEEL, false).toBool();
+ 
+-    if (avdInfo_isDesktopApi36OrHigher(
+-                getConsoleAgents()->settings->avdInfo()) &&
+-            !settings.contains(Ui::Settings::DISABLE_PINCH_TO_ZOOM)) {
++    // MAS: the Ctrl two-finger hint is off by default for every AVD, not
++    // only desktop API 36+. Older builds stored false on every boot (the
++    // settings page saves what it reads), so turn it off once, then let a
++    // choice made later on the settings page stand.
++    static constexpr char kMasPinchDefaultApplied[] =
++            "set/masPinchToZoomOffApplied";
++    if (!settings.value(kMasPinchDefaultApplied, false).toBool()) {
+         settings.setValue(Ui::Settings::DISABLE_PINCH_TO_ZOOM, true);
++        settings.setValue(kMasPinchDefaultApplied, true);
+     }
+ 
+     mDisablePinchToZoom =
+-            settings.value(Ui::Settings::DISABLE_PINCH_TO_ZOOM, false).toBool();
++            settings.value(Ui::Settings::DISABLE_PINCH_TO_ZOOM, true).toBool();
+     // set custom ADB path if saved
+     bool autoFindAdb =
+             settings.value(Ui::Settings::AUTO_FIND_ADB, true).toBool();
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 44421e21b..b0db6304e 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -792,7 +792,7 @@ private:
+     OnDemandProgressDialog mPushDialog;
+ 
+     bool mIgnoreWheelEvent = false;
+-    bool mDisablePinchToZoom = false;
++    bool mDisablePinchToZoom = true;
+     bool mPauseAvdWhenMinimized = false;
+     QTimer mWheelScrollTimer;
+     QTimer mTrackpadAggregateTimer;
