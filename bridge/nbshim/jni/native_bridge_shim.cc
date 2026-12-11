@@ -53,8 +53,11 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/system_properties.h>
+#include <stdlib.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#include "flag_edit.h"
 
 #define LOG_TAG "ModAvdNB"
 
@@ -301,6 +304,92 @@ bool PackageFromPrivateDir(const char* dir, char* out, size_t cap) {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// accurate-sigsegv off for listed packages (ModAVD/ModAVD#488).
+//
+// The image turns the translator's accurate-sigsegv flag on for everything
+// (ro.ndk_translation.flags=accurate-sigsegv in /system/build.prop).  Without it the
+// optimizing tier stops splitting a block at every memory access that may fault:
+// NEON loops took 0.59-0.66 of the time and scalar float 0.85 (11-27), and Arknights
+// reached its home screen 8 % sooner with 15 % less game CPU on a loaded 6-core host
+// (12-11).  The price: code whose SIGSEGV handler edits the context and resumes hangs
+// in that tier (a probe doing exactly that hung every time), so it can only be turned
+// off per game, after that game has been checked.
+//
+// How ndk_translation 0.2.3 (API 34, the one ModAVD ships) reads it: the environment
+// variable first, an empty value counting as set; then the property without the "ro."
+// prefix, then the ro. one.  It reads them the first time a flag is asked for, which
+// is inside initialize(), in the app process and not in zygote: a setprop between two
+// starts of a game took effect without restarting zygote, and the flag word read out
+// of the game's memory followed it (11-27).  initialize() below is therefore the last
+// moment to change it and the first at which the package is known.
+//
+// Berberis 16 (API 36.1) is left alone: its library asks for a flag from .init_array
+// (host_platform::kPlatformCapabilities, the same as open-source platform.cc), so it
+// has read and cached its flags in zygote when the library was loaded, and an app
+// process inherits that.  BERBERIS_FLAGS set here would come too late and the log
+// line would lie.
+//
+// The list is one property per package, modavd.ndk.nosigsegv.<package> = 1, which the
+// manager sets at every boot from the instance's modavd.toml: a non-ro property value
+// holds at most 91 bytes, three or four package names, while a name has no such
+// limit.  For a listed package the effective flags, when they hold accurate-sigsegv,
+// are put into NDK_TRANSLATION_FLAGS without that flag, so any other flag the image
+// sets stays.  Only this process (and what it forks or execs) sees the variable;
+// nothing global changes.
+// ---------------------------------------------------------------------------
+
+constexpr char kNoSigsegvPrefix[] = "modavd.ndk.nosigsegv.";
+constexpr char kAccurateSigsegv[] = "accurate-sigsegv";
+
+struct FlagSource {
+  const char* env;      // read first, an empty value counts
+  const char* prop;     // then this, the ro. name without "ro."
+  const char* ro_prop;  // then the image's own
+};
+
+// 0.2.3 (API 34) only: Berberis 16 reads its flags in zygote (see above).  An image
+// without these properties is left alone.
+constexpr FlagSource kFlagSources[] = {
+    {"NDK_TRANSLATION_FLAGS", "ndk_translation.flags", "ro.ndk_translation.flags"},
+};
+
+void DropAccurateSigsegvIfListed(const char* private_dir) {
+  char pkg[128];
+  if (!PackageFromPrivateDir(private_dir, pkg, sizeof(pkg))) return;
+  char name[sizeof(kNoSigsegvPrefix) + sizeof(pkg)];
+  if (!modavd_nb::PropertyNameFor(kNoSigsegvPrefix, pkg, name, sizeof(name))) return;
+  char on[PROP_VALUE_MAX] = {0};
+  if (__system_property_get(name, on) <= 0 || strcmp(on, "1") != 0) return;
+  for (const FlagSource& src : kFlagSources) {
+    // a copy: setenv may move the string getenv points at
+    char was[256] = {0};
+    const char* from = src.env;
+    const char* env = getenv(src.env);
+    if (env != nullptr) {
+      if (strlen(env) >= sizeof(was)) continue;
+      strcpy(was, env);
+    } else if (__system_property_get(src.prop, was) > 0) {
+      from = src.prop;
+    } else if (__system_property_get(src.ro_prop, was) > 0) {
+      from = src.ro_prop;
+    } else {
+      continue;  // this generation is not on the image
+    }
+    char edited[256];
+    if (!modavd_nb::DropFlag(was, kAccurateSigsegv, edited, sizeof(edited))) continue;
+    if (setenv(src.env, edited, 1) != 0) {
+      NB_LOGE("cb=initialize pkg=%s nosigsegv: setenv(%s) failed, flags stay \"%s\" pid=%d", pkg,
+              src.env, was, static_cast<int>(getpid()));
+      continue;
+    }
+    // Always logged, also for a package the gate detaches: which games run without
+    // accurate-sigsegv is the first thing to know when one of them hangs.
+    NB_LOGI("cb=initialize pkg=%s nosigsegv: %s=\"%s\" (was \"%s\" from %s) pid=%d", pkg, src.env,
+            edited, was, from, static_cast<int>(getpid()));
+  }
+}
+
 bool ShimInitialize(const void* runtime_cbs, const char* private_dir,
                     const char* instruction_set) {
   // THE question phase 1 exists to answer: is this called once in zygote, or once
@@ -312,6 +401,8 @@ bool ShimInitialize(const void* runtime_cbs, const char* private_dir,
     NB_LOGF("cb=initialize REFUSED: no real translator — arm64 support is off");
     return false;
   }
+  // Before either path below calls the translator's initialize, which reads its flags.
+  DropAccurateSigsegvIfListed(private_dir);
   // 分流 (10-30).  This is the first callback in a freshly forked app process, ahead
   // of the translator's own initialisation and of ART asking for signal handlers.
   // For a package that is not on the companion's gate list, hand libnativebridge the
