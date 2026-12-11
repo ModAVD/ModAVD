@@ -36,9 +36,9 @@ Google 的 native bridge 让 ART 和系统库保持原生 x86_64，只转译应�
 3. **编进伴生库的默认名单**：上面两个都没设（没经过管理器开机的实例）时用。
 
 - 管理器每次开机按实例 `modavd.toml` 的 `[guest] bridge_games` 设第 2 种：先给名单里每个包设 `modavd.gate.on.<包名>=1`，最后设 `modavd.gate.managed=1`，每包属性都设好了才切过去。默认 `auto`，指向这一版 ModAVD 定的名单（现在和下面编进去的默认名单一样）；写成包名列表就固定用写的那些；写成空列表就一个都不开。
-- 默认名单是逗号分隔的包名（`companion/jni/gate_list.h` 的 `kDefaultGateTargets`，匹配规则和三个来源怎么选也在那里，宿主测试 `companion/test/gate_list_test.cc` 在 CI 里跑），包含《阴阳师》的 7 个渠道包、《如鸢》国服 `com.lingxigames.yuan.cn`，以及《明日方舟》官服 `com.hypergryph.arknights` 和 B 服 `com.hypergryph.arknights.bilibili`；如鸢加入名单是为了启用下述 fork 兼容保护。默认名单直接在常量上比对，不拷进缓冲区，长度没有上限。
-- 明日方舟不靠执行桥也能跑，加进名单同样只为下述 fork 保护：转译层在每个跑客体代码的线程上按需翻译，预转译（[#506](https://github.com/ModAVD/ModAVD/issues/506)）又在游戏进程里加了专门翻译的后台线程。游戏的 ARM 代码直接发 clone 系统调用时不经过宿主 `fork()`，没有任何回调能先让这些线程停下，子进程可能继承一把被拿着的转译层锁而卡死；只有名单里的进程有转译层 `syscall` 槽上的保护。
-- 三个来源都按包算：名单里的包，它的主进程 `<包名>`、子进程 `<包名>:<名字>` 和 app zygote `<包名>_zygote` 都在名单里；第 2 种把这三种进程都按 `<包名>` 查属性。只是开头相同的别的包不算，比如 `com.hypergryph.arknights` 不带上 `com.hypergryph.arknights.bilibili`。
+- 默认名单是逗号分隔的包名（`companion/jni/gate_list.h` 的 `kDefaultGateTargets`，匹配规则和三个来源怎么选也在那里，宿主测试 `companion/test/gate_list_test.cc` 在 CI 里跑），包含《阴阳师》的 7 个渠道包和《如鸢》国服 `com.lingxigames.yuan.cn`；如鸢加入名单是为了启用下述 fork 兼容保护。默认名单直接在常量上比对，不拷进缓冲区，长度没有上限。
+- 别的游戏（比如明日方舟）要用执行桥，在 `bridge_games` 里写上它的包名就行。
+- 三个来源都按包算：名单里的包，它的主进程 `<包名>`、子进程 `<包名>:<名字>` 和 app zygote `<包名>_zygote` 都在名单里；第 2 种把这三种进程都按 `<包名>` 查属性。只是开头相同的别的包不算，比如 `com.netease.onmyoji` 不带上 `com.netease.onmyoji.bili`。
 - 用哪个来源、包在不在名单里，在进程刚派生出来时判断，只靠读属性：不读配置文件、不分配堆内存。名单里的进程在 logcat 里有一行 `gate: pid=… proc=… source=<来源> target=… -> ARM`，`source` 是 `override`（第 1 种，`target` 是属性值）、`managed`（第 2 种，`target` 是起决定作用的 `modavd.gate.on.<包名>=<值>`）或 `builtin`（第 3 种，`target` 是默认名单）；`setprop modavd.gate.logsig 1` 以后名单外的进程也记一行（`-> passthrough`）。
 - 名单外的应用在进程派生后把转发回调和伴生库改过的槽位都撤回原样，行为和没装桥时一样。
 

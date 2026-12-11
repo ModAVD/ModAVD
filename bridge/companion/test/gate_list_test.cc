@@ -128,22 +128,21 @@ int main() {
       "com.netease.onmyoji.vivo",
       "com.tencent.tmgp.yys.zqb",
       "com.lingxigames.yuan.cn",
-      "com.hypergryph.arknights",
-      "com.hypergryph.arknights.bilibili",
   };
 
-  // The list is exactly these ten entries, in this order, with no empty one.
+  // The list is exactly these eight entries, in this order, with no empty one.
   {
     char joined[1024] = "";
     for (const char* pkg : kAll) {
       if (joined[0] != '\0') strcat(joined, ",");
       strcat(joined, pkg);
     }
-    Check(strcmp(joined, modavd_gate::kDefaultGateTargets) == 0, "built-in list is not the ten expected packages");
+    Check(strcmp(joined, modavd_gate::kDefaultGateTargets) == 0, "built-in list is not the eight expected packages");
   }
-  // It is longer than any property value could be — and than the 256-byte buffer it was
-  // once copied into — and is matched in place, so it has no length cap.
-  Check(sizeof(modavd_gate::kDefaultGateTargets) > 256, "built-in list expected to exceed the old 256 bytes");
+  // It is longer than any property value could be, and is matched in place: no copy, so
+  // no buffer it has to fit.
+  Check(sizeof(modavd_gate::kDefaultGateTargets) > modavd_gate::kPropValueMax,
+        "built-in list expected to exceed a property value");
   Check(strlen(modavd_gate::kDefaultGateTargets) + 1 == sizeof(modavd_gate::kDefaultGateTargets),
         "built-in list has an embedded NUL");
 
@@ -165,17 +164,12 @@ int main() {
     ExpectDefault(name, false);
   }
   ExpectDefault("com.netease.onmyoji:PushService", true);
-  ExpectDefault("com.hypergryph.arknights:pushservice", true);
-  ExpectDefault("com.hypergryph.arknights.bilibili:remote", true);
 
-  // Arknights: official and bilibili are separate entries; nothing else of the
-  // publisher's, and not another channel's package that merely starts the same way.
-  ExpectDefault("com.hypergryph.arknights.bilibili2", false);
-  ExpectDefault("com.hypergryph.arknights.huawei", false);
-  ExpectDefault("com.hypergryph.arknight", false);
-  ExpectDefault("com.hypergryph", false);
-  ExpectDefault("com.hypergryph.endfield", false);
-  // only the bilibili entry makes the bilibili package match
+  // 《明日方舟》 is not on the built-in list (12-11); the manager's list can add it.
+  ExpectDefault("com.hypergryph.arknights", false);
+  ExpectDefault("com.hypergryph.arknights.bilibili", false);
+  ExpectDefault("com.hypergryph.arknights:pushservice", false);
+  // a package matches only its own entry, not one that merely starts the same way
   Expect("com.hypergryph.arknights", "com.hypergryph.arknights.bilibili", false);
   Expect("com.hypergryph.arknights.bilibili", "com.hypergryph.arknights", false);
 
@@ -218,13 +212,16 @@ int main() {
   using modavd_gate::DecideGate;
   const char kArk[] = "com.hypergryph.arknights";
   const char kOnArk[] = "modavd.gate.on.com.hypergryph.arknights";
+  const char kYys[] = "com.netease.onmyoji";  // on the built-in list; Arknights is not
 
   // 3. Nothing set (not booted by the manager): the built-in list.
   ClearProps();
-  EXPECT_DECISION(kArk, true, kBuiltIn);
-  EXPECT_DECISION("com.hypergryph.arknights:pushservice", true, kBuiltIn);
-  EXPECT_DECISION("com.hypergryph.arknights_zygote", true, kBuiltIn);
-  EXPECT_DECISION("com.hypergryph.arknights.bilibili", true, kBuiltIn);
+  EXPECT_DECISION(kYys, true, kBuiltIn);
+  EXPECT_DECISION("com.netease.onmyoji:PushService", true, kBuiltIn);
+  EXPECT_DECISION("com.netease.onmyoji_zygote", true, kBuiltIn);
+  EXPECT_DECISION("com.lingxigames.yuan.cn", true, kBuiltIn);
+  EXPECT_DECISION(kArk, false, kBuiltIn);
+  EXPECT_DECISION("com.hypergryph.arknights.bilibili", false, kBuiltIn);
   EXPECT_DECISION("com.netease.onmyoji.vivo", true, kBuiltIn);
   EXPECT_DECISION("com.android.systemui", false, kBuiltIn);
   EXPECT_DECISION("", false, kBuiltIn);
@@ -234,9 +231,11 @@ int main() {
   CHECK(!Asked(kOnArk));
   // The per-package properties alone do nothing without modavd.gate.managed=1.
   ClearProps();
-  SetProp(kOnArk, "0");
+  SetProp("modavd.gate.on.com.netease.onmyoji", "0");
+  SetProp(kOnArk, "1");
   SetProp("modavd.gate.on.com.example.app", "1");
-  EXPECT_DECISION(kArk, true, kBuiltIn);
+  EXPECT_DECISION(kYys, true, kBuiltIn);
+  EXPECT_DECISION(kArk, false, kBuiltIn);
   EXPECT_DECISION("com.example.app", false, kBuiltIn);
   // Only "1" turns the managed source on.
   for (const char* v : {"0", "true", "11", "1 ", " 1", "yes"}) {
@@ -244,18 +243,19 @@ int main() {
     SetProp("modavd.gate.managed", v);
     SetProp("modavd.gate.on.com.example.app", "1");
     EXPECT_DECISION("com.example.app", false, kBuiltIn);
-    EXPECT_DECISION(kArk, true, kBuiltIn);
+    EXPECT_DECISION(kYys, true, kBuiltIn);
   }
   // An empty modavd.gate.target counts as unset.
   ClearProps();
   SetProp("modavd.gate.target", "");
-  EXPECT_DECISION(kArk, true, kBuiltIn);
+  EXPECT_DECISION(kYys, true, kBuiltIn);
 
   // 2. Managed: exactly the packages whose modavd.gate.on.<package> is "1".
   ClearProps();
   SetProp("modavd.gate.managed", "1");
   // nothing on: not even what the built-in list has
   EXPECT_DECISION(kArk, false, kManaged);
+  EXPECT_DECISION("com.lingxigames.yuan.cn", false, kManaged);
   EXPECT_DECISION("com.netease.onmyoji", false, kManaged);
   SetProp(kOnArk, "1");
   SetProp("modavd.gate.on.com.example.app", "1");
@@ -379,7 +379,7 @@ int main() {
   EXPECT_DECISION("com.example.app", true, kOverride);
   EXPECT_DECISION("com.example.app:remote", true, kOverride);
   EXPECT_DECISION("com.example.app_zygote", true, kOverride);
-  EXPECT_DECISION(kArk, false, kOverride);  // on the built-in list, not on the override
+  EXPECT_DECISION(kYys, false, kOverride);  // on the built-in list, not on the override
   ClearProps();
   SetProp("modavd.gate.target", "none");
   EXPECT_DECISION(kArk, false, kOverride);

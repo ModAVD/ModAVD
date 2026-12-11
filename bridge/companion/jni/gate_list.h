@@ -29,20 +29,12 @@ namespace modavd_gate {
 // com.netease.onmyoji has been measured. Without the bridge none of them starts at
 // all, so listing the rest cannot make them worse than stock.
 //
-// 12-11: 《明日方舟》 official and bilibili (ModAVD/ModAVD#506). Not for the
-// native->guest bridge — it runs on the stock translator, so nothing it calls
-// through a host GOT slot lands in guest code — but for the fork protection that
-// only listed processes get: the guard on the translator's own `syscall` slot for a
-// raw clone, the wrapped proxy fork(), the atfork handlers. Every thread running
-// guest code translates on demand, the pretranslator adds worker threads that do
-// nothing else, and a child forked while one of them holds a translator lock hangs;
-// a raw clone from the game's ARM code runs no fork handler at all, so only the
-// guard on that slot can make them let go first.
+// 《如鸢》 China server is listed for the fork protection only listed processes get
+// (bridge/README.md).
 constexpr char kDefaultGateTargets[] =
     "com.netease.onmyoji,com.netease.onmyoji.wyzymnqsd_cps,com.netease.onmyoji.bili,"
     "com.netease.onmyoji.huawei,com.netease.onmyoji.nearme.gamecenter,"
-    "com.netease.onmyoji.vivo,com.tencent.tmgp.yys.zqb,com.lingxigames.yuan.cn,"
-    "com.hypergryph.arknights,com.hypergryph.arknights.bilibili";
+    "com.netease.onmyoji.vivo,com.tencent.tmgp.yys.zqb,com.lingxigames.yuan.cn";
 
 // PROP_VALUE_MAX, spelled out here so this header needs no Android one; the
 // companion static_asserts that the two agree.
@@ -62,9 +54,9 @@ constexpr size_t kPropValueMax = 92;
 // (SEGV_ACCERR, same hook offset), because it loads libunisec too and was not
 // armed. A per-package gate has to cover the whole package.
 //
-// Anything else after an entry is a different package: com.hypergryph.arknights does
-// not match com.hypergryph.arknights.bilibili, which is why both are listed. Empty
-// entries are skipped; nothing is trimmed.
+// Anything else after an entry is a different package: com.netease.onmyoji does not
+// match com.netease.onmyoji.bili, which is why every channel is listed. Empty entries
+// are skipped; nothing is trimmed.
 inline bool GateListMatches(const char* list, const char* name) {
   if (list == nullptr || name == nullptr) return false;
   for (const char* p = list; *p != '\0';) {
