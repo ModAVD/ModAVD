@@ -502,7 +502,7 @@ void FlushNotes() {
   // guarded=1: the fork went through a handler that held the chain lock (the
   // companion's guard or our own atfork handler); the tables are a consistent copy
   // and chaining goes on. guarded=0: it did not; this process took the state over
-  // by turning chaining off (dis=6).
+  // by turning chaining off (dis=6; its parent's reason if one was already set).
   CHAIN_LOG("fork: pid=%d ppid=%d guarded=%d dis=%d ufork=%llu fgu=%llu stage=%d",
             KernelPid(), static_cast<int>(syscall(SYS_getppid)),
             kind == kNoteGuardedChild ? 1 : 0, __atomic_load_n(&g_note_fork_dis, __ATOMIC_RELAXED),
