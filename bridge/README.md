@@ -22,6 +22,7 @@ Google 的 native bridge 让 ART 和系统库保持原生 x86_64，只转译应�
 | --- | --- | --- |
 | `nbshim/` | `libmodavd_bridge.so` | 我们自己的 native bridge 入口。`ro.dalvik.vm.native.bridge` 指向它，`libnativebridge` 就打开它并取 `NativeBridgeItf`。它打开真正的转译层，把真结构体按版本长度（v6 = 144、v7 = 160、v8 = 168 字节）逐字节拷过来，逐个转发，再把伴生库带起来 |
 | `companion/` | `libmodavd_gate.so` | 执行桥本体。用转译层自己导出的接口（`WrapGuestFunctionImpl`、`RunGuestCall`、`GuestMapShadow`、`MakeTrampolineCallable`），从外部补上「原生 x86 经被改写的 GOT 槽调用被转译的 arm64 函数」这条路 |
+| `chain/` | 编进 `libmodavd_gate.so` | 转译层的进程内直接链接器（ModAVD/ModAVD#489）：把优化档代码之间的出口改成直接跳转。只认 ndk_translation 0.2.3，开关是自己的 `modavd.chain.*` 属性（管理器按实例 `modavd.toml` 的 `ndk_direct_chain` 在开机时设），和上面的执行桥名单无关；说明在 `chain/README.md` |
 | `nbshim/modavd_bridge.rc` | — | 对新的属性值重新注册 arm64 的 `binfmt_misc`（镜像自带的那份只认 `libndk_translation.so`，属性一改，arm64 可执行文件就静默跑不起来）；remount 过的实例开机补载 zram |
 
 支持两代转译层：API 34 镜像的 ndk_translation 0.2.3（ModAVD 用的就是这个）和 API 36.1 的 Berberis 16。符号按名字从已映射的镜像里解析，不绑 build-id。
