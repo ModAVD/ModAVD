@@ -357,6 +357,7 @@
 "resources/modavd/libmodavd_bridge.so","可以发（ModAVD 自研，AGPL-3.0-or-later；arm64 执行桥的 native bridge 入口 shim，由 tools\modavd-bridge.ps1 装进实例的 /system/lib64）"
 "resources/modavd/libmodavd_gate.so","可以发（ModAVD 自研，AGPL-3.0-or-later；arm64 执行桥的伴生库，同上）"
 "resources/modavd/modavd_bridge.rc","可以发（ModAVD 自研，AGPL-3.0-or-later；重新注册 arm64 binfmt_misc 的 init.rc，装进 /system/etc/init）"
+"resources/modavd/modavd-prefetch","可以发（ModAVD 自研，AGPL-3.0-or-later；启动预读的客体程序，只动态链接 bionic，由管理器开机后推进实例的 /data/local/tmp）"
 "resources/poster.png","建议拿掉（许可证查不清）"
 "resources/skins/android-36/data/misc/pixel_10_pro_fold/devicestate/device_state_configuration.xml","建议拿掉（许可证查不清）"
 "resources/skins/android-36/data/misc/pixel_10_pro_fold/display_settings.xml","建议拿掉（许可证查不清）"

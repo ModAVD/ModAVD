@@ -82,6 +82,7 @@ Qt 的预编译文件来自 AOSP，Google 没有记录对应的确切提交，�
 | `ModAVD.exe`（管理器）、`tools\modavd.exe`（命令行、MCP），0.36.0 起 | AGPL-3.0-or-later，Copyright 2026 qiyinxi；静态链接的 Go 运行时和标准库是 BSD-3-Clause；`ModAVD.exe` 的程序图标同上文「程序图标」。源码在 [ModAVD/ModAVDManager](https://github.com/ModAVD/ModAVDManager) |
 | `components\modavd-ime.apk`（宿主输入法），0.36.0 起 | AGPL-3.0-or-later，Copyright 2026 qiyinxi。源码在 [ModAVD/ModAVDHostIME](https://github.com/ModAVD/ModAVDHostIME) |
 | `sdk\emulator\resources\modavd\*`（arm64 执行桥：`libmodavd_bridge.so`、`libmodavd_gate.so`、`modavd_bridge.rc`），0.36.0 起 | AGPL-3.0-or-later，Copyright 2026 qiyinxi；`libmodavd_gate.so` 静态链接的 Android NDK 的 LLVM libc++ / libc++abi 是 Apache-2.0 WITH LLVM-exception。源码在本仓库的 [bridge/](bridge/) |
+| `sdk\emulator\resources\modavd\modavd-prefetch`（启动预读的客体程序） | AGPL-3.0-or-later，Copyright 2026 qiyinxi；只动态链接客体的 bionic（libc、libdl），不含第三方代码。源码在本仓库的 [prefetch/](prefetch/) |
 | `extras\modavd_extras.dll`（截图库），0.39.0 起 | LGPL-3.0-or-later，Copyright 2026 qiyinxi；静态链接 Microsoft 的 C 运行库。源码在 [ModAVD/ModAVDExtras](https://github.com/ModAVD/ModAVDExtras) |
 | `mumu-shim\shell\sdk\external_renderer_ipc.dll`（MuMu 兼容外壳） | LGPL-3.0-or-later，Copyright 2026 qiyinxi；静态链接 Microsoft 的 C 运行库，不含 MuMu 或 MaaCore 的代码。源码在 [ModAVD/ModAVDExtras](https://github.com/ModAVD/ModAVDExtras) |
 

@@ -10,6 +10,8 @@ scripts/*.json text eol=lf
 package/** -text
 # 执行桥源码与源码包里的逐字节相同；modavd_bridge.rc 的 SHA-256 随每一版固定
 bridge/** -text
+# 启动预读的客体程序源码同上，与源码包里的逐字节相同
+prefetch/** -text
 
 tools/**/*.py text eol=lf
 # stage-payload.ps1 -UpdateSums 按 LF 写这份固定哈希，再按字节比有没有变

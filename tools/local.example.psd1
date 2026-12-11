@@ -60,4 +60,6 @@
     # 不给 GatePayload 时两个 .so 各自的位置；空着就是 bridge\scripts 编出来的默认位置（%TEMP%\modavd-nbbridge\……）
     BridgeSo       = ''
     GateSo         = ''
+    # 启动预读的客体程序 modavd-prefetch（不在 GatePayload 里时）；空着就是 prefetch\scripts 编出来的默认位置（%TEMP%\modavd-prefetch\）
+    PrefetchBin    = ''
 }

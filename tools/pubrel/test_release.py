@@ -1156,9 +1156,11 @@ class ReleaseChecks(unittest.TestCase):
                                             f"release/{version}.SHA256SUMS.txt": (self.sums_line("external_renderer_ipc.dll", b"shim") +
                                                                                   self.sums_line("modavd_extras.dll", b"dll")).encode()},
                           "v" + version)
-        self.commit_files(root / "pub", {".gitattributes": b"package/** -text\nbridge/** -text\n", "README.md": b"# ModAVD\n",
+        self.commit_files(root / "pub", {".gitattributes": b"package/** -text\nbridge/** -text\nprefetch/** -text\n",
+                                         "README.md": b"# ModAVD\n",
                                          "patches/BASE.md": b"x\n", "bridge/nbshim/modavd_bridge.rc": b"service modavd\r\n",
                                          "bridge/nbshim/jni/native_bridge_shim.cc": b"int x;\n",
+                                         "prefetch/src/prefetch.c": b"int y;\n",
                                          # a batch file left in package/ is not shipped
                                          "package/补全组件.bat": b"bat\r\n",
                                          **{f"package/{n}": f"{n}\r\n".encode() for n in release.PACKAGE_TOOLS}})
@@ -1424,7 +1426,7 @@ class ReleaseChecks(unittest.TestCase):
 
     def test_own_sources_archive_has_license_notice_and_public_repos(self):
         """modavd-src has LICENSE and NOTICE (from this repository's HEAD) at its root, then each public repository as
-        published under its own folder (only bridge/ of ModAVD), and comes out byte for byte the same twice."""
+        published under its own folder (only bridge/ and prefetch/ of ModAVD), and comes out byte for byte the same twice."""
         path = self.folder()
         own = release.public_sources(self.public_repos(path))
         results = []
@@ -1447,12 +1449,14 @@ class ReleaseChecks(unittest.TestCase):
         for text in ["AGPL-3.0-or-later", "ModAVDManager/internal/avd/testdata/instances_ref.py", "native_bridge.h", "LLVM-exception",
                      "https://github.com/ModAVD/ModAVDManager", "https://github.com/ModAVD/ModAVDHostIME",
                      "https://github.com/ModAVD/ModAVD/tree/main/bridge", "https://github.com/ModAVD/ModAVD/tree/main/package",
+                     "https://github.com/ModAVD/ModAVD/tree/main/prefetch",
                      # ModAVDExtras is the exception to the AGPL: LGPL, with its own texts
                      "https://github.com/ModAVD/ModAVDExtras", "LGPL-3.0-or-later", "ModAVDExtras/LICENSE", "ModAVDExtras/COPYING"]:
             self.assertIn(text, notice)
         self.assertEqual(names[:2], ["modavd-src/LICENSE", "modavd-src/NOTICE"])
         for name in ["modavd-src/ModAVDManager/go.mod", "modavd-src/ModAVDManager/main_test.go",
                      "modavd-src/ModAVDHostIME/ime/AndroidManifest.xml", "modavd-src/ModAVD/bridge/nbshim/jni/native_bridge_shim.cc",
+                     "modavd-src/ModAVD/prefetch/src/prefetch.c",
                      "modavd-src/ModAVDExtras/CMakeLists.txt", "modavd-src/ModAVDExtras/LICENSE", "modavd-src/ModAVDExtras/COPYING"]:
             self.assertIn(name, names)
         self.assertFalse([n for n in names if n.startswith(("modavd-src/ModAVD/package", "modavd-src/ModAVD/README"))])

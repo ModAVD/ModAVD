@@ -37,6 +37,38 @@ along with this program (LICENSES\AGPL-3.0.txt). If not, see
 
 ===========================================================
 Notices for file(s):
+./resources/modavd/modavd-prefetch
+The notices is included for the library: ModAVD launch prefetch (modavd-prefetch)
+
+===========================================================
+[ModAVD]
+The launch prefetch program that the manager pushes into an instance after
+it boots: it records which ranges of a game's files are in the page cache
+and reads them in again after the next boot, written by the ModAVD project.
+It is dynamically linked with the guest's C library (bionic) only and
+contains no third-party code. Source code:
+https://github.com/ModAVD/ModAVD/tree/main/prefetch; the source of this
+build is ModAVD/prefetch in modavd-src.tar.xz, in the sources ZIP of the
+same GitHub Release.
+
+Copyright 2026 qiyinxi
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or (at your
+option) any later version.
+
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
+License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program (LICENSES\AGPL-3.0.txt). If not, see
+<https://www.gnu.org/licenses/>.
+
+===========================================================
+Notices for file(s):
 (package root) ModAVD.exe
 (package root) tools/modavd.exe
 The notices is included for the library: ModAVD manager and command line (modavd)
