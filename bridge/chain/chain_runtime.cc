@@ -258,7 +258,9 @@ void NoteForkChild(int kind) {
 void OnAdopt() {
   // A copy of our process that did not come through a fork handler holding the
   // lock (a guest clone() in a process the companion's guard is not installed
-  // in): reset, send every exit back to its stub, stay off.
+  // in): reset, send every exit back to its stub, stay off. If the copy caught the
+  // parent inside its own DisableAll(), this finishes that walk (and keeps the
+  // parent's reason).
   if (CoreOn()) g_core.DisableAll(modavd_chain::kDisabledUnknownFork);
   Bump(&g_n.unknown_fork);
   NoteForkChild(kNoteAdoptedChild);

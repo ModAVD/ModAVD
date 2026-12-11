@@ -765,6 +765,79 @@ CHAIN_TEST(fork_child_finishes_an_invalidation_nobody_is_left_to_finish) {
   }
 }
 
+namespace {
+
+// A ring of heavy regions, each with two exits to others, all published: every exit
+// jumps straight to its target and every target has two exits pointing at it.
+constexpr size_t kRing = 24;
+uint64_t RingPc(size_t i) { return World::Pc(16 * (i % kRing)); }
+std::unique_ptr<World> LinkedRing(bool poison) {
+  auto w = LinkWorld(1u << 12, 1u << 14, poison);
+  for (size_t i = 0; i < kRing; ++i) {
+    w->Publish(RingPc(i), {{RingPc(i + 1), i % 3 == 0}, {RingPc(i + 7), false}}, true, 16,
+               static_cast<unsigned>(i % 4));
+  }
+  return w;
+}
+
+}  // namespace
+
+CHAIN_TEST(a_fork_child_finishes_a_disable_its_parent_left_half_done) {
+  // PR #510 review (P2). DisableAll() marks chaining off first and then sends the
+  // exits back to their stubs target by target, all under the chain lock. A fork
+  // that no handler holding the lock went through (a guest clone in a process the
+  // companion's guard is not installed in, an atfork prepare that gave up) can copy
+  // that walk half done. The child adopts the state by calling DisableAll() itself
+  // (chain_runtime.cc OnAdopt): it has to finish the walk, not take the reason it
+  // copied for "done" and keep the rest of the links for good.
+  const int failures_at_start = chain_test::Failures();
+  for (bool poison : {false, true}) {
+    const uint32_t targets = static_cast<uint32_t>(LinkedRing(poison)->core.counters().targets);
+    CHECK_EQ(targets, kRing);
+    for (uint32_t at = 0; at < targets; ++at) {
+      auto w = LinkedRing(poison);
+      CHECK_EQ(w->CountVia(Via::kDirect), 2 * kRing);
+      CHECK_EQ(w->core.counters().linked_sites, 2 * kRing);
+      World::Image child;
+      bool forked = false;
+      w->in_disable = [&](uint32_t walked) {
+        if (walked != at || forked) return;
+        w->Capture(&child);  // the clone, `at` targets into the walk
+        forked = true;
+      };
+      w->core.DisableAll(modavd_chain::kDisabledExternal);  // the parent's thread, to the end
+      w->in_disable = nullptr;
+      CHECK(forked);
+      CHECK_EQ(w->CountVia(Via::kDirect), 0);
+      w->CheckExitsAgreeWithSlots();
+      // The child: the cloning thread alone, the walk as far as the parent had got.
+      w->Restore(child);
+      CHECK(w->core.disabled());
+      CHECK_EQ(w->CountVia(Via::kDirect), 2 * (kRing - at));
+      // What OnAdopt does when the child first takes the lock.
+      w->core.DisableAll(modavd_chain::kDisabledUnknownFork);
+      CHECK_EQ(w->CountVia(Via::kDirect), 0);
+      CHECK_EQ(w->core.disable_reason(), modavd_chain::kDisabledExternal);  // the parent's
+      CHECK_EQ(w->core.counters().linked_sites, 0);
+      CHECK_EQ(w->core.counters().linked_targets, 0);
+      CHECK_EQ(w->core.FastInvalidateBegin(RingPc(0), RingPc(0) + 64, 0),
+               modavd_chain::Chainer::kFastOff);
+      w->CheckExitsAgreeWithSlots();
+      // And the child goes on: its guest drops all of that code, and nothing still
+      // jumps to what the invalidation took.
+      w->Invalidate(RingPc(0), RingPc(kRing - 1) + 4);
+      CHECK_EQ(w->CountStaleDirect(), 0);
+      w->CheckExitsAgreeWithSlots();
+      for (size_t i = 0; i < kRing; ++i) CHECK_EQ(w->SlotValue(RingPc(i)), w->NotTranslated());
+      // A second adoption (a grandchild of the same copy) finds nothing left to do.
+      const auto before = w->CountVia(Via::kStub);
+      w->core.DisableAll(modavd_chain::kDisabledUnknownFork);
+      CHECK_EQ(w->CountVia(Via::kStub), before);
+      if (chain_test::Failures() > failures_at_start) return;  // one fork point is enough to show it
+    }
+  }
+}
+
 CHAIN_TEST(lower_modes_never_perform_a_higher_stages_write) {
   // The same graph in the three modes, in a build that contains all the code.
   for (int mode : {static_cast<int>(modavd_chain::kModeObserve),

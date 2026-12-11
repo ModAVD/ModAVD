@@ -474,6 +474,65 @@ CHAIN_TEST(with_chaining_off_the_call_is_forwarded_and_not_counted) {
   CHECK_EQ(w->core.invalidations_in_flight(), 0);
 }
 
+CHAIN_TEST(the_front_says_off_only_once_every_exit_is_back) {
+  // DisableAll() walks the targets under the chain lock; the front reads "off"
+  // without it and, seeing it, forwards the call without the lock. Were "off"
+  // visible before the walk is through, a call on another thread could take a
+  // linked target's slot and return while an exit still jumped straight to the code
+  // it took (P). So in the middle of the walk the front answers as if chaining were
+  // on: a range with a target is refused (its caller waits for the lock, behind the
+  // walk, and finds chaining off there); a range no target was ever on gets a ticket.
+  auto w = FastWorld();
+  const uint64_t A = At(0, 10), B = At(0, 20), C = At(3, 0);
+  Region& a = w->Publish(A, {{B, false}});
+  Region& b = w->Publish(B, {{A, false}, {C, true}});
+  Region& c = w->Publish(C, {{B, false}});
+  CHECK_EQ(w->CountVia(Via::kDirect), 4);
+  bool asked = false;
+  int on_b = 0, cold = 0;
+  size_t stale_at_return = 0;
+  w->in_disable = [&](uint32_t walked) {
+    if (asked || walked != 0) return;  // nothing walked yet: every link is still there
+    asked = true;
+    on_b = w->core.FastInvalidateBegin(B, B + 4, w->max_guest_size());
+    cold = w->core.FastInvalidateBegin(kCold, kCold + 64, w->max_guest_size());
+    if (cold >= 0) CHECK(w->core.FastInvalidateEnd(cold, kCold, kCold + 64, w->max_guest_size()));
+    if (on_b == Chainer::kFastOff) {
+      // What the hook does with that answer: the translator's call, then return.
+      w->OrigInvalidate(B, B + 4);
+      stale_at_return = w->CountStaleDirect();
+    }
+  };
+  w->core.DisableAll(modavd_chain::kDisabledExternal);
+  w->in_disable = nullptr;
+  CHECK(asked);
+  CHECK_EQ(on_b, Chainer::kFastRefused);
+  CHECK(cold >= 0);
+  CHECK_EQ(stale_at_return, 0);
+  if (on_b == Chainer::kFastRefused) {
+    // The refused call goes on the locked way (chain_invalidate.h), getting the lock
+    // once the walk has let go of it: both halves find chaining off, count nothing
+    // and return at once.
+    const uint64_t calls = w->core.counters().inv_calls;
+    w->core.CountFastRefusal(Chainer::kWhyBit);
+    w->core.BeforeInvalidate(B, B + 4, w->max_guest_size());
+    w->OrigInvalidate(B, B + 4);
+    w->core.AfterInvalidate(B, B + 4, w->max_guest_size());
+    CHECK_EQ(w->core.counters().inv_calls, calls);
+    CHECK_EQ(w->core.counters().inv_refused_bit, 0);
+  }
+  CHECK_EQ(w->SlotValue(B), w->NotTranslated());
+  CHECK_EQ(w->CountStaleDirect(), 0);
+  CHECK_EQ(w->CountVia(Via::kDirect), 0);
+  CHECK(w->Follow(a.sites[0]).via == Via::kStub);
+  CHECK(w->Follow(c.sites[0]).via == Via::kStub);
+  CHECK(w->Follow(b.sites[1]).via == Via::kStub);
+  w->CheckExitsAgreeWithSlots();
+  // Done now: the front forwards without the lock.
+  CHECK_EQ(w->core.FastInvalidateBegin(kCold, kCold + 64, 0), Chainer::kFastOff);
+  CHECK_EQ(w->core.invalidations_in_flight(), 0);
+}
+
 CHAIN_TEST(a_fork_child_that_has_not_adopted_the_state_takes_the_lock) {
   // Only taking the lock adopts the state (and turns chaining off there); a child
   // that never took it must not get past the front.

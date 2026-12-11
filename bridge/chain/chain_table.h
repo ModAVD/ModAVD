@@ -152,6 +152,10 @@ struct CoreConfig {
   // between its own: point 0 once the slot has been seen to hold the code, before
   // the record is given it; point 1 right after, before the slot is looked at again.
   void (*test_in_after_publish)(void* ctx, int point) = nullptr;
+  // Tests only: called inside DisableAll() before each target of its walk, with the
+  // number of targets already sent back to their stubs; where a fork can copy the
+  // walk half done, or another thread can ask the lock-free front something.
+  void (*test_in_disable)(void* ctx, uint32_t walked) = nullptr;
   void* test_ctx = nullptr;
   ScanParams scan;
 };
@@ -272,7 +276,13 @@ class Chainer {
   }
 
   // Stops everything for good: every exit goes back to its stub, nothing is
-  // rewritten or linked afterwards. Idempotent.
+  // rewritten or linked afterwards. Idempotent; the first reason stays.
+  // Two states, in this order: disabled() (set first: nothing new is linked) and
+  // done (every exit is back at its stub; only then does the lock-free front of the
+  // invalidation hooks answer kFastOff). Under the caller's lock nobody sees one
+  // without the other; a fork child that did not come through a fork handler
+  // holding the lock can copy a walk half done, and the DisableAll() it calls when
+  // it adopts the state finishes that walk instead of returning on disabled().
   void DisableAll(int reason);
   bool disabled() const { return disable_reason_ != kNotDisabled; }
   int disable_reason() const { return disable_reason_; }
@@ -366,7 +376,10 @@ class Chainer {
     uint64_t max_bytes;
   };
   FastSlot fast_[kFastSlots] = {};
-  int fast_off_ = 0;  // atomic; set by DisableAll(): FastInvalidateBegin() answers kFastOff
+  // Atomic; set by DisableAll() once every exit is back at its stub (its "done"):
+  // FastInvalidateBegin() answers kFastOff, PublishNeedsLock() no, ScanForPublish()
+  // scans nothing.
+  int fast_off_ = 0;
   // One bit per guest page hash, set (never cleared) before the first target on
   // that page becomes visible anywhere else. A clear bit therefore means: no
   // target on this page has ever been created, linked or given host code.

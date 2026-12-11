@@ -857,12 +857,18 @@ void Chainer::FastInvalidateFinish(int ticket, uint64_t start, uint64_t end,
 }
 
 void Chainer::DisableAll(int reason) {
-  if (!ready_ || disabled()) return;
-  disable_reason_ = reason != kNotDisabled ? reason : kDisabledExternal;
-  __atomic_store_n(&fast_off_, 1, __ATOMIC_SEQ_CST);
+  // Done means the walk below has finished, not that a reason is set: a fork child
+  // that copied this walk half done (no fork handler held the lock: a guest clone in
+  // a process without the companion's guard, a prepare that gave up) finds the
+  // reason set and the rest of the exits still linked, and comes here to adopt.
+  if (!ready_ || __atomic_load_n(&fast_off_, __ATOMIC_SEQ_CST) != 0) return;
+  if (disable_reason_ == kNotDisabled) {
+    disable_reason_ = reason != kNotDisabled ? reason : kDisabledExternal;
+  }
   // By index, not through the hash: correct even on tables inherited half-updated
   // by a fork child.
   for (uint32_t i = 0; i < n_targets_; ++i) {
+    if (cfg_.test_in_disable != nullptr) cfg_.test_in_disable(cfg_.test_ctx, i);
     Target* t = &targets_[i];
     if (cfg_.mode >= kModeLink && t->first_site != 0) {
       if (t->state == kLinked) c_.disable_unlinked += t->n_sites;
@@ -873,6 +879,12 @@ void Chainer::DisableAll(int reason) {
   }
   c_.linked_targets = 0;
   c_.linked_sites = 0;
+  // Only now. The lock-free front forwards an invalidation without the lock once it
+  // sees this; seen before the walk was through, such a call could return while an
+  // exit into its range still jumped straight to code it took. Until then the front
+  // goes on as if chaining were on: what it refuses waits for this lock (and then
+  // finds chaining off), what it lets through is a range no target was ever on.
+  __atomic_store_n(&fast_off_, 1, __ATOMIC_SEQ_CST);
 }
 
 void Chainer::ReconcileAfterFork() {

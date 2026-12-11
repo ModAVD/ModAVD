@@ -69,6 +69,9 @@ class World {
   // `in_after_publish_point` (chain_table.h, test_in_after_publish), then cleared.
   std::function<void()> in_after_publish;
   int in_after_publish_point = 0;
+  // Called inside DisableAll() before each target of its walk, with the number of
+  // targets walked so far (chain_table.h, test_in_disable); stays set until cleared.
+  std::function<void(uint32_t)> in_disable;
 
   // mode: a modavd_chain::Mode value.
   // poison: verify mode's rcx pads (link mode only).
@@ -103,8 +106,10 @@ class World {
     cfg.slot_invalidating = Invalidating();
     cfg.test_after_write = &World::AfterWrite;
     cfg.test_in_after_publish = &World::InAfterPublish;
+    cfg.test_in_disable = &World::InDisable;
     cfg.test_ctx = this;
     in_after_publish = nullptr;
+    in_disable = nullptr;
     corrupt_write_ = 0;
     writes_ = 0;
     cfg.scan.text_begin = reinterpret_cast<uint64_t>(text_);
@@ -460,6 +465,43 @@ class World {
            v != Invalidating();
   }
 
+  // fork(): the child gets a copy of all of this memory as it is at that moment, at
+  // the same addresses, with only the forking thread. Capture() takes the copy (at
+  // any point, also from inside a hook); Restore() turns this world into that child
+  // once the steps the parent was in the middle of have run.
+  struct Image {
+    modavd_chain::Chainer core;
+    std::vector<uint64_t> slots, arena;
+    std::vector<uint8_t> backing;
+    std::map<uint64_t, uint32_t> entries;
+    std::set<uint64_t> translating;
+    std::map<uint64_t, bool> heavy;
+    uint64_t max_guest_size = 0;
+  };
+  void Capture(Image* img) const {
+    img->core = core;
+    img->slots = slots_;
+    img->arena = arena_;
+    img->backing = backing_;
+    img->entries = entries_;
+    img->translating = translating_;
+    img->heavy = heavy_;
+    img->max_guest_size = max_guest_size_;
+  }
+  void Restore(const Image& img) {
+    // In place: the code, the slots and the tables stay where the core points.
+    CHECK(img.slots.size() == slots_.size() && img.arena.size() == arena_.size() &&
+          img.backing.size() == backing_.size());
+    core = img.core;
+    memcpy(slots_.data(), img.slots.data(), slots_.size() * sizeof(slots_[0]));
+    memcpy(arena_.data(), img.arena.data(), arena_.size() * sizeof(arena_[0]));
+    memcpy(backing_.data(), img.backing.data(), backing_.size());
+    entries_ = img.entries;
+    translating_ = img.translating;
+    heavy_ = img.heavy;
+    max_guest_size_ = img.max_guest_size;
+  }
+
   std::vector<uint8_t> SnapshotStubs() const {
     const uint8_t* s = reinterpret_cast<const uint8_t*>(stubs_);
     return std::vector<uint8_t>(s, s + (outside_ - stubs_));
@@ -476,6 +518,10 @@ class World {
     std::function<void()> steps = std::move(w->in_after_publish);
     w->in_after_publish = nullptr;
     steps();
+  }
+  static void InDisable(void* ctx, uint32_t walked) {
+    World* w = static_cast<World*>(ctx);
+    if (w->in_disable) w->in_disable(walked);
   }
   static void Append64(std::vector<uint8_t>* b, uint64_t v) {
     for (int i = 0; i < 8; ++i) b->push_back(static_cast<uint8_t>(v >> (8 * i)));
