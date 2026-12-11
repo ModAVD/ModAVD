@@ -751,7 +751,8 @@ class ReleaseChecks(unittest.TestCase):
         shipped = [*release.MODAVD_FILES.values(), "tools/modavd-bridge.ps1", release.EXTRAS_DLL, release.MUMU_SHIM,
                    "components/" + release.INSTALLER_APK,
                    "sdk/emulator/emulator.exe", *(f"sdk/emulator/resources/modavd/{n}" for n in
-                                                  ["libmodavd_bridge.so", "libmodavd_gate.so", "modavd_bridge.rc"])]
+                                                  ["libmodavd_bridge.so", "libmodavd_gate.so", "modavd_bridge.rc",
+                                                   "modavd-prefetch"])]
         for rel in shipped:
             (tree / rel).parent.mkdir(parents=True, exist_ok=True)
             (tree / rel).write_bytes(b"x")
@@ -769,6 +770,7 @@ class ReleaseChecks(unittest.TestCase):
             release.check_notice_coverage(tree)
         self.assertIn("extras/modavd_extras.dll", str(caught.exception))
         self.assertIn("mumu-shim/shell/sdk/external_renderer_ipc.dll", str(caught.exception))
+        self.assertIn("sdk/emulator/resources/modavd/modavd-prefetch", str(caught.exception))
         for rel in gone:
             (tree / rel).unlink()
         release.extend_texts(tree, "go1.26.5")
@@ -783,6 +785,7 @@ class ReleaseChecks(unittest.TestCase):
             self.assertEqual(text.count(new), 1)
         self.assertIn("Go go1.26.5 (runtime and standard library)", text)
         self.assertLess(text.index("ModAVD arm64 execution bridge"), text.index("# PART 3."))
+        self.assertLess(text.index("ModAVD launch prefetch (modavd-prefetch)"), text.index("# PART 3."))
         # the extras DLL: its own entry, LGPL-3.0-or-later with both texts it needs
         extras = text[text.index("(package root) extras/modavd_extras.dll\n"):text.index("(package root) mumu-shim/")]
         shim = text[text.index("(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll\n"):text.index("(package root) components/installerx-revived.apk\n")]
@@ -805,13 +808,14 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual([csv_rows[1][0], csv_rows[1][5]], [release.ICON_ENTRY, release.ICON_CSV_NOTE])
         self.assertEqual(csv_rows[2][2], release.SCRIPT_CSV_LICENSE[1])
         self.assertTrue(csv_rows[1][3].endswith("(package root) ModAVD.exe"))
-        self.assertEqual(len(csv_rows), 9)
+        self.assertEqual(len(csv_rows), 10)
         for row in csv_rows[1:]:
             self.assertEqual(len(row), len(csv_rows[0]))
-        self.assertEqual(csv_rows[6][2:4], ["LGPL-3.0-or-later", "(package root) extras/modavd_extras.dll"])
+        self.assertEqual(csv_rows[4][2:4], ["AGPL-3.0-or-later", "./resources/modavd/modavd-prefetch"])
+        self.assertEqual(csv_rows[7][2:4], ["LGPL-3.0-or-later", "(package root) extras/modavd_extras.dll"])
         self.assertNotIn("说明", text)
-        self.assertEqual(csv_rows[7][2:4], ["LGPL-3.0-or-later", "(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll"])
-        self.assertEqual(csv_rows[8][2:4], ["GPL-3.0-only", "(package root) components/installerx-revived.apk"])
+        self.assertEqual(csv_rows[8][2:4], ["LGPL-3.0-or-later", "(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll"])
+        self.assertEqual(csv_rows[9][2:4], ["GPL-3.0-only", "(package root) components/installerx-revived.apk"])
         # the files that are gone are out of the entry, in both texts; the rest of it stays in order
         for name in gone:
             self.assertNotIn(name, text)
