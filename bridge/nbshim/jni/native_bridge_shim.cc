@@ -316,21 +316,27 @@ bool PackageFromPrivateDir(const char* dir, char* out, size_t cap) {
 // in that tier (a probe doing exactly that hung every time), so it can only be turned
 // off per game, after that game has been checked.
 //
-// How the translator reads it (0.2.3, and Berberis 16 under its own names): the
-// environment variable first, an empty value counting as set; then the property
-// without the "ro." prefix, then the ro. one.  It reads them the first time a flag is
-// asked for, which is inside initialize(), in the app process and not in zygote: a
-// setprop between two starts of a game took effect without restarting zygote, and the
-// flag word read out of the game's memory followed it (11-27).  initialize() below is
-// therefore the last moment to change it and the first at which the package is known.
+// How ndk_translation 0.2.3 (API 34, the one ModAVD ships) reads it: the environment
+// variable first, an empty value counting as set; then the property without the "ro."
+// prefix, then the ro. one.  It reads them the first time a flag is asked for, which
+// is inside initialize(), in the app process and not in zygote: a setprop between two
+// starts of a game took effect without restarting zygote, and the flag word read out
+// of the game's memory followed it (11-27).  initialize() below is therefore the last
+// moment to change it and the first at which the package is known.
+//
+// Berberis 16 (API 36.1) is left alone: its library asks for a flag from .init_array
+// (host_platform::kPlatformCapabilities, the same as open-source platform.cc), so it
+// has read and cached its flags in zygote when the library was loaded, and an app
+// process inherits that.  BERBERIS_FLAGS set here would come too late and the log
+// line would lie.
 //
 // The list is one property per package, modavd.ndk.nosigsegv.<package> = 1, which the
 // manager sets at every boot from the instance's modavd.toml: a non-ro property value
 // holds at most 91 bytes, three or four package names, while a name has no such
-// limit.  For a listed package the effective flags of each translator generation that
-// has accurate-sigsegv are put into its environment variable without that flag, so
-// any other flag the image sets stays.  Only this process (and what it forks or execs)
-// sees the variable; nothing global changes.
+// limit.  For a listed package the effective flags, when they hold accurate-sigsegv,
+// are put into NDK_TRANSLATION_FLAGS without that flag, so any other flag the image
+// sets stays.  Only this process (and what it forks or execs) sees the variable;
+// nothing global changes.
 // ---------------------------------------------------------------------------
 
 constexpr char kNoSigsegvPrefix[] = "modavd.ndk.nosigsegv.";
@@ -342,9 +348,10 @@ struct FlagSource {
   const char* ro_prop;  // then the image's own
 };
 
+// 0.2.3 (API 34) only: Berberis 16 reads its flags in zygote (see above).  An image
+// without these properties is left alone.
 constexpr FlagSource kFlagSources[] = {
-    {"NDK_TRANSLATION_FLAGS", "ndk_translation.flags", "ro.ndk_translation.flags"},  // 0.2.3 (API 34)
-    {"BERBERIS_FLAGS", "berberis.flags", "ro.berberis.flags"},                       // Berberis 16 (API 36.1)
+    {"NDK_TRANSLATION_FLAGS", "ndk_translation.flags", "ro.ndk_translation.flags"},
 };
 
 void DropAccurateSigsegvIfListed(const char* private_dir) {
