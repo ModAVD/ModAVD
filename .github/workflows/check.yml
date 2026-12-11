@@ -34,6 +34,10 @@ jobs:
           gcc -std=gnu11 -O1 -Wall -Wextra -Werror -o "$RUNNER_TEMP/pfhost" prefetch/tests/pfhost.c
           "$RUNNER_TEMP/pfhost" selftest
           PFHOST="$RUNNER_TEMP/pfhost" python3 -I prefetch/tests/test_pfcore.py 400
+      - name: Test the bridge shim's flag editing (host)
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I bridge/nbshim/jni bridge/nbshim/test/flag_edit_test.cc -o "$RUNNER_TEMP/flag_edit_test"
+          "$RUNNER_TEMP/flag_edit_test"
 
   authors:
     name: Commit authors and trailers

@@ -89,6 +89,8 @@ shim 的关键行：
   游戏照旧崩，但 arm64 还是好的。
 - `shim-ctor FAILED` / `shim-ctor INERT`：真翻译层没打开。这时 `version` 保持 0，`libnativebridge` 在 ART 调 `initialize`
   之前干净地放弃：设备正常开机、x86_64 全好，只是没有 arm64。
+- `cb=initialize pkg=<包名> nosigsegv: NDK_TRANSLATION_FLAGS="…" (was "…" from …)`：这个应用进程按名单去掉了转译层的
+  `accurate-sigsegv`（见下面的属性）；不管 `modavd.nb.log` 开没开都打。
 
 可选属性（都不设也能跑，都不持久）：
 
@@ -97,6 +99,7 @@ shim 的关键行：
 | `modavd.nb.log` | 开 | 设 `0` / `false` / `off` 关掉 shim 的逐调用日志；构造函数的日志永远打 |
 | `modavd.nb.real` | `libndk_translation.so` | 真翻译层的库名或路径 |
 | `modavd.nb.companion` | `libmodavd_gate.so` | 设 `0` / `off` 不加载伴生库（只留转发） |
+| `modavd.ndk.nosigsegv.<包名>` | 不设 | 设 `1`：这个包的进程启动时去掉转译层的 `accurate-sigsegv`。管理器每次开机按实例 `modavd.toml` 的 `ndk_fast_sigsegv` 设，见 [bridge/README.md](../../bridge/README.md) |
 | `modavd.gate.target` | 编进伴生库的名单 | 设了就整体替换名单；`none` 等于关掉 |
 | `modavd.gate.slotstrict` | `0` | 槽校验改成强制。只作诊断，别当修法 |
 | `modavd.gate.logsig` / `probe` / `revprobe` | `0` | 信号路径逐点日志 / 只观察不桥接 |
