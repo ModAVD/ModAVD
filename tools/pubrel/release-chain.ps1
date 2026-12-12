@@ -56,6 +56,7 @@ param(
     [string[]]$Note = @(), [string[]]$NoteEn = @(), [string]$MinAutoMas, [string[]]$Hold = @(),
     # release.ps1 -CommunityManager: latest, or a ZIP
     [string]$CommunityManager = 'latest',
+    [string]$LauncherApk, [string]$LauncherRepo,
     [string]$InstallerApk, [string]$InstallerRepo,
     # .psd1 with Issues = @( @{ Issue = 1; Prs = @(); Kind = 'keep'; Note = '…' } ): replaces the found entries of those issues
     [string]$IssuesFile,
@@ -511,7 +512,13 @@ function Get-PackageFiles {
         Note "$($c.Name)：沿用 $tag（Release 附件，核过校验表）"
         foreach ($n in $names) { $paths[$n] = Join-Path $dir $n }
     }
+    # 桌面独立编号，使用与源码提交一起核准的正式 APK。即使复用整包，也先核对这个提交和 APK。
+    $launcher = Use-Local LauncherApk $LauncherApk '-LauncherApk'
+    $repo = Use-Local LauncherRepo $LauncherRepo '-LauncherRepo'
+    $pin = & $Python -I -X utf8 (Join-Path $Wt 'tools\pubrel\release_tools.py') launcher-check --apk $launcher --launcher-repo $repo
+    if ($LASTEXITCODE) { Stop-Chain '应用列表桌面的 APK 与固定的源码或校验和不符' }
     @{
+        LauncherApk = $launcher; LauncherRepo = $repo; Launcher = ($pin | ConvertFrom-Json)
         Manager = $paths[@($paths.Keys | Where-Object { $_ -like 'ModAVDManager-*-win-x64.zip' })[0]]
         ImeApk = $paths['modavd-ime.apk']; ExtrasDll = $paths['modavd_extras.dll']; MumuShim = $paths['external_renderer_ipc.dll']
     }
@@ -532,6 +539,9 @@ function Get-PackageFingerprint($files) {
     $in['kernelsu:main'] = "$(Try-Git $KernelsuRepo rev-parse --verify --quiet refs/remotes/upstream/main)".Trim()
     $in['kernelsu:tag'] = Get-LatestTag $KernelsuRepo
     foreach ($n in 'Manager', 'ImeApk', 'ExtrasDll', 'MumuShim') { $in["file:$n"] = if ($files[$n]) { Sha $files[$n] } else { '' } }
+    $in['launcher:commit'] = $files.Launcher.commit
+    $in['launcher:filename'] = $files.Launcher.filename
+    $in['file:LauncherApk'] = $files.Launcher.sha256
     $in['installer'] = if ($InstallerApk) { Sha $InstallerApk } else { '' }
     $in['community'] = if ($CommunityManager -eq 'latest') {
         "latest:$((& $GhExe release list --repo "$Org/ModAVD-NuxtUI" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName' 2>$null) -join '')"
@@ -551,7 +561,7 @@ function Invoke-Package($files) {
     $a = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release.ps1'), '-Build', $Build, '-Version', $Version, '-Sdk', $Sdk,
         '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-Manager', $files.Manager, '-ManagerRepo', $ManagerRepo, '-ImeRepo', $ImeRepo,
         '-ExtrasRepo', $ExtrasRepo, '-KernelsuRepo', $KernelsuRepo, '-ImeApk', $files.ImeApk, '-ExtrasDll', $files.ExtrasDll,
-        '-MumuShim', $files.MumuShim, '-Python', $Python)
+        '-MumuShim', $files.MumuShim, '-Python', $Python, '-Apk', $files.LauncherApk, '-LauncherRepo', $files.LauncherRepo)
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
     if ($CommunityManager) { $a += @('-CommunityManager', $CommunityManager) }
     if (Test-Path -LiteralPath $Output) { $a += '-Force' }
@@ -789,7 +799,8 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         $prevDirs = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json | ForEach-Object dir)
         $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；回归过了再合。", '',
             '## 这个 PR 里有什么', '') + $commits + @('', '## 组件', '',
-            "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)，KernelSU 模块 $($own.kernelsu.version)$(if ($own.community) { "；社区版管理器 $($own.community.tag)" })。", '',
+            "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)，KernelSU 模块 $($own.kernelsu.version)$(if ($own.community) { "；社区版管理器 $($own.community.tag)" })。",
+            "应用列表桌面 [$($own.launcher.version)](https://github.com/ModAVD/ModAVDLauncher/tree/$($own.launcher.commit))，SHA-256 ``$($own.launcher.sha256)``。", '',
             '## 补丁目录', '') + @($sources | ForEach-Object { "- $($_.Name)：``$($_.Dir)``$(if ($_.Dir -in $prevDirs) { '（沿用）' } else { '（新）' })" }) + @('', '## 包', '') +
         @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + @('', '## 这一版关的 issue', '',
             "发布时由 ``release/$Version.issues.json`` 核对后关：") + @($issues | ForEach-Object {

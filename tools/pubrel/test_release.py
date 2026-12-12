@@ -758,6 +758,56 @@ class ReleaseChecks(unittest.TestCase):
             (tree / rel).write_bytes(b"x")
         return notice, rows, gone
 
+    def test_launcher_licenses(self):
+        root = self.folder()
+        dest = root / "tree"
+        dest.mkdir()
+        text, rows, _ = self.notice_tree(dest)
+        old, new = "MIT License\n\nOld launcher\n", "MIT License\n\nApp list\n"
+        repo = root / "launcher"
+        self.commit_files(repo, {"LICENSE": new.encode()})
+        launcher = {"repo": str(repo), "commit": release.git(repo, "rev-parse", "HEAD"),
+                    "filename": "com.modavd.applist_2.apk", "version": "1.1.0"}
+        (repo / "LICENSE").write_bytes(b"not the committed license")
+        # Stand-ins for the two reviewed full license texts. Keep the actual P3 entry and CSV row.
+        with mock.patch.multiple(release, LEGACY_LAUNCHER_MIT=hashlib.sha256(old.encode()).hexdigest(),
+                                 LAUNCHER_MIT=hashlib.sha256(new.encode()).hexdigest()):
+            source = root / "template/LICENSES"
+            source.mkdir(parents=True)
+            before = "=" * 59 + "\n" + release.LEGACY_LAUNCHER_NOTICE + old + "\n"
+            original = {"NOTICE.txt": before + text, "NOTICE.csv": release.render_csv(rows) + release.LEGACY_LAUNCHER_ROW,
+                        "uLauncher-LICENSE.txt": old, "Apache-2.0.txt": "abc\n"}
+            for name, value in original.items():
+                (source / name).write_bytes(value.replace("\n", "\r\n").encode())
+            files = release.package_licenses(source.parent, launcher)
+            self.assertEqual(files["app-list-LICENSE.txt"], new.replace("\n", "\r\n").encode())
+            self.assertNotIn("uLauncher-LICENSE.txt", files)
+            self.assertEqual(files["Apache-2.0.txt"], b"abc\r\n")
+            self.assertTrue(files["NOTICE.txt"].decode().endswith(text))
+            self.assertTrue(files["NOTICE.csv"].decode().startswith(release.render_csv(rows)))
+            for name in ("NOTICE.txt", "NOTICE.csv"):
+                self.assertIn(b"github.com/ModAVD/ModAVDLauncher", files[name])
+                self.assertIn(b"ModAVD app list launcher 1.1.0", files[name])
+                self.assertNotIn(b"jrpie", files[name])
+            self.assertIn(new.encode(), files["NOTICE.txt"])
+            for name, value in files.items():
+                (dest / "LICENSES" / name).write_bytes(value)
+            self.assertEqual(release.package_licenses(dest, launcher), files)
+            (dest / "components" / launcher["filename"]).write_bytes(b"apk")
+            release.extend_texts(dest, "go1.26.5")
+            release.check_notice_coverage(dest)
+            # Missing/extra entries, mixed license sets and an unreviewed upstream change all stop packaging.
+            for name, bad in [("NOTICE.txt", text), ("NOTICE.csv", original["NOTICE.csv"] + release.LEGACY_LAUNCHER_ROW),
+                              ("uLauncher-LICENSE.txt", "altered"), ("app-list-LICENSE.txt", new)]:
+                path = source / name
+                path.write_bytes(bad.encode())
+                with self.assertRaises(ValueError):
+                    release.package_licenses(source.parent, launcher)
+                if name in original:
+                    path.write_bytes(original[name].encode())
+            with mock.patch.object(release, "LAUNCHER_MIT", "0" * 64), self.assertRaisesRegex(ValueError, "LICENSE changed"):
+                release.package_licenses(dest, launcher)
+
     def test_texts_extended_and_every_package_file_named(self):
         tree = self.folder()
         notice, rows, gone = self.notice_tree(tree)
@@ -1162,6 +1212,10 @@ class ReleaseChecks(unittest.TestCase):
         listed = {**programs, manager.name: manager.read_bytes()}
         self.commit_files(root / "mgr", {"go.mod": b"module modavd\n\ngo 1.26\n\ntoolchain go1.26.5\n", "main.go": b"package main\n",
                                          "main_test.go": b"package main\n",
+                                         "internal/root/root.go": b'package root\nconst (\n'
+                                             b' LauncherPackage = "com.modavd.applist" // HOME\n'
+                                             b' LauncherAPKName = "com.modavd.applist_2.apk"\n'
+                                             b' LauncherVersion = "1.1.0"\n LauncherVersionCode = 2\n LauncherAPKSize = 8\n)\n',
                                          "release/0.2.0.SHA256SUMS.txt": "".join(self.sums_line(n, d) for n, d in sorted(listed.items())).encode()},
                           "v0.2.0")
         apk = root / "modavd-ime.apk"
@@ -1422,18 +1476,79 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not the published external_renderer_ipc.dll"):
             release.public_sources(SimpleNamespace(**{**vars(args), "extras_dll": str(dll3)}))
 
+    def test_launcher_pins_agree_across_packages(self):
+        pin = release.launcher_pin()
+        mac = release.load(release.REPO / "ports/macos/components.lock.json")["components"]["launcher"]
+        self.assertEqual(mac["package"], release.LAUNCHER_PACKAGE)
+        self.assertEqual(mac["version"], pin["version"])
+        self.assertEqual(mac["versionCode"], pin["version_code"])
+        self.assertEqual(mac["filename"], pin["filename"])
+        self.assertEqual(mac["sourceCommit"], pin["commit"])
+        self.assertEqual(mac["sha256"], release.read_sums(release.COMPONENT_SUMS)["components/" + pin["filename"]])
+        self.assertEqual(mac["licenseSha256"], release.LAUNCHER_MIT)
+        self.assertEqual(release.sha(release.REPO / "ports/macos/licenses" / mac["licenseFile"]), release.LAUNCHER_MIT)
+
+    def test_launcher_source_and_manager_use_the_same_release(self):
+        root = self.folder()
+        args = self.public_repos(root)
+        name = "com.modavd.applist_2.apk"
+        apk = root / name
+        apk.write_bytes(b"launcher")
+        sums = root / "components.SHA256SUMS.txt"
+        sums.write_text(self.sums_line("components/" + name, apk.read_bytes()), encoding="utf-8")
+        src = root / "launcher"
+        xml = (b'<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.modavd.applist" '
+               b'android:versionCode="2" android:versionName="1.1.0"/>')
+        self.commit_files(src, {"launcher/AndroidManifest.xml": xml,
+                                "launcher/src/com/modavd/applist/MainActivity.java": b"class MainActivity {}\n",
+                                "release/1.1.0.SHA256SUMS.txt": self.sums_line(name, apk.read_bytes()).encode()})
+        pin = root / "launcher.json"
+        commit = release.git(src, "rev-parse", "HEAD")
+        valid = {"version": "1.1.0", "version_code": 2, "commit": commit}
+        release.save(pin, valid)
+        args.apk = str(apk)
+        with mock.patch.object(release, "LAUNCHER_PIN", pin), mock.patch.object(release, "COMPONENT_SUMS", sums):
+            with self.assertRaisesRegex(ValueError, "LauncherRepo"):
+                release.launcher_source(args)
+            args.launcher_repo = str(src)
+            # A different HEAD must not change the snapshot or its archived sources.
+            self.commit_files(src, {"launcher/AndroidManifest.xml": xml.replace(b"1.1.0", b"2.0.0")})
+            own = release.public_sources(args)
+            self.assertEqual(own["launcher"], {**valid, "repo": str(src.resolve()), "filename": name,
+                                               "size": len(b"launcher"), "sha256": release.sha(apk)})
+            self.assertIn("ModAVDLauncher 1.1.0", release.describe_sources(own))
+            self.assertIn("应用列表桌面 1.1.0", release.render_components("0.50.0", "0.50.0", own))
+            self.assertIn("app list launcher 1.1.0", release.render_components("0.50.0", "0.50.0", own, True))
+            self.assertIn(commit, release.own_sources_text(own))
+            release.check_tagged(SimpleNamespace(require_tags=True), own)
+            for key, bad in [("version", "1.1.1"), ("version_code", 1), ("commit", "main"),
+                             ("commit", release.git(src, "rev-parse", "HEAD"))]:
+                release.save(pin, {**valid, key: bad})
+                with self.assertRaises(ValueError):
+                    release.launcher_source(args)
+            release.save(pin, valid)
+            apk.write_bytes(b"modified")
+            with self.assertRaisesRegex(ValueError, "pinned SHA-256"):
+                release.launcher_source(args)
+            sums.write_text(self.sums_line("components/" + name, apk.read_bytes()), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "ModAVDLauncher"):
+                release.launcher_source(args)
+            for key, wrong in [("filename", "old.apk"), ("version_code", 1), ("version", "1.0.0"), ("size", 1)]:
+                with self.assertRaisesRegex(ValueError, "ModAVDManager"):
+                    release.check_manager_launcher(own["manager"], {**own["launcher"], key: wrong})
+
     def test_pinned_components_land_at_their_package_paths(self):
         """assemble copies the APKs, the capture library and the MuMu shell to their package paths, and checks each
         copy again: the ModAVDExtras files against what public_sources recorded."""
         root = self.folder()
         args = self.public_repos(root)
+        own = release.public_sources(args)
         launcher = root / "com.modavd.applist_2.apk"
         launcher.write_bytes(b"launcher")
         args.apk = str(launcher)
         pins = root / "components.SHA256SUMS.txt"
         pins.write_text("".join(f"{release.sha(Path(src))}  {rel}\n" for rel, src in [
             ("components/" + launcher.name, launcher), ("components/" + release.IME_APK, args.ime_apk)]), encoding="utf-8")
-        own = release.public_sources(args)
         dest = root / "tree"
         release.copy_pinned_components(args, own, dest, pins)
         got = sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file())
@@ -1452,6 +1567,11 @@ class ReleaseChecks(unittest.TestCase):
         published under its own folder (only bridge/ and prefetch/ of ModAVD), and comes out byte for byte the same twice."""
         path = self.folder()
         own = release.public_sources(self.public_repos(path))
+        launcher = path / "launcher"
+        self.commit_files(launcher, {"LICENSE": b"MIT\n", "launcher/AndroidManifest.xml": b"<manifest/>\n"})
+        own["launcher"] = {"commit": release.git(launcher, "rev-parse", "HEAD"), "repo": str(launcher),
+                           "version": "1.1.0", "filename": "com.modavd.applist_2.apk"}
+        self.commit_files(launcher, {"later.txt": b"not part of this release"})
         results = []
         for n in "ab":
             (path / n / "source").mkdir(parents=True)
@@ -1477,6 +1597,10 @@ class ReleaseChecks(unittest.TestCase):
                      "https://github.com/ModAVD/ModAVDExtras", "LGPL-3.0-or-later", "ModAVDExtras/LICENSE", "ModAVDExtras/COPYING"]:
             self.assertIn(text, notice)
         self.assertEqual(names[:2], ["modavd-src/LICENSE", "modavd-src/NOTICE"])
+        self.assertIn("ModAVDLauncher/LICENSE", notice)
+        self.assertIn("modavd-src/ModAVDLauncher/launcher/AndroidManifest.xml", names)
+        self.assertNotIn("modavd-src/ModAVDLauncher/later.txt", names)
+        self.assertNotIn("ModAVDLauncher", release.own_sources_text({k: v for k, v in own.items() if k != "launcher"}))
         for name in ["modavd-src/ModAVDManager/go.mod", "modavd-src/ModAVDManager/main_test.go",
                      "modavd-src/ModAVDHostIME/ime/AndroidManifest.xml", "modavd-src/ModAVD/bridge/nbshim/jni/native_bridge_shim.cc",
                      "modavd-src/ModAVD/prefetch/src/prefetch.c",

@@ -301,14 +301,11 @@ def check_apk(path, config, label):
 
 def check_launcher(path):
     check_apk(path, LAUNCHER, "Launcher")
-    for file_key, hash_key in (("licenseFile", "licenseSha256"), ("embeddedLicenseFile", "embeddedLicenseSha256")):
-        if digest(ROOT / "ports/macos/licenses" / LAUNCHER[file_key]) != LAUNCHER[hash_key]:
-            fail("Launcher license differs from the component lock")
+    if digest(ROOT / "ports/macos/licenses" / LAUNCHER["licenseFile"]) != LAUNCHER["licenseSha256"]:
+        fail("Launcher license differs from the component lock")
     with zipfile.ZipFile(path) as apk:
         if "classes.dex" not in apk.namelist():
             fail("Launcher APK lacks classes.dex")
-        if hashlib.sha256(apk.read(LAUNCHER["embeddedLicenseMember"])).hexdigest() != LAUNCHER["embeddedLicenseSha256"]:
-            fail("Launcher embedded license differs from its lock")
         for member in apk.infolist():
             if member.filename.startswith("lib/") or member.filename.lower().endswith((".so", ".dll", ".dylib")):
                 fail("Launcher contains unexpected native code")
@@ -657,8 +654,8 @@ def assemble(args):
             extras.append((args.ime_apk, "components/modavd-ime.apk"))
         if args.launcher_apk:
             extras.append((args.launcher_apk, "components/" + LAUNCHER["filename"]))
-            for key in ("licenseFile", "embeddedLicenseFile"):
-                extras.append((ROOT / "ports/macos/licenses" / LAUNCHER[key], "licenses/" + LAUNCHER[key]))
+            license_file = LAUNCHER["licenseFile"]
+            extras.append((ROOT / "ports/macos/licenses" / license_file, "licenses/" + license_file))
         for name in ("LICENSE", "NOTICE", "SHA256SUMS.json", ".modavd-manager-build.json"):
             path = args.manager / name
             if path.is_file():

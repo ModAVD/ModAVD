@@ -37,7 +37,9 @@ python3 ports/macos/package.py verify --output /path/to/new/ModAVD
 
 没有自编核心时，可明确使用 `--profile official-validation`，选择未改写的 Google 官方 emulator 37.2.13 / build 16740729。该模式逐项核验 Mach-O 签名；官方 SDK 顶层目录不作为自编包的签名单元验收。`custom` 则额外要求整个 emulator 目录通过严格签名验证，与原生更新协议一致。用于更新归档的核心须使用带文件签名的 bundle 结构（如 `Resources/Info.plist` 和 `_CodeSignature`）。更新归档无法保留目录级签名 xattr。官方验证包可用来进行 SDK 和 Manager 机器验收；它不具备自编核心身份，不能作为生产更新发布。官方输入的签名与内容核对也不等于对全部移植优化完成验收。
 
-IME 和桌面 APK 可用 `--ime-apk /path/modavd-ime.apk`、`--launcher-apk /path/launcher.apk` 显式加入。它们是可选项，仅接受 `components.lock.json` 固定的大小与 SHA256；随选中的桌面一起保存其许可。省略时不会下载，清单记录未包含。
+宿主输入法和应用列表桌面都是可选组件。用 `--ime-apk /path/modavd-ime.apk` 或 `--launcher-apk /path/com.modavd.applist_2.apk` 指定本机文件。装配器按 `components.lock.json` 核对大小与 SHA-256。省略的组件不会下载，清单记录未包含。
+
+桌面使用 [ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher) 1.1.0 的正式签名 APK，与 Windows 整包使用同一份文件。装配时一并放入 `licenses/app-list-LICENSE.txt`。请搭配能识别 `com.modavd.applist_2.apk` 的 ModAVDManager 提交，前面的示例提交早于这次桌面切换。
 
 输出含 `.app`、`tools/modavd`、`tools/modavd-manager`、SDK、许可与来源清单。路径统一使用 `macos-arm64`。应用默认使用系统浏览器；此构建不加入旧 WKWebView 辅助程序、Python 维护命令、QA 工具、游戏、用户 AVD 或凭据。
 

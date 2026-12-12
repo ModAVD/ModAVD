@@ -1,7 +1,6 @@
 MIT License
 
-Original Code Copyright (c) 2020 Finn Glas (https://github.com/finnmglas/Launcher)
-Modifications Copyright (c) 2025 Josia Pietsch
+Copyright (c) 2026 Alexey Grigorev
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
