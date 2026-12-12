@@ -14,7 +14,9 @@
 | --- | --- | --- |
 | 客体程序 `modavd-prefetch` | 本目录，NDK 编 | `record` / `replay` / `show`，见下 |
 | 进包 | `tools\gate\stage-payload.ps1` | 和执行桥的三个文件一起放进 `sdk\emulator\resources\modavd\`，哈希固定在 `tools\gate\payload.SHA256SUMS.txt` |
-| 推进实例、起守护 | ModAVDManager（`internal/emu/prefetch.go`、客体脚本 `modavd-prefetch.sh`） | 开机后按哈希推到 `/data/local/tmp/modavd-prefetch`；守护每次开机回放最近玩的那个游戏的清单，游戏开着 2 分钟后没有清单就录一份；实例设置 `[guest] launch_prefetch`（`MODAVD_LAUNCH_PREFETCH`），默认开 |
+| 推进实例、起守护 | ModAVDManager（`internal/emu/prefetch.go`、客体脚本 `modavd-prefetch.sh`） | 开机后按哈希推到 `/data/local/tmp/modavd-prefetch`；守护每次开机最多回放一份清单，游戏开着 2 分钟后没有清单就录一份；实例设置 `[guest] launch_prefetch`（`MODAVD_LAUNCH_PREFETCH`），默认开 |
+
+自动预读由管理器选游戏、定读取上限。支持按启动目标预读的版本在 `start --launch` 指定应用时只用该应用的清单，没有可用清单就跳过。未指定应用时仍选最近玩过且有可用清单的游戏。小内存实例还会按开机时的内存压力减少或跳过预读。手动运行 `replay` 时仍以命令行参数为准。
 
 和执行桥放在一起，是因为它也是用 NDK 编的客体程序，要和模拟器一起随包发、一起换；它不装进 system，管理器每次开机核对哈希，不同才推。
 

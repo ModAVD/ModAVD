@@ -14,7 +14,9 @@ The first start of a game after a cold boot is slower than a second start in the
 | --- | --- | --- |
 | Guest program `modavd-prefetch` | this folder, built with the NDK | `record` / `replay` / `show`, see below |
 | Into the package | `tools\gate\stage-payload.ps1` | put into `sdk\emulator\resources\modavd\` together with the execution bridge's three files; its hash is pinned in `tools\gate\payload.SHA256SUMS.txt` |
-| Into the instance, the daemon | ModAVDManager (`internal/emu/prefetch.go`, guest script `modavd-prefetch.sh`) | after a boot it is pushed to `/data/local/tmp/modavd-prefetch` when the hash differs; the daemon replays, once per boot, the manifest of the game played last, and records one when a game has been running for 2 minutes without one; instance setting `[guest] launch_prefetch` (`MODAVD_LAUNCH_PREFETCH`), on by default |
+| Into the instance, the daemon | ModAVDManager (`internal/emu/prefetch.go`, guest script `modavd-prefetch.sh`) | after a boot it is pushed to `/data/local/tmp/modavd-prefetch` when the hash differs; the daemon replays at most one manifest per boot and records one for a game that has run for 2 minutes without one; instance setting `[guest] launch_prefetch` (`MODAVD_LAUNCH_PREFETCH`), on by default |
+
+The manager selects the game and sets the read limit for automatic prefetch. Versions with launch target support use only the app specified by `start --launch` and skip prefetch if it has no usable manifest. With no target, the manager selects the most recently played game with a usable manifest. On small instances, memory pressure at boot can reduce or prevent prefetch. Manual `replay` still uses the options you pass.
 
 It sits with the execution bridge because it is also a guest program built with the NDK that has to ship and be replaced together with the emulator; it is not installed into system: the manager checks its hash at every boot and pushes it only when it differs.
 
