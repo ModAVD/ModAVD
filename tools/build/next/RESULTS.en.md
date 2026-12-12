@@ -1,4 +1,4 @@
-# Windows x64 comparison on one host (first 3 of 4 rounds)
+# Windows x64 comparison on one host (4 rounds complete)
 
 [简体中文](RESULTS.md) | **English**
 
@@ -26,6 +26,12 @@ to turn off guest Bluetooth, disable 21 preinstalled apps and configure the same
 batched Vulkan descriptor updates, `acpi_idle`, `tsc` and free-page reporting. We confirmed write-through on the
 backing device of `/data`. Neither includes the old image's binary patches or execution bridge.
 
+Of the [0.49.0 patch series](https://github.com/ModAVD/ModAVD/blob/63ddda722d3afd460bef90eed1f1f3bcdaf1bd92/patches/BASE.md),
+gfxstream patches 1, 2, 14, 15, 17, 23, 24, 52, 54, 87, 91 and 92 applied in order to the experimental sources.
+Some paths are inactive in this build. For example, the Windows Bazel target uses the no-op CPU texture decoder.
+We adapted the clock, free-page, large buffer and per-texture BC3 changes to the new interfaces.
+The Endfield compatibility fix in gfxstream patch 19 still needs separate work.
+
 The experiments ran in isolated copies. The SHA-256 hashes distinguish the three local ZIPs that report the same version.
 
 | Group | SHA-256 |
@@ -34,25 +40,25 @@ The experiments ran in isolated copies. The SHA-256 hashes distinguish the three
 | setup | `396f8955b2f20747ab3ceb4b2b024f034c41153312167ab0aea948a811ce4e98` |
 | tuned | `0ffcca4c73b56a2153d6c9cc06db4536b6a7430d7c1f448c441ffcdc6d7e19cf` |
 
-## Medians across 3 runs per group
+## Medians across 4 runs per group
 
 | RAM GiB | Group | Idle cores | Draw cores | Draw FPS | Draw private MiB | Draw working set MiB | Post-exit working set MiB |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 3 | release | 0.143 | 0.484 | 60.00 | 4411 | 2947 | 2887 |
-| 3 | stock | 1.173 | 1.378 | 60.00 | 4399 | 3680 | 3580 |
-| 3 | setup | 0.177 | 0.450 | 60.00 | 4394 | 3491 | 3421 |
-| 3 | tuned | 0.264 | 0.470 | 60.00 | 3634 | 3401 | 3337 |
-| 6 | release | 0.169 | 0.541 | 60.00 | 7464 | 3009 | 2958 |
-| 6 | stock | 1.203 | 1.426 | 59.88 | 7470 | 4373 | 4281 |
-| 6 | setup | 0.235 | 0.447 | 60.00 | 7422 | 3682 | 3606 |
-| 6 | tuned | 0.284 | 0.491 | 60.00 | 6721 | 3564 | 3501 |
+| 3 | release | 0.146 | 0.493 | 60.00 | 4403 | 2949 | 2894 |
+| 3 | stock | 1.183 | 1.407 | 60.00 | 4401 | 3679 | 3581 |
+| 3 | setup | 0.189 | 0.455 | 60.00 | 4381 | 3479 | 3407 |
+| 3 | tuned | 0.259 | 0.484 | 60.00 | 3639 | 3378 | 3312 |
+| 6 | release | 0.160 | 0.548 | 60.00 | 7471 | 3007 | 2957 |
+| 6 | stock | 1.215 | 1.443 | 59.90 | 7467 | 4337 | 4253 |
+| 6 | setup | 0.246 | 0.447 | 60.00 | 7421 | 3664 | 3587 |
+| 6 | tuned | 0.335 | 0.497 | 60.00 | 6715 | 3553 | 3482 |
 
-- At 3 GiB, tuned used about 765 MiB less private commit and 279 MiB less working set than stock while drawing.
-  Compared with release it used about 778 MiB less private commit, but its working set was 453 MiB larger,
-  and still 449 MiB larger after stopping the app.
-- Reducing tuned from 6 GiB to 3 GiB saved about 3087 MiB of private commit and 163 MiB of working set.
+- At 3 GiB, tuned used about 762 MiB less private commit and 302 MiB less working set than stock while drawing.
+  Compared with release it used about 764 MiB less private commit, but its working set was 428 MiB larger,
+  and still 418 MiB larger after stopping the app.
+- Reducing tuned from 6 GiB to 3 GiB saved about 3076 MiB of private commit and 176 MiB of working set.
   These measure commitment and residency. Do not add them. The 3 GiB guest setting leaves host overhead uncapped.
-- At 6 GiB, the working set during drawing ranged from 4295.0 to 6098.5 MiB on stock and 3542.9 to 5755.1 MiB on tuned.
+- At 6 GiB, the working set during drawing ranged from 4295.0 to 6098.5 MiB on stock and 3475.4 to 5755.1 MiB on tuned.
   All three API 37 configurations were already high at the home screen in round 3. Private commit did not rise with them. We include that round.
   The cause remains open. Each group combines several changes, so individual patch effects remain unknown.
 
@@ -61,7 +67,7 @@ The experiments ran in isolated copies. The SHA-256 hashes distinguish the three
 Cold boots ran one at a time, rotating order within each RAM size, preserving data and leaving the Windows file cache intact.
 We observed the home screen for 15 seconds and compared a four-color pattern across the app, adb and gRPC.
 The same custom arm64-v8a GLES app then ran an animated fragment shader with a 4-second warmup and a 24-second measurement window.
-After stopping the test app we observed another 30 seconds. All 24 runs passed the first color check. System services remained available.
+After stopping the test app we observed another 30 seconds. All 32 runs passed the first color check. System services remained available.
 
 - QEMU cores are the process CPU time delta divided by elapsed time. One means one fully occupied logical processor.
   The CSV's `host_cpu_pct` is total host CPU usage during drawing. We sampled QEMU memory once per second and took
