@@ -1,0 +1,188 @@
+From ffe346b9079513745598bcd10727b696663a5c7a Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 23:27:02 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E6=8C=89=E5=86=B7=E5=90=AF=E5=8A=A8?=
+ =?UTF-8?q?=E7=9A=84=E5=AE=9E=E9=99=85=E9=9C=80=E8=A6=81=E7=BC=A9=E5=B0=8F?=
+ =?UTF-8?q?=E5=9B=BE=E5=BD=A2=E4=BC=A0=E8=BE=93=E7=BC=93=E5=86=B2=E6=B1=A0?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+常用的环形缓冲区每个上下文只占几页。保留原来的客体地址范围，
+先映射 1 MiB，写入池不变。手动保存时把剩余部分补零，恢复时
+仍按原来的整块大小映射。
+
+共享池遇到首个小请求时，先为六帧留够空间。需要第二块时
+按剩余预算扩展。切换尺寸时为完整一帧留足空间，回收时优先保留较大的块。
+---
+ .../emulation/address_space_graphics.cpp      | 44 ++++++++++++++---
+ ...ace_shared_slots_host_memory_allocator.cpp | 47 ++++++++++++++++++-
+ 2 files changed, 84 insertions(+), 7 deletions(-)
+
+diff --git a/android/android-emu/android/emulation/address_space_graphics.cpp b/android/android-emu/android/emulation/address_space_graphics.cpp
+index 8eb95acaca..3877864821 100644
+--- a/android/android-emu/android/emulation/address_space_graphics.cpp
++++ b/android/android-emu/android/emulation/address_space_graphics.cpp
+@@ -22,6 +22,7 @@
+ #include "aemu/base/memory/LazyInstance.h"
+ #include "aemu/base/synchronization/Lock.h"
+ #include "android/console.h"
++#include "android/cmdline-option.h"
+ #include "android/snapshot/GfxstreamStreamAdapter.h"
+ #include "host-common/address_space_device.h"
+ #include "host-common/address_space_device.hpp"
+@@ -381,7 +382,9 @@ private:
+             stream->putBe32(1);
+         }
+
+-        stream->putBe64(block.bufferSize);
++        // Non-virtio snapshots have a fixed-size payload. Older readers ignore
++        // this field and always restore a full mapping at offsetIntoPhys.
++        stream->putBe64(block.external ? block.bufferSize : kAsgBlockSize);
+         stream->putBe64(block.offsetIntoPhys);
+         if (block.dedicatedContextHandle) {
+             stream->putBe32(1);
+@@ -397,6 +400,15 @@ private:
+             // responsible for saving the external memory contents.
+         } else {
+             stream->write(block.buffer, block.bufferSize);
++            // Preserve the legacy wire layout even for manual saves after a
++            // cold boot. The suballocator saves its own usable extent.
++            static const char zeros[64 * 1024] = {};
++            for (size_t offset = block.bufferSize; offset < kAsgBlockSize; ) {
++                const size_t remaining = kAsgBlockSize - offset;
++                const size_t length = remaining < sizeof(zeros) ? remaining : sizeof(zeros);
++                stream->write(zeros, length);
++                offset += length;
++            }
+         }
+     }
+
+@@ -469,6 +481,25 @@ private:
+         alloc.hostmemId = block.hostmemId;
+     }
+
++    // Ring storage uses a few pages per context. Keep the 16 MiB guest
++    // reservation and snapshot layout but map a smaller host prefix.
++    size_t backingSize(const AllocationCreateInfo& create) const {
++#ifdef _WIN32
++        if (!create.fromLoad && create.size == kAsgConsumerRingStorageSize &&
++            mPerContextBufferSize == (1u << 20) && agentsAvailable()) {
++            const auto* hw = get_address_space_device_hw_funcs();
++            const auto* settings = getConsoleAgents()->settings;
++            const auto* opts = settings && settings->android_cmdLineOptions ?
++                    settings->android_cmdLineOptions() : nullptr;
++            if (opts && opts->no_snapshot && hw->getGuestPageSize &&
++                hw->getGuestPageSize() == kAsgPageSize) {
++                return 1u << 20;
++            }
++        }
++#endif
++        return kAsgBlockSize;
++    }
++
+     void fillBlockLocked(Block& block, struct AllocationCreateInfo& create) {
+         if (create.dedicatedContextHandle) {
+             if (!create.virtioGpu) {
+@@ -516,15 +547,16 @@ private:
+                     }
+                 }
+
+-                void* buf = aligned_buf_alloc(kAsgPageSize, kAsgBlockSize);
++                const size_t size = backingSize(create);
++                void* buf = aligned_buf_alloc(kAsgPageSize, size);
+
+                 mControlOps->add_memory_mapping(
+                     get_address_space_device_hw_funcs()->getPhysAddrStartLocked() +
+-                        offsetIntoPhys, buf, kAsgBlockSize);
++                        offsetIntoPhys, buf, size);
+
+                 block.buffer = (char*)buf;
+-                block.bufferSize = kAsgBlockSize;
+-                block.subAlloc = new SubAllocator(buf, kAsgBlockSize, kAsgPageSize);
++                block.bufferSize = size;
++                block.subAlloc = new SubAllocator(buf, size, kAsgPageSize);
+                 block.offsetIntoPhys = offsetIntoPhys;
+                 block.isEmpty = false;
+             }
+@@ -540,7 +572,7 @@ private:
+                 get_address_space_device_hw_funcs()->getPhysAddrStartLocked() +
+                     block.offsetIntoPhys,
+                 block.buffer,
+-                kAsgBlockSize);
++                block.bufferSize);
+
+             get_address_space_device_hw_funcs()->freeSharedHostRegionLocked(
+                 block.offsetIntoPhys);
+diff --git a/android/android-emu/android/emulation/address_space_shared_slots_host_memory_allocator.cpp b/android/android-emu/android/emulation/address_space_shared_slots_host_memory_allocator.cpp
+index 9ce920898b..bfaabd2525 100644
+--- a/android/android-emu/android/emulation/address_space_shared_slots_host_memory_allocator.cpp
++++ b/android/android-emu/android/emulation/address_space_shared_slots_host_memory_allocator.cpp
+@@ -18,6 +18,10 @@
+ #include "aemu/base/AlignedBuf.h"
+ #include "aemu/base/synchronization/Lock.h"
+ #include "android/utils/misc.h"
++#ifdef _WIN32
++#include "android/cmdline-option.h"
++#include "android/console.h"
++#endif
+ #include "host-common/crash-handler.h"
+ #include <map>
+ #include <unordered_set>
+@@ -347,7 +351,34 @@ AddressSpaceSharedSlotsHostMemoryAllocatorContext::allocate(
+         }
+     }
+
+-    const uint32_t defaultSize = 64u << 20;
++    uint32_t defaultSize = 64u << 20;
++#ifdef _WIN32
++    // Presentation and capture can keep five frames live at once. Leave
++    // room for one more and keep a 16 MiB target for small requests.
++    // Grow to the old budget if the first mapping fills up.
++    if (g_blocks.size() <= 1 && agentsAvailable() &&
++        m_hw->getGuestPageSize() == GetPageSize()) {
++        const auto* settings = getConsoleAgents()->settings;
++        const auto* opts = settings && settings->android_cmdLineOptions ?
++                settings->android_cmdLineOptions() : nullptr;
++        if (opts && opts->no_snapshot) {
++            if (g_blocks.empty() && alignedSize && alignedSize <= (8u << 20)) {
++                const uint32_t count = std::max(6u, (16u << 20) / alignedSize);
++                defaultSize = count * alignedSize;
++            } else if (!g_blocks.empty() && g_blocks.begin()->second.bitsSize < defaultSize) {
++                // Empty-block cleanup may retain either half.
++                const uint32_t first = g_blocks.begin()->second.bitsSize;
++                defaultSize -= first;
++                // A change in frame size can strand space in the first block.
++                // Fit a whole last frame instead of adding another 64 MiB.
++                if (alignedSize && alignedSize <= (16u << 20) &&
++                    !g_blocks.begin()->second.freeSubblocks.empty()) {
++                    defaultSize = ((defaultSize + alignedSize - 1) / alignedSize) * alignedSize;
++                }
++            }
++        }
++    }
++#endif
+     MemBlock newBlock(m_ops, m_hw, std::max(alignedSize, defaultSize));
+     const uint64_t physAddr = newBlock.allocate(alignedSize);
+     if (!physAddr) {
+@@ -385,6 +416,20 @@ AddressSpaceSharedSlotsHostMemoryAllocatorContext::unallocate(
+ }
+
+ void AddressSpaceSharedSlotsHostMemoryAllocatorContext::gcEmptyBlocks(int allowedEmpty) {
++#ifdef _WIN32
++    // Releasing all frames must not leave only the small overflow mapping:
++    // a subsequent presentation cycle would have to rebuild the larger one.
++    if (allowedEmpty == 1 && g_blocks.size() == 2) {
++        auto first = g_blocks.begin();
++        auto last = g_blocks.rbegin();
++        if (first->second.bitsSize < last->second.bitsSize &&
++            last->second.bitsSize < (64u << 20) &&
++            first->second.isAllFree() && last->second.isAllFree()) {
++            g_blocks.erase(first);
++            return;
++        }
++    }
++#endif
+     auto i = g_blocks.begin();
+     while (i != g_blocks.end()) {
+         if (i->second.isAllFree()) {
