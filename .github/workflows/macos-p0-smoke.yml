@@ -1,11 +1,14 @@
-name: macOS P0 fixture smoke
+name: macOS packaging
 
-# Deliberately opt-in. Do not add this as a required status check yet.
 on:
+  pull_request:
+    paths:
+      - 'ports/macos/**'
+      - '.github/workflows/macos-p0-smoke.yml'
   workflow_dispatch:
     inputs:
       manager_sha:
-        description: Reviewed ModAVDManager P0 commit (full 40-character SHA)
+        description: Reviewed ModAVDManager commit (full 40-character SHA)
         required: true
         type: string
 
@@ -13,8 +16,8 @@ permissions:
   contents: read
 
 jobs:
-  p0-fixture:
-    name: Apple Silicon P0 fixture smoke
+  macos:
+    name: Apple Silicon packaging
     runs-on: macos-15
     timeout-minutes: 35
     env:
@@ -25,21 +28,19 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Validate pin and runner architecture
+      - name: Validate the Manager commit
+        id: pin
         env:
-          MANAGER_SHA: ${{ inputs.manager_sha }}
+          MANAGER_SHA: ${{ github.event_name == 'pull_request' && 'dfcd39bc10c140b0e66720b3a8789abd68d5e544' || inputs.manager_sha }}
         run: |
           set -euo pipefail
           if [[ ! "$MANAGER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::manager_sha must be a full lowercase commit SHA, not a branch or tag"
+            echo "::error::manager_sha must be a full lowercase commit SHA"
             exit 1
           fi
-          test "$(uname -s)" = Darwin
-          test "$(uname -m)" = arm64
-          python3 -c 'import sys; sys.exit("Python 3.11+ is required") if sys.version_info < (3, 11) else None'
-          xcrun --sdk macosx --show-sdk-path
+          echo "sha=$MANAGER_SHA" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout the dispatched ModAVD commit
+      - name: Checkout ModAVD
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -50,51 +51,70 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ModAVD/ModAVDManager
-          ref: ${{ inputs.manager_sha }}
+          ref: ${{ steps.pin.outputs.sha }}
           path: manager
           persist-credentials: false
 
-      - name: Check source pair and scratch capacity
-        env:
-          MODAVD_SHA: ${{ github.sha }}
-          MANAGER_SHA: ${{ inputs.manager_sha }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Read the Manager toolchain
+        id: go
         run: |
           set -euo pipefail
-          test "$(git -C modavd rev-parse HEAD)" = "$MODAVD_SHA"
-          test "$(git -C manager rev-parse HEAD)" = "$MANAGER_SHA"
-          test -z "$(git -C modavd status --porcelain --untracked-files=all)"
-          test -z "$(git -C manager status --porcelain --untracked-files=all)"
-          for file in modavd/ports/macos/tests/smoke.py \
-                      manager/internal/tools/macossdk/main.go \
-                      manager/internal/tools/macosproxyd/main.go \
-                      manager/internal/components/sdk_receipt.go; do
-            if [[ ! -f "$file" ]]; then
-              printf '::error::Pinned source pair does not contain %s\n' "$file"
-              exit 1
-            fi
-          done
-          if ! grep -Fxq 'toolchain go1.26.5' manager/go.mod; then
-            echo "::error::Manager toolchain differs from the reviewed P0 Go 1.26.5 pin"
-            exit 1
-          fi
-          {
-            printf 'ModAVD: `%s`\n\nManager: `%s`\n\n' "$MODAVD_SHA" "$MANAGER_SHA"
-            printf 'Fixture-only. No emulator boot, Developer ID, or notarization.\n'
-          } >> "$GITHUB_STEP_SUMMARY"
-          df -h "$RUNNER_TEMP"
-          python3 -c 'import shutil, sys; sys.exit("P0 smoke requires at least 20 GiB free; use the documented local Mac route if the hosted runner is too small") if shutil.disk_usage(sys.argv[1]).free < 20 * 1024**3 else None' "$RUNNER_TEMP"
+          v=$(sed -nE 's/^toolchain[[:space:]]+go//p' manager/go.mod)
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$v" >> "$GITHUB_OUTPUT"
 
-      - name: Install the pinned Go toolchain
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.5'
-          check-latest: false
+          go-version: ${{ steps.go.outputs.version }}
           cache: false
 
-      - name: Exercise P0 with synthetic SDK and core
+      - name: Download and verify modules for the offline build
+        working-directory: manager
         run: |
           set -euo pipefail
-          test "$(go env GOVERSION)" = go1.26.5
-          python3 modavd/ports/macos/tests/smoke.py \
+          export GOMODCACHE="$RUNNER_TEMP/gomodcache"
+          go mod download
+          go mod verify
+          git diff --exit-code HEAD -- go.mod go.sum
+
+      - name: Record the source pair and runner
+        run: |
+          set -euo pipefail
+          {
+            echo "ModAVD $(git -C modavd rev-parse HEAD)"
+            echo "Manager $(git -C manager rev-parse HEAD)"
+            go version
+            python3 --version
+            df -h "$RUNNER_TEMP"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          uname -sm
+
+      - name: Check the signed CLI, guest payloads and SDK receipts
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          python3 -B modavd/ports/macos/tests/smoke.py --quick \
             --manager-source "$GITHUB_WORKSPACE/manager" \
+            --gomodcache "$RUNNER_TEMP/gomodcache" \
+            --work-parent "$RUNNER_TEMP"
+
+      - name: Exercise assembly, release and offline update
+        # Exercise this step on the introducing PR before dispatch is available on main.
+        if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.number == 476 && github.head_ref == 'trivialhe/macos-p0-smoke-ci' && github.event.pull_request.head.repo.full_name == github.repository)
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import shutil, sys
+          free = shutil.disk_usage(sys.argv[1]).free
+          print(f"Available before smoke: {free / 1024**3:.2f} GiB ({free} bytes)")
+          if free < 20 * 1024**3:
+              sys.exit("P0 smoke requires at least 20 GiB free")
+          PY
+          python3 -B modavd/ports/macos/tests/smoke.py \
+            --manager-source "$GITHUB_WORKSPACE/manager" \
+            --gomodcache "$RUNNER_TEMP/gomodcache" \
             --work-parent "$RUNNER_TEMP"

@@ -65,7 +65,7 @@ def fixture_mirror(directory):
 
 
 class Smoke:
-    def __init__(self, work, manager_source):
+    def __init__(self, work, manager_source, gomodcache=None):
         self.work = work
         self.manager_source = manager_source
         self.manager = work / "manager"
@@ -75,6 +75,8 @@ class Smoke:
         for path in (home, tmp, self.manager, self.mirror):
             path.mkdir()
         self.env = os.environ.copy()
+        if gomodcache is not None:
+            self.env["GOMODCACHE"] = str(gomodcache)
         for key in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
             self.env.pop(key, None)
             self.env.pop(key.upper(), None)
@@ -367,9 +369,28 @@ class Smoke:
         require(local_component.read_bytes() == b"local component data", "Update changed a local-only component")
         print("Offline update verified across umasks and preserved SDK files, receipts, components and AVD data.", flush=True)
 
-    def execute(self):
+    def quick(self, executable):
+        """Exercise real tools in a disposable checkout, without creating a package."""
+        self.patch_sdk_catalogue(executable, "legacy")
+        spec = importlib.util.spec_from_file_location("modavd_assembler", self.port / "package.py")
+        assembler = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(assembler)
+        assembler.manager_module().build_guest_payloads(self.manager, self.env)
+        self.run("go", "test", "-count=1", "-run", "^TestProxyDaemon$", "./internal/guest", cwd=self.manager)
+        cli = self.work / "tools" / "modavd"
+        cli.parent.mkdir()
+        self.run("go", "build", "-trimpath", "-buildvcs=false", "-o", cli, ".", cwd=self.manager)
+        self.sign(cli)
+        assembler.arm64_executable(cli)
+        self.runtime = self.work / "runtime-quick"
+        self.fetch(cli, executable)
+        print("Signed ARM64 Manager CLI, both guest proxies and SDK receipts passed.", flush=True)
+
+    def execute(self, quick=False):
         self.snapshot()
         executable = self.fixture_executable()
+        if quick:
+            return self.quick(executable)
         for slug, version, build_id in VERSIONS:
             self.patch_sdk_catalogue(executable, slug)
             self.runtime = self.work / f"runtime-{slug}"
@@ -397,11 +418,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manager-source", type=Path, required=True, help="Local ModAVDManager checkout, including working edits")
     parser.add_argument("--work-parent", type=Path, help="Optional parent for the disposable smoke-test directory")
+    parser.add_argument("--quick", action="store_true", help="Test CLI, proxies and SDK fetch without packaging")
+    parser.add_argument("--gomodcache", type=Path, help="Pre-populated Go module cache for the offline build")
     args = parser.parse_args()
+    if sys.version_info < (3, 11):
+        parser.error("This smoke test requires Python 3.11 or later")
+    if args.gomodcache is not None:
+        if not args.gomodcache.is_dir():
+            parser.error("--gomodcache must be an existing directory")
+        args.gomodcache = args.gomodcache.resolve()
     if sys.platform != "darwin" or platform.machine() != "arm64":
         parser.error("This smoke test requires Apple Silicon macOS")
     with tempfile.TemporaryDirectory(prefix="modavd-sdk-smoke-", dir=args.work_parent) as work:
-        Smoke(Path(work).resolve(), args.manager_source.resolve(strict=True)).execute()
+        Smoke(Path(work).resolve(), args.manager_source.resolve(strict=True), args.gomodcache).execute(quick=args.quick)
 
 
 if __name__ == "__main__":
