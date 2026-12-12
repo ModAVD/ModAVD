@@ -42,6 +42,8 @@
     Baseline       = ''
     # 已审核的许可证目录（里面有 LICENSES\）
     LicensePackage = ''
+    # 应用列表桌面：独立仓库的工作克隆（只读 config/launcher.json 固定的提交），以及已正式签名的 APK
+    LauncherRepo   = ''
     # 随包的桌面 APK，放成 components\<文件名>；哈希固定在 tools\pubrel\config\components.SHA256SUMS.txt
     LauncherApk    = ''
     # 随包的应用安装器 APK（InstallerX-Revived），放成 components\installerx-revived.apk；哈希固定在 tools\pubrel\config\components.SHA256SUMS.txt

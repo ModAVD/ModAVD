@@ -1,0 +1,2 @@
+# The assembler verifies the exact bytes of the upstream MIT license.
+app-list-LICENSE.txt text eol=lf

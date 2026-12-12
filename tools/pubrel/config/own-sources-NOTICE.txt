@@ -13,6 +13,10 @@ Public License, version 3 or (at your option) any later version
   ModAVDHostIME/   the host input method components\modavd-ime.apk
                    (org.modavd.ime).
                    Public repository: https://github.com/ModAVD/ModAVDHostIME
+  ModAVDLauncher/  the Android home screen (com.modavd.applist).
+                   Licensed under MIT. See ModAVDLauncher/LICENSE and
+                   ModAVDLauncher/NOTICE for the upstream attribution.
+                   Public repository: https://github.com/ModAVD/ModAVDLauncher
   ModAVDExtras/    the capture library extras\modavd_extras.dll (from 0.39.0)
                    and the MuMu compatibility shell
                    mumu-shim\shell\sdk\external_renderer_ipc.dll.

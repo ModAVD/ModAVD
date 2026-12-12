@@ -39,8 +39,9 @@ param(
     [string]$ImeRepo,
     # merged incoming\<topic> held for a later release; every other merged topic must be in the new series
     [string[]]$KeepIncoming = @(),
-    # desktop APK, shipped as components\<file name> (LauncherApk)
+    # Signed desktop APK, shipped as components\<file name>, and the checkout with the pinned sources.
     [string]$Apk,
+    [string]$LauncherRepo,
     # host input method APK, shipped as components\modavd-ime.apk; '' = not shipped. Every APK in the package is pinned
     # in config\components.SHA256SUMS.txt: an unpinned one is refused, a pinned one that is missing fails the release.
     [string]$ImeApk = '',
@@ -124,6 +125,7 @@ if (-not $OutputRoot) { $OutputRoot = Join-Path (Use-Local TempRoot $null '-Outp
 $Baseline = Use-Local Baseline $Baseline '-Baseline'
 $Package = Use-Local LicensePackage $Package '-Package'
 $Apk = Use-Local LauncherApk $Apk '-Apk'
+$LauncherRepo = Use-Local LauncherRepo $LauncherRepo '-LauncherRepo'
 $InstallerApk = Use-Local InstallerApk $InstallerApk '-InstallerApk' -Optional
 $InstallerRepo = Use-Local InstallerRepo $InstallerRepo '-InstallerRepo' -Optional:(-not $InstallerApk)
 $ManagerRepo = Use-Local ManagerRepo $ManagerRepo '-ManagerRepo'
@@ -147,7 +149,9 @@ $root = [IO.Path]::GetFullPath($OutputRoot).TrimEnd('\', '/')
 $out = [IO.Path]::GetFullPath((Join-Path $root $OutputName))
 if ((Split-Path $out -Parent) -ne $root) { throw '输出必须是 OutputRoot 的直接子目录' }
 # 源码、备份、生产目录（本机配置 ProtectedRoots）和源码树、SDK 里都不许写；发版克隆由 release_tools.py 用同一份清单查
-$protect = @(@(Use-Local ProtectedRoots $null '' -Optional) + @($EmuSrc, $Sdk) | Where-Object { $_ })
+$protect = @(@(Use-Local ProtectedRoots $null '' -Optional) + @($EmuSrc, $Sdk, $LauncherRepo) | Where-Object { $_ })
+if (Test-Inside $LauncherRepo @($out)) { throw "桌面源码不能放在发版输出目录里：$LauncherRepo" }
+if (Test-Inside $Apk @($out)) { throw "桌面 APK 不能放在发版输出目录里：$Apk" }
 $hit = Test-Inside $root ($protect + @($Repository))
 if ($hit) { throw "OutputRoot 必须使用独立的临时数据目录，不能在源码、发版克隆或生产目录里：$root 在 $hit 下" }
 $protectArgs = @($protect | ForEach-Object { '--protect', $_ })
@@ -214,6 +218,7 @@ function Step([int]$StepNumber, [string]$Title, [scriptblock]$Action) {
 if (-not $Snapshot) { $Snapshot = Join-Path $Sdk 'build-info.json' }
 $texts = @('--patch', $Patch) + $versionArgs + @('--changelog', $Changelog)
 $componentArgs = @(if ($ImeApk) { '--ime-apk', $ImeApk, '--ime-repo', $ImeRepo })
+$componentArgs += @('--launcher-repo', $LauncherRepo)
 if ($InstallerApk) { $componentArgs += @('--installer-apk', $InstallerApk, '--installer-repo', $InstallerRepo) }
 if ($ExtrasDll) { $componentArgs += @('--extras-dll', $ExtrasDll, '--extras-repo', $ExtrasRepo) }
 if ($MumuShim) { $componentArgs += @('--mumu-shim', $MumuShim) }
