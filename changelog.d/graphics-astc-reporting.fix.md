@@ -1,2 +1,2 @@
-修正部分显卡上 ASTC 纹理可用过滤方式的报告，自动回退时不再误报警告。
-Fixed ASTC filter reporting on some GPUs and removed warnings for automatic fallback.
+修正 ASTC 纹理格式能力的报告，与实际存储格式一致，自动回退时不再误报警告
+Fixed ASTC texture format capability reports to match the storage format, and removed fallback warnings
