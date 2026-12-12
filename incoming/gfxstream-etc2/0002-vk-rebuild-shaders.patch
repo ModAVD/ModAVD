@@ -1,0 +1,252 @@
+From 1a2e9443c0c1a6856169ef5fcd35aaf6d6f46206 Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 06:12:05 +0800
+Subject: [PATCH] =?UTF-8?q?vk:=20=E8=AE=A9=E8=A7=A3=E7=A0=81=E7=9D=80?=
+ =?UTF-8?q?=E8=89=B2=E5=99=A8=E6=9E=84=E5=BB=BA=E8=84=9A=E6=9C=AC=E4=BD=BF?=
+ =?UTF-8?q?=E7=94=A8=E5=AE=9E=E9=99=85=E7=9A=84=E6=BA=90=E6=96=87=E4=BB=B6?=
+ =?UTF-8?q?=E5=92=8C=E8=BE=93=E5=87=BA=E5=90=8D=E7=A7=B0?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+按头文件引用的名字生成三个维度的解码模块，修正 include 路径。
+编译不再改写输入文件，仍只对两条二维 ETC2 管线启用优化。
+---
+ .../emulated_textures/shaders/astc.comp       |  4 +-
+ .../shaders/astc_decompressor.glsl            |  6 +-
+ .../emulated_textures/shaders/astc_new.comp   |  6 +-
+ .../shaders/astc_to_bc3.comp                  |  4 +-
+ .../shaders/astc_to_rgb.comp                  |  4 +-
+ .../shaders/build_shaders.py                  | 81 +++++++------------
+ .../shaders/eac_r11_snorm.comp                |  2 +-
+ .../shaders/eac_r11_unorm.comp                |  2 +-
+ .../shaders/eac_rg11_snorm.comp               |  2 +-
+ .../shaders/eac_rg11_unorm.comp               |  2 +-
+ 10 files changed, 43 insertions(+), 70 deletions(-)
+
+diff --git a/host/vulkan/emulated_textures/shaders/astc.comp b/host/vulkan/emulated_textures/shaders/astc.comp
+index 7edadecc6..c4c0a2d99 100644
+--- a/host/vulkan/emulated_textures/shaders/astc.comp
++++ b/host/vulkan/emulated_textures/shaders/astc.comp
+@@ -20,6 +20,6 @@
+
+ #version 450
+-#include "AstcUnquantMap.comp"
+-#include "Common.comp"
++#include "astc_unquant_map.comp"
++#include "common.comp"
+
+ precision highp int;
+diff --git a/host/vulkan/emulated_textures/shaders/astc_decompressor.glsl b/host/vulkan/emulated_textures/shaders/astc_decompressor.glsl
+index 7f0b2a29f..e2304af11 100644
+--- a/host/vulkan/emulated_textures/shaders/astc_decompressor.glsl
++++ b/host/vulkan/emulated_textures/shaders/astc_decompressor.glsl
+@@ -2,5 +2,5 @@
+ //
+ // Usage:
+-// #include "AstcDecompressor.glsl"
++// #include "astc_decompressor.glsl"
+ //
+ // main() {
+@@ -34,5 +34,5 @@
+ // ------------------
+ //
+-//   1. Use a uniform buffer instead of static arrays to load the tables in AstcLookupTables.glsl
++//   1. Use a uniform buffer instead of static arrays to load the tables in astc_lookup_tables.glsl
+ //   2. Investigate using SSBO or sampled image instead of storage image for the input.
+ //   3. Make decodeTrit() / decodeQuint() return a pair of values, since we always need at least 2
+@@ -49,5 +49,5 @@
+ //   3. HDR support? Probably not worth it.
+
+-#include "AstcLookupTables.glsl"
++#include "astc_lookup_tables.glsl"
+
+ const uvec4 kErrorColor = uvec4(255, 0, 255, 255);  // beautiful magenta, as per the spec
+diff --git a/host/vulkan/emulated_textures/shaders/astc_new.comp b/host/vulkan/emulated_textures/shaders/astc_new.comp
+index 7f0b2a29f..e2304af11 100644
+--- a/host/vulkan/emulated_textures/shaders/astc_new.comp
++++ b/host/vulkan/emulated_textures/shaders/astc_new.comp
+@@ -2,5 +2,5 @@
+ //
+ // Usage:
+-// #include "AstcDecompressor.glsl"
++// #include "astc_decompressor.glsl"
+ //
+ // main() {
+@@ -34,5 +34,5 @@
+ // ------------------
+ //
+-//   1. Use a uniform buffer instead of static arrays to load the tables in AstcLookupTables.glsl
++//   1. Use a uniform buffer instead of static arrays to load the tables in astc_lookup_tables.glsl
+ //   2. Investigate using SSBO or sampled image instead of storage image for the input.
+ //   3. Make decodeTrit() / decodeQuint() return a pair of values, since we always need at least 2
+@@ -49,5 +49,5 @@
+ //   3. HDR support? Probably not worth it.
+
+-#include "AstcLookupTables.glsl"
++#include "astc_lookup_tables.glsl"
+
+ const uvec4 kErrorColor = uvec4(255, 0, 255, 255);  // beautiful magenta, as per the spec
+diff --git a/host/vulkan/emulated_textures/shaders/astc_to_bc3.comp b/host/vulkan/emulated_textures/shaders/astc_to_bc3.comp
+index 86161a2c3..146df8f17 100644
+--- a/host/vulkan/emulated_textures/shaders/astc_to_bc3.comp
++++ b/host/vulkan/emulated_textures/shaders/astc_to_bc3.comp
+@@ -62,6 +62,6 @@
+
+ #version 450 core
+-#include "AstcDecompressor.glsl"
+-#include "Common.comp"
++#include "astc_decompressor.glsl"
++#include "common.comp"
+
+ // TODO(gregschlom): Check how widespread is support for these extensions.
+diff --git a/host/vulkan/emulated_textures/shaders/astc_to_rgb.comp b/host/vulkan/emulated_textures/shaders/astc_to_rgb.comp
+index 32acf610e..7307decb1 100644
+--- a/host/vulkan/emulated_textures/shaders/astc_to_rgb.comp
++++ b/host/vulkan/emulated_textures/shaders/astc_to_rgb.comp
+@@ -1,5 +1,5 @@
+ #version 450
+-#include "AstcDecompressor.glsl"
+-#include "Common.comp"
++#include "astc_decompressor.glsl"
++#include "common.comp"
+
+ precision highp int;
+diff --git a/host/vulkan/emulated_textures/shaders/build_shaders.py b/host/vulkan/emulated_textures/shaders/build_shaders.py
+index 935a3e8e1..90a0c045f 100644
+--- a/host/vulkan/emulated_textures/shaders/build_shaders.py
++++ b/host/vulkan/emulated_textures/shaders/build_shaders.py
+@@ -13,62 +13,35 @@
+ # limitations under the License.
+
+-import os
+-
+-# This script compiles the image decompression shaders.
+-# glslc must be in the path for this script to work
+-
+-# The list of shaders to compile, without the .comp extension
+-shaders = [
+-    "astc",
+-    "astc_to_rgb",
+-    "astc_to_bc3",
+-    "eac_r11_snorm",
+-    "eac_r11_unorm",
+-    "eac_rg11_snorm",
+-    "eac_rg11_unorm",
+-    "etc2_rgb8",
+-    "etc2_rgba8",
+-]
+-
+-# Template for the compilation command
+-command = "glslc {flags}-DDIM={dim} --target-env=vulkan1.1 -mfmt=num {input} -o {output}"
+-
+-output_dir = "compiled"
+-
+-
+-# Compiles a single shader
+-# shader: shader name, without the .comp extension
+-# dim: image dimension. Must be 1, 2 or 3 - for 1D, 2D and 3D respectively
+-def compile(shader: str, dim: int):
+-    input = "{}.comp".format(shader)
+-    # On NVIDIA the unoptimized 2D ETC2 pipelines can use tens of MiB
+-    # of GPU memory. Match the names included by decompression_shaders.h.
+-    etc2 = {"etc2_rgb8": "Etc2RGB8", "etc2_rgba8": "Etc2RGBA8"}
+-    flags = "-O " if dim == 2 and shader in etc2 else ""
+-    output = os.path.join(output_dir, "{}_{}D.inl".format(etc2.get(shader, shader), dim))
+-    cmd = command.format(flags=flags, dim=dim, input=input, output=output)
+-    print("Executing: {}".format(cmd))
+-    ret = os.system(cmd)
+-    if ret != 0:
+-        print("Compiling {} failed.".format(input))
+-        exit(ret)
++from pathlib import Path
++import subprocess
++
++# Keep the SPIR-V filenames in sync with decompression_shaders.h.
++SHADERS = {
++    "astc": "Astc",
++    "astc_to_rgb": "AstcToRgb",
++    "astc_to_bc3": "AstcToBc3",
++    "eac_r11_snorm": "EacR11Snorm",
++    "eac_r11_unorm": "EacR11Unorm",
++    "eac_rg11_snorm": "EacRG11Snorm",
++    "eac_rg11_unorm": "EacRG11Unorm",
++    "etc2_rgb8": "Etc2RGB8",
++    "etc2_rgba8": "Etc2RGBA8",
++}
+
+
+ def main():
+-    # Set the current working directory where the script is located
+-    os.chdir(os.path.dirname(os.path.realpath(__file__)))
+-    print("Compiling shaders in", os.getcwd())
+-
+-    # Make sure the shaders are all properly formatted
+-    ret = os.system("clang-format -i *.comp *.glsl")
+-    if ret != 0:
+-        print("Running clang-format failed. Make sure it is available in your PATH.")
+-        exit(ret)
+-
+-    os.makedirs(output_dir, exist_ok=True)
+-
+-    for shader in shaders:
++    root = Path(__file__).resolve().parent
++    (root / "compiled").mkdir(exist_ok=True)
++    for source, name in SHADERS.items():
+         for dim in range(1, 4):
+-            compile(shader, dim)
++            # On NVIDIA the unoptimized 2D ETC2 pipelines can use tens of MiB of GPU memory.
++            optimize = dim == 2 and source in ("etc2_rgb8", "etc2_rgba8")
++            output = f"compiled/{name}_{dim}D.inl"
++            cmd = ["glslc", f"-DDIM={dim}", "--target-env=vulkan1.1", "-mfmt=num"]
++            if optimize:
++                cmd.append("-O")
++            cmd.extend([f"{source}.comp", "-o", output])
++            print("Executing:", *cmd)
++            subprocess.run(cmd, cwd=root, check=True)
+
+
+diff --git a/host/vulkan/emulated_textures/shaders/eac_r11_snorm.comp b/host/vulkan/emulated_textures/shaders/eac_r11_snorm.comp
+index b765f8fea..2337ffd31 100644
+--- a/host/vulkan/emulated_textures/shaders/eac_r11_snorm.comp
++++ b/host/vulkan/emulated_textures/shaders/eac_r11_snorm.comp
+@@ -14,5 +14,5 @@
+
+ #version 450
+-#include "Etc2ShaderLib.comp"
++#include "etc2_shader_lib.comp"
+
+ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+diff --git a/host/vulkan/emulated_textures/shaders/eac_r11_unorm.comp b/host/vulkan/emulated_textures/shaders/eac_r11_unorm.comp
+index b4a477368..c765a83b3 100644
+--- a/host/vulkan/emulated_textures/shaders/eac_r11_unorm.comp
++++ b/host/vulkan/emulated_textures/shaders/eac_r11_unorm.comp
+@@ -14,5 +14,5 @@
+
+ #version 450
+-#include "Etc2ShaderLib.comp"
++#include "etc2_shader_lib.comp"
+
+ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+diff --git a/host/vulkan/emulated_textures/shaders/eac_rg11_snorm.comp b/host/vulkan/emulated_textures/shaders/eac_rg11_snorm.comp
+index bd516c110..6db49779c 100644
+--- a/host/vulkan/emulated_textures/shaders/eac_rg11_snorm.comp
++++ b/host/vulkan/emulated_textures/shaders/eac_rg11_snorm.comp
+@@ -14,5 +14,5 @@
+
+ #version 450
+-#include "Etc2ShaderLib.comp"
++#include "etc2_shader_lib.comp"
+
+ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+diff --git a/host/vulkan/emulated_textures/shaders/eac_rg11_unorm.comp b/host/vulkan/emulated_textures/shaders/eac_rg11_unorm.comp
+index 1eb4c9251..c9ab0dd44 100644
+--- a/host/vulkan/emulated_textures/shaders/eac_rg11_unorm.comp
++++ b/host/vulkan/emulated_textures/shaders/eac_rg11_unorm.comp
+@@ -14,5 +14,5 @@
+
+ #version 450
+-#include "Etc2ShaderLib.comp"
++#include "etc2_shader_lib.comp"
+
+ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;

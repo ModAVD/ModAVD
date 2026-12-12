@@ -24,6 +24,7 @@ def extract(root, work):
                 "static void convertRgbaToRgbPixels"),
         section(source, "bool ColorBufferGl::createBlitImage()", "void ColorBufferGl::swapYUVTextures"),
         section(source, "HandleType ColorBufferGl::getHndl()", "void ColorBufferGl::postLayer"),
+        section(source, "static bool clearImportedRgba8(", "bool ColorBufferGl::importEglNativePixmap"),
     ]
     save = section(frame[frame.index("bool FrameBuffer::Impl::onSave("):],
                    "std::unique_ptr<RecursiveScopedContextBind> bind;",

@@ -21,20 +21,6 @@ static constexpr GLuint sizeBytes = 8193;
 static std::atomic<int> allocations{0};
 static std::atomic<bool> fail{false};
 
-void* operator new[](size_t n) {
-    if (n == sizeBytes) {
-        ++allocations;
-        if (fail) throw std::bad_alloc();
-        std::this_thread::yield();
-    }
-    if (auto* p = std::malloc(n ? n : 1)) return p;
-    throw std::bad_alloc();
-}
-void operator delete[](void* p) noexcept { std::free(p); }
-void* operator new[](size_t n, const std::nothrow_t&) noexcept {
-    try { return ::operator new[](n); } catch (...) { return nullptr; }
-}
-
 // Compile the production source here so the test can count and fail
 // deferred allocations without changing any code in the translator.
 static void* trackedCalloc(size_t n, size_t width) {
@@ -138,6 +124,18 @@ int main() {
     buffer.onSave(&mapped, 9);
     CHECK(bound == 4 && maps == 2 && unmaps == 1 && allocations == 0);
     CHECK(std::equal(gpu.begin(), gpu.end(), mapped.bytes.begin() + 12));
+#ifdef __cpp_exceptions
+    // Allocation failure must stop the restore before consuming the payload.
+    Memory truncated = mapped;
+    fail = true;
+    try {
+        GLESbuffer unexpected(&truncated);
+        CHECK(false);
+    } catch (const std::bad_alloc&) {
+        CHECK(truncated.pos == 12);
+    }
+    fail = false;
+#endif
     GLESbuffer loaded(&mapped);
     CHECK(loaded.needRestore() && loaded.wasBinded() && loaded.getSize() == sizeBytes);
     CHECK(!loaded.fullyConverted() && mapped.pos == mapped.bytes.size());
