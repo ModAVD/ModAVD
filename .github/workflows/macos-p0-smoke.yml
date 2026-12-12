@@ -103,8 +103,7 @@ jobs:
             --work-parent "$RUNNER_TEMP"
 
       - name: Exercise assembly, release and offline update
-        # Exercise this step on the introducing PR before dispatch is available on main.
-        if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.number == 476 && github.head_ref == 'trivialhe/macos-p0-smoke-ci' && github.event.pull_request.head.repo.full_name == github.repository)
+        if: github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           python3 - "$RUNNER_TEMP" <<'PY'
