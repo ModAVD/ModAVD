@@ -218,24 +218,36 @@ def macho(path):
     fail(f"Invalid fat Mach-O header: {path}")
 
 
+def verify_hypervisor_slice(path, name, arch):
+    result = subprocess.run(["/usr/bin/codesign", "--display", "--arch", arch,
+                             "--entitlements", "-", "--xml", path], capture_output=True, timeout=30)
+    if result.returncode != 0 or b"invalid entitlements blob" in result.stderr:
+        detail = result.stderr[:8192].decode(errors="replace").strip()
+        fail(f"Cannot inspect {arch.upper()} signing entitlements for {name}: {detail}")
+    try:
+        values = plistlib.loads(result.stdout) if result.stdout else {}
+    except (plistlib.InvalidFileException, ValueError, ExpatError):
+        fail(f"Cannot decode {arch.upper()} signing entitlements for {name}")
+    if not isinstance(values, dict) or values.get(HVF) is not True:
+        fail(f"Missing {arch.upper()} {HVF} entitlement on {name}")
+
+
 def verify_hypervisor(emulator):
-    """The two QEMU slices need their own boolean entitlement, even in a signed bundle."""
+    """Check both QEMUs. Each Apple Silicon slice carries its own entitlements."""
     if sys.platform != "darwin":
         fail("Signature verification requires macOS")
     for name in QEMU:
         path = emulator / name
         arm64_executable(path)
-        result = subprocess.run(["/usr/bin/codesign", "--display", "--arch", "arm64",
-                                 "--entitlements", "-", "--xml", path], capture_output=True, timeout=30)
-        if result.returncode != 0 or b"invalid entitlements blob" in result.stderr:
-            detail = result.stderr[:8192].decode(errors="replace").strip()
-            fail(f"Cannot inspect ARM64 signing entitlements for {name}: {detail}")
-        try:
-            values = plistlib.loads(result.stdout) if result.stdout else {}
-        except (plistlib.InvalidFileException, ValueError, ExpatError):
-            fail("Cannot decode ARM64 signing entitlements for " + name)
-        if not isinstance(values, dict) or values.get(HVF) is not True:
-            fail(f"Missing ARM64 {HVF} entitlement on {name}")
+        result = subprocess.run(["/usr/bin/lipo", "-archs", path], capture_output=True, timeout=30)
+        if result.returncode:
+            fail(f"Cannot list QEMU architectures for {name}: {result.stderr[:8192].decode(errors='replace').strip()}")
+        arches = result.stdout.split()
+        if b"arm64" not in arches:
+            fail(f"Missing required ARM64 slice on {name}")
+        verify_hypervisor_slice(path, name, "arm64")
+        if any(arch.partition(b".")[0] == b"arm64e" for arch in arches):
+            verify_hypervisor_slice(path, name, "arm64e")
 
 
 def verify_signatures(directory, bundle=False):

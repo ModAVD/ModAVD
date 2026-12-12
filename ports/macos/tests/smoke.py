@@ -212,7 +212,11 @@ class Smoke:
                      "qemu/darwin-aarch64/qemu-system-aarch64-headless"):
             target = core / name
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(executable, target)
+            if slug == "modern" and name.endswith("-headless"):
+                self.run("/usr/bin/clang", "-arch", "arm64", "-arch", "arm64e",
+                         "-o", target, self.work / "fixture.c")
+            else:
+                shutil.copy2(executable, target)
             if name.startswith("qemu/"):
                 self.run("/usr/bin/codesign", "--force", "--sign", "-", "--entitlements", entitlement, target)
         build = f"mas-{build_id}" if isinstance(build_id, int) else build_id
@@ -315,12 +319,19 @@ class Smoke:
 
     def reject_missing_hvf(self, manager, version, build_id, package):
         assembler = self.release_module().assembler
-        for suffix in ("", "-headless"):
-            bad = self.work / ("missing-hvf" + suffix)
+        for guest, arch in ((assembler.QEMU[0], "arm64"), (assembler.QEMU[1], "arm64"),
+                            (assembler.QEMU[1], "arm64e")):
+            bad = self.work / f"missing-hvf-{Path(guest).name}-{arch}"
             shutil.copytree(package, bad, symlinks=True)
             core = bad / "sdk/emulator"
-            guest = "qemu/darwin-aarch64/qemu-system-aarch64" + suffix
-            self.sign(core / guest)
+            if arch == "arm64e":
+                # Keep the original, entitled arm64 slice. Only the extra slice lacks HVF.
+                extra = self.work / "fixture-arm64e"
+                self.run("/usr/bin/clang", "-arch", arch, "-o", extra, self.work / "fixture.c")
+                self.sign(extra)
+                self.run("/usr/bin/lipo", "-create", package / "sdk/emulator" / guest, extra, "-output", core / guest)
+            else:
+                self.sign(core / guest)
             self.sign(core, deep=True)
 
             # Keep the receipt and inventory valid so a stale digest cannot mask the entitlement failure.
@@ -334,14 +345,14 @@ class Smoke:
             manifest["files"] = assembler.inventory(bad)
             write_json(bad / assembler.MANIFEST, manifest)
 
-            error = f"Missing ARM64 com.apple.security.hypervisor entitlement on {guest}\n"
+            error = f"Missing {arch.upper()} com.apple.security.hypervisor entitlement on {guest}\n"
             output = self.work / "rejected-core"
             self.assemble(manager, version, build_id, core, receipt_file, output, reject=error)
             self.run(sys.executable, self.port / "package.py", "verify", "--output", bad, reject=error)
             archive = self.work / "rejected" / f"ModAVD-{version}-macos-arm64.zip"
             self.run(sys.executable, self.port / "release.py", "--source", bad, "--output", archive, reject=error)
             require(not output.exists() and not archive.exists(), "An invalid core was published")
-            print(f"Assembly, verification and release rejected missing hypervisor permission on {guest}.", flush=True)
+            print(f"Assembly, verification and release rejected missing hypervisor permission on {guest} ({arch}).", flush=True)
 
     def check_release_guards(self, package):
         release = self.release_module()
