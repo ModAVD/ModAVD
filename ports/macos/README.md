@@ -12,6 +12,21 @@ python3 ports/macos/manager/build.py \
   --version 0.42.1 --build 0.42.0 --output /path/to/new/manager-dist
 ```
 
+## 记录自编核心
+
+先在外部构建环境完成编译和签名。保留构建时的 `repo manifest -r` 展开清单和构建记录，包含所用补丁、配置和工具链。清单使用 UTF-8 编码，上限为 4 MiB，项目路径必须唯一，每个项目须固定到完整提交，且包含 `external/qemu`。将 `EMULATOR` 指向最终核心目录，`BUILD` 设为此次核心构建号。将两份输入保存在核心目录之外，避免随包分发。为 `CORE_RECEIPT` 选择核心目录之外的新文件。
+
+```sh
+python3 -B ports/macos/core.py --emulator "$EMULATOR" --build "$BUILD" \
+  --source-manifest "$PINNED_REPO_MANIFEST" --build-record "$BUILD_RECORD" \
+  --output "$CORE_RECEIPT"
+python3 -B ports/macos/core.py --emulator "$EMULATOR" --build "$BUILD" \
+  --source-manifest "$PINNED_REPO_MANIFEST" --build-record "$BUILD_RECORD" \
+  --verify "$CORE_RECEIPT"
+```
+
+将结果传给装配器的 `--core-receipt`。`core.py` 检查文件签名、构建号、许可清单、无头核心能力标记及两个 QEMU 的 ARM64 虚拟化权限。收据只摘录 `external/qemu` 及清单中存在的 `hardware/google/gfxstream` 和 `external/crashpad` 的提交，另存两份输入的 SHA-256、文件模式与摘要及链接目标。构建记录正文留在本地。重新验收时须提供原始输入。工具不会编译、补签核心或证明二进制可由这些源码复现。
+
 ## 准备 SDK 输入
 
 在隔离的 ModAVD 运行根目录，通过对应的 Manager 执行 `tools/modavd --root <runtime-root> components fetch`。该根目录需有可识别的 `sdk/emulator`。组件目录、归档大小、SHA-1、SHA-256、所需文件和许可摘要都由固定 Manager 提交的 macOS SDK 目录定义。组件解压和验收后，Manager 把 `.modavd-sdk-receipt.json` 连同组件目录一起发布。
@@ -33,7 +48,7 @@ python3 ports/macos/package.py assemble \
 python3 ports/macos/package.py verify --output /path/to/new/ModAVD
 ```
 
-`custom` 要求核心自身声明与 `--build` 对应的 `Pkg.BuildId`，并包含自编核心能力标记。示例使用 `Pkg.BuildId=0.42.0`；旧整型构建号 38 对应 `Pkg.BuildId=mas-38`。已完成的旧版整包仍可校验。重新装配需要用新版构建器生成 schema 3 的 Manager 收据。核心收据的 `source` 对象记录真实仓库、提交和构建输入；`files` 覆盖每个非目录项：普通文件可用 SHA256 字符串，或含 `type: file`、`mode`、`sha256` 的对象；符号链接使用 `type: symlink`、`target`、`sha256`（目标 UTF-8 字节的摘要）。收据不代替可复现构建或发布者签名，不得修改 `source.properties` 冒充另一个构建。
+`custom` 要求核心自身声明与 `--build` 对应的 `Pkg.BuildId`，并包含自编核心能力标记。示例使用 `Pkg.BuildId=0.42.0`；旧整型构建号 38 对应 `Pkg.BuildId=mas-38`。已完成的旧版整包仍可校验。重新装配需要用新版构建器生成 schema 3 的 Manager 收据。新版 `modavd-macos-core-v1` 收据记录每个普通文件的类型、模式与摘要，以及符号链接的目标和目标文本摘要。装配器也接受没有 `format` 字段的旧收据，要求 `source` 记录来源，`files` 覆盖所有非目录项，普通文件可以只写 SHA-256。收据不代替可复现构建或发布者签名，不得修改 `source.properties` 冒充另一个构建。
 
 没有自编核心时，可明确使用 `--profile official-validation`，选择未改写的 Google 官方 emulator 37.2.13 / build 16740729。该模式逐项核验 Mach-O 签名；官方 SDK 顶层目录不作为自编包的签名单元验收。`custom` 则额外要求整个 emulator 目录通过严格签名验证，与原生更新协议一致。用于更新归档的核心须使用带文件签名的 bundle 结构（如 `Resources/Info.plist` 和 `_CodeSignature`）。更新归档无法保留目录级签名 xattr。官方验证包可用来进行 SDK 和 Manager 机器验收；它不具备自编核心身份，不能作为生产更新发布。官方输入的签名与内容核对也不等于对全部移植优化完成验收。
 
