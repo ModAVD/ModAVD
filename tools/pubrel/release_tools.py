@@ -1659,6 +1659,21 @@ def launcher_source(args):
     return {**pin, "repo": str(Path(repo).resolve()), "sha256": digest, "size": apk.stat().st_size}
 
 
+def launcher_status(repo=None):
+    """The read-only desktop row of chain-components.ps1: the pinned version and commit (config/launcher.json), and how many
+    commits origin/main of the ModAVDLauncher checkout has past the pinned one. Never fetches; what cannot be read is said so
+    and never stops the chain (launcher_source is what stops it)."""
+    pin = launcher_pin()
+    line = f"应用列表桌面：固定 {pin['version']}（{pin['commit'][:12]}）"
+    if not repo or not Path(repo).is_dir():
+        return line + "；LauncherRepo 没有克隆"
+    try:
+        ahead = int(git(repo, "rev-list", "--count", f"{pin['commit']}..refs/remotes/origin/main"))
+    except (RuntimeError, ValueError):
+        return line + "；LauncherRepo 读不到 origin/main 或固定的提交（没 fetch？）"
+    return line + (f"；LauncherRepo 的 origin/main 比它多 {ahead} 个提交" if ahead else "；LauncherRepo 的 origin/main 没有更新的提交")
+
+
 def check_manager_launcher(manager, launcher):
     """Reject a manager that cannot identify or upgrade the launcher in this package."""
     root = git(manager["repo"], "show", f"{manager['commit']}:internal/root/root.go")
@@ -3059,7 +3074,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "component-notes", "next-version", "chain-plan", "chain-edit",
-                                            "chain-sync", "community-check", "launcher-check"])
+                                            "chain-sync", "community-check", "launcher-check", "launcher-status"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
@@ -3096,6 +3111,7 @@ def main():
     args.require_extras = True
     commands = {"snapshot": snapshot_data, "preflight": preflight, "own": lambda a: owned(a, True), "check-owned": owned,
                 "launcher-check": lambda a: print(json.dumps(launcher_source(a))),
+                "launcher-status": lambda a: print(launcher_status(a.launcher_repo)),
                 "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay, "incoming": incoming,
                 "sources": sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
                 "privacy-release": privacy_release, "changelog-collect": collect_command,
