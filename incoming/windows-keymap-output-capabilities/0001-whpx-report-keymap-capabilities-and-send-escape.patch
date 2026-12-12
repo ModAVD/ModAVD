@@ -1,0 +1,604 @@
+From c26ba503c30884c4a68b617e3da0fe36c428ced9 Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 10:28:15 +0800
+Subject: [PATCH] =?UTF-8?q?whpx:=20=E6=94=AF=E6=8C=81=20Android=20Escape?=
+ =?UTF-8?q?=20=E6=8C=89=E9=94=AE=E5=B9=B6=E6=8A=A5=E5=91=8A=E7=AA=97?=
+ =?UTF-8?q?=E5=8F=A3=E6=8C=89=E9=94=AE=E6=98=A0=E5=B0=84=E8=83=BD=E5=8A=9B?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../qemu-user-event-agent-impl.c              |  4 +-
+ .../android/emulation/control/AgentLogger.cpp |  4 +-
+ .../include/android/skin/event.h              |  2 +
+ .../src/android/skin/generic-event.cpp        |  2 +
+ .../android/skin/qt/emulator-container.cpp    |  1 +
+ .../android/skin/qt/emulator-qt-window.cpp    | 16 +++++
+ .../src/android/skin/qt/emulator-qt-window.h  |  1 +
+ .../android/skin/qt/modavd-keymap-editor.cpp  | 19 +++++
+ .../android/skin/qt/modavd-keymap-save.cpp    | 71 +++++++++++++++++++
+ .../src/android/skin/qt/modavd-keymap-save.h  |  2 +
+ .../src/android/skin/qt/modavd-keymap.cpp     | 48 ++++++++++++-
+ .../src/android/skin/qt/modavd-keymap.h       |  7 +-
+ .../aemu-ui-window/src/android/skin/ui.c      |  6 ++
+ .../emulation/control/user_event_agent.h      |  3 +
+ hw/input/ps2.c                                |  2 +-
+ include/ui/input.h                            |  6 ++
+ ui/input.c                                    | 27 +++++++
+ 17 files changed, 214 insertions(+), 7 deletions(-)
+
+diff --git a/android-qemu2-glue/qemu-user-event-agent-impl.c b/android-qemu2-glue/qemu-user-event-agent-impl.c
+index d80d10dc5d..e9eceb7d12 100644
+--- a/android-qemu2-glue/qemu-user-event-agent-impl.c
++++ b/android-qemu2-glue/qemu-user-event-agent-impl.c
+@@ -221,7 +221,9 @@ static const QAndroidUserEventAgent sQAndroidUserEventAgent = {
+         .sendGenericEvent = user_event_generic,
+         .sendGenericEvents = user_event_generic_events,
+         .onNewUserEvent = on_new_event,
+-        .eventsDropped = goldfish_event_drop_count};
++        .eventsDropped = goldfish_event_drop_count,
++        .sendKeymapEscape = qemu_input_send_ps2_escape,
++        .hasKeymapEscape = qemu_input_has_ps2_keyboard};
+ 
+ const QAndroidUserEventAgent* const gQAndroidUserEventAgent =
+         &sQAndroidUserEventAgent;
+diff --git a/android/android-emu/android/emulation/control/AgentLogger.cpp b/android/android-emu/android/emulation/control/AgentLogger.cpp
+index 95ece44e6e..70d12529fe 100644
+--- a/android/android-emu/android/emulation/control/AgentLogger.cpp
++++ b/android/android-emu/android/emulation/control/AgentLogger.cpp
+@@ -130,7 +130,9 @@ QAndroidUserEventAgent sLoggingUserEventAgent = {
+         .sendGenericEvent = agent_fwd_with_logging(realUserEventAgent, sendGenericEvent),
+         .sendGenericEvents = agent_fwd_with_logging_as_array(realUserEventAgent, sendGenericEvents),
+         .onNewUserEvent = agent_fwd(realUserEventAgent, onNewUserEvent),
+-        .eventsDropped = agent_fwd(realUserEventAgent, eventsDropped)};
++        .eventsDropped = agent_fwd(realUserEventAgent, eventsDropped),
++        .sendKeymapEscape = agent_fwd_with_logging(realUserEventAgent, sendKeymapEscape),
++        .hasKeymapEscape = agent_fwd(realUserEventAgent, hasKeymapEscape)};
+ 
+ 
+ const QAndroidUserEventAgent*
+diff --git a/android/android-ui/modules/aemu-ui-common/include/android/skin/event.h b/android/android-ui/modules/aemu-ui-common/include/android/skin/event.h
+index 38293ef7aa..c075c9ba41 100644
+--- a/android/android-ui/modules/aemu-ui-common/include/android/skin/event.h
++++ b/android/android-ui/modules/aemu-ui-common/include/android/skin/event.h
+@@ -60,6 +60,8 @@ typedef enum {
+     kEventSetFoldedSkin,
+     kEventKeymapModifierDown,
+     kEventKeymapModifierUp,
++    kEventKeymapEscapeDown,
++    kEventKeymapEscapeUp,
+ } SkinEventType;
+ 
+ // The numeric values represent the bit positions in the button state
+diff --git a/android/android-ui/modules/aemu-ui-common/src/android/skin/generic-event.cpp b/android/android-ui/modules/aemu-ui-common/src/android/skin/generic-event.cpp
+index d6a51d3231..13f1418e9d 100644
+--- a/android/android-ui/modules/aemu-ui-common/src/android/skin/generic-event.cpp
++++ b/android/android-ui/modules/aemu-ui-common/src/android/skin/generic-event.cpp
+@@ -139,6 +139,8 @@ SkinEvent createSkinEvent(SkinEventType t) {
+         case kEventSetNoSkin:
+         case kEventRestoreSkin:
+         case kEventSetFoldedSkin:
++        case kEventKeymapEscapeDown:
++        case kEventKeymapEscapeUp:
+             // No additional parameters
+             break;
+         default:
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+index b588c4493c..3f5e8e3fc4 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+@@ -585,6 +585,7 @@ bool EmulatorContainer::viewportEvent(QEvent* event) {
+ 
+ void EmulatorContainer::showEvent(QShowEvent* event) {
+ #ifdef _WIN32
++    mEmulatorWindow->reportKeymapCapabilities();
+     updateLeanMargins();
+     if (mLeanFrame) {
+         applyLeanFrame();
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 1bde682b4a..b3df5a88ff 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -155,6 +155,7 @@
+ #include "android/skin/qt/mac-native-window.h"
+ #else  // windows
+ #include <windows.h>
++#include "android/skin/qt/modavd-keymap-save.h"
+ #include "android/skin/qt/windows-boot-cover.h"
+ #endif
+ 
+@@ -1106,6 +1107,10 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+             queueSkinEvent(std::move(event));
+         };
+         output.key = [this](int key, bool down) {
++            if (key == LINUX_KEY_ESC) {
++                queueSkinEvent(createSkinEvent(down ? kEventKeymapEscapeDown : kEventKeymapEscapeUp));
++                return;
++            }
+             const bool navigation = key == LINUX_KEY_BACK || key == LINUX_KEY_HOME;
+             const auto type = navigation ? (down ? kEventKeyDown : kEventKeyUp)
+                                          : (down ? kEventKeymapModifierDown : kEventKeymapModifierUp);
+@@ -4307,7 +4312,18 @@ void EmulatorQtWindow::setKeymapPaused(bool paused) {
+     if (mKeymap) mKeymap->setPaused(paused);
+ }
+ 
++void EmulatorQtWindow::reportKeymapCapabilities() {
++#ifdef _WIN32
++    if (!mKeymap) return;
++    const auto* agent = getConsoleAgents()->user_event;
++    const bool hasEscape = agent->hasKeymapEscape && agent->hasKeymapEscape();
++    mKeymap->setEscapeAvailable(hasEscape);
++    modavd::keymap::reportWindowCapabilities(mContainer.effectiveWinId(), hasEscape);
++#endif
++}
++
+ void EmulatorQtWindow::keymapGuestState(bool running, bool reset) {
++    if (running) reportKeymapCapabilities();
+     if (mKeymap) mKeymap->guestState(running, reset);
+ }
+ 
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index b058412e47..ba43a34df8 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -332,6 +332,7 @@ public:
+     QSize keymapGuestSize() const;
+     int keymapGuestRotation() const;
+     QString keymapStatus() const;
++    void reportKeymapCapabilities();
+     bool keymapHintsVisible() const;
+     const QJsonObject& keymapDocument() const;
+     void setKeymapEditing(bool editing);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+index 0b86f76deb..aaa65e0338 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+@@ -116,6 +116,10 @@ QString actionLabel(const QJsonObject& action) {
+     if (type == "ldPlayerJoystick") {
+         return ui("LDPlayer joystick", "雷电摇杆");
+     }
++    if (type == "guestKey" && action.value("key") == "ESCAPE") {
++        if (action.value("mode") == "hold") return ui("Hold Android Escape", "按住 Android Esc");
++        if (action.value("mode") == "pulse") return ui("Press Android Escape", "点按 Android Esc");
++    }
+     if (type == "systemKey") {
+         return action.value("key") == "HOME" ? ui("Android Home", "Android 主页")
+                                              : ui("Android Back", "Android 返回");
+@@ -593,6 +597,16 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+         addMenu->addAction(actionLabel(action), this,
+                            [this, action] { addBinding(action); });
+     }
++    for (const char* mode : {"pulse", "hold"}) {
++        const QJsonObject action{{"type", "guestKey"}, {"key", "ESCAPE"}, {"mode", mode}};
++        auto* item = addMenu->addAction(actionLabel(action), this, [this, action] {
++            if (modavd::keymap::canEditGuestKey()) addBinding(action);
++        });
++        item->setVisible(false);
++        connect(addMenu, &QMenu::aboutToShow, item, [item] {
++            item->setVisible(modavd::keymap::canEditGuestKey());
++        });
++    }
+     mAdd->setMenu(addMenu);
+     controls->addWidget(mAdd);
+     mRecord =
+@@ -1298,6 +1312,11 @@ void KeymapEditor::recordBinding() {
+         trigger.insert(direction.field, code);
+     } else {
+         trigger = captureModavdKeymapTrigger(this, {}, action.value("type") == "hold");
++        if (action.value("type") == "guestKey" && !trigger.isEmpty() && !modavdKeymapEscapeTrigger(trigger)) {
++            mNotice->setText(ui("Choose a letter, digit, or Space without modifiers.",
++                                "请选择单独的字母键、数字键或空格键。"));
++            return;
++        }
+         if (action.value("type") == "sequence" && trigger.value("type") == "modifier") {
+             mNotice->setText(ui("Choose a button for the tap sequence.", "请为连续点按选择普通按键。"));
+             return;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+index 6735e327c2..a0d0656653 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+@@ -22,6 +22,7 @@
+ #include <QLocale>
+ #include <QProcess>
+ #include <QTemporaryFile>
++#include <QSaveFile>
+ #include <QTimer>
+ #include <QUuid>
+ 
+@@ -41,6 +42,23 @@ QString message(const char* english, const char* chinese) {
+ 
+ QString documentPath() { return qEnvironmentVariable("MODAVD_KEYMAP_DOCUMENT"); }
+ 
++// Owned by the single EmulatorQtWindow on its UI thread.
++bool windowCanEditGuestKey = false;
++
++QString guestKeyEditError(const QJsonObject& document) {
++    if (canEditGuestKey()) return {};
++    auto profiles = document.value("profiles").toArray();
++    profiles.append(document.value("replacementBackup").toObject().value("profile"));
++    for (const auto profile : profiles) {
++        for (const auto binding : profile.toObject().value("bindings").toArray()) {
++            if (binding.toObject().value("action").toObject().value("type") == "guestKey")
++                return message("This window and ModAVD Manager must both support Android Escape to edit this keymap.",
++                               "此按键映射需要窗口和 ModAVD 管理器均支持 Android Esc 才能编辑。");
++        }
++    }
++    return {};
++}
++
+ QJsonObject checkedDocument(const QJsonObject& document) {
+     if (document.value("schemaVersion").toInt() != 1 ||
+         document.value("revision").toInteger(-1) < 0 ||
+@@ -262,6 +280,49 @@ class SaveProcess : public QProcess {
+ 
+ }  // namespace
+ 
++bool canEditGuestKey() {
++    return windowCanEditGuestKey && !isStandaloneSnapshot() &&
++           qgetenv("MODAVD_KEYMAP_MANAGER_PROTOCOL") == "1";
++}
++
++#ifdef _WIN32
++// Manager reads this NUL-terminated JSON from the windowed QEMU PE while stopped.
++#pragma section(".mdkey", read)
++__declspec(allocate(".mdkey")) static const char kKeymapCapabilities[] =
++        R"({"protocol":1,"execute":["keymap.v1","guestKey.escape.v1"],"edit":["keymap.v1","guestKey.escape.v1"]})";
++
++void reportWindowCapabilities(quintptr window, bool hasEscape) {
++    const auto report = qEnvironmentVariable("MODAVD_KEYMAP_CAPABILITY_REPORT");
++    windowCanEditGuestKey = false;
++    if (!window) return;
++    const auto hwnd = reinterpret_cast<HWND>(window);
++    // Revoke the old receipt before publication. A failed replacement must fail closed.
++    RemovePropW(hwnd, L"ModAVD.Keymap.Protocol");
++    if (report.isEmpty() || isStandaloneSnapshot() ||
++        QDir::cleanPath(report).compare(QDir::cleanPath(documentPath() + ".capabilities.json"),
++                                        Qt::CaseInsensitive) != 0) return;
++    FILETIME created, exited, kernel, user;
++    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return;
++    const quint64 creationTime = (quint64(created.dwHighDateTime) << 32) | created.dwLowDateTime;
++    auto capabilities = QJsonDocument::fromJson(QByteArray::fromRawData(
++            kKeymapCapabilities, sizeof(kKeymapCapabilities) - 1)).object();
++    if (!hasEscape) capabilities.insert("execute", QJsonArray{"keymap.v1"});
++    const bool editEscape = hasEscape && qgetenv("MODAVD_KEYMAP_MANAGER_PROTOCOL") == "1";
++    if (!editEscape)
++        capabilities.insert("edit", QJsonArray{"keymap.v1"});
++    capabilities.insert("pid", qint64(GetCurrentProcessId()));
++    capabilities.insert("creationTime", QString::number(creationTime));
++    capabilities.insert("instance", qEnvironmentVariableIntValue("MODAVD_KEYMAP_INSTANCE"));
++    capabilities.insert("document", documentPath());
++    const auto bytes = QJsonDocument(capabilities).toJson(QJsonDocument::Compact);
++    QSaveFile file(report);
++    if (file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit() &&
++        SetPropW(hwnd, L"ModAVD.Keymap.Protocol", reinterpret_cast<HANDLE>(1))) {
++        windowCanEditGuestKey = editEscape;
++    }
++}
++#endif
++
+ bool hasEditorContext() {
+ #ifdef _WIN32
+     return QDir::isAbsolutePath(documentPath());
+@@ -285,6 +346,10 @@ bool isStandaloneSnapshot() {
+ void saveDraftCopy(QObject* owner, const QString& path, const QJsonObject& document,
+                       std::function<void(QString)> finished) {
+ #ifdef _WIN32
++    if (const auto error = guestKeyEditError(document); !error.isEmpty()) {
++        finished(error);
++        return;
++    }
+     const bool standalone = isStandaloneSnapshot();
+     const QString suffix = standalone ? ".snapshot.json" : ".modavd-keymap.json";
+     if (!QDir::isAbsolutePath(path) ||
+@@ -403,6 +468,8 @@ QJsonObject loadDocument(QString* error) {
+     const auto bytes = file.read(kMaxDocumentBytes + 1);
+     const auto document = bytes.size() <= kMaxDocumentBytes
+         ? checkedDocument(QJsonDocument::fromJson(bytes).object()) : QJsonObject();
++    *error = guestKeyEditError(document);
++    if (!error->isEmpty()) return {};
+     if (document.isEmpty()) {
+         *error = message("The keymap document has an invalid or unsupported format.",
+                          "按键映射文件的格式无效或不受支持。");
+@@ -413,6 +480,10 @@ QJsonObject loadDocument(QString* error) {
+ void saveDocument(QObject* owner, const QJsonObject& document,
+                   std::function<void(QJsonObject, QString)> finished) {
+ #ifdef _WIN32
++    if (const auto error = guestKeyEditError(document); !error.isEmpty()) {
++        finished({}, error);
++        return;
++    }
+     const QString cli = qEnvironmentVariable("MODAVD_KEYMAP_CLI");
+     const QString root = qEnvironmentVariable("MODAVD_KEYMAP_ROOT");
+     bool validInstance = false;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
+index 8ac5495bdf..a333849c18 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
+@@ -24,6 +24,8 @@ namespace modavd::keymap {
+ constexpr qint64 kMaxDocumentBytes = 8 * 1024 * 1024;
+ 
+ bool hasEditorContext();
++bool canEditGuestKey();
++void reportWindowCapabilities(quintptr window, bool hasEscape);
+ bool isStandaloneSnapshot();
+ void saveDraftCopy(QObject* owner, const QString& path, const QJsonObject& document,
+                       std::function<void(QString)> finished);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+index dcda529a3d..a3cd8da6c7 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+@@ -114,6 +114,14 @@ QString modavdKeymapCodeForScan(int scan) {
+     }
+ }
+ 
++bool modavdKeymapEscapeTrigger(const QJsonObject& trigger) {
++    const auto code = trigger["code"].toString();
++    const auto mods = trigger["modifiers"];
++    return trigger["type"] == "button" && trigger["device"] == "keyboard" &&
++           (mods.isUndefined() || (mods.isArray() && mods.toArray().isEmpty())) &&
++           ordinaryKey(code) && (code.startsWith("Key") || code.startsWith("Digit") || code == "Space");
++}
++
+ bool modavdKeymapViewportMatches(const QJsonObject& v, QSize size, int rotation) {
+     const int w = v["width"].toInt(), h = v["height"].toInt();
+     if (w < 1 || h < 1 || size.isEmpty() || !validRotation(rotation) ||
+@@ -185,6 +193,11 @@ bool ModavdKeymap::parseRules(const QJsonObject& p, QVector<Rule>* rules) const
+             if (pixels / size.width() > std::min(r.from.x(), 1-r.from.x()) + 1e-12 ||
+                 pixels / size.height() > std::min(r.from.y(), 1-r.from.y()) + 1e-12)
+                 return false;
++        } else if (type == "guestKey") {
++            if (a.size() != 3 || a["key"] != "ESCAPE" || !modavdKeymapEscapeTrigger(t)) return false;
++            if (a["mode"] == "hold") r.action = Action::EscapeHold;
++            else if (a["mode"] == "pulse") r.action = Action::EscapePulse;
++            else return false;
+         } else if (type == "systemKey") {
+             if (a["key"] == "BACK") r.action = Action::Back;
+             else if (a["key"] == "HOME") r.action = Action::Home;
+@@ -294,7 +307,11 @@ bool ModavdKeymap::readDocument(bool retryOnReadError) {
+     mRules = std::move(rules);
+     mError.clear();
+     mDeferredModifiers = 0;
+-    for (const auto& r : mRules) mDeferredModifiers |= r.modifier | r.mods;
++    mNeedsEscape = false;
++    for (const auto& r : mRules) {
++        mDeferredModifiers |= r.modifier | r.mods;
++        mNeedsEscape |= r.action == Action::EscapeHold || r.action == Action::EscapePulse;
++    }
+     mOutput.changed();
+     return true;
+ }
+@@ -305,7 +322,8 @@ bool ModavdKeymap::compatible() const {
+ }
+ 
+ bool ModavdKeymap::ready() const {
+-    return mDocument["enabled"].toBool() && mGuestRunning && !mPaused && !mEditing && compatible();
++    return mDocument["enabled"].toBool() && mGuestRunning && !mPaused && !mEditing &&
++           (!mNeedsEscape || mEscapeAvailable) && compatible();
+ }
+ 
+ QString ModavdKeymap::status(bool zh) const {
+@@ -314,6 +332,8 @@ QString ModavdKeymap::status(bool zh) const {
+     if (mPaused || !mDocument["enabled"].toBool())
+         return zh ? QStringLiteral("已暂停") : "Paused";
+     if (!mGuestRunning) return zh ? QStringLiteral("模拟器已暂停") : "Guest paused";
++    if (mNeedsEscape && !mEscapeAvailable)
++        return zh ? QStringLiteral("已暂停，当前设备不支持 Android Esc") : "Paused: Android Escape unavailable";
+     if (!ready()) return zh ? QStringLiteral("已暂停，请适配当前画面") : "Paused: adapt to the current display";
+     if (mTextMode) return zh ? QStringLiteral("文字输入") : "Text input";
+     if (mError == "slots") return zh ? QStringLiteral("触点已满") : "No free touch point";
+@@ -329,6 +349,13 @@ void ModavdKeymap::viewportChanged(QSize size, int rotation) {
+     mOutput.changed();
+ }
+ 
++void ModavdKeymap::setEscapeAvailable(bool available) {
++    if (mEscapeAvailable == available) return;
++    if (mNeedsEscape && !available) cancel();
++    mEscapeAvailable = available;
++    mOutput.changed();
++}
++
+ void ModavdKeymap::setEditing(bool value) {
+     if (mEditing == value) return;
+     cancel();
+@@ -384,6 +411,7 @@ void ModavdKeymap::inputLost() {
+ }
+ 
+ void ModavdKeymap::cancel() {
++    if (mEscapeOwner) end(*mEscapeOwner);
+     mSequences.clear();
+     mEarliestWheelDown.clear();
+     const auto ids = mContacts.keys();
+@@ -588,13 +616,21 @@ bool ModavdKeymap::release(int id, bool complete) {
+             mOutput.key(modifierKey(id), false);
+         }
+         if (!last) return true;
+-    } else if (mRules[p.rule].action == Action::Hold) end(p.rule);
++    } else if (mRules[p.rule].action == Action::Hold || mRules[p.rule].action == Action::EscapeHold) end(p.rule);
+     else if (p.direction >= 0) updateJoystick(p.rule);
+     return true;
+ }
+ 
+ void ModavdKeymap::start(int rule) {
+     const auto& r = mRules[rule];
++    if (r.action == Action::EscapeHold || r.action == Action::EscapePulse) {
++        if (!mEscapeOwner) {
++            mEscapeOwner = rule;
++            mOutput.key(LINUX_KEY_ESC, true);
++        }
++        if (r.action == Action::EscapePulse) end(*mEscapeOwner);
++        return;
++    }
+     if (r.action == Action::Back || r.action == Action::Home) {
+         cancel();
+         const int key = r.action == Action::Home ? LINUX_KEY_HOME : LINUX_KEY_BACK;
+@@ -657,6 +693,12 @@ bool ModavdKeymap::beginContact(int rule, QPointF position, qint64 now) {
+ }
+ 
+ void ModavdKeymap::end(int rule) {
++    if (mEscapeOwner == rule) {
++        mEscapeOwner.reset();
++        if (mGuestRunning) mOutput.key(LINUX_KEY_ESC, false);
++        else mPendingKeyUps.append(LINUX_KEY_ESC);
++        return;
++    }
+     auto it = mContacts.find(rule);
+     if (it == mContacts.end()) return;
+     const Contact c = it.value();
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+index f3734f9a52..5322cb13d6 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+@@ -33,6 +33,7 @@ public:
+     ModavdKeymap(QString path, Output output, Clock clock = nullptr);
+     bool reload();
+     void viewportChanged(QSize size, int rotation);
++    void setEscapeAvailable(bool available);
+     void setEditing(bool editing);
+     void setPaused(bool paused);
+     void setTextMode(bool textMode);
+@@ -55,7 +56,7 @@ public:
+                bool inContent, bool reserved, bool otherHeld = false);
+ 
+ private:
+-    enum class Action { Tap, Hold, Sequence, Swipe, Joystick, LdPlayerJoystick, Back, Home };
++    enum class Action { Tap, Hold, Sequence, Swipe, Joystick, LdPlayerJoystick, Back, Home, EscapeHold, EscapePulse };
+     struct Step {
+         std::optional<QPointF> point;  // empty for a wait
+         int duration;
+@@ -140,11 +141,15 @@ private:
+     QHash<int, qint64> mEarliestWheelDown;
+     QVector<Contact> mPendingTouchUps;
+     QVector<int> mPendingKeyUps;
++    std::optional<int> mEscapeOwner;
+     QSize mSize;
+     int mRotation = 0;
+     int mDeferredModifiers = 0;
+     quint64 mOrder = 0;
+     bool mEditing = false, mPaused = false, mTextMode = false;
+     bool mGuestRunning = true;
++    bool mNeedsEscape = false, mEscapeAvailable = false;
+     QString mError;
+ };
++
++bool modavdKeymapEscapeTrigger(const QJsonObject& trigger);
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/skin/ui.c b/android/android-ui/modules/aemu-ui-window/src/android/skin/ui.c
+index 432a6f739b..78c4d66712 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/skin/ui.c
++++ b/android/android-ui/modules/aemu-ui-window/src/android/skin/ui.c
+@@ -291,6 +291,12 @@ bool skin_ui_process_events(SkinUI* ui) {
+             skin_window_redraw(ui->window, NULL);
+             break;
+ 
++        case kEventKeymapEscapeDown:
++        case kEventKeymapEscapeUp:
++            if (getConsoleAgents()->user_event->sendKeymapEscape)
++                getConsoleAgents()->user_event->sendKeymapEscape(ev.type == kEventKeymapEscapeDown);
++            break;
++
+         case kEventKeyDown:
+         case kEventKeymapModifierDown:
+             DE("EVENT: kEventKeyDown scancode=%d mod=0x%x",
+diff --git a/android/emu/agents/include/android/emulation/control/user_event_agent.h b/android/emu/agents/include/android/emulation/control/user_event_agent.h
+index cdeaa80837..354a42462b 100644
+--- a/android/emu/agents/include/android/emulation/control/user_event_agent.h
++++ b/android/emu/agents/include/android/emulation/control/user_event_agent.h
+@@ -91,6 +91,9 @@ typedef struct QAndroidUserEventAgent {
+ 
+     // Number of events that have been dropped.
+     int (*eventsDropped)();
++    // Send Escape on the PC keyboard. Goldfish qwerty.kl maps Linux Esc to Android Back.
++    void (*sendKeymapEscape)(bool down);
++    bool (*hasKeymapEscape)(void);
+ } QAndroidUserEventAgent;
+ 
+ ANDROID_END_HEADER
+diff --git a/hw/input/ps2.c b/hw/input/ps2.c
+index 06f5d2ac4a..3107b3cd2f 100644
+--- a/hw/input/ps2.c
++++ b/hw/input/ps2.c
+@@ -1030,7 +1030,7 @@ static const VMStateDescription vmstate_ps2_mouse = {
+ 
+ static QemuInputHandler ps2_keyboard_handler = {
+     .name  = "QEMU PS/2 Keyboard",
+-    .mask  = INPUT_EVENT_MASK_KEY,
++    .mask  = INPUT_EVENT_MASK_KEY | INPUT_EVENT_MASK_PS2_KEY,
+     .event = ps2_keyboard_event,
+ };
+ 
+diff --git a/include/ui/input.h b/include/ui/input.h
+index 5a70065803..474552d67b 100644
+--- a/include/ui/input.h
++++ b/include/ui/input.h
+@@ -8,6 +8,12 @@
+ #define INPUT_EVENT_MASK_REL   (1<<INPUT_EVENT_KIND_REL)
+ #define INPUT_EVENT_MASK_ABS   (1<<INPUT_EVENT_KIND_ABS)
+ 
++/* Internal routing bit. The Android goldfish keyboard also accepts ordinary key events. */
++#define INPUT_EVENT_MASK_PS2_KEY (1U << INPUT_EVENT_KIND__MAX)
++
++bool qemu_input_has_ps2_keyboard(void);
++void qemu_input_send_ps2_escape(bool down);
++
+ #define INPUT_EVENT_ABS_MIN    0x0000
+ #define INPUT_EVENT_ABS_MAX    0x7FFF
+ 
+diff --git a/ui/input.c b/ui/input.c
+index 7ad8a58c93..bcaee41369 100644
+--- a/ui/input.c
++++ b/ui/input.c
+@@ -43,6 +43,12 @@ static QEMUTimer *kbd_timer;
+ static uint32_t kbd_default_delay_ms = 10;
+ static uint32_t queue_count;
+ static uint32_t queue_limit = 1024;
++static gint ps2_keyboards;
++
++bool qemu_input_has_ps2_keyboard(void)
++{
++    return g_atomic_int_get(&ps2_keyboards) > 0;
++}
+ 
+ QemuInputHandlerState *qemu_input_handler_register(DeviceState *dev,
+                                                    QemuInputHandler *handler)
+@@ -54,6 +60,9 @@ QemuInputHandlerState *qemu_input_handler_register(DeviceState *dev,
+     s->handler = handler;
+     s->id = id++;
+     QTAILQ_INSERT_TAIL(&handlers, s, node);
++    if (handler->mask & INPUT_EVENT_MASK_PS2_KEY) {
++        g_atomic_int_inc(&ps2_keyboards);
++    }
+ 
+     qemu_input_check_mode_change();
+     return s;
+@@ -76,6 +85,9 @@ void qemu_input_handler_deactivate(QemuInputHandlerState *s)
+ void qemu_input_handler_unregister(QemuInputHandlerState *s)
+ {
+     QTAILQ_REMOVE(&handlers, s, node);
++    if (s->handler->mask & INPUT_EVENT_MASK_PS2_KEY) {
++        g_atomic_int_add(&ps2_keyboards, -1);
++    }
+     g_free(s);
+     qemu_input_check_mode_change();
+ }
+@@ -331,6 +343,21 @@ static void qemu_input_queue_sync(struct QemuInputEventQueueHead *queue)
+     queue_count++;
+ }
+ 
++void qemu_input_send_ps2_escape(bool down)
++{
++    if (!runstate_is_running()) {
++        return;
++    }
++    QemuConsole *src = qemu_active_console();
++    QemuInputHandlerState *s = qemu_input_find_handler(INPUT_EVENT_MASK_PS2_KEY, src);
++    if (s) {
++        KeyValue key = { .type = KEY_VALUE_KIND_QCODE, .u.qcode.data = Q_KEY_CODE_ESC };
++        InputKeyEvent press = { .key = &key, .down = down };
++        InputEvent event = { .type = INPUT_EVENT_KIND_KEY, .u.key.data = &press };
++        s->handler->event(s->dev, src, &event);
++    }
++}
++
+ void qemu_input_event_send_impl(QemuConsole *src, InputEvent *evt)
+ {
+     QemuInputHandlerState *s;
