@@ -118,8 +118,14 @@ class Smoke:
                     "The checked-in license text has drifted from the Manager catalogue")
 
     def sign(self, path, deep=False):
+        if deep:
+            # A flat core bundle treats these top-level files as code. Use a single
+            # CodeDirectory so the update format can preserve their signature xattrs.
+            for name in ("NOTICE.txt", "NOTICE.csv", "source.properties"):
+                self.sign(path / name)
+        # Sign inside out and reserve --deep for verification of the finished bundle.
+        self.run("/usr/bin/codesign", "--force", "--digest-algorithm=sha256", "--sign", "-", path)
         flags = ("--deep",) if deep else ()
-        self.run("/usr/bin/codesign", "--force", *flags, "--sign", "-", path)
         self.run("/usr/bin/codesign", "--verify", *flags, "--strict", path)
 
     def fixture_executable(self):
@@ -375,6 +381,15 @@ class Smoke:
         spec = importlib.util.spec_from_file_location("modavd_assembler", self.port / "package.py")
         assembler = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(assembler)
+        core, receipt = self.core_fixture("quick", 38, executable)
+        assembler.verify_receipt(core, json.loads(receipt.read_bytes())["files"])
+        for path in assembler.entries(core):
+            try:
+                assembler.signature_xattrs(path)
+            except RuntimeError as error:
+                names = [n for n in assembler.list_xattrs(path) if n.startswith("com.apple.cs.")]
+                raise RuntimeError(f"{error} ({names})") from error
+        print("Synthetic core signatures, attributes and file receipt passed.", flush=True)
         assembler.manager_module().build_guest_payloads(self.manager, self.env)
         self.run("go", "test", "-count=1", "-run", "^TestProxyDaemon$", "./internal/guest", cwd=self.manager)
         cli = self.work / "tools" / "modavd"

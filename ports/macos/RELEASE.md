@@ -94,7 +94,8 @@ Manager checkout before running the offline fixture. The fixture uses an isolate
 over an inherited `GOMODCACHE`.
 
 Pull requests touching the Mac port or its workflow use `--quick` on a hosted
-Apple Silicon runner. This builds and ad-hoc signs the ARM64 CLI, builds and
+Apple Silicon runner. This checks a signed synthetic core's file receipt and
+signature attributes, builds and ad-hoc signs the ARM64 CLI, builds and
 checks both guest proxies and exercises SDK consent, installation and retry
 against a loopback mirror. It stops before package assembly. The workflow pins the
 Manager revision for pull requests. Change the pin with the cross-repository
