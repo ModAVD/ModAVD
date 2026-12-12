@@ -20,9 +20,17 @@
 #define GL_SCOPED_DEBUG_GROUP(...)
 #define GFXSTREAM_ERROR(...)
 #define GFXSTREAM_INFO(...)
+#define GFXSTREAM_FATAL(...) assert(false)
 
 namespace gfxstream {
-namespace base { class ManagedDescriptor; }
+namespace base {
+struct ManagedDescriptor {
+    using DescriptorType = int;
+    std::optional<int> get() { return 42; }
+    void release() {}
+};
+}  // namespace base
+using base::ManagedDescriptor;
 
 struct Stream {
     std::vector<uint32_t> words;
@@ -88,6 +96,7 @@ struct GL {
         unpack = name;
     }
     void glGetIntegerv(GLenum key, GLint* out) {
+        if (key == GL_DRAW_FRAMEBUFFER_BINDING) { *out = drawFbo; return; }
         if (key == GL_PIXEL_UNPACK_BUFFER_BINDING) *out = unpack;
         else *out = key == GL_UNPACK_ALIGNMENT ? alignment : static_cast<GLint>(bound);
     }
@@ -115,9 +124,61 @@ struct GL {
         }
     }
     void glTexParameteri(GLenum, GLenum, GLint) {}
-    void glFinish() {}
-    void glDeleteFramebuffers(int, GLuint*) { assert(false); }
-    void glDeleteMemoryObjectsEXT(int, GLuint*) { assert(false); }
+    int finishes = 0;
+    void glFinish() { ++finishes; }
+    enum Failure { None, Import, StorageAlloc, Image, Incomplete, Clear, Read } failure = None;
+    GLuint drawFbo = 6, memory = 0, temporary = 0;
+    bool scissor = true, discard = true;
+    std::array<GLboolean, 4> mask = {1, 0, 1, 0};
+    int reads = 0, uploads = 0, clears = 0, flushes = 0, fences = 0;
+    void glGetBooleanv(GLenum key, GLboolean* out) {
+        assert(key == GL_COLOR_WRITEMASK);
+        for (int i = 0; i < 4; ++i) out[i] = mask[i];
+    }
+    void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) { mask = {r, g, b, a}; }
+    bool& glIsEnabled(GLenum key) {
+        assert(key == GL_SCISSOR_TEST || key == GL_RASTERIZER_DISCARD);
+        return key == GL_SCISSOR_TEST ? scissor : discard;
+    }
+    void glEnable(GLenum key) { glIsEnabled(key) = true; }
+    void glDisable(GLenum key) { glIsEnabled(key) = false; }
+    void glGenFramebuffers(int, GLuint* name) { assert(!temporary); *name = temporary = 9; }
+    void glBindFramebuffer(GLenum target, GLuint name) {
+        assert(target == GL_DRAW_FRAMEBUFFER);
+        drawFbo = name;
+    }
+    void glFramebufferTexture2D(GLenum target, GLenum, GLenum, GLuint texture, int) {
+        assert(target == GL_DRAW_FRAMEBUFFER && drawFbo == 9 && texture == bound);
+    }
+    GLenum glCheckFramebufferStatus(GLenum) {
+        return failure == Incomplete ? GL_FRAMEBUFFER_UNSUPPORTED : GL_FRAMEBUFFER_COMPLETE;
+    }
+    void glClearBufferfv(GLenum buffer, GLint index, const GLfloat* rgba) {
+        assert(buffer == GL_COLOR && !index && drawFbo == 9 && !scissor && !discard);
+        for (int i = 0; i < 4; ++i) assert(mask[i] && rgba[i] == 0.0f);
+        if (failure == Clear) error = GL_INVALID_OPERATION;
+        ++clears;
+    }
+    void glDeleteFramebuffers(int, GLuint* name) {
+        assert(*name && *name == temporary && drawFbo == 6);
+        temporary = 0;
+    }
+    void glCreateMemoryObjectsEXT(int, GLuint* name) { assert(!memory); *name = memory = 1; }
+    void glDeleteMemoryObjectsEXT(int, GLuint* name) { assert(*name == memory); memory = 0; }
+    void glMemoryObjectParameterivEXT(GLuint, GLenum, const GLint*) {}
+    void glImportMemoryWin32HandleEXT(GLuint, uint64_t, GLenum, int) {
+        if (failure == Import) error = GL_INVALID_OPERATION;
+    }
+    void glImportMemoryFdEXT(GLuint m, uint64_t s, GLenum f, int fd) {
+        glImportMemoryWin32HandleEXT(m, s, f, fd);
+    }
+    void glTexParameteriHOST(GLenum, GLenum, GLint) {}
+    void glTexStorageMem2DEXT(GLenum, int, GLenum fmt, GLuint w, GLuint h, GLuint obj, int) {
+        assert(bound && obj == memory && obj);
+        if (failure == StorageAlloc) error = GL_OUT_OF_MEMORY;
+        textures.at(bound) = {w, h, static_cast<GLint>(fmt), GL_RGBA, GL_UNSIGNED_BYTE};
+    }
+    void glFlush() { ++flushes; }
 } s_gles2;
 
 struct EGL {
@@ -141,6 +202,18 @@ void GL::glEGLImageTargetTexture2DOES(GLenum, EGLImageKHR image) {
 }
 
 #include "color.inc"
+
+bool ColorBufferGl::readContents(std::vector<uint8_t>* bytes) {
+    ++s_gles2.reads;
+    bytes->assign(m_numBytes, 123);
+    return s_gles2.failure != GL::Read;
+}
+bool ColorBufferGl::replaceContents(const void* bytes, size_t size) {
+    ++s_gles2.uploads;
+    assert(size && size == m_numBytes && *static_cast<const uint8_t*>(bytes) == 123);
+    return true;
+}
+void ColorBufferGl::setSync(bool) { ++s_gles2.fences; }
 
 struct Buffer {
     std::unique_ptr<ColorBufferGl> gl;
@@ -194,6 +267,32 @@ struct Frame {
 void check(size_t count) {
     assert(context.depth == 0 && s_gles2.alignment == 4);
     assert(s_gles2.textures.size() == count && s_egl.images.size() == count);
+}
+
+void sharedImport(GL::Failure failure, bool preserve = false, bool fast = true,
+                  GfxstreamFormat fmt = GfxstreamFormat::R8G8B8A8_UNORM) {
+    Frame frame;
+    frame.add(9, fast, fmt);
+    auto& gl = *frame.m_colorbuffers.at(9).cb->gl;
+    const auto texture = gl.getTexture();
+    auto& g = s_gles2;
+    const auto originalMask = g.mask;
+    g.reads = g.uploads = g.clears = g.flushes = g.fences = g.finishes = 0;
+    g.failure = failure;
+    if (failure == GL::Image) s_egl.failAt = 1;
+    const bool ok = gl.importMemory({}, 65536, true, false, preserve);
+    g.failure = GL::None;
+    assert(ok == (failure == GL::None));
+    assert((gl.getTexture() != texture) == ok);
+    assert(g.scissor && g.discard && g.mask == originalMask && g.drawFbo == 6 && !g.temporary);
+    check(fast ? 1 : 2);
+    const bool copy = preserve || !fast || fmt != GfxstreamFormat::R8G8B8A8_UNORM;
+    assert(g.reads == int(copy) && g.uploads == int(ok && copy));
+    assert(g.clears == int((ok && !copy) || failure == GL::Clear));
+    assert(g.finishes == int(ok && !copy));
+    frame.m_colorbuffers.clear();
+    assert(!g.memory);
+    check(0);
 }
 
 void roundTrip(bool fast, bool loadFast, GfxstreamFormat fmt) {
@@ -326,9 +425,15 @@ int main() {
             gl::roundTrip(fast, loadFast, GfxstreamFormat::NV12);
         }
     }
+    for (auto failure : {gl::GL::None, gl::GL::Import, gl::GL::StorageAlloc, gl::GL::Image,
+                         gl::GL::Incomplete, gl::GL::Clear}) gl::sharedImport(failure);
+    gl::sharedImport(gl::GL::Read, true);
+    gl::sharedImport(gl::GL::None, true);
+    gl::sharedImport(gl::GL::None, false, false);
+    gl::sharedImport(gl::GL::None, false, true, GfxstreamFormat::R5G6B5_UNORM);
     gl::invalidPair();
     gl::check(0);
     gl::failures();
     gl::check(0);
-    std::puts("PASS: 8 blit round trips and mixed-buffer snapshot failures");
+    std::puts("PASS: 10 shared imports, 8 blit round trips and mixed-buffer snapshot failures");
 }

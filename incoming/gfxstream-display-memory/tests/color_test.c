@@ -57,14 +57,23 @@ static void render(int i, int pass, int write) {
                                 (unsigned char)(255 - i * 10), 255};
     if (write) {
         glClearColor(expected[0]/255.f, expected[1]/255.f, expected[2]/255.f, 1.f);
+        // The first write covers just the center pixel. Both corners must
+        // stay transparent black across the next import. Pass two fills all.
+        if (pass == 0) {
+            glEnable(GL_SCISSOR_TEST);
+            glScissor((width - 1) / 2, (height - 1) / 2, 1, 1);
+        }
         glClear(GL_COLOR_BUFFER_BIT);
+        if (pass == 0) glDisable(GL_SCISSOR_TEST);
     }
     for (int k = 0; k <= 2; ++k) {
         unsigned char pixel[4] = {};
         glReadPixels((width - 1) * k / 2, (height - 1) * k / 2, 1, 1,
                      GL_RGBA, GL_UNSIGNED_BYTE, pixel);
         CHECK(glGetError() == GL_NO_ERROR);
-        for (int c = 0; c < 4; c++) CHECK(pixel[c] == expected[c]);
+        for (int c = 0; c < 4; c++) {
+            CHECK(pixel[c] == (pass == 0 && k != 1 ? 0 : expected[c]));
+        }
         ++checkCount;
     }
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);

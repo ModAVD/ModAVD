@@ -1,0 +1,383 @@
+From 7bad67c80052048a99966556d75bc5def711655e Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 06:12:03 +0800
+Subject: [PATCH] =?UTF-8?q?vk:=20=E6=8C=89=E5=AE=BF=E4=B8=BB=E8=83=BD?=
+ =?UTF-8?q?=E5=8A=9B=E6=8A=A5=E5=91=8A=20ASTC=20=E6=A0=BC=E5=BC=8F?=
+ =?UTF-8?q?=E7=89=B9=E6=80=A7=EF=BC=8C=E5=8C=BA=E5=88=86=E8=87=AA=E5=8A=A8?=
+ =?UTF-8?q?=E5=9B=9E=E9=80=80=E5=92=8C=E6=98=BE=E5=BC=8F=E8=AE=BE=E7=BD=AE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+转到 BC3 的图像只报告两种存储都支持的最优平铺特性。
+连在查询链上的 64 位特性也取交集，默认档位跳过外部内存图像。
+自动回退只记信息，显式设置失败保留警告，管线创建失败单独说明。
+---
+ .../emulated_textures/astc_bc3_policy.cpp     | 23 +++++++-
+ .../emulated_textures/astc_bc3_policy.h       | 15 +++--
+ .../astc_bc3_policy_unittest.cpp              | 58 +++++++++++++++----
+ .../vulkan/emulated_textures/astc_bc3_stats.h |  2 +
+ host/vulkan/vk_common_operations.cpp          | 20 +++----
+ host/vulkan/vk_decoder_global_state.cpp       | 39 +++++++++----
+ 6 files changed, 117 insertions(+), 40 deletions(-)
+
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.cpp b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+index 857fa8c37..6231dac50 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+@@ -151,6 +151,10 @@ AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo) {
+             reinterpret_cast<const VkImageFormatListCreateInfo*>(s)->viewFormatCount > 0) {
+             desc.hasFormatList = true;
+         }
++        if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO &&
++            reinterpret_cast<const VkExternalMemoryImageCreateInfo*>(s)->handleTypes != 0) {
++            desc.hasExternalMemory = true;
++        }
+     }
+     return desc;
+ }
+@@ -198,6 +202,7 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,
+     if (image.arrayLayers != 1) return {false, AstcBc3Reason::MultiLayer};
+     if (image.flags != 0) return {false, AstcBc3Reason::Flags};
+     if (image.hasFormatList) return {false, AstcBc3Reason::FormatList};
++    if (image.hasExternalMemory) return {false, AstcBc3Reason::ExternalMemory};
+     constexpr VkImageUsageFlags kPlainUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                               VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+@@ -261,6 +266,8 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
+             return "has create flags";
+         case AstcBc3Reason::FormatList:
+             return "has a view format list";
++        case AstcBc3Reason::ExternalMemory:
++            return "uses external memory";
+         case AstcBc3Reason::Usage:
+             return "usage beyond sampled and transfer";
+         case AstcBc3Reason::Tiling:
+@@ -318,6 +325,7 @@ std::string astcBc3ConfigBlocker(AstcBc3Mode mode, bool gpuAstcEmulation, bool v
+ AstcBc3Mode resolveAstcBc3Mode(const AstcBc3Setting& setting, bool gpuAstcEmulation,
+                                bool vulkanSnapshots,
+                                const std::function<std::string()>& hostMissing,
++                               const std::function<bool()>& pipelineBuilds,
+                                std::string* blocker, bool* hostRefused) {
+     *blocker = astcBc3ConfigBlocker(setting.mode, gpuAstcEmulation, vulkanSnapshots);
+     *hostRefused = false;
+@@ -326,10 +334,19 @@ AstcBc3Mode resolveAstcBc3Mode(const AstcBc3Setting& setting, bool gpuAstcEmulat
+     const std::string missing = hostMissing ? hostMissing() : std::string("no host check");
+     if (!missing.empty()) {
+         *blocker = "this GPU lacks: " + missing;
+-        *hostRefused = true;
+-        return AstcBc3Mode::Off;
++    } else if (!pipelineBuilds || !pipelineBuilds()) {
++        *blocker = "AstcToBc3 compute pipeline creation failed";
++    } else {
++        return setting.mode;
+     }
+-    return setting.mode;
++    *hostRefused = true;
++    return AstcBc3Mode::Off;
++}
++
++bool astcBc3ModeWarning(const AstcBc3Setting& setting, bool hostRefused) {
++    return setting.source == AstcBc3ModeSource::EnvUnknown ||
++           (setting.source == AstcBc3ModeSource::Env && setting.mode != AstcBc3Mode::Off &&
++            hostRefused);
+ }
+
+ namespace {
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.h b/host/vulkan/emulated_textures/astc_bc3_policy.h
+index 8cb872ab8..68b424abd 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.h
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.h
+@@ -74,15 +74,18 @@ AstcBc3Setting astcBc3SettingFromEnv(const std::string& value);
+ std::string astcBc3ConfigBlocker(AstcBc3Mode mode, bool gpuAstcEmulation, bool vulkanSnapshots);
+
+ // The mode VkEmulation::initFeatures sets: setting.mode, or Off if astcBc3ConfigBlocker() or
+-// the host says no. `hostMissing` is only called for mode 1 / 2 that the configuration allows
+-// (it queries the GPU and builds the pipeline) and returns what the host lacks, "" for nothing.
+-// `blocker` gets why setting.mode was not used ("" if it was), `hostRefused` whether the host
+-// was the reason (logged as a warning).
++// the host says no. Query the GPU only for modes 1 / 2 that the configuration allows, then
++// build a test pipeline only if the GPU reports all required features. `blocker` gets why
++// setting.mode was not used ("" if it was), `hostRefused` whether the host was the reason.
+ AstcBc3Mode resolveAstcBc3Mode(const AstcBc3Setting& setting, bool gpuAstcEmulation,
+                                bool vulkanSnapshots,
+                                const std::function<std::string()>& hostMissing,
++                               const std::function<bool()>& pipelineBuilds,
+                                std::string* blocker, bool* hostRefused);
+
++// The default falls back to RGBA8 on unsupported GPUs as part of normal startup.
++bool astcBc3ModeWarning(const AstcBc3Setting& setting, bool hostRefused);
++
+ // The one startup line that says which mode is used and where it came from, for example
+ //   MAS: GPU ASTC emulation, ASTC BC3 mode 2 (...), from the default (ANDROID_EMU_VK_ASTC_BC3
+ //   unset)
+@@ -103,6 +106,7 @@ enum class AstcBc3Reason {
+     MultiLayer,   // more than one array layer (cube maps too)
+     Flags,        // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
+     FormatList,   // a VkImageFormatListCreateInfo in pNext
++    ExternalMemory,  // external memory requires a compatible backing format
+     Usage,        // usage other than SAMPLED / TRANSFER_SRC / TRANSFER_DST
+     Tiling,       // not VK_IMAGE_TILING_OPTIMAL
+     Samples,      // more than one sample
+@@ -132,6 +136,7 @@ struct AstcBc3ImageDesc {
+     VkImageCreateFlags flags = 0;
+     // A VkImageFormatListCreateInfo with at least one format is chained in pNext.
+     bool hasFormatList = false;
++    bool hasExternalMemory = false;
+ };
+
+ AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo);
+@@ -148,7 +153,7 @@ struct AstcBc3Decision {
+ // compatible image cannot be 3D; 1D cannot hold 4x4 blocks) with one array layer (such a view
+ // must have one layer unless maintenance6 is enabled, which the host does not do), and a plain
+ // sampled texture: no create
+-// flags and no format list (so no views of another format, no cube / array / sparse use),
++// flags, external memory or format list (so no views of another format, no cube / array / sparse use),
+ // VK_IMAGE_TILING_OPTIMAL, one sample, usage only SAMPLED / TRANSFER_SRC / TRANSFER_DST (no
+ // attachment or storage use, which BC3 cannot have). Sizes that are not multiples of 4 are fine:
+ // the shader clamps its reads to the level (astcBc3SourceTexel); only with
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+index d34a31e98..2dbdb2881 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -219,6 +219,11 @@ TEST(AstcBc3Policy, ConfigBlocker) {
+ // allows, and any "no" gives Off, the same mode =0 gives.
+ TEST(AstcBc3Policy, Resolve) {
+     int asked = 0;
++    int builds = 0;
++    auto pipelineOk = [&]() {
++        ++builds;
++        return true;
++    };
+     auto hostOk = [&asked]() -> std::string {
+         ++asked;
+         return "";
+@@ -232,62 +237,79 @@ TEST(AstcBc3Policy, Resolve) {
+
+     // Unset: mode 2 on a host that can.
+     auto def = astcBc3SettingFromEnv("");
+-    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, hostOk, &blocker, &hostRefused),
++    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, hostOk, pipelineOk, &blocker, &hostRefused),
+               AstcBc3Mode::ColorOnly);
+     EXPECT_EQ(blocker, "");
+     EXPECT_FALSE(hostRefused);
+     EXPECT_EQ(asked, 1);
++    EXPECT_EQ(builds, 1);
+
+     // Unset on a host that cannot: Off, said why, the host was asked.
+     asked = 0;
+-    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, hostLacks, &blocker, &hostRefused),
++    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, hostLacks, pipelineOk, &blocker, &hostRefused),
+               AstcBc3Mode::Off);
+     EXPECT_EQ(blocker, "this GPU lacks: subgroupSize >= 16 (have 8)");
+     EXPECT_TRUE(hostRefused);
+     EXPECT_EQ(asked, 1);
++    EXPECT_EQ(builds, 1);
++
++    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, hostOk, [] { return false; }, &blocker,
++                                 &hostRefused),
++              AstcBc3Mode::Off);
++    EXPECT_EQ(blocker, "AstcToBc3 compute pipeline creation failed");
++    EXPECT_TRUE(hostRefused);
+
+     // =0: Off without asking the host at all, even on one that could.
+     asked = 0;
+     const auto off = astcBc3SettingFromEnv("0");
+-    EXPECT_EQ(resolveAstcBc3Mode(off, true, false, hostOk, &blocker, &hostRefused),
++    EXPECT_EQ(resolveAstcBc3Mode(off, true, false, hostOk, pipelineOk, &blocker, &hostRefused),
+               AstcBc3Mode::Off);
+     EXPECT_EQ(blocker, "");
+     EXPECT_FALSE(hostRefused);
+     // An unknown value: the same.
+-    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("yes"), true, false, hostOk, &blocker,
+-                                 &hostRefused),
++    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("yes"), true, false, hostOk, pipelineOk,
++                                 &blocker, &hostRefused),
+               AstcBc3Mode::Off);
+     EXPECT_EQ(blocker, "");
+     EXPECT_EQ(asked, 0);
+
+     // CPU decoding / no emulation, and VulkanSnapshots: Off before the host is asked.
+     for (const auto& s : {def, astcBc3SettingFromEnv("1"), astcBc3SettingFromEnv("2")}) {
+-        EXPECT_EQ(resolveAstcBc3Mode(s, false, false, hostOk, &blocker, &hostRefused),
++        EXPECT_EQ(resolveAstcBc3Mode(s, false, false, hostOk, pipelineOk, &blocker, &hostRefused),
+                   AstcBc3Mode::Off);
+         EXPECT_NE(blocker, "");
+         EXPECT_FALSE(hostRefused);
+-        EXPECT_EQ(resolveAstcBc3Mode(s, true, true, hostOk, &blocker, &hostRefused),
++        EXPECT_EQ(resolveAstcBc3Mode(s, true, true, hostOk, pipelineOk, &blocker, &hostRefused),
+                   AstcBc3Mode::Off);
+         EXPECT_NE(blocker.find("VulkanSnapshots"), std::string::npos);
+         EXPECT_FALSE(hostRefused);
+     }
+     EXPECT_EQ(asked, 0);
++    EXPECT_EQ(builds, 1);
+
+     // =1 and =2 mean what they did.
+-    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("1"), true, false, hostOk, &blocker,
+-                                 &hostRefused),
++    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("1"), true, false, hostOk, pipelineOk,
++                                 &blocker, &hostRefused),
+               AstcBc3Mode::All);
+-    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("2"), true, false, hostOk, &blocker,
+-                                 &hostRefused),
++    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("2"), true, false, hostOk, pipelineOk,
++                                 &blocker, &hostRefused),
+               AstcBc3Mode::ColorOnly);
+     // No host check given: refused, never on by accident.
+-    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, nullptr, &blocker, &hostRefused),
++    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, nullptr, pipelineOk, &blocker, &hostRefused),
+               AstcBc3Mode::Off);
+     EXPECT_TRUE(hostRefused);
++    EXPECT_EQ(builds, 3);
+ }
+
+ // The startup line, word for word (problem reports and the device test scripts go by it).
+ TEST(AstcBc3Policy, ModeLine) {
++    EXPECT_FALSE(astcBc3ModeWarning(astcBc3SettingFromEnv(""), true));
++    EXPECT_FALSE(astcBc3ModeWarning(astcBc3SettingFromEnv("0"), false));
++    EXPECT_TRUE(astcBc3ModeWarning(astcBc3SettingFromEnv("yes"), false));
++    for (const auto* env : {"1", "2"}) {
++        EXPECT_TRUE(astcBc3ModeWarning(astcBc3SettingFromEnv(env), true));
++        EXPECT_FALSE(astcBc3ModeWarning(astcBc3SettingFromEnv(env), false));
++    }
+     const std::string two =
+         "MAS: GPU ASTC emulation, ASTC BC3 mode 2 (only SRGB colour textures that are safe as BC3, "
+         "the rest RGBA8)";
+@@ -312,6 +334,10 @@ TEST(AstcBc3Policy, ModeLine) {
+                               "ASTC is not emulated on the GPU"),
+               "MAS: GPU ASTC emulation, ASTC BC3 mode 0 (off), from ANDROID_EMU_VK_ASTC_BC3=1; "
+               "mode 1 not used: ASTC is not emulated on the GPU");
++    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv("2"), AstcBc3Mode::Off,
++                              "AstcToBc3 compute pipeline creation failed"),
++              "MAS: GPU ASTC emulation, ASTC BC3 mode 0 (off), from ANDROID_EMU_VK_ASTC_BC3=2; "
++              "mode 2 not used: AstcToBc3 compute pipeline creation failed");
+ }
+
+ TEST(AstcBc3Policy, OffDecodesEverythingToRgba8) {
+@@ -1194,6 +1220,14 @@ TEST(AstcBc3Policy, ImageDescFromCreateInfo) {
+     EXPECT_TRUE(astcBc3ImageDesc(ci).hasFormatList);
+     list.viewFormatCount = 0;
+     EXPECT_FALSE(astcBc3ImageDesc(ci).hasFormatList);
++    ci.flags = 0;
++    VkExternalMemoryImageCreateInfo external = {
++        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr, 0};
++    list.pNext = &external;
++    EXPECT_EQ(colorOnly(astcBc3ImageDesc(ci)), AstcBc3Reason::Transcoded);
++    external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++    EXPECT_EQ(colorOnly(astcBc3ImageDesc(ci)), AstcBc3Reason::ExternalMemory);
++    EXPECT_TRUE(decideAstcBc3(AstcBc3Mode::All, astcBc3ImageDesc(ci)).bc3);
+ }
+
+ }  // namespace
+diff --git a/host/vulkan/emulated_textures/astc_bc3_stats.h b/host/vulkan/emulated_textures/astc_bc3_stats.h
+index 698435f07..c4d9df90a 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_stats.h
++++ b/host/vulkan/emulated_textures/astc_bc3_stats.h
+@@ -139,6 +139,8 @@ class AstcBc3Stats {
+                 return "flags";
+             case AstcBc3Reason::FormatList:
+                 return "formatList";
++            case AstcBc3Reason::ExternalMemory:
++                return "external";
+             case AstcBc3Reason::Usage:
+                 return "usage";
+             case AstcBc3Reason::Tiling:
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index a5e69f3e2..0b2625955 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -1850,26 +1850,26 @@ void VkEmulation::initFeatures(Features features) {
+                                                               : nullptr,
+                 mVulkanApiVersionInUse, mDeviceInfo.physdevProps, mDeviceInfo.extensions);
+             const std::string missing = astcBc3MissingHostSupport(setting.mode, caps);
+-            if (!missing.empty()) return missing;
+             GFXSTREAM_INFO(
+-                "MAS: ASTC BC3 host check passed (subgroupSize=%u minSubgroupSize=%u "
+-                "ops=0x%x BC3_SRGB=0x%x BC3_UNORM=0x%x)",
++                "MAS: ASTC BC3 host check: subgroupSize=%u minSubgroupSize=%u "
++                "ops=0x%x BC3_SRGB=0x%x BC3_UNORM=0x%x -> %s%s",
+                 caps.subgroupSize, caps.minSubgroupSize, caps.subgroupOperations,
+-                caps.bc3SrgbFeatures, caps.bc3UnormFeatures);
+-            if (!GpuDecompressionPipelineManager::astcBc3PipelineBuilds(mDvk, mDevice)) {
+-                return "an AstcToBc3 compute pipeline that builds";
+-            }
+-            return "";
++                caps.bc3SrgbFeatures, caps.bc3UnormFeatures,
++                missing.empty() ? "ok" : "lacks ", missing.c_str());
++            return missing;
++        };
++        auto pipelineBuilds = [&]() {
++            return GpuDecompressionPipelineManager::astcBc3PipelineBuilds(mDvk, mDevice);
+         };
+         std::string blocker;
+         bool hostRefused = false;
+         const AstcBc3Mode mode = resolveAstcBc3Mode(
+             setting, mAstcLdrEmulationMode == AstcEmulationMode::Gpu,
+-            mFeatures.VulkanSnapshots.enabled(), hostMissing, &blocker, &hostRefused);
++            mFeatures.VulkanSnapshots.enabled(), hostMissing, pipelineBuilds, &blocker, &hostRefused);
+         GpuDecompressionPipelineManager::setAstcBc3Mode(mode);
+         // The one line that says the mode and where it came from (problem reports go by it).
+         const std::string modeLine = astcBc3ModeLine(setting, mode, blocker);
+-        if (hostRefused || setting.source == AstcBc3ModeSource::EnvUnknown) {
++        if (astcBc3ModeWarning(setting, hostRefused)) {
+             GFXSTREAM_WARNING("%s", modeLine.c_str());
+         } else {
+             GFXSTREAM_INFO("%s", modeLine.c_str());
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 2ce048591..90e7b8d59 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -11075,13 +11075,33 @@ class VkDecoderGlobalState::Impl {
+     // Only VK_IMAGE_TILING_OPTIMAL images are ever stored as BC3 (decideAstcBc3), so the linear
+     // and buffer features stay what mode 0 reports: with mode 2 the default, what a guest is
+     // told changes only where it has to.
+-    static void intersectFormatProperties(VkFormatProperties* pFormatProp,
+-                                          const VkFormatProperties& other) {
+-        pFormatProp->optimalTilingFeatures &= other.optimalTilingFeatures;
+-    }
+-    static void intersectFormatProperties(VkFormatProperties2* pFormatProp,
+-                                          const VkFormatProperties& other) {
+-        intersectFormatProperties(&pFormatProp->formatProperties, other);
++    template <class Query>
++    static void intersectFormatProperties(VkFormatProperties* props, VkPhysicalDevice device,
++                                          VkFormat other, const Query& query) {
++        VkFormatProperties otherProps = {};
++        query(device, other, &otherProps);
++        props->optimalTilingFeatures &= otherProps.optimalTilingFeatures;
++    }
++    template <class Query>
++    static void intersectFormatProperties(VkFormatProperties2* props, VkPhysicalDevice device,
++                                          VkFormat other, const Query& query) {
++        // Use the same core/KHR entry point, but never let the BC3 query overwrite the
++        // guest's pNext chain or truncate its 64-bit feature flags.
++        auto* props3 = vk_find_struct<VkFormatProperties3>(props);
++        VkFormatProperties3 other3 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
++        VkFormatProperties2 other2 = {
++            .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
++            .pNext = props3 ? &other3 : nullptr,
++        };
++        query(device, other, &other2);
++        props->formatProperties.optimalTilingFeatures &= other2.formatProperties.optimalTilingFeatures;
++        if (props3) {
++            // The legacy result is masked again for emulated images. Apply
++            // the same limits to overlapping bits without narrowing flags2.
++            constexpr VkFormatFeatureFlags2 highBits = ~VkFormatFeatureFlags2{UINT32_MAX};
++            props3->optimalTilingFeatures &= other3.optimalTilingFeatures &
++                                             (kEmulatedTextureOptimalTilingMask | highBits);
++        }
+     }
+
+     static const VkFormatFeatureFlags kSupportedFormatFeatureFlags =
+@@ -11205,9 +11225,8 @@ class VkDecoderGlobalState::Impl {
+             // format can be stored as BC3 or as RGBA8; report only what both support.
+             const VkFormat other = CompressedImageInfo::getOtherOutputFormatWithoutImage(format);
+             if (other != VK_FORMAT_UNDEFINED) {
+-                VkFormatProperties otherProps = {};
+-                vk->vkGetPhysicalDeviceFormatProperties(physicalDevice, other, &otherProps);
+-                intersectFormatProperties(pFormatProperties, otherProps);
++                intersectFormatProperties(pFormatProperties, physicalDevice, other,
++                                          getPhysicalDeviceFormatPropertiesFunc);
+             }
+             maskFormatPropertiesForEmulatedTextures(pFormatProperties);
+             maskFormatPropertiesForUnsupportedExtensions(pFormatProperties);
