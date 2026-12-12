@@ -1,0 +1,53 @@
+From 31b256b77c81bedc5caa67bbaa6104f0988904fb Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 23:27:02 +0800
+Subject: [PATCH] =?UTF-8?q?vk:=20=E5=8E=9F=E7=94=9F=E5=91=88=E7=8E=B0?=
+ =?UTF-8?q?=E6=97=B6=E7=9C=81=E5=8E=BB=E6=AF=8F=E5=BC=A0=E4=BA=A4=E6=8D=A2?=
+ =?UTF-8?q?=E9=93=BE=E5=9B=BE=E5=83=8F=E7=9A=84=E5=9B=9E=E8=AF=BB=E7=BC=93?=
+ =?UTF-8?q?=E5=86=B2?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+创建 Android 原生缓冲时就已确定图像走哪条呈现路径。
+只给需要 CPU 回读的图像分配并映射中转缓冲，保留原有同步和回收。
+---
+ .../vk_android_native_buffer_operations.cpp     | 17 ++++++++---------
+ 1 file changed, 8 insertions(+), 9 deletions(-)
+
+diff --git a/host/vulkan/vk_android_native_buffer_operations.cpp b/host/vulkan/vk_android_native_buffer_operations.cpp
+index 16f477caf..6f533ffb4 100644
+--- a/host/vulkan/vk_android_native_buffer_operations.cpp
++++ b/host/vulkan/vk_android_native_buffer_operations.cpp
+@@ -317,10 +317,9 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
+         return nullptr;
+     }
+
+-    // Allocate a staging memory and set up the staging buffer.
+-    // TODO: Make this shared as well if we can get that to
+-    // work on Windows with NVIDIA.
+-    {
++    // Only the CPU readback path of vkQueueSignalReleaseImageANDROID uses staging.
++    // The presentation path is fixed for the lifetime of this image.
++    if (!out->mUseVulkanNativeImage) {
+         VkBufferCreateInfo stagingBufferCreateInfo = {
+             VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+             0,
+@@ -393,12 +392,12 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
+             VK_ANB_ERR("VK_ANDROID_native_buffer: could not map staging buffer.");
+             return nullptr;
+         }
+-    }
+
+-    debugUtilsHelper.addDebugLabel(out->mStagingBuffer, "ANB_StagingBuffer:%d",
+-                                   out->mColorBufferHandle);
+-    debugUtilsHelper.addDebugLabel(out->mStagingBufferMemory, "ANB_StagingMemory:%d",
+-                                   out->mColorBufferHandle);
++        debugUtilsHelper.addDebugLabel(out->mStagingBuffer, "ANB_StagingBuffer:%d",
++                                       out->mColorBufferHandle);
++        debugUtilsHelper.addDebugLabel(out->mStagingBufferMemory, "ANB_StagingMemory:%d",
++                                       out->mColorBufferHandle);
++    }
+
+     out->mQsriWaitFencePool = std::make_unique<AndroidNativeBufferInfo::QsriWaitFencePool>(
+         out->mDeviceDispatch, out->mDevice);

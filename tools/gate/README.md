@@ -15,12 +15,17 @@
 
 另外往 `/vendor/build.prop` 追加一行 `ro.dalvik.vm.native.bridge=libmodavd_bridge.so`。三个文件都是 `chmod 644`。
 
+同一个目录里还有启动预读的客体程序 `modavd-prefetch`（`prefetch\`，`prefetch\scripts\build-prefetch.ps1` 编，见
+[prefetch/README.md](../../prefetch/README.md)）。它不装进 system：管理器开机后按哈希推到实例的 `/data/local/tmp/`。
+和桥的三个文件一起放、一起固定哈希。
+
 ## 包里在哪里
 
 ```
 <ModAVD 根>\sdk\emulator\resources\modavd\libmodavd_bridge.so
 <ModAVD 根>\sdk\emulator\resources\modavd\libmodavd_gate.so
 <ModAVD 根>\sdk\emulator\resources\modavd\modavd_bridge.rc
+<ModAVD 根>\sdk\emulator\resources\modavd\modavd-prefetch       启动预读的客体程序（管理器推进实例）
 <ModAVD 根>\tools\modavd-bridge.ps1                            装 / 卸 / 核对（源码在 package\）
 ```
 
@@ -38,11 +43,13 @@
    $env:ANDROID_NDK_ROOT = '<NDK r27c 的目录>'
    pwsh -File bridge\scripts\build-nbshim.ps1 [-OutDir <目录>]
    pwsh -File bridge\scripts\build-companion.ps1 [-OutDir <目录>]
+   pwsh -File prefetch\scripts\build-prefetch.ps1 [-OutDir <目录>]
    ```
 
    `stage-payload.ps1` 按这个顺序找载荷：`-Payload <已冻结的目录>`；`-Bridge` / `-Gate`；本机配置的 `GatePayload`，
    再是 `BridgeSo` / `GateSo`（`tools\local.example.psd1`）；最后是上面两个脚本不带 `-OutDir` 时的输出位置。
-   `.rc` 默认取本仓库的 `bridge\nbshim\modavd_bridge.rc`。
+   `.rc` 默认取本仓库的 `bridge\nbshim\modavd_bridge.rc`。`modavd-prefetch` 在 `-Payload` 目录里就用它，否则依次是
+   `-Prefetch`、本机配置的 `PrefetchBin`、`build-prefetch.ps1` 不带 `-OutDir` 时的输出位置。
    同一份源码放在不同目录编，产物只有 `.note.gnu.build-id` 不同，所以哈希跟着编译目录走：换了目录或重编过，
    就跑一次 `-UpdateSums` 重新固定，这次换二进制会出现在 git diff 里。
 2. **放进 SDK 树。** `tools\build\build-sdk.ps1` 编完会自动做；也可以对一棵已有的 SDK 树单独跑。
@@ -63,7 +70,7 @@ pwsh -NoProfile -File tools\gate\stage-payload.ps1 -Sdk <SDK 根目录>
 - `build-sdk.ps1` 在 `ShouldProcess` **之前**就跑一次 `-CheckOnly`（只读），`-WhatIf` 也会验：
   免得编一个多小时之后才发现载荷没编或没重新固定。
 - 发版 `assemble` 对 `tools\pubrel\config\sdk-inventory.csv` 是**全等判定**：少一个文件就 `SDK inventory changed`
-  直接停，所以漏放载荷不会静默发出去，但 CSV 里那三行也必须在。
+  直接停，所以漏放载荷不会静默发出去，但 CSV 里那四行也必须在。
 
 ## 诊断
 
@@ -82,6 +89,8 @@ shim 的关键行：
   游戏照旧崩，但 arm64 还是好的。
 - `shim-ctor FAILED` / `shim-ctor INERT`：真翻译层没打开。这时 `version` 保持 0，`libnativebridge` 在 ART 调 `initialize`
   之前干净地放弃：设备正常开机、x86_64 全好，只是没有 arm64。
+- `cb=initialize pkg=<包名> nosigsegv: NDK_TRANSLATION_FLAGS="…" (was "…" from …)`：这个应用进程按名单去掉了转译层的
+  `accurate-sigsegv`（见下面的属性）；不管 `modavd.nb.log` 开没开都打。
 
 可选属性（都不设也能跑，都不持久）：
 
@@ -90,6 +99,8 @@ shim 的关键行：
 | `modavd.nb.log` | 开 | 设 `0` / `false` / `off` 关掉 shim 的逐调用日志；构造函数的日志永远打 |
 | `modavd.nb.real` | `libndk_translation.so` | 真翻译层的库名或路径 |
 | `modavd.nb.companion` | `libmodavd_gate.so` | 设 `0` / `off` 不加载伴生库（只留转发） |
-| `modavd.gate.target` | 编进伴生库的名单 | 设了就整体替换名单；`none` 等于关掉 |
+| `modavd.ndk.nosigsegv.<包名>` | 不设 | 设 `1`：这个包的进程启动时去掉转译层的 `accurate-sigsegv`。管理器每次开机按实例 `modavd.toml` 的 `ndk_fast_sigsegv` 设，见 [bridge/README.md](../../bridge/README.md) |
+| `modavd.gate.target` | 不设 | 设了就整体替换名单，压过下一行和编进伴生库的名单；`none` 等于关掉。排障用 |
+| `modavd.gate.managed` / `modavd.gate.on.<包名>` | 不设 | `managed` 为 `1` 时，名单就是 `on.<包名>` 为 `1` 的那些包。管理器每次开机按实例 `modavd.toml` 的 `bridge_games` 设；都不设就用编进伴生库的名单，见 [bridge/README.md](../../bridge/README.md) |
 | `modavd.gate.slotstrict` | `0` | 槽校验改成强制。只作诊断，别当修法 |
 | `modavd.gate.logsig` / `probe` / `revprobe` | `0` | 信号路径逐点日志 / 只观察不桥接 |

@@ -1,0 +1,108 @@
+From 102d996e9ea11fce72fa547f44b22a433311a46b Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 20:13:50 +0100
+Subject: [PATCH 126/162] MAS local: allocate GpuFrameBridge frame buffers only
+ when used
+
+GpuFrameBridge allocated two full frames (mRecFrame, mRecTmpFrame) on
+the first post, 7.4 MB at 720p and 16.6 MB at 1080p. With the
+asynchronous readback that the shared memory path uses, neither is
+touched: postFrame() is called with copy == false and the shared
+memory copy reads pixels straight into the shared memory. mRecFrame is
+only used when a recorder asks for a frame (gpu_frame_get_record_frame),
+mRecTmpFrame only by the synchronous readback.
+
+mRecTmpFrame is now allocated on the first post that copies pixels,
+and mRecFrame on the first getRecordFrame()/getRecordFrameAsync(),
+with the size of the latest posted frame (getRecordFrame() uses the
+size of mRecTmpFrame, as it copies from it). Once allocated they keep
+their size until invalidateRecordingBuffers(), as before.
+
+Saves about 7.4 MB of commit per instance at 720p. Small, but it is
+the same path as the copy thread change before it.
+
+Test: by reading. GpuFrameBridge_unittest (postRecordFrame of a 1x1
+frame, then getRecordFrame) still goes through the same copy:
+mRecTmpFrame on the post, mRecFrame on the read. The unit test was not
+built. GpuFrameBridge.cpp passes a syntax-only compile with the flags
+of the release build. The emulator has not been rebuilt or run with
+this change.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Ia97ad72f3de8ded10c2135d08b3e177d81d788a5
+---
+ .../android/opengl/GpuFrameBridge.cpp         | 33 +++++++++++++++----
+ 1 file changed, 26 insertions(+), 7 deletions(-)
+
+diff --git a/android/android-emu/android/opengl/GpuFrameBridge.cpp b/android/android-emu/android/opengl/GpuFrameBridge.cpp
+index f60166e42..a3f5fe149 100644
+--- a/android/android-emu/android/opengl/GpuFrameBridge.cpp
++++ b/android/android-emu/android/opengl/GpuFrameBridge.cpp
+@@ -152,9 +152,12 @@ public:
+     virtual void* getRecordFrame() override {
+         if (mRecFrameUpdated.exchange(false)) {
+             AutoLock lock(mRecLock);
+-            memcpy(mRecFrame->pixels, mRecTmpFrame->pixels,
+-                   mRecFrame->width * mRecFrame->height * 4);
+-            mRecFrame->isValid = true;
++            if (mRecTmpFrame) {
++                ensureRecFrameLocked(mRecTmpFrame->width, mRecTmpFrame->height);
++                memcpy(mRecFrame->pixels, mRecTmpFrame->pixels,
++                       mRecFrame->width * mRecFrame->height * 4);
++                mRecFrame->isValid = true;
++            }
+         }
+         return mRecFrame && mRecFrame->isValid ? mRecFrame->pixels : nullptr;
+     }
+@@ -162,6 +165,7 @@ public:
+     virtual void* getRecordFrameAsync() override {
+         if (mRecFrameUpdated.exchange(false)) {
+             AutoLock lock(mRecLock);
++            ensureRecFrameLocked(mRecWidth, mRecHeight);
+             mReadPixelsFunc(mRecFrame->pixels,
+                             mRecFrame->width * mRecFrame->height * 4,
+                             mDisplayId);
+@@ -193,16 +197,29 @@ public:
+         mReceiverOpaque = opaque;
+     }
+ 
++    // The frame buffers are only allocated when something uses them:
++    // mRecTmpFrame for the synchronous readback (copy), mRecFrame when a
++    // recorder asks for a frame. The shared memory path uses neither; it
++    // reads pixels straight into the shared memory (ModAVD/ModAVD#254).
++    void ensureRecFrameLocked(int width, int height) {
++        if (!mRecFrame) {
++            mRecFrame = new Frame(width, height, nullptr);
++        }
++    }
++
+     void postFrame(int width, int height, const void* pixels, bool copy) {
+         {
+             AutoLock lock(mRecLock);
+             if (!mRecFrame) {
+-                mRecFrame = new Frame(width, height, pixels);
+-            }
+-            if (!mRecTmpFrame) {
+-                mRecTmpFrame = new Frame(width, height, pixels);
++                // mRecFrame gets the size of the latest frame when it is
++                // allocated, and keeps it until invalidateRecordingBuffers().
++                mRecWidth = width;
++                mRecHeight = height;
+             }
+             if (copy) {
++                if (!mRecTmpFrame) {
++                    mRecTmpFrame = new Frame(width, height, pixels);
++                }
+                 memcpy(mRecTmpFrame->pixels, pixels, width * height * 4);
+             }
+         }
+@@ -243,6 +260,8 @@ private:
+     Lock mRecLock;
+     Frame* mRecFrame;
+     Frame* mRecTmpFrame;
++    int mRecWidth = 0;   // Size for mRecFrame when it is allocated.
++    int mRecHeight = 0;
+     std::atomic_bool mRecFrameUpdated;
+     ReadPixelsFunc mReadPixelsFunc = 0;
+     uint32_t mDisplayId = 0;

@@ -1,0 +1,77 @@
+From 46794c87038faf944eb7dc0273278ecc159051e9 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 5 Dec 2026 12:17:53 +0100
+Subject: [PATCH 160/162] MAS local: recording: copy shared-memory frames
+ synchronously by default
+
+The copy thread (ModAVD/ModAVD#254) still let about 0.2 % torn frames
+through the seqlock in the 0.46.0 regression, while the synchronous copy
+on the renderer's thread gave none in 3601 captures (ModAVD/ModAVD#431).
+Make the synchronous copy the default; ANDROID_EMU_SHM_SYNC_COPY=0 goes
+back to the copy thread. The start line in the log says which one runs.
+
+Change-Id: Icd630239e72baeabe60128cf7dec7e5e4e8d23c1
+---
+ .../src/android/recording/video/LatestFrameCopier.h       | 8 +++++---
+ .../src/android/recording/video/VideoFrameSharer.cpp      | 4 ++--
+ .../src/android/recording/video/VideoFrameSharer.h        | 8 ++++----
+ 3 files changed, 11 insertions(+), 9 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-recording/src/android/recording/video/LatestFrameCopier.h b/android/android-ui/modules/aemu-recording/src/android/recording/video/LatestFrameCopier.h
+index 32152ba1c..e70c7bc3f 100644
+--- a/android/android-ui/modules/aemu-recording/src/android/recording/video/LatestFrameCopier.h
++++ b/android/android-ui/modules/aemu-recording/src/android/recording/video/LatestFrameCopier.h
+@@ -70,10 +70,12 @@ public:
+     };
+     static constexpr uint64_t kOverUs[4] = {5000, 20000, 50000, 100000};
+ 
+-    // "1" selects the synchronous copy; anything else, or unset, the thread.
++    // "0" selects the copy thread; anything else, or unset, the synchronous
++    // copy. The thread still let about 0.2 % torn frames through
++    // (ModAVD/ModAVD#431), so it is only the way back.
+     static Mode modeFromEnv(const char* value) {
+-        return value && value[0] == '1' && value[1] == '\0' ? Mode::Sync
+-                                                            : Mode::Async;
++        return value && value[0] == '0' && value[1] == '\0' ? Mode::Async
++                                                            : Mode::Sync;
+     }
+ 
+     LatestFrameCopier(CopyFn copy,
+diff --git a/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp b/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp
+index 120e14aa9..fcbbeec1c 100644
+--- a/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp
++++ b/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp
+@@ -110,8 +110,8 @@ void VideoFrameSharer::start() {
+     if (!mStarted) {
+         LOG(INFO) << "shm-copy: "
+                   << (mCopier.mode() == LatestFrameCopier::Mode::Sync
+-                              ? "synchronous (ANDROID_EMU_SHM_SYNC_COPY=1)"
+-                              : "copy thread");
++                              ? "synchronous"
++                              : "copy thread (ANDROID_EMU_SHM_SYNC_COPY=0)");
+     }
+     // The copier must run before the first frame can arrive.
+     mCopier.start();
+diff --git a/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.h b/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.h
+index 7d42dc924..ee870f9da 100644
+--- a/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.h
++++ b/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.h
+@@ -105,14 +105,14 @@ private:
+     size_t mPixelBufferSize;
+     // start() registered the frame callback; stop() only undoes a real start.
+     bool mStarted = false;
+-    // The seqlock needs a single writer. With ANDROID_EMU_SHM_SYNC_COPY=1
+-    // copyFrame() can run on several render threads at once.
++    // The seqlock needs a single writer. With the synchronous copy (the
++    // default) copyFrame() can run on several render threads at once.
+     std::mutex mCopyLock;
+     // Last sequence number written to VideoInfo::frameNumber, guarded by
+     // mCopyLock.
+     uint32_t mSeq = 0;
+-    // Copies the newest frame on its own thread (ModAVD/ModAVD#254), or on
+-    // the renderer's thread with ANDROID_EMU_SHM_SYNC_COPY=1. Declared last:
++    // Copies the newest frame on the renderer's thread, or on its own thread
++    // (ModAVD/ModAVD#254) with ANDROID_EMU_SHM_SYNC_COPY=0. Declared last:
+     // it calls copyFrame(), which uses the members above.
+     LatestFrameCopier mCopier;
+ };

@@ -1,0 +1,57 @@
+From 7733f88cb8f0a0f34e72cf97d06811eb34ea6d55 Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 08:21:41 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E5=85=88=E6=8F=90=E4=BA=A4=E4=B8=BB?=
+ =?UTF-8?q?=E5=B1=8F=E5=9B=9E=E8=AF=BB=EF=BC=8C=E5=86=8D=E6=8A=8A=E7=94=BB?=
+ =?UTF-8?q?=E9=9D=A2=E4=BA=A4=E7=BB=99=E7=AA=97=E5=8F=A3?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+带窗口的动态画面测试中，映射出来的像素在写入共享内存之前
+已经混入了前三帧的内容。在主屏启用异步回读时，把窗口任务
+排到回读回调之后，避免窗口在提交回读期间就处理这帧。
+不额外等待 GPU 空闲，不改变无头模式的末帧刷新。
+---
+ host/frame_buffer.cpp | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+index e0ff0f2c3..224eabc6b 100644
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -2769,7 +2769,7 @@ AsyncResult FrameBuffer::Impl::postImpl(HandleType p_colorbuffer, Post::Completi
+     m_lastPostedColorBuffer = p_colorbuffer;
+ 
+     colorBuffer->touch();
+-    if (m_subWin) {
++    auto postToWindow = [&] {
+         Post postCmd;
+         postCmd.cmd = PostCmd::Post;
+         postCmd.cb = colorBuffer.get();
+@@ -2778,6 +2778,17 @@ AsyncResult FrameBuffer::Impl::postImpl(HandleType p_colorbuffer, Post::Completi
+         postCmd.completionCallback = std::make_unique<Post::CompletionCallback>(callback);
+         sendPostWorkerCmd(std::move(postCmd));
+         ret = AsyncResult::OK_AND_CALLBACK_SCHEDULED;
++    };
++#ifdef _WIN32
++    // Queue the window post only after the main display readback callbacks.
++    // Otherwise presentation can race readback and the mapped PBO itself
++    // can contain pixels from two frames (ModAVD/ModAVD#431).
++    const bool recordFirst = m_subWin && m_onPost.count(0) && asyncReadbackSupported();
++#else
++    constexpr bool recordFirst = false;
++#endif
++    if (m_subWin) {
++        if (!recordFirst) postToWindow();
+     } else {
+         // If there is no sub-window, don't display anything, the client will
+         // rely on m_onPost to get the pixels instead.
+@@ -2867,6 +2878,7 @@ AsyncResult FrameBuffer::Impl::postImpl(HandleType p_colorbuffer, Post::Completi
+         }
+     }
+ 
++    if (recordFirst) postToWindow();
+     if (!m_subWin) {  // m_subWin is supposed to be false
+         decColorBufferRefCountLocked(p_colorbuffer);
+     }

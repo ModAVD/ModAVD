@@ -22,7 +22,7 @@ param(
     # reviewed LICENSES\ (LicensePackage); preflight refuses a package without LICENSES\AGPL-3.0.txt or
     # with another text in it (SHA-256 after CRLF -> LF, release_tools.py AGPL_SHA256)
     [string]$Package,
-    # ModAVD release checkout: the bundled scripts (package/) and the bridge source (bridge/) are taken from its HEAD,
+    # ModAVD release checkout: the bundled scripts (package/) and the bridge and prefetch sources (bridge/, prefetch/) are taken from its HEAD,
     # its manifests/manifest-*.xml are synced and the incoming/<topic> folders this release takes in are removed
     # (the patches and the release notes go to the output folder). Default: the checkout these tools are in.
     [string]$Repository,

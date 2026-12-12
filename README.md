@@ -49,7 +49,7 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 | --- | --- |
 | ![管理器里的分辨率、DPI 和横竖屏设置](assets/readme/manager-settings.png) | ![打开安卓系统设置的模拟器窗口，标题栏上有截图、旋转、最大化和音量按钮](assets/readme/instance-window.png) |
 
-和官方模拟器相比，已发布的 0.43.0 不再向 Google 上传使用统计和崩溃报告，也不向 Google 检查更新、下载特性开关；write-through 降低强行结束时 qcow2 元数据损坏的风险，但仍应先执行 `sync`；安卓释放的内存还给 Windows；数据盘默认 256 GB、电脑上只按实际写入占空间，也可以改成指定大小；明日方舟、终末地下资源走单独的下载盘，不再被频繁落盘拖慢；带窗口时标题栏有最大化、截图、旋转按钮，开了声音的实例还有音量按钮；修了一批图形、网络和 WHPX 的问题；0.36.0 起带 arm64 执行桥，让一部分只有 arm64 版本的游戏也能跑，其他只有 arm64 的游戏仍需逐个验证。实测过哪些游戏见[已实测的游戏](#已实测的游戏)。逐项说明见文档站的[和官方模拟器有什么不同](https://modavd.github.io/guide/changes)，逐个补丁见 `patches/`。
+和官方模拟器相比，已发布的 0.43.0 不再向 Google 上传使用统计和崩溃报告，也不向 Google 检查更新、下载特性开关；write-through 降低强行结束时 qcow2 元数据损坏的风险，但仍应先执行 `sync`；安卓释放的内存还给 Windows；数据盘默认 256 GB、电脑上只按实际写入占空间，也可以改成指定大小；明日方舟、终末地下资源走单独的下载盘，不再被频繁落盘拖慢；带窗口时标题栏有最大化、截图、旋转按钮，开了声音的实例还有音量按钮；修了一批图形、网络和 WHPX 的问题；0.36.0 起带 arm64 执行桥，让一部分只有 arm64 版本的游戏也能跑，其他只有 arm64 的游戏仍需逐个验证。实测过哪些游戏见[已实测的游戏](https://modavd.github.io/develop/testing#tested-games)。逐项说明见文档站的[和官方模拟器有什么不同](https://modavd.github.io/guide/changes)，逐个补丁见 `patches/`。
 
 版本号写成 `0.<Y>.<Z>`，0 表示还在内测。中间那位只在模拟器重新编译时加，只换管理器、截图库这些组件时加最后一位。0.42.0 起模拟器构建号就写成那次重编的版本号（如 `0.42.0`）；0.41 及以前的构建号是 mas-N，中间那位就是 N。
 
@@ -57,21 +57,7 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 
 ## 已实测的游戏
 
-下面是维护者在发版回归里实际跑过的游戏，都在同一台 Windows 11、AMD CPU、NVIDIA 独显的电脑上测。「最近一次」是最近一次实测用的 ModAVD 版本，括号里是游戏版本。没列出的游戏不代表不能跑，只是还没测过；欢迎按[游戏实测和兼容性报告](https://modavd.github.io/develop/testing)报给我们。
-
-| 游戏 | 最近一次 | 测了什么和帧率 | 实例（内存 / 核） | 占用（中位 / 最高） | 要注意的 |
-|---|---|---|---|---|---|
-| 《明日方舟》日常 | 0.44.0 | MAA 跑日常约 12 分钟（开始唤醒、绿票商店、理智作战、基建、信用、领奖励），没有闪退；性能等级「中等画质」、抗锯齿关、游戏内帧率设 60；帧率中位数约 61（理智战斗约 54，基建等菜单约 61）；0.39.0 时从零下完 12.8 GB 资源 | 4 GB / 4 核 | qemu 1.0 / 1.8 核；私有提交 6.0 / 6.2 GB；宿主显卡 3D 1.5 %；客体可用内存最低 722 MB | 偶尔启动时资源初始化失败、整包重下（[#89](https://github.com/ModAVD/ModAVD/issues/89)） |
-| 《明日方舟》集成战略 | 0.44.0 | MAA 跑集成战略（黑流树海）15 分钟，打完 3 场战斗，没有闪退；画质设置同上；帧率中位数约 61（战斗约 61） | 4 GB / 4 核 | qemu 1.4 / 2.6 核；私有提交 6.3 / 6.7 GB；宿主显卡 3D 4.0 %（战斗中 8.0 %）；客体可用内存最低 411 MB（战斗中） | — |
-| 《重返未来：1999》 | 0.44.0 | M9A 跑日常约 8 分钟（收荒原、购物、刷材料、领奖励等），没有闪退；画质「中」（游戏推荐）、游戏内帧率设 60，帧率中位数约 57（收荒原约 56，刷材料约 57，醒梦、领奖励约 60） | 4 GB / 4 核 | qemu 1.1 / 2.0 核；私有提交 6.7 / 7.1 GB；宿主显卡 3D 3.3 %；客体可用内存最低 1234 MB | — |
-| 《崩坏：星穹铁道》 | 0.44.0 | StarRailCopilot 跑日常和模拟宇宙 15 分钟，没有闪退；画质「高」、游戏内帧率设 60，日常中帧率中位数约 54（站着 60，进副本加载约 34，战斗中 48–54），模拟宇宙中约 54（站着 60，打局时 47–56） | 6 GB / 6 核 | 模拟宇宙：qemu 2.6 / 3.0 核；私有提交 10.1 / 10.8 GB；宿主显卡 3D 13.3 %；客体可用内存最低 1379 MB。日常：qemu 2.0 / 3.0 核；私有提交 8.0 / 10.6 GB；显卡 3D 12.9 %；客体可用内存最低 1513 MB | 冷启动约 3 分钟（[#42](https://github.com/ModAVD/ModAVD/issues/42)） |
-| 《明日方舟：终末地》 | 0.44.0 | MaaEnd 跑日常 14 项（含协议空间战斗约 26 分钟），没有闪退；画质「中」、游戏内帧率设 60，帧率中位数约 43（大世界 41–50，协议空间战斗约 40） | 6 GB / 6 核 | qemu 3.5 / 4.3 核；私有提交 9.8 / 9.9 GB；宿主显卡 3D 6.6 %；客体可用内存最低 1035 MB | 冷启动到标题要 1 分钟以上（[#42](https://github.com/ModAVD/ModAVD/issues/42)） |
-| 《阴阳师》官服 | 0.44.0 | 装 arm64 执行桥；MaaYYs 进庭院、打 3 场御魂，没有闪退；画质「精细」、游戏内帧率设 60，庭院约 60 fps、战斗约 59 fps | 4 GB / 4 核 | qemu 1.7 / 2.0 核；私有提交 6.5 / 6.7 GB；宿主显卡 3D 4.0 %（最高 7.7 %）；客体可用内存最低 — | 冷启动偶尔卡在「正在获取音频列表...」，关掉重开即可（[#36](https://github.com/ModAVD/ModAVD/issues/36)）；其他渠道包在执行桥的名单里，没逐个测 |
-| 《如鸢》国服 | 0.37.0 | 装 arm64 执行桥；连续冷启动 20 次都正常，MaaYuan 日常能跑 | — | — | 配合 MaaYuan 跑时宿主内存会涨（[#156](https://github.com/ModAVD/ModAVD/issues/156)） |
-| 《崩坏3》 | 0.41.0 | 只测了冷启动到「下载资源」确认框，没进游戏 | — | — | — |
-| World of Airports | 0.41.0 | 装 arm64 执行桥和 Google Play 商店，开「报告 GLES 3.2」；带窗口进机场，30 fps（游戏锁 30）；0.39.0 时在机场玩了 13 分钟 | — | — | 设置步骤见 [0.39.0 的发布说明](https://github.com/ModAVD/ModAVD/releases/tag/v0.39.0)（[#131](https://github.com/ModAVD/ModAVD/issues/131)） |
-
-上面几行是 0.44.0 的实测：实例都是 1280×720、60 Hz，游戏内帧率设 60；帧率是自动化工具跑任务时每 30 秒取一次的中位数，按任务分开写，没有这些数据的行（沿用旧版结果）占用栏写「—」。星穹铁道、终末地用 6 GB / 6 核的实例（单台跑），其余用 4 GB / 4 核的实例，两种配置不同，占用不能横着比。qemu 是模拟器进程，「qemu 核」是它平均用了几个 CPU 核；「私有提交」是它私有的已提交内存；显卡 3D 是宿主显卡的 3D 引擎占用；客体可用内存是安卓里 MemAvailable 的最低值。
+维护者在发版回归里实测过的游戏、最新的帧率和占用结果，见文档站的[游戏实测和兼容性报告](https://modavd.github.io/develop/testing#tested-games)。没列出的游戏不代表不能跑，只是还没测过；欢迎按同一页的说明报给我们。
 
 ## 适用环境
 
@@ -105,10 +91,11 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 
 ## 许可证与源码
 
-- **除 `package/`、`bridge/`、`assets/` 和 `patches/` 下的 `.patch` 补丁以外，本仓库的内容**（README 等文档、`docs/`、`scripts/`、发版和编译工具 `tools/`、`.github/` 等）：Apache License 2.0，见根目录的 [LICENSE](LICENSE)。Copyright 2026 qiyinxi。文件头另写了许可证的按文件头（`tools/gate/stage-payload.ps1` 是 AGPL-3.0-or-later）。`package/` 和 `bridge/` 按 AGPL-3.0-or-later（见下一条），补丁按各自所改文件的许可证（见「补丁」一条），`assets/` 下的图片和程序图标见[图标与美术](#图标与美术)。
+- **除 `package/`、`bridge/`、`prefetch/`、`assets/` 和 `patches/` 下的 `.patch` 补丁以外，本仓库的内容**（README 等文档、`docs/`、`scripts/`、发版和编译工具 `tools/`、`.github/` 等）：Apache License 2.0，见根目录的 [LICENSE](LICENSE)。Copyright 2026 qiyinxi。文件头另写了许可证的按文件头（`tools/gate/stage-payload.ps1` 是 AGPL-3.0-or-later）。`package/`、`bridge/` 和 `prefetch/` 按 AGPL-3.0-or-later（见下一条），补丁按各自所改文件的许可证（见「补丁」一条），`assets/` 下的图片和程序图标见[图标与美术](#图标与美术)。
 - **ModAVD 自己的程序**：0.36.0 起都是 GNU Affero General Public License 第 3 版或更新版本（AGPL-3.0-or-later）。
   - 包里装执行桥的脚本 `tools\modavd-bridge.ps1`：本仓库的 [package/](package/)，许可证全文见 [package/LICENSE](package/LICENSE)。补全组件、收集问题信息、复制配置信息在管理器和命令行里（见下面 ModAVDManager 一条）；0.38.1 及更早的包里做这三件事的 `.bat` 和脚本也是从 `package/` 发出的。0.35.0 及更早的包里的脚本按 Apache License 2.0 发布。
   - arm64 执行桥（`sdk\emulator\resources\modavd\`，0.36.0 起）：本仓库的 [bridge/](bridge/)，许可证全文见 [bridge/LICENSE](bridge/LICENSE)；也在同一个 Release 的源码包里（见下面「源码」一条）。
+  - 启动预读的客体程序 `sdk\emulator\resources\modavd\modavd-prefetch`：本仓库的 [prefetch/](prefetch/)，许可证全文见 [prefetch/LICENSE](prefetch/LICENSE)；也在同一个 Release 的源码包里。
   - 管理器 `ModAVD.exe` 和命令行 `tools\modavd.exe`（0.36.0 起）：在 [ModAVD/ModAVDManager](https://github.com/ModAVD/ModAVDManager) 仓库。
   - 宿主输入法 `components\modavd-ime.apk`（0.36.0 起）：在 [ModAVD/ModAVDHostIME](https://github.com/ModAVD/ModAVDHostIME) 仓库。
 - **截图库** `extras\modavd_extras.dll`（0.39.0 起）和 MuMu 兼容外壳 `mumu-shim\`（0.40.1 起）：ModAVD 自己写的，但不是 AGPL，按 GNU Lesser General Public License 第 3 版或更新版本（LGPL-3.0-or-later）发布。源码在 [ModAVD/ModAVDExtras](https://github.com/ModAVD/ModAVDExtras) 仓库，也在同一个 Release 的源码包里。
@@ -116,7 +103,7 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
   - QEMU 仓库（`platform/external/qemu`）里，改 QEMU 本体文件的、改带 GPL-2.0 文件头的文件的，按 GPL-2.0；改带 Apache-2.0 文件头的文件的（`android/`、`android-qemu2-glue/` 下的一部分），按 Apache License 2.0。逐个补丁的许可证见 [patches/BASE.md](patches/BASE.md)。
   - gfxstream 和 Crashpad 的补丁按 Apache License 2.0 发布，与它们本身相同。
 - **Release 里的程序**：含有 QEMU（GPL-2.0）、FFmpeg（GPL-2.0 或更新版本，静态链接）、Qt 6.5.3（LGPL-3.0）、GLib 和 libusb（LGPL-2.1）等第三方组件。`qemu-system` 等程序整体按 GPL-2.0 发布。每个组件的许可证见包里的 `LICENSES\NOTICE.txt`，摘要见 [THIRD_PARTY.md](THIRD_PARTY.md)。
-- **源码**：同一个 Release 的源码包（`ModAVD-<版本>-sources.zip`）里有完整的对应源码：编进程序的 24 个仓库在编译时的确切版本（每个仓库一个 `.tar.xz`，QEMU 仓库里含构建脚本）、FFmpeg / libvpx / libxml2 / pixman 的源码包、SeaBIOS 和 iPXE 源码、Qt 6.5.3 源码、`netsimd.exe` 静态链接的 GLib 2.82.2 及其构建模块和 netsim 源码、两份仓库清单（本仓库的 [manifests/](manifests/) 里也有）；0.36.0 起还有 `modavd-src.tar.xz`（0.36.0 时叫 `modavd-src-<提交>.tar.xz`），是 ModAVD 自己的程序（管理器和命令行、arm64 执行桥、宿主输入法，0.39.0 起还有截图库）的源码，按 AGPL-3.0-or-later 发布（截图库是 LGPL-3.0-or-later），`LICENSE` 和 `NOTICE` 在归档里；以及逐个说明这些文件的 `SOURCES.txt`。补丁在本仓库的 [patches/](patches/)，自己编译见文档站的[从源码构建](https://modavd.github.io/develop/build)。打好补丁的源码也放在 [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu)、[ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream)、[ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) 三个仓库：AOSP 的历史加上 ModAVD 的补丁，每一版一个 `release/0.<N>` 分支和 `v0.<N>.<P>` tag（0.36.0 是 `release/0.36`、`v0.36.0`），源码树和用 `patches/` 回放出来的相同。
+- **源码**：同一个 Release 的源码包（`ModAVD-<版本>-sources.zip`）里有完整的对应源码：编进程序的 24 个仓库在编译时的确切版本（每个仓库一个 `.tar.xz`，QEMU 仓库里含构建脚本）、FFmpeg / libvpx / libxml2 / pixman 的源码包、SeaBIOS 和 iPXE 源码、Qt 6.5.3 源码、`netsimd.exe` 静态链接的 GLib 2.82.2 及其构建模块和 netsim 源码、两份仓库清单（本仓库的 [manifests/](manifests/) 里也有）；0.36.0 起还有 `modavd-src.tar.xz`（0.36.0 时叫 `modavd-src-<提交>.tar.xz`），是 ModAVD 自己的程序（管理器和命令行、arm64 执行桥、宿主输入法，0.39.0 起还有截图库，以及启动预读的客体程序）的源码，按 AGPL-3.0-or-later 发布（截图库是 LGPL-3.0-or-later），`LICENSE` 和 `NOTICE` 在归档里；以及逐个说明这些文件的 `SOURCES.txt`。补丁在本仓库的 [patches/](patches/)，自己编译见文档站的[从源码构建](https://modavd.github.io/develop/build)。打好补丁的源码也放在 [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu)、[ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream)、[ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) 三个仓库：AOSP 的历史加上 ModAVD 的补丁，每一版一个 `release/0.<N>` 分支和 `v0.<N>.<P>` tag（0.36.0 是 `release/0.36`、`v0.36.0`），源码树和用 `patches/` 回放出来的相同。
 - **Google 的组件**：adb 和系统镜像不在 Release 里，由管理器的「补全组件」或 `tools\modavd.exe components fetch` 从官方渠道下载，受《Android 软件开发套件许可协议》约束，下载前要你同意。
 
 ## 反馈

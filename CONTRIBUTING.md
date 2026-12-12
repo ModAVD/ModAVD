@@ -16,12 +16,12 @@ issue、PR、评论和提交说明用中文或英文都可以。
 
 - ModAVD 只有一个维护者，回复可能要几天。大一点的改动请先开 issue 商量，没商量过的大 PR 可能不合。
 - 动手前在 issue 里说一声；issue 已经指派给谁，就是有人在做。
-- 最需要的是在你的电脑上试：装好跑一轮日常，在 [Issues](https://github.com/ModAVD/ModAVD/issues) 新开 issue，并附上「复制配置信息」的输出（管理器「设置」→「组件与问题反馈」，或 `tools\modavd.exe report-config`）。见[游戏实测和兼容性报告](https://modavd.github.io/develop/testing)。
+- 最需要的是在你的电脑上试：装好跑一轮日常，在 [Issues](https://github.com/ModAVD/ModAVD/issues) 新开 issue，并附上「复制配置信息」的输出（管理器「问题反馈」，或 `tools\modavd.exe report-config`）。见[游戏实测和兼容性报告](https://modavd.github.io/develop/testing)。
 
 ## 报问题
 
 - 各组件的问题都在本仓库的 [Issues](https://github.com/ModAVD/ModAVD/issues) 提：模拟器本体，也包括管理器和命令行、宿主输入法、文档站、发版前回归。开 issue 时选上是哪个组件。
-- 附「收集问题信息」生成的问题包（管理器「设置」→「组件与问题反馈」，或 `tools\modavd.exe collect-info`）。哪些能公开贴、崩溃转储怎么私下发，见[反馈问题](https://modavd.github.io/guide/feedback)。
+- 附「收集问题信息」生成的问题包（管理器「问题反馈」，或 `tools\modavd.exe collect-info`）。哪些能公开贴、崩溃转储怎么私下发，见[反馈问题](https://modavd.github.io/guide/feedback)。
 - AUTO-MAS 的界面、任务、调度问题，请到 [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS/issues) 提。
 - 安全问题不要公开发，请发邮件到 qiyinxi@foxmail.com。
 
@@ -34,7 +34,7 @@ issue、PR、评论和提交说明用中文或英文都可以。
 - 模拟器补丁：先开 issue，再按[模拟器本体](https://modavd.github.io/develop/emulator)导出 `.patch`，附在 issue 里或开一个只加 `incoming/<主题>/*.patch` 的 PR。补丁直接就是要收的样子：测试脚本别放进补丁本身（写在 PR 说明里，或放 `incoming/<主题>/tests/`）。审过就合并，合并即收录，原样随下一版发出，署名保留。不要求你会编译或跑回归。只对某个平台有效的补丁，标题用平台前缀（Windows 的 `whpx:`、`file-win32:`，mac 的 `hvf:`、`macos:`），`incoming/` 的主题名也带上平台。
 - `patches/`、`manifests/`、`release/` 是发版工具（`tools/pubrel/`）导出的：PR 不直接改这些，有问题先开 issue。
 - 发版和编译工具 `tools/`，以及 CI 检查 `scripts/`（发版工具也用这一份）：改动先开 issue 商量。本机路径不写进仓库，用参数或本机配置，见 [tools/README.md](tools/README.md)；改了 `tools/pubrel/` 或 `scripts/` 要在本地跑 `python -I tools/pubrel/test_release.py --work <全新临时目录>`。
-- `scripts/privacy.py`、`scripts/repo_checks.py`（提交作者检查）和 `scripts/test_repo_checks.py` 在 ModAVD、ModAVDManager、ModAVDHostIME、ModAVDE2E、modavd.github.io、ModAVDExtras 里是逐字节相同的一份，各仓库的 CI 会拿它和这里的 main 比。要改先改这里，再原样复制到其余仓库。
+- `scripts/repo_checks.py`（提交作者检查）和 `scripts/test_repo_checks.py` 在 ModAVD、ModAVDManager、ModAVDHostIME、ModAVDE2E、modavd.github.io、ModAVDExtras 里是逐字节相同的一份；`scripts/privacy.py` 除 ModAVDE2E 外也是一样（ModAVDE2E 的 CI 直接用 ModAVD 的这一份）。各仓库的 CI 会拿它和这里的 main 比。要改先改这里，再原样复制到其余仓库。
 - 管理器和命令行在 [ModAVDManager](https://github.com/ModAVD/ModAVDManager)，宿主输入法在 [ModAVDHostIME](https://github.com/ModAVD/ModAVDHostIME)，发版前回归（端到端测试）在 [ModAVDE2E](https://github.com/ModAVD/ModAVDE2E)：PR 提到那边，issue 还是在本仓库提。
 - 新加或修改 workflow：第三方 action 钉到 40 位提交 SHA，不用 `pull_request_target`，不用自托管 runner。`mirrorchyan_*.yml` 由 Mirror 酱官方维护，照原样保留。
 - CI 绿灯只表示该仓库已经声明的静态、构建或协议检查通过，不代表完成了完整编译、Windows 实机启动、GPU 或游戏兼容性验证，也不代表 AUTO-MAS 全流程已经验证。

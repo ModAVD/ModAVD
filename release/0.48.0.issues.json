@@ -1,0 +1,100 @@
+{
+  "version": "0.48.0",
+  "manager": "0.48.0",
+  "components": {
+    "extras": "0.46.0",
+    "ime": "0.48.0",
+    "kernelsu": "0.46.0"
+  },
+  "issues": [
+    {
+      "issue": 320,
+      "prs": [
+        "ModAVDManager#330"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 323,
+      "prs": [
+        "ModAVDManager#332"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 402,
+      "prs": [
+        "ModAVD#482",
+        "ModAVDManager#333"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 449,
+      "prs": [
+        "ModAVDManager#321"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 452,
+      "prs": [
+        "ModAVDManager#301"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 464,
+      "prs": [
+        "ModAVDManager#324"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 466,
+      "prs": [
+        "ModAVDManager#320"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 469,
+      "prs": [
+        "ModAVDManager#319"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 470,
+      "prs": [
+        "ModAVDManager#325"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 472,
+      "prs": [
+        "ModAVDManager#322"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 473,
+      "prs": [
+        "ModAVDManager#323"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}

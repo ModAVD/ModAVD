@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.modavd.frameprobe">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <application android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <activity android:name=".Probe" android:screenOrientation="landscape"
+            android:exported="true" />
+    </application>
+</manifest>

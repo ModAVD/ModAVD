@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 <#
-把 arm64 执行桥的三个载荷文件放进一棵 SDK 树的 emulator\resources\modavd\。
+把 arm64 执行桥的三个载荷文件和启动预读的客体程序放进一棵 SDK 树的 emulator\resources\modavd\。
 
-这三个文件不是 AOSP 构建产物（两个是 bridge\ 的 NDK 产物，一个是 init.rc），所以 `tools\build\build-sdk.ps1`
+这四个文件不是 AOSP 构建产物（两个是 bridge\ 的 NDK 产物，一个是 init.rc；modavd-prefetch 是 prefetch\ 的 NDK
+产物，管理器开机后推进实例，见 prefetch\README.md），所以 `tools\build\build-sdk.ps1`
 编完之后要单独放进去。`tools\pubrel\release_tools.py` 的 assemble 对 `tools\pubrel\config\sdk-inventory.csv`
 是**全等判定**：少一个文件就 `SDK inventory changed` 直接停，所以这一步不能漏，漏了也不会静默发出去。
 
@@ -24,11 +25,14 @@
 
 参数：
   -Sdk          SDK 根目录 sdk-0.N.0 或旧的 sdk-masN（里面有 emulator\）。-CheckOnly / -UpdateSums 时可以不给。
-  -Payload      一个已冻结的目录，里面就是那三个文件。给了就只认这个目录，忽略下面三个单独路径。
+  -Payload      一个已冻结的目录，里面就是那三个文件（也可以有 modavd-prefetch）。给了就只认这个目录，忽略
+                -Bridge / -Gate / -Rc；目录里没有 modavd-prefetch 时它照下面 -Prefetch 的规矩找。
                 不给时取本机配置的 GatePayload（tools\local.example.psd1）。
   -Bridge / -Gate   两个 .so 各自的路径。不给时取本机配置的 BridgeSo / GateSo，再没有就是
                 bridge\scripts\build-nbshim.ps1 / build-companion.ps1 不带 -OutDir 时编到的位置。
   -Rc           默认本仓库的 bridge\nbshim\modavd_bridge.rc；哈希固定，取错了分支也会停。
+  -Prefetch     启动预读的客体程序 modavd-prefetch。不给时取本机配置的 PrefetchBin，再没有就是
+                prefetch\scripts\build-prefetch.ps1 不带 -OutDir 时编到的位置（临时目录下的 modavd-prefetch\）。
   -Sums         哈希固定文件，默认本目录的 payload.SHA256SUMS.txt。
   -CheckOnly    只核对源文件和哈希，不拷贝。
   -UpdateSums   用当前源文件的哈希重写固定文件，然后退出。
@@ -41,6 +45,7 @@ param(
     [string]$Bridge,
     [string]$Gate,
     [string]$Rc = (Join-Path $PSScriptRoot '..\..\bridge\nbshim\modavd_bridge.rc'),
+    [string]$Prefetch,
     [string]$Sums = (Join-Path $PSScriptRoot 'payload.SHA256SUMS.txt'),
     [switch]$CheckOnly,
     [switch]$UpdateSums
@@ -55,11 +60,13 @@ if (-not $Bridge) { $Bridge = Use-Local BridgeSo $null '-Bridge' -Optional }
 if (-not $Bridge) { $Bridge = Join-Path $env:TEMP 'modavd-nbbridge\nbshim\libs\x86_64\libmodavd_bridge.so' }
 if (-not $Gate) { $Gate = Use-Local GateSo $null '-Gate' -Optional }
 if (-not $Gate) { $Gate = Join-Path $env:TEMP 'modavd-nbbridge\companion\libs\x86_64\libmodavd_gate.so' }
+if (-not $Prefetch) { $Prefetch = Use-Local PrefetchBin $null '-Prefetch' -Optional }
+if (-not $Prefetch) { $Prefetch = Join-Path ([IO.Path]::GetTempPath()) 'modavd-prefetch\modavd-prefetch' }
 $Rc = [IO.Path]::GetFullPath($Rc)
 
 # 包里的位置。改这里要同时改 tools\pubrel\config\sdk-inventory.csv 和 package\modavd-bridge.ps1 的 -Payload 默认值。
 $PackageDir = 'resources/modavd'
-$Names = @('libmodavd_bridge.so', 'libmodavd_gate.so', 'modavd_bridge.rc')
+$Names = @('libmodavd_bridge.so', 'libmodavd_gate.so', 'modavd_bridge.rc', 'modavd-prefetch')
 
 function Sha([string]$Path) { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
 
@@ -68,13 +75,16 @@ $sources = [ordered]@{}
 if ($Payload) {
     $dir = [IO.Path]::GetFullPath($Payload)
     foreach ($n in $Names) { $sources["$PackageDir/$n"] = (Join-Path $dir $n) }
+    # 加启动预读以前冻结的目录里没有它
+    if (-not (Test-Path -LiteralPath $sources["$PackageDir/modavd-prefetch"] -PathType Leaf)) { $sources["$PackageDir/modavd-prefetch"] = $Prefetch }
 } else {
     $sources["$PackageDir/libmodavd_bridge.so"] = $Bridge
     $sources["$PackageDir/libmodavd_gate.so"] = $Gate
     $sources["$PackageDir/modavd_bridge.rc"] = $Rc
+    $sources["$PackageDir/modavd-prefetch"] = $Prefetch
 }
 $missing = @($sources.GetEnumerator() | Where-Object { -not (Test-Path -LiteralPath $_.Value -PathType Leaf) } | ForEach-Object { $_.Value })
-if ($missing) { throw ("载荷源文件不存在 / Payload source files are missing:`n  " + ($missing -join "`n  ") + "`n（-Payload 指一个已冻结的目录，或者 -Bridge / -Gate / -Rc 分别指 / Point -Payload at a frozen directory, or give -Bridge / -Gate / -Rc one by one）") }
+if ($missing) { throw ("载荷源文件不存在 / Payload source files are missing:`n  " + ($missing -join "`n  ") + "`n（-Payload 指一个已冻结的目录，或者 -Bridge / -Gate / -Rc / -Prefetch 分别指 / Point -Payload at a frozen directory, or give -Bridge / -Gate / -Rc / -Prefetch one by one）") }
 
 $actual = [ordered]@{}
 foreach ($kv in $sources.GetEnumerator()) { $actual[$kv.Key] = Sha $kv.Value }

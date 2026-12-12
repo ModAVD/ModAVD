@@ -1,0 +1,654 @@
+From af5ee0e39cd132bdac0dc6a40e321112699d06ef Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Tue, 1 Dec 2026 23:13:39 +0100
+Subject: [PATCH 141/162] MAS local: lean title bar follows the manager's light
+ / dark theme
+
+The lean window's title bar was fixed dark blue-grey. It now takes the
+manager's theme from MODAVD_THEME (light, dark or system; unset or
+anything else is system). System reads Windows' AppsUseLightTheme and
+follows it when the user switches, on QStyleHints::colorSchemeChanged.
+
+- Light: the manager's light top bar (#F6F1EB, text #34221D), the
+  :/light/ icons; dark: its dark top bar (#16110F, text #F7EADB), the
+  :/dark/ icons. Hover and pressed are the manager's --hover / --press
+  over the background. The colours live in lean_title_bar::palette(),
+  kept the same as the manager's internal/ui/web/app.css.
+- The close button turns red (#C42B1C) with a white cross under the
+  mouse in both themes.
+- Light maximize / restore icons, which the light set lacked.
+- A disabled button's icon is its own picture at a fixed opacity over
+  the title bar instead of the style's palette-based grey, so the
+  buttons disabled while the guest boots (ModAVD#387) stay visible in
+  both themes; the opacity effect on them is gone.
+- The DWM border is dark or light with the title bar.
+
+The side toolbar (not shown in lean mode) keeps the emulator's own
+theme setting.
+
+Refs ModAVD/ModAVD#386
+
+Change-Id: I4efd6fe140e07f42288ded5623bafbaf160485b9
+---
+ .../android/skin/qt/emulator-container.cpp    |   5 +-
+ .../light/ic_window_maximize_678_48dp.svg     |   4 +
+ .../light/ic_window_restore_678_48dp.svg      |   5 +
+ .../src/android/skin/qt/lean-title-bar.cpp    | 193 +++++++++++++++---
+ .../src/android/skin/qt/lean-title-bar.h      |  15 ++
+ .../src/android/skin/qt/resources.qrc         |   3 +
+ .../android/skin/qt/windows-lean-frame.cpp    |  11 +-
+ .../src/android/skin/qt/windows-lean-frame.h  |   7 +-
+ .../include/android/lean-title-bar-logic.h    |  41 ++++
+ .../src/android/lean-title-bar-logic.cpp      |  70 +++++++
+ .../android/lean-title-bar-logic_unittest.cpp |  40 ++++
+ 11 files changed, 354 insertions(+), 40 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/images/light/ic_window_maximize_678_48dp.svg
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/images/light/ic_window_restore_678_48dp.svg
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+index eb586ac4c..b588c4493 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+@@ -590,7 +590,8 @@ void EmulatorContainer::showEvent(QShowEvent* event) {
+         applyLeanFrame();
+         if (!mLeanFrameThemeConnected) {
+             mLeanFrameThemeConnected = true;
+-            // The dark border, if Windows changes it with the theme.
++            // The border, if Windows changes it with the theme, or the title
++            // bar follows Windows' app mode to the other theme (ModAVD#386).
+             QObject::connect(QGuiApplication::styleHints(),
+                              &QStyleHints::colorSchemeChanged, this, [this] {
+                                  QTimer::singleShot(0, this,
+@@ -696,7 +697,7 @@ void EmulatorContainer::stopResizeTimer() {
+ void EmulatorContainer::applyLeanFrame() {
+ #ifdef _WIN32
+     if (mLeanFrame && internalWinId()) {
+-        WindowsLeanFrame::apply(internalWinId());
++        WindowsLeanFrame::apply(internalWinId(), LeanTitleBar::darkTheme());
+     }
+ #endif
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/images/light/ic_window_maximize_678_48dp.svg b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/images/light/ic_window_maximize_678_48dp.svg
+new file mode 100644
+index 000000000..0969c6995
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/images/light/ic_window_maximize_678_48dp.svg
+@@ -0,0 +1,4 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="48px" height="48px" viewBox="0 0 48 48" fill="#617D8A">
++    <path fill-rule="evenodd" d="M11 11h26v26H11z M14 14v20h20V14z"/>
++    <path d="M0 0h48v48H0z" fill="none"/>
++</svg>
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/images/light/ic_window_restore_678_48dp.svg b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/images/light/ic_window_restore_678_48dp.svg
+new file mode 100644
+index 000000000..4714cf997
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/images/light/ic_window_restore_678_48dp.svg
+@@ -0,0 +1,5 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="48px" height="48px" viewBox="0 0 48 48" fill="#617D8A">
++    <path fill-rule="evenodd" d="M11 17h20v20H11z M14 20v14h14V20z"/>
++    <path d="M17 11h20v20h-6v-3h3V14H20v3h-3z"/>
++    <path d="M0 0h48v48H0z" fill="none"/>
++</svg>
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+index d00a8875f..b2341f329 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+@@ -18,16 +18,22 @@
+ #include <QEvent>
+ #include <QFontMetrics>
+ #include <QFrame>
+-#include <QGraphicsOpacityEffect>
++#include <QGuiApplication>
+ #include <QHBoxLayout>
+ #include <QIcon>
++#include <QIconEngine>
+ #include <QLabel>
++#include <QPaintDevice>
++#include <QPainter>
++#include <QPixmap>
+ #include <QPoint>
+ #include <QPushButton>
+ #include <QRect>
+ #include <QResizeEvent>
++#include <QSettings>
+ #include <QSize>
+ #include <QStyle>
++#include <QStyleHints>
+ #include <QToolTip>
+ 
+ #include <algorithm>
+@@ -38,18 +44,96 @@
+ 
+ namespace {
+ 
+-// The palette of the lean window, the same as its navigation buttons had.
++namespace tb = android::lean_title_bar;
++
++// The button's icon name in the icon sets, without the set.
++constexpr char kIconProperty[] = "leanIcon";
++
++// The title bar's style sheet in the light or dark palette (ModAVD#386; the
++// colours are in lean_title_bar::palette(), kept the same as the manager's).
+ // leanHot is the maximize / restore button's highlight while the window, not
+-// Qt, sees the mouse over it.
+-constexpr char kStyle[] =
+-        "#leanTitleBar { background: #20212D; }"
+-        "#leanTitleBar QLabel { color: #E8E8EC; background: transparent; }"
+-        "#leanTitleBar QPushButton { background: #20212D; border: 0; }"
+-        "#leanTitleBar QPushButton:hover { background: #303142; }"
+-        "#leanTitleBar QPushButton[leanHot=\"true\"] { background: #303142; }"
+-        "#leanTitleBar QPushButton:pressed { background: #3B3D52; }"
+-        "#leanTitleBar QPushButton:disabled { background: #20212D; }"
+-        "#leanTitleBarDivider { background: #3B3D52; border: 0; }";
++// Qt, sees the mouse over it. The close button turns red under the mouse.
++QString themeStyleSheet(const tb::Palette& p) {
++    return QStringLiteral(
++                   "#leanTitleBar { background: %1; }"
++                   "#leanTitleBar QLabel { color: %2; background: transparent; }"
++                   "#leanTitleBar QPushButton { background: %1; border: 0; }"
++                   "#leanTitleBar QPushButton:hover { background: %3; }"
++                   "#leanTitleBar QPushButton[leanHot=\"true\"] { background: %3; }"
++                   "#leanTitleBar QPushButton:pressed { background: %4; }"
++                   "#leanTitleBar QPushButton:disabled { background: %1; }"
++                   "#leanTitleBar #leanClose:hover { background: %6; }"
++                   "#leanTitleBar #leanClose:pressed { background: %7; }"
++                   "#leanTitleBar #leanClose:disabled { background: %1; }"
++                   "#leanTitleBarDivider { background: %5; border: 0; }")
++            .arg(QLatin1String(p.background), QLatin1String(p.text),
++                 QLatin1String(p.hover), QLatin1String(p.pressed),
++                 QLatin1String(p.divider), QLatin1String(tb::kCloseHover),
++                 QLatin1String(tb::kClosePressed));
++}
++
++// An icon whose disabled look is its own picture at |opacity| over the title
++// bar, in either theme (ModAVD#386), instead of what the style makes of it
++// from the application's palette, which follows neither theme. The
++// screenshot, rotate, back and home buttons are disabled while the guest
++// boots (ModAVD#387) and must still be seen to be there.
++class DimmedWhenDisabled final : public QIconEngine {
++public:
++    DimmedWhenDisabled(const QString& file, qreal opacity)
++        : mFile(file), mIcon(file), mOpacity(opacity) {}
++
++    QPixmap pixmap(const QSize& size,
++                   QIcon::Mode mode,
++                   QIcon::State state) override {
++        // |size| is in device pixels already.
++        QPixmap normal = mIcon.pixmap(size, 1.0, QIcon::Normal, state);
++        if (mode != QIcon::Disabled || normal.isNull()) {
++            return normal;
++        }
++        QPixmap dimmed(normal.size());
++        dimmed.fill(Qt::transparent);
++        QPainter painter(&dimmed);
++        painter.setOpacity(mOpacity);
++        painter.drawPixmap(0, 0, normal);
++        painter.end();
++        return dimmed;
++    }
++
++    void paint(QPainter* painter,
++               const QRect& rect,
++               QIcon::Mode mode,
++               QIcon::State state) override {
++        const qreal ratio =
++                painter->device() ? painter->device()->devicePixelRatio() : 1.0;
++        QPixmap shown = pixmap(rect.size() * ratio, mode, state);
++        shown.setDevicePixelRatio(ratio);
++        painter->drawPixmap(rect, shown);
++    }
++
++    QIconEngine* clone() const override {
++        return new DimmedWhenDisabled(mFile, mOpacity);
++    }
++
++private:
++    const QString mFile;
++    const QIcon mIcon;
++    const qreal mOpacity;
++};
++
++// Whether Windows has apps light (Settings > Personalization > Colors).
++bool systemAppsLight() {
++#ifdef _WIN32
++    const QSettings personalize(
++            QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\"
++                           "CurrentVersion\\Themes\\Personalize"),
++            QSettings::NativeFormat);
++    // Not there before Windows 10 1809, nor until the user has chosen: light.
++    return personalize.value(QStringLiteral("AppsUseLightTheme"), 1).toInt() !=
++           0;
++#else
++    return QGuiApplication::styleHints()->colorScheme() != Qt::ColorScheme::Dark;
++#endif
++}
+ 
+ constexpr int kButtonWidth = 40;
+ constexpr int kNavIconSize = 20;
+@@ -57,11 +141,23 @@ constexpr int kWindowIconSize = 16;
+ 
+ }  // namespace
+ 
++// static
++bool LeanTitleBar::darkTheme() {
++    // The manager passes its theme to the emulator it starts (ModAVD#386).
++    const QByteArray value = qgetenv("MODAVD_THEME");
++    const tb::Theme theme =
++            tb::themeFromEnv(value.isNull() ? nullptr : value.constData());
++    return tb::themeIsDark(theme,
++                           theme == tb::Theme::System ? systemAppsLight() : true);
++}
++
+ LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown)
+     : QWidget(window), mWindow(window) {
+     setObjectName(QStringLiteral("leanTitleBar"));
+     setAttribute(Qt::WA_StyledBackground);
+-    setStyleSheet(QString::fromLatin1(kStyle));
++    // Before the buttons, which take their icons from the theme.
++    mDark = darkTheme();
++    setStyleSheet(themeStyleSheet(tb::palette(mDark)));
+     setFocusPolicy(Qt::NoFocus);
+     setFixedHeight(kHeight);
+ 
+@@ -99,6 +195,8 @@ LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown)
+     mMaximize = addButton("window_maximize", QString::fromUtf8("最大化"),
+                           kWindowIconSize);
+     mClose = addButton("close", QString::fromUtf8("关机"), kWindowIconSize);
++    mClose->setObjectName(QStringLiteral("leanClose"));
++    mClose->installEventFilter(this);
+ 
+     using android::lean_title_bar::Item;
+     for (Item item : android::lean_title_bar::items(volumeShown)) {
+@@ -139,6 +237,38 @@ LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown)
+     updateTitle();
+     updateIcon();
+     updateMaximizeButton();
++
++    // With MODAVD_THEME=system the title bar follows Windows' app mode when
++    // the user changes it; Qt reads AppsUseLightTheme again then. The window's
++    // border follows it on its own (EmulatorContainer).
++    connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged,
++            this, [this] { applyTheme(); });
++}
++
++void LeanTitleBar::applyTheme() {
++    const bool dark = darkTheme();
++    if (dark == mDark) {
++        return;
++    }
++    mDark = dark;
++    setStyleSheet(themeStyleSheet(tb::palette(mDark)));
++    for (QPushButton* button : {mScreenshot, mVolume, mRotate, mBack, mHome,
++                                mMinimize, mMaximize, mClose}) {
++        if (button) {
++            updateButtonIcon(button);
++        }
++    }
++}
++
++void LeanTitleBar::updateButtonIcon(QPushButton* button) {
++    const tb::Palette& palette = tb::palette(mDark);
++    // The light set's cross is dark: the red behind it wants the white one.
++    const char* set = (button == mClose && mCloseHot && mClose->isEnabled())
++                              ? ":/dark/"
++                              : palette.iconSet;
++    button->setIcon(QIcon(new DimmedWhenDisabled(
++            QLatin1String(set) + button->property(kIconProperty).toString(),
++            palette.disabledOpacity)));
+ }
+ 
+ QPushButton* LeanTitleBar::addButton(const char* icon,
+@@ -148,8 +278,9 @@ QPushButton* LeanTitleBar::addButton(const char* icon,
+     button->setFocusPolicy(Qt::NoFocus);
+     button->setFlat(true);
+     button->setFixedSize(kButtonWidth, kHeight);
+-    // The dark theme's icons are drawn light.
+-    button->setIcon(QIcon(QStringLiteral(":/dark/") + QLatin1String(icon)));
++    // The light theme's icons are drawn dark, the dark theme's light.
++    button->setProperty(kIconProperty, QString::fromLatin1(icon));
++    updateButtonIcon(button);
+     button->setIconSize(QSize(iconSize, iconSize));
+     // No hover tool tip on the title bar buttons (the icons say it); the
+     // name is still there for screen readers and UI Automation.
+@@ -188,19 +319,9 @@ void LeanTitleBar::setBootCovered(bool covered) {
+         return;
+     }
+     mBootCovered = covered;
++    // Disabled, they are greyed out by their icons (DimmedWhenDisabled) in
++    // either theme (ModAVD#386).
+     updateGuestButtons();
+-    for (QPushButton* button : {mScreenshot, mRotate, mBack, mHome, mVolume}) {
+-        if (!button) {
+-            continue;
+-        }
+-        if (covered) {
+-            auto* dim = new QGraphicsOpacityEffect(button);
+-            dim->setOpacity(0.4);
+-            button->setGraphicsEffect(dim);
+-        } else {
+-            button->setGraphicsEffect(nullptr);
+-        }
+-    }
+ }
+ 
+ void LeanTitleBar::updateGuestButtons() {
+@@ -258,9 +379,10 @@ void LeanTitleBar::updateMaximizeButton() {
+     mShowsRestore = restore;
+     const QString tip = restore ? QString::fromUtf8("还原")
+                                 : QString::fromUtf8("最大化");
+-    // The dark theme's icons are drawn light, as in addButton().
+-    mMaximize->setIcon(QIcon(restore ? QStringLiteral(":/dark/window_restore")
+-                                     : QStringLiteral(":/dark/window_maximize")));
++    mMaximize->setProperty(kIconProperty,
++                           restore ? QStringLiteral("window_restore")
++                                   : QStringLiteral("window_maximize"));
++    updateButtonIcon(mMaximize);
+     // Screen readers and UI Automation hear of the new name.
+     mMaximize->setAccessibleName(tip);
+ }
+@@ -284,6 +406,17 @@ void LeanTitleBar::setMaximizeButtonMouse(bool hot, bool down) {
+ }
+ 
+ bool LeanTitleBar::eventFilter(QObject* watched, QEvent* event) {
++    if (watched == mClose) {
++        const QEvent::Type type = event->type();
++        if (type == QEvent::Enter || type == QEvent::Leave ||
++            type == QEvent::EnabledChange) {
++            if (type != QEvent::EnabledChange) {
++                mCloseHot = type == QEvent::Enter;
++            }
++            // White on the red hover, in the light theme too.
++            updateButtonIcon(mClose);
++        }
++    }
+     if (watched == mWindow) {
+         if (event->type() == QEvent::WindowStateChange ||
+             event->type() == QEvent::Resize || event->type() == QEvent::Show) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+index 95c8a86d2..577d12458 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+@@ -32,6 +32,10 @@ class QResizeEvent;
+ // right (lean_title_bar::items()). It shows the title and icon of the window
+ // it sits in. Moving the window by the title bar, and the system menu, are
+ // the window's (WindowsLeanFrame); this only has the buttons.
++//
++// It is drawn light or dark as the manager's theme (ModAVD#386): MODAVD_THEME
++// is light, dark or system (the default); system follows Windows' app mode
++// and changes with it.
+ class LeanTitleBar : public QWidget {
+     Q_OBJECT
+ 
+@@ -41,6 +45,10 @@ public:
+ 
+     LeanTitleBar(QWidget* window, bool volumeShown);
+ 
++    // Whether the lean window is drawn dark now: MODAVD_THEME, and for system
++    // Windows' AppsUseLightTheme. The window's border follows it too.
++    static bool darkTheme();
++
+     // Where the buttons start, in logical pixels from the left edge.
+     int buttonsLeft() const;
+     void setButtonsEnabled(bool enabled);
+@@ -84,6 +92,10 @@ protected:
+ 
+ private:
+     QPushButton* addButton(const char* icon, const QString& tip, int iconSize);
++    // Draws the title bar light or dark, as darkTheme() is now.
++    void applyTheme();
++    // The button's icon from the theme's icon set.
++    void updateButtonIcon(QPushButton* button);
+     void updateGuestButtons();
+     void updateTitle();
+     void updateIcon();
+@@ -108,4 +120,7 @@ private:
+     // Whether the button shows restore.
+     bool mShowsRestore = false;
+     bool mMaximizeHot = false;
++    bool mDark = true;
++    // The mouse over the close button, which shows a white cross on red then.
++    bool mCloseHot = false;
+ };
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/resources.qrc b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/resources.qrc
+index d97a46c31..4f4b5bda2 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/resources.qrc
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/resources.qrc
+@@ -59,6 +59,9 @@
+         <file alias="home">images/light/System_Home_678.svg</file>
+         <file alias="laptop_mode">images/light/laptop_mode.svg</file>
+         <file alias="minimize">images/light/ic_remove_678_48dp.svg</file>
++        <!-- The lean title bar's maximize / restore button in the light theme (ModAVD#386) -->
++        <file alias="window_maximize">images/light/ic_window_maximize_678_48dp.svg</file>
++        <file alias="window_restore">images/light/ic_window_restore_678_48dp.svg</file>
+         <file alias="more">images/light/ic_more_horiz_678_48dp.svg</file>
+         <file alias="overview">images/light/System_Overview_678.svg</file>
+         <file alias="meta">images/light/meta.svg</file>
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.cpp
+index 0fb10d125..8522485da 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.cpp
+@@ -81,7 +81,7 @@ WindowsLeanFrame::WindowsLeanFrame(std::function<Geometry()> geometry,
+       mMaxButton(std::move(maxButton)) {}
+ 
+ // static
+-void WindowsLeanFrame::apply(WId wid) {
++void WindowsLeanFrame::apply(WId wid, bool dark) {
+     HWND hwnd = reinterpret_cast<HWND>(wid);
+     if (!hwnd) {
+         return;
+@@ -116,10 +116,11 @@ void WindowsLeanFrame::apply(WId wid) {
+         }
+         if (setAttribute) {
+             // DWMWA_USE_IMMERSIVE_DARK_MODE (19 before Windows 10 20H1): the
+-            // border around the window.
+-            const BOOL dark = TRUE;
+-            if (FAILED(setAttribute(hwnd, 20, &dark, sizeof(dark)))) {
+-                setAttribute(hwnd, 19, &dark, sizeof(dark));
++            // border around the window, dark or light as the title bar.
++            const BOOL immersiveDark = dark ? TRUE : FALSE;
++            if (FAILED(setAttribute(hwnd, 20, &immersiveDark,
++                                    sizeof(immersiveDark)))) {
++                setAttribute(hwnd, 19, &immersiveDark, sizeof(immersiveDark));
+             }
+             // DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND, Windows 11 only.
+             const DWORD round = 2;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.h
+index 703ac657b..feb2251fa 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.h
+@@ -76,9 +76,10 @@ public:
+ 
+     // Gives the native window |wid| its frame: the caption, resizable frame
+     // and maximize box styles, the frame extended into the client area for
+-    // the shadow, rounded corners on Windows 11 and the dark border. Safe to
+-    // repeat, and repeated whenever Qt may have reset the window style.
+-    static void apply(WId wid);
++    // the shadow, rounded corners on Windows 11 and a dark border when |dark|
++    // (the title bar's theme, ModAVD#386), else a light one. Safe to repeat,
++    // and repeated whenever Qt may have reset the window style.
++    static void apply(WId wid, bool dark);
+ 
+     // Shows the window's system menu at the screen point (x, y) and carries
+     // out the command picked.
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h b/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h
+index 547396a85..d4ee339c7 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h
+@@ -100,5 +100,46 @@ std::vector<std::string> resetUserRotationWords(int lastSet, int initial);
+ // The adb arguments.
+ std::vector<std::string> bootUserRotationArgs(int userRotation);
+ 
++// The title bar's light and dark looks (ModAVD#386), the manager's theme.
++enum class Theme {
++    System,
++    Light,
++    Dark,
++};
++
++// The theme MODAVD_THEME (|value|, null when not set) asks for: "light",
++// "dark" or "system", in any case. Anything else, or not set, is System.
++Theme themeFromEnv(const char* value);
++
++// Whether the title bar is drawn dark: Light and Dark as they say, System as
++// Windows has it for apps (AppsUseLightTheme, |systemAppsLight|).
++bool themeIsDark(Theme theme, bool systemAppsLight);
++
++// One look of the title bar: CSS colours for the Qt style sheet and the icon
++// set the buttons take their icons from.
++struct Palette {
++    const char* background;
++    const char* text;
++    // A button under the mouse, and pressed.
++    const char* hover;
++    const char* pressed;
++    const char* divider;
++    // ":/light/" (icons drawn dark) or ":/dark/" (icons drawn light).
++    const char* iconSet;
++    // A disabled button's icon is drawn at this opacity over the background:
++    // greyed out, but still there, as while the guest boots (ModAVD#387).
++    double disabledOpacity;
++};
++
++// The light or dark palette. Keep them the same as the manager's top bar
++// colours in internal/ui/web/app.css (ModAVDManager), so that the title bar
++// matches the manager and the boot cover it draws under the title bar.
++const Palette& palette(bool dark);
++
++// The close button under the mouse and pressed, in both themes: red with a
++// white cross (the ":/dark/" close icon), as Windows 11 draws it.
++extern const char kCloseHover[];
++extern const char kClosePressed[];
++
+ }  // namespace lean_title_bar
+ }  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp b/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp
+index 2c8399130..6349b360b 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp
++++ b/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp
+@@ -119,5 +119,75 @@ std::vector<std::string> bootUserRotationArgs(int userRotation) {
+                     "x$(getprop sys.boot_completed) = x1 ]; do sleep 0.2; "
+                     "done"};
+ }
++
++Theme themeFromEnv(const char* value) {
++    if (!value) {
++        return Theme::System;
++    }
++    const auto is = [value](const char* word) {
++        size_t i = 0;
++        for (; word[i]; ++i) {
++            const char c = value[i];
++            const char lower = (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c;
++            if (lower != word[i]) {
++                return false;
++            }
++        }
++        return value[i] == '\0';
++    };
++    if (is("light")) {
++        return Theme::Light;
++    }
++    if (is("dark")) {
++        return Theme::Dark;
++    }
++    return Theme::System;
++}
++
++bool themeIsDark(Theme theme, bool systemAppsLight) {
++    switch (theme) {
++        case Theme::Light:
++            return false;
++        case Theme::Dark:
++            return true;
++        case Theme::System:
++            break;
++    }
++    return !systemAppsLight;
++}
++
++// Keep these the same as the manager's top bar colours in ModAVDManager
++// internal/ui/web/app.css (ModAVD#386), light from :root, dark from
++// :root[data-theme="dark"]:
++//   background  --bg (the top bar's --top-bg is --bg at .86 over --bg)
++//   text        --text
++//   hover       --hover over --bg
++//   pressed     --press over --bg
++//   divider     --line-2
++const Palette& palette(bool dark) {
++    static const Palette kLight = {
++            "#F6F1EB",  // --bg
++            "#34221D",  // --text
++            "#EDE6E0",  // --hover, rgba(74, 44, 37, .055) over #F6F1EB
++            "#E7DFD9",  // --press, rgba(74, 44, 37, .09) over #F6F1EB
++            "#DCCDBF",  // --line-2
++            ":/light/",
++            0.5,
++    };
++    static const Palette kDark = {
++            "#16110F",  // --bg
++            "#F7EADB",  // --text
++            "#241E1B",  // --hover, rgba(253, 239, 220, .06) over #16110F
++            "#2D2724",  // --press, rgba(253, 239, 220, .1) over #16110F
++            "#43362E",  // --line-2
++            ":/dark/",
++            0.4,
++    };
++    return dark ? kDark : kLight;
++}
++
++const char kCloseHover[] = "#C42B1C";
++const char kClosePressed[] = "rgba(196, 43, 28, 0.9)";
++
+ }  // namespace lean_title_bar
+ }  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
+index f752aa523..2f087fe1a 100644
+--- a/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
++++ b/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
+@@ -66,6 +66,46 @@ TEST(LeanTitleBarLogic, AdbServerPortUsable) {
+     EXPECT_FALSE(tb::adbServerPortUsable("20089 "));
+ }
+ 
++TEST(LeanTitleBarLogic, ThemeFromEnv) {
++    // The manager passes MODAVD_THEME=light|dark|system (ModAVD#386).
++    EXPECT_EQ(tb::themeFromEnv("light"), tb::Theme::Light);
++    EXPECT_EQ(tb::themeFromEnv("dark"), tb::Theme::Dark);
++    EXPECT_EQ(tb::themeFromEnv("system"), tb::Theme::System);
++    EXPECT_EQ(tb::themeFromEnv("Light"), tb::Theme::Light);
++    EXPECT_EQ(tb::themeFromEnv("DARK"), tb::Theme::Dark);
++    // Not set, or not known: follow the system.
++    EXPECT_EQ(tb::themeFromEnv(nullptr), tb::Theme::System);
++    EXPECT_EQ(tb::themeFromEnv(""), tb::Theme::System);
++    EXPECT_EQ(tb::themeFromEnv("auto"), tb::Theme::System);
++    EXPECT_EQ(tb::themeFromEnv("lightx"), tb::Theme::System);
++    EXPECT_EQ(tb::themeFromEnv("ligh"), tb::Theme::System);
++    EXPECT_EQ(tb::themeFromEnv(" dark"), tb::Theme::System);
++}
++
++TEST(LeanTitleBarLogic, ThemeIsDark) {
++    EXPECT_FALSE(tb::themeIsDark(tb::Theme::Light, false));
++    EXPECT_FALSE(tb::themeIsDark(tb::Theme::Light, true));
++    EXPECT_TRUE(tb::themeIsDark(tb::Theme::Dark, false));
++    EXPECT_TRUE(tb::themeIsDark(tb::Theme::Dark, true));
++    // AppsUseLightTheme.
++    EXPECT_FALSE(tb::themeIsDark(tb::Theme::System, true));
++    EXPECT_TRUE(tb::themeIsDark(tb::Theme::System, false));
++}
++
++TEST(LeanTitleBarLogic, Palette) {
++    // Light draws the icons dark, dark draws them light.
++    EXPECT_STREQ(tb::palette(false).iconSet, ":/light/");
++    EXPECT_STREQ(tb::palette(true).iconSet, ":/dark/");
++    EXPECT_STRNE(tb::palette(false).background, tb::palette(true).background);
++    for (bool dark : {false, true}) {
++        const tb::Palette& p = tb::palette(dark);
++        EXPECT_STRNE(p.hover, p.background);
++        EXPECT_STRNE(p.pressed, p.hover);
++        EXPECT_GT(p.disabledOpacity, 0.0);
++        EXPECT_LT(p.disabledOpacity, 1.0);
++    }
++}
++
+ TEST(LeanTitleBarLogic, ShowVolumePanelArgs) {
+     // su first (the shell's own cmd media_session is refused on API 34), the
+     // shell after; --adj same shows the panel without changing the volume.

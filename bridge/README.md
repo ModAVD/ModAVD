@@ -22,15 +22,36 @@ Google 的 native bridge 让 ART 和系统库保持原生 x86_64，只转译应�
 | --- | --- | --- |
 | `nbshim/` | `libmodavd_bridge.so` | 我们自己的 native bridge 入口。`ro.dalvik.vm.native.bridge` 指向它，`libnativebridge` 就打开它并取 `NativeBridgeItf`。它打开真正的转译层，把真结构体按版本长度（v6 = 144、v7 = 160、v8 = 168 字节）逐字节拷过来，逐个转发，再把伴生库带起来 |
 | `companion/` | `libmodavd_gate.so` | 执行桥本体。用转译层自己导出的接口（`WrapGuestFunctionImpl`、`RunGuestCall`、`GuestMapShadow`、`MakeTrampolineCallable`），从外部补上「原生 x86 经被改写的 GOT 槽调用被转译的 arm64 函数」这条路 |
+| `chain/` | 编进 `libmodavd_gate.so` | 转译层的进程内直接链接器（ModAVD/ModAVD#489）：把优化档代码之间的出口改成直接跳转。只认 ndk_translation 0.2.3，开关是自己的 `modavd.chain.*` 属性（管理器按实例 `modavd.toml` 的 `ndk_direct_chain` 在开机时设），和上面的执行桥名单无关；说明在 `chain/README.md` |
 | `nbshim/modavd_bridge.rc` | — | 对新的属性值重新注册 arm64 的 `binfmt_misc`（镜像自带的那份只认 `libndk_translation.so`，属性一改，arm64 可执行文件就静默跑不起来）；remount 过的实例开机补载 zram |
 
 支持两代转译层：API 34 镜像的 ndk_translation 0.2.3（ModAVD 用的就是这个）和 API 36.1 的 Berberis 16。符号按名字从已映射的镜像里解析，不绑 build-id。
 
 ## 只对名单里的应用生效
 
-- 名单是逗号分隔的包名，编进伴生库（`companion/jni/native_to_guest_companion.cc` 的 `kDefaultGateTargets`），包含《阴阳师》的 7 个渠道包和《如鸢》国服 `com.lingxigames.yuan.cn`；如鸢加入名单是为了启用下述 fork 兼容保护。
-- 属性 `modavd.gate.target` 设了就整体替换名单；`setprop modavd.gate.target none` 等于关掉。
+名单有三个来源，按下面的顺序，先设了的说了算（ModAVD/ModAVD#506）：
+
+1. **属性 `modavd.gate.target`**：设了（非空）就整体替换名单，值是逗号分隔的包名；`setprop modavd.gate.target none` 等于关掉。用来排障，也兼容以前这样设的做法。非 `ro.` 属性的值最多 91 字节，放三四个包名。不持久，产品里不设它。
+2. **管理器设的每包属性**：`modavd.gate.managed` 为 `1` 时，只看 `modavd.gate.on.<包名>`，为 `1` 的包在名单里，别的值或没设都不在，编进去的名单不再起作用。一个包一个属性，因为属性名没有 91 字节的限制（和下面 `modavd.ndk.nosigsegv.<包名>` 一样）。
+3. **编进伴生库的默认名单**：上面两个都没设（没经过管理器开机的实例）时用。
+
+- 管理器每次开机按实例 `modavd.toml` 的 `[guest] bridge_games` 设第 2 种：先给名单里每个包设 `modavd.gate.on.<包名>=1`，最后设 `modavd.gate.managed=1`，每包属性都设好了才切过去。默认 `auto`，指向这一版 ModAVD 定的名单（现在和下面编进去的默认名单一样）；写成包名列表就固定用写的那些；写成空列表就一个都不开。
+- 默认名单是逗号分隔的包名（`companion/jni/gate_list.h` 的 `kDefaultGateTargets`，匹配规则和三个来源怎么选也在那里，宿主测试 `companion/test/gate_list_test.cc` 在 CI 里跑），包含《阴阳师》的 7 个渠道包和《如鸢》国服 `com.lingxigames.yuan.cn`；如鸢加入名单是为了启用下述 fork 兼容保护。默认名单直接在常量上比对，不拷进缓冲区，长度没有上限。
+- 别的游戏（比如明日方舟）要用执行桥，在 `bridge_games` 里写上它的包名就行。
+- 三个来源都按包算：名单里的包，它的主进程 `<包名>`、子进程 `<包名>:<名字>` 和 app zygote `<包名>_zygote` 都在名单里；第 2 种把这三种进程都按 `<包名>` 查属性。只是开头相同的别的包不算，比如 `com.netease.onmyoji` 不带上 `com.netease.onmyoji.bili`。
+- 用哪个来源、包在不在名单里，在进程刚派生出来时判断，只靠读属性：不读配置文件、不分配堆内存。名单里的进程在 logcat 里有一行 `gate: pid=… proc=… source=<来源> target=… -> ARM`，`source` 是 `override`（第 1 种，`target` 是属性值）、`managed`（第 2 种，`target` 是起决定作用的 `modavd.gate.on.<包名>=<值>`）或 `builtin`（第 3 种，`target` 是默认名单）；`setprop modavd.gate.logsig 1` 以后名单外的进程也记一行（`-> passthrough`）。
 - 名单外的应用在进程派生后把转发回调和伴生库改过的槽位都撤回原样，行为和没装桥时一样。
+
+## 按游戏关掉 accurate-sigsegv
+
+镜像在 `/system/build.prop` 里给转译层打开了 `accurate-sigsegv`（`ro.ndk_translation.flags`）。关掉它，最高档转译代码不再为每条可能出错的访存拆块：NEON 循环耗时降到 0.59–0.66 倍、标量浮点 0.85 倍；明日方舟在 6 核的负载机器上到主页快约 8 %。代价是靠 SIGSEGV 处理函数改上下文再恢复执行的程序会在这档代码里卡死，所以只能按游戏、验证过再关（ModAVD/ModAVD#488）。明日方舟关掉后跑完一整轮日常没有卡死、闪退，管理器默认给它关。
+
+- 名单是每个包名一个属性：`modavd.ndk.nosigsegv.<包名>` 为 `1` 就关。非 `ro.` 属性的值最多 91 字节，放不下几个包名，属性名没有这个限制。管理器每次开机按实例 `modavd.toml` 的 `[guest] ndk_fast_sigsegv` 设这些属性，默认是明日方舟官服 `com.hypergryph.arknights` 和 B 服 `com.hypergryph.arknights.bilibili`；名单设成空就一个都不设。
+- shim 在应用进程调转译层的 `initialize` 之前，从 `private_dir` 认出包名、查这个属性；在名单里就把转译层当前的标志（环境变量 → 去掉 `ro.` 的属性 → `ro.` 属性，和转译层自己的顺序一样）去掉 `accurate-sigsegv`，写进环境变量 `NDK_TRANSLATION_FLAGS`，别的标志原样保留。只影响这个应用进程和它派生、执行的子进程，不改全局属性。
+- 转译层在应用进程里第一次用到标志时才读（`initialize` 里），不在 zygote 里读，所以每次启动游戏都按当时的名单。
+- 只对 API 34 镜像的 ndk_translation 0.2.3（ModAVD 带的就是它）有效。Berberis 16（API 36.1）不支持：按反汇编，它的库一加载就在 `.init_array` 里读了标志，在 zygote 里就缓存好了，应用进程里再设 `BERBERIS_FLAGS` 已经晚了，所以 shim 不碰它。
+- 生效时 logcat 里有一行 `ModAvdNB: cb=initialize pkg=<包名> nosigsegv: NDK_TRANSLATION_FLAGS="…" (was "…" from …)`，不管调试日志开没开。
+- 字符串处理在 `nbshim/jni/flag_edit.h`，宿主测试 `nbshim/test/flag_edit_test.cc`（CI 里跑）。
 
 ## API 34 的 raw clone 保护
 

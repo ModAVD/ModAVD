@@ -94,8 +94,9 @@ install / uninstall 做完后自己 sync + reboot，等开机完再跑一遍 ver
 
 这个属性**不持久**，每次开机都要重设；对设置之后才起的进程生效，所以设完要 am force-stop 再开游戏。
 
-留空（默认）就不设 —— 这时伴生库走**编译进去的内置允许清单**，装完开箱即用，不需要任何东西在开机时设属性。
-属性一旦设了就整体覆盖内置清单，所以 `-GateTarget none` 是关掉执行桥的办法（没有进程叫 none）。
+留空（默认）就不设 —— 这时伴生库按管理器开机时设的每包属性 modavd.gate.on.<包名>（modavd.gate.managed=1 时），
+没经过管理器开机就走**编译进去的内置允许清单**，装完开箱即用。
+属性一旦设了就整体覆盖这两种名单，所以 `-GateTarget none` 是关掉执行桥的办法（没有进程叫 none）。
 清单的一条覆盖整个包：主进程、任意 `<包名>:<子进程>`、以及 app-zygote。
 
 .PARAMETER Force
@@ -272,6 +273,8 @@ e exec_enabled "$(getprop ro.enable.native.bridge.exec)"
 e prop_running "$(getprop ro.dalvik.vm.native.bridge)"
 e berberis "$(getprop ro.berberis.version)"
 e gate_target "$(getprop modavd.gate.target)"
+e gate_managed "$(getprop modavd.gate.managed)"
+e gate_on "$(getprop | sed -n 's/^\[modavd\.gate\.on\.\(.*\)\]: \[1\]$/\1/p' | tr '\n' ' ')"
 e boot_completed "$(getprop sys.boot_completed)"
 e uid "$(id -u)"
 q shim /system/lib64/libmodavd_bridge.so
@@ -714,8 +717,17 @@ function Invoke-Verify([hashtable]$P, [bool]$ExpectInstalled) {
         Note "GL 传输（config.ini，冷启动时生效）= $gv"
     }
     if ($ExpectInstalled) {
+        # 三个来源，先设了的说了算（bridge/README.md「只对名单里的应用生效」）
         $gt = Pv $P 'gate_target'
-        Note ("modavd.gate.target = {0}" -f $(if ($gt) { "$gt（覆盖了内置清单）" } else { '(未设) —— 用伴生库里编译进去的内置允许清单；清单外的应用行为与 stock 一致' }))
+        $gm = Pv $P 'gate_managed'
+        $go = ([string](Pv $P 'gate_on')).Trim()
+        if ($gt) {
+            Note "执行桥名单：modavd.gate.target = $gt（覆盖了管理器设的和内置的名单）"
+        } elseif ($gm -eq '1') {
+            Note ("执行桥名单：管理器设的（modavd.gate.managed=1），modavd.gate.on.<包名>=1 的有：{0}" -f $(if ($go) { $go } else { '(没有)' }))
+        } else {
+            Note '执行桥名单：用伴生库里编译进去的内置名单（modavd.gate.target、modavd.gate.managed 都没设）；名单外的应用行为与 stock 一致'
+        }
     }
     if ($script:Failed) { return $false }
     return $true
@@ -907,6 +919,7 @@ function Invoke-Install {
     Clear-Stale
 
     Head '放文件（放完才改属性：属性是唯一的开关，最后一步才打开）'
+    $replaced = $false
     foreach ($item in $script:Items) {
         $src = $payloadFiles[$item.Key]
         $gs = Pv $probe ($item.Key + '_sha')
@@ -928,7 +941,17 @@ function Invoke-Install {
         }
         $mv = Invoke-Guest ("mv -f {0} {1}" -f $tmp, $item.Target)
         if ($mv.Code -ne 0) { throw "改名 $tmp -> $($item.Target) 失败：$($mv.Err)$($mv.Out)" }
+        $replaced = $true
         Good "$($item.Name) -> $($item.Target)"
+    }
+
+    # 更新时属性行可能已经就位，不能依赖改属性时的 sync。
+    if ($replaced) {
+        Note '执行桥文件已替换，立即同步到磁盘'
+        $sync = Invoke-Guest 'sync'
+        if ($sync.Code -ne 0) {
+            Die "执行桥文件已替换，但 sync 失败：$($sync.Err)$($sync.Out)。请恢复 adb 连接后，给 install 加上 -Force -Reboot 重试。" 1
+        }
     }
 
     # 改属性之前，三个文件必须全部核对通过。顺序错了就会出现「属性指向不存在的 shim」。
