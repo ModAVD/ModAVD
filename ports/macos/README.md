@@ -39,7 +39,7 @@ python3 ports/macos/package.py verify --output /path/to/new/ModAVD
 
 宿主输入法和应用列表桌面都是可选组件。用 `--ime-apk /path/modavd-ime.apk` 或 `--launcher-apk /path/com.modavd.applist_2.apk` 指定本机文件。装配器按 `components.lock.json` 核对大小与 SHA-256。省略的组件不会下载，清单记录未包含。
 
-桌面使用 [ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher) 1.1.0 的正式签名 APK，与 Windows 整包使用同一份文件。装配时一并放入 `licenses/app-list-LICENSE.txt`。请搭配能识别 `com.modavd.applist_2.apk` 的 ModAVDManager 提交，前面的示例提交早于这次桌面切换。
+桌面使用 [ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher) 1.1.0 的正式签名 APK，与 Windows 整包使用同一份文件。装配时一并放入 `licenses/app-list-LICENSE.txt`。指定 `--launcher-apk` 后，装配器会核对管理器构建收据对应提交中记录的桌面包名、文件名、版本名、版本号和文件大小。前面的示例提交早于这次桌面切换，带桌面时请换成支持该版本的 ModAVDManager 提交并重新构建管理器。
 
 输出含 `.app`、`tools/modavd`、`tools/modavd-manager`、SDK、许可与来源清单。路径统一使用 `macos-arm64`。应用默认使用系统浏览器；此构建不加入旧 WKWebView 辅助程序、Python 维护命令、QA 工具、游戏、用户 AVD 或凭据。
 

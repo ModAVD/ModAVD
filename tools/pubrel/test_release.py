@@ -1488,6 +1488,31 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(mac["licenseSha256"], release.LAUNCHER_MIT)
         self.assertEqual(release.sha(release.REPO / "ports/macos/licenses" / mac["licenseFile"]), release.LAUNCHER_MIT)
 
+    def test_macos_optional_launcher_checks_manager_revision(self):
+        spec = importlib.util.spec_from_file_location("macos_package", release.REPO / "ports/macos/package.py")
+        mac = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mac)
+        root = self.folder()
+        repo, apk = root / "manager", root / mac.LAUNCHER["filename"]
+        with zipfile.ZipFile(apk, "w") as archive:
+            archive.writestr("classes.dex", b"fixture")
+        with mock.patch.dict(mac.LAUNCHER, sha256=release.sha(apk), size=apk.stat().st_size):
+            path = "internal/root/root.go"
+            source = (f'package root\nconst (\n LauncherPackage = "com.modavd.applist"\n'
+                      f' LauncherAPKName = "{apk.name}"\n LauncherVersion = "1.1.0"\n'
+                      f' LauncherVersionCode = 2\n LauncherAPKSize = {apk.stat().st_size}\n)\n').encode()
+            self.commit_files(repo, {path: source})
+            supported = release.git(repo, "rev-parse", "HEAD")
+            self.commit_files(repo, {path: b'package root\nconst LauncherPackage = "de.jrpie.android.launcher"\n'})
+            legacy = release.git(repo, "rev-parse", "HEAD")
+            mac.check_optional_launcher(None, repo, legacy)
+            with self.assertRaisesRegex(ValueError, "LauncherPackage"):
+                mac.check_optional_launcher(apk, repo, legacy)
+            # HEAD still points to the old Manager. Only the receipt's exact revision can decide.
+            mac.check_optional_launcher(apk, repo, supported)
+            with mock.patch.dict(mac.LAUNCHER, versionCode=3), self.assertRaisesRegex(ValueError, "LauncherVersionCode"):
+                mac.check_optional_launcher(apk, repo, supported)
+
     def test_launcher_source_and_manager_use_the_same_release(self):
         root = self.folder()
         args = self.public_repos(root)

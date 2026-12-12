@@ -24,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 import checks
+from launcher_compat import check_launcher_constants
 IDENTITY = checks.MAINTAINER
 # Public version X.Y.Z. Up to 0.40 it was 0.<N>.<P> from the build mas<N> (P: repack count); since then the version is
 # given on its own (--version, release.ps1 -Version) and the build is only recorded next to it ("build" in the manifest
@@ -1661,13 +1662,8 @@ def launcher_source(args):
 def check_manager_launcher(manager, launcher):
     """Reject a manager that cannot identify or upgrade the launcher in this package."""
     root = git(manager["repo"], "show", f"{manager['commit']}:internal/root/root.go")
-    expected = {"LauncherPackage": LAUNCHER_PACKAGE, "LauncherAPKName": launcher["filename"],
-                "LauncherVersion": launcher["version"], "LauncherVersionCode": launcher["version_code"],
-                "LauncherAPKSize": launcher["size"]}
-    for key, value in expected.items():
-        literal = re.escape(json.dumps(value))
-        if not re.search(rf"(?m)^[ \t]*(?:const[ \t]+)?{key}[ \t]*=[ \t]*{literal}[ \t]*(?://.*)?$", root):
-            raise ValueError(f"ModAVDManager {manager['commit'][:12]}: {key} must match {value!r} for ModAVDLauncher")
+    check_launcher_constants(root, manager["commit"], package=LAUNCHER_PACKAGE, filename=launcher["filename"],
+                             version=launcher["version"], version_code=launcher["version_code"], size=launcher["size"])
 
 
 def public_sources(args):

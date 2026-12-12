@@ -26,6 +26,9 @@ import zipfile
 from xml.parsers.expat import ExpatError
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from launcher_compat import check_launcher_constants
+
 RESERVE = 20 * 1024**3
 MARKER = ".modavd-macos-package.json"
 MANIFEST = "PACKAGE-MANIFEST.json"
@@ -42,7 +45,7 @@ SIGNATURE_XATTRS = frozenset(("com.apple.cs.CodeDirectory", "com.apple.cs.CodeRe
 APK_LOCK_PATH = ROOT / "ports/macos/components.lock.json"
 APK_LOCK = json.loads(APK_LOCK_PATH.read_text())
 IME, LAUNCHER = (APK_LOCK["components"][name] for name in ("ime", "launcher"))
-LIBC = ctypes.CDLL(None, use_errno=True)
+LIBC = ctypes.CDLL(None, use_errno=True) if sys.platform in ("darwin", "linux") else None
 if sys.platform == "darwin":
     for name, arguments in (
         ("listxattr", (ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)),
@@ -315,6 +318,17 @@ def check_launcher(path):
                         fail("Launcher contains unexpected ELF code")
 
 
+def check_optional_launcher(apk, manager_source, revision):
+    if apk is None:
+        return
+    check_launcher(apk)
+    # Read the commit verified against the build receipt, even if the checkout moves during assembly.
+    root = subprocess.check_output(["git", "-C", manager_source, "show", f"{revision}:internal/root/root.go"],
+                                   encoding="utf-8", timeout=30)
+    check_launcher_constants(root, revision, package=LAUNCHER["package"], filename=LAUNCHER["filename"],
+                             version=LAUNCHER["version"], version_code=LAUNCHER["versionCode"], size=LAUNCHER["size"])
+
+
 def verify_receipt(directory, files):
     if directory.is_symlink() or not directory.is_dir() or not isinstance(files, dict):
         fail(f"Receipt requires a real component directory and file map: {directory}")
@@ -399,8 +413,7 @@ def validate_inputs(args):
         fail("Manager plist and build receipt disagree")
     if args.ime_apk:
         check_apk(args.ime_apk, IME, "IME")
-    if args.launcher_apk:
-        check_launcher(args.launcher_apk)
+    check_optional_launcher(args.launcher_apk, args.manager_source, state["revision"])
     verify_signatures(emulator, bundle=args.profile == "custom")
     verify_signatures(manager)
     verify_signatures(manager / "ModAVD.app", bundle=True)
