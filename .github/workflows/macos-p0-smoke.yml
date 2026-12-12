@@ -1,0 +1,100 @@
+name: macOS P0 fixture smoke
+
+# Deliberately opt-in. Do not add this as a required status check yet.
+on:
+  workflow_dispatch:
+    inputs:
+      manager_sha:
+        description: Reviewed ModAVDManager P0 commit (full 40-character SHA)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  p0-fixture:
+    name: Apple Silicon P0 fixture smoke
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      GOTOOLCHAIN: local
+      GOENV: 'off'
+      GOWORK: 'off'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate pin and runner architecture
+        env:
+          MANAGER_SHA: ${{ inputs.manager_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$MANAGER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::manager_sha must be a full lowercase commit SHA, not a branch or tag"
+            exit 1
+          fi
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          python3 -c 'import sys; sys.exit("Python 3.11+ is required") if sys.version_info < (3, 11) else None'
+          xcrun --sdk macosx --show-sdk-path
+
+      - name: Checkout the dispatched ModAVD commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: modavd
+          persist-credentials: false
+
+      - name: Checkout pinned Manager
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ModAVD/ModAVDManager
+          ref: ${{ inputs.manager_sha }}
+          path: manager
+          persist-credentials: false
+
+      - name: Check source pair and scratch capacity
+        env:
+          MODAVD_SHA: ${{ github.sha }}
+          MANAGER_SHA: ${{ inputs.manager_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C modavd rev-parse HEAD)" = "$MODAVD_SHA"
+          test "$(git -C manager rev-parse HEAD)" = "$MANAGER_SHA"
+          test -z "$(git -C modavd status --porcelain --untracked-files=all)"
+          test -z "$(git -C manager status --porcelain --untracked-files=all)"
+          for file in modavd/ports/macos/tests/smoke.py \
+                      manager/internal/tools/macossdk/main.go \
+                      manager/internal/tools/macosproxyd/main.go \
+                      manager/internal/components/sdk_receipt.go; do
+            if [[ ! -f "$file" ]]; then
+              printf '::error::Pinned source pair does not contain %s\n' "$file"
+              exit 1
+            fi
+          done
+          if ! grep -Fxq 'toolchain go1.26.5' manager/go.mod; then
+            echo "::error::Manager toolchain differs from the reviewed P0 Go 1.26.5 pin"
+            exit 1
+          fi
+          {
+            printf 'ModAVD: `%s`\n\nManager: `%s`\n\n' "$MODAVD_SHA" "$MANAGER_SHA"
+            printf 'Fixture-only. No emulator boot, Developer ID, or notarization.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+          df -h "$RUNNER_TEMP"
+          python3 -c 'import shutil, sys; sys.exit("P0 smoke requires at least 20 GiB free; use the documented local Mac route if the hosted runner is too small") if shutil.disk_usage(sys.argv[1]).free < 20 * 1024**3 else None' "$RUNNER_TEMP"
+
+      - name: Install the pinned Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.5'
+          check-latest: false
+          cache: false
+
+      - name: Exercise P0 with synthetic SDK and core
+        run: |
+          set -euo pipefail
+          test "$(go env GOVERSION)" = go1.26.5
+          python3 modavd/ports/macos/tests/smoke.py \
+            --manager-source "$GITHUB_WORKSPACE/manager" \
+            --work-parent "$RUNNER_TEMP"
