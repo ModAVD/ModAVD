@@ -231,13 +231,18 @@ class Smoke:
         link.symlink_to("X.class")
         self.sign(core, deep=True)
         receipt = core.with_suffix(".json")
+        write_json(receipt, self.core_receipt(core))
+        return core, receipt
+
+    @staticmethod
+    def core_receipt(core):
+        link = core / "Resources/linked-class"
         files = {path.relative_to(core).as_posix(): digest(path)
                  for path in core.rglob("*") if path.is_file() and not path.is_symlink()}
         files[link.relative_to(core).as_posix()] = {
             "type": "symlink", "target": "X.class", "sha256": hashlib.sha256(b"X.class").hexdigest(),
         }
-        write_json(receipt, {"source": {"fixture": "synthetic C executable"}, "files": files})
-        return core, receipt
+        return {"source": {"fixture": "synthetic C executable"}, "files": files}
 
     def assemble(self, manager, version, build_id, core, receipt, output, reject=None):
         self.run(sys.executable, self.port / "package.py", "assemble", "--runtime-root", self.runtime,
@@ -265,15 +270,6 @@ class Smoke:
             (terms, b"changed synthetic terms\n", "bundled license text does not match"),
         )
         output = self.work / "rejected-package"
-        for suffix in ("", "-headless"):
-            missing = self.work / ("missing-hvf" + suffix)
-            shutil.copytree(core, missing, symlinks=True)
-            guest = missing / "qemu/darwin-aarch64" / ("qemu-system-aarch64" + suffix)
-            self.sign(guest)
-            self.sign(missing, deep=True)
-            self.assemble(manager, version, build_id, missing, receipt, output, reject="Missing ARM64 com.apple.security.hypervisor")
-            require(not output.exists(), "Core lacking a QEMU entitlement was published")
-        print("Both window and headless guests require the signed hypervisor entitlement.", flush=True)
         for path, replacement, error in rejected_cases:
             original = path.read_bytes()
             try:
@@ -311,11 +307,44 @@ class Smoke:
         print(f"Build {build_id!r}: assembled, verified and released.", flush=True)
         return archive
 
-    def check_release_guards(self, package):
+    def release_module(self):
         spec = importlib.util.spec_from_file_location("modavd_release_smoke", self.port / "release.py")
         release = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(release)
+        return release
 
+    def reject_missing_hvf(self, manager, version, build_id, package):
+        assembler = self.release_module().assembler
+        for suffix in ("", "-headless"):
+            bad = self.work / ("missing-hvf" + suffix)
+            shutil.copytree(package, bad, symlinks=True)
+            core = bad / "sdk/emulator"
+            guest = "qemu/darwin-aarch64/qemu-system-aarch64" + suffix
+            self.sign(core / guest)
+            self.sign(core, deep=True)
+
+            # Keep the receipt and inventory valid so a stale digest cannot mask the entitlement failure.
+            receipt = self.core_receipt(core)
+            assembler.verify_receipt(core, receipt["files"])
+            receipt_file = bad.with_suffix(".json")
+            write_json(receipt_file, receipt)
+            manifest = json.loads((bad / assembler.MANIFEST).read_text())
+            manifest["core"]["receipt"] = receipt
+            write_json(bad / "provenance/core.json", manifest["core"])
+            manifest["files"] = assembler.inventory(bad)
+            write_json(bad / assembler.MANIFEST, manifest)
+
+            error = f"Missing ARM64 com.apple.security.hypervisor entitlement on {guest}\n"
+            output = self.work / "rejected-core"
+            self.assemble(manager, version, build_id, core, receipt_file, output, reject=error)
+            self.run(sys.executable, self.port / "package.py", "verify", "--output", bad, reject=error)
+            archive = self.work / "rejected" / f"ModAVD-{version}-macos-arm64.zip"
+            self.run(sys.executable, self.port / "release.py", "--source", bad, "--output", archive, reject=error)
+            require(not output.exists() and not archive.exists(), "An invalid core was published")
+            print(f"Assembly, verification and release rejected missing hypervisor permission on {guest}.", flush=True)
+
+    def check_release_guards(self, package):
+        release = self.release_module()
         signature = ("Authority=Developer ID Application: Fixture (ABCDE12345)\n"
                      "TeamIdentifier=ABCDE12345\nTimestamp=Dec 9, 2026 at 1:00:00 PM\n"
                      "CodeDirectory v=20500 size=100 flags=0x10000(runtime)\n")
@@ -393,6 +422,8 @@ class Smoke:
                 self.reject_mutations(manager, version, build_id, core, receipt)
             output = self.work / f"package-{slug}"
             self.assemble(manager, version, build_id, core, receipt, output)
+            if slug == "legacy":
+                self.reject_missing_hvf(manager, version, build_id, output)
             if slug == "modern":
                 (output / "components/unpackaged-fixture").write_bytes(b"unpackaged component")
             archive = self.release(output, version, build_id)

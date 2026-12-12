@@ -56,12 +56,11 @@ def release_identity(source, files, distribution=False):
     props = assembler.properties(source / "sdk/emulator/source.properties")
     if props.get("Pkg.BuildId") != builder.core_build_id(build_id):
         raise RuntimeError("官方 SDK 验证包不能发布为 ModAVD 更新；需要版本匹配的自编核心")
-    qemu = source / "sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless"
+    qemu = source / "sdk/emulator" / assembler.QEMU[1]
     if not assembler.contains(qemu, b"free-page-reporting"):
         raise RuntimeError("自编核心缺少更新器要求的 free-page-reporting 标识")
     required = ("tools/modavd", "tools/modavd-manager", "ModAVD.app/Contents/MacOS/ModAVD",
-                "sdk/emulator/emulator", "sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64",
-                "sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless")
+                "sdk/emulator/emulator", *("sdk/emulator/" + name for name in assembler.QEMU))
     for name in required:
         assembler.arm64_executable(source / name)
     info = plistlib.loads((source / "ModAVD.app/Contents/Info.plist").read_bytes())

@@ -220,13 +220,16 @@ def macho(path):
 
 def verify_hypervisor(emulator):
     """The two QEMU slices need their own boolean entitlement, even in a signed bundle."""
+    if sys.platform != "darwin":
+        fail("Signature verification requires macOS")
     for name in QEMU:
         path = emulator / name
         arm64_executable(path)
         result = subprocess.run(["/usr/bin/codesign", "--display", "--arch", "arm64",
                                  "--entitlements", "-", "--xml", path], capture_output=True, timeout=30)
         if result.returncode != 0 or b"invalid entitlements blob" in result.stderr:
-            fail("Cannot inspect ARM64 signing entitlements for " + name)
+            detail = result.stderr[:8192].decode(errors="replace").strip()
+            fail(f"Cannot inspect ARM64 signing entitlements for {name}: {detail}")
         try:
             values = plistlib.loads(result.stdout) if result.stdout else {}
         except (plistlib.InvalidFileException, ValueError, ExpatError):
@@ -530,6 +533,7 @@ def verify(output):
     if inventory(output, legacy=legacy, include_components=include_components) != files:
         fail("Package payload differs from its inventory")
     verify_signatures(output / "sdk/emulator", bundle=manifest.get("profile") == "custom")
+    verify_hypervisor(output / "sdk/emulator")
     verify_signatures(output / "ModAVD.app", bundle=True)
     verify_signatures(output / "tools")
     if legacy:
