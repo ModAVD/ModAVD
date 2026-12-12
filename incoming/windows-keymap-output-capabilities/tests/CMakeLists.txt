@@ -13,3 +13,7 @@ target_include_directories(keymap-escape-test PRIVATE "${src}" "${modules}/aemu-
 target_link_libraries(keymap-escape-test PRIVATE Qt6::Core user32)
 add_test(NAME keymap-escape COMMAND keymap-escape-test)
 set_tests_properties(keymap-escape PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+
+add_executable(ps2-keymap-test ps2-keymap-test.cpp)
+target_include_directories(ps2-keymap-test PRIVATE "${QEMU_SOURCE_DIR}")
+add_test(NAME ps2-keymap COMMAND ps2-keymap-test)
