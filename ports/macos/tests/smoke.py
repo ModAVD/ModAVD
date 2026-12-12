@@ -204,7 +204,7 @@ class Smoke:
             require([path.read_bytes() for path in receipts] == before, "Skipping complete components changed the receipt")
         print(f"{self.runtime.name}: Manager fetch produced both SDK receipts; refusal and retry passed.", flush=True)
 
-    def core_fixture(self, slug, build_id, executable):
+    def core_fixture(self, slug, build_id, executable, *, missing_hvf=None):
         core = self.work / f"core-{slug}"
         entitlement = self.work / "fixture-hvf.plist"
         entitlement.write_bytes(plistlib.dumps({"com.apple.security.hypervisor": True}))
@@ -217,8 +217,14 @@ class Smoke:
                          "-o", target, self.work / "fixture.c")
             else:
                 shutil.copy2(executable, target)
-            if name.startswith("qemu/"):
+            if name.startswith("qemu/") and missing_hvf != (name, "arm64"):
                 self.run("/usr/bin/codesign", "--force", "--sign", "-", "--entitlements", entitlement, target)
+            if missing_hvf == (name, "arm64e"):
+                # Keep the entitled arm64 slice and add a separately signed slice without HVF.
+                extra = self.work / "fixture-arm64e"
+                self.run("/usr/bin/clang", "-arch", "arm64e", "-o", extra, self.work / "fixture.c")
+                self.sign(extra)
+                self.run("/usr/bin/lipo", "-create", target, extra, "-output", target)
         build = f"mas-{build_id}" if isinstance(build_id, int) else build_id
         (core / "source.properties").write_text(f"Pkg.BuildId={build}\nPkg.Revision=37.2.13\n")
         for name in ("NOTICE.txt", "NOTICE.csv"):
@@ -235,18 +241,15 @@ class Smoke:
         link.symlink_to("X.class")
         self.sign(core, deep=True)
         receipt = core.with_suffix(".json")
-        write_json(receipt, self.core_receipt(core))
-        return core, receipt
-
-    @staticmethod
-    def core_receipt(core):
-        link = core / "Resources/linked-class"
         files = {path.relative_to(core).as_posix(): digest(path)
                  for path in core.rglob("*") if path.is_file() and not path.is_symlink()}
         files[link.relative_to(core).as_posix()] = {
             "type": "symlink", "target": "X.class", "sha256": hashlib.sha256(b"X.class").hexdigest(),
         }
-        return {"source": {"fixture": "synthetic C executable"}, "files": files}
+        write_json(receipt, {"source": {"fixture": "synthetic C executable"}, "files": files})
+        if missing_hvf is None:
+            self.release_module().assembler.verify_hypervisor(core)
+        return core, receipt
 
     def assemble(self, manager, version, build_id, core, receipt, output, reject=None):
         self.run(sys.executable, self.port / "package.py", "assemble", "--runtime-root", self.runtime,
@@ -317,37 +320,26 @@ class Smoke:
         spec.loader.exec_module(release)
         return release
 
-    def reject_missing_hvf(self, manager, version, build_id, package):
+    def reject_missing_hvf(self, manager, version, build_id, package, executable):
         assembler = self.release_module().assembler
         for guest, arch in ((assembler.QEMU[0], "arm64"), (assembler.QEMU[1], "arm64"),
                             (assembler.QEMU[1], "arm64e")):
-            bad = self.work / f"missing-hvf-{Path(guest).name}-{arch}"
-            shutil.copytree(package, bad, symlinks=True)
-            core = bad / "sdk/emulator"
-            if arch == "arm64e":
-                # Keep the original, entitled arm64 slice. Only the extra slice lacks HVF.
-                extra = self.work / "fixture-arm64e"
-                self.run("/usr/bin/clang", "-arch", arch, "-o", extra, self.work / "fixture.c")
-                self.sign(extra)
-                self.run("/usr/bin/lipo", "-create", package / "sdk/emulator" / guest, extra, "-output", core / guest)
-            else:
-                self.sign(core / guest)
-            self.sign(core, deep=True)
+            slug = f"missing-hvf-{Path(guest).name}-{arch}"
+            core, receipt = self.core_fixture(slug, build_id, executable, missing_hvf=(guest, arch))
+            error = f"Missing {arch.upper()} com.apple.security.hypervisor entitlement on {guest}\n"
+            output = self.work / "rejected-core"
+            self.assemble(manager, version, build_id, core, receipt, output, reject=error)
 
             # Keep the receipt and inventory valid so a stale digest cannot mask the entitlement failure.
-            receipt = self.core_receipt(core)
-            assembler.verify_receipt(core, receipt["files"])
-            receipt_file = bad.with_suffix(".json")
-            write_json(receipt_file, receipt)
+            bad = self.work / slug
+            shutil.copytree(package, bad, symlinks=True, ignore=shutil.ignore_patterns("emulator"))
+            core.rename(bad / "sdk/emulator")
             manifest = json.loads((bad / assembler.MANIFEST).read_text())
-            manifest["core"]["receipt"] = receipt
+            manifest["core"]["receipt"] = json.loads(receipt.read_bytes())
             write_json(bad / "provenance/core.json", manifest["core"])
             manifest["files"] = assembler.inventory(bad)
             write_json(bad / assembler.MANIFEST, manifest)
 
-            error = f"Missing {arch.upper()} com.apple.security.hypervisor entitlement on {guest}\n"
-            output = self.work / "rejected-core"
-            self.assemble(manager, version, build_id, core, receipt_file, output, reject=error)
             self.run(sys.executable, self.port / "package.py", "verify", "--output", bad, reject=error)
             archive = self.work / "rejected" / f"ModAVD-{version}-macos-arm64.zip"
             self.run(sys.executable, self.port / "release.py", "--source", bad, "--output", archive, reject=error)
@@ -434,7 +426,7 @@ class Smoke:
             output = self.work / f"package-{slug}"
             self.assemble(manager, version, build_id, core, receipt, output)
             if slug == "legacy":
-                self.reject_missing_hvf(manager, version, build_id, output)
+                self.reject_missing_hvf(manager, version, build_id, output, executable)
             if slug == "modern":
                 (output / "components/unpackaged-fixture").write_bytes(b"unpackaged component")
             archive = self.release(output, version, build_id)

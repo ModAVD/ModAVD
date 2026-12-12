@@ -185,13 +185,13 @@ def signature_xattrs(path):
     return result
 
 
-def arm64_executable(path):
-    if path.is_symlink() or not path.is_file() or not path.stat().st_mode & 0o111 or not macho(path):
+def require_executable_file(path):
+    if path.is_symlink() or not path.is_file() or not path.stat().st_mode & 0o111:
         fail(f"Missing real ARM64 executable: {path}")
 
 
-def macho(path):
-    """Identify supported Mach-O files and reject unsupported native formats."""
+def macho_format(path):
+    """Classify the header before asking lipo to resolve a universal binary."""
     with path.open("rb") as source:
         header = source.read(32)
     magic = header[:4]
@@ -201,11 +201,16 @@ def macho(path):
         endian = "<" if magic == b"\xcf\xfa\xed\xfe" else ">"
         if len(header) < 32 or struct.unpack_from(endian + "I", header, 4)[0] != 0x0100000C:
             fail(f"Mach-O lacks ARM64 code or has an invalid header: {path}")
-        return True
+        return "thin"
     if magic in (b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca", b"\xbe\xba\xfe\xca"):
         fail(f"Unsupported fat Mach-O format: {path}")
-    if magic != b"\xca\xfe\xba\xbe":
-        return False
+    return "fat" if magic == b"\xca\xfe\xba\xbe" else None
+
+
+def macho(path):
+    kind = macho_format(path)
+    if kind != "fat":
+        return kind == "thin"
     result = subprocess.run(["/usr/bin/lipo", "-archs", str(path)], capture_output=True, timeout=30)
     if result.returncode == 0:
         if not any(arch == b"arm64" or arch.partition(b".")[0] == b"arm64e" for arch in result.stdout.split()):
@@ -216,6 +221,12 @@ def macho(path):
         if kind.stdout.startswith(b"compiled Java class data,"):
             return False
     fail(f"Invalid fat Mach-O header: {path}")
+
+
+def arm64_executable(path):
+    require_executable_file(path)
+    if not macho(path):
+        fail(f"Missing real ARM64 executable: {path}")
 
 
 def verify_hypervisor_slice(path, name, arch):
@@ -238,7 +249,11 @@ def verify_hypervisor(emulator):
         fail("Signature verification requires macOS")
     for name in QEMU:
         path = emulator / name
-        arm64_executable(path)
+        # QEMU requires an explicit arm64 slice. Read the architecture list once,
+        # including for thin binaries, where the Mach-O CPU family alone is insufficient.
+        require_executable_file(path)
+        if not macho_format(path):
+            fail(f"QEMU is not a Mach-O executable: {name}")
         result = subprocess.run(["/usr/bin/lipo", "-archs", path], capture_output=True, timeout=30)
         if result.returncode:
             fail(f"Cannot list QEMU architectures for {name}: {result.stderr[:8192].decode(errors='replace').strip()}")
