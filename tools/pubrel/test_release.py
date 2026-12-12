@@ -623,7 +623,7 @@ class ReleaseChecks(unittest.TestCase):
 
     def test_components_are_pinned_and_complete(self):
         path = self.folder()
-        launcher = path / "com.modavd.applist_1.apk"
+        launcher = path / "com.modavd.applist_2.apk"
         launcher.write_bytes(b"launcher")
         ime = path / release.IME_APK
         ime.write_bytes(b"ime")
@@ -1427,7 +1427,7 @@ class ReleaseChecks(unittest.TestCase):
         copy again: the ModAVDExtras files against what public_sources recorded."""
         root = self.folder()
         args = self.public_repos(root)
-        launcher = root / "com.modavd.applist_1.apk"
+        launcher = root / "com.modavd.applist_2.apk"
         launcher.write_bytes(b"launcher")
         args.apk = str(launcher)
         pins = root / "components.SHA256SUMS.txt"

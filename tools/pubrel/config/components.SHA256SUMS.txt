@@ -1,3 +1,3 @@
-21392a04a64e6d6273fde88e706d82366e576ff88e8318037d574b9b22894df6  components/com.modavd.applist_1.apk
+452d6a3b86d8a80d96b11b37875783e0b2a4a3091ad8bb7e2f438428333ea5fd  components/com.modavd.applist_2.apk
 fe7ac4737885a0426042222e27ed0a637e481e72c742ebe09142fd51448ae85b  components/installerx-revived.apk
 d8da860780c98f886f322733d4d4d512c8e541fd3deb63afa56e1a56a47dbe6c  components/modavd-ime.apk

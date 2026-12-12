@@ -2,6 +2,3 @@
 tools/local.psd1
 privacy-private-rules.json
 __pycache__/
-
-# app-list launcher build output and dev keys
-package/app-list/build/
