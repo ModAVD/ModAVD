@@ -206,11 +206,15 @@ class Smoke:
 
     def core_fixture(self, slug, build_id, executable):
         core = self.work / f"core-{slug}"
+        entitlement = self.work / "fixture-hvf.plist"
+        entitlement.write_bytes(plistlib.dumps({"com.apple.security.hypervisor": True}))
         for name in ("emulator", "qemu-img", "qemu/darwin-aarch64/qemu-system-aarch64",
                      "qemu/darwin-aarch64/qemu-system-aarch64-headless"):
             target = core / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(executable, target)
+            if name.startswith("qemu/"):
+                self.run("/usr/bin/codesign", "--force", "--sign", "-", "--entitlements", entitlement, target)
         build = f"mas-{build_id}" if isinstance(build_id, int) else build_id
         (core / "source.properties").write_text(f"Pkg.BuildId={build}\nPkg.Revision=37.2.13\n")
         for name in ("NOTICE.txt", "NOTICE.csv"):
@@ -261,6 +265,15 @@ class Smoke:
             (terms, b"changed synthetic terms\n", "bundled license text does not match"),
         )
         output = self.work / "rejected-package"
+        for suffix in ("", "-headless"):
+            missing = self.work / ("missing-hvf" + suffix)
+            shutil.copytree(core, missing, symlinks=True)
+            guest = missing / "qemu/darwin-aarch64" / ("qemu-system-aarch64" + suffix)
+            self.sign(guest)
+            self.sign(missing, deep=True)
+            self.assemble(manager, version, build_id, missing, receipt, output, reject="Missing ARM64 com.apple.security.hypervisor")
+            require(not output.exists(), "Core lacking a QEMU entitlement was published")
+        print("Both window and headless guests require the signed hypervisor entitlement.", flush=True)
         for path, replacement, error in rejected_cases:
             original = path.read_bytes()
             try:

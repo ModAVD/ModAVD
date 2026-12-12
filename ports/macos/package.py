@@ -23,6 +23,7 @@ import time
 import types
 import uuid
 import zipfile
+from xml.parsers.expat import ExpatError
 
 ROOT = Path(__file__).resolve().parents[2]
 RESERVE = 20 * 1024**3
@@ -30,6 +31,8 @@ MARKER = ".modavd-macos-package.json"
 MANIFEST = "PACKAGE-MANIFEST.json"
 SDK_CATALOGUE = "provenance/runtime/sdk-catalogue.json"
 PLATFORM = "macos-arm64"
+QEMU = ("qemu/darwin-aarch64/qemu-system-aarch64", "qemu/darwin-aarch64/qemu-system-aarch64-headless")
+HVF = "com.apple.security.hypervisor"
 PROGRAM_DIRS = ("sdk/emulator", "tools", "ModAVD.app", "provenance", "licenses")
 LEGACY_DIRS = ("sdk", "tools", "ModAVD.app", "components", "provenance", "licenses")
 INVENTORY_SCHEMA = 3
@@ -215,6 +218,23 @@ def macho(path):
     fail(f"Invalid fat Mach-O header: {path}")
 
 
+def verify_hypervisor(emulator):
+    """The two QEMU slices need their own boolean entitlement, even in a signed bundle."""
+    for name in QEMU:
+        path = emulator / name
+        arm64_executable(path)
+        result = subprocess.run(["/usr/bin/codesign", "--display", "--arch", "arm64",
+                                 "--entitlements", "-", "--xml", path], capture_output=True, timeout=30)
+        if result.returncode != 0 or b"invalid entitlements blob" in result.stderr:
+            fail("Cannot inspect ARM64 signing entitlements for " + name)
+        try:
+            values = plistlib.loads(result.stdout) if result.stdout else {}
+        except (plistlib.InvalidFileException, ValueError, ExpatError):
+            fail("Cannot decode ARM64 signing entitlements for " + name)
+        if not isinstance(values, dict) or values.get(HVF) is not True:
+            fail(f"Missing ARM64 {HVF} entitlement on {name}")
+
+
 def verify_signatures(directory, bundle=False):
     if sys.platform != "darwin":
         fail("Signature verification requires macOS")
@@ -303,8 +323,9 @@ def validate_inputs(args):
             fail(f"Input is not a real directory: {directory}")
     builder = manager_module()
     version, build_id = builder.package_identity(args.version, args.build)
-    for name in ("emulator", "qemu-img", "qemu/darwin-aarch64/qemu-system-aarch64", "qemu/darwin-aarch64/qemu-system-aarch64-headless"):
+    for name in ("emulator", "qemu-img"):
         arm64_executable(emulator / name)
+    verify_hypervisor(emulator)
     props = properties(emulator / "source.properties")
     if args.profile == "official-validation":
         if props.get("Pkg.BuildId") != "16740729" or props.get("Pkg.Revision") not in ("37.2.13", "37.2.13.0"):
@@ -312,7 +333,7 @@ def validate_inputs(args):
     else:
         if props.get("Pkg.BuildId") != builder.core_build_id(build_id) or not props.get("Pkg.Revision"):
             fail("Custom core BuildId must already match --build; it is never rewritten")
-        headless = emulator / "qemu/darwin-aarch64/qemu-system-aarch64-headless"
+        headless = emulator / QEMU[1]
         if not contains(headless, b"free-page-reporting"):
             fail("Custom core lacks the free-page-reporting capability marker")
         if args.core_receipt is None:
