@@ -11,6 +11,7 @@
 
 版本号 `0.<N>.<P>` 由工具自己算，不用手填（[#341](https://github.com/ModAVD/ModAVD/issues/341)）：0 表示内测阶段；按上一版的 tag 和它记在 `changelog.json` 的构建号，模拟器本体重新编译了（`-Build` 和上一版不同）就是 `0.(N+1).0`，没重编（只换管理器、截图库、输入法、KernelSU 模块等，或只重新打包）就是 `0.N.(P+1)`。`release.ps1`、`collect-changelog.ps1`、`chain-components.ps1` 不给 `-Version` 时都这样算（`release_tools.py next-version`），`-Version` 只用来覆盖；预检对不上这条规矩、或者 `v<版本>` 已经有了就停。
 管理器、截图库、输入法、KernelSU 模块跟整包走（[#216](https://github.com/ModAVD/ModAVD/issues/216)、[#341](https://github.com/ModAVD/ModAVD/issues/341)）：上次发布以后 main 有新提交的，这一版重新发，版本号取这一版的版本号；没有新提交的沿用上一版，不动。比如 0.42.3 只有管理器有新提交，管理器就是 0.42.3，截图库还是 0.42.0。输入法的 `versionCode` 是 `N*100+P`。冻结时由 `tools/pubrel/chain-components.ps1` 判断、改版本号（见下面「发版分支」）。
+应用列表桌面（[ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher)，MIT）不跟整包走，用自己的编号（现在 1.1.0，版本码 2）：不进 `chain-components.ps1` 的链，`publish-release.ps1` 也不为它打 tag、发 Release；每版沿用 `tools/pubrel/config/launcher.json` 钉的提交和 `components.SHA256SUMS.txt` 钉的签名 APK，换桌面见下面「换桌面」。
 模拟器构建号从 0.42.0 起写成这次重编对应的版本号 `0.N.0`（`source.properties` 的 `Pkg.BuildId=0.42.0`，`modavd-manifest.json`、公告机读行和 `changelog.json` 的 `build` 写同样的字符串 `"0.42.0"`）；口头和命令行参数叫 `0.N`（`-Build 0.42`），盘上一律写三段，只随模拟器重编变，重新打包的 0.42.3 还是 `0.42.0`（[#219](https://github.com/ModAVD/ModAVD/issues/219)）。公告、标题和 PR 里不写构建号。
 0.40.0 带的管理器 0.8.0 装包时还要求版本中间那位等于构建号，所以 0.40.0 之后先发 0.40.1（mas-40，带不再要这个对应的管理器 0.9.0）；装了 0.40.1 以后的根目录才能用「更新」装上版本号和构建号对不上的包。
 tag 是 `v0.<N>.<P>`，标题是 `ModAVD 0.<N>.<P>`；Release 说明第一句写明基于的 Google AOSP Android Emulator 版本和包里各组件的版本。
@@ -26,7 +27,7 @@ mas30、mas32 是旧写法 `v37.2.10-masN`，保持不变，算作 `0.N.0`；`0.
 - 冻结时，本仓库从 main 切出 `release/0.<N>`（和三个源码仓库的叫法一样）；组件由 `pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.<N>` 处理：先不加 `-Apply` 看它打印的表（每个组件上次发布的 tag、main 上之后的提交、这一版重发还是沿用），再加 `-Apply` 照做。上次发布以后 main 有新提交的组件（ModAVDManager、ModAVDExtras、ModAVDHostIME），在 main 头上建或快进它的 `release/0.<N>`，把版本号改成这一版，推到 fork、开 PR 进那条分支；ModAVDKernelSU 只有 main，`targets.json` 钉了新模块（上机验证过）才重发，tag 由发布脚本打在 main 头上，管理器这一版的发版分支上 `internal/kernelsu/profile.go` 的钉值一起改（所以管理器也跟着重发）。main 照常合 PR。
 - 要进这一版的修复先合进 main，再开 PR 挑到 `release/0.<N>`。
 - 组件的发版准备提交（版本号、`release/<版本>.md`、`release/<版本>.SHA256SUMS.txt`）落在组件自己的 `release/0.<N>` 上；组件各用各的版本号和 tag。
-- 本仓库的钉版本（`tools/pubrel/config/components.SHA256SUMS.txt`，只钉第三方的 APK）、补丁系列、清单、`release/<版本>.*` 落在本仓库的 `release/0.<N>` 上，tag 打在这条分支的头上。
+- 本仓库的钉版本（`tools/pubrel/config/components.SHA256SUMS.txt`，钉第三方的 APK 和自家桌面的签名 APK）、补丁系列、清单、`release/<版本>.*` 落在本仓库的 `release/0.<N>` 上，tag 打在这条分支的头上。
 - 打包和回归不用等组件发版：`release.ps1` 取组件发版分支头上的提交（KernelSU 模块取管理器钉的 tag，还没打就取 ModAVDKernelSU 的 main 头）。预检打一张组件版本表：模拟器构建和停放分支（本机配置 `AospParkBranches`）比上一版多的提交、每个组件这一版带的 tag、仓库最新发布、main 上包里没有的提交和 `changelog.d`；表只给人看，版本号不合规才停。回归通过的那个输出就是发出去的包。
 - 发布（维护者跑本机的发布脚本）：组件按 ModAVDKernelSU → ModAVDExtras → ModAVDHostIME → ModAVDManager 的顺序先把 tag 打在包里记的那个提交上、出**草稿**（管理器、截图库、KernelSU 由各自的 `release` workflow 出；输入法用本机签好的那份 APK 建草稿，再跑它的 `verify-release.yml` 核），核过附件；再推三个源码仓库、建本仓库的草稿，停一次给维护者过目（列出所有组件草稿）。维护者说「发」以后不再停：组件草稿依次转正式、核附件没变，最后发本仓库。这一声「发」就覆盖这一版带出的所有组件 Release。没变的组件沿用旧 tag。
 - 补丁版 `0.<N>.<P>` 接着在 `release/0.<N>` 上做。
@@ -43,6 +44,17 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.<N> [-Note <说明
 它依次做：`chain-components.ps1 -Apply` 改组件版本号、开 PR；等检查过了用合并提交合；给这一版重发的组件出产物（管理器本机 `build.ps1` + `mkzip`；截图库取发版分支头那个提交的 CI，要的任务没成功先重跑一次，还不行就停下说明；输入法本机正式签名），开 PR 写组件的 `release/<版本>.SHA256SUMS.txt` 和 `release/<版本>.md`、合掉；在本仓库的 `release-prep/<版本>` 上汇总更新内容、把输入法的哈希钉进 `components.SHA256SUMS.txt`；`release.ps1` 打包（输入记成指纹，任何一项变了才重打，比如组件发版分支上改了更新说明）；在本机回放三个源码仓库的 `release/0.<N>` 和 tag；按 issue 时间线找修它的 PR、写发布清单；拼两个发版提交；推 fork、开发版 PR。停下以后照提示处理再跑同一条命令，做过的跳过。
 
 只在这几处停下：输入法签名密钥没配、检查没过或合并被拦；`BASE.md` 有「发布前填写」（读新补丁，写上许可证和做了什么）、有 issue 找不到修它的 PR（写进 `-IssuesFile`），这两种由跑这条链的人或代理补上再跑，不用等维护者。开 PR 时不写 `Reviewed-Head`：回归过了，加 `-ReviewedHead <发版 PR 的头>` 再跑一次才写进清单和正文（头变过就不认，要按新包重新回归），然后合发版 PR，再由维护者跑发布脚本。阶段、参数和试跑见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版链」。下面「发版前」「生成和核对」里组件、汇总、打包、发版提交那几步就是它内部做的，单独跑时照那里。
+
+## 换桌面
+
+桌面平时不动，只有桌面本身有新版时才做（[#385](https://github.com/ModAVD/ModAVD/issues/385)）：
+
+1. 先在 ModAVDLauncher 独立仓签名、保留这份 APK，把源码和 `release/<版本>.SHA256SUMS.txt` 一起提交。
+2. 再同时改这几处：`tools/pubrel/config/launcher.json`（提交、版本、版本码）、`tools/pubrel/config/components.SHA256SUMS.txt`（新 APK 的文件名和哈希）、`THIRD_PARTY.md`、`ports/macos/components.lock.json`，以及管理器 `internal/root/root.go`（包名、文件名、字节数、版本名、版本码）。
+3. 桌面的更新说明放主仓 `changelog.d/`。
+4. 许可证包（`LicensePackage`）保持 µLauncher 的旧模板原样，不要手改；桌面的许可和公告由打包在输出里替换，见 [tools/pubrel/README.md](tools/pubrel/README.md)「核对应用列表桌面」。
+
+新建的实例默认装新桌面；已有实例由管理器在下一次冷启动模拟器时迁移（只迁移默认主页仍是 µLauncher 或 Pixel 桌面的；用户选了第三方主页的保持原状，运行中接管的进程不迁移）。回归里由 ModAVDE2E 的 upgrade 项核迁移（[E2E#35](https://github.com/ModAVD/ModAVDE2E/issues/35)）。
 
 ## 发版前
 
@@ -61,10 +73,10 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.<N> [-Note <说明
 默认只在本地执行到隐私扫描。SDK 和管理器包通过参数指定，源码树、源码基准、说明和许可证目录等外部输入用参数或本机配置给（见 [tools/pubrel/README.md](tools/pubrel/README.md)「外部输入」）：
 
 ```powershell
-pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sdk <SDK根目录> -Manager <含 InstallerX 部署支持的 ModAVDManager-版本-win-x64.zip> -ImeApk <modavd-ime.apk> -InstallerApk <InstallerX-Revived-online-26.09.apk> -InstallerRepo <InstallerX-Revived 源码克隆> -ExtrasDll <modavd_extras.dll> -MumuShim <external_renderer_ipc.dll> -CommunityManager latest
+pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sdk <SDK根目录> -Manager <含 InstallerX 部署支持的 ModAVDManager-版本-win-x64.zip> -ImeApk <modavd-ime.apk> -Apk <com.modavd.applist_2.apk> -LauncherRepo <ModAVDLauncher 克隆> -InstallerApk <InstallerX-Revived-online-26.09.apk> -InstallerRepo <InstallerX-Revived 源码克隆> -ExtrasDll <modavd_extras.dll> -MumuShim <external_renderer_ipc.dll> -CommunityManager latest
 ```
 
-`-ImeApk`、`-InstallerApk`（配 `-InstallerRepo`）、`-ExtrasDll`、`-MumuShim` 打包时都必须给：宿主输入法和应用安装器 APK 的哈希钉在 `tools/pubrel/config/components.SHA256SUMS.txt` 里，钉了没给就停（`-InstallerApk` 和 `-InstallerRepo` 也可写进本机配置，`-InstallerRepo` 用于把固定提交的 GPL-3.0 对应源码打进源码总包）；截图库和 MuMu 兼容外壳每个包都带，没给就停。
+`-ImeApk`、`-Apk`（桌面）加 `-LauncherRepo`、`-InstallerApk`（配 `-InstallerRepo`）、`-ExtrasDll`、`-MumuShim` 打包时都必须给：宿主输入法、桌面和应用安装器 APK 的哈希钉在 `tools/pubrel/config/components.SHA256SUMS.txt` 里，钉了没给就停（`-Apk`、`-LauncherRepo` 对应本机配置的 `LauncherApk`、`LauncherRepo`，`release-chain.ps1` 里叫 `-LauncherApk`、`-LauncherRepo`，打包先跑 `launcher-check`；`-InstallerApk` 和 `-InstallerRepo` 也可写进本机配置，`-InstallerRepo` 用于把固定提交的 GPL-3.0 对应源码打进源码总包）；截图库和 MuMu 兼容外壳每个包都带，没给就停。
 
 `-CommunityManager latest` 把社区版管理器 `ModAVD-NuxtUI(beta).exe` 放进包根（ModAVD/ModAVD-NuxtUI，社区维护，不是官方的；[#388](https://github.com/ModAVD/ModAVD/issues/388)）：取它当时最新的 Release（含预发布），不对 tag、不管能不能用；ZIP 和 exe 按它 Release 里的 `SHA256SUMS.txt` 核，tag 和 exe 的 SHA-256 记进打包输出的 `snapshot.json`（`own.community`）和预检的组件表。只取 exe 和它的 NOTICE（`LICENSES\ModAVD-NuxtUI-NOTICE.txt`），它包里的 `tools\modavd.exe`、`modavd-manager.json`、LICENSE 不取。没有 Release、下载失败或核不过只警告，包里不带，照常打包。也可以直接给 ZIP 的路径（同目录要有它的 `SHA256SUMS.txt`），这时核不过就停。
 
