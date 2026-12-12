@@ -64,6 +64,16 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 
 此步骤不更换 netsim 程序。上机验证用 `-no-netsim`，不据此判断蜂窝网络功能是否可用。
 
+## 离线复测这两个工具
+
+把 `$work` 设成当前工作区内、AOSP 检出以外的一个新目录路径。脚本会保留样本供检查。
+可以先省略 `-SourceRoot`，只测清单链接、缺失输入、摘要和越界路径。传入上述源码树时，还会复制两份
+`startup.proto` 到样本中，检查协议替换、重复运行以及经符号链接指回源码树的路径。无需运行 Bazel。
+
+```powershell
+& (Join-Path $next 'test-next.ps1') -Work $work -SourceRoot $PWD.Path
+```
+
 ## 分步验证
 
 在源码树根目录使用 `.bazelversion` 指定的 Bazel。将 `$bazel` 设为其可执行文件路径，`$out` 设为

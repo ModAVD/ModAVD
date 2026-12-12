@@ -71,6 +71,17 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 
 The netsim executables remain unchanged. Runtime checks use `-no-netsim` and do not establish cellular support.
 
+## Test both tools offline
+
+Set `$work` to a new directory path in your workspace outside the AOSP checkout. The script keeps the fixtures
+for inspection. Omit `-SourceRoot` to test just the manifest links, missing inputs, digests and out-of-bounds
+paths. With the checkout above, it also copies both `startup.proto` files into the fixture and checks the
+replacement, repeat runs and paths that point back into the source tree through symlinks. No Bazel run is needed.
+
+```powershell
+& (Join-Path $next 'test-next.ps1') -Work $work -SourceRoot $PWD.Path
+```
+
 ## Verify the build in stages
 
 Run Bazel from the checkout root. Set `$bazel` to the executable for the version in `.bazelversion`,
