@@ -1,6 +1,6 @@
-From 6440d2d22e791c52ce7a1df41efb97a4dda718df Mon Sep 17 00:00:00 2001
+From 180e4598f0abd684271f5ac766fd9f05d18823a0 Mon Sep 17 00:00:00 2001
 From: jinghero <44921326+jinghero@users.noreply.github.com>
-Date: Sat, 12 Dec 2026 12:53:58 +0800
+Date: Sat, 12 Dec 2026 16:48:36 +0800
 Subject: [PATCH] =?UTF-8?q?windows:=20=E7=AB=96=E5=B1=8F=E5=AE=9E=E4=BE=8B?=
  =?UTF-8?q?=E4=BB=8E=E7=AC=AC=E4=B8=80=E6=AC=A1=E6=98=BE=E7=A4=BA=E7=AA=97?=
  =?UTF-8?q?=E5=8F=A3=E8=B5=B7=E5=B0=B1=E7=AB=96=E6=8E=92?=
@@ -8,18 +8,42 @@ MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-在实例本身的横向画布上保持开机动画正立，先按保存的竖屏方向
-设置外框和标题栏，再把画面等比放入窗口。安卓首次报告竖屏时
+在实例本身的横向画布上保持开机动画正立，根据保存的方向
+按目标显示器的可用区域摆放窗口和标题栏。开机时可用快捷键
+缩放竖框，横向动画随之等比缩放。安卓首次报告竖屏时
 只调整框内的画面，后续应用和标题栏仍可改变窗口方向。
 
 Refs ModAVD/ModAVD#421
 ---
- .../android/skin/qt/emulator-container.cpp    |  5 ++
- .../android/skin/qt/emulator-qt-window.cpp    | 74 +++++++++++++++++--
- .../src/android/skin/qt/emulator-qt-window.h  |  4 +
- .../android/skin/qt/lean-display-rotation.cpp | 15 +++-
- 4 files changed, 90 insertions(+), 8 deletions(-)
+ .../src/android/skin/winsys-headless.cpp      |   3 +-
+ .../android/skin/qt/emulator-container.cpp    |   5 +
+ .../android/skin/qt/emulator-qt-window.cpp    | 141 ++++++++++++++++--
+ .../src/android/skin/qt/emulator-qt-window.h  |   7 +
+ .../android/skin/qt/lean-display-rotation.cpp |  15 +-
+ .../src/android/skin/qt/lean-title-bar.cpp    |  16 +-
+ .../src/android/skin/qt/winsys-qt.cpp         |  11 +-
+ .../include/android/lean-window-frame.h       |   6 +-
+ .../include/android/skin/winsys.h             |   3 +-
+ .../src/android/lean-window-frame.cpp         |  15 +-
+ .../aemu-ui-window/src/android/skin/window.c  |  11 +-
+ 11 files changed, 202 insertions(+), 31 deletions(-)
 
+diff --git a/android/android-ui/modules/aemu-ui-headless/src/android/skin/winsys-headless.cpp b/android/android-ui/modules/aemu-ui-headless/src/android/skin/winsys-headless.cpp
+index 88de26ca98..95c919e2f8 100644
+--- a/android/android-ui/modules/aemu-ui-headless/src/android/skin/winsys-headless.cpp
++++ b/android/android-ui/modules/aemu-ui-headless/src/android/skin/winsys-headless.cpp
+@@ -221,9 +221,10 @@ extern void* skin_winsys_get_window_handle() {
+     return nullptr;
+ }
+ 
+-extern void skin_winsys_get_content_offset(int* x, int* y) {
++extern bool skin_winsys_get_content_offset(int w, int h, int* x, int* y) {
+     *x = 0;
+     *y = 0;
++    return true;
+ }
+ 
+ extern void skin_winsys_get_window_pos(int* x, int* y) {
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
 index b588c4493c..fca0d9077f 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
@@ -37,7 +61,7 @@ index b588c4493c..fca0d9077f 100644
      const QSize minGuest =
              container->minimumSize() - ToolWindow::windowChrome();
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index 1bde682b4a..dcaca7fe2a 100644
+index 1bde682b4a..0e61928b66 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 @@ -759,8 +759,8 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
@@ -51,51 +75,96 @@ index 1bde682b4a..dcaca7fe2a 100644
      mInitialOrientation = mOrientation;
      if (const char* configured = skin_configured_initial_orientation()) {
          const bool landscape = !strcasecmp(configured, "landscape");
-@@ -2826,6 +2826,20 @@ void EmulatorQtWindow::slot_setDeviceGeometry(QRect rect,
+@@ -2549,6 +2549,20 @@ void EmulatorQtWindow::slot_fill(SkinSurface* s,
+     s->bitmap->fill(rect, color);
+ }
+ 
++static QPoint savedWindowPosition() {
++    QPoint pos;
++    user_config_get_window_pos(&pos.rx(), &pos.ry());
++    return pos;
++}
++
++bool EmulatorQtWindow::startsInPortrait() const {
++    return mFirstShowWindowCall && mContainer.letterboxes() &&
++           !getConsoleAgents()->settings->android_cmdLineOptions()->grpc_ui &&
++           skin_configured_initial_orientation() &&
++           mInitialOrientation == SKIN_ROTATION_90 &&
++           mOrientation == SKIN_ROTATION_0;
++}
++
+ void EmulatorQtWindow::slot_getDevicePixelRatio(double* out_dpr,
+                                                 QSemaphore* semaphore) {
+     QSemaphoreReleaser semReleaser(semaphore);
+@@ -2561,6 +2575,13 @@ void EmulatorQtWindow::slot_getDevicePixelRatio(double* out_dpr,
+     // primary screen.
+     QWindow* handle = window()->windowHandle();
+     QScreen* screen = handle ? handle->screen() : window()->screen();
++    // The skin asks before showing the window. Use the same display for
++    // its first pixel conversion as for the saved portrait frame.
++    if (startsInPortrait()) {
++        if (auto* saved = QGuiApplication::screenAt(savedWindowPosition())) {
++            screen = saved;
++        }
++    }
+     *out_dpr = screen ? screen->devicePixelRatio() : 1.0;
+ }
+ 
+@@ -2826,9 +2847,41 @@ void EmulatorQtWindow::slot_setDeviceGeometry(QRect rect,
  
  void EmulatorQtWindow::slot_setWindowPos(int x, int y, QSemaphore* semaphore) {
      QSemaphoreReleaser semReleaser(semaphore);
 +    if (hasPortraitBootFrame()) {
-+        // The saved origin may put a tall frame below the work area. Keep
-+        // it visible before the skin tries to recenter the unscaled canvas.
-+        QScreen* screen = QGuiApplication::screenAt(QPoint(x, y));
-+        if (!screen) {
-+            screen = mContainer.screen();
-+        }
-+        if (screen) {
-+            const QRect work = screen->availableGeometry();
-+            const QSize frame = mContainer.frameGeometry().size();
-+            x = qBound(work.x(), x, qMax(work.x(), work.right() + 1 - frame.width()));
-+            y = qBound(work.y(), y, qMax(work.y(), work.bottom() + 1 - frame.height()));
-+        }
++        const QPoint origin(x, y);
++        setPortraitBootFrame(mPortraitBootArea, origin,
++                             QGuiApplication::screenAt(origin));
++        return;
 +    }
      mContainer.move(x, y);
  }
  
-@@ -2980,7 +2994,33 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
++void EmulatorQtWindow::setPortraitBootFrame(const QSize& target,
++                                            QPoint origin,
++                                            QScreen* screen) {
++    const QSize chrome = ToolWindow::windowChrome();
++    QSize frame = target + chrome;
++    if (!screen) {
++        screen = mContainer.screen();
++    }
++    if (screen) {
++        // Work area, title bar and frame are all in Qt logical pixels.
++        const QRect work = screen->availableGeometry();
++        const auto fit = android::lean_window::fitInto(
++                {target.width(), target.height()},
++                {chrome.width(), chrome.height()},
++                {0, 0, work.width(), work.height()});
++        frame = (QSize(fit.width, fit.height) + chrome)
++                        .expandedTo(mContainer.minimumSize());
++        origin.setX(qBound(work.x(), origin.x(),
++                           qMax(work.x(), work.right() + 1 - frame.width())));
++        origin.setY(qBound(work.y(), origin.y(),
++                           qMax(work.y(), work.bottom() + 1 - frame.height())));
++    }
++    mContainer.setGeometry(QRect(origin, frame));
++    mPortraitBootArea = mContainer.guestAreaSize();
++}
++
+ void EmulatorQtWindow::slot_setWindowSize(int w, int h, QSemaphore* semaphore) {
+     QSemaphoreReleaser semReleaser(semaphore);
+     const QSize chrome = ToolWindow::windowChrome();
+@@ -2980,7 +3033,22 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
  void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
                                                 const QSize& guestBefore) {
      const QSize chrome = ToolWindow::windowChrome();
 +    // The AVD's own magic skin keeps the wide boot animation upright
 +    // (#225). Give it the same letterboxing as a snapped window, inside
 +    // the final portrait frame from the very first show (#421).
-+    const bool portraitBoot = mFirstShowWindowCall && mContainer.letterboxes() &&
-+            !getConsoleAgents()->settings->android_cmdLineOptions()->grpc_ui &&
-+            skin_configured_initial_orientation() &&
-+            mInitialOrientation == SKIN_ROTATION_90 &&
-+            mOrientation == SKIN_ROTATION_0 && guest.width() > guest.height();
-+    if (portraitBoot) {
-+        QSize target = guest.transposed();
-+        if (auto* screen = mContainer.screen()) {
-+            const QSize work = screen->availableGeometry().size();
-+            const auto fit = android::lean_window::fitInto(
-+                    {target.width(), target.height()},
-+                    {chrome.width(), chrome.height()},
-+                    {0, 0, work.width(), work.height()});
-+            target = QSize(fit.width, fit.height);
-+        }
-+        mContainer.resize(target + chrome);
-+        mPortraitBootArea = mContainer.guestAreaSize();
++    if (startsInPortrait() && guest.width() > guest.height()) {
++        // The skin restores x/y after showing the window. Fit to that
++        // screen before the first show too, so the frame need not jump.
++        const QPoint origin = savedWindowPosition();
++        setPortraitBootFrame(guest.transposed(), origin,
++                             QGuiApplication::screenAt(origin));
 +    }
      const QSize area = mContainer.guestAreaSize();
 +    if (hasPortraitBootFrame() && area != mPortraitBootArea) {
@@ -106,7 +175,7 @@ index 1bde682b4a..dcaca7fe2a 100644
      const auto within = [](const QSize& a, const QSize& b, int pixels) {
          return std::abs(a.width() - b.width()) <= pixels &&
                 std::abs(a.height() - b.height()) <= pixels;
-@@ -2997,8 +3037,9 @@ void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
+@@ -2997,8 +3065,9 @@ void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
                                  mLeanRotation.wideBefore &&
                          !mContainer.heldBySystem();
      const bool windowLeads =
@@ -118,7 +187,7 @@ index 1bde682b4a..dcaca7fe2a 100644
      if (!windowLeads) {
          mContainer.resize(guest + chrome);
          placeAfterLeanRotation(guest);
-@@ -3030,7 +3071,10 @@ void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
+@@ -3030,7 +3099,10 @@ void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
          return;
      }
      mRefitGuestArea = QSize();
@@ -130,24 +199,72 @@ index 1bde682b4a..dcaca7fe2a 100644
          // All but the guest screen's shape, after an edge was dragged: the
          // window closes around it.
          mContainer.resize(guest + chrome);
-@@ -4638,10 +4682,16 @@ void EmulatorQtWindow::saveZoomPoints(const QPoint& focus,
+@@ -3391,9 +3463,11 @@ void EmulatorQtWindow::doResize(const QSize& size, bool isKbdShortcut) {
+         slot_getDevicePixelRatio(&dpr);
+     }
+ 
++    // The wide animation may need less than the normal 20% minimum
++    // to fit a short screen's portrait frame.
+     simulateSetScale(android::lean_window::scaleToFit(
+             {originalWidth, originalHeight}, {target.width(), target.height()},
+-            dpr));
++            dpr, hasPortraitBootFrame()));
+ 
+     maskWindowFrame();
+ #ifdef __APPLE__
+@@ -4637,12 +4711,49 @@ void EmulatorQtWindow::saveZoomPoints(const QPoint& focus,
+     mViewportFocus = viewportFocus;
  }
  
- void EmulatorQtWindow::scaleDown() {
-+    if (mOrientation & 1) {
-+        mPortraitBootArea = QSize();
++void EmulatorQtWindow::scaleWindow(const QSize& target) {
++    if (!hasPortraitBootFrame() || !mBackingSurface) {
++        doResize(target, true);
++        return;
 +    }
-     doResize(guestAreaSize() / 1.1, true);
++    if (mContainer.heldBySystem()) {
++        return;
++    }
++
++    // Until a drag or a turn releases the portrait frame, size it directly.
++    // After the first turn the rounded guest may still be a couple of pixels
++    // smaller, which would otherwise undo the shortcut on the next refit.
++    QSize portrait = mBackingSurface->bitmap->size();
++    if (portrait.width() > portrait.height()) {
++        portrait.transpose();
++    }
++    double dpr = 1.0;
++    if (getConsoleAgents()->settings->android_cmdLineOptions()->no_hidpi_scaling) {
++        slot_getDevicePixelRatio(&dpr);
++    }
++    // Apply the normal minimum to the portrait canvas. Only the animation
++    // inside it needs to shrink further.
++    const double scale = android::lean_window::scaleToFit(
++            {portrait.width(), portrait.height()},
++            {target.width(), target.height()}, dpr);
++    const auto logical = [scale, dpr](int side) {
++        return int(std::ceil(std::ceil(side * scale) / dpr));
++    };
++    QSize wanted(logical(portrait.width()), logical(portrait.height()));
++    const QSize minimum = mContainer.minimumSize() - ToolWindow::windowChrome();
++    if (wanted.width() < minimum.width() || wanted.height() < minimum.height()) {
++        wanted = portrait.scaled(minimum, Qt::KeepAspectRatioByExpanding);
++    }
++    setPortraitBootFrame(wanted, mContainer.pos(), mContainer.screen());
++    doResize(guestAreaSize());
++}
++
+ void EmulatorQtWindow::scaleDown() {
+-    doResize(guestAreaSize() / 1.1, true);
++    scaleWindow(guestAreaSize() / 1.1);
  }
  
  void EmulatorQtWindow::scaleUp() {
-+    if (mOrientation & 1) {
-+        mPortraitBootArea = QSize();
-+    }
-     doResize(guestAreaSize() * 1.1, true);
+-    doResize(guestAreaSize() * 1.1, true);
++    scaleWindow(guestAreaSize() * 1.1);
  }
  
-@@ -5256,10 +5306,18 @@ void EmulatorQtWindow::slot_nestedWarningMessageAccepted() {
+ void EmulatorQtWindow::fixScale() {
+@@ -5256,10 +5367,18 @@ void EmulatorQtWindow::slot_nestedWarningMessageAccepted() {
  }
  
  void EmulatorQtWindow::followGuestRotation(SkinRotation rot) {
@@ -167,7 +284,7 @@ index 1bde682b4a..dcaca7fe2a 100644
          }
          applySkinRotation(rot);
      }
-@@ -5279,7 +5337,9 @@ void EmulatorQtWindow::applySkinRotation(SkinRotation rot) {
+@@ -5279,7 +5398,9 @@ void EmulatorQtWindow::applySkinRotation(SkinRotation rot) {
      // it was correct before the rotation.
      mOrientation = rot;
      mScreenMaskChanged = true;
@@ -179,7 +296,7 @@ index 1bde682b4a..dcaca7fe2a 100644
      {
          SkinEvent event = createSkinEvent(kEventLayoutRotate);
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
-index b058412e47..7d1e3a978f 100644
+index b058412e47..4a992437fd 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 @@ -272,6 +272,7 @@ public:
@@ -190,7 +307,17 @@ index b058412e47..7d1e3a978f 100644
      bool isInZoomMode() const;
      bool isWindowMinimized() const { return mWindowIsMinimized; }
      ToolWindow* toolWindow() const;
-@@ -836,6 +837,9 @@ private:
+@@ -596,6 +597,9 @@ private:
+     bool mKeymapGameOverride = false;
+ 
+     void maskWindowFrame();
++    bool startsInPortrait() const;
++    void setPortraitBootFrame(const QSize& target, QPoint origin, QScreen* screen);
++    void scaleWindow(const QSize& target);
+     // Sizes the window for a guest screen that went from |guestBefore| to
+     // |guest|, or leaves the window as it is and has the guest screen fitted
+     // into it.
+@@ -836,6 +840,9 @@ private:
      unsigned int mHardRefreshCountDown = 0;
      void applySkinRotation(SkinRotation rot);
      bool mFollowGuestRotation = false;
@@ -234,3 +361,170 @@ index 7ea89fccc6..48fa37d395 100644
          static const QRegularExpression notification(
                  R"(^Override config changes=.* mDisplayRotation=ROTATION_(0|90|180|270) .* for displayId=0$)");
          int rotation = -1;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+index 781a937206..aeaa447ede 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+@@ -140,6 +140,16 @@ constexpr int kButtonWidth = 40;
+ constexpr int kNavIconSize = 20;
+ constexpr int kWindowIconSize = 16;
+ 
++// Prefer the usual 40 pixels, but let the layout share the available
++// width on narrow portrait windows instead of overlapping the buttons.
++class TitleButton final : public QPushButton {
++public:
++    using QPushButton::QPushButton;
++    QSize sizeHint() const override {
++        return QSize(kButtonWidth, LeanTitleBar::kHeight);
++    }
++};
++
+ }  // namespace
+ 
+ // static
+@@ -281,10 +291,12 @@ void LeanTitleBar::updateButtonIcon(QPushButton* button) {
+ QPushButton* LeanTitleBar::addButton(const char* icon,
+                                      const QString& tip,
+                                      int iconSize) {
+-    auto* button = new QPushButton(this);
++    auto* button = new TitleButton(this);
+     button->setFocusPolicy(Qt::NoFocus);
+     button->setFlat(true);
+-    button->setFixedSize(kButtonWidth, kHeight);
++    button->setFixedHeight(kHeight);
++    button->setMinimumWidth(iconSize);
++    button->setMaximumWidth(kButtonWidth);
+     // The light theme's icons are drawn dark, the dark theme's light.
+     button->setProperty(kIconProperty, QString::fromLatin1(icon));
+     updateButtonIcon(button);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/winsys-qt.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/winsys-qt.cpp
+index 05a8a01cc5..ceaef14a4a 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/winsys-qt.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/winsys-qt.cpp
+@@ -392,17 +392,24 @@ extern void* skin_winsys_get_window_handle() {
+     return (void*)handle;
+ }
+ 
+-extern void skin_winsys_get_content_offset(int* x, int* y) {
++extern bool skin_winsys_get_content_offset(int w, int h, int* x, int* y) {
+     *x = 0;
+     *y = 0;
+     EmulatorQtWindow* window = EmulatorQtWindow::getInstance();
+     if (window == NULL) {
+         D("%s: Could not get window handle", __FUNCTION__);
+-        return;
++        return false;
++    }
++    // The first GL request still describes the wide, unscaled-to-frame
++    // animation. Its replacement is already queued by resizeContainerForGuest.
++    if (window->hasPortraitBootFrame() && !window->isInZoomMode() && w > h &&
++        w > window->guestAreaSize().width() + 1) {
++        return false;
+     }
+     const QPoint offset = window->contentOffset();
+     *x = offset.x();
+     *y = offset.y();
++    return true;
+ }
+ 
+ extern void skin_winsys_get_window_pos(int* x, int* y) {
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/lean-window-frame.h b/android/android-ui/modules/aemu-ui-window/include/android/lean-window-frame.h
+index 958c844a10..8304b2b319 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/lean-window-frame.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/lean-window-frame.h
+@@ -162,11 +162,13 @@ Size fitInto(const Size& guest, const Size& chrome, const Rect& work);
+ Rect placeKeepingCenter(const Rect& before, int width, int height,
+                         const Rect& work);
+ 
+-// The scale (>= 0.2) that makes skin_window_resize's ceil(original * scale)
++// The scale that makes skin_window_resize's ceil(original * scale)
+ // fit inside |target| without intermediate integer truncation (ModAVD#249).
+ // With |dpr| > 1.0 (when -no-hidpi-scaling divides ceil(original * scale) by
+ // |dpr| and ceils again), returns the un-divided scale.
+-double scaleToFit(const Size& original, const Size& target, double dpr = 1.0);
++// Keep the normal 0.2 minimum unless fitting a letterboxed boot surface.
++double scaleToFit(const Size& original, const Size& target, double dpr = 1.0,
++                  bool allowBelowMinimum = false);
+ 
+ // The frame and guest size remembered across turns of the lean window's
+ // rotate button (ModAVD#249): turning back restores what was there before
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/skin/winsys.h b/android/android-ui/modules/aemu-ui-window/include/android/skin/winsys.h
+index 245490fe21..42538c94c9 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/skin/winsys.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/skin/winsys.h
+@@ -32,8 +32,9 @@ void* skin_winsys_get_window_handle();
+ // Where the guest screen's area starts inside the window of
+ // skin_winsys_get_window_handle(), in logical pixels: below the title bar the
+ // lean window draws itself (ModAVD#58), at the window's top-left otherwise.
++// False if this surface is obsolete and a refit is pending.
+ // MUST BE CALLED FROM THE MAIN UI THREAD.
+-void skin_winsys_get_content_offset(int* x, int* y);
++bool skin_winsys_get_content_offset(int w, int h, int* x, int* y);
+ 
+ // Return rectangle of current monitor in pixels.
+ void skin_winsys_get_monitor_rect(SkinRect* rect);
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/lean-window-frame.cpp b/android/android-ui/modules/aemu-ui-window/src/android/lean-window-frame.cpp
+index e3b2a83b8a..374d5f0366 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/lean-window-frame.cpp
++++ b/android/android-ui/modules/aemu-ui-window/src/android/lean-window-frame.cpp
+@@ -214,19 +214,20 @@ Rect placeKeepingCenter(const Rect& before, int width, int height,
+     return {left, top, left + width, top + height};
+ }
+ 
+-double scaleToFit(const Size& original, const Size& target, double dpr) {
+-    constexpr double kMinScale = 0.2;
++double scaleToFit(const Size& original, const Size& target, double dpr,
++                  bool allowBelowMinimum) {
+     if (original.width <= 0 || original.height <= 0 || target.width <= 0 ||
+         target.height <= 0 || dpr <= 0.0) {
+-        return kMinScale;
++        return 0.2;
+     }
++    const double minScale = allowBelowMinimum ? 0.0 : 0.2;
+     const double maxW = dpr > 1.0 ? std::floor(target.width * dpr)
+                                   : static_cast<double>(target.width);
+     const double maxH = dpr > 1.0 ? std::floor(target.height * dpr)
+                                   : static_cast<double>(target.height);
+     double scale = std::min(maxW / original.width, maxH / original.height);
+-    if (scale <= kMinScale) {
+-        return kMinScale;
++    if (scale <= minScale) {
++        return minScale;
+     }
+     const auto fits = [&](double s) {
+         double w = std::ceil(original.width * s);
+@@ -238,10 +239,10 @@ double scaleToFit(const Size& original, const Size& target, double dpr) {
+         return static_cast<int>(w) <= target.width &&
+                static_cast<int>(h) <= target.height;
+     };
+-    for (int i = 0; i < 4 && scale > kMinScale && !fits(scale); ++i) {
++    for (int i = 0; i < 4 && scale > minScale && !fits(scale); ++i) {
+         scale = std::nextafter(scale, 0.0);
+     }
+-    return std::max(kMinScale, scale);
++    return std::max(minScale, scale);
+ }
+ 
+ void RotationMemory::beginTurn(const Rect& currentFrame,
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/skin/window.c b/android/android-ui/modules/aemu-ui-window/src/android/skin/window.c
+index 1c70b7a0ff..f50e7dea6a 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/skin/window.c
++++ b/android/android-ui/modules/aemu-ui-window/src/android/skin/window.c
+@@ -1569,11 +1569,12 @@ static void skin_window_run_opengles_show(void* p) {
+     // the guest screen's area, which may start below a title bar.
+     int dx = 0;
+     int dy = 0;
+-    skin_winsys_get_content_offset(&dx, &dy);
+-    data->window->win_funcs->opengles_show(
+-            skin_winsys_get_window_handle(), data->wx + dx, data->wy + dy,
+-            data->ww, data->wh, data->fbw, data->fbh, data->dpr, data->rot,
+-            data->deleteExisting);
++    if (skin_winsys_get_content_offset(data->ww, data->wh, &dx, &dy)) {
++        data->window->win_funcs->opengles_show(
++                skin_winsys_get_window_handle(), data->wx + dx, data->wy + dy,
++                data->ww, data->wh, data->fbw, data->fbh, data->dpr, data->rot,
++                data->deleteExisting);
++    }
+     AFREE(data);
+ }
+ 
