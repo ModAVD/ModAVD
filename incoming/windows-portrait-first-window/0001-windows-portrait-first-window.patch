@@ -1,6 +1,6 @@
-From fd6d9669b69b879766c789310817dc7571924354 Mon Sep 17 00:00:00 2001
+From 6440d2d22e791c52ce7a1df41efb97a4dda718df Mon Sep 17 00:00:00 2001
 From: jinghero <44921326+jinghero@users.noreply.github.com>
-Date: Sat, 12 Dec 2026 12:36:35 +0800
+Date: Sat, 12 Dec 2026 12:53:58 +0800
 Subject: [PATCH] =?UTF-8?q?windows:=20=E7=AB=96=E5=B1=8F=E5=AE=9E=E4=BE=8B?=
  =?UTF-8?q?=E4=BB=8E=E7=AC=AC=E4=B8=80=E6=AC=A1=E6=98=BE=E7=A4=BA=E7=AA=97?=
  =?UTF-8?q?=E5=8F=A3=E8=B5=B7=E5=B0=B1=E7=AB=96=E6=8E=92?=
@@ -15,9 +15,10 @@ Content-Transfer-Encoding: 8bit
 Refs ModAVD/ModAVD#421
 ---
  .../android/skin/qt/emulator-container.cpp    |  5 ++
- .../android/skin/qt/emulator-qt-window.cpp    | 73 +++++++++++++++++--
+ .../android/skin/qt/emulator-qt-window.cpp    | 74 +++++++++++++++++--
  .../src/android/skin/qt/emulator-qt-window.h  |  4 +
- 3 files changed, 75 insertions(+), 7 deletions(-)
+ .../android/skin/qt/lean-display-rotation.cpp | 15 +++-
+ 4 files changed, 90 insertions(+), 8 deletions(-)
 
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
 index b588c4493c..fca0d9077f 100644
@@ -36,7 +37,7 @@ index b588c4493c..fca0d9077f 100644
      const QSize minGuest =
              container->minimumSize() - ToolWindow::windowChrome();
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index 1bde682b4a..8c3fd22f27 100644
+index 1bde682b4a..dcaca7fe2a 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 @@ -759,8 +759,8 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
@@ -146,14 +147,18 @@ index 1bde682b4a..8c3fd22f27 100644
      doResize(guestAreaSize() * 1.1, true);
  }
  
-@@ -5259,7 +5309,14 @@ void EmulatorQtWindow::followGuestRotation(SkinRotation rot) {
+@@ -5256,10 +5306,18 @@ void EmulatorQtWindow::slot_nestedWarningMessageAccepted() {
+ }
+ 
+ void EmulatorQtWindow::followGuestRotation(SkinRotation rot) {
++    const bool firstDisplay = !mFollowGuestRotation;
      mFollowGuestRotation = true;
      if (rot != mOrientation) {
          if ((rot & 1) != (mOrientation & 1)) {
 -            prepareLeanRotation();
 +            // Android can report the wide layout before taking the saved
 +            // rotation. Only the skin turns inside the first portrait frame.
-+            if (hasPortraitBootFrame() && (rot & 1)) {
++            if (hasPortraitBootFrame() && (firstDisplay || (rot & 1))) {
 +                mRefitGuestArea = QSize();
 +            } else {
 +                mPortraitBootArea = QSize();
@@ -162,7 +167,7 @@ index 1bde682b4a..8c3fd22f27 100644
          }
          applySkinRotation(rot);
      }
-@@ -5279,7 +5336,9 @@ void EmulatorQtWindow::applySkinRotation(SkinRotation rot) {
+@@ -5279,7 +5337,9 @@ void EmulatorQtWindow::applySkinRotation(SkinRotation rot) {
      // it was correct before the rotation.
      mOrientation = rot;
      mScreenMaskChanged = true;
@@ -195,3 +200,37 @@ index b058412e47..7d1e3a978f 100644
      SkinRotation mOrientation;  // Rotation of the main window
      // What mOrientation started at, from hw.initialOrientation (ModAVD#225).
      SkinRotation mInitialOrientation = SKIN_ROTATION_0;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
+index 7ea89fccc6..48fa37d395 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
+@@ -141,7 +141,20 @@ void watchLeanDisplayRotation(QObject* owner, const QString& adb,
+     stream->setProgram(adb);
+     stream->setArguments({"-P", port, "-s", serial, "shell",
+             "since=$(date +%s.%N) || exit 1; "
++#ifdef _WIN32
++            // InputManager can still have the old viewport after the last
++            // WindowManager notification. Snapshot the same source we watch.
++            // Keep the viewport fallback for other dumpsys formats.
++            "snapshot=$(dumpsys window displays | sed -n -E '"
++            "/^[[:space:]]*Display: mDisplayId=0([[:space:]]|$)/,"
++            "/^[[:space:]]*Display: /{ "
++            "/^[[:space:]]*mRotation=[0-3]([[:space:]]|$)/p; }'); "
++            "if [ -n \"$snapshot\" ]; then echo \"$snapshot\"; else "
++#endif
+             "dumpsys input | sed -n '/^[[:space:]]*Viewport INTERNAL: displayId=0,/p'; "
++#ifdef _WIN32
++            "fi; "
++#endif
+             "exec logcat -b system --uid=1000 -v raw -T \"$since\" "
+             "-e '^Override config changes=.* for displayId=0$' "
+             "WindowManager:I '*:S'"});
+@@ -149,7 +162,7 @@ void watchLeanDisplayRotation(QObject* owner, const QString& adb,
+     QObject::connect(stream, &QProcess::readyReadStandardOutput, stream,
+                      [stream, onRotation = std::move(onRotation)] {
+         static const QRegularExpression snapshot(
+-                R"(^Viewport INTERNAL: displayId=0, .* orientation=([0-3]),)");
++                R"(^(?:mRotation=|Viewport INTERNAL: displayId=0, .* orientation=)([0-3])(?:[, ]|$))");
+         static const QRegularExpression notification(
+                 R"(^Override config changes=.* mDisplayRotation=ROTATION_(0|90|180|270) .* for displayId=0$)");
+         int rotation = -1;
