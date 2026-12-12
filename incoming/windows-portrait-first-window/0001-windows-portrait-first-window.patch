@@ -1,0 +1,97 @@
+From 0950d3934fc2a89947e7850703f87ee9ef7a8f90 Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 11:39:25 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E7=AB=96=E5=B1=8F=E5=AE=9E=E4=BE=8B?=
+ =?UTF-8?q?=E4=BB=8E=E7=AC=AC=E4=B8=80=E6=AC=A1=E6=98=BE=E7=A4=BA=E7=AA=97?=
+ =?UTF-8?q?=E5=8F=A3=E8=B5=B7=E5=B0=B1=E7=AB=96=E6=8E=92?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+在实例本身的横向画布上保持开机动画正立，先按保存的竖屏方向
+设置外框和标题栏，再把画面等比放入窗口。安卓首次报告竖屏时
+只调整框内的画面，后续应用和标题栏仍可改变窗口方向。
+
+Refs ModAVD/ModAVD#421
+---
+ .../android/skin/qt/emulator-qt-window.cpp    | 43 ++++++++++++++++---
+ 1 file changed, 38 insertions(+), 5 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 1bde682b4a..c261ce8b68 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -759,8 +759,8 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+     // The rotate button turns between this and the other orientation
+     // (ModAVD#225). The AVD's own magic skin boots in the screen's shape,
+     // upright for the boot animation, and keeps the orientation config.ini
+-    // asked for aside: that one is the start, which the lean window turns to
+-    // once the boot animation is over.
++    // asked for aside. The Windows frame can already be portrait while
++    // the skin waits for Android to finish the boot animation (#421).
+     mInitialOrientation = mOrientation;
+     if (const char* configured = skin_configured_initial_orientation()) {
+         const bool landscape = !strcasecmp(configured, "landscape");
+@@ -2980,6 +2980,26 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
+ void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
+                                                const QSize& guestBefore) {
+     const QSize chrome = ToolWindow::windowChrome();
++    // The AVD's own magic skin keeps the wide boot animation upright
++    // (#225). Give it the same letterboxing as a snapped window, inside
++    // the final portrait frame from the very first show (#421).
++    const bool portraitBoot = mFirstShowWindowCall && mContainer.letterboxes() &&
++            !getConsoleAgents()->settings->android_cmdLineOptions()->grpc_ui &&
++            skin_configured_initial_orientation() &&
++            mInitialOrientation == SKIN_ROTATION_90 &&
++            mOrientation == SKIN_ROTATION_0 && guest.width() > guest.height();
++    if (portraitBoot) {
++        QSize target = guest.transposed();
++        if (auto* screen = mContainer.screen()) {
++            const QSize work = screen->availableGeometry().size();
++            const auto fit = android::lean_window::fitInto(
++                    {target.width(), target.height()},
++                    {chrome.width(), chrome.height()},
++                    {0, 0, work.width(), work.height()});
++            target = QSize(fit.width, fit.height);
++        }
++        mContainer.resize(target + chrome);
++    }
+     const QSize area = mContainer.guestAreaSize();
+     const auto within = [](const QSize& a, const QSize& b, int pixels) {
+         return std::abs(a.width() - b.width()) <= pixels &&
+@@ -2997,8 +3017,9 @@ void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
+                                 mLeanRotation.wideBefore &&
+                         !mContainer.heldBySystem();
+     const bool windowLeads =
+-            !turned && mContainer.letterboxes() && !mFirstShowWindowCall &&
+-            (mContainer.heldBySystem() || !within(area, guestBefore, 1));
++            portraitBoot ||
++            (!turned && mContainer.letterboxes() && !mFirstShowWindowCall &&
++             (mContainer.heldBySystem() || !within(area, guestBefore, 1)));
+     if (!windowLeads) {
+         mContainer.resize(guest + chrome);
+         placeAfterLeanRotation(guest);
+@@ -5256,10 +5277,22 @@ void EmulatorQtWindow::slot_nestedWarningMessageAccepted() {
+ }
+ 
+ void EmulatorQtWindow::followGuestRotation(SkinRotation rot) {
++    // At boot only the skin has to turn if the frame is already portrait.
++    // Let resizeContainerForGuest fit it into the existing space. Later
++    // display changes still move and resize the window as usual.
++    const bool firstDisplay = !mFollowGuestRotation;
+     mFollowGuestRotation = true;
+     if (rot != mOrientation) {
+         if ((rot & 1) != (mOrientation & 1)) {
+-            prepareLeanRotation();
++            const QSize area = guestAreaSize();
++            if (firstDisplay && mContainer.letterboxes() &&
++                mInitialOrientation == SKIN_ROTATION_90 && (rot & 1) &&
++                area.height() > area.width()) {
++                // Retry the fit even if the wide skin hit its minimum scale.
++                mRefitGuestArea = QSize();
++            } else {
++                prepareLeanRotation();
++            }
+         }
+         applySkinRotation(rot);
+     }
