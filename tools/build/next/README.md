@@ -1,0 +1,148 @@
+# 在 Windows 上检查新一代模拟器的公开构建
+
+**简体中文** | [English](README.en.md)
+
+供 [#299](https://github.com/ModAVD/ModAVD/issues/299) 调查使用。用单独的 `emu-main-next` 源码树。
+这里的文件不参与 `build-sdk.ps1`、组包或发版。运行结果和仍需验证的项目见[上机记录](https://github.com/ModAVD/ModAVD/issues/299#issuecomment-7657445596)。
+
+## 为什么需要本地清单
+
+2026-12-12 核对的 [AOSP 清单 120d664](https://android.googlesource.com/platform/manifest/+/120d664b6ff51738f70cefbed7fb87550183f758/default.xml)
+只把 `MODULE.bazel`、锁文件、`.bazelrc` 和 `.bazelversion` 链到根目录。
+[build/bazel 3085c55](https://android.googlesource.com/platform/build/bazel/+/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/toplevel.MODULE.bazel)
+还引用了 `//build/bzlmod:toolchain.MODULE.bazel` 和 `//:vendor.MODULE.bazel`。
+缺前者时连 `bazel query` 都会失败。
+
+[本地清单](emu-main-next.xml) 给同一项目补四个链接。根目录的 `BUILD.bazel` 和 `REPO.bazel`
+分别用上游对应的 `toplevel.*`，`build/bzlmod` 指向上游目录，`vendor.MODULE.bazel`
+采用[公开构建入口](https://android.googlesource.com/platform/build/bazel/+/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/bzlmod/aosp.MODULE.bazel)。
+
+还有两处版本错配。清单给 `tools/analytics-library` 指定的 `studio-main` 停在
+[aaf1c00](https://android.googlesource.com/platform/tools/analytics-library/+/aaf1c002a05ed837069eb494db62aaf86d1accba/protos/src/main/proto/)，
+缺少 [goldfish 构建规则](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/studio_stats.BUILD)
+要求的 `analytics_settings.proto`、`android_cli_stats.proto` 和 `model_registry.proto`。
+本地清单把这个项目钉到和 goldfish 同属构建 17124834 的
+[29b3bf3](https://android.googlesource.com/platform/tools/analytics-library/+/29b3bf3920daf6c5574b3bf4a7c9001e8aecadde/)。
+
+[启动器的 netsim 客户端](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/plugin/netsim/grpc_transport/startup_chip.cc#54)
+要用 `Chip.cellular_properties`，[随预编译文件提供的 startup.proto](https://android.googlesource.com/platform/prebuilts/android-emulator-build/common/+/9a1433b8f1217e4f50f0c8c423dbbc3b167fd230/netsim/proto/netsim/startup.proto) 没有这个字段。
+本地清单把 `tools/netsim` 钉到 [80f683d](https://android.googlesource.com/platform/tools/netsim/+/80f683d1787dc543c0a43483fd5e650fea2cd172/proto/netsim/startup.proto)，
+取其保留旧字段编号的协议文件。只有这两个项目变更版本。`base-rev` 让 repo 在上游改了原分支时停下来，届时重新核对版本和链接。
+
+## 准备独立源码树
+
+用支持 [extend-project 的 linkfile 和 base-rev](https://gerrit.googlesource.com/git-repo/+/HEAD/docs/manifest-format.md) 的 repo 和能创建符号链接的 Git。
+第一次检出就要保留 Git 原始字节和符号链接。Windows 上确认本次检出生效的配置为
+`core.autocrlf=false`、`core.symlinks=true`、`core.longpaths=true`。不需要改全局配置。
+
+在 PowerShell 7.2 以上，先把 `$next` 设成这个工具目录的绝对路径。在**全新的空目录**里初始化。
+只在上游仍缺这四个链接、两处协议版本仍错配时原样复制本地清单。已有的源码树要先核对链接目标，避免 repo 同步时替换自己的文件。
+
+```powershell
+repo init -u https://android.googlesource.com/platform/manifest -b emu-main-next --platform=windows
+New-Item -ItemType Directory -Path .repo/local_manifests -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $next 'emu-main-next.xml') -Destination .repo/local_manifests/
+repo sync -c -j4
+& (Join-Path $next 'check-layout.ps1') -SourceRoot $PWD.Path
+```
+
+[检查脚本](check-layout.ps1) 只读，不联网。它检查链接的实际目标和五份协议文件是否齐全，再按本地 Bazel 注册表各份
+`source.json` 核对 `patches` 和 `overlay` 文件的 SHA-256。上述快照输出 Bazel 9.3.3、8 个链接、
+32 个补丁和 181 个覆盖文件。数量随上游变化。若摘要不符，先检查换行和符号链接，不要改注册表里的摘要。
+脚本不检查工具链是否安装，也不验证外部下载。
+
+## 给本次构建准备 netsim 协议
+
+只切换 `tools/netsim` 的版本仍会报缺少 `mutable_cellular_properties`，因为 Bazel 默认从预编译目录读取协议。
+[stage-netsim.ps1](stage-netsim.ps1) 先核对新旧两份文件的 SHA-256，再在源码树外的临时目录建一组链接，
+只有 `netsim/proto/netsim/startup.proto` 改指向上面的源码版本。不要通过链接写文件。
+`$temp` 是临时目录的绝对路径，省略 `-TempRoot` 时读取[本机配置](../../README.md)。
+
+```powershell
+$commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -TempRoot $temp
+```
+
+此步骤不更换 netsim 程序。上机验证用 `-no-netsim`，不据此判断蜂窝网络功能是否可用。
+
+## 分步验证
+
+在源码树根目录使用 `.bazelversion` 指定的 Bazel。将 `$bazel` 设为其可执行文件路径，`$out` 设为
+独立、尽量短的临时输出目录的绝对路径。Windows 上路径过长会让 Bazel 生成的 Python 程序找不到解释器或
+`encodings`。目录联接可能被还原成长路径。下面用 [AOSP 配置](https://android.googlesource.com/platform/build/bazel/+/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/base.bazelrc)
+和本机的 Visual Studio C++ Build Tools、Windows SDK。保留上游锁文件和下载校验。
+本次用 MSVC 14.44.35207 和 Windows SDK 10.0.26100.0。
+[Breakpad](https://android.googlesource.com/platform/external/google-breakpad/+/9d85e9d9d70ce17afe0f5581d62b737030e1777b/src/common/BUILD.bazel)
+还会用到 DIA SDK 和 x64 的 ATL。只装 C++ 编译器可能编到 `dia_util.cc` 才报缺少 `atlbase.h`。
+
+```powershell
+$startup = @('--nosystem_rc', '--nohome_rc', "--output_base=$out")
+$common = @('--config=aosp', '--lockfile_mode=error', '--symlink_prefix=/',
+            "--override_repository=goldfish_prebuilts_common+=$($commonRepo.Replace('\', '/'))")
+$target = '@goldfish//emulator:release'
+& $bazel @startup build @common --nobuild $target
+```
+
+`--nobuild` 只分析目标，仍可能下载依赖。实际编译还需要 [Windows ADK](https://learn.microsoft.com/windows-hardware/get-started/adk-install)
+的部署工具提供 `Include/dismapi.h` 和 `Lib/amd64/dismapi.lib`。
+[上游工具链](https://android.googlesource.com/platform/build/bazel/+/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/extensions/toolchain.bzl)
+允许这个目录缺失，分析通过后编译 `emulator-check` 才会报错。
+
+若已按上游默认位置安装 ADK，跳过下面的可选步骤。若依许可在独立临时目录中准备了这两个文件，
+保留上述相对路径，把 `$dism` 设成该目录的绝对路径。仅限专用目录，不要往已安装的 ADK 中写文件。
+此处的 Bazel 仓库名对应上面的快照。
+
+```powershell
+Copy-Item -LiteralPath 'build/bazel/toolchains/cc/windows_clang/dism_adk.BUILD' -Destination (Join-Path $dism 'BUILD.bazel')
+New-Item -ItemType File -Path (Join-Path $dism 'REPO.bazel') | Out-Null
+$common += "--override_repository=goldfish_build++toolchain+dism_adk=$dism"
+```
+
+先验证 Python 生成器和 WHPX 检查库，再编完整目标。每步检查退出码。
+
+```powershell
+& $bazel @startup build @common --config=release '@goldfish//emulator/libs/hardware_config:hw-config-gen' '@mesa3d//:generate_lvp_icd'
+& $bazel @startup build @common --config=release '@goldfish//emulator/launcher/emulator-check:whpx'
+& $bazel @startup build @common --config=release $target
+```
+
+本次用独立检出按需取了编译输入，验证了清单解析、链接和完整 Windows ZIP 构建，未全量同步所有项目。
+下面六个上游测试目标均通过。单测不启动真实游戏。
+
+```powershell
+$tests = @(
+    '@goldfish//emulator/libs/hardware_config:memory_config_test'
+    '@goldfish//emulator/launcher/launch_qemu:memory_device_test'
+    '@goldfish//emulator/launcher/launch_qemu:disk_drive_test'
+    '@goldfish//emulator/launcher:gpu_selection_test'
+    '@goldfish//emulator/libs/discovery:emulator_advertisement_test'
+    '@goldfish//emulator/plugin/netsim/grpc_transport:startup_chip_test'
+)
+& $bazel @startup test @common --config=release --test_output=errors @tests
+```
+
+上述快照的 [goldfish e5796de](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/)
+搭配 [QEMU e5999e0](https://android.googlesource.com/platform/external/qemu/+/e5999e05bcf002fbb49efe65942849d55b71488a/)
+和 [gfxstream 5c1c8f9](https://android.googlesource.com/platform/hardware/google/gfxstream/+/5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942/)。
+这些是源码调查的版本。测试官方预览包时另记 SDK 包名和构建号，以免混淆。
+
+## 在新引擎上核对 API 37 的 3 GiB 配置
+
+迁移目标是直接用新引擎搭配 API 37。经典引擎跑 API 37 仅作对照。
+用新的测试实例和独立数据盘，不要把新引擎指向日常实例。按[仓库约定](../../../AGENTS.md)使用测试根的私有 adb 端口，关机前先同步。
+
+官方预览包 `emulators;16969890` 配 Google APIs x86_64 的 `37.0_r08` 镜像，实测只传 `-memory 3072`
+会升到 4096 MiB。只设 `hw.ramSize=3072` 并传 `-lowram` 也会升到 4096 MiB。
+同时传 `-memory 3072 -lowram` 后，QEMU 收到 `-m 3072`，客体 `/proc/meminfo` 的 `MemTotal`
+从约 4,006,000 KiB 降到约 3,040,000 KiB，`hardware-qemu.ini` 却仍写 4096。
+[写硬件配置](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/libs/hardware_config/memory_config.cc#244)
+和[生成 QEMU 参数](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/launcher/launch_qemu/memory_device.cc#46)
+是两步。换构建后分别核对启动参数和客体实测值，再正常关机、冷启动复核。
+3 GiB 指客体内存。宿主进程的私有提交和工作集要单独量。
+
+本次自编的 `37.1.11-internal-developer` 用同一对参数也能以 3 GiB 启动。
+启动器会验证临时目录的所有者。如果日志指出父目录不受信任，给该进程的 `ANDROID_TMP`
+指定当前用户临时目录下全新的专用路径，让启动器自行创建。不要放宽共享目录的权限。
+
+和正式包比 CPU 时，先核对客体蓝牙状态。[管理器的首次开机设置](https://github.com/ModAVD/ModAVDManager/blob/3e78b687ed7486ff0fbe3e1f21d77b92e1acf162/internal/emu/firstboot.go#L81-L90)
+会关闭客体蓝牙。此次自编包用 `-no-netsim` 时，原始镜像开着蓝牙，蓝牙服务在桌面就占约一个逻辑核。
+在隔离的测试实例上复用这项设置后，同步、正常关机再冷启动测量。刚关闭蓝牙时，这个开销可能仍在。

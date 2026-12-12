@@ -1,0 +1,163 @@
+# Checking a public build of the next-generation emulator on Windows
+
+[简体中文](README.md) | **English**
+
+This directory supports the investigation in [#299](https://github.com/ModAVD/ModAVD/issues/299). Use a separate
+`emu-main-next` checkout. These files are independent of `build-sdk.ps1`, packaging and releases.
+The [test notes](https://github.com/ModAVD/ModAVD/issues/299#issuecomment-7657445596) track results and open questions.
+
+## Why a local manifest is needed
+
+On 2026-12-12, [AOSP manifest 120d664](https://android.googlesource.com/platform/manifest/+/120d664b6ff51738f70cefbed7fb87550183f758/default.xml)
+linked only `MODULE.bazel`, the lockfile, `.bazelrc` and `.bazelversion` from the build project into the checkout root.
+[build/bazel 3085c55](https://android.googlesource.com/platform/build/bazel/+/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/toplevel.MODULE.bazel)
+also references `//build/bzlmod:toolchain.MODULE.bazel` and `//:vendor.MODULE.bazel`.
+Even `bazel query` fails if the first include is missing.
+
+The [local manifest](emu-main-next.xml) adds four links to the same project. The root `BUILD.bazel` and `REPO.bazel`
+use the corresponding upstream `toplevel.*` files, `build/bzlmod` links to the upstream directory, and
+`vendor.MODULE.bazel` selects the [public AOSP module](https://android.googlesource.com/platform/build/bazel/+/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/bzlmod/aosp.MODULE.bazel).
+
+There are also two revision mismatches. The manifest selects `studio-main` for `tools/analytics-library`. That branch ends at
+[aaf1c00](https://android.googlesource.com/platform/tools/analytics-library/+/aaf1c002a05ed837069eb494db62aaf86d1accba/protos/src/main/proto/)
+and lacks `analytics_settings.proto`, `android_cli_stats.proto` and `model_registry.proto`.
+The [goldfish build rules](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/studio_stats.BUILD) require all three.
+The local manifest pins [29b3bf3](https://android.googlesource.com/platform/tools/analytics-library/+/29b3bf3920daf6c5574b3bf4a7c9001e8aecadde/)
+from build 17124834, the same build as goldfish.
+
+The [netsim client](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/plugin/netsim/grpc_transport/startup_chip.cc#54)
+uses `Chip.cellular_properties`, which is missing from [the prebuilt startup.proto](https://android.googlesource.com/platform/prebuilts/android-emulator-build/common/+/9a1433b8f1217e4f50f0c8c423dbbc3b167fd230/netsim/proto/netsim/startup.proto).
+The local manifest pins `tools/netsim` to [80f683d](https://android.googlesource.com/platform/tools/netsim/+/80f683d1787dc543c0a43483fd5e650fea2cd172/proto/netsim/startup.proto)
+for a protocol definition that retains the existing field numbers. Only these two projects change revisions.
+If upstream changes the original branches, `base-rev` makes repo stop. Recheck the revisions and links before proceeding.
+
+## Prepare a separate checkout
+
+Use a version of repo that supports [linkfile and base-rev under extend-project](https://gerrit.googlesource.com/git-repo/+/HEAD/docs/manifest-format.md)
+and a Git installation that can create symlinks. Preserve original bytes and symlinks from the first checkout.
+On Windows, check that `core.autocrlf=false`, `core.symlinks=true` and `core.longpaths=true` apply to this checkout.
+There is no need to change global settings.
+
+In PowerShell 7.2 or later, set `$next` to the absolute path of this tools directory. Start in a **new, empty directory**.
+Only copy the local manifest as written if all four links are still missing and both protocol mismatches remain.
+In an existing checkout, inspect the destinations
+first so that repo sync cannot replace local files.
+
+```powershell
+repo init -u https://android.googlesource.com/platform/manifest -b emu-main-next --platform=windows
+New-Item -ItemType Directory -Path .repo/local_manifests -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $next 'emu-main-next.xml') -Destination .repo/local_manifests/
+repo sync -c -j4
+& (Join-Path $next 'check-layout.ps1') -SourceRoot $PWD.Path
+```
+
+The [checker](check-layout.ps1) runs offline and only reads files. It checks the link targets and the presence of all five protocol files, then verifies
+the SHA-256 digests of the local Bazel registry's patches and overlays against each module's `source.json`.
+This snapshot reports Bazel 9.3.3, 8 links, 32 patches and 181 overlay files. Counts can change upstream.
+If a digest differs, check line endings and symlinks. Keep the registry digests intact.
+The checker does not verify installed toolchains or external downloads.
+
+## Stage the netsim protocol for this build
+
+Switching `tools/netsim` alone still leaves `mutable_cellular_properties` missing because Bazel reads the prebuilt
+repository by default. [stage-netsim.ps1](stage-netsim.ps1) verifies both files by SHA-256 and creates a temporary
+tree of links outside the checkout. Only `netsim/proto/netsim/startup.proto` points to the source version above.
+Do not write through the links. Set `$temp` to an absolute temporary directory or omit `-TempRoot` to use the
+[local configuration](../../README.en.md).
+
+```powershell
+$commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -TempRoot $temp
+```
+
+The netsim executables remain unchanged. Runtime checks use `-no-netsim` and do not establish cellular support.
+
+## Verify the build in stages
+
+Run Bazel from the checkout root. Set `$bazel` to the executable for the version in `.bazelversion`,
+and `$out` to a short absolute path for a separate temporary output directory. Long paths on Windows can prevent
+Bazel's generated Python programs from finding the interpreter or `encodings`. A junction can resolve back to the
+long path. These commands use the [AOSP configuration](https://android.googlesource.com/platform/build/bazel/+/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/base.bazelrc)
+and the host Visual Studio C++ Build Tools and Windows SDK. They preserve the upstream lockfile and download checks.
+This checkout was tested with MSVC 14.44.35207 and Windows SDK 10.0.26100.0.
+[Breakpad](https://android.googlesource.com/platform/external/google-breakpad/+/9d85e9d9d70ce17afe0f5581d62b737030e1777b/src/common/BUILD.bazel)
+also uses the DIA SDK and x64 ATL. A missing `atlbase.h` may only surface when compiling `dia_util.cc`.
+
+```powershell
+$startup = @('--nosystem_rc', '--nohome_rc', "--output_base=$out")
+$common = @('--config=aosp', '--lockfile_mode=error', '--symlink_prefix=/',
+            "--override_repository=goldfish_prebuilts_common+=$($commonRepo.Replace('\', '/'))")
+$target = '@goldfish//emulator:release'
+& $bazel @startup build @common --nobuild $target
+```
+
+`--nobuild` analyzes the target and may download dependencies. Compilation also needs `Include/dismapi.h`
+and `Lib/amd64/dismapi.lib` from the Deployment Tools in the [Windows ADK](https://learn.microsoft.com/windows-hardware/get-started/adk-install).
+The [upstream toolchain](https://android.googlesource.com/platform/build/bazel/+/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/extensions/toolchain.bzl)
+allows the directory to be missing during analysis. The failure shows up when compiling `emulator-check`.
+
+Skip this optional step if the ADK is installed at the location expected by upstream. If you have the two files
+under the ADK license in a dedicated temporary directory, preserve the relative paths above and set `$dism`
+to its absolute path. Only write to that temporary directory. Leave installed ADK files untouched.
+The Bazel repository name below is specific to this snapshot.
+
+```powershell
+Copy-Item -LiteralPath 'build/bazel/toolchains/cc/windows_clang/dism_adk.BUILD' -Destination (Join-Path $dism 'BUILD.bazel')
+New-Item -ItemType File -Path (Join-Path $dism 'REPO.bazel') | Out-Null
+$common += "--override_repository=goldfish_build++toolchain+dism_adk=$dism"
+```
+
+Check the Python generators and the WHPX check library before building the full target. Check each exit code.
+
+```powershell
+& $bazel @startup build @common --config=release '@goldfish//emulator/libs/hardware_config:hw-config-gen' '@mesa3d//:generate_lvp_icd'
+& $bazel @startup build @common --config=release '@goldfish//emulator/launcher/emulator-check:whpx'
+& $bazel @startup build @common --config=release $target
+```
+
+The test used a separate checkout with build inputs fetched as needed. It covered manifest parsing, link creation
+and a complete Windows ZIP build. A full sync of every project remains untested. All six upstream test targets below
+passed. These tests do not launch games.
+
+```powershell
+$tests = @(
+    '@goldfish//emulator/libs/hardware_config:memory_config_test'
+    '@goldfish//emulator/launcher/launch_qemu:memory_device_test'
+    '@goldfish//emulator/launcher/launch_qemu:disk_drive_test'
+    '@goldfish//emulator/launcher:gpu_selection_test'
+    '@goldfish//emulator/libs/discovery:emulator_advertisement_test'
+    '@goldfish//emulator/plugin/netsim/grpc_transport:startup_chip_test'
+)
+& $bazel @startup test @common --config=release --test_output=errors @tests
+```
+
+The source snapshot above pairs [goldfish e5796de](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/)
+with [QEMU e5999e0](https://android.googlesource.com/platform/external/qemu/+/e5999e05bcf002fbb49efe65942849d55b71488a/)
+and [gfxstream 5c1c8f9](https://android.googlesource.com/platform/hardware/google/gfxstream/+/5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942/).
+Record the SDK package name and build number separately when testing an official preview binary.
+
+## Verify 3 GiB on the new engine with API 37
+
+The migration targets the new engine and API 37 together. The classic engine with API 37 serves only as a control.
+Create a separate test AVD with its own data disk. Keep existing user instances on their original engine.
+Follow the [repository rules](../../../AGENTS.en.md) for private adb ports and sync before shutdown.
+
+With the official `emulators;16969890` preview and the Google APIs x86_64 `37.0_r08` image,
+`-memory 3072` alone was raised to 4096 MiB. Setting `hw.ramSize=3072` and passing only `-lowram` also resulted
+in 4096 MiB. Passing `-memory 3072 -lowram` together gave QEMU `-m 3072`, and the guest's
+`MemTotal` in `/proc/meminfo` fell from about 4,006,000 KiB to 3,040,000 KiB. Yet `hardware-qemu.ini`
+still showed 4096. [Writing the hardware configuration](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/libs/hardware_config/memory_config.cc#244)
+and [building the QEMU arguments](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/launcher/launch_qemu/memory_device.cc#46)
+are separate steps. When changing builds, check both the process arguments and guest memory, then repeat after
+a clean shutdown and cold boot. The 3 GiB setting describes guest RAM. Measure host private commit and working set separately.
+
+The local `37.1.11-internal-developer` build also booted with 3 GiB using the same two arguments.
+The launcher checks ownership of its temporary directory. If it reports an untrusted ancestor, set
+`ANDROID_TMP` for that process to a new, dedicated path in the current user's temporary directory.
+Let the launcher create it and keep permissions on shared directories intact.
+
+Check the guest's Bluetooth state before comparing CPU usage with the release build.
+[The manager's first-boot setup](https://github.com/ModAVD/ModAVDManager/blob/3e78b687ed7486ff0fbe3e1f21d77b92e1acf162/internal/emu/firstboot.go#L81-L90)
+turns off guest Bluetooth. In this build with `-no-netsim`, the stock image started with Bluetooth on.
+Its Bluetooth service used about one logical core even on the home screen. After applying that setting to
+an isolated test instance, sync, shut down cleanly and measure after a cold boot. CPU usage can stay high
+immediately after turning Bluetooth off.
