@@ -171,8 +171,9 @@ def signature_xattrs(path):
     if sys.platform != "darwin":
         return {}
     names = list_xattrs(path)
-    if any(n.startswith("com.apple.cs.") and n not in SIGNATURE_XATTRS for n in names):
-        fail("Unsupported code signature attributes: " + str(path))
+    unsupported = sorted(n for n in names if n.startswith("com.apple.cs.") and n not in SIGNATURE_XATTRS)
+    if unsupported:
+        fail(f"Unsupported code signature attributes: {path} ({unsupported!r})")
     result = {}
     for name in sorted(set(names) & SIGNATURE_XATTRS):
         value = get_xattr(path, name)

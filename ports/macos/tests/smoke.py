@@ -118,15 +118,16 @@ class Smoke:
                     "The checked-in license text has drifted from the Manager catalogue")
 
     def sign(self, path, deep=False):
-        if deep:
-            # A flat core bundle treats these top-level files as code. Use a single
-            # CodeDirectory so the update format can preserve their signature xattrs.
-            for name in ("NOTICE.txt", "NOTICE.csv", "source.properties"):
-                self.sign(path / name)
         # Sign inside out and reserve --deep for verification of the finished bundle.
         self.run("/usr/bin/codesign", "--force", "--digest-algorithm=sha256", "--sign", "-", path)
         flags = ("--deep",) if deep else ()
         self.run("/usr/bin/codesign", "--verify", *flags, "--strict", path)
+
+    def sign_core(self, core):
+        # A flat core bundle treats its top-level metadata as code.
+        for name in ("NOTICE.txt", "NOTICE.csv", "source.properties"):
+            self.sign(core / name)
+        self.sign(core, deep=True)
 
     def fixture_executable(self):
         source = self.work / "fixture.c"
@@ -233,7 +234,7 @@ class Smoke:
             "CFBundleExecutable": "emulator", "CFBundlePackageType": "BNDL"}))
         link = resources / "linked-class"
         link.symlink_to("X.class")
-        self.sign(core, deep=True)
+        self.sign_core(core)
         receipt = core.with_suffix(".json")
         files = {path.relative_to(core).as_posix(): digest(path)
                  for path in core.rglob("*") if path.is_file() and not path.is_symlink()}
@@ -384,11 +385,7 @@ class Smoke:
         core, receipt = self.core_fixture("quick", 38, executable)
         assembler.verify_receipt(core, json.loads(receipt.read_bytes())["files"])
         for path in assembler.entries(core):
-            try:
-                assembler.signature_xattrs(path)
-            except RuntimeError as error:
-                names = [n for n in assembler.list_xattrs(path) if n.startswith("com.apple.cs.")]
-                raise RuntimeError(f"{error} ({names})") from error
+            assembler.signature_xattrs(path)
         print("Synthetic core signatures, attributes and file receipt passed.", flush=True)
         assembler.manager_module().build_guest_payloads(self.manager, self.env)
         self.run("go", "test", "-count=1", "-run", "^TestProxyDaemon$", "./internal/guest", cwd=self.manager)
