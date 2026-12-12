@@ -5,6 +5,7 @@
 This directory supports the investigation in [#299](https://github.com/ModAVD/ModAVD/issues/299). Use a separate
 `emu-main-next` checkout. These files are independent of `build-sdk.ps1`, packaging and releases.
 The [test notes](https://github.com/ModAVD/ModAVD/issues/299#issuecomment-7657445596) track results and open questions.
+See the [same-host comparison](RESULTS.en.md) for the 3 and 6 GiB test conditions and per-run data for the release and API 37.
 
 ## Why a local manifest is needed
 

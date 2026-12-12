@@ -4,6 +4,7 @@
 
 供 [#299](https://github.com/ModAVD/ModAVD/issues/299) 调查使用。用单独的 `emu-main-next` 源码树。
 这里的文件不参与 `build-sdk.ps1`、组包或发版。运行结果和仍需验证的项目见[上机记录](https://github.com/ModAVD/ModAVD/issues/299#issuecomment-7657445596)。
+正式包和 API 37 的 3、6 GiB 测量条件与逐次数据见[同机对照](RESULTS.md)。
 
 ## 为什么需要本地清单
 
