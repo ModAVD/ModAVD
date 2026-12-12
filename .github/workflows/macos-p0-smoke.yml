@@ -97,6 +97,24 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
           uname -sm
 
+      # One-time integration check of this PR and the pinned QEMU change before dispatch is available.
+      - name: Checkout reviewed QEMU change
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 476 && github.head_ref == 'trivialhe/macos-p0-smoke-ci' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 5d2e10f3d8144e66690e5f8e401d32b0da205dd1
+          path: reviewed-qemu
+          fetch-depth: 5
+          persist-credentials: false
+
+      - name: Apply only the reviewed macOS delta for the integration test
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 476 && github.head_ref == 'trivialhe/macos-p0-smoke-ci' && github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          set -euo pipefail
+          git -C reviewed-qemu diff --binary 9bb3f1ecad882141e71ee46a760ab4107abed1b3 5d2e10f3d8144e66690e5f8e401d32b0da205dd1 -- ports/macos | git -C modavd apply --whitespace=error-all -
+          cd modavd
+          shasum -a 256 ports/macos/package.py ports/macos/tests/smoke.py ports/macos/release.py
+
       - name: Check the signed CLI, guest payloads and SDK receipts
         if: github.event_name == 'pull_request'
         run: |
@@ -107,7 +125,7 @@ jobs:
             --work-parent "$RUNNER_TEMP"
 
       - name: Exercise assembly, release and offline update
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.number == 476 && github.head_ref == 'trivialhe/macos-p0-smoke-ci' && github.event.pull_request.head.repo.full_name == github.repository)
         run: |
           set -euo pipefail
           python3 - "$RUNNER_TEMP" <<'PY'
