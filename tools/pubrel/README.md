@@ -67,7 +67,7 @@ python -I tools/pubrel/release_tools.py launcher-check --apk <正式 APK> --laun
 
 此检查读取固定提交的安卓清单和校验表，核对主仓里的 SHA-256。首次接收或更换 APK 时，另按独立仓 README 从该提交运行 `scripts/verify_release_apk.py`，核对签名证书并用开发密钥重编比对。整包沿用已核对的正式文件，不给桌面改号或重新签名。
 
-`release-chain.ps1` 接受 `-LauncherApk` 和 `-LauncherRepo`。打包阶段先核对桌面，再按源码提交、文件名和文件哈希判断能否复用上次的包。`release.ps1` 预检及组包时还核对管理器，并从桌面提交取 MIT 许可。旧授权模板中经审核的 µLauncher 条目会在输出中替换，原模板保持不变。遇到未知或混合条目时停止。
+`release-chain.ps1` 接受 `-LauncherApk` 和 `-LauncherRepo`。每次一开头（阶段之前、fetch 之前，`-DryRun` 也跑）就用同一个 `launcher-check` 预检桌面：两个键缺了、文件不存在或和固定的提交、校验和不符，都停在「preflight」并写明要补什么，不等做完前四个阶段才在打包停下。打包阶段再核对一遍，再按源码提交、文件名和文件哈希判断能否复用上次的包。`release.ps1` 预检及组包时还核对管理器，并从桌面提交取 MIT 许可。旧授权模板中经审核的 µLauncher 条目会在输出中替换，原模板保持不变。遇到未知或混合条目时停止。
 
 ## 发版
 
@@ -132,7 +132,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.
 | `merge-prep` | 等这些 PR 的检查过了，合并提交合（`gh pr merge --merge --match-head-commit`）；被权限或规则拦下就停，把命令交给人 |
 | `artifacts` | 每个这一版重发的组件出产物：管理器在发版分支头上本机 `build.ps1` + `mkzip`；截图库取那个提交的 `ci.yml`（`windows-libs` 产物，Linux、macOS 库的哈希从 posix 两个任务的日志取），要的任务没成功就 `gh run rerun --failed` 一次，还不行停下说是哪个任务（macOS 排不到编译机时可以 `-SkipExtrasAsset libmodavd_extras.dylib`，这一版不带它，清单写进 `SkipAssets`）；输入法用本机配置 `ImeKeyStore`、`ImeKeyAlias`、`ImeKeyPassFile` 调 `release-local.ps1 -SignOnly` 正式签名，没配就停。发版分支头上的 `release/<版本>.SHA256SUMS.txt` 和这次的产物不一样（或还没有）就在发版分支头上开 `release-files/<版本>` 写校验表和 `component-notes` 的说明、同步共享脚本，开 PR、等检查、合。之后只改了 `release/` 的提交，产物沿用 |
 | `changelog` | 在 `<WorkRoot>\ModAVD`（ModAVD 的 worktree，分支 `release-prep/<版本>`，从 upstream 的 `release/<X>.<Y>`，没有就从 main 头）跑 `collect-changelog.ps1`；输入法重签了就把哈希钉进 `config/components.SHA256SUMS.txt`；提交 |
-| `package` | 先核对桌面源码提交、APK 文件名和哈希，再用这个 worktree 的 `release.ps1` 打包，输出 `<WorkRoot>\package\<构建>-v<版本>`。输入（worktree 里 `package/`、`bridge/`、`prefetch/`、`scripts/`、`tools/pubrel/` 的树、组件发版分支头和 tag、各产物和 SDK 的哈希、社区版管理器）记成指纹：没变就不重打，任何一项变了（比如组件发版分支上改了更新说明）就重打，后面跟着重拼 |
+| `package` | 先核对桌面源码提交、APK 文件名和哈希，再用这个 worktree 的 `release.ps1` 打包，输出 `<WorkRoot>\package\<构建>-v<版本>`。输入（worktree 里 `package/`、`bridge/`、`prefetch/`、`scripts/`、`tools/pubrel/` 的树、组件发版分支头和 tag、各产物和 SDK 的哈希、许可证包 `LICENSES\` 下所有文件的内容和源码基准的 `SHA256SUMS-sources.txt`、社区版管理器）记成指纹：没变就不重打，任何一项变了（比如组件发版分支上改了更新说明）就重打，后面跟着重拼 |
 | `replay` | 本机配置 `SrcRoot` 下三个没有 remote 的源码仓库：新补丁目录从基准 `git am`，沿用的指上一版分支头；打 `v<版本>`；逐提交核树（对 `EmuSrc` 里编译时的提交）、最后的树、`Co-authored-by`、超过 100 MB 的文件 |
 | `issues` | 带 `0-pending-release` 的 issue 逐个从时间线找修它的、已合的 PR（ModAVD 和四个组件仓库，标题以「发版」开头的不算），找不到就在新补丁目录的提交说明里找 `ModAVD/ModAVD#N`；都找不到就停，写进 `-IssuesFile`（`@{ Issues = @( @{ Issue = 431; Prs = @(); Kind = 'keep'; Note = '…' } ) }`）再跑。写发布清单 `<WorkRoot>\publish-<版本>.psd1` |
 | `release-commit` | 打包带出的改动（`manifests/`、收录的 `incoming/`）一个提交；补丁系列、`BASE.md`、`release/<版本>.*`（含 `release-pr.ps1` 生成的 `issues.json`）一个提交。`BASE.md` 里有「发布前填写」就停：在 worktree 里写好（不用提交）再跑，写过的不会被盖掉 |
@@ -149,6 +149,7 @@ pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.45          # �
 pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.45 -Apply   # 照做（先确认一次，-Yes 不停）
 ```
 
+- 表的最后多一行只读的应用列表桌面：`config/launcher.json` 固定的版本和提交，以及 `-LauncherRepo`（或本机配置 `LauncherRepo`）里 `origin/main` 比固定提交多几个提交（不 fetch；没有克隆、读不到就照实写）。它有自己的版本序列、不在这里改，也不挡这一步。
 - 版本号按上面「版本号」一节算，`-Version` 可以覆盖。组件克隆取 `-ManagerRepo`、`-ExtrasRepo`、`-ImeRepo`、`-KernelsuRepo` 或本机配置，先 `git fetch upstream --tags`（`-NoFetch` 不取）。
 - 上次发布（组件仓库最大的 `vX.Y.Z` tag；KernelSU 是管理器 main 钉的那个 tag）以后 `upstream/main` 有新提交（合并提交不算）的就重发，没有就沿用。只改文档、CI 的提交也算：维护者要的就是「main 有新提交就跟着发」，表里列着标题，看一眼。
 - 管理器、截图库、输入法：`release/<X>.<Y>` 没有就在 main 头上建（`gh api`）；落后 main 时不快进（组织仓库的 `release/*` 规则只许经 PR 改），由改版本号的 PR 从 main 头开、带上 main 的新提交，这个 PR 用合并提交合（`gh pr merge --merge`），别 squash；在 `<WorkRoot>\<仓库>`（默认 `<TempRoot>\chain-<版本>`）开 worktree，分支 `release-prep/<版本>` 从 main 头，改版本号（`internal/buildinfo/buildinfo.go`、`CMakeLists.txt`、`ime/AndroidManifest.xml` 的 `versionName` 和 `versionCode = N*100+P`），提交，推到 fork（`origin`），开 PR 进 `release/<X>.<Y>`（标签 `enhancement`，正文 `Refs ModAVD/ModAVD#341`）。发版分支已经是这一版版本号的跳过；分支上有 main 没有的提交、版本号又不对的停下，人工处理。
