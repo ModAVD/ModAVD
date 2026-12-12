@@ -13,11 +13,11 @@ Content-Transfer-Encoding: 8bit
 拖动时预览这个点的位置，松开鼠标再写入草稿。已选中的步骤仍用
 “重新取点”修改。
 ---
- .../src/android/skin/qt/modavd-keymap-editor.cpp   | 138 ++++++++++++++-------
- 1 file changed, 90 insertions(+), 48 deletions(-)
+ .../src/android/skin/qt/modavd-keymap-editor.cpp   | 143 ++++++++++++++-------
+ 1 file changed, 95 insertions(+), 48 deletions(-)
 
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
-index 0b86f76deb..6ce3f93710 100644
+index 0b86f76deb..a2ecdd81df 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
 @@ -256,6 +256,8 @@ bool viewportMatches(const EmulatorQtWindow* window, const QJsonObject& profile)
@@ -93,7 +93,7 @@ index 0b86f76deb..6ce3f93710 100644
      QJsonArray mBindings;
      QString mSelected;
      bool mEditing = false;
-@@ -423,9 +438,11 @@ class KeymapEditor : public QDialog {
+@@ -423,9 +438,12 @@ class KeymapEditor : public QDialog {
 
     private:
      struct Drag {
@@ -103,10 +103,11 @@ index 0b86f76deb..6ce3f93710 100644
          const char* field;
 +        int step;
 +        QPointF start;
++        bool started = false;
      };
 
      QPushButton* button(QHBoxLayout* row, const QString& caption,
-@@ -447,7 +464,7 @@ class KeymapEditor : public QDialog {
+@@ -447,7 +465,7 @@ class KeymapEditor : public QDialog {
      void adaptProfile();
      void addControl(QString type);
      void addBinding(QJsonObject action, QJsonObject trigger = {});
@@ -115,7 +116,7 @@ index 0b86f76deb..6ce3f93710 100644
      void recordBinding();
      void deleteBinding();
      enum class StepChange { AddTap, AddWait, Pick, Up, Down, Remove };
-@@ -572,6 +589,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+@@ -572,6 +590,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
      body->addWidget(mBindings);
      connect(mBindings, &QListWidget::currentItemChanged, this,
              [this](QListWidgetItem* current) {
@@ -123,7 +124,7 @@ index 0b86f76deb..6ce3f93710 100644
                  mStep = 0;
                  if (!mPlacing.isEmpty()) mNotice->clear();
                  mPlacing.clear();
-@@ -606,6 +624,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+@@ -606,6 +625,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
      mSteps->setAccessibleName(ui("Sequence steps", "连续点按步骤"));
      stepRow->addWidget(mSteps, 1);
      connect(mSteps, &QComboBox::activated, this, [this](int index) {
@@ -131,7 +132,7 @@ index 0b86f76deb..6ce3f93710 100644
          mStep = index;
          mPlacing.clear();
          mNotice->clear();
-@@ -706,7 +725,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+@@ -706,7 +726,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
      setMinimumWidth(320);
      setTabOrder(mProfiles, mClone);
 
@@ -140,7 +141,7 @@ index 0b86f76deb..6ce3f93710 100644
      mWindow->installEventFilter(this);
      mWindow->containerWindow()->installEventFilter(this);
      connect(mWindow, &EmulatorQtWindow::keymapStatusChanged, this, [this] {
-@@ -765,6 +784,11 @@ void KeymapEditor::reloadDraft() {
+@@ -765,6 +785,11 @@ void KeymapEditor::reloadDraft() {
  }
 
  void KeymapEditor::reject() {
@@ -152,7 +153,7 @@ index 0b86f76deb..6ce3f93710 100644
      proceed([this] { closeToGuest(Rejected); });
  }
 
-@@ -963,8 +987,11 @@ void KeymapEditor::refreshCanvas() {
+@@ -963,8 +988,11 @@ void KeymapEditor::refreshCanvas() {
      const auto profile = selectedProfile(document);
      const bool show = (editing || mWindow->keymapHintsVisible()) &&
                        viewportMatches(mWindow, profile);
@@ -166,7 +167,7 @@ index 0b86f76deb..6ce3f93710 100644
                       editing ? mSelection : QString(), editing,
                       std::clamp(document.value("hintOpacity").toDouble(0.75), 0.0, 1.0), mStep);
  }
-@@ -1142,13 +1169,15 @@ void KeymapEditor::addBinding(QJsonObject action, QJsonObject trigger) {
+@@ -1142,13 +1170,15 @@ void KeymapEditor::addBinding(QJsonObject action, QJsonObject trigger) {
      updateBinding(updated);
  }
 
@@ -185,7 +186,7 @@ index 0b86f76deb..6ce3f93710 100644
      const QRect content = mCanvas->rect();
      const QPointF point = normalizedPoint(content, at);
      if (!mPlacing.isEmpty()) {
-@@ -1208,57 +1237,70 @@ void KeymapEditor::movePoint(QPointF at, bool released) {
+@@ -1208,57 +1238,74 @@ void KeymapEditor::movePoint(QPointF at, bool released) {
      }
 
      QJsonArray items = bindings();
@@ -216,7 +217,7 @@ index 0b86f76deb..6ce3f93710 100644
 -                    closestField = field;
 -                    closestBinding = i;
 +                    mDrag = Drag{items, i, field, step, at};
-                 }
++                }
 +            };
 +            if (action.value("type") == "sequence") {
 +                // Selected sequences use numbered steps and explicit point picking.
@@ -228,7 +229,7 @@ index 0b86f76deb..6ce3f93710 100644
 +                    if (step.value("type") != "tap") continue;
 +                    consider(step.value("point"), "point", j);
 +                    break;
-+                }
+                 }
 +            } else {
 +                for (const char* field : kHandleFields) consider(action.value(field), field);
              }
@@ -256,8 +257,12 @@ index 0b86f76deb..6ce3f93710 100644
 -                                 : point;
 -    action.insert(mDrag->field, pointJson(adjusted));
 +    if (mDrag->step >= 0) {
-+        // Clicking the label selects the tap without snapping it to the pointer.
-+        if ((at - mDrag->start).manhattanLength() >= QApplication::startDragDistance()) {
++        // Only use the distance threshold to start a drag, even if the pointer returns.
++        if (!mDrag->started &&
++            (at - mDrag->start).manhattanLength() >= QApplication::startDragDistance()) {
++            mDrag->started = true;
++        }
++        if (mDrag->started) {
 +            auto steps = action.value("steps").toArray();
 +            auto step = steps.at(mDrag->step).toObject();
 +            step.insert("point", pointJson(point));

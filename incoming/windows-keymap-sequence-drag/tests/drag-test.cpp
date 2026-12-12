@@ -155,6 +155,27 @@ void testDrag(QSize size) {
         CHECK(marked(first) && !marked(destination));
     }
 
+    // A cancelled drag must not turn the next click with slight motion into an edit.
+    const auto offset = first - QPointF(12, 0);
+    const auto nearby = offset + QPointF(2, 0);
+    list->setCurrentRow(1);
+    press(offset);
+    move(nearby);
+    release(nearby);
+    CHECK(list->currentRow() == 0 && !undo->isEnabled() && !save->isEnabled());
+
+    // Once dragging, returning inside the threshold still moves the first tap.
+    list->setCurrentRow(1);
+    press(offset);
+    move(destination);
+    move(nearby);
+    const auto leftEdge = nearby - QPointF(8, 0);
+    CHECK(marked(leftEdge) && !marked(destination));
+    release(nearby);
+    CHECK(marked(leftEdge) && undo->isEnabled() && save->isEnabled());
+    undo->click();
+    CHECK(!marked(leftEdge) && !undo->isEnabled() && !save->isEnabled());
+
     // Keyboard navigation during a drag must not commit to the previous selection.
     for (bool changeBinding : {true, false}) {
         list->setCurrentRow(1);
@@ -246,6 +267,7 @@ void testDrag(QSize size) {
 int main(int argc, char** argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QApplication app(argc, argv);
+    QApplication::setStartDragDistance(10);
     CHECK(argc == 2 && QFile::exists(QString::fromLocal8Bit(argv[1])));
     qputenv("MODAVD_KEYMAP_CLI", QFileInfo(QString::fromLocal8Bit(argv[1])).absoluteFilePath().toUtf8());
     testDrag({1280, 720});
