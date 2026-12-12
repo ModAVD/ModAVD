@@ -1,0 +1,524 @@
+From e7d5cb0d36060f7fd52b8f0de1846dcb8f130052 Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 19:01:46 +0800
+Subject: [PATCH] =?UTF-8?q?gles:=20=E6=B2=A1=E6=9C=89=E5=88=9D=E5=80=BC?=
+ =?UTF-8?q?=E7=9A=84=E7=BC=93=E5=86=B2=E5=8C=BA=E7=AD=89=E5=88=B0=E9=9C=80?=
+ =?UTF-8?q?=E8=A6=81=E6=97=B6=E5=86=8D=E5=88=86=E9=85=8D=E5=AE=BF=E4=B8=BB?=
+ =?UTF-8?q?=E5=89=AF=E6=9C=AC?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+glBufferData 收到空指针时丢弃原副本，只记录大小、用途和待转换范围。
+绑定顶点偏移不读数据。首次局部写入或 CPU 读取时，多个共享上下文
+只建立一份副本。快照仍优先读取 GPU，映射失败且没有副本时分块写零。
+---
+ host/gl/glestranslator/common/gles_buffer.cpp | 92 +++++++++++++------
+ .../gl/glestranslator/common/gles_context.cpp | 83 +++++++++++------
+ .../gl/glestranslator/common/gles_pointer.cpp |  7 +-
+ .../common/include/common/gles_buffer.h       | 10 +-
+ .../common/include/common/gles_context.h      |  4 +-
+ .../gles_cm/gles_cm_context.cpp               | 29 +++---
+ .../gl/glestranslator/gles_cm/gles_cm_imp.cpp |  4 +-
+ .../gles_v2/gles_v2_context.cpp               | 15 +--
+ .../gl/glestranslator/gles_v2/gles_v2_imp.cpp |  4 +-
+ 9 files changed, 154 insertions(+), 94 deletions(-)
+
+diff --git a/host/gl/glestranslator/common/gles_buffer.cpp b/host/gl/glestranslator/common/gles_buffer.cpp
+index 19b506fdc..75426c1ae 100644
+--- a/host/gl/glestranslator/common/gles_buffer.cpp
++++ b/host/gl/glestranslator/common/gles_buffer.cpp
+@@ -16,32 +16,54 @@
+ #include <common/gles_buffer.h>
+ #include <common/gles_context.h>
+ #include <string.h>
+-#include <limits.h>
++#include <algorithm>
++#include <stdlib.h>
++#include <new>
+ 
+-bool  GLESbuffer::setBuffer(GLuint size,GLuint usage,const GLvoid* data) {
++bool GLESbuffer::setBuffer(GLuint size, GLuint usage, const GLvoid* data) {
++    std::lock_guard<std::mutex> lock(m_dataLock);
++    // A null initial value only defines the GPU store. Do not keep the
++    // previous CPU copy across glBufferData, even for the same size.
++    if (!data || !size) {
++        releaseData();
++    } else {
++        if (!m_data || size != m_size) {
++            auto* next = new (std::nothrow) unsigned char[size];
++            if (!next) return false;
++            releaseData();
++            m_data = next;
++        }
++        memcpy(m_data, data, size);
++    }
+     m_size = size;
+     m_usage = usage;
+-    if(m_data) {
+-        delete [] m_data;
+-        m_data = NULL;
+-    }
+-    m_data = new unsigned char[size];
+-    if(m_data) {
+-        if(data) {
+-            memcpy(m_data,data,size);
+-        }
+-        m_conversionManager.clear();
+-        m_conversionManager.addRange(Range(0,m_size));
+-        return true;
++    m_conversionManager.clear();
++    m_conversionManager.addRange(Range(0, m_size));
++    return true;
++}
++
++unsigned char* GLESbuffer::ensureDataLocked() {
++    // Let the allocator provide zeroed pages. Explicitly clearing the
++    // entire shadow here can make even a small sub-update touch every page.
++    if (!m_data && m_size) {
++        m_data = static_cast<unsigned char*>(::calloc(m_size, 1));
++        m_callocShadow = m_data != nullptr;
+     }
+-    return false;
++    return m_data;
+ }
+ 
+-bool  GLESbuffer::setSubBuffer(GLuint offset, GLuint size, const GLvoid* data) {
+-    if (UINT_MAX - offset < size) return false;
+-    if(offset + size > m_size) return false;
+-    memcpy(m_data+offset,data,size);
+-    m_conversionManager.addRange(Range(offset,size));
++GLvoid* GLESbuffer::getData() {
++    std::lock_guard<std::mutex> lock(m_dataLock);
++    return ensureDataLocked();
++}
++
++bool GLESbuffer::setSubBuffer(GLuint offset, GLuint size, const GLvoid* data) {
++    std::lock_guard<std::mutex> lock(m_dataLock);
++    if (offset > m_size || size > m_size - offset) return false;
++    if (!size) return true;
++    if (!data || !ensureDataLocked()) return false;
++    memcpy(m_data + offset, data, size);
++    m_conversionManager.addRange(Range(offset, size));
+     m_conversionManager.merge();
+     return true;
+ }
+@@ -51,10 +73,18 @@ void  GLESbuffer::getConversions(const RangeList& rIn,RangeList& rOut) {
+         rOut.merge();
+ }
+ 
+-GLESbuffer::~GLESbuffer() {
+-    if(m_data) {
+-        delete [] m_data;
++void GLESbuffer::releaseData() {
++    if (m_callocShadow) {
++        ::free(m_data);
++        m_callocShadow = false;
++    } else {
++        delete[] m_data;
+     }
++    m_data = nullptr;
++}
++
++GLESbuffer::~GLESbuffer() {
++    releaseData();
+ }
+ 
+ GLESbuffer::GLESbuffer(gfxstream::Stream* stream) : ObjectData(stream) {
+@@ -89,7 +119,6 @@ void GLESbuffer::onSave(gfxstream::Stream* stream,
+         dispatcher.glBindBuffer(GL_ARRAY_BUFFER, globalName);
+         void * data = dispatcher.glMapBufferRange(GL_ARRAY_BUFFER, 0,
+                     m_size, GL_MAP_READ_BIT);
+-        assert(data);
+         // BUG: 68051848
+         // It is supposed to be fixed, but for safety we keep the fallback path
+         // here.
+@@ -102,8 +131,19 @@ void GLESbuffer::onSave(gfxstream::Stream* stream,
+         }
+         dispatcher.glBindBuffer(GL_ARRAY_BUFFER, prevBuffer);
+     }
+-    if (!mapSuccess) {
+-        stream->write(m_data, m_size);
++    if (!mapSuccess && m_size) {
++        std::lock_guard<std::mutex> lock(m_dataLock);
++        if (m_data) {
++            stream->write(m_data, m_size);
++        } else {
++            // Keep the snapshot layout without allocating a full shadow.
++            static constexpr unsigned char zeros[4096] = {};
++            for (size_t left = m_size; left;) {
++                const size_t n = (std::min)(left, sizeof(zeros));
++                stream->write(zeros, n);
++                left -= n;
++            }
++        }
+     }
+ 
+     // TODO: m_conversionManager
+diff --git a/host/gl/glestranslator/common/gles_context.cpp b/host/gl/glestranslator/common/gles_context.cpp
+index 2e3dc5f37..7064d4a2f 100644
+--- a/host/gl/glestranslator/common/gles_context.cpp
++++ b/host/gl/glestranslator/common/gles_context.cpp
+@@ -964,19 +964,19 @@ ObjectDataPtr GLEScontext::loadObject(NamedObjectType type,
+     }
+ }
+ 
+-const GLvoid* GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsizei stride,const GLvoid* data, GLsizei dataSize, bool normalize, bool isInt) {
++void GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsizei stride,const GLvoid* data, GLsizei dataSize, bool normalize, bool isInt) {
+     GLuint bufferName = m_arrayBuffer;
+     GLESpointer* glesPointer = nullptr;
+ 
+     if (m_currVaoState.it->second.legacy) {
+         auto vertexAttrib = m_currVaoState.find(arrType);
+         if (vertexAttrib == m_currVaoState.end()) {
+-            return nullptr;
++            return;
+         }
+         glesPointer = m_currVaoState[arrType];
+     } else {
+         uint32_t attribIndex = (uint32_t)arrType;
+-        if (attribIndex >= kMaxVertexAttributes) return nullptr;
++        if (attribIndex >= kMaxVertexAttributes) return;
+         glesPointer = m_currVaoState.attribInfo().data() + (uint32_t)arrType;
+     }
+ 
+@@ -985,7 +985,7 @@ const GLvoid* GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsi
+         ObjectDataPtr vboObj = m_shareGroup->getObjectDataPtr(
+                 NamedObjectType::VERTEXBUFFER, bufferName);
+         if (!vboObj) {
+-            return nullptr;
++            return;
+         }
+         GLESbuffer* vbo = static_cast<GLESbuffer*>(vboObj.get());
+         if(offset >= vbo->getSize() || ((int)(vbo->getSize() - offset) < size)) {
+@@ -993,15 +993,14 @@ const GLvoid* GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsi
+             GFXSTREAM_ERROR("Warning: Invalid pointer offset %u, arrType %d, type %d", offset,
+                             arrType, type);
+ #endif
+-            return nullptr;
++            return;
+         }
+ 
++        // Binding an offset does not require CPU access to the buffer.
+         glesPointer->setBuffer(size,type,stride,std::move(vboObj),bufferName,offset,normalize, isInt);
+-
+-        return  static_cast<const unsigned char*>(vbo->getData()) +  offset;
++        return;
+     }
+     glesPointer->setArray(size,type,stride,data,dataSize,normalize,isInt);
+-    return glesPointer->getArrayData();
+ }
+ 
+ void GLEScontext::enableArr(GLenum arr,bool enable) {
+@@ -1481,14 +1480,26 @@ GLuint GLEScontext::getIndexedBuffer(GLenum target, GLuint index) {
+ }
+ 
+ 
+-GLvoid* GLEScontext::getBindedBuffer(GLenum target) {
+-    GLuint bufferName = getBuffer(target);
+-    if(!bufferName) return NULL;
+-
+-    GLESbuffer* vbo = static_cast<GLESbuffer*>(
+-            m_shareGroup
+-                    ->getObjectData(NamedObjectType::VERTEXBUFFER, bufferName));
+-    return vbo->getData();
++const unsigned char* GLEScontext::getIndexData(GLsizei count, GLenum type, const GLvoid* indices) {
++    auto obj = m_shareGroup->getObjectDataPtr(NamedObjectType::VERTEXBUFFER,
++                                             getBuffer(GL_ELEMENT_ARRAY_BUFFER));
++    auto* vbo = static_cast<GLESbuffer*>(obj.get());
++    const uint64_t offset = SafeUIntFromPointer(indices);
++    const uint64_t indexSize = type == GL_UNSIGNED_BYTE ? 1 : (type == GL_UNSIGNED_SHORT ? 2 : 4);
++    // Validate before materializing a shadow. Only a valid, nonempty
++    // buffer can fail here because it ran out of memory.
++    if (!vbo || !vbo->getSize() || vbo->getSize() > INT32_MAX ||
++        offset > vbo->getSize() || count < 0 ||
++        static_cast<uint64_t>(count) * indexSize > vbo->getSize() - offset) {
++        setGLerror(GL_INVALID_OPERATION);
++        return nullptr;
++    }
++    auto* data = static_cast<const unsigned char*>(vbo->getData());
++    if (!data) {
++        setGLerror(GL_OUT_OF_MEMORY);
++        return nullptr;
++    }
++    return data + offset;
+ }
+ 
+ void GLEScontext::getBufferSize(GLenum target,GLint* param) {
+@@ -1513,22 +1524,36 @@ void GLEScontext::getBufferUsage(GLenum target,GLint* param) {
+ }
+ 
+ bool GLEScontext::setBufferData(GLenum target,GLsizeiptr size,const GLvoid* data,GLenum usage) {
+-    GLuint bufferName = getBuffer(target);
+-    if(!bufferName) return false;
+-    GLESbuffer* vbo = static_cast<GLESbuffer*>(
+-            m_shareGroup
+-                    ->getObjectData(NamedObjectType::VERTEXBUFFER, bufferName));
+-    return vbo->setBuffer(size,usage,data);
++    auto obj = m_shareGroup->getObjectDataPtr(NamedObjectType::VERTEXBUFFER, getBuffer(target));
++    auto* vbo = static_cast<GLESbuffer*>(obj.get());
++    if (!vbo) {
++        setGLerror(GL_INVALID_OPERATION);
++        return false;
++    }
++    if (!vbo->setBuffer(size, usage, data)) {
++        setGLerror(GL_OUT_OF_MEMORY);
++        return false;
++    }
++    return true;
+ }
+ 
+ bool GLEScontext::setBufferSubData(GLenum target,GLintptr offset,GLsizeiptr size,const GLvoid* data) {
+-
+-    GLuint bufferName = getBuffer(target);
+-    if(!bufferName) return false;
+-    GLESbuffer* vbo = static_cast<GLESbuffer*>(
+-            m_shareGroup
+-                    ->getObjectData(NamedObjectType::VERTEXBUFFER, bufferName));
+-    return vbo->setSubBuffer(offset,size,data);
++    auto obj = m_shareGroup->getObjectDataPtr(NamedObjectType::VERTEXBUFFER, getBuffer(target));
++    auto* vbo = static_cast<GLESbuffer*>(obj.get());
++    if (!vbo) {
++        setGLerror(GL_INVALID_OPERATION);
++        return false;
++    }
++    if (offset < 0 || size < 0 || offset > vbo->getSize() ||
++        size > vbo->getSize() - offset || (size && !data)) {
++        setGLerror(GL_INVALID_VALUE);
++        return false;
++    }
++    if (!vbo->setSubBuffer(offset, size, data)) {
++        setGLerror(GL_OUT_OF_MEMORY);
++        return false;
++    }
++    return true;
+ }
+ 
+ void GLEScontext::setViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+diff --git a/host/gl/glestranslator/common/gles_pointer.cpp b/host/gl/glestranslator/common/gles_pointer.cpp
+index 5776a0b26..9dc61656e 100644
+--- a/host/gl/glestranslator/common/gles_pointer.cpp
++++ b/host/gl/glestranslator/common/gles_pointer.cpp
+@@ -35,10 +35,9 @@ const GLvoid* GLESpointer::getArrayData() const {
+ }
+ 
+ GLvoid* GLESpointer::getBufferData() const {
+-    return m_buffer
+-                   ? static_cast<unsigned char*>(m_buffer->getData()) +
+-                             m_buffOffset
+-                   : nullptr;
++    if (!m_buffer || m_buffOffset >= m_buffer->getSize()) return nullptr;
++    auto* data = static_cast<unsigned char*>(m_buffer->getData());
++    return data ? data + m_buffOffset : nullptr;
+ }
+ 
+ const GLfloat* GLESpointer::getValues() const {
+diff --git a/host/gl/glestranslator/common/include/common/gles_buffer.h b/host/gl/glestranslator/common/include/common/gles_buffer.h
+index 3259e1240..8cddcb9f5 100644
+--- a/host/gl/glestranslator/common/include/common/gles_buffer.h
++++ b/host/gl/glestranslator/common/include/common/gles_buffer.h
+@@ -17,6 +17,7 @@
+ #define GLES_BUFFER_H
+ 
+ #include "render-utils/stream.h"
++#include <mutex>
+ #include <stdio.h>
+ #include <GLES/gl.h>
+ #include <common/object_data.h>
+@@ -32,7 +33,7 @@ public:
+                 const getGlobalName_t& getGlobalName) override;
+    GLuint getSize(){return m_size;};
+    GLuint getUsage(){return m_usage;};
+-   GLvoid* getData(){ return m_data;}
++   GLvoid* getData();
+    bool  setBuffer(GLuint size,GLuint usage,const GLvoid* data);
+    bool  setSubBuffer(GLuint offset, GLuint size, const GLvoid* data);
+    void  getConversions(const RangeList& rIn,RangeList& rOut);
+@@ -42,11 +43,18 @@ public:
+    ~GLESbuffer();
+ 
+ private:
++    unsigned char* ensureDataLocked();
++    void releaseData();
++    // A shared buffer can be read for the first time by multiple contexts.
++    // As before, callers must synchronize use of the returned bytes with
++    // mutations of the buffer.
++    mutable std::mutex m_dataLock;
+     GLuint         m_size = 0;
+     GLuint         m_usage = GL_STATIC_DRAW;
+     unsigned char* m_data = nullptr;
+     RangeList      m_conversionManager;
+     bool           m_wasBound = false;
++    bool           m_callocShadow = false;
+ };
+ 
+ #endif
+diff --git a/host/gl/glestranslator/common/include/common/gles_context.h b/host/gl/glestranslator/common/include/common/gles_context.h
+index 0f09cd233..4bc5688db 100644
+--- a/host/gl/glestranslator/common/include/common/gles_context.h
++++ b/host/gl/glestranslator/common/include/common/gles_context.h
+@@ -276,7 +276,7 @@ public:
+     void setVAOEverBound();
+     GLuint getVertexArrayObject() const;
+     bool vertexAttributesBufferBacked();
+-    const GLvoid* setPointer(GLenum arrType,GLint size,GLenum type,GLsizei stride,const GLvoid* data, GLsizei dataSize, bool normalize = false, bool isInt = false);
++    void setPointer(GLenum arrType,GLint size,GLenum type,GLsizei stride,const GLvoid* data, GLsizei dataSize, bool normalize = false, bool isInt = false);
+     virtual const GLESpointer* getPointer(GLenum arrType);
+     virtual void setupArraysPointers(GLESConversionArrays& fArrs,GLint first,GLsizei count,GLenum type,const GLvoid* indices,bool direct, bool* needEnablingPostDraw) = 0;
+ 
+@@ -296,7 +296,7 @@ public:
+     virtual void unbindBuffer(GLuint buffer);
+     bool isBuffer(GLuint buffer);
+     bool isBindedBuffer(GLenum target);
+-    GLvoid* getBindedBuffer(GLenum target);
++    const unsigned char* getIndexData(GLsizei count, GLenum type, const GLvoid* indices);
+     GLuint getBuffer(GLenum target);
+     virtual GLuint getIndexedBuffer(GLenum target, GLuint index);
+     void getBufferSize(GLenum target,GLint* param);
+diff --git a/host/gl/glestranslator/gles_cm/gles_cm_context.cpp b/host/gl/glestranslator/gles_cm/gles_cm_context.cpp
+index 87654b069..36ce7966c 100644
+--- a/host/gl/glestranslator/gles_cm/gles_cm_context.cpp
++++ b/host/gl/glestranslator/gles_cm/gles_cm_context.cpp
+@@ -1890,11 +1890,12 @@ bool GLEScmContext::validateArraysForDraw(GLint first, GLsizei count, bool isInd
+         return false;
+     }
+ 
++    GLenum pointerError = GL_INVALID_OPERATION;
+     auto validatePointer = [&](GLESpointer* p) -> bool {
+         if (!p || !p->isEnable()) {
+             return true;
+         }
+-        if (p->getData() == nullptr || p->getSize() <= 0) {
++        if (p->getSize() <= 0) {
+             return false;
+         }
+         uint64_t elemBytes = static_cast<uint64_t>(p->getSize()) * sGles1DataTypeSize(p->getType());
+@@ -1904,7 +1905,12 @@ bool GLEScmContext::validateArraysForDraw(GLint first, GLsizei count, bool isInd
+             return false;
+         }
+         bool hasCapacityLimit = p->getAttribType() != GLESpointer::ARRAY || p->getDataCapacity() > 0;
+-        return !hasCapacityLimit || neededBytes <= p->getDataCapacity();
++        if (hasCapacityLimit && neededBytes > p->getDataCapacity()) return false;
++        if (p->getData()) return true;
++        if (p->getAttribType() == GLESpointer::BUFFER && p->getDataCapacity()) {
++            pointerError = GL_OUT_OF_MEMORY;
++        }
++        return false;
+     };
+ 
+     const GLenum kFixedArrays[] = {
+@@ -1916,7 +1922,7 @@ bool GLEScmContext::validateArraysForDraw(GLint first, GLsizei count, bool isInd
+     for (GLenum arrId : kFixedArrays) {
+         auto it = m_currVaoState.find(arrId);
+         if (it != m_currVaoState.end() && !validatePointer(it->second)) {
+-            setGLerror(GL_INVALID_OPERATION);
++            setGLerror(pointerError);
+             return false;
+         }
+     }
+@@ -1924,13 +1930,13 @@ bool GLEScmContext::validateArraysForDraw(GLint first, GLsizei count, bool isInd
+     if (m_coreProfileEngine) {
+         auto it = m_currVaoState.find(GL_TEXTURE_COORD_ARRAY);
+         if (it != m_currVaoState.end() && !validatePointer(it->second)) {
+-            setGLerror(GL_INVALID_OPERATION);
++            setGLerror(pointerError);
+             return false;
+         }
+     } else if (m_texCoords) {
+         for (int i = 0; i < kMaxTextureUnits; ++i) {
+             if (!validatePointer(&m_texCoords[i])) {
+-                setGLerror(GL_INVALID_OPERATION);
++                setGLerror(pointerError);
+                 return false;
+             }
+         }
+@@ -2003,17 +2009,8 @@ void GLEScmContext::drawElements(GLenum mode, GLsizei count, GLenum type, const
+     drawValidate();
+ 
+     if(isBindedBuffer(GL_ELEMENT_ARRAY_BUFFER)) { // if vbo is binded take the indices from the vbo
+-        const unsigned char* buf = static_cast<unsigned char *>(getBindedBuffer(GL_ELEMENT_ARRAY_BUFFER));
+-        GLint iboSize = 0;
+-        getBufferSize(GL_ELEMENT_ARRAY_BUFFER, &iboSize);
+-        uint64_t offset = SafeUIntFromPointer(indices);
+-        uint64_t indexSize = (type == GL_UNSIGNED_BYTE) ? 1 : (type == GL_UNSIGNED_SHORT ? 2 : 4);
+-        if (!buf || iboSize < 0 || offset > static_cast<uint64_t>(iboSize) ||
+-            static_cast<uint64_t>(count) * indexSize > static_cast<uint64_t>(iboSize) - offset) {
+-            setGLerror(GL_INVALID_OPERATION);
+-            return;
+-        }
+-        indices = buf + offset;
++        indices = getIndexData(count, type, indices);
++        if (!indices) return;
+     } else if (!indices) {
+         setGLerror(GL_INVALID_OPERATION);
+         return;
+diff --git a/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp b/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp
+index 8d97d9aba..fe17c8b87 100644
+--- a/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp
++++ b/host/gl/glestranslator/gles_cm/gles_cm_imp.cpp
+@@ -531,7 +531,7 @@ GL_API void GL_APIENTRY  glBufferData( GLenum target, GLsizeiptr size, const GLv
+     GLES_CM_TRACE()
+     SET_ERROR_IF(!GLEScmValidate::bufferTarget(target),GL_INVALID_ENUM);
+     SET_ERROR_IF(!ctx->isBindedBuffer(target),GL_INVALID_OPERATION);
+-    ctx->setBufferData(target,size,data,usage);
++    if (!ctx->setBufferData(target, size, data, usage)) return;
+     ctx->dispatcher().glBufferData(target, size, data, usage);
+ }
+ 
+@@ -540,7 +540,7 @@ GL_API void GL_APIENTRY  glBufferSubData( GLenum target, GLintptr offset, GLsize
+     GLES_CM_TRACE()
+     SET_ERROR_IF(!ctx->isBindedBuffer(target),GL_INVALID_OPERATION);
+     SET_ERROR_IF(!GLEScmValidate::bufferTarget(target),GL_INVALID_ENUM);
+-    SET_ERROR_IF(!ctx->setBufferSubData(target,offset,size,data),GL_INVALID_VALUE);
++    if (!ctx->setBufferSubData(target, offset, size, data)) return;
+     ctx->dispatcher().glBufferSubData(target, offset, size, data);
+ }
+ 
+diff --git a/host/gl/glestranslator/gles_v2/gles_v2_context.cpp b/host/gl/glestranslator/gles_v2/gles_v2_context.cpp
+index 8a2028a57..f71df9f6a 100644
+--- a/host/gl/glestranslator/gles_v2/gles_v2_context.cpp
++++ b/host/gl/glestranslator/gles_v2/gles_v2_context.cpp
+@@ -542,18 +542,9 @@ void GLESv2Context::drawWithEmulations(
+     if (needClientVBOSetup && needAtt0PreDrawValidation() && count > 0) {
+         if (isIndexed) {
+             if (isBindedBuffer(GL_ELEMENT_ARRAY_BUFFER)) {
+-                const unsigned char* buf =
+-                    static_cast<const unsigned char*>(getBindedBuffer(GL_ELEMENT_ARRAY_BUFFER));
+-                GLint iboSize = 0;
+-                getBufferSize(GL_ELEMENT_ARRAY_BUFFER, &iboSize);
+-                uint64_t offset = SafeUIntFromPointer(indices);
+-                uint64_t bpv = (type == GL_UNSIGNED_BYTE) ? 1 : (type == GL_UNSIGNED_SHORT ? 2 : 4);
+-                if (!buf || iboSize < 0 || offset > static_cast<uint64_t>(iboSize) ||
+-                    static_cast<uint64_t>(count) * bpv > static_cast<uint64_t>(iboSize) - offset) {
+-                    setGLerror(GL_INVALID_OPERATION);
+-                    return;
+-                }
+-                att0Count = static_cast<uint64_t>(findMaxIndex(count, type, buf + offset)) + 1;
++                const auto* data = getIndexData(count, type, indices);
++                if (!data) return;
++                att0Count = static_cast<uint64_t>(findMaxIndex(count, type, data)) + 1;
+             } else {
+                 if (!indices) {
+                     setGLerror(GL_INVALID_OPERATION);
+diff --git a/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp b/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp
+index 6b9ecf0a8..795d28607 100644
+--- a/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp
++++ b/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp
+@@ -819,7 +819,7 @@ GL_APICALL void  GL_APIENTRY glBufferData(GLenum target, GLsizeiptr size, const
+     SET_ERROR_IF(!GLESv2Validate::bufferTarget(ctx, target), GL_INVALID_ENUM);
+     SET_ERROR_IF(!ctx->isBindedBuffer(target),GL_INVALID_OPERATION);
+     SET_ERROR_IF(!GLESv2Validate::bufferUsage(ctx, usage), GL_INVALID_ENUM);
+-    ctx->setBufferData(target,size,data,usage);
++    if (!ctx->setBufferData(target, size, data, usage)) return;
+     ctx->dispatcher().glBufferData(target, size, data, usage);
+ }
+ 
+@@ -827,7 +827,7 @@ GL_APICALL void  GL_APIENTRY glBufferSubData(GLenum target, GLintptr offset, GLs
+     GET_CTX();
+     SET_ERROR_IF(!GLESv2Validate::bufferTarget(ctx, target), GL_INVALID_ENUM);
+     SET_ERROR_IF(!ctx->isBindedBuffer(target),GL_INVALID_OPERATION);
+-    SET_ERROR_IF(!ctx->setBufferSubData(target,offset,size,data),GL_INVALID_VALUE);
++    if (!ctx->setBufferSubData(target, offset, size, data)) return;
+     ctx->dispatcher().glBufferSubData(target, offset, size, data);
+ }
+ 
