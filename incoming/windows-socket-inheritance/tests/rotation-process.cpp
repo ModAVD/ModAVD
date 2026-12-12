@@ -20,7 +20,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         HANDLE original = reinterpret_cast<HANDLE>(app.arguments()[2].toULongLong());
-        bool inherited = CompareObjectHandles(original, probe);
+        // OpenEventW itself can reuse the missing handle's slot.
+        bool inherited = original != probe && CompareObjectHandles(original, probe);
         CloseHandle(probe);
         std::fprintf(stderr, "err");
         return inherited || std::getchar() != 'x' || std::putchar('y') != 'y';
