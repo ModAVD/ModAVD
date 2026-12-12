@@ -47,7 +47,8 @@ do {
         $row = @($window.FindAll([Windows.Automation.TreeScope]::Descendants, $buttons) |
             ForEach-Object { $_.Current.BoundingRectangle } |
             Where-Object { !$_.IsEmpty -and $_.Top -lt $frame.Top + 60 })
-        if ($row.Count -ge 3) {
+        # Windows can place the frame between querying it and the buttons.
+        if ($row.Count -ge 3 -and $window.Current.BoundingRectangle -eq $frame) {
             foreach ($button in $row) {
                 if (!$frame.Contains($button)) { throw "Button outside frame - $button" }
             }

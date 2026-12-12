@@ -1,6 +1,6 @@
-From 0950d3934fc2a89947e7850703f87ee9ef7a8f90 Mon Sep 17 00:00:00 2001
+From fd6d9669b69b879766c789310817dc7571924354 Mon Sep 17 00:00:00 2001
 From: jinghero <44921326+jinghero@users.noreply.github.com>
-Date: Sat, 12 Dec 2026 11:39:25 +0800
+Date: Sat, 12 Dec 2026 12:36:35 +0800
 Subject: [PATCH] =?UTF-8?q?windows:=20=E7=AB=96=E5=B1=8F=E5=AE=9E=E4=BE=8B?=
  =?UTF-8?q?=E4=BB=8E=E7=AC=AC=E4=B8=80=E6=AC=A1=E6=98=BE=E7=A4=BA=E7=AA=97?=
  =?UTF-8?q?=E5=8F=A3=E8=B5=B7=E5=B0=B1=E7=AB=96=E6=8E=92?=
@@ -14,11 +14,29 @@ Content-Transfer-Encoding: 8bit
 
 Refs ModAVD/ModAVD#421
 ---
- .../android/skin/qt/emulator-qt-window.cpp    | 43 ++++++++++++++++---
- 1 file changed, 38 insertions(+), 5 deletions(-)
+ .../android/skin/qt/emulator-container.cpp    |  5 ++
+ .../android/skin/qt/emulator-qt-window.cpp    | 73 +++++++++++++++++--
+ .../src/android/skin/qt/emulator-qt-window.h  |  4 +
+ 3 files changed, 75 insertions(+), 7 deletions(-)
 
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+index b588c4493c..fca0d9077f 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+@@ -117,6 +117,11 @@ static WindowsLeanFrame::Geometry leanFrameGeometry(
+     // The guest screen widget has the guest's shape, scaled.
+     if (window->width() > 0 && window->height() > 0) {
+         g.guestAspect = static_cast<double>(window->width()) / window->height();
++        // A drag during boot sizes the portrait frame, not the wide
++        // animation temporarily letterboxed inside it.
++        if (window->hasPortraitBootFrame() && g.guestAspect > 1.0) {
++            g.guestAspect = 1.0 / g.guestAspect;
++        }
+     }
+     const QSize minGuest =
+             container->minimumSize() - ToolWindow::windowChrome();
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index 1bde682b4a..c261ce8b68 100644
+index 1bde682b4a..8c3fd22f27 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 @@ -759,8 +759,8 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
@@ -32,7 +50,28 @@ index 1bde682b4a..c261ce8b68 100644
      mInitialOrientation = mOrientation;
      if (const char* configured = skin_configured_initial_orientation()) {
          const bool landscape = !strcasecmp(configured, "landscape");
-@@ -2980,6 +2980,26 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
+@@ -2826,6 +2826,20 @@ void EmulatorQtWindow::slot_setDeviceGeometry(QRect rect,
+ 
+ void EmulatorQtWindow::slot_setWindowPos(int x, int y, QSemaphore* semaphore) {
+     QSemaphoreReleaser semReleaser(semaphore);
++    if (hasPortraitBootFrame()) {
++        // The saved origin may put a tall frame below the work area. Keep
++        // it visible before the skin tries to recenter the unscaled canvas.
++        QScreen* screen = QGuiApplication::screenAt(QPoint(x, y));
++        if (!screen) {
++            screen = mContainer.screen();
++        }
++        if (screen) {
++            const QRect work = screen->availableGeometry();
++            const QSize frame = mContainer.frameGeometry().size();
++            x = qBound(work.x(), x, qMax(work.x(), work.right() + 1 - frame.width()));
++            y = qBound(work.y(), y, qMax(work.y(), work.bottom() + 1 - frame.height()));
++        }
++    }
+     mContainer.move(x, y);
+ }
+ 
+@@ -2980,7 +2994,33 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
  void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
                                                 const QSize& guestBefore) {
      const QSize chrome = ToolWindow::windowChrome();
@@ -55,43 +94,104 @@ index 1bde682b4a..c261ce8b68 100644
 +            target = QSize(fit.width, fit.height);
 +        }
 +        mContainer.resize(target + chrome);
++        mPortraitBootArea = mContainer.guestAreaSize();
 +    }
      const QSize area = mContainer.guestAreaSize();
++    if (hasPortraitBootFrame() && area != mPortraitBootArea) {
++        // A resize while the animation is still wide sets the new
++        // portrait target. Once upright, resume normal edge fitting.
++        mPortraitBootArea = (mOrientation & 1) ? QSize() : area;
++    }
      const auto within = [](const QSize& a, const QSize& b, int pixels) {
          return std::abs(a.width() - b.width()) <= pixels &&
-@@ -2997,8 +3017,9 @@ void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
+                std::abs(a.height() - b.height()) <= pixels;
+@@ -2997,8 +3037,9 @@ void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
                                  mLeanRotation.wideBefore &&
                          !mContainer.heldBySystem();
      const bool windowLeads =
 -            !turned && mContainer.letterboxes() && !mFirstShowWindowCall &&
 -            (mContainer.heldBySystem() || !within(area, guestBefore, 1));
-+            portraitBoot ||
++            hasPortraitBootFrame() ||
 +            (!turned && mContainer.letterboxes() && !mFirstShowWindowCall &&
 +             (mContainer.heldBySystem() || !within(area, guestBefore, 1)));
      if (!windowLeads) {
          mContainer.resize(guest + chrome);
          placeAfterLeanRotation(guest);
-@@ -5256,10 +5277,22 @@ void EmulatorQtWindow::slot_nestedWarningMessageAccepted() {
+@@ -3030,7 +3071,10 @@ void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
+         return;
+     }
+     mRefitGuestArea = QSize();
+-    if (!mContainer.heldBySystem() && within(area, guest, 4)) {
++    // The skin rounds up, fitInto rounds down. A repeated refit must
++    // not trim a pixel from the already visible boot frame.
++    if (!hasPortraitBootFrame() && !mContainer.heldBySystem() &&
++        within(area, guest, 4)) {
+         // All but the guest screen's shape, after an edge was dragged: the
+         // window closes around it.
+         mContainer.resize(guest + chrome);
+@@ -4638,10 +4682,16 @@ void EmulatorQtWindow::saveZoomPoints(const QPoint& focus,
  }
  
- void EmulatorQtWindow::followGuestRotation(SkinRotation rot) {
-+    // At boot only the skin has to turn if the frame is already portrait.
-+    // Let resizeContainerForGuest fit it into the existing space. Later
-+    // display changes still move and resize the window as usual.
-+    const bool firstDisplay = !mFollowGuestRotation;
+ void EmulatorQtWindow::scaleDown() {
++    if (mOrientation & 1) {
++        mPortraitBootArea = QSize();
++    }
+     doResize(guestAreaSize() / 1.1, true);
+ }
+ 
+ void EmulatorQtWindow::scaleUp() {
++    if (mOrientation & 1) {
++        mPortraitBootArea = QSize();
++    }
+     doResize(guestAreaSize() * 1.1, true);
+ }
+ 
+@@ -5259,7 +5309,14 @@ void EmulatorQtWindow::followGuestRotation(SkinRotation rot) {
      mFollowGuestRotation = true;
      if (rot != mOrientation) {
          if ((rot & 1) != (mOrientation & 1)) {
 -            prepareLeanRotation();
-+            const QSize area = guestAreaSize();
-+            if (firstDisplay && mContainer.letterboxes() &&
-+                mInitialOrientation == SKIN_ROTATION_90 && (rot & 1) &&
-+                area.height() > area.width()) {
-+                // Retry the fit even if the wide skin hit its minimum scale.
++            // Android can report the wide layout before taking the saved
++            // rotation. Only the skin turns inside the first portrait frame.
++            if (hasPortraitBootFrame() && (rot & 1)) {
 +                mRefitGuestArea = QSize();
 +            } else {
++                mPortraitBootArea = QSize();
 +                prepareLeanRotation();
 +            }
          }
          applySkinRotation(rot);
      }
+@@ -5279,7 +5336,9 @@ void EmulatorQtWindow::applySkinRotation(SkinRotation rot) {
+     // it was correct before the rotation.
+     mOrientation = rot;
+     mScreenMaskChanged = true;
+-    mContainer.prepareForRotation();
++    if (!hasPortraitBootFrame()) {
++        mContainer.prepareForRotation();
++    }
+ 
+     {
+         SkinEvent event = createSkinEvent(kEventLayoutRotate);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index b058412e47..7d1e3a978f 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -272,6 +272,7 @@ public:
+         mLeanGuestUserRotation = userRotation;
+     }
+     QSize guestAreaSize() const;
++    bool hasPortraitBootFrame() const { return mPortraitBootArea.isValid(); }
+     bool isInZoomMode() const;
+     bool isWindowMinimized() const { return mWindowIsMinimized; }
+     ToolWindow* toolWindow() const;
+@@ -836,6 +837,9 @@ private:
+     unsigned int mHardRefreshCountDown = 0;
+     void applySkinRotation(SkinRotation rot);
+     bool mFollowGuestRotation = false;
++    // Space reserved for the first portrait surface (#421). Keep it
++    // through repeated scale callbacks until the frame changes or turns.
++    QSize mPortraitBootArea;
+     SkinRotation mOrientation;  // Rotation of the main window
+     // What mOrientation started at, from hw.initialOrientation (ModAVD#225).
+     SkinRotation mInitialOrientation = SKIN_ROTATION_0;
