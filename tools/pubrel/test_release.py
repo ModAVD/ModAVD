@@ -751,7 +751,8 @@ class ReleaseChecks(unittest.TestCase):
         shipped = [*release.MODAVD_FILES.values(), "tools/modavd-bridge.ps1", release.EXTRAS_DLL, release.MUMU_SHIM,
                    "components/" + release.INSTALLER_APK,
                    "sdk/emulator/emulator.exe", *(f"sdk/emulator/resources/modavd/{n}" for n in
-                                                  ["libmodavd_bridge.so", "libmodavd_gate.so", "modavd_bridge.rc"])]
+                                                  ["libmodavd_bridge.so", "libmodavd_gate.so", "modavd_bridge.rc",
+                                                   "modavd-prefetch"])]
         for rel in shipped:
             (tree / rel).parent.mkdir(parents=True, exist_ok=True)
             (tree / rel).write_bytes(b"x")
@@ -769,6 +770,7 @@ class ReleaseChecks(unittest.TestCase):
             release.check_notice_coverage(tree)
         self.assertIn("extras/modavd_extras.dll", str(caught.exception))
         self.assertIn("mumu-shim/shell/sdk/external_renderer_ipc.dll", str(caught.exception))
+        self.assertIn("sdk/emulator/resources/modavd/modavd-prefetch", str(caught.exception))
         for rel in gone:
             (tree / rel).unlink()
         release.extend_texts(tree, "go1.26.5")
@@ -783,6 +785,7 @@ class ReleaseChecks(unittest.TestCase):
             self.assertEqual(text.count(new), 1)
         self.assertIn("Go go1.26.5 (runtime and standard library)", text)
         self.assertLess(text.index("ModAVD arm64 execution bridge"), text.index("# PART 3."))
+        self.assertLess(text.index("ModAVD launch prefetch (modavd-prefetch)"), text.index("# PART 3."))
         # the extras DLL: its own entry, LGPL-3.0-or-later with both texts it needs
         extras = text[text.index("(package root) extras/modavd_extras.dll\n"):text.index("(package root) mumu-shim/")]
         shim = text[text.index("(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll\n"):text.index("(package root) components/installerx-revived.apk\n")]
@@ -805,13 +808,14 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual([csv_rows[1][0], csv_rows[1][5]], [release.ICON_ENTRY, release.ICON_CSV_NOTE])
         self.assertEqual(csv_rows[2][2], release.SCRIPT_CSV_LICENSE[1])
         self.assertTrue(csv_rows[1][3].endswith("(package root) ModAVD.exe"))
-        self.assertEqual(len(csv_rows), 9)
+        self.assertEqual(len(csv_rows), 10)
         for row in csv_rows[1:]:
             self.assertEqual(len(row), len(csv_rows[0]))
-        self.assertEqual(csv_rows[6][2:4], ["LGPL-3.0-or-later", "(package root) extras/modavd_extras.dll"])
+        self.assertEqual(csv_rows[4][2:4], ["AGPL-3.0-or-later", "./resources/modavd/modavd-prefetch"])
+        self.assertEqual(csv_rows[7][2:4], ["LGPL-3.0-or-later", "(package root) extras/modavd_extras.dll"])
         self.assertNotIn("说明", text)
-        self.assertEqual(csv_rows[7][2:4], ["LGPL-3.0-or-later", "(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll"])
-        self.assertEqual(csv_rows[8][2:4], ["GPL-3.0-only", "(package root) components/installerx-revived.apk"])
+        self.assertEqual(csv_rows[8][2:4], ["LGPL-3.0-or-later", "(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll"])
+        self.assertEqual(csv_rows[9][2:4], ["GPL-3.0-only", "(package root) components/installerx-revived.apk"])
         # the files that are gone are out of the entry, in both texts; the rest of it stays in order
         for name in gone:
             self.assertNotIn(name, text)
@@ -1061,6 +1065,25 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not the GPL-3.0 full text"):
                 release.check_gpl(package)
 
+    def test_payload_checked_by_content(self):
+        """assemble checks the bridge and prefetch files in the SDK tree against tools/gate/payload.SHA256SUMS.txt:
+        an older file under the same name in a reused SDK tree is refused."""
+        emulator = self.folder()
+        sums = emulator / "sums.txt"
+        good = b"prefetch-new"
+        sums.write_text(f"{hashlib.sha256(good).hexdigest()}  resources/modavd/modavd-prefetch\n", encoding="utf-8")
+        with self.assertRaisesRegex(FileNotFoundError, "modavd-prefetch is missing"):
+            release.check_payload(emulator, sums)
+        (emulator / "resources/modavd").mkdir(parents=True)
+        (emulator / "resources/modavd/modavd-prefetch").write_bytes(b"prefetch-old")
+        with self.assertRaisesRegex(ValueError, "not the pinned payload"):
+            release.check_payload(emulator, sums)
+        (emulator / "resources/modavd/modavd-prefetch").write_bytes(good)
+        release.check_payload(emulator, sums)
+        # the real pin file parses and names every payload file under resources/modavd
+        names = [l.split()[1] for l in release.PAYLOAD_SUMS.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertIn("resources/modavd/modavd-prefetch", names)
+
     def test_installer_apk_requires_source_repo_and_manager_support(self):
         """Shipping components/installerx-revived.apk requires the pinned upstream source checkout (for GPL-3.0 source
         bundling) and a ModAVDManager commit that contains internal/emu/installerx.go."""
@@ -1156,9 +1179,11 @@ class ReleaseChecks(unittest.TestCase):
                                             f"release/{version}.SHA256SUMS.txt": (self.sums_line("external_renderer_ipc.dll", b"shim") +
                                                                                   self.sums_line("modavd_extras.dll", b"dll")).encode()},
                           "v" + version)
-        self.commit_files(root / "pub", {".gitattributes": b"package/** -text\nbridge/** -text\n", "README.md": b"# ModAVD\n",
+        self.commit_files(root / "pub", {".gitattributes": b"package/** -text\nbridge/** -text\nprefetch/** -text\n",
+                                         "README.md": b"# ModAVD\n",
                                          "patches/BASE.md": b"x\n", "bridge/nbshim/modavd_bridge.rc": b"service modavd\r\n",
                                          "bridge/nbshim/jni/native_bridge_shim.cc": b"int x;\n",
+                                         "prefetch/src/prefetch.c": b"int y;\n",
                                          # a batch file left in package/ is not shipped
                                          "package/补全组件.bat": b"bat\r\n",
                                          **{f"package/{n}": f"{n}\r\n".encode() for n in release.PACKAGE_TOOLS}})
@@ -1424,7 +1449,7 @@ class ReleaseChecks(unittest.TestCase):
 
     def test_own_sources_archive_has_license_notice_and_public_repos(self):
         """modavd-src has LICENSE and NOTICE (from this repository's HEAD) at its root, then each public repository as
-        published under its own folder (only bridge/ of ModAVD), and comes out byte for byte the same twice."""
+        published under its own folder (only bridge/ and prefetch/ of ModAVD), and comes out byte for byte the same twice."""
         path = self.folder()
         own = release.public_sources(self.public_repos(path))
         results = []
@@ -1447,12 +1472,14 @@ class ReleaseChecks(unittest.TestCase):
         for text in ["AGPL-3.0-or-later", "ModAVDManager/internal/avd/testdata/instances_ref.py", "native_bridge.h", "LLVM-exception",
                      "https://github.com/ModAVD/ModAVDManager", "https://github.com/ModAVD/ModAVDHostIME",
                      "https://github.com/ModAVD/ModAVD/tree/main/bridge", "https://github.com/ModAVD/ModAVD/tree/main/package",
+                     "https://github.com/ModAVD/ModAVD/tree/main/prefetch",
                      # ModAVDExtras is the exception to the AGPL: LGPL, with its own texts
                      "https://github.com/ModAVD/ModAVDExtras", "LGPL-3.0-or-later", "ModAVDExtras/LICENSE", "ModAVDExtras/COPYING"]:
             self.assertIn(text, notice)
         self.assertEqual(names[:2], ["modavd-src/LICENSE", "modavd-src/NOTICE"])
         for name in ["modavd-src/ModAVDManager/go.mod", "modavd-src/ModAVDManager/main_test.go",
                      "modavd-src/ModAVDHostIME/ime/AndroidManifest.xml", "modavd-src/ModAVD/bridge/nbshim/jni/native_bridge_shim.cc",
+                     "modavd-src/ModAVD/prefetch/src/prefetch.c",
                      "modavd-src/ModAVDExtras/CMakeLists.txt", "modavd-src/ModAVDExtras/LICENSE", "modavd-src/ModAVDExtras/COPYING"]:
             self.assertIn(name, names)
         self.assertFalse([n for n in names if n.startswith(("modavd-src/ModAVD/package", "modavd-src/ModAVD/README"))])

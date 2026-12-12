@@ -1,0 +1,208 @@
+From f527ef4d32dc7276e6f31956ff24168543c2212d Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 08:56:56 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E8=AE=A9=E5=AD=90=E8=BF=9B=E7=A8=8B?=
+ =?UTF-8?q?=E4=B8=8D=E5=86=8D=E7=BB=A7=E6=89=BF=E6=A8=A1=E6=8B=9F=E5=99=A8?=
+ =?UTF-8?q?=E5=88=9B=E5=BB=BA=E5=92=8C=E6=8E=A5=E6=94=B6=E7=9A=84=E5=A5=97?=
+ =?UTF-8?q?=E6=8E=A5=E5=AD=97?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+创建套接字时禁止继承并保留重叠 I/O。接收连接后先清除继承标志，
+失败时关闭新连接并把错误交给原调用方。覆盖 ADB、控制台和 QEMU
+的 Windows 套接字入口，避免子进程拖住已经关闭的连接。
+
+Refs ModAVD/ModAVD#400
+---
+ .../android/base/sockets/SocketUtils.cpp      | 15 +++++++---
+ .../android/utils/socket-win32.h              | 30 +++++++++++++++++++
+ .../android-emu-base/android/utils/sockets.c  | 15 ++++++++--
+ util/oslib-win32.c                            | 10 ++++---
+ 4 files changed, 59 insertions(+), 11 deletions(-)
+ create mode 100644 android/android-emu-base/android/utils/socket-win32.h
+
+diff --git a/android/android-emu-base/android/base/sockets/SocketUtils.cpp b/android/android-emu-base/android/base/sockets/SocketUtils.cpp
+index 58332be64f..07ca96ab57 100644
+--- a/android/android-emu-base/android/base/sockets/SocketUtils.cpp
++++ b/android/android-emu-base/android/base/sockets/SocketUtils.cpp
+@@ -24,6 +24,7 @@
+ 
+ #ifdef _WIN32
+ #include "aemu/base/sockets/Winsock.h"
++#include "android/utils/socket-win32.h"
+ #else
+ #  include <sys/socket.h>
+ #  include <unistd.h>
+@@ -444,7 +445,7 @@ int socketTcpBindAndListen(int socket, const SockAddressStorage* addr) {
+ #ifdef _WIN32
+ int socketAccept(int socket) {
+     errno = 0;
+-    int ret = ::accept(socket, NULL, NULL);
++    int ret = socket_win32_accept(socket, NULL, NULL);
+     ON_SOCKET_ERROR_RETURN_M1(ret);
+     return ret;
+ }
+@@ -558,7 +559,11 @@ static int socketCreateTcpFor(int domain) {
+     socketInitWinsock();
+ #endif
+     errno = 0;
++#ifdef _WIN32
++    int s = socket_win32_create(domain, SOCK_STREAM, 0);
++#else
+     int s = ::socket(domain, SOCK_STREAM | SOCK_CLOEXEC, 0);
++#endif
+     ON_SOCKET_ERROR_RETURN_M1(s);
+ #ifdef SO_NOSIGPIPE
+     // Disable SIGPIPE generation on Darwin.
+@@ -724,12 +729,14 @@ int socketTcp6LoopbackClient(int port) {
+ 
+ int socketAcceptAny(int serverSocket) {
+     errno = 0;
+-#ifdef __linux__
++#if defined(_WIN32)
++    int s = socket_win32_accept(serverSocket, NULL, NULL);
++#elif defined(__linux__)
+     int s = HANDLE_EINTR(::accept4(serverSocket, NULL, NULL, SOCK_CLOEXEC));
+-#else  // !__linux__
++#else
+     int s = HANDLE_EINTR(::accept(serverSocket, NULL, NULL));
+     fdSetCloexec(s);
+-#endif  // !__linux__
++#endif
+     ON_SOCKET_ERROR_RETURN_M1(s);
+     return s;
+ }
+diff --git a/android/android-emu-base/android/utils/socket-win32.h b/android/android-emu-base/android/utils/socket-win32.h
+new file mode 100644
+index 0000000000..912ad602a2
+--- /dev/null
++++ b/android/android-emu-base/android/utils/socket-win32.h
+@@ -0,0 +1,30 @@
++// Copyright 2026 jinghero
++// SPDX-License-Identifier: GPL-2.0-only
++
++#pragma once
++
++#include <winsock2.h>
++#include <windows.h>
++
++// Keep socket()'s overlapped I/O, but never give child processes a copy.
++static inline SOCKET socket_win32_create(int domain, int type, int protocol)
++{
++    return WSASocketW(domain, type, protocol, NULL, 0,
++                      WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
++}
++
++// accept() has no flags argument. Clear inheritance before publishing the
++// socket, including when the listener was supplied by another component.
++static inline SOCKET socket_win32_accept(SOCKET listener, struct sockaddr *addr,
++                                         int *len)
++{
++    SOCKET client = accept(listener, addr, len);
++    if (client != INVALID_SOCKET &&
++        !SetHandleInformation((HANDLE)client, HANDLE_FLAG_INHERIT, 0)) {
++        DWORD error = GetLastError();
++        closesocket(client);
++        WSASetLastError(error);
++        return INVALID_SOCKET;
++    }
++    return client;
++}
+diff --git a/android/android-emu-base/android/utils/sockets.c b/android/android-emu-base/android/utils/sockets.c
+index c543ceead2..28989ac96e 100644
+--- a/android/android-emu-base/android/utils/sockets.c
++++ b/android/android-emu-base/android/utils/sockets.c
+@@ -44,6 +44,7 @@
+ #  include <winsock2.h>
+ #  include <windows.h>
+ #  include <ws2tcpip.h>
++#  include "android/utils/socket-win32.h"
+ #else /* !_WIN32 */
+ #  include <sys/ioctl.h>
+ #  include <sys/socket.h>
+@@ -956,7 +957,11 @@ socket_create( SocketFamily  family, SocketType  type )
+         return set_errno(EINVAL);
+     }
+ 
++#ifdef _WIN32
++    QSOCKET_CALL(ret, socket_win32_create(sfamily, stype, 0));
++#else
+     QSOCKET_CALL(ret, socket(sfamily, stype | SOCK_CLOEXEC, 0));
++#endif
+     if (ret < 0)
+         return fix_errno();
+ 
+@@ -1142,7 +1147,9 @@ socket_accept( int  fd, SockAddress*  address )
+     socklen_t         addrlen = sizeof(addr);
+     int               ret;
+ 
+-#ifdef __linux__
++#if defined(_WIN32)
++    QSOCKET_CALL(ret, socket_win32_accept(fd, addr.sa, &addrlen));
++#elif defined(__linux__)
+     QSOCKET_CALL(ret, accept4(fd, addr.sa, &addrlen, SOCK_CLOEXEC));
+ #else
+     QSOCKET_CALL(ret, accept(fd, addr.sa, &addrlen));
+@@ -1453,7 +1460,9 @@ socket_accept_any( int  server_fd )
+ {
+     int  fd;
+ 
+-#ifdef __linux__
++#if defined(_WIN32)
++    QSOCKET_CALL(fd, socket_win32_accept(server_fd, NULL, NULL));
++#elif defined(__linux__)
+     QSOCKET_CALL(fd, accept4( server_fd, NULL, 0, SOCK_CLOEXEC ));
+ #else
+     QSOCKET_CALL(fd, accept( server_fd, NULL, 0 ));
+@@ -1570,7 +1579,7 @@ socket_pair(int *fd1, int *fd2)
+      * this will create the second socket for the pair
+      */
+     len = sizeof sockin;
+-    s1  = accept(s0, (struct sockaddr*) &sockin, &len);
++    s1 = socket_win32_accept(s0, (struct sockaddr*) &sockin, &len);
+     if (s1 == INVALID_SOCKET) {
+         closesocket (s0);
+         closesocket (s2);
+diff --git a/util/oslib-win32.c b/util/oslib-win32.c
+index 4f02316f4f..e3b4b9c12a 100644
+--- a/util/oslib-win32.c
++++ b/util/oslib-win32.c
+@@ -745,10 +745,14 @@ int qemu_bind_wrap(int sockfd, const struct sockaddr *addr,
+ 
+ 
+ #undef socket
++#undef accept
++#undef closesocket
++#include "android/utils/socket-win32.h"
++
+ int qemu_socket_wrap(int domain, int type, int protocol)
+ {
+     int ret;
+-    ret = socket(domain, type, protocol);
++    ret = socket_win32_create(domain, type, protocol);
+     if (ret < 0) {
+         errno = socket_error();
+     }
+@@ -756,12 +760,11 @@ int qemu_socket_wrap(int domain, int type, int protocol)
+ }
+ 
+ 
+-#undef accept
+ int qemu_accept_wrap(int sockfd, struct sockaddr *addr,
+                      socklen_t *addrlen)
+ {
+     int ret;
+-    ret = accept(sockfd, addr, addrlen);
++    ret = socket_win32_accept(sockfd, addr, addrlen);
+     if (ret < 0) {
+         errno = socket_error();
+     }
+@@ -793,7 +796,6 @@ int qemu_ioctlsocket_wrap(int fd, int req, void *val)
+ }
+ 
+ 
+-#undef closesocket
+ int qemu_closesocket_wrap(int fd)
+ {
+     int ret;

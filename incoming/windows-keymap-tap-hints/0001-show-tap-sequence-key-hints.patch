@@ -1,0 +1,84 @@
+From 53a1b52783cec91c55cd4680d82585a6f36d1471 Mon Sep 17 00:00:00 2001
+From: beichen24a1 <262405272+beichen24a1@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 15:34:09 +0800
+Subject: [PATCH] =?UTF-8?q?Windows:=20=E6=98=BE=E7=A4=BA=E5=8D=95=E6=AC=A1?=
+ =?UTF-8?q?=E5=AE=8F=E7=9A=84=E6=8C=89=E9=94=AE=E6=8F=90=E7=A4=BA?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+未选中的单次宏在第一个点按位置沿用普通按键标签。选中后仍显示各点按步骤的编号。
+---
+ .../android/skin/qt/modavd-keymap-editor.cpp  | 37 +++++++++++--------
+ 1 file changed, 21 insertions(+), 16 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+index 0b86f76..bb66fa7 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+@@ -294,20 +294,36 @@ class Canvas : public QWidget {
+         if (mEditing) painter.fillRect(rect(), QColor(0, 0, 0, 1));
+         painter.setRenderHint(QPainter::Antialiasing);
+         painter.setOpacity(mEditing ? 1 : mOpacity);
++        const auto drawLabel = [this, &painter](QPointF at, const QString& label) {
++            const qreal labelWidth = std::max(
++                qreal(32), qreal(fontMetrics().horizontalAdvance(label) + 12));
++            const QRectF tag(at.x() - labelWidth / 2, at.y() - kHandleRadius,
++                             labelWidth, kHandleRadius * 2);
++            painter.setBrush(QColor(20, 24, 31, 235));
++            painter.drawRoundedRect(tag, kHandleRadius, kHandleRadius);
++            painter.drawText(tag, Qt::AlignCenter, label);
++        };
+         for (const auto& entry : mBindings) {
+             const auto binding = entry.toObject();
+             const auto action = binding.value("action").toObject();
++            const auto trigger = binding.value("trigger").toObject();
++            const QString label = trigger.isEmpty() ? QStringLiteral("+") : triggerLabel(trigger);
+             const bool selected = binding.value("id") == mSelected;
+             const QColor outline = selected ? QColor(118, 215, 255) : Qt::white;
+             painter.setPen(QPen(outline, selected ? 2.5 : 1.5));
+             painter.setBrush(Qt::NoBrush);
+             if (action.value("type") == "sequence") {
+-                if (!mEditing || !selected || !modavdKeymapSequenceRemainingMs(action)) continue;
++                if (!modavdKeymapSequenceRemainingMs(action)) continue;
+                 const auto steps = action.value("steps").toArray();
+                 for (qsizetype i = 0; i < steps.size(); ++i) {
+                     const auto point = steps.at(i).toObject().value("point");
+                     if (!point.isArray()) continue;
+                     const auto at = pixelPoint(rect(), point);
++                    // Show the key at the first tap. Show numbered taps when editing this sequence.
++                    if (!mEditing || !selected) {
++                        drawLabel(at, label);
++                        break;
++                    }
+                     const QRectF tag(at.x() - 13, at.y() - 13, 26, 26);
+                     painter.setBrush(i == mSelectedStep ? QColor(13, 82, 117) : QColor(20, 24, 31));
+                     painter.drawEllipse(tag);
+@@ -327,23 +343,12 @@ class Canvas : public QWidget {
+             }
+             for (const char* field : kHandleFields) {
+                 const auto point = action.value(field);
+-                if (!point.isArray() || (!mEditing && field == QByteArray("to"))) {
++                const bool isSwipeEnd = field == QByteArray("to");
++                if (!point.isArray() || (!mEditing && isSwipeEnd)) {
+                     continue;
+                 }
+-                const QPointF at = pixelPoint(rect(), point);
+-                const auto trigger = binding.value("trigger").toObject();
+-                QString label = field == QByteArray("to") ? QStringLiteral("→")
+-                                                          : triggerLabel(trigger);
+-                if (trigger.isEmpty()) {
+-                    label = QStringLiteral("+");
+-                }
+-                const qreal labelWidth = std::max(
+-                    qreal(32), qreal(fontMetrics().horizontalAdvance(label) + 12));
+-                const QRectF tag(at.x() - labelWidth / 2, at.y() - kHandleRadius,
+-                                 labelWidth, kHandleRadius * 2);
+-                painter.setBrush(QColor(20, 24, 31, 235));
+-                painter.drawRoundedRect(tag, kHandleRadius, kHandleRadius);
+-                painter.drawText(tag, Qt::AlignCenter, label);
++                drawLabel(pixelPoint(rect(), point),
++                          isSwipeEnd && !trigger.isEmpty() ? QStringLiteral("→") : label);
+             }
+         }
+     }

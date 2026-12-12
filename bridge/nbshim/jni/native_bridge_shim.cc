@@ -53,8 +53,11 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/system_properties.h>
+#include <stdlib.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#include "flag_edit.h"
 
 #define LOG_TAG "ModAvdNB"
 
@@ -155,6 +158,14 @@ size_t g_real_bytes = 0;                        // how much of *g_real the ctor 
 // The companion's modavd_gate_detach_unless_target (see ShimInitialize).
 using GateDetachFn = int (*)(const char* pkg);
 GateDetachFn g_companion_detach = nullptr;
+
+// The companion's experimental chainer (bridge/chain/chain_api.h), both optional:
+// modavd_chain_on_initialize decides per package whether it is on in this process,
+// modavd_chain_pre_zygote_fork turns it off again before an app-zygote forks.
+using ChainOnInitializeFn = int (*)(const char* pkg);
+using ChainPreZygoteForkFn = void (*)();
+ChainOnInitializeFn g_chain_on_initialize = nullptr;
+ChainPreZygoteForkFn g_chain_pre_zygote_fork = nullptr;
 
 // Diagnostic logging gate (property modavd.nb.log, default ON for this build),
 // cached per process.  Cached alongside the pid it was read in so that a value
@@ -269,36 +280,96 @@ const char* Str(const char* s) { return s != nullptr ? s : "(null)"; }
 // constructor failed.
 // ---------------------------------------------------------------------------
 
-// The package name out of the app's code-cache directory, which is what ART passes
-// to initialize(): /data/user/<n>/<pkg>/code_cache.  False for anything that does
-// not look like that; the caller then keeps today's behaviour.
-constexpr char kCodeCache[] = "/code_cache";
+// The package name out of initialize()'s private_dir: modavd_nb::PackageFromPrivateDir
+// (flag_edit.h, host-tested), into a modavd_nb::kPackageCap buffer.
+using modavd_nb::PackageFromPrivateDir;
 
-bool PackageFromPrivateDir(const char* dir, char* out, size_t cap) {
-  if (dir == nullptr || cap == 0) return false;
-  size_t end = strlen(dir);
-  while (end > 0 && dir[end - 1] == '/') --end;
-  const size_t kc = sizeof(kCodeCache) - 1;
-  if (end < kc || strncmp(dir + end - kc, kCodeCache, kc) != 0) return false;
-  end -= kc;
-  size_t start = end;
-  while (start > 0 && dir[start - 1] != '/') --start;
-  const size_t len = end - start;
-  if (len == 0 || len >= cap) return false;
-  bool dot = false;
-  for (size_t i = start; i < end; ++i) {
-    const char c = dir[i];
-    if (c == '.') {
-      dot = true;
-    } else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                 c == '_')) {
-      return false;
+void ShimPreZygoteFork();  // defined below; ShimInitialize may have to keep it installed
+
+// ---------------------------------------------------------------------------
+// accurate-sigsegv off for listed packages (ModAVD/ModAVD#488).
+//
+// The image turns the translator's accurate-sigsegv flag on for everything
+// (ro.ndk_translation.flags=accurate-sigsegv in /system/build.prop).  Without it the
+// optimizing tier stops splitting a block at every memory access that may fault:
+// NEON loops took 0.59-0.66 of the time and scalar float 0.85 (11-27), and Arknights
+// reached its home screen 8 % sooner with 15 % less game CPU on a loaded 6-core host
+// (12-11).  The price: code whose SIGSEGV handler edits the context and resumes hangs
+// in that tier (a probe doing exactly that hung every time), so it can only be turned
+// off per game, after that game has been checked.
+//
+// How ndk_translation 0.2.3 (API 34, the one ModAVD ships) reads it: the environment
+// variable first, an empty value counting as set; then the property without the "ro."
+// prefix, then the ro. one.  It reads them the first time a flag is asked for, which
+// is inside initialize(), in the app process and not in zygote: a setprop between two
+// starts of a game took effect without restarting zygote, and the flag word read out
+// of the game's memory followed it (11-27).  initialize() below is therefore the last
+// moment to change it and the first at which the package is known.
+//
+// Berberis 16 (API 36.1) is left alone: its library asks for a flag from .init_array
+// (host_platform::kPlatformCapabilities, the same as open-source platform.cc), so it
+// has read and cached its flags in zygote when the library was loaded, and an app
+// process inherits that.  BERBERIS_FLAGS set here would come too late and the log
+// line would lie.
+//
+// The list is one property per package, modavd.ndk.nosigsegv.<package> = 1, which the
+// manager sets at every boot from the instance's modavd.toml: a non-ro property value
+// holds at most 91 bytes, three or four package names, while a name has no such
+// limit.  For a listed package the effective flags, when they hold accurate-sigsegv,
+// are put into NDK_TRANSLATION_FLAGS without that flag, so any other flag the image
+// sets stays.  Only this process (and what it forks or execs) sees the variable;
+// nothing global changes.
+// ---------------------------------------------------------------------------
+
+constexpr char kNoSigsegvPrefix[] = "modavd.ndk.nosigsegv.";
+constexpr char kAccurateSigsegv[] = "accurate-sigsegv";
+
+struct FlagSource {
+  const char* env;      // read first, an empty value counts
+  const char* prop;     // then this, the ro. name without "ro."
+  const char* ro_prop;  // then the image's own
+};
+
+// 0.2.3 (API 34) only: Berberis 16 reads its flags in zygote (see above).  An image
+// without these properties is left alone.
+constexpr FlagSource kFlagSources[] = {
+    {"NDK_TRANSLATION_FLAGS", "ndk_translation.flags", "ro.ndk_translation.flags"},
+};
+
+void DropAccurateSigsegvIfListed(const char* private_dir) {
+  char pkg[modavd_nb::kPackageCap];
+  if (!PackageFromPrivateDir(private_dir, pkg, sizeof(pkg))) return;
+  char name[sizeof(kNoSigsegvPrefix) + sizeof(pkg)];
+  if (!modavd_nb::PropertyNameFor(kNoSigsegvPrefix, pkg, name, sizeof(name))) return;
+  char on[PROP_VALUE_MAX] = {0};
+  if (__system_property_get(name, on) <= 0 || strcmp(on, "1") != 0) return;
+  for (const FlagSource& src : kFlagSources) {
+    // a copy: setenv may move the string getenv points at
+    char was[256] = {0};
+    const char* from = src.env;
+    const char* env = getenv(src.env);
+    if (env != nullptr) {
+      if (strlen(env) >= sizeof(was)) continue;
+      strcpy(was, env);
+    } else if (__system_property_get(src.prop, was) > 0) {
+      from = src.prop;
+    } else if (__system_property_get(src.ro_prop, was) > 0) {
+      from = src.ro_prop;
+    } else {
+      continue;  // this generation is not on the image
     }
+    char edited[256];
+    if (!modavd_nb::DropFlag(was, kAccurateSigsegv, edited, sizeof(edited))) continue;
+    if (setenv(src.env, edited, 1) != 0) {
+      NB_LOGE("cb=initialize pkg=%s nosigsegv: setenv(%s) failed, flags stay \"%s\" pid=%d", pkg,
+              src.env, was, static_cast<int>(getpid()));
+      continue;
+    }
+    // Always logged, also for a package the gate detaches: which games run without
+    // accurate-sigsegv is the first thing to know when one of them hangs.
+    NB_LOGI("cb=initialize pkg=%s nosigsegv: %s=\"%s\" (was \"%s\" from %s) pid=%d", pkg, src.env,
+            edited, was, from, static_cast<int>(getpid()));
   }
-  if (!dot) return false;
-  memcpy(out, dir + start, len);
-  out[len] = '\0';
-  return true;
 }
 
 bool ShimInitialize(const void* runtime_cbs, const char* private_dir,
@@ -312,6 +383,8 @@ bool ShimInitialize(const void* runtime_cbs, const char* private_dir,
     NB_LOGF("cb=initialize REFUSED: no real translator — arm64 support is off");
     return false;
   }
+  // Before either path below calls the translator's initialize, which reads its flags.
+  DropAccurateSigsegvIfListed(private_dir);
   // 分流 (10-30).  This is the first callback in a freshly forked app process, ahead
   // of the translator's own initialisation and of ART asking for signal handlers.
   // For a package that is not on the companion's gate list, hand libnativebridge the
@@ -321,10 +394,16 @@ bool ShimInitialize(const void* runtime_cbs, const char* private_dir,
   // runs the stock translator: no wrapped callbacks, no first-chance SIGSEGV
   // handler, no GOT triggers, no logging.
   const GateDetachFn detach = __atomic_load_n(&g_companion_detach, __ATOMIC_ACQUIRE);
-  char pkg[128];
-  if (detach != nullptr && PackageFromPrivateDir(private_dir, pkg, sizeof(pkg)) &&
-      detach(pkg) == 0) {
+  char pkg[modavd_nb::kPackageCap];
+  const bool have_pkg = PackageFromPrivateDir(private_dir, pkg, sizeof(pkg));
+  // The chainer has its own switch and its own package list (modavd.chain.*), not
+  // the gate's: decided here as well, before this process translates anything.
+  const ChainOnInitializeFn chain = __atomic_load_n(&g_chain_on_initialize, __ATOMIC_ACQUIRE);
+  const bool chain_on = have_pkg && chain != nullptr && chain(pkg) != 0;
+  if (detach != nullptr && have_pkg && detach(pkg) == 0) {
     memcpy(&NativeBridgeItf, g_real, g_real_bytes);
+    // Still ours when the chainer is on: it must hear about an app-zygote's fork.
+    if (chain_on) NativeBridgeItf.preZygoteFork = ShimPreZygoteFork;
     __atomic_store_n(&g_log_on, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_log_pid, static_cast<int>(getpid()), __ATOMIC_RELAXED);
     NB_LOGI("cb=initialize pkg=%s not on the gate list: stock translator from here on pid=%d",
@@ -413,6 +492,9 @@ void ShimPreZygoteFork() {
   // Runs in an app-zygote immediately before fork().  Keep it allocation-free and
   // fd-free; the trace macro only reads /proc/self/cmdline and closes the fd.
   NB_TRACE("preZygoteFork", g_n_pre_zygote_fork, "ppid=%d", static_cast<int>(getppid()));
+  const ChainPreZygoteForkFn chain_fork =
+      __atomic_load_n(&g_chain_pre_zygote_fork, __ATOMIC_ACQUIRE);
+  if (chain_fork != nullptr) chain_fork();  // no-op unless the chainer is on here
   if (!Ready() || g_real->preZygoteFork == nullptr) return;
   g_real->preZygoteFork();
 }
@@ -620,7 +702,7 @@ __attribute__((constructor)) void ShimCtor() {
   //
   // Failure is deliberately non-fatal: the bridge keeps working, the device keeps
   // arm64, and the only loss is the companion's gate — i.e. stock behaviour, which
-  // is what an unset modavd.gate.target gives anyway.
+  // is what `setprop modavd.gate.target none` gives anyway.
   char companion[PROP_VALUE_MAX] = {0};
   if (__system_property_get("modavd.nb.companion", companion) <= 0 || companion[0] == '\0') {
     strncpy(companion, "libmodavd_gate.so", sizeof(companion) - 1);
@@ -643,8 +725,16 @@ __attribute__((constructor)) void ShimCtor() {
     // Optional export too: an older companion without it leaves every app on the shim.
     const auto dt = reinterpret_cast<GateDetachFn>(dlsym(ch, "modavd_gate_detach_unless_target"));
     __atomic_store_n(&g_companion_detach, dt, __ATOMIC_RELEASE);
-    NB_LOGI("shim-ctor companion %s loaded handle=%p first-chance=%p detach=%p", companion, ch,
-            reinterpret_cast<void*>(fc), reinterpret_cast<void*>(dt));
+    // Optional as well: a companion without the chainer simply has neither.
+    const auto ci =
+        reinterpret_cast<ChainOnInitializeFn>(dlsym(ch, "modavd_chain_on_initialize"));
+    const auto cz =
+        reinterpret_cast<ChainPreZygoteForkFn>(dlsym(ch, "modavd_chain_pre_zygote_fork"));
+    __atomic_store_n(&g_chain_on_initialize, ci, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_chain_pre_zygote_fork, cz, __ATOMIC_RELEASE);
+    NB_LOGI("shim-ctor companion %s loaded handle=%p first-chance=%p detach=%p chain=%p/%p",
+            companion, ch, reinterpret_cast<void*>(fc), reinterpret_cast<void*>(dt),
+            reinterpret_cast<void*>(ci), reinterpret_cast<void*>(cz));
   }
 }
 

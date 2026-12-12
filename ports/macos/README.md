@@ -8,7 +8,7 @@
 
 ```sh
 python3 ports/macos/manager/build.py \
-  --source /path/to/clean/ModAVDManager --revision eb558334c8b6df582c205baf0ae05e349b8a8936 \
+  --source /path/to/clean/ModAVDManager --revision 8502a1ab21f54d62b8475f2f4bd64a70b9311cf0 \
   --version 0.42.1 --build 0.42.0 --output /path/to/new/manager-dist
 ```
 
@@ -16,7 +16,10 @@ python3 ports/macos/manager/build.py \
 
 在隔离的 ModAVD 运行根目录，通过对应的 Manager 执行 `tools/modavd --root <runtime-root> components fetch`。该根目录需有可识别的 `sdk/emulator`。组件目录、归档大小、SHA-1、SHA-256、所需文件和许可摘要都由固定 Manager 提交的 macOS SDK 目录定义。组件解压和验收后，Manager 把 `.modavd-sdk-receipt.json` 连同组件目录一起发布。
 
-装配器使用同一 Manager 提交验证复制到暂存区的 SDK、完整文件清单和对应的许可文本。已有组件如果缺少收据，依然可以用于运行模拟器；为装配准备新输入时，应在隔离根目录通过新版 Manager 重新获取组件，并明确接受适用条款。装配需要本机有构建器固定版本的 Go 工具链。
+装配器用同一 Manager 提交的 `macossdk verify` 核对暂存区的 SDK 和完整文件清单。装配需要本机有构建器固定版本的 Go 工具链。准备许可文件和收据时，注意两项要求。
+
+- 清单中的许可原文去掉首尾空白，末尾加一个 LF，以 UTF-8 无 BOM 保存到 `runtime/licenses/<LicenseID>.txt`。装配器原样复制到包内的 `licenses/<LicenseID>.txt`。文件的 SHA-256 必须与收据的 `license.sha256` 和 Manager 组件目录中的固定值一致。`downloads/` 里的同名副本带 BOM 和 CRLF，不能直接复制过来。
+- 收据的 `license.acceptedAt` 必须记录用户实际接受许可的时间，不能缺失或为零值。已有组件缺少收据时仍可运行模拟器，但 `components fetch` 会跳过文件齐全的组件。准备装配输入时，请在已放好 `sdk/emulator`、尚未安装这些组件的新隔离根目录中运行 `components fetch`，并明确接受适用条款。
 
 ## 装配
 
@@ -24,7 +27,7 @@ python3 ports/macos/manager/build.py \
 python3 ports/macos/package.py assemble \
   --emulator /path/to/emulator --profile custom --core-receipt /path/core-receipt.json \
   --manager /path/to/manager-dist \
-  --manager-source /path/to/clean/ModAVDManager --manager-revision eb558334c8b6df582c205baf0ae05e349b8a8936 \
+  --manager-source /path/to/clean/ModAVDManager --manager-revision 8502a1ab21f54d62b8475f2f4bd64a70b9311cf0 \
   --runtime-root /path/to/isolated-runtime \
   --version 0.42.1 --build 0.42.0 --output /path/to/new/ModAVD
 python3 ports/macos/package.py verify --output /path/to/new/ModAVD

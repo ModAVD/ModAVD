@@ -14,7 +14,8 @@ param(
     [string]$LogRoot,
     # 编之前要求源码树所在的盘至少空出多少 GiB（MinFreeGB；都没有就是 120）
     [int]$MinFreeGB,
-    # arm64 执行桥的三个载荷文件（tools\gate\）：一个已冻结的目录，里面就是那三个文件。
+    # arm64 执行桥的三个载荷文件（tools\gate\）：一个已冻结的目录，里面就是那三个文件（启动预读的 modavd-prefetch
+    # 在里面就一起用，不在就按 stage-payload.ps1 的 -Prefetch 规矩找）。
     # 不给就用 stage-payload.ps1 的默认产物位置。它们不是 AOSP 构建产物，所以编完单独放进 SDK 树。
     [string]$GatePayload
 )
@@ -99,7 +100,7 @@ try {
     if ($text -match '(?m)^Pkg\.BuildId=.*$') { $text = [regex]::Replace($text, '(?m)^Pkg\.BuildId=[^\r\n]*', $id) }
     else { $text = $text.TrimEnd() + "`r`n$id`r`n" }
     [IO.File]::WriteAllText($props, $text, [Text.UTF8Encoding]::new($false))
-    # arm64 执行桥的三个载荷文件（emulator\resources\modavd\）。不是 AOSP 产物，所以在这里单独放进去。
+    # arm64 执行桥的三个载荷文件和启动预读的客体程序（emulator\resources\modavd\）。不是 AOSP 产物，所以在这里单独放进去。
     # 发版 assemble 对 config\sdk-inventory.csv 是全等判定，少一个就停，所以漏了不会静默发出去。
     & $stageGate -Sdk $target @gateArgs
     Copy-Item -LiteralPath $snapshot -Destination (Join-Path $target 'build-info.json')

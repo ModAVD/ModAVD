@@ -1,0 +1,443 @@
+From b0962b6df41cfe68153884aa72382f265ec875e5 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 20:10:15 +0100
+Subject: [PATCH 127/163] MAS local: prototype of lazily committed guest RAM on
+ WHPX (default off)
+
+Guest RAM is VirtualAlloc(MEM_COMMIT)ed in one piece at start, so a 4 GiB
+guest charges 4 GiB of commit before it has touched anything, and free
+page reporting only gives physical pages back (DiscardVirtualMemory keeps
+the range committed).
+
+With ANDROID_EMU_LAZY_RAM=1 the machine's RAM block is only reserved and
+still mapped into the partition as a whole. A guest access to a page that
+is not committed exits with WHvRunVpExitReasonMemoryAccess (GpaUnmapped
+= 0); the exit handler commits the 2 MiB piece and resumes the processor.
+Host accesses commit through qemu_ram_ptr_length() / qemu_map_ram_ptr(),
+because the kernel refuses a reserved-only buffer (ReadFile fails with
+ERROR_NOACCESS), with a vectored exception handler as the backstop for
+user mode code that reaches guest RAM some other way.
+
+With ANDROID_EMU_LAZY_RAM=2 reported free pages are decommitted instead
+of discarded, so the commit charge follows what the guest uses.
+
+When the host cannot commit, the toucher waits and retries instead of
+taking the emulator down.
+
+Not built, not run in the emulator: syntax-checked with the build's own
+flags only. The WHPX behaviour it relies on was measured with a
+standalone partition on Windows 11 26200 (E:\modavd\results\
+2026-11-29-issue-254-memory\guest-ram.md).
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Id675d59c0beb5f5fbe4207e07aa4ef83efd929ea
+---
+ exec.c                 |  21 +++-
+ include/qemu/osdep.h   |  30 ++++++
+ target/i386/whpx-all.c |  37 +++++++
+ util/oslib-win32.c     | 224 +++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 311 insertions(+), 1 deletion(-)
+
+diff --git a/exec.c b/exec.c
+index bc5faa69f..fc1fe1f38 100644
+--- a/exec.c
++++ b/exec.c
+@@ -2747,6 +2747,10 @@ void *qemu_map_ram_ptr(RAMBlock *ram_block, ram_addr_t addr)
+ 
+         block->host = xen_map_cache(block->offset, block->max_length, 1, false);
+     }
++#ifdef _WIN32
++    /* No length here: the piece at addr; the rest is the exception handler's. */
++    qemu_win32_lazy_ram_ensure(ramblock_ptr(block, addr), 1);
++#endif
+     return ramblock_ptr(block, addr);
+ }
+ 
+@@ -2781,6 +2785,13 @@ static void *qemu_ram_ptr_length(RAMBlock *ram_block, ram_addr_t addr,
+         block->host = xen_map_cache(block->offset, block->max_length, 1, lock);
+     }
+ 
++#ifdef _WIN32
++    /*
++     * Everything the device model maps (virtio and goldfish pipe buffers,
++     * block I/O the kernel reads into guest RAM) comes through here.
++     */
++    qemu_win32_lazy_ram_ensure(ramblock_ptr(block, addr), *size);
++#endif
+     return ramblock_ptr(block, addr);
+ }
+ 
+@@ -4321,7 +4332,15 @@ int ram_block_discard_range(RAMBlock *rb, uint64_t start, size_t length)
+             }
+             goto err;
+         }
+-        ret = qemu_win32_discard_memory(host_startaddr, length);
++        /*
++         * Lazily committed RAM in mode 2 gives the commit charge back as
++         * well; the guest's next touch of the range exits and commits it
++         * again, zero-filled.
++         */
++        ret = qemu_win32_lazy_ram_decommit(host_startaddr, length);
++        if (ret == -ENOTSUP) {
++            ret = qemu_win32_discard_memory(host_startaddr, length);
++        }
+         if (ret) {
+             goto err;
+         }
+diff --git a/include/qemu/osdep.h b/include/qemu/osdep.h
+index f48b93ab5..dd5175717 100644
+--- a/include/qemu/osdep.h
++++ b/include/qemu/osdep.h
+@@ -274,6 +274,36 @@ void qemu_anon_ram_free(void *ptr, size_t size);
+  * each page reads either its old contents or zero. Returns 0 or -errno.
+  */
+ int qemu_win32_discard_memory(void *addr, size_t length);
++
++/*
++ * Lazily committed guest RAM (prototype, ModAVD/ModAVD#254). With a mode
++ * other than 0 the next large qemu_anon_ram_alloc() only reserves address
++ * space; 2 MiB pieces are committed when the guest (WHPX memory access exit)
++ * or the host first touches them.
++ *   0: off, guest RAM is committed at start (the default)
++ *   1: commit on first touch
++ *   2: also give the commit charge back when free pages are reported
++ * Set by the accelerator before the machine's RAM is allocated: only WHPX
++ * knows how to turn a guest access into a commit.
++ */
++void qemu_win32_lazy_ram_set_mode(int mode);
++/*
++ * A guest access faulted on @hva. Returns true when @hva is lazy RAM whose
++ * piece was not known to be committed; it is committed on return and the
++ * access can be retried. False: not ours, treat the exit as before.
++ */
++bool qemu_win32_lazy_ram_fault(void *hva);
++/*
++ * Make [addr, addr + len) safe for the host to use, for the kernel too
++ * (ReadFile into reserved-only memory fails with ERROR_NOACCESS). A no-op
++ * outside lazy RAM. Waits while the host cannot commit.
++ */
++void qemu_win32_lazy_ram_ensure(void *addr, size_t len);
++/*
++ * Decommit a page-aligned range of lazy RAM. 0 on success, -ENOTSUP when
++ * the range is not lazy RAM or the mode does not decommit.
++ */
++int qemu_win32_lazy_ram_decommit(void *addr, size_t len);
+ #endif
+ 
+ extern bool insufficientMemMessage;
+diff --git a/target/i386/whpx-all.c b/target/i386/whpx-all.c
+index 12f9ee8d0..ecc4204da 100644
+--- a/target/i386/whpx-all.c
++++ b/target/i386/whpx-all.c
+@@ -1774,6 +1774,29 @@ static void whpx_exit_stats_account(const WHV_RUN_VP_EXIT_CONTEXT *ctx)
+     }
+ }
+ 
++/*
++ * MAS: lazily committed guest RAM (ANDROID_EMU_LAZY_RAM, qemu/osdep.h).
++ * The whole RAM block is mapped into the partition while most of it is only
++ * reserved in our address space. A guest access to a page that is not
++ * committed exits with WHvRunVpExitReasonMemoryAccess and GpaUnmapped = 0
++ * (measured on Windows 11 26200; not documented); after VirtualAlloc(
++ * MEM_COMMIT) the instruction runs when the processor is resumed, without
++ * mapping anything again.
++ */
++static int whpx_lazy_ram_mode;
++
++static bool whpx_lazy_ram_fault(const WHV_MEMORY_ACCESS_CONTEXT *ctx)
++{
++    bool found = false;
++    void *hva;
++
++    if (!whpx_lazy_ram_mode || ctx->AccessInfo.GpaUnmapped) {
++        return false;
++    }
++    hva = whpx_gpa2hva(ctx->Gpa, &found);
++    return found && qemu_win32_lazy_ram_fault(hva);
++}
++
+ static int whpx_vcpu_run(CPUState *cpu)
+ {
+     HRESULT hr;
+@@ -1820,6 +1843,11 @@ static int whpx_vcpu_run(CPUState *cpu)
+ 
+         switch (vcpu->exit_ctx.ExitReason) {
+         case WHvRunVpExitReasonMemoryAccess:
++            if (whpx_lazy_ram_fault(&vcpu->exit_ctx.MemoryAccess)) {
++                /* Committed now: run the same instruction again. */
++                ret = 0;
++                break;
++            }
+             ret = whpx_handle_mmio(cpu, &vcpu->exit_ctx.MemoryAccess);
+             break;
+ 
+@@ -2825,6 +2853,15 @@ static int whpx_accel_init(MachineState *ms)
+ 
+     whpx_memory_init();
+ 
++    {
++        /* Before the board allocates RAM. 1: commit on touch, 2: + decommit. */
++        const char *lazy = getenv("ANDROID_EMU_LAZY_RAM");
++        if (lazy && (lazy[0] == '1' || lazy[0] == '2') && !lazy[1]) {
++            whpx_lazy_ram_mode = lazy[0] - '0';
++            qemu_win32_lazy_ram_set_mode(whpx_lazy_ram_mode);
++        }
++    }
++
+     qemu_add_vm_change_state_handler(whpx_vm_state_change, NULL);
+ 
+     cpu_interrupt_handler = whpx_handle_interrupt;
+diff --git a/util/oslib-win32.c b/util/oslib-win32.c
+index 7f37518bf..c6fcad9a1 100644
+--- a/util/oslib-win32.c
++++ b/util/oslib-win32.c
+@@ -39,6 +39,7 @@
+ #include "qemu/sockets.h"
+ #include "qemu/cutils.h"
+ #include "qemu/error-report.h"
++#include "qemu/bitmap.h"
+ 
+ /* this must come after including "trace.h" */
+ #include <shlobj.h>
+@@ -72,10 +73,230 @@ void *qemu_memalign(size_t alignment, size_t size)
+ 
+ bool insufficientMemMessage = false;
+ 
++/*
++ * Lazily committed guest RAM, see qemu/osdep.h. One range (the machine's
++ * RAM) is reserved without commit charge; 2 MiB pieces are committed on
++ * first touch. lazy_ram.committed has one bit per piece: set means the whole
++ * piece is known to be committed. Committing is idempotent and keeps the
++ * contents, so a clear bit is always safe; a set bit is only cleared by a
++ * decommit, under the lock, before the pages go away.
++ */
++#define LAZY_RAM_PIECE      ((size_t)2 << 20)
++#define LAZY_RAM_MIN_SIZE   ((size_t)512 << 20)
++
++static struct {
++    int mode;
++    uint8_t *base;
++    size_t size;
++    unsigned long *committed;
++    CRITICAL_SECTION lock;
++    /* statistics, under the lock */
++    uint64_t committed_bytes, logged_bytes, decommitted_bytes;
++    uint64_t by_guest, by_host, by_exception, waits;
++} lazy_ram;
++
++void qemu_win32_lazy_ram_set_mode(int mode)
++{
++    lazy_ram.mode = mode;
++}
++
++static inline bool lazy_ram_has(const void *p)
++{
++    return lazy_ram.base && (const uint8_t *)p >= lazy_ram.base &&
++           (const uint8_t *)p < lazy_ram.base + lazy_ram.size;
++}
++
++/* Commits piece @i. Called with the lock held; returns only once it holds. */
++static void lazy_ram_commit_piece_locked(size_t i, uint64_t *counter)
++{
++    uint8_t *start = lazy_ram.base + i * LAZY_RAM_PIECE;
++    size_t len = MIN(LAZY_RAM_PIECE, lazy_ram.size - i * LAZY_RAM_PIECE);
++    unsigned tries = 0;
++
++    /*
++     * The host may be at its commit limit. Windows grows a system-managed
++     * page file on demand, so a refusal is often gone a moment later; until
++     * then this thread (a vCPU, or the device model on the guest's behalf)
++     * waits instead of taking the emulator down.
++     */
++    while (!VirtualAlloc(start, len, MEM_COMMIT, PAGE_READWRITE)) {
++        if (tries++ % 100 == 0) {
++            error_report("MAS: lazy RAM: the host cannot commit %zu KiB "
++                         "(error %lu, %u s); waiting for memory",
++                         len >> 10, GetLastError(), tries / 20);
++        }
++        lazy_ram.waits++;
++        Sleep(50);
++    }
++    if (!test_bit(i, lazy_ram.committed)) {
++        set_bit(i, lazy_ram.committed);
++        lazy_ram.committed_bytes += len;
++    }
++    (*counter)++;
++    if (lazy_ram.committed_bytes >= lazy_ram.logged_bytes + (512u << 20)) {
++        lazy_ram.logged_bytes = lazy_ram.committed_bytes;
++        info_report("MAS: lazy RAM: %" PRIu64 " of %zu MiB committed "
++                    "(pieces by guest %" PRIu64 ", host %" PRIu64
++                    ", exception %" PRIu64 "; given back %" PRIu64
++                    " MiB in total; waits %" PRIu64 ")",
++                    lazy_ram.committed_bytes >> 20, lazy_ram.size >> 20,
++                    lazy_ram.by_guest, lazy_ram.by_host,
++                    lazy_ram.by_exception, lazy_ram.decommitted_bytes >> 20,
++                    lazy_ram.waits);
++    }
++}
++
++bool qemu_win32_lazy_ram_fault(void *hva)
++{
++    size_t i;
++    bool ours;
++
++    if (!lazy_ram_has(hva)) {
++        return false;
++    }
++    i = ((uint8_t *)hva - lazy_ram.base) / LAZY_RAM_PIECE;
++    EnterCriticalSection(&lazy_ram.lock);
++    /*
++     * A set bit means this exit has another reason (a write to a read-only
++     * mapping of RAM, or another vCPU committed the piece just now): the
++     * caller emulates the access, which goes through the host paths below.
++     */
++    ours = !test_bit(i, lazy_ram.committed);
++    if (ours) {
++        lazy_ram_commit_piece_locked(i, &lazy_ram.by_guest);
++    }
++    LeaveCriticalSection(&lazy_ram.lock);
++    return ours;
++}
++
++void qemu_win32_lazy_ram_ensure(void *addr, size_t len)
++{
++    size_t first, last, i;
++
++    if (!len || !lazy_ram_has(addr)) {
++        return;
++    }
++    first = ((uint8_t *)addr - lazy_ram.base) / LAZY_RAM_PIECE;
++    last = (MIN((size_t)((uint8_t *)addr - lazy_ram.base) + len,
++                lazy_ram.size) - 1) / LAZY_RAM_PIECE;
++    for (i = first; i <= last; i++) {
++        if (likely(test_bit(i, lazy_ram.committed))) {
++            continue;
++        }
++        EnterCriticalSection(&lazy_ram.lock);
++        if (!test_bit(i, lazy_ram.committed)) {
++            lazy_ram_commit_piece_locked(i, &lazy_ram.by_host);
++        }
++        LeaveCriticalSection(&lazy_ram.lock);
++    }
++}
++
++int qemu_win32_lazy_ram_decommit(void *addr, size_t len)
++{
++    size_t first, last, i;
++    int ret = 0;
++
++    if (lazy_ram.mode < 2 || !len || !lazy_ram_has(addr) ||
++        !lazy_ram_has((uint8_t *)addr + len - 1)) {
++        return -ENOTSUP;
++    }
++    first = ((uint8_t *)addr - lazy_ram.base) / LAZY_RAM_PIECE;
++    last = ((uint8_t *)addr + len - 1 - lazy_ram.base) / LAZY_RAM_PIECE;
++    if (first == 0) {
++        return -ENOTSUP;    /* the first piece stays committed, see below */
++    }
++    EnterCriticalSection(&lazy_ram.lock);
++    for (i = first; i <= last; i++) {
++        if (test_bit(i, lazy_ram.committed)) {
++            clear_bit(i, lazy_ram.committed);
++            lazy_ram.committed_bytes -=
++                MIN(LAZY_RAM_PIECE, lazy_ram.size - i * LAZY_RAM_PIECE);
++        }
++    }
++    /*
++     * The guest keeps a reported block isolated until we return it, so
++     * nothing touches these pages now. A piece that is only partly inside
++     * the range keeps its other pages; its bit is clear, so the next toucher
++     * commits the whole piece again (which leaves committed pages alone).
++     */
++    if (VirtualFree(addr, len, MEM_DECOMMIT)) {
++        lazy_ram.decommitted_bytes += len;
++    } else {
++        ret = -EINVAL;
++    }
++    LeaveCriticalSection(&lazy_ram.lock);
++    return ret;
++}
++
++/*
++ * Backstop for host code that reaches guest RAM without going through
++ * qemu_ram_ptr_length() / address_space_map(): the access violation on a
++ * reserved page commits the piece and the instruction is retried. Kernel
++ * mode accesses (ReadFile, recv into guest memory) never get here, they fail
++ * with ERROR_NOACCESS; those callers must use the paths above.
++ */
++static LONG CALLBACK lazy_ram_exception(EXCEPTION_POINTERS *info)
++{
++    const EXCEPTION_RECORD *rec = info->ExceptionRecord;
++    void *where;
++    size_t i;
++
++    if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
++        rec->NumberParameters < 2) {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++    where = (void *)rec->ExceptionInformation[1];
++    if (!lazy_ram_has(where)) {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++    i = ((uint8_t *)where - lazy_ram.base) / LAZY_RAM_PIECE;
++    EnterCriticalSection(&lazy_ram.lock);
++    /* Not trusting the bit: commit again, it costs one system call. */
++    lazy_ram_commit_piece_locked(i, &lazy_ram.by_exception);
++    LeaveCriticalSection(&lazy_ram.lock);
++    return EXCEPTION_CONTINUE_EXECUTION;
++}
++
++static void *lazy_ram_alloc(size_t size)
++{
++    uint8_t *ptr = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_READWRITE);
++    uint64_t unused = 0;
++
++    if (!ptr) {
++        return NULL;
++    }
++    InitializeCriticalSection(&lazy_ram.lock);
++    lazy_ram.committed = bitmap_new(DIV_ROUND_UP(size, LAZY_RAM_PIECE));
++    lazy_ram.size = size;
++    lazy_ram.base = ptr;
++    /*
++     * The first piece is committed for good: the legacy area below 1 MiB has
++     * read-only mappings of RAM (shadowed BIOS), and a write there exits
++     * without GpaUnmapped just like a touch of a reserved page does.
++     */
++    EnterCriticalSection(&lazy_ram.lock);
++    lazy_ram_commit_piece_locked(0, &unused);
++    LeaveCriticalSection(&lazy_ram.lock);
++    AddVectoredExceptionHandler(1, lazy_ram_exception);
++    info_report("MAS: lazy RAM: reserved %zu MiB at %p, mode %d (commit on "
++                "first touch%s)", size >> 20, ptr, lazy_ram.mode,
++                lazy_ram.mode >= 2 ? ", decommit reported free pages" : "");
++    return ptr;
++}
++
+ void *qemu_anon_ram_alloc(size_t size, uint64_t *align, bool shared)
+ {
+     void *ptr;
+ 
++    if (lazy_ram.mode > 0 && !lazy_ram.base && size >= LAZY_RAM_MIN_SIZE) {
++        ptr = lazy_ram_alloc(size);
++        if (ptr) {
++            trace_qemu_anon_ram_alloc(size, ptr);
++            return ptr;
++        }
++        /* No address space for the reservation: allocate as before. */
++    }
++
+     /* FIXME: this is not exactly optimal solution since VirtualAlloc
+        has 64Kb granularity, but at least it guarantees us that the
+        memory is page aligned. */
+@@ -148,6 +369,9 @@ void qemu_anon_ram_free(void *ptr, size_t size)
+ {
+     trace_qemu_anon_ram_free(ptr, size);
+     if (ptr) {
++        if (ptr == lazy_ram.base) {
++            lazy_ram.base = NULL;
++        }
+         VirtualFree(ptr, 0, MEM_RELEASE);
+     }
+ }

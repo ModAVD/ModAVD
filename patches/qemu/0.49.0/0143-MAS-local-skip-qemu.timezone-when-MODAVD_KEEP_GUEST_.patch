@@ -1,0 +1,50 @@
+From cfb062052830b26895a7349b03445e1f59392b69 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Tue, 1 Dec 2026 23:06:44 +0100
+Subject: [PATCH 143/163] MAS local: skip qemu.timezone when
+ MODAVD_KEEP_GUEST_TIMEZONE=1
+
+ModAVD sets the guest time zone once, on the first boot after an
+instance is created, and from then on Android owns it. Every boot
+still sent the boot property qemu.timezone, though: the guest's
+init.ranchu.rc copies vendor.qemu.timezone into persist.sys.timezone,
+and on Windows without -timezone the value is "Unknown/Unknown", which
+system_server turns into GMT. A zone picked in Android settings was
+lost on the next boot.
+
+When the process environment has MODAVD_KEEP_GUEST_TIMEZONE=1, do not
+add qemu.timezone and log one line saying so. qemu-props then never
+sets vendor.qemu.timezone, the init trigger does not fire and
+persist.sys.timezone stays as the guest left it. Any other value, or
+no variable, keeps the old behaviour. The modem's +CTZV time update is
+unchanged; the guest only uses it while automatic time zone is on.
+
+Refs ModAVD/ModAVD#372
+
+Change-Id: I6a5ad5d4bc7a6c08bce38a34dc4d6b8ffcbdafb4
+---
+ android/android-emu/android/qemu-setup.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/android/android-emu/android/qemu-setup.cpp b/android/android-emu/android/qemu-setup.cpp
+index 7dc36ee9d..15228a6e0 100644
+--- a/android/android-emu/android/qemu-setup.cpp
++++ b/android/android-emu/android/qemu-setup.cpp
+@@ -347,6 +347,17 @@ static bool setup_console_and_adb_ports(int console_port,
+ }
+ 
+ static void inject_timezone_boot_property() {
++    // ModAVD sets the guest time zone once, on the first boot after the
++    // instance is created; later boots run with MODAVD_KEEP_GUEST_TIMEZONE=1.
++    // Without qemu.timezone the guest's init.ranchu.rc trigger
++    // (vendor.qemu.timezone=*) never fires, so persist.sys.timezone keeps
++    // whatever the user picked in Android settings.
++    if (android::base::System::get()->envGet("MODAVD_KEEP_GUEST_TIMEZONE") ==
++        "1") {
++        dinfo("MODAVD_KEEP_GUEST_TIMEZONE=1: not setting boot property "
++              "qemu.timezone, the guest keeps its own time zone");
++        return;
++    }
+     char tzname[64];
+     char* end = tzname + sizeof(tzname);
+     char* p = bufprint_zoneinfo_timezone(tzname, end);

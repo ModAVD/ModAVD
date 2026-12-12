@@ -1,0 +1,442 @@
+From 68a2375c3a0fb9c5f7735e676b3f7fd6aada22b5 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 28 Nov 2026 20:10:35 +0100
+Subject: [PATCH 124/163] MAS local: copy shared memory frames on their own
+ thread
+
+Every frame the guest posts was copied into the screenshot shared memory
+(SHM_videmulator<port>) on the post path. VideoFrameSharer::
+frameAvailable() called the read-pixels function (FrameBuffer::
+getPixels()), which queues GetPixels on the gfxstream readback thread
+and waits for it: map the PBO of the previous frame (waiting for the
+GPU if its glReadPixels is not done) and memcpy 3.7 MB (720p) out. The
+caller is FrameBuffer::postImpl(), on the render thread that serves the
+guest compositor, holding the FrameBuffer lock. In the logs this costs
+0.3-1.9 ms per frame on average, with single frames of 61-415 ms when
+the GPU is busy (process teardown, new pipelines). The guest compositor
+waits for all of it.
+
+frameAvailable() now only wakes a thread of the sharer's own
+(LatestFrameCopier), which runs the same copy and header update. Frames
+that arrive while a copy is pending fold into it, and frames that
+arrive while a copy runs cause one more copy afterwards, so the shared
+memory ends on the newest frame and nothing queues up. The 41 ms flush
+of the last frame (GpuFrameBridge timer, main loop) goes through the
+same callback, so it only wakes the thread too.
+
+The renderer side already supports this: ReadbackWorkerGl keeps
+glReadPixels off the buffer being copied (mIsCopying, three buffers),
+which was meant for a consumer copying while the next frame is read
+back; getPixels() takes no FrameBuffer lock.
+
+Shared memory name, size, header and pixel format do not change. The
+writer is still one thread at a time, pixels first and then
+frameNumber and tsUs, so readers that compare frameNumber before and
+after their copy work as before. tsUs is still taken right after the
+pixels are written.
+
+Ordering:
+- start() starts the thread before registering the frame callback.
+- stop() joins the thread before unregistering the callback; frames
+  that arrive in between are dropped. A running copy is waited for.
+- On exit, stopRenderer() calls quiesce_shared_memory_module() before
+  android_stopOpenglesRenderer(true), so no copy can call into the
+  FrameBuffer while it is being destroyed. The callback stays
+  registered; the render threads are already stopped by then.
+
+The flush of the last frame is skipped by the readback worker while a
+copy is in progress (FlushResult::OK_NOT_READY_FOR_READ). With the copy
+on its own thread that can happen when a long copy overlaps the end of
+an animation, and the last frame would not reach the shared memory
+until the next post. GpuFrameBridge now sees that the flush delivered
+nothing (still Firing after it returns) and tries again after another
+41 ms, up to 12 times (about 0.5 s).
+
+ANDROID_EMU_SHM_SYNC_COPY=1 brings back the synchronous copy on the
+post path. The log says which one runs ("shm-copy: copy thread").
+
+Test: LatestFrameCopier is header-only; a standalone test (built with
+clang-cl from prebuilts, not part of the build) covers start/stop with
+no frames, frames before start and after stop dropped, restart, the
+copy running on its own thread, 40 frames against a 30 ms copy giving
+4 copies that end on frame 40 with notify() never waiting, stop()
+waiting for a running copy and dropping the pending one, sync mode
+copying every frame on the caller's thread and stop() waiting for a
+copy on another thread, and 2000 frames from 4 threads. All pass.
+VideoFrameSharer.cpp, screen-recorder.cpp, GpuFrameBridge.cpp and
+main-common-ui.c pass a syntax-only compile with the flags of the
+release build. The emulator has not been rebuilt or run with this
+change.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: Ib0823718ae3eb814ff5bd59fdc6bce309cc2ccce
+---
+ .../android/opengl/GpuFrameBridge.cpp         |  20 +++
+ .../android/recording/screen-recorder.h       |   3 +
+ .../src/android/recording/screen-recorder.cpp |  11 ++
+ .../recording/video/LatestFrameCopier.h       | 151 ++++++++++++++++++
+ .../recording/video/VideoFrameSharer.cpp      |  28 +++-
+ .../recording/video/VideoFrameSharer.h        |  10 ++
+ .../src/android/main-common-ui.c              |   8 +
+ 7 files changed, 230 insertions(+), 1 deletion(-)
+ create mode 100644 android/android-ui/modules/aemu-recording/src/android/recording/video/LatestFrameCopier.h
+
+diff --git a/android/android-emu/android/opengl/GpuFrameBridge.cpp b/android/android-emu/android/opengl/GpuFrameBridge.cpp
+index 1488ca20f..f60166e42 100644
+--- a/android/android-emu/android/opengl/GpuFrameBridge.cpp
++++ b/android/android-emu/android/opengl/GpuFrameBridge.cpp
+@@ -107,6 +107,22 @@ public:
+                 mDelayCallback = FrameDelay::Firing;
+                 delay.unlock();
+                 mFlushPixelPipeline(mDisplayId);
++                delay.lock();
++                // A flush that delivered the last frame went through
++                // postFrame(), which moved Firing to NotScheduled. Still
++                // Firing means the readback worker skipped it, because a
++                // copy was in progress (the shared memory copy now runs on
++                // its own thread and can overlap the flush, ModAVD/ModAVD#254).
++                // Try again a little later so the last frame still arrives.
++                if (mDelayCallback == FrameDelay::Firing) {
++                    if (mFlushRetries < kMaxFlushRetries) {
++                        ++mFlushRetries;
++                        mTimer->startRelative(kFrameDelayMs);
++                        mDelayCallback = FrameDelay::Scheduled;
++                    } else {
++                        mDelayCallback = FrameDelay::NotScheduled;
++                    }
++                }
+                 break;
+             default:
+                 assert(false);
+@@ -194,6 +210,7 @@ public:
+         if (mReceiver) {
+             mReceiver(mReceiverOpaque);
+             AutoLock delay(mDelayLock);
++            mFlushRetries = 0;
+             switch (mDelayCallback) {
+                 case FrameDelay::NotScheduled:
+                     mTimer->startRelative(kFrameDelayMs);
+@@ -234,6 +251,9 @@ private:
+     std::unique_ptr<android::base::Looper::Timer> mTimer;
+     Lock mDelayLock;
+     FrameDelay mDelayCallback{FrameDelay::NotScheduled};
++    // Skipped flushes retried since the last frame (about 0.5 s in all).
++    static constexpr int kMaxFlushRetries = 12;
++    int mFlushRetries = 0;
+ };
+ }  // namespace
+ // static
+diff --git a/android/android-ui/modules/aemu-recording/include/android/recording/screen-recorder.h b/android/android-ui/modules/aemu-recording/include/android/recording/screen-recorder.h
+index ef511162b..209c2188f 100644
+--- a/android/android-ui/modules/aemu-recording/include/android/recording/screen-recorder.h
++++ b/android/android-ui/modules/aemu-recording/include/android/recording/screen-recorder.h
+@@ -51,4 +51,7 @@ extern RecorderStates screen_recorder_state_get(void);
+ extern const char* start_shared_memory_module(int desiredFps);
+ // Stops the webrtc module
+ extern bool stop_shared_memory_module();
++// Stops the thread that copies frames into the shared memory and drops the
++// frames that still arrive. Call on exit, before the renderer is destroyed.
++extern void quiesce_shared_memory_module(void);
+ ANDROID_END_HEADER
+diff --git a/android/android-ui/modules/aemu-recording/src/android/recording/screen-recorder.cpp b/android/android-ui/modules/aemu-recording/src/android/recording/screen-recorder.cpp
+index 54d536c59..9a51d5eba 100644
+--- a/android/android-ui/modules/aemu-recording/src/android/recording/screen-recorder.cpp
++++ b/android/android-ui/modules/aemu-recording/src/android/recording/screen-recorder.cpp
+@@ -506,6 +506,17 @@ bool stop_shared_memory_module() {
+ }
+ 
+ extern "C" {
++// Called from stopRenderer() on exit (declared in
++// android/recording/screen-recorder.h): the copy thread must be gone before
++// the renderer it reads frames from is destroyed.
++void quiesce_shared_memory_module(void) {
++    auto& globals = *sGlobals;
++    if (globals.webrtc_module) {
++        globals.webrtc_module->quiesce();
++    }
++}
++
++
+ const char* start_webrtc(int fps) {
+     return start_shared_memory_module(fps);
+ }
+diff --git a/android/android-ui/modules/aemu-recording/src/android/recording/video/LatestFrameCopier.h b/android/android-ui/modules/aemu-recording/src/android/recording/video/LatestFrameCopier.h
+new file mode 100644
+index 000000000..013d021ee
+--- /dev/null
++++ b/android/android-ui/modules/aemu-recording/src/android/recording/video/LatestFrameCopier.h
+@@ -0,0 +1,151 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#pragma once
++
++#include <condition_variable>
++#include <functional>
++#include <mutex>
++#include <thread>
++#include <utility>
++
++namespace android {
++namespace recording {
++
++// Runs the copy of a posted frame into the shared memory on a thread of its
++// own, so that the renderer's post path only has to wake it up.
++//
++// notify() marks a frame as pending and wakes the thread. Frames notified
++// while a copy is pending fold into that copy, and frames notified while a
++// copy runs cause exactly one more copy afterwards, so the thread always ends
++// on the newest frame and never queues up stale ones.
++//
++// In sync mode notify() runs the copy on the caller's thread instead, which
++// is how frames were copied before this class existed.
++//
++// start() and stop() are meant to be called from one thread (the main loop).
++// After stop() returns, no copy is running and frames notified later are
++// dropped, in both modes, until start() is called again. That lets the owner
++// stop the copier before whatever the copy function calls into goes away.
++class LatestFrameCopier {
++public:
++    using CopyFn = std::function<void()>;
++    enum class Mode { Async, Sync };
++
++    // "1" selects the synchronous copy; anything else, or unset, the thread.
++    static Mode modeFromEnv(const char* value) {
++        return value && value[0] == '1' && value[1] == '\0' ? Mode::Sync
++                                                            : Mode::Async;
++    }
++
++    LatestFrameCopier(CopyFn copy, Mode mode)
++        : mCopy(std::move(copy)), mMode(mode) {}
++    ~LatestFrameCopier() { stop(); }
++
++    LatestFrameCopier(const LatestFrameCopier&) = delete;
++    LatestFrameCopier& operator=(const LatestFrameCopier&) = delete;
++
++    Mode mode() const { return mMode; }
++
++    void start() {
++        std::lock_guard<std::mutex> lock(mLock);
++        mStopped = false;
++        if (mMode == Mode::Sync || mThread.joinable()) {
++            return;
++        }
++        mStopping = false;
++        mPending = false;
++        mThread = std::thread([this] { run(); });
++    }
++
++    void stop() {
++        std::thread thread;
++        {
++            std::unique_lock<std::mutex> lock(mLock);
++            mStopped = true;
++            mStopping = true;
++            mPending = false;
++            thread = std::move(mThread);
++            // A synchronous copy may be running on a renderer thread.
++            mIdle.wait(lock, [this] { return mSyncCopies == 0; });
++        }
++        mWake.notify_all();
++        if (thread.joinable()) {
++            if (thread.get_id() == std::this_thread::get_id()) {
++                thread.detach();  // Cannot join ourselves; not expected.
++            } else {
++                thread.join();
++            }
++        }
++    }
++
++    // Called by the renderer for each frame that reached the readback
++    // pipeline, from a render thread or the main loop.
++    void notify() {
++        if (mMode == Mode::Sync) {
++            {
++                std::lock_guard<std::mutex> lock(mLock);
++                if (mStopped) {
++                    return;
++                }
++                ++mSyncCopies;
++            }
++            mCopy();
++            {
++                std::lock_guard<std::mutex> lock(mLock);
++                --mSyncCopies;
++            }
++            mIdle.notify_all();
++            return;
++        }
++        {
++            std::lock_guard<std::mutex> lock(mLock);
++            if (mStopped || mStopping || mPending) {
++                return;
++            }
++            mPending = true;
++        }
++        mWake.notify_one();
++    }
++
++private:
++    void run() {
++        std::unique_lock<std::mutex> lock(mLock);
++        for (;;) {
++            mWake.wait(lock, [this] { return mPending || mStopping; });
++            if (mStopping) {
++                return;
++            }
++            mPending = false;
++            lock.unlock();
++            mCopy();
++            lock.lock();
++        }
++    }
++
++    const CopyFn mCopy;
++    const Mode mMode;
++
++    std::mutex mLock;
++    std::condition_variable mWake;  // mPending or mStopping changed.
++    std::condition_variable mIdle;  // mSyncCopies dropped.
++    std::thread mThread;
++    bool mPending = false;    // A frame is waiting for the thread.
++    bool mStopping = false;   // The thread is asked to exit.
++    bool mStopped = true;     // Not started, or stopped: drop frames.
++    int mSyncCopies = 0;      // Synchronous copies in progress.
++};
++
++}  // namespace recording
++}  // namespace android
+diff --git a/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp b/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp
+index c648d66e5..06aa0e558 100644
+--- a/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp
++++ b/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include "android/recording/video/VideoFrameSharer.h"
+ 
++#include <stdlib.h>                            // for getenv
+ #include <string.h>                            // for memcpy, size_t
+ #include <sys/types.h>                         // for mode_t
+ #include <functional>                          // for _1, _2, _3
+@@ -48,7 +49,9 @@ VideoFrameSharer::VideoFrameSharer(uint32_t fbWidth,
+     : mVideo({fbWidth, fbHeight, 60}),
+       mHandle(handle),
+       mPixelBufferSize(getPixelBytes(mVideo)),
+-      mMemory(handle, sizeof(mVideo) + getPixelBytes(mVideo)) {}
++      mMemory(handle, sizeof(mVideo) + getPixelBytes(mVideo)),
++      mCopier([this] { copyFrame(); },
++              LatestFrameCopier::modeFromEnv(getenv("ANDROID_EMU_SHM_SYNC_COPY"))) {}
+ 
+ VideoFrameSharer::~VideoFrameSharer() {
+     stop();
+@@ -86,6 +89,14 @@ void VideoFrameSharer::frameCallbackForwarder(void* opaque) {
+ }
+ 
+ void VideoFrameSharer::start() {
++    if (!mStarted) {
++        LOG(INFO) << "shm-copy: "
++                  << (mCopier.mode() == LatestFrameCopier::Mode::Sync
++                              ? "synchronous (ANDROID_EMU_SHM_SYNC_COPY=1)"
++                              : "copy thread");
++    }
++    // The copier must run before the first frame can arrive.
++    mCopier.start();
+     gpu_register_shared_memory_callback(&VideoFrameSharer::frameCallbackForwarder, this);
+     mStarted = true;
+ }
+@@ -99,10 +110,25 @@ void VideoFrameSharer::stop() {
+         return;
+     }
+     mStarted = false;
++    // Join the copy thread first: once it is gone no copy can call into the
++    // renderer, and frames that still come in before the callback is removed
++    // are dropped.
++    mCopier.stop();
+     gpu_unregister_shared_memory_callback(this);
+ }
+ 
++void VideoFrameSharer::quiesce() {
++    mCopier.stop();
++}
++
++// Runs on the renderer's post path (a render thread, or the main loop for the
++// 41 ms flush of the last frame). Only wakes the copier, unless the
++// synchronous copy is selected.
+ void VideoFrameSharer::frameAvailable() {
++    mCopier.notify();
++}
++
++void VideoFrameSharer::copyFrame() {
+     VideoInfo* info = (VideoInfo*)mMemory.get();
+     uint8_t* bPixels = (uint8_t*)mMemory.get() + sizeof(mVideo);
+     // TODO: enable displayId > 0
+diff --git a/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.h b/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.h
+index 19fd59c24..6df0e5971 100644
+--- a/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.h
++++ b/android/android-ui/modules/aemu-recording/src/android/recording/video/VideoFrameSharer.h
+@@ -20,6 +20,7 @@
+ #include <memory>                              // for unique_ptr
+ #include <string>                              // for string, basic_string
+ #include "aemu/base/memory/SharedMemory.h"  // for SharedMemory
++#include "android/recording/video/LatestFrameCopier.h"
+ #include "host-common/opengles.h"                  // for ReadPixelsFunc
+ 
+ namespace android {
+@@ -66,10 +67,15 @@ public:
+     bool initialize();
+     void start();
+     void stop();
++    // Stops the copy thread and drops later frames, but leaves the frame
++    // callback registered. For emulator exit, before the renderer that the
++    // copy reads from is torn down.
++    void quiesce();
+ 
+ private:
+     static void frameCallbackForwarder(void* opaque);
+     void frameAvailable();
++    void copyFrame();
+     static size_t getPixelBytes(VideoInfo info);
+ 
+     VideoInfo mVideo = {0};
+@@ -80,6 +86,10 @@ private:
+     size_t mPixelBufferSize;
+     // start() registered the frame callback; stop() only undoes a real start.
+     bool mStarted = false;
++    // Copies the newest frame on its own thread (ModAVD/ModAVD#254), or on
++    // the renderer's thread with ANDROID_EMU_SHM_SYNC_COPY=1. Declared last:
++    // it calls copyFrame(), which uses the members above.
++    LatestFrameCopier mCopier;
+ 
+     static std::atomic<uint64_t> sFrameCounter;
+ };
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/main-common-ui.c b/android/android-ui/modules/aemu-ui-window/src/android/main-common-ui.c
+index df673899e..a287b9603 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/main-common-ui.c
++++ b/android/android-ui/modules/aemu-ui-window/src/android/main-common-ui.c
+@@ -496,6 +496,14 @@ RendererConfig getLastRendererConfig(void) {
+     return lastRendererConfig;
+ }
+ 
++// Declared in android/recording/screen-recorder.h (aemu-recording). That
++// header is not included here because android/emulator-window.h already pulls
++// in host-common/screen-recorder.h, which declares the same recorder API on
++// top of its own agent headers.
++extern void quiesce_shared_memory_module(void);
++
+ void stopRenderer(void) {
++    // The shared memory copy thread calls into the renderer; stop it first.
++    quiesce_shared_memory_module();
+     android_stopOpenglesRenderer(true);
+ }

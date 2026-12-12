@@ -1,0 +1,210 @@
+From e7072c572889f98ecf8b08b62fe811e0e7452a28 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 29 Nov 2026 02:30:55 +0100
+Subject: [PATCH 136/163] MAS local: lazy RAM: rehearse a host side wait
+ (TEST_REFUSE=...,host)
+
+Both rehearsals on the device (ANDROID_EMU_LAZY_RAM_TEST_REFUSE=
+2900,20) only ever made the guest side wait: the guest touches new
+pages long before any device model does (the whole run had 9 pieces
+committed by the host side), so the wait that matters most, a host
+side thread holding the big QEMU lock, was never seen.
+
+ANDROID_EMU_LAZY_RAM_TEST_REFUSE=<MiB>,<seconds>,host: the guest
+commits as usual. Once lazy RAM is past <MiB>, the first host side
+thread that asks for lazy RAM through qemu_win32_lazy_ram_ensure() (any
+piece, committed or not; that happens many times a second, every
+virtqueue and DMA mapping) is refused for <seconds>, so it waits the
+way a host side toucher does in a real shortage, holding whatever lock
+it holds; the guest stands back meanwhile, as it does for a real host
+waiter. Other threads are not refused. Logged:
+
+  MAS: lazy RAM: TEST: host side accesses once the guest is beyond
+  <MiB> MiB will be refused for <seconds> s (...)
+  MAS: lazy RAM: TEST: refusing host memory to thread <id> (QEMU main
+  loop, holding the big QEMU lock) for <seconds> s
+  MAS: lazy RAM: waiting for host memory: ... for the host (TEST,
+  simulated limit) ...
+
+then the usual still waiting / LONG WAIT (at 30 s and 60 s) / TEST:
+the simulated commit limit is lifted / host memory is back lines. The
+two-field form is unchanged; anything else in the variable is now
+ignored with a warning instead of silently.
+
+To try it: note the statistics line at the desktop (N MiB), start with
+ANDROID_EMU_LAZY_RAM=2 and ANDROID_EMU_LAZY_RAM_TEST_REFUSE=<N+300>,35,host
+and start a game; 35 s shows the 30 s line, 65 the 60 s one. While the
+waiter holds the big lock, display, devices, adb and the console stop
+and the guest's vCPUs block too (expect an RCU stall warning in the
+guest after 21 s); do not stop the instance from the manager meanwhile.
+
+Test: harness --host-drill (new): the variable's forms; below the line
+nothing waits; the guest goes past it; the first host thread waits on
+a committed piece, named in the log, notifier told; another host
+thread is not refused, also for a new piece; a guest access stands
+back; after the time the waiter goes on, "lifted", notifier balanced,
+nobody refused afterwards, "is back". The emulator has not been
+rebuilt or run with this change.
+
+Refs ModAVD/ModAVD#254
+
+Change-Id: I200ef0937594db277487c2e71b9968915b1ac39f
+---
+ util/lazy-ram-win32.inc.c | 98 +++++++++++++++++++++++++++++++++++----
+ 1 file changed, 90 insertions(+), 8 deletions(-)
+
+diff --git a/util/lazy-ram-win32.inc.c b/util/lazy-ram-win32.inc.c
+index 0456d41c9..32a46b40c 100644
+--- a/util/lazy-ram-win32.inc.c
++++ b/util/lazy-ram-win32.inc.c
+@@ -81,6 +81,8 @@ static struct {
+     bool stats_dirty;           /* something to log since the last line */
+     /* rehearsal of a refused commit, see lazy_ram_test_refuses_locked() */
+     uint64_t test_limit, test_ms, test_since;
++    bool test_host;             /* ",host": see lazy_ram_test_host_locked() */
++    DWORD test_thread;
+ } lazy_ram;
+ 
+ /*
+@@ -191,6 +193,33 @@ static void lazy_ram_stats_locked(uint64_t now, bool force, const char *prefix)
+                 lazy_ram.wait_start ? "; waiting now" : "");
+ }
+ 
++/*
++ * ANDROID_EMU_LAZY_RAM_TEST_REFUSE: "<MiB>,<seconds>" or
++ * "<MiB>,<seconds>,host". False: not valid, the rehearsal stays off.
++ */
++static bool lazy_ram_parse_test(const char *s, unsigned *mib, unsigned *sec,
++                                bool *host)
++{
++    char kind[8] = "";
++    int n;
++
++    *host = false;
++    if (!s) {
++        return false;
++    }
++    n = sscanf(s, "%u,%u,%7s", mib, sec, kind);
++    if (n < 2 || *mib < 64 || !*sec) {
++        return false;
++    }
++    if (n == 3) {
++        if (strcmp(kind, "host")) {
++            return false;
++        }
++        *host = true;
++    }
++    return true;
++}
++
+ /*
+  * Lock held. A rehearsal of the refused commit for a device, without starving
+  * the rest of the process the way a real commit limit (a job object) would:
+@@ -218,6 +247,45 @@ static bool lazy_ram_test_refuses_locked(size_t len)
+     return false;
+ }
+ 
++/*
++ * Lock held. The host side rehearsal, ...,<seconds>,host: the guest commits
++ * as usual; once it has taken lazy RAM past <MiB>, the first host side thread
++ * that asks for lazy RAM (any piece, committed or not) is refused for
++ * <seconds>, so that it waits the way a host side toucher does in a real
++ * shortage (holding whatever lock it holds). Other threads are not refused.
++ */
++static bool lazy_ram_test_host_locked(void)
++{
++    DWORD me = GetCurrentThreadId();
++
++    if (!lazy_ram.test_host || !lazy_ram.test_limit) {
++        return false;
++    }
++    if (!lazy_ram.test_thread) {
++        char who[192];
++
++        if (lazy_ram.committed_bytes <= lazy_ram.test_limit) {
++            return false;
++        }
++        lazy_ram.test_thread = me;
++        lazy_ram_describe_thread(who, sizeof(who));
++        info_report("MAS: lazy RAM: TEST: refusing host memory to %s for %"
++                    PRIu64 " s", who, lazy_ram.test_ms / 1000);
++    } else if (lazy_ram.test_thread != me) {
++        return false;
++    }
++    return lazy_ram_test_refuses_locked(0);
++}
++
++/* Without the lock: a hint for the fast path of qemu_win32_lazy_ram_ensure. */
++static inline bool lazy_ram_test_host_armed(void)
++{
++    return lazy_ram.test_host && lazy_ram.test_limit &&
++           lazy_ram.committed_bytes > lazy_ram.test_limit &&
++           (!lazy_ram.test_thread ||
++            lazy_ram.test_thread == GetCurrentThreadId());
++}
++
+ static void lazy_ram_wait_over_locked(uint64_t now, bool arm_spare);
+ 
+ /* Lock held. A commit was refused for piece @i. */
+@@ -296,7 +364,8 @@ static bool lazy_ram_try_commit_locked(size_t i, uint64_t *counter,
+     uint8_t *start = lazy_ram.base + i * LAZY_RAM_PIECE;
+     size_t len = lazy_ram_piece_len(i);
+ 
+-    if (unlikely(lazy_ram.test_limit) && !test_bit(i, lazy_ram.committed) &&
++    if (unlikely(lazy_ram.test_limit) && !lazy_ram.test_host &&
++        !test_bit(i, lazy_ram.committed) &&
+         lazy_ram_test_refuses_locked(len)) {
+         lazy_ram_refused_locked(i, ERROR_COMMITMENT_LIMIT,
+                                 "TEST (simulated limit)");
+@@ -400,8 +469,14 @@ static void lazy_ram_commit_for_host(size_t i, uint64_t *counter,
+         bool ok;
+ 
+         EnterCriticalSection(&lazy_ram.lock);
+-        ok = (trust_bit && test_bit(i, lazy_ram.committed)) ||
+-             lazy_ram_try_commit_locked(i, counter, who);
++        if (unlikely(lazy_ram.test_host) && lazy_ram_test_host_locked()) {
++            lazy_ram_refused_locked(i, ERROR_COMMITMENT_LIMIT,
++                                    "host (TEST, simulated limit)");
++            ok = false;
++        } else {
++            ok = (trust_bit && test_bit(i, lazy_ram.committed)) ||
++                 lazy_ram_try_commit_locked(i, counter, who);
++        }
+         if (!ok && lazy_ram.spare && !lazy_ram.test_limit) {
+             /* Hand the reserve's commit charge back and take it at once. */
+             VirtualFree(lazy_ram.spare, 0, MEM_RELEASE);
+@@ -478,7 +553,8 @@ void qemu_win32_lazy_ram_ensure(void *addr, size_t len)
+     last = (MIN((size_t)((uint8_t *)addr - lazy_ram.base) + len,
+                 lazy_ram.size) - 1) / LAZY_RAM_PIECE;
+     for (i = first; i <= last; i++) {
+-        if (likely(test_bit(i, lazy_ram.committed))) {
++        if (likely(test_bit(i, lazy_ram.committed)) &&
++            likely(!lazy_ram_test_host_armed())) {
+             continue;
+         }
+         lazy_ram_commit_for_host(i, &lazy_ram.by_host, "host", true);
+@@ -711,14 +787,20 @@ static void *lazy_ram_alloc(size_t size)
+     {
+         const char *test = getenv("ANDROID_EMU_LAZY_RAM_TEST_REFUSE");
+         unsigned mib = 0, sec = 0;
++        bool host = false;
+ 
+-        if (test && sscanf(test, "%u,%u", &mib, &sec) == 2 && mib >= 64 &&
+-            sec > 0) {
++        if (lazy_ram_parse_test(test, &mib, &sec, &host)) {
+             lazy_ram.test_limit = (uint64_t)mib << 20;
+             lazy_ram.test_ms = (uint64_t)sec * 1000;
+-            info_report("MAS: lazy RAM: TEST: commits beyond %u MiB will be "
++            lazy_ram.test_host = host;
++            info_report("MAS: lazy RAM: TEST: %s beyond %u MiB will be "
+                         "refused for %u s (ANDROID_EMU_LAZY_RAM_TEST_REFUSE)",
+-                        mib, sec);
++                        host ? "host side accesses once the guest is" :
++                        "commits", mib, sec);
++        } else if (test) {
++            warn_report("MAS: lazy RAM: TEST: ignoring "
++                        "ANDROID_EMU_LAZY_RAM_TEST_REFUSE=%s (expected "
++                        "<MiB>,<seconds> or <MiB>,<seconds>,host)", test);
+         }
+     }
+     AddVectoredExceptionHandler(1, lazy_ram_exception);

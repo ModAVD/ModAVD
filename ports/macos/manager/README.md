@@ -4,11 +4,13 @@
 
 ```sh
 ports/macos/manager/build.sh \
-  --source /path/to/clean/ModAVDManager --revision eb558334c8b6df582c205baf0ae05e349b8a8936 \
+  --source /path/to/clean/ModAVDManager --revision 8502a1ab21f54d62b8475f2f4bd64a70b9311cf0 \
   --version 0.42.1 --build 0.42.0 --output /path/to/new/manager-dist
 ```
 
-`--revision` 必须是精确的 40 位提交，`--source` 必须是该提交的干净 checkout。缺失源码时可克隆到一个新目录；已有 checkout 只读验证，不切分支、不打补丁、不清理修改。未跟踪文件及客体构建产物以外的 ignored 文件会被拒绝。选用包含 `internal/tools/macosproxyd` 构建入口的 Manager 提交。构建输出必须是新的目录，且不能与源码互相包含。
+`--revision` 必须是精确的 40 位提交，`--source` 必须是该提交的干净 checkout。缺失源码时可克隆到一个新目录。已有 checkout 只读验证，不切分支、不打补丁、不清理修改。未跟踪文件及客体构建产物以外的 ignored 文件会被拒绝。构建输出必须是新的目录，且不能与源码互相包含。
+
+构建和[装配](../README.md#准备-sdk-输入)使用同一份 Manager 源码。`--revision` 和 `--manager-revision` 要指向同一提交，其中应同时包含构建客体代理的 `internal/tools/macosproxyd` 和校验 SDK 的 `internal/tools/macossdk`。
 
 构建从固定提交提取临时源码副本，由 Manager 自己的构建入口生成并校验 Linux ARM64、amd64 两份原始 ELF。CLI 和 `.app` 在同一临时副本里嵌入载荷。默认执行 `go test ./...` 和 `go vet ./...`。显式传入 `--skip-checks` 时仍运行 `TestProxyDaemon`，收据记录实际检查范围。
 
