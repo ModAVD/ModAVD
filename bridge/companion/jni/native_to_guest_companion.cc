@@ -65,14 +65,19 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "ModAvdGate", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "ModAvdGate", __VA_ARGS__)
 
-// The experimental chainer (bridge/chain, see chain_api.h) is linked into this
-// library; off unless modavd.chain=1. Declared weak so the tests that compile this
-// file on its own still link: without the chainer the pointers are null and every
-// use below is skipped.
+// The experimental chainer (bridge/chain, see chain_api.h) and pretranslator
+// (bridge/pretrans, see pt_api.h) are linked into this library; off unless
+// modavd.chain=1 / modavd.pt is set. Declared weak so the tests that compile this
+// file on its own still link: without them the pointers are null and every use
+// below is skipped.
 extern "C" {
 __attribute__((weak)) int modavd_chain_install(void);
 __attribute__((weak)) int modavd_chain_fork_trylock(void);
 __attribute__((weak)) void modavd_chain_fork_unlock(void);
+__attribute__((weak)) int modavd_pt_install(void);
+__attribute__((weak)) void modavd_pt_fork_pause(void);
+__attribute__((weak)) void modavd_pt_fork_resume(void);
+__attribute__((weak)) void modavd_pt_fork_prepare(int locks_held);
 }
 
 namespace {
@@ -2003,6 +2008,9 @@ enum class ForkAttempt { kReady, kLockBusy, kCacheBusy, kUnknown, kDisabled };
 
 ForkAttempt TryForkLocks(CacheScanStats* measured = nullptr) {
   if (!g_fork_safety.load(std::memory_order_acquire)) return ForkAttempt::kDisabled;
+  // The pretranslator's workers start no new region while a fork is being prepared,
+  // so the cache can become quiescent (they finish the region they are in).
+  if (modavd_pt_fork_pause != nullptr) modavd_pt_fork_pause();
   int got = 0;
   for (; got < kNumForkLocks; ++got) {
     if (pthread_mutex_trylock(g_fork_locks[got]) != 0) break;
@@ -2063,7 +2071,16 @@ void YieldForkAttempt(ForkAttempt result) {
 void ForkPrepare() {
   if (!g_fork_safety.load(std::memory_order_acquire)) return;
   // ProxyForkWrapper already took every lock on this thread under the loader lock.
-  if (g_fork_held.load() && g_fork_owner.load() == gettid()) return;
+  if (g_fork_held.load() && g_fork_owner.load() == gettid()) {
+    // The pretranslator pauses its workers without waiting for them: the cache was
+    // quiescent when the locks were taken, and a busy worker may be blocked on one.
+    if (modavd_pt_fork_prepare != nullptr) modavd_pt_fork_prepare(1);
+    return;
+  }
+  // The pretranslator's workers leave the translator first (it waits for them far
+  // longer than kForkLockWaitNs), while none of the locks below is held: then they wait
+  // for nothing of ours and the cache can be quiescent when we take them.
+  if (modavd_pt_fork_prepare != nullptr) modavd_pt_fork_prepare(0);
   const long deadline = MonoNs() + kForkLockWaitNs;
   for (;;) {
     const ForkAttempt result = TryForkLocks();
@@ -2088,6 +2105,7 @@ void ForkRelease() {
   // No-op unless TryForkLocks took the chain lock for this fork.
   if (modavd_chain_fork_unlock != nullptr) modavd_chain_fork_unlock();
   for (int i = kNumForkLocks; i > 0; --i) pthread_mutex_unlock(g_fork_locks[i - 1]);
+  if (modavd_pt_fork_resume != nullptr) modavd_pt_fork_resume();
 }
 
 void ForkParent() {
@@ -2753,6 +2771,12 @@ __attribute__((constructor)) static void ModAvdGateAutoInit() {
   // GOT slots get forwarding wrappers here. It decides per process later, from the
   // shim's initialize(); the gate's own slots and its detach are independent of it.
   if (modavd_chain_install != nullptr) modavd_chain_install();
+  // Experimental pretranslator: with modavd.pt set at zygote start, wraps the
+  // translator's publication GOT slot (SetTranslatedAndUnlock) here, in front of the
+  // chainer's stand-in when that is in (so it must run after the chainer's install).
+  // It decides per process later, from the shim's initialize(); the gate's own slots
+  // and its detach are independent of it.
+  if (modavd_pt_install != nullptr) modavd_pt_install();
   int rc = modavd_gate_init();
   if (rc == 1) {
     LOGI("auto-init deferred (translator not mapped yet); dlopen wrapper will retry");

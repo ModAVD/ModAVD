@@ -166,6 +166,14 @@ using ChainOnInitializeFn = int (*)(const char* pkg);
 using ChainPreZygoteForkFn = void (*)();
 ChainOnInitializeFn g_chain_on_initialize = nullptr;
 ChainPreZygoteForkFn g_chain_pre_zygote_fork = nullptr;
+// The companion's experimental pretranslator (bridge/pretrans/pt_api.h), both
+// optional: modavd_pt_on_initialize decides per package whether it is on in this
+// process (and gets the code-cache directory it keeps its manifest in),
+// modavd_pt_pre_zygote_fork stops it and joins its threads before an app-zygote forks.
+using PtOnInitializeFn = int (*)(const char* pkg, const char* private_dir);
+using PtPreZygoteForkFn = void (*)();
+PtOnInitializeFn g_pt_on_initialize = nullptr;
+PtPreZygoteForkFn g_pt_pre_zygote_fork = nullptr;
 
 // Diagnostic logging gate (property modavd.nb.log, default ON for this build),
 // cached per process.  Cached alongside the pid it was read in so that a value
@@ -400,10 +408,14 @@ bool ShimInitialize(const void* runtime_cbs, const char* private_dir,
   // the gate's: decided here as well, before this process translates anything.
   const ChainOnInitializeFn chain = __atomic_load_n(&g_chain_on_initialize, __ATOMIC_ACQUIRE);
   const bool chain_on = have_pkg && chain != nullptr && chain(pkg) != 0;
+  // So has the pretranslator (modavd.pt.*); it also gets the code-cache directory.
+  const PtOnInitializeFn pt = __atomic_load_n(&g_pt_on_initialize, __ATOMIC_ACQUIRE);
+  const bool pt_on = have_pkg && pt != nullptr && pt(pkg, private_dir) != 0;
   if (detach != nullptr && have_pkg && detach(pkg) == 0) {
     memcpy(&NativeBridgeItf, g_real, g_real_bytes);
-    // Still ours when the chainer is on: it must hear about an app-zygote's fork.
-    if (chain_on) NativeBridgeItf.preZygoteFork = ShimPreZygoteFork;
+    // Still ours when the chainer or the pretranslator is on: each must hear about an
+    // app-zygote's fork.
+    if (chain_on || pt_on) NativeBridgeItf.preZygoteFork = ShimPreZygoteFork;
     __atomic_store_n(&g_log_on, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_log_pid, static_cast<int>(getpid()), __ATOMIC_RELAXED);
     NB_LOGI("cb=initialize pkg=%s not on the gate list: stock translator from here on pid=%d",
@@ -492,6 +504,10 @@ void ShimPreZygoteFork() {
   // Runs in an app-zygote immediately before fork().  Keep it allocation-free and
   // fd-free; the trace macro only reads /proc/self/cmdline and closes the fd.
   NB_TRACE("preZygoteFork", g_n_pre_zygote_fork, "ppid=%d", static_cast<int>(getppid()));
+  // The pretranslator first: it joins its threads, which may be calling into the
+  // translator and so through the chainer's stand-ins.
+  const PtPreZygoteForkFn pt_fork = __atomic_load_n(&g_pt_pre_zygote_fork, __ATOMIC_ACQUIRE);
+  if (pt_fork != nullptr) pt_fork();  // joins the pretranslator's threads, if any
   const ChainPreZygoteForkFn chain_fork =
       __atomic_load_n(&g_chain_pre_zygote_fork, __ATOMIC_ACQUIRE);
   if (chain_fork != nullptr) chain_fork();  // no-op unless the chainer is on here
@@ -725,16 +741,23 @@ __attribute__((constructor)) void ShimCtor() {
     // Optional export too: an older companion without it leaves every app on the shim.
     const auto dt = reinterpret_cast<GateDetachFn>(dlsym(ch, "modavd_gate_detach_unless_target"));
     __atomic_store_n(&g_companion_detach, dt, __ATOMIC_RELEASE);
-    // Optional as well: a companion without the chainer simply has neither.
+    // Optional as well: a companion without the chainer or the pretranslator simply
+    // has neither pair.
     const auto ci =
         reinterpret_cast<ChainOnInitializeFn>(dlsym(ch, "modavd_chain_on_initialize"));
     const auto cz =
         reinterpret_cast<ChainPreZygoteForkFn>(dlsym(ch, "modavd_chain_pre_zygote_fork"));
     __atomic_store_n(&g_chain_on_initialize, ci, __ATOMIC_RELEASE);
     __atomic_store_n(&g_chain_pre_zygote_fork, cz, __ATOMIC_RELEASE);
-    NB_LOGI("shim-ctor companion %s loaded handle=%p first-chance=%p detach=%p chain=%p/%p",
+    const auto pi = reinterpret_cast<PtOnInitializeFn>(dlsym(ch, "modavd_pt_on_initialize"));
+    const auto pz = reinterpret_cast<PtPreZygoteForkFn>(dlsym(ch, "modavd_pt_pre_zygote_fork"));
+    __atomic_store_n(&g_pt_on_initialize, pi, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_pt_pre_zygote_fork, pz, __ATOMIC_RELEASE);
+    NB_LOGI("shim-ctor companion %s loaded handle=%p first-chance=%p detach=%p chain=%p/%p "
+            "pt=%p/%p",
             companion, ch, reinterpret_cast<void*>(fc), reinterpret_cast<void*>(dt),
-            reinterpret_cast<void*>(ci), reinterpret_cast<void*>(cz));
+            reinterpret_cast<void*>(ci), reinterpret_cast<void*>(cz), reinterpret_cast<void*>(pi),
+            reinterpret_cast<void*>(pz));
   }
 }
 
