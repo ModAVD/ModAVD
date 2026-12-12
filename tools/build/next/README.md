@@ -77,7 +77,7 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 ## 分步验证
 
 在源码树根目录使用 `.bazelversion` 指定的 Bazel。将 `$bazel` 设为其可执行文件路径，`$out` 设为
-独立、尽量短的临时输出目录的绝对路径。Windows 上路径过长会让 Bazel 生成的 Python 程序找不到解释器或
+工作区内独立、尽量短的临时输出目录的绝对路径。Windows 上路径过长会让 Bazel 生成的 Python 程序找不到解释器或
 `encodings`。目录联接可能被还原成长路径。下面用 [AOSP 配置](https://android.googlesource.com/platform/build/bazel/+/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/base.bazelrc)
 和本机的 Visual Studio C++ Build Tools、Windows SDK。保留上游锁文件和下载校验。
 本次用 MSVC 14.44.35207 和 Windows SDK 10.0.26100.0。
@@ -151,8 +151,22 @@ $tests = @(
 
 本次自编的 `37.1.11-internal-developer` 用同一对参数也能以 3 GiB 启动。
 启动器会验证临时目录的所有者。如果日志指出父目录不受信任，给该进程的 `ANDROID_TMP`
-指定当前用户临时目录下全新的专用路径，让启动器自行创建。不要放宽共享目录的权限。
+指定工作区内由当前用户拥有的全新专用路径，让启动器自行创建。不要放宽共享目录的权限。
+
+## 做同机对照前
+
+固定测试用的 adb 路径和实例的私有端口。记录引擎构建号、镜像修订、实际 Vulkan 设备和客体初始化状态。
+本次用 4 核、720p、60 Hz，无头、无快照。保留各自的数据盘，按组轮换冷启动。
+管理器的启动返回值包含开机设置，直接启动只计到 `sys.boot_completed=1`，两者不能直接相减。
 
 和正式包比 CPU 时，先核对客体蓝牙状态。[管理器的首次开机设置](https://github.com/ModAVD/ModAVDManager/blob/3e78b687ed7486ff0fbe3e1f21d77b92e1acf162/internal/emu/firstboot.go#L81-L90)
 会关闭客体蓝牙。此次自编包用 `-no-netsim` 时，原始镜像开着蓝牙，蓝牙服务在桌面就占约一个逻辑核。
 在隔离的测试实例上复用这项设置后，同步、正常关机再冷启动测量。刚关闭蓝牙时，这个开销可能仍在。
+
+- **音频**。此版本的[启动器](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/launcher/launch_qemu/audio_device.cc#48)
+  在 `-audio none` 下仍启用混音。`-no-audio` 会停用混音，但仍创建虚拟声卡。
+- **画面**。先确认客体已唤醒，再用已知图案交叉检查应用、adb 和 gRPC 读回。
+  [getScreenshot](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/plugin/grpc/services/emulator_controller_methods/display_service.cc#638)
+  可能在没有首帧时返回 `UNAVAILABLE`。单独记录这种情况、全黑图和像素不符。尺寸和帧号正常也可能是黑屏。
+- **内存**。分别采样桌面、固定负载和停止测试应用后的 QEMU 工作集和私有提交，按阶段取中位数。
+  这两项不能相加。先用同一镜像核对初始化的影响，再评估宿主优化。

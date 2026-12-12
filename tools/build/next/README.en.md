@@ -85,7 +85,7 @@ replacement, repeat runs and paths that point back into the source tree through 
 ## Verify the build in stages
 
 Run Bazel from the checkout root. Set `$bazel` to the executable for the version in `.bazelversion`,
-and `$out` to a short absolute path for a separate temporary output directory. Long paths on Windows can prevent
+and `$out` to a short absolute path for a separate temporary output directory in the workspace. Long paths on Windows can prevent
 Bazel's generated Python programs from finding the interpreter or `encodings`. A junction can resolve back to the
 long path. These commands use the [AOSP configuration](https://android.googlesource.com/platform/build/bazel/+/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/base.bazelrc)
 and the host Visual Studio C++ Build Tools and Windows SDK. They preserve the upstream lockfile and download checks.
@@ -163,8 +163,15 @@ a clean shutdown and cold boot. The 3 GiB setting describes guest RAM. Measure h
 
 The local `37.1.11-internal-developer` build also booted with 3 GiB using the same two arguments.
 The launcher checks ownership of its temporary directory. If it reports an untrusted ancestor, set
-`ANDROID_TMP` for that process to a new, dedicated path in the current user's temporary directory.
+`ANDROID_TMP` for that process to a new, dedicated path under a user-owned directory in the workspace.
 Let the launcher create it and keep permissions on shared directories intact.
+
+## Before comparing builds on the same host
+
+Keep the test adb path and each instance's private ports fixed. Record the engine build, image revision,
+actual Vulkan device and guest setup. We used 4 vCPUs, 720p, 60 Hz, headless mode and no snapshots.
+Keep the data disks separate and rotate the cold boot order. The manager returns after boot configuration.
+Direct launch timing stops at `sys.boot_completed=1`. The two timings have different endpoints.
 
 Check the guest's Bluetooth state before comparing CPU usage with the release build.
 [The manager's first-boot setup](https://github.com/ModAVD/ModAVDManager/blob/3e78b687ed7486ff0fbe3e1f21d77b92e1acf162/internal/emu/firstboot.go#L81-L90)
@@ -172,3 +179,13 @@ turns off guest Bluetooth. In this build with `-no-netsim`, the stock image star
 Its Bluetooth service used about one logical core even on the home screen. After applying that setting to
 an isolated test instance, sync, shut down cleanly and measure after a cold boot. CPU usage can stay high
 immediately after turning Bluetooth off.
+
+- **Audio**. In this [launcher revision](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/launcher/launch_qemu/audio_device.cc#48),
+  mixing stays on with `-audio none`. Passing `-no-audio` disables mixing but still creates a virtual sound card.
+- **Display**. Wake the guest and compare a known pattern across app, adb and gRPC readbacks.
+  [getScreenshot](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/plugin/grpc/services/emulator_controller_methods/display_service.cc#638)
+  may return `UNAVAILABLE` before the first frame. Record this separately from a black frame or a pixel mismatch.
+  Valid dimensions and frame numbers can still accompany a black screen.
+- **Memory**. Sample QEMU working set and private commit on the home screen, under fixed load and after the
+  test app stops. Take the median for each phase. Do not add these metrics. Check the effect of guest setup
+  on the same image before evaluating host optimizations.
