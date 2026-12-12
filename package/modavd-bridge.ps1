@@ -919,6 +919,7 @@ function Invoke-Install {
     Clear-Stale
 
     Head '放文件（放完才改属性：属性是唯一的开关，最后一步才打开）'
+    $replaced = $false
     foreach ($item in $script:Items) {
         $src = $payloadFiles[$item.Key]
         $gs = Pv $probe ($item.Key + '_sha')
@@ -940,7 +941,17 @@ function Invoke-Install {
         }
         $mv = Invoke-Guest ("mv -f {0} {1}" -f $tmp, $item.Target)
         if ($mv.Code -ne 0) { throw "改名 $tmp -> $($item.Target) 失败：$($mv.Err)$($mv.Out)" }
+        $replaced = $true
         Good "$($item.Name) -> $($item.Target)"
+    }
+
+    # 更新时属性行可能已经就位，不能依赖改属性时的 sync。
+    if ($replaced) {
+        Note '执行桥文件已替换，立即同步到磁盘'
+        $sync = Invoke-Guest 'sync'
+        if ($sync.Code -ne 0) {
+            Die "执行桥文件已替换，但 sync 失败：$($sync.Err)$($sync.Out)。请恢复 adb 连接后，给 install 加上 -Force -Reboot 重试。" 1
+        }
     }
 
     # 改属性之前，三个文件必须全部核对通过。顺序错了就会出现「属性指向不存在的 shim」。
