@@ -152,6 +152,13 @@ The migration targets the new engine and API 37 together. The classic engine wit
 Create a separate test AVD with its own data disk. Keep existing user instances on their original engine.
 Follow the [repository rules](../../../AGENTS.en.md) for private adb ports and sync before shutdown.
 
+On Windows, the two engines can still share a discovery directory even with separate disks and ports.
+When the new engine exited in our test, the classic headless instance lost its `pid_*.ini` file.
+The process stayed alive and adb still worked. For a transfer, export, sync and shut down the old test
+instance cleanly before starting the new one. If both must run at once, give only the new engine process
+its own `LOCALAPPDATA` and confirm the two discovery directories differ. Leave the system and user
+environment settings unchanged.
+
 With the official `emulators;16969890` preview and the Google APIs x86_64 `37.0_r08` image,
 `-memory 3072` alone was raised to 4096 MiB. Setting `hw.ramSize=3072` and passing only `-lowram` also resulted
 in 4096 MiB. Passing `-memory 3072 -lowram` together gave QEMU `-m 3072`, and the guest's
