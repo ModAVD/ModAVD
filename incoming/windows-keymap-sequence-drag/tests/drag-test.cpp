@@ -155,6 +155,19 @@ void testDrag(QSize size) {
         CHECK(marked(first) && !marked(destination));
     }
 
+    // A non-activating canvas may receive no WindowDeactivate when the app loses focus.
+    for (const auto start : {first, normal}) {
+        list->setCurrentRow(1);
+        press(start);
+        move(destination);
+        CHECK(marked(destination));
+        qApp->applicationStateChanged(Qt::ApplicationInactive);
+        qApp->applicationStateChanged(Qt::ApplicationActive);
+        release(destination);
+        CHECK(!undo->isEnabled() && !save->isEnabled());
+        CHECK(marked(first) && marked(normal) && !marked(destination));
+    }
+
     // A cancelled drag must not turn the next click with slight motion into an edit.
     const auto offset = first - QPointF(12, 0);
     const auto nearby = offset + QPointF(2, 0);

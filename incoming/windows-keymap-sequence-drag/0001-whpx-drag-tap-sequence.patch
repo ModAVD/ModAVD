@@ -13,11 +13,11 @@ Content-Transfer-Encoding: 8bit
 拖动时预览这个点的位置，松开鼠标再写入草稿。已选中的步骤仍用
 “重新取点”修改。
 ---
- .../src/android/skin/qt/modavd-keymap-editor.cpp   | 143 ++++++++++++++-------
- 1 file changed, 95 insertions(+), 48 deletions(-)
+ .../src/android/skin/qt/modavd-keymap-editor.cpp   | 147 ++++++++++++++-------
+ 1 file changed, 99 insertions(+), 48 deletions(-)
 
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
-index 0b86f76deb..a2ecdd81df 100644
+index 0b86f76deb..8f67aba67e 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
 @@ -256,6 +256,8 @@ bool viewportMatches(const EmulatorQtWindow* window, const QJsonObject& profile)
@@ -29,7 +29,18 @@ index 0b86f76deb..a2ecdd81df 100644
  class Canvas : public QWidget {
     public:
      explicit Canvas(EmulatorQtWindow* window)
-@@ -285,7 +287,7 @@ class Canvas : public QWidget {
+@@ -264,6 +266,10 @@ class Canvas : public QWidget {
+         setAttribute(Qt::WA_ShowWithoutActivating);
+         setAttribute(Qt::WA_TranslucentBackground);
+         setMouseTracking(true);
++        // This non-activating tool window may never receive WindowDeactivate.
++        connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
++            if (state != Qt::ApplicationActive) cancelPress();
++        });
+         hide();
+     }
+
+@@ -285,7 +291,7 @@ class Canvas : public QWidget {
          update();
      }
 
@@ -38,7 +49,7 @@ index 0b86f76deb..a2ecdd81df 100644
 
     protected:
      void paintEvent(QPaintEvent*) override {
-@@ -349,6 +351,10 @@ class Canvas : public QWidget {
+@@ -349,6 +355,10 @@ class Canvas : public QWidget {
      }
 
      bool event(QEvent* event) override {
@@ -49,7 +60,7 @@ index 0b86f76deb..a2ecdd81df 100644
          if (mEditing &&
              (event->type() == QEvent::ContextMenu || event->type() == QEvent::Wheel ||
               event->type() == QEvent::MouseButtonDblClick)) {
-@@ -360,16 +366,19 @@ class Canvas : public QWidget {
+@@ -360,16 +370,19 @@ class Canvas : public QWidget {
 
      void mousePressEvent(QMouseEvent* event) override {
          event->accept();
@@ -73,7 +84,7 @@ index 0b86f76deb..a2ecdd81df 100644
          }
      }
 
-@@ -378,12 +387,18 @@ class Canvas : public QWidget {
+@@ -378,12 +391,18 @@ class Canvas : public QWidget {
          if (mPressed && event->button() == Qt::LeftButton) {
              mPressed = false;
              if (movePoint) {
@@ -93,7 +104,7 @@ index 0b86f76deb..a2ecdd81df 100644
      QJsonArray mBindings;
      QString mSelected;
      bool mEditing = false;
-@@ -423,9 +438,12 @@ class KeymapEditor : public QDialog {
+@@ -423,9 +442,12 @@ class KeymapEditor : public QDialog {
 
     private:
      struct Drag {
@@ -107,7 +118,7 @@ index 0b86f76deb..a2ecdd81df 100644
      };
 
      QPushButton* button(QHBoxLayout* row, const QString& caption,
-@@ -447,7 +465,7 @@ class KeymapEditor : public QDialog {
+@@ -447,7 +469,7 @@ class KeymapEditor : public QDialog {
      void adaptProfile();
      void addControl(QString type);
      void addBinding(QJsonObject action, QJsonObject trigger = {});
@@ -116,7 +127,7 @@ index 0b86f76deb..a2ecdd81df 100644
      void recordBinding();
      void deleteBinding();
      enum class StepChange { AddTap, AddWait, Pick, Up, Down, Remove };
-@@ -572,6 +590,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+@@ -572,6 +594,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
      body->addWidget(mBindings);
      connect(mBindings, &QListWidget::currentItemChanged, this,
              [this](QListWidgetItem* current) {
@@ -124,7 +135,7 @@ index 0b86f76deb..a2ecdd81df 100644
                  mStep = 0;
                  if (!mPlacing.isEmpty()) mNotice->clear();
                  mPlacing.clear();
-@@ -606,6 +625,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+@@ -606,6 +629,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
      mSteps->setAccessibleName(ui("Sequence steps", "连续点按步骤"));
      stepRow->addWidget(mSteps, 1);
      connect(mSteps, &QComboBox::activated, this, [this](int index) {
@@ -132,7 +143,7 @@ index 0b86f76deb..a2ecdd81df 100644
          mStep = index;
          mPlacing.clear();
          mNotice->clear();
-@@ -706,7 +726,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+@@ -706,7 +730,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
      setMinimumWidth(320);
      setTabOrder(mProfiles, mClone);
 
@@ -141,7 +152,7 @@ index 0b86f76deb..a2ecdd81df 100644
      mWindow->installEventFilter(this);
      mWindow->containerWindow()->installEventFilter(this);
      connect(mWindow, &EmulatorQtWindow::keymapStatusChanged, this, [this] {
-@@ -765,6 +785,11 @@ void KeymapEditor::reloadDraft() {
+@@ -765,6 +789,11 @@ void KeymapEditor::reloadDraft() {
  }
 
  void KeymapEditor::reject() {
@@ -153,7 +164,7 @@ index 0b86f76deb..a2ecdd81df 100644
      proceed([this] { closeToGuest(Rejected); });
  }
 
-@@ -963,8 +988,11 @@ void KeymapEditor::refreshCanvas() {
+@@ -963,8 +992,11 @@ void KeymapEditor::refreshCanvas() {
      const auto profile = selectedProfile(document);
      const bool show = (editing || mWindow->keymapHintsVisible()) &&
                        viewportMatches(mWindow, profile);
@@ -167,7 +178,7 @@ index 0b86f76deb..a2ecdd81df 100644
                       editing ? mSelection : QString(), editing,
                       std::clamp(document.value("hintOpacity").toDouble(0.75), 0.0, 1.0), mStep);
  }
-@@ -1142,13 +1170,15 @@ void KeymapEditor::addBinding(QJsonObject action, QJsonObject trigger) {
+@@ -1142,13 +1174,15 @@ void KeymapEditor::addBinding(QJsonObject action, QJsonObject trigger) {
      updateBinding(updated);
  }
 
@@ -186,7 +197,7 @@ index 0b86f76deb..a2ecdd81df 100644
      const QRect content = mCanvas->rect();
      const QPointF point = normalizedPoint(content, at);
      if (!mPlacing.isEmpty()) {
-@@ -1208,57 +1238,74 @@ void KeymapEditor::movePoint(QPointF at, bool released) {
+@@ -1208,57 +1242,74 @@ void KeymapEditor::movePoint(QPointF at, bool released) {
      }
 
      QJsonArray items = bindings();
@@ -217,7 +228,7 @@ index 0b86f76deb..a2ecdd81df 100644
 -                    closestField = field;
 -                    closestBinding = i;
 +                    mDrag = Drag{items, i, field, step, at};
-+                }
+                 }
 +            };
 +            if (action.value("type") == "sequence") {
 +                // Selected sequences use numbered steps and explicit point picking.
@@ -229,7 +240,7 @@ index 0b86f76deb..a2ecdd81df 100644
 +                    if (step.value("type") != "tap") continue;
 +                    consider(step.value("point"), "point", j);
 +                    break;
-                 }
++                }
 +            } else {
 +                for (const char* field : kHandleFields) consider(action.value(field), field);
              }
