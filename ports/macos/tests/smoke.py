@@ -109,6 +109,10 @@ class Smoke:
             shutil.copy2(source, target)
         shutil.copytree(PORT, self.port)
         shutil.copy2(PORT.parents[1] / "LICENSE", self.port.parents[1] / "LICENSE")
+        # package.py also imports the compatibility check shared with Windows packaging.
+        scripts = self.port.parents[1] / "scripts"
+        scripts.mkdir()
+        shutil.copy2(PORT.parents[1] / "scripts/launcher_compat.py", scripts)
         self.catalogue = json.loads(self.run("go", "run", "./internal/tools/macossdk", "catalogue", cwd=self.manager))
         ids = {item["id"] for item in self.catalogue["components"]}
         require(ids == {"platform-tools", "system-image"}, f"Unexpected SDK components: {ids}")
