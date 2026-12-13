@@ -98,7 +98,7 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
   - 启动预读的客体程序 `sdk\emulator\resources\modavd\modavd-prefetch`：本仓库的 [prefetch/](prefetch/)，许可证全文见 [prefetch/LICENSE](prefetch/LICENSE)；也在同一个 Release 的源码包里。
   - 管理器 `ModAVD.exe` 和命令行 `tools\modavd.exe`（0.36.0 起）：在 [ModAVD/ModAVDManager](https://github.com/ModAVD/ModAVDManager) 仓库。
   - 宿主输入法 `components\modavd-ime.apk`（0.36.0 起）：在 [ModAVD/ModAVDHostIME](https://github.com/ModAVD/ModAVDHostIME) 仓库。
-- **应用列表桌面** `components\com.modavd.applist_2.apk` 采用 MIT 许可，源码和许可证见 [ModAVD/ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher)。
+- **应用列表桌面** `components\com.modavd.applist_3.apk` 采用 MIT 许可，源码和许可证见 [ModAVD/ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher)。
 - **截图库** `extras\modavd_extras.dll`（0.39.0 起）和 MuMu 兼容外壳 `mumu-shim\`（0.40.1 起）：ModAVD 自己写的，但不是 AGPL，按 GNU Lesser General Public License 第 3 版或更新版本（LGPL-3.0-or-later）发布。源码在 [ModAVD/ModAVDExtras](https://github.com/ModAVD/ModAVDExtras) 仓库，也在同一个 Release 的源码包里。
 - **补丁**：每个补丁按它所改文件的许可证发布，与上游文件头一致：
   - QEMU 仓库（`platform/external/qemu`）里，改 QEMU 本体文件的、改带 GPL-2.0 文件头的文件的，按 GPL-2.0；改带 Apache-2.0 文件头的文件的（`android/`、`android-qemu2-glue/` 下的一部分），按 Apache License 2.0。逐个补丁的许可证见 [patches/BASE.md](patches/BASE.md)。

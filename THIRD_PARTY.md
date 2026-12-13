@@ -76,7 +76,7 @@ Qt 的预编译文件来自 AOSP，Google 没有记录对应的确切提交，�
 
 | 文件 | 许可证 |
 |---|---|
-| `components\com.modavd.applist_2.apk`（应用列表桌面 1.1.0） | MIT；基于 [android-app-list](https://github.com/alexeygrigorev/android-app-list)，只用 Android SDK，不含第三方库；许可证全文在 `LICENSES\app-list-LICENSE.txt`，源码在 [ModAVD/ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher) |
+| `components\com.modavd.applist_3.apk`（应用列表桌面 1.2.0） | MIT；基于 [android-app-list](https://github.com/alexeygrigorev/android-app-list)，只用 Android SDK，不含第三方库；许可证全文在 `LICENSES\app-list-LICENSE.txt`，源码在 [ModAVD/ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher) |
 | `components\installerx-revived.apk`（InstallerX Revived 26.09，上游 GitHub Release 原包 `InstallerX-Revived-online-26.09.apk`） | GPL-3.0-only，Copyright iamr0s 及 InstallerX Revived 贡献者；许可证全文在 `LICENSES\GPL-3.0.txt`。对应源码归档 `InstallerX-Revived-26.09-816ea54141c4.tar.xz` 随同一 Release 的源码包发布，上游仓库在 [wxxsfxyzm/InstallerX-Revived](https://github.com/wxxsfxyzm/InstallerX-Revived)（tag `26.09`，提交 `816ea54141c4`） |
 | `补全组件.bat`、`收集问题信息.bat`、`tools\*.ps1`、`LICENSES\NOTICE.*` | Apache-2.0，Copyright 2026 qiyinxi |
 | `ModAVD.exe`（管理器）、`tools\modavd.exe`（命令行、MCP），0.36.0 起 | AGPL-3.0-or-later，Copyright 2026 qiyinxi；静态链接的 Go 运行时和标准库是 BSD-3-Clause；`ModAVD.exe` 的程序图标同上文「程序图标」。源码在 [ModAVD/ModAVDManager](https://github.com/ModAVD/ModAVDManager) |

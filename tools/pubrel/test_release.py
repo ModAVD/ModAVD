@@ -1501,8 +1501,9 @@ class ReleaseChecks(unittest.TestCase):
         with mock.patch.dict(mac.LAUNCHER, sha256=release.sha(apk), size=apk.stat().st_size):
             path = "internal/root/root.go"
             source = (f'package root\nconst (\n LauncherPackage = "com.modavd.applist"\n'
-                      f' LauncherAPKName = "{apk.name}"\n LauncherVersion = "1.1.0"\n'
-                      f' LauncherVersionCode = 2\n LauncherAPKSize = {apk.stat().st_size}\n)\n').encode()
+                      f' LauncherAPKName = "{apk.name}"\n LauncherVersion = "{mac.LAUNCHER["version"]}"\n'
+                      f' LauncherVersionCode = {mac.LAUNCHER["versionCode"]}\n'
+                      f' LauncherAPKSize = {apk.stat().st_size}\n)\n').encode()
             self.commit_files(repo, {path: source})
             supported = release.git(repo, "rev-parse", "HEAD")
             self.commit_files(repo, {path: b'package root\nconst LauncherPackage = "de.jrpie.android.launcher"\n'})
@@ -1512,7 +1513,8 @@ class ReleaseChecks(unittest.TestCase):
                 mac.check_optional_launcher(apk, repo, legacy)
             # HEAD still points to the old Manager. Only the receipt's exact revision can decide.
             mac.check_optional_launcher(apk, repo, supported)
-            with mock.patch.dict(mac.LAUNCHER, versionCode=3), self.assertRaisesRegex(ValueError, "LauncherVersionCode"):
+            with mock.patch.dict(mac.LAUNCHER, versionCode=mac.LAUNCHER["versionCode"] + 1), \
+                    self.assertRaisesRegex(ValueError, "LauncherVersionCode"):
                 mac.check_optional_launcher(apk, repo, supported)
 
     def test_launcher_source_and_manager_use_the_same_release(self):
