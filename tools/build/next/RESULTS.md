@@ -164,3 +164,21 @@ compact9 三次规整分别花了 2.12、1.27、1.26 秒（`action_ms` 含 adb �
 持有 1 GiB 时两组的工作集都在 3500 MiB 左右，规整组没有减少。
 规整操作的耗时中位数为 1.23 秒，之后应用写满 1 GiB 的耗时中位数也从 1.13 秒升到 2.26 秒。
 这个代价对首次加载很重要，不应只按桌面内存选择默认值。测试没有使用实际游戏资源。
+
+## 合并优化版的功能复核
+
+- **渲染和退出**。3 和 6 GiB 分别用 x86_64、arm64-v8a 的自制应用创建 Vulkan 交换链。
+  每个组合各呈现 600 帧并验证图案。另在呈现中停止自制应用共 12 次，Activity 服务一直可用，system_server 进程未换。
+- **暂停恢复**。在 3 GiB 实例请求暂停 1、2、3 秒，分别恢复。宿主经过时间减客体运行时间增量约为 1.06、2.06、3.05 秒。
+  恢复后时钟源仍为 tsc，四色图和流式截图通过。未验证快照。
+- **截图**。独立转换程序用 gRPC MMAP 取图、交换颜色通道并写入测试共享内存。3 轮各发布 240 帧，
+  ModAVDExtras 和 MuMu 兼容接口分别读回 1435、1408 个样本，全帧校验均无不符。
+  允许重复读取，兼容接口也不带帧号。这不证明时序正确，尚未接入实际 MAA。
+- **数据盘**。3 GiB 实例的 `/data` 父盘为 vdc，缓存模式为 write through。
+  以 4 KiB 到 1 MiB 的 4709 次混合缓冲写和直接写生成 1 GiB 测试文件。
+  同步后和正常关机再冷启动后读回的 SHA-256 均为
+  `d09f955ea6448e89a6537e25bdc68932f07aef49e574c6bc17fc96298d5aa77e`，与宿主独立计算值一致。
+- **客体模块**。原始和合并优化构建都记录了 `test_meminit` 被内核禁止，`snd_aloop` 和 `vkms` 在加载器的禁用列表中，
+  随后 `dlkm_loader` 报告加载未完成。两台客体都能开机，Activity 服务可用。
+  [启动器源码](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/launcher/launch_qemu/kernel_device.cc#40)
+  对 API 34–37 显式设置了 `module_blacklist=test_meminit`。本次保留原策略，未断定这条告警对所有场景都无影响。

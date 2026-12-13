@@ -182,3 +182,24 @@ after exit. Both groups held about 3500 MiB of working set while the app used th
 in the compaction group. The median compaction time was 1.23 seconds. Median time to fill 1 GiB
 also increased from 1.13 to 2.26 seconds. This cost matters for initial loading, so home-screen memory
 alone is insufficient to choose a default. The probe did not use real game assets.
+
+## Functional checks on the tuned build
+
+- **Rendering and exit**. Custom x86_64 and arm64-v8a apps created Vulkan swapchains on both 3 and 6 GiB instances.
+  Each combination presented 600 frames and passed pattern checks. We also stopped the test app during presentation
+  12 times. The Activity service stayed available and the system_server process did not change.
+- **Pause and resume**. On a 3 GiB instance we requested pauses of 1, 2 and 3 seconds. Elapsed host time minus
+  guest uptime growth was about 1.06, 2.06 and 3.05 seconds. The clock source stayed on tsc. Four-color and streaming
+  checks passed after resume. Snapshots remain untested.
+- **Capture**. A separate adapter read gRPC MMAP frames, swapped color channels and wrote a test shared memory mapping.
+  Across three sets of 240 published frames, ModAVDExtras and the MuMu compatibility API returned 1435 and 1408
+  samples respectively, with zero full-frame mismatches. Repeated reads are possible and the compatibility API has
+  no frame number. This leaves ordering and actual MAA integration unverified.
+- **Storage**. The backing device of `/data` was vdc in write-through mode on the 3 GiB instance.
+  A mix of 4709 buffered and direct writes ranging from 4 KiB to 1 MiB produced a 1 GiB file.
+  After sync and again after a clean shutdown and cold boot, its SHA-256 was
+  `d09f955ea6448e89a6537e25bdc68932f07aef49e574c6bc17fc96298d5aa77e`, matching the independent host calculation.
+- **Guest modules**. Both stock and tuned logged a kernel block on `test_meminit` and loader blocklist entries
+  for `snd_aloop` and `vkms`. The guest's `dlkm_loader` then reported incomplete loading. Both guests booted
+  with the Activity service available. The [launcher](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/launcher/launch_qemu/kernel_device.cc#40)
+  explicitly sets `module_blacklist=test_meminit` for API 34–37. We left this policy intact. The impact in other scenarios remains open.
