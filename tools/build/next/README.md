@@ -76,8 +76,8 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 ```
 
 [build-next.ps1](build-next.ps1) 另有一组离线测试，同样不跑 Bazel、不需要源码树：在全新目录里造小 git 仓库、
-小 `series.json` 和 ZIP，测补丁回放的四种情况、回放后的树对不上、去掉 `bin\android.exe` 后其余条目不变，
-以及演练打印的命令里有构建必需的参数。
+小 `series.json`、ZIP 和假 Bazel，测补丁回放的四种情况、回放后的树对不上、去掉 `bin\android.exe` 后其余条目不变、
+成品在带 `-ST-<哈希>` 后缀的目录里也能找到、标记文件的内容和核对，以及演练打印的命令里有构建必需的参数。
 
 ```powershell
 & (Join-Path $next 'test-build-next.ps1') -Work $buildWork
@@ -97,6 +97,7 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 | `-BashPath` | 可选。Git 自带的 `bash.exe`；不给就从 `git.exe` 的位置推，不用 PATH 里可能是 WSL 的 bash |
 | `-Jobs` | 并行度，同时给 `--jobs` 和 `--local_resources=cpu`；默认是核数的一半 |
 | `-MinFreeGB` | 输出盘至少留多少 GB，默认 60 |
+| `-Version` | 可选。写进成品里 `modavd-engine.json` 的版本；默认 `dev` |
 | `-StockOnly` | 只编原版，不回放补丁；要求每个有补丁的仓库都在基准提交上 |
 | `-SkipTests` | 不跑上游单测 |
 | `-DryRun` | 只打印每一步要执行的命令；不检查源码树，不执行 |
@@ -115,8 +116,11 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 ```
 
 成品在 `<OutputRoot>\dist\sdk-repo-windows-emulator-developer.zip`，上游的 `bin\android.exe`
-（Device Hub 入口，会联网下载东西）已经去掉。同目录的 `build-next-manifest.json` 记着基准提交、
-每组补丁的目录和补丁数、回放后的树、成品文件名、大小和 SHA-256、各段用时、Bazel 版本。
+（Device Hub 入口，会联网下载东西）已经去掉，并在 `emulator.exe` 所在目录加了自编标记文件
+`modavd-engine.json`（版本、goldfish 上游基线提交、`emulator.exe` 和同目录 qemu 主程序的 SHA-256）。
+成品路径由 `bazel cquery --output=files` 给出，不写死配置目录名；编译日志里的 `up-to-date:` 行用来核对。
+同目录的 `build-next-manifest.json` 记着基准提交、每组补丁的目录和补丁数、回放后的树、成品文件名、
+大小和 SHA-256、标记文件的 SHA-256 和版本、各段用时、Bazel 版本。
 
 补丁按 `patches\series.json` 里 `dir` 以 `next/` 开头的组回放。仓库在基准提交上时新开一个
 `modavd-next-` 开头的分支再 `git am --keep-cr`；已经在回放后的树上就直接用；工作区不干净或停在别的提交上

@@ -52,7 +52,103 @@ function Assert-BazelArgumentOrder([string[]]$Arguments, [string]$Command) {
     }
 }
 
-# 每一类 Bazel 调用拼出来的参数都要满足上面的顺序；info 还要带上和编译同一套配置。
+function New-TestZip([string]$Path, [object[]]$Items) {
+    $zip = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($item in $Items) {
+            $entry = $zip.CreateEntry($item[0])
+            $writer = [IO.StreamWriter]::new($entry.Open(), [Text.UTF8Encoding]::new($false))
+            try { $writer.Write($item[1]) } finally { $writer.Dispose() }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+function Read-TestZipEntry([string]$Path, [string]$Name) {
+    $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $entries = @($zip.Entries | Where-Object { ($_.FullName -replace '\\', '/') -eq $Name })
+        if ($entries.Count -ne 1) { throw "Expected one ${Name}, found $($entries.Count)." }
+        $reader = [IO.StreamReader]::new($entries[0].Open(), [Text.UTF8Encoding]::new($false), $true)
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+function Write-TestZipEntry([string]$Path, [string]$Name, [string]$Text) {
+    $zip = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Update)
+    try {
+        foreach ($entry in @($zip.Entries | Where-Object { ($_.FullName -replace '\\', '/') -eq $Name })) { $entry.Delete() }
+        $entry = $zip.CreateEntry($Name)
+        $writer = [IO.StreamWriter]::new($entry.Open(), [Text.UTF8Encoding]::new($false))
+        try { $writer.Write($Text) } finally { $writer.Dispose() }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+function Get-TestSha256([string]$Text) {
+    return ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text)))).ToLowerInvariant()
+}
+
+# 假 Bazel：和真的一样，成品在带配置切换后缀的 -ST-<哈希> 目录里；cquery 回答相对 execroot 的路径，
+# info execution_root 回答 execroot，release 日志里有 up-to-date: 和成品路径。
+function New-FakeBazelFixture {
+    param(
+        [string]$Root,
+        [string]$ConfigSuffix = 'x64_windows-opt-ST-ffdedc988db9',
+        [string[]]$CqueryLines,
+        [string[]]$LogLines
+    )
+    $execRoot = Join-Path $Root 'output-base\execroot\_main'
+    $artifactDir = Join-Path $execRoot "bazel-out\$ConfigSuffix\bin\external\goldfish+\emulator"
+    New-Item -ItemType Directory -Path $artifactDir -Force | Out-Null
+    $artifact = Join-Path $artifactDir 'sdk-repo-windows-emulator-developer.zip'
+    [IO.File]::WriteAllText($artifact, 'zip bytes')
+
+    $fake = Join-Path $Root 'fake-bazel.ps1'
+    [IO.File]::WriteAllText($fake, @'
+param([Parameter(ValueFromRemainingArguments)][string[]]$Arguments)
+$answers = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fake-bazel-answers.json') -Raw | ConvertFrom-Json
+if ($Arguments -contains 'info' -and $Arguments -contains 'execution_root') { $answers.execRoot; exit 0 }
+if ($Arguments -contains 'cquery') { $answers.cquery; exit 0 }
+Write-Output ("unexpected arguments: " + ($Arguments -join ' '))
+exit 2
+'@)
+    $cquery = if ($PSBoundParameters.ContainsKey('CqueryLines')) {
+        @($CqueryLines)
+    } else {
+        @("bazel-out/$ConfigSuffix/bin/external/goldfish+/emulator/sdk-repo-windows-emulator-developer.zip")
+    }
+    @{ execRoot = $execRoot; cquery = $cquery } | ConvertTo-Json -Depth 3 |
+        Set-Content -LiteralPath (Join-Path $Root 'fake-bazel-answers.json')
+    $logPath = Join-Path $Root '4-release.log'
+    $logLines = if ($PSBoundParameters.ContainsKey('LogLines')) {
+        @($LogLines)
+    } else {
+        @('Target @@goldfish+//emulator:release up-to-date:', "  $($artifact -replace '\\', '/')")
+    }
+    if ($logLines.Count) { [IO.File]::WriteAllLines($logPath, [string[]]$logLines) } else { [IO.File]::WriteAllText($logPath, '') }
+    return [pscustomobject]@{
+        ExecRoot = $execRoot
+        Artifact = $artifact
+        Fake = $fake
+        Log = $logPath
+        Startup = Get-NextStartupArguments (Join-Path $Root 'bazel-user-root') (Join-Path $Root 'output-base')
+        Common = @('--config=aosp')
+        Target = '@goldfish//emulator:release'
+        Zip = 'sdk-repo-windows-emulator-developer.zip'
+    }
+}
+
+function Invoke-FindArtifact($Fixture) {
+    return Find-NextArtifact -BazelProgram $Fixture.Fake -StartupArguments $Fixture.Startup `
+        -CommonArguments $Fixture.Common -Target $Fixture.Target -LogPath $Fixture.Log -ZipName $Fixture.Zip
+}
+
+# 每一类 Bazel 调用拼出来的参数都要满足上面的顺序。
 $startup = Get-NextStartupArguments 'C:\bazel-user-root' 'C:\output-base'
 $common = Get-NextCommonArguments 'C:\netsim' 'C:\dism' 7
 $target = '@goldfish//emulator:release'
@@ -71,12 +167,20 @@ if ($analyze[-1] -ne $target -or [Array]::IndexOf($analyze, '--nobuild') -ge $an
 
 Assert-BazelArgumentOrder ($startup + (Get-NextTestArguments $common)) 'test'
 
-$info = Get-NextInfoArguments $common
-Assert-BazelArgumentOrder ($startup + $info) 'info'
+$execRoot = Get-NextExecutionRootArguments
+Assert-BazelArgumentOrder ($startup + $execRoot) 'info'
+if ($execRoot[-1] -ne 'execution_root') { throw 'info must ask for execution_root.' }
+
+$cquery = Get-NextArtifactArguments $common $target
+Assert-BazelArgumentOrder ($startup + $cquery) 'cquery'
+$outputFiles = [Array]::IndexOf($cquery, '--output=files')
+if ($outputFiles -lt 0 -or $outputFiles -gt [Array]::IndexOf($cquery, $target)) {
+    throw 'cquery must pass --output=files before the target.'
+}
 foreach ($config in '--config=aosp', '--config=release') {
-    $index = [Array]::IndexOf($info, $config)
-    if ($index -lt 0 -or $index -gt [Array]::IndexOf($info, 'bazel-bin')) {
-        throw "info needs $config before bazel-bin so it points at the built configuration."
+    $index = [Array]::IndexOf($cquery, $config)
+    if ($index -lt 0 -or $index -gt [Array]::IndexOf($cquery, $target)) {
+        throw "cquery needs $config before the target so it sees the built configuration."
     }
 }
 
@@ -144,6 +248,15 @@ if ((Invoke-TestGit $replay.Repo @('rev-parse', 'HEAD^{tree}')).Trim() -ne $repl
 if (-not (Invoke-TestGit $replay.Repo @('branch', '--list', 'modavd-next-goldfish-1'))) { throw 'Replay did not create its branch.' }
 $headAfterReplay = (Invoke-TestGit $replay.Repo @('rev-parse', 'HEAD')).Trim()
 
+# base_commit 取 goldfish 组的基准，不是回放后的 HEAD。
+if ((Get-NextBaseCommit -Groups $result) -ne $replay.Base) { throw 'Get-NextBaseCommit did not return the goldfish base.' }
+Assert-Failure {
+    Get-NextBaseCommit -Groups @(
+        [pscustomobject]@{ Repo = 'hardware/generic/goldfish'; Base = $replay.Base; Dir = 'next/goldfish/1' },
+        [pscustomobject]@{ Repo = 'hardware/generic/goldfish'; Base = $replay.Base; Dir = 'next/goldfish/2' }
+    )
+} 'Expected exactly one'
+
 # 2. 已经回放过：直接用，不重复回放。
 $second = Invoke-FixtureReplay $replay
 if (-not $second[0].Replayed) { throw 'Second run did not recognize the replayed tree.' }
@@ -170,33 +283,87 @@ Assert-Failure { Invoke-FixtureReplay $mismatch } 'Replayed tree differs'
 
 # ZIP：去掉 bin\android.exe，别的条目（名字和内容）不变。
 $zipPath = Join-Path $base 'artifact.zip'
-$zip = [IO.Compression.ZipFile]::Open($zipPath, [IO.Compression.ZipArchiveMode]::Create)
-try {
-    foreach ($item in @(@('bin/android.exe', 'device hub'), @('bin/emulator.exe', 'emulator'), @('lib/a.dll', 'library'))) {
-        $entry = $zip.CreateEntry($item[0])
-        $writer = [IO.StreamWriter]::new($entry.Open())
-        $writer.Write($item[1])
-        $writer.Dispose()
-    }
-} finally {
-    $zip.Dispose()
-}
+New-TestZip $zipPath @(
+    ,@('bin/android.exe', 'device hub')
+    ,@('bin/emulator.exe', 'emulator')
+    ,@('lib/a.dll', 'library')
+)
 $zipResult = Remove-ZipEntry -ZipPath $zipPath -EntryName 'bin\android.exe'
 if ($zipResult.Removed -ne 1 -or $zipResult.Entries -ne 2) { throw "Unexpected ZIP result: $($zipResult | ConvertTo-Json -Compress)" }
-$remaining = [ordered]@{}
-$zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
-try {
-    foreach ($entry in $zip.Entries) {
-        $reader = [IO.StreamReader]::new($entry.Open())
-        try { $remaining[$entry.FullName] = $reader.ReadToEnd() } finally { $reader.Dispose() }
-    }
-} finally {
-    $zip.Dispose()
+if ((Read-TestZipEntry $zipPath 'bin/emulator.exe') -ne 'emulator' -or (Read-TestZipEntry $zipPath 'lib/a.dll') -ne 'library') {
+    throw 'Other ZIP entries changed after removing bin/android.exe.'
 }
-if ($remaining.Contains('bin/android.exe')) { throw 'bin/android.exe is still in the ZIP.' }
-if ($remaining.Count -ne 2 -or $remaining['bin/emulator.exe'] -ne 'emulator' -or $remaining['lib/a.dll'] -ne 'library') {
-    throw "Other ZIP entries changed: $($remaining | ConvertTo-Json -Compress)"
+Assert-Failure { Read-TestZipEntry $zipPath 'bin/android.exe' } 'Expected one bin/android.exe'
+
+# 标记文件：默认版本 dev；qemu 不在 emulator.exe 同目录时不记。
+$baseCommit = 'e5796de409e8e612fa969f313ceabb4a9ea61d93'
+$markerZip = Join-Path $base 'marker-default.zip'
+New-TestZip $markerZip @(
+    ,@('emulator.exe', 'emulator binary')
+    ,@('qemu/windows-x86_64/qemu-system-x86_64.exe', 'qemu binary')
+)
+$marker = Add-EngineMarker -ZipPath $markerZip -BaseCommit $baseCommit
+if ($marker.Path -ne 'modavd-engine.json' -or $marker.Version -ne 'dev') { throw "Unexpected marker: $($marker | ConvertTo-Json -Compress)" }
+Assert-EngineMarker -ZipPath $markerZip -Version 'dev' -BaseCommit $baseCommit
+$markerJson = (Read-TestZipEntry $markerZip 'modavd-engine.json') | ConvertFrom-Json
+if ($markerJson.version -ne 'dev' -or $markerJson.base_commit -ne $baseCommit) { throw "Wrong marker fields: $($markerJson | ConvertTo-Json -Compress)" }
+$markerHashes = @($markerJson.sha256.PSObject.Properties)
+if ($markerHashes.Count -ne 1 -or $markerHashes[0].Name -ne 'emulator.exe') {
+    throw "The marker must record only emulator.exe when qemu is in another directory: $($markerHashes.Name -join ', ')"
 }
+if ($markerHashes[0].Value -ne (Get-TestSha256 'emulator binary')) { throw 'Wrong emulator.exe hash in the marker.' }
+
+# -Version 给了就写进去；qemu 和 emulator.exe 同目录时也记它的哈希。
+$versionZip = Join-Path $base 'marker-version.zip'
+New-TestZip $versionZip @(
+    ,@('bin/emulator.exe', 'emulator binary')
+    ,@('bin/qemu-system-x86_64.exe', 'qemu binary')
+)
+$marker = Add-EngineMarker -ZipPath $versionZip -Version '0.50.1' -BaseCommit $baseCommit
+if ($marker.Path -ne 'bin/modavd-engine.json') { throw "Marker is in the wrong directory: $($marker.Path)" }
+Assert-EngineMarker -ZipPath $versionZip -Version '0.50.1' -BaseCommit $baseCommit
+$markerJson = (Read-TestZipEntry $versionZip 'bin/modavd-engine.json') | ConvertFrom-Json
+if ($markerJson.version -ne '0.50.1') { throw 'The marker did not keep -Version.' }
+if ($markerJson.sha256.'qemu-system-x86_64.exe' -ne (Get-TestSha256 'qemu binary')) {
+    throw 'The marker did not record qemu next to emulator.exe.'
+}
+
+# 版本对不上：停下。
+Assert-Failure { Assert-EngineMarker -ZipPath $versionZip -Version 'dev' -BaseCommit $baseCommit } 'version is'
+
+# emulator.exe 的哈希故意对不上：停下。
+$markerJson.sha256.'emulator.exe' = ('0' * 64) -join ''
+Write-TestZipEntry $versionZip 'bin/modavd-engine.json' (($markerJson | ConvertTo-Json -Depth 4) + "`n")
+Assert-Failure { Assert-EngineMarker -ZipPath $versionZip -Version '0.50.1' -BaseCommit $baseCommit } 'SHA-256 mismatch'
+
+# 标记文件不在：停下。
+$noMarker = Join-Path $base 'no-marker.zip'
+New-TestZip $noMarker @(,@('emulator.exe', 'emulator'))
+Assert-Failure { Assert-EngineMarker -ZipPath $noMarker -Version 'dev' -BaseCommit $baseCommit } 'modavd-engine.json'
+
+# 成品查找：目录名带 -ST-<哈希> 后缀时也能从 cquery 的回答找到成品，并用 up-to-date 行核对。
+$st = New-FakeBazelFixture (Join-Path $base 'artifact-st')
+$found = Invoke-FindArtifact $st
+if ($found.Path -ne $st.Artifact) { throw "Expected $($st.Artifact), got $($found.Path)" }
+if ($found.Logged.Count -ne 1 -or $found.Logged[0] -ne $st.Artifact) { throw "The up-to-date path was not read: $($found.Logged -join ', ')" }
+
+# 找不到：报错并列出看到的路径。
+$empty = New-FakeBazelFixture (Join-Path $base 'artifact-empty') -CqueryLines @('INFO: no files') -LogLines @()
+Assert-Failure { Invoke-FindArtifact $empty } "was not in Bazel's output"
+
+# 不止一个：报错并列出两个路径。
+$multi = New-FakeBazelFixture (Join-Path $base 'artifact-multi') -CqueryLines @(
+    'bazel-out/x64_windows-opt-ST-ffdedc988db9/bin/external/goldfish+/emulator/sdk-repo-windows-emulator-developer.zip',
+    'bazel-out/x64_windows-opt/bin/external/goldfish+/emulator/sdk-repo-windows-emulator-developer.zip'
+)
+Assert-Failure { Invoke-FindArtifact $multi } 'More than one'
+
+# cquery 和日志说的不是同一个目录：报错，不按修改时间挑。
+$disagree = New-FakeBazelFixture (Join-Path $base 'artifact-disagree') -LogLines @(
+    'Target @@goldfish+//emulator:release up-to-date:',
+    '  bazel-out/x64_windows-opt-ST-000000000000/bin/external/goldfish+/emulator/sdk-repo-windows-emulator-developer.zip'
+)
+Assert-Failure { Invoke-FindArtifact $disagree } 'the build log lists'
 
 # 演练：不要求路径存在，打印的命令带着构建必需参数。
 $pwsh = Join-Path $PSHOME 'pwsh.exe'
@@ -214,17 +381,28 @@ if ($dry -match '--version') { throw 'Dry run printed the startup-only --version
 $dryLines = $dry -split "`r?`n"
 $versionLine = @($dryLines | Where-Object { $_ -match '&\s+.*\sversion\s*$' })[0]
 if (-not $versionLine) { throw 'Dry run did not print the version command.' }
-$infoLine = @($dryLines | Where-Object { $_ -match '\binfo\b' })[0]
-if (-not $infoLine) { throw 'Dry run did not print the info command.' }
-if ($infoLine.IndexOf('--output_base=') -gt $infoLine.IndexOf(' info ')) {
-    throw "Dry-run info command has a startup option after the subcommand: $infoLine"
+$rootLine = @($dryLines | Where-Object { $_ -match '\binfo\s+execution_root\b' })[0]
+if (-not $rootLine) { throw 'Dry run did not print the execution_root info command.' }
+if ($rootLine.IndexOf('--output_base=') -gt $rootLine.IndexOf(' info ')) {
+    throw "Dry-run info command has a startup option after the subcommand: $rootLine"
+}
+$cqueryLine = @($dryLines | Where-Object { $_ -match '\bcquery\b' })[0]
+if (-not $cqueryLine) { throw 'Dry run did not print the cquery command.' }
+if ($cqueryLine.IndexOf('--output_base=') -gt $cqueryLine.IndexOf(' cquery ')) {
+    throw "Dry-run cquery command has a startup option after the subcommand: $cqueryLine"
 }
 foreach ($config in '--config=aosp', '--config=release') {
-    $index = $infoLine.IndexOf($config)
-    if ($index -lt 0 -or $index -gt $infoLine.IndexOf('bazel-bin')) {
-        throw "Dry-run info command needs $config before bazel-bin: $infoLine"
+    $index = $cqueryLine.IndexOf($config)
+    if ($index -lt 0 -or $index -gt $cqueryLine.IndexOf($target)) {
+        throw "Dry-run cquery command needs $config before the target: $cqueryLine"
     }
 }
+$outputFiles = $cqueryLine.IndexOf('--output=files')
+if ($outputFiles -lt 0 -or $outputFiles -gt $cqueryLine.IndexOf($target)) {
+    throw "Dry-run cquery command needs --output=files before the target: $cqueryLine"
+}
+if (-not $dry.Contains('modavd-engine.json')) { throw 'Dry run does not mention the marker file.' }
+if (-not $dry.Contains('Version     = dev')) { throw 'Dry run does not print the default version.' }
 $shutdownLine = @($dryLines | Where-Object { $_ -match '&\s+.*\sshutdown\s*$' })[0]
 if (-not $shutdownLine) { throw 'Dry run did not print the shutdown command.' }
 if ($shutdownLine -match '--config=') { throw "Dry-run shutdown must not pass --config: $shutdownLine" }
@@ -232,5 +410,8 @@ if ($shutdownLine -match '--config=') { throw "Dry-run shutdown must not pass --
 $bare = & $pwsh -NoProfile -File $buildScript -DryRun -OutputRoot (Join-Path $base 'out') 2>&1 | Out-String
 if ($LASTEXITCODE) { throw "Bare dry run failed: $bare" }
 if (-not $bare.Contains('--output_user_root') -or -not $bare.Contains('--config=aosp')) { throw 'Bare dry run did not print the Bazel command.' }
+$dryVersion = & $pwsh -NoProfile -File $buildScript -DryRun -OutputRoot (Join-Path $base 'out') -Version '9.9.9' 2>&1 | Out-String
+if ($LASTEXITCODE) { throw "Dry run with -Version failed: $dryVersion" }
+if (-not $dryVersion.Contains('Version     = 9.9.9')) { throw 'Dry run does not print -Version.' }
 
 'Build-next checks passed.'

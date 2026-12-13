@@ -84,9 +84,10 @@ replacement, repeat runs and paths that point back into the source tree through 
 ```
 
 [build-next.ps1](build-next.ps1) has its own offline tests. They need no Bazel run and no source tree: they create
-small git repositories, a small `series.json` and a ZIP in a fresh directory, then test the four replay cases,
-a replayed tree that does not match, removal of `bin\android.exe` without changing the other entries, and the
-required arguments in the dry-run output.
+small git repositories, a small `series.json`, ZIPs and a fake Bazel in a fresh directory, then test the four
+replay cases, a replayed tree that does not match, removal of `bin\android.exe` without changing the other
+entries, finding the artifact in a directory with the `-ST-<hash>` suffix, the marker file's contents and checks,
+and the required arguments in the dry-run output.
 
 ```powershell
 & (Join-Path $next 'test-build-next.ps1') -Work $buildWork
@@ -107,6 +108,7 @@ variables in its own process; it does not change system settings.
 | `-BashPath` | Optional Git's own `bash.exe`; without it the script derives it from `git.exe` instead of using a WSL bash from PATH |
 | `-Jobs` | Parallelism for both `--jobs` and `--local_resources=cpu`; defaults to half the cores |
 | `-MinFreeGB` | Minimum free space in GB on the output drive; default 60 |
+| `-Version` | Optional version written to `modavd-engine.json` in the artifact; defaults to `dev` |
 | `-StockOnly` | Build the stock tree without replaying patches; every patched repository must be at its base commit |
 | `-SkipTests` | Do not run the upstream unit tests |
 | `-DryRun` | Print each command instead of running it; does not check the source tree |
@@ -125,9 +127,13 @@ A dry run works on a machine without a source tree:
 ```
 
 The artifact is `<OutputRoot>\dist\sdk-repo-windows-emulator-developer.zip`, with upstream's `bin\android.exe`
-(the Device Hub entry point that downloads things from the network) removed. `build-next-manifest.json` next to it
-records the base commits, each patch group's directory and patch count, the replayed trees, the artifact name,
-size and SHA-256, the duration of each phase and the Bazel version.
+(the Device Hub entry point that downloads things from the network) removed and a `modavd-engine.json` marker
+next to `emulator.exe` (version, goldfish upstream base commit, SHA-256 of `emulator.exe` and of the qemu main
+binary when it is in the same directory). The artifact path comes from `bazel cquery --output=files` instead of a
+hard-coded configuration directory name; the `up-to-date:` lines in the build log are used as a cross-check.
+`build-next-manifest.json` next to it records the base commits, each patch group's directory and patch count, the
+replayed trees, the artifact name, size and SHA-256, the marker's SHA-256 and version, the duration of each phase
+and the Bazel version.
 
 Patches are replayed from every `patches\series.json` group whose `dir` starts with `next/`. When a repository is
 at its base commit the script creates a branch starting with `modavd-next-` and runs `git am --keep-cr`. If it is

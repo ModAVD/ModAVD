@@ -15,6 +15,8 @@ param(
     [int]$Jobs = 0,
     # 输出盘至少留多少 GB 可用空间
     [int]$MinFreeGB = 60,
+    # 自编标记文件 modavd-engine.json 里的 version；不给时写 dev
+    [string]$Version = 'dev',
     # 只编原版，不回放补丁；要求每个有补丁的仓库都在基准提交上
     [switch]$StockOnly,
     # 不跑上游单测
@@ -244,6 +246,271 @@ function Remove-ZipEntry {
     return [pscustomobject]@{ Removed = $removed.Count; Entries = $after.Count }
 }
 
+function Get-ZipEntryPath([IO.Compression.ZipArchiveEntry]$Entry) {
+    return ($Entry.FullName -replace '\\', '/')
+}
+
+function Get-ZipEntryLeaf([IO.Compression.ZipArchiveEntry]$Entry) {
+    $name = Get-ZipEntryPath $Entry
+    return $name.Substring($name.LastIndexOf('/') + 1)
+}
+
+function Get-ZipEntryDirectory([IO.Compression.ZipArchiveEntry]$Entry) {
+    $name = Get-ZipEntryPath $Entry
+    if (-not $name.Contains('/')) { return '' }
+    return $name.Substring(0, $name.LastIndexOf('/'))
+}
+
+function Find-ZipEntry([IO.Compression.ZipArchive]$Zip, [string]$Path) {
+    $normalized = $Path -replace '\\', '/'
+    return @($Zip.Entries | Where-Object { (Get-ZipEntryPath $_) -ieq $normalized })
+}
+
+function Get-ZipEntrySha256([IO.Compression.ZipArchiveEntry]$Entry) {
+    $stream = $Entry.Open()
+    try {
+        return ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream))).ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-ZipEntryText([IO.Compression.ZipArchiveEntry]$Entry) {
+    $stream = $Entry.Open()
+    try {
+        $reader = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false), $true)
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+# 在 emulator.exe 所在目录写自编标记文件 modavd-engine.json：版本、goldfish 上游基线，
+# 以及 emulator.exe（和同目录的 qemu-system-x86_64.exe）的 SHA-256。
+function Add-EngineMarker {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ZipPath,
+        [string]$Version = 'dev',
+        [Parameter(Mandatory)][string]$BaseCommit
+    )
+    if (-not $Version) { throw '-Version must not be empty.' }
+    if ($BaseCommit -notmatch '^[0-9a-f]{40}$') { throw "base_commit must be 40 lowercase hex characters: $BaseCommit" }
+
+    $zip = [IO.Compression.ZipFile]::Open($ZipPath, [IO.Compression.ZipArchiveMode]::Update)
+    try {
+        $emulators = @($zip.Entries | Where-Object { (Get-ZipEntryLeaf $_) -ieq 'emulator.exe' })
+        if ($emulators.Count -ne 1) {
+            throw "Expected exactly one emulator.exe in the artifact, found $($emulators.Count): $(@($emulators | ForEach-Object { Get-ZipEntryPath $_ }) -join ', ')"
+        }
+        $directory = Get-ZipEntryDirectory $emulators[0]
+        $prefix = if ($directory) { "$directory/" } else { '' }
+        $qemu = Find-ZipEntry $zip "${prefix}qemu-system-x86_64.exe"
+        if ($qemu.Count -gt 1) { throw "Found $($qemu.Count) qemu-system-x86_64.exe entries next to emulator.exe: $ZipPath" }
+
+        $hashes = [ordered]@{ 'emulator.exe' = (Get-ZipEntrySha256 $emulators[0]) }
+        if ($qemu.Count -eq 1) { $hashes['qemu-system-x86_64.exe'] = Get-ZipEntrySha256 $qemu[0] }
+        $marker = [ordered]@{ version = $Version; base_commit = $BaseCommit; sha256 = $hashes }
+        $markerPath = "${prefix}modavd-engine.json"
+        foreach ($old in (Find-ZipEntry $zip $markerPath)) { $old.Delete() }
+        $entry = $zip.CreateEntry($markerPath)
+        $writer = [IO.StreamWriter]::new($entry.Open(), [Text.UTF8Encoding]::new($false))
+        try { $writer.Write((($marker | ConvertTo-Json -Depth 4) + "`n")) } finally { $writer.Dispose() }
+    } finally {
+        $zip.Dispose()
+    }
+    return [pscustomobject]@{ Path = $markerPath; Version = $Version; Hashes = $hashes }
+}
+
+# 从 ZIP 里读回标记文件：字段齐全、哈希键是普通文件名、每个哈希和 ZIP 里的文件一致，
+# 并且 qemu-system-x86_64.exe 记不记和它在不在 emulator.exe 同目录相符。
+function Assert-EngineMarker {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ZipPath,
+        [Parameter(Mandatory)][string]$Version,
+        [Parameter(Mandatory)][string]$BaseCommit
+    )
+    $zip = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        $emulators = @($zip.Entries | Where-Object { (Get-ZipEntryLeaf $_) -ieq 'emulator.exe' })
+        if ($emulators.Count -ne 1) {
+            throw "Expected exactly one emulator.exe in the artifact, found $($emulators.Count): $ZipPath"
+        }
+        $directory = Get-ZipEntryDirectory $emulators[0]
+        $prefix = if ($directory) { "$directory/" } else { '' }
+        $markers = Find-ZipEntry $zip "${prefix}modavd-engine.json"
+        if ($markers.Count -ne 1) {
+            throw "Expected exactly one ${prefix}modavd-engine.json in the artifact, found $($markers.Count): $ZipPath"
+        }
+        try { $marker = Get-ZipEntryText $markers[0] | ConvertFrom-Json -ErrorAction Stop } catch { throw "modavd-engine.json is not valid JSON: $_" }
+        if (-not $marker.PSObject.Properties['version'] -or $marker.version -cne $Version) {
+            throw "modavd-engine.json version is '$($marker.version)', expected '$Version'."
+        }
+        if (-not $marker.PSObject.Properties['base_commit'] -or $marker.base_commit -cne $BaseCommit) {
+            throw "modavd-engine.json base_commit is '$($marker.base_commit)', expected '$BaseCommit'."
+        }
+        if (-not $marker.PSObject.Properties['sha256']) { throw 'modavd-engine.json has no sha256 object.' }
+        $hashes = @($marker.sha256.PSObject.Properties)
+        if (-not @($hashes | Where-Object { $_.Name -ieq 'emulator.exe' })) { throw 'modavd-engine.json must record emulator.exe.' }
+        $qemuRecorded = $false
+        foreach ($hash in $hashes) {
+            if (-not $hash.Name -or $hash.Name -match '[/\\]') {
+                throw "modavd-engine.json sha256 keys must be plain file names: '$($hash.Name)'"
+            }
+            if ("$($hash.Value)" -notmatch '^[0-9a-f]{64}$') {
+                throw "modavd-engine.json has an invalid SHA-256 for $($hash.Name): $($hash.Value)"
+            }
+            $entries = Find-ZipEntry $zip "${prefix}$($hash.Name)"
+            if ($entries.Count -ne 1) {
+                throw "Expected exactly one ${prefix}$($hash.Name) in the artifact, found $($entries.Count)."
+            }
+            $actual = Get-ZipEntrySha256 $entries[0]
+            if ($actual -cne "$($hash.Value)") { throw "SHA-256 mismatch for $($hash.Name): marker $($hash.Value), ZIP $actual" }
+            if ($hash.Name -ieq 'qemu-system-x86_64.exe') { $qemuRecorded = $true }
+        }
+        $qemuInDirectory = @(Find-ZipEntry $zip "${prefix}qemu-system-x86_64.exe").Count -eq 1
+        if ($qemuInDirectory -ne $qemuRecorded) {
+            throw "qemu-system-x86_64.exe $(if ($qemuInDirectory) { 'is' } else { 'is not' }) next to emulator.exe, but the marker $(if ($qemuRecorded) { 'records' } else { 'does not record' }) it."
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+# 每个条目（名字、解压后大小、内容 SHA-256）的指纹，用来核对出包前后条目没被改坏。
+function Get-ZipEntryFingerprints {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$ZipPath)
+    $result = [ordered]@{}
+    $zip = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $zip.Entries) {
+            $name = Get-ZipEntryPath $entry
+            if ($result.Contains($name)) { throw "The ZIP has more than one entry named ${name}: $ZipPath" }
+            $result[$name] = "$(Get-ZipEntrySha256 $entry)|$($entry.Length)"
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    return $result
+}
+
+function Assert-ZipEntryFingerprints {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ZipPath,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Expected
+    )
+    $actual = Get-ZipEntryFingerprints $ZipPath
+    if ($actual.Count -ne $Expected.Count) {
+        throw "ZIP entry count changed: expected $($Expected.Count), got $($actual.Count): $ZipPath"
+    }
+    foreach ($name in $Expected.Keys) {
+        if (-not $actual.Contains($name)) { throw "ZIP entry disappeared: $name ($ZipPath)" }
+        if ($actual[$name] -cne $Expected[$name]) { throw "ZIP entry changed: $name ($ZipPath)" }
+    }
+}
+
+# 自编标记里的 base_commit 是 goldfish 的上游基线，不是回放补丁后的 HEAD。
+function Get-NextBaseCommit {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object[]]$Groups)
+    $engine = @($Groups | Where-Object { $_.Repo -eq 'hardware/generic/goldfish' })
+    if ($engine.Count -ne 1) {
+        throw "Expected exactly one hardware/generic/goldfish group in the patch series, found $($engine.Count): $(@($engine | ForEach-Object { $_.Dir }) -join ', ')"
+    }
+    if ("$($engine[0].Base)" -notmatch '^[0-9a-f]{40}$') {
+        throw "The goldfish base commit is not 40 lowercase hex characters: $($engine[0].Base)"
+    }
+    return $engine[0].Base
+}
+
+# Bazel 给的路径可能是绝对的，也可能相对 execroot（cquery 和编译日志都常见后者）。
+function ConvertTo-AbsoluteArtifactPath([string]$Path, [string]$ExecRoot) {
+    $value = $Path.Trim() -replace '/', '\'
+    if ([IO.Path]::IsPathRooted($value)) { return [IO.Path]::GetFullPath($value) }
+    return [IO.Path]::GetFullPath((Join-Path $ExecRoot $value))
+}
+
+# 从 cquery 的输出里挑出唯一的成品 ZIP。找不到或不止一个都报错，并列出看到的路径。
+function Resolve-ZipArtifactPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Lines,
+        [Parameter(Mandatory)][string]$ExecRoot,
+        [Parameter(Mandatory)][string]$ZipName
+    )
+    $resolved = @($Lines | Where-Object { $_.Trim() } | ForEach-Object { ConvertTo-AbsoluteArtifactPath $_ $ExecRoot })
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $matches = @($resolved | Where-Object { [IO.Path]::GetFileName($_) -ieq $ZipName } | Where-Object { $seen.Add($_) })
+    if ($matches.Count -eq 0) {
+        throw "${ZipName} was not in Bazel's output. Paths seen:`n$($resolved -join "`n")"
+    }
+    if ($matches.Count -gt 1) {
+        throw "More than one ${ZipName} was in Bazel's output:`n$($matches -join "`n")"
+    }
+    return $matches[0]
+}
+
+# 编译日志里 "Target ... up-to-date:" 后面的成品路径，用来核对 cquery 的结果。
+function Get-UpToDateArtifactPaths {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$LogPath,
+        [Parameter(Mandatory)][string]$ExecRoot,
+        [Parameter(Mandatory)][string]$ZipName
+    )
+    if (-not (Test-Path -LiteralPath $LogPath -PathType Leaf)) { return @() }
+    $result = [Collections.Generic.List[string]]::new()
+    $inBlock = $false
+    foreach ($line in (Get-Content -LiteralPath $LogPath)) {
+        if ($line -match 'up-to-date:\s*$') { $inBlock = $true; continue }
+        if (-not $inBlock) { continue }
+        if ($line -match '^\s+(\S.*)$') {
+            $path = ConvertTo-AbsoluteArtifactPath $Matches[1] $ExecRoot
+            if ([IO.Path]::GetFileName($path) -ieq $ZipName) { $result.Add($path) }
+        } elseif ($line.Trim()) {
+            $inBlock = $false
+        }
+    }
+    return $result
+}
+
+function Invoke-NextBazelCapture([string]$BazelProgram, [string[]]$Arguments) {
+    $lines = @(& $BazelProgram @Arguments 2>&1 | ForEach-Object { "$_" })
+    $code = $LASTEXITCODE
+    if ($code -ne 0) { throw "bazel $($Arguments -join ' ') failed with exit code $code`n$($lines -join "`n")" }
+    return $lines
+}
+
+# 成品路径只用 Bazel 自己给的：cquery --output=files 是主路径，编译日志里的 up-to-date 行做核对。
+function Find-NextArtifact {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$BazelProgram,
+        [Parameter(Mandatory)][string[]]$StartupArguments,
+        [Parameter(Mandatory)][string[]]$CommonArguments,
+        [Parameter(Mandatory)][string]$Target,
+        [Parameter(Mandatory)][string]$LogPath,
+        [Parameter(Mandatory)][string]$ZipName
+    )
+    $rootLines = @(Invoke-NextBazelCapture $BazelProgram ($StartupArguments + @(Get-NextExecutionRootArguments)) | Where-Object { $_.Trim() })
+    if (-not $rootLines) { throw 'bazel info execution_root printed nothing.' }
+    $execRoot = $rootLines[-1].Trim()
+    if (-not (Test-Path -LiteralPath $execRoot -PathType Container)) { throw "bazel info execution_root did not return a directory: $execRoot" }
+
+    $lines = Invoke-NextBazelCapture $BazelProgram ($StartupArguments + @(Get-NextArtifactArguments $CommonArguments $Target))
+    $artifact = Resolve-ZipArtifactPath -Lines $lines -ExecRoot $execRoot -ZipName $ZipName
+    if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) { throw "Bazel listed $artifact but it does not exist." }
+
+    $logged = @(Get-UpToDateArtifactPaths -LogPath $LogPath -ExecRoot $execRoot -ZipName $ZipName)
+    if ($logged.Count -gt 0 -and -not ($logged | Where-Object { $_ -ieq $artifact })) {
+        throw "cquery found $artifact, but the build log lists:`n$($logged -join "`n")"
+    }
+    return [pscustomobject]@{ Path = $artifact; ExecRoot = $execRoot; Logged = $logged }
+}
+
 function Get-NextStartupArguments([string]$UserRoot, [string]$OutputBase) {
     return @('--nosystem_rc', '--nohome_rc', "--output_user_root=$UserRoot", "--output_base=$OutputBase")
 }
@@ -274,9 +541,13 @@ function Get-NextTestArguments([string[]]$Common) {
     return @('test') + $Common + @('--config=release', '--test_output=errors') + $UpstreamTests
 }
 
-# info 也要带和编译同一套配置：bazel-bin 是随配置变化的输出目录，少了 --config 会指到别处。
-function Get-NextInfoArguments([string[]]$Common) {
-    return @('info') + $Common + @('--config=release', 'bazel-bin')
+# execution_root 不随配置变化，info 只带启动参数（调用方加在最前）。
+function Get-NextExecutionRootArguments { return @('info', 'execution_root') }
+
+# cquery 看的是配置后的目标，参数和 release 段完全一样；--output=files 列出成品的实际路径
+# （带配置切换的 -ST-<哈希> 目录，不能写死 x64_windows-opt）。
+function Get-NextArtifactArguments([string[]]$Common, [string]$Target) {
+    return @('cquery') + $Common + @('--config=release', '--output=files', $Target)
 }
 
 # shutdown 只认启动参数，不认 --config 之类的子命令参数。
@@ -316,6 +587,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         Write-Host "  Dism        = $(if ($dismDisplay) { $dismDisplay } else { '(none)' })"
         Write-Host "  Jobs        = $Jobs"
         Write-Host "  MinFreeGB   = $MinFreeGB"
+        Write-Host "  Version     = $Version"
         Write-Host "  StockOnly   = $([bool]$StockOnly)"
         Write-Host "  SkipTests   = $([bool]$SkipTests)"
 
@@ -342,11 +614,14 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
 
         Write-Host '[6/7] Package'
-        Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextInfoArguments $common))))
-        Write-Host "  find '$ZipName' under bazel-bin"
+        $dryBase = try { Get-NextBaseCommit @(Get-NextSeriesGroups -SeriesFile $SeriesFile) } catch { '<goldfish base>' }
+        Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextExecutionRootArguments))))
+        Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextArtifactArguments $common $target))))
+        Write-Host "  take the single '$ZipName' path from the cquery output (cross-check: the up-to-date: lines in '$logDisplay\4-release.log')"
         Write-Host "  copy it to '$distDisplay\$ZipName'"
         Write-Host "  remove 'bin\android.exe' from the copy and verify the other entries"
-        Write-Host "  write '$distDisplay\build-next-manifest.json' (base, groups, tree, size, SHA-256, durations, Bazel version)"
+        Write-Host "  add 'modavd-engine.json' next to emulator.exe (version '$Version', base_commit '$dryBase') and read it back"
+        Write-Host "  write '$distDisplay\build-next-manifest.json' (base, groups, tree, size, SHA-256, marker, durations, Bazel version)"
 
         Write-Host '[7/7] Finish'
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextShutdownArguments))))
@@ -404,6 +679,8 @@ if ($MyInvocation.InvocationName -ne '.') {
 
     Write-Host '=== Replay patches'
     $groups = @(Invoke-PatchReplay -SourceRoot $source -SeriesFile $SeriesFile -PatchesRoot $PatchesRoot -StockOnly:$StockOnly)
+    $baseCommit = Get-NextBaseCommit $groups
+    Write-Host "  goldfish base commit (for modavd-engine.json): $baseCommit"
 
     $oldEnv = @{
         BAZEL_SH = $env:BAZEL_SH
@@ -454,7 +731,6 @@ if ($MyInvocation.InvocationName -ne '.') {
 
         $phases = Get-NextBuildPhases $commonArgs $target
 
-        $bazelBin = $null
         Push-Location $source
         try {
             foreach ($phase in $phases) {
@@ -492,10 +768,6 @@ if ($MyInvocation.InvocationName -ne '.') {
                 }
             }
 
-            $infoLines = @(& $bazelProgram @startupArgs @(Get-NextInfoArguments $commonArgs) 2>&1 | ForEach-Object { "$_" } | Where-Object { $_.Trim() })
-            $code = $LASTEXITCODE
-            if ($code -ne 0 -or -not $infoLines) { throw "bazel info bazel-bin failed with exit code $code" }
-            $bazelBin = $infoLines[-1].Trim()
         } finally {
             Pop-Location
         }
@@ -510,13 +782,29 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
 
         Write-Host '=== Package'
-        $zip = Get-ChildItem -LiteralPath $bazelBin -Recurse -Filter $ZipName -File |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if (-not $zip) { throw "The build succeeded but $ZipName was not found under $bazelBin" }
+        $artifact = Find-NextArtifact -BazelProgram $bazelProgram -StartupArguments $startupArgs `
+            -CommonArguments $commonArgs -Target $target -LogPath (Join-Path $logDir '4-release.log') -ZipName $ZipName
+        Write-Host "  artifact: $($artifact.Path)"
+        if ($artifact.Logged.Count) { Write-Host "  the build log agrees: $($artifact.Logged.Count) path(s)" }
         $artifactPath = Join-Path $distDir $ZipName
-        Copy-Item -LiteralPath $zip.FullName -Destination $artifactPath -Force
+        Copy-Item -LiteralPath $artifact.Path -Destination $artifactPath -Force
         $zipResult = Remove-ZipEntry -ZipPath $artifactPath -EntryName 'bin\android.exe'
         Write-Host "  removed $($zipResult.Removed) entr$(if ($zipResult.Removed -eq 1) { 'y' } else { 'ies' }), $($zipResult.Entries) entries left"
+        $beforeMarker = Get-ZipEntryFingerprints $artifactPath
+        $marker = Add-EngineMarker -ZipPath $artifactPath -Version $Version -BaseCommit $baseCommit
+        Assert-EngineMarker -ZipPath $artifactPath -Version $Version -BaseCommit $baseCommit
+        $final = Get-ZipEntryFingerprints $artifactPath
+        if ($final.Count -ne $beforeMarker.Count + 1) {
+            throw "Expected one more ZIP entry after adding $($marker.Path), got $($final.Count) instead of $($beforeMarker.Count + 1)."
+        }
+        foreach ($name in $beforeMarker.Keys) {
+            if (-not $final.Contains($name) -or $final[$name] -cne $beforeMarker[$name]) {
+                throw "ZIP entry changed while adding $($marker.Path): $name"
+            }
+        }
+        Assert-ZipEntryFingerprints -ZipPath $artifactPath -Expected $final
+        $markerHash = ($final[$marker.Path] -split '\|')[0]
+        Write-Host "  added $($marker.Path): version $($marker.Version), SHA-256 $markerHash"
         $artifactHash = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
         $artifactSize = (Get-Item -LiteralPath $artifactPath).Length
 
@@ -536,6 +824,11 @@ if ($MyInvocation.InvocationName -ne '.') {
                 size = $artifactSize
                 sha256 = $artifactHash
                 removedEntries = @('bin/android.exe')
+                marker = [ordered]@{
+                    path = $marker.Path
+                    version = $marker.Version
+                    sha256 = $markerHash
+                }
             }
             durationsSeconds = $durations
             totalSeconds = $totalSeconds
@@ -555,6 +848,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         Write-Host "  Artifact: $artifactPath"
         Write-Host "  Size: $artifactSize bytes"
         Write-Host "  SHA-256: $artifactHash"
+        Write-Host "  Marker: $($marker.Path), version $($marker.Version), SHA-256 $markerHash"
         Write-Host "  Manifest: $manifestPath"
         Write-Host "  Disk free: $([math]::Round(([IO.DriveInfo]::new($driveRoot)).AvailableFreeSpace / 1GB, 1)) GB"
     } finally {
