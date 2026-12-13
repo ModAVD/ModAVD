@@ -14,7 +14,7 @@
         "执行桥对哪些游戏生效改由实例设置决定，默认跟随版本推荐 (ModAVD/ModAVD#506)",
         "开机后预读最近玩的游戏；指定应用启动时只预读它，小内存实例少读 (ModAVD/ModAVD#509)",
         "Windows 管理器可一键平铺当前桌面上的模拟器窗口 (ModAVD/ModAVDManager#368)",
-        "雷电宏预览提示点按时序与共享触点差异，兼容窗口可导入客体 Escape 短按 (ModAVD/ModAVD#402)",
+        "导入雷电按键方案前，预览会标出和雷电行为不一样的宏操作 (ModAVD/ModAVD#402)",
         "缩小 ARM 转译层的翻译表（默认开，可关），每个游戏进程少占约 90–230 MB 内存 (ModAVD/ModAVDManager#350)"
       ],
       "变更": [
@@ -25,7 +25,7 @@
         "减少创建共享图形缓冲区时的数据拷贝，按需分配 Vulkan 传输用的内存 (#552)",
         "Windows 上启动模拟器时默认关闭部分录屏和游戏平台的 Vulkan 叠加层 (ModAVD/ModAVDManager#365)",
         "Windows 管理器改用 Wails 原生窗口，标题栏和顶栏合成一条 (ModAVD/ModAVDManager#346)",
-        "开机直接显示全部应用。老实例下次重新开机时切换桌面，保留你选的第三方桌面 (ModAVD/ModAVDManager#379)",
+        "实例桌面换成应用列表，开机直接看到全部应用；老实例下次开机时切换，自己设的第三方桌面不动 (ModAVD/ModAVD#385)",
         "Windows 上带窗口开机快 1–2 秒 (ModAVD/ModAVD#519)",
         "装了执行桥的实例开机快约 3 秒 (ModAVD/ModAVD#520)",
         "Windows 启动实例时，在后台提前读数据盘文件的前 2 GB (ModAVD/ModAVD#525)",
@@ -36,7 +36,6 @@
         "Windows 10 上也默认把本地 APIC 交给虚拟化层，开机和游戏加载更省 CPU (ModAVD/ModAVD#487)"
       ],
       "修复": [
-        "安卓还没开完时关闭模拟器窗口，会先同步数据，再由 Android init 关机，避免等框架关机超时 (#474)",
         "Windows 上旋转屏幕时重启安卓的 ADB 服务，连接不再被保存方向的进程拖住 (#528)",
         "安卓现在能按数据盘的回收粒度请求释放空间 (#528)",
         "安装或更新执行桥时，替换文件后立即同步到磁盘，降低意外断电导致文件损坏的风险 (#527)",
@@ -70,7 +69,7 @@
         "The games the execution bridge works for are now an instance setting, following the version's recommendation by default (ModAVD/ModAVD#506)",
         "After boot, the last played game is read ahead; a launched app reads only itself, low-memory instances read less (ModAVD/ModAVD#509)",
         "The Windows manager can tile emulator windows on the current desktop with one click (ModAVD/ModAVDManager#368)",
-        "LDPlayer macro previews report timing and shared-touch differences and import Escape pulses on compatible windows (ModAVD/ModAVD#402)",
+        "LDPlayer keymap previews now mark macro steps that behave differently from LDPlayer (ModAVD/ModAVD#402)",
         "The ARM translation table is now smaller (on by default, can be turned off): ~90–230 MB less memory per game process (ModAVD/ModAVDManager#350)"
       ],
       "Changed": [
@@ -81,7 +80,7 @@
         "Shared graphics buffers now need less copying, and Vulkan allocates transfer memory on demand (#552)",
         "On Windows the emulator now starts with several Vulkan capture and game overlays disabled by default (ModAVD/ModAVDManager#365)",
         "On Windows, the manager uses a native Wails window with the title bar and top bar combined (ModAVD/ModAVDManager#346)",
-        "Home opens to the app grid. Existing instances switch on the next cold boot and keep any third-party home you chose (ModAVD/ModAVDManager#379)",
+        "The instance home is now an app list; existing instances switch on next boot and keep any third-party home (ModAVD/ModAVD#385)",
         "Starts with the window on Windows finish 1–2 s sooner (ModAVD/ModAVD#519)",
         "Instances with the execution bridge start about 3 s sooner (ModAVD/ModAVD#520)",
         "When an instance starts on Windows, the first 2 GB of its data disk file is read ahead in the background (ModAVD/ModAVD#525)",
@@ -92,7 +91,6 @@
         "On Windows 10 the local APIC now also goes to the hypervisor by default, using less CPU at start and game load (ModAVD/ModAVD#487)"
       ],
       "Fixed": [
-        "Closing the emulator during Android boot now syncs guest data and asks init to shut down promptly (#474)",
         "On Windows, saving screen rotation no longer delays reconnection when Android's ADB service restarts (#528)",
         "Android can now request space reclamation at the data disk's discard granularity (#528)",
         "Execution bridge installs and updates now sync files immediately to reduce corruption risks during a power outage (#527)",
