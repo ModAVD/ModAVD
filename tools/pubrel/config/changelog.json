@@ -6,17 +6,11 @@
     "changes": {
       "新增": [
         "桌面长按应用图标可打开应用快捷方式、应用信息和卸载 (#581)"
-      ],
-      "修复": [
-        "安卓还没开完时关闭模拟器窗口，会先同步数据，再由 Android init 关机，避免等框架关机超时 (#474)"
       ]
     },
     "changes_en": {
       "New": [
         "Long-press an app icon on the home screen to open its shortcuts, app info or uninstall it (#581)"
-      ],
-      "Fixed": [
-        "Closing the emulator during Android boot now syncs guest data and asks init to shut down promptly (#474)"
       ]
     }
   },
