@@ -782,14 +782,31 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
 
         Write-Host '=== Package'
-        $artifact = Find-NextArtifact -BazelProgram $bazelProgram -StartupArguments $startupArgs `
-            -CommonArguments $commonArgs -Target $target -LogPath (Join-Path $logDir '4-release.log') -ZipName $ZipName
+        # bazel info / cquery 只能在工作区目录里跑，和上面的编译一样先进源码树。
+        Push-Location $source
+        try {
+            $artifact = Find-NextArtifact -BazelProgram $bazelProgram -StartupArguments $startupArgs `
+                -CommonArguments $commonArgs -Target $target -LogPath (Join-Path $logDir '4-release.log') -ZipName $ZipName
+        } finally {
+            Pop-Location
+        }
         Write-Host "  artifact: $($artifact.Path)"
         if ($artifact.Logged.Count) { Write-Host "  the build log agrees: $($artifact.Logged.Count) path(s)" }
         $artifactPath = Join-Path $distDir $ZipName
         Copy-Item -LiteralPath $artifact.Path -Destination $artifactPath -Force
-        $zipResult = Remove-ZipEntry -ZipPath $artifactPath -EntryName 'bin\android.exe'
+        # Bazel 的输出是只读的，复制时属性会带过来；后面要改这份 ZIP，先去掉只读。
+        (Get-Item -LiteralPath $artifactPath).IsReadOnly = $false
+        # 成品 ZIP 的根是 emulator/，Device Hub 的入口在 emulator/bin/android.exe。
+        $zipResult = Remove-ZipEntry -ZipPath $artifactPath -EntryName 'emulator\bin\android.exe'
         Write-Host "  removed $($zipResult.Removed) entr$(if ($zipResult.Removed -eq 1) { 'y' } else { 'ies' }), $($zipResult.Entries) entries left"
+        # 不管它在哪一层，成品里都不能再有 android.exe。
+        $zipCheck = [IO.Compression.ZipFile]::OpenRead($artifactPath)
+        try {
+            $leftover = @($zipCheck.Entries | Where-Object { $_.Name -ieq 'android.exe' } | ForEach-Object { $_.FullName })
+        } finally {
+            $zipCheck.Dispose()
+        }
+        if ($leftover.Count) { throw "android.exe is still in the ZIP: $($leftover -join ', ')" }
         $beforeMarker = Get-ZipEntryFingerprints $artifactPath
         $marker = Add-EngineMarker -ZipPath $artifactPath -Version $Version -BaseCommit $baseCommit
         Assert-EngineMarker -ZipPath $artifactPath -Version $Version -BaseCommit $baseCommit
