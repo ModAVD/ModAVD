@@ -26,6 +26,8 @@ param(
     [string]$ExtrasRepo,
     [string]$ImeRepo,
     [string]$KernelsuRepo,
+    # ModAVDLauncher checkout (optional here: only the read-only desktop row of the table uses it)
+    [string]$LauncherRepo,
     # ModAVD checkout whose release tags and config\changelog.json give the previous release (default: this one)
     [string]$Repository,
     # where the release-prep worktrees go; default <TempRoot>\chain-<version>
@@ -42,6 +44,7 @@ $ManagerRepo = Use-Local ManagerRepo $ManagerRepo '-ManagerRepo'
 $ExtrasRepo = Use-Local ExtrasRepo $ExtrasRepo '-ExtrasRepo'
 $ImeRepo = Use-Local ImeRepo $ImeRepo '-ImeRepo'
 $KernelsuRepo = Use-Local KernelsuRepo $KernelsuRepo '-KernelsuRepo'
+$LauncherRepo = Use-Local LauncherRepo $LauncherRepo '-LauncherRepo' -Optional
 if (-not $Repository) { $Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
 if (-not $Python) { $Python = $env:MODAVD_PYTHON }
 if (-not $Python) { $Python = Use-Local Python $null '-Python' -Optional }
@@ -92,6 +95,9 @@ foreach ($c in $plan) {
     foreach ($s in @($c.commits | Select-Object -First 10)) { Write-Host "      $s" -ForegroundColor Gray }
     if (@($c.commits).Count -gt 10) { Write-Host "      ……还有 $(@($c.commits).Count - 10) 个" -ForegroundColor Gray }
 }
+# 应用列表桌面有自己的版本序列，不在这里改；只读信息，读不到也不挡（挡的是 release-chain.ps1 开头的 launcher-check）
+$lrArgs = if ($LauncherRepo) { @('--launcher-repo', $LauncherRepo) } else { @() }
+try { Write-Host "  $(Invoke-Tool launcher-status @lrArgs)" } catch { Write-Host "  应用列表桌面：读不到（$($_.Exception.Message)）" -ForegroundColor Yellow }
 $stops = @($plan | Where-Object action -eq 'stop')
 if ($stops) { throw "有组件要人工处理：$(($stops | ForEach-Object { "$($label[$_.key])（$($_.why)）" }) -join '；')" }
 

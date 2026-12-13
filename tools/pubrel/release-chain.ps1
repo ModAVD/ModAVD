@@ -31,7 +31,10 @@ release-chain.ps1：发版链从「改组件版本号」到「开好 ModAVD 发�
      才发；把 PR 号写进清单。开 PR 时不写 Reviewed-Head：回归过了，用 -ReviewedHead <回归测的那个头> 再跑一次，它等于现在的头
      才写进清单和正文。之后头变了（重打包、改了提交），再跑时旧标记作废、从正文里去掉，要按新包重新回归再标。
 
-只在这几处停下：输入法签名密钥没配、检查没过或合并被拦；BASE.md 的「发布前填写」、找不到修它的 PR 的 issue（这两种由跑这条链的人或代理补上再跑）。
+阶段之前每次都先预检应用列表桌面（-DryRun 也跑，纯本机）：LauncherApk、LauncherRepo 缺了、或和固定的提交、校验和不符（launcher-check，package 阶段用同一个函数再核一遍），
+在改组件版本号之前就停；打包指纹还含许可证包 LICENSES\ 的内容和源码基准的 SHA256SUMS-sources.txt。
+
+只在这几处停下：应用列表桌面的输入缺了或不符、输入法签名密钥没配、检查没过或合并被拦；BASE.md 的「发布前填写」、找不到修它的 PR 的 issue（这两种由跑这条链的人或代理补上再跑）。
 不发 Release、不打 tag、不推 upstream（发布照旧是 publish-release.ps1，由维护者跑）。
 -DryRun：什么都不离开本机，不推、不开 PR、不合、不改 GitHub（要做的打出来）；组件只看发版分支上已有的东西，产物照样本机编、
   签名、下载 CI 产物来核对；本机的 worktree、打包输出、源码仓库回放照做（源码仓库给 -SrcRoot 指到试跑用的副本）。
@@ -56,6 +59,7 @@ param(
     [string[]]$Note = @(), [string[]]$NoteEn = @(), [string]$MinAutoMas, [string[]]$Hold = @(),
     # release.ps1 -CommunityManager: latest, or a ZIP
     [string]$CommunityManager = 'latest',
+    [string]$LauncherApk, [string]$LauncherRepo,
     [string]$InstallerApk, [string]$InstallerRepo,
     # .psd1 with Issues = @( @{ Issue = 1; Prs = @(); Kind = 'keep'; Note = '…' } ): replaces the found entries of those issues
     [string]$IssuesFile,
@@ -95,6 +99,12 @@ $KernelsuRepo = Use-Local KernelsuRepo $KernelsuRepo '-KernelsuRepo'
 $SrcRoot = Use-Local SrcRoot $SrcRoot '-SrcRoot'
 $InstallerApk = Use-Local InstallerApk $InstallerApk '-InstallerApk'
 $InstallerRepo = Use-Local InstallerRepo $InstallerRepo '-InstallerRepo'
+# 桌面的 APK 和源码克隆：缺了在下面的预检（Get-LauncherPin）里走 Stop-Chain 报，不在这里未包装地 throw
+$LauncherApk = Use-Local LauncherApk $LauncherApk '-LauncherApk' -Optional
+$LauncherRepo = Use-Local LauncherRepo $LauncherRepo '-LauncherRepo' -Optional
+# 打包指纹要读的两个外部输入（release.ps1 也从本机配置取同样的键）
+$Baseline = Use-Local Baseline $null '-Baseline' -Optional
+$LicensePackage = Use-Local LicensePackage $null '-LicensePackage' -Optional
 $EmuSrc = Use-Local EmuSrc $null '-EmuSrc'
 $PrivateRules = if ($env:MODAVD_PRIVATE_RULES) { $env:MODAVD_PRIVATE_RULES } else { Use-Local PrivateRules $null '-PrivateRules' }
 if (-not $Python) { $Python = $env:MODAVD_PYTHON }
@@ -483,6 +493,24 @@ function Get-LatestTag([string]$repo) {
         Where-Object { $_ -match '^v\d+\.\d+\.\d+$' -and [version]$_.Substring(1) -le [version]$Version } |
         Sort-Object { [version]$_.Substring(1) } | Select-Object -Last 1
 }
+# 应用列表桌面：APK、源码克隆和固定的提交（config/launcher.json）、校验和对得上才往下走。开头预检和 package 阶段用这同一个函数，
+# $toolPath 是 release_tools.py（预检在发版 worktree 还没有时用本检出的，package 用 worktree 里的）。缺键、不符都走 Stop-Chain 给出怎么办
+function Get-LauncherPin([string]$toolPath) {
+    $where = "本机配置 $script:ModAVDLocalFile（照 tools\local.example.psd1）"
+    $name = ''
+    try { $name = "（文件名按 tools/pubrel/config/launcher.json 的 version_code，现在是 com.modavd.applist_$((Get-Content -LiteralPath (Join-Path (Split-Path $toolPath) 'config\launcher.json') -Raw -Encoding utf8 | ConvertFrom-Json).version_code).apk）" } catch { }
+    if (-not $LauncherApk) { Stop-Chain "没有 LauncherApk，应用列表桌面的正式签名 APK$name：给 -LauncherApk，或写进 $where" }
+    if (-not $LauncherRepo) { Stop-Chain "没有 LauncherRepo，ModAVDLauncher 的本机克隆（要含 config/launcher.json 固定的提交）：给 -LauncherRepo，或写进 $where" }
+    if (-not (Test-Path -LiteralPath $LauncherApk -PathType Leaf)) { Stop-Chain "LauncherApk 指的文件不存在：$LauncherApk$name" }
+    if (-not (Test-Path -LiteralPath $LauncherRepo -PathType Container)) { Stop-Chain "LauncherRepo 指的目录不存在：$LauncherRepo" }
+    $out = & $Python -I -X utf8 $toolPath launcher-check --apk $LauncherApk --launcher-repo $LauncherRepo 2>&1
+    $rc = $LASTEXITCODE
+    $lines = @($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    if ($rc) {
+        Stop-Chain "应用列表桌面的 APK 与固定的源码或校验和不符：$($lines -join '；')`n要核的三处：$LauncherApk 的文件名和哈希对 tools/pubrel/config/launcher.json、config/components.SHA256SUMS.txt；$LauncherRepo 要含固定的提交（git fetch）、那个提交里的 release/<版本>.SHA256SUMS.txt 要列着这个 APK"
+    }
+    ($out | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n" | ConvertFrom-Json
+}
 # 打包要的组件文件：这一版重发的用上面出的产物；沿用的从它上一版的 GitHub Release 下载，按那个 tag 的校验表核
 function Get-PackageFiles {
     $rebuilt = Get-Rebuilt
@@ -511,10 +539,22 @@ function Get-PackageFiles {
         Note "$($c.Name)：沿用 $tag（Release 附件，核过校验表）"
         foreach ($n in $names) { $paths[$n] = Join-Path $dir $n }
     }
+    # 桌面独立编号，使用与源码提交一起核准的正式 APK。即使复用整包，也先核对这个提交和 APK。
+    $pin = Get-LauncherPin (Join-Path $Wt 'tools\pubrel\release_tools.py')
     @{
+        LauncherApk = $LauncherApk; LauncherRepo = $LauncherRepo; Launcher = $pin
         Manager = $paths[@($paths.Keys | Where-Object { $_ -like 'ModAVDManager-*-win-x64.zip' })[0]]
         ImeApk = $paths['modavd-ime.apk']; ExtrasDll = $paths['modavd_extras.dll']; MumuShim = $paths['external_renderer_ipc.dll']
     }
+}
+# 目录下所有文件的「相对路径=哈希」，相对路径（用 /）逐字节排序、用 ; 连起来；没有这个目录就是空串
+function Get-TreeHash([string]$dir) {
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir -PathType Container)) { return '' }
+    $root = (Resolve-Path -LiteralPath $dir).Path
+    $byRel = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($f in Get-ChildItem -LiteralPath $root -File -Recurse -Force) { $byRel[[IO.Path]::GetRelativePath($root, $f.FullName).Replace('\', '/')] = $f.FullName }
+    $keys = [string[]]@($byRel.Keys); [Array]::Sort($keys, [StringComparer]::Ordinal)
+    @($keys | ForEach-Object { "$_=$(Sha $byRel[$_])" }) -join ';'
 }
 # 打包输入的指纹：任何一项变了就重打
 function Get-PackageFingerprint($files) {
@@ -532,7 +572,14 @@ function Get-PackageFingerprint($files) {
     $in['kernelsu:main'] = "$(Try-Git $KernelsuRepo rev-parse --verify --quiet refs/remotes/upstream/main)".Trim()
     $in['kernelsu:tag'] = Get-LatestTag $KernelsuRepo
     foreach ($n in 'Manager', 'ImeApk', 'ExtrasDll', 'MumuShim') { $in["file:$n"] = if ($files[$n]) { Sha $files[$n] } else { '' } }
+    $in['launcher:commit'] = $files.Launcher.commit
+    $in['launcher:filename'] = $files.Launcher.filename
+    $in['file:LauncherApk'] = $files.Launcher.sha256
     $in['installer'] = if ($InstallerApk) { Sha $InstallerApk } else { '' }
+    # 许可证包的 LICENSES\ 和源码基准的校验表是 release.ps1 的外部输入：修了许可证（或换了基准）以后不能静默沿用旧包
+    $in['license-package'] = if ($LicensePackage) { Get-TreeHash (Join-Path $LicensePackage 'LICENSES') } else { '' }
+    $sourcesSums = if ($Baseline) { Join-Path $Baseline 'SHA256SUMS-sources.txt' } else { '' }
+    $in['baseline-sources'] = if ($sourcesSums -and (Test-Path -LiteralPath $sourcesSums -PathType Leaf)) { Sha $sourcesSums } else { '' }
     $in['community'] = if ($CommunityManager -eq 'latest') {
         "latest:$((& $GhExe release list --repo "$Org/ModAVD-NuxtUI" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName' 2>$null) -join '')"
     } elseif ($CommunityManager) { Sha $CommunityManager } else { '' }
@@ -551,7 +598,7 @@ function Invoke-Package($files) {
     $a = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release.ps1'), '-Build', $Build, '-Version', $Version, '-Sdk', $Sdk,
         '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-Manager', $files.Manager, '-ManagerRepo', $ManagerRepo, '-ImeRepo', $ImeRepo,
         '-ExtrasRepo', $ExtrasRepo, '-KernelsuRepo', $KernelsuRepo, '-ImeApk', $files.ImeApk, '-ExtrasDll', $files.ExtrasDll,
-        '-MumuShim', $files.MumuShim, '-Python', $Python)
+        '-MumuShim', $files.MumuShim, '-Python', $Python, '-Apk', $files.LauncherApk, '-LauncherRepo', $files.LauncherRepo)
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
     if ($CommunityManager) { $a += @('-CommunityManager', $CommunityManager) }
     if (Test-Path -LiteralPath $Output) { $a += '-Force' }
@@ -789,7 +836,8 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         $prevDirs = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json | ForEach-Object dir)
         $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；回归过了再合。", '',
             '## 这个 PR 里有什么', '') + $commits + @('', '## 组件', '',
-            "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)，KernelSU 模块 $($own.kernelsu.version)$(if ($own.community) { "；社区版管理器 $($own.community.tag)" })。", '',
+            "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)，KernelSU 模块 $($own.kernelsu.version)$(if ($own.community) { "；社区版管理器 $($own.community.tag)" })。",
+            "应用列表桌面 [$($own.launcher.version)](https://github.com/ModAVD/ModAVDLauncher/tree/$($own.launcher.commit))，SHA-256 ``$($own.launcher.sha256)``。", '',
             '## 补丁目录', '') + @($sources | ForEach-Object { "- $($_.Name)：``$($_.Dir)``$(if ($_.Dir -in $prevDirs) { '（沿用）' } else { '（新）' })" }) + @('', '## 包', '') +
         @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + @('', '## 这一版关的 issue', '',
             "发布时由 ``release/$Version.issues.json`` 核对后关：") + @($issues | ForEach-Object {
@@ -818,6 +866,14 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
 }
 
 try {
+    # ================= 0. 预检（不是阶段，每次都跑，-DryRun 也跑；纯本机，不联网）：新桌面的 APK、源码克隆、固定的提交和校验和缺了或不符，
+    # 在 fetch 和改组件版本号之前就停，不等做完四个阶段才在 package 停下
+    $script:CurrentStage = 'preflight'
+    Step '0. 预检：应用列表桌面'
+    $wtTool = Join-Path $Wt 'tools\pubrel\release_tools.py'
+    $launcherPin = Get-LauncherPin $(if (Test-Path -LiteralPath $wtTool -PathType Leaf) { $wtTool } else { $Tool })
+    Ok "应用列表桌面 $($launcherPin.version)（$($launcherPin.commit.Substring(0, 12))）：APK、源码提交、校验和都对得上"
+
     Fetch-All
     $prevTag = Invoke-Git $Repository for-each-ref --format='%(refname:strip=2)' 'refs/tags/v*' |
         Where-Object { $_ -match '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$' } |
@@ -831,7 +887,7 @@ try {
     Step '1. 组件改版本号、开 PR（chain-components.ps1）'
     $ccArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'chain-components.ps1'), '-Version', $Version, '-Repository', $Repository,
         '-ManagerRepo', $ManagerRepo, '-ExtrasRepo', $ExtrasRepo, '-ImeRepo', $ImeRepo, '-KernelsuRepo', $KernelsuRepo, '-NoFetch',
-        '-WorkRoot', (Join-Path $WorkRoot 'components'), '-Python', $Python)
+        '-LauncherRepo', $LauncherRepo, '-WorkRoot', (Join-Path $WorkRoot 'components'), '-Python', $Python)
     if (-not $DryRun) { $ccArgs += @('-Apply', '-Yes') }
     & $PwshExe @ccArgs
     if ($LASTEXITCODE) { Stop-Chain "chain-components.ps1 返回 $LASTEXITCODE（看上面它打的原因）" }

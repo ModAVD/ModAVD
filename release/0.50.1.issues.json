@@ -1,0 +1,10 @@
+{
+  "version": "0.50.1",
+  "manager": "0.50.1",
+  "components": {
+    "extras": "0.49.0",
+    "ime": "0.49.0",
+    "kernelsu": "0.49.0"
+  },
+  "issues": []
+}

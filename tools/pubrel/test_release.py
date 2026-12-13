@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
 from types import SimpleNamespace
@@ -623,7 +625,7 @@ class ReleaseChecks(unittest.TestCase):
 
     def test_components_are_pinned_and_complete(self):
         path = self.folder()
-        launcher = path / "de.jrpie.android.launcher_57.apk"
+        launcher = path / "com.modavd.applist_2.apk"
         launcher.write_bytes(b"launcher")
         ime = path / release.IME_APK
         ime.write_bytes(b"ime")
@@ -757,6 +759,56 @@ class ReleaseChecks(unittest.TestCase):
             (tree / rel).parent.mkdir(parents=True, exist_ok=True)
             (tree / rel).write_bytes(b"x")
         return notice, rows, gone
+
+    def test_launcher_licenses(self):
+        root = self.folder()
+        dest = root / "tree"
+        dest.mkdir()
+        text, rows, _ = self.notice_tree(dest)
+        old, new = "MIT License\n\nOld launcher\n", "MIT License\n\nApp list\n"
+        repo = root / "launcher"
+        self.commit_files(repo, {"LICENSE": new.encode()})
+        launcher = {"repo": str(repo), "commit": release.git(repo, "rev-parse", "HEAD"),
+                    "filename": "com.modavd.applist_2.apk", "version": "1.1.0"}
+        (repo / "LICENSE").write_bytes(b"not the committed license")
+        # Stand-ins for the two reviewed full license texts. Keep the actual P3 entry and CSV row.
+        with mock.patch.multiple(release, LEGACY_LAUNCHER_MIT=hashlib.sha256(old.encode()).hexdigest(),
+                                 LAUNCHER_MIT=hashlib.sha256(new.encode()).hexdigest()):
+            source = root / "template/LICENSES"
+            source.mkdir(parents=True)
+            before = "=" * 59 + "\n" + release.LEGACY_LAUNCHER_NOTICE + old + "\n"
+            original = {"NOTICE.txt": before + text, "NOTICE.csv": release.render_csv(rows) + release.LEGACY_LAUNCHER_ROW,
+                        "uLauncher-LICENSE.txt": old, "Apache-2.0.txt": "abc\n"}
+            for name, value in original.items():
+                (source / name).write_bytes(value.replace("\n", "\r\n").encode())
+            files = release.package_licenses(source.parent, launcher)
+            self.assertEqual(files["app-list-LICENSE.txt"], new.replace("\n", "\r\n").encode())
+            self.assertNotIn("uLauncher-LICENSE.txt", files)
+            self.assertEqual(files["Apache-2.0.txt"], b"abc\r\n")
+            self.assertTrue(files["NOTICE.txt"].decode().endswith(text))
+            self.assertTrue(files["NOTICE.csv"].decode().startswith(release.render_csv(rows)))
+            for name in ("NOTICE.txt", "NOTICE.csv"):
+                self.assertIn(b"github.com/ModAVD/ModAVDLauncher", files[name])
+                self.assertIn(b"ModAVD app list launcher 1.1.0", files[name])
+                self.assertNotIn(b"jrpie", files[name])
+            self.assertIn(new.encode(), files["NOTICE.txt"])
+            for name, value in files.items():
+                (dest / "LICENSES" / name).write_bytes(value)
+            self.assertEqual(release.package_licenses(dest, launcher), files)
+            (dest / "components" / launcher["filename"]).write_bytes(b"apk")
+            release.extend_texts(dest, "go1.26.5")
+            release.check_notice_coverage(dest)
+            # Missing/extra entries, mixed license sets and an unreviewed upstream change all stop packaging.
+            for name, bad in [("NOTICE.txt", text), ("NOTICE.csv", original["NOTICE.csv"] + release.LEGACY_LAUNCHER_ROW),
+                              ("uLauncher-LICENSE.txt", "altered"), ("app-list-LICENSE.txt", new)]:
+                path = source / name
+                path.write_bytes(bad.encode())
+                with self.assertRaises(ValueError):
+                    release.package_licenses(source.parent, launcher)
+                if name in original:
+                    path.write_bytes(original[name].encode())
+            with mock.patch.object(release, "LAUNCHER_MIT", "0" * 64), self.assertRaisesRegex(ValueError, "LICENSE changed"):
+                release.package_licenses(dest, launcher)
 
     def test_texts_extended_and_every_package_file_named(self):
         tree = self.folder()
@@ -1162,6 +1214,10 @@ class ReleaseChecks(unittest.TestCase):
         listed = {**programs, manager.name: manager.read_bytes()}
         self.commit_files(root / "mgr", {"go.mod": b"module modavd\n\ngo 1.26\n\ntoolchain go1.26.5\n", "main.go": b"package main\n",
                                          "main_test.go": b"package main\n",
+                                         "internal/root/root.go": b'package root\nconst (\n'
+                                             b' LauncherPackage = "com.modavd.applist" // HOME\n'
+                                             b' LauncherAPKName = "com.modavd.applist_2.apk"\n'
+                                             b' LauncherVersion = "1.1.0"\n LauncherVersionCode = 2\n LauncherAPKSize = 8\n)\n',
                                          "release/0.2.0.SHA256SUMS.txt": "".join(self.sums_line(n, d) for n, d in sorted(listed.items())).encode()},
                           "v0.2.0")
         apk = root / "modavd-ime.apk"
@@ -1422,18 +1478,106 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not the published external_renderer_ipc.dll"):
             release.public_sources(SimpleNamespace(**{**vars(args), "extras_dll": str(dll3)}))
 
+    def test_launcher_pins_agree_across_packages(self):
+        pin = release.launcher_pin()
+        mac = release.load(release.REPO / "ports/macos/components.lock.json")["components"]["launcher"]
+        self.assertEqual(mac["package"], release.LAUNCHER_PACKAGE)
+        self.assertEqual(mac["version"], pin["version"])
+        self.assertEqual(mac["versionCode"], pin["version_code"])
+        self.assertEqual(mac["filename"], pin["filename"])
+        self.assertEqual(mac["sourceCommit"], pin["commit"])
+        self.assertEqual(mac["sha256"], release.read_sums(release.COMPONENT_SUMS)["components/" + pin["filename"]])
+        self.assertEqual(mac["licenseSha256"], release.LAUNCHER_MIT)
+        self.assertEqual(release.sha(release.REPO / "ports/macos/licenses" / mac["licenseFile"]), release.LAUNCHER_MIT)
+
+    def test_macos_optional_launcher_checks_manager_revision(self):
+        spec = importlib.util.spec_from_file_location("macos_package", release.REPO / "ports/macos/package.py")
+        mac = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mac)
+        root = self.folder()
+        repo, apk = root / "manager", root / mac.LAUNCHER["filename"]
+        with zipfile.ZipFile(apk, "w") as archive:
+            archive.writestr("classes.dex", b"fixture")
+        with mock.patch.dict(mac.LAUNCHER, sha256=release.sha(apk), size=apk.stat().st_size):
+            path = "internal/root/root.go"
+            source = (f'package root\nconst (\n LauncherPackage = "com.modavd.applist"\n'
+                      f' LauncherAPKName = "{apk.name}"\n LauncherVersion = "{mac.LAUNCHER["version"]}"\n'
+                      f' LauncherVersionCode = {mac.LAUNCHER["versionCode"]}\n'
+                      f' LauncherAPKSize = {apk.stat().st_size}\n)\n').encode()
+            self.commit_files(repo, {path: source})
+            supported = release.git(repo, "rev-parse", "HEAD")
+            self.commit_files(repo, {path: b'package root\nconst LauncherPackage = "de.jrpie.android.launcher"\n'})
+            legacy = release.git(repo, "rev-parse", "HEAD")
+            mac.check_optional_launcher(None, repo, legacy)
+            with self.assertRaisesRegex(ValueError, "LauncherPackage"):
+                mac.check_optional_launcher(apk, repo, legacy)
+            # HEAD still points to the old Manager. Only the receipt's exact revision can decide.
+            mac.check_optional_launcher(apk, repo, supported)
+            with mock.patch.dict(mac.LAUNCHER, versionCode=mac.LAUNCHER["versionCode"] + 1), \
+                    self.assertRaisesRegex(ValueError, "LauncherVersionCode"):
+                mac.check_optional_launcher(apk, repo, supported)
+
+    def test_launcher_source_and_manager_use_the_same_release(self):
+        root = self.folder()
+        args = self.public_repos(root)
+        name = "com.modavd.applist_2.apk"
+        apk = root / name
+        apk.write_bytes(b"launcher")
+        sums = root / "components.SHA256SUMS.txt"
+        sums.write_text(self.sums_line("components/" + name, apk.read_bytes()), encoding="utf-8")
+        src = root / "launcher"
+        xml = (b'<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.modavd.applist" '
+               b'android:versionCode="2" android:versionName="1.1.0"/>')
+        self.commit_files(src, {"launcher/AndroidManifest.xml": xml,
+                                "launcher/src/com/modavd/applist/MainActivity.java": b"class MainActivity {}\n",
+                                "release/1.1.0.SHA256SUMS.txt": self.sums_line(name, apk.read_bytes()).encode()})
+        pin = root / "launcher.json"
+        commit = release.git(src, "rev-parse", "HEAD")
+        valid = {"version": "1.1.0", "version_code": 2, "commit": commit}
+        release.save(pin, valid)
+        args.apk = str(apk)
+        with mock.patch.object(release, "LAUNCHER_PIN", pin), mock.patch.object(release, "COMPONENT_SUMS", sums):
+            with self.assertRaisesRegex(ValueError, "LauncherRepo"):
+                release.launcher_source(args)
+            args.launcher_repo = str(src)
+            # A different HEAD must not change the snapshot or its archived sources.
+            self.commit_files(src, {"launcher/AndroidManifest.xml": xml.replace(b"1.1.0", b"2.0.0")})
+            own = release.public_sources(args)
+            self.assertEqual(own["launcher"], {**valid, "repo": str(src.resolve()), "filename": name,
+                                               "size": len(b"launcher"), "sha256": release.sha(apk)})
+            self.assertIn("ModAVDLauncher 1.1.0", release.describe_sources(own))
+            self.assertIn("应用列表桌面 1.1.0", release.render_components("0.50.0", "0.50.0", own))
+            self.assertIn("app list launcher 1.1.0", release.render_components("0.50.0", "0.50.0", own, True))
+            self.assertIn(commit, release.own_sources_text(own))
+            release.check_tagged(SimpleNamespace(require_tags=True), own)
+            for key, bad in [("version", "1.1.1"), ("version_code", 1), ("commit", "main"),
+                             ("commit", release.git(src, "rev-parse", "HEAD"))]:
+                release.save(pin, {**valid, key: bad})
+                with self.assertRaises(ValueError):
+                    release.launcher_source(args)
+            release.save(pin, valid)
+            apk.write_bytes(b"modified")
+            with self.assertRaisesRegex(ValueError, "pinned SHA-256"):
+                release.launcher_source(args)
+            sums.write_text(self.sums_line("components/" + name, apk.read_bytes()), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "ModAVDLauncher"):
+                release.launcher_source(args)
+            for key, wrong in [("filename", "old.apk"), ("version_code", 1), ("version", "1.0.0"), ("size", 1)]:
+                with self.assertRaisesRegex(ValueError, "ModAVDManager"):
+                    release.check_manager_launcher(own["manager"], {**own["launcher"], key: wrong})
+
     def test_pinned_components_land_at_their_package_paths(self):
         """assemble copies the APKs, the capture library and the MuMu shell to their package paths, and checks each
         copy again: the ModAVDExtras files against what public_sources recorded."""
         root = self.folder()
         args = self.public_repos(root)
-        launcher = root / "de.jrpie.android.launcher_57.apk"
+        own = release.public_sources(args)
+        launcher = root / "com.modavd.applist_2.apk"
         launcher.write_bytes(b"launcher")
         args.apk = str(launcher)
         pins = root / "components.SHA256SUMS.txt"
         pins.write_text("".join(f"{release.sha(Path(src))}  {rel}\n" for rel, src in [
             ("components/" + launcher.name, launcher), ("components/" + release.IME_APK, args.ime_apk)]), encoding="utf-8")
-        own = release.public_sources(args)
         dest = root / "tree"
         release.copy_pinned_components(args, own, dest, pins)
         got = sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file())
@@ -1452,6 +1596,11 @@ class ReleaseChecks(unittest.TestCase):
         published under its own folder (only bridge/ and prefetch/ of ModAVD), and comes out byte for byte the same twice."""
         path = self.folder()
         own = release.public_sources(self.public_repos(path))
+        launcher = path / "launcher"
+        self.commit_files(launcher, {"LICENSE": b"MIT\n", "launcher/AndroidManifest.xml": b"<manifest/>\n"})
+        own["launcher"] = {"commit": release.git(launcher, "rev-parse", "HEAD"), "repo": str(launcher),
+                           "version": "1.1.0", "filename": "com.modavd.applist_2.apk"}
+        self.commit_files(launcher, {"later.txt": b"not part of this release"})
         results = []
         for n in "ab":
             (path / n / "source").mkdir(parents=True)
@@ -1477,6 +1626,10 @@ class ReleaseChecks(unittest.TestCase):
                      "https://github.com/ModAVD/ModAVDExtras", "LGPL-3.0-or-later", "ModAVDExtras/LICENSE", "ModAVDExtras/COPYING"]:
             self.assertIn(text, notice)
         self.assertEqual(names[:2], ["modavd-src/LICENSE", "modavd-src/NOTICE"])
+        self.assertIn("ModAVDLauncher/LICENSE", notice)
+        self.assertIn("modavd-src/ModAVDLauncher/launcher/AndroidManifest.xml", names)
+        self.assertNotIn("modavd-src/ModAVDLauncher/later.txt", names)
+        self.assertNotIn("ModAVDLauncher", release.own_sources_text({k: v for k, v in own.items() if k != "launcher"}))
         for name in ["modavd-src/ModAVDManager/go.mod", "modavd-src/ModAVDManager/main_test.go",
                      "modavd-src/ModAVDHostIME/ime/AndroidManifest.xml", "modavd-src/ModAVD/bridge/nbshim/jni/native_bridge_shim.cc",
                      "modavd-src/ModAVD/prefetch/src/prefetch.c",
@@ -2798,6 +2951,11 @@ def targets_json(size, digest):
                                     "lkm_sha256": digest}]}).encode()
 
 
+def squash(text):
+    """The error text PowerShell prints is wrapped at the console width (newline plus a "|" marker) and loses spaces there: compare without them."""
+    return re.sub(r"[\s|]+", "", text)
+
+
 class ChainRelease(unittest.TestCase):
     """ModAVD#341: the package version from the previous release, the component versions chain-components.ps1 moves,
     the KernelSU module recorded from the manager's pin, and the component table preflight prints."""
@@ -2989,6 +3147,205 @@ class ChainRelease(unittest.TestCase):
         lines, _ = release.component_table(own, "0.44.1", "0.44.0", entries, str(modavd), aosp)
         self.assertIn("external/qemu HEAD 比上一版", "\n".join(lines))
         self.assertIn("这一版没重编，要不要带由你定", "\n".join(lines))
+
+    def test_launcher_status_row(self):
+        """chain-components.ps1's read-only desktop row: pinned version and commit, and how far the clone's origin/main is."""
+        root = self.folder()
+        pin = release.launcher_pin()
+        head = f"应用列表桌面：固定 {pin['version']}（{pin['commit'][:12]}）"
+        self.assertEqual(release.launcher_status(None), head + "；LauncherRepo 没有克隆")
+        self.assertEqual(release.launcher_status(str(root / "nothing")), head + "；LauncherRepo 没有克隆")
+        src = root / "launcher"
+        self.commit_files(src, {"a": b"1"})
+        first = release.git(src, "rev-parse", "HEAD")
+        self.commit_files(src, {"a": b"2"})
+        self.commit_files(src, {"a": b"3"})
+        fake = root / "launcher.json"
+        release.save(fake, {"version": "1.1.0", "version_code": 2, "commit": first})
+        with mock.patch.object(release, "LAUNCHER_PIN", fake):
+            head = f"应用列表桌面：固定 1.1.0（{first[:12]}）"
+            # cloned but never fetched: no origin/main to read
+            self.assertEqual(release.launcher_status(str(src)), head + "；LauncherRepo 读不到 origin/main 或固定的提交（没 fetch？）")
+            release.git(src, "update-ref", "refs/remotes/origin/main", "HEAD")
+            self.assertEqual(release.launcher_status(str(src)), head + "；LauncherRepo 的 origin/main 比它多 2 个提交")
+            release.git(src, "update-ref", "refs/remotes/origin/main", first)
+            self.assertEqual(release.launcher_status(str(src)), head + "；LauncherRepo 的 origin/main 没有更新的提交")
+            # the pinned commit is not in the clone: said so, not raised
+            other = root / "other"
+            self.commit_files(other, {"b": b"1"})
+            release.git(other, "update-ref", "refs/remotes/origin/main", "HEAD")
+            self.assertIn("读不到", release.launcher_status(str(other)))
+            # the command prints the row and leaves the exit code alone
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", ["release_tools.py", "launcher-status", "--launcher-repo", str(src)]), contextlib.redirect_stdout(out):
+                self.assertEqual(release.main(), 0)
+            self.assertEqual(out.getvalue().strip(), head + "；LauncherRepo 的 origin/main 没有更新的提交")
+
+    # ---- PowerShell parts. The functions are taken out of the real scripts by the parser and run with stand-ins for what
+    # they read from the script scope; the whole-script runs need Windows (the scripts dot-source tools\local.ps1 with a backslash).
+    PWSH = shutil.which("pwsh")
+    WINDOWS_PWSH = os.name == "nt" and PWSH is not None
+
+    def pwsh_script(self, text, *args):
+        script = WORK / f"run_{self._testMethodName}.ps1"
+        script.write_text(text, encoding="utf-8-sig")
+        p = subprocess.run([self.PWSH, "-NoProfile", "-NonInteractive", "-File", str(script), *map(str, args)],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+        return p.returncode, p.stdout.decode("utf-8", "replace")
+
+    @staticmethod
+    def ps_functions(script, *names):
+        """PowerShell source that defines those functions of release/pubrel/<script> (taken by the parser, so the real ones)."""
+        path = (HERE / script).as_posix()
+        return (f"$ast = [Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$null)\n"
+                f"foreach ($f in $ast.FindAll({{ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in {','.join(repr(n) for n in names)} }}, $true)) "
+                "{ . ([scriptblock]::Create($f.Extent.Text)) }\n")
+
+    @unittest.skipUnless(PWSH, "needs pwsh")
+    def test_tree_hash_follows_every_file(self):
+        root = self.folder()
+        base = root / "base"
+        for rel, data in {"AGPL-3.0.txt": b"agpl\n", "NOTICE.txt": b"notice\n", "sub/x.txt": b"x\n"}.items():
+            (base / rel).parent.mkdir(parents=True, exist_ok=True)
+            (base / rel).write_bytes(data)
+        variants = {"same": {}, "content": {"NOTICE.txt": b"notice 2\n"}, "added": {"new.txt": b"n"}, "moved": {"sub/y.txt": b"x\n"}}
+        for name, change in variants.items():
+            shutil.copytree(base, root / name)
+            for rel, data in change.items():
+                (root / name / rel).write_bytes(data)
+        (root / "moved/sub/x.txt").unlink()
+        text = self.ps_functions("release-chain.ps1", "Sha", "Get-TreeHash") + (
+            "foreach ($d in $args) { \"$d=$(Get-TreeHash $d)\" }\n")
+        code, out = self.pwsh_script(text, *[root / n for n in ("base", *variants)], root / "missing")
+        self.assertEqual(code, 0, out)
+        got = {Path(line.split("=", 1)[0]).name: line.split("=", 1)[1] for line in out.splitlines() if "=" in line}
+        self.assertEqual(got["missing"], "")
+        digest = hashlib.sha256(b"x\n").hexdigest()
+        self.assertIn(f"sub/x.txt={digest}", got["base"])
+        self.assertEqual(got["base"], got["same"])
+        self.assertEqual(got["base"].split(";"), sorted(got["base"].split(";")))
+        for name in ("content", "added", "moved"):
+            self.assertNotEqual(got["base"], got[name], name)
+
+    @unittest.skipUnless(PWSH, "needs pwsh")
+    def test_package_fingerprint_follows_license_package_and_baseline_sums(self):
+        root = self.folder()
+        sdk = root / "sdk"
+        (sdk).mkdir()
+        (sdk / "build-info.json").write_text("{}", encoding="utf-8")
+        for rel, data in {"lic/LICENSES/AGPL-3.0.txt": b"agpl\n", "lic/LICENSES/NOTICE.txt": b"notice\n",
+                          "base/SHA256SUMS-sources.txt": b"sums\n"}.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_bytes(data)
+        text = self.ps_functions("release-chain.ps1", "Sha", "Get-TreeHash", "Get-PackageFingerprint") + f"""
+$Utf8 = [Text.UTF8Encoding]::new($false); $BuildFull = '0.50.0'; $Version = '0.50.0'; $Sdk = '{sdk}'; $Wt = 'wt'
+$Components = [ordered]@{{ manager = @{{ Repo = 'm' }} }}; $KernelsuRepo = 'k'; $InstallerApk = ''; $CommunityManager = ''
+$LicensePackage = '{root / "lic"}'; $Baseline = '{root / "base"}'
+function Try-Git {{ '' }}
+function Get-LatestTag {{ 'v0.49.0' }}
+$files = @{{ Launcher = [pscustomobject]@{{ commit = 'c'; filename = 'f.apk'; sha256 = 's' }} }}
+function Show([string]$n) {{ $r = Get-PackageFingerprint $files; "$n $($r.hash) [$($r.inputs['license-package'].Length)] [$($r.inputs['baseline-sources'])]" }}
+Show 'first'; Show 'again'
+[IO.File]::WriteAllText('{root / "lic/LICENSES/NOTICE.txt"}', 'fixed notice')
+Show 'license-edited'
+[IO.File]::WriteAllText('{root / "lic/LICENSES/MIT.txt"}', 'mit')
+Show 'license-added'
+[IO.File]::WriteAllText('{root / "base/SHA256SUMS-sources.txt"}', 'other sums')
+Show 'baseline-edited'
+$Baseline = ''; $LicensePackage = ''
+Show 'unset'
+"""
+        code, out = self.pwsh_script(text)
+        self.assertEqual(code, 0, out)
+        got = {line.split()[0]: line.split()[1] for line in out.splitlines() if re.match(r"^(first|again|license-\w+|baseline-\w+|unset) [0-9a-f]{64} ", line)}
+        self.assertEqual(sorted(got), ["again", "baseline-edited", "first", "license-added", "license-edited", "unset"], out)
+        self.assertEqual(got["first"], got["again"])
+        self.assertEqual(len(set(got.values())), 5, out)
+        self.assertIn(f"[{hashlib.sha256(b"sums\n").hexdigest()}]", out.split("first ")[1].splitlines()[0])
+
+    def chain_env(self, root, extra=""):
+        config = root / "local.psd1"
+        config.write_text(f"@{{ EmuSrc = '{root / 'emu'}'; SrcRoot = '{root / 'src'}'; PrivateRules = '{root / 'rules.json'}'\n{extra}}}\n", encoding="utf-8")
+        return {**os.environ, "MODAVD_TOOLS_CONFIG": str(config), "MODAVD_PRIVATE_RULES": str(root / "rules.json")}
+
+    def run_chain(self, root, env, *args):
+        """release-chain.ps1 on stand-in inputs (output as UTF-8, error text included)."""
+        tokens = " ".join(a if re.fullmatch(r"-\w+", a) else "'" + a.replace("'", "''") + "'" for a in args)
+        command = f"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & '{HERE / 'release-chain.ps1'}' {tokens}"
+        p = subprocess.run([self.PWSH, "-NoProfile", "-NonInteractive", "-Command", command], env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+        # PowerShell wraps an error's text at the console width and drops spaces there: compare with squash()
+        return p.returncode, squash(p.stdout.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
+    def test_chain_dry_run_stops_at_the_launcher_before_anything_else(self):
+        root = self.folder()
+        modavd = root / "modavd"
+        self.commit_files(modavd, {"a": b"1"}, "v0.49.0")
+        env = self.chain_env(root)
+        base = ["-Build", "0.50", "-Version", "0.50.0", "-WorkRoot", str(root / "work"), "-Repository", str(modavd), "-NoFetch", "-DryRun",
+                "-Python", sys.executable, "-ManagerRepo", str(root / "m"), "-ExtrasRepo", str(root / "e"), "-ImeRepo", str(root / "i"),
+                "-KernelsuRepo", str(root / "k"), "-InstallerApk", str(root / "ix.apk"), "-InstallerRepo", str(root / "ix")]
+        apk, repo = root / "launcher.apk", root / "launcher-clone"
+        for name, extra, expect in [
+                ("no apk", [], "没有 LauncherApk"),
+                ("no repo", ["-LauncherApk", str(apk)], "没有 LauncherRepo"),
+                ("apk missing", ["-LauncherApk", str(apk), "-LauncherRepo", str(repo)], "LauncherApk 指的文件不存在"),
+        ]:
+            code, out = self.run_chain(root, env, *base, *extra)
+            self.assertNotEqual(code, 0, name)
+            self.assertIn(squash("停在「preflight」"), out, (name, out))
+            self.assertIn(squash(expect), out, (name, out))
+            self.assertIn(squash("处理完再跑同一条命令"), out, name)
+            # nothing after the check ran: no fetch, no previous tag, no component stage
+            self.assertNotIn(squash("上一版"), out, name)
+            self.assertNotIn(squash("1. 组件"), out, name)
+        # present, but the real checker refuses them: the file name must be the pinned one
+        apk.write_bytes(b"x")
+        repo.mkdir()
+        code, out = self.run_chain(root, env, *base, "-LauncherApk", str(apk), "-LauncherRepo", str(repo))
+        self.assertNotEqual(code, 0)
+        self.assertIn(squash("停在「preflight」"), out, out)
+        self.assertIn(squash("应用列表桌面的 APK 与固定的源码或校验和不符"), out, out)
+        self.assertIn(squash(f"Expected desktop APK {release.launcher_pin()['filename']}"), out, out)
+        self.assertNotIn(squash("1. 组件"), out)
+        # accepted (a stand-in checker in the release worktree, which the stages after it would use too): the chain goes on to stage 1
+        stand_in = root / "work/ModAVD/tools/pubrel"
+        stand_in.mkdir(parents=True)
+        (stand_in / "release_tools.py").write_text('print(\'{"version": "1.1.0", "version_code": 2, "commit": "%s", "filename": "f.apk", "sha256": "s"}\')\n' % ("a" * 40), encoding="utf-8")
+        code, out = self.run_chain(root, env, *base, "-LauncherApk", str(apk), "-LauncherRepo", str(repo))
+        self.assertIn(squash("应用列表桌面 1.1.0（aaaaaaaaaaaa）：APK、源码提交、校验和都对得上"), out, out)
+        self.assertIn(squash("上一版 v0.49.0"), out, out)
+        self.assertIn(squash("1. 组件改版本号"), out, out)
+        self.assertNotIn(squash("停在「preflight」"), out, out)
+
+    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
+    def test_chain_components_table_has_the_desktop_row(self):
+        root = self.folder()
+        r = self.repos(root)
+        env = self.chain_env(root)
+        pin = release.launcher_pin()
+
+        def table(*extra):
+            command = (f"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & '{HERE / 'chain-components.ps1'}' -Version 0.44.1 -NoFetch "
+                       f"-WorkRoot '{root / 'work'}' -Python '{sys.executable}' -ManagerRepo '{r['manager']}' -ExtrasRepo '{r['extras']}' "
+                       f"-ImeRepo '{r['ime']}' -KernelsuRepo '{r['kernelsu']}' " + " ".join(extra))
+            p = subprocess.run([self.PWSH, "-NoProfile", "-NonInteractive", "-Command", command], env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+            return p.returncode, p.stdout.decode("utf-8", "replace")
+
+        code, out = table()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"应用列表桌面：固定 {pin['version']}（{pin['commit'][:12]}）；LauncherRepo 没有克隆", out)
+        self.assertLess(out.index("管理器：上次"), out.index("应用列表桌面："))
+        # a clone without the pinned commit: said, and the table still finishes (it never blocks)
+        clone = root / "launcher"
+        self.commit_files(clone, {"a": b"1"})
+        release.git(clone, "update-ref", "refs/remotes/origin/main", "HEAD")
+        code, out = table(f"-LauncherRepo '{clone}'")
+        self.assertEqual(code, 0, out)
+        self.assertIn("LauncherRepo 读不到 origin/main 或固定的提交", out)
+        self.assertIn("没有要改的", out)
 
 
 if __name__ == "__main__":

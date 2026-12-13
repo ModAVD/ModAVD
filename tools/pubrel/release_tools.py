@@ -24,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 import checks
+from launcher_compat import check_launcher_constants
 IDENTITY = checks.MAINTAINER
 # Public version X.Y.Z. Up to 0.40 it was 0.<N>.<P> from the build mas<N> (P: repack count); since then the version is
 # given on its own (--version, release.ps1 -Version) and the build is only recorded next to it ("build" in the manifest
@@ -46,6 +47,8 @@ PLATFORM = "win-x64"
 # changes, MAS finds it by name. It goes in only when release.ps1 gets -ImeApk.
 IME_APK = "modavd-ime.apk"
 IME_MANIFEST = "ime/AndroidManifest.xml"
+LAUNCHER_PACKAGE = "com.modavd.applist"
+LAUNCHER_PIN = HERE / "config/launcher.json"
 # Bundled guest package installer (InstallerX-Revived, ModAVD/ModAVD#294), shipped as components/<this name>; fixed
 # name so upgrades replace it in place and the manager finds it by name.
 INSTALLER_APK = "installerx-revived.apk"
@@ -101,6 +104,26 @@ NOTICE_GONE_FILES = {
 }
 NOTICE_ADDITIONS = HERE / "config/notice-additions.txt"
 NOTICE_ADDITIONS_CSV = HERE / "config/notice-additions.csv"
+# The reviewed µLauncher notice and its standalone MIT text. Only this entry can be replaced.
+LEGACY_LAUNCHER_NOTICE = """Notices for file(s):
+(package root) components/de.jrpie.android.launcher_57.apk
+The notices is included for the library: uLauncher (µLauncher) 0.2.12
+
+===========================================================
+[ModAVD]
+components/de.jrpie.android.launcher_57.apk is the unmodified µLauncher 0.2.12
+APK as published on F-Droid (developer-signed build). It is installed into the
+Android guest as a lightweight home screen. Its license follows. According to
+its build files, the APK also contains AndroidX libraries, Material Components
+for Android, the Kotlin standard library and kotlinx.serialization, which are
+licensed under the Apache License 2.0 (full text in Part 3).
+
+"""
+LEGACY_LAUNCHER_ROW = ("uLauncher (µLauncher) 0.2.12,https://github.com/jrpie/Launcher/blob/0.2.12/LICENSE,MIT,"
+                       "(package root) components/de.jrpie.android.launcher_57.apk,https://github.com/jrpie/Launcher,"
+                       "Added by ModAVD: missing from the AOSP-generated notices.\n")
+LEGACY_LAUNCHER_MIT = "3c6478b846c3ded0ec1cbf2399745bf098d196e756757e5b2245b69cc79a8d0b"
+LAUNCHER_MIT = "31d2bdde09dfc4b04a16ff211e473c936029c1fd32c550f37e74269a7c91db42"
 # The scripts entry of the reviewed NOTICE still speaks of batch files; the package has one .ps1 left
 # (ModAVD/ModAVD#140). NOTICE.txt passages, each exactly once, and the entry's license name in NOTICE.csv.
 SCRIPT_NOTICE_EDITS = [
@@ -150,8 +173,8 @@ NOTICE_COMMUNITY_CSV = HERE / "config/notice-community-manager.csv"
 # is stored byte for byte (-text), into tools/. Up to 0.38.1 the package also had three batch files at its root and
 # three more scripts; what they did is in the manager and tools/modavd.exe now (ModAVD/ModAVD#45).
 PACKAGE_TOOLS = ["modavd-bridge.ps1"]
-# ModAVD's own programs in the package (AGPL-3.0-or-later) go into the source bundle as OWN_SOURCES_NAME: each public
-# repository exactly as published, under its own folder: ModAVDManager at the tag of the shipped ZIP, ModAVDHostIME
+# ModAVD's programs go into OWN_SOURCES_NAME. Each public repository is archived under its own folder:
+# ModAVDLauncher at its pinned commit, ModAVDManager at the tag of the shipped ZIP, ModAVDHostIME
 # at the tag whose release checksums list the shipped APK, and bridge/ (the arm64 execution bridge) and prefetch/ (the
 # launch prefetch program) of the ModAVD release checkout at the commit the bundled scripts come from.
 OWN_SOURCES_NAME = "modavd-src.tar.xz"
@@ -165,7 +188,7 @@ MANIFEST_MAS30 = REPO / "manifests/manifest-mas30.xml"
 # LICENSES/AGPL-3.0.txt (any line endings) and modavd-src/LICENSE (exactly) are this text.
 AGPL_SHA256 = "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
 OWN_SOURCES_TEXT = """
-6. ModAVD 自己的程序（AGPL-3.0-or-later，不是 AOSP 的一部分）：
+6. ModAVD 自己的程序（各部分许可见 NOTICE）：
    {name}   下面各公开仓库对应版本的 git archive，原样。
      根目录的 LICENSE 是 AGPL-3.0 全文；NOTICE 说明哪些是 ModAVD 自己的、各部分的公开位置，以及例外和第三方部分
      （取自 AUTO-MAS 的测试参照、管理器图标、按 AOSP 头文件声明的结构体、NDK 的 libc++、Go 运行时）。
@@ -173,7 +196,7 @@ OWN_SOURCES_TEXT = """
                             （提交 {manager_commit}），即它的 Release 附件 ModAVDManager-{manager_version}-win-x64.zip
                             的源码。Go {go}，用其中的 build.ps1 编（固定 go.mod 的 toolchain、-trimpath，同一份源码
                             编出的字节相同）。https://github.com/ModAVD/ModAVDManager
-{ime}{extras}     ModAVD/bridge/         sdk\\emulator\\resources\\modavd 里的 arm64 执行桥：ModAVD 仓库提交 {modavd_commit} 的
+{ime}{launcher}{extras}     ModAVD/bridge/         sdk\\emulator\\resources\\modavd 里的 arm64 执行桥：ModAVD 仓库提交 {modavd_commit} 的
                             bridge/。libmodavd_bridge.so（nbshim/jni）、libmodavd_gate.so（companion/jni）用
                             Android NDK r27c 的 ndk-build 按 jni 下的 Android.mk / Application.mk 编（bridge/scripts）；
                             modavd_bridge.rc 是原文件。https://github.com/ModAVD/ModAVD/tree/main/bridge
@@ -189,6 +212,11 @@ OWN_SOURCES_IME_TEXT = """\
                             apksigner 和 platforms/android-36 的 android.jar 编（javac --release 17，
                             d8 --min-api 30）；签名用 ModAVD 的发布密钥，不在源码包里。
                             https://github.com/ModAVD/ModAVDHostIME
+"""
+OWN_SOURCES_LAUNCHER_TEXT = """\
+     ModAVDLauncher/        components\\{filename}（应用列表桌面），版本 {version}，MIT 许可。
+                            用仓库中的 build.ps1 编译，许可与上游来源见 LICENSE 和 NOTICE。
+                            https://github.com/ModAVD/ModAVDLauncher/tree/{commit}
 """
 OWN_SOURCES_EXTRAS_TEXT = """\
      ModAVDExtras/          extras\\modavd_extras.dll（截图库）{shim}：ModAVDExtras {extras_tag}（提交 {extras_commit}），即它的 Release 附件 modavd_extras.dll{shim_asset} 的源码。
@@ -236,9 +264,9 @@ CATEGORY_EN = {"新增": "New", "变更": "Changed", "修复": "Fixed", "移除"
 # A squash merge's subject ends with the pull request: the item of a fragment refers to the one that added it.
 PR_SUFFIX = re.compile(r"\(#([1-9][0-9]*)\)$")
 # The component line of the announcement, in this order; the emulator comes first, from the build number.
-COMPONENT_NAMES = (("manager", "管理器"), ("extras", "截图库"), ("ime", "宿主输入法"))
+COMPONENT_NAMES = (("manager", "管理器"), ("extras", "截图库"), ("ime", "宿主输入法"), ("launcher", "应用列表桌面"))
 # the same names in What's new
-COMPONENT_NAMES_EN = {"manager": "manager", "extras": "capture library", "ime": "host input method"}
+COMPONENT_NAMES_EN = {"manager": "manager", "extras": "capture library", "ime": "host input method", "launcher": "app list launcher"}
 # component-notes: the short release page of a component repository.
 COMPONENT_REPOS = {"manager": ("ModAVDManager", "管理器和命令行", "manager and command line"),
                    "extras": ("ModAVDExtras", "截图库", "capture library"),
@@ -920,7 +948,6 @@ def preflight(args):
     for name in ["LICENSES/NOTICE.txt", "LICENSES/NOTICE.csv"]:
         if not (Path(args.package) / name).is_file():
             raise FileNotFoundError(name)
-    notice = (Path(args.package) / "LICENSES/NOTICE.txt").read_text(encoding="utf-8-sig")
     check_agpl(args.package)
     components = pinned_components(args)
     lgpl = any(rel in EXTRAS_FILES for rel in components)
@@ -929,6 +956,11 @@ def preflight(args):
         check_lgpl(args.package)
     elif gpl_installer:
         check_gpl(args.package)
+    # modavd-src takes LICENSE and NOTICE from HEAD
+    if changed(REPO, *OWN_SOURCES_ROOT.values()):
+        raise ValueError("Uncommitted changes under " + ", ".join(OWN_SOURCES_ROOT.values()) + "; commit first")
+    own = checked_sources(args)
+    notice = package_licenses(args.package, own.get("launcher"))["NOTICE.txt"].decode("utf-8-sig")
     additions = NOTICE_ADDITIONS.read_text(encoding="utf-8")
     for rel in components:
         # the entry is in the reviewed license package, or among the entries assemble adds (config/notice-additions.txt)
@@ -936,10 +968,6 @@ def preflight(args):
             raise ValueError(f"LICENSES/NOTICE.txt has no entry for {rel}")
     if getattr(args, "community_manager", None) and f"\n(package root) {COMMUNITY_EXE}\n" not in NOTICE_COMMUNITY.read_text(encoding="utf-8"):
         raise ValueError(f"LICENSES/NOTICE.txt has no entry for {COMMUNITY_EXE}")
-    # modavd-src takes LICENSE and NOTICE from HEAD
-    if changed(REPO, *OWN_SOURCES_ROOT.values()):
-        raise ValueError("Uncommitted changes under " + ", ".join(OWN_SOURCES_ROOT.values()) + "; commit first")
-    own = checked_sources(args)
     entries = read_changelog(args.changelog, version, number)
     lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp_parked(args))
     c = own.get("community")
@@ -1329,6 +1357,8 @@ def component_table(own, version, number, entries, repository=None, aosp=(), mai
         stop.append(why)
     if repository and ("v" + version) in release_tags(repository):
         stop.append(f"ModAVD 已经有 tag v{version}：这一版发过了")
+    if launcher := (own or {}).get("launcher"):
+        lines.append(f"  应用列表桌面：{launcher['version']}（固定提交 {launcher['commit'][:12]}）")
     for key, name in COMPONENT_TABLE:
         part = (own or {}).get(key)
         if not part:
@@ -1587,6 +1617,70 @@ def installer_release(apk, repo, upstream=INSTALLER_UPSTREAM):
             "asset": upstream["asset"], "url": upstream["url"]}
 
 
+def launcher_pin():
+    """The launcher has its own version sequence, independent of the emulator release branches."""
+    pin = load(LAUNCHER_PIN)
+    if (not isinstance(pin, dict) or set(pin) != {"commit", "version", "version_code"}
+            or not isinstance(pin["commit"], str) or not re.fullmatch(r"[0-9a-f]{40}", pin["commit"])
+            or not isinstance(pin["version"], str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", pin["version"])
+            or type(pin.get("version_code")) is not int or pin["version_code"] <= 0):
+        raise ValueError(f"Invalid ModAVDLauncher pin in {LAUNCHER_PIN}")
+    return {**pin, "filename": f"{LAUNCHER_PACKAGE}_{pin['version_code']}.apk"}
+
+
+def launcher_source(args):
+    """Match the signed file to both repositories. Only read committed source, even in a dirty checkout."""
+    repo = getattr(args, "launcher_repo", None)
+    if not repo:
+        raise ValueError("Give the ModAVDLauncher checkout with --launcher-repo (LauncherRepo)")
+    if not getattr(args, "apk", None):
+        raise ValueError("Give the signed desktop APK with --apk (LauncherApk)")
+    pin = launcher_pin()
+    commit, version, name = pin["commit"], pin["version"], pin["filename"]
+    apk = Path(args.apk)
+    if apk.name != name:
+        raise ValueError(f"Expected desktop APK {name}, got {apk.name}")
+    digest = sha(apk)
+    if read_sums(COMPONENT_SUMS).get("components/" + name) != digest:
+        raise ValueError(f"{name} differs from its pinned SHA-256 in {COMPONENT_SUMS.name}")
+    sums = f"release/{version}.SHA256SUMS.txt"
+    try:
+        manifest = ET.fromstring(git(repo, "show", f"{commit}:launcher/AndroidManifest.xml"))
+        listed = parse_sums(git(repo, "show", f"{commit}:{sums}"), sums)
+        git(repo, "cat-file", "-e", f"{commit}:launcher/src/com/modavd/applist/MainActivity.java")
+    except (RuntimeError, ET.ParseError) as e:
+        raise ValueError(f"Cannot read ModAVDLauncher {commit} from {repo}: {e}") from e
+    android = "{http://schemas.android.com/apk/res/android}"
+    if (manifest.get("package") != LAUNCHER_PACKAGE or manifest.get(android + "versionName") != version
+            or manifest.get(android + "versionCode") != str(pin["version_code"])):
+        raise ValueError(f"ModAVDLauncher {commit} manifest disagrees with {LAUNCHER_PIN.name}")
+    if listed != {name: digest}:
+        raise ValueError(f"{name} differs from ModAVDLauncher {commit}:{sums}")
+    return {**pin, "repo": str(Path(repo).resolve()), "sha256": digest, "size": apk.stat().st_size}
+
+
+def launcher_status(repo=None):
+    """The read-only desktop row of chain-components.ps1: the pinned version and commit (config/launcher.json), and how many
+    commits origin/main of the ModAVDLauncher checkout has past the pinned one. Never fetches; what cannot be read is said so
+    and never stops the chain (launcher_source is what stops it)."""
+    pin = launcher_pin()
+    line = f"应用列表桌面：固定 {pin['version']}（{pin['commit'][:12]}）"
+    if not repo or not Path(repo).is_dir():
+        return line + "；LauncherRepo 没有克隆"
+    try:
+        ahead = int(git(repo, "rev-list", "--count", f"{pin['commit']}..refs/remotes/origin/main"))
+    except (RuntimeError, ValueError):
+        return line + "；LauncherRepo 读不到 origin/main 或固定的提交（没 fetch？）"
+    return line + (f"；LauncherRepo 的 origin/main 比它多 {ahead} 个提交" if ahead else "；LauncherRepo 的 origin/main 没有更新的提交")
+
+
+def check_manager_launcher(manager, launcher):
+    """Reject a manager that cannot identify or upgrade the launcher in this package."""
+    root = git(manager["repo"], "show", f"{manager['commit']}:internal/root/root.go")
+    check_launcher_constants(root, manager["commit"], package=LAUNCHER_PACKAGE, filename=launcher["filename"],
+                             version=launcher["version"], version_code=launcher["version_code"], size=launcher["size"])
+
+
 def public_sources(args):
     """What the package takes from the public repositories, checked: the manager ZIP against the checksums at its
     tag, the IME APK against the tag that lists it, the extras DLL against the checksums of the ModAVDExtras version
@@ -1604,6 +1698,9 @@ def public_sources(args):
            "extras": extras_release(extras, getattr(args, "extras_repo", None), branch, shim) if extras else None,
            "installer": installer_release(installer, getattr(args, "installer_repo", None)) if installer else None}
     own["kernelsu"] = kernelsu_release(own["manager"], getattr(args, "kernelsu_repo", None))
+    if getattr(args, "apk", None):
+        own["launcher"] = launcher_source(args)
+        check_manager_launcher(own["manager"], own["launcher"])
     community = getattr(args, "community_manager", None)
     own["community"] = community_release(community) if community else None
     if installer:
@@ -1632,6 +1729,8 @@ def describe_sources(own):
     def at(part):
         return part["tag"] if part.get("tagged", True) else f"{part['tag']} (NOT TAGGED YET: release branch head {part['commit'][:12]})"
     ime = f", ModAVDHostIME {at(own['ime'])}" if own["ime"] else ""
+    launcher = (f", ModAVDLauncher {own['launcher']['version']} ({own['launcher']['commit'][:12]})"
+                if own.get("launcher") else "")
     extras = (f", ModAVDExtras {at(own['extras'])}{' (with the MuMu shell)' if MUMU_SHIM in own['extras'].get('files', {}) else ''}"
               if own.get("extras") else "")
     installer = (f", InstallerX-Revived {own['installer']['version']} ({own['installer']['commit'][:12]})"
@@ -1639,7 +1738,7 @@ def describe_sources(own):
     kernelsu = f", ModAVDKernelSU {at(own['kernelsu'])} ({own['kernelsu']['file']})" if own.get("kernelsu") else ""
     community = (f", community manager {own['community']['repo']} {own['community']['tag']} "
                  f"({own['community']['file']} {own['community']['sha256']})" if own.get("community") else "")
-    return (f"ModAVDManager {at(own['manager'])} (Go {own['manager']['go']}){ime}{extras}{installer}{kernelsu}{community}, "
+    return (f"ModAVDManager {at(own['manager'])} (Go {own['manager']['go']}){ime}{launcher}{extras}{installer}{kernelsu}{community}, "
             f"ModAVD package/, bridge/ and prefetch/ at {own['modavd']['commit'][:12]}")
 
 
@@ -1745,9 +1844,9 @@ def assemble(args):
     (out / "removed-files.txt").write_text("\n".join(sorted(removed)) + "\n", encoding="utf-8")
     copy_public_files(own, args.manager, dest, getattr(args, "community_manager", None))
     copy_pinned_components(args, own, dest)
-    for p in (Path(args.package) / "LICENSES").iterdir():
-        if p.is_file():
-            copy(p, dest / "LICENSES" / p.name)
+    (dest / "LICENSES").mkdir(exist_ok=True)
+    for filename, content in package_licenses(args.package, own.get("launcher")).items():
+        (dest / "LICENSES" / filename).write_bytes(content)
     # The reviewed P3 texts say "37.2.10-mas30": the folder name becomes ModAVD-<version>-<platform>, the product
     # name the new version; the build ID and manifest names become this build's (mas-41 / manifest-mas41.xml, from
     # 0.42 0.42.0 / manifest-0.42.0.xml).
@@ -1801,6 +1900,64 @@ def copy_public_files(own, manager, dest, community=None):
                     raise ValueError(f"{built} in {Path(community).name} changed since it was checked")
                 (dest / rel).parent.mkdir(parents=True, exist_ok=True)
                 (dest / rel).write_bytes(data)
+
+
+def package_licenses(package, launcher):
+    """Prepare the same LICENSES for preflight and assembly without editing the reviewed input package."""
+    files = {f.name: f.read_bytes() for f in (Path(package) / "LICENSES").iterdir() if f.is_file()}
+    if not launcher:
+        return files
+
+    def normalized(name):
+        return files[name].decode("utf-8-sig").replace("\r\n", "\n")
+
+    mit = git(launcher["repo"], "show", f"{launcher['commit']}:LICENSE").replace("\r\n", "\n") + "\n"
+    if hashlib.sha256(mit.encode()).hexdigest() != LAUNCHER_MIT:
+        raise ValueError("ModAVDLauncher LICENSE changed: review the MIT notice before packaging")
+    apk = launcher["filename"]
+    title = "ModAVD app list launcher " + launcher["version"]
+    url = "https://github.com/ModAVD/ModAVDLauncher"
+    upstream = "https://github.com/alexeygrigorev/android-app-list"
+    license_name = "app-list-LICENSE.txt"
+    entry = f"""Notices for file(s):
+(package root) components/{apk}
+The notices is included for the library: {title}
+
+===========================================================
+[ModAVD]
+components/{apk} is the home screen for ModAVD's Android
+guest. It displays a grid of apps over a background drawn by the launcher.
+It uses only the Android SDK and contains no third-party libraries.
+Source code: {url}
+Based on android-app-list by Alexey Grigorev:
+{upstream}
+The MIT license follows and is also in LICENSES\\{license_name}.
+
+{mit}"""
+    row = render_csv([[title, url + "/blob/main/LICENSE", "MIT", "(package root) components/" + apk, url,
+                       f"Based on {upstream}. Uses only the Android SDK. Full license text in LICENSES\\{license_name}."]])
+    text, table = normalized("NOTICE.txt"), normalized("NOTICE.csv")
+    legacy = "uLauncher-LICENSE.txt"
+    if legacy in files:
+        old = normalized(legacy)
+        if license_name in files or hashlib.sha256(old.encode()).hexdigest() != LEGACY_LAUNCHER_MIT:
+            raise ValueError(f"Unexpected or mixed launcher licenses in LICENSES/{legacy}")
+        old_entry = LEGACY_LAUNCHER_NOTICE + old
+        if text.count(old_entry) != 1 or table.count(LEGACY_LAUNCHER_ROW) != 1:
+            raise ValueError("Expected exactly one reviewed µLauncher entry in NOTICE.txt and NOTICE.csv")
+        text = text.replace(old_entry, entry)
+        table = table.replace(LEGACY_LAUNCHER_ROW, row)
+        del files[legacy]
+        files[license_name] = mit.replace("\n", "\r\n").encode()
+    elif license_name not in files or normalized(license_name) != mit:
+        raise ValueError(f"Missing or incorrect LICENSES/{license_name}")
+    # Also validate inputs whose launcher notice was already updated by the package maintainer.
+    for name, content, expected in (("NOTICE.txt", text, entry), ("NOTICE.csv", table, row)):
+        if (content.count(expected) != 1 or content.count("(package root) components/com.modavd.applist_") != 1
+                or "de.jrpie.android.launcher" in content):
+            raise ValueError(f"{name}: expected exactly one matching ModAVDLauncher entry and no µLauncher")
+        files[name] = content.encode()
+    return files
 
 
 def render_csv(rows):
@@ -2476,6 +2633,7 @@ def own_sources_text(own):
         name=OWN_SOURCES_NAME, manager_tag=m["tag"], manager_commit=m["commit"][:12], manager_version=m["version"], go=m["go"],
         modavd_commit=own["modavd"]["commit"][:12],
         ime=OWN_SOURCES_IME_TEXT.format(ime_tag=ime["tag"], ime_commit=ime["commit"][:12]) if ime else "",
+        launcher=OWN_SOURCES_LAUNCHER_TEXT.format(**own["launcher"]) if own.get("launcher") else "",
         extras=OWN_SOURCES_EXTRAS_TEXT.format(
             extras_tag=extras["tag"], extras_commit=extras["commit"][:12],
             shim="和 mumu-shim\\shell\\sdk\\external_renderer_ipc.dll（MuMu 兼容外壳）" if shim else "",
@@ -2495,6 +2653,8 @@ def own_sources(out, dest, own):
     parts = [("ModAVDManager", own["manager"]["repo"], own["manager"]["commit"], [])]
     if own["ime"]:
         parts.append(("ModAVDHostIME", own["ime"]["repo"], own["ime"]["commit"], []))
+    if own.get("launcher"):
+        parts.append(("ModAVDLauncher", own["launcher"]["repo"], own["launcher"]["commit"], []))
     if own.get("extras"):
         parts.append(("ModAVDExtras", own["extras"]["repo"], own["extras"]["commit"], []))
     parts.append(("ModAVD", own["modavd"]["repo"], own["modavd"]["commit"], ["bridge", "prefetch"]))
@@ -2661,7 +2821,8 @@ def render_components(version, number, own, english=False):
         part = (own or {}).get(key)
         if part:
             label = COMPONENT_NAMES_EN[key] if english else name
-            parts.append(f"{label} {part['version']}{new(part['version'], part.get('tagged') is False)}")
+            suffix = "" if key == "launcher" else new(part['version'], part.get('tagged') is False)
+            parts.append(f"{label} {part['version']}{suffix}")
     if english:
         return "Components: " + ", ".join(parts) + "."
     return "组件：" + "、".join(parts) + "。"
@@ -2913,8 +3074,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "component-notes", "next-version", "chain-plan", "chain-edit",
-                                            "chain-sync", "community-check"])
-    for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "ime-apk", "installer-apk", "installer-repo",
+                                            "chain-sync", "community-check", "launcher-check", "launcher-status"])
+    for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
                  # changelog-collect: the AUTO-MAS version this release needs ("none" = no requirement)
@@ -2949,6 +3110,8 @@ def main():
     # a real package always carries the ModAVDExtras files (see pinned_components); only unit tests build without
     args.require_extras = True
     commands = {"snapshot": snapshot_data, "preflight": preflight, "own": lambda a: owned(a, True), "check-owned": owned,
+                "launcher-check": lambda a: print(json.dumps(launcher_source(a))),
+                "launcher-status": lambda a: print(launcher_status(a.launcher_repo)),
                 "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay, "incoming": incoming,
                 "sources": sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
                 "privacy-release": privacy_release, "changelog-collect": collect_command,

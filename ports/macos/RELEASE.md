@@ -88,10 +88,26 @@ their release process unchanged. A missing macOS asset remains
 ## Local cross-repository smoke test
 
 Run from the ModAVD checkout on Apple Silicon with Python 3.11+ and the pinned
-Go toolchain on `PATH`:
+Go toolchain on `PATH`. Populate and verify the module cache from the selected
+Manager checkout before running the offline fixture. The fixture uses an isolated
+`GOPATH` and disables module downloads. An explicit `--gomodcache` takes precedence
+over an inherited `GOMODCACHE`.
+
+Pull requests touching the Mac port or its workflow use `--quick` on a hosted
+Apple Silicon runner. This checks a signed synthetic core's file receipt and
+signature attributes, builds and ad-hoc signs the ARM64 CLI, builds and
+checks both guest proxies and exercises SDK consent, installation and retry
+against a loopback mirror. It stops before package assembly. The workflow pins the
+Manager revision for pull requests. Change the pin with the cross-repository
+contract. For a full run, manually dispatch the workflow with the reviewed
+Manager commit SHA. Full assembly requires at least 20 GiB of free space
+throughout the run. A capacity failure is reported as a failure.
 
 ```sh
-python3 ports/macos/tests/smoke.py --manager-source /path/to/local/ModAVDManager
+MANAGER_SOURCE=/path/to/local/ModAVDManager
+CACHE=$(cd "$MANAGER_SOURCE" && go env GOMODCACHE)
+(cd "$MANAGER_SOURCE" && go mod download && go mod verify)
+python3 -B ports/macos/tests/smoke.py --manager-source "$MANAGER_SOURCE" --gomodcache "$CACHE"
 ```
 
 The test checks the bundled license texts against the Manager catalogue, then

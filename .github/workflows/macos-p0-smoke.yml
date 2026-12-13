@@ -1,0 +1,123 @@
+name: macOS packaging
+
+on:
+  pull_request:
+    paths:
+      - 'ports/macos/**'
+      - '.github/workflows/macos-p0-smoke.yml'
+  workflow_dispatch:
+    inputs:
+      manager_sha:
+        description: Reviewed ModAVDManager commit (full 40-character SHA)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-packaging-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos:
+    name: Apple Silicon packaging
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      GOTOOLCHAIN: local
+      GOENV: 'off'
+      GOWORK: 'off'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate the Manager commit
+        id: pin
+        env:
+          MANAGER_SHA: ${{ github.event_name == 'pull_request' && 'dfcd39bc10c140b0e66720b3a8789abd68d5e544' || inputs.manager_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$MANAGER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::manager_sha must be a full lowercase commit SHA"
+            exit 1
+          fi
+          echo "sha=$MANAGER_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout ModAVD
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: modavd
+          persist-credentials: false
+
+      - name: Checkout pinned Manager
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ModAVD/ModAVDManager
+          ref: ${{ steps.pin.outputs.sha }}
+          path: manager
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Read the Manager toolchain
+        id: go
+        run: |
+          set -euo pipefail
+          v=$(sed -nE 's/^toolchain[[:space:]]+go//p' manager/go.mod)
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+
+      - name: Download and verify modules for the offline build
+        working-directory: manager
+        run: |
+          set -euo pipefail
+          export GOMODCACHE="$RUNNER_TEMP/gomodcache"
+          go mod download
+          go mod verify
+          git diff --exit-code HEAD -- go.mod go.sum
+
+      - name: Record the source pair and runner
+        run: |
+          set -euo pipefail
+          {
+            echo "ModAVD $(git -C modavd rev-parse HEAD)"
+            echo "Manager $(git -C manager rev-parse HEAD)"
+            go version
+            python3 --version
+            df -h "$RUNNER_TEMP"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          uname -sm
+
+      - name: Check the signed CLI, guest payloads and SDK receipts
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          python3 -B modavd/ports/macos/tests/smoke.py --quick \
+            --manager-source "$GITHUB_WORKSPACE/manager" \
+            --gomodcache "$RUNNER_TEMP/gomodcache" \
+            --work-parent "$RUNNER_TEMP"
+
+      - name: Exercise assembly, release and offline update
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import shutil, sys
+          free = shutil.disk_usage(sys.argv[1]).free
+          print(f"Available before smoke: {free / 1024**3:.2f} GiB ({free} bytes)")
+          if free < 20 * 1024**3:
+              sys.exit("P0 smoke requires at least 20 GiB free")
+          PY
+          python3 -B modavd/ports/macos/tests/smoke.py \
+            --manager-source "$GITHUB_WORKSPACE/manager" \
+            --gomodcache "$RUNNER_TEMP/gomodcache" \
+            --work-parent "$RUNNER_TEMP"

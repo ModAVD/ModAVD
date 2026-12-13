@@ -45,7 +45,7 @@ arm64 执行桥的三个载荷文件（`emulator/resources/modavd/`）不是 AOS
 | 源码树（`EmuSrc`） | 编这个 SDK 的 AOSP 模拟器源码树。补丁从 `build-info.json` 记的提交导出，变了的源项目从这里 `git archive` |
 | 源码基准（`Baseline`） | 没变的源码归档直接复用，逐个核对 `config/mas30.SHA256SUMS.txt` 里冻结的哈希。可以用 mas30 Release 的源码包做：`ModAVD-37.2.10-mas30-sources.zip` 里那个文件夹的内容放进 `<Baseline>\source\`，仓库里的 `release/37.2.10-mas30.sources.SHA256SUMS.txt` 复制成 `<Baseline>\SHA256SUMS-sources.txt`（这个做法按代码推出，还没照着从头做过一遍） |
 | 说明和许可证（`LicensePackage`） | 已审核的 `LICENSES\`（`NOTICE.txt`、`NOTICE.csv`、各许可证全文）。预检要求 `LICENSES\AGPL-3.0.txt` 在，且换行统一成 LF 后的 SHA-256 是 `release_tools.py` 的 `AGPL_SHA256`（就是 `package/LICENSE`），否则停。目前只在维护者本机 |
-| 桌面 APK（`LauncherApk`） | `components\` 下的桌面，文件名和 SHA-256 固定在 `config/components.SHA256SUMS.txt` |
+| 应用列表桌面（`LauncherApk`、`LauncherRepo`） | 正式签名的 APK 和 [ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher) 的本机克隆。文件名和 SHA-256 见 `config/components.SHA256SUMS.txt`，源码提交和版本见 `config/launcher.json` |
 | 应用安装器 APK（`InstallerApk` / `-InstallerApk`） | 上游 [InstallerX-Revived](https://github.com/wxxsfxyzm/InstallerX-Revived) Release 附件 `InstallerX-Revived-online-26.09.apk`，放成 `components\installerx-revived.apk`，SHA-256 固定在 `config/components.SHA256SUMS.txt` |
 | InstallerX-Revived 源码克隆（`InstallerRepo` / `-InstallerRepo`） | 上游仓库克隆，只读固定 tag（`26.09`，提交 `816ea54141c4`），用于把对应 GPL-3.0 源码打进源码总包；带 `-InstallerApk` 时必填 |
 | 管理器（`-Manager`） | ModAVDManager 的 Release 附件 `ModAVDManager-<版本>-win-x64.zip` |
@@ -54,6 +54,20 @@ arm64 执行桥的三个载荷文件（`emulator/resources/modavd/`）不是 AOS
 | MuMu 兼容外壳（`-MumuShim`） | 同一版 ModAVDExtras 的 Release 附件 `external_renderer_ipc.dll`，放成 `mumu-shim\shell\sdk\external_renderer_ipc.dll`；和 `-ExtrasDll` 一起，必须给 |
 | 三个公开仓库的克隆（`ManagerRepo`、`ImeRepo`、`ExtrasRepo`） | 只读 tag，不管当前检出哪个分支：先 `git fetch upstream --tags` |
 | 私有隐私规则（`PrivateRules`） | 维护者自己的 `privacy-private-rules.json`，放在仓库外，绝不提交（见下面「隐私规则」） |
+
+### 核对应用列表桌面
+
+桌面独立编号。更新桌面时先在独立仓签名，保留这份 APK，把源码和 `release/<版本>.SHA256SUMS.txt` 一起提交。主仓更新上表两份配置、`THIRD_PARTY.md` 和 macOS 的可选组件清单。管理器的 `internal/root/root.go` 要同步包名、文件名、字节数、版本名和版本码。桌面的更新说明放在主仓 `changelog.d/`。
+
+在主仓根目录运行以下命令，两个路径分别指向正式 APK 和含固定提交的源码克隆。
+
+```powershell
+python -I tools/pubrel/release_tools.py launcher-check --apk <正式 APK> --launcher-repo <ModAVDLauncher 克隆>
+```
+
+此检查读取固定提交的安卓清单和校验表，核对主仓里的 SHA-256。首次接收或更换 APK 时，另按独立仓 README 从该提交运行 `scripts/verify_release_apk.py`，核对签名证书并用开发密钥重编比对。整包沿用已核对的正式文件，不给桌面改号或重新签名。
+
+`release-chain.ps1` 接受 `-LauncherApk` 和 `-LauncherRepo`。每次一开头（阶段之前、fetch 之前，`-DryRun` 也跑）就用同一个 `launcher-check` 预检桌面：两个键缺了、文件不存在或和固定的提交、校验和不符，都停在「preflight」并写明要补什么，不等做完前四个阶段才在打包停下。打包阶段再核对一遍，再按源码提交、文件名和文件哈希判断能否复用上次的包。`release.ps1` 预检及组包时还核对管理器，并从桌面提交取 MIT 许可。旧授权模板中经审核的 µLauncher 条目会在输出中替换，原模板保持不变。遇到未知或混合条目时停止。
 
 ## 发版
 
@@ -118,7 +132,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.
 | `merge-prep` | 等这些 PR 的检查过了，合并提交合（`gh pr merge --merge --match-head-commit`）；被权限或规则拦下就停，把命令交给人 |
 | `artifacts` | 每个这一版重发的组件出产物：管理器在发版分支头上本机 `build.ps1` + `mkzip`；截图库取那个提交的 `ci.yml`（`windows-libs` 产物，Linux、macOS 库的哈希从 posix 两个任务的日志取），要的任务没成功就 `gh run rerun --failed` 一次，还不行停下说是哪个任务（macOS 排不到编译机时可以 `-SkipExtrasAsset libmodavd_extras.dylib`，这一版不带它，清单写进 `SkipAssets`）；输入法用本机配置 `ImeKeyStore`、`ImeKeyAlias`、`ImeKeyPassFile` 调 `release-local.ps1 -SignOnly` 正式签名，没配就停。发版分支头上的 `release/<版本>.SHA256SUMS.txt` 和这次的产物不一样（或还没有）就在发版分支头上开 `release-files/<版本>` 写校验表和 `component-notes` 的说明、同步共享脚本，开 PR、等检查、合。之后只改了 `release/` 的提交，产物沿用 |
 | `changelog` | 在 `<WorkRoot>\ModAVD`（ModAVD 的 worktree，分支 `release-prep/<版本>`，从 upstream 的 `release/<X>.<Y>`，没有就从 main 头）跑 `collect-changelog.ps1`；输入法重签了就把哈希钉进 `config/components.SHA256SUMS.txt`；提交 |
-| `package` | 用这个 worktree 的 `release.ps1` 打包，输出 `<WorkRoot>\package\<构建>-v<版本>`。输入（worktree 里 `package/`、`bridge/`、`prefetch/`、`scripts/`、`tools/pubrel/` 的树、组件发版分支头和 tag、各产物和 SDK 的哈希、社区版管理器）记成指纹：没变就不重打，任何一项变了（比如组件发版分支上改了更新说明）就重打，后面跟着重拼 |
+| `package` | 先核对桌面源码提交、APK 文件名和哈希，再用这个 worktree 的 `release.ps1` 打包，输出 `<WorkRoot>\package\<构建>-v<版本>`。输入（worktree 里 `package/`、`bridge/`、`prefetch/`、`scripts/`、`tools/pubrel/` 的树、组件发版分支头和 tag、各产物和 SDK 的哈希、许可证包 `LICENSES\` 下所有文件的内容和源码基准的 `SHA256SUMS-sources.txt`、社区版管理器）记成指纹：没变就不重打，任何一项变了（比如组件发版分支上改了更新说明）就重打，后面跟着重拼 |
 | `replay` | 本机配置 `SrcRoot` 下三个没有 remote 的源码仓库：新补丁目录从基准 `git am`，沿用的指上一版分支头；打 `v<版本>`；逐提交核树（对 `EmuSrc` 里编译时的提交）、最后的树、`Co-authored-by`、超过 100 MB 的文件 |
 | `issues` | 带 `0-pending-release` 的 issue 逐个从时间线找修它的、已合的 PR（ModAVD 和四个组件仓库，标题以「发版」开头的不算），找不到就在新补丁目录的提交说明里找 `ModAVD/ModAVD#N`；都找不到就停，写进 `-IssuesFile`（`@{ Issues = @( @{ Issue = 431; Prs = @(); Kind = 'keep'; Note = '…' } ) }`）再跑。写发布清单 `<WorkRoot>\publish-<版本>.psd1` |
 | `release-commit` | 打包带出的改动（`manifests/`、收录的 `incoming/`）一个提交；补丁系列、`BASE.md`、`release/<版本>.*`（含 `release-pr.ps1` 生成的 `issues.json`）一个提交。`BASE.md` 里有「发布前填写」就停：在 worktree 里写好（不用提交）再跑，写过的不会被盖掉 |
@@ -135,6 +149,7 @@ pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.45          # �
 pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.45 -Apply   # 照做（先确认一次，-Yes 不停）
 ```
 
+- 表的最后多一行只读的应用列表桌面：`config/launcher.json` 固定的版本和提交，以及 `-LauncherRepo`（或本机配置 `LauncherRepo`）里 `origin/main` 比固定提交多几个提交（不 fetch；没有克隆、读不到就照实写）。它有自己的版本序列、不在这里改，也不挡这一步。
 - 版本号按上面「版本号」一节算，`-Version` 可以覆盖。组件克隆取 `-ManagerRepo`、`-ExtrasRepo`、`-ImeRepo`、`-KernelsuRepo` 或本机配置，先 `git fetch upstream --tags`（`-NoFetch` 不取）。
 - 上次发布（组件仓库最大的 `vX.Y.Z` tag；KernelSU 是管理器 main 钉的那个 tag）以后 `upstream/main` 有新提交（合并提交不算）的就重发，没有就沿用。只改文档、CI 的提交也算：维护者要的就是「main 有新提交就跟着发」，表里列着标题，看一眼。
 - 管理器、截图库、输入法：`release/<X>.<Y>` 没有就在 main 头上建（`gh api`）；落后 main 时不快进（组织仓库的 `release/*` 规则只许经 PR 改），由改版本号的 PR 从 main 头开、带上 main 的新提交，这个 PR 用合并提交合（`gh pr merge --merge`），别 squash；在 `<WorkRoot>\<仓库>`（默认 `<TempRoot>\chain-<版本>`）开 worktree，分支 `release-prep/<版本>` 从 main 头，改版本号（`internal/buildinfo/buildinfo.go`、`CMakeLists.txt`、`ime/AndroidManifest.xml` 的 `versionName` 和 `versionCode = N*100+P`），提交，推到 fork（`origin`），开 PR 进 `release/<X>.<Y>`（标签 `enhancement`，正文 `Refs ModAVD/ModAVD#341`）。发版分支已经是这一版版本号的跳过；分支上有 main 没有的提交、版本号又不对的停下，人工处理。
@@ -173,7 +188,7 @@ KernelSU 模块不在包里（管理器启用 KernelSU 时在线下载），包�
 | `-Snapshot` | 默认读 SDK 的 `build-info.json` |
 | `-EmuSrc` | 源码树（`EmuSrc`） |
 | `-Baseline` | 源码基准（`Baseline`），见「外部输入」 |
-| `-Package` / `-Apk` | 已审核的说明/许可证目录（`LicensePackage`）、桌面 APK（`LauncherApk`） |
+| `-Package` / `-Apk` / `-LauncherRepo` | 已审核的说明和许可证目录（`LicensePackage`）、正式桌面 APK（`LauncherApk`）、桌面源码克隆（`LauncherRepo`） |
 | `-ImeApk` | 宿主输入法 APK，放成 `components\modavd-ime.apk`；默认空，即不带。包里每个 APK 都要在 `config/components.SHA256SUMS.txt` 固定 SHA-256：没固定的被拒，固定过的漏带或内容不同也被拒（漏带会让增量更新删掉用户机器上的文件）。预检还查 NOTICE.txt 里有它的条目。固定文件每行 `<小写 sha256>  components/<文件名>`（两个空格，不分大小写也不能重名；`Get-FileHash` 的输出要先转小写）。固定是全局的：IME 一旦写进去，重新打包 mas35 以前的构建要临时改回。另外要在 `-ImeRepo` 某个 tag 的 `release/<版本>.SHA256SUMS.txt` 里找得到这个 APK（列成 `modavd-ime.apk`），源码包放的就是那个 tag |
 | `-InstallerApk` / `-InstallerRepo` | 应用安装器 APK（`InstallerApk`，上游附件 `InstallerX-Revived-online-26.09.apk`），放成 `components\installerx-revived.apk`，SHA-256 固定在 `config/components.SHA256SUMS.txt`（固定了就必须带）；`-InstallerRepo`（本机配置 `InstallerRepo`）是 InstallerX-Revived 源码克隆，带 `-InstallerApk` 时必填。预检核对 tag `26.09` 指向固定提交 `816ea54141c4`、`LICENSES\GPL-3.0.txt` 全文、NOTICE 条目，以及所带 ModAVDManager 提交里包含 `internal/emu/installerx.go`；源码步骤把对应源码归档成 `InstallerX-Revived-26.09-816ea54141c4.tar.xz` 放进源码总包并记入 `SOURCES.txt` 第 7 节 |
 | `-ExtrasDll` | ModAVDExtras 的截图库，放成 `extras\modavd_extras.dll`（0.39.0 起；MAA 这类工具从 ModAVD 根目录的 `extras\` 载入它，路径不变）；每个包都带（已发过的文件下一版不能没有，否则增量更新会删掉用户的文件），命令行没给就停。本仓库不钉它，和管理器一样：版本是 `-ExtrasRepo` 的 `upstream/release/0.<N>` 头上 `CMakeLists.txt` 写的（打了 tag `v<版本>` 就认 tag；没取到这个分支时，找校验表列着这个 DLL 的那个 tag），那个提交的 `release/<版本>.SHA256SUMS.txt` 要把这个 DLL 列成 `modavd_extras.dll`，源码包放的就是那个提交。发版分支在时，旧一版的 DLL 对不上就停。DLL 是 LGPL-3.0-or-later：NOTICE 条目在 `config/notice-additions.*`，预检还查许可证包里有 `LICENSES\LGPL-3.0.txt`、`LICENSES\GPL-3.0.txt`（换行统一成 LF 后的 SHA-256 是 `LGPL_TEXTS`）。截图库发新版，本仓库什么都不用改 |
@@ -244,7 +259,7 @@ NOTICE.txt 里每个 `(package root)` 文件都要在包里。以后往包里加
 源码总包多一个 `modavd-src.tar.xz`（0.36.0 时叫 `modavd-src-<提交>.tar.xz`）：各公开仓库的原样 `git archive`，
 `ModAVDManager/` 是 `-Manager` 那个 tag，`ModAVDHostIME/` 是 `-ImeApk` 对上的 tag，`ModAVDExtras/` 是 `-ExtrasDll` 对上的那个 tag（管理器、截图库还没打 tag 时是发版分支头上的那个提交），`ModAVD/bridge/`、`ModAVD/prefetch/` 是发版克隆当前提交的 `bridge/`、`prefetch/`。
 归档根目录另有本仓库 HEAD 的 `LICENSE`（`package/LICENSE`，AGPL-3.0 全文，核对 `AGPL_SHA256`）和 `NOTICE`（`config/own-sources-NOTICE.txt`：哪些是自研的、例外和第三方部分、各部分的公开位置）（`OWN_SOURCES_ROOT`）；
-时间戳、属主沿用 `git archive`，根目录两个文件取三个提交里最新的提交时间，可复现。`SOURCES.txt` 第 6 节写明各部分的 tag 和提交。
+时间戳、属主沿用 `git archive`，根目录两个文件取各仓库提交时间的最大值。`ModAVDLauncher/` 按固定提交归档，采用 MIT 许可。`SOURCES.txt` 第 6 节列出各部分的版本和提交。
 `LICENSE`、`NOTICE` 有没提交的改动时预检就停。随包脚本本身就是源码，随主包原样发出，不进这个归档。
 带 `-InstallerApk` 时，源码总包另附第三方应用组件 InstallerX-Revived 26.09（GPL-3.0-only）的 `git archive` 归档 `InstallerX-Revived-26.09-816ea54141c4.tar.xz`，记入 `SOURCES.txt` 第 7 节。
 

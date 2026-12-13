@@ -1,2 +1,2 @@
-减少图形缓冲区的内存占用，Windows 冷启动时也会按需分配传输缓冲区。
-Reduces graphics buffer memory use and allocates smaller transfer buffers on cold starts on Windows.
+减少模拟器为图形缓冲区预留的内存（任务管理器里的「提交大小」）
+Reduces the memory the emulator reserves for graphics buffers (Commit size in Task Manager)

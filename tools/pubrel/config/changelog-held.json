@@ -1,4 +1,14 @@
 {
+  "v0.50.1": {
+    "ModAVD": [
+      "399-boot-cancel-shutdown.fix.md"
+    ]
+  },
+  "v0.50.0": {
+    "ModAVD": [
+      "399-boot-cancel-shutdown.fix.md"
+    ]
+  },
   "v0.49.0": {
     "ModAVD": [
       "399-boot-cancel-shutdown.fix.md"

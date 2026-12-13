@@ -65,7 +65,7 @@ def fixture_mirror(directory):
 
 
 class Smoke:
-    def __init__(self, work, manager_source):
+    def __init__(self, work, manager_source, gomodcache=None):
         self.work = work
         self.manager_source = manager_source
         self.manager = work / "manager"
@@ -75,6 +75,8 @@ class Smoke:
         for path in (home, tmp, self.manager, self.mirror):
             path.mkdir()
         self.env = os.environ.copy()
+        if gomodcache is not None:
+            self.env["GOMODCACHE"] = str(gomodcache)
         for key in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
             self.env.pop(key, None)
             self.env.pop(key.upper(), None)
@@ -107,6 +109,10 @@ class Smoke:
             shutil.copy2(source, target)
         shutil.copytree(PORT, self.port)
         shutil.copy2(PORT.parents[1] / "LICENSE", self.port.parents[1] / "LICENSE")
+        # package.py also imports the compatibility check shared with Windows packaging.
+        scripts = self.port.parents[1] / "scripts"
+        scripts.mkdir()
+        shutil.copy2(PORT.parents[1] / "scripts/launcher_compat.py", scripts)
         self.catalogue = json.loads(self.run("go", "run", "./internal/tools/macossdk", "catalogue", cwd=self.manager))
         ids = {item["id"] for item in self.catalogue["components"]}
         require(ids == {"platform-tools", "system-image"}, f"Unexpected SDK components: {ids}")
@@ -116,9 +122,16 @@ class Smoke:
                     "The checked-in license text has drifted from the Manager catalogue")
 
     def sign(self, path, deep=False):
+        # Sign inside out and reserve --deep for verification of the finished bundle.
+        self.run("/usr/bin/codesign", "--force", "--digest-algorithm=sha256", "--sign", "-", path)
         flags = ("--deep",) if deep else ()
-        self.run("/usr/bin/codesign", "--force", *flags, "--sign", "-", path)
         self.run("/usr/bin/codesign", "--verify", *flags, "--strict", path)
+
+    def sign_core(self, core):
+        # A flat core bundle treats its top-level metadata as code.
+        for name in ("NOTICE.txt", "NOTICE.csv", "source.properties"):
+            self.sign(core / name)
+        self.sign(core, deep=True)
 
     def fixture_executable(self):
         source = self.work / "fixture.c"
@@ -204,13 +217,27 @@ class Smoke:
             require([path.read_bytes() for path in receipts] == before, "Skipping complete components changed the receipt")
         print(f"{self.runtime.name}: Manager fetch produced both SDK receipts; refusal and retry passed.", flush=True)
 
-    def core_fixture(self, slug, build_id, executable):
+    def core_fixture(self, slug, build_id, executable, *, missing_hvf=None):
         core = self.work / f"core-{slug}"
+        entitlement = self.work / "fixture-hvf.plist"
+        entitlement.write_bytes(plistlib.dumps({"com.apple.security.hypervisor": True}))
         for name in ("emulator", "qemu-img", "qemu/darwin-aarch64/qemu-system-aarch64",
                      "qemu/darwin-aarch64/qemu-system-aarch64-headless"):
             target = core / name
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(executable, target)
+            if slug == "modern" and name.endswith("-headless"):
+                self.run("/usr/bin/clang", "-arch", "arm64", "-arch", "arm64e",
+                         "-o", target, self.work / "fixture.c")
+            else:
+                shutil.copy2(executable, target)
+            if name.startswith("qemu/") and missing_hvf != (name, "arm64"):
+                self.run("/usr/bin/codesign", "--force", "--sign", "-", "--entitlements", entitlement, target)
+            if missing_hvf == (name, "arm64e"):
+                # Keep the entitled arm64 slice and add a separately signed slice without HVF.
+                extra = self.work / "fixture-arm64e"
+                self.run("/usr/bin/clang", "-arch", "arm64e", "-o", extra, self.work / "fixture.c")
+                self.sign(extra)
+                self.run("/usr/bin/lipo", "-create", target, extra, "-output", target)
         build = f"mas-{build_id}" if isinstance(build_id, int) else build_id
         (core / "source.properties").write_text(f"Pkg.BuildId={build}\nPkg.Revision=37.2.13\n")
         for name in ("NOTICE.txt", "NOTICE.csv"):
@@ -225,7 +252,7 @@ class Smoke:
             "CFBundleExecutable": "emulator", "CFBundlePackageType": "BNDL"}))
         link = resources / "linked-class"
         link.symlink_to("X.class")
-        self.sign(core, deep=True)
+        self.sign_core(core)
         receipt = core.with_suffix(".json")
         files = {path.relative_to(core).as_posix(): digest(path)
                  for path in core.rglob("*") if path.is_file() and not path.is_symlink()}
@@ -233,6 +260,8 @@ class Smoke:
             "type": "symlink", "target": "X.class", "sha256": hashlib.sha256(b"X.class").hexdigest(),
         }
         write_json(receipt, {"source": {"fixture": "synthetic C executable"}, "files": files})
+        if missing_hvf is None:
+            self.release_module().assembler.verify_hypervisor(core)
         return core, receipt
 
     def assemble(self, manager, version, build_id, core, receipt, output, reject=None):
@@ -298,11 +327,40 @@ class Smoke:
         print(f"Build {build_id!r}: assembled, verified and released.", flush=True)
         return archive
 
-    def check_release_guards(self, package):
+    def release_module(self):
         spec = importlib.util.spec_from_file_location("modavd_release_smoke", self.port / "release.py")
         release = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(release)
+        return release
 
+    def reject_missing_hvf(self, manager, version, build_id, package, executable):
+        assembler = self.release_module().assembler
+        for guest, arch in ((assembler.QEMU[0], "arm64"), (assembler.QEMU[1], "arm64"),
+                            (assembler.QEMU[1], "arm64e")):
+            slug = f"missing-hvf-{Path(guest).name}-{arch}"
+            core, receipt = self.core_fixture(slug, build_id, executable, missing_hvf=(guest, arch))
+            error = f"Missing {arch.upper()} com.apple.security.hypervisor entitlement on {guest}\n"
+            output = self.work / "rejected-core"
+            self.assemble(manager, version, build_id, core, receipt, output, reject=error)
+
+            # Keep the receipt and inventory valid so a stale digest cannot mask the entitlement failure.
+            bad = self.work / slug
+            shutil.copytree(package, bad, symlinks=True, ignore=shutil.ignore_patterns("emulator"))
+            core.rename(bad / "sdk/emulator")
+            manifest = json.loads((bad / assembler.MANIFEST).read_text())
+            manifest["core"]["receipt"] = json.loads(receipt.read_bytes())
+            write_json(bad / "provenance/core.json", manifest["core"])
+            manifest["files"] = assembler.inventory(bad)
+            write_json(bad / assembler.MANIFEST, manifest)
+
+            self.run(sys.executable, self.port / "package.py", "verify", "--output", bad, reject=error)
+            archive = self.work / "rejected" / f"ModAVD-{version}-macos-arm64.zip"
+            self.run(sys.executable, self.port / "release.py", "--source", bad, "--output", archive, reject=error)
+            require(not output.exists() and not archive.exists(), "An invalid core was published")
+            print(f"Assembly, verification and release rejected missing hypervisor permission on {guest} ({arch}).", flush=True)
+
+    def check_release_guards(self, package):
+        release = self.release_module()
         signature = ("Authority=Developer ID Application: Fixture (ABCDE12345)\n"
                      "TeamIdentifier=ABCDE12345\nTimestamp=Dec 9, 2026 at 1:00:00 PM\n"
                      "CodeDirectory v=20500 size=100 flags=0x10000(runtime)\n")
@@ -367,9 +425,33 @@ class Smoke:
         require(local_component.read_bytes() == b"local component data", "Update changed a local-only component")
         print("Offline update verified across umasks and preserved SDK files, receipts, components and AVD data.", flush=True)
 
-    def execute(self):
+    def quick(self, executable):
+        """Exercise real tools in a disposable checkout, without creating a package."""
+        self.patch_sdk_catalogue(executable, "legacy")
+        spec = importlib.util.spec_from_file_location("modavd_assembler", self.port / "package.py")
+        assembler = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(assembler)
+        core, receipt = self.core_fixture("quick", 38, executable)
+        assembler.verify_receipt(core, json.loads(receipt.read_bytes())["files"])
+        for path in assembler.entries(core):
+            assembler.signature_xattrs(path)
+        print("Synthetic core signatures, attributes and file receipt passed.", flush=True)
+        assembler.manager_module().build_guest_payloads(self.manager, self.env)
+        self.run("go", "test", "-count=1", "-run", "^TestProxyDaemon$", "./internal/guest", cwd=self.manager)
+        cli = self.work / "tools" / "modavd"
+        cli.parent.mkdir()
+        self.run("go", "build", "-trimpath", "-buildvcs=false", "-o", cli, ".", cwd=self.manager)
+        self.sign(cli)
+        assembler.arm64_executable(cli)
+        self.runtime = self.work / "runtime-quick"
+        self.fetch(cli, executable)
+        print("Signed ARM64 Manager CLI, both guest proxies and SDK receipts passed.", flush=True)
+
+    def execute(self, quick=False):
         self.snapshot()
         executable = self.fixture_executable()
+        if quick:
+            return self.quick(executable)
         for slug, version, build_id in VERSIONS:
             self.patch_sdk_catalogue(executable, slug)
             self.runtime = self.work / f"runtime-{slug}"
@@ -380,6 +462,8 @@ class Smoke:
                 self.reject_mutations(manager, version, build_id, core, receipt)
             output = self.work / f"package-{slug}"
             self.assemble(manager, version, build_id, core, receipt, output)
+            if slug == "legacy":
+                self.reject_missing_hvf(manager, version, build_id, output, executable)
             if slug == "modern":
                 (output / "components/unpackaged-fixture").write_bytes(b"unpackaged component")
             archive = self.release(output, version, build_id)
@@ -397,11 +481,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manager-source", type=Path, required=True, help="Local ModAVDManager checkout, including working edits")
     parser.add_argument("--work-parent", type=Path, help="Optional parent for the disposable smoke-test directory")
+    parser.add_argument("--quick", action="store_true", help="Test CLI, proxies and SDK fetch without packaging")
+    parser.add_argument("--gomodcache", type=Path, help="Pre-populated Go module cache for the offline build")
     args = parser.parse_args()
+    if sys.version_info < (3, 11):
+        parser.error("This smoke test requires Python 3.11 or later")
+    if args.gomodcache is not None:
+        if not args.gomodcache.is_dir():
+            parser.error("--gomodcache must be an existing directory")
+        args.gomodcache = args.gomodcache.resolve()
     if sys.platform != "darwin" or platform.machine() != "arm64":
         parser.error("This smoke test requires Apple Silicon macOS")
     with tempfile.TemporaryDirectory(prefix="modavd-sdk-smoke-", dir=args.work_parent) as work:
-        Smoke(Path(work).resolve(), args.manager_source.resolve(strict=True)).execute()
+        Smoke(Path(work).resolve(), args.manager_source.resolve(strict=True), args.gomodcache).execute(quick=args.quick)
 
 
 if __name__ == "__main__":
