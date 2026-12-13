@@ -1,0 +1,70 @@
+From f5d41e07905daafd6c8ade2a5ffaae0a847d6b7f Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 11:38:49 +0100
+Subject: [PATCH 1/5] MAS local: launcher: never download feature patterns
+
+Not for upstream: it is the opposite of the upstream design.
+
+RunMain() started StartAsyncFeaturePatternDownload() on a background
+thread when the emulator version parsed as an SDK package. The thread
+fetched the server feature patterns and wrote them to
+emu-last-feature-flags.protobuf in the user directory for the next
+start.
+
+This build never fetches them. FeatureFlags::Create() still applies the
+cached patterns (or the ones shipped with the emulator when there is no
+cache) exactly as before; the download only affected later starts, so
+the features of every start stay what they are now and the cache just
+stops being refreshed. feature_pattern_downloader.h is no longer
+included by the launcher; the library and its test stay in the tree.
+
+The update check that shared the block is covered by "MAS local:
+launcher: never check for updates".
+
+Refs ModAVD/ModAVD#299
+---
+ emulator/launcher/main_lib.cc | 16 ++++------------
+ 1 file changed, 4 insertions(+), 12 deletions(-)
+
+diff --git a/emulator/launcher/main_lib.cc b/emulator/launcher/main_lib.cc
+index cd0fa15..ebcd2f5 100644
+--- a/emulator/launcher/main_lib.cc
++++ b/emulator/launcher/main_lib.cc
+@@ -53,7 +53,6 @@
+ #include "android/goldfish/input_paths.h"
+ #include "android/main_help.h"
+ #include "android/status/status_macros.h"
+-#include "feature_pattern_downloader.h"
+ #include "goldfish/async/libuv_event_loop.h"
+ #include "goldfish/async/libuv_process_launcher.h"
+ #include "goldfish/async/libuv_signal_handlers.h"
+@@ -700,11 +699,11 @@ MainResult RunMain(int argc, char** argv) {
+     PopulateAvdAndGpuCrashAnnotations(crash_annotations, **avd, prelaunch_session.gpu_selection);
+     crash_annotations.AttachToCrashReporter();
+ 
+-    // Runs a one-shot update check and server feature pattern refresh on background
+-    // threads (throttled via emu-update-last-check.ini and emu-last-feature-flags.protobuf).
+-    // If still in flight when RunMain() exits, the scoped handles cancel and join their threads.
++    // Runs a one-shot update check on a background thread (throttled via
++    // emu-update-last-check.ini). If still in flight when RunMain() exits, the
++    // scoped handle cancels and joins its thread.
++    // ModAVD does not refresh remote feature flags.
+     ::goldfish::update_check::ScopedUpdateCheck update_check;
+-    std::jthread feature_pattern_download;
+     if (android_build_out.empty()) {
+         update_check = ::goldfish::update_check::StartAsyncUpdateCheck({
+             .user_directory = user_paths->user_directory,
+@@ -721,13 +720,6 @@ MainResult RunMain(int argc, char** argv) {
+             .interval = kUpdateCheckInterval,
+             .http_timeout = kUpdateCheckHttpTimeout,
+         });
+-        if (::goldfish::update_check::SdkPackage::Parse(::goldfish::version::GetEmulatorVersion(),
+-                                                        ::goldfish::version::GetEmulatorBuildId())
+-                    .has_value()) {
+-            feature_pattern_download = StartAsyncFeaturePatternDownload({
+-                .cached_patterns_path = user_paths->user_directory / kCachedFeaturePatternsFileName,
+-            });
+-        }
+     }
+ 
+     LOG(INFO) << "Launching AVD: " << (*avd)->Details(opts.verbose);
