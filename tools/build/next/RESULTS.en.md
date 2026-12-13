@@ -112,3 +112,23 @@ After stopping the app we totaled free blocks by order from `/proc/buddyinfo`. W
 `page_reporting_order=9` sets the minimum reported block size to 2 MiB. Median free space in blocks of
 at least 2 MiB was 760 MiB on release and 154 MiB on spin200. This suggests testing smaller reporting units.
 The first spin0 run did not capture free blocks by order, so those fields are blank.
+
+## Minimum block size for free-page reporting
+
+The [per-run summaries](windows-memory.csv) include nine more cold boots under `series=page`.
+We kept short polling at 200 microseconds on the same 3 GiB API 37 instance and rotated three runs per setting.
+Only the guest's [page_reporting_order](https://github.com/torvalds/linux/blob/v6.12/mm/page_reporting.c#L259) changed.
+We checked the actual page size, read the setting back and checked the Windows discard logs.
+The minimum reported blocks for order9, order4 and order2 were 2 MiB, 64 KiB and 16 KiB respectively.
+Memory values are in MiB, using the same measurement method as above.
+
+| Group | Idle cores | Draw cores | Draw FPS | Draw working set | RAM-sized region | Other resident | Post-exit working set |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| order9 | 0.205 | 0.480 | 59.96 | 3302 | 2903 | 399 | 3251 |
+| order4 | 0.531 | 0.536 | 50.35 | 3010 | 2608 | 401 | 2924 |
+| order2 | 0.971 | 1.072 | 14.18 | 2926 | 2459 | 399 | 2714 |
+
+Using 64 KiB saved about 292 MiB of working set during drawing compared with 2 MiB, but every run stayed below 53 FPS.
+At 16 KiB the working set fell by a further 83 MiB and all three runs fell below 16 FPS. The range of median private
+commit was only about 6 MiB. The app timestamps every 30 frames. Stalls can make the interval between the two sample
+endpoints longer than the 24-second host measurement. We would keep both smaller block sizes off by default in this setup.
