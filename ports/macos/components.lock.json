@@ -14,7 +14,7 @@
       "versionCode": 3,
       "package": "com.modavd.applist",
       "filename": "com.modavd.applist_3.apk",
-      "size": 20690,
+      "size": 24786,
       "sha256": "2b7a27a11fbb9b9b5d9a61200f5c83256772b3b0414c0a8152ea7335125826fb",
       "signerCertificateSha256": "d18cca3c1982149349f164d28e02490b2eb694e44d56834fa02a1062eb42e823",
       "digestSource": "https://github.com/ModAVD/ModAVDLauncher/blob/b0ee7497c78ff71a8f93643fb6a17d6303d0398b/release/1.2.0.SHA256SUMS.txt",
