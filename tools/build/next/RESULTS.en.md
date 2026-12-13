@@ -81,3 +81,34 @@ After stopping the test app we observed another 30 seconds. All 32 runs passed t
   quality for real artwork.
 - Real games, the manager's new instance flow, actual MAA, windowed mode and power loss remain untested.
   We omit boot time comparisons because the manager performs setup beyond the guest's boot completion flag.
+
+## 3 GiB residency and short polling
+
+In the [additional runs](windows-memory.csv), the nine cold boots labeled `series=spin` are separate from the 32 above.
+The release serves as the reference. On one initialized API 37 instance, we varied the graphics queue's idle spin
+between 0 and 200 microseconds with the same diagnostic launcher. Only the launcher changed to forward the switches.
+The QEMU and gfxstream hashes match tuned. Logs confirmed each setting. Each group ran three times in rotating order.
+The release's spin setting was not measured separately, so its CSV field is blank.
+
+| Group | Idle cores | Draw cores | Draw FPS | Draw working set | RAM-sized region | Other resident | Post-exit working set |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| release | 0.151 | 0.473 | 60.00 | 2929 | 2307 | 607 | 2878 |
+| spin0 | 0.195 | 0.491 | 60.00 | 3273 | 2887 | 377 | 3216 |
+| spin200 | 0.235 | 0.506 | 60.00 | 3311 | 2914 | 397 | 3252 |
+
+All memory values are in MiB. At the end of the drawing window, while the app was still running, we also checked
+allocation sizes and page residency in the test QEMU process using
+[VirtualQueryEx](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualqueryex) and
+[QueryWorkingSetEx](https://learn.microsoft.com/windows/win32/api/psapi/nf-psapi-queryworkingsetex).
+Each run had exactly one 3072 MiB private allocation. We use its resident pages as an estimate for guest RAM.
+Other resident memory is the rest of the working set at that instant. Both are point samples. Their independent
+medians need not sum to the drawing-window median.
+
+Compared with release, spin200 had about 607 MiB more resident in the RAM-sized region and about 210 MiB
+less elsewhere. Turning polling off reduced median home-screen CPU by 0.04 cores, with overlapping ranges.
+Short polling cannot explain most of the working-set difference.
+
+After stopping the app we totaled free blocks by order from `/proc/buddyinfo`. With 4 KiB pages,
+`page_reporting_order=9` sets the minimum reported block size to 2 MiB. Median free space in blocks of
+at least 2 MiB was 760 MiB on release and 154 MiB on spin200. This suggests testing smaller reporting units.
+The first spin0 run did not capture free blocks by order, so those fields are blank.
