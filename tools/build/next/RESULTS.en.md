@@ -159,3 +159,26 @@ with similar residency outside the RAM-sized region. Compaction took 2.12, 1.27 
 190 MiB before compaction to 744 MiB after the app stopped. The operation requires guest privileges and
 adds startup latency. We did not run it during a game or make it a default.
 The `draw_report_order` column records the setting after the action.
+
+## Foreground ARM64 allocation with 3 GiB of guest RAM
+
+[Six separate memory trials](windows-pressure.csv) used the same API 37 test disk as tuned, keeping the 2 MiB minimum.
+We cold-booted each configuration three times in pairs, reversing the order in the middle pair.
+We applied the action before app launch, waited seven seconds and measured the working set. A custom arm64-v8a app kept drawing
+while a native thread filled memory in 64 MiB increments, up to 1 GiB. It can stop early if the guest runs low on available memory.
+
+All six runs filled 1 GiB, held it for about 24 seconds and verified every 64-bit word with zero mismatches.
+Each run checked 60 streamed screenshots during the hold. System services stayed up. Values are medians of three trials,
+with memory in MiB. Pre-launch and hold measurements are point samples. The roughly ten-second FPS window excludes writing
+and verification. After freeing memory, stopping and uninstalling the test app, we measured working set over seconds 26–30.
+
+| Setting | Pre-launch working set | Holding | After exit | Private commit while holding | Hold FPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| No compaction | 3269 | 3504 | 3239 | 3628 | 60.00 |
+| One pass | 2887 | 3527 | 2876 | 3649 | 60.01 |
+
+A single pass reduced the pre-launch working set by about 382 MiB. It was still about 364 MiB smaller
+after exit. Both groups held about 3500 MiB of working set while the app used the 1 GiB, with no saving
+in the compaction group. The median compaction time was 1.23 seconds. Median time to fill 1 GiB
+also increased from 1.13 to 2.26 seconds. This cost matters for initial loading, so home-screen memory
+alone is insufficient to choose a default. The probe did not use real game assets.
