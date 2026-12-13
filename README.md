@@ -43,11 +43,11 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 - 更新 ModAVD 时会保留已有的实例、游戏和登录状态。
 - ModAVD 可以接入 AUTO-MAS、MAA 等自动化工具。
 
-<!-- 管理器实例列表截图待补。 -->
+![管理器主页：两台实例的卡片，一台已关机、一台在运行](assets/readme/manager-home.png)
 
 | 实例设置 | 模拟器窗口 |
 | --- | --- |
-| ![管理器里的分辨率、DPI 和横竖屏设置](assets/readme/manager-settings.png) | ![打开安卓系统设置的模拟器窗口，标题栏上有截图、旋转、最大化和音量按钮](assets/readme/instance-window.png) |
+| ![管理器里的分辨率、DPI 和横竖屏设置](assets/readme/manager-settings.png) | ![显示应用列表桌面的模拟器窗口](assets/readme/instance-window.png) |
 
 和官方模拟器相比，已发布的 0.43.0 不再向 Google 上传使用统计和崩溃报告，也不向 Google 检查更新、下载特性开关；write-through 降低强行结束时 qcow2 元数据损坏的风险，但仍应先执行 `sync`；安卓释放的内存还给 Windows；数据盘默认 256 GB、电脑上只按实际写入占空间，也可以改成指定大小；明日方舟、终末地下资源走单独的下载盘，不再被频繁落盘拖慢；带窗口时标题栏有最大化、截图、旋转按钮，开了声音的实例还有音量按钮；修了一批图形、网络和 WHPX 的问题；0.36.0 起带 arm64 执行桥，让一部分只有 arm64 版本的游戏也能跑，其他只有 arm64 的游戏仍需逐个验证。实测过哪些游戏见[已实测的游戏](https://modavd.github.io/develop/testing#tested-games)。逐项说明见文档站的[和官方模拟器有什么不同](https://modavd.github.io/guide/changes)，逐个补丁见 `patches/`。
 
