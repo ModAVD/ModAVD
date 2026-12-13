@@ -1,0 +1,1745 @@
+From b70cfd03fff7c016d3af31d6e891e226906f23db Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 11:48:26 +0100
+Subject: [PATCH 09/12] MAS local: shrink stream buffers and pools back after
+ large packets
+
+One large packet (a 123 MB pipeline cache blob, for example) used to
+leave its buffers behind for the life of the render thread:
+
+- ReadBuffer grows just enough for a large packet and goes back to
+  its normal size once the packet is consumed; while large packets
+  keep coming it keeps the large buffer, and a failed shrink retries
+  later instead of failing on every read;
+- a BumpPool allocation over the large threshold gets a malloc of its
+  own, freed by the next freeAll(), and does not size the next
+  generation; a run of large allocations keeps one block for reuse
+  (ANDROID_EMU_BUMPPOOL_KEEP_LARGE=1 restores the old behaviour);
+- VulkanStream counts its pool (also after the sub-decoder frees it)
+  and logs, rate limited, when it holds a lot;
+- render-utils/memory_diagnostics.h keeps the counters and writes
+  one memory line a minute (buffers and images only).
+
+modavd_buffer_tests (memory diagnostics, ReadBuffer) and the BumpPool
+tests cover it.
+
+Ported on 12-12 from the classic engine's ModAVD patches to the
+next-generation engine's gfxstream; built and measured there in
+headless runs only (no game, no window). Archive, not part of the
+first release.
+
+Refs ModAVD/ModAVD#299
+---
+ common/base/BumpPool_unittest.cpp             | 220 ++++++++++
+ common/base/include/gfxstream/BumpPool.h      | 134 +++++-
+ host/BUILD.bazel                              |  22 +
+ .../include/render-utils/memory_diagnostics.h | 193 +++++++++
+ host/memory_diagnostics_unittest.cpp          | 143 ++++++
+ host/read_buffer.cpp                          | 193 ++++++++-
+ host/read_buffer.h                            |  70 ++-
+ host/read_buffer_unittest.cpp                 | 409 ++++++++++++++++++
+ host/vulkan/vk_decoder_global_state.cpp       |   2 +
+ host/vulkan/vulkan_stream.cpp                 |  47 +-
+ host/vulkan/vulkan_stream.h                   |   9 +
+ 11 files changed, 1419 insertions(+), 23 deletions(-)
+ create mode 100644 host/include/render-utils/memory_diagnostics.h
+ create mode 100644 host/memory_diagnostics_unittest.cpp
+ create mode 100644 host/read_buffer_unittest.cpp
+
+diff --git a/common/base/BumpPool_unittest.cpp b/common/base/BumpPool_unittest.cpp
+index 9725142..fd5b10a 100644
+--- a/common/base/BumpPool_unittest.cpp
++++ b/common/base/BumpPool_unittest.cpp
+@@ -74,5 +74,225 @@ TEST(BumpPool, OverflowReturnsNullptr) {
+     EXPECT_EQ(static_cast<uint8_t*>(p2), static_cast<uint8_t*>(p1) + sizeof(uint64_t));
+ }
+ 
++// ModAVD/ModAVD#254: allocations over the threshold get their own malloc and
++// do not grow the storage of the next generation.
++constexpr size_t kMiB = 1024 * 1024;
++
++TEST(BumpPool, LargeAllocDoesNotGrowStorage) {
++    BumpPool pool(64, 8 * kMiB);
++    void* small = pool.alloc(8);
++    ASSERT_NE(small, nullptr);
++    void* large = pool.alloc(20 * kMiB);
++    ASSERT_NE(large, nullptr);
++    std::memset(large, 0x5A, 20 * kMiB);
++    pool.freeAll();
++    EXPECT_EQ(pool.storageBytes(), 64u);
++    // The next generation bumps from the same storage again.
++    EXPECT_EQ(pool.alloc(8), small);
++}
++
++TEST(BumpPool, LargeAllocsLiveUntilFreeAll) {
++    BumpPool pool(64, 1 * kMiB);
++    uint8_t* a = static_cast<uint8_t*>(pool.alloc(2 * kMiB));
++    uint8_t* b = static_cast<uint8_t*>(pool.alloc(100));       // fallback (over 64)
++    uint8_t* c = static_cast<uint8_t*>(pool.alloc(3 * kMiB + 1));
++    uint8_t* d = static_cast<uint8_t*>(pool.alloc(16));
++    ASSERT_TRUE(a && b && c && d);
++    std::memset(a, 1, 2 * kMiB);
++    std::memset(b, 2, 100);
++    std::memset(c, 3, 3 * kMiB + 1);
++    std::memset(d, 4, 16);
++    EXPECT_EQ(a[2 * kMiB - 1], 1);
++    EXPECT_EQ(b[99], 2);
++    EXPECT_EQ(c[3 * kMiB], 3);
++    EXPECT_EQ(d[15], 4);
++    EXPECT_EQ(reinterpret_cast<uintptr_t>(c) % sizeof(uint64_t), 0u);
++    pool.freeAll();
++}
++
++// Only the small allocations of a generation decide the next storage size.
++TEST(BumpPool, MixedGenerationOnlySmallPartCounts) {
++    BumpPool pool(64, 8 * kMiB);
++    ASSERT_NE(pool.alloc(2048), nullptr);
++    ASSERT_NE(pool.alloc(20 * kMiB), nullptr);
++    ASSERT_NE(pool.alloc(2048), nullptr);
++    ASSERT_NE(pool.alloc(2048), nullptr);
++    pool.freeAll();
++    EXPECT_EQ(pool.storageBytes(), 2u * 3 * 2048);
++}
++
++// At the threshold it is still a pool allocation (fallback, counted).
++TEST(BumpPool, AllocAtThresholdStaysInPool) {
++    BumpPool pool(64, 1 * kMiB);
++    ASSERT_NE(pool.alloc(1 * kMiB), nullptr);
++    pool.freeAll();
++    EXPECT_EQ(pool.storageBytes(), 2 * kMiB);
++}
++
++// Threshold 0 (ANDROID_EMU_BUMPPOOL_KEEP_LARGE=1) is the old behaviour.
++TEST(BumpPool, ThresholdZeroIsOldBehaviour) {
++    BumpPool pool(64, 0);
++    ASSERT_NE(pool.alloc(20 * kMiB), nullptr);
++    pool.freeAll();
++    EXPECT_EQ(pool.storageBytes(), 40 * kMiB);
++}
++
++TEST(BumpPool, DefaultThreshold) {
++    const char* keep = getenv("ANDROID_EMU_BUMPPOOL_KEEP_LARGE");
++    const bool keepLarge = keep && std::strcmp(keep, "1") == 0;
++    BumpPool pool;
++    EXPECT_EQ(pool.largeAllocThreshold(), keepLarge ? 0u : BumpPool::kDefaultLargeAllocThreshold);
++}
++
++// The per-generation counts the statistics read before freeAll().
++TEST(BumpPool, LargeAllocCountsPerGeneration) {
++    BumpPool pool(64, 1 * kMiB);
++    EXPECT_EQ(pool.largeAllocsThisGeneration(), 0u);
++    ASSERT_NE(pool.alloc(2 * kMiB + 3), nullptr);
++    ASSERT_NE(pool.alloc(100), nullptr);
++    ASSERT_NE(pool.alloc(5 * kMiB), nullptr);
++    EXPECT_EQ(pool.largeAllocsThisGeneration(), 2u);
++    EXPECT_EQ(pool.largeBytesThisGeneration(), 2 * kMiB + 8 + 5 * kMiB);
++    pool.freeAll();
++    EXPECT_EQ(pool.largeAllocsThisGeneration(), 0u);
++    EXPECT_EQ(pool.largeBytesThisGeneration(), 0u);
++}
++
++// The hold for large allocations that keep coming (review P2-1), with a fake
++// clock.
++uint64_t gFakeNowUs = 0;
++uint64_t FakeNowUs() { return gFakeNowUs; }
++
++// A single generation with large allocations is freed by the next freeAll(),
++// as before (several in one generation count as one).
++TEST(BumpPool, SingleLargeAllocIsNotKept) {
++    gFakeNowUs = 1000;
++    BumpPool pool(64, 1 * kMiB, FakeNowUs);
++    ASSERT_NE(pool.alloc(20 * kMiB), nullptr);
++    ASSERT_NE(pool.alloc(2 * kMiB), nullptr);
++    pool.freeAll();
++    EXPECT_EQ(pool.spareBytes(), 0u);
++    EXPECT_EQ(pool.heldBytes(), 64u);
++}
++
++// Large allocations every "frame": from the second one on the block is kept
++// and reused, also across generations without a large allocation, and freed
++// once there has been none for the hold time.
++TEST(BumpPool, RepeatedLargeAllocsReuseOneBlock) {
++    for (uint64_t usPerGeneration : {uint64_t(100), uint64_t(75000)}) {
++        SCOPED_TRACE(usPerGeneration);
++        gFakeNowUs = 1000;
++        BumpPool pool(64, 1 * kMiB, FakeNowUs);
++        void* kept = nullptr;
++        for (int frame = 0; frame < 20; ++frame) {
++            SCOPED_TRACE(frame);
++            uint8_t* p = static_cast<uint8_t*>(pool.alloc(10 * kMiB + 3));
++            ASSERT_NE(p, nullptr);
++            std::memset(p, frame, 10 * kMiB + 3);
++            if (frame >= 2) EXPECT_EQ(p, kept);
++            pool.freeAll();
++            gFakeNowUs += usPerGeneration;
++            if (frame >= 1) {
++                EXPECT_EQ(pool.spareBytes(), 10 * kMiB + 8);
++                kept = p;
++            } else {
++                EXPECT_EQ(pool.spareBytes(), 0u);
++            }
++            // Small generations in between keep it.
++            for (int i = 0; i < 20; ++i) {
++                ASSERT_NE(pool.alloc(16), nullptr);
++                pool.freeAll();
++                gFakeNowUs += usPerGeneration;
++            }
++            if (frame >= 1) EXPECT_EQ(pool.spareBytes(), 10 * kMiB + 8);
++        }
++        EXPECT_EQ(pool.heldBytes(), 64 + 10 * kMiB + 8);
++        gFakeNowUs += BumpPool::kLargeHoldUs;
++        pool.freeAll();
++        EXPECT_EQ(pool.spareBytes(), 0u);
++        EXPECT_EQ(pool.heldBytes(), 64u);
++    }
++}
++
++// Large allocations further apart than the hold time are not kept.
++TEST(BumpPool, LargeAllocsFarApartAreNotKept) {
++    gFakeNowUs = 1000;
++    BumpPool pool(64, 1 * kMiB, FakeNowUs);
++    for (int i = 0; i < 5; ++i) {
++        ASSERT_NE(pool.alloc(10 * kMiB), nullptr);
++        pool.freeAll();
++        EXPECT_EQ(pool.spareBytes(), 0u);
++        gFakeNowUs += BumpPool::kLargeHoldUs;
++    }
++}
++
++// The kept block is reused only by an allocation it fits and is at most twice
++// as big as; otherwise the new block replaces it.
++TEST(BumpPool, KeptBlockReusedOnlyWhenItFits) {
++    gFakeNowUs = 1000;
++    BumpPool pool(64, 1 * kMiB, FakeNowUs);
++    ASSERT_NE(pool.alloc(40 * kMiB), nullptr);
++    pool.freeAll();
++    void* big = pool.alloc(40 * kMiB);
++    ASSERT_NE(big, nullptr);
++    pool.freeAll();
++    ASSERT_EQ(pool.spareBytes(), 40 * kMiB);
++    // Half of it is still reused.
++    EXPECT_EQ(pool.alloc(20 * kMiB), big);
++    pool.freeAll();
++    EXPECT_EQ(pool.spareBytes(), 40 * kMiB);
++    // Much smaller: a block of its own, which is kept instead.
++    void* small = pool.alloc(9 * kMiB);
++    ASSERT_NE(small, nullptr);
++    EXPECT_NE(small, big);
++    pool.freeAll();
++    EXPECT_EQ(pool.spareBytes(), 9 * kMiB);
++    // Bigger than the kept block: a new one, kept instead.
++    void* bigger = pool.alloc(12 * kMiB);
++    ASSERT_NE(bigger, nullptr);
++    pool.freeAll();
++    EXPECT_EQ(pool.spareBytes(), 12 * kMiB);
++    EXPECT_EQ(pool.alloc(12 * kMiB), bigger);
++    pool.freeAll();
++}
++
++// Several large allocations in one generation: all stay valid until
++// freeAll(), the last one is kept.
++TEST(BumpPool, SeveralLargeAllocsInOneGenerationWhileHolding) {
++    gFakeNowUs = 1000;
++    BumpPool pool(64, 1 * kMiB, FakeNowUs);
++    ASSERT_NE(pool.alloc(4 * kMiB), nullptr);
++    pool.freeAll();
++    uint8_t* a = static_cast<uint8_t*>(pool.alloc(4 * kMiB));
++    uint8_t* b = static_cast<uint8_t*>(pool.alloc(3 * kMiB));
++    ASSERT_TRUE(a && b);
++    std::memset(a, 1, 4 * kMiB);
++    std::memset(b, 2, 3 * kMiB);
++    pool.freeAll();
++    EXPECT_EQ(pool.spareBytes(), 3 * kMiB);
++    // The kept 3 MiB block serves the first 3 MiB allocation only.
++    uint8_t* c = static_cast<uint8_t*>(pool.alloc(3 * kMiB));
++    uint8_t* d = static_cast<uint8_t*>(pool.alloc(3 * kMiB));
++    EXPECT_EQ(c, b);
++    ASSERT_NE(d, nullptr);
++    EXPECT_NE(d, c);
++    std::memset(c, 3, 3 * kMiB);
++    std::memset(d, 4, 3 * kMiB);
++    EXPECT_EQ(c[3 * kMiB - 1], 3);
++    pool.freeAll();
++}
++
++// Threshold 0: no large path, nothing kept.
++TEST(BumpPool, ThresholdZeroKeepsNothing) {
++    gFakeNowUs = 1000;
++    BumpPool pool(64, 0, FakeNowUs);
++    for (int i = 0; i < 3; ++i) {
++        ASSERT_NE(pool.alloc(20 * kMiB), nullptr);
++        pool.freeAll();
++        EXPECT_EQ(pool.spareBytes(), 0u);
++    }
++    EXPECT_EQ(pool.storageBytes(), 40 * kMiB);
++}
++
+ }  // namespace base
+ }  // namespace gfxstream
+diff --git a/common/base/include/gfxstream/BumpPool.h b/common/base/include/gfxstream/BumpPool.h
+index 6eba922..83a121e 100644
+--- a/common/base/include/gfxstream/BumpPool.h
++++ b/common/base/include/gfxstream/BumpPool.h
+@@ -16,11 +16,14 @@
+ 
+ #include "gfxstream/AlignedBuf.h"
+ #include "gfxstream/Allocator.h"
++#include "gfxstream/system/System.h"
+ 
+ #include <vector>
+ #include <unordered_set>
+ 
+ #include <inttypes.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ namespace gfxstream {
+ namespace base {
+@@ -30,14 +33,52 @@ namespace base {
+ // BUT it's necessary to preserve previous pointer values in between the first
+ // alloc() after a freeAll(), and the freeAll() itself, allowing some sloppy use of
+ // malloc in the first pass while we find out how much data was needed.
++//
++// MAS local (ModAVD/ModAVD#254): an allocation over |largeAllocThreshold|
++// bytes gets a malloc of its own, freed by the next freeAll(), and does not
++// count toward the size of the storage for the next generation. Before, one
++// 123 MB vkCreatePipelineCache initial data blob left 246 MB of storage
++// behind in the decoder's stream for the life of the render thread.
++// Large allocations that keep coming (a generation with one within
++// kLargeHoldUs of the previous such generation) keep one block, the last one,
++// for reuse by the next large allocation it fits (if it is not more than
++// twice as big); the block is freed by the first freeAll() once there has
++// been no large allocation for kLargeHoldUs. A single large allocation is
++// still freed by the next freeAll().
++// ANDROID_EMU_BUMPPOOL_KEEP_LARGE=1 (or a threshold of 0) restores the old
++// behaviour: every allocation counts, the storage grows to twice the total.
+ class BumpPool : public Allocator {
+ public:
+-    BumpPool(size_t startingBytes = 4096) : mStorage(startingBytes / sizeof(uint64_t))  { }
++    static constexpr size_t kDefaultLargeAllocThreshold = 8 * 1024 * 1024;
++    // A generation with a large allocation within this time of the previous
++    // one keeps a block for this time after it.
++    static constexpr uint64_t kLargeHoldUs = 2 * 1000 * 1000;
++
++    // Monotonic clock in microseconds; getHighResTimeUs if null (tests pass a
++    // fake one).
++    using NowUs = uint64_t (*)();
++
++    // kDefaultLargeAllocThreshold, or 0 with ANDROID_EMU_BUMPPOOL_KEEP_LARGE=1.
++    static size_t defaultLargeAllocThreshold() {
++        static const size_t threshold = [] {
++            const char* keep = getenv("ANDROID_EMU_BUMPPOOL_KEEP_LARGE");
++            return (keep && strcmp(keep, "1") == 0) ? size_t(0) : kDefaultLargeAllocThreshold;
++        }();
++        return threshold;
++    }
++
++    BumpPool(size_t startingBytes = 4096,
++             size_t largeAllocThreshold = defaultLargeAllocThreshold(),
++             NowUs nowUs = nullptr)
++        : mStorage(startingBytes / sizeof(uint64_t)),
++          mLargeAllocThreshold(largeAllocThreshold),
++          mNowUs(nowUs ? nowUs : &getHighResTimeUs) { }
+     // All memory allocated by this pool
+     // is automatically deleted when the pool
+     // is deconstructed.
+     ~BumpPool() {
+         freeAll();
++        free(mSpare);
+     }
+ 
+     void* alloc(size_t wantedSize) override {
+@@ -48,6 +89,29 @@ public:
+         size_t wantedSizeRoundedUp =
+             sizeof(uint64_t) * ((wantedSize + padding) / (sizeof(uint64_t)));
+ 
++        if (mLargeAllocThreshold && wantedSizeRoundedUp > mLargeAllocThreshold) {
++            // Room for the entry first, so a bad_alloc cannot leak the block.
++            mLargePtrs.reserve(mLargePtrs.size() + 1);
++            if (mLargePtrs.empty()) {
++                noteLargeGeneration();
++            }
++            LargeBlock block{nullptr, wantedSizeRoundedUp};
++            if (mSpare && mSpareBytes >= wantedSizeRoundedUp &&
++                mSpareBytes / 2 <= wantedSizeRoundedUp) {
++                block = {mSpare, mSpareBytes};
++                mSpare = nullptr;
++                mSpareBytes = 0;
++            } else {
++                block.ptr = malloc(wantedSizeRoundedUp);
++                if (!block.ptr) {
++                    return nullptr;
++                }
++            }
++            mLargePtrs.push_back(block);
++            mLargeBytesThisGeneration += wantedSizeRoundedUp;
++            return block.ptr;
++        }
++
+         if (wantedSizeRoundedUp > mStorage.size() * sizeof(uint64_t) - mAllocPos) {
+             void* fallbackPtr = malloc(wantedSizeRoundedUp);
+             if (!fallbackPtr) {
+@@ -66,6 +130,9 @@ public:
+ 
+     void freeAll() {
+         mAllocPos = 0;
++        if (!mLargePtrs.empty() || mSpare) {
++            releaseLarge();
++        }
+         if (mNeedRealloc) {
+             mStorage.resize((mTotalWantedThisGeneration * 2) / sizeof(uint64_t));
+             mNeedRealloc = false;
+@@ -76,8 +143,73 @@ public:
+         }
+         mTotalWantedThisGeneration = 0;
+     }
++
++    // Bytes of the storage the next generation bumps from.
++    size_t storageBytes() const { return mStorage.size() * sizeof(uint64_t); }
++    // Bytes of the large block kept for reuse (0 if none).
++    size_t spareBytes() const { return mSpareBytes; }
++    // What the pool holds between generations: storage and kept block.
++    size_t heldBytes() const { return storageBytes() + mSpareBytes; }
++    size_t largeAllocThreshold() const { return mLargeAllocThreshold; }
++    // Allocations over the threshold since the last freeAll() (statistics).
++    size_t largeAllocsThisGeneration() const { return mLargePtrs.size(); }
++    size_t largeBytesThisGeneration() const { return mLargeBytesThisGeneration; }
++
+ private:
++    struct LargeBlock {
++        void* ptr;
++        size_t bytes;
++    };
++
++    // The first large allocation of a generation.
++    void noteLargeGeneration() {
++        const uint64_t now = mNowUs();
++        if (mHaveLastLarge && now - mLastLargeUs < kLargeHoldUs) {
++            mHoldUntilUs = now + kLargeHoldUs;
++        }
++        mHaveLastLarge = true;
++        mLastLargeUs = now;
++    }
++
++    bool holdingLarge() {
++        if (!mHoldUntilUs) return false;
++        if (mNowUs() < mHoldUntilUs) return true;
++        mHoldUntilUs = 0;
++        return false;
++    }
++
++    // freeAll() for the large blocks: frees them, except that while holding
++    // the last one is kept as the spare (replacing the old spare).
++    void releaseLarge() {
++        if (holdingLarge()) {
++            if (!mLargePtrs.empty()) {
++                free(mSpare);
++                mSpare = mLargePtrs.back().ptr;
++                mSpareBytes = mLargePtrs.back().bytes;
++                mLargePtrs.pop_back();
++            }
++        } else if (mSpare) {
++            free(mSpare);
++            mSpare = nullptr;
++            mSpareBytes = 0;
++        }
++        for (const auto& block : mLargePtrs) {
++            free(block.ptr);
++        }
++        mLargePtrs.clear();
++        mLargeBytesThisGeneration = 0;
++    }
++
+     AlignedBuf<uint64_t, 8> mStorage;
++    const size_t mLargeAllocThreshold;
++    NowUs mNowUs;
++    std::vector<LargeBlock> mLargePtrs;
++    size_t mLargeBytesThisGeneration = 0;
++    void* mSpare = nullptr;
++    size_t mSpareBytes = 0;
++    bool mHaveLastLarge = false;
++    uint64_t mLastLargeUs = 0;
++    uint64_t mHoldUntilUs = 0;  // 0: not holding
+     std::unordered_set<void*> mFallbackPtrs;
+     size_t mAllocPos = 0;
+     size_t mTotalWantedThisGeneration = 0;
+diff --git a/host/BUILD.bazel b/host/BUILD.bazel
+index 3d5fa04..aa6c174 100644
+--- a/host/BUILD.bazel
++++ b/host/BUILD.bazel
+@@ -40,6 +40,7 @@ cc_library(
+         "include/render-utils/dma_device.h",
+         "include/render-utils/gralloc_enums.h",
+         "include/render-utils/logging_operations.h",
++        "include/render-utils/memory_diagnostics.h",
+         "include/render-utils/render_api.h",
+         "include/render-utils/render_api_functions.h",
+         "include/render-utils/render_api_platform_types.h",
+@@ -351,3 +352,24 @@ cc_test(
+         "@com_google_googletest//:gtest_main",
+     ],
+ )
++
++
++cc_test(
++    name = "modavd_buffer_tests",
++    srcs = [
++        "memory_diagnostics_unittest.cpp",
++        "read_buffer_unittest.cpp",
++        "read_buffer.h",
++    ],
++    copts = GFXSTREAM_HOST_COPTS,
++    local_defines = GFXSTREAM_HOST_DEFINES,
++    linkopts = GFXSTREAM_HOST_LINKOPTS,
++    deps = [
++        ":gfxstream_backend_headers",
++        ":gfxstream_backend_static",
++        "//common/base:gfxstream_common_base",
++        "//host/iostream:gfxstream_host_iostream",
++        "@com_google_googletest//:gtest",
++        "@com_google_googletest//:gtest_main",
++    ],
++)
+diff --git a/host/include/render-utils/memory_diagnostics.h b/host/include/render-utils/memory_diagnostics.h
+new file mode 100644
+index 0000000..6c4bffb
+--- /dev/null
++++ b/host/include/render-utils/memory_diagnostics.h
+@@ -0,0 +1,193 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++// MAS local (ModAVD/ModAVD#254): counters for where the emulator's commit goes
++// outside the guest RAM, logged once a minute with the readback statistics
++// (ReadbackDiagnostics), and a rate limit for the lines about large stream
++// buffers. Header only; one instance per process (the libraries are all
++// linked into the one backend DLL).
++//
++// One line per minute, only when something is counted:
++//   MAS: memory vkAllocBytes=... vkAllocBlocks=... vkTypes=1:0x1:754800000/48,3:0xe:...
++//       emulatedImages=31 emulatedDecodedBytes=... emulatedCompressedBytes=...
++//       astcCpuContexts=4 readBufBytes=... readBufLargeGrows=1 vkPoolBytes=...
++//       vkPoolLargeAllocs=1 wall=...
++// vkTypes: host memory type index : property flags : live bytes / live blocks,
++// for every type with a live block.
++
++#include <stdint.h>
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <cstdio>
++#include <mutex>
++#include <string>
++
++#include "gfxstream/common/logging.h"
++
++namespace gfxstream {
++namespace host {
++
++class MemoryDiagnostics {
++   public:
++    static constexpr size_t kMaxMemoryTypes = 32;  // VK_MAX_MEMORY_TYPES
++    // Stream buffers / pool storage over this get a line of their own.
++    static constexpr size_t kLargeBufferBytes = 8 * 1024 * 1024;
++    // At most this many such lines, then one a minute.
++    static constexpr unsigned kLargeLinesAtFirst = 20;
++
++    using Clock = std::chrono::steady_clock;
++    using Now = Clock::time_point (*)();
++
++    explicit MemoryDiagnostics(Now now = Clock::now) : mNow(now) {}
++
++    static MemoryDiagnostics& get() {
++        static MemoryDiagnostics diagnostics;
++        return diagnostics;
++    }
++
++    // Guest vkAllocateMemory / vkFreeMemory, by host memory type.
++    void vkMemoryAllocated(uint32_t typeIndex, uint32_t propertyFlags, uint64_t bytes) {
++        if (typeIndex >= kMaxMemoryTypes) typeIndex = kMaxMemoryTypes - 1;
++        auto& type = mVkTypes[typeIndex];
++        type.bytes += static_cast<int64_t>(bytes);
++        ++type.blocks;
++        type.flags = propertyFlags;
++    }
++    void vkMemoryFreed(uint32_t typeIndex, uint64_t bytes) {
++        if (typeIndex >= kMaxMemoryTypes) typeIndex = kMaxMemoryTypes - 1;
++        auto& type = mVkTypes[typeIndex];
++        type.bytes -= static_cast<int64_t>(bytes);
++        --type.blocks;
++    }
++
++    // Images whose compressed format the host does not support: the decoded
++    // image and the images holding the original compressed blocks.
++    void emulatedImageCreated(uint64_t decodedBytes, uint64_t compressedBytes) {
++        ++mEmulatedImages;
++        mEmulatedDecodedBytes += static_cast<int64_t>(decodedBytes);
++        mEmulatedCompressedBytes += static_cast<int64_t>(compressedBytes);
++    }
++    void emulatedImageDestroyed(uint64_t decodedBytes, uint64_t compressedBytes) {
++        --mEmulatedImages;
++        mEmulatedDecodedBytes -= static_cast<int64_t>(decodedBytes);
++        mEmulatedCompressedBytes -= static_cast<int64_t>(compressedBytes);
++    }
++
++    // Bytes held by all render threads' ReadBuffers (signed deltas).
++    void readBufferResized(int64_t deltaBytes) { mReadBufBytes += deltaBytes; }
++    void readBufferLargeGrow() { ++mReadBufLargeGrows; }
++    // Bytes of storage of the Vulkan decoders' stream pools (signed deltas),
++    // and allocations that went past the pool (over its large threshold).
++    void vkPoolResized(int64_t deltaBytes) { mVkPoolBytes += deltaBytes; }
++    void vkPoolLargeAlloc() { ++mVkPoolLargeAllocs; }
++
++    // Live AstcCpuDecompressor contexts. Set by the FrameBuffer (the
++    // decompressor lives in a library this header cannot depend on).
++    void setAstcContextCounter(size_t (*counter)()) { mAstcContexts = counter; }
++
++    // Whether a line about a large buffer may be logged now: the first
++    // kLargeLinesAtFirst, then one a minute. |suppressed| gets how many were
++    // not logged since the last one that was.
++    bool takeLargeBufferLine(uint64_t* suppressed) {
++        std::lock_guard<std::mutex> lock(mLineMutex);
++        const auto now = mNow();
++        if (mLinesLogged < kLargeLinesAtFirst || now - mLastLine >= std::chrono::minutes(1)) {
++            ++mLinesLogged;
++            mLastLine = now;
++            *suppressed = mLinesSuppressed;
++            mLinesSuppressed = 0;
++            return true;
++        }
++        ++mLinesSuppressed;
++        return false;
++    }
++
++    // The per-minute line, or an empty string when nothing is counted.
++    std::string summaryLine(const char* wall) const {
++        std::string types;
++        int64_t totalBytes = 0, totalBlocks = 0;
++        for (size_t i = 0; i < kMaxMemoryTypes; ++i) {
++            const int64_t bytes = mVkTypes[i].bytes.load();
++            const int64_t blocks = mVkTypes[i].blocks.load();
++            if (!blocks && !bytes) continue;
++            totalBytes += bytes;
++            totalBlocks += blocks;
++            char item[96];
++            snprintf(item, sizeof(item), "%s%zu:0x%x:%lld/%lld", types.empty() ? "" : ",", i,
++                     mVkTypes[i].flags.load(), static_cast<long long>(bytes),
++                     static_cast<long long>(blocks));
++            types += item;
++        }
++        const auto counter = mAstcContexts.load();
++        const size_t astc = counter ? counter() : 0;
++        const int64_t images = mEmulatedImages.load();
++        const int64_t readBuf = mReadBufBytes.load();
++        const int64_t pool = mVkPoolBytes.load();
++        if (!totalBlocks && !totalBytes && !images && !astc && !readBuf && !pool) return {};
++        char line[512];
++        snprintf(line, sizeof(line),
++                 "MAS: memory vkAllocBytes=%lld vkAllocBlocks=%lld vkTypes=%s "
++                 "emulatedImages=%lld emulatedDecodedBytes=%lld emulatedCompressedBytes=%lld "
++                 "astcCpuContexts=%zu readBufBytes=%lld readBufLargeGrows=%llu vkPoolBytes=%lld "
++                 "vkPoolLargeAllocs=%llu wall=%s",
++                 static_cast<long long>(totalBytes), static_cast<long long>(totalBlocks),
++                 types.empty() ? "-" : types.c_str(), static_cast<long long>(images),
++                 static_cast<long long>(mEmulatedDecodedBytes.load()),
++                 static_cast<long long>(mEmulatedCompressedBytes.load()), astc,
++                 static_cast<long long>(readBuf),
++                 static_cast<unsigned long long>(mReadBufLargeGrows.load()),
++                 static_cast<long long>(pool),
++                 static_cast<unsigned long long>(mVkPoolLargeAllocs.load()), wall);
++        return line;
++    }
++
++    int64_t readBufBytes() const { return mReadBufBytes.load(); }
++    uint64_t readBufLargeGrows() const { return mReadBufLargeGrows.load(); }
++    int64_t vkPoolBytes() const { return mVkPoolBytes.load(); }
++    uint64_t vkPoolLargeAllocs() const { return mVkPoolLargeAllocs.load(); }
++
++    void logSummary(const char* wall) const {
++        const std::string line = summaryLine(wall);
++        if (!line.empty()) GFXSTREAM_INFO("%s", line.c_str());
++    }
++
++   private:
++    struct VkType {
++        std::atomic<int64_t> bytes{0};
++        std::atomic<int64_t> blocks{0};
++        std::atomic<uint32_t> flags{0};
++    };
++    std::array<VkType, kMaxMemoryTypes> mVkTypes{};
++    std::atomic<int64_t> mEmulatedImages{0};
++    std::atomic<int64_t> mEmulatedDecodedBytes{0};
++    std::atomic<int64_t> mEmulatedCompressedBytes{0};
++    std::atomic<int64_t> mReadBufBytes{0};
++    std::atomic<uint64_t> mReadBufLargeGrows{0};
++    std::atomic<int64_t> mVkPoolBytes{0};
++    std::atomic<uint64_t> mVkPoolLargeAllocs{0};
++    std::atomic<size_t (*)()> mAstcContexts{nullptr};
++
++    Now mNow;
++    std::mutex mLineMutex;
++    unsigned mLinesLogged = 0;
++    uint64_t mLinesSuppressed = 0;
++    Clock::time_point mLastLine{};
++};
++
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/memory_diagnostics_unittest.cpp b/host/memory_diagnostics_unittest.cpp
+new file mode 100644
+index 0000000..ae8ea38
+--- /dev/null
++++ b/host/memory_diagnostics_unittest.cpp
+@@ -0,0 +1,143 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Tests for the per-minute memory line and the large-buffer line budget
++// (ModAVD/ModAVD#254), and for ReadBuffer's part of the counters.
++
++#include <gtest/gtest.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "read_buffer.h"
++#include "render-utils/memory_diagnostics.h"
++
++namespace gfxstream {
++namespace host {
++namespace {
++
++using Clock = MemoryDiagnostics::Clock;
++
++Clock::time_point gNow;
++Clock::time_point FakeNow() { return gNow; }
++
++size_t FourContexts() { return 4; }
++
++TEST(MemoryDiagnostics, EmptyWhenNothingCounted) {
++    MemoryDiagnostics d(&FakeNow);
++    EXPECT_EQ(d.summaryLine("W"), "");
++}
++
++TEST(MemoryDiagnostics, SummaryLine) {
++    MemoryDiagnostics d(&FakeNow);
++    d.vkMemoryAllocated(1, 0x1, 1000);
++    d.vkMemoryAllocated(1, 0x1, 500);
++    d.vkMemoryAllocated(3, 0xe, 64);
++    d.vkMemoryAllocated(4, 0x7, 10);
++    d.vkMemoryFreed(4, 10);  // type 4 has nothing live: not listed
++    d.emulatedImageCreated(2000, 300);
++    d.emulatedImageCreated(100, 20);
++    d.emulatedImageDestroyed(100, 20);
++    d.readBufferResized(131072);
++    d.readBufferLargeGrow();
++    d.vkPoolResized(4096);
++    d.vkPoolLargeAlloc();
++    d.setAstcContextCounter(&FourContexts);
++    EXPECT_EQ(d.summaryLine("2026-11-29T00:00:00.000"),
++              "MAS: memory vkAllocBytes=1564 vkAllocBlocks=3 vkTypes=1:0x1:1500/2,3:0xe:64/1 "
++              "emulatedImages=1 emulatedDecodedBytes=2000 emulatedCompressedBytes=300 "
++              "astcCpuContexts=4 readBufBytes=131072 readBufLargeGrows=1 vkPoolBytes=4096 "
++              "vkPoolLargeAllocs=1 wall=2026-11-29T00:00:00.000");
++}
++
++TEST(MemoryDiagnostics, LargeBufferLineBudget) {
++    gNow = Clock::time_point{} + std::chrono::hours(1);
++    MemoryDiagnostics d(&FakeNow);
++    uint64_t suppressed = 99;
++    for (unsigned i = 0; i < MemoryDiagnostics::kLargeLinesAtFirst; ++i) {
++        ASSERT_TRUE(d.takeLargeBufferLine(&suppressed));
++        EXPECT_EQ(suppressed, 0u);
++    }
++    EXPECT_FALSE(d.takeLargeBufferLine(&suppressed));
++    gNow += std::chrono::seconds(59);
++    EXPECT_FALSE(d.takeLargeBufferLine(&suppressed));
++    gNow += std::chrono::seconds(1);
++    EXPECT_TRUE(d.takeLargeBufferLine(&suppressed));
++    EXPECT_EQ(suppressed, 2u);
++    EXPECT_FALSE(d.takeLargeBufferLine(&suppressed));
++    gNow += std::chrono::minutes(1);
++    EXPECT_TRUE(d.takeLargeBufferLine(&suppressed));
++    EXPECT_EQ(suppressed, 1u);
++}
++
++// A fake stream with one packet of |size| bytes.
++class OnePacketStream : public IOStream {
++   public:
++    explicit OnePacketStream(uint32_t size) : IOStream(0), mData(size, 0) {
++        const uint32_t opcode = 20061;  // OP_vkCreatePipelineCache
++        std::memcpy(mData.data(), &opcode, 4);
++        std::memcpy(mData.data() + 4, &size, 4);
++    }
++    void* allocBuffer(size_t) override { return nullptr; }
++    int commitBuffer(size_t) override { return -1; }
++    int writeFully(const void*, size_t) override { return -1; }
++    const unsigned char* readFully(void*, size_t) override { return nullptr; }
++    void* getDmaForReading(uint64_t) override { return nullptr; }
++    void unlockDma(uint64_t) override {}
++
++   protected:
++    const unsigned char* readRaw(void* buf, size_t* inout_len) override {
++        const size_t n = std::min(*inout_len, mData.size() - mPos);
++        if (!n) return nullptr;
++        std::memcpy(buf, mData.data() + mPos, n);
++        mPos += n;
++        *inout_len = n;
++        return static_cast<const unsigned char*>(buf);
++    }
++    void onSave(gfxstream::Stream*) override {}
++    unsigned char* onLoad(gfxstream::Stream*) override { return nullptr; }
++
++   private:
++    std::vector<uint8_t> mData;
++    size_t mPos = 0;
++};
++
++// ReadBuffer keeps the global counters in step with its size.
++TEST(MemoryDiagnostics, ReadBufferCounters) {
++    auto& d = MemoryDiagnostics::get();
++    const int64_t bytesBefore = d.readBufBytes();
++    const uint64_t growsBefore = d.readBufLargeGrows();
++    {
++        ReadBuffer readBuf(128 * 1024, ReadBuffer::LargePackets::kShrink);
++        EXPECT_EQ(d.readBufBytes(), bytesBefore + 128 * 1024);
++        const uint32_t size = 12 * 1024 * 1024;
++        OnePacketStream stream(size);
++        ASSERT_GT(readBuf.getData(&stream, 8), 0);
++        ASSERT_GT(readBuf.getData(&stream, size), 0);
++        EXPECT_EQ(d.readBufBytes(), bytesBefore + static_cast<int64_t>(readBuf.size()));
++        EXPECT_EQ(d.readBufLargeGrows(), growsBefore + 1);
++        readBuf.consume(size);
++        readBuf.getData(&stream, 1);  // shrinks, then finds the stream empty
++        EXPECT_EQ(readBuf.size(), 128u * 1024);
++        EXPECT_EQ(d.readBufBytes(), bytesBefore + 128 * 1024);
++    }
++    EXPECT_EQ(d.readBufBytes(), bytesBefore);
++}
++
++}  // namespace
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/read_buffer.cpp b/host/read_buffer.cpp
+index 8880fa4..a79fb92 100644
+--- a/host/read_buffer.cpp
++++ b/host/read_buffer.cpp
+@@ -17,30 +17,152 @@
+ 
+ #include <assert.h>
+ #include <limits.h>
++#include <stdint.h>
+ #include <string.h>
+ 
+ #include <algorithm>
+ 
+ #include "gfxstream/common/logging.h"
++#include "gfxstream/system/System.h"
++#include "gfxstream/threads/Thread.h"
++#include "render-utils/memory_diagnostics.h"
+ 
+ namespace gfxstream {
+ namespace host {
++namespace {
+ 
+-ReadBuffer::ReadBuffer(size_t bufsize) {
++bool keepLargeFromEnvironment() {
++    static const bool keep =
++        gfxstream::base::getEnvironmentVariable("ANDROID_EMU_READBUF_KEEP_LARGE") == "1";
++    return keep;
++}
++
++size_t roundUpLarge(size_t size) {
++    const size_t r = ReadBuffer::kLargePacketRounding;
++    if (size > SIZE_MAX - (r - 1)) return size;
++    return (size + r - 1) / r * r;
++}
++
++}  // namespace
++
++ReadBuffer::ReadBuffer(size_t bufsize, LargePackets largePackets, NowUs nowUs)
++    : m_nowUs(nowUs ? nowUs : &gfxstream::base::getHighResTimeUs) {
+     m_size = bufsize;
+     m_buf = (unsigned char*)malloc(m_size);
+     m_validData = 0;
+     m_readPtr = m_buf;
++    m_normalSize = bufsize;
++    switch (largePackets) {
++        case LargePackets::kFromEnvironment:
++            m_keepLarge = keepLargeFromEnvironment();
++            break;
++        case LargePackets::kShrink:
++            m_keepLarge = false;
++            break;
++        case LargePackets::kKeep:
++            m_keepLarge = true;
++            break;
++    }
++    MemoryDiagnostics::get().readBufferResized(static_cast<int64_t>(m_size));
+ }
+ 
+ ReadBuffer::~ReadBuffer() {
+     free(m_buf);
++    MemoryDiagnostics::get().readBufferResized(-static_cast<int64_t>(m_size));
+ }
+ 
+ void ReadBuffer::setNeededFreeTailSize(size_t size) {
+     m_neededFreeTailSize = size;
+ }
+ 
++bool ReadBuffer::reallocate(size_t newSize, bool shrink) {
++    assert(newSize >= m_validData);
++    const auto new_buf = (unsigned char*)malloc(newSize);
++    if (!new_buf) {
++        if (!shrink) {
++            GFXSTREAM_ERROR("Failed to alloc %zu bytes for ReadBuffer\n", newSize);
++            return false;
++        }
++        // Keep using the large buffer and try again in kLargeHoldUs, instead
++        // of failing (and logging) on every getData() while memory is short.
++        if (!m_shrinkFailureLogged) {
++            m_shrinkFailureLogged = true;
++            GFXSTREAM_WARNING("MAS: readbuf cannot alloc %zu bytes to shrink to, keeping %zu",
++                              newSize, m_size);
++        }
++        m_holdUntilUs = m_nowUs() + kLargeHoldUs;
++        return false;
++    }
++    // One line (rate limited) when the buffer grows past, or comes back from,
++    // the large size. The unconsumed data starts with the next packet header.
++    auto& diagnostics = MemoryDiagnostics::get();
++    const bool grow = newSize > m_size;
++    if ((grow ? newSize : m_size) > MemoryDiagnostics::kLargeBufferBytes) {
++        if (grow) diagnostics.readBufferLargeGrow();
++        uint32_t opcode = 0, packetSize = 0;
++        if (m_validData >= 4) memcpy(&opcode, m_readPtr, 4);
++        if (m_validData >= 8) memcpy(&packetSize, m_readPtr + 4, 4);
++        uint64_t suppressed = 0;
++        if (diagnostics.takeLargeBufferLine(&suppressed)) {
++            GFXSTREAM_INFO(
++                "MAS: readbuf %s tid=%lu opcode=%u packetBytes=%u size=%zu->%zu valid=%zu "
++                "suppressed=%llu",
++                grow ? "grow" : "shrink", gfxstream::base::getCurrentThreadId(), opcode,
++                packetSize, m_size, newSize, m_validData,
++                static_cast<unsigned long long>(suppressed));
++        }
++    }
++    memcpy(new_buf, m_readPtr, m_validData);
++    free(m_buf);
++    diagnostics.readBufferResized(static_cast<int64_t>(newSize) - static_cast<int64_t>(m_size));
++    m_buf = new_buf;
++    m_readPtr = m_buf;
++    m_size = newSize;
++    return true;
++}
++
++size_t ReadBuffer::growSize(size_t needed, size_t minSizeToRead, bool* normal) {
++    *normal = false;
++    // The old rule: make sure we can fit at least two of the requested
++    // packets into the new buffer to minimize the reallocations and
++    // memmove()-ing stuff around.
++    size_t doubled = std::max(2 * minSizeToRead + m_validData, 2 * m_size);
++    if (minSizeToRead > SIZE_MAX / 4 || m_size > SIZE_MAX / 2) {  // overflow check
++        doubled = needed;
++    }
++    doubled = std::max(doubled, needed);
++    if (m_keepLarge) {
++        return doubled;
++    }
++    if (doubled <= kLargePacketThreshold) {
++        *normal = true;
++        return doubled;
++    }
++    if (needed <= kLargePacketThreshold) {
++        *normal = true;
++        return kLargePacketThreshold;
++    }
++    // A large packet: just enough for it. m_normalSize stays, the buffer goes
++    // back to it once the packet has been consumed.
++    return roundUpLarge(needed);
++}
++
++void ReadBuffer::noteLargePacket() {
++    const uint64_t now = m_nowUs();
++    if (m_haveLastLarge && now - m_lastLargeUs < kLargeHoldUs) {
++        m_holdUntilUs = now + kLargeHoldUs;
++    }
++    m_haveLastLarge = true;
++    m_lastLargeUs = now;
++}
++
++bool ReadBuffer::holdingLarge() {
++    if (!m_holdUntilUs) return false;
++    if (m_nowUs() < m_holdUntilUs) return true;
++    m_holdUntilUs = 0;
++    return false;
++}
++
+ int ReadBuffer::getData(IOStream* stream, size_t minSize) {
+     assert(stream);
+     assert(minSize > m_validData);
+@@ -49,36 +171,68 @@ int ReadBuffer::getData(IOStream* stream, size_t minSize) {
+     const size_t neededFreeTailThisTime =
+         std::max(minSizeToRead,
+                  m_neededFreeTailSize);
++    // What the buffer has to hold: the unconsumed data plus the free tail.
++    const size_t needed = m_validData + neededFreeTailThisTime;
++    if (needed < m_validData) {
++        GFXSTREAM_ERROR("ReadBuffer: size overflow (%zu + %zu)\n", m_validData,
++                        neededFreeTailThisTime);
++        return -1;
++    }
++
++    // A large packet at the read pointer. The decoders consume nothing while
++    // the packet at the read pointer is incomplete, so the calls for the rest
++    // of a packet that arrives in pieces do not count as packets of their own.
++    if (!m_keepLarge && needed > kLargePacketThreshold && !m_largeInProgress) {
++        m_largeInProgress = true;
++        noteLargePacket();
++    }
++
++    // Give back a buffer that was grown for a large packet, unless large
++    // packets keep coming (holdingLarge()). Everything before m_readPtr has
++    // been consumed, so the large packet is done with as soon as the data
++    // still needed fits in the normal size. Decoders must not keep pointers
++    // into the buffer once getData() is called: the unconsumed data has
++    // always been moved further down (memmove to the front, or into a new
++    // buffer), and here the old buffer is also freed.
++    if (!m_keepLarge && m_size > m_normalSize && !holdingLarge()) {
++        size_t target = 0;
++        bool normal = true;
++        if (needed <= m_normalSize) {
++            target = m_normalSize;
++        } else if (needed <= kLargePacketThreshold) {
++            // A medium packet right after the large one: the size the normal
++            // growth would give it.
++            target = std::min(kLargePacketThreshold, std::max(2 * needed, 2 * m_normalSize));
++        } else if (m_size / 2 >= roundUpLarge(needed)) {
++            // Still a large packet, but much smaller than the buffer.
++            target = roundUpLarge(needed);
++            normal = false;
++        }
++        // On failure the large buffer is kept and used as it is.
++        if (target && target < m_size && reallocate(target, /*shrink=*/true) && normal) {
++            m_normalSize = target;
++        }
++    }
+ 
+     size_t maxSizeToRead;
+     const size_t freeTailSize = m_buf + m_size - (m_readPtr + m_validData);
+     if (freeTailSize >= neededFreeTailThisTime) {
+         maxSizeToRead = freeTailSize;
+     } else {
+-        if (freeTailSize + (m_readPtr - m_buf) >= neededFreeTailThisTime) {
++        if (m_size >= needed) {
+             // There's some gap in the beginning, if we move the data over it
+             // that's going to be enough.
+             memmove(m_buf, m_readPtr, m_validData);
+         } else {
+             // Not enough space even with moving, reallocate.
+-            // Note: make sure we can fit at least two of the requested packets
+-            //  into the new buffer to minimize the reallocations and
+-            //  memmove()-ing stuff around.
+-          size_t new_size = std::max(2 * minSizeToRead + m_validData, 2 * m_size);
+-          if (new_size < m_size) {  // overflow check
+-                new_size = INT_MAX;
+-            }
+-
+-            const auto new_buf = (unsigned char*)malloc(new_size);
+-            if (!new_buf) {
+-                GFXSTREAM_ERROR("Failed to alloc %zu bytes for ReadBuffer\n", new_size);
++            bool normal = false;
++            const size_t target = growSize(needed, minSizeToRead, &normal);
++            if (!reallocate(target, /*shrink=*/false)) {
+                 return -1;
+             }
+-
+-            memcpy(new_buf, m_readPtr, m_validData);
+-            free(m_buf);
+-            m_buf = new_buf;
+-            m_size = new_size;
++            if (normal) {
++                m_normalSize = target;
++            }
+         }
+         // We can read more now, let's request it in case all data is ready
+         // for reading.
+@@ -110,6 +264,7 @@ void ReadBuffer::consume(size_t amount) {
+     assert(amount <= m_validData);
+     m_validData -= amount;
+     m_readPtr += amount;
++    m_largeInProgress = false;
+ }
+ 
+ void ReadBuffer::onSave(gfxstream::Stream* stream) {
+@@ -121,6 +276,8 @@ void ReadBuffer::onSave(gfxstream::Stream* stream) {
+ void ReadBuffer::onLoad(gfxstream::Stream* stream) {
+     const auto size = stream->getBe32();
+     if (size > m_size) {
++        MemoryDiagnostics::get().readBufferResized(static_cast<int64_t>(size) -
++                                                   static_cast<int64_t>(m_size));
+         m_size = size;
+         free(m_buf);
+         m_buf = (unsigned char*)malloc(m_size);
+diff --git a/host/read_buffer.h b/host/read_buffer.h
+index 1534678..9e8c8f6 100644
+--- a/host/read_buffer.h
++++ b/host/read_buffer.h
+@@ -15,32 +15,98 @@
+ */
+ #pragma once
+ 
++#include <stdint.h>
++
+ #include "render-utils/stream.h"
+ #include "gfxstream/host/iostream.h"
+ 
+ namespace gfxstream {
+ namespace host {
+ 
++// MAS local (ModAVD/ModAVD#254): buffer growth for large packets.
++//
++// Up to kLargePacketThreshold the buffer grows as before (to at least twice
++// the packet and twice its old size) and keeps that size. A packet that needs
++// more gets a buffer just big enough for it (rounded up to 64 KiB) instead of
++// twice its size, and once it has been consumed the buffer goes back to the
++// size it had before (the next getData() whose data fits in that size).
++// A 123 MB vkCreatePipelineCache packet used to leave a 246 MB buffer behind
++// for the life of the render thread.
++//
++// Large packets that keep coming (the next one within kLargeHoldUs of the
++// previous one, for example a big command buffer every frame) keep the large
++// buffer instead: it goes back to the normal size only once no large packet
++// has come for kLargeHoldUs. A single large packet is still given back at the
++// next getData().
++//
++// ANDROID_EMU_READBUF_KEEP_LARGE=1 restores the old growth (twice, never
++// shrinks).
+ class ReadBuffer {
+ public:
+-    explicit ReadBuffer(size_t bufSize);
++    static constexpr size_t kLargePacketThreshold = 8 * 1024 * 1024;
++    static constexpr size_t kLargePacketRounding = 64 * 1024;
++    // A large packet within this time of the previous one keeps the large
++    // buffer for this time after it.
++    static constexpr uint64_t kLargeHoldUs = 2 * 1000 * 1000;
++
++    enum class LargePackets {
++        kFromEnvironment,  // shrink, unless ANDROID_EMU_READBUF_KEEP_LARGE=1
++        kShrink,
++        kKeep,  // old behaviour
++    };
++
++    // Monotonic clock in microseconds; gfxstream::base::getHighResTimeUs if
++    // null (tests pass a fake one).
++    using NowUs = uint64_t (*)();
++
++    explicit ReadBuffer(size_t bufSize, LargePackets largePackets = LargePackets::kFromEnvironment,
++                        NowUs nowUs = nullptr);
+     ~ReadBuffer();
+ 
+     void setNeededFreeTailSize(size_t size);
+-    int getData(IOStream *stream, size_t minSize); // get fresh data from the stream
++    // Gets fresh data from the stream. Moves the unconsumed data (to the
++    // front, or into a new buffer) and may free the old buffer, so pointers
++    // from buf() must not be used once this is called again.
++    int getData(IOStream *stream, size_t minSize);
+     unsigned char *buf() { return m_readPtr; } // return the next read location
+     size_t validData() const { return m_validData; } // return the amount of valid data in readptr
+     void consume(size_t amount); // notify that 'amount' data has been consumed;
++    size_t size() const { return m_size; }  // bytes allocated
+ 
+     void onLoad(gfxstream::Stream* stream);
+     void onSave(gfxstream::Stream* stream);
+ private:
++    // Moves the unconsumed data into a new buffer of |newSize| bytes.
++    // |shrink|: giving back a large buffer (a failure is not an error).
++    bool reallocate(size_t newSize, bool shrink);
++    // The size to grow to when the buffer has to hold |needed| bytes.
++    // |normal| is set when that size becomes the normal size once allocated.
++    size_t growSize(size_t needed, size_t minSizeToRead, bool* normal);
++    // A large packet (not seen before) is at the read pointer.
++    void noteLargePacket();
++    // Whether the large buffer is to be kept for now.
++    bool holdingLarge();
++
+     unsigned char *m_buf;
+     unsigned char *m_readPtr;
+     size_t m_size;
+     size_t m_validData;
+ 
+     size_t m_neededFreeTailSize = 0;
++
++    // The size the buffer goes back to after a large packet: the initial size,
++    // or what the normal growth made of it (at most kLargePacketThreshold).
++    size_t m_normalSize;
++    bool m_keepLarge;
++
++    NowUs m_nowUs;
++    // The large packet at the read pointer has been noted (until consume()).
++    bool m_largeInProgress = false;
++    bool m_haveLastLarge = false;
++    uint64_t m_lastLargeUs = 0;
++    // Keep the large buffer until then; 0 when not holding.
++    uint64_t m_holdUntilUs = 0;
++    bool m_shrinkFailureLogged = false;
+ };
+ 
+ }  // namespace host
+diff --git a/host/read_buffer_unittest.cpp b/host/read_buffer_unittest.cpp
+new file mode 100644
+index 0000000..f8bc3c2
+--- /dev/null
++++ b/host/read_buffer_unittest.cpp
+@@ -0,0 +1,409 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Tests for ReadBuffer's growth and shrinking around large packets
++// (ModAVD/ModAVD#254), driven by a copy of RenderThread::main()'s read loop
++// against a fake stream. Every packet is checked byte for byte when it is
++// "decoded", so data lost or moved wrongly by a shrink shows up as a mismatch.
++
++#include <gtest/gtest.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "read_buffer.h"
++#include "render-utils/memory_diagnostics.h"
++
++namespace gfxstream {
++namespace host {
++namespace {
++
++constexpr size_t kDefaultSize = 128 * 1024;  // RenderThread's kStreamBufferSize
++constexpr size_t kMiB = 1024 * 1024;
++
++// Fake clock for the large-packet hold; RunLoop() advances it per packet.
++uint64_t gFakeNowUs = 0;
++uint64_t FakeNowUs() { return gFakeNowUs; }
++
++uint8_t PatternByte(uint32_t packet, size_t i) {
++    return static_cast<uint8_t>((i * 31 + packet * 7) % 251);
++}
++
++// Packets as the guest encoder writes them: opcode, total size, payload.
++std::vector<uint8_t> MakeStream(const std::vector<uint32_t>& sizes) {
++    std::vector<uint8_t> out;
++    for (uint32_t p = 0; p < sizes.size(); ++p) {
++        const uint32_t size = sizes[p];
++        const uint32_t opcode = 20000 + p;
++        const size_t base = out.size();
++        out.resize(base + size);
++        std::memcpy(&out[base], &opcode, 4);
++        std::memcpy(&out[base + 4], &size, 4);
++        for (size_t i = 8; i < size; ++i) out[base + i] = PatternByte(p, i);
++    }
++    return out;
++}
++
++// Hands out the data in chunks of at most |chunk| bytes. read() returns 0 once
++// at each offset in |stalls| (as a ring stream with no data yet would), and at
++// the end.
++class FakeStream : public IOStream {
++   public:
++    FakeStream(std::vector<uint8_t> data, size_t chunk, std::vector<size_t> stalls = {})
++        : IOStream(0), mData(std::move(data)), mChunk(chunk), mStalls(std::move(stalls)) {}
++
++    void* allocBuffer(size_t) override { return nullptr; }
++    int commitBuffer(size_t) override { return -1; }
++    int writeFully(const void*, size_t) override { return -1; }
++    const unsigned char* readFully(void*, size_t) override { return nullptr; }
++    void* getDmaForReading(uint64_t) override { return nullptr; }
++    void unlockDma(uint64_t) override {}
++    bool drained() const { return mPos == mData.size(); }
++
++   protected:
++    const unsigned char* readRaw(void* buf, size_t* inout_len) override {
++        if (!mStalls.empty() && mStalls.front() == mPos) {
++            mStalls.erase(mStalls.begin());
++            return nullptr;
++        }
++        size_t n = std::min({*inout_len, mChunk, mData.size() - mPos});
++        if (!mStalls.empty()) n = std::min(n, mStalls.front() - mPos);
++        if (n == 0) return nullptr;
++        std::memcpy(buf, &mData[mPos], n);
++        mPos += n;
++        *inout_len = n;
++        return static_cast<const unsigned char*>(buf);
++    }
++    void onSave(gfxstream::Stream*) override {}
++    unsigned char* onLoad(gfxstream::Stream*) override { return nullptr; }
++
++   private:
++    std::vector<uint8_t> mData;
++    size_t mChunk;
++    std::vector<size_t> mStalls;
++    size_t mPos = 0;
++};
++
++struct Decoded {
++    uint32_t size;
++    size_t bufferSizeAtDecode;
++};
++
++struct LoopResult {
++    std::vector<Decoded> packets;
++    size_t maxBufferSize = 0;
++    size_t finalBufferSize = 0;
++    bool contentsOk = true;
++};
++
++// RenderThread::main()'s loop: read until a whole packet is there, decode
++// (check and consume) every complete packet, repeat until the stream is dry.
++// The fake clock advances |usPerPacket| after each packet.
++LoopResult RunLoop(ReadBuffer& readBuf, FakeStream& stream, size_t expectedPackets,
++                   uint64_t usPerPacket = 0) {
++    LoopResult r;
++    bool anyProgress = false;
++    while (r.packets.size() < expectedPackets) {
++        uint32_t packetSize;
++        if (readBuf.validData() >= 8) {
++            std::memcpy(&packetSize, readBuf.buf() + 4, sizeof(uint32_t));
++        } else {
++            packetSize = 8;
++        }
++        if (!anyProgress) {
++            packetSize = std::max(packetSize, static_cast<uint32_t>(readBuf.validData() + 1));
++        }
++        if (packetSize > readBuf.validData()) {
++            const int stat = readBuf.getData(&stream, packetSize);
++            r.maxBufferSize = std::max(r.maxBufferSize, readBuf.size());
++            if (stat <= 0) {
++                if (stream.drained()) break;
++                continue;  // a stall: try again, as the render thread would
++            }
++        }
++        anyProgress = false;
++        while (readBuf.validData() >= 8) {
++            uint32_t opcode, size;
++            std::memcpy(&opcode, readBuf.buf(), 4);
++            std::memcpy(&size, readBuf.buf() + 4, 4);
++            if (size > readBuf.validData()) break;
++            const uint32_t p = opcode - 20000;
++            if (p != r.packets.size()) r.contentsOk = false;
++            for (size_t i = 8; i < size && r.contentsOk; ++i) {
++                if (readBuf.buf()[i] != PatternByte(p, i)) r.contentsOk = false;
++            }
++            r.packets.push_back({size, readBuf.size()});
++            readBuf.consume(size);
++            gFakeNowUs += usPerPacket;
++            anyProgress = true;
++        }
++    }
++    // The render thread then goes back to getData() and waits for more; a
++    // shrink happens before that wait.
++    if (r.packets.size() == expectedPackets) {
++        readBuf.getData(&stream, readBuf.validData() + 1);
++    }
++    r.finalBufferSize = readBuf.size();
++    return r;
++}
++
++size_t RoundUp64K(size_t size) { return (size + 65535) / 65536 * 65536; }
++
++TEST(ReadBuffer, SmallPacketsKeepDefaultSize) {
++    std::vector<uint32_t> sizes;
++    for (int i = 0; i < 2000; ++i) sizes.push_back(16 + (i * 37) % 4000);
++    FakeStream stream(MakeStream(sizes), 4096);
++    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink);
++    const auto r = RunLoop(readBuf, stream, sizes.size());
++    EXPECT_TRUE(r.contentsOk);
++    EXPECT_EQ(r.packets.size(), sizes.size());
++    EXPECT_EQ(r.maxBufferSize, kDefaultSize);
++    EXPECT_EQ(r.finalBufferSize, kDefaultSize);
++}
++
++// The vkCreatePipelineCache case: one huge packet among small ones.
++TEST(ReadBuffer, LargePacketGetsJustEnoughAndShrinksAfterwards) {
++    const uint32_t large = 20 * kMiB + 12345;
++    for (size_t chunk : {size_t(4096), size_t(256 * 1024), SIZE_MAX}) {
++        SCOPED_TRACE(chunk);
++        const std::vector<uint32_t> sizes = {64, 200, large, 64, 300, 5000, 64};
++        FakeStream stream(MakeStream(sizes), chunk);
++        ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink);
++        const auto r = RunLoop(readBuf, stream, sizes.size());
++        EXPECT_TRUE(r.contentsOk);
++        ASSERT_EQ(r.packets.size(), sizes.size());
++        EXPECT_EQ(r.packets[2].bufferSizeAtDecode, RoundUp64K(large));
++        EXPECT_EQ(r.maxBufferSize, RoundUp64K(large));
++        // Small packets that came in with the tail of the large one are
++        // decoded from the large buffer; after that it is back to the default.
++        EXPECT_EQ(r.finalBufferSize, kDefaultSize);
++    }
++}
++
++// Data that came in with the large packet but is not consumed yet survives
++// the shrink (the whole stream arrives in one read).
++TEST(ReadBuffer, UnconsumedDataSurvivesShrink) {
++    const uint32_t large = 9 * kMiB + 1000;  // 64 KiB - 1000 of slack
++    std::vector<uint32_t> sizes = {large};
++    for (int i = 0; i < 200; ++i) sizes.push_back(8 + i * 3);
++    FakeStream stream(MakeStream(sizes), SIZE_MAX);
++    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink);
++    const auto r = RunLoop(readBuf, stream, sizes.size());
++    EXPECT_TRUE(r.contentsOk);
++    ASSERT_EQ(r.packets.size(), sizes.size());
++    EXPECT_EQ(r.finalBufferSize, kDefaultSize);
++}
++
++// Up to the threshold the growth is the old one (at least twice the packet)
++// and the buffer keeps that size.
++TEST(ReadBuffer, MediumPacketsKeepOldGrowth) {
++    std::vector<uint32_t> sizes = {64, 1 * kMiB, 64, 64, 1 * kMiB, 64};
++    FakeStream stream(MakeStream(sizes), 64 * 1024);
++    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink);
++    const auto r = RunLoop(readBuf, stream, sizes.size());
++    EXPECT_TRUE(r.contentsOk);
++    ASSERT_EQ(r.packets.size(), sizes.size());
++    EXPECT_GE(r.packets[1].bufferSizeAtDecode, 2 * kMiB - kDefaultSize);
++    EXPECT_LE(r.maxBufferSize, ReadBuffer::kLargePacketThreshold);
++    EXPECT_EQ(r.finalBufferSize, r.packets[1].bufferSizeAtDecode);
++    EXPECT_EQ(r.packets[4].bufferSizeAtDecode, r.packets[1].bufferSizeAtDecode);
++}
++
++// A packet over half the threshold (twice of it would be over) gets the
++// threshold, which then is the normal size.
++TEST(ReadBuffer, PacketNearThresholdGetsThreshold) {
++    std::vector<uint32_t> sizes = {64, 6 * kMiB, 64};
++    FakeStream stream(MakeStream(sizes), 64 * 1024);
++    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink);
++    const auto r = RunLoop(readBuf, stream, sizes.size());
++    EXPECT_TRUE(r.contentsOk);
++    ASSERT_EQ(r.packets.size(), sizes.size());
++    EXPECT_EQ(r.packets[1].bufferSizeAtDecode, ReadBuffer::kLargePacketThreshold);
++    EXPECT_EQ(r.finalBufferSize, ReadBuffer::kLargePacketThreshold);
++}
++
++// After a large packet, a medium one gets what the normal growth gives it,
++// not the large buffer, and that is the normal size from then on. The slack
++// after the large packet holds the medium packet's header, so the shrink
++// already knows its size.
++TEST(ReadBuffer, MediumPacketAfterLargeOne) {
++    std::vector<uint32_t> sizes = {64, 30 * kMiB - 1000, 1 * kMiB, 64, 64};
++    FakeStream stream(MakeStream(sizes), 64 * 1024);
++    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink);
++    const auto r = RunLoop(readBuf, stream, sizes.size());
++    EXPECT_TRUE(r.contentsOk);
++    ASSERT_EQ(r.packets.size(), sizes.size());
++    EXPECT_GE(r.packets[2].bufferSizeAtDecode, 1 * kMiB);
++    EXPECT_LE(r.packets[2].bufferSizeAtDecode, 2 * kMiB);
++    EXPECT_EQ(r.finalBufferSize, r.packets[2].bufferSizeAtDecode);
++}
++
++// Large packets back to back (within the hold time) reuse the buffer when the
++// next one fits, also a much smaller one; the buffer goes back to the default
++// once no large packet has come for the hold time. The slack left by rounding
++// up holds the next header, so getData() knows the next size.
++TEST(ReadBuffer, LargePacketsBackToBack) {
++    std::vector<uint32_t> sizes = {40 * kMiB - 1000, 40 * kMiB - 100, 10 * kMiB, 64};
++    FakeStream stream(MakeStream(sizes), 1 * kMiB);
++    gFakeNowUs = 1000;
++    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink, FakeNowUs);
++    const auto r = RunLoop(readBuf, stream, sizes.size(), 1000);
++    EXPECT_TRUE(r.contentsOk);
++    ASSERT_EQ(r.packets.size(), sizes.size());
++    EXPECT_EQ(r.packets[0].bufferSizeAtDecode, 40 * kMiB);
++    EXPECT_EQ(r.packets[1].bufferSizeAtDecode, 40 * kMiB);
++    EXPECT_EQ(r.packets[2].bufferSizeAtDecode, 40 * kMiB);
++    EXPECT_EQ(r.finalBufferSize, 40 * kMiB);
++    // Still held just before the hold time is over, given back after it.
++    gFakeNowUs += ReadBuffer::kLargeHoldUs - 4000;
++    readBuf.getData(&stream, readBuf.validData() + 1);
++    EXPECT_EQ(readBuf.size(), 40 * kMiB);
++    gFakeNowUs += 4000;
++    readBuf.getData(&stream, readBuf.validData() + 1);
++    EXPECT_EQ(readBuf.size(), kDefaultSize);
++}
++
++// Large packets further apart than the hold time are each given back at
++// once, and a much smaller large packet gets a smaller buffer.
++TEST(ReadBuffer, LargePacketsFarApart) {
++    std::vector<uint32_t> sizes = {40 * kMiB - 1000, 40 * kMiB - 100, 10 * kMiB, 64};
++    FakeStream stream(MakeStream(sizes), 1 * kMiB);
++    gFakeNowUs = 1000;
++    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink, FakeNowUs);
++    const auto r = RunLoop(readBuf, stream, sizes.size(), ReadBuffer::kLargeHoldUs + 1);
++    EXPECT_TRUE(r.contentsOk);
++    ASSERT_EQ(r.packets.size(), sizes.size());
++    EXPECT_EQ(r.packets[0].bufferSizeAtDecode, 40 * kMiB);
++    EXPECT_EQ(r.packets[1].bufferSizeAtDecode, 40 * kMiB);
++    EXPECT_EQ(r.packets[2].bufferSizeAtDecode, 10 * kMiB);
++    EXPECT_EQ(r.finalBufferSize, kDefaultSize);
++}
++
++// A large packet every "frame" among small ones (the per-frame command buffer
++// case, ModAVD/ModAVD#254 review P2-1): from the second one on the large
++// buffer is kept, so there are only two large allocations in all; it is given
++// back once the large packets stop for the hold time.
++std::vector<uint32_t> FrameSizes(int frames, uint32_t large) {
++    std::vector<uint32_t> sizes;
++    for (int f = 0; f < frames; ++f) {
++        sizes.push_back(large);
++        for (int i = 0; i < 20; ++i) sizes.push_back(64 + 16 * i);
++    }
++    sizes.push_back(64);
++    return sizes;
++}
++
++TEST(ReadBuffer, RepeatedLargePacketsKeepTheBuffer) {
++    // 21 packets a frame, 1 ms each: a large packet every 21 ms; 75 ms each:
++    // every 1.575 s, so the hold has to be renewed by every large packet.
++    for (uint64_t usPerPacket : {uint64_t(1000), uint64_t(75000)}) {
++        SCOPED_TRACE(usPerPacket);
++        const uint32_t large = 10 * kMiB + 4321;
++        const auto sizes = FrameSizes(10, large);
++        FakeStream stream(MakeStream(sizes), 4096);
++        gFakeNowUs = 1000;
++        ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink, FakeNowUs);
++        const uint64_t growsBefore = MemoryDiagnostics::get().readBufLargeGrows();
++        const auto r = RunLoop(readBuf, stream, sizes.size(), usPerPacket);
++        EXPECT_TRUE(r.contentsOk);
++        ASSERT_EQ(r.packets.size(), sizes.size());
++        EXPECT_EQ(MemoryDiagnostics::get().readBufLargeGrows() - growsBefore, 2u);
++        // The last small packet of the first frame is decoded from the default
++        // buffer (the first large packet alone is given back), the last one of
++        // every later frame from the kept large buffer.
++        EXPECT_EQ(r.packets[20].bufferSizeAtDecode, kDefaultSize);
++        for (size_t f = 1; f < 10; ++f) {
++            SCOPED_TRACE(f);
++            EXPECT_EQ(r.packets[f * 21].bufferSizeAtDecode, RoundUp64K(large));
++            EXPECT_EQ(r.packets[f * 21 + 20].bufferSizeAtDecode, RoundUp64K(large));
++        }
++        EXPECT_EQ(r.finalBufferSize, RoundUp64K(large));
++        gFakeNowUs += ReadBuffer::kLargeHoldUs;
++        readBuf.getData(&stream, readBuf.validData() + 1);
++        EXPECT_EQ(readBuf.size(), kDefaultSize);
++    }
++}
++
++// The same with the large packets more than the hold time apart: every one is
++// given back, as without the hold.
++TEST(ReadBuffer, LargePacketsEveryFewSecondsAreGivenBack) {
++    const uint32_t large = 10 * kMiB + 4321;
++    const auto sizes = FrameSizes(5, large);
++    FakeStream stream(MakeStream(sizes), 4096);
++    gFakeNowUs = 1000;
++    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink, FakeNowUs);
++    const uint64_t growsBefore = MemoryDiagnostics::get().readBufLargeGrows();
++    // 21 packets a frame, 100 ms each: a large packet every 2.1 s.
++    const auto r = RunLoop(readBuf, stream, sizes.size(), 100 * 1000);
++    EXPECT_TRUE(r.contentsOk);
++    ASSERT_EQ(r.packets.size(), sizes.size());
++    EXPECT_EQ(MemoryDiagnostics::get().readBufLargeGrows() - growsBefore, 5u);
++    for (size_t f = 0; f < 5; ++f) {
++        EXPECT_EQ(r.packets[f * 21 + 20].bufferSizeAtDecode, kDefaultSize);
++    }
++    EXPECT_EQ(r.finalBufferSize, kDefaultSize);
++}
++
++// A large packet that arrives in many pieces counts once: it does not start
++// the hold by itself.
++TEST(ReadBuffer, PiecesOfOneLargePacketCountOnce) {
++    const uint32_t large = 16 * kMiB;
++    std::vector<uint32_t> sizes = {64, large, 64};
++    const size_t start = 64;
++    std::vector<size_t> stalls;
++    for (size_t at = start + 100; at < start + large; at += 1 * kMiB) stalls.push_back(at);
++    FakeStream stream(MakeStream(sizes), 512 * 1024, stalls);
++    gFakeNowUs = 1000;
++    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink, FakeNowUs);
++    const auto r = RunLoop(readBuf, stream, sizes.size(), 10);
++    EXPECT_TRUE(r.contentsOk);
++    ASSERT_EQ(r.packets.size(), sizes.size());
++    EXPECT_EQ(r.packets[1].bufferSizeAtDecode, RoundUp64K(large));
++    EXPECT_EQ(r.finalBufferSize, kDefaultSize);
++}
++
++// A large packet that arrives in pieces (the stream runs dry in between, so
++// getData() returns early) is not shrunk away before it is complete.
++TEST(ReadBuffer, NoShrinkWhileLargePacketIsIncomplete) {
++    const uint32_t large = 16 * kMiB;
++    std::vector<uint32_t> sizes = {64, large, 64};
++    const size_t start = 64;
++    FakeStream stream(MakeStream(sizes), 512 * 1024,
++                      {start + 4, start + 100, start + 3 * kMiB, start + 12 * kMiB});
++    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink);
++    const auto r = RunLoop(readBuf, stream, sizes.size());
++    EXPECT_TRUE(r.contentsOk);
++    ASSERT_EQ(r.packets.size(), sizes.size());
++    EXPECT_EQ(r.packets[1].bufferSizeAtDecode, RoundUp64K(large));
++    EXPECT_EQ(r.finalBufferSize, kDefaultSize);
++}
++
++// ANDROID_EMU_READBUF_KEEP_LARGE=1: twice the packet, kept.
++TEST(ReadBuffer, KeepModeIsTheOldBehaviour) {
++    const uint32_t large = 20 * kMiB;
++    std::vector<uint32_t> sizes = {64, large, 64, 64};
++    FakeStream stream(MakeStream(sizes), 256 * 1024);
++    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kKeep);
++    const auto r = RunLoop(readBuf, stream, sizes.size());
++    EXPECT_TRUE(r.contentsOk);
++    ASSERT_EQ(r.packets.size(), sizes.size());
++    EXPECT_GE(r.packets[1].bufferSizeAtDecode, 2 * size_t(large) - kDefaultSize);
++    EXPECT_EQ(r.finalBufferSize, r.packets[1].bufferSizeAtDecode);
++}
++
++}  // namespace
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 3c32208..c22ca42 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -11880,6 +11880,8 @@ class VkDecoderGlobalState::Impl {
+         VulkanMemReadingStream* readStream = readstream_VkCommandBuffer(boxed_commandBuffer);
+         subDecode(readStream, vk, apiCallHandle, boxed_commandBuffer.value(), commandBuffer, dataSize,
+                   pData, context);
++        // MAS local (ModAVD/ModAVD#254): subDecode() frees the pool itself.
++        readStream->accountPool();
+     }
+ 
+     void on_vkQueueFlushCommandsFromAuxMemoryGOOGLE(gfxstream::base::BumpPool* pool,
+diff --git a/host/vulkan/vulkan_stream.cpp b/host/vulkan/vulkan_stream.cpp
+index 9a98caa..a1fe629 100644
+--- a/host/vulkan/vulkan_stream.cpp
++++ b/host/vulkan/vulkan_stream.cpp
+@@ -20,6 +20,9 @@
+ 
+ #include "gfxstream/host/iostream.h"
+ #include "gfxstream/BumpPool.h"
++#include "gfxstream/common/logging.h"
++#include "gfxstream/threads/Thread.h"
++#include "render-utils/memory_diagnostics.h"
+ 
+ namespace gfxstream {
+ namespace host {
+@@ -37,9 +40,13 @@ VulkanStream::VulkanStream(IOStream* stream, const gfxstream::host::FeatureSet&
+     if (features.VulkanShaderFloat16Int8.enabled()) {
+         mFeatureBits |= VULKAN_STREAM_FEATURE_SHADER_FLOAT16_INT8_BIT;
+     }
++    mCountedPoolBytes = mPool.heldBytes();
++    host::MemoryDiagnostics::get().vkPoolResized(static_cast<int64_t>(mCountedPoolBytes));
+ }
+ 
+-VulkanStream::~VulkanStream() = default;
++VulkanStream::~VulkanStream() {
++    host::MemoryDiagnostics::get().vkPoolResized(-static_cast<int64_t>(mCountedPoolBytes));
++}
+ 
+ void VulkanStream::setStream(IOStream* stream) { mStream = stream; }
+ 
+@@ -159,7 +166,43 @@ void VulkanStream::commitWrite() {
+     mWritePos = 0;
+ }
+ 
+-void VulkanStream::clearPool() { mPool.freeAll(); }
++// MAS local (ModAVD/ModAVD#254): counts the pool storage and allocations that
++// went past the pool, and logs (rate limited) when either is over 8 MB, with
++// the opcode of the packet that was just decoded.
++void VulkanStream::clearPool() {
++    const size_t before = mPool.storageBytes();
++    const size_t largeAllocs = mPool.largeAllocsThisGeneration();
++    const size_t largeBytes = mPool.largeBytesThisGeneration();
++    mPool.freeAll();
++    const size_t after = mPool.storageBytes();
++    accountPool();
++    if (after == before && !largeAllocs) return;
++
++    auto& diagnostics = host::MemoryDiagnostics::get();
++    for (size_t i = 0; i < largeAllocs; ++i) diagnostics.vkPoolLargeAlloc();
++    const bool bigStorage = after > before && after > host::MemoryDiagnostics::kLargeBufferBytes;
++    if (!bigStorage && !largeAllocs) return;
++    uint64_t suppressed = 0;
++    if (diagnostics.takeLargeBufferLine(&suppressed)) {
++        GFXSTREAM_INFO(
++            "MAS: vk-pool %s tid=%lu opcode=%u storage=%zu->%zu largeAllocs=%zu largeBytes=%zu "
++            "kept=%zu suppressed=%llu",
++            bigStorage ? "grow" : "large-alloc", gfxstream::base::getCurrentThreadId(), mOpcode,
++            before, after, largeAllocs, largeBytes, mPool.spareBytes(),
++            static_cast<unsigned long long>(suppressed));
++    }
++}
++
++// The pool's storage and kept large block in the statistics, as they are now.
++void VulkanStream::accountPool() {
++    const size_t held = mPool.heldBytes();
++    if (held == mCountedPoolBytes) return;
++    host::MemoryDiagnostics::get().vkPoolResized(static_cast<int64_t>(held) -
++                                                 static_cast<int64_t>(mCountedPoolBytes));
++    mCountedPoolBytes = held;
++}
++
++void VulkanStream::setOpcode(uint32_t opcode) { mOpcode = opcode; }
+ 
+ void VulkanStream::setHandleMapping(VulkanHandleMapping* mapping) {
+     mCurrentHandleMapping = mapping;
+diff --git a/host/vulkan/vulkan_stream.h b/host/vulkan/vulkan_stream.h
+index 61095ce..36344a6 100644
+--- a/host/vulkan/vulkan_stream.h
++++ b/host/vulkan/vulkan_stream.h
+@@ -69,6 +69,13 @@ class VulkanStream : public gfxstream::StreamWithErrorLogger {
+     // Frees everything that got alloc'ed.
+     void clearPool();
+ 
++    // The opcode of the packet being decoded, for clearPool()'s log line.
++    void setOpcode(uint32_t opcode);
++
++    // Brings the statistics (vkPoolBytes) up to date with the pool. clearPool()
++    // does this; call it after freeing the pool directly (the sub-decoder).
++    void accountPool();
++
+     void setHandleMapping(VulkanHandleMapping* mapping);
+     void unsetHandleMapping();
+     VulkanHandleMapping* handleMapping() const;
+@@ -87,6 +94,8 @@ class VulkanStream : public gfxstream::StreamWithErrorLogger {
+     DefaultHandleMapping mDefaultHandleMapping;
+     VulkanHandleMapping* mCurrentHandleMapping;
+     uint32_t mFeatureBits = 0;
++    uint32_t mOpcode = 0;
++    size_t mCountedPoolBytes = 0;  // what the statistics have for mPool
+ };
+ 
+ class VulkanMemReadingStream : public VulkanStream {

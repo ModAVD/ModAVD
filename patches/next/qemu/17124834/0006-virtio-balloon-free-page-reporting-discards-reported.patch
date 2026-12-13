@@ -1,0 +1,94 @@
+From bad1702c4054f51561106ba7724d0d4590b12a8a Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 11:46:07 +0100
+Subject: [PATCH 6/6] virtio-balloon: free page reporting discards reported
+ pages on Windows
+
+Pages the guest reports as free through the free page reporting queue
+were not given back to Windows. They are now discarded with
+DiscardVirtualMemory (looked up at run time; logged once when it is
+missing or fails), keeping the existing alignment, range and device
+state checks. It is skipped for shared, file backed, preallocated,
+protected and read-only memory, and when the guest negotiated page
+poisoning: DiscardVirtualMemory does not reduce the commit charge and
+does not promise old or zeroed contents, so it must not be used on any
+path that needs to read zeroes back.
+
+Nothing turns it on by itself: the device needs
+free-page-reporting=on and the guest its reporting module.
+
+Ported on 12-12 from the classic engine's ModAVD patches to QEMU 11 for
+the next-generation engine; built and measured there in headless runs
+only (no game, no window). Archive, not part of the first release.
+
+Refs ModAVD/ModAVD#299
+---
+ hw/virtio/virtio-balloon.c | 47 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 47 insertions(+)
+
+diff --git a/hw/virtio/virtio-balloon.c b/hw/virtio/virtio-balloon.c
+index 4c5f486..075e196 100644
+--- a/hw/virtio/virtio-balloon.c
++++ b/hw/virtio/virtio-balloon.c
+@@ -338,6 +338,49 @@ static void balloon_stats_set_poll_interval(Object *obj, Visitor *v,
+     balloon_stats_change_timer(s, 0);
+ }
+ 
++#ifdef _WIN32
++/* Only for pages voluntarily returned through the free-page reporting queue.
++ * DiscardVirtualMemory leaves the commitment in place and does not promise
++ * zero-filled contents. Never use it for poison, shared or caller-owned RAM.
++ */
++static void virtio_balloon_discard_win32(VirtIODevice *vdev, RAMBlock *rb,
++                                         void *addr, size_t size)
++{
++    typedef DWORD (WINAPI *DiscardFn)(PVOID, SIZE_T);
++    static gsize initialized;
++    static DiscardFn discard;
++    static int reported;
++    DWORD status;
++
++    if (!size || rb->fd != -1 ||
++        (rb->flags & (RAM_PREALLOC | RAM_SHARED | RAM_PMEM | RAM_PROTECTED |
++                      RAM_NAMED_FILE | RAM_READONLY | RAM_READONLY_FD |
++                      RAM_GUEST_MEMFD)) ||
++        virtio_vdev_has_feature(vdev, VIRTIO_BALLOON_F_PAGE_POISON)) {
++        return;
++    }
++    if (g_once_init_enter(&initialized)) {
++        HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
++
++        if (kernel) {
++            discard = (DiscardFn)GetProcAddress(kernel, "DiscardVirtualMemory");
++        }
++        g_once_init_leave(&initialized, 1);
++    }
++    if (!discard) {
++        warn_report_once("Free page reporting needs DiscardVirtualMemory");
++        return;
++    }
++    status = discard(addr, size);
++    if (status != ERROR_SUCCESS) {
++        warn_report_once("Free page reporting failed (Windows error %lu)",
++                         (unsigned long)status);
++    } else if (!qatomic_xchg(&reported, 1)) {
++        info_report("Free page reporting is using DiscardVirtualMemory");
++    }
++}
++#endif
++
+ static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
+ {
+     VirtIOBalloon *dev = VIRTIO_BALLOON(vdev);
+@@ -389,7 +432,11 @@ static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
+                 continue;
+             }
+ 
++#ifdef _WIN32
++            virtio_balloon_discard_win32(vdev, rb, addr, size);
++#else
+             ram_block_discard_range(rb, ram_offset, size);
++#endif
+         }
+ 
+ skip_element:

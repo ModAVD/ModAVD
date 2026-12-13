@@ -1,0 +1,47 @@
+From 16fdba312a2a5f44d42510e7c5776819594a9c11 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 11:45:13 +0100
+Subject: [PATCH 6/7] MAS experiment: launcher: MODAVD_TEST_NO_SOUND_CARD=1
+ drops the virtio sound card
+
+Not for upstream, and not for a release as it stands: a switch for
+isolated headless measurements.
+
+The next launcher still creates a virtio-snd card with -no-audio, even
+when the old VirtioSndCard feature is turned off. In the 12-12 headless
+runs (no window, no audio, no game) the card was dropped to measure what
+it costs: on Windows, with -no-audio (or -noaudio), a virtio-snd card
+and MODAVD_TEST_NO_SOUND_CARD=1 in the environment,
+AudioDevice::getQemuParameters() returns no parameters and logs one
+line. Without the variable nothing changes.
+
+That the guest audio service is still present does not prove audio
+works; an instance that plays sound has to be tested before anything
+like this becomes a default.
+
+Refs ModAVD/ModAVD#299
+---
+ emulator/launcher/launch_qemu/audio_device.cc | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/emulator/launcher/launch_qemu/audio_device.cc b/emulator/launcher/launch_qemu/audio_device.cc
+index 471a49b..fecb5d2 100644
+--- a/emulator/launcher/launch_qemu/audio_device.cc
++++ b/emulator/launcher/launch_qemu/audio_device.cc
+@@ -49,6 +49,16 @@ std::vector<std::string> AudioDevice::getQemuParameters(const EmulatorConfig& em
+         return {};
+     }
+ 
++    // Isolated compatibility test. The next launcher still creates a card
++    // with -no-audio, regardless of the old VirtioSndCard feature switch.
++#ifdef _WIN32
++    if ((emulator.opts().no_audio || emulator.opts().noaudio) &&
++        audioCardType == AudioCardType::VIRTIO_SND &&
++        android::base::System::Get()->EnvGet("MODAVD_TEST_NO_SOUND_CARD") == "1") {
++        LOG(INFO) << "Headless test: omitting the virtio sound device";
++        return {};
++    }
++#endif
+     std::string audioBackend = getAudioBackend(emulator.opts());
+     std::string_view audioSettings;
+     if (emulator.opts().no_audio || emulator.opts().noaudio) {

@@ -1,0 +1,599 @@
+From a675f2f0cf932c576ef16c1dbf4cfa6a3e5f1d1e Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 11:48:27 +0100
+Subject: [PATCH 11/12] MAS local: free idle ASTC CPU decoder contexts
+
+The ASTC CPU decoder cached one context per block size and kept it
+until exit, up to about 400 MB with all 13 sizes. Contexts unused for
+a while are now evicted by a background thread and freed outside the
+lock; the global decompressor itself is never destroyed. The Windows
+Bazel build uses the no-op CPU decoder, so nothing is reclaimed there
+yet; the eviction is covered by astc_cpu_decompressor_unittest.
+
+Ported on 12-12 from the classic engine's ModAVD patches to the
+next-generation engine's gfxstream; built and measured there in
+headless runs only (no game, no window). Archive, not part of the
+first release.
+
+Refs ModAVD/ModAVD#299
+---
+ host/compressed_textures/CMakeLists.txt       |   3 +-
+ .../astc_cpu_decompressor_impl.cpp            | 189 +++++++++++++++++-
+ .../astc_cpu_decompressor_noop.cpp            |  11 +
+ .../astc_cpu_decompressor_unittest.cpp        | 180 +++++++++++++++++
+ .../gfxstream/host/astc_cpu_decompressor.h    |  33 +++
+ 5 files changed, 405 insertions(+), 11 deletions(-)
+
+diff --git a/host/compressed_textures/CMakeLists.txt b/host/compressed_textures/CMakeLists.txt
+index 567ff25..705fb59 100644
+--- a/host/compressed_textures/CMakeLists.txt
++++ b/host/compressed_textures/CMakeLists.txt
+@@ -25,7 +25,8 @@ add_library(
+ target_link_libraries(
+     gfxstream_host_compressed_textures
+     PRIVATE
+-    gfxstream_etc)
++    gfxstream_etc
++    gfxstream_common_logging)
+ 
+ target_include_directories(
+     gfxstream_host_compressed_textures
+diff --git a/host/compressed_textures/astc_cpu_decompressor_impl.cpp b/host/compressed_textures/astc_cpu_decompressor_impl.cpp
+index f93640c..a074b12 100644
+--- a/host/compressed_textures/astc_cpu_decompressor_impl.cpp
++++ b/host/compressed_textures/astc_cpu_decompressor_impl.cpp
+@@ -13,9 +13,17 @@
+ // limitations under the License.
+ 
+ #include <array>
++#include <atomic>
++#include <condition_variable>
++#include <cstdlib>
++#include <cstring>
+ #include <future>
++#include <optional>
++#include <thread>
+ #include <unordered_map>
++#include <vector>
+ 
++#include "gfxstream/common/logging.h"
+ #include "gfxstream/host/astc_cpu_decompressor.h"
+ #include "astcenc.h"
+ 
+@@ -26,6 +34,11 @@ namespace {
+ 
+ constexpr uint32_t kNumThreads = 2;
+ 
++using Clock = std::chrono::steady_clock;
++
++// Decoder contexts alive in all caches (for the statistics).
++std::atomic<size_t> gLiveContexts{0};
++
+ const astcenc_swizzle kSwizzle = {ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B, ASTCENC_SWZ_A};
+ 
+ // Used by std::unique_ptr to release the context when the pointer is destroyed
+@@ -111,23 +124,69 @@ bool isAstcDecoderAvailable() {
+ // avoid having to lock and manage access between threads, we keep one cache per thread. This avoids
+ // any concurrency issues, at the cost of extra memory.
+ //
+-// Currently, there is no eviction strategy. Each cache could grow to a maximum of ~400 MB in size
+-// since they are 13 possible ASTC block sizes.
++// MAS local (ModAVD/ModAVD#254): contexts unused for a while are freed by evictIdle(). Without it
++// a cache could grow to ~400 MB, since there are 13 possible ASTC block sizes, and keep it until
++// the emulator exits (Arknights alone: 4 sizes, 130 MB).
+ //
+-// Thread-safety: not thread safe.
++// Thread-safety: not thread safe. The owner calls everything under one lock, and that same lock
++// is held for the whole time a context returned by get() is in use, so evictIdle() can never free
++// a context that is being used.
+ class AstcDecoderContextCache {
+    public:
++    ~AstcDecoderContextCache() { gLiveContexts -= contextCount(); }
++
+     // Returns a context object for a given ASTC block size, along with the error code if the
+     // context initialization failed.
+     // In this case, the context will be null, and the status code will be non-zero.
+-    std::pair<astcenc_context*, astcenc_error> get(uint32_t blockWidth, uint32_t blockHeight) {
++    // |now| becomes the last use of the context; |built| tells whether it was built just now.
++    std::pair<astcenc_context*, astcenc_error> get(uint32_t blockWidth, uint32_t blockHeight,
++                                                   Clock::time_point now, bool* built) {
+         Value& value = mContexts[{blockWidth, blockHeight}];
++        *built = false;
+         if (value.context == nullptr) {
+             value.context = makeDecoderContext(blockWidth, blockHeight, &value.error);
++            if (value.context) {
++                *built = true;
++                ++gLiveContexts;
++            }
+         }
++        value.lastUse = now;
+         return {value.context.get(), value.error};
+     }
+ 
++    // Takes the entries last used |idle| or longer before |now| out of the cache. Returns their
++    // contexts; the caller frees them (outside the lock).
++    std::vector<AstcencContextUniquePtr> evictIdle(Clock::time_point now, Clock::duration idle) {
++        std::vector<AstcencContextUniquePtr> freed;
++        for (auto it = mContexts.begin(); it != mContexts.end();) {
++            if (now - it->second.lastUse >= idle) {
++                if (it->second.context) {
++                    freed.push_back(std::move(it->second.context));
++                    --gLiveContexts;
++                }
++                it = mContexts.erase(it);
++            } else {
++                ++it;
++            }
++        }
++        return freed;
++    }
++
++    // The oldest last use of any entry, if there is one.
++    std::optional<Clock::time_point> oldestUse() const {
++        std::optional<Clock::time_point> oldest;
++        for (const auto& [key, value] : mContexts) {
++            if (!oldest || value.lastUse < *oldest) oldest = value.lastUse;
++        }
++        return oldest;
++    }
++
++    size_t contextCount() const {
++        size_t count = 0;
++        for (const auto& [key, value] : mContexts) count += value.context != nullptr;
++        return count;
++    }
++
+    private:
+     // Holds the data we use as the cache key
+     struct Key {
+@@ -142,6 +201,7 @@ class AstcDecoderContextCache {
+     struct Value {
+         AstcencContextUniquePtr context = nullptr;
+         astcenc_error error = ASTCENC_SUCCESS;
++        Clock::time_point lastUse{};
+     };
+ 
+     // Computes the hash of a Key
+@@ -207,10 +267,27 @@ class WorkerThread {
+ // Performs ASTC decompression of an image on the CPU
+ class AstcCpuDecompressorImpl : public AstcCpuDecompressor {
+    public:
+-    AstcCpuDecompressorImpl()
+-        : AstcCpuDecompressor(), mContextCache(std::make_unique<AstcDecoderContextCache>()) {}
++    explicit AstcCpuDecompressorImpl(const AstcCpuDecompressorOptions& options)
++        : AstcCpuDecompressor(),
++          mContextCache(std::make_unique<AstcDecoderContextCache>()),
++          mIdleTimeout(options.idleTimeout),
++          mKeepAll(options.keepAll),
++          mNow(options.now ? options.now : &Clock::now) {
++        if (!mKeepAll && options.backgroundEviction) {
++            mEvictionThread = std::thread(&AstcCpuDecompressorImpl::evictionMain, this);
++        }
++    }
+ 
+     ~AstcCpuDecompressorImpl() override {
++        // Stop the eviction thread first; it needs mMutex to wake up and leave.
++        if (mEvictionThread.joinable()) {
++            {
++                std::lock_guard lock(mMutex);
++                mStopping = true;
++            }
++            mEvictionCondition.notify_one();
++            mEvictionThread.join();
++        }
+         // Stop the worker threads, otherwise the process would hang upon exit.
+         std::lock_guard global_lock(mMutex);
+         for (auto& worker : mWorkerThreads) {
+@@ -229,9 +306,20 @@ class AstcCpuDecompressorImpl : public AstcCpuDecompressor {
+                        uint8_t* output) override {
+         std::array<std::future<astcenc_error>, kNumThreads> futures;
+ 
++        // Held until the context is no longer used: eviction takes the same lock.
+         std::lock_guard global_lock(mMutex);
+ 
+-        auto [context, context_status] = mContextCache->get(blockWidth, blockHeight);
++        const auto buildStart = Clock::now();
++        bool built = false;
++        auto [context, context_status] =
++            mContextCache->get(blockWidth, blockHeight, mNow(), &built);
++        if (built) {
++            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - buildStart)
++                                  .count();
++            GFXSTREAM_INFO("MAS: astc-cpu context %ux%u built in %.1f ms, %zu live", blockWidth,
++                           blockHeight, ms, gLiveContexts.load());
++            mEvictionCondition.notify_one();
++        }
+         if (context_status != ASTCENC_SUCCESS) return context_status;
+ 
+         astcenc_image image = {
+@@ -266,19 +354,100 @@ class AstcCpuDecompressorImpl : public AstcCpuDecompressor {
+         return msg ? msg : "ASTCENC_UNKNOWN_STATUS";
+     }
+ 
++    size_t contextCount() const override {
++        std::lock_guard lock(mMutex);
++        return mContextCache->contextCount();
++    }
++
++    size_t evictIdleContexts() override {
++        std::vector<AstcencContextUniquePtr> idle;
++        {
++            std::lock_guard lock(mMutex);
++            idle = takeIdleLocked();
++        }
++        return release(std::move(idle));
++    }
++
+    private:
++    // The idle contexts, taken out of the cache under mMutex. They are freed (and logged) by
++    // release() after mMutex is unlocked, so a decompress() waiting for the lock does not also
++    // wait for astcenc_context_free() and the log line.
++    std::vector<AstcencContextUniquePtr> takeIdleLocked() {
++        if (mKeepAll) return {};
++        return mContextCache->evictIdle(mNow(), mIdleTimeout);
++    }
++
++    static size_t release(std::vector<AstcencContextUniquePtr>&& contexts) {
++        const size_t freed = contexts.size();
++        contexts.clear();
++        if (freed) {
++            GFXSTREAM_INFO("MAS: astc-cpu freed %zu idle context(s), %zu live", freed,
++                           gLiveContexts.load());
++        }
++        return freed;
++    }
++
++    // Sleeps until the oldest entry has been idle for the timeout, then frees what is idle.
++    // Sleeps without a timeout while the cache is empty; decompress() wakes it after building a
++    // context.
++    void evictionMain() {
++        std::unique_lock lock(mMutex);
++        while (!mStopping) {
++            const auto oldest = mContextCache->oldestUse();
++            if (!oldest) {
++                mEvictionCondition.wait(lock);
++                continue;
++            }
++            const auto deadline = *oldest + mIdleTimeout;
++            if (Clock::now() < deadline) {
++                mEvictionCondition.wait_until(lock, deadline);
++                continue;
++            }
++            auto idle = takeIdleLocked();
++            lock.unlock();
++            release(std::move(idle));
++            lock.lock();
++        }
++    }
++
+     std::unique_ptr<AstcDecoderContextCache> mContextCache;
+-    std::mutex mMutex;  // Locked while calling `decompress()`
++    // Locked while calling `decompress()`, and while evicting.
++    mutable std::mutex mMutex;
+     std::array<WorkerThread, kNumThreads> mWorkerThreads;
++    const Clock::duration mIdleTimeout;
++    const bool mKeepAll;
++    Clock::time_point (*const mNow)();
++    std::condition_variable mEvictionCondition;
++    bool mStopping = false;
++    std::thread mEvictionThread;
+ };
+ 
++AstcCpuDecompressorOptions globalOptions() {
++    AstcCpuDecompressorOptions options;
++    const char* keepAll = std::getenv("ANDROID_EMU_ASTC_CTX_KEEP_ALL");
++    options.keepAll = keepAll && std::strcmp(keepAll, "1") == 0;
++    return options;
++}
++
+ }  // namespace
+ 
+ AstcCpuDecompressor& AstcCpuDecompressor::get() {
+-    static AstcCpuDecompressorImpl instance;
+-    return instance;
++    // MAS local (ModAVD/ModAVD#254): never destroyed. Its destructor waits for the eviction and
++    // worker threads under mMutex, and at process exit Windows ends all other threads before the
++    // static destructors run: a thread ended while holding mMutex (the eviction thread freeing
++    // contexts, or a render thread in decompress()) would make the exit hang. The threads and
++    // the memory go with the process.
++    static AstcCpuDecompressorImpl* const instance = new AstcCpuDecompressorImpl(globalOptions());
++    return *instance;
++}
++
++std::unique_ptr<AstcCpuDecompressor> AstcCpuDecompressor::create(
++    const AstcCpuDecompressorOptions& options) {
++    return std::make_unique<AstcCpuDecompressorImpl>(options);
+ }
+ 
++size_t AstcCpuDecompressor::liveContextCount() { return gLiveContexts.load(); }
++
+ }  // namespace vk
+ }  // namespace host
+ }  // namespace gfxstream
+diff --git a/host/compressed_textures/astc_cpu_decompressor_noop.cpp b/host/compressed_textures/astc_cpu_decompressor_noop.cpp
+index 322063a..a5362a9 100644
+--- a/host/compressed_textures/astc_cpu_decompressor_noop.cpp
++++ b/host/compressed_textures/astc_cpu_decompressor_noop.cpp
+@@ -32,6 +32,10 @@ class AstcCpuDecompressorNoOp : public AstcCpuDecompressor {
+     const char* getStatusString(int32_t statusCode) const override {
+         return "ASTC CPU decomp not available";
+     }
++
++    size_t contextCount() const override { return 0; }
++
++    size_t evictIdleContexts() override { return 0; }
+ };
+ 
+ }  // namespace
+@@ -41,6 +45,13 @@ AstcCpuDecompressor& AstcCpuDecompressor::get() {
+     return instance;
+ }
+ 
++std::unique_ptr<AstcCpuDecompressor> AstcCpuDecompressor::create(
++    const AstcCpuDecompressorOptions&) {
++    return std::make_unique<AstcCpuDecompressorNoOp>();
++}
++
++size_t AstcCpuDecompressor::liveContextCount() { return 0; }
++
+ }  // namespace vk
+ }  // namespace host
+ }  // namespace gfxstream
+diff --git a/host/compressed_textures/astc_cpu_decompressor_unittest.cpp b/host/compressed_textures/astc_cpu_decompressor_unittest.cpp
+index 56fa053..fddc2bf 100644
+--- a/host/compressed_textures/astc_cpu_decompressor_unittest.cpp
++++ b/host/compressed_textures/astc_cpu_decompressor_unittest.cpp
+@@ -14,6 +14,13 @@
+ 
+ #include <gmock/gmock.h>
+ 
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <iterator>
++#include <thread>
++#include <vector>
++
+ #include "gfxstream/host/astc_cpu_decompressor.h"
+ 
+ namespace gfxstream {
+@@ -74,6 +81,179 @@ TEST(AstcCpuDecompressor, getStatusStringAlwaysNonNull) {
+     EXPECT_THAT(AstcCpuDecompressor::get().getStatusString(-10000), NotNull());
+ }
+ 
++// MAS local (ModAVD/ModAVD#254): decoder context eviction.
++
++using Clock = std::chrono::steady_clock;
++
++std::vector<Rgba> ExpectedCheckerboard() {
++    std::vector<Rgba> out;
++    for (int y = 0; y < 16; ++y) {
++        for (int x = 0; x < 16; ++x) {
++            out.push_back((x + y) % 2 ? Rgba{0, 0, 0, 0xFF} : Rgba{0xFF, 0xFF, 0xFF, 0xFF});
++        }
++    }
++    return out;
++}
++
++// Decodes the checkerboard (8x8 blocks) and checks it.
++void DecodeCheckerboard(AstcCpuDecompressor& decompressor) {
++    std::vector<Rgba> output(16 * 16);
++    ASSERT_EQ(decompressor.decompress(16, 16, 8, 8, kCheckerboard, sizeof(kCheckerboard),
++                                      (uint8_t*)output.data()),
++              0);
++    ASSERT_THAT(output, ElementsAreArray(ExpectedCheckerboard()));
++}
++
++// Decodes a 16x16 image of zero blocks with the given block size; only the
++// context matters here, not the result.
++int32_t DecodeZeros(AstcCpuDecompressor& decompressor, uint32_t bw, uint32_t bh) {
++    const size_t blocks = ((16 + bw - 1) / bw) * ((16 + bh - 1) / bh);
++    std::vector<uint8_t> data(blocks * 16, 0);
++    std::vector<Rgba> output(16 * 16);
++    return decompressor.decompress(16, 16, bw, bh, data.data(), data.size(),
++                                   (uint8_t*)output.data());
++}
++
++Clock::time_point gFakeNow;
++Clock::time_point FakeNow() { return gFakeNow; }
++
++TEST(AstcCpuDecompressor, IdleContextsAreFreed) {
++    if (!AstcCpuDecompressor::get().available()) GTEST_SKIP() << "ASTC decompressor not available";
++    gFakeNow = Clock::time_point{} + std::chrono::hours(1);
++    AstcCpuDecompressorOptions options;
++    options.idleTimeout = std::chrono::seconds(30);
++    options.backgroundEviction = false;
++    options.now = &FakeNow;
++    auto decompressor = AstcCpuDecompressor::create(options);
++    const size_t liveBefore = AstcCpuDecompressor::liveContextCount();
++
++    DecodeCheckerboard(*decompressor);
++    EXPECT_EQ(decompressor->contextCount(), 1u);
++    EXPECT_EQ(AstcCpuDecompressor::liveContextCount(), liveBefore + 1);
++
++    gFakeNow += std::chrono::seconds(10);
++    DecodeZeros(*decompressor, 4, 4);
++    EXPECT_EQ(decompressor->contextCount(), 2u);
++    EXPECT_EQ(decompressor->evictIdleContexts(), 0u);
++
++    // 8x8 last used 31 s ago, 4x4 21 s ago.
++    gFakeNow += std::chrono::seconds(21);
++    EXPECT_EQ(decompressor->evictIdleContexts(), 1u);
++    EXPECT_EQ(decompressor->contextCount(), 1u);
++    EXPECT_EQ(AstcCpuDecompressor::liveContextCount(), liveBefore + 1);
++
++    // Using a context keeps it: 4x4 used again now, so it stays.
++    DecodeZeros(*decompressor, 4, 4);
++    gFakeNow += std::chrono::seconds(29);
++    EXPECT_EQ(decompressor->evictIdleContexts(), 0u);
++    gFakeNow += std::chrono::seconds(1);
++    EXPECT_EQ(decompressor->evictIdleContexts(), 1u);
++    EXPECT_EQ(decompressor->contextCount(), 0u);
++    EXPECT_EQ(AstcCpuDecompressor::liveContextCount(), liveBefore);
++
++    // A freed context is rebuilt and decodes as before.
++    DecodeCheckerboard(*decompressor);
++    EXPECT_EQ(decompressor->contextCount(), 1u);
++    decompressor.reset();
++    EXPECT_EQ(AstcCpuDecompressor::liveContextCount(), liveBefore);
++}
++
++TEST(AstcCpuDecompressor, KeepAllNeverFrees) {
++    if (!AstcCpuDecompressor::get().available()) GTEST_SKIP() << "ASTC decompressor not available";
++    gFakeNow = Clock::time_point{} + std::chrono::hours(1);
++    AstcCpuDecompressorOptions options;
++    options.keepAll = true;
++    options.backgroundEviction = false;
++    options.now = &FakeNow;
++    auto decompressor = AstcCpuDecompressor::create(options);
++    DecodeCheckerboard(*decompressor);
++    DecodeZeros(*decompressor, 6, 6);
++    gFakeNow += std::chrono::hours(2);
++    EXPECT_EQ(decompressor->evictIdleContexts(), 0u);
++    EXPECT_EQ(decompressor->contextCount(), 2u);
++}
++
++// The background thread frees idle contexts by itself.
++TEST(AstcCpuDecompressor, BackgroundEviction) {
++    if (!AstcCpuDecompressor::get().available()) GTEST_SKIP() << "ASTC decompressor not available";
++    AstcCpuDecompressorOptions options;
++    options.idleTimeout = std::chrono::milliseconds(200);
++    auto decompressor = AstcCpuDecompressor::create(options);
++    DecodeCheckerboard(*decompressor);
++    DecodeZeros(*decompressor, 5, 5);
++    EXPECT_EQ(decompressor->contextCount(), 2u);
++    const auto start = Clock::now();
++    while (decompressor->contextCount() != 0 && Clock::now() - start < std::chrono::seconds(5)) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(10));
++    }
++    EXPECT_EQ(decompressor->contextCount(), 0u);
++    EXPECT_GE(Clock::now() - start, std::chrono::milliseconds(150));
++    // Still usable, and freed again.
++    DecodeCheckerboard(*decompressor);
++    EXPECT_EQ(decompressor->contextCount(), 1u);
++    while (decompressor->contextCount() != 0 && Clock::now() - start < std::chrono::seconds(10)) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(10));
++    }
++    EXPECT_EQ(decompressor->contextCount(), 0u);
++}
++
++// Eviction never frees a context that another thread is decoding with: with
++// a 1 ms timeout the background thread evicts all the time while four
++// threads decode; every checkerboard must still come out right.
++TEST(AstcCpuDecompressor, EvictionWhileDecoding) {
++    if (!AstcCpuDecompressor::get().available()) GTEST_SKIP() << "ASTC decompressor not available";
++    AstcCpuDecompressorOptions options;
++    options.idleTimeout = std::chrono::milliseconds(1);
++    auto decompressor = AstcCpuDecompressor::create(options);
++    std::atomic<int> bad{0};
++    std::vector<std::thread> threads;
++    for (int t = 0; t < 4; ++t) {
++        threads.emplace_back([&, t] {
++            const auto expected = ExpectedCheckerboard();
++            for (int i = 0; i < 40; ++i) {
++                std::vector<Rgba> output(16 * 16);
++                if (decompressor->decompress(16, 16, 8, 8, kCheckerboard, sizeof(kCheckerboard),
++                                             (uint8_t*)output.data()) != 0 ||
++                    output != expected) {
++                    ++bad;
++                }
++                DecodeZeros(*decompressor, 4 + (t + i) % 3, 4);
++                if (i % 8 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(3));
++            }
++        });
++    }
++    for (auto& thread : threads) thread.join();
++    EXPECT_EQ(bad.load(), 0);
++}
++
++// How long building a context takes, per block size (printed, not checked).
++// The first decode of a block size builds its context; the second reuses it.
++TEST(AstcCpuDecompressor, ContextBuildTime) {
++    if (!AstcCpuDecompressor::get().available()) GTEST_SKIP() << "ASTC decompressor not available";
++    AstcCpuDecompressorOptions options;
++    options.keepAll = true;
++    options.backgroundEviction = false;
++    const std::pair<uint32_t, uint32_t> sizes[] = {{4, 4},  {5, 4},  {5, 5},   {6, 5},  {6, 6},
++                                                   {8, 5},  {8, 6},  {8, 8},   {10, 5}, {10, 6},
++                                                   {10, 8}, {10, 10}, {12, 10}, {12, 12}};
++    for (int round = 0; round < 3; ++round) {
++        auto decompressor = AstcCpuDecompressor::create(options);
++        double totalMs = 0;
++        for (const auto& [bw, bh] : sizes) {
++            const auto t0 = Clock::now();
++            DecodeZeros(*decompressor, bw, bh);
++            const auto t1 = Clock::now();
++            DecodeZeros(*decompressor, bw, bh);
++            const auto t2 = Clock::now();
++            const double build = std::chrono::duration<double, std::milli>(t1 - t0).count();
++            const double reuse = std::chrono::duration<double, std::milli>(t2 - t1).count();
++            totalMs += build - reuse;
++            printf("round %d %2ux%-2u first %.2f ms, cached %.3f ms\n", round, bw, bh, build, reuse);
++        }
++        printf("round %d: building all %zu contexts: %.1f ms\n", round, std::size(sizes), totalMs);
++    }
++}
++
+ }  // namespace
+ }  // namespace vk
+ }  // namespace host
+diff --git a/host/compressed_textures/include/gfxstream/host/astc_cpu_decompressor.h b/host/compressed_textures/include/gfxstream/host/astc_cpu_decompressor.h
+index 865814c..e9b589b 100644
+--- a/host/compressed_textures/include/gfxstream/host/astc_cpu_decompressor.h
++++ b/host/compressed_textures/include/gfxstream/host/astc_cpu_decompressor.h
+@@ -13,6 +13,8 @@
+ // limitations under the License.
+ #pragma once
+ 
++#include <chrono>
++#include <cstddef>
+ #include <memory>
+ #include <string>
+ #include <cstdint>
+@@ -21,6 +23,23 @@ namespace gfxstream {
+ namespace host {
+ namespace vk {
+ 
++// MAS local (ModAVD/ModAVD#254): the decoder contexts (one per ASTC block
++// size, about 32 MB each) used to be kept until the emulator exits, up to
++// about 400 MB. They are now freed after they have not been used for a while.
++struct AstcCpuDecompressorOptions {
++    // A context unused for this long is freed (rebuilt on the next use).
++    std::chrono::milliseconds idleTimeout = std::chrono::seconds(30);
++    // Never free contexts. The global instance sets this with
++    // ANDROID_EMU_ASTC_CTX_KEEP_ALL=1.
++    bool keepAll = false;
++    // Free idle contexts from a thread of its own. Tests turn this off and
++    // call evictIdleContexts() themselves.
++    bool backgroundEviction = true;
++    // Clock for the idle times (std::chrono::steady_clock::now if null).
++    // Only for tests without background eviction.
++    std::chrono::steady_clock::time_point (*now)() = nullptr;
++};
++
+ // This class is responsible for decompressing ASTC textures on the CPU.
+ // This class is thread-safe and all its methods can be called by any thread.
+ class AstcCpuDecompressor {
+@@ -28,8 +47,22 @@ class AstcCpuDecompressor {
+     // Returns the global singleton instance of this class.
+     static AstcCpuDecompressor& get();
+ 
++    // A separate instance (tests).
++    static std::unique_ptr<AstcCpuDecompressor> create(const AstcCpuDecompressorOptions& options);
++
++    // Decoder contexts alive in all instances. Does not create the global
++    // instance.
++    static size_t liveContextCount();
++
+     virtual ~AstcCpuDecompressor() = default;
+ 
++    // Decoder contexts this instance holds.
++    virtual size_t contextCount() const = 0;
++
++    // Frees the contexts that have been idle for the idle timeout (unless
++    // keepAll). Returns how many were freed.
++    virtual size_t evictIdleContexts() = 0;
++
+     // Whether the ASTC decompressor is available. Reasons why it may not be available include:
+     //   - It wasn't compiled on this platform.
+     //   - The CPU doesn't support AVX2 instructions.

@@ -1,0 +1,85 @@
+From cbda445be9b9bd480537a59bd3b4106553302a96 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 11:45:13 +0100
+Subject: [PATCH 7/7] MAS experiment: launcher: forward three renderer
+ diagnostic switches on Windows
+
+Not for upstream: a diagnostic build only, kept apart from the measured
+build (the 12-12 main table did not have it).
+
+The next launcher passes the renderer only the environment it builds
+itself, so setting ANDROID_EMU_ASG_AWAKE_SPIN_US, ANDROID_EMU_ASG_STATS
+or ANDROID_EMU_VK_ASTC_BC3 for emulator.exe did not reach gfxstream.
+GpuDevice::getQemuEnv() now forwards each of them on Windows, but only
+with the values that were compared: 0 or 200 for the ASG awake spin, 0
+or 1 for the ASG statistics, 0 or 2 for ASTC to BC3 (never mode 1, which
+cannot keep non-color texture data). Any other value is dropped.
+gpu_device_test checks both the forwarded and the dropped values.
+
+Compare switch settings only on one build that has this patch, and
+check the host log for the value gfxstream actually used.
+
+Refs ModAVD/ModAVD#299
+---
+ emulator/launcher/launch_qemu/gpu_device.cc   | 13 +++++++++++
+ .../launcher/launch_qemu/gpu_device_test.cc   | 23 +++++++++++++++++++
+ 2 files changed, 36 insertions(+)
+
+diff --git a/emulator/launcher/launch_qemu/gpu_device.cc b/emulator/launcher/launch_qemu/gpu_device.cc
+index 8f98bf2..024bdbd 100644
+--- a/emulator/launcher/launch_qemu/gpu_device.cc
++++ b/emulator/launcher/launch_qemu/gpu_device.cc
+@@ -212,6 +212,19 @@ absl::flat_hash_map<std::string, std::string> GpuDevice::getQemuEnv(
+         env["ANDROID_EMU_VK_SELECT_GPU"] = std::move(select_gpu);
+     }
+ 
++#ifdef _WIN32
++    // Keep diagnostic toggles in this lab build narrowly scoped. In particular
++    // never request BC3 mode 1, which cannot preserve non-color texture data.
++    auto option = [&env](const char* name, const char* a, const char* b) {
++        const std::string value = System::Get()->EnvGet(name);
++        if (value == a || value == b) {
++            env.emplace(name, value);
++        }
++    };
++    option("ANDROID_EMU_ASG_AWAKE_SPIN_US", "0", "200");
++    option("ANDROID_EMU_ASG_STATS", "0", "1");
++    option("ANDROID_EMU_VK_ASTC_BC3", "0", "2");
++#endif
+     ConfigureAngleFeatureOverrides(mVulkanIcd, env);
+ 
+ #ifdef __linux__
+diff --git a/emulator/launcher/launch_qemu/gpu_device_test.cc b/emulator/launcher/launch_qemu/gpu_device_test.cc
+index 5713978..e1c2227 100644
+--- a/emulator/launcher/launch_qemu/gpu_device_test.cc
++++ b/emulator/launcher/launch_qemu/gpu_device_test.cc
+@@ -64,6 +64,29 @@ absl::flat_hash_map<std::string, std::string> EnvWithoutGlibcTunables(
+ }
+ 
+ }  // namespace
++#ifdef _WIN32
++TEST(GpuDeviceTest, ForwardsOnlySupportedRendererToggles) {
++    base::TestSystem sys("");
++    sys.EnvSet("ANDROID_EMU_ASG_AWAKE_SPIN_US", "0");
++    sys.EnvSet("ANDROID_EMU_ASG_STATS", "1");
++    sys.EnvSet("ANDROID_EMU_VK_ASTC_BC3", "2");
++    FakeEmulator emu;
++    SnapshotDevice snapshot_dev;
++    GpuDevice dev("gpu0", snapshot_dev);
++    const auto env = dev.getQemuEnv(emu.config());
++    EXPECT_THAT(env, testing::Contains(Pair("ANDROID_EMU_ASG_AWAKE_SPIN_US", "0")));
++    EXPECT_THAT(env, testing::Contains(Pair("ANDROID_EMU_ASG_STATS", "1")));
++    EXPECT_THAT(env, testing::Contains(Pair("ANDROID_EMU_VK_ASTC_BC3", "2")));
++    sys.EnvSet("ANDROID_EMU_ASG_AWAKE_SPIN_US", "1000000");
++    sys.EnvSet("ANDROID_EMU_ASG_STATS", "verbose");
++    sys.EnvSet("ANDROID_EMU_VK_ASTC_BC3", "1");
++    const auto rejected = dev.getQemuEnv(emu.config());
++    EXPECT_FALSE(rejected.contains("ANDROID_EMU_ASG_AWAKE_SPIN_US"));
++    EXPECT_FALSE(rejected.contains("ANDROID_EMU_ASG_STATS"));
++    EXPECT_FALSE(rejected.contains("ANDROID_EMU_VK_ASTC_BC3"));
++}
++#endif
++
+ TEST(GpuDeviceTest, DefaultSoftwareGpuEnv) {
+     base::TestSystem sys("");
+     FakeEmulator emu;

@@ -1,0 +1,72 @@
+From 7a060a76c0b86ef2719ac3c5bcc910165416d977 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 11:46:06 +0100
+Subject: [PATCH 3/6] coroutine-windows: reserve coroutine stacks and commit
+ them on demand
+
+CreateFiber()'s size is what the stack is committed with, so every
+coroutine committed its whole stack up front, and pooled coroutines are
+never freed. Coroutines are now created with CreateFiberEx(): 64 KiB
+committed, COROUTINE_STACK_SIZE plus 64 KiB reserved, so the stack
+grows through its guard page like a thread stack and still has at
+least COROUTINE_STACK_SIZE bytes. A failed fiber creation is reported
+before aborting.
+
+Ported on 12-12 from the classic engine's ModAVD patches to QEMU 11 for
+the next-generation engine; built and measured there in headless runs
+only (no game, no window). Archive, not part of the first release.
+
+Refs ModAVD/ModAVD#299
+---
+ util/coroutine-windows.c | 26 ++++++++++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/util/coroutine-windows.c b/util/coroutine-windows.c
+index 7db2e8f..da9e729 100644
+--- a/util/coroutine-windows.c
++++ b/util/coroutine-windows.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/error-report.h"
+ #include "qemu/coroutine_int.h"
+ #include "qemu/coroutine-tls.h"
+ 
+@@ -69,13 +70,34 @@ static void CALLBACK coroutine_trampoline(void *co_)
+     }
+ }
+ 
++/*
++ * The first argument of CreateFiber() is the size the stack is *committed*
++ * with, not the size it may grow to: CreateFiber(1 MiB) commits the whole
++ * 1 MiB up front, with no room left for a guard page, for every coroutine,
++ * and pooled coroutines are never freed. Reserve the address space instead
++ * and commit only the top of it; the stack then grows page by page through
++ * its guard page, like a thread stack.
++ *
++ * The reservation is COROUTINE_STACK_SIZE plus one 64 KiB allocation unit:
++ * the guard page and the pages Windows holds back for stack overflow
++ * handling come out of the extra part, so a coroutine can still use at least
++ * COROUTINE_STACK_SIZE bytes of stack, as before.
++ */
++#define COROUTINE_STACK_COMMIT  (64 * 1024)
++#define COROUTINE_STACK_RESERVE (COROUTINE_STACK_SIZE + 64 * 1024)
++
+ Coroutine *qemu_coroutine_new(void)
+ {
+-    const size_t stack_size = COROUTINE_STACK_SIZE;
+     CoroutineWin32 *co;
+ 
+     co = g_malloc0(sizeof(*co));
+-    co->fiber = CreateFiber(stack_size, coroutine_trampoline, &co->base);
++    co->fiber = CreateFiberEx(COROUTINE_STACK_COMMIT, COROUTINE_STACK_RESERVE,
++                              0, coroutine_trampoline, &co->base);
++    if (!co->fiber) {
++        error_report("Could not create coroutine fiber: %lu",
++                     (unsigned long)GetLastError());
++        abort();
++    }
+     return &co->base;
+ }
+ 
