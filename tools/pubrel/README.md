@@ -29,6 +29,7 @@ pwsh -NoProfile -File tools/build/build-sdk.ps1 -Build 0.42 -WhatIf
 `-MinFreeGB` 默认 120（源码树真正所在的盘，目录联接会跟过去）。
 目标 `<EmuSrc>\sdk-0.42.0` 已存在时拒绝执行；不用 clean / removeleftover，不执行删除命令。源码必须提交，编译前后提交快照一致才安装产物。
 产物复制到 `sdk-0.42.0/emulator`，`Pkg.BuildId` 写成 `0.42.0`（`-Build mas34` 这种旧写法是 `sdk-mas34`、`mas-34`），旁边保存 `build-info.json` 供发版入口确定对应源码。
+经典引擎编出的窗口程序 `fishtank.exe`（源码树 `objs\distribution-fishtank\fishtank\`）也在这时放到 `sdk-0.42.0\emulator` 的根上，和 `emulator.exe` 并排：不带第二份 Qt，运行时库的查找由管理器启动它时设环境变量解决。放好以后读它的 PE 导入表（`tools\build\fishtank.py`）：除了 Windows 自带的系统库，每个导入的 DLL 都要在 `emulator` 根上、`lib64\` 或 `lib64\qt\lib\` 找得到，缺一个就停并列出缺的；源目录或 `fishtank.exe` 不存在也直接停，不跳过。
 
 arm64 执行桥的三个载荷文件（`emulator/resources/modavd/`）不是 AOSP 构建产物，由 `tools/gate/stage-payload.ps1` 单独放进 SDK 树：
 `build-sdk.ps1` 在 `ShouldProcess` 之前先跑一次只读的 `-CheckOnly`（`-WhatIf` 也验），编完 robocopy、写完 `source.properties` 之后再真正放进去。

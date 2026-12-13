@@ -43,6 +43,7 @@ if (Test-Path -LiteralPath $target) { throw "目标已存在，拒绝覆盖 / Ta
 $qemu = Join-Path $sourceRoot 'external\qemu'
 $distribution = Join-Path $sourceRoot 'objs\distribution\emulator'
 $helper = Join-Path $PSScriptRoot '..\pubrel\release_tools.py'
+$fishtank = Join-Path $PSScriptRoot 'fishtank.py'
 $logDir = Join-Path $LogRoot ("$Build-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 $snapshot = Join-Path $logDir 'build-info.json'
 $disabled = @('clean', 'removeleftover', 'prebuilts', 'ctest', 'emugentest', 'genentriestest',
@@ -57,6 +58,7 @@ Write-Host "$Python -I -X utf8 $helper snapshot --build $Build --emu-src $source
 Write-Host "CMAKE_BUILD_PARALLEL_LEVEL=$Jobs"
 Write-Host "$Python $($buildArgs -join ' ')"
 Write-Host "robocopy $distribution $target\emulator /E /COPY:DAT /DCOPY:DAT /R:1 /W:1 /XJ"
+Write-Host "$Python -I -X utf8 $fishtank install --objs $(Join-Path $sourceRoot 'objs') --engine $(Join-Path $target 'emulator')（放窗口程序 fishtank.exe 并检查依赖）"
 Write-Host "写 $target\emulator\source.properties：Pkg.BuildId=$buildId"
 Write-Host "放 arm64 执行桥载荷：$stageGate -Sdk $target$(if ($GatePayload) { " -Payload $GatePayload" })"
 Write-Host "保存源码提交快照：$target\build-info.json；日志：$logDir"
@@ -94,6 +96,10 @@ try {
     New-Item -ItemType Directory -Path $target | Out-Null
     & robocopy $distribution (Join-Path $target 'emulator') /E /COPY:DAT /DCOPY:DAT /R:1 /W:1 /XJ /NP /NFL /NDL
     if ($LASTEXITCODE -ge 8) { throw "robocopy 失败，退出码 $LASTEXITCODE；保留目标以便排查 / robocopy failed, exit code $LASTEXITCODE; the target is kept for inspection" }
+    # 经典引擎的窗口程序：只放 fishtank.exe，Qt 和运行时库用引擎目录里已有的那一份。放完读导入表，
+    # 非系统库要在 emulator 根、lib64、lib64\qt\lib 里找得到（见 fishtank.py）。
+    & $Python -I -X utf8 $fishtank install --objs (Join-Path $sourceRoot 'objs') --engine (Join-Path $target 'emulator')
+    if ($LASTEXITCODE) { throw "放置窗口程序 fishtank.exe 或依赖检查失败；保留目标以便排查 / Failed to install fishtank.exe or check its dependencies; the target is kept for inspection" }
     $props = Join-Path $target 'emulator\source.properties'
     $text = [IO.File]::ReadAllText($props)
     $id = "Pkg.BuildId=$buildId"
