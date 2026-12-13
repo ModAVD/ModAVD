@@ -132,3 +132,30 @@ Using 64 KiB saved about 292 MiB of working set during drawing compared with 2 M
 At 16 KiB the working set fell by a further 83 MiB and all three runs fell below 16 FPS. The range of median private
 commit was only about 6 MiB. The app timestamps every 30 frames. Stalls can make the interval between the two sample
 endpoints longer than the 24-second host measurement. We would keep both smaller block sizes off by default in this setup.
+
+## Changing when reclamation runs
+
+The [per-run summaries](windows-memory.csv) include 12 more cold boots under `series=policy`, three per group.
+All ran on the same 3 GiB API 37 instance with the same binaries and 200 microseconds of polling.
+The CSV's `report_order` and `min_block_kib` describe the home-screen settings. After the home-screen window,
+we applied the following actions, then waited 2.5 seconds before opening the test app. This time is outside the
+reported drawing FPS. All memory figures are in MiB.
+
+- base9 kept the 2 MiB minimum and steady6 kept 256 KiB.
+- start4 used 64 KiB on the home screen and switched back to 2 MiB before opening the app.
+- compact9 kept 2 MiB and requested [memory compaction](https://docs.kernel.org/6.12/admin-guide/sysctl/vm.html#compact-memory)
+  once inside the guest before opening the app. No page cache was dropped or Windows setting changed.
+
+| Group | Idle cores | Draw cores | Draw FPS | Draw working set | RAM-sized region | Other resident | Post-exit working set |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| base9 | 0.184 | 0.456 | 60.00 | 3335 | 2956 | 389 | 3281 |
+| steady6 | 0.283 | 0.462 | 59.24 | 3196 | 2814 | 387 | 3132 |
+| start4 | 0.576 | 0.439 | 60.00 | 3111 | 2730 | 381 | 3058 |
+| compact9 | 0.215 | 0.462 | 60.00 | 2711 | 2325 | 386 | 2652 |
+
+Compared with base9, compact9 used about 624 MiB less working set during drawing. Both ran at about 60 FPS,
+with similar residency outside the RAM-sized region. Compaction took 2.12, 1.27 and 1.26 seconds
+(`action_ms` includes the adb round trip). Median free space in blocks of at least 2 MiB went from
+190 MiB before compaction to 744 MiB after the app stopped. The operation requires guest privileges and
+adds startup latency. We did not run it during a game or make it a default.
+The `draw_report_order` column records the setting after the action.
