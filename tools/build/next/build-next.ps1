@@ -256,6 +256,32 @@ function Get-NextCommonArguments([string]$NetsimDir, [string]$DismDir, [int]$Job
     return $common
 }
 
+# 每一类 Bazel 调用的参数都在这里拼，演练和正式运行共用，避免两边对不上。
+# Bazel 的顺序固定：启动参数（调用方加在最前）→ 子命令 → 子命令的参数。
+# --version 是启动参数，不能和别的启动参数一起用；取版本用子命令 version。
+function Get-NextVersionArguments { return @('version') }
+
+function Get-NextBuildPhases([string[]]$Common, [string]$Target) {
+    return @(
+        @{ Name = 'analyze'; Label = '1-analyze'; Args = @('build') + $Common + @('--nobuild', $Target) },
+        @{ Name = 'gen'; Label = '2-gen'; Args = @('build') + $Common + @('--config=release', '@goldfish//emulator/libs/hardware_config:hw-config-gen', '@mesa3d//:generate_lvp_icd') },
+        @{ Name = 'whpxCheck'; Label = '3-whpx-check'; Args = @('build') + $Common + @('--config=release', '@goldfish//emulator/launcher/emulator-check:whpx') },
+        @{ Name = 'release'; Label = '4-release'; Args = @('build') + $Common + @('--config=release', $Target) }
+    )
+}
+
+function Get-NextTestArguments([string[]]$Common) {
+    return @('test') + $Common + @('--config=release', '--test_output=errors') + $UpstreamTests
+}
+
+# info 也要带和编译同一套配置：bazel-bin 是随配置变化的输出目录，少了 --config 会指到别处。
+function Get-NextInfoArguments([string[]]$Common) {
+    return @('info') + $Common + @('--config=release', 'bazel-bin')
+}
+
+# shutdown 只认启动参数，不认 --config 之类的子命令参数。
+function Get-NextShutdownArguments { return @('shutdown') }
+
 # 演练和正式运行共用这一段参数检查。演练只打印，不要求路径存在。
 if ($MyInvocation.InvocationName -ne '.') {
     if ($Jobs -lt 1) { throw "-Jobs must be positive: $Jobs" }
@@ -303,32 +329,27 @@ if ($MyInvocation.InvocationName -ne '.') {
 
         Write-Host '[4/7] Build'
         Write-Host "  & '$stageNetsim' -SourceRoot '$sourceDisplay' -TempRoot '$tempDisplay'"
-        $phases = @(
-            @{ Name = 'analyze'; Args = @('build') + $common + @('--nobuild', $target) },
-            @{ Name = 'gen'; Args = @('build') + $common + @('--config=release', '@goldfish//emulator/libs/hardware_config:hw-config-gen', '@mesa3d//:generate_lvp_icd') },
-            @{ Name = 'whpx-check'; Args = @('build') + $common + @('--config=release', '@goldfish//emulator/launcher/emulator-check:whpx') },
-            @{ Name = 'release'; Args = @('build') + $common + @('--config=release', $target) }
-        )
-        foreach ($phase in $phases) {
-            Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + $phase.Args)) + "  *> '$logDisplay\$($phase.Name).log'")
+        Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextVersionArguments))))
+        foreach ($phase in (Get-NextBuildPhases $common $target)) {
+            Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + $phase.Args)) + "  *> '$logDisplay\$($phase.Label).log'")
         }
 
         Write-Host '[5/7] Tests'
         if ($SkipTests) {
             Write-Host '  skipped (-SkipTests)'
         } else {
-            Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + @('test') + $common + @('--config=release', '--test_output=errors') + $UpstreamTests)) + "  *> '$logDisplay\tests.log'")
+            Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextTestArguments $common))) + "  *> '$logDisplay\5-tests.log'")
         }
 
         Write-Host '[6/7] Package'
-        Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + @('info', 'bazel-bin'))))
+        Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextInfoArguments $common))))
         Write-Host "  find '$ZipName' under bazel-bin"
         Write-Host "  copy it to '$distDisplay\$ZipName'"
         Write-Host "  remove 'bin\android.exe' from the copy and verify the other entries"
         Write-Host "  write '$distDisplay\build-next-manifest.json' (base, groups, tree, size, SHA-256, durations, Bazel version)"
 
         Write-Host '[7/7] Finish'
-        Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + @('shutdown'))))
+        Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextShutdownArguments))))
         Write-Host 'Dry run only; nothing was executed.'
         return
     }
@@ -411,8 +432,8 @@ if ($MyInvocation.InvocationName -ne '.') {
         $netsim = (Resolve-Path -LiteralPath $netsim).Path
         $commonArgs = Get-NextCommonArguments $netsim $dism $Jobs
 
-        $versionLines = @(& $bazelProgram @startupArgs --version 2>&1 | ForEach-Object { "$_" })
-        if ($LASTEXITCODE -ne 0) { throw "bazel --version failed: $($versionLines -join ' ')" }
+        $versionLines = @(& $bazelProgram @startupArgs @(Get-NextVersionArguments) 2>&1 | ForEach-Object { "$_" })
+        if ($LASTEXITCODE -ne 0) { throw "bazel version failed: $($versionLines -join ' ')" }
         $bazelVersion = ($versionLines -join ' ').Trim()
 
         # 磁盘看门狗：编译和单测期间每 60 秒看一下输出盘，低于下限就让 Bazel 服务停下。
@@ -431,12 +452,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             }
         }
 
-        $phases = @(
-            @{ Name = 'analyze'; Label = '1-analyze'; Args = @('build') + $commonArgs + @('--nobuild', $target) },
-            @{ Name = 'gen'; Label = '2-gen'; Args = @('build') + $commonArgs + @('--config=release', '@goldfish//emulator/libs/hardware_config:hw-config-gen', '@mesa3d//:generate_lvp_icd') },
-            @{ Name = 'whpxCheck'; Label = '3-whpx-check'; Args = @('build') + $commonArgs + @('--config=release', '@goldfish//emulator/launcher/emulator-check:whpx') },
-            @{ Name = 'release'; Label = '4-release'; Args = @('build') + $commonArgs + @('--config=release', $target) }
-        )
+        $phases = Get-NextBuildPhases $commonArgs $target
 
         $bazelBin = $null
         Push-Location $source
@@ -464,7 +480,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                 $log = Join-Path $logDir '5-tests.log'
                 Write-Host '=== Tests started'
                 $watch = [Diagnostics.Stopwatch]::StartNew()
-                & $bazelProgram @startupArgs test @commonArgs --config=release --test_output=errors @UpstreamTests *> $log
+                & $bazelProgram @startupArgs @(Get-NextTestArguments $commonArgs) *> $log
                 $code = $LASTEXITCODE
                 $watch.Stop()
                 $durations['tests'] = [math]::Round($watch.Elapsed.TotalSeconds, 1)
@@ -476,7 +492,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                 }
             }
 
-            $infoLines = @(& $bazelProgram @startupArgs info bazel-bin 2>&1 | ForEach-Object { "$_" } | Where-Object { $_.Trim() })
+            $infoLines = @(& $bazelProgram @startupArgs @(Get-NextInfoArguments $commonArgs) 2>&1 | ForEach-Object { "$_" } | Where-Object { $_.Trim() })
             $code = $LASTEXITCODE
             if ($code -ne 0 -or -not $infoLines) { throw "bazel info bazel-bin failed with exit code $code" }
             $bazelBin = $infoLines[-1].Trim()
@@ -550,6 +566,6 @@ if ($MyInvocation.InvocationName -ne '.') {
             if ($null -eq $oldEnv[$key]) { Remove-Item -Path "Env:$key" -ErrorAction SilentlyContinue }
             else { Set-Item -Path "Env:$key" -Value $oldEnv[$key] }
         }
-        & $bazelProgram @startupArgs shutdown *> $null
+        & $bazelProgram @startupArgs @(Get-NextShutdownArguments) *> $null
     }
 }

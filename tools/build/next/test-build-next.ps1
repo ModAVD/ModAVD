@@ -32,6 +32,58 @@ function Invoke-TestGit([string]$Repository, [string[]]$Arguments) {
     return (@($lines) | ForEach-Object { "$_" }) -join "`n"
 }
 
+# Bazel 的顺序：启动参数 → 子命令 → 子命令参数。启动参数落到子命令后面会被当成子命令参数，
+# 子命令参数放到子命令前面会被当成启动参数，两种都会直接报错，所以每一类调用都过一遍。
+function Assert-BazelArgumentOrder([string[]]$Arguments, [string]$Command) {
+    if (@($Arguments | Where-Object { $_ -eq $Command }).Count -ne 1) {
+        throw "Expected exactly one '$Command' in: $($Arguments -join ' ')"
+    }
+    $commandIndex = [Array]::IndexOf($Arguments, $Command)
+    for ($i = 0; $i -lt $Arguments.Count; $i++) {
+        $argument = $Arguments[$i]
+        $isStartup = $argument -in @('--nosystem_rc', '--nohome_rc') -or
+            $argument -like '--output_user_root=*' -or $argument -like '--output_base=*'
+        if ($i -lt $commandIndex -and -not $isStartup) {
+            throw "Only startup options may come before '${Command}': $argument"
+        }
+        if ($i -gt $commandIndex -and $isStartup) {
+            throw "Startup option must come before '${Command}': $argument"
+        }
+    }
+}
+
+# 每一类 Bazel 调用拼出来的参数都要满足上面的顺序；info 还要带上和编译同一套配置。
+$startup = Get-NextStartupArguments 'C:\bazel-user-root' 'C:\output-base'
+$common = Get-NextCommonArguments 'C:\netsim' 'C:\dism' 7
+$target = '@goldfish//emulator:release'
+
+$version = Get-NextVersionArguments
+Assert-BazelArgumentOrder ($startup + $version) 'version'
+if ($version -contains '--version') { throw 'Use the version subcommand; --version cannot follow startup options.' }
+
+$phases = @(Get-NextBuildPhases $common $target)
+if ($phases.Count -ne 4) { throw "Expected four build phases, got $($phases.Count)." }
+foreach ($phase in $phases) { Assert-BazelArgumentOrder ($startup + $phase.Args) 'build' }
+$analyze = ($phases | Where-Object { $_.Name -eq 'analyze' }).Args
+if ($analyze[-1] -ne $target -or [Array]::IndexOf($analyze, '--nobuild') -ge $analyze.Count - 1) {
+    throw 'The analyze phase must pass --nobuild before the target.'
+}
+
+Assert-BazelArgumentOrder ($startup + (Get-NextTestArguments $common)) 'test'
+
+$info = Get-NextInfoArguments $common
+Assert-BazelArgumentOrder ($startup + $info) 'info'
+foreach ($config in '--config=aosp', '--config=release') {
+    $index = [Array]::IndexOf($info, $config)
+    if ($index -lt 0 -or $index -gt [Array]::IndexOf($info, 'bazel-bin')) {
+        throw "info needs $config before bazel-bin so it points at the built configuration."
+    }
+}
+
+$shutdown = Get-NextShutdownArguments
+Assert-BazelArgumentOrder ($startup + $shutdown) 'shutdown'
+if ($shutdown -match '^--config=') { throw 'shutdown does not accept --config.' }
+
 # 一个最小的源码仓库：基准提交 + 一个补丁，外加登记它的 series.json。
 function New-ReplayFixture([string]$Root) {
     New-Item -ItemType Directory -Path $Root | Out-Null
@@ -157,6 +209,25 @@ foreach ($needle in '--output_user_root', '--output_base', '--config=aosp',
     '--jobs=7', '--local_resources=cpu=7') {
     if (-not $dry.Contains($needle)) { throw "Dry run output is missing '$needle'." }
 }
+# 演练打印的每条 Bazel 命令也要守同样的顺序，且和正式运行用同一套参数。
+if ($dry -match '--version') { throw 'Dry run printed the startup-only --version form.' }
+$dryLines = $dry -split "`r?`n"
+$versionLine = @($dryLines | Where-Object { $_ -match '&\s+.*\sversion\s*$' })[0]
+if (-not $versionLine) { throw 'Dry run did not print the version command.' }
+$infoLine = @($dryLines | Where-Object { $_ -match '\binfo\b' })[0]
+if (-not $infoLine) { throw 'Dry run did not print the info command.' }
+if ($infoLine.IndexOf('--output_base=') -gt $infoLine.IndexOf(' info ')) {
+    throw "Dry-run info command has a startup option after the subcommand: $infoLine"
+}
+foreach ($config in '--config=aosp', '--config=release') {
+    $index = $infoLine.IndexOf($config)
+    if ($index -lt 0 -or $index -gt $infoLine.IndexOf('bazel-bin')) {
+        throw "Dry-run info command needs $config before bazel-bin: $infoLine"
+    }
+}
+$shutdownLine = @($dryLines | Where-Object { $_ -match '&\s+.*\sshutdown\s*$' })[0]
+if (-not $shutdownLine) { throw 'Dry run did not print the shutdown command.' }
+if ($shutdownLine -match '--config=') { throw "Dry-run shutdown must not pass --config: $shutdownLine" }
 # 没有源码树、没有 Bazel、没有 DISM 也能演练。
 $bare = & $pwsh -NoProfile -File $buildScript -DryRun -OutputRoot (Join-Path $base 'out') 2>&1 | Out-String
 if ($LASTEXITCODE) { throw "Bare dry run failed: $bare" }
