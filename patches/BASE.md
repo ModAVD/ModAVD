@@ -2,6 +2,7 @@
 
 ModAVD 在 AOSP `emu-main-dev` 上改了三个仓库。每个目录是该仓库从 AOSP 基准到编译时分支头的完整 `git format-patch` 输出，按文件名顺序用 `git am --keep-cr` 回放。各版本用的目录：
 `series.json` 的 `platforms` 按补丁文件名排序，一项对应一个补丁；取值是 `windows`、`macos`、`linux` 或 `all`。目录表的「平台」是这一列的汇总。
+新一代引擎（`emu-main-next`）的补丁在 `next/` 下，基准和回放办法见文末「新一代引擎」一节，和下面经典引擎的各组互不相干。
 
 
 | 版本 | qemu | gfxstream | Crashpad |
@@ -147,4 +148,39 @@ git clone https://android.googlesource.com/platform/external/qemu
 cd qemu
 git checkout -b 0.50.0 f0c183f1cc7456ecd6f3607f2f47893768ae4334
 git am --keep-cr ../patches/qemu/0.50.0/*.patch
+```
+
+## 新一代引擎（`patches/next/`）
+
+新一代引擎（AOSP `emu-main-next`：goldfish 启动器 + QEMU 11 + gfxstream，ModAVD/ModAVD#299）的补丁放在 `next/<项目>/<目录>/`，和上面经典引擎的 `qemu/`、`gfxstream/`、`crashpad/` 互不相干：基准不同、各自回放，经典各组的目录和说明不因它变。还没有随哪个版本发布，所以上面的版本表里没有它。
+
+三个项目都钉在同一个上游快照上（goldfish、QEMU 是 AOSP 构建 17124834 的快照，gfxstream 是和它搭配的那个提交），目录名就用这个构建号：
+
+| 项目 | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁目录 |
+| --- | --- | --- | --- |
+| goldfish（启动器） | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 见下表 |
+| QEMU | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 没有补丁，照基准用 |
+| gfxstream | `platform/hardware/google/gfxstream` | `5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942` | 没有补丁，照基准用 |
+
+有补丁的目录登记在 `series.json`（`dir` 以 `next/` 开头），和经典各组一样由 `scripts/checks.py patches` 浅取基准回放、核对补丁数和树：
+
+| 目录（新一代引擎） | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁数 | 平台 | 回放后的树 = 本地分支头 | 许可证 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 5 | windows / all | `1b3216d2ebe6c2d174ac7c7bc2b8242d4fed1e2e` | 按所改文件，见下文：2 个 Apache-2.0，3 个按文件分 |
+
+`next/goldfish/17124834` 的第一版只收两类改动：
+- 隐私（0001–0004，标题以 `MAS local:` 开头，平台 `all`）：启动器不再下载远端特性开关（0001）、不再检查更新（0002）、不再上传使用统计，也不读 Android Studio 的统计授权（0003，`-metrics-to-console`、`-metrics-to-file` 照旧写本地），不再上传崩溃报告，`crashreport --upload` 直接报错（0004）。
+- 数据盘直写（0005，平台 `windows`）：WHPX 下名为 `userdata` 的 qcow2 设备对客体报告为直写盘、不许客体再开写缓存，客体的刷新请求照旧落到 qcow2 文件；别的盘和 KVM、HVF 不变。带单元测试。
+
+许可证按所改文件的文件头：0001、0002 只改 Apache-2.0 文件头的 `main_lib.cc`；0003 改 Apache-2.0 文件头的 `main_lib.cc`、`configure_metrics_writer.h`，以及没有文件头的 `help.cc`、`cmdline_options.h`（goldfish 仓库根目录没有 `LICENSE`）；0004 改 GPL-2.0 文件头的 `crash_uploader.cc`，Apache-2.0 文件头的 `crashreport.cc`、`main_lib.cc`；0005 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`。
+
+「回放后的树」一栏是本地分支头的提交编号，它不在公开服务器上；核对时比的是树：回放后的树（`git rev-parse HEAD^{tree}`）和这个提交的树相同。
+
+回放示例：
+
+```sh
+git init goldfish && cd goldfish
+git fetch --depth 1 https://android.googlesource.com/platform/hardware/generic/goldfish e5796de409e8e612fa969f313ceabb4a9ea61d93
+git checkout -b next FETCH_HEAD
+git am --keep-cr ../patches/next/goldfish/17124834/*.patch
 ```

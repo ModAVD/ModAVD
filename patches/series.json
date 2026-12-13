@@ -7672,5 +7672,31 @@
         "windows"
       ]
     ]
+  },
+  {
+    "base": "e5796de409e8e612fa969f313ceabb4a9ea61d93",
+    "dir": "next/goldfish/17124834",
+    "head": "1b3216d2ebe6c2d174ac7c7bc2b8242d4fed1e2e",
+    "repo": "hardware/generic/goldfish",
+    "upstream": "platform/hardware/generic/goldfish",
+    "count": 5,
+    "platforms": [
+      [
+        "all"
+      ],
+      [
+        "all"
+      ],
+      [
+        "all"
+      ],
+      [
+        "all"
+      ],
+      [
+        "windows"
+      ]
+    ],
+    "tree": "7ace5a3ff80942d1fa93c71f8a45c67b25055ba3"
   }
 ]

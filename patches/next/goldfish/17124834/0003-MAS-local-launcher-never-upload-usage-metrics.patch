@@ -1,0 +1,285 @@
+From 83b5552b3f2bbad7088d4145104d125ccc499563 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 11:39:43 +0100
+Subject: [PATCH 3/5] MAS local: launcher: never upload usage metrics
+
+Not for upstream: it is the opposite of the upstream design.
+
+GetMetricsWriterConfig() read or created a metrics user id (Android
+Studio's, or a userid file of the emulator's own in the user
+directory) and then chose a writer: -metrics-collection uploaded the
+usage events to https://play.googleapis.com/log with a
+PlaystoreMetricsWriter; with no option it followed the Android Studio
+opt-in and wrote spool files for Studio to upload (a
+StudioFileMetricsWriter, plus a crash event for every abandoned session
+it found), or, with no Studio answer, printed a banner asking for
+-metrics-collection.
+
+This build never uploads usage metrics and does not read Android
+Studio's consent:
+
+- -metrics-to-console and -metrics-to-file still write the events
+  locally (-no-metrics turns them off); otherwise no writer is set;
+- -metrics-collection only logs that it is ignored;
+- no metrics user id is read or created, no Studio spool directory is
+  touched and the consent banner is gone;
+- ConfigureMetricsWriter() no longer creates a StudioFileMetricsWriter
+  or PlaystoreMetricsWriter even for a configuration that asks for one.
+
+The -help texts of -metrics-collection and -no-metrics say so. Since no
+configuration has upload consent any more, the crash consent derived
+from it is always NEVER; "MAS local: never upload crash reports" makes
+that explicit and covers the crash tools.
+
+Refs ModAVD/ModAVD#299
+---
+ emulator/launcher/cmdline/help.cc             |  11 +-
+ .../cmdline/include/android/cmdline_options.h |   2 +-
+ emulator/launcher/main_lib.cc                 | 134 ++----------------
+ .../metrics/configure_metrics_writer.h        |  10 +-
+ 4 files changed, 18 insertions(+), 139 deletions(-)
+
+diff --git a/emulator/launcher/cmdline/help.cc b/emulator/launcher/cmdline/help.cc
+index c52ab25..313ec76 100644
+--- a/emulator/launcher/cmdline/help.cc
++++ b/emulator/launcher/cmdline/help.cc
+@@ -1319,10 +1319,7 @@ static void help_debug_metrics(stralloc_t* out) {
+ }
+ 
+ static void help_metrics_collection(stralloc_t* out) {
+-    PRINTF("  Help make the emulator better by sending usage statistics\n"
+-           "  and crash reports to Google upon (graceful) emulator exit.\n"
+-           "  Mutually exclusive with \"-metrics-to-file <file>\" and "
+-           "\"-metrics-to-console\".\n\n");
++    PRINTF("  ModAVD ignores this flag. Usage and crash uploads are disabled.\n\n");
+ }
+ 
+ static void help_metrics_to_file(stralloc_t* out) {
+@@ -1332,11 +1329,7 @@ static void help_metrics_to_file(stralloc_t* out) {
+ }
+ 
+ static void help_no_metrics(stralloc_t* out) {
+-    PRINTF("  Disable metrics reporting in the emulator. Use this flag to bypass any\n"
+-           "  blocking metrics related prompt during the emulator launch.\n\n"
+-
+-           "  Will be ignored if used alongside \"-metrics-collection\", \"-metrics-to-console\"\n"
+-           "  or \"-metrics-to-file\".\n\n");
++    PRINTF("  Disable the local file and console metrics writers.\n\n");
+ }
+ 
+ static void help_feature(stralloc_t* out) {
+diff --git a/emulator/launcher/cmdline/include/android/cmdline_options.h b/emulator/launcher/cmdline/include/android/cmdline_options.h
+index 4a5015d..980b1e7 100644
+--- a/emulator/launcher/cmdline/include/android/cmdline_options.h
++++ b/emulator/launcher/cmdline/include/android/cmdline_options.h
+@@ -261,7 +261,7 @@ OPT_FLAG(skip_adb_auth, "Skip adb authentication dialogue")
+ 
+ OPT_FLAG(metrics_to_console, "Enable usage metrics and print the messages to stdout")
+ OPT_FLAG(debug_metrics, "Log metrics events to console without changing the backend writer")
+-OPT_FLAG(metrics_collection, "Enable usage metrics and send them to google play")
++OPT_FLAG(metrics_collection, "Ignored in ModAVD. Uploads are disabled.")
+ OPT_PARAM(metrics_to_file, "<file>",
+           "Enable usage metrics and write the messages into specified file")
+ OPT_FLAG(no_metrics, "Disable metrics collection")
+diff --git a/emulator/launcher/main_lib.cc b/emulator/launcher/main_lib.cc
+index 9657fda..9e47093 100644
+--- a/emulator/launcher/main_lib.cc
++++ b/emulator/launcher/main_lib.cc
+@@ -63,7 +63,6 @@
+ #include "goldfish/fsimage/qcow2.h"
+ #include "goldfish/metrics/configure_metrics_writer.h"
+ #include "goldfish/metrics/metrics_reporter.h"
+-#include "goldfish/metrics/studio_config.h"
+ #include "goldfish/storage/storage_capacity.h"
+ #include "goldfish/tools/aemu_version.h"
+ #include "gpu_info.h"
+@@ -117,94 +116,20 @@ void ShowVersion() {
+                                  goldfish::version::GetEmulatorBuildId());
+ }
+ 
+-void WarnAboutNoMetricsConsentInput() {
+-    printf("##############################################################################\n");
+-    printf("##                        WARNING - ACTION REQUIRED                         ##\n");
+-    printf("##  Consider using the '-metrics-collection' flag to help improve the       ##\n");
+-    printf("##  emulator by sending anonymized usage data. Or use the '-no-metrics'     ##\n");
+-    printf("##  flag to bypass this warning and turn off the metrics collection.        ##\n");
+-    printf("##  In a future release this warning will turn into a one-time blocking     ##\n");
+-    printf("##  prompt to ask for explicit user input regarding metrics collection.     ##\n");
+-    printf("##                                                                          ##\n");
+-    printf("##  Please see '-help-metrics-collection' for more details. You can use     ##\n");
+-    printf("##  '-metrics-to-file' or '-metrics-to-console' flags to see what type of   ##\n");
+-    printf("##  data is being collected by emulator as part of usage statistics.        ##\n");
+-    printf("##############################################################################\n");
+-}
+-
+-std::string EmulatorMetricsUserId(const fs::path& user_directory) {
+-    auto path = user_directory / "userid";
+-    if (android::base::file::exists(path)) {
+-        auto id = android::base::file::read_whole_file(path, /*binary=*/false);
+-        if (id.ok() && !id->empty()) {
+-            return *id;
+-        }
+-        LOG(ERROR) << "failed to read emulator metrics user id, re-generating...";
+-    }
+-    auto uuid = ::goldfish::metrics::Uuid::Generate().ToString();
+-    const fs::path temp_path = user_directory / absl::StrCat("userid.tmp.", uuid);
+-    if (const absl::Status status =
+-                android::base::file::CreatePrivateFileExclusive(temp_path, uuid);
+-        !status.ok()) {
+-        LOG(ERROR) << "Failed to create temporary metrics user id file: " << status
+-                   << ". Continuing with an ephemeral metrics user ID for this session.";
+-        return uuid;
+-    }
+-    if (const absl::Status status =
+-                android::base::file::mv_file(temp_path, path, /*fallback_to_copy_rm=*/false);
+-        !status.ok()) {
+-        LOG(ERROR) << "Failed to persist metrics user id file: " << status
+-                   << ". Check directory permissions or concurrent file locks in '"
+-                   << user_directory.string()
+-                   << "'. Continuing with an ephemeral metrics user ID for this session.";
+-        android::base::file::rm(temp_path).IgnoreError();
+-    }
+-    return uuid;
+-}
+-
+-::goldfish::metrics::MetricsWriterConfig GetMetricsWriterConfig(const AndroidOptions& opts,
+-                                                                const fs::path& user_dir) {
++// Keep explicit local diagnostics. Do not query Studio's consent or allocate a
++// metrics identifier for a standalone ModAVD installation.
++::goldfish::metrics::MetricsWriterConfig GetMetricsWriterConfig(const AndroidOptions& opts) {
+     using enum ::goldfish::metrics::MetricsWriterType;
+-    auto user_id = ::goldfish::metrics::studio::GetMetricsUserId(user_dir);
+-    if (user_id.empty()) {
+-        // create our own one if there's no studio config
+-        user_id = EmulatorMetricsUserId(user_dir);
+-    }
+-    if (opts.no_metrics) {
+-        // do nothing
+-        LOG(WARNING) << "Metrics disabled by user";
+-        return {.type = kNone, .user_id = user_id};
+-    } else if (opts.metrics_to_console) {
+-        LOG(INFO) << "Metrics will be written to console";
+-        return {.type = kConsole, .user_id = user_id};
+-    } else if (opts.metrics_collection) {
+-        LOG(INFO) << "Metrics will be uploaded directly by the emulator";
+-        return {.type = kPlaystore,
+-                .playstore_url = "https://play.googleapis.com/log?format=raw",
+-                .user_id = user_id,
+-                .user_upload_consent = true};
+-    } else if (opts.metrics_to_file) {
+-        LOG(INFO) << "Metrics will be written to: " << opts.metrics_to_file;
+-        return {.type = kFile, .file_path = opts.metrics_to_file, .user_id = user_id};
+-    } else {
+-        // No CLI overrides, use studio settings.
+-        switch (::goldfish::metrics::studio::GetUserMetricsOptIn(user_dir)) {
+-            using enum ::goldfish::metrics::studio::OptInState;
+-        case kOptedIn:
+-            LOG(INFO) << "Metrics will be written to file and uploaded by Studio";
+-            return {.type = kStudio,
+-                    .studio_spool_dir = ::goldfish::metrics::studio::GetSpoolDirectory(user_dir),
+-                    .user_id = user_id,
+-                    .user_upload_consent = true};
+-        case kOptedOut:
+-            LOG(INFO) << "Studio user opted out of metrics";
+-            return {.type = kNone, .user_id = user_id};
+-        case kUnknown:
+-            break;
+-        }
+-        WarnAboutNoMetricsConsentInput();
+-        return {.type = kNone, .user_id = user_id};
++    if (opts.metrics_collection) {
++        LOG(WARNING) << "ModAVD ignores -metrics-collection. Uploads are disabled.";
++    }
++    if (!opts.no_metrics && opts.metrics_to_console) {
++        return {.type = kConsole};
+     }
++    if (!opts.no_metrics && opts.metrics_to_file) {
++        return {.type = kFile, .file_path = opts.metrics_to_file};
++    }
++    return {.type = kNone};
+ }
+ 
+ void ListAvds(const AndroidOptions& opts, const android::goldfish::UserPaths& user_paths,
+@@ -444,7 +369,7 @@ MainResult RunMain(int argc, char** argv) {
+     }
+ 
+     const auto session_id = ::goldfish::metrics::Uuid::Generate();
+-    auto metrics_writer_config = GetMetricsWriterConfig(opts, user_paths->user_directory);
++    auto metrics_writer_config = GetMetricsWriterConfig(opts);
+     const auto crash_consent = metrics_writer_config.user_upload_consent
+                                        ? android::crashreport::Consent::ALWAYS
+                                        : android::crashreport::Consent::NEVER;
+@@ -497,43 +422,10 @@ MainResult RunMain(int argc, char** argv) {
+     options.call_previous_handler = true;
+     absl::InstallFailureSignalHandler(options);
+ 
+-    // `event_loop` must outlive `reporter` because StudioFileMetricsWriter
+-    // registers a repeating timer on `event_loop` and cancels it when
+-    // `reporter` is destroyed (including on early returns).
+     auto event_loop = ::goldfish::async::LibuvEventLoop::Create("LauncherLoop");
+     auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(session_id);
+ 
+-    std::vector<std::string> crashed_metrics_sessions;
+-    if (metrics_writer_config.type == ::goldfish::metrics::MetricsWriterType::kStudio) {
+-        if (!::android::base::file::exists(metrics_writer_config.studio_spool_dir)) {
+-            if (auto s = ::android::base::file::mkdir_recursive(
+-                        metrics_writer_config.studio_spool_dir, 0755);
+-                !s.ok()) {
+-                LOG(ERROR)
+-                        << "Failed to create metrics spool directory, reporting will be disabled: "
+-                        << metrics_writer_config.studio_spool_dir << " - " << s;
+-                metrics_writer_config.type = ::goldfish::metrics::MetricsWriterType::kNone;
+-            }
+-        } else if (!::android::base::file::is_dir(metrics_writer_config.studio_spool_dir)) {
+-            LOG(ERROR) << "Metrics spool path is not a directory, reporting will be disabled: "
+-                       << metrics_writer_config.studio_spool_dir;
+-            metrics_writer_config.type = ::goldfish::metrics::MetricsWriterType::kNone;
+-        }
+-        crashed_metrics_sessions =
+-                ::goldfish::metrics::StudioFileMetricsWriter::FinalizeAbandonedSessionFiles(
+-                        metrics_writer_config.studio_spool_dir);
+-    }
+     ::goldfish::metrics::ConfigureMetricsWriter(*reporter, metrics_writer_config, *event_loop);
+-    for (const auto& session_id : crashed_metrics_sessions) {
+-        LOG(WARNING) << "Reporting crashed metrics session: " << session_id;
+-        reporter->Report([&session_id](android_studio::AndroidStudioEvent& event) {
+-            event.set_studio_session_id(session_id);
+-            // TODO(b/476380758): Remove once abandoned-session recovery checks
+-            // for a matching minidump before reporting crashes = 1.
+-            event.mutable_emulator_details()->set_crashes(1);
+-        });
+-    }
+-
+     android::crashreport::CrashSystem::Get().UploadEntries(crash_consent, {});
+ 
+     // This is needed for gfxstream to be able to load GL libs.
+diff --git a/emulator/libs/metrics/include/goldfish/metrics/configure_metrics_writer.h b/emulator/libs/metrics/include/goldfish/metrics/configure_metrics_writer.h
+index fbbbec0..5c38855 100644
+--- a/emulator/libs/metrics/include/goldfish/metrics/configure_metrics_writer.h
++++ b/emulator/libs/metrics/include/goldfish/metrics/configure_metrics_writer.h
+@@ -41,7 +41,7 @@ struct MetricsWriterConfig {
+ };
+ 
+ inline void ConfigureMetricsWriter(MetricsReporter& reporter, MetricsWriterConfig config,
+-                                   goldfish::async::EventLoop& event_loop) {
++                                   goldfish::async::EventLoop& /*event_loop*/) {
+     switch (config.type) {
+         using enum MetricsWriterType;
+     case kConsole:
+@@ -51,15 +51,9 @@ inline void ConfigureMetricsWriter(MetricsReporter& reporter, MetricsWriterConfi
+         reporter.SetWriter(std::make_unique<::goldfish::metrics::StreamOwnerTextMetricsWriter>(
+                 std::make_unique<std::ofstream>(config.file_path, std::ios::app)));
+         break;
++    // A restored or forwarded configuration must not start a remote writer.
+     case kStudio:
+-        reporter.SetWriter(std::make_unique<::goldfish::metrics::StudioFileMetricsWriter>(
+-                config.studio_spool_dir, reporter.session_id(), event_loop));
+-        break;
+     case kPlaystore:
+-        // Uploads on the reporter's worker thread, not on `event_loop`.
+-        reporter.SetWriter(std::make_unique<::goldfish::metrics::PlaystoreMetricsWriter>(
+-                config.playstore_url, config.user_id));
+-        break;
+     case kNone:
+     default:
+         break;
