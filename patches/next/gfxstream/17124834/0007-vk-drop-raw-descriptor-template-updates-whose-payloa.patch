@@ -1,0 +1,115 @@
+From 3f17f1b12aad92333e651f38d64203dcde6af9a3 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 11:48:26 +0100
+Subject: [PATCH 07/12] vk: drop raw descriptor-template updates whose payload
+ was lost in transit
+
+The raw vkUpdateDescriptorSetWithTemplate(KHR) and
+vkCmdPushDescriptorSetWithTemplate(KHR) commands marshal pData, an
+untyped const void*, as a single byte, so the host driver read the
+descriptor payload out of a 1-byte buffer and crashed (seen with
+guests whose encoder predates the Sized path). The decoder now drops
+these calls and logs once per command.
+
+Ported on 12-12 from the classic engine's ModAVD patches to the
+next-generation engine's gfxstream; built and measured there in
+headless runs only (no game, no window). Archive, not part of the
+first release.
+
+Refs ModAVD/ModAVD#299
+---
+ host/vulkan/vk_decoder.cpp | 60 +++++++++++++++++++++++++++++++++-----
+ 1 file changed, 52 insertions(+), 8 deletions(-)
+
+diff --git a/host/vulkan/vk_decoder.cpp b/host/vulkan/vk_decoder.cpp
+index efd2535..b778b4d 100644
+--- a/host/vulkan/vk_decoder.cpp
++++ b/host/vulkan/vk_decoder.cpp
+@@ -8482,8 +8482,19 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                         (unsigned long long)descriptorUpdateTemplate, (unsigned long long)pData);
+                 }
+                 if (CC_LIKELY(vk)) {
+-                    vk->vkUpdateDescriptorSetWithTemplate(unboxed_device, descriptorSet,
+-                                                          descriptorUpdateTemplate, pData);
++                    // MAS: raw vkUpdateDescriptorSetWithTemplate carries pData as a single byte (generated
++                    // marshaling of an untyped const void*), so the driver would read the
++                    // descriptor payload out of a 1-byte buffer: access violation inside the
++                    // host Vulkan driver and the emulator dies (Star Rail -force-vulkan on the
++                    // API 34 image, whose guest vkGetDeviceProcAddr hands out the raw encoder
++                    // for the KHR alias). The payload is lost on the wire; drop the call.
++                    static bool sWarned = false;
++                    if (!sWarned) {
++                        sWarned = true;
++                        GFXSTREAM_ERROR(
++                            "Dropping raw vkUpdateDescriptorSetWithTemplate: the guest sent no descriptor "
++                            "payload (guest Vulkan encoder predates the Sized path)");
++                    }
+                 }
+                 vkStream->unsetHandleMapping();
+                 if (m_snapshotsEnabled) {
+@@ -11318,8 +11329,19 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                         (unsigned long long)set, (unsigned long long)pData);
+                 }
+                 if (CC_LIKELY(vk)) {
+-                    vk->vkCmdPushDescriptorSetWithTemplate(
+-                        unboxed_commandBuffer, descriptorUpdateTemplate, layout, set, pData);
++                    // MAS: raw vkCmdPushDescriptorSetWithTemplate carries pData as a single byte (generated
++                    // marshaling of an untyped const void*), so the driver would read the
++                    // descriptor payload out of a 1-byte buffer: access violation inside the
++                    // host Vulkan driver and the emulator dies (Star Rail -force-vulkan on the
++                    // API 34 image, whose guest vkGetDeviceProcAddr hands out the raw encoder
++                    // for the KHR alias). The payload is lost on the wire; drop the call.
++                    static bool sWarned = false;
++                    if (!sWarned) {
++                        sWarned = true;
++                        GFXSTREAM_ERROR(
++                            "Dropping raw vkCmdPushDescriptorSetWithTemplate: the guest sent no descriptor "
++                            "payload (guest Vulkan encoder predates the Sized path)");
++                    }
+                 }
+                 vkStream->unsetHandleMapping();
+                 if (m_snapshotsEnabled) {
+@@ -13323,8 +13345,19 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                         (unsigned long long)set, (unsigned long long)pData);
+                 }
+                 if (CC_LIKELY(vk)) {
+-                    vk->vkCmdPushDescriptorSetWithTemplateKHR(
+-                        unboxed_commandBuffer, descriptorUpdateTemplate, layout, set, pData);
++                    // MAS: raw vkCmdPushDescriptorSetWithTemplateKHR carries pData as a single byte (generated
++                    // marshaling of an untyped const void*), so the driver would read the
++                    // descriptor payload out of a 1-byte buffer: access violation inside the
++                    // host Vulkan driver and the emulator dies (Star Rail -force-vulkan on the
++                    // API 34 image, whose guest vkGetDeviceProcAddr hands out the raw encoder
++                    // for the KHR alias). The payload is lost on the wire; drop the call.
++                    static bool sWarned = false;
++                    if (!sWarned) {
++                        sWarned = true;
++                        GFXSTREAM_ERROR(
++                            "Dropping raw vkCmdPushDescriptorSetWithTemplateKHR: the guest sent no descriptor "
++                            "payload (guest Vulkan encoder predates the Sized path)");
++                    }
+                 }
+                 vkStream->unsetHandleMapping();
+                 if (m_snapshotsEnabled) {
+@@ -13497,8 +13530,19 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                         (unsigned long long)descriptorUpdateTemplate, (unsigned long long)pData);
+                 }
+                 if (CC_LIKELY(vk)) {
+-                    vk->vkUpdateDescriptorSetWithTemplateKHR(unboxed_device, descriptorSet,
+-                                                             descriptorUpdateTemplate, pData);
++                    // MAS: raw vkUpdateDescriptorSetWithTemplateKHR carries pData as a single byte (generated
++                    // marshaling of an untyped const void*), so the driver would read the
++                    // descriptor payload out of a 1-byte buffer: access violation inside the
++                    // host Vulkan driver and the emulator dies (Star Rail -force-vulkan on the
++                    // API 34 image, whose guest vkGetDeviceProcAddr hands out the raw encoder
++                    // for the KHR alias). The payload is lost on the wire; drop the call.
++                    static bool sWarned = false;
++                    if (!sWarned) {
++                        sWarned = true;
++                        GFXSTREAM_ERROR(
++                            "Dropping raw vkUpdateDescriptorSetWithTemplateKHR: the guest sent no descriptor "
++                            "payload (guest Vulkan encoder predates the Sized path)");
++                    }
+                 }
+                 vkStream->unsetHandleMapping();
+                 if (m_snapshotsEnabled) {

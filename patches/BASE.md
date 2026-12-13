@@ -2,6 +2,7 @@
 
 ModAVD 在 AOSP `emu-main-dev` 上改了三个仓库。每个目录是该仓库从 AOSP 基准到编译时分支头的完整 `git format-patch` 输出，按文件名顺序用 `git am --keep-cr` 回放。各版本用的目录：
 `series.json` 的 `platforms` 按补丁文件名排序，一项对应一个补丁；取值是 `windows`、`macos`、`linux` 或 `all`。目录表的「平台」是这一列的汇总。
+新一代引擎（`emu-main-next`）的补丁在 `next/` 下，基准和回放办法见文末「新一代引擎」一节，和下面经典引擎的各组互不相干。
 
 
 | 版本 | qemu | gfxstream | Crashpad |
@@ -147,4 +148,46 @@ git clone https://android.googlesource.com/platform/external/qemu
 cd qemu
 git checkout -b 0.50.0 f0c183f1cc7456ecd6f3607f2f47893768ae4334
 git am --keep-cr ../patches/qemu/0.50.0/*.patch
+```
+
+## 新一代引擎（`patches/next/`）
+
+新一代引擎（AOSP `emu-main-next`：goldfish 启动器 + QEMU 11 + gfxstream，ModAVD/ModAVD#299）的补丁放在 `next/<项目>/<目录>/`，和上面经典引擎的 `qemu/`、`gfxstream/`、`crashpad/` 互不相干：基准不同、各自回放，经典各组的目录和说明不因它变。还没有随哪个版本发布，所以上面的版本表里没有它。
+
+三个项目都钉在同一个上游快照上（goldfish、QEMU 是 AOSP 构建 17124834 的快照，gfxstream 是和它搭配的那个提交），目录名就用这个构建号：
+
+| 项目 | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁目录 |
+| --- | --- | --- | --- |
+| goldfish（启动器） | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 见下表 |
+| QEMU | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 见下表 |
+| gfxstream | `platform/hardware/google/gfxstream` | `5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942` | 见下表 |
+
+有补丁的目录登记在 `series.json`（`dir` 以 `next/` 开头），和经典各组一样由 `scripts/checks.py patches` 浅取基准回放、核对补丁数和树：
+
+| 目录（新一代引擎） | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁数 | 平台 | 回放后的树 = 本地分支头 | 许可证 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 7 | windows / all | `cbda445be9b9bd480537a59bd3b4106553302a96` | 按所改文件，见下文：4 个 Apache-2.0，3 个按文件分 |
+| `next/qemu/17124834` | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 6 | windows | `bad1702c4054f51561106ba7724d0d4590b12a8a` | GPL-2.0（都只改 QEMU 本体文件，见下文） |
+| `next/gfxstream/17124834` | `platform/hardware/google/gfxstream` | `5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942` | 12 | windows / all | `b54be32ad4decff30d7f73813465381012154daa` | Apache-2.0（见下文） |
+
+`next/goldfish/17124834` 的第一版只收两类改动：
+- 隐私（0001–0004，标题以 `MAS local:` 开头，平台 `all`）：启动器不再下载远端特性开关（0001）、不再检查更新（0002）、不再上传使用统计，也不读 Android Studio 的统计授权（0003，`-metrics-to-console`、`-metrics-to-file` 照旧写本地），不再上传崩溃报告，`crashreport --upload` 直接报错（0004）。
+- 数据盘直写（0005，平台 `windows`）：WHPX 下名为 `userdata` 的 qcow2 设备对客体报告为直写盘、不许客体再开写缓存，客体的刷新请求照旧落到 qcow2 文件；别的盘和 KVM、HVF 不变。带单元测试。
+
+**这个分支（`exp/next-perf-batch1`）是存档，不进第一版**：在第一版上面叠了 12-12 实验里其余的改动，只在无头、无游戏的条件下编过、量过，没在真实游戏、窗口、不同显卡上测过，也没审过，不能照这个发版。
+- `next/goldfish/17124834` 的 0006–0007（`MAS experiment:`，平台 `windows`）：`MODAVD_TEST_NO_SOUND_CARD=1` 时无头无声的实例不建 virtio 声卡（0006，只为隔离测量）；启动器把 `ANDROID_EMU_ASG_AWAKE_SPIN_US`（0/200）、`ANDROID_EMU_ASG_STATS`（0/1）、`ANDROID_EMU_VK_ASTC_BC3`（0/2）三个诊断开关转给渲染器（0007，单独的诊断版，12-12 的主表没带它）。
+- `next/qemu/17124834`（平台 `windows`）：WHPX 的 TSC 不被运行时同步回拨、暂停期间停分区时间、恢复后追上虚拟时钟、报告不变 TSC（0001，`ANDROID_EMU_WHPX_INVTSC=0` 关掉）；file-win32 相邻的 iovec 一次读写、只缓冲 64 KiB 以内的小请求、读错误如实上报（0002）；协程栈按需提交（0003）；块设备线程池的空闲线程不退出（0004）；主循环用 WSAPoll 轮询全部套接字（0005）；气球的空闲页上报在 Windows 上用 DiscardVirtualMemory 还给系统（0006）。
+- `next/gfxstream/17124834`：线程栈只保留不提交（0001，`windows`）；基础库单测在 Windows 上能链接（0002，`windows`）；ESSL 3.10 计算着色器被宿主拒绝时改按 GLSL 4.30 编（0003）；`wglMakeCurrent()` 失败不再当成功（0004）；YUV 转换程序编不过不再中止（0005）；读回重叠拷贝后拷最新的一帧（0006）；丢掉载荷在传输中丢了的描述符模板更新（0007）；暂存缓冲按需增长（0008）；大包以后流缓冲和内存池缩回、每分钟一行内存统计（0009）；ASG 消费端读完先短轮询 200 µs（0010）；空闲的 ASTC CPU 解码上下文释放（0011）；GPU 模拟 ASTC 时按图片决定转不转 BC3，`ANDROID_EMU_VK_ASTC_BC3=2` 默认（0012，含重新生成的三个 `AstcToBc3_*.inl`）。
+
+许可证按所改文件的文件头：0001、0002 只改 Apache-2.0 文件头的 `main_lib.cc`；0003 改 Apache-2.0 文件头的 `main_lib.cc`、`configure_metrics_writer.h`，以及没有文件头的 `help.cc`、`cmdline_options.h`（goldfish 仓库根目录没有 `LICENSE`）；0004 改 GPL-2.0 文件头的 `crash_uploader.cc`，Apache-2.0 文件头的 `crashreport.cc`、`main_lib.cc`；0005 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0006、0007 只改 Apache-2.0 文件头的 `audio_device.cc`、`gpu_device.cc`、`gpu_device_test.cc`。`next/qemu/17124834` 的 6 个补丁只改 QEMU 本体文件，按 GPL-2.0：`whpx-all.c`（GPL-2.0 或更新版本）、`thread-pool.c`、`virtio-balloon.c`（GPL-2.0），`file-win32.c`、`coroutine-windows.c`、`main-loop.c` 带 MIT 文件头，文件头保留不变。`next/gfxstream/17124834` 改的文件都带 Apache-2.0 文件头，没有文件头的三个 `BUILD.bazel`、`astc_to_bc3.comp` 和生成的三个 `AstcToBc3_*.inl` 按仓库 `LICENSE` 属 Apache-2.0。
+
+「回放后的树」一栏是本地分支头的编号，它不在公开服务器上；回放后的树（`git rev-parse HEAD^{tree}`）与它相同。
+
+回放示例：
+
+```sh
+git init goldfish && cd goldfish
+git fetch --depth 1 https://android.googlesource.com/platform/hardware/generic/goldfish e5796de409e8e612fa969f313ceabb4a9ea61d93
+git checkout -b next FETCH_HEAD
+git am --keep-cr ../patches/next/goldfish/17124834/*.patch
 ```

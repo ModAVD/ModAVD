@@ -1,0 +1,69 @@
+From baf079efce335131fa899a624a06cf7049e88cda Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 11:48:25 +0100
+Subject: [PATCH 01/12] MAS local: reserve, not commit, Thread stacks on
+ Windows
+
+CreateThread() commits the stack size it is given unless
+STACK_SIZE_PARAM_IS_A_RESERVATION is set, so every render thread
+(2 MiB asked) committed its whole stack up front, with no guard page.
+Thread::start() now passes the size as a reservation: what was
+reserved before (at least 1 MiB) plus 64 KiB for the guard page and
+the overflow area, so no thread has less usable stack than before, and
+the stack is committed page by page as it grows.
+
+Ported on 12-12 from the classic engine's ModAVD patches to the
+next-generation engine's gfxstream; built and measured there in
+headless runs only (no game, no window). Archive, not part of the
+first release.
+
+Refs ModAVD/ModAVD#299
+---
+ common/base/Thread_win32.cpp | 27 +++++++++++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/common/base/Thread_win32.cpp b/common/base/Thread_win32.cpp
+index 56caacd..0916438 100644
+--- a/common/base/Thread_win32.cpp
++++ b/common/base/Thread_win32.cpp
+@@ -25,6 +25,29 @@
+ namespace gfxstream {
+ namespace base {
+ 
++namespace {
++
++// Without STACK_SIZE_PARAM_IS_A_RESERVATION, the size given to CreateThread()
++// is how much stack is *committed* up front; the reservation is then the
++// executable's default (1 MiB here) or that size rounded up to a whole MiB.
++// RenderThread asks for 2 MiB, so every render thread committed 2 MiB that it
++// mostly never touches, with no guard page below it (ModAVD/ModAVD#254).
++//
++// Pass the size as a reservation instead and let the stack grow page by page
++// through its guard page. Reserve what was reserved before (at least 1 MiB)
++// plus 64 KiB for the guard page and the stack overflow area, so no thread
++// ends up with less usable stack than it had.
++SIZE_T stackReservation(int stackSize) {
++    if (stackSize <= 0) {
++        return 0;  // Executable defaults, as before.
++    }
++    constexpr SIZE_T kMiB = 1024 * 1024;
++    const SIZE_T rounded = (static_cast<SIZE_T>(stackSize) + kMiB - 1) / kMiB * kMiB;
++    return rounded + 64 * 1024;
++}
++
++}  // namespace
++
+ Thread::Thread(ThreadFlags flags, int stackSize, std::optional<std::string> nameOpt)
+     : mStackSize(stackSize), mFlags(flags), mNameOpt(std::move(nameOpt)) {}
+ 
+@@ -45,8 +68,8 @@ bool Thread::start() {
+     bool ret = true;
+     mStarted = true;
+     DWORD threadId = 0;
+-    mThread = CreateThread(NULL, mStackSize, &Thread::thread_main, this, 0,
+-                           &threadId);
++    mThread = CreateThread(NULL, stackReservation(mStackSize), &Thread::thread_main, this,
++                           mStackSize > 0 ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0, &threadId);
+     if (!mThread) {
+         // don't reset mStarted: we're artifically limiting the user's
+         // ability to retry the failed starts here.

@@ -1,0 +1,40 @@
+From 685c6c62dc517bf8cf5aa9424ecd74f764d4d36d Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 11:46:06 +0100
+Subject: [PATCH 4/6] thread-pool: keep idle block I/O workers on Windows
+
+On Windows an idle worker waits on request_cond without the 10 s
+timeout, so burst workers are kept instead of exiting and being
+created again (on the classic engine every exiting thread left heap
+behind in the OpenGL driver and the commit charge kept growing).
+Shutdown and max_threads changes still signal request_cond, and the
+loop rechecks the limit. Other hosts keep the timed wait.
+
+Ported on 12-12 from the classic engine's ModAVD patches to QEMU 11 for
+the next-generation engine; built and measured there in headless runs
+only (no game, no window). Archive, not part of the first release.
+
+Refs ModAVD/ModAVD#299
+---
+ util/thread-pool.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/util/thread-pool.c b/util/thread-pool.c
+index 8f8cb38..a4775c2 100644
+--- a/util/thread-pool.c
++++ b/util/thread-pool.c
+@@ -93,7 +93,14 @@ static void *worker_thread(void *opaque)
+ 
+         if (QTAILQ_EMPTY(&pool->request_list)) {
+             pool->idle_threads++;
++#ifdef _WIN32
++            /* Retain burst workers. Shutdown and max_threads changes signal
++             * request_cond and the loop above rechecks the limit. */
++            qemu_cond_wait(&pool->request_cond, &pool->lock);
++            ret = 1;
++#else
+             ret = qemu_cond_timedwait(&pool->request_cond, &pool->lock, 10000);
++#endif
+             pool->idle_threads--;
+             if (ret == 0 &&
+                 QTAILQ_EMPTY(&pool->request_list) &&

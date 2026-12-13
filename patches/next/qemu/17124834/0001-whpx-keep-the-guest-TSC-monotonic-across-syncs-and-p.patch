@@ -1,0 +1,346 @@
+From a3f4a1f5d6bd03932f991e0a1f0f400b85cd8036 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 11:46:06 +0100
+Subject: [PATCH 1/6] whpx: keep the guest TSC monotonic across syncs and
+ pauses; invariant TSC
+
+Ports the classic engine's WHPX TSC series to QEMU 11's CPU and
+virtual clock interfaces:
+
+- a runtime register sync no longer writes the TSC back, so it never
+  rewinds a running vCPU; the TSC is only written on reset and loadvm
+  (whpx_set_registers() takes restore_time);
+- while the VM is stopped the partition time is suspended, and on
+  resume the TSC catches up with the virtual clock instead of jumping;
+  the lead is forgotten when reset or loadvm set the TSC;
+- CPUID 0x80000007 reports an invariant TSC to the guest and the
+  hypervisor's invariant TSC is turned on where it is offered, so the
+  guest keeps the TSC clock source; ANDROID_EMU_WHPX_INVTSC=0 turns
+  both off.
+
+Ported on 12-12 from the classic engine's ModAVD patches to QEMU 11 for
+the next-generation engine; built and measured there in headless runs
+only (no game, no window). Archive, not part of the first release.
+
+Refs ModAVD/ModAVD#299
+---
+ target/i386/whpx/whpx-all.c | 225 ++++++++++++++++++++++++++++++++++--
+ 1 file changed, 215 insertions(+), 10 deletions(-)
+
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index 44e7607..e768eee 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -31,6 +31,8 @@
+ #include "qemu/main-loop.h"
+ #include "qemu/queue.h"
+ #include "system/cpus.h"
++#include "system/cpu-timers.h"
++#include "qemu/timer.h"
+ #include "system/runstate.h"
+ #include "system/whpx.h"
+ #if !defined(NTDDI_WIN10_CO)
+@@ -128,7 +130,7 @@ static const WHV_REGISTER_NAME whpx_register_names[] = {
+     WHvX64RegisterXmmControlStatus,
+ 
+     /* X64 MSRs */
+-    WHvX64RegisterTsc,
++    /* A runtime register sync must never rewind a running vCPU's TSC. */
+     WHvX64RegisterEfer,
+ #ifdef TARGET_X86_64
+     WHvX64RegisterKernelGsBase,
+@@ -288,7 +290,197 @@ void whpx_vcpu_kick_out_of_hlt(CPUState *cpu) {
+     }
+ }
+ 
+-static void whpx_set_registers(CPUState* cpu) {
++/* TSC and virtual clock across a VM stop, see whpx_vm_state_change() */
++static int64_t whpx_vclock_offset;  /* cpu_get_clock() - get_clock() */
++static bool whpx_vclock_offset_valid;
++static int64_t whpx_vclock_stopped; /* cpu_get_clock() while stopped */
++static int64_t whpx_tsc_lead;       /* ns the TSC ran on alone at stop */
++
++typedef HRESULT (WINAPI *ResumeTimeFn)(WHV_PARTITION_HANDLE);
++static ResumeTimeFn whpx_resume_time;
++
++static int whpx_get_tsc(CPUState *cpu)
++{
++    CPUX86State *env = cpu_env(cpu);
++    WHV_REGISTER_NAME tsc_reg = WHvX64RegisterTsc;
++    WHV_REGISTER_VALUE tsc_val;
++    HRESULT hr;
++    struct whpx_state *whpx = &whpx_global;
++
++    hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
++        whpx->partition, cpu->cpu_index, &tsc_reg, 1, &tsc_val);
++    if (FAILED(hr)) {
++        error_report("WHPX: Failed to get TSC, hr=%08lx", hr);
++        return -1;
++    }
++
++    env->tsc = tsc_val.Reg64;
++    return 0;
++}
++
++static int whpx_set_tsc(CPUState *cpu)
++{
++    CPUX86State *env = cpu_env(cpu);
++    WHV_REGISTER_NAME tsc_reg = WHvX64RegisterTsc;
++    WHV_REGISTER_VALUE tsc_val;
++    HRESULT hr;
++    struct whpx_state *whpx = &whpx_global;
++
++    /*
++     * Suspend the partition prior to setting the TSC to reduce the variance
++     * in TSC across vCPUs. When the first vCPU runs post suspend, the
++     * partition is automatically resumed.
++     */
++    if (whp_dispatch.WHvSuspendPartitionTime) {
++        /*
++         * Unable to suspend partition while setting TSC is not a fatal
++         * error. It just increases the likelihood of TSC variance between
++         * vCPUs and some guest OS are able to handle that just fine.
++         */
++        hr = whp_dispatch.WHvSuspendPartitionTime(whpx->partition);
++        if (FAILED(hr)) {
++            warn_report("WHPX: Failed to suspend partition, hr=%08lx", hr);
++        }
++    }
++
++    /* The TSC and the virtual clock now come from reset or loadvm. */
++    whpx_tsc_lead = 0;
++
++    tsc_val.Reg64 = env->tsc;
++    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
++        whpx->partition, cpu->cpu_index, &tsc_reg, 1, &tsc_val);
++    if (FAILED(hr)) {
++        error_report("WHPX: Failed to set TSC, hr=%08lx", hr);
++        return -1;
++    }
++
++    return 0;
++}
++
++static void whpx_vm_state_change(void *opaque, bool running, RunState state)
++{
++    struct whpx_state *whpx = &whpx_global;
++    HRESULT hr;
++    int64_t now, left;
++
++    if (!running) {
++        if (whp_dispatch.WHvSuspendPartitionTime) {
++            now = get_clock();
++            hr = whp_dispatch.WHvSuspendPartitionTime(whpx->partition);
++            if (FAILED(hr)) {
++                warn_report("WHPX: Failed to suspend partition time,"
++                            " hr=%08lx", hr);
++            }
++            whpx_vclock_stopped = cpu_get_clock();
++            whpx_tsc_lead = 0;
++            if (SUCCEEDED(hr) && whpx_vclock_offset_valid) {
++                /* host time now minus host time at cpu_disable_ticks() */
++                now -= whpx_vclock_stopped - whpx_vclock_offset;
++                whpx_tsc_lead = MIN(MAX(now, 0), NANOSECONDS_PER_SECOND);
++            }
++        }
++    } else if (whpx_resume_time) {
++        /*
++         * Time is suspended here: by the handler above, or by
++         * whpx_set_tsc() on the initial reset and on loadvm. Without
++         * WHvResumePartitionTime the first WHvRunVirtualProcessor call
++         * resumes it.
++         */
++        /* A resume callback may run before virtual ticks resume. */
++        const int64_t deadline = get_clock() + whpx_tsc_lead;
++        while (whpx_tsc_lead > 0) {
++            left = whpx_vclock_stopped + whpx_tsc_lead - cpu_get_clock();
++            if (left <= 0 || get_clock() >= deadline) {
++                break;
++            }
++            if (left > 2 * SCALE_MS) {
++                g_usleep((left - SCALE_MS) / SCALE_US);
++            }
++        }
++        whpx_tsc_lead = 0;
++        hr = whpx_resume_time(whpx->partition);
++        if (FAILED(hr)) {
++            warn_report("WHPX: Failed to resume partition time,"
++                        " hr=%08lx", hr);
++        }
++        whpx_vclock_offset = cpu_get_clock() - get_clock();
++        whpx_vclock_offset_valid = true;
++    }
++}
++
++static void whpx_enable_invariant_tsc(struct whpx_state *whpx)
++{
++    const char *env = getenv("ANDROID_EMU_WHPX_INVTSC");
++    WHV_PROCESSOR_FEATURES_BANKS cap, part;
++    UINT32 size;
++    HRESULT hr;
++
++    if (env && env[0] == '0') {
++        return;
++    }
++
++    memset(&cap, 0, sizeof(cap));
++    cap.BanksCount = WHV_PROCESSOR_FEATURES_BANKS_COUNT;
++    hr = whp_dispatch.WHvGetCapability(
++        WHvCapabilityCodeProcessorFeaturesBanks, &cap, sizeof(cap), &size);
++    if (FAILED(hr)) {
++        printf("WHPX: invariant TSC: no processor feature banks on this"
++               " hypervisor (hr=%08lx)\n", hr);
++        return;
++    }
++
++    memset(&part, 0, sizeof(part));
++    part.BanksCount = WHV_PROCESSOR_FEATURES_BANKS_COUNT;
++    hr = whp_dispatch.WHvGetPartitionProperty(
++        whpx->partition, WHvPartitionPropertyCodeProcessorFeaturesBanks,
++        &part, sizeof(part), &size);
++    if (FAILED(hr)) {
++        printf("WHPX: invariant TSC: hypervisor %s it, partition features"
++               " unreadable (hr=%08lx)\n",
++               cap.Bank1.TscInvariantSupport ? "offers" : "does not offer",
++               hr);
++        return;
++    }
++
++    if (!cap.Bank1.TscInvariantSupport || part.Bank1.TscInvariantSupport) {
++        printf("WHPX: invariant TSC: hypervisor %s it, partition has it %s\n",
++               cap.Bank1.TscInvariantSupport ? "offers" : "does not offer",
++               part.Bank1.TscInvariantSupport ? "on" : "off");
++        return;
++    }
++
++    part.Bank1.TscInvariantSupport = 1;
++    hr = whp_dispatch.WHvSetPartitionProperty(
++        whpx->partition, WHvPartitionPropertyCodeProcessorFeaturesBanks,
++        &part, sizeof(part));
++    printf("WHPX: invariant TSC: hypervisor offers it, partition had it off,"
++           " turning it on: %s (hr=%08lx)\n",
++           FAILED(hr) ? "failed" : "ok", hr);
++}
++
++static uint32_t whpx_cpuid_80000007_edx(uint64_t default_edx)
++{
++    const char *setting = getenv("ANDROID_EMU_WHPX_INVTSC");
++    const bool mode = !setting || setting[0] != '0';
++    static int logged;
++    uint32_t edx = (uint32_t)default_edx;
++
++    if (mode) {
++        edx |= CPUID_APM_INVTSC;
++    } else {
++        edx &= ~CPUID_APM_INVTSC;
++    }
++    if (!qatomic_xchg(&logged, 1)) {
++        printf("WHPX: CPUID 0x80000007 EDX invariant TSC: hypervisor %s,"
++               " guest %s%s\n",
++               (default_edx & CPUID_APM_INVTSC) ? "has it" : "lacks it",
++               (edx & CPUID_APM_INVTSC) ? "has it" : "lacks it",
++               mode ? "" : " (ANDROID_EMU_WHPX_INVTSC=0)");
++    }
++    return edx;
++}
++
++static void whpx_set_registers(CPUState* cpu, bool restore_time) {
+     struct whpx_state* whpx = &whpx_global;
+     struct AccelCPUState* vcpu = get_whpx_vcpu(cpu);
+     CPUX86State* env = cpu_env(cpu);
+@@ -404,8 +596,9 @@ static void whpx_set_registers(CPUState* cpu) {
+     idx += 1;
+ 
+     /* MSRs */
+-    assert(whpx_register_names[idx] == WHvX64RegisterTsc);
+-    vcxt.values[idx++].Reg64 = env->tsc;
++    if (restore_time) {
++        whpx_set_tsc(cpu);
++    }
+     assert(whpx_register_names[idx] == WHvX64RegisterEfer);
+     vcxt.values[idx++].Reg64 = env->efer;
+ #ifdef TARGET_X86_64
+@@ -599,8 +792,9 @@ static void whpx_get_registers(CPUState* cpu) {
+     idx += 1;
+ 
+     /* MSRs */
+-    assert(whpx_register_names[idx] == WHvX64RegisterTsc);
+-    env->tsc = vcxt.values[idx++].Reg64;
++    if (!env->tsc_valid && !whpx_get_tsc(cpu)) {
++        env->tsc_valid = !runstate_is_running();
++    }
+     assert(whpx_register_names[idx] == WHvX64RegisterEfer);
+     env->efer = vcxt.values[idx++].Reg64;
+ #ifdef TARGET_X86_64
+@@ -1042,7 +1236,7 @@ static int whpx_vcpu_run(CPUState* cpu) {
+ 
+     do {
+         if (cpu->vcpu_dirty) {
+-            whpx_set_registers(cpu);
++            whpx_set_registers(cpu, false);
+             cpu->vcpu_dirty = false;
+         }
+ 
+@@ -1162,6 +1356,12 @@ static int whpx_vcpu_run(CPUState* cpu) {
+                 rcx = signature[1];
+                 rdx = signature[2];
+                 break;
++            case 0x80000007:
++                rax = vcpu->exit_ctx.CpuidAccess.DefaultResultRax;
++                rbx = vcpu->exit_ctx.CpuidAccess.DefaultResultRbx;
++                rcx = vcpu->exit_ctx.CpuidAccess.DefaultResultRcx;
++                rdx = whpx_cpuid_80000007_edx(vcpu->exit_ctx.CpuidAccess.DefaultResultRdx);
++                break;
+             case 0x80000001:
+                 rax = vcpu->exit_ctx.CpuidAccess.DefaultResultRax;
+                 /* Remove any support of OSVW */
+@@ -1232,12 +1432,12 @@ static void do_whpx_cpu_synchronize_state(CPUState* cpu, run_on_cpu_data arg) {
+ }
+ 
+ static void do_whpx_cpu_synchronize_post_reset(CPUState* cpu, run_on_cpu_data arg) {
+-    whpx_set_registers(cpu);
++    whpx_set_registers(cpu, true);
+     cpu->vcpu_dirty = false;
+ }
+ 
+ static void do_whpx_cpu_synchronize_post_init(CPUState* cpu, run_on_cpu_data arg) {
+-    whpx_set_registers(cpu);
++    whpx_set_registers(cpu, true);
+     if (whpx_in_loadvm) {
+         cpu->halted = false;
+         whpx_vcpu_kick_out_of_hlt(cpu);
+@@ -1800,7 +2000,7 @@ static int whpx_accel_init(AccelState* as, MachineState* ms) {
+         goto error;
+     }
+ 
+-    UINT32 cpuidExitList[] = {1, 7, WHPX_CPUID_SIGNATURE, 0x80000001};
++    UINT32 cpuidExitList[] = {1, 7, WHPX_CPUID_SIGNATURE, 0x80000001, 0x80000007};
+     hr = whp_dispatch.WHvSetPartitionProperty(whpx->partition,
+                                               WHvPartitionPropertyCodeCpuidExitList, cpuidExitList,
+                                               RTL_NUMBER_OF(cpuidExitList) * sizeof(UINT32));
+@@ -1831,6 +2031,7 @@ static int whpx_accel_init(AccelState* as, MachineState* ms) {
+         goto error;
+     }
+ 
++    whpx_enable_invariant_tsc(whpx);
+     hr = whp_dispatch.WHvSetupPartition(whpx->partition);
+     if (FAILED(hr)) {
+         error_report("WHPX: Failed to setup partition, hr=%08lx", hr);
+@@ -1839,6 +2040,9 @@ static int whpx_accel_init(AccelState* as, MachineState* ms) {
+     }
+ 
+     whpx_memory_init();
++    if (whp_dispatch.WHvSuspendPartitionTime && whpx_resume_time) {
++        qemu_add_vm_change_state_handler(whpx_vm_state_change, NULL);
++    }
+ 
+     /* cpu_interrupt_handler = whpx_handle_interrupt; */
+ 
+@@ -1910,6 +2114,7 @@ bool init_whp_dispatch() {
+     }
+     hLib = hWinHvPlatform;
+     LIST_WINHVPLATFORM_FUNCTIONS(WHP_LOAD_FIELD)
++    whpx_resume_time = (ResumeTimeFn)GetProcAddress(hLib, "WHvResumePartitionTime");
+ 
+     WHV_CAPABILITY_FEATURES features = {0};
+     UINT32 written_size = 0;

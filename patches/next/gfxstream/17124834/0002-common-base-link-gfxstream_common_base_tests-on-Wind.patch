@@ -1,0 +1,38 @@
+From 5d48e4884c04d6043bd3a917bd3d9e24454785ca Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 11:48:25 +0100
+Subject: [PATCH 02/12] common/base: link gfxstream_common_base_tests on
+ Windows
+
+The test target passed -undefined error to the linker on every
+platform; the Windows linker does not take it. Pass it everywhere
+but Windows, so the base tests (BumpPool among them) build there.
+
+Ported on 12-12 from the classic engine's ModAVD patches to the
+next-generation engine's gfxstream; built and measured there in
+headless runs only (no game, no window). Archive, not part of the
+first release.
+
+Refs ModAVD/ModAVD#299
+---
+ common/base/BUILD.bazel | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/common/base/BUILD.bazel b/common/base/BUILD.bazel
+index 7652da3..55c8cdb 100644
+--- a/common/base/BUILD.bazel
++++ b/common/base/BUILD.bazel
+@@ -172,9 +172,10 @@ cc_test(
+         "//conditions:default": [],
+     }),
+     copts = GFXSTREAM_COMMON_COPTS,
+-    linkopts = [
+-        "-undefined error",
+-    ],
++    linkopts = select({
++        "@platforms//os:windows": [],
++        "//conditions:default": ["-undefined error"],
++    }),
+     deps = [
+         ":gfxstream_common_base",
+         ":gfxstream_common_base_testing",
