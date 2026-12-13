@@ -72,7 +72,7 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 
 The netsim executables remain unchanged. Runtime checks use `-no-netsim` and do not establish cellular support.
 
-## Test both tools offline
+## Test these tools offline
 
 Set `$work` to a new directory path in your workspace outside the AOSP checkout. The script keeps the fixtures
 for inspection. Omit `-SourceRoot` to test just the manifest links, missing inputs, digests and out-of-bounds
@@ -83,8 +83,82 @@ replacement, repeat runs and paths that point back into the source tree through 
 & (Join-Path $next 'test-next.ps1') -Work $work -SourceRoot $PWD.Path
 ```
 
+[build-next.ps1](build-next.ps1) has its own offline tests. They need no Bazel run and no source tree: they create
+small git repositories, a small `series.json` and a ZIP in a fresh directory, then test the four replay cases,
+a replayed tree that does not match, removal of `bin\android.exe` without changing the other entries, and the
+required arguments in the dry-run output.
+
+```powershell
+& (Join-Path $next 'test-build-next.ps1') -Work $buildWork
+```
+
+## Build it with one command
+
+[build-next.ps1](build-next.ps1) chains "check the checkout → replay patches → build → run the upstream unit tests →
+package → write the manifest" into one command. It needs PowerShell 7.2 or later and only sets environment
+variables in its own process; it does not change system settings.
+
+| Parameter | Meaning |
+| --- | --- |
+| `-SourceRoot` | Root of the `emu-main-next` checkout (the directory `repo` creates) |
+| `-Bazel` | Bazel executable matching `.bazelversion` |
+| `-OutputRoot` | Output root for Bazel's user root, output base, temporary directory, logs and artifacts. Keep it short |
+| `-Dism` | Optional directory of the DISM override repository; without it the `dism_adk` override is not added (ADK in its upstream default location) |
+| `-BashPath` | Optional Git's own `bash.exe`; without it the script derives it from `git.exe` instead of using a WSL bash from PATH |
+| `-Jobs` | Parallelism for both `--jobs` and `--local_resources=cpu`; defaults to half the cores |
+| `-MinFreeGB` | Minimum free space in GB on the output drive; default 60 |
+| `-StockOnly` | Build the stock tree without replaying patches; every patched repository must be at its base commit |
+| `-SkipTests` | Do not run the upstream unit tests |
+| `-DryRun` | Print each command instead of running it; does not check the source tree |
+
+Example (use your own paths):
+
+```powershell
+& "$next\build-next.ps1" -SourceRoot D:\src\emu-main-next -Bazel D:\tools\bazel.exe `
+    -OutputRoot D:\out -Dism D:\adk-dism -Jobs 12
+```
+
+A dry run works on a machine without a source tree:
+
+```powershell
+& "$next\build-next.ps1" -DryRun -OutputRoot D:\out -Jobs 12
+```
+
+The artifact is `<OutputRoot>\dist\sdk-repo-windows-emulator-developer.zip`, with upstream's `bin\android.exe`
+(the Device Hub entry point that downloads things from the network) removed. `build-next-manifest.json` next to it
+records the base commits, each patch group's directory and patch count, the replayed trees, the artifact name,
+size and SHA-256, the duration of each phase and the Bazel version.
+
+Patches are replayed from every `patches\series.json` group whose `dir` starts with `next/`. When a repository is
+at its base commit the script creates a branch starting with `modavd-next-` and runs `git am --keep-cr`. If it is
+already at the replayed tree, that tree is reused. A dirty working tree or any other commit makes the script stop
+without touching your changes.
+
+## Common problems
+
+- **Bazel writes its cache to the system drive.** Always pass `--output_user_root`. The script points it at
+  `<OutputRoot>\bazel-user-root` and the output base at `<OutputRoot>\output-base`; without it the first build
+  takes several GB under `%USERPROFILE%`.
+- **Bazel picks up WSL's bash.** The script sets `BAZEL_SH` to Git's own `bash.exe` in its process only
+  (`-BashPath` overrides it) and leaves system environment variables alone.
+- **Paths are too long and Bazel's generated Python programs cannot find the interpreter.** Keep `-OutputRoot`
+  near the drive root and short (for example `D:\out`); the script warns above 60 characters.
+- **`dismapi.h` / `dismapi.lib` are missing.** They come with the Deployment Tools in the Windows ADK. Put them in
+  a dedicated directory under the ADK license, prepare the override repository as in "Verify the build in
+  stages", and pass it as `-Dism`. Omit it when the ADK is installed in its upstream default location.
+- **The netsim protocol revision is wrong.** Before every build the script runs `stage-netsim.ps1` and passes the
+  temporary repository through `--override_repository=goldfish_prebuilts_common+=...`; there is nothing to
+  prepare by hand.
+- **The build uses every core.** `-Jobs` sets both `--jobs` and `--local_resources=cpu`; the default uses half the
+  cores.
+- **The artifact contains `bin\android.exe`.** That is upstream's Device Hub entry point, which downloads things
+  from the network. The script removes it when packaging and checks that every other ZIP entry is still there.
+- **The build fills the disk.** During the build and tests the script checks the `-OutputRoot` drive every 60
+  seconds. Below `-MinFreeGB` it stops Bazel and writes `<OutputRoot>\logs\DISK-LOW.txt`.
+
 ## Verify the build in stages
 
+These manual steps are what `build-next.ps1` does in order; they stay separate for troubleshooting.
 Run Bazel from the checkout root. Set `$bazel` to the executable for the version in `.bazelversion`,
 and `$out` to a short absolute path for a separate temporary output directory in the workspace. Long paths on Windows can prevent
 Bazel's generated Python programs from finding the interpreter or `encodings`. A junction can resolve back to the

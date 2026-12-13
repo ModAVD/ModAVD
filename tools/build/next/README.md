@@ -65,7 +65,7 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 
 此步骤不更换 netsim 程序。上机验证用 `-no-netsim`，不据此判断蜂窝网络功能是否可用。
 
-## 离线复测这两个工具
+## 离线复测这几个工具
 
 把 `$work` 设成当前工作区内、AOSP 检出以外的一个新目录路径。脚本会保留样本供检查。
 可以先省略 `-SourceRoot`，只测清单链接、缺失输入、摘要和越界路径。传入上述源码树时，还会复制两份
@@ -75,8 +75,74 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 & (Join-Path $next 'test-next.ps1') -Work $work -SourceRoot $PWD.Path
 ```
 
+[build-next.ps1](build-next.ps1) 另有一组离线测试，同样不跑 Bazel、不需要源码树：在全新目录里造小 git 仓库、
+小 `series.json` 和 ZIP，测补丁回放的四种情况、回放后的树对不上、去掉 `bin\android.exe` 后其余条目不变，
+以及演练打印的命令里有构建必需的参数。
+
+```powershell
+& (Join-Path $next 'test-build-next.ps1') -Work $buildWork
+```
+
+## 一条命令编出来
+
+[build-next.ps1](build-next.ps1) 把「检查源码树 → 回放补丁 → 编 → 跑上游单测 → 出包 → 写清单」连成一条命令。
+它要求 PowerShell 7.2 以上，只在本进程里设环境变量，不改系统环境。
+
+| 参数 | 说明 |
+| --- | --- |
+| `-SourceRoot` | `emu-main-next` 源码树的根（`repo` 检出的目录） |
+| `-Bazel` | `.bazelversion` 对应的 Bazel 可执行文件 |
+| `-OutputRoot` | 输出根：Bazel 的用户根、输出、临时目录、日志、成品都在它下面。路径要短 |
+| `-Dism` | 可选。DISM 开发文件所在的覆盖仓库目录；不给就不加 `dism_adk` 覆盖（ADK 装在上游默认位置时） |
+| `-BashPath` | 可选。Git 自带的 `bash.exe`；不给就从 `git.exe` 的位置推，不用 PATH 里可能是 WSL 的 bash |
+| `-Jobs` | 并行度，同时给 `--jobs` 和 `--local_resources=cpu`；默认是核数的一半 |
+| `-MinFreeGB` | 输出盘至少留多少 GB，默认 60 |
+| `-StockOnly` | 只编原版，不回放补丁；要求每个有补丁的仓库都在基准提交上 |
+| `-SkipTests` | 不跑上游单测 |
+| `-DryRun` | 只打印每一步要执行的命令；不检查源码树，不执行 |
+
+例（路径换成你自己的）：
+
+```powershell
+& "$next\build-next.ps1" -SourceRoot D:\src\emu-main-next -Bazel D:\tools\bazel.exe `
+    -OutputRoot D:\out -Dism D:\adk-dism -Jobs 12
+```
+
+演练在没有源码树的机器上也能跑：
+
+```powershell
+& "$next\build-next.ps1" -DryRun -OutputRoot D:\out -Jobs 12
+```
+
+成品在 `<OutputRoot>\dist\sdk-repo-windows-emulator-developer.zip`，上游的 `bin\android.exe`
+（Device Hub 入口，会联网下载东西）已经去掉。同目录的 `build-next-manifest.json` 记着基准提交、
+每组补丁的目录和补丁数、回放后的树、成品文件名、大小和 SHA-256、各段用时、Bazel 版本。
+
+补丁按 `patches\series.json` 里 `dir` 以 `next/` 开头的组回放。仓库在基准提交上时新开一个
+`modavd-next-` 开头的分支再 `git am --keep-cr`；已经在回放后的树上就直接用；工作区不干净或停在别的提交上
+都直接停下，不动你的改动。
+
+## 常见问题
+
+- **Bazel 把缓存写到系统盘。** 一定要带 `--output_user_root`。脚本把它指到 `<OutputRoot>\bazel-user-root`，
+  输出在 `<OutputRoot>\output-base`；不指的话首次编译会在 `%USERPROFILE%` 下占几个 GB。
+- **Bazel 用到了 WSL 的 bash。** 脚本只在自己的进程里把 `BAZEL_SH` 设成 Git 自带的 `bash.exe`
+  （`-BashPath` 可指定），不改系统环境变量。
+- **路径太长，Bazel 生成的 Python 程序找不到解释器。** 把 `-OutputRoot` 放在盘的根附近，路径尽量短
+  （比如 `D:\out`）；超过 60 个字符时脚本会提醒。
+- **缺少 `dismapi.h` / `dismapi.lib`。** Windows ADK 的部署工具里有；按许可把它们放到一个专用目录，
+  照「分步验证」准备好覆盖仓库，再用 `-Dism` 传进去。已按上游默认位置装好 ADK 时可以不给。
+- **netsim 协议版本不对。** 脚本每次编译前都会调用 `stage-netsim.ps1`，把临时仓库通过
+  `--override_repository=goldfish_prebuilts_common+=...` 传进去，不用手工准备。
+- **编译占满所有核。** `-Jobs` 同时给 `--jobs` 和 `--local_resources=cpu`；默认只占一半的核。
+- **成品里带 `bin\android.exe`。** 那是上游的 Device Hub 入口，会联网下载东西；脚本出包时删掉它，
+  并核对 ZIP 里其余条目一个不少。
+- **磁盘被编满。** 编译和单测期间，脚本每 60 秒看一次 `-OutputRoot` 所在盘；低于 `-MinFreeGB`
+  就让 Bazel 停下，并写 `<OutputRoot>\logs\DISK-LOW.txt`。
+
 ## 分步验证
 
+下面这些手工步骤就是 `build-next.ps1` 按顺序做的事；分成几步是为了单独排查。
 在源码树根目录使用 `.bazelversion` 指定的 Bazel。将 `$bazel` 设为其可执行文件路径，`$out` 设为
 工作区内独立、尽量短的临时输出目录的绝对路径。Windows 上路径过长会让 Bazel 生成的 Python 程序找不到解释器或
 `encodings`。目录联接可能被还原成长路径。下面用 [AOSP 配置](https://android.googlesource.com/platform/build/bazel/+/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/base.bazelrc)
