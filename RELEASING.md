@@ -73,7 +73,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.<N> [-Note <说明
 默认只在本地执行到隐私扫描。SDK 和管理器包通过参数指定，源码树、源码基准、说明和许可证目录等外部输入用参数或本机配置给（见 [tools/pubrel/README.md](tools/pubrel/README.md)「外部输入」）：
 
 ```powershell
-pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sdk <SDK根目录> -Manager <含 InstallerX 部署支持的 ModAVDManager-版本-win-x64.zip> -ImeApk <modavd-ime.apk> -Apk <com.modavd.applist_2.apk> -LauncherRepo <ModAVDLauncher 克隆> -InstallerApk <InstallerX-Revived-online-26.09.apk> -InstallerRepo <InstallerX-Revived 源码克隆> -ExtrasDll <modavd_extras.dll> -MumuShim <external_renderer_ipc.dll> -CommunityManager latest
+pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sdk <SDK根目录> -Manager <含 InstallerX 部署支持的 ModAVDManager-版本-win-x64.zip> -ImeApk <modavd-ime.apk> -Apk <com.modavd.applist_3.apk> -LauncherRepo <ModAVDLauncher 克隆> -InstallerApk <InstallerX-Revived-online-26.09.apk> -InstallerRepo <InstallerX-Revived 源码克隆> -ExtrasDll <modavd_extras.dll> -MumuShim <external_renderer_ipc.dll> -CommunityManager latest
 ```
 
 `-ImeApk`、`-Apk`（桌面）加 `-LauncherRepo`、`-InstallerApk`（配 `-InstallerRepo`）、`-ExtrasDll`、`-MumuShim` 打包时都必须给：宿主输入法、桌面和应用安装器 APK 的哈希钉在 `tools/pubrel/config/components.SHA256SUMS.txt` 里，钉了没给就停（`-Apk`、`-LauncherRepo` 对应本机配置的 `LauncherApk`、`LauncherRepo`，`release-chain.ps1` 里叫 `-LauncherApk`、`-LauncherRepo`，打包先跑 `launcher-check`；`-InstallerApk` 和 `-InstallerRepo` 也可写进本机配置，`-InstallerRepo` 用于把固定提交的 GPL-3.0 对应源码打进源码总包）；截图库和 MuMu 兼容外壳每个包都带，没给就停。
