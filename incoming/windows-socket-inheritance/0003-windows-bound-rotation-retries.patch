@@ -1,0 +1,120 @@
+From 3b592ae67019dd867009a053ef1414de03131898 Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 07:47:22 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E9=99=90=E5=88=B6=E5=B1=8F=E5=B9=95?=
+ =?UTF-8?q?=E6=96=B9=E5=90=91=E7=9B=91=E5=90=AC=E5=99=A8=E5=9C=A8=E5=8F=A5?=
+ =?UTF-8?q?=E6=9F=84=E5=88=97=E8=A1=A8=E5=87=86=E5=A4=87=E5=A4=B1=E8=B4=A5?=
+ =?UTF-8?q?=E6=97=B6=E7=9A=84=E9=87=8D=E8=AF=95=E6=AC=A1=E6=95=B0?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+连续三次无法限制子进程继承的句柄就停止监听，避免每五秒
+启动一次注定失败的进程。普通的 adb 断开仍然重新连接。
+用户按旋转按钮保存方向时，每次照常尝试一次。
+---
+ .../android/skin/qt/lean-display-rotation.cpp | 37 +++++++++++++++----
+ 1 file changed, 30 insertions(+), 7 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
+index a39c364b4e..f1e6dc9dfa 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
+@@ -39,6 +39,8 @@ public:
+     StdHandlesOnly& operator=(const StdHandlesOnly&) = delete;
+     ~StdHandlesOnly() { reset(); }
+
++    int consecutiveFailures() const { return mFailures; }
++
+     // Called by QProcess right before CreateProcess. Everything handed to
+     // CreateProcess lives in this object until the next start or until the
+     // QProcess (which owns the modifier, and so this object) goes away.
+@@ -47,6 +49,7 @@ public:
+         args->inheritHandles = false;
+         const STARTUPINFOW* qtInfo = args->startupInfo;
+         if (!qtInfo || !(qtInfo->dwFlags & STARTF_USESTDHANDLES)) {
++            mFailures = 0;
+             return;
+         }
+         for (HANDLE h : {qtInfo->hStdInput, qtInfo->hStdOutput,
+@@ -59,6 +62,7 @@ public:
+             }
+         }
+         if (mHandles.empty()) {
++            mFailures = 0;
+             return;
+         }
+         SIZE_T size = 0;
+@@ -90,10 +94,12 @@ public:
+         args->inheritHandles = true;
+         args->startupInfo = &mInfo.StartupInfo;
+         args->flags |= EXTENDED_STARTUPINFO_PRESENT;
++        mFailures = 0;
+     }
+
+ private:
+     void fail(QProcess::CreateProcessArguments* args, const char* step) {
++        ++mFailures;
+         args->inheritHandles = false;
+         args->applicationName = L"?";  // Report FailedToStart, never inherit all.
+         qWarning("Cannot restrict child handles (%s, error %lu)",
+@@ -114,18 +120,24 @@ private:
+     std::unique_ptr<char[]> mStorage;
+     LPPROC_THREAD_ATTRIBUTE_LIST mList = nullptr;
+     STARTUPINFOEXW mInfo = {};
++    int mFailures = 0;
+ };
+
++std::shared_ptr<StdHandlesOnly> installHandleFilter(QProcess* process) {
++    auto handles = std::make_shared<StdHandlesOnly>();
++    process->setCreateProcessArgumentsModifier(
++            [handles](QProcess::CreateProcessArguments* args) {
++                handles->apply(args);
++            });
++    return handles;
++}
++
+ }  // namespace
+ #endif  // _WIN32
+
+ void limitToStandardHandles(QProcess* process) {
+ #ifdef _WIN32
+-    process->setCreateProcessArgumentsModifier(
+-            [handles = std::make_shared<StdHandlesOnly>()](
+-                    QProcess::CreateProcessArguments* args) {
+-                handles->apply(args);
+-            });
++    installHandleFilter(process);
+ #else
+     (void)process;
+ #endif
+@@ -137,7 +149,9 @@ void watchLeanDisplayRotation(QObject* owner, const QString& adb,
+     // Subscribe from just before the snapshot so an app switch during the
+     // query is included. A reconnect takes a new snapshot.
+     auto* stream = new QProcess(owner);
+-    limitToStandardHandles(stream);
++#ifdef _WIN32
++    const auto handles = installHandleFilter(stream);
++#endif
+     stream->setProgram(adb);
+     stream->setArguments({"-P", port, "-s", serial, "shell",
+             "since=$(date +%s.%N) || exit 1; "
+@@ -186,8 +200,17 @@ void watchLeanDisplayRotation(QObject* owner, const QString& adb,
+     QObject::connect(stream, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+                      stream, reconnect);
+     QObject::connect(stream, &QProcess::errorOccurred, stream,
+-                     [reconnect](QProcess::ProcessError error) {
++                     [=](QProcess::ProcessError error) {
+         if (error == QProcess::FailedToStart) {
++#ifdef _WIN32
++            // A persistent local setup error cannot be fixed by restarting
++            // adbd. Allow two retries without ever inheriting all handles.
++            if (handles->consecutiveFailures() >= 3) {
++                qWarning("Stopping display rotation watcher after three "
++                         "consecutive handle list failures");
++                return;
++            }
++#endif
+             reconnect();
+         }
+     });
