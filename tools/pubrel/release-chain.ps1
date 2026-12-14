@@ -61,6 +61,8 @@ param(
     [string]$CommunityManager = 'latest',
     [string]$LauncherApk, [string]$LauncherRepo,
     [string]$InstallerApk, [string]$InstallerRepo,
+    # release.ps1 -NextEngine/-NextEngineManifest: the optional new engine's built ZIP and its build manifest
+    [string]$NextEngine, [string]$NextEngineManifest,
     # .psd1 with Issues = @( @{ Issue = 1; Prs = @(); Kind = 'keep'; Note = '…' } ): replaces the found entries of those issues
     [string]$IssuesFile,
     # the issues to look at instead of the open ones labelled 0-pending-release (a dry run of a published release)
@@ -576,6 +578,9 @@ function Get-PackageFingerprint($files) {
     $in['launcher:filename'] = $files.Launcher.filename
     $in['file:LauncherApk'] = $files.Launcher.sha256
     $in['installer'] = if ($InstallerApk) { Sha $InstallerApk } else { '' }
+    # 新引擎是可选的，给了就把成品和清单的哈希算进指纹
+    $in['file:NextEngine'] = if ($NextEngine -and (Test-Path -LiteralPath $NextEngine)) { Sha $NextEngine } else { '' }
+    $in['file:NextEngineManifest'] = if ($NextEngineManifest -and (Test-Path -LiteralPath $NextEngineManifest)) { Sha $NextEngineManifest } else { '' }
     # 许可证包的 LICENSES\ 和源码基准的校验表是 release.ps1 的外部输入：修了许可证（或换了基准）以后不能静默沿用旧包
     $in['license-package'] = if ($LicensePackage) { Get-TreeHash (Join-Path $LicensePackage 'LICENSES') } else { '' }
     $sourcesSums = if ($Baseline) { Join-Path $Baseline 'SHA256SUMS-sources.txt' } else { '' }
@@ -600,6 +605,7 @@ function Invoke-Package($files) {
         '-ExtrasRepo', $ExtrasRepo, '-KernelsuRepo', $KernelsuRepo, '-ImeApk', $files.ImeApk, '-ExtrasDll', $files.ExtrasDll,
         '-MumuShim', $files.MumuShim, '-Python', $Python, '-Apk', $files.LauncherApk, '-LauncherRepo', $files.LauncherRepo)
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
+    if ($NextEngine) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
     if ($CommunityManager) { $a += @('-CommunityManager', $CommunityManager) }
     if (Test-Path -LiteralPath $Output) { $a += '-Force' }
     New-Item -ItemType Directory -Force $OutputRoot | Out-Null

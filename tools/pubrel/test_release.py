@@ -623,6 +623,177 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 checks.check_manifest(tree)
 
+    def engine_artifact(self, root, version="0.50.0", files=None, marker=None, with_marker=True):
+        """A small stand-in for the new engine's built ZIP (the emulator/ layer) and its build-next-manifest.json."""
+        files = {"emulator.exe": b"next-emulator", "bin/qemu-system-x86_64.exe": b"next-qemu",
+                 "lib/extra.dll": b"extra"} if files is None else dict(files)
+        if marker is None:
+            marker = {"version": version, "base_commit": "b" * 40,
+                      "sha256": {n: hashlib.sha256(d).hexdigest() for n, d in files.items() if n in release.ENGINE_MARKER_FILES}}
+        entries = dict(files)
+        if with_marker:
+            entries[release.ENGINE_MARKER] = json.dumps(marker).encode()
+        zip_name = "sdk-repo-windows-emulator-developer.zip"
+        archive = root / zip_name
+        with zipfile.ZipFile(archive, "w") as z:
+            for name, data in entries.items():
+                z.writestr("emulator/" + name, data)
+        manifest = {"schema": 1, "engine": "emu-main-next",
+                    "groups": [{"dir": "next/goldfish/17124834", "repo": "hardware/generic/goldfish", "base": "e" * 40,
+                                "patches": 5, "tree": "f" * 40, "replayed": True}],
+                    "artifact": {"name": zip_name, "size": archive.stat().st_size, "sha256": release.sha(archive),
+                                 "removedEntries": ["bin/android.exe"],
+                                 "marker": {"path": "emulator/" + release.ENGINE_MARKER, "version": version}}}
+        path = root / "build-next-manifest.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return archive, path
+
+    def sdk_fixture(self, root, window=False):
+        """A tiny classic engine tree and the policy files that describe it (one optional window group)."""
+        sdk = root / "sdk"
+        files = {"emulator.exe": b"classic", "lib/x.dll": b"x", "resources/modavd/libmodavd_bridge.so": b"bridge"}
+        if window:
+            files["fishtank.exe"] = b"window"
+        for rel, data in files.items():
+            (sdk / rel).parent.mkdir(parents=True, exist_ok=True)
+            (sdk / rel).write_bytes(data)
+        payload = root / "payload.SHA256SUMS.txt"
+        payload.write_text(hashlib.sha256(b"bridge").hexdigest() + "  resources/modavd/libmodavd_bridge.so\n", encoding="utf-8")
+        inventory = root / "inventory.csv"
+        inventory.write_text('"文件","结论"\n' + "".join(f'"{n}","可以发"\n' for n in
+                                                       ["emulator.exe", "lib/x.dll", "resources/modavd/libmodavd_bridge.so"]),
+                             encoding="utf-8-sig")
+        optional = root / "optional.csv"
+        optional.write_text('"组","文件","结论"\n"window","fishtank.exe","可以发"\n', encoding="utf-8-sig")
+        return sdk, inventory, optional, payload
+
+    def test_optional_groups_absent_or_complete(self):
+        root = self.folder()
+        sdk, inventory, optional, payload = self.sdk_fixture(root)
+        dest = root / "release"
+        removed, meta = release.copy_sdk(sdk, dest, "0.50.0", inventory=inventory,
+                                         optional_inventory=optional, payload_sums=payload)
+        self.assertEqual((removed, meta), ([], {}))
+        self.assertEqual(sorted(p.relative_to(dest / "sdk/emulator").as_posix()
+                                for p in (dest / "sdk/emulator").rglob("*") if p.is_file()),
+                         ["emulator.exe", "lib/x.dll", "resources/modavd/libmodavd_bridge.so"])
+        # the window program is an optional group: present, it is copied and recorded
+        (sdk / "fishtank.exe").write_bytes(b"window")
+        dest = root / "release-window"
+        removed, meta = release.copy_sdk(sdk, dest, "0.50.0", inventory=inventory,
+                                         optional_inventory=optional, payload_sums=payload)
+        self.assertEqual(meta["window"], {"file": "fishtank.exe", "size": 6,
+                                          "sha256": hashlib.sha256(b"window").hexdigest()})
+        self.assertEqual((dest / "sdk/emulator/fishtank.exe").read_bytes(), b"window")
+        # the new engine goes in with its ZIP, and only with it
+        archive, manifest = self.engine_artifact(root)
+        dest = root / "release-engine"
+        removed, meta = release.copy_sdk(sdk, dest, "0.50.0", next_engine=archive, next_engine_manifest=manifest,
+                                         inventory=inventory, optional_inventory=optional, payload_sums=payload)
+        self.assertEqual(meta["engine_next"]["version"], "0.50.0")
+        self.assertTrue((dest / "sdk/emulator/engine-next/emulator.exe").is_file())
+        with self.assertRaisesRegex(ValueError, "go together"):
+            release.copy_sdk(sdk, root / "release-half", "0.50.0", next_engine=archive,
+                             inventory=inventory, optional_inventory=optional, payload_sums=payload)
+        self.assertFalse((root / "release-half/sdk/emulator/engine-next").exists())
+
+    def test_optional_group_half_set_is_rejected(self):
+        root = self.folder()
+        sdk, inventory, optional, payload = self.sdk_fixture(root, window=True)
+        optional.write_text('"组","文件","结论"\n"window","fishtank.exe","可以发"\n'
+                            '"window","fishtank-helper.dll","可以发"\n', encoding="utf-8-sig")
+        with self.assertRaisesRegex(ValueError, "optional group window is incomplete"):
+            release.copy_sdk(sdk, root / "release", "0.50.0", inventory=inventory,
+                             optional_inventory=optional, payload_sums=payload)
+        # a file outside the policy is still an error
+        with self.assertRaisesRegex(ValueError, "inventory changed"):
+            release.check_inventory({"emulator.exe", "other.exe"}, {"emulator.exe"}, {})
+
+    def test_new_engine_zip_is_checked_and_extracted(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root)
+        info = release.next_engine_info(archive, manifest, "0.50.0")
+        self.assertEqual(info["version"], "0.50.0")
+        self.assertEqual(info["base_commit"], "b" * 40)
+        self.assertEqual(info["series"], [{"dir": "next/goldfish/17124834", "repo": "hardware/generic/goldfish",
+                                           "base": "e" * 40, "patches": 5, "tree": "f" * 40}])
+        sources = release.engine_next_sources_text(info)
+        self.assertIn("基线提交 " + "b" * 40, sources)
+        self.assertIn("next/goldfish/17124834", sources)
+        emulator = root / "release/sdk/emulator"
+        release.place_next_engine(archive, manifest, "0.50.0", emulator)
+        target = emulator / "engine-next"
+        self.assertEqual((target / "emulator.exe").read_bytes(), b"next-emulator")
+        self.assertEqual((target / "bin/qemu-system-x86_64.exe").read_bytes(), b"next-qemu")
+        self.assertTrue((target / release.ENGINE_MARKER).is_file())
+
+    def test_new_engine_zip_hash_must_match_the_manifest(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root)
+        data = release.load(manifest)
+        data["artifact"]["size"] += 1
+        release.save(manifest, data)
+        with self.assertRaisesRegex(ValueError, "bytes, the build manifest says"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+        data["artifact"]["size"] -= 1
+        data["artifact"]["sha256"] = "0" * 64
+        release.save(manifest, data)
+        with self.assertRaisesRegex(ValueError, "SHA-256 .* differs"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_new_engine_rejects_android_exe_at_any_level(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root, files={"emulator.exe": b"e", "bin/qemu-system-x86_64.exe": b"q",
+                                                              "bin/android.exe": b"hub"})
+        with self.assertRaisesRegex(ValueError, "android.exe"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_new_engine_marker_must_name_its_files_with_their_hashes(self):
+        root = self.folder()
+        files = {"emulator.exe": b"e", "bin/qemu-system-x86_64.exe": b"q"}
+        good = {n: hashlib.sha256(d).hexdigest() for n, d in files.items()}
+        for marker, pattern in [({"version": "0.50.0", "base_commit": "b" * 40, "sha256": {"emulator.exe": good["emulator.exe"]}},
+                                 "bin/qemu-system-x86_64.exe"),
+                                ({"version": "0.50.0", "base_commit": "b" * 40,
+                                  "sha256": {**good, "bin/qemu-system-x86_64.exe": "0" * 64}}, "differs from the marker"),
+                                ({"version": "0.50.0", "base_commit": "b" * 40,
+                                  "sha256": {**good, "emulator.exe": "A" * 64}}, "lowercase SHA-256")]:
+            archive, manifest = self.engine_artifact(root, files=files, marker=marker)
+            with self.assertRaisesRegex(ValueError, pattern):
+                release.next_engine_info(archive, manifest, "0.50.0")
+        # no marker at all is a half set
+        archive, manifest = self.engine_artifact(root, files=files, with_marker=False)
+        with self.assertRaisesRegex(ValueError, "no modavd-engine.json marker"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_new_engine_marker_version_must_be_this_release(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root, version="0.49.0")
+        with self.assertRaisesRegex(ValueError, "not this package's 0.50.0"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_manifest_records_optional_groups_only_when_present(self):
+        path = self.folder()
+        tree = self.package(path)
+        self.assertEqual(set(checks.check_manifest(tree)),
+                         {"schema", "version", "build", "upstream", "platform", "min_automas", "files"})
+        data = release.load(path / "snapshot.json")
+        data["engine_next"] = {"version": "0.50.0", "base_commit": "b" * 40,
+                               "series": [{"repo": "hardware/generic/goldfish", "dir": "next/goldfish/17124834",
+                                           "base": "e" * 40, "patches": 5, "tree": "f" * 40}],
+                               "artifact": {"name": "sdk-repo-windows-emulator-developer.zip", "size": 1, "sha256": "c" * 64}}
+        data["window"] = {"file": "fishtank.exe", "size": 1, "sha256": "d" * 64}
+        release.write_manifest(tree, data)
+        got = checks.check_manifest(tree)
+        self.assertEqual((got["engine_next"], got["window"]), (data["engine_next"], data["window"]))
+        for bad in [{"engine_next": {"version": "0.50.0"}},
+                    {"engine_next": {**data["engine_next"], "version": "v0.50.0"}},
+                    {"engine_next": {**data["engine_next"], "base_commit": "B" * 40}},
+                    {"window": "fishtank.exe"}, {"window": {}}, {"unknown": {}}]:
+            release.save(tree / release.MANIFEST, {**got, **bad})
+            with self.assertRaises(ValueError, msg=bad):
+                checks.check_manifest(tree)
+
     def test_components_are_pinned_and_complete(self):
         path = self.folder()
         launcher = path / "com.modavd.applist_2.apk"

@@ -231,6 +231,16 @@ INSTALLER_SOURCES_TEXT = """
      按 GPL-3.0-only 发布，许可证全文见主包 LICENSES\\GPL-3.0.txt。
      {url}
 """
+# Section 8 of SOURCES.txt when the package carries the new engine: what is known about it from its
+# own build manifest. Its source archives are not part of the bundle yet (no source tree, patch
+# directories or public repository for it in this release), so this only records the provenance.
+ENGINE_NEXT_SOURCES_TEXT = """
+8. 新引擎（emu-main-next，不在 AOSP 主清单里）：
+   版本 {version}，基线提交 {base_commit}，成品 {name}（SHA-256 {sha256}）。
+   补丁系列（来自成品的 build-next-manifest.json）：
+{series}
+   新引擎的源码归档还没有随包提供：源码树、补丁目录和公开仓库要由维护者确定（ModAVD/ModAVD#576）。
+"""
 # changelog-collect: this version's 更新内容 comes from the changelog.d files of the public repositories (see
 # checks.fragment_item), one item each: the ones a repository has now and did not have at its previous release.
 # (argument with the checkout, GitHub repository, what goes before #N in an item's reference, where the component
@@ -934,6 +944,13 @@ def preflight(args):
     version = public_version(args)
     number = build_number(args.build)
     check_sdk_build_id(args.sdk, number)
+    # The optional new engine is checked here too, before the long steps: its ZIP against the build
+    # manifest, and the marker inside against this release's version.
+    next_engine, next_engine_manifest = getattr(args, "next_engine", None), getattr(args, "next_engine_manifest", None)
+    if bool(next_engine) != bool(next_engine_manifest):
+        raise ValueError("--next-engine and --next-engine-manifest go together")
+    if next_engine:
+        next_engine_info(next_engine, next_engine_manifest, version)
     upstream = sdk_upstream(args.sdk)
     # reads and checks changelog.json, and the release notes' length limits (step 7 checks them again)
     budget = describe_budget(*notes_budget(version, number, upstream, args.changelog))
@@ -1782,6 +1799,19 @@ def check_gpl(package):
 
 
 PAYLOAD_SUMS = HERE.parent / "gate" / "payload.SHA256SUMS.txt"
+# The reviewed SDK packaging policy: sdk-inventory.csv is the base file set (every file required);
+# sdk-inventory-optional.csv adds named groups that are either complete or absent. A package without
+# the new engine and without the window program has exactly the base set.
+SDK_INVENTORY = HERE / "config/sdk-inventory.csv"
+SDK_INVENTORY_OPTIONAL = HERE / "config/sdk-inventory-optional.csv"
+# Optional new engine (ModAVD/ModAVD#576): the built sdk-repo-windows-emulator-developer.zip and its
+# build-next-manifest.json; the ZIP's emulator/ layer goes under sdk/emulator/engine-next. The marker
+# inside names the engine's own files by their path below that directory.
+ENGINE_NEXT = "engine-next"
+ENGINE_MARKER = "modavd-engine.json"
+ENGINE_MARKER_FILES = ("emulator.exe", "bin/qemu-system-x86_64.exe")
+# Optional window program of the classic engine, at the SDK root.
+WINDOW_PROGRAM = "fishtank.exe"
 
 
 def check_payload(emulator, sums=None):
@@ -1802,6 +1832,204 @@ def check_payload(emulator, sums=None):
         if got != m.group(1):
             raise ValueError(f"{path} is not the pinned payload: SHA-256 {got}, expected {m.group(1)}; "
                              "run tools/gate/stage-payload.ps1 -Sdk <SDK root> again")
+
+
+def inventory_policy(rows, optional_rows=()):
+    """The SDK file set as the reviewed policy: base files (all required) and named optional groups
+    (each either complete or absent)."""
+    base = {r["文件"] for r in rows}
+    groups = {}
+    for r in optional_rows:
+        group, name = (r.get("组") or "").strip(), (r.get("文件") or "").strip()
+        if not group or not name:
+            raise ValueError("sdk-inventory-optional.csv: every row needs a group and a file")
+        safe_rel(name)
+        if name in base:
+            raise ValueError(f"sdk-inventory-optional.csv: {name} is already in sdk-inventory.csv")
+        groups.setdefault(group, set()).add(name)
+    for group, files in groups.items():
+        if len(files) != len({f.casefold() for f in files}):
+            raise ValueError(f"optional group {group} has names that differ only in case")
+    return base, groups
+
+
+def check_inventory(actual, base, groups):
+    """The SDK tree is exactly `base`, plus optional groups that are either there completely or not
+    at all. Returns the groups that are present."""
+    actual = set(actual)
+    present = {}
+    for group, files in sorted(groups.items()):
+        got = actual & files
+        if got and got != files:
+            raise ValueError(f"SDK inventory: optional group {group} is incomplete; "
+                             f"missing={sorted(files - got)}, present={sorted(got)}")
+        if got:
+            present[group] = files
+    allowed = base | {f for files in present.values() for f in files}
+    if actual != allowed:
+        raise ValueError(f"SDK inventory changed; review packaging policy first. "
+                         f"Missing={sorted(allowed - actual)}, added={sorted(actual - allowed)}")
+    return present
+
+
+def read_inventory(path=SDK_INVENTORY, optional_path=SDK_INVENTORY_OPTIONAL):
+    with Path(path).open(encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    with Path(optional_path).open(encoding="utf-8-sig", newline="") as f:
+        optional = list(csv.DictReader(f))
+    base, groups = inventory_policy(rows, optional)
+    return base, groups, {r["文件"]: r for r in rows + optional}
+
+
+def engine_members(archive):
+    """The new engine ZIP's emulator/ layer as {casefolded relative path: relative path}: safe paths
+    below emulator/, no duplicate (NTFS ignores case), no android.exe at any level, and no file entry
+    that is also a directory of another entry."""
+    members = {}
+    with zipfile.ZipFile(archive) as z:
+        for e in z.infolist():
+            path = e.orig_filename
+            safe_rel(path)
+            if path == "emulator":
+                continue
+            if not path.startswith("emulator/"):
+                raise ValueError(f"new engine ZIP: entry outside emulator/: {path}")
+            rel = path[len("emulator/"):]
+            if not rel or e.is_dir():
+                continue
+            rel = safe_rel(rel)
+            key = rel.casefold()
+            if key in members:
+                raise ValueError(f"new engine ZIP: duplicate entry: {rel}")
+            members[key] = rel
+            if rel.rsplit("/", 1)[-1].casefold() == "android.exe":
+                raise ValueError(f"new engine ZIP: android.exe must not be shipped: {path}")
+    for rel in members.values():
+        parts = rel.split("/")
+        for i in range(1, len(parts)):
+            if "/".join(parts[:i]).casefold() in members:
+                raise ValueError(f"new engine ZIP: {rel} is inside another file entry")
+    return members
+
+
+def next_engine_info(archive, manifest_path, version):
+    """Check the new engine's built ZIP against its build manifest and the marker inside it, and
+    return the metadata the package manifests record. Writes nothing."""
+    archive = Path(archive)
+    if not archive.is_file():
+        raise FileNotFoundError(archive)
+    manifest = load(manifest_path)
+    artifact = manifest.get("artifact") if isinstance(manifest, dict) else None
+    if not isinstance(artifact, dict):
+        raise ValueError(f"{manifest_path}: no artifact object")
+    size, digest = artifact.get("size"), artifact.get("sha256")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise ValueError("new engine manifest: artifact.size must be a byte count")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("new engine manifest: artifact.sha256 must be a lowercase SHA-256")
+    got_size = archive.stat().st_size
+    if got_size != size:
+        raise ValueError(f"{archive.name}: {got_size} bytes, the build manifest says {size}")
+    got = sha(archive)
+    if got != digest:
+        raise ValueError(f"{archive.name}: SHA-256 {got} differs from the build manifest's {digest}")
+    members = engine_members(archive)
+    marker_name = members.get(ENGINE_MARKER.casefold())
+    if not marker_name:
+        raise ValueError(f"new engine ZIP: no {ENGINE_MARKER} marker")
+    marker_meta = artifact.get("marker")
+    recorded = marker_meta.get("path") if isinstance(marker_meta, dict) else None
+    if recorded and recorded != "emulator/" + marker_name:
+        raise ValueError(f"new engine manifest: marker path {recorded!r} is not emulator/{marker_name}")
+    with zipfile.ZipFile(archive) as z:
+        marker = json.loads(z.read("emulator/" + marker_name).decode("utf-8-sig"))
+        if not isinstance(marker, dict):
+            raise ValueError("new engine marker must be a JSON object")
+        marker_version = marker.get("version")
+        if not isinstance(marker_version, str) or not re.fullmatch(
+                r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", marker_version):
+            raise ValueError(f"new engine marker: bad version {marker_version!r}")
+        if marker_version != version:
+            raise ValueError(f"new engine marker version {marker_version} is not this package's {version}: "
+                             "the engine was not built for this release")
+        base_commit = marker.get("base_commit")
+        if not isinstance(base_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", base_commit):
+            raise ValueError(f"new engine marker: base_commit {base_commit!r} is not a 40-digit commit")
+        hashes = marker.get("sha256")
+        if not isinstance(hashes, dict):
+            raise ValueError("new engine marker: no sha256 object")
+        for rel in ENGINE_MARKER_FILES:
+            want = hashes.get(rel)
+            if not isinstance(want, str) or not re.fullmatch(r"[0-9a-f]{64}", want):
+                raise ValueError(f"new engine marker: no lowercase SHA-256 for {rel}")
+            name = members.get(rel.casefold())
+            if not name:
+                raise ValueError(f"new engine ZIP: {rel} is missing (named in the marker)")
+            with z.open("emulator/" + name) as f:
+                got = hashlib.file_digest(f, "sha256").hexdigest()
+            if got != want:
+                raise ValueError(f"new engine {rel}: SHA-256 {got} differs from the marker's {want}")
+    series = []
+    for g in manifest.get("groups") or []:
+        if not isinstance(g, dict):
+            raise ValueError("new engine manifest: groups must be objects")
+        series.append({k: g[k] for k in ("repo", "dir", "base", "patches", "tree") if k in g})
+    return {"version": marker_version, "base_commit": base_commit, "series": series,
+            "artifact": {"name": artifact.get("name"), "size": size, "sha256": digest}}
+
+
+def place_next_engine(archive, manifest_path, version, emulator):
+    """Validate the new engine and extract the ZIP's emulator/ layer into <emulator>/engine-next,
+    all of it or none of it. Returns the metadata next_engine_info recorded."""
+    info = next_engine_info(archive, manifest_path, version)
+    target = Path(emulator) / ENGINE_NEXT
+    if target.exists():
+        raise ValueError(f"{target} already exists")
+    tmp = target.with_name(target.name + ".tmp")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    try:
+        with zipfile.ZipFile(archive) as z:
+            for e in z.infolist():
+                rel = e.orig_filename[len("emulator/"):]
+                if e.is_dir() or not rel:
+                    continue
+                dst = tmp / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(e) as src, open(dst, "wb") as f:
+                    shutil.copyfileobj(src, f)
+        tmp.rename(target)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return info
+
+
+def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None,
+             inventory=SDK_INVENTORY, optional_inventory=SDK_INVENTORY_OPTIONAL, payload_sums=PAYLOAD_SUMS):
+    """Check the classic engine against the reviewed inventory (base + optional groups), copy what
+    ships to <dest>/sdk/emulator, then add the optional new engine from its ZIP. Returns
+    (excluded files, metadata for the manifests); a group is either complete or not there at all."""
+    sdk, dest = Path(sdk), Path(dest)
+    base, groups, rows = read_inventory(inventory, optional_inventory)
+    actual = {p.relative_to(sdk).as_posix() for p in sdk.rglob("*") if p.is_file()}
+    check_inventory(actual, base, groups)
+    check_payload(sdk, payload_sums)
+    removed, meta = [], {}
+    for rel in sorted(actual):
+        row = rows[rel]
+        if "建议拿掉" in row["结论"] or "可选拿掉" in row["结论"]:
+            removed.append(rel)
+            continue
+        copy(sdk / rel, dest / "sdk/emulator" / rel)
+        if rel == WINDOW_PROGRAM:
+            meta["window"] = {"file": WINDOW_PROGRAM, "size": (sdk / rel).stat().st_size, "sha256": sha(sdk / rel)}
+    if bool(next_engine) != bool(next_engine_manifest):
+        raise ValueError("--next-engine and --next-engine-manifest go together")
+    if next_engine:
+        meta["engine_next"] = place_next_engine(next_engine, next_engine_manifest, version, dest / "sdk/emulator")
+    return removed, meta
 
 
 def owned(args, create=False):
@@ -1828,19 +2056,12 @@ def assemble(args):
     sdk = Path(args.sdk) / "emulator"
     name = package_name(version)
     dest = out / "release" / name
-    rows = list(csv.DictReader((HERE / "config/sdk-inventory.csv").open(encoding="utf-8-sig", newline="")))
-    expected = {r["文件"] for r in rows}
-    actual = {p.relative_to(sdk).as_posix() for p in sdk.rglob("*") if p.is_file()}
-    if expected != actual:
-        raise ValueError(f"SDK inventory changed; review packaging policy first. Missing={sorted(expected-actual)}, added={sorted(actual-expected)}")
-    check_payload(sdk)
-    removed = []
-    for r in rows:
-        rel = safe_rel(r["文件"])
-        if "建议拿掉" in r["结论"] or "可选拿掉" in r["结论"]:
-            removed.append(rel)
-        else:
-            copy(sdk / rel, dest / "sdk/emulator" / rel)
+    removed, optional = copy_sdk(sdk, dest, version, getattr(args, "next_engine", None),
+                                 getattr(args, "next_engine_manifest", None))
+    if optional:
+        data.update(optional)
+        # The snapshot later steps read carries what the optional groups added, as the manifest does.
+        save(out / "snapshot.json", data)
     (out / "removed-files.txt").write_text("\n".join(sorted(removed)) + "\n", encoding="utf-8")
     copy_public_files(own, args.manager, dest, getattr(args, "community_manager", None))
     copy_pinned_components(args, own, dest)
@@ -2082,6 +2303,10 @@ def write_manifest(tree, data):
             files[rel] = {"size": p.stat().st_size, "sha256": sha(p)}
     manifest = {"schema": 1, "version": "v" + data["version"], "build": build_number(data["build"]),
                 "upstream": data["upstream"], "platform": PLATFORM, "min_automas": data["min_automas"], "files": files}
+    # Optional groups: absent from a package that does not carry them, so its manifest is as before.
+    for key in ("engine_next", "window"):
+        if data.get(key):
+            manifest[key] = data[key]
     save(Path(tree) / MANIFEST, manifest)
     checks.check_manifest(tree)
 
@@ -2621,6 +2846,10 @@ def sources(args):
         base_text = (sources_txt if sources_txt.is_file() else baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
         section = 7 if data["build"] != "mas30" else 6
         sources_txt.write_text(base_text.rstrip("\n") + "\n" + installer_sources_text(installer, section=section), encoding="utf-8")
+    if data.get("engine_next"):
+        sources_txt = dest / "SOURCES.txt"
+        base_text = (sources_txt if sources_txt.is_file() else baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
+        sources_txt.write_text(base_text.rstrip("\n") + "\n" + engine_next_sources_text(data["engine_next"]), encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Source assets: reused {sum(s['action']=='reused' for s in summary)}, archived {sum(s['action']=='archived' for s in summary)}")
 
@@ -2688,6 +2917,19 @@ def installer_sources_text(info, section=7):
     return INSTALLER_SOURCES_TEXT.format(
         section=section, name=info["archive"], version=info["version"], tag=info["tag"],
         commit=info["commit"][:12], asset=info["asset"], url=info["url"])
+
+
+def engine_next_sources_text(info):
+    """Section 8 of SOURCES.txt: the new engine's version, baseline and patch series, and the fact
+    that its source archives are not in the bundle yet."""
+    series = "\n".join(
+        "      {dir}：{repo}，基准 {base}，{patches} 个补丁，回放后的树 {tree}".format(
+            dir=g.get("dir", "?"), repo=g.get("repo", "?"), base=g.get("base", "?"),
+            patches=g.get("patches", "?"), tree=g.get("tree", "?"))
+        for g in info["series"]) or "      （清单 JSON 里没有补丁组）"
+    return ENGINE_NEXT_SOURCES_TEXT.format(version=info["version"], base_commit=info["base_commit"],
+                                          name=info["artifact"].get("name") or "?",
+                                          sha256=info["artifact"]["sha256"], series=series)
 
 
 def installer_sources(out, dest, info):
@@ -3078,6 +3320,8 @@ def main():
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
+                 # the optional new engine: its built ZIP and the build-next-manifest.json next to it
+                 "next-engine", "next-engine-manifest",
                  # changelog-collect: the AUTO-MAS version this release needs ("none" = no requirement)
                  "min-automas",
                  # component-notes

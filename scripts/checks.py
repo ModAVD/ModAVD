@@ -250,8 +250,25 @@ def check_manifest(tree):
     """modavd-manifest.json lists every other file of the package with its size and SHA-256."""
     tree = Path(tree)
     data = json.loads((tree / MANIFEST).read_text(encoding="utf-8"))
-    if data.get("schema") != 1 or set(data) != {"schema", "version", "build", "upstream", "platform", "min_automas", "files"}:
+    fields = {"schema", "version", "build", "upstream", "platform", "min_automas", "files"}
+    # Optional groups: a package that carries neither the new engine nor the window program has none
+    # of these, and its manifest is exactly schema 1 as before.
+    optional = {"engine_next", "window"}
+    if data.get("schema") != 1 or not fields <= set(data) or set(data) - fields - optional:
         raise ValueError("Manifest fields differ from schema 1")
+    for key in optional & set(data):
+        if not isinstance(data[key], dict) or not data[key]:
+            raise ValueError(f"Manifest {key} must be a non-empty object")
+    if "engine_next" in data:
+        engine = data["engine_next"]
+        if not {"version", "base_commit", "series", "artifact"} <= set(engine):
+            raise ValueError("Manifest engine_next lacks version, base_commit, series or artifact")
+        if not isinstance(engine["version"], str) or not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", engine["version"]):
+            raise ValueError(f"Manifest engine_next version invalid: {engine['version']!r}")
+        if not isinstance(engine["base_commit"], str) or not re.fullmatch(r"[0-9a-f]{40}", engine["base_commit"]):
+            raise ValueError(f"Manifest engine_next base_commit invalid: {engine['base_commit']!r}")
+        if not isinstance(engine["series"], list) or not isinstance(engine["artifact"], dict):
+            raise ValueError("Manifest engine_next series must be a list and artifact an object")
     version_key(data["version"])
     if not is_build(data["build"]):
         raise ValueError(f"Manifest build must be a positive integer (Pkg.BuildId mas-N) or \"0.N.0\": {data['build']!r}")
