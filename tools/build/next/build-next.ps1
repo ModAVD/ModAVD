@@ -27,6 +27,16 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
+# 磁盘看门狗和停止信号的设置。离线测试点引入本脚本后会调短间隔，并替换探测剩余空间的脚本块，
+# 不去真的填满磁盘。
+$script:DiskCheckIntervalSeconds = 60
+$script:ServerKillGraceSeconds = 5
+$script:DiskFreeGBProvider = {
+    param([string]$DriveRoot)
+    return ([IO.DriveInfo]::new($DriveRoot)).AvailableFreeSpace / 1GB
+}
+$script:NextRunId = $null
+$script:NextStopSignal = $null
 if ($Jobs -le 0) { $Jobs = [Math]::Max(1, [Math]::Floor([Environment]::ProcessorCount / 2)) }
 
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).Path
@@ -584,6 +594,210 @@ function Get-NextArtifactArguments([string[]]$Common, [string]$Target) {
 # shutdown 只认启动参数，不认 --config 之类的子命令参数。
 function Get-NextShutdownArguments { return @('shutdown') }
 
+# ---- 磁盘看门狗和按轮的停止信号 ----
+# 停止信号按轮区分：每轮一个 DISK-LOW.<轮标识>.txt。上一轮的标记和日志都保留，但不参与这一轮的判断。
+
+function Start-NextRunSignal {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$LogDir)
+    $id = '{0}-{1}-{2}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $PID, ([guid]::NewGuid().ToString('N').Substring(0, 8))
+    $script:NextRunId = $id
+    $script:NextStopSignal = Join-Path $LogDir "DISK-LOW.$id.txt"
+    return $id
+}
+
+function Test-NextStopSignal {
+    return [bool]($script:NextStopSignal -and (Test-Path -LiteralPath $script:NextStopSignal -PathType Leaf))
+}
+
+function Get-NextStopSignalText {
+    if (-not (Test-NextStopSignal)) { return $null }
+    return (Get-Content -LiteralPath $script:NextStopSignal -Raw).Trim()
+}
+
+function Set-NextStopSignal([string]$Text) {
+    if (-not $script:NextStopSignal) { throw 'Internal error: no stop signal path for this run.' }
+    [IO.File]::WriteAllText($script:NextStopSignal, "$Text`n")
+}
+
+function Get-NextDiskFreeGB([string]$DriveRoot) {
+    return [double](& $script:DiskFreeGBProvider $DriveRoot)
+}
+
+function Format-NextDiskStopText([string]$DriveRoot, [double]$FreeGB, [int]$MinFreeGB, [string]$Stage) {
+    return ('Disk {0} has {1} GB free, below -MinFreeGB {2} GB; stopped {3} (run {4}, {5}).' -f
+        $DriveRoot, [math]::Round($FreeGB, 1), $MinFreeGB, $Stage, $script:NextRunId, (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+}
+
+# 每个阶段开始前都过一遍：先看本轮有没有停止信号，再看一眼实际剩余空间。
+function Assert-NextDiskRoom([string]$DriveRoot, [int]$MinFreeGB, [string]$Stage) {
+    if (Test-NextStopSignal) {
+        throw "The disk watchdog stopped this run at ${Stage}: $(Get-NextStopSignalText)"
+    }
+    $free = Get-NextDiskFreeGB $DriveRoot
+    if ($free -lt $MinFreeGB) {
+        $text = Format-NextDiskStopText $DriveRoot $free $MinFreeGB $Stage
+        Set-NextStopSignal $text
+        throw "Disk is low at ${Stage}: $text"
+    }
+}
+
+# 只按给定的 PID 结束进程（连同子进程），不按名字或命令行去找。
+function Stop-NextProcessTree([int]$ProcessId) {
+    if (-not (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) { return $false }
+    & taskkill.exe /PID $ProcessId /T /F *> $null
+    return $true
+}
+
+# 客户端断开后，服务端一般会自己中止当前命令；过了宽限期它还在，就按 server.pid.txt 结束它。
+function Stop-NextBazelServer([string]$OutputBase) {
+    $pidFile = Join-Path $OutputBase 'server\server.pid.txt'
+    if (-not (Test-Path -LiteralPath $pidFile -PathType Leaf)) { return $false }
+    $text = (Get-Content -LiteralPath $pidFile -Raw).Trim()
+    $serverPid = 0
+    if (-not [int]::TryParse($text, [ref]$serverPid) -or $serverPid -le 0) { return $false }
+    return (Stop-NextProcessTree $serverPid)
+}
+
+# 起一条 Bazel 客户端命令并等它结束。等待期间按间隔看盘；低于下限时写本轮停止信号，
+# 先结束客户端（连同子进程），过几秒服务端还在就结束服务端。返回客户端的退出码。
+function Invoke-NextBazelClient {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$BazelProgram,
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [Parameter(Mandatory)][string]$LogPath,
+        [Parameter(Mandatory)][string]$WorkingDirectory,
+        [Parameter(Mandatory)][string]$DriveRoot,
+        [Parameter(Mandatory)][int]$MinFreeGB,
+        [Parameter(Mandatory)][string]$Stage,
+        [Parameter(Mandatory)][string]$OutputBase
+    )
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.WorkingDirectory = $WorkingDirectory
+    $psi.CreateNoWindow = $true
+    if ($BazelProgram -match '\.ps1$') {
+        # 测试里的假 Bazel 是 PowerShell 脚本，用当前 PowerShell 跑它。
+        $psi.FileName = (Get-Process -Id $PID).Path
+        foreach ($argument in '-NoProfile', '-File', $BazelProgram) { $psi.ArgumentList.Add($argument) }
+    } else {
+        $psi.FileName = $BazelProgram
+    }
+    foreach ($argument in $Arguments) { $psi.ArgumentList.Add($argument) }
+
+    $errorPath = "$LogPath.err"
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $psi
+    $outStream = [IO.File]::Create($LogPath)
+    $errStream = [IO.File]::Create($errorPath)
+    try {
+        if (-not $process.Start()) { throw "Could not start Bazel for ${Stage}: $BazelProgram" }
+        $outCopy = $process.StandardOutput.BaseStream.CopyToAsync($outStream)
+        $errCopy = $process.StandardError.BaseStream.CopyToAsync($errStream)
+        $pollMilliseconds = [int][Math]::Max(100, $script:DiskCheckIntervalSeconds * 1000)
+        while (-not $process.WaitForExit($pollMilliseconds)) {
+            $free = Get-NextDiskFreeGB $DriveRoot
+            if ($free -lt $MinFreeGB) {
+                $text = Format-NextDiskStopText $DriveRoot $free $MinFreeGB $Stage
+                Set-NextStopSignal $text
+                Write-Host "=== Disk low during ${Stage}: $text"
+                Stop-NextProcessTree $process.Id | Out-Null
+                Start-Sleep -Seconds $script:ServerKillGraceSeconds
+                if (Stop-NextBazelServer -OutputBase $OutputBase) {
+                    Write-Host '=== Bazel server was still running; stopped it by server.pid.txt'
+                }
+                break
+            }
+        }
+        if (-not $process.HasExited) { $process.WaitForExit(10000) | Out-Null }
+        if (-not $process.HasExited) { throw "Bazel client $($process.Id) did not exit after it was stopped (${Stage})." }
+        $outCopy.Wait(10000) | Out-Null
+        $errCopy.Wait(10000) | Out-Null
+        return $process.ExitCode
+    } finally {
+        $outStream.Dispose()
+        $errStream.Dispose()
+        $process.Dispose()
+        if (Test-Path -LiteralPath $errorPath -PathType Leaf) {
+            $stderr = [IO.File]::ReadAllText($errorPath)
+            if ($stderr) { [IO.File]::AppendAllText($LogPath, $stderr) }
+            Remove-Item -LiteralPath $errorPath -Force
+        }
+    }
+}
+
+# 依次跑编译阶段和单测。每个阶段开始前检查停止信号；被看门狗打断时带上阶段名和原因失败。
+function Invoke-NextBazelPhases {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$BazelProgram,
+        [Parameter(Mandatory)][string[]]$StartupArguments,
+        [Parameter(Mandatory)][object[]]$Phases,
+        [Parameter(Mandatory)][string[]]$TestArguments,
+        [Parameter(Mandatory)][string]$LogDir,
+        [Parameter(Mandatory)][string]$WorkingDirectory,
+        [Parameter(Mandatory)][string]$DriveRoot,
+        [Parameter(Mandatory)][int]$MinFreeGB,
+        [Parameter(Mandatory)][string]$OutputBase,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Durations,
+        [switch]$SkipTests
+    )
+    $runId = Start-NextRunSignal -LogDir $LogDir
+    Write-Host "=== Run $runId; this run's disk stop signal: $($script:NextStopSignal)"
+
+    foreach ($phase in $Phases) {
+        Assert-NextDiskRoom -DriveRoot $DriveRoot -MinFreeGB $MinFreeGB -Stage "before $($phase.Label)"
+        $log = Join-Path $LogDir "$($phase.Label).log"
+        Write-Host "=== $($phase.Label) started, $([math]::Round((Get-NextDiskFreeGB $DriveRoot), 1)) GB free"
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $code = Invoke-NextBazelClient -BazelProgram $BazelProgram -Arguments ($StartupArguments + @($phase.Args)) `
+            -LogPath $log -WorkingDirectory $WorkingDirectory -DriveRoot $DriveRoot -MinFreeGB $MinFreeGB `
+            -Stage $phase.Label -OutputBase $OutputBase
+        $watch.Stop()
+        $Durations[$phase.Name] = [math]::Round($watch.Elapsed.TotalSeconds, 1)
+        Write-Host "=== $($phase.Label) finished, exit $code, $([math]::Round($watch.Elapsed.TotalMinutes, 1)) min"
+        if (Test-NextStopSignal) {
+            Write-Host "--- tail of $log"
+            Get-Content -LiteralPath $log -Tail 40 | Write-Host
+            throw "Bazel phase $($phase.Label) was stopped by the disk watchdog: $(Get-NextStopSignalText)"
+        }
+        if ($code -ne 0) {
+            Write-Host "--- tail of $log"
+            Get-Content -LiteralPath $log -Tail 40 | Write-Host
+            throw "Bazel phase $($phase.Label) failed with exit code $code; see $log"
+        }
+    }
+
+    if ($SkipTests) {
+        $Durations['tests'] = $null
+        Write-Host '=== Tests skipped (-SkipTests)'
+    } else {
+        Assert-NextDiskRoom -DriveRoot $DriveRoot -MinFreeGB $MinFreeGB -Stage 'before 5-tests'
+        $log = Join-Path $LogDir '5-tests.log'
+        Write-Host '=== Tests started'
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $code = Invoke-NextBazelClient -BazelProgram $BazelProgram -Arguments ($StartupArguments + $TestArguments) `
+            -LogPath $log -WorkingDirectory $WorkingDirectory -DriveRoot $DriveRoot -MinFreeGB $MinFreeGB `
+            -Stage '5-tests' -OutputBase $OutputBase
+        $watch.Stop()
+        $Durations['tests'] = [math]::Round($watch.Elapsed.TotalSeconds, 1)
+        Write-Host "=== Tests finished, exit $code, $([math]::Round($watch.Elapsed.TotalMinutes, 1)) min"
+        if (Test-NextStopSignal) {
+            Write-Host "--- tail of $log"
+            Get-Content -LiteralPath $log -Tail 40 | Write-Host
+            throw "The tests were stopped by the disk watchdog: $(Get-NextStopSignalText)"
+        }
+        if ($code -ne 0) {
+            Write-Host "--- tail of $log"
+            Get-Content -LiteralPath $log -Tail 40 | Write-Host
+            throw "Upstream tests failed with exit code $code; see $log"
+        }
+    }
+}
+
 # 组包：找到 Bazel 的成品、复制到 dist、去掉 Device Hub 入口、写并核对标记文件。
 # bazel info / cquery 只能在工作区目录里跑，所以这里自己进源码树再回来。
 function Invoke-NextPackage {
@@ -763,9 +977,9 @@ if ($MyInvocation.InvocationName -ne '.') {
 
     $driveRoot = [IO.Path]::GetPathRoot($output)
     if (-not (Test-Path -LiteralPath $driveRoot)) { throw "Output drive does not exist: $driveRoot" }
-    $drive = [IO.DriveInfo]::new($driveRoot)
-    if ($drive.AvailableFreeSpace -lt $MinFreeGB * 1GB) {
-        throw "$driveRoot needs at least $MinFreeGB GB free (-MinFreeGB), now $([int]($drive.AvailableFreeSpace / 1GB)) GB."
+    $initialFreeGB = Get-NextDiskFreeGB $driveRoot
+    if ($initialFreeGB -lt $MinFreeGB) {
+        throw "$driveRoot needs at least $MinFreeGB GB free (-MinFreeGB), now $([math]::Round($initialFreeGB, 1)) GB."
     }
     if ($output.Length -gt 60) {
         Write-Warning "OutputRoot is $($output.Length) characters long: $output. Keep it short; Bazel's generated Python programs can fail to find the interpreter on long Windows paths."
@@ -786,7 +1000,6 @@ if ($MyInvocation.InvocationName -ne '.') {
     }
     $durations = [ordered]@{}
     $bazelVersion = $null
-    $watchdog = $null
     $artifactPath = $null
     $artifactHash = $null
     $artifactSize = $null
@@ -809,72 +1022,12 @@ if ($MyInvocation.InvocationName -ne '.') {
         if ($LASTEXITCODE -ne 0) { throw "bazel version failed: $($versionLines -join ' ')" }
         $bazelVersion = Get-NextBazelVersion $versionLines
 
-        # 磁盘看门狗：编译和单测期间每 60 秒看一下输出盘，低于下限就让 Bazel 服务停下。
-        $watchdog = Start-Job -ArgumentList $bazelProgram, $bazelUserRoot, $bazelOutputBase, $MinFreeGB, $logDir, $driveRoot -ScriptBlock {
-            param($bazel, $userRoot, $outputBase, $min, $logDir, $drive)
-            $startup = @('--nosystem_rc', '--nohome_rc', "--output_user_root=$userRoot", "--output_base=$outputBase")
-            while ($true) {
-                Start-Sleep -Seconds 60
-                $free = ([IO.DriveInfo]::new($drive)).AvailableFreeSpace / 1GB
-                if ($free -lt $min) {
-                    "Disk $drive has $([math]::Round($free, 1)) GB free, below $min GB; stopping Bazel." |
-                        Set-Content -LiteralPath (Join-Path $logDir 'DISK-LOW.txt')
-                    & $bazel @startup shutdown *> $null
-                    break
-                }
-            }
-        }
-
         $phases = Get-NextBuildPhases $commonArgs $target
-
-        Push-Location $source
-        try {
-            foreach ($phase in $phases) {
-                $log = Join-Path $logDir "$($phase.Label).log"
-                Write-Host "=== $($phase.Label) started, $([math]::Round(([IO.DriveInfo]::new($driveRoot)).AvailableFreeSpace / 1GB, 1)) GB free"
-                $watch = [Diagnostics.Stopwatch]::StartNew()
-                & $bazelProgram @startupArgs @($phase.Args) *> $log
-                $code = $LASTEXITCODE
-                $watch.Stop()
-                $durations[$phase.Name] = [math]::Round($watch.Elapsed.TotalSeconds, 1)
-                Write-Host "=== $($phase.Label) finished, exit $code, $([math]::Round($watch.Elapsed.TotalMinutes, 1)) min"
-                if ($code -ne 0) {
-                    Write-Host "--- tail of $log"
-                    Get-Content -LiteralPath $log -Tail 40 | Write-Host
-                    throw "Bazel phase $($phase.Label) failed with exit code $code; see $log"
-                }
-            }
-
-            if ($SkipTests) {
-                $durations['tests'] = $null
-                Write-Host '=== Tests skipped (-SkipTests)'
-            } else {
-                $log = Join-Path $logDir '5-tests.log'
-                Write-Host '=== Tests started'
-                $watch = [Diagnostics.Stopwatch]::StartNew()
-                & $bazelProgram @startupArgs @(Get-NextTestArguments $commonArgs) *> $log
-                $code = $LASTEXITCODE
-                $watch.Stop()
-                $durations['tests'] = [math]::Round($watch.Elapsed.TotalSeconds, 1)
-                Write-Host "=== Tests finished, exit $code, $([math]::Round($watch.Elapsed.TotalMinutes, 1)) min"
-                if ($code -ne 0) {
-                    Write-Host "--- tail of $log"
-                    Get-Content -LiteralPath $log -Tail 40 | Write-Host
-                    throw "Upstream tests failed with exit code $code; see $log"
-                }
-            }
-
-        } finally {
-            Pop-Location
-        }
-
-        if (Test-Path -LiteralPath (Join-Path $logDir 'DISK-LOW.txt')) {
-            throw "The disk watchdog stopped Bazel: $(Get-Content -LiteralPath (Join-Path $logDir 'DISK-LOW.txt') -Raw)"
-        }
-        if ($watchdog) {
-            Stop-Job $watchdog -ErrorAction SilentlyContinue
-            Remove-Job $watchdog -Force -ErrorAction SilentlyContinue
-            $watchdog = $null
+        Invoke-NextBazelPhases -BazelProgram $bazelProgram -StartupArguments $startupArgs -Phases $phases `
+            -TestArguments (Get-NextTestArguments $commonArgs) -LogDir $logDir -WorkingDirectory $source `
+            -DriveRoot $driveRoot -MinFreeGB $MinFreeGB -OutputBase $bazelOutputBase -Durations $durations -SkipTests:$SkipTests
+        if (Test-NextStopSignal) {
+            throw "The disk watchdog stopped this run: $(Get-NextStopSignalText)"
         }
 
         Write-Host '=== Package'
@@ -931,12 +1084,8 @@ if ($MyInvocation.InvocationName -ne '.') {
         Write-Host "  SHA-256: $artifactHash"
         Write-Host "  Marker: $($marker.Path), version $($marker.Version), SHA-256 $markerHash"
         Write-Host "  Manifest: $manifestPath"
-        Write-Host "  Disk free: $([math]::Round(([IO.DriveInfo]::new($driveRoot)).AvailableFreeSpace / 1GB, 1)) GB"
+        Write-Host "  Disk free: $([math]::Round((Get-NextDiskFreeGB $driveRoot), 1)) GB"
     } finally {
-        if ($watchdog) {
-            Stop-Job $watchdog -ErrorAction SilentlyContinue
-            Remove-Job $watchdog -Force -ErrorAction SilentlyContinue
-        }
         foreach ($key in $oldEnv.Keys) {
             if ($null -eq $oldEnv[$key]) { Remove-Item -Path "Env:$key" -ErrorAction SilentlyContinue }
             else { Set-Item -Path "Env:$key" -Value $oldEnv[$key] }

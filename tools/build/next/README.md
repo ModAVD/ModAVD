@@ -79,7 +79,9 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 小 `series.json`、ZIP 和假 Bazel，测补丁回放的四种情况、回放后的树对不上、去掉 `emulator\bin\android.exe` 后其余条目不变、
 成品在带 `-ST-<哈希>` 后缀的目录里也能找到、标记文件的内容和核对，以及演练打印的命令里有构建必需的参数。
 假 Bazel 和真的一样，`info`、`cquery`、`build`、`test` 在工作区目录外会失败；假成品是只读的，布局和真实成品一样，
-根是 `emulator\`，qemu 主程序在 `emulator\bin\`。
+根是 `emulator\`，qemu 主程序在 `emulator\bin\`。磁盘看门狗也测：假 Bazel 可以挂住不退，剩余空间由脚本块注入、
+检查间隔调短，核对挂住的客户端和服务端都被结束、后面的阶段一个都没起、上一轮的旧标记不影响这一轮、
+没触发时每个阶段照常跑。
 
 ```powershell
 & (Join-Path $next 'test-build-next.ps1') -Work $buildWork
@@ -145,7 +147,11 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 - **成品里带 `emulator\bin\android.exe`。** 那是上游的 Device Hub 入口，会联网下载东西；脚本出包时删掉它，
   核对 ZIP 里其余条目一个不少，并确认整个 ZIP 里不再有 `android.exe`。
 - **磁盘被编满。** 编译和单测期间，脚本每 60 秒看一次 `-OutputRoot` 所在盘；低于 `-MinFreeGB`
-  就让 Bazel 停下，并写 `<OutputRoot>\logs\DISK-LOW.txt`。
+  就写本轮自己的 `<OutputRoot>\logs\DISK-LOW.<轮标识>.txt`，先结束正在跑的那条 Bazel 客户端命令
+  （连同子进程），几秒后服务端还在就按 `output-base\server\server.pid.txt` 结束服务端。
+  每个阶段开始前都会检查这个信号，有信号就不再起后面的阶段，直接失败并说明当时剩多少、阈值多少。
+  标记按轮区分：上一轮留下的日志和标记都保留，但不影响这一轮。正常结束后单独做一次
+  `bazel shutdown`，和看门狗无关。
 
 ## 分步验证
 

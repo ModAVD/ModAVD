@@ -554,4 +554,159 @@ $dryVersion = & $pwsh -NoProfile -File $buildScript -DryRun -OutputRoot (Join-Pa
 if ($LASTEXITCODE) { throw "Dry run with -Version failed: $dryVersion" }
 if (-not $dryVersion.Contains('Version     = 9.9.9')) { throw 'Dry run does not print -Version.' }
 
+# 磁盘看门狗用的假 Bazel：记录每次调用，可以让某类命令挂住不退。
+# 启动参数里不要带冒号：经 pwsh -File 传参时 PowerShell 会把 -name:value 拆开（测试里用不到真的 output_base）。
+function New-PhaseBazelFixture {
+    param([string]$Root, [string]$HangCommand)
+    New-Item -ItemType Directory -Path $Root, (Join-Path $Root 'logs') -Force | Out-Null
+    $fake = Join-Path $Root 'fake-bazel.ps1'
+    $hang = if ($HangCommand) { $HangCommand } else { '' }
+    [IO.File]::WriteAllText($fake, @"
+param([Parameter(ValueFromRemainingArguments)][string[]]`$Arguments)
+Add-Content -LiteralPath (Join-Path `$PSScriptRoot 'calls.txt') -Value (`$Arguments -join ' ')
+[IO.File]::WriteAllText((Join-Path `$PSScriptRoot 'client.pid'), "`$PID")
+if ('$hang' -and (`$Arguments -contains '$hang')) { Start-Sleep -Seconds 300 }
+exit 0
+"@)
+    return [pscustomobject]@{
+        Root = $Root
+        Fake = $fake
+        Calls = Join-Path $Root 'calls.txt'
+        ClientPid = Join-Path $Root 'client.pid'
+        LogDir = Join-Path $Root 'logs'
+        OutputBase = Join-Path $Root 'output-base'
+    }
+}
+
+# 假的服务端：一个睡着的 pwsh，PID 写进 server.pid.txt。
+function Start-FakeBazelServer([string]$Root) {
+    $scriptPath = Join-Path $Root 'sleep.ps1'
+    [IO.File]::WriteAllText($scriptPath, "Start-Sleep -Seconds 300`n")
+    $process = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $scriptPath) -PassThru -WindowStyle Hidden
+    $serverDir = Join-Path $Root 'output-base\server'
+    New-Item -ItemType Directory -Path $serverDir -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $serverDir 'server.pid.txt'), "$($process.Id)")
+    return $process
+}
+
+$script:DiskCheckIntervalSeconds = 1
+$script:ServerKillGraceSeconds = 1
+
+# 1. 看门狗触发：挂住的客户端被结束，服务端也被结束，后面的阶段一个都没起。
+$hang = New-PhaseBazelFixture (Join-Path $base 'watchdog-hang') -HangCommand 'build'
+$server = Start-FakeBazelServer $hang.Root
+$script:diskCalls = 0
+$script:DiskFreeGBProvider = {
+    param([string]$DriveRoot)
+    $script:diskCalls++
+    if ($script:diskCalls -le 1) { return 100.0 }
+    return 1.0
+}
+try {
+    $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+    Assert-Failure {
+        Invoke-NextBazelPhases -BazelProgram $hang.Fake -StartupArguments @('--fake_startup') `
+            -Phases (Get-NextBuildPhases @('--config=aosp') $target) `
+            -TestArguments (Get-NextTestArguments @('--config=aosp')) `
+            -LogDir $hang.LogDir -WorkingDirectory $hang.Root -DriveRoot 'C:\' -MinFreeGB 60 `
+            -OutputBase $hang.OutputBase -Durations ([ordered]@{})
+    } 'disk watchdog'
+    $stopwatch.Stop()
+    if ($stopwatch.Elapsed.TotalSeconds -gt 30) { throw "The watchdog took $($stopwatch.Elapsed.TotalSeconds) s to stop the build." }
+} finally {
+    if (-not $server.HasExited) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
+}
+$calls = @(Get-Content -LiteralPath $hang.Calls)
+if ($calls.Count -ne 1 -or $calls[0] -notmatch 'build') { throw "The watchdog started later phases: $($calls -join ' / ')" }
+$clientPid = [int](Get-Content -LiteralPath $hang.ClientPid -Raw)
+if (Get-Process -Id $clientPid -ErrorAction SilentlyContinue) { throw 'The Bazel client was not stopped.' }
+if (Get-Process -Id $server.Id -ErrorAction SilentlyContinue) { throw 'The Bazel server was not stopped.' }
+$markers = @(Get-ChildItem -LiteralPath $hang.LogDir -Filter 'DISK-LOW.*.txt')
+if ($markers.Count -ne 1) { throw "Expected one run marker, found $($markers.Count)." }
+$markerText = Get-Content -LiteralPath $markers[0].FullName -Raw
+if ($markerText -notmatch '1-analyze' -or $markerText -notmatch 'below -MinFreeGB 60') { throw "The run marker is not clear: $markerText" }
+if (Test-Path -LiteralPath (Join-Path $hang.LogDir 'DISK-LOW.txt')) { throw 'The run marker is still the fixed DISK-LOW.txt.' }
+
+# 2. 沿用同一个输出目录：上一轮的标记还在，这一轮正常成功，旧标记原样保留。
+$reuse = New-PhaseBazelFixture (Join-Path $base 'watchdog-reuse')
+New-Item -ItemType Directory -Path $reuse.LogDir -Force | Out-Null
+$oldFixed = Join-Path $reuse.LogDir 'DISK-LOW.txt'
+$oldRun = Join-Path $reuse.LogDir 'DISK-LOW.20000101-000000-1-deadbeef.txt'
+[IO.File]::WriteAllText($oldFixed, 'old run: disk was low')
+[IO.File]::WriteAllText($oldRun, 'old run: disk was low')
+$script:DiskFreeGBProvider = { param([string]$DriveRoot) return 100.0 }
+$durations = [ordered]@{}
+Invoke-NextBazelPhases -BazelProgram $reuse.Fake -StartupArguments @('--fake_startup') `
+    -Phases (Get-NextBuildPhases @('--config=aosp') $target) -TestArguments (Get-NextTestArguments @('--config=aosp')) `
+    -LogDir $reuse.LogDir -WorkingDirectory $reuse.Root -DriveRoot 'C:\' -MinFreeGB 60 `
+    -OutputBase $reuse.OutputBase -Durations $durations
+if (-not (Test-Path -LiteralPath $oldFixed) -or -not (Test-Path -LiteralPath $oldRun)) { throw 'The old markers were removed.' }
+$newMarkers = @(Get-ChildItem -LiteralPath $reuse.LogDir -Filter 'DISK-LOW.*.txt' | Where-Object { $_.FullName -ne $oldRun })
+if ($newMarkers.Count) { throw "A successful run left a stop marker: $($newMarkers.Name -join ', ')" }
+$calls = @(Get-Content -LiteralPath $reuse.Calls)
+if ($calls.Count -ne 5) { throw "Expected four build phases and one test run, got $($calls.Count)." }
+if (-not (Test-Path -LiteralPath (Join-Path $reuse.LogDir '5-tests.log'))) { throw 'The tests log was not written.' }
+if ($durations.Keys.Count -ne 5) { throw "Expected five durations, got $($durations.Keys -join ', ')." }
+
+# 3. 看门狗没触发：行为和原来一样，每个阶段和单测都有日志和用时。
+$normal = New-PhaseBazelFixture (Join-Path $base 'watchdog-normal')
+$durations = [ordered]@{}
+Invoke-NextBazelPhases -BazelProgram $normal.Fake -StartupArguments @('--fake_startup') `
+    -Phases (Get-NextBuildPhases @('--config=aosp') $target) -TestArguments (Get-NextTestArguments @('--config=aosp')) `
+    -LogDir $normal.LogDir -WorkingDirectory $normal.Root -DriveRoot 'C:\' -MinFreeGB 60 `
+    -OutputBase $normal.OutputBase -Durations $durations
+$calls = @(Get-Content -LiteralPath $normal.Calls)
+if ($calls.Count -ne 5) { throw "Expected five Bazel calls, got $($calls.Count)." }
+foreach ($label in '1-analyze', '2-gen', '3-whpx-check', '4-release', '5-tests') {
+    if (-not (Test-Path -LiteralPath (Join-Path $normal.LogDir "$label.log") -PathType Leaf)) { throw "Missing log: $label.log" }
+}
+if (@(Get-ChildItem -LiteralPath $normal.LogDir -Filter 'DISK-LOW.*.txt').Count) { throw 'A normal run left a stop marker.' }
+
+# 4. 阶段之间变低：第一阶段跑完，第二阶段开始前就停下，不再起它。
+$between = New-PhaseBazelFixture (Join-Path $base 'watchdog-between')
+$script:DiskFreeGBProvider = {
+    param([string]$DriveRoot)
+    if ((Test-Path -LiteralPath $between.Calls) -and @(Get-Content -LiteralPath $between.Calls).Count -ge 1) { return 1.0 }
+    return 100.0
+}
+Assert-Failure {
+    Invoke-NextBazelPhases -BazelProgram $between.Fake -StartupArguments @('--fake_startup') `
+        -Phases (Get-NextBuildPhases @('--config=aosp') $target) -TestArguments (Get-NextTestArguments @('--config=aosp')) `
+        -LogDir $between.LogDir -WorkingDirectory $between.Root -DriveRoot 'C:\' -MinFreeGB 60 `
+        -OutputBase $between.OutputBase -Durations ([ordered]@{})
+} 'Disk is low at before 2-gen'
+$calls = @(Get-Content -LiteralPath $between.Calls)
+if ($calls.Count -ne 1) { throw "Phase 2 was started after the disk went low: $($calls -join ' / ')" }
+
+# 5. 同样的失败在脚本入口上是非零退出。
+$exitcode = New-PhaseBazelFixture (Join-Path $base 'watchdog-exitcode') -HangCommand 'build'
+$wrapper = Join-Path $exitcode.Root 'run-phases.ps1'
+$wrapperText = @'
+. '@BUILD@'
+$script:DiskCheckIntervalSeconds = 1
+$script:ServerKillGraceSeconds = 1
+$script:diskCalls = 0
+$script:DiskFreeGBProvider = {
+    param([string]$DriveRoot)
+    $script:diskCalls++
+    if ($script:diskCalls -le 1) { return 100.0 }
+    return 1.0
+}
+Invoke-NextBazelPhases -BazelProgram '@FAKE@' -StartupArguments @('--fake_startup') `
+    -Phases (Get-NextBuildPhases @('--config=aosp') '@TARGET@') -TestArguments (Get-NextTestArguments @('--config=aosp')) `
+    -LogDir '@LOGDIR@' -WorkingDirectory '@ROOT@' -DriveRoot 'C:\' -MinFreeGB 60 `
+    -OutputBase '@OUTPUTBASE@' -Durations ([ordered]@{})
+'@
+$wrapperText = $wrapperText.Replace('@BUILD@', $buildScript)
+$wrapperText = $wrapperText.Replace('@FAKE@', $exitcode.Fake)
+$wrapperText = $wrapperText.Replace('@TARGET@', $target)
+$wrapperText = $wrapperText.Replace('@LOGDIR@', $exitcode.LogDir)
+$wrapperText = $wrapperText.Replace('@ROOT@', $exitcode.Root)
+$wrapperText = $wrapperText.Replace('@OUTPUTBASE@', $exitcode.OutputBase)
+[IO.File]::WriteAllText($wrapper, $wrapperText)
+$wrapped = & $pwsh -NoProfile -File $wrapper 2>&1 | Out-String
+if ($LASTEXITCODE -eq 0) { throw "The watchdog failure exited zero: $wrapped" }
+$calls = @(Get-Content -LiteralPath $exitcode.Calls)
+if ($calls.Count -ne 1) { throw "The watchdog failure started later phases: $($calls -join ' / ')" }
+
 'Build-next checks passed.'
