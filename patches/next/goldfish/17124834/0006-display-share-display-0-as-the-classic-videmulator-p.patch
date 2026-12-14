@@ -1,6 +1,6 @@
-From 2c96a8fb14fa26fbe42ab4a620ceeba2df6818df Mon Sep 17 00:00:00 2001
+From bdda654a3c1cffc18328a3094b4ed6f9e8d8b5f0 Mon Sep 17 00:00:00 2001
 From: qiyinxi <qiyinxi@foxmail.com>
-Date: Mon, 14 Dec 2026 01:51:26 +0100
+Date: Mon, 14 Dec 2026 03:20:27 +0100
 Subject: display: share display 0 as the classic videmulator<port> region
 
 Implement -share-vid for the new engine so that screen capture tools
@@ -27,36 +27,48 @@ The writer publishes at most 30 frames per second. A frame that arrives
 inside the rate-limit window is not dropped: the newest one is kept and
 published when the window ends, so the last frame of an animation
 reaches the region even when nothing changes on screen afterwards.
-Stopping the share or changing the resolution cancels the pending
-frame.
+
+Recreating the region for a larger resolution can fail: on Windows the
+named object keeps its old size while a reader still has it mapped, and
+NamedSharedMemory::Create now reports that as a failure instead of
+handing back the smaller mapping. The writer keeps the frame and retries
+every 300 ms until it succeeds, a newer frame replaces it, or the share
+stops.
+
+On shutdown the writer first stops taking frames (the tick timer and the
+frame listener), then clears the pending frame and its timer on the
+worker thread, and only then joins the worker and releases the region,
+so a queued frame can neither re-arm the timer nor write into a region
+that is going away.
 
 Add NamedSharedMemory for cross-process named regions, and unit tests
 for the header layout, the region name and size, the seqlock increments,
-a resolution change and the rate limit (two frames in one window: the
-reader ends up with the second one). One test writes landscape, portrait
-and odd-sized patterns and reads them back with the bundled reader's
-copy algorithm, comparing every byte.
+a resolution change, the rate limit (two frames in one window: the
+reader ends up with the second one), the resize retry and the shutdown
+order. One test writes landscape, portrait and odd-sized patterns and
+reads them back with the bundled reader's copy algorithm, comparing
+every byte.
 
 Test: bazel test @goldfish//emulator/plugin/display:video_share_test @goldfish//emulator/launcher/launch_qemu:share_vid_device_test
 Test: headless boot with -share-vid on Windows (WHPX); the bundled capture library reads 1280x720 and 1920x1080 frames with 0 mismatched pixels against adb screencap on static pages, and reconnects after the emulator restarts
 ---
  emulator/launcher/launch_qemu/BUILD.bazel     |  23 +
  emulator/launcher/launch_qemu/launch_qemu.cc  |   2 +
- .../launcher/launch_qemu/share_vid_device.cc  |  36 ++
- .../launcher/launch_qemu/share_vid_device.h   |  39 ++
+ .../launcher/launch_qemu/share_vid_device.cc  |  36 +
+ .../launcher/launch_qemu/share_vid_device.h   |  39 +
  .../launch_qemu/share_vid_device_test.cc      |  46 ++
  emulator/libs/shared_memory/BUILD.bazel       |  27 +
- .../goldfish/memory/named_shared_memory.h     | 125 +++++
- .../named_shared_memory_posix.cc              | 149 ++++++
- .../named_shared_memory_win32.cc              | 139 ++++++
+ .../goldfish/memory/named_shared_memory.h     | 125 +++
+ .../named_shared_memory_posix.cc              | 149 ++++
+ .../named_shared_memory_win32.cc              | 151 ++++
  emulator/plugin/avd/BUILD.bazel               |   1 +
  emulator/plugin/avd/avd_extended_universe.cc  |  18 +
  emulator/plugin/avd/avd_extended_universe.h   |   6 +
- emulator/plugin/display/BUILD.bazel           |  37 ++
- .../include/goldfish/display/video_share.h    | 277 +++++++++++
- emulator/plugin/display/video_share.cc        | 348 +++++++++++++
- emulator/plugin/display/video_share_test.cc   | 470 ++++++++++++++++++
- 16 files changed, 1743 insertions(+)
+ emulator/plugin/display/BUILD.bazel           |  37 +
+ .../include/goldfish/display/video_share.h    | 327 ++++++++
+ emulator/plugin/display/video_share.cc        | 425 ++++++++++
+ emulator/plugin/display/video_share_test.cc   | 739 ++++++++++++++++++
+ 16 files changed, 2151 insertions(+)
  create mode 100644 emulator/launcher/launch_qemu/share_vid_device.cc
  create mode 100644 emulator/launcher/launch_qemu/share_vid_device.h
  create mode 100644 emulator/launcher/launch_qemu/share_vid_device_test.cc
@@ -593,10 +605,10 @@ index 0000000..27f1bfe
 +}  // namespace goldfish::memory
 diff --git a/emulator/libs/shared_memory/named_shared_memory_win32.cc b/emulator/libs/shared_memory/named_shared_memory_win32.cc
 new file mode 100644
-index 0000000..7c604c3
+index 0000000..6ba0eba
 --- /dev/null
 +++ b/emulator/libs/shared_memory/named_shared_memory_win32.cc
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,151 @@
 +// Copyright 2026 The Android Open Source Project
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -683,14 +695,26 @@ index 0000000..7c604c3
 +        return Win32Error(absl::StrCat("Failed to create named shared memory '", object_name, "'"),
 +                          GetLastError());
 +    }
++    // CreateFileMappingW succeeds even when it attached to an object created
++    // earlier, whose size is fixed by that first creator. Capture the hint
++    // before MapViewOfFile overwrites the last error.
++    const DWORD create_error = GetLastError();
 +    // Returns nullptr if an existing region with this name is smaller than
 +    // size_. A larger existing region is fine: we map only the prefix we need.
 +    void* address = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size_);
 +    if (address == nullptr) {
 +        const DWORD error = GetLastError();
 +        CloseHandle(handle);
++        if (create_error == ERROR_ALREADY_EXISTS) {
++            // Never treat the old, smaller object as the new region: report it
++            // as a failure so the caller can retry once readers have reopened.
++            return absl::OutOfRangeError(
++                    absl::StrCat("Named shared memory '", object_name,
++                                 "' already exists but is smaller than ", size_,
++                                 " bytes (Win32 error ", error, ")"));
++        }
 +        return Win32Error(absl::StrCat("Failed to map named shared memory '", object_name, "' (",
-+                                       size_, " bytes, existing region may be smaller)"),
++                                       size_, " bytes)"),
 +                          error);
 +    }
 +    handle_ = handle;
@@ -865,10 +889,10 @@ index 33ad866..2aa18ee 100644
      testonly = True,
 diff --git a/emulator/plugin/display/include/goldfish/display/video_share.h b/emulator/plugin/display/include/goldfish/display/video_share.h
 new file mode 100644
-index 0000000..12299a0
+index 0000000..3c7e414
 --- /dev/null
 +++ b/emulator/plugin/display/include/goldfish/display/video_share.h
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,327 @@
 +// Copyright 2026 The Android Open Source Project
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -988,7 +1012,26 @@ index 0000000..12299a0
 + */
 +class VideoShareFrameWriter {
 +  public:
++    /**
++     * @brief Creates the named region for one frame size.
++     *
++     * On success stores the mapped region in `region` and returns Ok. On
++     * failure returns the platform error and leaves `region` null; the caller
++     * keeps the frame and retries later.
++     */
++    using RegionFactory = std::function<absl::Status(
++            const std::string& name, size_t size,
++            std::unique_ptr<memory::NamedSharedMemory>* region)>;
++
 +    VideoShareFrameWriter(std::string name, uint32_t fps);
++
++    /**
++     * @param name Region name.
++     * @param fps Target fps.
++     * @param create_region Creates the region. Tests inject one that fails to
++     *        simulate a region that cannot be grown yet.
++     */
++    VideoShareFrameWriter(std::string name, uint32_t fps, RegionFactory create_region);
 +    ~VideoShareFrameWriter();
 +
 +    VideoShareFrameWriter(const VideoShareFrameWriter&) = delete;
@@ -1015,11 +1058,16 @@ index 0000000..12299a0
 +    /// @return The last even sequence number written (0 before the first frame).
 +    uint32_t sequence() const { return sequence_; }
 +
++    /// @return Whether a region is currently mapped. False after a write that
++    ///         could not create or grow it.
++    bool has_region() const;
++
 +  private:
 +    absl::Status EnsureRegion(uint32_t width, uint32_t height);
 +
 +    const std::string name_;
 +    const uint32_t fps_;
++    RegionFactory create_region_;
 +    std::unique_ptr<memory::NamedSharedMemory> region_;
 +    uint32_t sequence_ = 0;
 +};
@@ -1055,7 +1103,8 @@ index 0000000..12299a0
 +     * @brief Runs `action` now or keeps it for the end of the interval.
 +     *
 +     * A null action is ignored. While an action is kept, a later Submit()
-+     * replaces it, so only the newest action ever runs.
++     * replaces it, so only the newest action ever runs. While a retry from
++     * RetryAfter() is waiting, the replacement keeps the retry delay.
 +     */
 +    void Submit(Action action);
 +
@@ -1064,12 +1113,31 @@ index 0000000..12299a0
 +     *
 +     * Must be called by the task that `schedule` arranged, on the same thread
 +     * as Submit(). If the task fires early, the action is kept and scheduled
-+     * again for the remainder of the interval.
++     * again for the remainder of its deadline (the interval, or the retry
++     * delay set by RetryAfter()).
 +     */
 +    void RunPending();
 +
++    /**
++     * @brief Keeps `action` and runs it after `delay`, bypassing the interval.
++     *
++     * Used to retry an action that failed (for example because the shared
++     * memory region could not be grown yet). A later Submit() replaces the
++     * action but keeps the retry delay.
++     */
++    void RetryAfter(Action action, absl::Duration delay);
++
 +    /// @brief Drops the kept action; it will never run.
 +    void Cancel();
++
++    /**
++     * @brief Drops the kept action and ignores all later submissions.
++     *
++     * Once stopped, Submit(), RetryAfter() and RunPending() do nothing. That
++     * keeps a task that was already queued when the owner began tearing down
++     * from arming a timer or running an action again.
++     */
++    void Stop();
 +
 +    /// @return Whether an action is waiting to run.
 +    bool has_pending() const { return static_cast<bool>(pending_); }
@@ -1079,7 +1147,10 @@ index 0000000..12299a0
 +    NowFn now_;
 +    ScheduleFn schedule_;
 +    Action pending_;
++    absl::Time deadline_ = absl::InfiniteFuture();
 +    absl::Time last_run_ = absl::InfinitePast();
++    bool retrying_ = false;
++    bool stopped_ = false;
 +};
 +
 +/**
@@ -1091,8 +1162,11 @@ index 0000000..12299a0
 + * VideoShareFrameWriter. At most `Options::fps` frames per second are
 + * published. A frame that arrives while the rate limit is active is not
 + * dropped: the newest one is kept and published when the window ends, even if
-+ * no further frame event arrives. Frames are only captured while this object
-+ * is alive.
++ * no further frame event arrives. If the region cannot be created or grown
++ * yet (for example while a reader still holds the old mapping), the newest
++ * frame is kept and retried after a short delay; a newer frame replaces it and
++ * stopping the share cancels the retry. Frames are only captured while this
++ * object is alive.
 + *
 + * Thread Safety: Create() and the destructor may be called from any thread;
 + * all frame work runs on the internal worker thread.
@@ -1148,10 +1222,10 @@ index 0000000..12299a0
 +}  // namespace goldfish::display
 diff --git a/emulator/plugin/display/video_share.cc b/emulator/plugin/display/video_share.cc
 new file mode 100644
-index 0000000..09fdee8
+index 0000000..d5e2636
 --- /dev/null
 +++ b/emulator/plugin/display/video_share.cc
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,425 @@
 +// Copyright 2026 The Android Open Source Project
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -1193,6 +1267,21 @@ index 0000000..09fdee8
 +// yet (displays are created after the AVD universe during QEMU startup).
 +constexpr absl::Duration kAttachRetryInterval = absl::Milliseconds(100);
 +
++// How often a frame is retried when the shared memory region could not be
++// created or grown (on Windows a reader may still hold the old, smaller
++// mapping). Long enough not to spin, short enough to recover quickly.
++constexpr absl::Duration kRegionRetryInterval = absl::Milliseconds(300);
++
++absl::Status CreateNamedRegion(const std::string& name, size_t size,
++                               std::unique_ptr<memory::NamedSharedMemory>* region) {
++    auto created = std::make_unique<memory::NamedSharedMemory>(name, size);
++    if (absl::Status status = created->Create(); !status.ok()) {
++        return status;
++    }
++    *region = std::move(created);
++    return absl::OkStatus();
++}
++
 +}  // namespace
 +
 +std::string VideoShareName(int console_port) {
@@ -1204,9 +1293,17 @@ index 0000000..09fdee8
 +}
 +
 +VideoShareFrameWriter::VideoShareFrameWriter(std::string name, uint32_t fps)
-+        : name_(std::move(name)), fps_(fps) {}
++        : VideoShareFrameWriter(std::move(name), fps, CreateNamedRegion) {}
++
++VideoShareFrameWriter::VideoShareFrameWriter(std::string name, uint32_t fps,
++                                             RegionFactory create_region)
++        : name_(std::move(name)), fps_(fps), create_region_(std::move(create_region)) {}
 +
 +VideoShareFrameWriter::~VideoShareFrameWriter() = default;
++
++bool VideoShareFrameWriter::has_region() const {
++    return region_ && region_->IsOpen();
++}
 +
 +absl::Status VideoShareFrameWriter::EnsureRegion(uint32_t width, uint32_t height) {
 +    const size_t needed = kVideoShareHeaderBytes + VideoShareBgraBytes(width, height);
@@ -1231,9 +1328,13 @@ index 0000000..09fdee8
 +        region_.reset();
 +    }
 +
-+    auto region = std::make_unique<memory::NamedSharedMemory>(name_, needed);
-+    if (absl::Status status = region->Create(); !status.ok()) {
++    std::unique_ptr<memory::NamedSharedMemory> region;
++    if (absl::Status status = create_region_(name_, needed, &region); !status.ok()) {
 +        return status;
++    }
++    if (!region) {
++        return absl::InternalError(
++                absl::StrCat("The region factory returned no shared memory for '", name_, "'"));
 +    }
 +    // Continue the sequence across a region change (readers compare it for
 +    // "increased"), and adopt the existing sequence if we attached to a region
@@ -1292,11 +1393,11 @@ index 0000000..09fdee8
 +        : interval_(interval), now_(std::move(now)), schedule_(std::move(schedule)) {}
 +
 +void LatestActionThrottle::Submit(Action action) {
-+    if (!action) {
++    if (stopped_ || !action) {
 +        return;
 +    }
 +    const absl::Time now = now_();
-+    if (last_run_ == absl::InfinitePast() || now - last_run_ >= interval_) {
++    if (!retrying_ && (last_run_ == absl::InfinitePast() || now - last_run_ >= interval_)) {
 +        // The interval has ended: run the newest action and supersede an older
 +        // one that may still be waiting.
 +        pending_ = nullptr;
@@ -1305,28 +1406,55 @@ index 0000000..09fdee8
 +        return;
 +    }
 +    pending_ = std::move(action);
-+    schedule_(last_run_ + interval_ - now);
++    if (retrying_) {
++        // A newer frame replaces the retrying one, but it must not make the
++        // region retries more frequent than the retry delay.
++        schedule_(deadline_ > now ? deadline_ - now : absl::ZeroDuration());
++        return;
++    }
++    deadline_ = last_run_ + interval_;
++    schedule_(deadline_ - now);
 +}
 +
 +void LatestActionThrottle::RunPending() {
-+    if (!pending_) {
++    if (stopped_ || !pending_) {
++        return;
++    }
++    const absl::Time now = now_();
++    if (now < deadline_) {
++        // The timer fired early (timer resolution): keep the action and wait
++        // for the rest of its deadline.
++        schedule_(deadline_ - now);
 +        return;
 +    }
 +    Action action = std::move(pending_);
 +    pending_ = nullptr;
-+    const absl::Time now = now_();
-+    if (last_run_ != absl::InfinitePast() && now - last_run_ < interval_) {
-+        // The timer fired early (timer resolution): keep the action and wait
-+        // for the rest of the interval.
-+        pending_ = std::move(action);
-+        schedule_(last_run_ + interval_ - now);
-+        return;
-+    }
++    retrying_ = false;
++    deadline_ = absl::InfiniteFuture();
 +    last_run_ = now;
 +    action();
 +}
 +
-+void LatestActionThrottle::Cancel() { pending_ = nullptr; }
++void LatestActionThrottle::RetryAfter(Action action, absl::Duration delay) {
++    if (stopped_ || !action) {
++        return;
++    }
++    pending_ = std::move(action);
++    retrying_ = true;
++    deadline_ = now_() + delay;
++    schedule_(delay);
++}
++
++void LatestActionThrottle::Cancel() {
++    pending_ = nullptr;
++    retrying_ = false;
++    deadline_ = absl::InfiniteFuture();
++}
++
++void LatestActionThrottle::Stop() {
++    stopped_ = true;
++    Cancel();
++}
 +
 +VideoShareWriter::VideoShareWriter(IMultiDisplay& displays, Options options,
 +                                   std::string region_name)
@@ -1338,19 +1466,34 @@ index 0000000..09fdee8
 +                    [this](absl::Duration delay) { SchedulePendingPublish(delay); }) {}
 +
 +VideoShareWriter::~VideoShareWriter() {
-+    // Cancel the timers first: Timer::Cancel is a blocking post, so no timer
-+    // callback is running afterwards and listener_ has a single owner again.
++    // Stop producing new work first: the repeating tick must not attach a new
++    // frame listener after the one below is removed. Timer::Cancel is a
++    // blocking post, so no tick callback is running afterwards.
 +    tick_timer_.reset();
-+    pending_timer_.reset();
-+    // A frame kept for the end of the rate-limit window must not be written
-+    // after the region is gone.
-+    throttle_.Cancel();
-+    // Waits for an in-flight frame listener callback; it only touches pump_.
++    // Unregister the frame source. This waits for an in-flight listener
++    // callback; frames already queued in the worker may still be delivered,
++    // but they see the stopped throttle once the cleanup below has run.
 +    listener_.reset();
 +    display_.reset();
++    // Let the worker run everything that was queued before this point and
++    // then clean up the publish state and its timer on the worker thread
++    // itself. Doing it there is what keeps a queued frame from arming a timer
++    // after the share has stopped: all of these run serially on one thread.
++    if (worker_) {
++        auto cleanup = [this] {
++            throttle_.Stop();
++            pending_timer_.reset();
++        };
++        if (worker_->IsOnLoopThread()) {
++            cleanup();
++        } else {
++            worker_->PostAndWait(cleanup).IgnoreError();
++        }
++    }
 +    // Stops and joins the worker; pending pump drains are cancelled afterwards.
 +    worker_.reset();
 +    pump_.reset();
++    // frame_writer_ is destroyed after this body, once no task can write.
 +}
 +
 +absl::StatusOr<std::unique_ptr<VideoShareWriter>> VideoShareWriter::Create(IMultiDisplay& displays,
@@ -1481,6 +1624,14 @@ index 0000000..09fdee8
 +            });
 +    if (!status.ok()) {
 +        LOG(WARNING) << "Failed to share display frame: " << status;
++        // Keep the frame when the region could not be created or grown (for
++        // example because a Windows reader still holds the old, smaller
++        // mapping). Retry on the same timer mechanism: a newer frame replaces
++        // this one and stopping the share cancels it. A failed frame read is
++        // not retried: it was already replaced by opaque black.
++        if (!frame_writer_.has_region()) {
++            throttle_.RetryAfter([this, frame] { PublishFrame(frame); }, kRegionRetryInterval);
++        }
 +    }
 +}
 +
@@ -1502,10 +1653,10 @@ index 0000000..09fdee8
 +}  // namespace goldfish::display
 diff --git a/emulator/plugin/display/video_share_test.cc b/emulator/plugin/display/video_share_test.cc
 new file mode 100644
-index 0000000..f79ee4f
+index 0000000..4aa9ab1
 --- /dev/null
 +++ b/emulator/plugin/display/video_share_test.cc
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,739 @@
 +// Copyright 2026 The Android Open Source Project
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -1528,6 +1679,7 @@ index 0000000..f79ee4f
 +#include <cstddef>
 +#include <cstdint>
 +#include <cstring>
++#include <functional>
 +#include <memory>
 +#include <string>
 +#include <vector>
@@ -1570,6 +1722,31 @@ index 0000000..f79ee4f
 +        }
 +    }
 +    return pixels;
++}
++
++// A region factory that creates the real region except for `failure_count`
++// calls starting at the given 1-based call, where it fails like a Windows
++// region that cannot be grown because a reader still holds the old mapping.
++VideoShareFrameWriter::RegionFactory FailingRegionFactory(int first_failure, int failure_count) {
++    auto calls = std::make_shared<int>(0);
++    return [calls, first_failure, failure_count](const std::string& name, size_t size,
++                                                 std::unique_ptr<memory::NamedSharedMemory>* region)
++                   -> absl::Status {
++        const int call = ++*calls;
++        if (call >= first_failure && call < first_failure + failure_count) {
++            return absl::UnavailableError("the old region is still held");
++        }
++        auto created = std::make_unique<memory::NamedSharedMemory>(name, size);
++        if (absl::Status status = created->Create(); !status.ok()) {
++            return status;
++        }
++        *region = std::move(created);
++        return absl::OkStatus();
++    };
++}
++
++VideoShareFrameWriter::RegionFactory FailingRegionFactory(int fail_on_call) {
++    return FailingRegionFactory(fail_on_call, 1);
 +}
 +
 +// ---- the bundled reader, rewritten ----
@@ -1810,6 +1987,142 @@ index 0000000..f79ee4f
 +    EXPECT_EQ(frame.height, 4U);
 +}
 +
++TEST(VideoShareTest, CreatingASmallerRegionAgainFailsOnWindows) {
++    const std::string name = UniqueName();
++    memory::NamedSharedMemory small(name, 4096);
++    ASSERT_TRUE(small.Create().ok());
++
++    memory::NamedSharedMemory large(name, 8192);
++    const absl::Status status = large.Create();
++#ifdef _WIN32
++    // The existing object cannot hold the requested size; never treat the
++    // old, smaller mapping as the new region.
++    EXPECT_FALSE(status.ok());
++    EXPECT_EQ(status.code(), absl::StatusCode::kOutOfRange);
++    EXPECT_FALSE(large.IsOpen());
++#else
++    // POSIX grows the same shm object in place.
++    EXPECT_TRUE(status.ok()) << status;
++    EXPECT_TRUE(large.IsOpen());
++#endif
++}
++
++TEST(VideoShareTest, FailedRegionGrowthKeepsTheFrameAndRetries) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30, FailingRegionFactory(2));
++
++    const std::vector<uint8_t> small = Pattern(2, 2, 11);
++    ASSERT_TRUE(writer
++                        .WriteBgra(2, 2, 100,
++                                   [&small](Bgra8888Target target) {
++                                       std::memcpy(target.plane.data.data(), small.data(),
++                                                   small.size());
++                                       return absl::OkStatus();
++                                   })
++                        .ok());
++    memory::NamedSharedMemory old_reader(name, kVideoShareHeaderBytes + VideoShareBgraBytes(2, 2));
++    ASSERT_TRUE(old_reader.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++
++    absl::Time now = absl::FromUnixSeconds(5000);
++    absl::Duration scheduled_delay = absl::InfiniteDuration();
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [&](absl::Duration delay) { scheduled_delay = delay; });
++
++    const std::vector<uint8_t> large = Pattern(8, 4, 12);
++    std::function<void()> publish;
++    publish = [&] {
++        const absl::Status status =
++                writer.WriteBgra(8, 4, 200, [&large](Bgra8888Target target) {
++                    std::memcpy(target.plane.data.data(), large.data(), large.size());
++                    return absl::OkStatus();
++                });
++        if (!status.ok()) {
++            throttle.RetryAfter(publish, absl::Milliseconds(300));
++        }
++    };
++    throttle.Submit(publish);
++
++    // The grow failed: the frame is kept, a retry is armed, no new region.
++    ASSERT_TRUE(throttle.has_pending());
++    EXPECT_EQ(scheduled_delay, absl::Milliseconds(300));
++    EXPECT_FALSE(writer.has_region());
++
++    // The old region only learned the new dimensions; its pixels are intact.
++    const auto* old_info = static_cast<const VideoShareInfo*>(old_reader.Get());
++    EXPECT_EQ(old_info->width, 8U);
++    EXPECT_EQ(old_info->height, 4U);
++    const auto* old_pixels =
++            static_cast<const uint8_t*>(old_reader.Get()) + kVideoShareHeaderBytes;
++    EXPECT_EQ(std::memcmp(old_pixels, small.data(), small.size()), 0);
++
++    now += absl::Milliseconds(300);
++    throttle.RunPending();
++    EXPECT_FALSE(throttle.has_pending());
++
++    memory::NamedSharedMemory reader(name, kVideoShareHeaderBytes + VideoShareBgraBytes(8, 4));
++    ASSERT_TRUE(reader.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame read;
++    ASSERT_EQ(ReadLikeBundledReader(reader, reader.Size(), &read), kReaderOk);
++    ASSERT_EQ(read.bgra.size(), large.size());
++    EXPECT_EQ(std::memcmp(read.bgra.data(), large.data(), large.size()), 0);
++}
++
++TEST(VideoShareTest, NewerFrameReplacesTheRegionRetry) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30, FailingRegionFactory(2));
++    ASSERT_TRUE(writer.WriteBgra(2, 2, 1, FillBgra).ok());
++
++    absl::Time now = absl::FromUnixSeconds(6000);
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [](absl::Duration) {});
++
++    const std::vector<uint8_t> older = Pattern(8, 4, 21);
++    const std::vector<uint8_t> newer = Pattern(8, 4, 22);
++    std::function<void()> publish_older;
++    publish_older = [&] {
++        const absl::Status status =
++                writer.WriteBgra(8, 4, 100, [&older](Bgra8888Target target) {
++                    std::memcpy(target.plane.data.data(), older.data(), older.size());
++                    return absl::OkStatus();
++                });
++        if (!status.ok()) {
++            throttle.RetryAfter(publish_older, absl::Milliseconds(300));
++        }
++    };
++    throttle.Submit(publish_older);
++    ASSERT_TRUE(throttle.has_pending());
++
++    // A newer frame arrives while the retry waits; it replaces the retry but
++    // keeps the retry delay instead of shortening it to the frame interval.
++    now += absl::Milliseconds(100);
++    throttle.Submit([&] {
++        EXPECT_TRUE(writer
++                            .WriteBgra(8, 4, 200,
++                                       [&newer](Bgra8888Target target) {
++                                           std::memcpy(target.plane.data.data(), newer.data(),
++                                                       newer.size());
++                                           return absl::OkStatus();
++                                       })
++                            .ok());
++    });
++    EXPECT_TRUE(throttle.has_pending());
++
++    now += absl::Milliseconds(200);
++    throttle.RunPending();
++    EXPECT_FALSE(throttle.has_pending());
++
++    // The replaced retry must not run later.
++    now += absl::Milliseconds(300);
++    throttle.RunPending();
++
++    memory::NamedSharedMemory reader(name, kVideoShareHeaderBytes + VideoShareBgraBytes(8, 4));
++    ASSERT_TRUE(reader.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame read;
++    ASSERT_EQ(ReadLikeBundledReader(reader, reader.Size(), &read), kReaderOk);
++    ASSERT_EQ(read.bgra.size(), newer.size());
++    EXPECT_EQ(std::memcmp(read.bgra.data(), newer.data(), newer.size()), 0);
++}
++
 +// ---- the rate limiter that keeps the last frame ----
 +
 +// Submits one BGRA frame through `throttle`; the write happens when the
@@ -1972,6 +2285,113 @@ index 0000000..f79ee4f
 +    EXPECT_EQ(read.ts_us, 333U);
 +    ASSERT_EQ(read.bgra.size(), first.size());
 +    EXPECT_EQ(std::memcmp(read.bgra.data(), first.data(), first.size()), 0);
++}
++
++TEST(VideoShareTest, StoppedShareDropsLaterFramesWithoutArmingTheTimer) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++
++    absl::Time now = absl::FromUnixSeconds(8000);
++    int schedule_calls = 0;
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [&](absl::Duration) { ++schedule_calls; });
++
++    throttle.Stop();
++    throttle.Submit([&] { EXPECT_TRUE(writer.WriteBgra(4, 2, 1, FillBgra).ok()); });
++    EXPECT_EQ(schedule_calls, 0);
++    EXPECT_FALSE(throttle.has_pending());
++
++    now += absl::Milliseconds(33);
++    throttle.RunPending();
++    EXPECT_EQ(writer.sequence(), 0U);
++}
++
++TEST(VideoShareTest, StoppingBeforeAQueuedFrameRunsDoesNotReviveTheTimer) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++
++    absl::Time now = absl::FromUnixSeconds(9000);
++    absl::Duration scheduled_delay = absl::InfiniteDuration();
++    int schedule_calls = 0;
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [&](absl::Duration delay) {
++                                      scheduled_delay = delay;
++                                      ++schedule_calls;
++                                  });
++
++    const std::vector<uint8_t> first = Pattern(4, 2, 31);
++    const std::vector<uint8_t> second = Pattern(4, 2, 32);
++    auto write = [&](const std::vector<uint8_t>& pixels, uint64_t ts_us) {
++        EXPECT_TRUE(writer
++                            .WriteBgra(4, 2, ts_us,
++                                       [&pixels](Bgra8888Target target) {
++                                           std::memcpy(target.plane.data.data(), pixels.data(),
++                                                       pixels.size());
++                                           return absl::OkStatus();
++                                       })
++                            .ok());
++    };
++
++    throttle.Submit([&] { write(first, 1); });
++    now += absl::Milliseconds(1);
++    throttle.Submit([&] { write(second, 2); });
++    ASSERT_TRUE(throttle.has_pending());
++    const int calls_before_stop = schedule_calls;
++
++    // The share starts tearing down while the second frame is still queued.
++    throttle.Stop();
++    now += scheduled_delay;
++    throttle.RunPending();
++
++    // The queued frame neither ran nor re-armed the timer.
++    EXPECT_EQ(schedule_calls, calls_before_stop);
++    EXPECT_EQ(writer.sequence(), 2U);
++
++    memory::NamedSharedMemory memory(name, kVideoShareHeaderBytes + VideoShareBgraBytes(4, 2));
++    ASSERT_TRUE(memory.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame read;
++    ASSERT_EQ(ReadLikeBundledReader(memory, memory.Size(), &read), kReaderOk);
++    EXPECT_EQ(read.ts_us, 1U);
++    ASSERT_EQ(read.bgra.size(), first.size());
++    EXPECT_EQ(std::memcmp(read.bgra.data(), first.data(), first.size()), 0);
++}
++
++TEST(VideoShareTest, StoppingCancelsTheRegionRetry) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30, FailingRegionFactory(2, 100));
++    ASSERT_TRUE(writer.WriteBgra(2, 2, 1, FillBgra).ok());
++
++    absl::Time now = absl::FromUnixSeconds(7000);
++    int schedule_calls = 0;
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [&](absl::Duration) { ++schedule_calls; });
++
++    int publish_attempts = 0;
++    std::function<void()> publish;
++    publish = [&] {
++        ++publish_attempts;
++        const absl::Status status = writer.WriteBgra(8, 4, 2, FillBgra);
++        if (!status.ok()) {
++            throttle.RetryAfter(publish, absl::Milliseconds(300));
++        }
++    };
++    throttle.Submit(publish);
++    EXPECT_EQ(publish_attempts, 1);
++    ASSERT_TRUE(throttle.has_pending());
++
++    // The retry fails again and arms another one.
++    now += absl::Milliseconds(300);
++    throttle.RunPending();
++    EXPECT_EQ(publish_attempts, 2);
++    ASSERT_TRUE(throttle.has_pending());
++    const int calls_before_stop = schedule_calls;
++
++    throttle.Stop();
++    EXPECT_FALSE(throttle.has_pending());
++    now += absl::Seconds(10);
++    throttle.RunPending();
++    EXPECT_EQ(publish_attempts, 2);
++    EXPECT_EQ(schedule_calls, calls_before_stop);
 +}
 +
 +}  // namespace

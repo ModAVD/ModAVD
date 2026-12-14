@@ -166,7 +166,7 @@ git am --keep-cr ../patches/qemu/0.50.0/*.patch
 
 | 目录（新一代引擎） | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁数 | 平台 | 回放后的树 = 本地分支头 | 许可证 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 6 | windows / all | `2c96a8fb14fa26fbe42ab4a620ceeba2df6818df` | 按所改文件，见下文：2 个 Apache-2.0，4 个按文件分 |
+| `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 6 | windows / all | `bdda654a3c1cffc18328a3094b4ed6f9e8d8b5f0` | 按所改文件，见下文：2 个 Apache-2.0，4 个按文件分 |
 
 `next/goldfish/17124834` 的第一版只收三类改动：
 - 隐私（0001–0004，标题以 `MAS local:` 开头，平台 `all`）：启动器不再下载远端特性开关（0001）、不再检查更新（0002）、不再上传使用统计，也不读 Android Studio 的统计授权（0003，`-metrics-to-console`、`-metrics-to-file` 照旧写本地），不再上传崩溃报告，`crashreport --upload` 直接报错（0004）。
