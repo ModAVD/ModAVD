@@ -810,6 +810,31 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not match this repository's"):
                 release.next_engine_info(archive, manifest, "0.50.0")
 
+    def test_next_engine_series_check_alone(self):
+        """The release chain's reuse check compares only the build manifest's groups with the plan, without the ZIP."""
+        root = self.folder()
+        (root / "patches").mkdir()
+        row = {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": "a" * 40, "count": 5, "tree": "b" * 40}
+        release.save(root / "patches/series.json", [{"dir": "qemu/0.50.0", "repo": "external/qemu", "base": "a" * 40,
+                                                    "count": 9, "tree": "a" * 40}, row])
+        manifest = root / "build-next-manifest.json"
+        args = SimpleNamespace(next_engine_manifest=str(manifest), repository=str(root))
+        group = {k: row[k] for k in ("dir", "repo", "base", "tree")}
+        for groups, ok in [([{**group, "patches": 5, "replayed": True}], True),
+                           ([{**group, "patches": 6, "replayed": True}], False),
+                           ([{**group, "patches": 5, "tree": "c" * 40, "replayed": True}], False),
+                           ([{**group, "patches": 5, "replayed": False}], False),
+                           ([], False)]:
+            manifest.write_text(json.dumps({"groups": groups}), encoding="utf-8")
+            if ok:
+                release.next_engine_series(args)
+            else:
+                with self.assertRaises(ValueError, msg=groups):
+                    release.next_engine_series(args)
+        manifest.write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "not a JSON object"):
+            release.next_engine_series(args)
+
     def test_manifest_records_optional_groups_only_when_present(self):
         path = self.folder()
         tree = self.package(path)
@@ -3437,19 +3462,19 @@ class ChainRelease(unittest.TestCase):
             self.assertNotEqual(got["base"], got[name], name)
 
     @unittest.skipUnless(PWSH, "needs pwsh")
-    def test_package_fingerprint_follows_license_package_and_baseline_sums(self):
+    def test_package_fingerprint_follows_license_baseline_and_rules(self):
         root = self.folder()
         sdk = root / "sdk"
         (sdk).mkdir()
         (sdk / "build-info.json").write_text("{}", encoding="utf-8")
         for rel, data in {"lic/LICENSES/AGPL-3.0.txt": b"agpl\n", "lic/LICENSES/NOTICE.txt": b"notice\n",
-                          "base/SHA256SUMS-sources.txt": b"sums\n"}.items():
+                          "base/SHA256SUMS-sources.txt": b"sums\n", "rules.json": b'{"rules": {}}\n'}.items():
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             (root / rel).write_bytes(data)
         text = self.ps_functions("release-chain.ps1", "Sha", "Get-TreeHash", "Get-PackageFingerprint") + f"""
 $Utf8 = [Text.UTF8Encoding]::new($false); $BuildFull = '0.50.0'; $Version = '0.50.0'; $Sdk = '{sdk}'; $Wt = 'wt'
 $Components = [ordered]@{{ manager = @{{ Repo = 'm' }} }}; $KernelsuRepo = 'k'; $InstallerApk = ''; $CommunityManager = ''
-$LicensePackage = '{root / "lic"}'; $Baseline = '{root / "base"}'
+$LicensePackage = '{root / "lic"}'; $Baseline = '{root / "base"}'; $PrivateRules = '{root / "rules.json"}'
 function Try-Git {{ '' }}
 function Get-LatestTag {{ 'v0.49.0' }}
 $files = @{{ Launcher = [pscustomobject]@{{ commit = 'c'; filename = 'f.apk'; sha256 = 's' }} }}
@@ -3461,21 +3486,24 @@ Show 'license-edited'
 Show 'license-added'
 [IO.File]::WriteAllText('{root / "base/SHA256SUMS-sources.txt"}', 'other sums')
 Show 'baseline-edited'
-$Baseline = ''; $LicensePackage = ''
+[IO.File]::WriteAllText('{root / "rules.json"}', '{{"rules": {{"x": 1}}}}')
+Show 'rules-edited'
+$Baseline = ''; $LicensePackage = ''; $PrivateRules = ''
 Show 'unset'
 """
         code, out = self.pwsh_script(text)
         self.assertEqual(code, 0, out)
-        got = {line.split()[0]: line.split()[1] for line in out.splitlines() if re.match(r"^(first|again|license-\w+|baseline-\w+|unset) [0-9a-f]{64} ", line)}
-        self.assertEqual(sorted(got), ["again", "baseline-edited", "first", "license-added", "license-edited", "unset"], out)
+        got = {line.split()[0]: line.split()[1] for line in out.splitlines() if re.match(r"^(first|again|license-\w+|baseline-\w+|rules-\w+|unset) [0-9a-f]{64} ", line)}
+        self.assertEqual(sorted(got), ["again", "baseline-edited", "first", "license-added", "license-edited", "rules-edited", "unset"], out)
         self.assertEqual(got["first"], got["again"])
-        self.assertEqual(len(set(got.values())), 5, out)
+        self.assertEqual(len(set(got.values())), 6, out)
         self.assertIn(f"[{hashlib.sha256(b"sums\n").hexdigest()}]", out.split("first ")[1].splitlines()[0])
 
     @unittest.skipUnless(PWSH, "needs pwsh")
     def test_package_fingerprint_follows_optional_groups(self):
         """Carrying the new engine (and which ZIP/manifest) and the window program (present or not, which file)
-        all change the fingerprint; the same inputs keep it."""
+        all change the fingerprint; the same inputs keep it. With the new engine, the planned next/ series is
+        an input too: another patch or another replayed tree changes the fingerprint."""
         root = self.folder()
         sdk = root / "sdk"
         (sdk / "emulator").mkdir(parents=True)
@@ -3486,8 +3514,11 @@ Show 'unset'
         manifest = root / "build-next-manifest.json"
         manifest.write_text("{}", encoding="utf-8")
         window = sdk / "emulator/fishtank.exe"
-        text = self.ps_functions("release-chain.ps1", "Sha", "Get-TreeHash", "Get-PackageFingerprint") + f"""
-$Utf8 = [Text.UTF8Encoding]::new($false); $BuildFull = '0.50.0'; $Version = '0.50.0'; $Sdk = '{sdk}'; $Wt = 'wt'
+        wt = root / "wt"
+        (wt / "patches").mkdir(parents=True)
+        series = wt / "patches/series.json"
+        text = self.ps_functions("release-chain.ps1", "Sha", "Get-TreeHash", "Get-NextSeriesKey", "Get-PackageFingerprint") + f"""
+$Utf8 = [Text.UTF8Encoding]::new($false); $BuildFull = '0.50.0'; $Version = '0.50.0'; $Sdk = '{sdk}'; $Wt = '{wt}'
 $Components = [ordered]@{{ manager = @{{ Repo = 'm' }} }}; $KernelsuRepo = 'k'; $InstallerApk = ''; $CommunityManager = ''
 $LicensePackage = ''; $Baseline = ''; $NextEngine = ''; $NextEngineManifest = ''
 function Try-Git {{ '' }}
@@ -3495,6 +3526,11 @@ function Get-LatestTag {{ 'v0.49.0' }}
 $files = @{{ Launcher = [pscustomobject]@{{ commit = 'c'; filename = 'f.apk'; sha256 = 's' }} }}
 function F($v) {{ if ("$v") {{ "$v" }} else {{ '-' }} }}
 function Show([string]$n) {{ $r = Get-PackageFingerprint $files; "$n $($r.hash) $($r.inputs['next-engine']) $($r.inputs['window:fishtank']) $(F $r.inputs['file:NextEngine']) $(F $r.inputs['file:fishtank.exe'])" }}
+function WriteSeries([string]$count, [string]$tree) {{
+    $base = 'a' * 40
+    $rows = '[{{"dir":"qemu/0.50.0","base":"' + $base + '","count":9,"tree":"' + $base + '"}},{{"dir":"next/goldfish/1","base":"' + $base + '","count":' + $count + ',"tree":"' + $tree + '"}}]'
+    [IO.File]::WriteAllText('{series}', $rows)
+}}
 Show 'none'
 Show 'none-again'
 [IO.File]::WriteAllText('{window}', 'window')
@@ -3504,25 +3540,38 @@ Show 'window-changed'
 Remove-Item -LiteralPath '{window}'
 Show 'window-removed'
 $NextEngine = '{engine}'; $NextEngineManifest = '{manifest}'
+WriteSeries 5 ('b' * 40)
 Show 'engine'
+WriteSeries 6 ('b' * 40)
+Show 'series-patch'
+WriteSeries 6 ('c' * 40)
+Show 'series-tree'
+WriteSeries 5 ('b' * 40)
+Show 'series-back'
 $NextEngine = '{other}'
 Show 'engine-changed'
 [IO.File]::WriteAllText('{manifest}', '{{}} ')
 Show 'manifest-changed'
+$NextEngine = ''; $NextEngineManifest = ''
+Show 'no-engine-after-series'
 """
         code, out = self.pwsh_script(text)
         self.assertEqual(code, 0, out)
         names = ("none", "none-again", "window", "window-changed", "window-removed",
-                 "engine", "engine-changed", "manifest-changed")
+                 "engine", "series-patch", "series-tree", "series-back", "engine-changed", "manifest-changed",
+                 "no-engine-after-series")
         rows = {p[0]: p for p in (line.split() for line in out.splitlines())
                 if len(p) == 6 and p[0] in names and re.fullmatch(r"[0-9a-f]{64}", p[1])}
-        self.assertEqual(sorted(rows), ["engine", "engine-changed", "manifest-changed", "none", "none-again",
-                                        "window", "window-changed", "window-removed"], out)
+        self.assertEqual(sorted(rows), sorted(names), out)
         fp = {k: v[1] for k, v in rows.items()}
         self.assertEqual(fp["none"], fp["none-again"])
         self.assertEqual(fp["none"], fp["window-removed"])
+        self.assertEqual(fp["none"], fp["no-engine-after-series"])
         self.assertEqual(len({fp["none"], fp["window"], fp["window-changed"]}), 3, out)
         self.assertEqual(len({fp["none"], fp["engine"], fp["engine-changed"], fp["manifest-changed"]}), 4, out)
+        self.assertEqual(fp["engine"], fp["series-back"])
+        self.assertNotEqual(fp["engine"], fp["series-patch"], out)
+        self.assertNotEqual(fp["engine"], fp["series-tree"], out)
         flags = {k: (v[2], v[3]) for k, v in rows.items()}
         self.assertEqual(flags["none"], ("False", "False"))
         self.assertEqual(flags["window"], ("False", "True"))
@@ -3531,6 +3580,82 @@ Show 'manifest-changed'
         self.assertEqual(rows["window-changed"][5], hashlib.sha256(b"window 2").hexdigest())
         self.assertEqual(rows["engine"][4], hashlib.sha256(b"engine").hexdigest())
         self.assertEqual(rows["engine-changed"][4], hashlib.sha256(b"other").hexdigest())
+
+    @unittest.skipUnless(PWSH, "needs pwsh")
+    def test_package_reuse_is_refused_when_the_patch_plan_changed(self):
+        """A matching fingerprint is not the last word: carrying the new engine, the build manifest is checked
+        against the current next/ series again before the old package is reused. Only an unchanged plan reuses."""
+        root = self.folder()
+        out = root / "out"
+        out.mkdir()
+        (out / ".modavd-release.json").write_text("{}", encoding="utf-8")
+        (out / "ModAVD-0.50.0-win-x64.zip").write_bytes(b"old package")
+        wt = root / "wt"
+        (wt / "patches").mkdir(parents=True)
+        series = wt / "patches/series.json"
+        manifest = root / "build-next-manifest.json"
+        base, tree = "a" * 40, "b" * 40
+        rows = [{"dir": "qemu/0.50.0", "repo": "external/qemu", "base": base, "count": 9, "tree": base},
+                {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": base, "count": 5, "tree": tree}]
+
+        def write_plan(rows):
+            series.write_text(json.dumps(rows), encoding="utf-8")
+
+        def write_manifest(**group):
+            g = {**{k: v for k, v in rows[1].items() if k != "count"}, "patches": rows[1]["count"], "replayed": True, **group}
+            manifest.write_text(json.dumps({"groups": [g]}), encoding="utf-8")
+
+        write_plan(rows)
+        write_manifest()
+        text = self.ps_functions("release-chain.ps1", "Test-PackageReuse") + f"""
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $NextEngine = '{root / "engine.zip"}'; $NextEngineManifest = '{manifest}'
+$Python = '{sys.executable}'; $Tool = '{HERE / "release_tools.py"}'
+function Note([string]$m) {{ Write-Host "NOTE $m" }}
+function Try-Git {{ '' }}
+$pk = @{{ data = @{{ fingerprint = 'fp' }} }}; $fp = @{{ hash = 'fp' }}
+"match $(Test-PackageReuse $pk $fp)"
+"again $(Test-PackageReuse $pk $fp)"
+$fp = @{{ hash = 'other' }}
+"fingerprint-differs $(Test-PackageReuse $pk $fp)"
+$fp = @{{ hash = 'fp' }}
+"""
+        def run():
+            code, got = self.pwsh_script(text)
+            self.assertEqual(code, 0, got)
+            return got
+
+        got = run()
+        self.assertEqual([l for l in got.splitlines() if l.startswith(("match ", "again "))], ["match True", "again True"], got)
+        self.assertIn("fingerprint-differs False", got)
+        # only the plan changes: a patch more, then another replayed tree; the old ZIP and manifest stay
+        for changed in ({**rows[1], "count": 6}, {**rows[1], "tree": "c" * 40}):
+            write_plan([rows[0], changed])
+            got = run()
+            self.assertIn("match False", got)
+            self.assertIn("不沿用", got)
+            self.assertNotIn("again True", got)
+        # the manifest moves instead of the plan
+        write_plan(rows)
+        write_manifest(patches=6)
+        got = run()
+        self.assertIn("match False", got)
+        # the plan is back: the old package is reused, and without the new engine the plan is not looked at
+        write_manifest()
+        got = run()
+        self.assertIn("match True", got)
+        write_plan([rows[0], {**rows[1], "count": 6}])
+        text_engine = text.replace("$NextEngine = '" + str(root / "engine.zip") + "'", "$NextEngine = ''")
+        code, got = self.pwsh_script(text_engine)
+        self.assertEqual(code, 0, got)
+        self.assertIn("match True", got)
+        # an uncommitted change outside manifests/ and incoming/ also refuses reuse (the fingerprint uses HEAD trees)
+        write_plan(rows)
+        for dirty, reuse in [(" M tools/pubrel/release_tools.py", False), (" M manifests/manifest-mas30.xml", True)]:
+            code, got = self.pwsh_script(text.replace("function Try-Git { '' }", f"function Try-Git {{ '{dirty}' }}"))
+            self.assertEqual(code, 0, got)
+            self.assertIn(f"match {reuse}", got)
+            self.assertEqual("没提交的改动" in got, not reuse, got)
 
     def chain_env(self, root, extra=""):
         config = root / "local.psd1"

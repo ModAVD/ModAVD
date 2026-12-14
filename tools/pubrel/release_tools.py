@@ -1907,6 +1907,30 @@ def next_series(path=PATCH_SERIES):
     return rows
 
 
+def check_next_series(groups, series_path=None):
+    """The new engine manifest's groups must be this checkout's planned next/ series: every group replayed,
+    and directory, base commit, patch count and tree after replay equal (as a set). Returns the groups as
+    recorded in the manifests. Used by the package itself and by the release chain before it reuses an old
+    package, so both go by the same comparison."""
+    series = []
+    for g in groups or []:
+        if not isinstance(g, dict):
+            raise ValueError("new engine manifest: groups must be objects")
+        if g.get("replayed") is not True:
+            raise ValueError(f"new engine manifest: group {g.get('dir')!r} was not replayed "
+                             "(replayed is not true): its patches are not in the artifact")
+        series.append({k: g[k] for k in ("repo", "dir", "base", "patches", "tree") if k in g})
+    planned = next_series(series_path)
+    fields = ("dir", "base", "patches", "tree")
+    built_rows = sorted(tuple(g.get(f) for f in fields) for g in series)
+    planned_rows = sorted(tuple(g.get(f) for f in fields) for g in planned)
+    if built_rows != planned_rows:
+        raise ValueError("new engine manifest: its patch series does not match this repository's "
+                         "patches/series.json next/ groups: "
+                         f"built {built_rows}, planned {planned_rows}: the artifact was not built from the current patch series")
+    return series
+
+
 def engine_members(archive):
     """The new engine ZIP's emulator/ layer as {casefolded relative path: relative path}: safe paths
     below emulator/, no duplicate (NTFS ignores case), no android.exe at any level, and no file entry
@@ -2002,24 +2026,21 @@ def next_engine_info(archive, manifest_path, version, series_path=None):
                 got = hashlib.file_digest(f, "sha256").hexdigest()
             if got != want:
                 raise ValueError(f"new engine {rel}: SHA-256 {got} differs from the marker's {want}")
-    series = []
-    for g in manifest.get("groups") or []:
-        if not isinstance(g, dict):
-            raise ValueError("new engine manifest: groups must be objects")
-        if g.get("replayed") is not True:
-            raise ValueError(f"new engine manifest: group {g.get('dir')!r} was not replayed "
-                             "(replayed is not true): its patches are not in the artifact")
-        series.append({k: g[k] for k in ("repo", "dir", "base", "patches", "tree") if k in g})
-    planned = next_series(series_path)
-    fields = ("dir", "base", "patches", "tree")
-    built_rows = sorted(tuple(g.get(f) for f in fields) for g in series)
-    planned_rows = sorted(tuple(g.get(f) for f in fields) for g in planned)
-    if built_rows != planned_rows:
-        raise ValueError("new engine manifest: its patch series does not match this repository's "
-                         "patches/series.json next/ groups: "
-                         f"built {built_rows}, planned {planned_rows}: the artifact was not built from the current patch series")
+    series = check_next_series(manifest.get("groups"), series_path)
     return {"version": marker_version, "base_commit": base_commit, "series": series,
             "artifact": {"name": artifact.get("name"), "size": size, "sha256": digest}}
+
+
+def next_engine_series(args):
+    """Only the build manifest's groups against this checkout's next/ series, without opening the ZIP: the
+    release chain runs this again before it reuses a package whose fingerprint still matches."""
+    if not args.next_engine_manifest:
+        raise ValueError("--next-engine-manifest is needed")
+    manifest = load(args.next_engine_manifest)
+    if not isinstance(manifest, dict):
+        raise ValueError(f"{args.next_engine_manifest}: not a JSON object")
+    check_next_series(manifest.get("groups"),
+                      Path(args.repository) / "patches/series.json" if args.repository else None)
 
 
 def place_next_engine(archive, manifest_path, version, emulator, series_path=None):
@@ -3362,7 +3383,7 @@ def cached_privacy_scan(privacy, files, allowlist, cache_path, write_only=False)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
-                                            "changelog-collect", "component-notes", "next-version", "chain-plan", "chain-edit",
+                                            "changelog-collect", "component-notes", "next-version", "next-engine-series", "chain-plan", "chain-edit",
                                             "chain-sync", "community-check", "launcher-check", "launcher-status"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
@@ -3407,6 +3428,7 @@ def main():
                 "sources": sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
                 "privacy-release": privacy_release, "changelog-collect": collect_command,
                 "component-notes": component_notes_command, "next-version": next_version_command,
+                "next-engine-series": next_engine_series,
                 "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
                 # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
                 "community-check": lambda a: print(json.dumps(community_release(a.community_manager)))}
