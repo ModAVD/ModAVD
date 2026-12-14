@@ -774,9 +774,66 @@ class ReleaseChecks(unittest.TestCase):
 
     def test_new_engine_marker_version_must_be_this_release(self):
         root = self.folder()
-        archive, manifest = self.engine_artifact(root, version="0.49.0")
-        with self.assertRaisesRegex(ValueError, "not this package's 0.50.0"):
+        # newer than the package: an engine cannot be built for a later release than the one shipping it
+        archive, manifest = self.engine_artifact(root, version="0.51.0")
+        with self.assertRaisesRegex(ValueError, "newer than this package's 0.50.0"):
             release.next_engine_info(archive, manifest, "0.50.0")
+        # older without a BASE.md to check it against: refused, not silently accepted
+        archive, manifest = self.engine_artifact(root, version="0.49.0")
+        with self.assertRaisesRegex(ValueError, "reusing it needs patches/BASE.md"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+
+    def next_engine_base(self, root, *rows):
+        """A BASE.md with the new engine's version table (one row per string)."""
+        path = root / "BASE.md"
+        path.write_text("## 新一代引擎\n\n"
+                        "| 新引擎版本 | 编成品的版本 | 成品 SHA-256 | goldfish 补丁目录 | QEMU 提交 | gfxstream 提交 |\n"
+                        "| --- | --- | --- | --- | --- | --- |\n" + "".join(r + "\n" for r in rows), encoding="utf-8")
+        return path
+
+    def test_new_engine_reuse_must_be_the_released_artifact(self):
+        """A marker older than the package is a reused engine: only the artifact that earlier release shipped,
+        as BASE.md records it (built version and ZIP SHA-256), may be reused."""
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root, version="0.49.0")
+        digest = release.sha(archive)
+
+        def row(sha256, built="0.49.0"):
+            return (f"| 0.49.0（`Pkg.BuildId=0.49.0`） | {built} | {sha256} | next/goldfish/17124834 | "
+                    + "1" * 40 + " | " + "2" * 40 + " |")
+
+        info = release.next_engine_info(archive, manifest, "0.50.0", base_md=self.next_engine_base(root, row(digest)))
+        self.assertEqual((info["version"], info["artifact"]["sha256"]), ("0.49.0", digest))
+        # the table has no row for that build
+        with self.assertRaisesRegex(ValueError, "no row for an engine built as 0.49.0"):
+            release.next_engine_info(archive, manifest, "0.50.0",
+                                     base_md=self.next_engine_base(root, row(digest, built="0.48.0")))
+        # a row for it, but the artifact hash is another
+        with self.assertRaisesRegex(ValueError, "not the one patches/BASE.md records"):
+            release.next_engine_info(archive, manifest, "0.50.0", base_md=self.next_engine_base(root, row("0" * 64)))
+        # several releases reused it: any row with the matching hash is enough
+        info = release.next_engine_info(archive, manifest, "0.50.0",
+                                        base_md=self.next_engine_base(root, row("0" * 64), row(digest)))
+        self.assertEqual(info["version"], "0.49.0")
+        # the patch series changed: the old engine cannot be reused
+        groups = [{**g, "replayed": True, "head": "c" * 40} for g in release.next_series()]
+        groups[0]["patches"] = int(groups[0]["patches"]) + 1
+        archive, manifest = self.engine_artifact(root, version="0.49.0", groups=groups)
+        with self.assertRaisesRegex(ValueError, "补丁系列变了，要重编"):
+            release.next_engine_info(archive, manifest, "0.50.0",
+                                     base_md=self.next_engine_base(root, row(release.sha(archive))))
+
+    def test_new_engine_versions_compare_as_numbers(self):
+        """0.51.10 is newer than 0.51.9: the reuse decision is by version number, not by string."""
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root, version="0.51.9")
+        digest = release.sha(archive)
+        base = self.next_engine_base(root, f"| 0.51.9（`Pkg.BuildId=0.51.9`） | 0.51.9 | {digest} | next/goldfish/17124834 | "
+                                          + "1" * 40 + " | " + "2" * 40 + " |")
+        self.assertEqual(release.next_engine_info(archive, manifest, "0.51.10", base_md=base)["version"], "0.51.9")
+        archive, manifest = self.engine_artifact(root, version="0.51.10")
+        with self.assertRaisesRegex(ValueError, "newer than this package's 0.51.9"):
+            release.next_engine_info(archive, manifest, "0.51.9")
 
     def test_new_engine_rejects_the_stock_only_control_build(self):
         """-StockOnly builds the unpatched upstream engine with a correct ZIP and marker: it must not ship."""
@@ -830,12 +887,16 @@ class ReleaseChecks(unittest.TestCase):
                            ([{**group, "patches": 5, "tree": "c" * 40, "replayed": True}], False),
                            ([{**group, "patches": 5, "replayed": False}], False),
                            ([], False)]:
-            manifest.write_text(json.dumps({"groups": groups}), encoding="utf-8")
+            manifest.write_text(json.dumps({"schema": 2, "groups": groups}), encoding="utf-8")
             if ok:
                 release.next_engine_series(args)
             else:
                 with self.assertRaises(ValueError, msg=groups):
                     release.next_engine_series(args)
+        # schema 1 has no group heads and no upstream commits: never read it
+        manifest.write_text(json.dumps({"schema": 1, "groups": [{**group, "patches": 5, "replayed": True}]}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "schema 1 is not 2"):
+            release.next_engine_series(args)
         manifest.write_text("[]", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "not a JSON object"):
             release.next_engine_series(args)
@@ -894,18 +955,47 @@ class ReleaseChecks(unittest.TestCase):
         info = release.next_engine_info(archive, manifest, "0.50.0")
         self.assertEqual([e["name"] for e in info["upstream"]], ["qemu", "gfxstream", "mesa"])
 
+    def test_package_manifest_carries_the_new_engine_upstream(self):
+        """modavd-manifest.json's engine_next keeps the build manifest's upstream entries (name, path, commit):
+        the release script checks QEMU 11's commit against it."""
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root)
+        info = release.next_engine_info(archive, manifest, "0.50.0")
+        tree = root / "tree"
+        tree.mkdir()
+        (tree / "emulator.exe").write_bytes(b"e")
+        data = {"version": "0.50.0", "build": "0.50.0", "upstream": "37.2.10", "min_automas": "5.9.0-beta.1",
+                "engine_next": info}
+        release.write_manifest(tree, data)
+        written = release.load(tree / release.MANIFEST)["engine_next"]
+        self.assertEqual(written["upstream"], info["upstream"])
+        self.assertEqual([e["name"] for e in written["upstream"]], ["qemu", "gfxstream"])
+        (tree / release.MANIFEST).unlink()
+        release.write_manifest(tree, {k: v for k, v in data.items() if k != "engine_next"})
+        self.assertNotIn("engine_next", release.load(tree / release.MANIFEST))
+
     def test_new_engine_sources_text_names_provenance(self):
         root = self.folder()
         archive, manifest = self.engine_artifact(root)
         info = release.next_engine_info(archive, manifest, "0.50.0")
-        text = release.engine_next_sources_text(info)
+        text = release.engine_next_sources_text(info, version="0.50.0")
         for part in ["版本 0.50.0", "基线提交 " + "b" * 40,
-                     "QEMU：https://android.googlesource.com/platform/external/qemu，提交 " + "1" * 40,
-                     "gfxstream：https://android.googlesource.com/platform/hardware/google/gfxstream，提交 " + "2" * 40,
+                     "QEMU：上游项目 platform/external/qemu，提交 " + "1" * 40,
+                     "gfxstream：上游项目 platform/hardware/google/gfxstream，提交 " + "2" * 40,
+                     "https://github.com/ModAVD/ModAVDQemu 的 next/release/0.50 分支（标签 next-v0.50.0）",
                      "patches/next/goldfish/17124834/",
-                     "https://github.com/ModAVD/ModAVDGoldfish 的 release/0.50.0 分支",
-                     "新引擎的源码归档还没有随包提供"]:
+                     "https://github.com/ModAVD/ModAVDGoldfish 的 release/0.50.0 分支"]:
             self.assertIn(part, text)
+        self.assertNotIn("还没确定", text)
+        self.assertNotIn("还没有随包提供", text)
+        # a reuse release names this release's QEMU branch, not the engine's own build
+        archive, manifest = self.engine_artifact(root, version="0.49.0")
+        base = self.next_engine_base(root, f"| 0.49.0（`Pkg.BuildId=0.49.0`） | 0.49.0 | {release.sha(archive)} | "
+                                          "next/goldfish/17124834 | " + "1" * 40 + " | " + "2" * 40 + " |")
+        info = release.next_engine_info(archive, manifest, "0.50.0", base_md=base)
+        text = release.engine_next_sources_text(info, version="0.50.0")
+        self.assertIn("版本 0.49.0", text)
+        self.assertIn("next/release/0.50 分支（标签 next-v0.50.0）", text)
 
     def test_release_notes_with_and_without_the_new_engine(self):
         """With the engine, the notes name it in the component line and say what it is based on; without it the
@@ -965,9 +1055,10 @@ class ReleaseChecks(unittest.TestCase):
         number = release.build_number("0.51")
         with mock.patch.object(release, "leading_same", return_value=0):
             records, text, _ = release.merge_patch_records([s], [old], base_md, root, root, "0.51.0", number, engine=engine)
-        row = "| 0.51.0（`Pkg.BuildId=0.51.0`） | next/goldfish/17124834 | " + "1" * 40 + " | " + "2" * 40 + " |"
+        row = ("| 0.51.0（`Pkg.BuildId=0.51.0`） | 0.51.0 | " + "3" * 64 + " | next/goldfish/17124834 | "
+               + "1" * 40 + " | " + "2" * 40 + " |")
         after = text[text.index("## 新一代引擎"):]
-        self.assertIn("| 新引擎版本 | goldfish 补丁目录 | QEMU 提交 | gfxstream 提交 |", after)
+        self.assertIn("| 新引擎版本 | 编成品的版本 | 成品 SHA-256 | goldfish 补丁目录 | QEMU 提交 | gfxstream 提交 |", after)
         self.assertIn(row, after)
         self.assertNotIn("还没有随哪个版本发布", text)
         self.assertIn("| 0.51.0（`Pkg.BuildId=0.51.0`） | qemu/0.51.0 |", text)
@@ -976,7 +1067,7 @@ class ReleaseChecks(unittest.TestCase):
         # a repack of the same build names its version in both tables
         with mock.patch.object(release, "leading_same", return_value=0):
             _, text2, _ = release.merge_patch_records([s], records, text, root, root, "0.51.1", number, engine=engine)
-        self.assertIn("| 0.51.0（`Pkg.BuildId=0.51.0`；0.51.1 相同） | next/goldfish/17124834 |", text2)
+        self.assertIn("| 0.51.0（`Pkg.BuildId=0.51.0`；0.51.1 相同） | 0.51.0 | " + "3" * 64 + " | next/goldfish/17124834 |", text2)
         self.assertIn("| 0.51.0（`Pkg.BuildId=0.51.0`；0.51.1 相同） | qemu/0.51.0 |", text2)
         # without the engine the new engine's section is not touched at all
         with mock.patch.object(release, "leading_same", return_value=0):
@@ -3787,7 +3878,7 @@ Show 'no-engine-after-series'
 
         def write_manifest(**group):
             g = {**{k: v for k, v in rows[1].items() if k != "count"}, "patches": rows[1]["count"], "replayed": True, **group}
-            manifest.write_text(json.dumps({"groups": [g]}), encoding="utf-8")
+            manifest.write_text(json.dumps({"schema": 2, "groups": [g]}), encoding="utf-8")
 
         write_plan(rows)
         write_manifest()

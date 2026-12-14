@@ -232,18 +232,19 @@ INSTALLER_SOURCES_TEXT = """
      {url}
 """
 # Section 8 of SOURCES.txt when the package carries the new engine: what is known about it from its
-# own build manifest. Its source archives are not part of the bundle yet (no source tree, patch
-# directories or public repository for it in this release), so this only records the provenance.
+# own build manifest. The QEMU 11 and goldfish source repositories are named with it; gfxstream has no
+# ModAVD patches, so only its upstream project and commit are recorded.
 ENGINE_NEXT_SOURCES_TEXT = """
 8. 新引擎（emu-main-next，不在 AOSP 主清单里）：
    版本 {version}，基线提交 {base_commit}，成品 {name}（SHA-256 {sha256}）。
    上游项目（ModAVD 没有补丁，照上游提交用）：
 {upstream}
    goldfish 启动器：ModAVD 的补丁在 patches/next/goldfish/{baseline}/；打完补丁的完整源码在
-   https://github.com/{source_repo} 的 release/{version} 分支。
+   https://github.com/{source_repo} 的 release/{release_version} 分支。
    补丁系列（来自成品的 build-next-manifest.json，已和本仓库 patches/series.json 的 next/ 组逐项核对）：
 {series}
-   新引擎的源码归档还没有随包提供：源码树、补丁目录和公开仓库要由维护者确定（ModAVD/ModAVD#576）。
+   新引擎的源码归档不在随包的源码里：goldfish 的完整源码在 https://github.com/{source_repo} 的 release/{release_version} 分支，
+   QEMU 11 的在 https://github.com/{qemu_repo} 的 {qemu_branch} 分支（标签 {qemu_tag}）；gfxstream 没有 ModAVD 补丁，照上游提交用。
 """
 # changelog-collect: this version's 更新内容 comes from the changelog.d files of the public repositories (see
 # checks.fragment_item), one item each: the ones a repository has now and did not have at its previous release.
@@ -1854,14 +1855,26 @@ SDK_INVENTORY_OPTIONAL = HERE / "config/sdk-inventory-optional.csv"
 ENGINE_NEXT = "engine-next"
 ENGINE_MARKER = "modavd-engine.json"
 ENGINE_MARKER_FILES = ("emulator.exe", "bin/qemu-system-x86_64.exe")
-# The public repository of the new engine's patched goldfish source: the full source of a release is
-# on its release/<version> branch. Named here once (SOURCES.txt and the release notes both use it).
+# The public repositories of the new engine's source: the patched goldfish (full source of a release on
+# its release/<version> branch) and the unpatched QEMU 11 (on next/release/<0.N>, tag next-v<version>).
+# Named here once (SOURCES.txt and the release notes both use them).
 NEXT_ENGINE_SOURCE_REPO = "ModAVD/ModAVDGoldfish"
+NEXT_ENGINE_QEMU_REPO = "ModAVD/ModAVDQemu"
 # The upstream projects the new engine builds without ModAVD patches, by the name its build manifest
-# records them under, and where they come from (patches/BASE.md「新一代引擎」). Both must be in it.
-NEXT_UPSTREAM_URLS = {"qemu": "https://android.googlesource.com/platform/external/qemu",
-                      "gfxstream": "https://android.googlesource.com/platform/hardware/google/gfxstream"}
+# records them under, and their AOSP project names (patches/BASE.md「新一代引擎」). Both must be in it.
+NEXT_UPSTREAM_PROJECTS = {"qemu": "platform/external/qemu",
+                          "gfxstream": "platform/hardware/google/gfxstream"}
 NEXT_UPSTREAM_REQUIRED = ("qemu", "gfxstream")
+
+
+def next_engine_branch(version):
+    """The ModAVDQemu branch holding QEMU 11 for a release: next/release/<0.N> (the version's first two parts)."""
+    return "next/release/0." + str(version).split(".")[1]
+
+
+def next_engine_tag(version):
+    """The ModAVDQemu tag holding QEMU 11 for a release: next-v<version>."""
+    return "next-v" + str(version)
 # Optional window program of the classic engine, at the SDK root.
 WINDOW_PROGRAM = "fishtank.exe"
 # This checkout's planned patch series; its next/ groups are the new engine's. A stock-only or partly
@@ -2060,10 +2073,12 @@ def engine_members(archive):
     return members
 
 
-def next_engine_info(archive, manifest_path, version, series_path=None):
+def next_engine_info(archive, manifest_path, version, series_path=None, base_md=None):
     """Check the new engine's built ZIP against its build manifest, the marker inside it and this
     checkout's planned next/ patch series, and return the metadata the package manifests record.
-    Writes nothing."""
+    The marker version may be older than the package's when this release reuses the engine built for an
+    earlier one; then patches/BASE.md's new engine table must already record that build and the ZIP's
+    SHA-256. Writes nothing."""
     archive = Path(archive)
     if not archive.is_file():
         raise FileNotFoundError(archive)
@@ -2111,9 +2126,29 @@ def next_engine_info(archive, manifest_path, version, series_path=None):
         if not isinstance(marker_version, str) or not re.fullmatch(
                 r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", marker_version):
             raise ValueError(f"new engine marker: bad version {marker_version!r}")
-        if marker_version != version:
-            raise ValueError(f"new engine marker version {marker_version} is not this package's {version}: "
-                             "the engine was not built for this release")
+        # Versions compare as numbers (0.51.10 is newer than 0.51.9), not as strings.
+        marker_key, package_key = checks.version_key("v" + marker_version), checks.version_key("v" + version)
+        if marker_key > package_key:
+            raise ValueError(f"new engine marker version {marker_version} is newer than this package's {version}: "
+                             "an engine cannot be built for a later release than the one shipping it")
+        if marker_key < package_key:
+            # Reused: the engine was built for an earlier release. It has to be the one that release shipped,
+            # as patches/BASE.md records it (built version and artifact SHA-256), not just any older ZIP.
+            if base_md is None and series_path:
+                base_md = Path(series_path).parent / "BASE.md"
+            if not base_md:
+                raise ValueError(f"new engine marker version {marker_version} is older than this package's {version}: "
+                                 "reusing it needs patches/BASE.md to check it against what was released")
+            rows = next_engine_rows(Path(base_md).read_text(encoding="utf-8-sig"))
+            recorded = [row for row in rows if len(row) > 2 and row[1] == marker_version]
+            if not recorded:
+                raise ValueError(f"new engine marker version {marker_version} is older than this package's {version}, "
+                                 f"but patches/BASE.md has no row for an engine built as {marker_version}: "
+                                 "it is not a released build; rebuild the engine for this release")
+            if not any(row[2] == digest for row in recorded):
+                raise ValueError(f"new engine {archive.name}: SHA-256 {digest} is not the one patches/BASE.md records "
+                                 f"for the engine built as {marker_version} ({recorded[0][2]}): "
+                                 "the artifact is not the released one; rebuild the engine")
         base_commit = marker.get("base_commit")
         if not isinstance(base_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", base_commit):
             raise ValueError(f"new engine marker: base_commit {base_commit!r} is not a 40-digit commit")
@@ -2131,19 +2166,29 @@ def next_engine_info(archive, manifest_path, version, series_path=None):
                 got = hashlib.file_digest(f, "sha256").hexdigest()
             if got != want:
                 raise ValueError(f"new engine {rel}: SHA-256 {got} differs from the marker's {want}")
-    series = check_next_series(manifest.get("groups"), series_path)
+    try:
+        series = check_next_series(manifest.get("groups"), series_path)
+    except ValueError as exc:
+        if marker_key < package_key:
+            raise ValueError(f"{exc}：补丁系列变了，要重编 / the patch series changed, so the old engine cannot be "
+                             f"reused: rebuild it for {version}") from None
+        raise
     return {"version": marker_version, "base_commit": base_commit, "series": series, "upstream": upstream,
             "artifact": {"name": artifact.get("name"), "size": size, "sha256": digest}}
 
 
 def next_engine_series(args):
-    """Only the build manifest's groups against this checkout's next/ series, without opening the ZIP: the
+    """Only the build manifest's schema and groups against this checkout's next/ series, without opening the ZIP: the
     release chain runs this again before it reuses a package whose fingerprint still matches."""
     if not args.next_engine_manifest:
         raise ValueError("--next-engine-manifest is needed")
     manifest = load(args.next_engine_manifest)
     if not isinstance(manifest, dict):
         raise ValueError(f"{args.next_engine_manifest}: not a JSON object")
+    schema = manifest.get("schema")
+    if schema != 2:
+        raise ValueError(f"new engine manifest: schema {schema!r} is not 2: rebuild it with the current build-next.ps1"
+                         "（用现在的 build-next.ps1 重新出一份）")
     check_next_series(manifest.get("groups"),
                       Path(args.repository) / "patches/series.json" if args.repository else None)
 
@@ -2758,15 +2803,16 @@ def next_engine_rows(base_text):
 
 
 def merge_next_engine_version(lines, engine, version, number):
-    """Add this release's row to the new engine's own version table in BASE.md, in place: the goldfish patch
-    directory, the QEMU commit and the gfxstream commit. The first row also drops the section's "not released
-    yet" sentence. The classic engine's tables are not touched."""
+    """Add this release's row to the new engine's own version table in BASE.md, in place: the version the
+    artifact was built as, its ZIP SHA-256, the goldfish patch directory, the QEMU commit and the gfxstream
+    commit. A release that reuses an earlier engine repeats that row's built version and SHA-256. The first
+    row also drops the section's "not released yet" sentence. The classic engine's tables are not touched."""
     bounds = next_engine_bounds(lines)
     if not bounds:
         raise ValueError("patches/BASE.md: no 「新一代引擎」 section to record the new engine in")
     start, end = bounds
-    want = [f"next/goldfish/{next_baseline(engine)}", next_upstream(engine, "qemu")["commit"],
-            next_upstream(engine, "gfxstream")["commit"]]
+    want = [engine["version"], engine["artifact"]["sha256"], f"next/goldfish/{next_baseline(engine)}",
+            next_upstream(engine, "qemu")["commit"], next_upstream(engine, "gfxstream")["commit"]]
     build_id = f"`Pkg.BuildId={pkg_build_id(number)}`"
     if not next_engine_table(lines):
         # right after the section's first paragraph
@@ -2775,8 +2821,8 @@ def merge_next_engine_version(lines, engine, version, number):
             at += 1
         while at < end and lines[at].strip() and not lines[at].startswith(("|", "- ")):
             at += 1
-        lines[at:at] = ["", "| 新引擎版本 | goldfish 补丁目录 | QEMU 提交 | gfxstream 提交 |",
-                        "| --- | --- | --- | --- |",
+        lines[at:at] = ["", "| 新引擎版本 | 编成品的版本 | 成品 SHA-256 | goldfish 补丁目录 | QEMU 提交 | gfxstream 提交 |",
+                        "| --- | --- | --- | --- | --- | --- |",
                         f"| {version}（{build_id}） | " + " | ".join(want) + " |"]
         if not next_engine_table(lines):
             raise ValueError("patches/BASE.md: could not add the new engine version table")
@@ -2786,8 +2832,8 @@ def merge_next_engine_version(lines, engine, version, number):
         raise ValueError(f"patches/BASE.md: more than one new engine row for {build_id}")
     if rows:
         row = base_cells(lines[rows[0]])
-        if row[1:4] != want:
-            raise ValueError(f"patches/BASE.md: the new engine row for {build_id} names {row[1:4]}, this build exports {want}")
+        if row[1:6] != want:
+            raise ValueError(f"patches/BASE.md: the new engine row for {build_id} names {row[1:6]}, this build exports {want}")
         if not re.search(rf"(?<![0-9.]){re.escape(version)}(?![0-9])", row[0]):
             row[0] = re.sub(r"）$", f"；{version} 相同）", row[0]) if row[0].endswith("）") else f"{row[0]}（{version} 相同）"
             lines[rows[0]] = "| " + " | ".join(row) + " |"
@@ -3114,7 +3160,7 @@ def sources(args):
     if data.get("engine_next"):
         sources_txt = dest / "SOURCES.txt"
         base_text = (sources_txt if sources_txt.is_file() else baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
-        sources_txt.write_text(base_text.rstrip("\n") + "\n" + engine_next_sources_text(data["engine_next"]), encoding="utf-8")
+        sources_txt.write_text(base_text.rstrip("\n") + "\n" + engine_next_sources_text(data["engine_next"], version=data["version"]), encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Source assets: reused {sum(s['action']=='reused' for s in summary)}, archived {sum(s['action']=='archived' for s in summary)}")
 
@@ -3184,25 +3230,29 @@ def installer_sources_text(info, section=7):
         commit=info["commit"][:12], asset=info["asset"], url=info["url"])
 
 
-def engine_next_sources_text(info):
+def engine_next_sources_text(info, version=None):
     """Section 8 of SOURCES.txt: the new engine's version, baseline and artifact, its upstream
-    commits (QEMU, gfxstream), the goldfish patch directory and public source repository, and the
-    patch series. Its source archive is still not part of the bundle."""
+    projects (QEMU, gfxstream) with their commits, the goldfish patch directory and public source
+    repositories, and the patch series. `version` is the package's (the QEMU source branch and tag
+    follow the release, not the engine's own build)."""
+    version = version or info["version"]
     series = "\n".join(
         "      {dir}：{repo}，基准 {base}，{patches} 个补丁，回放后的树 {tree}".format(
             dir=g.get("dir", "?"), repo=g.get("repo", "?"), base=g.get("base", "?"),
             patches=g.get("patches", "?"), tree=g.get("tree", "?"))
         for g in info["series"]) or "      （清单 JSON 里没有补丁组）"
     upstream = "\n".join(
-        "   {name}：{where}提交 {commit}（上游，没有 ModAVD 补丁）。".format(
+        "   {name}：上游项目 {where}，提交 {commit}。".format(
             name="QEMU" if e["name"] == "qemu" else e["name"],
-            where=f"{NEXT_UPSTREAM_URLS[e['name']]}，" if e["name"] in NEXT_UPSTREAM_URLS else "",
+            where=NEXT_UPSTREAM_PROJECTS.get(e["name"], "(不在 AOSP 主清单里)"),
             commit=e["commit"])
         for e in info["upstream"])
     return ENGINE_NEXT_SOURCES_TEXT.format(version=info["version"], base_commit=info["base_commit"],
                                           name=info["artifact"].get("name") or "?",
                                           sha256=info["artifact"]["sha256"], upstream=upstream,
                                           baseline=next_baseline(info), source_repo=NEXT_ENGINE_SOURCE_REPO,
+                                          release_version=version, qemu_repo=NEXT_ENGINE_QEMU_REPO,
+                                          qemu_branch=next_engine_branch(version), qemu_tag=next_engine_tag(version),
                                           series=series)
 
 

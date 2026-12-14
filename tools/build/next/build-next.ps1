@@ -52,10 +52,10 @@ $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).Pat
 $SeriesFile = Join-Path $RepoRoot 'patches\series.json'
 $PatchesRoot = Join-Path $RepoRoot 'patches'
 $ZipName = 'sdk-repo-windows-emulator-developer.zip'
-# 新引擎用到、但 ModAVD 没打补丁的上游项目：名字和它在源码树里的相对路径（见 patches/BASE.md
-# 「新一代引擎」的 AOSP 仓库列）。清单的 upstream 记下它们当时检出的提交。
+# 新引擎用到、但 ModAVD 没打补丁的上游项目：名字和它在源码树里的相对路径（QEMU 11 检出在 third_party/qemu，
+# 不是 AOSP 项目名 platform/external/qemu；gfxstream 在 hardware/google/gfxstream）。清单的 upstream 记下它们当时检出的提交。
 $UpstreamProjects = @(
-    [pscustomobject]@{ Name = 'qemu'; Path = 'external/qemu' }
+    [pscustomobject]@{ Name = 'qemu'; Path = 'third_party/qemu' }
     [pscustomobject]@{ Name = 'gfxstream'; Path = 'hardware/google/gfxstream' }
 )
 $UpstreamTests = @(

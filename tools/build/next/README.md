@@ -3,7 +3,7 @@
 **简体中文** | [English](README.en.md)
 
 供 [#299](https://github.com/ModAVD/ModAVD/issues/299) 调查使用。用单独的 `emu-main-next` 源码树。
-这里的文件不参与 `build-sdk.ps1`、组包或发版。运行结果和仍需验证的项目见[上机记录](https://github.com/ModAVD/ModAVD/issues/299#issuecomment-7657445596)。
+这里的 `build-next.ps1` 是新引擎的构建和出包入口：它写的 `build-next-manifest.json` 随成品进入发版流程（`tools/pubrel/` 的 `release.ps1` 核对它）。它不参与经典引擎的 `build-sdk.ps1`、组包或发版。运行结果和仍需验证的项目见[上机记录](https://github.com/ModAVD/ModAVD/issues/299#issuecomment-7657445596)。
 正式包和 API 37 的 3、6 GiB 测量条件与逐次数据见[同机对照](RESULTS.md)。
 
 ## 为什么需要本地清单
@@ -126,7 +126,7 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 `modavd-engine.json`（版本、goldfish 上游基线提交、`emulator.exe` 和 `bin/qemu-system-x86_64.exe` 的 SHA-256，
 键是相对标记文件所在目录的路径）。
 成品路径由 `bazel cquery --output=files` 给出，不写死配置目录名；编译日志里的 `up-to-date:` 行用来核对。
-同目录的 `build-next-manifest.json`（`schema` 2）记着基准提交、每组补丁的目录、基准、这次回放出的分支头（`head`）、补丁数和回放后的树、新引擎用到但没有 ModAVD 补丁的上游项目当时检出的提交（`upstream`，每项 `{name, path, commit}`：QEMU 在源码树的 `external/qemu`、gfxstream 在 `hardware/google/gfxstream`；目录不存在或取不到提交就停下并点名是哪一项）、成品文件名、
+同目录的 `build-next-manifest.json`（`schema` 2）记着基准提交、每组补丁的目录、基准、这次回放出的分支头（`head`）、补丁数和回放后的树、新引擎用到但没有 ModAVD 补丁的上游项目当时检出的提交（`upstream`，每项 `{name, path, commit}`：QEMU 在源码树的 `third_party/qemu`（AOSP 项目名是 `platform/external/qemu`，不是同一个东西）、gfxstream 在 `hardware/google/gfxstream`；目录不存在或取不到提交就停下并点名是哪一项）、成品文件名、
 大小和 SHA-256、标记文件的 SHA-256、版本和逐文件哈希、各段用时、Bazel 版本号。
 
 补丁按 `patches\series.json` 里 `dir` 以 `next/` 开头的组回放。仓库在基准提交上时新开一个

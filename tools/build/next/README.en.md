@@ -3,7 +3,9 @@
 [简体中文](README.md) | **English**
 
 This directory supports the investigation in [#299](https://github.com/ModAVD/ModAVD/issues/299). Use a separate
-`emu-main-next` checkout. These files are independent of `build-sdk.ps1`, packaging and releases.
+`emu-main-next` checkout. `build-next.ps1` here is the new engine's build and packaging entry point: the
+`build-next-manifest.json` it writes travels with the artifact into the release flow (checked by `release.ps1`
+in `tools/pubrel/`). It takes no part in the classic engine's `build-sdk.ps1`, packaging or releases.
 The [test notes](https://github.com/ModAVD/ModAVD/issues/299#issuecomment-7657445596) track results and open questions.
 See the [same-host comparison](RESULTS.en.md) for the 3 and 6 GiB test conditions and per-run data for the release and API 37.
 
@@ -143,7 +145,8 @@ next to `emulator.exe` (version, goldfish upstream base commit, SHA-256 of `emul
 the build log are used as a cross-check. `build-next-manifest.json` next to it (`schema` 2) records the base
 commits, each patch group's directory, base, the branch head it replayed (`head`), patch count and replayed tree,
 the commits checked out for the upstream projects the new engine builds without ModAVD patches (`upstream`, each
-`{name, path, commit}`: QEMU at `external/qemu` and gfxstream at `hardware/google/gfxstream` in the source tree; a
+`{name, path, commit}`: QEMU at `third_party/qemu` in the source tree (its AOSP project name is
+`platform/external/qemu`; they are not the same thing) and gfxstream at `hardware/google/gfxstream`; a
 missing directory or commit stops the build and names the project), the artifact name, size and SHA-256, the
 marker's SHA-256, version and per-file hashes, the duration of each phase and the Bazel version number.
 

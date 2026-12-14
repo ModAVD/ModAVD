@@ -360,8 +360,9 @@ function New-UpstreamFixture([string]$Root) {
     return [pscustomobject]@{ Source = $source; Commits = $commits }
 }
 
-# 路径表：AOSP 项目去掉 platform/ 前缀就是源码树里的路径（goldfish 的 series 也是这么写的）。
-$expectedUpstreamPaths = @{ qemu = 'external/qemu'; gfxstream = 'hardware/google/gfxstream' }
+# 路径表：源码树里 QEMU 11 检出在 third_party/qemu（AOSP 项目名是 platform/external/qemu，不是同一个东西），
+# gfxstream 在 hardware/google/gfxstream。
+$expectedUpstreamPaths = @{ qemu = 'third_party/qemu'; gfxstream = 'hardware/google/gfxstream' }
 foreach ($project in $UpstreamProjects) {
     if ($expectedUpstreamPaths[$project.Name] -ne $project.Path) {
         throw "Unexpected upstream path for $($project.Name): $($project.Path)"

@@ -55,6 +55,9 @@
     # 三个源码仓库（qemu、gfxstream、crashpad）本地回放的目录，下面是没有 remote 的 qemu\、gfxstream\、crashpad\：
     # release-chain.ps1 按这一版的补丁回放 release/0.<N> 和 tag，发布脚本从这里推（清单的 SrcRoot）
     SrcRoot        = ''
+    # 新引擎构建时的源码树根（emu-main-next 的检出，比如 E:\next\aosp；goldfish 在 hardware\generic\goldfish）：
+    # release-chain.ps1 带 -NextEngine 时用它逐提交核对回放出的树；不带新引擎时不要求有这个键
+    NextSrc        = ''
 
     # ---- arm64 执行桥载荷（tools\gate\stage-payload.ps1）
     # 已冻结的载荷目录，里面就是 libmodavd_bridge.so、libmodavd_gate.so、modavd_bridge.rc；给了就只认它
