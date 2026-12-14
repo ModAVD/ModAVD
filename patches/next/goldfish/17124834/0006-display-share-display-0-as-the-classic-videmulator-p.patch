@@ -1,6 +1,6 @@
-From e90beebe63110461a82eafc1455700e92f063dc7 Mon Sep 17 00:00:00 2001
+From 2c96a8fb14fa26fbe42ab4a620ceeba2df6818df Mon Sep 17 00:00:00 2001
 From: qiyinxi <qiyinxi@foxmail.com>
-Date: Mon, 14 Dec 2026 01:15:50 +0100
+Date: Mon, 14 Dec 2026 01:51:26 +0100
 Subject: display: share display 0 as the classic videmulator<port> region
 
 Implement -share-vid for the new engine so that screen capture tools
@@ -23,32 +23,40 @@ The frame number is odd while a frame is being written and even when it
 is complete, so a reader that sees the same even number before and after
 its copy has a whole frame. A resolution change recreates the region.
 
+The writer publishes at most 30 frames per second. A frame that arrives
+inside the rate-limit window is not dropped: the newest one is kept and
+published when the window ends, so the last frame of an animation
+reaches the region even when nothing changes on screen afterwards.
+Stopping the share or changing the resolution cancels the pending
+frame.
+
 Add NamedSharedMemory for cross-process named regions, and unit tests
-for the header layout, the region name and size, the seqlock increments
-and a resolution change. One test writes landscape, portrait and
-odd-sized patterns and reads them back with the bundled reader's copy
-algorithm, comparing every byte.
+for the header layout, the region name and size, the seqlock increments,
+a resolution change and the rate limit (two frames in one window: the
+reader ends up with the second one). One test writes landscape, portrait
+and odd-sized patterns and reads them back with the bundled reader's
+copy algorithm, comparing every byte.
 
 Test: bazel test @goldfish//emulator/plugin/display:video_share_test @goldfish//emulator/launcher/launch_qemu:share_vid_device_test
 Test: headless boot with -share-vid on Windows (WHPX); the bundled capture library reads 1280x720 and 1920x1080 frames with 0 mismatched pixels against adb screencap on static pages, and reconnects after the emulator restarts
 ---
- emulator/launcher/launch_qemu/BUILD.bazel     |  23 ++
+ emulator/launcher/launch_qemu/BUILD.bazel     |  23 +
  emulator/launcher/launch_qemu/launch_qemu.cc  |   2 +
- .../launcher/launch_qemu/share_vid_device.cc  |  36 +++
- .../launcher/launch_qemu/share_vid_device.h   |  39 +++
- .../launch_qemu/share_vid_device_test.cc      |  46 +++
- emulator/libs/shared_memory/BUILD.bazel       |  27 ++
- .../goldfish/memory/named_shared_memory.h     | 125 +++++++
- .../named_shared_memory_posix.cc              | 149 +++++++++
- .../named_shared_memory_win32.cc              | 139 ++++++++
+ .../launcher/launch_qemu/share_vid_device.cc  |  36 ++
+ .../launcher/launch_qemu/share_vid_device.h   |  39 ++
+ .../launch_qemu/share_vid_device_test.cc      |  46 ++
+ emulator/libs/shared_memory/BUILD.bazel       |  27 +
+ .../goldfish/memory/named_shared_memory.h     | 125 +++++
+ .../named_shared_memory_posix.cc              | 149 ++++++
+ .../named_shared_memory_win32.cc              | 139 ++++++
  emulator/plugin/avd/BUILD.bazel               |   1 +
- emulator/plugin/avd/avd_extended_universe.cc  |  18 ++
+ emulator/plugin/avd/avd_extended_universe.cc  |  18 +
  emulator/plugin/avd/avd_extended_universe.h   |   6 +
- emulator/plugin/display/BUILD.bazel           |  36 +++
- .../include/goldfish/display/video_share.h    | 211 ++++++++++++
- emulator/plugin/display/video_share.cc        | 282 ++++++++++++++++
- emulator/plugin/display/video_share_test.cc   | 305 ++++++++++++++++++
- 16 files changed, 1445 insertions(+)
+ emulator/plugin/display/BUILD.bazel           |  37 ++
+ .../include/goldfish/display/video_share.h    | 277 +++++++++++
+ emulator/plugin/display/video_share.cc        | 348 +++++++++++++
+ emulator/plugin/display/video_share_test.cc   | 470 ++++++++++++++++++
+ 16 files changed, 1743 insertions(+)
  create mode 100644 emulator/launcher/launch_qemu/share_vid_device.cc
  create mode 100644 emulator/launcher/launch_qemu/share_vid_device.h
  create mode 100644 emulator/launcher/launch_qemu/share_vid_device_test.cc
@@ -808,10 +816,10 @@ index 8451074..4b48c4e 100644
      devices::ConnectorRegistry test_tools_connector_registry;
      avd_universe::battery::ObservableBattery::ScopedCallbackHandle battery_subscription;
 diff --git a/emulator/plugin/display/BUILD.bazel b/emulator/plugin/display/BUILD.bazel
-index 33ad866..8c164df 100644
+index 33ad866..2aa18ee 100644
 --- a/emulator/plugin/display/BUILD.bazel
 +++ b/emulator/plugin/display/BUILD.bazel
-@@ -289,6 +289,42 @@ cc_binary_with_manifest(
+@@ -289,6 +289,43 @@ cc_binary_with_manifest(
      ],
  )
  
@@ -848,6 +856,7 @@ index 33ad866..8c164df 100644
 +        "//emulator/libs/shared_memory:named_shared_memory",
 +        "//emulator/libs/test:googletest_main",
 +        "@abseil-cpp//absl/status",
++        "@abseil-cpp//absl/time",
 +    ],
 +)
 +
@@ -856,10 +865,10 @@ index 33ad866..8c164df 100644
      testonly = True,
 diff --git a/emulator/plugin/display/include/goldfish/display/video_share.h b/emulator/plugin/display/include/goldfish/display/video_share.h
 new file mode 100644
-index 0000000..b5869df
+index 0000000..12299a0
 --- /dev/null
 +++ b/emulator/plugin/display/include/goldfish/display/video_share.h
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,277 @@
 +// Copyright 2026 The Android Open Source Project
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -878,6 +887,7 @@ index 0000000..b5869df
 +
 +#include <cstddef>
 +#include <cstdint>
++#include <functional>
 +#include <memory>
 +#include <string>
 +
@@ -1015,13 +1025,74 @@ index 0000000..b5869df
 +};
 +
 +/**
++ * @brief Runs the newest submitted action at most once per interval.
++ *
++ * Unlike a plain rate limiter, Submit() never drops the newest action: while
++ * the interval is still running it keeps the action (an older kept action is
++ * replaced) and asks `schedule` to run the task that calls RunPending() when
++ * the interval ends. That is what lets the last frame of an animation reach
++ * its consumer even though no further frame event arrives.
++ *
++ * Thread Safety: not thread-safe; call it from one thread.
++ */
++class LatestActionThrottle {
++  public:
++    /// @brief Returns the current time.
++    using NowFn = std::function<absl::Time()>;
++    /// @brief Arranges for RunPending() to run after the given delay.
++    using ScheduleFn = std::function<void(absl::Duration delay)>;
++    /// @brief The unit of work that runs at most once per interval.
++    using Action = std::function<void()>;
++
++    /**
++     * @param interval Minimum time between two actions.
++     * @param now Returns the current time.
++     * @param schedule Schedules the task that calls RunPending().
++     */
++    LatestActionThrottle(absl::Duration interval, NowFn now, ScheduleFn schedule);
++
++    /**
++     * @brief Runs `action` now or keeps it for the end of the interval.
++     *
++     * A null action is ignored. While an action is kept, a later Submit()
++     * replaces it, so only the newest action ever runs.
++     */
++    void Submit(Action action);
++
++    /**
++     * @brief Runs the kept action if the interval has ended.
++     *
++     * Must be called by the task that `schedule` arranged, on the same thread
++     * as Submit(). If the task fires early, the action is kept and scheduled
++     * again for the remainder of the interval.
++     */
++    void RunPending();
++
++    /// @brief Drops the kept action; it will never run.
++    void Cancel();
++
++    /// @return Whether an action is waiting to run.
++    bool has_pending() const { return static_cast<bool>(pending_); }
++
++  private:
++    const absl::Duration interval_;
++    NowFn now_;
++    ScheduleFn schedule_;
++    Action pending_;
++    absl::Time last_run_ = absl::InfinitePast();
++};
++
++/**
 + * @brief Keeps the `videmulator<port>` region up to date with a display.
 + *
 + * Subscribes to the configured display's frames through LatestFramePump on a
 + * dedicated worker thread, reads them as RGBA in their native orientation
 + * (the bundled reader applies no rotation), converts them to BGRA, and feeds
 + * VideoShareFrameWriter. At most `Options::fps` frames per second are
-+ * published. Frames are only captured while this object is alive.
++ * published. A frame that arrives while the rate limit is active is not
++ * dropped: the newest one is kept and published when the window ends, even if
++ * no further frame event arrives. Frames are only captured while this object
++ * is alive.
 + *
 + * Thread Safety: Create() and the destructor may be called from any thread;
 + * all frame work runs on the internal worker thread.
@@ -1057,6 +1128,8 @@ index 0000000..b5869df
 +
 +    void OnWorkerTick();
 +    void ProcessFrame(FramePtr frame);
++    void PublishFrame(const FramePtr& frame);
++    void SchedulePendingPublish(absl::Duration delay);
 +
 +    IMultiDisplay& displays_;
 +    const Options options_;
@@ -1066,17 +1139,19 @@ index 0000000..b5869df
 +    IDisplay::ScopedFrameListener listener_;
 +    std::weak_ptr<IDisplay> display_;
 +    async::EventLoop::ScopedTimer tick_timer_;
++    async::EventLoop::ScopedTimer pending_timer_;
 +    VideoShareFrameWriter frame_writer_;
-+    absl::Time last_write_ = absl::InfinitePast();
++    LatestActionThrottle throttle_;
++    Dimensions last_dimensions_;
 +};
 +
 +}  // namespace goldfish::display
 diff --git a/emulator/plugin/display/video_share.cc b/emulator/plugin/display/video_share.cc
 new file mode 100644
-index 0000000..f5c6b44
+index 0000000..09fdee8
 --- /dev/null
 +++ b/emulator/plugin/display/video_share.cc
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,348 @@
 +// Copyright 2026 The Android Open Source Project
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -1212,17 +1287,64 @@ index 0000000..f5c6b44
 +    return read_status;
 +}
 +
++LatestActionThrottle::LatestActionThrottle(absl::Duration interval, NowFn now,
++                                           ScheduleFn schedule)
++        : interval_(interval), now_(std::move(now)), schedule_(std::move(schedule)) {}
++
++void LatestActionThrottle::Submit(Action action) {
++    if (!action) {
++        return;
++    }
++    const absl::Time now = now_();
++    if (last_run_ == absl::InfinitePast() || now - last_run_ >= interval_) {
++        // The interval has ended: run the newest action and supersede an older
++        // one that may still be waiting.
++        pending_ = nullptr;
++        last_run_ = now;
++        action();
++        return;
++    }
++    pending_ = std::move(action);
++    schedule_(last_run_ + interval_ - now);
++}
++
++void LatestActionThrottle::RunPending() {
++    if (!pending_) {
++        return;
++    }
++    Action action = std::move(pending_);
++    pending_ = nullptr;
++    const absl::Time now = now_();
++    if (last_run_ != absl::InfinitePast() && now - last_run_ < interval_) {
++        // The timer fired early (timer resolution): keep the action and wait
++        // for the rest of the interval.
++        pending_ = std::move(action);
++        schedule_(last_run_ + interval_ - now);
++        return;
++    }
++    last_run_ = now;
++    action();
++}
++
++void LatestActionThrottle::Cancel() { pending_ = nullptr; }
++
 +VideoShareWriter::VideoShareWriter(IMultiDisplay& displays, Options options,
 +                                   std::string region_name)
 +        : displays_(displays)
 +        , options_(options)
 +        , frame_interval_(absl::Microseconds(1000000 / options.fps))
-+        , frame_writer_(std::move(region_name), options.fps) {}
++        , frame_writer_(std::move(region_name), options.fps)
++        , throttle_(frame_interval_, [] { return absl::Now(); },
++                    [this](absl::Duration delay) { SchedulePendingPublish(delay); }) {}
 +
 +VideoShareWriter::~VideoShareWriter() {
-+    // Cancel the tick first: Timer::Cancel is a blocking post, so no tick is
-+    // running afterwards and listener_ has a single owner again.
++    // Cancel the timers first: Timer::Cancel is a blocking post, so no timer
++    // callback is running afterwards and listener_ has a single owner again.
 +    tick_timer_.reset();
++    pending_timer_.reset();
++    // A frame kept for the end of the rate-limit window must not be written
++    // after the region is gone.
++    throttle_.Cancel();
 +    // Waits for an in-flight frame listener callback; it only touches pump_.
 +    listener_.reset();
 +    display_.reset();
@@ -1305,21 +1427,27 @@ index 0000000..f5c6b44
 +    if (!frame) {
 +        return;
 +    }
-+    const absl::Time now = absl::Now();
-+    if (last_write_ != absl::InfinitePast() && now - last_write_ < frame_interval_) {
++    const Dimensions dimensions = frame->dimensions();
++    if (dimensions.width == 0 || dimensions.height == 0) {
 +        return;
 +    }
++    if (dimensions != last_dimensions_) {
++        // The next write rebuilds the region for the new size. A frame kept for
++        // the old region must not be written after it was replaced.
++        throttle_.Cancel();
++        last_dimensions_ = dimensions;
++    }
++    throttle_.Submit([this, frame = std::move(frame)] { PublishFrame(frame); });
++}
 +
++void VideoShareWriter::PublishFrame(const FramePtr& frame) {
 +    const Dimensions dimensions = frame->dimensions();
 +    const uint32_t width = dimensions.width;
 +    const uint32_t height = dimensions.height;
-+    if (width == 0 || height == 0) {
-+        return;
-+    }
 +
 +    const absl::Time capture_time = frame->event().capture_time;
-+    const uint64_t ts_us =
-+            absl::ToUnixMicros(capture_time == absl::InfinitePast() ? now : capture_time);
++    const uint64_t ts_us = absl::ToUnixMicros(
++            capture_time == absl::InfinitePast() ? absl::Now() : capture_time);
 +
 +    const absl::Status status = frame_writer_.WriteBgra(
 +            width, height, ts_us, [&frame, width, height](Bgra8888Target target) -> absl::Status {
@@ -1353,18 +1481,31 @@ index 0000000..f5c6b44
 +            });
 +    if (!status.ok()) {
 +        LOG(WARNING) << "Failed to share display frame: " << status;
-+        return;
 +    }
-+    last_write_ = now;
++}
++
++void VideoShareWriter::SchedulePendingPublish(absl::Duration delay) {
++    // libuv timers have millisecond resolution; a sub-millisecond remainder
++    // would turn into a zero-delay timer that fires early again and again.
++    if (delay <= absl::ZeroDuration()) {
++        delay = absl::Milliseconds(1);
++    }
++    if (!pending_timer_) {
++        pending_timer_ = worker_->CreateTimer([this] {
++            throttle_.RunPending();
++            return false;
++        });
++    }
++    pending_timer_->Schedule(delay);
 +}
 +
 +}  // namespace goldfish::display
 diff --git a/emulator/plugin/display/video_share_test.cc b/emulator/plugin/display/video_share_test.cc
 new file mode 100644
-index 0000000..4e28e82
+index 0000000..f79ee4f
 --- /dev/null
 +++ b/emulator/plugin/display/video_share_test.cc
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,470 @@
 +// Copyright 2026 The Android Open Source Project
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -1392,6 +1533,7 @@ index 0000000..4e28e82
 +#include <vector>
 +
 +#include "absl/status/status.h"
++#include "absl/time/time.h"
 +
 +#include "goldfish/memory/named_shared_memory.h"
 +
@@ -1666,6 +1808,170 @@ index 0000000..4e28e82
 +    ASSERT_EQ(ReadLikeBundledReader(reopened, reopened.Size(), &frame), kReaderOk);
 +    EXPECT_EQ(frame.width, 8U);
 +    EXPECT_EQ(frame.height, 4U);
++}
++
++// ---- the rate limiter that keeps the last frame ----
++
++// Submits one BGRA frame through `throttle`; the write happens when the
++// throttle runs the action (immediately or at the end of the window).
++void SubmitPattern(LatestActionThrottle& throttle, VideoShareFrameWriter& writer,
++                   const std::vector<uint8_t>& pixels, uint32_t width, uint32_t height,
++                   uint64_t ts_us) {
++    throttle.Submit([&writer, pixels, width, height, ts_us] {
++        EXPECT_TRUE(writer
++                            .WriteBgra(width, height, ts_us,
++                                       [&pixels](Bgra8888Target target) {
++                                           EXPECT_EQ(target.plane.data.size(), pixels.size());
++                                           std::memcpy(target.plane.data.data(), pixels.data(),
++                                                       pixels.size());
++                                           return absl::OkStatus();
++                                       })
++                            .ok());
++    });
++}
++
++TEST(VideoShareTest, ThrottledFrameIsPublishedWhenTheRateLimitWindowEnds) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++
++    absl::Time now = absl::FromUnixSeconds(1000);
++    absl::Duration scheduled_delay = absl::InfiniteDuration();
++    int schedule_calls = 0;
++    LatestActionThrottle throttle(
++            absl::Milliseconds(33), [&now] { return now; },
++            [&](absl::Duration delay) {
++                scheduled_delay = delay;
++                ++schedule_calls;
++            });
++
++    const std::vector<uint8_t> first = Pattern(4, 2, 1);
++    const std::vector<uint8_t> second = Pattern(4, 2, 2);
++
++    SubmitPattern(throttle, writer, first, 4, 2, 111);
++    EXPECT_FALSE(throttle.has_pending());
++    EXPECT_EQ(writer.sequence(), 2U);
++
++    now += absl::Milliseconds(5);
++    SubmitPattern(throttle, writer, second, 4, 2, 222);
++    EXPECT_TRUE(throttle.has_pending());
++    ASSERT_EQ(schedule_calls, 1);
++    EXPECT_EQ(scheduled_delay, absl::Milliseconds(28));
++    // The frame inside the window is only kept, not written yet.
++    EXPECT_EQ(writer.sequence(), 2U);
++
++    // No further frame event arrives: the scheduled task alone must publish it.
++    now += scheduled_delay;
++    throttle.RunPending();
++    EXPECT_FALSE(throttle.has_pending());
++    EXPECT_EQ(writer.sequence(), 4U);
++
++    memory::NamedSharedMemory memory(name, kVideoShareHeaderBytes + VideoShareBgraBytes(4, 2));
++    ASSERT_TRUE(memory.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame read;
++    ASSERT_EQ(ReadLikeBundledReader(memory, memory.Size(), &read), kReaderOk);
++    EXPECT_EQ(read.ts_us, 222U);
++    ASSERT_EQ(read.bgra.size(), second.size());
++    EXPECT_EQ(std::memcmp(read.bgra.data(), second.data(), second.size()), 0);
++}
++
++TEST(VideoShareTest, OnlyTheNewestThrottledFrameIsKept) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++
++    absl::Time now = absl::FromUnixSeconds(2000);
++    absl::Duration scheduled_delay = absl::InfiniteDuration();
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [&](absl::Duration delay) { scheduled_delay = delay; });
++
++    const std::vector<uint8_t> first = Pattern(4, 2, 3);
++    const std::vector<uint8_t> second = Pattern(4, 2, 4);
++    const std::vector<uint8_t> third = Pattern(4, 2, 5);
++
++    SubmitPattern(throttle, writer, first, 4, 2, 1);
++    now += absl::Milliseconds(5);
++    SubmitPattern(throttle, writer, second, 4, 2, 2);
++    now += absl::Milliseconds(5);
++    SubmitPattern(throttle, writer, third, 4, 2, 3);
++    EXPECT_TRUE(throttle.has_pending());
++    // The second frame was replaced, so the deadline is still the first one's.
++    EXPECT_EQ(scheduled_delay, absl::Milliseconds(23));
++
++    now += scheduled_delay;
++    throttle.RunPending();
++    EXPECT_FALSE(throttle.has_pending());
++    EXPECT_EQ(writer.sequence(), 4U);
++
++    memory::NamedSharedMemory memory(name, kVideoShareHeaderBytes + VideoShareBgraBytes(4, 2));
++    ASSERT_TRUE(memory.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame read;
++    ASSERT_EQ(ReadLikeBundledReader(memory, memory.Size(), &read), kReaderOk);
++    EXPECT_EQ(read.ts_us, 3U);
++    ASSERT_EQ(read.bgra.size(), third.size());
++    EXPECT_EQ(std::memcmp(read.bgra.data(), third.data(), third.size()), 0);
++}
++
++TEST(VideoShareTest, EarlyTimerKeepsThePendingFrame) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++
++    absl::Time now = absl::FromUnixSeconds(3000);
++    absl::Duration scheduled_delay = absl::InfiniteDuration();
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [&](absl::Duration delay) { scheduled_delay = delay; });
++
++    const std::vector<uint8_t> first = Pattern(4, 2, 6);
++    const std::vector<uint8_t> second = Pattern(4, 2, 7);
++
++    SubmitPattern(throttle, writer, first, 4, 2, 1);
++    now += absl::Milliseconds(5);
++    SubmitPattern(throttle, writer, second, 4, 2, 2);
++
++    // The timer fires before the window ended (millisecond timer resolution).
++    now += absl::Milliseconds(20);
++    throttle.RunPending();
++    EXPECT_TRUE(throttle.has_pending());
++    EXPECT_EQ(scheduled_delay, absl::Milliseconds(8));
++    EXPECT_EQ(writer.sequence(), 2U);
++
++    now += scheduled_delay;
++    throttle.RunPending();
++    EXPECT_FALSE(throttle.has_pending());
++    EXPECT_EQ(writer.sequence(), 4U);
++}
++
++TEST(VideoShareTest, StoppedShareDoesNotPublishThePendingFrame) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++
++    absl::Time now = absl::FromUnixSeconds(4000);
++    absl::Duration scheduled_delay = absl::InfiniteDuration();
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [&](absl::Duration delay) { scheduled_delay = delay; });
++
++    const std::vector<uint8_t> first = Pattern(4, 2, 8);
++    const std::vector<uint8_t> second = Pattern(4, 2, 9);
++
++    SubmitPattern(throttle, writer, first, 4, 2, 333);
++    now += absl::Milliseconds(1);
++    SubmitPattern(throttle, writer, second, 4, 2, 444);
++    ASSERT_TRUE(throttle.has_pending());
++
++    // Stopping the share drops the kept frame (VideoShareWriter's destructor).
++    throttle.Cancel();
++    EXPECT_FALSE(throttle.has_pending());
++
++    // Even if the already scheduled task runs, nothing may be written.
++    now += scheduled_delay;
++    throttle.RunPending();
++    EXPECT_EQ(writer.sequence(), 2U);
++
++    memory::NamedSharedMemory memory(name, kVideoShareHeaderBytes + VideoShareBgraBytes(4, 2));
++    ASSERT_TRUE(memory.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame read;
++    ASSERT_EQ(ReadLikeBundledReader(memory, memory.Size(), &read), kReaderOk);
++    EXPECT_EQ(read.ts_us, 333U);
++    ASSERT_EQ(read.bgra.size(), first.size());
++    EXPECT_EQ(std::memcmp(read.bgra.data(), first.data(), first.size()), 0);
 +}
 +
 +}  // namespace
