@@ -35,8 +35,17 @@ $script:DiskFreeGBProvider = {
     param([string]$DriveRoot)
     return ([IO.DriveInfo]::new($DriveRoot)).AvailableFreeSpace / 1GB
 }
+# 标记文件只是给人看的记录；写失败时测试可以替换成会抛错的脚本块。
+$script:StopMarkerWriter = {
+    param([string]$Path, [string]$Text)
+    [IO.File]::WriteAllText($Path, "$Text`n")
+}
 $script:NextRunId = $null
 $script:NextStopSignal = $null
+# 本轮被看门狗停下的原因只放在内存里，标记文件写不写得成都不影响判断。
+$script:NextStopReason = $null
+# 本轮的服务端是否已经确认结束；外层收尾据此决定还要不要等 bazel shutdown。
+$script:NextServerStopped = $false
 if ($Jobs -le 0) { $Jobs = [Math]::Max(1, [Math]::Floor([Environment]::ProcessorCount / 2)) }
 
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).Path
@@ -603,21 +612,41 @@ function Start-NextRunSignal {
     $id = '{0}-{1}-{2}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $PID, ([guid]::NewGuid().ToString('N').Substring(0, 8))
     $script:NextRunId = $id
     $script:NextStopSignal = Join-Path $LogDir "DISK-LOW.$id.txt"
+    $script:NextStopReason = $null
+    $script:NextServerStopped = $false
     return $id
 }
 
+# 本轮是否被看门狗停过：先看内存里的原因，再看标记文件（只作补充）。
 function Test-NextStopSignal {
+    if ($script:NextStopReason) { return $true }
     return [bool]($script:NextStopSignal -and (Test-Path -LiteralPath $script:NextStopSignal -PathType Leaf))
 }
 
 function Get-NextStopSignalText {
-    if (-not (Test-NextStopSignal)) { return $null }
+    if ($script:NextStopReason) { return $script:NextStopReason }
+    if (-not ($script:NextStopSignal -and (Test-Path -LiteralPath $script:NextStopSignal -PathType Leaf))) { return $null }
     return (Get-Content -LiteralPath $script:NextStopSignal -Raw).Trim()
 }
 
-function Set-NextStopSignal([string]$Text) {
-    if (-not $script:NextStopSignal) { throw 'Internal error: no stop signal path for this run.' }
-    [IO.File]::WriteAllText($script:NextStopSignal, "$Text`n")
+# 先在内存里记下原因；主流程只认这个，不依赖标记文件写得成。
+function Set-NextStopReason([string]$Text) {
+    $script:NextStopReason = $Text
+}
+
+# 标记文件放在停止动作之后写，尽力而为：盘满时写不进去只记一句，不改已经做出的停止决定。
+function Write-NextStopMarker([string]$Text) {
+    if (-not $script:NextStopSignal) { return }
+    try {
+        & $script:StopMarkerWriter $script:NextStopSignal $Text
+    } catch {
+        Write-Host "=== Could not write the disk stop marker $($script:NextStopSignal): $($_.Exception.Message)"
+    }
+}
+
+# 本轮被看门狗取消、服务端也确认结束了：外层收尾不再做 shutdown，免得等同一把命令锁。
+function Test-NextShutdownNeeded {
+    return -not ($script:NextStopReason -and $script:NextServerStopped)
 }
 
 function Get-NextDiskFreeGB([string]$DriveRoot) {
@@ -637,30 +666,96 @@ function Assert-NextDiskRoom([string]$DriveRoot, [int]$MinFreeGB, [string]$Stage
     $free = Get-NextDiskFreeGB $DriveRoot
     if ($free -lt $MinFreeGB) {
         $text = Format-NextDiskStopText $DriveRoot $free $MinFreeGB $Stage
-        Set-NextStopSignal $text
+        Set-NextStopReason $text
+        Write-NextStopMarker $text
         throw "Disk is low at ${Stage}: $text"
     }
 }
 
-# 只按给定的 PID 结束进程（连同子进程），不按名字或命令行去找。
-function Stop-NextProcessTree([int]$ProcessId) {
-    if (-not (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) { return $false }
-    & taskkill.exe /PID $ProcessId /T /F *> $null
-    return $true
+# 进程的启动时间（Windows FILETIME，100 纳秒）：PID 会被系统复用，启动时间不会。
+function Get-NextProcessStartTime([Diagnostics.Process]$Process) {
+    return $Process.StartTime.ToUniversalTime().ToFileTime()
 }
 
-# 客户端断开后，服务端一般会自己中止当前命令；过了宽限期它还在，就按 server.pid.txt 结束它。
-function Stop-NextBazelServer([string]$OutputBase) {
-    $pidFile = Join-Path $OutputBase 'server\server.pid.txt'
-    if (-not (Test-Path -LiteralPath $pidFile -PathType Leaf)) { return $false }
-    $text = (Get-Content -LiteralPath $pidFile -Raw).Trim()
+# 结束一个已经确认过身份的进程树（连同子进程），再等它真的退出。
+# ExpectedStartTime 非 0 时先核对启动时间，对不上就不碰。
+function Stop-NextProcessTree {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][Diagnostics.Process]$Process,
+        [long]$ExpectedStartTime = 0
+    )
+    if ($Process.HasExited) { return $false }
+    if ($ExpectedStartTime) {
+        try {
+            if ((Get-NextProcessStartTime $Process) -ne $ExpectedStartTime) { return $false }
+        } catch {
+            return $false
+        }
+    }
+    & taskkill.exe /PID $Process.Id /T /F *> $null
+    return [bool]$Process.WaitForExit(5000)
+}
+
+# 按 <output_base>\server 里的记录强停服务端，但只在能证明它就是本轮的服务端时：
+# 可执行文件在这次的 output_user_root（安装目录在它下面），启动时间和 server.starttime 一致。
+# 任何一条读不到或对不上都不碰那个进程。返回 Outcome（no-record/unreadable/exited/unverified/stopped/failed）、
+# Gone（服务端是否确认不在了）和 Message。
+function Stop-NextBazelServer {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$OutputBase,
+        [Parameter(Mandatory)][string]$UserRoot
+    )
+    $serverDir = Join-Path $OutputBase 'server'
+    $pidFile = Join-Path $serverDir 'server.pid.txt'
+    $startTimeFile = Join-Path $serverDir 'server.starttime'
+    if (-not (Test-Path -LiteralPath $pidFile -PathType Leaf)) {
+        return [pscustomobject]@{ Outcome = 'no-record'; Gone = $false; Message = "No ${pidFile}: the server identity cannot be confirmed, so nothing was force-stopped." }
+    }
     $serverPid = 0
-    if (-not [int]::TryParse($text, [ref]$serverPid) -or $serverPid -le 0) { return $false }
-    return (Stop-NextProcessTree $serverPid)
+    try { $pidText = (Get-Content -LiteralPath $pidFile -Raw).Trim() } catch { $pidText = $null }
+    if (-not $pidText -or -not [int]::TryParse($pidText, [ref]$serverPid) -or $serverPid -le 0) {
+        return [pscustomobject]@{ Outcome = 'unreadable'; Gone = $false; Message = "Cannot read a PID from ${pidFile}: the server identity cannot be confirmed, so nothing was force-stopped." }
+    }
+    $process = Get-Process -Id $serverPid -ErrorAction SilentlyContinue
+    if (-not $process) {
+        return [pscustomobject]@{ Outcome = 'exited'; Gone = $true; Message = "The Bazel server recorded in ${pidFile} (PID $serverPid) is no longer running." }
+    }
+    if (-not (Test-Path -LiteralPath $startTimeFile -PathType Leaf)) {
+        return [pscustomobject]@{ Outcome = 'unverified'; Gone = $false; Message = "No ${startTimeFile}: the server identity of PID $serverPid cannot be confirmed, so it was not force-stopped." }
+    }
+    $recordedStart = [long]0
+    try { $startText = (Get-Content -LiteralPath $startTimeFile -Raw).Trim() } catch { $startText = $null }
+    if (-not $startText -or -not [long]::TryParse($startText, [ref]$recordedStart)) {
+        return [pscustomobject]@{ Outcome = 'unverified'; Gone = $false; Message = "Cannot read a start time from ${startTimeFile}: the server identity of PID $serverPid cannot be confirmed, so it was not force-stopped." }
+    }
+    $exe = $null
+    try { $exe = $process.Path } catch { $exe = $null }
+    if (-not $exe -or -not (Test-PathInside $exe $UserRoot)) {
+        $shown = if ($exe) { $exe } else { 'unknown' }
+        return [pscustomobject]@{ Outcome = 'unverified'; Gone = $false; Message = "PID $serverPid is not the Bazel server under ${UserRoot} (executable: ${shown}): the server identity cannot be confirmed, so it was not force-stopped." }
+    }
+    $actualStart = $null
+    try { $actualStart = Get-NextProcessStartTime $process } catch { $actualStart = $null }
+    if ($null -eq $actualStart -or $actualStart -ne $recordedStart) {
+        $shown = if ($null -eq $actualStart) { 'unknown' } else { $actualStart }
+        return [pscustomobject]@{ Outcome = 'unverified'; Gone = $false; Message = "PID $serverPid has start time ${shown}, not the recorded ${recordedStart}: the server identity cannot be confirmed, so it was not force-stopped." }
+    }
+    if (Stop-NextProcessTree -Process $process -ExpectedStartTime $recordedStart) {
+        return [pscustomobject]@{ Outcome = 'stopped'; Gone = $true; Message = "Stopped the Bazel server (PID $serverPid) after confirming its identity." }
+    }
+    if (-not (Get-Process -Id $serverPid -ErrorAction SilentlyContinue)) {
+        return [pscustomobject]@{ Outcome = 'stopped'; Gone = $true; Message = "The Bazel server (PID $serverPid) exited while it was being stopped." }
+    }
+    return [pscustomobject]@{ Outcome = 'failed'; Gone = $false; Message = "Tried to stop the Bazel server (PID $serverPid), but it is still running." }
 }
 
-# 起一条 Bazel 客户端命令并等它结束。等待期间按间隔看盘；低于下限时写本轮停止信号，
-# 先结束客户端（连同子进程），过几秒服务端还在就结束服务端。返回客户端的退出码。
+# 起一条 Bazel 客户端命令并等它结束。等待期间按间隔看盘；低于下限时先在内存里记下原因，
+# 立刻结束客户端（连同子进程），再尽力写标记；过几秒服务端还在就核对身份后结束服务端。
+# 返回退出码、这一轮是否被看门狗停下、原因和服务端是否已确认结束（不靠标记文件传这些）。
+# 现在看门狗就在主流程同一个 runspace 里，$script: 状态直接可见；即使以后把它挪进作业或线程，
+# 这些结果也随返回值交回主流程，而不是只留在文件里。
 function Invoke-NextBazelClient {
     [CmdletBinding()]
     param(
@@ -671,7 +766,8 @@ function Invoke-NextBazelClient {
         [Parameter(Mandatory)][string]$DriveRoot,
         [Parameter(Mandatory)][int]$MinFreeGB,
         [Parameter(Mandatory)][string]$Stage,
-        [Parameter(Mandatory)][string]$OutputBase
+        [Parameter(Mandatory)][string]$OutputBase,
+        [Parameter(Mandatory)][string]$UserRoot
     )
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.UseShellExecute = $false
@@ -695,6 +791,12 @@ function Invoke-NextBazelClient {
     $errStream = [IO.File]::Create($errorPath)
     try {
         if (-not $process.Start()) { throw "Could not start Bazel for ${Stage}: $BazelProgram" }
+        # 起进程时记下启动时间；结束时核对它，不靠事后按 PID 重新找。
+        $clientStartTime = 0
+        try { $clientStartTime = Get-NextProcessStartTime $process } catch { $clientStartTime = 0 }
+        $stopped = $false
+        $serverStopped = $false
+        $serverStopMessage = $null
         $outCopy = $process.StandardOutput.BaseStream.CopyToAsync($outStream)
         $errCopy = $process.StandardError.BaseStream.CopyToAsync($errStream)
         $pollMilliseconds = [int][Math]::Max(100, $script:DiskCheckIntervalSeconds * 1000)
@@ -702,13 +804,21 @@ function Invoke-NextBazelClient {
             $free = Get-NextDiskFreeGB $DriveRoot
             if ($free -lt $MinFreeGB) {
                 $text = Format-NextDiskStopText $DriveRoot $free $MinFreeGB $Stage
-                Set-NextStopSignal $text
+                # 先记在内存里：主流程只看它，标记文件写不写得成都不影响停止和报错。
+                Set-NextStopReason $text
+                $stopped = $true
                 Write-Host "=== Disk low during ${Stage}: $text"
-                Stop-NextProcessTree $process.Id | Out-Null
-                Start-Sleep -Seconds $script:ServerKillGraceSeconds
-                if (Stop-NextBazelServer -OutputBase $OutputBase) {
-                    Write-Host '=== Bazel server was still running; stopped it by server.pid.txt'
+                # 立刻取消本轮客户端，再尽力写标记。
+                if (-not (Stop-NextProcessTree -Process $process -ExpectedStartTime $clientStartTime)) {
+                    if (-not $process.HasExited) { Write-Host "=== Could not stop the Bazel client (PID $($process.Id))." }
                 }
+                Write-NextStopMarker $text
+                Start-Sleep -Seconds $script:ServerKillGraceSeconds
+                $serverStop = Stop-NextBazelServer -OutputBase $OutputBase -UserRoot $UserRoot
+                $serverStopMessage = $serverStop.Message
+                if ($serverStopMessage) { Write-Host "=== $serverStopMessage" }
+                $serverStopped = [bool]$serverStop.Gone
+                if ($serverStopped) { $script:NextServerStopped = $true }
                 break
             }
         }
@@ -716,7 +826,13 @@ function Invoke-NextBazelClient {
         if (-not $process.HasExited) { throw "Bazel client $($process.Id) did not exit after it was stopped (${Stage})." }
         $outCopy.Wait(10000) | Out-Null
         $errCopy.Wait(10000) | Out-Null
-        return $process.ExitCode
+        return [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            Stopped = $stopped
+            StopReason = $script:NextStopReason
+            ServerStopped = $serverStopped
+            ServerStopMessage = $serverStopMessage
+        }
     } finally {
         $outStream.Dispose()
         $errStream.Dispose()
@@ -742,6 +858,7 @@ function Invoke-NextBazelPhases {
         [Parameter(Mandatory)][string]$DriveRoot,
         [Parameter(Mandatory)][int]$MinFreeGB,
         [Parameter(Mandatory)][string]$OutputBase,
+        [Parameter(Mandatory)][string]$UserRoot,
         [Parameter(Mandatory)][System.Collections.IDictionary]$Durations,
         [switch]$SkipTests
     )
@@ -753,16 +870,19 @@ function Invoke-NextBazelPhases {
         $log = Join-Path $LogDir "$($phase.Label).log"
         Write-Host "=== $($phase.Label) started, $([math]::Round((Get-NextDiskFreeGB $DriveRoot), 1)) GB free"
         $watch = [Diagnostics.Stopwatch]::StartNew()
-        $code = Invoke-NextBazelClient -BazelProgram $BazelProgram -Arguments ($StartupArguments + @($phase.Args)) `
+        $result = Invoke-NextBazelClient -BazelProgram $BazelProgram -Arguments ($StartupArguments + @($phase.Args)) `
             -LogPath $log -WorkingDirectory $WorkingDirectory -DriveRoot $DriveRoot -MinFreeGB $MinFreeGB `
-            -Stage $phase.Label -OutputBase $OutputBase
+            -Stage $phase.Label -OutputBase $OutputBase -UserRoot $UserRoot
+        $code = $result.ExitCode
         $watch.Stop()
         $Durations[$phase.Name] = [math]::Round($watch.Elapsed.TotalSeconds, 1)
         Write-Host "=== $($phase.Label) finished, exit $code, $([math]::Round($watch.Elapsed.TotalMinutes, 1)) min"
-        if (Test-NextStopSignal) {
+        if ($result.Stopped) {
             Write-Host "--- tail of $log"
             Get-Content -LiteralPath $log -Tail 40 | Write-Host
-            throw "Bazel phase $($phase.Label) was stopped by the disk watchdog: $(Get-NextStopSignalText)"
+            $message = "Bazel phase $($phase.Label) was stopped by the disk watchdog: $($result.StopReason)"
+            if (-not $result.ServerStopped -and $result.ServerStopMessage) { $message += " The Bazel server was not confirmed stopped: $($result.ServerStopMessage)" }
+            throw $message
         }
         if ($code -ne 0) {
             Write-Host "--- tail of $log"
@@ -779,16 +899,19 @@ function Invoke-NextBazelPhases {
         $log = Join-Path $LogDir '5-tests.log'
         Write-Host '=== Tests started'
         $watch = [Diagnostics.Stopwatch]::StartNew()
-        $code = Invoke-NextBazelClient -BazelProgram $BazelProgram -Arguments ($StartupArguments + $TestArguments) `
+        $result = Invoke-NextBazelClient -BazelProgram $BazelProgram -Arguments ($StartupArguments + $TestArguments) `
             -LogPath $log -WorkingDirectory $WorkingDirectory -DriveRoot $DriveRoot -MinFreeGB $MinFreeGB `
-            -Stage '5-tests' -OutputBase $OutputBase
+            -Stage '5-tests' -OutputBase $OutputBase -UserRoot $UserRoot
+        $code = $result.ExitCode
         $watch.Stop()
         $Durations['tests'] = [math]::Round($watch.Elapsed.TotalSeconds, 1)
         Write-Host "=== Tests finished, exit $code, $([math]::Round($watch.Elapsed.TotalMinutes, 1)) min"
-        if (Test-NextStopSignal) {
+        if ($result.Stopped) {
             Write-Host "--- tail of $log"
             Get-Content -LiteralPath $log -Tail 40 | Write-Host
-            throw "The tests were stopped by the disk watchdog: $(Get-NextStopSignalText)"
+            $message = "The tests were stopped by the disk watchdog: $($result.StopReason)"
+            if (-not $result.ServerStopped -and $result.ServerStopMessage) { $message += " The Bazel server was not confirmed stopped: $($result.ServerStopMessage)" }
+            throw $message
         }
         if ($code -ne 0) {
             Write-Host "--- tail of $log"
@@ -1025,7 +1148,8 @@ if ($MyInvocation.InvocationName -ne '.') {
         $phases = Get-NextBuildPhases $commonArgs $target
         Invoke-NextBazelPhases -BazelProgram $bazelProgram -StartupArguments $startupArgs -Phases $phases `
             -TestArguments (Get-NextTestArguments $commonArgs) -LogDir $logDir -WorkingDirectory $source `
-            -DriveRoot $driveRoot -MinFreeGB $MinFreeGB -OutputBase $bazelOutputBase -Durations $durations -SkipTests:$SkipTests
+            -DriveRoot $driveRoot -MinFreeGB $MinFreeGB -OutputBase $bazelOutputBase -UserRoot $bazelUserRoot `
+            -Durations $durations -SkipTests:$SkipTests
         if (Test-NextStopSignal) {
             throw "The disk watchdog stopped this run: $(Get-NextStopSignalText)"
         }
@@ -1090,6 +1214,11 @@ if ($MyInvocation.InvocationName -ne '.') {
             if ($null -eq $oldEnv[$key]) { Remove-Item -Path "Env:$key" -ErrorAction SilentlyContinue }
             else { Set-Item -Path "Env:$key" -Value $oldEnv[$key] }
         }
-        & $bazelProgram @startupArgs @(Get-NextShutdownArguments) *> $null
+        # 本轮已经被看门狗取消、服务端也已经结束时，shutdown 只会去等同一把命令锁，跳过它。
+        if (Test-NextShutdownNeeded) {
+            & $bazelProgram @startupArgs @(Get-NextShutdownArguments) *> $null
+        } else {
+            Write-Host '=== Skipping bazel shutdown: the disk watchdog already stopped this run and its server'
+        }
     }
 }

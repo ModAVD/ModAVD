@@ -93,7 +93,9 @@ artifact is read-only and uses the real layout: the root is `emulator\` and the 
 The disk watchdog is covered too: the fake Bazel can hang, free space is injected by a script block and the check
 interval is shortened, and the tests verify that the hung client and the server are stopped, that no later phase
 starts, that an old marker from a previous run does not affect this run, and that every phase still runs when the
-watchdog does not trigger.
+watchdog does not trigger. They also check that a failed marker write still stops the client and makes the script
+entry point exit non-zero with the disk reason in the error, and that a server record pointing at a process with
+the wrong identity is left alone while a matching one is stopped.
 
 ```powershell
 & (Join-Path $next 'test-build-next.ps1') -Work $buildWork
@@ -167,12 +169,19 @@ without touching your changes.
   things from the network. The script removes it when packaging, checks that every other ZIP entry is still there,
   and checks that no `android.exe` entry remains anywhere in the ZIP.
 - **The build fills the disk.** During the build and tests the script checks the `-OutputRoot` drive every 60
-  seconds. Below `-MinFreeGB` it writes this run's own `<OutputRoot>\logs\DISK-LOW.<run id>.txt`, stops the
-  running Bazel client command (with its child processes), and if the server is still running a few seconds
-  later stops it using `output-base\server\server.pid.txt`. Before every phase it checks this signal; once set,
-  no later phase starts and the script fails with the free space and threshold at that time. Markers belong to
-  one run: logs and markers from earlier runs are kept but do not affect the current run. A successful run
-  still shuts down the server separately; that is not part of the watchdog.
+  seconds. Below `-MinFreeGB` it first records the reason in memory (phase, free space, threshold, time) and
+  immediately stops the running Bazel client command (with its child processes, using the process object and
+  start time captured when it was started). Only then does it try to write this run's own
+  `<OutputRoot>\logs\DISK-LOW.<run id>.txt`; if that write fails it logs one line and changes neither the stop nor
+  the error message or the non-zero exit. If the server is still running a few seconds later, the script stops it
+  only when it can prove the process is this run's server: the executable must be under
+  `<OutputRoot>\bazel-user-root` and its start time must match `output-base\server\server.starttime`. If either
+  cannot be read or does not match, the process is left alone and the script says the identity could not be
+  confirmed. Before every phase it checks the in-memory stop state; once set, no later phase starts and the
+  script fails with the free space and threshold at that time. Markers belong to one run: logs and markers from
+  earlier runs are kept but do not affect the current run. A successful run still shuts down the server
+  separately; when this run was already stopped by the watchdog and its server is confirmed gone, that shutdown
+  is skipped so it cannot wait on the same command lock.
 
 ## Verify the build in stages
 
