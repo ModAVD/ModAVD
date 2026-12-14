@@ -10,6 +10,7 @@ The pre-release regression (end-to-end tests) lives in a separate repository, [M
 | Directory | What it does |
 | --- | --- |
 | [`build/`](build/) | `build-sdk.ps1`: incrementally builds `sdk-0.N.0` (`sdk-masN` up to 0.41) from the AOSP emulator source tree, records the commit of each repository at build time, installs the classic engine's `fishtank.exe` and checks its imports, and puts it into the execution bridge payload |
+| [`build/next/`](build/next/README.en.md) | `build-next.ps1`: the build script for the next-generation engine: replays the `patches/next/` series, builds the product ZIP with Bazel, runs the upstream unit tests, removes `android.exe` and writes the self-built marker; also the AOSP local manifest and checkout checks ([#299](https://github.com/ModAVD/ModAVD/issues/299), [#576](https://github.com/ModAVD/ModAVD/issues/576)), separate from the current build and release process |
 | [`gate/`](gate/README.en.md) | `stage-payload.ps1`: checks the pinned hashes of the three arm64 execution bridge payload files and of the launch prefetch guest program, and puts them into the SDK tree |
 | [`installer/`](installer/README.md) | `build-installer.ps1`: builds the Inno Setup installer `ModAVD-<version>-win-x64-setup.exe` from the release zip (not yet part of the release flow) |
 | [`pubrel/`](pubrel/README.en.md) | `release.ps1`: assembles the package, exports and replays patches, builds the source bundle and the Release notes, runs the privacy scan, and can optionally create a GitHub draft |
