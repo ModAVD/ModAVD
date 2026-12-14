@@ -43,6 +43,7 @@ arm64 执行桥的三个载荷文件（`emulator/resources/modavd/`）不是 AOS
 | 输入 | 是什么、从哪来 |
 | --- | --- |
 | SDK（`-Sdk`） | `build-sdk.ps1` 编出的 `sdk-0.N.0`（旧构建是 `sdk-masN`），带 `build-info.json` |
+| 新引擎（`-NextEngine` / `-NextEngineManifest`） | 可选，两个一起给：新引擎的成品 `sdk-repo-windows-emulator-developer.zip` 和旁边的 `build-next-manifest.json`。ZIP 的大小和 SHA-256 要和清单一致；清单不能是对照构建（`stockOnly`），每一组都要回放过（`replayed`），补丁系列（目录、基线提交、补丁数、回放后的树）要和本仓库 `patches/series.json` 的 `next/` 组逐项一致；`emulator/` 这一层解到 `sdk\emulator\engine-next\`，标记文件 `modavd-engine.json` 的版本要是这一版 |
 | 源码树（`EmuSrc`） | 编这个 SDK 的 AOSP 模拟器源码树。补丁从 `build-info.json` 记的提交导出，变了的源项目从这里 `git archive` |
 | 源码基准（`Baseline`） | 没变的源码归档直接复用，逐个核对 `config/mas30.SHA256SUMS.txt` 里冻结的哈希。可以用 mas30 Release 的源码包做：`ModAVD-37.2.10-mas30-sources.zip` 里那个文件夹的内容放进 `<Baseline>\source\`，仓库里的 `release/37.2.10-mas30.sources.SHA256SUMS.txt` 复制成 `<Baseline>\SHA256SUMS-sources.txt`（这个做法按代码推出，还没照着从头做过一遍） |
 | 说明和许可证（`LicensePackage`） | 已审核的 `LICENSES\`（`NOTICE.txt`、`NOTICE.csv`、各许可证全文）。预检要求 `LICENSES\AGPL-3.0.txt` 在，且换行统一成 LF 后的 SHA-256 是 `release_tools.py` 的 `AGPL_SHA256`（就是 `package/LICENSE`），否则停。目前只在维护者本机 |
@@ -133,7 +134,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.
 | `merge-prep` | 等这些 PR 的检查过了，合并提交合（`gh pr merge --merge --match-head-commit`）；被权限或规则拦下就停，把命令交给人 |
 | `artifacts` | 每个这一版重发的组件出产物：管理器在发版分支头上本机 `build.ps1` + `mkzip`；截图库取那个提交的 `ci.yml`（`windows-libs` 产物，Linux、macOS 库的哈希从 posix 两个任务的日志取），要的任务没成功就 `gh run rerun --failed` 一次，还不行停下说是哪个任务（macOS 排不到编译机时可以 `-SkipExtrasAsset libmodavd_extras.dylib`，这一版不带它，清单写进 `SkipAssets`）；输入法用本机配置 `ImeKeyStore`、`ImeKeyAlias`、`ImeKeyPassFile` 调 `release-local.ps1 -SignOnly` 正式签名，没配就停。发版分支头上的 `release/<版本>.SHA256SUMS.txt` 和这次的产物不一样（或还没有）就在发版分支头上开 `release-files/<版本>` 写校验表和 `component-notes` 的说明、同步共享脚本，开 PR、等检查、合。之后只改了 `release/` 的提交，产物沿用 |
 | `changelog` | 在 `<WorkRoot>\ModAVD`（ModAVD 的 worktree，分支 `release-prep/<版本>`，从 upstream 的 `release/<X>.<Y>`，没有就从 main 头）跑 `collect-changelog.ps1`；输入法重签了就把哈希钉进 `config/components.SHA256SUMS.txt`；提交 |
-| `package` | 先核对桌面源码提交、APK 文件名和哈希，再用这个 worktree 的 `release.ps1` 打包，输出 `<WorkRoot>\package\<构建>-v<版本>`。输入（worktree 里 `package/`、`bridge/`、`prefetch/`、`scripts/`、`tools/pubrel/` 的树、组件发版分支头和 tag、各产物和 SDK 的哈希、许可证包 `LICENSES\` 下所有文件的内容和源码基准的 `SHA256SUMS-sources.txt`、社区版管理器）记成指纹：没变就不重打，任何一项变了（比如组件发版分支上改了更新说明）就重打，后面跟着重拼 |
+| `package` | 先核对桌面源码提交、APK 文件名和哈希，再用这个 worktree 的 `release.ps1` 打包，输出 `<WorkRoot>\package\<构建>-v<版本>`。输入（worktree 里 `package/`、`bridge/`、`prefetch/`、`scripts/`、`tools/pubrel/` 的树、组件发版分支头和 tag、各产物和 SDK 的哈希、带没带新引擎和它成品 ZIP 与清单 JSON 的 SHA-256、`patches/series.json` 的 `next/` 组（目录、基线提交、补丁数、回放后的树）、经典引擎成品里有没有窗口程序 `fishtank.exe` 和它的实际 SHA-256、许可证包 `LICENSES\` 下所有文件的内容、源码基准的 `SHA256SUMS-sources.txt`、社区版管理器）记成指纹：没变就不重打，任何一项变了（比如组件发版分支上改了更新说明，或者换了新引擎的成品、改了它的补丁计划）就重打，后面跟着重拼。真要沿用旧包时，带新引擎的还会拿成品清单和当前 `patches/series.json` 的 `next/` 组再对一遍（和打包时同一个校验），对不上就不沿用、重打并说明原因。`-NextEngine` 和 `-NextEngineManifest` 只给一个、或给了的路径不在，在这里之前就停 |
 | `replay` | 本机配置 `SrcRoot` 下三个没有 remote 的源码仓库：新补丁目录从基准 `git am`，沿用的指上一版分支头；打 `v<版本>`；逐提交核树（对 `EmuSrc` 里编译时的提交）、最后的树、`Co-authored-by`、超过 100 MB 的文件 |
 | `issues` | 带 `0-pending-release` 的 issue 逐个从时间线找修它的、已合的 PR（ModAVD 和四个组件仓库，标题以「发版」开头的不算），找不到就在新补丁目录的提交说明里找 `ModAVD/ModAVD#N`；都找不到就停，写进 `-IssuesFile`（`@{ Issues = @( @{ Issue = 431; Prs = @(); Kind = 'keep'; Note = '…' } ) }`）再跑。写发布清单 `<WorkRoot>\publish-<版本>.psd1` |
 | `release-commit` | 打包带出的改动（`manifests/`、收录的 `incoming/`）一个提交；补丁系列、`BASE.md`、`release/<版本>.*`（含 `release-pr.ps1` 生成的 `issues.json`）一个提交。`BASE.md` 里有「发布前填写」就停：在 worktree 里写好（不用提交）再跑，写过的不会被盖掉 |
@@ -182,6 +183,7 @@ KernelSU 模块不在包里（管理器启用 KernelSU 时在线下载），包�
 | 参数 | 用途 |
 | --- | --- |
 | `-Build` / `-Sdk` | 必填，构建号 `0.N`（0.42 起；旧构建 `masNN`，mas32 及更早的只能重新打包）、SDK 根目录；检查 `Pkg.BuildId`（`0.N.0` 或 `mas-NN`），`Pkg.Revision` 记为上游版本 |
+| `-NextEngine` / `-NextEngineManifest` | 可选的新引擎成品 ZIP 和它的构建清单 JSON（`build-next-manifest.json`），两个一起给或者都不给，给了的路径必须存在。给了就核对大小、SHA-256、没有 `android.exe`、不是对照构建（`stockOnly`）、每组都回放过（`replayed`）、补丁系列和本仓库 `patches/series.json` 的 `next/` 组一致、标记文件的版本和哈希，放进 `sdk\emulator\engine-next\`，并在清单里记下版本、基线提交和补丁系列 |
 | `-Version` | 公开版本号 `X.Y.Z`，要比 `changelog.json` 里已有的都新；不给就按上一版算（见「版本号」）。输出目录 `<构建号>-v<版本>`（`0.42.0-v0.42.0`、`mas40-v0.41.0`）。给了就不再用 `-Patch` |
 | `-KernelsuRepo` | ModAVDKernelSU 的克隆（`KernelsuRepo`）；管理器带 KernelSU 钉值时要有，先 `git fetch upstream --tags` |
 | `-Patch` | 只给 `masN` 的旧构建用（0.40 及以前的旧规矩）：默认 0，只重新打包时加一，版本变成 `0.<N>.<P>`，输出目录 `<构建号>-pP` |
@@ -243,6 +245,7 @@ pwsh -NoProfile -File tools/pubrel/release-pr.ps1 -PlanFile <清单.psd1> -BodyF
   - 发版克隆里已经是加过这一版的（重跑一遍），不会重复加。`logs/patch-dirs.json` 记每个仓库这一版用哪个目录、是不是新的。
 
 `config/sdk-inventory.csv` 是审核过的包装政策：目前 SDK 文件集固定，移除 103 个文件。新 SDK 增减文件会停止，需先审核并更新政策。
+`config/sdk-inventory-optional.csv` 是可选组的清单：基础清单不变，每个组要么全有要么全没有，半套会停止。现在只有 `window` 组（经典引擎成品带了窗口程序 `fishtank.exe` 时才带）。新引擎从它自己的 ZIP 解出来，文件列表以成品的 `build-next-manifest.json` 和标记文件为准，不在这份清单里；清单里的补丁系列要和 `patches/series.json` 的 `next/` 组一致，对照构建（`stockOnly`）和没回放的组都不收。
 其中 `resources/modavd/` 三行是我们自研的 arm64 执行桥载荷（AGPL-3.0-or-later），由 `tools/gate/stage-payload.ps1` 放进 SDK 树；
 它们在 `sdk/emulator` 下面，所以内测「只发 `sdk\emulator`」那条规矩不用改。包里的 `tools/modavd-bridge.ps1`（装 / 卸 / 核对执行桥）
 按提交从发版克隆的 `package/` 取原字节（那边 `package/** -text`，存的就是包里的字节）。0.38.1 及更早的包里还有三个 .bat 和
@@ -263,6 +266,7 @@ NOTICE.txt 里每个 `(package root)` 文件都要在包里。以后往包里加
 时间戳、属主沿用 `git archive`，根目录两个文件取各仓库提交时间的最大值。`ModAVDLauncher/` 按固定提交归档，采用 MIT 许可。`SOURCES.txt` 第 6 节列出各部分的版本和提交。
 `LICENSE`、`NOTICE` 有没提交的改动时预检就停。随包脚本本身就是源码，随主包原样发出，不进这个归档。
 带 `-InstallerApk` 时，源码总包另附第三方应用组件 InstallerX-Revived 26.09（GPL-3.0-only）的 `git archive` 归档 `InstallerX-Revived-26.09-816ea54141c4.tar.xz`，记入 `SOURCES.txt` 第 7 节。
+带新引擎时，`SOURCES.txt` 第 8 节记下它的版本、基线提交、补丁系列和成品哈希。新引擎的源码归档还没有随包提供：源码树、补丁目录和公开仓库要由维护者确定（ModAVD/ModAVD#576）。
 
 自研部分（管理器和命令行、执行桥、宿主输入法、随包脚本）按 AGPL-3.0-or-later 发布，公开位置：
 管理器 https://github.com/ModAVD/ModAVDManager，输入法 https://github.com/ModAVD/ModAVDHostIME，随包脚本（装执行桥的 `modavd-bridge.ps1`）https://github.com/ModAVD/ModAVD/tree/main/package，

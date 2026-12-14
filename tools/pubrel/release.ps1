@@ -5,6 +5,10 @@ param(
     # (Pkg.BuildId=0.N.0); release_tools.py refuses 0.N up to 0.41
     [Parameter(Mandatory)][ValidatePattern('^(mas[1-9][0-9]*|(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.0)?)$')][string]$Build,
     [Parameter(Mandatory)][string]$Sdk,
+    # optional new engine (ModAVD#576): the built sdk-repo-windows-emulator-developer.zip and the
+    # build-next-manifest.json next to it. Both or neither; without them the package has no engine-next.
+    [string]$NextEngine,
+    [string]$NextEngineManifest,
     [ValidateRange(0, 999)][int]$Patch = 0,
     # public version X.Y.Z, counted on its own since 0.41 (the build is only recorded next to it); with it -Patch is
     # left out. Without it (ModAVD#341) the tools work it out from the newest ModAVD release tag: the emulator rebuilt
@@ -113,6 +117,12 @@ if (-not $givenVersion -and -not $Patch -and -not $Build.StartsWith('mas')) {
     Write-Host "版本号：$givenVersion（按上一版和 -Build $Build 算的；要别的就给 -Version）"
 }
 $versionArgs = @(if ($givenVersion) { '--version', $givenVersion })
+# 新引擎是可选的：成品 ZIP 和它的清单 JSON 一起给，或者都不给；给了的路径必须存在
+if ([bool]$NextEngine -ne [bool]$NextEngineManifest) { throw '-NextEngine 和 -NextEngineManifest 要一起给：成品 ZIP 和它的 build-next-manifest.json' }
+foreach ($pair in @(@('NextEngine', $NextEngine), @('NextEngineManifest', $NextEngineManifest))) {
+    if ($pair[1] -and -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { throw "$($pair[0]) 指的文件不存在：$($pair[1])" }
+}
+$engineArgs = @(if ($NextEngine) { '--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest })
 $version = if ($givenVersion) { $givenVersion } else { "$major.$number.$Patch" }
 # 发版分支按公开版本号的前两位：0.41.x 在 release/0.41
 $releaseBranch = 'release/' + (($version -split '\.')[0..1] -join '.')
@@ -232,7 +242,7 @@ $public = @('--repository', $Repository, '--manager', $Manager, '--manager-repo'
 # 建草稿的那一轮只收已经打了 tag 的组件
 $tagArgs = @(if ($DraftRelease) { '--require-tags' })
 Run-Python (@('preflight') + $tagArgs + @('--build', $Build, '--sdk', $Sdk, '--snapshot', $Snapshot, '--min-free-gb', $MinFreeGB,
-    '--baseline', $Baseline, '--package', $Package, '--apk', $Apk, '--output', $out) + $public + $componentArgs + $parkArgs + $texts)
+    '--baseline', $Baseline, '--package', $Package, '--apk', $Apk, '--output', $out) + $public + $componentArgs + $engineArgs + $parkArgs + $texts)
 if (Test-Path -LiteralPath $out) {
     if (-not $Force) { throw "输出已存在：$out（-Force 只清理本脚本创建并标记的同名输出目录）" }
     # Reject junctions/symlinks at every level; validate the ownership marker and exact path before Remove-Item.
@@ -244,7 +254,7 @@ Run-Python @('own', '--output', $out, '--build', $Build)
 $common = @('--output', $out)
 Step 1 '组装 release 目录并写清单（管理器取它的 Release 包，随包脚本取 ModAVD 的 package/）' {
     Run-Python (@('assemble') + $tagArgs + $common + $texts + $public + @('--build', $Build, '--sdk', $Sdk, '--snapshot', $Snapshot,
-        '--package', $Package, '--apk', $Apk) + $componentArgs)
+        '--package', $Package, '--apk', $Apk) + $componentArgs + $engineArgs)
 }
 # 主包带平台（以后可能有 linux-x64），源码包不带；和 release_tools.py 的 PLATFORM 一致
 $name = "ModAVD-$version-win-x64"

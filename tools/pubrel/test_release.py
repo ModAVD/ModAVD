@@ -623,6 +623,240 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 checks.check_manifest(tree)
 
+    def engine_artifact(self, root, version="0.50.0", files=None, marker=None, with_marker=True,
+                        groups=None, stock_only=False):
+        """A small stand-in for the new engine's built ZIP (the emulator/ layer) and its build-next-manifest.json.
+        Its groups are this checkout's planned next/ series unless `groups` gives others."""
+        files = {"emulator.exe": b"next-emulator", "bin/qemu-system-x86_64.exe": b"next-qemu",
+                 "lib/extra.dll": b"extra"} if files is None else dict(files)
+        if marker is None:
+            marker = {"version": version, "base_commit": "b" * 40,
+                      "sha256": {n: hashlib.sha256(d).hexdigest() for n, d in files.items() if n in release.ENGINE_MARKER_FILES}}
+        entries = dict(files)
+        if with_marker:
+            entries[release.ENGINE_MARKER] = json.dumps(marker).encode()
+        zip_name = "sdk-repo-windows-emulator-developer.zip"
+        archive = root / zip_name
+        with zipfile.ZipFile(archive, "w") as z:
+            for name, data in entries.items():
+                z.writestr("emulator/" + name, data)
+        if groups is None:
+            groups = [{**g, "replayed": True} for g in release.next_series()]
+        manifest = {"schema": 1, "engine": "emu-main-next", "stockOnly": stock_only, "groups": groups,
+                    "artifact": {"name": zip_name, "size": archive.stat().st_size, "sha256": release.sha(archive),
+                                 "removedEntries": ["bin/android.exe"],
+                                 "marker": {"path": "emulator/" + release.ENGINE_MARKER, "version": version}}}
+        path = root / "build-next-manifest.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return archive, path
+
+    def sdk_fixture(self, root, window=False):
+        """A tiny classic engine tree and the policy files that describe it (one optional window group)."""
+        sdk = root / "sdk"
+        files = {"emulator.exe": b"classic", "lib/x.dll": b"x", "resources/modavd/libmodavd_bridge.so": b"bridge"}
+        if window:
+            files["fishtank.exe"] = b"window"
+        for rel, data in files.items():
+            (sdk / rel).parent.mkdir(parents=True, exist_ok=True)
+            (sdk / rel).write_bytes(data)
+        payload = root / "payload.SHA256SUMS.txt"
+        payload.write_text(hashlib.sha256(b"bridge").hexdigest() + "  resources/modavd/libmodavd_bridge.so\n", encoding="utf-8")
+        inventory = root / "inventory.csv"
+        inventory.write_text('"文件","结论"\n' + "".join(f'"{n}","可以发"\n' for n in
+                                                       ["emulator.exe", "lib/x.dll", "resources/modavd/libmodavd_bridge.so"]),
+                             encoding="utf-8-sig")
+        optional = root / "optional.csv"
+        optional.write_text('"组","文件","结论"\n"window","fishtank.exe","可以发"\n', encoding="utf-8-sig")
+        return sdk, inventory, optional, payload
+
+    def test_optional_groups_absent_or_complete(self):
+        root = self.folder()
+        sdk, inventory, optional, payload = self.sdk_fixture(root)
+        dest = root / "release"
+        removed, meta = release.copy_sdk(sdk, dest, "0.50.0", inventory=inventory,
+                                         optional_inventory=optional, payload_sums=payload)
+        self.assertEqual((removed, meta), ([], {}))
+        self.assertEqual(sorted(p.relative_to(dest / "sdk/emulator").as_posix()
+                                for p in (dest / "sdk/emulator").rglob("*") if p.is_file()),
+                         ["emulator.exe", "lib/x.dll", "resources/modavd/libmodavd_bridge.so"])
+        # the window program is an optional group: present, it is copied and recorded
+        (sdk / "fishtank.exe").write_bytes(b"window")
+        dest = root / "release-window"
+        removed, meta = release.copy_sdk(sdk, dest, "0.50.0", inventory=inventory,
+                                         optional_inventory=optional, payload_sums=payload)
+        self.assertEqual(meta["window"], {"file": "fishtank.exe", "size": 6,
+                                          "sha256": hashlib.sha256(b"window").hexdigest()})
+        self.assertEqual((dest / "sdk/emulator/fishtank.exe").read_bytes(), b"window")
+        # the new engine goes in with its ZIP, and only with it
+        archive, manifest = self.engine_artifact(root)
+        dest = root / "release-engine"
+        removed, meta = release.copy_sdk(sdk, dest, "0.50.0", next_engine=archive, next_engine_manifest=manifest,
+                                         inventory=inventory, optional_inventory=optional, payload_sums=payload)
+        self.assertEqual(meta["engine_next"]["version"], "0.50.0")
+        self.assertTrue((dest / "sdk/emulator/engine-next/emulator.exe").is_file())
+        with self.assertRaisesRegex(ValueError, "go together"):
+            release.copy_sdk(sdk, root / "release-half", "0.50.0", next_engine=archive,
+                             inventory=inventory, optional_inventory=optional, payload_sums=payload)
+        self.assertFalse((root / "release-half/sdk/emulator/engine-next").exists())
+
+    def test_optional_group_half_set_is_rejected(self):
+        root = self.folder()
+        sdk, inventory, optional, payload = self.sdk_fixture(root, window=True)
+        optional.write_text('"组","文件","结论"\n"window","fishtank.exe","可以发"\n'
+                            '"window","fishtank-helper.dll","可以发"\n', encoding="utf-8-sig")
+        with self.assertRaisesRegex(ValueError, "optional group window is incomplete"):
+            release.copy_sdk(sdk, root / "release", "0.50.0", inventory=inventory,
+                             optional_inventory=optional, payload_sums=payload)
+        # a file outside the policy is still an error
+        with self.assertRaisesRegex(ValueError, "inventory changed"):
+            release.check_inventory({"emulator.exe", "other.exe"}, {"emulator.exe"}, {})
+
+    def test_new_engine_zip_is_checked_and_extracted(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root)
+        info = release.next_engine_info(archive, manifest, "0.50.0")
+        self.assertEqual(info["version"], "0.50.0")
+        self.assertEqual(info["base_commit"], "b" * 40)
+        self.assertEqual(info["series"], release.next_series())
+        sources = release.engine_next_sources_text(info)
+        self.assertIn("基线提交 " + "b" * 40, sources)
+        self.assertIn(info["series"][0]["dir"], sources)
+        emulator = root / "release/sdk/emulator"
+        release.place_next_engine(archive, manifest, "0.50.0", emulator)
+        target = emulator / "engine-next"
+        self.assertEqual((target / "emulator.exe").read_bytes(), b"next-emulator")
+        self.assertEqual((target / "bin/qemu-system-x86_64.exe").read_bytes(), b"next-qemu")
+        self.assertTrue((target / release.ENGINE_MARKER).is_file())
+
+    def test_new_engine_zip_hash_must_match_the_manifest(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root)
+        data = release.load(manifest)
+        data["artifact"]["size"] += 1
+        release.save(manifest, data)
+        with self.assertRaisesRegex(ValueError, "bytes, the build manifest says"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+        data["artifact"]["size"] -= 1
+        data["artifact"]["sha256"] = "0" * 64
+        release.save(manifest, data)
+        with self.assertRaisesRegex(ValueError, "SHA-256 .* differs"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_new_engine_rejects_android_exe_at_any_level(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root, files={"emulator.exe": b"e", "bin/qemu-system-x86_64.exe": b"q",
+                                                              "bin/android.exe": b"hub"})
+        with self.assertRaisesRegex(ValueError, "android.exe"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_new_engine_marker_must_name_its_files_with_their_hashes(self):
+        root = self.folder()
+        files = {"emulator.exe": b"e", "bin/qemu-system-x86_64.exe": b"q"}
+        good = {n: hashlib.sha256(d).hexdigest() for n, d in files.items()}
+        for marker, pattern in [({"version": "0.50.0", "base_commit": "b" * 40, "sha256": {"emulator.exe": good["emulator.exe"]}},
+                                 "bin/qemu-system-x86_64.exe"),
+                                ({"version": "0.50.0", "base_commit": "b" * 40,
+                                  "sha256": {**good, "bin/qemu-system-x86_64.exe": "0" * 64}}, "differs from the marker"),
+                                ({"version": "0.50.0", "base_commit": "b" * 40,
+                                  "sha256": {**good, "emulator.exe": "A" * 64}}, "lowercase SHA-256")]:
+            archive, manifest = self.engine_artifact(root, files=files, marker=marker)
+            with self.assertRaisesRegex(ValueError, pattern):
+                release.next_engine_info(archive, manifest, "0.50.0")
+        # no marker at all is a half set
+        archive, manifest = self.engine_artifact(root, files=files, with_marker=False)
+        with self.assertRaisesRegex(ValueError, "no modavd-engine.json marker"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_new_engine_marker_version_must_be_this_release(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root, version="0.49.0")
+        with self.assertRaisesRegex(ValueError, "not this package's 0.50.0"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_new_engine_rejects_the_stock_only_control_build(self):
+        """-StockOnly builds the unpatched upstream engine with a correct ZIP and marker: it must not ship."""
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root, stock_only=True)
+        with self.assertRaisesRegex(ValueError, "stock-only control build"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+        data = release.load(manifest)
+        data["stockOnly"] = "false"
+        release.save(manifest, data)
+        with self.assertRaisesRegex(ValueError, "stockOnly must be true or false"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_new_engine_rejects_a_group_that_was_not_replayed(self):
+        root = self.folder()
+        planned = release.next_series()
+        for groups in ([{**g, "replayed": False} for g in planned], planned):
+            archive, manifest = self.engine_artifact(root, groups=groups)
+            with self.assertRaisesRegex(ValueError, "was not replayed"):
+                release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_new_engine_series_must_be_the_planned_next_series(self):
+        """A correct ZIP hash is not enough: the groups recorded by the build must be patches/series.json's next/ ones."""
+        root = self.folder()
+        planned = release.next_series()
+        for field, value in [("dir", "next/other"), ("base", "0" * 40),
+                             ("patches", int(planned[0]["patches"]) + 1), ("tree", "0" * 40)]:
+            groups = [{**g, "replayed": True} for g in planned]
+            groups[0][field] = value
+            archive, manifest = self.engine_artifact(root, groups=groups)
+            with self.assertRaisesRegex(ValueError, "does not match this repository's", msg=field):
+                release.next_engine_info(archive, manifest, "0.50.0")
+        # a group nobody planned, and a planned group left out
+        for groups in (planned + [{**planned[0], "dir": "next/unplanned"}], planned[1:]):
+            archive, manifest = self.engine_artifact(root, groups=[{**g, "replayed": True} for g in groups])
+            with self.assertRaisesRegex(ValueError, "does not match this repository's"):
+                release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_next_engine_series_check_alone(self):
+        """The release chain's reuse check compares only the build manifest's groups with the plan, without the ZIP."""
+        root = self.folder()
+        (root / "patches").mkdir()
+        row = {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": "a" * 40, "count": 5, "tree": "b" * 40}
+        release.save(root / "patches/series.json", [{"dir": "qemu/0.50.0", "repo": "external/qemu", "base": "a" * 40,
+                                                    "count": 9, "tree": "a" * 40}, row])
+        manifest = root / "build-next-manifest.json"
+        args = SimpleNamespace(next_engine_manifest=str(manifest), repository=str(root))
+        group = {k: row[k] for k in ("dir", "repo", "base", "tree")}
+        for groups, ok in [([{**group, "patches": 5, "replayed": True}], True),
+                           ([{**group, "patches": 6, "replayed": True}], False),
+                           ([{**group, "patches": 5, "tree": "c" * 40, "replayed": True}], False),
+                           ([{**group, "patches": 5, "replayed": False}], False),
+                           ([], False)]:
+            manifest.write_text(json.dumps({"groups": groups}), encoding="utf-8")
+            if ok:
+                release.next_engine_series(args)
+            else:
+                with self.assertRaises(ValueError, msg=groups):
+                    release.next_engine_series(args)
+        manifest.write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "not a JSON object"):
+            release.next_engine_series(args)
+
+    def test_manifest_records_optional_groups_only_when_present(self):
+        path = self.folder()
+        tree = self.package(path)
+        self.assertEqual(set(checks.check_manifest(tree)),
+                         {"schema", "version", "build", "upstream", "platform", "min_automas", "files"})
+        data = release.load(path / "snapshot.json")
+        data["engine_next"] = {"version": "0.50.0", "base_commit": "b" * 40,
+                               "series": [{"repo": "hardware/generic/goldfish", "dir": "next/goldfish/17124834",
+                                           "base": "e" * 40, "patches": 5, "tree": "f" * 40}],
+                               "artifact": {"name": "sdk-repo-windows-emulator-developer.zip", "size": 1, "sha256": "c" * 64}}
+        data["window"] = {"file": "fishtank.exe", "size": 1, "sha256": "d" * 64}
+        release.write_manifest(tree, data)
+        got = checks.check_manifest(tree)
+        self.assertEqual((got["engine_next"], got["window"]), (data["engine_next"], data["window"]))
+        for bad in [{"engine_next": {"version": "0.50.0"}},
+                    {"engine_next": {**data["engine_next"], "version": "v0.50.0"}},
+                    {"engine_next": {**data["engine_next"], "base_commit": "B" * 40}},
+                    {"window": "fishtank.exe"}, {"window": {}}, {"unknown": {}}]:
+            release.save(tree / release.MANIFEST, {**got, **bad})
+            with self.assertRaises(ValueError, msg=bad):
+                checks.check_manifest(tree)
+
     def test_components_are_pinned_and_complete(self):
         path = self.folder()
         launcher = path / "com.modavd.applist_2.apk"
@@ -3228,7 +3462,7 @@ class ChainRelease(unittest.TestCase):
             self.assertNotEqual(got["base"], got[name], name)
 
     @unittest.skipUnless(PWSH, "needs pwsh")
-    def test_package_fingerprint_follows_license_package_and_baseline_sums(self):
+    def test_package_fingerprint_follows_license_and_baseline(self):
         root = self.folder()
         sdk = root / "sdk"
         (sdk).mkdir()
@@ -3263,19 +3497,230 @@ Show 'unset'
         self.assertEqual(len(set(got.values())), 5, out)
         self.assertIn(f"[{hashlib.sha256(b"sums\n").hexdigest()}]", out.split("first ")[1].splitlines()[0])
 
+    @unittest.skipUnless(PWSH, "needs pwsh")
+    def test_package_fingerprint_follows_optional_groups(self):
+        """Carrying the new engine (and which ZIP/manifest) and the window program (present or not, which file)
+        all change the fingerprint; the same inputs keep it. With the new engine, the planned next/ series is
+        an input too: another patch or another replayed tree changes the fingerprint."""
+        root = self.folder()
+        sdk = root / "sdk"
+        (sdk / "emulator").mkdir(parents=True)
+        (sdk / "build-info.json").write_text("{}", encoding="utf-8")
+        engine, other = root / "engine.zip", root / "other.zip"
+        engine.write_bytes(b"engine")
+        other.write_bytes(b"other")
+        manifest = root / "build-next-manifest.json"
+        manifest.write_text("{}", encoding="utf-8")
+        window = sdk / "emulator/fishtank.exe"
+        wt = root / "wt"
+        (wt / "patches").mkdir(parents=True)
+        series = wt / "patches/series.json"
+        rules = root / "rules.json"
+        rules.write_text('{"rules": {}}\n', encoding="utf-8")
+        text = self.ps_functions("release-chain.ps1", "Sha", "Get-NextSeriesKey", "Get-PackageFingerprint") + f"""
+$Utf8 = [Text.UTF8Encoding]::new($false); $BuildFull = '0.50.0'; $Version = '0.50.0'; $Sdk = '{sdk}'; $Wt = '{wt}'
+$Components = [ordered]@{{ manager = @{{ Repo = 'm' }} }}; $KernelsuRepo = 'k'; $InstallerApk = ''; $CommunityManager = ''
+$LicensePackage = ''; $Baseline = ''; $PrivateRules = '{rules}'; $NextEngine = ''; $NextEngineManifest = ''
+function Try-Git {{ '' }}
+function Get-LatestTag {{ 'v0.49.0' }}
+$files = @{{ Launcher = [pscustomobject]@{{ commit = 'c'; filename = 'f.apk'; sha256 = 's' }} }}
+function F($v) {{ if ("$v") {{ "$v" }} else {{ '-' }} }}
+function Show([string]$n) {{ $r = Get-PackageFingerprint $files; "$n $($r.hash) $($r.inputs['next-engine']) $($r.inputs['window:fishtank']) $(F $r.inputs['file:NextEngine']) $(F $r.inputs['file:fishtank.exe'])" }}
+function WriteSeries([string]$count, [string]$tree) {{
+    $base = 'a' * 40
+    $rows = '[{{"dir":"qemu/0.50.0","base":"' + $base + '","count":9,"tree":"' + $base + '"}},{{"dir":"next/goldfish/1","base":"' + $base + '","count":' + $count + ',"tree":"' + $tree + '"}}]'
+    [IO.File]::WriteAllText('{series}', $rows)
+}}
+Show 'none'
+Show 'none-again'
+# inputs outside this PR's optional parts do not move the fingerprint: another SDK file (not the window
+# program) and the privacy rules file are not inputs, as on mainline
+[IO.File]::WriteAllText('{sdk / "emulator/other.bin"}', 'other')
+Show 'sdk-other'
+[IO.File]::WriteAllText('{rules}', '{{"rules": {{"x": 1}}}}')
+Show 'rules-edited'
+[IO.File]::WriteAllText('{window}', 'window')
+Show 'window'
+[IO.File]::WriteAllText('{window}', 'window 2')
+Show 'window-changed'
+Remove-Item -LiteralPath '{window}'
+Show 'window-removed'
+$NextEngine = '{engine}'; $NextEngineManifest = '{manifest}'
+WriteSeries 5 ('b' * 40)
+Show 'engine'
+WriteSeries 6 ('b' * 40)
+Show 'series-patch'
+WriteSeries 6 ('c' * 40)
+Show 'series-tree'
+WriteSeries 5 ('b' * 40)
+Show 'series-back'
+$NextEngine = '{other}'
+Show 'engine-changed'
+[IO.File]::WriteAllText('{manifest}', '{{}} ')
+Show 'manifest-changed'
+$NextEngine = ''; $NextEngineManifest = ''
+Show 'no-engine-after-series'
+"""
+        code, out = self.pwsh_script(text)
+        self.assertEqual(code, 0, out)
+        names = ("none", "none-again", "sdk-other", "rules-edited", "window", "window-changed", "window-removed",
+                 "engine", "series-patch", "series-tree", "series-back", "engine-changed", "manifest-changed",
+                 "no-engine-after-series")
+        rows = {p[0]: p for p in (line.split() for line in out.splitlines())
+                if len(p) == 6 and p[0] in names and re.fullmatch(r"[0-9a-f]{64}", p[1])}
+        self.assertEqual(sorted(rows), sorted(names), out)
+        fp = {k: v[1] for k, v in rows.items()}
+        self.assertEqual(fp["none"], fp["none-again"])
+        self.assertEqual(fp["none"], fp["sdk-other"])
+        self.assertEqual(fp["none"], fp["rules-edited"])
+        self.assertEqual(fp["none"], fp["window-removed"])
+        self.assertEqual(fp["none"], fp["no-engine-after-series"])
+        self.assertEqual(len({fp["none"], fp["window"], fp["window-changed"]}), 3, out)
+        self.assertEqual(len({fp["none"], fp["engine"], fp["engine-changed"], fp["manifest-changed"]}), 4, out)
+        self.assertEqual(fp["engine"], fp["series-back"])
+        self.assertNotEqual(fp["engine"], fp["series-patch"], out)
+        self.assertNotEqual(fp["engine"], fp["series-tree"], out)
+        flags = {k: (v[2], v[3]) for k, v in rows.items()}
+        self.assertEqual(flags["none"], ("False", "False"))
+        self.assertEqual(flags["window"], ("False", "True"))
+        self.assertEqual(flags["engine"], ("True", "False"))
+        self.assertEqual(rows["window"][5], hashlib.sha256(b"window").hexdigest())
+        self.assertEqual(rows["window-changed"][5], hashlib.sha256(b"window 2").hexdigest())
+        self.assertEqual(rows["engine"][4], hashlib.sha256(b"engine").hexdigest())
+        self.assertEqual(rows["engine-changed"][4], hashlib.sha256(b"other").hexdigest())
+
+    @unittest.skipUnless(PWSH, "needs pwsh")
+    def test_package_reuse_is_refused_when_the_patch_plan_changed(self):
+        """A matching fingerprint is not the last word: carrying the new engine, the build manifest is checked
+        against the current next/ series again before the old package is reused. Only an unchanged plan reuses."""
+        root = self.folder()
+        out = root / "out"
+        out.mkdir()
+        (out / ".modavd-release.json").write_text("{}", encoding="utf-8")
+        (out / "ModAVD-0.50.0-win-x64.zip").write_bytes(b"old package")
+        wt = root / "wt"
+        (wt / "patches").mkdir(parents=True)
+        series = wt / "patches/series.json"
+        manifest = root / "build-next-manifest.json"
+        base, tree = "a" * 40, "b" * 40
+        rows = [{"dir": "qemu/0.50.0", "repo": "external/qemu", "base": base, "count": 9, "tree": base},
+                {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": base, "count": 5, "tree": tree}]
+
+        def write_plan(rows):
+            series.write_text(json.dumps(rows), encoding="utf-8")
+
+        def write_manifest(**group):
+            g = {**{k: v for k, v in rows[1].items() if k != "count"}, "patches": rows[1]["count"], "replayed": True, **group}
+            manifest.write_text(json.dumps({"groups": [g]}), encoding="utf-8")
+
+        write_plan(rows)
+        write_manifest()
+        text = self.ps_functions("release-chain.ps1", "Test-PackageReuse") + f"""
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $NextEngine = '{root / "engine.zip"}'; $NextEngineManifest = '{manifest}'
+$Python = '{sys.executable}'; $Tool = '{HERE / "release_tools.py"}'
+function Note([string]$m) {{ Write-Host "NOTE $m" }}
+function Try-Git {{ '' }}
+$pk = @{{ data = @{{ fingerprint = 'fp' }} }}; $fp = @{{ hash = 'fp' }}
+"match $(Test-PackageReuse $pk $fp)"
+"again $(Test-PackageReuse $pk $fp)"
+$fp = @{{ hash = 'other' }}
+"fingerprint-differs $(Test-PackageReuse $pk $fp)"
+$fp = @{{ hash = 'fp' }}
+"""
+        def run():
+            code, got = self.pwsh_script(text)
+            self.assertEqual(code, 0, got)
+            return got
+
+        got = run()
+        self.assertEqual([l for l in got.splitlines() if l.startswith(("match ", "again "))], ["match True", "again True"], got)
+        self.assertIn("fingerprint-differs False", got)
+        # only the plan changes: a patch more, then another replayed tree; the old ZIP and manifest stay
+        for changed in ({**rows[1], "count": 6}, {**rows[1], "tree": "c" * 40}):
+            write_plan([rows[0], changed])
+            got = run()
+            self.assertIn("match False", got)
+            self.assertIn("不沿用", got)
+            self.assertNotIn("again True", got)
+        # the manifest moves instead of the plan
+        write_plan(rows)
+        write_manifest(patches=6)
+        got = run()
+        self.assertIn("match False", got)
+        # the plan is back: the old package is reused, and without the new engine the plan is not looked at
+        write_manifest()
+        got = run()
+        self.assertIn("match True", got)
+        write_plan([rows[0], {**rows[1], "count": 6}])
+        text_engine = text.replace("$NextEngine = '" + str(root / "engine.zip") + "'", "$NextEngine = ''")
+        code, got = self.pwsh_script(text_engine)
+        self.assertEqual(code, 0, got)
+        self.assertIn("match True", got)
+
+    @unittest.skipUnless(PWSH, "needs pwsh")
+    def test_package_reuse_without_optional_parts_matches_main(self):
+        """Without the new engine and the window program, reuse is mainline's decision: the same fingerprint,
+        output marker and main ZIP reuse the package, whatever else the worktree has. In particular, after the
+        release-commit stage has dropped patches/ and release/ into the worktree (and said to fill the
+        placeholders without committing), running the same command again reuses, as on mainline."""
+        root = self.folder()
+        out = root / "out"
+        out.mkdir()
+        (out / ".modavd-release.json").write_text("{}", encoding="utf-8")
+        (out / "ModAVD-0.50.0-win-x64.zip").write_bytes(b"old package")
+        wt = root / "wt"
+        wt.mkdir()
+        text = self.ps_functions("release-chain.ps1", "Test-PackageReuse") + f"""
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $NextEngine = ''; $NextEngineManifest = ''
+$Python = '{sys.executable}'; $Tool = '{HERE / "release_tools.py"}'
+function Note([string]$m) {{ Write-Host "NOTE $m" }}
+$script:dirty = ''
+function Try-Git {{ if ($script:dirty) {{ $script:dirty }} }}
+# mainline's reuse condition (release-chain.ps1 before this PR): fingerprint, marker and main ZIP
+function Main($pk, $fp) {{
+    [bool]($pk -and $pk.data -and $pk.data.fingerprint -eq $fp.hash -and
+        (Test-Path -LiteralPath (Join-Path $Output '.modavd-release.json')) -and
+        (Test-Path -LiteralPath (Join-Path $Output "ModAVD-$Version-win-x64.zip")))
+}}
+$pk = @{{ data = @{{ fingerprint = 'fp' }} }}; $fp = @{{ hash = 'fp' }}
+foreach ($d in @('', ' M patches/BASE.md', ' M release/0.50.0.md', ' M tools/pubrel/release_tools.py', '?? incoming/x')) {{
+    $script:dirty = $d
+    $name = if ($d) {{ $d }} else {{ 'clean' }}
+    "$name main=$(Main $pk $fp) branch=$(Test-PackageReuse $pk $fp)"
+}}
+$script:dirty = ''
+$fp = @{{ hash = 'other' }}
+"changed main=$(Main $pk $fp) branch=$(Test-PackageReuse $pk $fp)"
+"""
+        code, out_text = self.pwsh_script(text)
+        self.assertEqual(code, 0, out_text)
+        rows = [line for line in out_text.splitlines() if " main=" in line]
+        self.assertEqual(len(rows), 6, out_text)
+        for line in rows:
+            main, branch = re.search(r" main=(\w+) branch=(\w+)$", line).groups()
+            self.assertEqual(branch, main, line)
+        self.assertIn(" M patches/BASE.md main=True branch=True", out_text)
+        self.assertIn(" M release/0.50.0.md main=True branch=True", out_text)
+        self.assertIn("changed main=False branch=False", out_text)
+
     def chain_env(self, root, extra=""):
         config = root / "local.psd1"
         config.write_text(f"@{{ EmuSrc = '{root / 'emu'}'; SrcRoot = '{root / 'src'}'; PrivateRules = '{root / 'rules.json'}'\n{extra}}}\n", encoding="utf-8")
         return {**os.environ, "MODAVD_TOOLS_CONFIG": str(config), "MODAVD_PRIVATE_RULES": str(root / "rules.json")}
 
-    def run_chain(self, root, env, *args):
-        """release-chain.ps1 on stand-in inputs (output as UTF-8, error text included)."""
+    def run_script(self, root, env, script, *args):
+        """A pubrel script on stand-in inputs (output as UTF-8, error text included)."""
         tokens = " ".join(a if re.fullmatch(r"-\w+", a) else "'" + a.replace("'", "''") + "'" for a in args)
-        command = f"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & '{HERE / 'release-chain.ps1'}' {tokens}"
+        command = f"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & '{HERE / script}' {tokens}"
         p = subprocess.run([self.PWSH, "-NoProfile", "-NonInteractive", "-Command", command], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
         # PowerShell wraps an error's text at the console width and drops spaces there: compare with squash()
         return p.returncode, squash(p.stdout.decode("utf-8", "replace"))
+
+    def run_chain(self, root, env, *args):
+        return self.run_script(root, env, "release-chain.ps1", *args)
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_dry_run_stops_at_the_launcher_before_anything_else(self):
@@ -3318,6 +3763,40 @@ Show 'unset'
         self.assertIn(squash("上一版 v0.49.0"), out, out)
         self.assertIn(squash("1. 组件改版本号"), out, out)
         self.assertNotIn(squash("停在「preflight」"), out, out)
+
+    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
+    def test_chain_next_engine_args_must_be_a_pair_of_existing_files(self):
+        """Only one of the two, or a path that is not there, stops before anything else: it must not read as "no engine"."""
+        root = self.folder()
+        modavd = root / "modavd"
+        self.commit_files(modavd, {"a": b"1"}, "v0.49.0")
+        env = self.chain_env(root)
+        archive, manifest = root / "engine.zip", root / "build-next-manifest.json"
+        archive.write_bytes(b"engine")
+        manifest.write_text("{}", encoding="utf-8")
+        base = ["-Build", "0.50", "-Version", "0.50.0", "-WorkRoot", str(root / "work"), "-Repository", str(modavd),
+                "-NoFetch", "-DryRun", "-Python", sys.executable, "-ManagerRepo", str(root / "m"),
+                "-ExtrasRepo", str(root / "e"), "-ImeRepo", str(root / "i"), "-KernelsuRepo", str(root / "k"),
+                "-InstallerApk", str(root / "ix.apk"), "-InstallerRepo", str(root / "ix")]
+        for extra, expect in [
+                (["-NextEngine", str(archive)], "要一起给"),
+                (["-NextEngineManifest", str(manifest)], "要一起给"),
+                (["-NextEngine", str(root / "missing.zip"), "-NextEngineManifest", str(manifest)], "NextEngine 指的文件不存在"),
+                (["-NextEngine", str(archive), "-NextEngineManifest", str(root / "missing.json")], "NextEngineManifest 指的文件不存在")]:
+            code, out = self.run_chain(root, env, *base, *extra)
+            self.assertNotEqual(code, 0, out)
+            self.assertIn(squash("停在「preflight」"), out, out)
+            self.assertIn(squash(expect), out, out)
+            self.assertNotIn(squash("1. 组件"), out, out)
+        # release.ps1 itself checks the same before it needs the SDK or the manager
+        for extra, expect in [
+                (["-NextEngine", str(archive)], "要一起给"),
+                (["-NextEngine", str(root / "missing.zip"), "-NextEngineManifest", str(manifest)], "NextEngine 指的文件不存在"),
+                (["-NextEngine", str(archive), "-NextEngineManifest", str(root / "missing.json")], "NextEngineManifest 指的文件不存在")]:
+            code, out = self.run_script(root, env, "release.ps1", "-Build", "0.50", "-Version", "0.50.0",
+                                        "-Sdk", str(root / "sdk"), "-Manager", str(root / "manager.zip"), *extra)
+            self.assertNotEqual(code, 0, out)
+            self.assertIn(squash(expect), out, out)
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_components_table_has_the_desktop_row(self):

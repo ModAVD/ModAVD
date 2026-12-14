@@ -61,6 +61,8 @@ param(
     [string]$CommunityManager = 'latest',
     [string]$LauncherApk, [string]$LauncherRepo,
     [string]$InstallerApk, [string]$InstallerRepo,
+    # release.ps1 -NextEngine/-NextEngineManifest: the optional new engine's built ZIP and its build manifest
+    [string]$NextEngine, [string]$NextEngineManifest,
     # .psd1 with Issues = @( @{ Issue = 1; Prs = @(); Kind = 'keep'; Note = '…' } ): replaces the found entries of those issues
     [string]$IssuesFile,
     # the issues to look at instead of the open ones labelled 0-pending-release (a dry run of a published release)
@@ -556,6 +558,17 @@ function Get-TreeHash([string]$dir) {
     $keys = [string[]]@($byRel.Keys); [Array]::Sort($keys, [StringComparer]::Ordinal)
     @($keys | ForEach-Object { "$_=$(Sha $byRel[$_])" }) -join ';'
 }
+# patches/series.json 里 next/ 各组（目录、基线提交、补丁数、回放后的树）：新引擎照这些组编，计划变了就不能沿用旧包。
+# 读不出来时给一个正常值里不会出现的标记；真正的错误由打包时的 release_tools.py 报。
+function Get-NextSeriesKey([string]$path) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return 'missing' }
+    try { $rows = @(Get-Content -LiteralPath $path -Raw -Encoding utf8 | ConvertFrom-Json) } catch { return 'invalid' }
+    $keys = [string[]]@($rows | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) } |
+        ForEach-Object { "$($_.dir)|$($_.base)|$($_.count)|$($_.tree)" })
+    if (-not $keys.Count) { return 'none' }
+    [Array]::Sort($keys, [StringComparer]::Ordinal)
+    $keys -join ';'
+}
 # 打包输入的指纹：任何一项变了就重打
 function Get-PackageFingerprint($files) {
     $in = [ordered]@{ version = "$BuildFull $Version"; sdk = (Sha (Join-Path $Sdk 'build-info.json')) }
@@ -576,6 +589,16 @@ function Get-PackageFingerprint($files) {
     $in['launcher:filename'] = $files.Launcher.filename
     $in['file:LauncherApk'] = $files.Launcher.sha256
     $in['installer'] = if ($InstallerApk) { Sha $InstallerApk } else { '' }
+    # 新引擎是可选的：带没带，以及成品和清单各自的哈希，都进指纹（路径在预检里核过，不会把「没给」和「给了一个不存在的」算成一样）
+    $in['next-engine'] = [bool]$NextEngine
+    $in['file:NextEngine'] = if ($NextEngine) { Sha $NextEngine } else { '' }
+    $in['file:NextEngineManifest'] = if ($NextEngineManifest) { Sha $NextEngineManifest } else { '' }
+    # 新引擎的补丁计划（patches/series.json 的 next/ 组）：成品照这些组编，只改了计划、旧 ZIP 和清单不动时也不能沿用旧包
+    $in['patch-next'] = if ($NextEngine) { Get-NextSeriesKey (Join-Path $Wt 'patches\series.json') } else { '' }
+    # 经典引擎成品里的窗口程序：有没有、实际是哪个文件都进指纹（同一份源码下 fishtank.exe 可能增、换）
+    $window = Join-Path $Sdk 'emulator\fishtank.exe'
+    $in['window:fishtank'] = [bool](Test-Path -LiteralPath $window -PathType Leaf)
+    $in['file:fishtank.exe'] = if (Test-Path -LiteralPath $window -PathType Leaf) { Sha $window } else { '' }
     # 许可证包的 LICENSES\ 和源码基准的校验表是 release.ps1 的外部输入：修了许可证（或换了基准）以后不能静默沿用旧包
     $in['license-package'] = if ($LicensePackage) { Get-TreeHash (Join-Path $LicensePackage 'LICENSES') } else { '' }
     $sourcesSums = if ($Baseline) { Join-Path $Baseline 'SHA256SUMS-sources.txt' } else { '' }
@@ -600,6 +623,7 @@ function Invoke-Package($files) {
         '-ExtrasRepo', $ExtrasRepo, '-KernelsuRepo', $KernelsuRepo, '-ImeApk', $files.ImeApk, '-ExtrasDll', $files.ExtrasDll,
         '-MumuShim', $files.MumuShim, '-Python', $Python, '-Apk', $files.LauncherApk, '-LauncherRepo', $files.LauncherRepo)
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
+    if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
     if ($CommunityManager) { $a += @('-CommunityManager', $CommunityManager) }
     if (Test-Path -LiteralPath $Output) { $a += '-Force' }
     New-Item -ItemType Directory -Force $OutputRoot | Out-Null
@@ -610,6 +634,22 @@ function Check-PackageOwn {
     & $Python -I -X utf8 (Join-Path $Wt 'tools\pubrel\release_tools.py') check-owned --output $Output --build $BuildFull | Out-Null
     if ($LASTEXITCODE) { Stop-Chain "$Output 不是 release.ps1 建的输出" }
     foreach ($line in Get-Content -LiteralPath (Join-Path $Output 'SHA256SUMS.txt') -Encoding utf8) { if ($line.Trim()) { Ok $line } }
+}
+# 能不能沿用上一轮的整包：指纹相同、输出标记和主包还在。带新引擎时再把成品清单和当前 patches/series.json 的
+# next/ 组对一遍（和打包时 release_tools.py 里同一个校验）：指纹以后漏算了别的输入，这一道也拦得住。
+function Test-PackageReuse($pk, $fp) {
+    if (-not ($pk -and $pk.data -and $pk.data.fingerprint -eq $fp.hash -and
+              (Test-Path -LiteralPath (Join-Path $Output '.modavd-release.json')) -and
+              (Test-Path -LiteralPath (Join-Path $Output "ModAVD-$Version-win-x64.zip")))) { return $false }
+    if (-not $NextEngine) { return $true }
+    $toolPath = Join-Path $Wt 'tools\pubrel\release_tools.py'
+    if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) { $toolPath = $Tool }
+    $check = & $Python -I -X utf8 $toolPath next-engine-series --next-engine-manifest $NextEngineManifest --repository $Wt 2>&1
+    if ($LASTEXITCODE) {
+        Note "指纹相同，但旧包的新引擎清单和当前补丁计划对不上，不沿用：$((@($check | ForEach-Object { "$_" }) -join ' ').Trim())"
+        return $false
+    }
+    return $true
 }
 
 # 三个源码仓库的本地回放（SrcRoot 下没有 remote 的 qemu、gfxstream、crashpad）：新补丁目录从基准 git am，沿用的指上一版分支头；
@@ -869,7 +909,15 @@ try {
     # ================= 0. 预检（不是阶段，每次都跑，-DryRun 也跑；纯本机，不联网）：新桌面的 APK、源码克隆、固定的提交和校验和缺了或不符，
     # 在 fetch 和改组件版本号之前就停，不等做完四个阶段才在 package 停下
     $script:CurrentStage = 'preflight'
-    Step '0. 预检：应用列表桌面'
+    Step '0. 预检：新引擎参数、应用列表桌面'
+    # 新引擎的两个参数必须成对，给了的路径要存在：只给一个或路径不在时，不能当成「不带新引擎」继续，
+    # 否则指纹和沿用旧包的判断都会把它当成没给
+    if ([bool]$NextEngine -ne [bool]$NextEngineManifest) {
+        Stop-Chain '-NextEngine 和 -NextEngineManifest 要一起给：成品 ZIP 和它的 build-next-manifest.json'
+    }
+    foreach ($pair in @(@('NextEngine', $NextEngine), @('NextEngineManifest', $NextEngineManifest))) {
+        if ($pair[1] -and -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { Stop-Chain "$($pair[0]) 指的文件不存在：$($pair[1])" }
+    }
     $wtTool = Join-Path $Wt 'tools\pubrel\release_tools.py'
     $launcherPin = Get-LauncherPin $(if (Test-Path -LiteralPath $wtTool -PathType Leaf) { $wtTool } else { $Tool })
     Ok "应用列表桌面 $($launcherPin.version)（$($launcherPin.commit.Substring(0, 12))）：APK、源码提交、校验和都对得上"
@@ -986,11 +1034,10 @@ try {
     $files = Get-PackageFiles
     $fp = Get-PackageFingerprint $files
     $pk = $State.stages['package']
-    $have = $pk -and $pk.data -and $pk.data.fingerprint -eq $fp.hash -and (Test-Path -LiteralPath (Join-Path $Output '.modavd-release.json')) -and
-        (Test-Path -LiteralPath (Join-Path $Output "ModAVD-$Version-win-x64.zip"))
+    $have = Test-PackageReuse $pk $fp
     if ($have) { Ok "输入没变（指纹 $($fp.hash.Substring(0, 12))），沿用 $Output" }
     else {
-        if ($pk -and $pk.data -and $pk.data.inputs) {
+        if ($pk -and $pk.data -and $pk.data.inputs -and $pk.data.fingerprint -ne $fp.hash) {
             $old = $pk.data.inputs
             $diff = @($fp.inputs.Keys | Where-Object { "$($old[$_])" -ne "$($fp.inputs[$_])" })
             Note "输入变了，重打：$($diff -join '、')"
