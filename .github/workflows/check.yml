@@ -23,6 +23,8 @@ jobs:
         run: python3 -I tools/pubrel/test_release.py --work "$RUNNER_TEMP/modavd-release-tests"
       - name: Test the release workflows' checks
         run: python3 -I tools/pubrel/test_release_ci.py
+      - name: Test the SDK build helper
+        run: python3 -I tools/build/test_fishtank.py
       - name: Replay all patch series from shallow AOSP bases
         run: python3 scripts/checks.py patches --work "$RUNNER_TEMP/modavd-patch-check"
       - name: Check release sizes, checksums and patch attributes
