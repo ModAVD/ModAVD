@@ -112,7 +112,7 @@ variables in its own process; it does not change system settings.
 | `-MinFreeGB` | Minimum free space in GB on the output drive; default 60 |
 | `-Version` | Optional version written to `modavd-engine.json` in the artifact; defaults to `dev` |
 | `-StockOnly` | Build the stock tree without replaying patches; every patched repository must be at its base commit |
-| `-SkipTests` | Do not run the upstream unit tests |
+| `-SkipTests` | Do not run the unit tests (six upstream targets plus the two that the patch series adds; with `-StockOnly` only the six upstream ones) |
 | `-DryRun` | Print each command instead of running it; does not check the source tree |
 
 Example (use your own paths):
