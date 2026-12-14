@@ -240,10 +240,10 @@ ENGINE_NEXT_SOURCES_TEXT = """
    上游项目（ModAVD 没有补丁，照上游提交用）：
 {upstream}
    goldfish 启动器：ModAVD 的补丁在 patches/next/goldfish/{baseline}/；打完补丁的完整源码在
-   https://github.com/{source_repo} 的 release/{release_version} 分支。
+   https://github.com/{source_repo} 的 {goldfish_branch} 分支。
    补丁系列（来自成品的 build-next-manifest.json，已和本仓库 patches/series.json 的 next/ 组逐项核对）：
 {series}
-   新引擎的源码归档不在随包的源码里：goldfish 的完整源码在 https://github.com/{source_repo} 的 release/{release_version} 分支，
+   新引擎的源码归档不在随包的源码里：goldfish 的完整源码在 https://github.com/{source_repo} 的 {goldfish_branch} 分支，
    QEMU 11 的在 https://github.com/{qemu_repo} 的 {qemu_branch} 分支（标签 {qemu_tag}）；gfxstream 没有 ModAVD 补丁，照上游提交用。
 """
 # changelog-collect: this version's 更新内容 comes from the changelog.d files of the public repositories (see
@@ -1872,6 +1872,12 @@ def next_engine_branch(version):
     return "next/release/0." + str(version).split(".")[1]
 
 
+def next_engine_goldfish_branch(version):
+    """The ModAVDGoldfish branch holding the patched goldfish for a release: release/<0.N>, the same name the classic
+    source repositories use (the version's first two parts, not the whole version)."""
+    return "release/0." + str(version).split(".")[1]
+
+
 def next_engine_tag(version):
     """The ModAVDQemu tag holding QEMU 11 for a release: next-v<version>."""
     return "next-v" + str(version)
@@ -3251,7 +3257,7 @@ def engine_next_sources_text(info, version=None):
                                           name=info["artifact"].get("name") or "?",
                                           sha256=info["artifact"]["sha256"], upstream=upstream,
                                           baseline=next_baseline(info), source_repo=NEXT_ENGINE_SOURCE_REPO,
-                                          release_version=version, qemu_repo=NEXT_ENGINE_QEMU_REPO,
+                                          goldfish_branch=next_engine_goldfish_branch(version), qemu_repo=NEXT_ENGINE_QEMU_REPO,
                                           qemu_branch=next_engine_branch(version), qemu_tag=next_engine_tag(version),
                                           series=series)
 

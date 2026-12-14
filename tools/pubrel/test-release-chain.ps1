@@ -34,7 +34,7 @@ $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
-    'Get-IssuePatchText', 'Get-EngineSummaryLine')
+    'Get-PatchExport', 'Find-Issues', 'Get-IssuePatchText', 'Get-EngineSummaryLine')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -48,6 +48,11 @@ function Q([string]$s) { "'" + $s.Replace("'", "''") + "'" }
 function Invoke-Git { $dir = $args[0]; $rest = @($args | Select-Object -Skip 1); $o = & $GitExe -C $dir @rest; if ($LASTEXITCODE) { throw "git -C $dir $($rest -join ' ') returned $LASTEXITCODE" }; $o }
 function Try-Git { $dir = $args[0]; $rest = @($args | Select-Object -Skip 1); $o = & $GitExe -C $dir @rest 2>$null; if ($LASTEXITCODE) { return $null }; $o }
 $script:CurrentStage = 'test'
+# GitHub 只有 Find-Issues 用：没有联网，issue 是开着的、时间线上没有修它的 PR（只能靠补丁提交说明里的 ModAVD/ModAVD#N 找到）
+function Get-GhJson { [pscustomobject]@{ state = 'OPEN'; title = 'a fix in the new engine' } }
+function Invoke-GhRead { @() }
+$Org = 'ModAVD'
+$IssuesFile = ''
 
 function New-Repo([string]$path) {
     New-Item -ItemType Directory -Path $path -Force | Out-Null
@@ -79,75 +84,120 @@ Add-Commit $Repository 'patches/BASE.md' ("# ModAVD`n`n## 新一代引擎`n`n| �
 & $GitExe -C $Repository tag -f $prevTag
 Check (Test-NextEngineShipped) 'a version table row: shipped'
 
-# ================= Invoke-ReplayNextGoldfish
+# ================= Invoke-ReplayNextGoldfish（真实的布局：组包只导出经典的补丁，新引擎的补丁在发版 worktree 里）
 Write-Host '== Invoke-ReplayNextGoldfish'
+# 没有联网时 Try-Case 把抛出的错记成一条失败，不让后面的检查跟着中断
+function Try-Case([string]$what, [scriptblock]$block) {
+    try { return @(& $block) } catch { Check $false "$what ($($_.Exception.Message.Split([Environment]::NewLine)[0]))"; return @() }
+}
+function Write-Series([string]$path, [int]$count, [string]$head, [string]$tree) {
+    # 组包写出的 series.json：这一版的经典组和 worktree 里的 next/ 组放在一起
+    [IO.File]::WriteAllText($path, ('[{"dir":"qemu/0.51.0","repo":"external/qemu","base":"' + 'a' * 40 + '","head":"' + 'c' * 40 + '","count":1,"tree":"' + 'd' * 40 + '"},' +
+            '{"dir":"next/goldfish/1","repo":"hardware/generic/goldfish","base":"' + $base + '","head":"' + $head + '","count":' + $count + ',"tree":"' + $tree + '"}]'))
+}
 $case = Join-Path $OwnRoot 'goldfish-first'
 New-Item -ItemType Directory -Path $case | Out-Null
 $SrcRoot = $case
 $Output = Join-Path $case 'out'
+$Wt = Join-Path $case 'wt'
 $NextSrc = Join-Path $case 'next'
 $ReleaseBranch = 'release/0.50'
+$PrevBranch = 'release/0.49'
 $Version = '0.50.0'
 $Repository = New-Repo (Join-Path $case 'modavd')
 Add-Commit $Repository 'patches/series.json' ('[{"dir":"qemu/0.50.0","repo":"external/qemu","base":"' + 'a' * 40 + '","count":1,"tree":"' + 'b' * 40 + '"}]') 'classic only' | Out-Null
 $prevTag = 'v0.50.0'
 & $GitExe -C $Repository tag $prevTag
-# 构建时的源码树：基线 + 两个提交
+# 构建时的源码树：基线 + 两个提交（第二个的说明里写了它修的 issue）
 $srcTree = Join-Path $NextSrc 'hardware\generic\goldfish'
 New-Repo $srcTree | Out-Null
 $base = Add-Commit $srcTree 'a.txt' "one`n" 'baseline'
 $c1 = Add-Commit $srcTree 'a.txt' "one`ntwo`n" 'patch one'
-$c2 = Add-Commit $srcTree 'b.txt' "three`n" 'patch two'
+$c2 = Add-Commit $srcTree 'b.txt' "three`n" "patch two`n`nRefs ModAVD/ModAVD#7"
 $head = $c2
-# 回放仓库：完整克隆，去掉远端
+# 回放仓库：完整克隆，去掉远端，没有 release/0.50（首次双引擎发版）
 $replay = Join-Path $SrcRoot 'goldfish'
 & $GitExe clone -q $srcTree $replay
 & $GitExe -C $replay remote remove origin
 # 这台机器的全局 core.autocrlf 可能是 true：回放仓库要按补丁的原始字节（LF）
 & $GitExe -C $replay config core.autocrlf false
 & $GitExe -C $replay reset -q --hard
-# 这一版的补丁导出
-$patchDir = Join-Path $Output 'patches\next\goldfish\1'
+# 新引擎的补丁在这次发版 worktree 的 patches\next\ 下（已提交的）；组包输出里只有经典的导出，没有 next\
+$patchDir = Join-Path $Wt 'patches\next\goldfish\1'
 New-Item -ItemType Directory -Path $patchDir -Force | Out-Null
 & $GitExe -C $srcTree format-patch -q "$base..$head" -o $patchDir | Out-Null
+$classicDir = Join-Path $Output 'patches\qemu\0.51.0'
+New-Item -ItemType Directory -Path $classicDir -Force | Out-Null
+[IO.File]::WriteAllText((Join-Path $classicDir '0001-classic.patch'), 'classic patch of this release')
 $tree = Get-Tree $srcTree $head
-New-Item -ItemType Directory -Path (Join-Path $Output 'patches') -Force | Out-Null
-[IO.File]::WriteAllText((Join-Path $Output 'patches\series.json'), ('[{"dir":"next/goldfish/1","repo":"hardware/generic/goldfish","base":"' + $base + '","head":"' + $head + '","count":2,"tree":"' + $tree + '"}]'))
-function Get-PatchExport([string]$dir) { Join-Path $Output "patches\$dir" }
+Write-Series (Join-Path $Output 'patches\series.json') 2 $head $tree
+Check (-not (Test-Path -LiteralPath (Join-Path $Output 'patches\next'))) 'the layout: the package output has no next\ export'
+$classicSource = [ordered]@{ Name = 'qemu'; Repo = 'ModAVD/ModAVDQemu'; Dir = 'qemu/0.51.0'; Head = 'c' * 40; Prev = 'e' * 40; New = $true }
 
-$entries = @(Invoke-ReplayNextGoldfish)
+$entries = @(Try-Case 'first release: replay' { Invoke-ReplayNextGoldfish })
 Check ($entries.Count -eq 1 -and $entries[0].Name -eq 'goldfish') 'first release: one goldfish source'
-Check ($entries[0].Prev -eq '' -and $entries[0].New) 'first release: Prev empty and New'
-Check ($entries[0].Head -eq ("$(& $GitExe -C $replay rev-parse $ReleaseBranch)").Trim()) 'first release: plan head is the branch head'
+Check ($entries.Count -eq 1 -and $entries[0].Prev -eq '' -and $entries[0].New) 'first release: Prev empty and New'
+Check ($entries.Count -eq 1 -and $entries[0].Head -eq ("$(& $GitExe -C $replay rev-parse $ReleaseBranch)").Trim()) 'first release: plan head is the branch head'
 Check ((Get-Tree $replay $ReleaseBranch) -eq $tree) 'first release: replayed tree matches the series'
 Check ((& $GitExe -C $replay rev-parse "$ReleaseBranch~2") -eq $base) 'first release: replayed from the baseline'
 Check ("$(& $GitExe -C $replay tag --list 'v0.50.0')".Trim() -eq 'v0.50.0') 'first release: tag v0.50.0'
+# 回放之后的 issue 扫描：补丁文本也来自 worktree；#7 只在 goldfish 补丁的说明里
+$IssueNumbers = @('7')
+$issues = $null
+try { $issues = @(Find-Issues (@($classicSource) + $entries)) } catch { Check $false "first release: issue scan ($($_.Exception.Message.Split([Environment]::NewLine)[0]))" }
+Check ($issues.Count -eq 1 -and $issues[0].Issue -eq 7 -and $issues[0].Note -match '模拟器源码补丁') 'first release: the scan finds the issue named in a new-engine patch'
+$IssueNumbers = @('8')
+Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找不到修它的 PR' 'first release: an issue no patch names is still reported'
 
 # 下一版：上一版分支已有前两个补丁，只打新增的第三个
-$c3 = Add-Commit $srcTree 'c.txt' "four`n" 'patch three'
+$c3 = Add-Commit $srcTree 'c.txt' "four`n" "patch three`n`nRefs ModAVD/ModAVD#9"
 $head = $c3
 & $GitExe -C $srcTree format-patch -q "$base..$head" -o $patchDir | Out-Null
 $tree3 = Get-Tree $srcTree $head
-[IO.File]::WriteAllText((Join-Path $Output 'patches\series.json'), ('[{"dir":"next/goldfish/1","repo":"hardware/generic/goldfish","base":"' + $base + '","head":"' + $head + '","count":3,"tree":"' + $tree3 + '"}]'))
+Write-Series (Join-Path $Output 'patches\series.json') 3 $head $tree3
 $prevHead = ("$(& $GitExe -C $replay rev-parse $ReleaseBranch)").Trim()
 $Version = '0.50.1'
+$PrevBranch = 'release/0.50'
 Add-Commit $Repository 'patches/series.json' ('[{"dir":"next/goldfish/1","repo":"hardware/generic/goldfish","base":"' + $base + '","head":"' + $c2 + '","count":2,"tree":"' + $tree + '"}]') 'next group with two patches' | Out-Null
 $prevTag = 'v0.50.1'
 & $GitExe -C $Repository tag $prevTag
-$entries = @(Invoke-ReplayNextGoldfish)
+$entries = @(Try-Case 'later release: replay' { Invoke-ReplayNextGoldfish })
 $range = "$base..$ReleaseBranch"
 $count = [int]"$(& $GitExe -C $replay rev-list --count $range)"
-Check ($entries[0].Prev -eq $prevHead -and -not $entries[0].New) 'later release: Prev is the previous branch head'
-Check ($entries[0].Head -eq ("$(& $GitExe -C $replay rev-parse $ReleaseBranch)").Trim() -and $count -eq 3) "later release: only the new patch was applied (count $count)"
+Check ($entries.Count -eq 1 -and $entries[0].Prev -eq $prevHead -and -not $entries[0].New) 'later release: Prev is the previous branch head'
+Check ($entries.Count -eq 1 -and $entries[0].Head -eq ("$(& $GitExe -C $replay rev-parse $ReleaseBranch)").Trim() -and $count -eq 3) "later release: only the new patch was applied (count $count)"
 Check ((Get-Tree $replay $ReleaseBranch) -eq $tree3) 'later release: replayed tree matches the series'
+# 扫 issue：上一版已有的两个补丁不再扫（#7），只扫新增的（#9）
+$IssueNumbers = @('9')
+$issues = $null
+try { $issues = @(Find-Issues $entries) } catch { Check $false "later release: issue scan ($($_.Exception.Message.Split([Environment]::NewLine)[0]))" }
+Check ($issues.Count -eq 1 -and $issues[0].Issue -eq 9) 'later release: the scan finds the issue of the new patch'
+$IssueNumbers = @('7')
+Check-Throws { Find-Issues $entries } '这几个 issue 找不到修它的 PR' 'later release: the patches of the previous release are not scanned again'
 
 # 沿用旧成品：补丁没变，分支头不动，照样打这一版的标签
 $Version = '0.50.2'
 & $GitExe -C $Repository tag -f v0.50.1 | Out-Null
 $prevHead = ("$(& $GitExe -C $replay rev-parse $ReleaseBranch)").Trim()
-$entries = @(Invoke-ReplayNextGoldfish)
-Check ($entries[0].Head -eq $prevHead) 'reuse: branch head is the previous one'
+$entries = @(Try-Case 'reuse: replay' { Invoke-ReplayNextGoldfish })
+Check ($entries.Count -eq 1 -and $entries[0].Head -eq $prevHead) 'reuse: branch head is the previous one'
 Check ("$(& $GitExe -C $replay tag --list 'v0.50.2')".Trim() -eq 'v0.50.2') 'reuse: this release tag exists'
+
+# 跨次版本（0.51.x → 0.52.0）：上一版的分支是 release/0.51，这一版的 release/0.52 还不存在
+$Version = '0.52.0'
+$ReleaseBranch = 'release/0.52'
+$PrevBranch = 'release/0.51'
+& $GitExe -C $Repository tag v0.51.0 v0.50.1
+$prevTag = 'v0.51.0'
+& $GitExe -C $replay branch release/0.51 'release/0.50~1'
+$prevHead = ("$(& $GitExe -C $replay rev-parse release/0.51)").Trim()
+$entries = @(Try-Case 'across minor versions: replay' { Invoke-ReplayNextGoldfish })
+Check ($entries.Count -eq 1 -and $entries[0].Prev -eq $prevHead -and -not $entries[0].New) 'across minor versions: Prev is the head of the previous release branch'
+Check ([int]"$(& $GitExe -C $replay rev-list --count "$base..release/0.52")" -eq 3 -and (Get-Tree $replay 'release/0.52') -eq $tree3) 'across minor versions: this release branch has the series, only the new patch applied'
+Check (("$(& $GitExe -C $replay rev-parse release/0.51)").Trim() -eq $prevHead) 'across minor versions: the previous branch did not move'
+Check ("$(& $GitExe -C $replay tag --list 'v0.52.0')".Trim() -eq 'v0.52.0') 'across minor versions: tag v0.52.0'
+$PrevBranch = 'release/0.99'
+Check-Throws { Invoke-ReplayNextGoldfish } '没有 release/0\.99' 'across minor versions: a missing previous branch is named'
 
 # ================= Invoke-ReplayNextQemu
 Write-Host '== Invoke-ReplayNextQemu'
@@ -186,10 +236,13 @@ Check ($entry.Prev -eq $q -and $entry.PrevBranch -eq 'next/release/0.51') 'later
 Write-Host '== Get-IssuePatchText'
 $case = Join-Path $OwnRoot 'issue-text'
 $Output = Join-Path $case 'out'
+$Wt = Join-Path $case 'wt'
+# 经典的补丁在组包输出里；新引擎的在发版 worktree 里（组包不导出）
 foreach ($pair in @(@('patches\qemu\0.50.0\0001-old.patch', 'qemu-old'), @('patches\qemu\0.50.0\0002-old.patch', 'qemu-old-2'),
-        @('patches\next\goldfish\1\0001-old.patch', 'next-old'), @('patches\next\goldfish\1\0002-old.patch', 'next-old-2'),
-        @('patches\next\goldfish\1\0003-new.patch', 'next-new'))) {
-    $f = Join-Path $Output $pair[0]
+        @('patches\qemu\0.51.0\0001-fresh.patch', 'qemu-fresh'),
+        @('wt:patches\next\goldfish\1\0001-old.patch', 'next-old'), @('wt:patches\next\goldfish\1\0002-old.patch', 'next-old-2'),
+        @('wt:patches\next\goldfish\1\0003-new.patch', 'next-new'))) {
+    $f = if ($pair[0].StartsWith('wt:')) { Join-Path $Wt $pair[0].Substring(3) } else { Join-Path $Output $pair[0] }
     New-Item -ItemType Directory -Force (Split-Path $f -Parent) | Out-Null
     [IO.File]::WriteAllText($f, $pair[1])
 }
@@ -197,8 +250,9 @@ $prevSeries = @([pscustomobject]@{ dir = 'qemu/0.50.0'; count = 2 }, [pscustomob
 $text = Get-IssuePatchText @([ordered]@{ Dir = 'qemu/0.50.0' }, [ordered]@{ Dir = 'next/goldfish/1' }) $prevSeries
 Check ($text -notmatch 'qemu-old') 'a directory the previous release had: not scanned again'
 Check ($text -match 'next-new' -and $text -notmatch 'next-old') 'next: only the patches after the previous count'
-$text = Get-IssuePatchText @([ordered]@{ Dir = 'next/goldfish/1' }) @()
+$text = Get-IssuePatchText @([ordered]@{ Dir = 'qemu/0.51.0' }, [ordered]@{ Dir = 'next/goldfish/1' }, [ordered]@{ Dir = '' }) @()
 Check ($text -match 'next-old' -and $text -match 'next-new') 'next first time: every patch'
+Check ([regex]::Matches($text, 'next-old(?!-)').Count -eq 1 -and $text -match 'qemu-fresh') 'next first time: each patch once, with the classic directory beside it'
 
 # ================= Get-EngineSummaryLine
 Write-Host '== Get-EngineSummaryLine'

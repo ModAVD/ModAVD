@@ -984,8 +984,10 @@ class ReleaseChecks(unittest.TestCase):
                      "gfxstream：上游项目 platform/hardware/google/gfxstream，提交 " + "2" * 40,
                      "https://github.com/ModAVD/ModAVDQemu 的 next/release/0.50 分支（标签 next-v0.50.0）",
                      "patches/next/goldfish/17124834/",
-                     "https://github.com/ModAVD/ModAVDGoldfish 的 release/0.50.0 分支"]:
+                     "https://github.com/ModAVD/ModAVDGoldfish 的 release/0.50 分支"]:
             self.assertIn(part, text)
+        # the goldfish branch is the one the release chain replays (release/<0.N>), never named by the whole version
+        self.assertNotIn("release/0.50.0", text)
         self.assertNotIn("还没确定", text)
         self.assertNotIn("还没有随包提供", text)
         # a reuse release names this release's QEMU branch, not the engine's own build
@@ -996,6 +998,10 @@ class ReleaseChecks(unittest.TestCase):
         text = release.engine_next_sources_text(info, version="0.50.0")
         self.assertIn("版本 0.49.0", text)
         self.assertIn("next/release/0.50 分支（标签 next-v0.50.0）", text)
+        # a patch release of the same minor version, and the next minor version, name their own branch
+        text = release.engine_next_sources_text(info, version="0.52.3")
+        self.assertIn("ModAVDGoldfish 的 release/0.52 分支", text)
+        self.assertNotIn("release/0.52.3", text)
 
     def test_release_notes_with_and_without_the_new_engine(self):
         """With the engine, the notes name it in the component line and say what it is based on; without it the

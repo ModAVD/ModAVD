@@ -736,7 +736,8 @@ function Invoke-Replay {
 }
 
 # 新引擎 goldfish 的回放：<SrcRoot>\goldfish 是没有 remote 的完整克隆。上一版的补丁系列里已经有这个组，就从上一版
-# release/<0.N> 分支头接着打新增的补丁；第一次（或换了补丁目录）从 series.json 的基线提交 git am 整个目录。
+# 的分支头（$PrevBranch，跨次版本时和这一版的 release/<0.N> 不是同一条）接着打新增的补丁；第一次（或换了补丁目录）
+# 从 series.json 的基线提交 git am 整个目录。补丁文件取这次发版 worktree 里的 patches\next\（组包只导出经典三组）。
 # 分支 release/<0.N>、标签 v<版本>，和经典三个仓库一样。逐提交核树（对 NextSrc 下构建时的源码树）、Co-authored-by、
 # 超过 100 MB 的文件；第一次没有上一版分支时，100 MB 那项从基线算起。
 function Invoke-ReplayNextGoldfish {
@@ -763,8 +764,9 @@ function Invoke-ReplayNextGoldfish {
         $prev = $prevSeries | Where-Object dir -eq $dir | Select-Object -First 1
         $prevHead = ''
         if ($prev) {
-            $prevHead = "$(Try-Git $r rev-parse --verify --quiet "refs/heads/$ReleaseBranch^{commit}")".Trim()
-            if (-not $prevHead) { Stop-Chain "$r 没有 $ReleaseBranch，但上一版的补丁系列里已经有 $dir：先把上一版的回放分支准备好" }
+            # 接着上一版的分支（跨次版本时是 release/0.<上一个 N>，不是这一版的分支），和经典三个仓库的回放一样
+            $prevHead = "$(Try-Git $r rev-parse --verify --quiet "refs/heads/$PrevBranch^{commit}")".Trim()
+            if (-not $prevHead) { Stop-Chain "$r 没有 $PrevBranch，但上一版的补丁系列里已经有 $dir：先把上一版的回放分支准备好" }
         }
         & $GitExe -C $r cat-file -e "$($s.base)^{commit}" 2>$null
         if ($LASTEXITCODE) { Stop-Chain "$r 里没有基线提交 $($s.base)" }
@@ -772,9 +774,10 @@ function Invoke-ReplayNextGoldfish {
         $done = $cur -and "$(Invoke-Git $r rev-parse "$cur^{tree}")".Trim() -eq $s.tree -and [int]"$(Invoke-Git $r rev-list --count "$($s.base)..$cur")" -eq [int]$s.count
         if ($done) { Ok "goldfish：$ReleaseBranch 已经是 $dir（$($cur.Substring(0, 12))）" }
         else {
-            $patches = @(Get-ChildItem -LiteralPath (Get-PatchExport $dir) -Filter *.patch | Sort-Object Name | ForEach-Object FullName)
-            if ($patches.Count -ne [int]$s.count) { Stop-Chain "$Output\patches\$dir 有 $($patches.Count) 个补丁，series.json 记的是 $($s.count)" }
-            $start = if ($prevHead) { $prevHead } else { $s.base }
+            $patchDir = Get-PatchExport $dir
+            $patches = @(Get-ChildItem -LiteralPath $patchDir -Filter *.patch | Sort-Object Name | ForEach-Object FullName)
+            if ($patches.Count -ne [int]$s.count) { Stop-Chain "$patchDir 有 $($patches.Count) 个补丁，series.json 记的是 $($s.count)" }
+            $start =if ($prevHead) { $prevHead } else { $s.base }
             $skip = if ($prevHead) { [int]$prev.count } else { 0 }
             Invoke-Git $r checkout -q -B $ReleaseBranch $start | Out-Null
             if ($skip -lt $patches.Count) {
@@ -848,15 +851,21 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
     $entry
 }
 
-# 这次打包导出的一个补丁目录：新目录在 patches\ 下；发版分支里已经有的（比如提交以后重打包）release.ps1 导出到 work\patches-reused\
+# 这次打包导出的一个补丁目录：新目录在 patches\ 下；发版分支里已经有的（比如提交以后重打包）release.ps1 导出到 work\patches-reused\。
+# 新引擎的组（next/ 开头）打包不导出：补丁本来就在这次发版 worktree 的 patches\ 下，series.json 和构建清单已经核对过它们
 function Get-PatchExport([string]$dir) {
+    if ($dir.StartsWith('next/', [StringComparison]::Ordinal)) {
+        $p = Join-Path $Wt "patches\$dir"
+        if (Test-Path -LiteralPath $p -PathType Container) { return $p }
+        Stop-Chain "发版 worktree $Wt 里没有 $dir 的补丁（patches\ 下）"
+    }
     foreach ($p in (Join-Path $Output "patches\$dir"), (Join-Path $Output "work\patches-reused\$dir")) { if (Test-Path -LiteralPath $p) { return $p } }
     Stop-Chain "打包输出 $Output 里没有 $dir 的补丁（patches\ 和 work\patches-reused\ 下都没有）"
 }
 
 # 这一版新增补丁的提交说明：新目录的全部补丁；目录上一版就有的（比如 goldfish 接着打）只算新增的那几个
 function Get-IssuePatchText([object[]]$sources, [object[]]$prevSeries) {
-    $text = (@($sources | Where-Object { -not ($prevSeries | Where-Object dir -eq $_.Dir) } | ForEach-Object {
+    $text = (@($sources | Where-Object { $_.Dir -notlike 'next/*' -and -not ($prevSeries | Where-Object dir -eq $_.Dir) } | ForEach-Object {
                 Get-ChildItem -LiteralPath (Get-PatchExport $_.Dir) -Filter *.patch | ForEach-Object { [IO.File]::ReadAllText($_.FullName) } }) -join "`n")
     foreach ($s in @($sources | Where-Object { $_.Dir -like 'next/*' })) {
         $prev = $prevSeries | Where-Object dir -eq $s.Dir | Select-Object -First 1
