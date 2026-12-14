@@ -578,14 +578,22 @@ exit 0
     }
 }
 
-# 假的服务端：一个睡着的 pwsh，PID 写进 server.pid.txt。
-function Start-FakeBazelServer([string]$Root) {
-    $scriptPath = Join-Path $Root 'sleep.ps1'
+# 一个睡着的 pwsh，测试结束时由测试自己清理。
+function Start-SleepingTestProcess([string]$Root) {
+    New-Item -ItemType Directory -Path $Root -Force | Out-Null
+    $scriptPath = Join-Path $Root ('sleep-' + [guid]::NewGuid().ToString('N') + '.ps1')
     [IO.File]::WriteAllText($scriptPath, "Start-Sleep -Seconds 300`n")
-    $process = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $scriptPath) -PassThru -WindowStyle Hidden
+    return Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $scriptPath) -PassThru -WindowStyle Hidden
+}
+
+# 假的服务端：一个睡着的 pwsh，PID 和启动时间写进 server.pid.txt / server.starttime，
+# 和真实 Bazel 的 output_base\server\ 一样。
+function Start-FakeBazelServer([string]$Root) {
+    $process = Start-SleepingTestProcess $Root
     $serverDir = Join-Path $Root 'output-base\server'
     New-Item -ItemType Directory -Path $serverDir -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $serverDir 'server.pid.txt'), "$($process.Id)")
+    [IO.File]::WriteAllText((Join-Path $serverDir 'server.starttime'), "$(Get-NextProcessStartTime $process)")
     return $process
 }
 
@@ -609,7 +617,7 @@ try {
             -Phases (Get-NextBuildPhases @('--config=aosp') $target) `
             -TestArguments (Get-NextTestArguments @('--config=aosp')) `
             -LogDir $hang.LogDir -WorkingDirectory $hang.Root -DriveRoot 'C:\' -MinFreeGB 60 `
-            -OutputBase $hang.OutputBase -Durations ([ordered]@{})
+            -OutputBase $hang.OutputBase -UserRoot $PSHOME -Durations ([ordered]@{})
     } 'disk watchdog'
     $stopwatch.Stop()
     if ($stopwatch.Elapsed.TotalSeconds -gt 30) { throw "The watchdog took $($stopwatch.Elapsed.TotalSeconds) s to stop the build." }
@@ -639,7 +647,7 @@ $durations = [ordered]@{}
 Invoke-NextBazelPhases -BazelProgram $reuse.Fake -StartupArguments @('--fake_startup') `
     -Phases (Get-NextBuildPhases @('--config=aosp') $target) -TestArguments (Get-NextTestArguments @('--config=aosp')) `
     -LogDir $reuse.LogDir -WorkingDirectory $reuse.Root -DriveRoot 'C:\' -MinFreeGB 60 `
-    -OutputBase $reuse.OutputBase -Durations $durations
+    -OutputBase $reuse.OutputBase -UserRoot $PSHOME -Durations $durations
 if (-not (Test-Path -LiteralPath $oldFixed) -or -not (Test-Path -LiteralPath $oldRun)) { throw 'The old markers were removed.' }
 $newMarkers = @(Get-ChildItem -LiteralPath $reuse.LogDir -Filter 'DISK-LOW.*.txt' | Where-Object { $_.FullName -ne $oldRun })
 if ($newMarkers.Count) { throw "A successful run left a stop marker: $($newMarkers.Name -join ', ')" }
@@ -654,7 +662,7 @@ $durations = [ordered]@{}
 Invoke-NextBazelPhases -BazelProgram $normal.Fake -StartupArguments @('--fake_startup') `
     -Phases (Get-NextBuildPhases @('--config=aosp') $target) -TestArguments (Get-NextTestArguments @('--config=aosp')) `
     -LogDir $normal.LogDir -WorkingDirectory $normal.Root -DriveRoot 'C:\' -MinFreeGB 60 `
-    -OutputBase $normal.OutputBase -Durations $durations
+    -OutputBase $normal.OutputBase -UserRoot $PSHOME -Durations $durations
 $calls = @(Get-Content -LiteralPath $normal.Calls)
 if ($calls.Count -ne 5) { throw "Expected five Bazel calls, got $($calls.Count)." }
 foreach ($label in '1-analyze', '2-gen', '3-whpx-check', '4-release', '5-tests') {
@@ -673,7 +681,7 @@ Assert-Failure {
     Invoke-NextBazelPhases -BazelProgram $between.Fake -StartupArguments @('--fake_startup') `
         -Phases (Get-NextBuildPhases @('--config=aosp') $target) -TestArguments (Get-NextTestArguments @('--config=aosp')) `
         -LogDir $between.LogDir -WorkingDirectory $between.Root -DriveRoot 'C:\' -MinFreeGB 60 `
-        -OutputBase $between.OutputBase -Durations ([ordered]@{})
+        -OutputBase $between.OutputBase -UserRoot $PSHOME -Durations ([ordered]@{})
 } 'Disk is low at before 2-gen'
 $calls = @(Get-Content -LiteralPath $between.Calls)
 if ($calls.Count -ne 1) { throw "Phase 2 was started after the disk went low: $($calls -join ' / ')" }
@@ -695,7 +703,7 @@ $script:DiskFreeGBProvider = {
 Invoke-NextBazelPhases -BazelProgram '@FAKE@' -StartupArguments @('--fake_startup') `
     -Phases (Get-NextBuildPhases @('--config=aosp') '@TARGET@') -TestArguments (Get-NextTestArguments @('--config=aosp')) `
     -LogDir '@LOGDIR@' -WorkingDirectory '@ROOT@' -DriveRoot 'C:\' -MinFreeGB 60 `
-    -OutputBase '@OUTPUTBASE@' -Durations ([ordered]@{})
+    -OutputBase '@OUTPUTBASE@' -UserRoot $PSHOME -Durations ([ordered]@{})
 '@
 $wrapperText = $wrapperText.Replace('@BUILD@', $buildScript)
 $wrapperText = $wrapperText.Replace('@FAKE@', $exitcode.Fake)
@@ -708,5 +716,128 @@ $wrapped = & $pwsh -NoProfile -File $wrapper 2>&1 | Out-String
 if ($LASTEXITCODE -eq 0) { throw "The watchdog failure exited zero: $wrapped" }
 $calls = @(Get-Content -LiteralPath $exitcode.Calls)
 if ($calls.Count -ne 1) { throw "The watchdog failure started later phases: $($calls -join ' / ')" }
+
+# 6. 标记文件写不进去：内存里的原因照样让本轮停下，客户端和服务端被结束，后面的阶段不起。
+$markerFail = New-PhaseBazelFixture (Join-Path $base 'watchdog-marker-fail') -HangCommand 'build'
+$server = Start-FakeBazelServer $markerFail.Root
+$defaultMarkerWriter = $script:StopMarkerWriter
+$script:diskCalls = 0
+$script:DiskFreeGBProvider = {
+    param([string]$DriveRoot)
+    $script:diskCalls++
+    if ($script:diskCalls -le 1) { return 100.0 }
+    return 1.0
+}
+$script:StopMarkerWriter = { param([string]$Path, [string]$Text) throw 'The disk is full' }
+try {
+    Assert-Failure {
+        Invoke-NextBazelPhases -BazelProgram $markerFail.Fake -StartupArguments @('--fake_startup') `
+            -Phases (Get-NextBuildPhases @('--config=aosp') $target) `
+            -TestArguments (Get-NextTestArguments @('--config=aosp')) `
+            -LogDir $markerFail.LogDir -WorkingDirectory $markerFail.Root -DriveRoot 'C:\' -MinFreeGB 60 `
+            -OutputBase $markerFail.OutputBase -UserRoot $PSHOME -Durations ([ordered]@{})
+    } 'below -MinFreeGB 60'
+} finally {
+    $script:StopMarkerWriter = $defaultMarkerWriter
+    if (-not $server.HasExited) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
+}
+$calls = @(Get-Content -LiteralPath $markerFail.Calls)
+if ($calls.Count -ne 1 -or $calls[0] -notmatch 'build') { throw "The watchdog started later phases after the marker write failed: $($calls -join ' / ')" }
+$clientPid = [int](Get-Content -LiteralPath $markerFail.ClientPid -Raw)
+if (Get-Process -Id $clientPid -ErrorAction SilentlyContinue) { throw 'The Bazel client was not stopped when the marker write failed.' }
+if (Get-Process -Id $server.Id -ErrorAction SilentlyContinue) { throw 'The Bazel server was not stopped when the marker write failed.' }
+if (-not $script:NextServerStopped) { throw 'The run did not record that the server was stopped, so the final shutdown would still run.' }
+if (Test-NextShutdownNeeded) { throw 'The final shutdown would still run after the watchdog stopped the server.' }
+if (@(Get-ChildItem -LiteralPath $markerFail.LogDir -Filter 'DISK-LOW.*.txt').Count) { throw 'The failed marker writer still left a marker file.' }
+$script:NextStopReason = $null
+$script:NextServerStopped = $false
+
+# 7. 标记写失败时，经脚本入口运行仍然非零退出，报错里有磁盘原因。
+$exitFail = New-PhaseBazelFixture (Join-Path $base 'watchdog-marker-fail-exit') -HangCommand 'build'
+$wrapper = Join-Path $exitFail.Root 'run-phases.ps1'
+$wrapperText = @'
+. '@BUILD@'
+$script:DiskCheckIntervalSeconds = 1
+$script:ServerKillGraceSeconds = 1
+$script:diskCalls = 0
+$script:DiskFreeGBProvider = {
+    param([string]$DriveRoot)
+    $script:diskCalls++
+    if ($script:diskCalls -le 1) { return 100.0 }
+    return 1.0
+}
+$script:StopMarkerWriter = { param([string]$Path, [string]$Text) throw 'The disk is full' }
+Invoke-NextBazelPhases -BazelProgram '@FAKE@' -StartupArguments @('--fake_startup') `
+    -Phases (Get-NextBuildPhases @('--config=aosp') '@TARGET@') -TestArguments (Get-NextTestArguments @('--config=aosp')) `
+    -LogDir '@LOGDIR@' -WorkingDirectory '@ROOT@' -DriveRoot 'C:\' -MinFreeGB 60 `
+    -OutputBase '@OUTPUTBASE@' -UserRoot $PSHOME -Durations ([ordered]@{})
+'@
+$wrapperText = $wrapperText.Replace('@BUILD@', $buildScript)
+$wrapperText = $wrapperText.Replace('@FAKE@', $exitFail.Fake)
+$wrapperText = $wrapperText.Replace('@TARGET@', $target)
+$wrapperText = $wrapperText.Replace('@LOGDIR@', $exitFail.LogDir)
+$wrapperText = $wrapperText.Replace('@ROOT@', $exitFail.Root)
+$wrapperText = $wrapperText.Replace('@OUTPUTBASE@', $exitFail.OutputBase)
+[IO.File]::WriteAllText($wrapper, $wrapperText)
+$wrapped = & $pwsh -NoProfile -File $wrapper 2>&1 | Out-String
+if ($LASTEXITCODE -eq 0) { throw "The watchdog failure exited zero: $wrapped" }
+if (-not ($wrapped -match 'below -MinFreeGB 60')) { throw "The error does not mention the disk reason: $wrapped" }
+$calls = @(Get-Content -LiteralPath $exitFail.Calls)
+if ($calls.Count -ne 1) { throw "The watchdog failure started later phases: $($calls -join ' / ')" }
+$clientPid = [int](Get-Content -LiteralPath $exitFail.ClientPid -Raw)
+if (Get-Process -Id $clientPid -ErrorAction SilentlyContinue) { throw 'The Bazel client was not stopped when the marker write failed at the entry point.' }
+
+# 8. 服务端身份相符：记录里的 PID、可执行文件和启动时间都对得上，照常结束。
+$matchRoot = Join-Path $base 'server-match'
+$match = Start-FakeBazelServer $matchRoot
+try {
+    $result = Stop-NextBazelServer -OutputBase (Join-Path $matchRoot 'output-base') -UserRoot $PSHOME
+    if ($result.Outcome -ne 'stopped' -or -not $result.Gone) { throw "The matching server was not stopped: $($result | ConvertTo-Json -Compress)" }
+    if (Get-Process -Id $match.Id -ErrorAction SilentlyContinue) { throw 'The matching server is still running.' }
+} finally {
+    if (-not $match.HasExited) { Stop-Process -Id $match.Id -Force -ErrorAction SilentlyContinue }
+}
+
+# 9. 身份不符：启动时间对，但可执行文件不在本次用户根下，不碰它。
+$mismatchRoot = Join-Path $base 'server-mismatch'
+$other = Start-SleepingTestProcess $mismatchRoot
+try {
+    $serverDir = Join-Path $mismatchRoot 'output-base\server'
+    New-Item -ItemType Directory -Path $serverDir -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $serverDir 'server.pid.txt'), "$($other.Id)")
+    [IO.File]::WriteAllText((Join-Path $serverDir 'server.starttime'), "$(Get-NextProcessStartTime $other)")
+    $result = Stop-NextBazelServer -OutputBase (Join-Path $mismatchRoot 'output-base') -UserRoot (Join-Path $mismatchRoot 'not-the-user-root')
+    if ($result.Gone) { throw 'An unrelated process was reported as a stopped server.' }
+    if ($result.Message -notmatch 'cannot be confirmed') { throw "The mismatch was not explained: $($result.Message)" }
+    if (-not (Get-Process -Id $other.Id -ErrorAction SilentlyContinue)) { throw 'An unrelated process was killed.' }
+} finally {
+    if (-not $other.HasExited) { Stop-Process -Id $other.Id -Force -ErrorAction SilentlyContinue }
+}
+
+# 10. 启动时间对不上：即使可执行文件在用户根下，也不碰。
+$staleRoot = Join-Path $base 'server-stale'
+$stale = Start-FakeBazelServer $staleRoot
+try {
+    $startFile = Join-Path $staleRoot 'output-base\server\server.starttime'
+    $recorded = [long](Get-Content -LiteralPath $startFile -Raw)
+    [IO.File]::WriteAllText($startFile, "$($recorded + 1)")
+    $result = Stop-NextBazelServer -OutputBase (Join-Path $staleRoot 'output-base') -UserRoot $PSHOME
+    if ($result.Gone) { throw 'A process with a mismatched start time was reported as a stopped server.' }
+    if (-not (Get-Process -Id $stale.Id -ErrorAction SilentlyContinue)) { throw 'A process with a mismatched start time was killed.' }
+} finally {
+    if (-not $stale.HasExited) { Stop-Process -Id $stale.Id -Force -ErrorAction SilentlyContinue }
+}
+
+# 11. 读不到启动时间记录：不碰。
+$noStartRoot = Join-Path $base 'server-no-starttime'
+$noStart = Start-FakeBazelServer $noStartRoot
+try {
+    Remove-Item -LiteralPath (Join-Path $noStartRoot 'output-base\server\server.starttime')
+    $result = Stop-NextBazelServer -OutputBase (Join-Path $noStartRoot 'output-base') -UserRoot $PSHOME
+    if ($result.Gone) { throw 'A server without a start time record was reported as stopped.' }
+    if (-not (Get-Process -Id $noStart.Id -ErrorAction SilentlyContinue)) { throw 'A server without a start time record was killed.' }
+} finally {
+    if (-not $noStart.HasExited) { Stop-Process -Id $noStart.Id -Force -ErrorAction SilentlyContinue }
+}
 
 'Build-next checks passed.'

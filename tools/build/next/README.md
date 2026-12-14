@@ -81,7 +81,8 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 假 Bazel 和真的一样，`info`、`cquery`、`build`、`test` 在工作区目录外会失败；假成品是只读的，布局和真实成品一样，
 根是 `emulator\`，qemu 主程序在 `emulator\bin\`。磁盘看门狗也测：假 Bazel 可以挂住不退，剩余空间由脚本块注入、
 检查间隔调短，核对挂住的客户端和服务端都被结束、后面的阶段一个都没起、上一轮的旧标记不影响这一轮、
-没触发时每个阶段照常跑。
+没触发时每个阶段照常跑；标记文件写失败时客户端照样被结束、脚本入口非零退出且报错里有磁盘原因；
+服务端记录指向身份不符的进程时不结束它，身份相符时才结束。
 
 ```powershell
 & (Join-Path $next 'test-build-next.ps1') -Work $buildWork
@@ -147,11 +148,15 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 - **成品里带 `emulator\bin\android.exe`。** 那是上游的 Device Hub 入口，会联网下载东西；脚本出包时删掉它，
   核对 ZIP 里其余条目一个不少，并确认整个 ZIP 里不再有 `android.exe`。
 - **磁盘被编满。** 编译和单测期间，脚本每 60 秒看一次 `-OutputRoot` 所在盘；低于 `-MinFreeGB`
-  就写本轮自己的 `<OutputRoot>\logs\DISK-LOW.<轮标识>.txt`，先结束正在跑的那条 Bazel 客户端命令
-  （连同子进程），几秒后服务端还在就按 `output-base\server\server.pid.txt` 结束服务端。
-  每个阶段开始前都会检查这个信号，有信号就不再起后面的阶段，直接失败并说明当时剩多少、阈值多少。
+  时先在内存里记下原因（阶段、剩余、阈值、时间），立刻结束正在跑的那条 Bazel 客户端命令
+  （连同子进程；用的是起进程时拿到的进程对象和启动时间），之后才尽力写本轮自己的
+  `<OutputRoot>\logs\DISK-LOW.<轮标识>.txt`：写不进去只记一句，不影响停止、报错信息和非零退出。
+  几秒后服务端还在，就只在能证明它是本轮服务端时才强停：可执行文件要在
+  `<OutputRoot>\bazel-user-root` 下面，启动时间要和 `output-base\server\server.starttime` 一致；
+  任何一条读不到或对不上都不碰那个进程，只说明没能确认身份。
+  每个阶段开始前都会检查内存里的停止状态，有就再不起后面的阶段，直接失败并说明当时剩多少、阈值多少。
   标记按轮区分：上一轮留下的日志和标记都保留，但不影响这一轮。正常结束后单独做一次
-  `bazel shutdown`，和看门狗无关。
+  `bazel shutdown`；如果这一轮已经被看门狗取消、服务端也确认结束了，就跳过它，免得等同一把命令锁。
 
 ## 分步验证
 
