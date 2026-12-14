@@ -61,6 +61,12 @@ $UpstreamTests = @(
     '@goldfish//emulator/plugin/netsim/grpc_transport:startup_chip_test'
 )
 
+# 补丁系列自己带的单测：回放了补丁才有这些目标，-StockOnly 时不跑。
+$SeriesTests = @(
+    '@goldfish//emulator/plugin/display:video_share_test'
+    '@goldfish//emulator/launcher/launch_qemu:share_vid_device_test'
+)
+
 function Get-InputPath([string]$Path) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
@@ -587,8 +593,9 @@ function Get-NextBuildPhases([string[]]$Common, [string]$Target) {
     )
 }
 
-function Get-NextTestArguments([string[]]$Common) {
-    return @('test') + $Common + @('--config=release', '--test_output=errors') + $UpstreamTests
+function Get-NextTestArguments([string[]]$Common, [switch]$StockOnly) {
+    $tests = if ($StockOnly) { $UpstreamTests } else { $UpstreamTests + $SeriesTests }
+    return @('test') + $Common + @('--config=release', '--test_output=errors') + $tests
 }
 
 # execution_root 不随配置变化，info 只带启动参数（调用方加在最前）。
@@ -1043,7 +1050,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         if ($SkipTests) {
             Write-Host '  skipped (-SkipTests)'
         } else {
-            Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextTestArguments $common))) + "  *> '$logDisplay\5-tests.log'")
+            Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextTestArguments $common -StockOnly:$StockOnly))) + "  *> '$logDisplay\5-tests.log'")
         }
 
         Write-Host '[6/7] Package'
@@ -1147,7 +1154,7 @@ if ($MyInvocation.InvocationName -ne '.') {
 
         $phases = Get-NextBuildPhases $commonArgs $target
         Invoke-NextBazelPhases -BazelProgram $bazelProgram -StartupArguments $startupArgs -Phases $phases `
-            -TestArguments (Get-NextTestArguments $commonArgs) -LogDir $logDir -WorkingDirectory $source `
+            -TestArguments (Get-NextTestArguments $commonArgs -StockOnly:$StockOnly) -LogDir $logDir -WorkingDirectory $source `
             -DriveRoot $driveRoot -MinFreeGB $MinFreeGB -OutputBase $bazelOutputBase -UserRoot $bazelUserRoot `
             -Durations $durations -SkipTests:$SkipTests
         if (Test-NextStopSignal) {

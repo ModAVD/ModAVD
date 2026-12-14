@@ -104,7 +104,7 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 | `-MinFreeGB` | 输出盘至少留多少 GB，默认 60 |
 | `-Version` | 可选。写进成品里 `modavd-engine.json` 的版本；默认 `dev` |
 | `-StockOnly` | 只编原版，不回放补丁；要求每个有补丁的仓库都在基准提交上 |
-| `-SkipTests` | 不跑上游单测 |
+| `-SkipTests` | 不跑单测（六个上游目标，加补丁系列自带的两个；`-StockOnly` 时只有上游的六个） |
 | `-DryRun` | 只打印每一步要执行的命令；不检查源码树，不执行 |
 
 例（路径换成你自己的）：

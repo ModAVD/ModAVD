@@ -1,0 +1,2401 @@
+From bdda654a3c1cffc18328a3094b4ed6f9e8d8b5f0 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Mon, 14 Dec 2026 03:20:27 +0100
+Subject: display: share display 0 as the classic videmulator<port> region
+
+Implement -share-vid for the new engine so that screen capture tools
+that read the classic emulator's shared video region keep working.
+
+The launcher forwards the switch to the QEMU process as
+ANDROID_EMU_SHARE_VID=1; at boot the AVD universe starts a
+VideoShareWriter for display 0.
+
+The writer publishes into the named region videmulator<console_port>
+(SHM_videmulator<console_port> on Windows):
+
+- a 24-byte VideoInfo header: width, height, fps with the seqlock flag,
+  seqlock frame number, timestamp;
+- one tightly packed BGRA plane: width * height * 4 bytes, rows
+  top-down, stride width * 4. No plane split, no rounding of odd
+  dimensions, no rotation.
+
+The frame number is odd while a frame is being written and even when it
+is complete, so a reader that sees the same even number before and after
+its copy has a whole frame. A resolution change recreates the region.
+
+The writer publishes at most 30 frames per second. A frame that arrives
+inside the rate-limit window is not dropped: the newest one is kept and
+published when the window ends, so the last frame of an animation
+reaches the region even when nothing changes on screen afterwards.
+
+Recreating the region for a larger resolution can fail: on Windows the
+named object keeps its old size while a reader still has it mapped, and
+NamedSharedMemory::Create now reports that as a failure instead of
+handing back the smaller mapping. The writer keeps the frame and retries
+every 300 ms until it succeeds, a newer frame replaces it, or the share
+stops.
+
+On shutdown the writer first stops taking frames (the tick timer and the
+frame listener), then clears the pending frame and its timer on the
+worker thread, and only then joins the worker and releases the region,
+so a queued frame can neither re-arm the timer nor write into a region
+that is going away.
+
+Add NamedSharedMemory for cross-process named regions, and unit tests
+for the header layout, the region name and size, the seqlock increments,
+a resolution change, the rate limit (two frames in one window: the
+reader ends up with the second one), the resize retry and the shutdown
+order. One test writes landscape, portrait and odd-sized patterns and
+reads them back with the bundled reader's copy algorithm, comparing
+every byte.
+
+Test: bazel test @goldfish//emulator/plugin/display:video_share_test @goldfish//emulator/launcher/launch_qemu:share_vid_device_test
+Test: headless boot with -share-vid on Windows (WHPX); the bundled capture library reads 1280x720 and 1920x1080 frames with 0 mismatched pixels against adb screencap on static pages, and reconnects after the emulator restarts
+---
+ emulator/launcher/launch_qemu/BUILD.bazel     |  23 +
+ emulator/launcher/launch_qemu/launch_qemu.cc  |   2 +
+ .../launcher/launch_qemu/share_vid_device.cc  |  36 +
+ .../launcher/launch_qemu/share_vid_device.h   |  39 +
+ .../launch_qemu/share_vid_device_test.cc      |  46 ++
+ emulator/libs/shared_memory/BUILD.bazel       |  27 +
+ .../goldfish/memory/named_shared_memory.h     | 125 +++
+ .../named_shared_memory_posix.cc              | 149 ++++
+ .../named_shared_memory_win32.cc              | 151 ++++
+ emulator/plugin/avd/BUILD.bazel               |   1 +
+ emulator/plugin/avd/avd_extended_universe.cc  |  18 +
+ emulator/plugin/avd/avd_extended_universe.h   |   6 +
+ emulator/plugin/display/BUILD.bazel           |  37 +
+ .../include/goldfish/display/video_share.h    | 327 ++++++++
+ emulator/plugin/display/video_share.cc        | 425 ++++++++++
+ emulator/plugin/display/video_share_test.cc   | 739 ++++++++++++++++++
+ 16 files changed, 2151 insertions(+)
+ create mode 100644 emulator/launcher/launch_qemu/share_vid_device.cc
+ create mode 100644 emulator/launcher/launch_qemu/share_vid_device.h
+ create mode 100644 emulator/launcher/launch_qemu/share_vid_device_test.cc
+ create mode 100644 emulator/libs/shared_memory/include/goldfish/memory/named_shared_memory.h
+ create mode 100644 emulator/libs/shared_memory/named_shared_memory_posix.cc
+ create mode 100644 emulator/libs/shared_memory/named_shared_memory_win32.cc
+ create mode 100644 emulator/plugin/display/include/goldfish/display/video_share.h
+ create mode 100644 emulator/plugin/display/video_share.cc
+ create mode 100644 emulator/plugin/display/video_share_test.cc
+
+diff --git a/emulator/launcher/launch_qemu/BUILD.bazel b/emulator/launcher/launch_qemu/BUILD.bazel
+index 1b01dd7..3be9b05 100644
+--- a/emulator/launcher/launch_qemu/BUILD.bazel
++++ b/emulator/launcher/launch_qemu/BUILD.bazel
+@@ -72,6 +72,28 @@ cc_test(
+     ],
+ )
+ 
++cc_library(
++    name = "share_vid_device",
++    srcs = ["share_vid_device.cc"],
++    hdrs = ["share_vid_device.h"],
++    deps = [
++        ":device",
++        "@abseil-cpp//absl/container:flat_hash_map",
++        "@abseil-cpp//absl/status",
++    ],
++)
++
++cc_test(
++    name = "share_vid_device_test",
++    srcs = ["share_vid_device_test.cc"],
++    deps = [
++        ":fake_emulator",
++        ":share_vid_device",
++        "//emulator/libs/status_macros:status_matcher_macros",
++        "//emulator/libs/test:googletest_main",
++    ],
++)
++
+ cc_library(
+     name = "plugin_init",
+     srcs = ["plugin_init.cc"],
+@@ -774,6 +796,7 @@ cc_library(
+         ":network_device",
+         ":parameter_list",
+         ":plugin_init",
++        ":share_vid_device",
+         ":snapshot_device",
+         ":wifi_device",
+         "//emulator/launcher:avd",
+diff --git a/emulator/launcher/launch_qemu/launch_qemu.cc b/emulator/launcher/launch_qemu/launch_qemu.cc
+index 948e7ea..c3e1b3d 100644
+--- a/emulator/launcher/launch_qemu/launch_qemu.cc
++++ b/emulator/launcher/launch_qemu/launch_qemu.cc
+@@ -54,6 +54,7 @@
+ #include "network_device.h"
+ #include "parameter_list.h"
+ #include "plugin_init.h"
++#include "share_vid_device.h"
+ #include "snapshot_device.h"
+ #include "wifi_device.h"
+ 
+@@ -116,6 +117,7 @@ absl::Status LaunchQemu::addDevices() {
+     const bool factory_boot = IsUserdataNew(a);
+ 
+     addDevice<EnvPassthroughDevice>();
++    addDevice<ShareVidDevice>(o.share_vid != 0);
+     addDevice<PluginInit>();
+ 
+     addDevice<ParameterList>(std::initializer_list<std::string>{
+diff --git a/emulator/launcher/launch_qemu/share_vid_device.cc b/emulator/launcher/launch_qemu/share_vid_device.cc
+new file mode 100644
+index 0000000..4df3efe
+--- /dev/null
++++ b/emulator/launcher/launch_qemu/share_vid_device.cc
+@@ -0,0 +1,36 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "share_vid_device.h"
++
++#include <utility>
++
++namespace android::goldfish {
++
++ShareVidDevice::ShareVidDevice(bool enabled) : Device("share_vid"), enabled_(enabled) {}
++
++absl::Status ShareVidDevice::initialize(const EmulatorConfig& /*emulator*/) {
++    return absl::OkStatus();
++}
++
++absl::flat_hash_map<std::string, std::string> ShareVidDevice::getQemuEnv(
++        const EmulatorConfig& /*emulator*/) const {
++    absl::flat_hash_map<std::string, std::string> env;
++    if (enabled_) {
++        env.emplace("ANDROID_EMU_SHARE_VID", "1");
++    }
++    return env;
++}
++
++}  // namespace android::goldfish
+diff --git a/emulator/launcher/launch_qemu/share_vid_device.h b/emulator/launcher/launch_qemu/share_vid_device.h
+new file mode 100644
+index 0000000..8cee163
+--- /dev/null
++++ b/emulator/launcher/launch_qemu/share_vid_device.h
+@@ -0,0 +1,39 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#pragma once
++
++#include <string>
++
++#include "absl/container/flat_hash_map.h"
++#include "absl/status/status.h"
++
++#include "device.h"
++
++namespace android::goldfish {
++
++// Forwards the -share-vid switch to the QEMU/plugin process as an environment
++// variable (ANDROID_EMU_SHARE_VID=1).
++class ShareVidDevice : public Device {
++  public:
++    explicit ShareVidDevice(bool enabled);
++    absl::Status initialize(const EmulatorConfig& emulator) override;
++    absl::flat_hash_map<std::string, std::string> getQemuEnv(
++            const EmulatorConfig& emulator) const override;
++
++  private:
++    const bool enabled_;
++};
++
++}  // namespace android::goldfish
+diff --git a/emulator/launcher/launch_qemu/share_vid_device_test.cc b/emulator/launcher/launch_qemu/share_vid_device_test.cc
+new file mode 100644
+index 0000000..ff35ac7
+--- /dev/null
++++ b/emulator/launcher/launch_qemu/share_vid_device_test.cc
+@@ -0,0 +1,46 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "share_vid_device.h"
++
++#include <gtest/gtest.h>
++
++#include "gmock/gmock.h"
++
++#include "android/status/status_matcher_macros.h"
++#include "fake_emulator.h"
++
++namespace android::goldfish::test {
++
++using ::testing::IsEmpty;
++using ::testing::Pair;
++using ::testing::UnorderedElementsAre;
++
++TEST(ShareVidDeviceTest, DisabledEmitsNothing) {
++    FakeEmulator emu;
++    ShareVidDevice dev(false);
++    EXPECT_OK(dev.initialize(emu.config()));
++    EXPECT_THAT(dev.getQemuParameters(emu.config()), IsEmpty());
++    EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
++}
++
++TEST(ShareVidDeviceTest, EnabledForwardsTheShareVidSwitch) {
++    FakeEmulator emu;
++    ShareVidDevice dev(true);
++    EXPECT_OK(dev.initialize(emu.config()));
++    EXPECT_THAT(dev.getQemuEnv(emu.config()),
++                UnorderedElementsAre(Pair("ANDROID_EMU_SHARE_VID", "1")));
++}
++
++}  // namespace android::goldfish::test
+diff --git a/emulator/libs/shared_memory/BUILD.bazel b/emulator/libs/shared_memory/BUILD.bazel
+index 8897020..7615c72 100644
+--- a/emulator/libs/shared_memory/BUILD.bazel
++++ b/emulator/libs/shared_memory/BUILD.bazel
+@@ -35,6 +35,33 @@ cc_library(
+     ],
+ )
+ 
++cc_library(
++    name = "named_shared_memory",
++    srcs = select({
++        "@platforms//os:windows": ["named_shared_memory_win32.cc"],
++        "//conditions:default": ["named_shared_memory_posix.cc"],
++    }),
++    hdrs = [
++        "include/goldfish/memory/named_shared_memory.h",
++    ],
++    includes = ["include"],
++    linkopts = select({
++        # shm_open lives in librt on older glibc.
++        "@platforms//os:linux": ["-lrt"],
++        "//conditions:default": [],
++    }),
++    visibility = [
++        "//visibility:public",
++    ],
++    deps = select({
++        "@platforms//os:windows": ["//emulator/libs/windows:win32_utils"],
++        "//conditions:default": [],
++    }) + [
++        "@abseil-cpp//absl/status",
++        "@abseil-cpp//absl/strings",
++    ],
++)
++
+ cc_binary_with_manifest(
+     name = "shared_memory_test_helper",
+     testonly = True,
+diff --git a/emulator/libs/shared_memory/include/goldfish/memory/named_shared_memory.h b/emulator/libs/shared_memory/include/goldfish/memory/named_shared_memory.h
+new file mode 100644
+index 0000000..6755514
+--- /dev/null
++++ b/emulator/libs/shared_memory/include/goldfish/memory/named_shared_memory.h
+@@ -0,0 +1,125 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <string_view>
++
++#include "absl/status/status.h"
++
++namespace goldfish::memory {
++
++/**
++ * @brief A named shared memory region that other processes can open by name.
++ *
++ * Unlike `SharedMemory`, which memory-maps a file at a given path, this class
++ * creates the platform's named shared memory object:
++ *
++ * - Win32: a named file mapping. The kernel object name is `SHM_<name>`, which
++ *   is the name the classic emulator's readers (`videmulator<port>`) open.
++ * - POSIX: the `shm_open` object `/<name>`.
++ *
++ * The creator maps the region read-write. Readers open it read-only by name
++ * and must know the expected size up front, like the classic emulator's
++ * consumers.
++ *
++ * Thread Safety: creating and opening objects is thread-safe. Accessing the
++ * mapped bytes is subject to normal race conditions and requires
++ * synchronization (e.g. a seqlock) between processes.
++ *
++ * Resource Management: the underlying platform object lives as long as at
++ * least one process holds it open. Closing a creator's handle does not destroy
++ * it while a reader still has it open.
++ */
++class NamedSharedMemory {
++  public:
++    /// @brief Access mode for a reader.
++    enum class AccessMode : std::uint8_t {
++        kReadOnly,  ///< Read-only access.
++        kReadWrite  ///< Read-write access.
++    };
++
++    /**
++     * @brief Constructs a NamedSharedMemory object.
++     *
++     * @param name Logical region name, without any platform prefix (e.g.
++     *        `videmulator5554`).
++     * @param size Number of bytes this object maps.
++     */
++    NamedSharedMemory(std::string_view name, size_t size);
++
++    ~NamedSharedMemory();
++
++    NamedSharedMemory(NamedSharedMemory&& other) noexcept;
++    NamedSharedMemory& operator=(NamedSharedMemory&& other) noexcept;
++
++    NamedSharedMemory(const NamedSharedMemory&) = delete;
++    NamedSharedMemory& operator=(const NamedSharedMemory&) = delete;
++
++    /**
++     * @brief Creates the region, or attaches to an existing same-named region.
++     *
++     * Succeeds if a region with this name already exists and is at least
++     * `Size()` bytes (for example one left behind by a crashed emulator, or one
++     * still held by a reader). Fails if the existing region is smaller.
++     *
++     * @return Ok on success, or an error describing the platform failure.
++     */
++    absl::Status Create();
++
++    /**
++     * @brief Opens an existing region by name.
++     *
++     * @param access Read-only for consumers, read-write if the region was
++     *        created read-write.
++     * @return Ok on success, or an error describing the platform failure.
++     */
++    absl::Status Open(AccessMode access);
++
++    /// @brief True once Create() or Open() succeeded and the region is mapped.
++    bool IsOpen() const;
++
++    /// @brief Unmaps the region and closes the platform handle.
++    void Close();
++
++    /// @return Pointer to the mapped memory, or nullptr when not open.
++    void* Get() const { return address_; }
++
++    /// @return Number of mapped bytes.
++    size_t Size() const { return size_; }
++
++    /// @return The logical name passed to the constructor.
++    const std::string& Name() const { return name_; }
++
++    /// @return The platform object name (`SHM_<name>` on Win32, `/<name>` on
++    ///         POSIX).
++    std::string ObjectName() const;
++
++  private:
++    void Swap(NamedSharedMemory& other) noexcept;
++
++#ifdef _WIN32
++    void* handle_ = nullptr;
++#else
++    int fd_ = -1;
++    bool owner_ = false;
++#endif
++    std::string name_;
++    size_t size_ = 0;
++    void* address_ = nullptr;
++};
++
++}  // namespace goldfish::memory
+diff --git a/emulator/libs/shared_memory/named_shared_memory_posix.cc b/emulator/libs/shared_memory/named_shared_memory_posix.cc
+new file mode 100644
+index 0000000..27f1bfe
+--- /dev/null
++++ b/emulator/libs/shared_memory/named_shared_memory_posix.cc
+@@ -0,0 +1,149 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <cstdint>
++#include <string_view>
++#include <utility>
++
++#include "absl/status/status.h"
++#include "absl/strings/str_cat.h"
++
++#include "goldfish/memory/named_shared_memory.h"
++
++namespace goldfish::memory {
++
++std::string NamedSharedMemory::ObjectName() const {
++    // POSIX shm names start with a slash and live in the shm filesystem
++    // (e.g. /dev/shm on Linux).
++    return absl::StrCat("/", name_);
++}
++
++NamedSharedMemory::NamedSharedMemory(std::string_view name, size_t size)
++        : name_(name), size_(size) {}
++
++NamedSharedMemory::~NamedSharedMemory() {
++    Close();
++}
++
++NamedSharedMemory::NamedSharedMemory(NamedSharedMemory&& other) noexcept
++        : NamedSharedMemory("", 0) {
++    Swap(other);
++}
++
++NamedSharedMemory& NamedSharedMemory::operator=(NamedSharedMemory&& other) noexcept {
++    NamedSharedMemory(std::move(other)).Swap(*this);
++    return *this;
++}
++
++void NamedSharedMemory::Swap(NamedSharedMemory& other) noexcept {
++    std::swap(fd_, other.fd_);
++    std::swap(owner_, other.owner_);
++    std::swap(name_, other.name_);
++    std::swap(size_, other.size_);
++    std::swap(address_, other.address_);
++}
++
++bool NamedSharedMemory::IsOpen() const {
++    return fd_ != -1;
++}
++
++absl::Status NamedSharedMemory::Create() {
++    if (IsOpen()) {
++        return absl::AlreadyExistsError("Named shared memory is already open");
++    }
++    const std::string object_name = ObjectName();
++    int fd = shm_open(object_name.c_str(), O_CREAT | O_RDWR, 0600);
++    if (fd < 0) {
++        return absl::ErrnoToStatus(errno, absl::StrCat("Failed to create '", object_name, "'"));
++    }
++    struct stat status = {};
++    if (fstat(fd, &status) != 0) {
++        const int error = errno;
++        ::close(fd);
++        return absl::ErrnoToStatus(error, absl::StrCat("Failed to stat '", object_name, "'"));
++    }
++    // Only grow: an existing region may still be mapped by a reader.
++    if (static_cast<size_t>(status.st_size) < size_ && ftruncate(fd, size_) != 0) {
++        const int error = errno;
++        ::close(fd);
++        return absl::ErrnoToStatus(error, absl::StrCat("Failed to resize '", object_name, "'"));
++    }
++    void* address = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (address == MAP_FAILED) {
++        const int error = errno;
++        ::close(fd);
++        return absl::ErrnoToStatus(error, absl::StrCat("Failed to map '", object_name, "'"));
++    }
++    fd_ = fd;
++    owner_ = true;
++    address_ = address;
++    return absl::OkStatus();
++}
++
++absl::Status NamedSharedMemory::Open(AccessMode access) {
++    if (IsOpen()) {
++        return absl::AlreadyExistsError("Named shared memory is already open");
++    }
++    const std::string object_name = ObjectName();
++    const int flags = access == AccessMode::kReadOnly ? O_RDONLY : O_RDWR;
++    int fd = shm_open(object_name.c_str(), flags, 0);
++    if (fd < 0) {
++        return absl::ErrnoToStatus(errno, absl::StrCat("Failed to open '", object_name, "'"));
++    }
++    struct stat status = {};
++    if (fstat(fd, &status) != 0) {
++        const int error = errno;
++        ::close(fd);
++        return absl::ErrnoToStatus(error, absl::StrCat("Failed to stat '", object_name, "'"));
++    }
++    if (static_cast<size_t>(status.st_size) < size_) {
++        ::close(fd);
++        return absl::OutOfRangeError(absl::StrCat("'", object_name, "' is ", status.st_size,
++                                                  " bytes, expected at least ", size_));
++    }
++    const int prot = access == AccessMode::kReadOnly ? PROT_READ : (PROT_READ | PROT_WRITE);
++    void* address = mmap(nullptr, size_, prot, MAP_SHARED, fd, 0);
++    if (address == MAP_FAILED) {
++        const int error = errno;
++        ::close(fd);
++        return absl::ErrnoToStatus(error, absl::StrCat("Failed to map '", object_name, "'"));
++    }
++    fd_ = fd;
++    owner_ = false;
++    address_ = address;
++    return absl::OkStatus();
++}
++
++void NamedSharedMemory::Close() {
++    if (address_ != nullptr) {
++        munmap(address_, size_);
++        address_ = nullptr;
++    }
++    if (fd_ != -1) {
++        ::close(fd_);
++        fd_ = -1;
++    }
++    if (owner_) {
++        shm_unlink(ObjectName().c_str());
++        owner_ = false;
++    }
++}
++
++}  // namespace goldfish::memory
+diff --git a/emulator/libs/shared_memory/named_shared_memory_win32.cc b/emulator/libs/shared_memory/named_shared_memory_win32.cc
+new file mode 100644
+index 0000000..6ba0eba
+--- /dev/null
++++ b/emulator/libs/shared_memory/named_shared_memory_win32.cc
+@@ -0,0 +1,151 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include <windows.h>
++
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include "absl/status/status.h"
++#include "absl/strings/str_cat.h"
++
++#include "android/base/win32_unicode_string.h"
++#include "goldfish/memory/named_shared_memory.h"
++
++namespace goldfish::memory {
++
++namespace {
++
++// The classic emulator's Windows readers open `SHM_<handle>`, where <handle>
++// is `videmulator<port>`.
++constexpr std::string_view kObjectPrefix = "SHM_";
++
++absl::Status Win32Error(const std::string& what, DWORD error) {
++    return absl::InternalError(absl::StrCat(what, ": Win32 error ", error));
++}
++
++}  // namespace
++
++std::string NamedSharedMemory::ObjectName() const {
++    return absl::StrCat(kObjectPrefix, name_);
++}
++
++NamedSharedMemory::NamedSharedMemory(std::string_view name, size_t size)
++        : name_(name), size_(size) {}
++
++NamedSharedMemory::~NamedSharedMemory() {
++    Close();
++}
++
++NamedSharedMemory::NamedSharedMemory(NamedSharedMemory&& other) noexcept
++        : NamedSharedMemory("", 0) {
++    Swap(other);
++}
++
++NamedSharedMemory& NamedSharedMemory::operator=(NamedSharedMemory&& other) noexcept {
++    NamedSharedMemory(std::move(other)).Swap(*this);
++    return *this;
++}
++
++void NamedSharedMemory::Swap(NamedSharedMemory& other) noexcept {
++    std::swap(handle_, other.handle_);
++    std::swap(name_, other.name_);
++    std::swap(size_, other.size_);
++    std::swap(address_, other.address_);
++}
++
++bool NamedSharedMemory::IsOpen() const {
++    return handle_ != nullptr;
++}
++
++absl::Status NamedSharedMemory::Create() {
++    if (IsOpen()) {
++        return absl::AlreadyExistsError("Named shared memory is already open");
++    }
++    const std::string object_name = ObjectName();
++    const android::base::Win32UnicodeString wide_name(object_name.c_str());
++    HANDLE handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
++                                       static_cast<DWORD>(size_ >> 32),
++                                       static_cast<DWORD>(size_ & 0xFFFFFFFFu), wide_name.c_str());
++    if (handle == nullptr) {
++        return Win32Error(absl::StrCat("Failed to create named shared memory '", object_name, "'"),
++                          GetLastError());
++    }
++    // CreateFileMappingW succeeds even when it attached to an object created
++    // earlier, whose size is fixed by that first creator. Capture the hint
++    // before MapViewOfFile overwrites the last error.
++    const DWORD create_error = GetLastError();
++    // Returns nullptr if an existing region with this name is smaller than
++    // size_. A larger existing region is fine: we map only the prefix we need.
++    void* address = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size_);
++    if (address == nullptr) {
++        const DWORD error = GetLastError();
++        CloseHandle(handle);
++        if (create_error == ERROR_ALREADY_EXISTS) {
++            // Never treat the old, smaller object as the new region: report it
++            // as a failure so the caller can retry once readers have reopened.
++            return absl::OutOfRangeError(
++                    absl::StrCat("Named shared memory '", object_name,
++                                 "' already exists but is smaller than ", size_,
++                                 " bytes (Win32 error ", error, ")"));
++        }
++        return Win32Error(absl::StrCat("Failed to map named shared memory '", object_name, "' (",
++                                       size_, " bytes)"),
++                          error);
++    }
++    handle_ = handle;
++    address_ = address;
++    return absl::OkStatus();
++}
++
++absl::Status NamedSharedMemory::Open(AccessMode access) {
++    if (IsOpen()) {
++        return absl::AlreadyExistsError("Named shared memory is already open");
++    }
++    const std::string object_name = ObjectName();
++    const android::base::Win32UnicodeString wide_name(object_name.c_str());
++    const DWORD desired_access =
++            access == AccessMode::kReadOnly ? FILE_MAP_READ : FILE_MAP_ALL_ACCESS;
++    HANDLE handle = OpenFileMappingW(desired_access, FALSE, wide_name.c_str());
++    if (handle == nullptr) {
++        return Win32Error(absl::StrCat("Failed to open named shared memory '", object_name, "'"),
++                          GetLastError());
++    }
++    void* address = MapViewOfFile(handle, desired_access, 0, 0, size_);
++    if (address == nullptr) {
++        const DWORD error = GetLastError();
++        CloseHandle(handle);
++        return Win32Error(absl::StrCat("Failed to map named shared memory '", object_name, "' (",
++                                       size_, " bytes)"),
++                          error);
++    }
++    handle_ = handle;
++    address_ = address;
++    return absl::OkStatus();
++}
++
++void NamedSharedMemory::Close() {
++    if (address_ != nullptr) {
++        UnmapViewOfFile(address_);
++        address_ = nullptr;
++    }
++    if (handle_ != nullptr) {
++        CloseHandle(static_cast<HANDLE>(handle_));
++        handle_ = nullptr;
++    }
++}
++
++}  // namespace goldfish::memory
+diff --git a/emulator/plugin/avd/BUILD.bazel b/emulator/plugin/avd/BUILD.bazel
+index d6f9771..ab524b2 100644
+--- a/emulator/plugin/avd/BUILD.bazel
++++ b/emulator/plugin/avd/BUILD.bazel
+@@ -86,6 +86,7 @@ cc_library(
+         "//emulator/plugin/battery:battery_model",
+         "//emulator/plugin/display",
+         "//emulator/plugin/display:abstract_multi_display",
++        "//emulator/plugin/display:video_share",
+         "//emulator/plugin/grpc/input:input_dispatcher",
+         "//emulator/plugin/grpc/input:multi_display_touch_devices",
+         "//emulator/plugin/grpc/keyboard:key_code_resolver",
+diff --git a/emulator/plugin/avd/avd_extended_universe.cc b/emulator/plugin/avd/avd_extended_universe.cc
+index 22f2e9e..5f6cfbf 100644
+--- a/emulator/plugin/avd/avd_extended_universe.cc
++++ b/emulator/plugin/avd/avd_extended_universe.cc
+@@ -49,6 +49,7 @@
+ #include "goldfish/devices/vehicle/vehicle_device.h"
+ #include "goldfish/devices/xr/xr_device.h"
+ #include "goldfish/display/abstract_multi_display.h"
++#include "goldfish/display/video_share.h"
+ #include "goldfish/legacy/adb_qemud_pipe_plug.h"
+ #include "goldfish/legacy/adb_qemud_service.h"
+ #include "goldfish/legacy/logcat_pipe_plug.h"
+@@ -399,6 +400,7 @@ void AvdExtendedUniverse::ShutdownNotifierDeleter::operator()(Notifier* notifier
+ AvdExtendedUniverse::~AvdExtendedUniverse() {
+     SetExitCrashAnnotations();
+ 
++    video_share.reset();
+     metrics_ping_timer.reset();
+     perf_stat_reporter_task.reset();
+ 
+@@ -551,6 +553,22 @@ void AvdExtendedUniverse::OnUniverseBuildComplete() {
+     InstallKeyboard();
+     CreateConfiguredSecondaryDisplays();
+ 
++    // -share-vid: publish display 0 into the classic videmulator<port>
++    // region. Off unless the launcher forwarded the switch.
++    if (android::base::System::Get()->EnvGet("ANDROID_EMU_SHARE_VID") == "1") {
++        const int console_port = Props().serial_number;
++        auto share_result = display::VideoShareWriter::Create(
++                GetMultiDisplay(), console_port, {.fps = 30, .display_id = 0});
++        if (!share_result.ok()) {
++            LOG(WARNING) << "Failed to start video sharing as "
++                         << display::VideoShareName(console_port) << ": "
++                         << share_result.status();
++        } else {
++            video_share = *std::move(share_result);
++            LOG(INFO) << "Sharing display 0 as " << display::VideoShareName(console_port);
++        }
++    }
++
+     android::crashreport::CrashReporter::Get().SetAnnotation(
+             android::crashreport::kAnnotationSessionPhase, "RUNNING_GENERAL");
+ }
+diff --git a/emulator/plugin/avd/avd_extended_universe.h b/emulator/plugin/avd/avd_extended_universe.h
+index 8451074..4b48c4e 100644
+--- a/emulator/plugin/avd/avd_extended_universe.h
++++ b/emulator/plugin/avd/avd_extended_universe.h
+@@ -50,6 +50,10 @@ typedef struct Notifier Notifier;
+ typedef struct VMChangeStateEntry VMChangeStateEntry;
+ }
+ 
++namespace goldfish::display {
++class VideoShareWriter;
++}
++
+ namespace goldfish::avd {
+ 
+ struct AvdExtendedUniverse : public AvdUniverse {
+@@ -121,6 +125,8 @@ struct AvdExtendedUniverse : public AvdUniverse {
+ 
+     std::unique_ptr<display::IMultiDisplay> multi_display;
+     display::IMultiDisplay::ScopedRotationSubscription display_rotation_subscription;
++    // Declared after multi_display so it is torn down before it.
++    std::unique_ptr<display::VideoShareWriter> video_share;
+ 
+     devices::ConnectorRegistry test_tools_connector_registry;
+     avd_universe::battery::ObservableBattery::ScopedCallbackHandle battery_subscription;
+diff --git a/emulator/plugin/display/BUILD.bazel b/emulator/plugin/display/BUILD.bazel
+index 33ad866..2aa18ee 100644
+--- a/emulator/plugin/display/BUILD.bazel
++++ b/emulator/plugin/display/BUILD.bazel
+@@ -289,6 +289,43 @@ cc_binary_with_manifest(
+     ],
+ )
+ 
++cc_library(
++    name = "video_share",
++    srcs = ["video_share.cc"],
++    hdrs = ["include/goldfish/display/video_share.h"],
++    includes = ["include"],
++    visibility = ["//visibility:public"],
++    deps = [
++        ":abstract_multi_display",
++        ":base",
++        "//emulator/libs/async:async_api",
++        "//emulator/libs/async:libuv_event_loop",
++        "//emulator/libs/async:threaded_event_loop",
++        "//emulator/libs/display_pipeline:core",
++        "//emulator/libs/shared_memory:named_shared_memory",
++        "@abseil-cpp//absl/functional:function_ref",
++        "@abseil-cpp//absl/log",
++        "@abseil-cpp//absl/status",
++        "@abseil-cpp//absl/status:statusor",
++        "@abseil-cpp//absl/strings",
++        "@abseil-cpp//absl/time",
++        "@abseil-cpp//absl/types:span",
++    ],
++)
++
++cc_test(
++    name = "video_share_test",
++    size = "small",
++    srcs = ["video_share_test.cc"],
++    deps = [
++        ":video_share",
++        "//emulator/libs/shared_memory:named_shared_memory",
++        "//emulator/libs/test:googletest_main",
++        "@abseil-cpp//absl/status",
++        "@abseil-cpp//absl/time",
++    ],
++)
++
+ cc_library(
+     name = "test-display",
+     testonly = True,
+diff --git a/emulator/plugin/display/include/goldfish/display/video_share.h b/emulator/plugin/display/include/goldfish/display/video_share.h
+new file mode 100644
+index 0000000..3c7e414
+--- /dev/null
++++ b/emulator/plugin/display/include/goldfish/display/video_share.h
+@@ -0,0 +1,327 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <string>
++
++#include "absl/functional/function_ref.h"
++#include "absl/status/status.h"
++#include "absl/status/statusor.h"
++#include "absl/time/time.h"
++
++#include "goldfish/async/event_loop.h"
++#include "goldfish/display/display.h"
++#include "goldfish/display/frame.h"
++
++namespace goldfish::memory {
++class NamedSharedMemory;
++}
++
++namespace goldfish::display {
++
++class IMultiDisplay;
++class LatestFramePump;
++
++/**
++ * @brief The 24-byte header of the classic `-share-vid` shared memory region.
++ *
++ * Byte-compatible with the classic emulator's `VideoFrameSharer::VideoInfo`:
++ * the pixels start at offset 24 and readers depend on this layout. Do not
++ * reorder, resize, or change the field types.
++ *
++ * The pixels are one tightly packed BGRA plane, rows top-down
++ * (`stride = width * 4`). That is what the bundled screenshot library reads:
++ * it documents the region as "width * height BGRA pixels" and copies the
++ * bytes as is for its BGRA output.
++ */
++struct VideoShareInfo {
++    uint32_t width = 0;         ///< Frame width in pixels.
++    uint32_t height = 0;        ///< Frame height in pixels.
++    uint32_t fps = 0;           ///< Target fps; bit 31 is kVideoShareSeqlockFlag.
++    uint32_t frame_number = 0;  ///< Seqlock sequence number.
++    uint64_t ts_us = 0;         ///< Frame timestamp in microseconds.
++};
++
++static_assert(sizeof(VideoShareInfo) == 24, "The classic header is 24 bytes");
++static_assert(offsetof(VideoShareInfo, width) == 0);
++static_assert(offsetof(VideoShareInfo, height) == 4);
++static_assert(offsetof(VideoShareInfo, fps) == 8);
++static_assert(offsetof(VideoShareInfo, frame_number) == 12);
++static_assert(offsetof(VideoShareInfo, ts_us) == 16);
++
++/// Set in bit 31 of VideoShareInfo::fps: frame_number is a seqlock sequence
++/// number (odd while pixels are being written, even when complete). The
++/// bundled screenshot library does not interpret this bit (it only logs the
++/// field); it is kept because it is part of the classic writer's format.
++inline constexpr uint32_t kVideoShareSeqlockFlag = 0x80000000u;
++
++/// Bytes of the header before the pixels.
++inline constexpr size_t kVideoShareHeaderBytes = sizeof(VideoShareInfo);
++
++/**
++ * @brief The logical handle of the classic shared memory region.
++ *
++ * @param console_port The emulator console (telnet) port.
++ * @return `videmulator<console_port>` (the Win32 kernel object is
++ *         `SHM_videmulator<console_port>`).
++ */
++std::string VideoShareName(int console_port);
++
++/**
++ * @brief Bytes of one tightly packed BGRA frame.
++ *
++ * There is no rounding: the bundled reader uses `stride = width * 4` and
++ * requires `width * height * 4` pixel bytes for any non-zero width and height,
++ * including odd ones.
++ *
++ * @param width Frame width in pixels.
++ * @param height Frame height in pixels.
++ */
++size_t VideoShareBgraBytes(uint32_t width, uint32_t height);
++
++/**
++ * @brief Destination for one tightly packed BGRA frame.
++ *
++ * The bytes are `B, G, R, A` in memory order, rows top-down.
++ */
++struct Bgra8888Target {
++    Plane plane;  ///< One plane; `stride` is normally `width * 4`.
++};
++
++/**
++ * @brief Writes frames in the bundled reader's format into a named shared memory region.
++ *
++ * The region is created lazily on the first frame and recreated when the frame
++ * no longer fits (e.g. after a resolution change). Frame writes follow the
++ * classic seqlock protocol: frame_number becomes odd before the pixels are
++ * written and even again once the frame and timestamp are complete.
++ *
++ * Thread Safety: not thread-safe; use one writer per region and call it from a
++ * single thread.
++ */
++class VideoShareFrameWriter {
++  public:
++    /**
++     * @brief Creates the named region for one frame size.
++     *
++     * On success stores the mapped region in `region` and returns Ok. On
++     * failure returns the platform error and leaves `region` null; the caller
++     * keeps the frame and retries later.
++     */
++    using RegionFactory = std::function<absl::Status(
++            const std::string& name, size_t size,
++            std::unique_ptr<memory::NamedSharedMemory>* region)>;
++
++    VideoShareFrameWriter(std::string name, uint32_t fps);
++
++    /**
++     * @param name Region name.
++     * @param fps Target fps.
++     * @param create_region Creates the region. Tests inject one that fails to
++     *        simulate a region that cannot be grown yet.
++     */
++    VideoShareFrameWriter(std::string name, uint32_t fps, RegionFactory create_region);
++    ~VideoShareFrameWriter();
++
++    VideoShareFrameWriter(const VideoShareFrameWriter&) = delete;
++    VideoShareFrameWriter& operator=(const VideoShareFrameWriter&) = delete;
++
++    /**
++     * @brief Publishes one BGRA frame.
++     *
++     * @param width Frame width; any non-zero value (odd is supported).
++     * @param height Frame height; any non-zero value (odd is supported).
++     * @param ts_us Timestamp in microseconds.
++     * @param read Fills the given BGRA target. If it returns an error, an
++     *        opaque black frame is published instead so readers never see a
++     *        torn frame behind an even sequence number.
++     * @return Ok on success, the `read` error if it failed, or an error from
++     *         creating the shared memory region.
++     */
++    absl::Status WriteBgra(uint32_t width, uint32_t height, uint64_t ts_us,
++                           absl::FunctionRef<absl::Status(Bgra8888Target)> read);
++
++    /// @return The value written to VideoShareInfo::fps (fps | seqlock flag).
++    uint32_t fps_field() const { return fps_ | kVideoShareSeqlockFlag; }
++
++    /// @return The last even sequence number written (0 before the first frame).
++    uint32_t sequence() const { return sequence_; }
++
++    /// @return Whether a region is currently mapped. False after a write that
++    ///         could not create or grow it.
++    bool has_region() const;
++
++  private:
++    absl::Status EnsureRegion(uint32_t width, uint32_t height);
++
++    const std::string name_;
++    const uint32_t fps_;
++    RegionFactory create_region_;
++    std::unique_ptr<memory::NamedSharedMemory> region_;
++    uint32_t sequence_ = 0;
++};
++
++/**
++ * @brief Runs the newest submitted action at most once per interval.
++ *
++ * Unlike a plain rate limiter, Submit() never drops the newest action: while
++ * the interval is still running it keeps the action (an older kept action is
++ * replaced) and asks `schedule` to run the task that calls RunPending() when
++ * the interval ends. That is what lets the last frame of an animation reach
++ * its consumer even though no further frame event arrives.
++ *
++ * Thread Safety: not thread-safe; call it from one thread.
++ */
++class LatestActionThrottle {
++  public:
++    /// @brief Returns the current time.
++    using NowFn = std::function<absl::Time()>;
++    /// @brief Arranges for RunPending() to run after the given delay.
++    using ScheduleFn = std::function<void(absl::Duration delay)>;
++    /// @brief The unit of work that runs at most once per interval.
++    using Action = std::function<void()>;
++
++    /**
++     * @param interval Minimum time between two actions.
++     * @param now Returns the current time.
++     * @param schedule Schedules the task that calls RunPending().
++     */
++    LatestActionThrottle(absl::Duration interval, NowFn now, ScheduleFn schedule);
++
++    /**
++     * @brief Runs `action` now or keeps it for the end of the interval.
++     *
++     * A null action is ignored. While an action is kept, a later Submit()
++     * replaces it, so only the newest action ever runs. While a retry from
++     * RetryAfter() is waiting, the replacement keeps the retry delay.
++     */
++    void Submit(Action action);
++
++    /**
++     * @brief Runs the kept action if the interval has ended.
++     *
++     * Must be called by the task that `schedule` arranged, on the same thread
++     * as Submit(). If the task fires early, the action is kept and scheduled
++     * again for the remainder of its deadline (the interval, or the retry
++     * delay set by RetryAfter()).
++     */
++    void RunPending();
++
++    /**
++     * @brief Keeps `action` and runs it after `delay`, bypassing the interval.
++     *
++     * Used to retry an action that failed (for example because the shared
++     * memory region could not be grown yet). A later Submit() replaces the
++     * action but keeps the retry delay.
++     */
++    void RetryAfter(Action action, absl::Duration delay);
++
++    /// @brief Drops the kept action; it will never run.
++    void Cancel();
++
++    /**
++     * @brief Drops the kept action and ignores all later submissions.
++     *
++     * Once stopped, Submit(), RetryAfter() and RunPending() do nothing. That
++     * keeps a task that was already queued when the owner began tearing down
++     * from arming a timer or running an action again.
++     */
++    void Stop();
++
++    /// @return Whether an action is waiting to run.
++    bool has_pending() const { return static_cast<bool>(pending_); }
++
++  private:
++    const absl::Duration interval_;
++    NowFn now_;
++    ScheduleFn schedule_;
++    Action pending_;
++    absl::Time deadline_ = absl::InfiniteFuture();
++    absl::Time last_run_ = absl::InfinitePast();
++    bool retrying_ = false;
++    bool stopped_ = false;
++};
++
++/**
++ * @brief Keeps the `videmulator<port>` region up to date with a display.
++ *
++ * Subscribes to the configured display's frames through LatestFramePump on a
++ * dedicated worker thread, reads them as RGBA in their native orientation
++ * (the bundled reader applies no rotation), converts them to BGRA, and feeds
++ * VideoShareFrameWriter. At most `Options::fps` frames per second are
++ * published. A frame that arrives while the rate limit is active is not
++ * dropped: the newest one is kept and published when the window ends, even if
++ * no further frame event arrives. If the region cannot be created or grown
++ * yet (for example while a reader still holds the old mapping), the newest
++ * frame is kept and retried after a short delay; a newer frame replaces it and
++ * stopping the share cancels the retry. Frames are only captured while this
++ * object is alive.
++ *
++ * Thread Safety: Create() and the destructor may be called from any thread;
++ * all frame work runs on the internal worker thread.
++ */
++class VideoShareWriter {
++  public:
++    struct Options {
++        /// Maximum frames per second written to the region.
++        uint32_t fps;
++        /// Display whose frames are shared.
++        uint32_t display_id;
++    };
++
++    /**
++     * @brief Starts sharing `display_id` into `videmulator<console_port>`.
++     *
++     * @param displays Display registry to capture from.
++     * @param console_port Emulator console port (must be > 0).
++     * @param options Capture options.
++     * @return The running writer, or an error if the worker could not start.
++     */
++    static absl::StatusOr<std::unique_ptr<VideoShareWriter>> Create(IMultiDisplay& displays,
++                                                                    int console_port,
++                                                                    Options options);
++
++    ~VideoShareWriter();
++
++    VideoShareWriter(const VideoShareWriter&) = delete;
++    VideoShareWriter& operator=(const VideoShareWriter&) = delete;
++
++  private:
++    VideoShareWriter(IMultiDisplay& displays, Options options, std::string region_name);
++
++    void OnWorkerTick();
++    void ProcessFrame(FramePtr frame);
++    void PublishFrame(const FramePtr& frame);
++    void SchedulePendingPublish(absl::Duration delay);
++
++    IMultiDisplay& displays_;
++    const Options options_;
++    absl::Duration frame_interval_;
++    std::unique_ptr<async::EventLoop> worker_;
++    std::shared_ptr<LatestFramePump> pump_;
++    IDisplay::ScopedFrameListener listener_;
++    std::weak_ptr<IDisplay> display_;
++    async::EventLoop::ScopedTimer tick_timer_;
++    async::EventLoop::ScopedTimer pending_timer_;
++    VideoShareFrameWriter frame_writer_;
++    LatestActionThrottle throttle_;
++    Dimensions last_dimensions_;
++};
++
++}  // namespace goldfish::display
+diff --git a/emulator/plugin/display/video_share.cc b/emulator/plugin/display/video_share.cc
+new file mode 100644
+index 0000000..d5e2636
+--- /dev/null
++++ b/emulator/plugin/display/video_share.cc
+@@ -0,0 +1,425 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "goldfish/display/video_share.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstring>
++#include <memory>
++#include <string>
++#include <utility>
++
++#include "absl/log/log.h"
++#include "absl/strings/str_cat.h"
++#include "absl/time/clock.h"
++#include "absl/types/span.h"
++
++#include "goldfish/async/libuv_event_loop.h"
++#include "goldfish/async/threaded_event_loop.h"
++#include "goldfish/display/abstract_multi_display.h"
++#include "goldfish/display/latest_frame_pump.h"
++#include "goldfish/memory/named_shared_memory.h"
++
++namespace goldfish::display {
++namespace {
++
++// How often the service retries attaching to a display that does not exist
++// yet (displays are created after the AVD universe during QEMU startup).
++constexpr absl::Duration kAttachRetryInterval = absl::Milliseconds(100);
++
++// How often a frame is retried when the shared memory region could not be
++// created or grown (on Windows a reader may still hold the old, smaller
++// mapping). Long enough not to spin, short enough to recover quickly.
++constexpr absl::Duration kRegionRetryInterval = absl::Milliseconds(300);
++
++absl::Status CreateNamedRegion(const std::string& name, size_t size,
++                               std::unique_ptr<memory::NamedSharedMemory>* region) {
++    auto created = std::make_unique<memory::NamedSharedMemory>(name, size);
++    if (absl::Status status = created->Create(); !status.ok()) {
++        return status;
++    }
++    *region = std::move(created);
++    return absl::OkStatus();
++}
++
++}  // namespace
++
++std::string VideoShareName(int console_port) {
++    return absl::StrCat("videmulator", console_port);
++}
++
++size_t VideoShareBgraBytes(uint32_t width, uint32_t height) {
++    return static_cast<size_t>(width) * height * 4;
++}
++
++VideoShareFrameWriter::VideoShareFrameWriter(std::string name, uint32_t fps)
++        : VideoShareFrameWriter(std::move(name), fps, CreateNamedRegion) {}
++
++VideoShareFrameWriter::VideoShareFrameWriter(std::string name, uint32_t fps,
++                                             RegionFactory create_region)
++        : name_(std::move(name)), fps_(fps), create_region_(std::move(create_region)) {}
++
++VideoShareFrameWriter::~VideoShareFrameWriter() = default;
++
++bool VideoShareFrameWriter::has_region() const {
++    return region_ && region_->IsOpen();
++}
++
++absl::Status VideoShareFrameWriter::EnsureRegion(uint32_t width, uint32_t height) {
++    const size_t needed = kVideoShareHeaderBytes + VideoShareBgraBytes(width, height);
++    if (region_ && region_->IsOpen()) {
++        if (region_->Size() >= needed) {
++            return absl::OkStatus();
++        }
++        // The old region is too small. Publish the new dimensions in it first:
++        // the bundled reader checks the header against the size of its mapping
++        // and returns MODAVD_E_RESIZED, so its caller closes the old region and
++        // we can create the bigger one. On Windows CreateFileMapping would
++        // otherwise attach to the smaller object; if a reader still holds it,
++        // Create() below fails and the next frame retries.
++        auto* info = static_cast<VideoShareInfo*>(region_->Get());
++        auto sequence = std::atomic_ref<uint32_t>(info->frame_number);
++        const uint32_t previous = sequence.load(std::memory_order_acquire);
++        sequence.store(previous + 1, std::memory_order_release);
++        info->width = width;
++        info->height = height;
++        sequence.store(previous + 2, std::memory_order_release);
++        sequence_ = previous + 2;
++        region_.reset();
++    }
++
++    std::unique_ptr<memory::NamedSharedMemory> region;
++    if (absl::Status status = create_region_(name_, needed, &region); !status.ok()) {
++        return status;
++    }
++    if (!region) {
++        return absl::InternalError(
++                absl::StrCat("The region factory returned no shared memory for '", name_, "'"));
++    }
++    // Continue the sequence across a region change (readers compare it for
++    // "increased"), and adopt the existing sequence if we attached to a region
++    // left behind by an earlier run.
++    auto* info = static_cast<VideoShareInfo*>(region->Get());
++    auto existing_sequence = std::atomic_ref<uint32_t>(info->frame_number);
++    sequence_ = std::max(sequence_, existing_sequence.load(std::memory_order_acquire) & ~1U);
++    existing_sequence.store(sequence_, std::memory_order_release);
++    region_ = std::move(region);
++    return absl::OkStatus();
++}
++
++absl::Status VideoShareFrameWriter::WriteBgra(uint32_t width, uint32_t height, uint64_t ts_us,
++                                              absl::FunctionRef<absl::Status(Bgra8888Target)> read) {
++    if (width == 0 || height == 0) {
++        return absl::InvalidArgumentError(
++                absl::StrCat("BGRA frames must have non-zero dimensions, got ", width, "x", height));
++    }
++    if (absl::Status status = EnsureRegion(width, height); !status.ok()) {
++        return status;
++    }
++
++    auto* info = static_cast<VideoShareInfo*>(region_->Get());
++    auto* pixels = static_cast<uint8_t*>(region_->Get()) + kVideoShareHeaderBytes;
++    const size_t pixel_bytes = VideoShareBgraBytes(width, height);
++
++    auto sequence = std::atomic_ref<uint32_t>(info->frame_number);
++    // Odd: a write is in progress and readers must not copy the pixels.
++    sequence.store(sequence_ + 1, std::memory_order_release);
++    info->width = width;
++    info->height = height;
++    info->fps = fps_field();
++
++    const Bgra8888Target target{
++        .plane = Plane{.data = absl::MakeSpan(pixels, pixel_bytes),
++                       .stride = static_cast<size_t>(width) * 4},
++    };
++    const absl::Status read_status = read(target);
++    if (!read_status.ok()) {
++        // Never leave a torn frame behind an even sequence number: publish
++        // opaque black instead.
++        std::memset(pixels, 0, pixel_bytes);
++        for (size_t i = 3; i < pixel_bytes; i += 4) {
++            pixels[i] = 0xFF;
++        }
++    }
++    info->ts_us = ts_us;
++    // Even: the frame is complete.
++    sequence_ += 2;
++    sequence.store(sequence_, std::memory_order_release);
++    return read_status;
++}
++
++LatestActionThrottle::LatestActionThrottle(absl::Duration interval, NowFn now,
++                                           ScheduleFn schedule)
++        : interval_(interval), now_(std::move(now)), schedule_(std::move(schedule)) {}
++
++void LatestActionThrottle::Submit(Action action) {
++    if (stopped_ || !action) {
++        return;
++    }
++    const absl::Time now = now_();
++    if (!retrying_ && (last_run_ == absl::InfinitePast() || now - last_run_ >= interval_)) {
++        // The interval has ended: run the newest action and supersede an older
++        // one that may still be waiting.
++        pending_ = nullptr;
++        last_run_ = now;
++        action();
++        return;
++    }
++    pending_ = std::move(action);
++    if (retrying_) {
++        // A newer frame replaces the retrying one, but it must not make the
++        // region retries more frequent than the retry delay.
++        schedule_(deadline_ > now ? deadline_ - now : absl::ZeroDuration());
++        return;
++    }
++    deadline_ = last_run_ + interval_;
++    schedule_(deadline_ - now);
++}
++
++void LatestActionThrottle::RunPending() {
++    if (stopped_ || !pending_) {
++        return;
++    }
++    const absl::Time now = now_();
++    if (now < deadline_) {
++        // The timer fired early (timer resolution): keep the action and wait
++        // for the rest of its deadline.
++        schedule_(deadline_ - now);
++        return;
++    }
++    Action action = std::move(pending_);
++    pending_ = nullptr;
++    retrying_ = false;
++    deadline_ = absl::InfiniteFuture();
++    last_run_ = now;
++    action();
++}
++
++void LatestActionThrottle::RetryAfter(Action action, absl::Duration delay) {
++    if (stopped_ || !action) {
++        return;
++    }
++    pending_ = std::move(action);
++    retrying_ = true;
++    deadline_ = now_() + delay;
++    schedule_(delay);
++}
++
++void LatestActionThrottle::Cancel() {
++    pending_ = nullptr;
++    retrying_ = false;
++    deadline_ = absl::InfiniteFuture();
++}
++
++void LatestActionThrottle::Stop() {
++    stopped_ = true;
++    Cancel();
++}
++
++VideoShareWriter::VideoShareWriter(IMultiDisplay& displays, Options options,
++                                   std::string region_name)
++        : displays_(displays)
++        , options_(options)
++        , frame_interval_(absl::Microseconds(1000000 / options.fps))
++        , frame_writer_(std::move(region_name), options.fps)
++        , throttle_(frame_interval_, [] { return absl::Now(); },
++                    [this](absl::Duration delay) { SchedulePendingPublish(delay); }) {}
++
++VideoShareWriter::~VideoShareWriter() {
++    // Stop producing new work first: the repeating tick must not attach a new
++    // frame listener after the one below is removed. Timer::Cancel is a
++    // blocking post, so no tick callback is running afterwards.
++    tick_timer_.reset();
++    // Unregister the frame source. This waits for an in-flight listener
++    // callback; frames already queued in the worker may still be delivered,
++    // but they see the stopped throttle once the cleanup below has run.
++    listener_.reset();
++    display_.reset();
++    // Let the worker run everything that was queued before this point and
++    // then clean up the publish state and its timer on the worker thread
++    // itself. Doing it there is what keeps a queued frame from arming a timer
++    // after the share has stopped: all of these run serially on one thread.
++    if (worker_) {
++        auto cleanup = [this] {
++            throttle_.Stop();
++            pending_timer_.reset();
++        };
++        if (worker_->IsOnLoopThread()) {
++            cleanup();
++        } else {
++            worker_->PostAndWait(cleanup).IgnoreError();
++        }
++    }
++    // Stops and joins the worker; pending pump drains are cancelled afterwards.
++    worker_.reset();
++    pump_.reset();
++    // frame_writer_ is destroyed after this body, once no task can write.
++}
++
++absl::StatusOr<std::unique_ptr<VideoShareWriter>> VideoShareWriter::Create(IMultiDisplay& displays,
++                                                                           int console_port,
++                                                                           Options options) {
++    if (console_port <= 0) {
++        return absl::InvalidArgumentError(
++                absl::StrCat("Invalid console port for video sharing: ", console_port));
++    }
++    if (options.fps == 0) {
++        return absl::InvalidArgumentError("Video sharing fps must be greater than 0");
++    }
++
++    auto writer = std::unique_ptr<VideoShareWriter>(
++            new VideoShareWriter(displays, options, VideoShareName(console_port)));
++    writer->worker_ = async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create());
++    if (!writer->worker_) {
++        return absl::InternalError("Failed to start the video share worker thread");
++    }
++
++    writer->pump_ = std::make_shared<LatestFramePump>(
++            [&displays = displays, id = options.display_id]() -> std::shared_ptr<IDisplay> {
++                auto display = displays.GetDisplay(id);
++                if (!display.ok()) {
++                    return nullptr;
++                }
++                return display->lock();
++            },
++            writer->worker_.get(),
++            [writer_ptr = writer.get()](FramePtr frame) {
++                writer_ptr->ProcessFrame(std::move(frame));
++            });
++
++    writer->tick_timer_ = writer->worker_->ScheduleRepeating(
++            [writer_ptr = writer.get()]() {
++                writer_ptr->OnWorkerTick();
++                return true;
++            },
++            absl::ZeroDuration(), kAttachRetryInterval);
++    if (!writer->tick_timer_) {
++        return absl::InternalError("Failed to schedule the video share worker tick");
++    }
++    return writer;
++}
++
++void VideoShareWriter::OnWorkerTick() {
++    if (listener_) {
++        auto locked = display_.lock();
++        if (locked && !locked->AcquireLatestFrame().removed) {
++            return;
++        }
++        // The display went away (e.g. it was recreated): detach and retry.
++        listener_.reset();
++        display_.reset();
++    }
++
++    auto display = displays_.GetDisplay(options_.display_id);
++    if (!display.ok()) {
++        return;
++    }
++    auto locked = display->lock();
++    if (!locked) {
++        return;
++    }
++    listener_ = locked->AddFrameListener(
++            [pump = pump_](const FrameEvent& event) { pump->OnEvent(event); });
++    display_ = locked;
++    if (auto latest = locked->AcquireLatestFrame(); latest.frame) {
++        pump_->OnEvent(latest.frame->event());
++    }
++}
++
++void VideoShareWriter::ProcessFrame(FramePtr frame) {
++    if (!frame) {
++        return;
++    }
++    const Dimensions dimensions = frame->dimensions();
++    if (dimensions.width == 0 || dimensions.height == 0) {
++        return;
++    }
++    if (dimensions != last_dimensions_) {
++        // The next write rebuilds the region for the new size. A frame kept for
++        // the old region must not be written after it was replaced.
++        throttle_.Cancel();
++        last_dimensions_ = dimensions;
++    }
++    throttle_.Submit([this, frame = std::move(frame)] { PublishFrame(frame); });
++}
++
++void VideoShareWriter::PublishFrame(const FramePtr& frame) {
++    const Dimensions dimensions = frame->dimensions();
++    const uint32_t width = dimensions.width;
++    const uint32_t height = dimensions.height;
++
++    const absl::Time capture_time = frame->event().capture_time;
++    const uint64_t ts_us = absl::ToUnixMicros(
++            capture_time == absl::InfinitePast() ? absl::Now() : capture_time);
++
++    const absl::Status status = frame_writer_.WriteBgra(
++            width, height, ts_us, [&frame, width, height](Bgra8888Target target) -> absl::Status {
++                // The bundled reader wants the pixels as BGRA, rows top-down, in
++                // the display's native orientation (it does not rotate). The
++                // pipeline hands us RGBA, which is the same 4 bytes per pixel
++                // with R and B swapped.
++                const ReadRequest request{
++                    .rotation = ImageRotation::kRotation0,
++                    .output = {0, 0},
++                };
++                auto result = frame->ReadInto(
++                        request, [&](const ReadLayout& layout) -> absl::StatusOr<Rgba8888Target> {
++                            if (layout.dimensions.width != width ||
++                                layout.dimensions.height != height) {
++                                return absl::InternalError(absl::StrCat(
++                                        "Unexpected RGBA layout ", layout.dimensions.width, "x",
++                                        layout.dimensions.height, ", expected ", width, "x",
++                                        height));
++                            }
++                            return Rgba8888Target{.plane = target.plane};
++                        });
++                if (!result.ok()) {
++                    return result.status();
++                }
++                uint8_t* pixels = target.plane.data.data();
++                for (size_t i = 0; i + 3 < target.plane.data.size(); i += 4) {
++                    std::swap(pixels[i], pixels[i + 2]);
++                }
++                return absl::OkStatus();
++            });
++    if (!status.ok()) {
++        LOG(WARNING) << "Failed to share display frame: " << status;
++        // Keep the frame when the region could not be created or grown (for
++        // example because a Windows reader still holds the old, smaller
++        // mapping). Retry on the same timer mechanism: a newer frame replaces
++        // this one and stopping the share cancels it. A failed frame read is
++        // not retried: it was already replaced by opaque black.
++        if (!frame_writer_.has_region()) {
++            throttle_.RetryAfter([this, frame] { PublishFrame(frame); }, kRegionRetryInterval);
++        }
++    }
++}
++
++void VideoShareWriter::SchedulePendingPublish(absl::Duration delay) {
++    // libuv timers have millisecond resolution; a sub-millisecond remainder
++    // would turn into a zero-delay timer that fires early again and again.
++    if (delay <= absl::ZeroDuration()) {
++        delay = absl::Milliseconds(1);
++    }
++    if (!pending_timer_) {
++        pending_timer_ = worker_->CreateTimer([this] {
++            throttle_.RunPending();
++            return false;
++        });
++    }
++    pending_timer_->Schedule(delay);
++}
++
++}  // namespace goldfish::display
+diff --git a/emulator/plugin/display/video_share_test.cc b/emulator/plugin/display/video_share_test.cc
+new file mode 100644
+index 0000000..4aa9ab1
+--- /dev/null
++++ b/emulator/plugin/display/video_share_test.cc
+@@ -0,0 +1,739 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "goldfish/display/video_share.h"
++
++#include <gtest/gtest.h>
++
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <functional>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "absl/status/status.h"
++#include "absl/time/time.h"
++
++#include "goldfish/memory/named_shared_memory.h"
++
++namespace goldfish::display {
++namespace {
++
++std::string UniqueName() {
++    static int counter = 0;
++    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
++    return "a8_share_test_" + std::to_string(now) + "_" + std::to_string(++counter);
++}
++
++absl::Status FillBgra(Bgra8888Target target) {
++    uint8_t value = 0;
++    for (size_t i = 0; i < target.plane.data.size(); i += 4) {
++        target.plane.data[i + 0] = value++;
++        target.plane.data[i + 1] = value++;
++        target.plane.data[i + 2] = value++;
++        target.plane.data[i + 3] = 0xFF;
++    }
++    return absl::OkStatus();
++}
++
++// A deterministic BGRA pattern; every byte of every pixel differs per seed.
++std::vector<uint8_t> Pattern(uint32_t width, uint32_t height, uint32_t seed) {
++    std::vector<uint8_t> pixels(VideoShareBgraBytes(width, height));
++    for (uint32_t y = 0; y < height; ++y) {
++        for (uint32_t x = 0; x < width; ++x) {
++            const size_t i = (static_cast<size_t>(y) * width + x) * 4;
++            pixels[i + 0] = static_cast<uint8_t>(x * 37 + y * 11 + seed);      // B
++            pixels[i + 1] = static_cast<uint8_t>(x * 5 + y * 53 + seed * 3);  // G
++            pixels[i + 2] = static_cast<uint8_t>(x * 97 + y * 7 + seed * 5);  // R
++            pixels[i + 3] = static_cast<uint8_t>(x * 13 + y * 29 + seed);     // A
++        }
++    }
++    return pixels;
++}
++
++// A region factory that creates the real region except for `failure_count`
++// calls starting at the given 1-based call, where it fails like a Windows
++// region that cannot be grown because a reader still holds the old mapping.
++VideoShareFrameWriter::RegionFactory FailingRegionFactory(int first_failure, int failure_count) {
++    auto calls = std::make_shared<int>(0);
++    return [calls, first_failure, failure_count](const std::string& name, size_t size,
++                                                 std::unique_ptr<memory::NamedSharedMemory>* region)
++                   -> absl::Status {
++        const int call = ++*calls;
++        if (call >= first_failure && call < first_failure + failure_count) {
++            return absl::UnavailableError("the old region is still held");
++        }
++        auto created = std::make_unique<memory::NamedSharedMemory>(name, size);
++        if (absl::Status status = created->Create(); !status.ok()) {
++            return status;
++        }
++        *region = std::move(created);
++        return absl::OkStatus();
++    };
++}
++
++VideoShareFrameWriter::RegionFactory FailingRegionFactory(int fail_on_call) {
++    return FailingRegionFactory(fail_on_call, 1);
++}
++
++// ---- the bundled reader, rewritten ----
++//
++// This mirrors mx_copy_frame() in the bundled screenshot library
++// (ref/reader/core.c in the task reference); that library is another project's
++// code, so it is not copied into this repo. Constants and behavior follow:
++//   - MX_HEADER_SIZE = 24, MX_MAX_COPY_ATTEMPTS = 3 (ref/reader/mx_internal.h)
++//   - mx_video_info { width, height, fps, frame_number, ts_us }
++//   - a tightly packed BGRA row copy (ref/reader/core.c, convert_row)
++//   - the size check against the mapping, always at 4 bytes per pixel
++//   - "copy again while frame_number changed", at most three attempts
++
++constexpr size_t kReaderHeaderBytes = 24;
++constexpr int kReaderMaxCopyAttempts = 3;
++
++enum ReaderResult {
++    kReaderOk = 0,
++    kReaderNotReady = -3,  // MODAVD_E_NOT_READY
++    kReaderResized = -4,   // MODAVD_E_RESIZED: close and reopen
++};
++
++struct ReaderFrame {
++    std::vector<uint8_t> bgra;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    uint32_t frame_number = 0;
++    uint64_t ts_us = 0;
++};
++
++ReaderResult ReadLikeBundledReader(const memory::NamedSharedMemory& memory, size_t region_size,
++                                   ReaderFrame* out) {
++    const auto* info = static_cast<const volatile VideoShareInfo*>(memory.Get());
++    const uint32_t width = info->width;
++    const uint32_t height = info->height;
++    out->width = width;
++    out->height = height;
++    out->frame_number = info->frame_number;
++    out->ts_us = info->ts_us;
++    if (width == 0 || height == 0) {
++        return kReaderNotReady;
++    }
++    if (kReaderHeaderBytes + static_cast<uint64_t>(width) * height * 4 > region_size) {
++        return kReaderResized;
++    }
++    out->bgra.resize(static_cast<size_t>(width) * height * 4);
++    const uint8_t* src = static_cast<const uint8_t*>(memory.Get()) + kReaderHeaderBytes;
++    // Rows are tightly packed (stride = width * 4), so one memcpy is the same
++    // bytes as the reader's per-row convert_row() copy for its BGRA output.
++    for (int attempt = 0; attempt < kReaderMaxCopyAttempts; ++attempt) {
++        const uint32_t before = info->frame_number;
++        std::memcpy(out->bgra.data(), src, out->bgra.size());
++        const uint32_t after = info->frame_number;
++        out->frame_number = after;
++        out->ts_us = info->ts_us;
++        if (after == before) {
++            break;
++        }
++    }
++    return kReaderOk;
++}
++
++TEST(VideoShareTest, HeaderLayoutMatchesTheBundledReader) {
++    EXPECT_EQ(sizeof(VideoShareInfo), 24U);
++    EXPECT_EQ(offsetof(VideoShareInfo, width), 0U);
++    EXPECT_EQ(offsetof(VideoShareInfo, height), 4U);
++    EXPECT_EQ(offsetof(VideoShareInfo, fps), 8U);
++    EXPECT_EQ(offsetof(VideoShareInfo, frame_number), 12U);
++    EXPECT_EQ(offsetof(VideoShareInfo, ts_us), 16U);
++    EXPECT_EQ(kVideoShareHeaderBytes, 24U);
++}
++
++TEST(VideoShareTest, NameMatchesTheBundledReader) {
++    EXPECT_EQ(VideoShareName(5554), "videmulator5554");
++    EXPECT_EQ(VideoShareName(6000), "videmulator6000");
++
++    memory::NamedSharedMemory memory(VideoShareName(5554), 1);
++#ifdef _WIN32
++    EXPECT_EQ(memory.ObjectName(), "SHM_videmulator5554");
++#else
++    EXPECT_EQ(memory.ObjectName(), "/videmulator5554");
++#endif
++}
++
++TEST(VideoShareTest, BgraSizeIsWidthTimesHeightTimesFour) {
++    EXPECT_EQ(VideoShareBgraBytes(1, 1), 4U);
++    EXPECT_EQ(VideoShareBgraBytes(3, 3), 36U);
++    EXPECT_EQ(VideoShareBgraBytes(5, 3), 60U);
++    EXPECT_EQ(VideoShareBgraBytes(640, 480), 640U * 480U * 4);
++    EXPECT_EQ(VideoShareBgraBytes(1920, 1080), 1920U * 1080U * 4);
++}
++
++TEST(VideoShareTest, FrameNumberIncrementsByTwoAndFpsCarriesTheSeqlockFlag) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++    ASSERT_TRUE(writer.WriteBgra(4, 2, 111, FillBgra).ok());
++    EXPECT_EQ(writer.sequence(), 2U);
++
++    memory::NamedSharedMemory memory(name, kVideoShareHeaderBytes + VideoShareBgraBytes(4, 2));
++    ASSERT_TRUE(memory.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    const auto* info = static_cast<const VideoShareInfo*>(memory.Get());
++    EXPECT_EQ(info->width, 4U);
++    EXPECT_EQ(info->height, 2U);
++    // The bundled reader ignores the flag; it stays part of the classic format.
++    EXPECT_EQ(info->fps & kVideoShareSeqlockFlag, kVideoShareSeqlockFlag);
++    EXPECT_EQ(info->fps & ~kVideoShareSeqlockFlag, 30U);
++    EXPECT_EQ(info->frame_number, 2U);
++    EXPECT_EQ(info->ts_us, 111U);
++
++    ASSERT_TRUE(writer.WriteBgra(4, 2, 222, FillBgra).ok());
++    EXPECT_EQ(writer.sequence(), 4U);
++    EXPECT_EQ(info->frame_number, 4U);
++    EXPECT_EQ(info->ts_us, 222U);
++}
++
++// The point of this test: write known images with our writer, then read them
++// back with the bundled reader's algorithm and compare every byte.
++TEST(VideoShareTest, BundledReaderLogicReadsWriterOutputPixelExact) {
++    struct Case {
++        uint32_t width;
++        uint32_t height;
++        const char* label;
++    };
++    const Case cases[] = {
++            {8, 4, "landscape"},
++            {4, 8, "portrait"},
++            {5, 3, "odd width and height"},
++    };
++    for (const Case& test_case : cases) {
++        SCOPED_TRACE(test_case.label);
++        const std::string name = UniqueName();
++        VideoShareFrameWriter writer(name, 30);
++        std::unique_ptr<memory::NamedSharedMemory> reader;
++        for (uint32_t frame_index = 1; frame_index <= 3; ++frame_index) {
++            const std::vector<uint8_t> original =
++                    Pattern(test_case.width, test_case.height, frame_index);
++            const uint64_t ts_us = 1000 + frame_index;
++            ASSERT_TRUE(writer
++                                .WriteBgra(test_case.width, test_case.height, ts_us,
++                                           [&](Bgra8888Target target) {
++                                               EXPECT_EQ(target.plane.stride,
++                                                         static_cast<size_t>(test_case.width) * 4);
++                                               EXPECT_EQ(target.plane.data.size(),
++                                                         original.size());
++                                               std::memcpy(target.plane.data.data(),
++                                                           original.data(), original.size());
++                                               return absl::OkStatus();
++                                           })
++                                .ok());
++            if (!reader) {
++                reader = std::make_unique<memory::NamedSharedMemory>(
++                        name, kVideoShareHeaderBytes + VideoShareBgraBytes(test_case.width,
++                                                                           test_case.height));
++                ASSERT_TRUE(
++                        reader->Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++            }
++            ReaderFrame read;
++            ASSERT_EQ(ReadLikeBundledReader(*reader, reader->Size(), &read), kReaderOk);
++            EXPECT_EQ(read.width, test_case.width);
++            EXPECT_EQ(read.height, test_case.height);
++            EXPECT_EQ(read.frame_number, frame_index * 2);
++            EXPECT_EQ(read.ts_us, ts_us);
++            ASSERT_EQ(read.bgra.size(), original.size());
++            size_t mismatches = 0;
++            for (size_t i = 0; i < original.size(); ++i) {
++                mismatches += read.bgra[i] != original[i] ? 1 : 0;
++            }
++            EXPECT_EQ(mismatches, 0U);
++        }
++    }
++}
++
++TEST(VideoShareTest, FailedReadPublishesOpaqueBlackAndCompletesTheSequence) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++    const absl::Status status =
++            writer.WriteBgra(3, 3, 7, [](Bgra8888Target) { return absl::InternalError("no frame"); });
++    EXPECT_FALSE(status.ok());
++    EXPECT_EQ(writer.sequence(), 2U);
++
++    memory::NamedSharedMemory memory(name, kVideoShareHeaderBytes + VideoShareBgraBytes(3, 3));
++    ASSERT_TRUE(memory.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame read;
++    ASSERT_EQ(ReadLikeBundledReader(memory, memory.Size(), &read), kReaderOk);
++    EXPECT_EQ(read.frame_number, 2U);
++    EXPECT_EQ(read.ts_us, 7U);
++    ASSERT_EQ(read.bgra.size(), VideoShareBgraBytes(3, 3));
++    for (size_t i = 0; i < read.bgra.size(); i += 4) {
++        EXPECT_EQ(read.bgra[i + 0], 0U) << i;
++        EXPECT_EQ(read.bgra[i + 1], 0U) << i;
++        EXPECT_EQ(read.bgra[i + 2], 0U) << i;
++        EXPECT_EQ(read.bgra[i + 3], 0xFFU) << i;
++    }
++}
++
++TEST(VideoShareTest, RegionGrowsWhenTheResolutionChanges) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++    ASSERT_TRUE(writer.WriteBgra(2, 2, 1, FillBgra).ok());
++    ASSERT_TRUE(writer.WriteBgra(8, 4, 2, FillBgra).ok());
++
++    memory::NamedSharedMemory memory(name, kVideoShareHeaderBytes + VideoShareBgraBytes(8, 4));
++    ASSERT_TRUE(memory.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame read;
++    ASSERT_EQ(ReadLikeBundledReader(memory, memory.Size(), &read), kReaderOk);
++    EXPECT_EQ(read.width, 8U);
++    EXPECT_EQ(read.height, 4U);
++    EXPECT_EQ(read.frame_number, writer.sequence());
++}
++
++TEST(VideoShareTest, GrowingRegionTellsAttachedReadersToReopen) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++    ASSERT_TRUE(writer.WriteBgra(2, 2, 1, FillBgra).ok());
++
++    memory::NamedSharedMemory reader(
++            name, kVideoShareHeaderBytes + VideoShareBgraBytes(2, 2));
++    ASSERT_TRUE(reader.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame frame;
++    ASSERT_EQ(ReadLikeBundledReader(reader, reader.Size(), &frame), kReaderOk);
++    EXPECT_EQ(frame.width, 2U);
++
++    // On Windows the attached reader keeps the old, smaller object alive, so
++    // the writer cannot create the bigger one yet. On POSIX the same shm object
++    // is grown in place. Either way the old mapping must learn the new size.
++    const absl::Status grew = writer.WriteBgra(8, 4, 2, FillBgra);
++    ASSERT_EQ(ReadLikeBundledReader(reader, reader.Size(), &frame), kReaderResized);
++    reader.Close();
++
++    if (!grew.ok()) {
++        ASSERT_TRUE(writer.WriteBgra(8, 4, 2, FillBgra).ok());
++    }
++    memory::NamedSharedMemory reopened(name,
++                                       kVideoShareHeaderBytes + VideoShareBgraBytes(8, 4));
++    ASSERT_TRUE(reopened.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ASSERT_EQ(ReadLikeBundledReader(reopened, reopened.Size(), &frame), kReaderOk);
++    EXPECT_EQ(frame.width, 8U);
++    EXPECT_EQ(frame.height, 4U);
++}
++
++TEST(VideoShareTest, CreatingASmallerRegionAgainFailsOnWindows) {
++    const std::string name = UniqueName();
++    memory::NamedSharedMemory small(name, 4096);
++    ASSERT_TRUE(small.Create().ok());
++
++    memory::NamedSharedMemory large(name, 8192);
++    const absl::Status status = large.Create();
++#ifdef _WIN32
++    // The existing object cannot hold the requested size; never treat the
++    // old, smaller mapping as the new region.
++    EXPECT_FALSE(status.ok());
++    EXPECT_EQ(status.code(), absl::StatusCode::kOutOfRange);
++    EXPECT_FALSE(large.IsOpen());
++#else
++    // POSIX grows the same shm object in place.
++    EXPECT_TRUE(status.ok()) << status;
++    EXPECT_TRUE(large.IsOpen());
++#endif
++}
++
++TEST(VideoShareTest, FailedRegionGrowthKeepsTheFrameAndRetries) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30, FailingRegionFactory(2));
++
++    const std::vector<uint8_t> small = Pattern(2, 2, 11);
++    ASSERT_TRUE(writer
++                        .WriteBgra(2, 2, 100,
++                                   [&small](Bgra8888Target target) {
++                                       std::memcpy(target.plane.data.data(), small.data(),
++                                                   small.size());
++                                       return absl::OkStatus();
++                                   })
++                        .ok());
++    memory::NamedSharedMemory old_reader(name, kVideoShareHeaderBytes + VideoShareBgraBytes(2, 2));
++    ASSERT_TRUE(old_reader.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++
++    absl::Time now = absl::FromUnixSeconds(5000);
++    absl::Duration scheduled_delay = absl::InfiniteDuration();
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [&](absl::Duration delay) { scheduled_delay = delay; });
++
++    const std::vector<uint8_t> large = Pattern(8, 4, 12);
++    std::function<void()> publish;
++    publish = [&] {
++        const absl::Status status =
++                writer.WriteBgra(8, 4, 200, [&large](Bgra8888Target target) {
++                    std::memcpy(target.plane.data.data(), large.data(), large.size());
++                    return absl::OkStatus();
++                });
++        if (!status.ok()) {
++            throttle.RetryAfter(publish, absl::Milliseconds(300));
++        }
++    };
++    throttle.Submit(publish);
++
++    // The grow failed: the frame is kept, a retry is armed, no new region.
++    ASSERT_TRUE(throttle.has_pending());
++    EXPECT_EQ(scheduled_delay, absl::Milliseconds(300));
++    EXPECT_FALSE(writer.has_region());
++
++    // The old region only learned the new dimensions; its pixels are intact.
++    const auto* old_info = static_cast<const VideoShareInfo*>(old_reader.Get());
++    EXPECT_EQ(old_info->width, 8U);
++    EXPECT_EQ(old_info->height, 4U);
++    const auto* old_pixels =
++            static_cast<const uint8_t*>(old_reader.Get()) + kVideoShareHeaderBytes;
++    EXPECT_EQ(std::memcmp(old_pixels, small.data(), small.size()), 0);
++
++    now += absl::Milliseconds(300);
++    throttle.RunPending();
++    EXPECT_FALSE(throttle.has_pending());
++
++    memory::NamedSharedMemory reader(name, kVideoShareHeaderBytes + VideoShareBgraBytes(8, 4));
++    ASSERT_TRUE(reader.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame read;
++    ASSERT_EQ(ReadLikeBundledReader(reader, reader.Size(), &read), kReaderOk);
++    ASSERT_EQ(read.bgra.size(), large.size());
++    EXPECT_EQ(std::memcmp(read.bgra.data(), large.data(), large.size()), 0);
++}
++
++TEST(VideoShareTest, NewerFrameReplacesTheRegionRetry) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30, FailingRegionFactory(2));
++    ASSERT_TRUE(writer.WriteBgra(2, 2, 1, FillBgra).ok());
++
++    absl::Time now = absl::FromUnixSeconds(6000);
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [](absl::Duration) {});
++
++    const std::vector<uint8_t> older = Pattern(8, 4, 21);
++    const std::vector<uint8_t> newer = Pattern(8, 4, 22);
++    std::function<void()> publish_older;
++    publish_older = [&] {
++        const absl::Status status =
++                writer.WriteBgra(8, 4, 100, [&older](Bgra8888Target target) {
++                    std::memcpy(target.plane.data.data(), older.data(), older.size());
++                    return absl::OkStatus();
++                });
++        if (!status.ok()) {
++            throttle.RetryAfter(publish_older, absl::Milliseconds(300));
++        }
++    };
++    throttle.Submit(publish_older);
++    ASSERT_TRUE(throttle.has_pending());
++
++    // A newer frame arrives while the retry waits; it replaces the retry but
++    // keeps the retry delay instead of shortening it to the frame interval.
++    now += absl::Milliseconds(100);
++    throttle.Submit([&] {
++        EXPECT_TRUE(writer
++                            .WriteBgra(8, 4, 200,
++                                       [&newer](Bgra8888Target target) {
++                                           std::memcpy(target.plane.data.data(), newer.data(),
++                                                       newer.size());
++                                           return absl::OkStatus();
++                                       })
++                            .ok());
++    });
++    EXPECT_TRUE(throttle.has_pending());
++
++    now += absl::Milliseconds(200);
++    throttle.RunPending();
++    EXPECT_FALSE(throttle.has_pending());
++
++    // The replaced retry must not run later.
++    now += absl::Milliseconds(300);
++    throttle.RunPending();
++
++    memory::NamedSharedMemory reader(name, kVideoShareHeaderBytes + VideoShareBgraBytes(8, 4));
++    ASSERT_TRUE(reader.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame read;
++    ASSERT_EQ(ReadLikeBundledReader(reader, reader.Size(), &read), kReaderOk);
++    ASSERT_EQ(read.bgra.size(), newer.size());
++    EXPECT_EQ(std::memcmp(read.bgra.data(), newer.data(), newer.size()), 0);
++}
++
++// ---- the rate limiter that keeps the last frame ----
++
++// Submits one BGRA frame through `throttle`; the write happens when the
++// throttle runs the action (immediately or at the end of the window).
++void SubmitPattern(LatestActionThrottle& throttle, VideoShareFrameWriter& writer,
++                   const std::vector<uint8_t>& pixels, uint32_t width, uint32_t height,
++                   uint64_t ts_us) {
++    throttle.Submit([&writer, pixels, width, height, ts_us] {
++        EXPECT_TRUE(writer
++                            .WriteBgra(width, height, ts_us,
++                                       [&pixels](Bgra8888Target target) {
++                                           EXPECT_EQ(target.plane.data.size(), pixels.size());
++                                           std::memcpy(target.plane.data.data(), pixels.data(),
++                                                       pixels.size());
++                                           return absl::OkStatus();
++                                       })
++                            .ok());
++    });
++}
++
++TEST(VideoShareTest, ThrottledFrameIsPublishedWhenTheRateLimitWindowEnds) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++
++    absl::Time now = absl::FromUnixSeconds(1000);
++    absl::Duration scheduled_delay = absl::InfiniteDuration();
++    int schedule_calls = 0;
++    LatestActionThrottle throttle(
++            absl::Milliseconds(33), [&now] { return now; },
++            [&](absl::Duration delay) {
++                scheduled_delay = delay;
++                ++schedule_calls;
++            });
++
++    const std::vector<uint8_t> first = Pattern(4, 2, 1);
++    const std::vector<uint8_t> second = Pattern(4, 2, 2);
++
++    SubmitPattern(throttle, writer, first, 4, 2, 111);
++    EXPECT_FALSE(throttle.has_pending());
++    EXPECT_EQ(writer.sequence(), 2U);
++
++    now += absl::Milliseconds(5);
++    SubmitPattern(throttle, writer, second, 4, 2, 222);
++    EXPECT_TRUE(throttle.has_pending());
++    ASSERT_EQ(schedule_calls, 1);
++    EXPECT_EQ(scheduled_delay, absl::Milliseconds(28));
++    // The frame inside the window is only kept, not written yet.
++    EXPECT_EQ(writer.sequence(), 2U);
++
++    // No further frame event arrives: the scheduled task alone must publish it.
++    now += scheduled_delay;
++    throttle.RunPending();
++    EXPECT_FALSE(throttle.has_pending());
++    EXPECT_EQ(writer.sequence(), 4U);
++
++    memory::NamedSharedMemory memory(name, kVideoShareHeaderBytes + VideoShareBgraBytes(4, 2));
++    ASSERT_TRUE(memory.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame read;
++    ASSERT_EQ(ReadLikeBundledReader(memory, memory.Size(), &read), kReaderOk);
++    EXPECT_EQ(read.ts_us, 222U);
++    ASSERT_EQ(read.bgra.size(), second.size());
++    EXPECT_EQ(std::memcmp(read.bgra.data(), second.data(), second.size()), 0);
++}
++
++TEST(VideoShareTest, OnlyTheNewestThrottledFrameIsKept) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++
++    absl::Time now = absl::FromUnixSeconds(2000);
++    absl::Duration scheduled_delay = absl::InfiniteDuration();
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [&](absl::Duration delay) { scheduled_delay = delay; });
++
++    const std::vector<uint8_t> first = Pattern(4, 2, 3);
++    const std::vector<uint8_t> second = Pattern(4, 2, 4);
++    const std::vector<uint8_t> third = Pattern(4, 2, 5);
++
++    SubmitPattern(throttle, writer, first, 4, 2, 1);
++    now += absl::Milliseconds(5);
++    SubmitPattern(throttle, writer, second, 4, 2, 2);
++    now += absl::Milliseconds(5);
++    SubmitPattern(throttle, writer, third, 4, 2, 3);
++    EXPECT_TRUE(throttle.has_pending());
++    // The second frame was replaced, so the deadline is still the first one's.
++    EXPECT_EQ(scheduled_delay, absl::Milliseconds(23));
++
++    now += scheduled_delay;
++    throttle.RunPending();
++    EXPECT_FALSE(throttle.has_pending());
++    EXPECT_EQ(writer.sequence(), 4U);
++
++    memory::NamedSharedMemory memory(name, kVideoShareHeaderBytes + VideoShareBgraBytes(4, 2));
++    ASSERT_TRUE(memory.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame read;
++    ASSERT_EQ(ReadLikeBundledReader(memory, memory.Size(), &read), kReaderOk);
++    EXPECT_EQ(read.ts_us, 3U);
++    ASSERT_EQ(read.bgra.size(), third.size());
++    EXPECT_EQ(std::memcmp(read.bgra.data(), third.data(), third.size()), 0);
++}
++
++TEST(VideoShareTest, EarlyTimerKeepsThePendingFrame) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++
++    absl::Time now = absl::FromUnixSeconds(3000);
++    absl::Duration scheduled_delay = absl::InfiniteDuration();
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [&](absl::Duration delay) { scheduled_delay = delay; });
++
++    const std::vector<uint8_t> first = Pattern(4, 2, 6);
++    const std::vector<uint8_t> second = Pattern(4, 2, 7);
++
++    SubmitPattern(throttle, writer, first, 4, 2, 1);
++    now += absl::Milliseconds(5);
++    SubmitPattern(throttle, writer, second, 4, 2, 2);
++
++    // The timer fires before the window ended (millisecond timer resolution).
++    now += absl::Milliseconds(20);
++    throttle.RunPending();
++    EXPECT_TRUE(throttle.has_pending());
++    EXPECT_EQ(scheduled_delay, absl::Milliseconds(8));
++    EXPECT_EQ(writer.sequence(), 2U);
++
++    now += scheduled_delay;
++    throttle.RunPending();
++    EXPECT_FALSE(throttle.has_pending());
++    EXPECT_EQ(writer.sequence(), 4U);
++}
++
++TEST(VideoShareTest, StoppedShareDoesNotPublishThePendingFrame) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++
++    absl::Time now = absl::FromUnixSeconds(4000);
++    absl::Duration scheduled_delay = absl::InfiniteDuration();
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [&](absl::Duration delay) { scheduled_delay = delay; });
++
++    const std::vector<uint8_t> first = Pattern(4, 2, 8);
++    const std::vector<uint8_t> second = Pattern(4, 2, 9);
++
++    SubmitPattern(throttle, writer, first, 4, 2, 333);
++    now += absl::Milliseconds(1);
++    SubmitPattern(throttle, writer, second, 4, 2, 444);
++    ASSERT_TRUE(throttle.has_pending());
++
++    // Stopping the share drops the kept frame (VideoShareWriter's destructor).
++    throttle.Cancel();
++    EXPECT_FALSE(throttle.has_pending());
++
++    // Even if the already scheduled task runs, nothing may be written.
++    now += scheduled_delay;
++    throttle.RunPending();
++    EXPECT_EQ(writer.sequence(), 2U);
++
++    memory::NamedSharedMemory memory(name, kVideoShareHeaderBytes + VideoShareBgraBytes(4, 2));
++    ASSERT_TRUE(memory.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame read;
++    ASSERT_EQ(ReadLikeBundledReader(memory, memory.Size(), &read), kReaderOk);
++    EXPECT_EQ(read.ts_us, 333U);
++    ASSERT_EQ(read.bgra.size(), first.size());
++    EXPECT_EQ(std::memcmp(read.bgra.data(), first.data(), first.size()), 0);
++}
++
++TEST(VideoShareTest, StoppedShareDropsLaterFramesWithoutArmingTheTimer) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++
++    absl::Time now = absl::FromUnixSeconds(8000);
++    int schedule_calls = 0;
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [&](absl::Duration) { ++schedule_calls; });
++
++    throttle.Stop();
++    throttle.Submit([&] { EXPECT_TRUE(writer.WriteBgra(4, 2, 1, FillBgra).ok()); });
++    EXPECT_EQ(schedule_calls, 0);
++    EXPECT_FALSE(throttle.has_pending());
++
++    now += absl::Milliseconds(33);
++    throttle.RunPending();
++    EXPECT_EQ(writer.sequence(), 0U);
++}
++
++TEST(VideoShareTest, StoppingBeforeAQueuedFrameRunsDoesNotReviveTheTimer) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30);
++
++    absl::Time now = absl::FromUnixSeconds(9000);
++    absl::Duration scheduled_delay = absl::InfiniteDuration();
++    int schedule_calls = 0;
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [&](absl::Duration delay) {
++                                      scheduled_delay = delay;
++                                      ++schedule_calls;
++                                  });
++
++    const std::vector<uint8_t> first = Pattern(4, 2, 31);
++    const std::vector<uint8_t> second = Pattern(4, 2, 32);
++    auto write = [&](const std::vector<uint8_t>& pixels, uint64_t ts_us) {
++        EXPECT_TRUE(writer
++                            .WriteBgra(4, 2, ts_us,
++                                       [&pixels](Bgra8888Target target) {
++                                           std::memcpy(target.plane.data.data(), pixels.data(),
++                                                       pixels.size());
++                                           return absl::OkStatus();
++                                       })
++                            .ok());
++    };
++
++    throttle.Submit([&] { write(first, 1); });
++    now += absl::Milliseconds(1);
++    throttle.Submit([&] { write(second, 2); });
++    ASSERT_TRUE(throttle.has_pending());
++    const int calls_before_stop = schedule_calls;
++
++    // The share starts tearing down while the second frame is still queued.
++    throttle.Stop();
++    now += scheduled_delay;
++    throttle.RunPending();
++
++    // The queued frame neither ran nor re-armed the timer.
++    EXPECT_EQ(schedule_calls, calls_before_stop);
++    EXPECT_EQ(writer.sequence(), 2U);
++
++    memory::NamedSharedMemory memory(name, kVideoShareHeaderBytes + VideoShareBgraBytes(4, 2));
++    ASSERT_TRUE(memory.Open(memory::NamedSharedMemory::AccessMode::kReadOnly).ok());
++    ReaderFrame read;
++    ASSERT_EQ(ReadLikeBundledReader(memory, memory.Size(), &read), kReaderOk);
++    EXPECT_EQ(read.ts_us, 1U);
++    ASSERT_EQ(read.bgra.size(), first.size());
++    EXPECT_EQ(std::memcmp(read.bgra.data(), first.data(), first.size()), 0);
++}
++
++TEST(VideoShareTest, StoppingCancelsTheRegionRetry) {
++    const std::string name = UniqueName();
++    VideoShareFrameWriter writer(name, 30, FailingRegionFactory(2, 100));
++    ASSERT_TRUE(writer.WriteBgra(2, 2, 1, FillBgra).ok());
++
++    absl::Time now = absl::FromUnixSeconds(7000);
++    int schedule_calls = 0;
++    LatestActionThrottle throttle(absl::Milliseconds(33), [&now] { return now; },
++                                  [&](absl::Duration) { ++schedule_calls; });
++
++    int publish_attempts = 0;
++    std::function<void()> publish;
++    publish = [&] {
++        ++publish_attempts;
++        const absl::Status status = writer.WriteBgra(8, 4, 2, FillBgra);
++        if (!status.ok()) {
++            throttle.RetryAfter(publish, absl::Milliseconds(300));
++        }
++    };
++    throttle.Submit(publish);
++    EXPECT_EQ(publish_attempts, 1);
++    ASSERT_TRUE(throttle.has_pending());
++
++    // The retry fails again and arms another one.
++    now += absl::Milliseconds(300);
++    throttle.RunPending();
++    EXPECT_EQ(publish_attempts, 2);
++    ASSERT_TRUE(throttle.has_pending());
++    const int calls_before_stop = schedule_calls;
++
++    throttle.Stop();
++    EXPECT_FALSE(throttle.has_pending());
++    now += absl::Seconds(10);
++    throttle.RunPending();
++    EXPECT_EQ(publish_attempts, 2);
++    EXPECT_EQ(schedule_calls, calls_before_stop);
++}
++
++}  // namespace
++}  // namespace goldfish::display
+-- 
+2.54.0.windows.1
+
