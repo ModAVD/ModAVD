@@ -305,6 +305,7 @@ if ($result.Count -ne 1 -or -not $result[0].Replayed) { throw 'Replay did not re
 if ((Invoke-TestGit $replay.Repo @('rev-parse', 'HEAD^{tree}')).Trim() -ne $replay.Tree) { throw 'Replayed tree differs.' }
 if (-not (Invoke-TestGit $replay.Repo @('branch', '--list', 'modavd-next-goldfish-1'))) { throw 'Replay did not create its branch.' }
 $headAfterReplay = (Invoke-TestGit $replay.Repo @('rev-parse', 'HEAD')).Trim()
+if ($result[0].Head -ne $headAfterReplay) { throw "The replay result did not record the branch head: $($result[0].Head) is not $headAfterReplay." }
 
 # base_commit 取 goldfish 组的基准，不是回放后的 HEAD。
 if ((Get-NextBaseCommit -Groups $result) -ne $replay.Base) { throw 'Get-NextBaseCommit did not return the goldfish base.' }
@@ -318,6 +319,7 @@ Assert-Failure {
 # 2. 已经回放过：直接用，不重复回放。
 $second = Invoke-FixtureReplay $replay
 if (-not $second[0].Replayed) { throw 'Second run did not recognize the replayed tree.' }
+if ($second[0].Head -ne $headAfterReplay) { throw 'Second run did not record the existing branch head.' }
 if ((Invoke-TestGit $replay.Repo @('rev-parse', 'HEAD')).Trim() -ne $headAfterReplay) { throw 'Second run replayed the patches again.' }
 
 # 3. 工作区不干净：停下，不动别人的改动。
@@ -338,6 +340,52 @@ $series = Get-Content -LiteralPath $mismatch.Series -Raw | ConvertFrom-Json
 $series[0].tree = '0000000000000000000000000000000000000000'
 $series | ConvertTo-Json -Depth 4 -AsArray | Set-Content -LiteralPath $mismatch.Series
 Assert-Failure { Invoke-FixtureReplay $mismatch } 'Replayed tree differs'
+
+# 上游项目（QEMU、gfxstream）在源码树里的提交：路径表一处，目录不存在或取不到就点名是哪一项。
+function New-UpstreamFixture([string]$Root) {
+    $source = Join-Path $Root 'src'
+    $commits = @{}
+    foreach ($project in $UpstreamProjects) {
+        $dir = Join-Path $source ($project.Path -replace '/', '\')
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        & git -C $dir init -q
+        & git -C $dir config user.name 'Test'
+        & git -C $dir config user.email 'test@example.com'
+        & git -C $dir config core.autocrlf false
+        [IO.File]::WriteAllText((Join-Path $dir 'file.txt'), "$($project.Name)`n")
+        & git -C $dir add .
+        & git -C $dir commit -qm "$($project.Name) snapshot"
+        $commits[$project.Name] = (Invoke-TestGit $dir @('rev-parse', 'HEAD')).Trim()
+    }
+    return [pscustomobject]@{ Source = $source; Commits = $commits }
+}
+
+# 路径表：AOSP 项目去掉 platform/ 前缀就是源码树里的路径（goldfish 的 series 也是这么写的）。
+$expectedUpstreamPaths = @{ qemu = 'external/qemu'; gfxstream = 'hardware/google/gfxstream' }
+foreach ($project in $UpstreamProjects) {
+    if ($expectedUpstreamPaths[$project.Name] -ne $project.Path) {
+        throw "Unexpected upstream path for $($project.Name): $($project.Path)"
+    }
+}
+
+$upstreamFixture = New-UpstreamFixture (Join-Path $base 'upstream')
+$upstream = @(Get-UpstreamCommits $upstreamFixture.Source)
+if ($upstream.Count -ne $UpstreamProjects.Count) { throw "Expected $($UpstreamProjects.Count) upstream entries, got $($upstream.Count)." }
+foreach ($entry in $upstream) {
+    $project = $UpstreamProjects | Where-Object { $_.Name -eq $entry.name }
+    if (-not $project -or $entry.path -ne $project.Path) { throw "Upstream entry has the wrong path: $($entry | ConvertTo-Json -Compress)" }
+    if ($entry.commit -ne $upstreamFixture.Commits[$entry.name]) { throw "Upstream entry has the wrong commit for $($entry.name): $($entry.commit)" }
+}
+
+# 目录不存在：点名是 qemu。
+$missingUpstream = Join-Path $base 'upstream-missing'
+New-Item -ItemType Directory -Path $missingUpstream | Out-Null
+Assert-Failure { Get-UpstreamCommits $missingUpstream } 'Upstream project qemu is missing'
+
+# 目录在但不是 git 仓库：点名是 gfxstream。
+$notRepo = New-UpstreamFixture (Join-Path $base 'upstream-not-repo')
+Remove-Item -LiteralPath (Join-Path $notRepo.Source 'hardware\google\gfxstream\.git') -Recurse -Force
+Assert-Failure { Get-UpstreamCommits $notRepo.Source } 'upstream project gfxstream'
 
 # ZIP：去掉 emulator\bin\android.exe，别的条目（名字和内容）不变。
 $zipPath = Join-Path $base 'artifact.zip'
@@ -542,6 +590,10 @@ if ($outputFiles -lt 0 -or $outputFiles -gt $cqueryLine.IndexOf($target)) {
     throw "Dry-run cquery command needs --output=files before the target: $cqueryLine"
 }
 if (-not $dry.Contains('modavd-engine.json')) { throw 'Dry run does not mention the marker file.' }
+if (-not $dry.Contains('schema 2')) { throw 'Dry run does not mention manifest schema 2.' }
+foreach ($name in 'qemu', 'gfxstream') {
+    if (-not $dry.Contains("upstream $name")) { throw "Dry run does not print the upstream $name commit command." }
+}
 if (-not $dry.Contains('Version     = dev')) { throw 'Dry run does not print the default version.' }
 $shutdownLine = @($dryLines | Where-Object { $_ -match '&\s+.*\sshutdown\s*$' })[0]
 if (-not $shutdownLine) { throw 'Dry run did not print the shutdown command.' }

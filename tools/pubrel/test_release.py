@@ -624,9 +624,10 @@ class ReleaseChecks(unittest.TestCase):
                 checks.check_manifest(tree)
 
     def engine_artifact(self, root, version="0.50.0", files=None, marker=None, with_marker=True,
-                        groups=None, stock_only=False):
-        """A small stand-in for the new engine's built ZIP (the emulator/ layer) and its build-next-manifest.json.
-        Its groups are this checkout's planned next/ series unless `groups` gives others."""
+                        groups=None, stock_only=False, upstream=None):
+        """A small stand-in for the new engine's built ZIP (the emulator/ layer) and its build-next-manifest.json
+        (schema 2: each group's head and the upstream commits). Its groups are this checkout's planned next/
+        series unless `groups` gives others."""
         files = {"emulator.exe": b"next-emulator", "bin/qemu-system-x86_64.exe": b"next-qemu",
                  "lib/extra.dll": b"extra"} if files is None else dict(files)
         if marker is None:
@@ -641,8 +642,12 @@ class ReleaseChecks(unittest.TestCase):
             for name, data in entries.items():
                 z.writestr("emulator/" + name, data)
         if groups is None:
-            groups = [{**g, "replayed": True} for g in release.next_series()]
-        manifest = {"schema": 1, "engine": "emu-main-next", "stockOnly": stock_only, "groups": groups,
+            groups = [{**g, "replayed": True, "head": "c" * 40} for g in release.next_series()]
+        if upstream is None:
+            upstream = [{"name": "qemu", "path": "external/qemu", "commit": "1" * 40},
+                        {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "2" * 40}]
+        manifest = {"schema": 2, "engine": "emu-main-next", "stockOnly": stock_only, "groups": groups,
+                    "upstream": upstream,
                     "artifact": {"name": zip_name, "size": archive.stat().st_size, "sha256": release.sha(archive),
                                  "removedEntries": ["bin/android.exe"],
                                  "marker": {"path": "emulator/" + release.ENGINE_MARKER, "version": version}}}
@@ -834,6 +839,177 @@ class ReleaseChecks(unittest.TestCase):
         manifest.write_text("[]", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "not a JSON object"):
             release.next_engine_series(args)
+
+    def test_new_engine_manifest_must_be_schema_2(self):
+        """Only what the current build-next.ps1 writes (schema 2) is read: schema 1 has no group heads and no
+        upstream commits, so it cannot say what the engine was built from."""
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root)
+        good = release.load(manifest)
+        for schema in (1, None, "2", 3):
+            data = dict(good)
+            if schema is None:
+                data.pop("schema", None)
+            else:
+                data["schema"] = schema
+            release.save(manifest, data)
+            with self.assertRaisesRegex(ValueError, "schema .* is not 2", msg=schema):
+                release.next_engine_info(archive, manifest, "0.50.0")
+        release.save(manifest, {**good, "schema": 1})
+        with self.assertRaisesRegex(ValueError, "build-next.ps1"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_new_engine_manifest_needs_qemu_and_gfxstream_upstream(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root)
+        good = release.load(manifest)
+        qemu = {"name": "qemu", "path": "external/qemu", "commit": "1" * 40}
+        gfx = {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "2" * 40}
+        for upstream, pattern in [
+            (None, "upstream must be a list"),
+            ("qemu", "upstream must be a list"),
+            ([], "upstream is missing qemu, gfxstream"),
+            ([qemu], "upstream is missing gfxstream"),
+            ([gfx], "upstream is missing qemu"),
+            ([qemu, qemu, gfx], "names qemu twice"),
+        ]:
+            release.save(manifest, {**good, "upstream": upstream})
+            with self.assertRaisesRegex(ValueError, pattern, msg=upstream):
+                release.next_engine_info(archive, manifest, "0.50.0")
+        for entry, pattern in [
+            ("qemu", "every upstream entry must be an object"),
+            ({"name": "", "path": "external/qemu", "commit": "1" * 40}, "needs a name"),
+            ({"name": "qemu", "path": "", "commit": "1" * 40}, "has no path"),
+            ({"name": "qemu", "path": "../qemu", "commit": "1" * 40}, "unsafe path"),
+            ({"name": "qemu", "path": "external/qemu", "commit": "A" * 40}, "40 lowercase hex"),
+            ({"name": "qemu", "path": "external/qemu", "commit": "1" * 39}, "40 lowercase hex"),
+            ({"name": "qemu", "path": "external/qemu"}, "40 lowercase hex"),
+        ]:
+            release.save(manifest, {**good, "upstream": [entry, gfx]})
+            with self.assertRaisesRegex(ValueError, pattern, msg=entry):
+                release.next_engine_info(archive, manifest, "0.50.0")
+        # another upstream project besides the two is kept as given
+        other = {"name": "mesa", "path": "external/mesa", "commit": "3" * 40}
+        release.save(manifest, {**good, "upstream": [qemu, gfx, other]})
+        info = release.next_engine_info(archive, manifest, "0.50.0")
+        self.assertEqual([e["name"] for e in info["upstream"]], ["qemu", "gfxstream", "mesa"])
+
+    def test_new_engine_sources_text_names_provenance(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root)
+        info = release.next_engine_info(archive, manifest, "0.50.0")
+        text = release.engine_next_sources_text(info)
+        for part in ["版本 0.50.0", "基线提交 " + "b" * 40,
+                     "QEMU：https://android.googlesource.com/platform/external/qemu，提交 " + "1" * 40,
+                     "gfxstream：https://android.googlesource.com/platform/hardware/google/gfxstream，提交 " + "2" * 40,
+                     "patches/next/goldfish/17124834/",
+                     "https://github.com/ModAVD/ModAVDGoldfish 的 release/0.50.0 分支",
+                     "新引擎的源码归档还没有随包提供"]:
+            self.assertIn(part, text)
+
+    def test_release_notes_with_and_without_the_new_engine(self):
+        """With the engine, the notes name it in the component line and say what it is based on; without it the
+        rendered notes are exactly the template with {{ENGINE_NEXT}} absent, and the machine line is unchanged."""
+        root = self.folder()
+        changelog = root / "changelog.json"
+        release.save(changelog, [{"version": "v0.50.0", "build": "0.50.0", "min_automas": "5.9.0-beta.1",
+                                  "changes": {"修复": ["修好一处"]}, "changes_en": {"Fixed": ["Fixed one thing"]}}])
+        archive, manifest = self.engine_artifact(root)
+        info = release.next_engine_info(archive, manifest, "0.50.0")
+        number = release.build_number("0.50")
+        plain = release.render_notes({**release.text_fields("0.50.0", number, "37.2.10", changelog),
+                                      **release.SAMPLE_ASSETS})
+        text = release.render_notes({**release.text_fields("0.50.0", number, "37.2.10", changelog, engine=info),
+                                     **release.SAMPLE_ASSETS})
+        for part in ["新引擎 0.50.0", "；新引擎（预览）基于 QEMU 11（AOSP emu-main-next 17124834）。",
+                     "new engine 0.50.0", "; the new engine (preview) is based on QEMU 11 (AOSP emu-main-next 17124834)."]:
+            self.assertIn(part, text)
+        checks.check_announcement(text, "v0.50.0", number)
+        self.assertEqual(plain.splitlines()[0], text.splitlines()[0])
+        self.assertNotIn("新引擎", plain)
+        self.assertNotIn("new engine", plain)
+        # the template with the placeholder taken out, everything else filled in
+        expected = (release.HERE / "release-notes.template.md").read_text(encoding="utf-8")
+        expected = expected.replace("{{ENGINE_NEXT}}", "").replace("{{ENGINE_NEXT_EN}}", "")
+        fields = release.text_fields("0.50.0", number, "37.2.10", changelog)
+        for key, value in {**fields, **release.SAMPLE_ASSETS}.items():
+            expected = expected.replace("{{" + key + "}}", value)
+        self.assertEqual(plain, expected)
+
+    def test_base_md_records_the_new_engine_version(self):
+        """The new engine has its own version table in its section: version -> goldfish patch directory, QEMU and
+        gfxstream commits. The classic engine's version table and columns stay as they are."""
+        root = self.folder()
+        old = {"repo": "external/qemu", "upstream": "platform/external/qemu", "base": "a" * 40, "head": "b" * 40,
+               "dir": "qemu/0.50.0", "count": 2, "tree": "c" * 40}
+        s = {**old, "head": "d" * 40, "dir": "qemu/0.51.0", "count": 3, "tree": "e" * 40,
+             "trees": [], "authors": [], "path": "patches/qemu/0.51.0"}
+        engine = {"version": "0.51.0", "base_commit": "f" * 40,
+                  "series": [{"repo": "hardware/generic/goldfish", "dir": "next/goldfish/17124834",
+                              "base": "f" * 40, "patches": 6, "tree": "0" * 40}],
+                  "upstream": [{"name": "qemu", "path": "external/qemu", "commit": "1" * 40},
+                               {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "2" * 40}],
+                  "artifact": {"name": "sdk.zip", "size": 1, "sha256": "3" * 64}}
+        next_section = ("## 新一代引擎（`patches/next/`）\n\n"
+                        "新一代引擎的说明。还没有随哪个版本发布，所以上面的版本表里没有它。\n\n"
+                        "三个项目都钉在同一个上游快照上。\n\n"
+                        "| 项目 | AOSP 仓库 | 基准 | 补丁目录 |\n| --- | --- | --- | --- |\n"
+                        "| goldfish（启动器） | `platform/hardware/generic/goldfish` | `" + "f" * 40 + "` | 见下表 |\n\n"
+                        "- 第一版的说明。\n")
+        base_md = ("# ModAVD 补丁\n\n"
+                   "| 版本 | qemu |\n| --- | --- |\n"
+                   "| 0.50.0（`Pkg.BuildId=0.50.0`） | qemu/0.50.0 |\n\n"
+                   "| 目录 | AOSP 仓库 | 基准 | 补丁数 | 回放后的树 | 许可证 |\n| --- | --- | --- | --- | --- | --- |\n"
+                   f"| `qemu/0.50.0` | `platform/external/qemu` | `{'a' * 40}` | 2 | `{'b' * 40}` | GPL-2.0 |\n\n"
+                   "- `qemu/0.50.0` 的说明。\n\n" + next_section)
+        number = release.build_number("0.51")
+        with mock.patch.object(release, "leading_same", return_value=0):
+            records, text, _ = release.merge_patch_records([s], [old], base_md, root, root, "0.51.0", number, engine=engine)
+        row = "| 0.51.0（`Pkg.BuildId=0.51.0`） | next/goldfish/17124834 | " + "1" * 40 + " | " + "2" * 40 + " |"
+        after = text[text.index("## 新一代引擎"):]
+        self.assertIn("| 新引擎版本 | goldfish 补丁目录 | QEMU 提交 | gfxstream 提交 |", after)
+        self.assertIn(row, after)
+        self.assertNotIn("还没有随哪个版本发布", text)
+        self.assertIn("| 0.51.0（`Pkg.BuildId=0.51.0`） | qemu/0.51.0 |", text)
+        self.assertIn("三个项目都钉在同一个上游快照上。", after)
+        self.assertIn("- 第一版的说明。", after)
+        # a repack of the same build names its version in both tables
+        with mock.patch.object(release, "leading_same", return_value=0):
+            _, text2, _ = release.merge_patch_records([s], records, text, root, root, "0.51.1", number, engine=engine)
+        self.assertIn("| 0.51.0（`Pkg.BuildId=0.51.0`；0.51.1 相同） | next/goldfish/17124834 |", text2)
+        self.assertIn("| 0.51.0（`Pkg.BuildId=0.51.0`；0.51.1 相同） | qemu/0.51.0 |", text2)
+        # without the engine the new engine's section is not touched at all
+        with mock.patch.object(release, "leading_same", return_value=0):
+            _, text3, _ = release.merge_patch_records([s], records, text2, root, root, "0.51.2", number)
+        self.assertEqual(text3[text3.index("## 新一代引擎"):], text2[text2.index("## 新一代引擎"):])
+        # the same build with other upstream commits is refused, not silently rewritten
+        other = {**engine, "upstream": [{**engine["upstream"][0], "commit": "9" * 40}, engine["upstream"][1]]}
+        with self.assertRaisesRegex(ValueError, "new engine row"):
+            release.merge_patch_records([s], records, text, root, root, "0.51.1", number, engine=other)
+
+    def test_next_engine_must_be_carried_after_it_shipped(self):
+        """The incremental update follows the file list: a release after one that shipped the new engine must
+        ship it too. The previous release's BASE.md at its tag decides; no previous release never blocks."""
+        root = self.folder()
+        repo = root / "pub"
+        self.commit_files(repo, {"README.md": b"# ModAVD\n", "patches/BASE.md": "## 新一代引擎\n\n说明。\n".encode()})
+        release.check_next_engine_carried(repo, "0.51.0", False)   # no previous release
+        release.check_next_engine_carried(repo, "0.51.0", True)
+        release.git(repo, "tag", "v0.50.0")
+        release.check_next_engine_carried(repo, "0.51.0", False)   # previous release had no engine
+        table = ("## 新一代引擎\n\n说明。\n\n| 新引擎版本 | goldfish 补丁目录 | QEMU 提交 | gfxstream 提交 |\n"
+                 "| --- | --- | --- | --- |\n| 0.50.0（`Pkg.BuildId=0.50.0`） | next/goldfish/17124834 | "
+                 + "1" * 40 + " | " + "2" * 40 + " |\n")
+        self.commit_files(repo, {"patches/BASE.md": table.encode()})
+        release.git(repo, "tag", "v0.50.1")
+        with self.assertRaisesRegex(ValueError, "增量更新"):
+            release.check_next_engine_carried(repo, "0.51.0", False)
+        release.check_next_engine_carried(repo, "0.51.0", True)    # carrying it again is fine
+        release.check_next_engine_carried(repo, "0.50.1", False)   # compared with v0.50.0, which had none
+        # a table with only its header does not count as shipped
+        self.commit_files(repo, {"patches/BASE.md": "## 新一代引擎\n\n| 新引擎版本 | a | b | c |\n| --- | --- | --- | --- |\n".encode()})
+        release.git(repo, "tag", "v0.50.2")
+        release.check_next_engine_carried(repo, "0.51.0", False)
 
     def test_manifest_records_optional_groups_only_when_present(self):
         path = self.folder()

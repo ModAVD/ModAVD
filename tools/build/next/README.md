@@ -77,7 +77,8 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 
 [build-next.ps1](build-next.ps1) 另有一组离线测试，同样不跑 Bazel、不需要源码树：在全新目录里造小 git 仓库、
 小 `series.json`、ZIP 和假 Bazel，测补丁回放的四种情况、回放后的树对不上、去掉 `emulator\bin\android.exe` 后其余条目不变、
-成品在带 `-ST-<哈希>` 后缀的目录里也能找到、标记文件的内容和核对，以及演练打印的命令里有构建必需的参数。
+成品在带 `-ST-<哈希>` 后缀的目录里也能找到、标记文件的内容和核对，每组记下的分支头、上游项目提交的读取和
+缺目录或取不到时的报错，以及演练打印的命令里有构建必需的参数。
 假 Bazel 和真的一样，`info`、`cquery`、`build`、`test` 在工作区目录外会失败；假成品是只读的，布局和真实成品一样，
 根是 `emulator\`，qemu 主程序在 `emulator\bin\`。磁盘看门狗也测：假 Bazel 可以挂住不退，剩余空间由脚本块注入、
 检查间隔调短，核对挂住的客户端和服务端都被结束、后面的阶段一个都没起、上一轮的旧标记不影响这一轮、
@@ -125,7 +126,7 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 `modavd-engine.json`（版本、goldfish 上游基线提交、`emulator.exe` 和 `bin/qemu-system-x86_64.exe` 的 SHA-256，
 键是相对标记文件所在目录的路径）。
 成品路径由 `bazel cquery --output=files` 给出，不写死配置目录名；编译日志里的 `up-to-date:` 行用来核对。
-同目录的 `build-next-manifest.json` 记着基准提交、每组补丁的目录和补丁数、回放后的树、成品文件名、
+同目录的 `build-next-manifest.json`（`schema` 2）记着基准提交、每组补丁的目录、基准、这次回放出的分支头（`head`）、补丁数和回放后的树、新引擎用到但没有 ModAVD 补丁的上游项目当时检出的提交（`upstream`，每项 `{name, path, commit}`：QEMU 在源码树的 `external/qemu`、gfxstream 在 `hardware/google/gfxstream`；目录不存在或取不到提交就停下并点名是哪一项）、成品文件名、
 大小和 SHA-256、标记文件的 SHA-256、版本和逐文件哈希、各段用时、Bazel 版本号。
 
 补丁按 `patches\series.json` 里 `dir` 以 `next/` 开头的组回放。仓库在基准提交上时新开一个

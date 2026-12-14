@@ -87,7 +87,8 @@ replacement, repeat runs and paths that point back into the source tree through 
 small git repositories, a small `series.json`, ZIPs and a fake Bazel in a fresh directory, then test the four
 replay cases, a replayed tree that does not match, removal of `emulator\bin\android.exe` without changing the other
 entries, finding the artifact in a directory with the `-ST-<hash>` suffix, the marker file's contents and checks,
-and the required arguments in the dry-run output.
+the branch head each group records, reading the upstream projects' commits (and the error naming a missing
+directory), and the required arguments in the dry-run output.
 Like real Bazel, the fake one fails `info`, `cquery`, `build` and `test` outside a workspace directory. The fake
 artifact is read-only and uses the real layout: the root is `emulator\` and the qemu main binary is in `emulator\bin\`.
 The disk watchdog is covered too: the fake Bazel can hang, free space is injected by a script block and the check
@@ -139,9 +140,12 @@ The artifact is `<OutputRoot>\dist\sdk-repo-windows-emulator-developer.zip`, wit
 next to `emulator.exe` (version, goldfish upstream base commit, SHA-256 of `emulator.exe` and of
 `bin/qemu-system-x86_64.exe`, with keys relative to the marker's directory). The artifact path comes from
 `bazel cquery --output=files` instead of a hard-coded configuration directory name; the `up-to-date:` lines in
-the build log are used as a cross-check. `build-next-manifest.json` next to it records the base commits, each
-patch group's directory and patch count, the replayed trees, the artifact name, size and SHA-256, the marker's
-SHA-256, version and per-file hashes, the duration of each phase and the Bazel version number.
+the build log are used as a cross-check. `build-next-manifest.json` next to it (`schema` 2) records the base
+commits, each patch group's directory, base, the branch head it replayed (`head`), patch count and replayed tree,
+the commits checked out for the upstream projects the new engine builds without ModAVD patches (`upstream`, each
+`{name, path, commit}`: QEMU at `external/qemu` and gfxstream at `hardware/google/gfxstream` in the source tree; a
+missing directory or commit stops the build and names the project), the artifact name, size and SHA-256, the
+marker's SHA-256, version and per-file hashes, the duration of each phase and the Bazel version number.
 
 Patches are replayed from every `patches\series.json` group whose `dir` starts with `next/`. When a repository is
 at its base commit the script creates a branch starting with `modavd-next-` and runs `git am --keep-cr`. If it is
