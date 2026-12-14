@@ -1,0 +1,576 @@
+From 184f89163ff87669ef47da4a48760bebd1169bdb Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Mon, 14 Dec 2026 11:32:09 +0100
+Subject: [PATCH] telnet: forward event send multi-touch to the primary touch
+ device
+
+The console's `event send` parsed EV_ABS/EV_SYN tuples but the handler
+only had a branch for EV_KEY, so a multi-touch press such as
+
+    event send 3:47:0 3:57:7 3:53:8000 3:54:20000 3:58:200 0:0:0
+    event send 3:57:-1 0:0:0
+
+answered OK and reached no device: no gRPC call was made for type 3
+(EV_ABS) or type 0 (EV_SYN), and nothing was logged. EV_KEY still worked
+because it goes through sendKey to the keyboard, and `event mouse`
+worked because sendMouse translates to a PointerEvent that
+InputDispatcher routes to display 0's touch device.
+
+Forward EV_ABS ABS_MT_* tuples (and EV_SYN) over one v1
+streamInputEvent stream per `event send` as AndroidEvents on display
+0, in order, so they reach the same virtio_input_multi_touch_1 device
+as `event mouse`. ABS_MT_TRACKING_ID -1 keeps all bits as the uint32
+0xffffffff that the guest reads back as -1. Other event types are still
+dropped, now with a warning.
+
+V1InputTranslator::DispatchAndroidEvent already flushed buffered
+AndroidEvents to IDisplay::SendEvDevReport on SYN_REPORT, but only
+accepted the headset switch tuples; accept the ABS_MT_* axes too. The
+console name table gains the ABS_MT_* aliases.
+
+Test: bazel test --test_output=errors @goldfish//emulator/telnet:legacy_console_bridge_test @goldfish//emulator/plugin/grpc/input:v1_input_translator_test
+---
+ emulator/plugin/grpc/input/DESIGN.md          |   6 +-
+ .../plugin/grpc/input/v1_input_translator.cc  |  29 +++-
+ .../plugin/grpc/input/v1_input_translator.h   |  12 +-
+ .../grpc/input/v1_input_translator_test.cc    |  41 +++++-
+ emulator/telnet/console_context.h             |  10 ++
+ emulator/telnet/legacy_console_bridge.cc      | 138 ++++++++++++++++--
+ emulator/telnet/legacy_console_bridge_test.cc | 127 ++++++++++++++++
+ 7 files changed, 331 insertions(+), 32 deletions(-)
+
+diff --git a/emulator/plugin/grpc/input/DESIGN.md b/emulator/plugin/grpc/input/DESIGN.md
+index fe0cbd3..d50cdac 100644
+--- a/emulator/plugin/grpc/input/DESIGN.md
++++ b/emulator/plugin/grpc/input/DESIGN.md
+@@ -169,7 +169,7 @@ Each v1 input endpoint owns a stateful `V1InputTranslator` that converts legacy
+ | **`TouchEvent`** | Identifiers `0..9` (`kMaxTouchPointers = 10`) map directly to session pointer IDs `0..9` when available; other external IDs are dynamically assigned a free pointer ID in `0..9`. Sharing pointer `0` between `MouseEvent` and `TouchEvent` allows Android Studio's Ctrl-pinch overlay to transition seamlessly mid-drag. Simultaneous new presses and releases in one v1 packet are split into two ordered v2 `PointerEvent`s (`DOWN`, then `MOVE`/`UP`). |
+ | **`PenEvent`** | Mapped to dedicated session **pointer ID `10`** (`kPenPointerId`) with `TOOL_TYPE_STYLUS` (or `TOOL_TYPE_ERASER` when `rubber_pointer` is set) and `BUTTON_MASK_STYLUS_PRIMARY` when `button_pressed` is set: positive pressure (`pressure > 0`) transitions pointer `10` through `DOWN` → `MOVE` → `UP`, while hover events (`pressure == 0` while pointer `10` is not held) are ignored. |
+ | **`KeyboardEvent`** | Translates `key` (DOM non-printable names, printable ASCII replaying `ascii_to_qcode` Shift/Alt modifier sequences, or DOM code strings), `text`, and `keyCode` (`Usb`, `Evdev`, `XKB`, `Win`, `Mac`) in order. |
+-| **`AndroidEvent`** | Deprecated raw evdev: only wired-headset switch tuples (`EV_SW` `SW_HEADPHONE_INSERT` and `SW_MICROPHONE_INSERT`) are buffered per display (up to `kMaxBufferedAndroidEvents = 256`) until `EV_SYN/SYN_REPORT` and flushed via `IDisplay::SendEvDevReport`. All other `AndroidEvent` types and codes are dropped (logging a once-per-process warning) so raw evdev cannot bypass `InputDispatcher`. |
++| **`AndroidEvent`** | Deprecated raw evdev: wired-headset switch tuples (`EV_SW` `SW_HEADPHONE_INSERT` and `SW_MICROPHONE_INSERT`) and the `EV_ABS` `ABS_MT_*` axes used by the telnet console (`ABS_MT_SLOT`, `ABS_MT_TOUCH_MAJOR/MINOR`, `ABS_MT_ORIENTATION`, `ABS_MT_POSITION_X/Y`, `ABS_MT_TOOL_TYPE`, `ABS_MT_TRACKING_ID`, `ABS_MT_PRESSURE`) are buffered per display (up to `kMaxBufferedAndroidEvents = 256`) until `EV_SYN/SYN_REPORT` and flushed via `IDisplay::SendEvDevReport`. All other `AndroidEvent` types and codes are dropped (logging a once-per-process warning) so raw evdev cannot bypass `InputDispatcher`'s held-key tracking. |
+ | **`WheelEvent` / XR** | Logged at `VLOG(1)` and dropped; v1 streams never fail on unsupported event types. |
+ 
+ #### Synchronizing Translator State Across Resets (`SessionResetTracker`)
+@@ -278,12 +278,12 @@ The following **13 guest-device and API-level gaps** exist between `qemu2` and t
+ | **G5**<br>[b/579937662](http://b/579937662) | **`hw.keyboard=no`, `hw.dPad`, & `qemu.hw.mainkeys` gating** | Only creates `virtio-keyboard-pci` when `hw.keyboard=yes`; gates `LINUX_KEY_CENTER` on `hw.dPad`; sets `qemu.hw.mainkeys` boot prop from `hw.mainKeys`. | Unconditionally creates `virtio-keyboard-pci` even when `hw.keyboard=no`, making Android detect a physical full alphabetic keyboard (which can suppress soft IME pop-up unless `show_ime_with_hard_keyboard` is set). | **Phone / Tablet / Wear AVDs** configured with `hw.keyboard=no`; **API <= 33** navigation bar visibility (`qemu.hw.mainkeys`). |
+ | **G6**<br>[b/579938636](http://b/579938636) | **3D Stylus Tilt (`ABS_TILT_X` / `ABS_TILT_Y`) on `MultiTouchInputMapper`** | `qemu2` does not advertise `ABS_TILT_X/Y` on `virtio_input_multi_touch` (only `ABS_MT_ORIENTATION` `[0, 90]`, dedicating slot `10` to pen). | §4.2 decomposes `(tilt_radians, orientation_radians)` into `ABS_TILT_X` and `ABS_TILT_Y` on `virtio-input-android`. **However, Android's `MultiTouchInputMapper` never reads `ABS_TILT_X` or `ABS_TILT_Y`** (`outPointer.tiltX = 0; tiltY = 0` in API 24–36)! | **All API levels (API 24–36):** `MotionEvent.AXIS_TILT` is always `0.0f` on multi-touch devices; real 3D stylus tilt in Android requires a separate single-touch `SingleTouchInputMapper` pen device (§8.3.4). |
+ | **G7**<br>[b/579938004](http://b/579938004) | **Two-frame `MT_TOOL_PALM` cancellation on older APIs** | `qemu2` has no session cancel protocol (lifts slots with `ABS_MT_TRACKING_ID = -1`). | §4.2 emits Frame 1 `MT_TOOL_PALM (2)` then Frame 2 `ABS_MT_TRACKING_ID = -1` on `CANCEL`, session close, or 60 s unary idle timeout. | Works per-pointer on **API 31–36**; aborts **all** pointers on **API 30**; **synthesizes an unintended finger tap (`ACTION_UP`) on API 24–29** because `MT_TOOL_PALM` was unknown prior to Android 11! |
+-| **G8**<br>[b/579939117](http://b/579939117) | **`EV_SW` switches (`SW_LID`, `SW_HEADPHONE_INSERT`, `SW_MICROPHONE_INSERT`, `SW_TABLET_MODE`) & raw `AndroidEvent`** | `virtio_input_multi_touch_1` advertises `SW_LID (0)`; `FoldableModel` emits `SW_LID` on lid/fold transitions; `goldfish-events` advertises `SW_HEADPHONE_INSERT (2)` & `SW_MICROPHONE_INSERT (4)` on API <= 29 *(note: `qemu2` has a bug on API 30+ where `android_virtio_send_event_as_mt` swallows `SW_HEADPHONE/MIC_INSERT`)*. | `virtio-input-android` advertises `SW_LID`, `SW_HEADPHONE_INSERT`, and `SW_MICROPHONE_INSERT` in `EV_SW`. §4.4 forwards only `SW_HEADPHONE_INSERT` and `SW_MICROPHONE_INSERT` (plus `EV_SYN/SYN_REPORT`) from deprecated v1 `AndroidEvent` via `IDisplay::SendEvDevReport` and drops all other `AndroidEvent`s. `FoldableModel` in `qemu-next` **never** emits `SW_LID`. | **API 29–31 lid-based foldables** (`SW_LID`), and **API 29+ Google images** (whose audio policy omits wired headset/headphone device ports; see "Wired headset jack" in aemu `protos/services_v2/README.md`). |
++| **G8**<br>[b/579939117](http://b/579939117) | **`EV_SW` switches (`SW_LID`, `SW_HEADPHONE_INSERT`, `SW_MICROPHONE_INSERT`, `SW_TABLET_MODE`) & raw `AndroidEvent`** | `virtio_input_multi_touch_1` advertises `SW_LID (0)`; `FoldableModel` emits `SW_LID` on lid/fold transitions; `goldfish-events` advertises `SW_HEADPHONE_INSERT (2)` & `SW_MICROPHONE_INSERT (4)` on API <= 29 *(note: `qemu2` has a bug on API 30+ where `android_virtio_send_event_as_mt` swallows `SW_HEADPHONE/MIC_INSERT`)*. | `virtio-input-android` advertises `SW_LID`, `SW_HEADPHONE_INSERT`, and `SW_MICROPHONE_INSERT` in `EV_SW`. §4.4 forwards `SW_HEADPHONE_INSERT`/`SW_MICROPHONE_INSERT` and the `ABS_MT_*` axes (plus `EV_SYN/SYN_REPORT`) from deprecated v1 `AndroidEvent` via `IDisplay::SendEvDevReport` and drops all other `AndroidEvent`s. `FoldableModel` in `qemu-next` **never** emits `SW_LID`. | **API 29–31 lid-based foldables** (`SW_LID`), and **API 29+ Google images** (whose audio policy omits wired headset/headphone device ports; see "Wired headset jack" in aemu `protos/services_v2/README.md`). |
+ | **G9**<br>[b/579938481](http://b/579938481) | **Multi-touch touchpad (`hw.touchpad0` / `TouchpadEvent`)** | Creates `virtio_input_multi_touch_touchpad_pci_0` (`[0..width] x [0..height]`) and routes `TouchpadEvent` via `TouchpadEventSender`. Mandatory on `AVD_GLASSES` (`hw.screen="no-touch"`, `1543x297`). | `TouchpadEvent` is logged at `VLOG(1)` and dropped (§4.4); no touchpad virtio device exists. | **AI Glasses (`AVD_GLASSES`)** and **API 34+ ChromeOS-gestures `TouchpadInputMapper`** testing. |
+ | **G10**<br>[b/579938875](http://b/579938875) | **Android XR 6DoF, hand, & eye input (`Xr*Event` -> QEMUD `"xr_service"`)** | `EmulatorService::streamInputEvent` forwards `xr_head_*`, `xr_hand_event`, `xr_eye_event`, and `xr_command` over the QEMUD `"xr_service"` pipe (`XrService.cpp`), paired with `VirtioDualModeMouse`. | Logged at `VLOG(1)` and dropped (§4.4); no `"xr_service"` pipe exists. | **Android XR (`AVD_XR`)** headsets. |
+ | **G11**<br>[b/579939174](http://b/579939174) | **Display slot 6 (`virtio_input_multi_touch_7.idc`) `pixel_fold` collision** | `qemu2` routes `pixel_fold` outer display (`android_foldable_pixel_fold_second_display_id()`) to the matching secondary display slot. | Assumes `virtio_input_multi_touch_1..11` (`head=0..10`) map uniformly to `display_id` `0..10`. | **API 34 QPR–36:** Guest `/vendor/usr/idc/virtio_input_multi_touch_7.idc` (`head=6`) is hardcoded to `local:4619827551948147201` (`pixel_fold` outer screen), **not** `virtual:com.android.emulator.multidisplay:1234567` (`b/289373564`)! |
+ | **G12**<br>[b/579938776](http://b/579938776) | **`INPUT_PROP_DIRECT` omitted on `virtio-input-android`** | Neither `qemu2` nor `qemu-next` populates `VIRTIO_INPUT_CFG_PROP_BITS` (`1 << INPUT_PROP_DIRECT`), relying 100% on guest `.idc` files setting `touch.deviceType = touchScreen`. | Same (`virtio_input_android_config.c` omits `VIRTIO_INPUT_CFG_PROP_BITS`). | Any guest image lacking `/vendor/usr/idc/virtio_input_multi_touch_N.idc` (e.g. **early API 29** or custom AOSP/GSI images) classifies the screen as `DeviceMode::POINTER` (floating relative trackpad cursor) instead of a direct touchscreen! |
+-| **G13**<br>[b/579938482](http://b/579938482) | **Telnet `event` console commands (`emulator/telnet`)** | `event send`, `event text`, `event mouse`, `event types/codes` route through `QAndroidUserEventAgent` with full `EV_KEY`/`EV_ABS`/`EV_REL`/`EV_SW`/`EV_SYN` symbol tables (`hw-events.c`). | `LegacyConsoleBridge` forwards to v1 `EmulatorController` RPCs (entering `InputDispatcher` via `unary_session_`), but its parser silently drops all non-`EV_KEY` tuples in `event send`, fails to parse `EV_SW`, recognizes only 7 `KEY_*` aliases (`KEY_HOME` mapped to `102 = MOVE_HOME`), and hardcodes `display = 0` in `event mouse`. | Automation scripts & CTS harnesses using Telnet `event send` / `event mouse`. |
++| **G13**<br>[b/579938482](http://b/579938482) | **Telnet `event` console commands (`emulator/telnet`)** | `event send`, `event text`, `event mouse`, `event types/codes` route through `QAndroidUserEventAgent` with full `EV_KEY`/`EV_ABS`/`EV_REL`/`EV_SW`/`EV_SYN` symbol tables (`hw-events.c`). | `LegacyConsoleBridge` forwards to v1 `EmulatorController` RPCs: `EV_KEY` tuples go through `sendKey` (entering `InputDispatcher` via `unary_session_`), while `EV_ABS` `ABS_MT_*` and `EV_SYN` tuples go through `streamInputEvent` as raw `AndroidEvent`s. It still drops `EV_REL`/`EV_SW` in `event send`, recognizes only 7 `KEY_*` aliases (`KEY_HOME` mapped to `102 = MOVE_HOME`), and hardcodes `display = 0` in `event mouse`. | Automation scripts & CTS harnesses using Telnet `event send` / `event mouse`. |
+ 
+ ---
+ 
+diff --git a/emulator/plugin/grpc/input/v1_input_translator.cc b/emulator/plugin/grpc/input/v1_input_translator.cc
+index d9fb4f5..ecaace5 100644
+--- a/emulator/plugin/grpc/input/v1_input_translator.cc
++++ b/emulator/plugin/grpc/input/v1_input_translator.cc
+@@ -182,6 +182,29 @@ bool IsSupportedHeadsetSwitch(uint16_t type, uint16_t code) {
+     return type == EV_SW && (code == SW_HEADPHONE_INSERT || code == SW_MICROPHONE_INSERT);
+ }
+ 
++// Multi-touch Protocol B axes that the telnet console may forward verbatim
++// through a v1 AndroidEvent. Keep in sync with the ABS_MT_* aliases and
++// IsMultiTouchAbsCode() in emulator/telnet/legacy_console_bridge.cc.
++bool IsMultiTouchAbsCode(uint16_t type, uint16_t code) {
++    if (type != EV_ABS) {
++        return false;
++    }
++    switch (code) {
++    case ABS_MT_SLOT:
++    case ABS_MT_TOUCH_MAJOR:
++    case ABS_MT_TOUCH_MINOR:
++    case ABS_MT_ORIENTATION:
++    case ABS_MT_POSITION_X:
++    case ABS_MT_POSITION_Y:
++    case ABS_MT_TOOL_TYPE:
++    case ABS_MT_TRACKING_ID:
++    case ABS_MT_PRESSURE:
++        return true;
++    default:
++        return false;
++    }
++}
++
+ const AndroidEvent& AndroidEventOf(const ::android::emulation::control::InputEvent& event) {
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@@ -551,12 +574,12 @@ absl::Status V1InputTranslator::DispatchAndroidEvent(const AndroidEvent& event)
+         return absl::OkStatus();
+     }
+ 
+-    if (!IsSupportedHeadsetSwitch(type, code)) {
++    if (!IsSupportedHeadsetSwitch(type, code) && !IsMultiTouchAbsCode(type, code)) {
+         // The event's code and value are not logged: a raw key code may be part of a password.
+         LOG_FIRST_N(WARNING, 1)
+                 << "Dropping deprecated v1 InputEvent.android_event (type=" << event.type()
+-                << "): only EV_SW SW_HEADPHONE_INSERT and SW_MICROPHONE_INSERT are supported. "
+-                   "Send TouchEvent, MouseEvent, or KeyboardEvent, or use "
++                << "): only EV_SW SW_HEADPHONE_INSERT/SW_MICROPHONE_INSERT and EV_ABS ABS_MT_* "
++                   "events are supported. Send TouchEvent, MouseEvent, or KeyboardEvent, or use "
+                    "android.emulation.v2.InputService (or AudioService.UpdateAudioState for the "
+                    "wired headset jack). Later unsupported AndroidEvents are dropped without "
+                    "logging.";
+diff --git a/emulator/plugin/grpc/input/v1_input_translator.h b/emulator/plugin/grpc/input/v1_input_translator.h
+index 48110d9..48a356f 100644
+--- a/emulator/plugin/grpc/input/v1_input_translator.h
++++ b/emulator/plugin/grpc/input/v1_input_translator.h
+@@ -108,11 +108,13 @@ class V1InputTranslator {
+     std::vector<::android::emulation::v2::InputEvent> TranslateKeyboard(
+             const ::android::emulation::control::KeyboardEvent& event) const;
+ 
+-    // Buffers deprecated v1 AndroidEvent wired-headset switch tuples
+-    // (EV_SW SW_HEADPHONE_INSERT and SW_MICROPHONE_INSERT) per display and
+-    // flushes them to IDisplay::SendEvDevReport upon receiving EV_SYN/SYN_REPORT.
+-    // All other AndroidEvent types and codes are dropped so raw evdev cannot
+-    // bypass InputDispatcher's multi-touch slot and held-key tracking.
++    // Buffers deprecated v1 AndroidEvent multi-touch tuples (EV_ABS ABS_MT_*)
++    // and wired-headset switch tuples (EV_SW SW_HEADPHONE_INSERT and
++    // SW_MICROPHONE_INSERT) per display and flushes them to
++    // IDisplay::SendEvDevReport upon receiving EV_SYN/SYN_REPORT. All other
++    // AndroidEvent types and codes are dropped so raw evdev cannot bypass
++    // InputDispatcher's held-key tracking, and raw multi-touch is limited to
++    // the explicit ABS_MT_* axes used by the telnet console.
+     absl::Status DispatchAndroidEvent(const ::android::emulation::control::AndroidEvent& event);
+ 
+     // Translates a polymorphic v1 InputEvent envelope. If the envelope carries
+diff --git a/emulator/plugin/grpc/input/v1_input_translator_test.cc b/emulator/plugin/grpc/input/v1_input_translator_test.cc
+index 769e6f6..529b07e 100644
+--- a/emulator/plugin/grpc/input/v1_input_translator_test.cc
++++ b/emulator/plugin/grpc/input/v1_input_translator_test.cc
+@@ -951,7 +951,8 @@ TEST_F(V1InputTranslatorTest, TranslateInputEventDropsWheelAndUnknownEvents) {
+     EXPECT_THAT(translator_.TranslateInputEvent(empty_env), IsEmpty());
+ }
+ 
+-TEST_F(V1InputTranslatorTest, DispatchAndroidEventForwardsHeadsetSwitchesAndDropsOtherEvents) {
++TEST_F(V1InputTranslatorTest,
++       DispatchAndroidEventForwardsMultiTouchAndHeadsetSwitchesAndDropsOtherEvents) {
+     auto make_android = [](int32_t display, int32_t type, int32_t code, int32_t value) {
+         AndroidEvent ev;
+         ev.set_display(display);
+@@ -961,12 +962,7 @@ TEST_F(V1InputTranslatorTest, DispatchAndroidEventForwardsHeadsetSwitchesAndDrop
+         return ev;
+     };
+ 
+-    // Non-headset events (MT slot state, keys, relative axes, lid switch) are dropped.
+-    EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_ABS, ABS_MT_SLOT, 1)), IsOk());
+-    EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_ABS, ABS_MT_TRACKING_ID, 42)),
+-                IsOk());
+-    EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_ABS, ABS_MT_POSITION_X, 100)),
+-                IsOk());
++    // Keys, relative axes and the lid switch are still dropped.
+     EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_KEY, BTN_TOUCH, 1)), IsOk());
+     EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_KEY, KEY_POWER, 1)), IsOk());
+     EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_REL, REL_X, 5)), IsOk());
+@@ -974,6 +970,37 @@ TEST_F(V1InputTranslatorTest, DispatchAndroidEventForwardsHeadsetSwitchesAndDrop
+     EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_SYN, SYN_REPORT, 0)), IsOk());
+     EXPECT_THAT(Display(0)->evdev_reports, IsEmpty());
+ 
++    // ABS_MT_* events are buffered and forwarded unchanged, in order, on SYN_REPORT.
++    EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_ABS, ABS_MT_SLOT, 1)), IsOk());
++    EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_ABS, ABS_MT_TRACKING_ID, 42)),
++                IsOk());
++    EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_ABS, ABS_MT_POSITION_X, 100)),
++                IsOk());
++    EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_ABS, ABS_MT_POSITION_Y, 200)),
++                IsOk());
++    EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_ABS, ABS_MT_PRESSURE, 300)),
++                IsOk());
++    EXPECT_THAT(Display(0)->evdev_reports, IsEmpty());
++
++    EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_SYN, SYN_REPORT, 0)), IsOk());
++    EXPECT_THAT(Display(0)->evdev_reports,
++                ElementsAre(ElementsAre(FakeEvDevEvent{EV_ABS, ABS_MT_SLOT, 1},
++                                        FakeEvDevEvent{EV_ABS, ABS_MT_TRACKING_ID, 42},
++                                        FakeEvDevEvent{EV_ABS, ABS_MT_POSITION_X, 100},
++                                        FakeEvDevEvent{EV_ABS, ABS_MT_POSITION_Y, 200},
++                                        FakeEvDevEvent{EV_ABS, ABS_MT_PRESSURE, 300},
++                                        FakeEvDevEvent{EV_SYN, SYN_REPORT, 0})));
++    Display(0)->evdev_reports.clear();
++
++    // ABS_MT_TRACKING_ID -1 (lift) is kept bit-for-bit as 0xffffffff in the guest.
++    EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_ABS, ABS_MT_TRACKING_ID, -1)),
++                IsOk());
++    EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_SYN, SYN_REPORT, 0)), IsOk());
++    EXPECT_THAT(Display(0)->evdev_reports,
++                ElementsAre(ElementsAre(FakeEvDevEvent{EV_ABS, ABS_MT_TRACKING_ID, 0xffffffffU},
++                                        FakeEvDevEvent{EV_SYN, SYN_REPORT, 0})));
++    Display(0)->evdev_reports.clear();
++
+     // Headset and microphone EV_SW events are buffered until SYN_REPORT.
+     EXPECT_THAT(translator_.DispatchAndroidEvent(make_android(0, EV_SW, SW_HEADPHONE_INSERT, 1)),
+                 IsOk());
+diff --git a/emulator/telnet/console_context.h b/emulator/telnet/console_context.h
+index 190b59c..7690de2 100644
+--- a/emulator/telnet/console_context.h
++++ b/emulator/telnet/console_context.h
+@@ -70,6 +70,16 @@ struct ConsoleContext : public LineCommandHandler::Context {
+         return client->Stub<android::emulation::control::EmulatorController>();
+     }
+ 
++    /**
++     * @brief Opens the v1 input event stream used to deliver raw evdev events.
++     */
++    virtual absl::StatusOr<std::unique_ptr<
++            grpc::ClientWriterInterface<android::emulation::control::InputEvent>>>
++    StreamInputEvent(grpc::ClientContext* context, google::protobuf::Empty* response) {
++        ASSIGN_OR_RETURN(auto stub, EmulatorControllerStub());
++        return stub->streamInputEvent(context, response);
++    }
++
+     virtual absl::StatusOr<std::unique_ptr<
+             android::emulation::control::incubating::ScreenRecording::StubInterface>>
+     ScreenRecordingStub() {
+diff --git a/emulator/telnet/legacy_console_bridge.cc b/emulator/telnet/legacy_console_bridge.cc
+index ac4ea5e..b1d3830 100644
+--- a/emulator/telnet/legacy_console_bridge.cc
++++ b/emulator/telnet/legacy_console_bridge.cc
+@@ -92,7 +92,36 @@ constexpr EventAlias kEventTypes[] = {{"EV_SYN", 0}, {"EV_KEY", 1}, {"EV_REL", 2
+ 
+ constexpr EventAlias kEventKeyCodes[] = {
+     {"KEY_ESC", 1},    {"KEY_BACKSPACE", 14}, {"KEY_ENTER", 28}, {"KEY_SPACE", 57},
+-    {"KEY_HOME", 102}, {"KEY_POWER", 116},    {"KEY_BACK", 158}};
++    {"KEY_HOME", 102}, {"KEY_POWER", 116},    {"KEY_BACK", 158},
++    // Multi-touch Protocol B axes, so ABS_MT_* events can be written by name.
++    {"ABS_MT_SLOT", 0x2f},        {"ABS_MT_TOUCH_MAJOR", 0x30},
++    {"ABS_MT_TOUCH_MINOR", 0x31}, {"ABS_MT_ORIENTATION", 0x34},
++    {"ABS_MT_POSITION_X", 0x35},  {"ABS_MT_POSITION_Y", 0x36},
++    {"ABS_MT_TOOL_TYPE", 0x37},   {"ABS_MT_TRACKING_ID", 0x39},
++    {"ABS_MT_PRESSURE", 0x3a}};
++
++constexpr int kEventTypeSyn = 0;
++constexpr int kEventTypeKey = 1;
++constexpr int kEventTypeAbs = 3;
++
++// Keep in sync with IsMultiTouchAbsCode() in
++// emulator/plugin/grpc/input/v1_input_translator.cc.
++constexpr bool IsMultiTouchAbsCode(int code) {
++    switch (code) {
++    case 0x2f:  // ABS_MT_SLOT
++    case 0x30:  // ABS_MT_TOUCH_MAJOR
++    case 0x31:  // ABS_MT_TOUCH_MINOR
++    case 0x34:  // ABS_MT_ORIENTATION
++    case 0x35:  // ABS_MT_POSITION_X
++    case 0x36:  // ABS_MT_POSITION_Y
++    case 0x37:  // ABS_MT_TOOL_TYPE
++    case 0x39:  // ABS_MT_TRACKING_ID
++    case 0x3a:  // ABS_MT_PRESSURE
++        return true;
++    default:
++        return false;
++    }
++}
+ 
+ template <size_t count>
+ bool ParseEventIntOrAlias(std::string_view input, const EventAlias (&aliases)[count], int* out) {
+@@ -453,9 +482,24 @@ LegacyConsoleBridge::LegacyConsoleBridge(int port, std::filesystem::path token_p
+     event.On("send" /* do_event_send */, "send a series of events to the kernel",
+              [](ConsoleContext& ctx, goldfish::parsing::EventSequence seq) -> absl::Status {
+                  ASSIGN_OR_RETURN(auto stub, ctx.EmulatorControllerStub());
++
++                 // Raw EV_ABS/EV_SYN events go over one v1 input stream so the
++                 // emulator receives them in order and unchanged. The stream is
++                 // opened lazily: a command with only EV_KEY events never opens it.
++                 std::unique_ptr<grpc::ClientContext> input_context;
++                 google::protobuf::Empty input_response;
++                 std::unique_ptr<grpc::ClientWriterInterface<
++                         android::emulation::control::InputEvent>>
++                         input_stream;
++
++                 absl::Status status = absl::OkStatus();
+                  for (const auto& ev : seq.events) {
+-                     if (ev.type == 1 /* EV_KEY */) {
+-                         ASSIGN_OR_RETURN(auto context, ctx.NewContext());
++                     if (ev.type == parsing::kEventTypeKey) {
++                         auto context = ctx.NewContext();
++                         if (!context.ok()) {
++                             status = context.status();
++                             break;
++                         }
+                          android::emulation::control::KeyboardEvent request;
+                          request.set_keycode(ev.code);
+                          request.set_codetype(android::emulation::control::KeyboardEvent::Evdev);
+@@ -464,11 +508,68 @@ LegacyConsoleBridge::LegacyConsoleBridge(int port, std::filesystem::path token_p
+                                          ? android::emulation::control::KeyboardEvent::keyup
+                                          : android::emulation::control::KeyboardEvent::keydown);
+                          google::protobuf::Empty response;
+-                         RETURN_IF_ERROR(GrpcStatusToAbslStatus(
+-                                 stub->sendKey(context.get(), request, &response)));
++                         status = GrpcStatusToAbslStatus(
++                                 stub->sendKey(context->get(), request, &response));
++                         if (!status.ok()) {
++                             break;
++                         }
++                         continue;
++                     }
++
++                     if (ev.type != parsing::kEventTypeAbs && ev.type != parsing::kEventTypeSyn) {
++                         LOG(WARNING)
++                                 << "event send: dropping event type " << ev.type << " code "
++                                 << ev.code << " value " << ev.value
++                                 << "; only EV_KEY, EV_ABS (ABS_MT_*) and EV_SYN are forwarded";
++                         continue;
++                     }
++                     if (ev.type == parsing::kEventTypeAbs && !parsing::IsMultiTouchAbsCode(ev.code)) {
++                         LOG(WARNING) << "event send: dropping EV_ABS code " << ev.code
++                                      << " (not an ABS_MT_* multi-touch code)";
++                         continue;
++                     }
++
++                     if (!input_stream) {
++                         auto context = ctx.NewContext();
++                         if (!context.ok()) {
++                             status = context.status();
++                             break;
++                         }
++                         input_context = *std::move(context);
++                         auto stream = ctx.StreamInputEvent(input_context.get(), &input_response);
++                         if (!stream.ok()) {
++                             status = stream.status();
++                             break;
++                         }
++                         input_stream = *std::move(stream);
++                     }
++
++                     android::emulation::control::InputEvent request;
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++                     auto* android_event = request.mutable_android_event();
++#pragma clang diagnostic pop
++                     android_event->set_display(0);
++                     android_event->set_type(ev.type);
++                     android_event->set_code(ev.code);
++                     // ABS_MT_TRACKING_ID -1 (lift) is int in the console and
++                     // uint32_t on the evdev side; the conversion keeps all bits.
++                     android_event->set_value(ev.value);
++                     if (!input_stream->Write(request, grpc::WriteOptions())) {
++                         status = absl::UnavailableError(
++                                 "event send: failed to write to the input event stream");
++                         break;
++                     }
++                 }
++
++                 if (input_stream) {
++                     input_stream->WritesDone();
++                     const absl::Status finish = GrpcStatusToAbslStatus(input_stream->Finish());
++                     if (status.ok()) {
++                         status = finish;
+                      }
+                  }
+-                 return absl::OkStatus();
++                 return status;
+              });
+ 
+     event.On("types" /* do_event_types */, "list all <type> aliases",
+@@ -562,14 +663,23 @@ LegacyConsoleBridge::LegacyConsoleBridge(int port, std::filesystem::path token_p
+                            "    REL_MISC    ";
+                 } else if (type == "EV_ABS" || type == "3") {
+                     return "type 'EV_ABS' accepts the following <code> aliases:\\r\\n"
+-                           "    ABS_X       \\r\\n"
+-                           "    ABS_Y       \\r\\n"
+-                           "    ABS_Z       \\r\\n"
+-                           "    ABS_RX      \\r\\n"
+-                           "    ABS_RY      \\r\\n"
+-                           "    ABS_RZ      \\r\\n"
+-                           "    ABS_HAT0X   \\r\\n"
+-                           "    ABS_HAT0Y   ";
++                           "    ABS_X             \\r\\n"
++                           "    ABS_Y             \\r\\n"
++                           "    ABS_Z             \\r\\n"
++                           "    ABS_RX            \\r\\n"
++                           "    ABS_RY            \\r\\n"
++                           "    ABS_RZ            \\r\\n"
++                           "    ABS_HAT0X         \\r\\n"
++                           "    ABS_HAT0Y         \\r\\n"
++                           "    ABS_MT_SLOT       \\r\\n"
++                           "    ABS_MT_TOUCH_MAJOR\\r\\n"
++                           "    ABS_MT_TOUCH_MINOR\\r\\n"
++                           "    ABS_MT_ORIENTATION\\r\\n"
++                           "    ABS_MT_POSITION_X \\r\\n"
++                           "    ABS_MT_POSITION_Y \\r\\n"
++                           "    ABS_MT_TOOL_TYPE  \\r\\n"
++                           "    ABS_MT_TRACKING_ID\\r\\n"
++                           "    ABS_MT_PRESSURE   ";
+                 } else if (type == "EV_FF" || type == "EV_PWR" || type == "EV_FF_STATUS") {
+                     return "no code aliases defined for this type";
+                 }
+diff --git a/emulator/telnet/legacy_console_bridge_test.cc b/emulator/telnet/legacy_console_bridge_test.cc
+index fc28160..7d41ec4 100644
+--- a/emulator/telnet/legacy_console_bridge_test.cc
++++ b/emulator/telnet/legacy_console_bridge_test.cc
+@@ -17,11 +17,15 @@
+ #include <gmock/gmock.h>
+ #include <gtest/gtest.h>
+ 
++#include <cstdint>
+ #include <filesystem>
+ #include <fstream>
+ #include <memory>
+ #include <string>
+ #include <thread>
++#include <vector>
++
++#include <grpcpp/support/sync_stream.h>
+ 
+ #include "absl/status/status.h"
+ #include "absl/status/statusor.h"
+@@ -49,6 +53,29 @@ namespace {
+ using ::goldfish::metrics::testing::FakeMetricsWriter;
+ using testing::_;
+ 
++// Records the InputEvent messages written to the v1 input stream that carries
++// raw evdev events to the touch device.
++class RecordingInputWriter final
++        : public grpc::ClientWriterInterface<android::emulation::control::InputEvent> {
++  public:
++    explicit RecordingInputWriter(
++            std::vector<android::emulation::control::InputEvent>* events)
++            : events_(events) {}
++
++    bool Write(const android::emulation::control::InputEvent& msg,
++               grpc::WriteOptions /*options*/) override {
++        events_->push_back(msg);
++        return true;
++    }
++
++    bool WritesDone() override { return true; }
++
++    grpc::Status Finish() override { return grpc::Status::OK; }
++
++  private:
++    std::vector<android::emulation::control::InputEvent>* events_;
++};
++
+ struct MockConsoleContext : public LegacyConsoleBridge::ConsoleContext {
+     using ConsoleContext::ConsoleContext;
+ 
+@@ -60,6 +87,14 @@ struct MockConsoleContext : public LegacyConsoleBridge::ConsoleContext {
+         return ConsoleContext::EmulatorControllerStub();
+     }
+ 
++    absl::StatusOr<std::unique_ptr<
++            grpc::ClientWriterInterface<android::emulation::control::InputEvent>>>
++    StreamInputEvent(grpc::ClientContext* /*context*/,
++                     google::protobuf::Empty* /*response*/) override {
++        ++input_stream_count;
++        return std::make_unique<RecordingInputWriter>(&streamed_input_events);
++    }
++
+     absl::StatusOr<std::unique_ptr<android::emulation::control::SnapshotService::StubInterface>>
+     SnapshotStub() override {
+         if (mock_snapshot_stub) {
+@@ -99,6 +134,8 @@ struct MockConsoleContext : public LegacyConsoleBridge::ConsoleContext {
+     std::unique_ptr<android::emulation::control::SnapshotService::StubInterface> mock_snapshot_stub;
+     std::optional<absl::StatusOr<LegacyConsoleBridge::DiscoveredEmulator>> mock_discovery;
+     std::optional<absl::StatusOr<std::vector<std::filesystem::path>>> mock_discovered_emulators;
++    std::vector<android::emulation::control::InputEvent> streamed_input_events;
++    int input_stream_count = 0;
+     int new_context_count = 0;
+     bool crash_triggered = false;
+ };
+@@ -1922,6 +1959,96 @@ TEST_F(LegacyConsoleBridgeTest, EventSendCallsSendKey) {
+     EXPECT_EQ(*result, "");
+ }
+ 
++TEST_F(LegacyConsoleBridgeTest, EventSendForwardsMultiTouchEventsInOrder) {
++    auto ctx = CreateContext();
++    ctx->authenticated = true;
++    ctx->mock_stub = std::make_unique<android::emulation::control::MockEmulatorControllerStub>();
++
++    auto result =
++            (*bridge_)("event send 3:47:0 3:57:7 3:53:8000 3:54:20000 3:58:200 0:0:0", *ctx);
++
++    ASSERT_TRUE(result.ok()) << result.status().message();
++    ASSERT_EQ(ctx->input_stream_count, 1);
++    ASSERT_EQ(ctx->streamed_input_events.size(), 6U);
++
++    struct ExpectedEvent {
++        int type;
++        int code;
++        int value;
++    };
++    const ExpectedEvent expected[] = {{3, 47, 0},     {3, 57, 7},    {3, 53, 8000},
++                                      {3, 54, 20000}, {3, 58, 200}, {0, 0, 0}};
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    size_t i = 0;
++    for (const ExpectedEvent& want : expected) {
++        const auto& event = ctx->streamed_input_events[i].android_event();
++        EXPECT_EQ(event.display(), 0) << "event " << i;
++        EXPECT_EQ(event.type(), want.type) << "event " << i;
++        EXPECT_EQ(event.code(), want.code) << "event " << i;
++        EXPECT_EQ(event.value(), want.value) << "event " << i;
++        ++i;
++    }
++#pragma clang diagnostic pop
++}
++
++TEST_F(LegacyConsoleBridgeTest, EventSendKeepsTrackingIdMinusOneAsLift) {
++    auto ctx = CreateContext();
++    ctx->authenticated = true;
++    ctx->mock_stub = std::make_unique<android::emulation::control::MockEmulatorControllerStub>();
++
++    auto result = (*bridge_)("event send 3:57:-1 0:0:0", *ctx);
++
++    ASSERT_TRUE(result.ok()) << result.status().message();
++    ASSERT_EQ(ctx->streamed_input_events.size(), 2U);
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    const auto& tracking = ctx->streamed_input_events[0].android_event();
++    EXPECT_EQ(tracking.type(), 3);
++    EXPECT_EQ(tracking.code(), 57);
++    EXPECT_EQ(static_cast<int32_t>(tracking.value()), -1);
++
++    const auto& syn = ctx->streamed_input_events[1].android_event();
++    EXPECT_EQ(syn.type(), 0);
++    EXPECT_EQ(syn.code(), 0);
++    EXPECT_EQ(syn.value(), 0);
++#pragma clang diagnostic pop
++}
++
++TEST_F(LegacyConsoleBridgeTest, EventSendRoutesMixedKeyAndTouchEvents) {
++    auto ctx = CreateContext();
++    ctx->authenticated = true;
++
++    auto mock_stub = std::make_unique<android::emulation::control::MockEmulatorControllerStub>();
++    std::vector<android::emulation::control::KeyboardEvent> keys;
++    EXPECT_CALL(*mock_stub, sendKey(_, _, _))
++            .WillRepeatedly([&keys](grpc::ClientContext* /*context*/,
++                                   const android::emulation::control::KeyboardEvent& request,
++                                   google::protobuf::Empty* /*response*/) {
++                keys.push_back(request);
++                return grpc::Status::OK;
++            });
++    ctx->mock_stub = std::move(mock_stub);
++
++    auto result =
++            (*bridge_)("event send EV_KEY:KEY_BACK:1 3:57:7 0:0:0 EV_KEY:KEY_BACK:0", *ctx);
++
++    ASSERT_TRUE(result.ok()) << result.status().message();
++    ASSERT_EQ(keys.size(), 2U);
++    EXPECT_EQ(keys[0].keycode(), 158);
++    EXPECT_EQ(keys[0].eventtype(), android::emulation::control::KeyboardEvent::keydown);
++    EXPECT_EQ(keys[1].keycode(), 158);
++    EXPECT_EQ(keys[1].eventtype(), android::emulation::control::KeyboardEvent::keyup);
++    ASSERT_EQ(ctx->streamed_input_events.size(), 2U);
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    EXPECT_EQ(ctx->streamed_input_events[0].android_event().type(), 3);
++    EXPECT_EQ(ctx->streamed_input_events[0].android_event().code(), 57);
++    EXPECT_EQ(ctx->streamed_input_events[0].android_event().value(), 7);
++    EXPECT_EQ(ctx->streamed_input_events[1].android_event().type(), 0);
++#pragma clang diagnostic pop
++}
++
+ TEST_F(LegacyConsoleBridgeTest, PhoneNumberAcceptsValidNumber) {
+     auto ctx = CreateContext();
+     ctx->authenticated = true;
+-- 
+2.54.0.windows.1
+

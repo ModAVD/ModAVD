@@ -65,6 +65,8 @@ $UpstreamTests = @(
 $SeriesTests = @(
     '@goldfish//emulator/plugin/display:video_share_test'
     '@goldfish//emulator/launcher/launch_qemu:share_vid_device_test'
+    '@goldfish//emulator/telnet:legacy_console_bridge_test'
+    '@goldfish//emulator/plugin/grpc/input:v1_input_translator_test'
 )
 
 function Get-InputPath([string]$Path) {
