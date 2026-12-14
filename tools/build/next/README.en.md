@@ -90,6 +90,10 @@ entries, finding the artifact in a directory with the `-ST-<hash>` suffix, the m
 and the required arguments in the dry-run output.
 Like real Bazel, the fake one fails `info`, `cquery`, `build` and `test` outside a workspace directory. The fake
 artifact is read-only and uses the real layout: the root is `emulator\` and the qemu main binary is in `emulator\bin\`.
+The disk watchdog is covered too: the fake Bazel can hang, free space is injected by a script block and the check
+interval is shortened, and the tests verify that the hung client and the server are stopped, that no later phase
+starts, that an old marker from a previous run does not affect this run, and that every phase still runs when the
+watchdog does not trigger.
 
 ```powershell
 & (Join-Path $next 'test-build-next.ps1') -Work $buildWork
@@ -163,7 +167,12 @@ without touching your changes.
   things from the network. The script removes it when packaging, checks that every other ZIP entry is still there,
   and checks that no `android.exe` entry remains anywhere in the ZIP.
 - **The build fills the disk.** During the build and tests the script checks the `-OutputRoot` drive every 60
-  seconds. Below `-MinFreeGB` it stops Bazel and writes `<OutputRoot>\logs\DISK-LOW.txt`.
+  seconds. Below `-MinFreeGB` it writes this run's own `<OutputRoot>\logs\DISK-LOW.<run id>.txt`, stops the
+  running Bazel client command (with its child processes), and if the server is still running a few seconds
+  later stops it using `output-base\server\server.pid.txt`. Before every phase it checks this signal; once set,
+  no later phase starts and the script fails with the free space and threshold at that time. Markers belong to
+  one run: logs and markers from earlier runs are kept but do not affect the current run. A successful run
+  still shuts down the server separately; that is not part of the watchdog.
 
 ## Verify the build in stages
 
