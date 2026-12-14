@@ -76,8 +76,10 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 ```
 
 [build-next.ps1](build-next.ps1) 另有一组离线测试，同样不跑 Bazel、不需要源码树：在全新目录里造小 git 仓库、
-小 `series.json`、ZIP 和假 Bazel，测补丁回放的四种情况、回放后的树对不上、去掉 `bin\android.exe` 后其余条目不变、
+小 `series.json`、ZIP 和假 Bazel，测补丁回放的四种情况、回放后的树对不上、去掉 `emulator\bin\android.exe` 后其余条目不变、
 成品在带 `-ST-<哈希>` 后缀的目录里也能找到、标记文件的内容和核对，以及演练打印的命令里有构建必需的参数。
+假 Bazel 和真的一样，`info`、`cquery`、`build`、`test` 在工作区目录外会失败；假成品是只读的，布局和真实成品一样，
+根是 `emulator\`，qemu 主程序在 `emulator\bin\`。
 
 ```powershell
 & (Join-Path $next 'test-build-next.ps1') -Work $buildWork
@@ -115,12 +117,13 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 & "$next\build-next.ps1" -DryRun -OutputRoot D:\out -Jobs 12
 ```
 
-成品在 `<OutputRoot>\dist\sdk-repo-windows-emulator-developer.zip`，上游的 `bin\android.exe`
+成品在 `<OutputRoot>\dist\sdk-repo-windows-emulator-developer.zip`，上游的 `emulator\bin\android.exe`
 （Device Hub 入口，会联网下载东西）已经去掉，并在 `emulator.exe` 所在目录加了自编标记文件
-`modavd-engine.json`（版本、goldfish 上游基线提交、`emulator.exe` 和同目录 qemu 主程序的 SHA-256）。
+`modavd-engine.json`（版本、goldfish 上游基线提交、`emulator.exe` 和 `bin/qemu-system-x86_64.exe` 的 SHA-256，
+键是相对标记文件所在目录的路径）。
 成品路径由 `bazel cquery --output=files` 给出，不写死配置目录名；编译日志里的 `up-to-date:` 行用来核对。
 同目录的 `build-next-manifest.json` 记着基准提交、每组补丁的目录和补丁数、回放后的树、成品文件名、
-大小和 SHA-256、标记文件的 SHA-256 和版本、各段用时、Bazel 版本。
+大小和 SHA-256、标记文件的 SHA-256、版本和逐文件哈希、各段用时、Bazel 版本号。
 
 补丁按 `patches\series.json` 里 `dir` 以 `next/` 开头的组回放。仓库在基准提交上时新开一个
 `modavd-next-` 开头的分支再 `git am --keep-cr`；已经在回放后的树上就直接用；工作区不干净或停在别的提交上
@@ -139,8 +142,8 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 - **netsim 协议版本不对。** 脚本每次编译前都会调用 `stage-netsim.ps1`，把临时仓库通过
   `--override_repository=goldfish_prebuilts_common+=...` 传进去，不用手工准备。
 - **编译占满所有核。** `-Jobs` 同时给 `--jobs` 和 `--local_resources=cpu`；默认只占一半的核。
-- **成品里带 `bin\android.exe`。** 那是上游的 Device Hub 入口，会联网下载东西；脚本出包时删掉它，
-  并核对 ZIP 里其余条目一个不少。
+- **成品里带 `emulator\bin\android.exe`。** 那是上游的 Device Hub 入口，会联网下载东西；脚本出包时删掉它，
+  核对 ZIP 里其余条目一个不少，并确认整个 ZIP 里不再有 `android.exe`。
 - **磁盘被编满。** 编译和单测期间，脚本每 60 秒看一次 `-OutputRoot` 所在盘；低于 `-MinFreeGB`
   就让 Bazel 停下，并写 `<OutputRoot>\logs\DISK-LOW.txt`。
 

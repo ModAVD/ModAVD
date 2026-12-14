@@ -285,8 +285,22 @@ function Get-ZipEntryText([IO.Compression.ZipArchiveEntry]$Entry) {
     }
 }
 
+# 标记文件 sha256 的键是相对标记文件所在目录的路径：用 / 分隔，每一段非空、
+# 不是 . 或 ..，不以 / 开头，不带反斜杠、盘符或冒号。
+function Assert-MarkerRelativePath([string]$Path) {
+    if (-not $Path) { throw 'modavd-engine.json sha256 keys must be relative paths, not empty.' }
+    if ($Path.StartsWith('/') -or $Path.Contains('\') -or $Path.Contains(':')) {
+        throw "modavd-engine.json sha256 keys must be relative paths with '/': '$Path'"
+    }
+    foreach ($segment in $Path.Split('/')) {
+        if (-not $segment -or $segment -eq '.' -or $segment -eq '..') {
+            throw "modavd-engine.json sha256 keys must be relative paths without empty, '.' or '..' segments: '$Path'"
+        }
+    }
+}
+
 # 在 emulator.exe 所在目录写自编标记文件 modavd-engine.json：版本、goldfish 上游基线，
-# 以及 emulator.exe（和同目录的 qemu-system-x86_64.exe）的 SHA-256。
+# 以及 emulator.exe 和 bin/qemu-system-x86_64.exe（相对标记文件所在目录）的 SHA-256。
 function Add-EngineMarker {
     [CmdletBinding()]
     param(
@@ -305,11 +319,17 @@ function Add-EngineMarker {
         }
         $directory = Get-ZipEntryDirectory $emulators[0]
         $prefix = if ($directory) { "$directory/" } else { '' }
-        $qemu = Find-ZipEntry $zip "${prefix}qemu-system-x86_64.exe"
-        if ($qemu.Count -gt 1) { throw "Found $($qemu.Count) qemu-system-x86_64.exe entries next to emulator.exe: $ZipPath" }
+        $qemu = @(Find-ZipEntry $zip "${prefix}bin/qemu-system-x86_64.exe")
+        if ($qemu.Count -ne 1) {
+            throw "Expected exactly one ${prefix}bin/qemu-system-x86_64.exe in the artifact, found $($qemu.Count): $ZipPath"
+        }
 
-        $hashes = [ordered]@{ 'emulator.exe' = (Get-ZipEntrySha256 $emulators[0]) }
-        if ($qemu.Count -eq 1) { $hashes['qemu-system-x86_64.exe'] = Get-ZipEntrySha256 $qemu[0] }
+        $files = [ordered]@{ 'emulator.exe' = $emulators[0]; 'bin/qemu-system-x86_64.exe' = $qemu[0] }
+        $hashes = [ordered]@{}
+        foreach ($name in $files.Keys) {
+            Assert-MarkerRelativePath $name
+            $hashes[$name] = Get-ZipEntrySha256 $files[$name]
+        }
         $marker = [ordered]@{ version = $Version; base_commit = $BaseCommit; sha256 = $hashes }
         $markerPath = "${prefix}modavd-engine.json"
         foreach ($old in (Find-ZipEntry $zip $markerPath)) { $old.Delete() }
@@ -322,8 +342,8 @@ function Add-EngineMarker {
     return [pscustomobject]@{ Path = $markerPath; Version = $Version; Hashes = $hashes }
 }
 
-# 从 ZIP 里读回标记文件：字段齐全、哈希键是普通文件名、每个哈希和 ZIP 里的文件一致，
-# 并且 qemu-system-x86_64.exe 记不记和它在不在 emulator.exe 同目录相符。
+# 从 ZIP 里读回标记文件：字段齐全、sha256 的键都是合法的相对路径、
+# emulator.exe 和 bin/qemu-system-x86_64.exe 两项都在，每个哈希和 ZIP 里对应条目一致。
 function Assert-EngineMarker {
     [CmdletBinding()]
     param(
@@ -339,7 +359,7 @@ function Assert-EngineMarker {
         }
         $directory = Get-ZipEntryDirectory $emulators[0]
         $prefix = if ($directory) { "$directory/" } else { '' }
-        $markers = Find-ZipEntry $zip "${prefix}modavd-engine.json"
+        $markers = @(Find-ZipEntry $zip "${prefix}modavd-engine.json")
         if ($markers.Count -ne 1) {
             throw "Expected exactly one ${prefix}modavd-engine.json in the artifact, found $($markers.Count): $ZipPath"
         }
@@ -352,26 +372,26 @@ function Assert-EngineMarker {
         }
         if (-not $marker.PSObject.Properties['sha256']) { throw 'modavd-engine.json has no sha256 object.' }
         $hashes = @($marker.sha256.PSObject.Properties)
-        if (-not @($hashes | Where-Object { $_.Name -ieq 'emulator.exe' })) { throw 'modavd-engine.json must record emulator.exe.' }
-        $qemuRecorded = $false
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($hash in $hashes) {
-            if (-not $hash.Name -or $hash.Name -match '[/\\]') {
-                throw "modavd-engine.json sha256 keys must be plain file names: '$($hash.Name)'"
-            }
+            Assert-MarkerRelativePath $hash.Name
+            if (-not $seen.Add($hash.Name)) { throw "modavd-engine.json has duplicate sha256 keys: '$($hash.Name)'" }
             if ("$($hash.Value)" -notmatch '^[0-9a-f]{64}$') {
                 throw "modavd-engine.json has an invalid SHA-256 for $($hash.Name): $($hash.Value)"
             }
-            $entries = Find-ZipEntry $zip "${prefix}$($hash.Name)"
+        }
+        foreach ($required in 'emulator.exe', 'bin/qemu-system-x86_64.exe') {
+            if (-not ($hashes | Where-Object { $_.Name -ieq $required })) {
+                throw "modavd-engine.json must record ${required}."
+            }
+        }
+        foreach ($hash in $hashes) {
+            $entries = @(Find-ZipEntry $zip "${prefix}$($hash.Name)")
             if ($entries.Count -ne 1) {
                 throw "Expected exactly one ${prefix}$($hash.Name) in the artifact, found $($entries.Count)."
             }
             $actual = Get-ZipEntrySha256 $entries[0]
             if ($actual -cne "$($hash.Value)") { throw "SHA-256 mismatch for $($hash.Name): marker $($hash.Value), ZIP $actual" }
-            if ($hash.Name -ieq 'qemu-system-x86_64.exe') { $qemuRecorded = $true }
-        }
-        $qemuInDirectory = @(Find-ZipEntry $zip "${prefix}qemu-system-x86_64.exe").Count -eq 1
-        if ($qemuInDirectory -ne $qemuRecorded) {
-            throw "qemu-system-x86_64.exe $(if ($qemuInDirectory) { 'is' } else { 'is not' }) next to emulator.exe, but the marker $(if ($qemuRecorded) { 'records' } else { 'does not record' }) it."
         }
     } finally {
         $zip.Dispose()
@@ -528,6 +548,17 @@ function Get-NextCommonArguments([string]$NetsimDir, [string]$DismDir, [int]$Job
 # --version 是启动参数，不能和别的启动参数一起用；取版本用子命令 version。
 function Get-NextVersionArguments { return @('version') }
 
+# bazel version 的输出可能是一整行（前面还带 JVM 警告），也可能分成多行；
+# 只取 Build label: 后面的版本号，取不到就报错并带上原文。
+function Get-NextBazelVersion([string[]]$Lines) {
+    $text = @($Lines) -join "`n"
+    $match = [regex]::Match($text, 'Build label:\s*(\S+)')
+    if (-not $match.Success) {
+        throw "bazel version output has no 'Build label: <version>':`n$text"
+    }
+    return $match.Groups[1].Value
+}
+
 function Get-NextBuildPhases([string[]]$Common, [string]$Target) {
     return @(
         @{ Name = 'analyze'; Label = '1-analyze'; Args = @('build') + $Common + @('--nobuild', $Target) },
@@ -552,6 +583,71 @@ function Get-NextArtifactArguments([string[]]$Common, [string]$Target) {
 
 # shutdown 只认启动参数，不认 --config 之类的子命令参数。
 function Get-NextShutdownArguments { return @('shutdown') }
+
+# 组包：找到 Bazel 的成品、复制到 dist、去掉 Device Hub 入口、写并核对标记文件。
+# bazel info / cquery 只能在工作区目录里跑，所以这里自己进源码树再回来。
+function Invoke-NextPackage {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SourceRoot,
+        [Parameter(Mandatory)][string]$BazelProgram,
+        [Parameter(Mandatory)][string[]]$StartupArguments,
+        [Parameter(Mandatory)][string[]]$CommonArguments,
+        [Parameter(Mandatory)][string]$Target,
+        [Parameter(Mandatory)][string]$LogPath,
+        [Parameter(Mandatory)][string]$DistDir,
+        [Parameter(Mandatory)][string]$ZipName,
+        [string]$Version = 'dev',
+        [Parameter(Mandatory)][string]$BaseCommit
+    )
+    Push-Location $SourceRoot
+    try {
+        $artifact = Find-NextArtifact -BazelProgram $BazelProgram -StartupArguments $StartupArguments `
+            -CommonArguments $CommonArguments -Target $Target -LogPath $LogPath -ZipName $ZipName
+    } finally {
+        Pop-Location
+    }
+    Write-Host "  artifact: $($artifact.Path)"
+    if ($artifact.Logged.Count) { Write-Host "  the build log agrees: $($artifact.Logged.Count) path(s)" }
+    $artifactPath = Join-Path $DistDir $ZipName
+    Copy-Item -LiteralPath $artifact.Path -Destination $artifactPath -Force
+    # Bazel 的输出是只读的，复制时属性会带过来；后面要改这份 ZIP，先去掉只读。
+    (Get-Item -LiteralPath $artifactPath).IsReadOnly = $false
+    # 成品 ZIP 的根是 emulator/，Device Hub 的入口在 emulator/bin/android.exe。
+    $zipResult = Remove-ZipEntry -ZipPath $artifactPath -EntryName 'emulator\bin\android.exe'
+    Write-Host "  removed $($zipResult.Removed) entr$(if ($zipResult.Removed -eq 1) { 'y' } else { 'ies' }), $($zipResult.Entries) entries left"
+    # 不管它在哪一层，成品里都不能再有 android.exe。
+    $zipCheck = [IO.Compression.ZipFile]::OpenRead($artifactPath)
+    try {
+        $leftover = @($zipCheck.Entries | Where-Object { $_.Name -ieq 'android.exe' } | ForEach-Object { $_.FullName })
+    } finally {
+        $zipCheck.Dispose()
+    }
+    if ($leftover.Count) { throw "android.exe is still in the ZIP: $($leftover -join ', ')" }
+    $beforeMarker = Get-ZipEntryFingerprints $artifactPath
+    $marker = Add-EngineMarker -ZipPath $artifactPath -Version $Version -BaseCommit $BaseCommit
+    Assert-EngineMarker -ZipPath $artifactPath -Version $Version -BaseCommit $BaseCommit
+    $final = Get-ZipEntryFingerprints $artifactPath
+    if ($final.Count -ne $beforeMarker.Count + 1) {
+        throw "Expected one more ZIP entry after adding $($marker.Path), got $($final.Count) instead of $($beforeMarker.Count + 1)."
+    }
+    foreach ($name in $beforeMarker.Keys) {
+        if (-not $final.Contains($name) -or $final[$name] -cne $beforeMarker[$name]) {
+            throw "ZIP entry changed while adding $($marker.Path): $name"
+        }
+    }
+    Assert-ZipEntryFingerprints -ZipPath $artifactPath -Expected $final
+    $markerHash = ($final[$marker.Path] -split '\|')[0]
+    Write-Host "  added $($marker.Path): version $($marker.Version), SHA-256 $markerHash"
+    return [pscustomobject]@{
+        Path = $artifactPath
+        Artifact = $artifact.Path
+        Marker = $marker
+        MarkerHash = $markerHash
+        Sha256 = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        Size = (Get-Item -LiteralPath $artifactPath).Length
+    }
+}
 
 # 演练和正式运行共用这一段参数检查。演练只打印，不要求路径存在。
 if ($MyInvocation.InvocationName -ne '.') {
@@ -619,8 +715,8 @@ if ($MyInvocation.InvocationName -ne '.') {
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextArtifactArguments $common $target))))
         Write-Host "  take the single '$ZipName' path from the cquery output (cross-check: the up-to-date: lines in '$logDisplay\4-release.log')"
         Write-Host "  copy it to '$distDisplay\$ZipName'"
-        Write-Host "  remove 'bin\android.exe' from the copy and verify the other entries"
-        Write-Host "  add 'modavd-engine.json' next to emulator.exe (version '$Version', base_commit '$dryBase') and read it back"
+        Write-Host "  remove 'emulator\bin\android.exe' from the copy, verify the other entries and that no android.exe is left"
+        Write-Host "  add 'modavd-engine.json' next to emulator.exe (version '$Version', base_commit '$dryBase', SHA-256 of emulator.exe and bin/qemu-system-x86_64.exe) and read it back"
         Write-Host "  write '$distDisplay\build-next-manifest.json' (base, groups, tree, size, SHA-256, marker, durations, Bazel version)"
 
         Write-Host '[7/7] Finish'
@@ -711,7 +807,7 @@ if ($MyInvocation.InvocationName -ne '.') {
 
         $versionLines = @(& $bazelProgram @startupArgs @(Get-NextVersionArguments) 2>&1 | ForEach-Object { "$_" })
         if ($LASTEXITCODE -ne 0) { throw "bazel version failed: $($versionLines -join ' ')" }
-        $bazelVersion = ($versionLines -join ' ').Trim()
+        $bazelVersion = Get-NextBazelVersion $versionLines
 
         # 磁盘看门狗：编译和单测期间每 60 秒看一下输出盘，低于下限就让 Bazel 服务停下。
         $watchdog = Start-Job -ArgumentList $bazelProgram, $bazelUserRoot, $bazelOutputBase, $MinFreeGB, $logDir, $driveRoot -ScriptBlock {
@@ -782,48 +878,15 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
 
         Write-Host '=== Package'
-        # bazel info / cquery 只能在工作区目录里跑，和上面的编译一样先进源码树。
-        Push-Location $source
-        try {
-            $artifact = Find-NextArtifact -BazelProgram $bazelProgram -StartupArguments $startupArgs `
-                -CommonArguments $commonArgs -Target $target -LogPath (Join-Path $logDir '4-release.log') -ZipName $ZipName
-        } finally {
-            Pop-Location
-        }
-        Write-Host "  artifact: $($artifact.Path)"
-        if ($artifact.Logged.Count) { Write-Host "  the build log agrees: $($artifact.Logged.Count) path(s)" }
-        $artifactPath = Join-Path $distDir $ZipName
-        Copy-Item -LiteralPath $artifact.Path -Destination $artifactPath -Force
-        # Bazel 的输出是只读的，复制时属性会带过来；后面要改这份 ZIP，先去掉只读。
-        (Get-Item -LiteralPath $artifactPath).IsReadOnly = $false
-        # 成品 ZIP 的根是 emulator/，Device Hub 的入口在 emulator/bin/android.exe。
-        $zipResult = Remove-ZipEntry -ZipPath $artifactPath -EntryName 'emulator\bin\android.exe'
-        Write-Host "  removed $($zipResult.Removed) entr$(if ($zipResult.Removed -eq 1) { 'y' } else { 'ies' }), $($zipResult.Entries) entries left"
-        # 不管它在哪一层，成品里都不能再有 android.exe。
-        $zipCheck = [IO.Compression.ZipFile]::OpenRead($artifactPath)
-        try {
-            $leftover = @($zipCheck.Entries | Where-Object { $_.Name -ieq 'android.exe' } | ForEach-Object { $_.FullName })
-        } finally {
-            $zipCheck.Dispose()
-        }
-        if ($leftover.Count) { throw "android.exe is still in the ZIP: $($leftover -join ', ')" }
-        $beforeMarker = Get-ZipEntryFingerprints $artifactPath
-        $marker = Add-EngineMarker -ZipPath $artifactPath -Version $Version -BaseCommit $baseCommit
-        Assert-EngineMarker -ZipPath $artifactPath -Version $Version -BaseCommit $baseCommit
-        $final = Get-ZipEntryFingerprints $artifactPath
-        if ($final.Count -ne $beforeMarker.Count + 1) {
-            throw "Expected one more ZIP entry after adding $($marker.Path), got $($final.Count) instead of $($beforeMarker.Count + 1)."
-        }
-        foreach ($name in $beforeMarker.Keys) {
-            if (-not $final.Contains($name) -or $final[$name] -cne $beforeMarker[$name]) {
-                throw "ZIP entry changed while adding $($marker.Path): $name"
-            }
-        }
-        Assert-ZipEntryFingerprints -ZipPath $artifactPath -Expected $final
-        $markerHash = ($final[$marker.Path] -split '\|')[0]
-        Write-Host "  added $($marker.Path): version $($marker.Version), SHA-256 $markerHash"
-        $artifactHash = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        $artifactSize = (Get-Item -LiteralPath $artifactPath).Length
+        $package = Invoke-NextPackage -SourceRoot $source -BazelProgram $bazelProgram `
+            -StartupArguments $startupArgs -CommonArguments $commonArgs -Target $target `
+            -LogPath (Join-Path $logDir '4-release.log') -DistDir $distDir -ZipName $ZipName `
+            -Version $Version -BaseCommit $baseCommit
+        $artifactPath = $package.Path
+        $marker = $package.Marker
+        $markerHash = $package.MarkerHash
+        $artifactHash = $package.Sha256
+        $artifactSize = $package.Size
 
         $sumSeconds = ($durations.Values | Where-Object { $null -ne $_ } | Measure-Object -Sum).Sum
         if ($null -eq $sumSeconds) { $sumSeconds = 0 }
@@ -840,11 +903,12 @@ if ($MyInvocation.InvocationName -ne '.') {
                 name = $ZipName
                 size = $artifactSize
                 sha256 = $artifactHash
-                removedEntries = @('bin/android.exe')
+                removedEntries = @('emulator/bin/android.exe')
                 marker = [ordered]@{
                     path = $marker.Path
                     version = $marker.Version
                     sha256 = $markerHash
+                    files = $marker.Hashes
                 }
             }
             durationsSeconds = $durations

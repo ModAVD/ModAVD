@@ -93,25 +93,69 @@ function Get-TestSha256([string]$Text) {
     return ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text)))).ToLowerInvariant()
 }
 
-# 假 Bazel：和真的一样，成品在带配置切换后缀的 -ST-<哈希> 目录里；cquery 回答相对 execroot 的路径，
+# 真实成品 ZIP 的布局：根是 emulator/，Device Hub 入口和 qemu 主程序都在 emulator/bin/。
+# 只放一部分条目，但第一层的文件和 bin/ 里的 android.exe、qemu-system-x86_64.exe 都有。
+function New-FakeEngineZip([string]$Path) {
+    New-TestZip $Path @(
+        ,@('emulator/', '')
+        ,@('emulator/bin/', '')
+        ,@('emulator/bin/android.exe', 'device hub')
+        ,@('emulator/bin/netsim.exe', 'netsim')
+        ,@('emulator/bin/qemu-system-x86_64.exe', 'qemu binary')
+        ,@('emulator/emulator-check.exe', 'emulator check')
+        ,@('emulator/emulator.exe', 'emulator binary')
+        ,@('emulator/lib/qemu/goldfish.dll', 'goldfish')
+        ,@('emulator/mksdcard.exe', 'mksdcard')
+        ,@('emulator/notice.md', 'notice')
+        ,@('emulator/source.properties', 'properties')
+        ,@('emulator/vcruntime140.dll', 'runtime')
+    )
+    # Bazel 的输出是只读的。
+    (Get-Item -LiteralPath $Path).IsReadOnly = $true
+}
+
+# 假 Bazel：和真的一样，info / cquery / build / test 只能在有 MODULE.bazel 的工作区里跑；
+# 成品在带配置切换后缀的 -ST-<哈希> 目录里；cquery 回答相对 execroot 的路径，
 # info execution_root 回答 execroot，release 日志里有 up-to-date: 和成品路径。
 function New-FakeBazelFixture {
     param(
         [string]$Root,
         [string]$ConfigSuffix = 'x64_windows-opt-ST-ffdedc988db9',
         [string[]]$CqueryLines,
-        [string[]]$LogLines
+        [string[]]$LogLines,
+        [string[]]$VersionLines
     )
+    $workspace = Join-Path $Root 'workspace'
+    New-Item -ItemType Directory -Path $workspace -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $workspace 'MODULE.bazel'), "module(name = 'fake')`n")
+
     $execRoot = Join-Path $Root 'output-base\execroot\_main'
     $artifactDir = Join-Path $execRoot "bazel-out\$ConfigSuffix\bin\external\goldfish+\emulator"
     New-Item -ItemType Directory -Path $artifactDir -Force | Out-Null
     $artifact = Join-Path $artifactDir 'sdk-repo-windows-emulator-developer.zip'
-    [IO.File]::WriteAllText($artifact, 'zip bytes')
+    New-FakeEngineZip $artifact
 
     $fake = Join-Path $Root 'fake-bazel.ps1'
     [IO.File]::WriteAllText($fake, @'
 param([Parameter(ValueFromRemainingArguments)][string[]]$Arguments)
+# 和真 Bazel 一样：info / cquery / build / test 必须在工作区目录里跑。
+$command = @($Arguments | Where-Object { $_ -in @('info', 'cquery', 'build', 'test') })[0]
+if ($command) {
+    $dir = (Get-Location).Path
+    $workspace = $null
+    while ($dir) {
+        if (Test-Path -LiteralPath (Join-Path $dir 'MODULE.bazel') -PathType Leaf) { $workspace = $dir; break }
+        $parent = Split-Path -Parent $dir
+        if (-not $parent -or $parent -eq $dir) { break }
+        $dir = $parent
+    }
+    if (-not $workspace) {
+        Write-Error "ERROR: Bazel '$command' must be invoked from within a workspace (below a directory having a MODULE.bazel file)" -ErrorAction Continue
+        exit 2
+    }
+}
 $answers = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fake-bazel-answers.json') -Raw | ConvertFrom-Json
+if ($Arguments -contains 'version') { $answers.version; exit 0 }
 if ($Arguments -contains 'info' -and $Arguments -contains 'execution_root') { $answers.execRoot; exit 0 }
 if ($Arguments -contains 'cquery') { $answers.cquery; exit 0 }
 Write-Output ("unexpected arguments: " + ($Arguments -join ' '))
@@ -122,7 +166,13 @@ exit 2
     } else {
         @("bazel-out/$ConfigSuffix/bin/external/goldfish+/emulator/sdk-repo-windows-emulator-developer.zip")
     }
-    @{ execRoot = $execRoot; cquery = $cquery } | ConvertTo-Json -Depth 3 |
+    # 真实的 bazel version：一整行，前面带 JVM 警告；也支持分行输出。
+    $version = if ($PSBoundParameters.ContainsKey('VersionLines')) {
+        @($VersionLines)
+    } else {
+        @('OpenJDK 64-Bit Server VM warning: Options -Xverify:none and -noverify were deprecated in JDK 13 and will likely be removed in a future release. Build label: 9.3.3 Build target: @@//src/main/java/com/google/devtools/build/lib/bazel:BazelServer Build time: Thu Nov 19 17:09:57 2026 (1795108197) Build timestamp: 1795108197 Build timestamp as int: 1795108197')
+    }
+    @{ execRoot = $execRoot; cquery = $cquery; version = $version } | ConvertTo-Json -Depth 3 |
         Set-Content -LiteralPath (Join-Path $Root 'fake-bazel-answers.json')
     $logPath = Join-Path $Root '4-release.log'
     $logLines = if ($PSBoundParameters.ContainsKey('LogLines')) {
@@ -132,6 +182,8 @@ exit 2
     }
     if ($logLines.Count) { [IO.File]::WriteAllLines($logPath, [string[]]$logLines) } else { [IO.File]::WriteAllText($logPath, '') }
     return [pscustomobject]@{
+        Root = $Root
+        Workspace = $workspace
         ExecRoot = $execRoot
         Artifact = $artifact
         Fake = $fake
@@ -143,9 +195,15 @@ exit 2
     }
 }
 
+# Find-NextArtifact 本身不切换目录：按真实用法，调用方已经在工作区里。
 function Invoke-FindArtifact($Fixture) {
-    return Find-NextArtifact -BazelProgram $Fixture.Fake -StartupArguments $Fixture.Startup `
-        -CommonArguments $Fixture.Common -Target $Fixture.Target -LogPath $Fixture.Log -ZipName $Fixture.Zip
+    Push-Location $Fixture.Workspace
+    try {
+        return Find-NextArtifact -BazelProgram $Fixture.Fake -StartupArguments $Fixture.Startup `
+            -CommonArguments $Fixture.Common -Target $Fixture.Target -LogPath $Fixture.Log -ZipName $Fixture.Zip
+    } finally {
+        Pop-Location
+    }
 }
 
 # 每一类 Bazel 调用拼出来的参数都要满足上面的顺序。
@@ -281,71 +339,153 @@ $series[0].tree = '0000000000000000000000000000000000000000'
 $series | ConvertTo-Json -Depth 4 -AsArray | Set-Content -LiteralPath $mismatch.Series
 Assert-Failure { Invoke-FixtureReplay $mismatch } 'Replayed tree differs'
 
-# ZIP：去掉 bin\android.exe，别的条目（名字和内容）不变。
+# ZIP：去掉 emulator\bin\android.exe，别的条目（名字和内容）不变。
 $zipPath = Join-Path $base 'artifact.zip'
 New-TestZip $zipPath @(
-    ,@('bin/android.exe', 'device hub')
-    ,@('bin/emulator.exe', 'emulator')
-    ,@('lib/a.dll', 'library')
+    ,@('emulator/bin/android.exe', 'device hub')
+    ,@('emulator/bin/qemu-system-x86_64.exe', 'qemu')
+    ,@('emulator/emulator.exe', 'emulator')
+    ,@('emulator/lib/a.dll', 'library')
 )
-$zipResult = Remove-ZipEntry -ZipPath $zipPath -EntryName 'bin\android.exe'
-if ($zipResult.Removed -ne 1 -or $zipResult.Entries -ne 2) { throw "Unexpected ZIP result: $($zipResult | ConvertTo-Json -Compress)" }
-if ((Read-TestZipEntry $zipPath 'bin/emulator.exe') -ne 'emulator' -or (Read-TestZipEntry $zipPath 'lib/a.dll') -ne 'library') {
-    throw 'Other ZIP entries changed after removing bin/android.exe.'
+$zipResult = Remove-ZipEntry -ZipPath $zipPath -EntryName 'emulator\bin\android.exe'
+if ($zipResult.Removed -ne 1 -or $zipResult.Entries -ne 3) { throw "Unexpected ZIP result: $($zipResult | ConvertTo-Json -Compress)" }
+if ((Read-TestZipEntry $zipPath 'emulator/emulator.exe') -ne 'emulator' -or (Read-TestZipEntry $zipPath 'emulator/lib/a.dll') -ne 'library') {
+    throw 'Other ZIP entries changed after removing emulator/bin/android.exe.'
 }
-Assert-Failure { Read-TestZipEntry $zipPath 'bin/android.exe' } 'Expected one bin/android.exe'
+Assert-Failure { Read-TestZipEntry $zipPath 'emulator/bin/android.exe' } 'Expected one emulator/bin/android.exe'
 
-# 标记文件：默认版本 dev；qemu 不在 emulator.exe 同目录时不记。
 $baseCommit = 'e5796de409e8e612fa969f313ceabb4a9ea61d93'
+
+# 标记文件：默认版本 dev；emulator.exe 和 bin/qemu-system-x86_64.exe 两项都记，
+# 键是相对标记文件所在目录的路径。
 $markerZip = Join-Path $base 'marker-default.zip'
 New-TestZip $markerZip @(
-    ,@('emulator.exe', 'emulator binary')
-    ,@('qemu/windows-x86_64/qemu-system-x86_64.exe', 'qemu binary')
+    ,@('emulator/emulator.exe', 'emulator binary')
+    ,@('emulator/bin/qemu-system-x86_64.exe', 'qemu binary')
 )
 $marker = Add-EngineMarker -ZipPath $markerZip -BaseCommit $baseCommit
-if ($marker.Path -ne 'modavd-engine.json' -or $marker.Version -ne 'dev') { throw "Unexpected marker: $($marker | ConvertTo-Json -Compress)" }
+if ($marker.Path -ne 'emulator/modavd-engine.json' -or $marker.Version -ne 'dev') { throw "Unexpected marker: $($marker | ConvertTo-Json -Compress)" }
 Assert-EngineMarker -ZipPath $markerZip -Version 'dev' -BaseCommit $baseCommit
-$markerJson = (Read-TestZipEntry $markerZip 'modavd-engine.json') | ConvertFrom-Json
+$markerJson = (Read-TestZipEntry $markerZip 'emulator/modavd-engine.json') | ConvertFrom-Json
 if ($markerJson.version -ne 'dev' -or $markerJson.base_commit -ne $baseCommit) { throw "Wrong marker fields: $($markerJson | ConvertTo-Json -Compress)" }
 $markerHashes = @($markerJson.sha256.PSObject.Properties)
-if ($markerHashes.Count -ne 1 -or $markerHashes[0].Name -ne 'emulator.exe') {
-    throw "The marker must record only emulator.exe when qemu is in another directory: $($markerHashes.Name -join ', ')"
-}
-if ($markerHashes[0].Value -ne (Get-TestSha256 'emulator binary')) { throw 'Wrong emulator.exe hash in the marker.' }
+if ($markerHashes.Count -ne 2) { throw "The marker must record two files, got: $($markerHashes.Name -join ', ')" }
+if ($markerJson.sha256.'emulator.exe' -ne (Get-TestSha256 'emulator binary')) { throw 'Wrong emulator.exe hash in the marker.' }
+if ($markerJson.sha256.'bin/qemu-system-x86_64.exe' -ne (Get-TestSha256 'qemu binary')) { throw 'Wrong qemu hash in the marker.' }
 
-# -Version 给了就写进去；qemu 和 emulator.exe 同目录时也记它的哈希。
+# -Version 给了就写进去。
 $versionZip = Join-Path $base 'marker-version.zip'
 New-TestZip $versionZip @(
-    ,@('bin/emulator.exe', 'emulator binary')
-    ,@('bin/qemu-system-x86_64.exe', 'qemu binary')
+    ,@('emulator/emulator.exe', 'emulator binary')
+    ,@('emulator/bin/qemu-system-x86_64.exe', 'qemu binary')
 )
 $marker = Add-EngineMarker -ZipPath $versionZip -Version '0.50.1' -BaseCommit $baseCommit
-if ($marker.Path -ne 'bin/modavd-engine.json') { throw "Marker is in the wrong directory: $($marker.Path)" }
+if ($marker.Path -ne 'emulator/modavd-engine.json') { throw "Marker is in the wrong directory: $($marker.Path)" }
 Assert-EngineMarker -ZipPath $versionZip -Version '0.50.1' -BaseCommit $baseCommit
-$markerJson = (Read-TestZipEntry $versionZip 'bin/modavd-engine.json') | ConvertFrom-Json
+$markerJson = (Read-TestZipEntry $versionZip 'emulator/modavd-engine.json') | ConvertFrom-Json
 if ($markerJson.version -ne '0.50.1') { throw 'The marker did not keep -Version.' }
-if ($markerJson.sha256.'qemu-system-x86_64.exe' -ne (Get-TestSha256 'qemu binary')) {
-    throw 'The marker did not record qemu next to emulator.exe.'
-}
+
+# ZIP 里没有 qemu 主程序：停下。
+$noQemu = Join-Path $base 'marker-no-qemu.zip'
+New-TestZip $noQemu @(,@('emulator/emulator.exe', 'emulator binary'))
+Assert-Failure { Add-EngineMarker -ZipPath $noQemu -BaseCommit $baseCommit } 'bin/qemu-system-x86_64.exe'
 
 # 版本对不上：停下。
 Assert-Failure { Assert-EngineMarker -ZipPath $versionZip -Version 'dev' -BaseCommit $baseCommit } 'version is'
 
 # emulator.exe 的哈希故意对不上：停下。
 $markerJson.sha256.'emulator.exe' = ('0' * 64) -join ''
-Write-TestZipEntry $versionZip 'bin/modavd-engine.json' (($markerJson | ConvertTo-Json -Depth 4) + "`n")
+Write-TestZipEntry $versionZip 'emulator/modavd-engine.json' (($markerJson | ConvertTo-Json -Depth 4) + "`n")
 Assert-Failure { Assert-EngineMarker -ZipPath $versionZip -Version '0.50.1' -BaseCommit $baseCommit } 'SHA-256 mismatch'
+
+# 标记里少了 qemu 一项：停下。
+$missingQemu = Join-Path $base 'marker-missing-qemu.zip'
+New-TestZip $missingQemu @(
+    ,@('emulator/emulator.exe', 'emulator binary')
+    ,@('emulator/bin/qemu-system-x86_64.exe', 'qemu binary')
+)
+$partial = [ordered]@{ version = 'dev'; base_commit = $baseCommit; sha256 = [ordered]@{ 'emulator.exe' = (Get-TestSha256 'emulator binary') } }
+Write-TestZipEntry $missingQemu 'emulator/modavd-engine.json' (($partial | ConvertTo-Json -Depth 4) + "`n")
+Assert-Failure { Assert-EngineMarker -ZipPath $missingQemu -Version 'dev' -BaseCommit $baseCommit } 'must record bin/qemu-system-x86_64.exe'
+
+# 标记里的键必须是相对路径：绝对路径、反斜杠、..、空段都拒绝。
+foreach ($badKey in '/emulator.exe', 'bin\qemu-system-x86_64.exe', '../emulator.exe', 'bin//qemu-system-x86_64.exe') {
+    $badZip = Join-Path $base ('marker-bad-' + [guid]::NewGuid().ToString('N') + '.zip')
+    New-TestZip $badZip @(
+        ,@('emulator/emulator.exe', 'emulator binary')
+        ,@('emulator/bin/qemu-system-x86_64.exe', 'qemu binary')
+    )
+    $badHashes = [ordered]@{ 'emulator.exe' = (Get-TestSha256 'emulator binary') }
+    $badHashes[$badKey] = Get-TestSha256 'qemu binary'
+    $bad = [ordered]@{ version = 'dev'; base_commit = $baseCommit; sha256 = $badHashes }
+    Write-TestZipEntry $badZip 'emulator/modavd-engine.json' (($bad | ConvertTo-Json -Depth 4) + "`n")
+    Assert-Failure { Assert-EngineMarker -ZipPath $badZip -Version 'dev' -BaseCommit $baseCommit } 'relative path'
+}
 
 # 标记文件不在：停下。
 $noMarker = Join-Path $base 'no-marker.zip'
-New-TestZip $noMarker @(,@('emulator.exe', 'emulator'))
+New-TestZip $noMarker @(,@('emulator/emulator.exe', 'emulator'))
 Assert-Failure { Assert-EngineMarker -ZipPath $noMarker -Version 'dev' -BaseCommit $baseCommit } 'modavd-engine.json'
+
+# 组包：在当前目录不在工作区时也要成功；成品是只读的真实布局，删掉 android.exe 并写上两项标记。
+$pack = New-FakeBazelFixture (Join-Path $base 'package')
+$dist = Join-Path $pack.Root 'dist'
+New-Item -ItemType Directory -Path $dist | Out-Null
+$package = Invoke-NextPackage -SourceRoot $pack.Workspace -BazelProgram $pack.Fake `
+    -StartupArguments $pack.Startup -CommonArguments $pack.Common -Target $pack.Target `
+    -LogPath $pack.Log -DistDir $dist -ZipName $pack.Zip -Version '0.50.1' -BaseCommit $baseCommit
+if (-not (Test-Path -LiteralPath $package.Path -PathType Leaf)) { throw 'Package did not write the artifact.' }
+if ((Get-Item -LiteralPath $package.Path).IsReadOnly) { throw 'The packaged artifact is still read-only.' }
+Assert-EngineMarker -ZipPath $package.Path -Version '0.50.1' -BaseCommit $baseCommit
+$packedMarker = (Read-TestZipEntry $package.Path 'emulator/modavd-engine.json') | ConvertFrom-Json
+if ($packedMarker.sha256.'emulator.exe' -ne (Get-TestSha256 'emulator binary')) { throw 'Packaged marker has the wrong emulator.exe hash.' }
+if ($packedMarker.sha256.'bin/qemu-system-x86_64.exe' -ne (Get-TestSha256 'qemu binary')) { throw 'Packaged marker has the wrong qemu hash.' }
+$packedZip = [IO.Compression.ZipFile]::OpenRead($package.Path)
+try { $android = @($packedZip.Entries | Where-Object { $_.Name -ieq 'android.exe' } | ForEach-Object { $_.FullName }) } finally { $packedZip.Dispose() }
+if ($android.Count) { throw "android.exe is still in the packaged ZIP: $($android -join ', ')" }
+foreach ($name in 'emulator/emulator.exe', 'emulator/bin/qemu-system-x86_64.exe', 'emulator/notice.md') {
+    Read-TestZipEntry $package.Path $name | Out-Null
+}
 
 # 成品查找：目录名带 -ST-<哈希> 后缀时也能从 cquery 的回答找到成品，并用 up-to-date 行核对。
 $st = New-FakeBazelFixture (Join-Path $base 'artifact-st')
 $found = Invoke-FindArtifact $st
 if ($found.Path -ne $st.Artifact) { throw "Expected $($st.Artifact), got $($found.Path)" }
 if ($found.Logged.Count -ne 1 -or $found.Logged[0] -ne $st.Artifact) { throw "The up-to-date path was not read: $($found.Logged -join ', ')" }
+
+# bazel version：整行带 JVM 警告、或分成多行，都只取 Build label 后面的版本号。
+$oneLineVersion = 'OpenJDK 64-Bit Server VM warning: Options -Xverify:none and -noverify were deprecated in JDK 13 and will likely be removed in a future release. Build label: 9.3.3 Build target: @@//src/main/java/com/google/devtools/build/lib/bazel:BazelServer Build time: Thu Nov 19 17:09:57 2026 (1795108197) Build timestamp: 1795108197 Build timestamp as int: 1795108197'
+if ((Get-NextBazelVersion @($oneLineVersion)) -ne '9.3.3') { throw 'Did not read the version from a single-line bazel version output.' }
+if ((Get-NextBazelVersion @('OpenJDK warning', 'Build label: 9.3.3', 'Build target: @@//x')) -ne '9.3.3') {
+    throw 'Did not read the version from a multi-line bazel version output.'
+}
+Assert-Failure { Get-NextBazelVersion @('Build target: @@//x') } 'Build label'
+$fakeVersion = @(& $st.Fake @($st.Startup) version 2>&1 | ForEach-Object { "$_" })
+if ($LASTEXITCODE) { throw "Fake bazel version failed: $($fakeVersion -join ' ')" }
+if ((Get-NextBazelVersion $fakeVersion) -ne '9.3.3') { throw 'The fake version output did not parse.' }
+$multiVersion = New-FakeBazelFixture (Join-Path $base 'artifact-multiline-version') -VersionLines @(
+    'OpenJDK 64-Bit Server VM warning: something',
+    'Build label: 9.3.3',
+    'Build target: @@//x'
+)
+$multiLines = @(& $multiVersion.Fake @($multiVersion.Startup) version 2>&1 | ForEach-Object { "$_" })
+if ((Get-NextBazelVersion $multiLines) -ne '9.3.3') { throw 'The multi-line fake version output did not parse.' }
+
+# 假 Bazel 和真的一样：在工作区外面跑 info / cquery / build / test 会失败，退出码 2。
+$outsideDir = Join-Path $base 'outside'
+New-Item -ItemType Directory -Path $outsideDir | Out-Null
+Push-Location $outsideDir
+try {
+    foreach ($command in @(@('info', 'execution_root'), @('cquery', '@x//:y'), @('build', '@x//:y'), @('test', '@x//:y'))) {
+        $output = @(& $st.Fake @($st.Startup) @command 2>&1 | ForEach-Object { "$_" })
+        if ($LASTEXITCODE -ne 2) { throw "Fake Bazel '$($command[0])' outside a workspace exited $LASTEXITCODE, expected 2." }
+        if (-not (($output -join "`n").Contains('must be invoked from within a workspace'))) {
+            throw "Fake Bazel '$($command[0])' did not print the workspace error: $($output -join ' ')"
+        }
+    }
+} finally {
+    Pop-Location
+}
 
 # 找不到：报错并列出看到的路径。
 $empty = New-FakeBazelFixture (Join-Path $base 'artifact-empty') -CqueryLines @('INFO: no files') -LogLines @()
