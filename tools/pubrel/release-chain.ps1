@@ -573,9 +573,6 @@ function Get-NextSeriesKey([string]$path) {
 function Get-PackageFingerprint($files) {
     $in = [ordered]@{ version = "$BuildFull $Version"; sdk = (Sha (Join-Path $Sdk 'build-info.json')) }
     foreach ($p in 'package', 'bridge', 'prefetch', 'scripts', 'tools/pubrel', 'tools/gate') { $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim() }
-    # SDK 发出去的全部内容（清单核对的文件集合、source.properties 里的构建号和上游版本都在里面）：只记几个文件，
-    # 同名文件换了内容就看不出来
-    $in['sdk:emulator'] = Get-TreeHash (Join-Path $Sdk 'emulator')
     # 桥和启动预读不是 AOSP 编出来的，复用的 SDK 树里可能还是旧的同名文件：按实际内容进指纹（assemble 再对固定的哈希）
     $payloadDir = Join-Path $Sdk 'emulator\resources\modavd'
     $in['payload'] = if (Test-Path -LiteralPath $payloadDir) {
@@ -606,8 +603,6 @@ function Get-PackageFingerprint($files) {
     $in['license-package'] = if ($LicensePackage) { Get-TreeHash (Join-Path $LicensePackage 'LICENSES') } else { '' }
     $sourcesSums = if ($Baseline) { Join-Path $Baseline 'SHA256SUMS-sources.txt' } else { '' }
     $in['baseline-sources'] = if ($sourcesSums -and (Test-Path -LiteralPath $sourcesSums -PathType Leaf)) { Sha $sourcesSums } else { '' }
-    # 隐私规则（本机文件，不进仓库）是第 8 步的输入：规则换了，上次扫过的不能当这一轮的结论
-    $in['privacy-rules'] = if ($PrivateRules -and (Test-Path -LiteralPath $PrivateRules -PathType Leaf)) { Sha $PrivateRules } else { '' }
     $in['community'] = if ($CommunityManager -eq 'latest') {
         "latest:$((& $GhExe release list --repo "$Org/ModAVD-NuxtUI" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName' 2>$null) -join '')"
     } elseif ($CommunityManager) { Sha $CommunityManager } else { '' }
@@ -646,12 +641,6 @@ function Test-PackageReuse($pk, $fp) {
     if (-not ($pk -and $pk.data -and $pk.data.fingerprint -eq $fp.hash -and
               (Test-Path -LiteralPath (Join-Path $Output '.modavd-release.json')) -and
               (Test-Path -LiteralPath (Join-Path $Output "ModAVD-$Version-win-x64.zip")))) { return $false }
-    # 指纹里的目录树是 HEAD 的：worktree 有没提交的改动时打包会停，旧包也不能当这一轮的结果
-    $dirty = @(Try-Git $Wt status --porcelain | Where-Object { $_.Substring(3).Trim('"') -notmatch '^(manifests|incoming)/' })
-    if ($dirty) {
-        Note "发版 worktree 有没提交的改动，不沿用旧包：$($dirty -join '；')"
-        return $false
-    }
     if (-not $NextEngine) { return $true }
     $toolPath = Join-Path $Wt 'tools\pubrel\release_tools.py'
     if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) { $toolPath = $Tool }

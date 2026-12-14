@@ -3462,19 +3462,19 @@ class ChainRelease(unittest.TestCase):
             self.assertNotEqual(got["base"], got[name], name)
 
     @unittest.skipUnless(PWSH, "needs pwsh")
-    def test_package_fingerprint_follows_license_baseline_and_rules(self):
+    def test_package_fingerprint_follows_license_and_baseline(self):
         root = self.folder()
         sdk = root / "sdk"
         (sdk).mkdir()
         (sdk / "build-info.json").write_text("{}", encoding="utf-8")
         for rel, data in {"lic/LICENSES/AGPL-3.0.txt": b"agpl\n", "lic/LICENSES/NOTICE.txt": b"notice\n",
-                          "base/SHA256SUMS-sources.txt": b"sums\n", "rules.json": b'{"rules": {}}\n'}.items():
+                          "base/SHA256SUMS-sources.txt": b"sums\n"}.items():
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             (root / rel).write_bytes(data)
         text = self.ps_functions("release-chain.ps1", "Sha", "Get-TreeHash", "Get-PackageFingerprint") + f"""
 $Utf8 = [Text.UTF8Encoding]::new($false); $BuildFull = '0.50.0'; $Version = '0.50.0'; $Sdk = '{sdk}'; $Wt = 'wt'
 $Components = [ordered]@{{ manager = @{{ Repo = 'm' }} }}; $KernelsuRepo = 'k'; $InstallerApk = ''; $CommunityManager = ''
-$LicensePackage = '{root / "lic"}'; $Baseline = '{root / "base"}'; $PrivateRules = '{root / "rules.json"}'
+$LicensePackage = '{root / "lic"}'; $Baseline = '{root / "base"}'
 function Try-Git {{ '' }}
 function Get-LatestTag {{ 'v0.49.0' }}
 $files = @{{ Launcher = [pscustomobject]@{{ commit = 'c'; filename = 'f.apk'; sha256 = 's' }} }}
@@ -3486,17 +3486,15 @@ Show 'license-edited'
 Show 'license-added'
 [IO.File]::WriteAllText('{root / "base/SHA256SUMS-sources.txt"}', 'other sums')
 Show 'baseline-edited'
-[IO.File]::WriteAllText('{root / "rules.json"}', '{{"rules": {{"x": 1}}}}')
-Show 'rules-edited'
-$Baseline = ''; $LicensePackage = ''; $PrivateRules = ''
+$Baseline = ''; $LicensePackage = ''
 Show 'unset'
 """
         code, out = self.pwsh_script(text)
         self.assertEqual(code, 0, out)
-        got = {line.split()[0]: line.split()[1] for line in out.splitlines() if re.match(r"^(first|again|license-\w+|baseline-\w+|rules-\w+|unset) [0-9a-f]{64} ", line)}
-        self.assertEqual(sorted(got), ["again", "baseline-edited", "first", "license-added", "license-edited", "rules-edited", "unset"], out)
+        got = {line.split()[0]: line.split()[1] for line in out.splitlines() if re.match(r"^(first|again|license-\w+|baseline-\w+|unset) [0-9a-f]{64} ", line)}
+        self.assertEqual(sorted(got), ["again", "baseline-edited", "first", "license-added", "license-edited", "unset"], out)
         self.assertEqual(got["first"], got["again"])
-        self.assertEqual(len(set(got.values())), 6, out)
+        self.assertEqual(len(set(got.values())), 5, out)
         self.assertIn(f"[{hashlib.sha256(b"sums\n").hexdigest()}]", out.split("first ")[1].splitlines()[0])
 
     @unittest.skipUnless(PWSH, "needs pwsh")
@@ -3517,10 +3515,12 @@ Show 'unset'
         wt = root / "wt"
         (wt / "patches").mkdir(parents=True)
         series = wt / "patches/series.json"
-        text = self.ps_functions("release-chain.ps1", "Sha", "Get-TreeHash", "Get-NextSeriesKey", "Get-PackageFingerprint") + f"""
+        rules = root / "rules.json"
+        rules.write_text('{"rules": {}}\n', encoding="utf-8")
+        text = self.ps_functions("release-chain.ps1", "Sha", "Get-NextSeriesKey", "Get-PackageFingerprint") + f"""
 $Utf8 = [Text.UTF8Encoding]::new($false); $BuildFull = '0.50.0'; $Version = '0.50.0'; $Sdk = '{sdk}'; $Wt = '{wt}'
 $Components = [ordered]@{{ manager = @{{ Repo = 'm' }} }}; $KernelsuRepo = 'k'; $InstallerApk = ''; $CommunityManager = ''
-$LicensePackage = ''; $Baseline = ''; $NextEngine = ''; $NextEngineManifest = ''
+$LicensePackage = ''; $Baseline = ''; $PrivateRules = '{rules}'; $NextEngine = ''; $NextEngineManifest = ''
 function Try-Git {{ '' }}
 function Get-LatestTag {{ 'v0.49.0' }}
 $files = @{{ Launcher = [pscustomobject]@{{ commit = 'c'; filename = 'f.apk'; sha256 = 's' }} }}
@@ -3533,6 +3533,12 @@ function WriteSeries([string]$count, [string]$tree) {{
 }}
 Show 'none'
 Show 'none-again'
+# inputs outside this PR's optional parts do not move the fingerprint: another SDK file (not the window
+# program) and the privacy rules file are not inputs, as on mainline
+[IO.File]::WriteAllText('{sdk / "emulator/other.bin"}', 'other')
+Show 'sdk-other'
+[IO.File]::WriteAllText('{rules}', '{{"rules": {{"x": 1}}}}')
+Show 'rules-edited'
 [IO.File]::WriteAllText('{window}', 'window')
 Show 'window'
 [IO.File]::WriteAllText('{window}', 'window 2')
@@ -3557,7 +3563,7 @@ Show 'no-engine-after-series'
 """
         code, out = self.pwsh_script(text)
         self.assertEqual(code, 0, out)
-        names = ("none", "none-again", "window", "window-changed", "window-removed",
+        names = ("none", "none-again", "sdk-other", "rules-edited", "window", "window-changed", "window-removed",
                  "engine", "series-patch", "series-tree", "series-back", "engine-changed", "manifest-changed",
                  "no-engine-after-series")
         rows = {p[0]: p for p in (line.split() for line in out.splitlines())
@@ -3565,6 +3571,8 @@ Show 'no-engine-after-series'
         self.assertEqual(sorted(rows), sorted(names), out)
         fp = {k: v[1] for k, v in rows.items()}
         self.assertEqual(fp["none"], fp["none-again"])
+        self.assertEqual(fp["none"], fp["sdk-other"])
+        self.assertEqual(fp["none"], fp["rules-edited"])
         self.assertEqual(fp["none"], fp["window-removed"])
         self.assertEqual(fp["none"], fp["no-engine-after-series"])
         self.assertEqual(len({fp["none"], fp["window"], fp["window-changed"]}), 3, out)
@@ -3649,13 +3657,53 @@ $fp = @{{ hash = 'fp' }}
         code, got = self.pwsh_script(text_engine)
         self.assertEqual(code, 0, got)
         self.assertIn("match True", got)
-        # an uncommitted change outside manifests/ and incoming/ also refuses reuse (the fingerprint uses HEAD trees)
-        write_plan(rows)
-        for dirty, reuse in [(" M tools/pubrel/release_tools.py", False), (" M manifests/manifest-mas30.xml", True)]:
-            code, got = self.pwsh_script(text.replace("function Try-Git { '' }", f"function Try-Git {{ '{dirty}' }}"))
-            self.assertEqual(code, 0, got)
-            self.assertIn(f"match {reuse}", got)
-            self.assertEqual("没提交的改动" in got, not reuse, got)
+
+    @unittest.skipUnless(PWSH, "needs pwsh")
+    def test_package_reuse_without_optional_parts_matches_main(self):
+        """Without the new engine and the window program, reuse is mainline's decision: the same fingerprint,
+        output marker and main ZIP reuse the package, whatever else the worktree has. In particular, after the
+        release-commit stage has dropped patches/ and release/ into the worktree (and said to fill the
+        placeholders without committing), running the same command again reuses, as on mainline."""
+        root = self.folder()
+        out = root / "out"
+        out.mkdir()
+        (out / ".modavd-release.json").write_text("{}", encoding="utf-8")
+        (out / "ModAVD-0.50.0-win-x64.zip").write_bytes(b"old package")
+        wt = root / "wt"
+        wt.mkdir()
+        text = self.ps_functions("release-chain.ps1", "Test-PackageReuse") + f"""
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $NextEngine = ''; $NextEngineManifest = ''
+$Python = '{sys.executable}'; $Tool = '{HERE / "release_tools.py"}'
+function Note([string]$m) {{ Write-Host "NOTE $m" }}
+$script:dirty = ''
+function Try-Git {{ if ($script:dirty) {{ $script:dirty }} }}
+# mainline's reuse condition (release-chain.ps1 before this PR): fingerprint, marker and main ZIP
+function Main($pk, $fp) {{
+    [bool]($pk -and $pk.data -and $pk.data.fingerprint -eq $fp.hash -and
+        (Test-Path -LiteralPath (Join-Path $Output '.modavd-release.json')) -and
+        (Test-Path -LiteralPath (Join-Path $Output "ModAVD-$Version-win-x64.zip")))
+}}
+$pk = @{{ data = @{{ fingerprint = 'fp' }} }}; $fp = @{{ hash = 'fp' }}
+foreach ($d in @('', ' M patches/BASE.md', ' M release/0.50.0.md', ' M tools/pubrel/release_tools.py', '?? incoming/x')) {{
+    $script:dirty = $d
+    $name = if ($d) {{ $d }} else {{ 'clean' }}
+    "$name main=$(Main $pk $fp) branch=$(Test-PackageReuse $pk $fp)"
+}}
+$script:dirty = ''
+$fp = @{{ hash = 'other' }}
+"changed main=$(Main $pk $fp) branch=$(Test-PackageReuse $pk $fp)"
+"""
+        code, out_text = self.pwsh_script(text)
+        self.assertEqual(code, 0, out_text)
+        rows = [line for line in out_text.splitlines() if " main=" in line]
+        self.assertEqual(len(rows), 6, out_text)
+        for line in rows:
+            main, branch = re.search(r" main=(\w+) branch=(\w+)$", line).groups()
+            self.assertEqual(branch, main, line)
+        self.assertIn(" M patches/BASE.md main=True branch=True", out_text)
+        self.assertIn(" M release/0.50.0.md main=True branch=True", out_text)
+        self.assertIn("changed main=False branch=False", out_text)
 
     def chain_env(self, root, extra=""):
         config = root / "local.psd1"
