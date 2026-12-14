@@ -41,9 +41,11 @@ mas30、mas32 是旧写法 `v37.2.10-masN`，保持不变，算作 `0.N.0`；`0.
 pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.<N> [-Note <说明> -NoteEn <英文>] [-Hold <仓库>:<changelog.d 文件名>]
 ```
 
-它依次做：`chain-components.ps1 -Apply` 改组件版本号、开 PR；等检查过了用合并提交合；给这一版重发的组件出产物（管理器本机 `build.ps1` + `mkzip`；截图库取发版分支头那个提交的 CI，要的任务没成功先重跑一次，还不行就停下说明；输入法本机正式签名），开 PR 写组件的 `release/<版本>.SHA256SUMS.txt` 和 `release/<版本>.md`、合掉；在本仓库的 `release-prep/<版本>` 上汇总更新内容、把输入法的哈希钉进 `components.SHA256SUMS.txt`；`release.ps1` 打包（输入记成指纹，任何一项变了才重打，比如组件发版分支上改了更新说明）；在本机回放三个源码仓库的 `release/0.<N>` 和 tag；按 issue 时间线找修它的 PR、写发布清单；拼两个发版提交；推 fork、开发版 PR。停下以后照提示处理再跑同一条命令，做过的跳过。
+它依次做：`chain-components.ps1 -Apply` 改组件版本号、开 PR；等检查过了用合并提交合；给这一版重发的组件出产物（管理器本机 `build.ps1` + `mkzip`；截图库取发版分支头那个提交的 CI，要的任务没成功先重跑一次，还不行就停下说明；输入法本机正式签名），开 PR 写组件的 `release/<版本>.SHA256SUMS.txt` 和 `release/<版本>.md`、合掉；在本仓库的 `release-prep/<版本>` 上汇总更新内容、把输入法的哈希钉进 `components.SHA256SUMS.txt`；`release.ps1` 打包（输入记成指纹，任何一项变了才重打，比如组件发版分支上改了更新说明）；在本机回放源码仓库（经典三个；带新引擎时还有 goldfish 和 QEMU 11）的 `release/0.<N>` 和 tag；按 issue 时间线找修它的 PR、写发布清单；拼两个发版提交；推 fork、开发版 PR。停下以后照提示处理再跑同一条命令，做过的跳过。
 
 只在这几处停下：输入法签名密钥没配、检查没过或合并被拦；`BASE.md` 有「发布前填写」（读新补丁，写上许可证和做了什么）、有 issue 找不到修它的 PR（写进 `-IssuesFile`），这两种由跑这条链的人或代理补上再跑，不用等维护者。开 PR 时不写 `Reviewed-Head`：回归过了，加 `-ReviewedHead <发版 PR 的头>` 再跑一次才写进清单和正文（头变过就不认，要按新包重新回归），然后合发版 PR，再由维护者跑发布脚本。阶段、参数和试跑见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版链」。下面「发版前」「生成和核对」里组件、汇总、打包、发版提交那几步就是它内部做的，单独跑时照那里。
+
+带新引擎时（`-NextEngine`、`-NextEngineManifest`），回放阶段还在 `SrcRoot` 下的 `goldfish\`、`qemu11\` 两个没有 remote 的完整克隆里建分支和标签：goldfish 用 `release/0.<N>`、`v<版本>`，QEMU 11 在 ModAVDQemu 里用 `next/release/0.<N>`、`next-v<版本>`（默认分支不动）。构建时的源码树从本机配置 `NextSrc` 读（goldfish 在 `hardware\generic\goldfish`）。小版本不重编新引擎时沿用上一次的成品：标记里的版本小于整包版本，`BASE.md` 新引擎版本表的「编成品的版本」「成品 SHA-256」两列要对上；补丁系列变了要重编。发布清单多出 `NextEngine`、`Window` 和 `Sources` 里的 `New`、`Upstream`、`Branch`、`Tag`、`PrevBranch`，详见 [tools/pubrel/README.md](tools/pubrel/README.md)「带新引擎时」。
 
 ## 换桌面
 

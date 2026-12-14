@@ -52,6 +52,12 @@ $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).Pat
 $SeriesFile = Join-Path $RepoRoot 'patches\series.json'
 $PatchesRoot = Join-Path $RepoRoot 'patches'
 $ZipName = 'sdk-repo-windows-emulator-developer.zip'
+# 新引擎用到、但 ModAVD 没打补丁的上游项目：名字和它在源码树里的相对路径（QEMU 11 检出在 third_party/qemu，
+# 不是 AOSP 项目名 platform/external/qemu；gfxstream 在 hardware/google/gfxstream）。清单的 upstream 记下它们当时检出的提交。
+$UpstreamProjects = @(
+    [pscustomobject]@{ Name = 'qemu'; Path = 'third_party/qemu' }
+    [pscustomobject]@{ Name = 'gfxstream'; Path = 'hardware/google/gfxstream' }
+)
 $UpstreamTests = @(
     '@goldfish//emulator/libs/hardware_config:memory_config_test'
     '@goldfish//emulator/launcher/launch_qemu:memory_device_test'
@@ -193,7 +199,7 @@ function Invoke-PatchReplay {
             if ($head -ne $s.base) {
                 throw "Stock-only build needs $repo at base $($s.base), but it is at $head (tree $tree)."
             }
-            $results.Add([pscustomobject]@{ Dir = $s.dir; Repo = $s.repo; Base = $s.base; Patches = [int]$s.count; Tree = $tree; Replayed = $false })
+            $results.Add([pscustomobject]@{ Dir = $s.dir; Repo = $s.repo; Base = $s.base; Head = $head; Patches = [int]$s.count; Tree = $tree; Replayed = $false })
             Write-Host "  $($s.dir): stock, at $head"
             continue
         }
@@ -221,10 +227,10 @@ function Invoke-PatchReplay {
             }
             $head = (Invoke-Git $repo rev-parse HEAD).Trim()
             Write-Host "  $($s.dir): replayed $count patches on $branch, HEAD $head, tree $tree"
-            $results.Add([pscustomobject]@{ Dir = $s.dir; Repo = $s.repo; Base = $s.base; Patches = [int]$s.count; Tree = $tree; Replayed = $true })
+            $results.Add([pscustomobject]@{ Dir = $s.dir; Repo = $s.repo; Base = $s.base; Head = $head; Patches = [int]$s.count; Tree = $tree; Replayed = $true })
         } elseif ($tree -eq $s.tree) {
             Write-Host "  $($s.dir): already replayed, HEAD $head, tree $tree"
-            $results.Add([pscustomobject]@{ Dir = $s.dir; Repo = $s.repo; Base = $s.base; Patches = [int]$s.count; Tree = $tree; Replayed = $true })
+            $results.Add([pscustomobject]@{ Dir = $s.dir; Repo = $s.repo; Base = $s.base; Head = $head; Patches = [int]$s.count; Tree = $tree; Replayed = $true })
         } else {
             $currentBranch = (& git -C $repo branch --show-current) -join ''
             if (-not $currentBranch) { $currentBranch = '(detached)' }
@@ -471,6 +477,30 @@ function Get-NextBaseCommit {
         throw "The goldfish base commit is not 40 lowercase hex characters: $($engine[0].Base)"
     }
     return $engine[0].Base
+}
+
+# 新引擎用到的上游项目在源码树里的提交。路径表只有上面 $UpstreamProjects 一处；目录不存在或读不到
+# 提交时点名是哪一项，构建失败。
+function Get-UpstreamCommits {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$SourceRoot)
+    $result = [Collections.Generic.List[object]]::new()
+    foreach ($project in $UpstreamProjects) {
+        $dir = Join-Path $SourceRoot ($project.Path -replace '/', [IO.Path]::DirectorySeparatorChar)
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            throw "Upstream project $($project.Name) is missing: $dir (expected at $($project.Path) in the source tree)"
+        }
+        try {
+            $commit = (Invoke-Git $dir rev-parse HEAD).Trim()
+        } catch {
+            throw "Cannot read the checked-out commit of upstream project $($project.Name) in ${dir}: $($_.Exception.Message)"
+        }
+        if ($commit -notmatch '^[0-9a-f]{40}$') {
+            throw "Upstream project $($project.Name) in ${dir} has no 40-hex HEAD commit: '$commit'"
+        }
+        $result.Add([ordered]@{ name = $project.Name; path = $project.Path; commit = $commit })
+    }
+    return $result
 }
 
 # Bazel 给的路径可能是绝对的，也可能相对 execroot（cquery 和编译日志都常见后者）。
@@ -1057,13 +1087,17 @@ if ($MyInvocation.InvocationName -ne '.') {
 
         Write-Host '[6/7] Package'
         $dryBase = try { Get-NextBaseCommit @(Get-NextSeriesGroups -SeriesFile $SeriesFile) } catch { '<goldfish base>' }
+        foreach ($project in $UpstreamProjects) {
+            $dir = Join-Path $sourceDisplay ($project.Path -replace '/', '\')
+            Write-Host "  git -C '$dir' rev-parse HEAD   # upstream $($project.Name) ($($project.Path))"
+        }
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextExecutionRootArguments))))
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextArtifactArguments $common $target))))
         Write-Host "  take the single '$ZipName' path from the cquery output (cross-check: the up-to-date: lines in '$logDisplay\4-release.log')"
         Write-Host "  copy it to '$distDisplay\$ZipName'"
         Write-Host "  remove 'emulator\bin\android.exe' from the copy, verify the other entries and that no android.exe is left"
         Write-Host "  add 'modavd-engine.json' next to emulator.exe (version '$Version', base_commit '$dryBase', SHA-256 of emulator.exe and bin/qemu-system-x86_64.exe) and read it back"
-        Write-Host "  write '$distDisplay\build-next-manifest.json' (base, groups, tree, size, SHA-256, marker, durations, Bazel version)"
+        Write-Host "  write '$distDisplay\build-next-manifest.json' (schema 2: base, groups with their head, upstream commits, tree, size, SHA-256, marker, durations, Bazel version)"
 
         Write-Host '[7/7] Finish'
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextShutdownArguments))))
@@ -1123,6 +1157,8 @@ if ($MyInvocation.InvocationName -ne '.') {
     $groups = @(Invoke-PatchReplay -SourceRoot $source -SeriesFile $SeriesFile -PatchesRoot $PatchesRoot -StockOnly:$StockOnly)
     $baseCommit = Get-NextBaseCommit $groups
     Write-Host "  goldfish base commit (for modavd-engine.json): $baseCommit"
+    $upstreamCommits = @(Get-UpstreamCommits $source)
+    foreach ($upstream in $upstreamCommits) { Write-Host "  upstream $($upstream.name) ($($upstream.path)): $($upstream.commit)" }
 
     $oldEnv = @{
         BAZEL_SH = $env:BAZEL_SH
@@ -1178,13 +1214,14 @@ if ($MyInvocation.InvocationName -ne '.') {
         if ($null -eq $sumSeconds) { $sumSeconds = 0 }
         $totalSeconds = [math]::Round($sumSeconds, 1)
         $manifest = [ordered]@{
-            schema = 1
+            schema = 2
             engine = 'emu-main-next'
             stockOnly = [bool]$StockOnly
             bazelVersion = $bazelVersion
             groups = @($groups | ForEach-Object {
-                [ordered]@{ dir = $_.Dir; repo = $_.Repo; base = $_.Base; patches = $_.Patches; tree = $_.Tree; replayed = $_.Replayed }
+                [ordered]@{ dir = $_.Dir; repo = $_.Repo; base = $_.Base; head = $_.Head; patches = $_.Patches; tree = $_.Tree; replayed = $_.Replayed }
             })
+            upstream = @($upstreamCommits)
             artifact = [ordered]@{
                 name = $ZipName
                 size = $artifactSize
