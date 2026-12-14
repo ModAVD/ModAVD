@@ -578,9 +578,14 @@ function Get-PackageFingerprint($files) {
     $in['launcher:filename'] = $files.Launcher.filename
     $in['file:LauncherApk'] = $files.Launcher.sha256
     $in['installer'] = if ($InstallerApk) { Sha $InstallerApk } else { '' }
-    # 新引擎是可选的，给了就把成品和清单的哈希算进指纹
-    $in['file:NextEngine'] = if ($NextEngine -and (Test-Path -LiteralPath $NextEngine)) { Sha $NextEngine } else { '' }
-    $in['file:NextEngineManifest'] = if ($NextEngineManifest -and (Test-Path -LiteralPath $NextEngineManifest)) { Sha $NextEngineManifest } else { '' }
+    # 新引擎是可选的：带没带，以及成品和清单各自的哈希，都进指纹（路径在预检里核过，不会把「没给」和「给了一个不存在的」算成一样）
+    $in['next-engine'] = [bool]$NextEngine
+    $in['file:NextEngine'] = if ($NextEngine) { Sha $NextEngine } else { '' }
+    $in['file:NextEngineManifest'] = if ($NextEngineManifest) { Sha $NextEngineManifest } else { '' }
+    # 经典引擎成品里的窗口程序：有没有、实际是哪个文件都进指纹（同一份源码下 fishtank.exe 可能增、换）
+    $window = Join-Path $Sdk 'emulator\fishtank.exe'
+    $in['window:fishtank'] = [bool](Test-Path -LiteralPath $window -PathType Leaf)
+    $in['file:fishtank.exe'] = if (Test-Path -LiteralPath $window -PathType Leaf) { Sha $window } else { '' }
     # 许可证包的 LICENSES\ 和源码基准的校验表是 release.ps1 的外部输入：修了许可证（或换了基准）以后不能静默沿用旧包
     $in['license-package'] = if ($LicensePackage) { Get-TreeHash (Join-Path $LicensePackage 'LICENSES') } else { '' }
     $sourcesSums = if ($Baseline) { Join-Path $Baseline 'SHA256SUMS-sources.txt' } else { '' }
@@ -605,7 +610,7 @@ function Invoke-Package($files) {
         '-ExtrasRepo', $ExtrasRepo, '-KernelsuRepo', $KernelsuRepo, '-ImeApk', $files.ImeApk, '-ExtrasDll', $files.ExtrasDll,
         '-MumuShim', $files.MumuShim, '-Python', $Python, '-Apk', $files.LauncherApk, '-LauncherRepo', $files.LauncherRepo)
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
-    if ($NextEngine) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
+    if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
     if ($CommunityManager) { $a += @('-CommunityManager', $CommunityManager) }
     if (Test-Path -LiteralPath $Output) { $a += '-Force' }
     New-Item -ItemType Directory -Force $OutputRoot | Out-Null
@@ -875,7 +880,15 @@ try {
     # ================= 0. 预检（不是阶段，每次都跑，-DryRun 也跑；纯本机，不联网）：新桌面的 APK、源码克隆、固定的提交和校验和缺了或不符，
     # 在 fetch 和改组件版本号之前就停，不等做完四个阶段才在 package 停下
     $script:CurrentStage = 'preflight'
-    Step '0. 预检：应用列表桌面'
+    Step '0. 预检：新引擎参数、应用列表桌面'
+    # 新引擎的两个参数必须成对，给了的路径要存在：只给一个或路径不在时，不能当成「不带新引擎」继续，
+    # 否则指纹和沿用旧包的判断都会把它当成没给
+    if ([bool]$NextEngine -ne [bool]$NextEngineManifest) {
+        Stop-Chain '-NextEngine 和 -NextEngineManifest 要一起给：成品 ZIP 和它的 build-next-manifest.json'
+    }
+    foreach ($pair in @(@('NextEngine', $NextEngine), @('NextEngineManifest', $NextEngineManifest))) {
+        if ($pair[1] -and -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { Stop-Chain "$($pair[0]) 指的文件不存在：$($pair[1])" }
+    }
     $wtTool = Join-Path $Wt 'tools\pubrel\release_tools.py'
     $launcherPin = Get-LauncherPin $(if (Test-Path -LiteralPath $wtTool -PathType Leaf) { $wtTool } else { $Tool })
     Ok "应用列表桌面 $($launcherPin.version)（$($launcherPin.commit.Substring(0, 12))）：APK、源码提交、校验和都对得上"

@@ -237,7 +237,7 @@ INSTALLER_SOURCES_TEXT = """
 ENGINE_NEXT_SOURCES_TEXT = """
 8. 新引擎（emu-main-next，不在 AOSP 主清单里）：
    版本 {version}，基线提交 {base_commit}，成品 {name}（SHA-256 {sha256}）。
-   补丁系列（来自成品的 build-next-manifest.json）：
+   补丁系列（来自成品的 build-next-manifest.json，已和本仓库 patches/series.json 的 next/ 组逐项核对）：
 {series}
    新引擎的源码归档还没有随包提供：源码树、补丁目录和公开仓库要由维护者确定（ModAVD/ModAVD#576）。
 """
@@ -950,7 +950,9 @@ def preflight(args):
     if bool(next_engine) != bool(next_engine_manifest):
         raise ValueError("--next-engine and --next-engine-manifest go together")
     if next_engine:
-        next_engine_info(next_engine, next_engine_manifest, version)
+        repo = getattr(args, "repository", None)
+        next_engine_info(next_engine, next_engine_manifest, version,
+                         Path(repo) / "patches/series.json" if repo else None)
     upstream = sdk_upstream(args.sdk)
     # reads and checks changelog.json, and the release notes' length limits (step 7 checks them again)
     budget = describe_budget(*notes_budget(version, number, upstream, args.changelog))
@@ -1812,6 +1814,10 @@ ENGINE_MARKER = "modavd-engine.json"
 ENGINE_MARKER_FILES = ("emulator.exe", "bin/qemu-system-x86_64.exe")
 # Optional window program of the classic engine, at the SDK root.
 WINDOW_PROGRAM = "fishtank.exe"
+# This checkout's planned patch series; its next/ groups are the new engine's. A stock-only or partly
+# replayed build can still produce a ZIP and marker with the right hashes, so the build manifest is
+# checked against these too.
+PATCH_SERIES = REPO / "patches/series.json"
 
 
 def check_payload(emulator, sums=None):
@@ -1881,6 +1887,26 @@ def read_inventory(path=SDK_INVENTORY, optional_path=SDK_INVENTORY_OPTIONAL):
     return base, groups, {r["文件"]: r for r in rows + optional}
 
 
+def next_series(path=PATCH_SERIES):
+    """The new engine's planned groups in this checkout's patches/series.json (dir next/...), as
+    {dir, repo, base, patches, tree}. Its build manifest has to agree with these."""
+    path = Path(PATCH_SERIES if path is None else path)
+    data = load(path)
+    if not isinstance(data, list):
+        raise ValueError(f"{path}: patch series must be a list")
+    rows = []
+    for s in data:
+        if not isinstance(s, dict):
+            raise ValueError(f"{path}: every series entry must be an object")
+        if not str(s.get("dir") or "").startswith("next/"):
+            continue
+        rows.append({k: s.get(v) for k, v in
+                     (("dir", "dir"), ("repo", "repo"), ("base", "base"), ("patches", "count"), ("tree", "tree"))})
+    if not rows:
+        raise ValueError(f"{path}: no next/ series: the new engine has no planned patch groups")
+    return rows
+
+
 def engine_members(archive):
     """The new engine ZIP's emulator/ layer as {casefolded relative path: relative path}: safe paths
     below emulator/, no duplicate (NTFS ignores case), no android.exe at any level, and no file entry
@@ -1912,9 +1938,10 @@ def engine_members(archive):
     return members
 
 
-def next_engine_info(archive, manifest_path, version):
-    """Check the new engine's built ZIP against its build manifest and the marker inside it, and
-    return the metadata the package manifests record. Writes nothing."""
+def next_engine_info(archive, manifest_path, version, series_path=None):
+    """Check the new engine's built ZIP against its build manifest, the marker inside it and this
+    checkout's planned next/ patch series, and return the metadata the package manifests record.
+    Writes nothing."""
     archive = Path(archive)
     if not archive.is_file():
         raise FileNotFoundError(archive)
@@ -1922,6 +1949,12 @@ def next_engine_info(archive, manifest_path, version):
     artifact = manifest.get("artifact") if isinstance(manifest, dict) else None
     if not isinstance(artifact, dict):
         raise ValueError(f"{manifest_path}: no artifact object")
+    stock_only = manifest.get("stockOnly")
+    if not isinstance(stock_only, bool):
+        raise ValueError("new engine manifest: stockOnly must be true or false")
+    if stock_only:
+        raise ValueError("new engine manifest: stockOnly is true: this is the stock-only control build, "
+                         "not an engine with this release's patches")
     size, digest = artifact.get("size"), artifact.get("sha256")
     if not isinstance(size, int) or isinstance(size, bool) or size < 0:
         raise ValueError("new engine manifest: artifact.size must be a byte count")
@@ -1973,15 +2006,26 @@ def next_engine_info(archive, manifest_path, version):
     for g in manifest.get("groups") or []:
         if not isinstance(g, dict):
             raise ValueError("new engine manifest: groups must be objects")
+        if g.get("replayed") is not True:
+            raise ValueError(f"new engine manifest: group {g.get('dir')!r} was not replayed "
+                             "(replayed is not true): its patches are not in the artifact")
         series.append({k: g[k] for k in ("repo", "dir", "base", "patches", "tree") if k in g})
+    planned = next_series(series_path)
+    fields = ("dir", "base", "patches", "tree")
+    built_rows = sorted(tuple(g.get(f) for f in fields) for g in series)
+    planned_rows = sorted(tuple(g.get(f) for f in fields) for g in planned)
+    if built_rows != planned_rows:
+        raise ValueError("new engine manifest: its patch series does not match this repository's "
+                         "patches/series.json next/ groups: "
+                         f"built {built_rows}, planned {planned_rows}: the artifact was not built from the current patch series")
     return {"version": marker_version, "base_commit": base_commit, "series": series,
             "artifact": {"name": artifact.get("name"), "size": size, "sha256": digest}}
 
 
-def place_next_engine(archive, manifest_path, version, emulator):
+def place_next_engine(archive, manifest_path, version, emulator, series_path=None):
     """Validate the new engine and extract the ZIP's emulator/ layer into <emulator>/engine-next,
     all of it or none of it. Returns the metadata next_engine_info recorded."""
-    info = next_engine_info(archive, manifest_path, version)
+    info = next_engine_info(archive, manifest_path, version, series_path)
     target = Path(emulator) / ENGINE_NEXT
     if target.exists():
         raise ValueError(f"{target} already exists")
@@ -2006,7 +2050,7 @@ def place_next_engine(archive, manifest_path, version, emulator):
     return info
 
 
-def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None,
+def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, series_path=None,
              inventory=SDK_INVENTORY, optional_inventory=SDK_INVENTORY_OPTIONAL, payload_sums=PAYLOAD_SUMS):
     """Check the classic engine against the reviewed inventory (base + optional groups), copy what
     ships to <dest>/sdk/emulator, then add the optional new engine from its ZIP. Returns
@@ -2028,7 +2072,8 @@ def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None,
     if bool(next_engine) != bool(next_engine_manifest):
         raise ValueError("--next-engine and --next-engine-manifest go together")
     if next_engine:
-        meta["engine_next"] = place_next_engine(next_engine, next_engine_manifest, version, dest / "sdk/emulator")
+        meta["engine_next"] = place_next_engine(next_engine, next_engine_manifest, version,
+                                               dest / "sdk/emulator", series_path)
     return removed, meta
 
 
@@ -2056,8 +2101,10 @@ def assemble(args):
     sdk = Path(args.sdk) / "emulator"
     name = package_name(version)
     dest = out / "release" / name
+    repo = getattr(args, "repository", None)
     removed, optional = copy_sdk(sdk, dest, version, getattr(args, "next_engine", None),
-                                 getattr(args, "next_engine_manifest", None))
+                                 getattr(args, "next_engine_manifest", None),
+                                 Path(repo) / "patches/series.json" if repo else None)
     if optional:
         data.update(optional)
         # The snapshot later steps read carries what the optional groups added, as the manifest does.

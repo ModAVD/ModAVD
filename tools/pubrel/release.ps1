@@ -117,8 +117,11 @@ if (-not $givenVersion -and -not $Patch -and -not $Build.StartsWith('mas')) {
     Write-Host "版本号：$givenVersion（按上一版和 -Build $Build 算的；要别的就给 -Version）"
 }
 $versionArgs = @(if ($givenVersion) { '--version', $givenVersion })
-# 新引擎是可选的：成品 ZIP 和它的清单 JSON 一起给，或者都不给
+# 新引擎是可选的：成品 ZIP 和它的清单 JSON 一起给，或者都不给；给了的路径必须存在
 if ([bool]$NextEngine -ne [bool]$NextEngineManifest) { throw '-NextEngine 和 -NextEngineManifest 要一起给：成品 ZIP 和它的 build-next-manifest.json' }
+foreach ($pair in @(@('NextEngine', $NextEngine), @('NextEngineManifest', $NextEngineManifest))) {
+    if ($pair[1] -and -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { throw "$($pair[0]) 指的文件不存在：$($pair[1])" }
+}
 $engineArgs = @(if ($NextEngine) { '--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest })
 $version = if ($givenVersion) { $givenVersion } else { "$major.$number.$Patch" }
 # 发版分支按公开版本号的前两位：0.41.x 在 release/0.41
