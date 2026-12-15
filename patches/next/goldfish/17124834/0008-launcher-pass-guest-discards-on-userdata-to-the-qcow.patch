@@ -1,0 +1,160 @@
+From bc8bda35c23ccfc264e283e51acf17890280ecf3 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Tue, 15 Dec 2026 21:53:46 +0100
+Subject: [PATCH 8/8] launcher: pass guest discards on userdata to the qcow2 file
+
+The data partition is attached as a qcow2 blockdev without a discard
+option, so QEMU keeps its default discard=ignore. The guest's vold
+reports the space it trims ("Trimmed ... bytes on /data"), but no
+cluster in the qcow2 file is released: qemu-img still shows the same
+allocation and the manager's compaction cannot reclaim anything.
+
+Pass discard=unmap on the qcow2 blockdev of the drive named userdata,
+so guest discards (TRIM) release the clusters and a later compaction
+can shrink the host file. discard is a format option and does not
+depend on the accelerator, so KVM, HVF and WHPX all get it. Every other
+qcow2 drive (read-only images, cache, snapshots) keeps the exact same
+options as before.
+
+disk_drive_test: the seven userdata blockdev expectations now end with
+discard=unmap, the WHPX userdata check in the iothread test matches it,
+and a new DoesNotPassDiscardForNonUserdataDrive test checks that the
+cache qcow2 drive does not get the option.
+
+Test: not built here; disk_drive_test expectations updated
+---
+ emulator/launcher/launch_qemu/disk_drive.cc   |  5 ++-
+ .../launcher/launch_qemu/disk_drive_test.cc   | 45 ++++++++++++++++---
+ 2 files changed, 42 insertions(+), 8 deletions(-)
+
+diff --git a/emulator/launcher/launch_qemu/disk_drive.cc b/emulator/launcher/launch_qemu/disk_drive.cc
+index 9bfa121..fe04389 100644
+--- a/emulator/launcher/launch_qemu/disk_drive.cc
++++ b/emulator/launcher/launch_qemu/disk_drive.cc
+@@ -104,6 +104,9 @@ std::vector<std::string> Qcow2Drive::getQemuParameters(const EmulatorConfig& emu
+     // Launcher device options take precedence over -global. Keep the userdata
+     // device and its qcow2 backend consistent, including guest flush requests.
+     const bool write_through = id() == "userdata" && cpu_device_.accelerator() == "whpx";
++    // Forward guest discards (TRIM) on the data partition to the qcow2 file so
++    // freed clusters are released and compaction can shrink the host file.
++    const bool pass_discard = id() == "userdata";
+     return {"-device",
+             absl::StrCat(getDeviceParam(emulator.avd(), id(), addr()),
+                          write_through ? ",write-cache=off,config-wce=off" : ",write-cache=on",
+@@ -112,7 +115,7 @@ std::vector<std::string> Qcow2Drive::getQemuParameters(const EmulatorConfig& emu
+             absl::StrCat("driver=qcow2,node-name=", id(), ",file.driver=file,file.filename=",
+                          EscapeQemuOptionValue(qcow2_image_.string()),
+                          ",overlap-check=none,cache.direct=off,cache.no-flush=",
+-                         write_through ? "off" : "on")};
++                         write_through ? "off" : "on", pass_discard ? ",discard=unmap" : "")};
+ }
+ 
+ absl::Status Qcow2Drive::MakeQcow2(const bool wipe) const {
+diff --git a/emulator/launcher/launch_qemu/disk_drive_test.cc b/emulator/launcher/launch_qemu/disk_drive_test.cc
+index 82a89ed..8154ff7 100644
+--- a/emulator/launcher/launch_qemu/disk_drive_test.cc
++++ b/emulator/launcher/launch_qemu/disk_drive_test.cc
+@@ -223,7 +223,8 @@ TEST(WritableImgDrive, Basic_x86) {
+                     "-blockdev",
+                     absl::StrCat("driver=qcow2,node-name=userdata,file.driver=file,file.filename=",
+                                  qcow2Image.string(),
+-                                 ",overlap-check=none,cache.direct=off,cache.no-flush=on")));
++                                 ",overlap-check=none,cache.direct=off,cache.no-flush=on"
++                                 ",discard=unmap")));
+ }
+ 
+ TEST(WritableImgDrive, Basic_arm) {
+@@ -246,6 +247,31 @@ TEST(WritableImgDrive, Basic_arm) {
+             testing::ElementsAre(
+                     "-device", "virtio-blk-device,drive=userdata,write-cache=on", "-blockdev",
+                     absl::StrCat("driver=qcow2,node-name=userdata,file.driver=file,file.filename=",
++                                 qcow2Image.string(),
++                                 ",overlap-check=none,cache.direct=off,cache.no-flush=on"
++                                 ",discard=unmap")));
++}
++
++TEST(WritableImgDrive, DoesNotPassDiscardForNonUserdataDrive) {
++    base::TestSystem sys("");
++    auto launcher_path = sys.GetTempRoot()->Path();
++    auto cacheImage = launcher_path / "cache.img";
++    auto qcow2Image = launcher_path / "cache.img.qcow2";
++    std::ofstream(cacheImage).close();
++    ASSERT_OK(::goldfish::fsimage::CreateQcow2Overlay(qcow2Image, cacheImage));
++
++    FakeEmulator emu;
++    EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
++
++    auto cpu_device =
++            CreateTestCpuDevice(CpuAccelerator::CPU_ACCELERATOR_HVF, Avd::CpuArchitecture::kX86);
++    WritableImgDrive dev("cache", "04.0", cacheImage, qcow2Image, *cpu_device);
++    EXPECT_OK(dev.initialize(emu.config()));
++    EXPECT_THAT(
++            dev.getQemuParameters(emu.config()),
++            testing::ElementsAre(
++                    "-device", "virtio-blk-pci,addr=04.0,drive=cache,write-cache=on", "-blockdev",
++                    absl::StrCat("driver=qcow2,node-name=cache,file.driver=file,file.filename=",
+                                  qcow2Image.string(),
+                                  ",overlap-check=none,cache.direct=off,cache.no-flush=on")));
+ }
+@@ -327,7 +353,8 @@ TEST(WritableImgDrive, EscapesCommasInQcow2ImagePath) {
+                     "-blockdev",
+                     absl::StrCat("driver=qcow2,node-name=userdata,file.driver=file,file.filename=",
+                                  Device::EscapeQemuOptionValue(qcow2Image.string()),
+-                                 ",overlap-check=none,cache.direct=off,cache.no-flush=on")));
++                                 ",overlap-check=none,cache.direct=off,cache.no-flush=on"
++                                 ",discard=unmap")));
+ }
+ 
+ TEST(BlankWritableDrive, Basic_x86) {
+@@ -352,7 +379,8 @@ TEST(BlankWritableDrive, Basic_x86) {
+                     "-blockdev",
+                     absl::StrCat("driver=qcow2,node-name=userdata,file.driver=file,file.filename=",
+                                  qcow2Image.string(),
+-                                 ",overlap-check=none,cache.direct=off,cache.no-flush=on")));
++                                 ",overlap-check=none,cache.direct=off,cache.no-flush=on"
++                                 ",discard=unmap")));
+ }
+ 
+ TEST(BlankWritableDrive, Basic_arm) {
+@@ -376,7 +404,8 @@ TEST(BlankWritableDrive, Basic_arm) {
+                     "-device", "virtio-blk-device,drive=userdata,write-cache=on", "-blockdev",
+                     absl::StrCat("driver=qcow2,node-name=userdata,file.driver=file,file.filename=",
+                                  qcow2Image.string(),
+-                                 ",overlap-check=none,cache.direct=off,cache.no-flush=on")));
++                                 ",overlap-check=none,cache.direct=off,cache.no-flush=on"
++                                 ",discard=unmap")));
+ }
+ 
+ TEST(BlankWritableDrive, UsesExistingValidQcow2WhenBackingImageMissing) {
+@@ -456,7 +485,8 @@ TEST(WritableDirectoryDrive, Basic_x86) {
+                     "-blockdev",
+                     absl::StrCat("driver=qcow2,node-name=userdata,file.driver=file,file.filename=",
+                                  qcow2Image.string(),
+-                                 ",overlap-check=none,cache.direct=off,cache.no-flush=on")));
++                                 ",overlap-check=none,cache.direct=off,cache.no-flush=on"
++                                 ",discard=unmap")));
+ }
+ 
+ TEST(WritableDirectoryDrive, Basic_arm) {
+@@ -481,7 +511,8 @@ TEST(WritableDirectoryDrive, Basic_arm) {
+                     "-device", "virtio-blk-device,drive=userdata,write-cache=on", "-blockdev",
+                     absl::StrCat("driver=qcow2,node-name=userdata,file.driver=file,file.filename=",
+                                  qcow2Image.string(),
+-                                 ",overlap-check=none,cache.direct=off,cache.no-flush=on")));
++                                 ",overlap-check=none,cache.direct=off,cache.no-flush=on"
++                                 ",discard=unmap")));
+ }
+ 
+ TEST(WritableDirectoryDrive, UsesExistingValidQcow2WhenBackingImageMissing) {
+@@ -608,7 +639,7 @@ TEST(DiskDriveIothreadTest, AttachesDiskIothreadOnlyWhenAcceleratorIsKvm) {
+                 testing::ElementsAre(
+                         "-device",
+                         "virtio-blk-pci,addr=05.0,drive=userdata,write-cache=off,config-wce=off",
+-                        "-blockdev", testing::EndsWith(",cache.no-flush=off")));
++                        "-blockdev", testing::EndsWith(",cache.no-flush=off,discard=unmap")));
+ 
+     WritableImgDrive other_whpx("cache", "06.0", user_data, qcow2_image, whpx_cpu);
+     EXPECT_THAT(other_whpx.getQemuParameters(emu.config()),
+-- 
+2.54.0.windows.1
+
