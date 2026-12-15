@@ -1,0 +1,55 @@
+From d69babd723c1f1c046819fbf9d746eb77495c9eb Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 19:54:41 +0100
+Subject: [PATCH 180/187] =?UTF-8?q?fishtank:=20gRPC=20=E6=9C=8D=E5=8A=A1?=
+ =?UTF-8?q?=E5=8F=AA=E7=9B=91=E5=90=AC=E6=9C=AC=E6=9C=BA=E5=9B=9E=E7=8E=AF?=
+ =?UTF-8?q?=E5=9C=B0=E5=9D=80?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+-grpc <端口> 指定端口时地址被改成 [::]，窗口的 gRPC 服务因此监听所有网卡；默认（系统分配端口）时是本机回环。
+
+两种情况都只用回环地址（[::1]，IPv4 模式下由 GrpcServices 转成 127.0.0.1）。这个 [::] 是之前的代码就有的，不是上一轮改端口时引入的。
+
+Refs ModAVD/ModAVD#576
+---
+ .../android-ui/apps/fishtank/grpc/FishtankGrpcServer.cpp   | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/android/android-ui/apps/fishtank/grpc/FishtankGrpcServer.cpp b/android/android-ui/apps/fishtank/grpc/FishtankGrpcServer.cpp
+index db7593262..8e1e81686 100644
+--- a/android/android-ui/apps/fishtank/grpc/FishtankGrpcServer.cpp
++++ b/android/android-ui/apps/fishtank/grpc/FishtankGrpcServer.cpp
+@@ -42,7 +42,8 @@ namespace {
+ // one is asked for: two windows must not race for the same one. The engine is
+ // told where it listens when the UiController is registered.
+ constexpr int kGrpcPortRange = 1024;
+-constexpr const char* kDefaultAddress = "[::1]";
++// Only this machine talks to it: the window and the engine are both local.
++constexpr const char* kLoopbackAddress = "[::1]";
+ }  // namespace
+ 
+ namespace android {
+@@ -60,12 +61,10 @@ absl::Status FishtankGrpcServer::setup(int preferred_port, bool enable_tls) {
+     // range of one keeps withPortRange from trying any other.
+     int grpc_start = 0;
+     int grpc_end = 1;
+-    std::string address = kDefaultAddress;
+ 
+     if (preferred_port > 0) {
+         grpc_start = preferred_port;
+         grpc_end = grpc_start + kGrpcPortRange;
+-        address = "[::]";
+     }
+ 
+     // Fishtank will handle the ui controller interaction.
+@@ -76,7 +75,7 @@ absl::Status FishtankGrpcServer::setup(int preferred_port, bool enable_tls) {
+                            .withConsoleAgents(getConsoleAgents())
+                            .withLogging(true)
+                            .withPortRange(grpc_start, grpc_end)
+-                           .withAddress(address)
++                           .withAddress(kLoopbackAddress)
+                            .withService(uiController);
+ 
+     if (enable_tls) {

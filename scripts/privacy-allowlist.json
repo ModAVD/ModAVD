@@ -2777,6 +2777,12 @@
       "rule": "realname",
       "string_sha256": "a774c6f69aa31e8dc9e81f8ce8a42d35e380f2c33a0a2d00f5dbc601047e0910",
       "reason": "Reviewed upstream attribution, vocabulary, encoded test data, or documented upstream example; exact file path and complete printable string."
+    },
+    {
+      "file_sha256": "9c1a433b8e92c09aed27458be1ab56175097f580dbe7a1459a5afc790cc506c7",
+      "rule": "realname",
+      "string_sha256": "122ab4029fa248b09b1f97c14146f3c9b4f82661f57f532b06e7fa7ca33e7249",
+      "reason": "Reviewed unchanged upstream binary, certificate, fixture, or example; exact file and complete printable string SHA-256."
     }
   ]
 }

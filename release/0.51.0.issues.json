@@ -1,0 +1,28 @@
+{
+  "version": "0.51.0",
+  "manager": "0.51.0",
+  "components": {
+    "extras": "0.49.0",
+    "ime": "0.51.0",
+    "kernelsu": "0.49.0"
+  },
+  "issues": [
+    {
+      "issue": 580,
+      "prs": [
+        "ModAVDManager#394",
+        "ModAVDManager#409"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 594,
+      "prs": [
+        "ModAVD#595"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}
