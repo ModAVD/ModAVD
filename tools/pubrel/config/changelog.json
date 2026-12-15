@@ -1,5 +1,26 @@
 [
   {
+    "version": "v0.51.1",
+    "build": "0.51.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "新引擎实例的客体输入法支持接收宿主发来的文字和编辑键 (ModAVD/ModAVDHostIME#38)"
+      ],
+      "修复": [
+        "修复 Windows 用户名或电脑名含中文时，新引擎实例新建、开机失败 (ModAVD/ModAVDManager#437)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "The guest IME on new engine instances can receive text and editing keys from the host (ModAVD/ModAVDHostIME#38)"
+      ],
+      "Fixed": [
+        "Fixed new-engine instances failing to create or boot when the Windows user or computer name has non-ASCII characters (ModAVD/ModAVDManager#437)"
+      ]
+    }
+  },
+  {
     "version": "v0.51.0",
     "build": "0.51.0",
     "min_automas": "5.9.0-beta.1",
