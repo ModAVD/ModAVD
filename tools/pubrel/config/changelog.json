@@ -1,5 +1,56 @@
 [
   {
+    "version": "v0.51.0",
+    "build": "0.51.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "从 MuMu 或雷电导入游戏前也会显示预计用时，一次导多个时剩余时间按整批算 (ModAVD/ModAVDManager#427)",
+        "可以把游戏从本根的现有实例导入到新引擎实例，不用重新下载，导入前会显示预计用时（导入后要重新登录） (ModAVD/ModAVDManager#427)",
+        "新建实例可选「新引擎（预览）」：Google 新一代模拟器引擎 + Android 17，仅验证了明日方舟和 1999 (ModAVD/ModAVDManager#423)",
+        "新引擎实例的窗口里可以用宿主输入法打中文 (ModAVD/ModAVDManager#431)",
+        "新引擎实例可以补全和移除 Google Play 商店、复制 GSF ID (ModAVD/ModAVDManager#430)",
+        "新引擎实例的客体输入法支持接收宿主发来的文字和编辑键 (ModAVD/ModAVDHostIME#38)"
+      ],
+      "变更": [
+        "实例卡片上的类型标识改成安卓版本号（14 或 17） (ModAVD/ModAVDManager#425)",
+        "首次安装时系统镜像可以二选一：Android 14（现有类型）或 Android 17（新引擎预览），不用两个都下 (ModAVD/ModAVDManager#426)"
+      ],
+      "修复": [
+        "安卓还没开完时关闭模拟器窗口，会先同步数据，再由 Android init 关机，避免等框架关机超时 (#474)",
+        "经典引擎的 qemu 拿着本实例的运行锁时，没有运行登记也能采集现场 (ModAVD/ModAVDManager#403)",
+        "问题包只对确认属于本目录的实例采集现场截图和状态 (ModAVD/ModAVDManager#403)",
+        "问题包只在模拟器登记的身份和端口都核对一致时采集现场 (ModAVD/ModAVDManager#403)",
+        "导入游戏时，安装包比对没完成（取消或出错）不再提示勾选覆盖 (ModAVD/ModAVDManager#416)",
+        "从本机实例导入时说明搬的是整个 Android/data 和 Android/obb，并拒绝指定子目录 (ModAVD/ModAVDManager#416)",
+        "新引擎商店改用官方 Play 镜像的 Play 服务，修复部分 Firebase 游戏报错（如 10003） (ModAVD/ModAVDManager#433)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Importing from MuMu or LDPlayer also shows the estimated time first, and the time left covers a whole batch (ModAVD/ModAVDManager#427)",
+        "Import games from an existing instance into a new-engine one, no re-download; estimated time shown first (log in again) (ModAVD/ModAVDManager#427)",
+        "New instance type \"next engine (preview)\": next-gen emulator engine, Android 17; Arknights and Reverse: 1999 verified (ModAVD/ModAVDManager#423)",
+        "You can type Chinese with the host IME in the window of a new engine instance (ModAVD/ModAVDManager#431)",
+        "New engine instances can add or remove Google Play Store and copy the GSF ID (ModAVD/ModAVDManager#430)",
+        "The guest IME on new engine instances can receive text and editing keys from the host (ModAVD/ModAVDHostIME#38)"
+      ],
+      "Changed": [
+        "Instance cards now show the Android version (14 or 17) instead of the engine letter (ModAVD/ModAVDManager#425)",
+        "On first install, pick one system image: Android 14 (current type) or Android 17 (new engine preview), not both (ModAVD/ModAVDManager#426)"
+      ],
+      "Fixed": [
+        "Closing the emulator during Android boot now syncs guest data and asks init to shut down promptly (#474)",
+        "A classic qemu holding the instance's run lock is collected live even without a runtime registration (ModAVD/ModAVDManager#403)",
+        "The problem report takes live screenshots and state only from instances confirmed to be this root's (ModAVD/ModAVDManager#403)",
+        "The problem report takes live state only when the emulator's registration matches its identity and ports (ModAVD/ModAVDManager#403)",
+        "Game import no longer asks to overwrite when the APK comparison did not finish (cancel or error) (ModAVD/ModAVDManager#416)",
+        "Importing from a local instance now says it moves the whole Android/data and Android/obb and refuses subfolders (ModAVD/ModAVDManager#416)",
+        "The new engine uses Play services from the official Play image to fix Firebase game errors such as 10003 (ModAVD/ModAVDManager#433)"
+      ]
+    }
+  },
+  {
     "version": "v0.50.1",
     "build": "0.50.0",
     "min_automas": "5.9.0-beta.1",
