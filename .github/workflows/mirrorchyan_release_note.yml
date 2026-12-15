@@ -16,7 +16,7 @@ permissions:
 jobs:
   mirrorchyan:
     if: ${{ github.repository_owner == 'ModAVD' }}
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Read release announcement
