@@ -1,4 +1,4 @@
-From bc8bda35c23ccfc264e283e51acf17890280ecf3 Mon Sep 17 00:00:00 2001
+From ef8eac94c9af660f61a9cf37b22877c51a6f557f Mon Sep 17 00:00:00 2001
 From: qiyinxi <qiyinxi@foxmail.com>
 Date: Tue, 15 Dec 2026 21:53:46 +0100
 Subject: [PATCH 8/8] launcher: pass guest discards on userdata to the qcow2 file
@@ -21,7 +21,10 @@ discard=unmap, the WHPX userdata check in the iothread test matches it,
 and a new DoesNotPassDiscardForNonUserdataDrive test checks that the
 cache qcow2 drive does not get the option.
 
-Test: not built here; disk_drive_test expectations updated
+Test: build-next.ps1 replay of the 8-patch series, disk_drive_test passed;
+      on a WHPX instance, deleting 1 GiB and trimming /data let compaction
+      shrink userdata.img.qcow2 from 6.5 GB to 5.5 GB, qemu-img check clean,
+      kept file hash unchanged after a reboot
 ---
  emulator/launcher/launch_qemu/disk_drive.cc   |  5 ++-
  .../launcher/launch_qemu/disk_drive_test.cc   | 45 ++++++++++++++++---
