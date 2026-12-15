@@ -1,2 +1,2 @@
-Windows 带窗口截图撕裂减少，电脑有至少 4 个逻辑处理器时，1080p 及以上的截图拷贝更快
-On Windows, windowed captures tear less often and 1080p or larger frames copy faster with 4 or more logical processors
+Windows 上减少带窗口截图撕裂，加快 1080p 及以上画面的截图拷贝
+On Windows, windowed captures tear less often and copying frames at 1080p or higher is faster
