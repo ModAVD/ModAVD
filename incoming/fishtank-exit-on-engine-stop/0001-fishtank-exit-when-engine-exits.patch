@@ -1,0 +1,1117 @@
+From 81aa2f6fca8bd961d880864aa630864b5d6937e0 Mon Sep 17 00:00:00 2001
+From: ClozyA <133191303+ClozyA@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 08:54:11 +0800
+Subject: [PATCH] =?UTF-8?q?fishtank:=20=E5=BC=95=E6=93=8E=E9=80=80?=
+ =?UTF-8?q?=E5=87=BA=E5=90=8E=E7=AA=97=E5=8F=A3=E7=A8=8B=E5=BA=8F=E8=87=AA?=
+ =?UTF-8?q?=E8=A1=8C=E9=80=80=E5=87=BA?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+通过管理器（modavd stop 等）关闭带窗口的新引擎实例时，窗口程序没有
+走 SafeShutdown，既未监听引擎进程退出，也未处理 gRPC 画面流断开，
+导致引擎退出后窗口仍在 Qt 事件循环里空等，直到管理器等满 10 秒按
+PID 强杀；此外，窗口析构期还有多处阻塞在已断开的 gRPC 通道上，会
+把退出拖过 10 秒。
+
+改动：
+- 新增 EngineExitWatcher：在确认 gRPC 通道连通之前按发现文件
+  pid_<PID>.ini 打开引擎进程句柄（Windows 用 OpenProcess(SYNCHRONIZE)
+  加 WaitForMultipleObjects，POSIX 轮询 kill(pid, 0)），引擎进程一
+  退出即通知界面线程退出；窗口销毁前通过清理回调停止并回收监听线程。
+- 为 SharedStreamEmulator 增加可选的流断开回调：引擎侧结束画面流且
+  非客户端主动 stopStream() 时，在独立窗口模式下触发既有的
+  mEngineExitTimer / pollEngineExit() 探活作为无 PID 句柄时的回退，
+  避免引擎仍在运行时因流异常误关窗口。
+- 窗口收到引擎退出通知后走干净退出路径：向主循环投递 kEventQuit，
+  主循环结束后跳过 shouldClose() 快照询问弹窗、跳过向已退出引擎查
+  询多屏配置的 saveMultidisplayToConfig()、关闭活动模态框，并在窗口
+  已隐藏时显式调用 qApp->quit()；退出过程中忽略重复关闭事件，不再
+  对已退出的引擎启动安全关机。
+- 消除窗口销毁期的 gRPC 阻塞：
+  - SharedStreamEmulator::stopStream() 在线程汇合后释放 mReader 与
+    mContext，且 slot_clearInstance() 与析构在删除 ToolWindow 之前
+    先释放 mStreamer，避免扩展页内多个 EmulatorControlClient 析构时
+    各自在 cancelAll() 等满 1 秒。
+  - TelephonyController 增加只读查询 getIfInitialized()，TelephonyPage
+    析构不再在未使用电话页时临时创建 GrpcTelephonyController（否则会
+    在 hasOpenChannel() 阻塞 5 秒），且 setCallStateCallback(nullptr)
+    不再新建 receivePhoneEvents 流。
+  - main() 在主循环与界面收尾完成后显式释放全局 gRPC 客户端与通道单
+    例，避免静态析构顺序不确定导致退出滞留。
+
+Refs ModAVD/ModAVD#598
+
+Change-Id: I3a47617d74d23cc4d8c0b9b6a11284e5aba49386
+---
+ .../android-ui/apps/fishtank/CMakeLists.txt   |  13 +-
+ .../apps/fishtank/agents/engine_watcher.cpp   | 218 ++++++++++++++++++
+ .../apps/fishtank/agents/engine_watcher.h     |  45 ++++
+ .../agents/engine_watcher_unittest.cpp        | 206 +++++++++++++++++
+ android/android-ui/apps/fishtank/main.cpp     |  19 ++
+ .../grpc-telephony-controller.cpp             |   3 +
+ .../extended-pages/telephony-controller.cpp   |   6 +
+ .../qt/extended-pages/telephony-controller.h  |   4 +
+ .../skin/qt/extended-pages/telephony-page.cpp |   4 +-
+ .../android/skin/qt/SharedStreamEmulator.cpp  |  12 +
+ .../android/skin/qt/SharedStreamEmulator.h    |   6 +
+ .../android/skin/qt/emulator-container.cpp    |   9 +
+ .../android/skin/qt/emulator-qt-window.cpp    | 106 +++++++--
+ .../src/android/skin/qt/emulator-qt-window.h  |  15 +-
+ .../test/SharedStreamEmulatorTest.cpp         |  48 +++-
+ 15 files changed, 695 insertions(+), 19 deletions(-)
+ create mode 100644 android/android-ui/apps/fishtank/agents/engine_watcher.cpp
+ create mode 100644 android/android-ui/apps/fishtank/agents/engine_watcher.h
+ create mode 100644 android/android-ui/apps/fishtank/agents/engine_watcher_unittest.cpp
+
+diff --git a/android/android-ui/apps/fishtank/CMakeLists.txt b/android/android-ui/apps/fishtank/CMakeLists.txt
+index d3628fdb..60e1ae2d 100644
+--- a/android/android-ui/apps/fishtank/CMakeLists.txt
++++ b/android/android-ui/apps/fishtank/CMakeLists.txt
+@@ -61,6 +61,11 @@ target_include_directories(
+ target_link_libraries(service_forwarder_client PRIVATE ${PROTOBUF_LIBRARIES}
+                       PUBLIC android-grpc-endpoint)
+ 
++android_add_library(
++  TARGET fishtank-engine-watcher
++  LICENSE Apache-2.0
++  SRC agents/engine_watcher.cpp)
++
+ android_add_library(
+   TARGET fishtank-ime
+   LICENSE Apache-2.0
+@@ -72,7 +77,8 @@ target_link_libraries(fishtank-ime PUBLIC Qt${QT_VERSION_MAJOR}::Network)
+ # Link against the necessary libraries
+ target_link_libraries(
+   fishtank
+-  PRIVATE fishtank-ime
++  PRIVATE fishtank-engine-watcher
++          fishtank-ime
+           aemu-ui-qt
+           aemu-ui-qt-base
+           android-emu
+@@ -380,6 +386,11 @@ foreach(qt_dep ${QT5_SHARED_DEPENDENCIES} ${QT5_WEBENGINE_SHARED_DEPENDENCIES})
+   endif()
+ endforeach()
+ 
++android_add_test(
++  TARGET fishtank-engine-watcher_unittest
++  SRC agents/engine_watcher_unittest.cpp
++  DEPS fishtank-engine-watcher gmock_main)
++
+ android_add_test(
+   TARGET fishtank-ime_unittest
+   SRC agents/ime_agent_unittest.cpp
+diff --git a/android/android-ui/apps/fishtank/agents/engine_watcher.cpp b/android/android-ui/apps/fishtank/agents/engine_watcher.cpp
+new file mode 100644
+index 00000000..6b3be337
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/engine_watcher.cpp
+@@ -0,0 +1,218 @@
++// Copyright 2026 ClozyA
++// SPDX-License-Identifier: Apache-2.0
++
++#include "engine_watcher.h"
++
++#include <charconv>
++#include <mutex>
++#include <thread>
++#include <utility>
++
++#ifdef _WIN32
++#include <windows.h>
++#else
++#include <cerrno>
++#include <chrono>
++#include <condition_variable>
++#include <limits>
++#include <signal.h>
++#include <unistd.h>
++#endif
++
++namespace android::fishtank {
++namespace {
++
++uint32_t currentPid() {
++#ifdef _WIN32
++    return static_cast<uint32_t>(GetCurrentProcessId());
++#else
++    return static_cast<uint32_t>(getpid());
++#endif
++}
++
++#ifdef _WIN32
++
++class Win32EngineExitWatcher final : public EngineExitWatcher {
++public:
++    Win32EngineExitWatcher(HANDLE processHandle, HANDLE stopEvent)
++        : mProcessHandle(processHandle), mStopEvent(stopEvent) {}
++
++    ~Win32EngineExitWatcher() override { stop(); }
++
++    void start(std::function<void()> onExit) override {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (mStarted || mStopped || !mProcessHandle || !mStopEvent) {
++            return;
++        }
++        mStarted = true;
++        HANDLE handles[2] = {mStopEvent, mProcessHandle};
++        mThread = std::thread(
++                [stopEvent = handles[0], processHandle = handles[1],
++                 onExit = std::move(onExit)]() {
++                    // Put stopEvent first so an explicit stop() wins if both
++                    // handles happen to be signaled at the same time.
++                    HANDLE waitHandles[2] = {stopEvent, processHandle};
++                    const DWORD result =
++                            WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
++                    if (result == WAIT_OBJECT_0 + 1 && onExit) {
++                        onExit();
++                    }
++                });
++    }
++
++    void stop() override {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mStopped = true;
++        if (mStopEvent) {
++            SetEvent(mStopEvent);
++        }
++        if (mThread.joinable()) {
++            mThread.join();
++        }
++        if (mStopEvent) {
++            CloseHandle(mStopEvent);
++            mStopEvent = nullptr;
++        }
++        if (mProcessHandle) {
++            CloseHandle(mProcessHandle);
++            mProcessHandle = nullptr;
++        }
++    }
++
++private:
++    std::mutex mMutex;
++    HANDLE mProcessHandle = nullptr;
++    HANDLE mStopEvent = nullptr;
++    bool mStarted = false;
++    bool mStopped = false;
++    std::thread mThread;
++};
++
++#else
++
++constexpr auto kPosixPollInterval = std::chrono::milliseconds(250);
++
++bool posixPidAlive(pid_t pid) {
++    return kill(pid, 0) == 0 || errno == EPERM;
++}
++
++class PosixEngineExitWatcher final : public EngineExitWatcher {
++public:
++    explicit PosixEngineExitWatcher(pid_t pid) : mPid(pid) {}
++
++    ~PosixEngineExitWatcher() override { stop(); }
++
++    void start(std::function<void()> onExit) override {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (mStarted || mStopped) {
++            return;
++        }
++        mStarted = true;
++        mThread = std::thread([this, onExit = std::move(onExit)]() {
++            std::unique_lock<std::mutex> lk(mMutex);
++            while (!mStopped) {
++                if (!posixPidAlive(mPid)) {
++                    lk.unlock();
++                    if (onExit) {
++                        onExit();
++                    }
++                    return;
++                }
++                mCv.wait_for(lk, kPosixPollInterval,
++                             [this] { return mStopped; });
++            }
++        });
++    }
++
++    void stop() override {
++        std::thread toJoin;
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            mStopped = true;
++            mCv.notify_all();
++            toJoin = std::move(mThread);
++        }
++        if (toJoin.joinable()) {
++            toJoin.join();
++        }
++    }
++
++private:
++    const pid_t mPid;
++    std::mutex mMutex;
++    std::condition_variable mCv;
++    bool mStarted = false;
++    bool mStopped = false;
++    std::thread mThread;
++};
++
++#endif
++
++}  // namespace
++
++uint32_t parseDiscoveryPid(std::string_view discoveryFile) {
++    const size_t sep = discoveryFile.find_last_of("/\\");
++    const std::string_view base =
++            sep == std::string_view::npos ? discoveryFile
++                                          : discoveryFile.substr(sep + 1);
++    constexpr std::string_view kPrefix = "pid_";
++    constexpr std::string_view kSuffix = ".ini";
++    if (base.size() <= kPrefix.size() + kSuffix.size() ||
++        base.substr(0, kPrefix.size()) != kPrefix ||
++        base.substr(base.size() - kSuffix.size()) != kSuffix) {
++        return 0;
++    }
++    const std::string_view digits = base.substr(
++            kPrefix.size(), base.size() - kPrefix.size() - kSuffix.size());
++    if (digits.empty() || digits[0] == '0') {
++        return 0;
++    }
++    for (char c : digits) {
++        if (c < '0' || c > '9') {
++            return 0;
++        }
++    }
++    uint32_t pid = 0;
++    const auto result =
++            std::from_chars(digits.data(), digits.data() + digits.size(), pid);
++    if (result.ec != std::errc() ||
++        result.ptr != digits.data() + digits.size() || pid == 0) {
++        return 0;
++    }
++    return pid;
++}
++
++std::unique_ptr<EngineExitWatcher> EngineExitWatcher::open(
++        std::string_view discoveryFile) {
++    return openPid(parseDiscoveryPid(discoveryFile));
++}
++
++std::unique_ptr<EngineExitWatcher> EngineExitWatcher::openPid(uint32_t pid) {
++    if (pid == 0 || pid == currentPid()) {
++        return nullptr;
++    }
++#ifdef _WIN32
++    HANDLE processHandle =
++            OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
++    if (!processHandle) {
++        return nullptr;
++    }
++    HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++    if (!stopEvent) {
++        CloseHandle(processHandle);
++        return nullptr;
++    }
++    return std::make_unique<Win32EngineExitWatcher>(processHandle, stopEvent);
++#else
++    if (pid > static_cast<uint64_t>(std::numeric_limits<pid_t>::max())) {
++        return nullptr;
++    }
++    const pid_t target = static_cast<pid_t>(pid);
++    if (!posixPidAlive(target)) {
++        return nullptr;
++    }
++    return std::make_unique<PosixEngineExitWatcher>(target);
++#endif
++}
++
++}  // namespace android::fishtank
+diff --git a/android/android-ui/apps/fishtank/agents/engine_watcher.h b/android/android-ui/apps/fishtank/agents/engine_watcher.h
+new file mode 100644
+index 00000000..89d20761
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/engine_watcher.h
+@@ -0,0 +1,45 @@
++// Copyright 2026 ClozyA
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <string_view>
++
++namespace android::fishtank {
++
++// Parses the engine PID from a discovery file path ending in "pid_<pid>.ini".
++// Returns 0 when the filename does not match or the PID is invalid.
++uint32_t parseDiscoveryPid(std::string_view discoveryFile);
++
++// Watches the decoupled emulator engine process and invokes a one-shot
++// callback once that process exits.
++//
++// Call open() before confirming the gRPC channel so an OS process handle is
++// acquired while the engine is still alive (preventing PID-reuse races on
++// Windows). Call start() once the UI is ready to handle quit notifications,
++// and call stop() before destroying the callback target.
++class EngineExitWatcher {
++public:
++    virtual ~EngineExitWatcher() = default;
++
++    // Opens a watcher for the PID named by |discoveryFile| ("pid_<pid>.ini").
++    // Returns nullptr if the path has no valid PID, refers to the current
++    // process, or the process cannot be opened.
++    static std::unique_ptr<EngineExitWatcher> open(
++            std::string_view discoveryFile);
++
++    // Opens a watcher directly for |pid| (rejects 0 and the current PID).
++    static std::unique_ptr<EngineExitWatcher> openPid(uint32_t pid);
++
++    // Starts watching on a background thread. |onExit| is invoked at most once
++    // on that thread if the engine process exits before stop() is called.
++    virtual void start(std::function<void()> onExit) = 0;
++
++    // Stops watching and joins the background thread. Safe to call multiple
++    // times or without start().
++    virtual void stop() = 0;
++};
++
++}  // namespace android::fishtank
+diff --git a/android/android-ui/apps/fishtank/agents/engine_watcher_unittest.cpp b/android/android-ui/apps/fishtank/agents/engine_watcher_unittest.cpp
+new file mode 100644
+index 00000000..d5febef2
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/engine_watcher_unittest.cpp
+@@ -0,0 +1,206 @@
++// Copyright 2026 ClozyA
++// SPDX-License-Identifier: Apache-2.0
++
++#include "engine_watcher.h"
++
++#include <gtest/gtest.h>
++
++#include <atomic>
++#include <chrono>
++#include <future>
++#include <string>
++
++#ifdef _WIN32
++#include <windows.h>
++#else
++#include <signal.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#endif
++
++namespace android::fishtank {
++namespace {
++
++class ChildProcess {
++public:
++    ChildProcess() = default;
++    ~ChildProcess() { killAndWait(); }
++
++    bool start() {
++#ifdef _WIN32
++        wchar_t exePath[MAX_PATH] = {};
++        const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
++        if (len == 0 || len >= MAX_PATH) {
++            return false;
++        }
++        // Spawn a paused copy of this test executable (using --gtest_filter=""
++        // is fast, so use CREATE_SUSPENDED and keep it alive until terminated).
++        std::wstring cmd = std::wstring(L"\"") + exePath + L"\" --gtest_list_tests";
++        STARTUPINFOW si = {};
++        si.cb = sizeof(si);
++        PROCESS_INFORMATION pi = {};
++        if (!CreateProcessW(exePath, cmd.data(), nullptr, nullptr, FALSE,
++                            CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr,
++                            nullptr, &si, &pi)) {
++            return false;
++        }
++        mProcess = pi.hProcess;
++        mThread = pi.hThread;
++        mPid = static_cast<uint32_t>(pi.dwProcessId);
++        return true;
++#else
++        if (pipe(mPipe) != 0) {
++            return false;
++        }
++        const pid_t child = fork();
++        if (child < 0) {
++            close(mPipe[0]);
++            close(mPipe[1]);
++            mPipe[0] = mPipe[1] = -1;
++            return false;
++        }
++        if (child == 0) {
++            close(mPipe[1]);
++            char buf = 0;
++            (void)read(mPipe[0], &buf, 1);
++            _exit(0);
++        }
++        close(mPipe[0]);
++        mPipe[0] = -1;
++        mPid = static_cast<uint32_t>(child);
++        return true;
++#endif
++    }
++
++    uint32_t pid() const { return mPid; }
++
++    void killAndWait() {
++#ifdef _WIN32
++        if (mProcess) {
++            TerminateProcess(mProcess, 0);
++            WaitForSingleObject(mProcess, 5000);
++            CloseHandle(mProcess);
++            mProcess = nullptr;
++        }
++        if (mThread) {
++            CloseHandle(mThread);
++            mThread = nullptr;
++        }
++#else
++        if (mPipe[1] >= 0) {
++            close(mPipe[1]);
++            mPipe[1] = -1;
++        }
++        if (mPid != 0) {
++            int status = 0;
++            waitpid(static_cast<pid_t>(mPid), &status, 0);
++            mPid = 0;
++        }
++#endif
++    }
++
++private:
++    uint32_t mPid = 0;
++#ifdef _WIN32
++    HANDLE mProcess = nullptr;
++    HANDLE mThread = nullptr;
++#else
++    int mPipe[2] = {-1, -1};
++#endif
++};
++
++TEST(EngineWatcherTest, ParsesDiscoveryPidStrictly) {
++    EXPECT_EQ(1234u, parseDiscoveryPid("pid_1234.ini"));
++    EXPECT_EQ(42u, parseDiscoveryPid("C:\\Temp\\avd\\running\\pid_42.ini"));
++    EXPECT_EQ(99999u, parseDiscoveryPid("/tmp/avd/running/pid_99999.ini"));
++
++    EXPECT_EQ(0u, parseDiscoveryPid(""));
++    EXPECT_EQ(0u, parseDiscoveryPid("custom.ini"));
++    EXPECT_EQ(0u, parseDiscoveryPid("pid_.ini"));
++    EXPECT_EQ(0u, parseDiscoveryPid("pid_0.ini"));
++    EXPECT_EQ(0u, parseDiscoveryPid("pid_0123.ini"));
++    EXPECT_EQ(0u, parseDiscoveryPid("pid_-1.ini"));
++    EXPECT_EQ(0u, parseDiscoveryPid("pid_12a.ini"));
++    EXPECT_EQ(0u, parseDiscoveryPid("xpid_12.ini"));
++    EXPECT_EQ(0u, parseDiscoveryPid("pid_12.ini.bak"));
++    EXPECT_EQ(0u, parseDiscoveryPid("pid_99999999999999999999.ini"));
++}
++
++TEST(EngineWatcherTest, RejectsInvalidAndSelfPid) {
++    EXPECT_EQ(nullptr, EngineExitWatcher::open(""));
++    EXPECT_EQ(nullptr, EngineExitWatcher::open("custom.ini"));
++    EXPECT_EQ(nullptr, EngineExitWatcher::openPid(0));
++#ifdef _WIN32
++    const uint32_t self = static_cast<uint32_t>(GetCurrentProcessId());
++#else
++    const uint32_t self = static_cast<uint32_t>(getpid());
++#endif
++    EXPECT_EQ(nullptr, EngineExitWatcher::openPid(self));
++    EXPECT_EQ(nullptr,
++              EngineExitWatcher::open("pid_" + std::to_string(self) + ".ini"));
++}
++
++TEST(EngineWatcherTest, FiresWhenTargetProcessExits) {
++    ChildProcess child;
++    ASSERT_TRUE(child.start());
++
++    auto watcher = EngineExitWatcher::open(
++            "C:\\avd\\running\\pid_" + std::to_string(child.pid()) + ".ini");
++    ASSERT_NE(nullptr, watcher);
++
++    std::promise<void> exited;
++    auto future = exited.get_future();
++    std::atomic<int> calls{0};
++    watcher->start([&] {
++        if (++calls == 1) {
++            exited.set_value();
++        }
++    });
++
++    // Must not fire while the engine process is still alive.
++    EXPECT_EQ(std::future_status::timeout,
++              future.wait_for(std::chrono::milliseconds(150)));
++    EXPECT_EQ(0, calls.load());
++
++    child.killAndWait();
++    ASSERT_EQ(std::future_status::ready,
++              future.wait_for(std::chrono::seconds(5)));
++    watcher->stop();
++    EXPECT_EQ(1, calls.load());
++}
++
++TEST(EngineWatcherTest, FiresImmediatelyIfProcessExitedBeforeStart) {
++    ChildProcess child;
++    ASSERT_TRUE(child.start());
++
++    auto watcher = EngineExitWatcher::openPid(child.pid());
++    ASSERT_NE(nullptr, watcher);
++
++    child.killAndWait();
++
++    std::promise<void> exited;
++    auto future = exited.get_future();
++    watcher->start([&] { exited.set_value(); });
++    EXPECT_EQ(std::future_status::ready,
++              future.wait_for(std::chrono::seconds(5)));
++    watcher->stop();
++}
++
++TEST(EngineWatcherTest, StopCancelsWaitWithoutFiringCallback) {
++    ChildProcess child;
++    ASSERT_TRUE(child.start());
++
++    auto watcher = EngineExitWatcher::openPid(child.pid());
++    ASSERT_NE(nullptr, watcher);
++
++    std::atomic<int> calls{0};
++    watcher->start([&] { ++calls; });
++    watcher->stop();
++    watcher->stop();  // Idempotent.
++
++    child.killAndWait();
++    EXPECT_EQ(0, calls.load());
++}
++
++}  // namespace
++}  // namespace android::fishtank
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index 2da98838..03d8afe3 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -53,11 +53,13 @@
+ #include "android/utils/debug.h"
+ #include "android/utils/string.h"  // for str_reset
+ #include "android/utils/system.h"
++#include "agents/engine_watcher.h"
+ #include "agents/ime_agent.h"
+ #include "fishtank_agents.h"
+ #include "grpc/FishtankGrpcServer.h"
+ 
+ #include <algorithm>
++#include <string_view>
+ #include "absl/log/log.h"
+ #include "absl/strings/match.h"
+ #include "absl/strings/numbers.h"
+@@ -587,6 +589,12 @@ int main(int argc, char* argv[]) {
+         LOG(FATAL) << "Bad news bears, unable to init ui";
+     }
+ 
++    // Open a handle to the engine process before confirming the gRPC channel
++    // so PID reuse cannot attach us to an unrelated process.
++    auto engineWatcher = android::fishtank::EngineExitWatcher::open(
++            opts->fishtank ? std::string_view(opts->fishtank)
++                           : std::string_view{});
++
+     android::emulation::control::EmulatorGrpcClient::Builder builder;
+     if (VERBOSE_CHECK(grpc)) {
+         builder.withInterceptor(new StdOutLoggingInterceptorFactory());
+@@ -676,10 +684,21 @@ int main(int argc, char* argv[]) {
+     LOG(INFO) << "Spawn winsys loop";
+     skin_winsys_spawn_thread(false, &messagePump, 0, nullptr);
+     skin_winsys_report_entering_main_loop();
++    if (window && engineWatcher) {
++        window->setEngineExitCleanup([watcher = engineWatcher.get()] {
++            watcher->stop();
++        });
++        engineWatcher->start([window] { window->notifyEngineExited(); });
++    }
+     skin_winsys_enter_main_loop(false);
++    engineWatcher.reset();
+ 
+     LOG(INFO) << "Completed main loop";
+     emulator_finiUserInterface();
+     process_late_teardown();
++    gRecordingClient.reset();
++    gSensorClient.reset();
++    gControlClient.reset();
++    android::emulation::control::EmulatorGrpcClient::configureMe(nullptr);
+     LOG(INFO) << "Bye bye!";
+ }
+diff --git a/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/grpc-telephony-controller.cpp b/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/grpc-telephony-controller.cpp
+index 16caf34d..f5f44214 100644
+--- a/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/grpc-telephony-controller.cpp
++++ b/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/grpc-telephony-controller.cpp
+@@ -117,6 +117,9 @@ void GrpcTelephonyController::sendSmsAsync(const std::string& sender,
+ void GrpcTelephonyController::setCallStateCallback(
+         std::function<void(int activeCalls)> callback) {
+     mCallback = std::move(callback);
++    if (!mCallback) {
++        return;
++    }
+     mModemClient->receivePhoneEvents(
+             [this](const PhoneEvent* event) { handlePhoneEvent(event); },
+             [](auto _status) {
+diff --git a/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/telephony-controller.cpp b/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/telephony-controller.cpp
+index 05e7f5b3..52a20167 100644
+--- a/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/telephony-controller.cpp
++++ b/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/telephony-controller.cpp
+@@ -65,6 +65,12 @@ static std::mutex sMutex;
+ 
+ }  // namespace
+ 
++// static
++TelephonyController* TelephonyController::getIfInitialized() {
++    std::lock_guard<std::mutex> lock(sMutex);
++    return sInstance;
++}
++
+ // static
+ TelephonyController* TelephonyController::get() {
+     std::lock_guard<std::mutex> lock(sMutex);
+diff --git a/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/telephony-controller.h b/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/telephony-controller.h
+index 13ad396a..fad8c4be 100644
+--- a/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/telephony-controller.h
++++ b/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/telephony-controller.h
+@@ -31,6 +31,10 @@ using TelephonyResultCallback = std::function<void(TelephonyResponseStatus)>;
+ class TelephonyController {
+ public:
+     static TelephonyController* get();
++    // Returns the controller if it has already been initialized, or nullptr
++    // without creating one. Used during teardown so destroying an unused page
++    // does not open a new gRPC channel to an exiting engine.
++    static TelephonyController* getIfInitialized();
+ #ifdef ENABLE_QT_TESTS
+     static void setForTest(std::unique_ptr<TelephonyController> controller);
+     static void resetForTest();
+diff --git a/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/telephony-page.cpp b/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/telephony-page.cpp
+index 2615dfb5..67e79779 100644
+--- a/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/telephony-page.cpp
++++ b/android/android-ui/modules/aemu-ext-pages/telephony/src/android/skin/qt/extended-pages/telephony-page.cpp
+@@ -82,7 +82,9 @@ TelephonyPage::TelephonyPage(QWidget* parent)
+ }
+ 
+ TelephonyPage::~TelephonyPage() {
+-    TelephonyController::get()->setCallStateCallback(nullptr);
++    if (auto* controller = TelephonyController::getIfInitialized()) {
++        controller->setCallStateCallback(nullptr);
++    }
+ }
+ 
+ void TelephonyPage::showEvent(QShowEvent* event) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
+index dfd1f33a..7ee79464 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
+@@ -64,6 +64,11 @@ size_t SharedStreamEmulator::rgb888BufferSize(int width, int height) {
+     return size <= std::numeric_limits<size_t>::max() ? size : 0;
+ }
+ 
++void SharedStreamEmulator::setStreamClosedCallback(
++        StreamClosedCallback callback) {
++    mStreamClosedCallback = std::move(callback);
++}
++
+ void SharedStreamEmulator::startStream() {
+     if (mIsStreaming) {
+         return;
+@@ -80,6 +85,8 @@ void SharedStreamEmulator::startStream() {
+ 
+ void SharedStreamEmulator::stopStream() {
+     if (!mIsStreaming) {
++        mReader.reset();
++        mContext.reset();
+         return;
+     }
+ 
+@@ -91,6 +98,8 @@ void SharedStreamEmulator::stopStream() {
+     if (mStreamThread.joinable()) {
+         mStreamThread.join();
+     }
++    mReader.reset();
++    mContext.reset();
+ }
+ 
+ void SharedStreamEmulator::streamLoop() {
+@@ -127,4 +136,7 @@ void SharedStreamEmulator::streamLoop() {
+                    << status.error_code()
+                    << ", msg: " << status.error_message();
+     }
++    if (mIsStreaming && mStreamClosedCallback) {
++        mStreamClosedCallback();
++    }
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
+index 2d7760e8..530c43b3 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
+@@ -72,6 +72,7 @@ public:
+      */
+     using FrameCallback =
+             std::function<void(const android::emulation::control::Image*)>;
++    using StreamClosedCallback = std::function<void()>;
+ 
+     /**
+      * @brief Constructs a SharedStreamEmulator object.
+@@ -107,6 +108,10 @@ public:
+     SharedStreamEmulator(SharedStreamEmulator&&) = delete;
+     SharedStreamEmulator& operator=(SharedStreamEmulator&&) = delete;
+ 
++    // Sets a callback invoked on the stream thread if the stream finishes while
++    // still active (i.e. not stopped by stopStream()). Set before startStream().
++    void setStreamClosedCallback(StreamClosedCallback callback);
++
+     /**
+      * @brief Starts the gRPC stream on a background thread.
+      *
+@@ -131,6 +136,7 @@ private:
+     std::string mHandle;
+     StreamTransport mTransport;
+     FrameCallback mFrameCallback;
++    StreamClosedCallback mStreamClosedCallback;
+ 
+     // We use a pimpl-like approach for the gRPC stub to avoid including
+     // heavy headers in this header.
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+index 64a64209..cf333fa1 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+@@ -468,6 +468,15 @@ void EmulatorContainer::changeEvent(QEvent* event) {
+ }
+ 
+ void EmulatorContainer::closeEvent(QCloseEvent* event) {
++    // The external engine already exited and the quit event is on its way to
++    // the main loop thread; wait for it to finish instead of starting a guest
++    // shutdown against a dead engine.
++    if (mEmulatorWindow->isMainThreadRunning() &&
++        mEmulatorWindow->engineExited()) {
++        event->ignore();
++        return;
++    }
++
+     // make sure the toolWindow's close button is the only exit point
+     // from qt: we could get closeEvent directly from host windowing
+     // framework. Once Qt quits, the tool window may be gone already; see
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index d5cee137..c0525f14 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -1296,6 +1296,13 @@ EmulatorQtWindow::~EmulatorQtWindow() {
+     // adb commands of the safe shutdown may still complete; they no longer
+     // reach the window.
+     mSafeShutdown->detach();
++    if (mEngineExitCleanup) {
++        auto cleanup = std::move(mEngineExitCleanup);
++        cleanup();
++    }
++    if (mStreamer) {
++        mStreamer.reset();
++    }
+     if (mHostIme) {
+         mHostIme->unsubscribe();
+         mHostIme.reset();
+@@ -1459,6 +1466,10 @@ void EmulatorQtWindow::slot_gpuWarningMessageAccepted() {
+ 
+ void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
+     if (mKeymap) mKeymap->inputLost();
++    if (isMainThreadRunning() && mEngineExited) {
++        event->ignore();
++        return;
++    }
+     // make sure to use the close button on tool window. Once Qt quits, the
+     // tool window may be gone already; see slot_clearInstance.
+     if (mToolWindow && !mToolWindow->isLeanToolbar() && isMainThreadRunning() &&
+@@ -1477,6 +1488,7 @@ void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
+ 
+     const bool safeShutdownEnded =
+             !isMainThreadRunning() && mSafeShutdown->inProgress();
++    const bool engineExitedEnded = !isMainThreadRunning() && mEngineExited;
+     if (safeShutdownEnded) {
+         if (auto* modal = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+             modal->close();
+@@ -1493,10 +1505,16 @@ void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
+         }
+         mEngineExitTimer.stop();
+         mSafeShutdown->stopped();
++    } else if (engineExitedEnded) {
++        if (auto* modal = QApplication::activeModalWidget()) {
++            modal->close();
++        }
++        dinfo("Emulator engine has exited; quitting window");
++        mEngineExitTimer.stop();
+     }
+ 
+     // make sure to use the close button on tool window
+-    if (mToolWindow && !mToolWindow->shouldClose()) {
++    if (!engineExitedEnded && mToolWindow && !mToolWindow->shouldClose()) {
+         event->ignore();
+         return;
+     }
+@@ -1514,7 +1532,9 @@ void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
+             iter.second->setEnabled(false);
+     }
+ 
+-    saveMultidisplayToConfig();
++    if (!engineExitedEnded && !(safeShutdownEnded && isDecoupledClient())) {
++        saveMultidisplayToConfig();
++    }
+ 
+     const bool alreadyClosed = mClosed;
+     mClosed = true;
+@@ -1573,15 +1593,17 @@ void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
+         mOverlay.hide();
+         hide();
+         event->accept();
+-        if ((mHiddenForSafeShutdown || safeShutdownEnded) && !mClearedForQuit) {
+-            // The windows were hidden when the safe shutdown started, so this
+-            // close is not the last visible window closing and Qt would not
+-            // leave its event loop: the process would end only by the kill
+-            // guard, without the normal teardown. Quit here, as the hidden
+-            // window mode does in EmulatorContainer::closeEvent. The windows
+-            // stay up when Windows ends the session; quit then too rather
+-            // than count on Qt seeing them close. Not when Qt is quitting
+-            // already and closing the windows itself.
++        if ((mHiddenForSafeShutdown || safeShutdownEnded || engineExitedEnded) &&
++            !mClearedForQuit) {
++            // The windows were hidden when the safe shutdown started (or may
++            // already be hidden when the external engine exits), so this close
++            // is not the last visible window closing and Qt would not leave
++            // its event loop: the process would end only by the kill guard or
++            // manager timeout, without normal teardown. Quit here, as the
++            // hidden window mode does in EmulatorContainer::closeEvent. The
++            // windows stay up when Windows ends the session; quit then too
++            // rather than count on Qt seeing them close. Not when Qt is
++            // quitting already and closing the windows itself.
+             qApp->quit();
+         }
+     }
+@@ -2334,6 +2356,13 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+             },
+             // 0 × 0 取当前方向的原图，窗口缩放只在客户端做。
+             0, 0, transport_type);
++    if (isDecoupledClient()) {
++        mStreamer->setStreamClosedCallback([this] {
++            QMetaObject::invokeMethod(
++                    this, [this] { onScreenshotStreamClosed(); },
++                    Qt::QueuedConnection);
++        });
++    }
+     mStreamer->startStream();
+ }
+ 
+@@ -2345,7 +2374,7 @@ void EmulatorQtWindow::slot_updateGuestScreen(const QImage& frame) {
+ }
+ 
+ void EmulatorQtWindow::show() {
+-    if (mClosed || mHiddenForSafeShutdown) {
++    if (mClosed || mHiddenForSafeShutdown || mEngineExited) {
+         return;
+     }
+     mContainer.show();
+@@ -2653,6 +2682,14 @@ void EmulatorQtWindow::slot_clearInstance() {
+     // windows itself, after the tool window below is gone: the close events
+     // must not read the tool window or quit again.
+     mClearedForQuit = true;
++    mEngineExitTimer.stop();
++    if (mEngineExitCleanup) {
++        auto cleanup = std::move(mEngineExitCleanup);
++        cleanup();
++    }
++    if (mStreamer) {
++        mStreamer.reset();
++    }
+ #ifndef __APPLE__
+     if (mToolWindow) {
+         delete mToolWindow;
+@@ -3102,7 +3139,7 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
+                                        QRect rect,
+                                        QSemaphore* semaphore) {
+     QSemaphoreReleaser semReleaser(semaphore);
+-    if (mClosed || mHiddenForSafeShutdown) {
++    if (mClosed || mHiddenForSafeShutdown || mEngineExited) {
+         return;
+     }
+     if (getConsoleAgents()
+@@ -5349,8 +5386,47 @@ void EmulatorQtWindow::pollEngineExit() {
+         return;
+     }
+     mEngineExitTimer.stop();
+-    dinfo("Safe toolbar shutdown: the emulator engine is gone; quitting");
+-    queueQuitEvent();
++    if (mSafeShutdown->inProgress()) {
++        dinfo("Safe toolbar shutdown: the emulator engine is gone; quitting");
++        queueQuitEvent();
++    } else {
++        onEngineExited();
++    }
++}
++
++void EmulatorQtWindow::setEngineExitCleanup(std::function<void()> cleanup) {
++    mEngineExitCleanup = std::move(cleanup);
++}
++
++void EmulatorQtWindow::notifyEngineExited() {
++    QMetaObject::invokeMethod(
++            this, [this] { onEngineExited(); }, Qt::QueuedConnection);
++}
++
++void EmulatorQtWindow::onScreenshotStreamClosed() {
++    if (mClearedForQuit || mEngineExited || !isDecoupledClient()) {
++        return;
++    }
++    // Fallback when no OS process handle is available: verify via the gRPC
++    // channel that the engine is actually gone before quitting, so transient
++    // stream errors while the engine is still running do not close the window.
++    if (!mEngineExitTimer.isActive()) {
++        mEngineDownPolls = 0;
++        mEngineExitTimer.start();
++    }
++}
++
++void EmulatorQtWindow::onEngineExited() {
++    if (mClearedForQuit || mEngineExited) {
++        return;
++    }
++    mEngineExited = true;
++    mEngineExitTimer.stop();
++    if (isMainThreadRunning()) {
++        queueQuitEvent();
++    } else {
++        mContainer.close();
++    }
+ }
+ 
+ void EmulatorQtWindow::hideForSafeShutdown() {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 31fdb67e..6299d50a 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -256,6 +256,14 @@ public:
+     // Decoupled client mode: quits once the engine behind the gRPC channel is
+     // gone, instead of waiting for the kill guard.
+     void pollEngineExit();
++    // Decoupled client mode: thread-safe notification that the external engine
++    // process has exited, so the window quits cleanly without running guest
++    // shutdown or waiting for the manager's kill timeout.
++    void notifyEngineExited();
++    bool engineExited() const { return mEngineExited; }
++    // Registers a callback invoked before the window is destroyed (on quit) to
++    // stop and join any external engine watcher thread.
++    void setEngineExitCleanup(std::function<void()> cleanup);
+     // Windows ending the session: WM_QUERYENDSESSION (returns whether to
+     // refuse it) and WM_ENDSESSION (|ending| is its wParam).
+     bool queryEndSession(bool critical);
+@@ -836,9 +844,14 @@ private:
+     std::unique_ptr<android::SafeShutdown> mSafeShutdown;
+     QTimer mSafeShutdownTimeout;
+     // Decoupled client mode: polls the engine's gRPC channel while shutting
+-    // down; the kill guard stays as the timeout fallback.
++    // down or after the screenshot stream disconnects; the kill guard stays as
++    // the timeout fallback.
+     QTimer mEngineExitTimer;
+     int mEngineDownPolls = 0;
++    bool mEngineExited = false;
++    std::function<void()> mEngineExitCleanup;
++    void onEngineExited();
++    void onScreenshotStreamClosed();
+     bool mHiddenForSafeShutdown = false;
+ #ifdef _WIN32
+     bool mSessionEndBlocked = false;
+diff --git a/android/android-ui/modules/aemu-ui-qt/test/SharedStreamEmulatorTest.cpp b/android/android-ui/modules/aemu-ui-qt/test/SharedStreamEmulatorTest.cpp
+index eef09f33..36d02897 100644
+--- a/android/android-ui/modules/aemu-ui-qt/test/SharedStreamEmulatorTest.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/test/SharedStreamEmulatorTest.cpp
+@@ -18,6 +18,7 @@
+ #include <grpcpp/grpcpp.h>
+ #include <gtest/gtest.h>
+ 
++#include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+ #include <filesystem>
+@@ -59,13 +60,16 @@ public:
+         while (!context->IsCancelled()) {
+             std::unique_lock<std::mutex> lock(mMutex);
+             mFrameSentCv.wait_for(lock, std::chrono::milliseconds(10),
+-                                  [&] { return mFramesToSend > 0; });
++                                  [&] { return mFramesToSend > 0 || mEndStream; });
+ 
+             if (mFramesToSend > 0) {
+                 Image img;
+                 writer->Write(img);
+                 mFramesToSend--;
+             }
++            if (mEndStream) {
++                break;
++            }
+         }
+         return grpc::Status::OK;
+     }
+@@ -76,6 +80,12 @@ public:
+         mFrameSentCv.notify_one();
+     }
+ 
++    void endStream() {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mEndStream = true;
++        mFrameSentCv.notify_one();
++    }
++
+     std::promise<void> mStreamStartedPromise;
+     ImageFormat mRequest;
+ 
+@@ -83,6 +93,7 @@ private:
+     std::mutex mMutex;
+     std::condition_variable mFrameSentCv;
+     int mFramesToSend{0};
++    bool mEndStream{false};
+ };
+ 
+ // A test fixture for managing the gRPC server and client instances.
+@@ -325,4 +336,39 @@ TEST_F(SharedStreamEmulatorTest, DoubleStartIsHandled) {
+     // Test passes if it doesn't crash or hang.
+ }
+ 
++TEST_F(SharedStreamEmulatorTest, StreamClosedCallbackInvokedWhenServerEndsStream) {
++    mStreamer = std::make_unique<SharedStreamEmulator>(
++            "test_handle", nullptr, 1920, 1080,
++            StreamTransport::MMAP, mClient);
++    std::promise<void> closed;
++    auto closedFuture = closed.get_future();
++    mStreamer->setStreamClosedCallback([&] { closed.set_value(); });
++    mStreamer->startStream();
++
++    auto started = mService.mStreamStartedPromise.get_future();
++    ASSERT_EQ(started.wait_for(std::chrono::seconds(5)),
++              std::future_status::ready);
++
++    mService.endStream();
++    EXPECT_EQ(closedFuture.wait_for(std::chrono::seconds(5)),
++              std::future_status::ready);
++    mStreamer->stopStream();
++}
++
++TEST_F(SharedStreamEmulatorTest, StreamClosedCallbackNotInvokedOnStopStream) {
++    mStreamer = std::make_unique<SharedStreamEmulator>(
++            "test_handle", nullptr, 1920, 1080,
++            StreamTransport::MMAP, mClient);
++    std::atomic<int> closedCalls{0};
++    mStreamer->setStreamClosedCallback([&] { ++closedCalls; });
++    mStreamer->startStream();
++
++    auto started = mService.mStreamStartedPromise.get_future();
++    ASSERT_EQ(started.wait_for(std::chrono::seconds(5)),
++              std::future_status::ready);
++
++    mStreamer->stopStream();
++    EXPECT_EQ(0, closedCalls.load());
++}
++
+ }  // namespace
+-- 
+2.55.0.windows.3
+
