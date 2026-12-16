@@ -224,17 +224,17 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         } else { throw "unexpected gh $args" }
     }
     $got = Find-Issues @()
-    Check ($got[0].Kind -eq 'keep' -and -not $got[0].Prs -and $got[0].Note -match 'incoming/windows-keymap-sequence-drag') 'keep #483 despite a notes-only PR'
-    Check ($got[1].Kind -eq 'keep' -and $got[1].Note -match 'incoming/windows-socket-inheritance') 'keep #535 with unshipped tests'
+    Check ($got[0].Kind -eq 'hold' -and -not $got[0].Prs -and $got[0].Note -match 'incoming/windows-keymap-sequence-drag') 'hold #483 despite a notes-only PR'
+    Check ($got[1].Kind -eq 'hold' -and $got[1].Note -match 'incoming/windows-socket-inheritance') 'hold #535 with unshipped tests'
     Check ($got[2].Kind -eq 'close' -and $got[2].Prs -join ',' -eq 'ModAVD#564') 'a shipped script on the second page counts'
     Check ($got[3].Kind -eq 'close' -and $got[3].Prs -join ',' -eq 'ModAVD#564') 'only the shipped PR counts for a shared issue'
-    Check ($got[4].Kind -eq 'keep' -and $got[4].Note -match 'incoming/windows-keymap-sequence-drag、incoming/windows-socket-inheritance') 'name both held topics'
+    Check ($got[4].Kind -eq 'hold' -and $got[4].Note -match 'incoming/windows-keymap-sequence-drag、incoming/windows-socket-inheritance') 'name both held topics'
     Check ($got[5].Kind -eq 'close' -and $got[5].Note -eq 'manual') 'IssuesFile takes precedence'
     $IssuesFile = ''
     $IssueNumbers = @('535')
     $KeepIncoming = @('windows-socket-inheritance')
     $got = Find-Issues @()
-    Check ($got[0].Kind -eq 'keep') 'a single KeepIncoming topic reaches the classifier as one argument'
+    Check ($got[0].Kind -eq 'hold') 'a single KeepIncoming topic reaches the classifier as one argument'
     $KeepIncoming = @()
     $got = Find-Issues @()
     Check ($got[0].Kind -eq 'close' -and $got[0].Prs -join ',' -eq 'ModAVD#563') 'without KeepIncoming the same PR counts'

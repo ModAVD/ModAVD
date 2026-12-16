@@ -1037,8 +1037,9 @@ function Find-Issues([object[]]$sources) {
         if ($kept) {
             $topics = ($kept | Sort-Object -Unique | ForEach-Object { "incoming/$_" }) -join '、'
             $reason = "修复所需的补丁还留在 $topics，未随 ModAVD $Version 发布，等对应引擎重编后再关。"
-            $out += , @{ Issue = $n; Prs = @(); Kind = 'keep'; Note = $reason }
-            Note "#$n（keep）：$reason"; continue
+            # hold：不评论、留着 0-pending-release，下一版再核（keep 会去掉标签，下一版就扫不到了）
+            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
+            Note "#$n（hold）：$reason"; continue
         }
         if ($patchText -match "ModAVD/ModAVD#$n(?!\d)") {
             $out += , @{ Issue = $n; Prs = @(); Kind = $kind; Note = "修改是模拟器源码补丁（没有 PR），随 $Version 重编的模拟器一起发。" }
@@ -1047,7 +1048,7 @@ function Find-Issues([object[]]$sources) {
         $missing += "#$n $($issue.title)"
     }
     if ($missing) {
-        Stop-Chain "这几个 issue 找不到修它的 PR，也不在新补丁的提交说明里：$($missing -join '；')。写进 -IssuesFile（Kind = 'close' 写 Prs，或者 'keep' 这一版不关）再跑"
+        Stop-Chain "这几个 issue 找不到修它的 PR，也不在新补丁的提交说明里：$($missing -join '；')。写进 -IssuesFile（Kind = 'close' 写 Prs；这一版只修了一部分用 'keep'，评论、不关、去标签；修复还没进这一版用 'hold'，不评论、留标签下一版再核）再跑"
     }
     , $out
 }
