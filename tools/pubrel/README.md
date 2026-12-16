@@ -154,7 +154,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.
 
 - 回放仓库都在 `SrcRoot` 下，和经典的一样是没有 remote 的完整克隆（不是浅克隆）：`goldfish\`（基线提交要在）、`qemu11\`（QEMU 11 的提交要先取进来）。构建时的源码树在 `NextSrc`（本机配置，例如 `E:\next\aosp`），goldfish 在它下面的 `hardware\generic\goldfish`；不带新引擎时不要求这个键。
 - 分支和标签：goldfish 用经典的名字 `release/<X>.<Y>`、`v<版本>`；QEMU 11 在 `ModAVDQemu` 里是 `next/release/<X>.<Y>`、`next-v<版本>`（仓库的默认分支不动）。goldfish 有补丁、QEMU 11 没有；gfxstream 没有补丁，不建仓库，只在清单和来源说明里记上游提交。
-- 沿用旧成品：小版本不重编新引擎时，成品标记里的版本可以小于整包版本。它记在 `BASE.md` 新引擎版本表的「编成品的版本」和「成品 SHA-256」两列；下一版沿用时这两列照抄，补丁系列变了就得重编。
+- 新引擎单独记版本。只重编新引擎时，`-Build` 仍给经典引擎的构建号，`build-next.ps1 -Version` 给这一版的整包版本。`BASE.md` 新引擎版本表按「编成品的版本」查找，新编时在表头下加一行。沿用旧成品时，标记版本和成品 SHA-256 要和原行一致，历史行保持原样。补丁系列变了就得重编。
 - 发布清单（`Write-Plan`）多出来的键：`Sources` 里 goldfish 的 `New`（第一次发，`Prev` 为空）、QEMU 11 的 `Upstream`、`Branch`、`Tag`、`PrevBranch`（上一版的 `next/release` 分支）；`NextEngine = @{ Version; Sha256 }`（版本是标记里的，可能是沿用的旧版本）；`Window = @{ Sha256 }`（包里带 `fishtank.exe` 时）。
 
 ### 冻结：组件版本（chain-components.ps1）
