@@ -660,6 +660,15 @@ function Open-ReleaseWorktree {
     if ($branch -ne $RelBranch) { Stop-Chain "$Wt 不在 $RelBranch 上（在 $branch）" }
     if ($up -and -not $ModavdBase -and -not (Test-Ancestor $Wt $up 'HEAD')) {
         Note "upstream 的 $ReleaseBranch 前进了，并进 $RelBranch"
+        # 先在旧 HEAD 上核对：release.ps1 上一轮留下的 manifests/、incoming/ 中途产物只能对着合并前的摘要认出来，
+        # 合并以后再核就对不上、回退合并也绕回来。认得出的先还原，还核不上就在合并前停下。
+        $pk = $State.stages.package
+        if ($pk -and $pk.data -and $pk.data.worktree -and -not (Test-PackageWorktree $pk)) {
+            Restore-PackageDirs $pk | Out-Null
+            if (-not (Test-PackageWorktree $pk)) {
+                Stop-Chain "$Wt 有记下的工作树摘要以外的改动，没有并上游 $ReleaseBranch：核对后再跑；如果只是 release.ps1 留下的 manifests/、incoming/ 中途产物，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming 还原"
+            }
+        }
         $before = "$(Invoke-Git $Wt rev-parse HEAD)".Trim()
         & $GitExe -C $Wt merge -q --no-edit "refs/remotes/upstream/$ReleaseBranch"
         if ($LASTEXITCODE) { & $GitExe -C $Wt merge --abort; Stop-Chain "把 upstream 的 $ReleaseBranch 并进 $RelBranch 有冲突：在 $Wt 里自己并好再跑" }

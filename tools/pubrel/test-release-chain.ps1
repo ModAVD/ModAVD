@@ -291,12 +291,41 @@ Write-Host '== Resume after the release branch moves'
     Open-ReleaseWorktree
     $pk = $State.stages.package
     Check ((Test-PackageWorktree $pk) -and $pk.data.repack) 'an upstream merge re-keys the package summary and invalidates the package'
-    # 再记一次摘要，然后加一个没记下的改动：合并照做，但核不上就停
+    # 再记一次摘要，然后加一个没记下的改动：核不上就在合并前停，HEAD 不动
     Done 'package' @{ fingerprint = 'fp'; output = (Join-Path $OwnRoot 'merge-out'); worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) }
     Write-Lf (Join-Path $Wt 'extra.txt') 'extra'
     Add-Commit $Repository 'c.txt' "three`n" 'upstream moves again' | Out-Null
     Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
-    Check-Throws { Open-ReleaseWorktree } '工作树改动和记下的摘要对不上' 'an extra change is not blessed by the merge'
+    $before = Invoke-Git $Wt rev-parse HEAD
+    Check-Throws { Open-ReleaseWorktree } '摘要以外的改动' 'an extra change is not blessed by the merge'
+    Check ((Invoke-Git $Wt rev-parse HEAD) -ceq $before) 'nothing is merged while the worktree does not match'
+    Remove-Item -LiteralPath (Join-Path $Wt 'extra.txt')
+
+    # 同一轮里两件事都有：重打到一半失败（新清单写出、收掉的 topic 已 git rm），上游发版分支又前进了。
+    # 先在旧 HEAD 上认出并还原中途产物，再并上游、按新 HEAD 重记摘要；不会停在合并后的摘要核对上。
+    Invoke-Git $Wt reset -q --hard
+    Add-Commit $Wt 'manifests/manifest-test.xml' 'old' 'manifest' | Out-Null
+    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    $out = Join-Path $OwnRoot 'merge-out2'
+    foreach ($dir in 'source', 'logs') { New-Item -ItemType Directory -Force (Join-Path $out $dir) | Out-Null }
+    Write-Lf (Join-Path $out 'source/manifest-test.xml') 'generated'
+    Write-Lf (Join-Path $out 'logs/incoming.json') '[{"topic":"topic","patch":"a.patch"}]'
+    Done 'package' @{ fingerprint = 'fp'; output = $out; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) }
+    Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
+    Invoke-Git $Wt rm -q -r -- incoming/topic
+    $before = Invoke-Git $Wt rev-parse HEAD
+    $up = Add-Commit $Repository 'd.txt' "four`n" 'upstream moves while packaging failed'
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Open-ReleaseWorktree
+    $pk = $State.stages.package
+    Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -cmatch "^[0-9a-f]{40} $before $up$") 'merged upstream after restoring the leftovers'
+    Check (-not (Invoke-Git $Wt status --porcelain) -and
+        (Get-Content -LiteralPath (Join-Path $Wt 'manifests/manifest-test.xml') -Raw) -ceq 'old' -and
+        (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic/a.patch'))) 'leftovers restored on the old HEAD'
+    Check ((Test-PackageWorktree $pk) -and $pk.data.repack) 'summary re-keyed on the merged HEAD, package invalidated'
+    $merged = Invoke-Git $Wt rev-parse HEAD
+    Open-ReleaseWorktree
+    Check ((Test-PackageWorktree $pk) -and (Invoke-Git $Wt rev-parse HEAD) -ceq $merged) 'running again goes straight through'
 }
 
 # ================= 跑主流程的第 4、5 步（包括两处 -Until），不运行其他阶段。
