@@ -3541,11 +3541,12 @@ class ReleaseChecks(unittest.TestCase):
         commit(extras, {"changelog.d/README.md": "怎么写", **cmake("0.3.1")}, "0.3.1", tag="v0.3.1")
         commit(extras, {"changelog.d/c.fix.md": "截图库修的\nFixed in the capture library"}, "截图库 (#12)")
         git(extras, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
-        # ModAVDHostIME writes no version and is at 1.0.x, above 0.44.0; already tagged at the head of its branch
+        # The IME moved from standalone v1.0.0 to aligned releases. Its branch head is already tagged.
         ime = root / "ime"
         commit(ime, {"changelog.d/README.md": "怎么写", "changelog.d/d.feat.md": "输入法加的\nAdded in the IME"}, "1.0.0 (#1)",
                tag="v1.0.0")
-        commit(ime, {"changelog.d/e.fix.md": "输入法修的\nFixed in the IME"}, "输入法 (#13)", tag="v1.0.1")
+        commit(ime, {"changelog.d/e.fix.md": "输入法修的\nFixed in the IME",
+                     release.IME_MANIFEST: '<manifest android:versionName="0.44.0"/>'}, "输入法 (#13)", tag="v0.44.0")
         git(ime, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
 
         log = root / "changelog.json"
@@ -3584,6 +3585,30 @@ class ReleaseChecks(unittest.TestCase):
         git(emu, "tag", "v0.45.0", "HEAD~1")
         with self.assertRaisesRegex(ValueError, r"v0\.45\.0 比上一版 v0\.44\.0 新"):
             release.new_fragments(emu, "HEAD", "", "0.44.1")
+
+    def test_collect_reused_and_rebuilt_ime(self):
+        root = self.folder()
+        repo, ime, log = root / "repo", root / "ime", root / "changelog.json"
+        self.commit_files(repo, {"changelog.d/main.fix.md": "主包修复\nPackage fix".encode()})
+        self.commit_files(ime, {release.IME_MANIFEST: b'<manifest android:versionName="0.51.0"/>',
+                                "changelog.d/576-next-ime.feat.md": "旧输入法条目\nOld IME item".encode()}, "v0.51.0")
+        release.save(log, [])
+        args = SimpleNamespace(build="0.51", version="0.51.1", changelog=str(log), repository=repo, ime_repo=ime,
+                               release_branch="release/0.51", note=[], note_en=[], min_automas="5.9.0-beta.1")
+
+        def collect():
+            release.git(ime, "update-ref", "refs/remotes/upstream/release/0.51", "HEAD")
+            with contextlib.redirect_stdout(io.StringIO()):
+                release.collect_command(args)
+            return release.load(log)[0]["changes"]
+
+        self.assertEqual(collect(), {"修复": ["主包修复"]})
+        self.commit_files(ime, {release.IME_MANIFEST: b'<manifest android:versionName="0.51.1"/>',
+                                "changelog.d/new.feat.md": "新输入法条目\nNew IME item".encode()})
+        expected = {"修复": ["主包修复"], "新增": ["新输入法条目"]}
+        self.assertEqual(collect(), expected)
+        release.git(ime, "tag", "v0.51.1")
+        self.assertEqual(collect(), expected)
 
     def test_component_takes_the_release_version(self):
         """A component rebuilt for a release takes the release's version, and its release page only points at the
@@ -4046,6 +4071,7 @@ class ChainRelease(unittest.TestCase):
         root = self.folder()
         sdk = root / "sdk"
         (sdk).mkdir()
+        (root / "rules.json").write_bytes(b"{}")
         (sdk / "build-info.json").write_text("{}", encoding="utf-8")
         for rel, data in {"lic/LICENSES/AGPL-3.0.txt": b"agpl\n", "lic/LICENSES/NOTICE.txt": b"notice\n",
                           "base/SHA256SUMS-sources.txt": b"sums\n"}.items():
@@ -4054,6 +4080,7 @@ class ChainRelease(unittest.TestCase):
         text = self.ps_functions("release-chain.ps1", "Sha", "Get-TreeHash", "Get-PackageFingerprint") + f"""
 $Utf8 = [Text.UTF8Encoding]::new($false); $BuildFull = '0.50.0'; $Version = '0.50.0'; $Sdk = '{sdk}'; $Wt = 'wt'
 $Components = [ordered]@{{ manager = @{{ Repo = 'm' }} }}; $KernelsuRepo = 'k'; $InstallerApk = ''; $CommunityManager = ''
+$PrivateRules = '{root / "rules.json"}'
 $LicensePackage = '{root / "lic"}'; $Baseline = '{root / "base"}'
 function Try-Git {{ '' }}
 function Get-LatestTag {{ 'v0.49.0' }}
@@ -4097,7 +4124,7 @@ Show 'unset'
         series = wt / "patches/series.json"
         rules = root / "rules.json"
         rules.write_text('{"rules": {}}\n', encoding="utf-8")
-        text = self.ps_functions("release-chain.ps1", "Sha", "Get-NextSeriesKey", "Get-PackageFingerprint") + f"""
+        text = self.ps_functions("release-chain.ps1", "Sha", "Get-TreeHash", "Get-NextSeriesKey", "Get-PackageFingerprint") + f"""
 $Utf8 = [Text.UTF8Encoding]::new($false); $BuildFull = '0.50.0'; $Version = '0.50.0'; $Sdk = '{sdk}'; $Wt = '{wt}'
 $Components = [ordered]@{{ manager = @{{ Repo = 'm' }} }}; $KernelsuRepo = 'k'; $InstallerApk = ''; $CommunityManager = ''
 $LicensePackage = ''; $Baseline = ''; $PrivateRules = '{rules}'; $NextEngine = ''; $NextEngineManifest = ''
@@ -4113,10 +4140,13 @@ function WriteSeries([string]$count, [string]$tree) {{
 }}
 Show 'none'
 Show 'none-again'
-# inputs outside this PR's optional parts do not move the fingerprint: another SDK file (not the window
-# program) and the privacy rules file are not inputs, as on mainline
-[IO.File]::WriteAllText('{sdk / "emulator/other.bin"}', 'other')
+$other = '{sdk / "emulator/other.bin"}'
+[IO.File]::WriteAllText($other, 'first')
 Show 'sdk-other'
+$stamp = [IO.File]::GetLastWriteTimeUtc($other)
+[IO.File]::WriteAllText($other, 'other')
+[IO.File]::SetLastWriteTimeUtc($other, $stamp)
+Show 'sdk-changed'
 [IO.File]::WriteAllText('{rules}', '{{"rules": {{"x": 1}}}}')
 Show 'rules-edited'
 [IO.File]::WriteAllText('{window}', 'window')
@@ -4149,7 +4179,7 @@ Show 'no-engine-after-series'
 """
         code, out = self.pwsh_script(text)
         self.assertEqual(code, 0, out)
-        names = ("none", "none-again", "sdk-other", "rules-edited", "window", "window-changed", "window-removed",
+        names = ("none", "none-again", "sdk-other", "sdk-changed", "rules-edited", "window", "window-changed", "window-removed",
                  "engine", "offline", "offline-changed", "series-patch", "series-tree", "series-back", "engine-changed", "manifest-changed",
                  "no-engine-after-series")
         rows = {p[0]: p for p in (line.split() for line in out.splitlines())
@@ -4157,12 +4187,11 @@ Show 'no-engine-after-series'
         self.assertEqual(sorted(rows), sorted(names), out)
         fp = {k: v[1] for k, v in rows.items()}
         self.assertEqual(fp["none"], fp["none-again"])
-        self.assertEqual(fp["none"], fp["sdk-other"])
-        self.assertEqual(fp["none"], fp["rules-edited"])
-        self.assertEqual(fp["none"], fp["window-removed"])
-        self.assertEqual(fp["none"], fp["no-engine-after-series"])
-        self.assertEqual(len({fp["none"], fp["window"], fp["window-changed"]}), 3, out)
-        self.assertEqual(len({fp["none"], fp["engine"], fp["engine-changed"], fp["manifest-changed"]}), 4, out)
+        self.assertEqual(len({fp["none"], fp["sdk-other"], fp["sdk-changed"], fp["rules-edited"]}), 4, out)
+        self.assertEqual(fp["rules-edited"], fp["window-removed"])
+        self.assertEqual(fp["rules-edited"], fp["no-engine-after-series"])
+        self.assertEqual(len({fp["rules-edited"], fp["window"], fp["window-changed"]}), 3, out)
+        self.assertEqual(len({fp["rules-edited"], fp["engine"], fp["engine-changed"], fp["manifest-changed"]}), 4, out)
         self.assertEqual(len({fp["engine"], fp["offline"], fp["offline-changed"]}), 3, out)
         self.assertEqual(fp["engine"], fp["series-back"])
         self.assertNotEqual(fp["engine"], fp["series-patch"], out)
@@ -4207,7 +4236,7 @@ Show 'no-engine-after-series'
 $Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $NextEngine = '{root / "engine.zip"}'; $NextEngineManifest = '{manifest}'
 $Python = '{sys.executable}'; $Tool = '{HERE / "release_tools.py"}'
 function Note([string]$m) {{ Write-Host "NOTE $m" }}
-function Try-Git {{ '' }}
+function Test-PackageWorktree {{ $true }}
 $pk = @{{ data = @{{ fingerprint = 'fp' }} }}; $fp = @{{ hash = 'fp' }}
 "match $(Test-PackageReuse $pk $fp)"
 "again $(Test-PackageReuse $pk $fp)"
@@ -4246,51 +4275,61 @@ $fp = @{{ hash = 'fp' }}
         self.assertIn("match True", got)
 
     @unittest.skipUnless(PWSH, "needs pwsh")
-    def test_package_reuse_without_optional_parts_matches_main(self):
-        """Without the new engine and the window program, reuse is mainline's decision: the same fingerprint,
-        output marker and main ZIP reuse the package, whatever else the worktree has. In particular, after the
-        release-commit stage has dropped patches/ and release/ into the worktree (and said to fill the
-        placeholders without committing), running the same command again reuses, as on mainline."""
+    def test_package_reuse_only_accepts_recorded_outputs(self):
         root = self.folder()
-        out = root / "out"
+        out, wt = root / "out", root / "wt"
         out.mkdir()
-        (out / ".modavd-release.json").write_text("{}", encoding="utf-8")
+        (out / ".modavd-release.json").write_bytes(b"{}")
         (out / "ModAVD-0.50.0-win-x64.zip").write_bytes(b"old package")
-        wt = root / "wt"
-        wt.mkdir()
-        text = self.ps_functions("release-chain.ps1", "Test-PackageReuse") + f"""
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $NextEngine = ''; $NextEngineManifest = ''
-$Python = '{sys.executable}'; $Tool = '{HERE / "release_tools.py"}'
-function Note([string]$m) {{ Write-Host "NOTE $m" }}
-$script:dirty = ''
-function Try-Git {{ if ($script:dirty) {{ $script:dirty }} }}
-# mainline's reuse condition (release-chain.ps1 before this PR): fingerprint, marker and main ZIP
-function Main($pk, $fp) {{
-    [bool]($pk -and $pk.data -and $pk.data.fingerprint -eq $fp.hash -and
-        (Test-Path -LiteralPath (Join-Path $Output '.modavd-release.json')) -and
-        (Test-Path -LiteralPath (Join-Path $Output "ModAVD-$Version-win-x64.zip")))
-}}
+        self.commit_files(wt, {"patches/BASE.md": b"old", "tools/example": b"old",
+                               "manifests/a.xml": b"old", "incoming/a/1.patch": b"old"})
+        (wt / "release").mkdir()
+        (root / "logs").mkdir()
+        text = self.ps_functions("release-chain.ps1", "Test-PackageReuse", "Test-PackageWorktree", "Get-PackageWorktreeKey",
+                                 "Invoke-Git", "Sha", "Invoke-Package", "Test-Privacy", "Stop-Chain") + f"""
+$ErrorActionPreference = 'Stop'
+$Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $WorkRoot = $OutputRoot = $Scanner = '{root}'
+$GitExe = 'git'; $Utf8 = [Text.UTF8Encoding]::new($false)
+$PrivateRules = '{root / "chosen rules.json"}'
+$calls = @{{}}
+$Python = {{ $calls.outer = $args[5] }}
+$PwshExe = {{ $calls.inner = $args[$args.IndexOf('-PrivateRules') + 1] }}
 $pk = @{{ data = @{{ fingerprint = 'fp' }} }}; $fp = @{{ hash = 'fp' }}
-foreach ($d in @('', ' M patches/BASE.md', ' M release/0.50.0.md', ' M tools/pubrel/release_tools.py', '?? incoming/x')) {{
-    $script:dirty = $d
-    $name = if ($d) {{ $d }} else {{ 'clean' }}
-    "$name main=$(Main $pk $fp) branch=$(Test-PackageReuse $pk $fp)"
-}}
-$script:dirty = ''
-$fp = @{{ hash = 'other' }}
-"changed main=$(Main $pk $fp) branch=$(Test-PackageReuse $pk $fp)"
+$State = @{{ stages = @{{ package = $pk }} }}
+$LASTEXITCODE = 0
+Test-Privacy @('body')
+Invoke-Package @{{}} | Out-Null
+"rules $($calls.outer -ceq $PrivateRules -and $calls.inner -ceq $PrivateRules)"
+"clean $(Test-PackageReuse $pk $fp)"
+[IO.File]::WriteAllText('{wt / "manifests/a.xml"}', 'generated')
+Invoke-Git $Wt rm -q -- incoming/a/1.patch
+"unrecorded $(Test-PackageReuse $pk $fp)"
+$pk.data.worktree = Get-PackageWorktreeKey $false
+"generated $(Test-PackageReuse $pk $fp)"
+[IO.File]::WriteAllText('{wt / "manifests/a.xml"}', 'edited')
+"edited $(Test-PackageReuse $pk $fp)"
+try {{ Invoke-Package @{{}} | Out-Null }} catch {{ "preserved $([IO.File]::ReadAllText('{wt / "manifests/a.xml"}') -eq 'edited')" }}
+Invoke-Git $Wt restore --staged --worktree -- manifests incoming
+[IO.File]::WriteAllText('{wt / "patches/BASE.md"}', 'placeholder')
+[IO.File]::WriteAllText('{wt / "release/0.50.0.md"}', 'notes')
+$pk.data.filling = $true
+$pk.data.worktree = Get-PackageWorktreeKey $true
+[IO.File]::WriteAllText('{wt / "patches/BASE.md"}', 'filled')
+"resume $(Test-PackageReuse $pk $fp)"
+[IO.File]::WriteAllText('{wt / "release/other.md"}', 'other')
+"extra $(Test-PackageReuse $pk $fp)"
+Remove-Item -LiteralPath '{wt / "release/other.md"}'
+[IO.File]::WriteAllText('{wt / "tools/example"}', 'changed')
+"dirty $(Test-PackageReuse $pk $fp)"
+Invoke-Git $Wt add -- tools/example
+"staged $(Test-PackageReuse $pk $fp)"
 """
-        code, out_text = self.pwsh_script(text)
-        self.assertEqual(code, 0, out_text)
-        rows = [line for line in out_text.splitlines() if " main=" in line]
-        self.assertEqual(len(rows), 6, out_text)
-        for line in rows:
-            main, branch = re.search(r" main=(\w+) branch=(\w+)$", line).groups()
-            self.assertEqual(branch, main, line)
-        self.assertIn(" M patches/BASE.md main=True branch=True", out_text)
-        self.assertIn(" M release/0.50.0.md main=True branch=True", out_text)
-        self.assertIn("changed main=False branch=False", out_text)
+        code, result = self.pwsh_script(text)
+        self.assertEqual(code, 0, result)
+        for name in ("rules", "clean", "generated", "preserved", "resume"):
+            self.assertIn(name + " True", result.splitlines(), result)
+        for name in ("unrecorded", "edited", "extra", "dirty", "staged"):
+            self.assertIn(name + " False", result.splitlines(), result)
 
     def chain_env(self, root, extra=""):
         config = root / "local.psd1"

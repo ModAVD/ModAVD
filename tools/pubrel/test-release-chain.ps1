@@ -34,6 +34,7 @@ $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
+    'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
     'Get-PatchExport', 'Find-Issues', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextDir')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
@@ -89,13 +90,23 @@ Write-Host '== MinorReason'
     function Invoke-Git {}
     function Try-Git {}
     function Get-LatestTag { 'v0.51.1' }
-    function Sha([string]$f) { (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash }
+    $PrivateRules = Join-Path $WorkRoot 'selected rules.json'
+    [IO.File]::WriteAllText($PrivateRules, '{}')
+    $engine = Join-Path $Sdk 'emulator/lib/example.dll'
+    New-Item -ItemType Directory -Force (Split-Path $engine -Parent) | Out-Null
+    [IO.File]::WriteAllText($engine, 'first')
     $calls = @{}
     $PwshExe = { $calls[(Split-Path $args[2] -Leaf)] = $args }
     $LASTEXITCODE = 0
     $MinorReason = '新引擎改用 Google Play 正式版系统镜像'
     Invoke-Components $PSScriptRoot
+    $Scanner = $WorkRoot
+    $Python = { $calls.scan = $args[5] }
+    Test-Privacy @('body')
     Invoke-Package $files
+    $argv = $calls['release.ps1']
+    Check ($calls.scan -ceq $PrivateRules -and $argv.Contains('-PrivateRules') -and
+        $argv[$argv.IndexOf('-PrivateRules') + 1] -ceq $PrivateRules) 'outer scan and release.ps1 use the selected rules file'
     foreach ($name in 'chain-components.ps1', 'release.ps1') {
         $argv = $calls[$name]
         Check ($argv -and $argv.Contains('-MinorReason') -and $argv[$argv.IndexOf('-MinorReason') + 1] -ceq $MinorReason) "$name receives the reason as one argument"
@@ -109,10 +120,103 @@ Write-Host '== MinorReason'
     New-Item -ItemType Directory -Path $Output | Out-Null
     New-Item -ItemType File -Path (Join-Path $Output '.modavd-release.json'), (Join-Path $Output "ModAVD-$Version-win-x64.zip") | Out-Null
     Check (Test-PackageReuse $pk (Get-PackageFingerprint $files)) 'same reason reuses the package'
+    $stamp = [IO.File]::GetLastWriteTimeUtc($engine)
+    [IO.File]::WriteAllText($engine, 'other')
+    [IO.File]::SetLastWriteTimeUtc($engine, $stamp)
+    $changed = Get-PackageFingerprint $files
+    Check ($changed.hash -ne $fp.hash -and -not (Test-PackageReuse $pk $changed)) 'same size and time, changed SDK content requires repackaging'
+    [IO.File]::WriteAllText($engine, 'first')
+    [IO.File]::WriteAllText($PrivateRules, '{"rules":{}}')
+    $changed = Get-PackageFingerprint $files
+    Check ($changed.hash -ne $fp.hash -and -not (Test-PackageReuse $pk $changed)) 'new rules at the same path require repackaging'
+    Invoke-Package $files
+    Check ($calls['release.ps1'].Contains('-NoPrivacyCache')) 'a rules change forces a full scan'
+    [IO.File]::WriteAllText($PrivateRules, '{}')
     $MinorReason = '改动理由'
     Check (-not (Test-PackageReuse $pk (Get-PackageFingerprint $files))) 'changed reason requires repackaging'
     $MinorReason = ''
     Check (-not (Test-PackageReuse $pk (Get-PackageFingerprint $files))) 'cleared reason requires repackaging'
+}
+
+# ================= 用临时仓库走一遍组包产物、填写占位符和续跑
+Write-Host '== Package resume'
+& {
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $Version = '0.51.1'; $prevTag = 'v0.51.0'; $Placeholder = '发布前填写'
+    $Wt = $Repository = New-Repo (Join-Path $OwnRoot 'resume')
+    $Output = Join-Path $OwnRoot 'bundle'
+    $StatePath = Join-Path $OwnRoot 'resume.json'
+    $State = @{ stages = @{} }
+    Add-Commit $Wt 'patches/BASE.md' 'old' 'base' | Out-Null
+    Add-Commit $Wt 'patches/series.json' '[]' 'series' | Out-Null
+    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    Invoke-Git $Wt tag $prevTag
+    foreach ($dir in 'logs', 'patches/qemu/new', 'source') {
+        New-Item -ItemType Directory -Force (Join-Path $Output $dir) | Out-Null
+    }
+    Write-Lf (Join-Path $Output 'logs/patch-dirs.json') '{"qemu":{"dir":"qemu/new"}}'
+    Write-Lf (Join-Path $Output 'patches/BASE.md') '`qemu/new` 发布前填写'
+    Write-Lf (Join-Path $Output 'patches/series.json') '[{"dir":"qemu/new"}]'
+    foreach ($file in '.modavd-release.json', "ModAVD-$Version-win-x64.zip", 'patches/qemu/new/1.patch',
+            'release-notes.md', 'SHA256SUMS.txt', 'release-assets.json', 'source/SHA256SUMS.txt') {
+        Write-Lf (Join-Path $Output $file) 'generated'
+    }
+    $PwshExe = { Write-Lf (Join-Path $Wt "release/$Version.issues.json") '[]' }
+    $fp = @{ hash = 'fp' }
+    Invoke-Git $Wt rm -q -- incoming/topic/a.patch
+    New-Item -ItemType Directory (Join-Path $Wt 'manifests') | Out-Null
+    Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'manifest'
+    Done 'package' @{ fingerprint = $fp.hash; worktree = Get-PackageWorktreeKey $false }
+    Check (Test-PackageReuse $State.stages.package $fp) 'manifest and staged incoming deletion from packaging can resume'
+    Check-Throws { Write-ReleaseCommits } '发布前填写' 'stop at the placeholder'
+    $State = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable
+    $pk = $State.stages.package
+    Write-Lf (Join-Path $Wt 'patches/BASE.md') '`qemu/new` filled'
+    Check (Test-PackageReuse $pk $fp) 'resume with generated patches and release notes after filling BASE.md'
+    $WorkRoot = $OutputRoot = $Output
+    $releasePr = $PwshExe
+    $PwshExe = { Write-Lf (Join-Path $Output 'repacked') 'yes' }
+    Invoke-Package @{}
+    Check ((Test-Path -LiteralPath (Join-Path $Output 'repacked')) -and (Test-PackageReuse $pk $fp) -and
+        (Get-Content -LiteralPath (Join-Path $Wt 'patches/BASE.md')).Contains('filled')) 'repackaging keeps the filled BASE.md'
+    $PwshExe = $releasePr
+    foreach ($file in 'unrelated', 'patches/other.patch', 'release/older.md', 'manifests/other.xml') {
+        $path = Join-Path $Wt $file
+        Write-Lf $path 'extra'
+        Check (-not (Test-PackageReuse $pk $fp)) "reject unrecorded $file"
+        Remove-Item -LiteralPath $path
+    }
+    $notes = Join-Path $Wt "release/$Version.md"
+    Write-Lf $notes 'edited'
+    Check (-not (Test-PackageReuse $pk $fp)) 'reject changed release notes'
+    Write-Lf $notes 'generated'
+    Write-ReleaseCommits
+    Check ((Test-PackageReuse $pk $fp) -and -not (Invoke-Git $Wt status --porcelain)) 'clean after release commits'
+}
+
+# ================= 同一条发版分支上先沿用、再重发宿主输入法
+Write-Host '== Changelog'
+& {
+    $repo = New-Repo (Join-Path $OwnRoot 'notes')
+    $ime = New-Repo (Join-Path $OwnRoot 'ime')
+    $log = Join-Path $OwnRoot 'changelog.json'
+    [IO.File]::WriteAllText($log, '[]')
+    Add-Commit $repo 'changelog.d/main.fix.md' "主包修复`nPackage fix" 'main' | Out-Null
+    Add-Commit $ime 'changelog.d/576-next-ime.feat.md' "旧条目`nOld item" 'old (#38)' | Out-Null
+    Add-Commit $ime 'ime/AndroidManifest.xml' '<manifest android:versionName="0.51.0"/>' 'old release' | Out-Null
+    Invoke-Git $ime tag v0.51.0
+    foreach ($rebuilt in $false, $true) {
+        if ($rebuilt) {
+            Add-Commit $ime 'changelog.d/new.feat.md' "新条目`nNew item" 'new (#39)' | Out-Null
+            Add-Commit $ime 'ime/AndroidManifest.xml' '<manifest android:versionName="0.51.1"/>' 'new release' | Out-Null
+        }
+        Invoke-Git $ime update-ref refs/remotes/upstream/release/0.51 HEAD
+        & python -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') changelog-collect --build 0.51 --version 0.51.1 `
+            --repository $repo --ime-repo $ime --release-branch release/0.51 --changelog $log --min-automas 5.9.0-beta.1 | Out-Null
+        $result = Get-Content -LiteralPath $log -Raw
+        Check ($LASTEXITCODE -eq 0 -and $result.Contains('Package fix') -and -not $result.Contains('Old item') -and
+            $result.Contains('New item') -eq $rebuilt) "only new IME fragments when rebuilt (rebuilt=$rebuilt)"
+    }
 }
 
 # ================= Test-NextEngineShipped

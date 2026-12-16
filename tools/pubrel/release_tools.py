@@ -252,14 +252,15 @@ ENGINE_NEXT_SOURCES_TEXT = """
 # changelog-collect: this version's 更新内容 comes from the changelog.d files of the public repositories (see
 # checks.fragment_item), one item each: the ones a repository has now and did not have at its previous release.
 # (argument with the checkout, GitHub repository, what goes before #N in an item's reference, where the component
-# writes its version: (file, pattern), as its release workflow checks the tag against it; ModAVDHostIME writes none)
+# writes its version: (file, pattern), as its release workflow checks the tag against it)
 RELEASE_REPO = "ModAVD/ModAVD"
 MANAGER_VERSION_FILE = "internal/buildinfo/buildinfo.go"
 MANAGER_VERSION_RE = r'(?m)^(?:var|const)\s+Version\s*=\s*"([^"]+)"'
+IME_VERSION_NAME_RE = r'android:versionName="([^"]*)"'
 FRAGMENT_REPOS = (("repository", "ModAVD", "", None),
                   ("manager_repo", "ModAVDManager", "ModAVD/ModAVDManager", (MANAGER_VERSION_FILE, MANAGER_VERSION_RE)),
                   ("extras_repo", "ModAVDExtras", "ModAVD/ModAVDExtras", (EXTRAS_VERSION_FILE, EXTRAS_VERSION_RE)),
-                  ("ime_repo", "ModAVDHostIME", "ModAVD/ModAVDHostIME", None),
+                  ("ime_repo", "ModAVDHostIME", "ModAVD/ModAVDHostIME", (IME_MANIFEST, IME_VERSION_NAME_RE)),
                   ("kernelsu_repo", "ModAVDKernelSU", "ModAVD/ModAVDKernelSU", None))
 # Next to changelog.json: {"v0.45.0": {"ModAVD": ["262-installer.feat.md"]}}, the changelog.d files a release holds
 # back (the feature is not in that release), by repository name of FRAGMENT_REPOS (ModAVD#354; new_fragments).
@@ -590,7 +591,7 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None):
     held back (the feature is not in it). They stay in changelog.d on the release branch, so merging it back to main
     takes nothing away; this version leaves out the ones held for it, and a file the previous release held counts as
     new now (it was in that release's tree but not in its notes). hold_for: the ModAVD release tag whose held files
-    are left out (default v<version>; the host IME is collected without a version)."""
+    are left out (default v<version>)."""
     held = held or {}
     hold_for = hold_for or ("v" + version if version else None)
     commit = git(repo, "rev-parse", "--verify", "--quiet", commit + "^{commit}")
@@ -701,8 +702,9 @@ def collect_sources(args, version):
     reads: the ModAVD release checkout at HEAD (--repository; default: the checkout these tools are in) as `version`,
     and each component checkout that is given at the head of upstream's --release-branch. A component without that
     branch is not rebuilt for this release and adds nothing; nor does one whose version file says another version
-    there (a component rebuilt for a release takes that release's version, see check_component_versions). The host IME
-    writes no version: its release branch is there only when it is rebuilt, and its version is not known."""
+    there (a component rebuilt for a release takes that release's version, see check_component_versions).
+    A reused branch can still point at the previous tag. Pass the target version to previous_release even
+    when collecting a rebuilt IME, so that only older tags are used as the baseline."""
     sources, branch = [], getattr(args, "release_branch", None)
     for argument, name, prefix, version_file in FRAGMENT_REPOS:
         repo = getattr(args, argument, None)
@@ -1595,7 +1597,6 @@ def component_table(own, version, number, entries, repository=None, aosp=(), mai
 # ModAVDKernelSU writes none: its tag goes on main, and the manager's profile pins the module.
 CHAIN_COMPONENTS = (("manager", "ModAVDManager", MANAGER_VERSION_FILE), ("extras", "ModAVDExtras", EXTRAS_VERSION_FILE),
                     ("ime", "ModAVDHostIME", "ime/AndroidManifest.xml"), ("kernelsu", "ModAVDKernelSU", None))
-IME_VERSION_NAME_RE = r'android:versionName="([^"]*)"'
 
 
 def ime_version_code(version):

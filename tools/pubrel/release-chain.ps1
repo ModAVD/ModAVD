@@ -19,7 +19,7 @@ release-chain.ps1：发版链从「改组件版本号」到「开好 ModAVD 发�
      main 头建）里跑 collect-changelog.ps1（-Note、-NoteEn、-MinAutoMas、-Hold 照传），输入法重签了就把它的哈希钉进
      tools/pubrel/config/components.SHA256SUMS.txt，提交。
   5. package：用这个 worktree 的 release.ps1 打包。输入（worktree 里 package/、bridge/、prefetch/、scripts/、tools/pubrel/ 的树，组件发版
-     分支头，组件产物、SDK、社区版管理器参数）记成指纹：指纹没变、输出还在就不重打；任何一项变了（比如组件发版分支上改了
+     分支头，组件产物、SDK、私有隐私规则、社区版管理器参数）记成指纹：指纹没变、输出还在且没有本轮产物以外的改动就不重打；任何一项变了（比如组件发版分支上改了
      更新说明）自动重打，后面的发版文件跟着重拼。
   6. replay：按这一版的补丁在本机配置 SrcRoot 的三个源码仓库里回放 release/0.<N> 和 tag v<版本>（不推），逐提交核树、作者。
   7. issues：带 0-pending-release 的 issue 逐个找修它的 PR（issue 时间线里引用它、已合的组件和 ModAVD PR，去掉发版 PR），
@@ -116,6 +116,7 @@ $Baseline = Use-Local Baseline $null '-Baseline' -Optional
 $LicensePackage = Use-Local LicensePackage $null '-LicensePackage' -Optional
 $EmuSrc = Use-Local EmuSrc $null '-EmuSrc'
 $PrivateRules = if ($env:MODAVD_PRIVATE_RULES) { $env:MODAVD_PRIVATE_RULES } else { Use-Local PrivateRules $null '-PrivateRules' }
+$PrivateRules = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PrivateRules)
 if (-not $Python) { $Python = $env:MODAVD_PYTHON }
 if (-not $Python) { $Python = Use-Local Python $null '-Python' -Optional }
 if (-not $Python) { $Python = (Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
@@ -703,11 +704,10 @@ function Get-PackageFingerprint($files) {
     # 留在 incoming/ 的主题决定组包时收录哪些、发版提交删哪些
     $in['keep-incoming'] = $KeepIncoming -join ','
     foreach ($p in 'package', 'bridge', 'prefetch', 'scripts', 'tools/pubrel', 'tools/gate') { $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim() }
-    # 桥和启动预读不是 AOSP 编出来的，复用的 SDK 树里可能还是旧的同名文件：按实际内容进指纹（assemble 再对固定的哈希）
-    $payloadDir = Join-Path $Sdk 'emulator\resources\modavd'
-    $in['payload'] = if (Test-Path -LiteralPath $payloadDir) {
-        @(Get-ChildItem -LiteralPath $payloadDir -File | Sort-Object Name | ForEach-Object { "$($_.Name)=$(Sha $_.FullName)" }) -join ';'
-    } else { '' }
+    # 每次读完整棵树，免得同名、等长、保留时间戳的替换漏掉。状态里只存汇总哈希。
+    $tree = Get-TreeHash (Join-Path $Sdk 'emulator')
+    $in['emulator'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($tree)))
+    $in['private-rules'] = Sha $PrivateRules
     foreach ($k in $Components.Keys) {
         $in["${k}:branch"] = "$(Try-Git $Components[$k].Repo rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch")".Trim()
         $in["${k}:tag"] = Get-LatestTag $Components[$k].Repo
@@ -742,19 +742,49 @@ function Get-PackageFingerprint($files) {
     $json = $in | ConvertTo-Json -Compress
     @{ hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($json))).ToLowerInvariant(); inputs = $in }
 }
+# 只在组包完成、停下来填占位符时记下各自留下的改动。空串表示干净，$null 表示有其他改动。
+# 禁用重命名合并，逐个列出未跟踪文件，避免目录名或重命名的另一端掩盖额外改动。
+function Get-PackageWorktreeKey([bool]$filling) {
+    $dirty = @(Invoke-Git $Wt -c core.quotepath=false status --porcelain --no-renames --untracked-files=all)
+    if (-not $dirty) { return '' }
+    # 填占位符期间换了 SDK 或规则也要能重打，这时两步的产物可能同时在工作树里。
+    $allowed = if ($filling) { '^(manifests|patches|release)/' } else { '^manifests/' }
+    $rows = foreach ($line in $dirty) {
+        $path = $line.Substring(3)
+        $status = $line.Substring(0, 2)
+        if ($status -ceq 'D ' -and $path -cmatch '^incoming/') { $line; continue }
+        if ($status -cnotin ' M', '??' -or $path -cnotmatch $allowed) { return $null }
+        # 只有提示过要填的 BASE.md 可以在同一轮续跑时编辑。
+        if ($filling -and $path -ceq 'patches/BASE.md') { $line; continue }
+        $file = Join-Path $Wt $path
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $null }
+        "$line=$(Sha $file)"
+    }
+    $text = "$(Invoke-Git $Wt rev-parse HEAD)" + "`n" + ($rows -join "`n")
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($text)))
+}
+function Test-PackageWorktree($pk) {
+    $key = Get-PackageWorktreeKey ([bool]$pk.data.filling)
+    $null -ne $key -and $key -ceq [string]$pk.data.worktree
+}
 function Invoke-Package($files) {
-    # release.ps1 往 worktree 里写的只有 manifests/ 和收录的 incoming/：上一轮没提交的这两样先还原，免得它看到半截状态
-    $dirty = @(Invoke-Git $Wt status --porcelain)
-    $other = @($dirty | Where-Object { $_.Substring(3).Trim('"') -notmatch '^(manifests|incoming)/' })
-    if ($other) { Stop-Chain "$Wt 有没提交的改动，要重打包先提交或还原：$($other -join '；')" }
-    foreach ($p in 'manifests', 'incoming') {
-        if (Try-Git $Wt ls-tree -d HEAD $p) { Invoke-Git $Wt checkout -q HEAD '--' $p | Out-Null }
-        if (Test-Path -LiteralPath (Join-Path $Wt $p)) { Invoke-Git $Wt clean -fdq '--' $p | Out-Null }
+    # 不能把别人改的 manifests/ 或 incoming/ 当成上次的产物还原。
+    $previous = $State.stages.package.data
+    $key = Get-PackageWorktreeKey ([bool]$previous.filling)
+    if ($null -eq $key -or ($key -and $key -cne $previous.worktree)) {
+        Stop-Chain "$Wt 有没提交的改动，要重打包先提交或还原：$(@(Invoke-Git $Wt status --porcelain) -join '；')"
+    }
+    if ($key) {
+        foreach ($p in 'manifests', 'incoming') {
+            if (Try-Git $Wt ls-tree -d HEAD $p) { Invoke-Git $Wt checkout -q HEAD '--' $p | Out-Null }
+            if (Test-Path -LiteralPath (Join-Path $Wt $p)) { Invoke-Git $Wt clean -fdq '--' $p | Out-Null }
+        }
     }
     $a = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release.ps1'), '-Build', $Build, '-Version', $Version, '-Sdk', $Sdk,
-        '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-Manager', $files.Manager, '-ManagerRepo', $ManagerRepo, '-ImeRepo', $ImeRepo,
+        '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-PrivateRules', $PrivateRules, '-Manager', $files.Manager, '-ManagerRepo', $ManagerRepo, '-ImeRepo', $ImeRepo,
         '-ExtrasRepo', $ExtrasRepo, '-KernelsuRepo', $KernelsuRepo, '-ImeApk', $files.ImeApk, '-ExtrasDll', $files.ExtrasDll,
         '-MumuShim', $files.MumuShim, '-Python', $Python, '-Apk', $files.LauncherApk, '-LauncherRepo', $files.LauncherRepo)
+    if ($previous.inputs -and $previous.inputs['private-rules'] -ne (Sha $PrivateRules)) { $a += '-NoPrivacyCache' }
     if ($MinorReason) { $a += @('-MinorReason', $MinorReason) }
     if ($KeepIncoming) { $a += @('-KeepIncoming', ($KeepIncoming -join ',')) }
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
@@ -777,6 +807,7 @@ function Test-PackageReuse($pk, $fp) {
     if (-not ($pk -and $pk.data -and $pk.data.fingerprint -eq $fp.hash -and
               (Test-Path -LiteralPath (Join-Path $Output '.modavd-release.json')) -and
               (Test-Path -LiteralPath (Join-Path $Output "ModAVD-$Version-win-x64.zip")))) { return $false }
+    if (-not (Test-PackageWorktree $pk)) { return $false }
     if (-not $NextEngine) { return $true }
     $toolPath = Join-Path $Wt 'tools\pubrel\release_tools.py'
     if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) { $toolPath = $Tool }
@@ -1075,6 +1106,8 @@ function Write-Plan([object[]]$sources, [object[]]$issues) {
 
 # 发版提交：打包带出的改动一个；补丁系列、BASE.md、release/<版本>.* 一个。BASE.md 的「发布前填写」要读补丁来写，有就停
 function Write-ReleaseCommits {
+    $pk = $State.stages.package
+    if (-not (Test-PackageWorktree $pk)) { Stop-Chain "$Wt 在打包后还有其他改动，核对后再跑" }
     # git add 只给目录或暂存区里有的：release.ps1 收录 incoming/ 时已经 git rm 了，两处都没有它，git add 会报 pathspec 不匹配。
     # 提交再加上 HEAD 里有的，暂存好的删除才进得来
     $addPaths = @('manifests', 'incoming' | Where-Object { (Test-Path -LiteralPath (Join-Path $Wt $_)) -or (Try-Git $Wt ls-files '--' $_) })
@@ -1114,6 +1147,10 @@ function Write-ReleaseCommits {
     if ($LASTEXITCODE) { Stop-Chain "release-pr.ps1 返回 $LASTEXITCODE" }
     $ph = @(Select-String -LiteralPath $baseMd -SimpleMatch $Placeholder)
     if ($ph) {
+        $pk.data.worktree = Get-PackageWorktreeKey $true
+        if ($null -eq $pk.data.worktree) { Stop-Chain "$Wt 有发版文件以外的改动，核对后再跑" }
+        $pk.data.filling = $true
+        Save-State
         Stop-Chain "$baseMd 里还有 $($ph.Count) 处「$Placeholder」（第 $(($ph.LineNumber) -join '、') 行）：读 patches 下这一版新补丁和它们所改文件的文件头，照上面几行的写法写上许可证、各做了什么（不用提交）再跑"
     }
     Invoke-Git $Wt add -A '--' patches release | Out-Null
@@ -1123,6 +1160,8 @@ function Write-ReleaseCommits {
     } else { Ok '补丁系列和发版文件没变' }
     $left = @(Invoke-Git $Wt status --porcelain)
     if ($left) { Stop-Chain "$Wt 还有没提交的改动：$($left -join '；')" }
+    $pk.data.worktree = ''
+    $pk.data.filling = $false
 }
 
 # 发版 PR 里新引擎那一行：版本、成品哈希、QEMU 11 和 gfxstream 的提交。不带新引擎时是空数组。
@@ -1367,7 +1406,10 @@ try {
             Note "输入变了，重打：$($diff -join '、')"
         }
         Invoke-Package $files
-        Done 'package' @{ fingerprint = $fp.hash; inputs = $fp.inputs; output = $Output }
+        $filling = [bool]$pk.data.filling
+        $key = Get-PackageWorktreeKey $filling
+        if ($null -eq $key) { Stop-Chain "$Wt 有打包产物以外的改动，核对后再跑" }
+        Done 'package' @{ fingerprint = $fp.hash; inputs = $fp.inputs; output = $Output; worktree = $key; filling = $filling }
     }
     Check-PackageOwn
     if ($have -and $NextEngine) {
