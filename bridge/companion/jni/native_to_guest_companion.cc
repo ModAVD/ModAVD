@@ -61,10 +61,15 @@
 #include <android/fdsan.h>
 
 #include "gate_list.h"
+#ifdef MODAVD_NEXT
+#include "../../next/boot_list.h"
+#include "../../next/loaded_table.h"
+#endif
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "ModAvdGate", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "ModAvdGate", __VA_ARGS__)
 
+#ifndef MODAVD_NEXT
 // The experimental chainer (bridge/chain, see chain_api.h) is linked into this
 // library; off unless modavd.chain=1. Declared weak so the tests that compile this
 // file on its own still link: without the chainer the pointers are null and every
@@ -74,6 +79,7 @@ __attribute__((weak)) int modavd_chain_install(void);
 __attribute__((weak)) int modavd_chain_fork_trylock(void);
 __attribute__((weak)) void modavd_chain_fork_unlock(void);
 }
+#endif
 
 namespace {
 
@@ -125,7 +131,14 @@ struct NbGuestRegs {
     alignas(16) unsigned __int128 v[32];
   } regs_arm64;
 };
+static_assert(sizeof(NbGuestRegs) == 0x320 && alignof(NbGuestRegs) == 16);
+static_assert(offsetof(NbGuestRegs, guest_arch) == 0);
+static_assert(offsetof(NbGuestRegs, regs_arm64.x) == 0x10);
+static_assert(offsetof(NbGuestRegs, regs_arm64.sp) == 0x108);
+static_assert(offsetof(NbGuestRegs, regs_arm64.ip) == 0x110);
+static_assert(offsetof(NbGuestRegs, regs_arm64.v) == 0x120);
 
+#ifndef MODAVD_NEXT
 // Symbol OFFSETS within the shipped libndk_translation.so (Berberis 16.0.0,
 // build-id c8d551fd…), from `readelf --dyn-syms` st_value. Why offsets, not
 // dlsym: the app linker namespace cannot reach the bridge-namespace instance
@@ -299,6 +312,7 @@ uintptr_t LookupExport(const TranslatorDyn& dyn, const char* name) {
   }
   return 0;
 }
+#endif
 
 // Read this process's name (argv[0] from /proc/self/cmdline): the package name for an
 // app's main process, or "zygote64"/"zygote" before a zygote fork specializes. Empty on
@@ -676,7 +690,11 @@ bool TryBridgeNativeToGuest(int sig, siginfo_t* info, ucontext_t* uc, const char
           // REFUSED this (working) bridge, so the scan is missing the slot that
           // matters. Logged once per distinct pc (only before the tramp is cached).
           LOGE("slot check: no watched GOT slot holds pc=%lx although the table has %d "
+#ifdef MODAVD_NEXT
+               "entries (Next)",
+#else
                "entries — do NOT set modavd.gate.slotstrict=1 until this is explained",
+#endif
                (unsigned long)rip, nslots);
         }
         void* tramp = GetOrBuildTramp(rip, hooked_sym, via);
@@ -770,7 +788,13 @@ void SegvHandler(int sig, siginfo_t* info, void* ucv) {
 // libunisec hooks. Runs in NORMAL context (post-dispatch, with a valid ThreadState),
 // so the exported state accessors are safe here; Berberis handles the return-to-guest.
 void HostIntMarshall(const void* func, void* thread_state) {
+#ifdef MODAVD_NEXT
+  if (!func || !thread_state) return;
+#endif
   void* cpu = g_get_cpu_state_ref(thread_state);  // &GetCPUState(ts)
+#ifdef MODAVD_NEXT
+  if (!cpu) return;  // never read registers through a missing accessor result
+#endif
   NbGuestRegs regs;
   regs.guest_arch = kNativeBridgeArchArm64;
   int rc = g_get_cpu_regs(&regs, cpu);
@@ -787,6 +811,7 @@ void HostIntMarshall(const void* func, void* thread_state) {
   g_set_ret(cpu, ret);
 }
 
+#ifndef MODAVD_NEXT
 // --- reverse marshaller, legacy (ndk_translation) flavour ------------------
 // The older translator predates the `guest_state_opaque.h` accessor layer, so it
 // exports no CPU-state accessors at all. It does not need them: there, the
@@ -848,6 +873,7 @@ void LegacyHostIntMarshall(const void* func, void* process_state) {
   // so we must leave it alone; we only ever write x0.
   x[0] = fn(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
 }
+#endif
 
 // Which marshaller the registrations use, chosen when the translator generation
 // is identified.
@@ -1122,7 +1148,11 @@ int ScanModuleForWatchedSlots(struct dl_phdr_info* info, size_t, void* opaque) {
   const char* soname = info->dlpi_name;
   // Skip ourselves: our own imports are not what the guest rewrites, and matching
   // them would only add noise.
+#ifdef MODAVD_NEXT
+  if (soname != nullptr && strstr(soname, modavd_next::kCompanion) != nullptr) return 0;
+#else
   if (soname != nullptr && strstr(soname, "libmodavd_gate.so") != nullptr) return 0;
+#endif
   // Only record slots in images that cannot be unloaded underneath us. Both the
   // slot address and the symbol name we keep point INTO the module, so a module
   // that later gets dlclose()d leaves dangling pointers that the fault path would
@@ -1276,6 +1306,12 @@ std::atomic<bool> g_detached{false};
 
 void GateForgetAfterFork() { g_gate_state.store(kGateUnknown, std::memory_order_relaxed); }
 
+#ifdef MODAVD_NEXT
+// Written once in initialize() before permitting any trigger. Check the
+// actual process against that same package, not just another list member.
+char g_next_package[modavd_next::kPackageBytes + 1] = {};
+std::atomic<bool> g_next_selected{false};
+#else
 // Which list applies (gate_list.h, DecideGate), first set wins:
 //   modavd.gate.target   a comma-separated list replacing everything, "none" = off
 //                        (debugging; non-persistent, nothing in the product sets it);
@@ -1311,8 +1347,12 @@ void LogGateDecision(const char* head, const char* proc, const modavd_gate::Gate
       break;
   }
 }
+#endif
 
 bool IsTargetProcess() {
+#ifdef MODAVD_NEXT
+  if (!g_next_selected.load(std::memory_order_acquire)) return false;
+#endif
   if (g_detached.load(std::memory_order_acquire)) return false;
   const int cached = g_gate_state.load(std::memory_order_acquire);
   if (cached != kGateUnknown) return cached == kGateTarget;
@@ -1341,6 +1381,11 @@ bool IsTargetProcess() {
                               strcmp(proc, "usap32") == 0 || strcmp(proc, "usap64") == 0;
   if (is_real_zygote) return false;
 
+#ifdef MODAVD_NEXT
+  const bool match = modavd_next::BootGames(g_next_package, proc) == modavd_next::Match::kTarget;
+  const int state = match ? kGateTarget : kGateOther;
+  g_gate_state.store(state, std::memory_order_release);
+#else
   char lt[PROP_VALUE_MAX] = {};
   __system_property_get("modavd.gate.logsig", lt);
   g_logtrace.store(lt[0] == '1', std::memory_order_relaxed);
@@ -1350,6 +1395,7 @@ bool IsTargetProcess() {
   if (state == kGateTarget || g_logtrace.load(std::memory_order_relaxed)) {
     LogGateDecision("gate", proc, decision, state == kGateTarget ? "ARM" : "passthrough");
   }
+#endif
   return state == kGateTarget;
 }
 
@@ -1577,7 +1623,9 @@ int NdkMprotectWrapper(void* addr, size_t len, int prot) {
   return rc;
 }
 
+#ifndef MODAVD_NEXT
 void MaybeInstallProxyFork();
+#endif
 
 void* NdkAndroidDlopenExtWrapper(const char* filename, int flags, const void* extinfo) {
   AndroidDlopenExtFn real = g_real_ndk_android_dlopen_ext;
@@ -1592,7 +1640,9 @@ void* NdkAndroidDlopenExtWrapper(const char* filename, int flags, const void* ex
     g_in_trigger = true;
     RefreshHookedSlotTableIfModulesGrew();  // a new module brings new watched slots
     MaybeReassertSegv();
+#ifndef MODAVD_NEXT
     MaybeInstallProxyFork();  // the guest libc's proxy library loads after arming
+#endif
     g_in_trigger = false;
   }
   return result;
@@ -1611,12 +1661,15 @@ void* NdkDlopenWrapper(const char* filename, int flags) {
     g_in_trigger = true;
     RefreshHookedSlotTableIfModulesGrew();  // a new module brings new watched slots
     MaybeReassertSegv();
+#ifndef MODAVD_NEXT
     MaybeInstallProxyFork();
+#endif
     g_in_trigger = false;
   }
   return result;
 }
 
+#ifndef MODAVD_NEXT
 // Patch the translator's own import table. Runs in the constructor, i.e. while the
 // linker is still bringing up libndk_translation.so (we are its DT_NEEDED, so its
 // relocations are already applied and its link_map entry already exists, but none
@@ -1689,6 +1742,7 @@ bool RememberSyscallOriginal(RawSyscallFn current) {
                                                         std::memory_order_acquire) ||
          expected == current;
 }
+#endif
 
 std::atomic<pid_t> g_ndk_hooks_install_owner{0};
 
@@ -1727,6 +1781,9 @@ int InstallTranslatorHooksLocked(struct dl_phdr_info*, size_t, void*) {
     if (real != nullptr) g_real_ndk_dlopen = reinterpret_cast<DlopenFn>(real);
     ++n;
   }
+#ifdef MODAVD_NEXT
+  LOGI("Next translator triggers installed: %d/4", n);
+#else
   GotSearch syscall_slot;
   syscall_slot.module_needle = kNdk;
   syscall_slot.symbol = "syscall";
@@ -1744,6 +1801,7 @@ int InstallTranslatorHooksLocked(struct dl_phdr_info*, size_t, void*) {
     }
   }
   LOGI("translator GOT triggers installed: %d/5", n);
+#endif
   if (n > 0) g_ndk_hooks_installed.store(true, std::memory_order_release);
   g_ndk_hooks_install_owner.store(0, std::memory_order_relaxed);
   return 1;
@@ -1756,14 +1814,58 @@ bool InstallTranslatorHooks() {
   return g_ndk_hooks_installed.load(std::memory_order_acquire);
 }
 
+#ifndef MODAVD_NEXT
 // Put one translator GOT slot back to the target it had before InstallTranslatorHooks.
 int RestoreTranslatorSlot(const char* symbol, void* real) {
   if (real == nullptr) return 0;
   return PatchOneGotSlot("libndk_translation.so", symbol, real, nullptr, symbol, false) ? 1 : 0;
 }
+#endif
 
 }  // namespace
 
+#ifdef MODAVD_NEXT
+// No Next constructor work: until the shim identifies a target package,
+// every process (including zygote) has the original translator unchanged.
+// Accept only the exact, still-loaded v8 object used by the shim. In
+// particular, never open a second copy or fall back to the classic ABI.
+extern "C" __attribute__((visibility("default"))) int modavd_gate_select_next(
+    const char* pkg, void* translator, const void* callbacks) {
+  using namespace modavd_next;
+  if (g_next_selected.load(std::memory_order_acquire)) {
+    return pkg && !strcmp(pkg, g_next_package);
+  }
+  if (!pkg || BootGames(pkg) != Match::kTarget) return 0;
+  Api api;
+  if (!translator || !callbacks || dlsym(translator, "NativeBridgeItf") != callbacks ||
+      !Resolve(Owner(callbacks, "NativeBridgeItf"),
+               [translator](const char* name) { return dlsym(translator, name); }, Owner, &api) ||
+      LoadedTable(callbacks, &api) != CallbackBytes(8)) {
+    LOGE("Next gate off: incomplete or ambiguous Berberis ABI; forwarding stock");
+    return 0;
+  }
+  if (pthread_atfork(nullptr, nullptr, &GateForgetAfterFork) != 0) {
+    LOGE("Next gate off: cannot reset the selection after fork");
+    return 0;
+  }
+  memcpy(g_next_package, pkg, strlen(pkg) + 1);  // validated, <= kPackageBytes
+  g_wrap = reinterpret_cast<WrapFn>(api.entry[0]);
+  g_run_guest_call = api.entry[1];
+  g_shadow_instance = reinterpret_cast<ShadowInstanceFn>(api.entry[2]);
+  g_is_executable = reinterpret_cast<IsExecutableFn>(api.entry[3]);
+  g_make_tramp = reinterpret_cast<MakeTrampFn>(api.entry[4]);
+  g_get_cpu_state_ref = reinterpret_cast<GetCpuStateRefFn>(api.entry[5]);
+  g_get_cpu_regs = reinterpret_cast<GetCpuRegsFn>(api.entry[6]);
+  g_set_ret = reinterpret_cast<SetRetFn>(api.entry[7]);
+  g_marshall = &HostIntMarshall;
+  if (!InstallTranslatorHooks()) {
+    LOGE("Next gate off: no translator trigger; forwarding stock");
+    return 0;
+  }
+  g_next_selected.store(true, std::memory_order_release);
+  return 1;
+}
+#else
 // 分流 (10-30). Called by the shim from the native bridge's initialize(), i.e. in a
 // freshly forked app process before the translator is initialised and before ART
 // asks the bridge for its signal handlers. The process is still named "zygote64"
@@ -1793,7 +1895,9 @@ extern "C" __attribute__((visibility("default"))) int modavd_gate_detach_unless_
        getpid(), pkg, modavd_gate::GateSourceName(decision.source), n);
   return 0;
 }
+#endif
 
+#ifndef MODAVD_NEXT
 namespace {
 
 // (The libnativeloader android_dlopen_ext wrapper that used to live here was
@@ -2456,6 +2560,7 @@ void MaybeInstallProxyFork() {
 }
 
 }  // namespace
+#endif
 
 // Idempotent. Returns 0 on success; non-zero if the translator isn't loaded yet
 // (1), a symbol is missing (2), sigaction failed (3), the translator build-id does
@@ -2465,13 +2570,22 @@ extern "C" __attribute__((visibility("default"))) int modavd_gate_init() {
   if (g_ready.load(std::memory_order_acquire)) return 0;
   // Detached (not on the gate list): never re-install the translator hooks here.
   if (g_detached.load(std::memory_order_acquire)) return 6;
+#ifdef MODAVD_NEXT
+  if (!g_next_selected.load(std::memory_order_acquire)) return 6;
+#else
   // Usually installed by the constructor while the companion is loaded into
   // zygote.  Retrying here also makes a direct System.load() neutral-harness
   // run work if libnativeloader was not visible during the constructor.
   if (!g_ndk_hooks_installed.load(std::memory_order_acquire)) InstallTranslatorHooks();
+#endif
   char proc[modavd_gate::kProcNameCap];
   (void)GetProcName(proc);  // a cut-off name is refused by IsTargetProcess below
+#ifdef MODAVD_NEXT
+  if (proc[0] == '\0' || !strcmp(proc, "zygote") || !strcmp(proc, "zygote64") ||
+      !strcmp(proc, "usap32") || !strcmp(proc, "usap64")) {
+#else
   if (proc[0] == '\0' || strstr(proc, "zygote") != nullptr) {
+#endif
     // The zygote itself, or a just-forked child not yet specialized: wait, never arm here.
     return 5;
   }
@@ -2480,6 +2594,16 @@ extern "C" __attribute__((visibility("default"))) int modavd_gate_init() {
   // implementation, in IsTargetProcess(): it owns the allow-list semantics and
   // caches the decision per process.
   if (!IsTargetProcess()) return 6;
+#ifdef MODAVD_NEXT
+  // API pointers came from one checked table, published together with the
+  // early selection. Never use a partial or unready translator.
+  void* shadow = g_shadow_instance();
+  if (!modavd_next::UseGate(g_next_selected.load(std::memory_order_acquire),
+                            g_ndk_hooks_installed.load(std::memory_order_acquire), shadow)) {
+    return 1;  // not ready: later triggers may retry
+  }
+  g_shadow = shadow;
+#else
   uintptr_t base = FindMappedLibBase("libndk_translation.so");
   if (base == 0) {
     // Translator not mapped in this process yet. Caller retries later.
@@ -2642,6 +2766,7 @@ extern "C" __attribute__((visibility("default"))) int modavd_gate_init() {
   char slotstrict_val[PROP_VALUE_MAX] = {};
   __system_property_get("modavd.gate.slotstrict", slotstrict_val);
   g_slotstrict.store(slotstrict_val[0] == '1', std::memory_order_release);
+#endif
   // Reverse pre-registration FIRST — before publishing g_ready and installing the
   // forward handler — so a guest thread already running libunisec cannot take an
   // unbridged reverse branch in the gap. Skipped under a probe mode that wants to
@@ -2666,7 +2791,9 @@ extern "C" __attribute__((visibility("default"))) int modavd_gate_init() {
   if (!ReassertSegvHandler()) return 3;
   g_ready.store(true, std::memory_order_release);
   LOGI("modavd_gate armed");
+#ifndef MODAVD_NEXT
   InstallForkSafety(base);
+#endif
   return 0;
 }
 
@@ -2700,6 +2827,7 @@ extern "C" __attribute__((visibility("default"))) bool modavd_gate_segv_first_ch
   return TryBridgeNativeToGuest(sig, info, static_cast<ucontext_t*>(ucv), "first-chance");
 }
 
+#ifndef MODAVD_NEXT
 // Pre-register one host function for the reverse bridge (used by the neutral harness
 // to register its callback, and available to a game loader). No-op under revprobe so
 // the reverse fault can still be observed. Must be called before the guest first
@@ -2762,3 +2890,4 @@ __attribute__((constructor)) static void ModAvdGateAutoInit() {
     LOGE("auto-init refused (rc=%d)", rc);
   }
 }
+#endif
