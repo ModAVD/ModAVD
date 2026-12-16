@@ -37,7 +37,7 @@ $wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Te
     'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
     'Get-PatchExport', 'Find-Issues', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
-    'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Test-Ancestor')
+    'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -326,6 +326,98 @@ Write-Host '== Resume after the release branch moves'
     $merged = Invoke-Git $Wt rev-parse HEAD
     Open-ReleaseWorktree
     Check ((Test-PackageWorktree $pk) -and (Invoke-Git $Wt rev-parse HEAD) -ceq $merged) 'running again goes straight through'
+
+    # 包做完了、收了 incoming 主题（暂存的删除），之后在 replay 等后面的阶段停下，上游前进：摘要对得上，
+    # 先撤回这两处产物再合并（暂存的删除会让 git merge 直接拒绝），按新 HEAD 重记摘要、要求重打。
+    Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
+    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Done 'package' @{ fingerprint = 'fp'; output = $out; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) }
+    $pk = $State.stages.package
+    Check ((Test-PackageWorktree $pk) -and -not $pk.data.repack) 'package finished with collected incoming topics'
+    $before = Invoke-Git $Wt rev-parse HEAD
+    $up = Add-Commit $Repository 'e.txt' "five`n" 'upstream moves after packaging'
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Open-ReleaseWorktree
+    $pk = $State.stages.package
+    Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -cmatch "^[0-9a-f]{40} $before $up$") 'finished package: merged upstream after withdrawing its products'
+    Check (-not (Invoke-Git $Wt status --porcelain) -and (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic/a.patch')) -and
+        (Test-PackageWorktree $pk) -and $pk.data.repack) 'finished package: products withdrawn, summary re-keyed, repack required'
+
+    # 第一次组包就在 release.ps1 收 incoming 之后失败，还没有 stages.package，上游前进：按中途产物核对后还原再合并。
+    $State = @{ stages = @{} }
+    $Output = $out
+    Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
+    Invoke-Git $Wt rm -q -r -- incoming/topic
+    $before = Invoke-Git $Wt rev-parse HEAD
+    $up = Add-Commit $Repository 'f.txt' "six`n" 'upstream moves after the first packaging failed'
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Open-ReleaseWorktree
+    Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -cmatch "^[0-9a-f]{40} $before $up$" -and -not (Invoke-Git $Wt status --porcelain) -and
+        (Get-Content -LiteralPath (Join-Path $Wt 'manifests/manifest-test.xml') -Raw) -ceq 'old' -and
+        -not $State.stages.package) 'first packaging failed: leftovers restored, then merged'
+
+    # 合并没开始（暂存区的改动挡住了）：提示里说可能是工作区或暂存区的改动，不留 MERGE_HEAD，HEAD 不动
+    Write-Lf (Join-Path $Wt 'a.txt') "local`n"
+    Invoke-Git $Wt add -- a.txt
+    Invoke-Git $Repository checkout -q $ReleaseBranch
+    Add-Commit $Repository 'a.txt' "upstream`n" 'upstream edits a.txt' | Out-Null
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    $before = Invoke-Git $Wt rev-parse HEAD
+    Check-Throws { Open-ReleaseWorktree } '工作区或暂存区' 'a merge refused by local changes says so'
+    Check (-not (Try-Git $Wt rev-parse -q --verify MERGE_HEAD) -and (Invoke-Git $Wt rev-parse HEAD) -ceq $before) 'no merge was left behind'
+    Invoke-Git $Wt reset -q --hard
+    Invoke-Git $Wt merge -q --no-edit "refs/remotes/upstream/$ReleaseBranch"
+}
+
+# ================= 包做完停下以后换了 -KeepIncoming：旧包留下的 incoming/ 删除不能跟着提交
+Write-Host '== Keep list changed after a finished package'
+& {
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $ReleaseBranch = 'release/0.50'; $RelBranch = 'release-prep/0.50.0'; $ModavdBase = ''
+    $Version = '0.50.0'; $Build = '0.50'
+    $Repository = New-Repo (Join-Path $OwnRoot 'keep')
+    $Wt = Join-Path $OwnRoot 'keep-wt'
+    $StatePath = Join-Path $OwnRoot 'keep.json'
+    $Output = $OutputRoot = $WorkRoot = Join-Path $OwnRoot 'keep-out'
+    foreach ($dir in 'source', 'logs') { New-Item -ItemType Directory -Force (Join-Path $Output $dir) | Out-Null }
+    Add-Commit $Repository 'manifests/manifest-test.xml' 'old' 'manifest' | Out-Null
+    Add-Commit $Repository 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Repository 'incoming/kept/b.patch' 'kept' 'kept topic' | Out-Null
+    Invoke-Git $Repository branch $ReleaseBranch | Out-Null
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch | Out-Null
+    Invoke-Git $Repository worktree add -q -b $RelBranch $Wt $ReleaseBranch | Out-Null
+    $files = @{}
+    # 假的 release.ps1：同步清单，收掉不在保留名单里的主题
+    $PwshExe = {
+        Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
+        foreach ($t in 'topic', 'kept') { if ($t -notin $KeepIncoming -and (Test-Path -LiteralPath (Join-Path $Wt "incoming/$t"))) { Invoke-Git $Wt rm -q -r -- "incoming/$t" | Out-Null } }
+    }
+    $finish = { Done 'package' @{ fingerprint = 'fp'; output = $Output; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) } }
+    $kept = { (Test-Path -LiteralPath (Join-Path $Wt 'incoming/kept/b.patch')) -and -not (Invoke-Git $Wt status --porcelain -- incoming/kept) }
+
+    # 包做完（两个主题都收了），上游前进标了重打；续跑新加 -KeepIncoming kept
+    $State = @{ stages = @{} }
+    $KeepIncoming = @()
+    Invoke-Package $files
+    & $finish
+    Invoke-Git $Repository checkout -q $ReleaseBranch
+    Add-Commit $Repository 'up.txt' "up`n" 'upstream moves' | Out-Null
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Open-ReleaseWorktree
+    $KeepIncoming = @('kept')
+    Invoke-Package $files
+    Check ((& $kept) -and -not (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic'))) 'after an upstream merge the new keep list keeps its topic'
+
+    # 只标了重打、旧产物还在（比如旧版本留下的状态）：组包前照样撤回，不靠 repack 判断
+    Invoke-Git $Wt reset -q --hard
+    $KeepIncoming = @()
+    $State = @{ stages = @{} }
+    Invoke-Package $files
+    & $finish
+    $State.stages.package.data.repack = $true
+    $KeepIncoming = @('kept')
+    Invoke-Package $files
+    Check (& $kept) 'a package marked for repacking still has its products withdrawn first'
 }
 
 # ================= 跑主流程的第 4、5 步（包括两处 -Until），不运行其他阶段。

@@ -660,18 +660,25 @@ function Open-ReleaseWorktree {
     if ($branch -ne $RelBranch) { Stop-Chain "$Wt 不在 $RelBranch 上（在 $branch）" }
     if ($up -and -not $ModavdBase -and -not (Test-Ancestor $Wt $up 'HEAD')) {
         Note "upstream 的 $ReleaseBranch 前进了，并进 $RelBranch"
-        # 先在旧 HEAD 上核对：release.ps1 上一轮留下的 manifests/、incoming/ 中途产物只能对着合并前的摘要认出来，
-        # 合并以后再核就对不上、回退合并也绕回来。认得出的先还原，还核不上就在合并前停下。
+        # 先在旧 HEAD 上处理 manifests/、incoming/：它们只能对着合并前的摘要认出来，合并以后再核就对不上、回退合并也绕回来；
+        # 暂存的 incoming/ 删除还会让 git merge 直接拒绝。包做完了（摘要对得上）就撤回这两处产物、记下要重打；
+        # 没做完（摘要对不上，或者第一次组包就失败、还没有摘要）就按中途产物核对后还原。还核不上就在合并前停下。
         $pk = $State.stages.package
-        if ($pk -and $pk.data -and $pk.data.worktree -and -not (Test-PackageWorktree $pk)) {
-            Restore-PackageDirs $pk | Out-Null
-            if (-not (Test-PackageWorktree $pk)) {
-                Stop-Chain "$Wt 有记下的工作树摘要以外的改动，没有并上游 $ReleaseBranch：核对后再跑；如果只是 release.ps1 留下的 manifests/、incoming/ 中途产物，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming 还原"
-            }
+        $saved = $pk -and $pk.data -and $pk.data.worktree
+        if (@(Invoke-Git $Wt status --porcelain --untracked-files=all '--' manifests incoming)) {
+            if ($saved -and (Test-PackageWorktree $pk)) { Undo-PackageDirs $pk }
+            else { Restore-PackageDirs $pk | Out-Null }
+        }
+        if ($saved -and -not (Test-PackageWorktree $pk)) {
+            Stop-Chain "$Wt 有记下的工作树摘要以外的改动，没有并上游 $ReleaseBranch：核对后再跑；如果只是 release.ps1 留下的 manifests/、incoming/ 中途产物，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming 还原"
         }
         $before = "$(Invoke-Git $Wt rev-parse HEAD)".Trim()
         & $GitExe -C $Wt merge -q --no-edit "refs/remotes/upstream/$ReleaseBranch"
-        if ($LASTEXITCODE) { & $GitExe -C $Wt merge --abort; Stop-Chain "把 upstream 的 $ReleaseBranch 并进 $RelBranch 有冲突：在 $Wt 里自己并好再跑" }
+        if ($LASTEXITCODE) {
+            # 合并没开始（比如工作区、暂存区的改动挡住了）就没有 MERGE_HEAD，不用 --abort
+            if (Try-Git $Wt rev-parse -q --verify MERGE_HEAD) { & $GitExe -C $Wt merge --abort }
+            Stop-Chain "把 upstream 的 $ReleaseBranch 并进 $RelBranch 没成：可能有冲突，也可能是工作区或暂存区里还有改动（git -C $Wt status）；在 $Wt 里自己并好再跑"
+        }
         Sync-PackageAfterMerge $before $up
     }
     Ok "$Wt（$RelBranch，$(Invoke-Git $Wt rev-parse --short=12 HEAD)）"
@@ -876,6 +883,19 @@ function Save-PackageTransition($pk, [string]$before, [string]$remaining, [strin
     $pk.data.repack = -not $expectedTree
     Save-State
 }
+# 撤回做完了的包留在工作树里的产物（同步的清单、暂存的 incoming/ 删除），摘要改记撤回后的工作树、要求重打。
+# 调用处先核过摘要。repack 只表示旧包不能沿用；产物撤没撤回看 manifests/、incoming/ 本身，不看 repack。
+function Undo-PackageDirs($pk) {
+    $before = Invoke-Git $Wt rev-parse HEAD
+    $remaining = Get-PackageWorktreeKey ([bool]$pk.data.filling) $before -WithoutPackage
+    $had = @(Invoke-Git $Wt status --porcelain --untracked-files=all '--' manifests incoming)
+    foreach ($p in 'manifests', 'incoming') {
+        if (Try-Git $Wt ls-tree -d HEAD $p) { Invoke-Git $Wt checkout -q HEAD '--' $p | Out-Null }
+        if (Test-Path -LiteralPath (Join-Path $Wt $p)) { Invoke-Git $Wt clean -fdq '--' $p | Out-Null }
+    }
+    Save-PackageTransition $pk $before $remaining
+    if ($had) { Ok '撤回了上一次组包留在工作树里的 manifests/、incoming/ 改动，打包重打' }
+}
 # release.ps1 自己留下的中途产物：manifests/ 里同步的清单、已经收掉的 incoming/ 主题。续跑时看这两处：
 # 只有它们有改动、其余仍和记下的工作树摘要一致（没有摘要时其余必须干净）、而且改动和记下的打包输出对得上
 # （manifests/ 的文件等于输出 source/ 里的同名文件，incoming/ 删掉的主题在输出的 incoming.json 里），
@@ -944,15 +964,9 @@ function Invoke-Package($files) {
         Stop-Chain "$Wt 有没提交的改动，要重打包先提交或还原：$(@(Invoke-Git $Wt status --porcelain) -join '；')；如果只是 release.ps1 留下的 manifests/、incoming/，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming"
     }
     $previous = $pk.data
-    if ($previous.worktree -and -not $previous.repack) {
-        $before = Invoke-Git $Wt rev-parse HEAD
-        $remaining = Get-PackageWorktreeKey ([bool]$previous.filling) $before -WithoutPackage
-        foreach ($p in 'manifests', 'incoming') {
-            if (Try-Git $Wt ls-tree -d HEAD $p) { Invoke-Git $Wt checkout -q HEAD '--' $p | Out-Null }
-            if (Test-Path -LiteralPath (Join-Path $Wt $p)) { Invoke-Git $Wt clean -fdq '--' $p | Out-Null }
-        }
-        Save-PackageTransition $pk $before $remaining
-    }
+    # 不看 repack：上游合并等处只标了重打、旧产物（比如暂存的 incoming/ 删除）还在时也要撤回，
+    # 不然这次换了 -KeepIncoming，保留的主题仍会随旧的删除提交出去。已经撤回过就只是再记一次要重打。
+    if ($previous.worktree) { Undo-PackageDirs $pk }
     $a = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release.ps1'), '-Build', $Build, '-Version', $Version, '-Sdk', $Sdk,
         '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-PrivateRules', $PrivateRules, '-Manager', $files.Manager, '-ManagerRepo', $ManagerRepo, '-ImeRepo', $ImeRepo,
         '-ExtrasRepo', $ExtrasRepo, '-KernelsuRepo', $KernelsuRepo, '-ImeApk', $files.ImeApk, '-ExtrasDll', $files.ExtrasDll,
