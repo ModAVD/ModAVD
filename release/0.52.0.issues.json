@@ -1,0 +1,48 @@
+{
+  "version": "0.52.0",
+  "manager": "0.52.0",
+  "components": {
+    "extras": "0.49.0",
+    "ime": "0.51.0",
+    "kernelsu": "0.52.0"
+  },
+  "issues": [
+    {
+      "issue": 483,
+      "prs": [
+        "ModAVD#533",
+        "ModAVD#549",
+        "ModAVDManager#382"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 499,
+      "prs": [
+        "ModAVD#500",
+        "ModAVDManager#343",
+        "ModAVDManager#382"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 535,
+      "prs": [
+        "ModAVD#563",
+        "ModAVDManager#386"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 536,
+      "prs": [
+        "ModAVDManager#386"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}
