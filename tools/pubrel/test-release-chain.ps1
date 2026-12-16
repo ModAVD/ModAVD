@@ -34,7 +34,7 @@ $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
-    'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Write-ReleaseCommits', 'Sha',
+    'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
     'Get-PatchExport', 'Find-Issues', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextDir')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
@@ -154,7 +154,6 @@ Write-Host '== Package resume'
     foreach ($dir in 'logs', 'patches/qemu/new', 'source') {
         New-Item -ItemType Directory -Force (Join-Path $Output $dir) | Out-Null
     }
-    Write-Lf (Join-Path $Output 'logs/patch-dirs.json') '{"qemu":{"dir":"qemu/new"}}'
     Write-Lf (Join-Path $Output 'patches/BASE.md') '`qemu/new` 发布前填写'
     Write-Lf (Join-Path $Output 'patches/series.json') '[{"dir":"qemu/new"}]'
     foreach ($file in '.modavd-release.json', "ModAVD-$Version-win-x64.zip", 'patches/qemu/new/1.patch',
@@ -168,7 +167,21 @@ Write-Host '== Package resume'
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'manifest'
     Done 'package' @{ fingerprint = $fp.hash; worktree = Get-PackageWorktreeKey $false }
     Check (Test-PackageReuse $State.stages.package $fp) 'manifest and staged incoming deletion from packaging can resume'
+    # 第一笔提交之后故意缺一份输入。重载时只认这棵树和这一次提交，不再重复提交清单。
+    $before = Invoke-Git $Wt rev-parse HEAD
+    Check-Throws { Write-ReleaseCommits } 'patch-dirs.json' 'stop immediately after committing package files'
+    $committed = Invoke-Git $Wt rev-parse HEAD
+    $State = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable
+    $pk = $State.stages.package
+    Check ((Invoke-Git $Wt rev-parse HEAD^) -ceq $before -and -not (Invoke-Git $Wt status --porcelain) -and
+        (Test-PackageReuse $pk $fp)) 'reload the verified first commit and reuse its package'
+    Check-Throws { Save-PackageTransition $pk $before '' (Get-Tree $Wt $before) } '打包提交和预期不符' 'reject a different committed tree'
+    Invoke-Git $Wt commit -q --allow-empty -m 'unexpected commit'
+    Check-Throws { Write-ReleaseCommits } '其他改动' 'another clean HEAD cannot stand in for the first commit'
+    Invoke-Git $Wt checkout -q --detach $committed
+    Write-Lf (Join-Path $Output 'logs/patch-dirs.json') '{"qemu":{"dir":"qemu/new"}}'
     Check-Throws { Write-ReleaseCommits } '发布前填写' 'stop at the placeholder'
+    Check ((Invoke-Git $Wt rev-parse HEAD) -ceq $committed) 'retry does not duplicate the first commit'
     $State = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable
     $pk = $State.stages.package
     Write-Lf (Join-Path $Wt 'patches/BASE.md') '`qemu/new` filled'
@@ -177,6 +190,9 @@ Write-Host '== Package resume'
     $releasePr = $PwshExe
     $PwshExe = { Write-Lf (Join-Path $Output 'repacked') 'yes' }
     Invoke-Package @{}
+    Check ($pk.data.repack -and (Test-PackageWorktree $pk) -and -not (Test-PackageReuse $pk $fp)) 'repack is pending until its output is recorded'
+    Done 'package' @{ fingerprint = $fp.hash; worktree = Get-PackageWorktreeKey $true; filling = $true }
+    $pk = $State.stages.package
     Check ((Test-Path -LiteralPath (Join-Path $Output 'repacked')) -and (Test-PackageReuse $pk $fp) -and
         (Get-Content -LiteralPath (Join-Path $Wt 'patches/BASE.md')).Contains('filled')) 'repackaging keeps the filled BASE.md'
     $PwshExe = $releasePr
@@ -243,6 +259,7 @@ Write-Host '== Repackage after automatic changelog commits'
                 if ($calls.interleave) { Invoke-Git $Wt commit -q --only --allow-empty -m 'intervening commit' }
             }
             'release.ps1' {
+                if ($calls.preflightFails) { throw 'disk space preflight' }
                 $calls.packages++
                 Invoke-Git $Wt rm -q -- incoming/topic/a.patch
                 Write-Lf $manifest 'generated'
@@ -268,9 +285,21 @@ Write-Host '== Repackage after automatic changelog commits'
     Check-Throws { Run-To package '四' } '汇总前' 'reject manual manifest before committing notes'
     Check ((Invoke-Git $Wt rev-parse HEAD) -ceq $head -and (Get-Content $manifest -Raw) -ceq 'manual') 'manual edit preserved, no commit'
     Write-Lf $manifest 'generated'
+    # 清单和暂存删除已撤回，旧包还在，但预检失败。重载后即使指纹回到旧值也得重打。
+    $calls.preflightFails = $true
+    Check-Throws { Run-To package '三' } 'disk space preflight' 'stop after rollback, before the packager can replace the old output'
+    $retry = Read-Package
+    Check ($retry.data.repack -and (Test-PackageWorktree $retry) -and -not (Invoke-Git $Wt status --porcelain) -and
+        -not (Test-PackageReuse $retry @{ hash = $pending.data.fingerprint })) 'clean rollback cannot reuse an old ZIP with matching inputs'
+    $calls.preflightFails = $false
+    Write-Lf $manifest 'manual after preflight'
+    Check-Throws { Run-To package '三' } '汇总前' 'reject a manual edit after rollback'
+    Check ((Get-Content $manifest -Raw) -ceq 'manual after preflight') 'a failed retry does not remove a manual edit'
+    Write-Lf $manifest 'initial'
     Run-To package '三'
     Run-To package '三'
-    Check ($calls.packages -eq 3 -and (Read-Package).data.fingerprint -cne $pending.data.fingerprint) 'segmented retry repackages exactly once'
+    Check ($calls.packages -eq 3 -and -not (Read-Package).data.repack -and
+        (Read-Package).data.fingerprint -cne $pending.data.fingerprint) 'segmented retry repackages exactly once'
     $saved = Invoke-Git $Wt rev-parse HEAD
     $calls.edit = $true
     Check-Throws { Run-To changelog '四' } '打包产物在汇总时改过' 'reject a manifest change during collection'

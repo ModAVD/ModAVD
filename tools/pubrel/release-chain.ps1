@@ -779,15 +779,17 @@ function Get-PackageFingerprint($files) {
     $json = $in | ConvertTo-Json -Compress
     @{ hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($json))).ToLowerInvariant(); inputs = $in }
 }
-# 只在组包完成、停下来填占位符时记下各自留下的改动。空串表示干净，$null 表示有其他改动。
+# 空串表示干净，$null 表示有其他改动。指定了 HEAD 时，干净树也记摘要，免得中断后误认别的提交。
 # 禁用重命名合并，逐个列出未跟踪文件，避免目录名或重命名的另一端掩盖额外改动。
-function Get-PackageWorktreeKey([bool]$filling, [string]$head, [string]$oldHead, [string]$oldKey) {
+function Get-PackageWorktreeKey([bool]$filling, [string]$head, [string]$oldHead, [string]$oldKey, [switch]$WithoutPackage) {
     $dirty = @(Invoke-Git $Wt -c core.quotepath=false status --porcelain --no-renames --untracked-files=all)
-    if (-not $dirty) { return '' }
+    if (-not $dirty -and -not $head) { return '' }
     # 填占位符期间换了 SDK 或规则也要能重打，这时两步的产物可能同时在工作树里。
     $allowed = if ($filling) { '^(manifests|patches|release)/' } else { '^manifests/' }
     $rows = foreach ($line in $dirty) {
         $path = $line.Substring(3)
+        # 只在已经核过整份摘要后，预先算出撤回或提交组包产物后应留下的改动。
+        if ($WithoutPackage -and $path -cmatch '^(manifests|incoming)/') { continue }
         $status = $line.Substring(0, 2)
         if ($status -ceq 'D ' -and $path -cmatch '^incoming/') { $line; continue }
         if ($status -cnotin ' M', '??' -or $path -cnotmatch $allowed) { return $null }
@@ -805,21 +807,41 @@ function Get-PackageWorktreeKey([bool]$filling, [string]$head, [string]$oldHead,
     & $keyAt $head
 }
 function Test-PackageWorktree($pk) {
-    $key = Get-PackageWorktreeKey ([bool]$pk.data.filling)
+    $head = if ($pk.data.worktree) { Invoke-Git $Wt rev-parse HEAD }
+    $key = Get-PackageWorktreeKey ([bool]$pk.data.filling) $head
     $null -ne $key -and $key -ceq [string]$pk.data.worktree
+}
+# 撤回时 HEAD 不动；提交时只能多一个父提交和整棵树都符合预期的提交。剩余文件必须和操作前一致。
+function Save-PackageTransition($pk, [string]$before, [string]$remaining, [string]$expectedTree = '') {
+    $head = Invoke-Git $Wt rev-parse HEAD
+    if ($expectedTree) {
+        if ((Invoke-Git $Wt rev-list --parents -n 1 $head) -cne "$head $before" -or
+                (Invoke-Git $Wt rev-parse "$head^{tree}") -cne $expectedTree) {
+            Stop-Chain "$Wt 的打包提交和预期不符，核对后再跑"
+        }
+    } elseif ($head -cne $before) { Stop-Chain "$Wt 在撤回组包产物时换了提交，核对后再跑" }
+    $key = Get-PackageWorktreeKey ([bool]$pk.data.filling) $head $before $remaining
+    if (-not $key) { Stop-Chain "$Wt 在处理组包产物时还有其他改动，核对后再跑" }
+    $pk.data.worktree = $key
+    # 撤回后即使旧包还在、输入也改回去了，仍得重打。组包成功时 Done 'package' 才会替换这份记录。
+    $pk.data.repack = -not $expectedTree
+    Save-State
 }
 function Invoke-Package($files) {
     # 不能把别人改的 manifests/ 或 incoming/ 当成上次的产物还原。
-    $previous = $State.stages.package.data
-    $key = Get-PackageWorktreeKey ([bool]$previous.filling)
-    if ($null -eq $key -or ($key -and $key -cne $previous.worktree)) {
+    $pk = $State.stages.package
+    $previous = $pk.data
+    if (-not (Test-PackageWorktree $pk)) {
         Stop-Chain "$Wt 有没提交的改动，要重打包先提交或还原：$(@(Invoke-Git $Wt status --porcelain) -join '；')"
     }
-    if ($key) {
+    if ($previous.worktree -and -not $previous.repack) {
+        $before = Invoke-Git $Wt rev-parse HEAD
+        $remaining = Get-PackageWorktreeKey ([bool]$previous.filling) $before -WithoutPackage
         foreach ($p in 'manifests', 'incoming') {
             if (Try-Git $Wt ls-tree -d HEAD $p) { Invoke-Git $Wt checkout -q HEAD '--' $p | Out-Null }
             if (Test-Path -LiteralPath (Join-Path $Wt $p)) { Invoke-Git $Wt clean -fdq '--' $p | Out-Null }
         }
+        Save-PackageTransition $pk $before $remaining
     }
     $a = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release.ps1'), '-Build', $Build, '-Version', $Version, '-Sdk', $Sdk,
         '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-PrivateRules', $PrivateRules, '-Manager', $files.Manager, '-ManagerRepo', $ManagerRepo, '-ImeRepo', $ImeRepo,
@@ -845,7 +867,7 @@ function Check-PackageOwn {
 # 能不能沿用上一轮的整包：指纹相同、输出标记和主包还在。带新引擎时再把成品清单和当前 patches/series.json 的
 # next/ 组对一遍（和打包时 release_tools.py 里同一个校验）：指纹以后漏算了别的输入，这一道也拦得住。
 function Test-PackageReuse($pk, $fp) {
-    if (-not ($pk -and $pk.data -and $pk.data.fingerprint -eq $fp.hash -and
+    if (-not ($pk -and $pk.data -and -not $pk.data.repack -and $pk.data.fingerprint -eq $fp.hash -and
               (Test-Path -LiteralPath (Join-Path $Output '.modavd-release.json')) -and
               (Test-Path -LiteralPath (Join-Path $Output "ModAVD-$Version-win-x64.zip")))) { return $false }
     if (-not (Test-PackageWorktree $pk)) { return $false }
@@ -1189,9 +1211,13 @@ function Write-ReleaseCommits {
     $addPaths = @('manifests', 'incoming' | Where-Object { (Test-Path -LiteralPath (Join-Path $Wt $_)) -or (Try-Git $Wt ls-files '--' $_) })
     $paths = @('manifests', 'incoming' | Where-Object { $addPaths -contains $_ -or (Try-Git $Wt ls-tree -d HEAD $_) })
     # 每个提交只看、只提交自己的路径：暂存区里别的东西（比如上一轮停下时留下的）不混进来
+    $before = Invoke-Git $Wt rev-parse HEAD
+    $remaining = Get-PackageWorktreeKey ([bool]$pk.data.filling) $before -WithoutPackage
     if ($addPaths) { Invoke-Git $Wt add -A '--' @addPaths | Out-Null }
     if ($paths -and (Invoke-Git $Wt diff --cached --name-only '--' @paths)) {
+        $expectedTree = Invoke-Git $Wt write-tree
         Invoke-Git $Wt commit -q -m "发版：ModAVD $Version 打包带出的改动" '--' @paths | Out-Null
+        Save-PackageTransition $pk $before $remaining $expectedTree
         Ok "提交 $(Invoke-Git $Wt rev-parse --short=12 HEAD)：打包带出的改动（$((Invoke-Git $Wt show --name-only --format= HEAD | ForEach-Object { ($_ -split '/')[0..1] -join '/' } | Select-Object -Unique) -join '、')）"
     }
     $dirs = Get-Content -LiteralPath (Join-Path $Output 'logs\patch-dirs.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
