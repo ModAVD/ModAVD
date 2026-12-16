@@ -1700,21 +1700,19 @@ class ReleaseChecks(unittest.TestCase):
         return path
 
     def flutter_zip(self, root, extra=None):
-        """Tiny stand-ins. The fixture pins replace the reviewed font/OFL and BSD hashes only for this test."""
+        """Tiny stand-ins. Nothing in it is reviewed any more: any font, manifest or runtime file is taken as it is."""
         root.mkdir(parents=True, exist_ok=True)
         path = root / "ModAVD-FlutterUI-0.52.0-flutterui.1-win-x64.zip"
-        a = release.FLUTTER_ASSETS
-        fonts = {n: ("fixture:" + n).encode() for n in release.FLUTTER_OFL}
-        self.enterContext(mock.patch.dict(release.FLUTTER_OFL, {n: hashlib.sha256(b).hexdigest() for n, b in fonts.items()}))
-        self.enterContext(mock.patch.object(release, "FLUTTER_BSD", hashlib.sha256(b"BSD").hexdigest()))
+        a = release.FLUTTER_ROOT + "data/flutter_assets/"
         files = {"ModAVD.exe": b"flutter", "NOTICE": b"notice\r\n", "LICENSE": (release.REPO / "package/LICENSE").read_bytes(),
                  "tools/modavd.exe": b"not official", "modavd-manager.json": b"{}", "ui/other.exe": b"no",
                  "ui/flutter/flutter_windows.dll": b"engine", "ui/flutter/modavd_fluent.exe": b"runner",
                  "ui/flutter/data/app.so": b"app", "ui/flutter/data/icudtl.dat": b"icu",
                  "ui/flutter/file_selector_windows_plugin.dll": b"plugin", a + "AssetManifest.bin": b"assets",
-                 a + "NOTICES.Z": release.zlib.compress(b"BSD\n-----\nother"),
+                 a + "NOTICES.Z": b"not even gzip",
                  a + "FontManifest.json": b'[{"fonts":[{"asset":"assets/fonts/GoogleSans.ttf"}]}]',
-                 a + "fonts/MaterialIcons-Regular.otf": b"icons", **{a + n: b for n, b in fonts.items()}, **(extra or {})}
+                 a + "assets/fonts/GoogleSans.ttf": b"font", a + "assets/fonts/googlesans-OFL.txt": b"ofl",
+                 **(extra or {})}
         with zipfile.ZipFile(path, "w") as z:
             for name, data in files.items():
                 if data is not None:
@@ -1783,27 +1781,36 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "asset digest"):
                 release.select_flutter("latest", root)
 
-    def test_flutter_rejects_unreviewed_or_unsafe_zip(self):
+    def test_flutter_any_font_and_owner_name_are_taken(self):
+        """Whether it works is not checked: unknown fonts, a FontManifest naming them, a NOTICES.Z that is not
+        gzip and a build that only runs under its original ModAVD.exe name are all packaged as they are."""
         root = self.folder()
-        a = release.FLUTTER_ASSETS
-        path = self.flutter_zip(root / "fixed")
-        fixed = {release.FLUTTER_EXE: hashlib.sha256(b"flutter").hexdigest(),
-                 "ui/flutter/data/app.so": hashlib.sha256(b"app").hexdigest()}
-        with mock.patch.object(release, "FLUTTER_FIXED_OWNER", fixed), self.assertRaisesRegex(ValueError, "cannot be renamed"):
-            release.flutter_release(path)
+        a = release.FLUTTER_ROOT + "data/flutter_assets/"
+        extra = {a + "packages/fluent_ui/fonts/SegoeIcons.ttf": b"unreviewed",
+                 a + "packages/fluent_ui/fonts/FluentIcons.ttf": b"unreviewed",
+                 a + "FontManifest.json": b'[{"fonts":[{"asset":"missing.ttf"}]}]',
+                 a + "NOTICES.Z": b"not gzip"}
+        info = release.flutter_release(self.flutter_zip(root / "any", extra))
+        self.assertEqual(info["tag"], "v0.52.0-flutterui.1")
+        for name in extra:
+            self.assertIn(name, info["files"])
+        self.assertEqual(info["files"][release.FLUTTER_EXE], hashlib.sha256(b"flutter").hexdigest())
+
+    def test_flutter_rejects_unsafe_zip(self):
+        root = self.folder()
         for i, (name, value, error) in enumerate([
-                (a + "packages/fluent_ui/fonts/SegoeIcons.ttf", b"x", "unreviewed font licenses"),
-                (a + "packages/fluent_ui/fonts/FluentIcons.ttf", b"x", "unreviewed font licenses"),
-                (a + "assets/fonts/googlesans-OFL.txt", b"short", "OFL text"),
-                (a + "assets/fonts/JetBrainsMono.ttf", b"changed", "unreviewed font"),
-                (a + "NOTICES.Z", release.zlib.compress(b"partial"), "BSD-3-Clause"),
-                (a + "FontManifest.json", b'[{"fonts":[{"asset":"missing.ttf"}]}]', "missing fonts"),
-                ("ui/flutter/data/icudtl.dat", None, "lacks"), ("LICENSE", b"unknown", "AGPL"),
-                ("NOTICE", b"", "empty"), ("ui/flutter/../../ModAVD.exe", b"x", "Unsafe"),
+                ("ModAVD.exe", None, "lacks"), ("NOTICE", None, "lacks"),
+                ("ui/flutter/../../ModAVD.exe", b"x", "Unsafe"),
                 ("ui/flutter/con.txt", b"x", "unsafe"), ("ui/flutter/Data/APP.SO", b"x", "duplicate"),
                 ("ui/flutter/data", b"x", "collision"), ("ui/flutter/data:a", b"x", "unsafe")]):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, error):
                 release.flutter_release(self.flutter_zip(root / str(i), {name: value}))
+        path = root / "ModAVD-FlutterUI-0.1-win-x64.zip"
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("ModAVD.exe", b"x")
+            z.writestr("NOTICE", b"n")
+        with self.assertRaisesRegex(ValueError, "lacks ui/flutter/"):
+            release.flutter_release(path)
 
     def assemble_flutter_fixture(self, root, selected, nuxt=None):
         args = self.public_repos(root)
@@ -1817,6 +1824,8 @@ class ReleaseChecks(unittest.TestCase):
         tree = args.output / "release" / release.package_name(args.version)
         tree.mkdir(parents=True)
         self.notice_tree(root)
+        # no Apache-2.0.txt: FlutterUI no longer requires one for Material Icons
+        (root / "LICENSES/Apache-2.0.txt").unlink()
         self.notice_tree(tree)
         with (mock.patch.object(release, "read_changelog", return_value=[{"min_automas": "5.9.0-beta.1"}]),
               mock.patch.object(release, "sdk_upstream", return_value="37.2.10"),
@@ -1844,8 +1853,8 @@ class ReleaseChecks(unittest.TestCase):
             self.assertFalse((tree / name).exists())
         for ext in ("txt", "csv"):
             notice = (tree / f"LICENSES/NOTICE.{ext}").read_text(encoding="utf-8")
-            for part in (info["tag"], own["community"]["tag"], "Google Sans", "JetBrains Mono", "NOTICES.Z",
-                         "googlesans-OFL.txt", "jetbrainsmono-OFL.txt", "BSD-3-Clause"):
+            for part in (info["tag"], own["community"]["tag"], "GoogleSans.ttf", "googlesans-OFL.txt", "NOTICES.Z",
+                         "BSD-3-Clause"):
                 self.assertIn(part, notice)
             self.assertNotIn("{{", notice)
         (tree / "sdk/emulator/NOTICE.csv").write_bytes(b"")

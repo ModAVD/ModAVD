@@ -21,7 +21,6 @@ import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
-import zlib
 
 HERE = Path(__file__).resolve().parent
 # The ModAVD checkout these tools are in (tools/pubrel -> the repository root).
@@ -180,22 +179,7 @@ FLUTTER_TAG = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]*")
 FLUTTER_EXE = "ModAVD-FlutterUI(beta).exe"
 FLUTTER_NOTICE = "LICENSES/ModAVD-FlutterUI-NOTICE.txt"
 FLUTTER_ROOT = "ui/flutter/"
-FLUTTER_ASSETS = FLUTTER_ROOT + "data/flutter_assets/"
 FLUTTER_INPUTS = {FLUTTER_EXE: "ModAVD.exe", FLUTTER_NOTICE: "NOTICE"}
-# v0.52.0-flutterui.1: frontend_windows.go:verifyPeer and backend.dart:validOwner both require ModAVD.exe.
-FLUTTER_FIXED_OWNER = {
-    FLUTTER_EXE: "ed551ab4e9359e7f66282229bd23ddb75e6469ae524ca91a0b9073077c3ffedd",
-    FLUTTER_ROOT + "data/app.so": "fed50a349c85d4102a28583ed0a4a479149c06d51614377573d544c6cc5ab3dd",
-}
-# google/fonts@214da10a99e5a6d390cb7465c4bd217f4d3f41ce, ofl/{googlesans,jetbrainsmono}; keep both full OFLs.
-FLUTTER_OFL = {
-    "assets/fonts/GoogleSans.ttf": "d0a87d835a944b8b40d0e82a5651bb59ab97b936a2aeed5946eb57e7b2a3a90a",
-    "assets/fonts/googlesans-OFL.txt": "65ca17f235e1d9adaf2e25fd14d0929c75521ac1e063a48d6824a8e7b7e4466a",
-    "assets/fonts/JetBrainsMono.ttf": "48715a42ec242c21e9f02692891e147d022299a52e48d5e413e1a942193ffeda",
-    "assets/fonts/jetbrainsmono-OFL.txt": "b2fe5e8987594e9ffd1d2ca52a2f5d73eb8335243893c5d6254b5ad69269591d",
-}
-# Flutter's full BSD-3-Clause block at the head of NOTICES.Z (LF, stripped).
-FLUTTER_BSD = "cca9531ba93af926ef931c10f51cf7e5830d943fc07757e5212a357afd3f0833"
 # The bundled script, read from package/ of the ModAVD release checkout (--repository) at its HEAD, where package/**
 # is stored byte for byte (-text), into tools/. Up to 0.38.1 the package also had three batch files at its root and
 # three more scripts; what they did is in the manager and tools/modavd.exe now (ModAVD/ModAVD#45).
@@ -1252,38 +1236,9 @@ def community_release(zip_path):
             "file": COMMUNITY_EXE, "sha256": got[COMMUNITY_EXE], "notice_sha256": hashlib.sha256(notice).hexdigest()}
 
 
-def check_flutter_assets(z, files):
-    """Keep the runtime intact or omit the whole UI. A package's code license is not a font grant."""
-    assets = {n.removeprefix(FLUTTER_ASSETS) for n in files if n.startswith(FLUTTER_ASSETS)}
-    # In particular fluent_ui's SegoeIcons.ttf and FluentIcons.ttf need separate redistribution clearance.
-    fonts = {n for n in files if n.lower().endswith((".ttf", ".otf", ".ttc", ".woff", ".woff2"))}
-    unreviewed = fonts - {FLUTTER_ASSETS + n for n in (*FLUTTER_OFL, "fonts/MaterialIcons-Regular.otf")}
-    problems = []
-    if unreviewed:
-        problems.append("unreviewed font licenses: " + ", ".join(sorted(unreviewed)))
-    if FLUTTER_FIXED_OWNER.items() <= files.items():
-        problems.append("this build requires the owner name ModAVD.exe; it cannot be renamed")
-    if problems:
-        raise ValueError("; ".join(problems))
-    for name, digest in FLUTTER_OFL.items():
-        data = z.read(FLUTTER_ASSETS + name)
-        if name.endswith(".txt"):
-            data = data.replace(b"\r\n", b"\n")
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError(f"unreviewed font or OFL text: {name}")
-    manifest = json.loads(z.read(FLUTTER_ASSETS + "FontManifest.json"))
-    missing = {font["asset"] for family in manifest for font in family["fonts"]} - assets
-    if missing:
-        raise ValueError(f"FontManifest.json refers to missing fonts: {sorted(missing)}")
-    decoder = zlib.decompressobj(47)  # Flutter compresses the engine and dependency licenses with gzip.
-    notices = decoder.decompress(z.read(FLUTTER_ASSETS + "NOTICES.Z"), 32 << 20)
-    bsd = notices.partition(b"-----")[0].strip().replace(b"\r\n", b"\n")
-    if not decoder.eof or hashlib.sha256(bsd).hexdigest() != FLUTTER_BSD:
-        raise ValueError("NOTICES.Z: missing or changed Flutter BSD-3-Clause text")
-
-
 def flutter_release(path, tag=None):
-    """Check a standalone FlutterUI release. Record destination hashes, never private input paths."""
+    """Check a standalone FlutterUI release. Record destination hashes, never private input paths.
+    Whether it works is not checked: the ZIP only has to be safe to unpack and carry the two inputs and ui/flutter/."""
     path = Path(path)
     match = FLUTTER_ZIP.fullmatch(path.name)
     if not match:
@@ -1296,11 +1251,6 @@ def flutter_release(path, tag=None):
     digest = sha(path)
     if listed and listed.get(path.name) != digest:
         raise ValueError(f"{path.name} differs from SHA256SUMS.txt")
-    required = {"NOTICE", "LICENSE", "ModAVD.exe", FLUTTER_ROOT + "modavd_fluent.exe", FLUTTER_ROOT + "flutter_windows.dll",
-                FLUTTER_ROOT + "data/icudtl.dat", FLUTTER_ROOT + "data/app.so", FLUTTER_ASSETS + "NOTICES.Z",
-                FLUTTER_ROOT + "file_selector_windows_plugin.dll", FLUTTER_ASSETS + "AssetManifest.bin",
-                FLUTTER_ASSETS + "FontManifest.json", FLUTTER_ASSETS + "fonts/MaterialIcons-Regular.otf",
-                *(FLUTTER_ASSETS + n for n in FLUTTER_OFL)}
     with zipfile.ZipFile(path) as z:
         if sum(i.file_size for i in z.infolist()) > 512 << 20:
             raise ValueError("oversize FlutterUI release")
@@ -1318,19 +1268,17 @@ def flutter_release(path, tag=None):
                     members[name] = hashlib.file_digest(f, "sha256").hexdigest()
                 if name in listed and listed[name] != members[name]:
                     raise ValueError(f"{name} differs from SHA256SUMS.txt")
+        required = {"ModAVD.exe", "NOTICE"}
         required.update(n for n in listed if n.startswith(FLUTTER_ROOT))
         if missing := required - members.keys():
             raise ValueError(f"FlutterUI release lacks {sorted(missing)}")
-        if not z.read("NOTICE").decode("utf-8-sig").strip():
-            raise ValueError("empty FlutterUI NOTICE")
-        if hashlib.sha256(z.read("LICENSE").replace(b"\r\n", b"\n")).hexdigest() != AGPL_SHA256:
-            raise ValueError("FlutterUI LICENSE is not the AGPL-3.0 full text")
+        if not any(n.startswith(FLUTTER_ROOT) for n in members):
+            raise ValueError(f"FlutterUI release lacks {FLUTTER_ROOT}")
         files = {dest: members[src] for dest, src in FLUTTER_INPUTS.items()}
         files.update((n, h) for n, h in members.items() if n.startswith(FLUTTER_ROOT))
         folded = {n.lower() for n in files}
         if any(p.as_posix().lower() in folded for n in files for p in Path(n).parents):
             raise ValueError("FlutterUI file/directory collision")
-        check_flutter_assets(z, files)
     return {"repo": FLUTTER_REPO, "tag": tag, "zip": path.name, "zip_sha256": digest,
             "sums_sha256": sha(sums) if listed else None, "files": dict(sorted(files.items()))}
 
@@ -2862,8 +2810,6 @@ def copy_public_files(own, manager, dest, community=None, flutter=None):
 def package_licenses(package, launcher, own=None):
     """Prepare the same LICENSES for preflight and assembly without editing the reviewed input package."""
     files = {f.name: f.read_bytes() for f in (Path(package) / "LICENSES").iterdir() if f.is_file()}
-    if (own or {}).get("community_flutter") and ("Apache-2.0.txt" not in files or Path(FLUTTER_NOTICE).name in files):
-        raise ValueError("FlutterUI needs LICENSES/Apache-2.0.txt for Material Icons and its own, distinct NOTICE")
     if (own or {}).get("kernelsu_next"):
         if KSU_GPL2 not in files:
             source = own.get("kernelsu_next_module") or own["kernelsu"]

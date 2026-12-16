@@ -18,12 +18,4 @@ original LICENSES\ModAVD-FlutterUI-NOTICE.txt for copyright and exceptions.
 
 运行库和字体 / Runtime and fonts (paths under ui/flutter/data/flutter_assets/):
 * Flutter (Copyright 2013 The Flutter Authors, BSD-3-Clause), Dart, ICU,
-  Flutter packages and plugins: see NOTICES.Z (gzip-compressed licenses).
-* Material Icons (Google), fonts/MaterialIcons-Regular.otf: Apache-2.0,
-  see LICENSES\Apache-2.0.txt at the package root.
-* Google Sans (assets/fonts/GoogleSans.ttf): SIL Open Font License 1.1.
-  Copyright 2025 The Google Sans Project Authors (https://github.com/googlefonts/googlesans)
-  许可全文 / Full text: assets/fonts/googlesans-OFL.txt
-* JetBrains Mono (assets/fonts/JetBrainsMono.ttf): SIL Open Font License 1.1.
-  Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
-  许可全文 / Full text: assets/fonts/jetbrainsmono-OFL.txt
+  Flutter packages, plugins and fonts: see NOTICES.Z (gzip-compressed licenses).
