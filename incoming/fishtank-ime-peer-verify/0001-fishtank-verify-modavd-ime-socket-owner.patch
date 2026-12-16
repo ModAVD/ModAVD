@@ -1,0 +1,858 @@
+From 2fd393f35d54f3c9158631d2ae6a766885f00b89 Mon Sep 17 00:00:00 2001
+From: ClozyA <133191303+ClozyA@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:36:33 +0800
+Subject: [PATCH] fishtank: verify @modavd_ime socket owner before completing
+ IME handshake
+
+On the new engine, fishtank connects to the guest IME over adb forwarding to
+the abstract local socket @modavd_ime. While the guest IME checks the peer
+credentials (shell/root), the host previously did not verify which guest
+process owned @modavd_ime, allowing another app that bound the name first to
+receive host text input.
+
+After receiving the peer's v1 hello frame (ensuring accept() has completed and
+the connected socket fd is held by the peer), run a verification probe over a
+second connection to the same private adb server. Using root (directly or via
+su 0), read org.modavd.ime's UID from /data/system/packages.list, enumerate all
+SOCK_STREAM @modavd_ime sockets in /proc/net/unix (both listening and connected
+inodes to prevent accept-then-close-listener TOCTOU), map every inode through
+/proc/<pid>/fd, and verify every owner has matching UIDs and cmdline
+org.modavd.ime with an explicit END sentinel.
+
+Fail closed on mismatch, missing root/END, malformed output, or timeout: log a
+sanitized warning and close the socket without replying to the hello frame or
+forwarding any input.
+
+Refs ModAVD/ModAVD#600
+Refs ModAVD/ModAVD#576
+
+Change-Id: I3761fb27903f74d34eddff28e666981651e2af9f
+---
+ .../apps/fishtank/agents/ime_agent.cpp        | 391 +++++++++++++++++-
+ .../apps/fishtank/agents/ime_agent.h          |   9 +
+ .../fishtank/agents/ime_agent_unittest.cpp    | 264 +++++++++++-
+ 3 files changed, 644 insertions(+), 20 deletions(-)
+
+diff --git a/android/android-ui/apps/fishtank/agents/ime_agent.cpp b/android/android-ui/apps/fishtank/agents/ime_agent.cpp
+index 83c69295..912f6977 100644
+--- a/android/android-ui/apps/fishtank/agents/ime_agent.cpp
++++ b/android/android-ui/apps/fishtank/agents/ime_agent.cpp
+@@ -13,8 +13,15 @@
+ 
+ #include <algorithm>
+ #include <charconv>
++#include <cstdint>
++#include <map>
+ #include <mutex>
++#include <set>
++#include <sstream>
++#include <string>
++#include <string_view>
+ #include <utility>
++#include <vector>
+ 
+ namespace android::fishtank {
+ namespace {
+@@ -22,8 +29,75 @@ namespace {
+ using State = HostImeTransport::State;
+ constexpr int kMaxPayload = 65536;
+ constexpr int kMaxPending = 1024 * 1024;
++constexpr int kMaxVerifyOutput = 65536;
+ constexpr int kTimeoutMs = 5000;
+ constexpr int kFirstRetryMs = 500;
++constexpr char kExpectedImePackage[] = "org.modavd.ime";
++constexpr uint64_t kMinAppUid = 10000;
++constexpr uint64_t kPerUserUidRange = 100000;
++
++// 通过专用 adb 连接以 root 核对 /data/system/packages.list、/proc/net/unix 和
++// /proc/<pid>/fd，输出固定格式供宿主侧校验，不依赖客体额外工具（如 ss）。
++const QByteArray& peerVerifyService() {
++    static const QByteArray kService = [] {
++        const QByteArray script =
++                "ls -l /proc/[0-9]*/fd 2>/dev/null | "
++                "awk -v pkg=org.modavd.ime -v sock=@modavd_ime \""
++                "FILENAME==\\\"/data/system/packages.list\\\" { if (\\$1==pkg) print \\\"PKG \\\" \\$2; next } "
++                "FILENAME==\\\"/proc/net/unix\\\" { if (NF==8 && \\$5==\\\"0001\\\" && \\$8==sock) { print \\\"SOCK \\\" \\$6 \\\" \\\" \\$7; want[\\$7]=1 } next } "
++                "/^\\/proc\\/[0-9]+\\/fd:/ { pid=\\$0; sub(/^\\/proc\\//,\\\"\\\",pid); sub(/\\/fd:.*/,\\\"\\\",pid); next } "
++                "NF>=3 && \\$(NF-1)==\\\"->\\\" && \\$NF ~ /^socket:\\\\[[0-9]+\\\\]\\$/ { "
++                "ino=\\$NF; sub(/^socket:\\\\[/,\\\"\\\",ino); sub(/\\\\]\\$/,\\\"\\\",ino); "
++                "if (ino in want) print \\\"FD \\\" ino \\\" \\\" pid }\" "
++                "/data/system/packages.list /proc/net/unix - | "
++                "while read kind a b; do "
++                "if [ \"$kind\" = \"FD\" ]; then "
++                "uid=$(awk \"/^Uid:/{print \\$2 \\\" \\\" \\$3 \\\" \\\" \\$4 \\\" \\\" \\$5}\" /proc/$b/status 2>/dev/null); "
++                "cmd=$(tr \"\\0\" \"\\n\" < /proc/$b/cmdline 2>/dev/null | head -n 1); "
++                "printf \"OWNER %s %s %s %s\\n\" \"$a\" \"$b\" \"$uid\" \"$cmd\"; "
++                "elif [ \"$kind\" = \"PKG\" ]; then printf \"PKG %s\\n\" \"$a\"; "
++                "elif [ \"$kind\" = \"SOCK\" ]; then printf \"SOCK %s %s\\n\" \"$a\" \"$b\"; fi; "
++                "done; echo END";
++        return QByteArray("shell:if [ \"$(id -u)\" = 0 ]; then sh -c '") +
++               script + "'; else su 0 sh -c '" + script + "'; fi";
++    }();
++    return kService;
++}
++
++bool parseUint64(std::string_view value, uint64_t* out) {
++    if (value.empty()) {
++        return false;
++    }
++    uint64_t parsed = 0;
++    const auto* end = value.data() + value.size();
++    const auto result = std::from_chars(value.data(), end, parsed);
++    if (result.ec != std::errc() || result.ptr != end) {
++        return false;
++    }
++    *out = parsed;
++    return true;
++}
++
++std::string sanitizeForLog(std::string_view raw) {
++    std::string out;
++    const size_t limit = std::min<size_t>(raw.size(), 64);
++    out.reserve(limit);
++    for (size_t i = 0; i < limit; ++i) {
++        const unsigned char c = static_cast<unsigned char>(raw[i]);
++        out.push_back((c >= 0x20 && c <= 0x7e) ? static_cast<char>(c) : '?');
++    }
++    if (raw.size() > limit) {
++        out += "...";
++    }
++    return out;
++}
++
++bool uidMatchesPackage(uint64_t uid, uint64_t pkgUid) {
++    if (pkgUid < kMinAppUid || uid < kMinAppUid) {
++        return false;
++    }
++    return uid == pkgUid || (uid % kPerUserUidRange) == pkgUid;
++}
+ 
+ int portNumber(const std::string& value) {
+     int port = 0;
+@@ -46,7 +120,12 @@ QByteArray frame(char type, const QByteArray& data = {}) {
+     return le32(1 + data.size()) + type + data;
+ }
+ 
+-// 只有 enqueue 从界面线程调用。套接字、握手、读写和退避都在工作线程。
++QByteArray adbRequest(const QByteArray& service) {
++    return QByteArray::number(service.size(), 16).rightJustified(4, '0') +
++           service;
++}
++
++// 只有 enqueue 从界面线程调用。套接字、握手、校验、读写和退避都在工作线程。
+ class ImeWorker final : public QObject {
+ public:
+     using Notify = std::function<void(State, unsigned, uint64_t)>;
+@@ -57,6 +136,8 @@ public:
+           mNotify(std::move(notify)) {
+         mSocket.setProxy(QNetworkProxy::NoProxy);
+         mSocket.setReadBufferSize(kMaxPayload + 4);
++        mVerifySocket.setProxy(QNetworkProxy::NoProxy);
++        mVerifySocket.setReadBufferSize(kMaxVerifyOutput);
+         for (auto timer : {&mReadTimeout, &mWriteTimeout}) {
+             timer->setSingleShot(true);
+             connect(timer, &QTimer::timeout, this, &ImeWorker::retry);
+@@ -74,15 +155,45 @@ public:
+                 flushQueue();
+             }
+         });
++
++        connect(&mVerifySocket, &QTcpSocket::connected, this, [this] {
++            if (mStage != Stage::Verify ||
++                mVerifyStage != VerifyStage::Transport) {
++                return;
++            }
++            const auto bytes = adbRequest(mTransport);
++            if (mVerifySocket.write(bytes) != bytes.size()) {
++                failVerify("发送校验传输请求失败");
++            }
++        });
++        connect(&mVerifySocket, &QTcpSocket::errorOccurred, this,
++                [this](QAbstractSocket::SocketError error) {
++                    if (mStage != Stage::Verify ||
++                        mVerifyStage == VerifyStage::Idle) {
++                        return;
++                    }
++                    if (error == QAbstractSocket::RemoteHostClosedError &&
++                        mVerifyStage == VerifyStage::Output) {
++                        return;
++                    }
++                    failVerify("校验连接出错");
++                });
++        connect(&mVerifySocket, &QTcpSocket::readyRead, this,
++                &ImeWorker::receiveVerify);
++        connect(&mVerifySocket, &QTcpSocket::disconnected, this,
++                &ImeWorker::finishVerify);
+     }
+ 
+     ~ImeWorker() override {
++        mVerifySocket.disconnect(this);
++        mVerifySocket.abort();
+         mSocket.disconnect(this);
+         mSocket.abort();
+     }
+ 
+     void start() {
+         mStage = Stage::Transport;
++        mPendingVersion = 0;
+         mReadTimeout.start(kTimeoutMs);
+         mSocket.connectToHost(QHostAddress::LocalHost, mServer);
+     }
+@@ -103,19 +214,131 @@ public:
+     }
+ 
+ private:
+-    enum class Stage { Retry, Transport, Service, Version, Ready };
++    enum class Stage { Retry, Transport, Service, Version, Verify, Ready };
++    enum class VerifyStage { Idle, Transport, Service, Output };
++
++    void stopVerifySocket() {
++        mVerifyStage = VerifyStage::Idle;
++        mVerifyOutput.clear();
++        mVerifySocket.abort();
++    }
++
++    void failVerify(const std::string& reason) {
++        if (mStage != Stage::Verify) {
++            return;
++        }
++        if (mLastVerifyWarning != reason || mRetryMs == kFirstRetryMs) {
++            mLastVerifyWarning = reason;
++            qWarning("modavd_ime: 拒绝未通过校验的对端（%s），不发送输入",
++                     reason.c_str());
++        }
++        retry();
++    }
++
++    void startVerify(uint32_t version) {
++        mPendingVersion = version;
++        mStage = Stage::Verify;
++        mVerifyStage = VerifyStage::Transport;
++        mVerifyOutput.clear();
++        mReadTimeout.start(kTimeoutMs);
++        mVerifySocket.abort();
++        mVerifySocket.connectToHost(QHostAddress::LocalHost, mServer);
++    }
++
++    void receiveVerify() {
++        if (mStage != Stage::Verify || mVerifyStage == VerifyStage::Idle) {
++            return;
++        }
++        if (mVerifyStage == VerifyStage::Transport ||
++            mVerifyStage == VerifyStage::Service) {
++            while (mVerifyStage == VerifyStage::Transport ||
++                   mVerifyStage == VerifyStage::Service) {
++                if (mVerifySocket.bytesAvailable() < 4) {
++                    return;
++                }
++                if (mVerifySocket.read(4) != "OKAY") {
++                    failVerify("adb 校验通道返回失败");
++                    return;
++                }
++                if (mVerifyStage == VerifyStage::Transport) {
++                    mVerifyStage = VerifyStage::Service;
++                    const auto bytes = adbRequest(peerVerifyService());
++                    if (mVerifySocket.write(bytes) != bytes.size()) {
++                        failVerify("发送校验命令失败");
++                        return;
++                    }
++                } else {
++                    mVerifyStage = VerifyStage::Output;
++                }
++            }
++        }
++        if (mVerifyStage == VerifyStage::Output &&
++            mVerifySocket.bytesAvailable() > 0) {
++            const auto chunk = mVerifySocket.readAll();
++            if (mVerifyOutput.size() + chunk.size() > kMaxVerifyOutput) {
++                failVerify("校验输出超出上限");
++                return;
++            }
++            mVerifyOutput.append(chunk);
++        }
++    }
++
++    void finishVerify() {
++        if (mStage != Stage::Verify || mVerifyStage == VerifyStage::Idle) {
++            return;
++        }
++        receiveVerify();
++        if (mStage != Stage::Verify) {
++            return;
++        }
++        if (mVerifyStage != VerifyStage::Output) {
++            failVerify("校验通道提前断开");
++            return;
++        }
++        const std::string output(mVerifyOutput.constData(),
++                                 static_cast<size_t>(mVerifyOutput.size()));
++        stopVerifySocket();
++
++        const auto verdict = verifyModavdImePeerOutput(output);
++        if (!verdict.ok) {
++            failVerify(verdict.reason);
++            return;
++        }
++
++        const auto reply = frame('V', le32(1));
++        if (mSocket.write(reply) != reply.size()) {
++            retry();
++            return;
++        }
++        mStage = Stage::Ready;
++        mReceivedFocus = false;
++        mState.connected = true;
++        mState.version = mPendingVersion;
++        mLastVerifyWarning.clear();
++        qDebug("modavd_ime: 对端校验通过（org.modavd.ime），v1 握手完成");
++        mNotify(mState, HostImeTransport::kConnectionChanged, mEpoch);
++        if (mSocket.bytesAvailable() > 0) {
++            receive();
++        }
++    }
+ 
+     void retry() {
+         if (mStage == Stage::Retry) {
+             return;
+         }
+-        if (mRetryMs == kFirstRetryMs) {
++        if (mStage == Stage::Verify && mLastVerifyWarning.empty()) {
++            mLastVerifyWarning = "校验超时或连接中断";
++            qWarning("modavd_ime: 无法完成对端校验（%s），不发送输入",
++                     mLastVerifyWarning.c_str());
++        } else if (mRetryMs == kFirstRetryMs) {
+             qDebug("modavd_ime: 连接失败或中断，阶段 %d，将退避重试",
+                    int(mStage));
+         }
+         mStage = Stage::Retry;
++        mPendingVersion = 0;
+         mReadTimeout.stop();
+         mWriteTimeout.stop();
++        stopVerifySocket();
+         mSocket.abort();
+         resetQueue();
+         if (mState.connected) {
+@@ -152,16 +375,18 @@ private:
+     }
+ 
+     void request(const QByteArray& service) {
+-        const auto bytes =
+-                QByteArray::number(service.size(), 16).rightJustified(4, '0') +
+-                service;
++        const auto bytes = adbRequest(service);
+         if (mSocket.write(bytes) != bytes.size()) {
+             retry();
+         }
+     }
+ 
+     void receive() {
+-        while (mStage != Stage::Retry && mSocket.bytesAvailable() >= 4) {
++        if (mStage == Stage::Verify) {
++            return;
++        }
++        while (mStage != Stage::Retry && mStage != Stage::Verify &&
++               mSocket.bytesAvailable() >= 4) {
+             if (mStage == Stage::Transport || mStage == Stage::Service) {
+                 if (mSocket.read(4) != "OKAY") {
+                     retry();  // 包括 FAIL，不记录服务返回的任何字符串。
+@@ -212,16 +437,9 @@ private:
+             if (!version) {
+                 return false;
+             }
+-            const auto reply = frame('V', le32(1));
+-            if (mSocket.write(reply) != reply.size()) {
+-                return false;
+-            }
+-            mStage = Stage::Ready;
+-            mReceivedFocus = false;
+-            mState.connected = true;
+-            mState.version = version;
+-            qDebug("modavd_ime: v1 握手完成");
+-            mNotify(mState, HostImeTransport::kConnectionChanged, mEpoch);
++            // 对端已 accept 并发出 V 帧；确认 @modavd_ime 归属 org.modavd.ime
++            // 后再回复 V 进入 Ready，不向未验明身份的对端发送任何数据。
++            startVerify(version);
+             return true;
+         }
+         if (*p == 'F' && payload.size() >= 10 && (p[1] == 0 || p[1] == 1)) {
+@@ -252,9 +470,14 @@ private:
+     const int mServer;
+     const Notify mNotify;
+     QTcpSocket mSocket{this};
++    QTcpSocket mVerifySocket{this};
+     QTimer mReadTimeout{this};
+     QTimer mWriteTimeout{this};
+     Stage mStage = Stage::Retry;
++    VerifyStage mVerifyStage = VerifyStage::Idle;
++    QByteArray mVerifyOutput;
++    uint32_t mPendingVersion = 0;
++    std::string mLastVerifyWarning;
+     int mRetryMs = kFirstRetryMs;
+     State mState;
+     bool mReceivedFocus = false;
+@@ -357,6 +580,140 @@ private:
+ 
+ }  // namespace
+ 
++PeerVerificationResult verifyModavdImePeerOutput(const std::string& output) {
++    struct OwnerRecord {
++        uint64_t inode = 0;
++        uint64_t pid = 0;
++        uint64_t ruid = 0;
++        uint64_t euid = 0;
++        uint64_t suid = 0;
++        uint64_t fsuid = 0;
++        std::string cmd;
++    };
++
++    bool sawEnd = false;
++    bool hasPkg = false;
++    uint64_t pkgUid = 0;
++    std::set<uint64_t> allInodes;
++    std::set<uint64_t> connectedInodes;
++    std::vector<OwnerRecord> owners;
++
++    std::istringstream lines(output);
++    std::string line;
++    while (std::getline(lines, line)) {
++        if (!line.empty() && line.back() == '\r') {
++            line.pop_back();
++        }
++        if (line.empty()) {
++            continue;
++        }
++        if (sawEnd) {
++            return {false, "校验输出在结束标记后仍有额外内容"};
++        }
++        if (line == "END") {
++            sawEnd = true;
++            continue;
++        }
++        if (line.rfind("PKG ", 0) == 0) {
++            std::istringstream iss(line.substr(4));
++            std::string uidStr, extra;
++            uint64_t uid = 0;
++            if (!(iss >> uidStr) || (iss >> extra) ||
++                !parseUint64(uidStr, &uid) || uid < kMinAppUid ||
++                uid >= kPerUserUidRange) {
++                return {false, "packages.list 中的 org.modavd.ime UID 无效"};
++            }
++            if (hasPkg && pkgUid != uid) {
++                return {false, "packages.list 中存在冲突的 org.modavd.ime UID"};
++            }
++            hasPkg = true;
++            pkgUid = uid;
++            continue;
++        }
++        if (line.rfind("SOCK ", 0) == 0) {
++            std::istringstream iss(line.substr(5));
++            std::string state, inoStr, extra;
++            uint64_t ino = 0;
++            if (!(iss >> state >> inoStr) || (iss >> extra) ||
++                state.size() != 2 || !parseUint64(inoStr, &ino) || ino == 0) {
++                return {false, "无法解析 /proc/net/unix 中的套接字项"};
++            }
++            allInodes.insert(ino);
++            if (state == "03") {
++                connectedInodes.insert(ino);
++            }
++            continue;
++        }
++        if (line.rfind("OWNER ", 0) == 0) {
++            const std::string_view rest = std::string_view(line).substr(6);
++            size_t pos = 0;
++            uint64_t fields[6] = {};
++            for (int i = 0; i < 6; ++i) {
++                while (pos < rest.size() && rest[pos] == ' ') {
++                    ++pos;
++                }
++                const size_t start = pos;
++                while (pos < rest.size() && rest[pos] != ' ') {
++                    ++pos;
++                }
++                if (start == pos ||
++                    !parseUint64(rest.substr(start, pos - start), &fields[i])) {
++                    return {false, "无法解析套接字持有进程的身份信息"};
++                }
++            }
++            if (fields[0] == 0 || fields[1] == 0) {
++                return {false, "套接字持有进程的 inode 或 PID 无效"};
++            }
++            std::string cmd;
++            if (pos < rest.size() && rest[pos] == ' ') {
++                cmd.assign(rest.substr(pos + 1));
++            }
++            owners.push_back(OwnerRecord{
++                    fields[0], fields[1], fields[2], fields[3], fields[4],
++                    fields[5], std::move(cmd)});
++            continue;
++        }
++        return {false, "校验命令输出了未预期的内容（可能缺少 root 权限）"};
++    }
++
++    if (!sawEnd) {
++        return {false, "校验命令未正常结束（可能缺少 root 权限）"};
++    }
++    if (!hasPkg) {
++        return {false, "未在 packages.list 中找到 org.modavd.ime"};
++    }
++    if (connectedInodes.empty()) {
++        return {false, "未在 /proc/net/unix 中找到已连接的 @modavd_ime 套接字"};
++    }
++
++    std::set<uint64_t> ownedInodes;
++    for (const auto& owner : owners) {
++        if (allInodes.find(owner.inode) == allInodes.end()) {
++            return {false, "持有进程记录与 @modavd_ime 套接字列表不一致"};
++        }
++        const bool sameUids = owner.ruid == owner.euid &&
++                              owner.ruid == owner.suid &&
++                              owner.ruid == owner.fsuid;
++        if (!sameUids || !uidMatchesPackage(owner.ruid, pkgUid) ||
++            owner.cmd != kExpectedImePackage) {
++            return {false,
++                    "持有进程不是 org.modavd.ime（pid=" +
++                            std::to_string(owner.pid) +
++                            ", uid=" + std::to_string(owner.ruid) + ", cmd=" +
++                            sanitizeForLog(owner.cmd) + "）"};
++        }
++        ownedInodes.insert(owner.inode);
++    }
++
++    for (const uint64_t ino : allInodes) {
++        if (ownedInodes.find(ino) == ownedInodes.end()) {
++            return {false, "存在无法确认归属的 @modavd_ime 套接字（inode=" +
++                                   std::to_string(ino) + "）"};
++        }
++    }
++    return {true, {}};
++}
++
+ std::unique_ptr<HostImeTransport> createImeAgent(
+         const std::string& requestedSerial,
+         const std::string& discoveredSerial,
+diff --git a/android/android-ui/apps/fishtank/agents/ime_agent.h b/android/android-ui/apps/fishtank/agents/ime_agent.h
+index 1d83e0bf..5a67c31e 100644
+--- a/android/android-ui/apps/fishtank/agents/ime_agent.h
++++ b/android/android-ui/apps/fishtank/agents/ime_agent.h
+@@ -9,6 +9,15 @@
+ 
+ namespace android::fishtank {
+ 
++struct PeerVerificationResult {
++    bool ok = false;
++    std::string reason;
++};
++
++// 校验客体探针输出，确认抽象套接字 @modavd_ime 的所有已连接与监听套接字均由
++// org.modavd.ime 持有。
++PeerVerificationResult verifyModavdImePeerOutput(const std::string& output);
++
+ // 两个串号分别来自 -fishtank 和发现文件 port.serial，均为十进制控制台端口。
+ // 缺失、冲突或没有显式专用 adb 端口时返回空，不探测其他设备。
+ std::unique_ptr<HostImeTransport> createImeAgent(
+diff --git a/android/android-ui/apps/fishtank/agents/ime_agent_unittest.cpp b/android/android-ui/apps/fishtank/agents/ime_agent_unittest.cpp
+index 15e45965..a8a54c3b 100644
+--- a/android/android-ui/apps/fishtank/agents/ime_agent_unittest.cpp
++++ b/android/android-ui/apps/fishtank/agents/ime_agent_unittest.cpp
+@@ -20,6 +20,27 @@ const QByteArray kFocus =
+         QByteArray::fromHex("0a000000 46 01 01000200 06000012");
+ const QByteArray kCursor =
+         QByteArray::fromHex("11000000 52 ffffffff 02000000 04030201 00000080");
++const QByteArray kValidPeerProbe =
++        "PKG 10235\r\n"
++        "SOCK 01 12698\r\n"
++        "SOCK 03 12699\r\n"
++        "OWNER 12698 1343 10235 10235 10235 10235 org.modavd.ime\r\n"
++        "OWNER 12699 1343 10235 10235 10235 10235 org.modavd.ime\r\n"
++        "END\r\n";
++const QByteArray kHijackedPeerProbe =
++        "PKG 10235\r\n"
++        "SOCK 01 20001\r\n"
++        "SOCK 03 20002\r\n"
++        "OWNER 20001 4040 10299 10299 10299 10299 com.evil.ime\r\n"
++        "OWNER 20002 4040 10299 10299 10299 10299 com.evil.ime\r\n"
++        "END\r\n";
++const QByteArray kMixedToctouPeerProbe =
++        "PKG 10235\r\n"
++        "SOCK 01 12698\r\n"
++        "SOCK 03 20002\r\n"
++        "OWNER 12698 1343 10235 10235 10235 10235 org.modavd.ime\r\n"
++        "OWNER 20002 4040 10299 10299 10299 10299 com.evil.ime\r\n"
++        "END\r\n";
+ 
+ template <class Predicate>
+ bool waitFor(Predicate ready, int timeoutMs = 3000) {
+@@ -61,10 +82,14 @@ protected:
+                 });
+     }
+ 
+-    void expectBytes(const QByteArray& bytes) {
++    void expectBytesOn(QTcpSocket* socket, const QByteArray& bytes) {
+         ASSERT_TRUE(waitFor(
+-                [&] { return peer->bytesAvailable() >= bytes.size(); }));
+-        EXPECT_EQ(bytes, peer->read(bytes.size()));
++                [&] { return socket->bytesAvailable() >= bytes.size(); }));
++        EXPECT_EQ(bytes, socket->read(bytes.size()));
++    }
++
++    void expectBytes(const QByteArray& bytes) {
++        expectBytesOn(peer, bytes);
+     }
+ 
+     void acceptTransport() {
+@@ -81,12 +106,50 @@ protected:
+         ASSERT_NO_FATAL_FAILURE(expectBytes("0018localabstract:modavd_ime"));
+     }
+ 
++    QTcpSocket* acceptVerifyShell() {
++        EXPECT_TRUE(waitFor([&] { return server.hasPendingConnections(); }));
++        QTcpSocket* verifyPeer = server.nextPendingConnection();
++        EXPECT_NE(nullptr, verifyPeer);
++        if (!verifyPeer) {
++            return nullptr;
++        }
++        expectBytesOn(verifyPeer, "001chost:transport:emulator-5554");
++        verifyPeer->write("OKAY");
++        verifyPeer->flush();
++        EXPECT_TRUE(waitFor([&] { return verifyPeer->bytesAvailable() >= 4; }));
++        bool ok = false;
++        const int len = verifyPeer->read(4).toInt(&ok, 16);
++        EXPECT_TRUE(ok);
++        EXPECT_GT(len, 6);
++        EXPECT_TRUE(
++                waitFor([&] { return verifyPeer->bytesAvailable() >= len; }));
++        const QByteArray cmd = verifyPeer->read(len);
++        EXPECT_TRUE(cmd.startsWith("shell:"));
++        return verifyPeer;
++    }
++
++    void answerVerify(const QByteArray& probeOutput, bool okService = true) {
++        QTcpSocket* verifyPeer = acceptVerifyShell();
++        ASSERT_NE(nullptr, verifyPeer);
++        if (!okService) {
++            verifyPeer->write("FAIL0004deny");
++            verifyPeer->flush();
++            verifyPeer->disconnectFromHost();
++            return;
++        }
++        verifyPeer->write("OKAY" + probeOutput);
++        verifyPeer->flush();
++        verifyPeer->disconnectFromHost();
++    }
++
+     void handshake() {
+         ASSERT_NO_FATAL_FAILURE(openService());
+         peer->write("OKAY" + kHello.left(2));
+         peer->flush();
+         EXPECT_FALSE(agent->getState().connected);
+         peer->write(kHello.mid(2));
++        peer->flush();
++        ASSERT_NO_FATAL_FAILURE(answerVerify(kValidPeerProbe));
+         ASSERT_NO_FATAL_FAILURE(expectBytes(kHello));
+         peer->write(kFocus + kCursor);
+         ASSERT_TRUE(waitFor([&] { return agent->getState().hasCursor; }));
+@@ -270,5 +333,200 @@ TEST_F(ImeAgentTest, BoundedQueueAndUtf8Boundary) {
+                         QByteArray::fromHex("05000000 43 f09f9880")));
+ }
+ 
++TEST(ImePeerVerifyTest, ParserAcceptsOnlyLegitimateModavdImeOwners) {
++    // 正常单用户与多用户 UID。
++    EXPECT_TRUE(verifyModavdImePeerOutput(kValidPeerProbe.toStdString()).ok);
++    EXPECT_TRUE(verifyModavdImePeerOutput(
++                        "PKG 10235\n"
++                        "SOCK 01 10\n"
++                        "SOCK 03 11\n"
++                        "OWNER 10 99 110235 110235 110235 110235 org.modavd.ime\n"
++                        "OWNER 11 99 110235 110235 110235 110235 org.modavd.ime\n"
++                        "END\n")
++                        .ok);
++
++    // 另一应用抢先监听与接入。
++    auto hijacked = verifyModavdImePeerOutput(kHijackedPeerProbe.toStdString());
++    EXPECT_FALSE(hijacked.ok);
++    EXPECT_NE(hijacked.reason.find("com.evil.ime"), std::string::npos);
++
++    // TOCTOU：攻击者接住连接后关闭监听，真输入法随后重新监听。
++    EXPECT_FALSE(verifyModavdImePeerOutput(kMixedToctouPeerProbe.toStdString())
++                         .ok);
++
++    // 伪造 cmdline 但 UID 不匹配。
++    EXPECT_FALSE(verifyModavdImePeerOutput(
++                         "PKG 10235\n"
++                         "SOCK 03 11\n"
++                         "OWNER 11 99 10299 10299 10299 10299 org.modavd.ime\n"
++                         "END\n")
++                         .ok);
++
++    // shell (2000) 或 root (0) 监听。
++    EXPECT_FALSE(verifyModavdImePeerOutput(
++                         "PKG 10235\n"
++                         "SOCK 03 11\n"
++                         "OWNER 11 99 2000 2000 2000 2000 sh\n"
++                         "END\n")
++                         .ok);
++
++    // 缺少已连接套接字（03）、存在未认领 inode、缺少 PKG、缺少 END、额外输出。
++    EXPECT_FALSE(verifyModavdImePeerOutput(
++                         "PKG 10235\n"
++                         "SOCK 01 10\n"
++                         "OWNER 10 99 10235 10235 10235 10235 org.modavd.ime\n"
++                         "END\n")
++                         .ok);
++    EXPECT_FALSE(verifyModavdImePeerOutput(
++                         "PKG 10235\n"
++                         "SOCK 01 10\n"
++                         "SOCK 03 11\n"
++                         "OWNER 10 99 10235 10235 10235 10235 org.modavd.ime\n"
++                         "END\n")
++                         .ok);
++    EXPECT_FALSE(verifyModavdImePeerOutput(
++                         "SOCK 03 11\n"
++                         "OWNER 11 99 10235 10235 10235 10235 org.modavd.ime\n"
++                         "END\n")
++                         .ok);
++    EXPECT_FALSE(verifyModavdImePeerOutput(
++                         "PKG 10235\n"
++                         "SOCK 03 11\n"
++                         "OWNER 11 99 10235 10235 10235 10235 org.modavd.ime\n")
++                         .ok);
++    EXPECT_FALSE(verifyModavdImePeerOutput("su: not found\n").ok);
++    EXPECT_FALSE(verifyModavdImePeerOutput("").ok);
++
++    // 恶意 cmdline 中的控制字符会被清洗。
++    auto ctrl = verifyModavdImePeerOutput(
++            "PKG 10235\n"
++            "SOCK 03 11\n"
++            "OWNER 11 99 10299 10299 10299 10299 evil\x1b[31mapp\n"
++            "END\n");
++    EXPECT_FALSE(ctrl.ok);
++    EXPECT_EQ(ctrl.reason.find('\x1b'), std::string::npos);
++}
++
++TEST_F(ImeAgentTest, RejectsHijackedListenerAndLogsWithoutSendingInput) {
++    static std::vector<std::string> warnings;
++    warnings.clear();
++    const auto prevHandler = qInstallMessageHandler(
++            [](QtMsgType type, const QMessageLogContext&, const QString& msg) {
++                if (type == QtWarningMsg) {
++                    warnings.push_back(msg.toStdString());
++                }
++            });
++
++    ASSERT_NO_FATAL_FAILURE(start());
++    ASSERT_NO_FATAL_FAILURE(openService());
++    // 攻击者抢先监听并发来合法的 V 与 F 帧。
++    peer->write("OKAY" + kHello + kFocus);
++    peer->flush();
++    ASSERT_NO_FATAL_FAILURE(answerVerify(kHijackedPeerProbe));
++    ASSERT_TRUE(waitFor([&] {
++        return peer->state() == QAbstractSocket::UnconnectedState;
++    }));
++    // 未向攻击者回复 V 帧或发送任何输入，也不进入已连接状态。
++    EXPECT_EQ(0, peer->bytesAvailable());
++    EXPECT_EQ(0, callbacks);
++    EXPECT_FALSE(agent->getState().connected);
++    EXPECT_FALSE(agent->sendCommit("secret"));
++
++    bool logged = false;
++    for (const auto& w : warnings) {
++        if (w.find("modavd_ime:") != std::string::npos &&
++            w.find("com.evil.ime") != std::string::npos) {
++            logged = true;
++            break;
++        }
++    }
++    EXPECT_TRUE(logged);
++    qInstallMessageHandler(prevHandler);
++
++    // 退避重试后若真正输入法恢复监听，应能正常完成握手并送字。
++    ASSERT_NO_FATAL_FAILURE(handshake());
++    ASSERT_TRUE(agent->sendCommit("ok"));
++    ASSERT_NO_FATAL_FAILURE(
++            expectBytes(QByteArray::fromHex("03000000 43 6f6b")));
++}
++
++TEST_F(ImeAgentTest, RejectsMixedOwnerToctouAndVerifyFailure) {
++    ASSERT_NO_FATAL_FAILURE(start());
++    ASSERT_NO_FATAL_FAILURE(openService());
++    peer->write("OKAY" + kHello);
++    peer->flush();
++    ASSERT_NO_FATAL_FAILURE(answerVerify(kMixedToctouPeerProbe));
++    ASSERT_TRUE(waitFor([&] {
++        return peer->state() == QAbstractSocket::UnconnectedState;
++    }));
++    EXPECT_EQ(0, peer->bytesAvailable());
++    EXPECT_EQ(0, callbacks);
++
++    // 校验通道被拒绝（FAIL）时同样按失败关闭。
++    ASSERT_NO_FATAL_FAILURE(openService());
++    peer->write("OKAY" + kHello);
++    peer->flush();
++    ASSERT_NO_FATAL_FAILURE(answerVerify({}, /*okService=*/false));
++    ASSERT_TRUE(waitFor([&] {
++        return peer->state() == QAbstractSocket::UnconnectedState;
++    }));
++    EXPECT_EQ(0, peer->bytesAvailable());
++    EXPECT_EQ(0, callbacks);
++}
++
++TEST_F(ImeAgentTest, BuffersFocusFramesDuringVerification) {
++    ASSERT_NO_FATAL_FAILURE(start());
++    ASSERT_NO_FATAL_FAILURE(openService());
++    // V、F、R 连续到达时，校验完成前不会先通知 UI 或回发 V。
++    peer->write("OKAY" + kHello + kFocus + kCursor);
++    peer->flush();
++    QTcpSocket* verifyPeer = acceptVerifyShell();
++    ASSERT_NE(nullptr, verifyPeer);
++    EXPECT_FALSE(agent->getState().connected);
++    EXPECT_EQ(0, callbacks);
++    EXPECT_EQ(0, peer->bytesAvailable());
++
++    verifyPeer->write("OKAY" + kValidPeerProbe);
++    verifyPeer->flush();
++    verifyPeer->disconnectFromHost();
++
++    ASSERT_NO_FATAL_FAILURE(expectBytes(kHello));
++    ASSERT_TRUE(waitFor([&] { return agent->getState().hasCursor; }));
++    EXPECT_TRUE(agent->getState().connected);
++    EXPECT_TRUE(agent->getState().textMode);
++}
++
++TEST_F(ImeAgentTest, CloseDuringVerificationDoesNotHang) {
++    ASSERT_NO_FATAL_FAILURE(start());
++    ASSERT_NO_FATAL_FAILURE(openService());
++    peer->write("OKAY" + kHello);
++    peer->flush();
++    QTcpSocket* verifyPeer = acceptVerifyShell();
++    ASSERT_NE(nullptr, verifyPeer);
++    QElapsedTimer timer;
++    timer.start();
++    agent.reset();
++    EXPECT_LT(timer.elapsed(), 1000);
++    EXPECT_TRUE(waitFor([&] {
++        return peer->state() == QAbstractSocket::UnconnectedState &&
++               verifyPeer->state() == QAbstractSocket::UnconnectedState;
++    }));
++}
++
++TEST_F(ImeAgentTest, PeerDisconnectDuringVerificationRetriesCleanly) {
++    ASSERT_NO_FATAL_FAILURE(start());
++    ASSERT_NO_FATAL_FAILURE(openService());
++    peer->write("OKAY" + kHello);
++    peer->flush();
++    QTcpSocket* verifyPeer = acceptVerifyShell();
++    ASSERT_NE(nullptr, verifyPeer);
++    peer->abort();
++    ASSERT_TRUE(waitFor([&] {
++        return verifyPeer->state() == QAbstractSocket::UnconnectedState;
++    }));
++    EXPECT_EQ(0, callbacks);
++    ASSERT_NO_FATAL_FAILURE(handshake());
++}
++
+ }  // namespace
+ }  // namespace android::fishtank
+-- 
+2.55.0.windows.3
+
