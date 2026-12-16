@@ -1749,6 +1749,194 @@ class ReleaseChecks(unittest.TestCase):
                                              self.sums_line(path.name, path.read_bytes()), encoding="utf-8")
         return path
 
+    def flutter_zip(self, root, extra=None):
+        """Tiny stand-ins. Nothing in it is reviewed any more: any font, manifest or runtime file is taken as it is."""
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / "ModAVD-FlutterUI-0.52.0-flutterui.1-win-x64.zip"
+        a = release.FLUTTER_ROOT + "data/flutter_assets/"
+        files = {"ModAVD.exe": b"flutter", "NOTICE": b"notice\r\n", "LICENSE": (release.REPO / "package/LICENSE").read_bytes(),
+                 "tools/modavd.exe": b"not official", "modavd-manager.json": b"{}", "ui/other.exe": b"no",
+                 "ui/flutter/flutter_windows.dll": b"engine", "ui/flutter/modavd_fluent.exe": b"runner",
+                 "ui/flutter/data/app.so": b"app", "ui/flutter/data/icudtl.dat": b"icu",
+                 "ui/flutter/file_selector_windows_plugin.dll": b"plugin", a + "AssetManifest.bin": b"assets",
+                 a + "NOTICES.Z": b"not even gzip",
+                 a + "FontManifest.json": b'[{"fonts":[{"asset":"assets/fonts/GoogleSans.ttf"}]}]',
+                 a + "assets/fonts/GoogleSans.ttf": b"font", a + "assets/fonts/googlesans-OFL.txt": b"ofl",
+                 **(extra or {})}
+        with zipfile.ZipFile(path, "w") as z:
+            for name, data in files.items():
+                if data is not None:
+                    z.writestr(name, data)
+        return path
+
+    def test_flutter_latest_and_optional_sums(self):
+        root = self.folder()
+        path = self.flutter_zip(root / "release")
+        tag = "independent-beta.2"  # the actual tag, not the package version or the ZIP version
+        assets = [{"name": path.name, "digest": "sha256:" + release.sha(path)}]
+        sums = None
+
+        def gh(*argv):
+            self.assertEqual(argv[:2], ("gh", "release"))
+            self.assertIn(release.FLUTTER_REPO, argv)
+            if argv[2] == "list":
+                self.assertIn("--exclude-drafts", argv)
+                self.assertNotIn("--exclude-pre-releases", argv)
+                return json.dumps([{"tagName": tag}])
+            self.assertEqual(argv[3], tag)
+            if argv[2] == "view":
+                return json.dumps({"tagName": tag, "isDraft": False, "assets": assets})
+            self.assertEqual(argv[2], "download")
+            dest = Path(argv[argv.index("--dir") + 1])
+            shutil.copy(path, dest / path.name)
+            if sums is not None:
+                self.assertIn("SHA256SUMS.txt", argv)
+                (dest / "SHA256SUMS.txt").write_text(sums, encoding="utf-8")
+
+        with mock.patch.object(release, "run", return_value="[]"), self.assertRaisesRegex(ValueError, "no usable"):
+            release.select_flutter("latest", root)
+        with mock.patch.object(release, "run", side_effect=[json.dumps([{"tagName": tag}]),
+                                                           json.dumps({"isDraft": True, "tagName": tag, "assets": assets})]):
+            with self.assertRaisesRegex(ValueError, "non-draft"):
+                release.select_flutter("latest", root)
+        with mock.patch.object(release, "run", side_effect=gh):
+            selected = release.select_flutter("latest", root)
+            info = release.flutter_release(selected["path"], tag)
+            self.assertEqual(selected["pin"], release.flutter_pin(info))
+            self.assertIsNone(info["sums_sha256"])
+            self.assertEqual(info["zip_sha256"], release.sha(path))
+            self.assertEqual(info["files"][release.FLUTTER_EXE], hashlib.sha256(b"flutter").hexdigest())
+            self.assertEqual(info["files"]["ui/flutter/data/app.so"], hashlib.sha256(b"app").hexdigest())
+            table = "\n".join(release.flutter_table(info))
+            for value in [tag, "locally calculated", release.sha(path), *info["files"], *info["files"].values()]:
+                self.assertIn(value, table)
+            self.assertEqual(release.select_flutter("latest", root), selected)
+            assets.append({"name": "SHA256SUMS.txt"})
+            with self.assertRaisesRegex(ValueError, "missing published"):
+                release.select_flutter("latest", root)
+            listed = self.sums_line(path.name, path.read_bytes())
+            for sums in (self.sums_line(path.name, b"wrong"), listed + self.sums_line("ModAVD.exe", b"wrong"),
+                         listed + self.sums_line("ui/flutter/data/app.so", b"wrong")):
+                with self.assertRaisesRegex(ValueError, "differs from SHA256SUMS"):
+                    release.select_flutter("latest", root)
+            sums = listed + self.sums_line("ui/flutter/missing.dll", b"missing")
+            with self.assertRaisesRegex(ValueError, "missing.dll"):
+                release.select_flutter("latest", root)
+            sums = listed + self.sums_line("ModAVD.exe", b"flutter")
+            self.assertNotEqual(release.select_flutter("latest", root)["pin"], selected["pin"])
+            assets[1]["digest"] = "sha256:" + "0" * 64
+            with self.assertRaisesRegex(ValueError, "SHA256SUMS.txt differs from the GitHub asset digest"):
+                release.select_flutter("latest", root)
+            assets[0]["digest"] = "sha256:" + "0" * 64
+            with self.assertRaisesRegex(ValueError, "asset digest"):
+                release.select_flutter("latest", root)
+
+    def test_flutter_any_font_and_owner_name_are_taken(self):
+        """Whether it works is not checked: unknown fonts, a FontManifest naming them, a NOTICES.Z that is not
+        gzip and a build that only runs under its original ModAVD.exe name are all packaged as they are."""
+        root = self.folder()
+        a = release.FLUTTER_ROOT + "data/flutter_assets/"
+        extra = {a + "packages/fluent_ui/fonts/SegoeIcons.ttf": b"unreviewed",
+                 a + "packages/fluent_ui/fonts/FluentIcons.ttf": b"unreviewed",
+                 a + "FontManifest.json": b'[{"fonts":[{"asset":"missing.ttf"}]}]',
+                 a + "NOTICES.Z": b"not gzip"}
+        info = release.flutter_release(self.flutter_zip(root / "any", extra))
+        self.assertEqual(info["tag"], "v0.52.0-flutterui.1")
+        for name in extra:
+            self.assertIn(name, info["files"])
+        self.assertEqual(info["files"][release.FLUTTER_EXE], hashlib.sha256(b"flutter").hexdigest())
+
+    def test_flutter_rejects_unsafe_zip(self):
+        root = self.folder()
+        for i, (name, value, error) in enumerate([
+                ("ModAVD.exe", None, "lacks"), ("NOTICE", None, "lacks"),
+                ("ui/flutter/../../ModAVD.exe", b"x", "Unsafe"),
+                ("ui/flutter/con.txt", b"x", "unsafe"), ("ui/flutter/Data/APP.SO", b"x", "duplicate"),
+                ("ui/flutter/data", b"x", "collision"), ("ui/flutter/data:a", b"x", "unsafe")]):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, error):
+                release.flutter_release(self.flutter_zip(root / str(i), {name: value}))
+        path = root / "ModAVD-FlutterUI-0.1-win-x64.zip"
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("ModAVD.exe", b"x")
+            z.writestr("NOTICE", b"n")
+        with self.assertRaisesRegex(ValueError, "lacks ui/flutter/"):
+            release.flutter_release(path)
+
+    def assemble_flutter_fixture(self, root, selected, nuxt=None):
+        args = self.public_repos(root)
+        args.community_manager = nuxt
+        if selected:
+            args.community_flutter, args.flutter_pin = selected["path"], selected["pin"]
+        args.version = args.build = "0.53.0"
+        args.output, args.snapshot, args.sdk = root / "out", root / "input.json", root / "sdk"
+        args.package, args.changelog = root, None
+        release.save(args.snapshot, {"build": args.build})
+        tree = args.output / "release" / release.package_name(args.version)
+        tree.mkdir(parents=True)
+        self.notice_tree(root)
+        # no Apache-2.0.txt: FlutterUI no longer requires one for Material Icons
+        (root / "LICENSES/Apache-2.0.txt").unlink()
+        self.notice_tree(tree)
+        with (mock.patch.object(release, "read_changelog", return_value=[{"min_automas": "5.9.0-beta.1"}]),
+              mock.patch.object(release, "sdk_upstream", return_value="37.2.10"),
+              mock.patch.object(release, "copy_sdk", return_value=([], {})), mock.patch.object(release, "copy_pinned_components")):
+            release.assemble(args)
+        self.write_zip(args.output / (tree.name + ".zip"), tree, "")
+        release.verify_zip(args)
+        return args, tree, release.load(args.output / "snapshot.json")["own"]
+
+    def test_flutter_assembly_with_nuxt_and_snapshot(self):
+        root = self.folder()
+        path = self.flutter_zip(root / "flutter")
+        selected = release.select_flutter(path, root)
+        args, tree, own = self.assemble_flutter_fixture(root, selected, self.community_zip(root / "nuxt"))
+        info = own["community_flutter"]
+        self.assertEqual(info["tag"], "v0.52.0-flutterui.1")
+        self.assertEqual(info["zip_sha256"], release.sha(path))
+        self.assertNotIn(str(root), json.dumps(info))
+        for name, digest in info["files"].items():
+            self.assertEqual(release.sha(tree / name), digest)
+        for name, blob in [("ModAVD.exe", b"gui"), ("tools/modavd.exe", b"cli"), (release.COMMUNITY_EXE, b"nuxt"),
+                           (release.FLUTTER_EXE, b"flutter"), (release.FLUTTER_NOTICE, b"notice\r\n")]:
+            self.assertEqual((tree / name).read_bytes(), blob)
+        for name in ["ui/other.exe", "modavd-manager.json", "LICENSE"]:
+            self.assertFalse((tree / name).exists())
+        for ext in ("txt", "csv"):
+            notice = (tree / f"LICENSES/NOTICE.{ext}").read_text(encoding="utf-8")
+            for part in (info["tag"], own["community"]["tag"], "GoogleSans.ttf", "googlesans-OFL.txt", "NOTICES.Z",
+                         "BSD-3-Clause"):
+                self.assertIn(part, notice)
+            self.assertNotIn("{{", notice)
+        (tree / "sdk/emulator/NOTICE.csv").write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "missing FlutterUI notices"):
+            release.verify_zip(args)
+        (tree / "ui/flutter/data/app.so").write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "differ from snapshot"):
+            release.verify_zip(args)
+        path.with_name("SHA256SUMS.txt").write_text(self.sums_line(path.name, path.read_bytes()), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "changed after selection"):
+            release.public_sources(args)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
+    def test_flutter_unavailable_and_bad_sums_warn_and_still_package(self):
+        root = self.folder()
+        bad = self.flutter_zip(root / "release")
+        bad.with_name("SHA256SUMS.txt").write_text(self.sums_line(bad.name, b"wrong"), encoding="utf-8")
+        script = ("$ErrorActionPreference='Stop'; $selected = & $env:SELECT_SCRIPT -Source $env:SOURCE_PATH "
+                  "-Python $env:INTERPRETER -Root $env:OUTPUT_DIR; if ($selected) {throw 'unexpected UI'}; 'continued'")
+        for source in [root / bad.name, bad]:
+            result = subprocess.run(["pwsh", "-NoProfile", "-Command", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, SELECT_SCRIPT=str(HERE / "select-flutter.ps1"), SOURCE_PATH=str(source),
+                                             INTERPRETER=sys.executable, OUTPUT_DIR=str(root)))
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn(b"FlutterUI", result.stdout)
+            self.assertIn(b"continued", result.stdout)
+        _, tree, own = self.assemble_flutter_fixture(root, None)
+        self.assertIsNone(own["community_flutter"])
+        self.assertFalse((tree / "ui").exists())
+        for ext in ("txt", "csv"):
+            self.assertNotIn(b"FlutterUI", (tree / f"LICENSES/NOTICE.{ext}").read_bytes())
+
     def test_community_release_checked_against_its_checksums(self):
         root = self.folder()
         good = self.community_zip(root / "good")
@@ -1954,14 +2142,14 @@ class ReleaseChecks(unittest.TestCase):
                 self.assertIn(part, src_text)
 
     @staticmethod
-    def commit_files(repo, files, tag=None):
+    def commit_files(repo, files, tag=None, message="x"):
         for rel, data in files.items():
             (repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (repo / rel).write_bytes(data)
         if not (repo / ".git").exists():
             release.git(repo, "init", "-q")
         release.git(repo, "add", "-A")
-        release.git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "x")
+        release.git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", message)
         if tag:
             release.git(repo, "tag", tag)
 
@@ -2566,7 +2754,9 @@ class ReleaseChecks(unittest.TestCase):
         expected.find("project").set("revision", s["head"])
         release.save(out / "snapshot.json", {"build": "mas36", "version": "0.36.0", "upstream": "37.2.10", "series": [s],
                                              "manifest_xml": ET.tostring(expected, encoding="unicode"),
-                                             "own": {"modavd": {"repo": str(repo)}}})
+                                             "own": {"modavd": {"repo": str(repo)},
+                                                     "community_flutter": {"repo": release.FLUTTER_REPO, "tag": "v1-beta",
+                                                                           "zip": "flutter.zip", "zip_sha256": "9" * 64}}})
         (tools / "config").mkdir()
         (tools / "config/source-projects.txt").write_text("", encoding="utf-8")
         (baseline / "source").mkdir(parents=True)
@@ -2582,6 +2772,9 @@ class ReleaseChecks(unittest.TestCase):
               mock.patch.object(release, "own_sources", return_value={"action": "reused"}),
               mock.patch.object(release, "own_sources_text", return_value="")):
             release.sources(SimpleNamespace(output=str(out), baseline=str(baseline)))
+        sources = (out / "source/SOURCES.txt").read_text(encoding="utf-8")
+        for part in ("ModAVD/ModAVD-FlutterUI/tree/v1-beta", release.FLUTTER_EXE, "ui/flutter/", "flutter.zip", "9" * 64):
+            self.assertIn(part, sources)
         for name, revision in [("manifest-mas36.xml", s["head"]), ("manifest-aosp-base.xml", s["base"])]:
             text = (out / "source" / name).read_text(encoding="utf-8")
             self.assertIn("补丁系列 patches/example/mas35 =", text)
@@ -3525,6 +3718,84 @@ class ReleaseChecks(unittest.TestCase):
         collect("0.41.2", hold=["none"], note=["更新前先关机"], note_en=["Shut down first"])
         self.assertFalse(held.exists())
 
+    def test_keep_incoming_pr(self):
+        drag, socket = "windows-keymap-sequence-drag", "windows-socket-inheritance"
+        keep = [drag, socket]
+        patch = f"incoming/{drag}/0001-drag.patch"
+        tests = [f"incoming/{socket}/0003-retry.patch", "package/tests/test-bridge-sync.ps1"]
+        self.assertEqual(release.kept_topics(tests, keep), [socket])
+        self.assertEqual(release.kept_topics([patch, *tests], keep), keep)
+        self.assertEqual(release.kept_topics(tests, []), [])
+        self.assertEqual(release.kept_topics(["changelog.d/x.fix.md", tests[1]], keep), [])
+        for other in ["incoming/windows-keymap-sequence-drag-extra/x.patch", "package/modavd-bridge.ps1",
+                      "package/LICENSE", "bridge/src/x.c", "prefetch/src/prefetch.c"]:
+            self.assertEqual(release.kept_topics([patch, other], keep), [], other)
+        with mock.patch.object(release, "PACKAGE_TOOLS", [tests[1].removeprefix("package/")]):
+            self.assertEqual(release.kept_topics(tests, keep), [])
+
+    def test_keep_incoming_changelog(self):
+        root = self.folder()
+        pub, log = root / "pub", root / "changelog.json"
+        held = log.with_name(release.HELD_FILE)
+        release.save(log, [{"version": "v0.51.1", "build": "0.51.0", "min_automas": "5.9.0-beta.1",
+                            "changes": {"修复": ["旧版"]}}])
+        topic = "windows-keymap-sequence-drag"
+        fragment = "483-sequence-drag.fix.md"
+        self.commit_files(pub, {"changelog.d/README.md": b"readme"}, "v0.51.1")
+        self.commit_files(pub, {f"incoming/{topic}/0001-drag.patch": b"drag",
+                                f"changelog.d/{fragment}": "拖动 (#483)\nDrag".encode()}, message="拖动 (#549)")
+        self.commit_files(pub, {f"changelog.d/{fragment}": "拖动 (#483)\nDrag a tap".encode()})
+        self.commit_files(pub, {"incoming/windows-socket-inheritance/0003-retry.patch": b"retry",
+                                "package/tests/test-bridge-sync.ps1": b"test"}, message="重试 (#563)")
+        self.commit_files(pub, {f"incoming/{topic}/0002-mixed.patch": b"mixed", "package/modavd-bridge.ps1": b"ship",
+                                "changelog.d/mixed.fix.md": "混合\nMixed".encode()}, message="混合 (#564)")
+        self.commit_files(pub, {"changelog.d/manual.fix.md": "另一个\nAnother".encode()})
+
+        def collect(version="0.52.0", keep=(), hold=()):
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                release.collect_command(SimpleNamespace(build="0.51", version=version, changelog=str(log),
+                                                        repository=str(pub), note=[], min_automas=None,
+                                                        keep_incoming=keep, hold=hold))
+            return printed.getvalue()
+
+        collect()
+        self.assertFalse(held.exists())
+        self.assertEqual(len(release.load(log)[0]["changes"]["修复"]), 3)
+        keep = [topic, "windows-socket-inheritance"]
+        said = collect(keep=keep, hold=["ModAVD:manual.fix.md"])
+        self.assertIn(f"automatically held back {fragment} for v0.52.0: incoming/{topic}", said)
+        self.assertEqual(release.load(held)["v0.52.0"]["ModAVD"], [fragment, "manual.fix.md"])
+        self.assertEqual(release.load(log)[0]["changes"], {"修复": ["混合 (#564)"]})
+        self.assertEqual(release.load(held)["v0.52.0"][release.AUTO_HELD], [fragment])
+        # Rerun before tagging: ship drag, keep socket and retain the manual hold. Both languages must agree.
+        collect(keep=keep[1:])
+        self.assertEqual(release.load(held), {"v0.52.0": {"ModAVD": ["manual.fix.md"]}})
+        self.assertEqual(release.load(log)[0]["changes"], {"修复": ["拖动 (#483)", "混合 (#564)"]})
+        self.assertEqual(release.load(log)[0]["changes_en"], {"Fixed": ["Drag a tap (#483)", "Mixed (#564)"]})
+        collect(keep=keep)
+        before = (log.read_bytes(), held.read_bytes())
+        collect(keep=keep)
+        self.assertEqual((log.read_bytes(), held.read_bytes()), before)
+        # An explicit hold on the very same file wins, even after all automatic holds are released.
+        collect(keep=keep, hold=[f"ModAVD:{fragment}"])
+        collect()
+        self.assertEqual(release.load(held), {"v0.52.0": {"ModAVD": [fragment]}})
+        collect(keep=keep, hold=["none"])
+        self.assertFalse(held.exists())
+        self.assertEqual(len(release.load(log)[0]["changes"]["修复"]), 3)
+        collect(keep=keep)
+        self.assertEqual(release.load(held)["v0.52.0"]["ModAVD"], [fragment])
+        collect()
+        self.assertFalse(held.exists())
+        self.assertEqual(len(release.load(log)[0]["changes"]["修复"]), 3)
+        collect(keep=keep)
+        release.git(pub, "tag", "v0.52.0")
+        prior = held.read_bytes()
+        collect("0.52.1")
+        self.assertEqual(held.read_bytes(), prior)
+        self.assertEqual(release.load(log)[0]["changes_en"], {"Fixed": ["Drag a tap (#483)"]})
+
     def test_previous_release_by_version(self):
         """The previous release is the release tag of the highest version below this one, not the nearest tag going
         back: ModAVDManager's v0.43.0 is on release/0.43 only, so release/0.44, cut from main, does not descend from it
@@ -4379,6 +4650,60 @@ $fp = @{{ hash = 'other' }}
 
     def run_chain(self, root, env, *args):
         return self.run_script(root, env, "release-chain.ps1", *args)
+
+    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
+    def test_keep_incoming_preflight_checks_the_target_before_writing(self):
+        root = self.folder()
+        repo, work = root / "repo", root / "work"
+        env = self.chain_env(root)
+        base = ["-Build", "0.51", "-Version", "0.52.0", "-WorkRoot", str(work), "-Repository", str(repo),
+                "-NoFetch", "-DryRun", "-Python", sys.executable, "-ManagerRepo", str(root / "m"),
+                "-ExtrasRepo", str(root / "e"), "-ImeRepo", str(root / "i"), "-KernelsuRepo", str(root / "k"),
+                "-InstallerApk", str(root / "ix.apk"), "-InstallerRepo", str(root / "ix")]
+        tools = {f"tools/pubrel/{f}": (HERE / f).read_bytes() for f in
+                 ("collect-changelog.ps1", "release.ps1", "release_tools.py", "release_ci.py")}
+        collector = "tools/pubrel/collect-changelog.ps1"
+        # The old branch can package a kept topic but cannot collect it. A comment is not a parameter.
+        old = b"# -KeepIncoming\nparam([string]$Build)\nthrow 'do not run the collector during preflight'\n"
+        self.commit_files(repo, {**tools, collector: old})
+        branch = "refs/remotes/upstream/release/0.52"
+        release.git(repo, "update-ref", branch, "HEAD")
+        self.commit_files(repo, {collector: tools[collector]})
+        self.main_here(repo)
+        keep = ["-KeepIncoming", "windows-keymap-sequence-drag"]
+
+        def check(expect, *extra):
+            code, out = self.run_chain(root, env, *base, *extra)
+            self.assertNotEqual(code, 0, out)
+            for part in ("停在「preflight」", expect):
+                self.assertIn(squash(part), out, out)
+            self.assertNotIn(squash("1. 组件"), out, out)
+            self.assertFalse((work / "chain-state.json").exists())
+            return out
+
+        out = check("不支持 -KeepIncoming", *keep)
+        for part in (branch, "collect-changelog.ps1", "先同步"):
+            self.assertIn(squash(part), out, out)
+        self.assertFalse(work.exists())
+        # Without the option or with an explicit compatible base, proceed to the usual launcher check.
+        check("没有 LauncherApk")
+        check("没有 LauncherApk", *keep, "-ModavdBase", "HEAD")
+        release.git(repo, "update-ref", "-d", branch)
+        check("没有 LauncherApk", *keep)  # fallback to upstream/main
+        # A resumed worktree wins over both main and an explicit base, including local edits to its tools.
+        wt = work / "ModAVD"
+        (wt / collector).parent.mkdir(parents=True)
+        for path, data in tools.items():
+            (wt / path).write_bytes(data)
+        (wt / collector).write_bytes(old)
+        prior = set(work.rglob("*"))
+        check("不支持 -KeepIncoming", *keep, "-ModavdBase", "HEAD")
+        self.assertEqual(set(work.rglob("*")), prior)
+        (wt / collector).write_bytes(tools[collector])
+        (wt / "tools/pubrel/release_ci.py").write_bytes(b'KINDS = ("close", "comment", "keep")\n')
+        check("release_ci.py", *keep)
+        (wt / "tools/pubrel/release_ci.py").write_bytes(tools["tools/pubrel/release_ci.py"])
+        check("没有 LauncherApk", *keep)
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_dry_run_stops_at_the_launcher_before_anything_else(self):

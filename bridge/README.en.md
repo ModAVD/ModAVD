@@ -128,7 +128,7 @@ Through the native bridge interface's `getSignalHandler(SIGSEGV)`, the shim hand
 
 ## Build
 
-You need Android NDK r27c.
+You need Android NDK r27c and Python 3 for the offline ELF audit.
 
 ```powershell
 $env:ANDROID_NDK_ROOT = '<NDK r27c 的目录>'
@@ -137,8 +137,26 @@ pwsh -File bridge\scripts\build-nbshim.ps1 [-OutDir <目录>]
 ```
 
 - The outputs go under `%TEMP%\modavd-nbbridge\` by default.
-- **Never add `-ftls-model=initial-exec`.** Both libraries are loaded with dlopen, and a library with initial-exec TLS relocations is rejected by the Bionic linker, so the whole native bridge fails to load and the device loses all arm64 support. `build-nbshim.ps1` checks after compiling and reports an error if there is such a relocation.
+- **Never add `-ftls-model=initial-exec`.** Both libraries are loaded with dlopen, and a library with initial-exec TLS relocations is rejected by the Bionic linker, so the whole native bridge fails to load and the device loses all arm64 support. Both scripts check the architecture, all LOAD segments, dependencies, exports and TLS. The shim permits no TLS. The gate permits only the existing one byte of dynamic TLS for trigger recursion, never for the signal handler.
 - When the same source is built in different directories, the outputs differ only in `.note.gnu.build-id` (the build-id includes the source path); with that section stripped they are byte-for-byte identical. So it is normal that the hashes of your own build do not match those in the Release; the SHA-256 of the three files in the Release is written in `modavd-manifest.json` at the root of the main package.
+
+### Next: separate offline build for Berberis 16
+
+Pass `-Next` to **both** scripts. The default remains classic. Next uses x86_64, API 30 and 16 KiB flexible pages. The output root is `%TEMP%\modavd-nbbridge-next\`. If passing `-OutDir`, use separate directories for each library and flavour.
+
+The shim keeps `libmodavd_bridge.so`. Its companion is `libmodavd_gate_next.so` so that a classic constructor cannot run by accident. Only `ro.boot.modavd.bridge.games` is read. It takes comma-separated Manager package names (127 bytes each, 1024 bytes total including commas). Missing, empty, `0`, oversized or malformed means off for the whole list. The code-cache package must match exactly; the later process name must be the same package, its `:subprocess` or its `_zygote`. No built-in list, legacy offsets, forward-only mode, classic fork helpers, direct chaining or changes to `accurate-sigsegv`.
+
+The shim checks the loaded object and its callback slots before copying (v6/v7/v8: 144/160/168 bytes). An unsupported or short table leaves version 0, **not an automatic return to stock**. Deployment must check the actual translator first and keep the stock entry on failure. Only v8 with all eight Berberis exports in the same object is eligible for the gate. A missing companion or incomplete exports leave the checked translator in place. These offline checks do not prove that the device boots or an app works. The installation instructions below are for classic only.
+
+Host checks (C++17 and the two Next outputs):
+
+```powershell
+$root = Join-Path $env:TEMP 'modavd-nbbridge-next'
+$readelf = Join-Path $env:ANDROID_NDK_ROOT 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-readelf.exe'
+g++ -std=c++17 -Wall -Wextra -Werror bridge\tests\next_contract_test.cc -o "$root\contract.exe"
+& "$root\contract.exe"
+python -I -B bridge\tests\audit_bridge_test.py $readelf "$root\nbshim\libs\x86_64\libmodavd_bridge.so" "$root\companion\libs\x86_64\libmodavd_gate_next.so"
+```
 
 ## Installing into an instance
 

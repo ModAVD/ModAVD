@@ -128,7 +128,7 @@ shim 通过 native bridge 接口的 `getSignalHandler(SIGSEGV)` 把伴生库的�
 
 ## 构建
 
-要 Android NDK r27c。
+要 Android NDK r27c，编完的 ELF 离线检查还要 Python 3。
 
 ```powershell
 $env:ANDROID_NDK_ROOT = '<NDK r27c 的目录>'
@@ -137,8 +137,26 @@ pwsh -File bridge\scripts\build-nbshim.ps1 [-OutDir <目录>]
 ```
 
 - 产物默认在 `%TEMP%\modavd-nbbridge\` 下。
-- **绝不要加 `-ftls-model=initial-exec`。** 这两个库都是被 dlopen 的，带 initial-exec TLS 重定位的库会被 Bionic 链接器拒绝，整个 native bridge 加载失败，设备丢掉全部 arm64 支持。`build-nbshim.ps1` 编完会检查，有这类重定位就报错。
+- **绝不要加 `-ftls-model=initial-exec`。** 这两个库都是被 dlopen 的，带 initial-exec TLS 重定位的库会被 Bionic 链接器拒绝，整个 native bridge 加载失败，设备丢掉全部 arm64 支持。两条脚本都查架构、各 LOAD 段、依赖、导出和 TLS。shim 不得带 TLS；伴生库只允许触发器防重入用的 1 字节动态 TLS，信号处理函数不用它。
 - 同一份源码放在不同目录编，产物只有 `.note.gnu.build-id` 不同（build-id 里带了源码路径），去掉这一节后逐字节相同。所以自己编出来的哈希和 Release 里的对不上是正常的；Release 里三个文件的 SHA-256 写在主包根目录的 `modavd-manifest.json` 里。
+
+### Next：单独编一份给 Berberis 16 的库
+
+**两条脚本都加 `-Next`**，不加仍编经典版。Next 用 x86_64、API 30 和 16 KiB 灵活页，默认输出到 `%TEMP%\modavd-nbbridge-next\`。指定 `-OutDir` 时，两库、两种构建各用各的目录。
+
+入口还是 `libmodavd_bridge.so`，伴生库改名为 `libmodavd_gate_next.so`，避免误跑经典版的构造函数。只读 `ro.boot.modavd.bridge.games`，按管理器的包名规则用逗号分隔，每个包名最多 127 字节，含逗号共 1024 字节。缺项、空值、`0`、超长或任一项非法都整表关闭。先精确匹配代码缓存目录里的包名，随后只认同一包名、它的 `:子进程` 和 `_zygote`。不用内建名单、旧偏移、单向模式、经典版的 fork 保护或直链，不改 `accurate-sigsegv`。
+
+入口先查已加载对象和回调槽，再按 v6/v7/v8 分别复制 144/160/168 字节。遇到未知版或短表，入口保持版本 0，**这不是自动回原厂**。部署前必须先核对实际转译库，失败就保留原厂入口。只有 v8 且同一对象的 8 个 Berberis 导出齐全才允许启用伴生库；伴生库缺失或导出不全时，转给已核对的原厂回调。离线检查不能证明设备能开机或应用能运行。下面的安装步骤只适用于经典版。
+
+主机检查（需要 C++17 编译器和两份 Next 产物）：
+
+```powershell
+$root = Join-Path $env:TEMP 'modavd-nbbridge-next'
+$readelf = Join-Path $env:ANDROID_NDK_ROOT 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-readelf.exe'
+g++ -std=c++17 -Wall -Wextra -Werror bridge\tests\next_contract_test.cc -o "$root\contract.exe"
+& "$root\contract.exe"
+python -I -B bridge\tests\audit_bridge_test.py $readelf "$root\nbshim\libs\x86_64\libmodavd_bridge.so" "$root\companion\libs\x86_64\libmodavd_gate_next.so"
+```
 
 ## 装进实例
 

@@ -88,7 +88,7 @@ pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version 0.
 - 文件名里的类型就是分类：`feat` 新增，`fix` 修复，`change` 变更，`remove` 移除。中文条目是文件第一行，末尾补上加这个文件的 PR（合并提交标题末尾的编号），写成 `(#N)` 或 `(ModAVD/ModAVDManager#N)`；那一行自己以 issue 或 PR 编号结尾的就不补。英文条目是第二行，没写编号的补上和中文同一个编号。
 - 文件不合格（名字不对、不是正好两行、第一行没有中文或超过 60 字、第二行有中文或超过 120 个字符、有 `--`）会一次全报出来，回去改文件再跑。ModAVD 自己的 `changelog.d` 在 CI 的 `checks.py metadata` 里也查。
 - 每个仓库还会列出上一版以后没带说明文件的提交，过一眼有没有漏掉用户看得见的改动。
-- 某个说明文件这一版先不发（比如回归测出来没修好）：`-Hold <仓库>:<文件名>`（仓库是 ModAVD、ModAVDManager、ModAVDExtras、ModAVDHostIME、ModAVDKernelSU，可以给多个），汇总时跳过它，记进 `config/changelog.json` 旁边的 `changelog-held.json`；下一版汇总时它照旧算新加的。重跑不给 `-Hold` 就沿用记着的，`-Hold none` 清掉。
+- 某个说明文件这一版先不发（比如回归测出来没修好）：`-Hold <仓库>:<文件名>`（仓库是 ModAVD、ModAVDManager、ModAVDExtras、ModAVDHostIME、ModAVDKernelSU，可以给多个），汇总时跳过它，记进 `config/changelog.json` 旁边的 `changelog-held.json`；下一版汇总时它照旧算新加的。同版重跑不给 `-Hold` 就沿用手填名单；自动保留的文件另标在本版的 `_auto_modavd` 里，每次按本轮 `-KeepIncoming` 重算。收窄或撤掉它，已进包的说明就恢复，手填项不动。`-Hold none` 清掉本版名单，本轮也不自动保留。
 - 「说明」类用 `-Note` 手写，只写这一版要用户动手的事，每条 `-Note` 配一条英文 `-NoteEn`（顺序一样）；重新汇总时留着。`-MinAutoMas` 不给就沿用上一版的，`none` 表示没有要求；它只进第一行机读注释，公告正文不写。构建号是 `0.N.0` 的版本，`min_automas` 至少要 `5.9.0-beta.1`：AUTO-MAS 5.8.0 及以前开机前按 `Pkg.BuildId=mas-N` 查内测包版本，认不出 `0.N.0` 就拦住开机，低了汇总和预检都会停。
 - 写出来的是 `changelog.json` 最前面本版那一条，`{"version": "v0.42.0", "build": "0.42.0", "min_automas": "5.9.0-beta.1", "changes": {"修复": ["…"]}, "changes_en": {"Fixed": ["…"]}}`（0.41 及以前的条目是 `"build": 41` 这样的整数，照旧留着；0.43 及以前的条目没有 `changes_en`，也照旧留着，只有要发的这一版必须有），重跑会整条换掉。英文分类是 New、Changed、Fixed、Removed、Notes，和中文一一对应、条数一样。`changes_en` 不进机读注释。第一行机读注释从本版往前带 `changelog.json` 的条目，给 AUTO-MAS 跳版本时合并显示：最多 10 版，整行不超过 8000 字，放不下的旧版自动不带；只有本版一条就超过 8000 字时预检才停。
 
@@ -116,6 +116,10 @@ python -I tools/pubrel/release_tools.py notes-budget --build 0.42 --version 0.42
 pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version 0.42.0 -Sdk <SDK 根目录> -Manager <含 InstallerX 部署支持的 ModAVDManager-<版本>-win-x64.zip> -ImeApk <下载的 modavd-ime.apk> -InstallerApk <下载的 InstallerX-Revived-online-26.09.apk> -InstallerRepo <InstallerX-Revived 源码克隆> -ExtrasDll <下载的 modavd_extras.dll> -MumuShim <下载的 external_renderer_ipc.dll> -CommunityManager latest
 ```
 
+从 0.53.0 起，`release-chain.ps1` 默认另取 `-CommunityFlutter latest`；`release.ps1` 单独运行时要显式加这个参数。它与 `-CommunityManager latest` 可同时给，互不依赖。`latest` 用 `gh` 取 [ModAVD-FlutterUI](https://github.com/ModAVD/ModAVD-FlutterUI/releases) 最新的非草稿 Release（含预发布），不和整包对版本、不运行；也可给本地 `ModAVD-FlutterUI-<版本>-win-x64.zip`（本地按 `v<版本>` 记源码 tag），空串关闭。发布了 `SHA256SUMS.txt` 就必须同时取到和核过，没发布则自算 SHA-256。本地输入把校验表放在 ZIP 旁。实际 tag、ZIP、校验表和逐文件哈希进入复用指纹；预检和 `snapshot.json` 的 `own.community_flutter` 列出实取内容，组包和 `verify-zip` 复核。
+
+仅收 `ModAVD-FlutterUI(beta).exe`（原 `ModAVD.exe`）、`ui/flutter/` 和 `LICENSES/ModAVD-FlutterUI-NOTICE.txt`，不替换官方程序和 CLI。不管能不能用：不查字体许可、不查主程序名，也不核对运行文件的内容，ZIP 里只要有 `ModAVD.exe`、`NOTICE` 和 `ui/flutter/` 就整份带上，它自己的许可文本随 `ui/flutter/` 保留。只拒绝不安全的路径、大小写冲突和链接。取不到或核不过只警告，整项不带；已确定来源的文件若随后变化则须重新选取，不能沿用旧指纹。
+
 默认只生成本地产物和隐私报告，输出 `<TempRoot>\pubrel\0.42.0-v0.42.0`。
 
 管理器、输入法、截图库、执行桥源码和随包脚本都取公开仓库：管理器、输入法和截图库用各自 Release 的附件（管理器、截图库还没打 tag 时见下面一节），
@@ -130,7 +134,9 @@ pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version 0.42.0 -Sdk 
 pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.0] [-Sdk <SDK 根目录>] [-Note … -NoteEn …] [-Hold <仓库>:<文件名>] [-IssuesFile <清单片段.psd1>] [-KeepIncoming <主题,…>] [-Until <阶段>] [-DryRun]
 ```
 
-`-KeepIncoming` 原样传给 `release.ps1`：`incoming/` 里已经合进来、但这一版没收进补丁系列的主题（它改的那套引擎这次不重编），留在 `incoming/` 等下次重编。不给时组包遇到这种主题会停下。
+`-KeepIncoming` 原样传给 `release.ps1`：`incoming/` 里已经合进来、但这一版没收进补丁系列的主题（它改的那套引擎这次不重编），留在 `incoming/` 等下次重编。不给时组包遇到这种主题会停下。给了就先检查发版 worktree（还没建时检查准备从它建树的提交），旧分支的工具不支持就停在预检，先同步 `tools/pubrel/` 的配套脚本再跑。
+
+只改了这些主题（可以带更新说明和不进包的测试）的 PR，更新说明自动留到下一版。PR 正文按贡献说明单列 `Refs ModAVD/ModAVD#编号` 的工单记成 `hold`，即使别的修复已经发了也不评论、不关，留着 `0-pending-release`，下一版再核。时间线上顺手提到的不算；要例外用 `-IssuesFile` 明确指定。
 
 按阶段做，前一步没过就停；照提示处理以后再跑同一条命令，做过的认出来跳过（状态在 `<WorkRoot>\chain-state.json`，默认 `<TempRoot>\rel-<版本>`；每一步都按 GitHub 和磁盘上的实际情况再核一遍）。`-Until <阶段>` 做完那一阶段就停。
 
@@ -243,7 +249,7 @@ pwsh -NoProfile -File tools/pubrel/release-pr.ps1 -PlanFile <清单.psd1> -BodyF
 ```
 
 - `release/<版本>.issues.json`：`{"version": "0.42.0", "manager": "0.42.0", "components": {"extras": "0.42.0", "ime": "1.0.0", "kernelsu": "0.42.0"}, "issues": [{"issue": 103, "prs": ["ModAVDManager#54"], "kind": "close", "note": ""}]}`。`components` 来自清单的 `Components = @{ extras = '…'; ime = '…'; kernelsu = '…' }`：这一版带的其它组件的版本（沿用的也写旧版本），修 ModAVDExtras、ModAVDHostIME、ModAVDKernelSU 的 issue 要靠它核。
-  `prs` 写「仓库#号」或「仓库@提交」，模拟器源码补丁没有 PR 就留空、在 `note` 写是哪个补丁；`kind` 是 `close`（关掉、附发布链接）、`comment`（已经关了，补一条「已随发布」）、`keep`（`note` 当评论发、不关）。带 `0-pending-release` 的 issue 都要写进来。格式由 `release_ci.py` 的 `load_issues` 核对，写错了生成时就报。
+  `prs` 写「仓库#号」或「仓库@提交」，模拟器源码补丁没有 PR 就留空、在 `note` 写是哪个补丁；`kind` 是 `close`（关掉、附发布链接）、`comment`（已经关了，补一条「已随发布」）、`keep`（评论、不关、去掉待发标签）、`hold`（不评论、不关、保留待发标签）。带 `0-pending-release` 的 issue 都要写进来。格式由 `release_ci.py` 的 `load_issues` 核对，写错了生成时就报。
 - PR 正文里单独一行 `Reviewed-Head: <40 位提交>`，正好一行，写审过的那个头。审过以后 PR 又进了提交，就重新审、重新写这一行。
 
 两个 workflow（核对逻辑都在 `release_ci.py`，单测 `test_release_ci.py` 在 `check.yml` 里跑）：
