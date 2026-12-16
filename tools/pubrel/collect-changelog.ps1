@@ -11,7 +11,7 @@ param(
     # ModAVD release checkout (default: the checkout these tools are in); read at its HEAD
     [string]$Repository,
     # component checkouts, read at the head of upstream's release/<X>.<Y>; one without that branch, or whose version
-    # there is not -Version (manager, capture library), adds nothing
+    # there is not -Version (manager, capture library, host IME), adds nothing
     [string]$ManagerRepo,
     [string]$ExtrasRepo,
     [string]$ImeRepo,

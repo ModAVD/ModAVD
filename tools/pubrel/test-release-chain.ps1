@@ -1,6 +1,6 @@
 #requires -Version 7.3
 <#
-release-chain.ps1 的离线测试：不跑整条链，只从脚本里取出可以单独测的函数（Test-NextEngineShipped、
+release-chain.ps1 的离线测试：不跑整条链，从脚本里取出汇总和组包两步、可以单独测的函数（Test-NextEngineShipped、
 Invoke-ReplayNextGoldfish、Invoke-ReplayNextQemu、Write-Plan），用临时目录里现建的小 git 仓库当回放仓库和源码树。
 不碰真实仓库、不联网。
 
@@ -29,13 +29,15 @@ function Check-Throws([scriptblock]$block, [string]$pattern, [string]$what) {
     catch { Check ("$_" -match $pattern) "$what ($($_.Exception.Message.Split([Environment]::NewLine)[0]))" }
 }
 
-# ---- 从 release-chain.ps1 取出要测的函数（只取定义，不跑主流程）
+# ---- 从 release-chain.ps1 取出要测的函数（汇总和组包的主流程另取）
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
+    'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
-    'Get-PatchExport', 'Find-Issues', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir')
+    'Get-PatchExport', 'Find-Issues', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
+    'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -89,13 +91,23 @@ Write-Host '== MinorReason'
     function Invoke-Git {}
     function Try-Git {}
     function Get-LatestTag { 'v0.51.1' }
-    function Sha([string]$f) { (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash }
+    $PrivateRules = Join-Path $WorkRoot 'selected rules.json'
+    [IO.File]::WriteAllText($PrivateRules, '{}')
+    $engine = Join-Path $Sdk 'emulator/lib/example.dll'
+    New-Item -ItemType Directory -Force (Split-Path $engine -Parent) | Out-Null
+    [IO.File]::WriteAllText($engine, 'first')
     $calls = @{}
     $PwshExe = { $calls[(Split-Path $args[2] -Leaf)] = $args }
     $LASTEXITCODE = 0
     $MinorReason = '新引擎改用 Google Play 正式版系统镜像'
     Invoke-Components $PSScriptRoot
+    $Scanner = $WorkRoot
+    $Python = { $calls.scan = $args[5] }
+    Test-Privacy @('body')
     Invoke-Package $files
+    $argv = $calls['release.ps1']
+    Check ($calls.scan -ceq $PrivateRules -and $argv.Contains('-PrivateRules') -and
+        $argv[$argv.IndexOf('-PrivateRules') + 1] -ceq $PrivateRules) 'outer scan and release.ps1 use the selected rules file'
     foreach ($name in 'chain-components.ps1', 'release.ps1') {
         $argv = $calls[$name]
         Check ($argv -and $argv.Contains('-MinorReason') -and $argv[$argv.IndexOf('-MinorReason') + 1] -ceq $MinorReason) "$name receives the reason as one argument"
@@ -109,6 +121,18 @@ Write-Host '== MinorReason'
     New-Item -ItemType Directory -Path $Output | Out-Null
     New-Item -ItemType File -Path (Join-Path $Output '.modavd-release.json'), (Join-Path $Output "ModAVD-$Version-win-x64.zip") | Out-Null
     Check (Test-PackageReuse $pk (Get-PackageFingerprint $files)) 'same reason reuses the package'
+    $stamp = [IO.File]::GetLastWriteTimeUtc($engine)
+    [IO.File]::WriteAllText($engine, 'other')
+    [IO.File]::SetLastWriteTimeUtc($engine, $stamp)
+    $changed = Get-PackageFingerprint $files
+    Check ($changed.hash -ne $fp.hash -and -not (Test-PackageReuse $pk $changed)) 'same size and time, changed SDK content requires repackaging'
+    [IO.File]::WriteAllText($engine, 'first')
+    [IO.File]::WriteAllText($PrivateRules, '{"rules":{}}')
+    $changed = Get-PackageFingerprint $files
+    Check ($changed.hash -ne $fp.hash -and -not (Test-PackageReuse $pk $changed)) 'new rules at the same path require repackaging'
+    Invoke-Package $files
+    Check ($calls['release.ps1'].Contains('-NoPrivacyCache')) 'a rules change forces a full scan'
+    [IO.File]::WriteAllText($PrivateRules, '{}')
     $files.Flutter = @{ path = 'test release.zip'; pin = 'v1:checked' }
     $withFlutter = Get-PackageFingerprint $files
     Check ($fp.hash -ne $withFlutter.hash) 'adding FlutterUI requires repackaging'
@@ -124,6 +148,405 @@ Write-Host '== MinorReason'
     Check (-not (Test-PackageReuse $pk (Get-PackageFingerprint $files))) 'changed reason requires repackaging'
     $MinorReason = ''
     Check (-not (Test-PackageReuse $pk (Get-PackageFingerprint $files))) 'cleared reason requires repackaging'
+}
+
+# ================= 用临时仓库走一遍组包产物、填写占位符和续跑
+Write-Host '== Package resume'
+& {
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $Version = '0.51.1'; $prevTag = 'v0.51.0'; $Placeholder = '发布前填写'
+    $Wt = $Repository = New-Repo (Join-Path $OwnRoot 'resume')
+    $Output = Join-Path $OwnRoot 'bundle'
+    $StatePath = Join-Path $OwnRoot 'resume.json'
+    $State = @{ stages = @{} }
+    Add-Commit $Wt 'patches/BASE.md' 'old' 'base' | Out-Null
+    Add-Commit $Wt 'patches/series.json' '[]' 'series' | Out-Null
+    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    Invoke-Git $Wt tag $prevTag
+    foreach ($dir in 'logs', 'patches/qemu/new', 'source') {
+        New-Item -ItemType Directory -Force (Join-Path $Output $dir) | Out-Null
+    }
+    Write-Lf (Join-Path $Output 'patches/BASE.md') '`qemu/new` 发布前填写'
+    Write-Lf (Join-Path $Output 'patches/series.json') '[{"dir":"qemu/new"}]'
+    foreach ($file in '.modavd-release.json', "ModAVD-$Version-win-x64.zip", 'patches/qemu/new/1.patch',
+            'release-notes.md', 'SHA256SUMS.txt', 'release-assets.json', 'source/SHA256SUMS.txt') {
+        Write-Lf (Join-Path $Output $file) 'generated'
+    }
+    $PwshExe = { Write-Lf (Join-Path $Wt "release/$Version.issues.json") '[]' }
+    $fp = @{ hash = 'fp' }
+    Invoke-Git $Wt rm -q -- incoming/topic/a.patch
+    New-Item -ItemType Directory (Join-Path $Wt 'manifests') | Out-Null
+    Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'manifest'
+    Done 'package' @{ fingerprint = $fp.hash; worktree = Get-PackageWorktreeKey $false }
+    Check (Test-PackageReuse $State.stages.package $fp) 'manifest and staged incoming deletion from packaging can resume'
+    # 第一笔提交之后故意缺一份输入。重载时只认这棵树和这一次提交，不再重复提交清单。
+    $before = Invoke-Git $Wt rev-parse HEAD
+    Check-Throws { Write-ReleaseCommits } 'patch-dirs.json' 'stop immediately after committing package files'
+    $committed = Invoke-Git $Wt rev-parse HEAD
+    $State = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable
+    $pk = $State.stages.package
+    Check ((Invoke-Git $Wt rev-parse HEAD^) -ceq $before -and -not (Invoke-Git $Wt status --porcelain) -and
+        (Test-PackageReuse $pk $fp)) 'reload the verified first commit and reuse its package'
+    Check-Throws { Save-PackageTransition $pk $before '' (Get-Tree $Wt $before) } '打包提交和预期不符' 'reject a different committed tree'
+    Invoke-Git $Wt commit -q --allow-empty -m 'unexpected commit'
+    Check-Throws { Write-ReleaseCommits } '其他改动' 'another clean HEAD cannot stand in for the first commit'
+    Invoke-Git $Wt checkout -q --detach $committed
+    Write-Lf (Join-Path $Output 'logs/patch-dirs.json') '{"qemu":{"dir":"qemu/new"}}'
+    Check-Throws { Write-ReleaseCommits } '发布前填写' 'stop at the placeholder'
+    Check ((Invoke-Git $Wt rev-parse HEAD) -ceq $committed) 'retry does not duplicate the first commit'
+    $State = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable
+    $pk = $State.stages.package
+    Write-Lf (Join-Path $Wt 'patches/BASE.md') '`qemu/new` filled'
+    Check (Test-PackageReuse $pk $fp) 'resume with generated patches and release notes after filling BASE.md'
+    $WorkRoot = $OutputRoot = $Output
+    $releasePr = $PwshExe
+    $PwshExe = { Write-Lf (Join-Path $Output 'repacked') 'yes' }
+    Invoke-Package @{}
+    Check ($pk.data.repack -and (Test-PackageWorktree $pk) -and -not (Test-PackageReuse $pk $fp)) 'repack is pending until its output is recorded'
+    Done 'package' @{ fingerprint = $fp.hash; worktree = Get-PackageWorktreeKey $true; filling = $true }
+    $pk = $State.stages.package
+    Check ((Test-Path -LiteralPath (Join-Path $Output 'repacked')) -and (Test-PackageReuse $pk $fp) -and
+        (Get-Content -LiteralPath (Join-Path $Wt 'patches/BASE.md')).Contains('filled')) 'repackaging keeps the filled BASE.md'
+    $PwshExe = $releasePr
+    foreach ($file in 'unrelated', 'patches/other.patch', 'release/older.md', 'manifests/other.xml') {
+        $path = Join-Path $Wt $file
+        Write-Lf $path 'extra'
+        Check (-not (Test-PackageReuse $pk $fp)) "reject unrecorded $file"
+        Remove-Item -LiteralPath $path
+    }
+    $notes = Join-Path $Wt "release/$Version.md"
+    Write-Lf $notes 'edited'
+    Check (-not (Test-PackageReuse $pk $fp)) 'reject changed release notes'
+    Write-Lf $notes 'generated'
+    Write-ReleaseCommits
+    Check ((Test-PackageReuse $pk $fp) -and -not (Invoke-Git $Wt status --porcelain)) 'clean after release commits'
+}
+
+# ================= release.ps1 在第 6–8 步失败后续跑：还原它留下的 manifests/、incoming/
+Write-Host '== Package leftovers'
+& {
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $Version = '0.51.1'; $Build = '0.51'; $BuildFull = '0.51.0'
+    $Repository = $Wt = New-Repo (Join-Path $OwnRoot 'leftovers')
+    $Output = $OutputRoot = Join-Path $OwnRoot 'leftovers-out'
+    $WorkRoot = $OwnRoot
+    $StatePath = Join-Path $OwnRoot 'leftovers.json'
+    $Sdk = Join-Path $OwnRoot 'leftovers-sdk'
+    New-Item -ItemType Directory -Force $Sdk | Out-Null
+    Write-Lf (Join-Path $Sdk 'build-info.json') '{}'
+    $PrivateRules = Join-Path $OwnRoot 'leftovers-rules.json'
+    Write-Lf $PrivateRules '{}'
+    $State = @{ stages = @{} }
+    Add-Commit $Wt 'manifests/manifest-test.xml' 'old' 'manifest' | Out-Null
+    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Wt 'incoming/kept/b.patch' 'kept' 'kept topic' | Out-Null
+    foreach ($dir in 'source', 'logs') { New-Item -ItemType Directory -Force (Join-Path $Output $dir) | Out-Null }
+    Write-Lf (Join-Path $Output 'source/manifest-test.xml') 'generated'
+    Write-Lf (Join-Path $Output 'logs/incoming.json') '[{"topic":"topic","patch":"a.patch"}]'
+    $calls = @{ packages = 0 }
+    $PwshExe = { $calls.packages++ }
+    $files = @{}
+    # 第 4、5 步做了以后失败：清单同步了、收掉的 topic 已 git rm，第 6–8 步没过；状态是旧版本的（没有摘要）
+    Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
+    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Invoke-Package $files
+    Check ($calls.packages -eq 1 -and -not (Invoke-Git $Wt status --porcelain) -and
+        (Get-Content -LiteralPath (Join-Path $Wt 'manifests/manifest-test.xml') -Raw) -ceq 'old' -and
+        (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic/a.patch'))) 'restore the packager leftovers and package again (old state, no summary)'
+    # 收掉的 topic 不在输出的 incoming.json 里：判断不了是中途产物，不还原、也不接着打包
+    Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
+    Invoke-Git $Wt rm -q -r -- incoming/kept
+    Check-Throws { Invoke-Package $files } '判断不了是不是 release.ps1 留下的'
+    Check ($calls.packages -eq 1 -and (Get-Content -LiteralPath (Join-Path $Wt 'manifests/manifest-test.xml') -Raw) -ceq 'generated' -and
+        -not (Test-Path -LiteralPath (Join-Path $Wt 'incoming/kept/b.patch'))) 'unverified leftovers are left alone'
+    Invoke-Git $Wt checkout -q HEAD -- manifests incoming
+    # 有摘要、其余是记下的那份：还原后摘要按干净的工作树记下，并要求重打
+    $State = @{ stages = @{} }
+    Done 'package' @{ fingerprint = 'fp'; output = $Output; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD) -WithoutPackage) }
+    Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
+    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Invoke-Package $files
+    $pk = $State.stages.package
+    Check ($calls.packages -eq 2 -and $pk.data.repack -and (Test-PackageWorktree $pk) -and -not (Invoke-Git $Wt status --porcelain)) 'a recorded summary is re-keyed after restoring'
+}
+
+# ================= 续跑前上游发版分支前进：按新 HEAD 重算摘要，别的变化仍停
+Write-Host '== Resume after the release branch moves'
+& {
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $ReleaseBranch = 'release/0.50'; $RelBranch = 'release-prep/0.50.0'; $ModavdBase = ''
+    $Repository = New-Repo (Join-Path $OwnRoot 'merge')
+    $Wt = Join-Path $OwnRoot 'merge-wt'
+    $StatePath = Join-Path $OwnRoot 'merge.json'
+    Add-Commit $Repository 'a.txt' "one`n" 'base' | Out-Null
+    Invoke-Git $Repository branch $ReleaseBranch | Out-Null
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch | Out-Null
+    Invoke-Git $Repository worktree add -q -b $RelBranch $Wt $ReleaseBranch | Out-Null
+    $State = @{ stages = @{} }
+    # 组包后撤回过的摘要：干净工作树，记的是 HEAD 加一个换行
+    Done 'package' @{ fingerprint = 'fp'; output = (Join-Path $OwnRoot 'merge-out'); worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) }
+    Invoke-Git $Repository checkout -q $ReleaseBranch
+    Add-Commit $Repository 'b.txt' "two`n" 'upstream moves' | Out-Null
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Open-ReleaseWorktree
+    $pk = $State.stages.package
+    Check ((Test-PackageWorktree $pk) -and $pk.data.repack) 'an upstream merge re-keys the package summary and invalidates the package'
+    # 再记一次摘要，然后加一个没记下的改动：核不上就在合并前停，HEAD 不动
+    Done 'package' @{ fingerprint = 'fp'; output = (Join-Path $OwnRoot 'merge-out'); worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) }
+    Write-Lf (Join-Path $Wt 'extra.txt') 'extra'
+    Add-Commit $Repository 'c.txt' "three`n" 'upstream moves again' | Out-Null
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    $before = Invoke-Git $Wt rev-parse HEAD
+    Check-Throws { Open-ReleaseWorktree } '摘要以外的改动' 'an extra change is not blessed by the merge'
+    Check ((Invoke-Git $Wt rev-parse HEAD) -ceq $before) 'nothing is merged while the worktree does not match'
+    Remove-Item -LiteralPath (Join-Path $Wt 'extra.txt')
+
+    # 同一轮里两件事都有：重打到一半失败（新清单写出、收掉的 topic 已 git rm），上游发版分支又前进了。
+    # 先在旧 HEAD 上认出并还原中途产物，再并上游、按新 HEAD 重记摘要；不会停在合并后的摘要核对上。
+    Invoke-Git $Wt reset -q --hard
+    Add-Commit $Wt 'manifests/manifest-test.xml' 'old' 'manifest' | Out-Null
+    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    $out = Join-Path $OwnRoot 'merge-out2'
+    foreach ($dir in 'source', 'logs') { New-Item -ItemType Directory -Force (Join-Path $out $dir) | Out-Null }
+    Write-Lf (Join-Path $out 'source/manifest-test.xml') 'generated'
+    Write-Lf (Join-Path $out 'logs/incoming.json') '[{"topic":"topic","patch":"a.patch"}]'
+    Done 'package' @{ fingerprint = 'fp'; output = $out; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) }
+    Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
+    Invoke-Git $Wt rm -q -r -- incoming/topic
+    $before = Invoke-Git $Wt rev-parse HEAD
+    $up = Add-Commit $Repository 'd.txt' "four`n" 'upstream moves while packaging failed'
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Open-ReleaseWorktree
+    $pk = $State.stages.package
+    Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -cmatch "^[0-9a-f]{40} $before $up$") 'merged upstream after restoring the leftovers'
+    Check (-not (Invoke-Git $Wt status --porcelain) -and
+        (Get-Content -LiteralPath (Join-Path $Wt 'manifests/manifest-test.xml') -Raw) -ceq 'old' -and
+        (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic/a.patch'))) 'leftovers restored on the old HEAD'
+    Check ((Test-PackageWorktree $pk) -and $pk.data.repack) 'summary re-keyed on the merged HEAD, package invalidated'
+    $merged = Invoke-Git $Wt rev-parse HEAD
+    Open-ReleaseWorktree
+    Check ((Test-PackageWorktree $pk) -and (Invoke-Git $Wt rev-parse HEAD) -ceq $merged) 'running again goes straight through'
+
+    # 包做完了、收了 incoming 主题（暂存的删除），之后在 replay 等后面的阶段停下，上游前进：摘要对得上，
+    # 先撤回这两处产物再合并（暂存的删除会让 git merge 直接拒绝），按新 HEAD 重记摘要、要求重打。
+    Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
+    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Done 'package' @{ fingerprint = 'fp'; output = $out; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) }
+    $pk = $State.stages.package
+    Check ((Test-PackageWorktree $pk) -and -not $pk.data.repack) 'package finished with collected incoming topics'
+    $before = Invoke-Git $Wt rev-parse HEAD
+    $up = Add-Commit $Repository 'e.txt' "five`n" 'upstream moves after packaging'
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Open-ReleaseWorktree
+    $pk = $State.stages.package
+    Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -cmatch "^[0-9a-f]{40} $before $up$") 'finished package: merged upstream after withdrawing its products'
+    Check (-not (Invoke-Git $Wt status --porcelain) -and (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic/a.patch')) -and
+        (Test-PackageWorktree $pk) -and $pk.data.repack) 'finished package: products withdrawn, summary re-keyed, repack required'
+
+    # 第一次组包就在 release.ps1 收 incoming 之后失败，还没有 stages.package，上游前进：按中途产物核对后还原再合并。
+    $State = @{ stages = @{} }
+    $Output = $out
+    Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
+    Invoke-Git $Wt rm -q -r -- incoming/topic
+    $before = Invoke-Git $Wt rev-parse HEAD
+    $up = Add-Commit $Repository 'f.txt' "six`n" 'upstream moves after the first packaging failed'
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Open-ReleaseWorktree
+    Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -cmatch "^[0-9a-f]{40} $before $up$" -and -not (Invoke-Git $Wt status --porcelain) -and
+        (Get-Content -LiteralPath (Join-Path $Wt 'manifests/manifest-test.xml') -Raw) -ceq 'old' -and
+        -not $State.stages.package) 'first packaging failed: leftovers restored, then merged'
+
+    # 合并没开始（暂存区的改动挡住了）：提示里说可能是工作区或暂存区的改动，不留 MERGE_HEAD，HEAD 不动
+    Write-Lf (Join-Path $Wt 'a.txt') "local`n"
+    Invoke-Git $Wt add -- a.txt
+    Invoke-Git $Repository checkout -q $ReleaseBranch
+    Add-Commit $Repository 'a.txt' "upstream`n" 'upstream edits a.txt' | Out-Null
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    $before = Invoke-Git $Wt rev-parse HEAD
+    Check-Throws { Open-ReleaseWorktree } '工作区或暂存区' 'a merge refused by local changes says so'
+    Check (-not (Try-Git $Wt rev-parse -q --verify MERGE_HEAD) -and (Invoke-Git $Wt rev-parse HEAD) -ceq $before) 'no merge was left behind'
+    Invoke-Git $Wt reset -q --hard
+    Invoke-Git $Wt merge -q --no-edit "refs/remotes/upstream/$ReleaseBranch"
+}
+
+# ================= 包做完停下以后换了 -KeepIncoming：旧包留下的 incoming/ 删除不能跟着提交
+Write-Host '== Keep list changed after a finished package'
+& {
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $ReleaseBranch = 'release/0.50'; $RelBranch = 'release-prep/0.50.0'; $ModavdBase = ''
+    $Version = '0.50.0'; $Build = '0.50'
+    $Repository = New-Repo (Join-Path $OwnRoot 'keep')
+    $Wt = Join-Path $OwnRoot 'keep-wt'
+    $StatePath = Join-Path $OwnRoot 'keep.json'
+    $Output = $OutputRoot = $WorkRoot = Join-Path $OwnRoot 'keep-out'
+    foreach ($dir in 'source', 'logs') { New-Item -ItemType Directory -Force (Join-Path $Output $dir) | Out-Null }
+    Add-Commit $Repository 'manifests/manifest-test.xml' 'old' 'manifest' | Out-Null
+    Add-Commit $Repository 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Repository 'incoming/kept/b.patch' 'kept' 'kept topic' | Out-Null
+    Invoke-Git $Repository branch $ReleaseBranch | Out-Null
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch | Out-Null
+    Invoke-Git $Repository worktree add -q -b $RelBranch $Wt $ReleaseBranch | Out-Null
+    $files = @{}
+    # 假的 release.ps1：同步清单，收掉不在保留名单里的主题
+    $PwshExe = {
+        Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
+        foreach ($t in 'topic', 'kept') { if ($t -notin $KeepIncoming -and (Test-Path -LiteralPath (Join-Path $Wt "incoming/$t"))) { Invoke-Git $Wt rm -q -r -- "incoming/$t" | Out-Null } }
+    }
+    $finish = { Done 'package' @{ fingerprint = 'fp'; output = $Output; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) } }
+    $kept = { (Test-Path -LiteralPath (Join-Path $Wt 'incoming/kept/b.patch')) -and -not (Invoke-Git $Wt status --porcelain -- incoming/kept) }
+
+    # 包做完（两个主题都收了），上游前进标了重打；续跑新加 -KeepIncoming kept
+    $State = @{ stages = @{} }
+    $KeepIncoming = @()
+    Invoke-Package $files
+    & $finish
+    Invoke-Git $Repository checkout -q $ReleaseBranch
+    Add-Commit $Repository 'up.txt' "up`n" 'upstream moves' | Out-Null
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Open-ReleaseWorktree
+    $KeepIncoming = @('kept')
+    Invoke-Package $files
+    Check ((& $kept) -and -not (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic'))) 'after an upstream merge the new keep list keeps its topic'
+
+    # 只标了重打、旧产物还在（比如旧版本留下的状态）：组包前照样撤回，不靠 repack 判断
+    Invoke-Git $Wt reset -q --hard
+    $KeepIncoming = @()
+    $State = @{ stages = @{} }
+    Invoke-Package $files
+    & $finish
+    $State.stages.package.data.repack = $true
+    $KeepIncoming = @('kept')
+    Invoke-Package $files
+    Check (& $kept) 'a package marked for repacking still has its products withdrawn first'
+}
+
+# ================= 跑主流程的第 4、5 步（包括两处 -Until），不运行其他阶段。
+Write-Host '== Repackage after automatic changelog commits'
+& {
+    $stage = ''
+    $steps = foreach ($s in $ast.EndBlock.Statements[-1].Body.Statements) {
+        if ($s.Left.VariablePath.UserPath -eq 'script:CurrentStage') { $stage = $s.Right.Extent.Text.Trim("'") }
+        if ($stage -in 'changelog', 'package') { $s.Extent.Text }
+    }
+    $stages = [scriptblock]::Create($steps -join "`n")
+    $WorkRoot = Join-Path $OwnRoot 'repack'
+    $StatePath = Join-Path $WorkRoot 'chain-state.json'
+    $Wt = $Repository = $KernelsuRepo = New-Repo (Join-Path $WorkRoot 'ModAVD')
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $Components = @{}; $Build = '0.51'; $BuildFull = '0.51.0'; $Version = '0.51.1'
+    $Sdk = Join-Path $WorkRoot 'sdk'
+    $OutputRoot = Join-Path $WorkRoot 'package'
+    $Output = Join-Path $OutputRoot "$BuildFull-v$Version"
+    $PrivateRules = Join-Path $WorkRoot 'rules.json'
+    $manifest = Join-Path $Wt 'manifests/m.xml'
+    $changelog = Join-Path $Wt 'tools/pubrel/config/changelog.json'
+    $collector = Join-Path $PSScriptRoot 'release_tools.py'
+    New-Item -ItemType Directory -Force $Sdk, (Join-Path $WorkRoot 'logs') | Out-Null
+    Write-Lf $PrivateRules '{}'
+    Write-Lf (Join-Path $Sdk 'build-info.json') '{}'
+    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Wt 'manifests/m.xml' 'initial' 'manifest' | Out-Null
+    Add-Commit $Wt 'tools/pubrel/config/changelog.json' '[]' 'config' | Out-Null
+    $RelBranch = Invoke-Git $Wt branch --show-current
+    $calls = @{ packages = 0 }
+    function Step {}
+    function Get-PackageFiles { @{} }
+    function Check-PackageOwn {}
+    function Read-Package { (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable).stages.package }
+    function Run-To([string]$Until, [string]$text) {
+        $State = if (Test-Path -LiteralPath $StatePath) { Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable } else { @{ stages = @{} } }
+        $Note = @($text); $NoteEn = @("Note $text")
+        & $stages | Out-Null
+    }
+    # 汇总用真命令；只在临时仓库里模拟组包的写清单、暂存删除和产物标记。
+    $PwshExe = {
+        switch (Split-Path $args[2] -Leaf) {
+            'collect-changelog.ps1' {
+                & python -I -X utf8 $collector changelog-collect --build $Build --version $Version --repository $Wt `
+                    --changelog $changelog --min-automas 5.9.0-beta.1 --note $args[$args.IndexOf('-Note') + 1] --note-en $args[$args.IndexOf('-NoteEn') + 1]
+                if ($LASTEXITCODE) { throw 'changelog-collect failed' }
+                if ($calls.edit) { Write-Lf $manifest 'changed during collection' }
+                if ($calls.interleave) { Invoke-Git $Wt commit -q --only --allow-empty -m 'intervening commit' }
+            }
+            'release.ps1' {
+                if ($calls.preflightFails) { throw 'disk space preflight' }
+                $calls.packages++
+                Invoke-Git $Wt rm -q -- incoming/topic/a.patch
+                Write-Lf $manifest 'generated'
+                New-Item -ItemType Directory -Force $Output | Out-Null
+                Write-Lf (Join-Path $Output '.modavd-release.json') '{}'
+                Write-Lf (Join-Path $Output "ModAVD-$Version-win-x64.zip") 'bundle'
+            }
+            default { throw "unexpected command: $($args[2])" }
+        }
+    }
+    Run-To package '一'
+    $first = Read-Package
+    Check ($calls.packages -eq 1 -and $first.data.worktree -and (Test-PackageWorktree $first)) 'package records manifest and staged deletion'
+    Run-To package '二'
+    $second = Read-Package
+    Check ($calls.packages -eq 2 -and $second.data.fingerprint -ne $first.data.fingerprint -and (Test-PackageWorktree $second)) 'changed notes commit and repackage in one run'
+    Run-To changelog '三'
+    $pending = Read-Package
+    Check ($calls.packages -eq 2 -and $pending.data.worktree -cne $second.data.worktree -and (Test-PackageWorktree $pending) -and
+        $pending.data.fingerprint -ceq $second.data.fingerprint -and (Invoke-Git $Wt diff --cached --name-only) -ceq 'incoming/topic/a.patch') 'changelog stop saves only the new worktree key'
+    $head = Invoke-Git $Wt rev-parse HEAD
+    Write-Lf $manifest 'manual'
+    Check-Throws { Run-To package '四' } '汇总前' 'reject manual manifest before committing notes'
+    Check ((Invoke-Git $Wt rev-parse HEAD) -ceq $head -and (Get-Content $manifest -Raw) -ceq 'manual') 'manual edit preserved, no commit'
+    Write-Lf $manifest 'generated'
+    # 清单和暂存删除已撤回，旧包还在，但预检失败。重载后即使指纹回到旧值也得重打。
+    $calls.preflightFails = $true
+    Check-Throws { Run-To package '三' } 'disk space preflight' 'stop after rollback, before the packager can replace the old output'
+    $retry = Read-Package
+    Check ($retry.data.repack -and (Test-PackageWorktree $retry) -and -not (Invoke-Git $Wt status --porcelain) -and
+        -not (Test-PackageReuse $retry @{ hash = $pending.data.fingerprint })) 'clean rollback cannot reuse an old ZIP with matching inputs'
+    $calls.preflightFails = $false
+    Write-Lf $manifest 'manual after preflight'
+    Check-Throws { Run-To package '三' } '汇总前' 'reject a manual edit after rollback'
+    Check ((Get-Content $manifest -Raw) -ceq 'manual after preflight') 'a failed retry does not remove a manual edit'
+    Write-Lf $manifest 'initial'
+    Run-To package '三'
+    Run-To package '三'
+    Check ($calls.packages -eq 3 -and -not (Read-Package).data.repack -and
+        (Read-Package).data.fingerprint -cne $pending.data.fingerprint) 'segmented retry repackages exactly once'
+    $saved = Invoke-Git $Wt rev-parse HEAD
+    $calls.edit = $true
+    Check-Throws { Run-To changelog '四' } '打包产物在汇总时改过' 'reject a manifest change during collection'
+    Check ($calls.packages -eq 3 -and -not (Test-PackageWorktree (Read-Package))) 'changed files are not blessed by the new commit'
+    # 仍是原来的工作树和摘要，只多一个非汇总提交，也不能续接。
+    Write-Lf $manifest 'generated'
+    Check-Throws { Run-To changelog '五' } '汇总前' 'reject an unrecorded HEAD with unchanged outputs'
+    Invoke-Git $Wt checkout -q --detach $saved
+    $RelBranch = ''
+    $calls.edit = $false; $calls.interleave = $true
+    Check-Throws { Run-To changelog '五' } '汇总提交和预期不符' 'reject an intervening commit even when the config diff matches'
+    Check ((Read-Package).data.worktree -ceq $pending.data.worktree) 'failed checks do not update the saved worktree key'
+}
+
+# ================= 同一条发版分支上先沿用、再重发宿主输入法
+Write-Host '== Changelog'
+& {
+    $repo = New-Repo (Join-Path $OwnRoot 'notes')
+    $ime = New-Repo (Join-Path $OwnRoot 'ime')
+    $log = Join-Path $OwnRoot 'changelog.json'
+    [IO.File]::WriteAllText($log, '[]')
+    Add-Commit $repo 'changelog.d/main.fix.md' "主包修复`nPackage fix" 'main' | Out-Null
+    Add-Commit $ime 'changelog.d/576-next-ime.feat.md' "旧条目`nOld item" 'old (#38)' | Out-Null
+    Add-Commit $ime 'ime/AndroidManifest.xml' '<manifest android:versionName="0.51.0"/>' 'old release' | Out-Null
+    Invoke-Git $ime tag v0.51.0
+    foreach ($rebuilt in $false, $true) {
+        if ($rebuilt) {
+            Add-Commit $ime 'changelog.d/new.feat.md' "新条目`nNew item" 'new (#39)' | Out-Null
+            Add-Commit $ime 'ime/AndroidManifest.xml' '<manifest android:versionName="0.51.1"/>' 'new release' | Out-Null
+        }
+        Invoke-Git $ime update-ref refs/remotes/upstream/release/0.51 HEAD
+        & python -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') changelog-collect --build 0.51 --version 0.51.1 `
+            --repository $repo --ime-repo $ime --release-branch release/0.51 --changelog $log --min-automas 5.9.0-beta.1 | Out-Null
+        $result = Get-Content -LiteralPath $log -Raw
+        Check ($LASTEXITCODE -eq 0 -and $result.Contains('Package fix') -and -not $result.Contains('Old item') -and
+            $result.Contains('New item') -eq $rebuilt) "only new IME fragments when rebuilt (rebuilt=$rebuilt)"
+    }
 }
 
 # ================= Test-NextEngineShipped
