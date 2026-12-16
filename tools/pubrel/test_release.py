@@ -1699,6 +1699,194 @@ class ReleaseChecks(unittest.TestCase):
                                              self.sums_line(path.name, path.read_bytes()), encoding="utf-8")
         return path
 
+    def flutter_zip(self, root, extra=None):
+        """Tiny stand-ins. Nothing in it is reviewed any more: any font, manifest or runtime file is taken as it is."""
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / "ModAVD-FlutterUI-0.52.0-flutterui.1-win-x64.zip"
+        a = release.FLUTTER_ROOT + "data/flutter_assets/"
+        files = {"ModAVD.exe": b"flutter", "NOTICE": b"notice\r\n", "LICENSE": (release.REPO / "package/LICENSE").read_bytes(),
+                 "tools/modavd.exe": b"not official", "modavd-manager.json": b"{}", "ui/other.exe": b"no",
+                 "ui/flutter/flutter_windows.dll": b"engine", "ui/flutter/modavd_fluent.exe": b"runner",
+                 "ui/flutter/data/app.so": b"app", "ui/flutter/data/icudtl.dat": b"icu",
+                 "ui/flutter/file_selector_windows_plugin.dll": b"plugin", a + "AssetManifest.bin": b"assets",
+                 a + "NOTICES.Z": b"not even gzip",
+                 a + "FontManifest.json": b'[{"fonts":[{"asset":"assets/fonts/GoogleSans.ttf"}]}]',
+                 a + "assets/fonts/GoogleSans.ttf": b"font", a + "assets/fonts/googlesans-OFL.txt": b"ofl",
+                 **(extra or {})}
+        with zipfile.ZipFile(path, "w") as z:
+            for name, data in files.items():
+                if data is not None:
+                    z.writestr(name, data)
+        return path
+
+    def test_flutter_latest_and_optional_sums(self):
+        root = self.folder()
+        path = self.flutter_zip(root / "release")
+        tag = "independent-beta.2"  # the actual tag, not the package version or the ZIP version
+        assets = [{"name": path.name, "digest": "sha256:" + release.sha(path)}]
+        sums = None
+
+        def gh(*argv):
+            self.assertEqual(argv[:2], ("gh", "release"))
+            self.assertIn(release.FLUTTER_REPO, argv)
+            if argv[2] == "list":
+                self.assertIn("--exclude-drafts", argv)
+                self.assertNotIn("--exclude-pre-releases", argv)
+                return json.dumps([{"tagName": tag}])
+            self.assertEqual(argv[3], tag)
+            if argv[2] == "view":
+                return json.dumps({"tagName": tag, "isDraft": False, "assets": assets})
+            self.assertEqual(argv[2], "download")
+            dest = Path(argv[argv.index("--dir") + 1])
+            shutil.copy(path, dest / path.name)
+            if sums is not None:
+                self.assertIn("SHA256SUMS.txt", argv)
+                (dest / "SHA256SUMS.txt").write_text(sums, encoding="utf-8")
+
+        with mock.patch.object(release, "run", return_value="[]"), self.assertRaisesRegex(ValueError, "no usable"):
+            release.select_flutter("latest", root)
+        with mock.patch.object(release, "run", side_effect=[json.dumps([{"tagName": tag}]),
+                                                           json.dumps({"isDraft": True, "tagName": tag, "assets": assets})]):
+            with self.assertRaisesRegex(ValueError, "non-draft"):
+                release.select_flutter("latest", root)
+        with mock.patch.object(release, "run", side_effect=gh):
+            selected = release.select_flutter("latest", root)
+            info = release.flutter_release(selected["path"], tag)
+            self.assertEqual(selected["pin"], release.flutter_pin(info))
+            self.assertIsNone(info["sums_sha256"])
+            self.assertEqual(info["zip_sha256"], release.sha(path))
+            self.assertEqual(info["files"][release.FLUTTER_EXE], hashlib.sha256(b"flutter").hexdigest())
+            self.assertEqual(info["files"]["ui/flutter/data/app.so"], hashlib.sha256(b"app").hexdigest())
+            table = "\n".join(release.flutter_table(info))
+            for value in [tag, "locally calculated", release.sha(path), *info["files"], *info["files"].values()]:
+                self.assertIn(value, table)
+            self.assertEqual(release.select_flutter("latest", root), selected)
+            assets.append({"name": "SHA256SUMS.txt"})
+            with self.assertRaisesRegex(ValueError, "missing published"):
+                release.select_flutter("latest", root)
+            listed = self.sums_line(path.name, path.read_bytes())
+            for sums in (self.sums_line(path.name, b"wrong"), listed + self.sums_line("ModAVD.exe", b"wrong"),
+                         listed + self.sums_line("ui/flutter/data/app.so", b"wrong")):
+                with self.assertRaisesRegex(ValueError, "differs from SHA256SUMS"):
+                    release.select_flutter("latest", root)
+            sums = listed + self.sums_line("ui/flutter/missing.dll", b"missing")
+            with self.assertRaisesRegex(ValueError, "missing.dll"):
+                release.select_flutter("latest", root)
+            sums = listed + self.sums_line("ModAVD.exe", b"flutter")
+            self.assertNotEqual(release.select_flutter("latest", root)["pin"], selected["pin"])
+            assets[1]["digest"] = "sha256:" + "0" * 64
+            with self.assertRaisesRegex(ValueError, "SHA256SUMS.txt differs from the GitHub asset digest"):
+                release.select_flutter("latest", root)
+            assets[0]["digest"] = "sha256:" + "0" * 64
+            with self.assertRaisesRegex(ValueError, "asset digest"):
+                release.select_flutter("latest", root)
+
+    def test_flutter_any_font_and_owner_name_are_taken(self):
+        """Whether it works is not checked: unknown fonts, a FontManifest naming them, a NOTICES.Z that is not
+        gzip and a build that only runs under its original ModAVD.exe name are all packaged as they are."""
+        root = self.folder()
+        a = release.FLUTTER_ROOT + "data/flutter_assets/"
+        extra = {a + "packages/fluent_ui/fonts/SegoeIcons.ttf": b"unreviewed",
+                 a + "packages/fluent_ui/fonts/FluentIcons.ttf": b"unreviewed",
+                 a + "FontManifest.json": b'[{"fonts":[{"asset":"missing.ttf"}]}]',
+                 a + "NOTICES.Z": b"not gzip"}
+        info = release.flutter_release(self.flutter_zip(root / "any", extra))
+        self.assertEqual(info["tag"], "v0.52.0-flutterui.1")
+        for name in extra:
+            self.assertIn(name, info["files"])
+        self.assertEqual(info["files"][release.FLUTTER_EXE], hashlib.sha256(b"flutter").hexdigest())
+
+    def test_flutter_rejects_unsafe_zip(self):
+        root = self.folder()
+        for i, (name, value, error) in enumerate([
+                ("ModAVD.exe", None, "lacks"), ("NOTICE", None, "lacks"),
+                ("ui/flutter/../../ModAVD.exe", b"x", "Unsafe"),
+                ("ui/flutter/con.txt", b"x", "unsafe"), ("ui/flutter/Data/APP.SO", b"x", "duplicate"),
+                ("ui/flutter/data", b"x", "collision"), ("ui/flutter/data:a", b"x", "unsafe")]):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, error):
+                release.flutter_release(self.flutter_zip(root / str(i), {name: value}))
+        path = root / "ModAVD-FlutterUI-0.1-win-x64.zip"
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("ModAVD.exe", b"x")
+            z.writestr("NOTICE", b"n")
+        with self.assertRaisesRegex(ValueError, "lacks ui/flutter/"):
+            release.flutter_release(path)
+
+    def assemble_flutter_fixture(self, root, selected, nuxt=None):
+        args = self.public_repos(root)
+        args.community_manager = nuxt
+        if selected:
+            args.community_flutter, args.flutter_pin = selected["path"], selected["pin"]
+        args.version = args.build = "0.53.0"
+        args.output, args.snapshot, args.sdk = root / "out", root / "input.json", root / "sdk"
+        args.package, args.changelog = root, None
+        release.save(args.snapshot, {"build": args.build})
+        tree = args.output / "release" / release.package_name(args.version)
+        tree.mkdir(parents=True)
+        self.notice_tree(root)
+        # no Apache-2.0.txt: FlutterUI no longer requires one for Material Icons
+        (root / "LICENSES/Apache-2.0.txt").unlink()
+        self.notice_tree(tree)
+        with (mock.patch.object(release, "read_changelog", return_value=[{"min_automas": "5.9.0-beta.1"}]),
+              mock.patch.object(release, "sdk_upstream", return_value="37.2.10"),
+              mock.patch.object(release, "copy_sdk", return_value=([], {})), mock.patch.object(release, "copy_pinned_components")):
+            release.assemble(args)
+        self.write_zip(args.output / (tree.name + ".zip"), tree, "")
+        release.verify_zip(args)
+        return args, tree, release.load(args.output / "snapshot.json")["own"]
+
+    def test_flutter_assembly_with_nuxt_and_snapshot(self):
+        root = self.folder()
+        path = self.flutter_zip(root / "flutter")
+        selected = release.select_flutter(path, root)
+        args, tree, own = self.assemble_flutter_fixture(root, selected, self.community_zip(root / "nuxt"))
+        info = own["community_flutter"]
+        self.assertEqual(info["tag"], "v0.52.0-flutterui.1")
+        self.assertEqual(info["zip_sha256"], release.sha(path))
+        self.assertNotIn(str(root), json.dumps(info))
+        for name, digest in info["files"].items():
+            self.assertEqual(release.sha(tree / name), digest)
+        for name, blob in [("ModAVD.exe", b"gui"), ("tools/modavd.exe", b"cli"), (release.COMMUNITY_EXE, b"nuxt"),
+                           (release.FLUTTER_EXE, b"flutter"), (release.FLUTTER_NOTICE, b"notice\r\n")]:
+            self.assertEqual((tree / name).read_bytes(), blob)
+        for name in ["ui/other.exe", "modavd-manager.json", "LICENSE"]:
+            self.assertFalse((tree / name).exists())
+        for ext in ("txt", "csv"):
+            notice = (tree / f"LICENSES/NOTICE.{ext}").read_text(encoding="utf-8")
+            for part in (info["tag"], own["community"]["tag"], "GoogleSans.ttf", "googlesans-OFL.txt", "NOTICES.Z",
+                         "BSD-3-Clause"):
+                self.assertIn(part, notice)
+            self.assertNotIn("{{", notice)
+        (tree / "sdk/emulator/NOTICE.csv").write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "missing FlutterUI notices"):
+            release.verify_zip(args)
+        (tree / "ui/flutter/data/app.so").write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "differ from snapshot"):
+            release.verify_zip(args)
+        path.with_name("SHA256SUMS.txt").write_text(self.sums_line(path.name, path.read_bytes()), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "changed after selection"):
+            release.public_sources(args)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
+    def test_flutter_unavailable_and_bad_sums_warn_and_still_package(self):
+        root = self.folder()
+        bad = self.flutter_zip(root / "release")
+        bad.with_name("SHA256SUMS.txt").write_text(self.sums_line(bad.name, b"wrong"), encoding="utf-8")
+        script = ("$ErrorActionPreference='Stop'; $selected = & $env:SELECT_SCRIPT -Source $env:SOURCE_PATH "
+                  "-Python $env:INTERPRETER -Root $env:OUTPUT_DIR; if ($selected) {throw 'unexpected UI'}; 'continued'")
+        for source in [root / bad.name, bad]:
+            result = subprocess.run(["pwsh", "-NoProfile", "-Command", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, SELECT_SCRIPT=str(HERE / "select-flutter.ps1"), SOURCE_PATH=str(source),
+                                             INTERPRETER=sys.executable, OUTPUT_DIR=str(root)))
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn(b"FlutterUI", result.stdout)
+            self.assertIn(b"continued", result.stdout)
+        _, tree, own = self.assemble_flutter_fixture(root, None)
+        self.assertIsNone(own["community_flutter"])
+        self.assertFalse((tree / "ui").exists())
+        for ext in ("txt", "csv"):
+            self.assertNotIn(b"FlutterUI", (tree / f"LICENSES/NOTICE.{ext}").read_bytes())
+
     def test_community_release_checked_against_its_checksums(self):
         root = self.folder()
         good = self.community_zip(root / "good")
@@ -2516,7 +2704,9 @@ class ReleaseChecks(unittest.TestCase):
         expected.find("project").set("revision", s["head"])
         release.save(out / "snapshot.json", {"build": "mas36", "version": "0.36.0", "upstream": "37.2.10", "series": [s],
                                              "manifest_xml": ET.tostring(expected, encoding="unicode"),
-                                             "own": {"modavd": {"repo": str(repo)}}})
+                                             "own": {"modavd": {"repo": str(repo)},
+                                                     "community_flutter": {"repo": release.FLUTTER_REPO, "tag": "v1-beta",
+                                                                           "zip": "flutter.zip", "zip_sha256": "9" * 64}}})
         (tools / "config").mkdir()
         (tools / "config/source-projects.txt").write_text("", encoding="utf-8")
         (baseline / "source").mkdir(parents=True)
@@ -2532,6 +2722,9 @@ class ReleaseChecks(unittest.TestCase):
               mock.patch.object(release, "own_sources", return_value={"action": "reused"}),
               mock.patch.object(release, "own_sources_text", return_value="")):
             release.sources(SimpleNamespace(output=str(out), baseline=str(baseline)))
+        sources = (out / "source/SOURCES.txt").read_text(encoding="utf-8")
+        for part in ("ModAVD/ModAVD-FlutterUI/tree/v1-beta", release.FLUTTER_EXE, "ui/flutter/", "flutter.zip", "9" * 64):
+            self.assertIn(part, sources)
         for name, revision in [("manifest-mas36.xml", s["head"]), ("manifest-aosp-base.xml", s["base"])]:
             text = (out / "source" / name).read_text(encoding="utf-8")
             self.assertIn("补丁系列 patches/example/mas35 =", text)

@@ -116,6 +116,10 @@ python -I tools/pubrel/release_tools.py notes-budget --build 0.42 --version 0.42
 pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version 0.42.0 -Sdk <SDK 根目录> -Manager <含 InstallerX 部署支持的 ModAVDManager-<版本>-win-x64.zip> -ImeApk <下载的 modavd-ime.apk> -InstallerApk <下载的 InstallerX-Revived-online-26.09.apk> -InstallerRepo <InstallerX-Revived 源码克隆> -ExtrasDll <下载的 modavd_extras.dll> -MumuShim <下载的 external_renderer_ipc.dll> -CommunityManager latest
 ```
 
+从 0.53.0 起，`release-chain.ps1` 默认另取 `-CommunityFlutter latest`；`release.ps1` 单独运行时要显式加这个参数。它与 `-CommunityManager latest` 可同时给，互不依赖。`latest` 用 `gh` 取 [ModAVD-FlutterUI](https://github.com/ModAVD/ModAVD-FlutterUI/releases) 最新的非草稿 Release（含预发布），不和整包对版本、不运行；也可给本地 `ModAVD-FlutterUI-<版本>-win-x64.zip`（本地按 `v<版本>` 记源码 tag），空串关闭。发布了 `SHA256SUMS.txt` 就必须同时取到和核过，没发布则自算 SHA-256。本地输入把校验表放在 ZIP 旁。实际 tag、ZIP、校验表和逐文件哈希进入复用指纹；预检和 `snapshot.json` 的 `own.community_flutter` 列出实取内容，组包和 `verify-zip` 复核。
+
+仅收 `ModAVD-FlutterUI(beta).exe`（原 `ModAVD.exe`）、`ui/flutter/` 和 `LICENSES/ModAVD-FlutterUI-NOTICE.txt`，不替换官方程序和 CLI。不管能不能用：不查字体许可、不查主程序名，也不核对运行文件的内容，ZIP 里只要有 `ModAVD.exe`、`NOTICE` 和 `ui/flutter/` 就整份带上，它自己的许可文本随 `ui/flutter/` 保留。只拒绝不安全的路径、大小写冲突和链接。取不到或核不过只警告，整项不带；已确定来源的文件若随后变化则须重新选取，不能沿用旧指纹。
+
 默认只生成本地产物和隐私报告，输出 `<TempRoot>\pubrel\0.42.0-v0.42.0`。
 
 管理器、输入法、截图库、执行桥源码和随包脚本都取公开仓库：管理器、输入法和截图库用各自 Release 的附件（管理器、截图库还没打 tag 时见下面一节），

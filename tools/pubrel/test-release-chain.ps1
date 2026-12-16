@@ -132,6 +132,17 @@ Write-Host '== MinorReason'
     Invoke-Package $files
     Check ($calls['release.ps1'].Contains('-NoPrivacyCache')) 'a rules change forces a full scan'
     [IO.File]::WriteAllText($PrivateRules, '{}')
+    $files.Flutter = @{ path = 'test release.zip'; pin = 'v1:checked' }
+    $withFlutter = Get-PackageFingerprint $files
+    Check ($fp.hash -ne $withFlutter.hash) 'adding FlutterUI requires repackaging'
+    Invoke-Package $files
+    $argv = $calls['release.ps1']
+    Check ($argv.Contains('-CommunityFlutter') -and $argv[$argv.IndexOf('-CommunityFlutter') + 1] -ceq $files.Flutter.path) 'checked FlutterUI ZIP forwarded'
+    Check ($argv.Contains('-FlutterPin') -and $argv[$argv.IndexOf('-FlutterPin') + 1] -ceq $files.Flutter.pin) 'FlutterUI pin forwarded'
+    $files.Flutter.pin = 'v1:replaced'
+    Check ($withFlutter.hash -ne (Get-PackageFingerprint $files).hash) 'changed assets at the same FlutterUI tag require repackaging'
+    $files.Remove('Flutter')
+    Check ($fp.hash -eq (Get-PackageFingerprint $files).hash) 'omitted FlutterUI returns to the original fingerprint'
     $MinorReason = '改动理由'
     Check (-not (Test-PackageReuse $pk (Get-PackageFingerprint $files))) 'changed reason requires repackaging'
     $MinorReason = ''
