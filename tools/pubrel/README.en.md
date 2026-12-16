@@ -122,8 +122,10 @@ Before releasing, update the release clone to the ModAVD release branch `release
 One command takes a release from setting the component versions to an open ModAVD release PR ([#354](https://github.com/ModAVD/ModAVD/issues/354)):
 
 ```powershell
-pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.0] [-Sdk <SDK root>] [-Note … -NoteEn …] [-Hold <repository>:<file name>] [-IssuesFile <plan fragment.psd1>] [-Until <stage>] [-DryRun]
+pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.0] [-Sdk <SDK root>] [-Note … -NoteEn …] [-Hold <repository>:<file name>] [-IssuesFile <plan fragment.psd1>] [-KeepIncoming <topic,…>] [-Until <stage>] [-DryRun]
 ```
+
+`-KeepIncoming` is passed to `release.ps1` as is: `incoming/` topics that are merged but not in this release's patch series (the engine they patch is not rebuilt this time) stay in `incoming/` for the next rebuild. Without it, packaging stops on such a topic.
 
 It works in stages and stops when one does not pass; do what it says and run the same command again, and what is done is recognized and skipped (state in `<WorkRoot>\chain-state.json`, default `<TempRoot>\rel-<version>`; every step is checked again against GitHub and the disk). `-Until <stage>` stops after that stage.
 

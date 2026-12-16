@@ -3,7 +3,7 @@
 release-chain.ps1：发版链从「改组件版本号」到「开好 ModAVD 发版 PR」的一条命令（ModAVD#354；维护者 11-30：「这些要进发版链我说了八百遍了」）。
 头接 chain-components.ps1（改版本号、开组件 PR），尾接维护者本机的发布脚本（publish-release.ps1 -PlanFile <这里写的清单>）。
 
-  pwsh -NoProfile -File tools\pubrel\release-chain.ps1 -Build 0.47 [-Version 0.47.0] [-MinorReason <理由>] [-Sdk <SDK 根>] [-Note … -NoteEn …]
+  pwsh -NoProfile -File tools\pubrel\release-chain.ps1 -Build 0.47 [-Version 0.47.0] [-MinorReason <理由>] [-KeepIncoming <主题,…>] [-Sdk <SDK 根>] [-Note … -NoteEn …]
        [-Hold <仓库>:<changelog.d 文件名>] [-IssuesFile <清单片段.psd1>] [-Until <阶段>] [-DryRun]
 
 一路做下去，前一步没过就停；停下以后照提示处理再跑同一条命令，做过的认出来跳过，从断点接着做（状态在 <WorkRoot>\chain-state.json，
@@ -84,7 +84,10 @@ param(
     [string]$Python,
     # waiting for checks and CI runs
     [double]$TimeoutMinutes = 90, [int]$PollSeconds = 30,
-    [string]$MinorReason = ''
+    [string]$MinorReason = '',
+    # release.ps1 -KeepIncoming: incoming/ topics already merged but not in this release's patch series (the engine they
+    # patch is not rebuilt this time); they stay in incoming/ for the next rebuild
+    [string[]]$KeepIncoming = @()
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -157,6 +160,8 @@ function Parse-Sums([string]$text) {
 
 # ---- 版本、目录、状态
 $MinorReason = $MinorReason.Trim()
+# pwsh -File 把 `-KeepIncoming a,b` 当成一个字符串（同 release.ps1）
+$KeepIncoming = @($KeepIncoming | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique)
 if (-not $Version) {
     $Version = Invoke-Tool next-version --build $Build --repository $Repository "--minor-reason=$MinorReason" | Select-Object -Last 1
     if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "算不出版本号：$Version；给 -Version" }
@@ -695,6 +700,8 @@ function Test-NextEngineShipped {
 # 打包输入的指纹：任何一项变了就重打
 function Get-PackageFingerprint($files) {
     $in = [ordered]@{ version = "$BuildFull $Version"; minor_reason = $MinorReason; sdk = (Sha (Join-Path $Sdk 'build-info.json')) }
+    # 留在 incoming/ 的主题决定组包时收录哪些、发版提交删哪些
+    $in['keep-incoming'] = $KeepIncoming -join ','
     foreach ($p in 'package', 'bridge', 'prefetch', 'scripts', 'tools/pubrel', 'tools/gate') { $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim() }
     # 桥和启动预读不是 AOSP 编出来的，复用的 SDK 树里可能还是旧的同名文件：按实际内容进指纹（assemble 再对固定的哈希）
     $payloadDir = Join-Path $Sdk 'emulator\resources\modavd'
@@ -749,6 +756,7 @@ function Invoke-Package($files) {
         '-ExtrasRepo', $ExtrasRepo, '-KernelsuRepo', $KernelsuRepo, '-ImeApk', $files.ImeApk, '-ExtrasDll', $files.ExtrasDll,
         '-MumuShim', $files.MumuShim, '-Python', $Python, '-Apk', $files.LauncherApk, '-LauncherRepo', $files.LauncherRepo)
     if ($MinorReason) { $a += @('-MinorReason', $MinorReason) }
+    if ($KeepIncoming) { $a += @('-KeepIncoming', ($KeepIncoming -join ',')) }
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
     if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
     if ($KernelsuNextDir) { $a += @('-KernelsuNextDir', $KernelsuNextDir) }
