@@ -1904,14 +1904,14 @@ class ReleaseChecks(unittest.TestCase):
                 self.assertIn(part, src_text)
 
     @staticmethod
-    def commit_files(repo, files, tag=None):
+    def commit_files(repo, files, tag=None, message="x"):
         for rel, data in files.items():
             (repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (repo / rel).write_bytes(data)
         if not (repo / ".git").exists():
             release.git(repo, "init", "-q")
         release.git(repo, "add", "-A")
-        release.git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "x")
+        release.git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", message)
         if tag:
             release.git(repo, "tag", tag)
 
@@ -3475,6 +3475,84 @@ class ReleaseChecks(unittest.TestCase):
         collect("0.41.2", hold=["none"], note=["更新前先关机"], note_en=["Shut down first"])
         self.assertFalse(held.exists())
 
+    def test_keep_incoming_pr(self):
+        drag, socket = "windows-keymap-sequence-drag", "windows-socket-inheritance"
+        keep = [drag, socket]
+        patch = f"incoming/{drag}/0001-drag.patch"
+        tests = [f"incoming/{socket}/0003-retry.patch", "package/tests/test-bridge-sync.ps1"]
+        self.assertEqual(release.kept_topics(tests, keep), [socket])
+        self.assertEqual(release.kept_topics([patch, *tests], keep), keep)
+        self.assertEqual(release.kept_topics(tests, []), [])
+        self.assertEqual(release.kept_topics(["changelog.d/x.fix.md", tests[1]], keep), [])
+        for other in ["incoming/windows-keymap-sequence-drag-extra/x.patch", "package/modavd-bridge.ps1",
+                      "package/LICENSE", "bridge/src/x.c", "prefetch/src/prefetch.c"]:
+            self.assertEqual(release.kept_topics([patch, other], keep), [], other)
+        with mock.patch.object(release, "PACKAGE_TOOLS", [tests[1].removeprefix("package/")]):
+            self.assertEqual(release.kept_topics(tests, keep), [])
+
+    def test_keep_incoming_changelog(self):
+        root = self.folder()
+        pub, log = root / "pub", root / "changelog.json"
+        held = log.with_name(release.HELD_FILE)
+        release.save(log, [{"version": "v0.51.1", "build": "0.51.0", "min_automas": "5.9.0-beta.1",
+                            "changes": {"修复": ["旧版"]}}])
+        topic = "windows-keymap-sequence-drag"
+        fragment = "483-sequence-drag.fix.md"
+        self.commit_files(pub, {"changelog.d/README.md": b"readme"}, "v0.51.1")
+        self.commit_files(pub, {f"incoming/{topic}/0001-drag.patch": b"drag",
+                                f"changelog.d/{fragment}": "拖动 (#483)\nDrag".encode()}, message="拖动 (#549)")
+        self.commit_files(pub, {f"changelog.d/{fragment}": "拖动 (#483)\nDrag a tap".encode()})
+        self.commit_files(pub, {"incoming/windows-socket-inheritance/0003-retry.patch": b"retry",
+                                "package/tests/test-bridge-sync.ps1": b"test"}, message="重试 (#563)")
+        self.commit_files(pub, {f"incoming/{topic}/0002-mixed.patch": b"mixed", "package/modavd-bridge.ps1": b"ship",
+                                "changelog.d/mixed.fix.md": "混合\nMixed".encode()}, message="混合 (#564)")
+        self.commit_files(pub, {"changelog.d/manual.fix.md": "另一个\nAnother".encode()})
+
+        def collect(version="0.52.0", keep=(), hold=()):
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                release.collect_command(SimpleNamespace(build="0.51", version=version, changelog=str(log),
+                                                        repository=str(pub), note=[], min_automas=None,
+                                                        keep_incoming=keep, hold=hold))
+            return printed.getvalue()
+
+        collect()
+        self.assertFalse(held.exists())
+        self.assertEqual(len(release.load(log)[0]["changes"]["修复"]), 3)
+        keep = [topic, "windows-socket-inheritance"]
+        said = collect(keep=keep, hold=["ModAVD:manual.fix.md"])
+        self.assertIn(f"automatically held back {fragment} for v0.52.0: incoming/{topic}", said)
+        self.assertEqual(release.load(held)["v0.52.0"]["ModAVD"], [fragment, "manual.fix.md"])
+        self.assertEqual(release.load(log)[0]["changes"], {"修复": ["混合 (#564)"]})
+        self.assertEqual(release.load(held)["v0.52.0"][release.AUTO_HELD], [fragment])
+        # Rerun before tagging: ship drag, keep socket and retain the manual hold. Both languages must agree.
+        collect(keep=keep[1:])
+        self.assertEqual(release.load(held), {"v0.52.0": {"ModAVD": ["manual.fix.md"]}})
+        self.assertEqual(release.load(log)[0]["changes"], {"修复": ["拖动 (#483)", "混合 (#564)"]})
+        self.assertEqual(release.load(log)[0]["changes_en"], {"Fixed": ["Drag a tap (#483)", "Mixed (#564)"]})
+        collect(keep=keep)
+        before = (log.read_bytes(), held.read_bytes())
+        collect(keep=keep)
+        self.assertEqual((log.read_bytes(), held.read_bytes()), before)
+        # An explicit hold on the very same file wins, even after all automatic holds are released.
+        collect(keep=keep, hold=[f"ModAVD:{fragment}"])
+        collect()
+        self.assertEqual(release.load(held), {"v0.52.0": {"ModAVD": [fragment]}})
+        collect(keep=keep, hold=["none"])
+        self.assertFalse(held.exists())
+        self.assertEqual(len(release.load(log)[0]["changes"]["修复"]), 3)
+        collect(keep=keep)
+        self.assertEqual(release.load(held)["v0.52.0"]["ModAVD"], [fragment])
+        collect()
+        self.assertFalse(held.exists())
+        self.assertEqual(len(release.load(log)[0]["changes"]["修复"]), 3)
+        collect(keep=keep)
+        release.git(pub, "tag", "v0.52.0")
+        prior = held.read_bytes()
+        collect("0.52.1")
+        self.assertEqual(held.read_bytes(), prior)
+        self.assertEqual(release.load(log)[0]["changes_en"], {"Fixed": ["Drag a tap (#483)"]})
+
     def test_previous_release_by_version(self):
         """The previous release is the release tag of the highest version below this one, not the nearest tag going
         back: ModAVDManager's v0.43.0 is on release/0.43 only, so release/0.44, cut from main, does not descend from it
@@ -4347,6 +4425,60 @@ Invoke-Git $Wt add -- tools/example
 
     def run_chain(self, root, env, *args):
         return self.run_script(root, env, "release-chain.ps1", *args)
+
+    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
+    def test_keep_incoming_preflight_checks_the_target_before_writing(self):
+        root = self.folder()
+        repo, work = root / "repo", root / "work"
+        env = self.chain_env(root)
+        base = ["-Build", "0.51", "-Version", "0.52.0", "-WorkRoot", str(work), "-Repository", str(repo),
+                "-NoFetch", "-DryRun", "-Python", sys.executable, "-ManagerRepo", str(root / "m"),
+                "-ExtrasRepo", str(root / "e"), "-ImeRepo", str(root / "i"), "-KernelsuRepo", str(root / "k"),
+                "-InstallerApk", str(root / "ix.apk"), "-InstallerRepo", str(root / "ix")]
+        tools = {f"tools/pubrel/{f}": (HERE / f).read_bytes() for f in
+                 ("collect-changelog.ps1", "release.ps1", "release_tools.py", "release_ci.py")}
+        collector = "tools/pubrel/collect-changelog.ps1"
+        # The old branch can package a kept topic but cannot collect it. A comment is not a parameter.
+        old = b"# -KeepIncoming\nparam([string]$Build)\nthrow 'do not run the collector during preflight'\n"
+        self.commit_files(repo, {**tools, collector: old})
+        branch = "refs/remotes/upstream/release/0.52"
+        release.git(repo, "update-ref", branch, "HEAD")
+        self.commit_files(repo, {collector: tools[collector]})
+        self.main_here(repo)
+        keep = ["-KeepIncoming", "windows-keymap-sequence-drag"]
+
+        def check(expect, *extra):
+            code, out = self.run_chain(root, env, *base, *extra)
+            self.assertNotEqual(code, 0, out)
+            for part in ("停在「preflight」", expect):
+                self.assertIn(squash(part), out, out)
+            self.assertNotIn(squash("1. 组件"), out, out)
+            self.assertFalse((work / "chain-state.json").exists())
+            return out
+
+        out = check("不支持 -KeepIncoming", *keep)
+        for part in (branch, "collect-changelog.ps1", "先同步"):
+            self.assertIn(squash(part), out, out)
+        self.assertFalse(work.exists())
+        # Without the option or with an explicit compatible base, proceed to the usual launcher check.
+        check("没有 LauncherApk")
+        check("没有 LauncherApk", *keep, "-ModavdBase", "HEAD")
+        release.git(repo, "update-ref", "-d", branch)
+        check("没有 LauncherApk", *keep)  # fallback to upstream/main
+        # A resumed worktree wins over both main and an explicit base, including local edits to its tools.
+        wt = work / "ModAVD"
+        (wt / collector).parent.mkdir(parents=True)
+        for path, data in tools.items():
+            (wt / path).write_bytes(data)
+        (wt / collector).write_bytes(old)
+        prior = set(work.rglob("*"))
+        check("不支持 -KeepIncoming", *keep, "-ModavdBase", "HEAD")
+        self.assertEqual(set(work.rglob("*")), prior)
+        (wt / collector).write_bytes(tools[collector])
+        (wt / "tools/pubrel/release_ci.py").write_bytes(b'KINDS = ("close", "comment", "keep")\n')
+        check("release_ci.py", *keep)
+        (wt / "tools/pubrel/release_ci.py").write_bytes(tools["tools/pubrel/release_ci.py"])
+        check("没有 LauncherApk", *keep)
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_dry_run_stops_at_the_launcher_before_anything_else(self):

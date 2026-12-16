@@ -16,7 +16,7 @@ release-chain.ps1：发版链从「改组件版本号」到「开好 ModAVD 发�
      发版分支上还没有、或者和这次的不一样的，开 PR 写 release/<版本>.SHA256SUMS.txt 和 component-notes 生成的 release/<版本>.md，
      等检查、合并。之后只改了 release/ 下文件的提交，产物沿用，不重编。
   4. changelog：ModAVD 的发版 worktree（<WorkRoot>\ModAVD，分支 release-prep/<版本>，从 upstream 的 release/0.<N>；没有这条分支就从
-     main 头建）里跑 collect-changelog.ps1（-Note、-NoteEn、-MinAutoMas、-Hold 照传），输入法重签了就把它的哈希钉进
+     main 头建）里跑 collect-changelog.ps1（-Note、-NoteEn、-MinAutoMas、-Hold、-KeepIncoming 照传），输入法重签了就把它的哈希钉进
      tools/pubrel/config/components.SHA256SUMS.txt，提交。
   5. package：用这个 worktree 的 release.ps1 打包。输入（worktree 里 package/、bridge/、prefetch/、scripts/、tools/pubrel/ 的树，组件发版
      分支头，组件产物、SDK、私有隐私规则、社区版管理器参数）记成指纹：指纹没变、输出还在且没有本轮产物以外的改动就不重打；任何一项变了（比如组件发版分支上改了
@@ -159,6 +159,42 @@ function Parse-Sums([string]$text) {
     $m
 }
 
+# 新 worktree 和预检要选同一个基线；已有 worktree 以它实际会执行的文件为准。
+function Get-ReleaseBase {
+    if ($ModavdBase) { return $ModavdBase }
+    $ref = "refs/remotes/upstream/$ReleaseBranch"
+    if (Try-Git $Repository rev-parse --verify --quiet "${ref}^{commit}") { return $ref }
+    'refs/remotes/upstream/main'
+}
+function Assert-IncomingTools {
+    $existing = Test-Path -LiteralPath $Wt
+    $target = if ($existing) { $Wt } else { Get-ReleaseBase }
+    # 只读代码，不执行待检分支上的脚本；旧版可能只在打包时认识 -KeepIncoming。
+    function Read-Tool([string]$file) {
+        $path = "tools/pubrel/$file"
+        if (-not $existing) {
+            # git cat-file 会保留 UTF-8 BOM，和 ReadAllText 一样在解析前去掉。
+            return ((Try-Git $Repository cat-file blob "${target}:$path") -join "`n").TrimStart([char]0xfeff)
+        }
+        $local = Join-Path $Wt $path
+        if (Test-Path -LiteralPath $local -PathType Leaf) { return [IO.File]::ReadAllText($local) }
+        ''
+    }
+    $missing = @()
+    foreach ($file in 'collect-changelog.ps1', 'release.ps1') {
+        $tokens = $errors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseInput((Read-Tool $file), [ref]$tokens, [ref]$errors)
+        if ($errors -or $ast.ParamBlock.Parameters.Name.VariablePath.UserPath -notcontains 'KeepIncoming') { $missing += $file }
+    }
+    # 必须同时能重算自动保留、判断 PR、识别 hold，不能只把新参数补到入口。
+    $tool = Read-Tool 'release_tools.py'
+    if ($tool -cnotmatch '(?m)^AUTO_HELD\s*=' -or $tool -notmatch 'incoming-pr') { $missing += 'release_tools.py' }
+    if ((Read-Tool 'release_ci.py') -cnotmatch '(?m)^KINDS\s*=\s*\([^)]*["'']hold["'']') { $missing += 'release_ci.py' }
+    if ($missing) {
+        Stop-Chain "$target 的发版工具不支持 -KeepIncoming（$($missing -join '、')）：先同步 tools/pubrel 下的配套脚本和发版分支，再跑；不能忽略这个参数。"
+    }
+}
+
 # ---- 版本、目录、状态
 $MinorReason = $MinorReason.Trim()
 # pwsh -File 把 `-KeepIncoming a,b` 当成一个字符串（同 release.ps1）
@@ -176,6 +212,9 @@ $NextReleaseBranch = "next/release/0.$Minor"
 $NextTag = "next-v$Version"
 if (-not $Sdk) { $Sdk = Join-Path $EmuSrc "sdk-$BuildFull" }
 if (-not $WorkRoot) { $WorkRoot = Join-Path (Use-Local TempRoot $null '-WorkRoot') "rel-$Version" }
+$Wt = Join-Path $WorkRoot 'ModAVD'
+$script:CurrentStage = 'preflight'
+if ($KeepIncoming) { Assert-IncomingTools }
 New-Item -ItemType Directory -Force $WorkRoot, (Join-Path $WorkRoot 'logs') | Out-Null
 $StatePath = Join-Path $WorkRoot 'chain-state.json'
 $State = if (Test-Path -LiteralPath $StatePath) { Get-Content -LiteralPath $StatePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable } else { @{} }
@@ -184,12 +223,10 @@ $State.version = $Version; $State.build = $BuildFull; $State.minor_reason = $Min
 if (-not $State.stages) { $State.stages = @{} }
 function Save-State { Write-Lf $StatePath ($State | ConvertTo-Json -Depth 8) }
 function Done([string]$stage, $data = $null) { $State.stages[$stage] = @{ at = (Get-Date).ToString('s'); data = $data }; Save-State }
-$Wt = Join-Path $WorkRoot 'ModAVD'
 $PlanPath = Join-Path $WorkRoot "publish-$Version.psd1"
 $OutputRoot = Join-Path $WorkRoot 'package'
 $Output = Join-Path $OutputRoot "$BuildFull-v$Version"
 $ArtifactRoot = Join-Path $WorkRoot 'artifacts'
-$script:CurrentStage = ''
 $log = Join-Path $WorkRoot "logs\chain-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
 Start-Transcript -LiteralPath $log -UseMinimalHeader | Out-Null
 Write-Host "ModAVD $Version（构建 $BuildFull，发版分支 $ReleaseBranch）；工作目录 $WorkRoot$(if ($DryRun) { '；试跑：什么都不离开本机' })"
@@ -580,7 +617,7 @@ function Publish-ComponentFiles([string]$k, [string]$head, $art) {
 function Open-ReleaseWorktree {
     $up = "$(Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch^{commit}")".Trim()
     if (-not (Test-Path -LiteralPath $Wt)) {
-        $base = if ($ModavdBase) { $ModavdBase } elseif ($up) { "refs/remotes/upstream/$ReleaseBranch" } else { 'refs/remotes/upstream/main' }
+        $base = Get-ReleaseBase
         if (-not $up -and -not $ModavdBase) { Warn "upstream 还没有 $ReleaseBranch：从 main 头开，开发版 PR 前在 main 头上建它" }
         Invoke-Git $Repository worktree prune | Out-Null
         if (Try-Git $Repository rev-parse --verify --quiet "refs/heads/$RelBranch") { Stop-Chain "$Repository 已经有本地分支 $RelBranch（不在 $Wt）：看一眼，删掉再跑" }
@@ -1021,6 +1058,23 @@ function Get-IssuePatchText([object[]]$sources, [object[]]$prevSeries) {
     $text
 }
 
+# 逐页取完整的文件名（改名的两端都算），交给汇总更新说明用的同一套组包规则判断。
+function Get-IncomingPr([string]$repo, [int]$num) {
+    $paths = Invoke-GhRead api "repos/$repo/pulls/$num/files" --paginate --jq '[.[] | .filename, (.previous_filename // empty)] | @json'
+    $opts = @($KeepIncoming | ForEach-Object { "--keep-incoming=$_" })
+    $result = $paths | & $Python -I -X utf8 $wtTool incoming-pr @opts
+    if ($LASTEXITCODE) { Stop-Chain "判断 $repo#$num 是否留在 incoming/ 时出错" }
+    $pr = $result | ConvertFrom-Json
+    # 时间线也会带上顺手提到它的 PR。留在 incoming/ 的补丁只拦正文按 CONTRIBUTING 写了独立 Refs 行的工单。
+    $refs = @()
+    if ($pr.topics) {
+        $body = (Get-GhJson pr view $num --repo $repo --json body).body
+        $refs = @([regex]::Matches([string]$body, '(?im)^[ \t]*Refs[ \t]+ModAVD/ModAVD#(\d+)[ \t]*\r?$') |
+            ForEach-Object { [int]$_.Groups[1].Value })
+    }
+    @{ topics = $pr.topics; only_notes = $pr.only_notes; refs = $refs }
+}
+
 # 这一版关的 issue：带 0-pending-release 的（或 -IssueNumbers），逐个从时间线找修它的、已合的 PR（ModAVD 和组件仓库，去掉发版 PR），
 # 找不到就在新补丁目录的提交说明里找「ModAVD/ModAVD#N」（模拟器源码补丁没有 PR）；-IssuesFile 里写了的按它的
 function Find-Issues([object[]]$sources) {
@@ -1033,6 +1087,7 @@ function Find-Issues([object[]]$sources) {
     $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
     $patchText = Get-IssuePatchText $sources $prevSeries
     $repos = @('ModAVD', 'ModAVDManager', 'ModAVDExtras', 'ModAVDHostIME', 'ModAVDKernelSU')
+    $prFiles = @{}
     $out = @(); $missing = @()
     # gh 给的号是 Int64，$override 的键是 Int32：ContainsKey 按类型比，先都转成 [int]
     foreach ($n in @($nums | ForEach-Object { [int]$_ } | Sort-Object -Unique)) {
@@ -1040,16 +1095,33 @@ function Find-Issues([object[]]$sources) {
         $issue = Get-GhJson issue view $n --repo "$Org/ModAVD" --json 'state,title'
         $kind = if ($issue.state -eq 'CLOSED') { 'comment' } else { 'close' }
         $jq = '.[] | select(.event == "cross-referenced" and .source.issue.pull_request.merged_at != null) | "\(.source.issue.repository.full_name)#\(.source.issue.number)\t\(.source.issue.title)"'
+        $kept = @()
         $prs = @(Invoke-GhRead api "repos/$Org/ModAVD/issues/$n/timeline" --paginate --jq $jq | ForEach-Object {
                 $ref, $title = $_ -split "`t", 2
                 $repo, $num = $ref -split '#'
                 $short = $repo.Substring($repo.IndexOf('/') + 1)
                 if ($repo.StartsWith("$Org/") -and $short -in $repos -and $title -notmatch '^发版') {
                     # 只加 changelog.d 说明文件的 PR（比如给模拟器源码补丁补的更新说明）不算修它的
-                    $onlyNotes = Invoke-GhRead pr view $num --repo $repo --json files --jq '[.files[].path | startswith("changelog.d/")] | all'
-                    if ("$onlyNotes".Trim() -ne 'true') { "$short#$num" }
+                    if ($KeepIncoming -and $short -eq 'ModAVD') {
+                        if (-not $prFiles.ContainsKey($ref)) { $prFiles[$ref] = Get-IncomingPr $repo $num }
+                        $pr = $prFiles[$ref]
+                        if ($pr.topics) {
+                            if ($n -in $pr.refs) { $kept += $pr.topics }
+                        } elseif (-not $pr.only_notes) { "$short#$num" }
+                    } else {
+                        $onlyNotes = Invoke-GhRead pr view $num --repo $repo --json files --jq '[.files[].path | startswith("changelog.d/")] | all'
+                        if ("$onlyNotes".Trim() -ne 'true') { "$short#$num" }
+                    }
                 }
             } | Sort-Object -Unique)
+        # 只发了一部分也不能关：必要补丁的 hold 优先于其它仓库已发的 PR；显式 -IssuesFile 已在循环开头处理。
+        if ($kept) {
+            $topics = ($kept | Sort-Object -Unique | ForEach-Object { "incoming/$_" }) -join '、'
+            $reason = "修复所需的补丁还留在 $topics，未随 ModAVD $Version 发布，等对应引擎重编后再关。"
+            # hold：不评论、留着 0-pending-release，下一版再核（keep 会去掉标签，下一版就扫不到了）
+            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
+            Note "#$n（hold）：$reason"; continue
+        }
         if ($prs) { $out += , @{ Issue = $n; Prs = $prs; Kind = $kind; Note = '' }; Note "#$n：$($prs -join '、')（$kind）"; continue }
         if ($patchText -match "ModAVD/ModAVD#$n(?!\d)") {
             $out += , @{ Issue = $n; Prs = @(); Kind = $kind; Note = "修改是模拟器源码补丁（没有 PR），随 $Version 重编的模拟器一起发。" }
@@ -1058,7 +1130,7 @@ function Find-Issues([object[]]$sources) {
         $missing += "#$n $($issue.title)"
     }
     if ($missing) {
-        Stop-Chain "这几个 issue 找不到修它的 PR，也不在新补丁的提交说明里：$($missing -join '；')。写进 -IssuesFile（Kind = 'close' 写 Prs，或者 'keep' 这一版不关）再跑"
+        Stop-Chain "这几个 issue 找不到修它的 PR，也不在新补丁的提交说明里：$($missing -join '；')。写进 -IssuesFile（Kind = 'close' 写 Prs；这一版只修了一部分用 'keep'，评论、不关、去标签；修复还没进这一版用 'hold'，不评论、留标签下一版再核）再跑"
     }
     , $out
 }
@@ -1261,7 +1333,6 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
 try {
     # ================= 0. 预检（不是阶段，每次都跑，-DryRun 也跑；纯本机，不联网）：新桌面的 APK、源码克隆、固定的提交和校验和缺了或不符，
     # 在 fetch 和改组件版本号之前就停，不等做完四个阶段才在 package 停下
-    $script:CurrentStage = 'preflight'
     Step '0. 预检：新引擎参数、应用列表桌面'
     # 新引擎的两个参数必须成对，给了的路径要存在：只给一个或路径不在时，不能当成「不带新引擎」继续，
     # 否则指纹和沿用旧包的判断都会把它当成没给
@@ -1287,6 +1358,8 @@ try {
     Ok "应用列表桌面 $($launcherPin.version)（$($launcherPin.commit.Substring(0, 12))）：APK、源码提交、校验和都对得上"
 
     Fetch-All
+    # fetch 可能带回了本地没有的发版分支，改组件之前再核新的基线。
+    if ($KeepIncoming -and -not $NoFetch) { Assert-IncomingTools }
     $prevTag = Invoke-Git $Repository for-each-ref --format='%(refname:strip=2)' 'refs/tags/v*' |
         Where-Object { $_ -match '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$' } |
         Sort-Object { [version]($_.Substring(1)) } | Where-Object { [version]($_.Substring(1)) -lt [version]$Version } | Select-Object -Last 1
@@ -1375,6 +1448,10 @@ try {
     foreach ($n in $Note) { $ccl += @('-Note', $n) }
     foreach ($n in $NoteEn) { $ccl += @('-NoteEn', $n) }
     if ($MinAutoMas) { $ccl += @('-MinAutoMas', $MinAutoMas) }
+    if ($KeepIncoming) {
+        Assert-IncomingTools  # worktree 可能刚并入了更新的发版分支
+        $ccl += @('-KeepIncoming', ($KeepIncoming -join ','))
+    }
     if ($Hold.Count) { $ccl += @('-Hold'); $ccl += $Hold }
     & $PwshExe @ccl 2>&1 | Tee-Object -FilePath (Join-Path $WorkRoot 'logs\collect-changelog.log')
     if ($LASTEXITCODE) { Stop-Chain "collect-changelog.ps1 返回 $LASTEXITCODE（说明文件不合格就改那个文件再跑）" }

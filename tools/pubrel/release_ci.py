@@ -32,7 +32,10 @@ COMPONENT_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 # a fixing PR: "<repository>#<number>", or "<repository>@<commit>" when the commit itself is to be checked
 PR_RE = re.compile(r"(ModAVD[A-Za-z0-9]*)(?:#([1-9][0-9]*)|@([0-9a-f]{7,40}))")
-KINDS = ("close", "comment", "keep")
+# hold: the fix is not in this release yet (an incoming/ topic kept for the next rebuild): no comment, the issue keeps
+# 0-pending-release so the next release checks it again. keep is for a release that did ship part of it: comment, open,
+# label removed.
+KINDS = ("close", "comment", "keep", "hold")
 PENDING = "0-pending-release"
 # the release PR body names the head that was reviewed on a line of its own, exactly once
 REVIEWED_PREFIX = "Reviewed-Head: "
@@ -172,7 +175,8 @@ def load_issues(data, version=None):
     components (optional, ModAVD#341): the version (tag v<it>) of each other component this release ships; a fix in
     ModAVDExtras, ModAVDHostIME or ModAVDKernelSU needs it.
     prs: "<repository>#<number>" or "<repository>@<commit>"; empty for an emulator source patch, then note says which.
-    kind: close (close it and link the release), comment (already closed: comment only), keep (comment, leave it open)."""
+    kind: close (close it and link the release), comment (already closed: comment only), keep (comment, leave it open),
+    hold (no comment or closure, keep the pending label)."""
     if not isinstance(data, dict) or sorted(set(data) - {"components"}) != ["issues", "manager", "version"]:
         raise ValueError("issues.json must be an object with exactly version, manager, issues (and components)")
     components = data.get("components", {})
@@ -307,6 +311,11 @@ def plan_issues(gh, repo, data, tag, release_commit, notes):
         issue = gh.issue(repo, e["issue"])
         closed = issue["state"] == "closed"
         posted = any(url in body for body in gh.issue_comments(repo, e["issue"]))
+        if e["kind"] == "hold":
+            plan.append({"issue": e["issue"], "title": issue["title"], "kind": e["kind"], "note": e["note"], "prs": e["prs"],
+                         "state": issue["state"], "action": "skip", "why": "留到下一版：" + (e["note"].strip() or "修复还没进这一版"),
+                         "posted": posted, "label": False})
+            continue
         if e["prs"]:
             why = "；".join(pr_why[k] for k in e["prs"] if pr_why[k])
         else:

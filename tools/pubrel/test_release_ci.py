@@ -254,6 +254,20 @@ class CloseIssues(unittest.TestCase):
         self.assertIn("跳过 6 个", text)
         self.assertIn("改按 main 上的 squash 提交", text)
 
+    def test_hold_keeps_label_and_posts_nothing(self):
+        # the fix is still in incoming/ (not rebuilt this release): no comment, no close, the label stays for the next one
+        s = Scenario()
+        s.entries.append(entry(215, [], "hold", "修复所需的补丁还留在 incoming/windows-keymap-sequence-drag"))
+        s.gh.issues[215] = {"state": "open", "title": "Issue 215", "labels": [ci.PENDING]}
+        s.write()
+        code, lines = s.run()
+        self.assertEqual(code, 0, "\n".join(lines))
+        self.assertFalse([c for c in s.gh.calls if c[1] == 215], s.gh.calls)
+        self.assertEqual(s.gh.issues[215], {"state": "open", "title": "Issue 215", "labels": [ci.PENDING]})
+        self.assertNotIn(215, s.gh.comments)
+        row = [line for line in "\n".join(lines).split("\n") if line.startswith("| #215 ")]
+        self.assertTrue(row and "留到下一版" in row[-1] and "跳过" in row[-1], row)
+
     def test_run_again_changes_nothing(self):
         s = Scenario()
         self.assertEqual(s.run()[0], 0)
