@@ -21,6 +21,7 @@ import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 HERE = Path(__file__).resolve().parent
 # The ModAVD checkout these tools are in (tools/pubrel -> the repository root).
@@ -172,6 +173,29 @@ COMMUNITY_REPO = "ModAVD/ModAVD-NuxtUI"
 # its NOTICE entry, appended after config/notice-additions.* only when the package carries it
 NOTICE_COMMUNITY = HERE / "config/notice-community-manager.txt"
 NOTICE_COMMUNITY_CSV = HERE / "config/notice-community-manager.csv"
+# Independently optional. Only the GUI (renamed), its runtime tree and original NOTICE may leave this ZIP.
+FLUTTER_REPO = "ModAVD/ModAVD-FlutterUI"
+FLUTTER_ZIP = re.compile(r"ModAVD-FlutterUI-([0-9][0-9A-Za-z.+-]*)-win-x64\.zip")
+FLUTTER_TAG = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]*")
+FLUTTER_EXE = "ModAVD-FlutterUI(beta).exe"
+FLUTTER_NOTICE = "LICENSES/ModAVD-FlutterUI-NOTICE.txt"
+FLUTTER_ROOT = "ui/flutter/"
+FLUTTER_ASSETS = FLUTTER_ROOT + "data/flutter_assets/"
+FLUTTER_INPUTS = {FLUTTER_EXE: "ModAVD.exe", FLUTTER_NOTICE: "NOTICE"}
+# v0.52.0-flutterui.1: frontend_windows.go:verifyPeer and backend.dart:validOwner both require ModAVD.exe.
+FLUTTER_FIXED_OWNER = {
+    FLUTTER_EXE: "ed551ab4e9359e7f66282229bd23ddb75e6469ae524ca91a0b9073077c3ffedd",
+    FLUTTER_ROOT + "data/app.so": "fed50a349c85d4102a28583ed0a4a479149c06d51614377573d544c6cc5ab3dd",
+}
+# google/fonts@214da10a99e5a6d390cb7465c4bd217f4d3f41ce, ofl/{googlesans,jetbrainsmono}; keep both full OFLs.
+FLUTTER_OFL = {
+    "assets/fonts/GoogleSans.ttf": "d0a87d835a944b8b40d0e82a5651bb59ab97b936a2aeed5946eb57e7b2a3a90a",
+    "assets/fonts/googlesans-OFL.txt": "65ca17f235e1d9adaf2e25fd14d0929c75521ac1e063a48d6824a8e7b7e4466a",
+    "assets/fonts/JetBrainsMono.ttf": "48715a42ec242c21e9f02692891e147d022299a52e48d5e413e1a942193ffeda",
+    "assets/fonts/jetbrainsmono-OFL.txt": "b2fe5e8987594e9ffd1d2ca52a2f5d73eb8335243893c5d6254b5ad69269591d",
+}
+# Flutter's full BSD-3-Clause block at the head of NOTICES.Z (LF, stripped).
+FLUTTER_BSD = "cca9531ba93af926ef931c10f51cf7e5830d943fc07757e5212a357afd3f0833"
 # The bundled script, read from package/ of the ModAVD release checkout (--repository) at its HEAD, where package/**
 # is stored byte for byte (-text), into tools/. Up to 0.38.1 the package also had three batch files at its root and
 # three more scripts; what they did is in the manager and tools/modavd.exe now (ModAVD/ModAVD#45).
@@ -1105,6 +1129,7 @@ def preflight(args):
     c = own.get("community")
     lines.append(f"  社区版管理器：{c['repo']} {c['tag']}，{c['file']} SHA-256 {c['sha256']}（不由 ModAVD 维护，取它当时最新的 Release）"
                  if c else "  社区版管理器：包里没有")
+    lines.extend(flutter_table(own.get("community_flutter")))
     print("组件版本表 / component versions (v" + version + "):\n" + "\n".join(lines))
     if stop:
         raise ValueError("版本号不合规 / the versions break the rules: " + "; ".join(stop))
@@ -1225,6 +1250,161 @@ def community_release(zip_path):
         raise ValueError(f"{path.name}: NOTICE is not UTF-8 text") from None
     return {"repo": COMMUNITY_REPO, "version": m[1], "tag": "v" + m[1], "zip": path.name, "zip_sha256": got[path.name],
             "file": COMMUNITY_EXE, "sha256": got[COMMUNITY_EXE], "notice_sha256": hashlib.sha256(notice).hexdigest()}
+
+
+def check_flutter_assets(z, files):
+    """Keep the runtime intact or omit the whole UI. A package's code license is not a font grant."""
+    assets = {n.removeprefix(FLUTTER_ASSETS) for n in files if n.startswith(FLUTTER_ASSETS)}
+    # In particular fluent_ui's SegoeIcons.ttf and FluentIcons.ttf need separate redistribution clearance.
+    fonts = {n for n in files if n.lower().endswith((".ttf", ".otf", ".ttc", ".woff", ".woff2"))}
+    unreviewed = fonts - {FLUTTER_ASSETS + n for n in (*FLUTTER_OFL, "fonts/MaterialIcons-Regular.otf")}
+    problems = []
+    if unreviewed:
+        problems.append("unreviewed font licenses: " + ", ".join(sorted(unreviewed)))
+    if FLUTTER_FIXED_OWNER.items() <= files.items():
+        problems.append("this build requires the owner name ModAVD.exe; it cannot be renamed")
+    if problems:
+        raise ValueError("; ".join(problems))
+    for name, digest in FLUTTER_OFL.items():
+        data = z.read(FLUTTER_ASSETS + name)
+        if name.endswith(".txt"):
+            data = data.replace(b"\r\n", b"\n")
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"unreviewed font or OFL text: {name}")
+    manifest = json.loads(z.read(FLUTTER_ASSETS + "FontManifest.json"))
+    missing = {font["asset"] for family in manifest for font in family["fonts"]} - assets
+    if missing:
+        raise ValueError(f"FontManifest.json refers to missing fonts: {sorted(missing)}")
+    decoder = zlib.decompressobj(47)  # Flutter compresses the engine and dependency licenses with gzip.
+    notices = decoder.decompress(z.read(FLUTTER_ASSETS + "NOTICES.Z"), 32 << 20)
+    bsd = notices.partition(b"-----")[0].strip().replace(b"\r\n", b"\n")
+    if not decoder.eof or hashlib.sha256(bsd).hexdigest() != FLUTTER_BSD:
+        raise ValueError("NOTICES.Z: missing or changed Flutter BSD-3-Clause text")
+
+
+def flutter_release(path, tag=None):
+    """Check a standalone FlutterUI release. Record destination hashes, never private input paths."""
+    path = Path(path)
+    match = FLUTTER_ZIP.fullmatch(path.name)
+    if not match:
+        raise ValueError("expected ModAVD-FlutterUI-<version>-win-x64.zip")
+    tag = tag or "v" + match[1]
+    if not FLUTTER_TAG.fullmatch(tag):
+        raise ValueError("unsafe FlutterUI release tag")
+    sums = path.with_name("SHA256SUMS.txt")
+    listed = read_sums(sums) if sums.exists() else {}
+    digest = sha(path)
+    if listed and listed.get(path.name) != digest:
+        raise ValueError(f"{path.name} differs from SHA256SUMS.txt")
+    required = {"NOTICE", "LICENSE", "ModAVD.exe", FLUTTER_ROOT + "modavd_fluent.exe", FLUTTER_ROOT + "flutter_windows.dll",
+                FLUTTER_ROOT + "data/icudtl.dat", FLUTTER_ROOT + "data/app.so", FLUTTER_ASSETS + "NOTICES.Z",
+                FLUTTER_ROOT + "file_selector_windows_plugin.dll", FLUTTER_ASSETS + "AssetManifest.bin",
+                FLUTTER_ASSETS + "FontManifest.json", FLUTTER_ASSETS + "fonts/MaterialIcons-Regular.otf",
+                *(FLUTTER_ASSETS + n for n in FLUTTER_OFL)}
+    with zipfile.ZipFile(path) as z:
+        if sum(i.file_size for i in z.infolist()) > 512 << 20:
+            raise ValueError("oversize FlutterUI release")
+        seen, members = set(), {}
+        for i in z.infolist():
+            name = safe_rel(i.orig_filename).removesuffix("/")
+            # Windows aliases, device names, alternate streams and file/directory collisions are not safe to copy.
+            if (name.lower() in seen or (i.external_attr >> 16) & 0o170000 == 0o120000 or any(
+                    not re.fullmatch(r"[a-zA-Z0-9_.+@-]+", p) or p.endswith(".") or
+                    re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)", p.split(".")[0]) for p in name.split("/"))):
+                raise ValueError(f"unsafe or duplicate FlutterUI member: {name}")
+            seen.add(name.lower())
+            if not i.is_dir():
+                with z.open(i) as f:
+                    members[name] = hashlib.file_digest(f, "sha256").hexdigest()
+                if name in listed and listed[name] != members[name]:
+                    raise ValueError(f"{name} differs from SHA256SUMS.txt")
+        required.update(n for n in listed if n.startswith(FLUTTER_ROOT))
+        if missing := required - members.keys():
+            raise ValueError(f"FlutterUI release lacks {sorted(missing)}")
+        if not z.read("NOTICE").decode("utf-8-sig").strip():
+            raise ValueError("empty FlutterUI NOTICE")
+        if hashlib.sha256(z.read("LICENSE").replace(b"\r\n", b"\n")).hexdigest() != AGPL_SHA256:
+            raise ValueError("FlutterUI LICENSE is not the AGPL-3.0 full text")
+        files = {dest: members[src] for dest, src in FLUTTER_INPUTS.items()}
+        files.update((n, h) for n, h in members.items() if n.startswith(FLUTTER_ROOT))
+        folded = {n.lower() for n in files}
+        if any(p.as_posix().lower() in folded for n in files for p in Path(n).parents):
+            raise ValueError("FlutterUI file/directory collision")
+        check_flutter_assets(z, files)
+    return {"repo": FLUTTER_REPO, "tag": tag, "zip": path.name, "zip_sha256": digest,
+            "sums_sha256": sha(sums) if listed else None, "files": dict(sorted(files.items()))}
+
+
+def flutter_pin(record):
+    """Include the resolved tag, actual ZIP, presence/content of SUMS and every packaged file in the chain key."""
+    return record["tag"] + ":" + hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def select_flutter(source, root):
+    """Resolve latest once, including prereleases. A published but unavailable SUMS is never 'no SUMS'."""
+    if source != "latest":
+        path = Path(source).resolve()
+        return {"path": str(path), "pin": flutter_pin(flutter_release(path))}
+    cmd = ("--repo", FLUTTER_REPO)
+    releases = json.loads(run("gh", "release", "list", *cmd, "--exclude-drafts", "--limit", "1", "--json", "tagName"))
+    if not releases or not FLUTTER_TAG.fullmatch(releases[0]["tagName"]):
+        raise ValueError("no usable FlutterUI release")
+    tag = releases[0]["tagName"]
+    info = json.loads(run("gh", "release", "view", tag, *cmd, "--json", "tagName,isDraft,assets"))
+    zips = [a for a in info["assets"] if FLUTTER_ZIP.fullmatch(a["name"])]
+    if info["isDraft"] or info["tagName"] != tag or len(zips) != 1:
+        raise ValueError(f"{tag}: expected one non-draft FlutterUI win-x64 ZIP")
+    asset = zips[0]
+    sums = next((a for a in info["assets"] if a["name"] == "SHA256SUMS.txt"), None)
+    base = Path(root).absolute() / "community-flutter"
+    no_links(base)
+    base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=base) as scratch:
+        staging = Path(scratch) / "download"
+        staging.mkdir()
+        args = ["--pattern", asset["name"]]
+        if sums:
+            args += ["--pattern", "SHA256SUMS.txt"]
+        run("gh", "release", "download", tag, *cmd, "--dir", staging, *args)
+        path = staging / asset["name"]
+        if sums and not path.with_name("SHA256SUMS.txt").is_file():
+            raise ValueError(f"{tag}: missing published SHA256SUMS.txt")
+        record = flutter_release(path, tag)
+        for entry, key in ((asset, "zip_sha256"), (sums, "sums_sha256")):
+            if entry and entry.get("digest") and entry["digest"] != "sha256:" + record[key]:
+                raise ValueError(f"{tag}: {entry['name']} differs from the GitHub asset digest")
+        pin = flutter_pin(record)
+        dest = base / pin.split(":")[1]
+        if not dest.exists():
+            staging.rename(dest)  # publish the verified pair together, never a ZIP while SUMS is still missing
+        elif flutter_pin(flutter_release(dest / path.name, tag)) != pin:
+            raise ValueError("cached FlutterUI inputs have changed")
+        return {"path": str(dest / path.name), "pin": pin}
+
+
+def flutter_notices(record):
+    names = ["(package root) " + n for n in record["files"] if n != FLUTTER_NOTICE]
+
+    def render(ext, sep):
+        template = (HERE / f"config/notice-community-flutter.{ext}").read_text(encoding="utf-8")
+        return template.replace("{{FLUTTER_TAG}}", record["tag"]).replace("{{FLUTTER_FILES}}", sep.join(names))
+
+    return render("txt", "\n"), render("csv", " ")
+
+
+def flutter_table(record):
+    lines = []
+    if record:
+        txt, table = flutter_notices(record)
+        sums = "SHA256SUMS.txt " + record["sums_sha256"] if record["sums_sha256"] else "自行计算 / locally calculated"
+        lines.append(f"  社区版 FlutterUI：{record['repo']} {record['tag']}，{record['zip']} SHA-256 {record['zip_sha256']}（{sums}）")
+        for name, digest in record["files"].items():
+            if name != FLUTTER_NOTICE and (f"\n(package root) {name}\n" not in txt or f"(package root) {name}" not in table):
+                raise ValueError(f"FlutterUI NOTICE entry missing for {name}")
+            lines.append(f"    {name} SHA-256 {digest}")
+    else:
+        lines.append("  社区版 FlutterUI：包里没有")
+    return lines
 
 
 def ime_release(apk, repo, branch=None):
@@ -1982,6 +2162,11 @@ def public_sources(args):
         check_manager_launcher(own["manager"], own["launcher"])
     community = getattr(args, "community_manager", None)
     own["community"] = community_release(community) if community else None
+    flutter = getattr(args, "community_flutter", None)
+    pin = getattr(args, "flutter_pin", None)
+    own["community_flutter"] = flutter_release(flutter, pin.split(":")[0] if pin else None) if flutter else None
+    if pin and (not flutter or flutter_pin(own["community_flutter"]) != pin):
+        raise ValueError("FlutterUI inputs changed after selection; rerun selection before packaging")
     if installer:
         mgr = own["manager"]
         try:
@@ -2019,6 +2204,8 @@ def describe_sources(own):
         kernelsu += f", bundled KernelSU v{profile['version']} ({profile['kmi']}, {profile['files']['kernelsu.ko']['url']})"
     community = (f", community manager {own['community']['repo']} {own['community']['tag']} "
                  f"({own['community']['file']} {own['community']['sha256']})" if own.get("community") else "")
+    if f := own.get("community_flutter"):
+        community += f", {f['repo']} {f['tag']} ({f['zip']} {f['zip_sha256']})"
     return (f"ModAVDManager {at(own['manager'])} (Go {own['manager']['go']}){ime}{launcher}{extras}{installer}{kernelsu}{community}, "
             f"ModAVD package/, bridge/ and prefetch/ at {own['modavd']['commit'][:12]}")
 
@@ -2592,7 +2779,7 @@ def assemble(args):
         # The snapshot later steps read carries what the optional groups added, as the manifest does.
         save(out / "snapshot.json", data)
     (out / "removed-files.txt").write_text("\n".join(sorted(removed)) + "\n", encoding="utf-8")
-    copy_public_files(own, args.manager, dest, getattr(args, "community_manager", None))
+    copy_public_files(own, args.manager, dest, getattr(args, "community_manager", None), getattr(args, "community_flutter", None))
     copy_pinned_components(args, own, dest)
     (dest / "LICENSES").mkdir(exist_ok=True)
     profile = own.get("kernelsu_next")
@@ -2608,7 +2795,7 @@ def assemble(args):
         content = text.read_text(encoding="utf-8-sig").replace("ModAVD-37.2.10-mas30", name).replace("37.2.10-mas30", version)
         content = content.replace("mas-30", pkg_build_id(number)).replace("mas30", args.build)
         text.write_text(content, encoding="utf-8")
-    extend_texts(dest, own["manager"]["go"], community=own.get("community"), kernelsu=profile)
+    extend_texts(dest, own["manager"]["go"], community=own.get("community"), kernelsu=profile, flutter=own.get("community_flutter"))
     if profile:
         check_bundled_ksu(dest, own)
     check_notice_coverage(dest)
@@ -2631,11 +2818,11 @@ def copy_pinned_components(args, own, dest, pinned_path=COMPONENT_SUMS):
             raise ValueError(f"{rel} in the package differs from its pinned SHA-256")
 
 
-def copy_public_files(own, manager, dest, community=None):
+def copy_public_files(own, manager, dest, community=None, flutter=None):
     """Into the package tree `dest`: the bundled script, byte for byte from package/ at the recorded ModAVD commit,
     and the programs from the manager ZIP (both checked by public_sources); with `community` (the community manager's
     ZIP, checked by community_release into own["community"]) only COMMUNITY_EXE at the root and its NOTICE as
-    COMMUNITY_NOTICE, checked again against what was recorded."""
+    COMMUNITY_NOTICE; with FlutterUI only its recorded files. Check again against the snapshot before writing."""
     scripts = {"tools/" + n: n for n in PACKAGE_TOOLS}
     for rel, name in scripts.items():
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -2656,11 +2843,27 @@ def copy_public_files(own, manager, dest, community=None):
                     raise ValueError(f"{built} in {Path(community).name} changed since it was checked")
                 (dest / rel).parent.mkdir(parents=True, exist_ok=True)
                 (dest / rel).write_bytes(data)
+    if flutter:
+        recorded = own.get("community_flutter")
+        if not recorded or sha(flutter) != recorded["zip_sha256"]:
+            raise ValueError("FlutterUI ZIP not checked or changed since it was checked")
+        with zipfile.ZipFile(flutter) as z:
+            for rel, digest in recorded["files"].items():
+                built = FLUTTER_INPUTS.get(rel, rel)
+                data = z.read(built)
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise ValueError(f"{built} changed since it was checked")
+                target = dest / safe_rel(rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("xb") as out:
+                    out.write(data)
 
 
 def package_licenses(package, launcher, own=None):
     """Prepare the same LICENSES for preflight and assembly without editing the reviewed input package."""
     files = {f.name: f.read_bytes() for f in (Path(package) / "LICENSES").iterdir() if f.is_file()}
+    if (own or {}).get("community_flutter") and ("Apache-2.0.txt" not in files or Path(FLUTTER_NOTICE).name in files):
+        raise ValueError("FlutterUI needs LICENSES/Apache-2.0.txt for Material Icons and its own, distinct NOTICE")
     if (own or {}).get("kernelsu_next"):
         if KSU_GPL2 not in files:
             source = own.get("kernelsu_next_module") or own["kernelsu"]
@@ -2728,7 +2931,7 @@ def render_csv(rows):
     return buf.getvalue()
 
 
-def extend_texts(dest, go, community=None, kernelsu=None):
+def extend_texts(dest, go, community=None, kernelsu=None, flutter=None):
     """Bring the P3-reviewed NOTICE.txt / NOTICE.csv up to what this package ships: ICON_NOTICE_EDITS
     (and the icon entry's name and note in NOTICE.csv), SCRIPT_NOTICE_EDITS (and SCRIPT_CSV_LICENSE), NOTICE_GONE_FILES out of their entries, NOTICE_MORE_FILES into entries already there, config/notice-additions.* at the end of Part 2
     (`go`: the Go version the manager was built with), and after them config/notice-community-manager.* when the
@@ -2766,6 +2969,9 @@ def extend_texts(dest, go, community=None, kernelsu=None):
     additions = fill(NOTICE_ADDITIONS.read_text(encoding="utf-8")).rstrip("\n") + "\n\n"
     if community:
         additions += fill(NOTICE_COMMUNITY.read_text(encoding="utf-8")).rstrip("\n") + "\n\n"
+    if flutter:
+        flutter_txt, flutter_csv = flutter_notices(flutter)
+        additions += flutter_txt.rstrip("\n") + "\n\n"
     if kernelsu:
         ksu_txt, ksu_csv = ksu_notices(kernelsu)
         additions += ksu_txt.rstrip("\n") + "\n\n"
@@ -2809,6 +3015,11 @@ def extend_texts(dest, go, community=None, kernelsu=None):
         more = list(csv.reader(io.StringIO(fill(NOTICE_COMMUNITY_CSV.read_text(encoding="utf-8")))))
         if more[0] != rows[0]:
             raise ValueError("config/notice-community-manager.csv: header differs from NOTICE.csv")
+        added += more[1:]
+    if flutter:
+        more = list(csv.reader(io.StringIO(flutter_csv)))
+        if more[0] != rows[0]:
+            raise ValueError("config/notice-community-flutter.csv: header differs from NOTICE.csv")
         added += more[1:]
     if kernelsu:
         more = list(csv.reader(io.StringIO(ksu_csv)))
@@ -2908,6 +3119,19 @@ def verify_zip(args):
     if data.get("engine_next") or (tree / "sdk/emulator" / ENGINE_NEXT).exists():
         check_bundled_ksu(tree, data["own"])
     expected = map_files(tree)
+    flutter = (data.get("own") or {}).get("community_flutter")
+    roots = {n.lower() for n in FLUTTER_INPUTS}
+    found = {n: h for n, h in expected.items() if n.lower() in roots or n.lower().startswith(FLUTTER_ROOT)}
+    if found != (flutter["files"] if flutter else {}):
+        raise ValueError("FlutterUI files differ from snapshot.json")
+    if flutter:
+        txt, table = flutter_notices(flutter)
+        rows = list(csv.reader(io.StringIO(table)))[1:]
+        for folder in ("LICENSES", "sdk/emulator"):
+            notice = (tree / folder / "NOTICE.txt").read_text(encoding="utf-8-sig")
+            csv_rows = list(csv.reader(io.StringIO((tree / folder / "NOTICE.csv").read_text(encoding="utf-8-sig"))))
+            if txt.rstrip() not in notice or not all(row in csv_rows for row in rows):
+                raise ValueError(f"{folder}: missing FlutterUI notices")
     removed = (out / "removed-files.txt").read_text(encoding="utf-8").splitlines()
     # The package root is the ModAVD root (no versioned top-level folder): MirrorChyan diffs files by path.
     archive = out / (name + ".zip")
@@ -3453,6 +3677,7 @@ def sources(args):
         raise ValueError(f"Other manifest projects changed; review prebuilt source attachments first: {unsupported}")
     replaced = {p.replace("/", "-") + "-" + old[p][:12] + ".tar.xz" for p in source_projects if new[p] != old[p]}
     installer = (data.get("own") or {}).get("installer")
+    flutter = (data.get("own") or {}).get("community_flutter")
     summary = []
     sums = baseline_sums(baseline)
     for name, expected in sums.items():
@@ -3460,7 +3685,7 @@ def sources(args):
             continue
         if data["build"] != "mas30" and name in {"manifest-mas30.xml", "manifest-aosp-base.xml", "SOURCES.txt"}:
             continue
-        if data["build"] == "mas30" and installer and name == "SOURCES.txt":
+        if data["build"] == "mas30" and (installer or flutter) and name == "SOURCES.txt":
             if sha(baseline / "source" / name) != expected:
                 raise ValueError(f"Reused source hash differs: {name}")
             continue
@@ -3519,6 +3744,13 @@ def sources(args):
         if profile := data.get("own", {}).get("kernelsu_next"):
             source, module = ksu_sources(profile)
             section += f"\nKernelSU (ksuinit, ksud, kernelsu.ko): {source}\n{module}\n"
+        sources_txt.write_text(base_text.rstrip("\n") + "\n" + section, encoding="utf-8")
+    if flutter:
+        sources_txt = dest / "SOURCES.txt"
+        base_text = (sources_txt if sources_txt.is_file() else baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
+        section = (f"\n社区版管理器 / Community manager (unofficial): {FLUTTER_EXE} + {FLUTTER_ROOT}\n"
+                   f"  {flutter['repo']} {flutter['tag']} (AGPL-3.0-or-later); source: https://github.com/{flutter['repo']}/tree/{flutter['tag']}\n"
+                   f"  {flutter['zip']} SHA-256 {flutter['zip_sha256']}; ModAVD.exe renamed, no community CLI.\n")
         sources_txt.write_text(base_text.rstrip("\n") + "\n" + section, encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Source assets: reused {sum(s['action']=='reused' for s in summary)}, archived {sum(s['action']=='archived' for s in summary)}")
@@ -4013,9 +4245,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "incoming-pr", "component-notes", "next-version", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
-                                            "chain-sync", "community-check", "launcher-check", "launcher-status"])
+                                            "chain-sync", "community-check", "flutter-select", "launcher-check", "launcher-status"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
-                 "output", "manager", "community-manager", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
+                 "output", "manager", "community-manager", "community-flutter", "flutter-pin", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
                  # the optional new engine: its built ZIP and the build-next-manifest.json next to it
                  "next-engine", "next-engine-manifest", "kernelsu-next-dir",
@@ -4061,6 +4293,7 @@ def main():
                 "next-engine-series": next_engine_series, "sync-next-engine": sync_next_engine, "next-ksu-profile": next_ksu_profile_command,
                 "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
                 # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
+                "flutter-select": lambda a: print(json.dumps(select_flutter(a.community_flutter, a.output))),
                 "community-check": lambda a: print(json.dumps(community_release(a.community_manager)))}
     try:
         # -Build 0.42 and 0.42.0 are the same build: every command, the snapshot and the ownership marker see 0.42.0
