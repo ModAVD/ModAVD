@@ -1,0 +1,29 @@
+From e9762eed3ae7a5b6c7b296a4005c11a9f73cef87 Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 07:48:33 +0800
+Subject: [PATCH] =?UTF-8?q?gles:=20=E5=B8=A6=E5=88=9D=E5=80=BC=E7=9A=84?=
+ =?UTF-8?q?=E7=BC=93=E5=86=B2=E5=8C=BA=E5=89=AF=E6=9C=AC=E4=B8=8D=E5=86=8D?=
+ =?UTF-8?q?=E9=A2=84=E5=85=88=E6=B8=85=E9=9B=B6?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+内存分配成功后会立即写入完整内容。没有初值时仍推迟分配，
+首次局部写入继续取得清零的页面。
+---
+ host/gl/glestranslator/common/gles_buffer.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/host/gl/glestranslator/common/gles_buffer.cpp b/host/gl/glestranslator/common/gles_buffer.cpp
+index 0b9ac85b3..13c908a6b 100644
+--- a/host/gl/glestranslator/common/gles_buffer.cpp
++++ b/host/gl/glestranslator/common/gles_buffer.cpp
+@@ -28,7 +28,7 @@ bool GLESbuffer::setBuffer(GLuint size, GLuint usage, const GLvoid* data) {
+         releaseData();
+     } else {
+         if (!m_data || size != m_size) {
+-            auto* next = static_cast<unsigned char*>(::calloc(size, 1));
++            auto* next = static_cast<unsigned char*>(::malloc(size));
+             if (!next) return false;
+             releaseData();
+             m_data = next;
