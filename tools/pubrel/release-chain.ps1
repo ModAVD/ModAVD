@@ -1117,6 +1117,11 @@ function Write-ReleaseCommits {
     $baseText = [IO.File]::ReadAllText($baseMd, $Utf8)
     # 在 worktree 里填过的 BASE.md 不盖掉：新目录都已经写进去了就不再拷
     if (@($newDirs | Where-Object { -not $baseText.Contains("``$_``") })) { Copy-Item -LiteralPath (Join-Path $Output 'patches\BASE.md') -Destination $baseMd -Force }
+    # 只重编新引擎时没有新的经典补丁目录。单独合入新引擎版本行，重跑时也核对已填过的表。
+    if ($NextEngine) {
+        & $Python -I -X utf8 (Join-Path $Wt 'tools\pubrel\release_tools.py') sync-next-engine --repository $Wt --output $Output
+        if ($LASTEXITCODE) { Stop-Chain "核对新引擎版本表失败：$baseMd" }
+    }
     Copy-Item -LiteralPath (Join-Path $Output 'patches\series.json') -Destination (Join-Path $Wt 'patches\series.json') -Force
     foreach ($d in $newDirs) {
         $dst = Join-Path $Wt "patches\$d"

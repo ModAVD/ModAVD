@@ -928,6 +928,11 @@ class ReleaseChecks(unittest.TestCase):
         archive, manifest = self.engine_artifact(root, version="0.51.0")
         with self.assertRaisesRegex(ValueError, "newer than this package's 0.50.0"):
             release.next_engine_info(archive, manifest, "0.50.0")
+        data = release.load(manifest)
+        data["artifact"]["marker"]["version"] = "0.50.0"
+        release.save(manifest, data)
+        with self.assertRaisesRegex(ValueError, "artifact.marker.version"):
+            release.next_engine_info(archive, manifest, "0.51.0")
         # older without a BASE.md to check it against: refused, not silently accepted
         archive, manifest = self.engine_artifact(root, version="0.49.0")
         with self.assertRaisesRegex(ValueError, "reusing it needs patches/BASE.md"):
@@ -961,10 +966,10 @@ class ReleaseChecks(unittest.TestCase):
         # a row for it, but the artifact hash is another
         with self.assertRaisesRegex(ValueError, "not the one patches/BASE.md records"):
             release.next_engine_info(archive, manifest, "0.50.0", base_md=self.next_engine_base(root, row("0" * 64)))
-        # several releases reused it: any row with the matching hash is enough
-        info = release.next_engine_info(archive, manifest, "0.50.0",
-                                        base_md=self.next_engine_base(root, row("0" * 64), row(digest)))
-        self.assertEqual(info["version"], "0.49.0")
+        # A conflicting duplicate must not make an otherwise wrong hash acceptable.
+        with self.assertRaisesRegex(ValueError, "more than one new engine row"):
+            release.next_engine_info(archive, manifest, "0.50.0",
+                                     base_md=self.next_engine_base(root, row("0" * 64), row(digest)))
         # the patch series changed: the old engine cannot be reused
         groups = [{**g, "replayed": True, "head": "c" * 40} for g in release.next_series()]
         groups[0]["patches"] = int(groups[0]["patches"]) + 1
@@ -1211,7 +1216,7 @@ class ReleaseChecks(unittest.TestCase):
         number = release.build_number("0.51")
         with mock.patch.object(release, "leading_same", return_value=0):
             records, text, _ = release.merge_patch_records([s], [old], base_md, root, root, "0.51.0", number, engine=engine)
-        row = ("| 0.51.0（`Pkg.BuildId=0.51.0`） | 0.51.0 | " + "3" * 64 + " | next/goldfish/17124834 | "
+        row = ("| 0.51.0 | 0.51.0 | " + "3" * 64 + " | next/goldfish/17124834 | "
                + "1" * 40 + " | " + "2" * 40 + " |")
         after = text[text.index("## 新一代引擎"):]
         self.assertIn("| 新引擎版本 | 编成品的版本 | 成品 SHA-256 | goldfish 补丁目录 | QEMU 提交 | gfxstream 提交 |", after)
@@ -1220,10 +1225,12 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn("| 0.51.0（`Pkg.BuildId=0.51.0`） | qemu/0.51.0 |", text)
         self.assertIn("三个项目都钉在同一个上游快照上。", after)
         self.assertIn("- 第一版的说明。", after)
-        # a repack of the same build names its version in both tables
+        # A repack adds a classic alias but never edits the historical new engine row.
+        legacy = row.replace("| 0.51.0 |", "| 0.51.0（`Pkg.BuildId=0.51.0`） |", 1)
+        text = text.replace(row, legacy)
         with mock.patch.object(release, "leading_same", return_value=0):
             _, text2, _ = release.merge_patch_records([s], records, text, root, root, "0.51.1", number, engine=engine)
-        self.assertIn("| 0.51.0（`Pkg.BuildId=0.51.0`；0.51.1 相同） | 0.51.0 | " + "3" * 64 + " | next/goldfish/17124834 |", text2)
+        self.assertEqual(text2[text2.index("## 新一代引擎"):], text[text.index("## 新一代引擎"):])
         self.assertIn("| 0.51.0（`Pkg.BuildId=0.51.0`；0.51.1 相同） | qemu/0.51.0 |", text2)
         # without the engine the new engine's section is not touched at all
         with mock.patch.object(release, "leading_same", return_value=0):
@@ -1233,6 +1240,58 @@ class ReleaseChecks(unittest.TestCase):
         other = {**engine, "upstream": [{**engine["upstream"][0], "commit": "9" * 40}, engine["upstream"][1]]}
         with self.assertRaisesRegex(ValueError, "new engine row"):
             release.merge_patch_records([s], records, text, root, root, "0.51.1", number, engine=other)
+
+        # Same classic SDK again, but this time the new engine was rebuilt for the patch release.
+        archive, manifest = self.engine_artifact(root, version="0.51.2")
+        rebuilt = release.next_engine_info(archive, manifest, "0.51.2")
+        _, updated, dirs = release.merge_patch_records([s], records, text2, root, root, "0.51.2", number, engine=rebuilt)
+        self.assertFalse(dirs[s["repo"]]["new"])
+        self.assertIn("0.51.2 相同） | qemu/0.51.0 |", updated)
+        self.assertIn(legacy, updated)
+        rows = release.next_engine_rows(updated)
+        self.assertEqual([r[1:3] for r in rows], [["0.51.2", release.sha(archive)], ["0.51.0", "3" * 64]])
+        self.assertNotIn("Pkg.BuildId=0.51.0", rows[0][0])
+        _, again, _ = release.merge_patch_records([s], records, updated, root, root, "0.51.2", number, engine=rebuilt)
+        self.assertEqual(again, updated)
+        wrong = updated.replace(release.sha(archive), "3" * 64)
+        with self.assertRaisesRegex(ValueError, "new engine row for 0.51.2"):
+            release.merge_patch_records([s], records, wrong, root, root, "0.51.2", number, engine=rebuilt)
+        base = root / "BASE.md"
+        base.write_text(updated, encoding="utf-8")
+        self.assertEqual(release.next_engine_info(archive, manifest, "0.51.3", base_md=base), rebuilt)
+        base.write_text(wrong, encoding="utf-8")
+        for version in ("0.51.2", "0.51.3"):
+            with self.assertRaisesRegex(ValueError, "SHA-256 .* built as 0.51.2"):
+                release.next_engine_info(archive, manifest, version, base_md=base)
+
+    def test_next_engine_history_survives_release_commit_and_cached_rerun(self):
+        root = self.folder()
+        repo, out = root / "pub", root / "export"
+        old = "| 0.51.0（`Pkg.BuildId=0.51.0`） | 0.51.0 | " + "3" * 64 + " | next/goldfish/1 | a | b |"
+        before = self.next_engine_base(root, old).read_text(encoding="utf-8")
+        self.commit_files(repo, {"patches/BASE.md": before.encode()}, "v0.51.1")
+        archive, manifest = self.engine_artifact(root, version="0.51.2")
+        engine = release.next_engine_info(archive, manifest, "0.51.2")
+        (out / "patches").mkdir(parents=True)
+        release.save(out / "snapshot.json", {"version": "0.51.2", "engine_next": engine})
+        lines = before.split("\n")
+        release.merge_next_engine_version(lines, engine, "0.51.2")
+        exported = "\n".join(lines)
+        (out / "patches/BASE.md").write_text(exported, encoding="utf-8")
+        path = repo / "patches/BASE.md"
+        note = "\n已填的许可证说明。\n"
+        path.write_text(before + note, encoding="utf-8")
+        args = SimpleNamespace(repository=repo, output=out)
+        for _ in range(2):
+            release.check_next_engine_carried(repo, "0.51.2", True)
+            release.sync_next_engine(args)
+            self.assertEqual(path.read_text(encoding="utf-8"), exported + note)
+        for changed in (old.replace("3" * 64, "4" * 64), old.replace(" | a |", " | c |"), ""):
+            path.write_text(exported.replace(old, changed), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "history differs from v0.51.1"):
+                release.check_next_engine_carried(repo, "0.51.2", True)
+            with self.assertRaisesRegex(ValueError, "history differs from the package export"):
+                release.sync_next_engine(args)
 
     def test_next_engine_must_be_carried_after_it_shipped(self):
         """The incremental update follows the file list: a release after one that shipped the new engine must
