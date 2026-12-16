@@ -75,6 +75,10 @@ param(
     # and use it; when there is none, the download fails or the check fails, warn and build without it.
     # Not given: the package has no community manager, as before.
     [string]$CommunityManager = '',
+    # Independent of NuxtUI: latest, a local FlutterUI ZIP with optional SHA256SUMS.txt, or '' to omit.
+    [string]$CommunityFlutter = '',
+    # Internal: release-chain.ps1 has already resolved and fingerprinted this exact input.
+    [string]$FlutterPin = '',
     [string]$Changelog = (Join-Path $PSScriptRoot 'config\changelog.json'),
     [string]$Snapshot,
     # privacy-private-rules.json, kept outside this repository (PrivateRules, else MODAVD_PRIVATE_RULES): the release
@@ -245,6 +249,12 @@ if ($KernelsuRepo) { $componentArgs += @('--kernelsu-repo', $KernelsuRepo) }
 # 社区版管理器（可选）：preflight 和 assemble 都经 public_sources 核它；latest = 现取它最新的 Release，取不到只警告
 if ($CommunityManager -eq 'latest') { $CommunityManager = Get-LatestCommunityManager }
 if ($CommunityManager) { $componentArgs += @('--community-manager', $CommunityManager) }
+if ($CommunityFlutter -and -not $FlutterPin) {
+    $selected = & (Join-Path $PSScriptRoot 'select-flutter.ps1') -Source $CommunityFlutter -Python $Python -Root $root
+    if ($selected) { $CommunityFlutter = $selected.path; $FlutterPin = $selected.pin }
+    else { $CommunityFlutter = '' }
+}
+if ($CommunityFlutter) { $componentArgs += @('--community-flutter', $CommunityFlutter, '--flutter-pin', $FlutterPin) }
 # 还没打 tag 的管理器、截图库取各自仓库 upstream 的发版分支头（release_tools.py 的 component_ref）
 $public = @('--repository', $Repository, '--manager', $Manager, '--manager-repo', $ManagerRepo,
     '--release-branch', $releaseBranch) + $protectArgs

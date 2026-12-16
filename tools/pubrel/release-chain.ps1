@@ -62,6 +62,8 @@ param(
     [string[]]$Note = @(), [string[]]$NoteEn = @(), [string]$MinAutoMas, [string[]]$Hold = @(),
     # release.ps1 -CommunityManager: latest, or a ZIP
     [string]$CommunityManager = 'latest',
+    # From 0.53.0: independent community Flutter UI; '' disables it.
+    [string]$CommunityFlutter = 'latest',
     [string]$LauncherApk, [string]$LauncherRepo,
     [string]$InstallerApk, [string]$InstallerRepo,
     # release.ps1 -NextEngine/-NextEngineManifest: the optional new engine's built ZIP and its build manifest
@@ -776,6 +778,8 @@ function Get-PackageFingerprint($files) {
     $in['community'] = if ($CommunityManager -eq 'latest') {
         "latest:$((& $GhExe release list --repo "$Org/ModAVD-NuxtUI" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName' 2>$null) -join '')"
     } elseif ($CommunityManager) { Sha $CommunityManager } else { '' }
+    # Record the actual verified input (or absence), not just the requested release tag.
+    $in['community-flutter'] = if ($files.Flutter) { $files.Flutter.pin } else { '' }
     $json = $in | ConvertTo-Json -Compress
     @{ hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($json))).ToLowerInvariant(); inputs = $in }
 }
@@ -798,6 +802,7 @@ function Invoke-Package($files) {
     if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
     if ($KernelsuNextDir) { $a += @('-KernelsuNextDir', $KernelsuNextDir) }
     if ($CommunityManager) { $a += @('-CommunityManager', $CommunityManager) }
+    if ($files.Flutter) { $a += @('-CommunityFlutter', $files.Flutter.path, '-FlutterPin', $files.Flutter.pin) }
     if (Test-Path -LiteralPath $Output) { $a += '-Force' }
     New-Item -ItemType Directory -Force $OutputRoot | Out-Null
     & $PwshExe @a 2>&1 | Tee-Object -FilePath (Join-Path $WorkRoot 'logs\release.log')
@@ -1258,7 +1263,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         }
         $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；回归过了再合。", '',
             '## 这个 PR 里有什么', '') + $commits + @('', '## 组件', '',
-            "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)，经典引擎 KernelSU 模块 $($own.kernelsu.version)$(if ($own.community) { "；社区版管理器 $($own.community.tag)" })。",
+            "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)，经典引擎 KernelSU 模块 $($own.kernelsu.version)$(if ($own.community) { "；社区版 NuxtUI $($own.community.tag)" })$(if ($own.community_flutter) { "；社区版 FlutterUI $($own.community_flutter.tag)" })。",
             "应用列表桌面 [$($own.launcher.version)](https://github.com/ModAVD/ModAVDLauncher/tree/$($own.launcher.commit))，SHA-256 ``$($own.launcher.sha256)``。") + $engineLine + @('',
             '## 补丁目录', '') + @($sources | Where-Object { $_.Dir } | ForEach-Object { "- $($_.Name)：``$($_.Dir)``$(if ($_.Dir -in $prevDirs) { '（沿用）' } else { '（新）' })" }) + @('', '## 包', '') +
         @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + @('', '## 这一版关的 issue', '',
@@ -1431,6 +1436,9 @@ try {
     $script:CurrentStage = 'package'
     Step '5. 打包（release.ps1）'
     $files = Get-PackageFiles
+    if ($CommunityFlutter -and [version]$Version -ge [version]'0.53.0') {
+        $files.Flutter = & (Join-Path $Wt 'tools\pubrel\select-flutter.ps1') -Source $CommunityFlutter -Python $Python -Root $ArtifactRoot
+    }
     # 新引擎的 KernelSU：没给 -KernelsuNextDir、模块又还没公开发布时，由这里取齐三个文件（都发布了就留空，打包时按地址下载）
     if ($NextEngine -and -not $KernelsuNextDir) { $KernelsuNextDir = Get-KernelsuNextDir $files.Manager }
     $fp = Get-PackageFingerprint $files
@@ -1447,8 +1455,8 @@ try {
         Done 'package' @{ fingerprint = $fp.hash; inputs = $fp.inputs; output = $Output }
     }
     Check-PackageOwn
-    if ($have -and $NextEngine) {
-        # 沿用时没有跑 release.ps1 的第 3 步，仍须按管理器提交复核包内 KernelSU 和许可证。
+    if ($have -and ($NextEngine -or $files.Flutter)) {
+        # 沿用时没有跑 release.ps1 的第 3 步，仍须复核包内 KernelSU、FlutterUI 和许可证。
         & $Python -I -X utf8 (Join-Path $Wt 'tools\pubrel\release_tools.py') verify-zip --output $Output
         if ($LASTEXITCODE) { Stop-Chain '沿用的整包未通过 verify-zip' }
     }
