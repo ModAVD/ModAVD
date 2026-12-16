@@ -1,4 +1,4 @@
-From 2fd393f35d54f3c9158631d2ae6a766885f00b89 Mon Sep 17 00:00:00 2001
+From a640d7f231910ec03e4bfe565d43482937cf422f Mon Sep 17 00:00:00 2001
 From: ClozyA <133191303+ClozyA@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 14:36:33 +0800
 Subject: [PATCH] fishtank: verify @modavd_ime socket owner before completing
@@ -28,13 +28,13 @@ Refs ModAVD/ModAVD#576
 
 Change-Id: I3761fb27903f74d34eddff28e666981651e2af9f
 ---
- .../apps/fishtank/agents/ime_agent.cpp        | 391 +++++++++++++++++-
+ .../apps/fishtank/agents/ime_agent.cpp        | 396 +++++++++++++++++-
  .../apps/fishtank/agents/ime_agent.h          |   9 +
- .../fishtank/agents/ime_agent_unittest.cpp    | 264 +++++++++++-
- 3 files changed, 644 insertions(+), 20 deletions(-)
+ .../fishtank/agents/ime_agent_unittest.cpp    | 335 ++++++++++++++-
+ 3 files changed, 719 insertions(+), 21 deletions(-)
 
 diff --git a/android/android-ui/apps/fishtank/agents/ime_agent.cpp b/android/android-ui/apps/fishtank/agents/ime_agent.cpp
-index 83c69295..912f6977 100644
+index 83c69295..58492e06 100644
 --- a/android/android-ui/apps/fishtank/agents/ime_agent.cpp
 +++ b/android/android-ui/apps/fishtank/agents/ime_agent.cpp
 @@ -13,8 +13,15 @@
@@ -152,7 +152,7 @@ index 83c69295..912f6977 100644
          for (auto timer : {&mReadTimeout, &mWriteTimeout}) {
              timer->setSingleShot(true);
              connect(timer, &QTimer::timeout, this, &ImeWorker::retry);
-@@ -74,15 +155,45 @@ public:
+@@ -74,15 +155,46 @@ public:
                  flushQueue();
              }
          });
@@ -195,10 +195,11 @@ index 83c69295..912f6977 100644
      void start() {
          mStage = Stage::Transport;
 +        mPendingVersion = 0;
++        mReceivedFocus = false;
          mReadTimeout.start(kTimeoutMs);
          mSocket.connectToHost(QHostAddress::LocalHost, mServer);
      }
-@@ -103,19 +214,131 @@ public:
+@@ -103,19 +215,133 @@ public:
      }
  
  private:
@@ -301,6 +302,7 @@ index 83c69295..912f6977 100644
 +        }
 +        mStage = Stage::Ready;
 +        mReceivedFocus = false;
++        mReadTimeout.start(kTimeoutMs);
 +        mState.connected = true;
 +        mState.version = mPendingVersion;
 +        mLastVerifyWarning.clear();
@@ -326,13 +328,14 @@ index 83c69295..912f6977 100644
          }
          mStage = Stage::Retry;
 +        mPendingVersion = 0;
++        mReceivedFocus = false;
          mReadTimeout.stop();
          mWriteTimeout.stop();
 +        stopVerifySocket();
          mSocket.abort();
          resetQueue();
          if (mState.connected) {
-@@ -152,16 +375,18 @@ private:
+@@ -152,16 +378,18 @@ private:
      }
  
      void request(const QByteArray& service) {
@@ -355,7 +358,16 @@ index 83c69295..912f6977 100644
              if (mStage == Stage::Transport || mStage == Stage::Service) {
                  if (mSocket.read(4) != "OKAY") {
                      retry();  // 包括 FAIL，不记录服务返回的任何字符串。
-@@ -212,16 +437,9 @@ private:
+@@ -191,7 +419,7 @@ private:
+                 retry();
+                 return;
+             }
+-            if (mReceivedFocus) {
++            if (mStage == Stage::Ready && mReceivedFocus) {
+                 mReadTimeout.stop();
+             }
+         }
+@@ -212,16 +440,9 @@ private:
              if (!version) {
                  return false;
              }
@@ -375,7 +387,7 @@ index 83c69295..912f6977 100644
              return true;
          }
          if (*p == 'F' && payload.size() >= 10 && (p[1] == 0 || p[1] == 1)) {
-@@ -252,9 +470,14 @@ private:
+@@ -252,9 +473,14 @@ private:
      const int mServer;
      const Notify mNotify;
      QTcpSocket mSocket{this};
@@ -390,7 +402,7 @@ index 83c69295..912f6977 100644
      int mRetryMs = kFirstRetryMs;
      State mState;
      bool mReceivedFocus = false;
-@@ -357,6 +580,140 @@ private:
+@@ -357,6 +583,140 @@ private:
  
  }  // namespace
  
@@ -552,7 +564,7 @@ index 1d83e0bf..5a67c31e 100644
  // 缺失、冲突或没有显式专用 adb 端口时返回空，不探测其他设备。
  std::unique_ptr<HostImeTransport> createImeAgent(
 diff --git a/android/android-ui/apps/fishtank/agents/ime_agent_unittest.cpp b/android/android-ui/apps/fishtank/agents/ime_agent_unittest.cpp
-index 15e45965..a8a54c3b 100644
+index 15e45965..33153001 100644
 --- a/android/android-ui/apps/fishtank/agents/ime_agent_unittest.cpp
 +++ b/android/android-ui/apps/fishtank/agents/ime_agent_unittest.cpp
 @@ -20,6 +20,27 @@ const QByteArray kFocus =
@@ -652,7 +664,7 @@ index 15e45965..a8a54c3b 100644
          ASSERT_NO_FATAL_FAILURE(expectBytes(kHello));
          peer->write(kFocus + kCursor);
          ASSERT_TRUE(waitFor([&] { return agent->getState().hasCursor; }));
-@@ -270,5 +333,200 @@ TEST_F(ImeAgentTest, BoundedQueueAndUtf8Boundary) {
+@@ -270,5 +333,271 @@ TEST_F(ImeAgentTest, BoundedQueueAndUtf8Boundary) {
                          QByteArray::fromHex("05000000 43 f09f9880")));
  }
  
@@ -849,6 +861,77 @@ index 15e45965..a8a54c3b 100644
 +    }));
 +    EXPECT_EQ(0, callbacks);
 +    ASSERT_NO_FATAL_FAILURE(handshake());
++}
++
++TEST_F(ImeAgentTest, ReconnectVerifyTimeoutReleasesBothSocketsAndRetries) {
++    // 已有焦点的正常会话断线重连后，若校验迟迟未结束，宿主必须按时释放两条连接
++    // 并重试，且校验未通过期间绝不回发 V 帧或发送输入。
++    ASSERT_NO_FATAL_FAILURE(start());
++    ASSERT_NO_FATAL_FAILURE(handshake());
++    ASSERT_TRUE(agent->getState().textMode);
++
++    peer->abort();
++    ASSERT_TRUE(waitFor([&] { return disconnects == 1; }));
++    const int callbacksBefore = callbacks;
++
++    ASSERT_NO_FATAL_FAILURE(openService());
++    peer->write("OKAY" + kHello);
++    peer->flush();
++    QTcpSocket* verifyPeer = acceptVerifyShell();
++    ASSERT_NE(nullptr, verifyPeer);
++    verifyPeer->write("OKAY");
++    verifyPeer->flush();
++
++    EXPECT_FALSE(agent->getState().connected);
++    EXPECT_FALSE(agent->sendCommit("blocked"));
++
++    ASSERT_TRUE(waitFor(
++            [&] {
++                return peer->state() == QAbstractSocket::UnconnectedState &&
++                       verifyPeer->state() == QAbstractSocket::UnconnectedState;
++            },
++            7000));
++    EXPECT_EQ(0, peer->bytesAvailable());
++    EXPECT_EQ(callbacksBefore, callbacks);
++    EXPECT_FALSE(agent->getState().connected);
++    EXPECT_FALSE(agent->sendCommit("still-blocked"));
++
++    ASSERT_NO_FATAL_FAILURE(handshake());
++    ASSERT_TRUE(agent->sendCommit("ok"));
++    ASSERT_NO_FATAL_FAILURE(
++            expectBytes(QByteArray::fromHex("03000000 43 6f6b")));
++}
++
++TEST_F(ImeAgentTest, ReconnectFocusTimeoutRetriesAfterSuccessfulVerify) {
++    // 已有焦点的正常会话断线重连并校验成功后，若新的首帧焦点迟迟未到，
++    // 宿主必须按时断开并重试，不能沿用上一轮的焦点标志停掉超时。
++    ASSERT_NO_FATAL_FAILURE(start());
++    ASSERT_NO_FATAL_FAILURE(handshake());
++
++    peer->abort();
++    ASSERT_TRUE(waitFor([&] { return disconnects == 1; }));
++
++    ASSERT_NO_FATAL_FAILURE(openService());
++    peer->write("OKAY" + kHello);
++    peer->flush();
++    ASSERT_NO_FATAL_FAILURE(answerVerify(kValidPeerProbe));
++    ASSERT_NO_FATAL_FAILURE(expectBytes(kHello));
++    ASSERT_TRUE(waitFor([&] { return agent->getState().connected; }));
++    EXPECT_FALSE(agent->getState().active);
++    EXPECT_FALSE(agent->sendCommit("no-focus"));
++
++    ASSERT_TRUE(waitFor(
++            [&] {
++                return peer->state() == QAbstractSocket::UnconnectedState &&
++                       disconnects == 2;
++            },
++            7000));
++    EXPECT_FALSE(agent->getState().connected);
++
++    ASSERT_NO_FATAL_FAILURE(handshake());
++    ASSERT_TRUE(agent->sendCommit("ok"));
++    ASSERT_NO_FATAL_FAILURE(
++            expectBytes(QByteArray::fromHex("03000000 43 6f6b")));
 +}
 +
  }  // namespace
