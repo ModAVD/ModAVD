@@ -175,7 +175,8 @@ def load_issues(data, version=None):
     components (optional, ModAVD#341): the version (tag v<it>) of each other component this release ships; a fix in
     ModAVDExtras, ModAVDHostIME or ModAVDKernelSU needs it.
     prs: "<repository>#<number>" or "<repository>@<commit>"; empty for an emulator source patch, then note says which.
-    kind: close (close it and link the release), comment (already closed: comment only), keep (comment, leave it open)."""
+    kind: close (close it and link the release), comment (already closed: comment only), keep (comment, leave it open),
+    hold (no comment or closure, keep the pending label)."""
     if not isinstance(data, dict) or sorted(set(data) - {"components"}) != ["issues", "manager", "version"]:
         raise ValueError("issues.json must be an object with exactly version, manager, issues (and components)")
     components = data.get("components", {})

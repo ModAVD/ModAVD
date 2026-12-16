@@ -201,20 +201,30 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     $IssuesFile = Join-Path $OwnRoot 'overrides.psd1'
     [IO.File]::WriteAllText($IssuesFile, "@{ Issues = @(@{ Issue = 539; Prs = @('ModAVD#549'); Kind = 'close'; Note = 'manual' }) }")
     $timeline = @{
-        '483' = @(549, 566)
-        '535' = @(563)
-        '536' = @(564)
-        '537' = @(549, 563, 564)
-        '538' = @(563, 549, 563)
+        '483' = @('ModAVD#533', 'ModAVDManager#382', 'ModAVD#549', 'ModAVD#566')
+        '535' = @('ModAVD#563', 'ModAVDManager#386')
+        '536' = @('ModAVD#564')
+        '537' = @('ModAVD#549', 'ModAVD#563', 'ModAVD#564')
+        '538' = @('ModAVD#563', 'ModAVD#549', 'ModAVD#563')
+    }
+    function Get-GhJson {
+        if ($args[0] -eq 'issue') { return @{ state = 'OPEN'; title = 'fix' } }
+        if ($args[0] -ne 'pr' -or $args[-1] -ne 'body') { throw "unexpected gh $args" }
+        switch ($args[2]) {
+            '549' { @{ body = "See ModAVD/ModAVD#537`r`nRefs ModAVD/ModAVD#483`r`nRefs ModAVD/ModAVD#538" } }
+            '563' { @{ body = "Refs ModAVD/ModAVD#535`nRefs ModAVD/ModAVD#5370`nRefs ModAVD/ModAVD#538" } }
+            default { throw "unexpected PR body $args" }
+        }
     }
     function Invoke-GhRead {
         if ($args[0] -eq 'pr') { return 'false' }
         if ($args[1] -match '/issues/(\d+)/timeline$') {
             $id = $Matches[1]
             if (-not $timeline.ContainsKey($id)) { throw "unexpected issue #$id" }
-            foreach ($num in $timeline[$id]) { "ModAVD/ModAVD#$num`tfix" }
+            foreach ($ref in $timeline[$id]) { "ModAVD/$ref`tfix" }
         } elseif ($args[1] -match '/pulls/(\d+)/files$' -and $args -contains '--paginate') {
             switch ($Matches[1]) {
+                '533' { '["incoming/windows-keymap-tap-hints/0001.patch","changelog.d/483-tap-sequence-hints.fix.md"]' }
                 '549' { '["incoming/windows-keymap-sequence-drag/0001.patch","changelog.d/483-sequence-drag.fix.md"]' }
                 '563' { '["incoming/windows-socket-inheritance/0003.patch","package/tests/test-bridge-sync.ps1"]' }
                 '564' { '["incoming/windows-socket-inheritance/0004.patch"]'; '["package/modavd-bridge.ps1"]' }
@@ -224,20 +234,23 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         } else { throw "unexpected gh $args" }
     }
     $got = Find-Issues @()
-    Check ($got[0].Kind -eq 'hold' -and -not $got[0].Prs -and $got[0].Note -match 'incoming/windows-keymap-sequence-drag') 'hold #483 despite a notes-only PR'
-    Check ($got[1].Kind -eq 'hold' -and $got[1].Note -match 'incoming/windows-socket-inheritance') 'hold #535 with unshipped tests'
+    Check ($got[0].Kind -eq 'hold' -and -not $got[0].Prs -and $got[0].Note -match 'incoming/windows-keymap-sequence-drag') '#483: held #549 outweighs shipped #533 and Manager #382, ignoring notes-only #566'
+    Check ($got[1].Kind -eq 'hold' -and -not $got[1].Prs -and $got[1].Note -match 'incoming/windows-socket-inheritance') '#535: held #563 outweighs Manager #386'
     Check ($got[2].Kind -eq 'close' -and $got[2].Prs -join ',' -eq 'ModAVD#564') 'a shipped script on the second page counts'
-    Check ($got[3].Kind -eq 'close' -and $got[3].Prs -join ',' -eq 'ModAVD#564') 'only the shipped PR counts for a shared issue'
+    Check ($got[3].Kind -eq 'close' -and $got[3].Prs -join ',' -eq 'ModAVD#564') 'mentions and Refs to other issues do not block #537'
     Check ($got[4].Kind -eq 'hold' -and $got[4].Note -match 'incoming/windows-keymap-sequence-drag、incoming/windows-socket-inheritance') 'name both held topics'
     Check ($got[5].Kind -eq 'close' -and $got[5].Note -eq 'manual') 'IssuesFile takes precedence'
-    $IssuesFile = ''
     $IssueNumbers = @('535')
+    [IO.File]::WriteAllText($IssuesFile, "@{ Issues = @(@{ Issue = 535; Prs = @('ModAVDManager#386'); Kind = 'close'; Note = 'manual' }) }")
+    $got = Find-Issues @()
+    Check ($got[0].Kind -eq 'close' -and $got[0].Note -eq 'manual') 'explicit override may release a mixed issue'
+    $IssuesFile = ''
     $KeepIncoming = @('windows-socket-inheritance')
     $got = Find-Issues @()
     Check ($got[0].Kind -eq 'hold') 'a single KeepIncoming topic reaches the classifier as one argument'
     $KeepIncoming = @()
     $got = Find-Issues @()
-    Check ($got[0].Kind -eq 'close' -and $got[0].Prs -join ',' -eq 'ModAVD#563') 'without KeepIncoming the same PR counts'
+    Check ($got[0].Kind -eq 'close' -and $got[0].Prs -join ',' -eq 'ModAVD#563,ModAVDManager#386') 'without KeepIncoming both PRs count'
 }
 
 # 下一版：上一版分支已有前两个补丁，只打新增的第三个

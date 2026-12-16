@@ -14,7 +14,8 @@ plan (the maintainer's .psd1, the same file the local publish script reads):
 
 The plan's Issues entries are @{ Issue = 103; Prs = @('ModAVDManager#54'); Kind = 'close'; Note = '' }; Prs are
 "<repository>#<number>" or "<repository>@<commit>", empty for an emulator source patch (then Note says which); Kind is
-close, comment (already closed) or keep (comment, leave open). The format of issues.json is in release_ci.py.
+close, comment (already closed), keep (comment, leave open) or hold (no comment or closure, keep the pending label).
+The format of issues.json is in release_ci.py.
 The plan's Components (ModAVD#341) is @{ extras = '0.45.0'; ime = '1.0.0'; kernelsu = '0.45.0' }: the version of each
 other component this release ships (the ones it keeps, too); a fix in ModAVDExtras, ModAVDHostIME or ModAVDKernelSU is
 checked against that tag.
