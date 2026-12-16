@@ -3738,6 +3738,23 @@ class ReleaseChecks(unittest.TestCase):
         with mock.patch.object(release, "PACKAGE_TOOLS", [tests[1].removeprefix("package/")]):
             self.assertEqual(release.kept_topics(tests, keep), [])
 
+    def test_keep_incoming_renamed_fragment(self):
+        pub = self.folder() / "pub"
+        self.commit_files(pub, {"changelog.d/README.md": b"notes"}, "v0.51.1")
+        self.commit_files(pub, {"incoming/drag/0001.patch": b"drag", "changelog.d/drag.fix.md": "拖动\nDrag".encode()},
+                          message="拖动 (#549)")
+        self.commit_files(pub, {"changelog.d/drag.fix.md": "拖动\nDrag a tap".encode()}, message="改措辞")
+        renamed = "keymap.fix.md"
+        (pub / "changelog.d/drag.fix.md").rename(pub / "changelog.d" / renamed)
+        self.commit_files(pub, {}, message="只改文件名 (#550)")
+        held = set()
+        self.assertEqual(release.new_fragments(pub, "HEAD", "", "0.52.0", keep_incoming=["drag"], auto_held=held),
+                         ([], "v0.51.1"))
+        self.assertEqual(held, {renamed})
+        # Shipping the topic later should credit the original PR, not the rename.
+        self.assertEqual(release.new_fragments(pub, "HEAD", "", "0.52.0"),
+                         ([("修复", "拖动 (#549)", "Drag a tap (#549)")], "v0.51.1"))
+
     def test_keep_incoming_changelog(self):
         root = self.folder()
         pub, log = root / "pub", root / "changelog.json"

@@ -651,10 +651,11 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, 
                            f"its Chinese line differs from {since}, which already announced it: a new change takes a "
                            f"new file name")
             continue
+        # Follow single-file renames back to the original squash for both the hold and its PR credit.
+        # The text may have been edited later, and a reference in it may name the issue, not the PR.
+        history = ("--follow", "--find-renames", "--diff-filter=A", commit, "--", f"{checks.FRAGMENT_DIR}/{name}")
         if keep_incoming:
-            # Inspect the squash that added the file, even if a later commit edited its wording or a
-            # previous release already held it. A reference in the text may name the issue, not the PR.
-            added = git(repo, "log", "-1", "--no-renames", "--diff-filter=A", "--format=%H", commit, "--", f"{checks.FRAGMENT_DIR}/{name}")
+            added = git(repo, "log", "-1", "--format=%H", *history)
             paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", added)
             if topics := kept_topics(paths.rstrip("\0").split("\0"), keep_incoming):
                 print(f"ModAVD: automatically held back {name} for {hold_for}: incoming/" + ", incoming/".join(topics))
@@ -670,7 +671,7 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, 
         if ref:
             ref = ref[0].strip()
         else:
-            subject = git(repo, "log", "-1", "--diff-filter=A", "--format=%s", commit, "--", f"{checks.FRAGMENT_DIR}/{name}")
+            subject = git(repo, "log", "-1", "--format=%s", *history)
             added_by = PR_SUFFIX.search(subject)
             if added_by:
                 ref = f"({prefix}#{added_by[1]})"
