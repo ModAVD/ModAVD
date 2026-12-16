@@ -9,13 +9,9 @@
   "issues": [
     {
       "issue": 483,
-      "prs": [
-        "ModAVD#533",
-        "ModAVD#549",
-        "ModAVDManager#382"
-      ],
-      "kind": "close",
-      "note": ""
+      "prs": [],
+      "kind": "keep",
+      "note": "修它的 ModAVD/ModAVD#549 是经典引擎 incoming/ 里的补丁，0.52.0 经典没重编，没收进这一版，等经典重编那版再关"
     },
     {
       "issue": 499,
@@ -29,12 +25,9 @@
     },
     {
       "issue": 535,
-      "prs": [
-        "ModAVD#563",
-        "ModAVDManager#386"
-      ],
-      "kind": "close",
-      "note": ""
+      "prs": [],
+      "kind": "keep",
+      "note": "其中 ModAVD/ModAVD#563 的旋转重试是经典引擎 incoming/ 里的补丁，0.52.0 经典没重编，没收进这一版，等经典重编那版再关"
     },
     {
       "issue": 536,

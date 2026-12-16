@@ -1,11 +1,11 @@
 {
   "ModAVD-0.52.0-win-x64.zip": {
     "bytes": 456554514,
-    "sha256": "d727b742c8eb250828a2631343f11a1e64327d3e16e7be1844463c7e201d6559"
+    "sha256": "84e8f236b3c2958d5506476531dea00b9a1eb690340c23adf34dbc4db4a70227"
   },
   "ModAVD-0.52.0-sources.zip": {
-    "bytes": 834478892,
-    "sha256": "53d1ad115ff6d7315a1763329d15d4cadb8a73e6af0c868b849d0f92031e8890"
+    "bytes": 834478836,
+    "sha256": "68c98a0dfb8c7bdde4f3ab2ed74496c1ee446ec7fbc8cc7250a51be0b83d9a5b"
   },
   "build-bazel-862d0ec34f27-glib-2.82.2.bcr.5.aemu.tar.xz": {
     "bytes": 28696,
@@ -144,8 +144,8 @@
     "sha256": "5f3c7cc6ad23ed6e9c16439fd7813e57ebde7895239024124ed0435c70f02405"
   },
   "modavd-src.tar.xz": {
-    "bytes": 3482132,
-    "sha256": "043da24dc70ca0637dd2694251043315d3b39d0da37097a93b76934462338a58"
+    "bytes": 3482076,
+    "sha256": "3a1910a0b5d11c4f9d1457dbfb2bceb2985840881366fff66fe028989ccf7224"
   },
   "pixman-0.32.4.tar.gz": {
     "bytes": 817407,
@@ -201,7 +201,7 @@
   },
   "SOURCES.txt": {
     "bytes": 10939,
-    "sha256": "246b6245011e2f5fede7d805331cb01f3f6f0e632b4b56c72e88097b0813208a"
+    "sha256": "6ce49c1401e22f950553aab77014855b0394cab094a2de274526c0cea5960a0b"
   },
   "tools-netsim-f113660da2a5.tar.xz": {
     "bytes": 34418208,
