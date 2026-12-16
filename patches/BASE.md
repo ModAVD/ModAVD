@@ -182,6 +182,7 @@ git am --keep-cr ../patches/qemu/0.51.0/*.patch
 - 数据盘直写（0005，平台 `windows`）：WHPX 下名为 `userdata` 的 qcow2 设备对客体报告为直写盘、不许客体再开写缓存，客体的刷新请求照旧落到 qcow2 文件；别的盘和 KVM、HVF 不变。带单元测试。
 - 截图共享内存（0006，平台 `all`）：实现 `-share-vid`，把 0 号显示屏的画面写进和经典引擎同名、同格式的共享内存 `videmulator<控制台端口>`（24 字节头加一个紧排的 BGRA 平面），随包的截图库不用改就能取图。带单元测试；在 Windows 上机验证过（1280×720、1920×1080 的静止画面和 `adb screencap` 逐像素对比 0 不符，模拟器重启后能重连）。
 - 控制台触控（0007，平台 `all`）：控制台 `event send` 发来的多点触控事件（`EV_ABS` 的 `ABS_MT_*` 和随后的 `EV_SYN`）按原顺序、原值送到 0 号显示屏的触控设备。以前 `event send` 只处理按键，触控事件回 `OK` 但没有发出去，随包截图库的点击、滑动因此到不了客体（ModAVD/ModAVD#594）。别的事件类型照旧不转发，丢弃时记一条警告；名字表补上 `ABS_MT_*`。带单元测试；在 Windows 上机验证过（随包截图库、MaaFramework、MaaCore 的点击和滑动都落到客体，连点 20 次不丢、不乱序）。
+- 数据盘回收（0008，平台 `all`）：名为 `userdata` 的 qcow2 设备把客体的 discard 透传给 qcow2，别的盘不变。带单元测试。Windows（WHPX）上机对照过：手动回收并关机整理后覆盖层约 6.5 GB → 5.5 GB，保留文件重启后哈希不变；其他加速器未实测。
 
 许可证按所改文件的文件头：0001、0002 只改 Apache-2.0 文件头的 `main_lib.cc`；0003 改 Apache-2.0 文件头的 `main_lib.cc`、`configure_metrics_writer.h`，以及没有文件头的 `help.cc`、`cmdline_options.h`（goldfish 仓库根目录没有 `LICENSE`）；0004 改 GPL-2.0 文件头的 `crash_uploader.cc`，Apache-2.0 文件头的 `crashreport.cc`、`main_lib.cc`；0005 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0006 新增和修改的源文件都是 Apache-2.0 文件头，另改四个没有文件头的 `BUILD.bazel`；0007 改的源文件都是 Apache-2.0 文件头，另改一个没有文件头的 `DESIGN.md`；0008 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`。
 

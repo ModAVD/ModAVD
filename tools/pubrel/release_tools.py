@@ -535,7 +535,7 @@ def check_next_engine_carried(repo, version, has_next_engine):
     follows its file list, so a release without it would delete it on users' machines. The previous release is
     read from its BASE.md at its tag (the same tags the version number comes from); without a previous release
     there is nothing to compare. There is no switch to skip this."""
-    if has_next_engine or not repo:
+    if not repo:
         return
     repo = Path(repo)
     previous = previous_release_tag(repo, version)
@@ -546,7 +546,13 @@ def check_next_engine_carried(repo, version, has_next_engine):
     except RuntimeError:
         return
     rows = next_engine_rows(text)
-    if rows:
+    if rows and has_next_engine:
+        # A rebuild may prepend a row. Even when shipping a different engine, all rows already
+        # published at the previous tag must survive intact, including their artifact hashes.
+        current = next_engine_rows((repo / "patches/BASE.md").read_text(encoding="utf-8-sig"))
+        if current != rows and not (current and current[0][1:2] == [version] and current[1:] == rows):
+            raise ValueError(f"patches/BASE.md: new engine history differs from {previous}")
+    elif rows:
         raise ValueError(
             f"上一版 {previous} 带了新引擎（patches/BASE.md 「新一代引擎」的版本表里有 {len(rows)} 行），这一版没给 "
             f"--next-engine：整包的增量更新按文件清单走，不带会在用户电脑上把新引擎删掉；发过新引擎以后每一版都要带，"
@@ -2132,29 +2138,28 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
         if not isinstance(marker_version, str) or not re.fullmatch(
                 r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", marker_version):
             raise ValueError(f"new engine marker: bad version {marker_version!r}")
+        if not isinstance(marker_meta, dict) or marker_meta.get("version") != marker_version:
+            raise ValueError(f"new engine manifest: artifact.marker.version must match the ZIP marker ({marker_version})")
         # Versions compare as numbers (0.51.10 is newer than 0.51.9), not as strings.
         marker_key, package_key = checks.version_key("v" + marker_version), checks.version_key("v" + version)
         if marker_key > package_key:
             raise ValueError(f"new engine marker version {marker_version} is newer than this package's {version}: "
                              "an engine cannot be built for a later release than the one shipping it")
-        if marker_key < package_key:
-            # Reused: the engine was built for an earlier release. It has to be the one that release shipped,
-            # as patches/BASE.md records it (built version and artifact SHA-256), not just any older ZIP.
-            if base_md is None and series_path:
-                base_md = Path(series_path).parent / "BASE.md"
+        # Reuse requires a published row. A rerun of the original release must match its row too.
+        if base_md is None and series_path:
+            base_md = Path(series_path).parent / "BASE.md"
+        recorded = next_engine_row(Path(base_md).read_text(encoding="utf-8-sig"), marker_version) if base_md else None
+        if marker_key < package_key and not recorded:
             if not base_md:
                 raise ValueError(f"new engine marker version {marker_version} is older than this package's {version}: "
                                  "reusing it needs patches/BASE.md to check it against what was released")
-            rows = next_engine_rows(Path(base_md).read_text(encoding="utf-8-sig"))
-            recorded = [row for row in rows if len(row) > 2 and row[1] == marker_version]
-            if not recorded:
-                raise ValueError(f"new engine marker version {marker_version} is older than this package's {version}, "
-                                 f"but patches/BASE.md has no row for an engine built as {marker_version}: "
-                                 "it is not a released build; rebuild the engine for this release")
-            if not any(row[2] == digest for row in recorded):
-                raise ValueError(f"new engine {archive.name}: SHA-256 {digest} is not the one patches/BASE.md records "
-                                 f"for the engine built as {marker_version} ({recorded[0][2]}): "
-                                 "the artifact is not the released one; rebuild the engine")
+            raise ValueError(f"new engine marker version {marker_version} is older than this package's {version}, "
+                             f"but patches/BASE.md has no row for an engine built as {marker_version}: "
+                             "it is not a released build; rebuild the engine for this release")
+        if recorded and recorded[2] != digest:
+            raise ValueError(f"new engine {archive.name}: SHA-256 {digest} is not the one patches/BASE.md records "
+                             f"for the engine built as {marker_version} ({recorded[2]}): "
+                             "the artifact is not the released one; rebuild the engine")
         base_commit = marker.get("base_commit")
         if not isinstance(base_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", base_commit):
             raise ValueError(f"new engine marker: base_commit {base_commit!r} is not a 40-digit commit")
@@ -2808,19 +2813,37 @@ def next_engine_rows(base_text):
     return [base_cells(line) for line in lines[header + 2:stop]]
 
 
-def merge_next_engine_version(lines, engine, version, number):
-    """Add this release's row to the new engine's own version table in BASE.md, in place: the version the
-    artifact was built as, its ZIP SHA-256, the goldfish patch directory, the QEMU commit and the gfxstream
-    commit. A release that reuses an earlier engine repeats that row's built version and SHA-256. The first
-    row also drops the section's "not released yet" sentence. The classic engine's tables are not touched."""
+def next_engine_row(base_text, built):
+    """Look up the marker version in the built-version column. Older labels include a classic Pkg.BuildId."""
+    rows = [row for row in next_engine_rows(base_text) if row[1:2] == [built]]
+    if len(rows) > 1:
+        raise ValueError(f"patches/BASE.md: more than one new engine row for {built}")
+    if rows and len(rows[0]) != 6:
+        raise ValueError(f"patches/BASE.md: invalid new engine row for {built}")
+    return rows[0] if rows else None
+
+
+def merge_next_engine_version(lines, engine, version):
+    """Prepend one row per new engine build. Reuse and reruns only verify the existing row."""
     bounds = next_engine_bounds(lines)
     if not bounds:
         raise ValueError("patches/BASE.md: no 「新一代引擎」 section to record the new engine in")
     start, end = bounds
-    want = [engine["version"], engine["artifact"]["sha256"], f"next/goldfish/{next_baseline(engine)}",
+    built = engine["version"]
+    want = [built, engine["artifact"]["sha256"], f"next/goldfish/{next_baseline(engine)}",
             next_upstream(engine, "qemu")["commit"], next_upstream(engine, "gfxstream")["commit"]]
-    build_id = f"`Pkg.BuildId={pkg_build_id(number)}`"
-    if not next_engine_table(lines):
+    row = next_engine_row("\n".join(lines), built)
+    if row:
+        if row[1:] != want:
+            raise ValueError(f"patches/BASE.md: the new engine row for {built} names {row[1:]}, this build exports {want}")
+        return
+    if built != version:
+        raise ValueError(f"patches/BASE.md: no row for an engine built as {built} to reuse in {version}")
+    new_row = f"| {version} | " + " | ".join(want) + " |"
+    table = next_engine_table(lines)
+    if table:
+        lines.insert(table[0] + 2, new_row)
+    else:
         # right after the section's first paragraph
         at = start + 1
         while at < end and not lines[at].strip():
@@ -2828,27 +2851,28 @@ def merge_next_engine_version(lines, engine, version, number):
         while at < end and lines[at].strip() and not lines[at].startswith(("|", "- ")):
             at += 1
         lines[at:at] = ["", "| 新引擎版本 | 编成品的版本 | 成品 SHA-256 | goldfish 补丁目录 | QEMU 提交 | gfxstream 提交 |",
-                        "| --- | --- | --- | --- | --- | --- |",
-                        f"| {version}（{build_id}） | " + " | ".join(want) + " |"]
-        if not next_engine_table(lines):
-            raise ValueError("patches/BASE.md: could not add the new engine version table")
-    header, stop = next_engine_table(lines)
-    rows = [i for i in range(header + 2, stop) if build_id in base_cells(lines[i])[0]]
-    if len(rows) > 1:
-        raise ValueError(f"patches/BASE.md: more than one new engine row for {build_id}")
-    if rows:
-        row = base_cells(lines[rows[0]])
-        if row[1:6] != want:
-            raise ValueError(f"patches/BASE.md: the new engine row for {build_id} names {row[1:6]}, this build exports {want}")
-        if not re.search(rf"(?<![0-9.]){re.escape(version)}(?![0-9])", row[0]):
-            row[0] = re.sub(r"）$", f"；{version} 相同）", row[0]) if row[0].endswith("）") else f"{row[0]}（{version} 相同）"
-            lines[rows[0]] = "| " + " | ".join(row) + " |"
-    else:
-        lines.insert(header + 2, f"| {version}（{build_id}） | " + " | ".join(want) + " |")
+                        "| --- | --- | --- | --- | --- | --- |", new_row]
     # Once there is a row, the section no longer says the engine was never released.
     start, end = next_engine_bounds(lines)
     for i in range(start, end):
         lines[i] = re.sub(r"还没有随哪个版本发布[^。]*。", "", lines[i])
+
+
+def sync_next_engine(args):
+    """Apply just the new engine row to the release worktree, preserving hand-filled license notes.
+    Check against the package export even when the chain reused a cached package."""
+    out = Path(args.output)
+    snapshot = load(out / "snapshot.json")
+    path = Path(args.repository) / "patches/BASE.md"
+    before = path.read_text(encoding="utf-8-sig")
+    lines = before.split("\n")
+    merge_next_engine_version(lines, snapshot["engine_next"], snapshot["version"])
+    after = "\n".join(lines)
+    exported = (out / "patches/BASE.md").read_text(encoding="utf-8-sig")
+    if next_engine_rows(after) != next_engine_rows(exported):
+        raise ValueError("patches/BASE.md: new engine history differs from the package export")
+    if after != before:
+        path.write_text(after, encoding="utf-8", newline="\n")
 
 
 def merge_patch_records(series_log, published, base_text, repo, out, version, number, engine=None):
@@ -2978,7 +3002,7 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
                          f"{pkg_build_id(number)} 清单注释里写的也是这个目录。")
     lines[at:at] = notes
     if engine:
-        merge_next_engine_version(lines, engine, version, number)
+        merge_next_engine_version(lines, engine, version)
     text = "\n".join(lines)
     # The qemu license section names, for each range of patches, the commit whose file headers it was read from, and
     # ends with a replay example of the newest qemu series. Both follow mechanically from a new qemu series that adds
@@ -3659,7 +3683,7 @@ def cached_privacy_scan(privacy, files, allowlist, cache_path, write_only=False)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
-                                            "changelog-collect", "component-notes", "next-version", "next-engine-series", "chain-plan", "chain-edit",
+                                            "changelog-collect", "component-notes", "next-version", "next-engine-series", "sync-next-engine", "chain-plan", "chain-edit",
                                             "chain-sync", "community-check", "launcher-check", "launcher-status"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
@@ -3704,7 +3728,7 @@ def main():
                 "sources": sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
                 "privacy-release": privacy_release, "changelog-collect": collect_command,
                 "component-notes": component_notes_command, "next-version": next_version_command,
-                "next-engine-series": next_engine_series,
+                "next-engine-series": next_engine_series, "sync-next-engine": sync_next_engine,
                 "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
                 # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
                 "community-check": lambda a: print(json.dumps(community_release(a.community_manager)))}
