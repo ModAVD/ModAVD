@@ -1,0 +1,2677 @@
+From 933e6949353991b06e5ef8e6baf9d1c2cf82d39c Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 13:28:03 +0900
+Subject: [PATCH] =?UTF-8?q?Windows=EF=BC=9A=E6=96=B0=E5=BC=95=E6=93=8E=20F?=
+ =?UTF-8?q?ishtank=20=E7=AA=97=E5=8F=A3=E5=A2=9E=E5=8A=A0=E5=BA=94?=
+ =?UTF-8?q?=E7=94=A8=E6=A0=87=E7=AD=BE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+只在 Fishtank 窗口启用标签。标题栏保留可见的实例名；按明确的实例和私有 adb 端口监听 Android 任务，30 秒兜底。沿用已审过的包资源读取程序。经典引擎仍从原有标题栏启动。
+---
+ .../android-ui/apps/fishtank/CMakeLists.txt   |   9 +
+ .../fishtank/app-tabs/fishtank-app-tabs.cpp   | 108 +++
+ .../fishtank/app-tabs/fishtank-app-tabs.h     |  19 +
+ .../fishtank/app-tabs/modavd-app-metadata.inc |  94 +++
+ .../ModavdAppMetadata.java                    | 185 +++++
+ .../app-tabs/modavd-app-metadata/generate.sh  |  21 +
+ .../app-tabs/modavd-app-task-model.cpp        | 309 ++++++++
+ .../fishtank/app-tabs/modavd-app-task-model.h |  63 ++
+ .../fishtank/app-tabs/modavd-app-tasks.cpp    | 619 ++++++++++++++++
+ .../apps/fishtank/app-tabs/modavd-app-tasks.h |  87 +++
+ android/android-ui/apps/fishtank/main.cpp     |   8 +
+ .../android/skin/qt/emulator-container.cpp    |  10 +
+ .../src/android/skin/qt/lean-title-bar.cpp    | 691 +++++++++++++++++-
+ .../src/android/skin/qt/lean-title-bar.h      |  63 +-
+ .../android/skin/qt/windows-lean-frame.cpp    |   3 +-
+ .../src/android/skin/qt/windows-lean-frame.h  |   1 +
+ .../include/android/lean-window-frame.h       |   7 +-
+ .../src/android/lean-window-frame.cpp         |   9 +-
+ .../android/lean-window-frame_unittest.cpp    |  30 +
+ 19 files changed, 2319 insertions(+), 17 deletions(-)
+ create mode 100644 android/android-ui/apps/fishtank/app-tabs/fishtank-app-tabs.cpp
+ create mode 100644 android/android-ui/apps/fishtank/app-tabs/fishtank-app-tabs.h
+ create mode 100644 android/android-ui/apps/fishtank/app-tabs/modavd-app-metadata.inc
+ create mode 100644 android/android-ui/apps/fishtank/app-tabs/modavd-app-metadata/ModavdAppMetadata.java
+ create mode 100755 android/android-ui/apps/fishtank/app-tabs/modavd-app-metadata/generate.sh
+ create mode 100644 android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.cpp
+ create mode 100644 android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.h
+ create mode 100644 android/android-ui/apps/fishtank/app-tabs/modavd-app-tasks.cpp
+ create mode 100644 android/android-ui/apps/fishtank/app-tabs/modavd-app-tasks.h
+
+diff --git a/android/android-ui/apps/fishtank/CMakeLists.txt b/android/android-ui/apps/fishtank/CMakeLists.txt
+index d3628fdbf8535da9b10e472969757d8a685b204a..6800431d77028fe07ae9f4c20b1eec9d334e98b9 100644
+--- a/android/android-ui/apps/fishtank/CMakeLists.txt
++++ b/android/android-ui/apps/fishtank/CMakeLists.txt
+@@ -29,6 +29,15 @@ android_add_executable(
+       opengles.cpp
+       main.cpp)
+ 
++# Application tabs belong to the Windows Fishtank window, not the shared
++# Classic emulator or the headless Next backend.
++if(WIN32)
++  target_sources(fishtank PRIVATE
++    app-tabs/fishtank-app-tabs.cpp
++    app-tabs/modavd-app-task-model.cpp
++    app-tabs/modavd-app-tasks.cpp)
++endif()
++
+ target_compile_options(fishtank PRIVATE -Wmissing-field-initializers -Werror=missing-field-initializers)
+ 
+ if(APPLE)
+diff --git a/android/android-ui/apps/fishtank/app-tabs/fishtank-app-tabs.cpp b/android/android-ui/apps/fishtank/app-tabs/fishtank-app-tabs.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..da0d0a4deb75df8c62c95d2ca71b011facf60ec1
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/app-tabs/fishtank-app-tabs.cpp
+@@ -0,0 +1,108 @@
++// Copyright 2026 wess09
++// SPDX-License-Identifier: Apache-2.0
++#include "app-tabs/fishtank-app-tabs.h"
++
++#include "app-tabs/modavd-app-tasks.h"
++#include "android/skin/qt/emulator-qt-window.h"
++#include "android/skin/qt/lean-title-bar.h"
++#include "android/skin/qt/tool-window.h"
++
++#include "absl/log/log.h"
++
++#include <QCoreApplication>
++#include <QHash>
++#include <QImage>
++#include <QPixmap>
++#include <QPushButton>
++
++namespace android::fishtank {
++
++void installAppTabs(EmulatorQtWindow& window,
++                    const std::string& adbPath,
++                    const std::string& requestedConsole,
++                    const std::string& discoveredConsole,
++                    const char* commandLineAdbPort) {
++    auto* tools = window.toolWindow();
++    auto* bar = tools ? tools->leanTitleBar() : nullptr;
++    if (!bar) {
++        return;
++    }
++    bar->enableAppTabs();
++
++    const auto endpoint = modavd_app_tasks::managedEndpoint(
++            QByteArray::fromStdString(requestedConsole),
++            QByteArray::fromStdString(discoveredConsole),
++            qgetenv("ANDROID_ADB_SERVER_PORT"),
++            commandLineAdbPort ? QByteArray(commandLineAdbPort) : QByteArray());
++    auto* tasks = endpoint && !adbPath.empty() ? new ModavdAppTasks(bar) : nullptr;
++
++    auto* home = bar->homeButton();
++    QObject::connect(bar, &LeanTitleBar::appTabActivated, bar,
++                     [&window, home, tasks](const QString& token) {
++        if (window.safeShutdownInProgress()) {
++            return;
++        }
++        if (token.isEmpty()) {
++            home->click();  // The existing Fishtank Home / All Apps mapping.
++            if (tasks) tasks->requestRefresh();
++        } else if (tasks) {
++            tasks->focus(token);
++        }
++    });
++    if (!tasks) {
++        return;
++    }
++    QObject::connect(bar, &LeanTitleBar::appTabClosed, tasks,
++                     [&window, tasks](const QString& token) {
++        if (!window.safeShutdownInProgress()) {
++            tasks->close(token);
++        }
++    });
++    QObject::connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit,
++                     tasks, &ModavdAppTasks::stop);
++
++    struct TabIcon {
++        QByteArray rgba;
++        QIcon icon;
++    };
++    tasks->onSnapshot = [bar, tasks, icons = QHash<QString, TabIcon>()]
++            (const ModavdAppTaskSnapshot& snapshot) mutable {
++        QList<LeanTitleBar::AppTab> tabs;
++        QHash<QString, TabIcon> current;
++        auto active = snapshot.homeFocused ? QString() : QStringLiteral("unavailable");
++        for (const auto& task : snapshot.tasks) {
++            const auto pkg = task.packageName();
++            if (tasks->waitingForMetadata(pkg)) {
++                continue;
++            }
++            const auto title = task.label.isEmpty()
++                    ? QCoreApplication::translate("LeanTitleBar", "应用") : task.label;
++            QIcon icon;
++            constexpr int side = ModavdAppTask::kIconSize;
++            if (task.iconRgba.size() == side * side * 4) {
++                auto& cached = icons[pkg];
++                if (cached.rgba != task.iconRgba) {
++                    cached.rgba = task.iconRgba;
++                    const QImage image(reinterpret_cast<const uchar*>(cached.rgba.constData()),
++                                       side, side, side * 4, QImage::Format_RGBA8888);
++                    cached.icon = QIcon(QPixmap::fromImage(image.copy()));
++                }
++                current.insert(pkg, cached);
++                icon = cached.icon;
++            }
++            tabs.append({task.token, title, icon, true});
++            if (task.id == snapshot.focusedId) {
++                active = task.token;
++            }
++        }
++        icons = std::move(current);
++        bar->setAppTabs(tabs, active);
++        bar->setAppTabsEnabled(snapshot.ready);
++    };
++    tasks->onActionNotConfirmed = [] {
++        LOG(WARNING) << "ModAVD: Fishtank app tab action could not be confirmed";
++    };
++    tasks->start(QString::fromStdString(adbPath), endpoint->serverPort, endpoint->serial);
++}
++
++}  // namespace android::fishtank
+diff --git a/android/android-ui/apps/fishtank/app-tabs/fishtank-app-tabs.h b/android/android-ui/apps/fishtank/app-tabs/fishtank-app-tabs.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f69ddf81b7090c8801b29591ed955c58aaa6e2c
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/app-tabs/fishtank-app-tabs.h
+@@ -0,0 +1,19 @@
++// Copyright 2026 wess09
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <string>
++
++class EmulatorQtWindow;
++
++namespace android::fishtank {
++
++// Fishtank has already matched its gRPC backend before this is called. A
++// standalone window without the manager's private port still gets Desktop.
++void installAppTabs(EmulatorQtWindow& window,
++                    const std::string& adbPath,
++                    const std::string& requestedConsole,
++                    const std::string& discoveredConsole,
++                    const char* commandLineAdbPort);
++
++}  // namespace android::fishtank
+diff --git a/android/android-ui/apps/fishtank/app-tabs/modavd-app-metadata.inc b/android/android-ui/apps/fishtank/app-tabs/modavd-app-metadata.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..debadba812d81322401af87d7ac92654994dbed2
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/app-tabs/modavd-app-metadata.inc
+@@ -0,0 +1,94 @@
++// Generated by modavd-app-metadata/generate.sh; do not edit.
++"ZGV4CjAzOQAmp3iIrXDiGijB3DepTfLvVR6zIi4xtnkoGgAAcAAAAHhWNBIAAAAAAAAAAGQZAACTAAAAcAAAADAAAAC8AgAA"
++"LwAAAHwDAAANAAAAsAUAAEMAAAAYBgAAAQAAADAIAADYEQAAUAgAAI4PAACQDwAAkw8AAJ8PAACnDwAAsg8AALUPAAC4DwAA"
++"vA8AAL8PAADEDwAAyA8AAM0PAADTDwAA2A8AANwPAADhDwAA5g8AAO0PAAAKEAAAJRAAAD8QAABiEAAAiBAAAK4QAADTEAAA"
++"9RAAABoRAABBEQAAYhEAAIQRAACfEQAAuhEAAOARAAD8EQAAFRIAACoSAABDEgAAWhIAAH8SAACbEgAAshIAAMwSAADfEgAA"
++"9hIAABwTAAAxEwAARRMAAGMTAAB3EwAAkhMAAKYTAADCEwAA3hMAAAMUAAAYFAAALhQAAEAUAABXFAAAcBQAAHkUAAB/FAAA"
++"hRQAAIwUAACPFAAAlhQAAJoUAACkFAAAqRQAAK8UAACyFAAAthQAALoUAAC+FAAA0hQAAOcUAAD8FAAAChUAAA8VAAAcFQAA"
++"OBUAAFQVAAB2FQAAfhUAAJEVAACfFQAAuxUAANEVAADtFQAA8xUAAPkVAAAJFgAAERYAABsWAAAiFgAAMxYAADwWAABBFgAA"
++"VRYAAF8WAABrFgAAeBYAAIcWAACSFgAApRYAALAWAAC+FgAA0BYAAOIWAAD0FgAA/RYAAAYXAAAMFwAAFBcAAB0XAAAnFwAA"
++"LhcAADgXAABAFwAAShcAAFUXAABeFwAAZBcAAGoXAAB9FwAAgxcAAIcXAACMFwAAmRcAAKMXAAC2FwAAvRcAAMYXAADdFwAA"
++"5hcAAO8XAAD6FwAABhgAABIYAAAgGAAAJhgAADEYAAA9GAAARxgAAE0YAABUGAAAXRgAAAUAAAAGAAAAEgAAABMAAAAUAAAA"
++"FQAAABYAAAAXAAAAGAAAABkAAAAaAAAAGwAAABwAAAAdAAAAHgAAAB8AAAAgAAAAIQAAACIAAAAjAAAAJAAAACUAAAAmAAAA"
++"JwAAACgAAAApAAAAKgAAACsAAAAsAAAALQAAAC4AAAAvAAAAMAAAADEAAAAyAAAAMwAAADQAAAA1AAAANgAAADcAAAA4AAAA"
++"PwAAAEUAAABHAAAASAAAAEkAAABKAAAASwAAAAYAAAABAAAAAAAAAAcAAAABAAAAnA4AAAoAAAADAAAApA4AAA4AAAADAAAA"
++"rA4AAA8AAAADAAAAtA4AAA4AAAAEAAAAnA4AAA8AAAAGAAAAtA4AAAgAAAAIAAAAAAAAAAgAAAAMAAAAAAAAAAwAAAAOAAAA"
++"vA4AAA0AAAAQAAAAyA4AAA4AAAAQAAAA0A4AAAgAAAASAAAAAAAAABAAAAASAAAA2A4AAA4AAAASAAAAnA4AAAgAAAATAAAA"
++"AAAAAAoAAAAZAAAApA4AAA4AAAAZAAAA0A4AAA4AAAAaAAAAnA4AAAoAAAAdAAAApA4AAAgAAAAeAAAAAAAAAAoAAAAeAAAA"
++"pA4AAA4AAAAeAAAA4A4AABAAAAAeAAAA6A4AAAgAAAAgAAAAAAAAAAkAAAAgAAAA8A4AAAsAAAAgAAAA+A4AABEAAAAgAAAA"
++"AA8AABAAAAAgAAAADA8AAA8AAAAgAAAAFA8AAA4AAAAhAAAAnA4AABAAAAAjAAAAHA8AAAgAAAAnAAAAAAAAAA8AAAAoAAAA"
++"JA8AAD8AAAApAAAAAAAAAEAAAAApAAAALA8AAEMAAAApAAAAOA8AAEQAAAApAAAAQA8AAEEAAAApAAAATA8AAEEAAAApAAAA"
++"VA8AAEEAAAApAAAAXA8AAEEAAAApAAAAnA4AAEIAAAApAAAAZA8AAEEAAAApAAAAeA8AAEUAAAAqAAAAAAAAAEYAAAAqAAAA"
++"gA8AAA4AAAArAAAAiA8AAAUAKgBcAAAABQABAG8AAAAFACAAfwAAAAYAAQBvAAAABwABAHQAAAAHABkAewAAAAkABQBMAAAA"
++"DQANAAQAAAARAAEAOwAAABYAAQA8AAAAHQAaAD0AAAAiABgAfgAAACUAJAA+AAAAAgAMAGsAAAADAAMAVQAAAAMABABWAAAA"
++"AwAHAGcAAAADAAgAaQAAAAMAFgBsAAAABAApAAMAAAAEAAUATgAAAAQABQCJAAAABQALAHYAAAAFABEAdwAAAAYACwB2AAAA"
++"BgARAHcAAAAIAAYAYQAAAAgAIQCEAAAACgAiAAMAAAAKACgAiAAAAAwACgBkAAAADAAQAG0AAAAOAAkAVAAAAA4AKgBoAAAA"
++"DgAiAIUAAAAPACYAAwAAABAAJwBYAAAAEAAjAIcAAAASAA4AXgAAABIADABjAAAAEgAsAHEAAAATAA8AZQAAABMAIgCBAAAA"
++"FQAdAFoAAAAWACIAAwAAABYAJQBZAAAAFgAbAG8AAAAWABwAcwAAABYADQB4AAAAFgArAHkAAAAWACQAggAAABYAAgCKAAAA"
++"GAAiAF0AAAAYACkAgwAAABkAGACOAAAAGgASAF8AAAAaAB8AZgAAABwAIgADAAAAHQABAIAAAAAdABMAkQAAAB4AIgADAAAA"
++"IAAtAFsAAAAgAC4AYgAAACAALABxAAAAIAAAAHUAAAAgABkAhgAAACAAGgCMAAAAIAAYAI8AAAAhACIAAwAAACEAHgBSAAAA"
++"IQAYAI4AAAAjABcAcAAAACYAIgADAAAAJgAtAE0AAAAmAAAAiwAAACcALABuAAAAJwAUAHoAAAAoABUAYAAAACgALABxAAAA"
++"KAAgAHIAAAAWAAAAEQAAAB4AAAAAAAAA/////zwZAAAHGQAALxkAAAgAAQADAAEAAAAAAG4AAABxABwAAAAMADkABQBxAB0A"
++"AAAaAE8AcRAqAAAADAAaAY0AEgJuMCsAEAIMAW4wOgAhAgwBGgNqAG4wKwAwAgwAbjA6ABACDAAfAAMAEgEaA1MAOQcIAG4w"
++"AgAwAQwHEQcRABwEFABiBQoAJBAtAAUADAUaBn0AbjArAGQFDARxEC4ABwAMByQQLgAHAAwHbjA6ACQHDAcfBxQAHAIDABwE"
++"IABiBQoAHAYUACQwLQBUBgwEGgVXAG4wKwBSBAwCcRAuAAEADAEkMC4AEwcMB24wOgACBwwHHwcDABEHKwAAAAQAAQABARsw"
++"BAACAAMAAQAAAAAAPwAAAGAACAATASEANBAVABwAAgBuIAUAAgAMAh8CAgBuEAAAAgAMAm4QGwACAAoAOQADABECbhAyAAMA"
++"CgI5Ah0AGgJ8AG4gMAAyAAoCOQIVABMCXwATAC0AbjA0ACMADAJxEBkAAgAMAm4QGwACAAoDOQMDABECcQAaAAAADAIRAgAA"
++"BgAAABAAAQABARsZDgAEAAgAAgAAAAAAfAAAADgKCQBSoAEAOAAFAFKgAQAoA1KwAwASATgNCAA4AAYAbjARAA0BDAE5AQgA"
++"OAoGAG4gCQDKAAwBOQEGAG4gCwDLAAwBOQEFABoKAAARCmIKBwATCzAAcTATALsKDAoSDG5bGADBvCILDwBwIBYAqwBuIBcA"
++"sQATCwAJI70sABMIMAATCTAAEgQTBTAAEgYSBweiB9N0CBQAAgBuEBUACgATCgAkI6orAAHANbwhAEQBDQzYAgAB4gMBEI0z"
++"TwMKANgDAALiBAEIjURPBAoC2AIAA40UTwQKA9gAAATiAQEYjRFPAQoC2AwMASjgEitxIB4AugAMChEKEAAAAAQAAQAYAAAA"
++"BAAEAAIBHxQBHxwABAACAAIAAQAAAAAAKgAAABoAAAA5AgMAEQBUIQUAOAENAFQiBQByECkAAgAMAm4QNgACAAwCEQJSIQQA"
++"OAETADgDEQBSIgQAbiASACMADAJyECkAAgAMAm4QNgACAAwCEQIRABoAAAAOAAEAAQEfKQEAAQABAAAAAAAAAAQAAABwEC8A"
++"AAAOAAkAAwAEAAQAAAAAAKIAAABuEAMABgAMABIBbjANAIABDAISAyIEBAAaBVAAcCAGAFQAGgVRAG4gBwBUAAwEbiAIAIQA"
++"DARuMA4AQAEMBHIQQQAEAAoFOQULAHIgQAAUAAwEHwQJAFREBgAoAgc0bjACAIYBDAZuIAEAdgAMBm4QBAAGAAwDcSAiADQA"
++"DAZuEDIABgAKBzgHBgBxICIAMgAMBm4QMgAGAAoHOAcXADkEBwBuIAwAAgAMBygFbiAKAAQADAc4BwoAchApAAcADAduEDYA"
++"BwAMBm4QMwAGAAoHEwUAATdXBgBuMDUAFgUMBnFAIQAkMAwHKAMaBwAAYgAMAG4gMQAGAAwGEiBxIB4ABgAMBmIACwAiASEA"
++"cBA3AAEAbiA4AIEAGggBAG4gOACBAG4gOABhAG4gOACBAG4gOABxAG4QOQABAAwGbiAoAGAADgAKAAAAIwABAC8AAAAMAAQA"
++"UQAAABMABwBwAAAABAAKAAQBHy4BGzsBH2QBH3UAAAAGAAEAAwABAAAAAABaAAAAIVASMTQQUgAhUBMCEgA2IE0AEgBGAAUA"
++"cRAtAAAACgBxECYAAAAMACICCgBwEA8AAgASE0YDBQNxICMAMAAMA24gEAAyAGIDCwAaBDkAbiAoAEMAIVMSJDMTEAAaAQIA"
++"RgMFBG4gMAAxAAoBOAEGAHEgJQAgACgMIVE1FAoARgEFBHEwIAAgAdgEBAEo9mIFCwAaADoAbiAoAAUAYgULAG4QJwAFAA4A"
++"IgUcAHAQLAAFACcFPwAAAAUAAQABARtEBgACAAMAAQAAAAAATwAAACIABAAaAVAAcCAGABAAGgFRAG4gBwAQAAwAIgEmAHAQ"
++"OwABAG4QAwAEAAwCEgNuMA4AAgMMAHIQQgAAAAwAchA+AAAACgI4AisAchA/AAAADAIfAgkAVCMGADgD8v9UIwYAVTMAADkD"
++"AwAo6lQiBgBUIgIAOALl/24gPAAhAAoDOQMDACjdcTAgAFQCbhA9AAEACgITAzAAMzLT/w4AAABDAAAAAwABAAEBG0YBAAAA"
++"IAAAAAEAAAABAAAAAQAAAAoAAAACAAAAIAABAAMAAAABAAEADQAAAAIAAAABAAsAAQAAAAgAAAACAAAAAwAgAAEAAAAaAAAA"
++"AgAAAB4ALgACAAAAAAAAAAIAAAABAAEABAAAAAUABgAIAAwAAgAAAAcADAACAAAAKwABAAIAAAAgAC0AAgAAAAQAAQAEAAAA"
++"AQABAAEAAQACAAAAAwAKAAMAAAADAAoAIAAAAAEAAAAOAAAAAQAAAA8AAAABAAAAEgAAAAcAAAAsAAEAAQABAAEAAQABAAAA"
++"AQAAAC8AAAABAAAAHgAAAAEAAAAkAAAAAQkACi0tbGF1bmNoZXIABjxpbml0PgAJQVJHQl84ODg4AAFDAAFJAAJJTAABTAAD"
++"TENDAAJMSQADTElJAARMSUlMAANMSUwAAkxMAANMTEkAA0xMTAAFTExMTEwAG0xhbmRyb2lkL2FwcC9Mb2NhbGVNYW5hZ2Vy"
++"OwAZTGFuZHJvaWQvY29udGVudC9Db250ZXh0OwAYTGFuZHJvaWQvY29udGVudC9JbnRlbnQ7ACFMYW5kcm9pZC9jb250ZW50"
++"L3BtL0FjdGl2aXR5SW5mbzsAJExhbmRyb2lkL2NvbnRlbnQvcG0vQXBwbGljYXRpb25JbmZvOwAkTGFuZHJvaWQvY29udGVu"
++"dC9wbS9QYWNrYWdlSXRlbUluZm87ACNMYW5kcm9pZC9jb250ZW50L3BtL1BhY2thZ2VNYW5hZ2VyOwAgTGFuZHJvaWQvY29u"
++"dGVudC9wbS9SZXNvbHZlSW5mbzsAI0xhbmRyb2lkL2NvbnRlbnQvcmVzL0NvbmZpZ3VyYXRpb247ACVMYW5kcm9pZC9jb250"
++"ZW50L3Jlcy9SZXNvdXJjZXMkVGhlbWU7AB9MYW5kcm9pZC9jb250ZW50L3Jlcy9SZXNvdXJjZXM7ACBMYW5kcm9pZC9ncmFw"
++"aGljcy9CaXRtYXAkQ29uZmlnOwAZTGFuZHJvaWQvZ3JhcGhpY3MvQml0bWFwOwAZTGFuZHJvaWQvZ3JhcGhpY3MvQ2FudmFz"
++"OwAkTGFuZHJvaWQvZ3JhcGhpY3MvZHJhd2FibGUvRHJhd2FibGU7ABpMYW5kcm9pZC9vcy9CdWlsZCRWRVJTSU9OOwAXTGFu"
++"ZHJvaWQvb3MvTG9jYWxlTGlzdDsAE0xhbmRyb2lkL29zL0xvb3BlcjsAF0xhbmRyb2lkL29zL1VzZXJIYW5kbGU7ABVMYW5k"
++"cm9pZC91dGlsL0Jhc2U2NDsAI0xjb20vbW9kYXZkL3RhYnMvTW9kYXZkQXBwTWV0YWRhdGE7ABpMZGFsdmlrL2Fubm90YXRp"
++"b24vVGhyb3dzOwAVTGphdmEvaW8vUHJpbnRTdHJlYW07ABhMamF2YS9sYW5nL0NoYXJTZXF1ZW5jZTsAEUxqYXZhL2xhbmcv"
++"Q2xhc3M7ABVMamF2YS9sYW5nL0V4Y2VwdGlvbjsAJExqYXZhL2xhbmcvSWxsZWdhbEFyZ3VtZW50RXhjZXB0aW9uOwATTGph"
++"dmEvbGFuZy9JbnRlZ2VyOwASTGphdmEvbGFuZy9PYmplY3Q7ABxMamF2YS9sYW5nL1J1bnRpbWVFeGNlcHRpb247ABJMamF2"
++"YS9sYW5nL1N0cmluZzsAGUxqYXZhL2xhbmcvU3RyaW5nQnVpbGRlcjsAEkxqYXZhL2xhbmcvU3lzdGVtOwAaTGphdmEvbGFu"
++"Zy9yZWZsZWN0L01ldGhvZDsAGkxqYXZhL25pby9jaGFyc2V0L0NoYXJzZXQ7ACNMamF2YS9uaW8vY2hhcnNldC9TdGFuZGFy"
++"ZENoYXJzZXRzOwATTGphdmEvdXRpbC9IYXNoU2V0OwAUTGphdmEvdXRpbC9JdGVyYXRvcjsAEExqYXZhL3V0aWwvTGlzdDsA"
++"FU1PREFWRF9BUFBfTUVUQURBVEFfMQAXTU9EQVZEX0FQUF9NRVRBREFUQV9FTkQAB1NES19JTlQABFNJWkUABFRZUEUABVVU"
++"Rl84AAFWAAVWSUlJSQACVkwACFZMSUlJSUlJAANWTEwABFZMTEwAAVoAAlpMAAJbQgACW0kAEltMamF2YS9sYW5nL0NsYXNz"
++"OwATW0xqYXZhL2xhbmcvT2JqZWN0OwATW0xqYXZhL2xhbmcvU3RyaW5nOwAMYWN0aXZpdHlJbmZvAANhZGQAC2FkZENhdGVn"
++"b3J5ABphbmRyb2lkLmFwcC5BY3Rpdml0eVRocmVhZAAaYW5kcm9pZC5pbnRlbnQuYWN0aW9uLk1BSU4AIGFuZHJvaWQuaW50"
++"ZW50LmNhdGVnb3J5LkxBVU5DSEVSAAZhcHBlbmQAEWNvbS5hbmRyb2lkLnNoZWxsAAxjcmVhdGVCaXRtYXAAGmNyZWF0ZUNv"
++"bmZpZ3VyYXRpb25Db250ZXh0ABRjcmVhdGVQYWNrYWdlQ29udGV4dAAaY3JlYXRlUGFja2FnZUNvbnRleHRBc1VzZXIABGRy"
++"YXcABGVtaXQADmVuY29kZVRvU3RyaW5nAAZlcXVhbHMACGV4cG9ydGVkAAVmbHVzaAAPZm9yTGFuZ3VhZ2VUYWdzAAdmb3JO"
++"YW1lAANnZXQAEmdldEFwcGxpY2F0aW9uSW5mbwAIZ2V0Qnl0ZXMACmdldERlZmF1bHQAC2dldERyYXdhYmxlAA1nZXRNYWlu"
++"TG9vcGVyAAlnZXRNZXRob2QAEWdldFBhY2thZ2VNYW5hZ2VyAAlnZXRQaXhlbHMADGdldFJlc291cmNlcwAQZ2V0U3lzdGVt"
++"Q29udGV4dAAQZ2V0U3lzdGVtTG9jYWxlcwAQZ2V0U3lzdGVtU2VydmljZQAHZ2V0VGV4dAAHaGFzTmV4dAAEaWNvbgAGaW52"
++"b2tlAAdpc0VtcHR5AAhpdGVyYXRvcgAFbGFiZWwACGxhYmVsUmVzAAZsZW5ndGgACGxvYWRJY29uAAlsb2FkTGFiZWwAB2xv"
++"Y2FsZXMABG1haW4ABG5leHQAEW5vbkxvY2FsaXplZExhYmVsAARudWxsAAJvZgADb3V0AAtwYWNrYWdlTmFtZQAIcGFyc2VJ"
++"bnQAEXByZXBhcmVNYWluTG9vcGVyAAVwcmltZQAHcHJpbnRsbgAVcXVlcnlJbnRlbnRBY3Rpdml0aWVzAAdyZWN5Y2xlAAdy"
++"ZXBsYWNlAAlzZXRCb3VuZHMACnNldExvY2FsZXMACnNldFBhY2thZ2UADHNoZWxsQ29udGV4dAAEc2l6ZQAJc3Vic3RyaW5n"
++"AApzeXN0ZW1NYWluAAh0b1N0cmluZwAEdHJpbQAFdmFsdWUAB3ZhbHVlT2YAngF+fkQ4eyJiYWNrZW5kIjoiZGV4IiwiY29t"
++"cGlsYXRpb24tbW9kZSI6InJlbGVhc2UiLCJoYXMtY2hlY2tzdW1zIjpmYWxzZSwibWluLWFwaSI6MjgsInNoYS0xIjoiYWJh"
++"YWI0NjliNWViZDRkZDJiYjkxYmEwZWQ2ZjQ1Mjc3ZmFhZTRjYSIsInZlcnNpb24iOiI4LjYuMi1kZXYifQACFwGQARwBGBsB"
++"AAgACRofgYAE9BYBCowXAQrkEwEKhBYBCsgSAQmQGgEK4BsBCtAQAQQwAAABAAAA/hgAAAAAAAAAAAAAAwAAAAAAAAAgAAAA"
++"NBkAACQAAAA0GQAAJgAAADQZAAAQAAAAAAAAAAEAAAAAAAAAAQAAAJMAAABwAAAAAgAAADAAAAC8AgAAAwAAAC8AAAB8AwAA"
++"BAAAAA0AAACwBQAABQAAAEMAAAAYBgAABgAAAAEAAAAwCAAAASAAAAgAAABQCAAAARAAABsAAACcDgAAAiAAAJMAAACODwAA"
++"BCAAAAEAAAD+GAAAACAAAAEAAAAHGQAABSAAAAEAAAAvGQAAAxAAAAEAAAA0GQAABiAAAAEAAAA8GQAAABAAAAEAAABkGQAA"
+diff --git a/android/android-ui/apps/fishtank/app-tabs/modavd-app-metadata/ModavdAppMetadata.java b/android/android-ui/apps/fishtank/app-tabs/modavd-app-metadata/ModavdAppMetadata.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdd6f6a3d3ef50530e5c270a3ee17d2221a5e110
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/app-tabs/modavd-app-metadata/ModavdAppMetadata.java
+@@ -0,0 +1,185 @@
++// Copyright 2026 wess09
++// SPDX-License-Identifier: Apache-2.0
++package com.modavd.tabs;
++
++import android.app.LocaleManager;
++import android.content.Context;
++import android.content.Intent;
++import android.content.pm.ActivityInfo;
++import android.content.pm.ApplicationInfo;
++import android.content.pm.PackageItemInfo;
++import android.content.pm.PackageManager;
++import android.content.pm.ResolveInfo;
++import android.content.res.Configuration;
++import android.content.res.Resources;
++import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.graphics.drawable.Drawable;
++import android.os.Build;
++import android.os.LocaleList;
++import android.os.Looper;
++import android.os.UserHandle;
++import android.util.Base64;
++
++import java.nio.charset.StandardCharsets;
++import java.util.HashSet;
++import java.util.List;
++
++// A single short-lived app_process invocation over the emulator's existing ADB
++// shell. Prime only launcher-visible apps for this user and look up other
++// packages on demand. No app is installed, launched or loaded as code.
++public final class ModavdAppMetadata {
++    private static final int SIZE = 48;
++
++    @SuppressWarnings("deprecation")
++    private static Context shellContext(int user) throws Exception {
++        if (Looper.getMainLooper() == null) Looper.prepareMainLooper();
++        Class<?> type = Class.forName("android.app.ActivityThread");
++        Object thread = type.getMethod("systemMain").invoke(null);
++        Context system = (Context) type.getMethod("getSystemContext").invoke(thread);
++        if (user == 0) {
++            try {
++                return system.createPackageContext("com.android.shell", 0);
++            } catch (Exception ignored) {
++                return system;
++            }
++        }
++        UserHandle handle = (UserHandle) UserHandle.class.getMethod("of", int.class)
++                .invoke(null, user);
++        return (Context) Context.class.getMethod("createPackageContextAsUser",
++                String.class, int.class, UserHandle.class)
++                .invoke(system, "com.android.shell", 0, handle);
++    }
++
++    private static LocaleList locales(Context context, String fallback) {
++        if (Build.VERSION.SDK_INT >= 33) {
++            try {
++                LocaleList current = context.getSystemService(LocaleManager.class)
++                        .getSystemLocales();
++                if (!current.isEmpty()) return current;
++            } catch (Exception ignored) { }
++        }
++        if (!fallback.isEmpty() && !"null".equals(fallback)) {
++            LocaleList list = LocaleList.forLanguageTags(fallback.replace('_', '-'));
++            if (!list.isEmpty()) return list;
++        }
++        return LocaleList.getDefault();
++    }
++
++    private static String label(PackageItemInfo item, Resources resources) {
++        if (item == null) return "";
++        if (item.nonLocalizedLabel != null) return item.nonLocalizedLabel.toString().trim();
++        if (item.labelRes != 0 && resources != null) {
++            try {
++                return resources.getText(item.labelRes).toString().trim();
++            } catch (RuntimeException ignored) { }
++        }
++        return "";
++    }
++
++    private static String icon(ActivityInfo launcher, ApplicationInfo info,
++                               PackageManager pm, Resources resources) {
++        Drawable drawable = null;
++        int id = launcher != null && launcher.icon != 0 ? launcher.icon : info.icon;
++        if (resources != null && id != 0) {
++            try {
++                drawable = resources.getDrawable(id, null);
++            } catch (RuntimeException ignored) { }
++        }
++        if (drawable == null && launcher != null) {
++            try {
++                drawable = launcher.loadIcon(pm);
++            } catch (RuntimeException ignored) { }
++        }
++        if (drawable == null) drawable = info.loadIcon(pm);
++        if (drawable == null) return "";
++        // Draw adaptive, vector, layered and legacy drawable icons on Android;
++        // fixed-size RGBA avoids passing untrusted image decoders to the host.
++        Bitmap bitmap = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888);
++        drawable.setBounds(0, 0, SIZE, SIZE);
++        drawable.draw(new Canvas(bitmap));
++        int[] pixels = new int[SIZE * SIZE];
++        bitmap.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE);
++        bitmap.recycle();
++        byte[] rgba = new byte[pixels.length * 4];
++        int out = 0;
++        for (int color : pixels) {
++            rgba[out++] = (byte) (color >>> 16);
++            rgba[out++] = (byte) (color >>> 8);
++            rgba[out++] = (byte) color;
++            rgba[out++] = (byte) (color >>> 24);
++        }
++        return Base64.encodeToString(rgba, Base64.NO_WRAP);
++    }
++
++    @SuppressWarnings("deprecation")
++    private static void emit(Context context, Configuration config, String pkg) throws Exception {
++        PackageManager pm = context.getPackageManager();
++        ApplicationInfo info = pm.getApplicationInfo(pkg, 0);
++        ActivityInfo launcher = null;
++        try {
++            Intent intent = new Intent(Intent.ACTION_MAIN)
++                    .addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg);
++            List<ResolveInfo> matches = pm.queryIntentActivities(intent, 0);
++            if (!matches.isEmpty()) launcher = matches.get(0).activityInfo;
++        } catch (RuntimeException ignored) { }
++        Resources resources = null;
++        try {
++            resources = context.createPackageContext(pkg, 0)
++                    .createConfigurationContext(config).getResources();
++        } catch (Exception ignored) { }
++        String name = label(launcher, resources);
++        if (name.isEmpty()) name = label(info, resources);
++        if (name.isEmpty()) {
++            try {
++                CharSequence fallback = launcher == null ? info.loadLabel(pm) : launcher.loadLabel(pm);
++                if (fallback != null) name = fallback.toString().trim();
++            } catch (RuntimeException ignored) { }
++        }
++        if (name.length() > 256) name = name.substring(0, 256);
++        String pixels = "";
++        try {
++            pixels = icon(launcher, info, pm, resources);
++        } catch (RuntimeException ignored) { }
++        String text = Base64.encodeToString(name.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
++        System.out.println(pkg + "\t" + text + "\t" + pixels);
++    }
++
++    // Launcher activity declarations and package resources are available
++    // before an app has drawn its first frame (or even started its process).
++    @SuppressWarnings("deprecation")
++    private static void prime(Context context, Configuration config) {
++        Intent intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
++        HashSet<String> seen = new HashSet<>();
++        for (ResolveInfo match : context.getPackageManager().queryIntentActivities(intent, 0)) {
++            if (match.activityInfo == null || !match.activityInfo.exported) continue;
++            String pkg = match.activityInfo.packageName;
++            if (pkg == null || !seen.add(pkg)) continue;
++            try {
++                emit(context, config, pkg);
++            } catch (Exception ignored) { }
++            if (seen.size() == 48) break;
++        }
++    }
++
++    public static void main(String[] args) throws Exception {
++        if (args.length < 3 || args.length > 18) throw new IllegalArgumentException();
++        Context context = shellContext(Integer.parseInt(args[0]));
++        Configuration config = new Configuration();
++        config.setLocales(locales(context, args[1]));
++        System.out.println("MODAVD_APP_METADATA_1");
++        if (args.length == 3 && "--launcher".equals(args[2])) {
++            prime(context, config);
++        } else {
++            for (int i = 2; i < args.length; ++i) {
++                try {
++                    emit(context, config, args[i]);
++                } catch (Exception ignored) {
++                    // An uninstall or broken APK must not hide its siblings.
++                }
++            }
++        }
++        System.out.println("MODAVD_APP_METADATA_END");
++        System.out.flush();
++    }
++}
+diff --git a/android/android-ui/apps/fishtank/app-tabs/modavd-app-metadata/generate.sh b/android/android-ui/apps/fishtank/app-tabs/modavd-app-metadata/generate.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..7fbc28f1a3a3e466af4f1c24c1e5c9f76a4a456f
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/app-tabs/modavd-app-metadata/generate.sh
+@@ -0,0 +1,21 @@
++#!/bin/sh
++# Copyright 2026 wess09
++# SPDX-License-Identifier: Apache-2.0
++set -eu
++cd "$(dirname "$0")"
++: "${ANDROID_HOME:?Set ANDROID_HOME to a local Android SDK}"
++platform="$ANDROID_HOME/platforms/android-35/android.jar"
++d8="$ANDROID_HOME/build-tools/35.0.0/d8"
++out=$(mktemp -d)
++trap 'rm -f "$out/com/modavd/tabs/ModavdAppMetadata.class" "$out/classes.dex"; rmdir "$out/com/modavd/tabs" "$out/com/modavd" "$out/com" "$out" 2>/dev/null || :' EXIT
++javac -g:none -source 8 -target 8 -Xlint:-options -cp "$platform" -d "$out" ModavdAppMetadata.java
++"$d8" --release --min-api 28 --lib "$platform" --output "$out" "$out/com/modavd/tabs/ModavdAppMetadata.class"
++python3 - "$out/classes.dex" <<'PY'
++from pathlib import Path
++import base64
++import sys
++dex = base64.b64encode(Path(sys.argv[1]).read_bytes()).decode("ascii")
++header = "// Generated by modavd-app-metadata/generate.sh; do not edit.\n"
++header += "".join('"' + dex[i:i+96] + '"\n' for i in range(0, len(dex), 96))
++Path("../modavd-app-metadata.inc").write_text(header, encoding="ascii")
++PY
+diff --git a/android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.cpp b/android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f157ecb98295a00c36f175c6fee1022112c232f
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.cpp
+@@ -0,0 +1,309 @@
++// Copyright 2026 wess09
++// SPDX-License-Identifier: Apache-2.0
++#include "app-tabs/modavd-app-task-model.h"
++
++#include <QRegularExpression>
++
++namespace modavd_app_tasks {
++namespace {
++
++constexpr qsizetype kMaxSnapshotBytes = 2 * 1024 * 1024;
++constexpr auto kVersion = "MODAVD_APP_TASKS_1";
++constexpr auto kStacks = "MODAVD_STACKS";
++constexpr auto kActivities = "MODAVD_ACTIVITIES";
++constexpr auto kEnd = "MODAVD_SNAPSHOT_END";
++
++const QRegularExpression kBoot(QStringLiteral("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"));
++const QRegularExpression kNumber(QStringLiteral("^(0|[1-9][0-9]{0,9})$"));
++const QRegularExpression kObject(QStringLiteral("^[0-9a-f]{1,8}$"));
++const QRegularExpression kComponent(QStringLiteral(
++        "^[A-Za-z_][A-Za-z0-9_.]*/[A-Za-z_.$][A-Za-z0-9_.$]*$"));
++
++struct Leaf {
++    int user;
++    int display;
++    QString component;
++};
++
++struct ActivityTask {
++    int user;
++    int display;
++    QString object;
++    QString type;
++    QString mode;
++};
++
++bool loadStackLeaves(const QStringList& lines,
++                     qsizetype begin,
++                     qsizetype end,
++                     QHash<int, Leaf>& leaves,
++                     QList<int>& order) {
++    static const QRegularExpression root(QStringLiteral(
++            R"(^RootTask id=[0-9]+ bounds=.* displayId=([0-9]+) userId=[0-9]+$)"));
++    static const QRegularExpression leaf(QStringLiteral(
++            R"(^  taskId=([0-9]+): (\S+) bounds=.* userId=([0-9]+) visible=(?:true|false)(?: topActivity=.*)?$)"));
++    int display = -1;
++    bool sawPrimary = false;
++    for (qsizetype i = begin; i < end; ++i) {
++        const auto& line = lines[i];
++        if (line.trimmed().isEmpty()) {
++            continue;
++        }
++        if (auto match = root.match(line); match.hasMatch()) {
++            bool ok = false;
++            display = match.captured(1).toInt(&ok);
++            if (!ok) {
++                return false;
++            }
++            sawPrimary |= display == 0;
++            continue;
++        }
++        if (display >= 0 && line.startsWith(QStringLiteral(" configuration="))) {
++            continue;
++        }
++        const auto match = leaf.match(line);
++        if (display < 0 || !match.hasMatch()) {
++            return false;
++        }
++        bool idOk = false;
++        bool userOk = false;
++        const int id = match.captured(1).toInt(&idOk);
++        const int user = match.captured(3).toInt(&userOk);
++        if (!idOk || !userOk || leaves.contains(id) || leaves.size() >= 4096) {
++            return false;
++        }
++        leaves.insert(id, {user, display, match.captured(2)});
++        order.append(id);
++    }
++    return sawPrimary && !leaves.isEmpty();
++}
++
++bool loadActivityTasks(const QStringList& lines,
++                       qsizetype begin,
++                       qsizetype end,
++                       QHash<int, ActivityTask>& tasks,
++                       int& resumed,
++                       int& resumedUser) {
++    static const QRegularExpression displayHeader(QStringLiteral(
++            R"(^Display #([0-9]+) \(activities from top to bottom\):$)"));
++    static const QRegularExpression taskRecord(QStringLiteral(
++            R"(^\s+\* Task\{([0-9a-f]{1,8}) #([0-9]+) type=([A-Za-z]+)(?: .+)? U=([0-9]+).* mode=([A-Za-z0-9_-]+)(?: .+)?\}$)"));
++    static const QRegularExpression resumedRecord(QStringLiteral(
++            R"(^  ResumedActivity: ActivityRecord\{[0-9a-f]+ u([0-9]+) \S+ t([0-9]+)\}$)"));
++
++    if (begin == end ||
++        lines[begin] != QStringLiteral("ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)")) {
++        return false;
++    }
++    int display = -1;
++    bool sawPrimary = false;
++    for (qsizetype i = begin + 1; i < end; ++i) {
++        const auto& line = lines[i];
++        // The supervisor repeats the task tree as a diagnostic summary.
++        // It has no display boundary and must not count as a second task.
++        if (line == QStringLiteral("ActivityTaskSupervisor state:")) {
++            break;
++        }
++        if (line.startsWith(QStringLiteral("Display #"))) {
++            const auto match = displayHeader.match(line);
++            bool ok = false;
++            display = match.captured(1).toInt(&ok);
++            if (!ok) {
++                return false;
++            }
++            sawPrimary |= display == 0;
++            continue;
++        }
++        if (line.trimmed().startsWith(QStringLiteral("* Task{"))) {
++            const auto match = taskRecord.match(line);
++            bool idOk = false;
++            bool userOk = false;
++            const int id = match.captured(2).toInt(&idOk);
++            const int user = match.captured(4).toInt(&userOk);
++            if (display < 0 || !idOk || !userOk || tasks.contains(id)) {
++                return false;
++            }
++            tasks.insert(id, {user, display, match.captured(1), match.captured(3),
++                              match.captured(5)});
++            continue;
++        }
++        if (line.startsWith(QStringLiteral("  ResumedActivity:"))) {
++            const auto match = resumedRecord.match(line);
++            if (match.hasMatch()) {
++                bool idOk = false;
++                bool userOk = false;
++                const int id = match.captured(2).toInt(&idOk);
++                const int user = match.captured(1).toInt(&userOk);
++                if (!idOk || !userOk || resumed != -1) {
++                    return false;
++                }
++                resumed = id;
++                resumedUser = user;
++            }
++        }
++    }
++    return sawPrimary && !tasks.isEmpty();
++}
++
++}  // namespace
++
++std::optional<ManagedEndpoint> managedEndpoint(const QByteArray& requestedConsole,
++                                               const QByteArray& discoveredConsole,
++                                               const QByteArray& managedPort,
++                                               const QByteArray& commandLinePort) {
++    const auto parse = [](const QByteArray& text) {
++        bool ok = false;
++        const int num = text.toInt(&ok);
++        return ok && num > 0 && num <= 65535 && text == QByteArray::number(num)
++                ? num : 0;
++    };
++    const int console = parse(requestedConsole);
++    const int port = parse(managedPort);
++    if (!console || requestedConsole != discoveredConsole || !port || port == 5037 ||
++        managedPort != commandLinePort) {
++        return std::nullopt;
++    }
++    return ManagedEndpoint{port, QStringLiteral("emulator-%1").arg(console)};
++}
++
++QString snapshotCommand() {
++    return QStringLiteral(
++            "set -e\n"
++            "printf '%s\\n' MODAVD_APP_TASKS_1\n"
++            "getprop sys.boot_completed\n"
++            "cat /proc/sys/kernel/random/boot_id\n"
++            "am get-current-user\n"
++            "printf '%s\\n' MODAVD_STACKS\n"
++            "am stack list\n"
++            "printf '%s\\n' MODAVD_ACTIVITIES\n"
++            "dumpsys -t 2 activity activities\n"
++            "printf '%s\\n' MODAVD_SNAPSHOT_END\n"
++            "getprop sys.boot_completed\n"
++            "cat /proc/sys/kernel/random/boot_id\n"
++            "am get-current-user\n");
++}
++
++std::optional<ModavdAppTaskSnapshot> parseSnapshot(const QByteArray& out) {
++    if (out.size() > kMaxSnapshotBytes || out.contains('\0')) {
++        return std::nullopt;
++    }
++    QString s = QString::fromUtf8(out);
++    s.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
++    if (!s.endsWith('\n')) {
++        return std::nullopt;
++    }
++    const auto lines = s.chopped(1).split('\n');
++    if (lines.size() < 12 || lines[0] != QLatin1String(kVersion) ||
++        lines[1] != QStringLiteral("1") || !kBoot.match(lines[2]).hasMatch() ||
++        !kNumber.match(lines[3]).hasMatch() || lines[4] != QLatin1String(kStacks)) {
++        return std::nullopt;
++    }
++    const auto acts = lines.indexOf(QLatin1String(kActivities), 5);
++    const auto end = lines.size() - 4;
++    if (acts < 0 || acts >= end || lines[end] != QLatin1String(kEnd) ||
++        lines[1] != lines[end + 1] || lines[2] != lines[end + 2] ||
++        lines[3] != lines[end + 3]) {
++        return std::nullopt;
++    }
++    bool userOk = false;
++    const int currentUser = lines[3].toInt(&userOk);
++    if (!userOk) {
++        return std::nullopt;
++    }
++
++    QHash<int, Leaf> leaves;
++    QList<int> order;
++    QHash<int, ActivityTask> tasks;
++    int focused = -1;
++    int focusedUser = -1;
++    if (!loadStackLeaves(lines, 5, acts, leaves, order) ||
++        !loadActivityTasks(lines, acts + 1, end, tasks, focused, focusedUser)) {
++        return std::nullopt;
++    }
++
++    ModavdAppTaskSnapshot snapshot;
++    snapshot.boot = lines[2];
++    snapshot.user = currentUser;
++    // Android 14's `am stack list` already includes the system locale list.
++    // Its textual representation need not be a BCP-47 tag: compare it only.
++    static const QRegularExpression locales(QStringLiteral(
++            R"(^ configuration=\{[^\[\]\n]{0,140}\[([^\]\n]{1,160})\])"));
++    for (qsizetype i = 5; i < acts; ++i) {
++        const auto match = locales.match(lines[i]);
++        if (match.hasMatch()) {
++            snapshot.localeKey = match.captured(1);
++            break;
++        }
++    }
++    for (auto it = tasks.cbegin(); it != tasks.cend(); ++it) {
++        snapshot.attached.insert(it.key(), it->object);
++    }
++    for (int id : order) {
++        const auto leaf = leaves.constFind(id);
++        const auto task = tasks.constFind(id);
++        if (task == tasks.cend() || task->user != leaf->user ||
++            task->display != leaf->display) {
++            continue;  // It changed between the two queries; not actionable.
++        }
++        if (leaf->display != 0 || leaf->user != currentUser) {
++            continue;
++        }
++        const bool hasFocus = focused == id && focusedUser == currentUser;
++        if (task->type == QStringLiteral("home")) {
++            snapshot.homeFocused |= hasFocus;
++        } else if (id > 0 && task->type == QStringLiteral("standard") &&
++                   task->mode == QStringLiteral("fullscreen") &&
++                   kComponent.match(leaf->component).hasMatch()) {
++            snapshot.tasks.append({id, currentUser, task->object, leaf->component, {}});
++            if (hasFocus) {
++                snapshot.focusedId = id;
++            }
++        }
++    }
++    snapshot.ready = true;
++    return snapshot;
++}
++
++bool sameTask(const ModavdAppTask& a, const ModavdAppTask& b) {
++    return a.id == b.id && a.user == b.user && a.object == b.object &&
++           a.component == b.component;
++}
++
++QString actionCommand(const ModavdAppTaskSnapshot& snapshot,
++                      const ModavdAppTask& task,
++                      bool remove) {
++    if (!snapshot.ready || snapshot.user != task.user || task.id <= 0 ||
++        task.user < 0 || !kBoot.match(snapshot.boot).hasMatch() ||
++        !kObject.match(task.object).hasMatch() ||
++        !kComponent.match(task.component).hasMatch()) {
++        return {};
++    }
++    // Only digits, hex and a validated Android component can enter this
++    // script. Single quotes protect '$' in Android nested class names.
++    return QStringLiteral(
++            "set -e\n"
++            "[ \"$(getprop sys.boot_completed)\" = '1' ] && "
++            "[ \"$(cat /proc/sys/kernel/random/boot_id)\" = '%1' ] && "
++            "[ \"$(am get-current-user)\" = '%2' ] || exit 40\n"
++            "stacks=\"$(am stack list)\"\n"
++            "printf '%s\\n' \"$stacks\" | awk -v leaf='  taskId=%3: %4 bounds=' -v uid='%2' '"
++            "/^RootTask id=/ { primary = ($0 ~ / displayId=0 /) } "
++            "primary && index($0, leaf) == 1 && index($0, \" userId=\" uid \" visible=\") { ++n } "
++            "END { exit(n != 1) }' || exit 41\n"
++            "activities=\"$(dumpsys -t 2 activity activities)\"\n"
++            "printf '%s\\n' \"$activities\" | awk -v wanted='* Task{%5 #%3 type=standard ' -v uid='%2' '"
++            "/^ActivityTaskSupervisor state:$/ { exit } "
++            "/^Display #/ { primary = ($0 ~ /^Display #0 /) } "
++            "{ sub(/^ +/, \"\") } "
++            "primary && index($0, wanted) == 1 && index($0, \" U=\" uid \" \") "
++            "&& index($0, \" mode=fullscreen \") { ++n } "
++            "END { exit(n != 1) }' || exit 42\n"
++            "[ \"$(am get-current-user)\" = '%2' ] || exit 43\n"
++            "am %6 %3\n"
++            "printf '\\nMODAVD_ACTION_SENT\\n'\n")
++            .arg(snapshot.boot, QString::number(task.user), QString::number(task.id),
++                 task.component, task.object,
++                 remove ? QStringLiteral("stack remove") : QStringLiteral("task focus"));
++}
++
++}  // namespace modavd_app_tasks
+diff --git a/android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.h b/android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1da98d75741ed6efdc0638dd0eeb5998188ebda
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.h
+@@ -0,0 +1,63 @@
++// Copyright 2026 wess09
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <QByteArray>
++#include <QHash>
++#include <QList>
++#include <QString>
++
++#include <optional>
++
++struct ModavdAppTask {
++    int id = -1;
++    int user = -1;
++    QString object;  // ActivityTaskManager's Task identity within this boot.
++    QString component;
++    QString token;   // Opaque id passed back by the title bar.
++    QString label = {};
++    QByteArray iconRgba = {};
++    static constexpr int kIconSize = 48;
++
++    QString packageName() const { return component.section('/', 0, 0); }
++};
++
++struct ModavdAppTaskSnapshot {
++    QList<ModavdAppTask> tasks;
++    // Includes non-selectable tasks, so a change of display or windowing mode
++    // does not get misreported as a successful removal.
++    QHash<int, QString> attached;
++    QString boot;
++    QString localeKey;  // Cache invalidation only; never interpolated into a shell script.
++    int user = -1;
++    int focusedId = -1;
++    bool homeFocused = false;
++    bool ready = false;
++};
++
++namespace modavd_app_tasks {
++
++struct ManagedEndpoint {
++    int serverPort;
++    QString serial;
++};
++// A management launch supplies two copies of the port and a numeric instance
++// identity. Standalone launches and mismatched discovery stay desktop-only.
++std::optional<ManagedEndpoint> managedEndpoint(const QByteArray& requestedConsole,
++                                               const QByteArray& discoveredConsole,
++                                               const QByteArray& managedPort,
++                                               const QByteArray& commandLinePort);
++
++// A single ADB shell request. The boot and active user must agree both before
++// and after the two ActivityTaskManager queries.
++QString snapshotCommand();
++std::optional<ModavdAppTaskSnapshot> parseSnapshot(const QByteArray& out);
++bool sameTask(const ModavdAppTask& a, const ModavdAppTask& b);
++
++// Used only after an independent host preflight. Recheck identity in the
++// target shell immediately before mutating to narrow the task-id reuse race.
++QString actionCommand(const ModavdAppTaskSnapshot& snapshot,
++                      const ModavdAppTask& task,
++                      bool remove);
++
++}  // namespace modavd_app_tasks
+diff --git a/android/android-ui/apps/fishtank/app-tabs/modavd-app-tasks.cpp b/android/android-ui/apps/fishtank/app-tabs/modavd-app-tasks.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f992228f442701d9839f278caf0566e8c8102b02
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/app-tabs/modavd-app-tasks.cpp
+@@ -0,0 +1,619 @@
++// Copyright 2026 wess09
++// SPDX-License-Identifier: Apache-2.0
++#include "app-tabs/modavd-app-tasks.h"
++
++#include "android/skin/qt/lean-display-rotation.h"
++
++#include <QFileInfo>
++#include <QPointer>
++#include <QProcess>
++#include <QRegularExpression>
++#include <QSet>
++
++#include <algorithm>
++#include <utility>
++
++namespace {
++
++// No periodic dumpsys during normal use except this recovery sweep.
++constexpr int kPollMs = 30 * 1000;
++constexpr int kWatchFirstRetryMs = 1000;
++constexpr int kWatchMaxRetryMs = 8000;
++constexpr qsizetype kMaxWatchLine = 8192;
++constexpr int kDebounceMs = 150;
++constexpr int kRequestTimeoutMs = 6000;
++constexpr int kVerifyMs = 180;
++constexpr int kVerifyAttempts = 3;
++constexpr qsizetype kMaxOutputBytes = 2 * 1024 * 1024;
++constexpr char kWatchHeader[] = "MODAVD_TASK_EVENTS_1";
++constexpr qsizetype kMetadataBatch = 16;
++constexpr qsizetype kMetadataMaxBytes = 256 * 1024;
++constexpr qsizetype kLauncherBatch = 48;
++constexpr qsizetype kLauncherMaxBytes = 768 * 1024;
++constexpr qsizetype kMetadataCacheLimit = 96;
++const QRegularExpression kPackage(QStringLiteral(
++        R"(\A[A-Za-z_][A-Za-z0-9_.]{0,254}\z)"));
++constexpr int kMetadataRetryMs = 15000;
++constexpr int kMetadataRefreshMs = 5 * 60 * 1000;
++constexpr char kHelperBase64[] =
++#include "app-tabs/modavd-app-metadata.inc"
++        ;
++
++// A separate ADB stream keeps metadata work off the focus/close path.
++// The helper is sent over stdin (not argv), is read-only when ART opens it,
++// and requires only the emulator's existing shell. Never install a package.
++const QString kReadMetadata = QStringLiteral(
++        "set -e\n"
++        "check_guest() { [ \"$(cat /proc/sys/kernel/random/boot_id)\" = '%1' ] && "
++        "[ \"$(am get-current-user)\" = '%2' ]; }\n"
++        "check_guest || exit 40\n"
++        "umask 077\n"
++        "dir=$(mktemp -d /data/local/tmp/modavd-tabs.XXXXXX)\n"
++        "trap 'rm -f \"$dir/helper.dex\"; rmdir \"$dir\"' EXIT\n"
++        "base64 -d > \"$dir/helper.dex\"\n"
++        "chmod 400 \"$dir/helper.dex\"\n"
++        "lang=$(settings --user %2 get system system_locales 2>/dev/null || :)\n"
++        "if [ -z \"$lang\" ] || [ \"$lang\" = null ]; then lang=$(getprop persist.sys.locale); fi\n"
++        "CLASSPATH=\"$dir/helper.dex\" app_process /system/bin "
++        "com.modavd.tabs.ModavdAppMetadata %2 \"$lang\" %3\n"
++        "check_guest || exit 41\n");
++
++const QString kWatch = QStringLiteral(
++        "printf '%s\\n' MODAVD_TASK_EVENTS_1\n"
++        "exec logcat -b events -v brief -T 1 "
++        "wm_task_created:I wm_task_removed:I wm_task_to_front:I wm_task_moved:I "
++        "wm_resume_activity:I wm_set_resumed_activity:I wm_pause_activity:I '*:S'\n");
++
++}  // namespace
++
++ModavdAppTasks::ModavdAppTasks(QObject* parent) : QObject(parent) {
++    mMetadataClock.start();
++    mTick.setInterval(kPollMs);
++    mKick.setSingleShot(true);
++    connect(&mTick, &QTimer::timeout, this, &ModavdAppTasks::requestRefresh);
++    mWatchRetry.setSingleShot(true);
++    connect(&mWatchRetry, &QTimer::timeout, this, &ModavdAppTasks::startWatcher);
++    connect(&mKick, &QTimer::timeout, this, &ModavdAppTasks::advance);
++}
++
++ModavdAppTasks::~ModavdAppTasks() {
++    onSnapshot = nullptr;
++    onActionNotConfirmed = nullptr;
++    stop();
++}
++
++void ModavdAppTasks::start(const QString& adbPath, int adbServerPort, const QString& serial) {
++    stop();
++    static const QRegularExpression validSerial(QStringLiteral("^[A-Za-z0-9_.:-]{1,128}$"));
++    if (!QFileInfo(adbPath).isFile() || !validSerial.match(serial).hasMatch() ||
++        adbServerPort < 1 || adbServerPort > 65535 || adbServerPort == 5037) {
++        return;
++    }
++    mAdb = adbPath;
++    // Ignore global ADB_SERVER_SOCKET, ANDROID_SERIAL and any other device.
++    mArguments = {QStringLiteral("-H"), QStringLiteral("127.0.0.1"),
++                  QStringLiteral("-P"), QString::number(adbServerPort),
++                  QStringLiteral("-s"), serial, QStringLiteral("shell"),
++                  QStringLiteral("-T")};
++    mTick.start();
++    startWatcher();
++}
++
++void ModavdAppTasks::stop() {
++    mTick.stop();
++    mKick.stop();
++    mWatchRetry.stop();
++    mWatchRetryMs = kWatchFirstRetryMs;
++    mAdb.clear();
++    mArguments.clear();
++    mRefresh = false;
++    mWatchReady = false;
++    mWatchBuffer.clear();
++    mAction.reset();
++    mNext = Stage::Poll;
++    for (QProcess* process : {std::exchange(mRequest, nullptr),
++                              std::exchange(mWatcher, nullptr)}) {
++        if (process) {
++            process->disconnect(this);
++            process->kill();
++            process->deleteLater();
++        }
++    }
++    invalidate();
++}
++
++void ModavdAppTasks::requestRefresh() {
++    mRefresh = true;
++    schedule(kDebounceMs);
++}
++
++void ModavdAppTasks::focus(const QString& token) {
++    beginAction(token, false);
++}
++
++void ModavdAppTasks::close(const QString& token) {
++    beginAction(token, true);
++}
++
++void ModavdAppTasks::beginAction(const QString& token, bool remove) {
++    if (!mSnapshot.ready || !mWatchReady || mAction || token.isEmpty()) {
++        return;
++    }
++    const auto it = std::find_if(mSnapshot.tasks.cbegin(), mSnapshot.tasks.cend(),
++                                 [&token](const auto& task) { return task.token == token; });
++    if (it == mSnapshot.tasks.cend()) {
++        requestRefresh();
++        return;
++    }
++    mAction = Action{*it, mSnapshot.boot, remove};
++    mNext = Stage::Preflight;
++    mKick.stop();
++    advance();
++}
++
++void ModavdAppTasks::finishAction(bool confirmed) {
++    const bool hadAction = mAction.has_value();
++    mAction.reset();
++    mNext = Stage::Poll;
++    if (hadAction && !confirmed && onActionNotConfirmed) {
++        onActionNotConfirmed();
++    }
++}
++
++QProcess* ModavdAppTasks::createProcess(const QString& script, bool input) {
++    auto* process = new QProcess(this);
++    process->setProgram(mAdb);
++    auto arguments = mArguments;
++    arguments.append(script);
++    process->setArguments(arguments);
++    if (!input) {
++        process->setStandardInputFile(QProcess::nullDevice());
++    }
++    limitToStandardHandles(process);
++    return process;
++}
++
++void ModavdAppTasks::startWatcher() {
++    if (mAdb.isEmpty() || mWatcher) {
++        return;
++    }
++    mWatchReady = false;
++    mWatchBuffer.clear();
++    auto* process = mWatcher = createProcess(kWatch);
++    process->setStandardErrorFile(QProcess::nullDevice());
++    connect(process, &QProcess::readyReadStandardOutput, this,
++            [this, process] { readWatcher(process); });
++    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
++            this, [this, process] { endWatcher(process); });
++    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
++        if (error == QProcess::FailedToStart) {
++            endWatcher(process);
++        }
++    });
++    QTimer::singleShot(kRequestTimeoutMs, this, [this, weak = QPointer<QProcess>(process)] {
++        if (weak && mWatcher == weak && !mWatchReady) {
++            endWatcher(weak);
++        }
++    });
++    process->start();
++}
++
++void ModavdAppTasks::readWatcher(QProcess* process) {
++    if (process != mWatcher) {
++        return;
++    }
++    mWatchBuffer += process->readAllStandardOutput();
++    bool refresh = false;
++    qsizetype start = 0;
++    static const QRegularExpression taskEvent(QStringLiteral(
++            R"(^[VDIWEF]/(?:wm_task_(?:created|removed|to_front|moved)|wm_(?:resume_activity|set_resumed_activity|pause_activity))\s*(?:\(\s*[0-9]+\s*\))?:)"));
++    for (qsizetype end; (end = mWatchBuffer.indexOf('\n', start)) >= 0; start = end + 1) {
++        if (end - start > kMaxWatchLine) {
++            endWatcher(process);
++            return;
++        }
++        auto line = mWatchBuffer.mid(start, end - start);
++        if (line.endsWith('\r')) {
++            line.chop(1);
++        }
++        if (!mWatchReady) {
++            if (line != kWatchHeader) {
++                endWatcher(process);
++                return;
++            }
++            mWatchReady = true;
++            refresh = true;  // initial snapshot, also after a reconnect
++        } else if (taskEvent.match(QString::fromLatin1(line)).hasMatch()) {
++            refresh = true;
++        }
++    }
++    mWatchBuffer.remove(0, start);
++    if (mWatchBuffer.size() > kMaxWatchLine) {
++        endWatcher(process);
++        return;
++    }
++    if (refresh) {
++        requestRefresh();
++    }
++}
++
++void ModavdAppTasks::endWatcher(QProcess* process) {
++    if (process != mWatcher) {
++        return;
++    }
++    mWatcher = nullptr;
++    mWatchReady = false;
++    process->disconnect(this);
++    process->kill();
++    process->deleteLater();
++    if (auto* request = std::exchange(mRequest, nullptr)) {
++        request->disconnect(this);
++        request->kill();
++        request->deleteLater();
++    }
++    invalidate();
++    finishAction(false);
++    // Reconnect only when the stream fails. Do not run a task query until
++    // a new stream is ready; keep the slow sweep independent of reconnects.
++    if (!mAdb.isEmpty()) {
++        mWatchRetry.start(mWatchRetryMs);
++        mWatchRetryMs = std::min(kWatchMaxRetryMs, mWatchRetryMs * 2);
++    }
++}
++
++void ModavdAppTasks::schedule(int delayMs) {
++    if (mWatchReady && !mRequest && !mKick.isActive()) {
++        mKick.start(delayMs);
++    }
++}
++
++void ModavdAppTasks::advance() {
++    if (!mWatchReady || mAdb.isEmpty() || mRequest) {
++        return;
++    }
++    if (mAction && (mNext == Stage::Preflight || mNext == Stage::Verify)) {
++        mRefresh = false;
++        run(mNext, modavd_app_tasks::snapshotCommand());
++    } else if (mRefresh) {
++        mRefresh = false;
++        run(Stage::Poll, modavd_app_tasks::snapshotCommand());
++    }
++}
++
++void ModavdAppTasks::run(Stage stage, const QString& script) {
++    mOutput.clear();
++    auto* process = mRequest = createProcess(script);
++    connect(process, &QProcess::readyReadStandardOutput, this, [this, process, stage] {
++        if (mRequest == process) {
++            mOutput.append(process->readAllStandardOutput());
++            if (mOutput.size() > kMaxOutputBytes) {
++                complete(process, stage, false);
++            }
++        }
++    });
++    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
++            [this, process, stage](int code, QProcess::ExitStatus status) {
++        complete(process, stage, code == 0 && status == QProcess::NormalExit);
++    });
++    connect(process, &QProcess::errorOccurred, this,
++            [this, process, stage](QProcess::ProcessError error) {
++        if (error == QProcess::FailedToStart) {
++            complete(process, stage, false);
++        }
++    });
++    QTimer::singleShot(kRequestTimeoutMs, this,
++                       [this, weak = QPointer<QProcess>(process), stage] {
++        if (weak && mRequest == weak) {
++            complete(weak, stage, false);
++        }
++    });
++    process->start();
++}
++
++void ModavdAppTasks::complete(QProcess* process, Stage stage, bool succeeded) {
++    if (process != mRequest) {
++        return;
++    }
++    mRequest = nullptr;
++    process->disconnect(this);
++    mOutput.append(process->readAllStandardOutput());
++    // No warnings, "offline" output, or permission denial are treated as data.
++    succeeded = succeeded && process->readAllStandardError().isEmpty() &&
++                mOutput.size() <= kMaxOutputBytes;
++    process->kill();
++    process->deleteLater();
++    const auto out = std::exchange(mOutput, QByteArray());
++
++    if (!mWatchReady) {
++        invalidate();
++        finishAction(false);
++        return;
++    }
++    if (stage == Stage::Dispatch) {
++        // ADB may report failure after the request reached the guest. Always
++        // verify state, but never send another mutating command for this click.
++        if (mAction) {
++            mNext = Stage::Verify;
++            schedule(kVerifyMs);
++        }
++        return;
++    }
++    auto state = succeeded ? modavd_app_tasks::parseSnapshot(out) : std::nullopt;
++    if (!state) {
++        invalidate();
++        finishAction(false);
++        if (mRefresh) {
++            schedule(kDebounceMs);
++        }
++        return;
++    }
++    if (stage == Stage::Preflight && mAction) {
++        const auto task = std::find_if(state->tasks.cbegin(), state->tasks.cend(),
++                [this](const auto& t) { return modavd_app_tasks::sameTask(t, mAction->task); });
++        const auto command = state->boot == mAction->boot && task != state->tasks.cend()
++                ? modavd_app_tasks::actionCommand(*state, *task, mAction->remove)
++                : QString();
++        if (!command.isEmpty()) {
++            mNext = Stage::Dispatch;
++            run(Stage::Dispatch, command);
++            return;
++        }
++        accept(std::move(*state));
++        finishAction(false);
++    } else if (stage == Stage::Verify && mAction) {
++        const auto& action = *mAction;
++        const bool sameGuest = state->boot == action.boot && state->user == action.task.user;
++        const auto attached = state->attached.constFind(action.task.id);
++        const bool sameObject = attached != state->attached.cend() && *attached == action.task.object;
++        const bool confirmed = sameGuest && (action.remove ? !sameObject :
++                (sameObject && state->focusedId == action.task.id));
++        const bool retry = sameGuest && !confirmed && ++mAction->attempts < kVerifyAttempts;
++        accept(std::move(*state));
++        if (retry) {
++            schedule(kVerifyMs);
++            return;
++        }
++        finishAction(confirmed);
++    } else {
++        accept(std::move(*state));
++    }
++    if (mRefresh || mAction) {
++        schedule(kDebounceMs);
++    }
++}
++
++void ModavdAppTasks::accept(ModavdAppTaskSnapshot snapshot) {
++    mWatchRetryMs = kWatchFirstRetryMs;
++    if (mSnapshot.ready &&
++        (mSnapshot.boot != snapshot.boot || mSnapshot.user != snapshot.user)) {
++        invalidate();
++    }
++    const auto tokenFor = [this](const ModavdAppTask& task) {
++        return QStringLiteral("%1:%2:%3:%4:%5")
++                .arg(mEpoch).arg(task.user).arg(task.id).arg(task.object).arg(task.component);
++    };
++    for (auto& task : snapshot.tasks) {
++        task.token = tokenFor(task);
++    }
++    // Android returns tasks in Z order. Reordering tabs on every click would
++    // move targets under the pointer, so preserve the host's discovery order.
++    QList<ModavdAppTask> ordered;
++    for (const auto& old : mSnapshot.tasks) {
++        const auto found = std::find_if(snapshot.tasks.begin(), snapshot.tasks.end(),
++                [&old](const auto& task) { return task.token == old.token; });
++        if (found != snapshot.tasks.end()) {
++            ordered.append(*found);
++            snapshot.tasks.erase(found);
++        }
++    }
++    ordered.append(snapshot.tasks);
++    snapshot.tasks = std::move(ordered);
++    if (mSnapshot.localeKey != snapshot.localeKey) {
++        resetMetadata();
++    }
++    mSnapshot = std::move(snapshot);
++    requestMetadata();
++    applyMetadata();
++    if (onSnapshot) {
++        onSnapshot(mSnapshot);
++    }
++}
++
++void ModavdAppTasks::applyMetadata() {
++    for (auto& task : mSnapshot.tasks) {
++        const auto entry = mMetadata.constFind(task.packageName());
++        if (entry != mMetadata.cend()) {
++            task.label = entry->label;
++            task.iconRgba = entry->icon;
++        }
++    }
++}
++
++void ModavdAppTasks::resetMetadata() {
++    if (auto* pending = std::exchange(mMetadataRequest, nullptr)) {
++        pending->disconnect(this);
++        pending->kill();
++        pending->deleteLater();
++    }
++    mLauncherPrimed = false;
++    mMetadata.clear();
++    mPendingPackages.clear();
++    mMetadataResult.clear();
++}
++
++bool ModavdAppTasks::waitingForMetadata(const QString& package) const {
++    const auto entry = mMetadata.constFind(package);
++    return kPackage.match(package).hasMatch() &&
++            (entry == mMetadata.cend() || !entry->attempted);
++}
++
++void ModavdAppTasks::requestMetadata() {
++    if (mMetadataRequest || !mSnapshot.ready || !mWatchReady) {
++        return;
++    }
++    const auto now = mMetadataClock.elapsed();
++    // A closed tab need not lose its icon. Keep a small, session-only cache
++    // scoped to this boot, user and locale, never an on-disk package list.
++    QSet<QString> open;
++    for (const auto& task : mSnapshot.tasks) {
++        open.insert(task.packageName());
++    }
++    for (auto it = mMetadata.begin(); it != mMetadata.end();) {
++        if (!open.contains(it.key()) &&
++            (now >= it->refreshAt || mMetadata.size() > kMetadataCacheLimit)) {
++            it = mMetadata.erase(it);
++        } else {
++            ++it;
++        }
++    }
++    for (const auto& task : mSnapshot.tasks) {
++        const auto name = task.packageName();
++        if (!kPackage.match(name).hasMatch() || mPendingPackages.contains(name)) {
++            continue;
++        }
++        auto& entry = mMetadata[name];
++        if (now < entry.refreshAt) {
++            continue;
++        }
++        entry.refreshAt = now + kMetadataRetryMs;
++        mPendingPackages.append(name);
++        if (mPendingPackages.size() == kMetadataBatch) {
++            break;
++        }
++    }
++    // Prioritize current tasks. Also prime launchable packages once after
++    // boot, so launching Chrome need not wait for an app-specific lookup.
++    if (mPendingPackages.isEmpty()) {
++        if (mLauncherPrimed) {
++            return;
++        }
++        mLauncherPrimed = true;
++    }
++    const auto names = mPendingPackages.isEmpty() ? QStringLiteral("--launcher")
++                                                  : mPendingPackages.join(' ');
++    const auto script = kReadMetadata.arg(mSnapshot.boot, QString::number(mSnapshot.user), names);
++    mMetadataResult.clear();
++    auto* process = mMetadataRequest = createProcess(script, true);
++    process->setStandardErrorFile(QProcess::nullDevice());
++    connect(process, &QProcess::started, this, [this, process] {
++        if (mMetadataRequest != process) {
++            return;
++        }
++        process->write(kHelperBase64, sizeof(kHelperBase64) - 1);
++        process->closeWriteChannel();
++    });
++    connect(process, &QProcess::readyReadStandardOutput, this, [this, process] {
++        if (mMetadataRequest == process) {
++            mMetadataResult.append(process->readAllStandardOutput());
++            const auto limit = mPendingPackages.isEmpty() ? kLauncherMaxBytes : kMetadataMaxBytes;
++            if (mMetadataResult.size() > limit) {
++                completeMetadata(process, false);
++            }
++        }
++    });
++    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
++            [this, process](int code, QProcess::ExitStatus status) {
++        completeMetadata(process, code == 0 && status == QProcess::NormalExit);
++    });
++    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError e) {
++        if (e == QProcess::FailedToStart) {
++            completeMetadata(process, false);
++        }
++    });
++    QTimer::singleShot(kRequestTimeoutMs, this, [this, weak = QPointer<QProcess>(process)] {
++        if (weak && mMetadataRequest == weak) {
++            completeMetadata(weak, false);
++        }
++    });
++    process->start();
++}
++
++void ModavdAppTasks::completeMetadata(QProcess* process, bool succeeded) {
++    if (process != mMetadataRequest) {
++        return;
++    }
++    mMetadataRequest = nullptr;
++    process->disconnect(this);
++    mMetadataResult.append(process->readAllStandardOutput());
++    process->kill();
++    process->deleteLater();
++    auto data = std::exchange(mMetadataResult, QByteArray());
++    const auto requested = std::exchange(mPendingPackages, QStringList());
++    if (!mWatchReady || !mSnapshot.ready) {
++        return;
++    }
++    // On genuine lookup failure still expose a usable tab; while retrying,
++    // never make an existing tab disappear. A launcher miss is not a failure:
++    // non-launchable tasks still receive their own targeted package lookup.
++    const bool priming = requested.isEmpty();
++    for (const auto& pkg : requested) {
++        mMetadata[pkg].attempted = true;
++    }
++    if (succeeded && data.size() <= (priming ? kLauncherMaxBytes : kMetadataMaxBytes)) {
++        readMetadata(std::move(data), requested, priming);
++    }
++    requestMetadata();  // pick up any launches that raced the previous query
++    applyMetadata();
++    if (onSnapshot) {
++        onSnapshot(mSnapshot);
++    }
++}
++
++void ModavdAppTasks::readMetadata(QByteArray data, const QStringList& requested,
++                                  bool priming) {
++    data.replace("\r\n", "\n");
++    if (!data.startsWith("MODAVD_APP_METADATA_1\n") ||
++        !data.endsWith("\nMODAVD_APP_METADATA_END\n") ||
++        data.count('\n') > (priming ? kLauncherBatch : requested.size()) + 2) {
++        return;
++    }
++    const auto lines = data.split('\n');
++    for (qsizetype i = 1; i < lines.size() - 2; ++i) {
++        const auto& line = lines[i];
++        if (line.count('\t') != 2) {
++            continue;
++        }
++        const auto fields = line.split('\t');
++        const auto pkg = QString::fromLatin1(fields[0]);
++        if (!kPackage.match(pkg).hasMatch() || (!priming && !requested.contains(pkg))) {
++            continue;
++        }
++        auto* entry = &mMetadata[pkg];
++        if (!fields[1].isEmpty() && fields[1].size() <= 1400) {
++            const auto text = QByteArray::fromBase64(fields[1], QByteArray::AbortOnBase64DecodingErrors);
++            if (text.isValidUtf8()) {
++                auto name = QString::fromUtf8(text);
++                // Strip controls and bidi overrides, retaining real script
++                // shaping, emoji, ampersands and naturally RTL text.
++                static const QRegularExpression controls(QStringLiteral(
++                        R"([\x00-\x1f\x7f-\x9f\x{2028}-\x{202e}\x{2066}-\x{2069}])"));
++                name.replace(controls, QStringLiteral(" "));
++                name = name.simplified();
++                if (!name.isEmpty() && name.size() <= 256 && name != entry->label) {
++                    entry->label = std::move(name);
++                }
++            }
++        }
++        constexpr auto bytes = ModavdAppTask::kIconSize * ModavdAppTask::kIconSize * 4;
++        if (fields[2].size() == 4 * ((bytes + 2) / 3)) {
++            const auto rgba = QByteArray::fromBase64(fields[2], QByteArray::AbortOnBase64DecodingErrors);
++            if (rgba.size() == bytes && rgba != entry->icon) {
++                entry->icon = rgba;
++            }
++        }
++        if (!entry->label.isEmpty() && !entry->icon.isEmpty()) {
++            entry->attempted = true;
++            entry->refreshAt = mMetadataClock.elapsed() + kMetadataRefreshMs;
++        }
++    }
++}
++
++void ModavdAppTasks::invalidate() {
++    resetMetadata();
++    ++mEpoch;
++    const bool wasReady = mSnapshot.ready;
++    mSnapshot = {};
++    if (wasReady && onSnapshot) {
++        onSnapshot(mSnapshot);
++    }
++}
+diff --git a/android/android-ui/apps/fishtank/app-tabs/modavd-app-tasks.h b/android/android-ui/apps/fishtank/app-tabs/modavd-app-tasks.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..35816786a6e99115345365fcb01b3cec8bfd9b39
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/app-tabs/modavd-app-tasks.h
+@@ -0,0 +1,87 @@
++// Copyright 2026 wess09
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include "app-tabs/modavd-app-task-model.h"
++
++#include <QElapsedTimer>
++#include <QObject>
++#include <QTimer>
++
++#include <functional>
++
++class QProcess;
++
++// Owned and called on the Qt UI thread. No ADB wait blocks the window.
++class ModavdAppTasks final : public QObject {
++public:
++    explicit ModavdAppTasks(QObject* parent = nullptr);
++    ~ModavdAppTasks() override;
++
++    void start(const QString& adbPath, int adbServerPort, const QString& serial);
++    void stop();
++    void requestRefresh();
++    // Do not publish the package suffix / fallback glyph during a first lookup.
++    bool waitingForMetadata(const QString& package) const;
++    void focus(const QString& token);
++    void close(const QString& token);
++
++    std::function<void(const ModavdAppTaskSnapshot&)> onSnapshot;
++    std::function<void()> onActionNotConfirmed;
++
++private:
++    enum class Stage { Poll, Preflight, Dispatch, Verify };
++    struct Action {
++        ModavdAppTask task;
++        QString boot;
++        bool remove;
++        int attempts = 0;
++    };
++
++    void beginAction(const QString& token, bool remove);
++    void finishAction(bool confirmed);
++    void startWatcher();
++    void readWatcher(QProcess* process);
++    void endWatcher(QProcess* process);
++    void schedule(int delayMs);
++    void advance();
++    QProcess* createProcess(const QString& script, bool input = false);
++    void requestMetadata();
++    void completeMetadata(QProcess* process, bool succeeded);
++    void readMetadata(QByteArray data, const QStringList& requested, bool priming);
++    void resetMetadata();
++    void applyMetadata();
++    struct Metadata {
++        QString label;
++        QByteArray icon;
++        qint64 refreshAt = 0;
++        bool attempted = false;
++    };
++    void run(Stage stage, const QString& script);
++    void complete(QProcess* process, Stage stage, bool succeeded);
++    void accept(ModavdAppTaskSnapshot snapshot);
++    void invalidate();
++
++    QString mAdb;
++    QStringList mArguments;
++    QProcess* mRequest = nullptr;
++    QProcess* mWatcher = nullptr;
++    QProcess* mMetadataRequest = nullptr;
++    QElapsedTimer mMetadataClock;
++    QHash<QString, Metadata> mMetadata;
++    QStringList mPendingPackages;
++    QByteArray mMetadataResult;
++    QByteArray mOutput;
++    QByteArray mWatchBuffer;
++    bool mLauncherPrimed = false;
++    bool mWatchReady = false;
++    bool mRefresh = false;
++    QTimer mTick;
++    QTimer mWatchRetry;
++    int mWatchRetryMs = 1000;
++    QTimer mKick;
++    quint64 mEpoch = 0;
++    ModavdAppTaskSnapshot mSnapshot;
++    std::optional<Action> mAction;
++    Stage mNext = Stage::Poll;
++};
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index 2da98838e95a51aa7763d96ae74f88a0308d0494..920380b9e0929ba199a090791861e53ebdc29fae 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -20,6 +20,7 @@
+ #include "android/base/system/System.h"
+ 
+ #ifdef _WIN32
++#include "app-tabs/fishtank-app-tabs.h"
+ #include <windows.h>
+ #endif
+ 
+@@ -636,6 +637,13 @@ int main(int argc, char* argv[]) {
+                     requestedSerial, discoveredSerial,
+                     opts->adb_server_port ? opts->adb_server_port : ""));
+         }
++#ifdef _WIN32
++        if (opts->grpc_ui && !opts->qt_hide_window) {
++            android::fishtank::installAppTabs(*window,
++                    resolveAdbPathFromSdkRoot(), requestedSerial, discoveredSerial,
++                    opts->adb_server_port);
++        }
++#endif
+         syncDisplayModeWithBackend(window);
+         // Connect outbound UI resizable display switches to setDisplayMode. When the user
+         // selects a new preset size in the local UI tool window, this signal automatically
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+index 64a64209a9311cbe64b0b7e1ab500e6910205312..1c62ad9cb1b5739c517c2e259b8d062be09dbdab 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+@@ -106,6 +106,16 @@ static WindowsLeanFrame::Geometry leanFrameGeometry(
+             window->toolWindow() ? window->toolWindow()->leanTitleBar() : nullptr;
+     g.buttonsLeft = device(titleBar ? titleBar->buttonsLeft()
+                                     : container->width());
++    if (titleBar && titleBar->isVisible()) {
++        const QRect tabs = titleBar->appTabClientRect();
++        if (!tabs.isEmpty()) {
++            // Scale both edges, not width/height, so adjacent zones agree at
++            // fractional DPI. QRect::right()/bottom() are inclusive.
++            g.appTabs = {device(tabs.x()), device(tabs.y()),
++                         device(tabs.x() + tabs.width()),
++                         device(tabs.y() + tabs.height())};
++        }
++    }
+     // The maximize / restore button is the system's maximize button to
+     // Windows (ModAVD#185), while it can be clicked; disabled, during the
+     // safe shutdown, it is an ordinary client button again.
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+index 9debea732ee51c24acf47c6dd3254f47f778fc5f..b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+@@ -13,6 +13,7 @@
+ // limitations under the License.
+ #include "android/skin/qt/lean-title-bar.h"
+ 
++#include <QAction>
+ #include <QApplication>
+ #include <QCursor>
+ #include <QEvent>
+@@ -22,15 +23,21 @@
+ #include <QHBoxLayout>
+ #include <QIcon>
+ #include <QIconEngine>
++#include <QKeyEvent>
+ #include <QLabel>
++#include <QMenu>
+ #include <QPaintDevice>
+ #include <QPainter>
+ #include <QPixmap>
+ #include <QPoint>
++#include <QPolygon>
+ #include <QPushButton>
+ #include <QRect>
+ #include <QResizeEvent>
++#include <QRegularExpression>
++#include <QSet>
+ #include <QSettings>
++#include <QShortcut>
+ #include <QSize>
+ #include <QStyle>
+ #include <QStyleHints>
+@@ -57,7 +64,6 @@ constexpr char kIconProperty[] = "leanIcon";
+ QString themeStyleSheet(const tb::Palette& p) {
+     return QStringLiteral(
+                    "#leanTitleBar { background: %1; }"
+-                   "#leanTitleBar QLabel { color: %2; background: transparent; }"
+                    "#leanTitleBar QPushButton { background: %1; border: 0; }"
+                    "#leanTitleBar QPushButton:hover { background: %3; }"
+                    "#leanTitleBar QPushButton[leanHot=\"true\"] { background: %3; }"
+@@ -66,7 +72,26 @@ QString themeStyleSheet(const tb::Palette& p) {
+                    "#leanTitleBar #leanClose:hover { background: %6; }"
+                    "#leanTitleBar #leanClose:pressed { background: %7; }"
+                    "#leanTitleBar #leanClose:disabled { background: %1; }"
+-                   "#leanTitleBarDivider { background: %5; border: 0; }")
++                   "#leanTitleBarDivider { background: %5; border: 0; }"
++                   "#leanTitleBar QWidget[leanAppChip=\"true\"] {"
++                   "  border-top-left-radius: 6px; border-top-right-radius: 6px;"
++                   "}"
++                   "#leanTitleBar QWidget[leanAppChip=\"true\"]:hover { background: %3; }"
++                   "#leanTitleBar QWidget[leanAppSelected=\"true\"],"
++                   "#leanTitleBar QWidget[leanAppSelected=\"true\"]:hover { background: %4; }"
++                   "#leanTitleBar QPushButton[leanAppControl=\"true\"] {"
++                   "  background: transparent; color: %2; text-align: left;"
++                   "  padding: 0 3px; border: 1px solid transparent; border-radius: 5px;"
++                   "}"
++                   "#leanTitleBar QPushButton[leanAppControl=\"true\"]:hover { background: %3; }"
++                   "#leanTitleBar QPushButton[leanAppControl=\"true\"]:pressed { background: %4; }"
++                   "#leanTitleBar QPushButton[leanAppBody=\"true\"]:hover,"
++                   "#leanTitleBar QPushButton[leanAppBody=\"true\"]:pressed { background: transparent; }"
++                   "#leanTitleBar QPushButton#leanAppTabClose:hover { background: rgba(128,128,128,45); }"
++                   "#leanTitleBar QPushButton#leanAppTabClose:pressed { background: rgba(128,128,128,75); }"
++                   "#leanTitleBar QPushButton[leanAppControl=\"true\"]:disabled { color: %5; }"
++                   "#leanTitleBar QPushButton[leanAppControl=\"true\"]:focus { border-color: %2; }"
++                   "#leanTitleBar QPushButton[leanAppIconOnly=\"true\"] { padding: 0; text-align: center; }")
+             .arg(QLatin1String(p.background), QLatin1String(p.text),
+                  QLatin1String(p.hover), QLatin1String(p.pressed),
+                  QLatin1String(p.divider), QLatin1String(tb::kCloseHover),
+@@ -139,6 +164,124 @@ bool systemAppsLight() {
+ constexpr int kButtonWidth = 40;
+ constexpr int kNavIconSize = 20;
+ constexpr int kWindowIconSize = 16;
++constexpr int kTitleLeftMargin = 10;
++constexpr int kTabbedLeftMargin = 4;
++constexpr int kTabTop = 4;
++constexpr int kTabGap = 2;  // minimum; trade spacing for text before eliding
++constexpr int kPreferredTabGap = 6;
++constexpr int kDesktopTabMin = 24;
++constexpr int kDesktopTabMax = 144;
++constexpr int kAppTabBodyMin = 46;
++constexpr int kAppTabCloseWidth = 22;
++constexpr int kTabButtonInsets = 8;  // 3px padding plus 1px border on both sides
++constexpr int kTabIconTextGap = 4;  // QPushButton icon-to-text spacing
++constexpr int kOverflowWidth = 21;
++constexpr int kCaptionGrip = 18;
++constexpr int kInstanceSidePadding = 6;
++constexpr int kInstanceMin = 54;
++
++QString numericTail(const QString& name) {
++    static const QRegularExpression digitsAtEnd(QStringLiteral(R"([0-9]+\z)"));
++    return digitsAtEnd.match(name).captured();
++}
++
++QString shownInstanceName(const QFontMetrics& metrics, const QString& name, int width) {
++    const auto elided = metrics.elidedText(name, Qt::ElideMiddle, width);
++    const auto tail = numericTail(name);
++    if (tail.isEmpty() || elided.endsWith(tail)) {
++        return elided;
++    }
++    const QString ellipsis = QStringLiteral("…");
++    const int room = width - metrics.horizontalAdvance(tail);
++    if (room < metrics.horizontalAdvance(ellipsis)) {
++        return room >= 0 ? tail : metrics.elidedText(name, Qt::ElideLeft, width);
++    }
++    // Qt balances middle elision by pixel width; reserve the entire tail
++    // before eliding the prefix so similarly named instances remain distinct.
++    const auto prefix = metrics.elidedText(name.chopped(tail.size()), Qt::ElideRight, room);
++    const auto shown = (prefix.isEmpty() ? ellipsis : prefix) + tail;
++    return metrics.horizontalAdvance(shown) <= width ? shown : ellipsis + tail;
++}
++constexpr char kAppTabsShortcut[] = "Ctrl+Alt+T";
++
++QWidget* makeAppTabChip(QWidget* parent) {
++    auto* chip = new QWidget(parent);
++    chip->setAttribute(Qt::WA_StyledBackground);
++    chip->setAttribute(Qt::WA_Hover);
++    chip->setProperty("leanAppChip", true);
++    return chip;
++}
++
++class AppTabButton final : public QPushButton {
++public:
++    using QPushButton::QPushButton;
++
++protected:
++    // Only a fresh Android task snapshot may change the checked/active state.
++    void nextCheckState() override {}
++};
++
++QString literalMenuText(QString title) {
++    return title.replace(QLatin1Char('&'), QStringLiteral("&&"));
++}
++
++QString appTabToolTip(const QString& title) {
++    // Titles come from the guest; don't interpret them as HTML.
++    return QStringLiteral("<qt>%1</qt>").arg(title.toHtmlEscaped());
++}
++
++int tabLabelChrome(const QPushButton* button) {
++    return kTabButtonInsets + (button->icon().isNull()
++            ? 0 : button->iconSize().width() + kTabIconTextGap);
++}
++
++int tabLabelWidth(const QPushButton* button, const QString& title) {
++    return tabLabelChrome(button) + button->fontMetrics().horizontalAdvance(title);
++}
++
++void setTabLabel(QPushButton* button, const QString& title, int width) {
++    const int space = std::max(0, width - tabLabelChrome(button));
++    const auto label = space >= button->fontMetrics().horizontalAdvance(title)
++            ? title : button->fontMetrics().elidedText(title, Qt::ElideRight, space);
++    button->setText(literalMenuText(label));
++}
++
++void setTabSelected(QWidget* chip, QPushButton* button, bool selected) {
++    if (chip->property("leanAppSelected").toBool() == selected) {
++        return;
++    }
++    chip->setProperty("leanAppSelected", selected);
++    chip->style()->unpolish(chip);
++    chip->style()->polish(chip);
++    chip->update();
++    button->setChecked(selected);
++}
++
++QIcon appTabGlyph(bool dark, bool overflow) {
++    // Vector strokes into a high-DPI pixmap, in the current window palette.
++    QPixmap pixmap(32, 32);
++    pixmap.fill(Qt::transparent);
++    QPainter painter(&pixmap);
++    painter.setRenderHint(QPainter::Antialiasing);
++    const QColor color(QLatin1String(tb::palette(dark).text));
++    if (overflow) {
++        painter.setPen(QPen(color, 3, Qt::SolidLine, Qt::RoundCap,
++                            Qt::RoundJoin));
++        painter.drawPolyline(QPolygon({QPoint(9, 13), QPoint(16, 20),
++                                       QPoint(23, 13)}));
++    } else {
++        painter.setPen(Qt::NoPen);
++        painter.setBrush(color);
++        for (int y : {6, 18}) {
++            for (int x : {6, 18}) {
++                painter.drawRoundedRect(x, y, 8, 8, 2, 2);
++            }
++        }
++    }
++    painter.end();
++    pixmap.setDevicePixelRatio(2.0);
++    return QIcon(pixmap);
++}
+ 
+ // Prefer the usual 40 pixels, but let the layout share the available
+ // width on narrow portrait windows instead of overlapping the buttons.
+@@ -173,7 +316,7 @@ LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown, bool keymapShown)
+     setFixedHeight(kHeight);
+ 
+     auto* layout = new QHBoxLayout(this);
+-    layout->setContentsMargins(10, 0, 0, 0);
++    layout->setContentsMargins(kTitleLeftMargin, 0, 0, 0);
+     layout->setSpacing(0);
+ 
+     mIcon = new QLabel(this);
+@@ -257,6 +400,77 @@ LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown, bool keymapShown)
+             this, [this] { applyTheme(); });
+ }
+ 
++void LeanTitleBar::enableAppTabs() {
++    if (mTitleArea) {
++        return;
++    }
++    auto* layout = qobject_cast<QHBoxLayout*>(this->layout());
++    delete layout->takeAt(1);  // the space between the original icon and title
++    layout->removeWidget(mIcon);
++    mIcon->hide();
++
++    mTitleArea = new QWidget(this);
++    mTitleArea->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
++    mTitleArea->installEventFilter(this);
++    layout->insertWidget(0, mTitleArea, 1);
++    layout->removeWidget(mTitle);
++    mTitle->setParent(mTitleArea);
++    mTitle->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
++    mTitle->setObjectName(QStringLiteral("leanInstanceName"));
++    mTitle->show();
++
++    mAppTabControls = new QWidget(mTitleArea);
++    mAppTabControls->setAccessibleName(tr("应用标签"));
++    auto* desktopChip = makeAppTabChip(mAppTabControls);
++    mDesktopTab = addAppTabButton(desktopChip, true);
++    mDesktopTab->setObjectName(QStringLiteral("leanDesktopTab"));
++    connect(mDesktopTab, &QPushButton::clicked, this,
++            [this] { activateAppTab({}); });
++
++    mAppTabFallback = appTabGlyph(mDark, false);
++    mAppTabsOverflow = addAppTabButton(mAppTabControls, false);
++    mAppTabsOverflow->setObjectName(QStringLiteral("leanAppTabsOverflow"));
++    mAppTabsOverflow->setProperty("leanAppIconOnly", true);
++    mAppTabsOverflow->setIcon(appTabGlyph(mDark, true));
++    mAppTabsOverflow->setAccessibleName(tr("更多应用"));
++    mAppTabsOverflow->setToolTip(tr("更多应用"));
++    mAppTabsOverflow->hide();
++    mAppTabsMenu = new QMenu(mAppTabsOverflow);
++    mCloseAppTabsMenu = new QMenu(tr("关闭应用"), mAppTabsMenu);
++    connect(mAppTabsOverflow, &QPushButton::clicked, this,
++            &LeanTitleBar::showAppTabOverflow);
++    mAppTabShortcut = new QShortcut(QKeySequence(
++            QLatin1String(kAppTabsShortcut)), this);
++    connect(mAppTabShortcut, &QShortcut::activated, this,
++            &LeanTitleBar::focusAppTabs);
++
++    for (auto* button : {mKeymap, mVolume, mRotate, mBack, mHome}) {
++        if (button) {
++            button->installEventFilter(this);
++        }
++    }
++    // The fixed desktop control uses the existing Home mapping.
++    // Desktop already replaces the Home control, and the visible instance
++    // name separates the strip from window controls without a divider.
++    mDesktopAvailable = !mHome->isHidden();
++    mHome->hide();
++    const int divider = layout->indexOf(mDivider);
++    if (divider > 0) {
++        if (auto* after = layout->itemAt(divider + 1); after && after->spacerItem()) {
++            delete layout->takeAt(divider + 1);
++        }
++        if (auto* before = layout->itemAt(divider - 1); before && before->spacerItem()) {
++            delete layout->takeAt(divider - 1);
++        }
++    }
++    mDivider->hide();
++    layout->setContentsMargins(kTabbedLeftMargin, 0, 0, 0);
++    mTitleArea->show();
++    updateTitle();
++    updateIcon();
++    setAppTabs({}, {});
++}
++
+ void LeanTitleBar::applyTheme() {
+     const bool dark = darkTheme();
+     if (dark == mDark) {
+@@ -264,6 +478,18 @@ void LeanTitleBar::applyTheme() {
+     }
+     mDark = dark;
+     setStyleSheet(themeStyleSheet(tb::palette(mDark)));
++    if (mTitleArea) {
++        mAppTabFallback = appTabGlyph(mDark, false);
++        mAppTabsOverflow->setIcon(appTabGlyph(mDark, true));
++        updateIcon();
++        for (const auto& tab : mAppTabs) {
++            auto& item = mAppTabWidgets[tab.id];
++            if (tab.icon.isNull()) {
++                item.activate->setIcon(mAppTabFallback);
++            }
++            updateButtonIcon(item.close);
++        }
++    }
+     for (QPushButton* button : {mKeymap, mVolume, mRotate, mBack, mHome,
+                                 mMinimize, mMaximize, mClose}) {
+         if (button) {
+@@ -302,6 +528,375 @@ QPushButton* LeanTitleBar::addButton(const char* icon,
+     return button;
+ }
+ 
++QPushButton* LeanTitleBar::addAppTabButton(QWidget* parent, bool checkable) {
++    auto* button = new AppTabButton(parent);
++    button->setProperty("leanAppControl", true);
++    button->setProperty("leanAppBody", checkable);
++    // Mouse clicks should not take the guest's keyboard focus. The independent
++    // host shortcut enters the tab strip without intercepting the guest's Tab.
++    button->setFocusPolicy(Qt::NoFocus);
++    button->setCheckable(checkable);
++    button->setFlat(true);
++    button->setAutoDefault(false);
++    button->setIconSize(QSize(kWindowIconSize, kWindowIconSize));
++    button->installEventFilter(this);
++    return button;
++}
++
++void LeanTitleBar::setAppTabs(const QList<AppTab>& tabs,
++                             const QString& activeId) {
++    if (!mTitleArea) {
++        return;
++    }
++    QSet<QString> seen;
++    mAppTabs.clear();
++    for (const AppTab& tab : tabs) {
++        if (tab.id.isEmpty() || seen.contains(tab.id)) {
++            continue;
++        }
++        seen.insert(tab.id);
++        mAppTabs.push_back(tab);
++    }
++
++    bool restoreFocus = false;
++    for (auto it = mAppTabWidgets.begin(); it != mAppTabWidgets.end();) {
++        if (!seen.contains(it.key())) {
++            const auto* focused = QApplication::focusWidget();
++            restoreFocus |= focused && it->chip->isAncestorOf(focused);
++            it->chip->hide();
++            it->chip->deleteLater();
++            it = mAppTabWidgets.erase(it);
++        } else {
++            ++it;
++        }
++    }
++
++    mActiveAppTabId = activeId;
++    for (const AppTab& tab : mAppTabs) {
++        auto found = mAppTabWidgets.find(tab.id);
++        if (found == mAppTabWidgets.end()) {
++            AppTabWidgets item;
++            item.chip = makeAppTabChip(mAppTabControls);
++            item.activate = addAppTabButton(item.chip, true);
++            item.activate->setObjectName(QStringLiteral("leanAppTab"));
++            item.close = addAppTabButton(item.chip, false);
++            item.close->setObjectName(QStringLiteral("leanAppTabClose"));
++            item.close->setProperty("leanAppIconOnly", true);
++            item.close->setProperty(kIconProperty, QStringLiteral("close"));
++            item.close->setIconSize(QSize(12, 12));
++            updateButtonIcon(item.close);
++            connect(item.activate, &QPushButton::clicked, this,
++                    [this, id = tab.id] { activateAppTab(id); });
++            connect(item.close, &QPushButton::clicked, this,
++                    [this, id = tab.id] { closeAppTab(id); });
++            found = mAppTabWidgets.insert(tab.id, item);
++        }
++        auto& item = found.value();
++        const QIcon icon = tab.icon.isNull() ? mAppTabFallback : tab.icon;
++        if (item.activate->icon().cacheKey() != icon.cacheKey()) {
++            item.activate->setIcon(icon);
++        }
++        const QString title = tab.title.isEmpty() ? tr("应用") : tab.title;
++        item.activate->setAccessibleName(title);
++        item.activate->setToolTip(appTabToolTip(title));
++        const QString close = tr("关闭 %1").arg(title);
++        item.close->setAccessibleName(close);
++        item.close->setToolTip(appTabToolTip(close));
++        item.close->setVisible(tab.closeable);
++        setTabSelected(item.chip, item.activate, tab.id == activeId);
++    }
++    setTabSelected(mDesktopTab->parentWidget(), mDesktopTab, activeId.isEmpty());
++    updateAppTabRoom();
++    layoutAppTabs();
++    if (restoreFocus) {
++        focusAppTabs();
++    }
++}
++
++void LeanTitleBar::setAppTabsEnabled(bool enabled) {
++    if (mAppTabsEnabled == enabled) {
++        return;
++    }
++    mAppTabsEnabled = enabled;
++    updateAppTabAvailability();
++}
++
++void LeanTitleBar::updateAppTabAvailability() {
++    if (!mTitleArea) {
++        return;
++    }
++    const bool guestReady = mButtonsEnabled && !mBootCovered;
++    mDesktopTab->setEnabled(guestReady && mDesktopAvailable && mHome->isEnabled());
++    mAppTabShortcut->setEnabled(guestReady);
++    mAppTabsOverflow->setEnabled(guestReady && mAppTabsEnabled);
++    for (auto& item : mAppTabWidgets) {
++        item.chip->setEnabled(guestReady && mAppTabsEnabled);
++    }
++    if (!guestReady || !mAppTabsEnabled) {
++        mAppTabsMenu->hide();
++    }
++}
++
++void LeanTitleBar::updateAppTabRoom() {
++    if (!mTitleArea || !mMinimize) {
++        return;
++    }
++    // The right side already supports shrinking each control to its icon.
++    // Reserve room for the tabs on portrait windows, but never increase the
++    // emulator's minimum size or consume any of those buttons' minimum widths.
++    int rightMinimum = 0;
++    for (const auto* button : {mKeymap, mVolume, mRotate, mBack, mHome,
++                               mMinimize, mMaximize, mClose}) {
++        if (button && !button->isHidden()) {
++            rightMinimum += button->minimumWidth();
++        }
++    }
++    const int room = std::max(0, width() - kTabbedLeftMargin - rightMinimum);
++    mTitleArea->setMinimumWidth(std::min(room, mAppTabs.isEmpty() ? 96 : 170));
++}
++
++void LeanTitleBar::layoutAppTabs() {
++    if (!mTitleArea || !mAppTabControls || !mAppTabsOverflow) {
++        return;
++    }
++    const int area = mTitleArea->width();
++    QWidget* focused = QApplication::focusWidget();
++    const bool ownedFocus = focused && mAppTabControls->isAncestorOf(focused);
++    const int stripHeight = kHeight - kTabTop;
++    const int minInteractive = kDesktopTabMin +
++                               (mAppTabs.isEmpty() ? 0 : kTabGap + kOverflowWidth);
++    const auto nameMetrics = mTitle->fontMetrics();
++    const int nameWidth = nameMetrics.horizontalAdvance(mInstanceTitle);
++    const auto tail = numericTail(mInstanceTitle);
++    const int tailWidth = nameMetrics.horizontalAdvance(QStringLiteral("…") + tail);
++    const int namePadding = area < 130 ? 2 : kInstanceSidePadding;
++    const int preferredName = std::min(nameWidth, std::max(kInstanceMin, tailWidth)) +
++                              2 * namePadding;
++    const int nameReserve = nameWidth > 0
++            ? std::min(std::max(0, area - minInteractive), preferredName)
++            : std::clamp(area - minInteractive, 0, kCaptionGrip);
++    // The name is itself a native caption. Keep a visible part of it before
++    // offering the remaining space to the current task and then other tasks.
++    const int available = area - nameReserve;
++    const auto minimum = [](const AppTab& tab) {
++        return kAppTabBodyMin + (tab.closeable ? kAppTabCloseWidth : 0);
++    };
++    const auto ideal = [&](const AppTab& tab) {
++        const auto* button = mAppTabWidgets.value(tab.id).activate;
++        const auto title = tab.title.isEmpty() ? tr("应用") : tab.title;
++        return std::max(minimum(tab), tabLabelWidth(button, title) +
++                (tab.closeable ? kAppTabCloseWidth : 0));
++    };
++    int allMinimum = 0;
++    for (const auto& tab : mAppTabs) {
++        allMinimum += kTabGap + minimum(tab);
++    }
++    const bool needsOverflow = kDesktopTabMin + allMinimum > available &&
++                               !mAppTabs.isEmpty();
++    const int tabBudget = std::max(0, available -
++                (needsOverflow ? kTabGap + kOverflowWidth : 0));
++    const int homeIdeal = std::clamp(tabLabelWidth(mDesktopTab, tr("桌面")),
++                                     kDesktopTabMin, kDesktopTabMax);
++    const AppTab* active = nullptr;
++    for (const auto& tab : mAppTabs) {
++        if (tab.id == mActiveAppTabId) {
++            active = &tab;
++            break;
++        }
++    }
++    // Keep the fixed desktop label when there is room for it and at
++    // least one app; otherwise preserve the overflow and desktop icons.
++    const int appReserve = mAppTabs.isEmpty() ? 0 : needsOverflow
++            ? kTabGap + minimum(active ? *active : mAppTabs.front()) : allMinimum;
++    int homeWidth = std::min(tabBudget, std::clamp(tabBudget - appReserve,
++                                                  kDesktopTabMin, homeIdeal));
++    int remaining = tabBudget - homeWidth;
++    QSet<QString> visible;
++    const auto tryShow = [&](const AppTab& tab) {
++        if (!visible.contains(tab.id) && remaining >= kTabGap + minimum(tab)) {
++            remaining -= kTabGap + minimum(tab);
++            visible.insert(tab.id);
++        }
++    };
++    if (active) {
++        tryShow(*active);
++    }
++    for (const auto& tab : mAppTabs) {
++        tryShow(tab);
++    }
++
++    // Give every visible app its full natural width whenever it fits. When
++    // space is tight, share the extra pixels, redistributing anything that
++    // short titles do not need to the other tabs regardless of tab order.
++    QList<std::pair<int, QString>> extraWidths;
++    int allExtra = 0;
++    for (const auto& tab : mAppTabs) {
++        if (visible.contains(tab.id)) {
++            const int extra = ideal(tab) - minimum(tab);
++            extraWidths.push_back({extra, tab.id});
++            allExtra += extra;
++        }
++    }
++    const int homeExtra = std::min(homeIdeal - homeWidth,
++                                   std::max(0, remaining - allExtra));
++    homeWidth += homeExtra;
++    remaining -= homeExtra;
++    // Home, app and overflow boundaries get the same breathing room. Only
++    // spend pixels left over after visible labels and close buttons fit.
++    const int boundaries = static_cast<int>(visible.size()) + (needsOverflow ? 1 : 0);
++    const int extraGap = boundaries == 0 ? 0 : std::min(kPreferredTabGap - kTabGap,
++            std::max(0, remaining - allExtra) / boundaries);
++    const int gap = kTabGap + extraGap;
++    remaining -= extraGap * boundaries;
++    std::stable_sort(extraWidths.begin(), extraWidths.end(),
++                     [](const auto& a, const auto& b) { return a.first < b.first; });
++    QHash<QString, int> appExtra;
++    int visibleRemaining = static_cast<int>(extraWidths.size());
++    for (const auto& [desired, id] : extraWidths) {
++        const int given = std::min(desired, remaining / visibleRemaining);
++        appExtra.insert(id, given);
++        remaining -= given;
++        --visibleRemaining;
++    }
++
++    QWidget* desktopChip = mDesktopTab->parentWidget();
++    desktopChip->setGeometry(0, 0, homeWidth, stripHeight);
++    mDesktopTab->setGeometry(0, 0, homeWidth, stripHeight);
++    setTabLabel(mDesktopTab, tr("桌面"), homeWidth);
++    desktopChip->setVisible(homeWidth > 0);
++    int x = homeWidth;
++    mOverflowAppTabs.clear();
++    for (const auto& tab : mAppTabs) {
++        auto& item = mAppTabWidgets[tab.id];
++        if (!visible.contains(tab.id)) {
++            item.chip->hide();
++            mOverflowAppTabs.push_back(tab.id);
++            continue;
++        }
++        const int tabWidth = minimum(tab) + appExtra.value(tab.id);
++        const int closeWidth = tab.closeable ? kAppTabCloseWidth : 0;
++        const int bodyWidth = tabWidth - closeWidth;
++        x += gap;
++        item.chip->setGeometry(x, 0, tabWidth, stripHeight);
++        item.activate->setGeometry(0, 0, bodyWidth, stripHeight);
++        item.close->setGeometry(bodyWidth, 0, closeWidth, stripHeight);
++        setTabLabel(item.activate, tab.title.isEmpty() ? tr("应用") : tab.title,
++                    bodyWidth);
++        item.chip->show();
++        x += tabWidth;
++    }
++    const bool showOverflow = !mOverflowAppTabs.isEmpty() &&
++                              available >= kOverflowWidth;
++    if (showOverflow) {
++        if (x > 0) {
++            x += gap;
++        }
++        mAppTabsOverflow->setGeometry(x, 0, kOverflowWidth, stripHeight);
++        x += kOverflowWidth;
++    }
++    mAppTabsOverflow->setVisible(showOverflow);
++    if (!showOverflow) {
++        mAppTabsMenu->hide();
++    }
++    mAppTabControls->setGeometry(0, kTabTop, x, stripHeight);
++    const int titleLeft = std::min(area, x + namePadding);
++    const int titleWidth = std::max(0, area - titleLeft - namePadding);
++    mTitle->setGeometry(titleLeft, 0, titleWidth, kHeight);
++    const auto shown = shownInstanceName(nameMetrics, mInstanceTitle, titleWidth);
++    mTitle->setText(shown);
++    mTitle->setToolTip(shown == mInstanceTitle ? QString()
++                                             : appTabToolTip(mInstanceTitle));
++    updateAppTabAvailability();
++    if (ownedFocus && (!focused->isVisibleTo(this) || !focused->isEnabled())) {
++        focusAppTabs();
++    }
++}
++
++QRect LeanTitleBar::appTabClientRect() const {
++    if (!mAppTabControls || !mAppTabControls->isVisibleTo(this)) {
++        return {};
++    }
++    return mAppTabControls->geometry().translated(mTitleArea->pos());
++}
++
++void LeanTitleBar::activateAppTab(const QString& id) {
++    if (mButtonsEnabled && !mBootCovered &&
++        (id.isEmpty() ? mDesktopTab->isEnabled()
++                      : mAppTabsEnabled && mAppTabWidgets.contains(id))) {
++        emit appTabActivated(id);
++    }
++}
++
++void LeanTitleBar::closeAppTab(const QString& id) {
++    const auto found = mAppTabWidgets.constFind(id);
++    if (mButtonsEnabled && !mBootCovered && mAppTabsEnabled &&
++        found != mAppTabWidgets.cend() && !found->close->isHidden()) {
++        emit appTabClosed(id);
++    }
++}
++
++void LeanTitleBar::showAppTabOverflow() {
++    if (!mAppTabsOverflow->isEnabled() || mOverflowAppTabs.isEmpty()) {
++        return;
++    }
++    mAppTabsMenu->clear();
++    mCloseAppTabsMenu->clear();
++    for (const auto& tab : mAppTabs) {
++        if (!mOverflowAppTabs.contains(tab.id)) {
++            continue;
++        }
++        const QString text = literalMenuText(tab.title.isEmpty() ? tr("应用") : tab.title);
++        const QIcon icon = tab.icon.isNull() ? mAppTabFallback : tab.icon;
++        auto* action = mAppTabsMenu->addAction(icon, text, this,
++                        [this, id = tab.id] { activateAppTab(id); });
++        if (tab.id == mActiveAppTabId) {
++            action->setCheckable(true);
++            action->setChecked(true);
++        }
++    }
++    for (const auto& tab : mAppTabs) {
++        if (!tab.closeable || !mOverflowAppTabs.contains(tab.id)) {
++            continue;
++        }
++        mCloseAppTabsMenu->addAction(
++                literalMenuText(tab.title.isEmpty() ? tr("应用") : tab.title),
++                this, [this, id = tab.id] { closeAppTab(id); });
++    }
++    if (!mCloseAppTabsMenu->isEmpty()) {
++        mAppTabsMenu->addSeparator();
++        mAppTabsMenu->addMenu(mCloseAppTabsMenu);
++    }
++    mAppTabsMenu->popup(mAppTabsOverflow->mapToGlobal(
++            QPoint(0, mAppTabsOverflow->height())));
++}
++
++QList<QPushButton*> LeanTitleBar::appTabFocusOrder() const {
++    QList<QPushButton*> order;
++    order.push_back(mDesktopTab);
++    for (const auto& tab : mAppTabs) {
++        const auto item = mAppTabWidgets.value(tab.id);
++        order.push_back(item.activate);
++        order.push_back(item.close);
++    }
++    order.push_back(mAppTabsOverflow);
++    order.removeIf([this](QPushButton* button) {
++        return !button || !button->isVisibleTo(this) || !button->isEnabled();
++    });
++    return order;
++}
++
++void LeanTitleBar::focusAppTabs() {
++    const auto order = appTabFocusOrder();
++    const auto active = mAppTabWidgets.value(mActiveAppTabId).activate;
++    if (active && order.contains(active)) {
++        active->setFocus(Qt::ShortcutFocusReason);
++    } else if (!order.isEmpty()) {
++        order.front()->setFocus(Qt::ShortcutFocusReason);
++    } else {
++        mWindow->setFocus(Qt::ShortcutFocusReason);
++    }
++}
++
+ int LeanTitleBar::buttonsLeft() const {
+     // The first button shown; back or home may be hidden for some AVDs.
+     for (QWidget* widget : {static_cast<QWidget*>(mKeymap),
+@@ -348,6 +943,7 @@ void LeanTitleBar::updateGuestButtons() {
+         mVolume->setEnabled(enabled && mVolumeAvailable);
+     }
+     mRotate->setEnabled(enabled && mRotateAvailable);
++    updateAppTabAvailability();
+ }
+ 
+ void LeanTitleBar::setVolumeAvailable(bool available, const QString& reason) {
+@@ -414,6 +1010,52 @@ void LeanTitleBar::setMaximizeButtonMouse(bool hot, bool down) {
+ }
+ 
+ bool LeanTitleBar::eventFilter(QObject* watched, QEvent* event) {
++    if (watched == mTitleArea && event->type() == QEvent::Resize && mClose) {
++        layoutAppTabs();
++    }
++    if ((watched == mKeymap || watched == mVolume || watched == mRotate ||
++         watched == mBack || watched == mHome) &&
++        (event->type() == QEvent::Hide || event->type() == QEvent::Show)) {
++        updateAppTabRoom();
++        updateAppTabAvailability();
++    }
++    if (mTitleArea && event->type() == QEvent::KeyPress &&
++        watched->property("leanAppControl").toBool()) {
++        auto* key = static_cast<QKeyEvent*>(event);
++        if (key->key() == Qt::Key_Escape ||
++            (key->key() == Qt::Key_T && key->modifiers() ==
++                     (Qt::ControlModifier | Qt::AltModifier))) {
++            mWindow->setFocus(Qt::ShortcutFocusReason);
++            return true;
++        }
++        const auto order = appTabFocusOrder();
++        const auto current = order.indexOf(static_cast<QPushButton*>(watched));
++        if (current >= 0) {
++            switch (key->key()) {
++                case Qt::Key_Tab:
++                case Qt::Key_Backtab:
++                case Qt::Key_Left:
++                case Qt::Key_Right: {
++                    const bool backwards = key->key() == Qt::Key_Left ||
++                                           key->key() == Qt::Key_Backtab ||
++                                           key->modifiers().testFlag(Qt::ShiftModifier);
++                    const auto next = (current + order.size() + (backwards ? -1 : 1)) %
++                                      order.size();
++                    order[next]->setFocus(backwards ? Qt::BacktabFocusReason
++                                                    : Qt::TabFocusReason);
++                    return true;
++                }
++                case Qt::Key_Return:
++                case Qt::Key_Enter:
++                    if (!key->isAutoRepeat()) {
++                        order[current]->click();
++                    }
++                    return true;
++                default:
++                    break;
++            }
++        }
++    }
+     if (watched == mClose) {
+         const QEvent::Type type = event->type();
+         if (type == QEvent::Enter || type == QEvent::Leave ||
+@@ -447,17 +1089,34 @@ bool LeanTitleBar::eventFilter(QObject* watched, QEvent* event) {
+ 
+ void LeanTitleBar::resizeEvent(QResizeEvent* event) {
+     QWidget::resizeEvent(event);
+-    updateTitle();
++    if (mTitleArea) {
++        updateAppTabRoom();
++        layoutAppTabs();
++    } else {
++        updateTitle();
++    }
+ }
+ 
+ void LeanTitleBar::updateTitle() {
+-    const QString title = mWindow->windowTitle();
+-    const QString shown = mTitle->fontMetrics().elidedText(
+-            title, Qt::ElideRight, std::max(0, mTitle->width()));
+-    if (mTitle->text() != shown) {
+-        mTitle->setText(shown);
++    if (!mTitleArea) {
++        const QString title = mWindow->windowTitle();
++        const QString shown = mTitle->fontMetrics().elidedText(
++                title, Qt::ElideRight, std::max(0, mTitle->width()));
++        if (mTitle->text() != shown) {
++            mTitle->setText(shown);
++        }
++        mTitle->setToolTip(shown == title ? QString() : title);
++        return;
+     }
+-    mTitle->setToolTip(shown == title ? QString() : title);
++    mInstanceTitle = mWindow->windowTitle();
++    mTitle->setAccessibleName(mInstanceTitle);
++    const auto& deviceTitle = mInstanceTitle;
++    const auto name = deviceTitle.isEmpty()
++            ? tr("桌面") : tr("桌面：%1").arg(deviceTitle);
++    mDesktopTab->setAccessibleName(name);
++    mDesktopTab->setToolTip(appTabToolTip(
++            QStringLiteral("%1 (%2)").arg(name, QLatin1String(kAppTabsShortcut))));
++    layoutAppTabs();
+ }
+ 
+ void LeanTitleBar::updateIcon() {
+@@ -465,6 +1124,14 @@ void LeanTitleBar::updateIcon() {
+     if (icon.isNull()) {
+         icon = QApplication::windowIcon();
+     }
+-    mIcon->setPixmap(icon.pixmap(QSize(kWindowIconSize, kWindowIconSize),
+-                                 devicePixelRatioF()));
++    if (!mTitleArea) {
++        mIcon->setPixmap(icon.pixmap(QSize(kWindowIconSize, kWindowIconSize),
++                                     devicePixelRatioF()));
++        return;
++    }
++    if (icon.isNull()) {
++        icon = QIcon(QLatin1String(tb::palette(mDark).iconSet) + QStringLiteral("home"));
++    }
++    mDesktopTab->setIcon(icon);
++    layoutAppTabs();
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+index 01a95fef2eebd0a8e743687d72020967ae905b9d..a785ce89ffb95511003717ac92f7539db2fb7196 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+@@ -13,6 +13,10 @@
+ // limitations under the License.
+ #pragma once
+ 
++#include <QHash>
++#include <QIcon>
++#include <QList>
++#include <QRect>
+ #include <QString>
+ #include <QWidget>
+ 
+@@ -21,11 +25,13 @@
+ class QEvent;
+ class QFrame;
+ class QLabel;
++class QMenu;
+ class QPushButton;
+ class QResizeEvent;
++class QShortcut;
+ 
+ // The title bar the lean window draws itself (ModAVD#58), at the top of the
+-// emulator window: the window's icon and title on the left, then volume while
++// emulator window: the window icon and title on the left, then volume while
+ // the emulator plays sound (ModAVD#226), rotate (ModAVD#225), back,
+ // home, a divider, minimize, maximize / restore (ModAVD#185) and close on the
+ // right (lean_title_bar::items()). It shows the title and icon of the window
+@@ -53,6 +59,31 @@ public:
+     void setButtonsEnabled(bool enabled);
+     void setBootCovered(bool covered);
+ 
++    // Only the Fishtank entry point opts in. Without this, keep the original
++    // instance title and native caption, with no tab controls or shortcuts.
++    void enableAppTabs();
++
++    // Task IDs are opaque and specific to this emulator instance. An empty
++    // active ID selects the fixed Android Home tab; an unmatched ID selects
++    // nothing. The app list must not contain the Home tab.
++    struct AppTab {
++        QString id;
++        QString title;
++        QIcon icon;
++        bool closeable = true;
++    };
++    void setAppTabs(const QList<AppTab>& tabs, const QString& activeId);
++    void setAppTabsEnabled(bool enabled);
++    // Interactive part of the tab strip, relative to this widget. The empty
++    // area beside it remains native window caption.
++    QRect appTabClientRect() const;
++
++signals:
++    void appTabActivated(const QString& id);
++    void appTabClosed(const QString& id);
++
++public:
++
+     QPushButton* keymapButton() const { return mKeymap; }
+     // Null without sound.
+     QPushButton* volumeButton() const { return mVolume; }
+@@ -95,10 +126,40 @@ private:
+     void updateGuestButtons();
+     void updateTitle();
+     void updateIcon();
++    QPushButton* addAppTabButton(QWidget* parent, bool checkable);
++    void updateAppTabAvailability();
++    void updateAppTabRoom();
++    void layoutAppTabs();
++    void activateAppTab(const QString& id);
++    void closeAppTab(const QString& id);
++    void showAppTabOverflow();
++    QList<QPushButton*> appTabFocusOrder() const;
++    void focusAppTabs();
++
++    struct AppTabWidgets {
++        QWidget* chip = nullptr;
++        QPushButton* activate = nullptr;
++        QPushButton* close = nullptr;
++    };
+ 
+     QWidget* mWindow;
+     QLabel* mIcon = nullptr;
+     QLabel* mTitle = nullptr;
++    QWidget* mTitleArea = nullptr;
++    QWidget* mAppTabControls = nullptr;
++    QPushButton* mDesktopTab = nullptr;
++    QPushButton* mAppTabsOverflow = nullptr;
++    QMenu* mAppTabsMenu = nullptr;
++    QMenu* mCloseAppTabsMenu = nullptr;
++    QShortcut* mAppTabShortcut = nullptr;
++    QList<AppTab> mAppTabs;
++    QList<QString> mOverflowAppTabs;
++    QHash<QString, AppTabWidgets> mAppTabWidgets;
++    QIcon mAppTabFallback;
++    QString mInstanceTitle;
++    QString mActiveAppTabId = QStringLiteral("unavailable");
++    bool mAppTabsEnabled = false;
++    bool mDesktopAvailable = false;
+     QPushButton* mKeymap = nullptr;
+     QPushButton* mVolume = nullptr;
+     bool mVolumeAvailable = true;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.cpp
+index 8522485daa33c1234e4d40a7310b7e24331719b1..2943f1dd2edf7efb80f0a195d0d855d8070ded40 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.cpp
+@@ -270,7 +270,8 @@ bool WindowsLeanFrame::handleMessage(void* message, qintptr* result) {
+                     maximized ? 0 : devicePixels(g.scale, kTopBorder),
+                     maximized ? 0 : devicePixels(g.scale, kCorner),
+                     g.maxButtonLeft,
+-                    g.maxButtonRight};
++                    g.maxButtonRight,
++                    g.appTabs};
+             const lw::Hit hit =
+                     lw::hitTest(layout, GET_X_LPARAM(msg->lParam) - visible.left,
+                                 GET_Y_LPARAM(msg->lParam) - visible.top);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.h
+index feb2251faee11f361020be5742a051d4b0f47ecf..0eeda0ac29503c8f15648d387b5c19dde353b7fa 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.h
+@@ -45,6 +45,7 @@ public:
+         // button is an ordinary client one, while the two are equal.
+         int maxButtonLeft = 0;
+         int maxButtonRight = 0;
++        android::lean_window::Rect appTabs = {};
+         // The guest screen's width / height; 0 while it is not known.
+         double guestAspect = 0;
+         // The smallest guest screen, in device pixels.
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/lean-window-frame.h b/android/android-ui/modules/aemu-ui-window/include/android/lean-window-frame.h
+index 8304b2b319b92811006d0d60fcace7609e8c294d..e7770d16e30c2d366f5eb9754d66819056e18f41 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/lean-window-frame.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/lean-window-frame.h
+@@ -73,12 +73,15 @@ struct Layout {
+     // the title bar, inside the buttons; none while the two are equal.
+     int maxButtonLeft = 0;
+     int maxButtonRight = 0;
++    // Interactive app tabs on the left of the caption. A half-open rectangle
++    // in device pixels, empty when the title bar has no tabs.
++    Rect appTabs = {};
+ };
+ 
+ // What is under the point (x, y) of the window: a resize band, the part of the
+ // title bar that moves the window, the maximize / restore button, or the
+-// client (the other buttons, the guest screen). The buttons stay clickable
+-// except in the bands of the corners and along the right edge.
++// client (the other buttons, the app tabs, the guest screen). The app tabs
++// never override native resize bands; the window buttons keep their hit zones.
+ Hit hitTest(const Layout& layout, int x, int y);
+ 
+ // The maximize / restore button (ModAVD#185) shows what a click does: maximize
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/lean-window-frame.cpp b/android/android-ui/modules/aemu-ui-window/src/android/lean-window-frame.cpp
+index 374d5f0366e6da2310f9d6563ab6accb188641c7..397a61953b2bee51ea01db9e6b46c3647c6af1fa 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/lean-window-frame.cpp
++++ b/android/android-ui/modules/aemu-ui-window/src/android/lean-window-frame.cpp
+@@ -66,7 +66,14 @@ Hit hitTest(const Layout& l, int x, int y) {
+                        : (nearBottom ? Hit::BottomRight : Hit::Right);
+     }
+     if (y < l.titleHeight) {
+-        return x >= l.buttonsLeft ? buttonAt(l, x) : Hit::Caption;
++        if (x >= l.buttonsLeft) {
++            return buttonAt(l, x);
++        }
++        const Rect& tabs = l.appTabs;
++        return x >= tabs.left && x < tabs.right &&
++                       y >= tabs.top && y < tabs.bottom
++                       ? Hit::Client
++                       : Hit::Caption;
+     }
+     return Hit::Client;
+ }
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/lean-window-frame_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/lean-window-frame_unittest.cpp
+index e7d622bc6fe9a3e5088523e70c85a78ed70c54f5..329af621e69b7bad364eae63ccbd836db6d56f04 100644
+--- a/android/android-ui/modules/aemu-ui-window/test/android/lean-window-frame_unittest.cpp
++++ b/android/android-ui/modules/aemu-ui-window/test/android/lean-window-frame_unittest.cpp
+@@ -42,6 +42,36 @@ TEST(LeanWindowFrame, HitTestTitleBar) {
+     EXPECT_EQ(at(100, 32), Hit::Client);        // guest screen below
+ }
+ 
++TEST(LeanWindowFrame, AppTabsAreClientButBlankCaptionAndResizeStayNative) {
++    auto l = kLayout;
++    l.appTabs = {10, 4, 290, 32};
++    l.maxButtonLeft = 630;
++    l.maxButtonRight = 670;
++    EXPECT_EQ(lw::hitTest(l, 9, 16), Hit::Caption);
++    EXPECT_EQ(lw::hitTest(l, 10, 16), Hit::Client);  // fixed Home
++    EXPECT_EQ(lw::hitTest(l, 289, 16), Hit::Client);  // close/overflow
++    EXPECT_EQ(lw::hitTest(l, 290, 16), Hit::Caption);  // drag and double-click
++    EXPECT_EQ(lw::hitTest(l, 21, 3), Hit::Top);
++    EXPECT_EQ(lw::hitTest(l, 11, 3), Hit::TopLeft);
++    EXPECT_EQ(lw::hitTest(l, 4, 16), Hit::Left);
++    EXPECT_EQ(lw::hitTest(l, 635, 16), Hit::MaxButton);
++    EXPECT_EQ(lw::hitTest(l, 719, 16), Hit::Right);
++}
++
++TEST(LeanWindowFrame, AppTabsAtFractionalDpiAndMaximized) {
++    lw::Layout l = {1080, 1968, 48, 827, 8, 6, 24,
++                    946, 1005, {15, 6, 435, 48}};
++    EXPECT_EQ(lw::hitTest(l, 15, 6), Hit::Client);
++    EXPECT_EQ(lw::hitTest(l, 434, 47), Hit::Client);
++    EXPECT_EQ(lw::hitTest(l, 435, 47), Hit::Caption);
++    EXPECT_EQ(lw::hitTest(l, 250, 5), Hit::Top);
++    EXPECT_EQ(lw::hitTest(l, 950, 6), Hit::MaxButton);
++    l.border = l.topBorder = l.corner = 0;
++    EXPECT_EQ(lw::hitTest(l, 250, 5), Hit::Caption);
++    EXPECT_EQ(lw::hitTest(l, 250, 6), Hit::Client);
++    EXPECT_EQ(lw::hitTest(l, 950, 0), Hit::MaxButton);
++}
++
+ TEST(LeanWindowFrame, HitTestGuestScreen) {
+     EXPECT_EQ(at(360, 600), Hit::Client);
+     EXPECT_EQ(at(5, 600), Hit::Client);
