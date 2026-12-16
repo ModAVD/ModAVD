@@ -1,4 +1,4 @@
-From 81aa2f6fca8bd961d880864aa630864b5d6937e0 Mon Sep 17 00:00:00 2001
+From abd201119385edd15a01645d4a01893caff74445 Mon Sep 17 00:00:00 2001
 From: ClozyA <133191303+ClozyA@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 08:54:11 +0800
 Subject: [PATCH] =?UTF-8?q?fishtank:=20=E5=BC=95=E6=93=8E=E9=80=80?=
@@ -9,20 +9,22 @@ Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
 通过管理器（modavd stop 等）关闭带窗口的新引擎实例时，窗口程序没有
-走 SafeShutdown，既未监听引擎进程退出，也未处理 gRPC 画面流断开，
-导致引擎退出后窗口仍在 Qt 事件循环里空等，直到管理器等满 10 秒按
-PID 强杀；此外，窗口析构期还有多处阻塞在已断开的 gRPC 通道上，会
-把退出拖过 10 秒。
+走 SafeShutdown，既未监听引擎进程退出，窗口析构期又有多处阻塞在已
+断开的 gRPC 通道上，导致引擎退出后窗口程序无法及时自行退出，直到
+管理器等满 10 秒按 PID 强杀。
 
 改动：
 - 新增 EngineExitWatcher：在确认 gRPC 通道连通之前按发现文件
   pid_<PID>.ini 打开引擎进程句柄（Windows 用 OpenProcess(SYNCHRONIZE)
   加 WaitForMultipleObjects，POSIX 轮询 kill(pid, 0)），引擎进程一
   退出即通知界面线程退出；窗口销毁前通过清理回调停止并回收监听线程。
-- 为 SharedStreamEmulator 增加可选的流断开回调：引擎侧结束画面流且
-  非客户端主动 stopStream() 时，在独立窗口模式下触发既有的
-  mEngineExitTimer / pollEngineExit() 探活作为无 PID 句柄时的回退，
-  避免引擎仍在运行时因流异常误关窗口。
+- 新增 DecoupledExitPolicy 仲裁独立窗口的两条退出路径：
+  - 非主动退出路径只认 EngineExitWatcher 确认的进程退出，绝不因画
+    面断流或 gRPC 通道短暂不通启动定时探活或误关活引擎的窗口；拿不
+    到进程句柄时也不凭通道状态猜死，保留管理器原有兜底。
+  - 用户主动关机（SafeShutdown）继续保留原有 gRPC 通道探活兜底；
+    无论进程先退出还是通道探活先达到阈值，都保证只退出一次并停止
+    定时器。
 - 窗口收到引擎退出通知后走干净退出路径：向主循环投递 kEventQuit，
   主循环结束后跳过 shouldClose() 快照询问弹窗、跳过向已退出引擎查
   询多屏配置的 saveMultidisplayToConfig()、关闭活动模态框，并在窗口
@@ -41,31 +43,33 @@ PID 强杀；此外，窗口析构期还有多处阻塞在已断开的 gRPC 通�
     例，避免静态析构顺序不确定导致退出滞留。
 
 Refs ModAVD/ModAVD#598
-
-Change-Id: I3a47617d74d23cc4d8c0b9b6a11284e5aba49386
 ---
- .../android-ui/apps/fishtank/CMakeLists.txt   |  13 +-
- .../apps/fishtank/agents/engine_watcher.cpp   | 218 ++++++++++++++++++
- .../apps/fishtank/agents/engine_watcher.h     |  45 ++++
- .../agents/engine_watcher_unittest.cpp        | 206 +++++++++++++++++
+ .../android-ui/apps/fishtank/CMakeLists.txt   |  16 +-
+ .../apps/fishtank/agents/engine_watcher.cpp   | 218 ++++++++++++++
+ .../apps/fishtank/agents/engine_watcher.h     |  45 +++
+ .../agents/engine_watcher_unittest.cpp        | 275 ++++++++++++++++++
  android/android-ui/apps/fishtank/main.cpp     |  19 ++
  .../grpc-telephony-controller.cpp             |   3 +
  .../extended-pages/telephony-controller.cpp   |   6 +
  .../qt/extended-pages/telephony-controller.h  |   4 +
  .../skin/qt/extended-pages/telephony-page.cpp |   4 +-
- .../android/skin/qt/SharedStreamEmulator.cpp  |  12 +
- .../android/skin/qt/SharedStreamEmulator.h    |   6 +
+ .../android/skin/qt/SharedStreamEmulator.cpp  |   4 +
  .../android/skin/qt/emulator-container.cpp    |   9 +
- .../android/skin/qt/emulator-qt-window.cpp    | 106 +++++++--
- .../src/android/skin/qt/emulator-qt-window.h  |  15 +-
- .../test/SharedStreamEmulatorTest.cpp         |  48 +++-
- 15 files changed, 695 insertions(+), 19 deletions(-)
+ .../android/skin/qt/emulator-qt-window.cpp    | 113 +++++--
+ .../src/android/skin/qt/emulator-qt-window.h  |  13 +-
+ .../test/SharedStreamEmulatorTest.cpp         |  34 ++-
+ .../modules/aemu-ui-window/CMakeLists.txt     |   3 +-
+ .../include/android/decoupled-exit-policy.h   | 113 +++++++
+ .../decoupled-exit-policy_unittest.cpp        | 134 +++++++++
+ 17 files changed, 987 insertions(+), 26 deletions(-)
  create mode 100644 android/android-ui/apps/fishtank/agents/engine_watcher.cpp
  create mode 100644 android/android-ui/apps/fishtank/agents/engine_watcher.h
  create mode 100644 android/android-ui/apps/fishtank/agents/engine_watcher_unittest.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-window/include/android/decoupled-exit-policy.h
+ create mode 100644 android/android-ui/modules/aemu-ui-window/test/android/decoupled-exit-policy_unittest.cpp
 
 diff --git a/android/android-ui/apps/fishtank/CMakeLists.txt b/android/android-ui/apps/fishtank/CMakeLists.txt
-index d3628fdb..60e1ae2d 100644
+index d3628fdb..49506986 100644
 --- a/android/android-ui/apps/fishtank/CMakeLists.txt
 +++ b/android/android-ui/apps/fishtank/CMakeLists.txt
 @@ -61,6 +61,11 @@ target_include_directories(
@@ -90,7 +94,7 @@ index d3628fdb..60e1ae2d 100644
            aemu-ui-qt
            aemu-ui-qt-base
            android-emu
-@@ -380,6 +386,11 @@ foreach(qt_dep ${QT5_SHARED_DEPENDENCIES} ${QT5_WEBENGINE_SHARED_DEPENDENCIES})
+@@ -380,6 +386,14 @@ foreach(qt_dep ${QT5_SHARED_DEPENDENCIES} ${QT5_WEBENGINE_SHARED_DEPENDENCIES})
    endif()
  endforeach()
  
@@ -98,6 +102,9 @@ index d3628fdb..60e1ae2d 100644
 +  TARGET fishtank-engine-watcher_unittest
 +  SRC agents/engine_watcher_unittest.cpp
 +  DEPS fishtank-engine-watcher gmock_main)
++target_include_directories(
++  fishtank-engine-watcher_unittest
++  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../modules/aemu-ui-window/include)
 +
  android_add_test(
    TARGET fishtank-ime_unittest
@@ -379,20 +386,23 @@ index 00000000..89d20761
 +}  // namespace android::fishtank
 diff --git a/android/android-ui/apps/fishtank/agents/engine_watcher_unittest.cpp b/android/android-ui/apps/fishtank/agents/engine_watcher_unittest.cpp
 new file mode 100644
-index 00000000..d5febef2
+index 00000000..ece1807b
 --- /dev/null
 +++ b/android/android-ui/apps/fishtank/agents/engine_watcher_unittest.cpp
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,275 @@
 +// Copyright 2026 ClozyA
 +// SPDX-License-Identifier: Apache-2.0
 +
 +#include "engine_watcher.h"
++
++#include "android/decoupled-exit-policy.h"
 +
 +#include <gtest/gtest.h>
 +
 +#include <atomic>
 +#include <chrono>
 +#include <future>
++#include <mutex>
 +#include <string>
 +
 +#ifdef _WIN32
@@ -587,6 +597,72 @@ index 00000000..d5febef2
 +    EXPECT_EQ(0, calls.load());
 +}
 +
++TEST(EngineWatcherTest,
++     LiveProcessDisconnectRecoveryAndOutageDoNotQuitUntilProcessExits) {
++    ChildProcess child;
++    ASSERT_TRUE(child.start());
++
++    auto watcher = EngineExitWatcher::open(
++            "C:\\avd\\running\\pid_" + std::to_string(child.pid()) + ".ini");
++    ASSERT_NE(nullptr, watcher);
++
++    std::mutex policyMutex;
++    android::DecoupledExitPolicy policy(/*downPollsToQuit=*/10);
++    std::atomic<int> quitCalls{0};
++    std::promise<void> exited;
++    auto future = exited.get_future();
++
++    watcher->start([&] {
++        std::lock_guard<std::mutex> lock(policyMutex);
++        if (policy.onProcessExited() !=
++            android::DecoupledExitPolicy::Action::None) {
++            if (++quitCalls == 1) {
++                exited.set_value();
++            }
++        }
++    });
++
++    // While the engine process is alive: stream disconnects, channel fails for
++    // more than 5 s (simulated 12 polls), recovers to READY/IDLE, then fails
++    // again for more than 5 s without any new disconnect callback.
++    {
++        std::lock_guard<std::mutex> lock(policyMutex);
++        EXPECT_EQ(android::DecoupledExitPolicy::Action::None,
++                  policy.onStreamDisconnected());
++        EXPECT_FALSE(policy.pollTimerRunning());
++        for (int i = 0; i < 12; ++i) {
++            EXPECT_EQ(android::DecoupledExitPolicy::Action::None,
++                      policy.onChannelPoll(false));
++        }
++        EXPECT_EQ(android::DecoupledExitPolicy::Action::None,
++                  policy.onChannelPoll(true));
++        for (int i = 0; i < 12; ++i) {
++            EXPECT_EQ(android::DecoupledExitPolicy::Action::None,
++                      policy.onChannelPoll(false));
++        }
++        EXPECT_FALSE(policy.pollTimerRunning());
++        EXPECT_FALSE(policy.quitTriggered());
++    }
++    EXPECT_EQ(std::future_status::timeout,
++              future.wait_for(std::chrono::milliseconds(150)));
++    EXPECT_EQ(0, quitCalls.load());
++
++    // Only once the engine process truly exits does the window quit once.
++    child.killAndWait();
++    ASSERT_EQ(std::future_status::ready,
++              future.wait_for(std::chrono::seconds(5)));
++    watcher->stop();
++    EXPECT_EQ(1, quitCalls.load());
++
++    // Duplicate notifications after exit do not trigger a second quit.
++    {
++        std::lock_guard<std::mutex> lock(policyMutex);
++        EXPECT_EQ(android::DecoupledExitPolicy::Action::None,
++                  policy.onProcessExited());
++    }
++    EXPECT_EQ(1, quitCalls.load());
++}
++
 +}  // namespace
 +}  // namespace android::fishtank
 diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
@@ -704,22 +780,10 @@ index 2615dfb5..67e79779 100644
  
  void TelephonyPage::showEvent(QShowEvent* event) {
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
-index dfd1f33a..7ee79464 100644
+index dfd1f33a..ae6c24cd 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
-@@ -64,6 +64,11 @@ size_t SharedStreamEmulator::rgb888BufferSize(int width, int height) {
-     return size <= std::numeric_limits<size_t>::max() ? size : 0;
- }
- 
-+void SharedStreamEmulator::setStreamClosedCallback(
-+        StreamClosedCallback callback) {
-+    mStreamClosedCallback = std::move(callback);
-+}
-+
- void SharedStreamEmulator::startStream() {
-     if (mIsStreaming) {
-         return;
-@@ -80,6 +85,8 @@ void SharedStreamEmulator::startStream() {
+@@ -80,6 +80,8 @@ void SharedStreamEmulator::startStream() {
  
  void SharedStreamEmulator::stopStream() {
      if (!mIsStreaming) {
@@ -728,7 +792,7 @@ index dfd1f33a..7ee79464 100644
          return;
      }
  
-@@ -91,6 +98,8 @@ void SharedStreamEmulator::stopStream() {
+@@ -91,6 +93,8 @@ void SharedStreamEmulator::stopStream() {
      if (mStreamThread.joinable()) {
          mStreamThread.join();
      }
@@ -737,45 +801,6 @@ index dfd1f33a..7ee79464 100644
  }
  
  void SharedStreamEmulator::streamLoop() {
-@@ -127,4 +136,7 @@ void SharedStreamEmulator::streamLoop() {
-                    << status.error_code()
-                    << ", msg: " << status.error_message();
-     }
-+    if (mIsStreaming && mStreamClosedCallback) {
-+        mStreamClosedCallback();
-+    }
- }
-diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
-index 2d7760e8..530c43b3 100644
---- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
-+++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
-@@ -72,6 +72,7 @@ public:
-      */
-     using FrameCallback =
-             std::function<void(const android::emulation::control::Image*)>;
-+    using StreamClosedCallback = std::function<void()>;
- 
-     /**
-      * @brief Constructs a SharedStreamEmulator object.
-@@ -107,6 +108,10 @@ public:
-     SharedStreamEmulator(SharedStreamEmulator&&) = delete;
-     SharedStreamEmulator& operator=(SharedStreamEmulator&&) = delete;
- 
-+    // Sets a callback invoked on the stream thread if the stream finishes while
-+    // still active (i.e. not stopped by stopStream()). Set before startStream().
-+    void setStreamClosedCallback(StreamClosedCallback callback);
-+
-     /**
-      * @brief Starts the gRPC stream on a background thread.
-      *
-@@ -131,6 +136,7 @@ private:
-     std::string mHandle;
-     StreamTransport mTransport;
-     FrameCallback mFrameCallback;
-+    StreamClosedCallback mStreamClosedCallback;
- 
-     // We use a pimpl-like approach for the gRPC stub to avoid including
-     // heavy headers in this header.
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
 index 64a64209..cf333fa1 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
@@ -797,10 +822,27 @@ index 64a64209..cf333fa1 100644
      // from qt: we could get closeEvent directly from host windowing
      // framework. Once Qt quits, the tool window may be gone already; see
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index d5cee137..c0525f14 100644
+index d5cee137..33549e18 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-@@ -1296,6 +1296,13 @@ EmulatorQtWindow::~EmulatorQtWindow() {
+@@ -34,6 +34,7 @@
+ #include "android/emulation/control/globals_agent.h"
+ #include "android/emulation/control/user_event_agent.h"
+ #include "android/emulation/control/utils/EmulatorGrcpClient.h"
++#include "android/decoupled-exit-policy.h"
+ #include "android/emulator-safe-shutdown.h"
+ #include "android/emulator-window.h"
+ #include "android/hw-sensors.h"
+@@ -822,6 +823,8 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+                                        SLOT(slot_adbPushCanceled()));
+                   }),
+       mStartedAdbStopProcess(false),
++      mDecoupledExitPolicy(std::make_unique<android::DecoupledExitPolicy>(
++              kEngineDownPollsToQuit)),
+       mHaveBeenFrameless(false) {
+     qRegisterMetaType<QPainter::CompositionMode>();
+     qRegisterMetaType<SkinRotation>();
+@@ -1296,6 +1299,13 @@ EmulatorQtWindow::~EmulatorQtWindow() {
      // adb commands of the safe shutdown may still complete; they no longer
      // reach the window.
      mSafeShutdown->detach();
@@ -814,26 +856,27 @@ index d5cee137..c0525f14 100644
      if (mHostIme) {
          mHostIme->unsubscribe();
          mHostIme.reset();
-@@ -1459,6 +1466,10 @@ void EmulatorQtWindow::slot_gpuWarningMessageAccepted() {
+@@ -1459,6 +1469,10 @@ void EmulatorQtWindow::slot_gpuWarningMessageAccepted() {
  
  void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
      if (mKeymap) mKeymap->inputLost();
-+    if (isMainThreadRunning() && mEngineExited) {
++    if (isMainThreadRunning() && mDecoupledExitPolicy->engineExited()) {
 +        event->ignore();
 +        return;
 +    }
      // make sure to use the close button on tool window. Once Qt quits, the
      // tool window may be gone already; see slot_clearInstance.
      if (mToolWindow && !mToolWindow->isLeanToolbar() && isMainThreadRunning() &&
-@@ -1477,6 +1488,7 @@ void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
+@@ -1477,6 +1491,8 @@ void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
  
      const bool safeShutdownEnded =
              !isMainThreadRunning() && mSafeShutdown->inProgress();
-+    const bool engineExitedEnded = !isMainThreadRunning() && mEngineExited;
++    const bool engineExitedEnded =
++            !isMainThreadRunning() && mDecoupledExitPolicy->engineExited();
      if (safeShutdownEnded) {
          if (auto* modal = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
              modal->close();
-@@ -1493,10 +1505,16 @@ void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
+@@ -1493,10 +1509,16 @@ void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
          }
          mEngineExitTimer.stop();
          mSafeShutdown->stopped();
@@ -851,7 +894,7 @@ index d5cee137..c0525f14 100644
          event->ignore();
          return;
      }
-@@ -1514,7 +1532,9 @@ void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
+@@ -1514,7 +1536,9 @@ void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
              iter.second->setEnabled(false);
      }
  
@@ -862,9 +905,11 @@ index d5cee137..c0525f14 100644
  
      const bool alreadyClosed = mClosed;
      mClosed = true;
-@@ -1573,15 +1593,17 @@ void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
+@@ -1572,16 +1596,19 @@ void EmulatorQtWindow::closeEvent(QCloseEvent* event) {
+         mContainer.hide();
          mOverlay.hide();
          hide();
++        mDecoupledExitPolicy->markClosed();
          event->accept();
 -        if ((mHiddenForSafeShutdown || safeShutdownEnded) && !mClearedForQuit) {
 -            // The windows were hidden when the safe shutdown started, so this
@@ -889,33 +934,21 @@ index d5cee137..c0525f14 100644
              qApp->quit();
          }
      }
-@@ -2334,6 +2356,13 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
-             },
-             // 0 × 0 取当前方向的原图，窗口缩放只在客户端做。
-             0, 0, transport_type);
-+    if (isDecoupledClient()) {
-+        mStreamer->setStreamClosedCallback([this] {
-+            QMetaObject::invokeMethod(
-+                    this, [this] { onScreenshotStreamClosed(); },
-+                    Qt::QueuedConnection);
-+        });
-+    }
-     mStreamer->startStream();
- }
- 
-@@ -2345,7 +2374,7 @@ void EmulatorQtWindow::slot_updateGuestScreen(const QImage& frame) {
+@@ -2345,7 +2372,8 @@ void EmulatorQtWindow::slot_updateGuestScreen(const QImage& frame) {
  }
  
  void EmulatorQtWindow::show() {
 -    if (mClosed || mHiddenForSafeShutdown) {
-+    if (mClosed || mHiddenForSafeShutdown || mEngineExited) {
++    if (mClosed || mHiddenForSafeShutdown ||
++        mDecoupledExitPolicy->engineExited()) {
          return;
      }
      mContainer.show();
-@@ -2653,6 +2682,14 @@ void EmulatorQtWindow::slot_clearInstance() {
+@@ -2653,6 +2681,15 @@ void EmulatorQtWindow::slot_clearInstance() {
      // windows itself, after the tool window below is gone: the close events
      // must not read the tool window or quit again.
      mClearedForQuit = true;
++    mDecoupledExitPolicy->markClosed();
 +    mEngineExitTimer.stop();
 +    if (mEngineExitCleanup) {
 +        auto cleanup = std::move(mEngineExitCleanup);
@@ -927,26 +960,54 @@ index d5cee137..c0525f14 100644
  #ifndef __APPLE__
      if (mToolWindow) {
          delete mToolWindow;
-@@ -3102,7 +3139,7 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
+@@ -3102,7 +3139,8 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
                                         QRect rect,
                                         QSemaphore* semaphore) {
      QSemaphoreReleaser semReleaser(semaphore);
 -    if (mClosed || mHiddenForSafeShutdown) {
-+    if (mClosed || mHiddenForSafeShutdown || mEngineExited) {
++    if (mClosed || mHiddenForSafeShutdown ||
++        mDecoupledExitPolicy->engineExited()) {
          return;
      }
      if (getConsoleAgents()
-@@ -5349,8 +5386,47 @@ void EmulatorQtWindow::pollEngineExit() {
-         return;
+@@ -5324,6 +5362,10 @@ bool EmulatorQtWindow::safeShutdownInProgress() const {
+     return mSafeShutdown->inProgress();
+ }
+ 
++bool EmulatorQtWindow::engineExited() const {
++    return mDecoupledExitPolicy->engineExited();
++}
++
+ void EmulatorQtWindow::startSafeShutdown() {
+     mSafeShutdown->start();
+     // In decoupled client mode the engine runs in another process. The gRPC
+@@ -5331,8 +5373,8 @@ void EmulatorQtWindow::startSafeShutdown() {
+     // engine is gone and there is nothing left to wait for. The kill guard
+     // that start() armed stays as the timeout fallback.
+     const auto* opts = getConsoleAgents()->settings->android_cmdLineOptions();
+-    if (opts->fishtank && opts->fishtank[0]) {
+-        mEngineDownPolls = 0;
++    if (opts->fishtank && opts->fishtank[0] &&
++        mDecoupledExitPolicy->onSafeShutdownStarted()) {
+         mEngineExitTimer.start();
      }
-     mEngineExitTimer.stop();
--    dinfo("Safe toolbar shutdown: the emulator engine is gone; quitting");
--    queueQuitEvent();
-+    if (mSafeShutdown->inProgress()) {
+ }
+@@ -5341,16 +5383,45 @@ void EmulatorQtWindow::pollEngineExit() {
+     auto client = android::emulation::control::EmulatorGrpcClient::me();
+     // An idle channel is asked to connect, so the next poll sees whether the
+     // endpoint is still there.
+-    if (client && client->isChannelUp(/*tryConnect=*/true)) {
+-        mEngineDownPolls = 0;
++    const bool channelUp = client && client->isChannelUp(/*tryConnect=*/true);
++    bool stopTimer = false;
++    const auto action =
++            mDecoupledExitPolicy->onChannelPoll(channelUp, &stopTimer);
++    if (stopTimer) {
++        mEngineExitTimer.stop();
++    }
++    if (action == android::DecoupledExitPolicy::Action::QuitActiveShutdown) {
 +        dinfo("Safe toolbar shutdown: the emulator engine is gone; quitting");
 +        queueQuitEvent();
-+    } else {
-+        onEngineExited();
 +    }
 +}
 +
@@ -959,25 +1020,22 @@ index d5cee137..c0525f14 100644
 +            this, [this] { onEngineExited(); }, Qt::QueuedConnection);
 +}
 +
-+void EmulatorQtWindow::onScreenshotStreamClosed() {
-+    if (mClearedForQuit || mEngineExited || !isDecoupledClient()) {
-+        return;
-+    }
-+    // Fallback when no OS process handle is available: verify via the gRPC
-+    // channel that the engine is actually gone before quitting, so transient
-+    // stream errors while the engine is still running do not close the window.
-+    if (!mEngineExitTimer.isActive()) {
-+        mEngineDownPolls = 0;
-+        mEngineExitTimer.start();
-+    }
-+}
-+
 +void EmulatorQtWindow::onEngineExited() {
-+    if (mClearedForQuit || mEngineExited) {
-+        return;
++    if (mClearedForQuit || mClosed) {
+         return;
+     }
+-    if (++mEngineDownPolls < kEngineDownPollsToQuit) {
++    bool stopTimer = false;
++    const auto action = mDecoupledExitPolicy->onProcessExited(&stopTimer);
++    if (stopTimer) {
++        mEngineExitTimer.stop();
 +    }
-+    mEngineExited = true;
-+    mEngineExitTimer.stop();
++    if (action == android::DecoupledExitPolicy::Action::None) {
+         return;
+     }
+-    mEngineExitTimer.stop();
+-    dinfo("Safe toolbar shutdown: the emulator engine is gone; quitting");
+-    queueQuitEvent();
 +    if (isMainThreadRunning()) {
 +        queueQuitEvent();
 +    } else {
@@ -987,10 +1045,18 @@ index d5cee137..c0525f14 100644
  
  void EmulatorQtWindow::hideForSafeShutdown() {
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
-index 31fdb67e..6299d50a 100644
+index 31fdb67e..765171c1 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
-@@ -256,6 +256,14 @@ public:
+@@ -77,6 +77,7 @@ class CarClusterConnector;
+ class MultiDisplayWidget;
+ class SharedMemoryRenderer;
+ namespace android {
++class DecoupledExitPolicy;
+ class SafeShutdown;
+ }  // namespace android
+ #include "android/skin/qt/SharedStreamEmulator.h"
+@@ -256,6 +257,14 @@ public:
      // Decoupled client mode: quits once the engine behind the gRPC channel is
      // gone, instead of waiting for the kill guard.
      void pollEngineExit();
@@ -998,42 +1064,29 @@ index 31fdb67e..6299d50a 100644
 +    // process has exited, so the window quits cleanly without running guest
 +    // shutdown or waiting for the manager's kill timeout.
 +    void notifyEngineExited();
-+    bool engineExited() const { return mEngineExited; }
++    bool engineExited() const;
 +    // Registers a callback invoked before the window is destroyed (on quit) to
 +    // stop and join any external engine watcher thread.
 +    void setEngineExitCleanup(std::function<void()> cleanup);
      // Windows ending the session: WM_QUERYENDSESSION (returns whether to
      // refuse it) and WM_ENDSESSION (|ending| is its wParam).
      bool queryEndSession(bool critical);
-@@ -836,9 +844,14 @@ private:
-     std::unique_ptr<android::SafeShutdown> mSafeShutdown;
-     QTimer mSafeShutdownTimeout;
+@@ -838,7 +847,9 @@ private:
      // Decoupled client mode: polls the engine's gRPC channel while shutting
--    // down; the kill guard stays as the timeout fallback.
-+    // down or after the screenshot stream disconnects; the kill guard stays as
-+    // the timeout fallback.
+     // down; the kill guard stays as the timeout fallback.
      QTimer mEngineExitTimer;
-     int mEngineDownPolls = 0;
-+    bool mEngineExited = false;
+-    int mEngineDownPolls = 0;
++    std::unique_ptr<android::DecoupledExitPolicy> mDecoupledExitPolicy;
 +    std::function<void()> mEngineExitCleanup;
 +    void onEngineExited();
-+    void onScreenshotStreamClosed();
      bool mHiddenForSafeShutdown = false;
  #ifdef _WIN32
      bool mSessionEndBlocked = false;
 diff --git a/android/android-ui/modules/aemu-ui-qt/test/SharedStreamEmulatorTest.cpp b/android/android-ui/modules/aemu-ui-qt/test/SharedStreamEmulatorTest.cpp
-index eef09f33..36d02897 100644
+index eef09f33..fc8be98a 100644
 --- a/android/android-ui/modules/aemu-ui-qt/test/SharedStreamEmulatorTest.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/test/SharedStreamEmulatorTest.cpp
-@@ -18,6 +18,7 @@
- #include <grpcpp/grpcpp.h>
- #include <gtest/gtest.h>
- 
-+#include <atomic>
- #include <chrono>
- #include <condition_variable>
- #include <filesystem>
-@@ -59,13 +60,16 @@ public:
+@@ -59,13 +59,16 @@ public:
          while (!context->IsCancelled()) {
              std::unique_lock<std::mutex> lock(mMutex);
              mFrameSentCv.wait_for(lock, std::chrono::milliseconds(10),
@@ -1051,7 +1104,7 @@ index eef09f33..36d02897 100644
          }
          return grpc::Status::OK;
      }
-@@ -76,6 +80,12 @@ public:
+@@ -76,6 +79,12 @@ public:
          mFrameSentCv.notify_one();
      }
  
@@ -1064,7 +1117,7 @@ index eef09f33..36d02897 100644
      std::promise<void> mStreamStartedPromise;
      ImageFormat mRequest;
  
-@@ -83,6 +93,7 @@ private:
+@@ -83,6 +92,7 @@ private:
      std::mutex mMutex;
      std::condition_variable mFrameSentCv;
      int mFramesToSend{0};
@@ -1072,46 +1125,306 @@ index eef09f33..36d02897 100644
  };
  
  // A test fixture for managing the gRPC server and client instances.
-@@ -325,4 +336,39 @@ TEST_F(SharedStreamEmulatorTest, DoubleStartIsHandled) {
+@@ -325,4 +335,26 @@ TEST_F(SharedStreamEmulatorTest, DoubleStartIsHandled) {
      // Test passes if it doesn't crash or hang.
  }
  
-+TEST_F(SharedStreamEmulatorTest, StreamClosedCallbackInvokedWhenServerEndsStream) {
++TEST_F(SharedStreamEmulatorTest, StopStreamReleasesClientContext) {
 +    mStreamer = std::make_unique<SharedStreamEmulator>(
 +            "test_handle", nullptr, 1920, 1080,
 +            StreamTransport::MMAP, mClient);
-+    std::promise<void> closed;
-+    auto closedFuture = closed.get_future();
-+    mStreamer->setStreamClosedCallback([&] { closed.set_value(); });
 +    mStreamer->startStream();
 +
 +    auto started = mService.mStreamStartedPromise.get_future();
 +    ASSERT_EQ(started.wait_for(std::chrono::seconds(5)),
 +              std::future_status::ready);
 +
++    // Even when the server ends the stream first, stopStream() must release
++    // its ClientContext so subsequent EmulatorGrpcClient::cancelAll() calls do
++    // not block waiting for an orphaned context.
 +    mService.endStream();
-+    EXPECT_EQ(closedFuture.wait_for(std::chrono::seconds(5)),
-+              std::future_status::ready);
 +    mStreamer->stopStream();
-+}
 +
-+TEST_F(SharedStreamEmulatorTest, StreamClosedCallbackNotInvokedOnStopStream) {
-+    mStreamer = std::make_unique<SharedStreamEmulator>(
-+            "test_handle", nullptr, 1920, 1080,
-+            StreamTransport::MMAP, mClient);
-+    std::atomic<int> closedCalls{0};
-+    mStreamer->setStreamClosedCallback([&] { ++closedCalls; });
-+    mStreamer->startStream();
-+
-+    auto started = mService.mStreamStartedPromise.get_future();
-+    ASSERT_EQ(started.wait_for(std::chrono::seconds(5)),
-+              std::future_status::ready);
-+
-+    mStreamer->stopStream();
-+    EXPECT_EQ(0, closedCalls.load());
++    const auto t0 = std::chrono::steady_clock::now();
++    mClient->cancelAll(std::chrono::seconds(1));
++    const auto elapsed = std::chrono::steady_clock::now() - t0;
++    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
 +}
 +
  }  // namespace
+diff --git a/android/android-ui/modules/aemu-ui-window/CMakeLists.txt b/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
+index 80e6a803..054df77f 100644
+--- a/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
+@@ -31,7 +31,8 @@ android_add_library(
+ android_add_test(
+   TARGET aemu-ui-safe-shutdown_unittests
+   SOURCE_DIR test
+-  SRC android/safe-shutdown_unittest.cpp
++  SRC android/decoupled-exit-policy_unittest.cpp
++      android/safe-shutdown_unittest.cpp
+   DEPS aemu-ui-safe-shutdown
+        android-emu-adb-interface
+        android-emu-agents
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/decoupled-exit-policy.h b/android/android-ui/modules/aemu-ui-window/include/android/decoupled-exit-policy.h
+new file mode 100644
+index 00000000..0d01dab3
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-window/include/android/decoupled-exit-policy.h
+@@ -0,0 +1,113 @@
++// Copyright 2026 ClozyA
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++namespace android {
++
++// Arbitrates decoupled-client (fishtank) window exit between two paths:
++//   1. Active shutdown (SafeShutdown): polls the gRPC channel and quits once
++//      the channel has stayed down for |downPollsToQuit| consecutive polls.
++//   2. Involuntary engine exit: quits only when the OS process watcher confirms
++//      the engine process has exited. Stream disconnects or transient gRPC
++//      outages never start polling or trigger an involuntary exit, even when no
++//      process handle is available (the manager's timeout remains the fallback).
++class DecoupledExitPolicy {
++public:
++    static constexpr int kDefaultDownPollsToQuit = 10;
++
++    enum class Action {
++        None,
++        QuitActiveShutdown,
++        QuitEngineExited,
++    };
++
++    explicit DecoupledExitPolicy(int downPollsToQuit = kDefaultDownPollsToQuit)
++        : mDownPollsToQuit(downPollsToQuit > 0 ? downPollsToQuit : 1) {}
++
++    // User initiated SafeShutdown in decoupled client mode.
++    // Returns true if the caller should start the gRPC poll timer.
++    bool onSafeShutdownStarted() {
++        if (mQuitTriggered) {
++            return false;
++        }
++        mSafeShutdownActive = true;
++        mDownPolls = 0;
++        mPollTimerRunning = true;
++        return true;
++    }
++
++    // Stream disconnect in decoupled client mode. Never starts gRPC exit
++    // polling or quits on its own: a live engine can drop a stream or stall
++    // RPCs without exiting.
++    Action onStreamDisconnected() { return Action::None; }
++
++    // Periodic gRPC channel poll tick. Only active during SafeShutdown;
++    // outside SafeShutdown, stops any running timer and never quits.
++    Action onChannelPoll(bool channelUp, bool* shouldStopTimer = nullptr) {
++        if (shouldStopTimer) {
++            *shouldStopTimer = false;
++        }
++        if (mQuitTriggered || !mSafeShutdownActive) {
++            if (mPollTimerRunning) {
++                mPollTimerRunning = false;
++                if (shouldStopTimer) {
++                    *shouldStopTimer = true;
++                }
++            }
++            mDownPolls = 0;
++            return Action::None;
++        }
++        if (channelUp) {
++            mDownPolls = 0;
++            return Action::None;
++        }
++        if (++mDownPolls < mDownPollsToQuit) {
++            return Action::None;
++        }
++        mPollTimerRunning = false;
++        mQuitTriggered = true;
++        if (shouldStopTimer) {
++            *shouldStopTimer = true;
++        }
++        return Action::QuitActiveShutdown;
++    }
++
++    // OS process watcher confirmed the engine process has exited.
++    Action onProcessExited(bool* shouldStopTimer = nullptr) {
++        if (shouldStopTimer) {
++            *shouldStopTimer = false;
++        }
++        if (mQuitTriggered) {
++            return Action::None;
++        }
++        mQuitTriggered = true;
++        mEngineExited = true;
++        if (mPollTimerRunning) {
++            mPollTimerRunning = false;
++            if (shouldStopTimer) {
++                *shouldStopTimer = true;
++            }
++        }
++        return mSafeShutdownActive ? Action::QuitActiveShutdown
++                                   : Action::QuitEngineExited;
++    }
++
++    void markClosed() {
++        mQuitTriggered = true;
++        mPollTimerRunning = false;
++    }
++
++    bool pollTimerRunning() const { return mPollTimerRunning; }
++    bool engineExited() const { return mEngineExited; }
++    bool quitTriggered() const { return mQuitTriggered; }
++
++private:
++    int mDownPollsToQuit;
++    int mDownPolls = 0;
++    bool mSafeShutdownActive = false;
++    bool mPollTimerRunning = false;
++    bool mEngineExited = false;
++    bool mQuitTriggered = false;
++};
++
++}  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/decoupled-exit-policy_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/decoupled-exit-policy_unittest.cpp
+new file mode 100644
+index 00000000..f4c26e16
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-window/test/android/decoupled-exit-policy_unittest.cpp
+@@ -0,0 +1,134 @@
++// Copyright 2026 ClozyA
++// SPDX-License-Identifier: Apache-2.0
++
++#include "android/decoupled-exit-policy.h"
++
++#include <gtest/gtest.h>
++
++namespace android {
++namespace {
++
++using Action = DecoupledExitPolicy::Action;
++
++TEST(DecoupledExitPolicyTest,
++     StreamDisconnectAndLongChannelOutageDoNotQuitLiveEngine) {
++    DecoupledExitPolicy policy(/*downPollsToQuit=*/10);
++
++    // Stream disconnects while the engine process is still alive.
++    EXPECT_EQ(Action::None, policy.onStreamDisconnected());
++    EXPECT_FALSE(policy.pollTimerRunning());
++    EXPECT_FALSE(policy.quitTriggered());
++
++    // Even if gRPC is unreachable for well over 5 seconds (20 polls),
++    // the involuntary path must not quit a live engine.
++    for (int i = 0; i < 20; ++i) {
++        bool stopTimer = false;
++        EXPECT_EQ(Action::None, policy.onChannelPoll(false, &stopTimer));
++        EXPECT_FALSE(policy.pollTimerRunning());
++        EXPECT_FALSE(policy.quitTriggered());
++    }
++
++    // Once the engine process actually exits, quit exactly once.
++    bool stopTimer = false;
++    EXPECT_EQ(Action::QuitEngineExited, policy.onProcessExited(&stopTimer));
++    EXPECT_FALSE(stopTimer);
++    EXPECT_TRUE(policy.engineExited());
++    EXPECT_TRUE(policy.quitTriggered());
++
++    // Duplicate process-exit notifications are ignored.
++    EXPECT_EQ(Action::None, policy.onProcessExited(&stopTimer));
++}
++
++TEST(DecoupledExitPolicyTest,
++     StreamDisconnectRecoveryAndSubsequentOutageDoNotQuitLiveEngine) {
++    DecoupledExitPolicy policy(/*downPollsToQuit=*/10);
++
++    // First disconnect while engine is alive.
++    EXPECT_EQ(Action::None, policy.onStreamDisconnected());
++    EXPECT_FALSE(policy.pollTimerRunning());
++
++    // Transient channel outage followed by recovery to READY/IDLE.
++    for (int i = 0; i < 4; ++i) {
++        EXPECT_EQ(Action::None, policy.onChannelPoll(false));
++    }
++    EXPECT_EQ(Action::None, policy.onChannelPoll(true));
++    EXPECT_FALSE(policy.pollTimerRunning());
++
++    // Later unrelated channel outage without any new disconnect callback
++    // still must not quit the window while the engine process is alive.
++    for (int i = 0; i < 20; ++i) {
++        EXPECT_EQ(Action::None, policy.onChannelPoll(false));
++    }
++    EXPECT_FALSE(policy.quitTriggered());
++
++    // Real process exit triggers a single quit.
++    EXPECT_EQ(Action::QuitEngineExited, policy.onProcessExited());
++    EXPECT_EQ(Action::None, policy.onProcessExited());
++}
++
++TEST(DecoupledExitPolicyTest, ActiveSafeShutdownPollsAndQuitsOnceAfterThreshold) {
++    DecoupledExitPolicy policy(/*downPollsToQuit=*/10);
++
++    ASSERT_TRUE(policy.onSafeShutdownStarted());
++    EXPECT_TRUE(policy.pollTimerRunning());
++
++    // Transient outage then recovery resets the consecutive down counter.
++    for (int i = 0; i < 9; ++i) {
++        bool stopTimer = false;
++        EXPECT_EQ(Action::None, policy.onChannelPoll(false, &stopTimer));
++        EXPECT_FALSE(stopTimer);
++    }
++    {
++        bool stopTimer = false;
++        EXPECT_EQ(Action::None, policy.onChannelPoll(true, &stopTimer));
++        EXPECT_FALSE(stopTimer);
++        EXPECT_TRUE(policy.pollTimerRunning());
++    }
++
++    // 10 consecutive failed polls after SafeShutdown trigger active quit.
++    for (int i = 0; i < 9; ++i) {
++        bool stopTimer = false;
++        EXPECT_EQ(Action::None, policy.onChannelPoll(false, &stopTimer));
++        EXPECT_FALSE(stopTimer);
++    }
++    bool stopTimer = false;
++    EXPECT_EQ(Action::QuitActiveShutdown, policy.onChannelPoll(false, &stopTimer));
++    EXPECT_TRUE(stopTimer);
++    EXPECT_FALSE(policy.pollTimerRunning());
++    EXPECT_TRUE(policy.quitTriggered());
++
++    // Later process-exit signal must not trigger a second quit.
++    EXPECT_EQ(Action::None, policy.onProcessExited(&stopTimer));
++}
++
++TEST(DecoupledExitPolicyTest,
++     ActiveSafeShutdownQuitsOnceWhenProcessExitsBeforePollThreshold) {
++    DecoupledExitPolicy policy(/*downPollsToQuit=*/10);
++
++    ASSERT_TRUE(policy.onSafeShutdownStarted());
++    EXPECT_TRUE(policy.pollTimerRunning());
++    EXPECT_EQ(Action::None, policy.onChannelPoll(false));
++
++    bool stopTimer = false;
++    EXPECT_EQ(Action::QuitActiveShutdown, policy.onProcessExited(&stopTimer));
++    EXPECT_TRUE(stopTimer);
++    EXPECT_FALSE(policy.pollTimerRunning());
++    EXPECT_TRUE(policy.engineExited());
++    EXPECT_TRUE(policy.quitTriggered());
++
++    // Subsequent polls and duplicate process-exit signals are no-ops.
++    EXPECT_EQ(Action::None, policy.onChannelPoll(false, &stopTimer));
++    EXPECT_EQ(Action::None, policy.onProcessExited(&stopTimer));
++}
++
++TEST(DecoupledExitPolicyTest, MarkClosedSuppressesLaterQuitActions) {
++    DecoupledExitPolicy policy(/*downPollsToQuit=*/10);
++
++    policy.markClosed();
++    EXPECT_FALSE(policy.onSafeShutdownStarted());
++    EXPECT_EQ(Action::None, policy.onProcessExited());
++    EXPECT_EQ(Action::None, policy.onChannelPoll(false));
++}
++
++}  // namespace
++}  // namespace android
 -- 
 2.55.0.windows.3
 
