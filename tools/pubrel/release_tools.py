@@ -1297,7 +1297,7 @@ def kernelsu_pin(manager_repo, manager_commit):
 
 
 NEXT_KSU_TARGET = "a17-api37-6.12"
-NEXT_KSU_NAMES = {"ksuinit", "ksud", "kernelsu.ko"}
+NEXT_KSU_NAMES = {"ksuinit", "ksud", "kernelsu.ko", "manager.apk"}
 NEXT_KSU_PROFILE = "WindowsX64API37Profile"
 # Read only the manager's literal profile. Match the entire initializer and each entry, so a change
 # to Go expressions or the file list requires review. The captured spans also delimit freeze edits.
@@ -1306,7 +1306,7 @@ NEXT_KSU_HEADER = re.compile(
     r'Version:\s*"([0-9]+\.[0-9]+\.[0-9]+)",\s*KMI:\s*"(android[0-9]+-[0-9]+\.[0-9]+)",\s*'
     r'Files:\s*\[\]File\s*\{\s*')
 NEXT_KSU_ENTRY = re.compile(
-    r'\{\s*Name:\s*"(?P<name>[^"]+)",\s*(?:IsLKM:\s*true,\s*)?'
+    r'\{\s*Name:\s*"(?P<name>[^"]+)",\s*(?:(?P<role>IsLKM|IsManager):\s*true,\s*)?'
     r'Size:\s*(?P<size>[1-9][0-9]*),\s*SHA256:\s*"(?P<sha256>[0-9a-f]{64})",\s*'
     r'DownloadURL:\s*(?P<url>(?:nextURL\s*\+\s*)?"[^"\r\n]+")\s*,?\s*\}\s*,?\s*')
 
@@ -1324,7 +1324,9 @@ def parse_next_ksu(text):
     prefixes = re.findall(r'(?m)^const\s+nextURL\s*=\s*"([^"\r\n]+)"[ \t]*\r?$', text)
     while entry := NEXT_KSU_ENTRY.match(text, pos):
         pos = entry.end()
-        name, size, digest, expr = entry.groups()
+        name, role, size, digest, expr = entry.groups()
+        if role != {"kernelsu.ko": "IsLKM", "manager.apk": "IsManager"}.get(name):
+            raise ValueError(f"{NEXT_KSU_PROFILE}: incorrect role for {name}")
         if name not in NEXT_KSU_NAMES or name in files:
             raise ValueError(f"{NEXT_KSU_PROFILE}: unexpected or repeated file {name}")
         url = expr.split('"')[1]
@@ -1342,6 +1344,8 @@ def parse_next_ksu(text):
                 raise ValueError(f"{NEXT_KSU_PROFILE}: wrong ModAVDKernelSU attachment for {name}: {asset}")
         elif tag != "v" + version:
             raise ValueError(f"{NEXT_KSU_PROFILE}: {name} tag {tag} differs from v{version}")
+        elif name == "manager.apk" and not re.fullmatch(rf"KernelSU_v{re.escape(version)}_[0-9]+-release\.apk", asset):
+            raise ValueError(f"{NEXT_KSU_PROFILE}: wrong manager attachment: {asset}")
         files[name] = dict(name=name, size=int(size), sha256=digest, url=url, repo=repo, tag=tag, asset=asset)
         if name == "kernelsu.ko":
             module = entry
@@ -3462,7 +3466,7 @@ def sources(args):
         section = engine_next_sources_text(data["engine_next"], version=data["version"])
         if profile := data.get("own", {}).get("kernelsu_next"):
             source, module = ksu_sources(profile)
-            section += f"\nKernelSU (ksuinit, ksud, kernelsu.ko): {source}\n{module}\n"
+            section += f"\nKernelSU (ksuinit, ksud, kernelsu.ko): {source}\n{module}\nKernelSU Manager (manager.apk): {source}/manager/\n"
         sources_txt.write_text(base_text.rstrip("\n") + "\n" + section, encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Source assets: reused {sum(s['action']=='reused' for s in summary)}, archived {sum(s['action']=='archived' for s in summary)}")

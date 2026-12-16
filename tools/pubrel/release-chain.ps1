@@ -404,11 +404,11 @@ function Get-ExtrasCi([string]$head) {
     $art
 }
 
-# 新引擎随包的 KernelSU 三个文件从哪来。管理器钉的模块已经是公开的 Release 附件（或用的是上游的模块）时返回空串：
+# 新引擎随包的 KernelSU 四个文件从哪来。管理器钉的模块已经是公开的 Release 附件（或用的是上游的模块）时返回空串：
 # release_tools.py 按清单里的地址下载进缓存。钉的是这一版才发的 tag、Release 还没公开时那个地址取不到：有草稿就取草稿的附件；
 # 没有就取 ModAVDKernelSU main 上那个提交手动触发的 build-ksu-lkm.yml（产物 verified-ksu-lkm-<目标>，targets.json 钉了的
-# 目标才出），没有带这个产物的运行就触发一次。和上游两个程序一起放进 <ArtifactRoot>\kernelsu-next-<模块哈希前 12 位>，
-# 三个文件都按管理器的清单核大小和 SHA-256（打包时 release_tools.py 还会再核一遍）。
+# 目标才出），没有带这个产物的运行就触发一次。和上游两个程序、管理应用一起放进 <ArtifactRoot>\kernelsu-next-<模块哈希前 12 位>，
+# 四个文件都按管理器的清单核大小和 SHA-256（打包时 release_tools.py 还会再核一遍）。
 function Get-KernelsuNextDir([string]$managerZip) {
     $info = (Invoke-Tool next-ksu-profile --manager $managerZip --manager-repo $ManagerRepo --release-branch $ReleaseBranch --kernelsu-repo $KernelsuRepo) -join "`n" | ConvertFrom-Json
     if (-not $info.profile -or -not $info.module) { return '' }
@@ -418,7 +418,7 @@ function Get-KernelsuNextDir([string]$managerZip) {
     try { $rel = Get-GhJson release view $ko.tag --repo $full --json 'isDraft,assets' } catch { }
     $attached = [bool]($rel -and @($rel.assets | Where-Object { $_.name -ceq $ko.asset }).Count)
     if ($attached -and -not $rel.isDraft) { return '' }
-    $names = 'ksuinit', 'ksud', 'kernelsu.ko'
+    $names = 'ksuinit', 'ksud', 'kernelsu.ko', 'manager.apk'
     $dir = Join-Path $ArtifactRoot "kernelsu-next-$($ko.sha256.Substring(0, 12))"
     $wrong = {
         @($names | Where-Object {
@@ -426,7 +426,7 @@ function Get-KernelsuNextDir([string]$managerZip) {
                 -not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -ne [long]$listed.size -or (Sha $path) -ne $listed.sha256
             })
     }
-    if (-not (& $wrong)) { Ok "新引擎的 KernelSU：沿用 $dir（三个文件都和管理器的清单一致）"; return $dir }
+    if (-not (& $wrong)) { Ok "新引擎的 KernelSU：沿用 $dir（四个文件都和管理器的清单一致）"; return $dir }
     $raw = "$dir.raw"
     Reset-Dir $dir; Reset-Dir $raw
     if ($attached) {
@@ -459,7 +459,7 @@ function Get-KernelsuNextDir([string]$managerZip) {
                 continue
             }
             if ($dispatched) { Stop-Chain "$where 手动触发的 build-ksu-lkm.yml 没出产物 $artifact（没编成，或 targets.json 没钉 $target）$(if ($runs) { "：$($runs[0].url)" })" }
-            if ($DryRun) { Stop-Chain "$where 上没有带产物 $artifact 的 build-ksu-lkm.yml；试跑不手动触发。要离线打包就用 -KernelsuNextDir 给三个文件" }
+            if ($DryRun) { Stop-Chain "$where 上没有带产物 $artifact 的 build-ksu-lkm.yml；试跑不手动触发。要离线打包就用 -KernelsuNextDir 给四个文件" }
             Warn "$where 上没有带产物 $artifact 的 build-ksu-lkm.yml，手动触发一次（目标 $target）"
             Invoke-GhChange workflow run build-ksu-lkm.yml --repo $full --ref main -f "target=$target" | Out-Null
             $dispatched = $true
@@ -475,7 +475,7 @@ function Get-KernelsuNextDir([string]$managerZip) {
     $koFile = Join-Path $raw $ko.asset
     if (-not (Test-Path -LiteralPath $koFile -PathType Leaf)) { Stop-Chain "$from 里没有 $($ko.asset)" }
     Copy-Item -LiteralPath $koFile -Destination (Join-Path $dir 'kernelsu.ko')
-    foreach ($n in 'ksuinit', 'ksud') {
+    foreach ($n in 'ksuinit', 'ksud', 'manager.apk') {
         $listed = $info.profile.files.$n
         Invoke-GhRead release download $listed.tag --repo $listed.repo --pattern $listed.asset --dir $raw | Out-Null
         $got = Join-Path $raw $listed.asset
@@ -485,7 +485,7 @@ function Get-KernelsuNextDir([string]$managerZip) {
     Remove-Item -LiteralPath $raw -Recurse -Force
     $bad = @(& $wrong)
     if ($bad) { Stop-Chain "新引擎的 KernelSU：$($bad -join '、') 的大小或 SHA-256 和管理器的清单对不上（模块取自 $from）：$dir" }
-    Ok "新引擎的 KernelSU：模块取自 $from，ksuinit、ksud 取自 $($listed.repo) $($listed.tag)，放在 $dir"
+    Ok "新引擎的 KernelSU：模块取自 $from，ksuinit、ksud、manager.apk 取自 $($listed.repo) $($listed.tag)，放在 $dir"
     $dir
 }
 
@@ -724,7 +724,7 @@ function Get-PackageFingerprint($files) {
     $in['file:NextEngine'] = if ($NextEngine) { Sha $NextEngine } else { '' }
     $in['file:NextEngineManifest'] = if ($NextEngineManifest) { Sha $NextEngineManifest } else { '' }
     if ($KernelsuNextDir) {
-        foreach ($name in 'ksuinit', 'ksud', 'kernelsu.ko') { $in["kernelsu-next:$name"] = Sha (Join-Path $KernelsuNextDir $name) }
+        foreach ($name in 'ksuinit', 'ksud', 'kernelsu.ko', 'manager.apk') { $in["kernelsu-next:$name"] = Sha (Join-Path $KernelsuNextDir $name) }
     }
     # 新引擎的补丁计划（patches/series.json 的 next/ 组）：成品照这些组编，只改了计划、旧 ZIP 和清单不动时也不能沿用旧包
     $in['patch-next'] = if ($NextEngine) { Get-NextSeriesKey (Join-Path $Wt 'patches\series.json') } else { '' }
@@ -1230,7 +1230,7 @@ try {
     }
     if ($KernelsuNextDir) {
         if (-not $NextEngine) { Stop-Chain '-KernelsuNextDir 只和 -NextEngine 一起用' }
-        foreach ($name in 'ksuinit', 'ksud', 'kernelsu.ko') {
+        foreach ($name in 'ksuinit', 'ksud', 'kernelsu.ko', 'manager.apk') {
             if (-not (Test-Path -LiteralPath (Join-Path $KernelsuNextDir $name) -PathType Leaf)) { Stop-Chain "-KernelsuNextDir 缺少 $name" }
         }
     }
@@ -1354,7 +1354,7 @@ try {
     $script:CurrentStage = 'package'
     Step '5. 打包（release.ps1）'
     $files = Get-PackageFiles
-    # 新引擎的 KernelSU：没给 -KernelsuNextDir、模块又还没公开发布时，由这里取齐三个文件（都发布了就留空，打包时按地址下载）
+    # 新引擎的 KernelSU：没给 -KernelsuNextDir、模块又还没公开发布时，由这里取齐四个文件（都发布了就留空，打包时按地址下载）
     if ($NextEngine -and -not $KernelsuNextDir) { $KernelsuNextDir = Get-KernelsuNextDir $files.Manager }
     $fp = Get-PackageFingerprint $files
     $pk = $State.stages['package']

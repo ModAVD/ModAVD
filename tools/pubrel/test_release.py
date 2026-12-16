@@ -680,7 +680,8 @@ class ReleaseChecks(unittest.TestCase):
         profile, _ = release.parse_next_ksu(text)
         self.assertEqual(profile["directory"], "sdk/emulator/engine-next/kernelsu/3.3.2/android16-6.12")
         self.assertIsNone(release.next_ksu_pin(profile))
-        for bad in [text.replace('"ksud"', '"ksuinit"'), text.replace("android16", "../android16"),
+        for bad in [text.replace("IsManager: true, ", ""), text.replace("32767-release.apk", "32767-debug.apk"),
+                    text.replace('"ksud"', '"ksuinit"'), text.replace("android16", "../android16"),
                     text.replace("nextURL +", "other +"), text.replace("github.com", "example.org"),
                     text.replace("v3.3.2/", "v3.3.1/"), text.replace("Size: 4", "Size: len(x)")]:
             with self.assertRaisesRegex(ValueError, "WindowsX64API37Profile"):
@@ -800,13 +801,17 @@ class ReleaseChecks(unittest.TestCase):
                 notice = (tree / f"LICENSES/NOTICE.{ext}").read_text(encoding="utf-8")
                 for name in NEXT_KSU_BYTES:
                     self.assertIn(f"./engine-next/kernelsu/3.3.2/android16-6.12/{name}", notice)
-                for part in ["GPL-2.0-only", "GPL-3.0-or-later", "tiann/KernelSU/tree/v3.3.2",
+                for part in ["GPL-2.0-only", "GPL-3.0-or-later", "tiann/KernelSU/tree/v3.3.2/manager/",
                              "ModAVD/ModAVDKernelSU/tree/v0.50.0/patches"]:
                     self.assertIn(part, notice)
             archive = args.output / (tree.name + ".zip")
             rel = (directory / "ksuinit").relative_to(tree).as_posix()
             self.write_zip(archive, tree, "", override={rel: b"bad!"})
             with self.assertRaisesRegex(ValueError, "ksuinit"):
+                release.verify_zip(args)
+            rel = (directory / "manager.apk").relative_to(tree).as_posix()
+            self.write_zip(archive, tree, "", override={rel: b"bad-apk"})
+            with self.assertRaisesRegex(ValueError, "manager.apk"):
                 release.verify_zip(args)
             self.write_zip(archive, tree, "")
             release.verify_zip(args)
@@ -3669,7 +3674,7 @@ def targets_json(size, digest):
 
 
 NEXT_KSU_FILE = "a17-api37-6.12_kernelsu-v3.3.2_kernelsu.ko"
-NEXT_KSU_BYTES = {"ksuinit": b"init", "kernelsu.ko": b"module", "ksud": b"daemon"}
+NEXT_KSU_BYTES = {"ksuinit": b"init", "kernelsu.ko": b"module", "ksud": b"daemon", "manager.apk": b"testapk"}
 
 
 def next_profile_go():
@@ -3677,9 +3682,10 @@ def next_profile_go():
     text += 'const nextURL = "https://github.com/tiann/KernelSU/releases/download/v3.3.2/"\n'
     text += 'var WindowsX64API37Profile = Profile{Version: "3.3.2", KMI: "android16-6.12", Files: []File{\n'
     for name, blob in NEXT_KSU_BYTES.items():
-        flag = "IsLKM: true, " if name == "kernelsu.ko" else ""
+        flag = {"kernelsu.ko": "IsLKM: true, ", "manager.apk": "IsManager: true, "}.get(name, "")
+        asset = "KernelSU_v3.3.2_32767-release.apk" if name == "manager.apk" else name + "-x86_64"
         text += (f'\t{{Name: "{name}", {flag}Size: {len(blob)}, SHA256: "{hashlib.sha256(blob).hexdigest()}", '
-                 f'DownloadURL: nextURL + "{name}-x86_64"}},\n')
+                 f'DownloadURL: nextURL + "{asset}"}},\n')
     return text + "}}\n"
 
 
@@ -3861,8 +3867,11 @@ class ChainRelease(unittest.TestCase):
         self.assertEqual(release.next_ksu_pin(profile), pin)
         self.assertIn("ModAVDKernelSU/releases/download/v0.44.1/" + NEXT_KSU_FILE, edited)
         self.assertEqual(edited, release.bump_next_ksu_pin(edited, *pin))
-        self.assertEqual(edited.splitlines(keepends=True)[:-3], text.replace("\n", "\r\n").splitlines(keepends=True)[:-3])
-        self.assertEqual(edited.splitlines()[-2:], text.splitlines()[-2:])
+        original = text.replace("\n", "\r\n")
+        before, old_module = release.parse_next_ksu(original)
+        _, new_module = release.parse_next_ksu(edited)
+        self.assertEqual(edited, original[:old_module.start()] + new_module.group() + original[old_module.end():])
+        self.assertEqual(profile["files"]["manager.apk"], before["files"]["manager.apk"])
         self.assertEqual(release.checked_ksu_release({"tag": "v0.44.1"}, ksu, pin)["tagged"], False)
         with self.assertRaisesRegex(ValueError, "targets.json"):
             release.checked_ksu_release({"tag": "v0.44.1"}, ksu, (*pin[:3], KSU_OLD))
@@ -4129,9 +4138,9 @@ $NextEngine = '{engine}'; $NextEngineManifest = '{manifest}'
 WriteSeries 5 ('b' * 40)
 Show 'engine'
 $KernelsuNextDir = '{root}'
-foreach ($file in 'ksuinit','ksud','kernelsu.ko') {{ [IO.File]::WriteAllText((Join-Path $KernelsuNextDir $file), 'first') }}
+foreach ($file in 'ksuinit','ksud','kernelsu.ko','manager.apk') {{ [IO.File]::WriteAllText((Join-Path $KernelsuNextDir $file), 'first') }}
 Show 'offline'
-[IO.File]::WriteAllText((Join-Path $KernelsuNextDir 'kernelsu.ko'), 'other')
+[IO.File]::WriteAllText((Join-Path $KernelsuNextDir 'manager.apk'), 'other')
 Show 'offline-changed'
 $KernelsuNextDir = ''
 WriteSeries 6 ('b' * 40)

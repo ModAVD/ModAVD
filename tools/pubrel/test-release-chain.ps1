@@ -379,7 +379,7 @@ foreach ($part in @(
     Check ($text.Contains($part)) "with the new engine: $($part.Substring(0, [Math]::Min(60, $part.Length)))…"
 }
 
-# ================= Get-KernelsuNextDir：新引擎随包的 KernelSU 三个文件从哪取（gh 和 release_tools.py 都换成假的）
+# ================= Get-KernelsuNextDir：新引擎随包的 KernelSU 四个文件从哪取（gh 和 release_tools.py 都换成假的）
 $ArtifactRoot = Join-Path $OwnRoot 'ksu-artifacts'
 $ManagerRepo = 'mgr'; $KernelsuRepo = 'ksu'; $ReleaseBranch = 'release/0.52'; $TimeoutMinutes = 1; $PollSeconds = 0; $DryRun = $false
 function Sha([string]$f) { (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant() }
@@ -390,13 +390,14 @@ $script:Clock = [datetime]'2026-01-01'
 function Get-Date { $script:Clock }
 function Start-Sleep { $script:Clock = $script:Clock.AddSeconds(30); if ($G.OnSleep) { & $G.OnSleep } }
 function Hex([string]$s) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($s))).ToLowerInvariant() }
-$KsuText = @{ 'ksuinit' = 'init'; 'ksud' = 'daemon'; 'kernelsu.ko' = 'module' }
+$KsuText = @{ 'ksuinit' = 'init'; 'ksud' = 'daemon'; 'manager.apk' = 'testapk'; 'kernelsu.ko' = 'module' }
 $KoAsset = 'a17-api37-6.12_kernelsu-v3.3.2_kernelsu.ko'
 $KsuFull = 'ModAVD/ModAVDKernelSU'
 # next-ksu-profile 的输出：$ours 是管理器钉着 ModAVDKernelSU 的模块（否则用上游的）
 function Ksu-Info([bool]$ours = $true) {
     $files = [ordered]@{}
-    foreach ($n in 'ksuinit', 'ksud') { $files[$n] = @{ name = $n; size = $KsuText[$n].Length; sha256 = (Hex $KsuText[$n]); repo = 'tiann/KernelSU'; tag = 'v3.3.2'; asset = "$n-x86_64" } }
+    foreach ($n in 'ksuinit', 'ksud', 'manager.apk') { $files[$n] = @{ name = $n; size = $KsuText[$n].Length; sha256 = (Hex $KsuText[$n]); repo = 'tiann/KernelSU'; tag = 'v3.3.2'; asset = "$n-x86_64" } }
+    $files['manager.apk'].asset = 'KernelSU_v3.3.2_32767-release.apk'
     $files['kernelsu.ko'] = @{ name = 'kernelsu.ko'; size = $KsuText['kernelsu.ko'].Length; sha256 = (Hex $KsuText['kernelsu.ko'])
         repo = $(if ($ours) { $KsuFull } else { 'tiann/KernelSU' }); tag = $(if ($ours) { 'v0.52.0' } else { 'v3.3.2' }); asset = $(if ($ours) { $KoAsset } else { 'lkm.ko' }) }
     @{ profile = @{ version = '3.3.2'; files = $files }; module = $(if ($ours) { @{ commit = 'e' * 40; tag = 'v0.52.0'; tagged = $false } }) } | ConvertTo-Json -Depth 6
@@ -429,7 +430,7 @@ function Invoke-GhRead {
     }
     if ($line -like 'release download*') {
         $asset = $args[[Array]::IndexOf($args, '--pattern') + 1]
-        [IO.File]::WriteAllText((Join-Path $to $asset), $(if ($asset -eq $KoAsset) { $G.DraftKo } else { $KsuText[($asset -replace '-x86_64$', '')] }))
+        [IO.File]::WriteAllText((Join-Path $to $asset), $(if ($asset -eq $KoAsset) { $G.DraftKo } elseif ($asset -eq "KernelSU_v3.3.2_32767-release.apk") { $KsuText["manager.apk"] } else { $KsuText[($asset -replace '-x86_64$', '')] }))
         return
     }
     throw "unexpected gh $line"
@@ -437,7 +438,7 @@ function Invoke-GhRead {
 function Invoke-GhChange { $G.Calls.Add("change $($args -join ' ')"); if ($G.OnDispatch) { & $G.OnDispatch } }
 function Ksu-Complete([string]$dir) {
     -not @($KsuText.Keys | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dir $_)) -or [IO.File]::ReadAllText((Join-Path $dir $_)) -cne $KsuText[$_] }) -and
-    @(Get-ChildItem -LiteralPath $dir).Count -eq 3 -and -not (Test-Path -LiteralPath "$dir.raw")
+    @(Get-ChildItem -LiteralPath $dir).Count -eq $KsuText.Count -and -not (Test-Path -LiteralPath "$dir.raw")
 }
 $dispatch = "change workflow run build-ksu-lkm.yml --repo $KsuFull --ref main -f target=a17-api37-6.12"
 
@@ -452,12 +453,13 @@ Check ((Get-KernelsuNextDir 'm.zip') -eq '' -and -not @($G.Calls | Where-Object 
 # 草稿里已有模块：取草稿的附件；第二次沿用，不再碰 gh 的下载
 Reset-Ksu; $G.Release = [pscustomobject]@{ isDraft = $true; assets = @([pscustomobject]@{ name = $KoAsset }) }
 $got = Get-KernelsuNextDir 'm.zip'
-Check ($got -and (Ksu-Complete $got)) "KernelSU: the three files from the draft and upstream: $got"
+Check ($got -and (Ksu-Complete $got)) "KernelSU: the four files from the draft and upstream: $got"
 Check ($G.Calls -ccontains "read release download v0.52.0 --repo $KsuFull --pattern $KoAsset --dir $got.raw") 'KernelSU: the module comes from the draft Release'
 Check ($G.Calls -ccontains "read release download v3.3.2 --repo tiann/KernelSU --pattern ksud-x86_64 --dir $got.raw") 'KernelSU: ksud comes from the upstream Release'
+Check ($G.Calls -ccontains "read release download v3.3.2 --repo tiann/KernelSU --pattern KernelSU_v3.3.2_32767-release.apk --dir $got.raw") 'KernelSU: official manager comes from the upstream Release'
 $before = $G.Calls.Count
 Check ((Get-KernelsuNextDir 'm.zip') -eq $got -and -not @($G.Calls | Select-Object -Skip $before | Where-Object { $_ -like 'read *' })) 'KernelSU: a complete directory is reused without downloading'
-[IO.File]::WriteAllText((Join-Path $got 'ksud'), 'other!')
+[IO.File]::WriteAllText((Join-Path $got 'manager.apk'), 'broken!')
 Check ((Get-KernelsuNextDir 'm.zip') -eq $got -and (Ksu-Complete $got)) 'KernelSU: a damaged directory is fetched again'
 
 # 没有 Release：取 main 上那个提交手动触发的构建。PR 的运行不算；只编了别的目标的运行里没有这个产物，看下一个
