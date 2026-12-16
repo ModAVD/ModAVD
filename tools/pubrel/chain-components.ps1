@@ -112,7 +112,8 @@ foreach ($c in @($plan | Where-Object { $_.action -eq 'bump' -and $_.key -ne 'ke
     if ($fork -eq 'ModAVD') { throw "$($c.repo) 的 origin 是组织仓库，不往那里推：改成你的 fork" }
     $versionFile = @{ manager = 'internal/buildinfo/buildinfo.go'; extras = 'CMakeLists.txt'; ime = 'ime/AndroidManifest.xml' }[$c.key]
     $s = [pscustomobject]@{ C = $c; Full = $full; Fork = $fork; Wt = (Join-Path $WorkRoot $c.name); VersionFile = $versionFile
-        KsuPin = $(if ($c.kernelsu) { $c.kernelsu -join ',' } else { '' }); Kind = ''; What = ''; MergeCommit = $false }
+        KsuPin = $(if ($c.kernelsu) { $c.kernelsu -join ',' } else { '' })
+        KsuNextPin = $(if ($c.kernelsu_next) { $c.kernelsu_next -join ',' } else { '' }); Kind = ''; What = ''; MergeCommit = $false }
     $main12 = $c.main.Substring(0, 12)
     if ($c.branch -eq 'missing') { $steps.Add(($s | Select-Object *) ); $steps[-1].Kind = 'branch-create'; $steps[-1].What = "${full}：在 main 头 $main12 上建 $releaseBranch" }
     # 落后 main 时不直接快进：组织仓库的 release/* 有规则「只能经 PR 改」（11-30 第一次实跑 HTTP 422）。
@@ -121,6 +122,7 @@ foreach ($c in @($plan | Where-Object { $_.action -eq 'bump' -and $_.key -ne 'ke
     $edit = "$versionFile 改成 $Version"
     if ($c.key -eq 'ime') { $p = $Version -split '\.'; $edit += "（versionCode $([int]$p[1] * 100 + [int]$p[2])）" }
     if ($c.kernelsu) { $edit += "，internal/kernelsu/profile.go 钉 ModAVDKernelSU $($c.kernelsu[0])（$($c.kernelsu[2]) 字节，$($c.kernelsu[3].Substring(0, 12))…）" }
+    if ($c.kernelsu_next) { $edit += "，WindowsX64API37Profile 钉 $($c.kernelsu_next[0])/$($c.kernelsu_next[1])（$($c.kernelsu_next[2]) 字节，$($c.kernelsu_next[3].Substring(0, 12))…）" }
     $steps.Add(($s | Select-Object *)); $steps[-1].Kind = 'commit'; $steps[-1].What = "$($c.name)：在 $($s.Wt) 开 $prepBranch（从 $main12），$edit，提交"
     $steps.Add(($s | Select-Object *)); $steps[-1].Kind = 'pr'; $steps[-1].What = "$($c.name)：推 $prepBranch 到 fork $fork，开 PR 进 $full $releaseBranch（enhancement）$(if ($s.MergeCommit) { "；$releaseBranch 落后 main，这个 PR 带着 main 上的新提交，要用合并提交合（gh pr merge --merge），别 squash" })"
 }
@@ -161,6 +163,7 @@ foreach ($s in $steps) {
             Invoke-Git $s.C.repo worktree add -q -b $prepBranch $s.Wt $s.C.main | Out-Null
             Invoke-Tool chain-edit --component $s.C.key --version $Version --sums (Join-Path $s.Wt $s.VersionFile) | Out-Null
             if ($s.KsuPin) { Invoke-Tool chain-edit --component kernelsu-pin --kernelsu-pin $s.KsuPin --sums (Join-Path $s.Wt 'internal/kernelsu/profile.go') | Out-Null }
+            if ($s.KsuNextPin) { Invoke-Tool chain-edit --component kernelsu-next-pin --kernelsu-pin $s.KsuNextPin --sums (Join-Path $s.Wt 'internal/kernelsu/profile.go') | Out-Null }
             if ($s.C.key -eq 'manager') {
                 # 版本号进了 Windows 资源：不重新生成 syso，CI 的 TestSysoUpToDate 会挂（0.44.1 实跑，ModAVDManager#237）
                 Push-Location $s.Wt

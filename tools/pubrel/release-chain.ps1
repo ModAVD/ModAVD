@@ -65,7 +65,7 @@ param(
     [string]$LauncherApk, [string]$LauncherRepo,
     [string]$InstallerApk, [string]$InstallerRepo,
     # release.ps1 -NextEngine/-NextEngineManifest: the optional new engine's built ZIP and its build manifest
-    [string]$NextEngine, [string]$NextEngineManifest,
+    [string]$NextEngine, [string]$NextEngineManifest, [string]$KernelsuNextDir,
     # .psd1 with Issues = @( @{ Issue = 1; Prs = @(); Kind = 'keep'; Note = '…' } ): replaces the found entries of those issues
     [string]$IssuesFile,
     # the issues to look at instead of the open ones labelled 0-pending-release (a dry run of a published release)
@@ -387,6 +387,91 @@ function Get-ExtrasCi([string]$head) {
     $art
 }
 
+# 新引擎随包的 KernelSU 三个文件从哪来。管理器钉的模块已经是公开的 Release 附件（或用的是上游的模块）时返回空串：
+# release_tools.py 按清单里的地址下载进缓存。钉的是这一版才发的 tag、Release 还没公开时那个地址取不到：有草稿就取草稿的附件；
+# 没有就取 ModAVDKernelSU main 上那个提交手动触发的 build-ksu-lkm.yml（产物 verified-ksu-lkm-<目标>，targets.json 钉了的
+# 目标才出），没有带这个产物的运行就触发一次。和上游两个程序一起放进 <ArtifactRoot>\kernelsu-next-<模块哈希前 12 位>，
+# 三个文件都按管理器的清单核大小和 SHA-256（打包时 release_tools.py 还会再核一遍）。
+function Get-KernelsuNextDir([string]$managerZip) {
+    $info = (Invoke-Tool next-ksu-profile --manager $managerZip --manager-repo $ManagerRepo --release-branch $ReleaseBranch --kernelsu-repo $KernelsuRepo) -join "`n" | ConvertFrom-Json
+    if (-not $info.profile -or -not $info.module) { return '' }
+    $full = "$Org/ModAVDKernelSU"
+    $ko = $info.profile.files.'kernelsu.ko'
+    $rel = $null
+    try { $rel = Get-GhJson release view $ko.tag --repo $full --json 'isDraft,assets' } catch { }
+    $attached = [bool]($rel -and @($rel.assets | Where-Object { $_.name -ceq $ko.asset }).Count)
+    if ($attached -and -not $rel.isDraft) { return '' }
+    $names = 'ksuinit', 'ksud', 'kernelsu.ko'
+    $dir = Join-Path $ArtifactRoot "kernelsu-next-$($ko.sha256.Substring(0, 12))"
+    $wrong = {
+        @($names | Where-Object {
+                $path = Join-Path $dir $_; $listed = $info.profile.files.$_
+                -not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -ne [long]$listed.size -or (Sha $path) -ne $listed.sha256
+            })
+    }
+    if (-not (& $wrong)) { Ok "新引擎的 KernelSU：沿用 $dir（三个文件都和管理器的清单一致）"; return $dir }
+    $raw = "$dir.raw"
+    Reset-Dir $dir; Reset-Dir $raw
+    if ($attached) {
+        Invoke-GhRead release download $ko.tag --repo $full --pattern $ko.asset --dir $raw | Out-Null
+        $from = "$full $($ko.tag) 的草稿"
+    } else {
+        $sha = [string]$info.module.commit
+        $target = ($ko.asset -split '_kernelsu-')[0]
+        $artifact = "verified-ksu-lkm-$target"
+        $where = "$full 的 main（$($sha.Substring(0, 12))）"
+        $list = {
+            @(Get-GhJson run list --repo $full --workflow build-ksu-lkm.yml --commit $sha --limit 20 --json 'databaseId,event,status,conclusion,url,createdAt,headBranch' |
+                    Where-Object { $_.event -eq 'workflow_dispatch' -and $_.headBranch -eq 'main' } | Sort-Object createdAt -Descending)
+        }
+        $tried = @{}; $build = $null; $dispatched = $false
+        $due = (Get-Date).AddMinutes($TimeoutMinutes)
+        while (-not $build) {
+            $runs = @(& $list)
+            foreach ($r in @($runs | Where-Object { $_.status -eq 'completed' -and $_.conclusion -eq 'success' -and -not $tried["$($_.databaseId)"] })) {
+                $tried["$($r.databaseId)"] = $true
+                # 手动触发时可以只编别的目标：那样的运行里没有这个产物，看下一个
+                try { Invoke-GhRead run download $r.databaseId --repo $full --name $artifact --dir $raw | Out-Null; $build = $r; break } catch { }
+            }
+            if ($build) { break }
+            $running = @($runs | Where-Object { $_.status -ne 'completed' })
+            if ($running) {
+                if ((Get-Date) -gt $due) { Stop-Chain "等 $full 的 build-ksu-lkm.yml 超过 $TimeoutMinutes 分钟：$($running[0].url)" }
+                Note "等 $full 的 build-ksu-lkm.yml：$($running[0].url)"
+                Start-Sleep -Seconds $PollSeconds
+                continue
+            }
+            if ($dispatched) { Stop-Chain "$where 手动触发的 build-ksu-lkm.yml 没出产物 $artifact（没编成，或 targets.json 没钉 $target）$(if ($runs) { "：$($runs[0].url)" })" }
+            if ($DryRun) { Stop-Chain "$where 上没有带产物 $artifact 的 build-ksu-lkm.yml；试跑不手动触发。要离线打包就用 -KernelsuNextDir 给三个文件" }
+            Warn "$where 上没有带产物 $artifact 的 build-ksu-lkm.yml，手动触发一次（目标 $target）"
+            Invoke-GhChange workflow run build-ksu-lkm.yml --repo $full --ref main -f "target=$target" | Out-Null
+            $dispatched = $true
+            $known = @($runs | ForEach-Object { "$($_.databaseId)" })
+            $appear = (Get-Date).AddMinutes(5)
+            while (-not @(& $list | Where-Object { "$($_.databaseId)" -notin $known })) {
+                if ((Get-Date) -gt $appear) { Stop-Chain "手动触发的 $full build-ksu-lkm.yml 5 分钟还没出现在 $($sha.Substring(0, 12)) 上（main 的头变了就再跑同一条命令，它会重新取）" }
+                Start-Sleep -Seconds 15
+            }
+        }
+        $from = "$full 的 build-ksu-lkm.yml $($build.url)"
+    }
+    $koFile = Join-Path $raw $ko.asset
+    if (-not (Test-Path -LiteralPath $koFile -PathType Leaf)) { Stop-Chain "$from 里没有 $($ko.asset)" }
+    Copy-Item -LiteralPath $koFile -Destination (Join-Path $dir 'kernelsu.ko')
+    foreach ($n in 'ksuinit', 'ksud') {
+        $listed = $info.profile.files.$n
+        Invoke-GhRead release download $listed.tag --repo $listed.repo --pattern $listed.asset --dir $raw | Out-Null
+        $got = Join-Path $raw $listed.asset
+        if (-not (Test-Path -LiteralPath $got -PathType Leaf)) { Stop-Chain "$($listed.repo) $($listed.tag) 的 Release 里没有 $($listed.asset)" }
+        Copy-Item -LiteralPath $got -Destination (Join-Path $dir $n)
+    }
+    Remove-Item -LiteralPath $raw -Recurse -Force
+    $bad = @(& $wrong)
+    if ($bad) { Stop-Chain "新引擎的 KernelSU：$($bad -join '、') 的大小或 SHA-256 和管理器的清单对不上（模块取自 $from）：$dir" }
+    Ok "新引擎的 KernelSU：模块取自 $from，ksuinit、ksud 取自 $($listed.repo) $($listed.tag)，放在 $dir"
+    $dir
+}
+
 # 输入法：本机正式签名（ModAVDHostIME 的 scripts\release-local.ps1 -SignOnly，编那个提交、签名、不建 Release）
 function Sign-Ime([string]$head) {
     $keys = [ordered]@{ ImeKeyStore = (Use-Local ImeKeyStore $null '' -Optional); ImeKeyAlias = (Use-Local ImeKeyAlias $null '' -Optional); ImeKeyPassFile = (Use-Local ImeKeyPassFile $null '' -Optional) }
@@ -619,6 +704,9 @@ function Get-PackageFingerprint($files) {
     $in['next-engine'] = [bool]$NextEngine
     $in['file:NextEngine'] = if ($NextEngine) { Sha $NextEngine } else { '' }
     $in['file:NextEngineManifest'] = if ($NextEngineManifest) { Sha $NextEngineManifest } else { '' }
+    if ($KernelsuNextDir) {
+        foreach ($name in 'ksuinit', 'ksud', 'kernelsu.ko') { $in["kernelsu-next:$name"] = Sha (Join-Path $KernelsuNextDir $name) }
+    }
     # 新引擎的补丁计划（patches/series.json 的 next/ 组）：成品照这些组编，只改了计划、旧 ZIP 和清单不动时也不能沿用旧包
     $in['patch-next'] = if ($NextEngine) { Get-NextSeriesKey (Join-Path $Wt 'patches\series.json') } else { '' }
     # 经典引擎成品里的窗口程序：有没有、实际是哪个文件都进指纹（同一份源码下 fishtank.exe 可能增、换）
@@ -650,6 +738,7 @@ function Invoke-Package($files) {
         '-MumuShim', $files.MumuShim, '-Python', $Python, '-Apk', $files.LauncherApk, '-LauncherRepo', $files.LauncherRepo)
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
     if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
+    if ($KernelsuNextDir) { $a += @('-KernelsuNextDir', $KernelsuNextDir) }
     if ($CommunityManager) { $a += @('-CommunityManager', $CommunityManager) }
     if (Test-Path -LiteralPath $Output) { $a += '-Force' }
     New-Item -ItemType Directory -Force $OutputRoot | Out-Null
@@ -923,6 +1012,12 @@ function Write-Plan([object[]]$sources, [object[]]$issues) {
     $snap = Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json
     $own = $snap.own
     $pr = $State.pr
+    # 发布清单只能记一个 ModAVDKernelSU 版本。只有新引擎重发时，不能把它漏掉。
+    $ksuVersion = $own.kernelsu.version
+    if ($own.kernelsu_next_module -and ($ksuVersion -notmatch '^\d+\.\d+\.\d+$' -or
+        [version]$own.kernelsu_next_module.version -gt [version]$ksuVersion)) {
+        $ksuVersion = $own.kernelsu_next_module.version
+    }
     $lines = @('@{',
         "    # ModAVD $Version 的发布清单：tools\pubrel\release-chain.ps1 生成（$((Get-Date).ToString('yyyy-MM-dd HH:mm'))），再跑会重写",
         "    Version = $(Q $Version)",
@@ -931,7 +1026,7 @@ function Write-Plan([object[]]$sources, [object[]]$issues) {
         "    SrcRoot = $(Q $SrcRoot)",
         "    PrevBranch = $(Q $PrevBranch)",
         "    Manager = $(Q $own.manager.version)",
-        "    Components = @{ extras = $(Q $own.extras.version); ime = $(Q $own.ime.version); kernelsu = $(Q $own.kernelsu.version) }")
+        "    Components = @{ extras = $(Q $own.extras.version); ime = $(Q $own.ime.version); kernelsu = $(Q $ksuVersion) }")
     if ($SkipExtrasAsset.Count) { $lines += "    SkipAssets = @{ extras = @($(($SkipExtrasAsset | ForEach-Object { Q $_ }) -join ', ')) }" }
     $lines += '    Sources = @('
     foreach ($s in $sources) {
@@ -1059,9 +1154,13 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         $commits = @(Invoke-Git $Wt log --reverse --format='- %s' "$base..HEAD")
         $prevDirs = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json | ForEach-Object dir)
         $engineLine = if ($NextEngine) { Get-EngineSummaryLine $engine } else { @() }
+        if ($own.kernelsu_next) {
+            $ko = $own.kernelsu_next.files.'kernelsu.ko'
+            $engineLine = @($engineLine) + "新引擎随包带 KernelSU $($own.kernelsu_next.version)，模块来自 [$($ko.repo) $($ko.tag)]($($ko.url))。"
+        }
         $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；回归过了再合。", '',
             '## 这个 PR 里有什么', '') + $commits + @('', '## 组件', '',
-            "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)，KernelSU 模块 $($own.kernelsu.version)$(if ($own.community) { "；社区版管理器 $($own.community.tag)" })。",
+            "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)，经典引擎 KernelSU 模块 $($own.kernelsu.version)$(if ($own.community) { "；社区版管理器 $($own.community.tag)" })。",
             "应用列表桌面 [$($own.launcher.version)](https://github.com/ModAVD/ModAVDLauncher/tree/$($own.launcher.commit))，SHA-256 ``$($own.launcher.sha256)``。") + $engineLine + @('',
             '## 补丁目录', '') + @($sources | Where-Object { $_.Dir } | ForEach-Object { "- $($_.Name)：``$($_.Dir)``$(if ($_.Dir -in $prevDirs) { '（沿用）' } else { '（新）' })" }) + @('', '## 包', '') +
         @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + @('', '## 这一版关的 issue', '',
@@ -1102,6 +1201,12 @@ try {
     }
     foreach ($pair in @(@('NextEngine', $NextEngine), @('NextEngineManifest', $NextEngineManifest))) {
         if ($pair[1] -and -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { Stop-Chain "$($pair[0]) 指的文件不存在：$($pair[1])" }
+    }
+    if ($KernelsuNextDir) {
+        if (-not $NextEngine) { Stop-Chain '-KernelsuNextDir 只和 -NextEngine 一起用' }
+        foreach ($name in 'ksuinit', 'ksud', 'kernelsu.ko') {
+            if (-not (Test-Path -LiteralPath (Join-Path $KernelsuNextDir $name) -PathType Leaf)) { Stop-Chain "-KernelsuNextDir 缺少 $name" }
+        }
     }
     if ($NextEngine) {
         if (-not $NextSrc) { $NextSrc = Use-Local NextSrc $null '-NextSrc' -Optional }
@@ -1228,6 +1333,8 @@ try {
     $script:CurrentStage = 'package'
     Step '5. 打包（release.ps1）'
     $files = Get-PackageFiles
+    # 新引擎的 KernelSU：没给 -KernelsuNextDir、模块又还没公开发布时，由这里取齐三个文件（都发布了就留空，打包时按地址下载）
+    if ($NextEngine -and -not $KernelsuNextDir) { $KernelsuNextDir = Get-KernelsuNextDir $files.Manager }
     $fp = Get-PackageFingerprint $files
     $pk = $State.stages['package']
     $have = Test-PackageReuse $pk $fp
@@ -1242,6 +1349,11 @@ try {
         Done 'package' @{ fingerprint = $fp.hash; inputs = $fp.inputs; output = $Output }
     }
     Check-PackageOwn
+    if ($have -and $NextEngine) {
+        # 沿用时没有跑 release.ps1 的第 3 步，仍须按管理器提交复核包内 KernelSU 和许可证。
+        & $Python -I -X utf8 (Join-Path $Wt 'tools\pubrel\release_tools.py') verify-zip --output $Output
+        if ($LASTEXITCODE) { Stop-Chain '沿用的整包未通过 verify-zip' }
+    }
     if ($Until -eq 'package') { return }
 
     # ================= 6. replay

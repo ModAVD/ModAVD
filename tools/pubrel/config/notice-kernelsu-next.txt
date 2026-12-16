@@ -1,0 +1,22 @@
+===========================================================
+Notices for file(s):
+(package root) {directory}/ksuinit
+(package root) {directory}/ksud
+The notices is included for the library: KernelSU v{version} userspace
+
+===========================================================
+[ModAVD]
+ksuinit and ksud are unmodified x86_64 programs from KernelSU v{version}.
+License: GPL-3.0-or-later (full text in LICENSES\GPL-3.0.txt).
+Source: {source}/userspace
+
+===========================================================
+Notices for file(s):
+(package root) {directory}/kernelsu.ko
+The notices is included for the library: KernelSU v{version} kernel module
+
+===========================================================
+[ModAVD]
+License: GPL-2.0-only (full text in LICENSES\GPL-2.0-only.txt).
+Upstream source: {source}/kernel
+{module}
