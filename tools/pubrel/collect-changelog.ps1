@@ -28,7 +28,8 @@ param(
     # to config\changelog-held.json for this version, kept on a rerun without -Hold; 'none' clears (ModAVD#354)
     [string[]]$Hold = @(),
     [string]$Python,
-    [string]$MinorReason = ''
+    [string]$MinorReason = '',
+    [string[]]$KeepIncoming = @()
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -59,5 +60,8 @@ foreach ($item in $Note) { $arguments += @('--note', $item) }
 foreach ($item in $NoteEn) { $arguments += @('--note-en', $item) }
 if ($MinAutoMas) { $arguments += @('--min-automas', $MinAutoMas) }
 foreach ($item in $Hold) { $arguments += @('--hold', $item) }
+foreach ($topic in ($KeepIncoming -split ',')) {
+    if ($topic.Trim()) { $arguments += @('--keep-incoming', $topic.Trim()) }
+}
 & $Python -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') @arguments
 if ($LASTEXITCODE -ne 0) { throw "release_tools.py 返回 $LASTEXITCODE" }
