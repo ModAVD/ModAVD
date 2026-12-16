@@ -35,7 +35,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$t
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
-    'Get-PatchExport', 'Find-Issues', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextDir')
+    'Get-PatchExport', 'Find-Issues', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextDir')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -191,6 +191,54 @@ try { $issues = @(Find-Issues (@($classicSource) + $entries)) } catch { Check $f
 Check ($issues.Count -eq 1 -and $issues[0].Issue -eq 7 -and $issues[0].Note -match '模拟器源码补丁') 'first release: the scan finds the issue named in a new-engine patch'
 $IssueNumbers = @('8')
 Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找不到修它的 PR' 'first release: an issue no patch names is still reported'
+
+# 时间线和文件列表用离线数据，文件分类跑汇总更新说明用的 Python。
+& {
+    $Python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
+    $wtTool = Join-Path $PSScriptRoot 'release_tools.py'
+    $KeepIncoming = @('windows-keymap-sequence-drag', 'windows-socket-inheritance')
+    $IssueNumbers = @('483', '535', '536', '537', '538', '539')
+    $IssuesFile = Join-Path $OwnRoot 'overrides.psd1'
+    [IO.File]::WriteAllText($IssuesFile, "@{ Issues = @(@{ Issue = 539; Prs = @('ModAVD#549'); Kind = 'close'; Note = 'manual' }) }")
+    $timeline = @{
+        '483' = @(549, 566)
+        '535' = @(563)
+        '536' = @(564)
+        '537' = @(549, 563, 564)
+        '538' = @(563, 549, 563)
+    }
+    function Invoke-GhRead {
+        if ($args[0] -eq 'pr') { return 'false' }
+        if ($args[1] -match '/issues/(\d+)/timeline$') {
+            $id = $Matches[1]
+            if (-not $timeline.ContainsKey($id)) { throw "unexpected issue #$id" }
+            foreach ($num in $timeline[$id]) { "ModAVD/ModAVD#$num`tfix" }
+        } elseif ($args[1] -match '/pulls/(\d+)/files$' -and $args -contains '--paginate') {
+            switch ($Matches[1]) {
+                '549' { '["incoming/windows-keymap-sequence-drag/0001.patch","changelog.d/483-sequence-drag.fix.md"]' }
+                '563' { '["incoming/windows-socket-inheritance/0003.patch","package/tests/test-bridge-sync.ps1"]' }
+                '564' { '["incoming/windows-socket-inheritance/0004.patch"]'; '["package/modavd-bridge.ps1"]' }
+                '566' { '["changelog.d/note.fix.md"]' }
+                default { throw "unexpected PR $args" }
+            }
+        } else { throw "unexpected gh $args" }
+    }
+    $got = Find-Issues @()
+    Check ($got[0].Kind -eq 'keep' -and -not $got[0].Prs -and $got[0].Note -match 'incoming/windows-keymap-sequence-drag') 'keep #483 despite a notes-only PR'
+    Check ($got[1].Kind -eq 'keep' -and $got[1].Note -match 'incoming/windows-socket-inheritance') 'keep #535 with unshipped tests'
+    Check ($got[2].Kind -eq 'close' -and $got[2].Prs -join ',' -eq 'ModAVD#564') 'a shipped script on the second page counts'
+    Check ($got[3].Kind -eq 'close' -and $got[3].Prs -join ',' -eq 'ModAVD#564') 'only the shipped PR counts for a shared issue'
+    Check ($got[4].Kind -eq 'keep' -and $got[4].Note -match 'incoming/windows-keymap-sequence-drag、incoming/windows-socket-inheritance') 'name both held topics'
+    Check ($got[5].Kind -eq 'close' -and $got[5].Note -eq 'manual') 'IssuesFile takes precedence'
+    $IssuesFile = ''
+    $IssueNumbers = @('535')
+    $KeepIncoming = @('windows-socket-inheritance')
+    $got = Find-Issues @()
+    Check ($got[0].Kind -eq 'keep') 'a single KeepIncoming topic reaches the classifier as one argument'
+    $KeepIncoming = @()
+    $got = Find-Issues @()
+    Check ($got[0].Kind -eq 'close' -and $got[0].Prs -join ',' -eq 'ModAVD#563') 'without KeepIncoming the same PR counts'
+}
 
 # 下一版：上一版分支已有前两个补丁，只打新增的第三个
 $c3 = Add-Commit $srcTree 'c.txt' "four`n" "patch three`n`nRefs ModAVD/ModAVD#9"

@@ -571,7 +571,33 @@ def fragment_blobs(repo, ref):
     return blobs
 
 
-def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None):
+def kept_topics(paths, keep):
+    """Topics a ModAVD PR depends on exclusively. The binary and source packages select individual
+    files from package/, so e.g. its tests do not ship. Be conservative outside that directory."""
+    topics = set()
+    for path in paths:
+        if path.startswith(checks.FRAGMENT_DIR + "/"):
+            continue
+        if (path.startswith("package/") and path.removeprefix("package/") not in PACKAGE_TOOLS
+                and path not in OWN_SOURCES_ROOT.values()):
+            continue
+        parts = path.split("/", 2)
+        if len(parts) != 3 or parts[0] != "incoming" or parts[1] not in keep:
+            return []
+        topics.add(parts[1])
+    return sorted(topics)
+
+
+def incoming_pr_command(args):
+    """Find-Issues sends one JSON array of changed paths per page, including both sides of renames."""
+    paths = [path for line in sys.stdin for path in json.loads(line)]
+    if not paths:
+        raise ValueError("No changed paths returned for the PR")
+    print(json.dumps({"only_notes": all(p.startswith(checks.FRAGMENT_DIR + "/") for p in paths),
+                      "topics": kept_topics(paths, args.keep_incoming)}))
+
+
+def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, *, keep_incoming=()):
     """([(category, Chinese item, English item), ...] by file name, the previous release's tag or None) for the
     changelog.d files `commit` (released as `version`, None when not known) has and the previous release
     (previous_release) did not have. The items are the file's two lines; a line that names no issue or pull request
@@ -584,8 +610,10 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None):
     held back (the feature is not in it). They stay in changelog.d on the release branch, so merging it back to main
     takes nothing away; this version leaves out the ones held for it, and a file the previous release held counts as
     new now (it was in that release's tree but not in its notes). hold_for: the ModAVD release tag whose held files
-    are left out (default v<version>; the host IME is collected without a version)."""
-    held = held or {}
+    are left out (default v<version>; the host IME is collected without a version). With keep_incoming,
+    add the corresponding new files to held[hold_for] for the next release."""
+    if held is None:
+        held = {}
     hold_for = hold_for or ("v" + version if version else None)
     commit = git(repo, "rev-parse", "--verify", "--quiet", commit + "^{commit}")
     since = previous_release(repo, commit, version, component="ime" if prefix == "ModAVD/ModAVDHostIME" else None)
@@ -604,6 +632,16 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None):
                            f"its Chinese line differs from {since}, which already announced it: a new change takes a "
                            f"new file name")
             continue
+        if keep_incoming:
+            # Inspect the squash that added the file, even if a later commit edited its wording or a
+            # previous release already held it. A reference in the text may name the issue, not the PR.
+            added = git(repo, "log", "-1", "--no-renames", "--diff-filter=A", "--format=%H", commit, "--", f"{checks.FRAGMENT_DIR}/{name}")
+            paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", added)
+            if topics := kept_topics(paths.rstrip("\0").split("\0"), keep_incoming):
+                print(f"ModAVD: automatically held back {name} for {hold_for}: incoming/" + ", incoming/".join(topics))
+                holding.add(name)
+                held[hold_for] = sorted(holding)
+                continue
         try:
             category, zh, en = checks.fragment_item(name, blob(name, now))
         except ValueError as e:
@@ -759,12 +797,16 @@ def collect_command(args):
             wanted.setdefault(repo_name, []).append(file_name)
         if wanted:
             held[tag] = {k: sorted(set(v)) for k, v in sorted(wanted.items())}
-    holding = held.get(tag, {})
+    holding = held.get(tag, {}).copy()
+    keep = getattr(args, "keep_incoming", None) if "none" not in given else None
     changes, seen = {}, {}
     for name, repo, commit, prefix, released_as in collect_sources(args, version):
         mine = {t: v[name] for t, v in held.items() if name in v}
         seen[name] = set(fragment_blobs(repo, git(repo, "rev-parse", "--verify", "--quiet", commit + "^{commit}")))
-        items, since = new_fragments(repo, commit, prefix, released_as, mine, tag)
+        items, since = new_fragments(repo, commit, prefix, released_as, mine, tag,
+                                     keep_incoming=keep if name == "ModAVD" else ())
+        if tag in mine:
+            holding[name] = mine[tag]
         if holding.get(name):
             print(f"{name}: held back for {tag} (changelog-held.json): " + ", ".join(holding[name]))
         for category, zh, en in items:
@@ -780,7 +822,9 @@ def collect_command(args):
     known = ... if args.min_automas is None else (None if args.min_automas == "none" else args.min_automas)
     entry = collect_changelog(args.changelog, version, build_number(args.build), changes, args.note, known,
                               getattr(args, "note_en", None))
-    if given:
+    if given or holding != held.get(tag, {}):
+        if holding:
+            held[tag] = holding
         if held:
             save(held_path, {k: held[k] for k in sorted(held, key=checks.version_key, reverse=True)})
         elif held_path.is_file():
@@ -3932,7 +3976,7 @@ def cached_privacy_scan(privacy, files, allowlist, cache_path, write_only=False)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
-                                            "changelog-collect", "component-notes", "next-version", "next-engine-series", "next-ksu-profile", "chain-plan", "chain-edit",
+                                            "changelog-collect", "incoming-pr", "component-notes", "next-version", "next-engine-series", "next-ksu-profile", "chain-plan", "chain-edit",
                                             "chain-sync", "community-check", "launcher-check", "launcher-status"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
@@ -3976,7 +4020,7 @@ def main():
                 "launcher-status": lambda a: print(launcher_status(a.launcher_repo)),
                 "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay, "incoming": incoming,
                 "sources": sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
-                "privacy-release": privacy_release, "changelog-collect": collect_command,
+                "privacy-release": privacy_release, "changelog-collect": collect_command, "incoming-pr": incoming_pr_command,
                 "component-notes": component_notes_command, "next-version": next_version_command,
                 "next-engine-series": next_engine_series, "next-ksu-profile": next_ksu_profile_command,
                 "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,

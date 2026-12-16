@@ -16,7 +16,7 @@ release-chain.ps1：发版链从「改组件版本号」到「开好 ModAVD 发�
      发版分支上还没有、或者和这次的不一样的，开 PR 写 release/<版本>.SHA256SUMS.txt 和 component-notes 生成的 release/<版本>.md，
      等检查、合并。之后只改了 release/ 下文件的提交，产物沿用，不重编。
   4. changelog：ModAVD 的发版 worktree（<WorkRoot>\ModAVD，分支 release-prep/<版本>，从 upstream 的 release/0.<N>；没有这条分支就从
-     main 头建）里跑 collect-changelog.ps1（-Note、-NoteEn、-MinAutoMas、-Hold 照传），输入法重签了就把它的哈希钉进
+     main 头建）里跑 collect-changelog.ps1（-Note、-NoteEn、-MinAutoMas、-Hold、-KeepIncoming 照传），输入法重签了就把它的哈希钉进
      tools/pubrel/config/components.SHA256SUMS.txt，提交。
   5. package：用这个 worktree 的 release.ps1 打包。输入（worktree 里 package/、bridge/、prefetch/、scripts/、tools/pubrel/ 的树，组件发版
      分支头，组件产物、SDK、社区版管理器参数）记成指纹：指纹没变、输出还在就不重打；任何一项变了（比如组件发版分支上改了
@@ -986,6 +986,15 @@ function Get-IssuePatchText([object[]]$sources, [object[]]$prevSeries) {
     $text
 }
 
+# 逐页取完整的文件名（改名的两端都算），交给汇总更新说明用的同一套组包规则判断。
+function Get-IncomingPr([string]$repo, [int]$num) {
+    $paths = Invoke-GhRead api "repos/$repo/pulls/$num/files" --paginate --jq '[.[] | .filename, (.previous_filename // empty)] | @json'
+    $opts = @($KeepIncoming | ForEach-Object { "--keep-incoming=$_" })
+    $result = $paths | & $Python -I -X utf8 $wtTool incoming-pr @opts
+    if ($LASTEXITCODE) { Stop-Chain "判断 $repo#$num 是否留在 incoming/ 时出错" }
+    $result | ConvertFrom-Json
+}
+
 # 这一版关的 issue：带 0-pending-release 的（或 -IssueNumbers），逐个从时间线找修它的、已合的 PR（ModAVD 和组件仓库，去掉发版 PR），
 # 找不到就在新补丁目录的提交说明里找「ModAVD/ModAVD#N」（模拟器源码补丁没有 PR）；-IssuesFile 里写了的按它的
 function Find-Issues([object[]]$sources) {
@@ -998,6 +1007,7 @@ function Find-Issues([object[]]$sources) {
     $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
     $patchText = Get-IssuePatchText $sources $prevSeries
     $repos = @('ModAVD', 'ModAVDManager', 'ModAVDExtras', 'ModAVDHostIME', 'ModAVDKernelSU')
+    $prFiles = @{}
     $out = @(); $missing = @()
     # gh 给的号是 Int64，$override 的键是 Int32：ContainsKey 按类型比，先都转成 [int]
     foreach ($n in @($nums | ForEach-Object { [int]$_ } | Sort-Object -Unique)) {
@@ -1005,17 +1015,31 @@ function Find-Issues([object[]]$sources) {
         $issue = Get-GhJson issue view $n --repo "$Org/ModAVD" --json 'state,title'
         $kind = if ($issue.state -eq 'CLOSED') { 'comment' } else { 'close' }
         $jq = '.[] | select(.event == "cross-referenced" and .source.issue.pull_request.merged_at != null) | "\(.source.issue.repository.full_name)#\(.source.issue.number)\t\(.source.issue.title)"'
+        $kept = @()
         $prs = @(Invoke-GhRead api "repos/$Org/ModAVD/issues/$n/timeline" --paginate --jq $jq | ForEach-Object {
                 $ref, $title = $_ -split "`t", 2
                 $repo, $num = $ref -split '#'
                 $short = $repo.Substring($repo.IndexOf('/') + 1)
                 if ($repo.StartsWith("$Org/") -and $short -in $repos -and $title -notmatch '^发版') {
                     # 只加 changelog.d 说明文件的 PR（比如给模拟器源码补丁补的更新说明）不算修它的
-                    $onlyNotes = Invoke-GhRead pr view $num --repo $repo --json files --jq '[.files[].path | startswith("changelog.d/")] | all'
-                    if ("$onlyNotes".Trim() -ne 'true') { "$short#$num" }
+                    if ($KeepIncoming -and $short -eq 'ModAVD') {
+                        if (-not $prFiles.ContainsKey($ref)) { $prFiles[$ref] = Get-IncomingPr $repo $num }
+                        $pr = $prFiles[$ref]
+                        if ($pr.topics) { $kept += $pr.topics }
+                        elseif (-not $pr.only_notes) { "$short#$num" }
+                    } else {
+                        $onlyNotes = Invoke-GhRead pr view $num --repo $repo --json files --jq '[.files[].path | startswith("changelog.d/")] | all'
+                        if ("$onlyNotes".Trim() -ne 'true') { "$short#$num" }
+                    }
                 }
             } | Sort-Object -Unique)
         if ($prs) { $out += , @{ Issue = $n; Prs = $prs; Kind = $kind; Note = '' }; Note "#$n：$($prs -join '、')（$kind）"; continue }
+        if ($kept) {
+            $topics = ($kept | Sort-Object -Unique | ForEach-Object { "incoming/$_" }) -join '、'
+            $reason = "修复所需的补丁还留在 $topics，未随 ModAVD $Version 发布，等对应引擎重编后再关。"
+            $out += , @{ Issue = $n; Prs = @(); Kind = 'keep'; Note = $reason }
+            Note "#$n（keep）：$reason"; continue
+        }
         if ($patchText -match "ModAVD/ModAVD#$n(?!\d)") {
             $out += , @{ Issue = $n; Prs = @(); Kind = $kind; Note = "修改是模拟器源码补丁（没有 PR），随 $Version 重编的模拟器一起发。" }
             Note "#$n：模拟器源码补丁（$kind）"; continue
@@ -1324,6 +1348,7 @@ try {
     foreach ($n in $Note) { $ccl += @('-Note', $n) }
     foreach ($n in $NoteEn) { $ccl += @('-NoteEn', $n) }
     if ($MinAutoMas) { $ccl += @('-MinAutoMas', $MinAutoMas) }
+    if ($KeepIncoming) { $ccl += @('-KeepIncoming', ($KeepIncoming -join ',')) }
     if ($Hold.Count) { $ccl += @('-Hold'); $ccl += $Hold }
     & $PwshExe @ccl 2>&1 | Tee-Object -FilePath (Join-Path $WorkRoot 'logs\collect-changelog.log')
     if ($LASTEXITCODE) { Stop-Chain "collect-changelog.ps1 返回 $LASTEXITCODE（说明文件不合格就改那个文件再跑）" }

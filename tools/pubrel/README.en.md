@@ -125,7 +125,7 @@ One command takes a release from setting the component versions to an open ModAV
 pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.0] [-Sdk <SDK root>] [-Note … -NoteEn …] [-Hold <repository>:<file name>] [-IssuesFile <plan fragment.psd1>] [-KeepIncoming <topic,…>] [-Until <stage>] [-DryRun]
 ```
 
-`-KeepIncoming` is passed to `release.ps1` as is: `incoming/` topics that are merged but not in this release's patch series (the engine they patch is not rebuilt this time) stay in `incoming/` for the next rebuild. Without it, packaging stops on such a topic.
+`-KeepIncoming` is passed to `release.ps1` as is: `incoming/` topics that are merged but not in this release's patch series (the engine they patch is not rebuilt this time) stay in `incoming/` for the next rebuild. For PRs that change only those topics, changelog fragments and tests excluded from the package, the chain automatically holds the fragments for the next release and leaves issues fixed solely by those PRs open with a comment explaining why. Without it, packaging stops on such a topic.
 
 It works in stages and stops when one does not pass; do what it says and run the same command again, and what is done is recognized and skipped (state in `<WorkRoot>\chain-state.json`, default `<TempRoot>\rel-<version>`; every step is checked again against GitHub and the disk). `-Until <stage>` stops after that stage.
 

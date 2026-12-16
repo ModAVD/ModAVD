@@ -1845,14 +1845,14 @@ class ReleaseChecks(unittest.TestCase):
                 self.assertIn(part, src_text)
 
     @staticmethod
-    def commit_files(repo, files, tag=None):
+    def commit_files(repo, files, tag=None, message="x"):
         for rel, data in files.items():
             (repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (repo / rel).write_bytes(data)
         if not (repo / ".git").exists():
             release.git(repo, "init", "-q")
         release.git(repo, "add", "-A")
-        release.git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "x")
+        release.git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", message)
         if tag:
             release.git(repo, "tag", tag)
 
@@ -3415,6 +3415,64 @@ class ReleaseChecks(unittest.TestCase):
         release.save(held, {"v0.41.2": {"ModAVD": ["a.feat.md"]}})
         collect("0.41.2", hold=["none"], note=["更新前先关机"], note_en=["Shut down first"])
         self.assertFalse(held.exists())
+
+    def test_keep_incoming_pr(self):
+        drag, socket = "windows-keymap-sequence-drag", "windows-socket-inheritance"
+        keep = [drag, socket]
+        patch = f"incoming/{drag}/0001-drag.patch"
+        tests = [f"incoming/{socket}/0003-retry.patch", "package/tests/test-bridge-sync.ps1"]
+        self.assertEqual(release.kept_topics(tests, keep), [socket])
+        self.assertEqual(release.kept_topics([patch, *tests], keep), keep)
+        self.assertEqual(release.kept_topics(tests, []), [])
+        self.assertEqual(release.kept_topics(["changelog.d/x.fix.md", tests[1]], keep), [])
+        for other in ["incoming/windows-keymap-sequence-drag-extra/x.patch", "package/modavd-bridge.ps1",
+                      "package/LICENSE", "bridge/src/x.c", "prefetch/src/prefetch.c"]:
+            self.assertEqual(release.kept_topics([patch, other], keep), [], other)
+        with mock.patch.object(release, "PACKAGE_TOOLS", [tests[1].removeprefix("package/")]):
+            self.assertEqual(release.kept_topics(tests, keep), [])
+
+    def test_keep_incoming_changelog(self):
+        root = self.folder()
+        pub, log = root / "pub", root / "changelog.json"
+        held = log.with_name(release.HELD_FILE)
+        release.save(log, [{"version": "v0.51.1", "build": "0.51.0", "min_automas": "5.9.0-beta.1",
+                            "changes": {"修复": ["旧版"]}}])
+        topic = "windows-keymap-sequence-drag"
+        fragment = "483-sequence-drag.fix.md"
+        self.commit_files(pub, {"changelog.d/README.md": b"readme"}, "v0.51.1")
+        self.commit_files(pub, {f"incoming/{topic}/0001-drag.patch": b"drag",
+                                f"changelog.d/{fragment}": "拖动 (#483)\nDrag".encode()}, message="拖动 (#549)")
+        self.commit_files(pub, {f"changelog.d/{fragment}": "拖动 (#483)\nDrag a tap".encode()})
+        self.commit_files(pub, {"incoming/windows-socket-inheritance/0003-retry.patch": b"retry",
+                                "package/tests/test-bridge-sync.ps1": b"test"}, message="重试 (#563)")
+        self.commit_files(pub, {f"incoming/{topic}/0002-mixed.patch": b"mixed", "package/modavd-bridge.ps1": b"ship",
+                                "changelog.d/mixed.fix.md": "混合\nMixed".encode()}, message="混合 (#564)")
+        self.commit_files(pub, {"changelog.d/manual.fix.md": "另一个\nAnother".encode()})
+
+        def collect(version="0.52.0", keep=(), hold=()):
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                release.collect_command(SimpleNamespace(build="0.51", version=version, changelog=str(log),
+                                                        repository=str(pub), note=[], min_automas=None,
+                                                        keep_incoming=keep, hold=hold))
+            return printed.getvalue()
+
+        collect()
+        self.assertFalse(held.exists())
+        self.assertEqual(len(release.load(log)[0]["changes"]["修复"]), 3)
+        keep = [topic, "windows-socket-inheritance"]
+        said = collect(keep=keep, hold=["ModAVD:manual.fix.md"])
+        self.assertIn(f"automatically held back {fragment} for v0.52.0: incoming/{topic}", said)
+        self.assertEqual(release.load(held)["v0.52.0"]["ModAVD"], [fragment, "manual.fix.md"])
+        self.assertEqual(release.load(log)[0]["changes"], {"修复": ["混合 (#564)"]})
+        collect(keep=keep, hold=["none"])
+        self.assertFalse(held.exists())
+        self.assertEqual(len(release.load(log)[0]["changes"]["修复"]), 3)
+        collect(keep=keep)
+        self.assertEqual(release.load(held)["v0.52.0"]["ModAVD"], [fragment])
+        release.git(pub, "tag", "v0.52.0")
+        collect("0.52.1")
+        self.assertEqual(release.load(log)[0]["changes_en"], {"Fixed": ["Drag a tap (#483)"]})
 
     def test_previous_release_by_version(self):
         """The previous release is the release tag of the highest version below this one, not the nearest tag going
