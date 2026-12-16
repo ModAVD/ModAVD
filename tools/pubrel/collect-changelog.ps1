@@ -6,7 +6,7 @@ param(
     # emulator build, as release.ps1 -Build: masN up to mas41, then 0.N (Pkg.BuildId=0.N.0)
     [Parameter(Mandatory)][ValidatePattern('^(mas[1-9][0-9]*|(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.0)?)$')][string]$Build,
     # this release's version; without it worked out from the newest ModAVD release tag (release_tools.py next-version:
-    # the emulator rebuilt -> 0.(N+1).0, not rebuilt -> 0.N.(P+1)); give it only to override that
+    # the emulator rebuilt or -MinorReason given -> 0.(N+1).0, otherwise -> 0.N.(P+1)); give it only to override that
     [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')][string]$Version,
     # ModAVD release checkout (default: the checkout these tools are in); read at its HEAD
     [string]$Repository,
@@ -27,7 +27,8 @@ param(
     # changelog.d files this release holds back, <repository>:<file name> (ModAVDManager:262-installer.feat.md); written
     # to config\changelog-held.json for this version, kept on a rerun without -Hold; 'none' clears (ModAVD#354)
     [string[]]$Hold = @(),
-    [string]$Python
+    [string]$Python,
+    [string]$MinorReason = ''
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -42,7 +43,7 @@ if (-not $Python) { $Python = Use-Local Python $null '-Python' -Optional }
 if (-not $Python) { $Python = (Get-Command python.exe -ErrorAction SilentlyContinue).Source }
 if (-not $Python) { throw '找不到 Python 3.12：给 -Python，或者设 MODAVD_PYTHON、本机配置 Python' }
 if (-not $Version) {
-    $Version = & $Python -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') next-version --build $Build --repository $Repository --changelog $Changelog | Select-Object -Last 1
+    $Version = & $Python -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') next-version --build $Build --repository $Repository --changelog $Changelog "--minor-reason=$MinorReason" | Select-Object -Last 1
     if ($LASTEXITCODE -or $Version -notmatch '^\d+\.\d+\.\d+$') { throw "算不出这一版的版本号（release_tools.py next-version）：$Version；给 -Version" }
     Write-Host "版本号：$Version（按上一版和 -Build $Build 算的）"
 }

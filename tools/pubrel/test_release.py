@@ -773,8 +773,14 @@ class ReleaseChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, name + ".*SHA-256"):
                     release.ksu_input(args, record)
                 path.write_bytes(blob)
-            release.assemble(args)
-            own = release.load(args.output / "snapshot.json")["own"]
+            args.minor_reason = "新引擎改用 Google Play 正式版系统镜像"
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                release.assemble(args)
+            snapshot = release.load(args.output / "snapshot.json")
+            self.assertEqual(snapshot["minor_reason"], args.minor_reason)
+            self.assertIn(args.minor_reason, output.getvalue())
+            self.assertNotIn("minor_reason", release.load(args.snapshot))
+            own = snapshot["own"]
             self.assertEqual(own["kernelsu"]["file"], KSU_FILE)
             self.assertEqual(own["kernelsu_next_module"]["tag"], "v0.50.0")
             directory = tree / "sdk/emulator/engine-next/kernelsu/3.3.2/android16-6.12"
@@ -3671,6 +3677,27 @@ class ChainRelease(unittest.TestCase):
         release.save(log, [{"version": "v0.43.0", "build": "0.43.0"}])
         with self.assertRaisesRegex(ValueError, "no entry for v0.44.0"):
             release.previous_package(str(root / "modavd"), log)
+
+    def test_minor_reason(self):
+        root = self.folder()
+        repo, log = root / "modavd", root / "changelog.json"
+        prev = {"version": "v0.51.1", "build": "0.51.0"}
+        self.commit_files(repo, {"a": b"1"}, prev["version"])
+        release.save(log, [prev])
+        cmd = [sys.executable, "-I", str(HERE / "release_tools.py"), "next-version", "--build", "0.51",
+               "--repository", str(repo), "--changelog", str(log)]
+        reason = "新引擎改用 Google Play 正式版系统镜像"
+        for extra, expected in [([], "0.51.2"), (["--minor-reason", "  "], "0.51.2"),
+                                (["--minor-reason", reason], "0.52.0")]:
+            self.assertEqual(subprocess.check_output(cmd + extra, text=True).strip(), expected)
+
+        entries = [{"version": "v0.52.0", "build": "0.51.0"}, prev]
+        for value in ("", "  ", reason):
+            _, stop = release.component_table({}, "0.52.0", "0.51.0", entries, minor_reason=value)
+            self.assertEqual(bool(stop), value != reason, stop)
+        self.assertFalse(release.emulator_version_problem("0.51.2", "0.51.0", entries))
+        for version in ("0.51.2", "0.52.1", "0.53.0", "1.0.0"):
+            self.assertTrue(release.emulator_version_problem(version, "0.51.0", entries, reason), version)
 
     def test_emulator_version_rule(self):
         prev = {"version": "v0.44.0", "build": "0.44.0"}
