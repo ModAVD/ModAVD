@@ -12,5 +12,8 @@ LOCAL_SRC_FILES := native_bridge_shim.cc
 # Check the output with:  llvm-readelf -r libmodavd_bridge.so | grep TPOFF64
 # (must print nothing).
 LOCAL_CPPFLAGS  := -std=c++17 -fvisibility=hidden -O2 -Wall -Wextra -fno-exceptions -fno-rtti
+ifeq ($(MODAVD_NEXT),1)
+LOCAL_CPPFLAGS += -DMODAVD_NEXT=1
+endif
 LOCAL_LDLIBS    := -llog -ldl
 include $(BUILD_SHARED_LIBRARY)
