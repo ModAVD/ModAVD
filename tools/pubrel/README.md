@@ -136,7 +136,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.
 
 `-KeepIncoming` 原样传给 `release.ps1`：`incoming/` 里已经合进来、但这一版没收进补丁系列的主题（它改的那套引擎这次不重编），留在 `incoming/` 等下次重编。不给时组包遇到这种主题会停下。给了就先检查已有的发版 worktree；还没建时，取回上游更新后再检查准备从它建树的提交（`-NoFetch` 直接用本地记录），旧分支的工具不支持就停在预检，先同步 `tools/pubrel/` 的配套脚本再跑。
 
-只改了这些主题（可以带更新说明和不进包的测试）的 PR，更新说明自动留到下一版。PR 正文按贡献说明单列 `Refs ModAVD/ModAVD#编号` 的工单记成 `hold`，即使别的修复已经发了也不评论、不关，留着 `0-pending-release`，下一版再核。时间线上顺手提到的不算；要例外用 `-IssuesFile` 明确指定。
+只改了这些主题（可以带更新说明、文档和不进包的测试）的 PR，更新说明即使后来改过文件名也自动留到下一版。PR 正文用 `Refs ModAVD/ModAVD#编号` 指明的工单（也认行内的 `Refs` 和用逗号、顿号分开的多个完整编号）记成 `hold`，即使别的修复已经发了也不评论、不关，留着 `0-pending-release`，下一版再核。时间线上顺手提到的不算；要例外用 `-IssuesFile` 明确指定。
 
 按阶段做，前一步没过就停；照提示处理以后再跑同一条命令，做过的认出来跳过（状态在 `<WorkRoot>\chain-state.json`，默认 `<TempRoot>\rel-<版本>`；每一步都按 GitHub 和磁盘上的实际情况再核一遍）。`-Until <阶段>` 做完那一阶段就停。
 

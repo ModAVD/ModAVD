@@ -645,8 +645,8 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         if ($args[0] -eq 'issue') { return @{ state = 'OPEN'; title = 'fix' } }
         if ($args[0] -ne 'pr' -or $args[-1] -ne 'body') { throw "unexpected gh $args" }
         switch ($args[2]) {
-            '549' { @{ body = "See ModAVD/ModAVD#537`r`nRefs ModAVD/ModAVD#483`r`nRefs ModAVD/ModAVD#538" } }
-            '563' { @{ body = "Refs ModAVD/ModAVD#535`nRefs ModAVD/ModAVD#5370`nRefs ModAVD/ModAVD#538" } }
+            '549' { @{ body = "See ModAVD/ModAVD#537`r`n- Refs ModAVD/ModAVD#483、ModAVD/ModAVD#538（补丁）" } }
+            '563' { @{ body = "修复：Refs: ModAVD/ModAVD#535, ModAVD/ModAVD#5370; see ModAVD/ModAVD#537`nRefs ModAVD/ModAVD#538" } }
             default { throw "unexpected PR body $args" }
         }
     }
@@ -667,6 +667,8 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
             }
         } else { throw "unexpected gh $args" }
     }
+    Check (((Get-IncomingPr 'ModAVD/ModAVD' 549).refs -join ',') -ceq '483,538') 'Refs in a bullet, two targets and trailing text'
+    Check (((Get-IncomingPr 'ModAVD/ModAVD' 563).refs -join ',') -ceq '535,5370,538') 'inline Refs and a standalone line, not incidental mentions'
     $got = Find-Issues @()
     Check ($got[0].Kind -eq 'hold' -and -not $got[0].Prs -and $got[0].Note -match 'incoming/windows-keymap-sequence-drag') '#483: held #549 outweighs shipped #533 and Manager #382, ignoring notes-only #566'
     Check ($got[1].Kind -eq 'hold' -and -not $got[1].Prs -and $got[1].Note -match 'incoming/windows-socket-inheritance') '#535: held #563 outweighs Manager #386'

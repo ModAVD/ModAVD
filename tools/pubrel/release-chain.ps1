@@ -1213,12 +1213,15 @@ function Get-IncomingPr([string]$repo, [int]$num) {
     $result = $paths | & $Python -I -X utf8 $wtTool incoming-pr @opts
     if ($LASTEXITCODE) { Stop-Chain "判断 $repo#$num 是否留在 incoming/ 时出错" }
     $pr = $result | ConvertFrom-Json
-    # 时间线也会带上顺手提到它的 PR。留在 incoming/ 的补丁只拦正文按 CONTRIBUTING 写了独立 Refs 行的工单。
+    # 只取 Refs 后紧跟的工单列表，允许行内引用、列表符号和尾注，不把同一行别处顺带提到的工单算进来。
     $refs = @()
     if ($pr.topics) {
         $body = (Get-GhJson pr view $num --repo $repo --json body).body
-        $refs = @([regex]::Matches([string]$body, '(?im)^[ \t]*Refs[ \t]+ModAVD/ModAVD#(\d+)[ \t]*\r?$') |
-            ForEach-Object { [int]$_.Groups[1].Value })
+        $issueRef = 'ModAVD/ModAVD#(?<issue>[0-9]+)\b'
+        $list = "(?i)\bRefs(?:[ \t]+|[ \t]*[:：][ \t]*)$issueRef(?:[ \t,，、;；]+$issueRef)*"
+        $refs = @(foreach ($m in [regex]::Matches([string]$body, $list)) {
+            foreach ($id in $m.Groups['issue'].Captures) { [int]$id.Value }
+        })
     }
     @{ topics = $pr.topics; only_notes = $pr.only_notes; refs = $refs }
 }
