@@ -168,7 +168,7 @@ git am --keep-cr ../patches/qemu/0.51.0/*.patch
 | 项目 | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁目录 |
 | --- | --- | --- | --- |
 | goldfish（启动器） | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 见下表 |
-| QEMU | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 没有补丁，照基准用 |
+| QEMU | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 见下表（0.51.0 仍用未打补丁的基准） |
 | gfxstream | `platform/hardware/google/gfxstream` | `5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942` | 没有补丁，照基准用 |
 
 有补丁的目录登记在 `series.json`（`dir` 以 `next/` 开头），和经典各组一样由 `scripts/checks.py patches` 浅取基准回放、核对补丁数和树：
@@ -176,6 +176,7 @@ git am --keep-cr ../patches/qemu/0.51.0/*.patch
 | 目录（新一代引擎） | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁数 | 平台 | 回放后的树 = 本地分支头 | 许可证 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 8 | windows / all | `ef8eac94c9af660f61a9cf37b22877c51a6f557f` | 按所改文件，见下文：2 个 Apache-2.0，6 个按文件分 |
+| `next/qemu/17124834` | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 1 | windows | `518c0a792f211ec85c5c56774752936a35adb084` | 按所改文件：GPL-2.0-only、GPL-2.0-or-later、MIT |
 
 `next/goldfish/17124834` 收这几类改动：
 - 隐私（0001–0004，标题以 `MAS local:` 开头，平台 `all`）：启动器不再下载远端特性开关（0001）、不再检查更新（0002）、不再上传使用统计，也不读 Android Studio 的统计授权（0003，`-metrics-to-console`、`-metrics-to-file` 照旧写本地），不再上传崩溃报告，`crashreport --upload` 直接报错（0004）。
@@ -186,6 +187,10 @@ git am --keep-cr ../patches/qemu/0.51.0/*.patch
 
 许可证按所改文件的文件头：0001、0002 只改 Apache-2.0 文件头的 `main_lib.cc`；0003 改 Apache-2.0 文件头的 `main_lib.cc`、`configure_metrics_writer.h`，以及没有文件头的 `help.cc`、`cmdline_options.h`（goldfish 仓库根目录没有 `LICENSE`）；0004 改 GPL-2.0 文件头的 `crash_uploader.cc`，Apache-2.0 文件头的 `crashreport.cc`、`main_lib.cc`；0005 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0006 新增和修改的源文件都是 Apache-2.0 文件头，另改四个没有文件头的 `BUILD.bazel`；0007 改的源文件都是 Apache-2.0 文件头，另改一个没有文件头的 `DESIGN.md`；0008 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`。
 
+`next/qemu/17124834` 的 0001（Windows，ModAVD/ModAVD#576）只处理气球设备上报的空闲页。QEMU 11 已有上报队列，但 Windows 没有 `madvise`。对自有的私有匿名内存，优先用 `DiscardVirtualMemory`，失败时用 `MEM_RESET` 加 `VirtualUnlock`；协商了零填充值时只移出工作集，非零填充值仍跳过。不解除内存提交，不改变迁移和普通气球充放气的丢页语义。尚待编译和实机测量。
+
+0001 所改的 `hw/virtio/virtio-balloon.c` 和 `include/hw/virtio/virtio-balloon.h` 是 GPL-2.0-only，`include/qemu/osdep.h` 是 GPL-2.0-or-later，`util/oslib-win32.c` 是 MIT。
+
 「回放后的树」一栏是本地分支头的提交编号，它不在公开服务器上；核对时比的是树：回放后的树（`git rev-parse HEAD^{tree}`）和这个提交的树相同。
 
 回放示例：
@@ -195,4 +200,10 @@ git init goldfish && cd goldfish
 git fetch --depth 1 https://android.googlesource.com/platform/hardware/generic/goldfish e5796de409e8e612fa969f313ceabb4a9ea61d93
 git checkout -b next FETCH_HEAD
 git am --keep-cr ../patches/next/goldfish/17124834/*.patch
+
+cd ..
+git init qemu11 && cd qemu11
+git fetch --depth 1 https://android.googlesource.com/platform/external/qemu e5999e05bcf002fbb49efe65942849d55b71488a
+git checkout -b next FETCH_HEAD
+git am --keep-cr ../patches/next/qemu/17124834/*.patch
 ```
