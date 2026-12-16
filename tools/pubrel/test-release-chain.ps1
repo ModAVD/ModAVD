@@ -36,7 +36,8 @@ if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
-    'Get-PatchExport', 'Find-Issues', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextDir')
+    'Get-PatchExport', 'Find-Issues', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextDir',
+    'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Test-Ancestor')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -219,6 +220,83 @@ Write-Host '== Package resume'
     Write-Lf $notes 'generated'
     Write-ReleaseCommits
     Check ((Test-PackageReuse $pk $fp) -and -not (Invoke-Git $Wt status --porcelain)) 'clean after release commits'
+}
+
+# ================= release.ps1 在第 6–8 步失败后续跑：还原它留下的 manifests/、incoming/
+Write-Host '== Package leftovers'
+& {
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $Version = '0.51.1'; $Build = '0.51'; $BuildFull = '0.51.0'
+    $Repository = $Wt = New-Repo (Join-Path $OwnRoot 'leftovers')
+    $Output = $OutputRoot = Join-Path $OwnRoot 'leftovers-out'
+    $WorkRoot = $OwnRoot
+    $StatePath = Join-Path $OwnRoot 'leftovers.json'
+    $Sdk = Join-Path $OwnRoot 'leftovers-sdk'
+    New-Item -ItemType Directory -Force $Sdk | Out-Null
+    Write-Lf (Join-Path $Sdk 'build-info.json') '{}'
+    $PrivateRules = Join-Path $OwnRoot 'leftovers-rules.json'
+    Write-Lf $PrivateRules '{}'
+    $State = @{ stages = @{} }
+    Add-Commit $Wt 'manifests/manifest-test.xml' 'old' 'manifest' | Out-Null
+    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Wt 'incoming/kept/b.patch' 'kept' 'kept topic' | Out-Null
+    foreach ($dir in 'source', 'logs') { New-Item -ItemType Directory -Force (Join-Path $Output $dir) | Out-Null }
+    Write-Lf (Join-Path $Output 'source/manifest-test.xml') 'generated'
+    Write-Lf (Join-Path $Output 'logs/incoming.json') '[{"topic":"topic","patch":"a.patch"}]'
+    $calls = @{ packages = 0 }
+    $PwshExe = { $calls.packages++ }
+    $files = @{}
+    # 第 4、5 步做了以后失败：清单同步了、收掉的 topic 已 git rm，第 6–8 步没过；状态是旧版本的（没有摘要）
+    Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
+    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Invoke-Package $files
+    Check ($calls.packages -eq 1 -and -not (Invoke-Git $Wt status --porcelain) -and
+        (Get-Content -LiteralPath (Join-Path $Wt 'manifests/manifest-test.xml') -Raw) -ceq 'old' -and
+        (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic/a.patch'))) 'restore the packager leftovers and package again (old state, no summary)'
+    # 收掉的 topic 不在输出的 incoming.json 里：判断不了是中途产物，不还原、也不接着打包
+    Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
+    Invoke-Git $Wt rm -q -r -- incoming/kept
+    Check-Throws { Invoke-Package $files } '判断不了是不是 release.ps1 留下的'
+    Check ($calls.packages -eq 1 -and (Get-Content -LiteralPath (Join-Path $Wt 'manifests/manifest-test.xml') -Raw) -ceq 'generated' -and
+        -not (Test-Path -LiteralPath (Join-Path $Wt 'incoming/kept/b.patch'))) 'unverified leftovers are left alone'
+    Invoke-Git $Wt checkout -q HEAD -- manifests incoming
+    # 有摘要、其余是记下的那份：还原后摘要按干净的工作树记下，并要求重打
+    $State = @{ stages = @{} }
+    Done 'package' @{ fingerprint = 'fp'; output = $Output; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD) -WithoutPackage) }
+    Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
+    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Invoke-Package $files
+    $pk = $State.stages.package
+    Check ($calls.packages -eq 2 -and $pk.data.repack -and (Test-PackageWorktree $pk) -and -not (Invoke-Git $Wt status --porcelain)) 'a recorded summary is re-keyed after restoring'
+}
+
+# ================= 续跑前上游发版分支前进：按新 HEAD 重算摘要，别的变化仍停
+Write-Host '== Resume after the release branch moves'
+& {
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $ReleaseBranch = 'release/0.50'; $RelBranch = 'release-prep/0.50.0'; $ModavdBase = ''
+    $Repository = New-Repo (Join-Path $OwnRoot 'merge')
+    $Wt = Join-Path $OwnRoot 'merge-wt'
+    $StatePath = Join-Path $OwnRoot 'merge.json'
+    Add-Commit $Repository 'a.txt' "one`n" 'base' | Out-Null
+    Invoke-Git $Repository branch $ReleaseBranch | Out-Null
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch | Out-Null
+    Invoke-Git $Repository worktree add -q -b $RelBranch $Wt $ReleaseBranch | Out-Null
+    $State = @{ stages = @{} }
+    # 组包后撤回过的摘要：干净工作树，记的是 HEAD 加一个换行
+    Done 'package' @{ fingerprint = 'fp'; output = (Join-Path $OwnRoot 'merge-out'); worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) }
+    Invoke-Git $Repository checkout -q $ReleaseBranch
+    Add-Commit $Repository 'b.txt' "two`n" 'upstream moves' | Out-Null
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Open-ReleaseWorktree
+    $pk = $State.stages.package
+    Check ((Test-PackageWorktree $pk) -and $pk.data.repack) 'an upstream merge re-keys the package summary and invalidates the package'
+    # 再记一次摘要，然后加一个没记下的改动：合并照做，但核不上就停
+    Done 'package' @{ fingerprint = 'fp'; output = (Join-Path $OwnRoot 'merge-out'); worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) }
+    Write-Lf (Join-Path $Wt 'extra.txt') 'extra'
+    Add-Commit $Repository 'c.txt' "three`n" 'upstream moves again' | Out-Null
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Check-Throws { Open-ReleaseWorktree } '工作树改动和记下的摘要对不上' 'an extra change is not blessed by the merge'
 }
 
 # ================= 跑主流程的第 4、5 步（包括两处 -Until），不运行其他阶段。

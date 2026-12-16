@@ -4557,7 +4557,8 @@ $fp = @{{ hash = 'fp' }}
         (wt / "release").mkdir()
         (root / "logs").mkdir()
         text = self.ps_functions("release-chain.ps1", "Test-PackageReuse", "Test-PackageWorktree", "Get-PackageWorktreeKey",
-                                 "Invoke-Git", "Sha", "Invoke-Package", "Test-Privacy", "Stop-Chain") + f"""
+                                 "Invoke-Git", "Sha", "Invoke-Package", "Test-Privacy", "Stop-Chain",
+                                 "Restore-PackageDirs", "Save-PackageTransition", "Try-Git", "Ok", "Save-State", "Write-Lf") + f"""
 $ErrorActionPreference = 'Stop'
 $Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $WorkRoot = $OutputRoot = $Scanner = '{root}'
 $GitExe = 'git'; $Utf8 = [Text.UTF8Encoding]::new($false)

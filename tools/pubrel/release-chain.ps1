@@ -616,6 +616,30 @@ function Publish-ComponentFiles([string]$k, [string]$head, $art) {
 }
 
 # ModAVD 的发版 worktree：分支 release-prep/<版本>，从 upstream 的 release/0.<N>（没有就从 main 头）；那条分支前进了就并进来
+# 上游发版分支并进来以后 HEAD 变了：组包摘要要是记在合并前的 HEAD 上（同一份工作树改动），就按新 HEAD 重算摘要、
+# 作废打包；别的变化仍然停下，并说清怎么恢复。
+function Sync-PackageAfterMerge([string]$before, [string]$upstream) {
+    $pk = $State.stages.package
+    if (-not $pk -or -not $pk.data -or -not $pk.data.worktree) { return }
+    $head = "$(Invoke-Git $Wt rev-parse HEAD)".Trim()
+    if ($head -ceq $before) { return }
+    $recover = "核对 $Wt 的改动（git status）；确认只是这次自动合并、没有别的改动，就 git -C $Wt reset --merge $before 退回合并前的 HEAD 再跑"
+    $parents = @("$(Invoke-Git $Wt rev-list --parents -n 1 $head)".Trim() -split ' ')
+    if ($head -cne $upstream) {
+        # 合并提交：第一父是合并前的 HEAD，第二父是并进来的上游分支头；快进时 HEAD 直接就是上游分支头。
+        if ($parents.Count -ne 3 -or $parents[1] -cne $before -or $parents[2] -cne $upstream) {
+            Stop-Chain "$Wt 的 HEAD 从 $($before.Substring(0, 12)) 变成了 $($head.Substring(0, 12))，不是这次并上游 $ReleaseBranch（$($upstream.Substring(0, 12))）的结果：$recover"
+        }
+    }
+    $key = Get-PackageWorktreeKey ([bool]$pk.data.filling) $head $before $pk.data.worktree
+    if (-not $key) {
+        Stop-Chain "$Wt 的 HEAD 从 $($before.Substring(0, 12)) 变成 $($head.Substring(0, 12))（并入了上游 $ReleaseBranch），工作树改动和记下的摘要对不上：$recover"
+    }
+    $pk.data.worktree = $key
+    $pk.data.repack = $true
+    Save-State
+    Ok "HEAD 并入上游 $ReleaseBranch 后变了：工作树摘要按 $($head.Substring(0, 12)) 重算，打包作废重打"
+}
 function Open-ReleaseWorktree {
     $up = "$(Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch^{commit}")".Trim()
     if (-not (Test-Path -LiteralPath $Wt)) {
@@ -631,8 +655,10 @@ function Open-ReleaseWorktree {
     if ($branch -ne $RelBranch) { Stop-Chain "$Wt 不在 $RelBranch 上（在 $branch）" }
     if ($up -and -not $ModavdBase -and -not (Test-Ancestor $Wt $up 'HEAD')) {
         Note "upstream 的 $ReleaseBranch 前进了，并进 $RelBranch"
+        $before = "$(Invoke-Git $Wt rev-parse HEAD)".Trim()
         & $GitExe -C $Wt merge -q --no-edit "refs/remotes/upstream/$ReleaseBranch"
         if ($LASTEXITCODE) { & $GitExe -C $Wt merge --abort; Stop-Chain "把 upstream 的 $ReleaseBranch 并进 $RelBranch 有冲突：在 $Wt 里自己并好再跑" }
+        Sync-PackageAfterMerge $before $up
     }
     Ok "$Wt（$RelBranch，$(Invoke-Git $Wt rev-parse --short=12 HEAD)）"
 }
@@ -831,13 +857,74 @@ function Save-PackageTransition($pk, [string]$before, [string]$remaining, [strin
     $pk.data.repack = -not $expectedTree
     Save-State
 }
+# release.ps1 自己留下的中途产物：manifests/ 里同步的清单、已经收掉的 incoming/ 主题。续跑时看这两处：
+# 只有它们有改动、其余仍和记下的工作树摘要一致（没有摘要时其余必须干净）、而且改动和记下的打包输出对得上
+# （manifests/ 的文件等于输出 source/ 里的同名文件，incoming/ 删掉的主题在输出的 incoming.json 里），
+# 才还原它们、把打包作废。返回 $true 表示还原过；摘要本来就对得上时返回 $false，交给调用处原来的处理。
+function Restore-PackageDirs($pk) {
+    $dirty = @(Invoke-Git $Wt -c core.quotepath=false status --porcelain --no-renames --untracked-files=all)
+    $left = @($dirty | Where-Object { $_.Substring(3).Trim('"') -cmatch '^(manifests|incoming)/' })
+    if (-not $left) { return $false }
+    $other = @($dirty | Where-Object { $_.Substring(3).Trim('"') -cnotmatch '^(manifests|incoming)/' })
+    $head = "$(Invoke-Git $Wt rev-parse HEAD)".Trim()
+    $filling = [bool]($pk -and $pk.data.filling)
+    $saved = if ($pk -and $pk.data) { [string]$pk.data.worktree } else { '' }
+    # 摘要和现在的工作树一致：组包完成以后这两处改动是要提交的发版内容，不是要还原的中途产物。
+    if ($saved -and (Test-PackageWorktree $pk)) { return $false }
+    if ($saved) {
+        # 只在其余改动还是记下的那份时，才把这两处当成组包的中途产物。
+        $remaining = Get-PackageWorktreeKey $filling $head $head $saved -WithoutPackage
+        if ($null -eq $remaining) { return $false }
+    } else {
+        # 旧状态没有摘要：和主线一样，这两处以外有改动就先停下。
+        if ($other) { Stop-Chain "$Wt 有没提交的改动，要重打包先提交或还原：$($other -join '；')" }
+        $remaining = ''
+    }
+    $out = if ($pk -and $pk.data -and $pk.data.output) { [string]$pk.data.output } else { $Output }
+    $topics = @{}
+    $bad = $false
+    $log = Join-Path $out 'logs/incoming.json'
+    if (Test-Path -LiteralPath $log -PathType Leaf) {
+        foreach ($e in @(Get-Content -LiteralPath $log -Raw -Encoding utf8 | ConvertFrom-Json)) {
+            if (-not $e.kept) { $topics[[string]$e.topic] = $true }
+        }
+    }
+    foreach ($line in $left) {
+        $status = $line.Substring(0, 2); $path = $line.Substring(3).Trim('"')
+        if ($path -cmatch '^incoming/') {
+            $topic = ($path -split '/')[1]
+            if ($status -cne 'D ' -or -not $topics.ContainsKey($topic)) { $bad = $true; break }
+            continue
+        }
+        $file = Join-Path $Wt $path
+        $src = Join-Path $out ('source/' + (Split-Path $path -Leaf))
+        if ($status -cnotin ' M', '??' -or -not (Test-Path -LiteralPath $src -PathType Leaf) -or
+                -not (Test-Path -LiteralPath $file -PathType Leaf) -or (Sha $file) -ne (Sha $src)) { $bad = $true; break }
+    }
+    if ($bad) {
+        # 有摘要时交给调用处原来的提示；没有摘要时只能在这里说清楚。
+        if ($saved) { return $false }
+        Stop-Chain "$Wt 的 manifests/、incoming/ 改动和记下的打包输出对不上，判断不了是不是 release.ps1 留下的：核对后再跑；确认是就 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming 还原"
+    }
+    foreach ($p in 'manifests', 'incoming') {
+        if (Try-Git $Wt ls-tree -d HEAD $p) { Invoke-Git $Wt checkout -q HEAD '--' $p | Out-Null }
+        if (Test-Path -LiteralPath (Join-Path $Wt $p)) { Invoke-Git $Wt clean -fdq '--' $p | Out-Null }
+    }
+    if ($saved) { Save-PackageTransition $pk $head $remaining }
+    elseif ($pk -and $pk.data) { $pk.data.repack = $true; Save-State }
+    Ok '还原了 release.ps1 留下的 manifests/、incoming/ 中途产物，打包作废重打'
+    $true
+}
 function Invoke-Package($files) {
     # 不能把别人改的 manifests/ 或 incoming/ 当成上次的产物还原。
     $pk = $State.stages.package
-    $previous = $pk.data
+    # release.ps1 上一轮留下的中途产物（清单、收掉的 incoming）先按记下的摘要和输出还原；
+    # 判断不了就不动，下面连同别的改动一起报出来。
+    Restore-PackageDirs $pk | Out-Null
     if (-not (Test-PackageWorktree $pk)) {
-        Stop-Chain "$Wt 有没提交的改动，要重打包先提交或还原：$(@(Invoke-Git $Wt status --porcelain) -join '；')"
+        Stop-Chain "$Wt 有没提交的改动，要重打包先提交或还原：$(@(Invoke-Git $Wt status --porcelain) -join '；')；如果只是 release.ps1 留下的 manifests/、incoming/，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming"
     }
+    $previous = $pk.data
     if ($previous.worktree -and -not $previous.repack) {
         $before = Invoke-Git $Wt rev-parse HEAD
         $remaining = Get-PackageWorktreeKey ([bool]$previous.filling) $before -WithoutPackage
@@ -1345,7 +1432,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
     if ($reviewed) { $rp += @('-BodyFile', $body) }
     & $PwshExe @rp
     if ($LASTEXITCODE) { Stop-Chain "release-pr.ps1 返回 $LASTEXITCODE" }
-    if (Invoke-Git $Wt status --porcelain) { Stop-Chain "release-pr.ps1 改了 $Wt 里的 issues.json：清单和提交里的对不上，重跑 release-commit" }
+    if (Invoke-Git $Wt status --porcelain) { Stop-Chain "release-pr.ps1 改了 $Wt 里的 issues.json：先把它提交进发版分支（或还原）再重跑；不处理的话第 4 步会先停下" }
     Test-Privacy @($body)
     if ($pr) {
         Invoke-GhChange pr edit $pr.number --repo $full --body-file $body | Out-Null
@@ -1473,7 +1560,13 @@ try {
     Open-ReleaseWorktree
     $pk = $State.stages.package
     $beforeNotes = Invoke-Git $Wt rev-parse HEAD
-    if (-not (Test-PackageWorktree $pk)) { Stop-Chain "$Wt 在汇总前有未核对的改动，核对后再跑" }
+    # 旧版本（或主线）留下的状态没有工作树摘要：不要求它，组包前的还原和拦截在 Invoke-Package 里做。
+    if ($pk -and $pk.data -and $pk.data.worktree -and -not (Test-PackageWorktree $pk)) {
+        Restore-PackageDirs $pk | Out-Null
+        if (-not (Test-PackageWorktree $pk)) {
+            Stop-Chain "$Wt 在汇总前有未核对的改动，核对后再跑；如果只是 release.ps1 留下的 manifests/、incoming/ 中途产物，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming 还原"
+        }
+    }
     $ccl = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\collect-changelog.ps1'), '-Build', $Build, '-Version', $Version, '-Repository', $Wt,
         '-ManagerRepo', $ManagerRepo, '-ExtrasRepo', $ExtrasRepo, '-ImeRepo', $ImeRepo, '-KernelsuRepo', $KernelsuRepo, '-Python', $Python)
     foreach ($n in $Note) { $ccl += @('-Note', $n) }
