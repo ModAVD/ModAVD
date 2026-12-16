@@ -4768,6 +4768,41 @@ Invoke-Git $Wt add -- tools/example
         check("没有 LauncherApk", *keep)
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
+    def test_keep_incoming_preflight_uses_fetched_base(self):
+        root = self.folder()
+        upstream, repo, work = root / "upstream", root / "repo", root / "work"
+        # Run the real chain with a stub launcher check. All fetches go to this local remote.
+        here = root / "tools/pubrel"
+        here.mkdir(parents=True)
+        shutil.copy(HERE.parent / "local.ps1", here.parent)
+        shutil.copy(HERE / "release-chain.ps1", here)
+        (here / "release_tools.py").write_text('print(\'{"version":"1","commit":"0123456789ab"}\')\n')
+        apk = root / "launcher.apk"
+        apk.write_bytes(b"fixture")
+        env = {**self.chain_env(root), "GIT_ALLOW_PROTOCOL": "file"}
+        args = ["-Build", "0.51", "-Version", "0.52.0", "-WorkRoot", str(work), "-Repository", str(repo),
+                "-DryRun", "-KeepIncoming", "drag", "-Python", sys.executable, "-ManagerRepo", str(repo),
+                "-ExtrasRepo", str(repo), "-ImeRepo", str(repo), "-KernelsuRepo", str(repo),
+                "-LauncherApk", str(apk), "-LauncherRepo", str(repo), "-InstallerApk", str(apk), "-InstallerRepo", str(repo)]
+        collector = "tools/pubrel/collect-changelog.ps1"
+        old = b"param([string]$Build)\n"
+        self.commit_files(upstream, {collector: old})
+        release.git(upstream, "checkout", "-qb", "release/0.52")
+        release.git(root, "clone", "-q", "-o", "upstream", upstream, repo)
+        current = {f"tools/pubrel/{f}": (HERE / f).read_bytes() for f in
+                   ("collect-changelog.ps1", "release.ps1", "release_tools.py", "release_ci.py")}
+        # Stale and unsupported -> updated and supported: advance to the next check (no tags).
+        # The reverse must still stop before touching any component.
+        for change, expected in [(current, "里没有比 0.52.0 小的发布 tag"), ({collector: old}, "不支持 -KeepIncoming")]:
+            self.commit_files(upstream, change)
+            code, out = self.run_script(root, env, here / "release-chain.ps1", *args)
+            self.assertNotEqual(code, 0, out)
+            self.assertIn(squash(expected), out, out)
+            self.assertNotIn(squash("1. 组件"), out, out)
+            self.assertEqual(release.git(repo, "rev-parse", "upstream/release/0.52"), release.git(upstream, "rev-parse", "HEAD"))
+            self.assertFalse((work / "chain-state.json").exists())
+
+    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_dry_run_stops_at_the_launcher_before_anything_else(self):
         root = self.folder()
         modavd = root / "modavd"

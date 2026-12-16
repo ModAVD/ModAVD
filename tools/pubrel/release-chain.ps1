@@ -216,7 +216,8 @@ if (-not $Sdk) { $Sdk = Join-Path $EmuSrc "sdk-$BuildFull" }
 if (-not $WorkRoot) { $WorkRoot = Join-Path (Use-Local TempRoot $null '-WorkRoot') "rel-$Version" }
 $Wt = Join-Path $WorkRoot 'ModAVD'
 $script:CurrentStage = 'preflight'
-if ($KeepIncoming) { Assert-IncomingTools }
+# 已有工作树按磁盘上的工具核；新建时除非明确不取上游，否则等 Fetch-All 后再选基线。
+if ($KeepIncoming -and ($NoFetch -or (Test-Path -LiteralPath $Wt))) { Assert-IncomingTools }
 New-Item -ItemType Directory -Force $WorkRoot, (Join-Path $WorkRoot 'logs') | Out-Null
 $StatePath = Join-Path $WorkRoot 'chain-state.json'
 $State = if (Test-Path -LiteralPath $StatePath) { Get-Content -LiteralPath $StatePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable } else { @{} }
@@ -1510,7 +1511,7 @@ try {
     Ok "应用列表桌面 $($launcherPin.version)（$($launcherPin.commit.Substring(0, 12))）：APK、源码提交、校验和都对得上"
 
     Fetch-All
-    # fetch 可能带回了本地没有的发版分支，改组件之前再核新的基线。
+    # fetch 可能新建、更新或移除发版分支。改组件之前，核对实际会用的基线。
     if ($KeepIncoming -and -not $NoFetch) { Assert-IncomingTools }
     $prevTag = Invoke-Git $Repository for-each-ref --format='%(refname:strip=2)' 'refs/tags/v*' |
         Where-Object { $_ -match '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$' } |
