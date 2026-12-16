@@ -674,6 +674,156 @@ class ReleaseChecks(unittest.TestCase):
         optional.write_text('"组","文件","结论"\n"window","fishtank.exe","可以发"\n', encoding="utf-8-sig")
         return sdk, inventory, optional, payload
 
+    def test_next_ksu_profile_and_cache(self):
+        root = self.folder()
+        text = next_profile_go()
+        profile, _ = release.parse_next_ksu(text)
+        self.assertEqual(profile["directory"], "sdk/emulator/engine-next/kernelsu/3.3.2/android16-6.12")
+        self.assertIsNone(release.next_ksu_pin(profile))
+        for bad in [text.replace('"ksud"', '"ksuinit"'), text.replace("android16", "../android16"),
+                    text.replace("nextURL +", "other +"), text.replace("github.com", "example.org"),
+                    text.replace("v3.3.2/", "v3.3.1/"), text.replace("Size: 4", "Size: len(x)")]:
+            with self.assertRaisesRegex(ValueError, "WindowsX64API37Profile"):
+                release.parse_next_ksu(bad)
+        args = SimpleNamespace(output=root / "release")
+        record = profile["files"]["ksuinit"]
+        with mock.patch("urllib.request.urlopen", side_effect=[io.BytesIO(b"oops"), io.BytesIO(b"init")]) as fetch:
+            with self.assertRaisesRegex(ValueError, "ksuinit.*SHA-256"):
+                release.ksu_input(args, record)
+            path = release.ksu_input(args, record)
+            self.assertEqual(release.ksu_input(args, record), path)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(fetch.call_args.args[0], "https://github.com/tiann/KernelSU/releases/download/v3.3.2/ksuinit-x86_64")
+            path.write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "ksuinit.*size"):
+                release.ksu_input(args, record)
+
+    def test_next_ksu_notice_coverage(self):
+        tree = self.folder()
+        profile, _ = release.parse_next_ksu(next_profile_go())
+        directory = tree / profile["directory"]
+        directory.mkdir(parents=True)
+        for name, blob in NEXT_KSU_BYTES.items():
+            (directory / name).write_bytes(blob)
+        notice = tree / "LICENSES/NOTICE.txt"
+        notice.parent.mkdir()
+        text = "(package root) LICENSES/NOTICE.txt\n" + release.ksu_notices(profile)[0]
+        notice.write_text(text, encoding="utf-8")
+        release.check_notice_coverage(tree)
+        for name in NEXT_KSU_BYTES:
+            with self.subTest(name=name):
+                rel = (directory / name).relative_to(tree).as_posix()
+                entry = "./" + rel.removeprefix("sdk/emulator/") + "\n"
+                self.assertIn(entry, text)
+                notice.write_text(text.replace(entry, ""), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "has no entry for: " + re.escape(rel) + "$"):
+                    release.check_notice_coverage(tree)
+
+    def test_next_ksu_offline_assembly_snapshot_and_zip(self):
+        root = self.folder()
+        ko = NEXT_KSU_BYTES["kernelsu.ko"]
+        text = release.bump_next_ksu_pin(next_profile_go(), "v0.50.0", NEXT_KSU_FILE, len(ko), hashlib.sha256(ko).hexdigest())
+        args = self.public_repos(root, profile=text.encode())
+        args.kernelsu_repo = root / "ksu"
+        self.commit_files(args.kernelsu_repo, {"targets.json": next_targets_json(),
+                                               "LICENSES/GPL-2.0-only.txt": b"gpl2\n"}, "v0.50.0")
+        self.commit_files(args.kernelsu_repo, {"note": b"classic"}, "v3.3.1-a14-6.1")
+        self.assertNotIn("kernelsu_next", release.public_sources(args))
+        # what release-chain.ps1 asks before packaging: the files to fetch and where the module is built
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as printed:
+            release.next_ksu_profile_command(args)
+        info = json.loads(printed.getvalue())
+        self.assertEqual(info["profile"]["files"]["kernelsu.ko"]["asset"], NEXT_KSU_FILE)
+        self.assertEqual((info["module"]["tag"], info["module"]["tagged"]), ("v0.50.0", True))
+        # A dirty manager checkout must not override its release tag.
+        (Path(args.manager_repo) / release.KERNELSU_PROFILE_FILE).write_bytes(b"wrong")
+        args.next_engine, args.next_engine_manifest = self.engine_artifact(root)
+
+        def copy_sdk(sdk, dest, version, archive, manifest, series_path):
+            engine = release.place_next_engine(archive, manifest, version, dest / "sdk/emulator")
+            return [], {"engine_next": engine}
+
+        args.version, args.build = "0.50.0", "0.50.0"
+        args.output, args.snapshot, args.sdk = root / "out", root / "input.json", root / "sdk"
+        args.kernelsu_next_dir, args.package, args.changelog = root / "offline", root, None
+        release.save(args.snapshot, {"build": args.build})
+        args.kernelsu_next_dir.mkdir()
+        self.notice_tree(root)
+        (root / "LICENSES/GPL-3.0.txt").write_bytes(b"gpl3\r\n")
+        tree = args.output / "release" / release.package_name(args.version)
+        tree.mkdir(parents=True)
+        self.notice_tree(tree)
+        licenses = {"GPL-2.0-only.txt": hashlib.sha256(b"gpl2\n").hexdigest(),
+                    "GPL-3.0.txt": hashlib.sha256(b"gpl3\n").hexdigest()}
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("offline")), \
+                mock.patch.dict(release.KSU_LICENSES, licenses), \
+                mock.patch.object(release, "read_changelog", return_value=[{"min_automas": "5.9.0-beta.1"}]), \
+                mock.patch.object(release, "sdk_upstream", return_value="37.2.10"), \
+                mock.patch.object(release, "copy_sdk", copy_sdk), \
+                mock.patch.object(release, "copy_pinned_components"):
+            for name, blob in NEXT_KSU_BYTES.items():
+                record = release.parse_next_ksu(text)[0]["files"][name]
+                path = args.kernelsu_next_dir / name
+                with self.assertRaisesRegex(FileNotFoundError, name):
+                    release.ksu_input(args, record)
+                path.write_bytes(blob + b"!")
+                with self.assertRaisesRegex(ValueError, name + ".*size"):
+                    release.ksu_input(args, record)
+                path.write_bytes(b"x" * len(blob))
+                with self.assertRaisesRegex(ValueError, name + ".*SHA-256"):
+                    release.ksu_input(args, record)
+                path.write_bytes(blob)
+            args.minor_reason = "新引擎改用 Google Play 正式版系统镜像"
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                release.assemble(args)
+            snapshot = release.load(args.output / "snapshot.json")
+            self.assertEqual(snapshot["minor_reason"], args.minor_reason)
+            self.assertIn(args.minor_reason, output.getvalue())
+            self.assertNotIn("minor_reason", release.load(args.snapshot))
+            own = snapshot["own"]
+            self.assertEqual(own["kernelsu"]["file"], KSU_FILE)
+            self.assertEqual(own["kernelsu_next_module"]["tag"], "v0.50.0")
+            directory = tree / "sdk/emulator/engine-next/kernelsu/3.3.2/android16-6.12"
+            self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, NEXT_KSU_BYTES)
+            self.assertFalse((tree / "sdk/kernelsu").exists())
+            self.assertEqual((tree / "sdk/emulator/engine-next/emulator.exe").read_bytes(), b"next-emulator")
+            manifest = release.load(tree / release.MANIFEST)["files"]
+            for name, blob in NEXT_KSU_BYTES.items():
+                record = own["kernelsu_next"]["files"][name]
+                self.assertEqual(manifest[(directory / name).relative_to(tree).as_posix()],
+                                 {"size": record["size"], "sha256": record["sha256"]})
+                self.assertEqual((record["name"], record["size"], record["sha256"]),
+                                 (name, len(blob), hashlib.sha256(blob).hexdigest()))
+                self.assertEqual(record["tag"], "v0.50.0" if name == "kernelsu.ko" else "v3.3.2")
+                self.assertIn(f"/{record['repo']}/releases/download/{record['tag']}/", record["url"])
+            for ext in ["txt", "csv"]:
+                notice = (tree / f"LICENSES/NOTICE.{ext}").read_text(encoding="utf-8")
+                for name in NEXT_KSU_BYTES:
+                    self.assertIn(f"./engine-next/kernelsu/3.3.2/android16-6.12/{name}", notice)
+                for part in ["GPL-2.0-only", "GPL-3.0-or-later", "tiann/KernelSU/tree/v3.3.2",
+                             "ModAVD/ModAVDKernelSU/tree/v0.50.0/patches"]:
+                    self.assertIn(part, notice)
+            archive = args.output / (tree.name + ".zip")
+            rel = (directory / "ksuinit").relative_to(tree).as_posix()
+            self.write_zip(archive, tree, "", override={rel: b"bad!"})
+            with self.assertRaisesRegex(ValueError, "ksuinit"):
+                release.verify_zip(args)
+            self.write_zip(archive, tree, "")
+            release.verify_zip(args)
+            bad = {**own, "kernelsu_next": {**own["kernelsu_next"], "version": "0.0.0"}}
+            with self.assertRaisesRegex(ValueError, "snapshot.json"):
+                release.check_bundled_ksu(tree, bad)
+            (directory / "ksud").write_bytes(b"broken")
+            with self.assertRaisesRegex(ValueError, "ksud.*SHA-256"):
+                release.verify_zip(args)
+            (directory / "ksud").write_bytes(NEXT_KSU_BYTES["ksud"])
+            (tree / "LICENSES/GPL-3.0.txt").write_bytes(b"incorrect")
+            with self.assertRaisesRegex(ValueError, "GPL-3.0"):
+                release.verify_zip(args)
+            (tree / "LICENSES/GPL-2.0-only.txt").unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "GPL-2.0-only"):
+                release.verify_zip(args)
+
     def test_optional_groups_absent_or_complete(self):
         root = self.folder()
         sdk, inventory, optional, payload = self.sdk_fixture(root)
@@ -1769,7 +1919,7 @@ class ReleaseChecks(unittest.TestCase):
     def sums_line(name, data):
         return f"{hashlib.sha256(data).hexdigest()}  {name}\n"
 
-    def public_repos(self, root):
+    def public_repos(self, root, profile=None):
         """Stand-ins for the public checkouts: ModAVDManager with tag v0.2.0 and its release checksums, ModAVDHostIME
         with tag v1.0.0, and a ModAVD checkout with package/ and bridge/. Returns the arguments public_sources reads."""
         manager = root / "ModAVDManager-0.2.0-win-x64.zip"
@@ -1778,7 +1928,8 @@ class ReleaseChecks(unittest.TestCase):
             for name, data in programs.items():
                 z.writestr(name, data)
         listed = {**programs, manager.name: manager.read_bytes()}
-        self.commit_files(root / "mgr", {"go.mod": b"module modavd\n\ngo 1.26\n\ntoolchain go1.26.5\n", "main.go": b"package main\n",
+        self.commit_files(root / "mgr", {**({release.KERNELSU_PROFILE_FILE: profile} if profile else {}),
+                                         "go.mod": b"module modavd\n\ngo 1.26\n\ntoolchain go1.26.5\n", "main.go": b"package main\n",
                                          "main_test.go": b"package main\n",
                                          "internal/root/root.go": b'package root\nconst (\n'
                                              b' LauncherPackage = "com.modavd.applist" // HOME\n'
@@ -3517,6 +3668,30 @@ def targets_json(size, digest):
                                     "lkm_sha256": digest}]}).encode()
 
 
+NEXT_KSU_FILE = "a17-api37-6.12_kernelsu-v3.3.2_kernelsu.ko"
+NEXT_KSU_BYTES = {"ksuinit": b"init", "kernelsu.ko": b"module", "ksud": b"daemon"}
+
+
+def next_profile_go():
+    text = profile_go("v3.3.1-a14-6.1", 100, KSU_OLD).decode()
+    text += 'const nextURL = "https://github.com/tiann/KernelSU/releases/download/v3.3.2/"\n'
+    text += 'var WindowsX64API37Profile = Profile{Version: "3.3.2", KMI: "android16-6.12", Files: []File{\n'
+    for name, blob in NEXT_KSU_BYTES.items():
+        flag = "IsLKM: true, " if name == "kernelsu.ko" else ""
+        text += (f'\t{{Name: "{name}", {flag}Size: {len(blob)}, SHA256: "{hashlib.sha256(blob).hexdigest()}", '
+                 f'DownloadURL: nextURL + "{name}-x86_64"}},\n')
+    return text + "}}\n"
+
+
+def next_targets_json(classic=True, pinned=True):
+    data = json.loads(targets_json(200, KSU_NEW) if classic else targets_json(None, None))
+    blob = NEXT_KSU_BYTES["kernelsu.ko"]
+    data["targets"].append({"id": "a17-api37-6.12", "ksu_version": "v3.3.2", "kmi": "android16-6.12",
+                            "lkm_size": len(blob) if pinned else None,
+                            "lkm_sha256": hashlib.sha256(blob).hexdigest() if pinned else None})
+    return json.dumps(data).encode()
+
+
 def squash(text):
     """The error text PowerShell prints is wrapped at the console width (newline plus a "|" marker) and loses spaces there: compare without them."""
     return re.sub(r"[\s|]+", "", text)
@@ -3561,6 +3736,27 @@ class ChainRelease(unittest.TestCase):
         release.save(log, [{"version": "v0.43.0", "build": "0.43.0"}])
         with self.assertRaisesRegex(ValueError, "no entry for v0.44.0"):
             release.previous_package(str(root / "modavd"), log)
+
+    def test_minor_reason(self):
+        root = self.folder()
+        repo, log = root / "modavd", root / "changelog.json"
+        prev = {"version": "v0.51.1", "build": "0.51.0"}
+        self.commit_files(repo, {"a": b"1"}, prev["version"])
+        release.save(log, [prev])
+        cmd = [sys.executable, "-I", str(HERE / "release_tools.py"), "next-version", "--build", "0.51",
+               "--repository", str(repo), "--changelog", str(log)]
+        reason = "新引擎改用 Google Play 正式版系统镜像"
+        for extra, expected in [([], "0.51.2"), (["--minor-reason", "  "], "0.51.2"),
+                                (["--minor-reason", reason], "0.52.0")]:
+            self.assertEqual(subprocess.check_output(cmd + extra, text=True).strip(), expected)
+
+        entries = [{"version": "v0.52.0", "build": "0.51.0"}, prev]
+        for value in ("", "  ", reason):
+            _, stop = release.component_table({}, "0.52.0", "0.51.0", entries, minor_reason=value)
+            self.assertEqual(bool(stop), value != reason, stop)
+        self.assertFalse(release.emulator_version_problem("0.51.2", "0.51.0", entries))
+        for version in ("0.51.2", "0.52.1", "0.53.0", "1.0.0"):
+            self.assertTrue(release.emulator_version_problem(version, "0.51.0", entries, reason), version)
 
     def test_emulator_version_rule(self):
         prev = {"version": "v0.44.0", "build": "0.44.0"}
@@ -3638,6 +3834,58 @@ class ChainRelease(unittest.TestCase):
         release.git(mgr, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
         first = release.chain_plan(r, "0.44.1", "release/0.44")[0]
         self.assertEqual((first["action"], first["branch"]), ("stop", "diverged"))
+
+    def test_freeze_kernelsu_targets_independently(self):
+        root = self.folder()
+        r = self.repos(root)
+        mgr, ksu = Path(r["manager"]), Path(r["kernelsu"])
+        text = next_profile_go()
+        self.commit_files(mgr, {release.KERNELSU_PROFILE_FILE: text.encode()})
+        self.main_here(mgr)
+        for classic, pinned in [(False, False), (True, False), (True, True), (False, True)]:
+            with self.subTest(classic=classic, pinned=pinned):
+                self.commit_files(ksu, {"targets.json": next_targets_json(classic, pinned)})
+                self.main_here(ksu)
+                plan = release.chain_plan(r, "0.44.1", "release/0.44")
+                self.assertEqual(plan[-1]["action"], "bump" if classic or pinned else "reuse")
+                self.assertEqual(bool(plan[0]["kernelsu"]), classic)
+                self.assertEqual(bool(plan[0].get("kernelsu_next")), pinned)
+        pin = plan[0]["kernelsu_next"]
+        self.assertEqual(pin[:2], ("v0.44.1", NEXT_KSU_FILE))
+        path = root / "profile.go"
+        path.write_bytes(text.replace("\n", "\r\n").encode())
+        release.chain_edit_command(SimpleNamespace(sums=path, component="kernelsu-next-pin",
+                                                   kernelsu_pin=",".join(map(str, pin)), version=None))
+        edited = path.read_bytes().decode()
+        profile, _ = release.parse_next_ksu(edited)
+        self.assertEqual(release.next_ksu_pin(profile), pin)
+        self.assertIn("ModAVDKernelSU/releases/download/v0.44.1/" + NEXT_KSU_FILE, edited)
+        self.assertEqual(edited, release.bump_next_ksu_pin(edited, *pin))
+        self.assertEqual(edited.splitlines(keepends=True)[:-3], text.replace("\n", "\r\n").splitlines(keepends=True)[:-3])
+        self.assertEqual(edited.splitlines()[-2:], text.splitlines()[-2:])
+        self.assertEqual(release.checked_ksu_release({"tag": "v0.44.1"}, ksu, pin)["tagged"], False)
+        with self.assertRaisesRegex(ValueError, "targets.json"):
+            release.checked_ksu_release({"tag": "v0.44.1"}, ksu, (*pin[:3], KSU_OLD))
+        for field in ("version", "kmi"):
+            bad = {**profile, field: "wrong"}
+            file = f"a17-api37-6.12_kernelsu-v{bad['version']}_kernelsu.ko"
+            with self.assertRaisesRegex(ValueError, "version or KMI"):
+                release.kernelsu_target_pin(ksu, "HEAD", file, bad)
+        # A next-only release becomes the baseline, even if the classic target still uses the hand-made tag.
+        release.git(ksu, "tag", "v0.44.1")
+        self.commit_files(mgr, {release.KERNELSU_PROFILE_FILE: edited.encode()})
+        self.main_here(mgr)
+        item = release.chain_plan(r, "0.44.2", "release/0.44")[-1]
+        self.assertEqual((item["since"], item["action"]), ("v0.44.1", "reuse"))
+        release.git(mgr, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
+        args = SimpleNamespace(manager_repo=mgr, kernelsu_repo=ksu, release_branch="release/0.44")
+        sources = release.collect_sources(args, "0.44.1")
+        self.assertIn("ModAVDKernelSU", [row[0] for row in sources])
+        own = {"kernelsu": release.kernelsu_release({"repo": mgr, "commit": "HEAD"}, ksu),
+               "kernelsu_next": profile, "kernelsu_next_module": release.checked_ksu_release({}, ksu, pin, profile)}
+        lines, stop = release.component_table(own, "0.44.1", "0.44.0", [{"version": "v0.44.1", "build": "0.44.0"}])
+        self.assertFalse(stop)
+        self.assertIn("KernelSU 模块：v0.44.1", "\n".join(lines))
 
     def test_kernelsu_recorded_from_the_manager_pin(self):
         root = self.folder()
@@ -3880,6 +4128,12 @@ Show 'window-removed'
 $NextEngine = '{engine}'; $NextEngineManifest = '{manifest}'
 WriteSeries 5 ('b' * 40)
 Show 'engine'
+$KernelsuNextDir = '{root}'
+foreach ($file in 'ksuinit','ksud','kernelsu.ko') {{ [IO.File]::WriteAllText((Join-Path $KernelsuNextDir $file), 'first') }}
+Show 'offline'
+[IO.File]::WriteAllText((Join-Path $KernelsuNextDir 'kernelsu.ko'), 'other')
+Show 'offline-changed'
+$KernelsuNextDir = ''
 WriteSeries 6 ('b' * 40)
 Show 'series-patch'
 WriteSeries 6 ('c' * 40)
@@ -3896,7 +4150,7 @@ Show 'no-engine-after-series'
         code, out = self.pwsh_script(text)
         self.assertEqual(code, 0, out)
         names = ("none", "none-again", "sdk-other", "rules-edited", "window", "window-changed", "window-removed",
-                 "engine", "series-patch", "series-tree", "series-back", "engine-changed", "manifest-changed",
+                 "engine", "offline", "offline-changed", "series-patch", "series-tree", "series-back", "engine-changed", "manifest-changed",
                  "no-engine-after-series")
         rows = {p[0]: p for p in (line.split() for line in out.splitlines())
                 if len(p) == 6 and p[0] in names and re.fullmatch(r"[0-9a-f]{64}", p[1])}
@@ -3909,6 +4163,7 @@ Show 'no-engine-after-series'
         self.assertEqual(fp["none"], fp["no-engine-after-series"])
         self.assertEqual(len({fp["none"], fp["window"], fp["window-changed"]}), 3, out)
         self.assertEqual(len({fp["none"], fp["engine"], fp["engine-changed"], fp["manifest-changed"]}), 4, out)
+        self.assertEqual(len({fp["engine"], fp["offline"], fp["offline-changed"]}), 3, out)
         self.assertEqual(fp["engine"], fp["series-back"])
         self.assertNotEqual(fp["engine"], fp["series-patch"], out)
         self.assertNotEqual(fp["engine"], fp["series-tree"], out)

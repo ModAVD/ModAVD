@@ -6,6 +6,7 @@ import argparse
 import csv
 import datetime
 import hashlib
+import http.client
 import io
 import json
 import lzma
@@ -16,6 +17,8 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -436,12 +439,12 @@ def public_version(args):
     return version
 
 
-def next_version(build, previous_tag, previous_build):
-    """This release's version from the previous release (tag v0.N.P built from `previous_build`) and this build
-    (ModAVD#341, maintainer 11-30): the emulator rebuilt (another build) -> 0.(N+1).0, not rebuilt -> 0.N.(P+1).
-    Every component that ships new commits in this release takes the same version; the others keep theirs."""
+def next_version(build, previous_tag, previous_build, minor_reason=""):
+    """A rebuild or an explicit reason advances the minor version. Otherwise advance the patch version."""
     x, n, p = checks.version_key(previous_tag)
-    return f"{x}.{n + 1}.0" if build_number(build) != previous_build else f"{x}.{n}.{p + 1}"
+    if build_number(build) != previous_build or minor_reason.strip():
+        return f"{x}.{n + 1}.0"
+    return f"{x}.{n}.{p + 1}"
 
 
 def previous_package(repo, changelog):
@@ -458,10 +461,10 @@ def previous_package(repo, changelog):
 
 
 def next_version_command(args):
-    """`next-version --build B [--repository R] [--changelog C]`: print this release's version (next_version)."""
+    """Print the public version for --build and the optional --minor-reason."""
     repo = args.repository or str(REPO)
     tag, build = previous_package(repo, args.changelog or str(HERE / "config/changelog.json"))
-    print(next_version(args.build, tag, build))
+    print(next_version(args.build, tag, build, args.minor_reason))
 
 
 def package_name(version):
@@ -716,7 +719,8 @@ def collect_sources(args, version):
             except RuntimeError:
                 head = None
             pin = kernelsu_pin(manager, head) if head else None
-            if not pin or pin[0] != "v" + version:
+            tag = newest_ksu_tag(pin[0], next_ksu_profile(manager, head, optional=True)) if pin else None
+            if tag != "v" + version:
                 print(f"{name}: the manager's upstream/{branch} does not pin v{version}, taken as not rebuilt for this release")
                 continue
             try:
@@ -1028,7 +1032,10 @@ def preflight(args):
     if changed(REPO, *OWN_SOURCES_ROOT.values()):
         raise ValueError("Uncommitted changes under " + ", ".join(OWN_SOURCES_ROOT.values()) + "; commit first")
     own = checked_sources(args)
-    notice = package_licenses(args.package, own.get("launcher"))["NOTICE.txt"].decode("utf-8-sig")
+    notice = package_licenses(args.package, own.get("launcher"), own)["NOTICE.txt"].decode("utf-8-sig")
+    if profile := own.get("kernelsu_next"):
+        for record in profile["files"].values():
+            ksu_input(args, record)
     additions = NOTICE_ADDITIONS.read_text(encoding="utf-8")
     for rel in components:
         # the entry is in the reviewed license package, or among the entries assemble adds (config/notice-additions.txt)
@@ -1037,7 +1044,8 @@ def preflight(args):
     if getattr(args, "community_manager", None) and f"\n(package root) {COMMUNITY_EXE}\n" not in NOTICE_COMMUNITY.read_text(encoding="utf-8"):
         raise ValueError(f"LICENSES/NOTICE.txt has no entry for {COMMUNITY_EXE}")
     entries = read_changelog(args.changelog, version, number)
-    lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp_parked(args))
+    lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp_parked(args),
+                                  minor_reason=getattr(args, "minor_reason", ""))
     c = own.get("community")
     lines.append(f"  社区版管理器：{c['repo']} {c['tag']}，{c['file']} SHA-256 {c['sha256']}（不由 ModAVD 维护，取它当时最新的 Release）"
                  if c else "  社区版管理器：包里没有")
@@ -1288,7 +1296,110 @@ def kernelsu_pin(manager_repo, manager_commit):
     return url[0][0], url[0][1], int(size[0]), digest[0]
 
 
-def kernelsu_target_pin(repo, commit, file):
+NEXT_KSU_TARGET = "a17-api37-6.12"
+NEXT_KSU_NAMES = {"ksuinit", "ksud", "kernelsu.ko"}
+NEXT_KSU_PROFILE = "WindowsX64API37Profile"
+# Read only the manager's literal profile. Match the entire initializer and each entry, so a change
+# to Go expressions or the file list requires review. The captured spans also delimit freeze edits.
+NEXT_KSU_HEADER = re.compile(
+    r'(?m)^var\s+WindowsX64API37Profile\s*=\s*Profile\s*\{\s*'
+    r'Version:\s*"([0-9]+\.[0-9]+\.[0-9]+)",\s*KMI:\s*"(android[0-9]+-[0-9]+\.[0-9]+)",\s*'
+    r'Files:\s*\[\]File\s*\{\s*')
+NEXT_KSU_ENTRY = re.compile(
+    r'\{\s*Name:\s*"(?P<name>[^"]+)",\s*(?:IsLKM:\s*true,\s*)?'
+    r'Size:\s*(?P<size>[1-9][0-9]*),\s*SHA256:\s*"(?P<sha256>[0-9a-f]{64})",\s*'
+    r'DownloadURL:\s*(?P<url>(?:nextURL\s*\+\s*)?"[^"\r\n]+")\s*,?\s*\}\s*,?\s*')
+
+
+def parse_next_ksu(text):
+    """Return the snapshot record and the match for the module entry, never executing manager code."""
+    headers = list(NEXT_KSU_HEADER.finditer(text))
+    if len(headers) != 1:
+        raise ValueError(f"{KERNELSU_PROFILE_FILE}: expected one literal {NEXT_KSU_PROFILE}")
+    header, = headers
+    version, kmi = header.groups()
+    pos = header.end()
+    files = {}
+    module = None
+    prefixes = re.findall(r'(?m)^const\s+nextURL\s*=\s*"([^"\r\n]+)"[ \t]*\r?$', text)
+    while entry := NEXT_KSU_ENTRY.match(text, pos):
+        pos = entry.end()
+        name, size, digest, expr = entry.groups()
+        if name not in NEXT_KSU_NAMES or name in files:
+            raise ValueError(f"{NEXT_KSU_PROFILE}: unexpected or repeated file {name}")
+        url = expr.split('"')[1]
+        if expr.startswith("nextURL"):
+            if len(prefixes) != 1:
+                raise ValueError(f"{NEXT_KSU_PROFILE}: {name} needs exactly one nextURL")
+            url = prefixes[0] + url
+        source = re.fullmatch(r"https://github\.com/(tiann/KernelSU|ModAVD/ModAVDKernelSU)/releases/download/"
+                              r"(v[0-9]+\.[0-9]+\.[0-9]+)/([A-Za-z0-9_-][A-Za-z0-9_.-]*)", url)
+        if not source:
+            raise ValueError(f"{NEXT_KSU_PROFILE}: invalid DownloadURL for {name}")
+        repo, tag, asset = source.groups()
+        if repo == KERNELSU_REPO:
+            if name != "kernelsu.ko" or asset != f"{NEXT_KSU_TARGET}_kernelsu-v{version}_kernelsu.ko":
+                raise ValueError(f"{NEXT_KSU_PROFILE}: wrong ModAVDKernelSU attachment for {name}: {asset}")
+        elif tag != "v" + version:
+            raise ValueError(f"{NEXT_KSU_PROFILE}: {name} tag {tag} differs from v{version}")
+        files[name] = dict(name=name, size=int(size), sha256=digest, url=url, repo=repo, tag=tag, asset=asset)
+        if name == "kernelsu.ko":
+            module = entry
+    if missing := NEXT_KSU_NAMES - files.keys():
+        raise ValueError(f"{NEXT_KSU_PROFILE}: missing or invalid {', '.join(sorted(missing))}")
+    if not re.match(r"\}\s*,?\s*\}[ \t]*(?:\r?\n|$)", text[pos:]):
+        raise ValueError(f"{NEXT_KSU_PROFILE}: unexpected fields or files")
+    return dict(version=version, kmi=kmi, directory=f"sdk/emulator/{ENGINE_NEXT}/kernelsu/{version}/{kmi}", files=files), module
+
+
+def next_ksu_profile(repo, commit, *, optional=False):
+    text = git(repo, "show", f"{commit}:{KERNELSU_PROFILE_FILE}")
+    if optional and not re.search(r"(?m)^var\s+WindowsX64API37Profile\b", text):
+        return None
+    return parse_next_ksu(text)[0]
+
+
+def next_ksu_pin(profile):
+    if profile:
+        ko = profile["files"]["kernelsu.ko"]
+        if ko["repo"] == KERNELSU_REPO:
+            return ko["tag"], ko["asset"], ko["size"], ko["sha256"]
+
+
+def newest_ksu_tag(classic_tag, profile):
+    # A release may have built only one of the two targets. The old hand-made classic tag predates v0.N.P.
+    other = next_ksu_pin(profile)
+    if other and (not COMPONENT_VERSION_RE.fullmatch(classic_tag[1:])
+                  or checks.version_key(other[0]) > checks.version_key(classic_tag)):
+        return other[0]
+    return classic_tag
+
+
+def bump_next_ksu_pin(text, tag, file, size, digest):
+    _, entry = parse_next_ksu(text)
+    url = f"https://github.com/{KERNELSU_REPO}/releases/download/{tag}/{file}"
+    for field, value in (("url", f'"{url}"'), ("sha256", digest), ("size", str(size))):
+        start, end = entry.span(field)
+        text = text[:start] + value + text[end:]
+    if next_ksu_pin(parse_next_ksu(text)[0]) != (tag, file, size, digest):
+        raise ValueError(f"{NEXT_KSU_PROFILE}: invalid pin for kernelsu.ko")
+    return text
+
+
+def next_ksu_profile_command(args):
+    """`next-ksu-profile --manager <zip> --manager-repo R [--release-branch B] [--kernelsu-repo K]`: one JSON line for
+    release-chain.ps1. `profile` is the bundled KernelSU of the manager this package ships (null when that manager has
+    none); `module` is the ModAVDKernelSU release its kernelsu.ko comes from (commit, tag, tagged), null for the
+    upstream module. The manager commit is found the way the package finds it (manager_release)."""
+    manager = manager_release(args.manager, args.manager_repo, getattr(args, "release_branch", None))
+    profile = next_ksu_profile(manager["repo"], manager["commit"], optional=True)
+    module = None
+    if pin := next_ksu_pin(profile):
+        module = checked_ksu_release(manager, getattr(args, "kernelsu_repo", None), pin, profile)
+    print(json.dumps({"profile": profile, "module": module}))
+
+
+def kernelsu_target_pin(repo, commit, file, profile=None):
     """(lkm_size, lkm_sha256) that targets.json at `commit` pins for the module named `file`; None when no target names it
     or its pin is still null (not verified on a device)."""
     try:
@@ -1296,10 +1407,19 @@ def kernelsu_target_pin(repo, commit, file):
     except (RuntimeError, ValueError, KeyError, TypeError):
         raise ValueError(f"{repo}: no readable targets.json at {commit[:12]}") from None
     for t in targets:
-        if f"{t.get('id')}_kernelsu-{t.get('ksu_version')}_kernelsu.ko" == file:
-            if t.get("lkm_size") is None or t.get("lkm_sha256") is None:
-                return None
-            return int(t["lkm_size"]), t["lkm_sha256"]
+        asset = f"{t.get('id')}_kernelsu-{t.get('ksu_version')}_kernelsu.ko"
+        if profile and t.get("id") != NEXT_KSU_TARGET:
+            continue
+        if not profile and asset != file:
+            continue
+        if t.get("lkm_size") is None or t.get("lkm_sha256") is None:
+            return None
+        if profile:
+            if asset != file or t.get("kmi", profile["kmi"]) != profile["kmi"]:
+                raise ValueError(f"{NEXT_KSU_TARGET}: targets.json version or KMI differs from {NEXT_KSU_PROFILE}")
+            if type(t["lkm_size"]) is not int or t["lkm_size"] <= 0 or not re.fullmatch(r"[a-f0-9]{64}", str(t["lkm_sha256"])):
+                raise ValueError(f"{NEXT_KSU_TARGET}: invalid kernelsu.ko size or SHA-256 in targets.json")
+        return int(t["lkm_size"]), t["lkm_sha256"]
     return None
 
 
@@ -1312,9 +1432,13 @@ def kernelsu_release(manager, repo):
     pin = kernelsu_pin(manager["repo"], manager["commit"])
     if pin is None:
         return None
+    return checked_ksu_release(manager, repo, pin)
+
+
+def checked_ksu_release(manager, repo, pin, profile=None):
     tag, file, size, digest = pin
     if not repo:
-        raise ValueError(f"ModAVDManager {manager['tag']} downloads the KernelSU module of {KERNELSU_REPO} {tag}: give "
+        raise ValueError(f"ModAVDManager {manager['tag']} pins the KernelSU module of {KERNELSU_REPO} {tag}: give "
                          "its checkout (release.ps1 -KernelsuRepo, local configuration KernelsuRepo)")
     try:
         commit, is_tagged = git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"), True
@@ -1327,7 +1451,7 @@ def kernelsu_release(manager, repo):
             raise ValueError(f"{repo} has neither tag {tag} nor upstream/main; fetch first (git -C {repo} fetch upstream --tags)") from None
     # the old tags (v3.3.1-a14-6.1) were made by hand before targets.json pinned the release build; v0.N.P ones by its
     # release workflow, which checks the build against targets.json at the tag
-    if COMPONENT_VERSION_RE.fullmatch(tag[1:]) and kernelsu_target_pin(repo, commit, file) != (size, digest):
+    if COMPONENT_VERSION_RE.fullmatch(tag[1:]) and kernelsu_target_pin(repo, commit, file, profile) != (size, digest):
         raise ValueError(f"{repo}: targets.json at {tag if is_tagged else 'upstream/main'} ({commit[:12]}) does not pin "
                          f"{file} as the manager does ({size} bytes, {digest}): pin the same module on both sides")
     return {"repo": str(Path(repo).resolve()), "version": tag[1:], "tag": tag, "commit": commit, "tagged": is_tagged,
@@ -1349,15 +1473,16 @@ def latest_release(tags):
     return max(tags, key=lambda t: tags[t][0], default=None)
 
 
-def emulator_version_problem(version, number, entries):
-    """The middle number of the version moves with an emulator rebuild only (RELEASING.md「版本号」): against the
-    previous release in changelog.json (entries[1]), a new build is 0.<higher>.0 and the same build only moves the
-    last number. '' when it holds (or there is no previous entry)."""
+def emulator_version_problem(version, number, entries, minor_reason=""):
+    """Check against the previous changelog entry. An explicit reason requests exactly the next minor."""
     if len(entries) < 2:
         return ""
     prev = entries[1]
     pv, now = checks.version_key(prev["version"]), checks.version_key("v" + version)
-    if number != prev["build"]:
+    if minor_reason.strip():
+        if now != (pv[0], pv[1] + 1, 0):
+            return (f"给了 -MinorReason，版本号要从 {prev['version']} 进到 v{pv[0]}.{pv[1] + 1}.0：v{version} 不对")
+    elif number != prev["build"]:
         if now[:2] <= pv[:2] or now[2] != 0:
             return (f"模拟器重编了（构建 {number}，上一版 {prev['version']} 是 {prev['build']}），版本号要进第二位、第三位归零："
                     f"v{version} 不对")
@@ -1393,7 +1518,8 @@ def subject_lines(subjects, indent="      ", most=10):
     return [indent + s for s in subjects[:most]] + ([f"{indent}……还有 {len(subjects) - most} 个"] if len(subjects) > most else [])
 
 
-def component_table(own, version, number, entries, repository=None, aosp=(), main_ref="refs/remotes/upstream/main"):
+def component_table(own, version, number, entries, repository=None, aosp=(), main_ref="refs/remotes/upstream/main",
+                    minor_reason=""):
     """The component version table preflight prints, and why the versions break the rules ([] = they do not).
     Each component: the version (tag) this package ships, the newest release of its repository, and what its main has
     that the shipped commit does not (commits, up to 10 subjects, and changelog.d files); a component that ships an
@@ -1420,15 +1546,21 @@ def component_table(own, version, number, entries, repository=None, aosp=(), mai
         lines.append(f"      {a['repo']} {a['branch']} 比上一版（{a['since'][:12]}）多 {len(ahead)} 个提交"
                      + ("  <<< 这一版没重编，要不要带由你定" if ahead and prev and prev["build"] == number else ""))
         lines += subject_lines(ahead, "        ")
-    why = emulator_version_problem(version, number, entries)
+    why = emulator_version_problem(version, number, entries, minor_reason)
     if why:
         stop.append(why)
     if repository and ("v" + version) in release_tags(repository):
         stop.append(f"ModAVD 已经有 tag v{version}：这一版发过了")
     if launcher := (own or {}).get("launcher"):
         lines.append(f"  应用列表桌面：{launcher['version']}（固定提交 {launcher['commit'][:12]}）")
+    if profile := (own or {}).get("kernelsu_next"):
+        lines.append(f"  新引擎 KernelSU：v{profile['version']}，{profile['kmi']}，"
+                     f"模块来自 {profile['files']['kernelsu.ko']['url']}")
     for key, name in COMPONENT_TABLE:
         part = (own or {}).get(key)
+        if key == "kernelsu" and (other := (own or {}).get("kernelsu_next_module")):
+            if not part or newest_ksu_tag(part["tag"], profile) == other["tag"]:
+                part = other
         if not part:
             lines.append(f"  {name}：包里没有")
             continue
@@ -1514,7 +1646,7 @@ def chain_plan(repos, version, release_branch, main_ref="refs/remotes/upstream/m
       action: reuse (no new commit: keeps its last release) / bump (new commits: release/<X>.<Y> gets this version) /
       prepared (release/<X>.<Y> already says this version) / stop (why says why);
       branch (bump, prepared): missing / at-main / behind (an ancestor of main, moved to main) / prepared;
-      kernelsu: (tag, file, size, sha256) of the module to pin (on the kernelsu entry and, when it moves, the manager's).
+      kernelsu, kernelsu_next: (tag, file, size, sha256) for each target to change on the manager branch.
     ModAVDKernelSU moves only to a module pinned in targets.json at main (lkm_* not null: verified on a device); new
     commits without one keep the last module (why says so). When it moves, the manager moves too: its pin changes."""
     plan = {}
@@ -1536,11 +1668,12 @@ def chain_plan(repos, version, release_branch, main_ref="refs/remotes/upstream/m
             if not pinned:
                 item.update(action="stop", why="管理器 main 上没有 KernelSU 钉值，查不了上一版")
                 continue
-            item["since"] = pinned[0]
+            profile = next_ksu_profile(repos["manager"], main_ref, optional=True)
+            item["since"] = newest_ksu_tag(pinned[0], profile)
             try:
-                item["since_commit"] = git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/{pinned[0]}^{{commit}}")
+                item["since_commit"] = git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/{item['since']}^{{commit}}")
             except RuntimeError:
-                item.update(action="stop", why=f"没有管理器钉的 tag {pinned[0]}：先 git -C {repo} fetch upstream --tags")
+                item.update(action="stop", why=f"没有管理器钉的 tag {item['since']}：先 git -C {repo} fetch upstream --tags")
                 continue
         else:
             tags = release_tags(repo, component=key)
@@ -1556,15 +1689,22 @@ def chain_plan(repos, version, release_branch, main_ref="refs/remotes/upstream/m
         if key == "kernelsu":
             file = pinned[1]
             pin = kernelsu_target_pin(repo, item["main"], file)
-            if pin is None:
+            if profile:
+                next_file = f"{NEXT_KSU_TARGET}_kernelsu-v{profile['version']}_kernelsu.ko"
+                next_pin = kernelsu_target_pin(repo, item["main"], next_file, profile)
+                if next_pin:
+                    item["kernelsu_next"] = ("v" + version, next_file, *next_pin)
+            if not pin and not item.get("kernelsu_next"):
                 item["why"] = (f"main 有 {len(item['commits'])} 个新提交，但 targets.json 没钉 {file}（还没上机验证），"
                                f"沿用 {item['since']}")
                 continue
-            item["kernelsu"] = ("v" + version, file, pin[0], pin[1])
+            if pin:
+                item["kernelsu"] = ("v" + version, file, *pin)
         item["action"] = "bump"
     ksu, mgr = plan["kernelsu"], plan["manager"]
     if ksu["action"] == "bump" and mgr["action"] != "stop":
         mgr["kernelsu"] = ksu["kernelsu"]
+        mgr["kernelsu_next"] = ksu.get("kernelsu_next")
         if mgr["action"] == "reuse":
             mgr.update(action="bump", why="KernelSU 模块换了，管理器的钉值跟着改")
     patterns = {"manager": MANAGER_VERSION_RE, "extras": EXTRAS_VERSION_RE, "ime": IME_VERSION_NAME_RE}
@@ -1583,6 +1723,11 @@ def chain_plan(repos, version, release_branch, main_ref="refs/remotes/upstream/m
         except RuntimeError:
             found = []
         if found == [version]:
+            if key == "manager" and item.get("kernelsu_next"):
+                current = next_ksu_profile(repo, head)
+                if next_ksu_pin(current) != item["kernelsu_next"]:
+                    item.update(action="stop", why=f"upstream/{release_branch} 的新引擎 KernelSU 钉值和本次冻结不符")
+                    continue
             item.update(action="prepared", branch="prepared")
         elif head == item["main"]:
             item["branch"] = "at-main"
@@ -1605,12 +1750,13 @@ def chain_plan_command(args):
 
 def chain_edit_command(args):
     """`chain-edit --component manager|extras|ime --version V --sums <file>`: write the version into that file in place;
-    `chain-edit --component kernelsu-pin --sums <profile.go> --kernelsu-pin <tag>,<file>,<size>,<sha256>`: the pin."""
+    `chain-edit --component kernelsu-pin|kernelsu-next-pin --sums <profile.go> --kernelsu-pin <tag>,<file>,<size>,<sha256>`: the pin."""
     path = Path(args.sums)
     text = path.read_bytes().decode("utf-8")
-    if args.component == "kernelsu-pin":
+    if args.component in ("kernelsu-pin", "kernelsu-next-pin"):
         tag, file, size, digest = args.kernelsu_pin.split(",")
-        new = bump_kernelsu_pin(text, tag, file, int(size), digest)
+        bump = bump_next_ksu_pin if args.component == "kernelsu-next-pin" else bump_kernelsu_pin
+        new = bump(text, tag, file, int(size), digest)
     else:
         new = bump_version_text(args.component, text, args.version)
     path.write_bytes(new.encode("utf-8"))
@@ -1765,7 +1911,16 @@ def public_sources(args):
            "ime": ime_release(args.ime_apk, args.ime_repo, branch) if getattr(args, "ime_apk", None) else None,
            "extras": extras_release(extras, getattr(args, "extras_repo", None), branch, shim) if extras else None,
            "installer": installer_release(installer, getattr(args, "installer_repo", None)) if installer else None}
-    own["kernelsu"] = kernelsu_release(own["manager"], getattr(args, "kernelsu_repo", None))
+    ksu_repo = getattr(args, "kernelsu_repo", None)
+    own["kernelsu"] = kernelsu_release(own["manager"], ksu_repo)
+    if getattr(args, "next_engine", None):
+        manager = own["manager"]
+        profile = next_ksu_profile(manager["repo"], manager["commit"])
+        own["kernelsu_next"] = profile
+        if pin := next_ksu_pin(profile):
+            own["kernelsu_next_module"] = checked_ksu_release(manager, ksu_repo, pin, profile)
+    elif getattr(args, "kernelsu_next_dir", None):
+        raise ValueError("--kernelsu-next-dir requires --next-engine")
     if getattr(args, "apk", None):
         own["launcher"] = launcher_source(args)
         check_manager_launcher(own["manager"], own["launcher"])
@@ -1804,6 +1959,8 @@ def describe_sources(own):
     installer = (f", InstallerX-Revived {own['installer']['version']} ({own['installer']['commit'][:12]})"
                  if own.get("installer") else "")
     kernelsu = f", ModAVDKernelSU {at(own['kernelsu'])} ({own['kernelsu']['file']})" if own.get("kernelsu") else ""
+    if profile := own.get("kernelsu_next"):
+        kernelsu += f", bundled KernelSU v{profile['version']} ({profile['kmi']}, {profile['files']['kernelsu.ko']['url']})"
     community = (f", community manager {own['community']['repo']} {own['community']['tag']} "
                  f"({own['community']['file']} {own['community']['sha256']})" if own.get("community") else "")
     return (f"ModAVDManager {at(own['manager'])} (Go {own['manager']['go']}){ime}{launcher}{extras}{installer}{kernelsu}{community}, "
@@ -2269,6 +2426,90 @@ def owned(args, create=False):
         raise ValueError("Output ownership marker differs; refusing deletion")
 
 
+# tiann/KernelSU kernel/LICENSE at v3.3.2, also ModAVDKernelSU LICENSES/GPL-2.0-only.txt.
+KSU_GPL2 = "GPL-2.0-only.txt"
+KSU_LICENSES = {KSU_GPL2: "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+                "GPL-3.0.txt": LGPL_TEXTS["GPL-3.0.txt"]}
+
+
+def check_ksu_licenses(files):
+    for name, digest in KSU_LICENSES.items():
+        if name not in files:
+            raise FileNotFoundError(f"KernelSU: missing LICENSES/{name}")
+        if hashlib.sha256(files[name].replace(b"\r\n", b"\n")).hexdigest() != digest:
+            raise ValueError(f"KernelSU: incorrect full license text in LICENSES/{name}")
+
+
+def ksu_sources(profile):
+    source = f"https://github.com/tiann/KernelSU/tree/v{profile['version']}"
+    ko = profile["files"]["kernelsu.ko"]
+    if ko["repo"] == KERNELSU_REPO:
+        fork = f"https://github.com/{KERNELSU_REPO}/tree/{ko['tag']}"
+        return source, f"Module build and targets.json: {fork}\nPatches: {fork}/patches"
+    return source, f"Unmodified upstream module: {ko['url']}"
+
+
+def ksu_notices(profile):
+    source, module = ksu_sources(profile)
+    directory = profile["directory"].removeprefix("sdk/emulator/")
+
+    def render(ext):
+        template = (HERE / f"config/notice-kernelsu-next.{ext}").read_text(encoding="utf-8")
+        return template.format(directory=directory, source=source, version=profile["version"],
+                               module=module if ext == "txt" else module.replace("\n", " "))
+
+    return render("txt"), render("csv")
+
+
+def check_ksu_file(path, record):
+    if not path.is_file():
+        raise FileNotFoundError(f"KernelSU: missing {path}")
+    if path.stat().st_size != record["size"]:
+        raise ValueError(f"KernelSU: {path} size differs (expected {record['size']} bytes)")
+    if sha(path) != record["sha256"]:
+        raise ValueError(f"KernelSU: {path} SHA-256 differs (expected {record['sha256']})")
+
+
+def ksu_input(args, record):
+    local = getattr(args, "kernelsu_next_dir", None)
+    if local:
+        path = Path(local) / record["name"]
+    else:
+        path = Path(args.output).parent / "kernelsu-next-cache" / record["sha256"] / record["name"]
+        no_links(path)
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+                    staged = Path(tmp) / path.name
+                    with urllib.request.urlopen(record["url"], timeout=60) as response:
+                        staged.write_bytes(response.read(record["size"] + 1))
+                    check_ksu_file(staged, record)
+                    staged.replace(path)
+            except (OSError, http.client.HTTPException) as exc:
+                raise RuntimeError(f"KernelSU: cannot download {path.name} from {record['url']}: {exc}. "
+                                   "For an unpublished release use -KernelsuNextDir") from exc
+    check_ksu_file(path, record)
+    return path
+
+
+def check_bundled_ksu(tree, own):
+    manager = own["manager"]
+    profile = next_ksu_profile(manager["repo"], manager["commit"])
+    if profile != own.get("kernelsu_next"):
+        raise ValueError(f"snapshot.json: own.kernelsu_next differs from {NEXT_KSU_PROFILE}")
+    for name, record in profile["files"].items():
+        check_ksu_file(tree / profile["directory"] / name, record)
+    licenses = tree / "LICENSES"
+    check_ksu_licenses({n: (licenses / n).read_bytes() for n in KSU_LICENSES})
+    txt, csv_text = ksu_notices(profile)
+    if txt.strip() not in (licenses / "NOTICE.txt").read_text(encoding="utf-8-sig"):
+        raise ValueError("KernelSU: missing or incorrect NOTICE.txt entry")
+    rows = list(csv.reader(io.StringIO((licenses / "NOTICE.csv").read_text(encoding="utf-8-sig"))))
+    if any(row not in rows for row in list(csv.reader(io.StringIO(csv_text)))[1:]):
+        raise ValueError("KernelSU: missing or incorrect NOTICE.csv entry")
+
+
 def assemble(args):
     out = Path(args.output)
     data = load(args.snapshot)
@@ -2279,6 +2520,9 @@ def assemble(args):
     # Later steps take the public version and the public sources from the output copy of the snapshot.
     data.update(version=version, patch=checks.version_key("v" + version)[2], upstream=sdk_upstream(args.sdk), min_automas=current["min_automas"],
                 own=own)
+    if reason := getattr(args, "minor_reason", "").strip():
+        data["minor_reason"] = reason
+        print(f"进第二位的理由：{reason}")
     save(out / "snapshot.json", data)
     sdk = Path(args.sdk) / "emulator"
     name = package_name(version)
@@ -2295,7 +2539,11 @@ def assemble(args):
     copy_public_files(own, args.manager, dest, getattr(args, "community_manager", None))
     copy_pinned_components(args, own, dest)
     (dest / "LICENSES").mkdir(exist_ok=True)
-    for filename, content in package_licenses(args.package, own.get("launcher")).items():
+    profile = own.get("kernelsu_next")
+    if profile:
+        for name, record in profile["files"].items():
+            copy(ksu_input(args, record), dest / profile["directory"] / name)
+    for filename, content in package_licenses(args.package, own.get("launcher"), own).items():
         (dest / "LICENSES" / filename).write_bytes(content)
     # The reviewed P3 texts say "37.2.10-mas30": the folder name becomes ModAVD-<version>-<platform>, the product
     # name the new version; the build ID and manifest names become this build's (mas-41 / manifest-mas41.xml, from
@@ -2304,7 +2552,9 @@ def assemble(args):
         content = text.read_text(encoding="utf-8-sig").replace("ModAVD-37.2.10-mas30", name).replace("37.2.10-mas30", version)
         content = content.replace("mas-30", pkg_build_id(number)).replace("mas30", args.build)
         text.write_text(content, encoding="utf-8")
-    extend_texts(dest, own["manager"]["go"], community=own.get("community"))
+    extend_texts(dest, own["manager"]["go"], community=own.get("community"), kernelsu=profile)
+    if profile:
+        check_bundled_ksu(dest, own)
     check_notice_coverage(dest)
     for name0 in ["NOTICE.txt", "NOTICE.csv"]:
         copy(dest / "LICENSES" / name0, dest / "sdk/emulator" / name0)
@@ -2352,9 +2602,15 @@ def copy_public_files(own, manager, dest, community=None):
                 (dest / rel).write_bytes(data)
 
 
-def package_licenses(package, launcher):
+def package_licenses(package, launcher, own=None):
     """Prepare the same LICENSES for preflight and assembly without editing the reviewed input package."""
     files = {f.name: f.read_bytes() for f in (Path(package) / "LICENSES").iterdir() if f.is_file()}
+    if (own or {}).get("kernelsu_next"):
+        if KSU_GPL2 not in files:
+            source = own.get("kernelsu_next_module") or own["kernelsu"]
+            files[KSU_GPL2] = run("git", "-C", source["repo"], "cat-file", "blob",
+                                  f"{source['commit']}:LICENSES/{KSU_GPL2}")
+        check_ksu_licenses(files)
     if not launcher:
         return files
 
@@ -2416,7 +2672,7 @@ def render_csv(rows):
     return buf.getvalue()
 
 
-def extend_texts(dest, go, community=None):
+def extend_texts(dest, go, community=None, kernelsu=None):
     """Bring the P3-reviewed NOTICE.txt / NOTICE.csv up to what this package ships: ICON_NOTICE_EDITS
     (and the icon entry's name and note in NOTICE.csv), SCRIPT_NOTICE_EDITS (and SCRIPT_CSV_LICENSE), NOTICE_GONE_FILES out of their entries, NOTICE_MORE_FILES into entries already there, config/notice-additions.* at the end of Part 2
     (`go`: the Go version the manager was built with), and after them config/notice-community-manager.* when the
@@ -2454,6 +2710,9 @@ def extend_texts(dest, go, community=None):
     additions = fill(NOTICE_ADDITIONS.read_text(encoding="utf-8")).rstrip("\n") + "\n\n"
     if community:
         additions += fill(NOTICE_COMMUNITY.read_text(encoding="utf-8")).rstrip("\n") + "\n\n"
+    if kernelsu:
+        ksu_txt, ksu_csv = ksu_notices(kernelsu)
+        additions += ksu_txt.rstrip("\n") + "\n\n"
     path.write_text(text[:part3[0].start()] + additions + text[part3[0].start():], encoding="utf-8")
 
     path = dest / "LICENSES/NOTICE.csv"
@@ -2495,12 +2754,17 @@ def extend_texts(dest, go, community=None):
         if more[0] != rows[0]:
             raise ValueError("config/notice-community-manager.csv: header differs from NOTICE.csv")
         added += more[1:]
+    if kernelsu:
+        more = list(csv.reader(io.StringIO(ksu_csv)))
+        if more[0] != rows[0]:
+            raise ValueError("config/notice-kernelsu-next.csv: header differs from NOTICE.csv")
+        added += more[1:]
     path.write_text(render_csv(rows + added[1:]), encoding="utf-8")
 
 
 def check_notice_coverage(dest):
-    """Every file at the package root and below (not sdk/) is named in NOTICE.txt as "(package root) <path>", and so
-    is every file of ours under sdk/emulator/resources/modavd/ (as "./<path>"); the license texts excepted. The other
+    """NOTICE.txt names files outside sdk/ as "(package root) <path>" and bundled ModAVD resources and
+    KernelSU files as "./<path>" relative to sdk/emulator/. License texts are excepted. The other
     way round, every "(package root) <path>" is a file of the package. Runs before the manifest exists."""
     notice = (dest / "LICENSES/NOTICE.txt").read_text(encoding="utf-8-sig")
     named = set(re.findall(r"^\(package root\) (.+)$", notice, re.M))
@@ -2515,7 +2779,7 @@ def check_notice_coverage(dest):
             continue
         if rel.startswith("sdk/"):
             sub = rel.removeprefix("sdk/emulator/")
-            if sub.startswith("resources/modavd/") and sub not in named_sdk:
+            if sub.startswith(("resources/modavd/", f"{ENGINE_NEXT}/kernelsu/")) and sub not in named_sdk:
                 missing.append(rel)
         elif rel not in named:
             missing.append(rel)
@@ -2582,15 +2846,20 @@ def zip_members(archive, prefix):
 
 def verify_zip(args):
     out = Path(args.output)
-    name = package_name(load(out / "snapshot.json")["version"])
+    data = load(out / "snapshot.json")
+    name = package_name(data["version"])
     tree = out / "release" / name
+    if data.get("engine_next") or (tree / "sdk/emulator" / ENGINE_NEXT).exists():
+        check_bundled_ksu(tree, data["own"])
     expected = map_files(tree)
     removed = (out / "removed-files.txt").read_text(encoding="utf-8").splitlines()
     # The package root is the ModAVD root (no versioned top-level folder): MirrorChyan diffs files by path.
     archive = out / (name + ".zip")
     got = zip_members(archive, "")
     if expected != got:
-        raise ValueError(f"{archive.name}: file set or contents differ from release directory (a top-level folder is not allowed)")
+        differing = sorted(path for path in expected.keys() | got.keys() if expected.get(path) != got.get(path))
+        raise ValueError(f"{archive.name}: file set or contents differ from release directory (a top-level folder is not allowed): "
+                         + ", ".join(differing[:10]))
     if any("sdk/emulator/" + r in got for r in removed):
         raise ValueError(f"{archive.name}: excluded SDK file is present")
     checks.check_manifest(tree)
@@ -3190,7 +3459,11 @@ def sources(args):
     if data.get("engine_next"):
         sources_txt = dest / "SOURCES.txt"
         base_text = (sources_txt if sources_txt.is_file() else baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
-        sources_txt.write_text(base_text.rstrip("\n") + "\n" + engine_next_sources_text(data["engine_next"], version=data["version"]), encoding="utf-8")
+        section = engine_next_sources_text(data["engine_next"], version=data["version"])
+        if profile := data.get("own", {}).get("kernelsu_next"):
+            source, module = ksu_sources(profile)
+            section += f"\nKernelSU (ksuinit, ksud, kernelsu.ko): {source}\n{module}\n"
+        sources_txt.write_text(base_text.rstrip("\n") + "\n" + section, encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Source assets: reused {sum(s['action']=='reused' for s in summary)}, archived {sum(s['action']=='archived' for s in summary)}")
 
@@ -3683,13 +3956,13 @@ def cached_privacy_scan(privacy, files, allowlist, cache_path, write_only=False)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
-                                            "changelog-collect", "component-notes", "next-version", "next-engine-series", "sync-next-engine", "chain-plan", "chain-edit",
+                                            "changelog-collect", "component-notes", "next-version", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
                                             "chain-sync", "community-check", "launcher-check", "launcher-status"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
                  # the optional new engine: its built ZIP and the build-next-manifest.json next to it
-                 "next-engine", "next-engine-manifest",
+                 "next-engine", "next-engine-manifest", "kernelsu-next-dir",
                  # changelog-collect: the AUTO-MAS version this release needs ("none" = no requirement)
                  "min-automas",
                  # component-notes
@@ -3706,6 +3979,7 @@ def main():
     parser.add_argument("--release-branch")
     # the public version X.Y.Z (release.ps1 -Version); without it 0.<N>.<--patch> from --build (masN or 0.N)
     parser.add_argument("--version")
+    parser.add_argument("--minor-reason", default="", help="Reason to advance the minor version without a rebuild")
     # preflight: every component must be tagged (release.ps1 -DraftRelease)
     parser.add_argument("--require-tags", action="store_true")
     parser.add_argument("--keep-incoming", action="append", default=[])
@@ -3728,7 +4002,7 @@ def main():
                 "sources": sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
                 "privacy-release": privacy_release, "changelog-collect": collect_command,
                 "component-notes": component_notes_command, "next-version": next_version_command,
-                "next-engine-series": next_engine_series, "sync-next-engine": sync_next_engine,
+                "next-engine-series": next_engine_series, "sync-next-engine": sync_next_engine, "next-ksu-profile": next_ksu_profile_command,
                 "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
                 # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
                 "community-check": lambda a: print(json.dumps(community_release(a.community_manager)))}

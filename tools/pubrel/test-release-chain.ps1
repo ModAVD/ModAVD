@@ -33,8 +33,9 @@ function Check-Throws([scriptblock]$block, [string]$pattern, [string]$what) {
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
-$wanted = @('Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
-    'Get-PatchExport', 'Find-Issues', 'Get-IssuePatchText', 'Get-EngineSummaryLine')
+$wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
+    'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
+    'Get-PatchExport', 'Find-Issues', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextDir')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -71,6 +72,48 @@ function Add-Commit([string]$repo, [string]$name, [string]$content, [string]$mes
     ("$(& $GitExe -C $repo rev-parse HEAD)").Trim()
 }
 function Get-Tree([string]$repo, [string]$rev) { ("$(& $GitExe -C $repo rev-parse "$rev^{tree}")").Trim() }
+
+# ================= -MinorReason：截取两个子脚本的实参，在磁盘上保存、重读打包指纹
+Write-Host '== MinorReason'
+& {
+    $WorkRoot = Join-Path $OwnRoot 'minor'
+    $Wt = Join-Path $WorkRoot 'ModAVD'
+    $Sdk = Join-Path $WorkRoot 'sdk'
+    $OutputRoot = Join-Path $WorkRoot 'package'
+    $Build = '0.51'; $BuildFull = '0.51.0'; $Version = '0.52.0'
+    $Output = Join-Path $OutputRoot "$BuildFull-v$Version"
+    New-Item -ItemType Directory -Force $Sdk, $Wt, (Join-Path $WorkRoot 'logs') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $Sdk 'build-info.json'), '{}')
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $Components = @{}; $files = @{}; $DryRun = $true
+    function Invoke-Git {}
+    function Try-Git {}
+    function Get-LatestTag { 'v0.51.1' }
+    function Sha([string]$f) { (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash }
+    $calls = @{}
+    $PwshExe = { $calls[(Split-Path $args[2] -Leaf)] = $args }
+    $LASTEXITCODE = 0
+    $MinorReason = '新引擎改用 Google Play 正式版系统镜像'
+    Invoke-Components $PSScriptRoot
+    Invoke-Package $files
+    foreach ($name in 'chain-components.ps1', 'release.ps1') {
+        $argv = $calls[$name]
+        Check ($argv -and $argv.Contains('-MinorReason') -and $argv[$argv.IndexOf('-MinorReason') + 1] -ceq $MinorReason) "$name receives the reason as one argument"
+    }
+    $StatePath = Join-Path $WorkRoot 'chain-state.json'
+    $State = @{ stages = @{} }
+    $fp = Get-PackageFingerprint $files
+    Done 'package' @{ fingerprint = $fp.hash; inputs = $fp.inputs; output = $Output }
+    $pk = (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable).stages.package
+    Check ($pk.data.inputs.minor_reason -ceq $MinorReason) 'state records the reason'
+    New-Item -ItemType Directory -Path $Output | Out-Null
+    New-Item -ItemType File -Path (Join-Path $Output '.modavd-release.json'), (Join-Path $Output "ModAVD-$Version-win-x64.zip") | Out-Null
+    Check (Test-PackageReuse $pk (Get-PackageFingerprint $files)) 'same reason reuses the package'
+    $MinorReason = '改动理由'
+    Check (-not (Test-PackageReuse $pk (Get-PackageFingerprint $files))) 'changed reason requires repackaging'
+    $MinorReason = ''
+    Check (-not (Test-PackageReuse $pk (Get-PackageFingerprint $files))) 'cleared reason requires repackaging'
+}
 
 # ================= Test-NextEngineShipped
 Write-Host '== Test-NextEngineShipped'
@@ -312,7 +355,7 @@ Check ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) 'plan
 
 # 带新引擎：goldfish / QEMU 11 的键，NextEngine 和窗口程序
 [IO.File]::WriteAllText((Join-Path $Output 'snapshot.json'), (@{
-    own = @{ manager = @{ version = '1.0.0' }; extras = @{ version = '1.0.0' }; ime = @{ version = '1.0.0' }; kernelsu = @{ version = 'v1.0.0' } }
+    own = @{ manager = @{ version = '1.0.0' }; extras = @{ version = '1.0.0' }; ime = @{ version = '1.0.0' }; kernelsu = @{ version = '0.49.0' }; kernelsu_next_module = @{ version = '0.50.0' } }
     engine_next = @{ version = '0.49.0'; artifact = @{ sha256 = '3' * 64 } }
     window = @{ sha256 = '4' * 64 }
 } | ConvertTo-Json -Depth 6))
@@ -330,10 +373,119 @@ foreach ($part in @(
         "@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = 'next/goldfish/1'; Head = '$('a' * 40)'; Prev = ''; New = `$true }",
         "@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = ''; Head = '$('b' * 40)'; Prev = ''; New = `$true; Upstream = `$true; Branch = 'next/release/0.50'; Tag = 'next-v0.50.0' }",
         "@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = ''; Head = '$('c' * 40)'; Prev = '$('d' * 40)'; Upstream = `$true; Branch = 'next/release/0.51'; Tag = 'next-v0.51.0'; PrevBranch = 'next/release/0.50' }",
+        "    Components = @{ extras = '1.0.0'; ime = '1.0.0'; kernelsu = '0.50.0' }",
         "    NextEngine = @{ Version = '0.49.0'; Sha256 = '$('3' * 64)' }",
         "    Window = @{ Sha256 = '$('4' * 64)' }")) {
     Check ($text.Contains($part)) "with the new engine: $($part.Substring(0, [Math]::Min(60, $part.Length)))…"
 }
+
+# ================= Get-KernelsuNextDir：新引擎随包的 KernelSU 三个文件从哪取（gh 和 release_tools.py 都换成假的）
+$ArtifactRoot = Join-Path $OwnRoot 'ksu-artifacts'
+$ManagerRepo = 'mgr'; $KernelsuRepo = 'ksu'; $ReleaseBranch = 'release/0.52'; $TimeoutMinutes = 1; $PollSeconds = 0; $DryRun = $false
+function Sha([string]$f) { (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant() }
+function Warn([string]$m) { Write-Host "   warn $m" }
+function Reset-Dir([string]$path) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }; New-Item -ItemType Directory -Force $path | Out-Null }
+# 假的时钟：等待不真的睡，每次「睡」往前拨 30 秒
+$script:Clock = [datetime]'2026-01-01'
+function Get-Date { $script:Clock }
+function Start-Sleep { $script:Clock = $script:Clock.AddSeconds(30); if ($G.OnSleep) { & $G.OnSleep } }
+function Hex([string]$s) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($s))).ToLowerInvariant() }
+$KsuText = @{ 'ksuinit' = 'init'; 'ksud' = 'daemon'; 'kernelsu.ko' = 'module' }
+$KoAsset = 'a17-api37-6.12_kernelsu-v3.3.2_kernelsu.ko'
+$KsuFull = 'ModAVD/ModAVDKernelSU'
+# next-ksu-profile 的输出：$ours 是管理器钉着 ModAVDKernelSU 的模块（否则用上游的）
+function Ksu-Info([bool]$ours = $true) {
+    $files = [ordered]@{}
+    foreach ($n in 'ksuinit', 'ksud') { $files[$n] = @{ name = $n; size = $KsuText[$n].Length; sha256 = (Hex $KsuText[$n]); repo = 'tiann/KernelSU'; tag = 'v3.3.2'; asset = "$n-x86_64" } }
+    $files['kernelsu.ko'] = @{ name = 'kernelsu.ko'; size = $KsuText['kernelsu.ko'].Length; sha256 = (Hex $KsuText['kernelsu.ko'])
+        repo = $(if ($ours) { $KsuFull } else { 'tiann/KernelSU' }); tag = $(if ($ours) { 'v0.52.0' } else { 'v3.3.2' }); asset = $(if ($ours) { $KoAsset } else { 'lkm.ko' }) }
+    @{ profile = @{ version = '3.3.2'; files = $files }; module = $(if ($ours) { @{ commit = 'e' * 40; tag = 'v0.52.0'; tagged = $false } }) } | ConvertTo-Json -Depth 6
+}
+function Ksu-Run([int]$id, [string]$trigger = 'workflow_dispatch', [string]$status = 'completed', [string]$conclusion = 'success') {
+    [pscustomobject]@{ databaseId = $id; event = $trigger; status = $status; conclusion = $conclusion; url = "https://example.invalid/runs/$id"; createdAt = "2026-01-01T00:00:$('{0:d2}' -f $id)Z"; headBranch = 'main' }
+}
+function Ksu-Artifact([string]$ko = 'module') { @{ $KoAsset = $ko; 'a17-api37-6.12.env' = 'env'; 'SHA256SUMS.txt' = 'sums' } }
+$G = @{}
+function Reset-Ksu {
+    $G.Info = Ksu-Info; $G.Release = $null; $G.Runs = @(); $G.Artifacts = @{}; $G.DraftKo = 'module'; $G.OnDispatch = $null; $G.OnSleep = $null
+    $G.Calls = [Collections.Generic.List[string]]::new()
+    if (Test-Path -LiteralPath $ArtifactRoot) { Remove-Item -LiteralPath $ArtifactRoot -Recurse -Force }
+}
+function Invoke-Tool { $G.Calls.Add("tool $($args -join ' ')"); $G.Info }
+function Get-GhJson {
+    $line = $args -join ' '; $G.Calls.Add("json $line")
+    if ($line -like 'release view*') { if ($null -eq $G.Release) { throw 'release not found' }; return $G.Release }
+    if ($line -like 'run list*') { return $G.Runs }
+    throw "unexpected gh $line"
+}
+function Invoke-GhRead {
+    $line = $args -join ' '; $G.Calls.Add("read $line")
+    $to = $args[[Array]::IndexOf($args, '--dir') + 1]
+    if ($line -like 'run download*') {
+        $files = $G.Artifacts["$($args[2])"]
+        if (-not $files) { throw 'no artifact matches any of the names provided' }
+        foreach ($n in $files.Keys) { [IO.File]::WriteAllText((Join-Path $to $n), $files[$n]) }
+        return
+    }
+    if ($line -like 'release download*') {
+        $asset = $args[[Array]::IndexOf($args, '--pattern') + 1]
+        [IO.File]::WriteAllText((Join-Path $to $asset), $(if ($asset -eq $KoAsset) { $G.DraftKo } else { $KsuText[($asset -replace '-x86_64$', '')] }))
+        return
+    }
+    throw "unexpected gh $line"
+}
+function Invoke-GhChange { $G.Calls.Add("change $($args -join ' ')"); if ($G.OnDispatch) { & $G.OnDispatch } }
+function Ksu-Complete([string]$dir) {
+    -not @($KsuText.Keys | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dir $_)) -or [IO.File]::ReadAllText((Join-Path $dir $_)) -cne $KsuText[$_] }) -and
+    @(Get-ChildItem -LiteralPath $dir).Count -eq 3 -and -not (Test-Path -LiteralPath "$dir.raw")
+}
+$dispatch = "change workflow run build-ksu-lkm.yml --repo $KsuFull --ref main -f target=a17-api37-6.12"
+
+Reset-Ksu; $G.Info = '{"profile": null, "module": null}'
+Check ((Get-KernelsuNextDir 'm.zip') -eq '' -and $G.Calls.Count -eq 1) 'KernelSU: a manager without the bundled profile needs no directory'
+Check ($G.Calls[0] -ceq 'tool next-ksu-profile --manager m.zip --manager-repo mgr --release-branch release/0.52 --kernelsu-repo ksu') "KernelSU: asks release_tools.py with the package's manager: $($G.Calls[0])"
+Reset-Ksu; $G.Info = Ksu-Info $false
+Check ((Get-KernelsuNextDir 'm.zip') -eq '' -and $G.Calls.Count -eq 1) 'KernelSU: the upstream module is downloaded by release_tools.py'
+Reset-Ksu; $G.Release = [pscustomobject]@{ isDraft = $false; assets = @([pscustomobject]@{ name = $KoAsset }) }
+Check ((Get-KernelsuNextDir 'm.zip') -eq '' -and -not @($G.Calls | Where-Object { $_ -like 'read *' })) 'KernelSU: a published module is downloaded by release_tools.py'
+
+# 草稿里已有模块：取草稿的附件；第二次沿用，不再碰 gh 的下载
+Reset-Ksu; $G.Release = [pscustomobject]@{ isDraft = $true; assets = @([pscustomobject]@{ name = $KoAsset }) }
+$got = Get-KernelsuNextDir 'm.zip'
+Check ($got -and (Ksu-Complete $got)) "KernelSU: the three files from the draft and upstream: $got"
+Check ($G.Calls -ccontains "read release download v0.52.0 --repo $KsuFull --pattern $KoAsset --dir $got.raw") 'KernelSU: the module comes from the draft Release'
+Check ($G.Calls -ccontains "read release download v3.3.2 --repo tiann/KernelSU --pattern ksud-x86_64 --dir $got.raw") 'KernelSU: ksud comes from the upstream Release'
+$before = $G.Calls.Count
+Check ((Get-KernelsuNextDir 'm.zip') -eq $got -and -not @($G.Calls | Select-Object -Skip $before | Where-Object { $_ -like 'read *' })) 'KernelSU: a complete directory is reused without downloading'
+[IO.File]::WriteAllText((Join-Path $got 'ksud'), 'other!')
+Check ((Get-KernelsuNextDir 'm.zip') -eq $got -and (Ksu-Complete $got)) 'KernelSU: a damaged directory is fetched again'
+
+# 没有 Release：取 main 上那个提交手动触发的构建。PR 的运行不算；只编了别的目标的运行里没有这个产物，看下一个
+Reset-Ksu
+$G.Runs = @((Ksu-Run 14 'pull_request'), (Ksu-Run 13), (Ksu-Run 12)); $G.Artifacts = @{ '14' = (Ksu-Artifact 'wrong!'); '12' = (Ksu-Artifact) }
+$got = Get-KernelsuNextDir 'm.zip'
+Check ($got -and (Ksu-Complete $got) -and $G.Calls -cnotcontains $dispatch) 'KernelSU: the verified artifact of a manual build on main'
+Check (@($G.Calls | Where-Object { $_ -like 'read run download *' }).Count -eq 2 -and ($G.Calls -join "`n") -match "run list --repo $KsuFull --workflow build-ksu-lkm.yml --commit e{40} ") 'KernelSU: runs of that commit, newest first, pull request runs left out'
+
+# 没有可用的运行：试跑停下，正式跑触发一次再取
+Reset-Ksu; $G.Runs = @((Ksu-Run 14 'pull_request')); $G.Artifacts = @{ '14' = (Ksu-Artifact) }
+$DryRun = $true
+Check-Throws { Get-KernelsuNextDir 'm.zip' } '试跑不手动触发' 'KernelSU: a dry run does not start a build'
+$DryRun = $false
+$G.OnDispatch = { $G.Runs = @((Ksu-Run 15 'workflow_dispatch' 'in_progress' '')) + $G.Runs; $G.OnDispatch = $null; $G.Artifacts['15'] = Ksu-Artifact }
+$script:polls = 0
+$G.OnSleep = { $script:polls++; if ($script:polls -ge 2) { $G.Runs[0].status = 'completed'; $G.Runs[0].conclusion = 'success' } }
+$got = Get-KernelsuNextDir 'm.zip'
+Check ($got -and (Ksu-Complete $got) -and @($G.Calls | Where-Object { $_ -ceq $dispatch }).Count -eq 1) "KernelSU: starts one build of the target on main and waits for it ($script:polls waits)"
+
+Reset-Ksu; $G.OnDispatch = { $G.Runs = @((Ksu-Run 16)); $G.OnDispatch = $null }
+Check-Throws { Get-KernelsuNextDir 'm.zip' } '没出产物 verified-ksu-lkm-a17-api37-6.12' 'KernelSU: a build without the verified artifact stops'
+Reset-Ksu; $G.OnDispatch = { $G.Runs = @((Ksu-Run 17 'workflow_dispatch' 'completed' 'failure')); $G.OnDispatch = $null }
+Check-Throws { Get-KernelsuNextDir 'm.zip' } '没出产物' 'KernelSU: a failed build stops'
+Reset-Ksu
+Check-Throws { Get-KernelsuNextDir 'm.zip' } '5 分钟还没出现' 'KernelSU: a build that never shows up stops'
+Reset-Ksu; $G.Runs = @((Ksu-Run 18)); $G.Artifacts = @{ '18' = (Ksu-Artifact 'modulf') }
+Check-Throws { Get-KernelsuNextDir 'm.zip' } 'kernelsu\.ko 的大小或 SHA-256 和管理器的清单对不上' 'KernelSU: a module other than the pinned one stops'
 
 if (Test-Path -LiteralPath $OwnRoot) { Remove-Item -LiteralPath $OwnRoot -Recurse -Force }
 if ($script:Failures) { Write-Host "$($script:Failures) check(s) failed" -ForegroundColor Red; exit 1 }

@@ -9,10 +9,12 @@ param(
     # build-next-manifest.json next to it. Both or neither; without them the package has no engine-next.
     [string]$NextEngine,
     [string]$NextEngineManifest,
+    # Offline source of ksuinit, ksud and kernelsu.ko for the new engine. Otherwise cache by SHA-256 under OutputRoot.
+    [string]$KernelsuNextDir,
     [ValidateRange(0, 999)][int]$Patch = 0,
     # public version X.Y.Z, counted on its own since 0.41 (the build is only recorded next to it); with it -Patch is
     # left out. Without it (ModAVD#341) the tools work it out from the newest ModAVD release tag: the emulator rebuilt
-    # (another -Build than that release's) -> 0.(N+1).0, not rebuilt -> 0.N.(P+1) (release_tools.py next-version);
+    # or -MinorReason given -> 0.(N+1).0, otherwise -> 0.N.(P+1) (release_tools.py next-version);
     # give it only to override that. With a masN build and -Patch, 0.<N>.<Patch> as up to 0.40.
     [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')][string]$Version,
     # Paths not given here come from the local configuration (tools\local.ps1, keys in tools\local.example.psd1);
@@ -90,7 +92,8 @@ param(
     [string]$Python,
     [string]$SevenZip,
     [switch]$Force,
-    [switch]$DraftRelease
+    [switch]$DraftRelease,
+    [string]$MinorReason = ''
 )
 $ErrorActionPreference = 'Stop'
 [cultureinfo]::CurrentCulture = [cultureinfo]::InvariantCulture
@@ -99,20 +102,21 @@ $PSNativeCommandUseErrorActionPreference = $false
 . (Join-Path $PSScriptRoot '..\local.ps1')
 # pwsh -File 把 `-KeepIncoming a,b` 当成一个字符串
 $KeepIncoming = @($KeepIncoming | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-# 公开版本号用 -Version 给：模拟器重编才加第二位，没重编只加第三位；构建号只记在清单和公告机读行的 build 里。
+# 公开版本号用 -Version 给：模拟器重编或给了 -MinorReason 加第二位，否则加第三位；构建号只记在清单和公告机读行的 build 里。
 # 构建号到 mas41 是 masN（Pkg.BuildId=mas-N），0.42 起是这次重编对应的版本号 0.N.0（-Build 0.N，Pkg.BuildId=0.N.0）。
-# 不给 -Version 照 0.40 及以前的旧规矩：0.<N>.<P>，N 是构建号的那个数，P 是不重编、只重新打包的次数（RELEASING.md「版本号」）
+# 旧构建不给 -Version 照 0.40 及以前的旧规矩：0.<N>.<P>，N 是构建号的那个数，P 是不重编、只重新打包的次数（RELEASING.md「版本号」）
 if ($Build -match '^(\d+)\.(\d+)(\.0)?$') { $Build = "$([int]$Matches[1]).$([int]$Matches[2]).0" }
 $number = if ($Build.StartsWith('mas')) { [int]$Build.Substring(3) } else { [int]($Build -split '\.')[1] }
 $major = if ($Build.StartsWith('mas')) { 0 } else { [int]($Build -split '\.')[0] }
 # PowerShell 的变量名不分大小写：下面的 $version 就是参数 $Version，先把给的值另存
 $givenVersion = $Version
+$minorArgs = @(if ($MinorReason.Trim()) { "--minor-reason=$MinorReason" })
 if ($givenVersion -and $Patch) { throw '-Version 已经是完整版本号，不再和 -Patch 一起用' }
 if (-not $givenVersion -and -not $Patch -and -not $Build.StartsWith('mas')) {
-    # ModAVD#341：版本号由工具按上一版算（模拟器重编进第二位，没重编进第三位），-Version 只用来覆盖
+    # ModAVD#341：版本号由工具按上一版算（模拟器重编或给了 -MinorReason 进第二位，否则进第三位），-Version 只用来覆盖
     $nvPython = if ($Python) { $Python } elseif ($env:MODAVD_PYTHON) { $env:MODAVD_PYTHON } else { (Get-Command python.exe -ErrorAction Stop).Source }
     $nvRepo = if ($Repository) { $Repository } else { (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
-    $givenVersion = (& $nvPython -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') next-version --build $Build --repository $nvRepo --changelog $Changelog | Select-Object -Last 1)
+    $givenVersion = (& $nvPython -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') next-version --build $Build --repository $nvRepo --changelog $Changelog @minorArgs | Select-Object -Last 1)
     if ($LASTEXITCODE -or $givenVersion -notmatch '^\d+\.\d+\.\d+$') { throw "算不出这一版的版本号（release_tools.py next-version）：$givenVersion；给 -Version" }
     Write-Host "版本号：$givenVersion（按上一版和 -Build $Build 算的；要别的就给 -Version）"
 }
@@ -123,6 +127,10 @@ foreach ($pair in @(@('NextEngine', $NextEngine), @('NextEngineManifest', $NextE
     if ($pair[1] -and -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { throw "$($pair[0]) 指的文件不存在：$($pair[1])" }
 }
 $engineArgs = @(if ($NextEngine) { '--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest })
+if ($KernelsuNextDir) {
+    if (-not $NextEngine) { throw '-KernelsuNextDir 只和 -NextEngine 一起用' }
+    $engineArgs += @('--kernelsu-next-dir', $KernelsuNextDir)
+}
 $version = if ($givenVersion) { $givenVersion } else { "$major.$number.$Patch" }
 # 发版分支按公开版本号的前两位：0.41.x 在 release/0.41
 $releaseBranch = 'release/' + (($version -split '\.')[0..1] -join '.')
@@ -160,6 +168,7 @@ $out = [IO.Path]::GetFullPath((Join-Path $root $OutputName))
 if ((Split-Path $out -Parent) -ne $root) { throw '输出必须是 OutputRoot 的直接子目录' }
 # 源码、备份、生产目录（本机配置 ProtectedRoots）和源码树、SDK 里都不许写；发版克隆由 release_tools.py 用同一份清单查
 $protect = @(@(Use-Local ProtectedRoots $null '' -Optional) + @($EmuSrc, $Sdk, $LauncherRepo) | Where-Object { $_ })
+if ($KernelsuNextDir -and (Test-Inside $KernelsuNextDir @($out))) { throw "KernelSU 输入不能放在发版输出目录里：$KernelsuNextDir" }
 if (Test-Inside $LauncherRepo @($out)) { throw "桌面源码不能放在发版输出目录里：$LauncherRepo" }
 if (Test-Inside $Apk @($out)) { throw "桌面 APK 不能放在发版输出目录里：$Apk" }
 $hit = Test-Inside $root ($protect + @($Repository))
@@ -226,7 +235,7 @@ function Step([int]$StepNumber, [string]$Title, [scriptblock]$Action) {
 # preflight validates the SDK, version, release texts, immutable baseline assets, the license package (AGPL-3.0 full text),
 # disk budget and snapshot before any deletion.
 if (-not $Snapshot) { $Snapshot = Join-Path $Sdk 'build-info.json' }
-$texts = @('--patch', $Patch) + $versionArgs + @('--changelog', $Changelog)
+$texts = $minorArgs + @('--patch', $Patch) + $versionArgs + @('--changelog', $Changelog)
 $componentArgs = @(if ($ImeApk) { '--ime-apk', $ImeApk, '--ime-repo', $ImeRepo })
 $componentArgs += @('--launcher-repo', $LauncherRepo)
 if ($InstallerApk) { $componentArgs += @('--installer-apk', $InstallerApk, '--installer-repo', $InstallerRepo) }

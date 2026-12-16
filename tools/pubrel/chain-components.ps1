@@ -1,7 +1,7 @@
 #requires -Version 7.0
 # 冻结时把各组件的版本号挪到这一版（ModAVD#341，维护者 11-30：「版本号不是发版脚本自己加吗」）。
 # 管理器、截图库、宿主输入法、KernelSU 模块：上次发布以后 upstream/main 有新提交的，这一版重新发，版本号取这一版整包的版本；
-# 没有新提交的沿用上一版，不动。整包版本不用手填：模拟器重编了（-Build 和上一版不同）进第二位 0.(N+1).0，没重编进第三位
+# 没有新提交的沿用上一版，不动。整包版本不用手填：模拟器重编了（-Build 和上一版不同）或给了 -MinorReason 进第二位 0.(N+1).0，否则进第三位
 # 0.N.(P+1)（release_tools.py next-version；-Version 只用来覆盖）。模拟器本体要不要重编由人定，不在这里。
 #
 # 要重发的组件（不带 -Apply 只打印，什么都不改）：
@@ -35,7 +35,8 @@ param(
     [switch]$Apply,
     [switch]$Yes,
     [switch]$NoFetch,
-    [string]$Python
+    [string]$Python,
+    [string]$MinorReason = ''
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -59,7 +60,7 @@ function Invoke-Git([string]$dir) { $o = & $GitExe -C $dir @args; if ($LASTEXITC
 
 if (-not $Version) {
     if (-not $Build) { throw '给 -Build（这一版的模拟器构建号，同 release.ps1），或者直接给 -Version' }
-    $Version = Invoke-Tool next-version --build $Build --repository $Repository | Select-Object -Last 1
+    $Version = Invoke-Tool next-version --build $Build --repository $Repository "--minor-reason=$MinorReason" | Select-Object -Last 1
     if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "算不出版本号：$Version" }
     Write-Host "这一版：$Version（按上一版和 -Build $Build 算的；要别的就给 -Version）"
 }
@@ -112,7 +113,8 @@ foreach ($c in @($plan | Where-Object { $_.action -eq 'bump' -and $_.key -ne 'ke
     if ($fork -eq 'ModAVD') { throw "$($c.repo) 的 origin 是组织仓库，不往那里推：改成你的 fork" }
     $versionFile = @{ manager = 'internal/buildinfo/buildinfo.go'; extras = 'CMakeLists.txt'; ime = 'ime/AndroidManifest.xml' }[$c.key]
     $s = [pscustomobject]@{ C = $c; Full = $full; Fork = $fork; Wt = (Join-Path $WorkRoot $c.name); VersionFile = $versionFile
-        KsuPin = $(if ($c.kernelsu) { $c.kernelsu -join ',' } else { '' }); Kind = ''; What = ''; MergeCommit = $false }
+        KsuPin = $(if ($c.kernelsu) { $c.kernelsu -join ',' } else { '' })
+        KsuNextPin = $(if ($c.kernelsu_next) { $c.kernelsu_next -join ',' } else { '' }); Kind = ''; What = ''; MergeCommit = $false }
     $main12 = $c.main.Substring(0, 12)
     if ($c.branch -eq 'missing') { $steps.Add(($s | Select-Object *) ); $steps[-1].Kind = 'branch-create'; $steps[-1].What = "${full}：在 main 头 $main12 上建 $releaseBranch" }
     # 落后 main 时不直接快进：组织仓库的 release/* 有规则「只能经 PR 改」（11-30 第一次实跑 HTTP 422）。
@@ -121,12 +123,13 @@ foreach ($c in @($plan | Where-Object { $_.action -eq 'bump' -and $_.key -ne 'ke
     $edit = "$versionFile 改成 $Version"
     if ($c.key -eq 'ime') { $p = $Version -split '\.'; $edit += "（versionCode $([int]$p[1] * 100 + [int]$p[2])）" }
     if ($c.kernelsu) { $edit += "，internal/kernelsu/profile.go 钉 ModAVDKernelSU $($c.kernelsu[0])（$($c.kernelsu[2]) 字节，$($c.kernelsu[3].Substring(0, 12))…）" }
+    if ($c.kernelsu_next) { $edit += "，WindowsX64API37Profile 钉 $($c.kernelsu_next[0])/$($c.kernelsu_next[1])（$($c.kernelsu_next[2]) 字节，$($c.kernelsu_next[3].Substring(0, 12))…）" }
     $steps.Add(($s | Select-Object *)); $steps[-1].Kind = 'commit'; $steps[-1].What = "$($c.name)：在 $($s.Wt) 开 $prepBranch（从 $main12），$edit，提交"
     $steps.Add(($s | Select-Object *)); $steps[-1].Kind = 'pr'; $steps[-1].What = "$($c.name)：推 $prepBranch 到 fork $fork，开 PR 进 $full $releaseBranch（enhancement）$(if ($s.MergeCommit) { "；$releaseBranch 落后 main，这个 PR 带着 main 上的新提交，要用合并提交合（gh pr merge --merge），别 squash" })"
 }
 # 合这些 PR、出组件产物（管理器本机编、截图库取 CI、输入法本机签名）、写校验表和发布说明、汇总更新内容、打包、开发版 PR：
 # 都由 release-chain.ps1 接着做（ModAVD#354），它第一步就是跑这个脚本，不用单独跑
-if ($steps.Count) { $todo += "改版本号的 PR 由 release-chain.ps1 接着合、出产物、打包、开发版 PR（同样的 -Build；单独跑本脚本时接着跑它）" }
+if ($steps.Count) { $todo += "改版本号的 PR 由 release-chain.ps1 接着合、出产物、打包、开发版 PR（同样的 -Build 和 -MinorReason；单独跑本脚本时接着跑它）" }
 $ksu = @($plan | Where-Object { $_.key -eq 'kernelsu' -and $_.action -eq 'bump' }) | Select-Object -First 1
 if ($ksu) { $todo += "KernelSU 模块：ModAVDKernelSU 的 v$Version 由 publish-release.ps1 打在 main 头 $($ksu.main.Substring(0, 12)) 上（release.yml 出草稿）；管理器的钉值在上面管理器的 PR 里改" }
 
@@ -161,6 +164,7 @@ foreach ($s in $steps) {
             Invoke-Git $s.C.repo worktree add -q -b $prepBranch $s.Wt $s.C.main | Out-Null
             Invoke-Tool chain-edit --component $s.C.key --version $Version --sums (Join-Path $s.Wt $s.VersionFile) | Out-Null
             if ($s.KsuPin) { Invoke-Tool chain-edit --component kernelsu-pin --kernelsu-pin $s.KsuPin --sums (Join-Path $s.Wt 'internal/kernelsu/profile.go') | Out-Null }
+            if ($s.KsuNextPin) { Invoke-Tool chain-edit --component kernelsu-next-pin --kernelsu-pin $s.KsuNextPin --sums (Join-Path $s.Wt 'internal/kernelsu/profile.go') | Out-Null }
             if ($s.C.key -eq 'manager') {
                 # 版本号进了 Windows 资源：不重新生成 syso，CI 的 TestSysoUpToDate 会挂（0.44.1 实跑，ModAVDManager#237）
                 Push-Location $s.Wt
