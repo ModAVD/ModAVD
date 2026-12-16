@@ -309,3 +309,7 @@ immediately after turning Bluetooth off.
 - **Memory**. Sample QEMU working set and private commit on the home screen, under fixed load and after the
   test app stops. Take the median for each phase. Do not add these metrics. Check the effect of guest setup
   on the same image before evaluating host optimizations.
+  To test free page reporting on Windows, use the manager and rebuilt QEMU 11 from the same candidate package.
+  On the same host, compare runs with reporting disabled and enabled. Confirm that QEMU receives guest reports in the enabled run.
+  Record QEMU's `Working Set - Private` and `Private Bytes` separately for each phase. A smaller private working
+  set means fewer resident bytes; it does not prove that private commit fell.

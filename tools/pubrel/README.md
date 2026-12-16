@@ -159,6 +159,8 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.
 - 新引擎单独记版本。只重编新引擎时，`-Build` 仍给经典引擎的构建号，`build-next.ps1 -Version` 给这一版的整包版本。`BASE.md` 新引擎版本表按「编成品的版本」查找，新编时在表头下加一行。沿用旧成品时，标记版本和成品 SHA-256 要和原行一致，历史行保持原样。补丁系列变了就得重编。
 - 发布清单（`Write-Plan`）里，`Sources` 首次发布的仓库记 `New`（`Prev` 为空）。QEMU 11 单列 `Branch`、`Tag`，有上一版时记 `PrevBranch` 和 `Prev`；有补丁时 `Dir` 是补丁目录，`Head` 是发版回放头，只有旧版无补丁时才记 `Upstream = true`、`Dir` 为空。其他键：`NextEngine = @{ Version; Sha256 }`（版本是标记里的，可能是沿用的旧版本）；`Window = @{ Sha256 }`（包里带 `fishtank.exe` 时）。
 
+离线回放只验证补丁和发版工具，不能代替正式发布前的预检。用实际的 Windows 构建产物组包后，把这一版的发布清单交给维护者的发布脚本跑 `-CheckOnly`。另用同一份候选包核对管理器和引擎的配合，见[新引擎的内存测量](../build/next/README.md#做同机对照前)。
+
 ### 冻结：组件版本（chain-components.ps1）
 
 ```powershell

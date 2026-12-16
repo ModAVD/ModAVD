@@ -154,6 +154,8 @@ Dry run: with `-DryRun` nothing leaves the machine (no push, no PR, no merge, no
 - The new engine has its own build version. When rebuilding only this engine, keep the classic build ID for `-Build` and pass the new package version to `build-next.ps1 -Version`. The new engine table in `BASE.md` uses the built version as its key. Each rebuild adds a row at the top. Reuse requires the marker version and artifact SHA-256 to match the existing row. Published rows stay unchanged. A change to the patch series requires a rebuild.
 - In the publish plan (`Write-Plan`), `Sources` sets `New` for a repository's first release (empty `Prev`). QEMU 11 records `Branch` and `Tag`, plus `PrevBranch` and `Prev` if previously released. With patches, `Dir` is the patch directory and `Head` is the release replay head. Only older versions without QEMU patches set `Upstream = true` and leave `Dir` empty. Other keys: `NextEngine = @{ Version; Sha256 }` (the marker's version, possibly an older reused one); `Window = @{ Sha256 }` (when the package has `fishtank.exe`).
 
+Offline replay checks the patches and release tooling, not the actual release plan. After packaging the Windows build, run the maintainer's publishing script with `-CheckOnly` on that release's plan. Separately, test the manager and engine together in the same candidate package; see the [new engine memory checks](../build/next/README.en.md#before-comparing-builds-on-the-same-host).
+
 ### Freeze: component versions (chain-components.ps1)
 
 ```powershell
