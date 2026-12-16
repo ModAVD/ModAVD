@@ -33,7 +33,8 @@ function Check-Throws([scriptblock]$block, [string]$pattern, [string]$what) {
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
-$wanted = @('Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
+$wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
+    'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
     'Get-PatchExport', 'Find-Issues', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextDir')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
@@ -71,6 +72,48 @@ function Add-Commit([string]$repo, [string]$name, [string]$content, [string]$mes
     ("$(& $GitExe -C $repo rev-parse HEAD)").Trim()
 }
 function Get-Tree([string]$repo, [string]$rev) { ("$(& $GitExe -C $repo rev-parse "$rev^{tree}")").Trim() }
+
+# ================= -MinorReason：截取两个子脚本的实参，在磁盘上保存、重读打包指纹
+Write-Host '== MinorReason'
+& {
+    $WorkRoot = Join-Path $OwnRoot 'minor'
+    $Wt = Join-Path $WorkRoot 'ModAVD'
+    $Sdk = Join-Path $WorkRoot 'sdk'
+    $OutputRoot = Join-Path $WorkRoot 'package'
+    $Build = '0.51'; $BuildFull = '0.51.0'; $Version = '0.52.0'
+    $Output = Join-Path $OutputRoot "$BuildFull-v$Version"
+    New-Item -ItemType Directory -Force $Sdk, $Wt, (Join-Path $WorkRoot 'logs') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $Sdk 'build-info.json'), '{}')
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $Components = @{}; $files = @{}; $DryRun = $true
+    function Invoke-Git {}
+    function Try-Git {}
+    function Get-LatestTag { 'v0.51.1' }
+    function Sha([string]$f) { (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash }
+    $calls = @{}
+    $PwshExe = { $calls[(Split-Path $args[2] -Leaf)] = $args }
+    $LASTEXITCODE = 0
+    $MinorReason = '新引擎改用 Google Play 正式版系统镜像'
+    Invoke-Components $PSScriptRoot
+    Invoke-Package $files
+    foreach ($name in 'chain-components.ps1', 'release.ps1') {
+        $argv = $calls[$name]
+        Check ($argv -and $argv.Contains('-MinorReason') -and $argv[$argv.IndexOf('-MinorReason') + 1] -ceq $MinorReason) "$name receives the reason as one argument"
+    }
+    $StatePath = Join-Path $WorkRoot 'chain-state.json'
+    $State = @{ stages = @{} }
+    $fp = Get-PackageFingerprint $files
+    Done 'package' @{ fingerprint = $fp.hash; inputs = $fp.inputs; output = $Output }
+    $pk = (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable).stages.package
+    Check ($pk.data.inputs.minor_reason -ceq $MinorReason) 'state records the reason'
+    New-Item -ItemType Directory -Path $Output | Out-Null
+    New-Item -ItemType File -Path (Join-Path $Output '.modavd-release.json'), (Join-Path $Output "ModAVD-$Version-win-x64.zip") | Out-Null
+    Check (Test-PackageReuse $pk (Get-PackageFingerprint $files)) 'same reason reuses the package'
+    $MinorReason = '改动理由'
+    Check (-not (Test-PackageReuse $pk (Get-PackageFingerprint $files))) 'changed reason requires repackaging'
+    $MinorReason = ''
+    Check (-not (Test-PackageReuse $pk (Get-PackageFingerprint $files))) 'cleared reason requires repackaging'
+}
 
 # ================= Test-NextEngineShipped
 Write-Host '== Test-NextEngineShipped'

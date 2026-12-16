@@ -14,7 +14,7 @@ param(
     [ValidateRange(0, 999)][int]$Patch = 0,
     # public version X.Y.Z, counted on its own since 0.41 (the build is only recorded next to it); with it -Patch is
     # left out. Without it (ModAVD#341) the tools work it out from the newest ModAVD release tag: the emulator rebuilt
-    # (another -Build than that release's) -> 0.(N+1).0, not rebuilt -> 0.N.(P+1) (release_tools.py next-version);
+    # or -MinorReason given -> 0.(N+1).0, otherwise -> 0.N.(P+1) (release_tools.py next-version);
     # give it only to override that. With a masN build and -Patch, 0.<N>.<Patch> as up to 0.40.
     [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')][string]$Version,
     # Paths not given here come from the local configuration (tools\local.ps1, keys in tools\local.example.psd1);
@@ -92,7 +92,8 @@ param(
     [string]$Python,
     [string]$SevenZip,
     [switch]$Force,
-    [switch]$DraftRelease
+    [switch]$DraftRelease,
+    [string]$MinorReason = ''
 )
 $ErrorActionPreference = 'Stop'
 [cultureinfo]::CurrentCulture = [cultureinfo]::InvariantCulture
@@ -101,20 +102,21 @@ $PSNativeCommandUseErrorActionPreference = $false
 . (Join-Path $PSScriptRoot '..\local.ps1')
 # pwsh -File 把 `-KeepIncoming a,b` 当成一个字符串
 $KeepIncoming = @($KeepIncoming | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-# 公开版本号用 -Version 给：模拟器重编才加第二位，没重编只加第三位；构建号只记在清单和公告机读行的 build 里。
+# 公开版本号用 -Version 给：模拟器重编或给了 -MinorReason 加第二位，否则加第三位；构建号只记在清单和公告机读行的 build 里。
 # 构建号到 mas41 是 masN（Pkg.BuildId=mas-N），0.42 起是这次重编对应的版本号 0.N.0（-Build 0.N，Pkg.BuildId=0.N.0）。
-# 不给 -Version 照 0.40 及以前的旧规矩：0.<N>.<P>，N 是构建号的那个数，P 是不重编、只重新打包的次数（RELEASING.md「版本号」）
+# 旧构建不给 -Version 照 0.40 及以前的旧规矩：0.<N>.<P>，N 是构建号的那个数，P 是不重编、只重新打包的次数（RELEASING.md「版本号」）
 if ($Build -match '^(\d+)\.(\d+)(\.0)?$') { $Build = "$([int]$Matches[1]).$([int]$Matches[2]).0" }
 $number = if ($Build.StartsWith('mas')) { [int]$Build.Substring(3) } else { [int]($Build -split '\.')[1] }
 $major = if ($Build.StartsWith('mas')) { 0 } else { [int]($Build -split '\.')[0] }
 # PowerShell 的变量名不分大小写：下面的 $version 就是参数 $Version，先把给的值另存
 $givenVersion = $Version
+$minorArgs = @(if ($MinorReason.Trim()) { "--minor-reason=$MinorReason" })
 if ($givenVersion -and $Patch) { throw '-Version 已经是完整版本号，不再和 -Patch 一起用' }
 if (-not $givenVersion -and -not $Patch -and -not $Build.StartsWith('mas')) {
-    # ModAVD#341：版本号由工具按上一版算（模拟器重编进第二位，没重编进第三位），-Version 只用来覆盖
+    # ModAVD#341：版本号由工具按上一版算（模拟器重编或给了 -MinorReason 进第二位，否则进第三位），-Version 只用来覆盖
     $nvPython = if ($Python) { $Python } elseif ($env:MODAVD_PYTHON) { $env:MODAVD_PYTHON } else { (Get-Command python.exe -ErrorAction Stop).Source }
     $nvRepo = if ($Repository) { $Repository } else { (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
-    $givenVersion = (& $nvPython -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') next-version --build $Build --repository $nvRepo --changelog $Changelog | Select-Object -Last 1)
+    $givenVersion = (& $nvPython -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') next-version --build $Build --repository $nvRepo --changelog $Changelog @minorArgs | Select-Object -Last 1)
     if ($LASTEXITCODE -or $givenVersion -notmatch '^\d+\.\d+\.\d+$') { throw "算不出这一版的版本号（release_tools.py next-version）：$givenVersion；给 -Version" }
     Write-Host "版本号：$givenVersion（按上一版和 -Build $Build 算的；要别的就给 -Version）"
 }
@@ -233,7 +235,7 @@ function Step([int]$StepNumber, [string]$Title, [scriptblock]$Action) {
 # preflight validates the SDK, version, release texts, immutable baseline assets, the license package (AGPL-3.0 full text),
 # disk budget and snapshot before any deletion.
 if (-not $Snapshot) { $Snapshot = Join-Path $Sdk 'build-info.json' }
-$texts = @('--patch', $Patch) + $versionArgs + @('--changelog', $Changelog)
+$texts = $minorArgs + @('--patch', $Patch) + $versionArgs + @('--changelog', $Changelog)
 $componentArgs = @(if ($ImeApk) { '--ime-apk', $ImeApk, '--ime-repo', $ImeRepo })
 $componentArgs += @('--launcher-repo', $LauncherRepo)
 if ($InstallerApk) { $componentArgs += @('--installer-apk', $InstallerApk, '--installer-repo', $InstallerRepo) }

@@ -3,7 +3,7 @@
 release-chain.ps1：发版链从「改组件版本号」到「开好 ModAVD 发版 PR」的一条命令（ModAVD#354；维护者 11-30：「这些要进发版链我说了八百遍了」）。
 头接 chain-components.ps1（改版本号、开组件 PR），尾接维护者本机的发布脚本（publish-release.ps1 -PlanFile <这里写的清单>）。
 
-  pwsh -NoProfile -File tools\pubrel\release-chain.ps1 -Build 0.47 [-Version 0.47.0] [-Sdk <SDK 根>] [-Note … -NoteEn …]
+  pwsh -NoProfile -File tools\pubrel\release-chain.ps1 -Build 0.47 [-Version 0.47.0] [-MinorReason <理由>] [-Sdk <SDK 根>] [-Note … -NoteEn …]
        [-Hold <仓库>:<changelog.d 文件名>] [-IssuesFile <清单片段.psd1>] [-Until <阶段>] [-DryRun]
 
 一路做下去，前一步没过就停；停下以后照提示处理再跑同一条命令，做过的认出来跳过，从断点接着做（状态在 <WorkRoot>\chain-state.json，
@@ -83,7 +83,8 @@ param(
     [string]$ModavdBase,
     [string]$Python,
     # waiting for checks and CI runs
-    [double]$TimeoutMinutes = 90, [int]$PollSeconds = 30
+    [double]$TimeoutMinutes = 90, [int]$PollSeconds = 30,
+    [string]$MinorReason = ''
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -155,8 +156,9 @@ function Parse-Sums([string]$text) {
 }
 
 # ---- 版本、目录、状态
+$MinorReason = $MinorReason.Trim()
 if (-not $Version) {
-    $Version = Invoke-Tool next-version --build $Build --repository $Repository | Select-Object -Last 1
+    $Version = Invoke-Tool next-version --build $Build --repository $Repository "--minor-reason=$MinorReason" | Select-Object -Last 1
     if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "算不出版本号：$Version；给 -Version" }
 }
 $Minor = [int]($Version -split '\.')[1]
@@ -172,7 +174,7 @@ New-Item -ItemType Directory -Force $WorkRoot, (Join-Path $WorkRoot 'logs') | Ou
 $StatePath = Join-Path $WorkRoot 'chain-state.json'
 $State = if (Test-Path -LiteralPath $StatePath) { Get-Content -LiteralPath $StatePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable } else { @{} }
 if ($State.version -and $State.version -ne $Version) { throw "$StatePath 是 $($State.version) 的；这一版用另一个 -WorkRoot" }
-$State.version = $Version; $State.build = $BuildFull
+$State.version = $Version; $State.build = $BuildFull; $State.minor_reason = $MinorReason
 if (-not $State.stages) { $State.stages = @{} }
 function Save-State { Write-Lf $StatePath ($State | ConvertTo-Json -Depth 8) }
 function Done([string]$stage, $data = $null) { $State.stages[$stage] = @{ at = (Get-Date).ToString('s'); data = $data }; Save-State }
@@ -204,6 +206,16 @@ function Fetch-All {
     foreach ($c in $Components.Values) { Invoke-Git $c.Repo fetch -q upstream --tags --prune | Out-Null }
     Invoke-Git $KernelsuRepo fetch -q upstream --tags --prune | Out-Null
 }
+function Invoke-Components([string]$toolsDir) {
+    $ccArgs = @('-NoProfile', '-File', (Join-Path $toolsDir 'chain-components.ps1'), '-Version', $Version, '-Repository', $Repository,
+        '-ManagerRepo', $ManagerRepo, '-ExtrasRepo', $ExtrasRepo, '-ImeRepo', $ImeRepo, '-KernelsuRepo', $KernelsuRepo, '-NoFetch',
+        '-LauncherRepo', $LauncherRepo, '-WorkRoot', (Join-Path $WorkRoot 'components'), '-Python', $Python)
+    if ($MinorReason) { $ccArgs += @('-MinorReason', $MinorReason) }
+    if (-not $DryRun) { $ccArgs += @('-Apply', '-Yes') }
+    & $PwshExe @ccArgs
+    if ($LASTEXITCODE) { Stop-Chain "chain-components.ps1 返回 $LASTEXITCODE（看上面它打的原因）" }
+}
+
 # 这一版重发的组件：upstream 的 release/0.<N> 头上写的版本号就是这一版
 function Get-Rebuilt {
     $list = [ordered]@{}
@@ -682,7 +694,7 @@ function Test-NextEngineShipped {
 }
 # 打包输入的指纹：任何一项变了就重打
 function Get-PackageFingerprint($files) {
-    $in = [ordered]@{ version = "$BuildFull $Version"; sdk = (Sha (Join-Path $Sdk 'build-info.json')) }
+    $in = [ordered]@{ version = "$BuildFull $Version"; minor_reason = $MinorReason; sdk = (Sha (Join-Path $Sdk 'build-info.json')) }
     foreach ($p in 'package', 'bridge', 'prefetch', 'scripts', 'tools/pubrel', 'tools/gate') { $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim() }
     # 桥和启动预读不是 AOSP 编出来的，复用的 SDK 树里可能还是旧的同名文件：按实际内容进指纹（assemble 再对固定的哈希）
     $payloadDir = Join-Path $Sdk 'emulator\resources\modavd'
@@ -736,6 +748,7 @@ function Invoke-Package($files) {
         '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-Manager', $files.Manager, '-ManagerRepo', $ManagerRepo, '-ImeRepo', $ImeRepo,
         '-ExtrasRepo', $ExtrasRepo, '-KernelsuRepo', $KernelsuRepo, '-ImeApk', $files.ImeApk, '-ExtrasDll', $files.ExtrasDll,
         '-MumuShim', $files.MumuShim, '-Python', $Python, '-Apk', $files.LauncherApk, '-LauncherRepo', $files.LauncherRepo)
+    if ($MinorReason) { $a += @('-MinorReason', $MinorReason) }
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
     if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
     if ($KernelsuNextDir) { $a += @('-KernelsuNextDir', $KernelsuNextDir) }
@@ -1234,12 +1247,7 @@ try {
     # ================= 1. components
     $script:CurrentStage = 'components'
     Step '1. 组件改版本号、开 PR（chain-components.ps1）'
-    $ccArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'chain-components.ps1'), '-Version', $Version, '-Repository', $Repository,
-        '-ManagerRepo', $ManagerRepo, '-ExtrasRepo', $ExtrasRepo, '-ImeRepo', $ImeRepo, '-KernelsuRepo', $KernelsuRepo, '-NoFetch',
-        '-LauncherRepo', $LauncherRepo, '-WorkRoot', (Join-Path $WorkRoot 'components'), '-Python', $Python)
-    if (-not $DryRun) { $ccArgs += @('-Apply', '-Yes') }
-    & $PwshExe @ccArgs
-    if ($LASTEXITCODE) { Stop-Chain "chain-components.ps1 返回 $LASTEXITCODE（看上面它打的原因）" }
+    Invoke-Components $PSScriptRoot
     Done 'components'
     if ($Until -eq 'components') { return }
 
@@ -1342,7 +1350,7 @@ try {
     else {
         if ($pk -and $pk.data -and $pk.data.inputs -and $pk.data.fingerprint -ne $fp.hash) {
             $old = $pk.data.inputs
-            $diff = @($fp.inputs.Keys | Where-Object { "$($old[$_])" -ne "$($fp.inputs[$_])" })
+            $diff = @($fp.inputs.Keys | Where-Object { "$($old[$_])" -cne "$($fp.inputs[$_])" })
             Note "输入变了，重打：$($diff -join '、')"
         }
         Invoke-Package $files

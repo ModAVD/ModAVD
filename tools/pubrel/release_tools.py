@@ -439,12 +439,12 @@ def public_version(args):
     return version
 
 
-def next_version(build, previous_tag, previous_build):
-    """This release's version from the previous release (tag v0.N.P built from `previous_build`) and this build
-    (ModAVD#341, maintainer 11-30): the emulator rebuilt (another build) -> 0.(N+1).0, not rebuilt -> 0.N.(P+1).
-    Every component that ships new commits in this release takes the same version; the others keep theirs."""
+def next_version(build, previous_tag, previous_build, minor_reason=""):
+    """A rebuild or an explicit reason advances the minor version. Otherwise advance the patch version."""
     x, n, p = checks.version_key(previous_tag)
-    return f"{x}.{n + 1}.0" if build_number(build) != previous_build else f"{x}.{n}.{p + 1}"
+    if build_number(build) != previous_build or minor_reason.strip():
+        return f"{x}.{n + 1}.0"
+    return f"{x}.{n}.{p + 1}"
 
 
 def previous_package(repo, changelog):
@@ -461,10 +461,10 @@ def previous_package(repo, changelog):
 
 
 def next_version_command(args):
-    """`next-version --build B [--repository R] [--changelog C]`: print this release's version (next_version)."""
+    """Print the public version for --build and the optional --minor-reason."""
     repo = args.repository or str(REPO)
     tag, build = previous_package(repo, args.changelog or str(HERE / "config/changelog.json"))
-    print(next_version(args.build, tag, build))
+    print(next_version(args.build, tag, build, args.minor_reason))
 
 
 def package_name(version):
@@ -1038,7 +1038,8 @@ def preflight(args):
     if getattr(args, "community_manager", None) and f"\n(package root) {COMMUNITY_EXE}\n" not in NOTICE_COMMUNITY.read_text(encoding="utf-8"):
         raise ValueError(f"LICENSES/NOTICE.txt has no entry for {COMMUNITY_EXE}")
     entries = read_changelog(args.changelog, version, number)
-    lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp_parked(args))
+    lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp_parked(args),
+                                  minor_reason=getattr(args, "minor_reason", ""))
     c = own.get("community")
     lines.append(f"  社区版管理器：{c['repo']} {c['tag']}，{c['file']} SHA-256 {c['sha256']}（不由 ModAVD 维护，取它当时最新的 Release）"
                  if c else "  社区版管理器：包里没有")
@@ -1466,15 +1467,16 @@ def latest_release(tags):
     return max(tags, key=lambda t: tags[t][0], default=None)
 
 
-def emulator_version_problem(version, number, entries):
-    """The middle number of the version moves with an emulator rebuild only (RELEASING.md「版本号」): against the
-    previous release in changelog.json (entries[1]), a new build is 0.<higher>.0 and the same build only moves the
-    last number. '' when it holds (or there is no previous entry)."""
+def emulator_version_problem(version, number, entries, minor_reason=""):
+    """Check against the previous changelog entry. An explicit reason requests exactly the next minor."""
     if len(entries) < 2:
         return ""
     prev = entries[1]
     pv, now = checks.version_key(prev["version"]), checks.version_key("v" + version)
-    if number != prev["build"]:
+    if minor_reason.strip():
+        if now != (pv[0], pv[1] + 1, 0):
+            return (f"给了 -MinorReason，版本号要从 {prev['version']} 进到 v{pv[0]}.{pv[1] + 1}.0：v{version} 不对")
+    elif number != prev["build"]:
         if now[:2] <= pv[:2] or now[2] != 0:
             return (f"模拟器重编了（构建 {number}，上一版 {prev['version']} 是 {prev['build']}），版本号要进第二位、第三位归零："
                     f"v{version} 不对")
@@ -1510,7 +1512,8 @@ def subject_lines(subjects, indent="      ", most=10):
     return [indent + s for s in subjects[:most]] + ([f"{indent}……还有 {len(subjects) - most} 个"] if len(subjects) > most else [])
 
 
-def component_table(own, version, number, entries, repository=None, aosp=(), main_ref="refs/remotes/upstream/main"):
+def component_table(own, version, number, entries, repository=None, aosp=(), main_ref="refs/remotes/upstream/main",
+                    minor_reason=""):
     """The component version table preflight prints, and why the versions break the rules ([] = they do not).
     Each component: the version (tag) this package ships, the newest release of its repository, and what its main has
     that the shipped commit does not (commits, up to 10 subjects, and changelog.d files); a component that ships an
@@ -1537,7 +1540,7 @@ def component_table(own, version, number, entries, repository=None, aosp=(), mai
         lines.append(f"      {a['repo']} {a['branch']} 比上一版（{a['since'][:12]}）多 {len(ahead)} 个提交"
                      + ("  <<< 这一版没重编，要不要带由你定" if ahead and prev and prev["build"] == number else ""))
         lines += subject_lines(ahead, "        ")
-    why = emulator_version_problem(version, number, entries)
+    why = emulator_version_problem(version, number, entries, minor_reason)
     if why:
         stop.append(why)
     if repository and ("v" + version) in release_tags(repository):
@@ -2512,6 +2515,9 @@ def assemble(args):
     # Later steps take the public version and the public sources from the output copy of the snapshot.
     data.update(version=version, patch=checks.version_key("v" + version)[2], upstream=sdk_upstream(args.sdk), min_automas=current["min_automas"],
                 own=own)
+    if reason := getattr(args, "minor_reason", "").strip():
+        data["minor_reason"] = reason
+        print(f"进第二位的理由：{reason}")
     save(out / "snapshot.json", data)
     sdk = Path(args.sdk) / "emulator"
     name = package_name(version)
@@ -3949,6 +3955,7 @@ def main():
     parser.add_argument("--release-branch")
     # the public version X.Y.Z (release.ps1 -Version); without it 0.<N>.<--patch> from --build (masN or 0.N)
     parser.add_argument("--version")
+    parser.add_argument("--minor-reason", default="", help="Reason to advance the minor version without a rebuild")
     # preflight: every component must be tagged (release.ps1 -DraftRelease)
     parser.add_argument("--require-tags", action="store_true")
     parser.add_argument("--keep-incoming", action="append", default=[])

@@ -1,7 +1,7 @@
 #requires -Version 7.0
 # 冻结时把各组件的版本号挪到这一版（ModAVD#341，维护者 11-30：「版本号不是发版脚本自己加吗」）。
 # 管理器、截图库、宿主输入法、KernelSU 模块：上次发布以后 upstream/main 有新提交的，这一版重新发，版本号取这一版整包的版本；
-# 没有新提交的沿用上一版，不动。整包版本不用手填：模拟器重编了（-Build 和上一版不同）进第二位 0.(N+1).0，没重编进第三位
+# 没有新提交的沿用上一版，不动。整包版本不用手填：模拟器重编了（-Build 和上一版不同）或给了 -MinorReason 进第二位 0.(N+1).0，否则进第三位
 # 0.N.(P+1)（release_tools.py next-version；-Version 只用来覆盖）。模拟器本体要不要重编由人定，不在这里。
 #
 # 要重发的组件（不带 -Apply 只打印，什么都不改）：
@@ -35,7 +35,8 @@ param(
     [switch]$Apply,
     [switch]$Yes,
     [switch]$NoFetch,
-    [string]$Python
+    [string]$Python,
+    [string]$MinorReason = ''
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -59,7 +60,7 @@ function Invoke-Git([string]$dir) { $o = & $GitExe -C $dir @args; if ($LASTEXITC
 
 if (-not $Version) {
     if (-not $Build) { throw '给 -Build（这一版的模拟器构建号，同 release.ps1），或者直接给 -Version' }
-    $Version = Invoke-Tool next-version --build $Build --repository $Repository | Select-Object -Last 1
+    $Version = Invoke-Tool next-version --build $Build --repository $Repository "--minor-reason=$MinorReason" | Select-Object -Last 1
     if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "算不出版本号：$Version" }
     Write-Host "这一版：$Version（按上一版和 -Build $Build 算的；要别的就给 -Version）"
 }
@@ -128,7 +129,7 @@ foreach ($c in @($plan | Where-Object { $_.action -eq 'bump' -and $_.key -ne 'ke
 }
 # 合这些 PR、出组件产物（管理器本机编、截图库取 CI、输入法本机签名）、写校验表和发布说明、汇总更新内容、打包、开发版 PR：
 # 都由 release-chain.ps1 接着做（ModAVD#354），它第一步就是跑这个脚本，不用单独跑
-if ($steps.Count) { $todo += "改版本号的 PR 由 release-chain.ps1 接着合、出产物、打包、开发版 PR（同样的 -Build；单独跑本脚本时接着跑它）" }
+if ($steps.Count) { $todo += "改版本号的 PR 由 release-chain.ps1 接着合、出产物、打包、开发版 PR（同样的 -Build 和 -MinorReason；单独跑本脚本时接着跑它）" }
 $ksu = @($plan | Where-Object { $_.key -eq 'kernelsu' -and $_.action -eq 'bump' }) | Select-Object -First 1
 if ($ksu) { $todo += "KernelSU 模块：ModAVDKernelSU 的 v$Version 由 publish-release.ps1 打在 main 头 $($ksu.main.Substring(0, 12)) 上（release.yml 出草稿）；管理器的钉值在上面管理器的 PR 里改" }
 
