@@ -659,7 +659,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         } elseif ($args[1] -match '/pulls/(\d+)/files$' -and $args -contains '--paginate') {
             switch ($Matches[1]) {
                 '533' { '["incoming/windows-keymap-tap-hints/0001.patch","changelog.d/483-tap-sequence-hints.fix.md"]' }
-                '549' { '["incoming/windows-keymap-sequence-drag/0001.patch","changelog.d/483-sequence-drag.fix.md"]' }
+                '549' { '["incoming/windows-keymap-sequence-drag/0001.patch","changelog.d/483-sequence-drag.fix.md","docs/input.md"]' }
                 '563' { '["incoming/windows-socket-inheritance/0003.patch","package/tests/test-bridge-sync.ps1"]' }
                 '564' { '["incoming/windows-socket-inheritance/0004.patch"]'; '["package/modavd-bridge.ps1"]' }
                 '566' { '["changelog.d/note.fix.md"]' }

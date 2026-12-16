@@ -591,10 +591,12 @@ def fragment_blobs(repo, ref):
 
 def kept_topics(paths, keep):
     """Topics a ModAVD PR depends on exclusively. The binary and source packages select individual
-    files from package/, so e.g. its tests do not ship. Be conservative outside that directory."""
+    files from package/. Ignore known non-shipping files, not e.g. every README: bridge/ and
+    prefetch/ also ship as source trees. Treat unrecognized paths as potentially shipped."""
     topics = set()
     for path in paths:
-        if path.startswith(checks.FRAGMENT_DIR + "/"):
+        if (path.startswith((checks.FRAGMENT_DIR + "/", "docs/", ".github/", "scripts/", "assets/", "tests/"))
+                or ("/" not in path and path.endswith(".md")) or path == "incoming/README.md"):
             continue
         if (path.startswith("package/") and path.removeprefix("package/") not in PACKAGE_TOOLS
                 and path not in OWN_SOURCES_ROOT.values()):

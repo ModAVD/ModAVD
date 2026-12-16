@@ -3725,10 +3725,15 @@ class ReleaseChecks(unittest.TestCase):
         tests = [f"incoming/{socket}/0003-retry.patch", "package/tests/test-bridge-sync.ps1"]
         self.assertEqual(release.kept_topics(tests, keep), [socket])
         self.assertEqual(release.kept_topics([patch, *tests], keep), keep)
+        for extra in ["docs/guide.md", "README.en.md", ".github/workflows/check.yml", "scripts/test_repo_checks.py",
+                      "assets/screenshot.png", "tests/check.py", "incoming/README.md"]:
+            self.assertEqual(release.kept_topics([patch, extra], keep), [drag], extra)
+        self.assertEqual(release.kept_topics(["docs/guide.md"], keep), [])
         self.assertEqual(release.kept_topics(tests, []), [])
         self.assertEqual(release.kept_topics(["changelog.d/x.fix.md", tests[1]], keep), [])
         for other in ["incoming/windows-keymap-sequence-drag-extra/x.patch", "package/modavd-bridge.ps1",
-                      "package/LICENSE", "bridge/src/x.c", "prefetch/src/prefetch.c"]:
+                      "package/LICENSE", "bridge/src/x.c", "prefetch/src/prefetch.c", "bridge/README.md",
+                      "tools/pubrel/config/own-sources-NOTICE.txt", "docs-extra/guide.md"]:
             self.assertEqual(release.kept_topics([patch, other], keep), [], other)
         with mock.patch.object(release, "PACKAGE_TOOLS", [tests[1].removeprefix("package/")]):
             self.assertEqual(release.kept_topics(tests, keep), [])
