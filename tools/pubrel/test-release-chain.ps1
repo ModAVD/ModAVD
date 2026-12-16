@@ -367,6 +367,41 @@ Write-Host '== Resume after the release branch moves'
     Check (-not (Try-Git $Wt rev-parse -q --verify MERGE_HEAD) -and (Invoke-Git $Wt rev-parse HEAD) -ceq $before) 'no merge was left behind'
     Invoke-Git $Wt reset -q --hard
     Invoke-Git $Wt merge -q --no-edit "refs/remotes/upstream/$ReleaseBranch"
+
+    # 打包后同一行两边都改了：自动合并失败并退出，照提示手动合并再跑。
+    $before = Add-Commit $Wt 'a.txt' "prep`n" 'local preparation'
+    Done 'package' @{ fingerprint = 'fp'; output = $out; worktree = (Get-PackageWorktreeKey $false $before) }
+    $oldKey = $State.stages.package.data.worktree
+    $up = Add-Commit $Repository 'a.txt' "remote`n" 'conflicting release change'
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Check-Throws { Open-ReleaseWorktree } '可能有冲突' 'a real conflict stops the chain'
+    Check (-not (Try-Git $Wt rev-parse -q --verify MERGE_HEAD) -and (Invoke-Git $Wt rev-parse HEAD) -ceq $before) 'aborted the conflict'
+    & $GitExe -C $Wt merge -q --no-edit "refs/remotes/upstream/$ReleaseBranch"
+    Check ($LASTEXITCODE -eq 1 -and (Invoke-Git $Wt rev-parse MERGE_HEAD) -ceq $up) 'manual merge has a genuine conflict'
+    $resolved = Add-Commit $Wt 'a.txt' "resolved`n" 'resolve conflict'
+    $interrupted = Get-Content -LiteralPath $StatePath -Raw -Encoding utf8
+    Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -ceq "$resolved $before $up") 'resolution has the two intended parents'
+    $State = Get-Content -LiteralPath $StatePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    $pk = $State.stages.package
+    Write-Lf (Join-Path $Wt 'extra.txt') 'another edit'
+    Open-ReleaseWorktree
+    Check ($pk.data.worktree -ceq $oldKey -and -not (Test-PackageWorktree $pk)) 'an extra edit during manual resolution is not blessed'
+    Remove-Item -LiteralPath (Join-Path $Wt 'extra.txt')
+    Open-ReleaseWorktree
+    $State = Get-Content -LiteralPath $StatePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    $pk = $State.stages.package
+    Check ((Test-PackageWorktree $pk) -and $pk.data.repack -and $pk.data.worktree -cne $oldKey) 'a manual merge persists the new summary and forces repacking'
+    Open-ReleaseWorktree
+    Check ((Test-PackageWorktree $pk) -and (Invoke-Git $Wt rev-parse HEAD) -ceq $resolved) 'rerun accepts the resolution without merging again'
+
+    # 同一个冲突，但上游在手动解决的这段时间又前进了：先续接解冲突的提交，再并入新来的提交。
+    $State = $interrupted | ConvertFrom-Json -AsHashtable
+    $next = Add-Commit $Repository 'later.txt' 'next' 'upstream advances during conflict resolution'
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Open-ReleaseWorktree
+    $pk = $State.stages.package
+    Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -cmatch "^[0-9a-f]{40} $resolved $next$" -and
+        (Test-PackageWorktree $pk) -and $pk.data.repack -and -not $pk.data.conflictedUpstream) 'merged the next upstream after accepting the manual resolution'
 }
 
 # ================= 包做完停下以后换了 -KeepIncoming：旧包留下的 incoming/ 删除不能跟着提交

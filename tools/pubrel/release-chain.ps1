@@ -624,14 +624,21 @@ function Publish-ComponentFiles([string]$k, [string]$head, $art) {
 # ModAVD 的发版 worktree：分支 release-prep/<版本>，从 upstream 的 release/0.<N>（没有就从 main 头）；那条分支前进了就并进来
 # 上游发版分支并进来以后 HEAD 变了：组包摘要要是记在合并前的 HEAD 上（同一份工作树改动），就按新 HEAD 重算摘要、
 # 作废打包；别的变化仍然停下，并说清怎么恢复。
-function Sync-PackageAfterMerge([string]$before, [string]$upstream) {
+function Sync-PackageAfterMerge([string]$before, [string]$upstream, [switch]$Manual) {
     $pk = $State.stages.package
     if (-not $pk -or -not $pk.data -or -not $pk.data.worktree) { return }
     $head = "$(Invoke-Git $Wt rev-parse HEAD)".Trim()
     if ($head -ceq $before) { return }
     $recover = "核对 $Wt 的改动（git status）；确认只是这次自动合并、没有别的改动，就 git -C $Wt reset --merge $before 退回合并前的 HEAD 再跑"
     $parents = @("$(Invoke-Git $Wt rev-list --parents -n 1 $head)".Trim() -split ' ')
-    if ($head -cne $upstream) {
+    if ($Manual) {
+        # 上次照提示手动解了冲突：只认双亲合并，第二父必须是上游头。解冲突期间上游又前进了，
+        # 则只认当时确实冲突过、仍在这条上游历史里的提交。第一父和剩余改动一起核对旧摘要。
+        if ($parents.Count -ne 3) { return }
+        if ($parents[2] -cne $upstream -and
+            ($parents[2] -cne $pk.data.conflictedUpstream -or -not (Test-Ancestor $Wt $parents[2] $upstream))) { return }
+        $before = $parents[1]
+    } elseif ($head -cne $upstream) {
         # 合并提交：第一父是合并前的 HEAD，第二父是并进来的上游分支头；快进时 HEAD 直接就是上游分支头。
         if ($parents.Count -ne 3 -or $parents[1] -cne $before -or $parents[2] -cne $upstream) {
             Stop-Chain "$Wt 的 HEAD 从 $($before.Substring(0, 12)) 变成了 $($head.Substring(0, 12))，不是这次并上游 $ReleaseBranch（$($upstream.Substring(0, 12))）的结果：$recover"
@@ -639,10 +646,13 @@ function Sync-PackageAfterMerge([string]$before, [string]$upstream) {
     }
     $key = Get-PackageWorktreeKey ([bool]$pk.data.filling) $head $before $pk.data.worktree
     if (-not $key) {
+        # 试认手动合并时也可能是已记过的 HEAD 或有额外改动；交给后面的常规检查，不能改写摘要。
+        if ($Manual) { return }
         Stop-Chain "$Wt 的 HEAD 从 $($before.Substring(0, 12)) 变成 $($head.Substring(0, 12))（并入了上游 $ReleaseBranch），工作树改动和记下的摘要对不上：$recover"
     }
     $pk.data.worktree = $key
     $pk.data.repack = $true
+    $pk.data.Remove('conflictedUpstream')
     Save-State
     Ok "HEAD 并入上游 $ReleaseBranch 后变了：工作树摘要按 $($head.Substring(0, 12)) 重算，打包作废重打"
 }
@@ -659,6 +669,7 @@ function Open-ReleaseWorktree {
     }
     $branch = "$(Invoke-Git $Wt branch --show-current)".Trim()
     if ($branch -ne $RelBranch) { Stop-Chain "$Wt 不在 $RelBranch 上（在 $branch）" }
+    if ($up -and -not $ModavdBase) { Sync-PackageAfterMerge -upstream $up -Manual }
     if ($up -and -not $ModavdBase -and -not (Test-Ancestor $Wt $up 'HEAD')) {
         Note "upstream 的 $ReleaseBranch 前进了，并进 $RelBranch"
         # 先在旧 HEAD 上处理 manifests/、incoming/：它们只能对着合并前的摘要认出来，合并以后再核就对不上、回退合并也绕回来；
@@ -677,7 +688,14 @@ function Open-ReleaseWorktree {
         & $GitExe -C $Wt merge -q --no-edit "refs/remotes/upstream/$ReleaseBranch"
         if ($LASTEXITCODE) {
             # 合并没开始（比如工作区、暂存区的改动挡住了）就没有 MERGE_HEAD，不用 --abort
-            if (Try-Git $Wt rev-parse -q --verify MERGE_HEAD) { & $GitExe -C $Wt merge --abort }
+            $mergeHead = Try-Git $Wt rev-parse -q --verify MERGE_HEAD
+            if ($mergeHead) {
+                & $GitExe -C $Wt merge --abort
+                if ($saved -and $mergeHead -ceq $up) {
+                    $pk.data.conflictedUpstream = $up
+                    Save-State
+                }
+            }
             Stop-Chain "把 upstream 的 $ReleaseBranch 并进 $RelBranch 没成：可能有冲突，也可能是工作区或暂存区里还有改动（git -C $Wt status）；在 $Wt 里自己并好再跑"
         }
         Sync-PackageAfterMerge $before $up
