@@ -9,7 +9,7 @@ param(
     # build-next-manifest.json next to it. Both or neither; without them the package has no engine-next.
     [string]$NextEngine,
     [string]$NextEngineManifest,
-    # Offline source of ksuinit, ksud, kernelsu.ko and manager.apk for the new engine. Otherwise cache by SHA-256 under OutputRoot.
+    # Offline source of ksuinit, ksud, kernelsu.ko and, when declared, manager.apk. Otherwise cache by SHA-256 under OutputRoot.
     [string]$KernelsuNextDir,
     [ValidateRange(0, 999)][int]$Patch = 0,
     # public version X.Y.Z, counted on its own since 0.41 (the build is only recorded next to it); with it -Patch is

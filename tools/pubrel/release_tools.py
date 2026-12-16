@@ -1297,7 +1297,8 @@ def kernelsu_pin(manager_repo, manager_commit):
 
 
 NEXT_KSU_TARGET = "a17-api37-6.12"
-NEXT_KSU_NAMES = {"ksuinit", "ksud", "kernelsu.ko", "manager.apk"}
+NEXT_KSU_REQUIRED = {"ksuinit", "ksud", "kernelsu.ko"}
+NEXT_KSU_NAMES = NEXT_KSU_REQUIRED | {"manager.apk"}
 NEXT_KSU_PROFILE = "WindowsX64API37Profile"
 # Read only the manager's literal profile. Match the entire initializer and each entry, so a change
 # to Go expressions or the file list requires review. The captured spans also delimit freeze edits.
@@ -1349,7 +1350,7 @@ def parse_next_ksu(text):
         files[name] = dict(name=name, size=int(size), sha256=digest, url=url, repo=repo, tag=tag, asset=asset)
         if name == "kernelsu.ko":
             module = entry
-    if missing := NEXT_KSU_NAMES - files.keys():
+    if missing := NEXT_KSU_REQUIRED - files.keys():
         raise ValueError(f"{NEXT_KSU_PROFILE}: missing or invalid {', '.join(sorted(missing))}")
     if not re.match(r"\}\s*,?\s*\}[ \t]*(?:\r?\n|$)", text[pos:]):
         raise ValueError(f"{NEXT_KSU_PROFILE}: unexpected fields or files")
@@ -2453,12 +2454,29 @@ def ksu_sources(profile):
     return source, f"Unmodified upstream module: {ko['url']}"
 
 
+def ksu_sources_text(profile):
+    source, module = ksu_sources(profile)
+    text = f"\nKernelSU (ksuinit, ksud, kernelsu.ko): {source}\n{module}\n"
+    if "manager.apk" in profile["files"]:
+        text += f"KernelSU Manager (manager.apk): {source}/manager/\n"
+    return text
+
+
 def ksu_notices(profile):
     source, module = ksu_sources(profile)
     directory = profile["directory"].removeprefix("sdk/emulator/")
 
     def render(ext):
         template = (HERE / f"config/notice-kernelsu-next.{ext}").read_text(encoding="utf-8")
+        if "manager.apk" in profile["files"]:
+            extra = (HERE / f"config/notice-kernelsu-manager.{ext}").read_text(encoding="utf-8")
+            if ext == "csv":
+                header, extra = extra.split("\n", 1)
+                if header != template.split("\n", 1)[0]:
+                    raise ValueError("config/notice-kernelsu-manager.csv: header differs from notice-kernelsu-next.csv")
+            else:
+                extra = "\n" + extra
+            template += extra
         return template.format(directory=directory, source=source, version=profile["version"],
                                module=module if ext == "txt" else module.replace("\n", " "))
 
@@ -2502,8 +2520,11 @@ def check_bundled_ksu(tree, own):
     profile = next_ksu_profile(manager["repo"], manager["commit"])
     if profile != own.get("kernelsu_next"):
         raise ValueError(f"snapshot.json: own.kernelsu_next differs from {NEXT_KSU_PROFILE}")
+    directory = tree / profile["directory"]
+    if "manager.apk" not in profile["files"] and (directory / "manager.apk").exists():
+        raise ValueError("KernelSU: manager.apk not declared by the manager profile")
     for name, record in profile["files"].items():
-        check_ksu_file(tree / profile["directory"] / name, record)
+        check_ksu_file(directory / name, record)
     licenses = tree / "LICENSES"
     check_ksu_licenses({n: (licenses / n).read_bytes() for n in KSU_LICENSES})
     txt, csv_text = ksu_notices(profile)
@@ -3465,8 +3486,7 @@ def sources(args):
         base_text = (sources_txt if sources_txt.is_file() else baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
         section = engine_next_sources_text(data["engine_next"], version=data["version"])
         if profile := data.get("own", {}).get("kernelsu_next"):
-            source, module = ksu_sources(profile)
-            section += f"\nKernelSU (ksuinit, ksud, kernelsu.ko): {source}\n{module}\nKernelSU Manager (manager.apk): {source}/manager/\n"
+            section += ksu_sources_text(profile)
         sources_txt.write_text(base_text.rstrip("\n") + "\n" + section, encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Source assets: reused {sum(s['action']=='reused' for s in summary)}, archived {sum(s['action']=='archived' for s in summary)}")

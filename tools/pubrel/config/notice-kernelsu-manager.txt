@@ -1,0 +1,10 @@
+===========================================================
+Notices for file(s):
+./{directory}/manager.apk
+The notices is included for the library: KernelSU v{version} Manager
+
+===========================================================
+[ModAVD]
+Official unmodified KernelSU v{version} Manager APK.
+License: GPL-3.0-or-later (full text in LICENSES\GPL-3.0.txt).
+Source: {source}/manager/
