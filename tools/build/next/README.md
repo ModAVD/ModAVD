@@ -126,11 +126,13 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 `modavd-engine.json`（版本、goldfish 上游基线提交、`emulator.exe` 和 `bin/qemu-system-x86_64.exe` 的 SHA-256，
 键是相对标记文件所在目录的路径）。
 成品路径由 `bazel cquery --output=files` 给出，不写死配置目录名；编译日志里的 `up-to-date:` 行用来核对。
-同目录的 `build-next-manifest.json`（`schema` 2）记着基准提交、每组补丁的目录、基准、这次回放出的分支头（`head`）、补丁数和回放后的树、新引擎用到但没有 ModAVD 补丁的上游项目当时检出的提交（`upstream`，每项 `{name, path, commit}`：QEMU 在源码树的 `third_party/qemu`（AOSP 项目名是 `platform/external/qemu`，不是同一个东西）、gfxstream 在 `hardware/google/gfxstream`；目录不存在或取不到提交就停下并点名是哪一项）、成品文件名、
+同目录的 `build-next-manifest.json`（`schema` 2）记着基准提交、每组补丁的目录、仓库、基准、实际构建用的提交（`head`）、补丁数和回放后的树，以及公开上游基准（`upstream`，每项 `{name, path, commit}`：QEMU 在源码树的 `third_party/qemu`（AOSP 项目名是 `platform/external/qemu`，不是同一个东西）、gfxstream 在 `hardware/google/gfxstream`；目录不存在或取不到提交就停下并点名是哪一项）、成品文件名、
 大小和 SHA-256、标记文件的 SHA-256、版本和逐文件哈希、各段用时、Bazel 版本号。
 
-补丁按 `patches\series.json` 里 `dir` 以 `next/` 开头的组回放。仓库在基准提交上时新开一个
-`modavd-next-` 开头的分支再 `git am --keep-cr`；已经在回放后的树上就直接用；工作区不干净或停在别的提交上
+`upstream` 中的 QEMU 提交取 `next/qemu/` 组的 `base`，不用打过补丁的本机提交；旧版没有这组时和 gfxstream 一样，取检出的 `HEAD`。
+
+按 `patches\series.json` 里的 `next/` 组回放：`next/goldfish/` 对应 `hardware/generic/goldfish`，`next/qemu/` 对应 `third_party/qemu`。未知组、仓库不符或同仓库多组都会报错。
+仓库在基准提交上时新开一个 `modavd-next-` 开头的分支再 `git am --keep-cr`；已经在回放后的树上时，核过基准是祖先且提交数一致才沿用。工作区不干净或停在别的提交上
 都直接停下，不动你的改动。
 
 ## 常见问题

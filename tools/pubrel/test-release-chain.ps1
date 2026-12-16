@@ -34,7 +34,8 @@ $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
-    'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
+    'Test-NextEngineShipped', 'Get-NextReplayGroups', 'Assert-NextReplayRepo', 'Invoke-NextPatchReplay',
+    'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
     'Get-PatchExport', 'Find-Issues', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextDir')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
@@ -244,11 +245,7 @@ Check-Throws { Invoke-ReplayNextGoldfish } '没有 release/0\.99' 'across minor 
 
 # ================= Invoke-ReplayNextQemu
 Write-Host '== Invoke-ReplayNextQemu'
-$case = Join-Path $OwnRoot 'qemu11'
-New-Item -ItemType Directory -Path $case | Out-Null
-$SrcRoot = $case
-$Output = Join-Path $case 'out'
-New-Item -ItemType Directory -Path $Output | Out-Null
+# 沿用上面的 goldfish 组；旧版本没有 next/qemu/，分支和标签直接指向上游。
 $replay = Join-Path $SrcRoot 'qemu11'
 New-Repo $replay | Out-Null
 $q = Add-Commit $replay 'qemu.txt' "qemu`n" 'QEMU 11 snapshot'
@@ -259,7 +256,7 @@ $NextEngineManifest = ''
 [IO.File]::WriteAllText((Join-Path $Output 'snapshot.json'), ('{"engine_next":{"upstream":[{"name":"qemu","path":"third_party/qemu","commit":"' + $q + '"},{"name":"gfxstream","path":"hardware/google/gfxstream","commit":"' + '2' * 40 + '"}]}}'))
 $FirstNext = $true
 $entry = Invoke-ReplayNextQemu $FirstNext
-Check ($entry.Name -eq 'qemu11' -and $entry.Upstream -and $entry.Branch -eq $NextReleaseBranch -and $entry.Tag -eq $NextTag) 'first release: upstream entry with branch and tag'
+Check ($entry.Name -eq 'qemu11' -and $entry.Dir -ceq '' -and $entry.Upstream -and $entry.Branch -eq $NextReleaseBranch -and $entry.Tag -eq $NextTag) 'first release: upstream entry with branch and tag'
 Check ($entry.Prev -eq '' -and -not $entry.Contains('PrevBranch') -and $entry.New) 'first release: no Prev or PrevBranch, and New'
 Check ((& $GitExe -C $replay rev-parse $NextReleaseBranch) -eq $q) 'first release: branch at the upstream commit'
 Check ("$(& $GitExe -C $replay tag --list $NextTag)".Trim() -eq $NextTag) 'first release: tag next-v0.52.0'
@@ -274,6 +271,88 @@ Check-Throws { Invoke-ReplayNextQemu $true } '先把上游这个提交取进本�
 $FirstNext = $false
 $entry = Invoke-ReplayNextQemu $FirstNext
 Check ($entry.Prev -eq $q -and $entry.PrevBranch -eq 'next/release/0.51') 'later release: Prev and PrevBranch'
+
+# 同一个次版本从上游原样换到有补丁的 QEMU。构建用真实的回放和清单取值函数，发布仓库里只有上游提交。
+Write-Host '== Patched QEMU 11'
+$seriesPath = Join-Path $Output 'patches\series.json'
+$oldRows = @(Get-Content -LiteralPath $seriesPath -Raw | ConvertFrom-Json)
+Add-Commit $Repository 'patches/series.json' (ConvertTo-Json -InputObject $oldRows) 'goldfish only' | Out-Null
+$prevTag = 'v0.52.0'
+Invoke-Git $Repository tag $prevTag
+$Version = '0.52.1'; $NextTag = "next-v$Version"; $PrevBranch = $ReleaseBranch
+$qSrc = Join-Path $NextSrc 'third_party\qemu'
+$gfxSrc = New-Repo (Join-Path $NextSrc 'hardware\google\gfxstream')
+$gfx = Add-Commit $gfxSrc 'gfx.txt' "gfx`n" 'gfxstream'
+& $GitExe clone -q -c core.autocrlf=false $replay $qSrc
+Invoke-Git $qSrc remote remove origin
+Invoke-Git $qSrc config user.name 'Builder'
+Invoke-Git $qSrc config user.email 'builder@example.com'
+$q1 = Add-Commit $qSrc 'qemu.txt' "qemu`nfirst`n" 'QEMU patch one'
+$q2 = Add-Commit $qSrc 'two.txt' "second`n" "QEMU patch two`n`nRefs ModAVD/ModAVD#10"
+$qTree = Get-Tree $qSrc $q2
+$qDir = Join-Path $Wt 'patches\next\qemu\1'
+New-Item -ItemType Directory -Path $qDir -Force | Out-Null
+Invoke-Git $qSrc format-patch -q "$q..$q2" -o $qDir
+Invoke-Git $qSrc checkout -q --detach $q
+# 故意让 series.json 的 head 在构建树里找不到，以验证逐提交核树读的是构建清单。
+$qSeries = [ordered]@{ dir = 'next/qemu/1'; repo = 'third_party/qemu'; base = $q; head = 'f' * 40; count = 2; tree = $qTree }
+$rows = @($qSeries) + $oldRows
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
+$NextEngineManifest = Join-Path $Output 'build-next-manifest.json'
+$built = & {
+    # 点引入的构建脚本自带 Invoke-Git，只在这里生效，不启动 Bazel。
+    . (Join-Path $PSScriptRoot '..\build\next\build-next.ps1')
+    $results = @(Invoke-PatchReplay -SourceRoot $NextSrc -SeriesFile $seriesPath -PatchesRoot (Join-Path $Wt 'patches'))
+    $upstream = @(Get-UpstreamCommits $NextSrc -Groups $results)
+    $manifestGroups = @(Get-NextManifestGroups $results)
+    ($results | Where-Object Repo -eq 'third_party/qemu').Head = $q
+    Check-Throws { Get-UpstreamCommits $NextSrc -Groups $results } 'HEAD changed after replay' 'build refuses a checkout changed after replay'
+    [ordered]@{ schema = 2; stockOnly = $false; upstream = $upstream; groups = $manifestGroups }
+}
+$qBuilt = $built.groups | Where-Object Repo -eq 'third_party/qemu'
+Check (($qBuilt.Keys -join ',') -ceq 'dir,repo,base,head,patches,tree,replayed' -and $qBuilt.patches -eq 2 -and $qBuilt.replayed) 'build: schema 2 group keys and count'
+Check ($built.groups.Count -eq 2 -and $qBuilt.Head -eq (Invoke-Git $qSrc rev-parse HEAD) -and $qBuilt.Head -ne $q -and $qBuilt.Tree -eq $qTree) 'build: actual QEMU head and tree in the group'
+Check (($built.upstream | Where-Object name -eq 'qemu').commit -eq $q -and ($built.upstream | Where-Object name -eq 'gfxstream').commit -eq $gfx) 'build: public QEMU base, unchanged gfxstream'
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
+$snapshot = @{ engine_next = @{ upstream = $built.upstream; series = $built.groups } }
+$snapPath = Join-Path $Output 'snapshot.json'
+[IO.File]::WriteAllText($snapPath, ($snapshot | ConvertTo-Json -Depth 6))
+$groups = Get-NextReplayGroups
+Check ($groups.qemu11.head -eq $qBuilt.Head -and $groups.goldfish.head -eq $c3) 'build heads selected by repo and directory'
+# 数量、树或来源不符时，不能移动已有分支或写出标签。
+$wrong = Get-NextReplayGroups
+$wrong.qemu11.count = 3
+Check-Throws { Invoke-ReplayNextQemu $false $wrong } '有 2 个补丁' 'QEMU patch count mismatch'
+$wrong = Get-NextReplayGroups
+$wrong.qemu11.tree = '9' * 40
+Check-Throws { Invoke-ReplayNextQemu $false $wrong } '回放的树' 'QEMU final tree mismatch'
+$wrong = Get-NextReplayGroups
+$wrong.qemu11.head = $q1
+Check-Throws { Invoke-ReplayNextQemu $false $wrong } '提交的树.*对不上' 'QEMU build history mismatch'
+$snapshot.engine_next.upstream[0].commit = $qBuilt.Head
+[IO.File]::WriteAllText($snapPath, ($snapshot | ConvertTo-Json -Depth 6))
+Check-Throws { Invoke-ReplayNextQemu $false $groups } 'QEMU 上游提交或路径' 'QEMU upstream cannot be the patched build head'
+$snapshot.engine_next.upstream[0].commit = $q
+[IO.File]::WriteAllText($snapPath, ($snapshot | ConvertTo-Json -Depth 6))
+Check ((Invoke-Git $replay rev-parse $NextReleaseBranch) -eq $q -and -not (Invoke-Git $replay tag --list $NextTag)) 'no changed release refs after failed validation'
+$gold = Invoke-ReplayNextGoldfish $groups
+$patched = Invoke-ReplayNextQemu $false $groups
+Check ($gold.Dir -eq 'next/goldfish/1' -and (Get-Tree (Join-Path $SrcRoot 'goldfish') $gold.Head) -eq $tree3) 'goldfish still replays with a QEMU group present'
+Check ($patched.Dir -eq $qSeries.dir -and -not $patched.Contains('Upstream') -and $patched.Prev -eq $q -and $patched.PrevBranch -eq 'next/release/0.52') 'QEMU plan: real directory, not upstream, previous branch retained'
+Check ($patched.Head -ne $q -and $patched.Head -ne $qBuilt.Head -and (Get-Tree $replay $patched.Head) -eq $qTree) 'QEMU release and build: different commits, same tree'
+Check ((Invoke-Git $replay rev-parse $NextReleaseBranch) -eq $patched.Head -and (Invoke-Git $replay rev-parse $NextTag) -eq $patched.Head) 'QEMU branch and tag at the replayed head'
+Check ((Invoke-Git $replay rev-parse "$NextTag~2") -eq $q -and (Invoke-Git $replay rev-parse "next-$prevTag") -eq $q) 'QEMU replay starts at the upstream base and preserves the previous tag'
+$again = Invoke-ReplayNextQemu $false
+Check ($again.Head -eq $patched.Head -and $again.Prev -eq $q) 'QEMU rerun preserves both head and previous release'
+Check ((Get-IssuePatchText @($gold, $patched) $oldRows) -match 'ModAVD/ModAVD#10') 'QEMU issue appears in the patch scan'
+$badGroup = @{ dir = 'next/other/1'; repo = 'third_party/other' }
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject ($rows + $badGroup)))
+Check-Throws { Get-NextReplayGroups } '未知的 next/ 补丁组.*next/other/1' 'unknown group stops replay'
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject ($rows + $qSeries)))
+Check-Throws { Get-NextReplayGroups } '不止一个' 'multiple groups for one checkout refused'
+$qSeries.repo = 'external/qemu'
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
+Check-Throws { Get-NextReplayGroups } '应当回放到 third_party/qemu' 'misdirected QEMU group refused'
 
 # ================= Get-IssuePatchText
 Write-Host '== Get-IssuePatchText'
@@ -304,6 +383,8 @@ $engine = @{ version = '0.49.0'; artifact = @{ sha256 = '3' * 64 }
 $engineLines = @(Get-EngineSummaryLine $engine)
 Check ($engineLines.Count -eq 1 -and $engineLines[0] -eq "新引擎 0.49.0（成品 SHA-256 ``$('3' * 64)``）：QEMU 11 ``$('1' * 40)``，gfxstream ``$('2' * 40)``。") 'engine summary line'
 Check (@(Get-EngineSummaryLine $null).Count -eq 0) 'no engine: no line'
+$engine.series = @($qBuilt)
+Check ((Get-EngineSummaryLine $engine) -match "QEMU 11 基线 .*next/qemu/1.*$qTree") 'patched engine summary distinguishes the public base from the replay tree'
 
 # ================= Write-Plan
 Write-Host '== Write-Plan'
@@ -378,6 +459,11 @@ foreach ($part in @(
         "    Window = @{ Sha256 = '$('4' * 64)' }")) {
     Check ($text.Contains($part)) "with the new engine: $($part.Substring(0, [Math]::Min(60, $part.Length)))…"
 }
+
+Write-Plan @($gold, $patched) @()
+$qPlan = (Import-PowerShellDataFile -LiteralPath $PlanPath).Sources | Where-Object Name -eq 'qemu11'
+Check ($qPlan.Head -eq $patched.Head -and $qPlan.Dir -eq 'next/qemu/1' -and -not $qPlan.ContainsKey('Upstream') -and
+    $qPlan.Branch -eq 'next/release/0.52' -and $qPlan.Tag -eq 'next-v0.52.1' -and $qPlan.PrevBranch -eq 'next/release/0.52') 'patched QEMU plan survives serialization'
 
 # ================= Get-KernelsuNextDir：新引擎随包的 KernelSU 三个文件从哪取（gh 和 release_tools.py 都换成假的）
 $ArtifactRoot = Join-Path $OwnRoot 'ksu-artifacts'

@@ -239,12 +239,14 @@ INSTALLER_SOURCES_TEXT = """
 # ModAVD patches, so only its upstream project and commit are recorded.
 ENGINE_NEXT_SOURCES_TEXT = """
 8. 新引擎（emu-main-next，不在 AOSP 主清单里）：
-   版本 {version}，基线提交 {base_commit}，成品 {name}（SHA-256 {sha256}）。
-   上游项目（ModAVD 没有补丁，照上游提交用）：
+   版本 {version}，goldfish 基线提交 {base_commit}，成品 {name}（SHA-256 {sha256}）。
+   上游项目的公开基准（不是打完补丁的提交）：
 {upstream}
    goldfish 启动器：ModAVD 的补丁在 patches/next/goldfish/{baseline}/；打完补丁的完整源码在
    https://github.com/{source_repo} 的 {goldfish_branch} 分支。
-   补丁系列（来自成品的 build-next-manifest.json，已和本仓库 patches/series.json 的 next/ 组逐项核对）：
+   {qemu_patches}
+   补丁系列（来自成品的 build-next-manifest.json，与本仓库 patches/series.json 的 next/ 组逐项核对）：
+   构建和发布分别回放，提交号可能不同，逐提交的树须一致。
 {series}
    新引擎的源码归档不在随包的源码里：goldfish 的完整源码在 https://github.com/{source_repo} 的 {goldfish_branch} 分支，
    QEMU 11 的在 https://github.com/{qemu_repo} 的 {qemu_branch} 分支（标签 {qemu_tag}）；gfxstream 没有 ModAVD 补丁，照上游提交用。
@@ -2019,12 +2021,13 @@ ENGINE_NEXT = "engine-next"
 ENGINE_MARKER = "modavd-engine.json"
 ENGINE_MARKER_FILES = ("emulator.exe", "bin/qemu-system-x86_64.exe")
 # The public repositories of the new engine's source: the patched goldfish (full source of a release on
-# its release/<version> branch) and the unpatched QEMU 11 (on next/release/<0.N>, tag next-v<version>).
+# its release/<version> branch) and QEMU 11 (on next/release/<0.N>, tag next-v<version>).
 # Named here once (SOURCES.txt and the release notes both use them).
 NEXT_ENGINE_SOURCE_REPO = "ModAVD/ModAVDGoldfish"
 NEXT_ENGINE_QEMU_REPO = "ModAVD/ModAVDQemu"
-# The upstream projects the new engine builds without ModAVD patches, by the name its build manifest
-# records them under, and their AOSP project names (patches/BASE.md「新一代引擎」). Both must be in it.
+# Paths in the build tree are not AOSP project names. There is one public branch per patched checkout.
+NEXT_PATCH_REPOS = {"goldfish": "hardware/generic/goldfish", "qemu": "third_party/qemu"}
+# The upstream entries name public base commits, whether or not a project also has patches.
 NEXT_UPSTREAM_PROJECTS = {"qemu": "platform/external/qemu",
                           "gfxstream": "platform/hardware/google/gfxstream"}
 NEXT_UPSTREAM_REQUIRED = ("qemu", "gfxstream")
@@ -2127,22 +2130,37 @@ def next_series(path=PATCH_SERIES):
     if not isinstance(data, list):
         raise ValueError(f"{path}: patch series must be a list")
     rows = []
+    seen = set()
     for s in data:
         if not isinstance(s, dict):
             raise ValueError(f"{path}: every series entry must be an object")
-        if not str(s.get("dir") or "").startswith("next/"):
+        directory = str(s.get("dir") or "")
+        if not directory.lower().startswith("next/"):
             continue
+        group = re.fullmatch(r"next/([^/]+)/[A-Za-z0-9][A-Za-z0-9_.-]*", directory)
+        repo = NEXT_PATCH_REPOS.get(group[1]) if group else None
+        if not repo or ".." in directory:
+            raise ValueError(f"{path}: unknown next/ patch group {directory!r}")
+        if s.get("repo") != repo:
+            raise ValueError(f"{path}: {directory} needs repo {repo}, got {s.get('repo')!r}")
+        if repo in seen:
+            raise ValueError(f"{path}: multiple next/ patch groups for {repo}")
+        if (type(s.get("count")) is not int or s["count"] < 1
+                or any(not re.fullmatch(r"[0-9a-f]{40}", str(s.get(key))) for key in ("base", "tree"))):
+            raise ValueError(f"{path}: invalid base, tree or count for {directory}")
+        seen.add(repo)
         rows.append({k: s.get(v) for k, v in
                      (("dir", "dir"), ("repo", "repo"), ("base", "base"), ("patches", "count"), ("tree", "tree"))})
     if not rows:
         raise ValueError(f"{path}: no next/ series: the new engine has no planned patch groups")
+    if NEXT_PATCH_REPOS["goldfish"] not in seen:
+        raise ValueError(f"{path}: missing next/goldfish/ patch group")
     return rows
 
 
 def next_upstream_commits(upstream):
     """The new engine build manifest's upstream list as [{"name", "path", "commit"}]: every path a safe relative
-    path and every commit 40 lowercase hex digits, with QEMU and gfxstream required (the engine builds them from
-    upstream, without ModAVD patches). Other upstream projects are kept too."""
+    path and every base commit 40 lowercase hex digits. QEMU and gfxstream are required; keep other projects too."""
     if not isinstance(upstream, list):
         raise ValueError("new engine manifest: upstream must be a list of {name, path, commit}")
     seen = {}
@@ -2165,8 +2183,7 @@ def next_upstream_commits(upstream):
         seen[name] = {"name": name, "path": path, "commit": commit}
     missing = [name for name in NEXT_UPSTREAM_REQUIRED if name not in seen]
     if missing:
-        raise ValueError(f"new engine manifest: upstream is missing {', '.join(missing)} "
-                         "(the new engine builds it from upstream)")
+        raise ValueError(f"new engine manifest: upstream is missing {', '.join(missing)}")
     return list(seen.values())
 
 
@@ -2189,7 +2206,7 @@ def next_baseline(info):
 
 def check_next_series(groups, series_path=None):
     """The new engine manifest's groups must be this checkout's planned next/ series: every group replayed,
-    and directory, base commit, patch count and tree after replay equal (as a set). Returns the groups as
+    and directory, repository, base, patch count and tree after replay equal (as a set). Returns the groups as
     recorded in the manifests. Used by the package itself and by the release chain before it reuses an old
     package, so both go by the same comparison."""
     series = []
@@ -2199,16 +2216,39 @@ def check_next_series(groups, series_path=None):
         if g.get("replayed") is not True:
             raise ValueError(f"new engine manifest: group {g.get('dir')!r} was not replayed "
                              "(replayed is not true): its patches are not in the artifact")
-        series.append({k: g[k] for k in ("repo", "dir", "base", "patches", "tree") if k in g})
+        series.append({k: g[k] for k in ("repo", "dir", "base", "patches", "tree", "head") if k in g})
     planned = next_series(series_path)
-    fields = ("dir", "base", "patches", "tree")
-    built_rows = sorted(tuple(g.get(f) for f in fields) for g in series)
-    planned_rows = sorted(tuple(g.get(f) for f in fields) for g in planned)
-    if built_rows != planned_rows:
+    # A build's replay commits need not have the same committer or timestamp as the exported series.
+    built_rows = [{k: v for k, v in g.items() if k != "head"} for g in series]
+    if (any(type(g.get("patches")) is not int for g in built_rows)
+            or sorted(built_rows, key=lambda g: str(g.get("dir"))) != sorted(planned, key=lambda g: g["dir"])):
         raise ValueError("new engine manifest: its patch series does not match this repository's "
                          "patches/series.json next/ groups: "
-                         f"built {built_rows}, planned {planned_rows}: the artifact was not built from the current patch series")
+                         f"built {built_rows}, planned {planned}: the artifact was not built from the current patch series")
+    # Legacy goldfish-only manifests can omit head. Never invent a build commit from series.json.
+    patched_qemu = any(g["repo"] == NEXT_PATCH_REPOS["qemu"] for g in series)
+    for group in series:
+        if not patched_qemu and "head" not in group:
+            continue
+        head = group.get("head")
+        if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head) or head == group["base"]:
+            raise ValueError(f"new engine manifest: {group['dir']} needs a valid replay head different from its base")
     return series
+
+
+def next_qemu_base(engine):
+    """The BASE.md QEMU column is public upstream, never either of the two local replay commits."""
+    upstream = next_upstream(engine, "qemu")
+    group = next((g for g in engine["series"] if g["repo"] == NEXT_PATCH_REPOS["qemu"]), None)
+    if group and (upstream["path"] != group["repo"] or upstream["commit"] != group["base"]):
+        raise ValueError(f"new engine manifest: upstream qemu must match the repo and base of {group['dir']}")
+    return upstream["commit"]
+
+
+def next_engine_columns(engine):
+    """The five stable columns after the release label in the original six-column table."""
+    return [engine["version"], engine["artifact"]["sha256"], f"next/goldfish/{next_baseline(engine)}",
+            next_qemu_base(engine), next_upstream(engine, "gfxstream")["commit"]]
 
 
 def engine_members(archive):
@@ -2341,13 +2381,20 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
             raise ValueError(f"{exc}：补丁系列变了，要重编 / the patch series changed, so the old engine cannot be "
                              f"reused: rebuild it for {version}") from None
         raise
-    return {"version": marker_version, "base_commit": base_commit, "series": series, "upstream": upstream,
+    info = {"version": marker_version, "base_commit": base_commit, "series": series, "upstream": upstream,
             "artifact": {"name": artifact.get("name"), "size": size, "sha256": digest}}
+    goldfish = next(g for g in series if g["repo"] == NEXT_PATCH_REPOS["goldfish"])
+    if goldfish["base"] != base_commit:
+        raise ValueError("new engine marker: base_commit does not match the goldfish base")
+    columns = next_engine_columns(info)
+    if recorded and recorded[1:] != columns:
+        raise ValueError(f"patches/BASE.md: the new engine row for {marker_version} does not match the build sources")
+    return info
 
 
 def next_engine_series(args):
-    """Only the build manifest's schema and groups against this checkout's next/ series, without opening the ZIP: the
-    release chain runs this again before it reuses a package whose fingerprint still matches."""
+    """Check the series and patched QEMU's upstream base without opening the ZIP. A matching fingerprint
+    alone is not enough for the release chain to reuse a package."""
     if not args.next_engine_manifest:
         raise ValueError("--next-engine-manifest is needed")
     manifest = load(args.next_engine_manifest)
@@ -2357,8 +2404,10 @@ def next_engine_series(args):
     if schema != 2:
         raise ValueError(f"new engine manifest: schema {schema!r} is not 2: rebuild it with the current build-next.ps1"
                          "（用现在的 build-next.ps1 重新出一份）")
-    check_next_series(manifest.get("groups"),
-                      Path(args.repository) / "patches/series.json" if args.repository else None)
+    series = check_next_series(manifest.get("groups"),
+                               Path(args.repository) / "patches/series.json" if args.repository else None)
+    if any(g["repo"] == NEXT_PATCH_REPOS["qemu"] for g in series):
+        next_qemu_base({"series": series, "upstream": next_upstream_commits(manifest.get("upstream"))})
 
 
 def place_next_engine(archive, manifest_path, version, emulator, series_path=None):
@@ -3099,8 +3148,7 @@ def merge_next_engine_version(lines, engine, version):
         raise ValueError("patches/BASE.md: no 「新一代引擎」 section to record the new engine in")
     start, end = bounds
     built = engine["version"]
-    want = [built, engine["artifact"]["sha256"], f"next/goldfish/{next_baseline(engine)}",
-            next_upstream(engine, "qemu")["commit"], next_upstream(engine, "gfxstream")["commit"]]
+    want = next_engine_columns(engine)
     row = next_engine_row("\n".join(lines), built)
     if row:
         if row[1:] != want:
@@ -3535,15 +3583,16 @@ def installer_sources_text(info, section=7):
 
 def engine_next_sources_text(info, version=None):
     """Section 8 of SOURCES.txt: the new engine's version, baseline and artifact, its upstream
-    projects (QEMU, gfxstream) with their commits, the goldfish patch directory and public source
+    projects (QEMU, gfxstream) with their bases, the patch directories and public source
     repositories, and the patch series. `version` is the package's (the QEMU source branch and tag
     follow the release, not the engine's own build)."""
     version = version or info["version"]
+    qemu = next((g for g in info["series"] if g["repo"] == NEXT_PATCH_REPOS["qemu"]), None)
+    qemu_patches = f"QEMU 11：ModAVD 的补丁在 patches/{qemu['dir']}/。" if qemu else "QEMU 11：没有 ModAVD 补丁，照上游提交用。"
     series = "\n".join(
-        "      {dir}：{repo}，基准 {base}，{patches} 个补丁，回放后的树 {tree}".format(
-            dir=g.get("dir", "?"), repo=g.get("repo", "?"), base=g.get("base", "?"),
-            patches=g.get("patches", "?"), tree=g.get("tree", "?"))
-        for g in info["series"]) or "      （清单 JSON 里没有补丁组）"
+        f"      {g['dir']}：{g['repo']}，基准 {g['base']}，{g['patches']} 个补丁，"
+        + (f"构建时的头 {g['head']}，" if g.get("head") else "") + f"回放后的树 {g['tree']}"
+        for g in info["series"])
     upstream = "\n".join(
         "   {name}：上游项目 {where}，提交 {commit}。".format(
             name="QEMU" if e["name"] == "qemu" else e["name"],
@@ -3556,7 +3605,7 @@ def engine_next_sources_text(info, version=None):
                                           baseline=next_baseline(info), source_repo=NEXT_ENGINE_SOURCE_REPO,
                                           goldfish_branch=next_engine_goldfish_branch(version), qemu_repo=NEXT_ENGINE_QEMU_REPO,
                                           qemu_branch=next_engine_branch(version), qemu_tag=next_engine_tag(version),
-                                          series=series)
+                                          qemu_patches=qemu_patches, series=series)
 
 
 def installer_sources(out, dest, info):

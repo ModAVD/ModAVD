@@ -623,6 +623,9 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 checks.check_manifest(tree)
 
+    def qemu_base(self):
+        return next((g["base"] for g in release.next_series() if g["repo"] == "third_party/qemu"), "1" * 40)
+
     def engine_artifact(self, root, version="0.50.0", files=None, marker=None, with_marker=True,
                         groups=None, stock_only=False, upstream=None):
         """A small stand-in for the new engine's built ZIP (the emulator/ layer) and its build-next-manifest.json
@@ -630,8 +633,11 @@ class ReleaseChecks(unittest.TestCase):
         series unless `groups` gives others."""
         files = {"emulator.exe": b"next-emulator", "bin/qemu-system-x86_64.exe": b"next-qemu",
                  "lib/extra.dll": b"extra"} if files is None else dict(files)
+        if groups is None:
+            groups = [{**g, "replayed": True, "head": "c" * 40} for g in release.next_series()]
         if marker is None:
-            marker = {"version": version, "base_commit": "b" * 40,
+            base = next((g["base"] for g in groups if g.get("repo") == "hardware/generic/goldfish"), "b" * 40)
+            marker = {"version": version, "base_commit": base,
                       "sha256": {n: hashlib.sha256(d).hexdigest() for n, d in files.items() if n in release.ENGINE_MARKER_FILES}}
         entries = dict(files)
         if with_marker:
@@ -641,10 +647,8 @@ class ReleaseChecks(unittest.TestCase):
         with zipfile.ZipFile(archive, "w") as z:
             for name, data in entries.items():
                 z.writestr("emulator/" + name, data)
-        if groups is None:
-            groups = [{**g, "replayed": True, "head": "c" * 40} for g in release.next_series()]
         if upstream is None:
-            upstream = [{"name": "qemu", "path": "external/qemu", "commit": "1" * 40},
+            upstream = [{"name": "qemu", "path": "third_party/qemu", "commit": self.qemu_base()},
                         {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "2" * 40}]
         manifest = {"schema": 2, "engine": "emu-main-next", "stockOnly": stock_only, "groups": groups,
                     "upstream": upstream,
@@ -871,10 +875,11 @@ class ReleaseChecks(unittest.TestCase):
         archive, manifest = self.engine_artifact(root)
         info = release.next_engine_info(archive, manifest, "0.50.0")
         self.assertEqual(info["version"], "0.50.0")
-        self.assertEqual(info["base_commit"], "b" * 40)
-        self.assertEqual(info["series"], release.next_series())
+        base = next(g["base"] for g in release.next_series() if g["repo"] == "hardware/generic/goldfish")
+        self.assertEqual(info["base_commit"], base)
+        self.assertEqual(info["series"], [{**g, "head": "c" * 40} for g in release.next_series()])
         sources = release.engine_next_sources_text(info)
-        self.assertIn("基线提交 " + "b" * 40, sources)
+        self.assertIn("基线提交 " + base, sources)
         self.assertIn(info["series"][0]["dir"], sources)
         emulator = root / "release/sdk/emulator"
         release.place_next_engine(archive, manifest, "0.50.0", emulator)
@@ -955,7 +960,7 @@ class ReleaseChecks(unittest.TestCase):
 
         def row(sha256, built="0.49.0"):
             return (f"| 0.49.0（`Pkg.BuildId=0.49.0`） | {built} | {sha256} | next/goldfish/17124834 | "
-                    + "1" * 40 + " | " + "2" * 40 + " |")
+                    + self.qemu_base() + " | " + "2" * 40 + " |")
 
         info = release.next_engine_info(archive, manifest, "0.50.0", base_md=self.next_engine_base(root, row(digest)))
         self.assertEqual((info["version"], info["artifact"]["sha256"]), ("0.49.0", digest))
@@ -984,7 +989,7 @@ class ReleaseChecks(unittest.TestCase):
         archive, manifest = self.engine_artifact(root, version="0.51.9")
         digest = release.sha(archive)
         base = self.next_engine_base(root, f"| 0.51.9（`Pkg.BuildId=0.51.9`） | 0.51.9 | {digest} | next/goldfish/17124834 | "
-                                          + "1" * 40 + " | " + "2" * 40 + " |")
+                                          + self.qemu_base() + " | " + "2" * 40 + " |")
         self.assertEqual(release.next_engine_info(archive, manifest, "0.51.10", base_md=base)["version"], "0.51.9")
         archive, manifest = self.engine_artifact(root, version="0.51.10")
         with self.assertRaisesRegex(ValueError, "newer than this package's 0.51.9"):
@@ -1014,7 +1019,7 @@ class ReleaseChecks(unittest.TestCase):
         """A correct ZIP hash is not enough: the groups recorded by the build must be patches/series.json's next/ ones."""
         root = self.folder()
         planned = release.next_series()
-        for field, value in [("dir", "next/other"), ("base", "0" * 40),
+        for field, value in [("dir", "next/other"), ("repo", "external/qemu"), ("base", "0" * 40),
                              ("patches", int(planned[0]["patches"]) + 1), ("tree", "0" * 40)]:
             groups = [{**g, "replayed": True} for g in planned]
             groups[0][field] = value
@@ -1026,6 +1031,87 @@ class ReleaseChecks(unittest.TestCase):
             archive, manifest = self.engine_artifact(root, groups=[{**g, "replayed": True} for g in groups])
             with self.assertRaisesRegex(ValueError, "does not match this repository's"):
                 release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_next_qemu_build_and_legacy_provenance(self):
+        """Two separate checkouts, two build heads; the old goldfish-only series still works on its own."""
+        root = self.folder()
+        (root / "patches").mkdir()
+        path = root / "patches/series.json"
+        goldfish = {"dir": "next/goldfish/42", "repo": "hardware/generic/goldfish", "base": "a" * 40,
+                    "head": "b" * 40, "count": 2, "tree": "c" * 40}
+        qemu = {"dir": "next/qemu/42", "repo": "third_party/qemu", "base": "1" * 40,
+                "head": "2" * 40, "count": 1, "tree": "3" * 40}
+        upstream = [{"name": "qemu", "path": qemu["repo"], "commit": qemu["base"]},
+                    {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "4" * 40}]
+        release.save(path, [goldfish, qemu])
+        # Manifest order may differ, as may the head IDs (build and release each run git am).
+        groups = [{**g, "replayed": True, "head": head} for g, head in zip(reversed(release.next_series(path)),
+                                                                          ["d" * 40, "e" * 40])]
+        archive, manifest = self.engine_artifact(root, groups=groups, upstream=upstream)
+        args = SimpleNamespace(next_engine_manifest=manifest, repository=root)
+        base = self.next_engine_base(root)
+        release.next_engine_series(args)
+        info = release.next_engine_info(archive, manifest, "0.50.0", path, base)
+        self.assertEqual(info["upstream"], upstream)
+        self.assertEqual(info["series"], [{k: v for k, v in g.items() if k != "replayed"} for g in groups])
+        lines = base.read_text(encoding="utf-8").splitlines()
+        release.merge_next_engine_version(lines, info, "0.50.0")
+        recorded = "\n".join(lines)
+        self.assertEqual(release.next_engine_row(recorded, "0.50.0")[3:],
+                         [goldfish["dir"], qemu["base"], upstream[1]["commit"]])
+        base.write_text(recorded, encoding="utf-8")
+        self.assertEqual(release.next_engine_info(archive, manifest, "0.50.1", path, base), info)
+        base.write_text(recorded.replace(qemu["base"], groups[0]["head"]), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "new engine row"):
+            release.next_engine_info(archive, manifest, "0.50.1", path, base)
+        text = release.engine_next_sources_text(info, "0.50.1")
+        for part in ["patches/next/qemu/42/", qemu["base"], groups[0]["head"], qemu["tree"], "next-v0.50.1"]:
+            self.assertIn(part, text)
+        self.assertNotIn("QEMU 11：没有", text)
+
+        good = release.load(manifest)
+        for change, error in [
+                ({"upstream": [{**upstream[0], "commit": groups[0]["head"]}, upstream[1]]}, "upstream qemu"),
+                ({"upstream": [{**upstream[0], "path": "external/qemu"}, upstream[1]]}, "upstream qemu"),
+                ({"groups": [{**groups[0], "repo": "external/qemu"}, groups[1]]}, "does not match"),
+                ({"groups": [{**groups[0], "head": qemu["base"]}, groups[1]]}, "replay head"),
+                ({"groups": [{**groups[0], "head": "short"}, groups[1]]}, "replay head"),
+                ({"groups": [{k: v for k, v in groups[0].items() if k != "head"}, groups[1]]}, "replay head"),
+                ({"groups": [groups[0], groups[0]]}, "does not match")]:
+            release.save(manifest, {**good, **change})
+            with self.assertRaisesRegex(ValueError, error):
+                release.next_engine_series(args)
+            with self.assertRaisesRegex(ValueError, error):
+                release.next_engine_info(archive, manifest, "0.50.0", path, self.next_engine_base(root))
+
+        release.save(path, [goldfish])
+        for with_head in (False, True):
+            legacy = dict(groups[1])
+            if not with_head:
+                del legacy["head"]
+            archive, manifest = self.engine_artifact(root, groups=[legacy], upstream=upstream)
+            info = release.next_engine_info(archive, manifest, "0.50.0", path, base)
+            self.assertEqual("head" in info["series"][0], with_head)
+            self.assertEqual(release.next_qemu_base(info), qemu["base"])
+            text = release.engine_next_sources_text(info)
+            self.assertIn("QEMU 11：没有 ModAVD 补丁", text)
+            self.assertNotIn("next/qemu/", text)
+            # Never silently reuse an unpatched legacy build after adding the QEMU series.
+            release.save(path, [goldfish, qemu])
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                release.next_engine_series(args)
+            release.save(path, [goldfish])
+
+    def test_next_series_rejects_unknown_or_ambiguous_destinations(self):
+        path = self.folder() / "series.json"
+        valid = {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": "a" * 40,
+                 "count": 1, "tree": "b" * 40}
+        for change, error in [({"dir": "next/other/1", "repo": "third_party/other"}, "unknown next/"),
+                              ({"dir": "next/qemu/1"}, "needs repo third_party/qemu"),
+                              ({"dir": "next/goldfish/2"}, "multiple next/")]:
+            release.save(path, [valid, {**valid, **change}])
+            with self.assertRaisesRegex(ValueError, error):
+                release.next_series(path)
 
     def test_next_engine_series_check_alone(self):
         """The release chain's reuse check compares only the build manifest's groups with the plan, without the ZIP."""
@@ -1079,7 +1165,7 @@ class ReleaseChecks(unittest.TestCase):
         root = self.folder()
         archive, manifest = self.engine_artifact(root)
         good = release.load(manifest)
-        qemu = {"name": "qemu", "path": "external/qemu", "commit": "1" * 40}
+        qemu = {"name": "qemu", "path": "third_party/qemu", "commit": self.qemu_base()}
         gfx = {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "2" * 40}
         for upstream, pattern in [
             (None, "upstream must be a list"),
@@ -1124,6 +1210,8 @@ class ReleaseChecks(unittest.TestCase):
         release.write_manifest(tree, data)
         written = release.load(tree / release.MANIFEST)["engine_next"]
         self.assertEqual(written["upstream"], info["upstream"])
+        self.assertEqual(written["series"], info["series"])
+        self.assertTrue(all(g["head"] == "c" * 40 for g in written["series"]))
         self.assertEqual([e["name"] for e in written["upstream"]], ["qemu", "gfxstream"])
         (tree / release.MANIFEST).unlink()
         release.write_manifest(tree, {k: v for k, v in data.items() if k != "engine_next"})
@@ -1134,8 +1222,8 @@ class ReleaseChecks(unittest.TestCase):
         archive, manifest = self.engine_artifact(root)
         info = release.next_engine_info(archive, manifest, "0.50.0")
         text = release.engine_next_sources_text(info, version="0.50.0")
-        for part in ["版本 0.50.0", "基线提交 " + "b" * 40,
-                     "QEMU：上游项目 platform/external/qemu，提交 " + "1" * 40,
+        for part in ["版本 0.50.0", "基线提交 " + info["base_commit"],
+                     "QEMU：上游项目 platform/external/qemu，提交 " + self.qemu_base(),
                      "gfxstream：上游项目 platform/hardware/google/gfxstream，提交 " + "2" * 40,
                      "https://github.com/ModAVD/ModAVDQemu 的 next/release/0.50 分支（标签 next-v0.50.0）",
                      "patches/next/goldfish/17124834/",
@@ -1148,7 +1236,7 @@ class ReleaseChecks(unittest.TestCase):
         # a reuse release names this release's QEMU branch, not the engine's own build
         archive, manifest = self.engine_artifact(root, version="0.49.0")
         base = self.next_engine_base(root, f"| 0.49.0（`Pkg.BuildId=0.49.0`） | 0.49.0 | {release.sha(archive)} | "
-                                          "next/goldfish/17124834 | " + "1" * 40 + " | " + "2" * 40 + " |")
+                                          "next/goldfish/17124834 | " + self.qemu_base() + " | " + "2" * 40 + " |")
         info = release.next_engine_info(archive, manifest, "0.50.0", base_md=base)
         text = release.engine_next_sources_text(info, version="0.50.0")
         self.assertIn("版本 0.49.0", text)
@@ -4106,9 +4194,9 @@ function Get-LatestTag {{ 'v0.49.0' }}
 $files = @{{ Launcher = [pscustomobject]@{{ commit = 'c'; filename = 'f.apk'; sha256 = 's' }} }}
 function F($v) {{ if ("$v") {{ "$v" }} else {{ '-' }} }}
 function Show([string]$n) {{ $r = Get-PackageFingerprint $files; "$n $($r.hash) $($r.inputs['next-engine']) $($r.inputs['window:fishtank']) $(F $r.inputs['file:NextEngine']) $(F $r.inputs['file:fishtank.exe'])" }}
-function WriteSeries([string]$count, [string]$tree) {{
+function WriteSeries([string]$count, [string]$tree, [string]$repo = 'hardware/generic/goldfish') {{
     $base = 'a' * 40
-    $rows = '[{{"dir":"qemu/0.50.0","base":"' + $base + '","count":9,"tree":"' + $base + '"}},{{"dir":"next/goldfish/1","base":"' + $base + '","count":' + $count + ',"tree":"' + $tree + '"}}]'
+    $rows = '[{{"dir":"qemu/0.50.0","base":"' + $base + '","count":9,"tree":"' + $base + '"}},{{"dir":"next/goldfish/1","repo":"' + $repo + '","base":"' + $base + '","count":' + $count + ',"tree":"' + $tree + '"}}]'
     [IO.File]::WriteAllText('{series}', $rows)
 }}
 Show 'none'
@@ -4138,6 +4226,8 @@ WriteSeries 6 ('b' * 40)
 Show 'series-patch'
 WriteSeries 6 ('c' * 40)
 Show 'series-tree'
+WriteSeries 5 ('b' * 40) 'external/qemu'
+Show 'series-repo'
 WriteSeries 5 ('b' * 40)
 Show 'series-back'
 $NextEngine = '{other}'
@@ -4150,7 +4240,7 @@ Show 'no-engine-after-series'
         code, out = self.pwsh_script(text)
         self.assertEqual(code, 0, out)
         names = ("none", "none-again", "sdk-other", "rules-edited", "window", "window-changed", "window-removed",
-                 "engine", "offline", "offline-changed", "series-patch", "series-tree", "series-back", "engine-changed", "manifest-changed",
+                 "engine", "offline", "offline-changed", "series-patch", "series-tree", "series-repo", "series-back", "engine-changed", "manifest-changed",
                  "no-engine-after-series")
         rows = {p[0]: p for p in (line.split() for line in out.splitlines())
                 if len(p) == 6 and p[0] in names and re.fullmatch(r"[0-9a-f]{64}", p[1])}
@@ -4167,6 +4257,7 @@ Show 'no-engine-after-series'
         self.assertEqual(fp["engine"], fp["series-back"])
         self.assertNotEqual(fp["engine"], fp["series-patch"], out)
         self.assertNotEqual(fp["engine"], fp["series-tree"], out)
+        self.assertNotEqual(fp["engine"], fp["series-repo"], out)
         flags = {k: (v[2], v[3]) for k, v in rows.items()}
         self.assertEqual(flags["none"], ("False", "False"))
         self.assertEqual(flags["window"], ("False", "True"))
