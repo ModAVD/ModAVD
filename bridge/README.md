@@ -23,6 +23,7 @@ Google 的 native bridge 让 ART 和系统库保持原生 x86_64，只转译应�
 | `nbshim/` | `libmodavd_bridge.so` | 我们自己的 native bridge 入口。`ro.dalvik.vm.native.bridge` 指向它，`libnativebridge` 就打开它并取 `NativeBridgeItf`。它打开真正的转译层，把真结构体按版本长度（v6 = 144、v7 = 160、v8 = 168 字节）逐字节拷过来，逐个转发，再把伴生库带起来 |
 | `companion/` | `libmodavd_gate.so` | 执行桥本体。用转译层自己导出的接口（`WrapGuestFunctionImpl`、`RunGuestCall`、`GuestMapShadow`、`MakeTrampolineCallable`），从外部补上「原生 x86 经被改写的 GOT 槽调用被转译的 arm64 函数」这条路 |
 | `chain/` | 编进 `libmodavd_gate.so` | 转译层的进程内直接链接器（ModAVD/ModAVD#489）：把优化档代码之间的出口改成直接跳转。只认 ndk_translation 0.2.3，开关是自己的 `modavd.chain.*` 属性（管理器按实例 `modavd.toml` 的 `ndk_direct_chain` 在开机时设），和上面的执行桥名单无关；说明在 `chain/README.md` |
+| `pretrans/` | 编进 `libmodavd_gate.so` | 试验功能「启动代码清单 + 并行预转译」，默认关，见下文「预转译」 |
 | `nbshim/modavd_bridge.rc` | — | 对新的属性值重新注册 arm64 的 `binfmt_misc`（镜像自带的那份只认 `libndk_translation.so`，属性一改，arm64 可执行文件就静默跑不起来）；remount 过的实例开机补载 zram |
 
 支持两代转译层：API 34 镜像的 ndk_translation 0.2.3（ModAVD 用的就是这个）和 API 36.1 的 Berberis 16。符号按名字从已映射的镜像里解析，不绑 build-id。
@@ -119,6 +120,18 @@ raw clone 不经过 Bionic `fork()`，原来也就没有它在子进程里关 fd
 首次 `am start -W` 曾发生一次 process attach timeout，该窗口没有 fixture START/guard；后续非 `-W` 诊断启动及严格重试通过。起因尚未定位，不能宣称与本改动绝对无关，也不能由这个失败归因为 guard。上述是自有 fixture 的功能/路由结果，不代替如鸢或长期回归。
 
 原生测试通过还需要真实游戏验证：如鸢冷启动到资源更新提示、名单内旧游戏的运行、名单外应用撤回 `5/5`。协议页或资源更新提示只能证明该阶段启动成功，不能代替登录、庭院、战斗和长期运行回归。
+
+## 预转译（试验，默认关）
+
+伴生库里还编进了一个试验功能（`pretrans/`）：上一次启动时记下哪些客体代码被转译过、哪些升到了优化档（按模块内的 ELF 偏移），下一次启动在空闲核上用几个后台线程调转译层自己的函数，抢在游戏线程前面把它们翻好。只存位置，不存翻好的代码。进展和上机结果见 [Issue #505](https://github.com/ModAVD/ModAVD/issues/505)。
+
+- 默认关。`modavd.pt` 设成 `record` / `replay` / `auto` 并重启 zygote 才装挂钩，而且只对 `modavd.pt.target` 名单里的包生效；这份名单和上面执行桥的名单无关。全部属性见 `pretrans/pt_api.h`，日志标签是 `modavd_pt`。
+- 只认 API 34 的 ndk_translation 0.2.3：build-id、9 段代码的哈希、`SetTranslatedAndUnlock` 的 GOT 槽里是原函数或者链接器（`chain/`）的替身，有一项对不上就整体不装；和链接器同时开时包在链接器的替身外面。转译层不是 two-gear 模式时只录不放。
+- 只录、只放 `modavd.pt.modules` 名单里的库（按文件名，APK 里的库按 `DT_SONAME`），默认 `libil2cpp.so,libunity.so,libmain.so`：游戏自己的代码，不碰旁边带保护、反作弊的库，也不碰系统库。
+- 清单写在应用自己的 `code_cache/modavd-pt/` 下，每个进程一份。
+- 宿主 `fork()` 时等工作线程都退出转译层再 fork（最多 5 秒），子进程里预转译是关的。
+- `modavd.pt` 不是 off 时，这个 GOT 槽在所有被转译的进程里都包着一层（名单外只转发）；启用了预转译的进程即使不在执行桥名单上，也保留 `preZygoteFork` 回调。
+- 宿主测试不用设备和 NDK：`pwsh -File bridge\tests\pretrans\run-host-tests.ps1 -Cxx <g++ 或 clang++>`。
 
 ## 信号顺序
 
