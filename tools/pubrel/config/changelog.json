@@ -15,11 +15,13 @@
         "新建的新引擎实例改用 Google Play 正式版系统镜像，自带 Play 商店 (ModAVD/ModAVDManager#448)"
       ],
       "修复": [
-        "Windows 按键映射编辑器中，点击连续点按的按键标签可选中首个点按，拖动标签可调整它的位置 (#549)",
         "修复部分雷电方案无法导入定点按住和 Esc 短按的问题。可查看宏步骤，逐项选择连续点按等改写并另存 (ModAVD/ModAVDManager#382)",
         "等待关机时显示进度，明确提示目录联接无法统计用量和旧补丁撤回失败 (ModAVD/ModAVDManager#386)",
         "鼠标停在实例卡片画面上不再显示「null」 (ModAVD/ModAVDManager#441)",
         "Mac 安装前检查带窗和无头模拟器的虚拟化权限，避免更新后无法开机 (ModAVD/ModAVDManager#373)"
+      ],
+      "说明": [
+        "0.51.x 建的新引擎实例开不了机，请备份数据后删除重建（ModAVD/ModAVD#614）"
       ]
     },
     "changes_en": {
@@ -34,11 +36,13 @@
         "New next-engine instances use the official Google Play system image with the Play Store built in (ModAVD/ModAVDManager#448)"
       ],
       "Fixed": [
-        "In the Windows keymap editor, click a tap sequence's key label to select the first tap or drag it to move that tap (#549)",
         "Fixed missing holds and Esc pulses in LDPlayer imports. Review macro steps and save selected changes to a separate file (ModAVD/ModAVDManager#382)",
         "Show progress while waiting to shut down and clarify storage errors at junctions and failures to remove old patches (ModAVD/ModAVDManager#386)",
         "Hovering over an instance card's screen no longer shows \"null\" (ModAVD/ModAVDManager#441)",
         "Mac now checks virtualization permissions for both windowed and headless emulators before installation (ModAVD/ModAVDManager#373)"
+      ],
+      "Notes": [
+        "New-engine instances made with 0.51.x no longer start: back up data, then delete and recreate them (ModAVD/ModAVD#614)"
       ]
     }
   },

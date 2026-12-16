@@ -1,4 +1,9 @@
 {
+  "v0.52.0": {
+    "ModAVD": [
+      "483-sequence-drag.fix.md"
+    ]
+  },
   "v0.50.1": {
     "ModAVD": [
       "399-boot-cancel-shutdown.fix.md"
