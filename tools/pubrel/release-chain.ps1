@@ -744,7 +744,7 @@ function Get-PackageFingerprint($files) {
 }
 # 只在组包完成、停下来填占位符时记下各自留下的改动。空串表示干净，$null 表示有其他改动。
 # 禁用重命名合并，逐个列出未跟踪文件，避免目录名或重命名的另一端掩盖额外改动。
-function Get-PackageWorktreeKey([bool]$filling) {
+function Get-PackageWorktreeKey([bool]$filling, [string]$head, [string]$oldHead, [string]$oldKey) {
     $dirty = @(Invoke-Git $Wt -c core.quotepath=false status --porcelain --no-renames --untracked-files=all)
     if (-not $dirty) { return '' }
     # 填占位符期间换了 SDK 或规则也要能重打，这时两步的产物可能同时在工作树里。
@@ -760,8 +760,12 @@ function Get-PackageWorktreeKey([bool]$filling) {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $null }
         "$line=$(Sha $file)"
     }
-    $text = "$(Invoke-Git $Wt rev-parse HEAD)" + "`n" + ($rows -join "`n")
-    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($text)))
+    # 汇总提交后用同一份文件摘要核旧 HEAD、算新 HEAD，不把途中多出来或改过的文件认作本轮产物。
+    $suffix = "`n" + ($rows -join "`n")
+    $keyAt = { param($commit) [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($commit + $suffix))) }
+    if ($oldHead -and (& $keyAt $oldHead) -cne $oldKey) { return $null }
+    if (-not $head) { $head = Invoke-Git $Wt rev-parse HEAD }
+    & $keyAt $head
 }
 function Test-PackageWorktree($pk) {
     $key = Get-PackageWorktreeKey ([bool]$pk.data.filling)
@@ -1363,6 +1367,9 @@ try {
     $script:CurrentStage = 'changelog'
     Step "4. ModAVD 发版 worktree $Wt（$RelBranch）、汇总更新内容"
     Open-ReleaseWorktree
+    $pk = $State.stages.package
+    $beforeNotes = Invoke-Git $Wt rev-parse HEAD
+    if (-not (Test-PackageWorktree $pk)) { Stop-Chain "$Wt 在汇总前有未核对的改动，核对后再跑" }
     $ccl = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\collect-changelog.ps1'), '-Build', $Build, '-Version', $Version, '-Repository', $Wt,
         '-ManagerRepo', $ManagerRepo, '-ExtrasRepo', $ExtrasRepo, '-ImeRepo', $ImeRepo, '-KernelsuRepo', $KernelsuRepo, '-Python', $Python)
     foreach ($n in $Note) { $ccl += @('-Note', $n) }
@@ -1382,8 +1389,26 @@ try {
         if ($new -ne $text) { [IO.File]::WriteAllText($pin, $new, $Utf8); $imeNote = "，输入法换成 $Version 的 APK" }
     }
     Invoke-Git $Wt add -A '--' tools/pubrel/config | Out-Null
-    if (Invoke-Git $Wt diff --cached --name-only '--' tools/pubrel/config) {
+    # 比较文件名、模式和完整对象号。暂存的 incoming/ 删除不能混进这次提交。
+    $diffArgs = @('--raw', '--no-abbrev', '--no-renames')
+    $expected = @(Invoke-Git $Wt diff --cached @diffArgs $beforeNotes '--' tools/pubrel/config)
+    if ($expected) {
+        if ($expected -cnotmatch '\ttools/pubrel/config/(changelog(-held)?\.json|components\.SHA256SUMS\.txt)$') {
+            Stop-Chain "$Wt 汇总时有预期以外的配置改动，核对后再跑"
+        }
         Invoke-Git $Wt commit -q -m "发版准备：$Version 更新内容汇总$imeNote" '--' tools/pubrel/config | Out-Null
+        $afterNotes = Invoke-Git $Wt rev-parse HEAD
+        $actual = @(Invoke-Git $Wt diff @diffArgs $beforeNotes $afterNotes)
+        if ((Invoke-Git $Wt rev-list --parents -n 1 $afterNotes) -cne "$afterNotes $beforeNotes" -or
+                ($actual -join "`n") -cne ($expected -join "`n")) {
+            Stop-Chain "$Wt 的汇总提交和预期不符，核对后再跑"
+        }
+        # 只续接本轮工作树摘要，随 Done 一起写盘；保留旧输入指纹，让下一步按新说明重打。
+        if ($pk.data.worktree) {
+            $key = Get-PackageWorktreeKey ([bool]$pk.data.filling) $afterNotes $beforeNotes $pk.data.worktree
+            if (-not $key) { Stop-Chain "$Wt 的打包产物在汇总时改过，核对后再跑" }
+            $pk.data.worktree = $key
+        }
         Ok "提交 $(Invoke-Git $Wt rev-parse --short=12 HEAD)：发版准备：$Version 更新内容汇总$imeNote"
     } else { Ok '更新内容和钉值都没变' }
     Done 'changelog'

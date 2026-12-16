@@ -1,6 +1,6 @@
 #requires -Version 7.3
 <#
-release-chain.ps1 的离线测试：不跑整条链，只从脚本里取出可以单独测的函数（Test-NextEngineShipped、
+release-chain.ps1 的离线测试：不跑整条链，从脚本里取出汇总和组包两步、可以单独测的函数（Test-NextEngineShipped、
 Invoke-ReplayNextGoldfish、Invoke-ReplayNextQemu、Write-Plan），用临时目录里现建的小 git 仓库当回放仓库和源码树。
 不碰真实仓库、不联网。
 
@@ -29,12 +29,12 @@ function Check-Throws([scriptblock]$block, [string]$pattern, [string]$what) {
     catch { Check ("$_" -match $pattern) "$what ($($_.Exception.Message.Split([Environment]::NewLine)[0]))" }
 }
 
-# ---- 从 release-chain.ps1 取出要测的函数（只取定义，不跑主流程）
+# ---- 从 release-chain.ps1 取出要测的函数（汇总和组包的主流程另取）
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
-    'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Write-ReleaseCommits', 'Sha',
+    'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
     'Get-PatchExport', 'Find-Issues', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextDir')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
@@ -192,6 +192,97 @@ Write-Host '== Package resume'
     Write-Lf $notes 'generated'
     Write-ReleaseCommits
     Check ((Test-PackageReuse $pk $fp) -and -not (Invoke-Git $Wt status --porcelain)) 'clean after release commits'
+}
+
+# ================= 跑主流程的第 4、5 步（包括两处 -Until），不运行其他阶段。
+Write-Host '== Repackage after automatic changelog commits'
+& {
+    $stage = ''
+    $steps = foreach ($s in $ast.EndBlock.Statements[-1].Body.Statements) {
+        if ($s.Left.VariablePath.UserPath -eq 'script:CurrentStage') { $stage = $s.Right.Extent.Text.Trim("'") }
+        if ($stage -in 'changelog', 'package') { $s.Extent.Text }
+    }
+    $stages = [scriptblock]::Create($steps -join "`n")
+    $WorkRoot = Join-Path $OwnRoot 'repack'
+    $StatePath = Join-Path $WorkRoot 'chain-state.json'
+    $Wt = $Repository = $KernelsuRepo = New-Repo (Join-Path $WorkRoot 'ModAVD')
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $Components = @{}; $Build = '0.51'; $BuildFull = '0.51.0'; $Version = '0.51.1'
+    $Sdk = Join-Path $WorkRoot 'sdk'
+    $OutputRoot = Join-Path $WorkRoot 'package'
+    $Output = Join-Path $OutputRoot "$BuildFull-v$Version"
+    $PrivateRules = Join-Path $WorkRoot 'rules.json'
+    $manifest = Join-Path $Wt 'manifests/m.xml'
+    $changelog = Join-Path $Wt 'tools/pubrel/config/changelog.json'
+    $collector = Join-Path $PSScriptRoot 'release_tools.py'
+    New-Item -ItemType Directory -Force $Sdk, (Join-Path $WorkRoot 'logs') | Out-Null
+    Write-Lf $PrivateRules '{}'
+    Write-Lf (Join-Path $Sdk 'build-info.json') '{}'
+    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Wt 'manifests/m.xml' 'initial' 'manifest' | Out-Null
+    Add-Commit $Wt 'tools/pubrel/config/changelog.json' '[]' 'config' | Out-Null
+    $RelBranch = Invoke-Git $Wt branch --show-current
+    $calls = @{ packages = 0 }
+    function Step {}
+    function Get-PackageFiles { @{} }
+    function Check-PackageOwn {}
+    function Read-Package { (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable).stages.package }
+    function Run-To([string]$Until, [string]$text) {
+        $State = if (Test-Path -LiteralPath $StatePath) { Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable } else { @{ stages = @{} } }
+        $Note = @($text); $NoteEn = @("Note $text")
+        & $stages | Out-Null
+    }
+    # 汇总用真命令；只在临时仓库里模拟组包的写清单、暂存删除和产物标记。
+    $PwshExe = {
+        switch (Split-Path $args[2] -Leaf) {
+            'collect-changelog.ps1' {
+                & python -I -X utf8 $collector changelog-collect --build $Build --version $Version --repository $Wt `
+                    --changelog $changelog --min-automas 5.9.0-beta.1 --note $args[$args.IndexOf('-Note') + 1] --note-en $args[$args.IndexOf('-NoteEn') + 1]
+                if ($LASTEXITCODE) { throw 'changelog-collect failed' }
+                if ($calls.edit) { Write-Lf $manifest 'changed during collection' }
+                if ($calls.interleave) { Invoke-Git $Wt commit -q --only --allow-empty -m 'intervening commit' }
+            }
+            'release.ps1' {
+                $calls.packages++
+                Invoke-Git $Wt rm -q -- incoming/topic/a.patch
+                Write-Lf $manifest 'generated'
+                New-Item -ItemType Directory -Force $Output | Out-Null
+                Write-Lf (Join-Path $Output '.modavd-release.json') '{}'
+                Write-Lf (Join-Path $Output "ModAVD-$Version-win-x64.zip") 'bundle'
+            }
+            default { throw "unexpected command: $($args[2])" }
+        }
+    }
+    Run-To package '一'
+    $first = Read-Package
+    Check ($calls.packages -eq 1 -and $first.data.worktree -and (Test-PackageWorktree $first)) 'package records manifest and staged deletion'
+    Run-To package '二'
+    $second = Read-Package
+    Check ($calls.packages -eq 2 -and $second.data.fingerprint -ne $first.data.fingerprint -and (Test-PackageWorktree $second)) 'changed notes commit and repackage in one run'
+    Run-To changelog '三'
+    $pending = Read-Package
+    Check ($calls.packages -eq 2 -and $pending.data.worktree -cne $second.data.worktree -and (Test-PackageWorktree $pending) -and
+        $pending.data.fingerprint -ceq $second.data.fingerprint -and (Invoke-Git $Wt diff --cached --name-only) -ceq 'incoming/topic/a.patch') 'changelog stop saves only the new worktree key'
+    $head = Invoke-Git $Wt rev-parse HEAD
+    Write-Lf $manifest 'manual'
+    Check-Throws { Run-To package '四' } '汇总前' 'reject manual manifest before committing notes'
+    Check ((Invoke-Git $Wt rev-parse HEAD) -ceq $head -and (Get-Content $manifest -Raw) -ceq 'manual') 'manual edit preserved, no commit'
+    Write-Lf $manifest 'generated'
+    Run-To package '三'
+    Run-To package '三'
+    Check ($calls.packages -eq 3 -and (Read-Package).data.fingerprint -cne $pending.data.fingerprint) 'segmented retry repackages exactly once'
+    $saved = Invoke-Git $Wt rev-parse HEAD
+    $calls.edit = $true
+    Check-Throws { Run-To changelog '四' } '打包产物在汇总时改过' 'reject a manifest change during collection'
+    Check ($calls.packages -eq 3 -and -not (Test-PackageWorktree (Read-Package))) 'changed files are not blessed by the new commit'
+    # 仍是原来的工作树和摘要，只多一个非汇总提交，也不能续接。
+    Write-Lf $manifest 'generated'
+    Check-Throws { Run-To changelog '五' } '汇总前' 'reject an unrecorded HEAD with unchanged outputs'
+    Invoke-Git $Wt checkout -q --detach $saved
+    $RelBranch = ''
+    $calls.edit = $false; $calls.interleave = $true
+    Check-Throws { Run-To changelog '五' } '汇总提交和预期不符' 'reject an intervening commit even when the config diff matches'
+    Check ((Read-Package).data.worktree -ceq $pending.data.worktree) 'failed checks do not update the saved worktree key'
 }
 
 # ================= 同一条发版分支上先沿用、再重发宿主输入法
