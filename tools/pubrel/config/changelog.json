@@ -1,5 +1,52 @@
 [
   {
+    "version": "v0.52.0",
+    "build": "0.51.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "实例页可以查看数据盘详情：逻辑大小、宿主占用和稀疏状态 (ModAVD/ModAVDManager#422)",
+        "Linux x64 可用命令行和原有浏览器管理器管理经典引擎实例（实验性） (ModAVD/ModAVDManager#424)",
+        "新引擎实例可以改用软件渲染 (ModAVD/ModAVDManager#442)",
+        "新增 Android 17 镜像（6.12 内核）用的 KernelSU 模块，修复开启后关机变慢 (ModAVD/ModAVDKernelSU#10)"
+      ],
+      "变更": [
+        "查询新引擎实例的按键能力时，会说明它的窗口还不支持按键映射 (ModAVD/ModAVDManager#444)",
+        "新建的新引擎实例改用 Google Play 正式版系统镜像，自带 Play 商店 (ModAVD/ModAVDManager#448)"
+      ],
+      "修复": [
+        "修复部分雷电方案无法导入定点按住和 Esc 短按的问题。可查看宏步骤，逐项选择连续点按等改写并另存 (ModAVD/ModAVDManager#382)",
+        "等待关机时显示进度，明确提示目录联接无法统计用量和旧补丁撤回失败 (ModAVD/ModAVDManager#386)",
+        "鼠标停在实例卡片画面上不再显示「null」 (ModAVD/ModAVDManager#441)",
+        "Mac 安装前检查带窗和无头模拟器的虚拟化权限，避免更新后无法开机 (ModAVD/ModAVDManager#373)"
+      ],
+      "说明": [
+        "0.51.x 建的新引擎实例开不了机，请备份数据后删除重建（ModAVD/ModAVD#614）"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "The instance page shows the data disk details: logical size, host usage and sparse state (ModAVD/ModAVDManager#422)",
+        "Experimental Linux x64 support for managing classic instances from the CLI and existing browser UI (ModAVD/ModAVDManager#424)",
+        "New engine instances can use software rendering (ModAVD/ModAVDManager#442)",
+        "Added the KernelSU module for the Android 17 image (6.12 kernel), fixing slow shutdown when enabled (ModAVD/ModAVDKernelSU#10)"
+      ],
+      "Changed": [
+        "Keymap capability queries for a new-engine instance now explain that its window does not support key mapping yet (ModAVD/ModAVDManager#444)",
+        "New next-engine instances use the official Google Play system image with the Play Store built in (ModAVD/ModAVDManager#448)"
+      ],
+      "Fixed": [
+        "Fixed missing holds and Esc pulses in LDPlayer imports. Review macro steps and save selected changes to a separate file (ModAVD/ModAVDManager#382)",
+        "Show progress while waiting to shut down and clarify storage errors at junctions and failures to remove old patches (ModAVD/ModAVDManager#386)",
+        "Hovering over an instance card's screen no longer shows \"null\" (ModAVD/ModAVDManager#441)",
+        "Mac now checks virtualization permissions for both windowed and headless emulators before installation (ModAVD/ModAVDManager#373)"
+      ],
+      "Notes": [
+        "New-engine instances made with 0.51.x no longer start: back up data, then delete and recreate them (ModAVD/ModAVD#614)"
+      ]
+    }
+  },
+  {
     "version": "v0.51.1",
     "build": "0.51.0",
     "min_automas": "5.9.0-beta.1",
