@@ -4,3 +4,7 @@ APP_PLATFORM := android-30
 # it at "none" also guarantees no libc++ dependency in a library that sits in the
 # zygote boot path.
 APP_STL      := none
+
+ifeq ($(MODAVD_NEXT),1)
+APP_SUPPORT_FLEXIBLE_PAGE_SIZES := true
+endif

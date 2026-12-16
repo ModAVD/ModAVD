@@ -58,6 +58,10 @@
 #include <unistd.h>
 
 #include "flag_edit.h"
+#ifdef MODAVD_NEXT
+#include "../../next/boot_list.h"
+#include "../../next/loaded_table.h"
+#endif
 
 #define LOG_TAG "ModAvdNB"
 
@@ -122,6 +126,9 @@ static_assert(offsetof(NativeBridgeCallbacks, getSignalHandler) == 56, "layout")
 static_assert(offsetof(NativeBridgeCallbacks, isPathSupported) == 80, "layout");
 static_assert(offsetof(NativeBridgeCallbacks, loadLibraryExt) == 112, "layout");
 static_assert(offsetof(NativeBridgeCallbacks, preZygoteFork) == 136, "layout");
+static_assert(offsetof(NativeBridgeCallbacks, getTrampolineWithJNICallType) == 0x90, "layout");
+static_assert(offsetof(NativeBridgeCallbacks, getTrampolineForFunctionPointer) == 0x98, "layout");
+static_assert(offsetof(NativeBridgeCallbacks, isNativeBridgeFunctionPointer) == 0xa0, "layout");
 
 // Defined (and statically initialised) further down; ShimInitialize rewrites it.
 extern "C" __attribute__((visibility("default"))) NativeBridgeCallbacks NativeBridgeItf;
@@ -136,6 +143,7 @@ extern "C" __attribute__((visibility("default"))) NativeBridgeCallbacks NativeBr
 // for v6, v7 and v8.  Below v6 we do not model the struct at all and refuse.
 namespace {
 
+#ifndef MODAVD_NEXT
 constexpr uint32_t kMinSupportedVersion = 6;
 
 size_t RealStructBytesForVersion(uint32_t version) {
@@ -144,6 +152,7 @@ size_t RealStructBytesForVersion(uint32_t version) {
   if (version == 6) return 144;
   return 0;
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // State.  Plain globals, accessed with the compiler's atomic builtins (no TLS,
@@ -155,10 +164,15 @@ void* g_real_handle = nullptr;                  // never dlclose()d: see README
 int g_ready = 0;                                // 1 once g_real is usable
 size_t g_real_bytes = 0;                        // how much of *g_real the ctor copied
 
+#ifdef MODAVD_NEXT
+using GateDetachFn = modavd_next::SelectFn;
+#else
 // The companion's modavd_gate_detach_unless_target (see ShimInitialize).
 using GateDetachFn = int (*)(const char* pkg);
+#endif
 GateDetachFn g_companion_detach = nullptr;
 
+#ifndef MODAVD_NEXT
 // The companion's experimental chainer (bridge/chain/chain_api.h), both optional:
 // modavd_chain_on_initialize decides per package whether it is on in this process,
 // modavd_chain_pre_zygote_fork turns it off again before an app-zygote forks.
@@ -166,12 +180,15 @@ using ChainOnInitializeFn = int (*)(const char* pkg);
 using ChainPreZygoteForkFn = void (*)();
 ChainOnInitializeFn g_chain_on_initialize = nullptr;
 ChainPreZygoteForkFn g_chain_pre_zygote_fork = nullptr;
+#endif
 
+#ifndef MODAVD_NEXT
 // Diagnostic logging gate (property modavd.nb.log, default ON for this build),
 // cached per process.  Cached alongside the pid it was read in so that a value
 // inherited through fork() is re-read in the child.
 int g_log_on = 1;
 int g_log_pid = 0;
+#endif
 
 // Per-callback invocation counters.  These are inherited across fork(), which is
 // exactly what makes them useful: if zygote already ran a callback the child
@@ -233,6 +250,9 @@ void ProcName(char* out, size_t cap) {
 pid_t Tid() { return static_cast<pid_t>(syscall(__NR_gettid)); }
 
 bool LogOn() {
+#ifdef MODAVD_NEXT
+  return false;  // no classic diagnostics or package paths in Next
+#else
   const int pid = static_cast<int>(getpid());
   if (__atomic_load_n(&g_log_pid, __ATOMIC_RELAXED) != pid) {
     char buf[PROP_VALUE_MAX] = {0};
@@ -249,6 +269,7 @@ bool LogOn() {
     return on != 0;
   }
   return __atomic_load_n(&g_log_on, __ATOMIC_RELAXED) != 0;
+#endif
 }
 
 #define NB_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
@@ -286,6 +307,7 @@ using modavd_nb::PackageFromPrivateDir;
 
 void ShimPreZygoteFork();  // defined below; ShimInitialize may have to keep it installed
 
+#ifndef MODAVD_NEXT
 // ---------------------------------------------------------------------------
 // accurate-sigsegv off for listed packages (ModAVD/ModAVD#488).
 //
@@ -371,6 +393,7 @@ void DropAccurateSigsegvIfListed(const char* private_dir) {
             edited, was, from, static_cast<int>(getpid()));
   }
 }
+#endif
 
 bool ShimInitialize(const void* runtime_cbs, const char* private_dir,
                     const char* instruction_set) {
@@ -383,8 +406,10 @@ bool ShimInitialize(const void* runtime_cbs, const char* private_dir,
     NB_LOGF("cb=initialize REFUSED: no real translator — arm64 support is off");
     return false;
   }
+#ifndef MODAVD_NEXT
   // Before either path below calls the translator's initialize, which reads its flags.
   DropAccurateSigsegvIfListed(private_dir);
+#endif
   // 分流 (10-30).  This is the first callback in a freshly forked app process, ahead
   // of the translator's own initialisation and of ART asking for signal handlers.
   // For a package that is not on the companion's gate list, hand libnativebridge the
@@ -396,6 +421,10 @@ bool ShimInitialize(const void* runtime_cbs, const char* private_dir,
   const GateDetachFn detach = __atomic_load_n(&g_companion_detach, __ATOMIC_ACQUIRE);
   char pkg[modavd_nb::kPackageCap];
   const bool have_pkg = PackageFromPrivateDir(private_dir, pkg, sizeof(pkg));
+#ifdef MODAVD_NEXT
+  if (!detach || !have_pkg || !detach(pkg, g_real_handle, g_real)) {
+    memcpy(&NativeBridgeItf, g_real, g_real_bytes);
+#else
   // The chainer has its own switch and its own package list (modavd.chain.*), not
   // the gate's: decided here as well, before this process translates anything.
   const ChainOnInitializeFn chain = __atomic_load_n(&g_chain_on_initialize, __ATOMIC_ACQUIRE);
@@ -408,6 +437,7 @@ bool ShimInitialize(const void* runtime_cbs, const char* private_dir,
     __atomic_store_n(&g_log_pid, static_cast<int>(getpid()), __ATOMIC_RELAXED);
     NB_LOGI("cb=initialize pkg=%s not on the gate list: stock translator from here on pid=%d",
             pkg, static_cast<int>(getpid()));
+#endif
     return g_real->initialize(runtime_cbs, private_dir, instruction_set);
   }
   const bool ok = g_real->initialize(runtime_cbs, private_dir, instruction_set);
@@ -459,9 +489,13 @@ bool ShimSegvFirstChance(int sig, siginfo_t* info, void* uc) {
 // modavd.nb.firstchance=0 forwards the translator's answer unchanged, so the old
 // sigaction()-only behaviour can be A/B-tested without a rebuild.  Default on.
 bool FirstChanceOn() {
+#ifdef MODAVD_NEXT
+  return true;  // no classic debug override
+#else
   char buf[PROP_VALUE_MAX] = {0};
   if (__system_property_get("modavd.nb.firstchance", buf) <= 0) return true;
   return !(strcmp(buf, "0") == 0 || strcmp(buf, "false") == 0 || strcmp(buf, "off") == 0);
+#endif
 }
 
 // ART calls this for every signal when it sets the bridge up in an app process and
@@ -492,9 +526,11 @@ void ShimPreZygoteFork() {
   // Runs in an app-zygote immediately before fork().  Keep it allocation-free and
   // fd-free; the trace macro only reads /proc/self/cmdline and closes the fd.
   NB_TRACE("preZygoteFork", g_n_pre_zygote_fork, "ppid=%d", static_cast<int>(getppid()));
+#ifndef MODAVD_NEXT
   const ChainPreZygoteForkFn chain_fork =
       __atomic_load_n(&g_chain_pre_zygote_fork, __ATOMIC_ACQUIRE);
   if (chain_fork != nullptr) chain_fork();  // no-op unless the chainer is on here
+#endif
   if (!Ready() || g_real->preZygoteFork == nullptr) return;
   g_real->preZygoteFork();
 }
@@ -624,11 +660,15 @@ __attribute__((constructor)) void ShimCtor() {
   char proc[192];
   ProcName(proc, sizeof(proc));
 
+#ifdef MODAVD_NEXT
+  const char* real_path = modavd_next::kTranslator;
+#else
   char real_path[PROP_VALUE_MAX] = {0};
   if (__system_property_get("modavd.nb.real", real_path) <= 0 || real_path[0] == '\0') {
     strncpy(real_path, "libndk_translation.so", sizeof(real_path) - 1);
     real_path[sizeof(real_path) - 1] = '\0';
   }
+#endif
 
   // Deliberately no __DATE__/__TIME__: this project wants reproducible artifact
   // hashes, and the md5 recorded in README.md already identifies the build.
@@ -660,6 +700,14 @@ __attribute__((constructor)) void ShimCtor() {
   }
 
   const auto* real = static_cast<const NativeBridgeCallbacks*>(sym);
+#ifdef MODAVD_NEXT
+  // No read of version before checking this loaded object's own st_size.
+  const size_t copy_bytes = modavd_next::LoadedTable(sym);
+  if (!copy_bytes) {
+    NB_LOGF("shim-ctor INERT: invalid or unknown NativeBridgeItf; version 0, NOT stock fallback");
+    return;
+  }
+#else
   const uint32_t version = real->version;
   const size_t copy_bytes = RealStructBytesForVersion(version);
 
@@ -674,6 +722,7 @@ __attribute__((constructor)) void ShimCtor() {
             "bridge and the device boots with NO arm64 support");
     return;
   }
+#endif
 
   // Copy the real struct VERBATIM (only as many bytes as its version guarantees
   // exist), then put our thunks back.  Order matters: the struct must be complete
@@ -683,6 +732,36 @@ __attribute__((constructor)) void ShimCtor() {
   g_real = real;
   g_real_bytes = copy_bytes;
   memcpy(&NativeBridgeItf, real, copy_bytes);
+#ifdef MODAVD_NEXT
+  // Until a complete, matching companion is found, the table is exactly
+  // stock. Known pre-v8 tables are safe to forward, not certified for Next.
+  if (copy_bytes != sizeof(NativeBridgeCallbacks) ||
+      modavd_next::BootGames(nullptr) == modavd_next::Match::kDisabled) {
+    NB_LOGI("shim-ctor Next gate off (not v8 or no valid games list), forwarding stock");
+    return;
+  }
+  // Distinct SONAME: a classic gate would run a constructor before we could
+  // reject it. The Next gate is inert until the per-package check in initialize.
+  void* ch = dlopen(modavd_next::kCompanion, RTLD_NOW);
+  if (!ch) {
+    NB_LOGE("shim-ctor Next gate missing: %s; forwarding stock", Str(dlerror()));
+    return;
+  }
+  const char* first = "modavd_gate_segv_first_chance";
+  void* fc = dlsym(ch, first);
+  void* dt = dlsym(ch, modavd_next::kSelect);
+  const void* owner = modavd_next::Owner(fc, first);
+  if (!modavd_next::CompanionReady(owner, modavd_next::Owner(dt, modavd_next::kSelect))) {
+    NB_LOGE("shim-ctor Next gate incomplete; forwarding stock");
+    return;
+  }
+  __atomic_store_n(&g_companion_segv, reinterpret_cast<NativeBridgeSignalHandlerFn>(fc),
+                   __ATOMIC_RELEASE);
+  __atomic_store_n(&g_companion_detach, reinterpret_cast<GateDetachFn>(dt), __ATOMIC_RELEASE);
+  InstallWrappers();
+  __atomic_store_n(&g_ready, 1, __ATOMIC_RELEASE);
+  NB_LOGI("shim-ctor Next gate present; package and Berberis checks pending");
+#else
   InstallWrappers();
   __atomic_store_n(&g_ready, 1, __ATOMIC_RELEASE);
 
@@ -736,6 +815,7 @@ __attribute__((constructor)) void ShimCtor() {
             companion, ch, reinterpret_cast<void*>(fc), reinterpret_cast<void*>(dt),
             reinterpret_cast<void*>(ci), reinterpret_cast<void*>(cz));
   }
+#endif
 }
 
 }  // namespace
