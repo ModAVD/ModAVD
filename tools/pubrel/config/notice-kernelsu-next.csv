@@ -1,3 +1,3 @@
 External Library Name,Link to License,License Name,Binaries using the license,URL,ModAVD note
-KernelSU v{version} userspace,https://www.gnu.org/licenses/gpl-3.0.html,GPL-3.0-or-later,(package root) {directory}/ksuinit (package root) {directory}/ksud,{source}/userspace,Unmodified upstream programs. Full text in LICENSES\GPL-3.0.txt.
-KernelSU v{version} kernel module,https://www.gnu.org/licenses/old-licenses/gpl-2.0.html,GPL-2.0-only,(package root) {directory}/kernelsu.ko,{source}/kernel,{module} Full text in LICENSES\GPL-2.0-only.txt.
+KernelSU v{version} userspace,https://www.gnu.org/licenses/gpl-3.0.html,GPL-3.0-or-later,./{directory}/ksuinit ./{directory}/ksud,{source}/userspace,Unmodified upstream programs. Full text in LICENSES\GPL-3.0.txt.
+KernelSU v{version} kernel module,https://www.gnu.org/licenses/old-licenses/gpl-2.0.html,GPL-2.0-only,./{directory}/kernelsu.ko,{source}/kernel,{module} Full text in LICENSES\GPL-2.0-only.txt.

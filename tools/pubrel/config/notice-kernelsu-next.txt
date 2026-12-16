@@ -1,7 +1,7 @@
 ===========================================================
 Notices for file(s):
-(package root) {directory}/ksuinit
-(package root) {directory}/ksud
+./{directory}/ksuinit
+./{directory}/ksud
 The notices is included for the library: KernelSU v{version} userspace
 
 ===========================================================
@@ -12,7 +12,7 @@ Source: {source}/userspace
 
 ===========================================================
 Notices for file(s):
-(package root) {directory}/kernelsu.ko
+./{directory}/kernelsu.ko
 The notices is included for the library: KernelSU v{version} kernel module
 
 ===========================================================

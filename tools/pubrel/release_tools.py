@@ -1342,7 +1342,7 @@ def parse_next_ksu(text):
         raise ValueError(f"{NEXT_KSU_PROFILE}: missing or invalid {', '.join(sorted(missing))}")
     if not re.match(r"\}\s*,?\s*\}[ \t]*(?:\r?\n|$)", text[pos:]):
         raise ValueError(f"{NEXT_KSU_PROFILE}: unexpected fields or files")
-    return dict(version=version, kmi=kmi, directory=f"sdk/kernelsu/next/{version}/{kmi}", files=files), module
+    return dict(version=version, kmi=kmi, directory=f"sdk/emulator/{ENGINE_NEXT}/kernelsu/{version}/{kmi}", files=files), module
 
 
 def next_ksu_profile(repo, commit, *, optional=False):
@@ -2443,7 +2443,7 @@ def ksu_sources(profile):
 
 def ksu_notices(profile):
     source, module = ksu_sources(profile)
-    directory = profile["directory"]
+    directory = profile["directory"].removeprefix("sdk/emulator/")
 
     def render(ext):
         template = (HERE / f"config/notice-kernelsu-next.{ext}").read_text(encoding="utf-8")
@@ -2752,8 +2752,8 @@ def extend_texts(dest, go, community=None, kernelsu=None):
 
 
 def check_notice_coverage(dest):
-    """NOTICE.txt names files outside sdk/ and those under sdk/kernelsu/ as "(package root) <path>", and
-    files under sdk/emulator/resources/modavd/ as "./<path>". License texts are excepted. The other
+    """NOTICE.txt names files outside sdk/ as "(package root) <path>" and bundled ModAVD resources and
+    KernelSU files as "./<path>" relative to sdk/emulator/. License texts are excepted. The other
     way round, every "(package root) <path>" is a file of the package. Runs before the manifest exists."""
     notice = (dest / "LICENSES/NOTICE.txt").read_text(encoding="utf-8-sig")
     named = set(re.findall(r"^\(package root\) (.+)$", notice, re.M))
@@ -2766,9 +2766,9 @@ def check_notice_coverage(dest):
         rel = p.relative_to(dest).as_posix()
         if not p.is_file() or (rel.startswith("LICENSES/") and rel not in ("LICENSES/NOTICE.txt", "LICENSES/NOTICE.csv")):
             continue
-        if rel.startswith("sdk/") and not rel.startswith("sdk/kernelsu/"):
+        if rel.startswith("sdk/"):
             sub = rel.removeprefix("sdk/emulator/")
-            if sub.startswith("resources/modavd/") and sub not in named_sdk:
+            if sub.startswith(("resources/modavd/", f"{ENGINE_NEXT}/kernelsu/")) and sub not in named_sdk:
                 missing.append(rel)
         elif rel not in named:
             missing.append(rel)
@@ -2838,7 +2838,7 @@ def verify_zip(args):
     data = load(out / "snapshot.json")
     name = package_name(data["version"])
     tree = out / "release" / name
-    if data.get("engine_next") or (tree / "sdk/emulator/engine-next").exists() or (tree / "sdk/kernelsu/next").exists():
+    if data.get("engine_next") or (tree / "sdk/emulator" / ENGINE_NEXT).exists():
         check_bundled_ksu(tree, data["own"])
     expected = map_files(tree)
     removed = (out / "removed-files.txt").read_text(encoding="utf-8").splitlines()

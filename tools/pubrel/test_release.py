@@ -678,7 +678,7 @@ class ReleaseChecks(unittest.TestCase):
         root = self.folder()
         text = next_profile_go()
         profile, _ = release.parse_next_ksu(text)
-        self.assertEqual(profile["directory"], "sdk/kernelsu/next/3.3.2/android16-6.12")
+        self.assertEqual(profile["directory"], "sdk/emulator/engine-next/kernelsu/3.3.2/android16-6.12")
         self.assertIsNone(release.next_ksu_pin(profile))
         for bad in [text.replace('"ksud"', '"ksuinit"'), text.replace("android16", "../android16"),
                     text.replace("nextURL +", "other +"), text.replace("github.com", "example.org"),
@@ -697,6 +697,27 @@ class ReleaseChecks(unittest.TestCase):
             path.write_bytes(b"bad")
             with self.assertRaisesRegex(ValueError, "ksuinit.*size"):
                 release.ksu_input(args, record)
+
+    def test_next_ksu_notice_coverage(self):
+        tree = self.folder()
+        profile, _ = release.parse_next_ksu(next_profile_go())
+        directory = tree / profile["directory"]
+        directory.mkdir(parents=True)
+        for name, blob in NEXT_KSU_BYTES.items():
+            (directory / name).write_bytes(blob)
+        notice = tree / "LICENSES/NOTICE.txt"
+        notice.parent.mkdir()
+        text = "(package root) LICENSES/NOTICE.txt\n" + release.ksu_notices(profile)[0]
+        notice.write_text(text, encoding="utf-8")
+        release.check_notice_coverage(tree)
+        for name in NEXT_KSU_BYTES:
+            with self.subTest(name=name):
+                rel = (directory / name).relative_to(tree).as_posix()
+                entry = "./" + rel.removeprefix("sdk/emulator/") + "\n"
+                self.assertIn(entry, text)
+                notice.write_text(text.replace(entry, ""), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "has no entry for: " + re.escape(rel) + "$"):
+                    release.check_notice_coverage(tree)
 
     def test_next_ksu_offline_assembly_snapshot_and_zip(self):
         root = self.folder()
@@ -717,7 +738,11 @@ class ReleaseChecks(unittest.TestCase):
         # A dirty manager checkout must not override its release tag.
         (Path(args.manager_repo) / release.KERNELSU_PROFILE_FILE).write_bytes(b"wrong")
         args.next_engine, args.next_engine_manifest = self.engine_artifact(root)
-        engine = release.next_engine_info(args.next_engine, args.next_engine_manifest, "0.50.0")
+
+        def copy_sdk(sdk, dest, version, archive, manifest, series_path):
+            engine = release.place_next_engine(archive, manifest, version, dest / "sdk/emulator")
+            return [], {"engine_next": engine}
+
         args.version, args.build = "0.50.0", "0.50.0"
         args.output, args.snapshot, args.sdk = root / "out", root / "input.json", root / "sdk"
         args.kernelsu_next_dir, args.package, args.changelog = root / "offline", root, None
@@ -734,7 +759,7 @@ class ReleaseChecks(unittest.TestCase):
                 mock.patch.dict(release.KSU_LICENSES, licenses), \
                 mock.patch.object(release, "read_changelog", return_value=[{"min_automas": "5.9.0-beta.1"}]), \
                 mock.patch.object(release, "sdk_upstream", return_value="37.2.10"), \
-                mock.patch.object(release, "copy_sdk", return_value=([], {"engine_next": engine})), \
+                mock.patch.object(release, "copy_sdk", copy_sdk), \
                 mock.patch.object(release, "copy_pinned_components"):
             for name, blob in NEXT_KSU_BYTES.items():
                 record = release.parse_next_ksu(text)[0]["files"][name]
@@ -752,17 +777,23 @@ class ReleaseChecks(unittest.TestCase):
             own = release.load(args.output / "snapshot.json")["own"]
             self.assertEqual(own["kernelsu"]["file"], KSU_FILE)
             self.assertEqual(own["kernelsu_next_module"]["tag"], "v0.50.0")
-            directory = tree / "sdk/kernelsu/next/3.3.2/android16-6.12"
+            directory = tree / "sdk/emulator/engine-next/kernelsu/3.3.2/android16-6.12"
             self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, NEXT_KSU_BYTES)
-            self.assertFalse((tree / "sdk/kernelsu/kernelsu.ko").exists())
+            self.assertFalse((tree / "sdk/kernelsu").exists())
+            self.assertEqual((tree / "sdk/emulator/engine-next/emulator.exe").read_bytes(), b"next-emulator")
+            manifest = release.load(tree / release.MANIFEST)["files"]
             for name, blob in NEXT_KSU_BYTES.items():
                 record = own["kernelsu_next"]["files"][name]
+                self.assertEqual(manifest[(directory / name).relative_to(tree).as_posix()],
+                                 {"size": record["size"], "sha256": record["sha256"]})
                 self.assertEqual((record["name"], record["size"], record["sha256"]),
                                  (name, len(blob), hashlib.sha256(blob).hexdigest()))
                 self.assertEqual(record["tag"], "v0.50.0" if name == "kernelsu.ko" else "v3.3.2")
                 self.assertIn(f"/{record['repo']}/releases/download/{record['tag']}/", record["url"])
             for ext in ["txt", "csv"]:
                 notice = (tree / f"LICENSES/NOTICE.{ext}").read_text(encoding="utf-8")
+                for name in NEXT_KSU_BYTES:
+                    self.assertIn(f"./engine-next/kernelsu/3.3.2/android16-6.12/{name}", notice)
                 for part in ["GPL-2.0-only", "GPL-3.0-or-later", "tiann/KernelSU/tree/v3.3.2",
                              "ModAVD/ModAVDKernelSU/tree/v0.50.0/patches"]:
                     self.assertIn(part, notice)

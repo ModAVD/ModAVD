@@ -188,7 +188,7 @@ pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.45 -Apply   # �
 
 经典引擎仍在启用 KernelSU 时在线下载可选模块。整包只在 `snapshot.json` 的 `own.kernelsu` 记录这个模块的钉值和源码提交。
 
-带 `-NextEngine` 时，每个整包都把 `ksuinit`、`ksud`、`kernelsu.ko` 放进 `sdk\kernelsu\next\<版本>\<KMI>\`（目前是 `3.3.2\android16-6.12`）。管理器在开机前校验，不联网取这三个文件。
+带 `-NextEngine` 时，每个整包都把 `ksuinit`、`ksud`、`kernelsu.ko` 放进 `sdk\emulator\engine-next\kernelsu\<版本>\<KMI>\`（目前是 `3.3.2\android16-6.12`）。管理器在开机前校验，不联网取这三个文件。
 
 - 预检和组包按管理器 ZIP 对应的提交，用 `git show` 读 `WindowsX64API37Profile`。只解析字面量和 `nextURL + "…"` 这类表达式，无需执行检出里的代码，也不用另存一份哈希。清单写法或文件列表认不出来就停。
 - 两个 PowerShell 入口都收 `-KernelsuNextDir`，目录下直接放上面三个同名文件，给了就不联网取这三份。不给目录时，`release.ps1` 按各自的 `DownloadURL` 把缺的文件下载到 `<OutputRoot>\kernelsu-next-cache\<SHA-256>\`。每次使用都核大小和 SHA-256，本地文件或缓存不对就停，缓存损坏时先移走出错的文件再试。
@@ -274,7 +274,7 @@ pwsh -NoProfile -File tools/pubrel/release-pr.ps1 -PlanFile <清单.psd1> -BodyF
 P3 审核过的 NOTICE 之后新发的、不再发的东西，由 assemble 按锚点改进去：程序图标条目去掉「同人」的说法、改名「ModAVD program icon」（`ICON_NOTICE_EDITS`）、已有条目里拿掉不再发的文件（`NOTICE_GONE_FILES`；0.40.1 起包里不再带 `说明.txt`，用法看管理器和文档站，整包更新会按旧清单把它删掉）、
 加上新发的文件（`NOTICE_MORE_FILES`）、Part 2 末尾加 `config/notice-additions.txt` / `.csv` 的条目（执行桥载荷、modavd 两个 exe、Go 运行时的 BSD-3 声明，Go 版本取自管理器 tag 的 go.mod；0.39.0 起还有截图库的 LGPL-3.0-or-later 声明）、
 锚点或原文找不到、不止一处就停。
-补完两个方向都核对：包根以下（`sdk/` 除外）每个文件、`sdk/emulator/resources/modavd/` 和 `sdk/kernelsu/` 每个文件都要在 NOTICE.txt 里有条目，许可证全文除外；
+补完两个方向都核对：包根以下（`sdk/` 除外）每个文件、`sdk/emulator/resources/modavd/` 和 `sdk/emulator/engine-next/kernelsu/` 每个文件都要在 NOTICE.txt 里有条目，许可证全文除外；
 NOTICE.txt 里每个 `(package root)` 文件都要在包里。以后往包里加文件不补条目，或拿掉文件不改条目，打包都会停。
 
 源码总包多一个 `modavd-src.tar.xz`（0.36.0 时叫 `modavd-src-<提交>.tar.xz`）：各公开仓库的原样 `git archive`，
