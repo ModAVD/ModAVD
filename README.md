@@ -49,9 +49,11 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 | --- | --- |
 | ![管理器里的分辨率、DPI 和横竖屏设置](assets/readme/manager-settings.png) | ![显示应用列表桌面的模拟器窗口](assets/readme/instance-window.png) |
 
-和官方模拟器相比，已发布的 0.43.0 不再向 Google 上传使用统计和崩溃报告，也不向 Google 检查更新、下载特性开关；write-through 降低强行结束时 qcow2 元数据损坏的风险，但仍应先执行 `sync`；安卓释放的内存还给 Windows；数据盘默认 256 GB、电脑上只按实际写入占空间，也可以改成指定大小；明日方舟、终末地下资源走单独的下载盘，不再被频繁落盘拖慢；带窗口时标题栏有最大化、截图、旋转按钮，开了声音的实例还有音量按钮；修了一批图形、网络和 WHPX 的问题；0.36.0 起带 arm64 执行桥，让一部分只有 arm64 版本的游戏也能跑，其他只有 arm64 的游戏仍需逐个验证。实测过哪些游戏见[已实测的游戏](https://modavd.github.io/develop/testing#tested-games)。逐项说明见文档站的[和官方模拟器有什么不同](https://modavd.github.io/guide/changes)，逐个补丁见 `patches/`。
+除了现有的经典引擎 + Android 14，还可以新建「新引擎（预览）」实例：Google 新一代模拟器引擎 + Android 17，用 Google Play 正式版系统镜像，自带 Play 商店；ModAVD 开机时要用的 root 由随包的 KernelSU 提供，默认不给任何应用。目前只验证了明日方舟和 1999，详见文档站的[新引擎](https://modavd.github.io/guide/next-engine)。
 
-版本号写成 `0.<Y>.<Z>`，0 表示还在内测。中间那位只在模拟器重新编译时加，只换管理器、截图库这些组件时加最后一位。0.42.0 起模拟器构建号就写成那次重编的版本号（如 `0.42.0`）；0.41 及以前的构建号是 mas-N，中间那位就是 N。
+和官方模拟器相比，现在的 ModAVD 不再向 Google 上传使用统计和崩溃报告，也不向 Google 检查更新、下载特性开关；write-through 降低强行结束时 qcow2 元数据损坏的风险，但仍应先执行 `sync`；安卓释放的内存还给 Windows；数据盘默认 256 GB、电脑上只按实际写入占空间，也可以改成指定大小；明日方舟、终末地下资源走单独的下载盘，不再被频繁落盘拖慢；带窗口时标题栏有最大化、旋转按钮，开了声音的实例还有音量按钮；修了一批图形、网络和 WHPX 的问题；0.36.0 起带 arm64 执行桥，让一部分只有 arm64 版本的游戏也能跑，其他只有 arm64 的游戏仍需逐个验证。实测过哪些游戏见[已实测的游戏](https://modavd.github.io/develop/testing#tested-games)。逐项说明见文档站的[和官方模拟器有什么不同](https://modavd.github.io/guide/changes)，逐个补丁见 `patches/`。
+
+版本号写成 `0.<Y>.<Z>`，0 表示还在内测。中间那位只在模拟器重新编译时加，只换管理器、截图库这些组件时加最后一位。需要区分开的大改动也会加中间那位，例如 0.52.0：新引擎实例换成了 Google Play 正式版系统镜像，模拟器本身没有重编。0.42.0 起模拟器构建号就写成那次重编的版本号（如 `0.42.0`）；0.41 及以前的构建号是 mas-N，中间那位就是 N。
 
 这个仓库放的是模拟器补丁、arm64 执行桥（[bridge/](bridge/)）和随包脚本（[package/](package/)）。管理器和命令行在 [ModAVDManager](https://github.com/ModAVD/ModAVDManager)，应用列表桌面在 [ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher)，宿主输入法在 [ModAVDHostIME](https://github.com/ModAVD/ModAVDHostIME)，截图库在 [ModAVDExtras](https://github.com/ModAVD/ModAVDExtras)。
 
