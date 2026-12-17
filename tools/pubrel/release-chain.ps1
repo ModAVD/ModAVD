@@ -1190,6 +1190,23 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
     if (-not $q.Count -and $bm) { $q = @($bm.upstream | Where-Object name -eq 'qemu') }
     if ($q.Count -ne 1 -or $q[0].commit -cnotmatch '^[0-9a-f]{40}$') { Stop-Chain '需要唯一的 QEMU 40 位上游提交' }
     $commit = $q[0].commit
+    # 先核 series.json 的 next/qemu 组和清单的上游对得上，再看本机仓库有没有这个提交：
+    # 上游误写成打过补丁的构建头时，要报来源不符，而不是让人去 fetch 一个公开仓库里没有的提交。
+    $declared = Get-Content -LiteralPath (Join-Path $Wt 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json
+    $groups = @($declared | Where-Object { $_.dir -clike 'next/qemu/*' })
+    if ($groups.Count -gt 1) { Stop-Chain '发现多个 next/qemu 补丁组' }
+    $built = @($bm.groups | Where-Object { $_.repo -ceq 'third_party/qemu' })
+    if ($built.Count -ne $groups.Count) { Stop-Chain '构建清单和 series.json 的 QEMU 补丁组数对不上' }
+    $group = $null
+    if ($groups.Count) {
+        $group = $groups[0]
+        if ($group.dir -cnotmatch '^next/qemu/[A-Za-z0-9][A-Za-z0-9_.-]*$' -or
+            $group.dir.Contains('..') -or $group.repo -cne 'third_party/qemu' -or
+            $q[0].path -cne $group.repo -or $group.base -cne $commit -or
+            $group.tree -cnotmatch '^[0-9a-f]{40}$') {
+            Stop-Chain 'next/qemu 与 QEMU 的仓库、公开基线或最终树不匹配'
+        }
+    }
     & $GitExe -C $r cat-file -e "$commit^{commit}" 2>$null
     if ($LASTEXITCODE) { Stop-Chain "$r 里没有 QEMU 提交 $commit：先把上游这个提交取进本机仓库（git fetch）再跑" }
     $prevNextBranch = "next/release/0.$((($prevTag.Substring(1) -split '\.')[1]))"
@@ -1203,21 +1220,8 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
             if ($tagHead) { $prevHead = $tagHead }
         }
     }
-    $declared = Get-Content -LiteralPath (Join-Path $Wt 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json
-    $groups = @($declared | Where-Object { $_.dir -clike 'next/qemu/*' })
-    if ($groups.Count -gt 1) { Stop-Chain '发现多个 next/qemu 补丁组' }
-    $built = @($bm.groups | Where-Object { $_.repo -ceq 'third_party/qemu' })
-    if ($built.Count -ne $groups.Count) { Stop-Chain '构建清单和 series.json 的 QEMU 补丁组数对不上' }
     $head = $commit
-    $group = $null
-    if ($groups.Count) {
-        $group = $groups[0]
-        if ($group.dir -cnotmatch '^next/qemu/[A-Za-z0-9][A-Za-z0-9_.-]*$' -or
-            $group.dir.Contains('..') -or $group.repo -cne 'third_party/qemu' -or
-            $q[0].path -cne $group.repo -or $group.base -cne $commit -or
-            $group.tree -cnotmatch '^[0-9a-f]{40}$') {
-            Stop-Chain 'next/qemu 与 QEMU 的仓库、公开基线或最终树不匹配'
-        }
+    if ($group) {
         $g = $built[0]
         if ($g.dir -cne $group.dir -or $g.base -cne $commit -or $g.tree -cne $group.tree -or
             $g.patches -ne $group.count -or $g.replayed -isnot [bool] -or -not $g.replayed -or
