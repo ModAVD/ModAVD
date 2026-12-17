@@ -10,10 +10,10 @@ Content-Transfer-Encoding: 8bit
 
 保留独立的 Android 主菜单键，并用实例名标记首个标签。接受 Android 17 可选任务名称字段；前台应用标签仍用包元数据，切换校验继续绑定实例、用户和任务。
 ---
- .../app-tabs/modavd-app-task-model.cpp        |  7 +-
- .../src/android/skin/qt/lean-title-bar.cpp    | 88 +++++++++----------
- .../src/android/skin/qt/lean-title-bar.h      |  2 +-
- 3 files changed, 47 insertions(+), 50 deletions(-)
+ .../fishtank/app-tabs/modavd-app-task-model.cpp    |   7 +-
+ .../src/android/skin/qt/lean-title-bar.cpp         | 353 +++++++++++----------
+ .../src/android/skin/qt/lean-title-bar.h           |   2 +-
+ 3 files changed, 199 insertions(+), 163 deletions(-)
 
 diff --git a/android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.cpp b/android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.cpp
 index 3f157ecb98295a00c36f175c6fee1022112c232f..973798459fd06cf84f406d5dd90b7e462d1ec1bb 100644
@@ -27,7 +27,7 @@ index 3f157ecb98295a00c36f175c6fee1022112c232f..973798459fd06cf84f406d5dd90b7e46
 +            R"(^\s+\* Task\{([0-9a-f]{1,8}) #([0-9]+)(?: name=[A-Za-z0-9_.:-]+)? type=([A-Za-z]+)(?: .+)? U=([0-9]+).* mode=([A-Za-z0-9_-]+)(?: .+)?\}$)"));
      static const QRegularExpression resumedRecord(QStringLiteral(
              R"(^  ResumedActivity: ActivityRecord\{[0-9a-f]+ u([0-9]+) \S+ t([0-9]+)\}$)"));
- 
+
 @@ -291,11 +291,12 @@ QString actionCommand(const ModavdAppTaskSnapshot& snapshot,
              "primary && index($0, leaf) == 1 && index($0, \" userId=\" uid \" visible=\") { ++n } "
              "END { exit(n != 1) }' || exit 41\n"
@@ -44,30 +44,75 @@ index 3f157ecb98295a00c36f175c6fee1022112c232f..973798459fd06cf84f406d5dd90b7e46
              "END { exit(n != 1) }' || exit 42\n"
              "[ \"$(am get-current-user)\" = '%2' ] || exit 43\n"
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
-index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..d3baf99e0f7a11626406fcb34a4c2b997f01b843 100644
+index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..517be290ed880fdce1bfc5a7b9bd74c878de2e20 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
-@@ -170,15 +170,14 @@ constexpr int kTabTop = 4;
- constexpr int kTabGap = 2;  // minimum; trade spacing for text before eliding
- constexpr int kPreferredTabGap = 6;
- constexpr int kDesktopTabMin = 24;
+@@ -28,6 +28,7 @@
+ #include <QMenu>
+ #include <QPaintDevice>
+ #include <QPainter>
++#include <QPainterPath>
+ #include <QPixmap>
+ #include <QPoint>
+ #include <QPolygon>
+@@ -73,15 +74,10 @@ QString themeStyleSheet(const tb::Palette& p) {
+                    "#leanTitleBar #leanClose:pressed { background: %7; }"
+                    "#leanTitleBar #leanClose:disabled { background: %1; }"
+                    "#leanTitleBarDivider { background: %5; border: 0; }"
+-                   "#leanTitleBar QWidget[leanAppChip=\"true\"] {"
+-                   "  border-top-left-radius: 6px; border-top-right-radius: 6px;"
+-                   "}"
+-                   "#leanTitleBar QWidget[leanAppChip=\"true\"]:hover { background: %3; }"
+-                   "#leanTitleBar QWidget[leanAppSelected=\"true\"],"
+-                   "#leanTitleBar QWidget[leanAppSelected=\"true\"]:hover { background: %4; }"
++                   "#leanTitleBar #leanTabSeparator { background: %5; border: 0; }"
+                    "#leanTitleBar QPushButton[leanAppControl=\"true\"] {"
+                    "  background: transparent; color: %2; text-align: left;"
+-                   "  padding: 0 3px; border: 1px solid transparent; border-radius: 5px;"
++                   "  padding: 0 7px; border: 1px solid transparent; border-radius: 5px;"
+                    "}"
+                    "#leanTitleBar QPushButton[leanAppControl=\"true\"]:hover { background: %3; }"
+                    "#leanTitleBar QPushButton[leanAppControl=\"true\"]:pressed { background: %4; }"
+@@ -91,6 +87,7 @@ QString themeStyleSheet(const tb::Palette& p) {
+                    "#leanTitleBar QPushButton#leanAppTabClose:pressed { background: rgba(128,128,128,75); }"
+                    "#leanTitleBar QPushButton[leanAppControl=\"true\"]:disabled { color: %5; }"
+                    "#leanTitleBar QPushButton[leanAppControl=\"true\"]:focus { border-color: %2; }"
++                   "#leanTitleBar QPushButton[leanAppCompact=\"true\"] { padding: 0 3px; }"
+                    "#leanTitleBar QPushButton[leanAppIconOnly=\"true\"] { padding: 0; text-align: center; }")
+             .arg(QLatin1String(p.background), QLatin1String(p.text),
+                  QLatin1String(p.hover), QLatin1String(p.pressed),
+@@ -167,18 +164,19 @@ constexpr int kWindowIconSize = 16;
+ constexpr int kTitleLeftMargin = 10;
+ constexpr int kTabbedLeftMargin = 4;
+ constexpr int kTabTop = 4;
+-constexpr int kTabGap = 2;  // minimum; trade spacing for text before eliding
+-constexpr int kPreferredTabGap = 6;
+-constexpr int kDesktopTabMin = 24;
 -constexpr int kDesktopTabMax = 144;
-+constexpr int kInstanceTabMax = 220;
- constexpr int kAppTabBodyMin = 46;
+-constexpr int kAppTabBodyMin = 46;
++constexpr int kTabGap = 4;
++constexpr int kTabTopRadius = 9;
++constexpr int kTabFootWidth = 14;
++constexpr int kTabFootHeight = 10;
++constexpr int kTabMinWidth = 72;
++constexpr int kTabTightWidth = 52;
++constexpr int kTabPreferredWidth = 210;
  constexpr int kAppTabCloseWidth = 22;
- constexpr int kTabButtonInsets = 8;  // 3px padding plus 1px border on both sides
- constexpr int kTabIconTextGap = 4;  // QPushButton icon-to-text spacing
+-constexpr int kTabButtonInsets = 8;  // 3px padding plus 1px border on both sides
+-constexpr int kTabIconTextGap = 4;  // QPushButton icon-to-text spacing
++constexpr int kAppTabCloseInset = 5;
++constexpr int kTabButtonInsets = 16;  // 7px padding plus 1px border on both sides
++constexpr int kTabIconTextGap = 4;    // QPushButton icon-to-text spacing
  constexpr int kOverflowWidth = 21;
  constexpr int kCaptionGrip = 18;
 -constexpr int kInstanceSidePadding = 6;
 -constexpr int kInstanceMin = 54;
-+constexpr int kInstanceTextMin = 28;
- 
+
  QString numericTail(const QString& name) {
      static const QRegularExpression digitsAtEnd(QStringLiteral(R"([0-9]+\z)"));
-@@ -186,6 +185,9 @@ QString numericTail(const QString& name) {
+@@ -186,6 +184,9 @@ QString numericTail(const QString& name) {
  }
- 
+
  QString shownInstanceName(const QFontMetrics& metrics, const QString& name, int width) {
 +    if (width >= metrics.horizontalAdvance(name)) {
 +        return name;
@@ -75,7 +120,131 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..d3baf99e0f7a11626406fcb34a4c2b99
      const auto elided = metrics.elidedText(name, Qt::ElideMiddle, width);
      const auto tail = numericTail(name);
      if (tail.isEmpty() || elided.endsWith(tail)) {
-@@ -414,10 +416,8 @@ void LeanTitleBar::enableAppTabs() {
+@@ -204,11 +205,92 @@ QString shownInstanceName(const QFontMetrics& metrics, const QString& name, int
+ }
+ constexpr char kAppTabsShortcut[] = "Ctrl+Alt+T";
+
++// Paint the entire strip in one place so the active tab's curved feet can
++// extend beyond its square hit rectangle, without changing button geometry.
++class AppTabStrip final : public QWidget {
++public:
++    explicit AppTabStrip(QWidget* parent, bool dark) : QWidget(parent), mDark(dark) {}
++
++    void setDark(bool dark) {
++        mDark = dark;
++        update();
++    }
++
++protected:
++    void paintEvent(QPaintEvent*) override {
++        QPainter painter(this);
++        painter.setRenderHint(QPainter::Antialiasing);
++        const auto& colors = tb::palette(mDark);
++        QWidget* active = nullptr;
++        for (auto* child : children()) {
++            auto* chip = qobject_cast<QWidget*>(child);
++            if (!chip || chip->isHidden() || !chip->property("leanAppChip").toBool()) {
++                continue;
++            }
++            if (chip->property("leanAppSelected").toBool()) {
++                active = chip;
++            } else if (chip->underMouse() && chip->isEnabled()) {
++                const QRectF r(chip->geometry());
++                QPainterPath hover;
++                hover.addRoundedRect(r.adjusted(0, 0, 0, kTabTopRadius),
++                                     kTabTopRadius, kTabTopRadius);
++                painter.fillPath(hover, QColor(QLatin1String(colors.hover)));
++            }
++        }
++        if (!active) {
++            return;
++        }
++        const QRectF r(active->geometry());
++        const qreal l = r.left(), t = r.top(), right = r.right(), bottom = r.bottom();
++        const qreal topRadius = std::min<qreal>(kTabTopRadius, r.width() / 2);
++        const qreal footWidth = std::min<qreal>(kTabFootWidth, r.width() / 2);
++        const qreal footHeight = std::min<qreal>(kTabFootHeight, r.height() - topRadius);
++        QPainterPath path;
++        path.moveTo(l - footWidth, bottom);
++        path.cubicTo(l - footWidth * 0.42, bottom,
++                     l, bottom - footHeight * 0.35, l, bottom - footHeight);
++        path.lineTo(l, t + topRadius);
++        path.quadTo(l, t, l + topRadius, t);
++        path.lineTo(right - topRadius, t);
++        path.quadTo(right, t, right, t + topRadius);
++        path.lineTo(right, bottom - footHeight);
++        path.cubicTo(right, bottom - footHeight * 0.35,
++                     right + footWidth * 0.42, bottom, right + footWidth, bottom);
++        path.closeSubpath();
++        const QColor pressed(QLatin1String(colors.pressed));
++        const QColor divider(QLatin1String(colors.divider));
++        const auto tint = [](int a, int b) { return (2 * a + 3 * b) / 5; };
++        painter.fillPath(path, QColor(tint(pressed.red(), divider.red()),
++                tint(pressed.green(), divider.green()),
++                tint(pressed.blue(), divider.blue())));
++    }
++
++private:
++    bool mDark;
++};
++
++class AppTabChip final : public QWidget {
++public:
++    explicit AppTabChip(QWidget* parent) : QWidget(parent) {
++        setAttribute(Qt::WA_Hover);
++    }
++
++protected:
++    bool event(QEvent* event) override {
++        if (event->type() == QEvent::Enter || event->type() == QEvent::Leave) {
++            parentWidget()->update();
++        }
++        return QWidget::event(event);
++    }
++};
++
+ QWidget* makeAppTabChip(QWidget* parent) {
+-    auto* chip = new QWidget(parent);
+-    chip->setAttribute(Qt::WA_StyledBackground);
+-    chip->setAttribute(Qt::WA_Hover);
++    auto* chip = new AppTabChip(parent);
+     chip->setProperty("leanAppChip", true);
++    auto* separator = new QFrame(chip);
++    separator->setObjectName(QStringLiteral("leanTabSeparator"));
++    separator->setAttribute(Qt::WA_TransparentForMouseEvents);
++    separator->hide();
+     return chip;
+ }
+
+@@ -231,14 +313,11 @@ QString appTabToolTip(const QString& title) {
+ }
+
+ int tabLabelChrome(const QPushButton* button) {
+-    return kTabButtonInsets + (button->icon().isNull()
++    const int insets = button->property("leanAppCompact").toBool() ? 8 : kTabButtonInsets;
++    return insets + (button->icon().isNull()
+             ? 0 : button->iconSize().width() + kTabIconTextGap);
+ }
+
+-int tabLabelWidth(const QPushButton* button, const QString& title) {
+-    return tabLabelChrome(button) + button->fontMetrics().horizontalAdvance(title);
+-}
+-
+ void setTabLabel(QPushButton* button, const QString& title, int width) {
+     const int space = std::max(0, width - tabLabelChrome(button));
+     const auto label = space >= button->fontMetrics().horizontalAdvance(title)
+@@ -251,9 +330,7 @@ void setTabSelected(QWidget* chip, QPushButton* button, bool selected) {
+         return;
+     }
+     chip->setProperty("leanAppSelected", selected);
+-    chip->style()->unpolish(chip);
+-    chip->style()->polish(chip);
+-    chip->update();
++    chip->parentWidget()->update();
+     button->setChecked(selected);
+ }
+
+@@ -414,12 +491,10 @@ void LeanTitleBar::enableAppTabs() {
      mTitleArea->installEventFilter(this);
      layout->insertWidget(0, mTitleArea, 1);
      layout->removeWidget(mTitle);
@@ -85,10 +254,13 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..d3baf99e0f7a11626406fcb34a4c2b99
 -    mTitle->show();
 +    // The instance name lives on the first tab, not a second caption.
 +    mTitle->hide();
- 
-     mAppTabControls = new QWidget(mTitleArea);
+
+-    mAppTabControls = new QWidget(mTitleArea);
++    mAppTabControls = new AppTabStrip(mTitleArea, mDark);
      mAppTabControls->setAccessibleName(tr("应用标签"));
-@@ -449,11 +449,8 @@ void LeanTitleBar::enableAppTabs() {
+     auto* desktopChip = makeAppTabChip(mAppTabControls);
+     mDesktopTab = addAppTabButton(desktopChip, true);
+@@ -449,11 +524,8 @@ void LeanTitleBar::enableAppTabs() {
              button->installEventFilter(this);
          }
      }
@@ -102,7 +274,15 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..d3baf99e0f7a11626406fcb34a4c2b99
      const int divider = layout->indexOf(mDivider);
      if (divider > 0) {
          if (auto* after = layout->itemAt(divider + 1); after && after->spacerItem()) {
-@@ -626,7 +623,7 @@ void LeanTitleBar::updateAppTabAvailability() {
+@@ -479,6 +551,7 @@ void LeanTitleBar::applyTheme() {
+     mDark = dark;
+     setStyleSheet(themeStyleSheet(tb::palette(mDark)));
+     if (mTitleArea) {
++        static_cast<AppTabStrip*>(mAppTabControls)->setDark(mDark);
+         mAppTabFallback = appTabGlyph(mDark, false);
+         mAppTabsOverflow->setIcon(appTabGlyph(mDark, true));
+         updateIcon();
+@@ -626,7 +699,7 @@ void LeanTitleBar::updateAppTabAvailability() {
          return;
      }
      const bool guestReady = mButtonsEnabled && !mBootCovered;
@@ -111,17 +291,16 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..d3baf99e0f7a11626406fcb34a4c2b99
      mAppTabShortcut->setEnabled(guestReady);
      mAppTabsOverflow->setEnabled(guestReady && mAppTabsEnabled);
      for (auto& item : mAppTabWidgets) {
-@@ -663,21 +660,19 @@ void LeanTitleBar::layoutAppTabs() {
+@@ -663,108 +736,69 @@ void LeanTitleBar::layoutAppTabs() {
      QWidget* focused = QApplication::focusWidget();
      const bool ownedFocus = focused && mAppTabControls->isAncestorOf(focused);
      const int stripHeight = kHeight - kTabTop;
 -    const int minInteractive = kDesktopTabMin +
 -                               (mAppTabs.isEmpty() ? 0 : kTabGap + kOverflowWidth);
 -    const auto nameMetrics = mTitle->fontMetrics();
-+    const auto nameMetrics = mDesktopTab->fontMetrics();
-     const int nameWidth = nameMetrics.horizontalAdvance(mInstanceTitle);
-     const auto tail = numericTail(mInstanceTitle);
-     const int tailWidth = nameMetrics.horizontalAdvance(QStringLiteral("…") + tail);
+-    const int nameWidth = nameMetrics.horizontalAdvance(mInstanceTitle);
+-    const auto tail = numericTail(mInstanceTitle);
+-    const int tailWidth = nameMetrics.horizontalAdvance(QStringLiteral("…") + tail);
 -    const int namePadding = area < 130 ? 2 : kInstanceSidePadding;
 -    const int preferredName = std::min(nameWidth, std::max(kInstanceMin, tailWidth)) +
 -                              2 * namePadding;
@@ -131,72 +310,200 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..d3baf99e0f7a11626406fcb34a4c2b99
 -    // The name is itself a native caption. Keep a visible part of it before
 -    // offering the remaining space to the current task and then other tasks.
 -    const int available = area - nameReserve;
-+    const int textMin = std::min(nameWidth, std::max(kInstanceTextMin, tailWidth));
-+    const int homeMin = std::max(kDesktopTabMin, kTabButtonInsets + textMin);
-+    const int iconChrome = mInstanceIcon.isNull() ? 0
-+            : mDesktopTab->iconSize().width() + kTabIconTextGap;
-+    const int minInteractive = homeMin +
-+                               (mAppTabs.isEmpty() ? 0 : kTabGap + kOverflowWidth);
-+    // Preserve a drag grip whenever space permits; prioritize the first tab
-+    // and app overflow on very narrow windows.
-+    const int available = area - std::clamp(area - minInteractive, 0, kCaptionGrip);
-     const auto minimum = [](const AppTab& tab) {
-         return kAppTabBodyMin + (tab.closeable ? kAppTabCloseWidth : 0);
+-    const auto minimum = [](const AppTab& tab) {
+-        return kAppTabBodyMin + (tab.closeable ? kAppTabCloseWidth : 0);
+-    };
+-    const auto ideal = [&](const AppTab& tab) {
+-        const auto* button = mAppTabWidgets.value(tab.id).activate;
+-        const auto title = tab.title.isEmpty() ? tr("应用") : tab.title;
+-        return std::max(minimum(tab), tabLabelWidth(button, title) +
+-                (tab.closeable ? kAppTabCloseWidth : 0));
++    // Size the tabs like a browser strip: titles never participate in geometry.
++    // Keep a caption drag grip when possible, and keep the active app visible
++    // first when the portrait window cannot fit every tab.
++    const int appCount = static_cast<int>(mAppTabs.size());
++    const int overflowSpace = kTabGap + kOverflowWidth;
++    const int minInteractive = kTabMinWidth + (appCount ? overflowSpace : 0);
++    const int captionBudget = area - std::clamp(area - minInteractive, 0, kCaptionGrip);
++    const auto fitCount = [](int budget) {
++        return std::max(1, (budget + kTabGap) / (kTabMinWidth + kTabGap));
      };
-@@ -691,12 +686,14 @@ void LeanTitleBar::layoutAppTabs() {
-     for (const auto& tab : mAppTabs) {
-         allMinimum += kTabGap + minimum(tab);
-     }
+-    int allMinimum = 0;
+-    for (const auto& tab : mAppTabs) {
+-        allMinimum += kTabGap + minimum(tab);
+-    }
 -    const bool needsOverflow = kDesktopTabMin + allMinimum > available &&
-+    const bool needsOverflow = homeMin + allMinimum > available &&
-                                !mAppTabs.isEmpty();
-     const int tabBudget = std::max(0, available -
-                 (needsOverflow ? kTabGap + kOverflowWidth : 0));
+-                               !mAppTabs.isEmpty();
+-    const int tabBudget = std::max(0, available -
+-                (needsOverflow ? kTabGap + kOverflowWidth : 0));
 -    const int homeIdeal = std::clamp(tabLabelWidth(mDesktopTab, tr("桌面")),
 -                                     kDesktopTabMin, kDesktopTabMax);
-+    const int nameLimit = mAppTabs.isEmpty() ? tabBudget
-+            : std::max(kInstanceTabMax, tabBudget / 2);
-+    const int homeIdeal = std::clamp(kTabButtonInsets + iconChrome + nameWidth,
-+                                     homeMin, std::max(homeMin, nameLimit));
-     const AppTab* active = nullptr;
-     for (const auto& tab : mAppTabs) {
-         if (tab.id == mActiveAppTabId) {
-@@ -704,12 +701,12 @@ void LeanTitleBar::layoutAppTabs() {
-             break;
-         }
-     }
+-    const AppTab* active = nullptr;
+-    for (const auto& tab : mAppTabs) {
+-        if (tab.id == mActiveAppTabId) {
+-            active = &tab;
+-            break;
+-        }
+-    }
 -    // Keep the fixed desktop label when there is room for it and at
 -    // least one app; otherwise preserve the overflow and desktop icons.
-+    // Reserve enough room for the instance's name or identifying suffix
-+    // before fitting the active application and the remaining app tabs.
-     const int appReserve = mAppTabs.isEmpty() ? 0 : needsOverflow
-             ? kTabGap + minimum(active ? *active : mAppTabs.front()) : allMinimum;
-     int homeWidth = std::min(tabBudget, std::clamp(tabBudget - appReserve,
+-    const int appReserve = mAppTabs.isEmpty() ? 0 : needsOverflow
+-            ? kTabGap + minimum(active ? *active : mAppTabs.front()) : allMinimum;
+-    int homeWidth = std::min(tabBudget, std::clamp(tabBudget - appReserve,
 -                                                  kDesktopTabMin, homeIdeal));
-+                                                  homeMin, homeIdeal));
-     int remaining = tabBudget - homeWidth;
+-    int remaining = tabBudget - homeWidth;
++    const bool needsOverflow = appCount + 1 > fitCount(captionBudget);
++    const int tabBudget = std::max(0, captionBudget - (needsOverflow ? overflowSpace : 0));
++    int visibleAppCount = std::min(appCount, fitCount(tabBudget) - 1);
++    int minimumWidth = kTabMinWidth;
++    if (needsOverflow && visibleAppCount == 0 &&
++        tabBudget >= 2 * kTabTightWidth + kTabGap) {
++        // A compact pair is better in a portrait window than hiding the active app.
++        visibleAppCount = 1;
++        minimumWidth = kTabTightWidth;
++    }
++    const int tabGaps = visibleAppCount * kTabGap;
++    const int count = visibleAppCount + 1;
++    const int gutter = std::clamp((tabBudget - tabGaps - count * minimumWidth) / 2,
++                                  0, kTabFootWidth);
      QSet<QString> visible;
-     const auto tryShow = [&](const AppTab& tab) {
-@@ -762,7 +759,14 @@ void LeanTitleBar::layoutAppTabs() {
+-    const auto tryShow = [&](const AppTab& tab) {
+-        if (!visible.contains(tab.id) && remaining >= kTabGap + minimum(tab)) {
+-            remaining -= kTabGap + minimum(tab);
+-            visible.insert(tab.id);
++    if (visibleAppCount > 0) {
++        for (const auto& tab : mAppTabs) {
++            if (tab.id == mActiveAppTabId) {
++                visible.insert(tab.id);
++                break;
++            }
+         }
+-    };
+-    if (active) {
+-        tryShow(*active);
+-    }
+-    for (const auto& tab : mAppTabs) {
+-        tryShow(tab);
+-    }
+-
+-    // Give every visible app its full natural width whenever it fits. When
+-    // space is tight, share the extra pixels, redistributing anything that
+-    // short titles do not need to the other tabs regardless of tab order.
+-    QList<std::pair<int, QString>> extraWidths;
+-    int allExtra = 0;
+-    for (const auto& tab : mAppTabs) {
+-        if (visible.contains(tab.id)) {
+-            const int extra = ideal(tab) - minimum(tab);
+-            extraWidths.push_back({extra, tab.id});
+-            allExtra += extra;
++        for (const auto& tab : mAppTabs) {
++            if (visible.size() >= visibleAppCount) {
++                break;
++            }
++            visible.insert(tab.id);
+         }
+     }
+-    const int homeExtra = std::min(homeIdeal - homeWidth,
+-                                   std::max(0, remaining - allExtra));
+-    homeWidth += homeExtra;
+-    remaining -= homeExtra;
+-    // Home, app and overflow boundaries get the same breathing room. Only
+-    // spend pixels left over after visible labels and close buttons fit.
+-    const int boundaries = static_cast<int>(visible.size()) + (needsOverflow ? 1 : 0);
+-    const int extraGap = boundaries == 0 ? 0 : std::min(kPreferredTabGap - kTabGap,
+-            std::max(0, remaining - allExtra) / boundaries);
+-    const int gap = kTabGap + extraGap;
+-    remaining -= extraGap * boundaries;
+-    std::stable_sort(extraWidths.begin(), extraWidths.end(),
+-                     [](const auto& a, const auto& b) { return a.first < b.first; });
+-    QHash<QString, int> appExtra;
+-    int visibleRemaining = static_cast<int>(extraWidths.size());
+-    for (const auto& [desired, id] : extraWidths) {
+-        const int given = std::min(desired, remaining / visibleRemaining);
+-        appExtra.insert(id, given);
+-        remaining -= given;
+-        --visibleRemaining;
+-    }
+-
++    // All visible tabs share an identical width (including the instance).
++    // At maximum width, leave the remaining strip empty for window dragging.
++    const int tabWidth = std::min(kTabPreferredWidth,
++            (tabBudget - tabGaps - 2 * gutter) / count);
      QWidget* desktopChip = mDesktopTab->parentWidget();
-     desktopChip->setGeometry(0, 0, homeWidth, stripHeight);
-     mDesktopTab->setGeometry(0, 0, homeWidth, stripHeight);
+-    desktopChip->setGeometry(0, 0, homeWidth, stripHeight);
+-    mDesktopTab->setGeometry(0, 0, homeWidth, stripHeight);
 -    setTabLabel(mDesktopTab, tr("桌面"), homeWidth);
-+    // On a narrow caption, the instance name is more useful than the icon.
-+    const auto icon = homeWidth >= homeMin + iconChrome ? mInstanceIcon : QIcon();
+-    desktopChip->setVisible(homeWidth > 0);
+-    int x = homeWidth;
++    desktopChip->setGeometry(gutter, 0, tabWidth, stripHeight);
++    mDesktopTab->setGeometry(0, 0, tabWidth, stripHeight);
++    // On a narrow caption, retain room for the name's identifying suffix.
++    const bool compact = tabWidth < kTabMinWidth;
++    if (mDesktopTab->property("leanAppCompact").toBool() != compact) {
++        mDesktopTab->setProperty("leanAppCompact", compact);
++        mDesktopTab->style()->unpolish(mDesktopTab);
++        mDesktopTab->style()->polish(mDesktopTab);
++    }
++    const auto icon = !compact ? mInstanceIcon : QIcon();
 +    if (mDesktopTab->icon().cacheKey() != icon.cacheKey()) {
 +        mDesktopTab->setIcon(icon);
 +    }
-+    const auto name = shownInstanceName(nameMetrics, mInstanceTitle,
-+            std::max(0, homeWidth - tabLabelChrome(mDesktopTab)));
++    const auto name = shownInstanceName(mDesktopTab->fontMetrics(), mInstanceTitle,
++            std::max(0, tabWidth - tabLabelChrome(mDesktopTab)));
 +    mDesktopTab->setText(literalMenuText(name));
-     desktopChip->setVisible(homeWidth > 0);
-     int x = homeWidth;
++    desktopChip->setVisible(tabWidth > 0);
++    int x = gutter + tabWidth;
++    bool previousSelected = mActiveAppTabId.isEmpty();
      mOverflowAppTabs.clear();
-@@ -799,13 +803,6 @@ void LeanTitleBar::layoutAppTabs() {
+     for (const auto& tab : mAppTabs) {
+         auto& item = mAppTabWidgets[tab.id];
+@@ -773,23 +807,31 @@ void LeanTitleBar::layoutAppTabs() {
+             mOverflowAppTabs.push_back(tab.id);
+             continue;
+         }
+-        const int tabWidth = minimum(tab) + appExtra.value(tab.id);
+-        const int closeWidth = tab.closeable ? kAppTabCloseWidth : 0;
+-        const int bodyWidth = tabWidth - closeWidth;
+-        x += gap;
++        const bool selected = tab.id == mActiveAppTabId;
++        const int closeX = tabWidth - kAppTabCloseWidth - kAppTabCloseInset;
++        x += kTabGap;
+         item.chip->setGeometry(x, 0, tabWidth, stripHeight);
+-        item.activate->setGeometry(0, 0, bodyWidth, stripHeight);
+-        item.close->setGeometry(bodyWidth, 0, closeWidth, stripHeight);
+-        setTabLabel(item.activate, tab.title.isEmpty() ? tr("应用") : tab.title,
+-                    bodyWidth);
++        if (item.activate->property("leanAppCompact").toBool() != compact) {
++            item.activate->setProperty("leanAppCompact", compact);
++            item.activate->style()->unpolish(item.activate);
++            item.activate->style()->polish(item.activate);
++        }
++        item.activate->setGeometry(0, 0, closeX, stripHeight);
++        item.close->setGeometry(closeX, 3, kAppTabCloseWidth, stripHeight - 6);
++        setTabLabel(item.activate, tab.title.isEmpty() ? tr("应用") : tab.title, closeX);
++        auto* separator = item.chip->findChild<QFrame*>(QStringLiteral("leanTabSeparator"));
++        separator->setGeometry(0, (stripHeight - 14) / 2, 1, 14);
++        separator->setVisible(!selected && !previousSelected);
++        separator->raise();
+         item.chip->show();
++        previousSelected = selected;
+         x += tabWidth;
+     }
+     const bool showOverflow = !mOverflowAppTabs.isEmpty() &&
+-                              available >= kOverflowWidth;
++                              captionBudget >= kOverflowWidth;
+     if (showOverflow) {
+         if (x > 0) {
+-            x += gap;
++            x += kTabGap;
+         }
+         mAppTabsOverflow->setGeometry(x, 0, kOverflowWidth, stripHeight);
+         x += kOverflowWidth;
+@@ -798,14 +840,8 @@ void LeanTitleBar::layoutAppTabs() {
+     if (!showOverflow) {
          mAppTabsMenu->hide();
      }
-     mAppTabControls->setGeometry(0, kTabTop, x, stripHeight);
+-    mAppTabControls->setGeometry(0, kTabTop, x, stripHeight);
 -    const int titleLeft = std::min(area, x + namePadding);
 -    const int titleWidth = std::max(0, area - titleLeft - namePadding);
 -    mTitle->setGeometry(titleLeft, 0, titleWidth, kHeight);
@@ -204,10 +511,12 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..d3baf99e0f7a11626406fcb34a4c2b99
 -    mTitle->setText(shown);
 -    mTitle->setToolTip(shown == mInstanceTitle ? QString()
 -                                             : appTabToolTip(mInstanceTitle));
++    mAppTabControls->setGeometry(0, kTabTop, x + gutter, stripHeight);
++    mAppTabControls->update();
      updateAppTabAvailability();
      if (ownedFocus && (!focused->isVisibleTo(this) || !focused->isEnabled())) {
          focusAppTabs();
-@@ -1109,13 +1106,12 @@ void LeanTitleBar::updateTitle() {
+@@ -1109,13 +1145,12 @@ void LeanTitleBar::updateTitle() {
          return;
      }
      mInstanceTitle = mWindow->windowTitle();
@@ -225,8 +534,8 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..d3baf99e0f7a11626406fcb34a4c2b99
 +            QStringLiteral("%1 (%2)").arg(mInstanceTitle, QLatin1String(kAppTabsShortcut))));
      layoutAppTabs();
  }
- 
-@@ -1132,6 +1128,6 @@ void LeanTitleBar::updateIcon() {
+
+@@ -1132,6 +1167,6 @@ void LeanTitleBar::updateIcon() {
      if (icon.isNull()) {
          icon = QIcon(QLatin1String(tb::palette(mDark).iconSet) + QStringLiteral("home"));
      }
@@ -250,6 +559,3 @@ index a785ce89ffb95511003717ac92f7539db2fb7196..994e5a5e5e6024b544cdae7635684e79
      QPushButton* mKeymap = nullptr;
      QPushButton* mVolume = nullptr;
      bool mVolumeAvailable = true;
--- 
-2.56.1.windows.2
-
