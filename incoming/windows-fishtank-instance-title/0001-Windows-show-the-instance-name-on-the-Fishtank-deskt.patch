@@ -1,0 +1,265 @@
+From 33bab0ab9a854dfdd4f2c8c8088f895928302f5f Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 19:58:46 +0100
+Subject: [PATCH] Windows: show the instance name on the Fishtank desktop tab
+
+Refs ModAVD/ModAVD#668
+---
+ .../fishtank/app-tabs/fishtank-app-tabs.cpp   | 13 +++-
+ .../android/skin/qt/emulator-qt-window.cpp    | 11 +++-
+ .../src/android/skin/qt/emulator-qt-window.h  |  2 +
+ .../src/android/skin/qt/lean-title-bar.cpp    | 64 ++++++++-----------
+ .../src/android/skin/qt/lean-title-bar.h      |  2 +-
+ 5 files changed, 52 insertions(+), 40 deletions(-)
+
+diff --git a/android/android-ui/apps/fishtank/app-tabs/fishtank-app-tabs.cpp b/android/android-ui/apps/fishtank/app-tabs/fishtank-app-tabs.cpp
+index da0d0a4de..8645a9b83 100644
+--- a/android/android-ui/apps/fishtank/app-tabs/fishtank-app-tabs.cpp
++++ b/android/android-ui/apps/fishtank/app-tabs/fishtank-app-tabs.cpp
+@@ -27,7 +27,18 @@ void installAppTabs(EmulatorQtWindow& window,
+     if (!bar) {
+         return;
+     }
+-    bar->enableAppTabs();
++    // The Manager supplies this only to Fishtank. Do not use the internal
++    // AVD name as display text when an older Manager has no title to send.
++    auto name = qEnvironmentVariable("MODAVD_FISHTANK_INSTANCE_TITLE").trimmed();
++    if (name.isEmpty()) {
++        bool ok = false;
++        const int index = qEnvironmentVariableIntValue("MODAVD_INSTANCE_INDEX", &ok);
++        name = ok && index >= 0
++                ? QCoreApplication::translate("LeanTitleBar", "实例 %1").arg(index)
++                : QStringLiteral("Android");
++    }
++    window.setFishtankInstanceTitle(name);
++    bar->enableAppTabs(name);
+ 
+     const auto endpoint = modavd_app_tasks::managedEndpoint(
+             QByteArray::fromStdString(requestedConsole),
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 37a0d970c..24ae3cd39 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -1757,6 +1757,12 @@ bool EmulatorQtWindow::isReleaseMouseShortcut(SkinEventType type,
+         event.modifiers() == Qt::ControlModifier && type == kEventKeyDown;
+ }
+ 
++void EmulatorQtWindow::setFishtankInstanceTitle(const QString& title) {
++    mFishtankInstanceTitleSet = true;
++    mBaseWindowTitle = title;
++    updateWindowTitle();
++}
++
+ void EmulatorQtWindow::updateWindowTitle() {
+     if (mBaseWindowTitle.isEmpty()) {
+         mBaseWindowTitle = mContainer.windowTitle();
+@@ -3127,7 +3133,10 @@ void EmulatorQtWindow::slot_setWindowIcon(const unsigned char* data,
+ void EmulatorQtWindow::slot_setWindowTitle(QString title,
+                                            QSemaphore* semaphore) {
+     QSemaphoreReleaser semReleaser(semaphore);
+-    mBaseWindowTitle = title;
++    // A later backend title can still arrive with the on-disk AVD ID.
++    if (!mFishtankInstanceTitleSet) {
++        mBaseWindowTitle = title;
++    }
+     updateWindowTitle();
+ 
+     (*mAdbInterface)->setSerialNumberPort(
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 830cb6182..dd30eb821 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -321,6 +321,7 @@ public:
+     void handleKeyEvent(SkinEventType type, const QKeyEvent& event);
+ 
+     void setHostImeTransport(std::unique_ptr<HostImeTransport> transport);
++    void setFishtankInstanceTitle(const QString& title);
+ 
+     // Host IME text mode: while the guest input method (ModAVD Host Input)
+     // reports an editable text field, typed text and composition from the
+@@ -877,6 +878,7 @@ private:
+     bool mWindowIsMinimized = false;
+     bool mRelativeMouseCoordMode = true;
+     QString mBaseWindowTitle;
++    bool mFishtankInstanceTitleSet = false;
+ 
+ #ifdef __APPLE__
+     // See grabMouse/releaseMouse.
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+index b6cdee0cf..82e31e295 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+@@ -17,6 +17,7 @@
+ #include <QApplication>
+ #include <QCursor>
+ #include <QEvent>
++#include <QFont>
+ #include <QFontMetrics>
+ #include <QFrame>
+ #include <QGuiApplication>
+@@ -90,6 +91,7 @@ QString themeStyleSheet(const tb::Palette& p) {
+                    "#leanTitleBar QPushButton#leanAppTabClose:hover { background: rgba(128,128,128,45); }"
+                    "#leanTitleBar QPushButton#leanAppTabClose:pressed { background: rgba(128,128,128,75); }"
+                    "#leanTitleBar QPushButton[leanAppControl=\"true\"]:disabled { color: %5; }"
++                   "#leanTitleBar #leanDesktopTab:disabled { color: %2; }"
+                    "#leanTitleBar QPushButton[leanAppControl=\"true\"]:focus { border-color: %2; }"
+                    "#leanTitleBar QPushButton[leanAppIconOnly=\"true\"] { padding: 0; text-align: center; }")
+             .arg(QLatin1String(p.background), QLatin1String(p.text),
+@@ -177,8 +179,6 @@ constexpr int kTabButtonInsets = 8;  // 3px padding plus 1px border on both side
+ constexpr int kTabIconTextGap = 4;  // QPushButton icon-to-text spacing
+ constexpr int kOverflowWidth = 21;
+ constexpr int kCaptionGrip = 18;
+-constexpr int kInstanceSidePadding = 6;
+-constexpr int kInstanceMin = 54;
+ 
+ QString numericTail(const QString& name) {
+     static const QRegularExpression digitsAtEnd(QStringLiteral(R"([0-9]+\z)"));
+@@ -400,7 +400,7 @@ LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown, bool keymapShown)
+             this, [this] { applyTheme(); });
+ }
+ 
+-void LeanTitleBar::enableAppTabs() {
++void LeanTitleBar::enableAppTabs(const QString& instanceTitle) {
+     if (mTitleArea) {
+         return;
+     }
+@@ -414,16 +414,19 @@ void LeanTitleBar::enableAppTabs() {
+     mTitleArea->installEventFilter(this);
+     layout->insertWidget(0, mTitleArea, 1);
+     layout->removeWidget(mTitle);
+-    mTitle->setParent(mTitleArea);
+-    mTitle->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+-    mTitle->setObjectName(QStringLiteral("leanInstanceName"));
+-    mTitle->show();
++    mTitle->clear();
++    mTitle->hide();
++    mInstanceTitle = instanceTitle;
+ 
+     mAppTabControls = new QWidget(mTitleArea);
+     mAppTabControls->setAccessibleName(tr("应用标签"));
+     auto* desktopChip = makeAppTabChip(mAppTabControls);
+     mDesktopTab = addAppTabButton(desktopChip, true);
+     mDesktopTab->setObjectName(QStringLiteral("leanDesktopTab"));
++    auto desktopFont = mDesktopTab->font();
++    desktopFont.setPixelSize(16);
++    desktopFont.setWeight(QFont::DemiBold);
++    mDesktopTab->setFont(desktopFont);
+     connect(mDesktopTab, &QPushButton::clicked, this,
+             [this] { activateAppTab({}); });
+ 
+@@ -450,8 +453,8 @@ void LeanTitleBar::enableAppTabs() {
+         }
+     }
+     // The fixed desktop control uses the existing Home mapping.
+-    // Desktop already replaces the Home control, and the visible instance
+-    // name separates the strip from window controls without a divider.
++    // Desktop replaces the Home control. The blank native caption grip
++    // separates the strip from the window controls without a divider.
+     mDesktopAvailable = !mHome->isHidden();
+     mHome->hide();
+     const int divider = layout->indexOf(mDivider);
+@@ -663,21 +666,17 @@ void LeanTitleBar::layoutAppTabs() {
+     QWidget* focused = QApplication::focusWidget();
+     const bool ownedFocus = focused && mAppTabControls->isAncestorOf(focused);
+     const int stripHeight = kHeight - kTabTop;
+-    const int minInteractive = kDesktopTabMin +
+-                               (mAppTabs.isEmpty() ? 0 : kTabGap + kOverflowWidth);
+-    const auto nameMetrics = mTitle->fontMetrics();
+-    const int nameWidth = nameMetrics.horizontalAdvance(mInstanceTitle);
++    const auto nameMetrics = mDesktopTab->fontMetrics();
++    const int homeIdeal = std::clamp(tabLabelWidth(mDesktopTab, mInstanceTitle),
++                                     kDesktopTabMin, kDesktopTabMax);
+     const auto tail = numericTail(mInstanceTitle);
+-    const int tailWidth = nameMetrics.horizontalAdvance(QStringLiteral("…") + tail);
+-    const int namePadding = area < 130 ? 2 : kInstanceSidePadding;
+-    const int preferredName = std::min(nameWidth, std::max(kInstanceMin, tailWidth)) +
+-                              2 * namePadding;
+-    const int nameReserve = nameWidth > 0
+-            ? std::min(std::max(0, area - minInteractive), preferredName)
+-            : std::clamp(area - minInteractive, 0, kCaptionGrip);
+-    // The name is itself a native caption. Keep a visible part of it before
+-    // offering the remaining space to the current task and then other tasks.
+-    const int available = area - nameReserve;
++    const int homeMin = std::clamp(tabLabelChrome(mDesktopTab) +
++            nameMetrics.horizontalAdvance(QStringLiteral("…") + tail),
++            kDesktopTabMin, homeIdeal);
++    const int minInteractive = homeMin +
++                               (mAppTabs.isEmpty() ? 0 : kTabGap + kOverflowWidth);
++    const int grip = std::clamp(area - minInteractive, 0, kCaptionGrip);
++    const int available = area - grip;
+     const auto minimum = [](const AppTab& tab) {
+         return kAppTabBodyMin + (tab.closeable ? kAppTabCloseWidth : 0);
+     };
+@@ -691,12 +690,10 @@ void LeanTitleBar::layoutAppTabs() {
+     for (const auto& tab : mAppTabs) {
+         allMinimum += kTabGap + minimum(tab);
+     }
+-    const bool needsOverflow = kDesktopTabMin + allMinimum > available &&
++    const bool needsOverflow = homeMin + allMinimum > available &&
+                                !mAppTabs.isEmpty();
+     const int tabBudget = std::max(0, available -
+                 (needsOverflow ? kTabGap + kOverflowWidth : 0));
+-    const int homeIdeal = std::clamp(tabLabelWidth(mDesktopTab, tr("桌面")),
+-                                     kDesktopTabMin, kDesktopTabMax);
+     const AppTab* active = nullptr;
+     for (const auto& tab : mAppTabs) {
+         if (tab.id == mActiveAppTabId) {
+@@ -709,7 +706,7 @@ void LeanTitleBar::layoutAppTabs() {
+     const int appReserve = mAppTabs.isEmpty() ? 0 : needsOverflow
+             ? kTabGap + minimum(active ? *active : mAppTabs.front()) : allMinimum;
+     int homeWidth = std::min(tabBudget, std::clamp(tabBudget - appReserve,
+-                                                  kDesktopTabMin, homeIdeal));
++                                                  homeMin, homeIdeal));
+     int remaining = tabBudget - homeWidth;
+     QSet<QString> visible;
+     const auto tryShow = [&](const AppTab& tab) {
+@@ -762,7 +759,9 @@ void LeanTitleBar::layoutAppTabs() {
+     QWidget* desktopChip = mDesktopTab->parentWidget();
+     desktopChip->setGeometry(0, 0, homeWidth, stripHeight);
+     mDesktopTab->setGeometry(0, 0, homeWidth, stripHeight);
+-    setTabLabel(mDesktopTab, tr("桌面"), homeWidth);
++    mDesktopTab->setText(literalMenuText(shownInstanceName(
++            nameMetrics, mInstanceTitle,
++            std::max(0, homeWidth - tabLabelChrome(mDesktopTab)))));
+     desktopChip->setVisible(homeWidth > 0);
+     int x = homeWidth;
+     mOverflowAppTabs.clear();
+@@ -799,13 +798,6 @@ void LeanTitleBar::layoutAppTabs() {
+         mAppTabsMenu->hide();
+     }
+     mAppTabControls->setGeometry(0, kTabTop, x, stripHeight);
+-    const int titleLeft = std::min(area, x + namePadding);
+-    const int titleWidth = std::max(0, area - titleLeft - namePadding);
+-    mTitle->setGeometry(titleLeft, 0, titleWidth, kHeight);
+-    const auto shown = shownInstanceName(nameMetrics, mInstanceTitle, titleWidth);
+-    mTitle->setText(shown);
+-    mTitle->setToolTip(shown == mInstanceTitle ? QString()
+-                                             : appTabToolTip(mInstanceTitle));
+     updateAppTabAvailability();
+     if (ownedFocus && (!focused->isVisibleTo(this) || !focused->isEnabled())) {
+         focusAppTabs();
+@@ -1108,8 +1100,6 @@ void LeanTitleBar::updateTitle() {
+         mTitle->setToolTip(shown == title ? QString() : title);
+         return;
+     }
+-    mInstanceTitle = mWindow->windowTitle();
+-    mTitle->setAccessibleName(mInstanceTitle);
+     const auto& deviceTitle = mInstanceTitle;
+     const auto name = deviceTitle.isEmpty()
+             ? tr("桌面") : tr("桌面：%1").arg(deviceTitle);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+index a785ce89f..48ee93d2e 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+@@ -61,7 +61,7 @@ public:
+ 
+     // Only the Fishtank entry point opts in. Without this, keep the original
+     // instance title and native caption, with no tab controls or shortcuts.
+-    void enableAppTabs();
++    void enableAppTabs(const QString& instanceTitle);
+ 
+     // Task IDs are opaque and specific to this emulator instance. An empty
+     // active ID selects the fixed Android Home tab; an unmatched ID selects
+-- 
+2.54.0.windows.1
+
