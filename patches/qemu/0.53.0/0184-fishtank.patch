@@ -1,0 +1,42 @@
+From 713fd0e8db0a48825efd877d60232a33661af435 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Mon, 14 Dec 2026 19:07:02 +0100
+Subject: [PATCH 184/193] =?UTF-8?q?fishtank:=20=E6=96=B0=E5=BC=80=E7=AA=97?=
+ =?UTF-8?q?=E5=8F=A3=E6=97=B6=E6=8C=89=E7=AA=97=E5=8F=A3=E8=A6=81=E5=87=BA?=
+ =?UTF-8?q?=E7=8E=B0=E7=9A=84=E9=82=A3=E5=9D=97=E5=B1=8F=E5=B9=95=E7=9A=84?=
+ =?UTF-8?q?=E5=AF=86=E5=BA=A6=E7=AE=97=E5=88=9D=E5=A7=8B=E5=A4=A7=E5=B0=8F?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+上一个提交让 fishtank 初始窗口按客体像素 1:1（缩放取 1/devicePixelRatio）。但开窗时 skin_window_create 问的 devicePixelRatio 来自 slot_getDevicePixelRatio，窗口那时还没显示、没有 QWindow，答的是主屏的密度；窗口保存的位置在另一块不同密度的屏上时（emulator-user.ini 里的 window.x/y），窗口出现在那块屏上，大小却是按主屏算的：实测主屏 100%、副屏 150%，窗口落在副屏上，日志里 device pixel ratio 1.00，画面区 1920x1080 物理像素（客体 1280x720 放大 1.5 倍），不是 1280x720。
+
+改成：fishtank（-grpc-ui）第一次显示之前，也像竖屏启动那样取窗口保存位置所在的屏幕的密度。经典窗口不带 -grpc-ui，走原来的分支，行为不变。
+
+Refs ModAVD/ModAVD#576
+
+Test: 主屏 2560x1440（100%）加副屏 2560x1600（150%）的机器上，emulator-user.ini 的 window.x 改到副屏后新开 nx-test 窗口，画面区 1280x720 物理像素，PrintWindow 截图与 adb screencap 逐像素对比；window.x 在主屏时仍是 1280x720；经典 dev-a 不受影响。
+
+Change-Id: I8d2f6a1c4b7e39050a1b2c3d4e5f60718293a4b
+---
+ .../aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp  | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index f05303300..b34da31ed 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -2651,7 +2651,12 @@ void EmulatorQtWindow::slot_getDevicePixelRatio(double* out_dpr,
+     QScreen* screen = handle ? handle->screen() : window()->screen();
+     // The skin asks before showing the window. Use the same display for
+     // its first pixel conversion as for the saved portrait frame.
+-    if (startsInPortrait()) {
++    // The standalone window (fishtank) opens one guest pixel on one screen
++    // pixel, which needs the ratio of the screen it will be on, the one its
++    // saved position is on, not the primary one (ModAVD#576).
++    if (startsInPortrait() ||
++        (mFirstShowWindowCall &&
++         getConsoleAgents()->settings->android_cmdLineOptions()->grpc_ui)) {
+         if (auto* saved = QGuiApplication::screenAt(savedWindowPosition())) {
+             screen = saved;
+         }

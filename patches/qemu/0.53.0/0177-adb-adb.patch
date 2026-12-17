@@ -1,0 +1,352 @@
+From 8d85b3b435557c735445c687689eb7dc8688497b Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 16:19:23 +0100
+Subject: [PATCH 177/193] =?UTF-8?q?adb:=20=E5=85=B3=E6=9C=BA=E8=B7=AF?=
+ =?UTF-8?q?=E5=BE=84=E6=98=BE=E5=BC=8F=E6=8C=87=E5=AE=9A=20adb=20=E6=9C=8D?=
+ =?UTF-8?q?=E5=8A=A1=E5=99=A8=E7=AB=AF=E5=8F=A3?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+decoupled 客户端模式下关机路径的 adb 调用只靠继承的 ANDROID_ADB_SERVER_PORT，没设时 adb 会去连默认的 5037。
+
+新增 -adb-server-port <port>，没给时读 ANDROID_ADB_SERVER_PORT。每处关机 adb 调用都加上 -P <port>；两个都没有时不去连 5037，跳过这些 adb 步骤并打一行日志。窗口和引擎同进程时（没有 -fishtank）不加参数、行为不变。
+
+Refs ModAVD/ModAVD#576
+---
+ .../android/skin/qt/emulator-qt-window.cpp    | 50 ++++++++++++++++-
+ .../include/android/safe-shutdown.h           | 10 ++++
+ .../src/android/safe-shutdown.cpp             | 56 +++++++++++++++++--
+ .../test/android/safe-shutdown_unittest.cpp   | 34 +++++++++++
+ .../cmdline/include/android/cmdline-options.h |  2 +
+ android/emu/cmdline/src/android/help.c        |  9 +++
+ 6 files changed, 154 insertions(+), 7 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index d7db03510..fcb6839a6 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -142,6 +142,7 @@
+ #include <chrono>
+ #include <cmath>
+ #include <condition_variable>
++#include <cstdlib>
+ #include <mutex>
+ #include <string>
+ #include <string_view>
+@@ -183,6 +184,39 @@ using android::emulation::ModavdImePipe;
+ constexpr int kEngineExitPollMs = 500;
+ constexpr int kEngineDownPollsToQuit = 10;  // 5 seconds
+ 
++// Whether this window is a decoupled client: the engine runs in another
++// process, with its own adb server.
++static bool isDecoupledClient() {
++    const auto* opts = getConsoleAgents()->settings->android_cmdLineOptions();
++    return opts->fishtank && opts->fishtank[0];
++}
++
++static int parseAdbServerPort(const char* value) {
++    if (!value || !*value) {
++        return -1;
++    }
++    char* end = nullptr;
++    const long port = strtol(value, &end, 0);
++    if (end == value || *end != '\0' || port <= 0 || port >= 65536) {
++        dwarning("Ignoring invalid adb server port: %s", value);
++        return -1;
++    }
++    return static_cast<int>(port);
++}
++
++// The adb server port for this window's adb commands in decoupled client
++// mode: -adb-server-port, else ANDROID_ADB_SERVER_PORT. -1 when neither names
++// one: adb must not fall back to 5037.
++static int decoupledAdbServerPort() {
++    const auto* opts = getConsoleAgents()->settings->android_cmdLineOptions();
++    int port = parseAdbServerPort(opts->adb_server_port);
++    if (port <= 0) {
++        port = parseAdbServerPort(
++                System::get()->envGet("ANDROID_ADB_SERVER_PORT").c_str());
++    }
++    return port;
++}
++
+ // What the safe shutdown (android/safe-shutdown.h) needs from the window. The
+ // shutdown runs on the UI thread; its adb commands complete on the
+ // AdbInterface looper and come back through a queued call.
+@@ -865,6 +899,10 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+             },
+             [this] {
+                 auto actions = android::emulatorSafeShutdownActions();
++                if (isDecoupledClient()) {
++                    const int adbPort = decoupledAdbServerPort();
++                    actions.adbServerPort = [adbPort] { return adbPort; };
++                }
+                 // The display rotation the rotate button set would be the
+                 // next boot's start (ModAVD#225): put it back first.
+                 actions.beforeSync = [this] {
+@@ -5307,9 +5345,19 @@ void EmulatorQtWindow::runAdbShellPowerDownAndQuit() {
+         return;
+     }
+     mStartedAdbStopProcess = true;
++    std::vector<std::string> args = {"shell", "stop"};
++    if (isDecoupledClient()) {
++        const int port = decoupledAdbServerPort();
++        if (port <= 0) {
++            dinfo("No adb server port; skipping 'adb shell stop'");
++            queueQuitEvent();
++            return;
++        }
++        args.insert(args.begin(), {"-P", std::to_string(port)});
++    }
+     (*mAdbInterface)
+             ->runAdbCommand(
+-                    {"shell", "stop"},
++                    args,
+                     [this](const android::emulation::
+                                    OptionalAdbCommandResult&) {
+                         queueQuitEvent();
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/safe-shutdown.h b/android/android-ui/modules/aemu-ui-window/include/android/safe-shutdown.h
+index b6566f54e..58927e003 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/safe-shutdown.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/safe-shutdown.h
+@@ -82,6 +82,11 @@ public:
+         // Makes the adb server know the instance again, in case the server
+         // was restarted since boot.
+         std::function<void()> registerWithAdbServer;
++        // The adb server port to pass to adb with -P. Unset when the window
++        // and the engine share a process: adb's own default is right there.
++        // In decoupled client mode it returns -1 when no port was given, and
++        // the adb steps are then skipped rather than let adb use 5037.
++        std::function<int()> adbServerPort;
+         // Guest shell words to run just before the first sync, in the same
+         // shell (ModAVD#225: putting the display rotation back); none when
+         // empty or not set.
+@@ -130,12 +135,17 @@ private:
+     void requestGuestPowerOff();
+     void requestInitPowerOff();
+     void startSync();
++    // Adds -P <port> to an adb command. Returns false when this is a
++    // decoupled client without a port: the command must not run, or adb
++    // would fall back to 5037.
++    bool prepareAdbCommand(std::vector<std::string>* args);
+ 
+     const std::string mName;
+     Host* const mHost;
+     const std::function<emulation::AdbInterface*()> mAdb;
+     const Actions mActions;
+     State mState = State::Idle;
++    bool mAdbPortWarned = false;
+     // What the adb callbacks hold on to: they may complete after this object
+     // is gone.
+     const std::shared_ptr<Shared> mShared;
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/safe-shutdown.cpp b/android/android-ui/modules/aemu-ui-window/src/android/safe-shutdown.cpp
+index 45cb69628..58c7cef9a 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/safe-shutdown.cpp
++++ b/android/android-ui/modules/aemu-ui-window/src/android/safe-shutdown.cpp
+@@ -126,6 +126,25 @@ void SafeShutdown::detach() {
+     mShared->owner = nullptr;
+ }
+ 
++bool SafeShutdown::prepareAdbCommand(std::vector<std::string>* args) {
++    if (!mActions.adbServerPort) {
++        // The window and the engine share a process: adb's own default.
++        return true;
++    }
++    const int port = mActions.adbServerPort();
++    if (port <= 0) {
++        if (!mAdbPortWarned) {
++            mAdbPortWarned = true;
++            dinfo("%s: no adb server port (-adb-server-port or "
++                  "ANDROID_ADB_SERVER_PORT); skipping the guest sync and "
++                  "shutdown", mName.c_str());
++        }
++        return false;
++    }
++    args->insert(args->begin(), {"-P", std::to_string(port)});
++    return true;
++}
++
+ void SafeShutdown::start() {
+     if (mState != State::Idle) {
+         return;
+@@ -170,6 +189,10 @@ void SafeShutdown::start() {
+                       {"sync", "&&", "getprop", "sys.boot_completed", "0"});
+     std::vector<std::string> args = {"wait-for-device", "shell",
+                                     shellCommand(guestWords)};
++    if (!prepareAdbCommand(&args)) {
++        forceQuit();
++        return;
++    }
+     const auto shared = mShared;
+     shared->syncStarted();
+     auto command = adb->runAdbCommand(
+@@ -222,9 +245,15 @@ void SafeShutdown::requestGuestPowerOff() {
+         return;
+     }
+     const auto shared = mShared;
++    std::vector<std::string> args = {
++            "wait-for-device", "shell",
++            shellCommand({"svc", "power", "shutdown"})};
++    if (!prepareAdbCommand(&args)) {
++        forceQuit();
++        return;
++    }
+     auto command = adb->runAdbCommand(
+-            {"wait-for-device", "shell",
+-             shellCommand({"svc", "power", "shutdown"})},
++            args,
+             [shared](const OptionalAdbCommandResult& result) {
+                 const bool timedOut = !result;
+                 const std::string output = firstOutputLine(result);
+@@ -262,9 +291,15 @@ void SafeShutdown::requestInitPowerOff() {
+         return;
+     }
+     const auto shared = mShared;
++    std::vector<std::string> args = {
++            "wait-for-device", "shell",
++            shellCommand({"su", "0", "setprop", "sys.powerctl", "shutdown"})};
++    if (!prepareAdbCommand(&args)) {
++        forceQuit();
++        return;
++    }
+     auto command = adb->runAdbCommand(
+-            {"wait-for-device", "shell",
+-             shellCommand({"su", "0", "setprop", "sys.powerctl", "shutdown"})},
++            args,
+             [shared](const OptionalAdbCommandResult& result) {
+                 const bool success = result && result->exit_code == 0;
+                 Shared::post(shared, [success](SafeShutdown& self) {
+@@ -302,10 +337,15 @@ void SafeShutdown::startSync() {
+     }
+ 
+     mActions.registerWithAdbServer();
++    std::vector<std::string> args = {"wait-for-device", "shell", "sync"};
++    if (!prepareAdbCommand(&args)) {
++        forceQuit();
++        return;
++    }
+     const auto shared = mShared;
+     shared->syncStarted();
+     auto command = adb->runAdbCommand(
+-            {"wait-for-device", "shell", "sync"},
++            args,
+             [shared](const OptionalAdbCommandResult& result) {
+                 shared->syncFinished();
+                 const bool success = result && result->exit_code == 0;
+@@ -376,11 +416,15 @@ void SafeShutdown::syncForSessionEnd() {
+     }
+     dinfo("%s: syncing the guest once more as Windows ends the session",
+           mName.c_str());
++    std::vector<std::string> args = {"shell", "sync"};
++    if (!prepareAdbCommand(&args)) {
++        return;
++    }
+     const auto shared = mShared;
+     const std::string name = mName;
+     shared->syncStarted();
+     auto command = adb->runAdbCommand(
+-            {"shell", "sync"},
++            args,
+             [shared, name](const OptionalAdbCommandResult& result) {
+                 shared->syncFinished();
+                 if (!result || result->exit_code != 0) {
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/safe-shutdown_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/safe-shutdown_unittest.cpp
+index b0a7e32d4..1755e6529 100644
+--- a/android/android-ui/modules/aemu-ui-window/test/android/safe-shutdown_unittest.cpp
++++ b/android/android-ui/modules/aemu-ui-window/test/android/safe-shutdown_unittest.cpp
+@@ -19,6 +19,7 @@
+ #include <deque>
+ #include <functional>
+ #include <memory>
++#include <optional>
+ #include <sstream>
+ #include <string>
+ #include <vector>
+@@ -144,6 +145,9 @@ protected:
+         };
+         actions.registerWithAdbServer = [this] { ++registrations; };
+         actions.beforeSync = [this] { return beforeSync; };
++        if (adbServerPort) {
++            actions.adbServerPort = [this] { return *adbServerPort; };
++        }
+         return std::make_unique<SafeShutdown>(
+                 "Test shutdown", &host,
+                 [this, withAdb]() -> AdbInterface* {
+@@ -159,6 +163,7 @@ protected:
+     int registrations = 0;
+     bool vmPaused = false;
+     std::vector<std::string> beforeSync;
++    std::optional<int> adbServerPort;
+ };
+ 
+ }  // namespace
+@@ -482,6 +487,35 @@ TEST_F(SafeShutdownTest, SendsEachGuestCommandAsOneArgument) {
+     EXPECT_EQ(adb.commands[1].args[2], "svc power shutdown");
+ }
+ 
++TEST_F(SafeShutdownTest, PassesTheAdbServerPortToEveryCommand) {
++    adbServerPort = 5555;
++    auto shutdown = make();
++    shutdown->start();
++    ASSERT_EQ(adb.commands.size(), 1u);
++    EXPECT_EQ(adb.commands[0].args[0], "-P");
++    EXPECT_EQ(adb.commands[0].args[1], "5555");
++    EXPECT_EQ(adb.line(0),
++              "-P 5555 wait-for-device shell sync && getprop "
++              "sys.boot_completed 0");
++
++    adb.complete(0, 0);
++    host.runTasks();
++    ASSERT_EQ(adb.commands.size(), 2u);
++    EXPECT_EQ(adb.commands[1].args[0], "-P");
++    EXPECT_EQ(adb.commands[1].args[1], "5555");
++}
++
++TEST_F(SafeShutdownTest, SkipsAdbWithoutAServerPort) {
++    // Decoupled client, but neither the option nor the environment names the
++    // adb server: never fall back to 5037.
++    adbServerPort = -1;
++    auto shutdown = make();
++    shutdown->start();
++    EXPECT_TRUE(adb.commands.empty());
++    EXPECT_EQ(shutdown->state(), State::Forced);
++    EXPECT_EQ(host.quits, 1);
++}
++
+ TEST_F(SafeShutdownTest, RunsBeforeSyncWordsInTheFirstSync) {
+     // ModAVD#225: the rotate button's display rotation goes back first, in
+     // the same guest shell as the sync.
+diff --git a/android/emu/cmdline/include/android/cmdline-options.h b/android/emu/cmdline/include/android/cmdline-options.h
+index 81277f3b9..66cb4f5bf 100644
+--- a/android/emu/cmdline/include/android/cmdline-options.h
++++ b/android/emu/cmdline/include/android/cmdline-options.h
+@@ -281,6 +281,8 @@ OPT_FLAG(camera_hq_edge, "Enable high qualify edge processing for emulated camer
+ 
+ OPT_FLAG(no_direct_adb, "Use external adb executable for internal communication.")
+ 
++OPT_PARAM(adb_server_port, "<port>", "TCP port of the adb server used in decoupled client mode (default: $ANDROID_ADB_SERVER_PORT).")
++
+ OPT_PARAM(check_snapshot_loadable,
+           "<snapshot name|exported snapshot tar file>",
+           "Check if a snasphot is loadable.")
+diff --git a/android/emu/cmdline/src/android/help.c b/android/emu/cmdline/src/android/help.c
+index c716b431e..6ca87c461 100644
+--- a/android/emu/cmdline/src/android/help.c
++++ b/android/emu/cmdline/src/android/help.c
+@@ -2111,6 +2111,15 @@ help_no_direct_adb(stralloc_t* out)
+     );
+ }
+ 
++static void
++help_adb_server_port(stralloc_t* out)
++{
++    PRINTF(
++    "  TCP port of the adb server used by the emulator in decoupled client\n"
++    "  mode. When unset, the value of ANDROID_ADB_SERVER_PORT is used.\n\n"
++    );
++}
++
+ static void help_check_snapshot_loadable(stralloc_t* out) {
+     PRINTF("  Check if a snapshot is loadable.\n"
+            "  -check-snapshot-loadable <snapshot name|snapshot TAR file>\n");

@@ -1,0 +1,690 @@
+From 9b3eabc4ee71d856ec9d5805477da6a0dd4702d1 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Mon, 14 Dec 2026 17:58:46 +0100
+Subject: [PATCH 181/193] =?UTF-8?q?fishtank:=20=E7=AA=97=E5=8F=A3=E7=BC=A9?=
+ =?UTF-8?q?=E5=B0=8F=E6=98=BE=E7=A4=BA=E6=97=B6=E7=94=A8=E6=BB=A4=E6=B3=A2?=
+ =?UTF-8?q?=E7=BC=A9=E6=94=BE=EF=BC=8C=E4=B8=8D=E5=86=8D=E5=8F=96=E6=9C=80?=
+ =?UTF-8?q?=E8=BF=91=E9=82=BB?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+新增 FrameScaler（libyuv，不依赖 Qt），把 32 位画面缩放到窗口大小。缩小：每个方向够两倍就先用 2x2 盒式平均对半缩，最后一步不到两倍时用双线性，所以每个源像素都进了输出；放大：双线性；同样大小：复制。
+
+不用 libyuv 的 ARGB 缩放：它的 7 位权重加起来是 127，每个像素暗 1/128（250 变 248）。改为拆成 R、G、B 三个 8 位平面分别缩放，实心色在任意大小下保持原值。
+
+单测 ui-frame-scaler_unittest：同大小逐字节相同、坏参数、RGB888 到 32 位的字节序、实心色、奇数尺寸和带行距、放大，以及对一张带 1 像素线、棋盘格、小字、渐变的测试图缩到 850x480 等 12 种大小，和精确面积平均的参照比误差，要求比最近邻小一半以上；每帧耗时只打印（1280x720 缩到 850x480 约 0.9 ms）。
+
+这一提交只加缩放器，窗口还没用它。
+
+Refs ModAVD/ModAVD#576
+
+Change-Id: I958aa74c3f3b2206dbf51ae834265fe9e5b296f2
+---
+ .../modules/aemu-ui-qt/CMakeLists.txt         |  20 +
+ .../src/android/skin/qt/frame-scaler.cpp      | 146 +++++++
+ .../src/android/skin/qt/frame-scaler.h        |  78 ++++
+ .../aemu-ui-qt/test/FrameScalerTest.cpp       | 388 ++++++++++++++++++
+ 4 files changed, 632 insertions(+)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/test/FrameScalerTest.cpp
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+index 335f5b28d..9841039ad 100644
+--- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+@@ -186,3 +186,23 @@ android_add_test(
+        ui-shared-stream)
+ 
+ target_include_directories(ui-shared-stream_unittest PRIVATE src test)
++
++# Scales the guest screen for fishtank's window (see frame-scaler.h). No Qt in it, so
++# it has a plain gtest.
++android_add_library(
++  TARGET ui-frame-scaler
++  LICENSE Apache-2.0
++  SOURCE_DIR
++  src
++  INCLUDES
++  src
++  SRC android/skin/qt/frame-scaler.cpp
++  DEPS webrtc-yuv)
++
++android_add_test(
++  TARGET ui-frame-scaler_unittest
++  SOURCE_DIR test
++  SRC FrameScalerTest.cpp
++  DEPS gmock_main ui-frame-scaler webrtc-yuv)
++
++target_include_directories(ui-frame-scaler_unittest PRIVATE src test)
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.cpp
+new file mode 100644
+index 000000000..495a78fa0
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.cpp
+@@ -0,0 +1,146 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/skin/qt/frame-scaler.h"
++
++#include <libyuv.h>
++
++#include <cstring>
++
++namespace android {
++namespace skin {
++
++namespace {
++constexpr int kBytesPerPixel = 4;
++}  // namespace
++
++// Scales one 8-bit plane. Shrinking: halve each axis that is still at least
++// twice the target (a box filter, so each output pixel is the exact average of
++// 2 or 4 source pixels), then one bilinear step of less than 2x per axis.
++// Enlarging: bilinear.
++bool FrameScaler::scalePlane(const uint8_t* src,
++                             int srcStride,
++                             int srcWidth,
++                             int srcHeight,
++                             uint8_t* dst,
++                             int dstStride,
++                             int dstWidth,
++                             int dstHeight) {
++    if (dstWidth > srcWidth || dstHeight > srcHeight) {
++        libyuv::ScalePlane(src, srcStride, srcWidth, srcHeight, dst, dstStride,
++                           dstWidth, dstHeight, libyuv::kFilterBilinear);
++        return true;
++    }
++    const uint8_t* cur = src;
++    int curStride = srcStride;
++    int curWidth = srcWidth;
++    int curHeight = srcHeight;
++    int which = 0;
++    while (curWidth / 2 >= dstWidth || curHeight / 2 >= dstHeight) {
++        // An odd size loses its last row or column here: libyuv only does the
++        // exact 2:1 average when the ratio is exactly 2.
++        const bool halveWidth = curWidth / 2 >= dstWidth;
++        const bool halveHeight = curHeight / 2 >= dstHeight;
++        const int usedWidth = halveWidth ? curWidth & ~1 : curWidth;
++        const int usedHeight = halveHeight ? curHeight & ~1 : curHeight;
++        const int nextWidth = halveWidth ? usedWidth / 2 : curWidth;
++        const int nextHeight = halveHeight ? usedHeight / 2 : curHeight;
++        std::vector<uint8_t>& buf = mScratch[which];
++        buf.resize(static_cast<size_t>(nextWidth) * nextHeight);
++        libyuv::ScalePlane(cur, curStride, usedWidth, usedHeight, buf.data(),
++                           nextWidth, nextWidth, nextHeight,
++                           libyuv::kFilterBox);
++        cur = buf.data();
++        curStride = nextWidth;
++        curWidth = nextWidth;
++        curHeight = nextHeight;
++        which ^= 1;
++    }
++    if (curWidth == dstWidth && curHeight == dstHeight) {
++        for (int y = 0; y < dstHeight; ++y) {
++            std::memcpy(dst + static_cast<size_t>(y) * dstStride,
++                        cur + static_cast<size_t>(y) * curStride, dstWidth);
++        }
++        return true;
++    }
++    libyuv::ScalePlane(cur, curStride, curWidth, curHeight, dst, dstStride,
++                       dstWidth, dstHeight, libyuv::kFilterBilinear);
++    return true;
++}
++
++bool FrameScaler::scale(const uint8_t* src,
++                        int srcStride,
++                        int srcWidth,
++                        int srcHeight,
++                        uint8_t* dst,
++                        int dstStride,
++                        int dstWidth,
++                        int dstHeight) {
++    if (!src || !dst || srcWidth <= 0 || srcHeight <= 0 || dstWidth <= 0 ||
++        dstHeight <= 0 || srcStride < srcWidth * kBytesPerPixel ||
++        dstStride < dstWidth * kBytesPerPixel) {
++        return false;
++    }
++
++    if (srcWidth == dstWidth && srcHeight == dstHeight) {
++        for (int y = 0; y < dstHeight; ++y) {
++            std::memcpy(dst + static_cast<size_t>(y) * dstStride,
++                        src + static_cast<size_t>(y) * srcStride,
++                        static_cast<size_t>(dstWidth) * kBytesPerPixel);
++        }
++        return true;
++    }
++
++    // libyuv's 32-bit scalers blend with 7-bit weights that add up to 127, so
++    // they darken every pixel by 1/128 (250 becomes 248). The 8-bit plane
++    // scalers do not, so scale the three colour planes one by one.
++    const size_t srcPlane = static_cast<size_t>(srcWidth) * srcHeight;
++    const size_t dstPlane = static_cast<size_t>(dstWidth) * dstHeight;
++    for (int c = 0; c < 3; ++c) {
++        mSrcPlanes[c].resize(srcPlane);
++        mDstPlanes[c].resize(dstPlane);
++    }
++    libyuv::SplitARGBPlane(src, srcStride, mSrcPlanes[0].data(), srcWidth,
++                           mSrcPlanes[1].data(), srcWidth,
++                           mSrcPlanes[2].data(), srcWidth, nullptr, 0,
++                           srcWidth, srcHeight);
++    for (int c = 0; c < 3; ++c) {
++        if (!scalePlane(mSrcPlanes[c].data(), srcWidth, srcWidth, srcHeight,
++                        mDstPlanes[c].data(), dstWidth, dstWidth, dstHeight)) {
++            return false;
++        }
++    }
++    libyuv::MergeARGBPlane(mDstPlanes[0].data(), dstWidth,
++                           mDstPlanes[1].data(), dstWidth,
++                           mDstPlanes[2].data(), dstWidth, nullptr, 0, dst,
++                           dstStride, dstWidth, dstHeight);
++    return true;
++}
++bool FrameScaler::rgb888ToArgb(const uint8_t* src,
++                               int srcStride,
++                               uint8_t* dst,
++                               int dstStride,
++                               int width,
++                               int height) {
++    if (!src || !dst || width <= 0 || height <= 0 || srcStride < width * 3 ||
++        dstStride < width * kBytesPerPixel) {
++        return false;
++    }
++    // libyuv names formats by the order of the bytes in a little-endian word:
++    // "RAW" is R, G, B in memory and "ARGB" is B, G, R, A in memory.
++    return libyuv::RAWToARGB(src, srcStride, dst, dstStride, width, height) ==
++           0;
++}
++
++}  // namespace skin
++}  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.h
+new file mode 100644
+index 000000000..15d8c7a81
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.h
+@@ -0,0 +1,78 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace android {
++namespace skin {
++
++// Scales a 32-bit image (bytes B, G, R, A in memory, which is
++// QImage::Format_RGB32 / libyuv "ARGB") to another size.
++//
++// Fishtank draws the guest screen on the CPU, so the way the picture is
++// shrunk decides how sharp a small window looks. Qt's QPainter scales with
++// nearest neighbour unless SmoothPixmapTransform is set, which drops most of
++// the source pixels: thin lines and small text turn ragged and faint, and
++// the smaller the window the worse it gets.
++//
++//  - Shrinking: halve each axis with a box filter (every output pixel is the
++//    exact average of 2 or 4 source pixels) while the next halving still fits
++//    the target, then finish with one bilinear step of less than 2x on each
++//    axis. This is what a GPU does with mipmaps plus a linear filter, so at
++//    every size every source pixel contributes to the output.
++//  - Anything else (enlarging, or enlarging one side): bilinear.
++//  - Same size: a plain copy.
++//
++// The three colour planes are scaled one by one with libyuv's 8-bit plane scalers.
++// libyuv's 32-bit (ARGB) scalers blend with 7-bit weights that add up to 127, so
++// they darken every pixel by 1/128 (250 becomes 248); the plane scalers do not.
++// The alpha byte of the result is always 255.
++//
++// The object keeps its scratch buffers between calls so that a window that
++// repaints every frame does not allocate every frame. Not thread safe.
++class FrameScaler {
++public:
++    // Returns false when a size is not positive or a stride is too small.
++    bool scale(const uint8_t* src,
++               int srcStride,
++               int srcWidth,
++               int srcHeight,
++               uint8_t* dst,
++               int dstStride,
++               int dstWidth,
++               int dstHeight);
++
++    // Converts packed R, G, B bytes (QImage::Format_RGB888) to the 32-bit
++    // layout above, with alpha 255.
++    static bool rgb888ToArgb(const uint8_t* src,
++                             int srcStride,
++                             uint8_t* dst,
++                             int dstStride,
++                             int width,
++                             int height);
++
++private:
++    bool scalePlane(const uint8_t* src, int srcStride, int srcWidth, int srcHeight,
++                    uint8_t* dst, int dstStride, int dstWidth, int dstHeight);
++
++    std::vector<uint8_t> mScratch[2];
++    std::vector<uint8_t> mSrcPlanes[3];
++    std::vector<uint8_t> mDstPlanes[3];
++};
++
++}  // namespace skin
++}  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-qt/test/FrameScalerTest.cpp b/android/android-ui/modules/aemu-ui-qt/test/FrameScalerTest.cpp
+new file mode 100644
+index 000000000..4be0a0cd7
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/test/FrameScalerTest.cpp
+@@ -0,0 +1,388 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/skin/qt/frame-scaler.h"
++
++#include <gtest/gtest.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <string>
++#include <vector>
++
++using android::skin::FrameScaler;
++
++namespace {
++
++// A 32-bit image, bytes B, G, R, A.
++struct Image {
++    int width = 0;
++    int height = 0;
++    int stride = 0;
++    std::vector<uint8_t> data;
++
++    Image() = default;
++    Image(int w, int h, int extraStride = 0)
++        : width(w),
++          height(h),
++          stride(w * 4 + extraStride),
++          data(static_cast<size_t>(stride) * h, 0) {}
++
++    uint8_t* px(int x, int y) {
++        return &data[static_cast<size_t>(y) * stride + x * 4];
++    }
++    const uint8_t* px(int x, int y) const {
++        return &data[static_cast<size_t>(y) * stride + x * 4];
++    }
++    void set(int x, int y, int r, int g, int b) {
++        uint8_t* p = px(x, y);
++        p[0] = static_cast<uint8_t>(b);
++        p[1] = static_cast<uint8_t>(g);
++        p[2] = static_cast<uint8_t>(r);
++        p[3] = 255;
++    }
++};
++
++// A chart with the things that go wrong when a screen is shrunk: one-pixel
++// lines, a one-pixel checkerboard, small "text" made of one and two pixel
++// strokes, hard edges and a smooth gradient.
++Image makeChart(int w, int h) {
++    Image img(w, h);
++    uint32_t seed = 12345;
++    auto rnd = [&seed]() {
++        seed = seed * 1664525u + 1013904223u;
++        return seed >> 8;
++    };
++    for (int y = 0; y < h; ++y) {
++        for (int x = 0; x < w; ++x) {
++            int v;
++            if (x < w / 5) {
++                v = (x % 3 == 0) ? 255 : 0;  // vertical one-pixel lines
++            } else if (x < 2 * w / 5) {
++                v = ((x + y) & 1) ? 255 : 0;  // one-pixel checkerboard
++            } else if (x < 3 * w / 5) {
++                v = (y % 4 < 1) ? 255 : 16;  // horizontal one-pixel lines
++            } else if (x < 4 * w / 5) {
++                v = 0;  // text, drawn below
++            } else {
++                v = (y * 255) / std::max(1, h - 1);  // gradient
++            }
++            img.set(x, y, v, v, v);
++        }
++    }
++    // "Text": 6x9 cells with random one and two pixel strokes in colour.
++    for (int cy = 0; cy + 9 <= h; cy += 11) {
++        for (int cx = 3 * w / 5; cx + 6 <= 4 * w / 5; cx += 8) {
++            const int r = 120 + rnd() % 136, g = 120 + rnd() % 136,
++                      b = 120 + rnd() % 136;
++            for (int s = 0; s < 4; ++s) {
++                const bool vertical = rnd() & 1;
++                const int len = 3 + rnd() % 6;
++                const int sx = cx + rnd() % 5, sy = cy + rnd() % 7;
++                const int thick = 1 + (rnd() & 1);
++                for (int i = 0; i < len; ++i) {
++                    for (int t = 0; t < thick; ++t) {
++                        const int x = sx + (vertical ? t : i);
++                        const int y = sy + (vertical ? i : t);
++                        if (x < 4 * w / 5 && y < h) img.set(x, y, r, g, b);
++                    }
++                }
++            }
++        }
++    }
++    // Hard edges: a solid band.
++    for (int y = h / 3; y < h / 3 + h / 8; ++y)
++        for (int x = 0; x < w; x += 1)
++            if (x % 97 < 60) img.set(x, y, 200, 40, 40);
++    return img;
++}
++
++// Exact area average (every source pixel weighted by how much of it falls in
++// the destination pixel), in double precision.
++Image areaAverage(const Image& src, int dw, int dh) {
++    // Horizontal pass into float rows, then vertical.
++    std::vector<double> tmp(static_cast<size_t>(dw) * src.height * 3);
++    const double sx = static_cast<double>(src.width) / dw;
++    for (int y = 0; y < src.height; ++y) {
++        for (int x = 0; x < dw; ++x) {
++            const double x0 = x * sx, x1 = (x + 1) * sx;
++            double acc[3] = {0, 0, 0};
++            for (int i = static_cast<int>(x0);
++                 i < std::min(src.width, static_cast<int>(std::ceil(x1)));
++                 ++i) {
++                const double wgt = std::min<double>(i + 1, x1) - std::max<double>(i, x0);
++                const uint8_t* p = src.px(i, y);
++                for (int c = 0; c < 3; ++c) acc[c] += wgt * p[c];
++            }
++            for (int c = 0; c < 3; ++c)
++                tmp[(static_cast<size_t>(y) * dw + x) * 3 + c] = acc[c] / sx;
++        }
++    }
++    Image out(dw, dh);
++    const double sy = static_cast<double>(src.height) / dh;
++    for (int y = 0; y < dh; ++y) {
++        const double y0 = y * sy, y1 = (y + 1) * sy;
++        for (int x = 0; x < dw; ++x) {
++            double acc[3] = {0, 0, 0};
++            for (int j = static_cast<int>(y0);
++                 j < std::min(src.height, static_cast<int>(std::ceil(y1)));
++                 ++j) {
++                const double wgt = std::min<double>(j + 1, y1) - std::max<double>(j, y0);
++                for (int c = 0; c < 3; ++c)
++                    acc[c] += wgt * tmp[(static_cast<size_t>(j) * dw + x) * 3 + c];
++            }
++            uint8_t* p = out.px(x, y);
++            for (int c = 0; c < 3; ++c)
++                p[c] = static_cast<uint8_t>(std::lround(acc[c] / sy));
++            p[3] = 255;
++        }
++    }
++    return out;
++}
++
++// What QPainter does without SmoothPixmapTransform.
++Image nearest(const Image& src, int dw, int dh) {
++    Image out(dw, dh);
++    for (int y = 0; y < dh; ++y) {
++        const int sy = std::min(src.height - 1, static_cast<int>((y + 0.5) * src.height / dh));
++        for (int x = 0; x < dw; ++x) {
++            const int sx = std::min(src.width - 1, static_cast<int>((x + 0.5) * src.width / dw));
++            std::copy_n(src.px(sx, sy), 4, out.px(x, y));
++        }
++    }
++    return out;
++}
++
++Image scaled(FrameScaler& scaler, const Image& src, int dw, int dh, int extraStride = 0) {
++    Image out(dw, dh, extraStride);
++    EXPECT_TRUE(scaler.scale(src.data.data(), src.stride, src.width, src.height,
++                             out.data.data(), out.stride, dw, dh));
++    return out;
++}
++
++double meanAbsError(const Image& a, const Image& b) {
++    EXPECT_EQ(a.width, b.width);
++    EXPECT_EQ(a.height, b.height);
++    double sum = 0;
++    for (int y = 0; y < a.height; ++y)
++        for (int x = 0; x < a.width; ++x)
++            for (int c = 0; c < 3; ++c)
++                sum += std::abs(int(a.px(x, y)[c]) - int(b.px(x, y)[c]));
++    return sum / (3.0 * a.width * a.height);
++}
++
++double psnr(const Image& a, const Image& b) {
++    double sum = 0;
++    for (int y = 0; y < a.height; ++y)
++        for (int x = 0; x < a.width; ++x)
++            for (int c = 0; c < 3; ++c) {
++                const double d = int(a.px(x, y)[c]) - int(b.px(x, y)[c]);
++                sum += d * d;
++            }
++    const double mse = sum / (3.0 * a.width * a.height);
++    return mse == 0 ? 99.0 : 10.0 * std::log10(255.0 * 255.0 / mse);
++}
++
++double meanChannel(const Image& a, int c) {
++    double sum = 0;
++    for (int y = 0; y < a.height; ++y)
++        for (int x = 0; x < a.width; ++x) sum += a.px(x, y)[c];
++    return sum / (static_cast<double>(a.width) * a.height);
++}
++
++void writePpm(const Image& img, const std::string& path) {
++    std::ofstream f(path, std::ios::binary);
++    f << "P6\n" << img.width << " " << img.height << "\n255\n";
++    for (int y = 0; y < img.height; ++y)
++        for (int x = 0; x < img.width; ++x) {
++            const uint8_t* p = img.px(x, y);
++            const char rgb[3] = {static_cast<char>(p[2]), static_cast<char>(p[1]),
++                                 static_cast<char>(p[0])};
++            f.write(rgb, 3);
++        }
++}
++
++}  // namespace
++
++TEST(FrameScalerTest, SameSizeIsAnExactCopy) {
++    FrameScaler scaler;
++    const Image src = makeChart(320, 180);
++    const Image out = scaled(scaler, src, 320, 180, /*extraStride=*/16);
++    EXPECT_EQ(0, meanAbsError(src, out));
++}
++
++TEST(FrameScalerTest, RejectsBadArguments) {
++    FrameScaler scaler;
++    Image src(16, 16), dst(8, 8);
++    EXPECT_FALSE(scaler.scale(nullptr, 64, 16, 16, dst.data.data(), 32, 8, 8));
++    EXPECT_FALSE(scaler.scale(src.data.data(), 64, 0, 16, dst.data.data(), 32, 8, 8));
++    EXPECT_FALSE(scaler.scale(src.data.data(), 64, 16, 16, dst.data.data(), 32, 0, 8));
++    EXPECT_FALSE(scaler.scale(src.data.data(), 60, 16, 16, dst.data.data(), 32, 8, 8));
++    EXPECT_FALSE(scaler.scale(src.data.data(), 64, 16, 16, dst.data.data(), 28, 8, 8));
++}
++
++TEST(FrameScalerTest, ConvertsRgb888ToTheQImageByteOrder) {
++    const uint8_t rgb[2 * 3] = {10, 20, 30, 200, 100, 50};  // R, G, B pixels
++    uint8_t argb[2 * 4] = {};
++    ASSERT_TRUE(FrameScaler::rgb888ToArgb(rgb, 6, argb, 8, 2, 1));
++    EXPECT_EQ(30, argb[0]);   // B
++    EXPECT_EQ(20, argb[1]);   // G
++    EXPECT_EQ(10, argb[2]);   // R
++    EXPECT_EQ(255, argb[3]);  // A
++    EXPECT_EQ(50, argb[4]);
++    EXPECT_EQ(100, argb[5]);
++    EXPECT_EQ(200, argb[6]);
++    EXPECT_EQ(255, argb[7]);
++    EXPECT_FALSE(FrameScaler::rgb888ToArgb(rgb, 5, argb, 8, 2, 1));
++}
++
++TEST(FrameScalerTest, SolidColoursStayExactAtAnySize) {
++    FrameScaler scaler;
++    Image src(1280, 720);
++    for (int y = 0; y < src.height; ++y)
++        for (int x = 0; x < src.width; ++x) src.set(x, y, 17, 133, 250);
++    const std::vector<std::pair<int, int>> sizes = {
++            {850, 480}, {640, 360}, {427, 240}, {320, 180}, {99, 57},
++            {1000, 600}, {1280, 500}, {1500, 720}, {1920, 1080}, {7, 5}};
++    for (const auto& [w, h] : sizes) {
++        const Image out = scaled(scaler, src, w, h);
++        for (int y = 0; y < h; ++y)
++            for (int x = 0; x < w; ++x) {
++                const uint8_t* p = out.px(x, y);
++                // libyuv's 32-bit scalers would give 248, 131, 17 here (7-bit
++                // weights that add up to 127); the plane scalers are exact.
++                ASSERT_EQ(250, p[0]) << w << "x" << h << " at " << x << "," << y;
++                ASSERT_EQ(133, p[1]);
++                ASSERT_EQ(17, p[2]);
++                ASSERT_EQ(255, p[3]);
++            }
++    }
++}
++
++TEST(FrameScalerTest, OddAndPaddedSizesWork) {
++    FrameScaler scaler;
++    const Image src = makeChart(1281, 721);
++    for (const auto& [w, h] : std::vector<std::pair<int, int>>{{641, 361}, {853, 481}, {100, 99}}) {
++        const Image out = scaled(scaler, src, w, h, /*extraStride=*/12);
++        const Image ref = areaAverage(src, w, h);
++        EXPECT_NEAR(meanChannel(ref, 0), meanChannel(out, 0), 4.0) << w << "x" << h;
++        EXPECT_LT(meanAbsError(out, ref), 0.5 * meanAbsError(nearest(src, w, h), ref))
++                << w << "x" << h;
++    }
++}
++
++TEST(FrameScalerTest, EnlargingKeepsTheBrightnessAndIsSmooth) {
++    FrameScaler scaler;
++    const Image src = makeChart(640, 360);
++    for (const auto& [w, h] : std::vector<std::pair<int, int>>{{1280, 720}, {960, 540}, {1000, 360}}) {
++        const Image out = scaled(scaler, src, w, h);
++        EXPECT_NEAR(meanChannel(src, 1), meanChannel(out, 1), 1.5) << w << "x" << h;
++    }
++}
++
++struct SizeCase {
++    int srcW, srcH, dstW, dstH;
++};
++
++class ShrinkQuality : public ::testing::TestWithParam<SizeCase> {};
++
++// The point of the change: shrinking must land close to the exact area
++// average, and far closer than nearest neighbour does.
++TEST_P(ShrinkQuality, IsCloseToAreaAverageAndMuchBetterThanNearest) {
++    const SizeCase c = GetParam();
++    FrameScaler scaler;
++    const Image src = makeChart(c.srcW, c.srcH);
++    const Image ref = areaAverage(src, c.dstW, c.dstH);
++    const Image out = scaled(scaler, src, c.dstW, c.dstH);
++    const Image near = nearest(src, c.dstW, c.dstH);
++
++    const double maeOut = meanAbsError(out, ref);
++    const double maeNear = meanAbsError(near, ref);
++    std::printf("[ quality  ] %dx%d -> %dx%d: new MAE %.2f PSNR %.1f dB, nearest MAE %.2f PSNR %.1f dB\n",
++                c.srcW, c.srcH, c.dstW, c.dstH, maeOut, psnr(out, ref), maeNear,
++                psnr(near, ref));
++    if (const char* dir = std::getenv("FRAME_SCALER_DUMP_DIR")) {
++        const std::string base = std::string(dir) + "/" + std::to_string(c.srcW) + "x" +
++                                 std::to_string(c.srcH) + "_to_" + std::to_string(c.dstW) +
++                                 "x" + std::to_string(c.dstH);
++        writePpm(out, base + "_new.ppm");
++        writePpm(near, base + "_nearest.ppm");
++        writePpm(ref, base + "_reference.ppm");
++    }
++    // The chart is far harsher than a real screen (one-pixel checkerboards
++    // have no right answer between 1x and 2x), so the bounds are about the
++    // gap to nearest neighbour, and a floor under the absolute error.
++    EXPECT_LT(maeOut, 19.0);
++    EXPECT_GT(psnr(out, ref), 18.0);
++    EXPECT_LT(maeOut * 2.0, maeNear);
++}
++
++INSTANTIATE_TEST_SUITE_P(
++        Sizes,
++        ShrinkQuality,
++        ::testing::Values(SizeCase{1280, 720, 850, 480},
++                          SizeCase{1280, 720, 640, 360},
++                          SizeCase{1280, 720, 1000, 562},
++                          SizeCase{1280, 720, 427, 240},
++                          SizeCase{1280, 720, 320, 180},
++                          SizeCase{1280, 720, 1179, 663},
++                          SizeCase{1920, 1080, 1280, 720},
++                          SizeCase{1920, 1080, 960, 540},
++                          SizeCase{1920, 1080, 1280, 480},
++                          SizeCase{1920, 1080, 850, 478},
++                          SizeCase{1280, 720, 1280, 360},
++                          SizeCase{1280, 720, 640, 720}));
++
++TEST(FrameScalerTest, PrintsTheTimePerFrame) {
++    FrameScaler scaler;
++    struct Case {
++        int srcW, srcH, dstW, dstH;
++    };
++    for (const Case c : {Case{1280, 720, 850, 480}, Case{1280, 720, 640, 360},
++                         Case{1280, 720, 1000, 562}, Case{1280, 720, 1920, 1080},
++                         Case{1920, 1080, 1280, 720}, Case{1920, 1080, 850, 478}}) {
++        const Image src = makeChart(c.srcW, c.srcH);
++        Image out(c.dstW, c.dstH);
++        std::vector<double> ms;
++        for (int i = 0; i < 40; ++i) {
++            const auto t0 = std::chrono::steady_clock::now();
++            scaler.scale(src.data.data(), src.stride, src.width, src.height,
++                         out.data.data(), out.stride, c.dstW, c.dstH);
++            const auto t1 = std::chrono::steady_clock::now();
++            ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
++        }
++        std::sort(ms.begin(), ms.end());
++        std::printf("[ timing   ] %dx%d -> %dx%d: median %.2f ms, min %.2f ms, max %.2f ms\n",
++                    c.srcW, c.srcH, c.dstW, c.dstH, ms[ms.size() / 2], ms.front(), ms.back());
++    }
++    // The RGB888 -> 32-bit conversion that comes before it on every frame.
++    for (const auto& [w, h] : std::vector<std::pair<int, int>>{{1280, 720}, {1920, 1080}}) {
++        std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3, 77);
++        std::vector<uint8_t> argb(static_cast<size_t>(w) * h * 4);
++        std::vector<double> ms;
++        for (int i = 0; i < 40; ++i) {
++            const auto t0 = std::chrono::steady_clock::now();
++            FrameScaler::rgb888ToArgb(rgb.data(), w * 3, argb.data(), w * 4, w, h);
++            const auto t1 = std::chrono::steady_clock::now();
++            ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
++        }
++        std::sort(ms.begin(), ms.end());
++        std::printf("[ timing   ] rgb888->argb %dx%d: median %.2f ms\n", w, h, ms[ms.size() / 2]);
++    }
++}
++

@@ -1,0 +1,308 @@
+From ba38a8b0e6eb23d60ea3604a2beb40ff90d1508b Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 05:45:45 +0800
+Subject: [PATCH 188/193] =?UTF-8?q?whpx:=20=E5=9C=A8=E6=8C=89=E9=94=AE?=
+ =?UTF-8?q?=E6=98=A0=E5=B0=84=E7=94=BB=E9=9D=A2=E4=B8=8A=E9=80=89=E4=B8=AD?=
+ =?UTF-8?q?=E5=92=8C=E6=8B=96=E5=8A=A8=E8=BF=9E=E7=BB=AD=E7=82=B9=E6=8C=89?=
+ =?UTF-8?q?=E7=9A=84=E9=A6=96=E4=B8=AA=E8=90=BD=E7=82=B9?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+未选中的连续点按只显示第一个点按的键名。点击它选中对应步骤，
+拖动时预览这个点的位置，松开鼠标再写入草稿。已选中的步骤仍用
+“重新取点”修改。
+---
+ .../android/skin/qt/modavd-keymap-editor.cpp  | 147 ++++++++++++------
+ 1 file changed, 99 insertions(+), 48 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+index 4be5e018a..000ffbe7b 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+@@ -260,6 +260,8 @@ bool viewportMatches(const EmulatorQtWindow* window, const QJsonObject& profile)
+                                        window->keymapGuestRotation());
+ }
+ 
++enum class PointEvent { Press, Move, Release, Cancel };
++
+ class Canvas : public QWidget {
+    public:
+     explicit Canvas(EmulatorQtWindow* window)
+@@ -268,6 +270,10 @@ class Canvas : public QWidget {
+         setAttribute(Qt::WA_ShowWithoutActivating);
+         setAttribute(Qt::WA_TranslucentBackground);
+         setMouseTracking(true);
++        // This non-activating tool window may never receive WindowDeactivate.
++        connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
++            if (state != Qt::ApplicationActive) cancelPress();
++        });
+         hide();
+     }
+ 
+@@ -289,7 +295,7 @@ class Canvas : public QWidget {
+         update();
+     }
+ 
+-    std::function<void(QPointF, bool)> movePoint;
++    std::function<void(QPointF, PointEvent)> movePoint;
+ 
+    protected:
+     void paintEvent(QPaintEvent*) override {
+@@ -358,6 +364,10 @@ class Canvas : public QWidget {
+     }
+ 
+     bool event(QEvent* event) override {
++        if (event->type() == QEvent::UngrabMouse || event->type() == QEvent::WindowDeactivate ||
++            event->type() == QEvent::Hide || event->type() == QEvent::Resize) {
++            cancelPress();
++        }
+         if (mEditing &&
+             (event->type() == QEvent::ContextMenu || event->type() == QEvent::Wheel ||
+              event->type() == QEvent::MouseButtonDblClick)) {
+@@ -369,16 +379,19 @@ class Canvas : public QWidget {
+ 
+     void mousePressEvent(QMouseEvent* event) override {
+         event->accept();
+-        if (event->button() == Qt::LeftButton && movePoint) {
++        if (mEditing && event->button() == Qt::LeftButton && movePoint) {
++            cancelPress();
+             mPressed = true;
+-            movePoint(event->position(), false);
++            movePoint(event->position(), PointEvent::Press);
+         }
+     }
+ 
+     void mouseMoveEvent(QMouseEvent* event) override {
+         event->accept();
+-        if (mPressed && movePoint) {
+-            movePoint(event->position(), false);
++        if (!(event->buttons() & Qt::LeftButton)) {
++            cancelPress();
++        } else if (mPressed && movePoint) {
++            movePoint(event->position(), PointEvent::Move);
+         }
+     }
+ 
+@@ -387,12 +400,18 @@ class Canvas : public QWidget {
+         if (mPressed && event->button() == Qt::LeftButton) {
+             mPressed = false;
+             if (movePoint) {
+-                movePoint(event->position(), true);
++                movePoint(event->position(), PointEvent::Release);
+             }
+         }
+     }
+ 
+    private:
++    void cancelPress() {
++        if (std::exchange(mPressed, false) && movePoint) {
++            movePoint({}, PointEvent::Cancel);
++        }
++    }
++
+     QJsonArray mBindings;
+     QString mSelected;
+     bool mEditing = false;
+@@ -432,9 +451,12 @@ class KeymapEditor : public QDialog {
+ 
+    private:
+     struct Drag {
+-        QJsonObject before;
++        QJsonArray preview;
+         qsizetype binding;
+         const char* field;
++        int step;
++        QPointF start;
++        bool started = false;
+     };
+ 
+     QPushButton* button(QHBoxLayout* row, const QString& caption,
+@@ -456,7 +478,7 @@ class KeymapEditor : public QDialog {
+     void adaptProfile();
+     void addControl(QString type);
+     void addBinding(QJsonObject action, QJsonObject trigger = {});
+-    void movePoint(QPointF at, bool released);
++    void movePoint(QPointF at, PointEvent event);
+     void recordBinding();
+     void deleteBinding();
+     enum class StepChange { AddTap, AddWait, Pick, Up, Down, Remove };
+@@ -581,6 +603,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+     body->addWidget(mBindings);
+     connect(mBindings, &QListWidget::currentItemChanged, this,
+             [this](QListWidgetItem* current) {
++                mDrag.reset();
+                 mStep = 0;
+                 if (!mPlacing.isEmpty()) mNotice->clear();
+                 mPlacing.clear();
+@@ -625,6 +648,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+     mSteps->setAccessibleName(ui("Sequence steps", "连续点按步骤"));
+     stepRow->addWidget(mSteps, 1);
+     connect(mSteps, &QComboBox::activated, this, [this](int index) {
++        mDrag.reset();
+         mStep = index;
+         mPlacing.clear();
+         mNotice->clear();
+@@ -725,7 +749,7 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+     setMinimumWidth(320);
+     setTabOrder(mProfiles, mClone);
+ 
+-    mCanvas->movePoint = [this](QPointF at, bool released) { movePoint(at, released); };
++    mCanvas->movePoint = [this](QPointF at, PointEvent event) { movePoint(at, event); };
+     mWindow->installEventFilter(this);
+     mWindow->containerWindow()->installEventFilter(this);
+     connect(mWindow, &EmulatorQtWindow::keymapStatusChanged, this, [this] {
+@@ -784,6 +808,11 @@ void KeymapEditor::reloadDraft() {
+ }
+ 
+ void KeymapEditor::reject() {
++    if (mDrag) {
++        mDrag.reset();
++        refreshCanvas();
++        return;
++    }
+     proceed([this] { closeToGuest(Rejected); });
+ }
+ 
+@@ -982,8 +1011,11 @@ void KeymapEditor::refreshCanvas() {
+     const auto profile = selectedProfile(document);
+     const bool show = (editing || mWindow->keymapHintsVisible()) &&
+                       viewportMatches(mWindow, profile);
+-    mCanvas->display(mWindow->keymapContentRect(),
+-                     show ? profile.value("bindings").toArray() : QJsonArray(),
++    const QRect content = mWindow->keymapContentRect();
++    // Even a proportional resize changes the coordinate system of the press.
++    if (!editing || !show || mBusy || mCanvas->size() != content.size()) mDrag.reset();
++    const auto items = mDrag ? mDrag->preview : profile.value("bindings").toArray();
++    mCanvas->display(content, show ? items : QJsonArray(),
+                      editing ? mSelection : QString(), editing,
+                      std::clamp(document.value("hintOpacity").toDouble(0.75), 0.0, 1.0), mStep);
+ }
+@@ -1161,13 +1193,15 @@ void KeymapEditor::addBinding(QJsonObject action, QJsonObject trigger) {
+     updateBinding(updated);
+ }
+ 
+-void KeymapEditor::movePoint(QPointF at, bool released) {
+-    if (mBusy || !viewportMatches(mWindow, selectedProfile(mDraft))) {
++void KeymapEditor::movePoint(QPointF at, PointEvent event) {
++    if (event == PointEvent::Cancel || mBusy || !viewportMatches(mWindow, selectedProfile(mDraft))) {
+         if (mDrag) {
+-            applyDraft(mDrag->before);
++            mDrag.reset();
++            refreshCanvas();
+         }
+         return;
+     }
++    const bool released = event == PointEvent::Release;
+     const QRect content = mCanvas->rect();
+     const QPointF point = normalizedPoint(content, at);
+     if (!mPlacing.isEmpty()) {
+@@ -1227,57 +1261,74 @@ void KeymapEditor::movePoint(QPointF at, bool released) {
+     }
+ 
+     QJsonArray items = bindings();
+-    if (!mDrag && !released) {
+-        const char* closestField = nullptr;
+-        qsizetype closestBinding = -1;
++    if (event == PointEvent::Press) {
+         qreal distance = 25;
+         for (qsizetype i = 0; i < items.size(); ++i) {
+-            const auto action = items.at(i).toObject().value("action").toObject();
+-            if (action.value("type") == "sequence") continue;
+-            for (const char* field : kHandleFields) {
+-                if (!action.value(field).isArray()) {
+-                    continue;
+-                }
+-                const qreal candidate =
+-                    QLineF(pixelPoint(content, action.value(field)), at).length();
+-                if (candidate < distance) {
++            const auto binding = items.at(i).toObject();
++            const auto action = binding.value("action").toObject();
++            const auto consider = [&](QJsonValue value, const char* field, int step = -1) {
++                if (!value.isArray()) return;
++                const qreal candidate = QLineF(pixelPoint(content, value), at).length();
++                // Keep ordinary controls reachable when a sequence shares their position.
++                if (candidate < distance ||
++                    (candidate == distance && mDrag && mDrag->step >= 0 && step < 0)) {
+                     distance = candidate;
+-                    closestField = field;
+-                    closestBinding = i;
++                    mDrag = Drag{items, i, field, step, at};
+                 }
++            };
++            if (action.value("type") == "sequence") {
++                // Selected sequences use numbered steps and explicit point picking.
++                if (binding.value("id") == mSelection || !modavdKeymapSequenceRemainingMs(action))
++                    continue;
++                const auto steps = action.value("steps").toArray();
++                for (int j = 0; j < steps.size(); ++j) {
++                    const auto step = steps.at(j).toObject();
++                    if (step.value("type") != "tap") continue;
++                    consider(step.value("point"), "point", j);
++                    break;
++                }
++            } else {
++                for (const char* field : kHandleFields) consider(action.value(field), field);
+             }
+         }
+-        if (closestBinding < 0) {
+-            return;
+-        }
+-        mDrag = Drag{mDraft, closestBinding, closestField};
+-        mSelection = items.at(closestBinding).toObject().value("id").toString();
++        if (!mDrag) return;
++        mSelection = items.at(mDrag->binding).toObject().value("id").toString();
++        if (mDrag->step >= 0) mStep = mDrag->step;
+         refresh();
+         return;
+     }
+-    if (!mDrag) {
+-        return;
+-    }
++    if (!mDrag) return;
+     auto binding = items.at(mDrag->binding).toObject();
+     auto action = binding.value("action").toObject();
+-    const QPointF adjusted = joystickAction(action)
+-                                 ? joystickPoint(point, action.value("radius").toDouble(),
+-                                                 mWindow->keymapGuestSize())
+-                                 : point;
+-    action.insert(mDrag->field, pointJson(adjusted));
++    if (mDrag->step >= 0) {
++        // Only use the distance threshold to start a drag, even if the pointer returns.
++        if (!mDrag->started &&
++            (at - mDrag->start).manhattanLength() >= QApplication::startDragDistance()) {
++            mDrag->started = true;
++        }
++        if (mDrag->started) {
++            auto steps = action.value("steps").toArray();
++            auto step = steps.at(mDrag->step).toObject();
++            step.insert("point", pointJson(point));
++            steps.replace(mDrag->step, step);
++            action.insert("steps", steps);
++        }
++    } else {
++        const QPointF adjusted = joystickAction(action)
++                                     ? joystickPoint(point, action.value("radius").toDouble(),
++                                                     mWindow->keymapGuestSize())
++                                     : point;
++        action.insert(mDrag->field, pointJson(adjusted));
++    }
+     binding.insert("action", action);
+     items.replace(mDrag->binding, binding);
+-    auto profile = selectedProfile(mDraft);
+-    profile.insert("bindings", items);
+-    replaceProfile(&mDraft, profile);
+     if (released) {
+-        const QJsonObject after = mDraft;
+-        mDraft = mDrag->before;
+         mDrag.reset();
+-        edit(after);
++        updateBinding(items);
+     } else {
+-        refreshCanvas();
++        mDrag->preview = items;
+     }
++    refreshCanvas();
+ }
+ 
+ void KeymapEditor::recordBinding() {

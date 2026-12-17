@@ -1,0 +1,470 @@
+From ba22361b940cc74642c29fa71f4deb2ecf31f7ad Mon Sep 17 00:00:00 2001
+From: ClozyA <133191303+ClozyA@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:24:39 +0800
+Subject: [PATCH 191/193] fishtank: unify adb server port resolution for rotate
+ and volume controls
+
+LeanRotateControl, LeanVolumeControl, and watchLeanDisplayRotation only read
+ANDROID_ADB_SERVER_PORT and did not pass -P to AdbInterface commands, while
+EmulatorQtWindow's safe-shutdown helper resolved -adb-server-port with its own
+parser. When fishtank is started with only -adb-server-port (and without
+ANDROID_ADB_SERVER_PORT in the environment), the title-bar rotate and volume
+buttons were disabled and the rotation watcher passed an empty port.
+
+Unify private adb server port resolution in android::lean_title_bar::
+resolveAdbServerPort(-adb-server-port, ANDROID_ADB_SERVER_PORT) with
+withAdbServerPort() to prepend -P <port>. Reject explicit unusable or default
+5037 ports without falling back to the environment. Expose
+EmulatorQtWindow::adbServerPort() for SafeShutdown, LeanVolumeControl,
+LeanRotateControl, and ToolWindow::rotateLeanWindow(), and check
+AdbInterface::adbPath() so custom adb paths configured by fishtank are
+recognized.
+
+Refs ModAVD/ModAVD#576
+
+Change-Id: I9261b3e044bf4b993e032860ed8b5e0d845cb081
+---
+ .../android/skin/qt/emulator-qt-window.cpp    | 39 ++++++++++---------
+ .../src/android/skin/qt/emulator-qt-window.h  |  4 ++
+ .../src/android/skin/qt/lean-rotate.cpp       | 17 +++++---
+ .../src/android/skin/qt/lean-rotate.h         |  9 +++--
+ .../src/android/skin/qt/lean-volume.cpp       | 26 +++++++------
+ .../src/android/skin/qt/lean-volume.h         | 11 ++++--
+ .../src/android/skin/qt/tool-window.cpp       |  9 +++--
+ .../include/android/lean-title-bar-logic.h    | 18 +++++++--
+ .../src/android/lean-title-bar-logic.cpp      | 22 +++++++++++
+ .../android/lean-title-bar-logic_unittest.cpp | 29 ++++++++++++++
+ 10 files changed, 137 insertions(+), 47 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 33549e180..37a0d970c 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -245,30 +245,29 @@ static bool usesFishtankIme() {
+            getConsoleAgents()->settings->android_cmdLineOptions()->grpc_ui;
+ }
+ 
+-static int parseAdbServerPort(const char* value) {
+-    if (!value || !*value) {
+-        return -1;
+-    }
+-    char* end = nullptr;
+-    const long port = strtol(value, &end, 0);
+-    if (end == value || *end != '\0' || port <= 0 || port >= 65536) {
+-        dwarning("Ignoring invalid adb server port: %s", value);
+-        return -1;
++static std::string resolvedAdbServerPort() {
++    const auto* opts = getConsoleAgents()->settings->android_cmdLineOptions();
++    const char* optPort = opts ? opts->adb_server_port : nullptr;
++    const std::string envPort =
++            System::get()->envGet("ANDROID_ADB_SERVER_PORT");
++    std::string port = android::lean_title_bar::resolveAdbServerPort(
++            optPort, envPort.empty() ? nullptr : envPort.c_str());
++    if (port.empty()) {
++        if (optPort && *optPort) {
++            dwarning("Ignoring invalid adb server port: %s", optPort);
++        } else if (!envPort.empty()) {
++            dwarning("Ignoring invalid adb server port: %s", envPort.c_str());
++        }
+     }
+-    return static_cast<int>(port);
++    return port;
+ }
+ 
+ // The adb server port for this window's adb commands in decoupled client
+ // mode: -adb-server-port, else ANDROID_ADB_SERVER_PORT. -1 when neither names
+-// one: adb must not fall back to 5037.
++// a usable private port: adb must not fall back to 5037.
+ static int decoupledAdbServerPort() {
+-    const auto* opts = getConsoleAgents()->settings->android_cmdLineOptions();
+-    int port = parseAdbServerPort(opts->adb_server_port);
+-    if (port <= 0) {
+-        port = parseAdbServerPort(
+-                System::get()->envGet("ANDROID_ADB_SERVER_PORT").c_str());
+-    }
+-    return port;
++    const std::string port = resolvedAdbServerPort();
++    return port.empty() ? -1 : std::stoi(port);
+ }
+ 
+ // What the safe shutdown (android/safe-shutdown.h) needs from the window. The
+@@ -4893,6 +4892,10 @@ android::emulation::AdbInterface* EmulatorQtWindow::getAdbInterface() const {
+     return (*mAdbInterface);
+ }
+ 
++std::string EmulatorQtWindow::adbServerPort() const {
++    return resolvedAdbServerPort();
++}
++
+ void EmulatorQtWindow::toggleZoomMode() {
+     mInZoomMode = !mInZoomMode;
+ 
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 765171c13..830cb6182 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -251,6 +251,10 @@ public:
+     QPoint contentOffset() const;
+ 
+     android::emulation::AdbInterface* getAdbInterface() const;
++    // The private adb server port for this window's adb commands:
++    // -adb-server-port, else ANDROID_ADB_SERVER_PORT; empty when neither
++    // names a usable private port (never 5037).
++    std::string adbServerPort() const;
+     void startSafeShutdown();
+     void hideForSafeShutdown();
+     bool safeShutdownInProgress() const;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp
+index db155e4b8..7369470d6 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp
+@@ -26,7 +26,6 @@
+ #include <string>
+ #include <utility>
+ 
+-#include "android/base/system/System.h"
+ #include "android/emulation/control/adb/AdbInterface.h"
+ #include "android/lean-title-bar-logic.h"
+ #include "android/skin/EmulatorSkin.h"
+@@ -65,12 +64,16 @@ void postToUi(QPointer<LeanRotateControl> control,
+ 
+ LeanRotateControl::LeanRotateControl(LeanTitleBar* titleBar,
+                                      AdbGetter adb,
++                                     std::string adbServerPort,
+                                      TargetGetter target,
+                                      WindowRotator rotateWindow,
+                                      InitialRotation initialRotation)
+     : QObject(titleBar),
+       mTitleBar(titleBar),
+       mAdb(std::move(adb)),
++      mAdbServerPort(tb::resolveAdbServerPort(
++              adbServerPort.empty() ? nullptr : adbServerPort.c_str(),
++              nullptr)),
+       mTarget(std::move(target)),
+       mRotateWindow(std::move(rotateWindow)),
+       mInitialRotation(std::move(initialRotation)) {
+@@ -91,9 +94,7 @@ LeanRotateControl::LeanRotateControl(LeanTitleBar* titleBar,
+     connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit,
+             this, &LeanRotateControl::waitForSave);
+ 
+-    const std::string port =
+-            android::base::System::get()->envGet("ANDROID_ADB_SERVER_PORT");
+-    if (!tb::adbServerPortUsable(port.empty() ? nullptr : port.c_str())) {
++    if (mAdbServerPort.empty()) {
+         mAdbUsable = false;
+         mTitleBar->setRotateAvailable(
+                 false, QString::fromUtf8("旋转屏幕：没有可用的 adb 服务，转不了"));
+@@ -124,7 +125,7 @@ void LeanRotateControl::checkAvailable() {
+         return;
+     }
+     AdbInterface* adb = mAdb ? mAdb() : nullptr;
+-    if (!adb || adb->detectedAdbPath().empty()) {
++    if (!adb || adb->adbPath().empty()) {
+         mAdbUsable = false;
+         mTitleBar->setRotateAvailable(
+                 false, QString::fromUtf8("旋转屏幕：没找到 adb，转不了"));
+@@ -144,7 +145,10 @@ void LeanRotateControl::startBootSync() {
+     }
+     QPointer<LeanRotateControl> self(this);
+     auto command = adb->runAdbCommand(
+-            tb::bootUserRotationArgs(tb::guestUserRotation(mInitialRotation())),
++            tb::withAdbServerPort(
++                    mAdbServerPort,
++                    tb::bootUserRotationArgs(
++                            tb::guestUserRotation(mInitialRotation()))),
+             [self](const OptionalAdbCommandResult& result) {
+                 const bool success = result && result->exit_code == 0;
+                 postToUi(self, [success](LeanRotateControl& control) {
+@@ -198,6 +202,7 @@ void LeanRotateControl::rotate() {
+                          " && wm fixed-to-user-rotation " +
+                          (portrait ? "disabled" : "enabled")};
+     }
++    args = tb::withAdbServerPort(mAdbServerPort, std::move(args));
+     mRotating = true;
+     QPointer<LeanRotateControl> self(this);
+     auto command = adb->runAdbCommand(
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h
+index 419ff69b2..79eeab2ae 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h
+@@ -18,6 +18,7 @@
+ 
+ #include <functional>
+ #include <memory>
++#include <string>
+ 
+ class LeanTitleBar;
+ 
+@@ -33,9 +34,9 @@ class AdbInterface;
+ // guest's display rotation with it over adb (`settings put system
+ // user_rotation`), since the manager fixes the display to the user rotation
+ // and the guest does not follow the sensors. adb runs on the AdbInterface's own
+-// thread and talks only to the adb server that ANDROID_ADB_SERVER_PORT names,
+-// as the volume button's: without one, or without adb, the button is disabled
+-// and says why.
++// thread and talks only to the adb server that -adb-server-port or
++// ANDROID_ADB_SERVER_PORT names, as the volume button's: without one, or
++// without adb, the button is disabled and says why.
+ //
+ // The button turns between the orientation the window started at
+ // (hw.initialOrientation) and the other one. As the guest boots the control
+@@ -59,6 +60,7 @@ public:
+ 
+     LeanRotateControl(LeanTitleBar* titleBar,
+                       AdbGetter adb,
++                      std::string adbServerPort,
+                       TargetGetter target,
+                       WindowRotator rotateWindow,
+                       InitialRotation initialRotation);
+@@ -82,6 +84,7 @@ private:
+     QProcess mSave;
+     LeanTitleBar* mTitleBar;
+     AdbGetter mAdb;
++    std::string mAdbServerPort;
+     TargetGetter mTarget;
+     WindowRotator mRotateWindow;
+     InitialRotation mInitialRotation;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.cpp
+index bedc8b312..49f0fe490 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.cpp
+@@ -19,7 +19,6 @@
+ #include <string>
+ #include <utility>
+ 
+-#include "android/base/system/System.h"
+ #include "android/emulation/control/adb/AdbInterface.h"
+ #include "android/lean-title-bar-logic.h"
+ #include "android/skin/qt/lean-title-bar.h"
+@@ -34,14 +33,19 @@ constexpr int kAdbTimeoutMs = 5000;
+ 
+ }  // namespace
+ 
+-LeanVolumeControl::LeanVolumeControl(LeanTitleBar* titleBar, AdbGetter adb)
+-    : QObject(titleBar), mTitleBar(titleBar), mAdb(std::move(adb)) {
++LeanVolumeControl::LeanVolumeControl(LeanTitleBar* titleBar,
++                                     AdbGetter adb,
++                                     std::string adbServerPort)
++    : QObject(titleBar),
++      mTitleBar(titleBar),
++      mAdb(std::move(adb)),
++      mAdbServerPort(tb::resolveAdbServerPort(
++              adbServerPort.empty() ? nullptr : adbServerPort.c_str(),
++              nullptr)) {
+     connect(mTitleBar->volumeButton(), &QPushButton::clicked, this,
+             &LeanVolumeControl::showPanel);
+ 
+-    const std::string port =
+-            android::base::System::get()->envGet("ANDROID_ADB_SERVER_PORT");
+-    if (!tb::adbServerPortUsable(port.empty() ? nullptr : port.c_str())) {
++    if (mAdbServerPort.empty()) {
+         mTitleBar->setVolumeAvailable(
+                 false, QString::fromUtf8("音量：没有可用的 adb 服务，调不了"));
+     }
+@@ -52,7 +56,7 @@ void LeanVolumeControl::checkAvailable() {
+         return;
+     }
+     AdbInterface* adb = mAdb ? mAdb() : nullptr;
+-    if (!adb || adb->detectedAdbPath().empty()) {
++    if (!adb || adb->adbPath().empty()) {
+         mTitleBar->setVolumeAvailable(
+                 false, QString::fromUtf8("音量：没找到 adb，调不了"));
+     }
+@@ -60,11 +64,11 @@ void LeanVolumeControl::checkAvailable() {
+ 
+ void LeanVolumeControl::showPanel() {
+     AdbInterface* adb = mAdb ? mAdb() : nullptr;
+-    if (!adb) {
++    if (!adb || mAdbServerPort.empty()) {
+         return;
+     }
+     // The panel is the answer; the command's own result says nothing more.
+-    adb->runAdbCommand(tb::showVolumePanelArgs(),
+-                       [](const OptionalAdbCommandResult&) {}, kAdbTimeoutMs,
+-                       false);
++    adb->runAdbCommand(
++            tb::withAdbServerPort(mAdbServerPort, tb::showVolumePanelArgs()),
++            [](const OptionalAdbCommandResult&) {}, kAdbTimeoutMs, false);
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.h
+index 8126babcc..2f76b2106 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.h
+@@ -16,6 +16,7 @@
+ #include <QObject>
+ 
+ #include <functional>
++#include <string>
+ 
+ class LeanTitleBar;
+ 
+@@ -29,15 +30,18 @@ class AdbInterface;
+ // volume panel for the media stream, as a volume key does, over adb (`cmd
+ // media_session volume --show --adj same`). adb runs on the AdbInterface's own
+ // thread, so the window does not wait for it. It talks only to the adb server
+-// that ANDROID_ADB_SERVER_PORT names (the manager's own), never to 5037:
+-// without one, or without adb, the button is disabled and says why.
++// that -adb-server-port or ANDROID_ADB_SERVER_PORT names (the manager's own),
++// never to 5037: without one, or without adb, the button is disabled and says
++// why.
+ class LeanVolumeControl : public QObject {
+     Q_OBJECT
+ 
+ public:
+     using AdbGetter = std::function<android::emulation::AdbInterface*()>;
+ 
+-    LeanVolumeControl(LeanTitleBar* titleBar, AdbGetter adb);
++    LeanVolumeControl(LeanTitleBar* titleBar,
++                      AdbGetter adb,
++                      std::string adbServerPort);
+ 
+     // Disables the button when there is no adb or no adb server of the
+     // manager's to talk to. Asks the AdbInterface, so it is called once the
+@@ -49,4 +53,5 @@ private:
+ 
+     LeanTitleBar* mTitleBar;
+     AdbGetter mAdb;
++    std::string mAdbServerPort;
+ };
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+index f9f04664d..fa6a5ae6d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+@@ -997,7 +997,8 @@ void ToolWindow::createLeanTitleBar() {
+     if (volumeShown) {
+         EmulatorQtWindow* window = mEmulatorWindow;
+         auto* volume = new LeanVolumeControl(
+-                mLeanTitleBar, [window] { return window->getAdbInterface(); });
++                mLeanTitleBar, [window] { return window->getAdbInterface(); },
++                window->adbServerPort());
+         // The AdbInterface finds adb when it is first asked for; ask once
+         // the window is up.
+         QTimer::singleShot(0, volume, [volume] { volume->checkAvailable(); });
+@@ -1010,6 +1011,7 @@ void ToolWindow::createLeanTitleBar() {
+         EmulatorQtWindow* window = mEmulatorWindow;
+         auto* rotate = new LeanRotateControl(
+                 mLeanTitleBar, [window] { return window->getAdbInterface(); },
++                window->adbServerPort(),
+                 [window] {
+                     return android::lean_title_bar::rotateButtonTarget(
+                             window->skinRotation(),
+@@ -1076,12 +1078,13 @@ void ToolWindow::rotateLeanWindow(int rotation) {
+     // Boot sync has finished. An app may override the user rotation, so turn
+     // the skin only when the default display actually changes.
+     auto* adb = mEmulatorWindow->getAdbInterface();
+-    if (!adb || adb->serialString().empty()) {
++    const std::string port = mEmulatorWindow->adbServerPort();
++    if (!adb || adb->serialString().empty() || port.empty()) {
+         return;
+     }
+     mWatchingLeanRotation = true;
+     watchLeanDisplayRotation(this, QString::fromStdString(adb->adbPath()),
+-            qEnvironmentVariable("ANDROID_ADB_SERVER_PORT"),
++            QString::fromStdString(port),
+             QString::fromStdString(adb->serialString()), [this](int rotation) {
+         const auto skin = static_cast<SkinRotation>((4 - rotation) % 4);
+         mEmulatorWindow->followGuestRotation(skin);
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h b/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h
+index 5c50be99e..87dbeb958 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h
+@@ -44,11 +44,23 @@ std::vector<Item> items(bool volumeShown);
+ // is the -audio value, null when not given.
+ bool volumeButtonShown(const char* audioBackend, bool noAudio);
+ 
+-// Whether ANDROID_ADB_SERVER_PORT (|value|, null when not set) names an adb
+-// server the volume control may talk to: a decimal port in 1..65535 other than
+-// adb's default 5037, which the emulator must neither use nor start.
++// Whether an adb server port string (|value|, null when not set) names an adb
++// server the title-bar controls may talk to: a decimal port in 1..65535 other
++// than adb's default 5037, which the emulator must neither use nor start.
+ bool adbServerPortUsable(const char* value);
+ 
++// Resolves the adb server port from -adb-server-port (|optionValue|) and
++// ANDROID_ADB_SERVER_PORT (|envValue|). -adb-server-port takes precedence when
++// non-empty; an unusable explicit -adb-server-port does not fall back to the
++// environment. Returns the canonical decimal port string, or empty when
++// neither names a usable private port.
++std::string resolveAdbServerPort(const char* optionValue,
++                                 const char* envValue);
++
++// Prepends {"-P", port} to |args| when |port| is non-empty.
++std::vector<std::string> withAdbServerPort(const std::string& port,
++                                           std::vector<std::string> args);
++
+ // The adb arguments that bring up Android's own volume panel for the media
+ // stream (STREAM_MUSIC) without changing the volume, as the volume button's
+ // click does.
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp b/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp
+index 833de30ab..014e0586f 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp
++++ b/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp
+@@ -62,6 +62,28 @@ bool adbServerPortUsable(const char* value) {
+     return port >= 1 && port != kDefaultAdbServerPort;
+ }
+ 
++std::string resolveAdbServerPort(const char* optionValue,
++                                 const char* envValue) {
++    const char* chosen =
++            (optionValue && *optionValue) ? optionValue : envValue;
++    if (!adbServerPortUsable(chosen)) {
++        return {};
++    }
++    long port = 0;
++    for (const char* c = chosen; *c; ++c) {
++        port = port * 10 + (*c - '0');
++    }
++    return std::to_string(port);
++}
++
++std::vector<std::string> withAdbServerPort(const std::string& port,
++                                           std::vector<std::string> args) {
++    if (!port.empty()) {
++        args.insert(args.begin(), {"-P", port});
++    }
++    return args;
++}
++
+ // `cmd media_session volume --adj same` adjusts by nothing and, with --show,
+ // brings up the system's volume panel, as a volume key does. On API 34 the
+ // shell's own `cmd media_session volume` is turned down by AppOps
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
+index 0686e39c9..e7c438253 100644
+--- a/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
++++ b/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
+@@ -66,6 +66,35 @@ TEST(LeanTitleBarLogic, AdbServerPortUsable) {
+     EXPECT_FALSE(tb::adbServerPortUsable("20089 "));
+ }
+ 
++TEST(LeanTitleBarLogic, ResolveAdbServerPort) {
++    // Only -adb-server-port (decoupled fishtank without env).
++    EXPECT_EQ(tb::resolveAdbServerPort("20050", nullptr), "20050");
++    EXPECT_EQ(tb::resolveAdbServerPort("20050", ""), "20050");
++    EXPECT_EQ(tb::resolveAdbServerPort("020050", nullptr), "20050");
++    // -adb-server-port takes precedence over ANDROID_ADB_SERVER_PORT.
++    EXPECT_EQ(tb::resolveAdbServerPort("20050", "20049"), "20050");
++    // Falls back to ANDROID_ADB_SERVER_PORT when option is absent or empty.
++    EXPECT_EQ(tb::resolveAdbServerPort(nullptr, "20049"), "20049");
++    EXPECT_EQ(tb::resolveAdbServerPort("", "20049"), "20049");
++    // Explicit invalid or default-5037 option does not fall back to env.
++    EXPECT_EQ(tb::resolveAdbServerPort("5037", "20049"), "");
++    EXPECT_EQ(tb::resolveAdbServerPort("bad", "20049"), "");
++    EXPECT_EQ(tb::resolveAdbServerPort("0", "20049"), "");
++    EXPECT_EQ(tb::resolveAdbServerPort("65536", "20049"), "");
++    // Unusable env or both absent yields empty.
++    EXPECT_EQ(tb::resolveAdbServerPort(nullptr, "5037"), "");
++    EXPECT_EQ(tb::resolveAdbServerPort(nullptr, "bad"), "");
++    EXPECT_EQ(tb::resolveAdbServerPort(nullptr, nullptr), "");
++    EXPECT_EQ(tb::resolveAdbServerPort("", ""), "");
++}
++
++TEST(LeanTitleBarLogic, WithAdbServerPort) {
++    EXPECT_EQ(tb::withAdbServerPort("20050", {"shell", "id"}),
++              (std::vector<std::string>{"-P", "20050", "shell", "id"}));
++    EXPECT_EQ(tb::withAdbServerPort("", {"shell", "id"}),
++              (std::vector<std::string>{"shell", "id"}));
++}
++
+ TEST(LeanTitleBarLogic, ThemeFromEnv) {
+     // The manager passes MODAVD_THEME=light|dark|system (ModAVD#386).
+     EXPECT_EQ(tb::themeFromEnv("light"), tb::Theme::Light);

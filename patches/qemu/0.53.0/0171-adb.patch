@@ -1,0 +1,127 @@
+From 72c956d041fdca824349980ea46bb4d0226d7e8a Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 21:58:43 +0100
+Subject: [PATCH 171/193] =?UTF-8?q?adb:=20=E5=BC=80=E6=9C=BA=E6=97=B6?=
+ =?UTF-8?q?=E6=AF=8F=E4=B8=AA=E5=80=99=E9=80=89=E8=B7=AF=E5=BE=84=E5=8F=AA?=
+ =?UTF-8?q?=E6=9F=A5=E4=B8=80=E6=AC=A1=E5=8D=8F=E8=AE=AE=E7=89=88=E6=9C=AC?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+先按环境变量、启动目录和 PATH 的顺序去重。用同一次探测校验可执行文件并保存协议版本，探测失败的路径不参与选择。找不到匹配服务端的版本时取第一个最高版本，保留原来的搜索顺序。
+
+Refs ModAVD/ModAVD#537
+---
+ .../emulation/control/adb/AdbInterface.cpp    | 71 ++++++++-----------
+ 1 file changed, 31 insertions(+), 40 deletions(-)
+
+diff --git a/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp b/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp
+index 48d3ff3c1..0a524a5f3 100644
+--- a/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp
++++ b/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp
+@@ -15,7 +15,7 @@
+ #include "android/emulation/control/adb/AdbInterface.h"
+ 
+ #include <assert.h>    // for assert
+-#include <algorithm>   // for all_of, sort
++#include <algorithm>   // for all_of, find, max_element
+ #include <fcntl.h>     // for O_CREAT, O_EXCL, O_RDONLY
+ #include <inttypes.h>  // for PRId64
+ #include <stdint.h>    // for int64_t
+@@ -382,7 +382,6 @@ static Optional<int> extractProtocolVersion(std::string_view adbPath) {
+ // Returns nothing:
+ // - if the path does not exist.
+ // - if the path is not executable.
+-// - if the executable does not produce a version string.
+ static Optional<std::string> platformPath(std::string_view root) {
+     if (root.empty()) {
+         LOG(DEBUG) << " no root specified: ";
+@@ -396,31 +395,22 @@ static Optional<std::string> platformPath(std::string_view root) {
+ }
+ 
+ std::vector<std::string> AdbLocatorImpl::availableAdb() {
+-    std::vector<std::string> available = {};
+-    // First try finding ADB by the environment variable.
+-    auto adb = platformPath(android::ConfigDirs::getSdkRootDirectoryByEnv());
+-    if (adb && extractProtocolVersion(*adb)) {
+-        available.push_back(std::move(*adb));
+-    }
+-
+-    // Try finding it based on the emulator executable
+-    adb = platformPath(android::ConfigDirs::getSdkRootDirectoryByPath());
+-    if (adb && extractProtocolVersion(*adb)) {
+-        available.push_back(std::move(*adb));
+-    }
+-
+-    // See if it is on the path.
+-    adb = System::get()->which(PathUtils::toExecutableName("adb"));
+-    if (adb && extractProtocolVersion(*adb)) {
+-        available.push_back(std::move(*adb));
+-    }
+-
+-    LOG(DEBUG) << "Found: " << available.size() << " adb executables";
+-    for (const auto& install : available) {
+-        LOG(DEBUG) << "Adb: " << install;
+-    }
+-
+-    return available;
++    // The launcher and the environment often point to the same SDK. Keep
++    // search order and deduplicate before running any child processes.
++    std::vector<std::string> candidates;
++    auto add = [&candidates](Optional<std::string> path) {
++        if (!path) {
++            return;
++        }
++        if (std::find(candidates.begin(), candidates.end(), *path) ==
++            candidates.end()) {
++            candidates.push_back(std::move(*path));
++        }
++    };
++    add(platformPath(android::ConfigDirs::getSdkRootDirectoryByEnv()));
++    add(platformPath(android::ConfigDirs::getSdkRootDirectoryByPath()));
++    add(System::get()->which(PathUtils::toExecutableName("adb")));
++    return candidates;
+ }
+ 
+ // Gets the reported adb protocol version from the given executable
+@@ -444,10 +434,12 @@ std::unique_ptr<AdbInterface> AdbInterface::Builder::build() {
+ 
+ // Discovers which adb executables are available.
+ void AdbInterfaceImpl::discoverAdbInstalls() {
+-    auto adbs = mLocator->availableAdb();
+-    for (const auto& install : adbs) {
+-        mAvailableAdbInstalls.push_back(std::make_pair(
+-                install, mLocator->getAdbProtocolVersion(install)));
++    // Use the same probe to validate the executable and remember its
++    // protocol. A failed or unparseable 'adb version' is not a usable adb.
++    for (auto& install : mLocator->availableAdb()) {
++        if (auto version = mLocator->getAdbProtocolVersion(install)) {
++            mAvailableAdbInstalls.emplace_back(std::move(install), version);
++        }
+     }
+ }
+ 
+@@ -498,15 +490,14 @@ void AdbInterfaceImpl::selectAdbPath() {
+         }
+     }
+ 
+-    // Sort available adb installations by protocol version. Unknown versions
+-    // are least preferred. Note that we sort using >=, so biggest numbers
+-    // first.
+-    std::sort(mAvailableAdbInstalls.begin(), mAvailableAdbInstalls.end(),
+-              [](const AdbEntry& fst, const AdbEntry& snd) {
+-                  return fst.second &&
+-                         (!snd.second || fst.second >= snd.second);
+-              });
+-    std::tie(mAutoAdbPath, adbVersion) = mAvailableAdbInstalls.front();
++    // Prefer the newest protocol without reordering equally good SDKs
++    // or changing search order for a subsequent daemon match.
++    const auto best = std::max_element(
++            mAvailableAdbInstalls.begin(), mAvailableAdbInstalls.end(),
++            [](const AdbEntry& a, const AdbEntry& b) {
++                return a.second < b.second;
++            });
++    std::tie(mAutoAdbPath, adbVersion) = *best;
+     mAdbVersionCurrent = adbVersion ? *adbVersion >= kMinAdbProtocol : false;
+ }
+ 
