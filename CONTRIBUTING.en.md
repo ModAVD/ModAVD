@@ -39,7 +39,7 @@ What follows are the points that matter most before you open an issue or a PR.
 - Adding or changing a workflow: pin third-party actions to a full 40-character commit SHA, do not use `pull_request_target`, and do not use self-hosted runners. `mirrorchyan_*.yml` is maintained by MirrorChyan and is kept as it is.
 - A green CI run only means that the static, build or protocol checks that repository declares have passed. It does not mean a full build, a Windows start on real hardware, GPU or game compatibility has been verified, and it does not mean the full AUTO-MAS flow has been verified.
 - Changes that cross repositories (protocol, version, or full-package integration) must state, in each repository involved, the baseline, the dependencies and what was actually verified. One repository's CI result cannot stand in for verification in another.
-- We do not accept build CI: the source plus build output is about 124 GB, which GitHub's free machines cannot handle, and a self-hosted runner would let external PRs run arbitrary commands on that machine (see #5).
+- We do not accept build CI: the source plus build output is over a hundred GB for the classic engine and about 27 GB for the new one, which GitHub's free machines cannot handle, and a self-hosted runner would let external PRs run arbitrary commands on that machine (see #5).
 
 ## How pull requests are reviewed and merged
 

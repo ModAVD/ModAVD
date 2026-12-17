@@ -6,6 +6,10 @@
 这里的 `build-next.ps1` 是新引擎的构建和出包入口：它写的 `build-next-manifest.json` 随成品进入发版流程（`tools/pubrel/` 的 `release.ps1` 核对它）。它不参与经典引擎的 `build-sdk.ps1`、组包或发版。运行结果和仍需验证的项目见[上机记录](https://github.com/ModAVD/ModAVD/issues/299#issuecomment-7657445596)。
 正式包和 API 37 的 3、6 GiB 测量条件与逐次数据见[同机对照](RESULTS.md)。
 
+## 磁盘
+
+在维护者机器上量的约数：源码约 11.6 GiB，Bazel 编译缓存约 15 GiB；同时开几个构建目录（不同的 `-OutputRoot`），每个再加约 6.5 GiB。`-MinFreeGB` 默认 60。新引擎没有 Qt 界面要编，依赖合成一个预编译包，Bazel 又不在本地堆调试符号，所以比经典引擎小得多。
+
 ## 为什么需要本地清单
 
 2026-12-12 核对的 [AOSP 清单 120d664](https://android.googlesource.com/platform/manifest/+/120d664b6ff51738f70cefbed7fb87550183f758/default.xml)
