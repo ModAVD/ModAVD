@@ -3609,11 +3609,43 @@ class ReleaseChecks(unittest.TestCase):
             release.incoming(SimpleNamespace(output=str(out), repository=str(changed_clone), keep_incoming=[]))
         self.assertTrue((changed_clone / "incoming/fix-a/tests/probe.py").exists())
 
-    def notes_text(self, changes=None, upper="## 更新内容\n\n- x", version="v0.33.0", build=None):
+    def notes_text(self, changes=None, upper="## 更新内容\n\n- x", version="v0.33.0", build=None, **extra):
         build = checks.version_key(version)[1] if build is None else build
         data = {"version": version, "build": build, "upstream": "37.2.10", "min_automas": "5.7.0",
                 "changes": changes or {version: {"修复": ["修好一处"]}, "v0.32.0": {"变更": ["读写更快"]}}}
+        data.update(extra)
         return checks.machine_line(data) + "\n" + upper + "\n\n" + checks.SEPARATOR + "\n\n## 下载\n"
+
+    def test_updater_fields(self):
+        for extra in ({"min_updater": "0.53.0"}, {"next_only": False}, {"min_updater": "v0.53.0", "next_only": True}):
+            machine = checks.check_announcement(self.notes_text(**extra))
+            self.assertEqual({k: machine[k] for k in extra}, extra)
+        for extra in ({"min_updater": None}, {"min_updater": 53}, {"min_updater": "v0.53"}, {"min_updater": "none"},
+                      {"next_only": 1}, {"next_only": "true"}, {"next_only": None}, {"unknown": True}):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                checks.check_announcement(self.notes_text(**extra))
+
+    def test_collect_updater_fields(self):
+        log = self.folder() / "changelog.json"
+        release.save(log, [])
+        guards = {"min_updater": "v0.38.0", "next_only": True}
+
+        def collect(build, expected, **options):
+            version = f"0.{build}.0"
+            release.collect_changelog(log, version, build, {"修复": [("修好一处", "Fixed one thing")]}, **options)
+            fields = release.text_fields(version, build, "37.2.10", log, release.SAMPLE_OWN)
+            machine = checks.check_announcement(release.render_notes({**fields, **release.SAMPLE_ASSETS}))
+            for data in (release.load(log)[0], machine):
+                self.assertEqual({k: data[k] for k in guards if k in data}, expected)
+
+        collect(39, guards, **guards)
+        collect(40, {})
+        collect(40, guards, **guards)
+        collect(40, {})
+        collect(40, {"next_only": True}, min_updater="none", next_only=True)
+        collect(40, {"min_updater": "0.39.0"}, min_updater="0.39.0")
+        with self.assertRaisesRegex(ValueError, "min_updater"):
+            collect(40, {}, min_updater="0.39")
 
     def test_announcement_checks(self):
         checks.check_announcement(self.notes_text(), "v0.33.0", 33)

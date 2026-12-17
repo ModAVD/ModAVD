@@ -25,6 +25,9 @@ param(
     [string[]]$NoteEn = @(),
     # the AUTO-MAS version this release needs ('none' = no requirement); default: the previous version's
     [string]$MinAutoMas,
+    # Only for this collection: minimum installed ModAVD version and whether classic instances block the update
+    [ValidateNotNullOrEmpty()][string]$MinUpdater,
+    [switch]$NextOnly,
     # changelog.d files this release holds back, <repository>:<file name> (ModAVDManager:262-installer.feat.md); written
     # to config\changelog-held.json for this version, kept on a rerun without -Hold; 'none' clears (ModAVD#354)
     [string[]]$Hold = @(),
@@ -62,6 +65,8 @@ if ($KernelsuRepo) { $arguments += @('--kernelsu-repo', $KernelsuRepo) }
 foreach ($item in $Note) { $arguments += @('--note', $item) }
 foreach ($item in $NoteEn) { $arguments += @('--note-en', $item) }
 if ($MinAutoMas) { $arguments += @('--min-automas', $MinAutoMas) }
+if ($MinUpdater) { $arguments += @('--min-updater', $MinUpdater) }
+if ($NextOnly) { $arguments += '--next-only' }
 foreach ($item in $Hold) { $arguments += @('--hold', $item) }
 foreach ($topic in ($KeepIncoming -split ',')) {
     if ($topic.Trim()) { $arguments += @('--keep-incoming', $topic.Trim()) }
