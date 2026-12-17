@@ -16,7 +16,7 @@ release-chain.ps1：发版链从「改组件版本号」到「开好 ModAVD 发�
      发版分支上还没有、或者和这次的不一样的，开 PR 写 release/<版本>.SHA256SUMS.txt 和 component-notes 生成的 release/<版本>.md，
      等检查、合并。之后只改了 release/ 下文件的提交，产物沿用，不重编。
   4. changelog：ModAVD 的发版 worktree（<WorkRoot>\ModAVD，分支 release-prep/<版本>，从 upstream 的 release/0.<N>；没有这条分支就从
-     main 头建）里跑 collect-changelog.ps1（-Note、-NoteEn、-MinAutoMas、-Hold、-KeepIncoming 照传），输入法重签了就把它的哈希钉进
+     main 头建）里跑 collect-changelog.ps1（-Note、-NoteEn、-MinAutoMas、-MinUpdater、-NextOnly、-Hold、-KeepIncoming 照传），输入法重签了就把它的哈希钉进
      tools/pubrel/config/components.SHA256SUMS.txt，提交。
   5. package：用这个 worktree 的 release.ps1 打包。输入（worktree 里 package/、bridge/、prefetch/、scripts/、tools/pubrel/ 的树，组件发版
      分支头，组件产物、SDK、私有隐私规则、社区版管理器参数）记成指纹：指纹没变、输出还在且没有本轮产物以外的改动就不重打；任何一项变了（比如组件发版分支上改了
@@ -59,7 +59,8 @@ param(
     # with -NextEngine the goldfish\ and qemu11\ replay repositories are under SrcRoot
     [string]$NextSrc,
     # collect-changelog.ps1
-    [string[]]$Note = @(), [string[]]$NoteEn = @(), [string]$MinAutoMas, [string[]]$Hold = @(),
+    [string[]]$Note = @(), [string[]]$NoteEn = @(), [string]$MinAutoMas,
+    [ValidateNotNullOrEmpty()][string]$MinUpdater, [switch]$NextOnly, [string[]]$Hold = @(),
     # release.ps1 -CommunityManager: latest, or a ZIP
     [string]$CommunityManager = 'latest',
     # From 0.53.0: independent community Flutter UI; '' disables it.
@@ -1678,6 +1679,8 @@ try {
     foreach ($n in $Note) { $ccl += @('-Note', $n) }
     foreach ($n in $NoteEn) { $ccl += @('-NoteEn', $n) }
     if ($MinAutoMas) { $ccl += @('-MinAutoMas', $MinAutoMas) }
+    if ($MinUpdater) { $ccl += @('-MinUpdater', $MinUpdater) }
+    if ($NextOnly) { $ccl += '-NextOnly' }
     if ($KeepIncoming) {
         Assert-IncomingTools  # worktree 可能刚并入了更新的发版分支
         $ccl += @('-KeepIncoming', ($KeepIncoming -join ','))
