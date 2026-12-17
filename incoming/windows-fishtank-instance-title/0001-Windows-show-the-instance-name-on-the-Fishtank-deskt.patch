@@ -1,16 +1,18 @@
-From 33bab0ab9a854dfdd4f2c8c8088f895928302f5f Mon Sep 17 00:00:00 2001
+From f6ff91edefbeb93e93e30d7c7c997f9df7e9fc6a Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
-Date: Thu, 17 Dec 2026 19:58:46 +0100
+Date: Thu, 17 Dec 2026 20:09:42 +0100
 Subject: [PATCH] Windows: show the instance name on the Fishtank desktop tab
 
 Refs ModAVD/ModAVD#668
+
+Change-Id: I252ba1dc99d3c33deebba6cbd817929afcacc7f8
 ---
  .../fishtank/app-tabs/fishtank-app-tabs.cpp   | 13 +++-
  .../android/skin/qt/emulator-qt-window.cpp    | 11 +++-
  .../src/android/skin/qt/emulator-qt-window.h  |  2 +
- .../src/android/skin/qt/lean-title-bar.cpp    | 64 ++++++++-----------
+ .../src/android/skin/qt/lean-title-bar.cpp    | 66 ++++++++-----------
  .../src/android/skin/qt/lean-title-bar.h      |  2 +-
- 5 files changed, 52 insertions(+), 40 deletions(-)
+ 5 files changed, 53 insertions(+), 41 deletions(-)
 
 diff --git a/android/android-ui/apps/fishtank/app-tabs/fishtank-app-tabs.cpp b/android/android-ui/apps/fishtank/app-tabs/fishtank-app-tabs.cpp
 index da0d0a4de..8645a9b83 100644
@@ -86,7 +88,7 @@ index 830cb6182..dd30eb821 100644
  #ifdef __APPLE__
      // See grabMouse/releaseMouse.
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
-index b6cdee0cf..82e31e295 100644
+index b6cdee0cf..cb1df02c1 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
 @@ -17,6 +17,7 @@
@@ -105,7 +107,15 @@ index b6cdee0cf..82e31e295 100644
                     "#leanTitleBar QPushButton[leanAppControl=\"true\"]:focus { border-color: %2; }"
                     "#leanTitleBar QPushButton[leanAppIconOnly=\"true\"] { padding: 0; text-align: center; }")
              .arg(QLatin1String(p.background), QLatin1String(p.text),
-@@ -177,8 +179,6 @@ constexpr int kTabButtonInsets = 8;  // 3px padding plus 1px border on both side
+@@ -170,15 +172,13 @@ constexpr int kTabTop = 4;
+ constexpr int kTabGap = 2;  // minimum; trade spacing for text before eliding
+ constexpr int kPreferredTabGap = 6;
+ constexpr int kDesktopTabMin = 24;
+-constexpr int kDesktopTabMax = 144;
++constexpr int kDesktopTabMax = 224;  // room for a typical name on a wide window
+ constexpr int kAppTabBodyMin = 46;
+ constexpr int kAppTabCloseWidth = 22;
+ constexpr int kTabButtonInsets = 8;  // 3px padding plus 1px border on both sides
  constexpr int kTabIconTextGap = 4;  // QPushButton icon-to-text spacing
  constexpr int kOverflowWidth = 21;
  constexpr int kCaptionGrip = 18;
