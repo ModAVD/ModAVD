@@ -36,7 +36,7 @@ if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
-    'Get-PatchExport', 'Find-Issues', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
+    'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
@@ -626,6 +626,45 @@ Check ($issues.Count -eq 1 -and $issues[0].Issue -eq 7 -and $issues[0].Note -mat
 $IssueNumbers = @('8')
 Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找不到修它的 PR' 'first release: an issue no patch names is still reported'
 
+# 标题不是发版标志：#636 是功能，改过标题的发版 PR 也不算修复；同一 PR 对多张工单只查一次。
+& {
+    $IssueNumbers = @('635', '636')
+    $KeepIncoming = @()
+    $seen = @{}
+    function Get-GhJson {
+        if ($args[0] -eq 'issue') { return @{ state = 'OPEN'; title = 'fix' } }
+        if ($args[0] -ne 'pr' -or $args[-1] -ne 'headRefName,baseRefName,files') { throw "unexpected gh $args" }
+        $num = $args[2]
+        if ($seen.ContainsKey($num)) { throw "duplicate PR request #$num" }
+        $seen[$num] = $true
+        $data = @{ title = 'release'; baseRefName = 'release/0.53'; files = @(@{ path = 'tools/pubrel/release.ps1' }) }
+        switch ($num) {
+            636 { $data.title = '发版工具：附带社区管理器'; $data.headRefName = 'feat/community-flutterui'; $data.baseRefName = 'main' }
+            645 { $data.headRefName = 'release-prep/0.53.0' }
+            482 { $data.headRefName = 'release-files/0.53.0' }
+            483 { $data.headRefName = 'release-files/0.53.0-2' }
+            484 { $data.headRefName = 'release-prep/0.53.0-changelog'; $data.files = @(@{ path = 'changelog.d/test.fix.md' }) }
+            485 { $data.headRefName = 'release-prep/0.53.0'; $data.baseRefName = 'main' }
+            486 { $data.headRefName = 'release-prep/0.52.0' }
+            487 { $data.headRefName = 'release-prep/0.53.0-fix' }
+            488 { $data.headRefName = '' }
+            default { throw "unexpected PR $args" }
+        }
+        $data
+    }
+    function Invoke-GhRead {
+        if ($args[1] -notlike '*/timeline' -or $args[-1] -match 'title' -or $args[-1] -notmatch 'merged_at') { throw "unexpected timeline $args" }
+        'ModAVD/ModAVD#636', 'ModAVD/ModAVD#645', 'other/ModAVD#512', 'ModAVD/ModAVDManager#482',
+        'ModAVD/ModAVDManager#483', 'ModAVD/ModAVD#484', 'ModAVD/ModAVD#485', 'ModAVD/ModAVD#486', 'ModAVD/ModAVD#487'
+    }
+    $got = Find-Issues @()
+    Check ($got.Count -eq 2 -and ($seen.Keys | Sort-Object) -join ',' -eq '482,483,484,485,486,487,636,645') 'cache branch and file lookups, including release and notes-only PRs'
+    foreach ($row in $got) {
+        Check ($row.Prs -join ',' -eq 'ModAVD#485,ModAVD#486,ModAVD#487,ModAVD#636') 'exclude only generated release branch pairs, not feature titles'
+    }
+    Check-Throws { Get-IssuePr 'ModAVD/ModAVD' 488 } '来源或目标分支' 'missing PR metadata cannot count as a fix'
+}
+
 # 时间线和文件列表用离线数据，文件分类跑汇总更新说明用的 Python。
 & {
     $Python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
@@ -643,6 +682,9 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     }
     function Get-GhJson {
         if ($args[0] -eq 'issue') { return @{ state = 'OPEN'; title = 'fix' } }
+        if ($args[0] -eq 'pr' -and $args[-1] -like 'headRefName,*') {
+            return @{ headRefName = 'fix/feature'; baseRefName = 'main'; files = @(@{ path = 'file' }) }
+        }
         if ($args[0] -ne 'pr' -or $args[-1] -ne 'body') { throw "unexpected gh $args" }
         switch ($args[2]) {
             '549' { @{ body = "See ModAVD/ModAVD#537`r`nRefs ModAVD/ModAVD#483`r`nRefs ModAVD/ModAVD#538" } }
@@ -651,11 +693,10 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         }
     }
     function Invoke-GhRead {
-        if ($args[0] -eq 'pr') { return 'false' }
         if ($args[1] -match '/issues/(\d+)/timeline$') {
             $id = $Matches[1]
             if (-not $timeline.ContainsKey($id)) { throw "unexpected issue #$id" }
-            foreach ($ref in $timeline[$id]) { "ModAVD/$ref`tfix" }
+            foreach ($ref in $timeline[$id]) { "ModAVD/$ref" }
         } elseif ($args[1] -match '/pulls/(\d+)/files$' -and $args -contains '--paginate') {
             switch ($Matches[1]) {
                 '533' { '["incoming/windows-keymap-tap-hints/0001.patch","changelog.d/483-tap-sequence-hints.fix.md"]' }
