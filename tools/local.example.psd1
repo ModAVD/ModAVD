@@ -11,8 +11,10 @@
     TempRoot       = ''
     # 输出目录和发版克隆绝不能落进去的目录（源码、备份、生产环境的根目录）。EmuSrc 和被打包的 SDK 总是算在内
     ProtectedRoots = @()
-    # 写之前要求磁盘至少空出多少 GiB；不写就是 120
+    # 写之前要求磁盘至少空出多少 GiB；不写就是 120（build-sdk.ps1 -WindowOnly 是 30）
     # MinFreeGB    = 120
+    # build-sdk.ps1 -WindowOnly 的底子 SDK（经典引擎沿用它的，有 emulator\ 和 build-info.json）；空着就是 <EmuSrc>\sdk-0.53.0
+    WindowBaseSdk  = ''
 
     # ---- 发版（tools\pubrel\release.ps1）
     # 私有隐私规则 privacy-private-rules.json（真名、私人邮箱、主机名、本机目录这类规则）：只放在本机、仓库外面，

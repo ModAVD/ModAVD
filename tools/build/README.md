@@ -1,0 +1,103 @@
+# 编经典引擎和窗口程序
+
+**简体中文** | [English](README.en.md)
+
+<!-- README.md 和 README.en.md 逐节对应：改了其中一份，请在同一个 PR 里把另一份也改了。 -->
+
+这里是从 AOSP 模拟器源码树编 ModAVD 的经典引擎 SDK 和窗口程序 `fishtank.exe` 的脚本。新一代引擎的构建在 [`next/`](next/README.md)。
+
+| 文件 | 做什么 |
+| --- | --- |
+| `build-sdk.ps1` | 增量编出 `sdk-0.N.0`；`-WindowOnly` 只编窗口程序，见下面 |
+| `fishtank.py` | 把 `fishtank.exe` 放进 SDK 并检查它导入的 DLL；`build` 子命令只编、只装 `fishtank` 一个目标 |
+| `window-sparse.ps1` | 精简检出：Qt、common、clang 三个预编译项目只检出 Windows 要的部分 |
+| `test_fishtank.py` | `fishtank.py` 的离线测试（CI 跑） |
+
+发版流程里怎么用这些产物见 [tools/pubrel/README.md](../pubrel/README.md)「构建」。
+
+## 0.54 起：经典引擎不再重编，只编窗口程序
+
+新建实例只用新引擎以后，经典引擎（安卓 14）本体固定在 0.53.0，不再重编；新引擎的窗口程序 `fishtank.exe` 仍从经典源码树编。所以：
+
+- 每版只重编 `fishtank.exe`：`build-sdk.ps1 -WindowOnly -Version <这一版>`。它只跑 CMake 配置、只编只装 `fishtank` 一个目标（全编的约 4 成命令），把底子 SDK（默认 `<EmuSrc>\sdk-0.53.0`）复制成 `sdk-0.53.0-w<版本>`，换上新的 `fishtank.exe`，`Pkg.BuildId` 保持 0.53.0。
+- `fishtank.exe` 运行时用的是底子 SDK 里的 Qt、`libandroid-emu-*`、protobuf、abseil 等 DLL。所以新编出来的 exe 导入的每个非系统 DLL 都要和底子里的是同一份代码（除了链接时间戳逐字节相同：同样的代码重新链接只差这几处），`fishtank.py install --require-same-dlls` 会逐个比，不同就停：说明这次改动动到了共享库，只换 exe 会和旁边的 DLL 对不上。
+- 源码树只要编窗口要的部分，用精简清单 [`manifests/window.xml`](../../manifests/window.xml) 加 `window-sparse.ps1`。
+
+## 精简源码检出
+
+完整的 AOSP 模拟器检出（`emu-main-dev`，depth=1）要下载约 32 GB、展开约 64 GB，编完 `objs` 和 `dist` 再加 50 GB 以上。只编窗口时用精简检出：
+
+| | 下载 | 展开 |
+| --- | ---: | ---: |
+| 完整检出 | 约 32 GB | 约 64 GB |
+| `manifests/window.xml` | 约 7.4 GB | 约 33 GB |
+| 再加 `window-sparse.ps1` | 约 7.4 GB（git 对象不变） | 约 7 GB |
+
+数字是 0.53.0 那份检出量出来的（GiB）。只编 `fishtank` 时 `objs` 估计 5–10 GB（`fishtank` 闭包的 obj、lib 约 3 GB，加上 pdb），不再有 `dist`。
+
+`window.xml` 从 `manifest-0.53.0.xml` 来，去掉了经典引擎本体才用的 jdk、deqp、adt-infra、archive、mesa3d、mesa、mesa-deps、tools/emulator、system-images；`external/qemu` 的 CMake 配置要整棵树，配置阶段读到的小项目都留着。qemu、gfxstream、crashpad 直接取组织源码仓库 [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu)、[ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream)、[ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) 的 `release/0.53`，已经按 `patches/` 回放好，不用自己回放。
+
+```powershell
+# 新检出（目录名尽量短：Windows 没开长路径时源码树里最深的路径接近 260 个字符）
+mkdir E:\aosp; cd E:\aosp
+repo init -u https://github.com/ModAVD/ModAVD -b main -m manifests/window.xml --depth=1
+repo sync -c -j8 --no-tags --no-clone-bundle
+# Qt、common、clang 只留 Windows 要的（在 ModAVD 的克隆里跑；-Disable 恢复完整检出）
+pwsh -NoProfile -File <ModAVD 克隆>\tools\build\window-sparse.ps1 -Root E:\aosp
+```
+
+`window-sparse.ps1` 只改这三个项目自己的稀疏检出设置（git 非 cone 模式），`repo sync` 之后还在：
+
+- Qt：根目录的文件、`deps\`、`windows_msvc-x86_64\`（约 3.2 GB，完整约 16.8 GB）；
+- common：去掉各库下的 `linux*`、`darwin*` 子目录（约 0.8 GB，完整约 9.1 GB）；
+- clang：根目录的文件、`toolchain-prebuilts\` 和 `external/qemu/android/build/toolchains.json` 指定的版本（约 0.9 GB，完整约 4.8 GB）。
+
+已有的完整检出也可以原地变成精简检出：在 `.repo\local_manifests\` 里用 `<remove-project>` 去掉上面那几个项目（`repo sync` 就不会拉回来），删掉它们的工作区和 `.repo\projects`、`.repo\project-objects` 里对应的目录，再跑 `window-sparse.ps1`。精简检出只能编窗口：`-WindowOnly` 的源码快照把没有的项目记成 `omitted`，不会给它们编一个提交号；完整构建（不带 `-WindowOnly`）的快照在精简检出里第一步就停，不会白编一个多小时的经典引擎。
+
+**按 `window.xml` 新拉的检出只给开发者自己编着试，发版用的 `-WindowOnly` 在它上面跑不通。** qemu、gfxstream、crashpad 取的是组织仓库回放出来的 `release/0.53`（`depth=1`），提交号和 `sdk-0.53.0` 的 `build-info.json` 里记的原始 `mas/*` 头不同，`window-snapshot` 要求新头建在经典构建头之上，这一步就会停；导出补丁也拿不到基准提交。发版要在保留 `mas/*` 历史的维护者源码树上原地精简（上一段）。
+
+## 要装的东西
+
+- Visual Studio 2022 Build Tools（`toolchains.json` 要求 17 以上）：「使用 C++ 的桌面开发」，含 MSVC v143（0.53.0 用的是 14.44）、C++ ATL（链接要 `atls.lib`）；DIA SDK 随 Build Tools 带。
+- Windows SDK 10.0.26100。
+- Python 3.12（`cmake.py` 和 CMake 用 PATH 里的；`build-sdk.ps1` 按 `-Python`、`MODAVD_PYTHON`、本机配置 `Python` 找）。
+- Git 2.27 以上（`sparse-checkout`）、repo、PowerShell 7。
+- 编译器 clang（`clang-r596125`）、CMake、ninja 都在源码树的 `prebuilts\` 里，不用另装。
+- 底子 SDK：维护者用 `<EmuSrc>\sdk-0.53.0`（带 `build-info.json`）。只想自己编来试的开发者，用装好的 ModAVD 0.53.0 及以后版本根目录下的 `sdk\emulator` 做运行环境（见下）。
+
+## 只编窗口
+
+发版用（维护者）：
+
+```powershell
+pwsh -NoProfile -File tools/build/build-sdk.ps1 -WindowOnly -Version 0.54.0 -WhatIf
+```
+
+去掉 `-WhatIf` 才会实际编。`-Build` 不用给，取底子 SDK 的构建号（给了就要一样）；`-BaseSdk` 默认本机配置 `WindowBaseSdk`，再是 `<EmuSrc>\sdk-0.53.0`；`-MinFreeGB` 默认 30。步骤：
+
+1. `release_tools.py window-snapshot` 取源码快照：底子 SDK 的 `build-info.json` 原样（它描述沿用的经典引擎），加上 `window_build`（版本、精简检出的清单、比经典构建头前进了的仓库各一组 `window/<仓库>/<版本>` 补丁）。新头要建在经典构建头之上，否则停。
+2. `cmake.py` 只配置（编译、打包等任务都关掉），`fishtank.py build` 用源码树自己的编译环境跑 `cmake --build objs --target fishtank` 和 `cmake --install objs --component fishtank`。
+3. 再取一次快照，和编之前的比，源码变了就停。
+4. 复制底子 SDK 的 `emulator\` 到 `sdk-0.53.0-w<版本>\emulator\`，`fishtank.py install --require-same-dlls` 换上新 exe 并比 DLL。
+5. 写 `build-info.json`（带 `fishtank.exe` 的哈希），放执行桥载荷（同普通构建）。
+
+开发者自己编来试（不发版、不要快照）：
+
+```powershell
+cd E:\aosp\external\qemu
+# clean、removeleftover 一定要关：clean 默认会删掉整个 --out（这里就是 objs 增量编译缓存）
+python android\build\python\cmake.py --out E:\aosp\objs --task-disable clean --task-disable removeleftover --task-disable compile --task-disable distribution --task-disable prebuilts --task-disable ctest --task-disable emugentest --task-disable genentriestest --task-disable coveragereport --task-disable packagesamples --task-disable zipintegrationtests --task-disable integrationtest
+python <ModAVD 克隆>\tools\build\fishtank.py build --aosp E:\aosp --objs E:\aosp\objs
+# 编出来的在 E:\aosp\objs\distribution-fishtank\fishtank\fishtank.exe。和 ModAVD 0.53.0 起的 sdk\emulator 比 DLL：
+python <ModAVD 克隆>\tools\build\fishtank.py install --objs E:\aosp\objs --engine <ModAVD 根目录的副本>\sdk\emulator --require-same-dlls
+```
+
+`install` 会覆盖目标里的 `fishtank.exe`：对着 ModAVD 根目录的副本做，不要直接改正在用的那份。
+
+## 完整构建（经典引擎本体）
+
+```powershell
+pwsh -NoProfile -File tools/build/build-sdk.ps1 -Build 0.42 -WhatIf
+```
+
+要完整检出。参数和步骤见 [tools/pubrel/README.md](../pubrel/README.md)「构建」。0.54 起正常不再走这条。

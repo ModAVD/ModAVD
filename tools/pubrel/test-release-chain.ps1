@@ -1,7 +1,7 @@
 #requires -Version 7.3
 <#
 release-chain.ps1 的离线测试：不跑整条链，从脚本里取出汇总和组包两步、可以单独测的函数（Test-NextEngineShipped、
-Invoke-ReplayNextGoldfish、Invoke-ReplayNextQemu、Write-Plan），用临时目录里现建的小 git 仓库当回放仓库和源码树。
+Invoke-ReplayNextGoldfish、Invoke-ReplayNextQemu、Invoke-ReplayWindow、Write-Plan），用临时目录里现建的小 git 仓库当回放仓库和源码树。
 不碰真实仓库、不联网。
 
   pwsh -NoProfile -File tools/pubrel/test-release-chain.ps1 [-Work <临时目录>]
@@ -35,8 +35,8 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$t
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
-    'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
-    'Get-PatchExport', 'Find-Issues', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
+    'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
+    'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
@@ -367,6 +367,41 @@ Write-Host '== Resume after the release branch moves'
     Check (-not (Try-Git $Wt rev-parse -q --verify MERGE_HEAD) -and (Invoke-Git $Wt rev-parse HEAD) -ceq $before) 'no merge was left behind'
     Invoke-Git $Wt reset -q --hard
     Invoke-Git $Wt merge -q --no-edit "refs/remotes/upstream/$ReleaseBranch"
+
+    # 打包后同一行两边都改了：自动合并失败并退出，照提示手动合并再跑。
+    $before = Add-Commit $Wt 'a.txt' "prep`n" 'local preparation'
+    Done 'package' @{ fingerprint = 'fp'; output = $out; worktree = (Get-PackageWorktreeKey $false $before) }
+    $oldKey = $State.stages.package.data.worktree
+    $up = Add-Commit $Repository 'a.txt' "remote`n" 'conflicting release change'
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Check-Throws { Open-ReleaseWorktree } '可能有冲突' 'a real conflict stops the chain'
+    Check (-not (Try-Git $Wt rev-parse -q --verify MERGE_HEAD) -and (Invoke-Git $Wt rev-parse HEAD) -ceq $before) 'aborted the conflict'
+    & $GitExe -C $Wt merge -q --no-edit "refs/remotes/upstream/$ReleaseBranch"
+    Check ($LASTEXITCODE -eq 1 -and (Invoke-Git $Wt rev-parse MERGE_HEAD) -ceq $up) 'manual merge has a genuine conflict'
+    $resolved = Add-Commit $Wt 'a.txt' "resolved`n" 'resolve conflict'
+    $interrupted = Get-Content -LiteralPath $StatePath -Raw -Encoding utf8
+    Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -ceq "$resolved $before $up") 'resolution has the two intended parents'
+    $State = Get-Content -LiteralPath $StatePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    $pk = $State.stages.package
+    Write-Lf (Join-Path $Wt 'extra.txt') 'another edit'
+    Open-ReleaseWorktree
+    Check ($pk.data.worktree -ceq $oldKey -and -not (Test-PackageWorktree $pk)) 'an extra edit during manual resolution is not blessed'
+    Remove-Item -LiteralPath (Join-Path $Wt 'extra.txt')
+    Open-ReleaseWorktree
+    $State = Get-Content -LiteralPath $StatePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    $pk = $State.stages.package
+    Check ((Test-PackageWorktree $pk) -and $pk.data.repack -and $pk.data.worktree -cne $oldKey) 'a manual merge persists the new summary and forces repacking'
+    Open-ReleaseWorktree
+    Check ((Test-PackageWorktree $pk) -and (Invoke-Git $Wt rev-parse HEAD) -ceq $resolved) 'rerun accepts the resolution without merging again'
+
+    # 同一个冲突，但上游在手动解决的这段时间又前进了：先续接解冲突的提交，再并入新来的提交。
+    $State = $interrupted | ConvertFrom-Json -AsHashtable
+    $next = Add-Commit $Repository 'later.txt' 'next' 'upstream advances during conflict resolution'
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Open-ReleaseWorktree
+    $pk = $State.stages.package
+    Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -cmatch "^[0-9a-f]{40} $resolved $next$" -and
+        (Test-PackageWorktree $pk) -and $pk.data.repack -and -not $pk.data.conflictedUpstream) 'merged the next upstream after accepting the manual resolution'
 }
 
 # ================= 包做完停下以后换了 -KeepIncoming：旧包留下的 incoming/ 删除不能跟着提交
@@ -418,6 +453,49 @@ Write-Host '== Keep list changed after a finished package'
     $KeepIncoming = @('kept')
     Invoke-Package $files
     Check (& $kept) 'a package marked for repacking still has its products withdrawn first'
+}
+
+# ================= Re-export an unpublished build before invoking the packager, not while replaying the old output.
+Write-Host '== Candidate patch re-export'
+& {
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $WorkRoot = Join-Path $OwnRoot 'reexport'
+    $Wt = New-Repo (Join-Path $WorkRoot 'repo')
+    $ReleaseBranch = 'release/0.53'; $Build = '0.53'; $BuildFull = $Version = '0.53.0'
+    $Sdk = Join-Path $WorkRoot 'sdk'
+    $Output = $OutputRoot = Join-Path $WorkRoot 'out'
+    $StatePath = Join-Path $WorkRoot 'state.json'
+    $Tool = Join-Path $OwnRoot 'test-tool.py'
+    New-Item -ItemType Directory -Force (Join-Path $WorkRoot 'logs') | Out-Null
+    $old = "patches/qemu/$BuildFull/0001-old.patch"
+    $before = Add-Commit $Wt $old 'old candidate patch' 'old export'
+    $pk = @{ data = @{ fingerprint = 'old'; worktree = '' } }
+    $State = @{ stages = @{ package = $pk } }
+    Save-State
+    $savedBefore = Get-Content -LiteralPath $StatePath -Raw
+    $Python = { $global:LASTEXITCODE = 1 }
+    $PwshExe = { throw 'packager must not run after a failed re-export' }
+    Check-Throws { Invoke-Package @{} } '核对同一版重编的补丁导出失败' 'stop the chain on a nonzero re-export exit code'
+    Check (($State | ConvertTo-Json -Depth 8) -ceq $savedBefore -and
+        (Get-Content -LiteralPath $StatePath -Raw) -ceq $savedBefore -and
+        (Invoke-Git $Wt rev-parse HEAD) -ceq $before) 'failed re-export leaves memory, saved state and HEAD unchanged'
+
+    $Python = {
+        Check ($args[3] -ceq $Tool -and $args[4] -ceq 'reexport-candidate' -and
+            $args[$args.IndexOf('--repository') + 1] -ceq $Wt -and
+            $args[$args.IndexOf('--build') + 1] -ceq $BuildFull -and
+            $args[$args.IndexOf('--version') + 1] -ceq $Version -and
+            $args[$args.IndexOf('--snapshot') + 1] -ceq (Join-Path $Sdk 'build-info.json')) 'pass the candidate worktree and SDK snapshot to re-export'
+        Invoke-Git $Wt rm -q -- $old
+        Invoke-Git $Wt commit -qm 'restore candidate baseline'
+    }
+    $PwshExe = {
+        $saved = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable
+        Check ((Invoke-Git $Wt rev-parse HEAD^) -ceq $before -and -not (Test-Path -LiteralPath (Join-Path $Wt $old)) -and
+            $saved.stages.package.data.repack -and (Test-PackageWorktree $saved.stages.package)) 'restore in a forward commit and record its digest before the mock packager'
+        $global:LASTEXITCODE = 0
+    }
+    Invoke-Package @{}
 }
 
 # ================= 跑主流程的第 4、5 步（包括两处 -Until），不运行其他阶段。
@@ -608,6 +686,11 @@ New-Item -ItemType Directory -Path $classicDir -Force | Out-Null
 [IO.File]::WriteAllText((Join-Path $classicDir '0001-classic.patch'), 'classic patch of this release')
 $tree = Get-Tree $srcTree $head
 Write-Series (Join-Path $Output 'patches\series.json') 2 $head $tree
+# 同一份 series.json 里还有 next/qemu 组（由 Invoke-ReplayNextQemu 回放）：goldfish 的回放不该因它停下
+$seriesPath = Join-Path $Output 'patches\series.json'
+$rows = @(Get-Content -LiteralPath $seriesPath -Raw -Encoding utf8 | ConvertFrom-Json)
+$rows += [pscustomobject]@{ base = '1' * 40; dir = 'next/qemu/1'; head = '2' * 40; repo = 'third_party/qemu'; upstream = 'platform/external/qemu'; count = 1; platforms = @(, @('windows')); tree = '3' * 40 }
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows -Depth 5))
 Check (-not (Test-Path -LiteralPath (Join-Path $Output 'patches\next'))) 'the layout: the package output has no next\ export'
 $classicSource = [ordered]@{ Name = 'qemu'; Repo = 'ModAVD/ModAVDQemu'; Dir = 'qemu/0.51.0'; Head = 'c' * 40; Prev = 'e' * 40; New = $true }
 
@@ -626,6 +709,49 @@ Check ($issues.Count -eq 1 -and $issues[0].Issue -eq 7 -and $issues[0].Note -mat
 $IssueNumbers = @('8')
 Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找不到修它的 PR' 'first release: an issue no patch names is still reported'
 
+# 标题不是发版标志：#636 是功能，改过标题的发版 PR 也不算修复；同一 PR 对多张工单只查一次。
+& {
+    $IssueNumbers = @('635', '636')
+    $KeepIncoming = @()
+    $seen = @{}
+    function Get-GhJson {
+        if ($args[0] -eq 'issue') { return @{ state = 'OPEN'; title = 'fix' } }
+        if ($args[0] -ne 'pr' -or $args[-1] -ne 'headRefName,baseRefName,files') { throw "unexpected gh $args" }
+        $num = $args[2]
+        if ($seen.ContainsKey($num)) { throw "duplicate PR request #$num" }
+        $seen[$num] = $true
+        $data = @{ title = 'release'; baseRefName = 'release/0.53'; files = @(@{ path = 'tools/pubrel/release.ps1' }) }
+        switch ($num) {
+            636 { $data.title = '发版工具：附带社区管理器'; $data.headRefName = 'feat/community-flutterui'; $data.baseRefName = 'main' }
+            349 { $data.headRefName = 'rel/0.44.1'; $data.baseRefName = 'release/0.44' }
+            645 { $data.headRefName = 'release-prep/0.53.0' }
+            482 { $data.headRefName = 'release-files/0.53.0' }
+            483 { $data.headRefName = 'release-files/0.53.0-2' }
+            484 { $data.headRefName = 'release-prep/0.53.0-changelog'; $data.files = @(@{ path = 'changelog.d/test.fix.md' }) }
+            485 { $data.headRefName = 'release-prep/0.53.0'; $data.baseRefName = 'main' }
+            486 { $data.headRefName = 'release-prep/0.52.0' }
+            487 { $data.headRefName = 'release-prep/0.53.0-fix' }
+            488 { $data.headRefName = '' }
+            489 { $data.headRefName = 'rel/0.44.1' }
+            490 { $data.headRefName = 'rel/0.53.0-fix' }
+            default { throw "unexpected PR $args" }
+        }
+        $data
+    }
+    function Invoke-GhRead {
+        if ($args[1] -notlike '*/timeline' -or $args[-1] -match 'title' -or $args[-1] -notmatch 'merged_at') { throw "unexpected timeline $args" }
+        'ModAVD/ModAVD#636', 'ModAVD/ModAVD#645', 'other/ModAVD#512', 'ModAVD/ModAVDManager#482',
+        'ModAVD/ModAVDManager#483', 'ModAVD/ModAVD#484', 'ModAVD/ModAVD#485', 'ModAVD/ModAVD#486', 'ModAVD/ModAVD#487',
+        'ModAVD/ModAVD#349', 'ModAVD/ModAVD#489', 'ModAVD/ModAVD#490'
+    }
+    $got = Find-Issues @()
+    Check ($got.Count -eq 2 -and ($seen.Keys | Sort-Object) -join ',' -eq '349,482,483,484,485,486,487,489,490,636,645') 'cache branch and file lookups, including release and notes-only PRs'
+    foreach ($row in $got) {
+        Check ($row.Prs -join ',' -eq 'ModAVD#485,ModAVD#486,ModAVD#487,ModAVD#489,ModAVD#490,ModAVD#636') 'exclude current and legacy release pairs, not feature titles or lookalikes'
+    }
+    Check-Throws { Get-IssuePr 'ModAVD/ModAVD' 488 } '来源或目标分支' 'missing PR metadata cannot count as a fix'
+}
+
 # 时间线和文件列表用离线数据，文件分类跑汇总更新说明用的 Python。
 & {
     $Python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
@@ -643,23 +769,25 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     }
     function Get-GhJson {
         if ($args[0] -eq 'issue') { return @{ state = 'OPEN'; title = 'fix' } }
+        if ($args[0] -eq 'pr' -and $args[-1] -like 'headRefName,*') {
+            return @{ headRefName = 'fix/feature'; baseRefName = 'main'; files = @(@{ path = 'file' }) }
+        }
         if ($args[0] -ne 'pr' -or $args[-1] -ne 'body') { throw "unexpected gh $args" }
         switch ($args[2]) {
-            '549' { @{ body = "See ModAVD/ModAVD#537`r`nRefs ModAVD/ModAVD#483`r`nRefs ModAVD/ModAVD#538" } }
-            '563' { @{ body = "Refs ModAVD/ModAVD#535`nRefs ModAVD/ModAVD#5370`nRefs ModAVD/ModAVD#538" } }
+            '549' { @{ body = "See ModAVD/ModAVD#537`r`n- Refs ModAVD/ModAVD#483、ModAVD/ModAVD#538（补丁）" } }
+            '563' { @{ body = "修复：Refs: ModAVD/ModAVD#535, ModAVD/ModAVD#5370; see ModAVD/ModAVD#537`nRefs ModAVD/ModAVD#538" } }
             default { throw "unexpected PR body $args" }
         }
     }
     function Invoke-GhRead {
-        if ($args[0] -eq 'pr') { return 'false' }
         if ($args[1] -match '/issues/(\d+)/timeline$') {
             $id = $Matches[1]
             if (-not $timeline.ContainsKey($id)) { throw "unexpected issue #$id" }
-            foreach ($ref in $timeline[$id]) { "ModAVD/$ref`tfix" }
+            foreach ($ref in $timeline[$id]) { "ModAVD/$ref" }
         } elseif ($args[1] -match '/pulls/(\d+)/files$' -and $args -contains '--paginate') {
             switch ($Matches[1]) {
                 '533' { '["incoming/windows-keymap-tap-hints/0001.patch","changelog.d/483-tap-sequence-hints.fix.md"]' }
-                '549' { '["incoming/windows-keymap-sequence-drag/0001.patch","changelog.d/483-sequence-drag.fix.md"]' }
+                '549' { '["incoming/windows-keymap-sequence-drag/0001.patch","changelog.d/483-sequence-drag.fix.md","docs/input.md"]' }
                 '563' { '["incoming/windows-socket-inheritance/0003.patch","package/tests/test-bridge-sync.ps1"]' }
                 '564' { '["incoming/windows-socket-inheritance/0004.patch"]'; '["package/modavd-bridge.ps1"]' }
                 '566' { '["changelog.d/note.fix.md"]' }
@@ -667,6 +795,8 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
             }
         } else { throw "unexpected gh $args" }
     }
+    Check (((Get-IncomingPr 'ModAVD/ModAVD' 549).refs -join ',') -ceq '483,538') 'Refs in a bullet, two targets and trailing text'
+    Check (((Get-IncomingPr 'ModAVD/ModAVD' 563).refs -join ',') -ceq '535,5370,538') 'inline Refs and a standalone line, not incidental mentions'
     $got = Find-Issues @()
     Check ($got[0].Kind -eq 'hold' -and -not $got[0].Prs -and $got[0].Note -match 'incoming/windows-keymap-sequence-drag') '#483: held #549 outweighs shipped #533 and Manager #382, ignoring notes-only #566'
     Check ($got[1].Kind -eq 'hold' -and -not $got[1].Prs -and $got[1].Note -match 'incoming/windows-socket-inheritance') '#535: held #563 outweighs Manager #386'
@@ -739,11 +869,9 @@ Check-Throws { Invoke-ReplayNextGoldfish } '没有 release/0\.99' 'across minor 
 
 # ================= Invoke-ReplayNextQemu
 Write-Host '== Invoke-ReplayNextQemu'
-$case = Join-Path $OwnRoot 'qemu11'
-New-Item -ItemType Directory -Path $case | Out-Null
-$SrcRoot = $case
-$Output = Join-Path $case 'out'
-New-Item -ItemType Directory -Path $Output | Out-Null
+# 沿用上面的 goldfish 组；旧版本没有 next/qemu/，分支和标签直接指向上游。
+# 发版 worktree 的 series.json：这几例没有 next/qemu 组，照旧直接给上游提交打标签
+[IO.File]::WriteAllText((Join-Path $Wt 'patches\series.json'), '[]')
 $replay = Join-Path $SrcRoot 'qemu11'
 New-Repo $replay | Out-Null
 $q = Add-Commit $replay 'qemu.txt' "qemu`n" 'QEMU 11 snapshot'
@@ -754,7 +882,7 @@ $NextEngineManifest = ''
 [IO.File]::WriteAllText((Join-Path $Output 'snapshot.json'), ('{"engine_next":{"upstream":[{"name":"qemu","path":"third_party/qemu","commit":"' + $q + '"},{"name":"gfxstream","path":"hardware/google/gfxstream","commit":"' + '2' * 40 + '"}]}}'))
 $FirstNext = $true
 $entry = Invoke-ReplayNextQemu $FirstNext
-Check ($entry.Name -eq 'qemu11' -and $entry.Upstream -and $entry.Branch -eq $NextReleaseBranch -and $entry.Tag -eq $NextTag) 'first release: upstream entry with branch and tag'
+Check ($entry.Name -eq 'qemu11' -and $entry.Dir -ceq '' -and $entry.Upstream -and $entry.Branch -eq $NextReleaseBranch -and $entry.Tag -eq $NextTag) 'first release: upstream entry with branch and tag'
 Check ($entry.Prev -eq '' -and -not $entry.Contains('PrevBranch') -and $entry.New) 'first release: no Prev or PrevBranch, and New'
 Check ((& $GitExe -C $replay rev-parse $NextReleaseBranch) -eq $q) 'first release: branch at the upstream commit'
 Check ("$(& $GitExe -C $replay tag --list $NextTag)".Trim() -eq $NextTag) 'first release: tag next-v0.52.0'
@@ -769,6 +897,139 @@ Check-Throws { Invoke-ReplayNextQemu $true } '先把上游这个提交取进本�
 $FirstNext = $false
 $entry = Invoke-ReplayNextQemu $FirstNext
 Check ($entry.Prev -eq $q -and $entry.PrevBranch -eq 'next/release/0.51') 'later release: Prev and PrevBranch'
+
+# 同一个次版本从上游原样换到有补丁的 QEMU。构建用真实的回放和清单取值函数，发布仓库里只有上游提交。
+Write-Host '== Patched QEMU 11'
+$seriesPath = Join-Path $Wt 'patches\series.json'
+$oldRows = @(Get-Content -LiteralPath (Join-Path $Output 'patches\series.json') -Raw | ConvertFrom-Json)
+Add-Commit $Repository 'patches/series.json' (ConvertTo-Json -InputObject $oldRows) 'goldfish only' | Out-Null
+$prevTag = 'v0.52.0'
+Invoke-Git $Repository tag $prevTag
+$Version = '0.52.1'; $NextTag = "next-v$Version"; $PrevBranch = $ReleaseBranch
+$qSrc = Join-Path $NextSrc 'third_party\qemu'
+$gfxSrc = New-Repo (Join-Path $NextSrc 'hardware\google\gfxstream')
+$gfx = Add-Commit $gfxSrc 'gfx.txt' "gfx`n" 'gfxstream'
+& $GitExe clone -q -c core.autocrlf=false $replay $qSrc
+Invoke-Git $qSrc remote remove origin
+Invoke-Git $qSrc config user.name 'Builder'
+Invoke-Git $qSrc config user.email 'builder@example.com'
+Add-Commit $qSrc 'qemu.txt' "qemu`nfirst`n" 'QEMU patch one' | Out-Null
+$q2 = Add-Commit $qSrc 'two.txt' "second`n" "QEMU patch two`n`nRefs ModAVD/ModAVD#10"
+$qTree = Get-Tree $qSrc $q2
+$qDir = Join-Path $Wt 'patches\next\qemu\1'
+New-Item -ItemType Directory -Path $qDir -Force | Out-Null
+Invoke-Git $qSrc format-patch -q "$q..$q2" -o $qDir
+Invoke-Git $qSrc checkout -q --detach $q
+# 故意让 series.json 的 head 在构建树里找不到，以验证逐提交核树读的是构建清单。
+$qSeries = [ordered]@{ dir = 'next/qemu/1'; repo = 'third_party/qemu'; base = $q; head = 'f' * 40; count = 2; tree = $qTree }
+$rows = @($qSeries) + $oldRows
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
+Copy-Item -LiteralPath $seriesPath -Destination (Join-Path $Output 'patches\series.json')
+$NextEngineManifest = Join-Path $Output 'build-next-manifest.json'
+$built = & {
+    # 点引入的构建脚本自带 Invoke-Git，只在这里生效，不启动 Bazel。
+    . (Join-Path $PSScriptRoot '..\build\next\build-next.ps1')
+    $results = @(Invoke-PatchReplay -SourceRoot $NextSrc -SeriesFile $seriesPath -PatchesRoot (Join-Path $Wt 'patches'))
+    $upstream = @(Get-UpstreamCommits $NextSrc -Groups $results)
+    $manifestGroups = @(Get-NextManifestGroups $results)
+    ($results | Where-Object Repo -eq 'third_party/qemu').Head = $q
+    Check-Throws { Get-UpstreamCommits $NextSrc -Groups $results } 'HEAD changed after replay' 'build refuses a checkout changed after replay'
+    [ordered]@{ schema = 2; stockOnly = $false; upstream = $upstream; groups = $manifestGroups }
+}
+$qBuilt = $built.groups | Where-Object Repo -eq 'third_party/qemu'
+Check (($qBuilt.Keys -join ',') -ceq 'dir,repo,base,head,patches,tree,replayed' -and $qBuilt.patches -eq 2 -and $qBuilt.replayed) 'build: schema 2 group keys and count'
+Check ($built.groups.Count -eq 2 -and $qBuilt.Head -eq (Invoke-Git $qSrc rev-parse HEAD) -and $qBuilt.Head -ne $q -and $qBuilt.Tree -eq $qTree) 'build: actual QEMU head and tree in the group'
+Check (($built.upstream | Where-Object name -eq 'qemu').commit -eq $q -and ($built.upstream | Where-Object name -eq 'gfxstream').commit -eq $gfx) 'build: public QEMU base, unchanged gfxstream'
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
+$snapshot = @{ engine_next = @{ upstream = $built.upstream; series = $built.groups } }
+$snapPath = Join-Path $Output 'snapshot.json'
+[IO.File]::WriteAllText($snapPath, ($snapshot | ConvertTo-Json -Depth 6))
+# 数量、最终树、构建历史或来源不符时，不能移动已有分支或写出标签。
+$qBuilt.patches = 3
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
+Check-Throws { Invoke-ReplayNextQemu $false } '构建清单与.*不匹配' 'QEMU patch count mismatch'
+$qBuilt.patches = 2
+$qBuilt.tree = $qSeries.tree = '9' * 40
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
+Check-Throws { Invoke-ReplayNextQemu $false } '最终树.*对不上' 'QEMU final tree mismatch'
+$qBuilt.tree = $qSeries.tree = $qTree
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
+# 相同基线、提交数和最终树，只换掉中间那棵树。
+$otherFirst = Invoke-Git $qSrc commit-tree $qTree -p $q -m 'different first tree'
+$qBuilt.head = Invoke-Git $qSrc commit-tree $qTree -p $otherFirst -m 'same final tree'
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
+Check-Throws { Invoke-ReplayNextQemu $false } '逐提交的树.*对不上' 'QEMU intermediate build tree mismatch'
+$qBuilt.head = Invoke-Git $qSrc rev-parse HEAD
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
+$snapshot.engine_next.upstream[0].commit = $qBuilt.Head
+[IO.File]::WriteAllText($snapPath, ($snapshot | ConvertTo-Json -Depth 6))
+Check-Throws { Invoke-ReplayNextQemu $false } '公开基线.*不匹配' 'QEMU upstream cannot be the patched build head'
+$snapshot.engine_next.upstream[0].commit = $q
+[IO.File]::WriteAllText($snapPath, ($snapshot | ConvertTo-Json -Depth 6))
+Check ((Invoke-Git $replay rev-parse $NextReleaseBranch) -eq $q -and -not (Invoke-Git $replay tag --list $NextTag)) 'no changed release refs after failed validation'
+$gold = Invoke-ReplayNextGoldfish
+$patched = Invoke-ReplayNextQemu $false
+Check ($gold.Dir -eq 'next/goldfish/1' -and (Get-Tree (Join-Path $SrcRoot 'goldfish') $gold.Head) -eq $tree3) 'goldfish still replays with a QEMU group present'
+Check ($patched.Dir -eq $qSeries.dir -and -not $patched.Contains('Upstream') -and $patched.Prev -eq $q -and $patched.PrevBranch -eq 'next/release/0.52') 'QEMU plan: real directory, not upstream, previous branch retained'
+Check ($patched.Head -ne $q -and $patched.Head -ne $qBuilt.Head -and (Get-Tree $replay $patched.Head) -eq $qTree) 'QEMU release and build: different commits, same tree'
+Check ((Invoke-Git $replay rev-parse $NextReleaseBranch) -eq $patched.Head -and (Invoke-Git $replay rev-parse $NextTag) -eq $patched.Head) 'QEMU branch and tag at the replayed head'
+Check ((Invoke-Git $replay rev-parse "$NextTag~2") -eq $q -and (Invoke-Git $replay rev-parse "next-$prevTag") -eq $q) 'QEMU replay starts at the upstream base and preserves the previous tag'
+$again = Invoke-ReplayNextQemu $false
+Check ($again.Head -eq $patched.Head -and $again.Prev -eq $q) 'QEMU rerun preserves both head and previous release'
+Check ((Get-IssuePatchText @($gold, $patched) $oldRows) -match 'ModAVD/ModAVD#10') 'QEMU issue appears in the patch scan'
+
+# 下一个次版本：上一版已发同一个 next/qemu 目录，这一版只新增一个补丁。上一版的头故意用和作者时间不同的
+# 提交时间打（0.53.0 的 3d7e5bcd 就是这样），从基线重打必然换提交号；要从上一版的头接着打，新头是它的后代。
+Write-Host '== Patched QEMU 11: next minor version'
+$qBuiltHead2 = $qBuilt.head
+Add-Commit $Repository 'patches/series.json' (ConvertTo-Json -InputObject $rows) 'goldfish and QEMU 1-2' | Out-Null
+$prevTag = 'v0.52.1'
+Invoke-Git $Repository tag $prevTag
+Invoke-Git $replay checkout -q --detach $q
+$env:GIT_COMMITTER_DATE = '2001-02-03T04:05:06+0000'
+try { Invoke-Git $replay -c core.autocrlf=false am -q --keep-cr @(Get-ChildItem -LiteralPath $qDir -Filter *.patch | Sort-Object Name | ForEach-Object FullName) | Out-Null }
+finally { Remove-Item Env:GIT_COMMITTER_DATE }
+$drift = "$(Invoke-Git $replay rev-parse HEAD)".Trim()
+Check ($drift -ne $patched.Head -and (Get-Tree $replay $drift) -eq $qTree) 'previous QEMU head: same tree, different commit from a base replay'
+Invoke-Git $replay checkout -q --detach $q
+Invoke-Git $replay branch -f next/release/0.52 $drift
+Invoke-Git $replay tag -f next-v0.52.1 $drift
+Invoke-Git $qSrc checkout -q --detach $qBuilt.Head
+$q3 = Add-Commit $qSrc 'three.txt' "third`n" 'QEMU patch three'
+$q3Tree = Get-Tree $qSrc $q3
+Invoke-Git $qSrc format-patch -q --start-number 3 "$($qBuilt.Head)..$q3" -o $qDir
+Invoke-Git $qSrc checkout -q --detach $q
+$qSeries.count = 3; $qSeries.tree = $q3Tree
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
+$qBuilt.head = $q3; $qBuilt.patches = 3; $qBuilt.tree = $q3Tree
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
+$Version = '0.53.0'; $NextReleaseBranch = 'next/release/0.53'; $NextTag = "next-v$Version"
+$next = Invoke-ReplayNextQemu $false
+Check ($next.Prev -eq $drift -and $next.PrevBranch -eq 'next/release/0.52' -and $next.Dir -eq 'next/qemu/1') 'next minor: Prev is the previous release head'
+Check ((Invoke-Git $replay rev-parse "$($next.Head)~1") -eq $drift -and (Get-Tree $replay $next.Head) -eq $q3Tree) 'next minor: only the new patch on top of the previous head'
+& $GitExe -C $replay merge-base --is-ancestor $drift $next.Head
+Check (-not $LASTEXITCODE) 'next minor: the previous head is an ancestor of the new head'
+Check ((Invoke-Git $replay rev-parse $NextTag) -eq $next.Head -and (Invoke-Git $replay rev-parse next-v0.52.1) -eq $drift) 'next minor: new tag, previous tag kept'
+$again = Invoke-ReplayNextQemu $false
+Check ($again.Head -eq $next.Head) 'next minor: rerun gives the same head'
+# 上一版的头和上一版 series.json 记的补丁数对不上：停下，不动分支
+Invoke-Git $replay branch -f next/release/0.52 $q
+Check-Throws { Invoke-ReplayNextQemu $false } '上一版的头' 'next minor: previous head without its patches stops'
+Invoke-Git $replay branch -f next/release/0.52 $drift
+# 换了目录：上一版没有这个目录，从基线整组打
+$qDir2 = Join-Path $Wt 'patches\next\qemu\2'
+Copy-Item -LiteralPath $qDir -Destination $qDir2 -Recurse
+$qSeries.dir = 'next/qemu/2'; $qBuilt.dir = 'next/qemu/2'
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
+$moved = Invoke-ReplayNextQemu $false
+& $GitExe -C $replay merge-base --is-ancestor $drift $moved.Head
+$isAnc = -not $LASTEXITCODE
+Check ((Invoke-Git $replay rev-parse "$($moved.Head)~3") -eq $q -and -not $isAnc -and (Get-Tree $replay $moved.Head) -eq $q3Tree -and $moved.Prev -eq $drift) 'new directory: the whole group from the base'
+# 后面的用例按两个补丁的那一版取值
+$qSeries.dir = 'next/qemu/1'; $qBuilt.dir = 'next/qemu/1'
+$qSeries.count = 2; $qSeries.tree = $qTree; $qBuilt.patches = 2; $qBuilt.tree = $qTree; $qBuilt.head = $qBuiltHead2
 
 # ================= Get-IssuePatchText
 Write-Host '== Get-IssuePatchText'
@@ -799,6 +1060,8 @@ $engine = @{ version = '0.49.0'; artifact = @{ sha256 = '3' * 64 }
 $engineLines = @(Get-EngineSummaryLine $engine)
 Check ($engineLines.Count -eq 1 -and $engineLines[0] -eq "新引擎 0.49.0（成品 SHA-256 ``$('3' * 64)``）：QEMU 11 ``$('1' * 40)``，gfxstream ``$('2' * 40)``。") 'engine summary line'
 Check (@(Get-EngineSummaryLine $null).Count -eq 0) 'no engine: no line'
+$engine.series = @($qBuilt)
+Check ((Get-EngineSummaryLine $engine) -match "QEMU 11 基线 .*next/qemu/1.*$qTree") 'patched engine summary distinguishes the public base from the replay tree'
 
 # ================= Write-Plan
 Write-Host '== Write-Plan'
@@ -873,6 +1136,11 @@ foreach ($part in @(
         "    Window = @{ Sha256 = '$('4' * 64)' }")) {
     Check ($text.Contains($part)) "with the new engine: $($part.Substring(0, [Math]::Min(60, $part.Length)))…"
 }
+
+Write-Plan @($gold, $patched) @()
+$qPlan = (Import-PowerShellDataFile -LiteralPath $PlanPath).Sources | Where-Object Name -eq 'qemu11'
+Check ($qPlan.Head -eq $patched.Head -and $qPlan.Dir -eq 'next/qemu/1' -and -not $qPlan.ContainsKey('Upstream') -and
+    $qPlan.Branch -eq 'next/release/0.52' -and $qPlan.Tag -eq 'next-v0.52.1' -and $qPlan.PrevBranch -eq 'next/release/0.52') 'patched QEMU plan survives serialization'
 
 # ================= Get-KernelsuNextDir：新引擎随包的 KernelSU 文件从哪取（gh 和 release_tools.py 都换成假的）
 $ArtifactRoot = Join-Path $OwnRoot 'ksu-artifacts'
@@ -996,6 +1264,149 @@ Check-Throws { Get-TestKsuDir } '5 分钟还没出现' 'KernelSU: a build that n
 Reset-Ksu; $G.Runs = @((Ksu-Run 18)); $G.Artifacts = @{ '18' = (Ksu-Artifact 'modulf') }
 Check-Throws { Get-TestKsuDir } 'kernelsu\.ko 的大小或 SHA-256 和管理器的清单对不上' 'KernelSU: a module other than the pinned one stops'
 
+# ================= Invoke-ReplayWindow（只编窗口时窗口自己的补丁组，ModAVD#576）
+Write-Host '== Invoke-ReplayWindow'
+$case = Join-Path $OwnRoot 'window-replay'
+New-Item -ItemType Directory -Path $case | Out-Null
+$SrcRoot = Join-Path $case 'src'
+$EmuSrc = Join-Path $case 'aosp'
+$Output = Join-Path $case 'out'
+$Wt = Join-Path $case 'wt'
+$Version = '0.54.0'
+$ReleaseBranch = 'release/0.54'
+$PrevBranch = 'release/0.53'
+$WindowReleaseBranch = 'window/release/0.54'
+$WindowTag = 'window-v0.54.0'
+$prevTag = 'v0.53.0'
+$Repository = New-Repo (Join-Path $case 'modavd')
+Add-Commit $Repository 'patches/series.json' '[{"dir":"qemu/0.53.0","repo":"external/qemu","count":1}]' 'classic only' | Out-Null
+& $GitExe -C $Repository tag $prevTag
+# 编译时的源码树：基准 + 经典引擎 0.53.0 的一个提交 + 窗口程序的一个提交
+$wsrc = New-Repo (Join-Path $EmuSrc 'external\qemu')
+$wbase = Add-Commit $wsrc 'a.txt' "base`n" 'baseline'
+$wclassic = Add-Commit $wsrc 'a.txt' "base`nclassic`n" 'classic 0.53.0'
+$whead = Add-Commit $wsrc 'fishtank.txt' "window`n" "fishtank fix`n`nRefs ModAVD/ModAVD#9"
+$wtree = Get-Tree $wsrc $whead
+$wreplay = Join-Path $SrcRoot 'qemu'
+& $GitExe clone -q $wsrc $wreplay
+& $GitExe -C $wreplay remote remove origin
+& $GitExe -C $wreplay config core.autocrlf false
+& $GitExe -C $wreplay reset -q --hard
+& $GitExe -C $wreplay branch -q $PrevBranch $wclassic
+$wdir = Join-Path $Output 'patches\window\qemu\0.54.0'
+New-Item -ItemType Directory -Path $wdir -Force | Out-Null
+& $GitExe -C $wsrc format-patch -q "$wbase..$whead" -o $wdir | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $Output 'logs') -Force | Out-Null
+[IO.File]::WriteAllText((Join-Path $Output 'patches\series.json'), ('[{"dir":"window/qemu/0.54.0","repo":"external/qemu","base":"' + $wbase + '","head":"' + $whead + '","count":2,"tree":"' + $wtree + '"},' +
+        '{"dir":"qemu/0.53.0","repo":"external/qemu","base":"' + $wbase + '","head":"' + $wclassic + '","count":1,"tree":"' + (Get-Tree $wsrc $wclassic) + '"}]'))
+[IO.File]::WriteAllText((Join-Path $Output 'logs\patch-dirs.json'), '{"external/qemu":{"dir":"qemu/0.53.0","new":false},"window:external/qemu":{"dir":"window/qemu/0.54.0","new":true}}')
+[IO.File]::WriteAllText((Join-Path $Output 'logs\patch-series.json'), ('[{"dir":"window/qemu/0.54.0","repo":"external/qemu","count":2},{"dir":"qemu/0.53.0","repo":"external/qemu","count":1}]'))
+$wentries = @(Try-Case 'window: first replay' { Invoke-ReplayWindow })
+Check ($wentries.Count -eq 1 -and $wentries[0] -is [System.Collections.Specialized.OrderedDictionary] -and $wentries[0].Name -eq 'qemu-window' -and $wentries[0].Repo -eq 'ModAVD/ModAVDQemu') 'window: one qemu-window source'
+Check ($wentries.Count -eq 1 -and $wentries[0].Branch -eq 'window/release/0.54' -and $wentries[0].Tag -eq 'window-v0.54.0' -and $wentries[0].New -and $wentries[0].Prev -eq '' -and $wentries[0].Local -eq 'qemu') 'window: first time New, on window/release/0.54 with window-v0.54.0'
+Check ((Get-Tree $wreplay $WindowReleaseBranch) -eq $wtree) 'window: replayed tree matches the build'
+Check ("$(& $GitExe -C $wreplay rev-parse "$WindowTag^{commit}")".Trim() -eq "$(& $GitExe -C $wreplay rev-parse $WindowReleaseBranch)".Trim()) 'window: tag on the branch head'
+Check (-not "$(& $GitExe -C $wreplay rev-parse --verify --quiet 'refs/heads/release/0.54')") 'window: the classic release branch is not touched'
+$again = @(Try-Case 'window: rerun' { Invoke-ReplayWindow })
+Check ($again.Count -eq 1 -and $again[0].Head -eq $wentries[0].Head) 'window: a rerun finds the branch done'
+# 下一个次版本沿用同一个窗口组：指上一版的 window/release 分支头
+Add-Commit $Repository 'patches/series.json' ('[{"dir":"window/qemu/0.54.0","repo":"external/qemu","count":2},{"dir":"qemu/0.53.0","repo":"external/qemu","count":1}]') 'window published' | Out-Null
+& $GitExe -C $Repository tag 'v0.54.0'
+$prevTag = 'v0.54.0'; $Version = '0.55.0'; $WindowReleaseBranch = 'window/release/0.55'; $WindowTag = 'window-v0.55.0'; $ReleaseBranch = 'release/0.55'; $PrevBranch = 'release/0.54'
+$reused = @(Try-Case 'window: reuse' { Invoke-ReplayWindow })
+Check ($reused.Count -eq 1 -and $reused[0].PrevBranch -eq 'window/release/0.54' -and -not $reused[0].New -and $reused[0].Head -eq $wentries[0].Head) 'window: a published group points the new branch at the previous one'
+# 这一版没有窗口组：什么都不做
+[IO.File]::WriteAllText((Join-Path $Output 'logs\patch-dirs.json'), '{"external/qemu":{"dir":"qemu/0.53.0","new":false}}')
+Check (@(Invoke-ReplayWindow).Count -eq 0) 'window: no window group, no source'
+
+# 发 issue 时只看窗口组里新加的补丁：经典组和上一版窗口组已经有的（按 patch-id，不按位置）都不看
+$case = Join-Path $OwnRoot 'window-issue-text'
+$Output = Join-Path $case 'out'
+$Wt = Join-Path $case 'wt'
+$pr = New-Repo (Join-Path $case 'repo')
+$pbase = Add-Commit $pr 'base.txt' "base`n" 'baseline'
+$pa = Add-Commit $pr 'a.txt' "a`n" "classic A`n`nRefs ModAVD/ModAVD#1 issue-A"
+$pb = Add-Commit $pr 'b.txt' "b`n" "window B`n`nRefs ModAVD/ModAVD#2 issue-B"
+& $GitExe -C $pr format-patch -q "$pbase..$pa" -o (Join-Path $Output 'patches\qemu\0.53.0') | Out-Null
+& $GitExe -C $pr format-patch -q "$pbase..$pb" -o (Join-Path $Wt 'patches\window\qemu\0.54.0') | Out-Null
+# 下一版的窗口组：重排过（C 插到 B 前面），按个数跳过会把 B 当新的、漏掉 C
+& $GitExe -C $pr checkout -q -b reordered $pa
+$pc = Add-Commit $pr 'c.txt' "c`n" "window C`n`nRefs ModAVD/ModAVD#3 issue-C"
+& $GitExe -C $pr cherry-pick $pb | Out-Null; Check ($LASTEXITCODE -eq 0) 'window issue text: the reordered branch is set up'
+& $GitExe -C $pr format-patch -q "$pbase..HEAD" -o (Join-Path $Output 'patches\window\qemu\0.54.1') | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $Output 'logs') | Out-Null
+[IO.File]::WriteAllText((Join-Path $Output 'logs\patch-series.json'), '[{"dir":"window/qemu/0.54.1","repo":"external/qemu","count":3},{"dir":"qemu/0.53.0","repo":"external/qemu","count":1}]')
+$prevW = @([pscustomobject]@{ dir = 'window/qemu/0.54.0'; repo = 'external/qemu'; count = 2 }, [pscustomobject]@{ dir = 'qemu/0.53.0'; repo = 'external/qemu'; count = 1 })
+$text = Get-IssuePatchText @([ordered]@{ Dir = 'qemu/0.53.0' }, [ordered]@{ Dir = 'window/qemu/0.54.1' }) $prevW
+Check ($text -match 'issue-C' -and $text -notmatch 'issue-B' -and $text -notmatch 'issue-A') 'window: only patches neither the classic nor an earlier window group has are scanned for issues (by patch-id)'
+# 第一次发窗口：只排除经典组的
+$text = Get-IssuePatchText @([ordered]@{ Dir = 'window/qemu/0.54.1' }) @([pscustomobject]@{ dir = 'qemu/0.53.0'; repo = 'external/qemu'; count = 1 })
+Check ($text -match 'issue-B' -and $text -match 'issue-C' -and $text -notmatch 'issue-A') 'window: the first window group skips only the classic patches'
+
+Write-Host '== Get-DefaultSdk'
+$case = Join-Path $OwnRoot 'default-sdk'
+New-Item -ItemType Directory -Force (Join-Path $case 'sdk-0.53.0') | Out-Null
+Check ((Get-DefaultSdk $case '0.53.0' '0.54.0') -eq (Join-Path $case 'sdk-0.53.0')) 'default SDK: no window SDK at all -> the classic one'
+New-Item -ItemType Directory -Force (Join-Path $case 'sdk-0.53.0-w0.54.0') | Out-Null
+Check ((Get-DefaultSdk $case '0.53.0' '0.54.0') -eq (Join-Path $case 'sdk-0.53.0-w0.54.0')) 'default SDK: this release''s window SDK'
+Check-Throws { Get-DefaultSdk $case '0.53.0' '0.55.0' } 'sdk-0\.53\.0-w0\.54\.0' 'default SDK: only another version''s window SDK stops instead of falling back to the classic one'
+# ================= tools/build：window-sparse.ps1、build-sdk.ps1 -WindowOnly 的前置检查
+Write-Host '== window-sparse.ps1'
+$Sparse = Join-Path $PSScriptRoot '..\build\window-sparse.ps1'
+$case = Join-Path $OwnRoot 'sparse'
+New-Item -ItemType Directory -Path (Join-Path $case '.repo') -Force | Out-Null
+$tc = Join-Path $case 'external\qemu\android\build\toolchains.json'
+New-Item -ItemType Directory -Force (Split-Path $tc -Parent) | Out-Null
+[IO.File]::WriteAllText($tc, '{"clang": "clang-r2"}')
+$layout = @{
+    'prebuilts\android-emulator-build\qt' = @('README', 'deps\d.txt', 'windows_msvc-x86_64\bin\q.dll', 'linux-x86_64\lib\q.so', 'darwin-x86_64\lib\q.dylib', 'windows-x86\bin\q.dll')
+    'prebuilts\android-emulator-build\common' = @('BUILD.bazel', 'ffmpeg\windows_msvc-x86_64\f.dll', 'ffmpeg\linux-x86_64\f.so', 'ffmpeg\darwin-aarch64\f.dylib', 'skins\x86_64\s.png', 'automation\aarch64-linux\a')
+    'prebuilts\clang\host\windows-x86' = @('OWNERS', 'clang-r1\bin\old.exe', 'clang-r2\bin\clang.exe', 'toolchain-prebuilts\t.txt')
+}
+foreach ($rel in $layout.Keys) {
+    $repo = New-Repo (Join-Path $case $rel)
+    foreach ($f in $layout[$rel]) { $p = Join-Path $repo $f; New-Item -ItemType Directory -Force (Split-Path $p -Parent) | Out-Null; [IO.File]::WriteAllText($p, $f) }
+    & $GitExe -C $repo add -A; & $GitExe -C $repo commit -qm files
+}
+$out = & pwsh -NoProfile -File $Sparse -Root $case 2>&1
+Check ($LASTEXITCODE -eq 0) "window-sparse: runs ($($out -join ' '))"
+$has = { param($rel, $f) Test-Path -LiteralPath (Join-Path (Join-Path $case $rel) $f) }
+Check ((& $has 'prebuilts\android-emulator-build\qt' 'windows_msvc-x86_64\bin\q.dll') -and (& $has 'prebuilts\android-emulator-build\qt' 'README') -and (& $has 'prebuilts\android-emulator-build\qt' 'deps\d.txt')) 'window-sparse: Qt keeps windows_msvc-x86_64, deps and root files'
+Check (-not (& $has 'prebuilts\android-emulator-build\qt' 'linux-x86_64') -and -not (& $has 'prebuilts\android-emulator-build\qt' 'windows-x86') -and -not (& $has 'prebuilts\android-emulator-build\qt' 'darwin-x86_64')) 'window-sparse: Qt drops the other platforms'
+Check ((& $has 'prebuilts\android-emulator-build\common' 'ffmpeg\windows_msvc-x86_64\f.dll') -and (& $has 'prebuilts\android-emulator-build\common' 'skins\x86_64\s.png') -and -not (& $has 'prebuilts\android-emulator-build\common' 'ffmpeg\linux-x86_64') -and -not (& $has 'prebuilts\android-emulator-build\common' 'ffmpeg\darwin-aarch64') -and -not (& $has 'prebuilts\android-emulator-build\common' 'automation\aarch64-linux')) 'window-sparse: common drops linux and darwin only'
+Check ((& $has 'prebuilts\clang\host\windows-x86' 'clang-r2\bin\clang.exe') -and (& $has 'prebuilts\clang\host\windows-x86' 'toolchain-prebuilts\t.txt') -and -not (& $has 'prebuilts\clang\host\windows-x86' 'clang-r1')) 'window-sparse: clang keeps the version toolchains.json names'
+Check (-not "$(& $GitExe -C (Join-Path $case 'prebuilts\android-emulator-build\qt') status --porcelain)") 'window-sparse: the projects stay clean'
+$out = & pwsh -NoProfile -File $Sparse -Root $case -Disable 2>&1
+Check ($LASTEXITCODE -eq 0 -and (& $has 'prebuilts\android-emulator-build\qt' 'linux-x86_64\lib\q.so') -and (& $has 'prebuilts\clang\host\windows-x86' 'clang-r1\bin\old.exe')) 'window-sparse: -Disable brings the full checkout back'
+[IO.File]::WriteAllText((Join-Path $case 'prebuilts\android-emulator-build\qt\README'), 'edited')
+$out = & pwsh -NoProfile -File $Sparse -Root $case 2>&1
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match '没提交的改动') 'window-sparse: a project with changes stops'
+$out = & pwsh -NoProfile -File $Sparse -Root (Join-Path $case 'prebuilts') 2>&1
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match '\.repo') 'window-sparse: not a repo checkout root stops'
+
+Write-Host '== build-sdk.ps1 -WindowOnly preconditions'
+$BuildSdk = Join-Path $PSScriptRoot '..\build\build-sdk.ps1'
+$case = Join-Path $OwnRoot 'build-sdk'
+New-Item -ItemType Directory -Path $case | Out-Null
+$common = @('-NoProfile', '-File', $BuildSdk, '-EmuSrc', $case, '-LogRoot', (Join-Path $case 'logs'), '-WhatIf')
+$out = & pwsh @common -WindowOnly 2>&1
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match 'needs -Version') 'build-sdk: -WindowOnly needs -Version'
+$out = & pwsh @common -Build 0.53 -Version 0.54.0 2>&1
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match 'go with -WindowOnly') 'build-sdk: -Version only with -WindowOnly'
+$out = & pwsh @common -WindowOnly -Version 0.54.0 -BaseSdk (Join-Path $case 'nowhere') 2>&1
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match 'the base SDK lacks') 'build-sdk: a missing base SDK stops'
+$base = Join-Path $case 'sdk-0.53.0'
+New-Item -ItemType Directory -Force (Join-Path $base 'emulator') | Out-Null
+[IO.File]::WriteAllText((Join-Path $base 'emulator\source.properties'), "Pkg.BuildId=0.53.0`r`n")
+[IO.File]::WriteAllText((Join-Path $base 'build-info.json'), '{"build":"0.53.0","series":[]}')
+$out = & pwsh @common -WindowOnly -Version 0.54.0 -Build 0.52 2>&1
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match 'differs from the base SDK') 'build-sdk: -Build must be the base SDK build'
+New-Item -ItemType Directory -Force (Join-Path $case 'sdk-0.53.0-w0.54.0') | Out-Null
+$out = & pwsh @common -WindowOnly -Version 0.54.0 2>&1
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match 'sdk-0\.53\.0-w0\.54\.0') 'build-sdk: the window SDK is sdk-<build>-w<version> and is never overwritten'
+
 if (Test-Path -LiteralPath $OwnRoot) { Remove-Item -LiteralPath $OwnRoot -Recurse -Force }
 if ($script:Failures) { Write-Host "$($script:Failures) check(s) failed" -ForegroundColor Red; exit 1 }
 Write-Host 'Release-chain checks passed.'
+# The last build-sdk cases leave $LASTEXITCODE non-zero on purpose; the script's own result is the check count.
+exit 0

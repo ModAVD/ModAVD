@@ -115,6 +115,20 @@ def is_build(value):
         and value != "0.0.0"
 
 
+UPDATER_FIELDS = ("min_updater", "next_only")
+
+
+def check_updater_fields(data):
+    if "min_updater" in data:
+        value = data["min_updater"]
+        try:
+            version_key("v" + value.removeprefix("v") if isinstance(value, str) else value)
+        except ValueError as exc:
+            raise ValueError(f"min_updater must look like v0.53.0 or 0.53.0: {value!r}") from exc
+    if "next_only" in data and not isinstance(data["next_only"], bool):
+        raise ValueError("next_only must be a boolean")
+
+
 def check_min_automas(value):
     if value is not None and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta)\.[0-9]+)?", value if isinstance(value, str) else ""):
         raise ValueError(f"min_automas must be null or like 5.7.0 / 5.7.0-beta.5: {value!r}")
@@ -224,12 +238,13 @@ def check_announcement(text, version=None, build=None):
     if not m or "--" in m[1]:
         raise ValueError("First line must be a single machine-readable <!-- modavd: {...} --> comment")
     data = json.loads(m[1])
-    if set(data) != {"version", "build", "upstream", "min_automas", "changes"}:
-        raise ValueError("Machine line needs exactly version/build/upstream/min_automas/changes")
+    if set(data).difference(UPDATER_FIELDS) != {"version", "build", "upstream", "min_automas", "changes"}:
+        raise ValueError("Machine line needs version/build/upstream/min_automas/changes with optional min_updater/next_only")
     key = version_key(data["version"])
     if not is_build(data["build"]) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(data["upstream"])):
         raise ValueError("Machine line build/upstream invalid")
     check_min_automas(data["min_automas"])
+    check_updater_fields(data)
     check_changes(data["changes"])
     keys = [version_key(v) for v in data["changes"]]
     if keys[0] != key or keys != sorted(set(keys), reverse=True) or len(keys) > MACHINE_VERSIONS:
@@ -404,8 +419,9 @@ def replay(root, work):
         directory = s["dir"]
         # from 0.42 new series directories are named after the version (qemu/0.42.0): the second part may have dots,
         # but not start with one (so never . or ..). The next-generation engine's series sit one level down, under
-        # next/ (next/goldfish/17124834), apart from the classic ones.
-        if not re.fullmatch(r"(?:next/)?[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", directory):
+        # next/ (next/goldfish/17124834), apart from the classic ones; so do the window program's own groups of a
+        # window-only build, under window/ (window/qemu/0.54.0).
+        if not re.fullmatch(r"(?:next/|window/)?[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", directory):
             raise ValueError("Unsafe series directory")
         repo = work / directory.replace("/", "-")
         repo.mkdir()

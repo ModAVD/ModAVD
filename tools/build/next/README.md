@@ -126,11 +126,13 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 `modavd-engine.json`（版本、goldfish 上游基线提交、`emulator.exe` 和 `bin/qemu-system-x86_64.exe` 的 SHA-256，
 键是相对标记文件所在目录的路径）。
 成品路径由 `bazel cquery --output=files` 给出，不写死配置目录名；编译日志里的 `up-to-date:` 行用来核对。
-同目录的 `build-next-manifest.json`（`schema` 2）记着基准提交、每组补丁的目录、基准、这次回放出的分支头（`head`）、补丁数和回放后的树、新引擎用到但没有 ModAVD 补丁的上游项目当时检出的提交（`upstream`，每项 `{name, path, commit}`：QEMU 在源码树的 `third_party/qemu`（AOSP 项目名是 `platform/external/qemu`，不是同一个东西）、gfxstream 在 `hardware/google/gfxstream`；目录不存在或取不到提交就停下并点名是哪一项）、成品文件名、
+同目录的 `build-next-manifest.json`（`schema` 2）记着基准提交、每组补丁的目录、仓库、基准、实际构建用的提交（`head`）、补丁数和回放后的树，以及公开上游基准（`upstream`，每项 `{name, path, commit}`：QEMU 在源码树的 `third_party/qemu`（AOSP 项目名是 `platform/external/qemu`，不是同一个东西）、gfxstream 在 `hardware/google/gfxstream`；目录不存在或取不到提交就停下并点名是哪一项）、成品文件名、
 大小和 SHA-256、标记文件的 SHA-256、版本和逐文件哈希、各段用时、Bazel 版本号。
 
-补丁按 `patches\series.json` 里 `dir` 以 `next/` 开头的组回放。仓库在基准提交上时新开一个
-`modavd-next-` 开头的分支再 `git am --keep-cr`；已经在回放后的树上就直接用；工作区不干净或停在别的提交上
+`upstream` 中的 QEMU 提交取 `next/qemu/` 组的 `base`，不用打过补丁的本机提交；旧版没有这组时和 gfxstream 一样，取检出的 `HEAD`。
+
+按 `patches\series.json` 里的 `next/` 组回放：`next/goldfish/` 对应 `hardware/generic/goldfish`，`next/qemu/` 对应 `third_party/qemu`。未知组、仓库不符或同仓库多组都会报错。
+仓库在基准提交上时新开一个 `modavd-next-` 开头的分支再 `git am --keep-cr`；已经在回放后的树上时，核过基准是祖先且提交数一致才沿用。工作区不干净或停在别的提交上
 都直接停下，不动你的改动。
 
 ## 常见问题
@@ -261,3 +263,6 @@ Windows 上新旧引擎分盘、分端口后，仍可能共用实例发现目录
   可能在没有首帧时返回 `UNAVAILABLE`。单独记录这种情况、全黑图和像素不符。尺寸和帧号正常也可能是黑屏。
 - **内存**。分别采样桌面、固定负载和停止测试应用后的 QEMU 工作集和私有提交，按阶段取中位数。
   这两项不能相加。先用同一镜像核对初始化的影响，再评估宿主优化。
+  验证 Windows 空闲页上报时，用同一候选包里的管理器和重编的 QEMU 11，在同一台机器上对照关闭和开启上报的结果。
+  确认开启组确实收到客体上报，分阶段记录 QEMU 的私有工作集（`Working Set - Private`）和私有提交量（`Private Bytes`）。
+  私有工作集下降只说明驻留内存减少，不能据此认定提交量下降。

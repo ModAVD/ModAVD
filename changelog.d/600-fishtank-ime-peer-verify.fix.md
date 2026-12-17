@@ -1,2 +1,2 @@
-新引擎宿主输入法连接前校验客体进程，防止被其他应用抢占 (#600)
-Host input on the new engine now verifies the guest IME process before sending text (#600)
+新引擎无法确认实例内输入法的身份时，不再向它发送宿主输入的文字 (#600)
+The new engine withholds host text input if it cannot verify the guest IME (#600)

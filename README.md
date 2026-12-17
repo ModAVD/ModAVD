@@ -49,7 +49,9 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 | --- | --- |
 | ![管理器里的分辨率、DPI 和横竖屏设置](assets/readme/manager-settings.png) | ![显示应用列表桌面的模拟器窗口](assets/readme/instance-window.png) |
 
-除了现有的经典引擎 + Android 14，还可以新建「新引擎（预览）」实例：Google 新一代模拟器引擎 + Android 17，用 Google Play 正式版系统镜像，自带 Play 商店；ModAVD 开机时要用的 root 由随包的 KernelSU 提供，默认不给任何应用。目前只验证了明日方舟和 1999；新引擎的现状见 [0.52.0 的发布说明](https://github.com/ModAVD/ModAVD/releases/tag/v0.52.0)，0.51.x 建的预览实例要删除重建，见[公告](https://github.com/ModAVD/ModAVD/issues/614)。
+除了现有的经典引擎 + Android 14，还可以新建「新引擎（预览）」实例：Google 新一代模拟器引擎 + Android 17，用 Google Play 正式版系统镜像，自带 Play 商店；ModAVD 开机时要用的 root 由随包的 KernelSU 提供，默认不给任何应用。目前只对《明日方舟》和《重返未来：1999》做过启动冒烟测试，没验证能否正常游玩。新引擎的现状见 [0.52.0 的发布说明](https://github.com/ModAVD/ModAVD/releases/tag/v0.52.0)。
+
+如果你用 0.51.x 建过预览实例，**升级前请趁旧版还能开机，先导出要保留的本地数据**。升级后这些实例要删除重建，见[公告](https://github.com/ModAVD/ModAVD/issues/614)。
 
 和官方模拟器相比，现在的 ModAVD 不再向 Google 上传使用统计和崩溃报告，也不向 Google 检查更新、下载特性开关；write-through 降低强行结束时 qcow2 元数据损坏的风险，但仍应先执行 `sync`；安卓释放的内存还给 Windows；数据盘默认 256 GB、电脑上只按实际写入占空间，也可以改成指定大小；经典引擎上，明日方舟、终末地下资源走单独的下载盘，不再被频繁落盘拖慢；带窗口时标题栏有最大化、旋转按钮，开了声音的实例还有音量按钮；修了一批图形、网络和 WHPX 的问题；经典引擎从 0.36.0 起带 arm64 执行桥，让一部分只有 arm64 版本的游戏也能跑，其他只有 arm64 的游戏仍需逐个验证。实测过哪些游戏见[已实测的游戏](https://modavd.github.io/develop/testing#tested-games)。逐项说明见文档站的[和官方模拟器有什么不同](https://modavd.github.io/guide/changes)，逐个补丁见 `patches/`。
 

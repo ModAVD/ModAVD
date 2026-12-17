@@ -12,7 +12,7 @@
 
 ## 版本号
 
-公开版本号 `X.Y.Z` 不用手填（[#341](https://github.com/ModAVD/ModAVD/issues/341)）。不给 `-Version` 时，`release-chain.ps1`、`chain-components.ps1`、`collect-changelog.ps1` 和 `release.ps1` 按发版克隆里最大的 `vX.Y.Z` tag 和 `changelog.json` 里对应的构建号算（`python -I tools/pubrel/release_tools.py next-version --build 0.45`）。经典模拟器重编了（`-Build` 和上一版不同）进第二位，版本为 `X.(Y+1).0`。没重编时默认只进第三位，版本为 `X.Y.(Z+1)`。手填 `-Version` 仍要过预检，版本号不合规或 ModAVD 已有这个 tag 就停。
+公开版本号 `X.Y.Z` 不用手填（[#341](https://github.com/ModAVD/ModAVD/issues/341)）。不给 `-Version` 时，`release-chain.ps1`、`chain-components.ps1`、`collect-changelog.ps1` 和 `release.ps1` 按发版克隆里最大的 `vX.Y.Z` tag 和 `changelog.json` 里对应的构建号算（`python -I tools/pubrel/release_tools.py next-version --build 0.45`）。模拟器重编了进第二位，版本为 `X.(Y+1).0`：0.54 起经典引擎本体固定在 0.53.0、不再重编，「模拟器重编」指新引擎这一版重编了（带 `-NextEngineManifest` 时按成品标记的版本比上一版新来判断，成品要按这一版的版本号编；还没编时 `chain-components.ps1`、`collect-changelog.ps1` 给 `-EngineRebuilt`），经典引擎真重编了（`-Build` 和上一版不同）也算。只换窗口程序（`build-sdk.ps1 -WindowOnly`）、管理器或其他组件时只进第三位，版本为 `X.Y.(Z+1)`。预检按同样的规矩核：新引擎这一版重编了，版本号就要进第二位、第三位归零。手填 `-Version` 仍要过预检，版本号不合规或 ModAVD 已有这个 tag 就停。
 
 没重编时，如果有需要区分的大改动，也可以用 `-MinorReason` 写明理由，第二位正好加一，第三位归零。例如上一版是 0.51.1，给 `-Build 0.51 -MinorReason "新引擎实例从调试版系统镜像换成 Google Play 正式版系统镜像"` 得到 0.52.0，不给理由得到 0.51.2。
 
@@ -34,6 +34,8 @@ pwsh -NoProfile -File tools/build/build-sdk.ps1 -Build 0.42 -WhatIf
 产物复制到 `sdk-0.42.0/emulator`，`Pkg.BuildId` 写成 `0.42.0`（`-Build mas34` 这种旧写法是 `sdk-mas34`、`mas-34`），旁边保存 `build-info.json` 供发版入口确定对应源码。
 经典引擎编出的窗口程序 `fishtank.exe`（源码树 `objs\distribution-fishtank\fishtank\`）也在这时放到 `sdk-0.42.0\emulator` 的根上，和 `emulator.exe` 并排：不带第二份 Qt，运行时库的查找由管理器启动它时设环境变量解决。放好以后读它的 PE 导入表（`tools\build\fishtank.py`）：除了 Windows 自带的系统库，每个导入的 DLL 都要在 `emulator` 根上、`lib64\` 或 `lib64\qt\lib\` 找得到，缺一个就停并列出缺的；源目录或 `fishtank.exe` 不存在也直接停，不跳过。
 
+0.54 起经典引擎本体不再重编，每版只重编窗口程序：`build-sdk.ps1 -WindowOnly -Version <这一版>` 只配置、只编只装 `fishtank` 一个目标，把底子 SDK（`-BaseSdk`，默认本机配置 `WindowBaseSdk`，再是 `<EmuSrc>\sdk-0.53.0`）复制成 `sdk-0.53.0-w<版本>`、换上新的 `fishtank.exe`，`Pkg.BuildId` 不变；`fishtank.exe` 导入的每个非系统 DLL 都要和底子 SDK 里的是同一份代码（除链接时间戳外逐字节相同），不同就停。`build-info.json` 是底子的经典记录加 `window_build`（版本、精简检出的清单、`window/` 补丁组、`fishtank.exe` 的哈希）。精简源码检出和编译要装的东西见 [tools/build/README.md](../build/README.md)。发版时仍给 `-Build 0.53`，`release-chain.ps1` 不给 `-Sdk` 时用 `sdk-0.53.0-w<版本>`；没有这一版的、却有别的 `sdk-0.53.0-w*` 时停下要求给 `-Sdk`，一个都没有才用 `sdk-0.53.0`。
+
 arm64 执行桥的三个载荷文件（`emulator/resources/modavd/`）不是 AOSP 构建产物，由 `tools/gate/stage-payload.ps1` 单独放进 SDK 树：
 `build-sdk.ps1` 在 `ShouldProcess` 之前先跑一次只读的 `-CheckOnly`（`-WhatIf` 也验），编完 robocopy、写完 `source.properties` 之后再真正放进去。
 `-GatePayload <已冻结目录>` 指定载荷来源，不给就按 `stage-payload.ps1` 的顺序找。
@@ -47,7 +49,7 @@ arm64 执行桥的三个载荷文件（`emulator/resources/modavd/`）不是 AOS
 | --- | --- |
 | SDK（`-Sdk`） | `build-sdk.ps1` 编出的 `sdk-0.N.0`（旧构建是 `sdk-masN`），带 `build-info.json` |
 | 新引擎的 KernelSU（`-KernelsuNextDir`） | 带新引擎时包里要有 `ksuinit`、`ksud`、`kernelsu.ko`，管理器清单列出 `manager.apk` 时还要有它。不给这个参数时工具自己取（见下面「带 `-NextEngine` 时」那几条）；要离线打包就给一个直接放着清单所列文件的目录 |
-| 新引擎（`-NextEngine` / `-NextEngineManifest`） | 可选，两个一起给：新引擎的成品 `sdk-repo-windows-emulator-developer.zip` 和旁边的 `build-next-manifest.json`。ZIP 的大小和 SHA-256 要和清单一致；清单要是 `schema` 2（现在的 `build-next.ps1` 写的，旧的 schema 1 会被拒、要重新出一份），`upstream` 里要有 QEMU 和 gfxstream 的 40 位提交号；清单不能是对照构建（`stockOnly`），每一组都要回放过（`replayed`），补丁系列（目录、基线提交、补丁数、回放后的树）要和本仓库 `patches/series.json` 的 `next/` 组逐项一致；`emulator/` 这一层解到 `sdk\emulator\engine-next\`。标记文件 `modavd-engine.json` 的版本等于整包版本时是这一版新编的；小于整包版本时是沿用上一次的成品，`BASE.md` 新引擎版本表里要有那一行（编成品的版本和成品 SHA-256 都对得上），补丁系列变了不能沿用（要重编）；大于整包版本会被拒。发过新引擎以后每一版都要带（见下面），预检按上一版的 `BASE.md` 核对 |
+| 新引擎（`-NextEngine` / `-NextEngineManifest`） | 可选，两个一起给：新引擎的成品 `sdk-repo-windows-emulator-developer.zip` 和旁边的 `build-next-manifest.json`。ZIP 的大小和 SHA-256 要和清单一致；清单要是 `schema` 2（现在的 `build-next.ps1` 写的，旧的 schema 1 会被拒、要重新出一份），`upstream` 里要有 QEMU 和 gfxstream 的 40 位提交号；清单不能是对照构建（`stockOnly`），每一组都要回放过（`replayed`），补丁系列（目录、仓库、基线提交、补丁数、回放后的树）要和本仓库 `patches/series.json` 的 `next/` 组逐项一致；`emulator/` 这一层解到 `sdk\emulator\engine-next\`。标记文件 `modavd-engine.json` 的版本等于整包版本时是这一版新编的；小于整包版本时是沿用上一次的成品，`BASE.md` 新引擎版本表里要有那一行（编成品的版本和成品 SHA-256 都对得上），补丁系列变了不能沿用（要重编）；大于整包版本会被拒。发过新引擎以后每一版都要带（见下面），预检按上一版的 `BASE.md` 核对 |
 | 源码树（`EmuSrc`） | 编这个 SDK 的 AOSP 模拟器源码树。补丁从 `build-info.json` 记的提交导出，变了的源项目从这里 `git archive` |
 | 源码基准（`Baseline`） | 没变的源码归档直接复用，逐个核对 `config/mas30.SHA256SUMS.txt` 里冻结的哈希。可以用 mas30 Release 的源码包做：`ModAVD-37.2.10-mas30-sources.zip` 里那个文件夹的内容放进 `<Baseline>\source\`，仓库里的 `release/37.2.10-mas30.sources.SHA256SUMS.txt` 复制成 `<Baseline>\SHA256SUMS-sources.txt`（这个做法按代码推出，还没照着从头做过一遍） |
 | 说明和许可证（`LicensePackage`） | 已审核的 `LICENSES\`（`NOTICE.txt`、`NOTICE.csv`、各许可证全文）。预检要求 `LICENSES\AGPL-3.0.txt` 在，且换行统一成 LF 后的 SHA-256 是 `release_tools.py` 的 `AGPL_SHA256`（就是 `package/LICENSE`），否则停。目前只在维护者本机 |
@@ -80,7 +82,7 @@ python -I tools/pubrel/release_tools.py launcher-check --apk <正式 APK> --laun
 公告的「更新内容」和英文的「What's new」都不手写。用户看得见的改动，各自的 PR 里带一个说明文件（`changelog.d/<名字>.<feat|fix|change|remove>.md`，两行：先中文、再英文，写法见 [changelog.d/README.md](../../changelog.d/README.md)）；发版时把上一版以后新加的文件汇总进 `config/changelog.json`（[#216](https://github.com/ModAVD/ModAVD/issues/216)、[#261](https://github.com/ModAVD/ModAVD/issues/261)）：
 
 ```powershell
-pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version 0.42.0 [-Note "更新前先把实例都关机" -NoteEn "Shut down the instances before updating"] [-MinAutoMas 5.9.0-beta.1]
+pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version 0.42.0 [-Note "更新前先把实例都关机" -NoteEn "Shut down the instances before updating"] [-MinAutoMas 5.9.0-beta.1] [-MinUpdater 0.41.0] [-NextOnly]
 ```
 
 - 读五个仓库的 `changelog.d`：ModAVD 的发版克隆读 HEAD；管理器、截图库、输入法读各自 `upstream` 的 `release/<X>.<Y>` 头（路径取 `-ManagerRepo`、`-ExtrasRepo`、`-ImeRepo` 或本机配置，先 `git fetch upstream --tags`）；ModAVDKernelSU（`-KernelsuRepo`）只有 main，管理器 `upstream` 的 `release/<X>.<Y>` 头上 `internal/kernelsu/profile.go` 有任一模块钉的是这一版的 tag 时才算重发，读 tag `v<版本>`（还没打就读 `upstream/main` 头）。没有这条发版分支的组件算这一版没重新打包，不出条目；管理器、截图库、宿主输入法在分支头上写的版本号（分别见 `internal/buildinfo/buildinfo.go`、`CMakeLists.txt`、`ime/AndroidManifest.xml`）与这一版不符时，也不出条目。
@@ -90,6 +92,7 @@ pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version 0.
 - 每个仓库还会列出上一版以后没带说明文件的提交，过一眼有没有漏掉用户看得见的改动。
 - 某个说明文件这一版先不发（比如回归测出来没修好）：`-Hold <仓库>:<文件名>`（仓库是 ModAVD、ModAVDManager、ModAVDExtras、ModAVDHostIME、ModAVDKernelSU，可以给多个），汇总时跳过它，记进 `config/changelog.json` 旁边的 `changelog-held.json`；下一版汇总时它照旧算新加的。同版重跑不给 `-Hold` 就沿用手填名单；自动保留的文件另标在本版的 `_auto_modavd` 里，每次按本轮 `-KeepIncoming` 重算。收窄或撤掉它，已进包的说明就恢复，手填项不动。`-Hold none` 清掉本版名单，本轮也不自动保留。
 - 「说明」类用 `-Note` 手写，只写这一版要用户动手的事，每条 `-Note` 配一条英文 `-NoteEn`（顺序一样）；重新汇总时留着。`-MinAutoMas` 不给就沿用上一版的，`none` 表示没有要求；它只进第一行机读注释，公告正文不写。构建号是 `0.N.0` 的版本，`min_automas` 至少要 `5.9.0-beta.1`：AUTO-MAS 5.8.0 及以前开机前按 `Pkg.BuildId=mas-N` 查内测包版本，认不出 `0.N.0` 就拦住开机，低了汇总和预检都会停。
+- 换包布局时，用 `-MinUpdater v0.53.0` 指定能安装新包的最低 ModAVD 版本（可省略 `v`）。低于这个版本的用户要先升到指定版本。`-MinUpdater none` 表示不设下限。发只带新引擎的整包时，加 `-NextOnly`，根目录里还有经典（安卓 14）实例时更新器会拦住安装。两项分别写入 `changelog.json` 本版条目和首行机读注释的顶层字段 `min_updater`、`next_only`。每次汇总只写本次指定的限制，没给的或设为 `none` 的就省略，重跑也不保留。
 - 写出来的是 `changelog.json` 最前面本版那一条，`{"version": "v0.42.0", "build": "0.42.0", "min_automas": "5.9.0-beta.1", "changes": {"修复": ["…"]}, "changes_en": {"Fixed": ["…"]}}`（0.41 及以前的条目是 `"build": 41` 这样的整数，照旧留着；0.43 及以前的条目没有 `changes_en`，也照旧留着，只有要发的这一版必须有），重跑会整条换掉。英文分类是 New、Changed、Fixed、Removed、Notes，和中文一一对应、条数一样。`changes_en` 不进机读注释。第一行机读注释从本版往前带 `changelog.json` 的条目，给 AUTO-MAS 跳版本时合并显示：最多 10 版，整行不超过 8000 字，放不下的旧版自动不带；只有本版一条就超过 8000 字时预检才停。
 
 公告里除了「更新内容」只有开头一行：基于的上游版本、各组件的版本（本版重新打包的会标出来）和文档站的链接。分隔行以下、下载表之前是英文的「What's new」：同样意思的开头一行和同样分类的英文条目。它只在 GitHub 的发布页上，不同步到 Mirror 酱，也不算进 4000 字。怎么更新、已知问题、回归怎么测的都不写进公告；这一版有要用户动手的事，用 `-Note` 写成一条「说明」。
@@ -134,9 +137,9 @@ pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version 0.42.0 -Sdk 
 pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.0] [-Sdk <SDK 根目录>] [-Note … -NoteEn …] [-Hold <仓库>:<文件名>] [-IssuesFile <清单片段.psd1>] [-KeepIncoming <主题,…>] [-Until <阶段>] [-DryRun]
 ```
 
-`-KeepIncoming` 原样传给 `release.ps1`：`incoming/` 里已经合进来、但这一版没收进补丁系列的主题（它改的那套引擎这次不重编），留在 `incoming/` 等下次重编。不给时组包遇到这种主题会停下。给了就先检查发版 worktree（还没建时检查准备从它建树的提交），旧分支的工具不支持就停在预检，先同步 `tools/pubrel/` 的配套脚本再跑。
+`-KeepIncoming` 原样传给 `release.ps1`：`incoming/` 里已经合进来、但这一版没收进补丁系列的主题（它改的那套引擎这次不重编），留在 `incoming/` 等下次重编。不给时组包遇到这种主题会停下。给了就先检查已有的发版 worktree；还没建时，取回上游更新后再检查准备从它建树的提交（`-NoFetch` 直接用本地记录），旧分支的工具不支持就停在预检，先同步 `tools/pubrel/` 的配套脚本再跑。
 
-只改了这些主题（可以带更新说明和不进包的测试）的 PR，更新说明自动留到下一版。PR 正文按贡献说明单列 `Refs ModAVD/ModAVD#编号` 的工单记成 `hold`，即使别的修复已经发了也不评论、不关，留着 `0-pending-release`，下一版再核。时间线上顺手提到的不算；要例外用 `-IssuesFile` 明确指定。
+只改了这些主题（可以带更新说明、文档和不进包的测试）的 PR，更新说明即使后来改过文件名也自动留到下一版。PR 正文用 `Refs ModAVD/ModAVD#编号` 指明的工单（也认行内的 `Refs` 和用逗号、顿号分开的多个完整编号）记成 `hold`，即使别的修复已经发了也不评论、不关，留着 `0-pending-release`，下一版再核。时间线上顺手提到的不算；要例外用 `-IssuesFile` 明确指定。
 
 按阶段做，前一步没过就停；照提示处理以后再跑同一条命令，做过的认出来跳过（状态在 `<WorkRoot>\chain-state.json`，默认 `<TempRoot>\rel-<版本>`；每一步都按 GitHub 和磁盘上的实际情况再核一遍）。`-Until <阶段>` 做完那一阶段就停。
 
@@ -146,11 +149,13 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.
 | `merge-prep` | 等这些 PR 的检查过了，合并提交合（`gh pr merge --merge --match-head-commit`）；被权限或规则拦下就停，把命令交给人 |
 | `artifacts` | 每个这一版重发的组件出产物：管理器在发版分支头上本机 `build.ps1` + `mkzip`；截图库取那个提交的 `ci.yml`（`windows-libs` 产物，Linux、macOS 库的哈希从 posix 两个任务的日志取），要的任务没成功就 `gh run rerun --failed` 一次，还不行停下说是哪个任务（macOS 排不到编译机时可以 `-SkipExtrasAsset libmodavd_extras.dylib`，这一版不带它，清单写进 `SkipAssets`）；输入法用本机配置 `ImeKeyStore`、`ImeKeyAlias`、`ImeKeyPassFile` 调 `release-local.ps1 -SignOnly` 正式签名，没配就停。发版分支头上的 `release/<版本>.SHA256SUMS.txt` 和这次的产物不一样（或还没有）就在发版分支头上开 `release-files/<版本>` 写校验表和 `component-notes` 的说明、同步共享脚本，开 PR、等检查、合。之后只改了 `release/` 的提交，产物沿用 |
 | `changelog` | 在 `<WorkRoot>\ModAVD`（ModAVD 的 worktree，分支 `release-prep/<版本>`，从 upstream 的 `release/<X>.<Y>`，没有就从 main 头）跑 `collect-changelog.ps1`；输入法重签了就把哈希钉进 `config/components.SHA256SUMS.txt`；提交 |
-| `package` | 先核对桌面源码提交、APK 文件名和哈希；带新引擎、没给 `-KernelsuNextDir`、管理器钉的模块又还没公开发布时，取齐管理器清单所列的 KernelSU 文件（见「带 `-NextEngine` 时」）；再用这个 worktree 的 `release.ps1` 打包，输出 `<WorkRoot>\package\<构建>-v<版本>`。输入（worktree 里 `package/`、`bridge/`、`prefetch/`、`scripts/`、`tools/pubrel/` 的树、组件发版分支头和 tag、各产物、SDK 的 `build-info.json` 和 `emulator/` 下所有文件的哈希、私有隐私规则文件的哈希、带没带新引擎和它成品 ZIP 与清单 JSON 的 SHA-256、给了或取到本地的清单内 KernelSU 文件的哈希、`patches/series.json` 的 `next/` 组（目录、基线提交、补丁数、回放后的树）、经典引擎成品里有没有窗口程序 `fishtank.exe` 和它的实际 SHA-256、许可证包 `LICENSES\` 下所有文件的内容、源码基准的 `SHA256SUMS-sources.txt`、社区版管理器）记成指纹：没变就不重打，任何一项变了（比如组件发版分支上改了更新说明，或者换了新引擎的成品、改了它的补丁计划）就重打，后面跟着重拼。续跑会核对本轮组包或发版提交留下的文件和 Git 状态，停下填占位符时允许编辑 `patches/BASE.md`。其他未提交改动会阻止沿用和重打。打包后补说明时，先核对本轮产物，再核对汇总提交；即使先停在 `-Until changelog`，续跑也会按新说明重打。真要沿用旧包时，带新引擎的还会拿成品清单和当前 `patches/series.json` 的 `next/` 组再对一遍（和打包时同一个校验），对不上就不沿用、重打并说明原因。`-NextEngine` 和 `-NextEngineManifest` 只给一个、或给了的路径不在，在这里之前就停 |
-| `replay` | 本机配置 `SrcRoot` 下没有 remote 的源码仓库：经典三个（`qemu`、`gfxstream`、`crashpad`）新补丁目录从基准 `git am`，沿用的指上一版分支头；打 `v<版本>`；逐提交核树（对 `EmuSrc` 里编译时的提交）、最后的树、`Co-authored-by`、超过 100 MB 的文件。带新引擎时接着回放 goldfish（`goldfish\`，分支 `release/<X>.<Y>`、标签 `v<版本>`：上一版的分支（跨次版本时是上一个 `release/<X>.<Y>`）里已有这个组就接着打新增的补丁，第一次从基线 `git am` 整个目录；补丁文件取这次发版 worktree 的 `patches\next\`，组包只导出经典三组，逐提交对 `NextSrc` 下 `hardware\generic\goldfish` 的源码树核树）和 QEMU 11（`qemu11\`，分支 `next/release/<X>.<Y>`、标签 `next-v<版本>`：核对清单里 qemu 的提交在本机仓库里，建分支和标签） |
-| `issues` | 带 `0-pending-release` 的 issue 逐个从时间线找修它的、已合的 PR（ModAVD 和四个组件仓库，标题以「发版」开头的不算），找不到就在新补丁目录的提交说明里找 `ModAVD/ModAVD#N`（`patches/next/*` 也扫，目录上一版就有时只扫新增的补丁）；都找不到就停，写进 `-IssuesFile`（`@{ Issues = @( @{ Issue = 431; Prs = @(); Kind = 'keep'; Note = '…' } ) }`）再跑。写发布清单 `<WorkRoot>\publish-<版本>.psd1` |
+| `package` | 先核对桌面源码提交、APK 文件名和哈希；带新引擎、没给 `-KernelsuNextDir`、管理器钉的模块又还没公开发布时，取齐管理器清单所列的 KernelSU 文件（见「带 `-NextEngine` 时」）；再用这个 worktree 的 `release.ps1` 打包，输出 `<WorkRoot>\package\<构建>-v<版本>`。输入（worktree 里 `package/`、`bridge/`、`prefetch/`、`scripts/`、`tools/pubrel/` 的树、组件发版分支头和 tag、各产物、SDK 的 `build-info.json` 和 `emulator/` 下所有文件的哈希、私有隐私规则文件的哈希、带没带新引擎和它成品 ZIP 与清单 JSON 的 SHA-256、给了或取到本地的清单内 KernelSU 文件的哈希、`patches/series.json` 的 `next/` 组（目录、仓库、基线提交、补丁数、回放后的树）、经典引擎成品里有没有窗口程序 `fishtank.exe` 和它的实际 SHA-256、许可证包 `LICENSES\` 下所有文件的内容、源码基准的 `SHA256SUMS-sources.txt`、社区版管理器）记成指纹：没变就不重打，任何一项变了（比如组件发版分支上改了更新说明，或者换了新引擎的成品、改了它的补丁计划）就重打，后面跟着重拼。续跑会核对本轮组包或发版提交留下的文件和 Git 状态，停下填占位符时允许编辑 `patches/BASE.md`。其他未提交改动会阻止沿用和重打。打包后补说明时，先核对本轮产物，再核对汇总提交；即使先停在 `-Until changelog`，续跑也会按新说明重打。真要沿用旧包时，带新引擎的还会拿成品清单和当前 `patches/series.json` 的 `next/` 组再对一遍（和打包时同一个校验），对不上就不沿用、重打并说明原因。`-NextEngine` 和 `-NextEngineManifest` 只给一个、或给了的路径不在，在这里之前就停 |
+| `replay` | 本机配置 `SrcRoot` 下没有 remote 的源码仓库：经典三个（`qemu`、`gfxstream`、`crashpad`）新补丁目录从基准 `git am`，沿用的指上一版分支头；打 `v<版本>`；逐提交核树（对 `EmuSrc` 里编译时的提交）、最后的树、`Co-authored-by`、超过 100 MB 的文件。带新引擎时，按 `patches/series.json` 的 `next/` 组分别回放 goldfish 和 QEMU 11。补丁取自发版 worktree 的 `patches/next/`（组包只导出经典三组）。两组都核补丁数、逐提交的树和最终树。QEMU 11 通过核对后才更新分支和标签（见下文） |
+| `issues` | 带 `0-pending-release` 的 issue 逐个从时间线找修它的、已合的 PR（ModAVD 和四个组件仓库，按来源和目标分支排除合到对应版本线的 `release-prep/<版本>`、`release-files/<版本>` 及后者的编号重试，也认旧版 `rel/<版本>`，不看标题），找不到就在新补丁目录的提交说明里找 `ModAVD/ModAVD#N`（`patches/next/*` 也扫，目录上一版就有时只扫新增的补丁）；都找不到就停，写进 `-IssuesFile`（`@{ Issues = @( @{ Issue = 431; Prs = @(); Kind = 'keep'; Note = '…' } ) }`）再跑。写发布清单 `<WorkRoot>\publish-<版本>.psd1` |
 | `release-commit` | 打包带出的改动（`manifests/`、收录的 `incoming/`）一个提交；补丁系列、`BASE.md`、`release/<版本>.*`（含 `release-pr.ps1` 生成的 `issues.json`）一个提交。`BASE.md` 里有「发布前填写」就停：在 worktree 里写好（不用提交）再跑，写过的不会被盖掉 |
 | `pr` | 推 `release-prep/<版本>` 到 fork（只快进），开 PR 进 `release/<X>.<Y>`（标签 `enhancement`），正文私有规则扫过才发；PR 号写进清单。开 PR 时不写 `Reviewed-Head`：回归过了加 `-ReviewedHead <PR 的头>` 再跑一次，它等于现在的头才写进清单（`ReviewedHead`）和正文；之后头变了（重打包、改了提交），再跑时旧的标记作废、正文里那一行换成一句作废说明，要按新包重新回归再标。PR 开着再跑只动这一行，正文里人写的不动 |
+
+同一版还没发布、经典引擎用不同提交重编时，更新 SDK（含 `build-info.json`）再跑原命令。发版链认出这一版旧的补丁目录，只撤回上一次候选实际写入的补丁和 `BASE.md`、`series.json` 差异，追加一个提交后按原发版分支的补丁记录重新导出。其他合入的改动、旧的已发目录和历史都不动；遇到同处手改、工作树不干净或已发布的构建就停，不能用这条路覆盖。新生成的补丁说明和许可证仍要核对、填好。
 
 不发 Release、不打 tag、不推 upstream；之后是回归、回归过了加 `-ReviewedHead` 再跑一次、合发版 PR、维护者跑发布脚本（`-PlanFile <WorkRoot>\publish-<版本>.psd1`）。
 
@@ -158,10 +163,21 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.
 
 #### 带新引擎时（`-NextEngine`、`-NextEngineManifest`）
 
-- 回放仓库都在 `SrcRoot` 下，和经典的一样是没有 remote 的完整克隆（不是浅克隆）：`goldfish\`（基线提交要在）、`qemu11\`（QEMU 11 的提交要先取进来）。构建时的源码树在 `NextSrc`（本机配置，例如 `E:\next\aosp`），goldfish 在它下面的 `hardware\generic\goldfish`；不带新引擎时不要求这个键。
-- 分支和标签：goldfish 用经典的名字 `release/<X>.<Y>`、`v<版本>`；QEMU 11 在 `ModAVDQemu` 里是 `next/release/<X>.<Y>`、`next-v<版本>`（仓库的默认分支不动）。goldfish 有补丁、QEMU 11 没有；gfxstream 没有补丁，不建仓库，只在清单和来源说明里记上游提交。
+- `SrcRoot` 下的 `goldfish` 和 `qemu11` 都要是没有 remote 的完整克隆，事先备好公开基线提交。`NextSrc` 是构建时的源码树，只在带新引擎时需要。每个仓库最多一组，未知组、仓库路径不符或同仓库多组都会报错。
+- `next/goldfish/<目录>` 对应 `NextSrc/hardware/generic/goldfish`。首次或换目录时从 `base` 打整组；沿用目录时从上一版分支头接着打新增的补丁（跨次版本也一样）。分支 `release/<X>.<Y>`，标签 `v<版本>`。
+- `next/qemu/<目录>` 对应 `NextSrc/third_party/qemu`。QEMU 11 从 `base` 打整组，在 `ModAVDQemu` 用 `next/release/<X>.<Y>` 和 `next-v<版本>`，不改默认分支。没有这一组的旧版仍直接指向上游提交。gfxstream 没有补丁，只记上游提交，不建回放仓库。
+- 构建清单的 `upstream` 和 `BASE.md` 新引擎版本表的 QEMU 列都记公开基线。各组实际构建用的 `head` 和 `tree` 记在 `groups`；发版回放产生的提交号可以不同，所以按构建清单的 `head` 在 `NextSrc` 逐提交比树。
 - 新引擎单独记版本。只重编新引擎时，`-Build` 仍给经典引擎的构建号，`build-next.ps1 -Version` 给这一版的整包版本。`BASE.md` 新引擎版本表按「编成品的版本」查找，新编时在表头下加一行。沿用旧成品时，标记版本和成品 SHA-256 要和原行一致，历史行保持原样。补丁系列变了就得重编。
-- 发布清单（`Write-Plan`）多出来的键：`Sources` 里 goldfish 的 `New`（第一次发，`Prev` 为空）、QEMU 11 的 `Upstream`、`Branch`、`Tag`、`PrevBranch`（上一版的 `next/release` 分支）；`NextEngine = @{ Version; Sha256 }`（版本是标记里的，可能是沿用的旧版本）；`Window = @{ Sha256 }`（包里带 `fishtank.exe` 时）。
+- 发布清单（`Write-Plan`）里，`Sources` 首次发布的仓库记 `New`（`Prev` 为空）。QEMU 11 单列 `Branch`、`Tag`，有上一版时记 `PrevBranch` 和 `Prev`；有补丁时 `Dir` 是补丁目录，`Head` 是发版回放头，只有旧版无补丁时才记 `Upstream = true`、`Dir` 为空。其他键：`NextEngine = @{ Version; Sha256 }`（版本是标记里的，可能是沿用的旧版本）；`Window = @{ Sha256 }`（包里带 `fishtank.exe` 时）。
+
+#### 只编窗口时（`build-sdk.ps1 -WindowOnly`）
+
+- SDK 快照的 `window_build` 记窗口程序为哪个版本编的、精简检出的清单（`omitted` 列出精简检出里没有的项目），以及每个比经典构建头前进了的源码仓库一组 `window/<qemu|gfxstream|crashpad>/<版本>`：基准和经典组相同，补丁是经典那一批加上窗口新加的；新头必须建在经典构建头之上。没动的仓库沿用经典目录。
+- 预检核对：经典记录不能来自精简检出（经典引擎只能在完整检出里编，完整构建的快照在精简检出里第一步就停）；发版克隆的 `BASE.md` 已经有「窗口程序」一节（发过单独编的窗口程序）以后，没有 `window_build` 的 SDK 一律拒绝，免得把经典 SDK 自带的旧 `fishtank.exe` 打进包；沿用以前编的窗口 SDK（`window_build` 的版本早于这一版）时，它的 `fishtank.exe` 要和最近发出去的窗口程序（「窗口程序」表的第一行）是同一个，用 `-Sdk` 选了更旧的那份会停；`window_build` 的版本不晚于整包版本；`window/` 组的目录、基准和精简清单里的头对得上；SDK 里的 `fishtank.exe` 就是记录的那个。
+- 导出补丁时 `window/` 组和经典组一样进 `patches/` 和 `series.json`（`logs/patch-dirs.json` 的键是 `window:<仓库>`），`BASE.md` 的目录表和说明各加一行（说明写出前面多少个和哪个目录是同一批），并在「窗口程序」一节的版本表里加一行（窗口版本、各仓库的目录、`fishtank.exe` 的 SHA-256）；经典版本表里 0.53.0 那一行记上「0.N.P 相同」。源码清单 `manifest-<构建>.xml` 只描述经典引擎。
+- 回放在同一个 `SrcRoot` 回放仓库里建 `window/release/<X>.<Y>`、打 `window-v<版本>`：新目录从基准打整组，上一版发过的目录指上一版 `window/release` 的头，逐提交比树。发布清单的 `Sources` 多一条 `<仓库>-window`，带 `Branch`、`Tag`，首次 `New`，以后 `PrevBranch` 和 `Prev`。找 issue 时只看窗口组里经典组和以前的窗口组都没有的补丁（按 `git patch-id` 比，重排、rebase 过也不漏）。
+
+离线回放只验证补丁和发版工具，不能代替正式发布前的预检。用实际的 Windows 构建产物组包后，把这一版的发布清单交给维护者的发布脚本跑 `-CheckOnly`。另用同一份候选包核对管理器和引擎的配合，见[新引擎的内存测量](../build/next/README.md#做同机对照前)。
 
 ### 冻结：组件版本（chain-components.ps1）
 
@@ -178,7 +194,7 @@ pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.45 -Apply   # �
 - 改完版本号以后的合 PR、组件产物和校验表、汇总、打包、发版 PR 由 `release-chain.ps1` 接着做（上一节），它第一步就跑这个脚本。组件 PR 照 ModAVD main 带上共享脚本（`scripts/privacy.py`、`repo_checks.py`、`test_repo_checks.py`，`release_tools.py chain-sync`），组件 CI 的「Shared scripts are ModAVD's」不会因为它们挂。再跑一次时，上次留下的 `release-prep/<版本>` 提交接着用，已经开着的 PR 不重开。
 - 判断逻辑在 `release_tools.py` 的 `chain-plan`（JSON）、改文件在 `chain-edit`，单测在 `test_release.py` 的 `ChainRelease`。
 
-预检（`release.ps1` 第一步）另外打一张组件版本表，给人看一眼：模拟器这一版的构建和上一版的、E:\aosp 这类源码树里停放的开发分支（本机配置 `AospParkBranches`，`@{ 'external/qemu' = 'mas/rel44'; ... }`）比上一版 `patches/series.json` 记的头多出的提交；每个组件这一版带的 tag、仓库最新的发布、`upstream/main` 上包里没有的提交和 `changelog.d`（有新提交却沿用旧版本的标出来）。只有版本号不合规才停：第二位的规矩、ModAVD 的 `v<版本>` 已经有了、组件带的比它仓库最新发布的旧、要新打的组件 tag 已经有了。
+预检（`release.ps1` 第一步）另外打一张组件版本表，给人看一眼：模拟器这一版的构建和上一版的、经典引擎各仓库比上一版构建清单多出的提交（重编看 SDK 快照里的实际提交；沿用时才看本机配置 `AospParkBranches` 的停放分支，提醒是否有改动值得重编）；每个组件这一版带的 tag、仓库最新的发布、`upstream/main` 上包里没有的提交和 `changelog.d`（有新提交却沿用旧版本的标出来）。只有版本号不合规才停：第二位的规矩、ModAVD 的 `v<版本>` 已经有了、组件带的比它仓库最新发布的旧、要新打的组件 tag 已经有了。
 
 ### 组件还没打 tag 时
 
@@ -295,7 +311,7 @@ NOTICE.txt 里每个 `(package root)` 文件都要在包里。以后往包里加
 时间戳、属主沿用 `git archive`，根目录两个文件取各仓库提交时间的最大值。`ModAVDLauncher/` 按固定提交归档，采用 MIT 许可。`SOURCES.txt` 第 6 节列出各部分的版本和提交。
 `LICENSE`、`NOTICE` 有没提交的改动时预检就停。随包脚本本身就是源码，随主包原样发出，不进这个归档。
 带 `-InstallerApk` 时，源码总包另附第三方应用组件 InstallerX-Revived 26.09（GPL-3.0-only）的 `git archive` 归档 `InstallerX-Revived-26.09-816ea54141c4.tar.xz`，记入 `SOURCES.txt` 第 7 节。
-带新引擎时，`SOURCES.txt` 第 8 节记下它的版本、基线提交、上游项目（QEMU、gfxstream）的提交、goldfish 补丁目录和公开源码仓库（[ModAVDGoldfish](https://github.com/ModAVD/ModAVDGoldfish) 的 `release/<X>.<Y>` 分支；QEMU 11 在 [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu) 的 `next/release/<X>.<Y>` 分支、标签 `next-v<版本>`）、补丁系列和成品哈希。gfxstream 没有 ModAVD 补丁，只记上游项目名和提交；新引擎的源码归档不在随包的源码里（上面那些公开仓库就是源码）。
+带新引擎时，`SOURCES.txt` 第 8 节记下它的版本、基线提交、QEMU 和 gfxstream 的公开基线、各补丁组的目录、构建提交和树，以及公开源码仓库（[ModAVDGoldfish](https://github.com/ModAVD/ModAVDGoldfish) 的 `release/<X>.<Y>` 分支；QEMU 11 在 [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu) 的 `next/release/<X>.<Y>` 分支、标签 `next-v<版本>`）、补丁系列和成品哈希。gfxstream 没有 ModAVD 补丁，只记上游项目名和提交；新引擎的源码归档不在随包的源码里（上面那些公开仓库就是源码）。
 
 自研部分（管理器和命令行、执行桥、宿主输入法、随包脚本）按 AGPL-3.0-or-later 发布，公开位置：
 管理器 https://github.com/ModAVD/ModAVDManager，输入法 https://github.com/ModAVD/ModAVDHostIME，随包脚本（装执行桥的 `modavd-bridge.ps1`）https://github.com/ModAVD/ModAVD/tree/main/package，

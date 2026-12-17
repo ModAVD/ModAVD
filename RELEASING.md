@@ -9,7 +9,7 @@
 
 ## 版本号
 
-版本号 `0.<N>.<P>` 由工具自己算，不用手填（[#341](https://github.com/ModAVD/ModAVD/issues/341)）：0 表示内测阶段；按上一版的 tag 和它记在 `changelog.json` 的构建号，模拟器本体重新编译了（`-Build` 和上一版不同）就是 `0.(N+1).0`，没重编（只换管理器、截图库、输入法、KernelSU 模块等，或只重新打包）就是 `0.N.(P+1)`。没重编、但有需要区分开的大改动时，给 `-MinorReason <理由>` 也进第二位（`0.(N+1).0`），理由写进本机打包输出目录里的 `snapshot.json`（不在用户下载的整包里）；例如 0.52.0：新引擎实例换成了 Google Play 正式版系统镜像，模拟器本身没有重编（[#621](https://github.com/ModAVD/ModAVD/pull/621)）。`release.ps1`、`collect-changelog.ps1`、`chain-components.ps1` 不给 `-Version` 时都这样算（`release_tools.py next-version`），`-Version` 只用来覆盖；预检对不上这条规矩、或者 `v<版本>` 已经有了就停。
+版本号 `0.<N>.<P>` 由工具自己算，不用手填（[#341](https://github.com/ModAVD/ModAVD/issues/341)）：0 表示内测阶段；按上一版的 tag 和它记在 `changelog.json` 的构建号，模拟器本体重新编译了（`-Build` 和上一版不同）就是 `0.(N+1).0`，没重编（只换管理器、截图库、输入法、KernelSU 模块等，或只重新打包）就是 `0.N.(P+1)`。没重编、但有需要区分开的大改动时，也可以给 `-MinorReason <理由>` 让版本号中间那位加一。理由非空时，预检只接受 `0.(N+1).0`，即使手动给了 `-Version` 也一样；没给理由或理由为空时，仍按上面的默认规则算。理由写进本机打包输出目录里的 `snapshot.json`（不在用户下载的整包里）；例如 0.52.0：新引擎实例换成了 Google Play 正式版系统镜像，模拟器本身没有重编（[#621](https://github.com/ModAVD/ModAVD/pull/621)）。`release.ps1`、`collect-changelog.ps1`、`chain-components.ps1` 不给 `-Version` 时都这样算（`release_tools.py next-version`），`-Version` 只用来覆盖；预检对不上这条规矩、或者 `v<版本>` 已经有了就停。
 管理器、截图库、输入法、KernelSU 模块跟整包走（[#216](https://github.com/ModAVD/ModAVD/issues/216)、[#341](https://github.com/ModAVD/ModAVD/issues/341)）：上次发布以后 main 有新提交的，这一版重新发，版本号取这一版的版本号；没有新提交的沿用上一版，不动。比如 0.42.3 只有管理器有新提交，管理器就是 0.42.3，截图库还是 0.42.0。输入法的 `versionCode` 是 `N*100+P`。冻结时由 `tools/pubrel/chain-components.ps1` 判断、改版本号（见下面「发版分支」）。
 应用列表桌面（[ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher)，MIT）不跟整包走，用自己的编号（现在 1.1.0，版本码 2）：不进 `chain-components.ps1` 的链，`publish-release.ps1` 也不为它打 tag、发 Release；每版沿用 `tools/pubrel/config/launcher.json` 钉的提交和 `components.SHA256SUMS.txt` 钉的签名 APK，换桌面见下面「换桌面」。
 模拟器构建号从 0.42.0 起写成这次重编对应的版本号 `0.N.0`（`source.properties` 的 `Pkg.BuildId=0.42.0`，`modavd-manifest.json`、公告机读行和 `changelog.json` 的 `build` 写同样的字符串 `"0.42.0"`）；口头和命令行参数叫 `0.N`（`-Build 0.42`），盘上一律写三段，只随模拟器重编变，重新打包的 0.42.3 还是 `0.42.0`（[#219](https://github.com/ModAVD/ModAVD/issues/219)）。公告、标题和 PR 里不写构建号。
@@ -49,7 +49,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.<N> [-Note <说明
 
 新引擎执行桥另选：同时传 `-NextBridgeSo` 和 `-NextGateSo`，或在本机配置里同时设置 `NextBridgeSo` 和 `NextGateSo`。只接受新引擎构建的 `libmodavd_bridge.so` 和 `libmodavd_gate_next.so`。工具核对发版源码和管理器中记录的哈希，装入 `sdk/emulator/engine-next/bridge-next/`。不指定就不带，不借用经典引擎的两个库。带上文件不会自动给实例安装。
 
-这组可选双库的 B6 配套核对要求使用 [ModAVDManager#478](https://github.com/ModAVD/ModAVDManager/pull/478) 的管理器提交 `f627b66e6da23fd122b1acf59d271e7593d545de`。
+这组可选双库的 B6 配套核对要求使用 [ModAVDManager#478](https://github.com/ModAVD/ModAVDManager/pull/478) 的管理器提交 `55eea5d6e8e54414bf253f97e5c837295403f350`。
 
 ## 换桌面
 

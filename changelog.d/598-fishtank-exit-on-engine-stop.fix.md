@@ -1,2 +1,2 @@
-新引擎带窗口关机时窗口程序自动退出，不再多等 10 秒 (#598)
-The new-engine window now exits on its own when the engine stops instead of waiting 10 s (#598)
+新引擎退出后，窗口会自动关闭，不再额外等待 10 秒 (#598)
+The new engine window now closes when the engine exits, without the extra 10-second wait (#598)
