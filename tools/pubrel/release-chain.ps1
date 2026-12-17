@@ -1072,9 +1072,10 @@ function Invoke-Replay {
 function Invoke-ReplayNextGoldfish {
     $series = @(Get-Content -LiteralPath (Join-Path $Output 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json)
     $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
-    $other = @($series | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) -and $_.repo -ne 'hardware/generic/goldfish' })
+    # next/qemu/* 由 Invoke-ReplayNextQemu 回放；这里只管 goldfish，别的 next/ 组发版链不认识就停
+    $other = @($series | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) -and -not "$($_.dir)".StartsWith('next/qemu/', [StringComparison]::Ordinal) -and $_.repo -ne 'hardware/generic/goldfish' })
     if ($other) { Stop-Chain "这些 next/ 组不是 goldfish，发版链不知道怎么回放：$((@($other | ForEach-Object dir)) -join '、')" }
-    $groups = @($series | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) })
+    $groups = @($series | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) -and $_.repo -eq 'hardware/generic/goldfish' })
     if (-not $groups.Count) { Stop-Chain "$Output\patches\series.json 里没有 next/ 组" }
     $r = Join-Path $SrcRoot 'goldfish'
     $srcTree = Join-Path $NextSrc 'hardware\generic\goldfish'
