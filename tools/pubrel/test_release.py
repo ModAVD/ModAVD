@@ -4090,7 +4090,7 @@ class ReleaseChecks(unittest.TestCase):
         tests = [f"incoming/{socket}/0003-retry.patch", "package/tests/test-bridge-sync.ps1"]
         self.assertEqual(release.kept_topics(tests, keep), [socket])
         self.assertEqual(release.kept_topics([patch, *tests], keep), keep)
-        for extra in ["docs/guide.md", "README.en.md", ".github/workflows/check.yml", "scripts/test_repo_checks.py",
+        for extra in ["docs/guide.md", "README.en.md", ".github/workflows/check.yml", "scripts/test_checks.py",
                       "assets/screenshot.png", "tests/check.py", "incoming/README.md"]:
             self.assertEqual(release.kept_topics([patch, extra], keep), [drag], extra)
         self.assertEqual(release.kept_topics(["docs/guide.md"], keep), [])
