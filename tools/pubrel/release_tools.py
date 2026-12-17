@@ -2897,10 +2897,19 @@ def require_window_manager(own):
 
 def require_window_release_sources(own):
     require_window_manager(own)
+    require_window_source_registration()
+
+
+def require_window_source_registration():
     # A ZIP-authored commit is not source registration. The independent producer has no integration
     # with SOURCES / modavd-src yet; neither preflight nor standalone assemble may ship a binary.
     raise ValueError("Independent window source is not registered in SOURCES / modavd-src; "
                      "release is disabled until the producer's exact corresponding source is included")
+
+
+def window_source_check(_args):
+    require_window_source_registration()
+    print("registered")
 
 
 def checked_window_archive(archive, manifest, version, stage=None):
@@ -4954,7 +4963,7 @@ def main():
     parser.add_argument("command", choices=["snapshot", "window-snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "incoming-pr", "component-notes", "next-version", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
                                             "chain-sync", "community-check", "flutter-select", "launcher-check", "launcher-status",
-                                            "reexport-candidate"])
+                                            "reexport-candidate", "window-source-check"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "community-flutter", "flutter-pin", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
@@ -5009,6 +5018,7 @@ def main():
                 "next-engine-series": next_engine_series, "sync-next-engine": sync_next_engine, "next-ksu-profile": next_ksu_profile_command,
                 "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
                 "reexport-candidate": reexport_candidate,
+                "window-source-check": window_source_check,
                 # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
                 "flutter-select": lambda a: print(json.dumps(select_flutter(a.community_flutter, a.output))),
                 "community-check": lambda a: print(json.dumps(community_release(a.community_manager)))}

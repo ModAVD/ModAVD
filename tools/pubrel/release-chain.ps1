@@ -104,6 +104,24 @@ $Utf8 = [Text.UTF8Encoding]::new($false)
 $IssueNumbers = @($IssueNumbers | ForEach-Object { $_ -split ',' } | Where-Object { $_.Trim() } | ForEach-Object { [int]$_ })
 $SkipExtrasAsset = @($SkipExtrasAsset | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
+function Stop-Chain([string]$m) { throw "停在「$script:CurrentStage」：$m`n处理完再跑同一条命令，做过的会跳过。" }
+# 第 0 步先挡还不能发版的独立窗口：不算版本、不读归档、不创建工作目录，也不查询或修改远端。
+$script:CurrentStage = 'preflight'
+function Resolve-ReleasePython([string]$configured) {
+    if (-not $configured) { $configured = $env:MODAVD_PYTHON }
+    if (-not $configured) { $configured = Use-Local Python $null '-Python' -Optional }
+    if (-not $configured) { $configured = (Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
+    if (-not $configured) { throw '找不到 Python 3.12：给 -Python，或者设 MODAVD_PYTHON、本机配置 Python' }
+    $configured
+}
+if ($PSBoundParameters.ContainsKey('WindowArchive') -or $PSBoundParameters.ContainsKey('WindowManifest')) {
+    try { $Python = Resolve-ReleasePython $Python }
+    catch { Stop-Chain $_.Exception.Message }
+    $registration = (& $Python -B -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') window-source-check 2>&1) -join [Environment]::NewLine
+    if ($LASTEXITCODE) { Stop-Chain $registration }
+    if ($registration.Trim() -cne 'registered') { Stop-Chain 'Cannot confirm independent window source registration' }
+}
+
 # ---- 参数和本机配置
 if (-not $Repository) { $Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
 $ManagerRepo = Use-Local ManagerRepo $ManagerRepo '-ManagerRepo'
@@ -122,10 +140,7 @@ $LicensePackage = Use-Local LicensePackage $null '-LicensePackage' -Optional
 $EmuSrc = Use-Local EmuSrc $null '-EmuSrc'
 $PrivateRules = if ($env:MODAVD_PRIVATE_RULES) { $env:MODAVD_PRIVATE_RULES } else { Use-Local PrivateRules $null '-PrivateRules' }
 $PrivateRules = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PrivateRules)
-if (-not $Python) { $Python = $env:MODAVD_PYTHON }
-if (-not $Python) { $Python = Use-Local Python $null '-Python' -Optional }
-if (-not $Python) { $Python = (Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
-if (-not $Python) { throw '找不到 Python 3.12：给 -Python，或者设 MODAVD_PYTHON、本机配置 Python' }
+$Python = Resolve-ReleasePython $Python
 # 外部程序：变量名、函数名都不和 git、gh 撞（PowerShell 不分大小写）
 $GitExe = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $GhExe = (Get-Command gh -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
@@ -151,8 +166,6 @@ function Step([string]$m) { Write-Host "== $m" -ForegroundColor Cyan }
 function Ok([string]$m) { Write-Host "   ok  $m" -ForegroundColor Green }
 function Note([string]$m) { Write-Host "   $m" }
 function Warn([string]$m) { Write-Host "   注意：$m" -ForegroundColor Yellow }
-# 要人处理的停下：说清楚停在哪、怎么接着跑
-function Stop-Chain([string]$m) { throw "停在「$script:CurrentStage」：$m`n处理完再跑同一条命令，做过的会跳过。" }
 function Sha([string]$f) { (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant() }
 function Write-Lf([string]$path, [string]$text) { [IO.File]::WriteAllText($path, $text, $Utf8) }
 # release/<版本>.SHA256SUMS.txt 的写法：按文件名逐字节排序，每行「哈希  名字」，LF，末尾一个换行
@@ -243,7 +256,6 @@ function Get-DefaultSdk([string]$emuSrc, [string]$buildFull, [string]$version, [
 if (-not $Sdk) { $Sdk = Get-DefaultSdk $EmuSrc $BuildFull $Version ([bool]$WindowArchive) }
 if (-not $WorkRoot) { $WorkRoot = Join-Path (Use-Local TempRoot $null '-WorkRoot') "rel-$Version" }
 $Wt = Join-Path $WorkRoot 'ModAVD'
-$script:CurrentStage = 'preflight'
 # 已有工作树按磁盘上的工具核；新建时除非明确不取上游，否则等 Fetch-All 后再选基线。
 if ($KeepIncoming -and ($NoFetch -or (Test-Path -LiteralPath $Wt))) { Assert-IncomingTools }
 New-Item -ItemType Directory -Force $WorkRoot, (Join-Path $WorkRoot 'logs') | Out-Null

@@ -5514,6 +5514,52 @@ Invoke-Git $Wt add -- tools/example
             self.assertFalse((work / "chain-state.json").exists())
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
+    def test_chain_stops_unregistered_window_before_release_side_effects(self):
+        root = self.folder()
+        fake = root / "bin"
+        fake.mkdir()
+        # No test invocation can reach Git or GitHub. Detect an attempt even if it ignores the exit code.
+        for name in ("git", "gh"):
+            (fake / (name + ".cmd")).write_text(
+                f'@echo off\necho called>"%~dp0{name}.called"\nexit /b 91\n', encoding="ascii")
+        env = {**self.chain_env(root), "PATH": str(fake) + os.pathsep + os.environ["PATH"], "GIT_ALLOW_PROTOCOL": "file"}
+        engine, engine_manifest, archive, manifest = [root / n for n in ("engine.zip", "engine.json", "window.zip", "window.json")]
+        for path in (engine, engine_manifest, archive, manifest):
+            path.write_bytes(b"synthetic input; preflight must not read it")
+        inputs = {p: p.read_bytes() for p in (engine, engine_manifest, archive, manifest)}
+        work = root / "work"
+        base = ["-Build", "0.54", "-WorkRoot", str(work), "-Python", sys.executable,
+                "-NextEngine", str(engine), "-NextEngineManifest", str(engine_manifest)]
+        # Run the actual mutating-mode CLI in a scratch-only environment, as well as dry run and either lone option.
+        for extra in [
+                ["-WindowArchive", str(archive), "-WindowManifest", str(manifest)],
+                ["-WindowArchive", str(archive), "-WindowManifest", str(manifest), "-DryRun"],
+                ["-WindowArchive", str(archive)], ["-WindowManifest", str(manifest)],
+                ["-WindowArchive", ""],
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.run_chain(root, env, *base, *extra)
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(squash("停在「preflight」"), out, out)
+                self.assertIn(squash("Independent window source is not registered in SOURCES / modavd-src"), out, out)
+                self.assertNotIn(squash("1. 组件"), out, out)
+                self.assertFalse(work.exists())
+                self.assertFalse(list(fake.glob("*.called")))
+                self.assertEqual({p: p.read_bytes() for p in inputs}, inputs)
+
+        # A saved run must also stop without changing its state or creating a worktree/logs.
+        work.mkdir()
+        state = work / "chain-state.json"
+        previous = b'{"version":"0.54.0","stages":{"package":{"at":"saved"}}}'
+        state.write_bytes(previous)
+        code, out = self.run_chain(root, env, *base, "-WindowArchive", str(archive), "-WindowManifest", str(manifest))
+        self.assertNotEqual(code, 0, out)
+        self.assertIn(squash("Independent window source is not registered in SOURCES / modavd-src"), out, out)
+        self.assertEqual(list(work.iterdir()), [state])
+        self.assertEqual(state.read_bytes(), previous)
+        self.assertFalse(list(fake.glob("*.called")))
+
+    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_dry_run_stops_at_the_launcher_before_anything_else(self):
         root = self.folder()
         modavd = root / "modavd"
