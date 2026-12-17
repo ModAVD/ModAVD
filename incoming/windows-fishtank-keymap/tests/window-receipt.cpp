@@ -92,8 +92,9 @@ int main(int argc, char** argv) {
     mapping.setCapabilities(caps);
     CHECK(!mapping.hintsVisible());
     android::fishtank::KeymapVmState state;
+    using Result = android::fishtank::KeymapVmState::Result;
     auto poll = [&](bool running) {
-        state.poll([&](auto done) { done(running); },
+        state.poll([&](auto done) { done(running ? Result::Running : Result::Stopped); },
                    [&](bool next) { mapping.guestState(next, false); });
     };
     poll(true);
@@ -108,19 +109,19 @@ int main(int argc, char** argv) {
     poll(true);
     CHECK(mapping.hintsVisible());
     CHECK(edges == (std::vector<int>{1, 2, -1, -2}));
-    mapping.setGuestKeyReplayWindow(750);
+    mapping.setGuestKeyReplayWindow(1000);
     edges.clear();
     CHECK(mapping.input(48, "KeyB", 0, false, false, true, false));
     CHECK(mapping.input(48, "KeyB", 0, true, false, true, false));
     CHECK(mapping.input(48, "KeyB", 0, false, false, true, false));
-    now += 500;
+    now += 1000;
     mapping.guestState(false, false);
     mapping.guestState(true, false);
     CHECK(edges == (std::vector<int>{2, -2, -2}));  // one replay candidate
     edges.clear();
     CHECK(mapping.input(48, "KeyB", 0, true, false, true, false));
     CHECK(mapping.input(48, "KeyB", 0, false, false, true, false));
-    now += 751;
+    now += 1001;
     mapping.guestState(false, false);
     mapping.guestState(true, false);
     CHECK(edges == (std::vector<int>{2, -2}));  // old release is never replayed

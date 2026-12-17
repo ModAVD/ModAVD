@@ -73,8 +73,78 @@ TEST_F(UserEventAgentTest, KeymapRequiresAnInputWriter) {
     EXPECT_TRUE(mCapturingWriter->captured.empty());
 }
 
-TEST(KeymapVmStateTest, SingleFlightFailClosedAndReportTransitionsOnly) {
-    std::function<void(bool)> finish;
+class TouchReplayTestWriter : public SimpleClientWriter<InputEvent> {
+public:
+    TouchReplayTestWriter() : SimpleClientWriter<InputEvent>(std::make_shared<grpc::ClientContext>()) {}
+    void Write(const InputEvent& message) override { events.push_back(message); }
+    std::vector<InputEvent> events;
+};
+
+TEST_F(UserEventAgentTest, ReplaysOnlyTheLatestReleasePerTouchOnTheSameWriter) {
+    TouchReplayTestWriter writer;
+    EXPECT_CALL(mMockClient, asyncInputEventWriter()).WillRepeatedly(testing::Return(&writer));
+    setGrpcTouchReplayWindow(1000);
+    grpcTouchVmStateChanged(true);
+    auto touch = [this](int display, int id, bool down, int x) {
+        SkinEvent event = {};
+        event.type = down ? kEventTouchBegin : kEventTouchEnd;
+        event.u.multi_touch_point.id = id;
+        event.u.multi_touch_point.x = x;
+        event.u.multi_touch_point.pressure = down ? 100 : 0;
+        mAgent->sendTouchEvents(&event, display);
+    };
+    touch(0, -16, true, 50);
+    touch(0, -16, false, 51);
+    touch(0, -16, false, 52);  // de-duplicate; retain the last release
+    touch(1, -16, true, 100);
+    touch(1, -16, false, 101);
+    touch(1, -16, true, 102);  // id reused; the old release must stay dead
+    grpcTouchVmStateChanged(false);
+    touch(1, 7, false, 103);  // release received while already stopped
+    ASSERT_EQ(writer.events.size(), 7u);
+    grpcTouchVmStateChanged(true);
+    ASSERT_EQ(writer.events.size(), 9u);
+    const auto& first = writer.events[7].touch_event();
+    const auto& second = writer.events[8].touch_event();
+    ASSERT_EQ(first.touches_size(), 1);
+    ASSERT_EQ(second.touches_size(), 1);
+    EXPECT_EQ(first.display(), 0);
+    EXPECT_EQ(first.touches(0).identifier(), -16);
+    EXPECT_EQ(first.touches(0).x(), 52);
+    EXPECT_EQ(first.touches(0).pressure(), 0);
+    EXPECT_EQ(second.display(), 1);
+    EXPECT_EQ(second.touches(0).identifier(), 7);
+    EXPECT_EQ(second.touches(0).pressure(), 0);
+    grpcTouchVmStateChanged(true);
+    grpcTouchVmStateChanged(false);
+    grpcTouchVmStateChanged(true);
+    EXPECT_EQ(writer.events.size(), 9u);
+}
+
+TEST_F(UserEventAgentTest, DoesNotReplayAcrossWriterChangeOrWithoutTheWatcher) {
+    TouchReplayTestWriter writer;
+    EXPECT_CALL(mMockClient, asyncInputEventWriter()).WillRepeatedly(testing::Return(&writer));
+    SkinEvent event = {};
+    event.type = kEventTouchEnd;
+    event.u.multi_touch_point.id = 3;
+    grpcTouchVmStateChanged(true);  // Default: unmanaged Fishtank is unchanged.
+    mAgent->sendTouchEvents(&event, 0);
+    grpcTouchVmStateChanged(false);
+    grpcTouchVmStateChanged(true);
+    ASSERT_EQ(writer.events.size(), 1u);
+    setGrpcTouchReplayWindow(1000);
+    grpcTouchVmStateChanged(true);
+    mAgent->sendTouchEvents(&event, 0);
+    grpcTouchVmStateChanged(false);
+    TouchReplayTestWriter replacement;
+    EXPECT_CALL(mMockClient, asyncInputEventWriter()).WillRepeatedly(testing::Return(&replacement));
+    grpcTouchVmStateChanged(true);
+    EXPECT_TRUE(replacement.events.empty());
+}
+
+TEST(KeymapVmStateTest, SingleFlightExplicitStopsAndConsecutiveFailuresOnly) {
+    using Result = KeymapVmState::Result;
+    std::function<void(Result)> finish;
     std::vector<bool> changes;
     int calls = 0;
     auto query = [&](auto done) { ++calls; finish = done; };
@@ -85,13 +155,27 @@ TEST(KeymapVmStateTest, SingleFlightFailClosedAndReportTransitionsOnly) {
         state.poll(query, changed);
         EXPECT_EQ(calls, 1);
         EXPECT_TRUE(changes.empty());
-        for (bool running : {false, true, true, false, false, true}) {
-            finish(running);
+        auto reply = [&](Result result) {
+            finish(result);
             state.poll(query, changed);
-        }
-        EXPECT_EQ(calls, 7);
-        EXPECT_EQ(changes, (std::vector<bool>{true, false, true}));
+        };
+        reply(Result::Failed);
+        EXPECT_TRUE(changes.empty());  // never assume running at startup
+        reply(Result::Running);
+        reply(Result::Failed);
+        EXPECT_EQ(changes, (std::vector<bool>{true}));
+        reply(Result::Running);  // clears the failure count
+        reply(Result::Failed);
+        EXPECT_EQ(changes, (std::vector<bool>{true}));
+        reply(Result::Stopped);  // real pause still takes effect immediately
+        reply(Result::Running);
+        reply(Result::Failed);
+        reply(Result::Failed);
+        reply(Result::Failed);  // reports transitions, not repeated failures
+        reply(Result::Running);
+        EXPECT_EQ(calls, 12);
+        EXPECT_EQ(changes, (std::vector<bool>{true, false, true, false, true}));
     }
-    finish(false);  // Completion after the window and its timer are gone.
-    EXPECT_EQ(changes.size(), 3u);
+    finish(Result::Failed);  // Completion after the window and its timer are gone.
+    EXPECT_EQ(changes.size(), 5u);
 }

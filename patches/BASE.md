@@ -182,7 +182,7 @@ git am --keep-cr ../patches/qemu/0.53.0/*.patch
 
 | 目录（新一代引擎） | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁数 | 平台 | 回放后的树 = 本地分支头 | 许可证 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 12 | windows / all | `cb41997602442c0f634f08919b602035e73c038e` | 按所改文件，见下文：5 个 Apache-2.0，7 个按文件分 |
+| `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 12 | windows / all | `2f1093b9ec2aa5993651c96733efaf16e96ef12d` | 按所改文件，见下文：5 个 Apache-2.0，7 个按文件分 |
 | `next/qemu/17124834` | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 2 | windows | `acf87cf84ce3450bc34c18d0bc3c339af4bafdac` | 0001（WHPX x86）为 GPL-2.0-only，0002 按所改文件，见下文 |
 
 `next/goldfish/17124834` 收这几类改动：
@@ -193,7 +193,7 @@ git am --keep-cr ../patches/qemu/0.53.0/*.patch
 - 数据盘回收（0008，平台 `all`）：名为 `userdata` 的 qcow2 设备把客体的 discard 透传给 qcow2，别的盘不变。带单元测试。Windows（WHPX）上机对照过：手动回收并关机整理后覆盖层约 6.5 GB → 5.5 GB，保留文件重启后哈希不变；其他加速器未实测。
 - 数据盘刷盘（0009，平台 `windows`，ModAVD/ModAVD#593）：WHPX 下 `userdata` 仍向客体报告直写，保留 0008 的 `discard=unmap`。qcow2 保持 `cache.no-flush=off`，只给文件子节点加 `file.cache.no-flush=on`。普通写成功返回前，QEMU 11 仍把数据和改过的映射交给 Windows，只是不再等文件刷到盘上。单独强杀进程不会清掉系统缓存；宿主死机或断电仍可能丢失已同步的数据和元数据。带单元测试，未上机验证。
 - 数据盘扩容（0010，平台 `all`，ModAVD/ModAVD#576）：建盘时按双重间接块的槽位总数排列 resize inode 的预留项，按实际用到的最高槽计算该 inode 的大小，不改变预留数量。以 16 GiB 数据盘为例，1023 个预留块依次放在槽 1–1023，槽 0 留空。仅重编后的新引擎新建的盘生效，已有盘不变。未上机验证。
-- 返回键松开（0011，平台 `all`，ModAVD/ModAVD#576）：Next 的 Virtio 键盘只保留暂停期间未送达的返回键松开，恢复后先送，再接受后续同键按下。输入流持键归属及其他键不变。带单元测试。
+- 返回键松开（0011，平台 `all`，ModAVD/ModAVD#576）：Next 的 Virtio 键盘只保留暂停期间未送达的返回键松开，恢复后先送，再接受后续同键按下；即使新写入改走 goldfish-events，旧松开也只回到原键盘路径。输入流持键归属及其他键不变。带自动连发、快照重置与切换输入路径的单元测试。
 - Vulkan 叠加层（0012，平台 `windows`，ModAVD/ModAVD#676）：新引擎启动器把六个 Windows 叠加层禁用开关按原值传给 QEMU，未设置或空值不新增；其它环境仍隔离。本改动未上机。
 
 许可证按所改文件的文件头：0001、0002 只改 Apache-2.0 文件头的 `main_lib.cc`；0003 改 Apache-2.0 文件头的 `main_lib.cc`、`configure_metrics_writer.h`，以及没有文件头的 `help.cc`、`cmdline_options.h`（goldfish 仓库根目录没有 `LICENSE`）；0004 改 GPL-2.0 文件头的 `crash_uploader.cc`，Apache-2.0 文件头的 `crashreport.cc`、`main_lib.cc`；0005 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0006 新增和修改的源文件都是 Apache-2.0 文件头，另改四个没有文件头的 `BUILD.bazel`；0007 改的源文件都是 Apache-2.0 文件头，另改一个没有文件头的 `DESIGN.md`；0008、0009 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0010 只改 Apache-2.0 文件头的 `third_party/ext4_utils/indirect.c`；0011 新增和修改的源文件都是 Apache-2.0 文件头，另改一个没有文件头的 `BUILD.bazel`。0012 只改 Apache-2.0 文件头的 `env_passthrough_device.cc` 和 `env_passthrough_device_test.cc`。
