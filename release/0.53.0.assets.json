@@ -1,11 +1,11 @@
 {
   "ModAVD-0.53.0-win-x64.zip": {
-    "bytes": 503869328,
-    "sha256": "e17276f34fdcd9c0dd7c5ab7ca18ecfdd300b3be0fe3f48e6a90b59265842449"
+    "bytes": 503875192,
+    "sha256": "eb79987987f28a8607504cd628d7499ba0508da030d3b0791344709234759674"
   },
   "ModAVD-0.53.0-sources.zip": {
-    "bytes": 834639405,
-    "sha256": "55a156366a6f16d1c917d6d49849b16416f77ba4e74c19eab4663b36c3caa1d7"
+    "bytes": 834638849,
+    "sha256": "9680e8273a95b6e14475da68f963238438978ee7e8096d0098c89a7cb2594c4c"
   },
   "build-bazel-862d0ec34f27-glib-2.82.2.bcr.5.aemu.tar.xz": {
     "bytes": 28696,
@@ -75,9 +75,9 @@
     "bytes": 5295460,
     "sha256": "561d48f8e9701139e756fcb7296b21a1dd7f6f0cae90adaad99d38b2597af956"
   },
-  "external-qemu-1e7b5971f0bb.tar.xz": {
-    "bytes": 48225420,
-    "sha256": "1c43967d9332c8edd9931b24bb1f7f59d776ae90886120f935830ae65e2bfa2b"
+  "external-qemu-46d6199d5a37.tar.xz": {
+    "bytes": 48224688,
+    "sha256": "89959e5c5c9365f2b74bf0220aab6b441c407e49e9fbf82849d25639a59c0967"
   },
   "external-regex-re2-3b76205b4a5a.tar.xz": {
     "bytes": 294628,
@@ -137,15 +137,15 @@
   },
   "manifest-0.53.0.xml": {
     "bytes": 13655,
-    "sha256": "9f5f3917ea0789123bab5b1093b21a677f58dc3316a1aa754b0288f0a3256e5e"
+    "sha256": "be0fdce9d4c0d638d4951ae5ac6684090105690d63e290999df997d446b28a9c"
   },
   "manifest-aosp-base.xml": {
     "bytes": 13605,
-    "sha256": "d49e5de5b808bb5365a82b9c21d19de796a39ca256307bc22c8a169c5922dc20"
+    "sha256": "eadc2966eafea2aaf35d9703ebdbdb18cacdd27db6db5f47ba69378677d487e8"
   },
   "modavd-src.tar.xz": {
-    "bytes": 3614508,
-    "sha256": "b767aeb495937476fdd9d5ab544b706a896c79a4b523a868a707e33dfb3d45cb"
+    "bytes": 3614516,
+    "sha256": "5888949b1934358ede71684339c1a98c62a196ef86a4a0c563f761e62fd59d3c"
   },
   "pixman-0.32.4.tar.gz": {
     "bytes": 817407,
@@ -200,8 +200,8 @@
     "sha256": "04e2ae17594d56cf2930c99dbd2a97eb88ff514b445c17ff7b86e8978fc7a7c3"
   },
   "SOURCES.txt": {
-    "bytes": 11432,
-    "sha256": "f7dac0115d341ac39e3ab9bd660dee7b0fd785dead36ed103619ece9675897e9"
+    "bytes": 11600,
+    "sha256": "cde41bee1c29d09ad943db57f0cbbfeb8cc6445a63aca47cf51f3e357afb2c34"
   },
   "tools-netsim-f113660da2a5.tar.xz": {
     "bytes": 34418208,

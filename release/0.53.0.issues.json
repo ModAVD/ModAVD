@@ -114,6 +114,24 @@
       ],
       "kind": "close",
       "note": ""
+    },
+    {
+      "issue": 648,
+      "prs": [
+        "ModAVD#649",
+        "ModAVD#650"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 651,
+      "prs": [
+        "ModAVD#652",
+        "ModAVD#653"
+      ],
+      "kind": "close",
+      "note": ""
     }
   ]
 }
