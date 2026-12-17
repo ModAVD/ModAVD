@@ -183,7 +183,7 @@ git am --keep-cr ../patches/qemu/0.53.0/*.patch
 | 目录（新一代引擎） | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁数 | 平台 | 回放后的树 = 本地分支头 | 许可证 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 10 | windows / all | `ca805345863aa5d8c1361595c997b09b651dd92a` | 按所改文件，见下文：3 个 Apache-2.0，7 个按文件分 |
-| `next/qemu/17124834` | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 2 | windows | `eb74ae7787d4e0d1b3cb753209a3ccb4d3c7064a` | 0001（WHPX x86）为 GPL-2.0-only，0002 按所改文件，见下文 |
+| `next/qemu/17124834` | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 2 | windows | `acf87cf84ce3450bc34c18d0bc3c339af4bafdac` | 0001（WHPX x86）为 GPL-2.0-only，0002 按所改文件，见下文 |
 
 `next/goldfish/17124834` 收这几类改动：
 - 隐私（0001–0004，标题以 `MAS local:` 开头，平台 `all`）：启动器不再下载远端特性开关（0001）、不再检查更新（0002）、不再上传使用统计，也不读 Android Studio 的统计授权（0003，`-metrics-to-console`、`-metrics-to-file` 照旧写本地），不再上传崩溃报告，`crashreport --upload` 直接报错（0004）。

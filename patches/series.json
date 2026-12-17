@@ -9244,7 +9244,7 @@
   {
     "base": "e5999e05bcf002fbb49efe65942849d55b71488a",
     "dir": "next/qemu/17124834",
-    "head": "eb74ae7787d4e0d1b3cb753209a3ccb4d3c7064a",
+    "head": "acf87cf84ce3450bc34c18d0bc3c339af4bafdac",
     "repo": "third_party/qemu",
     "upstream": "platform/external/qemu",
     "count": 2,

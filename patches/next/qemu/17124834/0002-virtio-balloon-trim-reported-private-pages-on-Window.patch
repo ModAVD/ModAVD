@@ -1,4 +1,4 @@
-From eb74ae7787d4e0d1b3cb753209a3ccb4d3c7064a Mon Sep 17 00:00:00 2001
+From acf87cf84ce3450bc34c18d0bc3c339af4bafdac Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 18:49:47 +0100
 Subject: [PATCH 2/2] virtio-balloon: trim reported private pages on Windows
@@ -14,7 +14,7 @@ Keep non-zero poison, migration and normal balloon inflation on their
 existing paths. Count accepted reports, not savings, and leave an
 identifiable mark for managers paired with older engine packages.
 
-Refs ModAVD/ModAVD#576
+Refs ModAVD/ModAVD#254
 ---
  hw/virtio/virtio-balloon.c         | 50 ++++++++++++++++++++++++++----
  include/hw/virtio/virtio-balloon.h |  3 ++
