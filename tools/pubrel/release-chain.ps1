@@ -68,6 +68,7 @@ param(
     [string]$InstallerApk, [string]$InstallerRepo,
     # release.ps1 -NextEngine/-NextEngineManifest: the optional new engine's built ZIP and its build manifest
     [string]$NextEngine, [string]$NextEngineManifest, [string]$KernelsuNextDir,
+    [string]$NextBridgeSo, [string]$NextGateSo,
     # .psd1 with Issues = @( @{ Issue = 1; Prs = @(); Kind = 'keep'; Note = '…' } ): replaces the found entries of those issues
     [string]$IssuesFile,
     # the issues to look at instead of the open ones labelled 0-pending-release (a dry run of a published release)
@@ -807,6 +808,8 @@ function Get-PackageFingerprint($files, $ksuProfile) {
     $in['installer'] = if ($InstallerApk) { Sha $InstallerApk } else { '' }
     # 新引擎是可选的：带没带，以及成品和清单各自的哈希，都进指纹（路径在预检里核过，不会把「没给」和「给了一个不存在的」算成一样）
     $in['next-engine'] = [bool]$NextEngine
+    $in['file:NextBridgeSo'] = if ($bridgePair.Count) { Sha $bridgePair[0] } else { '' }
+    $in['file:NextGateSo'] = if ($bridgePair.Count) { Sha $bridgePair[1] } else { '' }
     $in['file:NextEngine'] = if ($NextEngine) { Sha $NextEngine } else { '' }
     $in['file:NextEngineManifest'] = if ($NextEngineManifest) { Sha $NextEngineManifest } else { '' }
     if ($KernelsuNextDir) {
@@ -977,6 +980,7 @@ function Invoke-Package($files) {
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
     if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
     if ($KernelsuNextDir) { $a += @('-KernelsuNextDir', $KernelsuNextDir) }
+    if ($bridgePair.Count) { $a += @('-NextBridgeSo', $bridgePair[0], '-NextGateSo', $bridgePair[1]) }
     if ($CommunityManager) { $a += @('-CommunityManager', $CommunityManager) }
     if ($files.Flutter) { $a += @('-CommunityFlutter', $files.Flutter.path, '-FlutterPin', $files.Flutter.pin) }
     if (Test-Path -LiteralPath $Output) { $a += '-Force' }
@@ -1492,6 +1496,11 @@ try {
     }
     foreach ($pair in @(@('NextEngine', $NextEngine), @('NextEngineManifest', $NextEngineManifest))) {
         if ($pair[1] -and -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { Stop-Chain "$($pair[0]) 指的文件不存在：$($pair[1])" }
+    }
+    try { $bridgePair = @(Resolve-NextBridgePair $NextEngine $NextBridgeSo $NextGateSo) }
+    catch { Stop-Chain $_.Exception.Message }
+    foreach ($file in $bridgePair) {
+        if (Test-Inside $file @($Output)) { Stop-Chain "新引擎执行桥输入不能放在发版输出目录里：$file" }
     }
     if ($KernelsuNextDir) {
         if (-not $NextEngine) { Stop-Chain '-KernelsuNextDir 只和 -NextEngine 一起用' }

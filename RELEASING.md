@@ -47,6 +47,8 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.<N> [-Note <说明
 
 带新引擎时（`-NextEngine`、`-NextEngineManifest`），回放阶段还在 `SrcRoot` 下的 `goldfish\`、`qemu11\` 两个没有 remote 的完整克隆里建分支和标签：goldfish 用 `release/0.<N>`、`v<版本>`，QEMU 11 在 ModAVDQemu 里用 `next/release/0.<N>`、`next-v<版本>`（默认分支不动）。构建时的源码树从本机配置 `NextSrc` 读（goldfish 在 `hardware\generic\goldfish`）。小版本不重编新引擎时沿用上一次的成品：标记里的版本小于整包版本，`BASE.md` 新引擎版本表的「编成品的版本」「成品 SHA-256」两列要对上；补丁系列变了要重编。发布清单多出 `NextEngine`、`Window` 和 `Sources` 里的 `New`、`Upstream`、`Branch`、`Tag`、`PrevBranch`，详见 [tools/pubrel/README.md](tools/pubrel/README.md)「带新引擎时」。
 
+新引擎执行桥另选：同时传 `-NextBridgeSo` 和 `-NextGateSo`，或在本机配置里同时设置 `NextBridgeSo` 和 `NextGateSo`。只接受新引擎构建的 `libmodavd_bridge.so` 和 `libmodavd_gate_next.so`。工具核对发版源码和管理器中记录的哈希，装入 `sdk/emulator/engine-next/bridge-next/`。不指定就不带，不借用经典引擎的两个库。带上文件不会自动给实例安装。
+
 ## 换桌面
 
 桌面平时不动，只有桌面本身有新版时才做（[#385](https://github.com/ModAVD/ModAVD/issues/385)）：

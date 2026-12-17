@@ -47,6 +47,8 @@ It stops only when the IME signing key is not configured, when a check fails or 
 
 With the new engine (`-NextEngine`, `-NextEngineManifest`), the replay stage also makes branches and tags in two full clones without remotes under `SrcRoot`, `goldfish\` and `qemu11\`: goldfish uses `release/0.<N>` and `v<version>`; QEMU 11 in ModAVDQemu uses `next/release/0.<N>` and `next-v<version>` (its default branch does not move). The build's source tree comes from the local config `NextSrc` (goldfish is under `hardware\generic\goldfish`). When a minor release does not rebuild the new engine it reuses the previous artifact: the marker's version is older than the package's, and the "built version" and "artifact SHA-256" columns of `BASE.md`'s new engine version table must match; a changed patch series means it must be rebuilt. The publish plan gains `NextEngine`, `Window` and, in `Sources`, `New`, `Upstream`, `Branch`, `Tag` and `PrevBranch`; see "With the new engine" in [tools/pubrel/README.en.md](tools/pubrel/README.en.md).
 
+The new engine bridge is optional. Pass both `-NextBridgeSo` and `-NextGateSo`, or set both `NextBridgeSo` and `NextGateSo` in the local config. Only the new engine builds of `libmodavd_bridge.so` and `libmodavd_gate_next.so` are accepted. Packaging checks the hashes recorded in both the release sources and the manager before placing the files in `sdk/emulator/engine-next/bridge-next/`. Omitting the pair does not include a bridge or fall back to the classic libraries. Including the files does not install the bridge on any instance.
+
 ## Changing the launcher
 
 The launcher is left alone unless it has a new version of its own ([#385](https://github.com/ModAVD/ModAVD/issues/385)):
