@@ -144,7 +144,11 @@ pwsh -File bridge\scripts\build-nbshim.ps1 [-OutDir <目录>]
 
 **两条脚本都加 `-Next`**，不加仍编经典版。Next 用 x86_64、API 30 和 16 KiB 灵活页，默认输出到 `%TEMP%\modavd-nbbridge-next\`。指定 `-OutDir` 时，两库、两种构建各用各的目录。
 
-入口还是 `libmodavd_bridge.so`，伴生库改名为 `libmodavd_gate_next.so`，避免误跑经典版的构造函数。只读 `ro.boot.modavd.bridge.games`，按管理器的包名规则用逗号分隔，每个包名最多 127 字节，含逗号共 1024 字节。缺项、空值、`0`、超长或任一项非法都整表关闭。先精确匹配代码缓存目录里的包名，随后只认同一包名、它的 `:子进程` 和 `_zygote`。不用内建名单、旧偏移、单向模式、经典版的 fork 保护或直链，不改 `accurate-sigsegv`。
+Next 的入口是 `libmodavd_bridge.so`，伴生库是 `libmodavd_gate_next.so`；单独命名，避免误跑经典版的构造函数。冷启动必须带齐 `ro.boot.modavd.bridge.{games,nosigsegv,chain}`。每项填 `0`（空名单）或管理器格式的包名，用逗号分隔；每个包名上限 127 字节，每表含逗号上限 1024 字节。只有 `games` 选择基础桥。另两表照常读取和校验，不改 `accurate-sigsegv`，不开直链。
+
+实例开着时，支持这套协议的管理器可以用普通 `setprop` 一次更新三表，重启系统即失效。写权限由属性服务控制：支持的 r08 镜像上，应用可读 `debug_prop`，普通应用不能写。**名单不保密**，不要放凭据。名单协议本身不打开管理器能力位、不改策略，也不安装桥。
+
+管理器把每表按 90 字节分片写入备用槽 `debug.modavd.bridge.<a|b>.<表名>.<序号>`（十进制，从 0 起），逐片核对，最后更新 `debug.modavd.bridge.current`。提交值依次是 `1`、槽名、按上面顺序排列的三段 3 位小写十六进制字节数、三表各带结尾 NUL 拼在一起的 FNV-1a-64（16 位小写十六进制）。校验值只检查一致性，不做身份认证。没有覆盖时用开机值；开机值缺项、名单非法、属性区不可读或快照不一致时用原厂转译。只在应用进程初始化时选一次，改完重开应用即可，不用重启系统。代码缓存目录里的包名必须精确匹配，进程名只认该包名、它的 `:子进程` 和 `_zygote`。不用内建名单或经典版覆盖。
 
 入口先查已加载对象和回调槽，再按 v6/v7/v8 分别复制 144/160/168 字节。遇到未知版或短表，入口保持版本 0，**这不是自动回原厂**。部署前必须先核对实际转译库，失败就保留原厂入口。只有 v8 且同一对象的 8 个 Berberis 导出齐全才允许启用伴生库；伴生库缺失或导出不全时，转给已核对的原厂回调。离线检查不能证明设备能开机或应用能运行。下面的安装步骤只适用于经典版。
 
@@ -155,6 +159,8 @@ $root = Join-Path $env:TEMP 'modavd-nbbridge-next'
 $readelf = Join-Path $env:ANDROID_NDK_ROOT 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-readelf.exe'
 g++ -std=c++17 -Wall -Wextra -Werror bridge\tests\next_contract_test.cc -o "$root\contract.exe"
 & "$root\contract.exe"
+g++ -std=c++17 -Wall -Wextra -Werror bridge\tests\next_lists_test.cc -o "$root\lists.exe"
+& "$root\lists.exe"
 python -I -B bridge\tests\audit_bridge_test.py $readelf "$root\nbshim\libs\x86_64\libmodavd_bridge.so" "$root\companion\libs\x86_64\libmodavd_gate_next.so"
 ```
 
