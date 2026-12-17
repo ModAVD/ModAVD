@@ -39,6 +39,24 @@ inline bool Package(const char* p, size_t length) {
 
 enum class Match { kDisabled, kOther, kTarget };
 
+// The package was selected once in this process at initialize(). Recheck
+// the eventual process name against it, not against a newer live list.
+inline bool SelectedProcess(const char* package, const char* process) {
+  if (!package || !process) return false;
+  const size_t n = strnlen(package, kPackageBytes + 1);
+  if (!Package(package, n)) return false;
+  if (strncmp(process, package, n) != 0) return false;
+  const char* tail = process + n;
+  if (!*tail || strcmp(tail, "_zygote") == 0) return true;
+  if (tail[0] != ':' || !tail[1]) return false;
+  for (const char* p = tail + 1; *p; ++p) {
+    const char c = *p;
+    const bool letter = ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z');
+    if (!letter && !('0' <= c && c <= '9') && c != '_' && c != '.') return false;
+  }
+  return true;
+}
+
 // All fields must be valid, including those after a match. The early caller
 // passes a package, not argv[0]: foo.bar_zygote can itself be another package.
 // At the later process check, allow only a suffix of the selected package.
@@ -55,17 +73,7 @@ inline Match Games(const char* value, const char* package, const char* process =
     p = comma + 1;
   }
   if (!found) return Match::kOther;
-  if (!process) return Match::kTarget;
-  if (strncmp(process, package, n) != 0) return Match::kOther;
-  const char* tail = process + n;
-  if (!*tail || strcmp(tail, "_zygote") == 0) return Match::kTarget;
-  if (tail[0] != ':' || !tail[1]) return Match::kOther;
-  for (const char* p = tail + 1; *p; ++p) {
-    const char c = *p;
-    const bool letter = ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z');
-    if (!letter && !('0' <= c && c <= '9') && c != '_' && c != '.') return Match::kOther;
-  }
-  return Match::kTarget;
+  return !process || SelectedProcess(package, process) ? Match::kTarget : Match::kOther;
 }
 
 constexpr size_t CallbackBytes(uint32_t version) {

@@ -1,2 +1,2 @@
-整包附带社区版管理器 ModAVD-FlutterUI(beta)（社区维护，非官方）
-The full package includes the community manager ModAVD-FlutterUI(beta) (community-maintained, unofficial).
+整包附带社区维护的非官方管理器 ModAVD-FlutterUI(beta)
+The full package includes ModAVD-FlutterUI(beta), an unofficial community-maintained manager

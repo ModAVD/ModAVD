@@ -6,6 +6,10 @@
 这里的 `build-next.ps1` 是新引擎的构建和出包入口：它写的 `build-next-manifest.json` 随成品进入发版流程（`tools/pubrel/` 的 `release.ps1` 核对它）。它不参与经典引擎的 `build-sdk.ps1`、组包或发版。运行结果和仍需验证的项目见[上机记录](https://github.com/ModAVD/ModAVD/issues/299#issuecomment-7657445596)。
 正式包和 API 37 的 3、6 GiB 测量条件与逐次数据见[同机对照](RESULTS.md)。
 
+## 磁盘
+
+在维护者机器上量的约数：源码约 11.6 GiB，Bazel 编译缓存约 15 GiB；同时开几个构建目录（不同的 `-OutputRoot`），每个再加约 6.5 GiB。从头编一次实际占用约 27 GiB（源码、缓存加一个成品包）。`-MinFreeGB`（默认 60 GiB）是脚本要求输出盘留着的余量：开编前查一次，Bazel 各阶段和测试开始前、运行中也查，低于就停；出包那一步不再查。所以开编时除了这份余量，还要给这次新增的缓存、临时文件和成品留出空间。源码和输出在同一个盘、从零开始时，参考值是约 90 GiB 空闲；这只是参考，不是占用上限，增量编译新增得少。空间确实紧的可以把 `-MinFreeGB` 调低。新引擎没有 Qt 界面要编，依赖合成一个预编译包，Bazel 又不在本地堆调试符号，所以比经典引擎小得多。
+
 ## 为什么需要本地清单
 
 2026-12-12 核对的 [AOSP 清单 120d664](https://android.googlesource.com/platform/manifest/+/120d664b6ff51738f70cefbed7fb87550183f758/default.xml)
@@ -126,11 +130,13 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 `modavd-engine.json`（版本、goldfish 上游基线提交、`emulator.exe` 和 `bin/qemu-system-x86_64.exe` 的 SHA-256，
 键是相对标记文件所在目录的路径）。
 成品路径由 `bazel cquery --output=files` 给出，不写死配置目录名；编译日志里的 `up-to-date:` 行用来核对。
-同目录的 `build-next-manifest.json`（`schema` 2）记着基准提交、每组补丁的目录、基准、这次回放出的分支头（`head`）、补丁数和回放后的树、新引擎用到但没有 ModAVD 补丁的上游项目当时检出的提交（`upstream`，每项 `{name, path, commit}`：QEMU 在源码树的 `third_party/qemu`（AOSP 项目名是 `platform/external/qemu`，不是同一个东西）、gfxstream 在 `hardware/google/gfxstream`；目录不存在或取不到提交就停下并点名是哪一项）、成品文件名、
+同目录的 `build-next-manifest.json`（`schema` 2）记着基准提交、每组补丁的目录、仓库、基准、实际构建用的提交（`head`）、补丁数和回放后的树，以及公开上游基准（`upstream`，每项 `{name, path, commit}`：QEMU 在源码树的 `third_party/qemu`（AOSP 项目名是 `platform/external/qemu`，不是同一个东西）、gfxstream 在 `hardware/google/gfxstream`；目录不存在或取不到提交就停下并点名是哪一项）、成品文件名、
 大小和 SHA-256、标记文件的 SHA-256、版本和逐文件哈希、各段用时、Bazel 版本号。
 
-补丁按 `patches\series.json` 里 `dir` 以 `next/` 开头的组回放。仓库在基准提交上时新开一个
-`modavd-next-` 开头的分支再 `git am --keep-cr`；已经在回放后的树上就直接用；工作区不干净或停在别的提交上
+`upstream` 中的 QEMU 提交取 `next/qemu/` 组的 `base`，不用打过补丁的本机提交；旧版没有这组时和 gfxstream 一样，取检出的 `HEAD`。
+
+按 `patches\series.json` 里的 `next/` 组回放：`next/goldfish/` 对应 `hardware/generic/goldfish`，`next/qemu/` 对应 `third_party/qemu`。未知组、仓库不符或同仓库多组都会报错。
+仓库在基准提交上时新开一个 `modavd-next-` 开头的分支再 `git am --keep-cr`；已经在回放后的树上时，核过基准是祖先且提交数一致才沿用。工作区不干净或停在别的提交上
 都直接停下，不动你的改动。
 
 ## 常见问题
@@ -261,3 +267,6 @@ Windows 上新旧引擎分盘、分端口后，仍可能共用实例发现目录
   可能在没有首帧时返回 `UNAVAILABLE`。单独记录这种情况、全黑图和像素不符。尺寸和帧号正常也可能是黑屏。
 - **内存**。分别采样桌面、固定负载和停止测试应用后的 QEMU 工作集和私有提交，按阶段取中位数。
   这两项不能相加。先用同一镜像核对初始化的影响，再评估宿主优化。
+  验证 Windows 空闲页上报时，用同一候选包里的管理器和重编的 QEMU 11，在同一台机器上对照关闭和开启上报的结果。
+  确认开启组确实收到客体上报，分阶段记录 QEMU 的私有工作集（`Working Set - Private`）和私有提交量（`Private Bytes`）。
+  私有工作集下降只说明驻留内存减少，不能据此认定提交量下降。

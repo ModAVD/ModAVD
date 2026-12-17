@@ -1,0 +1,456 @@
+From 678c4c363abbfe7a794856c6316f76863299a3b1 Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 06:12:06 +0800
+Subject: [PATCH 113/117] =?UTF-8?q?gl:=20=E5=85=B1=E4=BA=AB=E9=A2=9C?=
+ =?UTF-8?q?=E8=89=B2=E7=BC=93=E5=86=B2=E5=85=88=E5=9C=A8=E6=98=BE=E5=8D=A1?=
+ =?UTF-8?q?=E4=B8=8A=E6=B8=85=E9=9B=B6=EF=BC=8C=E6=8C=89=E9=9C=80=E5=88=86?=
+ =?UTF-8?q?=E9=85=8D=20Vulkan=20=E6=9A=82=E5=AD=98=E5=8C=BA?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+新建的 RGBA8 共享图像不再把空纹理整张读回又上传。
+导入失败时保留原纹理，让未共享图像继续走复制路径。
+
+快照和纯 Vulkan 模式仍在启动时检查暂存区。其他情况下，
+在首次传输或创建未共享图像时按需分配。原有 16 MiB 以内
+的暂存区等新分配成功再替换。
+---
+ host/color_buffer.cpp                         |  13 +-
+ host/gl/color_buffer_gl.cpp                   | 119 +++++++++++++-----
+ host/gl/color_buffer_gl.h                     |   2 +-
+ .../vk_android_native_buffer_operations.cpp   |   6 +
+ host/vulkan/vk_common_operations.cpp          |  87 ++++++++-----
+ host/vulkan/vk_common_operations.h            |   7 +-
+ 6 files changed, 171 insertions(+), 63 deletions(-)
+
+diff --git a/host/color_buffer.cpp b/host/color_buffer.cpp
+index 8e196ac6..12933002 100644
+--- a/host/color_buffer.cpp
++++ b/host/color_buffer.cpp
+@@ -187,13 +187,24 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::create(
+         if (memoryExport) {
+             if (colorBuffer->mColorBufferGl->importMemory(
+                     memoryExport->handleInfo.toManagedDescriptor(), memoryExport->size,
+-                    memoryExport->dedicatedAllocation, memoryExport->linearTiling)) {
++                    memoryExport->dedicatedAllocation, memoryExport->linearTiling,
++                    /*preserveContent=*/stream != nullptr || vkSnapshotEnabled)) {
+                 colorBuffer->mGlAndVkAreSharingExternalMemory = true;
+             } else {
+                 GFXSTREAM_ERROR("Failed to import memory to ColorBufferGl:%d", handle);
++                // A shared snapshot omits the Vulkan payload. Don't consume
++                // the following object as image data if the import failed.
++                if (stream || vkSnapshotEnabled) return nullptr;
+             }
+         }
+     }
++
++    if (colorBuffer->mColorBufferGl && colorBuffer->mColorBufferVk &&
++        !emulationVk->finalizeColorBufferSharing(handle,
++                                                 colorBuffer->mGlAndVkAreSharingExternalMemory)) {
++        GFXSTREAM_ERROR("Failed to prepare unshared ColorBuffer:%u.", handle);
++        return nullptr;
++    }
+ #endif
+ 
+     if (colorBuffer->mColorBufferVk && stream) {
+diff --git a/host/gl/color_buffer_gl.cpp b/host/gl/color_buffer_gl.cpp
+index b809ce76..0396de2e 100644
+--- a/host/gl/color_buffer_gl.cpp
++++ b/host/gl/color_buffer_gl.cpp
+@@ -1342,9 +1342,49 @@ void ColorBufferGl::postLayer(const ComposeLayer& l, int frameWidth, int frameHe
+                              getViewportScaledTexture(), colorTransform);
+ }
+ 
++// A new GL/Vulkan color buffer has no guest pixels to carry across. Clear the
++// imported image itself, before publishing it to either API. The helper context
++// is shared, so do not assume that clears currently cover every channel/pixel.
++static bool clearImportedRgba8(GLuint texture) {
++    GLint previous = 0;
++    GLboolean mask[4] = {};
++    s_gles2.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous);
++    s_gles2.glGetBooleanv(GL_COLOR_WRITEMASK, mask);
++    const bool scissor = s_gles2.glIsEnabled(GL_SCISSOR_TEST);
++    const bool discard = s_gles2.glIsEnabled(GL_RASTERIZER_DISCARD);
++    if (s_gles2.glGetError() != GL_NO_ERROR) return false;
++
++    GLuint fbo = 0;
++    s_gles2.glGenFramebuffers(1, &fbo);
++    if (!fbo) return false;
++    s_gles2.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
++    bool cleared = false;
++    if (s_gles2.glGetError() == GL_NO_ERROR) {
++        s_gles2.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                       GL_TEXTURE_2D, texture, 0);
++        if (s_gles2.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
++            s_gles2.glGetError() == GL_NO_ERROR) {
++            if (scissor) s_gles2.glDisable(GL_SCISSOR_TEST);
++            if (discard) s_gles2.glDisable(GL_RASTERIZER_DISCARD);
++            const bool masked = !mask[0] || !mask[1] || !mask[2] || !mask[3];
++            if (masked) s_gles2.glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++            const GLfloat zero[4] = {};
++            s_gles2.glClearBufferfv(GL_COLOR, 0, zero);
++            if (masked) s_gles2.glColorMask(mask[0], mask[1], mask[2], mask[3]);
++            if (discard) s_gles2.glEnable(GL_RASTERIZER_DISCARD);
++            if (scissor) s_gles2.glEnable(GL_SCISSOR_TEST);
++            cleared = true;
++        }
++    }
++    s_gles2.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previous);
++    s_gles2.glDeleteFramebuffers(1, &fbo);
++    return s_gles2.glGetError() == GL_NO_ERROR && cleared;
++}
++
+ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t size,
+-                                 bool dedicated, bool linearTiling) {
++                                 bool dedicated, bool linearTiling, bool preserveContent) {
+     RecursiveScopedContextBind context(m_helper);
++    if (!context.isOk()) return false;
+     s_gles2.glCreateMemoryObjectsEXT(1, &m_memoryObject);
+     if (dedicated) {
+         static const GLint DEDICATED_FLAG = GL_TRUE;
+@@ -1352,6 +1392,8 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t
+                                              GL_DEDICATED_MEMORY_OBJECT_EXT,
+                                              &DEDICATED_FLAG);
+     }
++    // Do not transfer ownership of an fd with a pending setup error.
++    if (s_gles2.glGetError() != GL_NO_ERROR) return false;
+     std::optional<ManagedDescriptor::DescriptorType> maybeRawDescriptor = externalDescriptor.get();
+     if (!maybeRawDescriptor.has_value()) {
+         GFXSTREAM_FATAL("Uninitialized external descriptor.");
+@@ -1387,20 +1429,29 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t
+ 
+     GLuint glTiling = linearTiling ? GL_LINEAR_TILING_EXT : GL_OPTIMAL_TILING_EXT;
+ 
+-    std::vector<uint8_t> prevContents;
+-    readContents(&prevContents);
+-
+-    s_gles2.glDeleteTextures(1, &m_tex);
+-    s_gles2.glDeleteFramebuffers(1, &m_fbo);
+-    m_fbo = 0;
+-    s_gles2.glDeleteFramebuffers(1, &m_scaleRotationFbo);
+-    m_scaleRotationFbo = 0;
+-    s_gles2.glDeleteFramebuffers(1, &m_yuv_conversion_fbo);
+-    m_yuv_conversion_fbo = 0;
+-    s_egl.eglDestroyImageKHR(m_display, m_eglImage);
++    auto formatOpenglParamsOpt = GetFormatOpenglParameters(m_format);
++    if (!formatOpenglParamsOpt) {
++        const std::string formatString = ToString(m_format);
++        GFXSTREAM_ERROR("Unsupported format:%s.", formatString.c_str());
++        return false;
++    }
++    const FormatOpenglParams& formatOpenglParams = *formatOpenglParamsOpt;
+ 
+-    s_gles2.glGenTextures(1, &m_tex);
+-    s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);
++    const bool clearOnImport = !preserveContent && m_fastBlitSupported &&
++                               m_format == GfxstreamFormat::R8G8B8A8_UNORM;
++    std::vector<uint8_t> prevContents;
++    if (!clearOnImport && !readContents(&prevContents)) return false;
++
++    // Keep the original GL backing available if the import or clear fails.
++    GLuint texture = 0;
++    s_gles2.glGenTextures(1, &texture);
++    if (!texture) return false;
++    s_gles2.glBindTexture(GL_TEXTURE_2D, texture);
++    if (s_gles2.glGetError() != GL_NO_ERROR) {
++        s_gles2.glDeleteTextures(1, &texture);
++        s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);
++        return false;
++    }
+ 
+     // HOST needed because we do not expose this to guest
+     s_gles2.glTexParameteriHOST(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, glTiling);
+@@ -1409,14 +1460,6 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t
+     s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+     s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+ 
+-    auto formatOpenglParamsOpt = GetFormatOpenglParameters(m_format);
+-    if (!formatOpenglParamsOpt) {
+-        const std::string formatString = ToString(m_format);
+-        GFXSTREAM_ERROR("Unsupported format:%s.", formatString.c_str());
+-        return false;
+-    }
+-    const FormatOpenglParams& formatOpenglParams = *formatOpenglParamsOpt;
+-
+     s_gles2.glTexStorageMem2DEXT(GL_TEXTURE_2D, 1, formatOpenglParams.internalFormat,
+                                  m_width, m_height, m_memoryObject, 0);
+ 
+@@ -1424,17 +1467,37 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t
+         m_format == GfxstreamFormat::B10G10R10A2_UNORM) {
+         s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+         s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+-        m_BRSwizzle = true;
+-    } else {
+-        m_BRSwizzle = false;
+     }
+ 
+-    m_eglImage = s_egl.eglCreateImageKHR(
++    EGLImageKHR image = s_egl.eglCreateImageKHR(
+             m_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
+-            (EGLClientBuffer)SafePointerFromUInt(m_tex), NULL);
++            (EGLClientBuffer)SafePointerFromUInt(texture), NULL);
++    if (s_gles2.glGetError() != GL_NO_ERROR || !image ||
++        (clearOnImport && !clearImportedRgba8(texture))) {
++        if (image) s_egl.eglDestroyImageKHR(m_display, image);
++        s_gles2.glDeleteTextures(1, &texture);
++        s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);
++        return false;
++    }
+ 
+-    replaceContents(prevContents.data(), prevContents.size());
++    s_gles2.glDeleteTextures(1, &m_tex);
++    if (m_fbo) s_gles2.glDeleteFramebuffers(1, &m_fbo);
++    m_fbo = 0;
++    if (m_scaleRotationFbo) s_gles2.glDeleteFramebuffers(1, &m_scaleRotationFbo);
++    m_scaleRotationFbo = 0;
++    if (m_yuv_conversion_fbo) s_gles2.glDeleteFramebuffers(1, &m_yuv_conversion_fbo);
++    m_yuv_conversion_fbo = 0;
++    if (m_eglImage) s_egl.eglDestroyImageKHR(m_display, m_eglImage);
+ 
++    m_tex = texture;
++    m_eglImage = image;
++    m_BRSwizzle = m_format == GfxstreamFormat::B8G8R8A8_UNORM ||
++                  m_format == GfxstreamFormat::B10G10R10A2_UNORM;
++    if (!clearOnImport) return replaceContents(prevContents.data(), prevContents.size());
++
++    // The first consumer can be Vulkan, which doesn't wait on an EGL image fence.
++    m_needFormatCheck = false;
++    s_gles2.glFinish();
+     return true;
+ }
+ 
+diff --git a/host/gl/color_buffer_gl.h b/host/gl/color_buffer_gl.h
+index 3c8e64fb..27150a64 100644
+--- a/host/gl/color_buffer_gl.h
++++ b/host/gl/color_buffer_gl.h
+@@ -210,7 +210,7 @@ class ColorBufferGl {
+     // Change to opaque fd or opaque win32 handle-backed VkDeviceMemory
+     // via GL_EXT_memory_objects
+     bool importMemory(gfxstream::base::ManagedDescriptor externalDescriptor, uint64_t size,
+-                      bool dedicated, bool linearTiling);
++                      bool dedicated, bool linearTiling, bool preserveContent = true);
+     // Change to EGL native pixmap
+     bool importEglNativePixmap(void* pixmap, bool preserveContent);
+ 
+diff --git a/host/vulkan/vk_android_native_buffer_operations.cpp b/host/vulkan/vk_android_native_buffer_operations.cpp
+index 6f533ffb..0ac7a7d9 100644
+--- a/host/vulkan/vk_android_native_buffer_operations.cpp
++++ b/host/vulkan/vk_android_native_buffer_operations.cpp
+@@ -196,6 +196,12 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
+         // Update create flags to match the color buffer imported
+         createImageCi.flags = importedColorBufferInfo.imageCreateInfoShallow.flags;
+ 
++        // Exporting memory can succeed even when GL cannot import it.
++        // The fallback then reads this external image into a CPU buffer.
++        if (!out->mUseVulkanNativeImage) {
++            createImageCi.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++        }
++
+         const auto& importedColorBufferMemoryInfo = importedColorBufferInfo.memory;
+ 
+         // VkBindImageMemorySwapchainInfoKHR may be included from the guest but
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index a5e69f3e..f804851e 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -314,6 +314,9 @@ bool VkEmulation::StagingBuffer::create(VulkanDispatch* vk, VkDevice device,
+ 
+     VkResult bufCreateRes = vk->vkCreateBuffer(device, &bufCi, nullptr, &mBuffer);
+     if (bufCreateRes != VK_SUCCESS) {
++        // Failed Vulkan calls need not leave output arguments untouched. Only
++        // pass successfully created resources to destroy() on the retry path.
++        mBuffer = VK_NULL_HANDLE;
+         GFXSTREAM_ERROR("Failed to create staging buffer. Error: %s [%d].",
+                         string_VkResult(bufCreateRes), bufCreateRes);
+         return false;
+@@ -358,6 +361,7 @@ bool VkEmulation::StagingBuffer::create(VulkanDispatch* vk, VkDevice device,
+ 
+     VkResult allocRes = vk->vkAllocateMemory(device, &allocInfo, nullptr, &mMemory);
+     if (allocRes != VK_SUCCESS) {
++        mMemory = VK_NULL_HANDLE;
+         GFXSTREAM_ERROR("%s: failed in vkAllocateMemory: %s [%d]", __func__,
+                         string_VkResult(allocRes), allocRes);
+         return false;
+@@ -365,6 +369,7 @@ bool VkEmulation::StagingBuffer::create(VulkanDispatch* vk, VkDevice device,
+ 
+     VkResult mapRes = vk->vkMapMemory(device, mMemory, 0, VK_WHOLE_SIZE, 0, &mMappedPtr);
+     if (mapRes != VK_SUCCESS) {
++        mMappedPtr = nullptr;
+         GFXSTREAM_ERROR("%s: failed in vkMapMemory: %s", __func__, string_VkResult(mapRes));
+         return false;
+     }
+@@ -407,26 +412,38 @@ void VkEmulation::StagingBuffer::destroy(VulkanDispatch* vk, VkDevice device) {
+ }
+ 
+ bool VkEmulation::ensureStagingBufferSizeLocked(VkDeviceSize size) {
++    if (!size || size > kMaxStagingBufferSize) {
++        return false;
++    }
+     if (size <= mStaging.mBufferSize && mStaging.mMappedPtr) {
+         return true;
+     }
+-    if (size > kMaxStagingBufferSize) {
+-        return false;
+-    }
+ 
+     // Every user of the staging buffer waits on mCommandBufferFence before releasing mMutex,
+     // so the current buffer is idle and can be replaced.
+     const VkDeviceSize oldSize = mStaging.mBufferSize;
+-    const VkDeviceSize newSize = std::max(size, std::min(oldSize * 2, kMaxStagingBufferSize));
+-    mStaging.destroy(mDvk, mDevice);
+-    if (mStaging.create(mDvk, mDevice, &mDeviceInfo.memProps, mDebugUtilsHelper, newSize)) {
++    // Grow within the old initial budget for small transfers. Above it, use the
++    // same growth sequence as if we had allocated that budget at startup.
++    const bool withinBudget = size <= kInitialStagingBufferSize;
++    const VkDeviceSize base = withinBudget ? oldSize : std::max(oldSize, kInitialStagingBufferSize);
++    const VkDeviceSize limit = withinBudget ? kInitialStagingBufferSize : kMaxStagingBufferSize;
++    const VkDeviceSize newSize = std::max(size, std::min(base * 2, limit));
++    // Preserve the staging promised to existing unshared images if a new
++    // transfer fails. Avoid holding two large buffers for subsequent growth.
++    const bool keepOld = oldSize > 0 && oldSize <= kInitialStagingBufferSize;
++    if (!keepOld) mStaging.destroy(mDvk, mDevice);
++    StagingBuffer next;
++    const bool ready = next.create(mDvk, mDevice, &mDeviceInfo.memProps, mDebugUtilsHelper, newSize);
++    if (ready) std::swap(mStaging, next);
++    next.destroy(mDvk, mDevice);
++    if (ready) {
+         GFXSTREAM_INFO("Grew Vulkan staging buffer from %" PRIu64 " to %" PRIu64 " bytes.", oldSize,
+                        mStaging.mBufferSize);
+         return true;
+     }
+ 
+     GFXSTREAM_ERROR("Failed to grow Vulkan staging buffer to %" PRIu64 " bytes.", newSize);
+-    mStaging.destroy(mDvk, mDevice);
++    if (keepOld) return false;
+     if (oldSize > 0 &&
+         mStaging.create(mDvk, mDevice, &mDeviceInfo.memProps, mDebugUtilsHelper, oldSize)) {
+         return false;
+@@ -1684,11 +1701,12 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+         emulation->mDeviceLostHelper.enableWithNvidiaDeviceDiagnosticCheckpoints();
+     }
+ 
+-    // Create a staging buffer for color buffer copy/update operations
+-    if (!emulation->mStaging.create(dvk, emulation->mDevice,
+-                                    &emulation->mDeviceInfo.memProps,
+-                                    emulation->mDebugUtilsHelper,
+-                                    kInitialStagingBufferSize)) {
++    // Snapshot save can encode a failed read as an all-zero image. Keep the
++    // original allocation check here for snapshot users, before any save.
++    // Vulkan-only displays also depend on staging for their first frame.
++    if ((emulation->mFeatures.VulkanSnapshots.enabled() ||
++         emulation->mFeatures.GuestVulkanOnly.enabled()) &&
++        !emulation->ensureStagingBufferSizeLocked(kInitialStagingBufferSize)) {
+         GFXSTREAM_FATAL("Failed: Could not allocate staging buffer for Vulkan emulation");
+     }
+ 
+@@ -3484,8 +3502,6 @@ std::optional<VkEmulation::VkColorBufferMemoryExport> VkEmulation::exportColorBu
+         return std::nullopt;
+     }
+ 
+-    info->glExported = true;
+-
+     return VkColorBufferMemoryExport{
+         .handleInfo = *dupHandle,
+         .size = info->memory.size,
+@@ -3589,11 +3605,9 @@ bool VkEmulation::readColorBufferToBytes(uint32_t colorBufferHandle, std::vector
+         return false;
+     }
+ 
+-    if (transferInfo.stagingBufferCopySize > mStaging.mAllocationSize) {
+-        GFXSTREAM_ERROR("Failed to read from ColorBuffer:%d, transfer size %" PRIu64
+-                        " too large for staging buffer size:%" PRIu64 ".",
+-                        colorBufferHandle, transferInfo.stagingBufferCopySize,
+-                        mStaging.mAllocationSize);
++    if (!ensureStagingBufferSizeLocked(transferInfo.stagingBufferCopySize)) {
++        GFXSTREAM_ERROR("Failed to prepare staging buffer for reading ColorBuffer:%d.",
++                        colorBufferHandle);
+         return false;
+     }
+ 
+@@ -4016,12 +4030,6 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
+         return false;
+     }
+ 
+-    if (!mStaging.mMappedPtr) {
+-        GFXSTREAM_ERROR("Failed to read from ColorBuffer:%d, staging buffer not mapped.",
+-                        colorBufferHandle);
+-        return false;
+-    }
+-
+     // Check if we need to stage to GPU
+     const int outBpp = (pixelsFormat == GfxstreamFormat::R8G8B8_UNORM) ? 3 : 4;
+     const uint64_t outPixelsSize = (uint64_t)outBpp * (uint64_t)pixelsWidth * (uint64_t)pixelsHeight;
+@@ -4434,6 +4442,28 @@ bool VkEmulation::updateColorBufferFromBytes(uint32_t colorBufferHandle, uint32_
+     return updateColorBufferFromBytesLocked(colorBufferHandle, x, y, w, h, pixels, 0);
+ }
+ 
++bool VkEmulation::finalizeColorBufferSharing(uint32_t colorBufferHandle, bool shared) {
++    std::lock_guard<std::mutex> lock(mMutex);
++    auto info = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    if (!info) return false;
++
++    // Exporting a descriptor (including a virtio blob) does not imply GL
++    // imported it. ANB may skip its copy only after the actual GL import.
++    info->glExported = shared;
++    if (shared) return true;
++
++    // A GL/Vulkan transfer can run through a callback with no error return.
++    // Check the old guaranteed capacity before handing out an unshared image.
++    const auto& image = info->imageCreateInfoShallow;
++    TransferInfo transfer;
++    if (!getFormatTransferInfo(image.format, image.extent, &transfer) ||
++        !transfer.stagingBufferCopySize) {
++        return true;  // No supported transfer to prepare.
++    }
++    return ensureStagingBufferSizeLocked(
++        std::min<VkDeviceSize>(transfer.stagingBufferCopySize, kInitialStagingBufferSize));
++}
++
+ bool VkEmulation::clearColorBuffer(uint32_t colorBufferHandle) {
+     std::lock_guard<std::mutex> lock(mMutex);
+ 
+@@ -4456,10 +4486,9 @@ bool VkEmulation::clearColorBuffer(uint32_t colorBufferHandle) {
+     }
+ 
+     VkDeviceSize dstBufferSize = transferInfo.stagingBufferCopySize;
+-    if (dstBufferSize > mStaging.mAllocationSize) {
+-        GFXSTREAM_ERROR("Failed to clear ColorBuffer:%d, transfer size %" PRIu64
+-                        " too large for staging buffer size:%" PRIu64 ".",
+-                        colorBufferHandle, dstBufferSize, mStaging.mAllocationSize);
++    if (!ensureStagingBufferSizeLocked(dstBufferSize)) {
++        GFXSTREAM_ERROR("Failed to prepare staging buffer for clearing ColorBuffer:%d.",
++                        colorBufferHandle);
+         return false;
+     }
+     const std::vector<uint8_t> clearData(dstBufferSize, 0);
+diff --git a/host/vulkan/vk_common_operations.h b/host/vulkan/vk_common_operations.h
+index d7419d32..3c3723d5 100644
+--- a/host/vulkan/vk_common_operations.h
++++ b/host/vulkan/vk_common_operations.h
+@@ -413,6 +413,7 @@ class VkEmulation {
+     bool updateColorBufferFromBytes(uint32_t colorBufferHandle, uint32_t x, uint32_t y, uint32_t w,
+                                     uint32_t h, const void* pixels);
+     bool clearColorBuffer(uint32_t colorBufferHandle);
++    bool finalizeColorBufferSharing(uint32_t colorBufferHandle, bool shared);
+ 
+     // Data buffer operations
+     bool getBufferAllocationInfo(uint32_t bufferHandle, VkDeviceSize* outSize,
+@@ -671,15 +672,13 @@ class VkEmulation {
+ 
+     vk_util::YcbcrSamplerPool mYcbcrSamplerPool;
+ 
+-    // The staging buffer starts small and grows on demand: host-visible memory is usually
+-    // resident system memory, and most guests never transfer more than a frame at a time.
++    // Snapshots and Vulkan-only guests still preallocate this much staging at startup.
+     static constexpr VkDeviceSize kInitialStagingBufferSize = 16ULL * 1048576ULL;
+     // 128 mb staging buffer (really, just a few 4K frames or one 4k HDR frame)
+     // ought to be big enough for anybody!
+     static constexpr VkDeviceSize kMaxStagingBufferSize = 128ULL * 1048576ULL;
+ 
+-    // Grows mStaging so that it holds at least `size` bytes (up to kMaxStagingBufferSize).
+-    // Returns false if the size is too large or the buffer could not be recreated.
++    // Allocates or grows mStaging for a non-empty transfer up to kMaxStagingBufferSize.
+     bool ensureStagingBufferSizeLocked(VkDeviceSize size) REQUIRES(mMutex);
+ 
+     struct StagingBuffer {

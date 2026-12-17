@@ -1,0 +1,134 @@
+From 607dd0a2f3cdf29487f852d6e1913d73f8cadf3d Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:15:47 +0100
+Subject: [PATCH] whpx: tolerate missing supplemental exports on x86
+
+Keep the base WinHvPlatform and WinHvEmulation entry points required.
+Load the supplemental group as optional, so lack of WHvResetPartition
+does not fail acceleration on Windows 10. Activate the kernel APIC
+only when interrupt injection and both state transfers are available.
+Guard the three indirect calls without silently pretending success;
+the normal fallback is the existing software APIC.
+
+Test: inspect all seven optional exports and x86 APIC fallback cases.
+
+Refs ModAVD/ModAVD#651
+---
+ target/i386/whpx/whpx-all.c  | 29 +++++++++++++++++++----------
+ target/i386/whpx/whpx-apic.c | 28 +++++++++++++++-------------
+ 2 files changed, 34 insertions(+), 23 deletions(-)
+
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index 44e7607..0433da8 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -1747,13 +1747,15 @@ static int whpx_accel_init(AccelState* as, MachineState* ms) {
+         goto error;
+     }
+
+-    /*
+-     * Error out if WHP doesn't support apic emulation and user is requiring
+-     * it.
+-     */
+-    if (whpx->kernel_irqchip_required &&
+-        (!features.LocalApicEmulation ||
+-         !whp_dispatch.WHvSetVirtualProcessorInterruptControllerState2)) {
++    /* Keep using the software APIC if the full kernel APIC requires
++     * supplemental entry points that this version of Windows lacks. */
++    bool kernel_irqchip_available =
++        features.LocalApicEmulation &&
++        whp_dispatch.WHvGetVirtualProcessorInterruptControllerState2 &&
++        whp_dispatch.WHvSetVirtualProcessorInterruptControllerState2 &&
++        whp_dispatch.WHvRequestInterrupt;
++
++    if (whpx->kernel_irqchip_required && !kernel_irqchip_available) {
+         error_report(
+                 "WHPX: kernel irqchip requested, but unavailable. "
+                 "Try without kernel-irqchip or with kernel-irqchip=off");
+@@ -1761,8 +1763,7 @@ static int whpx_accel_init(AccelState* as, MachineState* ms) {
+         goto error;
+     }
+
+-    if (whpx->kernel_irqchip_allowed && features.LocalApicEmulation &&
+-        whp_dispatch.WHvSetVirtualProcessorInterruptControllerState2) {
++    if (whpx->kernel_irqchip_allowed && kernel_irqchip_available) {
+         WHV_X64_LOCAL_APIC_EMULATION_MODE mode = WHvX64LocalApicEmulationModeXApic;
+         warn_report("WHPX: setting APIC emulation mode in the hypervisor");
+         hr = whp_dispatch.WHvSetPartitionProperty(whpx->partition,
+@@ -1902,6 +1903,14 @@ bool init_whp_dispatch() {
+         goto error;                                                                            \
+     }
+
++#define WHP_LOAD_FIELD_OPTIONAL(return_type, function_name, signature) \
++    whp_dispatch.function_name = \
++        (function_name##_t)GetProcAddress(hLib, #function_name); \
++    if (!whp_dispatch.function_name) { \
++        warn_report("WHPX: Optional API %s is unavailable; skipping", \
++                    #function_name); \
++    }
++
+     lib_name = "WinHvPlatform.dll";
+     hWinHvPlatform = LoadLibrary(lib_name);
+     if (!hWinHvPlatform) {
+@@ -1917,7 +1926,7 @@ bool init_whp_dispatch() {
+                                                sizeof(features), &written_size);
+     if (SUCCEEDED(hr) && features.LocalApicEmulation) {
+         warn_report("WHPX: Loading supplemental APIs (APIC emulation supported)");
+-        LIST_WINHVPLATFORM_FUNCTIONS_SUPPLEMENTAL(WHP_LOAD_FIELD)
++        LIST_WINHVPLATFORM_FUNCTIONS_SUPPLEMENTAL(WHP_LOAD_FIELD_OPTIONAL)
+     } else {
+         warn_report("WHPX: Supplemental APIs NOT loaded (APIC emulation NOT supported)");
+     }
+diff --git a/target/i386/whpx/whpx-apic.c b/target/i386/whpx/whpx-apic.c
+index 5e583b6..899504b 100644
+--- a/target/i386/whpx/whpx-apic.c
++++ b/target/i386/whpx/whpx-apic.c
+@@ -137,11 +137,11 @@ static void whpx_apic_put(CPUState *cs, run_on_cpu_data data)
+     whpx_put_apic_base(CPU(s->cpu), s->apicbase);
+     whpx_put_apic_state(s, &kapic);
+
+-    hr = whp_dispatch.WHvSetVirtualProcessorInterruptControllerState2(
+-        whpx_global.partition,
+-        cs->cpu_index,
+-        &kapic,
+-        sizeof(kapic));
++    hr = E_NOTIMPL;
++    if (whp_dispatch.WHvSetVirtualProcessorInterruptControllerState2) {
++        hr = whp_dispatch.WHvSetVirtualProcessorInterruptControllerState2(
++            whpx_global.partition, cs->cpu_index, &kapic, sizeof(kapic));
++    }
+     if (FAILED(hr)) {
+         error_report(
+             "WHvSetVirtualProcessorInterruptControllerState failed: %08lx",
+@@ -155,12 +155,11 @@ void whpx_apic_get(APICCommonState *s)
+     CPUState *cpu = CPU(s->cpu);
+     struct whpx_lapic_state kapic;
+
+-    HRESULT hr = whp_dispatch.WHvGetVirtualProcessorInterruptControllerState2(
+-        whpx_global.partition,
+-        cpu->cpu_index,
+-        &kapic,
+-        sizeof(kapic),
+-        NULL);
++    HRESULT hr = E_NOTIMPL;
++    if (whp_dispatch.WHvGetVirtualProcessorInterruptControllerState2) {
++        hr = whp_dispatch.WHvGetVirtualProcessorInterruptControllerState2(
++            whpx_global.partition, cpu->cpu_index, &kapic, sizeof(kapic), NULL);
++    }
+     if (FAILED(hr)) {
+         error_report(
+             "WHvGetVirtualProcessorInterruptControllerState failed: %08lx",
+@@ -209,8 +208,11 @@ static void whpx_send_msi(MSIMessage *msg)
+         .Vector = vector,
+         .Destination = dest,
+     };
+-    HRESULT hr = whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
+-                     &interrupt, sizeof(interrupt));
++    HRESULT hr = E_NOTIMPL;
++    if (whp_dispatch.WHvRequestInterrupt) {
++        hr = whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
++                                             &interrupt, sizeof(interrupt));
++    }
+     if (FAILED(hr)) {
+         fprintf(stderr, "whpx: injection failed, MSI (%llx, %x) delivery: %d, "
+                 "dest_mode: %d, trigger mode: %d, vector: %d, lost (%08lx)\n",

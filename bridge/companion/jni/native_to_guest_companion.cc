@@ -1382,7 +1382,7 @@ bool IsTargetProcess() {
   if (is_real_zygote) return false;
 
 #ifdef MODAVD_NEXT
-  const bool match = modavd_next::BootGames(g_next_package, proc) == modavd_next::Match::kTarget;
+  const bool match = modavd_next::SelectedProcess(g_next_package, proc);
   const int state = match ? kGateTarget : kGateOther;
   g_gate_state.store(state, std::memory_order_release);
 #else
@@ -1835,7 +1835,7 @@ extern "C" __attribute__((visibility("default"))) int modavd_gate_select_next(
   if (g_next_selected.load(std::memory_order_acquire)) {
     return pkg && !strcmp(pkg, g_next_package);
   }
-  if (!pkg || BootGames(pkg) != Match::kTarget) return 0;
+  if (!pkg || !GameSelected(pkg)) return 0;
   Api api;
   if (!translator || !callbacks || dlsym(translator, "NativeBridgeItf") != callbacks ||
       !Resolve(Owner(callbacks, "NativeBridgeItf"),

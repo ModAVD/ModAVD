@@ -1,0 +1,14 @@
+===========================================================
+Notices for file(s):
+./engine-next/bridge-next/libmodavd_bridge.so
+./engine-next/bridge-next/libmodavd_gate_next.so
+The notices is included for the library: ModAVD Next arm64 execution bridge
+
+===========================================================
+[ModAVD]
+Optional native bridge shim and companion for the new engine, separate
+from the classic payload. Licensed under AGPL-3.0-or-later. The companion
+also statically links the Android NDK's LLVM libc++ and libc++abi
+(Apache-2.0 WITH LLVM-exception); see the LLVM notices included with
+the classic bridge. Corresponding source: ModAVD/bridge in modavd-src.tar.xz
+in the sources ZIP of this release.

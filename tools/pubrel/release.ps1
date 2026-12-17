@@ -11,9 +11,10 @@ param(
     [string]$NextEngineManifest,
     # Offline source of ksuinit, ksud, kernelsu.ko and, when declared, manager.apk. Otherwise cache by SHA-256 under OutputRoot.
     [string]$KernelsuNextDir,
+    [string]$NextBridgeSo, [string]$NextGateSo,
     [ValidateRange(0, 999)][int]$Patch = 0,
     # public version X.Y.Z, counted on its own since 0.41 (the build is only recorded next to it); with it -Patch is
-    # left out. Without it (ModAVD#341) the tools work it out from the newest ModAVD release tag: the emulator rebuilt
+    # left out. Without it (ModAVD#341) the tools work it out from the newest ModAVD release tag: the emulator rebuilt (from 0.54 the new engine: -NextEngineManifest marked newer than the last release)
     # or -MinorReason given -> 0.(N+1).0, otherwise -> 0.N.(P+1) (release_tools.py next-version);
     # give it only to override that. With a masN build and -Patch, 0.<N>.<Patch> as up to 0.40.
     [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')][string]$Version,
@@ -106,7 +107,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 . (Join-Path $PSScriptRoot '..\local.ps1')
 # pwsh -File 把 `-KeepIncoming a,b` 当成一个字符串
 $KeepIncoming = @($KeepIncoming | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-# 公开版本号用 -Version 给：模拟器重编或给了 -MinorReason 加第二位，否则加第三位；构建号只记在清单和公告机读行的 build 里。
+# 公开版本号用 -Version 给：模拟器重编（0.54 起是新引擎重编）或给了 -MinorReason 加第二位，只换窗口程序、管理器、组件加第三位；构建号只记在清单和公告机读行的 build 里。
 # 构建号到 mas41 是 masN（Pkg.BuildId=mas-N），0.42 起是这次重编对应的版本号 0.N.0（-Build 0.N，Pkg.BuildId=0.N.0）。
 # 旧构建不给 -Version 照 0.40 及以前的旧规矩：0.<N>.<P>，N 是构建号的那个数，P 是不重编、只重新打包的次数（RELEASING.md「版本号」）
 if ($Build -match '^(\d+)\.(\d+)(\.0)?$') { $Build = "$([int]$Matches[1]).$([int]$Matches[2]).0" }
@@ -117,10 +118,10 @@ $givenVersion = $Version
 $minorArgs = @(if ($MinorReason.Trim()) { "--minor-reason=$MinorReason" })
 if ($givenVersion -and $Patch) { throw '-Version 已经是完整版本号，不再和 -Patch 一起用' }
 if (-not $givenVersion -and -not $Patch -and -not $Build.StartsWith('mas')) {
-    # ModAVD#341：版本号由工具按上一版算（模拟器重编或给了 -MinorReason 进第二位，否则进第三位），-Version 只用来覆盖
+    # ModAVD#341：版本号由工具按上一版算（模拟器重编——0.54 起是新引擎重编——或给了 -MinorReason 进第二位，否则进第三位），-Version 只用来覆盖
     $nvPython = if ($Python) { $Python } elseif ($env:MODAVD_PYTHON) { $env:MODAVD_PYTHON } else { (Get-Command python.exe -ErrorAction Stop).Source }
     $nvRepo = if ($Repository) { $Repository } else { (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
-    $givenVersion = (& $nvPython -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') next-version --build $Build --repository $nvRepo --changelog $Changelog @minorArgs | Select-Object -Last 1)
+    $givenVersion = (& $nvPython -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') next-version --build $Build --repository $nvRepo --changelog $Changelog @minorArgs @(if ($NextEngineManifest) { '--next-engine-manifest', $NextEngineManifest }) | Select-Object -Last 1)
     if ($LASTEXITCODE -or $givenVersion -notmatch '^\d+\.\d+\.\d+$') { throw "算不出这一版的版本号（release_tools.py next-version）：$givenVersion；给 -Version" }
     Write-Host "版本号：$givenVersion（按上一版和 -Build $Build 算的；要别的就给 -Version）"
 }
@@ -134,6 +135,10 @@ $engineArgs = @(if ($NextEngine) { '--next-engine', $NextEngine, '--next-engine-
 if ($KernelsuNextDir) {
     if (-not $NextEngine) { throw '-KernelsuNextDir 只和 -NextEngine 一起用' }
     $engineArgs += @('--kernelsu-next-dir', $KernelsuNextDir)
+}
+$bridgePair = @(Resolve-NextBridgePair $NextEngine $NextBridgeSo $NextGateSo)
+if ($bridgePair.Count) {
+    $engineArgs += @('--next-bridge-so', $bridgePair[0], '--next-gate-so', $bridgePair[1])
 }
 $version = if ($givenVersion) { $givenVersion } else { "$major.$number.$Patch" }
 # 发版分支按公开版本号的前两位：0.41.x 在 release/0.41
@@ -154,7 +159,7 @@ $ManagerRepo = Use-Local ManagerRepo $ManagerRepo '-ManagerRepo'
 $ImeRepo = Use-Local ImeRepo $ImeRepo '-ImeRepo' -Optional:(-not $ImeApk)
 $ExtrasRepo = Use-Local ExtrasRepo $ExtrasRepo '-ExtrasRepo' -Optional:(-not $ExtrasDll)
 $KernelsuRepo = Use-Local KernelsuRepo $KernelsuRepo '-KernelsuRepo' -Optional
-# E:\aosp 各源码仓库停放的开发分支（本机配置 AospParkBranches）：预检的版本表列出它们比上一版多的提交
+# 预检按 SDK 快照列这次重编相对上一版的提交；沿用旧构建时才比较本机配置 AospParkBranches 里的停放分支
 $parks = Use-Local AospParkBranches $null '' -Optional
 $parkArgs = @(if ($parks) { '--emu-src'; $EmuSrc; foreach ($k in @($parks.Keys)) { '--aosp-park'; "$k=$($parks[$k])" } })
 if (-not $Repository) { $Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
@@ -172,6 +177,9 @@ $out = [IO.Path]::GetFullPath((Join-Path $root $OutputName))
 if ((Split-Path $out -Parent) -ne $root) { throw '输出必须是 OutputRoot 的直接子目录' }
 # 源码、备份、生产目录（本机配置 ProtectedRoots）和源码树、SDK 里都不许写；发版克隆由 release_tools.py 用同一份清单查
 $protect = @(@(Use-Local ProtectedRoots $null '' -Optional) + @($EmuSrc, $Sdk, $LauncherRepo) | Where-Object { $_ })
+foreach ($file in $bridgePair) {
+    if (Test-Inside $file @($out)) { throw "新引擎执行桥输入不能放在发版输出目录里：$file" }
+}
 if ($KernelsuNextDir -and (Test-Inside $KernelsuNextDir @($out))) { throw "KernelSU 输入不能放在发版输出目录里：$KernelsuNextDir" }
 if (Test-Inside $LauncherRepo @($out)) { throw "桌面源码不能放在发版输出目录里：$LauncherRepo" }
 if (Test-Inside $Apk @($out)) { throw "桌面 APK 不能放在发版输出目录里：$Apk" }

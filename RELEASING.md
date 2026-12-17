@@ -9,7 +9,7 @@
 
 ## 版本号
 
-版本号 `0.<N>.<P>` 由工具自己算，不用手填（[#341](https://github.com/ModAVD/ModAVD/issues/341)）：0 表示内测阶段；按上一版的 tag 和它记在 `changelog.json` 的构建号，模拟器本体重新编译了（`-Build` 和上一版不同）就是 `0.(N+1).0`，没重编（只换管理器、截图库、输入法、KernelSU 模块等，或只重新打包）就是 `0.N.(P+1)`。没重编、但有需要区分开的大改动时，给 `-MinorReason <理由>` 也进第二位（`0.(N+1).0`），理由写进本机打包输出目录里的 `snapshot.json`（不在用户下载的整包里）；例如 0.52.0：新引擎实例换成了 Google Play 正式版系统镜像，模拟器本身没有重编（[#621](https://github.com/ModAVD/ModAVD/pull/621)）。`release.ps1`、`collect-changelog.ps1`、`chain-components.ps1` 不给 `-Version` 时都这样算（`release_tools.py next-version`），`-Version` 只用来覆盖；预检对不上这条规矩、或者 `v<版本>` 已经有了就停。
+版本号 `0.<N>.<P>` 由工具自己算，不用手填（[#341](https://github.com/ModAVD/ModAVD/issues/341)）：0 表示内测阶段；按上一版的 tag 和它记在 `changelog.json` 的构建号，模拟器本体重新编译了（`-Build` 和上一版不同）就是 `0.(N+1).0`，没重编（只换管理器、截图库、输入法、KernelSU 模块等，或只重新打包）就是 `0.N.(P+1)`。没重编、但有需要区分开的大改动时，也可以给 `-MinorReason <理由>` 让版本号中间那位加一。理由非空时，预检只接受 `0.(N+1).0`，即使手动给了 `-Version` 也一样；没给理由或理由为空时，仍按上面的默认规则算。理由写进本机打包输出目录里的 `snapshot.json`（不在用户下载的整包里）；例如 0.52.0：新引擎实例换成了 Google Play 正式版系统镜像，模拟器本身没有重编（[#621](https://github.com/ModAVD/ModAVD/pull/621)）。`release.ps1`、`collect-changelog.ps1`、`chain-components.ps1` 不给 `-Version` 时都这样算（`release_tools.py next-version`），`-Version` 只用来覆盖；预检对不上这条规矩、或者 `v<版本>` 已经有了就停。
 管理器、截图库、输入法、KernelSU 模块跟整包走（[#216](https://github.com/ModAVD/ModAVD/issues/216)、[#341](https://github.com/ModAVD/ModAVD/issues/341)）：上次发布以后 main 有新提交的，这一版重新发，版本号取这一版的版本号；没有新提交的沿用上一版，不动。比如 0.42.3 只有管理器有新提交，管理器就是 0.42.3，截图库还是 0.42.0。输入法的 `versionCode` 是 `N*100+P`。冻结时由 `tools/pubrel/chain-components.ps1` 判断、改版本号（见下面「发版分支」）。
 应用列表桌面（[ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher)，MIT）不跟整包走，用自己的编号（现在 1.1.0，版本码 2）：不进 `chain-components.ps1` 的链，`publish-release.ps1` 也不为它打 tag、发 Release；每版沿用 `tools/pubrel/config/launcher.json` 钉的提交和 `components.SHA256SUMS.txt` 钉的签名 APK，换桌面见下面「换桌面」。
 模拟器构建号从 0.42.0 起写成这次重编对应的版本号 `0.N.0`（`source.properties` 的 `Pkg.BuildId=0.42.0`，`modavd-manifest.json`、公告机读行和 `changelog.json` 的 `build` 写同样的字符串 `"0.42.0"`）；口头和命令行参数叫 `0.N`（`-Build 0.42`），盘上一律写三段，只随模拟器重编变，重新打包的 0.42.3 还是 `0.42.0`（[#219](https://github.com/ModAVD/ModAVD/issues/219)）。公告、标题和 PR 里不写构建号。
@@ -46,6 +46,10 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.<N> [-Note <说明
 只在这几处停下：输入法签名密钥没配、检查没过或合并被拦；`BASE.md` 有「发布前填写」（读新补丁，写上许可证和做了什么）、有 issue 找不到修它的 PR（写进 `-IssuesFile`），这两种由跑这条链的人或代理补上再跑，不用等维护者。开 PR 时不写 `Reviewed-Head`：回归过了，加 `-ReviewedHead <发版 PR 的头>` 再跑一次才写进清单和正文（头变过就不认，要按新包重新回归），然后合发版 PR，再由维护者跑发布脚本。阶段、参数和试跑见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版链」。下面「发版前」「生成和核对」里组件、汇总、打包、发版提交那几步就是它内部做的，单独跑时照那里。
 
 带新引擎时（`-NextEngine`、`-NextEngineManifest`），回放阶段还在 `SrcRoot` 下的 `goldfish\`、`qemu11\` 两个没有 remote 的完整克隆里建分支和标签：goldfish 用 `release/0.<N>`、`v<版本>`，QEMU 11 在 ModAVDQemu 里用 `next/release/0.<N>`、`next-v<版本>`（默认分支不动）。构建时的源码树从本机配置 `NextSrc` 读（goldfish 在 `hardware\generic\goldfish`）。小版本不重编新引擎时沿用上一次的成品：标记里的版本小于整包版本，`BASE.md` 新引擎版本表的「编成品的版本」「成品 SHA-256」两列要对上；补丁系列变了要重编。发布清单多出 `NextEngine`、`Window` 和 `Sources` 里的 `New`、`Upstream`、`Branch`、`Tag`、`PrevBranch`，详见 [tools/pubrel/README.md](tools/pubrel/README.md)「带新引擎时」。
+
+新引擎执行桥另选：同时传 `-NextBridgeSo` 和 `-NextGateSo`，或在本机配置里同时设置 `NextBridgeSo` 和 `NextGateSo`。只接受新引擎构建的 `libmodavd_bridge.so` 和 `libmodavd_gate_next.so`。工具核对发版源码和管理器中记录的哈希，装入 `sdk/emulator/engine-next/bridge-next/`。不指定就不带，不借用经典引擎的两个库。带上文件不会自动给实例安装。
+
+这组可选双库要求管理器包含 [ModAVDManager#478](https://github.com/ModAVD/ModAVDManager/pull/478)；已核对的配套提交为 `55eea5d6e8e54414bf253f97e5c837295403f350`。
 
 ## 换桌面
 
@@ -101,6 +105,12 @@ pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sd
 - [ ] `checks.py`、`privacy.py`、白名单只有 `scripts/` 这一份，CI 和发版工具共用。`privacy-private-rules.json`（带真名、私人邮箱、主机名、本机目录的规则）只放在维护者本机、仓库外面，绝不提交。
 - [ ] 发版 PR 一起带上 `release/<版本>.issues.json`（这一版要关、要补评论的 issue，带 `0-pending-release` 的都写上），用 `tools/pubrel/release-pr.ps1 -PlanFile <清单>` 从发版清单生成；审过以后在 PR 正文写上一行 `Reviewed-Head: <审过的头，40 位>`（同一个脚本加 `-BodyFile` 生成）。格式见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版 PR 和 GitHub 上的两个 workflow」。
 - [ ] CI 补丁回放、一致性与隐私检查全部通过。需要本地复验时，使用下一节的同一组命令。
+
+### 新引擎执行桥发版验收（下一版起）
+
+仅在整包选择带新引擎执行桥时验这一节。先确认 [管理器 #478](https://github.com/ModAVD/ModAVDManager/pull/478) 和 [组包 #640](https://github.com/ModAVD/ModAVD/pull/640) 都进入候选版本。组包后核清单里新引擎的两件库均存在且哈希正确；不能只打包一件，也不能混入经典引擎的库。
+
+在发版测试台用同一候选整包做 B4 回归，记录包版本、新引擎实例、双库校验和管理器状态。默认兼容名单仅明日方舟官服（`com.hypergryph.arknights`），随已启用实例的启动传入，不把开机后手工补装当作通过。按 ModAVDE2E 的组包后检查，验证官服走执行桥并进入主界面；另记重返未来：1999 的 Play 版进入主界面的结果，它是 x86_64 原生对照，不验证 ARM 转译。未测、未到主界面或结果不明不算通过。不测阴阳师；不替代无桥启动回归。
 
 ## 草稿与发布
 
