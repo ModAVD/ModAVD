@@ -14,7 +14,7 @@
 #     main 头上（release.yml 出草稿）；管理器这一版的发版分支上 internal/kernelsu/profile.go 的钉值（下载地址、大小、SHA-256）
 #     由这里一起改，所以 KernelSU 换了模块，管理器也跟着重发。钉值还是 null 的新提交只报出来，沿用上一版。
 #   - release/<X>.<Y> 上已经是这一版版本号的（上次跑过、PR 已合）跳过；分支有 main 上没有的提交、版本号又不对的停下，人工处理。
-# 改版本号的提交里，组件带的共享脚本（scripts/privacy.py、repo_checks.py、test_repo_checks.py）照 ModAVD upstream/main 逐字节同步。
+# 改版本号的提交里，组件带的共享脚本（scripts/privacy.py）照 ModAVD upstream/main 逐字节同步。
 # 改完版本号以后的事（合 PR、管理器本机编、截图库取 CI 产物、输入法本机签名、校验表和发布说明、汇总、打包、开发版 PR）
 # 由 release-chain.ps1 接着做，它第一步就调本脚本（ModAVD#354）。
 #   pwsh -NoProfile -File tools\pubrel\chain-components.ps1 -Build 0.45 [-Apply] [-Yes] [-Version X.Y.Z] [-WorkRoot <目录>] [-NoFetch]

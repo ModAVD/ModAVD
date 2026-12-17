@@ -2182,7 +2182,7 @@ def chain_edit_command(args):
 
 # Scripts each component repository carries as a byte-for-byte copy of ModAVD main's (its CI "Shared scripts are
 # ModAVD's" job fails otherwise; 0.44.1 hit it three times on the release branches, ModAVD#354).
-SHARED_SCRIPTS = ("scripts/privacy.py", "scripts/repo_checks.py", "scripts/test_repo_checks.py")
+SHARED_SCRIPTS = ("scripts/privacy.py",)
 
 
 def chain_sync(modavd, worktree, ref="refs/remotes/upstream/main"):
