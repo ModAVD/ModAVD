@@ -979,6 +979,58 @@ $again = Invoke-ReplayNextQemu $false
 Check ($again.Head -eq $patched.Head -and $again.Prev -eq $q) 'QEMU rerun preserves both head and previous release'
 Check ((Get-IssuePatchText @($gold, $patched) $oldRows) -match 'ModAVD/ModAVD#10') 'QEMU issue appears in the patch scan'
 
+# 下一个次版本：上一版已发同一个 next/qemu 目录，这一版只新增一个补丁。上一版的头故意用和作者时间不同的
+# 提交时间打（0.53.0 的 3d7e5bcd 就是这样），从基线重打必然换提交号；要从上一版的头接着打，新头是它的后代。
+Write-Host '== Patched QEMU 11: next minor version'
+$qBuiltHead2 = $qBuilt.head
+Add-Commit $Repository 'patches/series.json' (ConvertTo-Json -InputObject $rows) 'goldfish and QEMU 1-2' | Out-Null
+$prevTag = 'v0.52.1'
+Invoke-Git $Repository tag $prevTag
+Invoke-Git $replay checkout -q --detach $q
+$env:GIT_COMMITTER_DATE = '2001-02-03T04:05:06+0000'
+try { Invoke-Git $replay -c core.autocrlf=false am -q --keep-cr @(Get-ChildItem -LiteralPath $qDir -Filter *.patch | Sort-Object Name | ForEach-Object FullName) | Out-Null }
+finally { Remove-Item Env:GIT_COMMITTER_DATE }
+$drift = "$(Invoke-Git $replay rev-parse HEAD)".Trim()
+Check ($drift -ne $patched.Head -and (Get-Tree $replay $drift) -eq $qTree) 'previous QEMU head: same tree, different commit from a base replay'
+Invoke-Git $replay checkout -q --detach $q
+Invoke-Git $replay branch -f next/release/0.52 $drift
+Invoke-Git $replay tag -f next-v0.52.1 $drift
+Invoke-Git $qSrc checkout -q --detach $qBuilt.Head
+$q3 = Add-Commit $qSrc 'three.txt' "third`n" 'QEMU patch three'
+$q3Tree = Get-Tree $qSrc $q3
+Invoke-Git $qSrc format-patch -q --start-number 3 "$($qBuilt.Head)..$q3" -o $qDir
+Invoke-Git $qSrc checkout -q --detach $q
+$qSeries.count = 3; $qSeries.tree = $q3Tree
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
+$qBuilt.head = $q3; $qBuilt.patches = 3; $qBuilt.tree = $q3Tree
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
+$Version = '0.53.0'; $NextReleaseBranch = 'next/release/0.53'; $NextTag = "next-v$Version"
+$next = Invoke-ReplayNextQemu $false
+Check ($next.Prev -eq $drift -and $next.PrevBranch -eq 'next/release/0.52' -and $next.Dir -eq 'next/qemu/1') 'next minor: Prev is the previous release head'
+Check ((Invoke-Git $replay rev-parse "$($next.Head)~1") -eq $drift -and (Get-Tree $replay $next.Head) -eq $q3Tree) 'next minor: only the new patch on top of the previous head'
+& $GitExe -C $replay merge-base --is-ancestor $drift $next.Head
+Check (-not $LASTEXITCODE) 'next minor: the previous head is an ancestor of the new head'
+Check ((Invoke-Git $replay rev-parse $NextTag) -eq $next.Head -and (Invoke-Git $replay rev-parse next-v0.52.1) -eq $drift) 'next minor: new tag, previous tag kept'
+$again = Invoke-ReplayNextQemu $false
+Check ($again.Head -eq $next.Head) 'next minor: rerun gives the same head'
+# 上一版的头和上一版 series.json 记的补丁数对不上：停下，不动分支
+Invoke-Git $replay branch -f next/release/0.52 $q
+Check-Throws { Invoke-ReplayNextQemu $false } '上一版的头' 'next minor: previous head without its patches stops'
+Invoke-Git $replay branch -f next/release/0.52 $drift
+# 换了目录：上一版没有这个目录，从基线整组打
+$qDir2 = Join-Path $Wt 'patches\next\qemu\2'
+Copy-Item -LiteralPath $qDir -Destination $qDir2 -Recurse
+$qSeries.dir = 'next/qemu/2'; $qBuilt.dir = 'next/qemu/2'
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
+$moved = Invoke-ReplayNextQemu $false
+& $GitExe -C $replay merge-base --is-ancestor $drift $moved.Head
+$isAnc = -not $LASTEXITCODE
+Check ((Invoke-Git $replay rev-parse "$($moved.Head)~3") -eq $q -and -not $isAnc -and (Get-Tree $replay $moved.Head) -eq $q3Tree -and $moved.Prev -eq $drift) 'new directory: the whole group from the base'
+# 后面的用例按两个补丁的那一版取值
+$qSeries.dir = 'next/qemu/1'; $qBuilt.dir = 'next/qemu/1'
+$qSeries.count = 2; $qSeries.tree = $qTree; $qBuilt.patches = 2; $qBuilt.tree = $qTree; $qBuilt.head = $qBuiltHead2
+
 # ================= Get-IssuePatchText
 Write-Host '== Get-IssuePatchText'
 $case = Join-Path $OwnRoot 'issue-text'

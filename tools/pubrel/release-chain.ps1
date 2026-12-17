@@ -1177,7 +1177,7 @@ function Invoke-ReplayNextGoldfish {
     $sources
 }
 
-# QEMU 11：先核公开基线，有 next/qemu 组时从基线回放，逐提交与构建源码核树后再更新分支和标签。
+# QEMU 11：先核公开基线，有 next/qemu 组时回放（上一版有同一目录就从上一版的头接着打，否则从基线），逐提交与构建源码核树后再更新分支和标签。
 function Invoke-ReplayNextQemu([bool]$FirstNext) {
     $r = Join-Path $SrcRoot 'qemu11'
     if (-not (Test-Path -LiteralPath $r -PathType Container)) { Stop-Chain "没有 $r：SrcRoot 下要放没有 remote 的完整克隆 qemu11\" }
@@ -1235,20 +1235,40 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
         $srcTree = Join-Path $NextSrc $group.repo
         Invoke-Git $srcTree merge-base --is-ancestor $commit $g.head | Out-Null
         $orig = @(Invoke-Git $srcTree log --reverse --format=%T "$commit..$($g.head)")
-        Invoke-Git $r checkout -q --detach $commit | Out-Null
-        $saved = $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL
-        $env:GIT_COMMITTER_NAME = "$(Invoke-Git $Repository config user.name)".Trim()
-        $env:GIT_COMMITTER_EMAIL = "$(Invoke-Git $Repository config user.email)".Trim()
-        try {
-            & $GitExe -C $r -c core.autocrlf=false am -q --keep-cr --committer-date-is-author-date @($patches.FullName)
-            $rc = $LASTEXITCODE
-        } finally { $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL = $saved }
-        if ($rc) { & $GitExe -C $r am --abort; Stop-Chain "QEMU 11：git am 返回 $rc" }
+        # 照 goldfish：上一版已经发过同一个补丁目录（同一基线）时，从上一版的头接着打新增的补丁，
+        # 新头才是上一版头的后代（发布脚本核「上一版远端分支是祖先」）。第一次、换目录或换基线才从基线打整组。
+        $start = $commit; $skip = 0
+        if ($prevHead) {
+            $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
+            $prevGroup = @($prevSeries | Where-Object { $_.dir -ceq $group.dir }) | Select-Object -First 1
+            if ($prevGroup -and $prevGroup.repo -ceq $group.repo -and $prevGroup.base -ceq $commit) {
+                $prevCount = [int]$prevGroup.count
+                if ($prevCount -lt 1 -or $prevCount -gt $patches.Count) { Stop-Chain "QEMU 11：上一版 $($group.dir) 记 $($prevGroup.count) 个补丁，这一版只有 $($patches.Count) 个" }
+                & $GitExe -C $r merge-base --is-ancestor $commit $prevHead
+                if ($LASTEXITCODE) { Stop-Chain "QEMU 11：上一版的头 $prevHead 不在基线 $commit 之上" }
+                $have = [int]"$(Invoke-Git $r rev-list --count "$commit..$prevHead")"
+                if ($have -ne $prevCount) { Stop-Chain "QEMU 11：上一版的头 $($prevHead.Substring(0, 12)) 在基线上有 $have 个提交，上一版 series.json 记的是 $prevCount" }
+                $start = $prevHead; $skip = $prevCount
+            }
+        }
+        Invoke-Git $r checkout -q --detach $start | Out-Null
+        if ($skip -lt $patches.Count) {
+            $saved = $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL
+            $env:GIT_COMMITTER_NAME = "$(Invoke-Git $Repository config user.name)".Trim()
+            $env:GIT_COMMITTER_EMAIL = "$(Invoke-Git $Repository config user.email)".Trim()
+            try {
+                & $GitExe -C $r -c core.autocrlf=false am -q --keep-cr --committer-date-is-author-date @($patches | Select-Object -Skip $skip | ForEach-Object FullName)
+                $rc = $LASTEXITCODE
+            } finally { $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL = $saved }
+            if ($rc) { & $GitExe -C $r am --abort; Invoke-Git $r checkout -q --detach $commit | Out-Null; Stop-Chain "QEMU 11：git am 返回 $rc" }
+        }
         $head = "$(Invoke-Git $r rev-parse HEAD)".Trim()
         $ours = @(Invoke-Git $r log --reverse --format=%T "$commit..$head")
         if ($ours.Count -ne $group.count -or $ours[-1] -cne $group.tree -or ($ours -join ',') -cne ($orig -join ',')) {
             Stop-Chain "QEMU 11：回放的提交数、最终树或逐提交的树与 $($group.dir) 和构建提交 $($g.head) 对不上"
         }
+        if ($skip) { Ok "qemu11：$($group.dir) 从上一版的头 $($start.Substring(0, 12)) 接着打 $($patches.Count - $skip) 个补丁" }
+        else { Ok "qemu11：$($group.dir) 从基线 $($commit.Substring(0, 12)) 打 $($patches.Count) 个补丁" }
     }
     Invoke-Git $r checkout -q -B $NextReleaseBranch $head | Out-Null
     Invoke-Git $r tag -f $NextTag $NextReleaseBranch | Out-Null
