@@ -1,4 +1,12 @@
 {
+  "v0.53.0": {
+    "ModAVD": [
+      "windows-next-qemu-icon.fix.md"
+    ],
+    "_auto_modavd": [
+      "windows-next-qemu-icon.fix.md"
+    ]
+  },
   "v0.52.0": {
     "ModAVD": [
       "483-sequence-drag.fix.md"
