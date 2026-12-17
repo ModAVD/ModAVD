@@ -3128,6 +3128,10 @@ class ReleaseChecks(unittest.TestCase):
         title = f"发版：ModAVD {version} 补丁系列和发版文件"
         metadata = ("patches/BASE.md", "patches/series.json")
         self.commit_files(checkout, {"README.md": b"ModAVD\n", ".gitattributes": b"*.patch -text\n"})
+        # This fixture also exercises ordinary git commits (revert and the tool's forward commit),
+        # so supply an identity in this temporary checkout rather than using global Git config.
+        release.git(checkout, "config", "user.name", "Test")
+        release.git(checkout, "config", "user.email", "test@example.com")
         release.git(checkout, "checkout", "-q", "-b", f"release-prep/{version}")
         current = []
         for repo in release.AOSP_REPOS:
