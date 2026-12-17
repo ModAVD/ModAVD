@@ -45,6 +45,19 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror -I bridge/companion/jni bridge/companion/test/gate_list_test.cc -o "$RUNNER_TEMP/gate_list_test"
           "$RUNNER_TEMP/gate_list_test"
 
+  release-chain:
+    name: Offline release chain tests
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Checkout without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test release chain with local fixtures
+        shell: pwsh
+        run: ./tools/pubrel/test-release-chain.ps1 -Work (Join-Path $env:RUNNER_TEMP modavd-release-chain-tests)
+
   authors:
     name: Commit authors and trailers
     runs-on: ubuntu-24.04
