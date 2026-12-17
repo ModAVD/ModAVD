@@ -1,0 +1,51 @@
+From b42cd76bc1daa0d52b9ac2f569087dd4e98641ac Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 01:50:39 +0100
+Subject: [PATCH 10/10] ext4_utils: place resize inode entries by pointer
+ capacity
+
+Online resize indexes the reserved GDT blocks after the current
+descriptors and wraps at the end of the double-indirect block. Iterate
+over reservations and select that slot rather than rotating the index
+within the reservation count.
+
+With 4 KiB blocks, a fresh 16 GiB image has one descriptor block and
+1023 reservations. Point slots 1 through 1023 at blocks 2 through 1024,
+leaving slot 0 empty. This changes neither the reservation count nor
+existing images.
+
+Refs ModAVD/ModAVD#576
+---
+ third_party/ext4_utils/indirect.c | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/third_party/ext4_utils/indirect.c b/third_party/ext4_utils/indirect.c
+index 2ae9ee2..52adb75 100644
+--- a/third_party/ext4_utils/indirect.c
++++ b/third_party/ext4_utils/indirect.c
+@@ -395,7 +395,7 @@ void inode_allocate_indirect(struct ext4_inode* inode, unsigned long len) {
+ void inode_attach_resize(struct ext4_inode* inode, struct block_allocation* alloc) {
+     u32 block_len = block_allocation_len(alloc);
+     u32 superblocks = block_len / info.bg_desc_reserve_blocks;
+-    u32 i, j;
++    u32 r, j;
+     u64 blocks;
+     u64 size;
+ 
+@@ -414,11 +414,11 @@ void inode_attach_resize(struct ext4_inode* inode, struct block_allocation* allo
+     sparse_file_add_data(ext4_sparse_file, ind_block_data,
+                          info.block_size * info.bg_desc_reserve_blocks, get_block(alloc, 0));
+ 
+-    for (i = 0; i < info.bg_desc_reserve_blocks; i++) {
+-        int r = (i - aux_info.bg_desc_blocks) % info.bg_desc_reserve_blocks;
+-        if (r < 0) r += info.bg_desc_reserve_blocks;
+-
+-        dind_block_data[i] = get_block(alloc, r);
++    /* Online resize looks up reserved GDT blocks after the current descriptors,
++     * wrapping at the end of the pointer block, not at the reservation count. */
++    for (r = 0; r < info.bg_desc_reserve_blocks; r++) {
++        const u32 slot = (aux_info.bg_desc_blocks + r) % aux_info.blocks_per_ind;
++        dind_block_data[slot] = get_block(alloc, r);
+ 
+         for (j = 1; j < superblocks; j++) {
+             u32 b = j * info.bg_desc_reserve_blocks + r;

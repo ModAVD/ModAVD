@@ -8248,10 +8248,10 @@
   {
     "base": "e5796de409e8e612fa969f313ceabb4a9ea61d93",
     "dir": "next/goldfish/17124834",
-    "head": "cbed7d07295a1d872375fc62c826f9391532bc0f",
+    "head": "b42cd76bc1daa0d52b9ac2f569087dd4e98641ac",
     "repo": "hardware/generic/goldfish",
     "upstream": "platform/hardware/generic/goldfish",
-    "count": 9,
+    "count": 10,
     "platforms": [
       [
         "all"
@@ -8279,8 +8279,11 @@
       ],
       [
         "windows"
+      ],
+      [
+        "all"
       ]
     ],
-    "tree": "7bfe2032fd68b31e2ccbdbe4304f2934893e310a"
+    "tree": "9df958caac283a1d476ff5ffb97c8221cf2134c3"
   }
 ]
