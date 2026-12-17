@@ -52,8 +52,8 @@ $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).Pat
 $SeriesFile = Join-Path $RepoRoot 'patches\series.json'
 $PatchesRoot = Join-Path $RepoRoot 'patches'
 $ZipName = 'sdk-repo-windows-emulator-developer.zip'
-# 新引擎用到、但 ModAVD 没打补丁的上游项目：名字和它在源码树里的相对路径（QEMU 11 检出在 third_party/qemu，
-# 不是 AOSP 项目名 platform/external/qemu；gfxstream 在 hardware/google/gfxstream）。清单的 upstream 记下它们当时检出的提交。
+# 清单的 upstream 记公开基准，有补丁的项目另在 groups 里记回放后的头和树。
+# QEMU 11 的检出路径是 third_party/qemu，不是 AOSP 项目名 platform/external/qemu。
 $UpstreamProjects = @(
     [pscustomobject]@{ Name = 'qemu'; Path = 'third_party/qemu' }
     [pscustomobject]@{ Name = 'gfxstream'; Path = 'hardware/google/gfxstream' }
@@ -118,16 +118,27 @@ function Get-NextSeriesGroups {
     if (-not (Test-Path -LiteralPath $SeriesFile -PathType Leaf)) { throw "series.json not found: $SeriesFile" }
     $all = Get-Content -LiteralPath $SeriesFile -Raw | ConvertFrom-Json
     $groups = @($all | Where-Object { $_.dir -match '^next/' })
+    $seen = @{}
     foreach ($s in $groups) {
         foreach ($key in 'dir', 'repo', 'base', 'tree', 'count') {
             if (-not $s.PSObject.Properties[$key]) { throw "series.json entry $($s.dir) is missing '$key'" }
         }
         if ($s.dir -match '[:\\]' -or $s.dir -match '\.\.') { throw "Unsafe series directory: $($s.dir)" }
         if ($s.repo -notmatch '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$') { throw "Invalid repo in series.json: $($s.repo)" }
-        if ($s.base -notmatch '^[0-9a-f]{40}$' -or $s.tree -notmatch '^[0-9a-f]{40}$') {
+        $expected = switch -CaseSensitive -Regex ($s.dir) {
+            '^next/goldfish/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'hardware/generic/goldfish' }
+            '^next/qemu/[A-Za-z0-9][A-Za-z0-9_.-]*$'     { 'third_party/qemu' }
+            default { throw "Unknown next/ patch group: $($s.dir)" }
+        }
+        if ($s.repo -cne $expected) { throw "Expected $expected for $($s.dir), got $($s.repo)" }
+        if ($seen[$s.repo]) { throw "Multiple next/ patch groups for $($s.repo)" }
+        $seen[$s.repo] = $true
+        if ($s.base -cnotmatch '^[0-9a-f]{40}$' -or $s.tree -cnotmatch '^[0-9a-f]{40}$') {
             throw "series.json entry $($s.dir) needs 40-hex base and tree"
         }
-        if ([int]$s.count -lt 1) { throw "series.json entry $($s.dir) has no patches" }
+        if (($s.count -isnot [long] -and $s.count -isnot [int]) -or $s.count -lt 1) {
+            throw "series.json entry $($s.dir) needs a positive integer patch count"
+        }
     }
     return $groups
 }
@@ -229,6 +240,11 @@ function Invoke-PatchReplay {
             Write-Host "  $($s.dir): replayed $count patches on $branch, HEAD $head, tree $tree"
             $results.Add([pscustomobject]@{ Dir = $s.dir; Repo = $s.repo; Base = $s.base; Head = $head; Patches = [int]$s.count; Tree = $tree; Replayed = $true })
         } elseif ($tree -eq $s.tree) {
+            Invoke-Git $repo merge-base --is-ancestor $s.base HEAD | Out-Null
+            $count = [int](Invoke-Git $repo rev-list --count "$($s.base)..HEAD")
+            if ($count -ne [int]$s.count) {
+                throw "Existing replay for $($s.dir) has $count commits, expected $($s.count)."
+            }
             Write-Host "  $($s.dir): already replayed, HEAD $head, tree $tree"
             $results.Add([pscustomobject]@{ Dir = $s.dir; Repo = $s.repo; Base = $s.base; Head = $head; Patches = [int]$s.count; Tree = $tree; Replayed = $true })
         } else {
@@ -477,6 +493,13 @@ function Get-NextBaseCommit {
         throw "The goldfish base commit is not 40 lowercase hex characters: $($engine[0].Base)"
     }
     return $engine[0].Base
+}
+
+# 构建清单记实际检出的头和树，不能把导出补丁时的 head 当成这次构建的头。
+function Get-NextManifestGroups([object[]]$Groups) {
+    foreach ($g in $Groups) {
+        [ordered]@{ dir = $g.Dir; repo = $g.Repo; base = $g.Base; head = $g.Head; patches = $g.Patches; tree = $g.Tree; replayed = $g.Replayed }
+    }
 }
 
 # 回放过的项目用补丁组的公开基线；groups 另记这次回放的实际头和树。
@@ -1094,10 +1117,13 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
 
         Write-Host '[6/7] Package'
-        $dryBase = try { Get-NextBaseCommit @(Get-NextSeriesGroups -SeriesFile $SeriesFile) } catch { '<goldfish base>' }
+        $dryGroups = @(Get-NextSeriesGroups -SeriesFile $SeriesFile)
+        $dryBase = Get-NextBaseCommit $dryGroups
         foreach ($project in $UpstreamProjects) {
             $dir = Join-Path $sourceDisplay ($project.Path -replace '/', '\')
-            Write-Host "  git -C '$dir' rev-parse HEAD   # upstream $($project.Name) ($($project.Path))"
+            $group = $dryGroups | Where-Object { $_.Repo -ceq $project.Path }
+            $upstream = if ($group) { "$($group.base) (series base)" } else { 'HEAD' }
+            Write-Host "  git -C '$dir' rev-parse HEAD   # upstream $($project.Name) ($($project.Path)): $upstream"
         }
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextExecutionRootArguments))))
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextArtifactArguments $common $target))))
@@ -1226,9 +1252,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             engine = 'emu-main-next'
             stockOnly = [bool]$StockOnly
             bazelVersion = $bazelVersion
-            groups = @($groups | ForEach-Object {
-                [ordered]@{ dir = $_.Dir; repo = $_.Repo; base = $_.Base; head = $_.Head; patches = $_.Patches; tree = $_.Tree; replayed = $_.Replayed }
-            })
+            groups = @(Get-NextManifestGroups $groups)
             upstream = @($upstreamCommits)
             artifact = [ordered]@{
                 name = $ZipName

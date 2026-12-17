@@ -143,16 +143,20 @@ next to `emulator.exe` (version, goldfish upstream base commit, SHA-256 of `emul
 `bin/qemu-system-x86_64.exe`, with keys relative to the marker's directory). The artifact path comes from
 `bazel cquery --output=files` instead of a hard-coded configuration directory name; the `up-to-date:` lines in
 the build log are used as a cross-check. `build-next-manifest.json` next to it (`schema` 2) records the base
-commits, each patch group's directory, base, the branch head it replayed (`head`), patch count and replayed tree,
-the commits checked out for the upstream projects the new engine builds without ModAVD patches (`upstream`, each
+commits, each patch group's directory, repository, base, actual build commit (`head`), patch count and replayed tree,
+the public upstream bases (`upstream`, each
 `{name, path, commit}`: QEMU at `third_party/qemu` in the source tree (its AOSP project name is
 `platform/external/qemu`; they are not the same thing) and gfxstream at `hardware/google/gfxstream`; a
 missing directory or commit stops the build and names the project), the artifact name, size and SHA-256, the
 marker's SHA-256, version and per-file hashes, the duration of each phase and the Bazel version number.
 
-Patches are replayed from every `patches\series.json` group whose `dir` starts with `next/`. When a repository is
-at its base commit the script creates a branch starting with `modavd-next-` and runs `git am --keep-cr`. If it is
-already at the replayed tree, that tree is reused. A dirty working tree or any other commit makes the script stop
+The QEMU commit in `upstream` is the `next/qemu/` group's `base`, not the locally patched commit. On older versions
+without that group, use the checked-out `HEAD` just as for gfxstream.
+
+Replay the `next/` groups in `patches\series.json`: `next/goldfish/` maps to `hardware/generic/goldfish` and
+`next/qemu/` to `third_party/qemu`. Unknown groups, mismatched repositories and duplicate repositories are errors.
+At the base commit the script creates a branch starting with `modavd-next-` and runs `git am --keep-cr`. It reuses
+a matching tree only if the base is an ancestor and the commit count matches. A dirty working tree or any other commit makes the script stop
 without touching your changes.
 
 ## Common problems
@@ -305,3 +309,7 @@ immediately after turning Bluetooth off.
 - **Memory**. Sample QEMU working set and private commit on the home screen, under fixed load and after the
   test app stops. Take the median for each phase. Do not add these metrics. Check the effect of guest setup
   on the same image before evaluating host optimizations.
+  To test free page reporting on Windows, use the manager and rebuilt QEMU 11 from the same candidate package.
+  On the same host, compare runs with reporting disabled and enabled. Confirm that QEMU receives guest reports in the enabled run.
+  Record QEMU's `Working Set - Private` and `Private Bytes` separately for each phase. A smaller private working
+  set means fewer resident bytes; it does not prove that private commit fell.
