@@ -31,6 +31,7 @@ param(
     # changelog.d files this release holds back, <repository>:<file name> (ModAVDManager:262-installer.feat.md); written
     # to config\changelog-held.json for this version, kept on a rerun without -Hold; 'none' clears (ModAVD#354)
     [string[]]$Hold = @(),
+    [switch]$NoNextBridge, # hold the unshipped new-engine bridge fragment through the normal Hold mechanism
     [string]$Python,
     [string]$MinorReason = '',
     # the new engine is rebuilt for this release: the minor version advances
@@ -67,6 +68,7 @@ foreach ($item in $NoteEn) { $arguments += @('--note-en', $item) }
 if ($MinAutoMas) { $arguments += @('--min-automas', $MinAutoMas) }
 if ($MinUpdater) { $arguments += @('--min-updater', $MinUpdater) }
 if ($NextOnly) { $arguments += '--next-only' }
+if ($NoNextBridge) { $arguments += '--no-next-bridge' }
 foreach ($item in $Hold) { $arguments += @('--hold', $item) }
 foreach ($topic in ($KeepIncoming -split ',')) {
     if ($topic.Trim()) { $arguments += @('--keep-incoming', $topic.Trim()) }

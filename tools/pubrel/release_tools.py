@@ -287,6 +287,7 @@ HELD_FILE = "changelog-held.json"
 # Keep the per-repository lists as the full record read by the next release. Only this subset of ModAVD's
 # list is automatic and must be recalculated on a rerun. Unmarked files (including legacy holds) are manual.
 AUTO_HELD = "_auto_modavd"
+NEXT_BRIDGE_FRAGMENT = "576-next-bridge-release.feat.md"
 COMPONENT_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 # ModAVDKernelSU: the module the manager downloads is pinned in its profile (tag, file, size, SHA-256); the repository
 # has only main, and a release tag v0.N.P goes on a commit of main whose targets.json pins the same module.
@@ -658,7 +659,8 @@ def incoming_pr_command(args):
                       "topics": kept_topics(paths, args.keep_incoming)}))
 
 
-def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, *, keep_incoming=(), auto_held=None):
+def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, *, keep_incoming=(),
+                  hold_next_bridge=False, auto_held=None):
     """([(category, Chinese item, English item), ...] by file name, the previous release's tag or None) for the
     changelog.d files `commit` (released as `version`, None when not known) has and the previous release
     (previous_release) did not have. The items are the file's two lines; a line that names no issue or pull request
@@ -667,7 +669,7 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, 
     A file the previous release had is not announced again, so a later change takes a new name: one whose Chinese line
     differs from then is refused, like a file that is not a valid fragment. Its English line may be added or changed
     (files released when they had only the Chinese line got one later).
-    With keep_incoming, omit new files for held topics and report their names separately in the auto_held set.
+    With keep_incoming or hold_next_bridge, omit the corresponding new files and record them in auto_held.
     held ({"v0.45.0": [file name, ...]}, this repository's part of changelog-held.json, ModAVD#354): files a release
     held back (the feature is not in it). They stay in changelog.d on the release branch, so merging it back to main
     takes nothing away; this version leaves out the ones held for it, and a file the previous release held counts as
@@ -691,6 +693,11 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, 
                 bad.append(f"{checks.FRAGMENT_DIR}/{name}: 中文那一行和已经发过的 {since} 不同，新的改动要另起一个文件 / "
                            f"its Chinese line differs from {since}, which already announced it: a new change takes a "
                            f"new file name")
+            continue
+        if hold_next_bridge and name == NEXT_BRIDGE_FRAGMENT:
+            print(f"ModAVD: automatically held back {name} for {hold_for}: Next bridge opted out")
+            if auto_held is not None:
+                auto_held.add(name)
             continue
         # Follow single-file renames back to the original squash for both the hold and its PR credit.
         # The text may have been edited later, and a reference in it may name the issue, not the PR.
@@ -879,7 +886,9 @@ def collect_command(args):
             mine[tag] = holding[name]
         seen[name] = set(fragment_blobs(repo, git(repo, "rev-parse", "--verify", "--quiet", commit + "^{commit}")))
         items, since = new_fragments(repo, commit, prefix, released_as, mine, tag,
-                                     keep_incoming=keep if name == "ModAVD" else (), auto_held=automatic)
+                                     keep_incoming=keep if name == "ModAVD" else (),
+                                     hold_next_bridge=name == "ModAVD" and getattr(args, "no_next_bridge", False),
+                                     auto_held=automatic)
         if name == "ModAVD" and automatic:
             holding[name] = sorted(set(holding.get(name, [])) | automatic)
         if holding.get(name):
@@ -909,6 +918,34 @@ def collect_command(args):
             held_path.unlink()
     print(f"\n{Path(args.changelog).name}: v{version}\n\n{render_changes(entry['changes'])}\n\n"
           f"{render_changes_en(entry['changes_en'])}")
+
+
+def require_next_bridge_hold(args, entry):
+    """For an explicit binary opt-out, check the prepared notes; package stages never edit the hold ledger."""
+    if not getattr(args, "no_next_bridge", False):
+        return
+    repo = getattr(args, "repository", None)
+    if not repo:
+        raise ValueError("--no-next-bridge requires the release repository to verify the changelog hold")
+    commit = git(repo, "rev-parse", "--verify", "HEAD^{commit}")
+    fragment = NEXT_BRIDGE_FRAGMENT
+    blob = fragment_blobs(repo, commit).get(fragment)
+    if not blob:
+        return
+    held_path = Path(args.changelog).with_name(HELD_FILE)
+    held = load(held_path) if held_path.is_file() else {}
+    tag = entry["version"]
+    prev = previous_release(repo, commit, tag.removeprefix("v"))
+    pending = not prev or fragment not in fragment_blobs(repo, prev) or fragment in held.get(prev, {}).get("ModAVD", ())
+    recorded = fragment in held.get(tag, {}).get("ModAVD", ())
+    _, zh, en = checks.fragment_item(fragment, run("git", "-C", repo, "--no-optional-locks", "cat-file", "blob", blob))
+    # The collector may append the fragment's PR reference. Check both languages, even if the ledger was edited alone.
+    def says_it(section, text):
+        return any(line == text or line.startswith((text + " (", text + " （"))
+                   for items in entry.get(section, {}).values() for line in items)
+    if (pending and not recorded) or says_it("changes", zh) or says_it("changes_en", en):
+        raise ValueError(f"Next bridge opted out but {fragment} is not held in the prepared notes; "
+                         "rerun collect-changelog.ps1 -NoNextBridge first")
 
 
 def read_changelog(path, version, number):
@@ -1317,6 +1354,7 @@ def preflight(args):
     if getattr(args, "community_manager", None) and f"\n(package root) {COMMUNITY_EXE}\n" not in NOTICE_COMMUNITY.read_text(encoding="utf-8"):
         raise ValueError(f"LICENSES/NOTICE.txt has no entry for {COMMUNITY_EXE}")
     entries = read_changelog(args.changelog, version, number)
+    require_next_bridge_hold(args, entries[0])
     aosp = aosp_comparisons(args, data["series"], entries)
     lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp,
                                   minor_reason=getattr(args, "minor_reason", ""),
@@ -3158,6 +3196,8 @@ def next_bridge_profile(own):
 
 def next_bridge_paths(args):
     paths = (getattr(args, "next_bridge_so", None), getattr(args, "next_gate_so", None))
+    if getattr(args, "no_next_bridge", False) and any(paths):
+        raise ValueError("--no-next-bridge conflicts with --next-bridge-so/--next-gate-so")
     if not any(paths):
         return {}
     if not all(paths) or not getattr(args, "next_engine", None):
@@ -3249,6 +3289,7 @@ def assemble(args):
     version = public_version(args)
     number = build_number(args.build)
     current = read_changelog(args.changelog, version, number)[0]
+    require_next_bridge_hold(args, current)
     own = checked_sources(args)
     window_input = standalone_window_args(args, data)
     if window_input:
@@ -4979,6 +5020,7 @@ def main():
                  "base-snapshot", "fishtank", "compare"]:
         parser.add_argument("--" + name)
     parser.add_argument("--next-only", action="store_true")
+    parser.add_argument("--no-next-bridge", action="store_true", help="Explicitly omit the optional Next bridge and hold its release fragment")
     # changelog-collect: a hand-written 说明 item (what the user has to do for this version); repeatable
     parser.add_argument("--note", action="append", default=[])
     # changelog-collect: the English of each --note, in the same order

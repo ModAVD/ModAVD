@@ -835,7 +835,7 @@ class ReleaseChecks(unittest.TestCase):
             self.assertEqual((root / name).read_bytes(), content)
 
 
-    def check_next_ksu_package(self, *, manager, bridge=False):
+    def check_next_ksu_package(self, *, manager, bridge=False, explicit_opt_out=False):
         root = self.folder()
         expected = {n: b for n, b in NEXT_KSU_BYTES.items() if manager or n != "manager.apk"}
         ko = expected["kernelsu.ko"]
@@ -858,6 +858,7 @@ class ReleaseChecks(unittest.TestCase):
         # A dirty manager checkout must not override its release tag.
         (Path(args.manager_repo) / release.KERNELSU_PROFILE_FILE).write_bytes(b"wrong")
         args.next_engine, args.next_engine_manifest = self.engine_artifact(root)
+        args.no_next_bridge = explicit_opt_out
 
         if pair:
             args.next_bridge_so, args.next_gate_so = (root / n for n in pair)
@@ -930,6 +931,10 @@ class ReleaseChecks(unittest.TestCase):
             bridge_dir = tree / release.NEXT_BRIDGE_DIR
             self.assertEqual("bridge_next" in own, bridge)
             self.assertEqual(bridge_dir.is_dir(), bridge)
+            for folder in ("LICENSES", "sdk/emulator"):
+                for ext in ("txt", "csv"):
+                    notice = (tree / folder / f"NOTICE.{ext}").read_text(encoding="utf-8-sig")
+                    self.assertEqual("ModAVD Next arm64 execution bridge" in notice, bridge)
             for name, blob in pair.items():
                 self.assertEqual((bridge_dir / name).read_bytes(), blob)
                 self.assertEqual(own["bridge_next"][name], manifest[f"{release.NEXT_BRIDGE_DIR}/{name}"])
@@ -1002,6 +1007,23 @@ class ReleaseChecks(unittest.TestCase):
             (tree / "LICENSES/GPL-2.0-only.txt").unlink()
             with self.assertRaisesRegex(FileNotFoundError, "GPL-2.0-only"):
                 release.verify_zip(args)
+
+    def test_next_bridge_opt_out_packages_no_next_pair_or_notice(self):
+        self.check_next_ksu_package(manager=True, explicit_opt_out=True)
+
+    def test_next_bridge_opt_out_rejects_explicit_payload(self):
+        for args in ({"next_bridge_so": "shim.so"},
+                     {"next_gate_so": "gate.so"},
+                     {"next_bridge_so": "shim.so", "next_gate_so": "gate.so"}):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "--no-next-bridge conflicts"):
+                release.next_bridge_paths(SimpleNamespace(no_next_bridge=True, next_engine="engine.zip", **args))
+
+    def test_next_bridge_notice_identifies_llvm_directly(self):
+        for notice in release.bridge_notices():
+            self.assertIn("Apache-2.0 WITH LLVM-exception", notice)
+            self.assertIn("https://llvm.org/LICENSE.txt", notice)
+            self.assertNotIn("classic bridge", notice)
+            self.assertNotIn("resources/modavd", notice)
 
     def test_optional_groups_absent_or_complete(self):
         root = self.folder()
@@ -4474,6 +4496,58 @@ class ReleaseChecks(unittest.TestCase):
         collect("0.52.1")
         self.assertEqual(held.read_bytes(), prior)
         self.assertEqual(release.load(log)[0]["changes_en"], {"Fixed": ["Drag a tap (#483)"]})
+
+    def test_next_bridge_opt_out_holds_pending_notes(self):
+        root = self.folder()
+        repo, log = root / "modavd", root / "changelog.json"
+        held = log.with_name(release.HELD_FILE)
+        release.save(log, [{"version": "v0.51.0", "build": "0.51.0", "min_automas": "5.9.0-beta.1",
+                            "changes": {"修复": ["旧版"]}}])
+        self.commit_files(repo, {"a": b"base"}, "v0.51.0")
+        fragment = release.NEXT_BRIDGE_FRAGMENT
+        self.commit_files(repo, {f"changelog.d/{fragment}": "桥功能\nNext bridge feature\n".encode(),
+                                 "changelog.d/manual.fix.md": "暂缓\nDeferred\n".encode(),
+                                 "changelog.d/unrelated.fix.md": "其他\nOther\n".encode()}, message="Next bridge (#640)")
+        args = SimpleNamespace(version="0.51.1", build="0.51", changelog=str(log), repository=str(repo),
+                               note=[], min_automas=None, no_next_bridge=False, hold=["ModAVD:manual.fix.md"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            release.collect_command(args)
+            announced = release.load(log)[0]
+            self.assertIn("Next bridge feature", str(announced["changes_en"]))
+            args.no_next_bridge, args.hold = True, []
+            with self.assertRaisesRegex(ValueError, "rerun collect-changelog.ps1 -NoNextBridge"):
+                release.require_next_bridge_hold(args, announced)
+            release.collect_command(args)
+            current = release.load(log)[0]
+            self.assertNotIn("桥功能", str(current))
+            self.assertNotIn("Next bridge feature", str(current))
+            self.assertEqual(release.load(held)["v0.51.1"], {"ModAVD": [fragment, "manual.fix.md"],
+                                                             release.AUTO_HELD: [fragment]})
+            frozen = log.read_bytes(), held.read_bytes()
+            release.require_next_bridge_hold(args, current)
+            with self.assertRaisesRegex(ValueError, "not held"):
+                release.require_next_bridge_hold(args, announced)  # stale notes, despite a recorded hold
+            release.collect_command(args)
+            self.assertEqual((log.read_bytes(), held.read_bytes()), frozen)
+            args.no_next_bridge = False
+            release.collect_command(args)
+            self.assertIn("Next bridge feature", str(release.load(log)[0]["changes_en"]))
+            self.assertEqual(release.load(held)["v0.51.1"], {"ModAVD": ["manual.fix.md"]})
+            # Explicit manual hold on the same fragment does not get turned into an automatic hold.
+            args.no_next_bridge, args.hold = True, [f"ModAVD:{fragment}"]
+            release.collect_command(args)
+            args.no_next_bridge, args.hold = False, []
+            release.collect_command(args)
+            self.assertEqual(release.load(held)["v0.51.1"], {"ModAVD": [fragment]})
+            # Clearing manual holds never forces an expressly omitted binary into the notes.
+            args.no_next_bridge, args.hold = True, ["none"]
+            release.collect_command(args)
+            self.assertEqual(release.load(held)["v0.51.1"], {"ModAVD": [fragment], release.AUTO_HELD: [fragment]})
+            release.git(repo, "tag", "v0.51.1")
+            args.version, args.no_next_bridge, args.hold = "0.51.2", False, []
+            release.collect_command(args)
+            self.assertIn("Next bridge feature", str(release.load(log)[0]["changes_en"]))
+            self.assertEqual(release.load(held)["v0.51.1"], {"ModAVD": [fragment], release.AUTO_HELD: [fragment]})
 
     def test_previous_release_by_version(self):
         """The previous release is the release tag of the highest version below this one, not the nearest tag going

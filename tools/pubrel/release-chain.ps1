@@ -69,7 +69,7 @@ param(
     [string]$InstallerApk, [string]$InstallerRepo,
     # release.ps1 -NextEngine/-NextEngineManifest: the optional new engine's built ZIP and its build manifest
     [string]$NextEngine, [string]$NextEngineManifest, [string]$KernelsuNextDir,
-    [string]$NextBridgeSo, [string]$NextGateSo,
+    [string]$NextBridgeSo, [string]$NextGateSo, [switch]$NoNextBridge,
     # .psd1 with Issues = @( @{ Issue = 1; Prs = @(); Kind = 'keep'; Note = '…' } ): replaces the found entries of those issues
     [string]$IssuesFile,
     # the issues to look at instead of the open ones labelled 0-pending-release (a dry run of a published release)
@@ -183,6 +183,22 @@ function Get-ReleaseBase {
     $ref = "refs/remotes/upstream/$ReleaseBranch"
     if (Try-Git $Repository rev-parse --verify --quiet "${ref}^{commit}") { return $ref }
     'refs/remotes/upstream/main'
+}
+function Assert-NoNextBridgeTools {
+    $existing = Test-Path -LiteralPath $Wt
+    $target = if ($existing) { $Wt } else { Get-ReleaseBase }
+    foreach ($name in 'collect-changelog.ps1', 'release.ps1') {
+        $file = "tools/pubrel/$name"
+        $src = if ($existing) {
+            $path = Join-Path $Wt $file
+            if (Test-Path -LiteralPath $path -PathType Leaf) { [IO.File]::ReadAllText($path) }
+        } else { ((Try-Git $Repository cat-file blob "$($target):$file") -join [Environment]::NewLine).TrimStart([char]0xfeff) }
+        $tokens = $errors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseInput([string]$src, [ref]$tokens, [ref]$errors)
+        if ($errors -or $ast.ParamBlock.Parameters.Name.VariablePath.UserPath -notcontains 'NoNextBridge') {
+            Stop-Chain "$target 的 $file 不支持 -NoNextBridge：先同步发版工具再跑，不能忽略不带双库的要求。"
+        }
+    }
 }
 function Assert-IncomingTools {
     $existing = Test-Path -LiteralPath $Wt
@@ -1063,6 +1079,7 @@ function Invoke-Package($files) {
     if ($WindowArchive) { $a += @('-WindowArchive', $WindowArchive, '-WindowManifest', $WindowManifest) }
     if ($KernelsuNextDir) { $a += @('-KernelsuNextDir', $KernelsuNextDir) }
     if ($bridgePair.Count) { $a += @('-NextBridgeSo', $bridgePair[0], '-NextGateSo', $bridgePair[1]) }
+    if ($NoNextBridge) { $a += '-NoNextBridge' }
     if ($CommunityManager) { $a += @('-CommunityManager', $CommunityManager) }
     if ($files.Flutter) { $a += @('-CommunityFlutter', $files.Flutter.path, '-FlutterPin', $files.Flutter.pin) }
     if (Test-Path -LiteralPath $Output) { $a += '-Force' }
@@ -1763,7 +1780,7 @@ try {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Stop-Chain "Window input does not exist: $path" }
         }
     }
-    try { $bridgePair = @(Resolve-NextBridgePair $NextEngine $NextBridgeSo $NextGateSo) }
+    try { $bridgePair = @(Resolve-NextBridgePair $NextEngine $NextBridgeSo $NextGateSo -NoNextBridge:$NoNextBridge) }
     catch { Stop-Chain $_.Exception.Message }
     foreach ($file in $bridgePair) {
         if (Test-Inside $file @($Output)) { Stop-Chain "新引擎执行桥输入不能放在发版输出目录里：$file" }
@@ -1787,6 +1804,7 @@ try {
     Fetch-All
     # fetch 可能新建、更新或移除发版分支。改组件之前，核对实际会用的基线。
     if ($KeepIncoming -and -not $NoFetch) { Assert-IncomingTools }
+    if ($NoNextBridge) { Assert-NoNextBridgeTools }
     $prevTag = Invoke-Git $Repository for-each-ref --format='%(refname:strip=2)' 'refs/tags/v*' |
         Where-Object { $_ -match '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$' } |
         Sort-Object { [version]($_.Substring(1)) } | Where-Object { [version]($_.Substring(1)) -lt [version]$Version } | Select-Object -Last 1
@@ -1888,6 +1906,7 @@ try {
         Assert-IncomingTools  # worktree 可能刚并入了更新的发版分支
         $ccl += @('-KeepIncoming', ($KeepIncoming -join ','))
     }
+    if ($NoNextBridge) { $ccl += '-NoNextBridge' }
     if ($Hold.Count) { $ccl += @('-Hold'); $ccl += $Hold }
     & $PwshExe @ccl 2>&1 | Tee-Object -FilePath (Join-Path $WorkRoot 'logs\collect-changelog.log')
     if ($LASTEXITCODE) { Stop-Chain "collect-changelog.ps1 返回 $LASTEXITCODE（说明文件不合格就改那个文件再跑）" }

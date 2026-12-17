@@ -11,7 +11,7 @@ param(
     [string]$NextEngineManifest,
     # Offline source of ksuinit, ksud, kernelsu.ko and, when declared, manager.apk. Otherwise cache by SHA-256 under OutputRoot.
     [string]$KernelsuNextDir,
-    [string]$NextBridgeSo, [string]$NextGateSo,
+    [string]$NextBridgeSo, [string]$NextGateSo, [switch]$NoNextBridge,
     [ValidateRange(0, 999)][int]$Patch = 0,
     # public version X.Y.Z, counted on its own since 0.41 (the build is only recorded next to it); with it -Patch is
     # left out. Without it (ModAVD#341) the tools work it out from the newest ModAVD release tag: the emulator rebuilt (from 0.54 the new engine: -NextEngineManifest marked newer than the last release)
@@ -145,7 +145,8 @@ if ($KernelsuNextDir) {
     if (-not $NextEngine) { throw '-KernelsuNextDir 只和 -NextEngine 一起用' }
     $engineArgs += @('--kernelsu-next-dir', $KernelsuNextDir)
 }
-$bridgePair = @(Resolve-NextBridgePair $NextEngine $NextBridgeSo $NextGateSo)
+$bridgePair = @(Resolve-NextBridgePair $NextEngine $NextBridgeSo $NextGateSo -NoNextBridge:$NoNextBridge)
+if ($NoNextBridge) { $engineArgs += '--no-next-bridge' }
 if ($bridgePair.Count) {
     $engineArgs += @('--next-bridge-so', $bridgePair[0], '--next-gate-so', $bridgePair[1])
 }
