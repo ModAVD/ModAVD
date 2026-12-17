@@ -223,7 +223,15 @@ $WindowTag = "window-v$Version"
 # 不给 -Sdk 时的默认 SDK。只换了窗口程序的 SDK（build-sdk.ps1 -WindowOnly）叫 sdk-<构建号>-w<版本>：有这一版的就用它。
 # 没有这一版的、却有别的 sdk-<构建号>-w*（窗口编给了别的版本号，或这一版忘了编）时停下要求给 -Sdk：退回 sdk-<构建号>
 # 会把那份构建自带的旧 fishtank.exe 打进包（ModAVD#667 审查 P2-1）。一个 -w 都没有才是经典 SDK 本身。
-function Get-DefaultSdk([string]$emuSrc, [string]$buildFull, [string]$version) {
+function Get-DefaultSdk([string]$emuSrc, [string]$buildFull, [string]$version, [bool]$standaloneWindow = $false) {
+    # A paired independent window replaces the root executable itself; it needs the plain classic SDK.
+    if ($standaloneWindow) {
+        $classic = Join-Path $emuSrc "sdk-$buildFull"
+        if (-not (Test-Path -LiteralPath $classic -PathType Container)) {
+            throw "独立窗口归档需要经典基础 SDK：缺少 $classic；请用 -Sdk 指定完整经典 SDK，不要使用 -w SDK"
+        }
+        return $classic
+    }
     $windowSdk = Join-Path $emuSrc "sdk-$buildFull-w$version"
     if (Test-Path -LiteralPath $windowSdk -PathType Container) { return $windowSdk }
     $others = @(Get-ChildItem -LiteralPath $emuSrc -Directory -Filter "sdk-$buildFull-w*" -ErrorAction SilentlyContinue | ForEach-Object Name | Sort-Object)
@@ -232,7 +240,7 @@ function Get-DefaultSdk([string]$emuSrc, [string]$buildFull, [string]$version) {
     }
     Join-Path $emuSrc "sdk-$buildFull"
 }
-if (-not $Sdk) { $Sdk = Get-DefaultSdk $EmuSrc $BuildFull $Version }
+if (-not $Sdk) { $Sdk = Get-DefaultSdk $EmuSrc $BuildFull $Version ([bool]$WindowArchive) }
 if (-not $WorkRoot) { $WorkRoot = Join-Path (Use-Local TempRoot $null '-WorkRoot') "rel-$Version" }
 $Wt = Join-Path $WorkRoot 'ModAVD'
 $script:CurrentStage = 'preflight'

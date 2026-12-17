@@ -14,6 +14,7 @@ import sys
 import tarfile
 from types import SimpleNamespace
 import unittest
+import warnings
 from unittest import mock
 import xml.etree.ElementTree as ET
 import zipfile
@@ -1033,6 +1034,76 @@ class ReleaseChecks(unittest.TestCase):
         self.assertFalse((root / "release-half/sdk/emulator/engine-next").exists())
 
 
+
+    def test_independent_window_inventory_matches_pinned_manager_required_files(self):
+        contract = release.load(HERE / "fixtures/manager-491-window.json")
+        _, groups, _ = release.read_inventory()
+        expected = set(contract["required"])
+        self.assertEqual(contract["commit"], release.WINDOW_LAYOUT_MANAGER)
+        self.assertEqual(checks.WINDOW_NEXT_MIN_BUILD, checks.version_key("v" + contract["min_emulator_build"]))
+        self.assertEqual(checks.WINDOW_REQUIRED - {"LICENSES/NOTICE.txt", "LICENSES/NOTICE.csv"}, expected)
+        self.assertEqual(groups["standalone-window"], {"window/" + file for file in checks.WINDOW_REQUIRED})
+
+    def test_classic_default_optional_inventory_excludes_independent_window_group(self):
+        root = self.folder()
+        sdk, inventory, _, payload = self.sdk_fixture(root, window=True)
+        tree = root / "classic"
+        self.assertIn("standalone-window", release.read_inventory()[1])
+        removed, meta = release.copy_sdk(sdk, tree, "0.50.0", inventory=inventory, payload_sums=payload)
+        self.assertEqual(removed, [])
+        self.assertEqual(meta["window"]["file"], "fishtank.exe")
+        self.assertTrue((tree / "sdk/emulator/fishtank.exe").is_file())
+        self.assertFalse((tree / "sdk/emulator/window").exists())
+
+    def test_independent_window_rejects_missing_manager_abseil_dll(self):
+        root = self.folder()
+        archive, producer, _ = self.standalone_window_fixture(
+            root, entries=lambda files: {n: b for n, b in files.items() if n != "libabseil_dll.dll"})
+        with self.assertRaisesRegex(ValueError, r"missing required files: .*libabseil_dll[.]dll"):
+            release.checked_window_archive(archive, producer, "0.50.0")
+
+    def test_independent_window_zip_requires_exact_regular_unencrypted_members(self):
+        root = self.folder()
+        archive, manifest, descriptor = self.standalone_window_fixture(root)
+        def test_archive(entries, message):
+            with warnings.catch_warnings(), zipfile.ZipFile(archive, "w") as z:
+                warnings.simplefilter("ignore", UserWarning)
+                for n, body in entries:
+                    z.writestr(n, body)
+            descriptor["archive"] = {"size": archive.stat().st_size, "sha256": release.sha(archive)}
+            release.save(manifest, descriptor)
+            with self.assertRaisesRegex(ValueError, message):
+                release.checked_window_archive(archive, manifest, "0.50.0")
+        entries = [(n, ("fixture " + n).encode()) for n in descriptor["files"]]
+        for variant, error in [(entries + [("unexpected.dat", b"extra")], "file list differs"),
+                               (entries[1:], "file list differs"),
+                               (entries + [("directory/", b"")], "directory entry"),
+                               (entries + [entries[0]], "Duplicate or case-conflicting")]:
+            with self.subTest(error=error):
+                test_archive(variant, error)
+        archive, manifest, _ = self.standalone_window_fixture(root)
+        real_infolist = zipfile.ZipFile.infolist
+        def encrypted_flag(z):
+            items = real_infolist(z)
+            items[0].flag_bits |= 1
+            return items
+        # Exercise handling of the parsed flag, not a password or a real encrypted artifact.
+        with mock.patch.object(zipfile.ZipFile, "infolist", encrypted_flag), \
+             self.assertRaisesRegex(ValueError, "encrypted entry"):
+            release.checked_window_archive(archive, manifest, "0.50.0")
+
+    def test_independent_window_manager_and_source_checks_fail_closed(self):
+        own = {"manager": {"repo": "fixture", "commit": "c" * 40}}
+        with mock.patch.object(release, "git", return_value="") as git_call:
+            release.require_window_manager(own)
+            git_call.assert_called_once_with("fixture", "merge-base", "--is-ancestor",
+                                             release.WINDOW_LAYOUT_MANAGER, "c" * 40)
+            with self.assertRaisesRegex(ValueError, "not registered in SOURCES / modavd-src"):
+                release.require_window_release_sources(own)
+        with mock.patch.object(release, "git", side_effect=RuntimeError("not an ancestor")), \
+             self.assertRaisesRegex(ValueError, "Manager containing ModAVDManager#491"):
+            release.require_window_manager(own)
+
     def standalone_window_fixture(self, root, entries=None, version="0.50.0"):
         contents = {n: ("fixture " + n).encode() for n in checks.WINDOW_REQUIRED}
         contents["LICENSES/SAMPLE.txt"] = b"fixture full license"
@@ -1114,6 +1185,25 @@ class ReleaseChecks(unittest.TestCase):
             (tree / "sdk/emulator" / n).unlink()
         release.write_manifest(tree, data)
         self.assertEqual(checks.check_manifest(tree)["window"], meta["window"])
+        marker_path = tree / "sdk/emulator/engine-next/modavd-engine.json"
+        original = release.load(marker_path)
+        for patch, error in (({"version": "0.49.0"}, "mismatched Next engine marker"),
+                             ({"base_commit": "1" * 40}, "mismatched Next engine marker"),
+                             ({"sha256": {**original["sha256"], "emulator.exe": "1" * 64}},
+                              "mismatched Next engine hash")):
+            with self.subTest(patch=patch):
+                release.save(marker_path, {**original, **patch})
+                with self.assertRaisesRegex(ValueError, error):
+                    release.write_manifest(tree, data)
+        release.save(marker_path, {**original, "version": "0.24.0"})
+        with self.assertRaisesRegex(ValueError, "mismatched Next engine marker"):
+            release.write_manifest(tree, {**data, "engine_next": {**data["engine_next"], "version": "0.24.0"}})
+        release.save(marker_path, original)
+        shared = tree / "sdk/emulator/qemu-img.exe"
+        shared.unlink()
+        with self.assertRaisesRegex(ValueError, "essential Next or shared"):
+            release.write_manifest(tree, data)
+        shared.write_bytes(runtime["qemu-img.exe"])
         with self.assertRaisesRegex(ValueError, "explicit Windows manifest"):
             release.write_manifest(tree, {k: v for k, v in data.items() if k != "window"})
         (tree / checks.WINDOW_PREFIX / "fishtank.exe").write_bytes(b"wrong")
@@ -1147,7 +1237,8 @@ class ReleaseChecks(unittest.TestCase):
     def test_independent_window_rejects_ambiguous_names_and_nonregular_members(self):
         for names in (["aux.txt"], ["/ignored"], ["ignored//child"], ["ignored/./child"],
                       ["Foo.dll", "foo.dll"], ["lib/a.dll", "Lib/b.dll"], ["lib", "lib/a.dll"],
-                      ["emulator.exe"], ["nested/fishtank.exe"], ["source.properties"]):
+                      ["emulator.exe"], ["nested/fishtank.exe"], ["source.properties"],
+                      ["helper.BAT"], ["lib/tool.scr"], ["helper.cmd"], ["helper.ps1"], ["viewer.vbs"]):
             with self.subTest(names=names), self.assertRaises(ValueError):
                 checks.check_window_paths(names)
         root = self.folder()

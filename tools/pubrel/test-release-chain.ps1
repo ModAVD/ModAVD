@@ -1393,6 +1393,8 @@ New-Item -ItemType Directory -Force (Join-Path $case 'sdk-0.53.0') | Out-Null
 Check ((Get-DefaultSdk $case '0.53.0' '0.54.0') -eq (Join-Path $case 'sdk-0.53.0')) 'default SDK: no window SDK at all -> the classic one'
 New-Item -ItemType Directory -Force (Join-Path $case 'sdk-0.53.0-w0.54.0') | Out-Null
 Check ((Get-DefaultSdk $case '0.53.0' '0.54.0') -eq (Join-Path $case 'sdk-0.53.0-w0.54.0')) 'default SDK: this release''s window SDK'
+Check ((Get-DefaultSdk $case '0.53.0' '0.54.0' $true) -eq (Join-Path $case 'sdk-0.53.0')) 'independent window: prefer classic even when this version has a window SDK'
+Check-Throws { Get-DefaultSdk $case '0.51.0' '0.54.0' $true } '请用 -Sdk' 'independent window: missing classic SDK asks for an explicit classic SDK'
 Check-Throws { Get-DefaultSdk $case '0.53.0' '0.55.0' } 'sdk-0\.53\.0-w0\.54\.0' 'default SDK: only another version''s window SDK stops instead of falling back to the classic one'
 # ================= tools/build：window-sparse.ps1、build-sdk.ps1 -WindowOnly 的前置检查
 Write-Host '== window-sparse.ps1'

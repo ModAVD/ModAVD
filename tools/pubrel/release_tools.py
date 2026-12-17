@@ -1304,7 +1304,7 @@ def preflight(args):
         raise ValueError("Uncommitted changes under " + ", ".join(OWN_SOURCES_ROOT.values()) + "; commit first")
     own = checked_sources(args)
     if window_input:
-        require_window_manager(own)
+        require_window_release_sources(own)
     notice = package_licenses(args.package, own.get("launcher"), own)["NOTICE.txt"].decode("utf-8-sig")
     if profile := own.get("kernelsu_next"):
         for record in profile["files"].values():
@@ -2895,6 +2895,14 @@ def require_window_manager(own):
         raise ValueError("Independent window needs a bundled Manager containing ModAVDManager#491") from err
 
 
+def require_window_release_sources(own):
+    require_window_manager(own)
+    # A ZIP-authored commit is not source registration. The independent producer has no integration
+    # with SOURCES / modavd-src yet; neither preflight nor standalone assemble may ship a binary.
+    raise ValueError("Independent window source is not registered in SOURCES / modavd-src; "
+                     "release is disabled until the producer's exact corresponding source is included")
+
+
 def checked_window_archive(archive, manifest, version, stage=None):
     """Stream through the pinned archive, never use ZIP extraction paths."""
     raw = Path(manifest).read_bytes()
@@ -2907,6 +2915,10 @@ def checked_window_archive(archive, manifest, version, stage=None):
         stream.seek(0)
         with zipfile.ZipFile(stream) as z:
             entries = z.infolist()
+            if any(e.is_dir() for e in entries):
+                raise ValueError("Independent window ZIP contains a directory entry")
+            if any(e.flag_bits & 1 for e in entries):
+                raise ValueError("Independent window ZIP contains an encrypted entry")
             names = [e.orig_filename for e in entries]
             checks.check_window_paths(names)
             if set(names) != files.keys():
@@ -3231,7 +3243,7 @@ def assemble(args):
     own = checked_sources(args)
     window_input = standalone_window_args(args, data)
     if window_input:
-        require_window_manager(own)
+        require_window_release_sources(own)
     # Later steps take the public version and the public sources from the output copy of the snapshot.
     data.update(version=version, patch=checks.version_key("v" + version)[2], upstream=sdk_upstream(args.sdk), min_automas=current["min_automas"],
                 own=own)

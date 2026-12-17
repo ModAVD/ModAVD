@@ -266,6 +266,10 @@ def check_announcement(text, version=None, build=None):
 WINDOW_PATH = "window/fishtank.exe"
 WINDOW_PREFIX = "sdk/emulator/window/"
 WINDOW_DESCRIPTOR = "runtime-manifest.json"
+# Manager #491 (root.MinEmulatorBuild); lockstep tested against its source snapshot.
+WINDOW_NEXT_MIN_BUILD = (0, 25, 0)
+WINDOW_BLOCKED_SUFFIXES = (".bat", ".cmd", ".com", ".scr", ".ps1", ".psm1", ".vbs", ".vbe",
+                           ".js", ".jse", ".wsf", ".wsh", ".hta", ".msi", ".msp", ".lnk", ".url")
 WINDOW_REQUIRED = frozenset({
     "LICENSES/NOTICE.csv",
     "LICENSES/NOTICE.txt",
@@ -289,6 +293,7 @@ WINDOW_REQUIRED = frozenset({
     "VCRUNTIME140.dll",
     "VCRUNTIME140_1.dll",
     "fishtank.exe",
+    "libabseil_dll.dll",
     "lib/ca-bundle.pem",
     "lib64/gles_swiftshader/libEGL.dll",
     "lib64/gles_swiftshader/libGLES_CM.dll",
@@ -333,6 +338,7 @@ def check_window_paths(names):
                 raise ValueError(f"Unsafe window archive path: {name!r}")
         if (key == WINDOW_DESCRIPTOR or parts[0].lower() in {"engine-next", "qemu", "window"}
                 or parts[-1].lower() in {"source.properties", "build-info.json", "modavd-engine.json"}
+                or key.endswith(WINDOW_BLOCKED_SUFFIXES)
                 or (key.endswith(".exe") and key not in {"fishtank.exe", "lib64/qt/bin/qtwebengineprocess.exe"})):
             raise ValueError(f"Unexpected engine or old executable in window archive: {name!r}")
         if key in files:
@@ -405,7 +411,7 @@ def check_standalone_window(tree, data, files):
     marker = json.loads((tree / prefix / core[-1]).read_text(encoding="utf-8-sig"), object_pairs_hook=strict_json_pairs)
     next_info = data["engine_next"]
     if (not isinstance(marker, dict) or marker.get("version") != next_info["version"] or marker.get("base_commit") != next_info["base_commit"]
-            or version_key("v" + marker["version"]) > version_key(data["version"])):
+            or not WINDOW_NEXT_MIN_BUILD <= version_key("v" + marker["version"]) <= version_key(data["version"])):
         raise ValueError("Standalone window package has a mismatched Next engine marker")
     sums = marker.get("sha256")
     if not isinstance(sums, dict):

@@ -283,7 +283,7 @@ The output (taking `0.33.0` as an example):
   - If the release clone already has this release added (running it again), it is not added twice. `logs/patch-dirs.json` records which directory each repository uses in this release and whether it is new.
 
 `config/sdk-inventory.csv` is the reviewed packaging policy: for now the SDK file set is fixed, with 103 files removed. A new SDK that adds or removes files stops it, and the policy must be reviewed and updated first.
-`config/sdk-inventory-optional.csv` lists optional groups: the base list is unchanged, and each group is either complete or absent, a half set stops it. For now there is only the `window` group (carried when the classic engine's build has the window program `fishtank.exe`). The new engine is extracted from its own ZIP, and its file list comes from that build's `build-next-manifest.json` and marker, not from this list; the manifest's patch series must match `patches/series.json`'s `next/` groups, and neither a control build (`stockOnly`) nor a group that was not replayed is taken.
+`config/sdk-inventory-optional.csv` lists optional groups: the base list is unchanged, and each group is either complete or absent, a half set stops it. The `window` group covers the classic SDK's root-level `fishtank.exe`. The `standalone-window` group is a required file floor for the paired independent archive, not part of the classic SDK input. The new engine is extracted from its own ZIP, and its file list comes from that build's `build-next-manifest.json` and marker, not from this list; the manifest's patch series must match `patches/series.json`'s `next/` groups, and neither a control build (`stockOnly`) nor a group that was not replayed is taken.
 The three rows under `resources/modavd/` are our own arm64 execution bridge payload (AGPL-3.0-or-later), which `tools/gate/stage-payload.ps1` puts into the SDK tree; they are under `sdk/emulator`, so the internal-test rule "ship only `sdk\emulator`" needs no change. `tools/modavd-bridge.ps1` in the package (install / uninstall / verify the execution bridge) is taken byte for byte from `package/` of the release clone by commit (there `package/** -text`, and what is stored is the bytes in the package). The packages of 0.38.1 and earlier also had three .bat files and `fetch-components.ps1`, `collect-info.ps1` and `report-config.ps1`; from 0.38.2 the manager and the command line do these things and the package no longer has them (ModAVD/ModAVD#45); when upgrading with `modavd update`, a package-root file that the old manifest has and the new package does not is deleted.
 
 Since 0.36.0 the package also has `ModAVD.exe` (the manager) and `tools/modavd.exe` (command line, MCP), taken from the Release package named by `-Manager` (ModAVDManager's own release process reproduces the build and checks it).
@@ -348,8 +348,11 @@ alongside the existing -NextEngine/-NextEngineManifest pair and a complete class
 Omit both window inputs to keep the old behavior; do not combine them with a WindowOnly SDK
 snapshot. A transition package retains both engines in sdk/emulator, puts the independent
 runtime under window/, and omits the old root-level fishtank.exe. The bundled Manager must
-contain #491. This does not supply a window builder or change public release defaults;
-confirm the supported upgrade route and minimum updater before any actual distribution.
+contain #491. When these inputs are present, the release chain defaults to the plain classic SDK
+instead of a -w SDK. The production preflight and assembly currently reject an independent
+archive because its exact corresponding source is not registered in SOURCES / modavd-src.
+Source and license registration belongs to the producer integration. Do not bypass the gate
+or treat an archive-authored commit as proof. Confirm the upgrade route before distribution.
 
 The ZIP root is the runtime itself, with no enclosing folder or directory entries. Its
 paired JSON has schema=1, kind=standalone-window, platform=win-x64, and version equal to the

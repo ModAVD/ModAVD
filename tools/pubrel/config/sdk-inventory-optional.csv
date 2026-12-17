@@ -22,6 +22,7 @@
 "standalone-window","window/VCRUNTIME140.dll","独立归档必需；不是经典 SDK 输入"
 "standalone-window","window/VCRUNTIME140_1.dll","独立归档必需；不是经典 SDK 输入"
 "standalone-window","window/fishtank.exe","独立归档必需；不是经典 SDK 输入"
+"standalone-window","window/libabseil_dll.dll","独立归档必需；不是经典 SDK 输入"
 "standalone-window","window/lib/ca-bundle.pem","独立归档必需；不是经典 SDK 输入"
 "standalone-window","window/lib64/gles_swiftshader/libEGL.dll","独立归档必需；不是经典 SDK 输入"
 "standalone-window","window/lib64/gles_swiftshader/libGLES_CM.dll","独立归档必需；不是经典 SDK 输入"

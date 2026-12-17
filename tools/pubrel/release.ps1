@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 [CmdletBinding()]
 param(
     # emulator build: masN up to mas41, then 0.N (0.N.0 also taken), the version the emulator was built for

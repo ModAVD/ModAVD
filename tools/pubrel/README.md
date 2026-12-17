@@ -293,7 +293,7 @@ pwsh -NoProfile -File tools/pubrel/release-pr.ps1 -PlanFile <清单.psd1> -BodyF
   - 发版克隆里已经是加过这一版的（重跑一遍），不会重复加。`logs/patch-dirs.json` 记每个仓库这一版用哪个目录、是不是新的。
 
 `config/sdk-inventory.csv` 是审核过的包装政策：目前 SDK 文件集固定，移除 103 个文件。新 SDK 增减文件会停止，需先审核并更新政策。
-`config/sdk-inventory-optional.csv` 是可选组的清单：基础清单不变，每个组要么全有要么全没有，半套会停止。现在只有 `window` 组（经典引擎成品带了窗口程序 `fishtank.exe` 时才带）。新引擎从它自己的 ZIP 解出来，文件列表以成品的 `build-next-manifest.json` 和标记文件为准，不在这份清单里；清单里的补丁系列要和 `patches/series.json` 的 `next/` 组一致，对照构建（`stockOnly`）和没回放的组都不收。
+`config/sdk-inventory-optional.csv` 是可选组的清单：基础清单不变，每个组要么全有要么全没有，半套会停止。其中 `window` 组只指经典 SDK 根目录的 `fishtank.exe`；`standalone-window` 是成对独立归档的必需文件下限，不属于经典 SDK 输入。新引擎从它自己的 ZIP 解出来，文件列表以成品的 `build-next-manifest.json` 和标记文件为准，不在这份清单里；清单里的补丁系列要和 `patches/series.json` 的 `next/` 组一致，对照构建（`stockOnly`）和没回放的组都不收。
 其中 `resources/modavd/` 三行是我们自研的 arm64 执行桥载荷（AGPL-3.0-or-later），由 `tools/gate/stage-payload.ps1` 放进 SDK 树；
 它们在 `sdk/emulator` 下面，所以内测「只发 `sdk\emulator`」那条规矩不用改。包里的 `tools/modavd-bridge.ps1`（装 / 卸 / 核对执行桥）
 按提交从发版克隆的 `package/` 取原字节（那边 `package/** -text`，存的就是包里的字节）。0.38.1 及更早的包里还有三个 .bat 和
@@ -368,7 +368,9 @@ pwsh -NoProfile -File tools/pubrel/test-release-chain.ps1
 -WindowManifest，并仍传现有的 -NextEngine/-NextEngineManifest 和完整经典 SDK。
 不传窗口参数时沿用旧路径；不能同时使用 -WindowOnly 的 SDK 快照。组包后的双引擎都留在
 sdk/emulator，独立窗口在 window/，不再额外放一份旧的根目录 fishtank.exe。随包管理器必须含 #491。
-本步不提供窗口生产者，不切换公开发版入口；实际发放前另核旧更新器升级路线和最低版本。
+传独立归档时发布链默认挑完整经典 SDK，不挑 -w SDK。正式预检与组包暂拒收独立归档：
+其确切对应源码尚未登记进 SOURCES / modavd-src。由生产者接入配套源码和许可；
+不要跳过门槛，也不能把归档自述的提交当作源码证明。实际发放前仍需核升级路线。
 
 生产者输入 ZIP 的根就是窗口运行时，不能带顶级目录前缀或目录条目。配套 JSON 的 schema=1、
 kind=standalone-window、platform=win-x64，version 必须等于目标发版版本（无 v 前缀）。
