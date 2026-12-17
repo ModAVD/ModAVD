@@ -126,8 +126,27 @@ class Install(Workspace):
             fishtank.install(self.objs, self.root / "nowhere")
 
 
+def pe_stamped(code, stamp=0, checksum=0, debug_stamp=None):
+    """A small PE carrying `code` after its image, with the given link-time stamps; with `debug_stamp` it also gets a
+    debug directory entry (type CODEVIEW) carrying that stamp."""
+    data = bytearray(make_pe(["KERNEL32.dll"]))
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    coff, optional = pe + 4, pe + 24
+    struct.pack_into("<I", data, coff + 4, stamp)
+    struct.pack_into("<I", data, optional + 64, checksum)
+    if debug_stamp is not None:
+        section = optional + 240
+        virtual_size, virtual_address, raw_size, raw_pointer = struct.unpack_from("<IIII", data, section + 8)
+        entry = raw_pointer + virtual_size
+        struct.pack_into("<IIHHIIII", data, entry, 0, debug_stamp, 0, 0, 2, 0, 0, 0)
+        struct.pack_into("<II", data, optional + 112 + 6 * 8, virtual_address + virtual_size, 28)
+    return bytes(data) + code
+
+
 class SameDlls(Workspace):
-    """Window-only builds (build-sdk.ps1 -WindowOnly): the DLLs the new exe linked against must be the engine's."""
+    """Window-only builds (build-sdk.ps1 -WindowOnly): the DLLs the new exe linked against must be the engine's code."""
+
+    FOO, QT = pe_stamped(b"foo", 1), pe_stamped(b"qt", 1)
 
     def built(self, relative, data=b"library"):
         path = self.objs / "distribution-fishtank" / "fishtank" / relative
@@ -140,10 +159,10 @@ class SameDlls(Workspace):
         self.pe = make_pe(["KERNEL32.dll", "libfoo.dll", "Qt6CoreAndroidEmu.dll"])
         self.source(self.pe)
         # the fresh distribution keeps every DLL at its root; the engine spreads them over lib64\ and lib64\qt\lib\
-        self.built("libfoo.dll", b"foo")
-        self.built("Qt6CoreAndroidEmu.dll", b"qt")
-        self.library("lib64/libfoo.dll", b"foo")
-        self.library("lib64/qt/lib/Qt6CoreAndroidEmu.dll", b"qt")
+        self.built("libfoo.dll", self.FOO)
+        self.built("Qt6CoreAndroidEmu.dll", self.QT)
+        self.library("lib64/libfoo.dll", self.FOO)
+        self.library("lib64/qt/lib/Qt6CoreAndroidEmu.dll", self.QT)
 
     def test_identical_dlls_install(self):
         destination = fishtank.install(self.objs, self.engine, require_same_dlls=True)
@@ -151,28 +170,45 @@ class SameDlls(Workspace):
         same = fishtank.check_same_dlls(self.objs / "distribution-fishtank" / "fishtank", self.engine)
         self.assertEqual(sorted(same), ["Qt6CoreAndroidEmu.dll", "libfoo.dll"])
 
+    def test_a_relink_of_the_same_code_passes(self):
+        """Only the link-time stamps differ (COFF TimeDateStamp, CheckSum, debug directory TimeDateStamp): the same
+        code. Seen on the first real window-only build, where configuring again relinked three DLLs."""
+        self.built("libfoo.dll", pe_stamped(b"foo", 0x6762A1B0, 0x1234, debug_stamp=0x6762A1B0))
+        self.library("lib64/libfoo.dll", pe_stamped(b"foo", 0x675F0001, 0x4321, debug_stamp=0x675F0001))
+        fishtank.install(self.objs, self.engine, require_same_dlls=True)
+        self.assertEqual(fishtank.pe_identity(self.engine / "lib64/libfoo.dll"),
+                         fishtank.pe_identity(self.objs / "distribution-fishtank/fishtank/libfoo.dll"))
+        # anything else that differs is still a different DLL
+        self.library("lib64/libfoo.dll", pe_stamped(b"fo0", 0x675F0001, 0x4321, debug_stamp=0x675F0001))
+        with self.assertRaisesRegex(fishtank.FishtankError, r"libfoo\.dll"):
+            fishtank.install(self.objs, self.engine, require_same_dlls=True)
+
     def test_a_different_dll_stops_before_copying(self):
-        self.library("lib64/qt/lib/Qt6CoreAndroidEmu.dll", b"older qt")
+        self.library("lib64/qt/lib/Qt6CoreAndroidEmu.dll", pe_stamped(b"older qt", 1))
         with self.assertRaisesRegex(fishtank.FishtankError, r"Qt6CoreAndroidEmu\.dll") as caught:
             fishtank.install(self.objs, self.engine, require_same_dlls=True)
         self.assertNotIn("libfoo.dll", str(caught.exception))
         self.assertFalse((self.engine / "fishtank.exe").exists())
 
+    def test_a_dll_that_is_not_a_pe_stops(self):
+        self.library("lib64/libfoo.dll", b"not a PE")
+        with self.assertRaisesRegex(fishtank.FishtankError, "not a PE"):
+            fishtank.install(self.objs, self.engine, require_same_dlls=True)
+
     def test_a_dll_missing_from_either_side_stops(self):
         (self.objs / "distribution-fishtank" / "fishtank" / "libfoo.dll").unlink()
         with self.assertRaisesRegex(fishtank.FishtankError, "libfoo.dll"):
             fishtank.install(self.objs, self.engine, require_same_dlls=True)
-        self.built("libfoo.dll", b"foo")
+        self.built("libfoo.dll", self.FOO)
         (self.engine / "lib64/libfoo.dll").unlink()
         with self.assertRaisesRegex(fishtank.FishtankError, "libfoo.dll"):
             fishtank.install(self.objs, self.engine, require_same_dlls=True)
 
     def test_without_the_flag_only_presence_counts(self):
-        self.library("lib64/libfoo.dll", b"other")
+        self.library("lib64/libfoo.dll", pe_stamped(b"other", 1))
         fishtank.install(self.objs, self.engine)
         self.assertEqual(fishtank.main(["install", "--objs", str(self.objs), "--engine", str(self.engine),
                                         "--require-same-dlls"]), 1)
-
 
 class BuildOnlyFishtank(Workspace):
     """fishtank.py build runs the source tree's own two fishtank commands with its build environment (stand-ins)."""
