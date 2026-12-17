@@ -8285,5 +8285,19 @@
       ]
     ],
     "tree": "19e5b9767d3072ef4a1115531d8fe35da82656ea"
+  },
+  {
+    "base": "e5999e05bcf002fbb49efe65942849d55b71488a",
+    "dir": "next/qemu/17124834",
+    "head": "607dd0a2f3cdf29487f852d6e1913d73f8cadf3d",
+    "repo": "third_party/qemu",
+    "upstream": "platform/external/qemu",
+    "count": 1,
+    "platforms": [
+      [
+        "windows"
+      ]
+    ],
+    "tree": "796fe4a6b72053d2726c9e164dffee362df9e85a"
   }
 ]
