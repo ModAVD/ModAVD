@@ -3232,6 +3232,19 @@ class ReleaseChecks(unittest.TestCase):
         release.git(checkout, "revert", "--no-edit", "HEAD")
         before = release.git(checkout, "rev-parse", "HEAD")
 
+        # Reject the commit after the reverse apply has removed the candidate patches.
+        hook = root / "hooks/pre-commit"
+        hook.parent.mkdir()
+        hook.write_bytes(b"#!/bin/sh\ngit diff --cached --quiet || echo 'reject staged withdrawal' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        release.git(checkout, "config", "core.hooksPath", str(hook.parent))
+        with self.assertRaisesRegex(RuntimeError, f"restored index and worktree to {before}: .*reject staged withdrawal"):
+            prepare(rebuilt)
+        hook.unlink()
+        self.assertEqual(release.git(checkout, "rev-parse", "HEAD"), before)
+        self.assertFalse(release.changed(checkout))
+        self.assertTrue((checkout / candidate_dir).is_dir())
+
         prepare(rebuilt)
         restored = release.git(checkout, "rev-parse", "HEAD")
         self.assertEqual(release.git(checkout, "rev-parse", "HEAD^"), before)

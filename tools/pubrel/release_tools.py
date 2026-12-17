@@ -3384,8 +3384,16 @@ def reexport_candidate(args):
     if changed(repo) or git(repo, "rev-parse", "HEAD") != head:
         raise ValueError("Release worktree changed during re-export verification")
     subprocess.run([str(x) for x in apply_args], input=patch, env=STATUS_ENV, check=True)
-    run("git", "-C", repo, "commit", "-q", "-m", f"发版：撤回 {version} 上一次候选的补丁导出",
-        "--", *paths, env=STATUS_ENV)
+    try:
+        run("git", "-C", repo, "commit", "-q", "-m", f"发版：撤回 {version} 上一次候选的补丁导出",
+            "--", *paths, env=STATUS_ENV)
+    except (RuntimeError, OSError) as exc:
+        try:
+            run("git", "-C", repo, "reset", "-q", "--hard", head, env=STATUS_ENV)
+        except (RuntimeError, OSError) as reset_error:
+            raise RuntimeError(f"Failed to commit candidate withdrawal: {exc}\n"
+                               f"Reset to {head} also failed; inspect the index and worktree: {reset_error}") from reset_error
+        raise RuntimeError(f"Failed to commit candidate withdrawal; restored index and worktree to {head}: {exc}") from exc
     if git(repo, "rev-parse", "HEAD^") != head or changed(repo):
         raise ValueError("Re-export rollback commit or worktree differs from the checked state")
     print(f"Restored patch export baseline for the unpublished {version} candidate ({export[:12]}); re-exporting")

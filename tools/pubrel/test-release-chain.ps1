@@ -436,6 +436,15 @@ Write-Host '== Candidate patch re-export'
     $before = Add-Commit $Wt $old 'old candidate patch' 'old export'
     $pk = @{ data = @{ fingerprint = 'old'; worktree = '' } }
     $State = @{ stages = @{ package = $pk } }
+    Save-State
+    $savedBefore = Get-Content -LiteralPath $StatePath -Raw
+    $Python = { $global:LASTEXITCODE = 1 }
+    $PwshExe = { throw 'packager must not run after a failed re-export' }
+    Check-Throws { Invoke-Package @{} } '核对同一版重编的补丁导出失败' 'stop the chain on a nonzero re-export exit code'
+    Check (($State | ConvertTo-Json -Depth 8) -ceq $savedBefore -and
+        (Get-Content -LiteralPath $StatePath -Raw) -ceq $savedBefore -and
+        (Invoke-Git $Wt rev-parse HEAD) -ceq $before) 'failed re-export leaves memory, saved state and HEAD unchanged'
+
     $Python = {
         Check ($args[3] -ceq $Tool -and $args[4] -ceq 'reexport-candidate' -and
             $args[$args.IndexOf('--repository') + 1] -ceq $Wt -and
