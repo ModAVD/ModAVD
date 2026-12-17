@@ -367,6 +367,41 @@ Write-Host '== Resume after the release branch moves'
     Check (-not (Try-Git $Wt rev-parse -q --verify MERGE_HEAD) -and (Invoke-Git $Wt rev-parse HEAD) -ceq $before) 'no merge was left behind'
     Invoke-Git $Wt reset -q --hard
     Invoke-Git $Wt merge -q --no-edit "refs/remotes/upstream/$ReleaseBranch"
+
+    # 打包后同一行两边都改了：自动合并失败并退出，照提示手动合并再跑。
+    $before = Add-Commit $Wt 'a.txt' "prep`n" 'local preparation'
+    Done 'package' @{ fingerprint = 'fp'; output = $out; worktree = (Get-PackageWorktreeKey $false $before) }
+    $oldKey = $State.stages.package.data.worktree
+    $up = Add-Commit $Repository 'a.txt' "remote`n" 'conflicting release change'
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Check-Throws { Open-ReleaseWorktree } '可能有冲突' 'a real conflict stops the chain'
+    Check (-not (Try-Git $Wt rev-parse -q --verify MERGE_HEAD) -and (Invoke-Git $Wt rev-parse HEAD) -ceq $before) 'aborted the conflict'
+    & $GitExe -C $Wt merge -q --no-edit "refs/remotes/upstream/$ReleaseBranch"
+    Check ($LASTEXITCODE -eq 1 -and (Invoke-Git $Wt rev-parse MERGE_HEAD) -ceq $up) 'manual merge has a genuine conflict'
+    $resolved = Add-Commit $Wt 'a.txt' "resolved`n" 'resolve conflict'
+    $interrupted = Get-Content -LiteralPath $StatePath -Raw -Encoding utf8
+    Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -ceq "$resolved $before $up") 'resolution has the two intended parents'
+    $State = Get-Content -LiteralPath $StatePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    $pk = $State.stages.package
+    Write-Lf (Join-Path $Wt 'extra.txt') 'another edit'
+    Open-ReleaseWorktree
+    Check ($pk.data.worktree -ceq $oldKey -and -not (Test-PackageWorktree $pk)) 'an extra edit during manual resolution is not blessed'
+    Remove-Item -LiteralPath (Join-Path $Wt 'extra.txt')
+    Open-ReleaseWorktree
+    $State = Get-Content -LiteralPath $StatePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    $pk = $State.stages.package
+    Check ((Test-PackageWorktree $pk) -and $pk.data.repack -and $pk.data.worktree -cne $oldKey) 'a manual merge persists the new summary and forces repacking'
+    Open-ReleaseWorktree
+    Check ((Test-PackageWorktree $pk) -and (Invoke-Git $Wt rev-parse HEAD) -ceq $resolved) 'rerun accepts the resolution without merging again'
+
+    # 同一个冲突，但上游在手动解决的这段时间又前进了：先续接解冲突的提交，再并入新来的提交。
+    $State = $interrupted | ConvertFrom-Json -AsHashtable
+    $next = Add-Commit $Repository 'later.txt' 'next' 'upstream advances during conflict resolution'
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
+    Open-ReleaseWorktree
+    $pk = $State.stages.package
+    Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -cmatch "^[0-9a-f]{40} $resolved $next$" -and
+        (Test-PackageWorktree $pk) -and $pk.data.repack -and -not $pk.data.conflictedUpstream) 'merged the next upstream after accepting the manual resolution'
 }
 
 # ================= 包做完停下以后换了 -KeepIncoming：旧包留下的 incoming/ 删除不能跟着提交
@@ -650,8 +685,8 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         if ($args[0] -eq 'issue') { return @{ state = 'OPEN'; title = 'fix' } }
         if ($args[0] -ne 'pr' -or $args[-1] -ne 'body') { throw "unexpected gh $args" }
         switch ($args[2]) {
-            '549' { @{ body = "See ModAVD/ModAVD#537`r`nRefs ModAVD/ModAVD#483`r`nRefs ModAVD/ModAVD#538" } }
-            '563' { @{ body = "Refs ModAVD/ModAVD#535`nRefs ModAVD/ModAVD#5370`nRefs ModAVD/ModAVD#538" } }
+            '549' { @{ body = "See ModAVD/ModAVD#537`r`n- Refs ModAVD/ModAVD#483、ModAVD/ModAVD#538（补丁）" } }
+            '563' { @{ body = "修复：Refs: ModAVD/ModAVD#535, ModAVD/ModAVD#5370; see ModAVD/ModAVD#537`nRefs ModAVD/ModAVD#538" } }
             default { throw "unexpected PR body $args" }
         }
     }
@@ -664,7 +699,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         } elseif ($args[1] -match '/pulls/(\d+)/files$' -and $args -contains '--paginate') {
             switch ($Matches[1]) {
                 '533' { '["incoming/windows-keymap-tap-hints/0001.patch","changelog.d/483-tap-sequence-hints.fix.md"]' }
-                '549' { '["incoming/windows-keymap-sequence-drag/0001.patch","changelog.d/483-sequence-drag.fix.md"]' }
+                '549' { '["incoming/windows-keymap-sequence-drag/0001.patch","changelog.d/483-sequence-drag.fix.md","docs/input.md"]' }
                 '563' { '["incoming/windows-socket-inheritance/0003.patch","package/tests/test-bridge-sync.ps1"]' }
                 '564' { '["incoming/windows-socket-inheritance/0004.patch"]'; '["package/modavd-bridge.ps1"]' }
                 '566' { '["changelog.d/note.fix.md"]' }
@@ -672,6 +707,8 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
             }
         } else { throw "unexpected gh $args" }
     }
+    Check (((Get-IncomingPr 'ModAVD/ModAVD' 549).refs -join ',') -ceq '483,538') 'Refs in a bullet, two targets and trailing text'
+    Check (((Get-IncomingPr 'ModAVD/ModAVD' 563).refs -join ',') -ceq '535,5370,538') 'inline Refs and a standalone line, not incidental mentions'
     $got = Find-Issues @()
     Check ($got[0].Kind -eq 'hold' -and -not $got[0].Prs -and $got[0].Note -match 'incoming/windows-keymap-sequence-drag') '#483: held #549 outweighs shipped #533 and Manager #382, ignoring notes-only #566'
     Check ($got[1].Kind -eq 'hold' -and -not $got[1].Prs -and $got[1].Note -match 'incoming/windows-socket-inheritance') '#535: held #563 outweighs Manager #386'

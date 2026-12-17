@@ -3725,13 +3725,35 @@ class ReleaseChecks(unittest.TestCase):
         tests = [f"incoming/{socket}/0003-retry.patch", "package/tests/test-bridge-sync.ps1"]
         self.assertEqual(release.kept_topics(tests, keep), [socket])
         self.assertEqual(release.kept_topics([patch, *tests], keep), keep)
+        for extra in ["docs/guide.md", "README.en.md", ".github/workflows/check.yml", "scripts/test_repo_checks.py",
+                      "assets/screenshot.png", "tests/check.py", "incoming/README.md"]:
+            self.assertEqual(release.kept_topics([patch, extra], keep), [drag], extra)
+        self.assertEqual(release.kept_topics(["docs/guide.md"], keep), [])
         self.assertEqual(release.kept_topics(tests, []), [])
         self.assertEqual(release.kept_topics(["changelog.d/x.fix.md", tests[1]], keep), [])
         for other in ["incoming/windows-keymap-sequence-drag-extra/x.patch", "package/modavd-bridge.ps1",
-                      "package/LICENSE", "bridge/src/x.c", "prefetch/src/prefetch.c"]:
+                      "package/LICENSE", "bridge/src/x.c", "prefetch/src/prefetch.c", "bridge/README.md",
+                      "tools/pubrel/config/own-sources-NOTICE.txt", "docs-extra/guide.md"]:
             self.assertEqual(release.kept_topics([patch, other], keep), [], other)
         with mock.patch.object(release, "PACKAGE_TOOLS", [tests[1].removeprefix("package/")]):
             self.assertEqual(release.kept_topics(tests, keep), [])
+
+    def test_keep_incoming_renamed_fragment(self):
+        pub = self.folder() / "pub"
+        self.commit_files(pub, {"changelog.d/README.md": b"notes"}, "v0.51.1")
+        self.commit_files(pub, {"incoming/drag/0001.patch": b"drag", "changelog.d/drag.fix.md": "拖动\nDrag".encode()},
+                          message="拖动 (#549)")
+        self.commit_files(pub, {"changelog.d/drag.fix.md": "拖动\nDrag a tap".encode()}, message="改措辞")
+        renamed = "keymap.fix.md"
+        (pub / "changelog.d/drag.fix.md").rename(pub / "changelog.d" / renamed)
+        self.commit_files(pub, {}, message="只改文件名 (#550)")
+        held = set()
+        self.assertEqual(release.new_fragments(pub, "HEAD", "", "0.52.0", keep_incoming=["drag"], auto_held=held),
+                         ([], "v0.51.1"))
+        self.assertEqual(held, {renamed})
+        # Shipping the topic later should credit the original PR, not the rename.
+        self.assertEqual(release.new_fragments(pub, "HEAD", "", "0.52.0"),
+                         ([("修复", "拖动 (#549)", "Drag a tap (#549)")], "v0.51.1"))
 
     def test_keep_incoming_changelog(self):
         root = self.folder()
@@ -4744,6 +4766,41 @@ Invoke-Git $Wt add -- tools/example
         check("release_ci.py", *keep)
         (wt / "tools/pubrel/release_ci.py").write_bytes(tools["tools/pubrel/release_ci.py"])
         check("没有 LauncherApk", *keep)
+
+    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
+    def test_keep_incoming_preflight_uses_fetched_base(self):
+        root = self.folder()
+        upstream, repo, work = root / "upstream", root / "repo", root / "work"
+        # Run the real chain with a stub launcher check. All fetches go to this local remote.
+        here = root / "tools/pubrel"
+        here.mkdir(parents=True)
+        shutil.copy(HERE.parent / "local.ps1", here.parent)
+        shutil.copy(HERE / "release-chain.ps1", here)
+        (here / "release_tools.py").write_text('print(\'{"version":"1","commit":"0123456789ab"}\')\n')
+        apk = root / "launcher.apk"
+        apk.write_bytes(b"fixture")
+        env = {**self.chain_env(root), "GIT_ALLOW_PROTOCOL": "file"}
+        args = ["-Build", "0.51", "-Version", "0.52.0", "-WorkRoot", str(work), "-Repository", str(repo),
+                "-DryRun", "-KeepIncoming", "drag", "-Python", sys.executable, "-ManagerRepo", str(repo),
+                "-ExtrasRepo", str(repo), "-ImeRepo", str(repo), "-KernelsuRepo", str(repo),
+                "-LauncherApk", str(apk), "-LauncherRepo", str(repo), "-InstallerApk", str(apk), "-InstallerRepo", str(repo)]
+        collector = "tools/pubrel/collect-changelog.ps1"
+        old = b"param([string]$Build)\n"
+        self.commit_files(upstream, {collector: old})
+        release.git(upstream, "checkout", "-qb", "release/0.52")
+        release.git(root, "clone", "-q", "-o", "upstream", upstream, repo)
+        current = {f"tools/pubrel/{f}": (HERE / f).read_bytes() for f in
+                   ("collect-changelog.ps1", "release.ps1", "release_tools.py", "release_ci.py")}
+        # Stale and unsupported -> updated and supported: advance to the next check (no tags).
+        # The reverse must still stop before touching any component.
+        for change, expected in [(current, "里没有比 0.52.0 小的发布 tag"), ({collector: old}, "不支持 -KeepIncoming")]:
+            self.commit_files(upstream, change)
+            code, out = self.run_script(root, env, here / "release-chain.ps1", *args)
+            self.assertNotEqual(code, 0, out)
+            self.assertIn(squash(expected), out, out)
+            self.assertNotIn(squash("1. 组件"), out, out)
+            self.assertEqual(release.git(repo, "rev-parse", "upstream/release/0.52"), release.git(upstream, "rev-parse", "HEAD"))
+            self.assertFalse((work / "chain-state.json").exists())
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_dry_run_stops_at_the_launcher_before_anything_else(self):
