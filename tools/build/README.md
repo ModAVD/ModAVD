@@ -46,26 +46,82 @@
 
 `window.xml` 从 `manifest-0.53.0.xml` 来，去掉了经典引擎本体才用的 jdk、deqp、adt-infra、archive、mesa3d、mesa、mesa-deps、tools/emulator、system-images；`external/qemu` 的 CMake 配置要整棵树，配置阶段读到的小项目都留着。qemu、gfxstream、crashpad 直接取组织源码仓库 [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu)、[ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream)、[ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) 的 `release/0.53`，已经按 `patches/` 回放好，不用自己回放。
 
-在已经允许普通进程创建 NTFS 符号链接的 Windows 开发人员模式环境下，打开 PowerShell 7。从包含 `ModAVD` 克隆的上一级短路径目录执行下列命令，`window-src` 必须还不存在。Git 在 `core.symlinks=false` 时会把 `clang-cl.exe` 等别名写成文本，CMake 会过不了编译器探测；这里的设置只作用于子 PowerShell 和其启动的 Git 进程，包含 `repo sync` 与稀疏检出，不写全局或仓库设置。链接检查不通过就停。
+先确认 [Git ≥ 2.31](https://git-scm.com/docs/git-config/2.31.0#Documentation/git-config.txt-GITCONFIGCOUNT) 和 [PowerShell ≥ 7.2](https://learn.microsoft.com/en-us/powershell/scripting/whats-new/what-s-new-in-powershell-72)：`git --version` 和 `$PSVersionTable.PSVersion` 可查看。脚本也会在开始下载前检查两者。前者提供 `GIT_CONFIG_COUNT`，后者内置带 `ResolveLinkTarget()` 的 .NET 6。
+
+在已经允许普通进程创建 NTFS 符号链接的 Windows 开发人员模式环境下，从包含 `ModAVD` 克隆的上一级短路径目录执行。Git 在 `core.symlinks=false` 时会把 `clang-cl.exe` 等别名写成文本，配置会失败；以下设置只作用于子 PowerShell 和它启动的 Git 进程。首次使用 `$mode = 'new'`，这会新建 `window-src`。若刚才在用同一清单的 `window-src` 里因 `repohooks` 的旧 `emu-main-dev` 提示同步失败，把 `$mode` 改成 `'resume'` 后在同一上级目录重跑；不重新初始化、不删源码。
 
 ```powershell
+$mode = 'new'
 $modavd = (Resolve-Path -LiteralPath '.\ModAVD' -ErrorAction Stop).Path
-$src = (New-Item -ItemType Directory -Path '.\window-src' -ErrorAction Stop).FullName
+$src = Join-Path $PWD.Path 'window-src'
 
 pwsh -NoProfile -Command {
-    param([string]$src, [string]$modavd)
+    param([string]$src, [string]$modavd, [ValidateSet('new','resume')][string]$mode)
     $ErrorActionPreference = 'Stop'
-    Set-Location -LiteralPath $src
+    if ($PSVersionTable.PSVersion -lt [version]'7.2') {
+        throw 'PowerShell 7.2 or newer is required'
+    }
+    $gitOutput = git --version
+    $gitVersion = [regex]::Match([string]$gitOutput, '^git version (\d+\.\d+(?:\.\d+)?)')
+    if ($LASTEXITCODE -ne 0 -or -not $gitVersion.Success -or
+        [version]$gitVersion.Groups[1].Value -lt [version]'2.31') {
+        throw 'Git 2.31 or newer is required'
+    }
 
-    $n = [int]($env:GIT_CONFIG_COUNT ?? '0')
+    $n = [int]$env:GIT_CONFIG_COUNT
     Set-Item "Env:GIT_CONFIG_KEY_$n" 'core.symlinks'
     Set-Item "Env:GIT_CONFIG_VALUE_$n" 'true'
     $env:GIT_CONFIG_COUNT = ($n + 1).ToString()
 
-    repo init -u https://github.com/ModAVD/ModAVD -b main -m manifests/window.xml --depth=1
-    if ($LASTEXITCODE -ne 0) { throw 'repo init failed' }
+    if ($mode -eq 'new') { New-Item -ItemType Directory -Path $src | Out-Null }
+    Set-Location -LiteralPath $src
+    if ($mode -eq 'new') {
+        repo init -u https://github.com/ModAVD/ModAVD -b main -m manifests/window.xml --depth=1
+        if ($LASTEXITCODE -ne 0) { throw 'repo init failed' }
+    }
+    if (-not (Test-Path -LiteralPath '.repo/manifest.xml' -PathType Leaf)) {
+        throw 'Resume requires the same initialized window checkout'
+    }
+
+    [xml]$manifest = Get-Content -LiteralPath '.repo/manifests/manifests/window.xml' -Raw
+    $projects = @($manifest.SelectNodes('/manifest/project'))
+    $pin = 'ee593394dd36395f0f9433b738abf1859e92193d'
+    $hooks = @($projects | Where-Object { $_.GetAttribute('name') -eq 'platform/tools/repohooks' })
+    if ($projects.Count -ne 53 -or $hooks.Count -ne 1 -or $hooks[0].GetAttribute('revision') -ne $pin) {
+        throw 'The window manifest no longer matches this recovery procedure'
+    }
+    $store = Join-Path $src '.repo/project-objects/platform/tools/repohooks.git'
+    if (-not (Test-Path -LiteralPath $store)) {
+        git init --bare $store
+        if ($LASTEXITCODE -ne 0) { throw 'repohooks object-store initialization failed' }
+    }
+    $have = git --git-dir $store rev-parse --verify --quiet "$pin^{commit}"
+    if ($LASTEXITCODE -ne 0 -or $have -ne $pin) {
+        git --git-dir $store fetch --depth=1 --no-tags https://android.googlesource.com/platform/tools/repohooks $pin
+        if ($LASTEXITCODE -ne 0) { throw 'Pinned repohooks fetch failed' }
+        $fetched = git --git-dir $store rev-parse --verify 'FETCH_HEAD^{commit}'
+        if ($LASTEXITCODE -ne 0 -or $fetched -ne $pin) { throw 'Unexpected repohooks commit' }
+    }
+
     repo sync -c -j4 --no-tags --no-clone-bundle
-    if ($LASTEXITCODE -ne 0) { throw 'repo sync failed' }
+    if ($LASTEXITCODE -ne 0) { throw 'repo sync failed; keep the directory and inspect the failing project' }
+    foreach ($p in $projects) {
+        $path = $p.GetAttribute('path')
+        if (-not $path) { $path = $p.GetAttribute('name') }
+        if (-not (Test-Path -LiteralPath (Join-Path $path '.git'))) { throw "Missing checkout: $path" }
+        $rev = $p.GetAttribute('revision')
+        if ($rev -match '^[0-9a-f]{40}$') {
+            $expected = $rev
+        } elseif ($p.GetAttribute('remote') -eq 'modavd' -and $rev -eq 'release/0.53') {
+            $expected = git -C $path rev-parse --verify "refs/remotes/modavd/$rev^{commit}"
+            if ($LASTEXITCODE -ne 0) { throw "Missing fetched release ref: $path" }
+        } else {
+            throw "Unexpected manifest revision: $path"
+        }
+        $head = git -C $path rev-parse --verify HEAD
+        if ($LASTEXITCODE -ne 0 -or $head -ne $expected) { throw "HEAD mismatch: $path" }
+    }
+    Write-Host "Verified $($projects.Count) project HEADs"
     & "$modavd/tools/build/window-sparse.ps1" -Root $src
 
     $clang = (Get-Content 'external/qemu/android/build/toolchains.json' -Raw | ConvertFrom-Json).clang
@@ -76,11 +132,11 @@ pwsh -NoProfile -Command {
             throw "$exe is not a native symlink to an existing tool"
         }
     }
-} -args @($src, $modavd)
+} -args @($src, $modavd, $mode)
 if ($LASTEXITCODE -ne 0) { throw 'Window checkout failed; stop before configuring' }
 ```
 
-实测清单里的 `platform/tools/repohooks` 有一个失效的旧分支提示：在该次新检出的项目对象库内，从官方源补取清单锁定的同一提交，再同步并核对 53 项的 HEAD；没有换分支或清单。遇到同样的同步错误，先核回锁定提交，再继续配置。
+只从官方项目取 [清单的 repohooks 锁定提交](https://android.googlesource.com/platform/tools/repohooks/+/ee593394dd36395f0f9433b738abf1859e92193d)，不是取分支最新提交。随后重新同步并核对 53 个工作区的 HEAD（逐项比清单 SHA，三个组织项目比本次同步取到的 `release/0.53` 引用），包含 Windows 专用的五项。全部匹配才会稀疏检出；别的项目同步失败不要跳过。
 
 `window-sparse.ps1` 只改这三个项目自己的稀疏检出设置（git 非 cone 模式），`repo sync` 之后还在：
 
@@ -97,7 +153,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Window checkout failed; stop before configurin
 - Visual Studio 2022 Build Tools（`toolchains.json` 要求 17 以上）：「使用 C++ 的桌面开发」，含 MSVC v143（0.53.0 用的是 14.44）、C++ ATL（链接要 `atls.lib`）；DIA SDK 随 Build Tools 带。
 - Windows SDK 10.0.26100。
 - Python 3.12（`cmake.py` 和 CMake 用 PATH 里的；`build-sdk.ps1` 按 `-Python`、`MODAVD_PYTHON`、本机配置 `Python` 找）。
-- Git 2.27 以上（`sparse-checkout`）、repo、PowerShell 7。
+- Git 2.31 以上、repo、PowerShell 7.2 以上。
 - 编译器 clang（`clang-r596125`）、CMake、ninja 都在源码树的 `prebuilts\` 里，不用另装。
 - 底子 SDK：维护者用 `<EmuSrc>\sdk-0.53.0`（带 `build-info.json`）。只想自己编来试的开发者，用装好的 ModAVD 0.53.0 及以后版本根目录下的 `sdk\emulator` 做运行环境（见下）。
 

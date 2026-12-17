@@ -46,26 +46,82 @@ All 20 of the EXE’s direct non-system DLL imports were present in the install 
 
 `window.xml` derives from `manifest-0.53.0.xml` without what only the classic engine itself uses: jdk, deqp, adt-infra, archive, mesa3d, mesa, mesa-deps, tools/emulator and system-images. The CMake configuration of `external/qemu` needs the whole tree, so the small projects it reads stay. qemu, gfxstream and crashpad come straight from the organisation's source repositories [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu), [ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream) and [ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) at `release/0.53`, already replayed from `patches/`.
 
-Use PowerShell 7 on NTFS where Windows Developer Mode already allows the current user to create native symbolic links. Run this from a short parent directory that contains a `ModAVD` clone and no `window-src` directory yet. With `core.symlinks=false`, Git writes aliases such as `clang-cl.exe` as text and CMake’s compiler check fails. The override applies only to the child PowerShell and its Git processes, including sync and sparse checkout; it does not change global or repository Git configuration. Stop if the link check fails.
+Before downloading, check for [Git ≥ 2.31](https://git-scm.com/docs/git-config/2.31.0#Documentation/git-config.txt-GITCONFIGCOUNT) and [PowerShell ≥ 7.2](https://learn.microsoft.com/en-us/powershell/scripting/whats-new/what-s-new-in-powershell-72) with `git --version` and `$PSVersionTable.PSVersion`. The script also checks both versions before any download. Git supplies `GIT_CONFIG_COUNT`; PowerShell supplies the .NET runtime with `ResolveLinkTarget()`.
+
+Use a Windows Developer Mode environment where the current user can already create native NTFS symlinks. Run from a short parent directory containing the `ModAVD` clone. With `core.symlinks=false`, Git writes aliases such as `clang-cl.exe` as text and configuration fails. The override below applies only to the child PowerShell and its Git processes. On the first run, leave `$mode = 'new'` to create `window-src`. If sync failed in that same `window-src` checkout because of the stale `emu-main-dev` hint for `repohooks`, change `$mode` to `'resume'` and rerun from the same parent. Do not initialize again or delete the source.
 
 ```powershell
+$mode = 'new'
 $modavd = (Resolve-Path -LiteralPath '.\ModAVD' -ErrorAction Stop).Path
-$src = (New-Item -ItemType Directory -Path '.\window-src' -ErrorAction Stop).FullName
+$src = Join-Path $PWD.Path 'window-src'
 
 pwsh -NoProfile -Command {
-    param([string]$src, [string]$modavd)
+    param([string]$src, [string]$modavd, [ValidateSet('new','resume')][string]$mode)
     $ErrorActionPreference = 'Stop'
-    Set-Location -LiteralPath $src
+    if ($PSVersionTable.PSVersion -lt [version]'7.2') {
+        throw 'PowerShell 7.2 or newer is required'
+    }
+    $gitOutput = git --version
+    $gitVersion = [regex]::Match([string]$gitOutput, '^git version (\d+\.\d+(?:\.\d+)?)')
+    if ($LASTEXITCODE -ne 0 -or -not $gitVersion.Success -or
+        [version]$gitVersion.Groups[1].Value -lt [version]'2.31') {
+        throw 'Git 2.31 or newer is required'
+    }
 
-    $n = [int]($env:GIT_CONFIG_COUNT ?? '0')
+    $n = [int]$env:GIT_CONFIG_COUNT
     Set-Item "Env:GIT_CONFIG_KEY_$n" 'core.symlinks'
     Set-Item "Env:GIT_CONFIG_VALUE_$n" 'true'
     $env:GIT_CONFIG_COUNT = ($n + 1).ToString()
 
-    repo init -u https://github.com/ModAVD/ModAVD -b main -m manifests/window.xml --depth=1
-    if ($LASTEXITCODE -ne 0) { throw 'repo init failed' }
+    if ($mode -eq 'new') { New-Item -ItemType Directory -Path $src | Out-Null }
+    Set-Location -LiteralPath $src
+    if ($mode -eq 'new') {
+        repo init -u https://github.com/ModAVD/ModAVD -b main -m manifests/window.xml --depth=1
+        if ($LASTEXITCODE -ne 0) { throw 'repo init failed' }
+    }
+    if (-not (Test-Path -LiteralPath '.repo/manifest.xml' -PathType Leaf)) {
+        throw 'Resume requires the same initialized window checkout'
+    }
+
+    [xml]$manifest = Get-Content -LiteralPath '.repo/manifests/manifests/window.xml' -Raw
+    $projects = @($manifest.SelectNodes('/manifest/project'))
+    $pin = 'ee593394dd36395f0f9433b738abf1859e92193d'
+    $hooks = @($projects | Where-Object { $_.GetAttribute('name') -eq 'platform/tools/repohooks' })
+    if ($projects.Count -ne 53 -or $hooks.Count -ne 1 -or $hooks[0].GetAttribute('revision') -ne $pin) {
+        throw 'The window manifest no longer matches this recovery procedure'
+    }
+    $store = Join-Path $src '.repo/project-objects/platform/tools/repohooks.git'
+    if (-not (Test-Path -LiteralPath $store)) {
+        git init --bare $store
+        if ($LASTEXITCODE -ne 0) { throw 'repohooks object-store initialization failed' }
+    }
+    $have = git --git-dir $store rev-parse --verify --quiet "$pin^{commit}"
+    if ($LASTEXITCODE -ne 0 -or $have -ne $pin) {
+        git --git-dir $store fetch --depth=1 --no-tags https://android.googlesource.com/platform/tools/repohooks $pin
+        if ($LASTEXITCODE -ne 0) { throw 'Pinned repohooks fetch failed' }
+        $fetched = git --git-dir $store rev-parse --verify 'FETCH_HEAD^{commit}'
+        if ($LASTEXITCODE -ne 0 -or $fetched -ne $pin) { throw 'Unexpected repohooks commit' }
+    }
+
     repo sync -c -j4 --no-tags --no-clone-bundle
-    if ($LASTEXITCODE -ne 0) { throw 'repo sync failed' }
+    if ($LASTEXITCODE -ne 0) { throw 'repo sync failed; keep the directory and inspect the failing project' }
+    foreach ($p in $projects) {
+        $path = $p.GetAttribute('path')
+        if (-not $path) { $path = $p.GetAttribute('name') }
+        if (-not (Test-Path -LiteralPath (Join-Path $path '.git'))) { throw "Missing checkout: $path" }
+        $rev = $p.GetAttribute('revision')
+        if ($rev -match '^[0-9a-f]{40}$') {
+            $expected = $rev
+        } elseif ($p.GetAttribute('remote') -eq 'modavd' -and $rev -eq 'release/0.53') {
+            $expected = git -C $path rev-parse --verify "refs/remotes/modavd/$rev^{commit}"
+            if ($LASTEXITCODE -ne 0) { throw "Missing fetched release ref: $path" }
+        } else {
+            throw "Unexpected manifest revision: $path"
+        }
+        $head = git -C $path rev-parse --verify HEAD
+        if ($LASTEXITCODE -ne 0 -or $head -ne $expected) { throw "HEAD mismatch: $path" }
+    }
+    Write-Host "Verified $($projects.Count) project HEADs"
     & "$modavd/tools/build/window-sparse.ps1" -Root $src
 
     $clang = (Get-Content 'external/qemu/android/build/toolchains.json' -Raw | ConvertFrom-Json).clang
@@ -76,11 +132,11 @@ pwsh -NoProfile -Command {
             throw "$exe is not a native symlink to an existing tool"
         }
     }
-} -args @($src, $modavd)
+} -args @($src, $modavd, $mode)
 if ($LASTEXITCODE -ne 0) { throw 'Window checkout failed; stop before configuring' }
 ```
 
-The measured manifest had a stale branch hint for `platform/tools/repohooks`. The test fetched the same manifest-pinned commit from the official source into that project's new object store, then synced and checked all 53 HEADs without changing the branch or manifest. If you hit the same sync failure, check the pinned commit before configuring.
+This fetches only the [manifest-pinned repohooks commit](https://android.googlesource.com/platform/tools/repohooks/+/ee593394dd36395f0f9433b738abf1859e92193d) from the official project, not the tip of a branch. It then syncs again and checks all 53 checkout HEADs, including the five Windows-only projects: pinned SHAs against the manifest and the three organization projects against the `release/0.53` refs fetched for this sync. Sparse checkout only runs after all match. Stop if another project fails to sync.
 
 `window-sparse.ps1` only changes the sparse checkout settings of those three projects (git non-cone patterns); they survive `repo sync`:
 
@@ -97,7 +153,7 @@ An existing full checkout can become a slim one in place: remove the projects ab
 - Visual Studio 2022 Build Tools (`toolchains.json` wants 17 or later): "Desktop development with C++" with MSVC v143 (0.53.0 used 14.44) and C++ ATL (linking needs `atls.lib`); the DIA SDK comes with the Build Tools.
 - Windows SDK 10.0.26100.
 - Python 3.12 (`cmake.py` and CMake use the one on PATH; `build-sdk.ps1` looks at `-Python`, `MODAVD_PYTHON` and the local config `Python`).
-- Git 2.27 or later (`sparse-checkout`), repo, PowerShell 7.
+- Git 2.31 or later, repo, and PowerShell 7.2 or later.
 - The compiler clang (`clang-r596125`), CMake and ninja are in the tree's `prebuilts\`; nothing else to install.
 - A base SDK: maintainers use `<EmuSrc>\sdk-0.53.0` (with `build-info.json`). Developers who only want to build and try it use `sdk\emulator` of an installed ModAVD 0.53.0 or later as the run-time environment (below).
 
