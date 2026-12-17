@@ -1,0 +1,193 @@
+From 3e8e2ac1b1c02623c1535d4f49acdfc241125db5 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 12:31:36 +0100
+Subject: [PATCH] =?UTF-8?q?file-win32:=20=E8=AE=A9=E6=A8=A1=E6=8B=9F?=
+ =?UTF-8?q?=E5=99=A8=E5=9C=A8=E4=B8=AD=E6=96=87=E4=B8=B4=E6=97=B6=E7=9B=AE?=
+ =?UTF-8?q?=E5=BD=95=E4=B8=8B=E4=B9=9F=E8=83=BD=E6=8E=A2=E6=B5=8B=20adb?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Windows 的 mkstemp 兼容实现把 UTF-8 目录当成系统代码页。
+在 QEMU 侧用 CreateFileW 独占建文件，关掉句柄才重定向；
+沿用现有的宽字符读取，退出时用 android_unlink 清理。
+相邻的 TempFile 也直接按最终后缀建文件，不再用 ANSI 路径改名。
+非 Windows 仍沿用原来的实现。
+
+Refs ModAVD/ModAVD#648
+
+Change-Id: Icecd653977c6ac9cf43b7faa5261873876d71593
+---
+ .../android/base/system/System.cpp            | 15 ++++++++
+ .../android/utils/file_io.cpp                 | 35 +++++++++++++++++++
+ .../android-emu-base/android/utils/tempfile.c | 33 ++++-------------
+ .../android-emu-base/android/utils/tempfile.h |  6 ++++
+ 4 files changed, 62 insertions(+), 27 deletions(-)
+
+diff --git a/android/android-emu-base/android/base/system/System.cpp b/android/android-emu-base/android/base/system/System.cpp
+index 3b2e35310..5b82b8ac0 100755
+--- a/android/android-emu-base/android/base/system/System.cpp
++++ b/android/android-emu-base/android/base/system/System.cpp
+@@ -1925,6 +1925,20 @@ public:
+             const std::vector<std::string>& commandLine,
+             System::Duration timeoutMs = kInfinite,
+             System::ProcessExitCode* outExitCode = nullptr) override {
++#ifdef _WIN32
++        // The Windows mkstemp shim interprets UTF-8 as the active ANSI code
++        // page. Use a wide exclusive create and wide cleanup on every exit.
++        auto tmpFile = makeCustomScopedPtr(
++                tempfile_create_win32_path("runCommand_", nullptr),
++                [](char* path) {
++                    android_unlink(path);
++                    free(path);
++                });
++        if (!tmpFile) {
++            return {};
++        }
++        const std::string temp_file_path(tmpFile.get());
++#else
+         std::string tmp_dir = getTempDir();
+ 
+         // Get temporary file path
+@@ -1945,6 +1959,7 @@ public:
+         auto tmpFileDeleter = base::makeCustomScopedPtr(
+                /* std::string* */ &temp_file_path,
+                /* T? */ [](const std::string* name) { remove(name->c_str()); });
++#endif
+ 
+         if (!runCommand(commandLine,
+                         RunOptions::WaitForCompletion |
+diff --git a/android/android-emu-base/android/utils/file_io.cpp b/android/android-emu-base/android/utils/file_io.cpp
+index c1c6ac7a9..e000d2ef4 100644
+--- a/android/android-emu-base/android/utils/file_io.cpp
++++ b/android/android-emu-base/android/utils/file_io.cpp
+@@ -26,6 +26,10 @@
+ #endif
+ 
+ #ifdef _WIN32
++#include "aemu/base/Uuid.h"
++#include "aemu/base/files/ScopedFileHandle.h"
++#include "android/base/system/System.h"
++#include "android/utils/tempfile.h"
+ #include <direct.h>
+ #include <windows.h>
+ #include <share.h>
+@@ -87,6 +91,37 @@ int android_open_with_mode(const char* path, int flags, mode_t mode) {
+ }
+ 
+ #ifdef _WIN32
++char* tempfile_create_win32_path(const char* prefix, const char* suffix) {
++    const auto dir = android::base::System::get()->getTempDir();
++    if (dir.empty() || !prefix || strpbrk(prefix, "/\\:") ||
++        (suffix && strpbrk(suffix, "/\\:"))) {
++        return nullptr;
++    }
++
++    // Keep names short for hosts without long-path support. CREATE_NEW, not
++    // the random component, guarantees we never truncate an existing file.
++    for (int attempt = 0; attempt < 16; ++attempt) {
++        const auto id = android::base::Uuid::generate().toString().substr(0, 8);
++        const auto path = PathUtils::join(dir, prefix + id + (suffix ? suffix : ""));
++        ScopedCPtr<char> result(_strdup(path.c_str()));
++        if (!result) {
++            return nullptr;
++        }
++        Win32UnicodeString wide(path);
++        android::base::ScopedFileHandle file(CreateFileW(
++                wide.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
++                FILE_ATTRIBUTE_NORMAL, nullptr));
++        if (file.valid()) {
++            // Close before the caller reopens the file for redirection.
++            return result.release();
++        }
++        if (GetLastError() != ERROR_FILE_EXISTS) {
++            break;
++        }
++    }
++    return nullptr;
++}
++
+ int android_stat(const char* path, struct _stati64* buf) {
+   return _wstati64(Win32UnicodeString(path).c_str(),buf);
+ }
+diff --git a/android/android-emu-base/android/utils/tempfile.c b/android/android-emu-base/android/utils/tempfile.c
+index 85e59b76b..1e71556ad 100644
+--- a/android/android-emu-base/android/utils/tempfile.c
++++ b/android/android-emu-base/android/utils/tempfile.c
+@@ -68,31 +68,11 @@ tempfile_create_with_ext( const char* ext )
+     const char*  tempname = NULL;
+ 
+ #ifdef _WIN32
+-    char  temp_namebuff[MAX_PATH];
+-    char  temp_dir[MAX_PATH];
+-    char  *p = temp_dir, *end = p + sizeof(temp_dir);
+-    UINT  retval;
+-
+-    p = bufprint_temp_dir( p, end );
+-    if (p >= end) {
+-        D( "TEMP directory path is too long" );
++    char* path = tempfile_create_win32_path("TMP", ext ? ext : ".tmp");
++    if (!path) {
+         return NULL;
+     }
+-
+-    retval = GetTempFileName(temp_dir, "TMP", 0, temp_namebuff);
+-    if (retval == 0) {
+-        D( "can't create temporary file in '%s'", temp_dir );
+-        return NULL;
+-    }
+-    if (ext) {
+-        char  temp_oldnamebuff[MAX_PATH];
+-
+-        strcpy(temp_oldnamebuff, temp_namebuff);
+-        strncat(temp_namebuff, ext, strlen(ext));
+-        MoveFileEx(temp_oldnamebuff, temp_namebuff, MOVEFILE_REPLACE_EXISTING);
+-    }
+-
+-    tempname = temp_namebuff;
++    tempname = path;
+ #else
+ #define  TEMPLATE  "/tmp/.android-emulator-XXXXXX"
+     int   tempfd = -1;
+@@ -125,6 +105,9 @@ tempfile_create_with_ext( const char* ext )
+     if (!tempfile) {
+         android_unlink(tempname);
+     }
++#ifdef _WIN32
++    free(path);
++#endif
+     return tempfile;
+ }
+ 
+@@ -161,11 +144,7 @@ tempfile_path(TempFile*  temp)
+ void
+ tempfile_close(TempFile*  tempfile)
+ {
+-#ifdef _WIN32
+-    DeleteFile(tempfile->name);
+-#else
+     android_unlink(tempfile->name);
+-#endif
+ }
+ 
+ void tempfile_unref_and_close(const char* filename) {
+diff --git a/android/android-emu-base/android/utils/tempfile.h b/android/android-emu-base/android/utils/tempfile.h
+index c4930d006..cc11db5bc 100644
+--- a/android/android-emu-base/android/utils/tempfile.h
++++ b/android/android-emu-base/android/utils/tempfile.h
+@@ -32,6 +32,12 @@ ANDROID_BEGIN_HEADER
+ 
+ typedef struct TempFile   TempFile;
+ 
++#ifdef _WIN32
++// Reserve a unique file exclusively. The caller owns the returned UTF-8
++// path (free it) and must remove the file; it is not registered for atexit.
++char* tempfile_create_win32_path(const char* prefix, const char* suffix);
++#endif
++
+ extern  TempFile*    tempfile_create( );
+ extern  TempFile*    tempfile_create_with_ext( const char* ext );
+ // Register an owned path for exit cleanup without creating or opening a file.
+-- 
+2.54.0.windows.1
+
