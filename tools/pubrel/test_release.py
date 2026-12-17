@@ -774,6 +774,66 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reserved"):
             release.next_engine_info(archive, manifest, "0.50.0")
 
+    def next_bridge_fixture(self):
+        root = self.folder()
+        pair = dict(zip(release.NEXT_BRIDGE_NAMES, (b"test shim", b"test gate")))
+        args = self.public_repos(root, bridge=pair)
+        # Select source commits before adding the bridge-only arguments.
+        own = release.public_sources(args)
+        args.next_engine = root / "engine.zip"
+        args.next_bridge_so, args.next_gate_so = (root / name for name in pair)
+        for name, content in pair.items():
+            (root / name).write_bytes(content)
+        release.select_next_bridge(args, own)
+        return root, pair, args, own
+
+    def test_next_bridge_rejects_manager_pin_mismatch(self):
+        root, pair, args, own = self.next_bridge_fixture()
+        self.assertEqual(set(own["bridge_next"]), set(pair))
+        shim, gate = pair
+        sums = self.sums_line(shim, b"different shim") + self.sums_line(gate, pair[gate])
+        self.commit_files(root / "pub", {release.NEXT_BRIDGE_SUMS: sums.encode()})
+        source = {**own["modavd"], "commit": release.git(root / "pub", "rev-parse", "HEAD")}
+        with self.assertRaisesRegex(ValueError, "differs from the source pins"):
+            release.select_next_bridge(args, {**own, "modavd": source})
+
+    def test_next_bridge_requires_control_in_selected_manager_commit(self):
+        root, _, _, own = self.next_bridge_fixture()
+        manager = root / "mgr"
+        control = "internal/emu/bridge_next_control.go"
+        release.git(manager, "rm", "--", control)
+        self.commit_files(manager, {}, message="remove bridge control from selected source")
+        selected = release.git(manager, "rev-parse", "HEAD")
+        (manager / control).write_bytes(b"present only in working tree")
+        with self.assertRaisesRegex(ValueError, "matching manager and source pins"):
+            release.next_bridge_profile({**own, "manager": {**own["manager"], "commit": selected}})
+        self.assertEqual(release.next_bridge_profile(own), own["bridge_next"])
+
+    def test_next_bridge_rejects_undeclared_files_in_package(self):
+        tree = self.folder()
+        own = {}
+        release.check_bundled_bridge(tree, own)
+        target = tree / release.NEXT_BRIDGE_DIR
+        target.mkdir(parents=True)
+        (target / release.NEXT_BRIDGE_NAMES[0]).write_bytes(b"undeclared shim")
+        with self.assertRaisesRegex(ValueError, "undeclared package files"):
+            release.check_bundled_bridge(tree, own)
+
+    def test_next_bridge_leaves_occupied_destination_untouched(self):
+        root, pair, args, own = self.next_bridge_fixture()
+        dest = root / "tree"
+        target = dest / release.NEXT_BRIDGE_DIR
+        target.mkdir(parents=True)
+        marker = target / "original.txt"
+        marker.write_bytes(b"keep me")
+        with self.assertRaisesRegex(ValueError, "occupied destination"):
+            release.stage_next_bridge(args, dest, own)
+        self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()}, {marker.name: b"keep me"})
+        self.assertEqual(list(target.parent.iterdir()), [target])
+        for name, content in pair.items():
+            self.assertEqual((root / name).read_bytes(), content)
+
+
     def check_next_ksu_package(self, *, manager, bridge=False):
         root = self.folder()
         expected = {n: b for n, b in NEXT_KSU_BYTES.items() if manager or n != "manager.apk"}
@@ -4090,7 +4150,7 @@ class ReleaseChecks(unittest.TestCase):
         tests = [f"incoming/{socket}/0003-retry.patch", "package/tests/test-bridge-sync.ps1"]
         self.assertEqual(release.kept_topics(tests, keep), [socket])
         self.assertEqual(release.kept_topics([patch, *tests], keep), keep)
-        for extra in ["docs/guide.md", "README.en.md", ".github/workflows/check.yml", "scripts/test_repo_checks.py",
+        for extra in ["docs/guide.md", "README.en.md", ".github/workflows/check.yml", "scripts/test_checks.py",
                       "assets/screenshot.png", "tests/check.py", "incoming/README.md"]:
             self.assertEqual(release.kept_topics([patch, extra], keep), [drag], extra)
         self.assertEqual(release.kept_topics(["docs/guide.md"], keep), [])

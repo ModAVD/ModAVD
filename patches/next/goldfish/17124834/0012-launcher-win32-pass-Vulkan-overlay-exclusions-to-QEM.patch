@@ -1,0 +1,83 @@
+From f8e3c17683e3b0dca1804741b5a4eb45f2a2bb9d Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:56:37 +0100
+Subject: [PATCH 12/12] launcher-win32: pass Vulkan overlay exclusions to QEMU
+
+Allow the six Windows Vulkan implicit-layer switches through the existing QEMU environment allowlist. Retain the original nonempty values and keep all other environment isolation unchanged.
+
+Refs ModAVD/ModAVD#676
+---
+ .../launch_qemu/env_passthrough_device.cc     | 11 ++++++
+ .../env_passthrough_device_test.cc            | 39 +++++++++++++++++++
+ 2 files changed, 50 insertions(+)
+
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device.cc b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+index 84fce8a..ebe94ea 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+@@ -51,6 +51,17 @@ constexpr std::string_view kAllowedEnvVars[] = {
+     // child-process minidumps with the resolved crash upload consent.
+     "AEMU_UPLOAD_CONSENT",
+ 
++#ifdef _WIN32
++    // ModAVD's launcher selects these per-process Vulkan implicit-layer switches.
++    // Preserve the selected values without inheriting the host environment.
++    "DISABLE_RTSS_LAYER",
++    "DISABLE_VULKAN_OBS_CAPTURE",
++    "HEYBOX_OVERLAY_VK_DISABLE",
++    "DISABLE_VK_LAYER_TENCENT_wegame_cross_overlay_1",
++    "EOS_OVERLAY_DISABLE_VULKAN_WIN64",
++    "DISABLE_VK_LAYER_VALVE_steam_overlay_1",
++#endif
++
+     // Used by PulseAudio / PipeWire client libraries in QEMU's audio backend
+     // on Linux to locate the user audio socket and authentication cookie.
+     "XDG_RUNTIME_DIR",
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+index 7fa6163..826ddc4 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+@@ -61,4 +61,43 @@ TEST(EnvPassthroughDeviceTest, PassesThroughAllowedVarsAndIgnoresDisallowedVars)
+                         Pair("HOME", "/home/user"), Pair("AEMU_UPLOAD_CONSENT", "never")));
+ }
+ 
++TEST(EnvPassthroughDeviceTest, WindowsVulkanOverlaySwitchesKeepTheirValues) {
++    base::TestSystem sys("");
++    sys.EnvSet("DISABLE_RTSS_LAYER", "1");
++    sys.EnvSet("DISABLE_VULKAN_OBS_CAPTURE", "1");
++    sys.EnvSet("HEYBOX_OVERLAY_VK_DISABLE", "0");
++    sys.EnvSet("DISABLE_VK_LAYER_TENCENT_wegame_cross_overlay_1", "1");
++    sys.EnvSet("EOS_OVERLAY_DISABLE_VULKAN_WIN64", "1");
++    sys.EnvSet("DISABLE_VK_LAYER_VALVE_steam_overlay_1", "1");
++    sys.EnvSet("VK_INSTANCE_LAYERS", "unrelated");
++    FakeEmulator emu;
++    EnvPassthroughDevice dev;
++
++    EXPECT_OK(dev.initialize(emu.config()));
++#ifdef _WIN32
++    EXPECT_THAT(dev.getQemuEnv(emu.config()),
++                UnorderedElementsAre(
++                        Pair("DISABLE_RTSS_LAYER", "1"), Pair("DISABLE_VULKAN_OBS_CAPTURE", "1"),
++                        Pair("HEYBOX_OVERLAY_VK_DISABLE", "0"),
++                        Pair("DISABLE_VK_LAYER_TENCENT_wegame_cross_overlay_1", "1"),
++                        Pair("EOS_OVERLAY_DISABLE_VULKAN_WIN64", "1"),
++                        Pair("DISABLE_VK_LAYER_VALVE_steam_overlay_1", "1")));
++#else
++    EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
++#endif
++}
++
++TEST(EnvPassthroughDeviceTest, DoesNotAddEmptyOrUnsetVulkanOverlaySwitches) {
++    base::TestSystem sys("");
++    sys.EnvSet("DISABLE_RTSS_LAYER", "");
++    sys.EnvSet("HEYBOX_OVERLAY_VK_DISABLE", "");
++    sys.EnvSet("VK_INSTANCE_LAYERS", "unrelated");
++    sys.EnvSet("PATH", "/example");
++    FakeEmulator emu;
++    EnvPassthroughDevice dev;
++
++    EXPECT_OK(dev.initialize(emu.config()));
++    EXPECT_THAT(dev.getQemuEnv(emu.config()), UnorderedElementsAre(Pair("PATH", "/example")));
++}
++
+ }  // namespace android::goldfish::test
