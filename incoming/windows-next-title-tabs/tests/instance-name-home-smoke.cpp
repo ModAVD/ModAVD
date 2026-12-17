@@ -5,11 +5,15 @@
 #include <QApplication>
 #include <QLabel>
 #include <QImage>
+#include <QPixmap>
+#include "android/lean-title-bar-logic.h"
 #include <QFrame>
 #include <QPushButton>
 #include <QTest>
 
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <iostream>
 
 QString modavdKeymapEditorTitle() { return QStringLiteral("Key mapper"); }
@@ -31,6 +35,9 @@ void checkNameAndHome(const QByteArray& theme) {
     QWidget window;
     window.setFocusPolicy(Qt::StrongFocus);
     window.setWindowTitle(QStringLiteral("emu-12"));
+    QPixmap brand(16, 16);
+    brand.fill(Qt::magenta);
+    window.setWindowIcon(QIcon(brand));
     LeanTitleBar bar(&window, true, true);
     bar.enableAppTabs();
     bar.setAppTabsEnabled(true);
@@ -40,12 +47,37 @@ void checkNameAndHome(const QByteArray& theme) {
     auto* instance = firstTab(bar);
     auto* home = bar.homeButton();
     assert(home != instance && home->isVisible() && home->isEnabled());
-    assert(instance->text() == window.windowTitle());
-    assert(instance->accessibleName() == window.windowTitle());
-    // No second visible caption duplicates the first tab.
-    for (const auto* label : bar.findChildren<QLabel*>()) {
-        assert(!label->isVisible() || label->text() != window.windowTitle());
-    }
+    auto* caption = bar.findChild<QLabel*>(QStringLiteral("leanInstanceCaption"));
+    assert(caption);
+    const auto checkPlainTitle = [&](bool booting) {
+        QApplication::processEvents();
+        assert(caption->isVisible() && caption->isEnabled());
+        assert(!instance->isVisible() && bar.appTabClientRect().isEmpty());
+        assert(caption->accessibleName() == window.windowTitle());
+        assert(caption->text() == window.windowTitle());
+        assert(caption->width() < 170);
+        const auto& colors = android::lean_title_bar::palette(theme == "dark");
+        bool iconVisible = false;
+        for (const auto* label : bar.findChildren<QLabel*>()) {
+            if (!label->isVisible() || label->pixmap().isNull()) continue;
+            const QImage pixmap = label->pixmap().toImage();
+            iconVisible |= pixmap.pixelColor(pixmap.rect().center()) == QColor(Qt::magenta);
+        }
+        assert(iconVisible);
+        const qreal dpr = bar.devicePixelRatioF();
+        QImage image(bar.size() * dpr, QImage::Format_ARGB32_Premultiplied);
+        image.setDevicePixelRatio(dpr);
+        image.fill(Qt::transparent);
+        bar.render(&image);
+        for (const int x : {20, 120, 215}) {
+            assert(image.pixelColor(qRound(x * dpr), qRound((bar.height() - 2) * dpr))
+                   == QColor(colors.background));
+        }
+        const QString state = booting ? QStringLiteral("boot") : QStringLiteral("idle");
+        assert(image.save(QStringLiteral("native-caption-%1-%2-%3.png")
+                          .arg(state, QString::fromUtf8(theme)).arg(dpr)));
+    };
+    checkPlainTitle(false);
 
     int navigatedHome = 0;
     QObject::connect(home, &QPushButton::clicked, [&] { ++navigatedHome; });
@@ -54,14 +86,15 @@ void checkNameAndHome(const QByteArray& theme) {
         if (id.isEmpty()) home->click();
     });
     QTest::mouseClick(home, Qt::LeftButton);
-    QTest::mouseClick(instance, Qt::LeftButton);
-    assert(navigatedHome == 2);
-    assert(instance->isChecked());
+    assert(navigatedHome == 1);
 
     const LeanTitleBar::AppTab game{QStringLiteral("1"), QStringLiteral("Game One"), {}};
     bar.setAppTabs({game}, game.id);
     QApplication::processEvents();
-    assert(!instance->isChecked() && home->isVisible());
+    assert(!instance->isChecked() && instance->isVisible() && home->isVisible());
+    assert(!caption->isVisible());
+    QTest::mouseClick(instance, Qt::LeftButton);
+    assert(navigatedHome == 2);
     auto* gameButton = bar.findChild<QPushButton*>(QStringLiteral("leanAppTab"));
     assert(gameButton && gameButton->text() == game.title && gameButton->isChecked());
     assert(bar.appTabClientRect().right() < bar.buttonsLeft());
@@ -82,17 +115,24 @@ void checkNameAndHome(const QByteArray& theme) {
         assert(bar.appTabClientRect().right() < bar.buttonsLeft());
     }
 
+    resizeBar(window, bar, 980);
+    window.setWindowTitle(QStringLiteral("emu-12"));
     bar.setBootCovered(true);
-    assert(instance->isVisible() && home->isVisible());
-    assert(!instance->isEnabled() && !home->isEnabled());
+    checkPlainTitle(true);
+    assert(home->isVisible() && !home->isEnabled());
     QTest::mouseClick(home, Qt::LeftButton);
-    QTest::mouseClick(instance, Qt::LeftButton);
     assert(navigatedHome == 2);
     assert(bar.closeButton()->isEnabled());
     bar.setBootCovered(false);
-    assert(instance->isEnabled() && home->isEnabled());
+    assert(instance->isVisible() && instance->isEnabled() && home->isEnabled());
     bar.setAppTabsEnabled(false);
-    assert(instance->isEnabled() && home->isEnabled());
+    checkPlainTitle(true);
+    bar.setAppTabsEnabled(true);
+    const LeanTitleBar::AppTab unresolved{QStringLiteral("2"), {}, {}};
+    bar.setAppTabs({unresolved}, unresolved.id);
+    assert(instance->isVisible());  // metadata not yet available is still a task.
+    bar.setAppTabs({}, {});
+    checkPlainTitle(false);
 
     QWidget classic;
     classic.setWindowTitle(QStringLiteral("Classic remains unchanged"));
@@ -230,6 +270,68 @@ void checkEvenTabs(const QByteArray& theme) {
     }
 }
 
+qreal luminance(const QColor& color) {
+    auto linear = [](qreal c) {
+        return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * linear(color.redF()) + 0.7152 * linear(color.greenF()) +
+           0.0722 * linear(color.blueF());
+}
+
+void checkCaptionContrast(const QByteArray& palette, const QColor& backdrop) {
+    qputenv("MODAVD_THEME", palette);
+    QWidget window;
+    window.setWindowTitle(QStringLiteral("emu-12"));
+    LeanTitleBar bar(&window, true, true);
+    bar.enableAppTabs();
+    // Force the contrary background; relying on MODAVD_THEME alone must fail.
+    bar.setStyleSheet(bar.styleSheet() + QStringLiteral(
+            "#leanTitleBar { background: %1; }").arg(backdrop.name()));
+    window.show();
+    resizeBar(window, bar, 980);
+    auto* caption = bar.findChild<QLabel*>(QStringLiteral("leanInstanceCaption"));
+    assert(caption);
+
+    for (const bool booting : {false, true}) {
+        window.setEnabled(!booting);
+        bar.setBootCovered(booting);
+        bar.setAppTabsEnabled(!booting);
+        QApplication::processEvents();
+        assert(caption->isVisible() && caption->isEnabled() != booting);
+        assert(bar.appTabClientRect().isEmpty());
+        const qreal dpr = bar.devicePixelRatioF();
+        QImage image(bar.size() * dpr, QImage::Format_ARGB32_Premultiplied);
+        image.setDevicePixelRatio(dpr);
+        image.fill(Qt::transparent);
+        bar.render(&image);
+        const auto origin = caption->mapTo(&bar, QPoint(0, 0));
+        const auto farRight = caption->mapTo(&bar, QPoint(caption->width(), caption->height()));
+        const auto backgroundPixel = image.pixelColor(qRound(180 * dpr),
+                qRound((bar.height() - 2) * dpr));
+        assert(backgroundPixel == backdrop);
+        const qreal background = luminance(backgroundPixel);
+        qreal bestContrast = 1;
+        int readablePixels = 0;
+        for (int y = qRound(origin.y() * dpr); y < qRound(farRight.y() * dpr); ++y) {
+            for (int x = qRound(origin.x() * dpr); x < qRound(farRight.x() * dpr); ++x) {
+                const qreal text = luminance(image.pixelColor(x, y));
+                const qreal contrast = (std::max(background, text) + 0.05) /
+                                       (std::min(background, text) + 0.05);
+                bestContrast = std::max(bestContrast, contrast);
+                readablePixels += contrast >= 4.5;
+            }
+        }
+        std::cout << (booting ? "Boot" : "Idle") << ' ' << palette.constData()
+                  << " backdrop " << backdrop.name().toStdString()
+                  << " contrast " << bestContrast << "; readable pixels "
+                  << readablePixels << '\n';
+        assert(readablePixels >= 8);
+        const QString state = booting ? QStringLiteral("boot") : QStringLiteral("idle");
+        assert(image.save(QStringLiteral("caption-contrast-%1-%2-%3.png")
+                          .arg(state, QString::fromUtf8(palette)).arg(dpr)));
+    }
+}
+
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     QFont fixtureFont = app.font();
@@ -239,5 +341,7 @@ int main(int argc, char** argv) {
     checkNameAndHome("dark");
     checkEvenTabs("light");
     checkEvenTabs("dark");
+    checkCaptionContrast("light", QColor("#1A1310"));
+    checkCaptionContrast("dark", QColor("#F6F1EB"));
     std::cout << "Fishtank instance name and separate Home passed\n";
 }
