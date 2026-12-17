@@ -1,0 +1,255 @@
+From c35563e79b987da7ba9e00b1269316b06a49b97b Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 01:23:53 +0800
+Subject: [PATCH] =?UTF-8?q?Windows=EF=BC=9A=E4=BF=AE=E5=A4=8D=20Next=20?=
+ =?UTF-8?q?=E5=BA=94=E7=94=A8=E6=A0=87=E7=AD=BE=E4=B8=8E=E4=B8=BB=E8=8F=9C?=
+ =?UTF-8?q?=E5=8D=95=E9=94=AE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+保留独立的 Android 主菜单键，并用实例名标记首个标签。接受 Android 17 可选任务名称字段；前台应用标签仍用包元数据，切换校验继续绑定实例、用户和任务。
+---
+ .../app-tabs/modavd-app-task-model.cpp        |  7 +-
+ .../src/android/skin/qt/lean-title-bar.cpp    | 88 +++++++++----------
+ .../src/android/skin/qt/lean-title-bar.h      |  2 +-
+ 3 files changed, 47 insertions(+), 50 deletions(-)
+
+diff --git a/android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.cpp b/android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.cpp
+index 3f157ecb98295a00c36f175c6fee1022112c232f..973798459fd06cf84f406d5dd90b7e462d1ec1bb 100644
+--- a/android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.cpp
++++ b/android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.cpp
+@@ -87,7 +87,7 @@ bool loadActivityTasks(const QStringList& lines,
+     static const QRegularExpression displayHeader(QStringLiteral(
+             R"(^Display #([0-9]+) \(activities from top to bottom\):$)"));
+     static const QRegularExpression taskRecord(QStringLiteral(
+-            R"(^\s+\* Task\{([0-9a-f]{1,8}) #([0-9]+) type=([A-Za-z]+)(?: .+)? U=([0-9]+).* mode=([A-Za-z0-9_-]+)(?: .+)?\}$)"));
++            R"(^\s+\* Task\{([0-9a-f]{1,8}) #([0-9]+)(?: name=[A-Za-z0-9_.:-]+)? type=([A-Za-z]+)(?: .+)? U=([0-9]+).* mode=([A-Za-z0-9_-]+)(?: .+)?\}$)"));
+     static const QRegularExpression resumedRecord(QStringLiteral(
+             R"(^  ResumedActivity: ActivityRecord\{[0-9a-f]+ u([0-9]+) \S+ t([0-9]+)\}$)"));
+ 
+@@ -291,11 +291,12 @@ QString actionCommand(const ModavdAppTaskSnapshot& snapshot,
+             "primary && index($0, leaf) == 1 && index($0, \" userId=\" uid \" visible=\") { ++n } "
+             "END { exit(n != 1) }' || exit 41\n"
+             "activities=\"$(dumpsys -t 2 activity activities)\"\n"
+-            "printf '%s\\n' \"$activities\" | awk -v wanted='* Task{%5 #%3 type=standard ' -v uid='%2' '"
++            "printf '%s\\n' \"$activities\" | awk -v wanted='* Task{%5 #%3 ' -v uid='%2' '"
+             "/^ActivityTaskSupervisor state:$/ { exit } "
+             "/^Display #/ { primary = ($0 ~ /^Display #0 /) } "
+             "{ sub(/^ +/, \"\") } "
+-            "primary && index($0, wanted) == 1 && index($0, \" U=\" uid \" \") "
++            "primary && index($0, wanted) == 1 && substr($0, length(wanted) + 1) ~ /^(name=[A-Za-z0-9_.:-]+ )?type=standard / "
++            "&& index($0, \" U=\" uid \" \") "
+             "&& index($0, \" mode=fullscreen \") { ++n } "
+             "END { exit(n != 1) }' || exit 42\n"
+             "[ \"$(am get-current-user)\" = '%2' ] || exit 43\n"
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..d3baf99e0f7a11626406fcb34a4c2b997f01b843 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+@@ -170,15 +170,14 @@ constexpr int kTabTop = 4;
+ constexpr int kTabGap = 2;  // minimum; trade spacing for text before eliding
+ constexpr int kPreferredTabGap = 6;
+ constexpr int kDesktopTabMin = 24;
+-constexpr int kDesktopTabMax = 144;
++constexpr int kInstanceTabMax = 220;
+ constexpr int kAppTabBodyMin = 46;
+ constexpr int kAppTabCloseWidth = 22;
+ constexpr int kTabButtonInsets = 8;  // 3px padding plus 1px border on both sides
+ constexpr int kTabIconTextGap = 4;  // QPushButton icon-to-text spacing
+ constexpr int kOverflowWidth = 21;
+ constexpr int kCaptionGrip = 18;
+-constexpr int kInstanceSidePadding = 6;
+-constexpr int kInstanceMin = 54;
++constexpr int kInstanceTextMin = 28;
+ 
+ QString numericTail(const QString& name) {
+     static const QRegularExpression digitsAtEnd(QStringLiteral(R"([0-9]+\z)"));
+@@ -186,6 +185,9 @@ QString numericTail(const QString& name) {
+ }
+ 
+ QString shownInstanceName(const QFontMetrics& metrics, const QString& name, int width) {
++    if (width >= metrics.horizontalAdvance(name)) {
++        return name;
++    }
+     const auto elided = metrics.elidedText(name, Qt::ElideMiddle, width);
+     const auto tail = numericTail(name);
+     if (tail.isEmpty() || elided.endsWith(tail)) {
+@@ -414,10 +416,8 @@ void LeanTitleBar::enableAppTabs() {
+     mTitleArea->installEventFilter(this);
+     layout->insertWidget(0, mTitleArea, 1);
+     layout->removeWidget(mTitle);
+-    mTitle->setParent(mTitleArea);
+-    mTitle->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+-    mTitle->setObjectName(QStringLiteral("leanInstanceName"));
+-    mTitle->show();
++    // The instance name lives on the first tab, not a second caption.
++    mTitle->hide();
+ 
+     mAppTabControls = new QWidget(mTitleArea);
+     mAppTabControls->setAccessibleName(tr("应用标签"));
+@@ -449,11 +449,8 @@ void LeanTitleBar::enableAppTabs() {
+             button->installEventFilter(this);
+         }
+     }
+-    // The fixed desktop control uses the existing Home mapping.
+-    // Desktop already replaces the Home control, and the visible instance
+-    // name separates the strip from window controls without a divider.
+-    mDesktopAvailable = !mHome->isHidden();
+-    mHome->hide();
++    // Keep the separate toolbar Home button. The instance tab still goes
++    // Home through that same action without changing the guest key mapping.
+     const int divider = layout->indexOf(mDivider);
+     if (divider > 0) {
+         if (auto* after = layout->itemAt(divider + 1); after && after->spacerItem()) {
+@@ -626,7 +623,7 @@ void LeanTitleBar::updateAppTabAvailability() {
+         return;
+     }
+     const bool guestReady = mButtonsEnabled && !mBootCovered;
+-    mDesktopTab->setEnabled(guestReady && mDesktopAvailable && mHome->isEnabled());
++    mDesktopTab->setEnabled(guestReady && !mHome->isHidden() && mHome->isEnabled());
+     mAppTabShortcut->setEnabled(guestReady);
+     mAppTabsOverflow->setEnabled(guestReady && mAppTabsEnabled);
+     for (auto& item : mAppTabWidgets) {
+@@ -663,21 +660,19 @@ void LeanTitleBar::layoutAppTabs() {
+     QWidget* focused = QApplication::focusWidget();
+     const bool ownedFocus = focused && mAppTabControls->isAncestorOf(focused);
+     const int stripHeight = kHeight - kTabTop;
+-    const int minInteractive = kDesktopTabMin +
+-                               (mAppTabs.isEmpty() ? 0 : kTabGap + kOverflowWidth);
+-    const auto nameMetrics = mTitle->fontMetrics();
++    const auto nameMetrics = mDesktopTab->fontMetrics();
+     const int nameWidth = nameMetrics.horizontalAdvance(mInstanceTitle);
+     const auto tail = numericTail(mInstanceTitle);
+     const int tailWidth = nameMetrics.horizontalAdvance(QStringLiteral("…") + tail);
+-    const int namePadding = area < 130 ? 2 : kInstanceSidePadding;
+-    const int preferredName = std::min(nameWidth, std::max(kInstanceMin, tailWidth)) +
+-                              2 * namePadding;
+-    const int nameReserve = nameWidth > 0
+-            ? std::min(std::max(0, area - minInteractive), preferredName)
+-            : std::clamp(area - minInteractive, 0, kCaptionGrip);
+-    // The name is itself a native caption. Keep a visible part of it before
+-    // offering the remaining space to the current task and then other tasks.
+-    const int available = area - nameReserve;
++    const int textMin = std::min(nameWidth, std::max(kInstanceTextMin, tailWidth));
++    const int homeMin = std::max(kDesktopTabMin, kTabButtonInsets + textMin);
++    const int iconChrome = mInstanceIcon.isNull() ? 0
++            : mDesktopTab->iconSize().width() + kTabIconTextGap;
++    const int minInteractive = homeMin +
++                               (mAppTabs.isEmpty() ? 0 : kTabGap + kOverflowWidth);
++    // Preserve a drag grip whenever space permits; prioritize the first tab
++    // and app overflow on very narrow windows.
++    const int available = area - std::clamp(area - minInteractive, 0, kCaptionGrip);
+     const auto minimum = [](const AppTab& tab) {
+         return kAppTabBodyMin + (tab.closeable ? kAppTabCloseWidth : 0);
+     };
+@@ -691,12 +686,14 @@ void LeanTitleBar::layoutAppTabs() {
+     for (const auto& tab : mAppTabs) {
+         allMinimum += kTabGap + minimum(tab);
+     }
+-    const bool needsOverflow = kDesktopTabMin + allMinimum > available &&
++    const bool needsOverflow = homeMin + allMinimum > available &&
+                                !mAppTabs.isEmpty();
+     const int tabBudget = std::max(0, available -
+                 (needsOverflow ? kTabGap + kOverflowWidth : 0));
+-    const int homeIdeal = std::clamp(tabLabelWidth(mDesktopTab, tr("桌面")),
+-                                     kDesktopTabMin, kDesktopTabMax);
++    const int nameLimit = mAppTabs.isEmpty() ? tabBudget
++            : std::max(kInstanceTabMax, tabBudget / 2);
++    const int homeIdeal = std::clamp(kTabButtonInsets + iconChrome + nameWidth,
++                                     homeMin, std::max(homeMin, nameLimit));
+     const AppTab* active = nullptr;
+     for (const auto& tab : mAppTabs) {
+         if (tab.id == mActiveAppTabId) {
+@@ -704,12 +701,12 @@ void LeanTitleBar::layoutAppTabs() {
+             break;
+         }
+     }
+-    // Keep the fixed desktop label when there is room for it and at
+-    // least one app; otherwise preserve the overflow and desktop icons.
++    // Reserve enough room for the instance's name or identifying suffix
++    // before fitting the active application and the remaining app tabs.
+     const int appReserve = mAppTabs.isEmpty() ? 0 : needsOverflow
+             ? kTabGap + minimum(active ? *active : mAppTabs.front()) : allMinimum;
+     int homeWidth = std::min(tabBudget, std::clamp(tabBudget - appReserve,
+-                                                  kDesktopTabMin, homeIdeal));
++                                                  homeMin, homeIdeal));
+     int remaining = tabBudget - homeWidth;
+     QSet<QString> visible;
+     const auto tryShow = [&](const AppTab& tab) {
+@@ -762,7 +759,14 @@ void LeanTitleBar::layoutAppTabs() {
+     QWidget* desktopChip = mDesktopTab->parentWidget();
+     desktopChip->setGeometry(0, 0, homeWidth, stripHeight);
+     mDesktopTab->setGeometry(0, 0, homeWidth, stripHeight);
+-    setTabLabel(mDesktopTab, tr("桌面"), homeWidth);
++    // On a narrow caption, the instance name is more useful than the icon.
++    const auto icon = homeWidth >= homeMin + iconChrome ? mInstanceIcon : QIcon();
++    if (mDesktopTab->icon().cacheKey() != icon.cacheKey()) {
++        mDesktopTab->setIcon(icon);
++    }
++    const auto name = shownInstanceName(nameMetrics, mInstanceTitle,
++            std::max(0, homeWidth - tabLabelChrome(mDesktopTab)));
++    mDesktopTab->setText(literalMenuText(name));
+     desktopChip->setVisible(homeWidth > 0);
+     int x = homeWidth;
+     mOverflowAppTabs.clear();
+@@ -799,13 +803,6 @@ void LeanTitleBar::layoutAppTabs() {
+         mAppTabsMenu->hide();
+     }
+     mAppTabControls->setGeometry(0, kTabTop, x, stripHeight);
+-    const int titleLeft = std::min(area, x + namePadding);
+-    const int titleWidth = std::max(0, area - titleLeft - namePadding);
+-    mTitle->setGeometry(titleLeft, 0, titleWidth, kHeight);
+-    const auto shown = shownInstanceName(nameMetrics, mInstanceTitle, titleWidth);
+-    mTitle->setText(shown);
+-    mTitle->setToolTip(shown == mInstanceTitle ? QString()
+-                                             : appTabToolTip(mInstanceTitle));
+     updateAppTabAvailability();
+     if (ownedFocus && (!focused->isVisibleTo(this) || !focused->isEnabled())) {
+         focusAppTabs();
+@@ -1109,13 +1106,12 @@ void LeanTitleBar::updateTitle() {
+         return;
+     }
+     mInstanceTitle = mWindow->windowTitle();
+-    mTitle->setAccessibleName(mInstanceTitle);
+-    const auto& deviceTitle = mInstanceTitle;
+-    const auto name = deviceTitle.isEmpty()
+-            ? tr("桌面") : tr("桌面：%1").arg(deviceTitle);
+-    mDesktopTab->setAccessibleName(name);
++    if (mInstanceTitle.isEmpty()) {
++        mInstanceTitle = tr("模拟器");
++    }
++    mDesktopTab->setAccessibleName(mInstanceTitle);
+     mDesktopTab->setToolTip(appTabToolTip(
+-            QStringLiteral("%1 (%2)").arg(name, QLatin1String(kAppTabsShortcut))));
++            QStringLiteral("%1 (%2)").arg(mInstanceTitle, QLatin1String(kAppTabsShortcut))));
+     layoutAppTabs();
+ }
+ 
+@@ -1132,6 +1128,6 @@ void LeanTitleBar::updateIcon() {
+     if (icon.isNull()) {
+         icon = QIcon(QLatin1String(tb::palette(mDark).iconSet) + QStringLiteral("home"));
+     }
+-    mDesktopTab->setIcon(icon);
++    mInstanceIcon = icon;
+     layoutAppTabs();
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+index a785ce89ffb95511003717ac92f7539db2fb7196..994e5a5e5e6024b544cdae7635684e7968f0ee84 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+@@ -156,10 +156,10 @@ private:
+     QList<QString> mOverflowAppTabs;
+     QHash<QString, AppTabWidgets> mAppTabWidgets;
+     QIcon mAppTabFallback;
++    QIcon mInstanceIcon;
+     QString mInstanceTitle;
+     QString mActiveAppTabId = QStringLiteral("unavailable");
+     bool mAppTabsEnabled = false;
+-    bool mDesktopAvailable = false;
+     QPushButton* mKeymap = nullptr;
+     QPushButton* mVolume = nullptr;
+     bool mVolumeAvailable = true;
+-- 
+2.56.1.windows.2
+
