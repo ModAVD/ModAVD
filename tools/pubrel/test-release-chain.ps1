@@ -35,7 +35,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$t
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
-    'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan',
+    'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
     'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
@@ -1303,7 +1303,7 @@ New-Item -ItemType Directory -Path (Join-Path $Output 'logs') -Force | Out-Null
 [IO.File]::WriteAllText((Join-Path $Output 'logs\patch-series.json'), ('[{"dir":"window/qemu/0.54.0","repo":"external/qemu","count":2},{"dir":"qemu/0.53.0","repo":"external/qemu","count":1}]'))
 $wentries = @(Try-Case 'window: first replay' { Invoke-ReplayWindow })
 Check ($wentries.Count -eq 1 -and $wentries[0] -is [System.Collections.Specialized.OrderedDictionary] -and $wentries[0].Name -eq 'qemu-window' -and $wentries[0].Repo -eq 'ModAVD/ModAVDQemu') 'window: one qemu-window source'
-Check ($wentries.Count -eq 1 -and $wentries[0].Branch -eq 'window/release/0.54' -and $wentries[0].Tag -eq 'window-v0.54.0' -and $wentries[0].New -and $wentries[0].Prev -eq '') 'window: first time New, on window/release/0.54 with window-v0.54.0'
+Check ($wentries.Count -eq 1 -and $wentries[0].Branch -eq 'window/release/0.54' -and $wentries[0].Tag -eq 'window-v0.54.0' -and $wentries[0].New -and $wentries[0].Prev -eq '' -and $wentries[0].Local -eq 'qemu') 'window: first time New, on window/release/0.54 with window-v0.54.0'
 Check ((Get-Tree $wreplay $WindowReleaseBranch) -eq $wtree) 'window: replayed tree matches the build'
 Check ("$(& $GitExe -C $wreplay rev-parse "$WindowTag^{commit}")".Trim() -eq "$(& $GitExe -C $wreplay rev-parse $WindowReleaseBranch)".Trim()) 'window: tag on the branch head'
 Check (-not "$(& $GitExe -C $wreplay rev-parse --verify --quiet 'refs/heads/release/0.54')") 'window: the classic release branch is not touched'
@@ -1319,20 +1319,37 @@ Check ($reused.Count -eq 1 -and $reused[0].PrevBranch -eq 'window/release/0.54' 
 [IO.File]::WriteAllText((Join-Path $Output 'logs\patch-dirs.json'), '{"external/qemu":{"dir":"qemu/0.53.0","new":false}}')
 Check (@(Invoke-ReplayWindow).Count -eq 0) 'window: no window group, no source'
 
-# 发 issue 时只看窗口组里新加的补丁（前面那批是经典引擎已经发过的）
+# 发 issue 时只看窗口组里新加的补丁：经典组和上一版窗口组已经有的（按 patch-id，不按位置）都不看
 $case = Join-Path $OwnRoot 'window-issue-text'
 $Output = Join-Path $case 'out'
 $Wt = Join-Path $case 'wt'
-foreach ($pair in @(@('patches\window\qemu\0.54.0\0001-classic.patch', 'window-classic-ModAVD/ModAVD#3'), @('patches\window\qemu\0.54.0\0002-new.patch', 'window-new-ModAVD/ModAVD#9'))) {
-    $f = Join-Path $Output $pair[0]
-    New-Item -ItemType Directory -Force (Split-Path $f -Parent) | Out-Null
-    [IO.File]::WriteAllText($f, $pair[1])
-}
+$pr = New-Repo (Join-Path $case 'repo')
+$pbase = Add-Commit $pr 'base.txt' "base`n" 'baseline'
+$pa = Add-Commit $pr 'a.txt' "a`n" "classic A`n`nRefs ModAVD/ModAVD#1 issue-A"
+$pb = Add-Commit $pr 'b.txt' "b`n" "window B`n`nRefs ModAVD/ModAVD#2 issue-B"
+& $GitExe -C $pr format-patch -q "$pbase..$pa" -o (Join-Path $Output 'patches\qemu\0.53.0') | Out-Null
+& $GitExe -C $pr format-patch -q "$pbase..$pb" -o (Join-Path $Wt 'patches\window\qemu\0.54.0') | Out-Null
+# 下一版的窗口组：重排过（C 插到 B 前面），按个数跳过会把 B 当新的、漏掉 C
+& $GitExe -C $pr checkout -q -b reordered $pa
+$pc = Add-Commit $pr 'c.txt' "c`n" "window C`n`nRefs ModAVD/ModAVD#3 issue-C"
+& $GitExe -C $pr cherry-pick $pb | Out-Null; Check ($LASTEXITCODE -eq 0) 'window issue text: the reordered branch is set up'
+& $GitExe -C $pr format-patch -q "$pbase..HEAD" -o (Join-Path $Output 'patches\window\qemu\0.54.1') | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $Output 'logs') | Out-Null
-[IO.File]::WriteAllText((Join-Path $Output 'logs\patch-series.json'), '[{"dir":"window/qemu/0.54.0","repo":"external/qemu","count":2},{"dir":"qemu/0.53.0","repo":"external/qemu","count":1}]')
-$text = Get-IssuePatchText @([ordered]@{ Dir = 'qemu/0.53.0' }, [ordered]@{ Dir = 'window/qemu/0.54.0' }) @([pscustomobject]@{ dir = 'qemu/0.53.0'; repo = 'external/qemu'; count = 1 })
-Check ($text -match 'window-new' -and $text -notmatch 'window-classic') 'window: only the patches after the classic ones are scanned for issues'
+[IO.File]::WriteAllText((Join-Path $Output 'logs\patch-series.json'), '[{"dir":"window/qemu/0.54.1","repo":"external/qemu","count":3},{"dir":"qemu/0.53.0","repo":"external/qemu","count":1}]')
+$prevW = @([pscustomobject]@{ dir = 'window/qemu/0.54.0'; repo = 'external/qemu'; count = 2 }, [pscustomobject]@{ dir = 'qemu/0.53.0'; repo = 'external/qemu'; count = 1 })
+$text = Get-IssuePatchText @([ordered]@{ Dir = 'qemu/0.53.0' }, [ordered]@{ Dir = 'window/qemu/0.54.1' }) $prevW
+Check ($text -match 'issue-C' -and $text -notmatch 'issue-B' -and $text -notmatch 'issue-A') 'window: only patches neither the classic nor an earlier window group has are scanned for issues (by patch-id)'
+# 第一次发窗口：只排除经典组的
+$text = Get-IssuePatchText @([ordered]@{ Dir = 'window/qemu/0.54.1' }) @([pscustomobject]@{ dir = 'qemu/0.53.0'; repo = 'external/qemu'; count = 1 })
+Check ($text -match 'issue-B' -and $text -match 'issue-C' -and $text -notmatch 'issue-A') 'window: the first window group skips only the classic patches'
 
+Write-Host '== Get-DefaultSdk'
+$case = Join-Path $OwnRoot 'default-sdk'
+New-Item -ItemType Directory -Force (Join-Path $case 'sdk-0.53.0') | Out-Null
+Check ((Get-DefaultSdk $case '0.53.0' '0.54.0') -eq (Join-Path $case 'sdk-0.53.0')) 'default SDK: no window SDK at all -> the classic one'
+New-Item -ItemType Directory -Force (Join-Path $case 'sdk-0.53.0-w0.54.0') | Out-Null
+Check ((Get-DefaultSdk $case '0.53.0' '0.54.0') -eq (Join-Path $case 'sdk-0.53.0-w0.54.0')) 'default SDK: this release''s window SDK'
+Check-Throws { Get-DefaultSdk $case '0.53.0' '0.55.0' } 'sdk-0\.53\.0-w0\.54\.0' 'default SDK: only another version''s window SDK stops instead of falling back to the classic one'
 # ================= tools/build：window-sparse.ps1、build-sdk.ps1 -WindowOnly 的前置检查
 Write-Host '== window-sparse.ps1'
 $Sparse = Join-Path $PSScriptRoot '..\build\window-sparse.ps1'

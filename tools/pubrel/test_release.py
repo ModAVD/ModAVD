@@ -5333,14 +5333,18 @@ class WindowOnly(unittest.TestCase):
             data = release.load(root / "full.json")
             self.assertNotIn("omitted", data)
             self.assertEqual(len(ET.fromstring(data["manifest_xml"]).findall("project")), 5)
+            self.assertEqual({s["dir"] for s in data["series"]}, {"qemu/0.53.0", "gfxstream/0.53.0", "crashpad/0.53.0"})
             slim = self.checkout(root / "slim", skip=("external/deqp",))
-            release.snapshot_data(self.args(build="0.53", emu_src=str(slim), snapshot=str(root / "slim.json")))
-            data = release.load(root / "slim.json")
-            self.assertEqual(data["omitted"], ["external/deqp"])
-            projects = {p.get("path"): p.get("revision") for p in ET.fromstring(data["manifest_xml"]).findall("project")}
+            # the classic engine is not built in a slim checkout: the snapshot stops before the build (review P3-4)
+            with self.assertRaisesRegex(RuntimeError, "slim checkout without external/deqp"):
+                release.snapshot_data(self.args(build="0.53", emu_src=str(slim), snapshot=str(root / "slim.json")))
+            self.assertFalse((root / "slim.json").exists())
+            # what the window snapshot uses: the projects there with their heads, the missing one reported
+            manifest, omitted = release.checkout_manifest(str(slim))
+            self.assertEqual(omitted, ["external/deqp"])
+            projects = {p.get("path"): p.get("revision") for p in manifest.findall("project")}
             self.assertNotIn("external/deqp", projects)
             self.assertEqual(projects["external/zlib"], release.git(slim / "external/zlib", "rev-parse", "HEAD"))
-            self.assertEqual({s["dir"] for s in data["series"]}, {"qemu/0.53.0", "gfxstream/0.53.0", "crashpad/0.53.0"})
             # a project the window program needs must be there
             broken = self.checkout(root / "broken", skip=("external/zlib",))
             with self.assertRaisesRegex(RuntimeError, "external/zlib is missing"):
@@ -5420,6 +5424,32 @@ class WindowOnly(unittest.TestCase):
             bad["window_build"]["series"][0].update(change)
             with self.assertRaisesRegex(ValueError, "disagrees"):
                 release.check_window_build(bad, root / "sdk", "0.54.0")
+
+    def test_preflight_refuses_a_classic_sdk_once_a_window_shipped(self):
+        """Review P2-1: after a release shipped its own window program, an SDK without window_build (the classic
+        sdk-0.53.0, carrying the old fishtank.exe) is refused; before that, or with no release checkout, it passes."""
+        root = self.folder()
+        base = root / "patches/BASE.md"
+        base.parent.mkdir(parents=True)
+        base.write_text("# ModAVD 补丁\n\n## 新一代引擎（`patches/next/`）\n\n说明。\n", encoding="utf-8")
+        release.check_window_carried(root)
+        release.check_window_carried(None)
+        base.write_text("# ModAVD 补丁\n\n" + release.WINDOW_HEADING + "\n\n| 窗口版本 | qemu | fishtank.exe SHA-256 |\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "no window_build"):
+            release.check_window_carried(root)
+        # preflight reaches the check for an SDK without window_build (it stops there, before the long steps)
+        snapshot = root / "snap.json"
+        series = [{"repo": r, "dir": r.rsplit("/", 1)[1] + "/0.53.0", "base": "a" * 40, "head": "b" * 40} for r in release.AOSP_REPOS]
+        manifest = "<manifest>" + "".join(f'<project path="{r}" revision="{"b" * 40}"/>' for r in release.AOSP_REPOS) + "</manifest>"
+        release.save(snapshot, {"build": "0.53.0", "series": series, "manifest_xml": manifest})
+        sdk = root / "sdk/emulator"
+        sdk.mkdir(parents=True)
+        (sdk / "source.properties").write_text("Pkg.BuildId=0.53.0\n", encoding="utf-8")
+        args = SimpleNamespace(output=str(root / "out"), min_free_gb=0, snapshot=str(snapshot), build="0.53.0", series=[],
+                               version="0.54.1", patch=0, sdk=str(root / "sdk"), repository=str(root))
+        (root / "out").mkdir()
+        with self.assertRaisesRegex(ValueError, "no window_build"):
+            release.preflight(args)
 
     def test_patch_records_with_a_window_group(self):
         """A window-only build keeps the published classic qemu/0.53.0 (its row says 0.54.0 is the same build), adds

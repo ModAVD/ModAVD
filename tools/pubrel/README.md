@@ -34,7 +34,7 @@ pwsh -NoProfile -File tools/build/build-sdk.ps1 -Build 0.42 -WhatIf
 产物复制到 `sdk-0.42.0/emulator`，`Pkg.BuildId` 写成 `0.42.0`（`-Build mas34` 这种旧写法是 `sdk-mas34`、`mas-34`），旁边保存 `build-info.json` 供发版入口确定对应源码。
 经典引擎编出的窗口程序 `fishtank.exe`（源码树 `objs\distribution-fishtank\fishtank\`）也在这时放到 `sdk-0.42.0\emulator` 的根上，和 `emulator.exe` 并排：不带第二份 Qt，运行时库的查找由管理器启动它时设环境变量解决。放好以后读它的 PE 导入表（`tools\build\fishtank.py`）：除了 Windows 自带的系统库，每个导入的 DLL 都要在 `emulator` 根上、`lib64\` 或 `lib64\qt\lib\` 找得到，缺一个就停并列出缺的；源目录或 `fishtank.exe` 不存在也直接停，不跳过。
 
-0.54 起经典引擎本体不再重编，每版只重编窗口程序：`build-sdk.ps1 -WindowOnly -Version <这一版>` 只配置、只编只装 `fishtank` 一个目标，把底子 SDK（`-BaseSdk`，默认本机配置 `WindowBaseSdk`，再是 `<EmuSrc>\sdk-0.53.0`）复制成 `sdk-0.53.0-w<版本>`、换上新的 `fishtank.exe`，`Pkg.BuildId` 不变；`fishtank.exe` 导入的每个非系统 DLL 都要和底子 SDK 里的逐字节相同，不同就停。`build-info.json` 是底子的经典记录加 `window_build`（版本、精简检出的清单、`window/` 补丁组、`fishtank.exe` 的哈希）。精简源码检出和编译要装的东西见 [tools/build/README.md](../build/README.md)。发版时仍给 `-Build 0.53`，`release-chain.ps1` 不给 `-Sdk` 时优先用 `sdk-0.53.0-w<版本>`。
+0.54 起经典引擎本体不再重编，每版只重编窗口程序：`build-sdk.ps1 -WindowOnly -Version <这一版>` 只配置、只编只装 `fishtank` 一个目标，把底子 SDK（`-BaseSdk`，默认本机配置 `WindowBaseSdk`，再是 `<EmuSrc>\sdk-0.53.0`）复制成 `sdk-0.53.0-w<版本>`、换上新的 `fishtank.exe`，`Pkg.BuildId` 不变；`fishtank.exe` 导入的每个非系统 DLL 都要和底子 SDK 里的逐字节相同，不同就停。`build-info.json` 是底子的经典记录加 `window_build`（版本、精简检出的清单、`window/` 补丁组、`fishtank.exe` 的哈希）。精简源码检出和编译要装的东西见 [tools/build/README.md](../build/README.md)。发版时仍给 `-Build 0.53`，`release-chain.ps1` 不给 `-Sdk` 时用 `sdk-0.53.0-w<版本>`；没有这一版的、却有别的 `sdk-0.53.0-w*` 时停下要求给 `-Sdk`，一个都没有才用 `sdk-0.53.0`。
 
 arm64 执行桥的三个载荷文件（`emulator/resources/modavd/`）不是 AOSP 构建产物，由 `tools/gate/stage-payload.ps1` 单独放进 SDK 树：
 `build-sdk.ps1` 在 `ShouldProcess` 之前先跑一次只读的 `-CheckOnly`（`-WhatIf` 也验），编完 robocopy、写完 `source.properties` 之后再真正放进去。
@@ -173,9 +173,9 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.
 #### 只编窗口时（`build-sdk.ps1 -WindowOnly`）
 
 - SDK 快照的 `window_build` 记窗口程序为哪个版本编的、精简检出的清单（`omitted` 列出精简检出里没有的项目），以及每个比经典构建头前进了的源码仓库一组 `window/<qemu|gfxstream|crashpad>/<版本>`：基准和经典组相同，补丁是经典那一批加上窗口新加的；新头必须建在经典构建头之上。没动的仓库沿用经典目录。
-- 预检核对：经典记录不能来自精简检出（经典引擎只能在完整检出里编）；`window_build` 的版本不晚于整包版本；`window/` 组的目录、基准和精简清单里的头对得上；SDK 里的 `fishtank.exe` 就是记录的那个。
+- 预检核对：经典记录不能来自精简检出（经典引擎只能在完整检出里编，完整构建的快照在精简检出里第一步就停）；发版克隆的 `BASE.md` 已经有「窗口程序」一节（发过单独编的窗口程序）以后，没有 `window_build` 的 SDK 一律拒绝，免得把经典 SDK 自带的旧 `fishtank.exe` 打进包；`window_build` 的版本不晚于整包版本；`window/` 组的目录、基准和精简清单里的头对得上；SDK 里的 `fishtank.exe` 就是记录的那个。
 - 导出补丁时 `window/` 组和经典组一样进 `patches/` 和 `series.json`（`logs/patch-dirs.json` 的键是 `window:<仓库>`），`BASE.md` 的目录表和说明各加一行（说明写出前面多少个和哪个目录是同一批），并在「窗口程序」一节的版本表里加一行（窗口版本、各仓库的目录、`fishtank.exe` 的 SHA-256）；经典版本表里 0.53.0 那一行记上「0.N.P 相同」。源码清单 `manifest-<构建>.xml` 只描述经典引擎。
-- 回放在同一个 `SrcRoot` 回放仓库里建 `window/release/<X>.<Y>`、打 `window-v<版本>`：新目录从基准打整组，上一版发过的目录指上一版 `window/release` 的头，逐提交比树。发布清单的 `Sources` 多一条 `<仓库>-window`，带 `Branch`、`Tag`，首次 `New`，以后 `PrevBranch` 和 `Prev`。找 issue 时只看窗口组里比经典组（或上一版窗口组）多出来的补丁。
+- 回放在同一个 `SrcRoot` 回放仓库里建 `window/release/<X>.<Y>`、打 `window-v<版本>`：新目录从基准打整组，上一版发过的目录指上一版 `window/release` 的头，逐提交比树。发布清单的 `Sources` 多一条 `<仓库>-window`，带 `Branch`、`Tag`，首次 `New`，以后 `PrevBranch` 和 `Prev`。找 issue 时只看窗口组里经典组和以前的窗口组都没有的补丁（按 `git patch-id` 比，重排、rebase 过也不漏）。
 
 离线回放只验证补丁和发版工具，不能代替正式发布前的预检。用实际的 Windows 构建产物组包后，把这一版的发布清单交给维护者的发布脚本跑 `-CheckOnly`。另用同一份候选包核对管理器和引擎的配合，见[新引擎的内存测量](../build/next/README.md#做同机对照前)。
 

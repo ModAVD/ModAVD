@@ -52,7 +52,9 @@ pwsh -NoProfile -File <ModAVD 克隆>\tools\build\window-sparse.ps1 -Root E:\aos
 - common：去掉各库下的 `linux*`、`darwin*` 子目录（约 0.8 GB，完整约 9.1 GB）；
 - clang：根目录的文件、`toolchain-prebuilts\` 和 `external/qemu/android/build/toolchains.json` 指定的版本（约 0.9 GB，完整约 4.8 GB）。
 
-已有的完整检出也可以原地变成精简检出：在 `.repo\local_manifests\` 里用 `<remove-project>` 去掉上面那几个项目（`repo sync` 就不会拉回来），删掉它们的工作区和 `.repo\projects`、`.repo\project-objects` 里对应的目录，再跑 `window-sparse.ps1`。精简检出里做的源码快照会把没有的项目记成 `omitted`，不会给它们编一个提交号；这样的检出只能编窗口，不能拿来发经典引擎（预检会拒绝）。
+已有的完整检出也可以原地变成精简检出：在 `.repo\local_manifests\` 里用 `<remove-project>` 去掉上面那几个项目（`repo sync` 就不会拉回来），删掉它们的工作区和 `.repo\projects`、`.repo\project-objects` 里对应的目录，再跑 `window-sparse.ps1`。精简检出只能编窗口：`-WindowOnly` 的源码快照把没有的项目记成 `omitted`，不会给它们编一个提交号；完整构建（不带 `-WindowOnly`）的快照在精简检出里第一步就停，不会白编一个多小时的经典引擎。
+
+**按 `window.xml` 新拉的检出只给开发者自己编着试，发版用的 `-WindowOnly` 在它上面跑不通。** qemu、gfxstream、crashpad 取的是组织仓库回放出来的 `release/0.53`（`depth=1`），提交号和 `sdk-0.53.0` 的 `build-info.json` 里记的原始 `mas/*` 头不同，`window-snapshot` 要求新头建在经典构建头之上，这一步就会停；导出补丁也拿不到基准提交。发版要在保留 `mas/*` 历史的维护者源码树上原地精简（上一段）。
 
 ## 要装的东西
 
@@ -83,7 +85,8 @@ pwsh -NoProfile -File tools/build/build-sdk.ps1 -WindowOnly -Version 0.54.0 -Wha
 
 ```powershell
 cd E:\aosp\external\qemu
-python android\build\python\cmake.py --out E:\aosp\objs --task-disable compile --task-disable distribution --task-disable prebuilts --task-disable ctest --task-disable genentriestest --task-disable packagesamples --task-disable zipintegrationtests
+# clean、removeleftover 一定要关：clean 默认会删掉整个 --out（这里就是 objs 增量编译缓存）
+python android\build\python\cmake.py --out E:\aosp\objs --task-disable clean --task-disable removeleftover --task-disable compile --task-disable distribution --task-disable prebuilts --task-disable ctest --task-disable emugentest --task-disable genentriestest --task-disable coveragereport --task-disable packagesamples --task-disable zipintegrationtests --task-disable integrationtest
 python <ModAVD 克隆>\tools\build\fishtank.py build --aosp E:\aosp --objs E:\aosp\objs
 # 编出来的在 E:\aosp\objs\distribution-fishtank\fishtank\fishtank.exe。和 ModAVD 0.53.0 起的 sdk\emulator 比 DLL：
 python <ModAVD 克隆>\tools\build\fishtank.py install --objs E:\aosp\objs --engine <ModAVD 根目录的副本>\sdk\emulator --require-same-dlls

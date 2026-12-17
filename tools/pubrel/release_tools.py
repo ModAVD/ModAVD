@@ -1039,20 +1039,20 @@ def snapshot_data(args):
     if args.build == "mas30":
         raise ValueError("mas30 snapshot is frozen; choose a new build number")
     manifest, omitted = checkout_manifest(args.emu_src)
+    if omitted:
+        # The classic engine is only built and released from a full checkout: stop before an hour of building that
+        # preflight would refuse anyway (ModAVD/ModAVD#667 review P3-4). A slim checkout builds the window program only.
+        raise RuntimeError(f"{args.emu_src} is a slim checkout without {', '.join(omitted)}: the classic engine needs a full "
+                           "checkout; for the window program use build-sdk.ps1 -WindowOnly（精简检出只能编窗口程序）")
     data["build"] = args.build
     data["manifest_xml"] = ET.tostring(manifest, encoding="unicode") + "\n"
-    if omitted:
-        # A classic SDK built in a slim checkout: the record says which projects it was not built with (preflight
-        # refuses to release such an SDK as a classic engine).
-        data["omitted"] = omitted
     for series in data["series"]:
         series["head"] = git(Path(args.emu_src) / series["repo"], "rev-parse", "HEAD")
         series["dir"] = series["dir"].split("/")[0] + "/" + args.build
     # Release notes are written after the regression run, so they are read at release time, not frozen here.
     data.pop("changes", None)
     save(args.snapshot, data)
-    print(f"Captured committed revisions for {len(manifest.findall('project'))} projects"
-          + (f"; {len(omitted)} not in this slim checkout: {', '.join(omitted)}" if omitted else ""))
+    print(f"Captured committed revisions for {len(manifest.findall('project'))} projects")
 
 
 def window_snapshot_data(args):
@@ -1100,6 +1100,21 @@ def window_snapshot_data(args):
     print(f"Window {version} on classic {base['build']}: "
           + ("; ".join(f"{s['dir']} = {s['head'][:12]}" for s in series) or "no source change since the classic build")
           + (f"; {len(omitted)} projects not in this slim checkout" if omitted else ""))
+
+
+def check_window_carried(repo):
+    """Once a release shipped a window program built on its own (patches/BASE.md of the release checkout has the
+    window program section), every later release must pack a window-only SDK too: the classic SDK it was built on
+    still carries its own older fishtank.exe, and packing that would silently roll the window program back
+    (ModAVD/ModAVD#667 review P2-1). Without a release checkout there is nothing to compare with."""
+    if not repo:
+        return
+    base = Path(repo) / "patches/BASE.md"
+    if base.is_file() and any(line.startswith(WINDOW_HEADING) for line in base.read_text(encoding="utf-8-sig").splitlines()):
+        raise ValueError("patches/BASE.md 已经记了单独编的窗口程序，这个 SDK 却没有 window_build（不是 build-sdk.ps1 -WindowOnly 编的）："
+                         "打进去的会是它自带的旧 fishtank.exe。用 -WindowOnly 编这一版的，或者用 -Sdk 指定已经发过的窗口 SDK / "
+                         "BASE.md records a separately built window program but this SDK has no window_build: its own older "
+                         "fishtank.exe would ship")
 
 
 def build_number_text(build):
@@ -1223,6 +1238,8 @@ def preflight(args):
     check_sdk_build_id(args.sdk, number)
     if data.get("window_build"):
         check_window_build(data, args.sdk, version)
+    else:
+        check_window_carried(getattr(args, "repository", None))
     # The optional new engine is checked here too, before the long steps: its ZIP against the build
     # manifest, and the marker inside against this release's version.
     next_engine, next_engine_manifest = getattr(args, "next_engine", None), getattr(args, "next_engine_manifest", None)

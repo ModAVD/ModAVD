@@ -52,7 +52,9 @@ pwsh -NoProfile -File <ModAVD clone>\tools\build\window-sparse.ps1 -Root E:\aosp
 - common: without the `linux*` and `darwin*` folders of each library (about 0.8 GB of 9.1 GB);
 - clang: the root files, `toolchain-prebuilts\` and the version `external/qemu/android/build/toolchains.json` names (about 0.9 GB of 4.8 GB).
 
-An existing full checkout can become a slim one in place: remove the projects above with `<remove-project>` in `.repo\local_manifests\` (so `repo sync` does not bring them back), delete their work trees and their folders under `.repo\projects` and `.repo\project-objects`, then run `window-sparse.ps1`. A source snapshot taken in a slim checkout records the missing projects as `omitted` rather than inventing commits for them; such a checkout only builds the window program and cannot release a classic engine (preflight refuses it).
+An existing full checkout can become a slim one in place: remove the projects above with `<remove-project>` in `.repo\local_manifests\` (so `repo sync` does not bring them back), delete their work trees and their folders under `.repo\projects` and `.repo\project-objects`, then run `window-sparse.ps1`. A slim checkout only builds the window program: the `-WindowOnly` source snapshot records the missing projects as `omitted` rather than inventing commits for them; a full build (without `-WindowOnly`) stops at its first snapshot in a slim checkout instead of building the classic engine for an hour in vain.
+
+**A fresh checkout from `window.xml` is for developers building to try; the release's `-WindowOnly` does not work on it.** qemu, gfxstream and crashpad come from the organisation's replayed `release/0.53` (`depth=1`), whose commits differ from the original `mas/*` heads that `sdk-0.53.0`'s `build-info.json` records. `window-snapshot` requires the new heads to build on the classic heads and stops there; the patch export could not reach the base commits either. Releases slim the maintainer's source tree with its `mas/*` history in place (previous paragraph).
 
 ## What to install
 
@@ -83,7 +85,8 @@ Developers building to try it (no release, no snapshot):
 
 ```powershell
 cd E:\aosp\external\qemu
-python android\build\python\cmake.py --out E:\aosp\objs --task-disable compile --task-disable distribution --task-disable prebuilts --task-disable ctest --task-disable genentriestest --task-disable packagesamples --task-disable zipintegrationtests
+# always disable clean and removeleftover: clean deletes the whole --out by default (here the incremental objs cache)
+python android\build\python\cmake.py --out E:\aosp\objs --task-disable clean --task-disable removeleftover --task-disable compile --task-disable distribution --task-disable prebuilts --task-disable ctest --task-disable emugentest --task-disable genentriestest --task-disable coveragereport --task-disable packagesamples --task-disable zipintegrationtests --task-disable integrationtest
 python <ModAVD clone>\tools\build\fishtank.py build --aosp E:\aosp --objs E:\aosp\objs
 # the result is E:\aosp\objs\distribution-fishtank\fishtank\fishtank.exe. Compare its DLLs with sdk\emulator of ModAVD 0.53.0 or later:
 python <ModAVD clone>\tools\build\fishtank.py install --objs E:\aosp\objs --engine <a copy of the ModAVD root>\sdk\emulator --require-same-dlls
