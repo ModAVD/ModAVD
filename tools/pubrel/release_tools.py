@@ -696,7 +696,8 @@ def commits_without_fragment(repo, since, commit):
     return [subject for commit_id, subject in lines if commit_id not in announced]
 
 
-def collect_changelog(path, version, number, changes, notes=None, min_automas=..., notes_en=None):
+def collect_changelog(path, version, number, changes, notes=None, min_automas=..., notes_en=None, *,
+                      min_updater=None, next_only=False):
     """Writes this version's entry of changelog.json from `changes` ({category: [(Chinese, English), ...]}) and returns
     it. An entry that is already there is replaced, except for its hand-written NOTE_CATEGORY items (unless `notes`
     and `notes_en` give new ones, one English for each Chinese) and its min_automas (unless given); a new entry goes
@@ -727,6 +728,10 @@ def collect_changelog(path, version, number, changes, notes=None, min_automas=..
     entry = {"version": tag, "build": number, "min_automas": min_automas,
              "changes": {c: [zh for zh, _ in changes[c]] for c in order},
              "changes_en": {CATEGORY_EN[c]: [en for _, en in changes[c]] for c in order}}
+    if min_updater not in (None, "none"):
+        entry["min_updater"] = min_updater
+    if next_only:
+        entry["next_only"] = True
     entries = [entry if e is old else e for e in entries] if old else [entry] + entries
     # a version that does not belong first (a typo, an old one) is refused by the usual check: leave the file as it was
     original = Path(path).read_bytes()
@@ -852,7 +857,8 @@ def collect_command(args):
                          f"not in this release: {', '.join(missing)}")
     known = ... if args.min_automas is None else (None if args.min_automas == "none" else args.min_automas)
     entry = collect_changelog(args.changelog, version, build_number(args.build), changes, args.note, known,
-                              getattr(args, "note_en", None))
+                              getattr(args, "note_en", None), min_updater=getattr(args, "min_updater", None),
+                              next_only=getattr(args, "next_only", False))
     if automatic:
         holding[AUTO_HELD] = sorted(automatic)
     if holding != previous:
@@ -875,8 +881,9 @@ def read_changelog(path, version, number):
         raise ValueError("changelog.json must be a list")
     seen = []
     for e in entries:
-        if not isinstance(e, dict) or set(e) - {"changes_en"} != {"version", "build", "min_automas", "changes"}:
-            raise ValueError(f"changelog entry needs exactly version/build/min_automas/changes (and changes_en): {e}")
+        if not isinstance(e, dict) or set(e) - {"changes_en", *checks.UPDATER_FIELDS} != {"version", "build", "min_automas", "changes"}:
+            raise ValueError(f"changelog entry needs exactly version/build/min_automas/changes "
+                             f"(optional changes_en/min_updater/next_only): {e}")
         key = checks.version_key(e["version"])
         if not checks.is_build(e["build"]):
             raise ValueError(f"changelog build must be a positive integer (Pkg.BuildId mas-N) or \"0.N.0\": {e['version']}")
@@ -884,6 +891,7 @@ def read_changelog(path, version, number):
             raise ValueError("changelog.json must be sorted newest first without duplicates")
         seen.append(key)
         checks.check_min_automas(e["min_automas"])
+        checks.check_updater_fields(e)
         checks.check_changes({e["version"]: e["changes"]})
         if "changes_en" in e:
             check_changes_en(e)
@@ -4162,6 +4170,7 @@ def text_fields(version, number, upstream, changelog, own=None, engine=None):
         raise ValueError(f"changelog.json: v{version} 没有英文条目（changes_en），重新跑 collect-changelog.ps1 / the v{version} "
                          f"entry has no English items (changes_en): collect it again with collect-changelog.ps1")
     machine = {"version": "v" + version, "build": number, "upstream": upstream, "min_automas": log[0]["min_automas"]}
+    machine.update({k: log[0][k] for k in checks.UPDATER_FIELDS if k in log[0]})
     # Newest first, as many versions as fit: up to MACHINE_VERSIONS, the oldest dropped while the line is over
     # MAX_MACHINE_CHARS (0.45.0: ten versions came to 8264). Only this version alone being too long is left over.
     for count in range(min(checks.MACHINE_VERSIONS, len(log)), 0, -1):
@@ -4414,11 +4423,12 @@ def main():
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
                  # the optional new engine: its built ZIP and the build-next-manifest.json next to it
                  "next-engine", "next-engine-manifest", "kernelsu-next-dir",
-                 # changelog-collect: the AUTO-MAS version this release needs ("none" = no requirement)
-                 "min-automas",
+                 # changelog-collect: the AUTO-MAS and ModAVD versions this release needs ("none" = no requirement)
+                 "min-automas", "min-updater",
                  # component-notes
                  "component", "sums", "notes-output"]:
         parser.add_argument("--" + name)
+    parser.add_argument("--next-only", action="store_true")
     # changelog-collect: a hand-written 说明 item (what the user has to do for this version); repeatable
     parser.add_argument("--note", action="append", default=[])
     # changelog-collect: the English of each --note, in the same order

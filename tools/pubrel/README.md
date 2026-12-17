@@ -80,7 +80,7 @@ python -I tools/pubrel/release_tools.py launcher-check --apk <正式 APK> --laun
 公告的「更新内容」和英文的「What's new」都不手写。用户看得见的改动，各自的 PR 里带一个说明文件（`changelog.d/<名字>.<feat|fix|change|remove>.md`，两行：先中文、再英文，写法见 [changelog.d/README.md](../../changelog.d/README.md)）；发版时把上一版以后新加的文件汇总进 `config/changelog.json`（[#216](https://github.com/ModAVD/ModAVD/issues/216)、[#261](https://github.com/ModAVD/ModAVD/issues/261)）：
 
 ```powershell
-pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version 0.42.0 [-Note "更新前先把实例都关机" -NoteEn "Shut down the instances before updating"] [-MinAutoMas 5.9.0-beta.1]
+pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version 0.42.0 [-Note "更新前先把实例都关机" -NoteEn "Shut down the instances before updating"] [-MinAutoMas 5.9.0-beta.1] [-MinUpdater 0.41.0] [-NextOnly]
 ```
 
 - 读五个仓库的 `changelog.d`：ModAVD 的发版克隆读 HEAD；管理器、截图库、输入法读各自 `upstream` 的 `release/<X>.<Y>` 头（路径取 `-ManagerRepo`、`-ExtrasRepo`、`-ImeRepo` 或本机配置，先 `git fetch upstream --tags`）；ModAVDKernelSU（`-KernelsuRepo`）只有 main，管理器 `upstream` 的 `release/<X>.<Y>` 头上 `internal/kernelsu/profile.go` 有任一模块钉的是这一版的 tag 时才算重发，读 tag `v<版本>`（还没打就读 `upstream/main` 头）。没有这条发版分支的组件算这一版没重新打包，不出条目；管理器、截图库、宿主输入法在分支头上写的版本号（分别见 `internal/buildinfo/buildinfo.go`、`CMakeLists.txt`、`ime/AndroidManifest.xml`）与这一版不符时，也不出条目。
@@ -90,6 +90,7 @@ pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version 0.
 - 每个仓库还会列出上一版以后没带说明文件的提交，过一眼有没有漏掉用户看得见的改动。
 - 某个说明文件这一版先不发（比如回归测出来没修好）：`-Hold <仓库>:<文件名>`（仓库是 ModAVD、ModAVDManager、ModAVDExtras、ModAVDHostIME、ModAVDKernelSU，可以给多个），汇总时跳过它，记进 `config/changelog.json` 旁边的 `changelog-held.json`；下一版汇总时它照旧算新加的。同版重跑不给 `-Hold` 就沿用手填名单；自动保留的文件另标在本版的 `_auto_modavd` 里，每次按本轮 `-KeepIncoming` 重算。收窄或撤掉它，已进包的说明就恢复，手填项不动。`-Hold none` 清掉本版名单，本轮也不自动保留。
 - 「说明」类用 `-Note` 手写，只写这一版要用户动手的事，每条 `-Note` 配一条英文 `-NoteEn`（顺序一样）；重新汇总时留着。`-MinAutoMas` 不给就沿用上一版的，`none` 表示没有要求；它只进第一行机读注释，公告正文不写。构建号是 `0.N.0` 的版本，`min_automas` 至少要 `5.9.0-beta.1`：AUTO-MAS 5.8.0 及以前开机前按 `Pkg.BuildId=mas-N` 查内测包版本，认不出 `0.N.0` 就拦住开机，低了汇总和预检都会停。
+- 换包布局时，用 `-MinUpdater v0.53.0` 指定能安装新包的最低 ModAVD 版本（可省略 `v`）。低于这个版本的用户要先升到指定版本。`-MinUpdater none` 表示不设下限。发只带新引擎的整包时，加 `-NextOnly`，根目录里还有经典（安卓 14）实例时更新器会拦住安装。两项分别写入 `changelog.json` 本版条目和首行机读注释的顶层字段 `min_updater`、`next_only`。每次汇总只写本次指定的限制，没给的或设为 `none` 的就省略，重跑也不保留。
 - 写出来的是 `changelog.json` 最前面本版那一条，`{"version": "v0.42.0", "build": "0.42.0", "min_automas": "5.9.0-beta.1", "changes": {"修复": ["…"]}, "changes_en": {"Fixed": ["…"]}}`（0.41 及以前的条目是 `"build": 41` 这样的整数，照旧留着；0.43 及以前的条目没有 `changes_en`，也照旧留着，只有要发的这一版必须有），重跑会整条换掉。英文分类是 New、Changed、Fixed、Removed、Notes，和中文一一对应、条数一样。`changes_en` 不进机读注释。第一行机读注释从本版往前带 `changelog.json` 的条目，给 AUTO-MAS 跳版本时合并显示：最多 10 版，整行不超过 8000 字，放不下的旧版自动不带；只有本版一条就超过 8000 字时预检才停。
 
 公告里除了「更新内容」只有开头一行：基于的上游版本、各组件的版本（本版重新打包的会标出来）和文档站的链接。分隔行以下、下载表之前是英文的「What's new」：同样意思的开头一行和同样分类的英文条目。它只在 GitHub 的发布页上，不同步到 Mirror 酱，也不算进 4000 字。怎么更新、已知问题、回归怎么测的都不写进公告；这一版有要用户动手的事，用 `-Note` 写成一条「说明」。
