@@ -608,6 +608,11 @@ New-Item -ItemType Directory -Path $classicDir -Force | Out-Null
 [IO.File]::WriteAllText((Join-Path $classicDir '0001-classic.patch'), 'classic patch of this release')
 $tree = Get-Tree $srcTree $head
 Write-Series (Join-Path $Output 'patches\series.json') 2 $head $tree
+# 同一份 series.json 里还有 next/qemu 组（由 Invoke-ReplayNextQemu 回放）：goldfish 的回放不该因它停下
+$seriesPath = Join-Path $Output 'patches\series.json'
+$rows = @(Get-Content -LiteralPath $seriesPath -Raw -Encoding utf8 | ConvertFrom-Json)
+$rows += [pscustomobject]@{ base = '1' * 40; dir = 'next/qemu/1'; head = '2' * 40; repo = 'third_party/qemu'; upstream = 'platform/external/qemu'; count = 1; platforms = @(, @('windows')); tree = '3' * 40 }
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows -Depth 5))
 Check (-not (Test-Path -LiteralPath (Join-Path $Output 'patches\next'))) 'the layout: the package output has no next\ export'
 $classicSource = [ordered]@{ Name = 'qemu'; Repo = 'ModAVD/ModAVDQemu'; Dir = 'qemu/0.51.0'; Head = 'c' * 40; Prev = 'e' * 40; New = $true }
 
@@ -744,6 +749,10 @@ New-Item -ItemType Directory -Path $case | Out-Null
 $SrcRoot = $case
 $Output = Join-Path $case 'out'
 New-Item -ItemType Directory -Path $Output | Out-Null
+# 发版 worktree 的 series.json：这几例没有 next/qemu 组，照旧直接给上游提交打标签
+$Wt = Join-Path $case 'wt'
+New-Item -ItemType Directory -Force (Join-Path $Wt 'patches') | Out-Null
+[IO.File]::WriteAllText((Join-Path $Wt 'patches\series.json'), '[]')
 $replay = Join-Path $SrcRoot 'qemu11'
 New-Repo $replay | Out-Null
 $q = Add-Commit $replay 'qemu.txt' "qemu`n" 'QEMU 11 snapshot'
