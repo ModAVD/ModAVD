@@ -4,6 +4,7 @@
 // Windows, C++17: use the aemu-ui-qt include paths, modavd-keymap.cpp,
 // modavd-keymap-save.cpp, Qt6Core and user32. No engine or input devices.
 #include "android/skin/qt/modavd-keymap.h"
+#include "android/skin/qt/modavd-keymap-guest-label.h"
 #include "android/skin/qt/modavd-keymap-save.h"
 #include "android/skin/linux_keycodes.h"
 #include "android/android-ui/apps/fishtank/agents/keymap_vm_state.h"
@@ -48,6 +49,11 @@ int main(int argc, char** argv) {
     file.close();
 
     using namespace modavd::keymap;
+    CHECK(QString::fromUtf8(guestKeyLabel(false, false).en) == "Press Android Escape");
+    CHECK(QString::fromUtf8(guestKeyLabel(false, true).zh) == QString::fromUtf8("按住 Android Esc"));
+    CHECK(QString::fromUtf8(guestKeyLabel(true, false).zh) == QString::fromUtf8("点按 Android 返回"));
+    CHECK(QString::fromUtf8(guestKeyLabel(true, true).en) == "Hold Android Back");
+    CHECK(QString::fromUtf8(systemBackLabel(true).en) == "Android Back (system action)");
     const auto hwnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0,
                                       HWND_MESSAGE, nullptr, nullptr, nullptr);
     CHECK(hwnd);
@@ -78,7 +84,8 @@ int main(int argc, char** argv) {
     output.guestKey = [&](int key, bool down) {
         edges.push_back(key != LINUX_KEY_ESC ? 0 : down ? 2 : -2);
     };
-    ModavdKeymap mapping(document, std::move(output));
+    static qint64 now = 1000;
+    ModavdKeymap mapping(document, std::move(output), [] { return now; });
     mapping.guestState(false, false);
     CHECK(mapping.reload());
     mapping.viewportChanged(QSize(1280, 720), 0);
@@ -101,6 +108,27 @@ int main(int argc, char** argv) {
     poll(true);
     CHECK(mapping.hintsVisible());
     CHECK(edges == (std::vector<int>{1, 2, -1, -2}));
+    mapping.setGuestKeyReplayWindow(750);
+    edges.clear();
+    CHECK(mapping.input(48, "KeyB", 0, false, false, true, false));
+    CHECK(mapping.input(48, "KeyB", 0, true, false, true, false));
+    CHECK(mapping.input(48, "KeyB", 0, false, false, true, false));
+    now += 500;
+    mapping.guestState(false, false);
+    mapping.guestState(true, false);
+    CHECK(edges == (std::vector<int>{2, -2, -2}));  // one replay candidate
+    edges.clear();
+    CHECK(mapping.input(48, "KeyB", 0, true, false, true, false));
+    CHECK(mapping.input(48, "KeyB", 0, false, false, true, false));
+    now += 751;
+    mapping.guestState(false, false);
+    mapping.guestState(true, false);
+    CHECK(edges == (std::vector<int>{2, -2}));  // old release is never replayed
+    edges.clear();
+    CHECK(mapping.input(48, "KeyB", 0, true, false, true, false));
+    mapping.inputLost();  // normal close sends a release before teardown
+    mapping.inputLost();
+    CHECK(edges == (std::vector<int>{2, -2}));
     mapping.setCapabilities(windowCapabilities(false));
     CHECK(!mapping.hintsVisible());
     qputenv("MODAVD_KEYMAP_MANAGED_CONTEXT", "{}");

@@ -1,0 +1,260 @@
+From 55b6c3efda626582384af829357851ae9e6b8355 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:30:09 +0100
+Subject: [PATCH] =?UTF-8?q?Fishtank=20=E6=9A=82=E5=81=9C=E6=81=A2=E5=A4=8D?=
+ =?UTF-8?q?=E5=90=8E=E8=A1=A5=E5=8F=91=E6=9C=80=E8=BF=91=E7=9A=84=E6=98=A0?=
+ =?UTF-8?q?=E5=B0=84=E6=9D=BE=E9=94=AE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+仅新引擎窗口回补暂停确认滞后时的近期松键，关窗前主动清理，空方案停发状态请求。区分系统返回和映射返回的名称。
+
+Refs ModAVD/ModAVD#576
+---
+ .../apps/fishtank/agents/keymap_vm_state.h    |  6 +++++
+ android/android-ui/apps/fishtank/main.cpp     | 22 +++++++++++++----
+ .../android/skin/qt/emulator-qt-window.cpp    | 10 ++++++++
+ .../src/android/skin/qt/emulator-qt-window.h  |  2 ++
+ .../android/skin/qt/modavd-keymap-editor.cpp  | 13 +++++-----
+ .../skin/qt/modavd-keymap-guest-label.h       | 21 ++++++++++++++++
+ .../src/android/skin/qt/modavd-keymap.cpp     | 24 +++++++++++++++++--
+ .../src/android/skin/qt/modavd-keymap.h       |  4 ++++
+ 8 files changed, 90 insertions(+), 12 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-guest-label.h
+
+diff --git a/android/android-ui/apps/fishtank/agents/keymap_vm_state.h b/android/android-ui/apps/fishtank/agents/keymap_vm_state.h
+index 6fdac9e5..8d9c5baf 100644
+--- a/android/android-ui/apps/fishtank/agents/keymap_vm_state.h
++++ b/android/android-ui/apps/fishtank/agents/keymap_vm_state.h
+@@ -11,6 +11,12 @@ namespace android::fishtank {
+ // threads: a late RPC completion must not reference a destroyed Qt window.
+ class KeymapVmState {
+ public:
++    void reset() {
++        // Invalidate a late reply from an idle polling epoch without touching
++        // the slot held by the RPC callback.
++        mReply = std::make_shared<std::atomic<Result>>(Result::Stopped);
++        mRunning = false;
++    }
+     template <class Query, class Changed>
+     void poll(Query query, Changed changed) {
+         const auto result = mReply->exchange(Result::Pending);
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index 5d962bd8..6e4f6064 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -127,17 +127,31 @@ getGlobalRecordingClient() {
+ // has no VM transitions; query the connected engine without blocking Qt.
+ static void watchKeymapVmState(EmulatorQtWindow* window) {
+     using android::emulation::control::VmRunState;
++    constexpr int kPollMs = 250;
++    static constexpr int kDeadlineMs = 500;
++    window->setKeymapGuestKeyReplayWindow(kPollMs + kDeadlineMs);
++    // Publish the editor receipt even when there is no enabled mapping.
++    window->reportKeymapCapabilities();
+     auto* timer = new QTimer(window);
+-    auto poll = [window, timer, client = gControlClient,
+-                 state = std::make_shared<android::fishtank::KeymapVmState>()] {
++    auto poll = [window, timer, client = gControlClient, inactive = false,
++                 state = std::make_shared<android::fishtank::KeymapVmState>()]() mutable {
+         if (!window->hasKeymap() || window->engineExited()) {
+             timer->stop();
+             return;
+         }
++        if (!window->keymapNeedsGuestStatePolling()) {
++            if (!inactive) {
++                inactive = true;
++                state->reset();
++                window->keymapGuestState(false, false);
++            }
++            return;
++        }
++        inactive = false;
+         state->poll([&](auto done) {
+             auto ctx = client->client()->newContext();
+             ctx->set_deadline(std::chrono::system_clock::now() +
+-                              std::chrono::milliseconds(500));
++                              std::chrono::milliseconds(kDeadlineMs));
+             auto request = std::make_shared<google::protobuf::Empty>();
+             auto reply = std::make_shared<VmRunState>();
+             client->service()->async()->getVmState(
+@@ -151,7 +165,7 @@ static void watchKeymapVmState(EmulatorQtWindow* window) {
+         });
+     };
+     QObject::connect(timer, &QTimer::timeout, window, poll);
+-    timer->start(250);
++    timer->start(kPollMs);
+     poll();
+ }
+ #endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 3153faec..cc4f6051 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -2986,6 +2986,8 @@ void EmulatorQtWindow::slot_releaseBitmap(SkinSurface* s,
+ }
+ 
+ void EmulatorQtWindow::slot_requestClose(QSemaphore* semaphore) {
++    // Queue releases before quit/shutdown even for a non-focus close path.
++    if (mKeymap && keymapGuestKeyIsBack()) mKeymap->inputLost();
+     // When Qt quits while QEMU still runs, as it does when Windows ends the
+     // session, slot_clearInstance has already deleted the tool window: there
+     // is nothing left to ask, so only stop QEMU.
+@@ -4611,6 +4613,14 @@ void EmulatorQtWindow::reportKeymapCapabilities() {
+ #endif
+ }
+ 
++void EmulatorQtWindow::setKeymapGuestKeyReplayWindow(int ms) {
++    if (mKeymap) mKeymap->setGuestKeyReplayWindow(ms);
++}
++
++bool EmulatorQtWindow::keymapNeedsGuestStatePolling() const {
++    return mKeymap && mKeymap->needsGuestStatePolling();
++}
++
+ void EmulatorQtWindow::keymapGuestState(bool running, bool reset) {
+     if (running) reportKeymapCapabilities();
+     if (mKeymap) mKeymap->guestState(running, reset);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 63dcfed8..e228efc8 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -355,6 +355,8 @@ public:
+     QString keymapStatus() const;
+     bool hasKeymap() const { return mKeymap != nullptr; }
+     bool keymapGuestKeyIsBack() const;
++    void setKeymapGuestKeyReplayWindow(int ms);
++    bool keymapNeedsGuestStatePolling() const;
+     void reportKeymapCapabilities();
+     bool keymapHintsVisible() const;
+     const QJsonObject& keymapDocument() const;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+index a219d2d2..e754facf 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+@@ -50,6 +50,7 @@
+ #include "android/skin/qt/emulator-container.h"
+ #include "android/skin/qt/emulator-qt-window.h"
+ #include "android/skin/qt/modavd-keymap-capture.h"
++#include "android/skin/qt/modavd-keymap-guest-label.h"
+ #include "android/skin/qt/modavd-keymap-save.h"
+ #include "android/skin/qt/modavd-keymap.h"
+ 
+@@ -117,16 +118,16 @@ QString localizedActionLabel(const QJsonObject& action, bool guestKeyIsBack) {
+         return ui("LDPlayer joystick", "雷电摇杆");
+     }
+     if (type == "guestKey" && action.value("key") == "ESCAPE") {
+-        if (guestKeyIsBack) {
+-            if (action.value("mode") == "hold") return ui("Hold Android Back", "按住 Android 返回");
+-            if (action.value("mode") == "pulse") return ui("Press Android Back", "点按 Android 返回");
++        const auto mode = action.value("mode");
++        if (mode == "hold" || mode == "pulse") {
++            const auto label = modavd::keymap::guestKeyLabel(guestKeyIsBack, mode == "hold");
++            return ui(label.en, label.zh);
+         }
+-        if (action.value("mode") == "hold") return ui("Hold Android Escape", "按住 Android Esc");
+-        if (action.value("mode") == "pulse") return ui("Press Android Escape", "点按 Android Esc");
+     }
+     if (type == "systemKey") {
++        const auto label = modavd::keymap::systemBackLabel(guestKeyIsBack);
+         return action.value("key") == "HOME" ? ui("Android Home", "Android 主页")
+-                                             : ui("Android Back", "Android 返回");
++                                             : ui(label.en, label.zh);
+     }
+     return ui("Unsupported action", "不支持的动作");
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-guest-label.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-guest-label.h
+new file mode 100644
+index 00000000..7b37417f
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-guest-label.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 ModAVD contributors. SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++namespace modavd::keymap {
++struct GuestLabel {
++    const char* en;
++    const char* zh;
++};
++
++constexpr GuestLabel guestKeyLabel(bool next, bool hold) {
++    if (next) return hold ? GuestLabel{"Hold Android Back", "按住 Android 返回"}
++                          : GuestLabel{"Press Android Back", "点按 Android 返回"};
++    return hold ? GuestLabel{"Hold Android Escape", "按住 Android Esc"}
++                : GuestLabel{"Press Android Escape", "点按 Android Esc"};
++}
++
++constexpr GuestLabel systemBackLabel(bool next) {
++    return next ? GuestLabel{"Android Back (system action)", "Android 返回（系统操作）"}
++                : GuestLabel{"Android Back", "Android 返回"};
++}
++}  // namespace modavd::keymap
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+index 8de62457..98cff72d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+@@ -393,9 +393,25 @@ void ModavdKeymap::setTextMode(bool value) {
+     mOutput.changed();
+ }
+ 
++bool ModavdKeymap::needsGuestStatePolling() const {
++    if (mDocument["enabled"].toBool() || !mPendingGuestKeyUps.isEmpty()) return true;
++    const qint64 now = mNow();
++    for (auto it = mRecentGuestKeyUps.cbegin(); it != mRecentGuestKeyUps.cend(); ++it)
++        if (now - it.value() <= mGuestKeyReplayMs) return true;
++    return false;
++}
++
+ void ModavdKeymap::guestState(bool running, bool reset) {
+     if (!reset && running == mGuestRunning) return;
+     mGuestRunning = running;
++    if (!running && mGuestKeyReplayMs > 0) {
++        const qint64 now = mNow();
++        for (auto it = mRecentGuestKeyUps.cbegin(); it != mRecentGuestKeyUps.cend(); ++it) {
++            if (now - it.value() <= mGuestKeyReplayMs && !mPendingGuestKeyUps.contains(it.key()))
++                mPendingGuestKeyUps.append(it.key());
++        }
++        mRecentGuestKeyUps.clear();
++    }
+     inputLost();
+     if (running) {
+         // QEMU drops keyboard input while the VM is stopped. Release the old
+@@ -712,8 +728,12 @@ bool ModavdKeymap::beginContact(int rule, QPointF position, qint64 now) {
+ 
+ void ModavdKeymap::releaseGuestKey(int key) {
+     mGuestKeyHolds.remove(key);
+-    if (mGuestRunning) mOutput.guestKey(key, false);
+-    else mPendingGuestKeyUps.append(key);
++    if (mGuestRunning) {
++        if (mGuestKeyReplayMs > 0) mRecentGuestKeyUps.insert(key, mNow());
++        mOutput.guestKey(key, false);
++    } else if (!mPendingGuestKeyUps.contains(key)) {
++        mPendingGuestKeyUps.append(key);
++    }
+ }
+ 
+ void ModavdKeymap::end(int rule) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+index bf70b18b..b513a17d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+@@ -48,6 +48,8 @@ public:
+     void cancelNativeTouches(std::optional<quintptr> device = {});
+     void inputLost();
+     void guestState(bool running, bool reset);
++    void setGuestKeyReplayWindow(int ms) { mGuestKeyReplayMs = ms; }
++    bool needsGuestStatePolling() const;
+     void cancel();
+     bool editing() const { return mEditing; }
+     bool compatible() const;
+@@ -151,6 +153,8 @@ private:
+     QSet<int> mRequiredGuestKeys, mAvailableGuestKeys;
+     QHash<int, QSet<int>> mGuestKeyHolds;  // guest key -> active rules
+     QVector<int> mPendingGuestKeyUps;
++    QHash<int, qint64> mRecentGuestKeyUps;
++    int mGuestKeyReplayMs = 0;
+     QSize mSize;
+     int mRotation = 0;
+     int mDeferredModifiers = 0;
