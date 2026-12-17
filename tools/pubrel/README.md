@@ -12,7 +12,7 @@
 
 ## 版本号
 
-公开版本号 `X.Y.Z` 不用手填（[#341](https://github.com/ModAVD/ModAVD/issues/341)）。不给 `-Version` 时，`release-chain.ps1`、`chain-components.ps1`、`collect-changelog.ps1` 和 `release.ps1` 按发版克隆里最大的 `vX.Y.Z` tag 和 `changelog.json` 里对应的构建号算（`python -I tools/pubrel/release_tools.py next-version --build 0.45`）。经典模拟器重编了（`-Build` 和上一版不同）进第二位，版本为 `X.(Y+1).0`。没重编时默认只进第三位，版本为 `X.Y.(Z+1)`。手填 `-Version` 仍要过预检，版本号不合规或 ModAVD 已有这个 tag 就停。
+公开版本号 `X.Y.Z` 不用手填（[#341](https://github.com/ModAVD/ModAVD/issues/341)）。不给 `-Version` 时，`release-chain.ps1`、`chain-components.ps1`、`collect-changelog.ps1` 和 `release.ps1` 按发版克隆里最大的 `vX.Y.Z` tag 和 `changelog.json` 里对应的构建号算（`python -I tools/pubrel/release_tools.py next-version --build 0.45`）。模拟器重编了进第二位，版本为 `X.(Y+1).0`：0.54 起经典引擎本体固定在 0.53.0、不再重编，「模拟器重编」指新引擎这一版重编了（带 `-NextEngineManifest` 时按成品标记的版本比上一版新来判断，成品要按这一版的版本号编；还没编时 `chain-components.ps1`、`collect-changelog.ps1` 给 `-EngineRebuilt`），经典引擎真重编了（`-Build` 和上一版不同）也算。只换窗口程序（`build-sdk.ps1 -WindowOnly`）、管理器或其他组件时只进第三位，版本为 `X.Y.(Z+1)`。预检按同样的规矩核：新引擎这一版重编了，版本号就要进第二位、第三位归零。手填 `-Version` 仍要过预检，版本号不合规或 ModAVD 已有这个 tag 就停。
 
 没重编时，如果有需要区分的大改动，也可以用 `-MinorReason` 写明理由，第二位正好加一，第三位归零。例如上一版是 0.51.1，给 `-Build 0.51 -MinorReason "新引擎实例从调试版系统镜像换成 Google Play 正式版系统镜像"` 得到 0.52.0，不给理由得到 0.51.2。
 
@@ -33,6 +33,8 @@ pwsh -NoProfile -File tools/build/build-sdk.ps1 -Build 0.42 -WhatIf
 目标 `<EmuSrc>\sdk-0.42.0` 已存在时拒绝执行；不用 clean / removeleftover，不执行删除命令。源码必须提交，编译前后提交快照一致才安装产物。
 产物复制到 `sdk-0.42.0/emulator`，`Pkg.BuildId` 写成 `0.42.0`（`-Build mas34` 这种旧写法是 `sdk-mas34`、`mas-34`），旁边保存 `build-info.json` 供发版入口确定对应源码。
 经典引擎编出的窗口程序 `fishtank.exe`（源码树 `objs\distribution-fishtank\fishtank\`）也在这时放到 `sdk-0.42.0\emulator` 的根上，和 `emulator.exe` 并排：不带第二份 Qt，运行时库的查找由管理器启动它时设环境变量解决。放好以后读它的 PE 导入表（`tools\build\fishtank.py`）：除了 Windows 自带的系统库，每个导入的 DLL 都要在 `emulator` 根上、`lib64\` 或 `lib64\qt\lib\` 找得到，缺一个就停并列出缺的；源目录或 `fishtank.exe` 不存在也直接停，不跳过。
+
+0.54 起经典引擎本体不再重编，每版只重编窗口程序：`build-sdk.ps1 -WindowOnly -Version <这一版>` 只配置、只编只装 `fishtank` 一个目标，把底子 SDK（`-BaseSdk`，默认本机配置 `WindowBaseSdk`，再是 `<EmuSrc>\sdk-0.53.0`）复制成 `sdk-0.53.0-w<版本>`、换上新的 `fishtank.exe`，`Pkg.BuildId` 不变；`fishtank.exe` 导入的每个非系统 DLL 都要和底子 SDK 里的逐字节相同，不同就停。`build-info.json` 是底子的经典记录加 `window_build`（版本、精简检出的清单、`window/` 补丁组、`fishtank.exe` 的哈希）。精简源码检出和编译要装的东西见 [tools/build/README.md](../build/README.md)。发版时仍给 `-Build 0.53`，`release-chain.ps1` 不给 `-Sdk` 时优先用 `sdk-0.53.0-w<版本>`。
 
 arm64 执行桥的三个载荷文件（`emulator/resources/modavd/`）不是 AOSP 构建产物，由 `tools/gate/stage-payload.ps1` 单独放进 SDK 树：
 `build-sdk.ps1` 在 `ShouldProcess` 之前先跑一次只读的 `-CheckOnly`（`-WhatIf` 也验），编完 robocopy、写完 `source.properties` 之后再真正放进去。
@@ -166,6 +168,13 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.
 - 构建清单的 `upstream` 和 `BASE.md` 新引擎版本表的 QEMU 列都记公开基线。各组实际构建用的 `head` 和 `tree` 记在 `groups`；发版回放产生的提交号可以不同，所以按构建清单的 `head` 在 `NextSrc` 逐提交比树。
 - 新引擎单独记版本。只重编新引擎时，`-Build` 仍给经典引擎的构建号，`build-next.ps1 -Version` 给这一版的整包版本。`BASE.md` 新引擎版本表按「编成品的版本」查找，新编时在表头下加一行。沿用旧成品时，标记版本和成品 SHA-256 要和原行一致，历史行保持原样。补丁系列变了就得重编。
 - 发布清单（`Write-Plan`）里，`Sources` 首次发布的仓库记 `New`（`Prev` 为空）。QEMU 11 单列 `Branch`、`Tag`，有上一版时记 `PrevBranch` 和 `Prev`；有补丁时 `Dir` 是补丁目录，`Head` 是发版回放头，只有旧版无补丁时才记 `Upstream = true`、`Dir` 为空。其他键：`NextEngine = @{ Version; Sha256 }`（版本是标记里的，可能是沿用的旧版本）；`Window = @{ Sha256 }`（包里带 `fishtank.exe` 时）。
+
+#### 只编窗口时（`build-sdk.ps1 -WindowOnly`）
+
+- SDK 快照的 `window_build` 记窗口程序为哪个版本编的、精简检出的清单（`omitted` 列出精简检出里没有的项目），以及每个比经典构建头前进了的源码仓库一组 `window/<qemu|gfxstream|crashpad>/<版本>`：基准和经典组相同，补丁是经典那一批加上窗口新加的；新头必须建在经典构建头之上。没动的仓库沿用经典目录。
+- 预检核对：经典记录不能来自精简检出（经典引擎只能在完整检出里编）；`window_build` 的版本不晚于整包版本；`window/` 组的目录、基准和精简清单里的头对得上；SDK 里的 `fishtank.exe` 就是记录的那个。
+- 导出补丁时 `window/` 组和经典组一样进 `patches/` 和 `series.json`（`logs/patch-dirs.json` 的键是 `window:<仓库>`），`BASE.md` 的目录表和说明各加一行（说明写出前面多少个和哪个目录是同一批），并在「窗口程序」一节的版本表里加一行（窗口版本、各仓库的目录、`fishtank.exe` 的 SHA-256）；经典版本表里 0.53.0 那一行记上「0.N.P 相同」。源码清单 `manifest-<构建>.xml` 只描述经典引擎。
+- 回放在同一个 `SrcRoot` 回放仓库里建 `window/release/<X>.<Y>`、打 `window-v<版本>`：新目录从基准打整组，上一版发过的目录指上一版 `window/release` 的头，逐提交比树。发布清单的 `Sources` 多一条 `<仓库>-window`，带 `Branch`、`Tag`，首次 `New`，以后 `PrevBranch` 和 `Prev`。找 issue 时只看窗口组里比经典组（或上一版窗口组）多出来的补丁。
 
 离线回放只验证补丁和发版工具，不能代替正式发布前的预检。用实际的 Windows 构建产物组包后，把这一版的发布清单交给维护者的发布脚本跑 `-CheckOnly`。另用同一份候选包核对管理器和引擎的配合，见[新引擎的内存测量](../build/next/README.md#做同机对照前)。
 

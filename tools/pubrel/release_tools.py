@@ -195,6 +195,14 @@ OWN_SOURCES_ROOT = {"LICENSE": "package/LICENSE", "NOTICE": "tools/pubrel/config
 # The reviewed mas30 manifest: the template every later manifest is written from, and the old revisions that tell
 # which source projects changed.
 MANIFEST_MAS30 = REPO / "manifests/manifest-mas30.xml"
+# The slim manifest of the window program fishtank.exe (ModAVD/ModAVD#576): the projects a window-only checkout keeps.
+# A snapshot taken in such a checkout records the other projects of the mas30 template as omitted instead of failing
+# on them; a project this manifest lists must be there.
+WINDOW_MANIFEST = REPO / "manifests/window.xml"
+# Window-only builds (build-sdk.ps1 -WindowOnly) keep the classic engine of an earlier SDK and record their own patch
+# groups window/<qemu|gfxstream|crashpad>/<version>, replayed into the source repositories on window/release/<0.N>
+# with the tag window-v<version>.
+WINDOW_PREFIX = "window/"
 # SHA-256 of the AGPL-3.0 full text with LF line endings (the LICENSE file of AUTO-MAS, 34,523 bytes): the package's
 # LICENSES/AGPL-3.0.txt (any line endings) and modavd-src/LICENSE (exactly) are this text.
 AGPL_SHA256 = "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
@@ -453,12 +461,32 @@ def public_version(args):
     return version
 
 
-def next_version(build, previous_tag, previous_build, minor_reason=""):
-    """A rebuild or an explicit reason advances the minor version. Otherwise advance the patch version."""
+def next_version(build, previous_tag, previous_build, minor_reason="", engine_rebuilt=False):
+    """The minor version advances when the emulator is rebuilt: from 0.54 that is the new engine (`engine_rebuilt`;
+    the classic engine stays at 0.53.0 and only its window program fishtank.exe is rebuilt), and still a classic
+    rebuild (another --build) or an explicit reason. A release that only changes the window program, the manager or
+    other components advances the patch version."""
     x, n, p = checks.version_key(previous_tag)
-    if build_number(build) != previous_build or minor_reason.strip():
+    if build_number(build) != previous_build or minor_reason.strip() or engine_rebuilt:
         return f"{x}.{n + 1}.0"
     return f"{x}.{n}.{p + 1}"
+
+
+def engine_manifest_version(path):
+    """The marker version build-next-manifest.json records for the new engine's ZIP (artifact.marker.version): the
+    release the engine was built for. Reads the manifest only; preflight checks it against the ZIP."""
+    manifest = load(path)
+    marker = (manifest.get("artifact") or {}).get("marker") if isinstance(manifest, dict) else None
+    version = marker.get("version") if isinstance(marker, dict) else None
+    if not isinstance(version, str) or not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
+        raise ValueError(f"{path}: no artifact.marker.version (X.Y.Z) of the new engine")
+    return version
+
+
+def engine_rebuilt_since(engine_version, previous_tag):
+    """Whether a new engine built as `engine_version` was built after the release `previous_tag` (v0.53.2): an
+    engine built for a later version is this release's rebuild; one built for that release or earlier is reused."""
+    return bool(engine_version) and checks.version_key("v" + engine_version) > checks.version_key(previous_tag)
 
 
 def previous_package(repo, changelog):
@@ -475,10 +503,20 @@ def previous_package(repo, changelog):
 
 
 def next_version_command(args):
-    """Print the public version for --build and the optional --minor-reason."""
+    """Print the public version for --build, the optional --minor-reason and whether the new engine is rebuilt:
+    --engine-rebuilt says so before it is built (chain-components.ps1 -EngineRebuilt), --next-engine-manifest reads it
+    from the built engine (marker newer than the previous release = rebuilt; it must then be built as this version)."""
     repo = args.repository or str(REPO)
     tag, build = previous_package(repo, args.changelog or str(HERE / "config/changelog.json"))
-    print(next_version(args.build, tag, build, args.minor_reason))
+    rebuilt = bool(getattr(args, "engine_rebuilt", False))
+    marker = engine_manifest_version(args.next_engine_manifest) if getattr(args, "next_engine_manifest", None) else None
+    if marker:
+        rebuilt = rebuilt or engine_rebuilt_since(marker, tag)
+    version = next_version(args.build, tag, build, args.minor_reason, rebuilt)
+    if marker and engine_rebuilt_since(marker, tag) and marker != version:
+        raise ValueError(f"新引擎成品是按 {marker} 编的，这一版按规矩是 {version}（新引擎重编进第二位）：用 build-next.ps1 -Version "
+                         f"{version} 重编 / the new engine was built as {marker}, this release is {version}: rebuild it")
+    print(version)
 
 
 def package_name(version):
@@ -956,26 +994,132 @@ def baseline_sums(baseline):
     raise ValueError("Baseline source checksum inventory differs from frozen mas30 reference")
 
 
+def window_projects(path=None):
+    """The project paths of the window program's slim manifest (manifests/window.xml)."""
+    return {p.get("path") for p in ET.parse(path or WINDOW_MANIFEST).getroot().findall("project")}
+
+
+def checkout_manifest(emu_src, window_manifest=None):
+    """The mas30 template with every project's committed HEAD in `emu_src`, and the projects it does not have.
+
+    A slim checkout (manifests/window.xml, tools/build/README.md) leaves out what only the classic engine itself
+    needs: such a project is dropped from the manifest and returned as omitted, never given a revision it does not
+    have. A project the window program needs (listed in manifests/window.xml) must be there; a project that is there
+    must have its tracked changes committed."""
+    manifest = ET.parse(MANIFEST_MAS30).getroot()
+    needed = window_projects(window_manifest)
+    omitted = []
+    for proj in list(manifest.findall("project")):
+        path = proj.get("path")
+        repo = Path(emu_src) / safe_rel(path)
+        if not repo.exists():
+            if path in needed:
+                raise RuntimeError(f"{path} is missing from {emu_src}: even a slim checkout needs it "
+                                   "(manifests/window.xml lists it)")
+            omitted.append(path)
+            manifest.remove(proj)
+            continue
+        if changed(repo, untracked="no"):
+            raise RuntimeError(f"Tracked source changes must be committed before building: {path}")
+        proj.set("revision", git(repo, "rev-parse", "HEAD"))
+    return manifest, sorted(omitted)
+
+
 def snapshot_data(args):
     args.build = normalize_build(args.build)
     data = load(HERE / "config/mas30.json")
     if args.build == "mas30":
         raise ValueError("mas30 snapshot is frozen; choose a new build number")
-    manifest = ET.parse(MANIFEST_MAS30)
-    for proj in manifest.getroot().findall("project"):
-        repo = Path(args.emu_src) / safe_rel(proj.get("path"))
-        if changed(repo, untracked="no"):
-            raise RuntimeError(f"Tracked source changes must be committed before building: {proj.get('path')}")
-        proj.set("revision", git(repo, "rev-parse", "HEAD"))
+    manifest, omitted = checkout_manifest(args.emu_src)
     data["build"] = args.build
-    data["manifest_xml"] = ET.tostring(manifest.getroot(), encoding="unicode") + "\n"
+    data["manifest_xml"] = ET.tostring(manifest, encoding="unicode") + "\n"
+    if omitted:
+        # A classic SDK built in a slim checkout: the record says which projects it was not built with (preflight
+        # refuses to release such an SDK as a classic engine).
+        data["omitted"] = omitted
     for series in data["series"]:
         series["head"] = git(Path(args.emu_src) / series["repo"], "rev-parse", "HEAD")
         series["dir"] = series["dir"].split("/")[0] + "/" + args.build
     # Release notes are written after the regression run, so they are read at release time, not frozen here.
     data.pop("changes", None)
     save(args.snapshot, data)
-    print(f"Captured committed revisions for {len(manifest.getroot().findall('project'))} projects")
+    print(f"Captured committed revisions for {len(manifest.findall('project'))} projects"
+          + (f"; {len(omitted)} not in this slim checkout: {', '.join(omitted)}" if omitted else ""))
+
+
+def window_snapshot_data(args):
+    """build-sdk.ps1 -WindowOnly: the base SDK's snapshot (--base-snapshot, its build-info.json) unchanged, which still
+    describes the classic engine the new SDK keeps, plus `window_build`: the version the window program is built for
+    (--version), the slim checkout's manifest and a window/<name>/<version> patch group for each classic source
+    repository whose HEAD moved on from the classic build (the new commits sit on top of it). With --fishtank the
+    built fishtank.exe is recorded too; with --compare the result, fishtank aside, must equal that earlier capture
+    (the sources did not change during the build). Writes --snapshot."""
+    base = load(args.base_snapshot)
+    if base.get("omitted"):
+        raise ValueError(f"{args.base_snapshot}: the base SDK was built in a slim checkout; take a full classic SDK")
+    base.pop("window_build", None)  # a window SDK as base: keep its classic engine, describe this window build
+    version = args.version or ""
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
+        raise ValueError(f"--version must be the release X.Y.Z the window program is built for, not {version!r}")
+    if checks.version_key("v" + version) <= checks.version_key("v" + build_number_text(base["build"])):
+        raise ValueError(f"window version {version} must be newer than the classic build {base['build']}")
+    manifest, omitted = checkout_manifest(args.emu_src)
+    revisions = {p.get("path"): p.get("revision") for p in manifest.findall("project")}
+    series = []
+    for s in base["series"]:
+        head = revisions[s["repo"]]
+        if head == s["head"]:
+            continue
+        try:
+            git(Path(args.emu_src) / safe_rel(s["repo"]), "merge-base", "--is-ancestor", s["head"], head)
+        except RuntimeError:
+            raise ValueError(f"{s['repo']}: HEAD {head[:12]} does not build on the classic {base['build']} head "
+                             f"{s['head'][:12]}: a window-only build adds commits on top of the classic tree") from None
+        name = s["dir"].split("/")[0]
+        series.append({"repo": s["repo"], "upstream": s["upstream"], "base": s["base"], "head": head,
+                       "dir": f"{WINDOW_PREFIX}{name}/{version}"})
+    window = {"version": version, "manifest_xml": ET.tostring(manifest, encoding="unicode") + "\n", "series": series}
+    if omitted:
+        window["omitted"] = omitted
+    if getattr(args, "compare", None):
+        before = load(args.compare).get("window_build") or {}
+        if {k: v for k, v in before.items() if k != "fishtank"} != window:
+            raise ValueError("编译期间源码改变；拒绝标记 SDK / the sources changed during the build; refusing to mark the SDK")
+    if getattr(args, "fishtank", None):
+        exe = Path(args.fishtank)
+        window["fishtank"] = {"file": WINDOW_PROGRAM, "size": exe.stat().st_size, "sha256": sha(exe)}
+    save(args.snapshot, dict(base, window_build=window))
+    print(f"Window {version} on classic {base['build']}: "
+          + ("; ".join(f"{s['dir']} = {s['head'][:12]}" for s in series) or "no source change since the classic build")
+          + (f"; {len(omitted)} projects not in this slim checkout" if omitted else ""))
+
+
+def build_number_text(build):
+    """normalize_build as a version string: mas41 -> 0.41.0, 0.53.0 -> 0.53.0."""
+    build = normalize_build(build)
+    return f"0.{build[3:]}.0" if build.startswith("mas") else build
+
+
+def check_window_build(data, sdk, version):
+    """preflight for an SDK from build-sdk.ps1 -WindowOnly: the snapshot's window_build matches the SDK's
+    fishtank.exe, names this or an earlier release, and its window/ groups sit on the classic series' bases with
+    heads from its own manifest."""
+    window = data["window_build"]
+    if checks.version_key("v" + window["version"]) > checks.version_key("v" + version):
+        raise ValueError(f"window program built for {window['version']}, newer than this package's {version}")
+    revisions = {p.get("path"): p.get("revision") for p in ET.fromstring(window["manifest_xml"]).findall("project")}
+    classic = {s["repo"]: s for s in data["series"]}
+    for s in window["series"]:
+        c = classic.get(s["repo"])
+        name = c["dir"].split("/")[0] if c else None
+        if (not c or s["dir"] != f"{WINDOW_PREFIX}{name}/{window['version']}" or s["base"] != c["base"]
+                or s["upstream"] != c["upstream"] or not re.fullmatch(r"[0-9a-f]{40}", s["head"])
+                or revisions.get(s["repo"]) != s["head"]):
+            raise ValueError(f"window patch group {s.get('dir')!r} disagrees with the classic series or its manifest")
+    record = window.get("fishtank")
+    exe = Path(sdk) / "emulator" / WINDOW_PROGRAM
+    if not record or not exe.is_file() or sha(exe) != record["sha256"]:
+        raise ValueError(f"{exe} is not the fishtank.exe the window build recorded (build-sdk.ps1 -WindowOnly)")
 
 
 def pinned_components(args, pinned_path=COMPONENT_SUMS):
@@ -1062,9 +1206,15 @@ def preflight(args):
         safe_rel(s["dir"])
         if not re.fullmatch(r"[0-9a-f]{40}", s["base"]) or not re.fullmatch(r"[0-9a-f]{40}", s["head"]) or revisions.get(s["repo"]) != s["head"]:
             raise ValueError("Patch series and manifest revisions disagree")
+    if data.get("omitted"):
+        raise ValueError("The classic engine of this SDK was built in a slim checkout (without "
+                         + ", ".join(data["omitted"]) + "); release a classic SDK from a full checkout, or a window-only "
+                         "SDK (build-sdk.ps1 -WindowOnly) on top of one")
     version = public_version(args)
     number = build_number(args.build)
     check_sdk_build_id(args.sdk, number)
+    if data.get("window_build"):
+        check_window_build(data, args.sdk, version)
     # The optional new engine is checked here too, before the long steps: its ZIP against the build
     # manifest, and the marker inside against this release's version.
     next_engine, next_engine_manifest = getattr(args, "next_engine", None), getattr(args, "next_engine_manifest", None)
@@ -1117,7 +1267,8 @@ def preflight(args):
     entries = read_changelog(args.changelog, version, number)
     aosp = aosp_comparisons(args, data["series"], entries)
     lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp,
-                                  minor_reason=getattr(args, "minor_reason", ""))
+                                  minor_reason=getattr(args, "minor_reason", ""),
+                                  engine_version=engine_info.get("version") if isinstance(engine_info, dict) else None)
     c = own.get("community")
     lines.append(f"  社区版管理器：{c['repo']} {c['tag']}，{c['file']} SHA-256 {c['sha256']}（不由 ModAVD 维护，取它当时最新的 Release）"
                  if c else "  社区版管理器：包里没有")
@@ -1670,12 +1821,15 @@ def latest_release(tags):
     return max(tags, key=lambda t: tags[t][0], default=None)
 
 
-def emulator_version_problem(version, number, entries, minor_reason=""):
-    """Check against the previous changelog entry. An explicit reason requests exactly the next minor."""
+def emulator_version_problem(version, number, entries, minor_reason="", engine_version=None):
+    """Check against the previous changelog entry. An explicit reason requests exactly the next minor. A rebuilt
+    emulator advances the minor version: the classic one (another build number) or, from 0.54, the new engine
+    (`engine_version`, its marker, newer than the previous release). Otherwise only the patch version moves."""
     if len(entries) < 2:
         return ""
     prev = entries[1]
     pv, now = checks.version_key(prev["version"]), checks.version_key("v" + version)
+    engine = engine_rebuilt_since(engine_version, prev["version"])
     if minor_reason.strip():
         if now != (pv[0], pv[1] + 1, 0):
             return (f"给了 -MinorReason，版本号要从 {prev['version']} 进到 v{pv[0]}.{pv[1] + 1}.0：v{version} 不对")
@@ -1683,8 +1837,13 @@ def emulator_version_problem(version, number, entries, minor_reason=""):
         if now[:2] <= pv[:2] or now[2] != 0:
             return (f"模拟器重编了（构建 {number}，上一版 {prev['version']} 是 {prev['build']}），版本号要进第二位、第三位归零："
                     f"v{version} 不对")
+    elif engine:
+        if now[:2] <= pv[:2] or now[2] != 0:
+            return (f"新引擎重编了（成品按 {engine_version} 编，上一版是 {prev['version']}），版本号要进第二位、第三位归零："
+                    f"v{version} 不对")
     elif now[:2] != pv[:2] or now[2] <= pv[2]:
-        return (f"模拟器没重编（构建和上一版 {prev['version']} 一样是 {number}），版本号只动第三位：v{version} 不对")
+        return (f"模拟器没重编（经典构建和上一版 {prev['version']} 一样是 {number}，新引擎也没重编），版本号只动第三位："
+                f"v{version} 不对")
     return ""
 
 
@@ -1725,7 +1884,7 @@ def subject_lines(subjects, indent="      ", most=10):
 
 
 def component_table(own, version, number, entries, repository=None, aosp=(), main_ref="refs/remotes/upstream/main",
-                    minor_reason=""):
+                    minor_reason="", engine_version=None):
     """The component version table preflight prints, and why the versions break the rules ([] = they do not).
     Each component: the version (tag) this package ships, the newest release of its repository, and what its main has
     that the shipped commit does not (commits, up to 10 subjects, and changelog.d files); a component that ships an
@@ -1756,7 +1915,10 @@ def component_table(own, version, number, entries, repository=None, aosp=(), mai
         lines.append(f"      {a['repo']} {label} 比上一版（{a['since'][:12]}）多 {len(ahead)} 个提交"
                      + ("  <<< 这一版没重编，要不要带由你定" if ahead and prev and prev["build"] == number else ""))
         lines += subject_lines(ahead, "        ")
-    why = emulator_version_problem(version, number, entries, minor_reason)
+    if engine_version and prev:
+        lines.append(f"  新引擎：成品按 {engine_version} 编，"
+                     f"{'本版重编' if engine_rebuilt_since(engine_version, prev['version']) else '沿用'}")
+    why = emulator_version_problem(version, number, entries, minor_reason, engine_version)
     if why:
         stop.append(why)
     if repository and ("v" + version) in release_tags(repository):
@@ -3246,7 +3408,8 @@ def export_patches(args):
     out = Path(args.output)
     data = load(out / "snapshot.json")
     series_log = []
-    for series in data["series"]:
+    # A window-only SDK (build-sdk.ps1 -WindowOnly) adds its window/ groups to the classic ones it keeps.
+    for series in data["series"] + list((data.get("window_build") or {}).get("series") or []):
         repo = Path(args.emu_src) / safe_rel(series["repo"])
         base, head = series["base"], series["head"]
         git(repo, "merge-base", "--is-ancestor", base, head)
@@ -3299,9 +3462,9 @@ def export_patches(args):
         # already published keeps its directory: its export moves out of patches/, so only new directories are
         # there to copy into the checkout.
         records, text, dirs = merge_patch_records(series_log, *published, out, data["version"], build_number(data["build"]),
-                                                  engine=data.get("engine_next"))
+                                                  engine=data.get("engine_next"), window=data.get("window_build"))
         for s in series_log:
-            if not dirs[s["repo"]]["new"]:
+            if not dirs[series_key(s)]["new"]:
                 moved = out / "work/patches-reused" / safe_rel(s["dir"])
                 moved.parent.mkdir(parents=True, exist_ok=True)
                 (out / s["path"]).rename(moved)
@@ -3602,7 +3765,51 @@ def sync_next_engine(args):
         path.write_text(after, encoding="utf-8", newline="\n")
 
 
-def merge_patch_records(series_log, published, base_text, repo, out, version, number, engine=None):
+def series_key(s):
+    """The logs/patch-dirs.json key of an exported series: its repository, prefixed window: for a window/ group (a
+    window-only build has both the classic group it keeps and its own for the same repository)."""
+    return ("window:" if s["dir"].startswith(WINDOW_PREFIX) else "") + s["repo"]
+
+
+WINDOW_HEADING = "## 窗口程序"
+
+
+def merge_window_version(lines, window, classic, wdirs, columns):
+    """Add the window build's row to BASE.md's window program table (making the section the first time): the window
+    version, for each classic column the window/ group of that repository or the classic directory it keeps, and the
+    SHA-256 of fishtank.exe. An existing row for the same window version must say the same."""
+    names = {d["dir"].split("/")[0]: d["dir"] for d in classic.values()}
+    for d in wdirs.values():
+        names[d["dir"].split("/")[1]] = d["dir"]
+    # plain directory names like the classic version table: a backticked name is the directory table's own row (checks.py)
+    cells = [names[c.lower()] for c in columns]
+    row = f"| {window['version']} | " + " | ".join(cells) + f" | `{window['fishtank']['sha256']}` |"
+    starts = [i for i, line in enumerate(lines) if line.startswith(WINDOW_HEADING)]
+    if not starts:
+        at = next((i for i, line in enumerate(lines) if line.startswith(NEXT_ENGINE_HEADING)), len(lines))
+        block = [WINDOW_HEADING, "",
+                 "0.54 起经典引擎本体不再重编，沿用 0.53.0 的 SDK，每版只重编窗口程序 fishtank.exe（`tools/build/build-sdk.ps1 "
+                 "-WindowOnly`）。窗口自己的补丁组在 `window/<仓库>/<版本>`，回放进源码仓库的 `window/release/<0.N>` 分支和 "
+                 "`window-v<版本>` 标签；这一版没动的仓库沿用经典目录。",
+                 "", "| 窗口版本 | " + " | ".join(columns) + " | fishtank.exe SHA-256 |",
+                 "| --- | " + " | ".join("---" for _ in columns) + " | --- |", row, ""]
+        if at < len(lines) and at and lines[at - 1].strip():
+            block.insert(0, "")
+        lines[at:at] = block
+        return
+    start = starts[0]
+    head, end = base_table(lines[start:], "| 窗口版本 |")
+    head, end = head + start, end + start
+    same = [i for i in range(head + 2, end) if base_cells(lines[i])[0] == window["version"]]
+    if same:
+        if lines[same[0]].strip() != row:
+            raise ValueError(f"patches/BASE.md: the window row for {window['version']} says {lines[same[0]].strip()}, "
+                             f"this build exports {row}")
+        return
+    lines.insert(head + 2, row)
+
+
+def merge_patch_records(series_log, published, base_text, repo, out, version, number, engine=None, window=None):
     """series.json and BASE.md for the release checkout: the published ones with this release added.
 
     A series with the repository, base and head of a published one is that series: it keeps the published directory
@@ -3611,29 +3818,36 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
     licenses of the new patches, what they do) is left as PLACEHOLDER, which the public metadata check refuses, so
     the release commit cannot go in unfilled. Running it again on its own output adds nothing.
     With `engine` (the checked new engine info), a row is added to the new engine's own version table too.
-    Returns (series.json, BASE.md, {repo: {"dir", "new"}})."""
+    With `window` (window_build of a window-only SDK), its window/ groups are new directories like the classic ones
+    (rows and notes, keyed window:<repo>), and the window program table gets its row.
+    Returns (series.json, BASE.md, {series_key: {"dir", "new"}})."""
     by_key = {(p["repo"], p["base"], p["head"]): p for p in published}
     dirs, new = {}, []
     for s in series_log:
+        key = series_key(s)
         old = by_key.get((s["repo"], s["base"], s["head"]))
         if old:
             if (old["count"], old["tree"]) != (s["count"], s["tree"]):
                 raise ValueError(f"patches/{old['dir']} is published with the base and head of {s['repo']} but another "
                                  f"count or tree; check series.json")
-            dirs[s["repo"]] = {"dir": old["dir"], "new": False}
+            dirs[key] = {"dir": old["dir"], "new": False}
             continue
         if any(p["dir"] == s["dir"] for p in published):
             raise ValueError(f"patches/{s['dir']} is already in series.json with another base or head; a stale copy of "
                              f"an earlier run? Restore patches/series.json and BASE.md from main first")
-        dirs[s["repo"]] = {"dir": s["dir"], "new": True}
+        dirs[key] = {"dir": s["dir"], "new": True}
         new.append({k: v for k, v in s.items() if k not in ("trees", "authors", "path")})
+    classic = {k: d for k, d in dirs.items() if not k.startswith("window:")}
+    wdirs = {k: d for k, d in dirs.items() if k.startswith("window:")}
+    window_log = [s for s in series_log if s["dir"].startswith(WINDOW_PREFIX)]
+    series_log = [s for s in series_log if not s["dir"].startswith(WINDOW_PREFIX)]
     lines = base_text.replace("\r\n", "\n").split("\n")
 
     # version table: | 版本 | qemu | gfxstream | Crashpad |, newest first
     build_id = f"`Pkg.BuildId={pkg_build_id(number)}`"
     head, row_index = classic_build_row(lines, build_id)
     columns = base_cells(lines[head])[1:]
-    by_column = {d["dir"].split("/")[0]: d["dir"] for d in dirs.values()}
+    by_column = {d["dir"].split("/")[0]: d["dir"] for d in classic.values()}
     if sorted(c.lower() for c in columns) != sorted(by_column):
         raise ValueError(f"patches/BASE.md: version table columns {columns} differ from the series {sorted(by_column)}")
     want = [by_column[c.lower()] for c in columns]
@@ -3711,7 +3925,29 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
                 continue
             notes.append(f"- {version} 的 {name} 补丁和已发布的 `{d['dir']}` 是同一批提交（基准、分支头都相同），沿用这个目录；"
                          f"{pkg_build_id(number)} 清单注释里写的也是这个目录。")
+    for s in window_log:
+        d = dirs[series_key(s)]
+        if not d["new"] or any(line.startswith(f"- `{d['dir']}` 的 ") for line in lines):
+            continue
+        # the newest published window group of the repository, else its classic one (new entries go first)
+        previous = (next((p for p in published if p["repo"] == s["repo"] and p["dir"].startswith(WINDOW_PREFIX)), None)
+                    or next((p for p in published if p["repo"] == s["repo"]
+                             and not p["dir"].startswith(("next/", WINDOW_PREFIX))), None))
+        same = 0
+        if previous:
+            same = leading_same(sorted(export_dir(out, s).glob("*.patch")),
+                                sorted((repo / "patches" / safe_rel(previous["dir"])).glob("*.patch")))
+        if previous and same == s["count"]:
+            what = f"全部 {s['count']} 个与 `{previous['dir']}` 是同一批提交（补丁文件头里的序号不同）"
+        elif same:
+            what = (f"0001–{same:04d} 与 `{previous['dir']}` 是同一批提交（补丁文件头里的序号不同），"
+                    f"{same + 1:04d}–{s['count']:04d} 是窗口程序 {window['version']} 新增的：{PLACEHOLDER}（新增的补丁各做了什么）")
+        else:
+            what = f"0001–{s['count']:04d} 都是窗口程序 {window['version']} 的：{PLACEHOLDER}（和已发布的目录有什么不同）"
+        notes.append(f"- `{d['dir']}` 的 {what}；经典引擎本体沿用 {pkg_build_id(number)}，只重编 fishtank.exe。")
     lines[at:at] = notes
+    if window and window.get("fishtank"):
+        merge_window_version(lines, window, classic, wdirs, columns)
     if engine:
         merge_next_engine_version(lines, engine, version)
     text = "\n".join(lines)
@@ -3868,8 +4104,10 @@ def sources(args):
             shutil.copyfileobj(src, target)
         summary.append({"file": name, "action": "archived", "revision": rev, "sha256": sha(dest / name)})
     if data["build"] != "mas30":
-        # this build's own series (patches/series.json is the release checkout's, all versions)
-        series = [{k: v for k, v in s.items() if k not in ("trees", "authors", "path")} for s in load(out / "logs/patch-series.json")]
+        # this build's own series (patches/series.json is the release checkout's, all versions); the manifests describe
+        # the classic engine, so a window-only build's window/ groups are left to patches/ and the source repositories
+        series = [{k: v for k, v in s.items() if k not in ("trees", "authors", "path")} for s in load(out / "logs/patch-series.json")
+                  if not s["dir"].startswith(WINDOW_PREFIX)]
         published_series = load(Path(data["own"]["modavd"]["repo"]) / "patches/series.json")
         (dest / ("manifest-" + data["build"] + ".xml")).write_text(
             annotated_manifest(MANIFEST_MAS30.read_text(encoding="utf-8"), new_manifest, data["build"], series,
@@ -4405,7 +4643,7 @@ def cached_privacy_scan(privacy, files, allowlist, cache_path, write_only=False)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
+    parser.add_argument("command", choices=["snapshot", "window-snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "incoming-pr", "component-notes", "next-version", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
                                             "chain-sync", "community-check", "flutter-select", "launcher-check", "launcher-status",
                                             "reexport-candidate"])
@@ -4417,7 +4655,10 @@ def main():
                  # changelog-collect: the AUTO-MAS version this release needs ("none" = no requirement)
                  "min-automas",
                  # component-notes
-                 "component", "sums", "notes-output"]:
+                 "component", "sums", "notes-output",
+                 # window-snapshot (build-sdk.ps1 -WindowOnly): the base SDK's build-info.json, the built fishtank.exe,
+                 # and the capture taken before the build to compare with
+                 "base-snapshot", "fishtank", "compare"]:
         parser.add_argument("--" + name)
     # changelog-collect: a hand-written 说明 item (what the user has to do for this version); repeatable
     parser.add_argument("--note", action="append", default=[])
@@ -4431,6 +4672,8 @@ def main():
     # the public version X.Y.Z (release.ps1 -Version); without it 0.<N>.<--patch> from --build (masN or 0.N)
     parser.add_argument("--version")
     parser.add_argument("--minor-reason", default="", help="Reason to advance the minor version without a rebuild")
+    # next-version: the new engine is rebuilt for this release (advances the minor version, like a rebuilt emulator)
+    parser.add_argument("--engine-rebuilt", action="store_true")
     # preflight: every component must be tagged (release.ps1 -DraftRelease)
     parser.add_argument("--require-tags", action="store_true")
     parser.add_argument("--keep-incoming", action="append", default=[])
@@ -4446,7 +4689,7 @@ def main():
     args = parser.parse_args()
     # a real package always carries the ModAVDExtras files (see pinned_components); only unit tests build without
     args.require_extras = True
-    commands = {"snapshot": snapshot_data, "preflight": preflight, "own": lambda a: owned(a, True), "check-owned": owned,
+    commands = {"snapshot": snapshot_data, "window-snapshot": window_snapshot_data, "preflight": preflight, "own": lambda a: owned(a, True), "check-owned": owned,
                 "launcher-check": lambda a: print(json.dumps(launcher_source(a))),
                 "launcher-status": lambda a: print(launcher_status(a.launcher_repo)),
                 "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay, "incoming": incoming,

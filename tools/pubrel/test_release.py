@@ -5232,6 +5232,263 @@ Invoke-Git $Wt add -- tools/example
         self.assertIn("没有要改的", out)
 
 
+class WindowOnly(unittest.TestCase):
+    """ModAVD/ModAVD#576 from 0.54: the classic engine stays at 0.53.0 and only its window program fishtank.exe is
+    rebuilt (build-sdk.ps1 -WindowOnly) in a slim checkout (manifests/window.xml); the window's own patch groups are
+    window/<repo>/<version>; the new engine's rebuild advances the minor version."""
+    commit_files = staticmethod(ReleaseChecks.commit_files)
+
+    def folder(self):
+        p = WORK / ("window_" + self._testMethodName)
+        p.mkdir(parents=True)
+        return p
+
+    # a tiny mas30 template and window manifest: the three classic repositories, one project only the classic engine
+    # needs (droppable) and one the window program needs too (kept)
+    PROJECTS = ["external/qemu", "hardware/google/gfxstream", "external/crashpad", "external/deqp", "external/zlib"]
+
+    def manifests(self, root):
+        projects = "".join(f'  <project name="platform/{p}" path="{p}" revision="{"0" * 40}"/>\n' for p in self.PROJECTS)
+        template = root / "manifest-mas30.xml"
+        template.write_text(f"<manifest>\n{projects}</manifest>\n", encoding="utf-8")
+        window = root / "window.xml"
+        window.write_text("<manifest>\n" + "".join(f'  <project name="x" path="{p}"/>\n' for p in self.PROJECTS
+                                                  if p != "external/deqp") + "</manifest>\n", encoding="utf-8")
+        return template, window
+
+    def checkout(self, root, skip=()):
+        src = root / "aosp"
+        for p in self.PROJECTS:
+            if p not in skip:
+                self.commit_files(src / p, {"f": p.encode()})
+        return src
+
+    def args(self, **kw):
+        return SimpleNamespace(**kw)
+
+    def test_window_manifest_is_a_subset_that_keeps_what_fishtank_needs(self):
+        """manifests/window.xml: every project comes from the 0.53.0 manifest (same path), the classic-only projects
+        are gone, the three patched repositories come from the organisation's release/0.53."""
+        window = ET.parse(release.WINDOW_MANIFEST).getroot()
+        full = {p.get("path") for p in ET.parse(release.REPO / "manifests/manifest-0.53.0.xml").getroot().findall("project")}
+        paths = {p.get("path") for p in window.findall("project")}
+        self.assertTrue(paths < full)
+        dropped = {"prebuilts/studio/jdk", "external/deqp", "external/adt-infra", "prebuilts/android-emulator-build/archive",
+                   "external/mesa3d", "prebuilts/android-emulator-build/mesa", "prebuilts/android-emulator-build/mesa-deps",
+                   "tools/emulator", "prebuilts/android-emulator-build/system-images"}
+        self.assertEqual(full - paths, dropped)
+        for needed in ("prebuilts/android-emulator-build/qt", "prebuilts/android-emulator-build/common",
+                       "prebuilts/clang/host/windows-x86", "prebuilts/cmake/windows-x86", "prebuilts/ninja/windows-x86",
+                       "external/grpc", "external/webrtc", "device/google/cuttlefish", "hardware/google/aemu"):
+            self.assertIn(needed, paths)
+        remotes = {r.get("name"): r.get("fetch") for r in window.findall("remote")}
+        self.assertEqual(remotes["modavd"], "https://github.com/ModAVD/")
+        own = {p.get("path"): (p.get("name"), p.get("remote"), p.get("revision")) for p in window.findall("project")
+               if p.get("remote") == "modavd"}
+        self.assertEqual(own, {"external/qemu": ("ModAVDQemu", "modavd", "release/0.53"),
+                               "hardware/google/gfxstream": ("ModAVDGfxstream", "modavd", "release/0.53"),
+                               "external/crashpad": ("ModAVDCrashpad", "modavd", "release/0.53")})
+        # the snapshot template's projects a slim checkout may omit are exactly the dropped ones
+        template = {p.get("path") for p in ET.parse(release.MANIFEST_MAS30).getroot().findall("project")}
+        self.assertTrue(template - paths <= dropped | (template - full), template - paths)
+
+    def test_snapshot_in_a_slim_checkout_records_what_is_left_out(self):
+        root = self.folder()
+        template, window = self.manifests(root)
+        with mock.patch.object(release, "MANIFEST_MAS30", template), mock.patch.object(release, "WINDOW_MANIFEST", window):
+            full = self.checkout(root / "full")
+            release.snapshot_data(self.args(build="0.53", emu_src=str(full), snapshot=str(root / "full.json")))
+            data = release.load(root / "full.json")
+            self.assertNotIn("omitted", data)
+            self.assertEqual(len(ET.fromstring(data["manifest_xml"]).findall("project")), 5)
+            slim = self.checkout(root / "slim", skip=("external/deqp",))
+            release.snapshot_data(self.args(build="0.53", emu_src=str(slim), snapshot=str(root / "slim.json")))
+            data = release.load(root / "slim.json")
+            self.assertEqual(data["omitted"], ["external/deqp"])
+            projects = {p.get("path"): p.get("revision") for p in ET.fromstring(data["manifest_xml"]).findall("project")}
+            self.assertNotIn("external/deqp", projects)
+            self.assertEqual(projects["external/zlib"], release.git(slim / "external/zlib", "rev-parse", "HEAD"))
+            self.assertEqual({s["dir"] for s in data["series"]}, {"qemu/0.53.0", "gfxstream/0.53.0", "crashpad/0.53.0"})
+            # a project the window program needs must be there
+            broken = self.checkout(root / "broken", skip=("external/zlib",))
+            with self.assertRaisesRegex(RuntimeError, "external/zlib is missing"):
+                release.snapshot_data(self.args(build="0.53", emu_src=str(broken), snapshot=str(root / "b.json")))
+
+    def test_window_snapshot_adds_window_groups_on_top_of_the_classic_build(self):
+        root = self.folder()
+        template, window = self.manifests(root)
+        with mock.patch.object(release, "MANIFEST_MAS30", template), mock.patch.object(release, "WINDOW_MANIFEST", window):
+            src = self.checkout(root)
+            release.snapshot_data(self.args(build="0.53", emu_src=str(src), snapshot=str(root / "base.json")))
+            base = release.load(root / "base.json")
+            # the window build happens in the slim checkout, with a new fishtank commit on qemu only
+            shutil.rmtree(src / "external/deqp", onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
+            self.commit_files(src / "external/qemu", {"fishtank.cpp": b"new"})
+            head = release.git(src / "external/qemu", "rev-parse", "HEAD")
+            common = dict(base_snapshot=str(root / "base.json"), emu_src=str(src), version="0.54.0", compare=None, fishtank=None)
+            release.window_snapshot_data(self.args(**common, snapshot=str(root / "before.json")))
+            data = release.load(root / "before.json")
+            self.assertEqual({k: v for k, v in data.items() if k != "window_build"}, base)
+            window_build = data["window_build"]
+            self.assertEqual(window_build["version"], "0.54.0")
+            self.assertEqual(window_build["omitted"], ["external/deqp"])
+            qemu = next(s for s in base["series"] if s["repo"] == "external/qemu")
+            self.assertEqual(window_build["series"], [{"repo": "external/qemu", "upstream": qemu["upstream"],
+                                                       "base": qemu["base"], "head": head, "dir": "window/qemu/0.54.0"}])
+            # recording the built exe, compared with the capture before the build
+            exe = root / "fishtank.exe"
+            exe.write_bytes(b"MZ new")
+            release.window_snapshot_data(self.args(**{**common, "compare": str(root / "before.json"), "fishtank": str(exe)},
+                                                   snapshot=str(root / "after.json")))
+            after = release.load(root / "after.json")["window_build"]
+            self.assertEqual(after["fishtank"], {"file": "fishtank.exe", "size": 6, "sha256": release.sha(exe)})
+            # a source change during the build is refused
+            self.commit_files(src / "external/qemu", {"fishtank.cpp": b"newer"})
+            with self.assertRaisesRegex(ValueError, "sources changed during the build"):
+                release.window_snapshot_data(self.args(**{**common, "compare": str(root / "before.json")},
+                                                       snapshot=str(root / "x.json")))
+            # a head that does not build on the classic one is refused, so is a window version not after the build
+            release.git(src / "external/qemu", "checkout", "-q", "--orphan", "other")
+            self.commit_files(src / "external/qemu", {"g": b"unrelated"})
+            with self.assertRaisesRegex(ValueError, "does not build on the classic"):
+                release.window_snapshot_data(self.args(**common, snapshot=str(root / "y.json")))
+            with self.assertRaisesRegex(ValueError, "newer than the classic build"):
+                release.window_snapshot_data(self.args(**{**common, "version": "0.53.0"}, snapshot=str(root / "z.json")))
+            # an SDK whose classic engine was built in a slim checkout cannot be a base
+            release.save(root / "slimbase.json", {**base, "omitted": ["external/deqp"]})
+            with self.assertRaisesRegex(ValueError, "built in a slim checkout"):
+                release.window_snapshot_data(self.args(**{**common, "base_snapshot": str(root / "slimbase.json")},
+                                                       snapshot=str(root / "w.json")))
+
+    def window_data(self, root, sha256):
+        classic = [{"repo": "external/qemu", "upstream": "platform/external/qemu", "base": "a" * 40, "head": "b" * 40,
+                    "dir": "qemu/0.53.0"}]
+        manifest = f'<manifest><project path="external/qemu" revision="{"d" * 40}"/></manifest>'
+        return {"build": "0.53.0", "series": classic,
+                "window_build": {"version": "0.54.0", "manifest_xml": manifest,
+                                 "series": [{**classic[0], "head": "d" * 40, "dir": "window/qemu/0.54.0"}],
+                                 "fishtank": {"file": "fishtank.exe", "size": 2, "sha256": sha256}}}
+
+    def test_preflight_checks_the_window_build_against_the_sdk(self):
+        root = self.folder()
+        exe = root / "sdk/emulator/fishtank.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"MZ")
+        data = self.window_data(root, release.sha(exe))
+        release.check_window_build(data, root / "sdk", "0.54.0")
+        release.check_window_build(data, root / "sdk", "0.54.1")   # a later repack of the same window build
+        with self.assertRaisesRegex(ValueError, "newer than this package"):
+            release.check_window_build(data, root / "sdk", "0.53.9")
+        exe.write_bytes(b"MZ other")
+        with self.assertRaisesRegex(ValueError, "is not the fishtank.exe"):
+            release.check_window_build(data, root / "sdk", "0.54.0")
+        exe.write_bytes(b"MZ")
+        for change in ({"dir": "window/qemu/0.55.0"}, {"base": "f" * 40}, {"head": "e" * 40}, {"dir": "qemu/0.54.0"}):
+            bad = json.loads(json.dumps(data))
+            bad["window_build"]["series"][0].update(change)
+            with self.assertRaisesRegex(ValueError, "disagrees"):
+                release.check_window_build(bad, root / "sdk", "0.54.0")
+
+    def test_patch_records_with_a_window_group(self):
+        """A window-only build keeps the published classic qemu/0.53.0 (its row says 0.54.0 is the same build), adds
+        window/qemu/0.54.0 as a new directory with a note, and writes the window program table; a rerun adds nothing."""
+        root = self.folder()
+        published = {"repo": "external/qemu", "upstream": "platform/external/qemu", "base": "a" * 40, "head": "b" * 40,
+                     "dir": "qemu/0.53.0", "count": 2, "tree": "c" * 40, "platforms": [["windows"], ["all"]]}
+        classic = {**published, "trees": [], "authors": [], "path": "patches/qemu/0.53.0"}
+        window_series = {**published, "head": "d" * 40, "dir": "window/qemu/0.54.0", "count": 3, "tree": "e" * 40,
+                         "platforms": [["windows"], ["all"], ["windows"]], "trees": [], "authors": [],
+                         "path": "patches/window/qemu/0.54.0"}
+        window = {"version": "0.54.0", "series": [window_series], "fishtank": {"sha256": "9" * 64}}
+        base_md = ("# ModAVD 补丁\n\n| 版本 | qemu |\n| --- | --- |\n| 0.53.0（`Pkg.BuildId=0.53.0`） | qemu/0.53.0 |\n\n"
+                   "| 目录 | AOSP 仓库 | 基准 | 补丁数 | 平台 | 回放后的树 | 许可证 |\n| --- | --- | --- | --- | --- | --- | --- |\n"
+                   f"| `qemu/0.53.0` | `platform/external/qemu` | `{'a' * 40}` | 2 | windows / all | `{'b' * 40}` | GPL-2.0 |\n\n"
+                   "- `qemu/0.53.0` 的说明。\n\n## 新一代引擎（`patches/next/`）\n\n说明。\n")
+        number = release.build_number("0.53")
+        with mock.patch.object(release, "leading_same", return_value=2):
+            records, text, dirs = release.merge_patch_records([classic, window_series], [published], base_md, root, root,
+                                                              "0.54.0", number, window=window)
+        self.assertEqual(dirs, {"external/qemu": {"dir": "qemu/0.53.0", "new": False},
+                                "window:external/qemu": {"dir": "window/qemu/0.54.0", "new": True}})
+        self.assertEqual([r["dir"] for r in records], ["window/qemu/0.54.0", "qemu/0.53.0"])
+        self.assertIn("| 0.53.0（`Pkg.BuildId=0.53.0`；0.54.0 相同） | qemu/0.53.0 |", text)
+        for r in records:
+            checks.check_base_row(text, r)
+        self.assertIn("- `window/qemu/0.54.0` 的 0001–0002 与 `qemu/0.53.0` 是同一批提交（补丁文件头里的序号不同），"
+                      "0003–0003 是窗口程序 0.54.0 新增的：", text)
+        self.assertIn("| 窗口版本 | qemu | fishtank.exe SHA-256 |", text)
+        self.assertIn("| 0.54.0 | window/qemu/0.54.0 | `" + "9" * 64 + "` |", text)
+        self.assertLess(text.index(release.WINDOW_HEADING), text.index(release.NEXT_ENGINE_HEADING))
+        self.assertTrue(re.fullmatch(r"(?:next/|window/)?[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", "window/qemu/0.54.0"))
+        with mock.patch.object(release, "leading_same", return_value=2):
+            records2, text2, dirs2 = release.merge_patch_records([classic, window_series], records, text, root, root,
+                                                                 "0.54.0", number, window=window)
+        self.assertEqual(text2, text)
+        self.assertEqual(records2, records)
+        self.assertFalse(dirs2["window:external/qemu"]["new"])
+        # the next window build (0.54.1, a patch release) adds its own row above, after the previous window group
+        window2 = {"version": "0.54.1", "series": [{**window_series, "head": "f" * 40, "dir": "window/qemu/0.54.1",
+                                                    "count": 4, "tree": "1" * 40}], "fishtank": {"sha256": "8" * 64}}
+        with mock.patch.object(release, "leading_same", return_value=3):
+            records3, text3, _ = release.merge_patch_records([classic, window2["series"][0]], records, text, root, root,
+                                                             "0.54.1", number, window=window2)
+        self.assertIn("- `window/qemu/0.54.1` 的 0001–0003 与 `window/qemu/0.54.0` 是同一批提交", text3)
+        rows = [line for line in text3.split("\n") if line.startswith("| 0.54.")]
+        self.assertEqual([line.split("|")[1].strip() for line in rows], ["0.54.1", "0.54.0"])
+        # a different fishtank for an already recorded window version is refused
+        with self.assertRaisesRegex(ValueError, "the window row for 0.54.0"):
+            release.merge_patch_records([classic, window_series], records, text, root, root, "0.54.0", number,
+                                        window={**window, "fishtank": {"sha256": "7" * 64}})
+
+    def test_version_rules_from_0_54(self):
+        """The new engine's rebuild advances the minor version; a release that only changes the window program,
+        the manager or components advances the patch version; -MinorReason stays."""
+        self.assertEqual(release.next_version("0.53", "v0.53.2", "0.53.0"), "0.53.3")
+        self.assertEqual(release.next_version("0.53", "v0.53.2", "0.53.0", engine_rebuilt=True), "0.54.0")
+        self.assertEqual(release.next_version("0.53", "v0.53.2", "0.53.0", minor_reason="理由"), "0.54.0")
+        self.assertTrue(release.engine_rebuilt_since("0.54.0", "v0.53.2"))
+        self.assertFalse(release.engine_rebuilt_since("0.53.0", "v0.53.2"))
+        self.assertFalse(release.engine_rebuilt_since(None, "v0.53.2"))
+        prev = {"version": "v0.53.2", "build": "0.53.0"}
+        entries = lambda v: [{"version": "v" + v, "build": "0.53.0"}, prev]
+        ok = [("0.54.0", "0.54.0"), ("0.53.3", "0.53.0"), ("0.53.3", None)]
+        bad = [("0.53.3", "0.53.3"), ("0.54.1", "0.54.1"), ("0.54.0", None), ("0.54.0", "0.53.0"), ("0.53.2", None)]
+        for version, engine in ok:
+            self.assertEqual(release.emulator_version_problem(version, "0.53.0", entries(version), engine_version=engine), "",
+                             (version, engine))
+        for version, engine in bad:
+            self.assertTrue(release.emulator_version_problem(version, "0.53.0", entries(version), engine_version=engine),
+                            (version, engine))
+        _, stop = release.component_table({}, "0.53.3", "0.53.0", entries("0.53.3"), engine_version="0.54.0")
+        self.assertTrue(stop)
+        lines, stop = release.component_table({}, "0.54.0", "0.53.0", entries("0.54.0"), engine_version="0.54.0")
+        self.assertFalse(stop, stop)
+        self.assertIn("  新引擎：成品按 0.54.0 编，本版重编", lines)
+
+    def test_next_version_command_reads_the_engine(self):
+        root = self.folder()
+        repo, log = root / "modavd", root / "changelog.json"
+        self.commit_files(repo, {"a": b"1"}, "v0.53.2")
+        release.save(log, [{"version": "v0.53.2", "build": "0.53.0"}])
+        cmd = [sys.executable, "-I", "-X", "utf8", str(HERE / "release_tools.py"), "next-version", "--build", "0.53",
+               "--repository", str(repo), "--changelog", str(log)]
+
+        def manifest(version):
+            path = root / f"engine-{version}.json"
+            release.save(path, {"schema": 2, "artifact": {"marker": {"version": version}}})
+            return ["--next-engine-manifest", str(path)]
+
+        run = lambda extra: subprocess.run(cmd + extra, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                           encoding="utf-8")
+        for extra, expected in [([], "0.53.3"), (["--engine-rebuilt"], "0.54.0"), (manifest("0.54.0"), "0.54.0"),
+                                (manifest("0.53.0"), "0.53.3")]:
+            p = run(extra)
+            self.assertEqual((p.returncode, p.stdout.strip()), (0, expected), p.stderr)
+        p = run(manifest("0.54.1"))
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("0.54.0", p.stderr)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", required=True, type=Path)

@@ -8,6 +8,10 @@ runtime libraries, and the manager sets the DLL search path when it starts the p
 The import check reads fishtank.exe's PE import table (regular and delay-load). Every import
 that is not a Windows system library must be found in the engine tree at its root, under
 lib64\\ or under lib64\\qt\\lib\\; anything else stops the build with the list of missing DLLs.
+
+A window-only build (build-sdk.ps1 -WindowOnly, --require-same-dlls) puts the new fishtank.exe into a
+copy of an earlier engine tree; there every imported DLL must also be byte-identical to the one the
+build linked against (check_same_dlls).
 """
 import argparse
 from pathlib import Path
@@ -153,8 +157,42 @@ def check_dependencies(exe, engine):
     return found
 
 
-def install(objs, engine):
-    """Copy <objs>\\distribution-fishtank\\fishtank\\fishtank.exe to <engine>\\fishtank.exe and check it."""
+def _sha256(path):
+    import hashlib
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def check_same_dlls(dist, engine):
+    """A window-only build (build-sdk.ps1 -WindowOnly) ships only fishtank.exe and runs it against the DLLs of an
+    engine tree built earlier (sdk-0.53.0). Every non-system DLL the new fishtank.exe imports must therefore be
+    byte-identical in the fresh fishtank distribution `dist` (what it was linked against) and in `engine` (what it
+    will load): a change to a shared library would otherwise ship an exe that does not match the DLLs next to it.
+
+    Returns {import name: SHA-256} and raises FishtankError listing every DLL that is missing or differs."""
+    dist, engine = Path(dist), Path(engine)
+    built = check_dependencies(dist / EXE, dist)
+    shipped = check_dependencies(dist / EXE, engine)
+    same, differ = {}, []
+    for name in sorted(built):
+        a, b = _sha256(built[name]), _sha256(shipped[name])
+        if a == b:
+            same[name] = a
+        else:
+            differ.append(f"{name}: built {a[:12]} ({built[name].relative_to(dist)}), "
+                          f"engine {b[:12]} ({shipped[name].relative_to(engine)})")
+    if differ:
+        raise FishtankError(
+            "the new fishtank.exe was linked against DLLs that differ from the engine tree it would run with; "
+            "a window-only build cannot ship it (the change touched a shared library: rebuild the classic engine, "
+            "or keep the change out of the shared libraries):\n  " + "\n  ".join(differ) + f"\nengine: {engine}")
+    return same
+
+
+def install(objs, engine, require_same_dlls=False):
+    """Copy <objs>\\distribution-fishtank\\fishtank\\fishtank.exe to <engine>\\fishtank.exe and check it.
+    With `require_same_dlls` (window-only builds) the DLLs it imports must also be byte-identical to the engine's
+    (check_same_dlls), checked before anything is copied."""
     source = Path(objs).joinpath(*DIST, EXE)
     if not source.is_file():
         raise FishtankError(
@@ -164,6 +202,9 @@ def install(objs, engine):
     engine = Path(engine)
     if not engine.is_dir():
         raise FishtankError(f"the product's engine directory does not exist: {engine}")
+    if require_same_dlls:
+        same = check_same_dlls(source.parent, engine)
+        print(f"fishtank.exe: {len(same)} imported DLLs identical to the engine tree's")
     destination = engine / EXE
     shutil.copy2(source, destination)
     found = check_dependencies(destination, engine)
@@ -173,15 +214,45 @@ def install(objs, engine):
     return destination
 
 
+def build(aosp, objs, target="windows"):
+    """Build and install only the fishtank target into <objs>\\distribution-fishtank (build-sdk.ps1 -WindowOnly, after
+    cmake.py has configured <objs> with every compile task disabled). Runs the two commands the source tree's own
+    CompileTask runs for the window program, with the build environment it sets up (Visual Studio, PATH), instead of
+    the whole `install` target."""
+    root = Path(aosp) / "external" / "qemu" / "android" / "build" / "python"
+    if not (root / "aemu").is_dir():
+        raise FishtankError(f"not an emulator source tree (no {root / 'aemu'})")
+    sys.path.insert(0, str(root))
+    import logging
+    from aemu.process.command import Command
+    from aemu.tasks.compile import CompileTask
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    task = CompileTask(Path(aosp), Path(objs), target)
+    for cmd in (task.cmake_cmd_fishtank_build, task.cmake_cmd_fishtank):
+        Command(cmd).with_environment(task.env).run()
+    exe = Path(objs).joinpath(*DIST, EXE)
+    if not exe.is_file():
+        raise FishtankError(f"the fishtank target built, but {exe} is missing")
+    return exe
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("build", help="build and install only the fishtank target (window-only builds)")
+    command.add_argument("--aosp", required=True, type=Path, help="the emulator source tree (repo checkout root)")
+    command.add_argument("--objs", required=True, type=Path, help="its configured objs directory")
     command = commands.add_parser("install", help="copy fishtank.exe into the engine tree and check its imports")
     command.add_argument("--objs", required=True, type=Path, help="the source tree's objs directory")
     command.add_argument("--engine", required=True, type=Path, help="the product's emulator directory")
+    command.add_argument("--require-same-dlls", action="store_true",
+                         help="window-only build: the imported DLLs must be byte-identical to the engine tree's")
     args = parser.parse_args(argv)
     try:
-        install(args.objs, args.engine)
+        if args.command == "build":
+            print(f"fishtank.exe built: {build(args.aosp, args.objs)}")
+            return 0
+        install(args.objs, args.engine, args.require_same_dlls)
     except FishtankError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
