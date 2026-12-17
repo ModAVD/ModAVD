@@ -173,7 +173,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.
 #### 只编窗口时（`build-sdk.ps1 -WindowOnly`）
 
 - SDK 快照的 `window_build` 记窗口程序为哪个版本编的、精简检出的清单（`omitted` 列出精简检出里没有的项目），以及每个比经典构建头前进了的源码仓库一组 `window/<qemu|gfxstream|crashpad>/<版本>`：基准和经典组相同，补丁是经典那一批加上窗口新加的；新头必须建在经典构建头之上。没动的仓库沿用经典目录。
-- 预检核对：经典记录不能来自精简检出（经典引擎只能在完整检出里编，完整构建的快照在精简检出里第一步就停）；发版克隆的 `BASE.md` 已经有「窗口程序」一节（发过单独编的窗口程序）以后，没有 `window_build` 的 SDK 一律拒绝，免得把经典 SDK 自带的旧 `fishtank.exe` 打进包；`window_build` 的版本不晚于整包版本；`window/` 组的目录、基准和精简清单里的头对得上；SDK 里的 `fishtank.exe` 就是记录的那个。
+- 预检核对：经典记录不能来自精简检出（经典引擎只能在完整检出里编，完整构建的快照在精简检出里第一步就停）；发版克隆的 `BASE.md` 已经有「窗口程序」一节（发过单独编的窗口程序）以后，没有 `window_build` 的 SDK 一律拒绝，免得把经典 SDK 自带的旧 `fishtank.exe` 打进包；沿用以前编的窗口 SDK（`window_build` 的版本早于这一版）时，它的 `fishtank.exe` 要和最近发出去的窗口程序（「窗口程序」表的第一行）是同一个，用 `-Sdk` 选了更旧的那份会停；`window_build` 的版本不晚于整包版本；`window/` 组的目录、基准和精简清单里的头对得上；SDK 里的 `fishtank.exe` 就是记录的那个。
 - 导出补丁时 `window/` 组和经典组一样进 `patches/` 和 `series.json`（`logs/patch-dirs.json` 的键是 `window:<仓库>`），`BASE.md` 的目录表和说明各加一行（说明写出前面多少个和哪个目录是同一批），并在「窗口程序」一节的版本表里加一行（窗口版本、各仓库的目录、`fishtank.exe` 的 SHA-256）；经典版本表里 0.53.0 那一行记上「0.N.P 相同」。源码清单 `manifest-<构建>.xml` 只描述经典引擎。
 - 回放在同一个 `SrcRoot` 回放仓库里建 `window/release/<X>.<Y>`、打 `window-v<版本>`：新目录从基准打整组，上一版发过的目录指上一版 `window/release` 的头，逐提交比树。发布清单的 `Sources` 多一条 `<仓库>-window`，带 `Branch`、`Tag`，首次 `New`，以后 `PrevBranch` 和 `Prev`。找 issue 时只看窗口组里经典组和以前的窗口组都没有的补丁（按 `git patch-id` 比，重排、rebase 过也不漏）。
 

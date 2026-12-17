@@ -1123,10 +1123,23 @@ def build_number_text(build):
     return f"0.{build[3:]}.0" if build.startswith("mas") else build
 
 
-def check_window_build(data, sdk, version):
+def window_rows(base_text):
+    """The data rows of BASE.md's window program table, newest first ([] without one): [window version, directories...,
+    fishtank.exe SHA-256]."""
+    lines = base_text.replace("\r\n", "\n").split("\n")
+    if not any(line.startswith(WINDOW_HEADING) for line in lines):
+        return []
+    start = next(i for i, line in enumerate(lines) if line.startswith(WINDOW_HEADING))
+    head, end = base_table(lines[start:], "| 窗口版本 |")
+    return [[c.strip("`") for c in base_cells(line)] for line in lines[start + head + 2:start + end]]
+
+
+def check_window_build(data, sdk, version, repo=None):
     """preflight for an SDK from build-sdk.ps1 -WindowOnly: the snapshot's window_build matches the SDK's
     fishtank.exe, names this or an earlier release, and its window/ groups sit on the classic series' bases with
-    heads from its own manifest."""
+    heads from its own manifest. A window build for an earlier release is a reuse: its fishtank.exe must then be the
+    one the newest released window build shipped (the first row of BASE.md's window table in the release checkout
+    `repo`), or picking an older -w SDK with -Sdk would roll the window program back (ModAVD/ModAVD#667 review)."""
     window = data["window_build"]
     if checks.version_key("v" + window["version"]) > checks.version_key("v" + version):
         raise ValueError(f"window program built for {window['version']}, newer than this package's {version}")
@@ -1143,6 +1156,14 @@ def check_window_build(data, sdk, version):
     exe = Path(sdk) / "emulator" / WINDOW_PROGRAM
     if not record or not exe.is_file() or sha(exe) != record["sha256"]:
         raise ValueError(f"{exe} is not the fishtank.exe the window build recorded (build-sdk.ps1 -WindowOnly)")
+    base = Path(repo) / "patches/BASE.md" if repo else None
+    if window["version"] != version and base and base.is_file():
+        rows = window_rows(base.read_text(encoding="utf-8-sig"))
+        if rows and rows[0][-1] != record["sha256"]:
+            raise ValueError(f"这一版沿用为 {window['version']} 编的窗口程序（fishtank.exe {record['sha256'][:12]}），但最近发出去的窗口程序是 "
+                             f"{rows[0][0]} 编的（{rows[0][-1][:12]}）：会把窗口程序退回旧版。用 build-sdk.ps1 -WindowOnly -Version {version} "
+                             f"编这一版的，或者用 -Sdk 指到 {rows[0][0]} 那一份 / this release reuses the window program built for "
+                             f"{window['version']}, but the newest released one was built for {rows[0][0]}: that would roll it back")
 
 
 def pinned_components(args, pinned_path=COMPONENT_SUMS):
@@ -1237,7 +1258,7 @@ def preflight(args):
     number = build_number(args.build)
     check_sdk_build_id(args.sdk, number)
     if data.get("window_build"):
-        check_window_build(data, args.sdk, version)
+        check_window_build(data, args.sdk, version, getattr(args, "repository", None))
     else:
         check_window_carried(getattr(args, "repository", None))
     # The optional new engine is checked here too, before the long steps: its ZIP against the build

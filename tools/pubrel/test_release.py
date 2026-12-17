@@ -5425,6 +5425,37 @@ class WindowOnly(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "disagrees"):
                 release.check_window_build(bad, root / "sdk", "0.54.0")
 
+    def test_preflight_refuses_reusing_an_older_window_sdk(self):
+        """Review round 3: a release that reuses a window SDK (built for an earlier version) must ship the fishtank.exe
+        the newest released window build shipped (first row of BASE.md's window table); an older -w SDK picked with
+        -Sdk is refused. Before any window shipped, and for this release's own window build, nothing is compared."""
+        root = self.folder()
+        exe = root / "sdk/emulator/fishtank.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"MZ 0.54.0")
+        data = self.window_data(root, release.sha(exe))          # built for 0.54.0
+        repo = root / "checkout"
+        (repo / "patches").mkdir(parents=True)
+        base = repo / "patches/BASE.md"
+        table = lambda *rows: ("# ModAVD 补丁\n\n" + release.WINDOW_HEADING + "\n\n说明。\n\n| 窗口版本 | qemu | fishtank.exe SHA-256 |\n"
+                               "| --- | --- | --- |\n" + "".join(f"| {v} | window/qemu/{v} | `{s}` |\n" for v, s in rows) +
+                               "\n## 新一代引擎（`patches/next/`）\n")
+        # no window shipped yet (0.54 is the first): nothing to compare
+        base.write_text("# ModAVD 补丁\n\n## 新一代引擎（`patches/next/`）\n", encoding="utf-8")
+        release.check_window_build(data, root / "sdk", "0.54.2", repo)
+        # 0.54.1 shipped a newer window: reusing the 0.54.0 one in 0.54.2 is refused
+        base.write_text(table(("0.54.1", "9" * 64), ("0.54.0", release.sha(exe))), encoding="utf-8")
+        self.assertEqual(release.window_rows(base.read_text(encoding="utf-8"))[0], ["0.54.1", "window/qemu/0.54.1", "9" * 64])
+        with self.assertRaisesRegex(ValueError, "newest released one was built for 0.54.1"):
+            release.check_window_build(data, root / "sdk", "0.54.2", repo)
+        # reusing exactly the newest released one passes
+        base.write_text(table(("0.54.0", release.sha(exe))), encoding="utf-8")
+        release.check_window_build(data, root / "sdk", "0.54.2", repo)
+        # this release's own window build is not a reuse; without a release checkout there is nothing to compare
+        base.write_text(table(("0.53.9", "9" * 64)), encoding="utf-8")
+        release.check_window_build(data, root / "sdk", "0.54.0", repo)
+        release.check_window_build(data, root / "sdk", "0.54.2")
+
     def test_preflight_refuses_a_classic_sdk_once_a_window_shipped(self):
         """Review P2-1: after a release shipped its own window program, an SDK without window_build (the classic
         sdk-0.53.0, carrying the old fishtank.exe) is refused; before that, or with no release checkout, it passes."""
