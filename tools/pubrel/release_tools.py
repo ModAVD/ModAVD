@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -1257,7 +1258,10 @@ def preflight(args):
     version = public_version(args)
     number = build_number(args.build)
     check_sdk_build_id(args.sdk, number)
-    if data.get("window_build"):
+    window_input = standalone_window_args(args, data)
+    if window_input:
+        checked_window_archive(*window_input, version)
+    elif data.get("window_build"):
         check_window_build(data, args.sdk, version, getattr(args, "repository", None))
     else:
         check_window_carried(getattr(args, "repository", None))
@@ -1299,6 +1303,8 @@ def preflight(args):
     if changed(REPO, *OWN_SOURCES_ROOT.values()):
         raise ValueError("Uncommitted changes under " + ", ".join(OWN_SOURCES_ROOT.values()) + "; commit first")
     own = checked_sources(args)
+    if window_input:
+        require_window_release_sources(own)
     notice = package_licenses(args.package, own.get("launcher"), own)["NOTICE.txt"].decode("utf-8-sig")
     if profile := own.get("kernelsu_next"):
         for record in profile["files"].values():
@@ -2863,20 +2869,152 @@ def place_next_engine(archive, manifest_path, version, emulator, series_path=Non
     return info
 
 
+
+WINDOW_LAYOUT_MANAGER = "68d8ea3ddaa15859e201b8b48fd73d0f4f86d8a8"
+
+
+def standalone_window_args(args, snapshot):
+    archive = getattr(args, "window_archive", None)
+    manifest = getattr(args, "window_manifest", None)
+    if bool(archive) != bool(manifest):
+        raise ValueError("--window-archive and --window-manifest go together")
+    if not archive:
+        return None
+    if not getattr(args, "next_engine", None) or not getattr(args, "next_engine_manifest", None):
+        raise ValueError("Independent window requires a checked Next engine")
+    if snapshot.get("window_build"):
+        raise ValueError("Do not combine a WindowOnly SDK snapshot with an independent window archive")
+    return archive, manifest
+
+
+def require_window_manager(own):
+    manager = own["manager"]
+    try:
+        git(manager["repo"], "merge-base", "--is-ancestor", WINDOW_LAYOUT_MANAGER, manager["commit"])
+    except RuntimeError as err:
+        raise ValueError("Independent window needs a bundled Manager containing ModAVDManager#491") from err
+
+
+def require_window_release_sources(own):
+    require_window_manager(own)
+    require_window_source_registration()
+
+
+def require_window_source_registration():
+    # A ZIP-authored commit is not source registration. The independent producer has no integration
+    # with SOURCES / modavd-src yet; neither preflight nor standalone assemble may ship a binary.
+    raise ValueError("Independent window source is not registered in SOURCES / modavd-src; "
+                     "release is disabled until the producer's exact corresponding source is included")
+
+
+def window_source_check(_args):
+    require_window_source_registration()
+    print("registered")
+
+
+def checked_window_archive(archive, manifest, version, stage=None):
+    """Stream through the pinned archive, never use ZIP extraction paths."""
+    raw = Path(manifest).read_bytes()
+    descriptor = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=checks.strict_json_pairs)
+    files = checks.check_window_descriptor(descriptor, version)
+    with Path(archive).open("rb") as stream:
+        if (os.fstat(stream.fileno()).st_size != descriptor["archive"]["size"]
+                or hashlib.file_digest(stream, "sha256").hexdigest() != descriptor["archive"]["sha256"]):
+            raise ValueError("Independent window ZIP size or SHA-256 differs")
+        stream.seek(0)
+        with zipfile.ZipFile(stream) as z:
+            entries = z.infolist()
+            if any(e.is_dir() for e in entries):
+                raise ValueError("Independent window ZIP contains a directory entry")
+            if any(e.flag_bits & 1 for e in entries):
+                raise ValueError("Independent window ZIP contains an encrypted entry")
+            names = [e.orig_filename for e in entries]
+            checks.check_window_paths(names)
+            if set(names) != files.keys():
+                raise ValueError("Independent window ZIP file list differs from manifest")
+            for entry in entries:
+                name = entry.orig_filename
+                want = files[name]
+                mode = stat.S_IFMT(entry.external_attr >> 16)
+                if (entry.is_dir() or entry.external_attr & 0x410 or mode not in (0, stat.S_IFREG)
+                        or entry.flag_bits & 1 or entry.file_size != want["size"]):
+                    raise ValueError(f"Independent window ZIP member is not a regular file of the declared size: {name}")
+                with z.open(entry) as inp:
+                    if stage is None:
+                        digest = hashlib.file_digest(inp, "sha256").hexdigest()
+                    else:
+                        target = stage / name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        h = hashlib.sha256()
+                        with target.open("xb") as out:
+                            while chunk := inp.read(1 << 20):
+                                h.update(chunk)
+                                out.write(chunk)
+                        digest = h.hexdigest()
+                if digest != want["sha256"]:
+                    raise ValueError(f"Independent window file SHA-256 differs: {name}")
+    if stage is not None:
+        (stage / checks.WINDOW_DESCRIPTOR).write_bytes(raw)
+    return {"file": checks.WINDOW_PATH, **files[WINDOW_PROGRAM]}, {
+        "archive": descriptor["archive"], "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def place_window_archive(archive, manifest, version, emulator):
+    target = emulator / "window"
+    no_links(target)
+    if target.exists() or (emulator / WINDOW_PROGRAM).exists():
+        raise ValueError("Independent window output collides with an existing window")
+    with tempfile.TemporaryDirectory(prefix=".window-stage-", dir=emulator) as tmp:
+        stage = Path(tmp) / "window"
+        stage.mkdir()
+        info = checked_window_archive(archive, manifest, version, stage)
+        stage.rename(target)
+    return info
+
+
+def standalone_window_notices(dest):
+    folder = dest / "LICENSES"
+    txt = folder / "NOTICE.txt"
+    original = txt.read_text(encoding="utf-8-sig")
+    lines = [line for line in original.splitlines() if line != "./" + WINDOW_PROGRAM]
+    names = ["./window/" + p.relative_to(dest / "sdk/emulator/window").as_posix()
+             for p in sorted((dest / "sdk/emulator/window").rglob("*")) if p.is_file()]
+    lines += ["", "Independent Fishtank window runtime:",
+              "See ./window/LICENSES/NOTICE.txt and NOTICE.csv for the producer's license texts and attributions.",
+              "The paired runtime-manifest.json records the source revision, toolchain and protocol.", "", *names]
+    txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    table = folder / "NOTICE.csv"
+    rows = list(csv.reader(io.StringIO(table.read_text(encoding="utf-8-sig"))))
+    column = rows[0].index("Binaries using the license")
+    for row in rows[1:]:
+        row[column] = " ".join(x for x in row[column].split(" ") if x != "./" + WINDOW_PROGRAM)
+    rows.append(["Independent Fishtank window runtime", "./window/LICENSES/NOTICE.txt",
+                 "See producer notices", " ".join(names), "",
+                 "Producer license texts and attributions: ./window/LICENSES/NOTICE.txt and NOTICE.csv"])
+    table.write_text(render_csv(rows), encoding="utf-8")
+
+
 def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, series_path=None,
-             inventory=SDK_INVENTORY, optional_inventory=SDK_INVENTORY_OPTIONAL, payload_sums=PAYLOAD_SUMS):
+             inventory=SDK_INVENTORY, optional_inventory=SDK_INVENTORY_OPTIONAL, payload_sums=PAYLOAD_SUMS, *, window_input=None):
     """Check the classic engine against the reviewed inventory (base + optional groups), copy what
     ships to <dest>/sdk/emulator, then add the optional new engine from its ZIP. Returns
     (excluded files, metadata for the manifests); a group is either complete or not there at all."""
     sdk, dest = Path(sdk), Path(dest)
     base, groups, rows = read_inventory(inventory, optional_inventory)
     actual = {p.relative_to(sdk).as_posix() for p in sdk.rglob("*") if p.is_file()}
+    independent = groups.pop("standalone-window", set())
     check_inventory(actual, base, groups)
+    if window_input:
+        if not (next_engine and next_engine_manifest):
+            raise ValueError("Independent window needs the Next ZIP and manifest")
+        if independent != {"window/" + rel for rel in checks.WINDOW_REQUIRED}:
+            raise ValueError("Independent window inventory disagrees with the required runtime")
     check_payload(sdk, payload_sums)
     removed, meta = [], {}
     for rel in sorted(actual):
         row = rows[rel]
-        if "建议拿掉" in row["结论"] or "可选拿掉" in row["结论"]:
+        if (window_input and rel == WINDOW_PROGRAM) or "建议拿掉" in row["结论"] or "可选拿掉" in row["结论"]:
             removed.append(rel)
             continue
         copy(sdk / rel, dest / "sdk/emulator" / rel)
@@ -2887,6 +3025,8 @@ def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, se
     if next_engine:
         meta["engine_next"] = place_next_engine(next_engine, next_engine_manifest, version,
                                                dest / "sdk/emulator", series_path)
+    if window_input:
+        meta["window"], meta["window_runtime"] = place_window_archive(*window_input, version, dest / "sdk/emulator")
     return removed, meta
 
 
@@ -3110,6 +3250,9 @@ def assemble(args):
     number = build_number(args.build)
     current = read_changelog(args.changelog, version, number)[0]
     own = checked_sources(args)
+    window_input = standalone_window_args(args, data)
+    if window_input:
+        require_window_release_sources(own)
     # Later steps take the public version and the public sources from the output copy of the snapshot.
     data.update(version=version, patch=checks.version_key("v" + version)[2], upstream=sdk_upstream(args.sdk), min_automas=current["min_automas"],
                 own=own)
@@ -3123,7 +3266,8 @@ def assemble(args):
     repo = getattr(args, "repository", None)
     removed, optional = copy_sdk(sdk, dest, version, getattr(args, "next_engine", None),
                                  getattr(args, "next_engine_manifest", None),
-                                 Path(repo) / "patches/series.json" if repo else None)
+                                 Path(repo) / "patches/series.json" if repo else None,
+                                 **({"window_input": window_input} if window_input else {}))
     if optional:
         data.update(optional)
         # The snapshot later steps read carries what the optional groups added, as the manifest does.
@@ -3150,6 +3294,8 @@ def assemble(args):
                  flutter=own.get("community_flutter"), bridge=own.get("bridge_next"))
     if profile:
         check_bundled_ksu(dest, own)
+    if window_input:
+        standalone_window_notices(dest)
     check_notice_coverage(dest)
     for name0 in ["NOTICE.txt", "NOTICE.csv"]:
         copy(dest / "LICENSES" / name0, dest / "sdk/emulator" / name0)
@@ -3401,11 +3547,11 @@ def check_notice_coverage(dest):
     missing = []
     for p in sorted(Path(dest).rglob("*")):
         rel = p.relative_to(dest).as_posix()
-        if not p.is_file() or (rel.startswith("LICENSES/") and rel not in ("LICENSES/NOTICE.txt", "LICENSES/NOTICE.csv")):
+        if not p.is_file() or rel == MANIFEST or (rel.startswith("LICENSES/") and rel not in ("LICENSES/NOTICE.txt", "LICENSES/NOTICE.csv")):
             continue
         if rel.startswith("sdk/"):
             sub = rel.removeprefix("sdk/emulator/")
-            if sub.startswith(("resources/modavd/", f"{ENGINE_NEXT}/kernelsu/", f"{ENGINE_NEXT}/bridge-next/")) and sub not in named_sdk:
+            if sub.startswith(("resources/modavd/", f"{ENGINE_NEXT}/kernelsu/", f"{ENGINE_NEXT}/bridge-next/", "window/")) and sub not in named_sdk:
                 missing.append(rel)
         elif rel not in named:
             missing.append(rel)
@@ -3502,7 +3648,15 @@ def verify_zip(args):
                          + ", ".join(differing[:10]))
     if any("sdk/emulator/" + r in got for r in removed):
         raise ValueError(f"{archive.name}: excluded SDK file is present")
-    checks.check_manifest(tree)
+    verified = checks.check_manifest(tree)
+    if (verified.get("window", {}).get("file") == checks.WINDOW_PATH) != bool(data.get("window_runtime")):
+        raise ValueError("Independent window package layout differs from packing snapshot")
+    if runtime := data.get("window_runtime"):
+        path = tree / checks.WINDOW_PREFIX / checks.WINDOW_DESCRIPTOR
+        if (sha(path) != runtime["manifest_sha256"]
+                or load(path)["archive"] != runtime["archive"] or data["window"] != verified.get("window")):
+            raise ValueError("Independent window archive identity differs from packing snapshot")
+        check_notice_coverage(tree)
     save(out / "logs/verify-zip.json", {"files": len(expected), "hash_differences": 0, "excluded": len(removed), "utf8": True, "top_level_folder": False})
     print(f"ZIP verified: {len(expected)} files at the package root; slash paths; UTF-8 flags; excluded files absent; manifest matches")
 
@@ -4809,12 +4963,13 @@ def main():
     parser.add_argument("command", choices=["snapshot", "window-snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "incoming-pr", "component-notes", "next-version", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
                                             "chain-sync", "community-check", "flutter-select", "launcher-check", "launcher-status",
-                                            "reexport-candidate"])
+                                            "reexport-candidate", "window-source-check"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "community-flutter", "flutter-pin", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
                  # the optional new engine: its built ZIP and the build-next-manifest.json next to it
                  "next-engine", "next-engine-manifest", "kernelsu-next-dir", "next-bridge-so", "next-gate-so",
+                 "window-archive", "window-manifest",
                  # changelog-collect: the AUTO-MAS and ModAVD versions this release needs ("none" = no requirement)
                  "min-automas", "min-updater",
                  # component-notes
@@ -4863,6 +5018,7 @@ def main():
                 "next-engine-series": next_engine_series, "sync-next-engine": sync_next_engine, "next-ksu-profile": next_ksu_profile_command,
                 "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
                 "reexport-candidate": reexport_candidate,
+                "window-source-check": window_source_check,
                 # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
                 "flutter-select": lambda a: print(json.dumps(select_flutter(a.community_flutter, a.output))),
                 "community-check": lambda a: print(json.dumps(community_release(a.community_manager)))}

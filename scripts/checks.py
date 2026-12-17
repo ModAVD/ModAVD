@@ -261,6 +261,174 @@ def check_announcement(text, version=None, build=None):
     return data
 
 
+
+# Independent window runtime, aligned with Manager #491; NOTICE files come from its producer.
+WINDOW_PATH = "window/fishtank.exe"
+WINDOW_PREFIX = "sdk/emulator/window/"
+WINDOW_DESCRIPTOR = "runtime-manifest.json"
+# Manager #491 (root.MinEmulatorBuild); lockstep tested against its source snapshot.
+WINDOW_NEXT_MIN_BUILD = (0, 25, 0)
+WINDOW_BLOCKED_SUFFIXES = (".bat", ".cmd", ".com", ".scr", ".ps1", ".psm1", ".vbs", ".vbe",
+                           ".js", ".jse", ".wsf", ".wsh", ".hta", ".msi", ".msp", ".lnk", ".url")
+WINDOW_REQUIRED = frozenset({
+    "LICENSES/NOTICE.csv",
+    "LICENSES/NOTICE.txt",
+    "MSVCP140.dll",
+    "Qt6CoreAndroidEmu.dll",
+    "Qt6GuiAndroidEmu.dll",
+    "Qt6NetworkAndroidEmu.dll",
+    "Qt6OpenGLAndroidEmu.dll",
+    "Qt6PositioningAndroidEmu.dll",
+    "Qt6QmlAndroidEmu.dll",
+    "Qt6QmlModelsAndroidEmu.dll",
+    "Qt6QuickAndroidEmu.dll",
+    "Qt6QuickWidgetsAndroidEmu.dll",
+    "Qt6SvgAndroidEmu.dll",
+    "Qt6SvgWidgetsAndroidEmu.dll",
+    "Qt6WebChannelAndroidEmu.dll",
+    "Qt6WebEngineCoreAndroidEmu.dll",
+    "Qt6WebEngineWidgetsAndroidEmu.dll",
+    "Qt6WebSocketsAndroidEmu.dll",
+    "Qt6WidgetsAndroidEmu.dll",
+    "VCRUNTIME140.dll",
+    "VCRUNTIME140_1.dll",
+    "fishtank.exe",
+    "libabseil_dll.dll",
+    "lib/ca-bundle.pem",
+    "lib64/gles_swiftshader/libEGL.dll",
+    "lib64/gles_swiftshader/libGLES_CM.dll",
+    "lib64/gles_swiftshader/libGLESv2.dll",
+    "lib64/qt/bin/QtWebEngineProcess.exe",
+    "lib64/qt/plugins/iconengines/qsvgiconAndroidEmu.dll",
+    "lib64/qt/plugins/platforms/qwindowsAndroidEmu.dll",
+    "lib64/qt/resources/icudtl.dat",
+    "lib64/qt/resources/qtwebengine_devtools_resources.pak",
+    "lib64/qt/resources/qtwebengine_resources.pak",
+    "lib64/qt/resources/qtwebengine_resources_100p.pak",
+    "lib64/qt/resources/qtwebengine_resources_200p.pak",
+    "lib64/qt/translations/qtwebengine_locales/en-US.pak",
+    "libandroid-emu-agents.dll",
+    "libandroid-emu-base-logging.dll",
+    "libandroid-emu-curl.dll",
+    "libandroid-emu-metrics.dll",
+    "libandroid-emu-protos.dll",
+    "liblibprotobuf.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+})
+
+def strict_json_pairs(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError(f"Duplicate manifest key: {key!r}")
+        result[key] = value
+    return result
+
+
+def check_window_paths(names):
+    """Only unambiguous regular Windows paths under the component's private root."""
+    files, dirs = set(), {}
+    for name in names:
+        parts = name.split("/")
+        key = name.lower()
+        for part in parts:
+            if (not re.fullmatch(r"[A-Za-z0-9._+-]+", part) or part.endswith(".")
+                    or re.fullmatch(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])", part.split(".")[0], re.I)):
+                raise ValueError(f"Unsafe window archive path: {name!r}")
+        if (key == WINDOW_DESCRIPTOR or parts[0].lower() in {"engine-next", "qemu", "window"}
+                or parts[-1].lower() in {"source.properties", "build-info.json", "modavd-engine.json"}
+                or key.endswith(WINDOW_BLOCKED_SUFFIXES)
+                or (key.endswith(".exe") and key not in {"fishtank.exe", "lib64/qt/bin/qtwebengineprocess.exe"})):
+            raise ValueError(f"Unexpected engine or old executable in window archive: {name!r}")
+        if key in files:
+            raise ValueError(f"Duplicate or case-conflicting window file: {name!r}")
+        files.add(key)
+        for i in range(1, len(parts)):
+            folder = "/".join(parts[:i])
+            if dirs.setdefault(folder.lower(), folder) != folder:
+                raise ValueError(f"Case-conflicting window directory: {folder!r}")
+    if files & dirs.keys():
+        raise ValueError("Window archive has a file/directory conflict")
+
+
+def check_window_descriptor(data, version):
+    if (not isinstance(data, dict) or set(data) != {"schema", "kind", "platform", "version", "archive", "source", "files"}
+            or type(data["schema"]) is not int or data["schema"] != 1
+            or data["kind"] != "standalone-window" or data["platform"] != "win-x64"
+            or data["version"] != version):
+        raise ValueError("Window manifest kind, platform, schema or release version differs")
+    src = data["source"]
+    if (not isinstance(src, dict) or set(src) != {"repo", "commit", "toolchain", "protocol"}
+            or not isinstance(src["repo"], str)
+            or not re.fullmatch(r"https://[A-Za-z0-9.-]+/[A-Za-z0-9_.\-/]+", src["repo"])
+            or not isinstance(src["commit"], str) or not re.fullmatch(r"[a-f0-9]{40}", src["commit"])
+            or any(not isinstance(src[k], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._+/,:=-]{0,199}", src[k])
+                   for k in ("toolchain", "protocol"))):
+        raise ValueError("Window manifest needs pinned source, toolchain and protocol")
+    archive, files = data["archive"], data["files"]
+    def digest(item):
+        return (isinstance(item, dict) and set(item) == {"size", "sha256"}
+                and type(item["size"]) is int and item["size"] > 0
+                and isinstance(item["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", item["sha256"]))
+    if not digest(archive) or not isinstance(files, dict) or any(not digest(item) for item in files.values()):
+        raise ValueError("Window manifest has an invalid size or SHA-256")
+    check_window_paths(files)
+    if missing := WINDOW_REQUIRED - files.keys():
+        raise ValueError(f"Window manifest missing required files: {sorted(missing)}")
+    if not any(n.startswith("LICENSES/") and n not in WINDOW_REQUIRED for n in files):
+        raise ValueError("Window manifest missing full license text")
+    return files
+
+
+def check_standalone_window(tree, data, files):
+    window = data.get("window") or {}
+    standalone = {name: record for name, record in files.items() if name.lower().startswith(WINDOW_PREFIX)}
+    if not standalone and window.get("file") != WINDOW_PATH:
+        return  # old layout or no optional window
+    if data["platform"] != "win-x64" or window.get("file") != WINDOW_PATH or not data.get("engine_next"):
+        raise ValueError("Independent window needs explicit Windows manifest and Next engine")
+    if any(n.lower() == "sdk/emulator/fishtank.exe" for n in files):
+        raise ValueError("Independent window cannot coexist with the old window EXE")
+    entry = standalone.get(WINDOW_PREFIX + "fishtank.exe")
+    if not entry or window != {"file": WINDOW_PATH, **entry}:
+        raise ValueError("Window file/size/SHA must identify the independent EXE")
+    manifest = WINDOW_PREFIX + WINDOW_DESCRIPTOR
+    path = tree / manifest
+    if manifest not in standalone:
+        raise ValueError("Missing embedded standalone window manifest")
+    descriptor = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=strict_json_pairs)
+    expected = check_window_descriptor(descriptor, data["version"].removeprefix("v"))
+    if standalone != {**{WINDOW_PREFIX + n: r for n, r in expected.items()}, manifest: standalone[manifest]}:
+        raise ValueError("Independent window package contents differ from its verified runtime manifest")
+    # Same shared files the Manager requires on an explicitly Next-only input.
+    shared = ("qemu-img.exe", "resources/modavd/modavd-prefetch")
+    core = ("engine-next/emulator.exe", "engine-next/emulator-check.exe",
+            "engine-next/bin/qemu-system-x86_64.exe", "engine-next/modavd-engine.json")
+    prefix = "sdk/emulator/"
+    if any(files.get(prefix + n, {}).get("size", 0) <= 0 for n in core + shared):
+        raise ValueError("Independent window package lacks essential Next or shared runtime files")
+    marker = json.loads((tree / prefix / core[-1]).read_text(encoding="utf-8-sig"), object_pairs_hook=strict_json_pairs)
+    next_info = data["engine_next"]
+    if (not isinstance(marker, dict) or marker.get("version") != next_info["version"] or marker.get("base_commit") != next_info["base_commit"]
+            or not WINDOW_NEXT_MIN_BUILD <= version_key("v" + marker["version"]) <= version_key(data["version"])):
+        raise ValueError("Standalone window package has a mismatched Next engine marker")
+    sums = marker.get("sha256")
+    if not isinstance(sums, dict):
+        raise ValueError("Standalone window package lacks Next engine hashes")
+    for n in (core[0], core[2]):
+        rel = n.removeprefix("engine-next/")
+        if sums.get(rel) != files[prefix + n]["sha256"]:
+            raise ValueError("Standalone window package has a mismatched Next engine hash")
+    # Reject a half-present classic runtime; the assembly path still checks the full SDK inventory.
+    classic = ("emulator.exe", "source.properties", "qemu/windows-x86_64/qemu-system-x86_64.exe",
+               "qemu/windows-x86_64/qemu-system-x86_64-headless.exe")
+    if any(n.lower() in {prefix + classic[0], prefix + classic[1]} or n.lower().startswith(prefix + "qemu/")
+           for n in files):
+        if any(files.get(prefix + n, {}).get("size", 0) <= 0 for n in classic):
+            raise ValueError("Independent window package has an incomplete classic runtime")
+
+
 def check_manifest(tree):
     """modavd-manifest.json lists every other file of the package with its size and SHA-256."""
     tree = Path(tree)
@@ -298,6 +466,7 @@ def check_manifest(tree):
                 actual[rel] = {"size": p.stat().st_size, "sha256": hashlib.file_digest(f, "sha256").hexdigest()}
     if data["files"] != actual:
         raise ValueError("Manifest file list differs from the package")
+    check_standalone_window(tree, data, actual)
     return data
 
 

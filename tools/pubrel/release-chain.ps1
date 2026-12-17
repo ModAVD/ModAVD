@@ -91,7 +91,8 @@ param(
     [string]$MinorReason = '',
     # release.ps1 -KeepIncoming: incoming/ topics already merged but not in this release's patch series (the engine they
     # patch is not rebuilt this time); they stay in incoming/ for the next rebuild
-    [string[]]$KeepIncoming = @()
+    [string[]]$KeepIncoming = @(),
+    [string]$WindowArchive, [string]$WindowManifest
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -102,6 +103,24 @@ $Utf8 = [Text.UTF8Encoding]::new($false)
 # pwsh -File 把 `-IssueNumbers 1,2` 当成一个字符串
 $IssueNumbers = @($IssueNumbers | ForEach-Object { $_ -split ',' } | Where-Object { $_.Trim() } | ForEach-Object { [int]$_ })
 $SkipExtrasAsset = @($SkipExtrasAsset | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
+function Stop-Chain([string]$m) { throw "停在「$script:CurrentStage」：$m`n处理完再跑同一条命令，做过的会跳过。" }
+# 第 0 步先挡还不能发版的独立窗口：不算版本、不读归档、不创建工作目录，也不查询或修改远端。
+$script:CurrentStage = 'preflight'
+function Resolve-ReleasePython([string]$configured) {
+    if (-not $configured) { $configured = $env:MODAVD_PYTHON }
+    if (-not $configured) { $configured = Use-Local Python $null '-Python' -Optional }
+    if (-not $configured) { $configured = (Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
+    if (-not $configured) { throw '找不到 Python 3.12：给 -Python，或者设 MODAVD_PYTHON、本机配置 Python' }
+    $configured
+}
+if ($PSBoundParameters.ContainsKey('WindowArchive') -or $PSBoundParameters.ContainsKey('WindowManifest')) {
+    try { $Python = Resolve-ReleasePython $Python }
+    catch { Stop-Chain $_.Exception.Message }
+    $registration = (& $Python -B -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') window-source-check 2>&1) -join [Environment]::NewLine
+    if ($LASTEXITCODE) { Stop-Chain $registration }
+    if ($registration.Trim() -cne 'registered') { Stop-Chain 'Cannot confirm independent window source registration' }
+}
 
 # ---- 参数和本机配置
 if (-not $Repository) { $Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
@@ -121,10 +140,7 @@ $LicensePackage = Use-Local LicensePackage $null '-LicensePackage' -Optional
 $EmuSrc = Use-Local EmuSrc $null '-EmuSrc'
 $PrivateRules = if ($env:MODAVD_PRIVATE_RULES) { $env:MODAVD_PRIVATE_RULES } else { Use-Local PrivateRules $null '-PrivateRules' }
 $PrivateRules = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PrivateRules)
-if (-not $Python) { $Python = $env:MODAVD_PYTHON }
-if (-not $Python) { $Python = Use-Local Python $null '-Python' -Optional }
-if (-not $Python) { $Python = (Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
-if (-not $Python) { throw '找不到 Python 3.12：给 -Python，或者设 MODAVD_PYTHON、本机配置 Python' }
+$Python = Resolve-ReleasePython $Python
 # 外部程序：变量名、函数名都不和 git、gh 撞（PowerShell 不分大小写）
 $GitExe = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $GhExe = (Get-Command gh -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
@@ -150,8 +166,6 @@ function Step([string]$m) { Write-Host "== $m" -ForegroundColor Cyan }
 function Ok([string]$m) { Write-Host "   ok  $m" -ForegroundColor Green }
 function Note([string]$m) { Write-Host "   $m" }
 function Warn([string]$m) { Write-Host "   注意：$m" -ForegroundColor Yellow }
-# 要人处理的停下：说清楚停在哪、怎么接着跑
-function Stop-Chain([string]$m) { throw "停在「$script:CurrentStage」：$m`n处理完再跑同一条命令，做过的会跳过。" }
 function Sha([string]$f) { (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant() }
 function Write-Lf([string]$path, [string]$text) { [IO.File]::WriteAllText($path, $text, $Utf8) }
 # release/<版本>.SHA256SUMS.txt 的写法：按文件名逐字节排序，每行「哈希  名字」，LF，末尾一个换行
@@ -222,7 +236,15 @@ $WindowTag = "window-v$Version"
 # 不给 -Sdk 时的默认 SDK。只换了窗口程序的 SDK（build-sdk.ps1 -WindowOnly）叫 sdk-<构建号>-w<版本>：有这一版的就用它。
 # 没有这一版的、却有别的 sdk-<构建号>-w*（窗口编给了别的版本号，或这一版忘了编）时停下要求给 -Sdk：退回 sdk-<构建号>
 # 会把那份构建自带的旧 fishtank.exe 打进包（ModAVD#667 审查 P2-1）。一个 -w 都没有才是经典 SDK 本身。
-function Get-DefaultSdk([string]$emuSrc, [string]$buildFull, [string]$version) {
+function Get-DefaultSdk([string]$emuSrc, [string]$buildFull, [string]$version, [bool]$standaloneWindow = $false) {
+    # A paired independent window replaces the root executable itself; it needs the plain classic SDK.
+    if ($standaloneWindow) {
+        $classic = Join-Path $emuSrc "sdk-$buildFull"
+        if (-not (Test-Path -LiteralPath $classic -PathType Container)) {
+            throw "独立窗口归档需要经典基础 SDK：缺少 $classic；请用 -Sdk 指定完整经典 SDK，不要使用 -w SDK"
+        }
+        return $classic
+    }
     $windowSdk = Join-Path $emuSrc "sdk-$buildFull-w$version"
     if (Test-Path -LiteralPath $windowSdk -PathType Container) { return $windowSdk }
     $others = @(Get-ChildItem -LiteralPath $emuSrc -Directory -Filter "sdk-$buildFull-w*" -ErrorAction SilentlyContinue | ForEach-Object Name | Sort-Object)
@@ -231,10 +253,9 @@ function Get-DefaultSdk([string]$emuSrc, [string]$buildFull, [string]$version) {
     }
     Join-Path $emuSrc "sdk-$buildFull"
 }
-if (-not $Sdk) { $Sdk = Get-DefaultSdk $EmuSrc $BuildFull $Version }
+if (-not $Sdk) { $Sdk = Get-DefaultSdk $EmuSrc $BuildFull $Version ([bool]$WindowArchive) }
 if (-not $WorkRoot) { $WorkRoot = Join-Path (Use-Local TempRoot $null '-WorkRoot') "rel-$Version" }
 $Wt = Join-Path $WorkRoot 'ModAVD'
-$script:CurrentStage = 'preflight'
 # 已有工作树按磁盘上的工具核；新建时除非明确不取上游，否则等 Fetch-All 后再选基线。
 if ($KeepIncoming -and ($NoFetch -or (Test-Path -LiteralPath $Wt))) { Assert-IncomingTools }
 New-Item -ItemType Directory -Force $WorkRoot, (Join-Path $WorkRoot 'logs') | Out-Null
@@ -849,6 +870,10 @@ function Get-PackageFingerprint($files, $ksuProfile) {
     $in['file:NextGateSo'] = if ($bridgePair.Count) { Sha $bridgePair[1] } else { '' }
     $in['file:NextEngine'] = if ($NextEngine) { Sha $NextEngine } else { '' }
     $in['file:NextEngineManifest'] = if ($NextEngineManifest) { Sha $NextEngineManifest } else { '' }
+    if ($WindowArchive) {
+        $in['file:WindowArchive'] = Sha $WindowArchive
+        $in['file:WindowManifest'] = Sha $WindowManifest
+    }
     if ($KernelsuNextDir) {
         if (-not $ksuProfile) { Stop-Chain '管理器没有新引擎的 KernelSU 清单' }
         foreach ($name in ($ksuProfile.files.PSObject.Properties.Name | Sort-Object)) {
@@ -1035,6 +1060,7 @@ function Invoke-Package($files) {
     if ($KeepIncoming) { $a += @('-KeepIncoming', ($KeepIncoming -join ',')) }
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
     if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
+    if ($WindowArchive) { $a += @('-WindowArchive', $WindowArchive, '-WindowManifest', $WindowManifest) }
     if ($KernelsuNextDir) { $a += @('-KernelsuNextDir', $KernelsuNextDir) }
     if ($bridgePair.Count) { $a += @('-NextBridgeSo', $bridgePair[0], '-NextGateSo', $bridgePair[1]) }
     if ($CommunityManager) { $a += @('-CommunityManager', $CommunityManager) }
@@ -1729,6 +1755,13 @@ try {
     }
     foreach ($pair in @(@('NextEngine', $NextEngine), @('NextEngineManifest', $NextEngineManifest))) {
         if ($pair[1] -and -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { Stop-Chain "$($pair[0]) 指的文件不存在：$($pair[1])" }
+    }
+    if ([bool]$WindowArchive -ne [bool]$WindowManifest) { Stop-Chain '-WindowArchive and -WindowManifest go together' }
+    if ($WindowArchive) {
+        if (-not $NextEngine) { Stop-Chain '-WindowArchive requires -NextEngine and -NextEngineManifest' }
+        foreach ($path in @($WindowArchive, $WindowManifest)) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Stop-Chain "Window input does not exist: $path" }
+        }
     }
     try { $bridgePair = @(Resolve-NextBridgePair $NextEngine $NextBridgeSo $NextGateSo) }
     catch { Stop-Chain $_.Exception.Message }
