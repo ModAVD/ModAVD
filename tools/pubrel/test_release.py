@@ -3254,6 +3254,30 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn("Keep this section.", new_md)
         self.assertTrue((again / candidate_dir).is_dir())
 
+        # Only Crashpad changes this time. The previous candidate reused its published directory.
+        record(again, title)
+        before = release.git(checkout, "rev-parse", "HEAD")
+        crashpad = "external/crashpad"
+        self.assertEqual(release.load(again / "logs/patch-dirs.json")[crashpad],
+                         {"dir": f"crashpad/{earlier}", "new": False})
+        self.commit_files(src / crashpad, {"a": b"crashpad fix\n"}, message="fix crashpad")
+        fixed = [dict(s, head=release.git(src / crashpad, "rev-parse", "HEAD")) if s["repo"] == crashpad else s
+                 for s in rebuilt]
+        with self.assertRaisesRegex(ValueError, "the row for .* names"):
+            export("stale-crashpad", snapshot(fixed))
+        prepare(fixed)
+        self.assertEqual(release.git(checkout, "rev-parse", "HEAD^"), before)
+        self.assertEqual(release.git(checkout, "diff", "--name-only", upstream, "HEAD", "--", "patches"), "")
+        updated = export("new-crashpad", snapshot(fixed))
+        self.assertEqual(release.load(updated / "logs/patch-dirs.json")[crashpad],
+                         {"dir": f"crashpad/{version}", "new": True})
+        self.assertEqual(release.load(updated / metadata[1])[3:], published)
+        record(updated, title)
+        head = release.git(checkout, "rev-parse", "HEAD")
+        prepare(fixed)
+        self.assertEqual(release.git(checkout, "rev-parse", "HEAD"), head)
+        self.assertFalse(release.changed(checkout))
+
     def test_patch_records_update_the_qemu_license_section(self):
         """A new qemu series that continues the previous one: the license section's list of commits and the replay
         example follow (0.38.0 did both by hand)."""

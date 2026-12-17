@@ -3302,21 +3302,33 @@ def reexport_candidate(args):
 
     index = "patches/series.json"
     base = "patches/BASE.md"
-    current = load(repo / index)
+    head = git(repo, "rev-parse", "HEAD")
+    current = json.loads(git(repo, "show", f"{head}:{index}"))
     by_dir = {p["dir"]: p for p in current}
     old = [by_dir[s["dir"]] for s in series if s["dir"] in by_dir]
-    if not any((o["repo"], o["base"], o["head"]) != (s["repo"], s["base"], s["head"])
-               for s in series if (o := by_dir.get(s["dir"]))):
+    if not old:
+        return
+    # Compare every group in the build row, including reused directories. Only the directories
+    # named for this build belong to the candidate and can be withdrawn below.
+    number = build_number(build)
+    lines = git(repo, "show", f"{head}:{base}").splitlines()
+    _, row = classic_build_row(lines, f"`Pkg.BuildId={pkg_build_id(number)}`")
+    dirs = base_cells(lines[row])[1:] if row is not None else []
+    candidate_dirs = {s["dir"] for s in old}
+    if len(dirs) != len(groups) or not candidate_dirs.issubset(dirs) or any(d not in by_dir for d in dirs):
+        raise ValueError(f"{base}: missing or inconsistent patch directories for {build}")
+    previous = {p["repo"]: (p["base"], p["head"]) for p in (by_dir[d] for d in dirs)}
+    if previous.keys() != groups.keys():
+        raise ValueError(f"{base}: expected the three classic series for {build}")
+    if previous == {s["repo"]: (s["base"], s["head"]) for s in series}:
         return
     if changed(repo) or git(repo, "branch", "--show-current") != f"release-prep/{version}":
         raise ValueError(f"Re-export requires a clean release-prep/{version} worktree; no patches were changed")
     # Same-build package releases must never replace a previously published build. Refuse even a stale
     # candidate if its directories have since appeared on one of the known upstream branches.
-    number = build_number(build)
     build_version = f"0.{number}.0" if type(number) is int else number
     if build_version != version or git(repo, "tag", "--list", "v" + version):
         raise ValueError(f"Refusing to replace patches of published or reused build {build_version}")
-    candidate_dirs = {s["dir"] for s in old}
     refs = git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/upstream/main",
                "refs/remotes/upstream/release/" + version.rsplit(".", 1)[0]).splitlines()
     if not refs:
@@ -3358,7 +3370,6 @@ def reexport_candidate(args):
 
     paths = [base, index, *patch_dirs]
     no_links(repo / "patches")
-    head = git(repo, "rev-parse", "HEAD")
     patch = run("git", "-C", repo, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
                 parent, export, "--", *paths)
     for var in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
@@ -3395,6 +3406,26 @@ NEXT_ENGINE_HEADING = "## 新一代引擎"
 
 def base_cells(line):
     return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def base_table(lines, header):
+    """Index of the header row and of the first line after the table."""
+    starts = [i for i, line in enumerate(lines) if line.startswith(header)]
+    if len(starts) != 1 or starts[0] + 1 >= len(lines) or not lines[starts[0] + 1].startswith("| --- "):
+        raise ValueError(f"patches/BASE.md: no single table starting with {header!r}")
+    end = starts[0] + 2
+    while end < len(lines) and lines[end].startswith("|"):
+        end += 1
+    return starts[0], end
+
+
+def classic_build_row(lines, build_id):
+    """The classic version table header and the row for this build, if already exported."""
+    head, end = base_table(lines, "| 版本 |")
+    rows = [i for i in range(head + 2, end) if build_id in base_cells(lines[i])[0]]
+    if len(rows) > 1:
+        raise ValueError(f"patches/BASE.md: more than one version row for {build_id}")
+    return head, rows[0] if rows else None
 
 
 def next_engine_bounds(lines):
@@ -3525,55 +3556,39 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
         new.append({k: v for k, v in s.items() if k not in ("trees", "authors", "path")})
     lines = base_text.replace("\r\n", "\n").split("\n")
 
-    def table(header):
-        """Index of the header row and of the first line after the table."""
-        starts = [i for i, line in enumerate(lines) if line.startswith(header)]
-        if len(starts) != 1 or not lines[starts[0] + 1].startswith("| --- "):
-            raise ValueError(f"patches/BASE.md: no single table starting with {header!r}")
-        end = starts[0] + 2
-        while end < len(lines) and lines[end].startswith("|"):
-            end += 1
-        return starts[0], end
-
-    def cells(line):
-        return [c.strip() for c in line.strip().strip("|").split("|")]
-
     # version table: | 版本 | qemu | gfxstream | Crashpad |, newest first
-    head, end = table("| 版本 |")
-    columns = cells(lines[head])[1:]
+    build_id = f"`Pkg.BuildId={pkg_build_id(number)}`"
+    head, row_index = classic_build_row(lines, build_id)
+    columns = base_cells(lines[head])[1:]
     by_column = {d["dir"].split("/")[0]: d["dir"] for d in dirs.values()}
     if sorted(c.lower() for c in columns) != sorted(by_column):
         raise ValueError(f"patches/BASE.md: version table columns {columns} differ from the series {sorted(by_column)}")
     want = [by_column[c.lower()] for c in columns]
     # The rows are keyed by the build, not by the version: one build can be published under several versions (a
     # repack, or since 0.41 a release that changes only what is around the emulator, e.g. 0.41.0 on mas-40).
-    build_id = f"`Pkg.BuildId={pkg_build_id(number)}`"
-    rows = [i for i in range(head + 2, end) if build_id in cells(lines[i])[0]]
-    if len(rows) > 1:
-        raise ValueError(f"patches/BASE.md: more than one version row for {build_id}")
     # Only the first export of a build describes it: a rerun, or another version of a published build, adds no notes.
-    first = not rows
-    if rows:
-        row = cells(lines[rows[0]])
+    first = row_index is None
+    if row_index is not None:
+        row = base_cells(lines[row_index])
         if row[1:] != want:
             raise ValueError(f"patches/BASE.md: the row for {build_id} names {row[1:]}, this build exports {want}")
         # the version as a whole (0.4.0 is not in 0.40.0)
         if not re.search(rf"(?<![0-9.]){re.escape(version)}(?![0-9])", row[0]):
             # another version of a published build: 0.37.0（`Pkg.BuildId=mas-37`；0.37.1 相同）
             row[0] = re.sub(r"）$", f"；{version} 相同）", row[0]) if row[0].endswith("）") else f"{row[0]}（{version} 相同）"
-            lines[rows[0]] = "| " + " | ".join(row) + " |"
+            lines[row_index] = "| " + " | ".join(row) + " |"
     else:
         lines.insert(head + 2, f"| {version}（{build_id}） | " + " | ".join(want) + " |")
 
     # directory table: | 目录 | AOSP 仓库 | 基准 | 补丁数 | [平台 |] 回放后的树 | 许可证 |, grouped by repository, newest
     # first (the 平台 column is there since ModAVD/ModAVD#266)
-    head, end = table("| 目录 |")
-    with_platform = "平台" in cells(lines[head])
+    head, end = base_table(lines, "| 目录 |")
+    with_platform = "平台" in base_cells(lines[head])
     for s in reversed(new):
         if any(f"`{s['dir']}`" in line for line in lines[head + 2:end]):
             continue
         group = s["dir"].split("/")[0] + "/"
-        at = next((i for i in range(head + 2, end) if cells(lines[i])[0].startswith("`" + group)), end)
+        at = next((i for i in range(head + 2, end) if base_cells(lines[i])[0].startswith("`" + group)), end)
         platform = f" {platform_summary(s['platforms'])} |" if with_platform else ""
         lines.insert(at, f"| `{s['dir']}` | `{s['upstream']}` | `{s['base']}` | {s['count']} |{platform} `{s['head']}` | "
                          f"{PLACEHOLDER}：按所改文件的文件头逐个归许可证，写法照下面几行 |")
@@ -3583,7 +3598,7 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
     # version (- 0.43.0 的 gfxstream 补丁…), wherever it is after the directory table: since ModAVD/ModAVD#266 a section
     # with a bullet list of its own (## 平台判断和待实测) stands between them. A list without such a note has to be
     # right under the table.
-    head, end = table("| 目录 |")
+    head, end = base_table(lines, "| 目录 |")
     known = {f"- `{p['dir']}` 的 " for p in published} | {f"- `{s['dir']}` 的 " for s in new}
     version_note = re.compile(r"- \S+ 的 (?:" + "|".join(map(re.escape, columns)) + r") 补丁")
     at = next((i for i in range(end, len(lines))
