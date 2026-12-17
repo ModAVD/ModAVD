@@ -60,7 +60,7 @@ try {
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
-$wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
+$wanted = @('Invoke-Components', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
     'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
@@ -523,6 +523,17 @@ Write-Host '== Candidate patch re-export'
         $global:LASTEXITCODE = 0
     }
     Invoke-Package @{}
+
+    # Model interruption after the forward commit but before Save-State.
+    $savedAfter = Get-Content -LiteralPath $StatePath -Raw
+    $savedKey = $pk.data.worktree
+    $advanced = Add-Commit $Wt 'patches/synthetic.txt' 'changed commit' 'another forward commit'
+    $Python = { throw 're-export must not run with an unverified HEAD' }
+    $PwshExe = { throw 'packager must not run with an unverified HEAD' }
+    Check-Throws { Invoke-Package @{} } '工作树干净.*HEAD.*记录的打包状态不符.*尚未保存状态' 'a clean HEAD drift is not reported as unstaged changes'
+    Check ((Invoke-Git $Wt rev-parse HEAD) -ceq $advanced -and
+        (Get-Content -LiteralPath $StatePath -Raw) -ceq $savedAfter -and
+        $pk.data.worktree -ceq $savedKey) 'a clean but unrecorded forward commit leaves HEAD and saved state untouched'
 }
 
 # ================= 跑主流程的第 4、5 步（包括两处 -Until），不运行其他阶段。
@@ -567,6 +578,7 @@ Write-Host '== Repackage after automatic changelog commits'
     $PwshExe = {
         switch (Split-Path $args[2] -Leaf) {
             'collect-changelog.ps1' {
+                if ($calls.mustNotCollect) { throw 'collector must not run with an unverified HEAD' }
                 & python -I -X utf8 $collector changelog-collect --build $Build --version $Version --repository $Wt `
                     --changelog $changelog --min-automas 5.9.0-beta.1 --note $args[$args.IndexOf('-Note') + 1] --note-en $args[$args.IndexOf('-NoteEn') + 1]
                 if ($LASTEXITCODE) { throw 'changelog-collect failed' }
@@ -585,6 +597,21 @@ Write-Host '== Repackage after automatic changelog commits'
             default { throw "unexpected command: $($args[2])" }
         }
     }
+    # 正常续跑从第 4 步核已保存的打包摘要；模拟撤回补丁已经提交、但新摘要还没写盘。
+    $export = Add-Commit $Wt 'patches/synthetic.patch' 'candidate' 'export candidate patch'
+    $State = @{ stages = @{} }
+    Done 'package' @{ fingerprint = 'previous'; output = $Output; worktree = (Get-PackageWorktreeKey $false $export) }
+    $stateHash = Sha $StatePath
+    Invoke-Git $Wt revert --no-edit $export | Out-Null
+    $withdrawn = Invoke-Git $Wt rev-parse HEAD
+    $calls.mustNotCollect = $true
+    Check-Throws { Run-To package '一' } "工作树干净.*HEAD $withdrawn.*记录的打包状态不符.*核对 git log 和本轮状态文件" 'resume at changelog reports the clean committed withdrawal, not dirty leftovers'
+    Check ($script:CurrentStage -ceq 'changelog' -and $calls.packages -eq 0 -and
+        (Invoke-Git $Wt rev-parse HEAD) -ceq $withdrawn -and -not (Invoke-Git $Wt status --porcelain) -and
+        (Sha $StatePath) -ceq $stateHash) 'resume stop does not collect, repackage, change HEAD or rewrite saved state'
+    $calls.mustNotCollect = $false
+    Remove-Item -LiteralPath $StatePath
+
     Run-To package '一'
     $first = Read-Package
     Check ($calls.packages -eq 1 -and $first.data.worktree -and (Test-PackageWorktree $first)) 'package records manifest and staged deletion'
@@ -751,6 +778,9 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         switch ($num) {
             636 { $data.title = '发版工具：附带社区管理器'; $data.headRefName = 'feat/community-flutterui'; $data.baseRefName = 'main' }
             349 { $data.headRefName = 'rel/0.44.1'; $data.baseRefName = 'release/0.44' }
+            491 { $data.headRefName = 'rel/0.44.1-prep'; $data.baseRefName = 'release/0.44' }
+            492 { $data.headRefName = 'rel/0.44.1-prep' }
+            493 { $data.headRefName = 'rel/0.53.0-prep-fix' }
             645 { $data.headRefName = 'release-prep/0.53.0' }
             482 { $data.headRefName = 'release-files/0.53.0' }
             483 { $data.headRefName = 'release-files/0.53.0-2' }
@@ -769,12 +799,12 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         if ($args[1] -notlike '*/timeline' -or $args[-1] -match 'title' -or $args[-1] -notmatch 'merged_at') { throw "unexpected timeline $args" }
         'ModAVD/ModAVD#636', 'ModAVD/ModAVD#645', 'other/ModAVD#512', 'ModAVD/ModAVDManager#482',
         'ModAVD/ModAVDManager#483', 'ModAVD/ModAVD#484', 'ModAVD/ModAVD#485', 'ModAVD/ModAVD#486', 'ModAVD/ModAVD#487',
-        'ModAVD/ModAVD#349', 'ModAVD/ModAVD#489', 'ModAVD/ModAVD#490'
+        'ModAVD/ModAVD#349', 'ModAVD/ModAVD#489', 'ModAVD/ModAVD#490', 'ModAVD/ModAVD#491', 'ModAVD/ModAVD#492', 'ModAVD/ModAVD#493'
     }
     $got = Find-Issues @()
-    Check ($got.Count -eq 2 -and ($seen.Keys | Sort-Object) -join ',' -eq '349,482,483,484,485,486,487,489,490,636,645') 'cache branch and file lookups, including release and notes-only PRs'
+    Check ($got.Count -eq 2 -and ($seen.Keys | Sort-Object) -join ',' -eq '349,482,483,484,485,486,487,489,490,491,492,493,636,645') 'cache branch and file lookups, including release and notes-only PRs'
     foreach ($row in $got) {
-        Check ($row.Prs -join ',' -eq 'ModAVD#485,ModAVD#486,ModAVD#487,ModAVD#489,ModAVD#490,ModAVD#636') 'exclude current and legacy release pairs, not feature titles or lookalikes'
+        Check ($row.Prs -join ',' -eq 'ModAVD#485,ModAVD#486,ModAVD#487,ModAVD#489,ModAVD#490,ModAVD#492,ModAVD#493,ModAVD#636') 'exclude current and legacy release pairs, not feature titles or lookalikes'
     }
     Check-Throws { Get-IssuePr 'ModAVD/ModAVD' 488 } '来源或目标分支' 'missing PR metadata cannot count as a fix'
 }
