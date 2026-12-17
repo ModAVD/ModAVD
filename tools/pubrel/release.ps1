@@ -1,4 +1,4 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 [CmdletBinding()]
 param(
     # emulator build: masN up to mas41, then 0.N (0.N.0 also taken), the version the emulator was built for
@@ -98,7 +98,8 @@ param(
     [string]$SevenZip,
     [switch]$Force,
     [switch]$DraftRelease,
-    [string]$MinorReason = ''
+    [string]$MinorReason = '',
+    [string]$WindowArchive, [string]$WindowManifest
 )
 $ErrorActionPreference = 'Stop'
 [cultureinfo]::CurrentCulture = [cultureinfo]::InvariantCulture
@@ -132,6 +133,14 @@ foreach ($pair in @(@('NextEngine', $NextEngine), @('NextEngineManifest', $NextE
     if ($pair[1] -and -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { throw "$($pair[0]) 指的文件不存在：$($pair[1])" }
 }
 $engineArgs = @(if ($NextEngine) { '--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest })
+if ([bool]$WindowArchive -ne [bool]$WindowManifest) { throw '-WindowArchive and -WindowManifest go together' }
+if ($WindowArchive) {
+    if (-not $NextEngine) { throw '-WindowArchive requires -NextEngine and -NextEngineManifest' }
+    foreach ($path in @($WindowArchive, $WindowManifest)) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Window input does not exist: $path" }
+    }
+    $engineArgs += @('--window-archive', $WindowArchive, '--window-manifest', $WindowManifest)
+}
 if ($KernelsuNextDir) {
     if (-not $NextEngine) { throw '-KernelsuNextDir 只和 -NextEngine 一起用' }
     $engineArgs += @('--kernelsu-next-dir', $KernelsuNextDir)

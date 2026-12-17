@@ -1032,6 +1032,147 @@ class ReleaseChecks(unittest.TestCase):
                              inventory=inventory, optional_inventory=optional, payload_sums=payload)
         self.assertFalse((root / "release-half/sdk/emulator/engine-next").exists())
 
+
+    def standalone_window_fixture(self, root, entries=None, version="0.50.0"):
+        contents = {n: ("fixture " + n).encode() for n in checks.WINDOW_REQUIRED}
+        contents["LICENSES/SAMPLE.txt"] = b"fixture full license"
+        if entries is not None:
+            contents = entries(contents)
+        archive = root / "window-runtime.zip"
+        with zipfile.ZipFile(archive, "w") as z:
+            for n, body in contents.items():
+                z.writestr(n, body)
+        descriptor = {"schema": 1, "kind": "standalone-window", "platform": "win-x64", "version": version,
+                      "source": {"repo": "https://example.com/team/window", "commit": "a" * 40,
+                                 "toolchain": "clang 20", "protocol": "emulator gRPC 1"},
+                      "archive": {"size": archive.stat().st_size, "sha256": release.sha(archive)},
+                      "files": {n: {"size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+                                for n, body in contents.items()}}
+        manifest = root / "window-runtime.json"
+        release.save(manifest, descriptor)
+        return archive, manifest, descriptor
+
+    def test_independent_window_dual_sdk_and_next_only_manifest(self):
+        root = self.folder()
+        sdk, inventory, optional, payload = self.sdk_fixture(root, window=True)
+        runtime = {"qemu-img.exe": b"shared", "resources/modavd/modavd-prefetch": b"shared"}
+        classic = {"source.properties": b"Pkg.BuildId=0.50.0",
+                   "qemu/windows-x86_64/qemu-system-x86_64.exe": b"fixture",
+                   "qemu/windows-x86_64/qemu-system-x86_64-headless.exe": b"fixture"}
+        for n, raw in (runtime | classic).items():
+            f = sdk / n
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(raw)
+        with inventory.open("a", encoding="utf-8") as f:
+            f.writelines(f'"{n}","可以发"\n' for n in runtime | classic)
+        optional.write_bytes(release.SDK_INVENTORY_OPTIONAL.read_bytes())
+        engine = self.engine_artifact(root, files={"emulator.exe": b"next", "emulator-check.exe": b"check",
+                                                   "bin/qemu-system-x86_64.exe": b"qemu"})
+        archive, producer, descriptor = self.standalone_window_fixture(root)
+        tree = root / "dual"
+        removed, meta = release.copy_sdk(sdk, tree, "0.50.0", *engine, inventory=inventory,
+                                         optional_inventory=optional, payload_sums=payload,
+                                         window_input=(archive, producer))
+        self.assertIn("fishtank.exe", removed)
+        self.assertTrue((sdk / "fishtank.exe").is_file())
+        self.assertFalse((tree / "sdk/emulator/fishtank.exe").exists())
+        self.assertEqual(meta["window"], {"file": checks.WINDOW_PATH, **descriptor["files"]["fishtank.exe"]})
+        data = {"version": "0.50.0", "build": "0.50.0", "upstream": "37.2.10", "min_automas": "5.9.0-beta.1", **meta}
+        release.write_manifest(tree, data)
+        self.assertEqual(checks.check_manifest(tree)["window"], meta["window"])
+        # Recheck package ZIP and snapshot provenance, not only the extraction helper.
+        out = root / "out"
+        name = release.package_name(data["version"])
+        packaged = out / "release" / name
+        packaged.parent.mkdir(parents=True)
+        shutil.copytree(tree, packaged)
+        notice = packaged / "LICENSES"
+        notice.mkdir()
+        (notice / "NOTICE.txt").write_text("(package root) LICENSES/NOTICE.txt\n"
+                                          "(package root) LICENSES/NOTICE.csv\n"
+                                          "./resources/modavd/libmodavd_bridge.so\n"
+                                          "./resources/modavd/modavd-prefetch\n./fishtank.exe\n", encoding="utf8")
+        (notice / "NOTICE.csv").write_text((release.NOTICE_ADDITIONS_CSV).read_text(encoding="utf8").splitlines()[0]
+                                           + "\n", encoding="utf8")
+        release.standalone_window_notices(packaged)
+        self.assertNotIn("\n./fishtank.exe\n", (notice / "NOTICE.txt").read_text(encoding="utf8"))
+        release.write_manifest(packaged, data)
+        release.save(out / "snapshot.json", {**data, "own": {}})
+        (out / "removed-files.txt").write_text("fishtank.exe\n", encoding="utf8")
+        self.write_zip(out / (name + ".zip"), packaged, "")
+        with mock.patch.object(release, "check_bundled_ksu"):
+            release.verify_zip(SimpleNamespace(output=out))
+            release.save(out / "snapshot.json", {**data, "own": {}, "window_runtime": {
+                **data["window_runtime"], "manifest_sha256": "1" * 64}})
+            with self.assertRaisesRegex(ValueError, "identity differs"):
+                release.verify_zip(SimpleNamespace(output=out))
+        (tree / "sdk/emulator/source.properties").unlink()
+        with self.assertRaisesRegex(ValueError, "incomplete classic runtime"):
+            release.write_manifest(tree, data)
+        # A *verification fixture*, not permission to assemble or publish a Next-only package.
+        for n in ("emulator.exe", *[n for n in classic if n != "source.properties"]):
+            (tree / "sdk/emulator" / n).unlink()
+        release.write_manifest(tree, data)
+        self.assertEqual(checks.check_manifest(tree)["window"], meta["window"])
+        with self.assertRaisesRegex(ValueError, "explicit Windows manifest"):
+            release.write_manifest(tree, {k: v for k, v in data.items() if k != "window"})
+        (tree / checks.WINDOW_PREFIX / "fishtank.exe").write_bytes(b"wrong")
+        with self.assertRaisesRegex(ValueError, "contents differ"):
+            release.write_manifest(tree, {**data, "window": {"file": checks.WINDOW_PATH, "size": 5,
+                                                            "sha256": hashlib.sha256(b"wrong").hexdigest()}})
+
+    def test_independent_window_zip_rejects_bad_manifests(self):
+        root = self.folder()
+        archive, manifest, descriptor = self.standalone_window_fixture(root)
+        release.checked_window_archive(archive, manifest, "0.50.0")
+        with self.assertRaisesRegex(ValueError, "release version"):
+            release.checked_window_archive(archive, manifest, "0.50.1")
+        for expect, broken in (("ZIP size or SHA", {**descriptor, "archive": {**descriptor["archive"], "sha256": "0"*64}}),
+                               ("required files", {**descriptor, "files": {n:r for n,r in descriptor["files"].items()
+                                                                          if "QtWebEngineProcess" not in n}}),
+                               ("file SHA", {**descriptor, "files": {**descriptor["files"], "fishtank.exe":
+                                                                   {**descriptor["files"]["fishtank.exe"], "sha256": "0"*64}}})):
+            with self.subTest(expect=expect):
+                release.save(manifest, broken)
+                with self.assertRaisesRegex(ValueError, expect):
+                    release.checked_window_archive(archive, manifest, "0.50.0")
+        release.save(manifest, descriptor)
+        staged = root / "emulator"
+        staged.mkdir()
+        (staged / "fishtank.exe").write_bytes(b"legacy")
+        with self.assertRaisesRegex(ValueError, "collides"):
+            release.place_window_archive(archive, manifest, "0.50.0", staged)
+        self.assertFalse((staged / "window").exists())
+
+    def test_independent_window_rejects_ambiguous_names_and_nonregular_members(self):
+        for names in (["aux.txt"], ["/ignored"], ["ignored//child"], ["ignored/./child"],
+                      ["Foo.dll", "foo.dll"], ["lib/a.dll", "Lib/b.dll"], ["lib", "lib/a.dll"],
+                      ["emulator.exe"], ["nested/fishtank.exe"], ["source.properties"]):
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                checks.check_window_paths(names)
+        root = self.folder()
+        archive, manifest, descriptor = self.standalone_window_fixture(root)
+        with zipfile.ZipFile(archive, "w") as z:
+            for n in descriptor["files"]:
+                item = zipfile.ZipInfo(n)
+                if n == "fishtank.exe":
+                    item.create_system = 3
+                    item.external_attr = 0o120777 << 16
+                z.writestr(item, ("fixture " + n).encode())
+        descriptor["archive"] = {"size": archive.stat().st_size, "sha256": release.sha(archive)}
+        release.save(manifest, descriptor)
+        with self.assertRaisesRegex(ValueError, "not a regular file"):
+            release.checked_window_archive(archive, manifest, "0.50.0")
+
+    def test_independent_window_arguments_are_fail_closed(self):
+        self.assertIsNone(release.standalone_window_args(SimpleNamespace(), {}))
+        for kw, snapshot in (({"window_archive": "zip"}, {}),
+                             ({"window_archive": "zip", "window_manifest": "json"}, {}),
+                             ({"window_archive": "zip", "window_manifest": "json", "next_engine": "next",
+                               "next_engine_manifest": "next-json"}, {"window_build": True})):
+            with self.assertRaises(ValueError):
+                release.standalone_window_args(SimpleNamespace(**kw), snapshot)
+
     def test_optional_group_half_set_is_rejected(self):
         root = self.folder()
         sdk, inventory, optional, payload = self.sdk_fixture(root, window=True)

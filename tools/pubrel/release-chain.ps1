@@ -91,7 +91,8 @@ param(
     [string]$MinorReason = '',
     # release.ps1 -KeepIncoming: incoming/ topics already merged but not in this release's patch series (the engine they
     # patch is not rebuilt this time); they stay in incoming/ for the next rebuild
-    [string[]]$KeepIncoming = @()
+    [string[]]$KeepIncoming = @(),
+    [string]$WindowArchive, [string]$WindowManifest
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -849,6 +850,10 @@ function Get-PackageFingerprint($files, $ksuProfile) {
     $in['file:NextGateSo'] = if ($bridgePair.Count) { Sha $bridgePair[1] } else { '' }
     $in['file:NextEngine'] = if ($NextEngine) { Sha $NextEngine } else { '' }
     $in['file:NextEngineManifest'] = if ($NextEngineManifest) { Sha $NextEngineManifest } else { '' }
+    if ($WindowArchive) {
+        $in['file:WindowArchive'] = Sha $WindowArchive
+        $in['file:WindowManifest'] = Sha $WindowManifest
+    }
     if ($KernelsuNextDir) {
         if (-not $ksuProfile) { Stop-Chain '管理器没有新引擎的 KernelSU 清单' }
         foreach ($name in ($ksuProfile.files.PSObject.Properties.Name | Sort-Object)) {
@@ -1029,6 +1034,7 @@ function Invoke-Package($files) {
     if ($KeepIncoming) { $a += @('-KeepIncoming', ($KeepIncoming -join ',')) }
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
     if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
+    if ($WindowArchive) { $a += @('-WindowArchive', $WindowArchive, '-WindowManifest', $WindowManifest) }
     if ($KernelsuNextDir) { $a += @('-KernelsuNextDir', $KernelsuNextDir) }
     if ($bridgePair.Count) { $a += @('-NextBridgeSo', $bridgePair[0], '-NextGateSo', $bridgePair[1]) }
     if ($CommunityManager) { $a += @('-CommunityManager', $CommunityManager) }
@@ -1723,6 +1729,13 @@ try {
     }
     foreach ($pair in @(@('NextEngine', $NextEngine), @('NextEngineManifest', $NextEngineManifest))) {
         if ($pair[1] -and -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { Stop-Chain "$($pair[0]) 指的文件不存在：$($pair[1])" }
+    }
+    if ([bool]$WindowArchive -ne [bool]$WindowManifest) { Stop-Chain '-WindowArchive and -WindowManifest go together' }
+    if ($WindowArchive) {
+        if (-not $NextEngine) { Stop-Chain '-WindowArchive requires -NextEngine and -NextEngineManifest' }
+        foreach ($path in @($WindowArchive, $WindowManifest)) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Stop-Chain "Window input does not exist: $path" }
+        }
     }
     try { $bridgePair = @(Resolve-NextBridgePair $NextEngine $NextBridgeSo $NextGateSo) }
     catch { Stop-Chain $_.Exception.Message }

@@ -361,3 +361,24 @@ pwsh -NoProfile -File tools/pubrel/test-release-chain.ps1
 
 不需要维护者的私有规则：涉及私有规则的几项用测试里自造的规则。
 覆盖输出所有权、路径越界、incoming 在 `core.autocrlf=true` 的检出里也删得掉、补丁记录在已发布的 `series.json` / `BASE.md` 上追加（沿用目录、重跑不重复、重新打包）、公告长度在打包前就算出来、发版克隆不许落在受保护目录、ASCII / UTF-16 / UTF-8 / tar 隐私拦截、私有规则从仓库外加载（指了不存在就报错、没加载到发版扫描就停）、白名单边界、表格哈希/大小/重复/缺项、ZIP 原始反斜杠/内容错误、主包带了外层文件夹、清单缺漏或内容不符、版本号、公告的机读行/分隔行/长度/哈希、「更新内容」从各仓库 `changelog.d` 汇总（只取上一版以后新加的、上一版按版本号找（发版 tag 不在 main 的历史上、早期的 `v37.2.10-masNN` 和带后缀的 tag 不算、比上一版新的 tag 不在这个提交上就停）、版本号不是这一版的组件不出条目、中英两行都要有、英文只在分隔行以下也不算进 4000 字、补上加文件的 PR 编号、没有发版分支的组件不出条目、发过的文件改了或文件不合格一次报全、重跑留着手写的「说明」、版本号放不进去时不动文件）、公告里的组件版本行、组件仓库的 Release 短页、重新打包的组件版本号要等于这一版、changelog.json 的顺序和构建号（构建号和版本号可以不同）、许可证包缺 AGPL-3.0 全文或内容不对、带截图库时缺 LGPL-3.0 / GPL-3.0 全文或内容不对、固定的组件（APK 没固定的被拒、固定了没给或文件不在、内容不同；`components/` 以外一律不许钉，截图库和外壳也不钉；截图库和外壳要一起给、真打包时必须给）、公开来源的核对（管理器包或其中的 exe 和 tag 上的校验表不符、tag 不在、输入法 APK 没有 tag 列着、截图库的版本按发版分支头的 `CMakeLists.txt` 取、旧一版的 DLL 被拒、没有发版分支时按列着它的 tag 找、和那里的校验表不符或 tag / 校验表不在、发版克隆的 `package/` 有改动）、还没打 tag 的组件（取发版分支头、文件和那里的校验表不符或版本号不是这一版就停、打了 tag 以后认 tag、建草稿的那一轮不收）、随包脚本按原字节取出、`modavd-src` 的布局（根目录 LICENSE / NOTICE，各仓库各占一个文件夹，ModAVD 只有 `bridge/`）和可复现（`package/LICENSE` / `config/own-sources-NOTICE.txt` 有没提交的改动时这一项跳过）。
+
+### 独立窗口运行时（E33 第 1 步）
+
+在 PowerShell 入口 release.ps1 或 release-chain.ps1 同时传 -WindowArchive 和
+-WindowManifest，并仍传现有的 -NextEngine/-NextEngineManifest 和完整经典 SDK。
+不传窗口参数时沿用旧路径；不能同时使用 -WindowOnly 的 SDK 快照。组包后的双引擎都留在
+sdk/emulator，独立窗口在 window/，不再额外放一份旧的根目录 fishtank.exe。随包管理器必须含 #491。
+本步不提供窗口生产者，不切换公开发版入口；实际发放前另核旧更新器升级路线和最低版本。
+
+生产者输入 ZIP 的根就是窗口运行时，不能带顶级目录前缀或目录条目。配套 JSON 的 schema=1、
+kind=standalone-window、platform=win-x64，version 必须等于目标发版版本（无 v 前缀）。
+archive 和 files 每条都写 size（字节）与小写 sha256，files 的键为 ZIP 内相对文件路径。
+source 记 repo（HTTPS 源码仓库）、commit（完整提交）、toolchain 和 protocol。
+必需的窗口闭包见 sdk-inventory-optional.csv 的 standalone-window 组；保留 Qt、WebEngine、
+地图相关组件、SwiftShader 和运行时资源，并提供 LICENSES/NOTICE.txt、LICENSES/NOTICE.csv 和完整许可正文。
+归档不带其他引擎、旧窗口 EXE 或顶层以外的 fishtank；独立输入历史重用策略与真实闭包复核留给后续步骤。
+
+组包以整包哈希、逐文件大小和原始 SHA 反查，暂存通过后才移到目标目录。
+外层 schema 1 的 window.file、size、sha256 仍仅标识 EXE，输入归档的出处保留于窗口目录的
+runtime-manifest.json；release-chain 将两个输入的 SHA 都计入缓存指纹。Next-only 仅离线夹具验证，
+仍由正式组包入口要求经典 SDK，不构成 Next-only 发布或真实窗口运行验收。

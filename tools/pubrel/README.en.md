@@ -340,3 +340,30 @@ The first two run in CI (`check.yml`). The third does not run the whole release 
 
 It does not need the maintainer's private rules: the items that involve private rules use rules made up in the test.
 It covers output ownership, path escape, deleting incoming even in a checkout with `core.autocrlf=true`, patch records added on top of the published `series.json` / `BASE.md` (reusing directories, no repetition on a rerun, repackaging), the notice length being computed before packaging, a release clone not allowed in a protected directory, ASCII / UTF-16 / UTF-8 / tar privacy blocking, private rules loaded from outside the repository (an error if the file does not exist, stop if the release scan did not load them), allowlist boundaries, table hash/size/duplicate/missing items, raw backslashes and wrong content in the ZIP, a main package with an outer folder, a manifest with gaps or wrong content, version numbers, the machine-readable line / separator line / length / hash of the notice, "What's changed" collected from the `changelog.d` of each repository (only files added since the last release, the last release found by version (a release tag not in main's history, the early `v37.2.10-masNN` tags and tags with a suffix not counted, a stop when a tag newer than the last release is not on this commit), no entry for a component at another version, both the Chinese and the English line required, the English only below the separator and not counted in the 4000 characters, the PR number that added the file appended, no entry for a component without a release branch, a changed released file or an unqualified file reported all at once, a hand-written "note" kept on a rerun, the file left alone when the version number cannot be put in), the component version line in the notice, the short Release page of a component repository, the version of a repackaged component having to equal this release, the order and build numbers of changelog.json (build number and version may differ), a license package missing the full AGPL-3.0 text or with wrong content, the full LGPL-3.0 / GPL-3.0 text missing or wrong when the capture library is included, pinned components (an APK that is not pinned is rejected, a pinned one that was not given or whose file is missing or whose content differs; nothing outside `components/` may be pinned, and the capture library and the shell are not pinned either; the capture library and the shell must be given together, and must be given for a real packaging), the check of public sources (the manager package or an exe in it not matching the checksum table at the tag, a missing tag, an IME APK not listed by any tag, the capture library's version taken from `CMakeLists.txt` at the head of the release branch, a DLL of the previous release rejected, looking up by the tag that lists it when there is no release branch, not matching the checksum table there or the tag / checksum table missing, uncommitted changes in `package/` of the release clone), components with no tag yet (taking the head of the release branch, stopping if the files do not match the checksum table there or the version is not this release, using the tag once it exists, not accepted in the round that creates the draft), the bundled script extracted with its original bytes, the layout of `modavd-src` (LICENSE / NOTICE in the root, one folder per repository, only `bridge/` for ModAVD) and its reproducibility (this item is skipped when `package/LICENSE` / `config/own-sources-NOTICE.txt` has uncommitted changes).
+
+### Standalone window runtime (E33 Step 1)
+
+Pass -WindowArchive and -WindowManifest together to release.ps1 or release-chain.ps1,
+alongside the existing -NextEngine/-NextEngineManifest pair and a complete classic SDK.
+Omit both window inputs to keep the old behavior; do not combine them with a WindowOnly SDK
+snapshot. A transition package retains both engines in sdk/emulator, puts the independent
+runtime under window/, and omits the old root-level fishtank.exe. The bundled Manager must
+contain #491. This does not supply a window builder or change public release defaults;
+confirm the supported upgrade route and minimum updater before any actual distribution.
+
+The ZIP root is the runtime itself, with no enclosing folder or directory entries. Its
+paired JSON has schema=1, kind=standalone-window, platform=win-x64, and version equal to the
+target release without a v prefix. Its archive object and each entry of its files map
+contain size (bytes) and lowercase sha256. Map keys are relative ZIP file paths. The source
+object records repo (an HTTPS source repository), commit (the full revision), toolchain, and
+protocol. The standalone-window group in sdk-inventory-optional.csv defines the required
+runtime floor: retain Qt, WebEngine, mapping dependencies, SwiftShader and runtime assets.
+Supply LICENSES/NOTICE.txt, LICENSES/NOTICE.csv and full license text. Do not include another
+engine, the old window executable or a nested fishtank.exe. Reuse of earlier builds and
+verification of a real producer's runtime closure are later work.
+
+The tools check archive and member sizes and raw SHA-256 before staging. The outer schema-1
+window.file, size and sha256 still refer only to the executable. The paired source manifest
+is retained as window/runtime-manifest.json. Both input hashes feed the chain fingerprint.
+Next-only is covered by synthetic verification fixtures only; the assembly entry point
+still requires the classic SDK. This is not release or live-window acceptance.
