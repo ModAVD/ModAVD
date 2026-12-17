@@ -1408,3 +1408,5 @@ Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match 'sdk-0\.53\.0-w0\.54\.0'
 if (Test-Path -LiteralPath $OwnRoot) { Remove-Item -LiteralPath $OwnRoot -Recurse -Force }
 if ($script:Failures) { Write-Host "$($script:Failures) check(s) failed" -ForegroundColor Red; exit 1 }
 Write-Host 'Release-chain checks passed.'
+# The last build-sdk cases leave $LASTEXITCODE non-zero on purpose; the script's own result is the check count.
+exit 0
