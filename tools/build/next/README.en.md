@@ -11,7 +11,7 @@ See the [same-host comparison](RESULTS.en.md) for the 3 and 6 GiB test condition
 
 ## Disk
 
-Rough figures measured on the maintainer's machine: about 11.6 GiB of source and about 15 GiB of Bazel build cache; each extra build directory (a different `-OutputRoot`) adds about 6.5 GiB. Actual use is under 30 GiB, but by default the script wants 60 GB free on the output disk (`-MinFreeGB 60`) and stops below that; plan for 60 GB free, or lower `-MinFreeGB` if space is really tight. The new engine is much smaller than the classic one: there is no Qt interface to build, its dependencies come as one prebuilt package, and Bazel does not pile debug symbols up locally.
+Rough figures measured on the maintainer's machine: about 11.6 GiB of source and about 15 GiB of Bazel build cache; each extra build directory (a different `-OutputRoot`) adds about 6.5 GiB. A build from scratch actually uses about 27 GiB (source, cache and one package). From start to finish the script requires at least 60 GB free on the output disk (`-MinFreeGB 60`; it checks before starting, before each step and while building) and stops below that, so a build from scratch needs about 90 GB free to begin with; incremental builds use much less. Lower `-MinFreeGB` if space is really tight. The new engine is much smaller than the classic one: there is no Qt interface to build, its dependencies come as one prebuilt package, and Bazel does not pile debug symbols up locally.
 
 ## Why a local manifest is needed
 
