@@ -12,7 +12,8 @@
 using android::emulation::control::KeyboardEvent;
 using android::fishtank::KeymapVmState;
 
-TEST_F(UserEventAgentTest, KeymapEscapeSharesTouchStreamAndPreservesEdges) {
+// The wire scan stays KEY_ESC; the Android Next guest layout delivers Back.
+TEST_F(UserEventAgentTest, KeymapGuestKeyPreservesWireScanAndEdges) {
     ASSERT_NE(mAgent->hasKeymapKeyboard, nullptr);
     ASSERT_NE(mAgent->sendKeymapGuestKey, nullptr);
     ASSERT_TRUE(mAgent->hasKeymapKeyboard());
