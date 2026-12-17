@@ -70,6 +70,6 @@ index 2ae9ee2..3aead1b 100644
 +    /* As in e2fsprogs res_gdt.c, size the inode for the full double-indirect
 +     * range: online resize adds allocated blocks without updating i_size. */
 +    size = (EXT4_NDIR_BLOCKS + apb + apb * apb) * info.block_size;
-
+ 
      inode->i_block[EXT4_DIND_BLOCK] = dind_block;
      inode->i_flags = 0;

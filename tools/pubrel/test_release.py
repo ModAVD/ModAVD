@@ -52,6 +52,15 @@ class ReleaseChecks(unittest.TestCase):
         finally:
             privacy.use_rules(previous)
 
+    def test_goldfish_hunks_keep_blank_context(self):
+        # git am accepts a missing space on an empty context line (goldfish 0010).
+        # Check the diff, not mail headers or the optional format-patch signature.
+        patches = sorted((release.REPO / "patches/next/goldfish").glob("*/*.patch"))
+        self.assertTrue(patches)
+        for patch in patches:
+            diff = patch.read_bytes().partition(b"\ndiff --git ")[2]
+            self.assertIsNone(re.search(rb"(?m)^\r?\n(?=[ +\-])", diff), patch.name)
+
     def test_patch_platforms_from_changed_paths(self):
         root = self.folder()
         windows = root / "windows.patch"
