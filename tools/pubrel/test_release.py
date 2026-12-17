@@ -3121,6 +3121,135 @@ class ReleaseChecks(unittest.TestCase):
         self.assertNotIn("0.39.0 相同", (self.export_into(root, "same", series, checkout, "0.39.0")
                                        / "patches/BASE.md").read_text(encoding="utf-8"))
 
+    def test_reexport_unpublished_candidate(self):
+        root = self.folder()
+        checkout, src = root / "release", root / "src"
+        version, earlier = "0.53.0", "0.51.0"
+        title = f"发版：ModAVD {version} 补丁系列和发版文件"
+        metadata = ("patches/BASE.md", "patches/series.json")
+        self.commit_files(checkout, {"README.md": b"ModAVD\n", ".gitattributes": b"*.patch -text\n"})
+        release.git(checkout, "checkout", "-q", "-b", f"release-prep/{version}")
+        current = []
+        for repo in release.AOSP_REPOS:
+            group = repo.rsplit("/", 1)[1]
+            self.commit_files(src / repo, {"a": b"base\n"}, message="upstream " + group)
+            base = release.git(src / repo, "rev-parse", "HEAD")
+            self.commit_files(src / repo, {"a": b"shipped\n"}, message="not this version")
+            current.append({"repo": repo, "dir": group + "/" + earlier, "upstream": "platform/" + repo, "base": base,
+                            "head": release.git(src / repo, "rev-parse", "HEAD")})
+
+        def snapshot(series, build=version, owner=True):
+            xml = "".join(f'<project path="{s["repo"]}" revision="{s["head"]}"/>' for s in series)
+            return {"build": build, "version": build, "series": series, "manifest_xml": f"<manifest>{xml}</manifest>",
+                    **({"own": {"modavd": {"repo": str(checkout)}}} if owner else {})}
+
+        def export(name, data):
+            out = root / name
+            release.save(out / "snapshot.json", data)
+            release.export_patches(SimpleNamespace(output=out, emu_src=src))
+            return out
+
+        def record(out, message):
+            files = {f: (out / f).read_bytes() for f in metadata}
+            files.update({p.relative_to(out).as_posix(): p.read_bytes() for p in (out / "patches").rglob("*.patch")})
+            self.commit_files(checkout, files, message=message)
+
+        shipped = export("shipped", snapshot(current, earlier, owner=False))
+        published = release.load(shipped / metadata[1])
+        # Include the directory notes and unrelated new-engine section of BASE.md, not just series.json.
+        base_md = ("# BASE\n\n| 版本 | qemu | gfxstream | Crashpad |\n| --- | --- | --- | --- |\n"
+                   f"| {earlier}（§Pkg.BuildId={earlier}§） | qemu/{earlier} | gfxstream/{earlier} | crashpad/{earlier} |\n\n"
+                   "| 目录 | AOSP 仓库 | 基准 | 补丁数 | 平台 | 原分支头 | 许可证 |\n| --- | --- | --- | --- | --- | --- | --- |\n"
+                   + "\n".join(f"| §{s['dir']}§ | §{s['upstream']}§ | §{s['base']}§ | {s['count']} | all | §{s['head']}§ | license |"
+                               for s in published)
+                   + f"\n\n- §qemu/{earlier}§ 的已发布记录。\n\n## 新一代引擎\n\nKeep this section.\n").replace("§", chr(96))
+        (shipped / metadata[0]).write_text(base_md, encoding="utf-8", newline="\n")
+        record(shipped, "published baseline")
+        upstream = f"refs/remotes/upstream/release/{version.rsplit('.', 1)[0]}"
+        release.git(checkout, "update-ref", upstream, "HEAD")
+        for r in release.AOSP_REPOS[:2]:
+            self.commit_files(src / r, {"a": b"first candidate\n"}, message="first candidate")
+        candidate_series = [{**s, "dir": s["dir"].replace(earlier, version),
+                             "head": release.git(src / s["repo"], "rev-parse", "HEAD")} for s in current]
+        first = export("first", snapshot(candidate_series))
+        path = first / metadata[0]
+        path.write_text(path.read_text(encoding="utf-8").replace(release.PLACEHOLDER, "已核旧候选资料"),
+                        encoding="utf-8", newline="\n")
+        # A first export records qemu + gfxstream but reuses crashpad. Later non-export changes must survive.
+        record(first, title)
+        candidate = release.git(checkout, "rev-parse", "HEAD")
+        candidate_dir = f"patches/qemu/{version}"
+        self.assertTrue((checkout / candidate_dir).is_dir())
+        self.commit_files(checkout, {"release/0.53.0.md": b"notes edited on the release branch\n",
+                                    "incoming/merged/README.md": b"keep\n"}, message=title)
+        before = release.git(checkout, "rev-parse", "HEAD")
+
+        def prepare(series):
+            path = root / "sdk.json"
+            release.save(path, snapshot(series))
+            return release.reexport_candidate(SimpleNamespace(repository=checkout, build=version, version=version,
+                                                               snapshot=path))
+
+        prepare(candidate_series)  # same SDK revisions: don't create a restoration commit
+        self.assertEqual(release.git(checkout, "rev-parse", "HEAD"), before)
+        qemu = release.AOSP_REPOS[0]
+        self.commit_files(src / qemu, {"a": b"recompiled candidate\n"}, message="new upstream fix")
+        rebuilt = [{**s, "head": release.git(src / s["repo"], "rev-parse", "HEAD")} for s in candidate_series]
+        with self.assertRaisesRegex(ValueError, "already in series.json"):
+            export("stale", snapshot(rebuilt))
+        # A published candidate or an upstream directory can't be withdrawn, even if the package version matches.
+        release.git(checkout, "tag", "v" + version)
+        with self.assertRaisesRegex(ValueError, "published or reused"):
+            prepare(rebuilt)
+        release.git(checkout, "tag", "-d", "v" + version)
+        release.git(checkout, "update-ref", upstream, candidate)
+        with self.assertRaisesRegex(ValueError, "already on"):
+            prepare(rebuilt)
+        release.git(checkout, "update-ref", upstream, "HEAD~2")
+        # Refuse local additions without changing metadata, index, or history.
+        dirty = checkout / "manual-note.txt"
+        dirty.write_text("not a release file", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "requires a clean"):
+            prepare(rebuilt)
+        self.assertEqual(release.git(checkout, "rev-parse", "HEAD"), before)
+        self.assertTrue(dirty.is_file() and (checkout / candidate_dir).is_dir())
+        dirty.unlink()
+        # A committed edit in the old range makes the reverse patch refuse rather than discarding it.
+        old_text = (checkout / metadata[0]).read_text(encoding="utf-8")
+        changed_text = old_text.replace("已核旧候选资料", "单独手改的说明", 1)
+        self.assertNotEqual(changed_text, old_text)
+        self.commit_files(checkout, {metadata[0]: changed_text.encode()}, message="edit the old candidate range")
+        edited = release.git(checkout, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(ValueError, "overlaps newer patch metadata"):
+            prepare(rebuilt)
+        self.assertEqual(release.git(checkout, "rev-parse", "HEAD"), edited)
+        self.assertFalse(release.changed(checkout))
+        self.assertEqual((checkout / metadata[0]).read_text(encoding="utf-8"), changed_text)
+        release.git(checkout, "revert", "--no-edit", "HEAD")
+        before = release.git(checkout, "rev-parse", "HEAD")
+
+        prepare(rebuilt)
+        restored = release.git(checkout, "rev-parse", "HEAD")
+        self.assertEqual(release.git(checkout, "rev-parse", "HEAD^"), before)
+        self.assertFalse((checkout / candidate_dir).exists())
+        self.assertEqual(release.load(checkout / metadata[1]), published)
+        self.assertEqual((checkout / metadata[0]).read_text(encoding="utf-8"), base_md)
+        self.assertTrue((checkout / "release/0.53.0.md").is_file() and (checkout / "incoming/merged/README.md").is_file())
+        self.assertFalse(release.changed(checkout))
+        prepare(rebuilt)
+        self.assertEqual(release.git(checkout, "rev-parse", "HEAD"), restored)
+
+        again = export("new", snapshot(rebuilt))
+        rows = release.load(again / metadata[1])
+        self.assertEqual(rows[0]["head"], rebuilt[0]["head"])
+        self.assertEqual(rows[0]["count"], 3)
+        self.assertEqual(rows[2:], published)
+        new_md = (again / metadata[0]).read_text(encoding="utf-8")
+        self.assertIn(release.PLACEHOLDER, new_md)
+        self.assertNotIn("已核旧候选资料", new_md)
+        self.assertIn("Keep this section.", new_md)
+        self.assertTrue((again / candidate_dir).is_dir())
+
     def test_patch_records_update_the_qemu_license_section(self):
         """A new qemu series that continues the previous one: the license section's list of commits and the replay
         example follow (0.38.0 did both by hand)."""

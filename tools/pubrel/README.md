@@ -152,6 +152,8 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.
 | `release-commit` | 打包带出的改动（`manifests/`、收录的 `incoming/`）一个提交；补丁系列、`BASE.md`、`release/<版本>.*`（含 `release-pr.ps1` 生成的 `issues.json`）一个提交。`BASE.md` 里有「发布前填写」就停：在 worktree 里写好（不用提交）再跑，写过的不会被盖掉 |
 | `pr` | 推 `release-prep/<版本>` 到 fork（只快进），开 PR 进 `release/<X>.<Y>`（标签 `enhancement`），正文私有规则扫过才发；PR 号写进清单。开 PR 时不写 `Reviewed-Head`：回归过了加 `-ReviewedHead <PR 的头>` 再跑一次，它等于现在的头才写进清单（`ReviewedHead`）和正文；之后头变了（重打包、改了提交），再跑时旧的标记作废、正文里那一行换成一句作废说明，要按新包重新回归再标。PR 开着再跑只动这一行，正文里人写的不动 |
 
+同一版还没发布、经典引擎用不同提交重编时，更新 SDK（含 `build-info.json`）再跑原命令。发版链认出这一版旧的补丁目录，只撤回上一次候选实际写入的补丁和 `BASE.md`、`series.json` 差异，追加一个提交后按原发版分支的补丁记录重新导出。其他合入的改动、旧的已发目录和历史都不动；遇到同处手改、工作树不干净或已发布的构建就停，不能用这条路覆盖。新生成的补丁说明和许可证仍要核对、填好。
+
 不发 Release、不打 tag、不推 upstream；之后是回归、回归过了加 `-ReviewedHead` 再跑一次、合发版 PR、维护者跑发布脚本（`-PlanFile <WorkRoot>\publish-<版本>.psd1`）。
 
 试跑：`-DryRun` 什么都不离开本机（不推、不开 PR、不合、不改 GitHub，要做的打出来），产物照样本机编、签名、下载 CI 产物来核对，worktree、打包、源码仓库回放照做。拿已经发过的版本试，要给本机副本：仓库副本去掉那一版的 tag（`-Repository` 和各 `-…Repo` 指过去，`-NoFetch` 不让 upstream 的 tag 回来），`-SrcRoot` 指去掉了那一版分支的源码仓库副本，`-ModavdBase` 给发版 worktree 的起点，`-IssueNumbers` 给要核的 issue。

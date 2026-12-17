@@ -3278,6 +3278,108 @@ def published_patches(data):
     return load(repo / "patches/series.json"), (repo / "patches/BASE.md").read_text(encoding="utf-8-sig"), repo
 
 
+def reexport_candidate(args):
+    """Withdraw only the unshipped patch export of this release, with a forward commit.
+    Reverse the recorded export's own diff on top of current HEAD, not the previous tag's whole patches tree.
+    That keeps unrelated release-branch changes (such as new incoming topics) and lets the normal exporter
+    regenerate the directory rows, notes and license placeholders against the original baseline.
+    """
+    repo = release_repository(args.repository, getattr(args, "protect", None))
+    build, version = normalize_build(args.build), public_version(args)
+    data = load(args.snapshot)
+    if data["build"] != build:
+        raise ValueError("Snapshot build does not match -Build")
+    series = data["series"]
+    groups = {r: r.rsplit("/", 1)[1] + "/" + build for r in AOSP_REPOS}
+    if len(series) != len(groups) or {s["repo"]: s["dir"] for s in series} != groups:
+        raise ValueError("Snapshot must name the three classic series for this build")
+    manifest = ET.fromstring(data["manifest_xml"])
+    revisions = {p.get("path"): p.get("revision") for p in manifest.findall("project")}
+    for s in series:
+        if (not all(re.fullmatch(r"[0-9a-f]{40}", s[k]) for k in ("base", "head"))
+                or revisions.get(s["repo"]) != s["head"]):
+            raise ValueError("Patch series and manifest revisions disagree")
+
+    index = "patches/series.json"
+    base = "patches/BASE.md"
+    current = load(repo / index)
+    by_dir = {p["dir"]: p for p in current}
+    old = [by_dir[s["dir"]] for s in series if s["dir"] in by_dir]
+    if not any((o["repo"], o["base"], o["head"]) != (s["repo"], s["base"], s["head"])
+               for s in series if (o := by_dir.get(s["dir"]))):
+        return
+    if changed(repo) or git(repo, "branch", "--show-current") != f"release-prep/{version}":
+        raise ValueError(f"Re-export requires a clean release-prep/{version} worktree; no patches were changed")
+    # Same-build package releases must never replace a previously published build. Refuse even a stale
+    # candidate if its directories have since appeared on one of the known upstream branches.
+    number = build_number(build)
+    build_version = f"0.{number}.0" if type(number) is int else number
+    if build_version != version or git(repo, "tag", "--list", "v" + version):
+        raise ValueError(f"Refusing to replace patches of published or reused build {build_version}")
+    candidate_dirs = {s["dir"] for s in old}
+    refs = git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/upstream/main",
+               "refs/remotes/upstream/release/" + version.rsplit(".", 1)[0]).splitlines()
+    if not refs:
+        raise ValueError("Cannot verify the original release branch; fetch upstream before re-exporting")
+    for ref in refs:
+        if any(s["dir"] in candidate_dirs for s in json.loads(git(repo, "show", f"{ref}:{index}"))):
+            raise ValueError(f"Refusing to replace patch directories already on {ref}")
+
+    # The chain may have also made later commits for notes only. Find the latest first-parent
+    # commit by this version's release-commit stage that actually updated the series index.
+    title = f"发版：ModAVD {version} 补丁系列和发版文件"
+    history = git(repo, "log", "--first-parent", "--full-history", "--fixed-strings",
+                  "--grep=" + title, "--format=%H", "--", index).splitlines()
+    export = next((h for h in history if git(repo, "show", "-s", "--format=%s", h) == title), None)
+    if not export:
+        raise ValueError(f"No recorded patch export for {version}; review {index} before re-exporting")
+    parents = git(repo, "rev-list", "--parents", "-n", "1", export).split()
+    if len(parents) != 2:
+        raise ValueError("The previous candidate export is not a single release commit")
+    parent = parents[1]
+    before = json.loads(git(repo, "show", f"{parent}:{index}"))
+    after = json.loads(git(repo, "show", f"{export}:{index}"))
+    added = after[:len(old)]
+    if ({s["dir"]: s for s in added} != {s["dir"]: s for s in old} or after[len(old):] != before
+            or any(s["dir"] in candidate_dirs for s in before)):
+        raise ValueError("The previous candidate export did not just add these directories")
+    patch_dirs = ["patches/" + d for d in sorted(candidate_dirs)]
+    names = git(repo, "diff", "--name-only", "--no-renames", parent, export, "--", "patches").splitlines()
+    for path in names:
+        if path not in (index, base) and (Path(path).parent.as_posix() not in patch_dirs or not path.endswith(".patch")):
+            raise ValueError(f"The previous candidate export also changed unrelated path {path}")
+    if not (index in names and base in names) or any(
+            git(repo, "ls-tree", "-r", "--name-only", parent, "--", p) or
+            len(git(repo, "ls-tree", "-r", "--name-only", export, "--", p).splitlines()) != int(by_dir[p.removeprefix("patches/")]["count"])
+            for p in patch_dirs):
+        raise ValueError("The previous candidate directory tree is incomplete or already existed")
+    if git(repo, "diff", "--name-only", export, "HEAD", "--", *patch_dirs):
+        raise ValueError("Candidate patches have since been edited; review before re-exporting")
+
+    paths = [base, index, *patch_dirs]
+    no_links(repo / "patches")
+    head = git(repo, "rev-parse", "HEAD")
+    patch = run("git", "-C", repo, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
+                parent, export, "--", *paths)
+    for var in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+        git(repo, "var", var)
+    apply_args = ["git", "-C", repo, "apply", "--reverse", "--index", "--whitespace=nowarn"]
+    try:
+        # --index requires the working and index copies to agree; --check refuses overlaps with later edits.
+        subprocess.run([str(x) for x in [*apply_args, "--check"]], input=patch, env=STATUS_ENV,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    except subprocess.CalledProcessError:
+        raise ValueError("The previous export overlaps newer patch metadata; inspect it before re-exporting") from None
+    if changed(repo) or git(repo, "rev-parse", "HEAD") != head:
+        raise ValueError("Release worktree changed during re-export verification")
+    subprocess.run([str(x) for x in apply_args], input=patch, env=STATUS_ENV, check=True)
+    run("git", "-C", repo, "commit", "-q", "-m", f"发版：撤回 {version} 上一次候选的补丁导出",
+        "--", *paths, env=STATUS_ENV)
+    if git(repo, "rev-parse", "HEAD^") != head or changed(repo):
+        raise ValueError("Re-export rollback commit or worktree differs from the checked state")
+    print(f"Restored patch export baseline for the unpublished {version} candidate ({export[:12]}); re-exporting")
+
+
 def leading_same(new_files, old_files):
     """How many patches at the start of two series are the same change (git patch-id), whatever their numbers."""
     n = 0
@@ -4216,7 +4318,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "incoming-pr", "component-notes", "next-version", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
-                                            "chain-sync", "community-check", "flutter-select", "launcher-check", "launcher-status"])
+                                            "chain-sync", "community-check", "flutter-select", "launcher-check", "launcher-status",
+                                            "reexport-candidate"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "community-flutter", "flutter-pin", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
@@ -4263,6 +4366,7 @@ def main():
                 "component-notes": component_notes_command, "next-version": next_version_command,
                 "next-engine-series": next_engine_series, "sync-next-engine": sync_next_engine, "next-ksu-profile": next_ksu_profile_command,
                 "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
+                "reexport-candidate": reexport_candidate,
                 # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
                 "flutter-select": lambda a: print(json.dumps(select_flutter(a.community_flutter, a.output))),
                 "community-check": lambda a: print(json.dumps(community_release(a.community_manager)))}
