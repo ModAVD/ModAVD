@@ -11,9 +11,9 @@ Content-Transfer-Encoding: 8bit
 保留独立的 Android 主菜单键，并用实例名标记首个标签。接受 Android 17 可选任务名称字段；前台应用标签仍用包元数据，切换校验继续绑定实例、用户和任务。
 ---
  .../fishtank/app-tabs/modavd-app-task-model.cpp    |   7 +-
- .../src/android/skin/qt/lean-title-bar.cpp         | 470 ++++++++++++++-------
+ .../src/android/skin/qt/lean-title-bar.cpp         | 496 ++++++++++++++-------
  .../src/android/skin/qt/lean-title-bar.h           |   3 +-
- 3 files changed, 312 insertions(+), 168 deletions(-)
+ 3 files changed, 340 insertions(+), 166 deletions(-)
 
 diff --git a/android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.cpp b/android/android-ui/apps/fishtank/app-tabs/modavd-app-task-model.cpp
 index 3f157ecb98295a00c36f175c6fee1022112c232f..973798459fd06cf84f406d5dd90b7e462d1ec1bb 100644
@@ -44,10 +44,17 @@ index 3f157ecb98295a00c36f175c6fee1022112c232f..973798459fd06cf84f406d5dd90b7e46
              "END { exit(n != 1) }' || exit 42\n"
              "[ \"$(am get-current-user)\" = '%2' ] || exit 43\n"
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
-index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cdcc2f9b6b 100644
+index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..4dcac846bf5128b25bf8849316886ccaba673266 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
-@@ -23,11 +23,13 @@
+@@ -17,17 +17,20 @@
+ #include <QApplication>
+ #include <QCursor>
+ #include <QEvent>
++#include <QFont>
+ #include <QFontMetrics>
+ #include <QFrame>
+ #include <QGuiApplication>
  #include <QHBoxLayout>
  #include <QIcon>
  #include <QIconEngine>
@@ -61,7 +68,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
  #include <QPixmap>
  #include <QPoint>
  #include <QPolygon>
-@@ -41,9 +43,11 @@
+@@ -41,9 +44,11 @@
  #include <QSize>
  #include <QStyle>
  #include <QStyleHints>
@@ -73,7 +80,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
  #include <utility>
 
  #include "android/lean-title-bar-logic.h"
-@@ -73,15 +77,10 @@ QString themeStyleSheet(const tb::Palette& p) {
+@@ -73,15 +78,10 @@ QString themeStyleSheet(const tb::Palette& p) {
                     "#leanTitleBar #leanClose:pressed { background: %7; }"
                     "#leanTitleBar #leanClose:disabled { background: %1; }"
                     "#leanTitleBarDivider { background: %5; border: 0; }"
@@ -91,7 +98,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
                     "}"
                     "#leanTitleBar QPushButton[leanAppControl=\"true\"]:hover { background: %3; }"
                     "#leanTitleBar QPushButton[leanAppControl=\"true\"]:pressed { background: %4; }"
-@@ -91,6 +90,7 @@ QString themeStyleSheet(const tb::Palette& p) {
+@@ -91,6 +91,7 @@ QString themeStyleSheet(const tb::Palette& p) {
                     "#leanTitleBar QPushButton#leanAppTabClose:pressed { background: rgba(128,128,128,75); }"
                     "#leanTitleBar QPushButton[leanAppControl=\"true\"]:disabled { color: %5; }"
                     "#leanTitleBar QPushButton[leanAppControl=\"true\"]:focus { border-color: %2; }"
@@ -99,10 +106,19 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
                     "#leanTitleBar QPushButton[leanAppIconOnly=\"true\"] { padding: 0; text-align: center; }")
              .arg(QLatin1String(p.background), QLatin1String(p.text),
                   QLatin1String(p.hover), QLatin1String(p.pressed),
-@@ -98,6 +98,67 @@ QString themeStyleSheet(const tb::Palette& p) {
+@@ -98,6 +99,77 @@ QString themeStyleSheet(const tb::Palette& p) {
                   QLatin1String(tb::kClosePressed));
  }
 
++QFont enlargedInstanceFont(QFont font) {
++    if (font.pointSizeF() > 0) {
++        font.setPointSizeF(font.pointSizeF() + 2.0);
++    } else if (font.pixelSize() > 0) {
++        font.setPixelSize(font.pixelSize() + 3);
++    }
++    return font;
++}
++
 +qreal captionLuminance(const QColor& color) {
 +    const auto linear = [](qreal channel) {
 +        return channel <= 0.04045 ? channel / 12.92
@@ -153,6 +169,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
 +        const QColor textColor = contrast >= 4.5 ? mPreferredText :
 +                (whiteContrast >= blackContrast ? Qt::white : Qt::black);
 +        QPainter painter(this);
++        painter.setFont(font());
 +        painter.setPen(textColor);
 +        painter.drawText(contentsRect(), int(alignment()) | Qt::TextSingleLine,
 +                         text());
@@ -167,7 +184,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
  // An icon whose disabled look is its own picture at |opacity| over the title
  // bar, in either theme (ModAVD#386), instead of what the style makes of it
  // from the application's palette, which follows neither theme. The rotate,
-@@ -167,18 +228,19 @@ constexpr int kWindowIconSize = 16;
+@@ -167,18 +239,19 @@ constexpr int kWindowIconSize = 16;
  constexpr int kTitleLeftMargin = 10;
  constexpr int kTabbedLeftMargin = 4;
  constexpr int kTabTop = 4;
@@ -196,7 +213,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
 
  QString numericTail(const QString& name) {
      static const QRegularExpression digitsAtEnd(QStringLiteral(R"([0-9]+\z)"));
-@@ -186,6 +248,9 @@ QString numericTail(const QString& name) {
+@@ -186,6 +259,9 @@ QString numericTail(const QString& name) {
  }
 
  QString shownInstanceName(const QFontMetrics& metrics, const QString& name, int width) {
@@ -206,7 +223,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
      const auto elided = metrics.elidedText(name, Qt::ElideMiddle, width);
      const auto tail = numericTail(name);
      if (tail.isEmpty() || elided.endsWith(tail)) {
-@@ -204,11 +269,92 @@ QString shownInstanceName(const QFontMetrics& metrics, const QString& name, int
+@@ -204,11 +280,92 @@ QString shownInstanceName(const QFontMetrics& metrics, const QString& name, int
  }
  constexpr char kAppTabsShortcut[] = "Ctrl+Alt+T";
 
@@ -302,7 +319,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
      return chip;
  }
 
-@@ -231,14 +377,11 @@ QString appTabToolTip(const QString& title) {
+@@ -231,14 +388,11 @@ QString appTabToolTip(const QString& title) {
  }
 
  int tabLabelChrome(const QPushButton* button) {
@@ -319,7 +336,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
  void setTabLabel(QPushButton* button, const QString& title, int width) {
      const int space = std::max(0, width - tabLabelChrome(button));
      const auto label = space >= button->fontMetrics().horizontalAdvance(title)
-@@ -251,9 +394,7 @@ void setTabSelected(QWidget* chip, QPushButton* button, bool selected) {
+@@ -251,9 +405,7 @@ void setTabSelected(QWidget* chip, QPushButton* button, bool selected) {
          return;
      }
      chip->setProperty("leanAppSelected", selected);
@@ -330,7 +347,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
      button->setChecked(selected);
  }
 
-@@ -324,7 +465,7 @@ LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown, bool keymapShown)
+@@ -324,7 +476,7 @@ LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown, bool keymapShown)
      layout->addWidget(mIcon, 0, Qt::AlignVCenter);
      layout->addSpacing(8);
 
@@ -339,7 +356,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
      mTitle->setMinimumWidth(0);
      mTitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
      mTitle->setTextFormat(Qt::PlainText);
-@@ -414,12 +555,15 @@ void LeanTitleBar::enableAppTabs() {
+@@ -414,12 +566,16 @@ void LeanTitleBar::enableAppTabs() {
      mTitleArea->installEventFilter(this);
      layout->insertWidget(0, mTitleArea, 1);
      layout->removeWidget(mTitle);
@@ -352,6 +369,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
 +    mIcon->setAttribute(Qt::WA_TransparentForMouseEvents);
 +    mTitle->setAttribute(Qt::WA_TransparentForMouseEvents);
 +    mTitle->setObjectName(QStringLiteral("leanInstanceCaption"));
++    mTitle->setFont(enlargedInstanceFont(mTitle->font()));
 +    static_cast<InstanceCaption*>(mTitle)->setCaptionTheme(this, tb::palette(mDark));
 
 -    mAppTabControls = new QWidget(mTitleArea);
@@ -359,7 +377,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
      mAppTabControls->setAccessibleName(tr("应用标签"));
      auto* desktopChip = makeAppTabChip(mAppTabControls);
      mDesktopTab = addAppTabButton(desktopChip, true);
-@@ -449,11 +593,8 @@ void LeanTitleBar::enableAppTabs() {
+@@ -449,11 +605,8 @@ void LeanTitleBar::enableAppTabs() {
              button->installEventFilter(this);
          }
      }
@@ -373,7 +391,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
      const int divider = layout->indexOf(mDivider);
      if (divider > 0) {
          if (auto* after = layout->itemAt(divider + 1); after && after->spacerItem()) {
-@@ -479,6 +620,8 @@ void LeanTitleBar::applyTheme() {
+@@ -479,6 +632,8 @@ void LeanTitleBar::applyTheme() {
      mDark = dark;
      setStyleSheet(themeStyleSheet(tb::palette(mDark)));
      if (mTitleArea) {
@@ -382,7 +400,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
          mAppTabFallback = appTabGlyph(mDark, false);
          mAppTabsOverflow->setIcon(appTabGlyph(mDark, true));
          updateIcon();
-@@ -618,7 +761,8 @@ void LeanTitleBar::setAppTabsEnabled(bool enabled) {
+@@ -618,7 +773,8 @@ void LeanTitleBar::setAppTabsEnabled(bool enabled) {
          return;
      }
      mAppTabsEnabled = enabled;
@@ -392,7 +410,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
  }
 
  void LeanTitleBar::updateAppTabAvailability() {
-@@ -626,8 +770,8 @@ void LeanTitleBar::updateAppTabAvailability() {
+@@ -626,8 +782,8 @@ void LeanTitleBar::updateAppTabAvailability() {
          return;
      }
      const bool guestReady = mButtonsEnabled && !mBootCovered;
@@ -403,7 +421,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
      mAppTabsOverflow->setEnabled(guestReady && mAppTabsEnabled);
      for (auto& item : mAppTabWidgets) {
          item.chip->setEnabled(guestReady && mAppTabsEnabled);
-@@ -637,6 +781,10 @@ void LeanTitleBar::updateAppTabAvailability() {
+@@ -637,6 +793,10 @@ void LeanTitleBar::updateAppTabAvailability() {
      }
  }
 
@@ -414,7 +432,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
  void LeanTitleBar::updateAppTabRoom() {
      if (!mTitleArea || !mMinimize) {
          return;
-@@ -652,7 +800,7 @@ void LeanTitleBar::updateAppTabRoom() {
+@@ -652,7 +812,7 @@ void LeanTitleBar::updateAppTabRoom() {
          }
      }
      const int room = std::max(0, width() - kTabbedLeftMargin - rightMinimum);
@@ -423,7 +441,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
  }
 
  void LeanTitleBar::layoutAppTabs() {
-@@ -662,109 +810,101 @@ void LeanTitleBar::layoutAppTabs() {
+@@ -662,109 +822,119 @@ void LeanTitleBar::layoutAppTabs() {
      const int area = mTitleArea->width();
      QWidget* focused = QApplication::focusWidget();
      const bool ownedFocus = focused && mAppTabControls->isAncestorOf(focused);
@@ -534,18 +552,23 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
 -    const auto tryShow = [&](const AppTab& tab) {
 -        if (!visible.contains(tab.id) && remaining >= kTabGap + minimum(tab)) {
 -            remaining -= kTabGap + minimum(tab);
--            visible.insert(tab.id);
 +    if (visibleAppCount > 0) {
 +        for (const auto& tab : mAppTabs) {
 +            if (tab.id == mActiveAppTabId) {
 +                visible.insert(tab.id);
 +                break;
 +            }
++        }
++        for (const auto& tab : mAppTabs) {
++            if (visible.size() >= visibleAppCount) {
++                break;
++            }
+             visible.insert(tab.id);
          }
 -    };
 -    if (active) {
 -        tryShow(*active);
--    }
+     }
 -    for (const auto& tab : mAppTabs) {
 -        tryShow(tab);
 -    }
@@ -560,11 +583,34 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
 -            const int extra = ideal(tab) - minimum(tab);
 -            extraWidths.push_back({extra, tab.id});
 -            allExtra += extra;
-+        for (const auto& tab : mAppTabs) {
-+            if (visible.size() >= visibleAppCount) {
-+                break;
-+            }
-+            visible.insert(tab.id);
++    // All visible tabs share an identical width (including the instance).
++    // At maximum width, leave the remaining strip empty for window dragging.
++    const int tabWidth = std::min(kTabPreferredWidth,
++            (tabBudget - tabGaps - 2 * gutter) / count);
++    QWidget* desktopChip = mDesktopTab->parentWidget();
++    desktopChip->setGeometry(gutter, 0, tabWidth, stripHeight);
++    mDesktopTab->setGeometry(0, 0, tabWidth, stripHeight);
++    // On a narrow caption, retain room for the name's identifying suffix.
++    const bool compact = tabWidth < kTabMinWidth;
++    if (mDesktopTab->property("leanAppCompact").toBool() != compact) {
++        mDesktopTab->setProperty("leanAppCompact", compact);
++        mDesktopTab->style()->unpolish(mDesktopTab);
++        mDesktopTab->style()->polish(mDesktopTab);
++    }
++    const QFont baseFont = mAppTabsOverflow->font();
++    QFont nameFont = enlargedInstanceFont(baseFont);
++    QIcon icon = !compact ? mInstanceIcon : QIcon();
++    const QString suffix = numericTail(mInstanceTitle);
++    if (!suffix.isEmpty()) {
++        const int enlargedSuffixWidth = QFontMetrics(nameFont, mDesktopTab)
++                .horizontalAdvance(suffix);
++        // Drop the icon before shrinking the name at extreme widths.
++        if (!icon.isNull() && enlargedSuffixWidth > tabWidth - kTabButtonInsets
++                - mDesktopTab->iconSize().width() - kTabIconTextGap) {
++            icon = QIcon();
++        }
++        if (enlargedSuffixWidth > tabWidth - (compact ? 8 : kTabButtonInsets)) {
++            nameFont = baseFont;
          }
      }
 -    const int homeExtra = std::min(homeIdeal - homeWidth,
@@ -587,28 +633,16 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
 -        appExtra.insert(id, given);
 -        remaining -= given;
 -        --visibleRemaining;
--    }
++    if (mDesktopTab->font() != nameFont) {
++        mDesktopTab->setFont(nameFont);
+     }
 -
-+    // All visible tabs share an identical width (including the instance).
-+    // At maximum width, leave the remaining strip empty for window dragging.
-+    const int tabWidth = std::min(kTabPreferredWidth,
-+            (tabBudget - tabGaps - 2 * gutter) / count);
-     QWidget* desktopChip = mDesktopTab->parentWidget();
+-    QWidget* desktopChip = mDesktopTab->parentWidget();
 -    desktopChip->setGeometry(0, 0, homeWidth, stripHeight);
 -    mDesktopTab->setGeometry(0, 0, homeWidth, stripHeight);
 -    setTabLabel(mDesktopTab, tr("桌面"), homeWidth);
 -    desktopChip->setVisible(homeWidth > 0);
 -    int x = homeWidth;
-+    desktopChip->setGeometry(gutter, 0, tabWidth, stripHeight);
-+    mDesktopTab->setGeometry(0, 0, tabWidth, stripHeight);
-+    // On a narrow caption, retain room for the name's identifying suffix.
-+    const bool compact = tabWidth < kTabMinWidth;
-+    if (mDesktopTab->property("leanAppCompact").toBool() != compact) {
-+        mDesktopTab->setProperty("leanAppCompact", compact);
-+        mDesktopTab->style()->unpolish(mDesktopTab);
-+        mDesktopTab->style()->polish(mDesktopTab);
-+    }
-+    const auto icon = !compact ? mInstanceIcon : QIcon();
 +    if (mDesktopTab->icon().cacheKey() != icon.cacheKey()) {
 +        mDesktopTab->setIcon(icon);
 +    }
@@ -621,7 +655,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
      mOverflowAppTabs.clear();
      for (const auto& tab : mAppTabs) {
          auto& item = mAppTabWidgets[tab.id];
-@@ -773,23 +913,31 @@ void LeanTitleBar::layoutAppTabs() {
+@@ -773,23 +943,31 @@ void LeanTitleBar::layoutAppTabs() {
              mOverflowAppTabs.push_back(tab.id);
              continue;
          }
@@ -663,7 +697,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
          }
          mAppTabsOverflow->setGeometry(x, 0, kOverflowWidth, stripHeight);
          x += kOverflowWidth;
-@@ -798,14 +946,8 @@ void LeanTitleBar::layoutAppTabs() {
+@@ -798,14 +976,8 @@ void LeanTitleBar::layoutAppTabs() {
      if (!showOverflow) {
          mAppTabsMenu->hide();
      }
@@ -680,7 +714,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
      updateAppTabAvailability();
      if (ownedFocus && (!focused->isVisibleTo(this) || !focused->isEnabled())) {
          focusAppTabs();
-@@ -928,9 +1070,10 @@ void LeanTitleBar::setBootCovered(bool covered) {
+@@ -928,9 +1100,10 @@ void LeanTitleBar::setBootCovered(bool covered) {
          return;
      }
      mBootCovered = covered;
@@ -693,7 +727,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
  }
 
  void LeanTitleBar::updateGuestButtons() {
-@@ -1109,13 +1252,12 @@ void LeanTitleBar::updateTitle() {
+@@ -1109,13 +1282,12 @@ void LeanTitleBar::updateTitle() {
          return;
      }
      mInstanceTitle = mWindow->windowTitle();
@@ -712,7 +746,7 @@ index b6cdee0cfbb5f6a370975d80e47dda1c4c8ba984..64e819ce72f126f11500d6601a2482cd
      layoutAppTabs();
  }
 
-@@ -1132,6 +1274,6 @@ void LeanTitleBar::updateIcon() {
+@@ -1132,6 +1304,6 @@ void LeanTitleBar::updateIcon() {
      if (icon.isNull()) {
          icon = QIcon(QLatin1String(tb::palette(mDark).iconSet) + QStringLiteral("home"));
      }

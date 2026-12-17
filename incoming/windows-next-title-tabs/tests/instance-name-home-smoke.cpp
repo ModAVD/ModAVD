@@ -97,6 +97,10 @@ void checkNameAndHome(const QByteArray& theme) {
     assert(navigatedHome == 2);
     auto* gameButton = bar.findChild<QPushButton*>(QStringLiteral("leanAppTab"));
     assert(gameButton && gameButton->text() == game.title && gameButton->isChecked());
+    assert(instance->fontMetrics().height() > gameButton->fontMetrics().height());
+    assert(caption->fontMetrics().height() > gameButton->fontMetrics().height());
+    assert(instance->fontMetrics().height() <= instance->height());
+    assert(caption->fontMetrics().height() <= LeanTitleBar::kHeight);
     assert(bar.appTabClientRect().right() < bar.buttonsLeft());
 
     window.setWindowTitle(QStringLiteral("& <N> 42"));
