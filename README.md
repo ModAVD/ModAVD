@@ -13,7 +13,7 @@
 [![Discord](https://img.shields.io/badge/Discord-%E5%8A%A0%E5%85%A5-5865F2?logo=discord&logoColor=white)](https://discord.gg/jauZQgGBH2)
 [![Discussions](https://img.shields.io/github/discussions/ModAVD/ModAVD?label=Discussions)](https://github.com/ModAVD/ModAVD/discussions)
 
-ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平台。
+ModAVD 是一款安卓模拟器。本 README 以 Windows 上的 Android 17 新引擎为主。
 
 ~~bug滞销，帮帮我们~~
 
@@ -24,7 +24,8 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 - [这是什么](#这是什么)
 - [已实测的游戏](#已实测的游戏)
 - [适用环境](#适用环境)
-- [安装](#安装)
+- [安装 Android 17](#安装)
+- [老实例（安卓 14）](#classic-instances)
 - [升级](#升级)
 - [许可证与源码](#许可证与源码)
 - [反馈](#反馈)
@@ -36,8 +37,10 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 
 ## 这是什么
 
+Android 17（新引擎）用 Google Play 正式版镜像，自带 Play 商店。开机要用的 KernelSU 随包提供，默认不给应用 root。**0.53.0 新建时先选「新引擎（预览）」；下一版起，Windows 只新建 Android 17。** [已有安卓 14 实例](#classic-instances)不需要为此重建。
+
 - 用管理器带窗口启动，或用命令行无窗口运行。
-- 复制出来的实例也带着原来的游戏、登录状态和设置。
+- 复制 Android 17 实例会保留游戏、登录状态和设置。从经典实例迁移请用[导入游戏](#classic-instances)，它不搬登录状态。
 - 每台实例都可以单独选择分辨率和横竖屏方向。
 - 在模拟器窗口里，可以直接用 Windows 输入法打字。
 - 更新 ModAVD 时会保留已有的实例、游戏和登录状态。
@@ -49,11 +52,11 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 | --- | --- |
 | ![管理器里的分辨率、DPI 和横竖屏设置](assets/readme/manager-settings.png) | ![显示应用列表桌面的模拟器窗口](assets/readme/instance-window.png) |
 
-除了现有的经典引擎 + Android 14，还可以新建「新引擎（预览）」实例：Google 新一代模拟器引擎 + Android 17，用 Google Play 正式版系统镜像，自带 Play 商店；ModAVD 开机时要用的 root 由随包的 KernelSU 提供，默认不给任何应用。目前只对《明日方舟》和《重返未来：1999》做过启动冒烟测试，没验证能否正常游玩。新引擎的现状见 [0.52.0 的发布说明](https://github.com/ModAVD/ModAVD/releases/tag/v0.52.0)。
+新引擎原有的窗口、数据盘等功能见 [0.53.0 发布说明](https://github.com/ModAVD/ModAVD/releases/tag/v0.53.0)。是否能运行某个游戏，请按所用版本和引擎查下方的[实测结果](#已实测的游戏)。
 
 如果你用 0.51.x 建过预览实例，**升级前请趁旧版还能开机，先导出要保留的本地数据**。升级后这些实例要删除重建，见[公告](https://github.com/ModAVD/ModAVD/issues/614)。
 
-和官方模拟器相比，现在的 ModAVD 不再向 Google 上传使用统计和崩溃报告，也不向 Google 检查更新、下载特性开关；write-through 降低强行结束时 qcow2 元数据损坏的风险，但仍应先执行 `sync`；安卓释放的内存还给 Windows；数据盘默认 256 GB、电脑上只按实际写入占空间，也可以改成指定大小；经典引擎上，明日方舟、终末地下资源走单独的下载盘，不再被频繁落盘拖慢；带窗口时标题栏有最大化、旋转按钮，开了声音的实例还有音量按钮；修了一批图形、网络和 WHPX 的问题；经典引擎从 0.36.0 起带 arm64 执行桥，让一部分只有 arm64 版本的游戏也能跑，其他只有 arm64 的游戏仍需逐个验证。实测过哪些游戏见[已实测的游戏](https://modavd.github.io/develop/testing#tested-games)。逐项说明见文档站的[和官方模拟器有什么不同](https://modavd.github.io/guide/changes)，逐个补丁见 `patches/`。
+和官方模拟器相比，现在的 ModAVD 不再向 Google 上传使用统计和崩溃报告，也不向 Google 检查更新、下载特性开关；write-through 降低强行结束时 qcow2 元数据损坏的风险，但仍应先执行 `sync`；数据盘可按实际写入占空间，也可以改成指定大小；带窗口时标题栏有最大化、旋转按钮，开了声音的实例还有音量按钮；修了一批图形、网络和 WHPX 的问题。实测过哪些游戏见[已实测的游戏](https://modavd.github.io/develop/testing#tested-games)。逐项说明见文档站的[和官方模拟器有什么不同](https://modavd.github.io/guide/changes)，逐个补丁见 `patches/`。
 
 版本号写成 `0.<Y>.<Z>`，0 表示还在内测。中间那位通常在模拟器重新编译时加，只换管理器、截图库这些组件时加最后一位。0.54 起经典引擎固定在 0.53.0 不再重编：重编新引擎加中间那位，只换窗口程序、管理器、组件加最后一位。需要区分开的大改动也会加中间那位，例如 0.52.0：新引擎实例换成了 Google Play 正式版系统镜像，模拟器本身没有重编。0.42.0 起模拟器构建号就写成那次重编的版本号（如 `0.42.0`）；0.41 及以前的构建号是 mas-N，中间那位就是 N。
 
@@ -71,8 +74,8 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 | CPU | x86_64（Intel / AMD），BIOS 里开着虚拟化（Intel VT-x / AMD SVM） |
 | Windows 功能 | 「Windows 虚拟机监控程序平台」（WHPX） |
 | 显卡 | 支持 Vulkan 的独立显卡或较新的集成显卡 |
-| 内存 | 每台实例默认 6 GB（可选 3、4、5、6、8 GB），开机时电脑要再空出约 1.5 GB |
-| 硬盘 | 放在 NTFS 盘。补全组件时要约 6.5 GB 可用；每台实例第一次开机要 10 GB 以上可用，之后随游戏数据增长，一个游戏通常几十 GB |
+| 内存 | Windows 新引擎默认 6 GB，0.53.0 可选 3、4、6 GB。下一版可填 1024–6144 MB；运行时还要给宿主系统留余量 |
+| 硬盘 | 放在 NTFS 盘。给 Android 17 镜像的下载和解压留空间；每台实例第一次开机要 10 GB 以上可用，之后一个游戏通常需要几十 GB |
 | 路径 | 只含英文、数字的路径，例如 `D:\ModAVD` |
 | AUTO-MAS（可选） | 用 AUTO-MAS 管理实例时，请查看所用 ModAVD 版本的发布说明，确认兼容的 AUTO-MAS 版本 |
 
@@ -80,10 +83,18 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 
 1. 从[最新发布页](../../releases/latest)下载 Windows x64 整包 `ModAVD-<版本>-win-x64.zip`。
 2. 右键「全部解压缩」（压缩包里没有外层文件夹，不要用「解压到当前文件夹」），把得到的文件夹放到一个只含英文、数字的路径，例如 `D:\ModAVD`。
-3. 双击文件夹里的 `ModAVD.exe`（管理器），点上方提示里的「补全组件」，选好下载源、同意 Google 的许可协议后，它下载 adb 和 Android 14 系统镜像（约 1.5 GB）。也可以在这个文件夹里运行 `tools\modavd.exe components fetch`。
-4. 用管理器 `ModAVD.exe` 或命令行 `tools\modavd.exe` 新建并启动实例。如果用 AUTO-MAS，在它的模拟器管理里添加 ModAVD，选择解压后的文件夹。
+3. 打开 `ModAVD.exe`，补全 adb 和 Android 17 Google Play 镜像（约 2.2 GB）。**0.53.0** 在新建表单先选「新引擎（预览）」再按提示下载，命令行用 `tools\modavd.exe components fetch --engine next`；**下一版 Windows** 直接「补全组件」，或用 `tools\modavd.exe components fetch`。
+4. 在管理器新建 Android 17 并点「开机」。用命令行时，0.53.0 在 `create` 后加 `--engine next`，下一版可不加。用 AUTO-MAS 的，升级到下一版 ModAVD 前先更新 ModAVD 适配插件。
 
 详细步骤、开启虚拟化和常见问题见文档站的[安装](https://modavd.github.io/guide/install)。
+
+<a id="classic-instances"></a>
+
+## 老实例（安卓 14）
+
+- **可以继续用**：已建好的经典实例仍可开关机、改设置，已装的镜像和组件继续用。下一版只在 Windows 停止新建、复制经典实例和下载 Android 14 镜像；不等于删除旧实例，也不改变其他宿主的经典路径。还有经典实例时，不要用只带新引擎的包覆盖原目录。
+- **搬游戏**：在同一个 ModAVD 目录里新建并开机一台 Android 17 实例，打开它的「更多操作」→「从模拟器导入游戏…」，选本机的经典实例。安装包和可读取的资源可以搬，登录状态和应用私有目录不搬；进新实例后自行登录并检查游戏，确认后再决定是否清理旧实例。见[导入游戏](https://modavd.github.io/guide/apps#from-old-instance)。
+- 经典引擎从 0.36.0 起带 [arm64 执行桥](https://modavd.github.io/guide/bridge)，不是所有只提供 arm64 的游戏都能跑。明日方舟、终末地仍可用独立下载盘。经典实例的[商店组件](https://modavd.github.io/guide/playstore)和 [KernelSU](https://modavd.github.io/guide/kernelsu)另见旧实例说明。
 
 ## 升级
 
