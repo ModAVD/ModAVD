@@ -42,8 +42,8 @@
   <project name="platform/external/nasm" path="external/nasm" revision="645e4f02c622ba67eb754000cc00c9db8be31f85" upstream="emu-main-dev" dest-branch="emu-main-dev"/>
   <project name="platform/external/perfetto" path="external/perfetto" revision="37518c39e3db120322359090db3d54f6ac100078" upstream="emu-main-dev" dest-branch="emu-main-dev"/>
   <project name="platform/external/protobuf" path="external/protobuf" revision="623d88a75a0b17ad2cc4be8fa79c3b97e7384a40" upstream="emu-main-dev" dest-branch="emu-main-dev"/>
-  <!-- external/qemu：AOSP 基准 f0c183f1cc7456ecd6f3607f2f47893768ae4334，补丁系列 patches/qemu/0.53.0 = 基准 + 193 个提交，HEAD 1e7b5971f0bbb75910f0e7c6d9d2b89230bf5e20 -->
-  <project name="platform/external/qemu" path="external/qemu" revision="1e7b5971f0bbb75910f0e7c6d9d2b89230bf5e20" upstream="emu-main-dev" dest-branch="emu-main-dev">
+  <!-- external/qemu：AOSP 基准 f0c183f1cc7456ecd6f3607f2f47893768ae4334，补丁系列 patches/qemu/0.53.0 = 基准 + 194 个提交，HEAD 46d6199d5a37e570ccf12e0ff0f68d35b20ff8ff -->
+  <project name="platform/external/qemu" path="external/qemu" revision="46d6199d5a37e570ccf12e0ff0f68d35b20ff8ff" upstream="emu-main-dev" dest-branch="emu-main-dev">
     <copyfile src="android/vscode/emu.code-workspace" dest="emu.code-workspace"/>
     <linkfile src="toplevel.MODULE.bazel" dest="MODULE.bazel"/>
     <linkfile src="toplevel.MODULE.bazel.lock" dest="MODULE.bazel.lock"/>
