@@ -59,6 +59,12 @@ pwsh -NoProfile -File tools\gate\stage-payload.ps1 -Sdk <SDK root>
 - `build-sdk.ps1` runs a read-only `-CheckOnly` **before** `ShouldProcess`, so `-WhatIf` checks too: this avoids finding out only after a build of more than an hour that the payload was not built or not pinned again.
 - The release `assemble` step compares `tools\pubrel\config\sdk-inventory.csv` for **exact equality**: one missing file stops it with `SDK inventory changed`, so a forgotten payload cannot be shipped silently, but those four lines in the CSV must be there too.
 
+## Hash manifest for the new engine pair
+
+`next-payload.SHA256SUMS.txt` lists only the new engine builds of `libmodavd_bridge.so` and `libmodavd_gate_next.so`. Each line contains a lowercase SHA-256, two spaces, and the library filename. The classic engine's `payload.SHA256SUMS.txt` does not cover these files.
+
+When replacing either binary, the release maintainer must update this manifest in the ModAVD commit and update the size and SHA-256 in `nextBridgeProfile` in `internal/emu/kernelsu_next_bridge.go` in the matching ModAVDManager commit. Both commits must refer to the same two binaries. Packaging rejects a mismatched pin or a missing member of the pair. See [packaging with the new engine](../pubrel/README.en.md) for the parameters.
+
 ## Diagnostics
 
 Log tags: `ModAvdNB` for the shim, `ModAvdGate` for the companion library. It is most accurate to capture from zero after a cold boot:

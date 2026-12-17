@@ -158,6 +158,9 @@ Dry run: with `-DryRun` nothing leaves the machine (no push, no PR, no merge, no
 
 #### With the new engine (`-NextEngine`, `-NextEngineManifest`)
 
+- `release.ps1` and `release-chain.ps1` accept `-NextBridgeSo` and `-NextGateSo` for the new engine builds of `libmodavd_bridge.so` and `libmodavd_gate_next.so`. Supply both existing files together, only with `-NextEngine`. When neither argument is given, a new engine package uses `NextBridgeSo` and `NextGateSo` from the local config. If the pair is absent from both the arguments and config, the package omits it; classic bridge libraries are never substituted.
+- Packaging checks the release source and Manager pins against the [hash manifest for the new engine pair](../gate/README.en.md#hash-manifest-for-the-new-engine-pair), then places the libraries in `sdk/emulator/engine-next/bridge-next/`. Including them does not enable the bridge for any instance.
+
 - Both `goldfish` and `qemu11` under `SrcRoot` must be full clones without remotes. Make sure they already contain their public base commits. `NextSrc` is the source tree used for the build and is only required with the new engine. Unknown groups, mismatched repository paths and multiple groups for the same repository are errors.
 - `next/goldfish/<directory>` maps to `NextSrc/hardware/generic/goldfish`. Apply the whole group from `base` on the first release or when the directory changes. Otherwise apply only the new patches on top of the previous release branch head, even across minor versions. Use branch `release/<X>.<Y>` and tag `v<version>`.
 - `next/qemu/<directory>` maps to `NextSrc/third_party/qemu`. Replay the entire QEMU 11 group from `base` and use `next/release/<X>.<Y>` and `next-v<version>` in `ModAVDQemu`, leaving its default branch alone. For older versions without this group both refs still point straight at the upstream commit. gfxstream has no patches or replay repository; record only its upstream commit.

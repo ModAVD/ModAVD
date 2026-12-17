@@ -49,7 +49,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.<N> [-Note <说明
 
 新引擎执行桥另选：同时传 `-NextBridgeSo` 和 `-NextGateSo`，或在本机配置里同时设置 `NextBridgeSo` 和 `NextGateSo`。只接受新引擎构建的 `libmodavd_bridge.so` 和 `libmodavd_gate_next.so`。工具核对发版源码和管理器中记录的哈希，装入 `sdk/emulator/engine-next/bridge-next/`。不指定就不带，不借用经典引擎的两个库。带上文件不会自动给实例安装。
 
-这组可选双库的 B6 配套核对要求使用 [ModAVDManager#478](https://github.com/ModAVD/ModAVDManager/pull/478) 的管理器提交 `55eea5d6e8e54414bf253f97e5c837295403f350`。
+这组可选双库要求管理器包含 [ModAVDManager#478](https://github.com/ModAVD/ModAVDManager/pull/478)；已核对的配套提交为 `55eea5d6e8e54414bf253f97e5c837295403f350`。
 
 ## 换桌面
 

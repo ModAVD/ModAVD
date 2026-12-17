@@ -49,7 +49,7 @@ With the new engine (`-NextEngine`, `-NextEngineManifest`), the replay stage als
 
 The new engine bridge is optional. Pass both `-NextBridgeSo` and `-NextGateSo`, or set both `NextBridgeSo` and `NextGateSo` in the local config. Only the new engine builds of `libmodavd_bridge.so` and `libmodavd_gate_next.so` are accepted. Packaging checks the hashes recorded in both the release sources and the manager before placing the files in `sdk/emulator/engine-next/bridge-next/`. Omitting the pair does not include a bridge or fall back to the classic libraries. Including the files does not install the bridge on any instance.
 
-For B6 compatibility verification of this optional pair, use Manager commit `55eea5d6e8e54414bf253f97e5c837295403f350` from [ModAVDManager#478](https://github.com/ModAVD/ModAVDManager/pull/478).
+This optional pair requires a Manager that includes [ModAVDManager#478](https://github.com/ModAVD/ModAVDManager/pull/478). The verified Manager commit is `55eea5d6e8e54414bf253f97e5c837295403f350`.
 
 ## Changing the launcher
 
