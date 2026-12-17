@@ -4271,6 +4271,47 @@ class ChainRelease(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Not tagged yet and not at this release's version"):
             release.check_component_versions({"kernelsu": got}, "0.44.1")
 
+    def test_classic_build_comparison(self):
+        root = self.folder()
+        repo, src = root / "modavd", root / "src/external/qemu"
+        self.commit_files(src, {"a": b"1"}, message="historical")
+        old = release.git(src, "rev-parse", "HEAD")
+        self.commit_files(src, {"a": b"2"}, message="previously shipped")
+        previous = release.git(src, "rev-parse", "HEAD")
+        self.commit_files(src, {"a": b"3"}, message="in SDK")
+        built = release.git(src, "rev-parse", "HEAD")
+        self.commit_files(src, {"a": b"4"}, message="parked only")
+        release.git(src, "branch", "mas/park")
+        # A previous release can itself be a repack. Multiple historical exports of the
+        # same repo (or a new export from a retry) must not override its build manifest.
+        manifest = f'<manifest><project path="external/qemu" revision="{previous}"/></manifest>'.encode()
+        series = [{"repo": "external/qemu", "head": built}]
+        history = series + [{"repo": "external/qemu", "head": old}]
+        self.commit_files(repo, {"README.md": b"ModAVD", "patches/BASE.md": b"",
+                                 "patches/series.json": json.dumps(history).encode(),
+                                 "manifests/manifest-0.51.0.xml": manifest,
+                                 "manifests/manifest-mas41.xml": manifest})
+        args = SimpleNamespace(emu_src=root / "src", repository=repo, aosp_park=["external/qemu=mas/park"])
+
+        def table(version, build, baseline="0.51.0"):
+            entries = [{"version": "v" + version, "build": build}, {"version": "v0.52.0", "build": baseline}]
+            aosp = release.aosp_comparisons(args, series, entries)
+            lines, stop = release.component_table({}, version, build, entries, aosp=aosp)
+            self.assertEqual(stop, [])
+            return "\n".join(lines)
+
+        for baseline in ("0.51.0", 41):
+            text = table("0.53.0", "0.53.0", baseline)
+            self.assertIn(f"本次构建 {built[:12]} 比上一版（{previous[:12]}）多 1 个提交", text)
+            self.assertIn("in SDK", text)
+            self.assertNotIn("previously shipped", text)
+            self.assertNotIn("parked", text)
+        text = table("0.52.1", "0.51.0")
+        self.assertIn(f"mas/park 比上一版（{previous[:12]}）多 2 个提交", text)
+        self.assertIn("parked only", text)
+        self.assertIn("要不要带由你定", text)
+        self.assertIn("查不了", table("0.53.0", "0.53.0", "0.50.0"))
+
     def test_component_table(self):
         root = self.folder()
         r = self.repos(root)
