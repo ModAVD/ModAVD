@@ -72,6 +72,12 @@ pwsh -NoProfile -File tools\gate\stage-payload.ps1 -Sdk <SDK 根目录>
 - 发版 `assemble` 对 `tools\pubrel\config\sdk-inventory.csv` 是**全等判定**：少一个文件就 `SDK inventory changed`
   直接停，所以漏放载荷不会静默发出去，但 CSV 里那四行也必须在。
 
+## 新引擎双库的哈希清单
+
+`next-payload.SHA256SUMS.txt` 只记录新引擎的 `libmodavd_bridge.so` 和 `libmodavd_gate_next.so`。每行是小写 SHA-256、两个空格和库文件名，不用经典引擎的 `payload.SHA256SUMS.txt` 来核对它们。
+
+维护发版双库的人更换任一个产物时，要在对应的 ModAVD 提交更新这份清单，同时在配套 ModAVDManager 提交更新 `internal/emu/kernelsu_next_bridge.go` 里的 `nextBridgeProfile`（文件大小和 SHA-256）。两个提交必须引用同一对实际产物；只更新其中一处，或只提供一个库，组包都会拒绝。参数见[发版工具：带新引擎时](../pubrel/README.md)。
+
 ## 诊断
 
 日志 tag：shim 是 `ModAvdNB`，伴生库是 `ModAvdGate`。冷启动后从零抓最准：

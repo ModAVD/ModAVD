@@ -735,9 +735,9 @@ __attribute__((constructor)) void ShimCtor() {
 #ifdef MODAVD_NEXT
   // Until a complete, matching companion is found, the table is exactly
   // stock. Known pre-v8 tables are safe to forward, not certified for Next.
-  if (copy_bytes != sizeof(NativeBridgeCallbacks) ||
-      modavd_next::BootGames(nullptr) == modavd_next::Match::kDisabled) {
-    NB_LOGI("shim-ctor Next gate off (not v8 or no valid games list), forwarding stock");
+  // Three explicit zeros are a valid request: an app can be added later.
+  if (copy_bytes != sizeof(NativeBridgeCallbacks) || !modavd_next::ValidBootLists()) {
+    NB_LOGI("shim-ctor Next gate off (not v8 or incomplete boot lists), forwarding stock");
     return;
   }
   // Distinct SONAME: a classic gate would run a constructor before we could

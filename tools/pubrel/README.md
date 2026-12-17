@@ -163,6 +163,9 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.
 
 #### 带新引擎时（`-NextEngine`、`-NextEngineManifest`）
 
+- `release.ps1` 和 `release-chain.ps1` 可用 `-NextBridgeSo`、`-NextGateSo` 传入新引擎的 `libmodavd_bridge.so` 和 `libmodavd_gate_next.so`。只与 `-NextEngine` 一起用，两个已有文件要作为一对提供；不传两个参数时，带新引擎的包会读本机配置中的 `NextBridgeSo` 和 `NextGateSo`。参数和配置都没有这对文件时不带桥，也不借经典桥的库。
+- 组包按[新引擎双库的哈希清单](../gate/README.md#新引擎双库的哈希清单)核对发版源码和配套管理器提交中的记录，再放进 `sdk/emulator/engine-next/bridge-next/`。文件随包不代表任何实例已启用执行桥。
+
 - `SrcRoot` 下的 `goldfish` 和 `qemu11` 都要是没有 remote 的完整克隆，事先备好公开基线提交。`NextSrc` 是构建时的源码树，只在带新引擎时需要。每个仓库最多一组，未知组、仓库路径不符或同仓库多组都会报错。
 - `next/goldfish/<目录>` 对应 `NextSrc/hardware/generic/goldfish`。首次或换目录时从 `base` 打整组；沿用目录时从上一版分支头接着打新增的补丁（跨次版本也一样）。分支 `release/<X>.<Y>`，标签 `v<版本>`。
 - `next/qemu/<目录>` 对应 `NextSrc/third_party/qemu`。QEMU 11 从 `base` 打整组，在 `ModAVDQemu` 用 `next/release/<X>.<Y>` 和 `next-v<版本>`，不改默认分支。没有这一组的旧版仍直接指向上游提交。gfxstream 没有补丁，只记上游提交，不建回放仓库。

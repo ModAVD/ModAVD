@@ -67,6 +67,10 @@
     # 不给 GatePayload 时两个 .so 各自的位置；空着就是 bridge\scripts 编出来的默认位置（%TEMP%\modavd-nbbridge\……）
     BridgeSo       = ''
     GateSo         = ''
+    # 新引擎整包的可选执行桥：只接受同一版本的两个 -Next 产物，不复用经典库。
+    # 两项留空就不带。整包带上也不为实例自动开启。
+    NextBridgeSo   = ''
+    NextGateSo     = ''
     # 启动预读的客体程序 modavd-prefetch（不在 GatePayload 里时）；空着就是 prefetch\scripts 编出来的默认位置（%TEMP%\modavd-prefetch\）
     PrefetchBin    = ''
 }

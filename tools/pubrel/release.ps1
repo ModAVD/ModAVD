@@ -11,6 +11,7 @@ param(
     [string]$NextEngineManifest,
     # Offline source of ksuinit, ksud, kernelsu.ko and, when declared, manager.apk. Otherwise cache by SHA-256 under OutputRoot.
     [string]$KernelsuNextDir,
+    [string]$NextBridgeSo, [string]$NextGateSo,
     [ValidateRange(0, 999)][int]$Patch = 0,
     # public version X.Y.Z, counted on its own since 0.41 (the build is only recorded next to it); with it -Patch is
     # left out. Without it (ModAVD#341) the tools work it out from the newest ModAVD release tag: the emulator rebuilt (from 0.54 the new engine: -NextEngineManifest marked newer than the last release)
@@ -135,6 +136,10 @@ if ($KernelsuNextDir) {
     if (-not $NextEngine) { throw '-KernelsuNextDir 只和 -NextEngine 一起用' }
     $engineArgs += @('--kernelsu-next-dir', $KernelsuNextDir)
 }
+$bridgePair = @(Resolve-NextBridgePair $NextEngine $NextBridgeSo $NextGateSo)
+if ($bridgePair.Count) {
+    $engineArgs += @('--next-bridge-so', $bridgePair[0], '--next-gate-so', $bridgePair[1])
+}
 $version = if ($givenVersion) { $givenVersion } else { "$major.$number.$Patch" }
 # 发版分支按公开版本号的前两位：0.41.x 在 release/0.41
 $releaseBranch = 'release/' + (($version -split '\.')[0..1] -join '.')
@@ -172,6 +177,9 @@ $out = [IO.Path]::GetFullPath((Join-Path $root $OutputName))
 if ((Split-Path $out -Parent) -ne $root) { throw '输出必须是 OutputRoot 的直接子目录' }
 # 源码、备份、生产目录（本机配置 ProtectedRoots）和源码树、SDK 里都不许写；发版克隆由 release_tools.py 用同一份清单查
 $protect = @(@(Use-Local ProtectedRoots $null '' -Optional) + @($EmuSrc, $Sdk, $LauncherRepo) | Where-Object { $_ })
+foreach ($file in $bridgePair) {
+    if (Test-Inside $file @($out)) { throw "新引擎执行桥输入不能放在发版输出目录里：$file" }
+}
 if ($KernelsuNextDir -and (Test-Inside $KernelsuNextDir @($out))) { throw "KernelSU 输入不能放在发版输出目录里：$KernelsuNextDir" }
 if (Test-Inside $LauncherRepo @($out)) { throw "桌面源码不能放在发版输出目录里：$LauncherRepo" }
 if (Test-Inside $Apk @($out)) { throw "桌面 APK 不能放在发版输出目录里：$Apk" }

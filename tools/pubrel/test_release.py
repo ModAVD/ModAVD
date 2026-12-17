@@ -759,13 +759,29 @@ class ReleaseChecks(unittest.TestCase):
     def test_next_ksu_three_file_package(self):
         self.check_next_ksu_package(manager=False)
 
-    def check_next_ksu_package(self, *, manager):
+    def test_next_bridge_offline_assembly_snapshot_and_zip(self):
+        self.check_next_ksu_package(manager=True, bridge=True)
+
+    def test_next_bridge_requires_two_inputs_and_reserves_engine_path(self):
+        for args in (SimpleNamespace(next_bridge_so="a", next_gate_so="b"),
+                     SimpleNamespace(next_engine="e", next_bridge_so="a"),
+                     SimpleNamespace(next_engine="e", next_gate_so="b")):
+            with self.assertRaisesRegex(ValueError, "--next-bridge-so"):
+                release.next_bridge_paths(args)
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root, files={
+            "emulator.exe": b"a", "bin/qemu-system-x86_64.exe": b"b", "Bridge-Next/unexpected": b"c"})
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+
+    def check_next_ksu_package(self, *, manager, bridge=False):
         root = self.folder()
         expected = {n: b for n, b in NEXT_KSU_BYTES.items() if manager or n != "manager.apk"}
         ko = expected["kernelsu.ko"]
         text = release.bump_next_ksu_pin(next_profile_go(manager=manager), "v0.50.0", NEXT_KSU_FILE,
                                          len(ko), hashlib.sha256(ko).hexdigest())
-        args = self.public_repos(root, profile=text.encode())
+        pair = dict(zip(release.NEXT_BRIDGE_NAMES, (b"test shim", b"test gate"))) if bridge else {}
+        args = self.public_repos(root, profile=text.encode(), bridge=pair)
         args.kernelsu_repo = root / "ksu"
         self.commit_files(args.kernelsu_repo, {"targets.json": next_targets_json(),
                                                "LICENSES/GPL-2.0-only.txt": b"gpl2\n"}, "v0.50.0")
@@ -781,6 +797,17 @@ class ReleaseChecks(unittest.TestCase):
         # A dirty manager checkout must not override its release tag.
         (Path(args.manager_repo) / release.KERNELSU_PROFILE_FILE).write_bytes(b"wrong")
         args.next_engine, args.next_engine_manifest = self.engine_artifact(root)
+
+        if pair:
+            args.next_bridge_so, args.next_gate_so = (root / n for n in pair)
+            for name, content in pair.items():
+                (root / name).write_bytes(content)
+            # The tagged manager's pins count, not the working tree.
+            (root / "mgr" / release.NEXT_BRIDGE_PROFILE).write_bytes(b"wrong")
+            args.next_gate_so.write_bytes(b"bad gate!")
+            with self.assertRaisesRegex(ValueError, "wrong size/SHA-256"):
+                release.public_sources(args)
+            args.next_gate_so.write_bytes(b"test gate")
 
         def copy_sdk(sdk, dest, version, archive, manifest, series_path):
             engine = release.place_next_engine(archive, manifest, version, dest / "sdk/emulator")
@@ -839,6 +866,16 @@ class ReleaseChecks(unittest.TestCase):
             self.assertFalse((tree / "sdk/kernelsu").exists())
             self.assertEqual((tree / "sdk/emulator/engine-next/emulator.exe").read_bytes(), b"next-emulator")
             manifest = release.load(tree / release.MANIFEST)["files"]
+            bridge_dir = tree / release.NEXT_BRIDGE_DIR
+            self.assertEqual("bridge_next" in own, bridge)
+            self.assertEqual(bridge_dir.is_dir(), bridge)
+            for name, blob in pair.items():
+                self.assertEqual((bridge_dir / name).read_bytes(), blob)
+                self.assertEqual(own["bridge_next"][name], manifest[f"{release.NEXT_BRIDGE_DIR}/{name}"])
+                for folder in ("LICENSES", "sdk/emulator"):
+                    for ext in ("txt", "csv"):
+                        notice = (tree / folder / f"NOTICE.{ext}").read_text(encoding="utf-8-sig")
+                        self.assertIn(f"./engine-next/bridge-next/{name}", notice)
             for name, blob in expected.items():
                 record = own["kernelsu_next"]["files"][name]
                 self.assertEqual(manifest[(directory / name).relative_to(tree).as_posix()],
@@ -857,6 +894,24 @@ class ReleaseChecks(unittest.TestCase):
                              "ModAVD/ModAVDKernelSU/tree/v0.50.0/patches"]:
                     self.assertIn(part, notice)
             archive = args.output / (tree.name + ".zip")
+            if pair:
+                bad = {**own, "bridge_next": {**pair}}
+                with self.assertRaisesRegex(ValueError, "snapshot.json"):
+                    release.check_bundled_bridge(tree, bad)
+                for name, blob in pair.items():
+                    rel = f"{release.NEXT_BRIDGE_DIR}/{name}"
+                    self.write_zip(archive, tree, "", override={rel: b"bad!"})
+                    with self.assertRaisesRegex(ValueError, name):
+                        release.verify_zip(args)
+                    (bridge_dir / name).write_bytes(b"damaged")
+                    with self.assertRaisesRegex(ValueError, "wrong size/SHA-256"):
+                        release.verify_zip(args)
+                    (bridge_dir / name).write_bytes(blob)
+                extra = bridge_dir / "libmodavd_gate.so"
+                extra.write_bytes(b"classic")
+                with self.assertRaisesRegex(ValueError, "exactly two"):
+                    release.verify_zip(args)
+                extra.unlink()
             rel = (directory / "ksuinit").relative_to(tree).as_posix()
             self.write_zip(archive, tree, "", override={rel: b"bad!"})
             with self.assertRaisesRegex(ValueError, "ksuinit"):
@@ -2254,7 +2309,7 @@ class ReleaseChecks(unittest.TestCase):
     def sums_line(name, data):
         return f"{hashlib.sha256(data).hexdigest()}  {name}\n"
 
-    def public_repos(self, root, profile=None):
+    def public_repos(self, root, profile=None, bridge=None):
         """Stand-ins for the public checkouts: ModAVDManager with tag v0.2.0 and its release checksums, ModAVDHostIME
         with tag v1.0.0, and a ModAVD checkout with package/ and bridge/. Returns the arguments public_sources reads."""
         manager = root / "ModAVDManager-0.2.0-win-x64.zip"
@@ -2263,7 +2318,16 @@ class ReleaseChecks(unittest.TestCase):
             for name, data in programs.items():
                 z.writestr(name, data)
         listed = {**programs, manager.name: manager.read_bytes()}
-        self.commit_files(root / "mgr", {**({release.KERNELSU_PROFILE_FILE: profile} if profile else {}),
+        bridge_files = {}
+        if bridge:
+            names, entries = [], []
+            for var, (name, blob) in zip(("nextShimName", "nextGateName"), bridge.items()):
+                names.append(f'{var} = "{name}"')
+                entries.append(f'{{Name: {var}, Size: {len(blob)}, SHA256: "{hashlib.sha256(blob).hexdigest()}"}},')
+            go = "\n".join([*names, "func nextBridgeProfile() kernelsu.Profile {",
+                            "return kernelsu.Profile{Files: []kernelsu.File{", *entries, "}}", "}"])
+            bridge_files = {release.NEXT_BRIDGE_PROFILE: go.encode(), "internal/emu/bridge_next_control.go": b"x"}
+        self.commit_files(root / "mgr", {**bridge_files, **({release.KERNELSU_PROFILE_FILE: profile} if profile else {}),
                                          "go.mod": b"module modavd\n\ngo 1.26\n\ntoolchain go1.26.5\n", "main.go": b"package main\n",
                                          "main_test.go": b"package main\n",
                                          "internal/root/root.go": b'package root\nconst (\n'
@@ -2287,7 +2351,9 @@ class ReleaseChecks(unittest.TestCase):
                                             f"release/{version}.SHA256SUMS.txt": (self.sums_line("external_renderer_ipc.dll", b"shim") +
                                                                                   self.sums_line("modavd_extras.dll", b"dll")).encode()},
                           "v" + version)
-        self.commit_files(root / "pub", {".gitattributes": b"package/** -text\nbridge/** -text\nprefetch/** -text\n",
+        sums = "".join(self.sums_line(k, b) for k, b in (bridge or {}).items())
+        self.commit_files(root / "pub", {**({release.NEXT_BRIDGE_SUMS: sums.encode()} if bridge else {}),
+                                         ".gitattributes": b"package/** -text\nbridge/** -text\nprefetch/** -text\n",
                                          "README.md": b"# ModAVD\n",
                                          "patches/BASE.md": b"x\n", "bridge/nbshim/modavd_bridge.rc": b"service modavd\r\n",
                                          "bridge/nbshim/jni/native_bridge_shim.cc": b"int x;\n",
@@ -4855,6 +4921,14 @@ Show 'window-removed'
 $NextEngine = '{engine}'; $NextEngineManifest = '{manifest}'
 WriteSeries 5 ('b' * 40)
 Show 'engine'
+$bridgePair = @('{root / "shim.so"}', '{root / "gate.so"}')
+foreach ($file in $bridgePair) {{ [IO.File]::WriteAllText($file, 'first') }}
+Show 'pair'
+[IO.File]::WriteAllText($bridgePair[0], 'other')
+Show 'shim-changed'
+[IO.File]::WriteAllText($bridgePair[1], 'other')
+Show 'gate-changed'
+$bridgePair = @()
 $KernelsuNextDir = '{root}'
 $ksuProfile = [pscustomobject]@{{ files = [pscustomobject]@{{ ksuinit=1; ksud=1; 'kernelsu.ko'=1 }} }}
 foreach ($file in 'ksuinit','ksud','kernelsu.ko') {{ [IO.File]::WriteAllText((Join-Path $KernelsuNextDir $file), 'first') }}
@@ -4884,7 +4958,8 @@ Show 'no-engine-after-series'
         code, out = self.pwsh_script(text)
         self.assertEqual(code, 0, out)
         names = ("none", "none-again", "sdk-other", "sdk-changed", "rules-edited", "window", "window-changed", "window-removed",
-                 "engine", "three", "three-extra", "offline", "offline-changed", "series-patch", "series-tree", "series-repo",
+                 "engine", "pair", "shim-changed", "gate-changed", "three", "three-extra", "offline", "offline-changed",
+                 "series-patch", "series-tree", "series-repo",
                  "series-back", "engine-changed", "manifest-changed",
                  "no-engine-after-series")
         rows = {p[0]: p for p in (line.split() for line in out.splitlines())
@@ -4897,6 +4972,7 @@ Show 'no-engine-after-series'
         self.assertEqual(fp["rules-edited"], fp["no-engine-after-series"])
         self.assertEqual(len({fp["rules-edited"], fp["window"], fp["window-changed"]}), 3, out)
         self.assertEqual(len({fp["rules-edited"], fp["engine"], fp["engine-changed"], fp["manifest-changed"]}), 4, out)
+        self.assertEqual(len({fp["engine"], fp["pair"], fp["shim-changed"], fp["gate-changed"]}), 4, out)
         self.assertEqual(fp["three"], fp["three-extra"])
         self.assertEqual(len({fp["engine"], fp["three"], fp["offline"], fp["offline-changed"]}), 4, out)
         self.assertEqual(fp["engine"], fp["series-back"])
@@ -5202,6 +5278,8 @@ Invoke-Git $Wt add -- tools/example
                 "-ExtrasRepo", str(root / "e"), "-ImeRepo", str(root / "i"), "-KernelsuRepo", str(root / "k"),
                 "-InstallerApk", str(root / "ix.apk"), "-InstallerRepo", str(root / "ix")]
         for extra, expect in [
+                (["-NextBridgeSo", str(archive), "-NextGateSo", str(manifest)], "只能和 -NextEngine 一起用"),
+                (["-NextEngine", str(archive), "-NextEngineManifest", str(manifest), "-NextGateSo", str(archive)], "要成对提供"),
                 (["-NextEngine", str(archive)], "要一起给"),
                 (["-NextEngineManifest", str(manifest)], "要一起给"),
                 (["-NextEngine", str(root / "missing.zip"), "-NextEngineManifest", str(manifest)], "NextEngine 指的文件不存在"),
@@ -5227,6 +5305,8 @@ Invoke-Git $Wt add -- tools/example
         self.assertIn(squash("没有 LauncherApk"), out, out)
         # release.ps1 itself checks the same before it needs the SDK or the manager
         for extra, expect in [
+                (["-NextBridgeSo", str(archive), "-NextGateSo", str(manifest)], "只能和 -NextEngine 一起用"),
+                (["-NextEngine", str(archive), "-NextEngineManifest", str(manifest), "-NextGateSo", str(archive)], "要成对提供"),
                 (["-NextEngine", str(archive)], "要一起给"),
                 (["-NextEngine", str(root / "missing.zip"), "-NextEngineManifest", str(manifest)], "NextEngine 指的文件不存在"),
                 (["-NextEngine", str(archive), "-NextEngineManifest", str(root / "missing.json")], "NextEngineManifest 指的文件不存在")]:

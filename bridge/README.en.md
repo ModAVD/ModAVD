@@ -144,7 +144,11 @@ pwsh -File bridge\scripts\build-nbshim.ps1 [-OutDir <目录>]
 
 Pass `-Next` to **both** scripts. The default remains classic. Next uses x86_64, API 30 and 16 KiB flexible pages. The output root is `%TEMP%\modavd-nbbridge-next\`. If passing `-OutDir`, use separate directories for each library and flavour.
 
-The shim keeps `libmodavd_bridge.so`. Its companion is `libmodavd_gate_next.so` so that a classic constructor cannot run by accident. Only `ro.boot.modavd.bridge.games` is read. It takes comma-separated Manager package names (127 bytes each, 1024 bytes total including commas). Missing, empty, `0`, oversized or malformed means off for the whole list. The code-cache package must match exactly; the later process name must be the same package, its `:subprocess` or its `_zygote`. No built-in list, legacy offsets, forward-only mode, classic fork helpers, direct chaining or changes to `accurate-sigsegv`.
+The Next pair is `libmodavd_bridge.so` and `libmodavd_gate_next.so`. The distinct companion name keeps the classic constructor out. A cold boot needs all three `ro.boot.modavd.bridge.{games,nosigsegv,chain}` values. Each is `0` (empty) or a comma-separated list of Manager package names, at most 127 bytes per name and 1024 bytes per list including commas. Only `games` selects the basic bridge. The other two lists are parsed but do not change `accurate-sigsegv` or enable direct chaining.
+
+For a running instance, a compatible Manager can replace the three lists together using ordinary, nonpersistent `setprop`. The property service controls writes: on the supported Android 17 Google Play x86_64 image (build `CE2A.260420.051.A2`), apps may read `debug_prop` but ordinary apps cannot set it. **Lists are not secret.** Do not put credentials in them. This transport does not enable the Manager capability, change policy or install anything.
+
+The writer checks each 90-byte chunk in `debug.modavd.bridge.<a|b>.<list>.<index>` (decimal, starting at 0) in the inactive bank before publishing `debug.modavd.bridge.current`. The marker contains `1`, the bank, three 3-digit lowercase hex byte counts in the above order, and the 16-digit lowercase FNV-1a-64 of the three NUL-terminated values. The hash checks consistency, not identity. With no override, the boot values apply; a missing boot value, invalid list, unreadable area or inconsistent snapshot keeps the stock translator. Selection is per app initialization: restart the app, not Android. The code-cache package must match exactly, and the process must be that package, its `:subprocess` or `_zygote`. No built-in list or classic overrides.
 
 The shim checks the loaded object and its callback slots before copying (v6/v7/v8: 144/160/168 bytes). An unsupported or short table leaves version 0, **not an automatic return to stock**. Deployment must check the actual translator first and keep the stock entry on failure. Only v8 with all eight Berberis exports in the same object is eligible for the gate. A missing companion or incomplete exports leave the checked translator in place. These offline checks do not prove that the device boots or an app works. The installation instructions below are for classic only.
 
@@ -155,6 +159,8 @@ $root = Join-Path $env:TEMP 'modavd-nbbridge-next'
 $readelf = Join-Path $env:ANDROID_NDK_ROOT 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-readelf.exe'
 g++ -std=c++17 -Wall -Wextra -Werror bridge\tests\next_contract_test.cc -o "$root\contract.exe"
 & "$root\contract.exe"
+g++ -std=c++17 -Wall -Wextra -Werror bridge\tests\next_lists_test.cc -o "$root\lists.exe"
+& "$root\lists.exe"
 python -I -B bridge\tests\audit_bridge_test.py $readelf "$root\nbshim\libs\x86_64\libmodavd_bridge.so" "$root\companion\libs\x86_64\libmodavd_gate_next.so"
 ```
 

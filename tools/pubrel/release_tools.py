@@ -2367,6 +2367,7 @@ def public_sources(args):
         except RuntimeError:
             raise ValueError(f"{repo}: no {rel} at HEAD {commit[:12]}") from None
     own["modavd"] = {"repo": str(repo), "commit": commit}
+    select_next_bridge(args, own)
     return own
 
 
@@ -2742,6 +2743,8 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
     if got != digest:
         raise ValueError(f"{archive.name}: SHA-256 {got} differs from the build manifest's {digest}")
     members = engine_members(archive)
+    if any(rel.split("/")[0].rstrip(" .").casefold() == "bridge-next" for rel in members):
+        raise ValueError("new engine ZIP: bridge-next is reserved for the manager-pinned pair")
     marker_name = members.get(ENGINE_MARKER.casefold())
     if not marker_name:
         raise ValueError(f"new engine ZIP: no {ENGINE_MARKER} marker")
@@ -2981,6 +2984,105 @@ def ksu_input(args, record):
     return path
 
 
+# Optional, independent of the classic bridge. Read the manager at the
+# selected release commit; never trust a local checkout or execute Go.
+NEXT_BRIDGE_DIR = f"sdk/emulator/{ENGINE_NEXT}/bridge-next"
+NEXT_BRIDGE_NAMES = ("libmodavd_bridge.so", "libmodavd_gate_next.so")
+NEXT_BRIDGE_SUMS = "tools/gate/next-payload.SHA256SUMS.txt"
+NEXT_BRIDGE_PROFILE = "internal/emu/kernelsu_next_bridge.go"
+
+
+def next_bridge_profile(own):
+    mgr, src = own["manager"], own["modavd"]
+    try:
+        text = git(mgr["repo"], "show", f"{mgr['commit']}:{NEXT_BRIDGE_PROFILE}")
+        git(mgr["repo"], "cat-file", "-e", f"{mgr['commit']}:internal/emu/bridge_next_control.go")
+        sums = parse_sums(git(src["repo"], "show", f"{src['commit']}:{NEXT_BRIDGE_SUMS}"), NEXT_BRIDGE_SUMS)
+    except RuntimeError:
+        raise ValueError("Next bridge requires the matching manager and source pins") from None
+    if set(sums) != set(NEXT_BRIDGE_NAMES):
+        raise ValueError(f"{NEXT_BRIDGE_SUMS}: expected the exact Next bridge pair")
+    # The manager pins a literal two-record profile. Reject computed values,
+    # repeated entries or another name even if the file sizes happen to match.
+    pattern = (r'(?m)^func nextBridgeProfile\(\) kernelsu\.Profile \{\s*'
+               r'return kernelsu\.Profile\{Files: \[\]kernelsu\.File\{\s*')
+    for key, name in zip(("nextShimName", "nextGateName"), NEXT_BRIDGE_NAMES):
+        if re.findall(rf'(?m)^\s*{key}\s*=\s*"([^"]+)"\s*$', text) != [name]:
+            raise ValueError(f"Next bridge: manager name differs for {key}")
+        pattern += rf'\{{Name: {key}, Size: ([1-9][0-9]*), SHA256: "{sums[name]}"\}},\s*'
+    matches = re.findall(pattern + r'\}\}\s*\}', text)
+    if len(matches) != 1:
+        raise ValueError(f"Next bridge: {NEXT_BRIDGE_PROFILE} differs from the source pins")
+    return {n: {"size": int(size), "sha256": sums[n]} for n, size in zip(NEXT_BRIDGE_NAMES, matches[0])}
+
+
+def next_bridge_paths(args):
+    paths = (getattr(args, "next_bridge_so", None), getattr(args, "next_gate_so", None))
+    if not any(paths):
+        return {}
+    if not all(paths) or not getattr(args, "next_engine", None):
+        raise ValueError("--next-bridge-so and --next-gate-so require each other and --next-engine")
+    return dict(zip(NEXT_BRIDGE_NAMES, map(Path, paths)))
+
+
+def check_next_bridge_file(path, record):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != record["size"] or sha(path) != record["sha256"]:
+        raise ValueError(f"Next bridge: missing, linked, or wrong size/SHA-256: {path.name}")
+
+
+def select_next_bridge(args, own):
+    paths = next_bridge_paths(args)
+    if paths:
+        profile = next_bridge_profile(own)
+        for name, path in paths.items():
+            check_next_bridge_file(path, profile[name])
+        own["bridge_next"] = profile
+
+
+def stage_next_bridge(args, dest, own):
+    if not (profile := own.get("bridge_next")):
+        return
+    target = dest / NEXT_BRIDGE_DIR
+    sources = next_bridge_paths(args)
+    if set(sources) != set(NEXT_BRIDGE_NAMES) or target.exists() or target.is_symlink():
+        raise ValueError("Next bridge: missing input pair or occupied destination")
+    # Verify the copies too: an offline input may have been rebuilt after
+    # preflight. Never leave one of the two files at the final path.
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        pair = Path(tmp) / "pair"
+        for name, path in sources.items():
+            check_next_bridge_file(path, profile[name])
+            copy(path, pair / name)
+            check_next_bridge_file(pair / name, profile[name])
+        pair.rename(target)
+
+
+def bridge_notices():
+    return tuple((HERE / f"config/notice-bridge-next.{ext}").read_text(encoding="utf-8") for ext in ("txt", "csv"))
+
+
+def check_bundled_bridge(tree, own):
+    path = tree / NEXT_BRIDGE_DIR
+    if not (profile := own.get("bridge_next")):
+        if path.exists() or path.is_symlink():
+            raise ValueError("Next bridge: undeclared package files")
+        return
+    if profile != next_bridge_profile(own):
+        raise ValueError("snapshot.json: own.bridge_next differs from the pinned pair")
+    if (path.is_symlink() or not path.is_dir() or
+            {p.name for p in path.iterdir()} != set(NEXT_BRIDGE_NAMES)):
+        raise ValueError("Next bridge: expected exactly two files")
+    for name, record in profile.items():
+        check_next_bridge_file(path / name, record)
+    txt, table = bridge_notices()
+    rows = list(csv.reader(io.StringIO(table)))[1:]
+    for folder in ("LICENSES", "sdk/emulator"):
+        notice = (tree / folder / "NOTICE.txt").read_text(encoding="utf-8-sig")
+        csv_rows = list(csv.reader(io.StringIO((tree / folder / "NOTICE.csv").read_text(encoding="utf-8-sig"))))
+        if txt.rstrip() not in notice or not all(row in csv_rows for row in rows):
+            raise ValueError(f"{folder}: missing Next bridge notices")
+
+
 def check_bundled_ksu(tree, own):
     manager = own["manager"]
     profile = next_ksu_profile(manager["repo"], manager["commit"])
@@ -3034,6 +3136,7 @@ def assemble(args):
     if profile:
         for name, record in profile["files"].items():
             copy(ksu_input(args, record), dest / profile["directory"] / name)
+    stage_next_bridge(args, dest, own)
     for filename, content in package_licenses(args.package, own.get("launcher"), own).items():
         (dest / "LICENSES" / filename).write_bytes(content)
     # The reviewed P3 texts say "37.2.10-mas30": the folder name becomes ModAVD-<version>-<platform>, the product
@@ -3043,12 +3146,14 @@ def assemble(args):
         content = text.read_text(encoding="utf-8-sig").replace("ModAVD-37.2.10-mas30", name).replace("37.2.10-mas30", version)
         content = content.replace("mas-30", pkg_build_id(number)).replace("mas30", args.build)
         text.write_text(content, encoding="utf-8")
-    extend_texts(dest, own["manager"]["go"], community=own.get("community"), kernelsu=profile, flutter=own.get("community_flutter"))
+    extend_texts(dest, own["manager"]["go"], community=own.get("community"), kernelsu=profile,
+                 flutter=own.get("community_flutter"), bridge=own.get("bridge_next"))
     if profile:
         check_bundled_ksu(dest, own)
     check_notice_coverage(dest)
     for name0 in ["NOTICE.txt", "NOTICE.csv"]:
         copy(dest / "LICENSES" / name0, dest / "sdk/emulator" / name0)
+    check_bundled_bridge(dest, own)
     write_manifest(dest, data)
     print(f"Assembled {sum(p.is_file() for p in dest.rglob('*'))} files including {MANIFEST}; excluded {len(removed)}; "
           f"{describe_sources(own)}")
@@ -3177,7 +3282,7 @@ def render_csv(rows):
     return buf.getvalue()
 
 
-def extend_texts(dest, go, community=None, kernelsu=None, flutter=None):
+def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=None):
     """Bring the P3-reviewed NOTICE.txt / NOTICE.csv up to what this package ships: ICON_NOTICE_EDITS
     (and the icon entry's name and note in NOTICE.csv), SCRIPT_NOTICE_EDITS (and SCRIPT_CSV_LICENSE), NOTICE_GONE_FILES out of their entries, NOTICE_MORE_FILES into entries already there, config/notice-additions.* at the end of Part 2
     (`go`: the Go version the manager was built with), and after them config/notice-community-manager.* when the
@@ -3221,6 +3326,9 @@ def extend_texts(dest, go, community=None, kernelsu=None, flutter=None):
     if kernelsu:
         ksu_txt, ksu_csv = ksu_notices(kernelsu)
         additions += ksu_txt.rstrip("\n") + "\n\n"
+    if bridge:
+        bridge_txt, bridge_csv = bridge_notices()
+        additions += bridge_txt.rstrip("\n") + "\n\n"
     path.write_text(text[:part3[0].start()] + additions + text[part3[0].start():], encoding="utf-8")
 
     path = dest / "LICENSES/NOTICE.csv"
@@ -3272,6 +3380,11 @@ def extend_texts(dest, go, community=None, kernelsu=None, flutter=None):
         if more[0] != rows[0]:
             raise ValueError("config/notice-kernelsu-next.csv: header differs from NOTICE.csv")
         added += more[1:]
+    if bridge:
+        more = list(csv.reader(io.StringIO(bridge_csv)))
+        if more[0] != rows[0]:
+            raise ValueError("config/notice-bridge-next.csv: header differs from NOTICE.csv")
+        added += more[1:]
     path.write_text(render_csv(rows + added[1:]), encoding="utf-8")
 
 
@@ -3292,7 +3405,7 @@ def check_notice_coverage(dest):
             continue
         if rel.startswith("sdk/"):
             sub = rel.removeprefix("sdk/emulator/")
-            if sub.startswith(("resources/modavd/", f"{ENGINE_NEXT}/kernelsu/")) and sub not in named_sdk:
+            if sub.startswith(("resources/modavd/", f"{ENGINE_NEXT}/kernelsu/", f"{ENGINE_NEXT}/bridge-next/")) and sub not in named_sdk:
                 missing.append(rel)
         elif rel not in named:
             missing.append(rel)
@@ -3364,6 +3477,7 @@ def verify_zip(args):
     tree = out / "release" / name
     if data.get("engine_next") or (tree / "sdk/emulator" / ENGINE_NEXT).exists():
         check_bundled_ksu(tree, data["own"])
+    check_bundled_bridge(tree, data.get("own") or {})
     expected = map_files(tree)
     flutter = (data.get("own") or {}).get("community_flutter")
     roots = {n.lower() for n in FLUTTER_INPUTS}
@@ -4189,6 +4303,8 @@ def sources(args):
         section = engine_next_sources_text(data["engine_next"], version=data["version"])
         if profile := data.get("own", {}).get("kernelsu_next"):
             section += ksu_sources_text(profile)
+        if data.get("own", {}).get("bridge_next"):
+            section += "\nNext arm64 bridge: ModAVD/bridge in modavd-src.tar.xz; build both libraries with -Next.\n"
         sources_txt.write_text(base_text.rstrip("\n") + "\n" + section, encoding="utf-8")
     if flutter:
         sources_txt = dest / "SOURCES.txt"
@@ -4698,7 +4814,7 @@ def main():
                  "output", "manager", "community-manager", "community-flutter", "flutter-pin", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
                  # the optional new engine: its built ZIP and the build-next-manifest.json next to it
-                 "next-engine", "next-engine-manifest", "kernelsu-next-dir",
+                 "next-engine", "next-engine-manifest", "kernelsu-next-dir", "next-bridge-so", "next-gate-so",
                  # changelog-collect: the AUTO-MAS and ModAVD versions this release needs ("none" = no requirement)
                  "min-automas", "min-updater",
                  # component-notes
