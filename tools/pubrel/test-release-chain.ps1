@@ -1,7 +1,7 @@
 #requires -Version 7.3
 <#
 release-chain.ps1 的离线测试：不跑整条链，从脚本里取出汇总和组包两步、可以单独测的函数（Test-NextEngineShipped、
-Invoke-ReplayNextGoldfish、Invoke-ReplayNextQemu、Write-Plan），用临时目录里现建的小 git 仓库当回放仓库和源码树。
+Invoke-ReplayNextGoldfish、Invoke-ReplayNextQemu、Invoke-ReplayWindow、Write-Plan），用临时目录里现建的小 git 仓库当回放仓库和源码树。
 不碰真实仓库、不联网。
 
   pwsh -NoProfile -File tools/pubrel/test-release-chain.ps1 [-Work <临时目录>]
@@ -35,7 +35,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$t
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
-    'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Write-Plan',
+    'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
     'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
@@ -1264,6 +1264,149 @@ Check-Throws { Get-TestKsuDir } '5 分钟还没出现' 'KernelSU: a build that n
 Reset-Ksu; $G.Runs = @((Ksu-Run 18)); $G.Artifacts = @{ '18' = (Ksu-Artifact 'modulf') }
 Check-Throws { Get-TestKsuDir } 'kernelsu\.ko 的大小或 SHA-256 和管理器的清单对不上' 'KernelSU: a module other than the pinned one stops'
 
+# ================= Invoke-ReplayWindow（只编窗口时窗口自己的补丁组，ModAVD#576）
+Write-Host '== Invoke-ReplayWindow'
+$case = Join-Path $OwnRoot 'window-replay'
+New-Item -ItemType Directory -Path $case | Out-Null
+$SrcRoot = Join-Path $case 'src'
+$EmuSrc = Join-Path $case 'aosp'
+$Output = Join-Path $case 'out'
+$Wt = Join-Path $case 'wt'
+$Version = '0.54.0'
+$ReleaseBranch = 'release/0.54'
+$PrevBranch = 'release/0.53'
+$WindowReleaseBranch = 'window/release/0.54'
+$WindowTag = 'window-v0.54.0'
+$prevTag = 'v0.53.0'
+$Repository = New-Repo (Join-Path $case 'modavd')
+Add-Commit $Repository 'patches/series.json' '[{"dir":"qemu/0.53.0","repo":"external/qemu","count":1}]' 'classic only' | Out-Null
+& $GitExe -C $Repository tag $prevTag
+# 编译时的源码树：基准 + 经典引擎 0.53.0 的一个提交 + 窗口程序的一个提交
+$wsrc = New-Repo (Join-Path $EmuSrc 'external\qemu')
+$wbase = Add-Commit $wsrc 'a.txt' "base`n" 'baseline'
+$wclassic = Add-Commit $wsrc 'a.txt' "base`nclassic`n" 'classic 0.53.0'
+$whead = Add-Commit $wsrc 'fishtank.txt' "window`n" "fishtank fix`n`nRefs ModAVD/ModAVD#9"
+$wtree = Get-Tree $wsrc $whead
+$wreplay = Join-Path $SrcRoot 'qemu'
+& $GitExe clone -q $wsrc $wreplay
+& $GitExe -C $wreplay remote remove origin
+& $GitExe -C $wreplay config core.autocrlf false
+& $GitExe -C $wreplay reset -q --hard
+& $GitExe -C $wreplay branch -q $PrevBranch $wclassic
+$wdir = Join-Path $Output 'patches\window\qemu\0.54.0'
+New-Item -ItemType Directory -Path $wdir -Force | Out-Null
+& $GitExe -C $wsrc format-patch -q "$wbase..$whead" -o $wdir | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $Output 'logs') -Force | Out-Null
+[IO.File]::WriteAllText((Join-Path $Output 'patches\series.json'), ('[{"dir":"window/qemu/0.54.0","repo":"external/qemu","base":"' + $wbase + '","head":"' + $whead + '","count":2,"tree":"' + $wtree + '"},' +
+        '{"dir":"qemu/0.53.0","repo":"external/qemu","base":"' + $wbase + '","head":"' + $wclassic + '","count":1,"tree":"' + (Get-Tree $wsrc $wclassic) + '"}]'))
+[IO.File]::WriteAllText((Join-Path $Output 'logs\patch-dirs.json'), '{"external/qemu":{"dir":"qemu/0.53.0","new":false},"window:external/qemu":{"dir":"window/qemu/0.54.0","new":true}}')
+[IO.File]::WriteAllText((Join-Path $Output 'logs\patch-series.json'), ('[{"dir":"window/qemu/0.54.0","repo":"external/qemu","count":2},{"dir":"qemu/0.53.0","repo":"external/qemu","count":1}]'))
+$wentries = @(Try-Case 'window: first replay' { Invoke-ReplayWindow })
+Check ($wentries.Count -eq 1 -and $wentries[0] -is [System.Collections.Specialized.OrderedDictionary] -and $wentries[0].Name -eq 'qemu-window' -and $wentries[0].Repo -eq 'ModAVD/ModAVDQemu') 'window: one qemu-window source'
+Check ($wentries.Count -eq 1 -and $wentries[0].Branch -eq 'window/release/0.54' -and $wentries[0].Tag -eq 'window-v0.54.0' -and $wentries[0].New -and $wentries[0].Prev -eq '' -and $wentries[0].Local -eq 'qemu') 'window: first time New, on window/release/0.54 with window-v0.54.0'
+Check ((Get-Tree $wreplay $WindowReleaseBranch) -eq $wtree) 'window: replayed tree matches the build'
+Check ("$(& $GitExe -C $wreplay rev-parse "$WindowTag^{commit}")".Trim() -eq "$(& $GitExe -C $wreplay rev-parse $WindowReleaseBranch)".Trim()) 'window: tag on the branch head'
+Check (-not "$(& $GitExe -C $wreplay rev-parse --verify --quiet 'refs/heads/release/0.54')") 'window: the classic release branch is not touched'
+$again = @(Try-Case 'window: rerun' { Invoke-ReplayWindow })
+Check ($again.Count -eq 1 -and $again[0].Head -eq $wentries[0].Head) 'window: a rerun finds the branch done'
+# 下一个次版本沿用同一个窗口组：指上一版的 window/release 分支头
+Add-Commit $Repository 'patches/series.json' ('[{"dir":"window/qemu/0.54.0","repo":"external/qemu","count":2},{"dir":"qemu/0.53.0","repo":"external/qemu","count":1}]') 'window published' | Out-Null
+& $GitExe -C $Repository tag 'v0.54.0'
+$prevTag = 'v0.54.0'; $Version = '0.55.0'; $WindowReleaseBranch = 'window/release/0.55'; $WindowTag = 'window-v0.55.0'; $ReleaseBranch = 'release/0.55'; $PrevBranch = 'release/0.54'
+$reused = @(Try-Case 'window: reuse' { Invoke-ReplayWindow })
+Check ($reused.Count -eq 1 -and $reused[0].PrevBranch -eq 'window/release/0.54' -and -not $reused[0].New -and $reused[0].Head -eq $wentries[0].Head) 'window: a published group points the new branch at the previous one'
+# 这一版没有窗口组：什么都不做
+[IO.File]::WriteAllText((Join-Path $Output 'logs\patch-dirs.json'), '{"external/qemu":{"dir":"qemu/0.53.0","new":false}}')
+Check (@(Invoke-ReplayWindow).Count -eq 0) 'window: no window group, no source'
+
+# 发 issue 时只看窗口组里新加的补丁：经典组和上一版窗口组已经有的（按 patch-id，不按位置）都不看
+$case = Join-Path $OwnRoot 'window-issue-text'
+$Output = Join-Path $case 'out'
+$Wt = Join-Path $case 'wt'
+$pr = New-Repo (Join-Path $case 'repo')
+$pbase = Add-Commit $pr 'base.txt' "base`n" 'baseline'
+$pa = Add-Commit $pr 'a.txt' "a`n" "classic A`n`nRefs ModAVD/ModAVD#1 issue-A"
+$pb = Add-Commit $pr 'b.txt' "b`n" "window B`n`nRefs ModAVD/ModAVD#2 issue-B"
+& $GitExe -C $pr format-patch -q "$pbase..$pa" -o (Join-Path $Output 'patches\qemu\0.53.0') | Out-Null
+& $GitExe -C $pr format-patch -q "$pbase..$pb" -o (Join-Path $Wt 'patches\window\qemu\0.54.0') | Out-Null
+# 下一版的窗口组：重排过（C 插到 B 前面），按个数跳过会把 B 当新的、漏掉 C
+& $GitExe -C $pr checkout -q -b reordered $pa
+$pc = Add-Commit $pr 'c.txt' "c`n" "window C`n`nRefs ModAVD/ModAVD#3 issue-C"
+& $GitExe -C $pr cherry-pick $pb | Out-Null; Check ($LASTEXITCODE -eq 0) 'window issue text: the reordered branch is set up'
+& $GitExe -C $pr format-patch -q "$pbase..HEAD" -o (Join-Path $Output 'patches\window\qemu\0.54.1') | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $Output 'logs') | Out-Null
+[IO.File]::WriteAllText((Join-Path $Output 'logs\patch-series.json'), '[{"dir":"window/qemu/0.54.1","repo":"external/qemu","count":3},{"dir":"qemu/0.53.0","repo":"external/qemu","count":1}]')
+$prevW = @([pscustomobject]@{ dir = 'window/qemu/0.54.0'; repo = 'external/qemu'; count = 2 }, [pscustomobject]@{ dir = 'qemu/0.53.0'; repo = 'external/qemu'; count = 1 })
+$text = Get-IssuePatchText @([ordered]@{ Dir = 'qemu/0.53.0' }, [ordered]@{ Dir = 'window/qemu/0.54.1' }) $prevW
+Check ($text -match 'issue-C' -and $text -notmatch 'issue-B' -and $text -notmatch 'issue-A') 'window: only patches neither the classic nor an earlier window group has are scanned for issues (by patch-id)'
+# 第一次发窗口：只排除经典组的
+$text = Get-IssuePatchText @([ordered]@{ Dir = 'window/qemu/0.54.1' }) @([pscustomobject]@{ dir = 'qemu/0.53.0'; repo = 'external/qemu'; count = 1 })
+Check ($text -match 'issue-B' -and $text -match 'issue-C' -and $text -notmatch 'issue-A') 'window: the first window group skips only the classic patches'
+
+Write-Host '== Get-DefaultSdk'
+$case = Join-Path $OwnRoot 'default-sdk'
+New-Item -ItemType Directory -Force (Join-Path $case 'sdk-0.53.0') | Out-Null
+Check ((Get-DefaultSdk $case '0.53.0' '0.54.0') -eq (Join-Path $case 'sdk-0.53.0')) 'default SDK: no window SDK at all -> the classic one'
+New-Item -ItemType Directory -Force (Join-Path $case 'sdk-0.53.0-w0.54.0') | Out-Null
+Check ((Get-DefaultSdk $case '0.53.0' '0.54.0') -eq (Join-Path $case 'sdk-0.53.0-w0.54.0')) 'default SDK: this release''s window SDK'
+Check-Throws { Get-DefaultSdk $case '0.53.0' '0.55.0' } 'sdk-0\.53\.0-w0\.54\.0' 'default SDK: only another version''s window SDK stops instead of falling back to the classic one'
+# ================= tools/build：window-sparse.ps1、build-sdk.ps1 -WindowOnly 的前置检查
+Write-Host '== window-sparse.ps1'
+$Sparse = Join-Path $PSScriptRoot '..\build\window-sparse.ps1'
+$case = Join-Path $OwnRoot 'sparse'
+New-Item -ItemType Directory -Path (Join-Path $case '.repo') -Force | Out-Null
+$tc = Join-Path $case 'external\qemu\android\build\toolchains.json'
+New-Item -ItemType Directory -Force (Split-Path $tc -Parent) | Out-Null
+[IO.File]::WriteAllText($tc, '{"clang": "clang-r2"}')
+$layout = @{
+    'prebuilts\android-emulator-build\qt' = @('README', 'deps\d.txt', 'windows_msvc-x86_64\bin\q.dll', 'linux-x86_64\lib\q.so', 'darwin-x86_64\lib\q.dylib', 'windows-x86\bin\q.dll')
+    'prebuilts\android-emulator-build\common' = @('BUILD.bazel', 'ffmpeg\windows_msvc-x86_64\f.dll', 'ffmpeg\linux-x86_64\f.so', 'ffmpeg\darwin-aarch64\f.dylib', 'skins\x86_64\s.png', 'automation\aarch64-linux\a')
+    'prebuilts\clang\host\windows-x86' = @('OWNERS', 'clang-r1\bin\old.exe', 'clang-r2\bin\clang.exe', 'toolchain-prebuilts\t.txt')
+}
+foreach ($rel in $layout.Keys) {
+    $repo = New-Repo (Join-Path $case $rel)
+    foreach ($f in $layout[$rel]) { $p = Join-Path $repo $f; New-Item -ItemType Directory -Force (Split-Path $p -Parent) | Out-Null; [IO.File]::WriteAllText($p, $f) }
+    & $GitExe -C $repo add -A; & $GitExe -C $repo commit -qm files
+}
+$out = & pwsh -NoProfile -File $Sparse -Root $case 2>&1
+Check ($LASTEXITCODE -eq 0) "window-sparse: runs ($($out -join ' '))"
+$has = { param($rel, $f) Test-Path -LiteralPath (Join-Path (Join-Path $case $rel) $f) }
+Check ((& $has 'prebuilts\android-emulator-build\qt' 'windows_msvc-x86_64\bin\q.dll') -and (& $has 'prebuilts\android-emulator-build\qt' 'README') -and (& $has 'prebuilts\android-emulator-build\qt' 'deps\d.txt')) 'window-sparse: Qt keeps windows_msvc-x86_64, deps and root files'
+Check (-not (& $has 'prebuilts\android-emulator-build\qt' 'linux-x86_64') -and -not (& $has 'prebuilts\android-emulator-build\qt' 'windows-x86') -and -not (& $has 'prebuilts\android-emulator-build\qt' 'darwin-x86_64')) 'window-sparse: Qt drops the other platforms'
+Check ((& $has 'prebuilts\android-emulator-build\common' 'ffmpeg\windows_msvc-x86_64\f.dll') -and (& $has 'prebuilts\android-emulator-build\common' 'skins\x86_64\s.png') -and -not (& $has 'prebuilts\android-emulator-build\common' 'ffmpeg\linux-x86_64') -and -not (& $has 'prebuilts\android-emulator-build\common' 'ffmpeg\darwin-aarch64') -and -not (& $has 'prebuilts\android-emulator-build\common' 'automation\aarch64-linux')) 'window-sparse: common drops linux and darwin only'
+Check ((& $has 'prebuilts\clang\host\windows-x86' 'clang-r2\bin\clang.exe') -and (& $has 'prebuilts\clang\host\windows-x86' 'toolchain-prebuilts\t.txt') -and -not (& $has 'prebuilts\clang\host\windows-x86' 'clang-r1')) 'window-sparse: clang keeps the version toolchains.json names'
+Check (-not "$(& $GitExe -C (Join-Path $case 'prebuilts\android-emulator-build\qt') status --porcelain)") 'window-sparse: the projects stay clean'
+$out = & pwsh -NoProfile -File $Sparse -Root $case -Disable 2>&1
+Check ($LASTEXITCODE -eq 0 -and (& $has 'prebuilts\android-emulator-build\qt' 'linux-x86_64\lib\q.so') -and (& $has 'prebuilts\clang\host\windows-x86' 'clang-r1\bin\old.exe')) 'window-sparse: -Disable brings the full checkout back'
+[IO.File]::WriteAllText((Join-Path $case 'prebuilts\android-emulator-build\qt\README'), 'edited')
+$out = & pwsh -NoProfile -File $Sparse -Root $case 2>&1
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match '没提交的改动') 'window-sparse: a project with changes stops'
+$out = & pwsh -NoProfile -File $Sparse -Root (Join-Path $case 'prebuilts') 2>&1
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match '\.repo') 'window-sparse: not a repo checkout root stops'
+
+Write-Host '== build-sdk.ps1 -WindowOnly preconditions'
+$BuildSdk = Join-Path $PSScriptRoot '..\build\build-sdk.ps1'
+$case = Join-Path $OwnRoot 'build-sdk'
+New-Item -ItemType Directory -Path $case | Out-Null
+$common = @('-NoProfile', '-File', $BuildSdk, '-EmuSrc', $case, '-LogRoot', (Join-Path $case 'logs'), '-WhatIf')
+$out = & pwsh @common -WindowOnly 2>&1
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match 'needs -Version') 'build-sdk: -WindowOnly needs -Version'
+$out = & pwsh @common -Build 0.53 -Version 0.54.0 2>&1
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match 'go with -WindowOnly') 'build-sdk: -Version only with -WindowOnly'
+$out = & pwsh @common -WindowOnly -Version 0.54.0 -BaseSdk (Join-Path $case 'nowhere') 2>&1
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match 'the base SDK lacks') 'build-sdk: a missing base SDK stops'
+$base = Join-Path $case 'sdk-0.53.0'
+New-Item -ItemType Directory -Force (Join-Path $base 'emulator') | Out-Null
+[IO.File]::WriteAllText((Join-Path $base 'emulator\source.properties'), "Pkg.BuildId=0.53.0`r`n")
+[IO.File]::WriteAllText((Join-Path $base 'build-info.json'), '{"build":"0.53.0","series":[]}')
+$out = & pwsh @common -WindowOnly -Version 0.54.0 -Build 0.52 2>&1
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match 'differs from the base SDK') 'build-sdk: -Build must be the base SDK build'
+New-Item -ItemType Directory -Force (Join-Path $case 'sdk-0.53.0-w0.54.0') | Out-Null
+$out = & pwsh @common -WindowOnly -Version 0.54.0 2>&1
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match 'sdk-0\.53\.0-w0\.54\.0') 'build-sdk: the window SDK is sdk-<build>-w<version> and is never overwritten'
+
 if (Test-Path -LiteralPath $OwnRoot) { Remove-Item -LiteralPath $OwnRoot -Recurse -Force }
 if ($script:Failures) { Write-Host "$($script:Failures) check(s) failed" -ForegroundColor Red; exit 1 }
 Write-Host 'Release-chain checks passed.'
+# The last build-sdk cases leave $LASTEXITCODE non-zero on purpose; the script's own result is the check count.
+exit 0

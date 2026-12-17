@@ -1,7 +1,8 @@
 #requires -Version 7.0
 # 冻结时把各组件的版本号挪到这一版（ModAVD#341，维护者 11-30：「版本号不是发版脚本自己加吗」）。
 # 管理器、截图库、宿主输入法、KernelSU 模块：上次发布以后 upstream/main 有新提交的，这一版重新发，版本号取这一版整包的版本；
-# 没有新提交的沿用上一版，不动。整包版本不用手填：模拟器重编了（-Build 和上一版不同）或给了 -MinorReason 进第二位 0.(N+1).0，否则进第三位
+# 没有新提交的沿用上一版，不动。整包版本不用手填：模拟器重编了（0.54 起是新引擎这一版重编，-EngineRebuilt；经典引擎 -Build 和上一版
+# 不同也算）或给了 -MinorReason 进第二位 0.(N+1).0，否则（只换窗口程序、管理器、组件）进第三位
 # 0.N.(P+1)（release_tools.py next-version；-Version 只用来覆盖）。模拟器本体要不要重编由人定，不在这里。
 #
 # 要重发的组件（不带 -Apply 只打印，什么都不改）：
@@ -36,7 +37,9 @@ param(
     [switch]$Yes,
     [switch]$NoFetch,
     [string]$Python,
-    [string]$MinorReason = ''
+    [string]$MinorReason = '',
+    # 新引擎这一版要重编（build-next.ps1 -Version 这一版）：版本号进第二位
+    [switch]$EngineRebuilt
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -60,7 +63,7 @@ function Invoke-Git([string]$dir) { $o = & $GitExe -C $dir @args; if ($LASTEXITC
 
 if (-not $Version) {
     if (-not $Build) { throw '给 -Build（这一版的模拟器构建号，同 release.ps1），或者直接给 -Version' }
-    $Version = Invoke-Tool next-version --build $Build --repository $Repository "--minor-reason=$MinorReason" | Select-Object -Last 1
+    $Version = Invoke-Tool next-version --build $Build --repository $Repository "--minor-reason=$MinorReason" @(if ($EngineRebuilt) { '--engine-rebuilt' }) | Select-Object -Last 1
     if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "算不出版本号：$Version" }
     Write-Host "这一版：$Version（按上一版和 -Build $Build 算的；要别的就给 -Version）"
 }

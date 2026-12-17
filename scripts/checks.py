@@ -419,8 +419,9 @@ def replay(root, work):
         directory = s["dir"]
         # from 0.42 new series directories are named after the version (qemu/0.42.0): the second part may have dots,
         # but not start with one (so never . or ..). The next-generation engine's series sit one level down, under
-        # next/ (next/goldfish/17124834), apart from the classic ones.
-        if not re.fullmatch(r"(?:next/)?[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", directory):
+        # next/ (next/goldfish/17124834), apart from the classic ones; so do the window program's own groups of a
+        # window-only build, under window/ (window/qemu/0.54.0).
+        if not re.fullmatch(r"(?:next/|window/)?[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", directory):
             raise ValueError("Unsafe series directory")
         repo = work / directory.replace("/", "-")
         repo.mkdir()
