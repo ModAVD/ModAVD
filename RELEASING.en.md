@@ -102,6 +102,12 @@ Since 0.39.0 the package contains ModAVDExtras's capture library `extras\modavd_
 - [ ] The release PR also carries `release/<version>.issues.json` (the issues to close or to add a comment to in this release; write in all that have `0-pending-release`), generated from the release plan with `tools/pubrel/release-pr.ps1 -PlanFile <plan>`; after the review, write a line `Reviewed-Head: <the reviewed head, 40 characters>` in the PR body (the same script with `-BodyFile` generates it). For the format see "Release PR and the two workflows on GitHub" in [tools/pubrel/README.en.md](tools/pubrel/README.en.md).
 - [ ] The CI patch replay, consistency and privacy checks all pass. To verify again locally, use the same set of commands in the next section.
 
+### Next engine bridge release checks (next release onward)
+
+Apply this section only to packages that opt in to shipping the Next engine bridge. Confirm both [Manager #478](https://github.com/ModAVD/ModAVDManager/pull/478) and [packaging #640](https://github.com/ModAVD/ModAVD/pull/640) are included in the candidate. Verify that both Next libraries are present with the expected hashes in the assembled package manifest; do not ship only one library or substitute the classic libraries.
+
+On the authorized release testbed, record the candidate version, that the instance uses the Next engine, and that Manager reports the bridge in place. The instance supplies its compatibility settings at startup; a manual installation after boot does not count as a pass. Follow the post-package ModAVDE2E check and confirm that Arknights and Reverse: 1999 each reach their main screens. An unrun or inconclusive check is not a pass. Onmyoji is out of scope. This does not replace boot regression coverage without the bridge.
+
 ## Draft and publish
 
 The component tags and drafts, this repository's draft and the publishing after "publish" are done by the maintainer's local release script in the order of "Release branch" (the tag goes on the commit recorded in the package; it is in the output of the pre-check, and also in `own` of `snapshot.json` in the output directory). `-DraftRelease` below is the older way, without the release script, once every component is released.
