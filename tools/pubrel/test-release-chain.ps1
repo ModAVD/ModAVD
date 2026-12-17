@@ -640,6 +640,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         $data = @{ title = 'release'; baseRefName = 'release/0.53'; files = @(@{ path = 'tools/pubrel/release.ps1' }) }
         switch ($num) {
             636 { $data.title = '发版工具：附带社区管理器'; $data.headRefName = 'feat/community-flutterui'; $data.baseRefName = 'main' }
+            349 { $data.headRefName = 'rel/0.44.1'; $data.baseRefName = 'release/0.44' }
             645 { $data.headRefName = 'release-prep/0.53.0' }
             482 { $data.headRefName = 'release-files/0.53.0' }
             483 { $data.headRefName = 'release-files/0.53.0-2' }
@@ -648,6 +649,8 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
             486 { $data.headRefName = 'release-prep/0.52.0' }
             487 { $data.headRefName = 'release-prep/0.53.0-fix' }
             488 { $data.headRefName = '' }
+            489 { $data.headRefName = 'rel/0.44.1' }
+            490 { $data.headRefName = 'rel/0.53.0-fix' }
             default { throw "unexpected PR $args" }
         }
         $data
@@ -655,12 +658,13 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     function Invoke-GhRead {
         if ($args[1] -notlike '*/timeline' -or $args[-1] -match 'title' -or $args[-1] -notmatch 'merged_at') { throw "unexpected timeline $args" }
         'ModAVD/ModAVD#636', 'ModAVD/ModAVD#645', 'other/ModAVD#512', 'ModAVD/ModAVDManager#482',
-        'ModAVD/ModAVDManager#483', 'ModAVD/ModAVD#484', 'ModAVD/ModAVD#485', 'ModAVD/ModAVD#486', 'ModAVD/ModAVD#487'
+        'ModAVD/ModAVDManager#483', 'ModAVD/ModAVD#484', 'ModAVD/ModAVD#485', 'ModAVD/ModAVD#486', 'ModAVD/ModAVD#487',
+        'ModAVD/ModAVD#349', 'ModAVD/ModAVD#489', 'ModAVD/ModAVD#490'
     }
     $got = Find-Issues @()
-    Check ($got.Count -eq 2 -and ($seen.Keys | Sort-Object) -join ',' -eq '482,483,484,485,486,487,636,645') 'cache branch and file lookups, including release and notes-only PRs'
+    Check ($got.Count -eq 2 -and ($seen.Keys | Sort-Object) -join ',' -eq '349,482,483,484,485,486,487,489,490,636,645') 'cache branch and file lookups, including release and notes-only PRs'
     foreach ($row in $got) {
-        Check ($row.Prs -join ',' -eq 'ModAVD#485,ModAVD#486,ModAVD#487,ModAVD#636') 'exclude only generated release branch pairs, not feature titles'
+        Check ($row.Prs -join ',' -eq 'ModAVD#485,ModAVD#486,ModAVD#487,ModAVD#489,ModAVD#490,ModAVD#636') 'exclude current and legacy release pairs, not feature titles or lookalikes'
     }
     Check-Throws { Get-IssuePr 'ModAVD/ModAVD' 488 } '来源或目标分支' 'missing PR metadata cannot count as a fix'
 }

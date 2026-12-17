@@ -1222,7 +1222,7 @@ function Get-IncomingPr([string]$repo, [int]$num) {
     @{ topics = $pr.topics; only_notes = $pr.only_notes; refs = $refs }
 }
 
-# 发版工具自己的功能 PR 也可能以「发版」开头。只认发版链生成的来源分支和它对应的目标版本线。
+# 发版工具自己的功能 PR 也可能以「发版」开头。只认发版来源分支（含旧版 rel/）和它对应的目标版本线。
 function Get-IssuePr([string]$repo, [int]$num) {
     $incoming = $KeepIncoming -and $repo -eq "$Org/ModAVD"
     $fields = if ($incoming) { 'headRefName,baseRefName' } else { 'headRefName,baseRefName,files' }
@@ -1230,7 +1230,7 @@ function Get-IssuePr([string]$repo, [int]$num) {
     if (-not $pr.headRefName -or -not $pr.baseRefName) { Stop-Chain "查不到 $repo#$num 的来源或目标分支" }
     if ($pr.baseRefName -cmatch '^release/(\d+\.\d+)$') {
         $v = [regex]::Escape($Matches[1]) + '\.\d+'
-        if ($pr.headRefName -cmatch "^release-(prep/$v|files/$v(-\d+)?)$") { return }
+        if ($pr.headRefName -cmatch "^(rel/$v|release-prep/$v|release-files/$v(-\d+)?)$") { return }
     }
     # 只加 changelog.d 说明文件的 PR（比如给模拟器源码补丁补的更新说明）不算修它的。
     if ($incoming) { return Get-IncomingPr $repo $num }
