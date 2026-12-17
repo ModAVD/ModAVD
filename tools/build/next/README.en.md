@@ -9,6 +9,10 @@ in `tools/pubrel/`). It takes no part in the classic engine's `build-sdk.ps1`, p
 The [test notes](https://github.com/ModAVD/ModAVD/issues/299#issuecomment-7657445596) track results and open questions.
 See the [same-host comparison](RESULTS.en.md) for the 3 and 6 GiB test conditions and per-run data for the release and API 37.
 
+## Disk
+
+Rough figures measured on the maintainer's machine: about 11.6 GiB of source and about 15 GiB of Bazel build cache; each extra build directory (a different `-OutputRoot`) adds about 6.5 GiB. `-MinFreeGB` defaults to 60. The new engine is much smaller than the classic one: there is no Qt interface to build, its dependencies come as one prebuilt package, and Bazel does not pile debug symbols up locally.
+
 ## Why a local manifest is needed
 
 On 2026-12-12, [AOSP manifest 120d664](https://android.googlesource.com/platform/manifest/+/120d664b6ff51738f70cefbed7fb87550183f758/default.xml)

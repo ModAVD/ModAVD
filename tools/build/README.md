@@ -21,6 +21,7 @@
 
 - 每版只重编 `fishtank.exe`：`build-sdk.ps1 -WindowOnly -Version <这一版>`。它只跑 CMake 配置、只编只装 `fishtank` 一个目标（全编的约 4 成命令），把底子 SDK（默认 `<EmuSrc>\sdk-0.53.0`）复制成 `sdk-0.53.0-w<版本>`，换上新的 `fishtank.exe`，`Pkg.BuildId` 保持 0.53.0。
 - `fishtank.exe` 运行时用的是底子 SDK 里的 Qt、`libandroid-emu-*`、protobuf、abseil 等 DLL。所以新编出来的 exe 导入的每个非系统 DLL 都要和底子里的是同一份代码（除了链接时间戳逐字节相同：同样的代码重新链接只差这几处），`fishtank.py install --require-same-dlls` 会逐个比，不同就停：说明这次改动动到了共享库，只换 exe 会和旁边的 DLL 对不上。
+- 版本号：新引擎重编进第二位；只换窗口、管理器、组件进第三位（[ModAVD#667](https://github.com/ModAVD/ModAVD/pull/667)）。
 - 源码树只要编窗口要的部分，用精简清单 [`manifests/window.xml`](../../manifests/window.xml) 加 `window-sparse.ps1`。
 
 ## 精简源码检出
@@ -33,7 +34,7 @@
 | `manifests/window.xml` | 约 7.4 GB | 约 33 GB |
 | 再加 `window-sparse.ps1` | 约 7.4 GB（git 对象不变） | 约 7 GB |
 
-数字是 0.53.0 那份检出量出来的（GiB）。只编 `fishtank` 时 `objs` 估计 5–10 GB（`fishtank` 闭包的 obj、lib 约 3 GB，加上 pdb），不再有 `dist`。
+数字是 0.53.0 那份检出量出来的（GiB）。只编 `fishtank`：第一次编译的 `objs` 约 10 GB，不再有 `dist`；底子 SDK `sdk-0.53.0` 约 1.1 GiB，每版再复制一份。重新从头编经典引擎（正常不再需要）：完整检出展开约 64 GB，编一次带调试信息约 45 GB。
 
 `window.xml` 从 `manifest-0.53.0.xml` 来，去掉了经典引擎本体才用的 jdk、deqp、adt-infra、archive、mesa3d、mesa、mesa-deps、tools/emulator、system-images；`external/qemu` 的 CMake 配置要整棵树，配置阶段读到的小项目都留着。qemu、gfxstream、crashpad 直接取组织源码仓库 [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu)、[ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream)、[ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) 的 `release/0.53`，已经按 `patches/` 回放好，不用自己回放。
 

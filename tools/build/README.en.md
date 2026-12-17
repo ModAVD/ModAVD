@@ -21,6 +21,7 @@ Since new instances use only the new engine, the classic engine (Android 14) its
 
 - Each release only rebuilds `fishtank.exe`: `build-sdk.ps1 -WindowOnly -Version <this release>`. It only runs the CMake configuration and builds and installs only the `fishtank` target (about 40 % of the commands of a full build), copies the base SDK (by default `<EmuSrc>\sdk-0.53.0`) to `sdk-0.53.0-w<version>` and puts the new `fishtank.exe` in, keeping `Pkg.BuildId` 0.53.0.
 - At run time `fishtank.exe` loads the base SDK's Qt, `libandroid-emu-*`, protobuf, abseil and other DLLs. Every non-system DLL the new exe imports must therefore be the same code as the base's (byte-identical apart from the link-time stamps a relink of unchanged code changes)'s; `fishtank.py install --require-same-dlls` compares them one by one and stops on a difference: the change touched a shared library, and the exe alone would not match the DLLs next to it.
+- Version numbers: rebuilding the new engine moves the second digit; changing only the window program, the manager or components moves the third ([ModAVD#667](https://github.com/ModAVD/ModAVD/pull/667)).
 - The source tree only needs what the window program needs: the slim manifest [`manifests/window.xml`](../../manifests/window.xml) plus `window-sparse.ps1`.
 
 ## Slim source checkout
@@ -33,7 +34,7 @@ A full AOSP emulator checkout (`emu-main-dev`, depth=1) downloads about 32 GB an
 | `manifests/window.xml` | about 7.4 GB | about 33 GB |
 | plus `window-sparse.ps1` | about 7.4 GB (git objects unchanged) | about 7 GB |
 
-Measured on the 0.53.0 checkout (GiB). Building only `fishtank` should leave 5–10 GB of `objs` (about 3 GB of objects and libraries in its closure, plus PDBs) and no `dist`.
+Measured on the 0.53.0 checkout (GiB). Building only `fishtank`: the first build leaves about 10 GB of `objs` and no `dist`. The base SDK `sdk-0.53.0` is about 1.1 GiB, and each version copies it once more. Rebuilding the classic engine from scratch (normally no longer needed): the full checkout unpacks to about 64 GB, and one build with debug info adds about 45 GB.
 
 `window.xml` derives from `manifest-0.53.0.xml` without what only the classic engine itself uses: jdk, deqp, adt-infra, archive, mesa3d, mesa, mesa-deps, tools/emulator and system-images. The CMake configuration of `external/qemu` needs the whole tree, so the small projects it reads stay. qemu, gfxstream and crashpad come straight from the organisation's source repositories [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu), [ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream) and [ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) at `release/0.53`, already replayed from `patches/`.
 
