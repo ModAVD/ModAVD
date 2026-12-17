@@ -455,6 +455,49 @@ Write-Host '== Keep list changed after a finished package'
     Check (& $kept) 'a package marked for repacking still has its products withdrawn first'
 }
 
+# ================= Re-export an unpublished build before invoking the packager, not while replaying the old output.
+Write-Host '== Candidate patch re-export'
+& {
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $WorkRoot = Join-Path $OwnRoot 'reexport'
+    $Wt = New-Repo (Join-Path $WorkRoot 'repo')
+    $ReleaseBranch = 'release/0.53'; $Build = '0.53'; $BuildFull = $Version = '0.53.0'
+    $Sdk = Join-Path $WorkRoot 'sdk'
+    $Output = $OutputRoot = Join-Path $WorkRoot 'out'
+    $StatePath = Join-Path $WorkRoot 'state.json'
+    $Tool = Join-Path $OwnRoot 'test-tool.py'
+    New-Item -ItemType Directory -Force (Join-Path $WorkRoot 'logs') | Out-Null
+    $old = "patches/qemu/$BuildFull/0001-old.patch"
+    $before = Add-Commit $Wt $old 'old candidate patch' 'old export'
+    $pk = @{ data = @{ fingerprint = 'old'; worktree = '' } }
+    $State = @{ stages = @{ package = $pk } }
+    Save-State
+    $savedBefore = Get-Content -LiteralPath $StatePath -Raw
+    $Python = { $global:LASTEXITCODE = 1 }
+    $PwshExe = { throw 'packager must not run after a failed re-export' }
+    Check-Throws { Invoke-Package @{} } '核对同一版重编的补丁导出失败' 'stop the chain on a nonzero re-export exit code'
+    Check (($State | ConvertTo-Json -Depth 8) -ceq $savedBefore -and
+        (Get-Content -LiteralPath $StatePath -Raw) -ceq $savedBefore -and
+        (Invoke-Git $Wt rev-parse HEAD) -ceq $before) 'failed re-export leaves memory, saved state and HEAD unchanged'
+
+    $Python = {
+        Check ($args[3] -ceq $Tool -and $args[4] -ceq 'reexport-candidate' -and
+            $args[$args.IndexOf('--repository') + 1] -ceq $Wt -and
+            $args[$args.IndexOf('--build') + 1] -ceq $BuildFull -and
+            $args[$args.IndexOf('--version') + 1] -ceq $Version -and
+            $args[$args.IndexOf('--snapshot') + 1] -ceq (Join-Path $Sdk 'build-info.json')) 'pass the candidate worktree and SDK snapshot to re-export'
+        Invoke-Git $Wt rm -q -- $old
+        Invoke-Git $Wt commit -qm 'restore candidate baseline'
+    }
+    $PwshExe = {
+        $saved = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable
+        Check ((Invoke-Git $Wt rev-parse HEAD^) -ceq $before -and -not (Test-Path -LiteralPath (Join-Path $Wt $old)) -and
+            $saved.stages.package.data.repack -and (Test-PackageWorktree $saved.stages.package)) 'restore in a forward commit and record its digest before the mock packager'
+        $global:LASTEXITCODE = 0
+    }
+    Invoke-Package @{}
+}
+
 # ================= 跑主流程的第 4、5 步（包括两处 -Until），不运行其他阶段。
 Write-Host '== Repackage after automatic changelog commits'
 & {

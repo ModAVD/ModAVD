@@ -986,6 +986,19 @@ function Invoke-Package($files) {
     # 不看 repack：上游合并等处只标了重打、旧产物（比如暂存的 incoming/ 删除）还在时也要撤回，
     # 不然这次换了 -KeepIncoming，保留的主题仍会随旧的删除提交出去。已经撤回过就只是再记一次要重打。
     if ($previous.worktree) { Undo-PackageDirs $pk }
+    # 只有这一构建号已有导出时才去核 SDK，确认同一未发版本重编后撤回上轮的补丁记录（新增提交，不回退 HEAD）。
+    if ($BuildFull -and @('qemu', 'gfxstream', 'crashpad' | Where-Object { Test-Path -LiteralPath (Join-Path $Wt "patches/$_/$BuildFull") -PathType Container })) {
+        $before = Invoke-Git $Wt rev-parse HEAD
+        & $Python -I -X utf8 $Tool reexport-candidate --repository $Wt --build $BuildFull --version $Version --snapshot (Join-Path $Sdk 'build-info.json')
+        if ($LASTEXITCODE) { Stop-Chain '核对同一版重编的补丁导出失败（看上面的原因）' }
+        $after = Invoke-Git $Wt rev-parse HEAD
+        if ($after -cne $before -and $pk.data) {
+            $pk.data.worktree = Get-PackageWorktreeKey $false $after
+            $pk.data.filling = $false
+            $pk.data.repack = $true
+            Save-State
+        }
+    }
     $a = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release.ps1'), '-Build', $Build, '-Version', $Version, '-Sdk', $Sdk,
         '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-PrivateRules', $PrivateRules, '-Manager', $files.Manager, '-ManagerRepo', $ManagerRepo, '-ImeRepo', $ImeRepo,
         '-ExtrasRepo', $ExtrasRepo, '-KernelsuRepo', $KernelsuRepo, '-ImeApk', $files.ImeApk, '-ExtrasDll', $files.ExtrasDll,

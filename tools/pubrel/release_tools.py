@@ -3295,6 +3295,127 @@ def published_patches(data):
     return load(repo / "patches/series.json"), (repo / "patches/BASE.md").read_text(encoding="utf-8-sig"), repo
 
 
+def reexport_candidate(args):
+    """Withdraw only the unshipped patch export of this release, with a forward commit.
+    Reverse the recorded export's own diff on top of current HEAD, not the previous tag's whole patches tree.
+    That keeps unrelated release-branch changes (such as new incoming topics) and lets the normal exporter
+    regenerate the directory rows, notes and license placeholders against the original baseline.
+    """
+    repo = release_repository(args.repository, getattr(args, "protect", None))
+    build, version = normalize_build(args.build), public_version(args)
+    data = load(args.snapshot)
+    if data["build"] != build:
+        raise ValueError("Snapshot build does not match -Build")
+    series = data["series"]
+    groups = {r: r.rsplit("/", 1)[1] + "/" + build for r in AOSP_REPOS}
+    if len(series) != len(groups) or {s["repo"]: s["dir"] for s in series} != groups:
+        raise ValueError("Snapshot must name the three classic series for this build")
+    manifest = ET.fromstring(data["manifest_xml"])
+    revisions = {p.get("path"): p.get("revision") for p in manifest.findall("project")}
+    for s in series:
+        if (not all(re.fullmatch(r"[0-9a-f]{40}", s[k]) for k in ("base", "head"))
+                or revisions.get(s["repo"]) != s["head"]):
+            raise ValueError("Patch series and manifest revisions disagree")
+
+    index = "patches/series.json"
+    base = "patches/BASE.md"
+    head = git(repo, "rev-parse", "HEAD")
+    current = json.loads(git(repo, "show", f"{head}:{index}"))
+    by_dir = {p["dir"]: p for p in current}
+    old = [by_dir[s["dir"]] for s in series if s["dir"] in by_dir]
+    if not old:
+        return
+    # Compare every group in the build row, including reused directories. Only the directories
+    # named for this build belong to the candidate and can be withdrawn below.
+    number = build_number(build)
+    lines = git(repo, "show", f"{head}:{base}").splitlines()
+    _, row = classic_build_row(lines, f"`Pkg.BuildId={pkg_build_id(number)}`")
+    dirs = base_cells(lines[row])[1:] if row is not None else []
+    candidate_dirs = {s["dir"] for s in old}
+    if len(dirs) != len(groups) or not candidate_dirs.issubset(dirs) or any(d not in by_dir for d in dirs):
+        raise ValueError(f"{base}: missing or inconsistent patch directories for {build}")
+    previous = {p["repo"]: (p["base"], p["head"]) for p in (by_dir[d] for d in dirs)}
+    if previous.keys() != groups.keys():
+        raise ValueError(f"{base}: expected the three classic series for {build}")
+    if previous == {s["repo"]: (s["base"], s["head"]) for s in series}:
+        return
+    if changed(repo) or git(repo, "branch", "--show-current") != f"release-prep/{version}":
+        raise ValueError(f"Re-export requires a clean release-prep/{version} worktree; no patches were changed")
+    # Same-build package releases must never replace a previously published build. Refuse even a stale
+    # candidate if its directories have since appeared on one of the known upstream branches.
+    build_version = f"0.{number}.0" if type(number) is int else number
+    if build_version != version or git(repo, "tag", "--list", "v" + version):
+        raise ValueError(f"Refusing to replace patches of published or reused build {build_version}")
+    refs = git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/upstream/main",
+               "refs/remotes/upstream/release/" + version.rsplit(".", 1)[0]).splitlines()
+    if not refs:
+        raise ValueError("Cannot verify the original release branch; fetch upstream before re-exporting")
+    for ref in refs:
+        if any(s["dir"] in candidate_dirs for s in json.loads(git(repo, "show", f"{ref}:{index}"))):
+            raise ValueError(f"Refusing to replace patch directories already on {ref}")
+
+    # The chain may have also made later commits for notes only. Find the latest first-parent
+    # commit by this version's release-commit stage that actually updated the series index.
+    title = f"发版：ModAVD {version} 补丁系列和发版文件"
+    history = git(repo, "log", "--first-parent", "--full-history", "--fixed-strings",
+                  "--grep=" + title, "--format=%H", "--", index).splitlines()
+    export = next((h for h in history if git(repo, "show", "-s", "--format=%s", h) == title), None)
+    if not export:
+        raise ValueError(f"No recorded patch export for {version}; review {index} before re-exporting")
+    parents = git(repo, "rev-list", "--parents", "-n", "1", export).split()
+    if len(parents) != 2:
+        raise ValueError("The previous candidate export is not a single release commit")
+    parent = parents[1]
+    before = json.loads(git(repo, "show", f"{parent}:{index}"))
+    after = json.loads(git(repo, "show", f"{export}:{index}"))
+    added = after[:len(old)]
+    if ({s["dir"]: s for s in added} != {s["dir"]: s for s in old} or after[len(old):] != before
+            or any(s["dir"] in candidate_dirs for s in before)):
+        raise ValueError("The previous candidate export did not just add these directories")
+    patch_dirs = ["patches/" + d for d in sorted(candidate_dirs)]
+    names = git(repo, "diff", "--name-only", "--no-renames", parent, export, "--", "patches").splitlines()
+    for path in names:
+        if path not in (index, base) and (Path(path).parent.as_posix() not in patch_dirs or not path.endswith(".patch")):
+            raise ValueError(f"The previous candidate export also changed unrelated path {path}")
+    if not (index in names and base in names) or any(
+            git(repo, "ls-tree", "-r", "--name-only", parent, "--", p) or
+            len(git(repo, "ls-tree", "-r", "--name-only", export, "--", p).splitlines()) != int(by_dir[p.removeprefix("patches/")]["count"])
+            for p in patch_dirs):
+        raise ValueError("The previous candidate directory tree is incomplete or already existed")
+    if git(repo, "diff", "--name-only", export, "HEAD", "--", *patch_dirs):
+        raise ValueError("Candidate patches have since been edited; review before re-exporting")
+
+    paths = [base, index, *patch_dirs]
+    no_links(repo / "patches")
+    patch = run("git", "-C", repo, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
+                parent, export, "--", *paths)
+    for var in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+        git(repo, "var", var)
+    apply_args = ["git", "-C", repo, "apply", "--reverse", "--index", "--whitespace=nowarn"]
+    try:
+        # --index requires the working and index copies to agree; --check refuses overlaps with later edits.
+        subprocess.run([str(x) for x in [*apply_args, "--check"]], input=patch, env=STATUS_ENV,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    except subprocess.CalledProcessError:
+        raise ValueError("The previous export overlaps newer patch metadata; inspect it before re-exporting") from None
+    if changed(repo) or git(repo, "rev-parse", "HEAD") != head:
+        raise ValueError("Release worktree changed during re-export verification")
+    subprocess.run([str(x) for x in apply_args], input=patch, env=STATUS_ENV, check=True)
+    try:
+        run("git", "-C", repo, "commit", "-q", "-m", f"发版：撤回 {version} 上一次候选的补丁导出",
+            "--", *paths, env=STATUS_ENV)
+    except (RuntimeError, OSError) as exc:
+        try:
+            run("git", "-C", repo, "reset", "-q", "--hard", head, env=STATUS_ENV)
+        except (RuntimeError, OSError) as reset_error:
+            raise RuntimeError(f"Failed to commit candidate withdrawal: {exc}\n"
+                               f"Reset to {head} also failed; inspect the index and worktree: {reset_error}") from reset_error
+        raise RuntimeError(f"Failed to commit candidate withdrawal; restored index and worktree to {head}: {exc}") from exc
+    if git(repo, "rev-parse", "HEAD^") != head or changed(repo):
+        raise ValueError("Re-export rollback commit or worktree differs from the checked state")
+    print(f"Restored patch export baseline for the unpublished {version} candidate ({export[:12]}); re-exporting")
+
+
 def leading_same(new_files, old_files):
     """How many patches at the start of two series are the same change (git patch-id), whatever their numbers."""
     n = 0
@@ -3310,6 +3431,26 @@ NEXT_ENGINE_HEADING = "## 新一代引擎"
 
 def base_cells(line):
     return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def base_table(lines, header):
+    """Index of the header row and of the first line after the table."""
+    starts = [i for i, line in enumerate(lines) if line.startswith(header)]
+    if len(starts) != 1 or starts[0] + 1 >= len(lines) or not lines[starts[0] + 1].startswith("| --- "):
+        raise ValueError(f"patches/BASE.md: no single table starting with {header!r}")
+    end = starts[0] + 2
+    while end < len(lines) and lines[end].startswith("|"):
+        end += 1
+    return starts[0], end
+
+
+def classic_build_row(lines, build_id):
+    """The classic version table header and the row for this build, if already exported."""
+    head, end = base_table(lines, "| 版本 |")
+    rows = [i for i in range(head + 2, end) if build_id in base_cells(lines[i])[0]]
+    if len(rows) > 1:
+        raise ValueError(f"patches/BASE.md: more than one version row for {build_id}")
+    return head, rows[0] if rows else None
 
 
 def next_engine_bounds(lines):
@@ -3440,55 +3581,39 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
         new.append({k: v for k, v in s.items() if k not in ("trees", "authors", "path")})
     lines = base_text.replace("\r\n", "\n").split("\n")
 
-    def table(header):
-        """Index of the header row and of the first line after the table."""
-        starts = [i for i, line in enumerate(lines) if line.startswith(header)]
-        if len(starts) != 1 or not lines[starts[0] + 1].startswith("| --- "):
-            raise ValueError(f"patches/BASE.md: no single table starting with {header!r}")
-        end = starts[0] + 2
-        while end < len(lines) and lines[end].startswith("|"):
-            end += 1
-        return starts[0], end
-
-    def cells(line):
-        return [c.strip() for c in line.strip().strip("|").split("|")]
-
     # version table: | 版本 | qemu | gfxstream | Crashpad |, newest first
-    head, end = table("| 版本 |")
-    columns = cells(lines[head])[1:]
+    build_id = f"`Pkg.BuildId={pkg_build_id(number)}`"
+    head, row_index = classic_build_row(lines, build_id)
+    columns = base_cells(lines[head])[1:]
     by_column = {d["dir"].split("/")[0]: d["dir"] for d in dirs.values()}
     if sorted(c.lower() for c in columns) != sorted(by_column):
         raise ValueError(f"patches/BASE.md: version table columns {columns} differ from the series {sorted(by_column)}")
     want = [by_column[c.lower()] for c in columns]
     # The rows are keyed by the build, not by the version: one build can be published under several versions (a
     # repack, or since 0.41 a release that changes only what is around the emulator, e.g. 0.41.0 on mas-40).
-    build_id = f"`Pkg.BuildId={pkg_build_id(number)}`"
-    rows = [i for i in range(head + 2, end) if build_id in cells(lines[i])[0]]
-    if len(rows) > 1:
-        raise ValueError(f"patches/BASE.md: more than one version row for {build_id}")
     # Only the first export of a build describes it: a rerun, or another version of a published build, adds no notes.
-    first = not rows
-    if rows:
-        row = cells(lines[rows[0]])
+    first = row_index is None
+    if row_index is not None:
+        row = base_cells(lines[row_index])
         if row[1:] != want:
             raise ValueError(f"patches/BASE.md: the row for {build_id} names {row[1:]}, this build exports {want}")
         # the version as a whole (0.4.0 is not in 0.40.0)
         if not re.search(rf"(?<![0-9.]){re.escape(version)}(?![0-9])", row[0]):
             # another version of a published build: 0.37.0（`Pkg.BuildId=mas-37`；0.37.1 相同）
             row[0] = re.sub(r"）$", f"；{version} 相同）", row[0]) if row[0].endswith("）") else f"{row[0]}（{version} 相同）"
-            lines[rows[0]] = "| " + " | ".join(row) + " |"
+            lines[row_index] = "| " + " | ".join(row) + " |"
     else:
         lines.insert(head + 2, f"| {version}（{build_id}） | " + " | ".join(want) + " |")
 
     # directory table: | 目录 | AOSP 仓库 | 基准 | 补丁数 | [平台 |] 回放后的树 | 许可证 |, grouped by repository, newest
     # first (the 平台 column is there since ModAVD/ModAVD#266)
-    head, end = table("| 目录 |")
-    with_platform = "平台" in cells(lines[head])
+    head, end = base_table(lines, "| 目录 |")
+    with_platform = "平台" in base_cells(lines[head])
     for s in reversed(new):
         if any(f"`{s['dir']}`" in line for line in lines[head + 2:end]):
             continue
         group = s["dir"].split("/")[0] + "/"
-        at = next((i for i in range(head + 2, end) if cells(lines[i])[0].startswith("`" + group)), end)
+        at = next((i for i in range(head + 2, end) if base_cells(lines[i])[0].startswith("`" + group)), end)
         platform = f" {platform_summary(s['platforms'])} |" if with_platform else ""
         lines.insert(at, f"| `{s['dir']}` | `{s['upstream']}` | `{s['base']}` | {s['count']} |{platform} `{s['head']}` | "
                          f"{PLACEHOLDER}：按所改文件的文件头逐个归许可证，写法照下面几行 |")
@@ -3498,7 +3623,7 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
     # version (- 0.43.0 的 gfxstream 补丁…), wherever it is after the directory table: since ModAVD/ModAVD#266 a section
     # with a bullet list of its own (## 平台判断和待实测) stands between them. A list without such a note has to be
     # right under the table.
-    head, end = table("| 目录 |")
+    head, end = base_table(lines, "| 目录 |")
     known = {f"- `{p['dir']}` 的 " for p in published} | {f"- `{s['dir']}` 的 " for s in new}
     version_note = re.compile(r"- \S+ 的 (?:" + "|".join(map(re.escape, columns)) + r") 补丁")
     at = next((i for i in range(end, len(lines))
@@ -4233,7 +4358,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "incoming-pr", "component-notes", "next-version", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
-                                            "chain-sync", "community-check", "flutter-select", "launcher-check", "launcher-status"])
+                                            "chain-sync", "community-check", "flutter-select", "launcher-check", "launcher-status",
+                                            "reexport-candidate"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "community-flutter", "flutter-pin", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
@@ -4280,6 +4406,7 @@ def main():
                 "component-notes": component_notes_command, "next-version": next_version_command,
                 "next-engine-series": next_engine_series, "sync-next-engine": sync_next_engine, "next-ksu-profile": next_ksu_profile_command,
                 "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
+                "reexport-candidate": reexport_candidate,
                 # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
                 "flutter-select": lambda a: print(json.dumps(select_flutter(a.community_flutter, a.output))),
                 "community-check": lambda a: print(json.dumps(community_release(a.community_manager)))}
