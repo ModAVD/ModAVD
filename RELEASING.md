@@ -106,6 +106,12 @@ pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sd
 - [ ] 发版 PR 一起带上 `release/<版本>.issues.json`（这一版要关、要补评论的 issue，带 `0-pending-release` 的都写上），用 `tools/pubrel/release-pr.ps1 -PlanFile <清单>` 从发版清单生成；审过以后在 PR 正文写上一行 `Reviewed-Head: <审过的头，40 位>`（同一个脚本加 `-BodyFile` 生成）。格式见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版 PR 和 GitHub 上的两个 workflow」。
 - [ ] CI 补丁回放、一致性与隐私检查全部通过。需要本地复验时，使用下一节的同一组命令。
 
+### 新引擎执行桥发版验收（下一版起）
+
+仅在整包选择带新引擎执行桥时验这一节。先确认 [管理器 #478](https://github.com/ModAVD/ModAVDManager/pull/478) 和 [组包 #640](https://github.com/ModAVD/ModAVD/pull/640) 都进入候选版本。组包后核清单里新引擎的两件库均存在且哈希正确；不能只打包一件，也不能混入经典引擎的库。
+
+在发版测试台用同一候选整包做 B4 回归，记录包版本、新引擎实例、双库校验和管理器状态。默认兼容名单仅明日方舟官服（`com.hypergryph.arknights`），随已启用实例的启动传入，不把开机后手工补装当作通过。按 ModAVDE2E 的组包后检查，验证官服走执行桥并进入主界面；另记重返未来：1999 的 Play 版进入主界面的结果，它是 x86_64 原生对照，不验证 ARM 转译。未测、未到主界面或结果不明不算通过。不测阴阳师；不替代无桥启动回归。
+
 ## 草稿与发布
 
 组件的 tag 和草稿、本仓库的草稿、「发」以后的转正式都由维护者本机的发布脚本按「发版分支」的顺序做（tag 打在包里记的那个提交上，预检的输出里有，也记在输出目录 `snapshot.json` 的 `own` 里）。下面的 `-DraftRelease` 是不经发布脚本、组件都已发布时的老办法。
