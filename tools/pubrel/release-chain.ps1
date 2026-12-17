@@ -16,10 +16,10 @@ release-chain.ps1：发版链从「改组件版本号」到「开好 ModAVD 发�
      发版分支上还没有、或者和这次的不一样的，开 PR 写 release/<版本>.SHA256SUMS.txt 和 component-notes 生成的 release/<版本>.md，
      等检查、合并。之后只改了 release/ 下文件的提交，产物沿用，不重编。
   4. changelog：ModAVD 的发版 worktree（<WorkRoot>\ModAVD，分支 release-prep/<版本>，从 upstream 的 release/0.<N>；没有这条分支就从
-     main 头建）里跑 collect-changelog.ps1（-Note、-NoteEn、-MinAutoMas、-Hold 照传），输入法重签了就把它的哈希钉进
+     main 头建）里跑 collect-changelog.ps1（-Note、-NoteEn、-MinAutoMas、-Hold、-KeepIncoming 照传），输入法重签了就把它的哈希钉进
      tools/pubrel/config/components.SHA256SUMS.txt，提交。
   5. package：用这个 worktree 的 release.ps1 打包。输入（worktree 里 package/、bridge/、prefetch/、scripts/、tools/pubrel/ 的树，组件发版
-     分支头，组件产物、SDK、社区版管理器参数）记成指纹：指纹没变、输出还在就不重打；任何一项变了（比如组件发版分支上改了
+     分支头，组件产物、SDK、私有隐私规则、社区版管理器参数）记成指纹：指纹没变、输出还在且没有本轮产物以外的改动就不重打；任何一项变了（比如组件发版分支上改了
      更新说明）自动重打，后面的发版文件跟着重拼。
   6. replay：按这一版的补丁在本机配置 SrcRoot 的三个源码仓库里回放 release/0.<N> 和 tag v<版本>（不推），逐提交核树、作者。
   7. issues：带 0-pending-release 的 issue 逐个找修它的 PR（issue 时间线里引用它、已合的组件和 ModAVD PR，去掉发版 PR），
@@ -55,13 +55,15 @@ param(
     [string]$ManagerRepo, [string]$ExtrasRepo, [string]$ImeRepo, [string]$KernelsuRepo,
     # local replay of the three source repositories (local config SrcRoot)
     [string]$SrcRoot,
-    # the new engine's build source tree (local config NextSrc): goldfish is under hardware\generic\goldfish;
+    # the new engine's build source tree (local config NextSrc): goldfish under hardware\generic\goldfish, QEMU 11 under third_party\qemu;
     # with -NextEngine the goldfish\ and qemu11\ replay repositories are under SrcRoot
     [string]$NextSrc,
     # collect-changelog.ps1
     [string[]]$Note = @(), [string[]]$NoteEn = @(), [string]$MinAutoMas, [string[]]$Hold = @(),
     # release.ps1 -CommunityManager: latest, or a ZIP
     [string]$CommunityManager = 'latest',
+    # From 0.53.0: independent community Flutter UI; '' disables it.
+    [string]$CommunityFlutter = 'latest',
     [string]$LauncherApk, [string]$LauncherRepo,
     [string]$InstallerApk, [string]$InstallerRepo,
     # release.ps1 -NextEngine/-NextEngineManifest: the optional new engine's built ZIP and its build manifest
@@ -116,6 +118,7 @@ $Baseline = Use-Local Baseline $null '-Baseline' -Optional
 $LicensePackage = Use-Local LicensePackage $null '-LicensePackage' -Optional
 $EmuSrc = Use-Local EmuSrc $null '-EmuSrc'
 $PrivateRules = if ($env:MODAVD_PRIVATE_RULES) { $env:MODAVD_PRIVATE_RULES } else { Use-Local PrivateRules $null '-PrivateRules' }
+$PrivateRules = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PrivateRules)
 if (-not $Python) { $Python = $env:MODAVD_PYTHON }
 if (-not $Python) { $Python = Use-Local Python $null '-Python' -Optional }
 if (-not $Python) { $Python = (Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
@@ -158,6 +161,42 @@ function Parse-Sums([string]$text) {
     $m
 }
 
+# 新 worktree 和预检要选同一个基线；已有 worktree 以它实际会执行的文件为准。
+function Get-ReleaseBase {
+    if ($ModavdBase) { return $ModavdBase }
+    $ref = "refs/remotes/upstream/$ReleaseBranch"
+    if (Try-Git $Repository rev-parse --verify --quiet "${ref}^{commit}") { return $ref }
+    'refs/remotes/upstream/main'
+}
+function Assert-IncomingTools {
+    $existing = Test-Path -LiteralPath $Wt
+    $target = if ($existing) { $Wt } else { Get-ReleaseBase }
+    # 只读代码，不执行待检分支上的脚本；旧版可能只在打包时认识 -KeepIncoming。
+    function Read-Tool([string]$file) {
+        $path = "tools/pubrel/$file"
+        if (-not $existing) {
+            # git cat-file 会保留 UTF-8 BOM，和 ReadAllText 一样在解析前去掉。
+            return ((Try-Git $Repository cat-file blob "${target}:$path") -join "`n").TrimStart([char]0xfeff)
+        }
+        $local = Join-Path $Wt $path
+        if (Test-Path -LiteralPath $local -PathType Leaf) { return [IO.File]::ReadAllText($local) }
+        ''
+    }
+    $missing = @()
+    foreach ($file in 'collect-changelog.ps1', 'release.ps1') {
+        $tokens = $errors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseInput((Read-Tool $file), [ref]$tokens, [ref]$errors)
+        if ($errors -or $ast.ParamBlock.Parameters.Name.VariablePath.UserPath -notcontains 'KeepIncoming') { $missing += $file }
+    }
+    # 必须同时能重算自动保留、判断 PR、识别 hold，不能只把新参数补到入口。
+    $tool = Read-Tool 'release_tools.py'
+    if ($tool -cnotmatch '(?m)^AUTO_HELD\s*=' -or $tool -notmatch 'incoming-pr') { $missing += 'release_tools.py' }
+    if ((Read-Tool 'release_ci.py') -cnotmatch '(?m)^KINDS\s*=\s*\([^)]*["'']hold["'']') { $missing += 'release_ci.py' }
+    if ($missing) {
+        Stop-Chain "$target 的发版工具不支持 -KeepIncoming（$($missing -join '、')）：先同步 tools/pubrel 下的配套脚本和发版分支，再跑；不能忽略这个参数。"
+    }
+}
+
 # ---- 版本、目录、状态
 $MinorReason = $MinorReason.Trim()
 # pwsh -File 把 `-KeepIncoming a,b` 当成一个字符串（同 release.ps1）
@@ -175,6 +214,10 @@ $NextReleaseBranch = "next/release/0.$Minor"
 $NextTag = "next-v$Version"
 if (-not $Sdk) { $Sdk = Join-Path $EmuSrc "sdk-$BuildFull" }
 if (-not $WorkRoot) { $WorkRoot = Join-Path (Use-Local TempRoot $null '-WorkRoot') "rel-$Version" }
+$Wt = Join-Path $WorkRoot 'ModAVD'
+$script:CurrentStage = 'preflight'
+# 已有工作树按磁盘上的工具核；新建时除非明确不取上游，否则等 Fetch-All 后再选基线。
+if ($KeepIncoming -and ($NoFetch -or (Test-Path -LiteralPath $Wt))) { Assert-IncomingTools }
 New-Item -ItemType Directory -Force $WorkRoot, (Join-Path $WorkRoot 'logs') | Out-Null
 $StatePath = Join-Path $WorkRoot 'chain-state.json'
 $State = if (Test-Path -LiteralPath $StatePath) { Get-Content -LiteralPath $StatePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable } else { @{} }
@@ -183,12 +226,10 @@ $State.version = $Version; $State.build = $BuildFull; $State.minor_reason = $Min
 if (-not $State.stages) { $State.stages = @{} }
 function Save-State { Write-Lf $StatePath ($State | ConvertTo-Json -Depth 8) }
 function Done([string]$stage, $data = $null) { $State.stages[$stage] = @{ at = (Get-Date).ToString('s'); data = $data }; Save-State }
-$Wt = Join-Path $WorkRoot 'ModAVD'
 $PlanPath = Join-Path $WorkRoot "publish-$Version.psd1"
 $OutputRoot = Join-Path $WorkRoot 'package'
 $Output = Join-Path $OutputRoot "$BuildFull-v$Version"
 $ArtifactRoot = Join-Path $WorkRoot 'artifacts'
-$script:CurrentStage = ''
 $log = Join-Path $WorkRoot "logs\chain-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
 Start-Transcript -LiteralPath $log -UseMinimalHeader | Out-Null
 Write-Host "ModAVD $Version（构建 $BuildFull，发版分支 $ReleaseBranch）；工作目录 $WorkRoot$(if ($DryRun) { '；试跑：什么都不离开本机' })"
@@ -404,13 +445,17 @@ function Get-ExtrasCi([string]$head) {
     $art
 }
 
-# 新引擎随包的 KernelSU 三个文件从哪来。管理器钉的模块已经是公开的 Release 附件（或用的是上游的模块）时返回空串：
+# 离线和自动取件共用这份清单，以整包实际选中的管理器 ZIP 为准。
+function Get-KernelsuNextInfo([string]$managerZip) {
+    (Invoke-Tool next-ksu-profile --manager $managerZip --manager-repo $ManagerRepo --release-branch $ReleaseBranch --kernelsu-repo $KernelsuRepo) -join "`n" | ConvertFrom-Json
+}
+
+# 新引擎随包的 KernelSU 文件从哪来。管理器钉的模块已经是公开的 Release 附件（或用的是上游的模块）时返回空串：
 # release_tools.py 按清单里的地址下载进缓存。钉的是这一版才发的 tag、Release 还没公开时那个地址取不到：有草稿就取草稿的附件；
 # 没有就取 ModAVDKernelSU main 上那个提交手动触发的 build-ksu-lkm.yml（产物 verified-ksu-lkm-<目标>，targets.json 钉了的
-# 目标才出），没有带这个产物的运行就触发一次。和上游两个程序一起放进 <ArtifactRoot>\kernelsu-next-<模块哈希前 12 位>，
-# 三个文件都按管理器的清单核大小和 SHA-256（打包时 release_tools.py 还会再核一遍）。
-function Get-KernelsuNextDir([string]$managerZip) {
-    $info = (Invoke-Tool next-ksu-profile --manager $managerZip --manager-repo $ManagerRepo --release-branch $ReleaseBranch --kernelsu-repo $KernelsuRepo) -join "`n" | ConvertFrom-Json
+# 目标才出），没有带这个产物的运行就触发一次。和清单列出的上游文件一起放进 <ArtifactRoot>\kernelsu-next-<模块哈希前 12 位>，
+# 每个文件都按管理器的清单核大小和 SHA-256（打包时 release_tools.py 还会再核一遍）。
+function Get-KernelsuNextDir($info) {
     if (-not $info.profile -or -not $info.module) { return '' }
     $full = "$Org/ModAVDKernelSU"
     $ko = $info.profile.files.'kernelsu.ko'
@@ -418,7 +463,8 @@ function Get-KernelsuNextDir([string]$managerZip) {
     try { $rel = Get-GhJson release view $ko.tag --repo $full --json 'isDraft,assets' } catch { }
     $attached = [bool]($rel -and @($rel.assets | Where-Object { $_.name -ceq $ko.asset }).Count)
     if ($attached -and -not $rel.isDraft) { return '' }
-    $names = 'ksuinit', 'ksud', 'kernelsu.ko'
+    $names = @($info.profile.files.PSObject.Properties.Name)
+    $upstream = @($names | Where-Object { $_ -ne 'kernelsu.ko' })
     $dir = Join-Path $ArtifactRoot "kernelsu-next-$($ko.sha256.Substring(0, 12))"
     $wrong = {
         @($names | Where-Object {
@@ -426,7 +472,7 @@ function Get-KernelsuNextDir([string]$managerZip) {
                 -not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -ne [long]$listed.size -or (Sha $path) -ne $listed.sha256
             })
     }
-    if (-not (& $wrong)) { Ok "新引擎的 KernelSU：沿用 $dir（三个文件都和管理器的清单一致）"; return $dir }
+    if (-not (& $wrong)) { Ok "新引擎的 KernelSU：沿用 $dir（清单里的 $($names.Count) 个文件均已核对）"; return $dir }
     $raw = "$dir.raw"
     Reset-Dir $dir; Reset-Dir $raw
     if ($attached) {
@@ -459,7 +505,7 @@ function Get-KernelsuNextDir([string]$managerZip) {
                 continue
             }
             if ($dispatched) { Stop-Chain "$where 手动触发的 build-ksu-lkm.yml 没出产物 $artifact（没编成，或 targets.json 没钉 $target）$(if ($runs) { "：$($runs[0].url)" })" }
-            if ($DryRun) { Stop-Chain "$where 上没有带产物 $artifact 的 build-ksu-lkm.yml；试跑不手动触发。要离线打包就用 -KernelsuNextDir 给三个文件" }
+            if ($DryRun) { Stop-Chain "$where 上没有带产物 $artifact 的 build-ksu-lkm.yml；试跑不手动触发。要离线打包就用 -KernelsuNextDir 给出 $($names -join '、')" }
             Warn "$where 上没有带产物 $artifact 的 build-ksu-lkm.yml，手动触发一次（目标 $target）"
             Invoke-GhChange workflow run build-ksu-lkm.yml --repo $full --ref main -f "target=$target" | Out-Null
             $dispatched = $true
@@ -475,7 +521,7 @@ function Get-KernelsuNextDir([string]$managerZip) {
     $koFile = Join-Path $raw $ko.asset
     if (-not (Test-Path -LiteralPath $koFile -PathType Leaf)) { Stop-Chain "$from 里没有 $($ko.asset)" }
     Copy-Item -LiteralPath $koFile -Destination (Join-Path $dir 'kernelsu.ko')
-    foreach ($n in 'ksuinit', 'ksud') {
+    foreach ($n in $upstream) {
         $listed = $info.profile.files.$n
         Invoke-GhRead release download $listed.tag --repo $listed.repo --pattern $listed.asset --dir $raw | Out-Null
         $got = Join-Path $raw $listed.asset
@@ -485,7 +531,7 @@ function Get-KernelsuNextDir([string]$managerZip) {
     Remove-Item -LiteralPath $raw -Recurse -Force
     $bad = @(& $wrong)
     if ($bad) { Stop-Chain "新引擎的 KernelSU：$($bad -join '、') 的大小或 SHA-256 和管理器的清单对不上（模块取自 $from）：$dir" }
-    Ok "新引擎的 KernelSU：模块取自 $from，ksuinit、ksud 取自 $($listed.repo) $($listed.tag)，放在 $dir"
+    Ok "新引擎的 KernelSU：模块取自 $from，$($upstream -join '、') 取自 $($listed.repo) $($listed.tag)，放在 $dir"
     $dir
 }
 
@@ -576,10 +622,44 @@ function Publish-ComponentFiles([string]$k, [string]$head, $art) {
 }
 
 # ModAVD 的发版 worktree：分支 release-prep/<版本>，从 upstream 的 release/0.<N>（没有就从 main 头）；那条分支前进了就并进来
+# 上游发版分支并进来以后 HEAD 变了：组包摘要要是记在合并前的 HEAD 上（同一份工作树改动），就按新 HEAD 重算摘要、
+# 作废打包；别的变化仍然停下，并说清怎么恢复。
+function Sync-PackageAfterMerge([string]$before, [string]$upstream, [switch]$Manual) {
+    $pk = $State.stages.package
+    if (-not $pk -or -not $pk.data -or -not $pk.data.worktree) { return }
+    $head = "$(Invoke-Git $Wt rev-parse HEAD)".Trim()
+    if ($head -ceq $before) { return }
+    $recover = "核对 $Wt 的改动（git status）；确认只是这次自动合并、没有别的改动，就 git -C $Wt reset --merge $before 退回合并前的 HEAD 再跑"
+    $parents = @("$(Invoke-Git $Wt rev-list --parents -n 1 $head)".Trim() -split ' ')
+    if ($Manual) {
+        # 上次照提示手动解了冲突：只认双亲合并，第二父必须是上游头。解冲突期间上游又前进了，
+        # 则只认当时确实冲突过、仍在这条上游历史里的提交。第一父和剩余改动一起核对旧摘要。
+        if ($parents.Count -ne 3) { return }
+        if ($parents[2] -cne $upstream -and
+            ($parents[2] -cne $pk.data.conflictedUpstream -or -not (Test-Ancestor $Wt $parents[2] $upstream))) { return }
+        $before = $parents[1]
+    } elseif ($head -cne $upstream) {
+        # 合并提交：第一父是合并前的 HEAD，第二父是并进来的上游分支头；快进时 HEAD 直接就是上游分支头。
+        if ($parents.Count -ne 3 -or $parents[1] -cne $before -or $parents[2] -cne $upstream) {
+            Stop-Chain "$Wt 的 HEAD 从 $($before.Substring(0, 12)) 变成了 $($head.Substring(0, 12))，不是这次并上游 $ReleaseBranch（$($upstream.Substring(0, 12))）的结果：$recover"
+        }
+    }
+    $key = Get-PackageWorktreeKey ([bool]$pk.data.filling) $head $before $pk.data.worktree
+    if (-not $key) {
+        # 试认手动合并时也可能是已记过的 HEAD 或有额外改动；交给后面的常规检查，不能改写摘要。
+        if ($Manual) { return }
+        Stop-Chain "$Wt 的 HEAD 从 $($before.Substring(0, 12)) 变成 $($head.Substring(0, 12))（并入了上游 $ReleaseBranch），工作树改动和记下的摘要对不上：$recover"
+    }
+    $pk.data.worktree = $key
+    $pk.data.repack = $true
+    $pk.data.Remove('conflictedUpstream')
+    Save-State
+    Ok "HEAD 并入上游 $ReleaseBranch 后变了：工作树摘要按 $($head.Substring(0, 12)) 重算，打包作废重打"
+}
 function Open-ReleaseWorktree {
     $up = "$(Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch^{commit}")".Trim()
     if (-not (Test-Path -LiteralPath $Wt)) {
-        $base = if ($ModavdBase) { $ModavdBase } elseif ($up) { "refs/remotes/upstream/$ReleaseBranch" } else { 'refs/remotes/upstream/main' }
+        $base = Get-ReleaseBase
         if (-not $up -and -not $ModavdBase) { Warn "upstream 还没有 $ReleaseBranch：从 main 头开，开发版 PR 前在 main 头上建它" }
         Invoke-Git $Repository worktree prune | Out-Null
         if (Try-Git $Repository rev-parse --verify --quiet "refs/heads/$RelBranch") { Stop-Chain "$Repository 已经有本地分支 $RelBranch（不在 $Wt）：看一眼，删掉再跑" }
@@ -589,10 +669,36 @@ function Open-ReleaseWorktree {
     }
     $branch = "$(Invoke-Git $Wt branch --show-current)".Trim()
     if ($branch -ne $RelBranch) { Stop-Chain "$Wt 不在 $RelBranch 上（在 $branch）" }
+    if ($up -and -not $ModavdBase) { Sync-PackageAfterMerge -upstream $up -Manual }
     if ($up -and -not $ModavdBase -and -not (Test-Ancestor $Wt $up 'HEAD')) {
         Note "upstream 的 $ReleaseBranch 前进了，并进 $RelBranch"
+        # 先在旧 HEAD 上处理 manifests/、incoming/：它们只能对着合并前的摘要认出来，合并以后再核就对不上、回退合并也绕回来；
+        # 暂存的 incoming/ 删除还会让 git merge 直接拒绝。包做完了（摘要对得上）就撤回这两处产物、记下要重打；
+        # 没做完（摘要对不上，或者第一次组包就失败、还没有摘要）就按中途产物核对后还原。还核不上就在合并前停下。
+        $pk = $State.stages.package
+        $saved = $pk -and $pk.data -and $pk.data.worktree
+        if (@(Invoke-Git $Wt status --porcelain --untracked-files=all '--' manifests incoming)) {
+            if ($saved -and (Test-PackageWorktree $pk)) { Undo-PackageDirs $pk }
+            else { Restore-PackageDirs $pk | Out-Null }
+        }
+        if ($saved -and -not (Test-PackageWorktree $pk)) {
+            Stop-Chain "$Wt 有记下的工作树摘要以外的改动，没有并上游 $ReleaseBranch：核对后再跑；如果只是 release.ps1 留下的 manifests/、incoming/ 中途产物，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming 还原"
+        }
+        $before = "$(Invoke-Git $Wt rev-parse HEAD)".Trim()
         & $GitExe -C $Wt merge -q --no-edit "refs/remotes/upstream/$ReleaseBranch"
-        if ($LASTEXITCODE) { & $GitExe -C $Wt merge --abort; Stop-Chain "把 upstream 的 $ReleaseBranch 并进 $RelBranch 有冲突：在 $Wt 里自己并好再跑" }
+        if ($LASTEXITCODE) {
+            # 合并没开始（比如工作区、暂存区的改动挡住了）就没有 MERGE_HEAD，不用 --abort
+            $mergeHead = Try-Git $Wt rev-parse -q --verify MERGE_HEAD
+            if ($mergeHead) {
+                & $GitExe -C $Wt merge --abort
+                if ($saved -and $mergeHead -ceq $up) {
+                    $pk.data.conflictedUpstream = $up
+                    Save-State
+                }
+            }
+            Stop-Chain "把 upstream 的 $ReleaseBranch 并进 $RelBranch 没成：可能有冲突，也可能是工作区或暂存区里还有改动（git -C $Wt status）；在 $Wt 里自己并好再跑"
+        }
+        Sync-PackageAfterMerge $before $up
     }
     Ok "$Wt（$RelBranch，$(Invoke-Git $Wt rev-parse --short=12 HEAD)）"
 }
@@ -698,16 +804,15 @@ function Test-NextEngineShipped {
     [bool](@($lines[($header + 2)..($end - 1)] | Where-Object { $_.StartsWith('|') }).Count)
 }
 # 打包输入的指纹：任何一项变了就重打
-function Get-PackageFingerprint($files) {
+function Get-PackageFingerprint($files, $ksuProfile) {
     $in = [ordered]@{ version = "$BuildFull $Version"; minor_reason = $MinorReason; sdk = (Sha (Join-Path $Sdk 'build-info.json')) }
     # 留在 incoming/ 的主题决定组包时收录哪些、发版提交删哪些
     $in['keep-incoming'] = $KeepIncoming -join ','
     foreach ($p in 'package', 'bridge', 'prefetch', 'scripts', 'tools/pubrel', 'tools/gate') { $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim() }
-    # 桥和启动预读不是 AOSP 编出来的，复用的 SDK 树里可能还是旧的同名文件：按实际内容进指纹（assemble 再对固定的哈希）
-    $payloadDir = Join-Path $Sdk 'emulator\resources\modavd'
-    $in['payload'] = if (Test-Path -LiteralPath $payloadDir) {
-        @(Get-ChildItem -LiteralPath $payloadDir -File | Sort-Object Name | ForEach-Object { "$($_.Name)=$(Sha $_.FullName)" }) -join ';'
-    } else { '' }
+    # 每次读完整棵树，免得同名、等长、保留时间戳的替换漏掉。状态里只存汇总哈希。
+    $tree = Get-TreeHash (Join-Path $Sdk 'emulator')
+    $in['emulator'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($tree)))
+    $in['private-rules'] = Sha $PrivateRules
     foreach ($k in $Components.Keys) {
         $in["${k}:branch"] = "$(Try-Git $Components[$k].Repo rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch")".Trim()
         $in["${k}:tag"] = Get-LatestTag $Components[$k].Repo
@@ -724,7 +829,12 @@ function Get-PackageFingerprint($files) {
     $in['file:NextEngine'] = if ($NextEngine) { Sha $NextEngine } else { '' }
     $in['file:NextEngineManifest'] = if ($NextEngineManifest) { Sha $NextEngineManifest } else { '' }
     if ($KernelsuNextDir) {
-        foreach ($name in 'ksuinit', 'ksud', 'kernelsu.ko') { $in["kernelsu-next:$name"] = Sha (Join-Path $KernelsuNextDir $name) }
+        if (-not $ksuProfile) { Stop-Chain '管理器没有新引擎的 KernelSU 清单' }
+        foreach ($name in ($ksuProfile.files.PSObject.Properties.Name | Sort-Object)) {
+            $path = Join-Path $KernelsuNextDir $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Stop-Chain "-KernelsuNextDir 缺少 $name" }
+            $in["kernelsu-next:$name"] = Sha $path
+        }
     }
     # 新引擎的补丁计划（patches/series.json 的 next/ 组）：成品照这些组编，只改了计划、旧 ZIP 和清单不动时也不能沿用旧包
     $in['patch-next'] = if ($NextEngine) { Get-NextSeriesKey (Join-Path $Wt 'patches\series.json') } else { '' }
@@ -739,28 +849,168 @@ function Get-PackageFingerprint($files) {
     $in['community'] = if ($CommunityManager -eq 'latest') {
         "latest:$((& $GhExe release list --repo "$Org/ModAVD-NuxtUI" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName' 2>$null) -join '')"
     } elseif ($CommunityManager) { Sha $CommunityManager } else { '' }
+    # Record the actual verified input (or absence), not just the requested release tag.
+    $in['community-flutter'] = if ($files.Flutter) { $files.Flutter.pin } else { '' }
     $json = $in | ConvertTo-Json -Compress
     @{ hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($json))).ToLowerInvariant(); inputs = $in }
 }
-function Invoke-Package($files) {
-    # release.ps1 往 worktree 里写的只有 manifests/ 和收录的 incoming/：上一轮没提交的这两样先还原，免得它看到半截状态
-    $dirty = @(Invoke-Git $Wt status --porcelain)
-    $other = @($dirty | Where-Object { $_.Substring(3).Trim('"') -notmatch '^(manifests|incoming)/' })
-    if ($other) { Stop-Chain "$Wt 有没提交的改动，要重打包先提交或还原：$($other -join '；')" }
+# 空串表示干净，$null 表示有其他改动。指定了 HEAD 时，干净树也记摘要，免得中断后误认别的提交。
+# 禁用重命名合并，逐个列出未跟踪文件，避免目录名或重命名的另一端掩盖额外改动。
+function Get-PackageWorktreeKey([bool]$filling, [string]$head, [string]$oldHead, [string]$oldKey, [switch]$WithoutPackage) {
+    $dirty = @(Invoke-Git $Wt -c core.quotepath=false status --porcelain --no-renames --untracked-files=all)
+    if (-not $dirty -and -not $head) { return '' }
+    # 填占位符期间换了 SDK 或规则也要能重打，这时两步的产物可能同时在工作树里。
+    $allowed = if ($filling) { '^(manifests|patches|release)/' } else { '^manifests/' }
+    $rows = foreach ($line in $dirty) {
+        $path = $line.Substring(3)
+        # 只在已经核过整份摘要后，预先算出撤回或提交组包产物后应留下的改动。
+        if ($WithoutPackage -and $path -cmatch '^(manifests|incoming)/') { continue }
+        $status = $line.Substring(0, 2)
+        if ($status -ceq 'D ' -and $path -cmatch '^incoming/') { $line; continue }
+        if ($status -cnotin ' M', '??' -or $path -cnotmatch $allowed) { return $null }
+        # 只有提示过要填的 BASE.md 可以在同一轮续跑时编辑。
+        if ($filling -and $path -ceq 'patches/BASE.md') { $line; continue }
+        $file = Join-Path $Wt $path
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $null }
+        "$line=$(Sha $file)"
+    }
+    # 汇总提交后用同一份文件摘要核旧 HEAD、算新 HEAD，不把途中多出来或改过的文件认作本轮产物。
+    $suffix = "`n" + ($rows -join "`n")
+    $keyAt = { param($commit) [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($commit + $suffix))) }
+    if ($oldHead -and (& $keyAt $oldHead) -cne $oldKey) { return $null }
+    if (-not $head) { $head = Invoke-Git $Wt rev-parse HEAD }
+    & $keyAt $head
+}
+function Test-PackageWorktree($pk) {
+    $head = if ($pk.data.worktree) { Invoke-Git $Wt rev-parse HEAD }
+    $key = Get-PackageWorktreeKey ([bool]$pk.data.filling) $head
+    $null -ne $key -and $key -ceq [string]$pk.data.worktree
+}
+# 撤回时 HEAD 不动；提交时只能多一个父提交和整棵树都符合预期的提交。剩余文件必须和操作前一致。
+function Save-PackageTransition($pk, [string]$before, [string]$remaining, [string]$expectedTree = '') {
+    $head = Invoke-Git $Wt rev-parse HEAD
+    if ($expectedTree) {
+        if ((Invoke-Git $Wt rev-list --parents -n 1 $head) -cne "$head $before" -or
+                (Invoke-Git $Wt rev-parse "$head^{tree}") -cne $expectedTree) {
+            Stop-Chain "$Wt 的打包提交和预期不符，核对后再跑"
+        }
+    } elseif ($head -cne $before) { Stop-Chain "$Wt 在撤回组包产物时换了提交，核对后再跑" }
+    $key = Get-PackageWorktreeKey ([bool]$pk.data.filling) $head $before $remaining
+    if (-not $key) { Stop-Chain "$Wt 在处理组包产物时还有其他改动，核对后再跑" }
+    $pk.data.worktree = $key
+    # 撤回后即使旧包还在、输入也改回去了，仍得重打。组包成功时 Done 'package' 才会替换这份记录。
+    $pk.data.repack = -not $expectedTree
+    Save-State
+}
+# 撤回做完了的包留在工作树里的产物（同步的清单、暂存的 incoming/ 删除），摘要改记撤回后的工作树、要求重打。
+# 调用处先核过摘要。repack 只表示旧包不能沿用；产物撤没撤回看 manifests/、incoming/ 本身，不看 repack。
+function Undo-PackageDirs($pk) {
+    $before = Invoke-Git $Wt rev-parse HEAD
+    $remaining = Get-PackageWorktreeKey ([bool]$pk.data.filling) $before -WithoutPackage
+    $had = @(Invoke-Git $Wt status --porcelain --untracked-files=all '--' manifests incoming)
     foreach ($p in 'manifests', 'incoming') {
         if (Try-Git $Wt ls-tree -d HEAD $p) { Invoke-Git $Wt checkout -q HEAD '--' $p | Out-Null }
         if (Test-Path -LiteralPath (Join-Path $Wt $p)) { Invoke-Git $Wt clean -fdq '--' $p | Out-Null }
     }
+    Save-PackageTransition $pk $before $remaining
+    if ($had) { Ok '撤回了上一次组包留在工作树里的 manifests/、incoming/ 改动，打包重打' }
+}
+# release.ps1 自己留下的中途产物：manifests/ 里同步的清单、已经收掉的 incoming/ 主题。续跑时看这两处：
+# 只有它们有改动、其余仍和记下的工作树摘要一致（没有摘要时其余必须干净）、而且改动和记下的打包输出对得上
+# （manifests/ 的文件等于输出 source/ 里的同名文件，incoming/ 删掉的主题在输出的 incoming.json 里），
+# 才还原它们、把打包作废。返回 $true 表示还原过；摘要本来就对得上时返回 $false，交给调用处原来的处理。
+function Restore-PackageDirs($pk) {
+    $dirty = @(Invoke-Git $Wt -c core.quotepath=false status --porcelain --no-renames --untracked-files=all)
+    $left = @($dirty | Where-Object { $_.Substring(3).Trim('"') -cmatch '^(manifests|incoming)/' })
+    if (-not $left) { return $false }
+    $other = @($dirty | Where-Object { $_.Substring(3).Trim('"') -cnotmatch '^(manifests|incoming)/' })
+    $head = "$(Invoke-Git $Wt rev-parse HEAD)".Trim()
+    $filling = [bool]($pk -and $pk.data.filling)
+    $saved = if ($pk -and $pk.data) { [string]$pk.data.worktree } else { '' }
+    # 摘要和现在的工作树一致：组包完成以后这两处改动是要提交的发版内容，不是要还原的中途产物。
+    if ($saved -and (Test-PackageWorktree $pk)) { return $false }
+    if ($saved) {
+        # 只在其余改动还是记下的那份时，才把这两处当成组包的中途产物。
+        $remaining = Get-PackageWorktreeKey $filling $head $head $saved -WithoutPackage
+        if ($null -eq $remaining) { return $false }
+    } else {
+        # 旧状态没有摘要：和主线一样，这两处以外有改动就先停下。
+        if ($other) { Stop-Chain "$Wt 有没提交的改动，要重打包先提交或还原：$($other -join '；')" }
+        $remaining = ''
+    }
+    $out = if ($pk -and $pk.data -and $pk.data.output) { [string]$pk.data.output } else { $Output }
+    $topics = @{}
+    $bad = $false
+    $log = Join-Path $out 'logs/incoming.json'
+    if (Test-Path -LiteralPath $log -PathType Leaf) {
+        foreach ($e in @(Get-Content -LiteralPath $log -Raw -Encoding utf8 | ConvertFrom-Json)) {
+            if (-not $e.kept) { $topics[[string]$e.topic] = $true }
+        }
+    }
+    foreach ($line in $left) {
+        $status = $line.Substring(0, 2); $path = $line.Substring(3).Trim('"')
+        if ($path -cmatch '^incoming/') {
+            $topic = ($path -split '/')[1]
+            if ($status -cne 'D ' -or -not $topics.ContainsKey($topic)) { $bad = $true; break }
+            continue
+        }
+        $file = Join-Path $Wt $path
+        $src = Join-Path $out ('source/' + (Split-Path $path -Leaf))
+        if ($status -cnotin ' M', '??' -or -not (Test-Path -LiteralPath $src -PathType Leaf) -or
+                -not (Test-Path -LiteralPath $file -PathType Leaf) -or (Sha $file) -ne (Sha $src)) { $bad = $true; break }
+    }
+    if ($bad) {
+        # 有摘要时交给调用处原来的提示；没有摘要时只能在这里说清楚。
+        if ($saved) { return $false }
+        Stop-Chain "$Wt 的 manifests/、incoming/ 改动和记下的打包输出对不上，判断不了是不是 release.ps1 留下的：核对后再跑；确认是就 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming 还原"
+    }
+    foreach ($p in 'manifests', 'incoming') {
+        if (Try-Git $Wt ls-tree -d HEAD $p) { Invoke-Git $Wt checkout -q HEAD '--' $p | Out-Null }
+        if (Test-Path -LiteralPath (Join-Path $Wt $p)) { Invoke-Git $Wt clean -fdq '--' $p | Out-Null }
+    }
+    if ($saved) { Save-PackageTransition $pk $head $remaining }
+    elseif ($pk -and $pk.data) { $pk.data.repack = $true; Save-State }
+    Ok '还原了 release.ps1 留下的 manifests/、incoming/ 中途产物，打包作废重打'
+    $true
+}
+function Invoke-Package($files) {
+    # 不能把别人改的 manifests/ 或 incoming/ 当成上次的产物还原。
+    $pk = $State.stages.package
+    # release.ps1 上一轮留下的中途产物（清单、收掉的 incoming）先按记下的摘要和输出还原；
+    # 判断不了就不动，下面连同别的改动一起报出来。
+    Restore-PackageDirs $pk | Out-Null
+    if (-not (Test-PackageWorktree $pk)) {
+        Stop-Chain "$Wt 有没提交的改动，要重打包先提交或还原：$(@(Invoke-Git $Wt status --porcelain) -join '；')；如果只是 release.ps1 留下的 manifests/、incoming/，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming"
+    }
+    $previous = $pk.data
+    # 不看 repack：上游合并等处只标了重打、旧产物（比如暂存的 incoming/ 删除）还在时也要撤回，
+    # 不然这次换了 -KeepIncoming，保留的主题仍会随旧的删除提交出去。已经撤回过就只是再记一次要重打。
+    if ($previous.worktree) { Undo-PackageDirs $pk }
+    # 只有这一构建号已有导出时才去核 SDK，确认同一未发版本重编后撤回上轮的补丁记录（新增提交，不回退 HEAD）。
+    if ($BuildFull -and @('qemu', 'gfxstream', 'crashpad' | Where-Object { Test-Path -LiteralPath (Join-Path $Wt "patches/$_/$BuildFull") -PathType Container })) {
+        $before = Invoke-Git $Wt rev-parse HEAD
+        & $Python -I -X utf8 $Tool reexport-candidate --repository $Wt --build $BuildFull --version $Version --snapshot (Join-Path $Sdk 'build-info.json')
+        if ($LASTEXITCODE) { Stop-Chain '核对同一版重编的补丁导出失败（看上面的原因）' }
+        $after = Invoke-Git $Wt rev-parse HEAD
+        if ($after -cne $before -and $pk.data) {
+            $pk.data.worktree = Get-PackageWorktreeKey $false $after
+            $pk.data.filling = $false
+            $pk.data.repack = $true
+            Save-State
+        }
+    }
     $a = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release.ps1'), '-Build', $Build, '-Version', $Version, '-Sdk', $Sdk,
-        '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-Manager', $files.Manager, '-ManagerRepo', $ManagerRepo, '-ImeRepo', $ImeRepo,
+        '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-PrivateRules', $PrivateRules, '-Manager', $files.Manager, '-ManagerRepo', $ManagerRepo, '-ImeRepo', $ImeRepo,
         '-ExtrasRepo', $ExtrasRepo, '-KernelsuRepo', $KernelsuRepo, '-ImeApk', $files.ImeApk, '-ExtrasDll', $files.ExtrasDll,
         '-MumuShim', $files.MumuShim, '-Python', $Python, '-Apk', $files.LauncherApk, '-LauncherRepo', $files.LauncherRepo)
+    if ($previous.inputs -and $previous.inputs['private-rules'] -ne (Sha $PrivateRules)) { $a += '-NoPrivacyCache' }
     if ($MinorReason) { $a += @('-MinorReason', $MinorReason) }
     if ($KeepIncoming) { $a += @('-KeepIncoming', ($KeepIncoming -join ',')) }
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
     if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
     if ($KernelsuNextDir) { $a += @('-KernelsuNextDir', $KernelsuNextDir) }
     if ($CommunityManager) { $a += @('-CommunityManager', $CommunityManager) }
+    if ($files.Flutter) { $a += @('-CommunityFlutter', $files.Flutter.path, '-FlutterPin', $files.Flutter.pin) }
     if (Test-Path -LiteralPath $Output) { $a += '-Force' }
     New-Item -ItemType Directory -Force $OutputRoot | Out-Null
     & $PwshExe @a 2>&1 | Tee-Object -FilePath (Join-Path $WorkRoot 'logs\release.log')
@@ -774,9 +1024,10 @@ function Check-PackageOwn {
 # 能不能沿用上一轮的整包：指纹相同、输出标记和主包还在。带新引擎时再把成品清单和当前 patches/series.json 的
 # next/ 组对一遍（和打包时 release_tools.py 里同一个校验）：指纹以后漏算了别的输入，这一道也拦得住。
 function Test-PackageReuse($pk, $fp) {
-    if (-not ($pk -and $pk.data -and $pk.data.fingerprint -eq $fp.hash -and
+    if (-not ($pk -and $pk.data -and -not $pk.data.repack -and $pk.data.fingerprint -eq $fp.hash -and
               (Test-Path -LiteralPath (Join-Path $Output '.modavd-release.json')) -and
               (Test-Path -LiteralPath (Join-Path $Output "ModAVD-$Version-win-x64.zip")))) { return $false }
+    if (-not (Test-PackageWorktree $pk)) { return $false }
     if (-not $NextEngine) { return $true }
     $toolPath = Join-Path $Wt 'tools\pubrel\release_tools.py'
     if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) { $toolPath = $Tool }
@@ -845,141 +1096,100 @@ function Invoke-Replay {
     , $sources
 }
 
-# 回放前一次分好组。一个仓库只能有一个分支头，不能把两个组叠到同一条分支上。
-function Get-NextReplayGroups {
-    $series = Get-Content -LiteralPath (Join-Path $Output 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json
-    $groups = @{}
-    foreach ($s in $series) {
-        if ("$($s.dir)" -notmatch '^next/') { continue }
-        if ($s.dir.Contains('..')) { Stop-Chain "无效的 next/ 补丁目录：$($s.dir)" }
-        $name, $repo = switch -CaseSensitive -Regex ($s.dir) {
-            '^next/goldfish/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'goldfish', 'hardware/generic/goldfish' }
-            '^next/qemu/[A-Za-z0-9][A-Za-z0-9_.-]*$'     { 'qemu11', 'third_party/qemu' }
-            default { Stop-Chain "未知的 next/ 补丁组：$($s.dir)（$($s.repo)）" }
-        }
-        if ($s.repo -cne $repo) { Stop-Chain "$($s.dir) 应当回放到 $repo，不是 $($s.repo)" }
-        if ($groups.ContainsKey($name)) { Stop-Chain "$repo 有不止一个 next/ 补丁组" }
-        if ($s.base -cnotmatch '^[0-9a-f]{40}$' -or $s.tree -cnotmatch '^[0-9a-f]{40}$' -or
-            ($s.count -isnot [long] -and $s.count -isnot [int]) -or $s.count -lt 1) {
-            Stop-Chain "$($s.dir) 的基线、树或补丁数无效"
-        }
-        $groups[$name] = $s
+# 新引擎 goldfish 的回放：<SrcRoot>\goldfish 是没有 remote 的完整克隆。上一版的补丁系列里已经有这个组，就从上一版
+# 的分支头（$PrevBranch，跨次版本时和这一版的 release/<0.N> 不是同一条）接着打新增的补丁；第一次（或换了补丁目录）
+# 从 series.json 的基线提交 git am 整个目录。补丁文件取这次发版 worktree 里的 patches\next\（组包只导出经典三组）。
+# 分支 release/<0.N>、标签 v<版本>，和经典三个仓库一样。逐提交核树（对 NextSrc 下构建时的源码树）、Co-authored-by、
+# 超过 100 MB 的文件；第一次没有上一版分支时，100 MB 那项从基线算起。
+function Invoke-ReplayNextGoldfish {
+    $series = @(Get-Content -LiteralPath (Join-Path $Output 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json)
+    $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
+    # next/qemu/* 由 Invoke-ReplayNextQemu 回放；这里只管 goldfish，别的 next/ 组发版链不认识就停
+    $other = @($series | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) -and -not "$($_.dir)".StartsWith('next/qemu/', [StringComparison]::Ordinal) -and $_.repo -ne 'hardware/generic/goldfish' })
+    if ($other) { Stop-Chain "这些 next/ 组不是 goldfish，发版链不知道怎么回放：$((@($other | ForEach-Object dir)) -join '、')" }
+    $groups = @($series | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) -and $_.repo -eq 'hardware/generic/goldfish' })
+    if (-not $groups.Count) { Stop-Chain "$Output\patches\series.json 里没有 next/ 组" }
+    $r = Join-Path $SrcRoot 'goldfish'
+    $srcTree = Join-Path $NextSrc 'hardware\generic\goldfish'
+    # 构建清单里每组的头就是构建时源码树里的提交（series.json 的头是同一次回放的记录，没给清单时用它）
+    $builtGroups = @()
+    if ($NextEngineManifest -and (Test-Path -LiteralPath $NextEngineManifest -PathType Leaf)) {
+        $builtGroups = @((Get-Content -LiteralPath $NextEngineManifest -Raw -Encoding utf8 | ConvertFrom-Json).groups)
     }
-    if (-not $groups.goldfish) { Stop-Chain "$Output\patches\series.json 里没有 next/goldfish/ 组" }
-
-    # 构建和发布分别回放，提交号可能不同。逐提交核树要用构建清单的 head，不是 series.json 里导出补丁时的 head。
-    if ($NextEngineManifest) {
-        $built = @((Get-Content -LiteralPath $NextEngineManifest -Raw -Encoding utf8 | ConvertFrom-Json).groups)
-        if ($built.Count -ne $groups.Count) { Stop-Chain '构建清单和 series.json 的 next/ 组数对不上' }
-        foreach ($s in $groups.Values) {
-            $matchesForDir = @($built | Where-Object { $_.dir -ceq $s.dir -and $_.repo -ceq $s.repo })
-            if ($matchesForDir.Count -ne 1) { Stop-Chain "构建清单里找不到唯一的 $($s.dir)（$($s.repo)）" }
-            $g = $matchesForDir[0]
-            if ($g.base -cne $s.base -or $g.tree -cne $s.tree -or $g.patches -ne $s.count -or
-                $g.replayed -isnot [bool] -or -not $g.replayed) {
-                Stop-Chain "构建清单和 series.json 里的 $($s.dir) 对不上"
-            }
-            if ($g.head) { $s | Add-Member -NotePropertyName head -NotePropertyValue $g.head -Force }
-            elseif ($groups.qemu11) { Stop-Chain "构建清单里的 $($s.dir) 没有回放后的 head" }
-        }
-    }
-    return $groups
-}
-
-function Assert-NextReplayRepo([string]$r) {
-    if (-not (Test-Path -LiteralPath $r -PathType Container)) { Stop-Chain "没有 $r：SrcRoot 下要放没有 remote 的完整克隆" }
-    if (@(Invoke-Git $r remote).Count) { Stop-Chain "$r 有 remote：SrcRoot 只放没有 remote 的本地回放仓库" }
+    if (-not (Test-Path -LiteralPath $r -PathType Container)) { Stop-Chain "没有 $r：SrcRoot 下要放没有 remote 的完整克隆 goldfish\" }
+    if (@(& $GitExe -C $r remote).Count) { Stop-Chain "$r 有 remote：SrcRoot 只放没有 remote 的本地回放仓库" }
     if ("$(Invoke-Git $r rev-parse --is-shallow-repository)".Trim() -ne 'false') { Stop-Chain "$r 是浅克隆：回放要完整的克隆" }
     if (Invoke-Git $r status --porcelain --untracked-files=no) { Stop-Chain "$r 有没提交的改动" }
-}
-
-# 组包只导出经典三组，next/ 的补丁从发版 worktree 取。先在分离的 HEAD 回放，
-# 数量、最后的树、逐提交的树、署名和大文件都核过了，才把分支和标签指过去。
-function Invoke-NextPatchReplay($name, $s, $branch, $tag, $start, [int]$skip) {
-    $r = Join-Path $SrcRoot $name
-    $srcTree = Join-Path $NextSrc $s.repo
-    $dir = $s.dir
-    $base = $s.base
-    if ($s.head -cnotmatch '^[0-9a-f]{40}$') { Stop-Chain "$dir 缺少有效的构建提交" }
-    & $GitExe -C $r cat-file -e "$base^{commit}" 2>$null
-    if ($LASTEXITCODE) { Stop-Chain "$r 里没有基线提交 $base" }
-    $patchDir = Get-PatchExport $dir
-    $patches = @(Get-ChildItem -LiteralPath $patchDir -Filter *.patch -File | Sort-Object Name | ForEach-Object FullName)
-    if ($patches.Count -ne [int]$s.count) { Stop-Chain "$patchDir 有 $($patches.Count) 个补丁，series.json 记的是 $($s.count)" }
-    $cur = "$(Try-Git $r rev-parse --verify --quiet "refs/heads/$branch^{commit}")".Trim()
-    $done = $cur -and "$(Invoke-Git $r rev-parse "$cur^{tree}")".Trim() -eq $s.tree -and [int]"$(Invoke-Git $r rev-list --count "$base..$cur")" -eq [int]$s.count
-    if ($done) {
-        $headSha = $cur
-        Ok "$name：$branch 已经是 $dir（$($cur.Substring(0, 12))）"
-    } else {
-        if ($skip -gt $patches.Count) { Stop-Chain "$dir 的补丁数比上一版少" }
-        Invoke-Git $r checkout -q --detach $start | Out-Null
-        if ($skip -lt $patches.Count) {
-            $saved = $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL
-            # 提交者照经典的回放：维护者本人
-            $env:GIT_COMMITTER_NAME = "$(Invoke-Git $Repository config user.name)".Trim(); $env:GIT_COMMITTER_EMAIL = "$(Invoke-Git $Repository config user.email)".Trim()
-            try { & $GitExe -C $r -c core.autocrlf=false am -q --keep-cr --committer-date-is-author-date @($patches | Select-Object -Skip $skip); $rc = $LASTEXITCODE }
-            finally { $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL = $saved }
-            if ($rc) { & $GitExe -C $r am --abort; Stop-Chain "$name：git am 返回 $rc" }
-            Ok "$name：$dir 从 $($start.Substring(0, 12)) 接着打 $($patches.Count - $skip) 个补丁"
-        } else { Ok "$name：沿用 $dir，$branch 指 $($start.Substring(0, 12))" }
-        $headSha = "$(Invoke-Git $r rev-parse HEAD)".Trim()
+    $sources = @()
+    foreach ($s in $groups) {
+        $dir = $s.dir
+        $prev = $prevSeries | Where-Object dir -eq $dir | Select-Object -First 1
+        $prevHead = ''
+        if ($prev) {
+            # 接着上一版的分支（跨次版本时是 release/0.<上一个 N>，不是这一版的分支），和经典三个仓库的回放一样
+            $prevHead = "$(Try-Git $r rev-parse --verify --quiet "refs/heads/$PrevBranch^{commit}")".Trim()
+            if (-not $prevHead) { Stop-Chain "$r 没有 $PrevBranch，但上一版的补丁系列里已经有 $dir：先把上一版的回放分支准备好" }
+        }
+        & $GitExe -C $r cat-file -e "$($s.base)^{commit}" 2>$null
+        if ($LASTEXITCODE) { Stop-Chain "$r 里没有基线提交 $($s.base)" }
+        $cur = "$(Try-Git $r rev-parse --verify --quiet "refs/heads/$ReleaseBranch^{commit}")".Trim()
+        $done = $cur -and "$(Invoke-Git $r rev-parse "$cur^{tree}")".Trim() -eq $s.tree -and [int]"$(Invoke-Git $r rev-list --count "$($s.base)..$cur")" -eq [int]$s.count
+        if ($done) { Ok "goldfish：$ReleaseBranch 已经是 $dir（$($cur.Substring(0, 12))）" }
+        else {
+            $patchDir = Get-PatchExport $dir
+            $patches = @(Get-ChildItem -LiteralPath $patchDir -Filter *.patch | Sort-Object Name | ForEach-Object FullName)
+            if ($patches.Count -ne [int]$s.count) { Stop-Chain "$patchDir 有 $($patches.Count) 个补丁，series.json 记的是 $($s.count)" }
+            $start =if ($prevHead) { $prevHead } else { $s.base }
+            $skip = if ($prevHead) { [int]$prev.count } else { 0 }
+            Invoke-Git $r checkout -q -B $ReleaseBranch $start | Out-Null
+            if ($skip -lt $patches.Count) {
+                $saved = $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL
+                # 提交者照经典的回放：维护者本人
+                $env:GIT_COMMITTER_NAME = "$(Invoke-Git $Repository config user.name)".Trim(); $env:GIT_COMMITTER_EMAIL = "$(Invoke-Git $Repository config user.email)".Trim()
+                try { & $GitExe -C $r -c core.autocrlf=false am -q --keep-cr --committer-date-is-author-date @($patches | Select-Object -Skip $skip); $rc = $LASTEXITCODE }
+                finally { $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL = $saved }
+                if ($rc) { & $GitExe -C $r am --abort; Stop-Chain "goldfish：git am 返回 $rc" }
+                Ok "goldfish：$dir 从 $($start.Substring(0, 12)) 接着打 $($patches.Count - $skip) 个补丁"
+            } else { Ok "goldfish：沿用 $dir，$ReleaseBranch 指 $($start.Substring(0, 12))" }
+        }
+        Invoke-Git $r tag -f "v$Version" $ReleaseBranch | Out-Null
+        $headTree = "$(Invoke-Git $r rev-parse "$ReleaseBranch^{tree}")".Trim()
+        if ($headTree -ne $s.tree) { Stop-Chain "goldfish：$ReleaseBranch 的树 $headTree 不是 series.json 记的 $($s.tree)" }
+        # 逐提交核树：回放的每个提交对构建时源码树里对应的提交
+        $built = $builtGroups | Where-Object dir -eq $dir | Select-Object -First 1
+        $origHead = if ($built -and $built.head) { "$($built.head)".Trim() } else { $s.head }
+        $ours = @(Invoke-Git $r log --reverse --format=%T "$($s.base)..$ReleaseBranch")
+        $orig = @(Invoke-Git $srcTree log --reverse --format=%T "$($s.base)..$origHead")
+        if ($ours.Count -ne [int]$s.count -or ($ours -join ',') -ne ($orig -join ',')) { Stop-Chain "goldfish：回放的 $($ours.Count) 个提交的树和 $srcTree 的 $($origHead.Substring(0, 12)) 对不上" }
+        $co = @(Invoke-Git $r log --format=%B "$($s.base)..$ReleaseBranch" | Select-String -Pattern '^Co-authored-by:').Count
+        if ($co) { Stop-Chain "goldfish：有 $co 行 Co-authored-by" }
+        $from = if ($prevHead) { $prevHead } else { $s.base }
+        $big = @(& $GitExe -C $r rev-list --objects $ReleaseBranch "^$from" | & $GitExe -C $r cat-file --batch-check='%(objecttype) %(objectsize) %(rest)' |
+                Where-Object { $_ -like 'blob *' } | ForEach-Object { $t, $z, $p = $_ -split ' ', 3; if ([int64]$z -gt 100MB) { $p } })
+        if ($big) { Stop-Chain "goldfish：有超过 GitHub 上限（100 MB）的文件：$($big -join '、')" }
+        $authors = @(Invoke-Git $r log --format='%an' "$($s.base)..$ReleaseBranch" | Sort-Object -Unique)
+        $headSha = "$(Invoke-Git $r rev-parse $ReleaseBranch)".Trim()
+        Note "goldfish：$ReleaseBranch = $($headSha.Substring(0, 12))，v$Version；逐提交的树一致；作者 $($authors.Count) 种"
+        $entry = [ordered]@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = $dir; Head = $headSha; Prev = $prevHead }
+        if (-not $prevHead) { $entry.New = $true }
+        $sources += , $entry
     }
-    $headTree = "$(Invoke-Git $r rev-parse "$headSha^{tree}")".Trim()
-    if ($headTree -ne $s.tree) { Stop-Chain "$name：回放的树 $headTree 不是 series.json 记的 $($s.tree)" }
-    Invoke-Git $r merge-base --is-ancestor $base $headSha | Out-Null
-    Invoke-Git $srcTree merge-base --is-ancestor $base $s.head | Out-Null
-    $ours = @(Invoke-Git $r log --reverse --format=%T "$base..$headSha")
-    $orig = @(Invoke-Git $srcTree log --reverse --format=%T "$base..$($s.head)")
-    if ($ours.Count -ne [int]$s.count -or ($ours -join ',') -ne ($orig -join ',')) { Stop-Chain "$name：回放的 $($ours.Count) 个提交的树和 $srcTree 的 $($s.head.Substring(0, 12)) 对不上" }
-    $co = @(Invoke-Git $r log --format=%B "$base..$headSha" | Select-String -Pattern '^Co-authored-by:').Count
-    if ($co) { Stop-Chain "$name：有 $co 行 Co-authored-by" }
-    $big = @(& $GitExe -C $r rev-list --objects $headSha "^$start" | & $GitExe -C $r cat-file --batch-check='%(objecttype) %(objectsize) %(rest)' |
-            Where-Object { $_ -like 'blob *' } | ForEach-Object { $t, $z, $p = $_ -split ' ', 3; if ([int64]$z -gt 100MB) { $p } })
-    if ($big) { Stop-Chain "$name：有超过 GitHub 上限（100 MB）的文件：$($big -join '、')" }
-    $authors = @(Invoke-Git $r log --format='%an' "$base..$headSha" | Sort-Object -Unique)
-    if (-not $done) { Invoke-Git $r checkout -q -B $branch $headSha | Out-Null }
-    Invoke-Git $r tag -f $tag $headSha | Out-Null
-    Note "$name：$branch = $($headSha.Substring(0, 12))，$tag；逐提交的树一致；作者 $($authors.Count) 种"
-    return $headSha
+    $sources
 }
 
-# goldfish 沿用上一版的补丁目录时接着打新增的补丁；第一次或换了目录时从基线打整组。
-function Invoke-ReplayNextGoldfish($Groups = (Get-NextReplayGroups)) {
-    $s = $Groups.goldfish
-    $r = Join-Path $SrcRoot 'goldfish'
-    Assert-NextReplayRepo $r
-    $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
-    $prev = $prevSeries | Where-Object dir -eq $s.dir | Select-Object -First 1
-    $prevHead = ''
-    $start = $s.base
-    $skip = 0
-    if ($prev) {
-        $prevHead = "$(Try-Git $r rev-parse --verify --quiet "refs/heads/$PrevBranch^{commit}")".Trim()
-        if (-not $prevHead) { Stop-Chain "$r 没有 $PrevBranch，但上一版的补丁系列里已经有 $($s.dir)：先把上一版的回放分支准备好" }
-        $start = $prevHead
-        $skip = [int]$prev.count
-    }
-    $headSha = Invoke-NextPatchReplay 'goldfish' $s $ReleaseBranch "v$Version" $start $skip
-    $entry = [ordered]@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = $s.dir; Head = $headSha; Prev = $prevHead }
-    if (-not $prevHead) { $entry.New = $true }
-    $entry
-}
-
-# QEMU 11 的发布分支与经典的分开。有补丁时从公开基线回放；旧版本没有这组，仍直接用上游提交。
-function Invoke-ReplayNextQemu([bool]$FirstNext, $Groups = (Get-NextReplayGroups)) {
+# QEMU 11：先核公开基线，有 next/qemu 组时从基线回放，逐提交与构建源码核树后再更新分支和标签。
+function Invoke-ReplayNextQemu([bool]$FirstNext) {
     $r = Join-Path $SrcRoot 'qemu11'
-    Assert-NextReplayRepo $r
+    if (-not (Test-Path -LiteralPath $r -PathType Container)) { Stop-Chain "没有 $r：SrcRoot 下要放没有 remote 的完整克隆 qemu11\" }
+    if (@(& $GitExe -C $r remote).Count) { Stop-Chain "$r 有 remote：SrcRoot 只放没有 remote 的本地回放仓库" }
+    if ("$(Invoke-Git $r rev-parse --is-shallow-repository)".Trim() -ne 'false') { Stop-Chain "$r 是浅克隆：回放要完整的克隆" }
+    if (Invoke-Git $r status --porcelain --untracked-files=no) { Stop-Chain "$r 有没提交的改动" }
     $snap = Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json
+    $bm = if ($NextEngineManifest) { Get-Content -LiteralPath $NextEngineManifest -Raw -Encoding utf8 | ConvertFrom-Json }
     $q = @($snap.engine_next.upstream | Where-Object name -eq 'qemu')
-    if (-not $q.Count -and $NextEngineManifest) {
-        $bm = Get-Content -LiteralPath $NextEngineManifest -Raw -Encoding utf8 | ConvertFrom-Json
-        $q = @($bm.upstream | Where-Object name -eq 'qemu')
-    }
+    if (-not $q.Count -and $bm) { $q = @($bm.upstream | Where-Object name -eq 'qemu') }
     if ($q.Count -ne 1 -or $q[0].commit -cnotmatch '^[0-9a-f]{40}$') { Stop-Chain '需要唯一的 QEMU 40 位上游提交' }
     $commit = $q[0].commit
-    $s = $Groups.qemu11
-    if ($s -and ($commit -cne $s.base -or $q[0].path -cne $s.repo)) { Stop-Chain "清单里的 QEMU 上游提交或路径和 $($s.dir) 的基线或仓库对不上" }
     & $GitExe -C $r cat-file -e "$commit^{commit}" 2>$null
     if ($LASTEXITCODE) { Stop-Chain "$r 里没有 QEMU 提交 $commit：先把上游这个提交取进本机仓库（git fetch）再跑" }
     $prevNextBranch = "next/release/0.$((($prevTag.Substring(1) -split '\.')[1]))"
@@ -993,17 +1203,55 @@ function Invoke-ReplayNextQemu([bool]$FirstNext, $Groups = (Get-NextReplayGroups
             if ($tagHead) { $prevHead = $tagHead }
         }
     }
-    if ($s) {
-        $headSha = Invoke-NextPatchReplay 'qemu11' $s $NextReleaseBranch $NextTag $commit 0
-    } else {
-        $headSha = $commit
-        Invoke-Git $r checkout -q -B $NextReleaseBranch $commit | Out-Null
-        Invoke-Git $r tag -f $NextTag $NextReleaseBranch | Out-Null
-        Ok "qemu11：$NextReleaseBranch = $($commit.Substring(0, 12))，$NextTag"
+    $declared = Get-Content -LiteralPath (Join-Path $Wt 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json
+    $groups = @($declared | Where-Object { $_.dir -clike 'next/qemu/*' })
+    if ($groups.Count -gt 1) { Stop-Chain '发现多个 next/qemu 补丁组' }
+    $built = @($bm.groups | Where-Object { $_.repo -ceq 'third_party/qemu' })
+    if ($built.Count -ne $groups.Count) { Stop-Chain '构建清单和 series.json 的 QEMU 补丁组数对不上' }
+    $head = $commit
+    $group = $null
+    if ($groups.Count) {
+        $group = $groups[0]
+        if ($group.dir -cnotmatch '^next/qemu/[A-Za-z0-9][A-Za-z0-9_.-]*$' -or
+            $group.dir.Contains('..') -or $group.repo -cne 'third_party/qemu' -or
+            $q[0].path -cne $group.repo -or $group.base -cne $commit -or
+            $group.tree -cnotmatch '^[0-9a-f]{40}$') {
+            Stop-Chain 'next/qemu 与 QEMU 的仓库、公开基线或最终树不匹配'
+        }
+        $g = $built[0]
+        if ($g.dir -cne $group.dir -or $g.base -cne $commit -or $g.tree -cne $group.tree -or
+            $g.patches -ne $group.count -or $g.replayed -isnot [bool] -or -not $g.replayed -or
+            $g.head -cnotmatch '^[0-9a-f]{40}$') { Stop-Chain "构建清单与 $($group.dir) 不匹配或没有有效的构建提交" }
+        $patches = @(Get-ChildItem -LiteralPath (Get-PatchExport $group.dir) -Filter *.patch -File |
+                     Sort-Object Name)
+        if ($patches.Count -lt 1 -or $patches.Count -ne $group.count) {
+            Stop-Chain "QEMU 11：补丁数量和 $($group.dir) 不匹配"
+        }
+        # 构建和发布分别回放，提交号可能不同。核对时用构建清单的 head，不用导出补丁时的 head。
+        $srcTree = Join-Path $NextSrc $group.repo
+        Invoke-Git $srcTree merge-base --is-ancestor $commit $g.head | Out-Null
+        $orig = @(Invoke-Git $srcTree log --reverse --format=%T "$commit..$($g.head)")
+        Invoke-Git $r checkout -q --detach $commit | Out-Null
+        $saved = $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL
+        $env:GIT_COMMITTER_NAME = "$(Invoke-Git $Repository config user.name)".Trim()
+        $env:GIT_COMMITTER_EMAIL = "$(Invoke-Git $Repository config user.email)".Trim()
+        try {
+            & $GitExe -C $r -c core.autocrlf=false am -q --keep-cr --committer-date-is-author-date @($patches.FullName)
+            $rc = $LASTEXITCODE
+        } finally { $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL = $saved }
+        if ($rc) { & $GitExe -C $r am --abort; Stop-Chain "QEMU 11：git am 返回 $rc" }
+        $head = "$(Invoke-Git $r rev-parse HEAD)".Trim()
+        $ours = @(Invoke-Git $r log --reverse --format=%T "$commit..$head")
+        if ($ours.Count -ne $group.count -or $ours[-1] -cne $group.tree -or ($ours -join ',') -cne ($orig -join ',')) {
+            Stop-Chain "QEMU 11：回放的提交数、最终树或逐提交的树与 $($group.dir) 和构建提交 $($g.head) 对不上"
+        }
     }
-    $entry = [ordered]@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = [string]$s.dir; Head = $headSha; Prev = $prevHead }
+    Invoke-Git $r checkout -q -B $NextReleaseBranch $head | Out-Null
+    Invoke-Git $r tag -f $NextTag $NextReleaseBranch | Out-Null
+    Ok "qemu11：$NextReleaseBranch = $($head.Substring(0, 12))，$NextTag"
+    $entry = [ordered]@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = [string]$group.dir; Head = $head; Prev = $prevHead }
     if ($FirstNext) { $entry.New = $true }
-    if (-not $s) { $entry.Upstream = $true }
+    if (-not $group) { $entry.Upstream = $true }
     $entry.Branch = $NextReleaseBranch; $entry.Tag = $NextTag
     if (-not $FirstNext) { $entry.PrevBranch = $prevNextBranch }
     $entry
@@ -1023,7 +1271,7 @@ function Get-PatchExport([string]$dir) {
 
 # 这一版新增补丁的提交说明：新目录的全部补丁；目录上一版就有的（比如 goldfish 接着打）只算新增的那几个
 function Get-IssuePatchText([object[]]$sources, [object[]]$prevSeries) {
-    $text = (@($sources | Where-Object { $_.Dir -and $_.Dir -notlike 'next/*' -and -not ($prevSeries | Where-Object dir -eq $_.Dir) } | ForEach-Object {
+    $text = (@($sources | Where-Object { $_.Dir -notlike 'next/*' -and -not ($prevSeries | Where-Object dir -eq $_.Dir) } | ForEach-Object {
                 Get-ChildItem -LiteralPath (Get-PatchExport $_.Dir) -Filter *.patch | ForEach-Object { [IO.File]::ReadAllText($_.FullName) } }) -join "`n")
     foreach ($s in @($sources | Where-Object { $_.Dir -like 'next/*' })) {
         $prev = $prevSeries | Where-Object dir -eq $s.Dir | Select-Object -First 1
@@ -1032,6 +1280,42 @@ function Get-IssuePatchText([object[]]$sources, [object[]]$prevSeries) {
                 Select-Object -Skip $skip | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n")
     }
     $text
+}
+
+# 逐页取完整的文件名（改名的两端都算），交给汇总更新说明用的同一套组包规则判断。
+function Get-IncomingPr([string]$repo, [int]$num) {
+    $paths = Invoke-GhRead api "repos/$repo/pulls/$num/files" --paginate --jq '[.[] | .filename, (.previous_filename // empty)] | @json'
+    $opts = @($KeepIncoming | ForEach-Object { "--keep-incoming=$_" })
+    $result = $paths | & $Python -I -X utf8 $wtTool incoming-pr @opts
+    if ($LASTEXITCODE) { Stop-Chain "判断 $repo#$num 是否留在 incoming/ 时出错" }
+    $pr = $result | ConvertFrom-Json
+    # 只取 Refs 后紧跟的工单列表，允许行内引用、列表符号和尾注，不把同一行别处顺带提到的工单算进来。
+    $refs = @()
+    if ($pr.topics) {
+        $body = (Get-GhJson pr view $num --repo $repo --json body).body
+        $issueRef = 'ModAVD/ModAVD#(?<issue>[0-9]+)\b'
+        $list = "(?i)\bRefs(?:[ \t]+|[ \t]*[:：][ \t]*)$issueRef(?:[ \t,，、;；]+$issueRef)*"
+        $refs = @(foreach ($m in [regex]::Matches([string]$body, $list)) {
+            foreach ($id in $m.Groups['issue'].Captures) { [int]$id.Value }
+        })
+    }
+    @{ topics = $pr.topics; only_notes = $pr.only_notes; refs = $refs }
+}
+
+# 发版工具自己的功能 PR 也可能以「发版」开头。只认发版来源分支（含旧版 rel/）和它对应的目标版本线。
+function Get-IssuePr([string]$repo, [int]$num) {
+    $incoming = $KeepIncoming -and $repo -eq "$Org/ModAVD"
+    $fields = if ($incoming) { 'headRefName,baseRefName' } else { 'headRefName,baseRefName,files' }
+    $pr = Get-GhJson pr view $num --repo $repo --json $fields
+    if (-not $pr.headRefName -or -not $pr.baseRefName) { Stop-Chain "查不到 $repo#$num 的来源或目标分支" }
+    if ($pr.baseRefName -cmatch '^release/(\d+\.\d+)$') {
+        $v = [regex]::Escape($Matches[1]) + '\.\d+'
+        if ($pr.headRefName -cmatch "^(rel/$v|release-prep/$v|release-files/$v(-\d+)?)$") { return }
+    }
+    # 只加 changelog.d 说明文件的 PR（比如给模拟器源码补丁补的更新说明）不算修它的。
+    if ($incoming) { return Get-IncomingPr $repo $num }
+    $code = @($pr.files | Where-Object { -not $_.path.StartsWith('changelog.d/', [StringComparison]::Ordinal) })
+    if ($code.Count) { return @{ topics = @(); only_notes = $false } }
 }
 
 # 这一版关的 issue：带 0-pending-release 的（或 -IssueNumbers），逐个从时间线找修它的、已合的 PR（ModAVD 和组件仓库，去掉发版 PR），
@@ -1046,23 +1330,35 @@ function Find-Issues([object[]]$sources) {
     $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
     $patchText = Get-IssuePatchText $sources $prevSeries
     $repos = @('ModAVD', 'ModAVDManager', 'ModAVDExtras', 'ModAVDHostIME', 'ModAVDKernelSU')
+    $prFiles = @{}
     $out = @(); $missing = @()
     # gh 给的号是 Int64，$override 的键是 Int32：ContainsKey 按类型比，先都转成 [int]
     foreach ($n in @($nums | ForEach-Object { [int]$_ } | Sort-Object -Unique)) {
         if ($override.ContainsKey($n)) { $out += , $override[$n]; Note "#$n：按 $IssuesFile"; continue }
         $issue = Get-GhJson issue view $n --repo "$Org/ModAVD" --json 'state,title'
         $kind = if ($issue.state -eq 'CLOSED') { 'comment' } else { 'close' }
-        $jq = '.[] | select(.event == "cross-referenced" and .source.issue.pull_request.merged_at != null) | "\(.source.issue.repository.full_name)#\(.source.issue.number)\t\(.source.issue.title)"'
+        $jq = '.[] | select(.event == "cross-referenced" and .source.issue.pull_request.merged_at != null) | "\(.source.issue.repository.full_name)#\(.source.issue.number)"'
+        $kept = @()
         $prs = @(Invoke-GhRead api "repos/$Org/ModAVD/issues/$n/timeline" --paginate --jq $jq | ForEach-Object {
-                $ref, $title = $_ -split "`t", 2
+                $ref = $_
                 $repo, $num = $ref -split '#'
                 $short = $repo.Substring($repo.IndexOf('/') + 1)
-                if ($repo.StartsWith("$Org/") -and $short -in $repos -and $title -notmatch '^发版') {
-                    # 只加 changelog.d 说明文件的 PR（比如给模拟器源码补丁补的更新说明）不算修它的
-                    $onlyNotes = Invoke-GhRead pr view $num --repo $repo --json files --jq '[.files[].path | startswith("changelog.d/")] | all'
-                    if ("$onlyNotes".Trim() -ne 'true') { "$short#$num" }
+                if ($repo.StartsWith("$Org/") -and $short -in $repos) {
+                    if (-not $prFiles.ContainsKey($ref)) { $prFiles[$ref] = Get-IssuePr $repo $num }
+                    $pr = $prFiles[$ref]
+                    if ($pr -and $pr.topics) {
+                        if ($n -in $pr.refs) { $kept += $pr.topics }
+                    } elseif ($pr -and -not $pr.only_notes) { "$short#$num" }
                 }
             } | Sort-Object -Unique)
+        # 只发了一部分也不能关：必要补丁的 hold 优先于其它仓库已发的 PR；显式 -IssuesFile 已在循环开头处理。
+        if ($kept) {
+            $topics = ($kept | Sort-Object -Unique | ForEach-Object { "incoming/$_" }) -join '、'
+            $reason = "修复所需的补丁还留在 $topics，未随 ModAVD $Version 发布，等对应引擎重编后再关。"
+            # hold：不评论、留着 0-pending-release，下一版再核（keep 会去掉标签，下一版就扫不到了）
+            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
+            Note "#$n（hold）：$reason"; continue
+        }
         if ($prs) { $out += , @{ Issue = $n; Prs = $prs; Kind = $kind; Note = '' }; Note "#$n：$($prs -join '、')（$kind）"; continue }
         if ($patchText -match "ModAVD/ModAVD#$n(?!\d)") {
             $out += , @{ Issue = $n; Prs = @(); Kind = $kind; Note = "修改是模拟器源码补丁（没有 PR），随 $Version 重编的模拟器一起发。" }
@@ -1071,7 +1367,7 @@ function Find-Issues([object[]]$sources) {
         $missing += "#$n $($issue.title)"
     }
     if ($missing) {
-        Stop-Chain "这几个 issue 找不到修它的 PR，也不在新补丁的提交说明里：$($missing -join '；')。写进 -IssuesFile（Kind = 'close' 写 Prs，或者 'keep' 这一版不关）再跑"
+        Stop-Chain "这几个 issue 找不到修它的 PR，也不在新补丁的提交说明里：$($missing -join '；')。写进 -IssuesFile（Kind = 'close' 写 Prs；这一版只修了一部分用 'keep'，评论、不关、去标签；修复还没进这一版用 'hold'，不评论、留标签下一版再核）再跑"
     }
     , $out
 }
@@ -1123,14 +1419,20 @@ function Write-Plan([object[]]$sources, [object[]]$issues) {
 
 # 发版提交：打包带出的改动一个；补丁系列、BASE.md、release/<版本>.* 一个。BASE.md 的「发布前填写」要读补丁来写，有就停
 function Write-ReleaseCommits {
+    $pk = $State.stages.package
+    if (-not (Test-PackageWorktree $pk)) { Stop-Chain "$Wt 在打包后还有其他改动，核对后再跑" }
     # git add 只给目录或暂存区里有的：release.ps1 收录 incoming/ 时已经 git rm 了，两处都没有它，git add 会报 pathspec 不匹配。
     # 提交再加上 HEAD 里有的，暂存好的删除才进得来
     $addPaths = @('manifests', 'incoming' | Where-Object { (Test-Path -LiteralPath (Join-Path $Wt $_)) -or (Try-Git $Wt ls-files '--' $_) })
     $paths = @('manifests', 'incoming' | Where-Object { $addPaths -contains $_ -or (Try-Git $Wt ls-tree -d HEAD $_) })
     # 每个提交只看、只提交自己的路径：暂存区里别的东西（比如上一轮停下时留下的）不混进来
+    $before = Invoke-Git $Wt rev-parse HEAD
+    $remaining = Get-PackageWorktreeKey ([bool]$pk.data.filling) $before -WithoutPackage
     if ($addPaths) { Invoke-Git $Wt add -A '--' @addPaths | Out-Null }
     if ($paths -and (Invoke-Git $Wt diff --cached --name-only '--' @paths)) {
+        $expectedTree = Invoke-Git $Wt write-tree
         Invoke-Git $Wt commit -q -m "发版：ModAVD $Version 打包带出的改动" '--' @paths | Out-Null
+        Save-PackageTransition $pk $before $remaining $expectedTree
         Ok "提交 $(Invoke-Git $Wt rev-parse --short=12 HEAD)：打包带出的改动（$((Invoke-Git $Wt show --name-only --format= HEAD | ForEach-Object { ($_ -split '/')[0..1] -join '/' } | Select-Object -Unique) -join '、')）"
     }
     $dirs = Get-Content -LiteralPath (Join-Path $Output 'logs\patch-dirs.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
@@ -1162,6 +1464,10 @@ function Write-ReleaseCommits {
     if ($LASTEXITCODE) { Stop-Chain "release-pr.ps1 返回 $LASTEXITCODE" }
     $ph = @(Select-String -LiteralPath $baseMd -SimpleMatch $Placeholder)
     if ($ph) {
+        $pk.data.worktree = Get-PackageWorktreeKey $true
+        if ($null -eq $pk.data.worktree) { Stop-Chain "$Wt 有发版文件以外的改动，核对后再跑" }
+        $pk.data.filling = $true
+        Save-State
         Stop-Chain "$baseMd 里还有 $($ph.Count) 处「$Placeholder」（第 $(($ph.LineNumber) -join '、') 行）：读 patches 下这一版新补丁和它们所改文件的文件头，照上面几行的写法写上许可证、各做了什么（不用提交）再跑"
     }
     Invoke-Git $Wt add -A '--' patches release | Out-Null
@@ -1171,6 +1477,8 @@ function Write-ReleaseCommits {
     } else { Ok '补丁系列和发版文件没变' }
     $left = @(Invoke-Git $Wt status --porcelain)
     if ($left) { Stop-Chain "$Wt 还有没提交的改动：$($left -join '；')" }
+    $pk.data.worktree = ''
+    $pk.data.filling = $false
 }
 
 # 发版 PR 里新引擎那一行：版本、成品哈希、QEMU 11 和 gfxstream 的提交。不带新引擎时是空数组。
@@ -1236,7 +1544,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         }
         $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；回归过了再合。", '',
             '## 这个 PR 里有什么', '') + $commits + @('', '## 组件', '',
-            "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)，经典引擎 KernelSU 模块 $($own.kernelsu.version)$(if ($own.community) { "；社区版管理器 $($own.community.tag)" })。",
+            "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)，经典引擎 KernelSU 模块 $($own.kernelsu.version)$(if ($own.community) { "；社区版 NuxtUI $($own.community.tag)" })$(if ($own.community_flutter) { "；社区版 FlutterUI $($own.community_flutter.tag)" })。",
             "应用列表桌面 [$($own.launcher.version)](https://github.com/ModAVD/ModAVDLauncher/tree/$($own.launcher.commit))，SHA-256 ``$($own.launcher.sha256)``。") + $engineLine + @('',
             '## 补丁目录', '') + @($sources | Where-Object { $_.Dir } | ForEach-Object { "- $($_.Name)：``$($_.Dir)``$(if ($_.Dir -in $prevDirs) { '（沿用）' } else { '（新）' })" }) + @('', '## 包', '') +
         @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + @('', '## 这一版关的 issue', '',
@@ -1249,7 +1557,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
     if ($reviewed) { $rp += @('-BodyFile', $body) }
     & $PwshExe @rp
     if ($LASTEXITCODE) { Stop-Chain "release-pr.ps1 返回 $LASTEXITCODE" }
-    if (Invoke-Git $Wt status --porcelain) { Stop-Chain "release-pr.ps1 改了 $Wt 里的 issues.json：清单和提交里的对不上，重跑 release-commit" }
+    if (Invoke-Git $Wt status --porcelain) { Stop-Chain "release-pr.ps1 改了 $Wt 里的 issues.json：先把它提交进发版分支（或还原）再重跑；不处理的话第 4 步会先停下" }
     Test-Privacy @($body)
     if ($pr) {
         Invoke-GhChange pr edit $pr.number --repo $full --body-file $body | Out-Null
@@ -1268,7 +1576,6 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
 try {
     # ================= 0. 预检（不是阶段，每次都跑，-DryRun 也跑；纯本机，不联网）：新桌面的 APK、源码克隆、固定的提交和校验和缺了或不符，
     # 在 fetch 和改组件版本号之前就停，不等做完四个阶段才在 package 停下
-    $script:CurrentStage = 'preflight'
     Step '0. 预检：新引擎参数、应用列表桌面'
     # 新引擎的两个参数必须成对，给了的路径要存在：只给一个或路径不在时，不能当成「不带新引擎」继续，
     # 否则指纹和沿用旧包的判断都会把它当成没给
@@ -1280,6 +1587,7 @@ try {
     }
     if ($KernelsuNextDir) {
         if (-not $NextEngine) { Stop-Chain '-KernelsuNextDir 只和 -NextEngine 一起用' }
+        # 这里还没有选定管理器 ZIP，只检查两种清单都要的三件；打包前按选定清单核齐。
         foreach ($name in 'ksuinit', 'ksud', 'kernelsu.ko') {
             if (-not (Test-Path -LiteralPath (Join-Path $KernelsuNextDir $name) -PathType Leaf)) { Stop-Chain "-KernelsuNextDir 缺少 $name" }
         }
@@ -1294,6 +1602,8 @@ try {
     Ok "应用列表桌面 $($launcherPin.version)（$($launcherPin.commit.Substring(0, 12))）：APK、源码提交、校验和都对得上"
 
     Fetch-All
+    # fetch 可能新建、更新或移除发版分支。改组件之前，核对实际会用的基线。
+    if ($KeepIncoming -and -not $NoFetch) { Assert-IncomingTools }
     $prevTag = Invoke-Git $Repository for-each-ref --format='%(refname:strip=2)' 'refs/tags/v*' |
         Where-Object { $_ -match '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$' } |
         Sort-Object { [version]($_.Substring(1)) } | Where-Object { [version]($_.Substring(1)) -lt [version]$Version } | Select-Object -Last 1
@@ -1374,11 +1684,24 @@ try {
     $script:CurrentStage = 'changelog'
     Step "4. ModAVD 发版 worktree $Wt（$RelBranch）、汇总更新内容"
     Open-ReleaseWorktree
+    $pk = $State.stages.package
+    $beforeNotes = Invoke-Git $Wt rev-parse HEAD
+    # 旧版本（或主线）留下的状态没有工作树摘要：不要求它，组包前的还原和拦截在 Invoke-Package 里做。
+    if ($pk -and $pk.data -and $pk.data.worktree -and -not (Test-PackageWorktree $pk)) {
+        Restore-PackageDirs $pk | Out-Null
+        if (-not (Test-PackageWorktree $pk)) {
+            Stop-Chain "$Wt 在汇总前有未核对的改动，核对后再跑；如果只是 release.ps1 留下的 manifests/、incoming/ 中途产物，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming 还原"
+        }
+    }
     $ccl = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\collect-changelog.ps1'), '-Build', $Build, '-Version', $Version, '-Repository', $Wt,
         '-ManagerRepo', $ManagerRepo, '-ExtrasRepo', $ExtrasRepo, '-ImeRepo', $ImeRepo, '-KernelsuRepo', $KernelsuRepo, '-Python', $Python)
     foreach ($n in $Note) { $ccl += @('-Note', $n) }
     foreach ($n in $NoteEn) { $ccl += @('-NoteEn', $n) }
     if ($MinAutoMas) { $ccl += @('-MinAutoMas', $MinAutoMas) }
+    if ($KeepIncoming) {
+        Assert-IncomingTools  # worktree 可能刚并入了更新的发版分支
+        $ccl += @('-KeepIncoming', ($KeepIncoming -join ','))
+    }
     if ($Hold.Count) { $ccl += @('-Hold'); $ccl += $Hold }
     & $PwshExe @ccl 2>&1 | Tee-Object -FilePath (Join-Path $WorkRoot 'logs\collect-changelog.log')
     if ($LASTEXITCODE) { Stop-Chain "collect-changelog.ps1 返回 $LASTEXITCODE（说明文件不合格就改那个文件再跑）" }
@@ -1393,8 +1716,26 @@ try {
         if ($new -ne $text) { [IO.File]::WriteAllText($pin, $new, $Utf8); $imeNote = "，输入法换成 $Version 的 APK" }
     }
     Invoke-Git $Wt add -A '--' tools/pubrel/config | Out-Null
-    if (Invoke-Git $Wt diff --cached --name-only '--' tools/pubrel/config) {
+    # 比较文件名、模式和完整对象号。暂存的 incoming/ 删除不能混进这次提交。
+    $diffArgs = @('--raw', '--no-abbrev', '--no-renames')
+    $expected = @(Invoke-Git $Wt diff --cached @diffArgs $beforeNotes '--' tools/pubrel/config)
+    if ($expected) {
+        if ($expected -cnotmatch '\ttools/pubrel/config/(changelog(-held)?\.json|components\.SHA256SUMS\.txt)$') {
+            Stop-Chain "$Wt 汇总时有预期以外的配置改动，核对后再跑"
+        }
         Invoke-Git $Wt commit -q -m "发版准备：$Version 更新内容汇总$imeNote" '--' tools/pubrel/config | Out-Null
+        $afterNotes = Invoke-Git $Wt rev-parse HEAD
+        $actual = @(Invoke-Git $Wt diff @diffArgs $beforeNotes $afterNotes)
+        if ((Invoke-Git $Wt rev-list --parents -n 1 $afterNotes) -cne "$afterNotes $beforeNotes" -or
+                ($actual -join "`n") -cne ($expected -join "`n")) {
+            Stop-Chain "$Wt 的汇总提交和预期不符，核对后再跑"
+        }
+        # 只续接本轮工作树摘要，随 Done 一起写盘；保留旧输入指纹，让下一步按新说明重打。
+        if ($pk.data.worktree) {
+            $key = Get-PackageWorktreeKey ([bool]$pk.data.filling) $afterNotes $beforeNotes $pk.data.worktree
+            if (-not $key) { Stop-Chain "$Wt 的打包产物在汇总时改过，核对后再跑" }
+            $pk.data.worktree = $key
+        }
         Ok "提交 $(Invoke-Git $Wt rev-parse --short=12 HEAD)：发版准备：$Version 更新内容汇总$imeNote"
     } else { Ok '更新内容和钉值都没变' }
     Done 'changelog'
@@ -1404,9 +1745,17 @@ try {
     $script:CurrentStage = 'package'
     Step '5. 打包（release.ps1）'
     $files = Get-PackageFiles
-    # 新引擎的 KernelSU：没给 -KernelsuNextDir、模块又还没公开发布时，由这里取齐三个文件（都发布了就留空，打包时按地址下载）
-    if ($NextEngine -and -not $KernelsuNextDir) { $KernelsuNextDir = Get-KernelsuNextDir $files.Manager }
-    $fp = Get-PackageFingerprint $files
+    if ($CommunityFlutter -and [version]$Version -ge [version]'0.53.0') {
+        $files.Flutter = & (Join-Path $Wt 'tools\pubrel\select-flutter.ps1') -Source $CommunityFlutter -Python $Python -Root $ArtifactRoot
+    }
+    # 只解析一次，离线目录和自动取件都只将这份清单上的文件计入指纹。
+    $ksuProfile = $null
+    if ($NextEngine) {
+        $ksuInfo = Get-KernelsuNextInfo $files.Manager
+        $ksuProfile = $ksuInfo.profile
+        if (-not $KernelsuNextDir) { $KernelsuNextDir = Get-KernelsuNextDir $ksuInfo }
+    }
+    $fp = Get-PackageFingerprint $files $ksuProfile
     $pk = $State.stages['package']
     $have = Test-PackageReuse $pk $fp
     if ($have) { Ok "输入没变（指纹 $($fp.hash.Substring(0, 12))），沿用 $Output" }
@@ -1417,11 +1766,14 @@ try {
             Note "输入变了，重打：$($diff -join '、')"
         }
         Invoke-Package $files
-        Done 'package' @{ fingerprint = $fp.hash; inputs = $fp.inputs; output = $Output }
+        $filling = [bool]$pk.data.filling
+        $key = Get-PackageWorktreeKey $filling
+        if ($null -eq $key) { Stop-Chain "$Wt 有打包产物以外的改动，核对后再跑" }
+        Done 'package' @{ fingerprint = $fp.hash; inputs = $fp.inputs; output = $Output; worktree = $key; filling = $filling }
     }
     Check-PackageOwn
-    if ($have -and $NextEngine) {
-        # 沿用时没有跑 release.ps1 的第 3 步，仍须按管理器提交复核包内 KernelSU 和许可证。
+    if ($have -and ($NextEngine -or $files.Flutter)) {
+        # 沿用时没有跑 release.ps1 的第 3 步，仍须复核包内 KernelSU、FlutterUI 和许可证。
         & $Python -I -X utf8 (Join-Path $Wt 'tools\pubrel\release_tools.py') verify-zip --output $Output
         if ($LASTEXITCODE) { Stop-Chain '沿用的整包未通过 verify-zip' }
     }
@@ -1432,8 +1784,7 @@ try {
     Step "6. 源码仓库本地回放（$SrcRoot，不推）"
     $sources = Invoke-Replay
     if ($NextEngine) {
-        $groups = Get-NextReplayGroups
-        $sources = @($sources) + @(Invoke-ReplayNextGoldfish $groups) + @(Invoke-ReplayNextQemu $FirstNext $groups)
+        $sources = @($sources) + @(Invoke-ReplayNextGoldfish) + @(Invoke-ReplayNextQemu $FirstNext)
     }
     Done 'replay' @{ sources = $sources }
     if ($Until -eq 'replay') { return }

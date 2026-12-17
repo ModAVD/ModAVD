@@ -1,0 +1,101 @@
+From cbed7d07295a1d872375fc62c826f9391532bc0f Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 18:07:52 +0100
+Subject: [PATCH 9/9] launcher: whpx: skip host flushes for userdata
+
+On the same USB enclosure, 1,500 guest 7 KB writes with and without
+fsync took 17.28 s and 6.13 s on QEMU 11 (API 37), versus 6.38 s and
+5.33 s on classic (API 34): about 7.4 ms vs 0.7 ms extra per fsync.
+These are baselines, not measurements of this patch.
+
+Keep write-cache=off,config-wce=off on the WHPX userdata device. The
+guest sees write-through and need not send a separate FLUSH on fsync.
+For completed ordinary writes, the qcow2/file no-flush choices are:
+
+  off/off (0005): emulated FUA writes dirty qcow2 metadata to the OS
+  and can wait for FlushFileBuffers. Process exit does not discard it.
+  Power-loss durability depends on the storage stack honoring flushes.
+
+  on/on: QEMU 11 bdrv_driver_pwritev clears FUA before emulation.
+  Killing QEMU can lose newly dirtied mappings and thus access to
+  guest-synced data. A host crash can lose cached writes too.
+
+  off/on (this patch): keep FUA emulation on qcow2, so flush_to_os
+  hands data mappings to Windows before completion. Only the file
+  child skips the disk flush. A process kill leaves completed writes
+  in the OS cache, but a host crash or power loss can lose both data
+  and metadata, even after guest fsync.
+
+Keep buffered I/O and discard=unmap. Check both flag levels in the
+launcher test and guard KVM userdata and WHPX cache against changes.
+No timing or crash test has been run for this change.
+
+Refs ModAVD/ModAVD#630
+---
+ emulator/launcher/launch_qemu/disk_drive.cc      | 11 +++++++----
+ emulator/launcher/launch_qemu/disk_drive_test.cc | 11 ++++++++---
+ 2 files changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/emulator/launcher/launch_qemu/disk_drive.cc b/emulator/launcher/launch_qemu/disk_drive.cc
+index fe04389..eb5fc9e 100644
+--- a/emulator/launcher/launch_qemu/disk_drive.cc
++++ b/emulator/launcher/launch_qemu/disk_drive.cc
+@@ -101,8 +101,9 @@ std::vector<std::string> RoDrive::getQemuParameters(const EmulatorConfig& emulat
+ }
+ 
+ std::vector<std::string> Qcow2Drive::getQemuParameters(const EmulatorConfig& emulator) const {
+-    // Launcher device options take precedence over -global. Keep the userdata
+-    // device and its qcow2 backend consistent, including guest flush requests.
++    // Keep FUA emulation on WHPX userdata: QEMU 11 drops FUA on a no-flush
++    // node. Write dirty qcow2 mappings to the OS before completing the write,
++    // but skip the file's disk flush. A host crash can still lose those writes.
+     const bool write_through = id() == "userdata" && cpu_device_.accelerator() == "whpx";
+     // Forward guest discards (TRIM) on the data partition to the qcow2 file so
+     // freed clusters are released and compaction can shrink the host file.
+@@ -114,8 +115,10 @@ std::vector<std::string> Qcow2Drive::getQemuParameters(const EmulatorConfig& emu
+             "-blockdev",
+             absl::StrCat("driver=qcow2,node-name=", id(), ",file.driver=file,file.filename=",
+                          EscapeQemuOptionValue(qcow2_image_.string()),
+-                         ",overlap-check=none,cache.direct=off,cache.no-flush=",
+-                         write_through ? "off" : "on", pass_discard ? ",discard=unmap" : "")};
++                         ",overlap-check=none,cache.direct=off",
++                         write_through ? ",cache.no-flush=off,file.cache.no-flush=on"
++                                       : ",cache.no-flush=on",
++                         pass_discard ? ",discard=unmap" : "")};
+ }
+ 
+ absl::Status Qcow2Drive::MakeQcow2(const bool wipe) const {
+diff --git a/emulator/launcher/launch_qemu/disk_drive_test.cc b/emulator/launcher/launch_qemu/disk_drive_test.cc
+index 8154ff7..04ada8a 100644
+--- a/emulator/launcher/launch_qemu/disk_drive_test.cc
++++ b/emulator/launcher/launch_qemu/disk_drive_test.cc
+@@ -618,7 +618,9 @@ TEST(DiskDriveIothreadTest, AttachesDiskIothreadOnlyWhenAcceleratorIsKvm) {
+                 testing::ElementsAre("-device",
+                                      "virtio-blk-pci,addr=05.0,drive=userdata,write-cache=on,"
+                                      "iothread=disk-iothread",
+-                                     "-blockdev", testing::_));
++                                     "-blockdev",
++                                     testing::EndsWith(",cache.direct=off,cache.no-flush=on,"
++                                                       "discard=unmap")));
+ 
+     SetCurrentCpuAcceleratorForTesting(CpuAccelerator::CPU_ACCELERATOR_WHPX,
+                                        AndroidCpuAcceleration::ANDROID_CPU_ACCELERATION_READY, "");
+@@ -639,13 +641,16 @@ TEST(DiskDriveIothreadTest, AttachesDiskIothreadOnlyWhenAcceleratorIsKvm) {
+                 testing::ElementsAre(
+                         "-device",
+                         "virtio-blk-pci,addr=05.0,drive=userdata,write-cache=off,config-wce=off",
+-                        "-blockdev", testing::EndsWith(",cache.no-flush=off,discard=unmap")));
++                        "-blockdev",
++                        testing::EndsWith(",cache.direct=off,cache.no-flush=off,"
++                                          "file.cache.no-flush=on,discard=unmap")));
+ 
+     WritableImgDrive other_whpx("cache", "06.0", user_data, qcow2_image, whpx_cpu);
+     EXPECT_THAT(other_whpx.getQemuParameters(emu.config()),
+                 testing::ElementsAre("-device",
+                                      "virtio-blk-pci,addr=06.0,drive=cache,write-cache=on",
+-                                     "-blockdev", testing::EndsWith(",cache.no-flush=on")));
++                                     "-blockdev",
++                                     testing::EndsWith(",cache.direct=off,cache.no-flush=on")));
+ 
+     // ARM64 virtio-blk-device (virtio-mmio): attaches disk-iothread on KVM, omits on HVF.
+     EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(testing::Return(Avd::CpuArchitecture::kArm));

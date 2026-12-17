@@ -172,6 +172,14 @@ COMMUNITY_REPO = "ModAVD/ModAVD-NuxtUI"
 # its NOTICE entry, appended after config/notice-additions.* only when the package carries it
 NOTICE_COMMUNITY = HERE / "config/notice-community-manager.txt"
 NOTICE_COMMUNITY_CSV = HERE / "config/notice-community-manager.csv"
+# Independently optional. Only the GUI (renamed), its runtime tree and original NOTICE may leave this ZIP.
+FLUTTER_REPO = "ModAVD/ModAVD-FlutterUI"
+FLUTTER_ZIP = re.compile(r"ModAVD-FlutterUI-([0-9][0-9A-Za-z.+-]*)-win-x64\.zip")
+FLUTTER_TAG = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]*")
+FLUTTER_EXE = "ModAVD-FlutterUI(beta).exe"
+FLUTTER_NOTICE = "LICENSES/ModAVD-FlutterUI-NOTICE.txt"
+FLUTTER_ROOT = "ui/flutter/"
+FLUTTER_INPUTS = {FLUTTER_EXE: "ModAVD.exe", FLUTTER_NOTICE: "NOTICE"}
 # The bundled script, read from package/ of the ModAVD release checkout (--repository) at its HEAD, where package/**
 # is stored byte for byte (-text), into tools/. Up to 0.38.1 the package also had three batch files at its root and
 # three more scripts; what they did is in the manager and tools/modavd.exe now (ModAVD/ModAVD#45).
@@ -254,18 +262,22 @@ ENGINE_NEXT_SOURCES_TEXT = """
 # changelog-collect: this version's 更新内容 comes from the changelog.d files of the public repositories (see
 # checks.fragment_item), one item each: the ones a repository has now and did not have at its previous release.
 # (argument with the checkout, GitHub repository, what goes before #N in an item's reference, where the component
-# writes its version: (file, pattern), as its release workflow checks the tag against it; ModAVDHostIME writes none)
+# writes its version: (file, pattern), as its release workflow checks the tag against it)
 RELEASE_REPO = "ModAVD/ModAVD"
 MANAGER_VERSION_FILE = "internal/buildinfo/buildinfo.go"
 MANAGER_VERSION_RE = r'(?m)^(?:var|const)\s+Version\s*=\s*"([^"]+)"'
+IME_VERSION_NAME_RE = r'android:versionName="([^"]*)"'
 FRAGMENT_REPOS = (("repository", "ModAVD", "", None),
                   ("manager_repo", "ModAVDManager", "ModAVD/ModAVDManager", (MANAGER_VERSION_FILE, MANAGER_VERSION_RE)),
                   ("extras_repo", "ModAVDExtras", "ModAVD/ModAVDExtras", (EXTRAS_VERSION_FILE, EXTRAS_VERSION_RE)),
-                  ("ime_repo", "ModAVDHostIME", "ModAVD/ModAVDHostIME", None),
+                  ("ime_repo", "ModAVDHostIME", "ModAVD/ModAVDHostIME", (IME_MANIFEST, IME_VERSION_NAME_RE)),
                   ("kernelsu_repo", "ModAVDKernelSU", "ModAVD/ModAVDKernelSU", None))
 # Next to changelog.json: {"v0.45.0": {"ModAVD": ["262-installer.feat.md"]}}, the changelog.d files a release holds
 # back (the feature is not in that release), by repository name of FRAGMENT_REPOS (ModAVD#354; new_fragments).
 HELD_FILE = "changelog-held.json"
+# Keep the per-repository lists as the full record read by the next release. Only this subset of ModAVD's
+# list is automatic and must be recalculated on a rerun. Unmarked files (including legacy holds) are manual.
+AUTO_HELD = "_auto_modavd"
 COMPONENT_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 # ModAVDKernelSU: the module the manager downloads is pinned in its profile (tag, file, size, SHA-256); the repository
 # has only main, and a release tag v0.N.P goes on a commit of main whose targets.json pins the same module.
@@ -579,7 +591,35 @@ def fragment_blobs(repo, ref):
     return blobs
 
 
-def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None):
+def kept_topics(paths, keep):
+    """Topics a ModAVD PR depends on exclusively. The binary and source packages select individual
+    files from package/. Ignore known non-shipping files, not e.g. every README: bridge/ and
+    prefetch/ also ship as source trees. Treat unrecognized paths as potentially shipped."""
+    topics = set()
+    for path in paths:
+        if (path.startswith((checks.FRAGMENT_DIR + "/", "docs/", ".github/", "scripts/", "assets/", "tests/"))
+                or ("/" not in path and path.endswith(".md")) or path == "incoming/README.md"):
+            continue
+        if (path.startswith("package/") and path.removeprefix("package/") not in PACKAGE_TOOLS
+                and path not in OWN_SOURCES_ROOT.values()):
+            continue
+        parts = path.split("/", 2)
+        if len(parts) != 3 or parts[0] != "incoming" or parts[1] not in keep:
+            return []
+        topics.add(parts[1])
+    return sorted(topics)
+
+
+def incoming_pr_command(args):
+    """Find-Issues sends one JSON array of changed paths per page, including both sides of renames."""
+    paths = [path for line in sys.stdin for path in json.loads(line)]
+    if not paths:
+        raise ValueError("No changed paths returned for the PR")
+    print(json.dumps({"only_notes": all(p.startswith(checks.FRAGMENT_DIR + "/") for p in paths),
+                      "topics": kept_topics(paths, args.keep_incoming)}))
+
+
+def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, *, keep_incoming=(), auto_held=None):
     """([(category, Chinese item, English item), ...] by file name, the previous release's tag or None) for the
     changelog.d files `commit` (released as `version`, None when not known) has and the previous release
     (previous_release) did not have. The items are the file's two lines; a line that names no issue or pull request
@@ -588,11 +628,12 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None):
     A file the previous release had is not announced again, so a later change takes a new name: one whose Chinese line
     differs from then is refused, like a file that is not a valid fragment. Its English line may be added or changed
     (files released when they had only the Chinese line got one later).
+    With keep_incoming, omit new files for held topics and report their names separately in the auto_held set.
     held ({"v0.45.0": [file name, ...]}, this repository's part of changelog-held.json, ModAVD#354): files a release
     held back (the feature is not in it). They stay in changelog.d on the release branch, so merging it back to main
     takes nothing away; this version leaves out the ones held for it, and a file the previous release held counts as
     new now (it was in that release's tree but not in its notes). hold_for: the ModAVD release tag whose held files
-    are left out (default v<version>; the host IME is collected without a version)."""
+    are left out (default v<version>)."""
     held = held or {}
     hold_for = hold_for or ("v" + version if version else None)
     commit = git(repo, "rev-parse", "--verify", "--quiet", commit + "^{commit}")
@@ -612,6 +653,17 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None):
                            f"its Chinese line differs from {since}, which already announced it: a new change takes a "
                            f"new file name")
             continue
+        # Follow single-file renames back to the original squash for both the hold and its PR credit.
+        # The text may have been edited later, and a reference in it may name the issue, not the PR.
+        history = ("--follow", "--find-renames", "--diff-filter=A", commit, "--", f"{checks.FRAGMENT_DIR}/{name}")
+        if keep_incoming:
+            added = git(repo, "log", "-1", "--format=%H", *history)
+            paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", added)
+            if topics := kept_topics(paths.rstrip("\0").split("\0"), keep_incoming):
+                print(f"ModAVD: automatically held back {name} for {hold_for}: incoming/" + ", incoming/".join(topics))
+                if auto_held is not None:
+                    auto_held.add(name)
+                continue
         try:
             category, zh, en = checks.fragment_item(name, blob(name, now))
         except ValueError as e:
@@ -621,7 +673,7 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None):
         if ref:
             ref = ref[0].strip()
         else:
-            subject = git(repo, "log", "-1", "--diff-filter=A", "--format=%s", commit, "--", f"{checks.FRAGMENT_DIR}/{name}")
+            subject = git(repo, "log", "-1", "--format=%s", *history)
             added_by = PR_SUFFIX.search(subject)
             if added_by:
                 ref = f"({prefix}#{added_by[1]})"
@@ -703,8 +755,9 @@ def collect_sources(args, version):
     reads: the ModAVD release checkout at HEAD (--repository; default: the checkout these tools are in) as `version`,
     and each component checkout that is given at the head of upstream's --release-branch. A component without that
     branch is not rebuilt for this release and adds nothing; nor does one whose version file says another version
-    there (a component rebuilt for a release takes that release's version, see check_component_versions). The host IME
-    writes no version: its release branch is there only when it is rebuilt, and its version is not known."""
+    there (a component rebuilt for a release takes that release's version, see check_component_versions).
+    A reused branch can still point at the previous tag. Pass the target version to previous_release even
+    when collecting a rebuilt IME, so that only older tags are used as the baseline."""
     sources, branch = [], getattr(args, "release_branch", None)
     for argument, name, prefix, version_file in FRAGMENT_REPOS:
         repo = getattr(args, argument, None)
@@ -752,9 +805,9 @@ def collect_command(args):
     held_path = Path(args.changelog).with_name(HELD_FILE)
     held = load(held_path) if held_path.is_file() else {}
     tag = "v" + version
+    previous = held.pop(tag, {})
     given = getattr(args, "hold", None) or []
     if given:
-        held = {k: v for k, v in held.items() if k != tag}
         wanted = {}
         for item in given:
             if item == "none":
@@ -765,14 +818,26 @@ def collect_command(args):
                                  f"{', '.join(n for _, n, _, _ in FRAGMENT_REPOS)}：{item} / --hold takes "
                                  f"<repository>:<file name in changelog.d>")
             wanted.setdefault(repo_name, []).append(file_name)
-        if wanted:
-            held[tag] = {k: sorted(set(v)) for k, v in sorted(wanted.items())}
-    holding = held.get(tag, {})
+        holding = {k: sorted(set(v)) for k, v in sorted(wanted.items())}
+    else:
+        holding = previous.copy()
+        prior_auto = set(holding.pop(AUTO_HELD, []))
+        if prior_auto:
+            manual = sorted(set(holding.pop("ModAVD", [])) - prior_auto)
+            if manual:
+                holding["ModAVD"] = manual
+    automatic = set()
+    keep = getattr(args, "keep_incoming", None) if "none" not in given else None
     changes, seen = {}, {}
     for name, repo, commit, prefix, released_as in collect_sources(args, version):
         mine = {t: v[name] for t, v in held.items() if name in v}
+        if name in holding:
+            mine[tag] = holding[name]
         seen[name] = set(fragment_blobs(repo, git(repo, "rev-parse", "--verify", "--quiet", commit + "^{commit}")))
-        items, since = new_fragments(repo, commit, prefix, released_as, mine, tag)
+        items, since = new_fragments(repo, commit, prefix, released_as, mine, tag,
+                                     keep_incoming=keep if name == "ModAVD" else (), auto_held=automatic)
+        if name == "ModAVD" and automatic:
+            holding[name] = sorted(set(holding.get(name, [])) | automatic)
         if holding.get(name):
             print(f"{name}: held back for {tag} (changelog-held.json): " + ", ".join(holding[name]))
         for category, zh, en in items:
@@ -788,7 +853,11 @@ def collect_command(args):
     known = ... if args.min_automas is None else (None if args.min_automas == "none" else args.min_automas)
     entry = collect_changelog(args.changelog, version, build_number(args.build), changes, args.note, known,
                               getattr(args, "note_en", None))
-    if given:
+    if automatic:
+        holding[AUTO_HELD] = sorted(automatic)
+    if holding != previous:
+        if holding:
+            held[tag] = holding
         if held:
             save(held_path, {k: held[k] for k in sorted(held, key=checks.version_key, reverse=True)})
         elif held_path.is_file():
@@ -1046,11 +1115,13 @@ def preflight(args):
     if getattr(args, "community_manager", None) and f"\n(package root) {COMMUNITY_EXE}\n" not in NOTICE_COMMUNITY.read_text(encoding="utf-8"):
         raise ValueError(f"LICENSES/NOTICE.txt has no entry for {COMMUNITY_EXE}")
     entries = read_changelog(args.changelog, version, number)
-    lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp_parked(args),
+    aosp = aosp_comparisons(args, data["series"], entries)
+    lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp,
                                   minor_reason=getattr(args, "minor_reason", ""))
     c = own.get("community")
     lines.append(f"  社区版管理器：{c['repo']} {c['tag']}，{c['file']} SHA-256 {c['sha256']}（不由 ModAVD 维护，取它当时最新的 Release）"
                  if c else "  社区版管理器：包里没有")
+    lines.extend(flutter_table(own.get("community_flutter")))
     print("组件版本表 / component versions (v" + version + "):\n" + "\n".join(lines))
     if stop:
         raise ValueError("版本号不合规 / the versions break the rules: " + "; ".join(stop))
@@ -1171,6 +1242,125 @@ def community_release(zip_path):
         raise ValueError(f"{path.name}: NOTICE is not UTF-8 text") from None
     return {"repo": COMMUNITY_REPO, "version": m[1], "tag": "v" + m[1], "zip": path.name, "zip_sha256": got[path.name],
             "file": COMMUNITY_EXE, "sha256": got[COMMUNITY_EXE], "notice_sha256": hashlib.sha256(notice).hexdigest()}
+
+
+def flutter_release(path, tag=None):
+    """Check a standalone FlutterUI release. Record destination hashes, never private input paths.
+    Whether it works is not checked: the ZIP only has to be safe to unpack and carry the two inputs and ui/flutter/."""
+    path = Path(path)
+    match = FLUTTER_ZIP.fullmatch(path.name)
+    if not match:
+        raise ValueError("expected ModAVD-FlutterUI-<version>-win-x64.zip")
+    tag = tag or "v" + match[1]
+    if not FLUTTER_TAG.fullmatch(tag):
+        raise ValueError("unsafe FlutterUI release tag")
+    sums = path.with_name("SHA256SUMS.txt")
+    listed = read_sums(sums) if sums.exists() else {}
+    digest = sha(path)
+    if listed and listed.get(path.name) != digest:
+        raise ValueError(f"{path.name} differs from SHA256SUMS.txt")
+    with zipfile.ZipFile(path) as z:
+        if sum(i.file_size for i in z.infolist()) > 512 << 20:
+            raise ValueError("oversize FlutterUI release")
+        seen, members = set(), {}
+        for i in z.infolist():
+            name = safe_rel(i.orig_filename).removesuffix("/")
+            # Windows aliases, device names, alternate streams and file/directory collisions are not safe to copy.
+            if (name.lower() in seen or (i.external_attr >> 16) & 0o170000 == 0o120000 or any(
+                    not re.fullmatch(r"[a-zA-Z0-9_.+@-]+", p) or p.endswith(".") or
+                    re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)", p.split(".")[0]) for p in name.split("/"))):
+                raise ValueError(f"unsafe or duplicate FlutterUI member: {name}")
+            seen.add(name.lower())
+            if not i.is_dir():
+                with z.open(i) as f:
+                    members[name] = hashlib.file_digest(f, "sha256").hexdigest()
+                if name in listed and listed[name] != members[name]:
+                    raise ValueError(f"{name} differs from SHA256SUMS.txt")
+        required = {"ModAVD.exe", "NOTICE"}
+        required.update(n for n in listed if n.startswith(FLUTTER_ROOT))
+        if missing := required - members.keys():
+            raise ValueError(f"FlutterUI release lacks {sorted(missing)}")
+        if not any(n.startswith(FLUTTER_ROOT) for n in members):
+            raise ValueError(f"FlutterUI release lacks {FLUTTER_ROOT}")
+        files = {dest: members[src] for dest, src in FLUTTER_INPUTS.items()}
+        files.update((n, h) for n, h in members.items() if n.startswith(FLUTTER_ROOT))
+        folded = {n.lower() for n in files}
+        if any(p.as_posix().lower() in folded for n in files for p in Path(n).parents):
+            raise ValueError("FlutterUI file/directory collision")
+    return {"repo": FLUTTER_REPO, "tag": tag, "zip": path.name, "zip_sha256": digest,
+            "sums_sha256": sha(sums) if listed else None, "files": dict(sorted(files.items()))}
+
+
+def flutter_pin(record):
+    """Include the resolved tag, actual ZIP, presence/content of SUMS and every packaged file in the chain key."""
+    return record["tag"] + ":" + hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def select_flutter(source, root):
+    """Resolve latest once, including prereleases. A published but unavailable SUMS is never 'no SUMS'."""
+    if source != "latest":
+        path = Path(source).resolve()
+        return {"path": str(path), "pin": flutter_pin(flutter_release(path))}
+    cmd = ("--repo", FLUTTER_REPO)
+    releases = json.loads(run("gh", "release", "list", *cmd, "--exclude-drafts", "--limit", "1", "--json", "tagName"))
+    if not releases or not FLUTTER_TAG.fullmatch(releases[0]["tagName"]):
+        raise ValueError("no usable FlutterUI release")
+    tag = releases[0]["tagName"]
+    info = json.loads(run("gh", "release", "view", tag, *cmd, "--json", "tagName,isDraft,assets"))
+    zips = [a for a in info["assets"] if FLUTTER_ZIP.fullmatch(a["name"])]
+    if info["isDraft"] or info["tagName"] != tag or len(zips) != 1:
+        raise ValueError(f"{tag}: expected one non-draft FlutterUI win-x64 ZIP")
+    asset = zips[0]
+    sums = next((a for a in info["assets"] if a["name"] == "SHA256SUMS.txt"), None)
+    base = Path(root).absolute() / "community-flutter"
+    no_links(base)
+    base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=base) as scratch:
+        staging = Path(scratch) / "download"
+        staging.mkdir()
+        args = ["--pattern", asset["name"]]
+        if sums:
+            args += ["--pattern", "SHA256SUMS.txt"]
+        run("gh", "release", "download", tag, *cmd, "--dir", staging, *args)
+        path = staging / asset["name"]
+        if sums and not path.with_name("SHA256SUMS.txt").is_file():
+            raise ValueError(f"{tag}: missing published SHA256SUMS.txt")
+        record = flutter_release(path, tag)
+        for entry, key in ((asset, "zip_sha256"), (sums, "sums_sha256")):
+            if entry and entry.get("digest") and entry["digest"] != "sha256:" + record[key]:
+                raise ValueError(f"{tag}: {entry['name']} differs from the GitHub asset digest")
+        pin = flutter_pin(record)
+        dest = base / pin.split(":")[1]
+        if not dest.exists():
+            staging.rename(dest)  # publish the verified pair together, never a ZIP while SUMS is still missing
+        elif flutter_pin(flutter_release(dest / path.name, tag)) != pin:
+            raise ValueError("cached FlutterUI inputs have changed")
+        return {"path": str(dest / path.name), "pin": pin}
+
+
+def flutter_notices(record):
+    names = ["(package root) " + n for n in record["files"] if n != FLUTTER_NOTICE]
+
+    def render(ext, sep):
+        template = (HERE / f"config/notice-community-flutter.{ext}").read_text(encoding="utf-8")
+        return template.replace("{{FLUTTER_TAG}}", record["tag"]).replace("{{FLUTTER_FILES}}", sep.join(names))
+
+    return render("txt", "\n"), render("csv", " ")
+
+
+def flutter_table(record):
+    lines = []
+    if record:
+        txt, table = flutter_notices(record)
+        sums = "SHA256SUMS.txt " + record["sums_sha256"] if record["sums_sha256"] else "自行计算 / locally calculated"
+        lines.append(f"  社区版 FlutterUI：{record['repo']} {record['tag']}，{record['zip']} SHA-256 {record['zip_sha256']}（{sums}）")
+        for name, digest in record["files"].items():
+            if name != FLUTTER_NOTICE and (f"\n(package root) {name}\n" not in txt or f"(package root) {name}" not in table):
+                raise ValueError(f"FlutterUI NOTICE entry missing for {name}")
+            lines.append(f"    {name} SHA-256 {digest}")
+    else:
+        lines.append("  社区版 FlutterUI：包里没有")
+    return lines
 
 
 def ime_release(apk, repo, branch=None):
@@ -1299,7 +1489,8 @@ def kernelsu_pin(manager_repo, manager_commit):
 
 
 NEXT_KSU_TARGET = "a17-api37-6.12"
-NEXT_KSU_NAMES = {"ksuinit", "ksud", "kernelsu.ko"}
+NEXT_KSU_REQUIRED = {"ksuinit", "ksud", "kernelsu.ko"}
+NEXT_KSU_NAMES = NEXT_KSU_REQUIRED | {"manager.apk"}
 NEXT_KSU_PROFILE = "WindowsX64API37Profile"
 # Read only the manager's literal profile. Match the entire initializer and each entry, so a change
 # to Go expressions or the file list requires review. The captured spans also delimit freeze edits.
@@ -1308,7 +1499,7 @@ NEXT_KSU_HEADER = re.compile(
     r'Version:\s*"([0-9]+\.[0-9]+\.[0-9]+)",\s*KMI:\s*"(android[0-9]+-[0-9]+\.[0-9]+)",\s*'
     r'Files:\s*\[\]File\s*\{\s*')
 NEXT_KSU_ENTRY = re.compile(
-    r'\{\s*Name:\s*"(?P<name>[^"]+)",\s*(?:IsLKM:\s*true,\s*)?'
+    r'\{\s*Name:\s*"(?P<name>[^"]+)",\s*(?:(?P<role>IsLKM|IsManager):\s*true,\s*)?'
     r'Size:\s*(?P<size>[1-9][0-9]*),\s*SHA256:\s*"(?P<sha256>[0-9a-f]{64})",\s*'
     r'DownloadURL:\s*(?P<url>(?:nextURL\s*\+\s*)?"[^"\r\n]+")\s*,?\s*\}\s*,?\s*')
 
@@ -1326,7 +1517,9 @@ def parse_next_ksu(text):
     prefixes = re.findall(r'(?m)^const\s+nextURL\s*=\s*"([^"\r\n]+)"[ \t]*\r?$', text)
     while entry := NEXT_KSU_ENTRY.match(text, pos):
         pos = entry.end()
-        name, size, digest, expr = entry.groups()
+        name, role, size, digest, expr = entry.groups()
+        if role != {"kernelsu.ko": "IsLKM", "manager.apk": "IsManager"}.get(name):
+            raise ValueError(f"{NEXT_KSU_PROFILE}: incorrect role for {name}")
         if name not in NEXT_KSU_NAMES or name in files:
             raise ValueError(f"{NEXT_KSU_PROFILE}: unexpected or repeated file {name}")
         url = expr.split('"')[1]
@@ -1344,10 +1537,12 @@ def parse_next_ksu(text):
                 raise ValueError(f"{NEXT_KSU_PROFILE}: wrong ModAVDKernelSU attachment for {name}: {asset}")
         elif tag != "v" + version:
             raise ValueError(f"{NEXT_KSU_PROFILE}: {name} tag {tag} differs from v{version}")
+        elif name == "manager.apk" and not re.fullmatch(rf"KernelSU_v{re.escape(version)}_[0-9]+-release\.apk", asset):
+            raise ValueError(f"{NEXT_KSU_PROFILE}: wrong manager attachment: {asset}")
         files[name] = dict(name=name, size=int(size), sha256=digest, url=url, repo=repo, tag=tag, asset=asset)
         if name == "kernelsu.ko":
             module = entry
-    if missing := NEXT_KSU_NAMES - files.keys():
+    if missing := NEXT_KSU_REQUIRED - files.keys():
         raise ValueError(f"{NEXT_KSU_PROFILE}: missing or invalid {', '.join(sorted(missing))}")
     if not re.match(r"\}\s*,?\s*\}[ \t]*(?:\r?\n|$)", text[pos:]):
         raise ValueError(f"{NEXT_KSU_PROFILE}: unexpected fields or files")
@@ -1494,25 +1689,34 @@ def emulator_version_problem(version, number, entries, minor_reason=""):
 
 
 COMPONENT_TABLE = (("manager", "管理器"), ("extras", "截图库"), ("ime", "宿主输入法"), ("kernelsu", "KernelSU 模块"))
-# the emulator source repositories of E:\aosp-like trees whose parked branch the table compares with the last release
+# Classic source repositories in the component table.
 AOSP_REPOS = ("external/qemu", "hardware/google/gfxstream", "external/crashpad")
 
 
-def aosp_parked(args):
-    """[{"repo", "path", "branch", "since"}] for component_table: each --aosp-park <repo>=<branch> (the parked development
-    branch of the emulator source checkout --emu-src, the local configuration AospParkBranches) with the head the
-    previous release recorded in patches/series.json of the release checkout."""
+def aosp_comparisons(args, series, entries):
+    """Use the verified SDK snapshot, not mutable checkout branches, for a rebuilt emulator.
+    For a repack, keep the advisory about changes on the parked branches. Compare against
+    the previous *build* manifest: series.json has many groups per repository, including
+    older releases and possibly a prior export of the very build we are checking."""
     parks, emu_src = getattr(args, "aosp_park", None) or [], getattr(args, "emu_src", None)
-    if not parks or not emu_src:
+    if not parks or not emu_src or len(entries) < 2:
         return []
     repo = release_repository(args.repository, getattr(args, "protect", None))
-    published = {s["repo"]: s["head"] for s in load(Path(repo) / "patches/series.json")}
+    previous = entries[1]["build"]
+    build = f"mas{previous}" if type(previous) is int else previous
+    manifest = Path(repo) / "manifests" / f"manifest-{build}.xml"
+    try:
+        published = {p.get("path"): p.get("revision") for p in ET.parse(manifest).findall("project")}
+    except (OSError, ET.ParseError):
+        published = {}  # A missing baseline must not invent a commit count or block a release.
+    built = {s["repo"]: s["head"] for s in series} if previous != entries[0]["build"] else {}
     out = []
     for item in parks:
         name, _, branch = item.partition("=")
-        if name not in AOSP_REPOS or not branch or name not in published:
+        if name not in AOSP_REPOS or not branch:
             raise ValueError(f"--aosp-park takes <repo>=<branch> for one of {', '.join(AOSP_REPOS)}: {item!r}")
-        out.append({"repo": name, "path": str(Path(emu_src) / safe_rel(name)), "branch": branch, "since": published[name]})
+        out.append({"repo": name, "path": str(Path(emu_src) / safe_rel(name)), "branch": branch,
+                    "head": built[name] if built else None, "since": published.get(name)})
     return out
 
 
@@ -1526,9 +1730,8 @@ def component_table(own, version, number, entries, repository=None, aosp=(), mai
     Each component: the version (tag) this package ships, the newest release of its repository, and what its main has
     that the shipped commit does not (commits, up to 10 subjects, and changelog.d files); a component that ships an
     older version while main has new commits is marked (chain-components.ps1 should have moved it to this version).
-    The emulator: this build against the previous release's, and the commits each parked branch of `aosp`
-    ([{"repo", "path", "branch", "since"}]: the source checkout, its parked branch, the previous release's head) has
-    beyond the previous release: whether to rebuild is the maintainer's call, the table only shows it.
+    The emulator: exact built revisions against the previous release's build, or, for a repack, parked branch
+    changes to consider before deciding whether to rebuild. These rows are advisory.
     It stops on a version that breaks the rules: the middle number (emulator_version_problem), a ModAVD v<version>
     tag that already exists, a component older than its repository's newest release, a component still to be tagged
     whose tag already exists."""
@@ -1540,12 +1743,17 @@ def component_table(own, version, number, entries, repository=None, aosp=(), mai
     else:
         lines.append(f"  模拟器：构建 {emulator}")
     for a in aosp:
-        try:
-            ahead = commits_missing(a["path"], a["since"], a["branch"])
-        except (RuntimeError, OSError) as e:
-            lines.append(f"      {a['repo']} {a['branch']}：查不了（{e}）")
+        head = a.get("head")
+        label = f"本次构建 {head[:12]}" if head else a["branch"]
+        if not re.fullmatch(r"[0-9a-f]{40}", a["since"] or ""):
+            lines.append(f"      {a['repo']} {label}：查不了（上一版构建清单缺少有效提交）")
             continue
-        lines.append(f"      {a['repo']} {a['branch']} 比上一版（{a['since'][:12]}）多 {len(ahead)} 个提交"
+        try:
+            ahead = commits_missing(a["path"], a["since"], head or a["branch"])
+        except (RuntimeError, OSError) as e:
+            lines.append(f"      {a['repo']} {label}：查不了（{e}）")
+            continue
+        lines.append(f"      {a['repo']} {label} 比上一版（{a['since'][:12]}）多 {len(ahead)} 个提交"
                      + ("  <<< 这一版没重编，要不要带由你定" if ahead and prev and prev["build"] == number else ""))
         lines += subject_lines(ahead, "        ")
     why = emulator_version_problem(version, number, entries, minor_reason)
@@ -1597,7 +1805,6 @@ def component_table(own, version, number, entries, repository=None, aosp=(), mai
 # ModAVDKernelSU writes none: its tag goes on main, and the manager's profile pins the module.
 CHAIN_COMPONENTS = (("manager", "ModAVDManager", MANAGER_VERSION_FILE), ("extras", "ModAVDExtras", EXTRAS_VERSION_FILE),
                     ("ime", "ModAVDHostIME", "ime/AndroidManifest.xml"), ("kernelsu", "ModAVDKernelSU", None))
-IME_VERSION_NAME_RE = r'android:versionName="([^"]*)"'
 
 
 def ime_version_code(version):
@@ -1928,6 +2135,11 @@ def public_sources(args):
         check_manager_launcher(own["manager"], own["launcher"])
     community = getattr(args, "community_manager", None)
     own["community"] = community_release(community) if community else None
+    flutter = getattr(args, "community_flutter", None)
+    pin = getattr(args, "flutter_pin", None)
+    own["community_flutter"] = flutter_release(flutter, pin.split(":")[0] if pin else None) if flutter else None
+    if pin and (not flutter or flutter_pin(own["community_flutter"]) != pin):
+        raise ValueError("FlutterUI inputs changed after selection; rerun selection before packaging")
     if installer:
         mgr = own["manager"]
         try:
@@ -1965,6 +2177,8 @@ def describe_sources(own):
         kernelsu += f", bundled KernelSU v{profile['version']} ({profile['kmi']}, {profile['files']['kernelsu.ko']['url']})"
     community = (f", community manager {own['community']['repo']} {own['community']['tag']} "
                  f"({own['community']['file']} {own['community']['sha256']})" if own.get("community") else "")
+    if f := own.get("community_flutter"):
+        community += f", {f['repo']} {f['tag']} ({f['zip']} {f['zip_sha256']})"
     return (f"ModAVDManager {at(own['manager'])} (Go {own['manager']['go']}){ime}{launcher}{extras}{installer}{kernelsu}{community}, "
             f"ModAVD package/, bridge/ and prefetch/ at {own['modavd']['commit'][:12]}")
 
@@ -2498,12 +2712,29 @@ def ksu_sources(profile):
     return source, f"Unmodified upstream module: {ko['url']}"
 
 
+def ksu_sources_text(profile):
+    source, module = ksu_sources(profile)
+    text = f"\nKernelSU (ksuinit, ksud, kernelsu.ko): {source}\n{module}\n"
+    if "manager.apk" in profile["files"]:
+        text += f"KernelSU Manager (manager.apk): {source}/manager/\n"
+    return text
+
+
 def ksu_notices(profile):
     source, module = ksu_sources(profile)
     directory = profile["directory"].removeprefix("sdk/emulator/")
 
     def render(ext):
         template = (HERE / f"config/notice-kernelsu-next.{ext}").read_text(encoding="utf-8")
+        if "manager.apk" in profile["files"]:
+            extra = (HERE / f"config/notice-kernelsu-manager.{ext}").read_text(encoding="utf-8")
+            if ext == "csv":
+                header, extra = extra.split("\n", 1)
+                if header != template.split("\n", 1)[0]:
+                    raise ValueError("config/notice-kernelsu-manager.csv: header differs from notice-kernelsu-next.csv")
+            else:
+                extra = "\n" + extra
+            template += extra
         return template.format(directory=directory, source=source, version=profile["version"],
                                module=module if ext == "txt" else module.replace("\n", " "))
 
@@ -2547,8 +2778,11 @@ def check_bundled_ksu(tree, own):
     profile = next_ksu_profile(manager["repo"], manager["commit"])
     if profile != own.get("kernelsu_next"):
         raise ValueError(f"snapshot.json: own.kernelsu_next differs from {NEXT_KSU_PROFILE}")
+    directory = tree / profile["directory"]
+    if "manager.apk" not in profile["files"] and (directory / "manager.apk").exists():
+        raise ValueError("KernelSU: manager.apk not declared by the manager profile")
     for name, record in profile["files"].items():
-        check_ksu_file(tree / profile["directory"] / name, record)
+        check_ksu_file(directory / name, record)
     licenses = tree / "LICENSES"
     check_ksu_licenses({n: (licenses / n).read_bytes() for n in KSU_LICENSES})
     txt, csv_text = ksu_notices(profile)
@@ -2585,7 +2819,7 @@ def assemble(args):
         # The snapshot later steps read carries what the optional groups added, as the manifest does.
         save(out / "snapshot.json", data)
     (out / "removed-files.txt").write_text("\n".join(sorted(removed)) + "\n", encoding="utf-8")
-    copy_public_files(own, args.manager, dest, getattr(args, "community_manager", None))
+    copy_public_files(own, args.manager, dest, getattr(args, "community_manager", None), getattr(args, "community_flutter", None))
     copy_pinned_components(args, own, dest)
     (dest / "LICENSES").mkdir(exist_ok=True)
     profile = own.get("kernelsu_next")
@@ -2601,7 +2835,7 @@ def assemble(args):
         content = text.read_text(encoding="utf-8-sig").replace("ModAVD-37.2.10-mas30", name).replace("37.2.10-mas30", version)
         content = content.replace("mas-30", pkg_build_id(number)).replace("mas30", args.build)
         text.write_text(content, encoding="utf-8")
-    extend_texts(dest, own["manager"]["go"], community=own.get("community"), kernelsu=profile)
+    extend_texts(dest, own["manager"]["go"], community=own.get("community"), kernelsu=profile, flutter=own.get("community_flutter"))
     if profile:
         check_bundled_ksu(dest, own)
     check_notice_coverage(dest)
@@ -2624,11 +2858,11 @@ def copy_pinned_components(args, own, dest, pinned_path=COMPONENT_SUMS):
             raise ValueError(f"{rel} in the package differs from its pinned SHA-256")
 
 
-def copy_public_files(own, manager, dest, community=None):
+def copy_public_files(own, manager, dest, community=None, flutter=None):
     """Into the package tree `dest`: the bundled script, byte for byte from package/ at the recorded ModAVD commit,
     and the programs from the manager ZIP (both checked by public_sources); with `community` (the community manager's
     ZIP, checked by community_release into own["community"]) only COMMUNITY_EXE at the root and its NOTICE as
-    COMMUNITY_NOTICE, checked again against what was recorded."""
+    COMMUNITY_NOTICE; with FlutterUI only its recorded files. Check again against the snapshot before writing."""
     scripts = {"tools/" + n: n for n in PACKAGE_TOOLS}
     for rel, name in scripts.items():
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -2649,6 +2883,20 @@ def copy_public_files(own, manager, dest, community=None):
                     raise ValueError(f"{built} in {Path(community).name} changed since it was checked")
                 (dest / rel).parent.mkdir(parents=True, exist_ok=True)
                 (dest / rel).write_bytes(data)
+    if flutter:
+        recorded = own.get("community_flutter")
+        if not recorded or sha(flutter) != recorded["zip_sha256"]:
+            raise ValueError("FlutterUI ZIP not checked or changed since it was checked")
+        with zipfile.ZipFile(flutter) as z:
+            for rel, digest in recorded["files"].items():
+                built = FLUTTER_INPUTS.get(rel, rel)
+                data = z.read(built)
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise ValueError(f"{built} changed since it was checked")
+                target = dest / safe_rel(rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("xb") as out:
+                    out.write(data)
 
 
 def package_licenses(package, launcher, own=None):
@@ -2721,7 +2969,7 @@ def render_csv(rows):
     return buf.getvalue()
 
 
-def extend_texts(dest, go, community=None, kernelsu=None):
+def extend_texts(dest, go, community=None, kernelsu=None, flutter=None):
     """Bring the P3-reviewed NOTICE.txt / NOTICE.csv up to what this package ships: ICON_NOTICE_EDITS
     (and the icon entry's name and note in NOTICE.csv), SCRIPT_NOTICE_EDITS (and SCRIPT_CSV_LICENSE), NOTICE_GONE_FILES out of their entries, NOTICE_MORE_FILES into entries already there, config/notice-additions.* at the end of Part 2
     (`go`: the Go version the manager was built with), and after them config/notice-community-manager.* when the
@@ -2759,6 +3007,9 @@ def extend_texts(dest, go, community=None, kernelsu=None):
     additions = fill(NOTICE_ADDITIONS.read_text(encoding="utf-8")).rstrip("\n") + "\n\n"
     if community:
         additions += fill(NOTICE_COMMUNITY.read_text(encoding="utf-8")).rstrip("\n") + "\n\n"
+    if flutter:
+        flutter_txt, flutter_csv = flutter_notices(flutter)
+        additions += flutter_txt.rstrip("\n") + "\n\n"
     if kernelsu:
         ksu_txt, ksu_csv = ksu_notices(kernelsu)
         additions += ksu_txt.rstrip("\n") + "\n\n"
@@ -2802,6 +3053,11 @@ def extend_texts(dest, go, community=None, kernelsu=None):
         more = list(csv.reader(io.StringIO(fill(NOTICE_COMMUNITY_CSV.read_text(encoding="utf-8")))))
         if more[0] != rows[0]:
             raise ValueError("config/notice-community-manager.csv: header differs from NOTICE.csv")
+        added += more[1:]
+    if flutter:
+        more = list(csv.reader(io.StringIO(flutter_csv)))
+        if more[0] != rows[0]:
+            raise ValueError("config/notice-community-flutter.csv: header differs from NOTICE.csv")
         added += more[1:]
     if kernelsu:
         more = list(csv.reader(io.StringIO(ksu_csv)))
@@ -2901,6 +3157,19 @@ def verify_zip(args):
     if data.get("engine_next") or (tree / "sdk/emulator" / ENGINE_NEXT).exists():
         check_bundled_ksu(tree, data["own"])
     expected = map_files(tree)
+    flutter = (data.get("own") or {}).get("community_flutter")
+    roots = {n.lower() for n in FLUTTER_INPUTS}
+    found = {n: h for n, h in expected.items() if n.lower() in roots or n.lower().startswith(FLUTTER_ROOT)}
+    if found != (flutter["files"] if flutter else {}):
+        raise ValueError("FlutterUI files differ from snapshot.json")
+    if flutter:
+        txt, table = flutter_notices(flutter)
+        rows = list(csv.reader(io.StringIO(table)))[1:]
+        for folder in ("LICENSES", "sdk/emulator"):
+            notice = (tree / folder / "NOTICE.txt").read_text(encoding="utf-8-sig")
+            csv_rows = list(csv.reader(io.StringIO((tree / folder / "NOTICE.csv").read_text(encoding="utf-8-sig"))))
+            if txt.rstrip() not in notice or not all(row in csv_rows for row in rows):
+                raise ValueError(f"{folder}: missing FlutterUI notices")
     removed = (out / "removed-files.txt").read_text(encoding="utf-8").splitlines()
     # The package root is the ModAVD root (no versioned top-level folder): MirrorChyan diffs files by path.
     archive = out / (name + ".zip")
@@ -3075,6 +3344,127 @@ def published_patches(data):
     return load(repo / "patches/series.json"), (repo / "patches/BASE.md").read_text(encoding="utf-8-sig"), repo
 
 
+def reexport_candidate(args):
+    """Withdraw only the unshipped patch export of this release, with a forward commit.
+    Reverse the recorded export's own diff on top of current HEAD, not the previous tag's whole patches tree.
+    That keeps unrelated release-branch changes (such as new incoming topics) and lets the normal exporter
+    regenerate the directory rows, notes and license placeholders against the original baseline.
+    """
+    repo = release_repository(args.repository, getattr(args, "protect", None))
+    build, version = normalize_build(args.build), public_version(args)
+    data = load(args.snapshot)
+    if data["build"] != build:
+        raise ValueError("Snapshot build does not match -Build")
+    series = data["series"]
+    groups = {r: r.rsplit("/", 1)[1] + "/" + build for r in AOSP_REPOS}
+    if len(series) != len(groups) or {s["repo"]: s["dir"] for s in series} != groups:
+        raise ValueError("Snapshot must name the three classic series for this build")
+    manifest = ET.fromstring(data["manifest_xml"])
+    revisions = {p.get("path"): p.get("revision") for p in manifest.findall("project")}
+    for s in series:
+        if (not all(re.fullmatch(r"[0-9a-f]{40}", s[k]) for k in ("base", "head"))
+                or revisions.get(s["repo"]) != s["head"]):
+            raise ValueError("Patch series and manifest revisions disagree")
+
+    index = "patches/series.json"
+    base = "patches/BASE.md"
+    head = git(repo, "rev-parse", "HEAD")
+    current = json.loads(git(repo, "show", f"{head}:{index}"))
+    by_dir = {p["dir"]: p for p in current}
+    old = [by_dir[s["dir"]] for s in series if s["dir"] in by_dir]
+    if not old:
+        return
+    # Compare every group in the build row, including reused directories. Only the directories
+    # named for this build belong to the candidate and can be withdrawn below.
+    number = build_number(build)
+    lines = git(repo, "show", f"{head}:{base}").splitlines()
+    _, row = classic_build_row(lines, f"`Pkg.BuildId={pkg_build_id(number)}`")
+    dirs = base_cells(lines[row])[1:] if row is not None else []
+    candidate_dirs = {s["dir"] for s in old}
+    if len(dirs) != len(groups) or not candidate_dirs.issubset(dirs) or any(d not in by_dir for d in dirs):
+        raise ValueError(f"{base}: missing or inconsistent patch directories for {build}")
+    previous = {p["repo"]: (p["base"], p["head"]) for p in (by_dir[d] for d in dirs)}
+    if previous.keys() != groups.keys():
+        raise ValueError(f"{base}: expected the three classic series for {build}")
+    if previous == {s["repo"]: (s["base"], s["head"]) for s in series}:
+        return
+    if changed(repo) or git(repo, "branch", "--show-current") != f"release-prep/{version}":
+        raise ValueError(f"Re-export requires a clean release-prep/{version} worktree; no patches were changed")
+    # Same-build package releases must never replace a previously published build. Refuse even a stale
+    # candidate if its directories have since appeared on one of the known upstream branches.
+    build_version = f"0.{number}.0" if type(number) is int else number
+    if build_version != version or git(repo, "tag", "--list", "v" + version):
+        raise ValueError(f"Refusing to replace patches of published or reused build {build_version}")
+    refs = git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/upstream/main",
+               "refs/remotes/upstream/release/" + version.rsplit(".", 1)[0]).splitlines()
+    if not refs:
+        raise ValueError("Cannot verify the original release branch; fetch upstream before re-exporting")
+    for ref in refs:
+        if any(s["dir"] in candidate_dirs for s in json.loads(git(repo, "show", f"{ref}:{index}"))):
+            raise ValueError(f"Refusing to replace patch directories already on {ref}")
+
+    # The chain may have also made later commits for notes only. Find the latest first-parent
+    # commit by this version's release-commit stage that actually updated the series index.
+    title = f"发版：ModAVD {version} 补丁系列和发版文件"
+    history = git(repo, "log", "--first-parent", "--full-history", "--fixed-strings",
+                  "--grep=" + title, "--format=%H", "--", index).splitlines()
+    export = next((h for h in history if git(repo, "show", "-s", "--format=%s", h) == title), None)
+    if not export:
+        raise ValueError(f"No recorded patch export for {version}; review {index} before re-exporting")
+    parents = git(repo, "rev-list", "--parents", "-n", "1", export).split()
+    if len(parents) != 2:
+        raise ValueError("The previous candidate export is not a single release commit")
+    parent = parents[1]
+    before = json.loads(git(repo, "show", f"{parent}:{index}"))
+    after = json.loads(git(repo, "show", f"{export}:{index}"))
+    added = after[:len(old)]
+    if ({s["dir"]: s for s in added} != {s["dir"]: s for s in old} or after[len(old):] != before
+            or any(s["dir"] in candidate_dirs for s in before)):
+        raise ValueError("The previous candidate export did not just add these directories")
+    patch_dirs = ["patches/" + d for d in sorted(candidate_dirs)]
+    names = git(repo, "diff", "--name-only", "--no-renames", parent, export, "--", "patches").splitlines()
+    for path in names:
+        if path not in (index, base) and (Path(path).parent.as_posix() not in patch_dirs or not path.endswith(".patch")):
+            raise ValueError(f"The previous candidate export also changed unrelated path {path}")
+    if not (index in names and base in names) or any(
+            git(repo, "ls-tree", "-r", "--name-only", parent, "--", p) or
+            len(git(repo, "ls-tree", "-r", "--name-only", export, "--", p).splitlines()) != int(by_dir[p.removeprefix("patches/")]["count"])
+            for p in patch_dirs):
+        raise ValueError("The previous candidate directory tree is incomplete or already existed")
+    if git(repo, "diff", "--name-only", export, "HEAD", "--", *patch_dirs):
+        raise ValueError("Candidate patches have since been edited; review before re-exporting")
+
+    paths = [base, index, *patch_dirs]
+    no_links(repo / "patches")
+    patch = run("git", "-C", repo, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
+                parent, export, "--", *paths)
+    for var in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+        git(repo, "var", var)
+    apply_args = ["git", "-C", repo, "apply", "--reverse", "--index", "--whitespace=nowarn"]
+    try:
+        # --index requires the working and index copies to agree; --check refuses overlaps with later edits.
+        subprocess.run([str(x) for x in [*apply_args, "--check"]], input=patch, env=STATUS_ENV,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    except subprocess.CalledProcessError:
+        raise ValueError("The previous export overlaps newer patch metadata; inspect it before re-exporting") from None
+    if changed(repo) or git(repo, "rev-parse", "HEAD") != head:
+        raise ValueError("Release worktree changed during re-export verification")
+    subprocess.run([str(x) for x in apply_args], input=patch, env=STATUS_ENV, check=True)
+    try:
+        run("git", "-C", repo, "commit", "-q", "-m", f"发版：撤回 {version} 上一次候选的补丁导出",
+            "--", *paths, env=STATUS_ENV)
+    except (RuntimeError, OSError) as exc:
+        try:
+            run("git", "-C", repo, "reset", "-q", "--hard", head, env=STATUS_ENV)
+        except (RuntimeError, OSError) as reset_error:
+            raise RuntimeError(f"Failed to commit candidate withdrawal: {exc}\n"
+                               f"Reset to {head} also failed; inspect the index and worktree: {reset_error}") from reset_error
+        raise RuntimeError(f"Failed to commit candidate withdrawal; restored index and worktree to {head}: {exc}") from exc
+    if git(repo, "rev-parse", "HEAD^") != head or changed(repo):
+        raise ValueError("Re-export rollback commit or worktree differs from the checked state")
+    print(f"Restored patch export baseline for the unpublished {version} candidate ({export[:12]}); re-exporting")
+
+
 def leading_same(new_files, old_files):
     """How many patches at the start of two series are the same change (git patch-id), whatever their numbers."""
     n = 0
@@ -3090,6 +3480,26 @@ NEXT_ENGINE_HEADING = "## 新一代引擎"
 
 def base_cells(line):
     return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def base_table(lines, header):
+    """Index of the header row and of the first line after the table."""
+    starts = [i for i, line in enumerate(lines) if line.startswith(header)]
+    if len(starts) != 1 or starts[0] + 1 >= len(lines) or not lines[starts[0] + 1].startswith("| --- "):
+        raise ValueError(f"patches/BASE.md: no single table starting with {header!r}")
+    end = starts[0] + 2
+    while end < len(lines) and lines[end].startswith("|"):
+        end += 1
+    return starts[0], end
+
+
+def classic_build_row(lines, build_id):
+    """The classic version table header and the row for this build, if already exported."""
+    head, end = base_table(lines, "| 版本 |")
+    rows = [i for i in range(head + 2, end) if build_id in base_cells(lines[i])[0]]
+    if len(rows) > 1:
+        raise ValueError(f"patches/BASE.md: more than one version row for {build_id}")
+    return head, rows[0] if rows else None
 
 
 def next_engine_bounds(lines):
@@ -3219,55 +3629,39 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
         new.append({k: v for k, v in s.items() if k not in ("trees", "authors", "path")})
     lines = base_text.replace("\r\n", "\n").split("\n")
 
-    def table(header):
-        """Index of the header row and of the first line after the table."""
-        starts = [i for i, line in enumerate(lines) if line.startswith(header)]
-        if len(starts) != 1 or not lines[starts[0] + 1].startswith("| --- "):
-            raise ValueError(f"patches/BASE.md: no single table starting with {header!r}")
-        end = starts[0] + 2
-        while end < len(lines) and lines[end].startswith("|"):
-            end += 1
-        return starts[0], end
-
-    def cells(line):
-        return [c.strip() for c in line.strip().strip("|").split("|")]
-
     # version table: | 版本 | qemu | gfxstream | Crashpad |, newest first
-    head, end = table("| 版本 |")
-    columns = cells(lines[head])[1:]
+    build_id = f"`Pkg.BuildId={pkg_build_id(number)}`"
+    head, row_index = classic_build_row(lines, build_id)
+    columns = base_cells(lines[head])[1:]
     by_column = {d["dir"].split("/")[0]: d["dir"] for d in dirs.values()}
     if sorted(c.lower() for c in columns) != sorted(by_column):
         raise ValueError(f"patches/BASE.md: version table columns {columns} differ from the series {sorted(by_column)}")
     want = [by_column[c.lower()] for c in columns]
     # The rows are keyed by the build, not by the version: one build can be published under several versions (a
     # repack, or since 0.41 a release that changes only what is around the emulator, e.g. 0.41.0 on mas-40).
-    build_id = f"`Pkg.BuildId={pkg_build_id(number)}`"
-    rows = [i for i in range(head + 2, end) if build_id in cells(lines[i])[0]]
-    if len(rows) > 1:
-        raise ValueError(f"patches/BASE.md: more than one version row for {build_id}")
     # Only the first export of a build describes it: a rerun, or another version of a published build, adds no notes.
-    first = not rows
-    if rows:
-        row = cells(lines[rows[0]])
+    first = row_index is None
+    if row_index is not None:
+        row = base_cells(lines[row_index])
         if row[1:] != want:
             raise ValueError(f"patches/BASE.md: the row for {build_id} names {row[1:]}, this build exports {want}")
         # the version as a whole (0.4.0 is not in 0.40.0)
         if not re.search(rf"(?<![0-9.]){re.escape(version)}(?![0-9])", row[0]):
             # another version of a published build: 0.37.0（`Pkg.BuildId=mas-37`；0.37.1 相同）
             row[0] = re.sub(r"）$", f"；{version} 相同）", row[0]) if row[0].endswith("）") else f"{row[0]}（{version} 相同）"
-            lines[rows[0]] = "| " + " | ".join(row) + " |"
+            lines[row_index] = "| " + " | ".join(row) + " |"
     else:
         lines.insert(head + 2, f"| {version}（{build_id}） | " + " | ".join(want) + " |")
 
     # directory table: | 目录 | AOSP 仓库 | 基准 | 补丁数 | [平台 |] 回放后的树 | 许可证 |, grouped by repository, newest
     # first (the 平台 column is there since ModAVD/ModAVD#266)
-    head, end = table("| 目录 |")
-    with_platform = "平台" in cells(lines[head])
+    head, end = base_table(lines, "| 目录 |")
+    with_platform = "平台" in base_cells(lines[head])
     for s in reversed(new):
         if any(f"`{s['dir']}`" in line for line in lines[head + 2:end]):
             continue
         group = s["dir"].split("/")[0] + "/"
-        at = next((i for i in range(head + 2, end) if cells(lines[i])[0].startswith("`" + group)), end)
+        at = next((i for i in range(head + 2, end) if base_cells(lines[i])[0].startswith("`" + group)), end)
         platform = f" {platform_summary(s['platforms'])} |" if with_platform else ""
         lines.insert(at, f"| `{s['dir']}` | `{s['upstream']}` | `{s['base']}` | {s['count']} |{platform} `{s['head']}` | "
                          f"{PLACEHOLDER}：按所改文件的文件头逐个归许可证，写法照下面几行 |")
@@ -3277,7 +3671,7 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
     # version (- 0.43.0 的 gfxstream 补丁…), wherever it is after the directory table: since ModAVD/ModAVD#266 a section
     # with a bullet list of its own (## 平台判断和待实测) stands between them. A list without such a note has to be
     # right under the table.
-    head, end = table("| 目录 |")
+    head, end = base_table(lines, "| 目录 |")
     known = {f"- `{p['dir']}` 的 " for p in published} | {f"- `{s['dir']}` 的 " for s in new}
     version_note = re.compile(r"- \S+ 的 (?:" + "|".join(map(re.escape, columns)) + r") 补丁")
     at = next((i for i in range(end, len(lines))
@@ -3445,6 +3839,7 @@ def sources(args):
         raise ValueError(f"Other manifest projects changed; review prebuilt source attachments first: {unsupported}")
     replaced = {p.replace("/", "-") + "-" + old[p][:12] + ".tar.xz" for p in source_projects if new[p] != old[p]}
     installer = (data.get("own") or {}).get("installer")
+    flutter = (data.get("own") or {}).get("community_flutter")
     summary = []
     sums = baseline_sums(baseline)
     for name, expected in sums.items():
@@ -3452,7 +3847,7 @@ def sources(args):
             continue
         if data["build"] != "mas30" and name in {"manifest-mas30.xml", "manifest-aosp-base.xml", "SOURCES.txt"}:
             continue
-        if data["build"] == "mas30" and installer and name == "SOURCES.txt":
+        if data["build"] == "mas30" and (installer or flutter) and name == "SOURCES.txt":
             if sha(baseline / "source" / name) != expected:
                 raise ValueError(f"Reused source hash differs: {name}")
             continue
@@ -3509,8 +3904,14 @@ def sources(args):
         base_text = (sources_txt if sources_txt.is_file() else baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
         section = engine_next_sources_text(data["engine_next"], version=data["version"])
         if profile := data.get("own", {}).get("kernelsu_next"):
-            source, module = ksu_sources(profile)
-            section += f"\nKernelSU (ksuinit, ksud, kernelsu.ko): {source}\n{module}\n"
+            section += ksu_sources_text(profile)
+        sources_txt.write_text(base_text.rstrip("\n") + "\n" + section, encoding="utf-8")
+    if flutter:
+        sources_txt = dest / "SOURCES.txt"
+        base_text = (sources_txt if sources_txt.is_file() else baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
+        section = (f"\n社区版管理器 / Community manager (unofficial): {FLUTTER_EXE} + {FLUTTER_ROOT}\n"
+                   f"  {flutter['repo']} {flutter['tag']} (AGPL-3.0-or-later); source: https://github.com/{flutter['repo']}/tree/{flutter['tag']}\n"
+                   f"  {flutter['zip']} SHA-256 {flutter['zip_sha256']}; ModAVD.exe renamed, no community CLI.\n")
         sources_txt.write_text(base_text.rstrip("\n") + "\n" + section, encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Source assets: reused {sum(s['action']=='reused' for s in summary)}, archived {sum(s['action']=='archived' for s in summary)}")
@@ -4005,10 +4406,11 @@ def cached_privacy_scan(privacy, files, allowlist, cache_path, write_only=False)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
-                                            "changelog-collect", "component-notes", "next-version", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
-                                            "chain-sync", "community-check", "launcher-check", "launcher-status"])
+                                            "changelog-collect", "incoming-pr", "component-notes", "next-version", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
+                                            "chain-sync", "community-check", "flutter-select", "launcher-check", "launcher-status",
+                                            "reexport-candidate"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
-                 "output", "manager", "community-manager", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
+                 "output", "manager", "community-manager", "community-flutter", "flutter-pin", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
                  # the optional new engine: its built ZIP and the build-next-manifest.json next to it
                  "next-engine", "next-engine-manifest", "kernelsu-next-dir",
@@ -4049,11 +4451,13 @@ def main():
                 "launcher-status": lambda a: print(launcher_status(a.launcher_repo)),
                 "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay, "incoming": incoming,
                 "sources": sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
-                "privacy-release": privacy_release, "changelog-collect": collect_command,
+                "privacy-release": privacy_release, "changelog-collect": collect_command, "incoming-pr": incoming_pr_command,
                 "component-notes": component_notes_command, "next-version": next_version_command,
                 "next-engine-series": next_engine_series, "sync-next-engine": sync_next_engine, "next-ksu-profile": next_ksu_profile_command,
                 "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
+                "reexport-candidate": reexport_candidate,
                 # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
+                "flutter-select": lambda a: print(json.dumps(select_flutter(a.community_flutter, a.output))),
                 "community-check": lambda a: print(json.dumps(community_release(a.community_manager)))}
     try:
         # -Build 0.42 and 0.42.0 are the same build: every command, the snapshot and the ownership marker see 0.42.0

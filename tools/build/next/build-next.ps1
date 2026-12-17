@@ -502,8 +502,7 @@ function Get-NextManifestGroups([object[]]$Groups) {
     }
 }
 
-# 回放过的项目用补丁组的基准，不能把本机的回放提交当成公开的上游提交。
-# 仍核对检出的 HEAD，避免回放后源码树又变了。
+# 回放过的项目用补丁组的公开基线；groups 另记这次回放的实际头和树。
 function Get-UpstreamCommits {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$SourceRoot, [object[]]$Groups = @())
@@ -521,11 +520,13 @@ function Get-UpstreamCommits {
         if ($commit -notmatch '^[0-9a-f]{40}$') {
             throw "Upstream project $($project.Name) in ${dir} has no 40-hex HEAD commit: '$commit'"
         }
-        $matched = @($Groups | Where-Object { $_.Repo -ceq $project.Path })
-        if ($matched.Count -gt 1) { throw "Multiple next/ patch groups for $($project.Path)" }
-        if ($matched.Count) {
-            $group = $matched[0]
-            if ($commit -cne $group.Head) { throw "HEAD changed after replay of $($group.Dir): $commit, expected $($group.Head)" }
+        $patches = @($Groups | Where-Object { $_.Repo -ceq $project.Path })
+        if ($patches.Count -gt 1) { throw "Multiple next/ patch groups for $($project.Path)" }
+        if ($patches.Count) {
+            $group = $patches[0]
+            if ($commit -cne $group.Head) {
+                throw "HEAD changed after replay of $($group.Dir): $commit, expected $($group.Head)"
+            }
             $commit = $group.Base
         }
         $result.Add([ordered]@{ name = $project.Name; path = $project.Path; commit = $commit })

@@ -46,7 +46,7 @@ arm64 执行桥的三个载荷文件（`emulator/resources/modavd/`）不是 AOS
 | 输入 | 是什么、从哪来 |
 | --- | --- |
 | SDK（`-Sdk`） | `build-sdk.ps1` 编出的 `sdk-0.N.0`（旧构建是 `sdk-masN`），带 `build-info.json` |
-| 新引擎的 KernelSU（`-KernelsuNextDir`） | 带新引擎时包里要有 `ksuinit`、`ksud`、`kernelsu.ko`。不给这个参数时工具自己取（见下面「带 `-NextEngine` 时」那几条）；要离线打包就给一个直接放着这三个文件的目录 |
+| 新引擎的 KernelSU（`-KernelsuNextDir`） | 带新引擎时包里要有 `ksuinit`、`ksud`、`kernelsu.ko`，管理器清单列出 `manager.apk` 时还要有它。不给这个参数时工具自己取（见下面「带 `-NextEngine` 时」那几条）；要离线打包就给一个直接放着清单所列文件的目录 |
 | 新引擎（`-NextEngine` / `-NextEngineManifest`） | 可选，两个一起给：新引擎的成品 `sdk-repo-windows-emulator-developer.zip` 和旁边的 `build-next-manifest.json`。ZIP 的大小和 SHA-256 要和清单一致；清单要是 `schema` 2（现在的 `build-next.ps1` 写的，旧的 schema 1 会被拒、要重新出一份），`upstream` 里要有 QEMU 和 gfxstream 的 40 位提交号；清单不能是对照构建（`stockOnly`），每一组都要回放过（`replayed`），补丁系列（目录、仓库、基线提交、补丁数、回放后的树）要和本仓库 `patches/series.json` 的 `next/` 组逐项一致；`emulator/` 这一层解到 `sdk\emulator\engine-next\`。标记文件 `modavd-engine.json` 的版本等于整包版本时是这一版新编的；小于整包版本时是沿用上一次的成品，`BASE.md` 新引擎版本表里要有那一行（编成品的版本和成品 SHA-256 都对得上），补丁系列变了不能沿用（要重编）；大于整包版本会被拒。发过新引擎以后每一版都要带（见下面），预检按上一版的 `BASE.md` 核对 |
 | 源码树（`EmuSrc`） | 编这个 SDK 的 AOSP 模拟器源码树。补丁从 `build-info.json` 记的提交导出，变了的源项目从这里 `git archive` |
 | 源码基准（`Baseline`） | 没变的源码归档直接复用，逐个核对 `config/mas30.SHA256SUMS.txt` 里冻结的哈希。可以用 mas30 Release 的源码包做：`ModAVD-37.2.10-mas30-sources.zip` 里那个文件夹的内容放进 `<Baseline>\source\`，仓库里的 `release/37.2.10-mas30.sources.SHA256SUMS.txt` 复制成 `<Baseline>\SHA256SUMS-sources.txt`（这个做法按代码推出，还没照着从头做过一遍） |
@@ -83,12 +83,12 @@ python -I tools/pubrel/release_tools.py launcher-check --apk <正式 APK> --laun
 pwsh -NoProfile -File tools/pubrel/collect-changelog.ps1 -Build 0.42 -Version 0.42.0 [-Note "更新前先把实例都关机" -NoteEn "Shut down the instances before updating"] [-MinAutoMas 5.9.0-beta.1]
 ```
 
-- 读五个仓库的 `changelog.d`：ModAVD 的发版克隆读 HEAD；管理器、截图库、输入法读各自 `upstream` 的 `release/<X>.<Y>` 头（路径取 `-ManagerRepo`、`-ExtrasRepo`、`-ImeRepo` 或本机配置，先 `git fetch upstream --tags`）；ModAVDKernelSU（`-KernelsuRepo`）只有 main，管理器 `upstream` 的 `release/<X>.<Y>` 头上 `internal/kernelsu/profile.go` 有任一模块钉的是这一版的 tag 时才算重发，读 tag `v<版本>`（还没打就读 `upstream/main` 头）。没有这条发版分支的组件算这一版没重新打包，不出条目；管理器、截图库在这个分支头上写的版本号（`internal/buildinfo/buildinfo.go`、`CMakeLists.txt`）不是这一版的，也算没重新打包（重新打包的组件取这一版的版本号）。输入法不写版本号，它只在重新打包时才有发版分支。
+- 读五个仓库的 `changelog.d`：ModAVD 的发版克隆读 HEAD；管理器、截图库、输入法读各自 `upstream` 的 `release/<X>.<Y>` 头（路径取 `-ManagerRepo`、`-ExtrasRepo`、`-ImeRepo` 或本机配置，先 `git fetch upstream --tags`）；ModAVDKernelSU（`-KernelsuRepo`）只有 main，管理器 `upstream` 的 `release/<X>.<Y>` 头上 `internal/kernelsu/profile.go` 有任一模块钉的是这一版的 tag 时才算重发，读 tag `v<版本>`（还没打就读 `upstream/main` 头）。没有这条发版分支的组件算这一版没重新打包，不出条目；管理器、截图库、宿主输入法在分支头上写的版本号（分别见 `internal/buildinfo/buildinfo.go`、`CMakeLists.txt`、`ime/AndroidManifest.xml`）与这一版不符时，也不出条目。
 - 「新加的」指这个提交有、上一版没有的文件。上一版按版本号找，不按提交的先后关系（[#277](https://github.com/ModAVD/ModAVD/issues/277)）：只认正好是 `vX.Y.Z` 的 tag（ModAVD 早期的 `v37.2.10-mas32` 这类、带后缀的都不算），取比这一版小的最大那个；输入法不知道版本号，取不在这个提交上的最大那个。发版提交只在 `release/<X>.<Y>` 上，只用 squash 合并时回不到 main，下一版从 main 切的分支走不到它的 tag，所以不能往回找最近的 tag。比选中的上一版大、又不在这个提交上的 tag（这一版已经从别的提交发过，或者已经有更新的版本）会报错停下，不会拿错的上一版去比。已经发过的文件改了中文那一行会报错：以后的改动另起一个文件；只补或改英文那一行可以（0.43 及以前发的文件只有中文，后来补了英文）。
 - 文件名里的类型就是分类：`feat` 新增，`fix` 修复，`change` 变更，`remove` 移除。中文条目是文件第一行，末尾补上加这个文件的 PR（合并提交标题末尾的编号），写成 `(#N)` 或 `(ModAVD/ModAVDManager#N)`；那一行自己以 issue 或 PR 编号结尾的就不补。英文条目是第二行，没写编号的补上和中文同一个编号。
 - 文件不合格（名字不对、不是正好两行、第一行没有中文或超过 60 字、第二行有中文或超过 120 个字符、有 `--`）会一次全报出来，回去改文件再跑。ModAVD 自己的 `changelog.d` 在 CI 的 `checks.py metadata` 里也查。
 - 每个仓库还会列出上一版以后没带说明文件的提交，过一眼有没有漏掉用户看得见的改动。
-- 某个说明文件这一版先不发（比如回归测出来没修好）：`-Hold <仓库>:<文件名>`（仓库是 ModAVD、ModAVDManager、ModAVDExtras、ModAVDHostIME、ModAVDKernelSU，可以给多个），汇总时跳过它，记进 `config/changelog.json` 旁边的 `changelog-held.json`；下一版汇总时它照旧算新加的。重跑不给 `-Hold` 就沿用记着的，`-Hold none` 清掉。
+- 某个说明文件这一版先不发（比如回归测出来没修好）：`-Hold <仓库>:<文件名>`（仓库是 ModAVD、ModAVDManager、ModAVDExtras、ModAVDHostIME、ModAVDKernelSU，可以给多个），汇总时跳过它，记进 `config/changelog.json` 旁边的 `changelog-held.json`；下一版汇总时它照旧算新加的。同版重跑不给 `-Hold` 就沿用手填名单；自动保留的文件另标在本版的 `_auto_modavd` 里，每次按本轮 `-KeepIncoming` 重算。收窄或撤掉它，已进包的说明就恢复，手填项不动。`-Hold none` 清掉本版名单，本轮也不自动保留。
 - 「说明」类用 `-Note` 手写，只写这一版要用户动手的事，每条 `-Note` 配一条英文 `-NoteEn`（顺序一样）；重新汇总时留着。`-MinAutoMas` 不给就沿用上一版的，`none` 表示没有要求；它只进第一行机读注释，公告正文不写。构建号是 `0.N.0` 的版本，`min_automas` 至少要 `5.9.0-beta.1`：AUTO-MAS 5.8.0 及以前开机前按 `Pkg.BuildId=mas-N` 查内测包版本，认不出 `0.N.0` 就拦住开机，低了汇总和预检都会停。
 - 写出来的是 `changelog.json` 最前面本版那一条，`{"version": "v0.42.0", "build": "0.42.0", "min_automas": "5.9.0-beta.1", "changes": {"修复": ["…"]}, "changes_en": {"Fixed": ["…"]}}`（0.41 及以前的条目是 `"build": 41` 这样的整数，照旧留着；0.43 及以前的条目没有 `changes_en`，也照旧留着，只有要发的这一版必须有），重跑会整条换掉。英文分类是 New、Changed、Fixed、Removed、Notes，和中文一一对应、条数一样。`changes_en` 不进机读注释。第一行机读注释从本版往前带 `changelog.json` 的条目，给 AUTO-MAS 跳版本时合并显示：最多 10 版，整行不超过 8000 字，放不下的旧版自动不带；只有本版一条就超过 8000 字时预检才停。
 
@@ -116,6 +116,10 @@ python -I tools/pubrel/release_tools.py notes-budget --build 0.42 --version 0.42
 pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version 0.42.0 -Sdk <SDK 根目录> -Manager <含 InstallerX 部署支持的 ModAVDManager-<版本>-win-x64.zip> -ImeApk <下载的 modavd-ime.apk> -InstallerApk <下载的 InstallerX-Revived-online-26.09.apk> -InstallerRepo <InstallerX-Revived 源码克隆> -ExtrasDll <下载的 modavd_extras.dll> -MumuShim <下载的 external_renderer_ipc.dll> -CommunityManager latest
 ```
 
+从 0.53.0 起，`release-chain.ps1` 默认另取 `-CommunityFlutter latest`；`release.ps1` 单独运行时要显式加这个参数。它与 `-CommunityManager latest` 可同时给，互不依赖。`latest` 用 `gh` 取 [ModAVD-FlutterUI](https://github.com/ModAVD/ModAVD-FlutterUI/releases) 最新的非草稿 Release（含预发布），不和整包对版本、不运行；也可给本地 `ModAVD-FlutterUI-<版本>-win-x64.zip`（本地按 `v<版本>` 记源码 tag），空串关闭。发布了 `SHA256SUMS.txt` 就必须同时取到和核过，没发布则自算 SHA-256。本地输入把校验表放在 ZIP 旁。实际 tag、ZIP、校验表和逐文件哈希进入复用指纹；预检和 `snapshot.json` 的 `own.community_flutter` 列出实取内容，组包和 `verify-zip` 复核。
+
+仅收 `ModAVD-FlutterUI(beta).exe`（原 `ModAVD.exe`）、`ui/flutter/` 和 `LICENSES/ModAVD-FlutterUI-NOTICE.txt`，不替换官方程序和 CLI。不管能不能用：不查字体许可、不查主程序名，也不核对运行文件的内容，ZIP 里只要有 `ModAVD.exe`、`NOTICE` 和 `ui/flutter/` 就整份带上，它自己的许可文本随 `ui/flutter/` 保留。只拒绝不安全的路径、大小写冲突和链接。取不到或核不过只警告，整项不带；已确定来源的文件若随后变化则须重新选取，不能沿用旧指纹。
+
 默认只生成本地产物和隐私报告，输出 `<TempRoot>\pubrel\0.42.0-v0.42.0`。
 
 管理器、输入法、截图库、执行桥源码和随包脚本都取公开仓库：管理器、输入法和截图库用各自 Release 的附件（管理器、截图库还没打 tag 时见下面一节），
@@ -130,7 +134,9 @@ pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version 0.42.0 -Sdk 
 pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.0] [-Sdk <SDK 根目录>] [-Note … -NoteEn …] [-Hold <仓库>:<文件名>] [-IssuesFile <清单片段.psd1>] [-KeepIncoming <主题,…>] [-Until <阶段>] [-DryRun]
 ```
 
-`-KeepIncoming` 原样传给 `release.ps1`：`incoming/` 里已经合进来、但这一版没收进补丁系列的主题（它改的那套引擎这次不重编），留在 `incoming/` 等下次重编。不给时组包遇到这种主题会停下。
+`-KeepIncoming` 原样传给 `release.ps1`：`incoming/` 里已经合进来、但这一版没收进补丁系列的主题（它改的那套引擎这次不重编），留在 `incoming/` 等下次重编。不给时组包遇到这种主题会停下。给了就先检查已有的发版 worktree；还没建时，取回上游更新后再检查准备从它建树的提交（`-NoFetch` 直接用本地记录），旧分支的工具不支持就停在预检，先同步 `tools/pubrel/` 的配套脚本再跑。
+
+只改了这些主题（可以带更新说明、文档和不进包的测试）的 PR，更新说明即使后来改过文件名也自动留到下一版。PR 正文用 `Refs ModAVD/ModAVD#编号` 指明的工单（也认行内的 `Refs` 和用逗号、顿号分开的多个完整编号）记成 `hold`，即使别的修复已经发了也不评论、不关，留着 `0-pending-release`，下一版再核。时间线上顺手提到的不算；要例外用 `-IssuesFile` 明确指定。
 
 按阶段做，前一步没过就停；照提示处理以后再跑同一条命令，做过的认出来跳过（状态在 `<WorkRoot>\chain-state.json`，默认 `<TempRoot>\rel-<版本>`；每一步都按 GitHub 和磁盘上的实际情况再核一遍）。`-Until <阶段>` 做完那一阶段就停。
 
@@ -140,11 +146,13 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.47 [-Version 0.47.
 | `merge-prep` | 等这些 PR 的检查过了，合并提交合（`gh pr merge --merge --match-head-commit`）；被权限或规则拦下就停，把命令交给人 |
 | `artifacts` | 每个这一版重发的组件出产物：管理器在发版分支头上本机 `build.ps1` + `mkzip`；截图库取那个提交的 `ci.yml`（`windows-libs` 产物，Linux、macOS 库的哈希从 posix 两个任务的日志取），要的任务没成功就 `gh run rerun --failed` 一次，还不行停下说是哪个任务（macOS 排不到编译机时可以 `-SkipExtrasAsset libmodavd_extras.dylib`，这一版不带它，清单写进 `SkipAssets`）；输入法用本机配置 `ImeKeyStore`、`ImeKeyAlias`、`ImeKeyPassFile` 调 `release-local.ps1 -SignOnly` 正式签名，没配就停。发版分支头上的 `release/<版本>.SHA256SUMS.txt` 和这次的产物不一样（或还没有）就在发版分支头上开 `release-files/<版本>` 写校验表和 `component-notes` 的说明、同步共享脚本，开 PR、等检查、合。之后只改了 `release/` 的提交，产物沿用 |
 | `changelog` | 在 `<WorkRoot>\ModAVD`（ModAVD 的 worktree，分支 `release-prep/<版本>`，从 upstream 的 `release/<X>.<Y>`，没有就从 main 头）跑 `collect-changelog.ps1`；输入法重签了就把哈希钉进 `config/components.SHA256SUMS.txt`；提交 |
-| `package` | 先核对桌面源码提交、APK 文件名和哈希；带新引擎、没给 `-KernelsuNextDir`、管理器钉的模块又还没公开发布时，取齐 KernelSU 三个文件（见「带 `-NextEngine` 时」）；再用这个 worktree 的 `release.ps1` 打包，输出 `<WorkRoot>\package\<构建>-v<版本>`。输入（worktree 里 `package/`、`bridge/`、`prefetch/`、`scripts/`、`tools/pubrel/` 的树、组件发版分支头和 tag、各产物和 SDK 的哈希、带没带新引擎和它成品 ZIP 与清单 JSON 的 SHA-256、给了或取到本地的三个 KernelSU 文件的哈希、`patches/series.json` 的 `next/` 组（目录、仓库、基线提交、补丁数、回放后的树）、经典引擎成品里有没有窗口程序 `fishtank.exe` 和它的实际 SHA-256、许可证包 `LICENSES\` 下所有文件的内容、源码基准的 `SHA256SUMS-sources.txt`、社区版管理器）记成指纹：没变就不重打，任何一项变了（比如组件发版分支上改了更新说明，或者换了新引擎的成品、改了它的补丁计划）就重打，后面跟着重拼。真要沿用旧包时，带新引擎的还会拿成品清单和当前 `patches/series.json` 的 `next/` 组再对一遍（和打包时同一个校验），对不上就不沿用、重打并说明原因。`-NextEngine` 和 `-NextEngineManifest` 只给一个、或给了的路径不在，在这里之前就停 |
-| `replay` | 本机配置 `SrcRoot` 下没有 remote 的源码仓库：经典三个（`qemu`、`gfxstream`、`crashpad`）新补丁目录从基准 `git am`，沿用的指上一版分支头；打 `v<版本>`；逐提交核树（对 `EmuSrc` 里编译时的提交）、最后的树、`Co-authored-by`、超过 100 MB 的文件。带新引擎时，按 `patches/series.json` 的 `next/` 组分别回放 goldfish 和 QEMU 11。补丁取自发版 worktree 的 `patches/next/`（组包只导出经典三组）。逐提交核树、核补丁数和最终的树后，才把对应的分支和标签指到回放头（见下文） |
-| `issues` | 带 `0-pending-release` 的 issue 逐个从时间线找修它的、已合的 PR（ModAVD 和四个组件仓库，标题以「发版」开头的不算），找不到就在新补丁目录的提交说明里找 `ModAVD/ModAVD#N`（`patches/next/*` 也扫，目录上一版就有时只扫新增的补丁）；都找不到就停，写进 `-IssuesFile`（`@{ Issues = @( @{ Issue = 431; Prs = @(); Kind = 'keep'; Note = '…' } ) }`）再跑。写发布清单 `<WorkRoot>\publish-<版本>.psd1` |
+| `package` | 先核对桌面源码提交、APK 文件名和哈希；带新引擎、没给 `-KernelsuNextDir`、管理器钉的模块又还没公开发布时，取齐管理器清单所列的 KernelSU 文件（见「带 `-NextEngine` 时」）；再用这个 worktree 的 `release.ps1` 打包，输出 `<WorkRoot>\package\<构建>-v<版本>`。输入（worktree 里 `package/`、`bridge/`、`prefetch/`、`scripts/`、`tools/pubrel/` 的树、组件发版分支头和 tag、各产物、SDK 的 `build-info.json` 和 `emulator/` 下所有文件的哈希、私有隐私规则文件的哈希、带没带新引擎和它成品 ZIP 与清单 JSON 的 SHA-256、给了或取到本地的清单内 KernelSU 文件的哈希、`patches/series.json` 的 `next/` 组（目录、仓库、基线提交、补丁数、回放后的树）、经典引擎成品里有没有窗口程序 `fishtank.exe` 和它的实际 SHA-256、许可证包 `LICENSES\` 下所有文件的内容、源码基准的 `SHA256SUMS-sources.txt`、社区版管理器）记成指纹：没变就不重打，任何一项变了（比如组件发版分支上改了更新说明，或者换了新引擎的成品、改了它的补丁计划）就重打，后面跟着重拼。续跑会核对本轮组包或发版提交留下的文件和 Git 状态，停下填占位符时允许编辑 `patches/BASE.md`。其他未提交改动会阻止沿用和重打。打包后补说明时，先核对本轮产物，再核对汇总提交；即使先停在 `-Until changelog`，续跑也会按新说明重打。真要沿用旧包时，带新引擎的还会拿成品清单和当前 `patches/series.json` 的 `next/` 组再对一遍（和打包时同一个校验），对不上就不沿用、重打并说明原因。`-NextEngine` 和 `-NextEngineManifest` 只给一个、或给了的路径不在，在这里之前就停 |
+| `replay` | 本机配置 `SrcRoot` 下没有 remote 的源码仓库：经典三个（`qemu`、`gfxstream`、`crashpad`）新补丁目录从基准 `git am`，沿用的指上一版分支头；打 `v<版本>`；逐提交核树（对 `EmuSrc` 里编译时的提交）、最后的树、`Co-authored-by`、超过 100 MB 的文件。带新引擎时，按 `patches/series.json` 的 `next/` 组分别回放 goldfish 和 QEMU 11。补丁取自发版 worktree 的 `patches/next/`（组包只导出经典三组）。两组都核补丁数、逐提交的树和最终树。QEMU 11 通过核对后才更新分支和标签（见下文） |
+| `issues` | 带 `0-pending-release` 的 issue 逐个从时间线找修它的、已合的 PR（ModAVD 和四个组件仓库，按来源和目标分支排除合到对应版本线的 `release-prep/<版本>`、`release-files/<版本>` 及后者的编号重试，也认旧版 `rel/<版本>`，不看标题），找不到就在新补丁目录的提交说明里找 `ModAVD/ModAVD#N`（`patches/next/*` 也扫，目录上一版就有时只扫新增的补丁）；都找不到就停，写进 `-IssuesFile`（`@{ Issues = @( @{ Issue = 431; Prs = @(); Kind = 'keep'; Note = '…' } ) }`）再跑。写发布清单 `<WorkRoot>\publish-<版本>.psd1` |
 | `release-commit` | 打包带出的改动（`manifests/`、收录的 `incoming/`）一个提交；补丁系列、`BASE.md`、`release/<版本>.*`（含 `release-pr.ps1` 生成的 `issues.json`）一个提交。`BASE.md` 里有「发布前填写」就停：在 worktree 里写好（不用提交）再跑，写过的不会被盖掉 |
 | `pr` | 推 `release-prep/<版本>` 到 fork（只快进），开 PR 进 `release/<X>.<Y>`（标签 `enhancement`），正文私有规则扫过才发；PR 号写进清单。开 PR 时不写 `Reviewed-Head`：回归过了加 `-ReviewedHead <PR 的头>` 再跑一次，它等于现在的头才写进清单（`ReviewedHead`）和正文；之后头变了（重打包、改了提交），再跑时旧的标记作废、正文里那一行换成一句作废说明，要按新包重新回归再标。PR 开着再跑只动这一行，正文里人写的不动 |
+
+同一版还没发布、经典引擎用不同提交重编时，更新 SDK（含 `build-info.json`）再跑原命令。发版链认出这一版旧的补丁目录，只撤回上一次候选实际写入的补丁和 `BASE.md`、`series.json` 差异，追加一个提交后按原发版分支的补丁记录重新导出。其他合入的改动、旧的已发目录和历史都不动；遇到同处手改、工作树不干净或已发布的构建就停，不能用这条路覆盖。新生成的补丁说明和许可证仍要核对、填好。
 
 不发 Release、不打 tag、不推 upstream；之后是回归、回归过了加 `-ReviewedHead` 再跑一次、合发版 PR、维护者跑发布脚本（`-PlanFile <WorkRoot>\publish-<版本>.psd1`）。
 
@@ -176,7 +184,7 @@ pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.45 -Apply   # �
 - 改完版本号以后的合 PR、组件产物和校验表、汇总、打包、发版 PR 由 `release-chain.ps1` 接着做（上一节），它第一步就跑这个脚本。组件 PR 照 ModAVD main 带上共享脚本（`scripts/privacy.py`、`repo_checks.py`、`test_repo_checks.py`，`release_tools.py chain-sync`），组件 CI 的「Shared scripts are ModAVD's」不会因为它们挂。再跑一次时，上次留下的 `release-prep/<版本>` 提交接着用，已经开着的 PR 不重开。
 - 判断逻辑在 `release_tools.py` 的 `chain-plan`（JSON）、改文件在 `chain-edit`，单测在 `test_release.py` 的 `ChainRelease`。
 
-预检（`release.ps1` 第一步）另外打一张组件版本表，给人看一眼：模拟器这一版的构建和上一版的、E:\aosp 这类源码树里停放的开发分支（本机配置 `AospParkBranches`，`@{ 'external/qemu' = 'mas/rel44'; ... }`）比上一版 `patches/series.json` 记的头多出的提交；每个组件这一版带的 tag、仓库最新的发布、`upstream/main` 上包里没有的提交和 `changelog.d`（有新提交却沿用旧版本的标出来）。只有版本号不合规才停：第二位的规矩、ModAVD 的 `v<版本>` 已经有了、组件带的比它仓库最新发布的旧、要新打的组件 tag 已经有了。
+预检（`release.ps1` 第一步）另外打一张组件版本表，给人看一眼：模拟器这一版的构建和上一版的、经典引擎各仓库比上一版构建清单多出的提交（重编看 SDK 快照里的实际提交；沿用时才看本机配置 `AospParkBranches` 的停放分支，提醒是否有改动值得重编）；每个组件这一版带的 tag、仓库最新的发布、`upstream/main` 上包里没有的提交和 `changelog.d`（有新提交却沿用旧版本的标出来）。只有版本号不合规才停：第二位的规矩、ModAVD 的 `v<版本>` 已经有了、组件带的比它仓库最新发布的旧、要新打的组件 tag 已经有了。
 
 ### 组件还没打 tag 时
 
@@ -197,13 +205,13 @@ pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.45 -Apply   # �
 
 经典引擎仍在启用 KernelSU 时在线下载可选模块。整包只在 `snapshot.json` 的 `own.kernelsu` 记录这个模块的钉值和源码提交。
 
-带 `-NextEngine` 时，每个整包都把 `ksuinit`、`ksud`、`kernelsu.ko` 放进 `sdk\emulator\engine-next\kernelsu\<版本>\<KMI>\`（目前是 `3.3.2\android16-6.12`）。管理器在开机前校验，不联网取这三个文件。
+带 `-NextEngine` 时，每个整包都把 `ksuinit`、`ksud`、`kernelsu.ko` 放进 `sdk\emulator\engine-next\kernelsu\<版本>\<KMI>\`（目前是 `3.3.2\android16-6.12`）。管理器在开机前校验这三个文件。只有管理器清单还列了 `manager.apk` 时，整包才在同一目录附带官方 KernelSU 管理应用。该应用只在用户打开「允许给应用 root」时校验并装进实例，不联网下载。
 
-- 预检和组包按管理器 ZIP 对应的提交，用 `git show` 读 `WindowsX64API37Profile`。只解析字面量和 `nextURL + "…"` 这类表达式，无需执行检出里的代码，也不用另存一份哈希。清单写法或文件列表认不出来就停。
-- 两个 PowerShell 入口都收 `-KernelsuNextDir`，目录下直接放上面三个同名文件，给了就不联网取这三份。不给目录时，`release.ps1` 按各自的 `DownloadURL` 把缺的文件下载到 `<OutputRoot>\kernelsu-next-cache\<SHA-256>\`。每次使用都核大小和 SHA-256，本地文件或缓存不对就停，缓存损坏时先移走出错的文件再试。
-- 管理器钉的模块是这一版才发的 ModAVDKernelSU tag 时，它的 Release 要到「发」才公开，打包时那个地址还取不到。`release-chain.ps1` 在 `package` 这一步自己取齐三个文件，放进 `<WorkRoot>\artifacts\kernelsu-next-<模块哈希前 12 位>\`，当成 `-KernelsuNextDir` 用：这个 tag 已经有草稿就取草稿的附件；没有就取 ModAVDKernelSU main 上那个提交手动触发的 `build-ksu-lkm.yml`（产物 `verified-ksu-lkm-a17-api37-6.12`，`targets.json` 钉了的目标才出），没有带这个产物的运行就触发一次、等它跑完（试跑不触发，停下说明）；`ksuinit`、`ksud` 取上游的 Release。三个文件的大小和 SHA-256 都和管理器的清单一致才用，对不上就停。模块已经公开发布、或者管理器用的还是上游模块时不走这一段。直接跑 `release.ps1` 遇到这种情况，要自己用 `-KernelsuNextDir` 给：模块的附件名是 `a17-api37-6.12_kernelsu-v3.3.2_kernelsu.ko`，改名成 `kernelsu.ko`，和上游两个程序放在一起。
+- 预检和组包按管理器 ZIP 对应的提交，用 `git show` 读 `WindowsX64API37Profile`。只解析字面量和 `nextURL + "…"` 这类表达式，无需执行检出里的代码，也不用另存一份哈希。只接受上述三件（如管理器 v0.52.0）或加上 `manager.apk` 的四件清单；未知项、重复项或角色不符就停。先更新发版工具，再更新管理器，旧工具不认识第四件。
+- 两个 PowerShell 入口都收 `-KernelsuNextDir`，目录下直接放清单里的同名文件，给了就不联网取。发版链先检查三件共用文件；选定管理器 ZIP 后，按对应清单核齐。清单没列的 APK 即使在目录里，也不计入指纹、不打进包。不给目录时，`release.ps1` 按各自的 `DownloadURL` 把缺的文件下载到 `<OutputRoot>\kernelsu-next-cache\<SHA-256>\`。每次使用都核大小和 SHA-256，本地文件或缓存不对就停，缓存损坏时先移走出错的文件再试。
+- 管理器钉的模块是这一版才发的 ModAVDKernelSU tag 时，它的 Release 要到「发」才公开，打包时那个地址还取不到。`release-chain.ps1` 在 `package` 这一步自己取齐清单内的文件，放进 `<WorkRoot>\artifacts\kernelsu-next-<模块哈希前 12 位>\`，当成 `-KernelsuNextDir` 用：这个 tag 已经有草稿就取草稿的附件；没有就取 ModAVDKernelSU main 上那个提交手动触发的 `build-ksu-lkm.yml`（产物 `verified-ksu-lkm-a17-api37-6.12`，`targets.json` 钉了的目标才出），没有带这个产物的运行就触发一次、等它跑完（试跑不触发，停下说明）；`ksuinit`、`ksud` 和清单列出时的 `manager.apk` 取上游的 Release。清单内所有文件的大小和 SHA-256 都和管理器的清单一致才用，对不上就停。模块已经公开发布、或者管理器用的还是上游模块时不走这一段。直接跑 `release.ps1` 遇到这种情况，要自己用 `-KernelsuNextDir` 给：模块的附件名是 `a17-api37-6.12_kernelsu-v3.3.2_kernelsu.ko`，改名成 `kernelsu.ko`，和上游两个程序放在一起；仅在清单列出时，把官方管理应用改名为 `manager.apk` 放在同一目录。
 - `own.kernelsu_next` 记 `version`、`kmi`、`directory` 和按包内文件名索引的 `files`。每个文件都记 `name`、`size`、`sha256`、`repo`、`tag`、`asset`、`url`，本地提供时也记清单里的出处。自编模块另记 `own.kernelsu_next_module`。两个 ModAVDKernelSU 模块各按自己的 tag 核对 `-KernelsuRepo` 的提交和钉值，整包版本的标签还没打时取 `upstream/main` 头的 `targets.json`。发布清单的 `Components.kernelsu` 只能写一个版本，取两个 ModAVDKernelSU 版本里较新的一个。
-- 组包把 `config/notice-kernelsu-next.*` 加进两份 NOTICE，出处也写入 `SOURCES.txt`。[KernelSU v3.3.2](https://github.com/tiann/KernelSU/blob/v3.3.2/docs/README.md#license) 的模块用 GPL-2.0-only，两个程序用 GPL-3.0-or-later。`LICENSES/GPL-3.0.txt` 沿用审核过的许可证包，里面缺 `LICENSES/GPL-2.0-only.txt` 时从记下的 ModAVDKernelSU 提交取（模块仍用上游版时按经典钉值找提交）。两份全文都按 LF 换行核 SHA-256。出处列上游标签，自编模块另列 ModAVDKernelSU 标签和 `patches/`。组包和 `verify-zip` 都按管理器提交复核包内文件，检查两份 NOTICE 和许可证全文，ZIP 再和组包目录逐文件核对。发版链沿用带新引擎的旧包时也会重跑 `verify-zip`。
+- 组包把 `config/notice-kernelsu-next.*` 加进两份 NOTICE。只有清单包含 APK 时，才追加 `config/notice-kernelsu-manager.*`。`SOURCES.txt` 也只列随包文件的出处。[KernelSU v3.3.2](https://github.com/tiann/KernelSU/blob/v3.3.2/docs/README.md#license) 的模块用 GPL-2.0-only，两个程序和官方管理应用用 GPL-3.0-or-later。`LICENSES/GPL-3.0.txt` 沿用审核过的许可证包，里面缺 `LICENSES/GPL-2.0-only.txt` 时从记下的 ModAVDKernelSU 提交取（模块仍用上游版时按经典钉值找提交）。两份全文都按 LF 换行核 SHA-256。出处列上游标签，自编模块另列 ModAVDKernelSU 标签和 `patches/`。组包和 `verify-zip` 都按管理器提交复核包内文件，检查两份 NOTICE 和许可证全文，ZIP 再和组包目录逐文件核对。发版链沿用带新引擎的旧包时也会重跑 `verify-zip`。
 
 | 参数 | 用途 |
 | --- | --- |
@@ -211,7 +219,7 @@ pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.45 -Apply   # �
 | `-NextEngine` / `-NextEngineManifest` | 可选的新引擎成品 ZIP 和它的构建清单 JSON（`build-next-manifest.json`），两个一起给或者都不给，给了的路径必须存在。给了就核对大小、SHA-256、清单是 `schema` 2、`upstream` 里 QEMU 和 gfxstream 的提交号、没有 `android.exe`、不是对照构建（`stockOnly`）、每组都回放过（`replayed`）、补丁系列和本仓库 `patches/series.json` 的 `next/` 组一致、标记文件的版本和哈希（版本等于整包版本是新编的；小于整包版本是沿用，要能在 `BASE.md` 新引擎版本表里找到编成品的版本和成品 SHA-256，补丁系列变了不能沿用；大于整包版本被拒），放进 `sdk\emulator\engine-next\`，并在清单里记下版本、基线提交、上游提交和补丁系列。发过新引擎以后每一版都要带：预检看到上一版 `BASE.md` 的新引擎版本表里有行、这一版却没给，就报错停下（增量更新按文件清单走，不带会删掉用户电脑上的新引擎），没有跳过的开关 |
 | `-Version` | 公开版本号 `X.Y.Z`，要比 `changelog.json` 里已有的都新；不给就按上一版算（见「版本号」）。输出目录 `<构建号>-v<版本>`（`0.42.0-v0.42.0`、`mas40-v0.41.0`）。给了就不再用 `-Patch` |
 | `-MinorReason` | 可选，进第二位的理由（Python 用 `--minor-reason`）。只含空白视为没给。打包时打印理由并写进 `snapshot.json` 的 `minor_reason`，发布说明不变。发版链重跑时沿用相同的理由，改了理由会重新打包 |
-| `-KernelsuNextDir` | 带 `-NextEngine` 时可给，目录下直接放 `ksuinit`、`ksud`、`kernelsu.ko`，供离线组包 |
+| `-KernelsuNextDir` | 带 `-NextEngine` 时可给，目录下直接放 `ksuinit`、`ksud`、`kernelsu.ko` 和清单列出时的 `manager.apk`，供离线组包 |
 | `-KernelsuRepo` | ModAVDKernelSU 的克隆（`KernelsuRepo`）；管理器带 KernelSU 钉值时要有，先 `git fetch upstream --tags` |
 | `-Patch` | 只给 `masN` 的旧构建用（0.40 及以前的旧规矩）：默认 0，只重新打包时加一，版本变成 `0.<N>.<P>`，输出目录 `<构建号>-pP` |
 | `-Changelog` | 默认 `config/changelog.json`；试运行时指向临时副本 |
@@ -247,7 +255,7 @@ pwsh -NoProfile -File tools/pubrel/release-pr.ps1 -PlanFile <清单.psd1> -BodyF
 ```
 
 - `release/<版本>.issues.json`：`{"version": "0.42.0", "manager": "0.42.0", "components": {"extras": "0.42.0", "ime": "1.0.0", "kernelsu": "0.42.0"}, "issues": [{"issue": 103, "prs": ["ModAVDManager#54"], "kind": "close", "note": ""}]}`。`components` 来自清单的 `Components = @{ extras = '…'; ime = '…'; kernelsu = '…' }`：这一版带的其它组件的版本（沿用的也写旧版本），修 ModAVDExtras、ModAVDHostIME、ModAVDKernelSU 的 issue 要靠它核。
-  `prs` 写「仓库#号」或「仓库@提交」，模拟器源码补丁没有 PR 就留空、在 `note` 写是哪个补丁；`kind` 是 `close`（关掉、附发布链接）、`comment`（已经关了，补一条「已随发布」）、`keep`（`note` 当评论发、不关）。带 `0-pending-release` 的 issue 都要写进来。格式由 `release_ci.py` 的 `load_issues` 核对，写错了生成时就报。
+  `prs` 写「仓库#号」或「仓库@提交」，模拟器源码补丁没有 PR 就留空、在 `note` 写是哪个补丁；`kind` 是 `close`（关掉、附发布链接）、`comment`（已经关了，补一条「已随发布」）、`keep`（评论、不关、去掉待发标签）、`hold`（不评论、不关、保留待发标签）。带 `0-pending-release` 的 issue 都要写进来。格式由 `release_ci.py` 的 `load_issues` 核对，写错了生成时就报。
 - PR 正文里单独一行 `Reviewed-Head: <40 位提交>`，正好一行，写审过的那个头。审过以后 PR 又进了提交，就重新审、重新写这一行。
 
 两个 workflow（核对逻辑都在 `release_ci.py`，单测 `test_release_ci.py` 在 `check.yml` 里跑）：

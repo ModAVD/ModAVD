@@ -9,7 +9,7 @@ param(
     # build-next-manifest.json next to it. Both or neither; without them the package has no engine-next.
     [string]$NextEngine,
     [string]$NextEngineManifest,
-    # Offline source of ksuinit, ksud and kernelsu.ko for the new engine. Otherwise cache by SHA-256 under OutputRoot.
+    # Offline source of ksuinit, ksud, kernelsu.ko and, when declared, manager.apk. Otherwise cache by SHA-256 under OutputRoot.
     [string]$KernelsuNextDir,
     [ValidateRange(0, 999)][int]$Patch = 0,
     # public version X.Y.Z, counted on its own since 0.41 (the build is only recorded next to it); with it -Patch is
@@ -75,6 +75,10 @@ param(
     # and use it; when there is none, the download fails or the check fails, warn and build without it.
     # Not given: the package has no community manager, as before.
     [string]$CommunityManager = '',
+    # Independent of NuxtUI: latest, a local FlutterUI ZIP with optional SHA256SUMS.txt, or '' to omit.
+    [string]$CommunityFlutter = '',
+    # Internal: release-chain.ps1 has already resolved and fingerprinted this exact input.
+    [string]$FlutterPin = '',
     [string]$Changelog = (Join-Path $PSScriptRoot 'config\changelog.json'),
     [string]$Snapshot,
     # privacy-private-rules.json, kept outside this repository (PrivateRules, else MODAVD_PRIVATE_RULES): the release
@@ -150,7 +154,7 @@ $ManagerRepo = Use-Local ManagerRepo $ManagerRepo '-ManagerRepo'
 $ImeRepo = Use-Local ImeRepo $ImeRepo '-ImeRepo' -Optional:(-not $ImeApk)
 $ExtrasRepo = Use-Local ExtrasRepo $ExtrasRepo '-ExtrasRepo' -Optional:(-not $ExtrasDll)
 $KernelsuRepo = Use-Local KernelsuRepo $KernelsuRepo '-KernelsuRepo' -Optional
-# E:\aosp 各源码仓库停放的开发分支（本机配置 AospParkBranches）：预检的版本表列出它们比上一版多的提交
+# 预检按 SDK 快照列这次重编相对上一版的提交；沿用旧构建时才比较本机配置 AospParkBranches 里的停放分支
 $parks = Use-Local AospParkBranches $null '' -Optional
 $parkArgs = @(if ($parks) { '--emu-src'; $EmuSrc; foreach ($k in @($parks.Keys)) { '--aosp-park'; "$k=$($parks[$k])" } })
 if (-not $Repository) { $Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
@@ -245,6 +249,12 @@ if ($KernelsuRepo) { $componentArgs += @('--kernelsu-repo', $KernelsuRepo) }
 # 社区版管理器（可选）：preflight 和 assemble 都经 public_sources 核它；latest = 现取它最新的 Release，取不到只警告
 if ($CommunityManager -eq 'latest') { $CommunityManager = Get-LatestCommunityManager }
 if ($CommunityManager) { $componentArgs += @('--community-manager', $CommunityManager) }
+if ($CommunityFlutter -and -not $FlutterPin) {
+    $selected = & (Join-Path $PSScriptRoot 'select-flutter.ps1') -Source $CommunityFlutter -Python $Python -Root $root
+    if ($selected) { $CommunityFlutter = $selected.path; $FlutterPin = $selected.pin }
+    else { $CommunityFlutter = '' }
+}
+if ($CommunityFlutter) { $componentArgs += @('--community-flutter', $CommunityFlutter, '--flutter-pin', $FlutterPin) }
 # 还没打 tag 的管理器、截图库取各自仓库 upstream 的发版分支头（release_tools.py 的 component_ref）
 $public = @('--repository', $Repository, '--manager', $Manager, '--manager-repo', $ManagerRepo,
     '--release-branch', $releaseBranch) + $protectArgs

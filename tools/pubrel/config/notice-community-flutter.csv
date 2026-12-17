@@ -1,0 +1,2 @@
+External Library Name,Link to License,License Name,Binaries using the license,URL,ModAVD note
+ModAVD-FlutterUI community manager {{FLUTTER_TAG}} (ModAVD-FlutterUI(beta).exe),https://www.gnu.org/licenses/agpl-3.0.html,AGPL-3.0-or-later,{{FLUTTER_FILES}},https://github.com/ModAVD/ModAVD-FlutterUI/tree/{{FLUTTER_TAG}},"Community maintained, unofficial; renamed ModAVD.exe. See LICENSES\ModAVD-FlutterUI-NOTICE.txt. Flutter (BSD-3-Clause), fonts and third-party licenses: ui/flutter/data/flutter_assets/NOTICES.Z."
