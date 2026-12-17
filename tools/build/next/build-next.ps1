@@ -479,11 +479,10 @@ function Get-NextBaseCommit {
     return $engine[0].Base
 }
 
-# 新引擎用到的上游项目在源码树里的提交。路径表只有上面 $UpstreamProjects 一处；目录不存在或读不到
-# 提交时点名是哪一项，构建失败。
+# 回放过的项目用补丁组的公开基线；groups 另记这次回放的实际头和树。
 function Get-UpstreamCommits {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$SourceRoot)
+    param([Parameter(Mandatory)][string]$SourceRoot, [object[]]$Groups = @())
     $result = [Collections.Generic.List[object]]::new()
     foreach ($project in $UpstreamProjects) {
         $dir = Join-Path $SourceRoot ($project.Path -replace '/', [IO.Path]::DirectorySeparatorChar)
@@ -497,6 +496,15 @@ function Get-UpstreamCommits {
         }
         if ($commit -notmatch '^[0-9a-f]{40}$') {
             throw "Upstream project $($project.Name) in ${dir} has no 40-hex HEAD commit: '$commit'"
+        }
+        $patches = @($Groups | Where-Object { $_.Repo -ceq $project.Path })
+        if ($patches.Count -gt 1) { throw "Multiple next/ patch groups for $($project.Path)" }
+        if ($patches.Count) {
+            $group = $patches[0]
+            if ($commit -cne $group.Head) {
+                throw "HEAD changed after replay of $($group.Dir): $commit, expected $($group.Head)"
+            }
+            $commit = $group.Base
         }
         $result.Add([ordered]@{ name = $project.Name; path = $project.Path; commit = $commit })
     }
@@ -1157,7 +1165,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     $groups = @(Invoke-PatchReplay -SourceRoot $source -SeriesFile $SeriesFile -PatchesRoot $PatchesRoot -StockOnly:$StockOnly)
     $baseCommit = Get-NextBaseCommit $groups
     Write-Host "  goldfish base commit (for modavd-engine.json): $baseCommit"
-    $upstreamCommits = @(Get-UpstreamCommits $source)
+    $upstreamCommits = @(Get-UpstreamCommits $source -Groups $groups)
     foreach ($upstream in $upstreamCommits) { Write-Host "  upstream $($upstream.name) ($($upstream.path)): $($upstream.commit)" }
 
     $oldEnv = @{

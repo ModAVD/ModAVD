@@ -1144,8 +1144,7 @@ function Invoke-ReplayNextGoldfish {
     $sources
 }
 
-# QEMU 11 没有 ModAVD 补丁：核对整包清单（没有就问构建清单）里 qemu 的提交在 <SrcRoot>\qemu11 这个没有 remote 的
-# 完整克隆里，建 next/release/<0.N> 和标签 next-v<版本> 指向它。提交不在就停下，说清要先取进来。
+# QEMU 11：先核公开基线，若有 next/qemu 组则从基线回放并核最终树，再建立发版标签。
 function Invoke-ReplayNextQemu([bool]$FirstNext) {
     $r = Join-Path $SrcRoot 'qemu11'
     if (-not (Test-Path -LiteralPath $r -PathType Container)) { Stop-Chain "没有 $r：SrcRoot 下要放没有 remote 的完整克隆 qemu11\" }
@@ -1170,12 +1169,39 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
         $prevHead = "$(Try-Git $r rev-parse --verify --quiet "refs/heads/$prevNextBranch^{commit}")".Trim()
         if (-not $prevHead) { Stop-Chain "$r 没有上一版的 $prevNextBranch（上一版发过新引擎）：先把它准备好" }
     }
+    $declared = Get-Content -LiteralPath (Join-Path $Wt 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json
+    $groups = @($declared | Where-Object { $_.dir -clike 'next/qemu/*' })
+    if ($groups.Count -gt 1) { Stop-Chain '发现多个 next/qemu 补丁组' }
+    $patches = @()
+    $group = $null
+    if ($groups.Count) {
+        $group = $groups[0]
+        if ($group.dir -cnotmatch '^next/qemu/[A-Za-z0-9][A-Za-z0-9_.-]*$' -or
+            $group.repo -cne 'third_party/qemu' -or $group.base -cne $commit -or
+            $group.tree -cnotmatch '^[0-9a-f]{40}$') {
+            Stop-Chain 'next/qemu 与 QEMU 的仓库、公开基线或最终树不匹配'
+        }
+        $patches = @(Get-ChildItem -LiteralPath (Get-PatchExport $group.dir) -Filter *.patch -File |
+                     Sort-Object Name)
+        if ($patches.Count -lt 1 -or $patches.Count -ne $group.count) {
+            Stop-Chain "QEMU 11：补丁数量和 $($group.dir) 不匹配"
+        }
+    }
     Invoke-Git $r checkout -q -B $NextReleaseBranch $commit | Out-Null
+    if ($group) {
+        foreach ($patch in $patches) {
+            Invoke-Git $r am --keep-cr $patch.FullName | Out-Null
+        }
+        $tree = "$(Invoke-Git $r rev-parse 'HEAD^{tree}')".Trim()
+        if ($tree -cne $group.tree) { Stop-Chain "QEMU 11：回放后的树 $tree 不匹配 $($group.tree)" }
+    }
+    $head = "$(Invoke-Git $r rev-parse HEAD)".Trim()
     Invoke-Git $r tag -f $NextTag $NextReleaseBranch | Out-Null
-    Ok "qemu11：$NextReleaseBranch = $($commit.Substring(0, 12))，$NextTag"
-    $entry = [ordered]@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = ''; Head = $commit; Prev = $prevHead }
+    Ok "qemu11：$NextReleaseBranch = $($head.Substring(0, 12))，$NextTag"
+    $entry = [ordered]@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = [string]$group.dir; Head = $head; Prev = $prevHead }
     if ($FirstNext) { $entry.New = $true }
-    $entry.Upstream = $true; $entry.Branch = $NextReleaseBranch; $entry.Tag = $NextTag
+    if (-not $group) { $entry.Upstream = $true }
+    $entry.Branch = $NextReleaseBranch; $entry.Tag = $NextTag
     if (-not $FirstNext) { $entry.PrevBranch = $prevNextBranch }
     $entry
 }
