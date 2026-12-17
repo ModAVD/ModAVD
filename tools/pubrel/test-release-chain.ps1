@@ -29,6 +29,33 @@ function Check-Throws([scriptblock]$block, [string]$pattern, [string]$what) {
     catch { Check ("$_" -match $pattern) "$what ($($_.Exception.Message.Split([Environment]::NewLine)[0]))" }
 }
 
+# Exercise the local fallback with synthetic files and never use the host's config.
+Write-Host '== optional Next bridge local pair'
+$config = Join-Path $OwnRoot 'next-bridge.psd1'
+$bridge = [IO.Path]::GetFullPath((Join-Path $OwnRoot 'bridge.so'))
+$gate = [IO.Path]::GetFullPath((Join-Path $OwnRoot 'gate.so'))
+[IO.File]::WriteAllText($bridge, 'synthetic bridge')
+[IO.File]::WriteAllText($gate, 'synthetic gate')
+$originalConfig = $env:MODAVD_TOOLS_CONFIG
+try {
+    $env:MODAVD_TOOLS_CONFIG = $config
+    [IO.File]::WriteAllText($config, "@{ NextBridgeSo = '$($bridge.Replace("'", "''"))'; NextGateSo = '$($gate.Replace("'", "''"))' }")
+    . (Join-Path $PSScriptRoot '..\local.ps1')
+    $pair = @(Resolve-NextBridgePair 'engine.zip' '' '')
+    Check ($pair.Count -eq 2 -and $pair[0] -ceq $bridge -and $pair[1] -ceq $gate) 'Next bridge: engine with no arguments loads both local files in order'
+    Check (@(Resolve-NextBridgePair '' '' '').Count -eq 0) 'Next bridge: no engine ignores the configured pair'
+    Check-Throws { Resolve-NextBridgePair 'engine.zip' $bridge '' } 'NextBridgeSo.*NextGateSo.*NextEngine' 'Next bridge: explicit half does not borrow from local config'
+
+    foreach ($entry in @{ NextBridgeSo = $bridge; NextGateSo = $gate }.GetEnumerator()) {
+        [IO.File]::WriteAllText($config, "@{ $($entry.Key) = '$($entry.Value.Replace("'", "''"))' }")
+        . (Join-Path $PSScriptRoot '..\local.ps1')
+        Check-Throws { Resolve-NextBridgePair 'engine.zip' '' '' } 'NextBridgeSo.*NextGateSo.*NextEngine' "Next bridge: local $($entry.Key) alone is rejected"
+    }
+} finally {
+    $env:MODAVD_TOOLS_CONFIG = $originalConfig
+}
+
+
 # ---- 从 release-chain.ps1 取出要测的函数（汇总和组包的主流程另取）
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
