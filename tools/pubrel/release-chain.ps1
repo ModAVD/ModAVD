@@ -994,6 +994,10 @@ function Restore-PackageDirs($pk) {
     Ok '还原了 release.ps1 留下的 manifests/、incoming/ 中途产物，打包作废重打'
     $true
 }
+function Stop-PackageHeadMismatch {
+    $head = Invoke-Git $Wt rev-parse HEAD
+    Stop-Chain "$Wt 工作树干净，但 HEAD $head 和记录的打包状态不符。上次可能已提交补丁撤回、尚未保存状态；请先核对 git log 和本轮状态文件，不要把这个提交当成未提交改动清理。"
+}
 function Invoke-Package($files) {
     # 不能把别人改的 manifests/ 或 incoming/ 当成上次的产物还原。
     $pk = $State.stages.package
@@ -1001,11 +1005,8 @@ function Invoke-Package($files) {
     # 判断不了就不动，下面连同别的改动一起报出来。
     Restore-PackageDirs $pk | Out-Null
     if (-not (Test-PackageWorktree $pk)) {
-        $status = @(Invoke-Git $Wt status --porcelain)
-        if (-not $status) {
-            $head = Invoke-Git $Wt rev-parse HEAD
-            Stop-Chain "$Wt 工作树干净，但 HEAD $head 和记录的打包状态不符。上次可能已提交补丁撤回、尚未保存状态；请先核对 git log 和本轮状态文件，不要把这个提交当成未提交改动清理。"
-        }
+        $status = @(Invoke-Git $Wt status --porcelain --untracked-files=all)
+        if (-not $status) { Stop-PackageHeadMismatch }
         Stop-Chain "$Wt 有没提交的改动，要重打包先提交或还原：$($status -join '；')；如果只是 release.ps1 留下的 manifests/、incoming/，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming"
     }
     $previous = $pk.data
@@ -1839,6 +1840,7 @@ try {
     if ($pk -and $pk.data -and $pk.data.worktree -and -not (Test-PackageWorktree $pk)) {
         Restore-PackageDirs $pk | Out-Null
         if (-not (Test-PackageWorktree $pk)) {
+            if (-not (Invoke-Git $Wt status --porcelain --untracked-files=all)) { Stop-PackageHeadMismatch }
             Stop-Chain "$Wt 在汇总前有未核对的改动，核对后再跑；如果只是 release.ps1 留下的 manifests/、incoming/ 中途产物，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming 还原"
         }
     }

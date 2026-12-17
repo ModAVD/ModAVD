@@ -60,7 +60,7 @@ try {
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
-$wanted = @('Invoke-Components', 'Invoke-Package', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
+$wanted = @('Invoke-Components', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
     'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
@@ -578,6 +578,7 @@ Write-Host '== Repackage after automatic changelog commits'
     $PwshExe = {
         switch (Split-Path $args[2] -Leaf) {
             'collect-changelog.ps1' {
+                if ($calls.mustNotCollect) { throw 'collector must not run with an unverified HEAD' }
                 & python -I -X utf8 $collector changelog-collect --build $Build --version $Version --repository $Wt `
                     --changelog $changelog --min-automas 5.9.0-beta.1 --note $args[$args.IndexOf('-Note') + 1] --note-en $args[$args.IndexOf('-NoteEn') + 1]
                 if ($LASTEXITCODE) { throw 'changelog-collect failed' }
@@ -596,6 +597,21 @@ Write-Host '== Repackage after automatic changelog commits'
             default { throw "unexpected command: $($args[2])" }
         }
     }
+    # 正常续跑从第 4 步核已保存的打包摘要；模拟撤回补丁已经提交、但新摘要还没写盘。
+    $export = Add-Commit $Wt 'patches/synthetic.patch' 'candidate' 'export candidate patch'
+    $State = @{ stages = @{} }
+    Done 'package' @{ fingerprint = 'previous'; output = $Output; worktree = (Get-PackageWorktreeKey $false $export) }
+    $stateHash = Sha $StatePath
+    Invoke-Git $Wt revert --no-edit $export | Out-Null
+    $withdrawn = Invoke-Git $Wt rev-parse HEAD
+    $calls.mustNotCollect = $true
+    Check-Throws { Run-To package '一' } "工作树干净.*HEAD $withdrawn.*记录的打包状态不符.*核对 git log 和本轮状态文件" 'resume at changelog reports the clean committed withdrawal, not dirty leftovers'
+    Check ($script:CurrentStage -ceq 'changelog' -and $calls.packages -eq 0 -and
+        (Invoke-Git $Wt rev-parse HEAD) -ceq $withdrawn -and -not (Invoke-Git $Wt status --porcelain) -and
+        (Sha $StatePath) -ceq $stateHash) 'resume stop does not collect, repackage, change HEAD or rewrite saved state'
+    $calls.mustNotCollect = $false
+    Remove-Item -LiteralPath $StatePath
+
     Run-To package '一'
     $first = Read-Package
     Check ($calls.packages -eq 1 -and $first.data.worktree -and (Test-PackageWorktree $first)) 'package records manifest and staged deletion'

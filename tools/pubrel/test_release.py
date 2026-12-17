@@ -5324,6 +5324,75 @@ Invoke-Git $Wt add -- tools/example
         self.assertNotIn(squash("停在「preflight」"), out, out)
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
+    def test_chain_resume_reports_committed_withdrawal_at_changelog(self):
+        root = self.folder()
+        repos = self.repos(root)
+        fake = root / "bin"
+        fake.mkdir()
+        # Only the read-only PR listing is expected; never invoke the host's gh.
+        (fake / "gh.cmd").write_text('@echo off\nif not "%~1 %~2"=="pr list" exit /b 91\necho []\n', encoding="ascii")
+        for repo in repos.values():
+            release.git(repo, "remote", "add", "origin", "https://github.com/test-fork/synthetic.git")
+        env = {**self.chain_env(root), "PATH": str(fake) + os.pathsep + os.environ["PATH"], "GIT_ALLOW_PROTOCOL": "file"}
+
+        launcher, apk = root / "launcher", root / "com.modavd.applist_2.apk"
+        apk.write_bytes(b"synthetic launcher")
+        self.commit_files(launcher, {
+            "launcher/AndroidManifest.xml": (
+                b'<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.modavd.applist" '
+                b'android:versionCode="2" android:versionName="1.1.0"/>'),
+            "launcher/src/com/modavd/applist/MainActivity.java": b"class MainActivity {}\n",
+            "release/1.1.0.SHA256SUMS.txt": ReleaseChecks.sums_line(apk.name, apk.read_bytes()).encode(),
+        })
+        pin = dict(version="1.1.0", version_code=2, commit=release.git(launcher, "rev-parse", "HEAD"))
+        repo, work = root / "modavd", root / "work"
+        guard = b"New-Item -ItemType File -Path (Join-Path $PSScriptRoot unexpected-stage) | Out-Null\nexit 92\n"
+        self.commit_files(repo, {
+            ".gitignore": b"__pycache__/\n",
+            "tools/pubrel/release_tools.py": (HERE / "release_tools.py").read_bytes(),
+            "scripts/checks.py": (HERE.parents[1] / "scripts/checks.py").read_bytes(),
+            "scripts/launcher_compat.py": (HERE.parents[1] / "scripts/launcher_compat.py").read_bytes(),
+            "tools/pubrel/config/launcher.json": json.dumps(pin).encode(),
+            "tools/pubrel/config/components.SHA256SUMS.txt":
+                ReleaseChecks.sums_line("components/" + apk.name, apk.read_bytes()).encode(),
+            "tools/pubrel/collect-changelog.ps1": guard,
+            "tools/pubrel/release.ps1": guard,
+        }, "v0.44.0")
+        release.git(repo, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
+        wt = work / "ModAVD"
+        work.mkdir()
+        release.git(repo, "worktree", "add", "-q", "-b", "release-prep/0.44.1", str(wt), "HEAD")
+        self.commit_files(wt, {"patches/synthetic.patch": b"candidate"}, message="export candidate")
+        exported = release.git(wt, "rev-parse", "HEAD")
+        state = work / "chain-state.json"
+        stages = dict.fromkeys(("components", "merge-prep", "artifacts"), {"at": "old", "data": None})
+        stages["package"] = {"at": "old", "data": {"fingerprint": "previous",
+                                                  "worktree": hashlib.sha256((exported + "\n").encode()).hexdigest().upper()}}
+        before = dict(version="0.44.1", build="0.44.0", minor_reason="", stages=stages, artifacts={"retained": True})
+        release.save(state, before)
+        release.git(wt, "-c", "user.name=t", "-c", "user.email=t@example.com", "revert", "--no-edit", "HEAD")
+        withdrawn = release.git(wt, "rev-parse", "HEAD")
+        code, out = self.run_chain(
+            root, env, "-Build", "0.44", "-Version", "0.44.1", "-WorkRoot", str(work), "-Repository", str(repo),
+            "-NoFetch", "-DryRun", "-Until", "package", "-Python", sys.executable,
+            "-ManagerRepo", repos["manager"], "-ExtrasRepo", repos["extras"], "-ImeRepo", repos["ime"],
+            "-KernelsuRepo", repos["kernelsu"], "-InstallerApk", str(root / "installer.apk"),
+            "-InstallerRepo", str(root / "installer"), "-LauncherApk", str(apk), "-LauncherRepo", str(launcher))
+        self.assertNotEqual(code, 0, out)
+        self.assertIn(squash(f"停在「changelog」：{wt} 工作树干净，但 HEAD {withdrawn} 和记录的打包状态不符"), out, out)
+        self.assertIn(squash("请先核对 git log 和本轮状态文件"), out, out)
+        self.assertNotIn(squash("git checkout HEAD -- manifests incoming"), out, out)
+        self.assertNotIn(squash("5. 打包"), out, out)
+        self.assertFalse((wt / "tools/pubrel/unexpected-stage").exists())
+        self.assertEqual(release.git(wt, "rev-parse", "HEAD"), withdrawn)
+        self.assertEqual(release.git(wt, "status", "--porcelain"), "")
+        after = json.loads(state.read_text(encoding="utf-8"))
+        # Stages 1–3 always refresh checkpoint timestamps; stage 4 must not write any resume data.
+        for stage in ("components", "merge-prep", "artifacts"):
+            after["stages"][stage]["at"] = "old"
+        self.assertEqual(after, before)
+
+    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_next_engine_args_must_be_a_pair_of_existing_files(self):
         """Only one of the two, or a path that is not there, stops before anything else: it must not read as "no engine"."""
         root = self.folder()
