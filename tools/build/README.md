@@ -20,7 +20,7 @@
 新建实例只用新引擎以后，经典引擎（安卓 14）本体固定在 0.53.0，不再重编；新引擎的窗口程序 `fishtank.exe` 仍从经典源码树编。所以：
 
 - 每版只重编 `fishtank.exe`：`build-sdk.ps1 -WindowOnly -Version <这一版>`。它只跑 CMake 配置、只编只装 `fishtank` 一个目标（全编的约 4 成命令），把底子 SDK（默认 `<EmuSrc>\sdk-0.53.0`）复制成 `sdk-0.53.0-w<版本>`，换上新的 `fishtank.exe`，`Pkg.BuildId` 保持 0.53.0。
-- `fishtank.exe` 运行时用的是底子 SDK 里的 Qt、`libandroid-emu-*`、protobuf、abseil 等 DLL。所以新编出来的 exe 导入的每个非系统 DLL 都要和底子里的逐字节相同，`fishtank.py install --require-same-dlls` 会逐个比，不同就停：说明这次改动动到了共享库，只换 exe 会和旁边的 DLL 对不上。
+- `fishtank.exe` 运行时用的是底子 SDK 里的 Qt、`libandroid-emu-*`、protobuf、abseil 等 DLL。所以新编出来的 exe 导入的每个非系统 DLL 都要和底子里的是同一份代码（除了链接时间戳逐字节相同：同样的代码重新链接只差这几处），`fishtank.py install --require-same-dlls` 会逐个比，不同就停：说明这次改动动到了共享库，只换 exe 会和旁边的 DLL 对不上。
 - 源码树只要编窗口要的部分，用精简清单 [`manifests/window.xml`](../../manifests/window.xml) 加 `window-sparse.ps1`。
 
 ## 精简源码检出

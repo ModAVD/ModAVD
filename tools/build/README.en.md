@@ -20,7 +20,7 @@ How the release uses these outputs: [tools/pubrel/README.en.md](../pubrel/README
 Since new instances use only the new engine, the classic engine (Android 14) itself stays at 0.53.0 and is not rebuilt; the new engine's window program `fishtank.exe` is still built from the classic source tree. So:
 
 - Each release only rebuilds `fishtank.exe`: `build-sdk.ps1 -WindowOnly -Version <this release>`. It only runs the CMake configuration and builds and installs only the `fishtank` target (about 40 % of the commands of a full build), copies the base SDK (by default `<EmuSrc>\sdk-0.53.0`) to `sdk-0.53.0-w<version>` and puts the new `fishtank.exe` in, keeping `Pkg.BuildId` 0.53.0.
-- At run time `fishtank.exe` loads the base SDK's Qt, `libandroid-emu-*`, protobuf, abseil and other DLLs. Every non-system DLL the new exe imports must therefore be byte-identical to the base's; `fishtank.py install --require-same-dlls` compares them one by one and stops on a difference: the change touched a shared library, and the exe alone would not match the DLLs next to it.
+- At run time `fishtank.exe` loads the base SDK's Qt, `libandroid-emu-*`, protobuf, abseil and other DLLs. Every non-system DLL the new exe imports must therefore be the same code as the base's (byte-identical apart from the link-time stamps a relink of unchanged code changes)'s; `fishtank.py install --require-same-dlls` compares them one by one and stops on a difference: the change touched a shared library, and the exe alone would not match the DLLs next to it.
 - The source tree only needs what the window program needs: the slim manifest [`manifests/window.xml`](../../manifests/window.xml) plus `window-sparse.ps1`.
 
 ## Slim source checkout

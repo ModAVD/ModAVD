@@ -20,7 +20,7 @@ param(
     # 不给就用 stage-payload.ps1 的默认产物位置。它们不是 AOSP 构建产物，所以编完单独放进 SDK 树。
     [string]$GatePayload,
     # 只编窗口程序（ModAVD#576，0.54 起）：经典引擎本体不重编，沿用 -BaseSdk 的，只配置、只编只装 fishtank 一个目标，
-    # 复制 -BaseSdk 成 sdk-<构建号>-w<Version>，换上新的 fishtank.exe（Pkg.BuildId 不变），它导入的 DLL 要和底子的逐字节相同。
+    # 复制 -BaseSdk 成 sdk-<构建号>-w<Version>，换上新的 fishtank.exe（Pkg.BuildId 不变），它导入的 DLL 要和底子的是同一份代码（除链接时间戳外逐字节相同）。
     [switch]$WindowOnly,
     # -WindowOnly 的底子 SDK（要有 emulator\ 和 build-info.json）；默认本机配置 WindowBaseSdk，再是 <EmuSrc>\sdk-0.53.0
     [string]$BaseSdk,
@@ -85,7 +85,7 @@ if ($WindowOnly) {
     Write-Host "$Python $($buildArgs -join ' ')（只配置）"
     Write-Host "$Python -I -X utf8 $fishtank build --aosp $sourceRoot --objs $(Join-Path $sourceRoot 'objs')（只编、只装 fishtank）"
     Write-Host "robocopy $BaseSdk\emulator $target\emulator /E /COPY:DAT /DCOPY:DAT /R:1 /W:1 /XJ"
-    Write-Host "$Python -I -X utf8 $fishtank install --objs $(Join-Path $sourceRoot 'objs') --engine $(Join-Path $target 'emulator') --require-same-dlls（换 fishtank.exe，导入的 DLL 要和底子的逐字节相同）"
+    Write-Host "$Python -I -X utf8 $fishtank install --objs $(Join-Path $sourceRoot 'objs') --engine $(Join-Path $target 'emulator') --require-same-dlls（换 fishtank.exe，导入的 DLL 要和底子的是同一份代码）"
     Write-Host "Pkg.BuildId 保持 $buildId；记录 $target\build-info.json（底子的经典记录 + window_build）"
 } else {
     Write-Host "$Python -I -X utf8 $helper snapshot --build $Build --emu-src $sourceRoot --snapshot $snapshot"
@@ -140,7 +140,7 @@ try {
         New-Item -ItemType Directory -Path $target | Out-Null
         & robocopy (Join-Path $BaseSdk 'emulator') (Join-Path $target 'emulator') /E /COPY:DAT /DCOPY:DAT /R:1 /W:1 /XJ /NP /NFL /NDL
         if ($LASTEXITCODE -ge 8) { throw "robocopy 失败，退出码 $LASTEXITCODE；保留目标以便排查 / robocopy failed, exit code $LASTEXITCODE; the target is kept for inspection" }
-        # 只换 fishtank.exe：它导入的每个非系统 DLL 都要和底子引擎里的逐字节相同（新 exe 是对着这些 DLL 编的），不同就停
+        # 只换 fishtank.exe：它导入的每个非系统 DLL 都要和底子引擎里的是同一份代码（除链接时间戳外逐字节相同；新 exe 是对着这些 DLL 编的），不同就停
         & $Python -I -X utf8 $fishtank install --objs (Join-Path $sourceRoot 'objs') --engine (Join-Path $target 'emulator') --require-same-dlls
         if ($LASTEXITCODE) { throw "换窗口程序 fishtank.exe 或 DLL 一致性检查失败；保留目标以便排查 / Failed to install fishtank.exe or the DLL identity check failed; the target is kept for inspection" }
         & $Python -I -X utf8 $helper @windowArgs --compare (Join-Path $logDir 'window-before.json') --fishtank (Join-Path $target 'emulator\fishtank.exe') --snapshot (Join-Path $target 'build-info.json')
