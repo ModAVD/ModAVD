@@ -1,5 +1,92 @@
 [
   {
+    "version": "v0.53.0",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "Windows 新引擎窗口新增应用标签，可用真实图标切换、关闭应用，仍能一眼区分不同实例 (#617)",
+        "整包附带社区维护的非官方管理器 ModAVD-FlutterUI(beta) (#636)",
+        "手动整理磁盘会按需开关机，先回收再整理并显示进度；没有 root 时只整理 (ModAVD/ModAVDManager#467)",
+        "新引擎的 Play 实例可用随包的官方 KernelSU 管理应用为指定应用授予 root，默认关闭 (ModAVD/ModAVDManager#458)",
+        "Windows 上，新引擎实例带窗口启动时也会显示开机遮罩 (ModAVD/ModAVDManager#456)",
+        "新引擎实例可调大数据盘或改为自动扩盘，下次开机生效；部分 0.53.0 前建的盘只能扩到约 30 GiB (ModAVD/ModAVDManager#473)",
+        "新引擎在有 root 时支持开机后回收空间，也可关机后整理数据盘，减少宿主占用 (ModAVD/ModAVDManager#446)",
+        "Windows 新引擎（需 KernelSU）给明日方舟、终末地挂下载盘，方舟下载约快 70 倍；旧下载下完或删掉后才挂 (ModAVD/ModAVDManager#459)",
+        "不再使用 0.51 预览版实例时，可在「补全组件」清理其 Android 17 调试镜像和商店组件 (ModAVD/ModAVDManager#453)",
+        "有 root 的新引擎实例可记录明日方舟资源加载错误，帮助排查整包重下 (ModAVD/ModAVDManager#468)",
+        "新引擎的 Play 实例支持按应用代理、应用保活和诊断模式（需 KernelSU，冷启动生效） (ModAVD/ModAVDManager#474)",
+        "Windows 管理器导出日志时可以勾选附带所选运行中实例的完整系统报告 (ModAVD/ModAVDManager#457)",
+        "问题包免 root 收集应用崩溃和无响应记录；命令行可选附完整系统报告 (ModAVD/ModAVDManager#447)"
+      ],
+      "变更": [
+        "新引擎同步写入数据盘更快；电脑断电或死机可能丢失最近的写入 (#593)",
+        "新引擎启用 KernelSU 时，ARM 游戏的转译表占用更少内存，可关闭此优化 (ModAVD/ModAVDManager#466)",
+        "新引擎启用 KernelSU 后，ARM64 游戏读到的处理器数量与实例实际核数一致 (ModAVD/ModAVDManager#463)",
+        "新引擎启用 KernelSU 后，Android 自行重启时也会在开机完成后减少内核控制台输出 (ModAVD/ModAVDManager#463)"
+      ],
+      "修复": [
+        "Windows 按键映射编辑器中，点击连续点按的按键标签可选中首个点按，拖动标签可调整它的位置 (#549)",
+        "经典引擎修复 Vulkan 的 ASTC、ETC2 支持信息不一致和部分显卡共享缓冲区初始化失败的问题 (#562)",
+        "修复新引擎窗口在指定独立 ADB 端口时旋转和音量按钮不可用的问题 (#619)",
+        "修复新引擎新建的 1–16 GiB 数据盘扩容时提前停下的问题，已有盘不变 (#576)",
+        "新引擎退出后，窗口会自动关闭，不再额外等待 10 秒 (#598)",
+        "新引擎无法确认实例内输入法的身份时，不再向它发送宿主输入的文字 (#600)",
+        "开机总结只列出实际生效的客体库补丁 (ModAVD/ModAVDManager#454)",
+        "旧实例的非共享 modavd.toml 补上开关说明；名单项 false 为关，true 为自动 (ModAVD/ModAVDManager#460)",
+        "新建新引擎实例时，避免刚开机的连接中断导致读取系统文件或安装模块失败 (ModAVD/ModAVDManager#476)",
+        "新引擎启用 KernelSU 时，修复部分 Vulkan 游戏加载时偶发的图像内存绑定错误 (ModAVD/ModAVDManager#466)",
+        "新引擎下次启动时更新渲染器信息，主动选用软件渲染不再误报显卡故障 (ModAVD/ModAVDManager#461)",
+        "开机时盖在模拟器窗口上的提示文字不再是发虚的点阵字 (ModAVD/ModAVDManager#469)",
+        "关闭下载盘不再覆盖普通目录的下载进度；读不出的旧盘也会保留 (ModAVD/ModAVDManager#459)",
+        "新引擎由 Android 正常关机后，下次开机无需回放数据盘日志 (ModAVD/ModAVDManager#455)",
+        "新引擎实例导入游戏时资源搬不进去的问题修好了 (ModAVD/ModAVDManager#465)",
+        "修复问题包在新引擎实例上采不到运行现场（截图、日志、崩溃记录） (ModAVD/ModAVDManager#447)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Windows Next gets app tabs with icons for switching and closing apps while keeping instance names visible (#617)",
+        "The full package includes ModAVD-FlutterUI(beta), an unofficial community-maintained manager (#636)",
+        "Manual disk cleanup boots or stops it as needed, reclaims then compacts with progress; without root it only compacts (ModAVD/ModAVDManager#467)",
+        "On new engine Play instances, use the bundled official KernelSU Manager to grant root to selected apps; off by default (ModAVD/ModAVDManager#458)",
+        "On Windows, new engine instances now show a boot cover when started in a window (ModAVD/ModAVDManager#456)",
+        "New engine data disks can be enlarged or set to auto-grow on next boot; some disks made before 0.53.0 stop near 30 GiB (ModAVD/ModAVDManager#473)",
+        "The new engine can reclaim space after boot with root and compact the disk after shutdown to free host storage (ModAVD/ModAVDManager#446)",
+        "Windows new engine (KernelSU): Arknights/Endfield download disk (Arknights ~70x), once old downloads end or are deleted (ModAVD/ModAVDManager#459)",
+        "With no 0.51 preview instances left, Fetch components can remove their Android 17 debug image and store files (ModAVD/ModAVDManager#453)",
+        "Rooted new engine instances can log Arknights resource loading errors to help trace full re-downloads (ModAVD/ModAVDManager#468)",
+        "New engine Play instances support per-app proxy, app keepalive and diagnostics (needs KernelSU; applies on cold boot) (ModAVD/ModAVDManager#474)",
+        "On Windows, the manager can attach a full system report for each selected running instance when exporting logs (ModAVD/ModAVDManager#457)",
+        "Reports collect app crash and ANR records without root; the CLI can optionally add a full system report (ModAVD/ModAVDManager#447)"
+      ],
+      "Changed": [
+        "New engine: faster synced writes to the data disk; recent writes may be lost if the host crashes or loses power (#593)",
+        "With KernelSU, ARM game translation tables use less memory on the new engine; this optimization can be disabled (ModAVD/ModAVDManager#466)",
+        "With KernelSU on the new engine, ARM64 games see the instance’s actual CPU count (ModAVD/ModAVDManager#463)",
+        "With KernelSU on the new engine, kernel console output drops after startup even when Android reboots on its own (ModAVD/ModAVDManager#463)"
+      ],
+      "Fixed": [
+        "In the Windows keymap editor, click a tap sequence's key label to select the first tap or drag it to move that tap (#549)",
+        "Classic: fixed inconsistent Vulkan ASTC and ETC2 support reports and shared buffer setup failures on some GPUs (#562)",
+        "Fixed disabled rotation and volume buttons in the new engine window when using a custom ADB port (#619)",
+        "Fixed early stops when growing new 1–16 GiB data disks on the new engine. Existing disks are unchanged (#576)",
+        "The new engine window now closes when the engine exits, without the extra 10-second wait (#598)",
+        "The new engine withholds host text input if it cannot verify the guest IME (#600)",
+        "The startup summary lists only guest library patches that took effect (ModAVD/ModAVDManager#454)",
+        "Old unshared modavd.toml files gain switch notes; for list settings, false means off and true means auto (ModAVD/ModAVDManager#460)",
+        "Avoid setup failures when Android restarts ADB during the first boot of a new instance (ModAVD/ModAVDManager#476)",
+        "With KernelSU, the new engine fixes an intermittent image memory binding error as some Vulkan games load (ModAVD/ModAVDManager#466)",
+        "On next startup the new engine updates renderer info and no longer flags chosen software rendering as a GPU fault (ModAVD/ModAVDManager#461)",
+        "The text on the boot cover over the emulator window no longer renders in a pixelated bitmap font (ModAVD/ModAVDManager#469)",
+        "Turning off the download disk preserves downloads in the regular folder and keeps unreadable old disks (ModAVD/ModAVDManager#459)",
+        "After a clean Android shutdown, the new engine skips data disk journal replay on the next boot (ModAVD/ModAVDManager#455)",
+        "Fixed game resources failing to copy when importing a game into a new-engine instance (ModAVD/ModAVDManager#465)",
+        "Fixed problem reports capturing no live data (screenshot, logs, crash records) from new-engine instances (ModAVD/ModAVDManager#447)"
+      ]
+    }
+  },
+  {
     "version": "v0.52.0",
     "build": "0.51.0",
     "min_automas": "5.9.0-beta.1",
