@@ -154,7 +154,7 @@ $ManagerRepo = Use-Local ManagerRepo $ManagerRepo '-ManagerRepo'
 $ImeRepo = Use-Local ImeRepo $ImeRepo '-ImeRepo' -Optional:(-not $ImeApk)
 $ExtrasRepo = Use-Local ExtrasRepo $ExtrasRepo '-ExtrasRepo' -Optional:(-not $ExtrasDll)
 $KernelsuRepo = Use-Local KernelsuRepo $KernelsuRepo '-KernelsuRepo' -Optional
-# E:\aosp 各源码仓库停放的开发分支（本机配置 AospParkBranches）：预检的版本表列出它们比上一版多的提交
+# 预检按 SDK 快照列这次重编相对上一版的提交；沿用旧构建时才比较本机配置 AospParkBranches 里的停放分支
 $parks = Use-Local AospParkBranches $null '' -Optional
 $parkArgs = @(if ($parks) { '--emu-src'; $EmuSrc; foreach ($k in @($parks.Keys)) { '--aosp-park'; "$k=$($parks[$k])" } })
 if (-not $Repository) { $Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }

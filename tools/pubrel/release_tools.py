@@ -1113,7 +1113,8 @@ def preflight(args):
     if getattr(args, "community_manager", None) and f"\n(package root) {COMMUNITY_EXE}\n" not in NOTICE_COMMUNITY.read_text(encoding="utf-8"):
         raise ValueError(f"LICENSES/NOTICE.txt has no entry for {COMMUNITY_EXE}")
     entries = read_changelog(args.changelog, version, number)
-    lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp_parked(args),
+    aosp = aosp_comparisons(args, data["series"], entries)
+    lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp,
                                   minor_reason=getattr(args, "minor_reason", ""))
     c = own.get("community")
     lines.append(f"  社区版管理器：{c['repo']} {c['tag']}，{c['file']} SHA-256 {c['sha256']}（不由 ModAVD 维护，取它当时最新的 Release）"
@@ -1686,25 +1687,34 @@ def emulator_version_problem(version, number, entries, minor_reason=""):
 
 
 COMPONENT_TABLE = (("manager", "管理器"), ("extras", "截图库"), ("ime", "宿主输入法"), ("kernelsu", "KernelSU 模块"))
-# the emulator source repositories of E:\aosp-like trees whose parked branch the table compares with the last release
+# Classic source repositories in the component table.
 AOSP_REPOS = ("external/qemu", "hardware/google/gfxstream", "external/crashpad")
 
 
-def aosp_parked(args):
-    """[{"repo", "path", "branch", "since"}] for component_table: each --aosp-park <repo>=<branch> (the parked development
-    branch of the emulator source checkout --emu-src, the local configuration AospParkBranches) with the head the
-    previous release recorded in patches/series.json of the release checkout."""
+def aosp_comparisons(args, series, entries):
+    """Use the verified SDK snapshot, not mutable checkout branches, for a rebuilt emulator.
+    For a repack, keep the advisory about changes on the parked branches. Compare against
+    the previous *build* manifest: series.json has many groups per repository, including
+    older releases and possibly a prior export of the very build we are checking."""
     parks, emu_src = getattr(args, "aosp_park", None) or [], getattr(args, "emu_src", None)
-    if not parks or not emu_src:
+    if not parks or not emu_src or len(entries) < 2:
         return []
     repo = release_repository(args.repository, getattr(args, "protect", None))
-    published = {s["repo"]: s["head"] for s in load(Path(repo) / "patches/series.json")}
+    previous = entries[1]["build"]
+    build = f"mas{previous}" if type(previous) is int else previous
+    manifest = Path(repo) / "manifests" / f"manifest-{build}.xml"
+    try:
+        published = {p.get("path"): p.get("revision") for p in ET.parse(manifest).findall("project")}
+    except (OSError, ET.ParseError):
+        published = {}  # A missing baseline must not invent a commit count or block a release.
+    built = {s["repo"]: s["head"] for s in series} if previous != entries[0]["build"] else {}
     out = []
     for item in parks:
         name, _, branch = item.partition("=")
-        if name not in AOSP_REPOS or not branch or name not in published:
+        if name not in AOSP_REPOS or not branch:
             raise ValueError(f"--aosp-park takes <repo>=<branch> for one of {', '.join(AOSP_REPOS)}: {item!r}")
-        out.append({"repo": name, "path": str(Path(emu_src) / safe_rel(name)), "branch": branch, "since": published[name]})
+        out.append({"repo": name, "path": str(Path(emu_src) / safe_rel(name)), "branch": branch,
+                    "head": built[name] if built else None, "since": published.get(name)})
     return out
 
 
@@ -1718,9 +1728,8 @@ def component_table(own, version, number, entries, repository=None, aosp=(), mai
     Each component: the version (tag) this package ships, the newest release of its repository, and what its main has
     that the shipped commit does not (commits, up to 10 subjects, and changelog.d files); a component that ships an
     older version while main has new commits is marked (chain-components.ps1 should have moved it to this version).
-    The emulator: this build against the previous release's, and the commits each parked branch of `aosp`
-    ([{"repo", "path", "branch", "since"}]: the source checkout, its parked branch, the previous release's head) has
-    beyond the previous release: whether to rebuild is the maintainer's call, the table only shows it.
+    The emulator: exact built revisions against the previous release's build, or, for a repack, parked branch
+    changes to consider before deciding whether to rebuild. These rows are advisory.
     It stops on a version that breaks the rules: the middle number (emulator_version_problem), a ModAVD v<version>
     tag that already exists, a component older than its repository's newest release, a component still to be tagged
     whose tag already exists."""
@@ -1732,12 +1741,17 @@ def component_table(own, version, number, entries, repository=None, aosp=(), mai
     else:
         lines.append(f"  模拟器：构建 {emulator}")
     for a in aosp:
-        try:
-            ahead = commits_missing(a["path"], a["since"], a["branch"])
-        except (RuntimeError, OSError) as e:
-            lines.append(f"      {a['repo']} {a['branch']}：查不了（{e}）")
+        head = a.get("head")
+        label = f"本次构建 {head[:12]}" if head else a["branch"]
+        if not re.fullmatch(r"[0-9a-f]{40}", a["since"] or ""):
+            lines.append(f"      {a['repo']} {label}：查不了（上一版构建清单缺少有效提交）")
             continue
-        lines.append(f"      {a['repo']} {a['branch']} 比上一版（{a['since'][:12]}）多 {len(ahead)} 个提交"
+        try:
+            ahead = commits_missing(a["path"], a["since"], head or a["branch"])
+        except (RuntimeError, OSError) as e:
+            lines.append(f"      {a['repo']} {label}：查不了（{e}）")
+            continue
+        lines.append(f"      {a['repo']} {label} 比上一版（{a['since'][:12]}）多 {len(ahead)} 个提交"
                      + ("  <<< 这一版没重编，要不要带由你定" if ahead and prev and prev["build"] == number else ""))
         lines += subject_lines(ahead, "        ")
     why = emulator_version_problem(version, number, entries, minor_reason)

@@ -1271,6 +1271,22 @@ function Get-IncomingPr([string]$repo, [int]$num) {
     @{ topics = $pr.topics; only_notes = $pr.only_notes; refs = $refs }
 }
 
+# 发版工具自己的功能 PR 也可能以「发版」开头。只认发版来源分支（含旧版 rel/）和它对应的目标版本线。
+function Get-IssuePr([string]$repo, [int]$num) {
+    $incoming = $KeepIncoming -and $repo -eq "$Org/ModAVD"
+    $fields = if ($incoming) { 'headRefName,baseRefName' } else { 'headRefName,baseRefName,files' }
+    $pr = Get-GhJson pr view $num --repo $repo --json $fields
+    if (-not $pr.headRefName -or -not $pr.baseRefName) { Stop-Chain "查不到 $repo#$num 的来源或目标分支" }
+    if ($pr.baseRefName -cmatch '^release/(\d+\.\d+)$') {
+        $v = [regex]::Escape($Matches[1]) + '\.\d+'
+        if ($pr.headRefName -cmatch "^(rel/$v|release-prep/$v|release-files/$v(-\d+)?)$") { return }
+    }
+    # 只加 changelog.d 说明文件的 PR（比如给模拟器源码补丁补的更新说明）不算修它的。
+    if ($incoming) { return Get-IncomingPr $repo $num }
+    $code = @($pr.files | Where-Object { -not $_.path.StartsWith('changelog.d/', [StringComparison]::Ordinal) })
+    if ($code.Count) { return @{ topics = @(); only_notes = $false } }
+}
+
 # 这一版关的 issue：带 0-pending-release 的（或 -IssueNumbers），逐个从时间线找修它的、已合的 PR（ModAVD 和组件仓库，去掉发版 PR），
 # 找不到就在新补丁目录的提交说明里找「ModAVD/ModAVD#N」（模拟器源码补丁没有 PR）；-IssuesFile 里写了的按它的
 function Find-Issues([object[]]$sources) {
@@ -1290,24 +1306,18 @@ function Find-Issues([object[]]$sources) {
         if ($override.ContainsKey($n)) { $out += , $override[$n]; Note "#$n：按 $IssuesFile"; continue }
         $issue = Get-GhJson issue view $n --repo "$Org/ModAVD" --json 'state,title'
         $kind = if ($issue.state -eq 'CLOSED') { 'comment' } else { 'close' }
-        $jq = '.[] | select(.event == "cross-referenced" and .source.issue.pull_request.merged_at != null) | "\(.source.issue.repository.full_name)#\(.source.issue.number)\t\(.source.issue.title)"'
+        $jq = '.[] | select(.event == "cross-referenced" and .source.issue.pull_request.merged_at != null) | "\(.source.issue.repository.full_name)#\(.source.issue.number)"'
         $kept = @()
         $prs = @(Invoke-GhRead api "repos/$Org/ModAVD/issues/$n/timeline" --paginate --jq $jq | ForEach-Object {
-                $ref, $title = $_ -split "`t", 2
+                $ref = $_
                 $repo, $num = $ref -split '#'
                 $short = $repo.Substring($repo.IndexOf('/') + 1)
-                if ($repo.StartsWith("$Org/") -and $short -in $repos -and $title -notmatch '^发版') {
-                    # 只加 changelog.d 说明文件的 PR（比如给模拟器源码补丁补的更新说明）不算修它的
-                    if ($KeepIncoming -and $short -eq 'ModAVD') {
-                        if (-not $prFiles.ContainsKey($ref)) { $prFiles[$ref] = Get-IncomingPr $repo $num }
-                        $pr = $prFiles[$ref]
-                        if ($pr.topics) {
-                            if ($n -in $pr.refs) { $kept += $pr.topics }
-                        } elseif (-not $pr.only_notes) { "$short#$num" }
-                    } else {
-                        $onlyNotes = Invoke-GhRead pr view $num --repo $repo --json files --jq '[.files[].path | startswith("changelog.d/")] | all'
-                        if ("$onlyNotes".Trim() -ne 'true') { "$short#$num" }
-                    }
+                if ($repo.StartsWith("$Org/") -and $short -in $repos) {
+                    if (-not $prFiles.ContainsKey($ref)) { $prFiles[$ref] = Get-IssuePr $repo $num }
+                    $pr = $prFiles[$ref]
+                    if ($pr -and $pr.topics) {
+                        if ($n -in $pr.refs) { $kept += $pr.topics }
+                    } elseif ($pr -and -not $pr.only_notes) { "$short#$num" }
                 }
             } | Sort-Object -Unique)
         # 只发了一部分也不能关：必要补丁的 hold 优先于其它仓库已发的 PR；显式 -IssuesFile 已在循环开头处理。
