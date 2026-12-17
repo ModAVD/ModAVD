@@ -8248,7 +8248,7 @@
   {
     "base": "e5796de409e8e612fa969f313ceabb4a9ea61d93",
     "dir": "next/goldfish/17124834",
-    "head": "b42cd76bc1daa0d52b9ac2f569087dd4e98641ac",
+    "head": "266e677ef59edb4735685fd5dde23750af5ec80a",
     "repo": "hardware/generic/goldfish",
     "upstream": "platform/hardware/generic/goldfish",
     "count": 10,
@@ -8284,6 +8284,6 @@
         "all"
       ]
     ],
-    "tree": "9df958caac283a1d476ff5ffb97c8221cf2134c3"
+    "tree": "56f81607c3b8da0fdec32c68f03fcb0e3b25e3d9"
   }
 ]

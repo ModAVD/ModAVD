@@ -175,7 +175,7 @@ git am --keep-cr ../patches/qemu/0.51.0/*.patch
 
 | 目录（新一代引擎） | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁数 | 平台 | 回放后的树 = 本地分支头 | 许可证 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 10 | windows / all | `b42cd76bc1daa0d52b9ac2f569087dd4e98641ac` | 按所改文件，见下文：3 个 Apache-2.0，7 个按文件分 |
+| `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 10 | windows / all | `266e677ef59edb4735685fd5dde23750af5ec80a` | 按所改文件，见下文：3 个 Apache-2.0，7 个按文件分 |
 
 `next/goldfish/17124834` 收这几类改动：
 - 隐私（0001–0004，标题以 `MAS local:` 开头，平台 `all`）：启动器不再下载远端特性开关（0001）、不再检查更新（0002）、不再上传使用统计，也不读 Android Studio 的统计授权（0003，`-metrics-to-console`、`-metrics-to-file` 照旧写本地），不再上传崩溃报告，`crashreport --upload` 直接报错（0004）。
@@ -184,7 +184,7 @@ git am --keep-cr ../patches/qemu/0.51.0/*.patch
 - 控制台触控（0007，平台 `all`）：控制台 `event send` 发来的多点触控事件（`EV_ABS` 的 `ABS_MT_*` 和随后的 `EV_SYN`）按原顺序、原值送到 0 号显示屏的触控设备。以前 `event send` 只处理按键，触控事件回 `OK` 但没有发出去，随包截图库的点击、滑动因此到不了客体（ModAVD/ModAVD#594）。别的事件类型照旧不转发，丢弃时记一条警告；名字表补上 `ABS_MT_*`。带单元测试；在 Windows 上机验证过（随包截图库、MaaFramework、MaaCore 的点击和滑动都落到客体，连点 20 次不丢、不乱序）。
 - 数据盘回收（0008，平台 `all`）：名为 `userdata` 的 qcow2 设备把客体的 discard 透传给 qcow2，别的盘不变。带单元测试。Windows（WHPX）上机对照过：手动回收并关机整理后覆盖层约 6.5 GB → 5.5 GB，保留文件重启后哈希不变；其他加速器未实测。
 - 数据盘刷盘（0009，平台 `windows`，ModAVD/ModAVD#593）：WHPX 下 `userdata` 仍向客体报告直写，保留 0008 的 `discard=unmap`。qcow2 保持 `cache.no-flush=off`，只给文件子节点加 `file.cache.no-flush=on`。普通写成功返回前，QEMU 11 仍把数据和改过的映射交给 Windows，只是不再等文件刷到盘上。单独强杀进程不会清掉系统缓存；宿主死机或断电仍可能丢失已同步的数据和元数据。带单元测试，未上机验证。
-- 数据盘扩容（0010，平台 `all`，ModAVD/ModAVD#576）：建盘时按双重间接块的槽位总数排列 resize inode 的预留项，不改变预留数量。以 16 GiB 数据盘为例，1023 个预留块依次放在槽 1–1023，槽 0 留空。仅重编后的新引擎新建的盘生效，已有盘不变。未上机验证。
+- 数据盘扩容（0010，平台 `all`，ModAVD/ModAVD#576）：建盘时按双重间接块的槽位总数排列 resize inode 的预留项，按实际用到的最高槽计算该 inode 的大小，不改变预留数量。以 16 GiB 数据盘为例，1023 个预留块依次放在槽 1–1023，槽 0 留空。仅重编后的新引擎新建的盘生效，已有盘不变。未上机验证。
 
 许可证按所改文件的文件头：0001、0002 只改 Apache-2.0 文件头的 `main_lib.cc`；0003 改 Apache-2.0 文件头的 `main_lib.cc`、`configure_metrics_writer.h`，以及没有文件头的 `help.cc`、`cmdline_options.h`（goldfish 仓库根目录没有 `LICENSE`）；0004 改 GPL-2.0 文件头的 `crash_uploader.cc`，Apache-2.0 文件头的 `crashreport.cc`、`main_lib.cc`；0005 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0006 新增和修改的源文件都是 Apache-2.0 文件头，另改四个没有文件头的 `BUILD.bazel`；0007 改的源文件都是 Apache-2.0 文件头，另改一个没有文件头的 `DESIGN.md`；0008、0009 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0010 只改 Apache-2.0 文件头的 `third_party/ext4_utils/indirect.c`。
 
