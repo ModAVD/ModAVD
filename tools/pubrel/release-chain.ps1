@@ -1001,7 +1001,12 @@ function Invoke-Package($files) {
     # 判断不了就不动，下面连同别的改动一起报出来。
     Restore-PackageDirs $pk | Out-Null
     if (-not (Test-PackageWorktree $pk)) {
-        Stop-Chain "$Wt 有没提交的改动，要重打包先提交或还原：$(@(Invoke-Git $Wt status --porcelain) -join '；')；如果只是 release.ps1 留下的 manifests/、incoming/，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming"
+        $status = @(Invoke-Git $Wt status --porcelain)
+        if (-not $status) {
+            $head = Invoke-Git $Wt rev-parse HEAD
+            Stop-Chain "$Wt 工作树干净，但 HEAD $head 和记录的打包状态不符。上次可能已提交补丁撤回、尚未保存状态；请先核对 git log 和本轮状态文件，不要把这个提交当成未提交改动清理。"
+        }
+        Stop-Chain "$Wt 有没提交的改动，要重打包先提交或还原：$($status -join '；')；如果只是 release.ps1 留下的 manifests/、incoming/，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming"
     }
     $previous = $pk.data
     # 不看 repack：上游合并等处只标了重打、旧产物（比如暂存的 incoming/ 删除）还在时也要撤回，
@@ -1448,7 +1453,7 @@ function Get-IssuePr([string]$repo, [int]$num) {
     if (-not $pr.headRefName -or -not $pr.baseRefName) { Stop-Chain "查不到 $repo#$num 的来源或目标分支" }
     if ($pr.baseRefName -cmatch '^release/(\d+\.\d+)$') {
         $v = [regex]::Escape($Matches[1]) + '\.\d+'
-        if ($pr.headRefName -cmatch "^(rel/$v|release-prep/$v|release-files/$v(-\d+)?)$") { return }
+        if ($pr.headRefName -cmatch "^(rel/$v(-prep)?|release-prep/$v|release-files/$v(-\d+)?)$") { return }
     }
     # 只加 changelog.d 说明文件的 PR（比如给模拟器源码补丁补的更新说明）不算修它的。
     if ($incoming) { return Get-IncomingPr $repo $num }

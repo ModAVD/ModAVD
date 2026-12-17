@@ -523,6 +523,17 @@ Write-Host '== Candidate patch re-export'
         $global:LASTEXITCODE = 0
     }
     Invoke-Package @{}
+
+    # Model interruption after the forward commit but before Save-State.
+    $savedAfter = Get-Content -LiteralPath $StatePath -Raw
+    $savedKey = $pk.data.worktree
+    $advanced = Add-Commit $Wt 'patches/synthetic.txt' 'changed commit' 'another forward commit'
+    $Python = { throw 're-export must not run with an unverified HEAD' }
+    $PwshExe = { throw 'packager must not run with an unverified HEAD' }
+    Check-Throws { Invoke-Package @{} } '工作树干净.*HEAD.*记录的打包状态不符.*尚未保存状态' 'a clean HEAD drift is not reported as unstaged changes'
+    Check ((Invoke-Git $Wt rev-parse HEAD) -ceq $advanced -and
+        (Get-Content -LiteralPath $StatePath -Raw) -ceq $savedAfter -and
+        $pk.data.worktree -ceq $savedKey) 'a clean but unrecorded forward commit leaves HEAD and saved state untouched'
 }
 
 # ================= 跑主流程的第 4、5 步（包括两处 -Until），不运行其他阶段。
@@ -751,6 +762,9 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         switch ($num) {
             636 { $data.title = '发版工具：附带社区管理器'; $data.headRefName = 'feat/community-flutterui'; $data.baseRefName = 'main' }
             349 { $data.headRefName = 'rel/0.44.1'; $data.baseRefName = 'release/0.44' }
+            491 { $data.headRefName = 'rel/0.44.1-prep'; $data.baseRefName = 'release/0.44' }
+            492 { $data.headRefName = 'rel/0.44.1-prep' }
+            493 { $data.headRefName = 'rel/0.53.0-prep-fix' }
             645 { $data.headRefName = 'release-prep/0.53.0' }
             482 { $data.headRefName = 'release-files/0.53.0' }
             483 { $data.headRefName = 'release-files/0.53.0-2' }
@@ -769,12 +783,12 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         if ($args[1] -notlike '*/timeline' -or $args[-1] -match 'title' -or $args[-1] -notmatch 'merged_at') { throw "unexpected timeline $args" }
         'ModAVD/ModAVD#636', 'ModAVD/ModAVD#645', 'other/ModAVD#512', 'ModAVD/ModAVDManager#482',
         'ModAVD/ModAVDManager#483', 'ModAVD/ModAVD#484', 'ModAVD/ModAVD#485', 'ModAVD/ModAVD#486', 'ModAVD/ModAVD#487',
-        'ModAVD/ModAVD#349', 'ModAVD/ModAVD#489', 'ModAVD/ModAVD#490'
+        'ModAVD/ModAVD#349', 'ModAVD/ModAVD#489', 'ModAVD/ModAVD#490', 'ModAVD/ModAVD#491', 'ModAVD/ModAVD#492', 'ModAVD/ModAVD#493'
     }
     $got = Find-Issues @()
-    Check ($got.Count -eq 2 -and ($seen.Keys | Sort-Object) -join ',' -eq '349,482,483,484,485,486,487,489,490,636,645') 'cache branch and file lookups, including release and notes-only PRs'
+    Check ($got.Count -eq 2 -and ($seen.Keys | Sort-Object) -join ',' -eq '349,482,483,484,485,486,487,489,490,491,492,493,636,645') 'cache branch and file lookups, including release and notes-only PRs'
     foreach ($row in $got) {
-        Check ($row.Prs -join ',' -eq 'ModAVD#485,ModAVD#486,ModAVD#487,ModAVD#489,ModAVD#490,ModAVD#636') 'exclude current and legacy release pairs, not feature titles or lookalikes'
+        Check ($row.Prs -join ',' -eq 'ModAVD#485,ModAVD#486,ModAVD#487,ModAVD#489,ModAVD#490,ModAVD#492,ModAVD#493,ModAVD#636') 'exclude current and legacy release pairs, not feature titles or lookalikes'
     }
     Check-Throws { Get-IssuePr 'ModAVD/ModAVD' 488 } '来源或目标分支' 'missing PR metadata cannot count as a fix'
 }
