@@ -36,7 +36,12 @@ function Use-Local([string]$Key, $Value, [string]$Param, [switch]$Optional) {
 
 # Optional new-engine bridge. Never fill half of an explicit pair from
 # local configuration and never fall back to the classic payload.
-function Resolve-NextBridgePair([string]$Engine, [string]$Bridge, [string]$Gate) {
+function Resolve-NextBridgePair([string]$Engine, [string]$Bridge, [string]$Gate, [switch]$NoNextBridge) {
+    if ($NoNextBridge) {
+        if ($Bridge -or $Gate) { throw '-NoNextBridge 不能和显式 -NextBridgeSo/-NextGateSo 一起用' }
+        Write-Host '-NoNextBridge：本次不打包新引擎执行桥双库，不读取本机配置的 NextBridgeSo/NextGateSo。'
+        return
+    }
     if ($Engine -and !$Bridge -and !$Gate) {
         $Bridge = Use-Local NextBridgeSo $null '-NextBridgeSo' -Optional
         $Gate = Use-Local NextGateSo $null '-NextGateSo' -Optional

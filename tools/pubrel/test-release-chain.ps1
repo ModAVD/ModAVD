@@ -44,6 +44,11 @@ try {
     $pair = @(Resolve-NextBridgePair 'engine.zip' '' '')
     Check ($pair.Count -eq 2 -and $pair[0] -ceq $bridge -and $pair[1] -ceq $gate) 'Next bridge: engine with no arguments loads both local files in order'
     Check (@(Resolve-NextBridgePair '' '' '').Count -eq 0) 'Next bridge: no engine ignores the configured pair'
+    $beforeConfig = (Get-FileHash -LiteralPath $config).Hash
+    Check (@(Resolve-NextBridgePair 'engine.zip' '' '' -NoNextBridge).Count -eq 0 -and
+        (Get-FileHash -LiteralPath $config).Hash -ceq $beforeConfig) 'Next bridge: explicit opt-out ignores local pair without editing config'
+    Check-Throws { Resolve-NextBridgePair 'engine.zip' $bridge '' -NoNextBridge } 'NoNextBridge.*NextBridgeSo' 'Next bridge: opt-out does not hide a partial explicit pair'
+    Check-Throws { Resolve-NextBridgePair 'engine.zip' $bridge $gate -NoNextBridge } 'NoNextBridge.*NextGateSo' 'Next bridge: explicit pair and opt-out conflict'
     Check-Throws { Resolve-NextBridgePair 'engine.zip' $bridge '' } 'NextBridgeSo.*NextGateSo.*NextEngine' 'Next bridge: explicit half does not borrow from local config'
 
     foreach ($entry in @{ NextBridgeSo = $bridge; NextGateSo = $gate }.GetEnumerator()) {
@@ -171,6 +176,18 @@ Write-Host '== MinorReason'
     Check ($withFlutter.hash -ne (Get-PackageFingerprint $files).hash) 'changed assets at the same FlutterUI tag require repackaging'
     $files.Remove('Flutter')
     Check ($fp.hash -eq (Get-PackageFingerprint $files).hash) 'omitted FlutterUI returns to the original fingerprint'
+    $bridgePair = @($engine, $PrivateRules)
+    $withBridge = Get-PackageFingerprint $files
+    Invoke-Package $files
+    $argv = $calls['release.ps1']
+    Check ($argv.Contains('-NextBridgeSo') -and $argv.Contains('-NextGateSo') -and
+        -not $argv.Contains('-NoNextBridge')) 'existing selected pair still reaches the leaf packager'
+    $bridgePair = @(); $NoNextBridge = $true
+    Invoke-Package $files
+    $argv = $calls['release.ps1']
+    Check ($argv.Contains('-NoNextBridge') -and -not $argv.Contains('-NextBridgeSo') -and -not $argv.Contains('-NextGateSo') -and
+        -not (Test-PackageReuse @{ data = @{ fingerprint = $withBridge.hash; output = $Output } } (Get-PackageFingerprint $files))) 'opt-out cannot refill or reuse the previous included pair'
+    $NoNextBridge = $false
     $WindowArchive = Join-Path $WorkRoot 'window fixture.zip'
     $WindowManifest = Join-Path $WorkRoot 'window fixture.json'
     [IO.File]::WriteAllText($WindowArchive, 'synthetic archive')
@@ -596,6 +613,7 @@ Write-Host '== Repackage after automatic changelog commits'
         switch (Split-Path $args[2] -Leaf) {
             'collect-changelog.ps1' {
                 if ($calls.mustNotCollect) { throw 'collector must not run with an unverified HEAD' }
+                $calls.noNextBridge = $args.Contains('-NoNextBridge')
                 & python -I -X utf8 $collector changelog-collect --build $Build --version $Version --repository $Wt `
                     --changelog $changelog --min-automas 5.9.0-beta.1 --note $args[$args.IndexOf('-Note') + 1] --note-en $args[$args.IndexOf('-NoteEn') + 1]
                 if ($LASTEXITCODE) { throw 'changelog-collect failed' }
@@ -629,6 +647,10 @@ Write-Host '== Repackage after automatic changelog commits'
     $calls.mustNotCollect = $false
     Remove-Item -LiteralPath $StatePath
 
+    $NoNextBridge = $true
+    Run-To changelog '一'
+    Check ($calls.noNextBridge) 'actual changelog dispatch forwards the explicit Next bridge opt-out'
+    $NoNextBridge = $false
     Run-To package '一'
     $first = Read-Package
     Check ($calls.packages -eq 1 -and $first.data.worktree -and (Test-PackageWorktree $first)) 'package records manifest and staged deletion'
