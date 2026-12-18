@@ -620,6 +620,133 @@ function Find-NextArtifact {
     return [pscustomobject]@{ Path = $artifact; ExecRoot = $execRoot; Logged = $logged }
 }
 
+
+# Derive provenance from the configured release dependency graph. The local
+# Android registry is not represented in MODULE.bazel.lock's registry hashes,
+# and a MODULE.bazel declaration alone does not prove selection.
+function Get-NextDependencyArguments([string[]]$Common, [string]$Target) {
+    $query = 'filter(":(ffmpeg|x264|7za|glib|windows_msvc-x86_64/lib/libx264[.]lib)$", deps(' + $Target + '))'
+    $expr = "--starlark:expr='modavd-input|' + target.label.repo_name + '|' + target.label.name if not target.label.package or (target.label.package == 'glib' and target.label.name == 'glib') else ''"
+    return @('cquery') + $Common + @('--config=release', '--output=starlark', $expr, $query)
+}
+
+function Read-NextDependencyRepos([string[]]$Lines) {
+    $repos = @{}
+    foreach ($line in $Lines) {
+        if (!$line.StartsWith('modavd-input|', [StringComparison]::Ordinal)) { continue }
+        if ($line -cnotmatch '^modavd-input\|([A-Za-z0-9_][A-Za-z0-9_.+~-]*)\|(ffmpeg|x264|7za|glib|windows_msvc-x86_64/lib/libx264[.]lib)$') {
+            throw "Next third-party inputs: malformed Bazel dependency label: $line"
+        }
+        $repo, $label = $Matches[1], $Matches[2]
+        if ($repos.ContainsKey($label) -and $repos[$label] -cne $repo) {
+            throw "Next third-party inputs: more than one repository selected for $label"
+        }
+        $repos[$label] = $repo
+    }
+    foreach ($label in 'ffmpeg', 'x264', '7za', 'glib', 'windows_msvc-x86_64/lib/libx264.lib') {
+        if (!$repos.ContainsKey($label)) { throw "Next third-party inputs: release graph did not resolve $label" }
+    }
+    if ($repos.x264 -cne $repos['windows_msvc-x86_64/lib/libx264.lib']) {
+        throw 'Next third-party inputs: the Windows x264 .lib was not selected from the x264 repository'
+    }
+    return $repos
+}
+
+function Get-NextInputHash([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Next third-party inputs: expected regular file $Path"
+    }
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Get-NextInputTreeHash([string]$Root) {
+    # Portable hash of sorted "sha256 relative/posix/path\n" rows; no timestamps,
+    # attributes or cache directory names. A Bazel external root can be a
+    # junction, but no ambiguous links inside an input tree are accepted.
+    $paths = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($item in Get-ChildItem -LiteralPath $Root -Force -Recurse) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Next third-party inputs: unexpected link under $Root"
+        }
+        if ($item.PSIsContainer) { continue }
+        $relative = [IO.Path]::GetRelativePath($Root, $item.FullName).Replace('\', '/')
+        if ($relative -match '[\x00-\x1f]') { throw "Next third-party inputs: invalid path under $Root" }
+        $paths.Add($relative, $item.FullName)
+    }
+    if (!$paths.Count) { throw "Next third-party inputs: empty input tree $Root" }
+    $names = [string[]]@($paths.Keys)
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    $rows = foreach ($n in $names) { "$(Get-NextInputHash $paths[$n]) $n" }
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($rows -join [char]10) + [char]10)
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+}
+
+function Get-NextInputModuleVersion([string]$Manifest, [string]$Name) {
+    $text = Get-Content -LiteralPath $Manifest -Raw
+    $declarations = [regex]::Matches($text, '(?ms)^\s*module\s*\(([^)]*)\)')
+    if ($declarations.Count -ne 1) { throw "Next third-party inputs: cannot read module declaration $Manifest" }
+    $fields = $declarations[0].Groups[1].Value
+    $names = [regex]::Matches($fields, '(?m)\bname\s*=\s*"([a-z0-9_]+)"')
+    $versions = [regex]::Matches($fields, '(?m)\bversion\s*=\s*"([a-zA-Z0-9][a-zA-Z0-9._+-]*)"')
+    if ($names.Count -ne 1 -or $names[0].Groups[1].Value -cne $Name -or $versions.Count -ne 1) {
+        throw "Next third-party inputs: cannot determine the selected $Name version from $Manifest"
+    }
+    return $versions[0].Groups[1].Value
+}
+
+function Get-NextThirdPartyInputs([string]$SourceRoot, [string]$OutputBase, [string[]]$Lines) {
+    $repos = Read-NextDependencyRepos $Lines
+    $external = Join-Path $OutputBase 'external'
+    $ffmpeg = Join-Path $external $repos.ffmpeg
+    $x264 = Join-Path $external $repos.x264
+    $sevenzip = Join-Path $external $repos['7za']
+    $glib = Join-Path $external $repos.glib
+
+    # The current FFmpeg build compiles an AOSP Git checkout, not a prebuilt.
+    # Refuse a different layout rather than mislabelling it with another HEAD.
+    $ffGit = @(Get-Item -LiteralPath (Join-Path $ffmpeg '.git') -Force -ErrorAction SilentlyContinue)
+    if ($ffGit.Count -ne 1) { throw 'Next third-party inputs: selected FFmpeg is not the AOSP source checkout' }
+    $ffCommit = [string](& git --no-optional-locks -C $ffmpeg rev-parse --verify HEAD)
+    if ($LASTEXITCODE -ne 0 -or $ffCommit -cnotmatch '^[a-f0-9]{40}$') {
+        throw 'Next third-party inputs: cannot determine the selected FFmpeg commit'
+    }
+    $dirty = @(& git --no-optional-locks -C $ffmpeg status --porcelain --untracked-files=normal)
+    if ($LASTEXITCODE -ne 0 -or $dirty.Count) {
+        throw 'Next third-party inputs: the selected FFmpeg Git checkout must be clean'
+    }
+
+    $xModule = Join-Path $x264 'MODULE.bazel'
+    $sevenModule = Join-Path $sevenzip 'MODULE.bazel'
+    $sevenVersion = Get-NextInputModuleVersion $sevenModule 'sevenzip'
+    $glibModule = Join-Path $glib 'MODULE.bazel'
+    $glibVersion = Get-NextInputModuleVersion $glibModule 'glib'
+    $glibRegistry = Join-Path $SourceRoot "build/bazel/registry/modules/glib/$glibVersion/source.json"
+    $registry = Join-Path $SourceRoot "build/bazel/registry/modules/sevenzip/$sevenVersion/source.json"
+    return [ordered]@{
+        ffmpeg = [ordered]@{ commit = $ffCommit }
+        x264 = [ordered]@{
+            version = Get-NextInputModuleVersion $xModule 'x264'
+            module_sha256 = Get-NextInputHash $xModule
+            build_sha256 = Get-NextInputHash (Join-Path $x264 'BUILD.bazel')
+            prebuilt_sha256 = Get-NextInputHash (Join-Path $x264 'windows_msvc-x86_64/lib/libx264.lib')
+            headers_sha256 = Get-NextInputTreeHash (Join-Path $x264 'windows_msvc-x86_64/include')
+        }
+        sevenzip = [ordered]@{
+            version = $sevenVersion
+            module_sha256 = Get-NextInputHash $sevenModule
+            registry_source_sha256 = Get-NextInputHash $registry
+            resolved_tree_sha256 = Get-NextInputTreeHash $sevenzip
+        }
+        glib = [ordered]@{
+            version = $glibVersion
+            module_sha256 = Get-NextInputHash $glibModule
+            registry_source_sha256 = Get-NextInputHash $glibRegistry
+            resolved_build_sha256 = Get-NextInputHash (Join-Path $glib 'BUILD.bazel')
+        }
+    }
+}
+
 function Get-NextStartupArguments([string]$UserRoot, [string]$OutputBase) {
     return @('--nosystem_rc', '--nohome_rc', "--output_user_root=$UserRoot", "--output_base=$OutputBase")
 }
@@ -1126,13 +1253,14 @@ if ($MyInvocation.InvocationName -ne '.') {
             $upstream = if ($group) { "$($group.base) (series base)" } else { 'HEAD' }
             Write-Host "  git -C '$dir' rev-parse HEAD   # upstream $($project.Name) ($($project.Path)): $upstream"
         }
+        Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextDependencyArguments $common $target))))
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextExecutionRootArguments))))
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextArtifactArguments $common $target))))
         Write-Host "  take the single '$ZipName' path from the cquery output (cross-check: the up-to-date: lines in '$logDisplay\4-release.log')"
         Write-Host "  copy it to '$distDisplay\$ZipName'"
         Write-Host "  remove 'emulator\bin\android.exe' from the copy, verify the other entries and that no android.exe is left"
         Write-Host "  add 'modavd-engine.json' next to emulator.exe (version '$Version', base_commit '$dryBase', SHA-256 of emulator.exe and bin/qemu-system-x86_64.exe) and read it back"
-        Write-Host "  write '$distDisplay\build-next-manifest.json' (schema 2: base, groups with their head, upstream commits, tree, size, SHA-256, marker, durations, Bazel version)"
+        Write-Host "  write '$distDisplay\build-next-manifest.json' (schema 2: base, groups with their head, upstream commits, selected third-party inputs, tree, size, SHA-256, marker, durations, Bazel version)"
 
         Write-Host '[7/7] Finish'
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextShutdownArguments))))
@@ -1235,6 +1363,13 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
 
         Write-Host '=== Package'
+        Push-Location $source
+        try {
+            $dependencyLines = @(Invoke-NextBazelCapture $bazelProgram ($startupArgs + @(Get-NextDependencyArguments $commonArgs $target)))
+            $thirdPartyInputs = Get-NextThirdPartyInputs $source $bazelOutputBase $dependencyLines
+        } finally {
+            Pop-Location
+        }
         $package = Invoke-NextPackage -SourceRoot $source -BazelProgram $bazelProgram `
             -StartupArguments $startupArgs -CommonArguments $commonArgs -Target $target `
             -LogPath (Join-Path $logDir '4-release.log') -DistDir $distDir -ZipName $ZipName `
@@ -1255,6 +1390,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             bazelVersion = $bazelVersion
             groups = @(Get-NextManifestGroups $groups)
             upstream = @($upstreamCommits)
+            thirdPartyInputs = $thirdPartyInputs
             artifact = [ordered]@{
                 name = $ZipName
                 size = $artifactSize

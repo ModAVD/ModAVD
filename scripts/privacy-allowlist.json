@@ -2796,5 +2796,455 @@
       "string_sha256": "122ab4029fa248b09b1f97c14146f3c9b4f82661f57f532b06e7fa7ca33e7249",
       "reason": "Reviewed unchanged upstream binary, certificate, fixture, or example; exact file and complete printable string SHA-256."
     }
+  ],
+  "immutable_archive_members": [
+    {
+      "archive": "7zip-24.09.tar.gz",
+      "archive_sha256": "e4757b307925227724a2044651193664ba3d04e9ac13b8e631f1667896014bbf",
+      "member": "7zip-24.09/CPP/Windows/Shell.cpp",
+      "member_sha256": "02c02824e11890c6b7e2d34cda4238b632b2762ef129ee3c67db8cfcb03f3b31",
+      "rule": "user-path"
+    },
+    {
+      "archive": "edk2-efirom-20d2e5a1.tar.gz",
+      "archive_sha256": "34c0074a04dde906e6f15e2d0dcc089333e56a07cf30e487f1cbc6af937ee8c3",
+      "member": "edk2-20d2e5a125e34fc8501026613a71549b2a1a3e54/BaseTools/UserManuals/Intel_UEFI_Packaging_Tool_Man_Page.rtf",
+      "member_sha256": "39a40393e527ba42af1347036b1817b38ae57b4a0c2023ee84f6fde897617e1f",
+      "rule": "user-path"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/.mailmap",
+      "member_sha256": "2dc3266cc67ceba77cb0d1b4fc3b4cc54dde08f87d0c6c247b4db16d520618db",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/MAINTAINERS",
+      "member_sha256": "c3d0f919d6afc61939669fcf4370f300954ec59d5615fa515bb017c3a9fa3676",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/doc/examples/hw_decode.c",
+      "member_sha256": "7794d07a1fbff98fd7d1c605c04fd05e967fa7a9fcb521fa62e0cc9043b034d6",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/aarch64/h26x/dsp.h",
+      "member_sha256": "30047b5aebb736f49e257c38dd92e41a3954a5528a9a6ac7de4bec75c68944d7",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/aarch64/vvc/alf.S",
+      "member_sha256": "5b4297317902b7db145ecef178d95ccf50124dc6852ab48acf4095261011f454",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/aarch64/vvc/alf_template.c",
+      "member_sha256": "59148e11547493701f8d189a296e3f85a4e721e67c70edcb75ee0647988b444f",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/aarch64/vvc/dsp_init.c",
+      "member_sha256": "3a5ffa73279882802f10c9001e05be3a60cc8e702b5650a2cb4c5acca66f20f3",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/aarch64/vvc/inter.S",
+      "member_sha256": "e80add868743cce99968136aeb00459f3f58eb9ac1ebd364045bcae2264bb53a",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/aarch64/vvc/of_template.c",
+      "member_sha256": "4477bd5ff6e931a6a14a83c0f9aa38f3f2a217de6d537ac002b9921262f33703",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/aarch64/vvc/sad.S",
+      "member_sha256": "b4de72ef25c7e350f4190bf001a26d4e6354d057809b58b13587dcf7d7c5958c",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/avs2.c",
+      "member_sha256": "3573efbfbfd93566a02eeac92919a717ac9f8fe3559f1f3945bf79d05a139010",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/avs2.h",
+      "member_sha256": "ab880f5467b7f3d43785706d995e457638855553920b6f3bb51adad20dbb8ccb",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/mediacodecenc.c",
+      "member_sha256": "d65e6f3b4e9d60633ad8f80ec917d77ecab354675497a61c39fbab7f78f222c1",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/ohcodec.c",
+      "member_sha256": "75d38da64934a0f9d57805b9b09c22075af1e7ad0316b3ab47af8eca62892b1a",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/ohcodec.h",
+      "member_sha256": "0819dd69b404bbfa82824cac95a6370a2a5b12a17fae0c7a8310f736c7992bfe",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/ohdec.c",
+      "member_sha256": "73f90c1a531a55d76ae5a2fc5cdd15d026072c8fdbf936e2cb3a04afcb68368b",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/ohenc.c",
+      "member_sha256": "4a7ed1280a0d255d461ac769f28b508cfc44b5e11ec574f476229de10251d463",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/wasm/hevc/dsp_init.c",
+      "member_sha256": "5e989b9f767ab920e315b5ef9d7a1cfc86479e47b3e43d98387efe235548c536",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/wasm/hevc/idct.c",
+      "member_sha256": "342d77810960ebdd069c823c6870352b61c6e7fd7a6bbd977b311d0ea4cc6be1",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/wasm/hevc/idct.h",
+      "member_sha256": "00d84a9c4023e6c4e3f9582f021d67ba1f2e9355e17c3539a18da73e9abeb20a",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/wasm/hevc/sao.c",
+      "member_sha256": "b07c6a67c2ebab6c902178c2d2497b06eda0e0d44c0adc8789e6334b628ebae6",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavcodec/wasm/hevc/sao.h",
+      "member_sha256": "660fedac0d9da6abf226c1490b5df7b5de1cfc7b02a4aff1306808751b605316",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavfilter/vf_scale_vt.c",
+      "member_sha256": "3b3f6441a2837773bbacfa9e9a955f6183a65411daa86db91a9c9aa5b42f6a87",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavfilter/vf_transpose_vt.c",
+      "member_sha256": "afae88a2f6fa9399995063b9d94a56d7426ff325a093d2146a6927fce73c31c9",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavutil/dovi_meta.c",
+      "member_sha256": "f9cdf685fefaaafd828f8316b6a310498b73dba41799a4c21154497f7bb052e6",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavutil/hwcontext_oh.c",
+      "member_sha256": "792871d6ea9a7eb2307b95e20a6132f98251a3629c20c5582f24580b131d4c30",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavutil/hwcontext_oh.h",
+      "member_sha256": "62df338901602b1ac41b8a61fb26b2179de39662e78f3e2b87b6464c53895ddc",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libavutil/wasm/cpu.c",
+      "member_sha256": "6509c4674db6b563ac1df67d082c2ff37fd14afd95bfbcad0d4b181a0291b805",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-8.0.tar.xz",
+      "archive_sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e",
+      "member": "ffmpeg-8.0/libswscale/aarch64/input.S",
+      "member_sha256": "c6daa1cd7a817deb032e712a48a8914ba7a8c47f370a68ef877f0ea39cbf965a",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": ".mailmap",
+      "member_sha256": "2dc3266cc67ceba77cb0d1b4fc3b4cc54dde08f87d0c6c247b4db16d520618db",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "MAINTAINERS",
+      "member_sha256": "26d17fd9fe1efc2a002c6226a3614d0a4a874cce21124738137b4020c68a5923",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "doc/examples/hw_decode.c",
+      "member_sha256": "8aef9fe3ee5f053a3e0b0c367e8d495eca39b7b4f2144038962241519c3f3d88",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/aarch64/h26x/dsp.h",
+      "member_sha256": "30047b5aebb736f49e257c38dd92e41a3954a5528a9a6ac7de4bec75c68944d7",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/aarch64/vvc/alf.S",
+      "member_sha256": "099fe67a0d49e18731c3a3f0683818254a52026b9e67de2cee1f9cb554cb0b8f",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/aarch64/vvc/alf_template.c",
+      "member_sha256": "5927694c1068fdbe5140d049f5e77f1026e6c784edcaa3dc4256e44d4031d022",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/aarch64/vvc/dsp_init.c",
+      "member_sha256": "2b518b306f86b649c4f9834aad995d55bbcc05d1bfd44fb1095246c4cc75a573",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/aarch64/vvc/inter.S",
+      "member_sha256": "cc5abbf491a5efd22a98613b4c92112b951ee006ada22c566c5ea246e165b4a1",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/aarch64/vvc/sad.S",
+      "member_sha256": "b4de72ef25c7e350f4190bf001a26d4e6354d057809b58b13587dcf7d7c5958c",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/avs2.c",
+      "member_sha256": "3573efbfbfd93566a02eeac92919a717ac9f8fe3559f1f3945bf79d05a139010",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/avs2.h",
+      "member_sha256": "ab880f5467b7f3d43785706d995e457638855553920b6f3bb51adad20dbb8ccb",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/mediacodecenc.c",
+      "member_sha256": "d65e6f3b4e9d60633ad8f80ec917d77ecab354675497a61c39fbab7f78f222c1",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/ohcodec.c",
+      "member_sha256": "75d38da64934a0f9d57805b9b09c22075af1e7ad0316b3ab47af8eca62892b1a",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/ohcodec.h",
+      "member_sha256": "0819dd69b404bbfa82824cac95a6370a2a5b12a17fae0c7a8310f736c7992bfe",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/ohdec.c",
+      "member_sha256": "ab85e867e4ca43e97207cedbf1471f6249a4891914bc266c846d399d102084aa",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/ohenc.c",
+      "member_sha256": "4a7ed1280a0d255d461ac769f28b508cfc44b5e11ec574f476229de10251d463",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/rkmppenc.c",
+      "member_sha256": "2fc4df613d330de84bdcdac056aff2c5761ed5d9848ec99c49eb905a8e412fb5",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/wasm/hevc/dsp_init.c",
+      "member_sha256": "5e989b9f767ab920e315b5ef9d7a1cfc86479e47b3e43d98387efe235548c536",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/wasm/hevc/idct.c",
+      "member_sha256": "eef482a42a8258405115b03121aa46f24864f24abe96e937b8d2d881e47317ec",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/wasm/hevc/idct.h",
+      "member_sha256": "00d84a9c4023e6c4e3f9582f021d67ba1f2e9355e17c3539a18da73e9abeb20a",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/wasm/hevc/sao.c",
+      "member_sha256": "b07c6a67c2ebab6c902178c2d2497b06eda0e0d44c0adc8789e6334b628ebae6",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavcodec/wasm/hevc/sao.h",
+      "member_sha256": "660fedac0d9da6abf226c1490b5df7b5de1cfc7b02a4aff1306808751b605316",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavfilter/aarch64/vf_colordetect_init.c",
+      "member_sha256": "cd81405d37c69badebe1d1d41768b789179c9555dcdbcffa1ff488e8512bbf61",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavfilter/aarch64/vf_colordetect_neon.S",
+      "member_sha256": "5a13c73e7f0f2d9c065d43c2d7a84e52adf7b245be74b399547516d84e222693",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavfilter/vf_scale_vt.c",
+      "member_sha256": "df52b7bb83ce3f282f5500d715e7f6d02d0d5681b0cb64b8be364c1f00ea7202",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavfilter/vf_transpose_vt.c",
+      "member_sha256": "afae88a2f6fa9399995063b9d94a56d7426ff325a093d2146a6927fce73c31c9",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavformat/hxvs.c",
+      "member_sha256": "bd3fab112e94f48d6e3bd7035d098f0d097a37c75ea72220248f2bf163aafcc1",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavutil/aarch64/crc.S",
+      "member_sha256": "6d13a18722b7295ad00b59e6fb6b6aefa92ee15e72c80fffabd9753b513a7f48",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavutil/dovi_meta.c",
+      "member_sha256": "f9cdf685fefaaafd828f8316b6a310498b73dba41799a4c21154497f7bb052e6",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavutil/hwcontext_oh.c",
+      "member_sha256": "792871d6ea9a7eb2307b95e20a6132f98251a3629c20c5582f24580b131d4c30",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavutil/hwcontext_oh.h",
+      "member_sha256": "62df338901602b1ac41b8a61fb26b2179de39662e78f3e2b87b6464c53895ddc",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libavutil/wasm/cpu.c",
+      "member_sha256": "6509c4674db6b563ac1df67d082c2ff37fd14afd95bfbcad0d4b181a0291b805",
+      "rule": "realname"
+    },
+    {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "archive_sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3",
+      "member": "libswscale/aarch64/input.S",
+      "member_sha256": "c6daa1cd7a817deb032e712a48a8914ba7a8c47f370a68ef877f0ea39cbf965a",
+      "rule": "realname"
+    }
   ]
 }

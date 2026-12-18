@@ -496,6 +496,66 @@ foreach ($name in 'emulator/emulator.exe', 'emulator/bin/qemu-system-x86_64.exe'
     Read-TestZipEntry $package.Path $name | Out-Null
 }
 
+# Source identifiers use only the selected release graph. All files here are
+# synthetic; the unrelated cache entries deliberately share module names.
+$sourceProof = Join-Path $base 'third-party-inputs'
+$externalProof = Join-Path $sourceProof 'external'
+$ff = Join-Path $externalProof 'ffmpeg+resolved'
+$x = Join-Path $externalProof 'x264+selected'
+$seven = Join-Path $externalProof 'sevenzip+exec'
+$glib = Join-Path $externalProof 'glib+selected'
+$glibRegistry = Join-Path $sourceProof 'build/bazel/registry/modules/glib/2.82.2.bcr.5.aemu'
+$sevenRegistry = Join-Path $sourceProof 'build/bazel/registry/modules/sevenzip/24.09'
+foreach ($dir in @($ff, "$x/windows_msvc-x86_64/lib", "$x/windows_msvc-x86_64/include", "$seven/CPP",
+                   $sevenRegistry, $glib, $glibRegistry, "$externalProof/x264+")) {
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+}
+Invoke-TestGit $ff @('init', '-q') | Out-Null
+Set-Content -LiteralPath "$ff/BUILD.bazel" 'synthetic ffmpeg source'
+Invoke-TestGit $ff @('add', '--', 'BUILD.bazel') | Out-Null
+Invoke-TestGit $ff @('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org',
+    '-c', 'commit.gpgsign=false', 'commit', '-qm', 'FFmpeg fixture') | Out-Null
+$ffCommit = Invoke-TestGit $ff @('rev-parse', 'HEAD')
+Set-Content -LiteralPath "$x/MODULE.bazel" 'module(name = "x264", version = "0.148")'
+Set-Content -LiteralPath "$x/BUILD.bazel" 'synthetic x264 selection'
+Set-Content -LiteralPath "$x/windows_msvc-x86_64/lib/libx264.lib" 'selected prebuilt'
+Set-Content -LiteralPath "$x/windows_msvc-x86_64/include/x264.h" 'selected header'
+Set-Content -LiteralPath "$seven/MODULE.bazel" 'module(name = "sevenzip", version = "24.09")'
+Set-Content -LiteralPath "$seven/CPP/file.cpp" 'selected sevenzip source'
+Set-Content -LiteralPath "$sevenRegistry/source.json" '{}'
+Set-Content -LiteralPath "$glib/MODULE.bazel" 'module(name = "glib", version = "2.82.2.bcr.5.aemu")'
+Set-Content -LiteralPath "$glib/BUILD.bazel" 'selected patched GLib build'
+Set-Content -LiteralPath "$glibRegistry/source.json" '{}'
+$lines = @('INFO: query output', 'modavd-input|ffmpeg+resolved|ffmpeg', 'modavd-input|x264+selected|x264',
+    'modavd-input|sevenzip+exec|7za', 'modavd-input|x264+selected|windows_msvc-x86_64/lib/libx264.lib',
+    'modavd-input|sevenzip+exec|7za', 'modavd-input|glib+selected|glib')
+$depQuery = Get-NextDependencyArguments $common $target
+Assert-BazelArgumentOrder ($startup + $depQuery) 'cquery'
+if ('--config=release' -notin $depQuery -or '--output=starlark' -notin $depQuery -or $depQuery[-1] -notlike "*deps($target)*") {
+    throw 'Input provenance must use the configured release dependency graph.'
+}
+$inputs = Get-NextThirdPartyInputs $sourceProof $sourceProof $lines
+if ($inputs.ffmpeg.commit -cne $ffCommit -or $inputs.x264.version -cne '0.148' -or $inputs.sevenzip.version -cne '24.09' -or
+    $inputs.x264.prebuilt_sha256 -cne (Get-NextInputHash "$x/windows_msvc-x86_64/lib/libx264.lib") -or
+    $inputs.sevenzip.registry_source_sha256 -cne (Get-NextInputHash "$sevenRegistry/source.json") -or
+    $inputs.glib.version -cne '2.82.2.bcr.5.aemu' -or
+    $inputs.glib.resolved_build_sha256 -cne (Get-NextInputHash "$glib/BUILD.bazel")) {
+    throw 'Input provenance did not use the selected Git and Bazel dependencies.'
+}
+Set-Content -LiteralPath "$seven/CPP/file.cpp" 'changed sevenzip source'
+if ((Get-NextThirdPartyInputs $sourceProof $sourceProof $lines).sevenzip.resolved_tree_sha256 -ceq $inputs.sevenzip.resolved_tree_sha256) {
+    throw 'A same-version changed 7-Zip repository did not change its identifier.'
+}
+Set-Content -LiteralPath "$glibRegistry/source.json" '{"changed":"GLib recipe"}'
+if ((Get-NextThirdPartyInputs $sourceProof $sourceProof $lines).glib.registry_source_sha256 -ceq $inputs.glib.registry_source_sha256) {
+    throw 'A same-version changed GLib registry recipe did not change its identifier.'
+}
+Assert-Failure { Read-NextDependencyRepos ($lines + 'modavd-input|x264+wrong|x264') } 'more than one repository'
+Assert-Failure { Read-NextDependencyRepos (@($lines | Where-Object { $_ -notlike '*/*.lib' })) } 'graph did not resolve'
+Assert-Failure { Read-NextDependencyRepos ($lines -replace 'x264\+selected\|windows_', 'other+lib|windows_') } 'was not selected from the x264 repository'
+Set-Content -LiteralPath "$ff/BUILD.bazel" 'uncommitted ffmpeg source'
+Assert-Failure { Get-NextThirdPartyInputs $sourceProof $sourceProof $lines } 'must be clean'
+
 # 成品查找：目录名带 -ST-<哈希> 后缀时也能从 cquery 的回答找到成品，并用 up-to-date 行核对。
 $st = New-FakeBazelFixture (Join-Path $base 'artifact-st')
 $found = Invoke-FindArtifact $st
@@ -575,7 +635,11 @@ if (-not $rootLine) { throw 'Dry run did not print the execution_root info comma
 if ($rootLine.IndexOf('--output_base=') -gt $rootLine.IndexOf(' info ')) {
     throw "Dry-run info command has a startup option after the subcommand: $rootLine"
 }
-$cqueryLine = @($dryLines | Where-Object { $_ -match '\bcquery\b' })[0]
+$dependencyLine = @($dryLines | Where-Object { $_ -match '\bcquery\b.*--output=starlark' })[0]
+if (-not $dependencyLine -or -not $dependencyLine.Contains("deps($target)")) {
+    throw 'Dry run did not print the configured dependency query.'
+}
+$cqueryLine = @($dryLines | Where-Object { $_ -match '\bcquery\b.*--output=files' })[0]
 if (-not $cqueryLine) { throw 'Dry run did not print the cquery command.' }
 if ($cqueryLine.IndexOf('--output_base=') -gt $cqueryLine.IndexOf(' cquery ')) {
     throw "Dry-run cquery command has a startup option after the subcommand: $cqueryLine"
