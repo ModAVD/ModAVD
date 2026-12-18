@@ -154,11 +154,13 @@ class Pins(unittest.TestCase):
         out.mkdir()
         repos = {name: {"repo": str(source), "commit": rev, "tag": "v1.0.0"}
                  for name in ("manager", "extras", "ime", "launcher", "bridge", "kernelsu")}
+        repos.update({name: {"source_checkout": str(source), "source_commit": rev}
+                      for name in ("community", "community_flutter")})
         # Project license is taken from the tested repository, not from component checkout.
         summary = release.own_sources(out, out, repos)
         import tarfile
         with tarfile.open(out / summary["file"], "r:xz") as archive:
-            for folder in ("ModAVDManager", "ModAVDBridge", "ModAVDKernelSU"):
+            for folder in ("ModAVDManager", "ModAVDBridge", "ModAVDKernelSU", "ModAVD-NuxtUI", "ModAVD-FlutterUI"):
                 self.assertEqual(archive.extractfile(f"modavd-src/{folder}/document.txt").read(), b"frozen")
 
     def test_assembly_paths_and_component_manifest(self):

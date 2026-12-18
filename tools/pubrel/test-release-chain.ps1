@@ -632,6 +632,10 @@ Write-Host '== Repackage after automatic changelog commits'
     function Step {}
     function Get-PackageFiles { @{} }
     function Check-PackageOwn {}
+    $Python = {
+        if ('verify-zip' -notin $args) { throw "unexpected Python call in fake packager: $args" }
+        $global:LASTEXITCODE = 0
+    }
     function Read-Package { (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable).stages.package }
     function Run-To([string]$Until, [string]$text) {
         $State = if (Test-Path -LiteralPath $StatePath) { Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable } else { @{ stages = @{} } }

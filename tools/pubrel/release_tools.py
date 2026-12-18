@@ -1734,6 +1734,9 @@ def public_sources(args):
         raise ValueError("Community NuxtUI release layout does not match the pinned tag")
     own["community_flutter"] = flutter_release(next(iter(assets["community_flutter"].values())),
                                                 records["community_flutter"]["tag"], verify_sums=False)
+    for key, part in (("community_nuxtui", own["community"]), ("community_flutter", own["community_flutter"])):
+        source, commit = sources[key]
+        part.update(source_checkout=str(source), source_commit=commit)
     if getattr(args, "next_engine", None):
         profile = next_ksu_profile(manager["repo"], manager["commit"])
         own["kernelsu_next"] = profile
@@ -1776,7 +1779,7 @@ def component_inputs(args):
     root, offline = pins.input_root(args)
     records = pins.package_pins(pins.load_pins())
     assets, sources = {}, {}
-    for name in ("manager", "extras", "ime", "launcher", "bridge", "kernelsu"):
+    for name in ("manager", "extras", "ime", "launcher", "bridge", "kernelsu", "community_nuxtui", "community_flutter"):
         sources[name] = pins.source_checkout(root, name, records[name], offline=offline)
 
     manager, commit = sources["manager"]
@@ -4644,6 +4647,9 @@ def own_sources(out, dest, own):
     for key in ("bridge", "kernelsu"):
         part = own[key]
         parts.append((pins.REPOSITORIES[key], part["repo"], part["commit"], []))
+    for folder, key in (("ModAVD-NuxtUI", "community"), ("ModAVD-FlutterUI", "community_flutter")):
+        if part := own.get(key):
+            parts.append((folder, part["source_checkout"], part["source_commit"], []))
     if (next_module := own.get("kernelsu_next_module")) and next_module["commit"] != own["kernelsu"]["commit"]:
         parts.append(("ModAVDKernelSU-NextModule", next_module["repo"], next_module["commit"], []))
     work = out / "work/modavd-src"
