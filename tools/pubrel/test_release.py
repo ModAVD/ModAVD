@@ -101,7 +101,7 @@ def synthetic_window_source_baseline(root):
     """Exercise real ZIP, CLI and Git validation, using only synthetic source objects and payload bytes."""
     fixture, baseline, source = root / "tool", root / "baseline", root / "window-source"
     for name in ("tools/local.ps1", "tools/pubrel/release-chain.ps1", "tools/pubrel/release.ps1", "tools/pubrel/release_tools.py",
-                 "tools/pubrel/config/source-projects.txt", "tools/pubrel/component_pins.py", "scripts/window_source.py",
+                 "tools/pubrel/config/source-projects.txt", "tools/pubrel/config/components.json", "tools/pubrel/component_pins.py", "scripts/window_source.py",
                  "scripts/checks.py", "scripts/privacy.py", "scripts/launcher_compat.py", "manifests/window.xml", "patches/BASE.md",
                  "patches/series.json", "tools/build/window-source-lock.json", "tools/build/window-runtime-files.txt"):
         target = fixture / name

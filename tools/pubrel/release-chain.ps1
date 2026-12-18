@@ -255,13 +255,15 @@ function Confirm-WindowReleaseWorktree([string]$VerifiedHead) {
         ) -join [Environment]::NewLine)
     }
     $guardPaths = @('scripts', 'tools/local.ps1', 'tools/pubrel/release.ps1', 'tools/pubrel/release_tools.py',
-        'tools/pubrel/config/mas30.SHA256SUMS.txt', 'tools/build/window-source-lock.json', 'tools/build/window-runtime-files.txt',
+        'tools/pubrel/component_pins.py', 'tools/pubrel/config/components.json', 'tools/pubrel/config/mas30.SHA256SUMS.txt',
+        'tools/build/window-source-lock.json', 'tools/build/window-runtime-files.txt',
         'manifests/window.xml', 'release/0.53.0.sources.SHA256SUMS.txt', 'patches')
-    if ($NextOnly) { $guardPaths += @('release/0.53.0.SHA256SUMS.txt', 'tools/gate/payload.SHA256SUMS.txt') }
+    if ($NextOnly) { $guardPaths += 'release/0.53.0.SHA256SUMS.txt' }
     if (Invoke-Git $wtPath --no-optional-locks -c core.fsmonitor=false status --porcelain --untracked-files=all '--' @guardPaths) {
         Stop-Chain "$Wt 的独立窗口工具或登记有未提交改动；先核对，不运行改动过的工具"
     }
-    foreach ($p in 'tools', 'tools/pubrel', 'tools/pubrel/release.ps1', 'tools/pubrel/release_tools.py') {
+    foreach ($p in 'tools', 'tools/pubrel', 'tools/pubrel/config', 'tools/pubrel/component_pins.py',
+        'tools/pubrel/config/components.json', 'tools/pubrel/release.ps1', 'tools/pubrel/release_tools.py') {
         $item = Get-Item -LiteralPath (Join-Path $wtPath $p) -Force -ErrorAction SilentlyContinue
         if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             Stop-Chain "$Wt 的 $p 不存在或是链接；不能运行未核验的发版工具"
