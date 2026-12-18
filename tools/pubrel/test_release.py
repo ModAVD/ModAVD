@@ -6171,8 +6171,10 @@ class NextSourceClosureChecks(unittest.TestCase):
             return {"url": "https://example.org/" + p.name, "size": p.stat().st_size, "sha256": release.sha(p)}
 
         self.record = record
-        for name in ("7zip.tar.gz", "x264-src.tar.gz", "recipe.txt"):
+        for name in ("7zip.tar.gz", "x264-aosp-patch.tar", "aosp-build-x264.sh"):
             (self.src / name).write_bytes(b"synthetic source fixture:" + name.encode("ascii"))
+        self.x264 = self.src / "x264-src.tar.bz2"
+        self.write_x264(148)
 
         def sri(data):
             import base64
@@ -6195,10 +6197,18 @@ class NextSourceClosureChecks(unittest.TestCase):
                                         "qemu_base": self.base, "qemu_tree": self.tree}},
             "assets": {p.name: record(p) for p in self.src.iterdir()},
             "components": {"sevenzip": dict(self.seven, description="7-Zip fixture"),
-                           "x264": {"source_commit": "d" * 40, "source_archive": "x264-src.tar.gz",
-                                    "build_recipe": "recipe.txt", "prebuilt_sha256": "e" * 64,
-                                    "description": "x264 fixture"}},
+                           "x264": {"source_origin": "aosp-archive", "api_build": 148, "source_archive": self.x264.name,
+                                    "patch_archive": "x264-aosp-patch.tar", "aosp_build_script": "aosp-build-x264.sh",
+                                    "snapshot_prefix": "x264-fixture", "archive_revision": "d" * 40,
+                                    "build_script_revision": "e" * 40, "description": "x264 API 148 fixture"}},
         }
+
+    def write_x264(self, api):
+        body = f"#define X264_BUILD {api}\n".encode("ascii")
+        with tarfile.open(self.x264, "w:bz2") as tar:
+            member = tarfile.TarInfo("x264-fixture/x264.h")
+            member.size = len(body)
+            tar.addfile(member, io.BytesIO(body))
 
     def write_module(self):
         with tarfile.open(self.src / "registry.tar.gz", "w:gz") as tar:
@@ -6207,16 +6217,37 @@ class NextSourceClosureChecks(unittest.TestCase):
                 member.size = len(body)
                 tar.addfile(member, io.BytesIO(body))
 
-    def test_next_source_current_x264_blocks_real_preflight(self):
+    def test_next_source_x264_same_api_passes_without_exact_prebuilt_revision(self):
         manifest = self.work / "build-next-manifest.json"
         release.save(manifest, self.engine)
         args = SimpleNamespace(next_engine=self.work / "sdk.zip", next_engine_manifest=manifest, baseline=self.baseline)
-        with mock.patch.object(release, "preflight") as classic:
-            with self.assertRaisesRegex(ValueError, "x264 0.148 Windows"):
-                release.release_preflight(args)
-            classic.assert_not_called()
+        with (mock.patch.object(release.next_sources, "load_lock", return_value=self.lock),
+              mock.patch.object(release, "preflight") as preflight):
+            release.release_preflight(args)
+            preflight.assert_called_once_with(args)
+            preflight.reset_mock()
             release.release_preflight(SimpleNamespace())
-            classic.assert_called_once()
+            preflight.assert_called_once()
+
+    def test_next_source_x264_requires_real_matching_archive_and_api(self):
+        manifest = self.work / "build-next-manifest.json"
+        release.save(manifest, self.engine)
+        args = SimpleNamespace(next_engine=self.work / "sdk.zip", next_engine_manifest=manifest, baseline=self.baseline)
+        with (mock.patch.object(release.next_sources, "load_lock", return_value=self.lock),
+              mock.patch.object(release, "preflight") as preflight):
+            original = self.x264.read_bytes()
+            self.x264.unlink()
+            with self.assertRaisesRegex(ValueError, "missing or changed pinned file x264-src.tar.bz2"):
+                release.release_preflight(args)
+            # Same byte count, altered digest; still fail before the inner tar/API check.
+            self.x264.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            with self.assertRaisesRegex(ValueError, "missing or changed pinned file x264-src.tar.bz2"):
+                release.release_preflight(args)
+            self.write_x264(149)
+            self.lock["assets"][self.x264.name] = self.record(self.x264)
+            with self.assertRaisesRegex(ValueError, "snapshot header is not API build 148"):
+                release.release_preflight(args)
+            preflight.assert_not_called()
 
     def test_next_source_is_shared_by_dual_and_next_only(self):
         for next_only in (False, True):
@@ -6245,7 +6276,7 @@ class NextSourceClosureChecks(unittest.TestCase):
                     self.assertEqual({p.name for p in dest.iterdir()}, set(self.lock["assets"]) |
                                      {"SOURCES.txt", release.next_sources.LOCK_NAME})
                     # Post-stage byte drift must fail before an archive is written.
-                    (dest / "x264-src.tar.gz").write_bytes(b"edited fixture")
+                    (dest / self.x264.name).write_bytes(b"edited fixture")
                     with self.assertRaisesRegex(ValueError, "missing or changed pinned file"):
                         release.bundle(self.args)
                     self.assertFalse(any(self.out.glob("*-sources.zip")))

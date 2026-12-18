@@ -90,7 +90,7 @@
       ]
     },
     "x264": {
-      "description": "x264 0.148 Windows FFmpeg input; unresolved until exact corresponding sources and build recipe are verified.",
+      "description": "x264 API build 148: official AOSP archive snapshot plus its clang-cl patch and historical Android x264 build script. The AOSP Windows prebuilt does not record its exact source revision; the supplied snapshot has the same API version (0.148), not proven exact inputs or bit-for-bit reproducibility.",
       "spdx": "GPL-2.0-or-later per AOSP prebuilt declaration",
       "registry_commit": "3085c55124eb9bcf544c56032d154a1c7b3bdbf6",
       "module": "x264-module-0.148.tar.gz",
@@ -99,10 +99,19 @@
       "prebuilt_path": "x264/windows_msvc-x86_64/lib/libx264.lib",
       "prebuilt_sha256": "53ea2c28a573ed86b8313acee4f968cc05cdb98128615880a1d5e0046873a7a2",
       "prebuilt_size": 1156910,
-      "source_commit": "",
-      "source_archive": null,
-      "build_recipe": null,
-      "basis": "The registry is local_path; the prebuilt input registers checked headers/library, not codec source or compiler recipe. x264_config.h only gives 0.148.x, not the source commit."
+      "source_origin": "aosp-archive",
+      "api_build": 148,
+      "source_archive": "x264-snapshot-20170103-2245.tar.bz2",
+      "patch_archive": "x264-snapshot-20170103-2245-patches.tar.xz",
+      "aosp_build_script": "aosp-build-x264.sh",
+      "snapshot_prefix": "x264-snapshot-20170103-2245",
+      "archive_revision": "9b0bdade8b09267282fb901d21219ab6af013c60",
+      "build_script_revision": "3b6a6c01e3d78ff2c70950920aa4cebdf2ea3eb8",
+      "packages_txt": "https://android.googlesource.com/platform/prebuilts/android-emulator-build/archive/+/9b0bdade8b09267282fb901d21219ab6af013c60/PACKAGES.TXT",
+      "sha1_from_packages_txt": "e20b187fa3907c7a6e42354a6edcb8f8a5389f47",
+      "historical_patch": "0001-Add-cross-compile-support-for-clang-cl.patch",
+      "patch_container": "uncompressed tar under the original AOSP .tar.xz filename",
+      "basis": "This AOSP archive revision is in the official v0.53.0 manifest and its PACKAGES.TXT registers this upstream snapshot. The AOSP tree contains the separate clang-cl patch archive. The snapshot header says X264_BUILD 148. The script is historical evidence, not proof of the exact modern Bazel MSVC .lib build recipe."
     }
   },
   "assets": {
@@ -110,6 +119,13 @@
       "url": "https://github.com/ip7z/7zip/archive/refs/tags/24.09.tar.gz",
       "size": 2189204,
       "sha256": "e4757b307925227724a2044651193664ba3d04e9ac13b8e631f1667896014bbf"
+    },
+    "aosp-build-x264.sh": {
+      "url": "https://android.googlesource.com/platform/external/qemu/+/3b6a6c01e3d78ff2c70950920aa4cebdf2ea3eb8/android/scripts/build-x264.sh?format=TEXT",
+      "transport": "gitiles-base64",
+      "size": 2653,
+      "sha256": "ead01b43a794135cdbcadcc9418c27b01369a38a80111101e83731dcd7becc5a",
+      "git_blob": "9ff4db81426d5f883c14ddae13dbfb966646b404"
     },
     "edk2-efirom-20d2e5a1.tar.gz": {
       "url": "https://codeload.github.com/tianocore/edk2/tar.gz/20d2e5a125e34fc8501026613a71549b2a1a3e54",
@@ -185,6 +201,20 @@
       "url": "https://android.googlesource.com/platform/build/bazel/+archive/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/registry/modules/x264/0.148.tar.gz",
       "size": 847,
       "sha256": "4a2b8c28569504364d21b98b8535a4b08c50904f65a3a54820ef06c8a863b87e"
+    },
+    "x264-snapshot-20170103-2245-patches.tar.xz": {
+      "url": "https://android.googlesource.com/platform/prebuilts/android-emulator-build/archive/+/9b0bdade8b09267282fb901d21219ab6af013c60/x264-snapshot-20170103-2245-patches.tar.xz?format=TEXT",
+      "transport": "gitiles-base64",
+      "size": 10240,
+      "sha256": "46c77a0d3ced498e59d2c643724e0c99befb4c29fee66a03245bebcb55c0260e",
+      "git_blob": "7803372fccb3661f5a7121704a58e4774d17f3bc"
+    },
+    "x264-snapshot-20170103-2245.tar.bz2": {
+      "url": "https://android.googlesource.com/platform/prebuilts/android-emulator-build/archive/+/9b0bdade8b09267282fb901d21219ab6af013c60/x264-snapshot-20170103-2245.tar.bz2?format=TEXT",
+      "transport": "gitiles-base64",
+      "size": 733932,
+      "sha256": "99410ce5c6d67ac26a2d3fee1b6a088681063035f44bd5b2dbb243426e4eceeb",
+      "git_blob": "91a3e6adbe87754cf90ce8860e09bb5461f9ac5d"
     }
   },
   "firmware": {

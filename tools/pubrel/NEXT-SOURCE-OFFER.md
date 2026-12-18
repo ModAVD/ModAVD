@@ -10,11 +10,13 @@
 `SOURCES.txt`、源码锁和源码附件一起进入源码包；重新组包也会核暂存副本，
 不会自动联网下载或找到“差不多”的旧版本。
 
-**当前 Next 发版会停在 x264 0.148。** AOSP Windows Bazel 输入只提供预编译
-`libx264.lib`、头和包装，不能证明对应的 x264 源提交/补丁/实际编译配置。
-标记为已闭合前，需要核到这些材料及对应库哈希，或者换成能从同一份钉住的
-源和配置重建的库，再按实际构建登记新的 Next ZIP。新的 build/firmware
-需要重新核锁；不得用旧 Classic ROM 或任意 0.148 源当作对应素材。
+x264 使用 AOSP archive 对应的 2017-01-03 源快照 **API 148**、单独的
+clang-cl 补丁和历史构建脚本。AOSP Windows 预编译件未记录确切源码修订；
+这些是同 API 版本的公开源码，不是该 MSVC 库的确切构建证明或逐字节复现保证。
+不因这条不确定性阻断发版；登记的原包/补丁/脚本缺失或哈希不符仍拒绝。
+锁注为 **gitiles-base64** 的三个官方地址返回 Gitiles TEXT，需要 Base64 解码后
+以登记名保存原始字节再校验；补丁档虽然原名 `.tar.xz`，原件是未压缩 tar，
+不要重打包。新引擎 ZIP 与实际固件仍须核对可用的登记。
 
 ## Corresponding third-party sources for Windows Next
 
@@ -28,10 +30,14 @@ engine ZIP digest and checks the exact shipped firmware/keymap set. The source
 bundle includes the lock, `SOURCES.txt`, and the validated attachments. The
 bundle step checks the staged copies again; the tool never downloads sources.
 
-**The current Next release gate stops at x264 0.148.** The Windows AOSP Bazel
-input pins a prebuilt `libx264.lib`, headers and a build wrapper, not the
-corresponding x264 source commit, patches or compilation recipe. Either verify
-those exact materials against the library or rebuild a replacement from a
-reviewed source/configuration pin and register the resulting engine ZIP. New
-engine builds and firmware require updated provenance. Neither a Classic ROM
-nor an arbitrary x264 0.148 snapshot can stand in for the corresponding source.
+x264 uses the official 2017-01-03 AOSP archive snapshot (**API 148**),
+its separate clang-cl patch and historical build script. The Windows AOSP
+prebuilt does not record its exact source revision. The offered source has
+the same API version; it is not proof of the exact MSVC library's build
+inputs or a bit-identical rebuild. This uncertainty alone does not block
+release. Missing or mismatched registered snapshot, patch or script still
+does. For the three Gitiles URLs marked **gitiles-base64**, decode the
+returned TEXT/Base64 bytes before saving each file under its registered
+name. The AOSP patch file is an uncompressed tar under its original
+`.tar.xz` name; do not repack it. New engine ZIPs and firmware still need a
+verified registration.

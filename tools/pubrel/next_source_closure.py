@@ -77,17 +77,35 @@ def check_sevenzip_module(src, source):
         raise ValueError("Next source offer: 7-Zip registry URL, SRI, patches or overlays differ")
 
 
-def check_artifact(lock, info, *, assembled):
+def check_x264_registration(lock):
     x264 = lock["components"]["x264"]
     assets = lock["assets"]
-    if (not SHA1.fullmatch(x264.get("source_commit", "")) or
-            any(x264.get(field) not in assets for field in ("source_archive", "build_recipe")) or
-            not SHA256.fullmatch(x264.get("prebuilt_sha256", "")) or
-            x264.get("source_archive") == x264.get("build_recipe")):
-        raise ValueError("Next source offer blocked: x264 0.148 Windows corresponding source and build recipe "
-                         "are not pinned. Verify exact libx264.lib source/patches/build config, or replace it "
-                         "with a reproducible source-built input and record the new engine artifact (tools/pubrel/NEXT-SOURCE-OFFER.md). "
-                         "The version label, Bazel wrapper and prebuilt hash do not prove correspondence.")
+    names = [x264.get(field) for field in ("source_archive", "patch_archive", "aosp_build_script")]
+    if (x264.get("source_origin") != "aosp-archive" or x264.get("api_build") != 148
+            or not SHA1.fullmatch(x264.get("archive_revision", "")) or
+            not SHA1.fullmatch(x264.get("build_script_revision", "")) or len(set(names)) != len(names)
+            or any(name not in assets for name in names)
+            or not FILENAME.fullmatch(x264.get("snapshot_prefix", ""))):
+        raise ValueError("Next source offer: no complete registered x264 API 148 archive and AOSP materials")
+    return x264
+
+
+def check_x264_snapshot(src, lock):
+    x264 = check_x264_registration(lock)
+    # The source offer records a verified API-148 snapshot, not an assertion
+    # that its revision built the opaque AOSP Windows prebuilt.
+    with tarfile.open(src / x264["source_archive"], "r:bz2") as tar:
+        name = f"{x264['snapshot_prefix']}/x264.h"
+        matches = [entry for entry in tar if entry.name == name]
+        if len(matches) != 1 or not matches[0].isfile() or matches[0].size > 100_000:
+            raise ValueError("Next source offer: missing or invalid x264 snapshot header")
+        if not re.search(rb"(?m)^#define[ \t]+X264_BUILD[ \t]+148[ \t]*\r?$",
+                         tar.extractfile(matches[0]).read()):
+            raise ValueError("Next source offer: x264 snapshot header is not API build 148")
+
+
+def check_artifact(lock, info, *, assembled):
+    check_x264_registration(lock)
     digest = (info.get("artifact") or {}).get("sha256")
     expected = lock["artifacts"].get(digest)
     if not expected:
@@ -109,6 +127,7 @@ def check_assets(src, lock):
     for name, record in sorted(lock["assets"].items()):
         checked_file(src, name, record)
     check_sevenzip_module(src, lock["components"]["sevenzip"])
+    check_x264_snapshot(src, lock)
 
 
 def check_firmware(qemu_dir, expected, lock):
@@ -131,6 +150,7 @@ def describe(lock, info):
     for component in lock["components"].values():
         lines.append(f"  {component['description']}")
     lines.extend(f"  {name} SHA-256 {record['sha256']} — {record['url']}"
+                 + (" (decode Gitiles TEXT/Base64)" if record.get("transport") == "gitiles-base64" else "")
                  for name, record in sorted(lock["assets"].items()))
     return "\n".join(lines + [SOURCES_END]) + "\n"
 
