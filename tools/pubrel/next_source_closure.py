@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import tarfile
+import zipfile
 
 
 LOCK_PATH = Path(__file__).resolve().parent / "config" / "next-source-lock.json"
@@ -40,11 +41,11 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def checked_file(root, rel, record):
+def checked_file(root, rel, record, message="missing or changed pinned file"):
     path = root / rel
     if (not path.is_file() or path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
             or path.stat().st_size != record["size"] or sha256(path) != record["sha256"]):
-        raise ValueError(f"Next source offer: missing or changed pinned file {rel}")
+        raise ValueError(f"Next source offer: {message}: {rel}")
     return path
 
 
@@ -104,23 +105,18 @@ def check_x264_snapshot(src, lock):
             raise ValueError("Next source offer: x264 snapshot header is not API build 148")
 
 
-def check_artifact(lock, info, *, assembled):
+def check_engine_base(lock, info):
     check_x264_registration(lock)
-    digest = (info.get("artifact") or {}).get("sha256")
-    expected = lock["artifacts"].get(digest)
-    if not expected:
-        raise ValueError("Next source offer: the engine ZIP SHA-256 has no reviewed source registration")
-    if assembled:
-        qemu = [g for g in info.get("series", []) if g.get("repo") == "third_party/qemu"]
-        if (len(qemu) != 1 or qemu[0].get("tree") != expected["qemu_tree"]
-                or qemu[0].get("base") != expected["qemu_base"]
-                or info.get("version") != expected["version"]
-                or info.get("base_commit") != expected["goldfish_base"]):
-            raise ValueError("Next source offer: assembled engine provenance does not match its registered artifact")
-    return expected
+    base = info.get("base_commit")
+    if not isinstance(base, str) or not SHA1.fullmatch(base) or base not in lock["aosp_source_bases"]:
+        raise ValueError("Next source offer: unregistered AOSP Goldfish base. Review the candidate's "
+                         "dependency source inputs and update next-source-lock.json; see tools/pubrel/NEXT-SOURCE-OFFER.md.")
+    return base
 
 
 def check_assets(src, lock):
+    if not src.is_dir():
+        raise ValueError("Next source offer: missing next-sources/ in the release baseline; see tools/pubrel/NEXT-SOURCE-OFFER.md")
     names = set(lock["assets"])
     if any(not FILENAME.fullmatch(name) for name in names) or len({n.casefold() for n in names}) != len(names):
         raise ValueError("Next source lock: invalid source asset path set")
@@ -130,25 +126,57 @@ def check_assets(src, lock):
     check_x264_snapshot(src, lock)
 
 
-def check_firmware(qemu_dir, expected, lock):
-    if lock["firmware_tree"] != expected["qemu_tree"]:
-        raise ValueError("Next source offer: firmware lock belongs to a different QEMU source tree")
+def checked_firmware_set(lock, actual):
     firmware = lock["firmware"]
     if any(not FIRMWARE_PATH.fullmatch(rel) for rel in firmware):
         raise ValueError("Next source lock: invalid firmware path")
-    actual = {p.relative_to(qemu_dir).as_posix() for p in qemu_dir.rglob("*") if p.is_file()}
     if actual != set(firmware):
-        raise ValueError("Next source offer: shipped firmware/keymaps do not match the registered file set")
+        raise ValueError("Next source offer: shipped firmware/keymaps do not match the registered file set. "
+                         "Review the candidate firmware and update next-source-lock.json; see tools/pubrel/NEXT-SOURCE-OFFER.md.")
+    return firmware
+
+
+def check_firmware(qemu_dir, lock):
+    firmware = checked_firmware_set(lock, {p.relative_to(qemu_dir).as_posix()
+                                           for p in qemu_dir.rglob("*") if p.is_file()})
     for rel, record in sorted(firmware.items()):
-        checked_file(qemu_dir, rel, record)
+        checked_file(qemu_dir, rel, record, message="shipped firmware does not match; review candidate sources and update next-source-lock.json")
+
+
+def check_firmware_zip(archive, lock):
+    """Read only firmware entries from an engine ZIP already validated by next_engine_info."""
+    prefix = "emulator/share/qemu/"
+    with zipfile.ZipFile(archive) as z:
+        members = {}
+        for info in z.infolist():
+            name = info.orig_filename
+            if name.casefold().startswith(prefix) and not info.is_dir():
+                rel = name[len(prefix):]
+                if not name.startswith(prefix) or rel.casefold() in members:
+                    raise ValueError("Next source offer: noncanonical or duplicate firmware ZIP entry")
+                members[rel.casefold()] = info
+        firmware = checked_firmware_set(lock, {i.orig_filename[len(prefix):] for i in members.values()})
+        for rel, record in sorted(firmware.items()):
+            entry = members[rel.casefold()]
+            if entry.file_size == record["size"]:
+                with z.open(entry) as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() == record["sha256"]:
+                        continue
+            raise ValueError(f"Next source offer: changed firmware {rel}; review the candidate's source "
+                             "and update next-source-lock.json; see tools/pubrel/NEXT-SOURCE-OFFER.md.")
 
 
 def describe(lock, info):
     lines = ["", SOURCES_BEGIN, "Windows Next: corresponding third-party sources / 新引擎第三方对应源码",
-             f"  Engine ZIP SHA-256: {info['artifact']['sha256']}",
+             f"  Engine ZIP SHA-256: {info['artifact']['sha256']} (build integrity; not the source-profile key).",
+             f"  Registered AOSP Goldfish base: {info['base_commit']}.",
              f"  Exact inputs, firmware file hashes, upstream commits, build recipes and licenses: {LOCK_NAME}."]
+    lines.append("  The Windows Next QEMU binary that links FFmpeg and x264 is distributed as a whole under "
+                 "GPL-2.0-or-later for that linked configuration. See section 8 and this section for source; "
+                 "the included upstream notices still govern individual components.")
     for component in lock["components"].values():
-        lines.append(f"  {component['description']}")
+        lines.append(f"  {component['description']} ({component['spdx']})" if "spdx" in component
+                     else f"  {component['description']}")
     lines.extend(f"  {name} SHA-256 {record['sha256']} — {record['url']}"
                  + (" (decode Gitiles TEXT/Base64)" if record.get("transport") == "gitiles-base64" else "")
                  for name, record in sorted(lock["assets"].items()))

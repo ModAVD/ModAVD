@@ -148,12 +148,69 @@ def strings(data):
             yield line
 
 
-def scan_files(files, allowlist):
+ARCHIVE_SUFFIXES = (".tar.xz", ".tar.gz", ".tar.bz2")
+MAX_TAR_MEMBERS = 250_000
+MAX_TAR_MEMBER_BYTES = 512 * 1024 * 1024
+MAX_TAR_TOTAL_BYTES = 16 * 1024 * 1024 * 1024
+
+
+def is_source_archive(name):
+    return name.endswith(ARCHIVE_SUFFIXES)
+
+
+def read_allowlist(allowlist):
     rules = json.loads(Path(allowlist).read_text(encoding="utf-8"))
-    allowed_keys = {(e["file_sha256"], e["rule"], e["string_sha256"]) for e in rules["exceptions"] if "file_sha256" in e}
-    allowed_paths = {(e["path"], e["rule"], e["string_sha256"]) for e in rules["exceptions"] if "path" in e}
+    return (
+        {(e["file_sha256"], e["rule"], e["string_sha256"]) for e in rules["exceptions"] if "file_sha256" in e},
+        {(e["path"], e["rule"], e["string_sha256"]) for e in rules["exceptions"] if "path" in e},
+        {(e["archive"], e["archive_sha256"], e["member"], e["member_sha256"], e["rule"])
+         for e in rules.get("immutable_archive_members", [])},
+    )
+
+
+def allowed_exception(entry, rules, archive_name=None):
+    by_file, by_path, by_archive = rules
+    rule, string = entry["rule"], entry["string_sha256"]
+    return ((entry["file_sha256"], rule, string) in by_file or
+            (entry["path"], rule, string) in by_path or
+            (archive_name, entry.get("archive_sha256"), entry.get("archive_member"), entry["file_sha256"], rule) in by_archive)
+
+
+def safe_archive_members(archive):
+    """Yield only regular, bounded members from the tar stream; never follow links."""
+    seen = set()
+    total = 0
+    for count, member in enumerate(archive, 1):
+        if count > MAX_TAR_MEMBERS:
+            raise ValueError("Source archive has too many members")
+        name = member.name.removeprefix("./")
+        if member.isdir():
+            name = name.rstrip("/")
+            if name in ("", "."):
+                continue
+        parts = name.split("/")
+        if (not name or any(p in ("", ".", "..") for p in parts)
+                or chr(92) in name or ":" in name or any(ord(c) < 32 for c in name)):
+            raise ValueError("Unsafe source archive member path")
+        if member.isdir() or member.issym() or member.islnk():
+            continue
+        if not member.isfile() or member.issparse():
+            raise ValueError("Unsupported source archive member type")
+        if name in seen or not 0 <= member.size <= MAX_TAR_MEMBER_BYTES:
+            raise ValueError("Duplicate or oversized source archive member")
+        total += member.size
+        if total > MAX_TAR_TOTAL_BYTES:
+            raise ValueError("Uncompressed source archive size exceeds the scan limit")
+        seen.add(name)
+        with archive.extractfile(member) as data:
+            yield member.name, data.read()
+
+
+def scan_files(files, allowlist):
+    rules = read_allowlist(allowlist)
+    names_with_archive_exceptions = {name for name, *_ in rules[2]}
     report = {"files_scanned": 0, "failures": [], "allowed": []}
-    def blob(name, data):
+    def blob(name, data, archive_name=None, archive_sha=None, archive_member=None):
         report["files_scanned"] += 1
         lower = data.lower()
         if not any(needle in lower for needle in NEEDLES):
@@ -176,7 +233,9 @@ def scan_files(files, allowlist):
                 if file_sha is None:
                     file_sha = hashlib.sha256(data).hexdigest()
                 entry = {"file": name, "path": logical_path, "rule": rule, "file_sha256": file_sha, "string_sha256": digest}
-                if (file_sha, rule, digest) in allowed_keys or (logical_path, rule, digest) in allowed_paths:
+                if archive_sha:
+                    entry.update(archive_sha256=archive_sha, archive_member=archive_member)
+                if allowed_exception(entry, rules, archive_name):
                     report["allowed"].append(entry)
                 else:
                     matches = list(rx.finditer(string))
@@ -184,12 +243,18 @@ def scan_files(files, allowlist):
                     report["failures"].append(entry)
     for path, name in files:
         path = Path(path)
-        if name.endswith((".tar.xz", ".tar.gz")):
+        if is_source_archive(name):
             print(f"Scanning source members: {name}", flush=True)
-            with tarfile.open(path, "r|*") as archive:
-                for member in archive:
-                    if member.isfile():
-                        blob(name + "!" + member.name, archive.extractfile(member).read())
+            with path.open("rb") as source:
+                archive_sha = None
+                if name in names_with_archive_exceptions:
+                    # Hash the original bytes of the same opened input before awarding
+                    # any member exception. A modified or renamed archive is still scanned.
+                    archive_sha = hashlib.file_digest(source, "sha256").hexdigest()
+                    source.seek(0)
+                with tarfile.open(fileobj=source, mode="r|*") as archive:
+                    for member, data in safe_archive_members(archive):
+                        blob(name + "!" + member, data, name, archive_sha, member)
         else:
             blob(name, path.read_bytes())
     return report

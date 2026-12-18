@@ -2,18 +2,6 @@
   "schema": 1,
   "platform": "windows-x86_64",
   "documentation": "tools/pubrel/NEXT-SOURCE-OFFER.md",
-  "firmware_tree": "796fe4a6b72053d2726c9e164dffee362df9e85a",
-  "artifacts": {
-    "584659f2b13aee91d333cc47b10277d58ec735b77e64f3be5113f2fec7ade9a4": {
-      "version": "0.53.0",
-      "goldfish_base": "e5796de409e8e612fa969f313ceabb4a9ea61d93",
-      "qemu_base": "e5999e05bcf002fbb49efe65942849d55b71488a",
-      "qemu_tree": "796fe4a6b72053d2726c9e164dffee362df9e85a",
-      "qemu_source": "https://github.com/ModAVD/ModAVDQemu/tree/3d7e5bcdcd72096c8242d022f390c1924b92a8f8",
-      "basis": "ModAVD v0.53.0 published engine artifact and packaged firmware; a new engine ZIP requires its own reviewed source registration.",
-      "published_release": "https://github.com/ModAVD/ModAVD/releases/tag/v0.53.0"
-    }
-  },
   "components": {
     "ffmpeg": {
       "description": "FFmpeg 8.0 upstream originals and the complete fixed AOSP build tree, including build configuration. Windows x86-64 enables GPL and libx264; no nonfree flag. Follow file-specific terms.",
@@ -38,7 +26,7 @@
     },
     "sevenzip": {
       "description": "7-Zip 24.09 official archive, original Bazel registry metadata, path-mapping patch and full overlay.",
-      "spdx": "LGPL-2.1-or-later AND BSD-3-Clause AND BSD-2-Clause (see tree and registry notices)",
+      "spdx": "LGPL-2.1-or-later AND BSD-3-Clause AND BSD-2-Clause (compiled target). The upstream source archive also contains files subject to the unRAR restriction; this Windows target does not compile the Rar portion.",
       "archive": "7zip-24.09.tar.gz",
       "module": "sevenzip-24.09-module.tar.gz",
       "registry_commit": "3085c55124eb9bcf544c56032d154a1c7b3bdbf6",
@@ -533,9 +521,54 @@
       "release": "https://github.com/ModAVD/ModAVDx264/releases/tag/v0.148",
       "files": [
         "aosp-build-x264.sh",
+        "x264-module-0.148.tar.gz",
         "x264-snapshot-20170103-2245-patches.tar.xz",
         "x264-snapshot-20170103-2245.tar.bz2"
-      ]
+      ],
+      "checksum_list_sha256": "4771a88f582cc921572d206798ade69c0633b9651e3e0822949f4cb04b16b1af"
     }
-  ]
+  ],
+  "aosp_source_bases": {
+    "e5796de409e8e612fa969f313ceabb4a9ea61d93": {
+      "reference_engine_zip_sha256": "584659f2b13aee91d333cc47b10277d58ec735b77e64f3be5113f2fec7ade9a4",
+      "reference_qemu_source_tree": "796fe4a6b72053d2726c9e164dffee362df9e85a",
+      "version": "0.53.0",
+      "qemu_base": "e5999e05bcf002fbb49efe65942849d55b71488a",
+      "qemu_source": "https://github.com/ModAVD/ModAVDQemu/tree/3d7e5bcdcd72096c8242d022f390c1924b92a8f8",
+      "published_release": "https://github.com/ModAVD/ModAVD/releases/tag/v0.53.0",
+      "basis": "Official v0.53.0 reference bytes establish the source offer for this AOSP Goldfish base and exact unchanged firmware. A rebuilt engine ZIP and QEMU patch tree are allowed; the build manifest/ZIP integrity and shipped firmware are checked separately."
+    }
+  },
+  "notice_licenses": {
+    "FFmpeg-x264-GPL-2.0.txt": {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "member": "COPYING.GPLv2",
+      "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+      "size": 18092
+    },
+    "SeaBIOS-GPL-3.0.txt": {
+      "archive": "seabios-b52ca86e.tar.gz",
+      "member": "seabios-b52ca86e094d19b58e2304417787e96b940e39c6/COPYING",
+      "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+      "size": 35147
+    },
+    "SeaBIOS-LGPL-3.0.txt": {
+      "archive": "seabios-b52ca86e.tar.gz",
+      "member": "seabios-b52ca86e094d19b58e2304417787e96b940e39c6/COPYING.LESSER",
+      "sha256": "a853c2ffec17057872340eee242ae4d96cbf2b520ae27d903e1b2fef1a5f9d1c",
+      "size": 7639
+    },
+    "iPXE-GPL-2.0.txt": {
+      "archive": "ipxe-4bd064de.tar.gz",
+      "member": "ipxe-4bd064de239dab2426b31c9789a1f4d78087dc63/COPYING.GPLv2",
+      "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+      "size": 18092
+    },
+    "iPXE-UBDL.txt": {
+      "archive": "ipxe-4bd064de.tar.gz",
+      "member": "ipxe-4bd064de239dab2426b31c9789a1f4d78087dc63/COPYING.UBDL",
+      "sha256": "5be9d2f0268908f2eeb87578d9b730caf6f7b36bdc7a520b1a176f9ac0bf1db8",
+      "size": 2931
+    }
+  }
 }

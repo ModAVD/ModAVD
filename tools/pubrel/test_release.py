@@ -156,6 +156,92 @@ class ReleaseChecks(unittest.TestCase):
         self.assertTrue(any(e["file"] == "wide" and e["rule"] == "realname" for e in report["failures"]))
         self.assertTrue(any("!" in e["file"] and e["rule"] == "user-path" for e in report["failures"]))
 
+    def test_privacy_bzip2_members_are_scanned_without_extracting_links_or_traversal(self):
+        root = self.folder()
+        allow = root / "allowlist.json"
+        release.save(allow, {"exceptions": []})
+        data = b"Copyright Qwerzy"
+        archive = root / "fixture.tar.bz2"
+        with self.private_rules():
+            with tarfile.open(archive, "w:bz2") as tar:
+                member = tarfile.TarInfo("safe/upstream.txt")
+                member.size = len(data)
+                tar.addfile(member, io.BytesIO(data))
+                link = tarfile.TarInfo("safe/link")
+                link.type = tarfile.SYMTYPE
+                link.linkname = "../outside"
+                tar.addfile(link)
+            report = privacy.scan_files([(archive, archive.name)], allow)
+            self.assertEqual(report["files_scanned"], 1)
+            self.assertEqual([e["path"] for e in report["failures"]], ["safe/upstream.txt"])
+            with tarfile.open(archive, "w:bz2") as tar:
+                member = tarfile.TarInfo("../outside.txt")
+                member.size = len(data)
+                tar.addfile(member, io.BytesIO(data))
+            with self.assertRaisesRegex(ValueError, "Unsafe source archive member path"):
+                privacy.scan_files([(archive, archive.name)], allow)
+            self.assertFalse((root.parent / "outside.txt").exists())
+
+    def test_privacy_immutable_archive_exception_is_bound_to_path_and_both_digests(self):
+        root = self.folder()
+        target = root / "upstream.tar.bz2"
+        filename, member = target.name, "original/upstream.txt"
+        data = b"Copyright Qwerzy"
+        def make(extra):
+            with tarfile.open(target, "w:bz2") as tar:
+                for name, payload in ((member, data), ("original/unrelated.txt", extra)):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(payload)
+                    tar.addfile(info, io.BytesIO(payload))
+
+        make(b"unaltered")
+        expected = {"archive": filename, "archive_sha256": release.sha(target), "member": member,
+                    "rule": "realname", "member_sha256": hashlib.sha256(data).hexdigest()}
+        allow = root / "allowlist.json"
+        release.save(allow, {"exceptions": [], "immutable_archive_members": [expected]})
+        cache = root / "cache.json"
+        with self.private_rules():
+            # Correct parent file name and both hashes; the optional cache must also retain that identity.
+            first = release.cached_privacy_scan(privacy, [(target, filename)], allow, cache)
+            self.assertEqual((len(first["allowed"]), len(first["failures"])), (1, 0))
+            second = release.cached_privacy_scan(privacy, [(target, filename)], allow, cache)
+            self.assertEqual(second["cache"]["hits"], 1)
+            renamed = release.cached_privacy_scan(privacy, [(target, "renamed.tar.bz2")], allow, cache)
+            self.assertEqual((len(renamed["allowed"]), len(renamed["failures"])), (0, 1))
+            # Expect no exception even if the originally matched member itself is unchanged,
+            # but another member in its parent archive is replaced.
+            make(b"modified!")
+            changed = privacy.scan_files([(target, filename)], allow)
+            self.assertEqual((len(changed["allowed"]), len(changed["failures"])), (0, 1))
+            # An exact parent hash with the wrong expected member hash must equally fail closed.
+            expected["archive_sha256"], expected["member_sha256"] = release.sha(target), "f" * 64
+            release.save(allow, {"exceptions": [], "immutable_archive_members": [expected]})
+            changed = privacy.scan_files([(target, filename)], allow)
+            self.assertEqual((len(changed["allowed"]), len(changed["failures"])), (0, 1))
+
+    def test_next_distribution_notices_copy_the_pinned_full_texts(self):
+        root = self.folder()
+        license_root = root / "LICENSES"
+        license_root.mkdir()
+        engine = root / "sdk/emulator/engine-next"
+        (engine / "bin").mkdir(parents=True)
+        (engine / "share/qemu").mkdir(parents=True)
+        (engine / "bin/qemu-system-x86_64.exe").write_bytes(b"synthetic executable")
+        for rel in ("bios.bin", "efi-virtio.rom"):
+            (engine / "share/qemu" / rel).write_bytes(b"synthetic ROM")
+        (engine / "notice.md").write_text("Original license notices\n", encoding="utf-8")
+        text, rows = release.next_distribution_notices(root)
+        self.assertIn("links FFmpeg and x264 and is distributed as a whole under GPL-2.0-or-later", text)
+        self.assertEqual([r[0] for r in rows], ["Windows Next QEMU (FFmpeg and x264 linked)", "SeaBIOS 1.17.0", "iPXE EFI ROMs"])
+        self.assertIn("./engine-next/share/qemu/bios.bin", text)
+        self.assertIn("./engine-next/share/qemu/efi-virtio.rom", text)
+        self.assertNotIn("vgabios-virtio.bin", text)
+        notice = (engine / "notice.md").read_text(encoding="utf-8")
+        for name, pinned in release.next_sources.load_lock()["notice_licenses"].items():
+            self.assertIn("../../../LICENSES/" + name, notice)
+            self.assertEqual(release.sha(license_root / name), pinned["sha256"])
+        self.assertIn("Original license notices", notice)
+
     def test_privacy_ascii_fallback_keeps_odd_length_usernames(self):
         path = self.folder()
         file, allow = path / "binary", path / "allow.json"
@@ -6191,10 +6277,9 @@ class NextSourceClosureChecks(unittest.TestCase):
         self.tar_payload = payload
         self.write_module()
         self.lock = {
-            "schema": 1, "platform": "windows-x86_64", "firmware_tree": self.tree,
+            "schema": 1, "platform": "windows-x86_64",
             "firmware": {"bios.bin": record(self.firmware / "bios.bin")},
-            "artifacts": {self.digest: {"version": self.version, "goldfish_base": self.base,
-                                        "qemu_base": self.base, "qemu_tree": self.tree}},
+            "aosp_source_bases": {self.base: {"reference_engine_zip_sha256": self.digest}},
             "assets": {p.name: record(p) for p in self.src.iterdir()},
             "supplemental_mirrors": [{"label": "Supplemental source fixture",
                                       "release": "https://example.invalid/optional-release",
@@ -6221,36 +6306,53 @@ class NextSourceClosureChecks(unittest.TestCase):
                 tar.addfile(member, io.BytesIO(body))
 
     def test_next_source_x264_same_api_passes_without_exact_prebuilt_revision(self):
-        manifest = self.work / "build-next-manifest.json"
-        release.save(manifest, self.engine)
-        args = SimpleNamespace(next_engine=self.work / "sdk.zip", next_engine_manifest=manifest, baseline=self.baseline)
-        with (mock.patch.object(release.next_sources, "load_lock", return_value=self.lock),
-              mock.patch.object(release, "preflight") as preflight):
+        with mock.patch.object(release.next_sources, "load_lock", return_value=self.lock):
+            src, _ = release.next_source_inputs(self.baseline, self.engine)
+            self.assertEqual(src, self.src)
+        with mock.patch.object(release, "preflight") as preflight:
+            args = SimpleNamespace()
             release.release_preflight(args)
+            self.assertTrue(args.verify_next_source_offer)
             preflight.assert_called_once_with(args)
-            preflight.reset_mock()
-            release.release_preflight(SimpleNamespace())
-            preflight.assert_called_once()
 
     def test_next_source_x264_requires_real_matching_archive_and_api(self):
-        manifest = self.work / "build-next-manifest.json"
-        release.save(manifest, self.engine)
-        args = SimpleNamespace(next_engine=self.work / "sdk.zip", next_engine_manifest=manifest, baseline=self.baseline)
-        with (mock.patch.object(release.next_sources, "load_lock", return_value=self.lock),
-              mock.patch.object(release, "preflight") as preflight):
+        with mock.patch.object(release.next_sources, "load_lock", return_value=self.lock):
             original = self.x264.read_bytes()
             self.x264.unlink()
-            with self.assertRaisesRegex(ValueError, "missing or changed pinned file x264-src.tar.bz2"):
-                release.release_preflight(args)
+            with self.assertRaisesRegex(ValueError, "missing or changed pinned file"):
+                release.next_source_inputs(self.baseline, self.engine)
             # Same byte count, altered digest; still fail before the inner tar/API check.
             self.x264.write_bytes(bytes([original[0] ^ 1]) + original[1:])
-            with self.assertRaisesRegex(ValueError, "missing or changed pinned file x264-src.tar.bz2"):
-                release.release_preflight(args)
+            with self.assertRaisesRegex(ValueError, "missing or changed pinned file"):
+                release.next_source_inputs(self.baseline, self.engine)
             self.write_x264(149)
             self.lock["assets"][self.x264.name] = self.record(self.x264)
             with self.assertRaisesRegex(ValueError, "snapshot header is not API build 148"):
-                release.release_preflight(args)
-            preflight.assert_not_called()
+                release.next_source_inputs(self.baseline, self.engine)
+
+    def test_next_source_rebuilt_engine_checks_base_and_firmware_at_preflight(self):
+        stock = self.firmware.joinpath("bios.bin").read_bytes()
+        def build_zip(label, firmware):
+            path = self.work / f"{label}.zip"
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("emulator/bin/qemu-system-x86_64.exe", label.encode())
+                z.writestr("emulator/share/qemu/bios.bin", firmware)
+            return path
+
+        old = build_zip("0.53.0", stock)
+        new = build_zip("0.54.0", stock)
+        self.assertNotEqual(release.sha(old), release.sha(new))
+        for engine_zip, version in ((old, "0.53.0"), (new, "0.54.0")):
+            info = dict(self.engine, artifact={"sha256": release.sha(engine_zip)}, version=version,
+                        series=[{"repo": "third_party/qemu", "tree": "d" * 40}])
+            with mock.patch.object(release.next_sources, "load_lock", return_value=self.lock):
+                _, lock = release.next_source_inputs(self.baseline, info)
+                release.next_sources.check_firmware_zip(engine_zip, lock)
+        changed = build_zip("changed-rom", bytes([stock[0] ^ 1]) + stock[1:])
+        with self.assertRaisesRegex(ValueError, "changed firmware bios.bin.*update next-source-lock"):
+            release.next_sources.check_firmware_zip(changed, self.lock)
+        with self.assertRaisesRegex(ValueError, "unregistered AOSP Goldfish base.*update next-source-lock"):
+            release.next_sources.check_engine_base(self.lock, dict(self.engine, base_commit="f" * 40))
 
     def test_next_source_is_shared_by_dual_and_next_only(self):
         for next_only in (False, True):
@@ -6263,7 +6365,7 @@ class NextSourceClosureChecks(unittest.TestCase):
 
                 def baseline(_args):
                     dest.mkdir()
-                    previous = release.next_sources.describe(self.lock, {"artifact": {"sha256": "z" * 64}})
+                    previous = release.next_sources.describe(self.lock, dict(self.engine, artifact={"sha256": "z" * 64}))
                     (dest / "SOURCES.txt").write_text("Own source\n" + previous, encoding="utf-8")
                     release.save(self.out / "logs/source-assets.json", [])
 
@@ -6286,7 +6388,7 @@ class NextSourceClosureChecks(unittest.TestCase):
                         release.bundle(self.args)
                     self.assertFalse(any(self.out.glob("*-sources.zip")))
 
-    def test_next_source_rejects_unknown_engine_bad_source_and_incomplete_roms_before_stage(self):
+    def test_next_source_rejects_unknown_base_bad_source_and_incomplete_roms_before_stage(self):
         def attempt(snapshot_engine, pattern):
             release.save(self.out / "snapshot.json", {"version": self.version, "engine_next": snapshot_engine})
             with (mock.patch.object(release.next_sources, "load_lock", return_value=self.lock),
@@ -6295,8 +6397,7 @@ class NextSourceClosureChecks(unittest.TestCase):
                     release.release_sources(self.args)
                 stage.assert_not_called()
 
-        attempt(dict(self.engine, artifact={"sha256": "f" * 64}), "no reviewed source registration")
-        attempt(dict(self.engine, base_commit="f" * 40), "assembled engine provenance")
+        attempt(dict(self.engine, base_commit="f" * 40), "unregistered AOSP Goldfish base")
         self.tar_payload["patches/example.patch"] = b"changed"
         self.write_module()
         self.lock["assets"]["registry.tar.gz"] = self.record(self.src / "registry.tar.gz")
@@ -6308,7 +6409,7 @@ class NextSourceClosureChecks(unittest.TestCase):
         attempt(self.engine, "registered file set")
         (self.firmware / "extra.rom").unlink()
         (self.firmware / "bios.bin").write_bytes(b"edited firmware")
-        attempt(self.engine, "missing or changed pinned file bios.bin")
+        attempt(self.engine, "shipped firmware does not match.*bios.bin")
 
 
 if __name__ == "__main__":
