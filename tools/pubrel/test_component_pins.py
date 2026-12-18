@@ -95,7 +95,7 @@ class Pins(unittest.TestCase):
                 apk = self.apk_fixture("com.modavd.applist_10401.apk", "1.4.1", 10401, utf8=utf8)
                 self.assertEqual(pins.apk_manifest_version(apk), ("1.4.1", 10401))
                 with mock.patch.object(release, "git", side_effect=AssertionError("must not read source manifest")):
-                    release.validate_tagged_apk(record, apk, 10401)
+                    release.validate_tagged_apk(record, apk, pins.launcher_apk_code(record["version"], apk.name))
 
     def test_tagged_apk_rejects_mismatched_metadata(self):
         record = dict(release_repo="ModAVD/ModAVDHostIME", tag="v1.4.1", version="1.4.1")
@@ -108,7 +108,12 @@ class Pins(unittest.TestCase):
     def test_legacy_launcher_code_and_code_only_installer(self):
         record = dict(release_repo="ModAVD/ModAVDLauncher", tag="v1.4.0", version="1.4.0")
         launcher = self.apk_fixture("com.modavd.applist_5.apk", "1.4.0", 5)
-        release.validate_tagged_apk(record, launcher, 5)
+        release.validate_tagged_apk(record, launcher, pins.launcher_apk_code(record["version"], launcher.name))
+        self.assertEqual(pins.launcher_apk_code("1.3.0", "com.modavd.applist_4.apk"), 4)
+        with self.assertRaisesRegex(ValueError, "must use versionCode 10401"):
+            pins.launcher_apk_code("1.4.1", launcher.name)
+        with self.assertRaisesRegex(ValueError, "must use versionCode 5"):
+            pins.launcher_apk_code("1.4.0", "com.modavd.applist_10400.apk")
         installer = self.apk_fixture("InstallerX-Revived-online-26.09.apk", None, 1553)
         self.assertEqual(pins.apk_manifest_version_code(installer), 1553)
         with self.assertRaisesRegex(ValueError, "exactly one Android versionName"):

@@ -1898,10 +1898,8 @@ def public_sources(args):
                 raise ValueError(f"Manager release must contain one non-empty {name}")
     filename, path = next(iter(assets["launcher"].items()))
     launcher = own["launcher"]
-    launcher.update(filename=filename, version_code=int(pins.LAUNCHER_ASSET.fullmatch(filename)[1]),
+    launcher.update(filename=filename, version_code=pins.launcher_apk_code(launcher["version"], filename),
                     size=path.stat().st_size, sha256=sha(path))
-    # Historical Launcher (e.g. v1.4.0 with code 5) predates the new formula.
-    # Require the actual manifest to agree with its tag name and filename code.
     validate_tagged_apk(launcher, path, launcher["version_code"])
     ime = own["ime"]
     ime["version_code"] = pins.apk_code(ime["version"])

@@ -21,6 +21,8 @@ VERSION = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 PRERELEASE = dict(community_nuxtui="nuxtui", community_flutter="flutterui")
 # A pattern is allowed only when the component owns an independent versionCode.
 LAUNCHER_ASSET = re.compile(r"com\.modavd\.applist_([1-9][0-9]*)\.apk")
+# Already-published releases from before the tag-derived versionCode.
+LEGACY_LAUNCHER_CODES = {"1.3.0": 4, "1.4.0": 5}
 INSTALLER_ASSET = re.compile(r"InstallerX-Revived-online-[0-9]+(?:\.[0-9]+){1,2}\.apk")
 INSTALLER_TAG = re.compile(r"v?[0-9]{1,6}(?:\.[0-9]{1,6}){1,2}")
 ARCHIVES = {
@@ -362,11 +364,21 @@ def input_root(args):
 def apk_code(version):
     major, minor, patch = (int(field) for field in version.split("."))
     if minor > 99 or patch > 99:
-        raise ValueError("IME version fields would collide in versionCode")
+        raise ValueError("APK version fields would collide in versionCode")
     code = major * 10_000 + minor * 100 + patch
     if not 0 < code <= 2_100_000_000:
-        raise ValueError("IME versionCode is outside Android's supported range")
+        raise ValueError("APK versionCode is outside Android's supported range")
     return code
+
+
+def launcher_apk_code(version, filename):
+    expected = LEGACY_LAUNCHER_CODES.get(version)
+    if expected is None:
+        expected = apk_code(version)
+    name = LAUNCHER_ASSET.fullmatch(filename)
+    if name is None or name[1] != str(expected):
+        raise ValueError(f"Launcher {version}: attachment {filename!r} must use versionCode {expected}")
+    return expected
 
 
 def apk_manifest_version_code(apk):
