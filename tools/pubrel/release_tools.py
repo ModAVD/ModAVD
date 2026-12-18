@@ -292,6 +292,7 @@ KERNELSU_SHA_RE = r'(?m)^\s*OfficialLKMSHA256\s*=\s*"([0-9a-f]{64})"'
 # Written by hand (changelog-collect --note, with its English --note-en): what the user has to do for this version.
 # Kept when collecting again.
 NOTE_CATEGORY = "说明"
+COMPONENT_ONLY_NOTE = ("本版只有组件更新", "This release only updates components")
 # changelog.json keeps the English items next to the Chinese ones as "changes_en", under these names; they are
 # rendered below the separator (What's new), so neither MirrorChyan nor the machine line carries them.
 CATEGORY_EN = {"新增": "New", "变更": "Changed", "修复": "Fixed", "移除": "Removed", "说明": "Notes"}
@@ -774,7 +775,8 @@ def collect_changelog(path, version, number, changes, notes=None, min_automas=..
         if len(kept_zh) != len(kept_en):
             raise ValueError(f"{tag} 已有的「{NOTE_CATEGORY}」没有英文：用 --note 和 --note-en 重新给 / the {tag} entry's "
                              f"{NOTE_CATEGORY} items have no English: give them again with --note and --note-en")
-        kept = list(zip(kept_zh, kept_en))
+        # Re-evaluate the fallback against current fragments and components instead of preserving it as a manual note.
+        kept = [pair for pair in zip(kept_zh, kept_en) if pair != COMPONENT_ONLY_NOTE]
     if kept:
         changes[NOTE_CATEGORY] = kept
     if not changes:
@@ -782,7 +784,7 @@ def collect_changelog(path, version, number, changes, notes=None, min_automas=..
         # (in particular, external projects), so record that limited fact rather than copying external notes.
         if not any(row.get("status") != "unknown" for row in (component_updates or {}).values()):
             raise ValueError(f"Nothing to announce for {tag}: no new {checks.FRAGMENT_DIR} file anywhere; add an item with --note")
-        changes[NOTE_CATEGORY] = [("本版只有组件更新", "This release only updates components")]
+        changes[NOTE_CATEGORY] = [COMPONENT_ONLY_NOTE]
     if min_automas is ...:
         min_automas = old["min_automas"] if old else (entries[0]["min_automas"] if entries else None)
     order = [c for c in checks.CATEGORIES if c in changes]
@@ -5201,7 +5203,8 @@ def text_fields(version, number, upstream, changelog, own=None, engine=None, *, 
             "PRODUCT_CHANGES": "\n\n## 更新内容\n\n" + changes if changes else "",
             "COMPONENT_UPDATES": ("\n\n" + updates) if updates else "",
             "COMPONENTS_EN": components_en, "ENGINE_NEXT_EN": engine_text_en,
-            "CHANGES_EN": changes_en, "COMPONENT_UPDATES_EN": ("\n\n" + updates_en) if updates_en else ""}
+            "CHANGES_EN": ("\n\n" + changes_en) if changes_en else "",
+            "COMPONENT_UPDATES_EN": ("\n\n" + updates_en) if updates_en else ""}
 
 
 def render_notes(fields):
