@@ -35,7 +35,7 @@ if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponents', 'Get-ReleaseVersionLine', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Open-ReleaseWorktree', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
-    'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
+    'Get-PatchExport', 'Get-PreviousEngineRegistration', 'Get-PreviousPublishedSeries', 'Get-RegisteredSourceTagHead', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs',
     'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
@@ -1193,6 +1193,19 @@ Check ($again.Head -eq $next.Head) 'next minor: rerun gives the same head'
 Invoke-Git $replay branch -f next/release/0.52 $q
 Check-Throws { Invoke-ReplayNextQemu $false } '上一版的头' 'next minor: previous head without its patches stops'
 Invoke-Git $replay branch -f next/release/0.52 $drift
+# A repack has the third patch in its checkout but shipped the old two-patch tag.
+$previousBuiltTag = $prevTag
+Add-Commit $Repository 'patches/series.json' (ConvertTo-Json -InputObject $rows) 'three registered, two shipped' | Out-Null
+$actualQemu = [ordered]@{ dir = 'next/qemu/1'; repo = 'third_party/qemu'; base = $q; head = $qBuiltHead2; count = 2; tree = $qTree }
+$carried = @{ tag = $previousBuiltTag; commit = (Invoke-Git $Repository rev-parse $previousBuiltTag); series = @($actualQemu) + $oldRows }
+Add-Commit $Repository 'release/0.52.2.engine-sources.json' (ConvertTo-Json -InputObject $carried -Depth 5) 'repack source record' | Out-Null
+$prevTag = 'v0.52.2'
+Invoke-Git $Repository tag $prevTag
+$afterRepack = Invoke-ReplayNextQemu $false
+Check ($afterRepack.Prev -eq $drift -and (Invoke-Git $replay rev-parse "$($afterRepack.Head)~1") -eq $drift -and (Get-Tree $replay $afterRepack.Head) -eq $q3Tree) 'rebuild after a repack applies only the third patch on the published head'
+$issueText = Get-IssuePatchText @($afterRepack) @(Get-PreviousPublishedSeries (Get-PreviousEngineRegistration))
+Check ($issueText -match 'QEMU patch three' -and $issueText -notmatch 'QEMU patch two') 'rebuild after a repack includes the third patch in issue planning'
+$prevTag = $previousBuiltTag
 # 换了目录：上一版没有这个目录，从基线整组打
 $qDir2 = Join-Path $Wt 'patches\next\qemu\2'
 Copy-Item -LiteralPath $qDir -Destination $qDir2 -Recurse

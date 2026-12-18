@@ -37,7 +37,8 @@ param(
     [string]$MinorReason = '',
     # the new engine is rebuilt for this release: the minor version advances
     [switch]$EngineRebuilt,
-    [string[]]$KeepIncoming = @()
+    [string[]]$KeepIncoming = @(),
+    [string[]]$EngineHold = @()
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -71,6 +72,9 @@ foreach ($item in @($Hold | ForEach-Object { $_ -split ',' } | ForEach-Object { 
 foreach ($item in @($Unhold | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { $arguments += @('--unhold', $item) }
 foreach ($topic in ($KeepIncoming -split ',')) {
     if ($topic.Trim()) { $arguments += @('--keep-incoming', $topic.Trim()) }
+}
+foreach ($file in ($EngineHold -split ',')) {
+    if ($file.Trim()) { $arguments += @('--engine-hold', $file.Trim()) }
 }
 & $Python -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') @arguments
 if ($LASTEXITCODE -ne 0) { throw "release_tools.py 返回 $LASTEXITCODE" }

@@ -28,3 +28,9 @@ For offline assembly, use `-ComponentsDir` with its `components.resolved.json`, 
 - `release-chain.ps1 -Until package` resolves components and collects notes before assembly. Resume with `replay`, `issues`, `release-commit` or `pr`; changed inputs require a new package.
 - `-DryRun` does not write remotely, but may read official release data, download published inputs or query issues. Offline preparation uses `-NoFetch -ComponentsDir ... -Until package`; the existing read-only official transition-release check still applies to Next-only.
 - Source archives use the exact commits behind selected component tags; InstallerX uses the corresponding-source attachment of its own release. `modavd-manifest.json.components` records repository, version, APK-only version code, and actual `size`/`sha256` for each placed file. The publish plan and issues file record the exact selected tags.
+
+### Reuse an already released Next engine build
+
+Same-version builds must match the current patch registration. For a repack, pass the previous engine ZIP and build manifest. Packaging still checks the full ZIP size and SHA-256, internal marker, and individual files. If registration has advanced, an earlier release tag must match the exact artifact digest, patch bases, counts, and trees. The source bundle includes the historical registration and patch bytes; the chain verifies the existing organization source tags without replaying or publishing them again. If it cannot prove the match, it stops. When the patch groups still match, the normal path applies. The next rebuild resumes from the actual published source head.
+
+Unshipped patches, their release-note fragments, and associated issues are deferred. If a fragment cannot be mapped, review it and use `-Hold ModAVD:<file>`. Logs, the release pull request, and the announcement identify the reused build. Pass `-RequireRebuiltEngine` to `release-chain.ps1` or `release.ps1` when a fresh engine is required.
