@@ -8,7 +8,7 @@
 # 要重发的组件（不带 -Apply 只打印，什么都不改）：
 #   - 管理器、截图库、输入法：组件仓库 upstream 的 release/<X>.<Y> 没有就在 main 头上建；落后 main 时不快进（release/* 只能经 PR 改），由下面改版本号的 PR 带上 main 的新提交、用合并提交合；
 #     在 <WorkRoot>\<仓库> 开 worktree（分支 release-prep/<版本>，从 main 头），改版本号（管理器 internal/buildinfo/buildinfo.go，
-#     截图库 CMakeLists.txt，输入法 ime/AndroidManifest.xml 的 versionName 0.N.P、versionCode N*100+P），提交，推到 fork，
+#     截图库 CMakeLists.txt，输入法 ime/AndroidManifest.xml 的 versionName M.N.P、versionCode M*10000+N*100+P），提交，推到 fork，
 #     开 PR 进 release/<X>.<Y>（标签 enhancement，正文 Refs ModAVD/ModAVD#341）。
 #   - KernelSU 模块：只有 main。main 的 targets.json 钉了值（上机验证过）才重发：tag v<版本> 由 publish-release.ps1 打在
 #     main 头上（release.yml 出草稿）；管理器这一版的发版分支上 internal/kernelsu/profile.go 的钉值（下载地址、大小、SHA-256）
@@ -124,7 +124,7 @@ foreach ($c in @($plan | Where-Object { $_.action -eq 'bump' -and $_.key -ne 'ke
     # 改版本号的 PR 从 main 头开，本身就带着 main 上的新提交；合的时候用合并提交（gh pr merge --merge），不用 squash。
     $s.MergeCommit = ($c.branch -eq 'behind')
     $edit = "$versionFile 改成 $Version"
-    if ($c.key -eq 'ime') { $p = $Version -split '\.'; $edit += "（versionCode $([int]$p[1] * 100 + [int]$p[2])）" }
+    if ($c.key -eq 'ime') { $edit += "（versionCode $($c.ime_version_code)）" }
     if ($c.kernelsu) { $edit += "，internal/kernelsu/profile.go 钉 ModAVDKernelSU $($c.kernelsu[0])（$($c.kernelsu[2]) 字节，$($c.kernelsu[3].Substring(0, 12))…）" }
     if ($c.kernelsu_next) { $edit += "，WindowsX64API37Profile 钉 $($c.kernelsu_next[0])/$($c.kernelsu_next[1])（$($c.kernelsu_next[2]) 字节，$($c.kernelsu_next[3].Substring(0, 12))…）" }
     $steps.Add(($s | Select-Object *)); $steps[-1].Kind = 'commit'; $steps[-1].What = "$($c.name)：在 $($s.Wt) 开 $prepBranch（从 $main12），$edit，提交"

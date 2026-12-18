@@ -2060,11 +2060,14 @@ CHAIN_COMPONENTS = (("manager", "ModAVDManager", MANAGER_VERSION_FILE), ("extras
 
 
 def ime_version_code(version):
-    """versionCode of the host IME rebuilt for package version 0.N.P: N*100+P (agents/版本与仓库.md)."""
-    x, n, p = checks.version_key("v" + version)
-    if x != 0 or not 0 <= p < 100:
-        raise ValueError(f"the host IME versionCode is N*100+P of a 0.N.P version with P < 100: {version}")
-    return n * 100 + p
+    """Encode the package version as the host IME's numeric Android versionCode."""
+    major, minor, patch = checks.version_key("v" + version)
+    if minor >= 100 or patch >= 100:
+        raise ValueError(f"the host IME versionCode requires minor and patch below 100: {version}")
+    code = major * 10_000 + minor * 100 + patch
+    if code > 0x7fff_ffff:
+        raise ValueError(f"the host IME versionCode exceeds a signed 32-bit integer: {version}")
+    return code
 
 
 def sub_once(pattern, repl, text, what):
@@ -2076,7 +2079,7 @@ def sub_once(pattern, repl, text, what):
 
 def bump_version_text(component, text, version):
     """`text` of the component's version file with this release's version written in: the manager's buildinfo.go,
-    ModAVDExtras' CMakeLists.txt, the host IME's AndroidManifest.xml (versionName 0.N.P, versionCode N*100+P)."""
+    ModAVDExtras' CMakeLists.txt, the host IME's AndroidManifest.xml (versionName and numeric versionCode)."""
     checks.version_key("v" + version)
     if component == "manager":
         return sub_once(r'(?m)^((?:var|const)\s+Version\s*=\s*")[^"]+(")', rf"\g<1>{version}\g<2>", text, MANAGER_VERSION_FILE)
@@ -2107,6 +2110,7 @@ def chain_plan(repos, version, release_branch, main_ref="refs/remotes/upstream/m
       action: reuse (no new commit: keeps its last release) / bump (new commits: release/<X>.<Y> gets this version) /
       prepared (release/<X>.<Y> already says this version) / stop (why says why);
       branch (bump, prepared): missing / at-main / behind (an ancestor of main, moved to main) / prepared;
+      ime_version_code (IME bump): numeric code for the version shown in the PowerShell plan;
       kernelsu, kernelsu_next: (tag, file, size, sha256) for each target to change on the manager branch.
     ModAVDKernelSU moves only to a module pinned in targets.json at main (lkm_* not null: verified on a device); new
     commits without one keep the last module (why says so). When it moves, the manager moves too: its pin changes."""
@@ -2173,6 +2177,8 @@ def chain_plan(repos, version, release_branch, main_ref="refs/remotes/upstream/m
         item = plan[key]
         if item["action"] != "bump" or key == "kernelsu":
             continue
+        if key == "ime":
+            item["ime_version_code"] = ime_version_code(version)
         repo = item["repo"]
         try:
             head = git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{release_branch}^{{commit}}")

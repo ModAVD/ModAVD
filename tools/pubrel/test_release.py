@@ -4880,16 +4880,24 @@ class ChainRelease(unittest.TestCase):
             self.assertTrue(release.emulator_version_problem(version, build, [{}, prev]), (version, build))
         self.assertEqual(release.emulator_version_problem("0.1.0", "0.1.0", [{}]), "")
 
+    def test_ime_version_code(self):
+        expected = {"0.53.0": 5300, "0.54.0": 5400, "0.54.1": 5401, "0.99.99": 9999,
+                    "1.0.0": 10000, "1.2.3": 10203, "214748.36.47": 2147483647}
+        for version, code in expected.items():
+            with self.subTest(version=version):
+                self.assertEqual(release.ime_version_code(version), code)
+        for version in ("0.44.100", "0.100.0", "1.100.0", "1.0.100", "1.0", "1.02.3", "1.0.0-rc", "214748.36.48"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                release.ime_version_code(version)
+
     def test_version_files(self):
-        self.assertEqual(release.ime_version_code("0.45.0"), 4500)
-        self.assertEqual(release.ime_version_code("0.44.12"), 4412)
-        with self.assertRaises(ValueError):
-            release.ime_version_code("0.44.100")
         self.assertEqual(release.bump_version_text("manager", 'x\nvar Version = "0.44.0"\n', "0.45.0"), 'x\nvar Version = "0.45.0"\n')
         self.assertEqual(release.bump_version_text("extras", "project(ModAVDExtras VERSION 0.3.1 LANGUAGES C)\n", "0.45.0"),
                          "project(ModAVDExtras VERSION 0.45.0 LANGUAGES C)\n")
         self.assertEqual(release.bump_version_text("ime", '<m android:versionCode="1"\n android:versionName="1.0">', "0.45.1"),
                          '<m android:versionCode="4501"\n android:versionName="0.45.1">')
+        self.assertEqual(release.bump_version_text("ime", '<m android:versionCode="9999" android:versionName="0.99.99">', "1.0.0"),
+                         '<m android:versionCode="10000" android:versionName="1.0.0">')
         with self.assertRaisesRegex(ValueError, "exactly one"):
             release.bump_version_text("manager", 'var Version = "1"\nvar Version = "2"\n', "0.45.0")
         with self.assertRaises(ValueError):
@@ -4920,6 +4928,11 @@ class ChainRelease(unittest.TestCase):
         self.main_here(r["kernelsu"])
         plan = {i["key"]: i for i in release.chain_plan(r, "0.44.1", "release/0.44")}
         self.assertEqual((plan["ime"]["action"], plan["ime"]["branch"], plan["ime"]["commits"]), ("bump", "missing", ["x"]))
+        self.assertEqual(plan["ime"]["ime_version_code"], 4401)
+        plan_1x = {i["key"]: i for i in release.chain_plan(r, "1.2.3", "release/1.2")}
+        self.assertEqual((plan_1x["ime"]["action"], plan_1x["ime"]["ime_version_code"]), ("bump", 10203))
+        with self.assertRaisesRegex(ValueError, "minor and patch below 100"):
+            release.chain_plan(r, "1.2.100", "release/1.2")
         self.assertEqual(release.new_fragments(r["ime"], "HEAD", "ModAVD/ModAVDHostIME"), ([], "v0.44.0"))
         self.assertEqual((plan["kernelsu"]["action"], plan["manager"]["action"]), ("reuse", "reuse"))
         self.assertIn("还没上机验证", plan["kernelsu"]["why"])
