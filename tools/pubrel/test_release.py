@@ -2088,7 +2088,12 @@ class ReleaseChecks(unittest.TestCase):
                 "        print('queried', file=log)\n"
                 "    return Path(os.environ['DOT118_RELEASE_DATA']).read_bytes()\n"
                 "tool.run = offline_run\n"
-                "sys.exit(tool.main())\n", encoding="ascii")
+                "code = tool.main()\n"
+                "if sys.argv[1] == 'next-only-min-updater-check' and code == 0:\n"
+                "    print('benign minimum policy warning', file=sys.stderr)\n"
+                "    if os.environ.get('DOT118_FORCE_NONZERO') == '1':\n"
+                "        sys.exit(23)\n"
+                "sys.exit(code)\n", encoding="ascii")
             env = {**os.environ, "MODAVD_TOOLS_CONFIG": str(config), "GH_HOST": "fixture.invalid",
                    "DOT118_QUERY_LOG": str(log), "DOT118_RELEASE_DATA": str(fixture)}
             machine = {"version": "v0.54.0", "build": "0.54.0", "upstream": "36.5.0", "min_automas": None,
@@ -2106,17 +2111,19 @@ class ReleaseChecks(unittest.TestCase):
                                  ("WindowArchive", "window_archive"), ("WindowManifest", "window_manifest")):
                 command.extend(("-" + flag, str(getattr(args, member))))
             source = ["-WindowSource", str(args.window_source)]
-            for extra, metadata, expected, calls in (
-                ([], None, "explicit -Version and -WindowSource", 0),
-                (source, None, "published release lookup failed", 1),
-                (source, {**official, "isPrerelease": True}, "is a prerelease", 1),
-                (source, official, "No ManagerRepo:", 1),
+            for extra, metadata, force_nonzero, expected, calls in (
+                ([], None, False, "explicit -Version and -WindowSource", 0),
+                (source, None, False, "published release lookup failed", 1),
+                (source, {**official, "isPrerelease": True}, False, "is a prerelease", 1),
+                (source, official, False, "No ManagerRepo:", 1),
+                (source, official, True, "minimum updater preflight failed (exit 23", 1),
             ):
                 if log.exists():
                     log.unlink()
                 if metadata is not None:
                     fixture.write_text(json.dumps(metadata), encoding="ascii")
-                result = subprocess.run(command + extra, env=env, capture_output=True, encoding="utf-8",
+                run_env = {**env, "DOT118_FORCE_NONZERO": "1" if force_nonzero else "0"}
+                result = subprocess.run(command + extra, env=run_env, capture_output=True, encoding="utf-8",
                                         errors="replace", timeout=25)
                 self.assertNotEqual(result.returncode, 0)
                 # PowerShell's concise view wraps and colorizes diagnostics according to the host width.
@@ -2124,7 +2131,10 @@ class ReleaseChecks(unittest.TestCase):
                 plain = re.sub(r"\n[ \t]*\|[ \t]+", " ", plain)
                 self.assertIn(expected, " ".join(plain.split()))
                 self.assertEqual(len(log.read_text().splitlines()) if log.exists() else 0, calls)
-                if metadata is None or metadata.get("isPrerelease"):
+                if metadata == official:
+                    self.assertIn("benign minimum policy warning", result.stderr)
+                    self.assertNotIn("benign minimum policy warning", result.stdout)
+                if metadata is None or metadata.get("isPrerelease") or force_nonzero:
                     self.assertNotIn("No ManagerRepo:", plain)
                 self.assertFalse(work.exists())
                 self.assertFalse(args.output.exists())

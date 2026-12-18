@@ -107,7 +107,7 @@ $IssueNumbers = @($IssueNumbers | ForEach-Object { $_ -split ',' } | Where-Objec
 $SkipExtrasAsset = @($SkipExtrasAsset | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 function Stop-Chain([string]$m) { throw "停在「$script:CurrentStage」：$m`n处理完再跑同一条命令，做过的会跳过。" }
-# 第 0 步只读校验独立窗口归档、已检出的 Git 对象和源码基准。不推算版本、不创建工作目录、不查询或修改远端。
+# 第 0 步只读校验独立窗口归档、已检出的 Git 对象和源码基准。不推算版本、不创建工作目录、不修改远端；Next-only 会查询官方过渡版。
 $script:CurrentStage = 'preflight'
 function Resolve-ReleasePython([string]$configured) {
     if (-not $configured) { $configured = $env:MODAVD_PYTHON }
@@ -159,9 +159,13 @@ if ($NextOnly) {
     Confirm-WindowRegistration $startupTool
     # This gate runs once at startup, before any git/release stages; assembly rechecks it.
     $minimumArgs = @('next-only-min-updater-check', '--version', $Version, '--min-updater', $MinUpdater)
-    $minimumPolicy = (& $Python -B -I -X utf8 $startupTool @minimumArgs 2>&1) -join [Environment]::NewLine
-    if ($LASTEXITCODE -or $minimumPolicy.Trim() -cne 'verified') {
-        Stop-Chain "最低更新器预检失败 / minimum updater preflight failed: $minimumPolicy"
+    # Only stdout carries the policy result; leave Python diagnostics on stderr.
+    $minimumPolicy = (& $Python -B -I -X utf8 $startupTool @minimumArgs) -join [Environment]::NewLine
+    if ($LASTEXITCODE) {
+        Stop-Chain "最低更新器预检失败 / minimum updater preflight failed (exit $LASTEXITCODE; see stderr above)"
+    }
+    if ($minimumPolicy.Trim() -cne 'verified') {
+        Stop-Chain "最低更新器预检失败 / minimum updater preflight failed: unexpected stdout: $minimumPolicy"
     }
 } elseif ($NextSharedRuntime -or $NextSharedSources -or $Prefetch) {
     Stop-Chain '-NextSharedRuntime, -NextSharedSources and -Prefetch require -NextOnly'
