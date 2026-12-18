@@ -70,6 +70,6 @@
   <project name="platform/external/pkg-config" path="third_party/pkg-config" revision="110660333d9126a57154408fff5f675867cfd1f7" upstream="emu-main-dev" dest-branch="emu-main-dev" clone-depth="1"/>
   <project name="platform/tools/buildSrc" path="tools/buildSrc" revision="84f5a11087cc9fcd353ccd6cfc490fb2a226948e" upstream="emu-main-dev" dest-branch="emu-main-dev"/>
   <project name="platform/tools/netsim" path="tools/netsim" revision="350cb06552eafca597f3868612234c1bc2d2cad0" upstream="emu-main-dev" dest-branch="emu-main-dev"/>
-  <project name="platform/tools/repohooks" path="tools/repohooks" revision="ee593394dd36395f0f9433b738abf1859e92193d" upstream="emu-main-dev" dest-branch="emu-main-dev" groups="developers,tools"/>
+  <project name="platform/tools/repohooks" path="tools/repohooks" revision="ee593394dd36395f0f9433b738abf1859e92193d" upstream="main" dest-branch="main" groups="developers,tools"/>
   <project name="platform/tools/rootcanal" path="tools/rootcanal" revision="8e3819a6928aa76eda71407860e95bd8291cfe5f" upstream="emu-main-dev" dest-branch="emu-main-dev"/>
 </manifest>

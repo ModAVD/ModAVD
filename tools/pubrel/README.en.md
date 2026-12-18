@@ -343,8 +343,9 @@ It covers output ownership, path escape, deleting incoming even in a checkout wi
 
 ### Standalone window runtime (E33 Step 1)
 
-Pass -WindowArchive and -WindowManifest together to release.ps1 or release-chain.ps1,
-alongside the existing -NextEngine/-NextEngineManifest pair and a complete classic SDK.
+Pass -WindowArchive, -WindowManifest, an explicit -Version and the retained slim checkout
+as -WindowSource to release.ps1 or release-chain.ps1. Also pass the existing
+-NextEngine/-NextEngineManifest pair and a complete classic SDK.
 Omit both window inputs to keep the old behavior; do not combine them with a WindowOnly SDK
 snapshot. A transition package retains both engines in sdk/emulator, puts the independent
 runtime under window/, and omits the old root-level fishtank.exe. The bundled Manager must
@@ -352,7 +353,10 @@ contain #491. When these inputs are present, the release chain defaults to the p
 instead of a -w SDK. Chain step 0, preflight and assembly check the existing source baseline:
 all eight Qt 6.5.3 module tarballs must match the published 0.53.0 and frozen source checksums,
 and the ZIP's LICENSES/window-source-lock.json and QEMU revision must match the repository's
-53-project lock and registered patch trees (patches/BASE.md). The source ZIP carries the lock
+53-project lock and registered patch trees (patches/BASE.md). The tools verify the locked Git trees and
+window.xml hash offline from that checkout, and check the archived GPL-2.0 text against the pinned QEMU
+COPYING. The lock's release and window/qemu/<version> group must match -Version; renaming an old 0.53.0 lock or
+archive cannot make it a 1.0.0 release input. The source ZIP carries the lock
 and a SOURCES.txt entry linking the [official ModAVD Qt source mirror and checksums](https://github.com/ModAVD/ModAVDQt/releases/tag/v6.5.3)
 and the original Qt Project upstream. This is the existing source-bundle convention, not a reconstruction
 of Google's exact upstream CI inputs. Missing or modified source assets stop the release.
@@ -372,6 +376,7 @@ described in tools/build/README.en.md; do not substitute files from a Classic SD
 
 The tools check archive and member sizes and raw SHA-256 before staging. The outer schema-1
 window.file, size and sha256 still refer only to the executable. The paired source manifest
-is retained as window/runtime-manifest.json. Both input hashes feed the chain fingerprint.
+is retained as window/runtime-manifest.json. Both input hashes and the source-registration files
+feed the chain fingerprint.
 Next-only is covered by synthetic verification fixtures only; the assembly entry point
 still requires the classic SDK. This is not release or live-window acceptance.

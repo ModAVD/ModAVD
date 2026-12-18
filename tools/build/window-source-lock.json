@@ -1,7 +1,9 @@
 {
   "schema": 1,
-  "manifest_commit": "cf22d16a0fd8c222915758098f45473560eb8e0a",
-  "manifest_sha256": "43ecbec55fd11fb893c2cdd95295c1b4bc31f0e9356cc93025c56efed40b0417",
+  "release_version": "0.53.0",
+  "manifest_commit": "36f6df16b9c7a99f8e8c303fae06cc5e93296789",
+  "manifest_sha256": "f553ab6ab92df84319f2184751daf9cfff304ad34a8b1b82b9e42124c52399d3",
+  "qemu_copying_sha256": "6f04ae8364d0079a192b14635f4b1da294ce18724c034c39a6a41d1b09df6100",
   "projects": [
     {
       "path": "build/bazel",

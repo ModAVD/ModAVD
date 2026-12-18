@@ -109,12 +109,11 @@ For the independent Windows window archive, use a new short checkout from the ex
 [`window-source-lock.json`](window-source-lock.json), not a copy of a base Classic SDK or an existing `objs`.
 Use the slim build above to configure only and run `fishtank.py build`; don't run the `install` step that copies the EXE
 into a Classic SDK. On Windows ensure Git checks out tool aliases as real symlinks (set `core.symlinks=true` only in
-the checkout process, and check the aliases before configuring); use the pinned Windows projects too. If the
-manifest's old repohooks upstream is unavailable, first fetch its exact pinned commit into that private Repo
-project's object store, without changing the manifest or picking another revision.
+the checkout process, and check the aliases before configuring); use the pinned Windows projects too. Follow repohooks' branch hint
+in the locked manifest, without editing the manifest or substituting another revision.
 
 ```powershell
-python -I tools/build/package-window.py --source <slim-root> --install <slim-root>/objs/distribution-fishtank/fishtank --licenses <reviewed-window-notices-directory> --output <new-output-dir> --version 0.54.0 --toolchain "<observed toolchain>" --protocol "<verified protocol>"
+python -I tools/build/package-window.py --source <slim-root> --install <slim-root>/objs/distribution-fishtank/fishtank --licenses <reviewed-window-notices-directory> --output <new-output-dir> --version <registered-release-version> --toolchain "<observed toolchain>" --protocol "<verified protocol>"
 ```
 
 The producer checks the manifest and 53 clean public project heads (including the three formerly movable organisation
@@ -124,6 +123,9 @@ inputs must contain window-specific `NOTICE.txt` and `NOTICE.csv`, full `LGPL-3.
 the pinned QEMU checkout's full `external/qemu/COPYING` as `GPL-2.0.txt`, and applicable third-party texts. The
 GPL-2.0 text retains the QEMU source terms; it does not change the licence of Fishtank's Apache-2.0 source. It writes a ZIP plus schema-1 JSON with the archive and per-file SHA-256
 and size; the ZIP carries the 53-project **build-input** lock. Missing, extra or unsafe files stop packaging.
+The effective Repo manifest and synced project list must contain exactly the locked set. List each Qt DLL and
+every file under lib64/qt/ in the NOTICE.csv "Binaries using the license" column, not merely in another
+column. Retain this slim checkout so the release tools can verify its local Git objects.
 
 The formal release baseline must contain the same eight official Qt 6.5.3 tarballs as 0.53.0 with the same
 published hashes, and the archive's 53-project lock must match the registered public sources. The source ZIP carries

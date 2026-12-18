@@ -190,20 +190,27 @@ Write-Host '== MinorReason'
     $NoNextBridge = $false
     $WindowArchive = Join-Path $WorkRoot 'window fixture.zip'
     $WindowManifest = Join-Path $WorkRoot 'window fixture.json'
+    $WindowSource = Join-Path $WorkRoot 'source fixture'
     [IO.File]::WriteAllText($WindowArchive, 'synthetic archive')
     [IO.File]::WriteAllText($WindowManifest, 'synthetic manifest')
+    $lockBlob = 'initial fixture lock'
+    function Try-Git { if ($args[2] -eq 'HEAD:tools/build/window-source-lock.json') { $lockBlob } }
     $withWindow = Get-PackageFingerprint $files
     Check ($withWindow.hash -ne $fp.hash) 'adding an independent window requires repackaging'
+    $lockBlob = 'different fixture lock'
+    Check ($withWindow.hash -ne (Get-PackageFingerprint $files).hash) 'changed window registration requires repackaging'
+    $lockBlob = 'initial fixture lock'
     Invoke-Package $files
     $argv = $calls['release.ps1']
     Check ($argv.Contains('-WindowArchive') -and $argv[$argv.IndexOf('-WindowArchive') + 1] -ceq $WindowArchive -and
-        $argv.Contains('-WindowManifest') -and $argv[$argv.IndexOf('-WindowManifest') + 1] -ceq $WindowManifest) 'both independent window inputs are forwarded'
+        $argv.Contains('-WindowManifest') -and $argv[$argv.IndexOf('-WindowManifest') + 1] -ceq $WindowManifest -and
+        $argv.Contains('-WindowSource') -and $argv[$argv.IndexOf('-WindowSource') + 1] -ceq $WindowSource) 'independent window archive, manifest and source are forwarded'
     [IO.File]::WriteAllText($WindowManifest, 'modified manifest')
     Check ($withWindow.hash -ne (Get-PackageFingerprint $files).hash) 'modified window manifest requires repackaging'
     [IO.File]::WriteAllText($WindowManifest, 'synthetic manifest')
     [IO.File]::WriteAllText($WindowArchive, 'modified archive')
     Check ($withWindow.hash -ne (Get-PackageFingerprint $files).hash) 'modified window archive requires repackaging'
-    $WindowArchive = $WindowManifest = $null
+    $WindowArchive = $WindowManifest = $WindowSource = $null
     Check ($fp.hash -eq (Get-PackageFingerprint $files).hash) 'omitting window inputs keeps the original fingerprint'
     $MinorReason = '改动理由'
     Check (-not (Test-PackageReuse $pk (Get-PackageFingerprint $files))) 'changed reason requires repackaging'

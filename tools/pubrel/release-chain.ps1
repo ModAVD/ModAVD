@@ -92,7 +92,7 @@ param(
     # release.ps1 -KeepIncoming: incoming/ topics already merged but not in this release's patch series (the engine they
     # patch is not rebuilt this time); they stay in incoming/ for the next rebuild
     [string[]]$KeepIncoming = @(),
-    [string]$WindowArchive, [string]$WindowManifest
+    [string]$WindowArchive, [string]$WindowManifest, [string]$WindowSource
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -105,7 +105,7 @@ $IssueNumbers = @($IssueNumbers | ForEach-Object { $_ -split ',' } | Where-Objec
 $SkipExtrasAsset = @($SkipExtrasAsset | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 function Stop-Chain([string]$m) { throw "停在「$script:CurrentStage」：$m`n处理完再跑同一条命令，做过的会跳过。" }
-# 第 0 步先读独立窗口归档与源码基准核登记。不推算版本、不创建工作目录、不查询或修改远端。
+# 第 0 步只读校验独立窗口归档、已检出的 Git 对象和源码基准。不推算版本、不创建工作目录、不查询或修改远端。
 $script:CurrentStage = 'preflight'
 function Resolve-ReleasePython([string]$configured) {
     if (-not $configured) { $configured = $env:MODAVD_PYTHON }
@@ -114,15 +114,17 @@ function Resolve-ReleasePython([string]$configured) {
     if (-not $configured) { throw '找不到 Python 3.12：给 -Python，或者设 MODAVD_PYTHON、本机配置 Python' }
     $configured
 }
-if ($PSBoundParameters.ContainsKey('WindowArchive') -or $PSBoundParameters.ContainsKey('WindowManifest')) {
+if ($PSBoundParameters.ContainsKey('WindowArchive') -or $PSBoundParameters.ContainsKey('WindowManifest') -or
+    $PSBoundParameters.ContainsKey('WindowSource')) {
     try { $Python = Resolve-ReleasePython $Python }
     catch { Stop-Chain $_.Exception.Message }
     if (-not $WindowArchive -or -not $WindowManifest) { Stop-Chain '-WindowArchive and -WindowManifest go together' }
+    if (-not $Version -or -not $WindowSource) { Stop-Chain 'Independent window requires explicit -Version and -WindowSource' }
     try { $WindowBaseline = Use-Local Baseline $null '-Baseline' -Optional }
     catch { Stop-Chain $_.Exception.Message }
-    $sourceArgs = @('window-source-check', '--window-archive', $WindowArchive, '--window-manifest', $WindowManifest)
+    $sourceArgs = @('window-source-check', '--window-archive', $WindowArchive, '--window-manifest', $WindowManifest,
+        '--window-source', $WindowSource, '--version', $Version)
     if ($WindowBaseline) { $sourceArgs += @('--baseline', $WindowBaseline) }
-    if ($Version) { $sourceArgs += @('--version', $Version) }
     $registration = (& $Python -B -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') @sourceArgs 2>&1) -join [Environment]::NewLine
     if ($LASTEXITCODE) { Stop-Chain $registration }
     if ($registration.Trim() -cne 'registered') { Stop-Chain 'Cannot confirm independent window source registration' }
@@ -895,6 +897,10 @@ function Get-PackageFingerprint($files, $ksuProfile) {
     if ($WindowArchive) {
         $in['file:WindowArchive'] = Sha $WindowArchive
         $in['file:WindowManifest'] = Sha $WindowManifest
+        foreach ($p in 'tools/build/window-source-lock.json', 'tools/build/window-runtime-files.txt',
+            'manifests/window.xml', 'patches/series.json', 'patches/BASE.md') {
+            $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim()
+        }
     }
     if ($KernelsuNextDir) {
         if (-not $ksuProfile) { Stop-Chain '管理器没有新引擎的 KernelSU 清单' }
@@ -1082,7 +1088,8 @@ function Invoke-Package($files) {
     if ($KeepIncoming) { $a += @('-KeepIncoming', ($KeepIncoming -join ',')) }
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
     if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
-    if ($WindowArchive) { $a += @('-WindowArchive', $WindowArchive, '-WindowManifest', $WindowManifest) }
+    if ($WindowArchive) { $a += @('-WindowArchive', $WindowArchive, '-WindowManifest', $WindowManifest,
+        '-WindowSource', $WindowSource) }
     if ($KernelsuNextDir) { $a += @('-KernelsuNextDir', $KernelsuNextDir) }
     if ($bridgePair.Count) { $a += @('-NextBridgeSo', $bridgePair[0], '-NextGateSo', $bridgePair[1]) }
     if ($NoNextBridge) { $a += '-NoNextBridge' }

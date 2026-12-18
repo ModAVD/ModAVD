@@ -28,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 import checks
+import window_source
 from launcher_compat import check_launcher_constants
 IDENTITY = checks.MAINTAINER
 # Public version X.Y.Z. Up to 0.40 it was 0.<N>.<P> from the build mas<N> (P: repack count); since then the version is
@@ -1297,7 +1298,7 @@ def preflight(args):
     check_sdk_build_id(args.sdk, number)
     window_input = standalone_window_args(args, data)
     if window_input:
-        verified_window_registration(args.baseline, window_input, version)
+        verified_window_registration(args.baseline, window_input, version, getattr(args, "window_source", None))
     elif data.get("window_build"):
         check_window_build(data, args.sdk, version, getattr(args, "repository", None))
     else:
@@ -2917,7 +2918,11 @@ def standalone_window_args(args, snapshot):
     if bool(archive) != bool(manifest):
         raise ValueError("--window-archive and --window-manifest go together")
     if not archive:
+        if getattr(args, "window_source", None):
+            raise ValueError("--window-source only goes with an independent window archive and manifest")
         return None
+    if not getattr(args, "version", None):
+        raise ValueError("Independent window requires an explicit numeric release version (--version)")
     if not getattr(args, "next_engine", None) or not getattr(args, "next_engine_manifest", None):
         raise ValueError("Independent window requires a checked Next engine")
     if snapshot.get("window_build"):
@@ -2941,18 +2946,19 @@ WINDOW_QT_SOURCE_SUMS = "https://github.com/ModAVD/ModAVDQt/releases/download/v6
 WINDOW_QT_UPSTREAM = "https://download.qt.io/archive/qt/6.5/6.5.3/submodules/"
 WINDOW_QT_MODULES = ("qtbase", "qtdeclarative", "qtimageformats", "qtpositioning",
                      "qtsvg", "qtwebchannel", "qtwebengine", "qtwebsockets")
-WINDOW_PATCH_GROUPS = {"external/qemu": "qemu/0.53.0", "hardware/google/gfxstream": "gfxstream/0.53.0",
-                       "external/crashpad": "crashpad/module-version22"}
 
 
-def window_registration(baseline):
-    """E33 sources follow the already published Classic/Qt source-bundle convention.
-
-    The exact reference hashes are fixed by the repository and the original
-    frozen baseline. Don't accept a changed source asset by editing a local
-    checksum table. This is not an assertion of the upstream CI's exact
-    Windows binary build inputs.
-    """
+def window_registration(baseline, version, source):
+    """Verify the claimed release and checkout before trusting the official Qt baseline."""
+    lock, records = window_source.read_lock(WINDOW_SOURCE_LOCK.read_bytes(), WINDOW_MANIFEST.read_bytes(), version)
+    series = load(REPO / "patches/series.json")
+    for path in window_source.PATCH_ROOTS:
+        record = records[path]
+        group = record["patch_group"]
+        matched = [entry for entry in series if entry["dir"] == group]
+        if (len(matched) != 1 or matched[0].get("repo") != path or matched[0].get("tree") != record["tree"]
+                or not (REPO / "patches" / group).is_dir() or not (REPO / "patches/BASE.md").is_file()):
+            raise ValueError(f"Independent window patch/source registration differs: {path} ({group})")
     if not baseline:
         raise ValueError("Independent window needs the registered Qt source baseline (--baseline)")
     baseline = Path(baseline)
@@ -2964,42 +2970,17 @@ def window_registration(baseline):
         want = expected.get(name)
         if not want or frozen.get(name) != want:
             raise ValueError(f"Independent window source registration has no pinned Qt asset: {name}")
-        source = baseline / "source" / name
-        no_links(source)
-        if not source.is_file() or sha(source) != want:
+        asset = baseline / "source" / name
+        no_links(asset)
+        if not asset.is_file() or sha(asset) != want:
             raise ValueError(f"Independent window Qt source is missing or differs from the registered hash: {name}")
         qt[name] = want
-    lock = json.loads(WINDOW_SOURCE_LOCK.read_text(encoding="utf-8-sig"), object_pairs_hook=checks.strict_json_pairs)
-    root = ET.parse(WINDOW_MANIFEST).getroot()
-    remotes = {r.get("name"): r.get("fetch").rstrip("/") for r in root.findall("remote")}
-    default = root.find("default").get("remote")
-    projects = root.findall("project")
-    if (lock.get("schema") != 1 or len(projects) != 53 or len(lock.get("projects", ())) != 53
-            or not re.fullmatch(r"[a-f0-9]{40}", lock.get("manifest_commit", ""))
-            or not re.fullmatch(r"[a-f0-9]{64}", lock.get("manifest_sha256", ""))):
-        raise ValueError("Independent window source registration lacks the public 53-project lock")
-    by_path = {p["path"]: p for p in lock["projects"]}
-    for p in projects:
-        name = p.get("path")
-        revision = p.get("revision")
-        url = remotes[p.get("remote", default)] + "/" + p.get("name")
-        found = by_path.get(name) or {}
-        if (found.get("repo") != url or not re.fullmatch(r"[a-f0-9]{40}", found.get("commit", ""))
-                or (re.fullmatch(r"[a-f0-9]{40}", revision) and found["commit"] != revision)):
-            raise ValueError(f"Independent window source registration lock differs from the public manifest: {name}")
-    series = {g["dir"]: g for g in load(REPO / "patches/series.json")}
-    for path, group in WINDOW_PATCH_GROUPS.items():
-        record = by_path[path]
-        s = series.get(group, {})
-        if (record.get("patch_group") != group or not re.fullmatch(r"[a-f0-9]{40}", record.get("tree", ""))
-                or s.get("repo") != path or s.get("tree") != record["tree"]
-                or not (REPO / "patches" / group).is_dir() or not (REPO / "patches/BASE.md").is_file()):
-            raise ValueError(f"Independent window patch/source registration differs: {path} ({group})")
+    window_source.verify_objects(source, lock, records)
     return {"lock": lock, "qt_6_5_3": qt}
 
 
-def verified_window_registration(baseline, pair, version=None):
-    registration = window_registration(baseline)
+def verified_window_registration(baseline, pair, version, source):
+    registration = window_registration(baseline, version, source)
     checked_window_archive(*pair, version, registration=registration)
     return registration
 
@@ -3007,12 +2988,13 @@ def verified_window_registration(baseline, pair, version=None):
 def window_source_check(args):
     if not args.window_archive or not args.window_manifest:
         raise ValueError("--window-archive and --window-manifest go together")
-    verified_window_registration(args.baseline, (args.window_archive, args.window_manifest), args.version)
+    verified_window_registration(args.baseline, (args.window_archive, args.window_manifest), args.version, args.window_source)
     print("registered")
 
 
 def check_registered_window(data, registration):
-    qemu = next(p for p in registration["lock"]["projects"] if p["path"] == "external/qemu")
+    window_source.check_version(registration["lock"], data["version"])
+    qemu = next(p for p in registration["lock"]["projects"] if p["path"] == window_source.QEMU)
     if data["source"]["repo"] != qemu["repo"] or data["source"]["commit"] != qemu["commit"]:
         raise ValueError("Independent window source repo/commit differs from the registered lock")
     record = data["files"].get(WINDOW_SOURCE_MEMBER, {})
@@ -3070,6 +3052,11 @@ def checked_window_archive(archive, manifest, version, stage=None, *, registrati
                         check_window_source_member(inp, registration)
                     elif name.startswith("LICENSES/"):
                         checks.check_window_license_text(inp)
+                        inp.seek(0)
+                        if name == "LICENSES/GPL-2.0.txt":
+                            window_source.check_copying(inp, registration["lock"])
+                        elif name == "LICENSES/NOTICE.csv":
+                            window_source.check_notice(inp, names)
                         inp.seek(0)
                     if stage is None:
                         digest = hashlib.file_digest(inp, "sha256").hexdigest()
@@ -3390,7 +3377,8 @@ def assemble(args):
     current = read_changelog(args.changelog, version, number)[0]
     require_next_bridge_hold(args, current)
     window_input = standalone_window_args(args, data)
-    registration = verified_window_registration(getattr(args, "baseline", None), window_input, version) if window_input else None
+    registration = (verified_window_registration(getattr(args, "baseline", None), window_input, version,
+                                                 getattr(args, "window_source", None)) if window_input else None)
     own = checked_sources(args)
     if registration is not None:
         require_window_manager(own)
@@ -4516,7 +4504,8 @@ def sources(args):
     data = load(out / "snapshot.json")
     baseline = Path(args.baseline)
     runtime, window = data.get("window_runtime"), data.get("window_sources")
-    if bool(runtime) != bool(window) or (window and window != window_registration(baseline)):
+    if bool(runtime) != bool(window) or (window and window != window_registration(
+            baseline, data["version"], getattr(args, "window_source", None))):
         raise ValueError("Independent window source registration differs from the assembled package")
     dest = out / "source"
     dest.mkdir()
@@ -4632,7 +4621,7 @@ def window_sources_text(window):
                        for p in lock["projects"] if "patch_group" in p)
     qt = "\n".join(f"  {digest}  {name}" for name, digest in window["qt_6_5_3"].items())
     return ("\n独立窗口 / Independent Fishtank window (sdk/emulator/window/)\n"
-            "  window-source-lock.json lists 53 public project URLs and commits for the slim checkout.\n"
+            f"  Release lock: {lock['release_version']}; window-source-lock.json lists 53 public project URLs and commits.\n"
             f"  ModAVD public manifests/window.xml @ {lock['manifest_commit']}; SHA-256 {lock['manifest_sha256']} (LF).\n"
             "  Patched public sources (patches and original licences: patches/BASE.md in the ModAVD repository):\n"
             f"{replay}\n"
@@ -5146,7 +5135,7 @@ def main():
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
                  # the optional new engine: its built ZIP and the build-next-manifest.json next to it
                  "next-engine", "next-engine-manifest", "kernelsu-next-dir", "next-bridge-so", "next-gate-so",
-                 "window-archive", "window-manifest",
+                 "window-archive", "window-manifest", "window-source",
                  # changelog-collect: the AUTO-MAS and ModAVD versions this release needs ("none" = no requirement)
                  "min-automas", "min-updater",
                  # component-notes
