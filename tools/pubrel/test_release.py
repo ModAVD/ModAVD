@@ -6073,12 +6073,29 @@ Invoke-Git $Wt add -- tools/example
         ])
         component_selection = root / release.pins.RESOLVED_NAME
         release.save(component_selection, release.load(HERE / "fixtures/components.resolved.fixture.json"))
+        # Gate succeeds even if this major release also carries forward an older verified Next build.
+        series_path = fixture / "patches/series.json"
+        series = [r for r in release.load(series_path) if not r["dir"].startswith("next/")]
+        gold = {"dir": "next/goldfish/fixture", "repo": "hardware/generic/goldfish", "base": "1" * 40,
+                "head": "2" * 40, "tree": "3" * 40, "count": 1}
+        release.save(series_path, series + [gold])
+        mailbox = fixture / "patches" / gold["dir"] / "0001-fixture.patch"
+        mailbox.parent.mkdir(parents=True)
+        mailbox.write_bytes(b"diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-a\n+b\n")
+        groups = [dict(g, replayed=True, head=gold["head"]) for g in release.next_series(series_path)]
+        built = previous_tag[1:]
+        engine, next_meta = ReleaseChecks().engine_artifact(root, version=built, groups=groups)
+        base_path = fixture / "patches/BASE.md"
+        text = base_path.read_text(encoding="utf-8")
+        a, b = release.next_engine_bounds(text.splitlines())
+        lines = text.splitlines()
+        lines[a:b] = [line for line in lines[a:b] if not line.startswith(f"| {built} |")]
+        base_path.write_text("\n".join(lines), encoding="utf-8")
+        engine_info = release.next_engine_info(engine, next_meta, built, series_path)
+        release.merge_next_engine_version(lines, engine_info, built)
+        base_path.write_text("\n".join(lines), encoding="utf-8")
         files = {p.relative_to(fixture).as_posix(): p.read_bytes() for p in fixture.rglob("*") if p.is_file()}
         files[".gitignore"] = b"__pycache__/\n"
-        engine, next_meta = root / "engine.zip", root / "next.json"
-        engine.write_bytes(b"unread synthetic engine")
-        # This major release reuses the already-built Next engine.
-        release.save(next_meta, {"artifact": {"marker": {"version": previous_tag[1:]}}})
         next_src = root / "next-source"
         next_src.mkdir()
         exe = fixture / "tools/pubrel/release-chain.ps1"
