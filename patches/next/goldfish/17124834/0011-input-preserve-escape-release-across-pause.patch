@@ -1,4 +1,4 @@
-From 5584873307115647036ea30ce5c0470f270fc438 Mon Sep 17 00:00:00 2001
+From b8a330397f92ef4b1396cb63f010e61f4a614283 Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 20:30:09 +0100
 Subject: [PATCH] =?UTF-8?q?=E6=96=B0=E5=BC=95=E6=93=8E=E6=9A=82=E5=81=9C?=
@@ -12,20 +12,20 @@ Virtio 键盘只缓存已经送出的扫描码 1 的最终松开，在恢复时�
 
 Refs ModAVD/ModAVD#576
 ---
- emulator/plugin/avd/avd_extended_universe.cc  |  9 ++--
- .../plugin/grpc/input/input_dispatcher.cc     |  6 +++
- emulator/plugin/grpc/input/input_dispatcher.h |  1 +
- emulator/plugin/grpc/input/keyboard_sink.h    |  3 ++
- emulator/plugin/grpc/keyboard/BUILD.bazel     |  5 +-
- .../control/keyboard/escape_release_gate.h    | 42 ++++++++++++++++
- .../control/keyboard/qemu_keyboard_sink.h     |  3 ++
- .../grpc/keyboard/qemu_keyboard_sink.cc       | 22 +++++++++
- .../grpc/keyboard/qemu_keyboard_sink_test.cc  | 49 +++++++++++++++++++
- 9 files changed, 136 insertions(+), 4 deletions(-)
+ emulator/plugin/avd/avd_extended_universe.cc  |   9 +-
+ .../plugin/grpc/input/input_dispatcher.cc     |   6 +
+ emulator/plugin/grpc/input/input_dispatcher.h |   1 +
+ emulator/plugin/grpc/input/keyboard_sink.h    |   3 +
+ emulator/plugin/grpc/keyboard/BUILD.bazel     |   5 +-
+ .../control/keyboard/escape_release_gate.h    |  42 +++++++
+ .../control/keyboard/qemu_keyboard_sink.h     |   3 +
+ .../grpc/keyboard/qemu_keyboard_sink.cc       |  24 ++++
+ .../grpc/keyboard/qemu_keyboard_sink_test.cc  | 114 ++++++++++++++++++
+ 9 files changed, 203 insertions(+), 4 deletions(-)
  create mode 100644 emulator/plugin/grpc/keyboard/include/android/emulation/control/keyboard/escape_release_gate.h
 
 diff --git a/emulator/plugin/avd/avd_extended_universe.cc b/emulator/plugin/avd/avd_extended_universe.cc
-index 5f6cfbf..f0d31b5 100644
+index 5f6cfbf..fee3384 100644
 --- a/emulator/plugin/avd/avd_extended_universe.cc
 +++ b/emulator/plugin/avd/avd_extended_universe.cc
 @@ -186,9 +186,12 @@ AvdExtendedUniverse::AvdExtendedUniverse(Private, std::unique_ptr<AvdProperties>
@@ -35,7 +35,7 @@ index 5f6cfbf..f0d31b5 100644
 -    if (running && self->snapshot_loaded_) {
 -        self->snapshot_loaded_ = false;
 -        self->input_dispatcher_->OnSnapshotLoaded();
-+    if (running) {
++    if (running && self->input_dispatcher_) {
 +        if (self->snapshot_loaded_) {
 +            self->snapshot_loaded_ = false;
 +            self->input_dispatcher_->OnSnapshotLoaded();
@@ -178,7 +178,7 @@ index 529d19b..c081ce8 100644
  
  }  // namespace android::emulation::control::keyboard
 diff --git a/emulator/plugin/grpc/keyboard/qemu_keyboard_sink.cc b/emulator/plugin/grpc/keyboard/qemu_keyboard_sink.cc
-index 3ab476a..c80e49e 100644
+index 3ab476a..fdb21c1 100644
 --- a/emulator/plugin/grpc/keyboard/qemu_keyboard_sink.cc
 +++ b/emulator/plugin/grpc/keyboard/qemu_keyboard_sink.cc
 @@ -27,6 +27,7 @@
@@ -189,11 +189,13 @@ index 3ab476a..c80e49e 100644
  #include "ui/input.h"
  #include "ui/kbd-state.h"
  }
-@@ -42,6 +43,11 @@ namespace {
+@@ -42,6 +43,13 @@ namespace {
  // (48 descriptors) with a 1 ms `kbd_queue` delay.
  constexpr int kKeyReleaseBatchSize = 24;
  
 +bool CanDeliverKey() {
++    // Mirror the runstate check in QEMU's ui/input.c (qemu_input_event_send).
++    // Recheck this gate whenever the QEMU baseline changes.
 +    const auto state = runstate_get();
 +    return state == RUN_STATE_RUNNING || state == RUN_STATE_SUSPENDED;
 +}
@@ -201,7 +203,7 @@ index 3ab476a..c80e49e 100644
  }  // namespace
  
  QemuKeyboardSink::QemuKeyboardSink(QemuConsole* console, ::goldfish::async::EventLoop& qemu_loop)
-@@ -57,6 +63,12 @@ void QemuKeyboardSink::WriteKey(uint32_t evdev_code, bool down) {
+@@ -57,6 +65,12 @@ void QemuKeyboardSink::WriteKey(uint32_t evdev_code, bool down) {
          goldfish_events_send(EV_KEY, static_cast<int>(evdev_code), down ? 1 : 0);
          return;
      }
@@ -214,17 +216,17 @@ index 3ab476a..c80e49e 100644
      QemuKeyEvent{evdev_to_qcode(evdev_code), down}.send(keyboard_state_);
  }
  
-@@ -74,8 +86,18 @@ void QemuKeyboardSink::TypeText(std::string_view utf8) {
+@@ -74,8 +88,18 @@ void QemuKeyboardSink::TypeText(std::string_view utf8) {
      EmitUtf8String(utf8, [this](QemuKeyEvent event) { event.send(keyboard_state_); });
  }
  
 +void QemuKeyboardSink::OnVmResumed() {
 +    DCHECK(qemu_loop_.IsOnLoopThread());
-+    if (!goldfish_events_is_active()) {
-+        escape_release_.Flush(CanDeliverKey(), [this](bool pressed) {
-+            QemuKeyEvent{evdev_to_qcode(KEY_ESC), pressed}.send(keyboard_state_);
-+        });
-+    }
++    // A deferred release belongs to the QKbdState path that got the press,
++    // even if new writes now go to goldfish-events. Never replay it there.
++    escape_release_.Flush(CanDeliverKey(), [this](bool pressed) {
++        QemuKeyEvent{evdev_to_qcode(KEY_ESC), pressed}.send(keyboard_state_);
++    });
 +}
 +
  void QemuKeyboardSink::Reset() {
@@ -234,7 +236,7 @@ index 3ab476a..c80e49e 100644
      keyboard_state_ = qkbd_state_init(console_);
  
 diff --git a/emulator/plugin/grpc/keyboard/qemu_keyboard_sink_test.cc b/emulator/plugin/grpc/keyboard/qemu_keyboard_sink_test.cc
-index 7409c24..aa8fdee 100644
+index 7409c24..c7a68f8 100644
 --- a/emulator/plugin/grpc/keyboard/qemu_keyboard_sink_test.cc
 +++ b/emulator/plugin/grpc/keyboard/qemu_keyboard_sink_test.cc
 @@ -30,6 +30,9 @@
@@ -272,7 +274,7 @@ index 7409c24..aa8fdee 100644
          goldfish_events_set_send_handler(nullptr);
          goldfish_events_notify_active_changed(false, 0);
          // Only KEY_A, which is enough to see that WriteKey() translates its code.
-@@ -142,6 +149,48 @@ class QemuKeyboardSinkTest : public ::testing::Test {
+@@ -142,6 +149,113 @@ class QemuKeyboardSinkTest : public ::testing::Test {
      std::unique_ptr<QemuKeyboardSink> sink_;
  };
  
@@ -316,6 +318,71 @@ index 7409c24..aa8fdee 100644
 +        EXPECT_EQ(g_sent_keys[2].code, Q_KEY_CODE_A);
 +        EXPECT_EQ(g_sent_keys[3].code, Q_KEY_CODE_A);
 +    });
++}
++
++TEST_F(QemuKeyboardSinkTest, RepeatedEscapePressesNeedOnlyOneFinalRelease) {
++    g_linux_to_qcode[KEY_ESC] = Q_KEY_CODE_ESC;
++    RunOnLoop([this] {
++        sink_->WriteKey(KEY_ESC, true);
++        sink_->WriteKey(KEY_ESC, true);
++        g_state = RUN_STATE_PAUSED;
++        sink_->WriteKey(KEY_ESC, true);
++        sink_->WriteKey(KEY_ESC, false);
++        g_state = RUN_STATE_RUNNING;
++        sink_->OnVmResumed();
++        sink_->WriteKey(KEY_ESC, false);
++        sink_->OnVmResumed();
++    });
++    EXPECT_THAT(g_sent_keys, ElementsAre(QemuKeyEvent{Q_KEY_CODE_ESC, true},
++                                         QemuKeyEvent{Q_KEY_CODE_ESC, true},
++                                         QemuKeyEvent{Q_KEY_CODE_ESC, false}));
++}
++
++TEST_F(QemuKeyboardSinkTest, ResetClearsDeferredEscapeRelease) {
++    g_linux_to_qcode[KEY_ESC] = Q_KEY_CODE_ESC;
++    RunOnLoop([this] {
++        sink_->WriteKey(KEY_ESC, true);
++        g_state = RUN_STATE_PAUSED;
++        sink_->WriteKey(KEY_ESC, false);
++        g_state = RUN_STATE_RUNNING;
++        sink_->Reset();  // Snapshot recovery releases guest keys separately.
++        sink_->OnVmResumed();
++        ASSERT_EQ(g_sent_keys.size(), 1U);
++        sink_->WriteKey(KEY_ESC, true);
++        sink_->WriteKey(KEY_ESC, false);
++    });
++    EXPECT_THAT(g_sent_keys, ElementsAre(QemuKeyEvent{Q_KEY_CODE_ESC, true},
++                                         QemuKeyEvent{Q_KEY_CODE_ESC, true},
++                                         QemuKeyEvent{Q_KEY_CODE_ESC, false}));
++    EXPECT_EQ(std::ranges::count_if(g_direct_events, [](const auto& ev) {
++        return !ev.is_delay && ev.qcode_or_delay == Q_KEY_CODE_ESC && !ev.down;
++    }), 1);
++}
++
++TEST_F(QemuKeyboardSinkTest, LegacyRouteDoesNotReceiveADeferredVirtioRelease) {
++    g_linux_to_qcode[KEY_ESC] = Q_KEY_CODE_ESC;
++    goldfish_events_set_send_handler(+[](int type, int code, int value) {
++        g_goldfish_events.push_back({type, code, value});
++        return 0;
++    });
++    RunOnLoop([this] {
++        sink_->WriteKey(KEY_ESC, true);
++        g_state = RUN_STATE_PAUSED;
++        sink_->WriteKey(KEY_ESC, false);
++        goldfish_events_notify_active_changed(true, 1);
++        g_state = RUN_STATE_RUNNING;
++        sink_->OnVmResumed();
++        EXPECT_THAT(g_sent_keys, ElementsAre(QemuKeyEvent{Q_KEY_CODE_ESC, true},
++                                             QemuKeyEvent{Q_KEY_CODE_ESC, false}));
++        EXPECT_TRUE(g_goldfish_events.empty());
++        sink_->WriteKey(KEY_ESC, true);
++        sink_->WriteKey(KEY_ESC, false);
++        goldfish_events_notify_active_changed(false, 2);
++        sink_->OnVmResumed();
++    });
++    EXPECT_EQ(g_sent_keys.size(), 2U);
++    EXPECT_THAT(g_goldfish_events, ElementsAre(GoldfishSentEvent{EV_KEY, KEY_ESC, 1},
++                                              GoldfishSentEvent{EV_KEY, KEY_ESC, 0}));
 +}
 +
  TEST_F(QemuKeyboardSinkTest, WriteKeySendsOneKeyEventBeforeReturning) {

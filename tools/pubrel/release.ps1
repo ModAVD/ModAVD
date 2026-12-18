@@ -280,7 +280,6 @@ $sdkArgs = @(if (-not $NextOnly) {
     if (-not $Snapshot) { $Snapshot = Join-Path $Sdk 'build-info.json' }
     '--sdk', $Sdk, '--snapshot', $Snapshot
 })
-$nextBaselineArgs = @(if ($NextOnly) { '--baseline', $Baseline })
 $texts = $minorArgs + @('--patch', $Patch) + $versionArgs + @('--changelog', $Changelog)
 $componentArgs = @(if ($ImeApk) { '--ime-apk', $ImeApk, '--ime-repo', $ImeRepo })
 $componentArgs += @('--launcher-repo', $LauncherRepo)
@@ -314,8 +313,8 @@ New-Item -ItemType Directory -Path $out | Out-Null
 Run-Python @('own', '--output', $out, '--build', $Build)
 $common = @('--output', $out)
 Step 1 '组装 release 目录并写清单（管理器取它的 Release 包，随包脚本取 ModAVD 的 package/）' {
-    Run-Python (@('assemble') + $tagArgs + $common + $texts + $public + $sdkArgs + $nextBaselineArgs + @('--build', $Build,
-        '--package', $Package, '--apk', $Apk) + $componentArgs + $engineArgs)
+    Run-Python (@('assemble') + $tagArgs + $common + $texts + $public + $sdkArgs + @('--build', $Build,
+        '--package', $Package, '--apk', $Apk, '--baseline', $Baseline) + $componentArgs + $engineArgs)
 }
 # 主包带平台（以后可能有 linux-x64），源码包不带；和 release_tools.py 的 PLATFORM 一致
 $name = "ModAVD-$version-win-x64"
