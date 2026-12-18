@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "components": {
+    "manager": {
+      "repo": "ModAVD/ModAVDManager",
+      "tag": "v1.0.0"
+    },
+    "extras": {
+      "repo": "ModAVD/ModAVDExtras",
+      "tag": "v1.0.0"
+    },
+    "ime": {
+      "repo": "ModAVD/ModAVDHostIME",
+      "tag": "v1.1.0"
+    },
+    "kernelsu": {
+      "repo": "ModAVD/ModAVDKernelSU",
+      "tag": "v1.0.0"
+    },
+    "launcher": {
+      "repo": "ModAVD/ModAVDLauncher",
+      "tag": "v1.3.0"
+    },
+    "bridge": {
+      "repo": "ModAVD/ModAVDBridge",
+      "tag": "v1.0.0"
+    },
+    "installerx": {
+      "repo": "ModAVD/ModAVDInstallerX",
+      "tag": "26.09"
+    },
+    "community_nuxtui": {
+      "repo": "ModAVD/ModAVD-NuxtUI",
+      "tag": "v0.45.0-nuxtui.3"
+    },
+    "community_flutter": {
+      "repo": "ModAVD/ModAVD-FlutterUI",
+      "tag": "v0.54.0-flutterui.2"
+    }
+  },
+  "sources": {
+    "classic": "v0.53.0"
+  }
+}

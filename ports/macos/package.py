@@ -27,7 +27,8 @@ from xml.parsers.expat import ExpatError
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from launcher_compat import check_launcher_constants
+sys.path.insert(0, str(ROOT / "tools/pubrel"))
+import component_pins as pins
 
 RESERVE = 20 * 1024**3
 MARKER = ".modavd-macos-package.json"
@@ -42,9 +43,8 @@ INVENTORY_SCHEMA = 3
 PAYLOAD_FILES = (MARKER, "README.zh-CN.txt", "modavd-manifest.json")
 SIGNATURE_XATTRS = frozenset(("com.apple.cs.CodeDirectory", "com.apple.cs.CodeRequirements",
                              "com.apple.cs.CodeSignature", "com.apple.cs.CodeEntitlements"))
-APK_LOCK_PATH = ROOT / "ports/macos/components.lock.json"
-APK_LOCK = json.loads(APK_LOCK_PATH.read_text())
-IME, LAUNCHER = (APK_LOCK["components"][name] for name in ("ime", "launcher"))
+LAUNCHER_LICENSE = "app-list-LICENSE.txt"
+LAUNCHER_LICENSE_SHA256 = "31d2bdde09dfc4b04a16ff211e473c936029c1fd32c550f37e74269a7c91db42"
 LIBC = ctypes.CDLL(None, use_errno=True) if sys.platform in ("darwin", "linux") else None
 if sys.platform == "darwin":
     for name, arguments in (
@@ -297,15 +297,38 @@ def properties(path):
     return result
 
 
-def check_apk(path, config, label):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size != config["size"] or digest(path) != config["sha256"]:
-        fail(f"{label} APK differs from fixed size/SHA256: {path}")
+def optional_apks(args):
+    records = pins.load_pins()["components"]
+    selected = {}
+    for name in ("ime", "launcher"):
+        given = getattr(args, f"{name}_apk")
+        fetch = getattr(args, f"include_{name}")
+        if not (given or fetch):
+            continue
+        pin = records[name]
+        filename, path = next(iter(pins.ensure_assets(
+            args.components_dir or (args.output.parent / "component-cache"),
+            name, pin, offline=bool(args.components_dir),
+        ).items()))
+        if given and (not given.is_file() or digest(given) != digest(path)):
+            fail(f"{name}: supplied APK differs from the selected release attachment")
+        code = pins.apk_manifest_version_code(path)
+        version = pin["tag"].removeprefix("v")
+        if name == "launcher":
+            if code != int(pins.LAUNCHER_ASSET.fullmatch(filename)[1]):
+                fail("Launcher APK versionCode differs from the release filename")
+            check_launcher(path)
+        elif code != pins.apk_code(version):
+            fail("IME APK versionCode differs from the pinned tag")
+        selected[name] = (path, {"repo": pin["repo"], "version": version, "version_code": code,
+                                 "files": {"components/" + filename: {
+                                     "size": path.stat().st_size, "sha256": digest(path)}}})
+    return selected
 
 
 def check_launcher(path):
-    check_apk(path, LAUNCHER, "Launcher")
-    if digest(ROOT / "ports/macos/licenses" / LAUNCHER["licenseFile"]) != LAUNCHER["licenseSha256"]:
-        fail("Launcher license differs from the component lock")
+    if digest(ROOT / "ports/macos/licenses" / LAUNCHER_LICENSE) != LAUNCHER_LICENSE_SHA256:
+        fail("Launcher license differs from the reviewed MIT text")
     with zipfile.ZipFile(path) as apk:
         if "classes.dex" not in apk.namelist():
             fail("Launcher APK lacks classes.dex")
@@ -316,17 +339,6 @@ def check_launcher(path):
                 with apk.open(member) as source:
                     if source.read(4) == b"\x7fELF":
                         fail("Launcher contains unexpected ELF code")
-
-
-def check_optional_launcher(apk, manager_source, revision):
-    if apk is None:
-        return
-    check_launcher(apk)
-    # Read the commit verified against the build receipt, even if the checkout moves during assembly.
-    root = subprocess.check_output(["git", "-C", manager_source, "show", f"{revision}:internal/root/root.go"],
-                                   encoding="utf-8", timeout=30)
-    check_launcher_constants(root, revision, package=LAUNCHER["package"], filename=LAUNCHER["filename"],
-                             version=LAUNCHER["version"], version_code=LAUNCHER["versionCode"], size=LAUNCHER["size"])
 
 
 def verify_receipt(directory, files):
@@ -411,9 +423,7 @@ def validate_inputs(args):
     if (info.get("CFBundleExecutable") != "ModAVD" or info.get("CFBundleShortVersionString") != state["managerVersion"] or
             info.get("CFBundleVersion") != version):
         fail("Manager plist and build receipt disagree")
-    if args.ime_apk:
-        check_apk(args.ime_apk, IME, "IME")
-    check_optional_launcher(args.launcher_apk, args.manager_source, state["revision"])
+    args._selected_apks = optional_apks(args)
     verify_signatures(emulator, bundle=args.profile == "custom")
     verify_signatures(manager)
     verify_signatures(manager / "ModAVD.app", bundle=True)
@@ -661,14 +671,14 @@ def assemble(args):
             copy_tree(source, stage / relative, stats)
         (stage / "components").mkdir()
         extras = [(ROOT / "LICENSE", "licenses/port-LICENSE")]
-        if args.ime_apk or args.launcher_apk:
-            extras.append((APK_LOCK_PATH, "provenance/components.lock.json"))
-        if args.ime_apk:
-            extras.append((args.ime_apk, "components/modavd-ime.apk"))
-        if args.launcher_apk:
-            extras.append((args.launcher_apk, "components/" + LAUNCHER["filename"]))
-            license_file = LAUNCHER["licenseFile"]
-            extras.append((ROOT / "ports/macos/licenses" / license_file, "licenses/" + license_file))
+        apks = args._selected_apks
+        components = {name: record for name, (_, record) in apks.items()}
+        if apks:
+            extras.append((pins.PIN_PATH, "provenance/components.json"))
+        for path, record in apks.values():
+            extras.append((path, next(iter(record["files"]))))
+        if "launcher" in apks:
+            extras.append((ROOT / "ports/macos/licenses" / LAUNCHER_LICENSE, "licenses/" + LAUNCHER_LICENSE))
         for name in ("LICENSE", "NOTICE", "SHA256SUMS.json", ".modavd-manager-build.json"):
             path = args.manager / name
             if path.is_file():
@@ -686,15 +696,18 @@ def assemble(args):
             + ("官方 37.2.13 仅用于机器验收，不是 ModAVD 自编核心，不能当作生产更新包。\n"
                if args.profile == "official-validation" else "自编核心身份见 provenance/core.json。\n")
             + "来源、平台、版本与逐文件摘要见 PACKAGE-MANIFEST.json；分享前检查自己生成的问题包。\n")
-        write_json(stage / "modavd-manifest.json", {"schema": 1, "version": version, "build": build_id,
-                                                    "platform": PLATFORM, "channel": "local-development", "profile": args.profile})
+        updater = {"schema": 1, "version": version, "build": build_id,
+                   "platform": PLATFORM, "channel": "local-development", "profile": args.profile}
+        if components:
+            updater["components"] = components
+        write_json(stage / "modavd-manifest.json", updater)
         manifest = {"schema": INVENTORY_SCHEMA, "owner": owner, "createdAt": dt.datetime.now(dt.timezone.utc).isoformat(),
                     "platform": PLATFORM, "channel": "local-development", "version": version, "build": build_id,
                     "profile": args.profile, "emulatorProperties": core["sourceProperties"], "core": core,
-                    "manager": manager, "ime": IME if args.ime_apk else {"included": False, "optional": True},
-                    "launcher": LAUNCHER if args.launcher_apk else {"included": False, "optional": True},
+                    "manager": manager, "ime": components.get("ime", {"included": False, "optional": True}),
+                    "launcher": components.get("launcher", {"included": False, "optional": True}),
                     "sdkComponents": sdk_components,
-                    "validation": "not_run_by_assembler", "copyStatistics": stats, "files": inventory(stage, include_components=bool(args.ime_apk or args.launcher_apk))}
+                    "validation": "not_run_by_assembler", "copyStatistics": stats, "files": inventory(stage, include_components=bool(apks))}
         write_json(stage / MANIFEST, manifest)
         verify(stage)
         # Recheck the original Manager and core inputs before publishing.
@@ -713,6 +726,9 @@ def main():
     parser.add_argument("--runtime-root", type=Path, help="Isolated root with SDK components prepared by Manager fetch")
     parser.add_argument("--ime-apk", type=Path)
     parser.add_argument("--launcher-apk", type=Path)
+    parser.add_argument("--include-ime", action="store_true", help="Include the pinned IME release attachment")
+    parser.add_argument("--include-launcher", action="store_true", help="Include the pinned launcher release attachment")
+    parser.add_argument("--components-dir", type=Path, help="Reuse a prepared offline pin attachment cache")
     parser.add_argument("--profile", choices=("custom", "official-validation"))
     parser.add_argument("--core-receipt", type=Path, help="Custom core: source object plus complete file SHA256 map")
     parser.add_argument("--version")

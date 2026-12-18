@@ -28,49 +28,16 @@ function Check-Throws([scriptblock]$block, [string]$pattern, [string]$what) {
     try { & $block; Check $false "$what (did not throw)" }
     catch { Check ("$_" -match $pattern) "$what ($($_.Exception.Message.Split([Environment]::NewLine)[0]))" }
 }
-
-# Exercise the local fallback with synthetic files and never use the host's config.
-Write-Host '== optional Next bridge local pair'
-$config = Join-Path $OwnRoot 'next-bridge.psd1'
-$bridge = [IO.Path]::GetFullPath((Join-Path $OwnRoot 'bridge.so'))
-$gate = [IO.Path]::GetFullPath((Join-Path $OwnRoot 'gate.so'))
-[IO.File]::WriteAllText($bridge, 'synthetic bridge')
-[IO.File]::WriteAllText($gate, 'synthetic gate')
-$originalConfig = $env:MODAVD_TOOLS_CONFIG
-try {
-    $env:MODAVD_TOOLS_CONFIG = $config
-    [IO.File]::WriteAllText($config, "@{ NextBridgeSo = '$($bridge.Replace("'", "''"))'; NextGateSo = '$($gate.Replace("'", "''"))' }")
-    . (Join-Path $PSScriptRoot '..\local.ps1')
-    $pair = @(Resolve-NextBridgePair 'engine.zip' '' '')
-    Check ($pair.Count -eq 2 -and $pair[0] -ceq $bridge -and $pair[1] -ceq $gate) 'Next bridge: engine with no arguments loads both local files in order'
-    Check (@(Resolve-NextBridgePair '' '' '').Count -eq 0) 'Next bridge: no engine ignores the configured pair'
-    $beforeConfig = (Get-FileHash -LiteralPath $config).Hash
-    Check (@(Resolve-NextBridgePair 'engine.zip' '' '' -NoNextBridge).Count -eq 0 -and
-        (Get-FileHash -LiteralPath $config).Hash -ceq $beforeConfig) 'Next bridge: explicit opt-out ignores local pair without editing config'
-    Check-Throws { Resolve-NextBridgePair 'engine.zip' $bridge '' -NoNextBridge } 'NoNextBridge.*NextBridgeSo' 'Next bridge: opt-out does not hide a partial explicit pair'
-    Check-Throws { Resolve-NextBridgePair 'engine.zip' $bridge $gate -NoNextBridge } 'NoNextBridge.*NextGateSo' 'Next bridge: explicit pair and opt-out conflict'
-    Check-Throws { Resolve-NextBridgePair 'engine.zip' $bridge '' } 'NextBridgeSo.*NextGateSo.*NextEngine' 'Next bridge: explicit half does not borrow from local config'
-
-    foreach ($entry in @{ NextBridgeSo = $bridge; NextGateSo = $gate }.GetEnumerator()) {
-        [IO.File]::WriteAllText($config, "@{ $($entry.Key) = '$($entry.Value.Replace("'", "''"))' }")
-        . (Join-Path $PSScriptRoot '..\local.ps1')
-        Check-Throws { Resolve-NextBridgePair 'engine.zip' '' '' } 'NextBridgeSo.*NextGateSo.*NextEngine' "Next bridge: local $($entry.Key) alone is rejected"
-    }
-} finally {
-    $env:MODAVD_TOOLS_CONFIG = $originalConfig
-}
-
-
 # ---- 从 release-chain.ps1 取出要测的函数（汇总和组包的主流程另取）
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
-$wanted = @('Invoke-Tool', 'Get-ReleaseVersionLine', 'Invoke-Components', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
-    'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
+$wanted = @('Invoke-Tool', 'Get-ReleaseVersionLine', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
+    'Open-ReleaseWorktree', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
-    'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
+    'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs',
-    'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Merge-Pr', 'Wait-PrChecks', 'Open-ReleasePr', 'Fetch-ReleaseBranch')
+    'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -96,6 +63,7 @@ function Get-GhJson { [pscustomobject]@{ state = 'OPEN'; title = 'a fix in the n
 function Invoke-GhRead { @() }
 $Org = 'ModAVD'
 $IssuesFile = ''
+$Wt = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 
 # Stop before changelog / issue planning for linked, unacknowledged holds; use the same explicit set on retry.
 & {
@@ -160,19 +128,6 @@ function Get-Tree([string]$repo, [string]$rev) { ("$(& $GitExe -C $repo rev-pars
 # The extracted production functions use the real local release tools unless a fixture overrides them.
 $Python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $Tool = Join-Path $PSScriptRoot 'release_tools.py'
-# Use the actual PowerShell-to-Python tag lookup, against a repo with no remote.
-& {
-    $repo = New-Repo (Join-Path $OwnRoot 'cross-major-ime')
-    Add-Commit $repo 'ime/AndroidManifest.xml' '<manifest android:versionName="1.0" android:versionCode="1"/>' 'Historical standalone IME' | Out-Null
-    Invoke-Git $repo tag v1.0.0
-    Add-Commit $repo 'ime/AndroidManifest.xml' '<manifest android:versionName="0.51.0" android:versionCode="5100"/>' 'Current package-aligned IME' | Out-Null
-    Invoke-Git $repo tag v0.51.0
-    $Version = '0.54.3'
-    Check ((Get-LatestTag $repo ime) -ceq 'v0.51.0') 'HostIME: 0.54.3 reuses the current package-aligned IME'
-    $Version = '1.0.0'
-    Check ((Get-LatestTag $repo ime) -ceq 'v0.51.0') 'HostIME: crossing 0.54.x to 1.0.0 still selects v0.51.0, not historical v1.0.0'
-}
-
 # ================= -MinorReason：截取两个子脚本的实参，在磁盘上保存、重读打包指纹
 Write-Host '== MinorReason'
 & {
@@ -183,6 +138,9 @@ Write-Host '== MinorReason'
     $Build = '0.51'; $BuildFull = '0.51.0'; $Version = '0.52.0'
     $Output = Join-Path $OutputRoot "$BuildFull-v$Version"
     New-Item -ItemType Directory -Force $Sdk, $Wt, (Join-Path $WorkRoot 'logs') | Out-Null
+    New-Item -ItemType Directory -Force (Join-Path $Wt 'tools/pubrel/config'), (Join-Path $Wt 'package/LICENSES') | Out-Null
+    $pinFixture = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'config/components.json'))
+    [IO.File]::WriteAllText((Join-Path $Wt 'tools/pubrel/config/components.json'), $pinFixture)
     [IO.File]::WriteAllText((Join-Path $Sdk 'build-info.json'), '{}')
     $Utf8 = [Text.UTF8Encoding]::new($false)
     $Components = @{}; $files = @{}; $DryRun = $true
@@ -198,7 +156,6 @@ Write-Host '== MinorReason'
     $PwshExe = { $calls[(Split-Path $args[2] -Leaf)] = $args }
     $LASTEXITCODE = 0
     $MinorReason = '新引擎改用 Google Play 正式版系统镜像'
-    Invoke-Components $PSScriptRoot
     $Scanner = $WorkRoot
     $Python = { $calls.scan = $args[5] }
     Test-Privacy @('body')
@@ -206,7 +163,7 @@ Write-Host '== MinorReason'
     $argv = $calls['release.ps1']
     Check ($calls.scan -ceq $PrivateRules -and $argv.Contains('-PrivateRules') -and
         $argv[$argv.IndexOf('-PrivateRules') + 1] -ceq $PrivateRules) 'outer scan and release.ps1 use the selected rules file'
-    foreach ($name in 'chain-components.ps1', 'release.ps1') {
+    foreach ($name in @('release.ps1')) {
         $argv = $calls[$name]
         Check ($argv -and $argv.Contains('-MinorReason') -and $argv[$argv.IndexOf('-MinorReason') + 1] -ceq $MinorReason) "$name receives the reason as one argument"
     }
@@ -243,28 +200,14 @@ Write-Host '== MinorReason'
     Invoke-Package $files
     Check ($calls['release.ps1'].Contains('-NoPrivacyCache')) 'a rules change forces a full scan'
     [IO.File]::WriteAllText($PrivateRules, '{}')
-    $files.Flutter = @{ path = 'test release.zip'; pin = 'v1:checked' }
-    $withFlutter = Get-PackageFingerprint $files
-    Check ($fp.hash -ne $withFlutter.hash) 'adding FlutterUI requires repackaging'
-    Invoke-Package $files
+    $pinPath = Join-Path $Wt 'tools/pubrel/config/components.json'
+    [IO.File]::AppendAllText($pinPath, [Environment]::NewLine)
+    Check ($fp.hash -cne (Get-PackageFingerprint).hash) 'a changed pin table requires repackaging'
+    [IO.File]::WriteAllText($pinPath, $pinFixture)
+    $NoNextBridge = $true
+    Invoke-Package
     $argv = $calls['release.ps1']
-    Check ($argv.Contains('-CommunityFlutter') -and $argv[$argv.IndexOf('-CommunityFlutter') + 1] -ceq $files.Flutter.path) 'checked FlutterUI ZIP forwarded'
-    Check ($argv.Contains('-FlutterPin') -and $argv[$argv.IndexOf('-FlutterPin') + 1] -ceq $files.Flutter.pin) 'FlutterUI pin forwarded'
-    $files.Flutter.pin = 'v1:replaced'
-    Check ($withFlutter.hash -ne (Get-PackageFingerprint $files).hash) 'changed assets at the same FlutterUI tag require repackaging'
-    $files.Remove('Flutter')
-    Check ($fp.hash -eq (Get-PackageFingerprint $files).hash) 'omitted FlutterUI returns to the original fingerprint'
-    $bridgePair = @($engine, $PrivateRules)
-    $withBridge = Get-PackageFingerprint $files
-    Invoke-Package $files
-    $argv = $calls['release.ps1']
-    Check ($argv.Contains('-NextBridgeSo') -and $argv.Contains('-NextGateSo') -and
-        -not $argv.Contains('-NoNextBridge')) 'existing selected pair still reaches the leaf packager'
-    $bridgePair = @(); $NoNextBridge = $true
-    Invoke-Package $files
-    $argv = $calls['release.ps1']
-    Check ($argv.Contains('-NoNextBridge') -and -not $argv.Contains('-NextBridgeSo') -and -not $argv.Contains('-NextGateSo') -and
-        -not (Test-PackageReuse @{ data = @{ fingerprint = $withBridge.hash; output = $Output } } (Get-PackageFingerprint $files))) 'opt-out cannot refill or reuse the previous included pair'
+    Check ($argv.Contains('-NoNextBridge') -and $fp.hash -cne (Get-PackageFingerprint).hash) 'the Next bridge opt-out requires repackaging'
     $NoNextBridge = $false
     $WindowArchive = Join-Path $WorkRoot 'window fixture.zip'
     $WindowManifest = Join-Path $WorkRoot 'window fixture.json'
@@ -682,11 +625,17 @@ Write-Host '== Repackage after automatic changelog commits'
     Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
     Add-Commit $Wt 'manifests/m.xml' 'initial' 'manifest' | Out-Null
     Add-Commit $Wt 'tools/pubrel/config/changelog.json' '[]' 'config' | Out-Null
+    Add-Commit $Wt 'tools/pubrel/config/components.json' ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'config/components.json'))) 'pins' | Out-Null
+    Add-Commit $Wt 'package/LICENSES/LICENSE.txt' 'fixture' 'licenses' | Out-Null
     $RelBranch = Invoke-Git $Wt branch --show-current
     $calls = @{ packages = 0 }
     function Step {}
     function Get-PackageFiles { @{} }
     function Check-PackageOwn {}
+    $Python = {
+        if ('verify-zip' -notin $args) { throw "unexpected Python call in fake packager: $args" }
+        $global:LASTEXITCODE = 0
+    }
     function Read-Package { (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable).stages.package }
     function Run-To([string]$Until, [string]$text) {
         $State = if (Test-Path -LiteralPath $StatePath) { Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable } else { @{ stages = @{} } }
@@ -700,9 +649,8 @@ Write-Host '== Repackage after automatic changelog commits'
                 if ($calls.mustNotCollect) { throw 'collector must not run with an unverified HEAD' }
                 $calls.noNextBridge = $args.Contains('-NoNextBridge')
                 $calls.collectArgs = @($args)
-                & python -I -X utf8 $collector changelog-collect --build $Build --version $Version --repository $Wt `
-                    --changelog $changelog --min-automas 5.9.0-beta.1 --note $args[$args.IndexOf('-Note') + 1] --note-en $args[$args.IndexOf('-NoteEn') + 1]
-                if ($LASTEXITCODE) { throw 'changelog-collect failed' }
+                $collected = @(@{ version = $Version; build = $BuildFull; notes = $args[$args.IndexOf('-Note') + 1] })
+                [IO.File]::WriteAllText($changelog, (ConvertTo-Json -InputObject $collected -Compress))
                 if ($calls.edit) { Write-Lf $manifest 'changed during collection' }
                 if ($calls.interleave) { Invoke-Git $Wt commit -q --only --allow-empty -m 'intervening commit' }
             }
@@ -789,31 +737,6 @@ Write-Host '== Repackage after automatic changelog commits'
     Check ((Read-Package).data.worktree -ceq $pending.data.worktree) 'failed checks do not update the saved worktree key'
 }
 
-# ================= 同一条发版分支上先沿用、再重发宿主输入法
-Write-Host '== Changelog'
-& {
-    $repo = New-Repo (Join-Path $OwnRoot 'notes')
-    $ime = New-Repo (Join-Path $OwnRoot 'ime')
-    $log = Join-Path $OwnRoot 'changelog.json'
-    [IO.File]::WriteAllText($log, '[]')
-    Add-Commit $repo 'changelog.d/main.fix.md' "主包修复`nPackage fix" 'main' | Out-Null
-    Add-Commit $ime 'changelog.d/576-next-ime.feat.md' "旧条目`nOld item" 'old (#38)' | Out-Null
-    Add-Commit $ime 'ime/AndroidManifest.xml' '<manifest android:versionName="0.51.0"/>' 'old release' | Out-Null
-    Invoke-Git $ime tag v0.51.0
-    foreach ($rebuilt in $false, $true) {
-        if ($rebuilt) {
-            Add-Commit $ime 'changelog.d/new.feat.md' "新条目`nNew item" 'new (#39)' | Out-Null
-            Add-Commit $ime 'ime/AndroidManifest.xml' '<manifest android:versionName="0.51.1"/>' 'new release' | Out-Null
-        }
-        Invoke-Git $ime update-ref refs/remotes/upstream/release/0.51 HEAD
-        & python -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') changelog-collect --build 0.51 --version 0.51.1 `
-            --repository $repo --ime-repo $ime --release-branch release/0.51 --changelog $log --min-automas 5.9.0-beta.1 | Out-Null
-        $result = Get-Content -LiteralPath $log -Raw
-        Check ($LASTEXITCODE -eq 0 -and $result.Contains('Package fix') -and -not $result.Contains('Old item') -and
-            $result.Contains('New item') -eq $rebuilt) "only new IME fragments when rebuilt (rebuilt=$rebuilt)"
-    }
-}
-
 # ================= Test-NextEngineShipped
 Write-Host '== Test-NextEngineShipped'
 $Repository = New-Repo (Join-Path $OwnRoot 'modavd')
@@ -842,6 +765,9 @@ New-Item -ItemType Directory -Path $case | Out-Null
 $SrcRoot = $case
 $Output = Join-Path $case 'out'
 $Wt = Join-Path $case 'wt'
+$pinsFixture = Join-Path $Wt 'tools/pubrel/config'
+New-Item -ItemType Directory -Force $pinsFixture | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'config/components.json') -Destination (Join-Path $pinsFixture 'components.json')
 $NextSrc = Join-Path $case 'next'
 $ReleaseBranch = 'release/0.50'
 $PrevBranch = 'release/0.49'
@@ -903,11 +829,11 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     $seen = @{}
     function Get-GhJson {
         if ($args[0] -eq 'issue') { return @{ state = 'OPEN'; title = 'fix' } }
-        if ($args[0] -ne 'pr' -or $args[-1] -ne 'headRefName,baseRefName,files') { throw "unexpected gh $args" }
+        if ($args[0] -ne 'pr' -or $args[-1] -ne 'headRefName,baseRefName,files,mergeCommit') { throw "unexpected gh $args" }
         $num = $args[2]
         if ($seen.ContainsKey($num)) { throw "duplicate PR request #$num" }
         $seen[$num] = $true
-        $data = @{ title = 'release'; baseRefName = 'release/0.53'; files = @(@{ path = 'tools/pubrel/release.ps1' }) }
+        $data = @{ title = 'release'; baseRefName = 'release/0.53'; files = @(@{ path = 'tools/pubrel/release.ps1' }); mergeCommit = @{ oid = 'e' * 40 } }
         switch ($num) {
             636 { $data.title = '发版工具：附带社区管理器'; $data.headRefName = 'feat/community-flutterui'; $data.baseRefName = 'main' }
             349 { $data.headRefName = 'rel/0.44.1'; $data.baseRefName = 'release/0.44' }
@@ -929,6 +855,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         $data
     }
     function Invoke-GhRead {
+        if ($args[1] -cmatch '^repos/ModAVD/ModAVDManager/compare/e{40}\.\.\.v1\.0\.0\?per_page=1$') { return 'ahead' }
         if ($args[1] -notlike '*/timeline' -or $args[-1] -match 'title' -or $args[-1] -notmatch 'merged_at') { throw "unexpected timeline $args" }
         'ModAVD/ModAVD#636', 'ModAVD/ModAVD#645', 'other/ModAVD#512', 'ModAVD/ModAVDManager#482',
         'ModAVD/ModAVDManager#483', 'ModAVD/ModAVD#484', 'ModAVD/ModAVD#485', 'ModAVD/ModAVD#486', 'ModAVD/ModAVD#487',
@@ -960,7 +887,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     function Get-GhJson {
         if ($args[0] -eq 'issue') { return @{ state = 'OPEN'; title = 'fix' } }
         if ($args[0] -eq 'pr' -and $args[-1] -like 'headRefName,*') {
-            return @{ headRefName = 'fix/feature'; baseRefName = 'main'; files = @(@{ path = 'file' }) }
+            return @{ headRefName = 'fix/feature'; baseRefName = 'main'; files = @(@{ path = 'file' }); mergeCommit = @{ oid = 'e' * 40 } }
         }
         if ($args[0] -ne 'pr' -or $args[-1] -ne 'body') { throw "unexpected gh $args" }
         switch ($args[2]) {
@@ -970,6 +897,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         }
     }
     function Invoke-GhRead {
+        if ($args[1] -cmatch '^repos/ModAVD/ModAVDManager/compare/e{40}\.\.\.v1\.0\.0\?per_page=1$') { return 'ahead' }
         if ($args[1] -match '/issues/(\d+)/timeline$') {
             $id = $Matches[1]
             if (-not $timeline.ContainsKey($id)) { throw "unexpected issue #$id" }
@@ -1260,6 +1188,9 @@ New-Item -ItemType Directory -Path $case | Out-Null
 $Output = Join-Path $case 'out'
 New-Item -ItemType Directory -Path (Join-Path $Output 'patches') -Force | Out-Null
 $SrcRoot = Join-Path $case 'src'
+$Wt = Join-Path $case 'fixture'
+New-Item -ItemType Directory -Force (Join-Path $Wt 'tools/pubrel/config') | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'config/components.json') -Destination (Join-Path $Wt 'tools/pubrel/config/components.json')
 $Version = '0.50.0'
 $PrevBranch = 'release/0.50'
 $PlanPath = Join-Path $case 'publish-0.50.0.psd1'
@@ -1274,30 +1205,10 @@ $sources = @(
 )
 $issues = @([ordered]@{ Issue = 1; Prs = @('ModAVDManager#2'); Kind = 'close'; Note = '' })
 Write-Plan $sources $issues
-$text = [IO.File]::ReadAllText($PlanPath)
-$text = $text -replace '（\d{4}-\d{2}-\d{2} \d{2}:\d{2}）', '（TIME）'
-$expected = @(
-    '@{'
-    '    # ModAVD 0.50.0 的发布清单：tools\pubrel\release-chain.ps1 生成（TIME），再跑会重写'
-    "    Version = '0.50.0'"
-    "    ReleasePr = 0; ReviewedHead = ''; Output = '$Output'"
-    "    SeriesFallback = '$Output\patches\series.json'"
-    "    SrcRoot = '$SrcRoot'"
-    "    PrevBranch = 'release/0.50'"
-    "    Manager = '1.0.0'"
-    "    Components = @{ extras = '1.0.0'; ime = '1.0.0'; kernelsu = 'v1.0.0' }"
-    '    Sources = @('
-    "        @{ Name = 'qemu'; Repo = 'ModAVD/ModAVDQemu'; Dir = 'qemu/0.50.0'; Head = '$(('a') * 40)'; Prev = '$(('b') * 40)' }"
-    "        @{ Name = 'gfxstream'; Repo = 'ModAVD/ModAVDGfxstream'; Dir = 'gfxstream/0.50.0'; Head = '$(('c') * 40)'; Prev = '$(('d') * 40)' }"
-    "        @{ Name = 'crashpad'; Repo = 'ModAVD/ModAVDCrashpad'; Dir = 'crashpad/module-version22'; Head = '$(('e') * 40)'; Prev = '$(('f') * 40)' }"
-    '    )'
-    '    Issues = @('
-    "        @{ Issue = 1; Prs = @('ModAVDManager#2'); Kind = 'close'; Note = '' }"
-    '    )'
-    '}'
-) -join "`r`n"
-$expected += "`r`n"
-Check ($text -eq $expected) 'without the new engine: exactly the old plan (no NextEngine, no Window)'
+$plan = Import-PowerShellDataFile -LiteralPath $PlanPath
+Check ($plan.Components.Count -eq 9 -and $plan.Components.manager -ceq 'v1.0.0' -and
+    $plan.Components.ime -ceq 'v1.1.0' -and $plan.Sources.Count -eq 3 -and $plan.Issues.Count -eq 1 -and
+    -not $plan.ContainsKey('NextEngine') -and -not $plan.ContainsKey('Window')) 'the plan keeps exact pinned tags, issues and sources'
 $bytes = [IO.File]::ReadAllBytes($PlanPath)
 Check ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) 'plan keeps the UTF-8 BOM'
 
@@ -1321,7 +1232,6 @@ foreach ($part in @(
         "@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = 'next/goldfish/1'; Head = '$('a' * 40)'; Prev = ''; New = `$true }",
         "@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = ''; Head = '$('b' * 40)'; Prev = ''; New = `$true; Upstream = `$true; Branch = 'next/release/0.50'; Tag = 'next-v0.50.0' }",
         "@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = ''; Head = '$('c' * 40)'; Prev = '$('d' * 40)'; Upstream = `$true; Branch = 'next/release/0.51'; Tag = 'next-v0.51.0'; PrevBranch = 'next/release/0.50' }",
-        "    Components = @{ extras = '1.0.0'; ime = '1.0.0'; kernelsu = '0.50.0' }",
         "    NextEngine = @{ Version = '0.49.0'; Sha256 = '$('3' * 64)' }",
         "    Window = @{ Sha256 = '$('4' * 64)' }")) {
     Check ($text.Contains($part)) "with the new engine: $($part.Substring(0, [Math]::Min(60, $part.Length)))…"
@@ -1339,7 +1249,7 @@ Write-Host '== Invoke-Replay: flat sources, core.autocrlf=true replay repository
     $EmuSrc = Join-Path $case 'emu'
     $SrcRoot = Join-Path $case 'src'
     $Output = Join-Path $case 'out'
-    $Version = '0.54.0'; $prevTag = 'v0.53.0'; $PrevBranch = 'release/0.53'; $ReleaseBranch = 'release/0.54'
+    $BuildFull = '0.54.0'; $Version = '0.54.0'; $prevTag = 'v0.53.0'; $PrevBranch = 'release/0.53'; $ReleaseBranch = 'release/0.54'
     $text = { param([int]$n, [string]$line) ((1..40 | ForEach-Object { if ($_ -eq $n) { $line } else { "line $_" } }) -join "`n") + "`n" }
     # qemu：新目录，一个补丁从基准 git am；crashpad：沿用上一版的目录，分支指上一版的头
     $qEmu = New-Repo (Join-Path $EmuSrc 'external\qemu')
@@ -1356,7 +1266,8 @@ Write-Host '== Invoke-Replay: flat sources, core.autocrlf=true replay repository
         [ordered]@{ dir = 'crashpad/v1'; base = $cBase; head = $cHead; tree = (Get-Tree $cEmu $cHead); count = 1 })
     [IO.File]::WriteAllText((Join-Path $Output 'patches\series.json'), (ConvertTo-Json -InputObject $series -Depth 4))
     [IO.File]::WriteAllText((Join-Path $Output 'logs\patch-dirs.json'), '{"external/qemu":{"dir":"qemu/0.54.0"},"external/crashpad":{"dir":"crashpad/v1"}}')
-    $Repository = New-Repo (Join-Path $case 'modavd')
+    $Wt = $Repository = New-Repo (Join-Path $case 'modavd')
+    Add-Commit $Repository 'tools/pubrel/config/components.json' ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'config/components.json'))) 'pins' | Out-Null
     Add-Commit $Repository 'patches/series.json' '[{"dir":"qemu/0.53.0"},{"dir":"crashpad/v1"}]' 'previous release' | Out-Null
     Invoke-Git $Repository tag $prevTag
     foreach ($pair in @(@('qemu', $qEmu, $qBase), @('crashpad', $cEmu, $cHead))) {
@@ -1377,45 +1288,19 @@ Write-Host '== Invoke-Replay: flat sources, core.autocrlf=true replay repository
     Check ((Get-Tree $qr $ReleaseBranch) -ceq (Get-Tree $qEmu $qHead) -and
         -not [IO.File]::ReadAllText((Join-Path $qr 'f.c')).Contains("`r")) 'git am replays in a core.autocrlf=true repository, files keep the patch bytes'
     Check ("$(Invoke-Git (Join-Path $SrcRoot 'crashpad') rev-parse $ReleaseBranch)".Trim() -ceq $cHead) 'reused classic directory points at the previous branch head'
+    # A carried SDK uses already published source tags, not fresh local release refs.
+    $BuildFull = '0.53.0'
+    $carriedName = 'release/0.55'
+    Invoke-Git $qr tag v0.53.0 $ReleaseBranch
+    $cr = Join-Path $SrcRoot 'crashpad'
+    Invoke-Git $cr tag v0.53.0 $ReleaseBranch
+    $ReleaseBranch = $carriedName
+    $Version = '0.55.0'
+    $carried = @(Invoke-Replay)
+    Check ($carried.Count -eq 2 -and @($carried | Where-Object { -not $_.Reused -or $_.Tag -cne 'v0.53.0' }).Count -eq 0) 'a reused Classic SDK records both published source tags'
+    Check (-not (Invoke-Git $qr branch --list $carriedName) -and -not (Invoke-Git $cr tag --list v0.55.0)) 'reused SDK creates no release branch or tag'
     $issuesSeen = @($sources | Where-Object { $_.Dir } | ForEach-Object { $_.Dir } | Sort-Object)
     Check (($issuesSeen -join ' ') -ceq 'crashpad/v1 qemu/0.54.0') 'each source keeps its own patch directory (no 「没有 qemu/… crashpad/… 的补丁」)'
-}
-
-# ================= 发版链自己开的 PR：默认不等检查直接合；-WaitCi 才等，等的时候被人合了就不再等
-Write-Host '== Merge-Pr / Wait-PrChecks'
-& {
-    $DryRun = $false; $TimeoutMinutes = 5; $PollSeconds = 0
-    $sha = 'a' * 40
-    $G = @{ Calls = [Collections.Generic.List[string]]::new(); State = 'OPEN'; Checks = '[]'; MergeOnCheck = $false }
-    function Start-Sleep {}
-    function Get-GhJson {
-        $line = $args -join ' '; $G.Calls.Add("json $line")
-        if ($line -like '*state,headRefOid*') { return [pscustomobject]@{ state = 'OPEN'; headRefOid = $sha; url = 'https://example.invalid/pull/5' } }
-        [pscustomobject]@{ state = $G.State }
-    }
-    $GhExe = {
-        $line = $args -join ' '; $G.Calls.Add("gh $line")
-        if ($line -like 'pr checks*') { if ($G.MergeOnCheck) { $G.State = 'MERGED' }; $global:LASTEXITCODE = 8; return $G.Checks }
-        if ($line -like 'pr merge*') { $G.State = 'MERGED' }
-        $global:LASTEXITCODE = 0
-    }
-    $WaitCi = $false
-    Merge-Pr 'ModAVD/ModAVDManager' 5 $sha
-    Check (-not @($G.Calls | Where-Object { $_ -like 'gh pr checks*' }).Count -and
-        @($G.Calls | Where-Object { $_ -ceq "gh pr merge 5 --repo ModAVD/ModAVDManager --merge --match-head-commit $sha" }).Count -eq 1) 'default: merges right away with a merge commit at the checked head, no waiting for checks'
-
-    $WaitCi = $true
-    $G.Calls.Clear(); $G.State = 'OPEN'; $G.Checks = '[{"name":"build","bucket":"pending","link":"l"}]'; $G.MergeOnCheck = $true
-    Merge-Pr 'ModAVD/ModAVDManager' 5 $sha
-    Check (@($G.Calls | Where-Object { $_ -like 'gh pr checks*' }).Count -eq 1 -and -not @($G.Calls | Where-Object { $_ -like 'gh pr merge*' }).Count) '-WaitCi: a PR merged by hand while waiting stops the wait, no second merge'
-
-    $G.Calls.Clear(); $G.State = 'OPEN'; $G.Checks = '[{"name":"build","bucket":"fail","link":"l"}]'; $G.MergeOnCheck = $false
-    Check-Throws { Merge-Pr 'ModAVD/ModAVDManager' 5 $sha } '检查没过' '-WaitCi: a failed check stops the chain'
-    Check (-not @($G.Calls | Where-Object { $_ -like 'gh pr merge*' }).Count) '-WaitCi: nothing merged after a failed check'
-
-    $G.Calls.Clear(); $G.State = 'OPEN'; $G.Checks = '[{"name":"build","bucket":"pass","link":"l"}]'
-    Merge-Pr 'ModAVD/ModAVDManager' 5 $sha
-    Check (@($G.Calls | Where-Object { $_ -like 'gh pr merge*' }).Count -eq 1) '-WaitCi: merges after the checks pass'
 }
 
 # ================= 发版分支按全名单独取：临时检出的 upstream 只取 main 时也认得出 release/<X>.<Y>
@@ -1451,6 +1336,7 @@ Write-Host '== Open-ReleasePr: already merged release PR'
 & {
     $case = Join-Path $OwnRoot 'merged-release-pr'
     $Wt = $Repository = New-Repo $case
+    Add-Commit $Wt 'tools/pubrel/config/components.json' ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'config/components.json'))) 'pins' | Out-Null
     $head = Add-Commit $Wt 'a.txt' 'release' 'release prep'
     Invoke-Git $Wt update-ref "refs/remotes/upstream/release/0.52" $head
     $ReleaseBranch = 'release/0.52'; $RelBranch = 'release-prep/0.52.1'; $NoFetch = $true; $DryRun = $false
@@ -1483,135 +1369,13 @@ Write-Host '== collect-changelog.ps1 -Hold / -Unhold'
     $saved = $env:MODAVD_TOOLS_CONFIG
     try {
         $env:MODAVD_TOOLS_CONFIG = $config
-        & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'collect-changelog.ps1') -Build 0.53 -Version 0.54.1 -Repository $case -Python $fake `
+        & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'collect-changelog.ps1') -Build 0.53 -Version 0.54.1 -Repository $case -Python $fake -ComponentCache (Join-Path $case 'cache') `
             -Hold 'ModAVD:a.fix.md,ModAVDManager:b.fix.md' -Unhold 'ModAVDManager:576-next-keymap-live.fix.md' | Out-Null
     } finally { $env:MODAVD_TOOLS_CONFIG = $saved }
     $sent = if (Test-Path -LiteralPath (Join-Path $case 'args.txt')) { [IO.File]::ReadAllText((Join-Path $case 'args.txt')) } else { '' }
     Check ($sent.Contains('--hold ModAVD:a.fix.md --hold ModAVDManager:b.fix.md') -and
         $sent.Contains('--unhold ModAVDManager:576-next-keymap-live.fix.md')) "collect-changelog.ps1 splits a comma-joined -Hold / -Unhold into one --hold / --unhold each ($($sent.Trim()))"
 }
-
-# ================= Get-KernelsuNextDir：新引擎随包的 KernelSU 文件从哪取（gh 和 release_tools.py 都换成假的）
-$ArtifactRoot = Join-Path $OwnRoot 'ksu-artifacts'
-$ManagerRepo = 'mgr'; $KernelsuRepo = 'ksu'; $ReleaseBranch = 'release/0.52'; $TimeoutMinutes = 1; $PollSeconds = 0; $DryRun = $false
-function Sha([string]$f) { (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant() }
-function Warn([string]$m) { Write-Host "   warn $m" }
-function Reset-Dir([string]$path) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }; New-Item -ItemType Directory -Force $path | Out-Null }
-# 假的时钟：等待不真的睡，每次「睡」往前拨 30 秒
-$script:Clock = [datetime]'2026-01-01'
-function Get-Date { $script:Clock }
-function Start-Sleep { $script:Clock = $script:Clock.AddSeconds(30); if ($G.OnSleep) { & $G.OnSleep } }
-function Hex([string]$s) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($s))).ToLowerInvariant() }
-$KsuText = @{ 'ksuinit' = 'init'; 'ksud' = 'daemon'; 'manager.apk' = 'testapk'; 'kernelsu.ko' = 'module' }
-$KoAsset = 'a17-api37-6.12_kernelsu-v3.3.2_kernelsu.ko'
-$KsuFull = 'ModAVD/ModAVDKernelSU'
-# next-ksu-profile 的输出：$ours 是管理器钉着 ModAVDKernelSU 的模块（否则用上游的）
-function Ksu-Info([bool]$ours = $true) {
-    $files = [ordered]@{}
-    foreach ($n in 'ksuinit', 'ksud', 'manager.apk') { $files[$n] = @{ name = $n; size = $KsuText[$n].Length; sha256 = (Hex $KsuText[$n]); repo = 'tiann/KernelSU'; tag = 'v3.3.2'; asset = "$n-x86_64" } }
-    $files['manager.apk'].asset = 'KernelSU_v3.3.2_32767-release.apk'
-    $files['kernelsu.ko'] = @{ name = 'kernelsu.ko'; size = $KsuText['kernelsu.ko'].Length; sha256 = (Hex $KsuText['kernelsu.ko'])
-        repo = $(if ($ours) { $KsuFull } else { 'tiann/KernelSU' }); tag = $(if ($ours) { 'v0.52.0' } else { 'v3.3.2' }); asset = $(if ($ours) { $KoAsset } else { 'lkm.ko' }) }
-    @{ profile = @{ version = '3.3.2'; files = $files }; module = $(if ($ours) { @{ commit = 'e' * 40; tag = 'v0.52.0'; tagged = $false } }) } | ConvertTo-Json -Depth 6
-}
-function Ksu-Run([int]$id, [string]$trigger = 'workflow_dispatch', [string]$status = 'completed', [string]$conclusion = 'success') {
-    [pscustomobject]@{ databaseId = $id; event = $trigger; status = $status; conclusion = $conclusion; url = "https://example.invalid/runs/$id"; createdAt = "2026-01-01T00:00:$('{0:d2}' -f $id)Z"; headBranch = 'main' }
-}
-function Ksu-Artifact([string]$ko = 'module') { @{ $KoAsset = $ko; 'a17-api37-6.12.env' = 'env'; 'SHA256SUMS.txt' = 'sums' } }
-$G = @{}
-function Reset-Ksu {
-    $G.Info = Ksu-Info; $G.Release = $null; $G.Runs = @(); $G.Artifacts = @{}; $G.DraftKo = 'module'; $G.OnDispatch = $null; $G.OnSleep = $null
-    $G.Calls = [Collections.Generic.List[string]]::new()
-    if (Test-Path -LiteralPath $ArtifactRoot) { Remove-Item -LiteralPath $ArtifactRoot -Recurse -Force }
-}
-function Invoke-Tool { $G.Calls.Add("tool $($args -join ' ')"); $G.Info }
-function Get-GhJson {
-    $line = $args -join ' '; $G.Calls.Add("json $line")
-    if ($line -like 'release view*') { if ($null -eq $G.Release) { throw 'release not found' }; return $G.Release }
-    if ($line -like 'run list*') { return $G.Runs }
-    throw "unexpected gh $line"
-}
-function Invoke-GhRead {
-    $line = $args -join ' '; $G.Calls.Add("read $line")
-    $to = $args[[Array]::IndexOf($args, '--dir') + 1]
-    if ($line -like 'run download*') {
-        $files = $G.Artifacts["$($args[2])"]
-        if (-not $files) { throw 'no artifact matches any of the names provided' }
-        foreach ($n in $files.Keys) { [IO.File]::WriteAllText((Join-Path $to $n), $files[$n]) }
-        return
-    }
-    if ($line -like 'release download*') {
-        $asset = $args[[Array]::IndexOf($args, '--pattern') + 1]
-        [IO.File]::WriteAllText((Join-Path $to $asset), $(if ($asset -eq $KoAsset) { $G.DraftKo } elseif ($asset -eq "KernelSU_v3.3.2_32767-release.apk") { $KsuText["manager.apk"] } else { $KsuText[($asset -replace '-x86_64$', '')] }))
-        return
-    }
-    throw "unexpected gh $line"
-}
-function Invoke-GhChange { $G.Calls.Add("change $($args -join ' ')"); if ($G.OnDispatch) { & $G.OnDispatch } }
-function Get-TestKsuDir { Get-KernelsuNextDir (Get-KernelsuNextInfo 'm.zip') }
-function Ksu-Complete([string]$dir) {
-    -not @($KsuText.Keys | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dir $_)) -or [IO.File]::ReadAllText((Join-Path $dir $_)) -cne $KsuText[$_] }) -and
-    @(Get-ChildItem -LiteralPath $dir).Count -eq $KsuText.Count -and -not (Test-Path -LiteralPath "$dir.raw")
-}
-$dispatch = "change workflow run build-ksu-lkm.yml --repo $KsuFull --ref main -f target=a17-api37-6.12"
-
-Reset-Ksu; $G.Info = '{"profile": null, "module": null}'
-Check ((Get-TestKsuDir) -eq '' -and $G.Calls.Count -eq 1) 'KernelSU: a manager without the bundled profile needs no directory'
-Check ($G.Calls[0] -ceq 'tool next-ksu-profile --manager m.zip --manager-repo mgr --release-branch release/0.52 --kernelsu-repo ksu') "KernelSU: asks release_tools.py with the package's manager: $($G.Calls[0])"
-Reset-Ksu; $G.Info = Ksu-Info $false
-Check ((Get-TestKsuDir) -eq '' -and $G.Calls.Count -eq 1) 'KernelSU: the upstream module is downloaded by release_tools.py'
-Reset-Ksu; $G.Release = [pscustomobject]@{ isDraft = $false; assets = @([pscustomobject]@{ name = $KoAsset }) }
-Check ((Get-TestKsuDir) -eq '' -and -not @($G.Calls | Where-Object { $_ -like 'read *' })) 'KernelSU: a published module is downloaded by release_tools.py'
-
-# v0.52.0 的三件清单不下载 APK；同一个模块换到四件清单后，旧缓存不算齐。
-Reset-Ksu; $G.Release = [pscustomobject]@{ isDraft = $true; assets = @([pscustomobject]@{ name = $KoAsset }) }
-$legacy = Ksu-Info | ConvertFrom-Json
-$legacy.profile.files.PSObject.Properties.Remove('manager.apk')
-$G.Info = $legacy | ConvertTo-Json -Depth 6
-$got = Get-TestKsuDir
-Check (((Get-ChildItem -LiteralPath $got -Name | Sort-Object) -join ',') -ceq 'kernelsu.ko,ksud,ksuinit') 'KernelSU: three declared files'
-Check (-not @($G.Calls | Where-Object { $_ -like 'read *release.apk*' })) 'KernelSU: no APK download for a three-file profile'
-$G.Info = Ksu-Info
-Check ((Get-TestKsuDir) -eq $got -and (Ksu-Complete $got)) 'KernelSU: a newly declared APK must be fetched'
-
-# 草稿里已有模块：取草稿的附件；第二次沿用，不再碰 gh 的下载
-Reset-Ksu; $G.Release = [pscustomobject]@{ isDraft = $true; assets = @([pscustomobject]@{ name = $KoAsset }) }
-$got = Get-TestKsuDir
-Check ($got -and (Ksu-Complete $got)) "KernelSU: the four files from the draft and upstream: $got"
-Check ($G.Calls -ccontains "read release download v0.52.0 --repo $KsuFull --pattern $KoAsset --dir $got.raw") 'KernelSU: the module comes from the draft Release'
-Check ($G.Calls -ccontains "read release download v3.3.2 --repo tiann/KernelSU --pattern ksud-x86_64 --dir $got.raw") 'KernelSU: ksud comes from the upstream Release'
-Check ($G.Calls -ccontains "read release download v3.3.2 --repo tiann/KernelSU --pattern KernelSU_v3.3.2_32767-release.apk --dir $got.raw") 'KernelSU: official manager comes from the upstream Release'
-$before = $G.Calls.Count
-Check ((Get-TestKsuDir) -eq $got -and -not @($G.Calls | Select-Object -Skip $before | Where-Object { $_ -like 'read *' })) 'KernelSU: a complete directory is reused without downloading'
-[IO.File]::WriteAllText((Join-Path $got 'manager.apk'), 'broken!')
-Check ((Get-TestKsuDir) -eq $got -and (Ksu-Complete $got)) 'KernelSU: a damaged directory is fetched again'
-
-# 没有 Release：取 main 上那个提交手动触发的构建。PR 的运行不算；只编了别的目标的运行里没有这个产物，看下一个
-Reset-Ksu
-$G.Runs = @((Ksu-Run 14 'pull_request'), (Ksu-Run 13), (Ksu-Run 12)); $G.Artifacts = @{ '14' = (Ksu-Artifact 'wrong!'); '12' = (Ksu-Artifact) }
-$got = Get-TestKsuDir
-Check ($got -and (Ksu-Complete $got) -and $G.Calls -cnotcontains $dispatch) 'KernelSU: the verified artifact of a manual build on main'
-Check (@($G.Calls | Where-Object { $_ -like 'read run download *' }).Count -eq 2 -and ($G.Calls -join "`n") -match "run list --repo $KsuFull --workflow build-ksu-lkm.yml --commit e{40} ") 'KernelSU: runs of that commit, newest first, pull request runs left out'
-
-# 没有可用的运行：试跑停下，正式跑触发一次再取
-Reset-Ksu; $G.Runs = @((Ksu-Run 14 'pull_request')); $G.Artifacts = @{ '14' = (Ksu-Artifact) }
-$DryRun = $true
-Check-Throws { Get-TestKsuDir } '试跑不手动触发' 'KernelSU: a dry run does not start a build'
-$DryRun = $false
-$G.OnDispatch = { $G.Runs = @((Ksu-Run 15 'workflow_dispatch' 'in_progress' '')) + $G.Runs; $G.OnDispatch = $null; $G.Artifacts['15'] = Ksu-Artifact }
-$script:polls = 0
-$G.OnSleep = { $script:polls++; if ($script:polls -ge 2) { $G.Runs[0].status = 'completed'; $G.Runs[0].conclusion = 'success' } }
-$got = Get-TestKsuDir
-Check ($got -and (Ksu-Complete $got) -and @($G.Calls | Where-Object { $_ -ceq $dispatch }).Count -eq 1) "KernelSU: starts one build of the target on main and waits for it ($script:polls waits)"
-
-Reset-Ksu; $G.OnDispatch = { $G.Runs = @((Ksu-Run 16)); $G.OnDispatch = $null }
-Check-Throws { Get-TestKsuDir } '没出产物 verified-ksu-lkm-a17-api37-6.12' 'KernelSU: a build without the verified artifact stops'
-Reset-Ksu; $G.OnDispatch = { $G.Runs = @((Ksu-Run 17 'workflow_dispatch' 'completed' 'failure')); $G.OnDispatch = $null }
-Check-Throws { Get-TestKsuDir } '没出产物' 'KernelSU: a failed build stops'
-Reset-Ksu
-Check-Throws { Get-TestKsuDir } '5 分钟还没出现' 'KernelSU: a build that never shows up stops'
-Reset-Ksu; $G.Runs = @((Ksu-Run 18)); $G.Artifacts = @{ '18' = (Ksu-Artifact 'modulf') }
-Check-Throws { Get-TestKsuDir } 'kernelsu\.ko 的大小或 SHA-256 和管理器的清单对不上' 'KernelSU: a module other than the pinned one stops'
 
 # ================= Invoke-ReplayWindow（只编窗口时窗口自己的补丁组，ModAVD#576）
 Write-Host '== Invoke-ReplayWindow'

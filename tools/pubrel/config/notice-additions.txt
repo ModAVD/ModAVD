@@ -15,9 +15,10 @@ Android NDK's LLVM libc++ and libc++abi, which are licensed under the Apache
 License 2.0 with LLVM Exceptions (https://llvm.org/LICENSE.txt); the
 exception allows those portions to be redistributed in object form without
 the notices the License would otherwise require. Source code:
-https://github.com/ModAVD/ModAVD/tree/main/bridge; the source of this build
-is ModAVD/bridge in modavd-src.tar.xz, in the sources ZIP of the same GitHub
-Release.
+ModAVDBridge {{BRIDGE_TAG}} (commit {{BRIDGE_COMMIT}}),
+https://github.com/ModAVD/ModAVDBridge/tree/{{BRIDGE_COMMIT}}/bridge.
+Find it under ModAVDBridge/bridge in modavd-src.tar.xz in the same release's
+sources ZIP.
 
 Copyright 2026 qiyinxi
 
@@ -47,9 +48,10 @@ it boots: it records which ranges of a game's files are in the page cache
 and reads them in again after the next boot, written by the ModAVD project.
 It is dynamically linked with the guest's C library (bionic) only and
 contains no third-party code. Source code:
-https://github.com/ModAVD/ModAVD/tree/main/prefetch; the source of this
-build is ModAVD/prefetch in modavd-src.tar.xz, in the sources ZIP of the
-same GitHub Release.
+ModAVDBridge {{BRIDGE_TAG}} (commit {{BRIDGE_COMMIT}}),
+https://github.com/ModAVD/ModAVDBridge/tree/{{BRIDGE_COMMIT}}/prefetch.
+Find it under ModAVDBridge/prefetch in modavd-src.tar.xz in the same release's
+sources ZIP.
 
 Copyright 2026 qiyinxi
 

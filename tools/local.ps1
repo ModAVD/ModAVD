@@ -34,26 +34,6 @@ function Use-Local([string]$Key, $Value, [string]$Param, [switch]$Optional) {
     throw "没有 ${Key}：给 $Param，或者写进本机配置 $($script:ModAVDLocalFile)（照 tools\local.example.psd1） / No ${Key}: pass $Param, or put it in the local config $($script:ModAVDLocalFile) (see tools\local.example.psd1)"
 }
 
-# Optional new-engine bridge. Never fill half of an explicit pair from
-# local configuration and never fall back to the classic payload.
-function Resolve-NextBridgePair([string]$Engine, [string]$Bridge, [string]$Gate, [switch]$NoNextBridge) {
-    if ($NoNextBridge) {
-        if ($Bridge -or $Gate) { throw '-NoNextBridge 不能和显式 -NextBridgeSo/-NextGateSo 一起用' }
-        Write-Host '-NoNextBridge：本次不打包新引擎执行桥双库，不读取本机配置的 NextBridgeSo/NextGateSo。'
-        return
-    }
-    if ($Engine -and !$Bridge -and !$Gate) {
-        $Bridge = Use-Local NextBridgeSo $null '-NextBridgeSo' -Optional
-        $Gate = Use-Local NextGateSo $null '-NextGateSo' -Optional
-    }
-    if (!$Bridge -and !$Gate) { return }
-    if (!$Engine -or !$Bridge -or !$Gate) { throw '-NextBridgeSo 和 -NextGateSo 要成对提供，且只能和 -NextEngine 一起用' }
-    foreach ($path in $Bridge, $Gate) {
-        if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "找不到新引擎执行桥文件：$path" }
-        (Get-Item -LiteralPath $path -Force).FullName
-    }
-}
-
 # $Path 是 $Roots 里某一个本身或在它下面时返回那一个（不分大小写，不解析链接），否则返回 $null
 function Test-Inside([string]$Path, [string[]]$Roots) {
     $p = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')

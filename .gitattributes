@@ -8,14 +8,10 @@ scripts/*.json text eol=lf
 # 工作区里的文件（那边 core.autocrlf=true 检出，.bat 和多数 .ps1 是 CRLF），不是那边 Git 里存的内容（LF）。
 # .ps1 是 UTF-8 带 BOM，给 PowerShell 5.1 用；.bat 是 CRLF，给 cmd 用
 package/** -text
-# 执行桥源码与源码包里的逐字节相同；modavd_bridge.rc 的 SHA-256 随每一版固定
-bridge/** -text
-# 启动预读的客体程序源码同上，与源码包里的逐字节相同
-prefetch/** -text
+# Preserve the byte-for-byte reviewed license inputs, including their original whitespace.
+package/LICENSES/** whitespace=cr-at-eol,-blank-at-eol
 
 tools/**/*.py text eol=lf
-# stage-payload.ps1 -UpdateSums 按 LF 写这份固定哈希，再按字节比有没有变
-tools/gate/payload.SHA256SUMS.txt text eol=lf
 
 # macossdk verify 按原始字节核对内置许可文件的 SHA-256
 ports/macos/runtime/licenses/*.txt text eol=lf
