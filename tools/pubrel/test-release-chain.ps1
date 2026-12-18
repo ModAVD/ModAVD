@@ -765,6 +765,9 @@ New-Item -ItemType Directory -Path $case | Out-Null
 $SrcRoot = $case
 $Output = Join-Path $case 'out'
 $Wt = Join-Path $case 'wt'
+$pinsFixture = Join-Path $Wt 'tools/pubrel/config'
+New-Item -ItemType Directory -Force $pinsFixture | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'config/components.json') -Destination (Join-Path $pinsFixture 'components.json')
 $NextSrc = Join-Path $case 'next'
 $ReleaseBranch = 'release/0.50'
 $PrevBranch = 'release/0.49'
@@ -826,11 +829,11 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     $seen = @{}
     function Get-GhJson {
         if ($args[0] -eq 'issue') { return @{ state = 'OPEN'; title = 'fix' } }
-        if ($args[0] -ne 'pr' -or $args[-1] -ne 'headRefName,baseRefName,files') { throw "unexpected gh $args" }
+        if ($args[0] -ne 'pr' -or $args[-1] -ne 'headRefName,baseRefName,files,mergeCommit') { throw "unexpected gh $args" }
         $num = $args[2]
         if ($seen.ContainsKey($num)) { throw "duplicate PR request #$num" }
         $seen[$num] = $true
-        $data = @{ title = 'release'; baseRefName = 'release/0.53'; files = @(@{ path = 'tools/pubrel/release.ps1' }) }
+        $data = @{ title = 'release'; baseRefName = 'release/0.53'; files = @(@{ path = 'tools/pubrel/release.ps1' }); mergeCommit = @{ oid = 'e' * 40 } }
         switch ($num) {
             636 { $data.title = '发版工具：附带社区管理器'; $data.headRefName = 'feat/community-flutterui'; $data.baseRefName = 'main' }
             349 { $data.headRefName = 'rel/0.44.1'; $data.baseRefName = 'release/0.44' }
@@ -852,6 +855,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         $data
     }
     function Invoke-GhRead {
+        if ($args[1] -cmatch '^repos/ModAVD/ModAVDManager/compare/e{40}\.\.\.v1\.0\.0\?per_page=1$') { return 'ahead' }
         if ($args[1] -notlike '*/timeline' -or $args[-1] -match 'title' -or $args[-1] -notmatch 'merged_at') { throw "unexpected timeline $args" }
         'ModAVD/ModAVD#636', 'ModAVD/ModAVD#645', 'other/ModAVD#512', 'ModAVD/ModAVDManager#482',
         'ModAVD/ModAVDManager#483', 'ModAVD/ModAVD#484', 'ModAVD/ModAVD#485', 'ModAVD/ModAVD#486', 'ModAVD/ModAVD#487',
@@ -860,7 +864,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     $got = Find-Issues @()
     Check ($got.Count -eq 2 -and ($seen.Keys | Sort-Object) -join ',' -eq '349,482,483,484,485,486,487,489,490,491,492,493,636,645') 'cache branch and file lookups, including release and notes-only PRs'
     foreach ($row in $got) {
-        Check ($row.Prs -join ',' -eq 'ModAVD#485,ModAVD#486,ModAVD#487,ModAVD#489,ModAVD#490,ModAVD#492,ModAVD#493,ModAVD#636') 'exclude current and legacy release pairs, not feature titles or lookalikes'
+        Check ($row.Prs -join ',' -eq 'ModAVD#489,ModAVD#490,ModAVD#492,ModAVD#493,ModAVD#636,ModAVDManager#485,ModAVDManager#486,ModAVDManager#487') 'exclude current and legacy release pairs, not feature titles or lookalikes'
     }
     Check-Throws { Get-IssuePr 'ModAVD/ModAVD' 488 } '来源或目标分支' 'missing PR metadata cannot count as a fix'
 }
@@ -883,7 +887,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     function Get-GhJson {
         if ($args[0] -eq 'issue') { return @{ state = 'OPEN'; title = 'fix' } }
         if ($args[0] -eq 'pr' -and $args[-1] -like 'headRefName,*') {
-            return @{ headRefName = 'fix/feature'; baseRefName = 'main'; files = @(@{ path = 'file' }) }
+            return @{ headRefName = 'fix/feature'; baseRefName = 'main'; files = @(@{ path = 'file' }); mergeCommit = @{ oid = 'e' * 40 } }
         }
         if ($args[0] -ne 'pr' -or $args[-1] -ne 'body') { throw "unexpected gh $args" }
         switch ($args[2]) {
@@ -893,6 +897,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         }
     }
     function Invoke-GhRead {
+        if ($args[1] -cmatch '^repos/ModAVD/ModAVDManager/compare/e{40}\.\.\.v1\.0\.0\?per_page=1$') { return 'ahead' }
         if ($args[1] -match '/issues/(\d+)/timeline$') {
             $id = $Matches[1]
             if (-not $timeline.ContainsKey($id)) { throw "unexpected issue #$id" }
@@ -1283,6 +1288,17 @@ Write-Host '== Invoke-Replay: flat sources, core.autocrlf=true replay repository
     Check ((Get-Tree $qr $ReleaseBranch) -ceq (Get-Tree $qEmu $qHead) -and
         -not [IO.File]::ReadAllText((Join-Path $qr 'f.c')).Contains("`r")) 'git am replays in a core.autocrlf=true repository, files keep the patch bytes'
     Check ("$(Invoke-Git (Join-Path $SrcRoot 'crashpad') rev-parse $ReleaseBranch)".Trim() -ceq $cHead) 'reused classic directory points at the previous branch head'
+    # A carried SDK uses already published source tags, not fresh local release refs.
+    $BuildFull = '0.53.0'
+    $carriedName = 'release/0.55'
+    Invoke-Git $qr tag v0.53.0 $ReleaseBranch
+    $cr = Join-Path $SrcRoot 'crashpad'
+    Invoke-Git $cr tag v0.53.0 $ReleaseBranch
+    $ReleaseBranch = $carriedName
+    $Version = '0.55.0'
+    $carried = @(Invoke-Replay)
+    Check ($carried.Count -eq 2 -and @($carried | Where-Object { -not $_.Reused -or $_.Tag -cne 'v0.53.0' }).Count -eq 0) 'a reused Classic SDK records both published source tags'
+    Check (-not (Invoke-Git $qr branch --list $carriedName) -and -not (Invoke-Git $cr tag --list v0.55.0)) 'reused SDK creates no release branch or tag'
     $issuesSeen = @($sources | Where-Object { $_.Dir } | ForEach-Object { $_.Dir } | Sort-Object)
     Check (($issuesSeen -join ' ') -ceq 'crashpad/v1 qemu/0.54.0') 'each source keeps its own patch directory (no 「没有 qemu/… crashpad/… 的补丁」)'
 }
