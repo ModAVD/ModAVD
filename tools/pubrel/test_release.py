@@ -1720,7 +1720,8 @@ class ReleaseChecks(unittest.TestCase):
                                  WINDOW_SOURCES_BASELINE=authority / "release/0.53.0.sources.SHA256SUMS.txt",
                                  WINDOW_SOURCE_LOCK=authority / "tools/build/window-source-lock.json",
                                  WINDOW_MANIFEST=authority / "manifests/window.xml",
-                                 PAYLOAD_SUMS=pins, next_shared_checksums=mock.DEFAULT) as patched:
+                                 PAYLOAD_SUMS=pins, next_shared_checksums=mock.DEFAULT,
+                                 require_published_dual_updater=mock.DEFAULT) as patched:
             patched["next_shared_checksums"].return_value = {
                 runtime.name: release.sha(runtime), source.name: release.sha(source)}
             registration = release.window_registration(args.baseline, args.version, args.window_source)
@@ -1816,6 +1817,64 @@ class ReleaseChecks(unittest.TestCase):
                 release.save(args.output / "snapshot.json", {**snapshot, "min_updater": "0.54.1"})
                 with self.assertRaisesRegex(ValueError, "policy differs"):
                     release.verify_zip(args)
+
+    def test_next_only_preflight_requires_the_published_dual_bridge(self):
+        def published(extra=None, **changes):
+            tag = "v0.54.0"
+            machine = {"version": tag, "build": "0.54.0", "upstream": "36.5.0", "min_automas": None,
+                       "changes": {tag: {"修复": ["fixture"]}}, **(extra or {})}
+            body = checks.machine_line(machine) + "\nSynthetic control\n" + checks.SEPARATOR + "\n"
+            return {"tagName": tag, "isDraft": False, "publishedAt": "2026-01-01T00:00:00Z",
+                    "assets": [{"name": "ModAVD-0.54.0-win-x64.zip", "state": "uploaded", "size": 42}],
+                    "body": body, **changes}
+
+        current = {"next_only": True, "min_updater": "0.54.0"}
+        root = self.folder()
+        args = SimpleNamespace(next_only=True, build="1.0", version="1.0.0", changelog=None,
+                               output=Path(root) / "not-created", min_free_gb=0)
+        for info, failure in (
+            (published(), None),
+            (published({"next_only": False}), None),
+            (published({"next_only": True}), "is Next-only"),
+            (FileNotFoundError("gh unavailable"), "lookup failed"),
+            (RuntimeError("remote release not found"), "lookup failed"),
+            (published(isDraft=True), "not published"),
+            (published(tagName="v0.54.1"), "not published"),
+            (published(publishedAt=None), "not published"),
+            (published(assets=[]), "full Windows package"),
+            (published(assets=[{"name": "ModAVD-0.54.0-win-x64.zip", "state": "starter", "size": 42}]),
+             "full Windows package"),
+            (published(body="plain announcement"), "machine-readable line"),
+            (published(body=published()["body"].replace('{"version"', '{"next_only":true,"next_only":false,"version"')),
+             "unambiguous"),
+            (published({"next_only": "false"}), "machine-readable line"),
+            (published({"version": "v0.54.1"}), "machine-readable line"),
+        ):
+            with (self.subTest(failure=failure, info=info),
+                  mock.patch.object(release, "read_changelog", return_value=[current]),
+                  mock.patch.object(release, "next_only_source_registration",
+                                    side_effect=ValueError("reached the subsequent source gate")) as following,
+                  mock.patch.object(release, "run") as remote):
+                if isinstance(info, Exception):
+                    remote.side_effect = info
+                else:
+                    remote.return_value = json.dumps(info).encode()
+                with self.assertRaisesRegex(ValueError, failure or "subsequent source gate"):
+                    release.preflight(args)
+                remote.assert_called_once_with("gh", "release", "view", "v0.54.0", "--repo", release.RELEASE_REPO,
+                                               "--json", "tagName,isDraft,publishedAt,body,assets")
+                self.assertEqual(following.called, failure is None)
+                self.assertFalse(args.output.exists())
+
+    def test_dual_preflight_does_not_query_the_minimum_release(self):
+        args = SimpleNamespace(next_only=False, build="0.54", version="0.54.0", changelog=None,
+                               snapshot=None, output=self.folder(), min_free_gb=0)
+        with (mock.patch.object(release, "read_changelog", return_value=[{"min_updater": "0.53.0"}]),
+              mock.patch.object(release, "load", return_value={"build": "mismatch"}),
+              mock.patch.object(release, "run", side_effect=AssertionError("network forbidden")) as remote):
+            with self.assertRaisesRegex(ValueError, "Snapshot build does not match"):
+                release.preflight(args)
+            remote.assert_not_called()
 
     def test_next_only_rejects_extra_classic_missing_next_or_window(self):
         root = self.folder()

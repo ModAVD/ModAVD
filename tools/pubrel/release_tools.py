@@ -3365,11 +3365,50 @@ def next_only_input_check(args):
     print("verified")
 
 
+def require_published_dual_updater(minimum):
+    # The Manager tells users with Classic instances to replace sdk/emulator with this
+    # bridge release. Do not allow Next-only bridge versions until that advice is changed.
+    tag = "v" + minimum.removeprefix("v")
+    asset_name = package_name(tag[1:]) + ".zip"
+    try:
+        info = json.loads(run("gh", "release", "view", tag, "--repo", RELEASE_REPO,
+                              "--json", "tagName,isDraft,publishedAt,body,assets"),
+                          object_pairs_hook=checks.strict_json_pairs)
+        if (not isinstance(info, dict) or info.get("tagName") != tag or info.get("isDraft") is not False
+                or not isinstance(info.get("publishedAt"), str) or not info["publishedAt"].strip()):
+            raise ValueError("the exact official release is not published")
+        assets = info.get("assets")
+        if not isinstance(assets, list) or not all(isinstance(a, dict) for a in assets):
+            raise ValueError("invalid release asset listing")
+        full = [a for a in assets if a.get("name") == asset_name]
+        if (len(full) != 1 or full[0].get("state") != "uploaded" or type(full[0].get("size")) is not int
+                or full[0]["size"] <= 0):
+            raise ValueError(f"expected one uploaded full Windows package named {asset_name}")
+        body = info.get("body")
+        if not isinstance(body, str):
+            raise ValueError("missing release notes")
+        try:
+            notes = checks.check_announcement(body, version=tag)
+            # Do not let duplicate next_only/version keys silently replace one another.
+            first_line = body.splitlines()[0]
+            json.loads(first_line[len(checks.MACHINE_PREFIX):-4], object_pairs_hook=checks.strict_json_pairs)
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+            raise ValueError("the official release notes lack a valid, unambiguous machine-readable line") from None
+        if notes.get("next_only") is True:
+            raise ValueError("the published full package is Next-only")
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        # Keep child-process stderr and arbitrary release text out of the publish diagnostic.
+        detail = "published release lookup failed" if isinstance(exc, (OSError, RuntimeError)) else str(exc)
+        raise ValueError(f"Next-only min_updater {tag} must point to a published dual-engine full package: "
+                         f"{detail}") from None
+
+
 def next_only_release_metadata(args, current, version):
     if current.get("next_only") is not True or not current.get("min_updater"):
         raise ValueError("A Next-only package needs next_only: true and min_updater in its changelog; "
                          "collect with -NextOnly -MinUpdater <version> first")
     checks.check_next_only_update_policy(current, "v" + version)
+    require_published_dual_updater(current["min_updater"])
     return {"build": args.build, "series": [], "next_only": True, "min_updater": current["min_updater"]}
 
 
@@ -3616,7 +3655,9 @@ def assemble(args):
     version = public_version(args)
     number = build_number(args.build)
     current = read_changelog(args.changelog, version, number)[0]
-    if not next_only:
+    if next_only:
+        data = next_only_release_metadata(args, current, version)
+    else:
         data = load(args.snapshot)
         require_dual_engine_policy(current, data)
     require_next_bridge_hold(args, current)
@@ -3629,7 +3670,6 @@ def assemble(args):
         print(f"进主版本的理由：{major_reason}")
     if next_only:
         no_links(out)
-        data = next_only_release_metadata(args, current, version)
         registration = next_only_source_registration(args, version)
         require_window_manager(own)
         window_input = args.window_archive, args.window_manifest
