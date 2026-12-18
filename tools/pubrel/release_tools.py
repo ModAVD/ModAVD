@@ -29,6 +29,9 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 import checks
 from launcher_compat import check_launcher_constants
+# Python -I deliberately omits the script directory.
+sys.path.insert(0, str(HERE))
+import next_source_closure as next_sources
 IDENTITY = checks.MAINTAINER
 # Public version X.Y.Z. Up to 0.40 it was 0.<N>.<P> from the build mas<N> (P: repack count); since then the version is
 # given on its own (--version, release.ps1 -Version) and the build is only recorded next to it ("build" in the manifest
@@ -4433,8 +4436,9 @@ def sources(args):
     flutter = (data.get("own") or {}).get("community_flutter")
     summary = []
     sums = baseline_sums(baseline)
+    managed_next = {next_sources.LOCK_NAME, *next_sources.load_lock()["assets"]} if data.get("engine_next") else set()
     for name, expected in sums.items():
-        if name.endswith(".zip") or name in replaced:
+        if name.endswith(".zip") or name in replaced or name in managed_next:
             continue
         if data["build"] != "mas30" and name in {"manifest-mas30.xml", "manifest-aosp-base.xml", "SOURCES.txt"}:
             continue
@@ -4671,6 +4675,15 @@ def bundle(args):
     data = load(out / "snapshot.json")
     name = "ModAVD-" + data["version"] + "-sources"
     source = out / "source"
+    if engine := data.get("engine_next"):
+        lock = next_sources.load_lock()
+        next_sources.check_artifact(lock, engine, assembled=True)
+        no_links(source)
+        if load(source / next_sources.LOCK_NAME) != lock:
+            raise ValueError("Next source offer: staged lock does not match the reviewed registration")
+        next_sources.check_assets(source, lock)
+        if next_sources.describe(lock, engine) not in (source / "SOURCES.txt").read_text(encoding="utf-8"):
+            raise ValueError("Next source offer: staged SOURCES.txt is missing the registered Next sources")
     files = sorted(source.iterdir())
     (source / "SHA256SUMS.txt").write_text("".join(f"{sha(p)}  {p.name}\n" for p in files), encoding="utf-8")
     stage = out / "work/source-bundle" / name
@@ -4999,6 +5012,60 @@ def cached_privacy_scan(privacy, files, allowlist, cache_path, write_only=False)
     return report
 
 
+def next_source_inputs(baseline, engine, *, assembled):
+    lock = next_sources.load_lock()
+    expected = next_sources.check_artifact(lock, engine, assembled=assembled)
+    if not baseline:
+        raise ValueError("Next source offer requires --baseline with the pinned next-sources directory")
+    src = Path(baseline) / next_sources.BASELINE_DIR
+    no_links(src)
+    next_sources.check_assets(src, lock)
+    return src, lock, expected
+
+
+def release_preflight(args):
+    # Fail before expensive assembly or a resumed release, but leave Classic-only
+    # preflight and the checks of the ZIP/manifest pair unchanged.
+    if getattr(args, "next_engine", None) and getattr(args, "next_engine_manifest", None):
+        next_source_inputs(args.baseline, load(args.next_engine_manifest), assembled=False)
+    preflight(args)
+
+
+def release_sources(args):
+    # This is the common source stage for dual and Next-only releases. Wrap the
+    # baseline writer so an early return in either layout cannot drop the offer.
+    out = Path(args.output)
+    data = load(out / "snapshot.json")
+    engine = data.get("engine_next")
+    if not engine:
+        sources(args)
+        return
+    src, lock, expected = next_source_inputs(args.baseline, engine, assembled=True)
+    qemu = out / "release" / package_name(data["version"]) / "sdk/emulator/engine-next/share/qemu"
+    no_links(qemu)
+    next_sources.check_firmware(qemu, expected, lock)
+    sources(args)
+    dest = out / "source"
+    summary_path = out / "logs/source-assets.json"
+    summary = load(summary_path)
+    for name, record in sorted(lock["assets"].items()):
+        target = dest / name
+        if target.exists() or target.is_symlink():
+            raise ValueError(f"Next source offer filename collides with baseline: {name}")
+        copy(src / name, target)
+        next_sources.checked_file(dest, name, record)
+        summary.append({"file": name, "action": "registered-next-source", "sha256": record["sha256"]})
+    lock_path = dest / next_sources.LOCK_NAME
+    if lock_path.exists() or lock_path.is_symlink():
+        raise ValueError("Next source offer lock collides with baseline")
+    save(lock_path, lock)
+    summary.append({"file": lock_path.name, "action": "registered-next-source", "sha256": sha(lock_path)})
+    save(summary_path, summary)
+    sources_txt = dest / "SOURCES.txt"
+    text = next_sources.replace_description(sources_txt.read_text(encoding="utf-8-sig"), lock, engine)
+    sources_txt.write_text(text, encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "window-snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
@@ -5050,11 +5117,11 @@ def main():
     args = parser.parse_args()
     # a real package always carries the ModAVDExtras files (see pinned_components); only unit tests build without
     args.require_extras = True
-    commands = {"snapshot": snapshot_data, "window-snapshot": window_snapshot_data, "preflight": preflight, "own": lambda a: owned(a, True), "check-owned": owned,
+    commands = {"snapshot": snapshot_data, "window-snapshot": window_snapshot_data, "preflight": release_preflight, "own": lambda a: owned(a, True), "check-owned": owned,
                 "launcher-check": lambda a: print(json.dumps(launcher_source(a))),
                 "launcher-status": lambda a: print(launcher_status(a.launcher_repo)),
                 "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay, "incoming": incoming,
-                "sources": sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
+                "sources": release_sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
                 "privacy-release": privacy_release, "changelog-collect": collect_command, "incoming-pr": incoming_pr_command,
                 "component-notes": component_notes_command, "next-version": next_version_command,
                 "next-engine-series": next_engine_series, "sync-next-engine": sync_next_engine, "next-ksu-profile": next_ksu_profile_command,

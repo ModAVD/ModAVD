@@ -1,0 +1,147 @@
+"""Offline, release-only verification of the reviewed Windows Next source offer."""
+import base64
+import hashlib
+import json
+from pathlib import Path
+import re
+import tarfile
+
+
+LOCK_PATH = Path(__file__).resolve().parent / "config" / "next-source-lock.json"
+LOCK_NAME = LOCK_PATH.name
+BASELINE_DIR = "next-sources"
+SOURCES_BEGIN = "[modavd-next-third-party-sources]"
+SOURCES_END = "[/modavd-next-third-party-sources]"
+SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+SHA1 = re.compile(r"[0-9a-f]{40}\Z")
+FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+FIRMWARE_PATH = re.compile(r"(?:keymaps/)?[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+
+
+def load_lock():
+    def unique_pairs(pairs):
+        result = {}
+        folded = set()
+        for key, value in pairs:
+            if key.casefold() in folded:
+                raise ValueError(f"Next source lock: duplicate key {key}")
+            folded.add(key.casefold())
+            result[key] = value
+        return result
+
+    lock = json.loads(LOCK_PATH.read_text(encoding="utf-8"), object_pairs_hook=unique_pairs)
+    if lock.get("schema") != 1 or lock.get("platform") != "windows-x86_64":
+        raise ValueError("Next source lock: expected Windows x86-64 schema 1")
+    return lock
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def checked_file(root, rel, record):
+    path = root / rel
+    if (not path.is_file() or path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+            or path.stat().st_size != record["size"] or sha256(path) != record["sha256"]):
+        raise ValueError(f"Next source offer: missing or changed pinned file {rel}")
+    return path
+
+
+def check_sevenzip_module(src, source):
+    # Verify the original SRI and the contents of the fixed registry module as
+    # well as the outer archive digest. Never extract members to paths.
+    original = src / source["archive"]
+    sri = "sha256-" + base64.b64encode(bytes.fromhex(sha256(original))).decode("ascii")
+    with tarfile.open(src / source["module"], "r:gz") as tar:
+        files = {}
+        for info in tar.getmembers():
+            if info.isdir():
+                continue
+            name = info.name
+            if not re.fullmatch(r"(?:(?:overlay|patches)/)?[A-Za-z0-9_.-]+", name) or not info.isfile() or name in files:
+                raise ValueError(f"Next source offer: invalid 7-Zip Bazel module member {name}")
+            files[name] = hashlib.sha256(tar.extractfile(info).read()).digest()
+        expected = source["members_sha256"]
+        if {n: d.hex() for n, d in files.items()} != expected or sri != source["sri"]:
+            raise ValueError("Next source offer: 7-Zip archive or registry module differs")
+        payload = tar.extractfile("source.json").read()
+    pin = json.loads(payload)
+    declared = {f"{directory}/{name}": sri
+                for field, directory in (("patches", "patches"), ("overlay", "overlay"))
+                for name, sri in pin[field].items()}
+    actual = {n: "sha256-" + base64.b64encode(files[n]).decode("ascii") for n in declared if n in files}
+    if (sri != pin["integrity"] or pin["url"] != source["url"] or actual != declared
+            or pin["strip_prefix"] != source["strip_prefix"] or pin["patch_strip"] != source["patch_strip"]
+            or set(files) != set(declared) | {"source.json", "MODULE.bazel"}):
+        raise ValueError("Next source offer: 7-Zip registry URL, SRI, patches or overlays differ")
+
+
+def check_artifact(lock, info, *, assembled):
+    x264 = lock["components"]["x264"]
+    assets = lock["assets"]
+    if (not SHA1.fullmatch(x264.get("source_commit", "")) or
+            any(x264.get(field) not in assets for field in ("source_archive", "build_recipe")) or
+            not SHA256.fullmatch(x264.get("prebuilt_sha256", "")) or
+            x264.get("source_archive") == x264.get("build_recipe")):
+        raise ValueError("Next source offer blocked: x264 0.148 Windows corresponding source and build recipe "
+                         "are not pinned. Verify exact libx264.lib source/patches/build config, or replace it "
+                         "with a reproducible source-built input and record the new engine artifact (tools/pubrel/NEXT-SOURCE-OFFER.md). "
+                         "The version label, Bazel wrapper and prebuilt hash do not prove correspondence.")
+    digest = (info.get("artifact") or {}).get("sha256")
+    expected = lock["artifacts"].get(digest)
+    if not expected:
+        raise ValueError("Next source offer: the engine ZIP SHA-256 has no reviewed source registration")
+    if assembled:
+        qemu = [g for g in info.get("series", []) if g.get("repo") == "third_party/qemu"]
+        if (len(qemu) != 1 or qemu[0].get("tree") != expected["qemu_tree"]
+                or qemu[0].get("base") != expected["qemu_base"]
+                or info.get("version") != expected["version"]
+                or info.get("base_commit") != expected["goldfish_base"]):
+            raise ValueError("Next source offer: assembled engine provenance does not match its registered artifact")
+    return expected
+
+
+def check_assets(src, lock):
+    names = set(lock["assets"])
+    if any(not FILENAME.fullmatch(name) for name in names) or len({n.casefold() for n in names}) != len(names):
+        raise ValueError("Next source lock: invalid source asset path set")
+    for name, record in sorted(lock["assets"].items()):
+        checked_file(src, name, record)
+    check_sevenzip_module(src, lock["components"]["sevenzip"])
+
+
+def check_firmware(qemu_dir, expected, lock):
+    if lock["firmware_tree"] != expected["qemu_tree"]:
+        raise ValueError("Next source offer: firmware lock belongs to a different QEMU source tree")
+    firmware = lock["firmware"]
+    if any(not FIRMWARE_PATH.fullmatch(rel) for rel in firmware):
+        raise ValueError("Next source lock: invalid firmware path")
+    actual = {p.relative_to(qemu_dir).as_posix() for p in qemu_dir.rglob("*") if p.is_file()}
+    if actual != set(firmware):
+        raise ValueError("Next source offer: shipped firmware/keymaps do not match the registered file set")
+    for rel, record in sorted(firmware.items()):
+        checked_file(qemu_dir, rel, record)
+
+
+def describe(lock, info):
+    lines = ["", SOURCES_BEGIN, "Windows Next: corresponding third-party sources / 新引擎第三方对应源码",
+             f"  Engine ZIP SHA-256: {info['artifact']['sha256']}",
+             f"  Exact inputs, firmware file hashes, upstream commits, build recipes and licenses: {LOCK_NAME}."]
+    for component in lock["components"].values():
+        lines.append(f"  {component['description']}")
+    lines.extend(f"  {name} SHA-256 {record['sha256']} — {record['url']}"
+                 for name, record in sorted(lock["assets"].items()))
+    return "\n".join(lines + [SOURCES_END]) + "\n"
+
+
+def replace_description(text, lock, info):
+    # A reused baseline may contain this registration for an older artifact;
+    # retain the other source descriptions but never advertise both as current.
+    if SOURCES_BEGIN in text or SOURCES_END in text:
+        a, start, tail = text.partition(SOURCES_BEGIN + "\n")
+        _, end, b = tail.partition(SOURCES_END + "\n")
+        if not start or not end or text.count(SOURCES_BEGIN) != 1 or text.count(SOURCES_END) != 1:
+            raise ValueError("Next source offer: malformed previous SOURCES.txt registration")
+        text = a + b
+    return text.rstrip("\n") + "\n" + describe(lock, info)

@@ -6143,6 +6143,138 @@ class WindowOnly(unittest.TestCase):
         self.assertIn("0.54.0", p.stderr)
 
 
+class NextSourceClosureChecks(unittest.TestCase):
+    """Scoped real verification of a source offer; no engine build or network."""
+
+    def setUp(self):
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        self.baseline = self.work / "baseline"
+        self.src = self.baseline / release.next_sources.BASELINE_DIR
+        self.src.mkdir(parents=True)
+        self.out = self.work / "out"
+        (self.out / "logs").mkdir(parents=True)
+        self.version = "1.0.0"
+        self.digest = "a" * 64
+        self.base, self.tree = "b" * 40, "c" * 40
+        self.engine = {"artifact": {"sha256": self.digest}, "version": self.version, "base_commit": self.base,
+                       "series": [{"repo": "third_party/qemu", "base": self.base, "tree": self.tree}]}
+        self.firmware = self.out / "release" / release.package_name(self.version) / "sdk/emulator/engine-next/share/qemu"
+        self.firmware.mkdir(parents=True)
+        (self.firmware / "bios.bin").write_bytes(b"known firmware bytes")
+        self.args = SimpleNamespace(output=self.out, baseline=self.baseline)
+
+        def record(p):
+            return {"url": "https://example.org/" + p.name, "size": p.stat().st_size, "sha256": release.sha(p)}
+
+        self.record = record
+        for name in ("7zip.tar.gz", "x264-src.tar.gz", "recipe.txt"):
+            (self.src / name).write_bytes(b"synthetic source fixture:" + name.encode("ascii"))
+
+        def sri(data):
+            import base64
+            return "sha256-" + base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")
+
+        payload = {"patches/example.patch": b"patch", "overlay/BUILD.bazel": b"config", "MODULE.bazel": b"resolver"}
+        self.seven = {"url": "https://example.org/7zip.tar.gz", "archive": "7zip.tar.gz", "module": "registry.tar.gz",
+                      "sri": sri((self.src / "7zip.tar.gz").read_bytes()), "strip_prefix": "7zip-fixture", "patch_strip": 1}
+        payload["source.json"] = json.dumps({"url": self.seven["url"], "integrity": self.seven["sri"],
+                                             "strip_prefix": "7zip-fixture", "patch_strip": 1,
+                                             "patches": {"example.patch": sri(payload["patches/example.patch"])},
+                                             "overlay": {"BUILD.bazel": sri(payload["overlay/BUILD.bazel"])}}).encode()
+        self.seven["members_sha256"] = {n: hashlib.sha256(b).hexdigest() for n, b in payload.items()}
+        self.tar_payload = payload
+        self.write_module()
+        self.lock = {
+            "schema": 1, "platform": "windows-x86_64", "firmware_tree": self.tree,
+            "firmware": {"bios.bin": record(self.firmware / "bios.bin")},
+            "artifacts": {self.digest: {"version": self.version, "goldfish_base": self.base,
+                                        "qemu_base": self.base, "qemu_tree": self.tree}},
+            "assets": {p.name: record(p) for p in self.src.iterdir()},
+            "components": {"sevenzip": dict(self.seven, description="7-Zip fixture"),
+                           "x264": {"source_commit": "d" * 40, "source_archive": "x264-src.tar.gz",
+                                    "build_recipe": "recipe.txt", "prebuilt_sha256": "e" * 64,
+                                    "description": "x264 fixture"}},
+        }
+
+    def write_module(self):
+        with tarfile.open(self.src / "registry.tar.gz", "w:gz") as tar:
+            for name, body in self.tar_payload.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(body)
+                tar.addfile(member, io.BytesIO(body))
+
+    def test_next_source_current_x264_blocks_real_preflight(self):
+        manifest = self.work / "build-next-manifest.json"
+        release.save(manifest, self.engine)
+        args = SimpleNamespace(next_engine=self.work / "sdk.zip", next_engine_manifest=manifest, baseline=self.baseline)
+        with mock.patch.object(release, "preflight") as classic:
+            with self.assertRaisesRegex(ValueError, "x264 0.148 Windows"):
+                release.release_preflight(args)
+            classic.assert_not_called()
+            release.release_preflight(SimpleNamespace())
+            classic.assert_called_once()
+
+    def test_next_source_is_shared_by_dual_and_next_only(self):
+        for next_only in (False, True):
+            with self.subTest(next_only=next_only):
+                release.save(self.out / "snapshot.json", {"version": self.version, "engine_next": self.engine,
+                                                          "next_only": next_only})
+                dest = self.out / "source"
+                if dest.exists():
+                    shutil.rmtree(dest)
+
+                def baseline(_args):
+                    dest.mkdir()
+                    previous = release.next_sources.describe(self.lock, {"artifact": {"sha256": "z" * 64}})
+                    (dest / "SOURCES.txt").write_text("Own source\n" + previous, encoding="utf-8")
+                    release.save(self.out / "logs/source-assets.json", [])
+
+                with (mock.patch.object(release.next_sources, "load_lock", return_value=self.lock),
+                      mock.patch.object(release, "sources", side_effect=baseline) as stage):
+                    release.release_sources(self.args)
+                    stage.assert_called_once()
+                    self.assertEqual(release.load(dest / release.next_sources.LOCK_NAME), self.lock)
+                    text = (dest / "SOURCES.txt").read_text(encoding="utf-8")
+                    self.assertIn("Own source", text)
+                    self.assertNotIn("z" * 64, text)
+                    self.assertIn(self.digest, text)
+                    self.assertEqual({p.name for p in dest.iterdir()}, set(self.lock["assets"]) |
+                                     {"SOURCES.txt", release.next_sources.LOCK_NAME})
+                    # Post-stage byte drift must fail before an archive is written.
+                    (dest / "x264-src.tar.gz").write_bytes(b"edited fixture")
+                    with self.assertRaisesRegex(ValueError, "missing or changed pinned file"):
+                        release.bundle(self.args)
+                    self.assertFalse(any(self.out.glob("*-sources.zip")))
+
+    def test_next_source_rejects_unknown_engine_bad_source_and_incomplete_roms_before_stage(self):
+        def attempt(snapshot_engine, pattern):
+            release.save(self.out / "snapshot.json", {"version": self.version, "engine_next": snapshot_engine})
+            with (mock.patch.object(release.next_sources, "load_lock", return_value=self.lock),
+                  mock.patch.object(release, "sources") as stage):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    release.release_sources(self.args)
+                stage.assert_not_called()
+
+        attempt(dict(self.engine, artifact={"sha256": "f" * 64}), "no reviewed source registration")
+        attempt(dict(self.engine, base_commit="f" * 40), "assembled engine provenance")
+        self.tar_payload["patches/example.patch"] = b"changed"
+        self.write_module()
+        self.lock["assets"]["registry.tar.gz"] = self.record(self.src / "registry.tar.gz")
+        attempt(self.engine, "7-Zip archive or registry module differs")
+        self.tar_payload["patches/example.patch"] = b"patch"
+        self.write_module()
+        self.lock["assets"]["registry.tar.gz"] = self.record(self.src / "registry.tar.gz")
+        (self.firmware / "extra.rom").write_bytes(b"unregistered")
+        attempt(self.engine, "registered file set")
+        (self.firmware / "extra.rom").unlink()
+        (self.firmware / "bios.bin").write_bytes(b"edited firmware")
+        attempt(self.engine, "missing or changed pinned file bios.bin")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", required=True, type=Path)
