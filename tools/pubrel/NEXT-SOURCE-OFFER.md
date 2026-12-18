@@ -18,7 +18,7 @@ clang-cl 补丁和历史构建脚本。AOSP Windows 预编译件未记录确切�
 以登记名保存原始字节再校验；补丁档虽然原名 `.tar.xz`，原件是未压缩 tar，
 不要重打包。新引擎 ZIP 与实际固件仍须核对可用的登记。
 
-SOURCES 同时列出组织的 FFmpeg、7-Zip 和 Next 固件镜像：只作补充获取入口，
+SOURCES 同时列出组织的 FFmpeg、7-Zip、Next 固件和 x264 镜像：只作补充获取入口，
 上游地址、SHA-256 与离线门不变，不联网访问镜像或要求镜像在线。
 
 ## Corresponding third-party sources for Windows Next
@@ -45,6 +45,6 @@ name. The AOSP patch file is an uncompressed tar under its original
 `.tar.xz` name; do not repack it. New engine ZIPs and firmware still need a
 verified registration.
 
-SOURCES also lists the organization mirrors for FFmpeg, 7-Zip and Next
-firmware as supplemental retrieval options. Original URLs and SHA-256 pins
+SOURCES also lists the organization mirrors for FFmpeg, 7-Zip, Next firmware
+and x264 as supplemental retrieval options. Original URLs and SHA-256 pins
 remain authoritative; preflight and bundling do not contact the mirrors.

@@ -527,6 +527,15 @@
         "ipxe-4bd064de.tar.gz",
         "seabios-b52ca86e.tar.gz"
       ]
+    },
+    {
+      "label": "ModAVDx264 v0.148",
+      "release": "https://github.com/ModAVD/ModAVDx264/releases/tag/v0.148",
+      "files": [
+        "aosp-build-x264.sh",
+        "x264-snapshot-20170103-2245-patches.tar.xz",
+        "x264-snapshot-20170103-2245.tar.bz2"
+      ]
     }
   ]
 }
