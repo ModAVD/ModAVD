@@ -16,7 +16,6 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import component_pins as pins
-import pin_follow
 import release_ci as ci
 import release_tools as release
 
@@ -48,33 +47,43 @@ class Pins(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.data = pins.load_pins()
-        self.data["components"]["installerx"]["tag"] = "26.09"
+        self.data = pins.read_table(Path(__file__).with_name("fixtures") / "components.resolved.fixture.json")
+
+    def record(self, root, version=None):
+        data = self.data
+        if version:
+            data["version"] = version
+            data["components"]["manager"]["tag"] = "v" + version
+        path = root / pins.RESOLVED_NAME
+        pins.write_resolution(path, data)
+        return path
 
     def test_manager_version_guard_runs_before_attachment_lookup(self):
-        args = SimpleNamespace(build="0.53.0", version="0.54.1")
-        with mock.patch.object(pins, "load_pins", return_value=self.data), mock.patch.object(release, "public_sources") as tagged:
-            with self.assertRaisesRegex(ValueError, "release-component.ps1 -Repo ModAVDManager -Version 0.54.1"):
+        args = SimpleNamespace(build="0.53.0", version="1.0.0", resolved_components=self.record(self.root))
+        with mock.patch.object(release, "public_sources") as tagged:
+            self.data["components"]["manager"]["tag"] = "v0.54.1"
+            self.record(self.root)
+            with self.assertRaisesRegex(ValueError, "release-component.ps1 -Repo ModAVDManager -Version 1.0.0"):
                 release.checked_sources(args)
             tagged.assert_not_called()
-            self.data["components"]["manager"]["tag"] = "v0.54.1"
+            self.record(self.root, "1.0.0")
             release.checked_sources(args)
             tagged.assert_called_once_with(args)
 
-    def test_strict_pin_table_and_pending_installer(self):
-        self.assertIn("launcher", pins.package_pins(self.data))
+    def test_strict_override_and_resolved_tables(self):
+        policy = pins.load_pins()
+        self.assertTrue(all("tag" not in pin for pin in policy["components"].values()))
         for field in ("https://wrong.example/foo", "ModAVD/Other"):
-            self.data["components"]["manager"]["repo"] = field
+            policy["components"]["manager"]["repo"] = field
             with self.assertRaisesRegex(ValueError, "repository"):
-                pins.parse_pins(self.data)
-        self.data["components"]["manager"]["repo"] = "ModAVD/ModAVDManager"
-        self.data["components"]["manager"]["tag"] = "../../main"
+                pins.parse_pins(policy)
+        policy["components"]["manager"]["repo"] = "ModAVD/ModAVDManager"
+        policy["components"]["manager"]["tag"] = "../../main"
         with self.assertRaisesRegex(ValueError, "unsupported release tag"):
-            pins.parse_pins(self.data)
-        pending = pins.load_pins()
-        pending["components"]["installerx"]["tag"] = None
-        with self.assertRaisesRegex(ValueError, "Unresolved.*installerx"):
-            pins.package_pins(pending)
+            pins.parse_pins(policy)
+        self.data["components"]["installerx"]["commit"] = "branch-name"
+        with self.assertRaisesRegex(ValueError, "tag commit"):
+            pins.parse_resolved(self.data)
         path = save_file(self.root, "dupe.json", b'{"schema":1,"schema":1}')
         with self.assertRaisesRegex(ValueError, "duplicate"):
             pins.load_pins(path)
@@ -116,102 +125,301 @@ class Pins(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "KernelSU.*size differs"):
                 release.ksu_input(args, custom)
 
-    def test_only_newer_releases_and_single_pin_line(self):
-        current = "v1.0.0"
-        list_releases = [{"tag_name": tag, "prerelease": pre, "draft": draft} for tag, pre, draft in (
-            ("v0.99.0", False, False), (current, False, False), ("upstream-v99.0.0", False, False),
+    def test_latest_ignores_drafts_prereleases_and_non_component_tags(self):
+        releases = [{"tag_name": tag, "prerelease": pre, "draft": draft} for tag, pre, draft in (
+            ("v1.9.9", False, False), ("v1.10.0", False, False), ("upstream-v99.0.0", False, False),
             ("ksu-src-v99.0.0", False, False), ("v1.20.0", True, False), ("v1.21.0", False, True),
         )]
-        self.assertIsNone(pin_follow.newer_tag("kernelsu", current, list_releases))
-        list_releases.extend(({"tag_name": "v1.10.0"}, {"tag_name": "v1.9.9"}))
-        self.assertEqual(pin_follow.newer_tag("kernelsu", current, list_releases), "v1.10.0")
-        self.assertEqual(pin_follow.newer_tag("installerx", "26.09", [{"tag_name": "26.10"}]), "26.10")
-        self.assertEqual(pin_follow.newer_tag("community_nuxtui", "v0.45.0-nuxtui.3",
-                                              [{"tag_name": "v0.45.0-nuxtui.4", "prerelease": True}]),
-                         "v0.45.0-nuxtui.4")
-        text = pins.PIN_PATH.read_text(encoding="utf-8")
-        new = pin_follow.updated_pin(text, "kernelsu", "v1.10.0")
-        self.assertEqual(sum(a != b for a, b in zip(text.splitlines(), new.splitlines(), strict=True)), 1)
-        self.assertEqual(json.loads(new)["components"]["manager"], json.loads(text)["components"]["manager"])
+        self.assertEqual(pins.latest_release("kernelsu", releases), "v1.10.0")
+        self.assertEqual(pins.latest_release("installerx", [{"tag_name": "26.09"}, {"tag_name": "26.10"}]), "26.10")
+        self.assertEqual(pins.latest_release("community_nuxtui", [
+            {"tag_name": "v0.45.0-nuxtui.4", "prerelease": True}]), "v0.45.0-nuxtui.4")
+        policy = pins.load_pins()
+        policy["components"]["kernelsu"]["tag"] = "v1.9.9"
+        with mock.patch.object(pins, "release_list", return_value=releases):
+            self.assertEqual(pins.resolve_records(policy, ["kernelsu"])["kernelsu"], {
+                "repo": "ModAVD/ModAVDKernelSU", "tag": "v1.9.9", "latest": "v1.10.0",
+            })
+            policy["components"]["kernelsu"]["tag"] = "v1.21.0"
+            with self.assertRaisesRegex(ValueError, "not an eligible published Release"):
+                pins.resolve_records(policy, ["kernelsu"])
 
-    def test_previous_package_pin_not_newest_component_tag(self):
-        # The previous package pinned 1.0.0 while the new package deliberately skips a later component tag.
-        root = self.root / "modavd"
-        init(root)
-        old_data = json.loads(json.dumps(self.data))
-        old_data["components"]["manager"]["tag"] = "v1.0.0"
-        self.data["components"]["manager"]["tag"] = "v1.2.0"
-        save_file(root, "tools/pubrel/config/components.json", json.dumps(old_data).encode())
-        commit(root, "prior product")
-        fixture_git(root, "tag", "v0.55.0")
+    def test_resolution_reused_until_explicit_refresh(self):
+        path = self.root / pins.RESOLVED_NAME
+        args = SimpleNamespace(output=path, build="0.53.0", version="1.0.0", repository=None,
+                               refresh_components=False, components_dir=None, resolved_components=None,
+                               offline_components=False)
+        new = json.loads(json.dumps(self.data))
+        new["components"]["launcher"].update(tag="v1.8.0", commit="a" * 40)
+        with mock.patch.object(pins, "resolve", side_effect=[self.data, new, ValueError("lookup failed")]) as remote:
+            release.resolve_components_command(args)
+            self.assertEqual(pins.component_resolution(SimpleNamespace(resolved_components=path)), self.data)
+            first = path.read_bytes()
+            release.resolve_components_command(args)
+            self.assertEqual(path.read_bytes(), first)
+            remote.assert_called_once()
+            args.refresh_components = True
+            release.resolve_components_command(args)
+            self.assertEqual(pins.component_resolution(SimpleNamespace(resolved_components=path)), new)
+            second = path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "lookup failed"):
+                release.resolve_components_command(args)
+            self.assertEqual(path.read_bytes(), second)
+            args.components_dir = self.root
+            with self.assertRaisesRegex(ValueError, "Cannot refresh"):
+                release.resolve_components_command(args)
+        with mock.patch.object(pins, "resolve", side_effect=AssertionError("network not allowed")):
+            args.refresh_components = False
+            args.output = self.root / "import" / pins.RESOLVED_NAME
+            release.resolve_components_command(args)
+            self.assertEqual(args.output.read_bytes(), second)
+            imported = args.output
+            args.components_dir = None
+            args.resolved_components = imported
+            args.output = path
+            release.resolve_components_command(args)
+            pins.write_resolution(imported, self.data)
+            with self.assertRaisesRegex(ValueError, "existing component resolution differs"):
+                release.resolve_components_command(args)
+            self.assertEqual(path.read_bytes(), second)
+
+    def test_github_tag_verified_as_a_commit_and_peels_annotated_tags(self):
+        with mock.patch.object(pins, "run", side_effect=[
+            json.dumps({"object": {"type": "tag", "sha": "a" * 40}}),
+            json.dumps({"object": {"type": "commit", "sha": "b" * 40}}),
+        ]) as read:
+            self.assertEqual(pins.github_tag_commit("ModAVD/ModAVDBridge", "v1.0.0"), "b" * 40)
+            self.assertTrue(read.call_args_list[0].args[-1].endswith("/git/ref/tags/v1.0.0"))
+            self.assertTrue(read.call_args_list[1].args[-1].endswith("/git/tags/" + "a" * 40))
+        with mock.patch.object(pins, "run", return_value=json.dumps({"object": {"type": "blob", "sha": "a" * 40}})):
+            with self.assertRaisesRegex(ValueError, "tag must resolve"):
+                pins.github_tag_commit("ModAVD/ModAVDBridge", "v1.0.0")
+
+    def test_current_tag_commit_cannot_drift_in_offline_cache(self):
+        cache = self.root / "cache"
+        rec = self.data["components"]["manager"]
+        checkout = cache / ".sources" / "manager" / rec["tag"]
+        init(checkout)
+        save_file(checkout, "body", b"fixture")
+        actual = commit(checkout, "tag commit")
+        fixture_git(checkout, "tag", rec["tag"])
+        self.assertNotEqual(actual, rec["commit"])
+        with self.assertRaisesRegex(ValueError, "tag commit differs"):
+            pins.source_checkout(cache, "manager", rec, offline=True)
+
+    def test_previous_package_record_not_newest_component_tag(self):
         cache = self.root / "offline"
+        self.data["components"]["manager"]["tag"] = "v1.2.0"
+        old = json.loads(json.dumps(self.data))
+        old["version"] = "1.0.0"
         for name, pin in self.data["components"].items():
             repo = cache / ".sources" / name / pin["tag"]
             init(repo)
             save_file(repo, "changelog.d/old.fix.md", "旧修复\nOld fix\n".encode())
-            commit(repo, "v1.0.0")
+            first = commit(repo, "v1.0.0")
             if name == "manager":
                 fixture_git(repo, "tag", "v1.0.0")
+                old["components"][name].update(tag="v1.0.0", commit=first)
                 save_file(repo, "changelog.d/middle.fix.md", "中间修复\nIntermediate fix\n".encode())
                 commit(repo, "v1.1.0")
                 fixture_git(repo, "tag", "v1.1.0")
                 save_file(repo, "changelog.d/new.fix.md", "新修复\nNew fix\n".encode())
-                commit(repo, "v1.2.0")
+                pin["commit"] = commit(repo, "v1.2.0")
+            else:
+                pin["commit"] = first
+                old["components"][name]["commit"] = first
             fixture_git(repo, "tag", pin["tag"])
+        root = self.root / "modavd"
+        init(root)
+        save_file(root, "release/1.0.0.components.json", json.dumps(old).encode())
+        commit(root, "prior product")
+        fixture_git(root, "tag", "v1.0.0")
+        self.record(cache, "1.2.0")
         args = SimpleNamespace(components_dir=cache, repository=root)
-        with mock.patch.object(pins, "load_pins", return_value=self.data):
-            sources = release.collect_sources(args, "1.2.0", "v0.55.0")
+        sources = release.collect_sources(args, "1.2.0", "v1.0.0")
         name, repo, head, prefix, version, previous_pin = next(row for row in sources if row[0] == "ModAVDManager")
         self.assertEqual((name, version, previous_pin), ("ModAVDManager", "1.2.0", "v1.0.0"))
         items, _ = release.new_fragments(repo, head, prefix, version, previous_pin=previous_pin)
         self.assertEqual([row[2] for row in items], ["Intermediate fix", "New fix"])
 
-    def test_collection_legacy_fallback_excludes_external_notes(self):
-        root = self.root / "product"
-        init(root)
-        save_file(root, "README", b"legacy package, not a component pins table")
-        commit(root, "old package")
-        fixture_git(root, "tag", "v0.54.1")
+    def test_collection_legacy_baseline_skips_external_history_and_uses_verified_versions(self):
         cache = self.root / "offline"
-        self.data["components"]["manager"]["tag"] = "v1.0.0"
+        legacy_tags = {"manager": "v0.54.1", "extras": "v0.54.0", "ime": "v0.54.0",
+                       "kernelsu": "v0.52.0", "launcher": "v1.2.0"}
         for name, pin in self.data["components"].items():
             repo = cache / ".sources" / name / pin["tag"]
             init(repo)
-            save_file(repo, "changelog.d/old.fix.md", "旧修复\nOld fix\n".encode())
-            commit(repo, "legacy note")
-            if name not in pins.EXTERNAL_COMPONENTS:
-                fixture_git(repo, "tag", "v0.54.1")
+            # External mirrors can have old notes with duplicate content or a historical invalid format.
+            data = b"invalid external legacy line\n" if name in pins.EXTERNAL_COMPONENTS else "旧修复\nOld fix\n".encode()
+            save_file(repo, "changelog.d/legacy.fix.md", data)
+            old = commit(repo, "legacy note")
+            if name in legacy_tags:
+                fixture_git(repo, "tag", legacy_tags[name])
+                if name == "launcher":
+                    old_launcher = old
             save_file(repo, "changelog.d/new.fix.md", f"新修复\nNew from {name}\n".encode())
-            commit(repo, "new note")
+            pin["commit"] = commit(repo, "new note")
             fixture_git(repo, "tag", pin["tag"])
-        args = SimpleNamespace(components_dir=cache, repository=root)
-        with (mock.patch.object(pins, "load_pins", return_value=self.data),
-              mock.patch.object(pins, "source_checkout", wraps=pins.source_checkout) as selected):
-            sources = release.collect_sources(args, "1.0.0", "v0.54.1")
-        self.assertEqual({call.args[1] for call in selected.call_args_list}, set(pins.REPOSITORIES) - pins.EXTERNAL_COMPONENTS)
-        for name, repo, commit_id, prefix, version, previous_pin in sources[1:]:
-            self.assertEqual(previous_pin, "v0.54.1")
-            items, _ = release.new_fragments(repo, commit_id, prefix, version, previous_pin=previous_pin)
-            self.assertEqual(len(items), 1)
-            self.assertTrue(items[0][2].startswith("New from "))
 
-    def test_collection_reports_missing_manager_release_before_source_fetch(self):
-        self.data["components"]["manager"]["tag"] = "v1.0.0"
-        args = SimpleNamespace(component_cache=self.root)
-        with (mock.patch.object(pins, "load_pins", return_value=self.data),
-              mock.patch.object(pins, "source_checkout") as source,
+        root = self.root / "product"
+        init(root)
+        save_file(root, "release/0.54.1.issues.json",
+                  b'{"components":{"extras":"0.54.0","ime":"0.54.0","kernelsu":"0.52.0"}}')
+        save_file(root, "release/0.54.1.assets.json",
+                  b'{"ModAVD-NuxtUI-0.44.0-nuxtui.2-win-x64.zip":{}}')
+        save_file(root, "release/0.54.1.md", b'ModAVD 0.54.1, built. manager 0.54.1\n')
+        save_file(root, "tools/pubrel/config/launcher.json",
+                  json.dumps({"version": "1.2.0", "commit": old_launcher}).encode())
+        save_file(root, "tools/pubrel/release_tools.py", b'INSTALLER_UPSTREAM = {\n "tag": "26.09",\n}\n')
+        save_file(root, "bridge/README.md", b"previously bundled")
+        commit(root, "old package")
+        fixture_git(root, "tag", "v0.54.1")
+        self.record(cache)
+        changelog = self.root / "changelog.json"
+        release.save(changelog, [])
+        args = SimpleNamespace(components_dir=cache, repository=root, version="1.0.0", build="0.53.0",
+                               changelog=changelog, note=None, min_automas="5.9.0-beta.1")
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            release.collect_command(args)
+        result = release.read_changelog(changelog, "1.0.0", "0.53.0")[0]
+        updates = result["component_updates"]
+        for name, tag in legacy_tags.items():
+            self.assertEqual(updates[name]["from"], tag)
+        self.assertNotIn("installerx", updates, "same known version")
+        self.assertEqual(updates["bridge"]["status"], "split")
+        self.assertEqual(updates["community_nuxtui"]["from"], "v0.44.0-nuxtui.2")
+        self.assertEqual(updates["community_nuxtui"]["items"], {})
+        self.assertEqual(updates["community_flutter"]["status"], "unknown")
+        self.assertEqual(updates["community_flutter"]["items"], {})
+        self.assertIn("from launcher", str(result["changes_en"]))
+        self.assertNotIn("from community", str(result["changes_en"]))
+        self.assertNotIn("from installerx", str(result["changes_en"]))
+        self.assertIn("previous packaged version could not be established", printed.getvalue())
+        self.assertIn("\n\n## 组件更新", printed.getvalue())
+        self.assertNotIn(r"\n\n## 组件更新", printed.getvalue())
+        fields = release.text_fields("1.0.0", "0.53.0", "37.2.10", changelog)
+        announcement = release.render_notes({**fields, **release.SAMPLE_ASSETS})
+        self.assertNotIn("## 更新内容", announcement)
+        self.assertIn("从主仓拆出，首个独立版本 v1.0.0", announcement)
+        self.assertIn("**社区 FlutterUI v0.54.0-flutterui.2**", announcement)
+        self.assertIn("split from ModAVD, first standalone release v1.0.0", announcement)
+
+    def test_legacy_community_provenance_requires_exact_published_bundle_hash(self):
+        evidence = release.load(release.HERE / "config/legacy-component-bundles.json")["v0.54.1"]
+        assets = {evidence["asset"]: {"sha256": evidence["sha256"]}}
+        self.assertEqual(release.verified_legacy_component_versions("v0.54.1", assets),
+                         {"community_nuxtui": "v0.45.0-nuxtui.3", "community_flutter": "v0.54.0-flutterui.2"})
+        self.assertEqual(release.verified_legacy_component_versions("v0.54.0", assets), {})
+        assets[evidence["asset"]]["sha256"] = "0" * 64
+        self.assertEqual(release.verified_legacy_component_versions("v0.54.1", assets), {})
+
+    def test_components_held_back_warn_and_do_not_list_backward_changelog(self):
+        cache = self.root / "cache"
+        root = self.root / "modavd"
+        init(root)
+        previous = json.loads(json.dumps(self.data))
+        previous["version"] = "0.54.1"
+        previous["components"]["manager"]["tag"] = "v0.54.1"
+        previous["components"]["launcher"]["tag"] = "v1.8.0"
+        self.data["components"]["launcher"]["latest"] = "v1.8.0"
+        save_file(root, "release/0.54.1.components.json", json.dumps(previous).encode())
+        commit(root, "old package")
+        fixture_git(root, "tag", "v0.54.1")
+        self.record(cache)
+        for name, pin in self.data["components"].items():
+            if name not in pins.EXTERNAL_COMPONENTS and name != "launcher":
+                repo = cache / ".sources" / name / pin["tag"]
+                init(repo)
+                save_file(repo, "README", b"real sources")
+                actual = commit(repo, "sources")
+                fixture_git(repo, "tag", pin["tag"])
+                self.data["components"][name]["commit"] = actual
+                previous["components"][name]["commit"] = actual
+                if name == "manager":
+                    fixture_git(repo, "tag", "v0.54.1")
+        save_file(root, "release/0.54.1.components.json", json.dumps(previous).encode())
+        commit(root, "with actual fixture commits")
+        fixture_git(root, "tag", "-f", "v0.54.1")
+        self.record(cache)
+        changelog = self.root / "changelog.json"
+        release.save(changelog, [])
+        args = SimpleNamespace(components_dir=cache, repository=root, version="1.0.0", build="0.53.0",
+                               changelog=changelog, note=None, min_automas="5.9.0-beta.1")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            release.collect_command(args)
+        self.assertIn("WARNING: ModAVDLauncher: 暂缓在 v1.7.8", out.getvalue())
+        fields = release.text_fields("1.0.0", "0.53.0", "37.2.10", changelog)
+        self.assertIn("暂缓在 v1.7.8", fields["COMPONENT_UPDATES"])
+        self.assertIn("held at v1.7.8", fields["COMPONENT_UPDATES_EN"])
+        self.assertNotIn("v1.8.0 → v1.7.8", fields["COMPONENT_UPDATES"])
+
+    def test_component_only_version_without_fragments_keeps_machine_changes_valid(self):
+        changelog = self.root / "changelog.json"
+        release.save(changelog, [])
+        updates = {"installerx": {"from": "26.08", "to": "26.09", "items": {}}}
+        entry = release.collect_changelog(changelog, "1.0.0", "0.53.0", {}, min_automas="5.9.0-beta.1",
+                                          component_updates=updates)
+        self.assertEqual(entry["changes"], {release.NOTE_CATEGORY: ["本版只有组件更新"]})
+        fields = release.text_fields("1.0.0", "0.53.0", "37.2.10", changelog)
+        self.assertIn("This release only updates components", fields["CHANGES_EN"])
+        self.assertIn("26.08 → 26.09", fields["COMPONENT_UPDATES"])
+        self.assertNotIn("本版只有组件更新", fields["COMPONENT_UPDATES"])
+        release.checks.check_announcement(release.render_notes({**fields, **release.SAMPLE_ASSETS}))
+
+    def test_collection_keeps_github_error_separate_from_manager_version_hint(self):
+        path = self.record(self.root)
+        args = SimpleNamespace(component_cache=self.root, resolved_components=path)
+        with (mock.patch.object(pins, "source_checkout") as source,
               mock.patch.object(pins, "published_assets") as published):
-            with self.assertRaisesRegex(ValueError, "release-component.ps1 -Repo ModAVDManager -Version 0.54.1"):
+            with self.assertRaisesRegex(ValueError, "expected 0.54.1"):
                 release.collect_sources(args, "0.54.1", None)
             published.assert_not_called()
-            published.side_effect = ValueError("Not Found (HTTP 404)")
-            with self.assertRaisesRegex(ValueError, "Not Found.*release-component.ps1 -Repo ModAVDManager -Version 1.0.0"):
+            published.side_effect = ValueError("API rate limit (HTTP 429)")
+            with self.assertRaisesRegex(ValueError, "^API rate limit .*429\\)$"):
                 release.collect_sources(args, "1.0.0", None)
             published.side_effect = None
             published.return_value = {"SHA256SUMS.txt"}
-            with self.assertRaisesRegex(ValueError, "lacks ModAVDManager-1.0.0-win-x64.zip.*release-component.ps1"):
+            with self.assertRaisesRegex(ValueError, "lacks ModAVDManager-1.0.0-win-x64.zip$"):
                 release.collect_sources(args, "1.0.0", None)
             source.assert_not_called()
+        with mock.patch.object(pins, "release_list", side_effect=ValueError("API unavailable")):
+            with self.assertRaisesRegex(ValueError, "^API unavailable$"):
+                pins.resolve(pins.load_pins(), "1.0.0")
+        with mock.patch.object(pins, "release_list", return_value=[{"tag_name": "v0.54.1"}]):
+            with self.assertRaisesRegex(ValueError, "must equal package version .*release-component.ps1"):
+                pins.resolve(pins.load_pins(), "1.0.0")
+
+    def test_release_notes_component_section_and_machine_comment(self):
+        zh, en, kind = "主仓修复", "Product fix", "修复"
+        dest = self.root / "changelog.json"
+        release.save(dest, [])
+        change = ("桌面修复", "Launcher fix")
+        new = ("预读新增", "New prefetch")
+        updates = {
+            "launcher": {"from": "v1.2.0", "to": "v1.7.8", "items": {kind: [1]}},
+            "bridge": {"from": None, "to": "v1.0.0", "items": {kind: [2]}},
+        }
+        entry = release.collect_changelog(dest, "1.0.0", 41, {kind: [(zh, en), change, new]},
+                                          component_updates=updates)
+        self.assertEqual(entry["changes"][kind], [zh, change[0], new[0]])
+        fields = release.text_fields("1.0.0", 41, "37.2.10", dest)
+        text = release.render_notes({**fields, **release.SAMPLE_ASSETS})
+        upper, lower = text.split(release.checks.SEPARATOR)
+        self.assertIn("## 组件更新", upper)
+        self.assertIn("v1.2.0 → v1.7.8", upper)
+        self.assertIn("新增 v1.0.0", upper)
+        self.assertIn("ModAVDLauncher/releases/tag/v1.7.8", upper)
+        self.assertEqual("\n".join(upper.splitlines()[1:]).count(change[0]), 1)
+        self.assertEqual(lower.count(change[1]), 1)
+        self.assertIn("## Component updates", lower)
+        machine = release.checks.check_announcement(text, "v1.0.0", 41)
+        self.assertEqual(machine["changes"]["v1.0.0"][kind], [zh, change[0], new[0]])
+        release.collect_changelog(dest, "1.0.0", 41, {kind: [(zh, en)]})
+        fields = release.text_fields("1.0.0", 41, "37.2.10", dest)
+        self.assertEqual(fields["COMPONENT_UPDATES"], "")
+        self.assertEqual(fields["COMPONENT_UPDATES_EN"], "")
 
     def test_tag_archive_is_from_pin_not_dirty_worktree(self):
         source = self.root / "archive-repo"
@@ -235,7 +443,7 @@ class Pins(unittest.TestCase):
                 self.assertEqual(archive.extractfile(f"modavd-src/{folder}/document.txt").read(), b"frozen")
 
     def test_assembly_paths_and_component_manifest(self):
-        records = pins.package_pins(self.data)
+        records = pins.parse_resolved(self.data)["components"]
         cache = self.root / "cache"
         assets = {}
         for name, files in pins.DIRECT.items():
@@ -278,16 +486,29 @@ class Pins(unittest.TestCase):
         data = ci.load_issues({"version": "0.55.0", "manager": "1.0.0", "components": selected, "issues": []})
         mock_gh = mock.Mock()
         mock_gh.ref_commit = mock.Mock(return_value="f" * 40)
-        tags = ci.component_tags(mock_gh, data)
+        tags = ci.component_tags(mock_gh, data, self.data)
+        mock_gh.ref_commit.assert_not_called()
         self.assertNotIn("ModAVDInstallerX", tags)
         self.assertNotIn("ModAVD-NuxtUI", tags)
         self.assertNotIn("ModAVD-FlutterUI", tags)
         mock_gh.pull.return_value = {"merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "a" * 40}
         mock_gh.compare_status.return_value = "ahead"
         self.assertEqual(ci.check_pr(mock_gh, "ModAVDLauncher#22", "b" * 40, tags, [], independent=True), "")
-        mock_gh.compare_status.assert_called_once_with("ModAVD/ModAVDLauncher", "a" * 40, "f" * 40)
+        mock_gh.compare_status.assert_called_once_with("ModAVD/ModAVDLauncher", "a" * 40, self.data["components"]["launcher"]["commit"])
         mock_gh.compare_status.return_value = "behind"
-        self.assertIn("不在 v1.3.0", ci.check_pr(mock_gh, "ModAVDLauncher#22", "b" * 40, tags, [], independent=True))
+        self.assertIn("不在 " + selected["launcher"], ci.check_pr(mock_gh, "ModAVDLauncher#22", "b" * 40, tags, [], independent=True))
+
+    def test_release_ci_reads_record_from_release_commit(self):
+        selected = {name: pin["tag"] for name, pin in self.data["components"].items()}
+        data = ci.load_issues({"version": "1.0.0", "manager": "1.0.0", "components": selected, "issues": []})
+        gh = mock.Mock()
+        gh.file_bytes.return_value = json.dumps(self.data).encode()
+        resolved = ci.release_component_record(gh, "ModAVD/ModAVD", "1.0.0", "b" * 40, data)
+        self.assertEqual(resolved, self.data)
+        gh.file_bytes.assert_called_once_with("ModAVD/ModAVD", "release/1.0.0.components.json", "b" * 40)
+        data["components"]["launcher"] = "v9.9.9"
+        with self.assertRaisesRegex(ValueError, "differs from"):
+            ci.release_component_record(gh, "ModAVD/ModAVD", "1.0.0", "b" * 40, data)
 
     def test_external_issue_references_neither_block_nor_prove_a_fix(self):
         selected = {name: pin["tag"] for name, pin in self.data["components"].items()}
@@ -315,181 +536,6 @@ class Pins(unittest.TestCase):
             self.assertIn(f"ModAVDBridge/{folder}/", text)
             self.assertIn(f"/ModAVD/ModAVDBridge/tree/{bridge['commit']}/{folder}", text)
         self.assertNotIn("ModAVD/bridge", text)
-
-
-class PinProposals(unittest.TestCase):
-    base = "a" * 40
-    head = "b" * 40
-    name = "bridge"
-    tag = "v9.9.9"
-    branch = f"pin/{name}-{tag}"
-
-    def setUp(self):
-        self.before = pins.PIN_PATH.read_text(encoding="utf-8")
-        self.after = pin_follow.updated_pin(self.before, self.name, self.tag)
-        self.ref = None
-        self.pr = None
-        self.closed = []
-        self.closed_main = []
-        self.fail_pr = False
-        self.files = [(pin_follow.PIN_FILE, "modified")]
-        self.author = pin_follow.BOT_AUTHOR
-        self.runs = []
-        self.actions = []
-
-    def historical_pr(self, *, head_ref=None, head_sha=None, head_repo=None, head_owner=None,
-                      base_ref="main", base_repo=None, state="closed", merged_at=None):
-        return {"state": state, "merged_at": merged_at,
-                "head": {"ref": head_ref or self.branch, "sha": head_sha or self.head,
-                         "repo": {"full_name": head_repo or pin_follow.REPO, "owner": {"login": head_owner or pin_follow.OWNER}}},
-                "base": {"ref": base_ref, "repo": {"full_name": base_repo or pin_follow.REPO}}}
-
-    def github(self, endpoint, *, method="GET", body=None, paginate=False):
-        path = endpoint.split("repos/ModAVD/ModAVD/", 1)[1]
-        self.actions.append((method, path))
-        if path.startswith("pulls?"):
-            if "state=closed" in path:
-                assert paginate and "base=main" in path
-                if "head=" in path:
-                    assert "head=ModAVD%3Apin%2Fbridge-v9.9.9" in path
-                    return self.closed
-                return self.closed_main
-            return [self.pr] if self.pr else []
-        if path == "pulls" and method == "POST":
-            if self.fail_pr:
-                raise RuntimeError("GitHub Actions is not permitted to create or approve pull requests")
-            self.pr = {"html_url": "https://example.invalid/pr/1", "head": {"sha": self.ref}}
-            return self.pr
-        if path.startswith("git/matching-refs/"):
-            return [{"ref": f"refs/heads/{self.branch}", "object": {"sha": self.ref}}] if self.ref else []
-        if path == "git/refs" and method == "POST":
-            self.ref = body["sha"]
-            return {}
-        if path == f"git/refs/heads/{self.branch}" and method == "DELETE":
-            self.ref = None
-            return None
-        if path == f"git/ref/heads/{self.branch}":
-            return {"object": {"sha": self.ref}}
-        if path == f"git/commits/{self.base}":
-            return {"tree": {"sha": "c" * 40}}
-        if path == f"git/commits/{self.head}":
-            return {"author": self.author, "parents": [{"sha": self.base}]}
-        if path == "git/trees" and method == "POST":
-            assert body["tree"] == [{"path": pin_follow.PIN_FILE, "mode": "100644", "type": "blob", "content": self.after}]
-            return {"sha": "d" * 40}
-        if path == "git/commits" and method == "POST":
-            return {"sha": self.head}
-        if path == f"compare/{self.base}...{self.head}":
-            return {"files": [{"filename": name, "status": status} for name, status in self.files]}
-        if path.startswith(f"contents/{pin_follow.PIN_FILE}?ref="):
-            return {"content": base64.b64encode((self.before if path.endswith(self.base) else self.after).encode()).decode()}
-        if path.startswith("actions/workflows/check.yml/runs?"):
-            assert self.head in path and "event=workflow_dispatch" in path
-            return {"workflow_runs": self.runs}
-        raise AssertionError((method, path))
-
-    def propose(self):
-        with (mock.patch.object(pin_follow, "api", side_effect=self.github),
-              mock.patch.object(pin_follow.subprocess, "run") as run,
-              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
-            pin_follow.create_proposal(self.name, self.tag, self.after, self.base)
-            return run
-
-    def test_create_proposal_dispatches_required_workflow_at_exact_branch(self):
-        run = self.propose()
-        self.assertEqual(self.ref, self.head)
-        self.assertEqual(self.pr["head"]["sha"], self.head)
-        run.assert_called_once_with(["gh", "workflow", "run", "check.yml", "--ref", self.branch,
-                                     "--repo", "github.com/ModAVD/ModAVD"], check=True, timeout=90)
-
-    def test_failed_pr_removes_only_new_branch_and_reports_settings(self):
-        self.fail_pr = True
-        with self.assertRaisesRegex(RuntimeError, "Allow GitHub Actions to create and approve pull requests"):
-            self.propose()
-        self.assertIn(("DELETE", f"git/refs/heads/{self.branch}"), self.actions)
-        self.assertIsNone(self.ref)
-
-    def test_reopens_verified_residual_branch_without_rewriting(self):
-        self.ref = self.head
-        self.propose().assert_called_once()
-        self.assertIn(("POST", "pulls"), self.actions)
-        self.assertNotIn(("POST", "git/refs"), self.actions)
-        self.assertEqual(self.ref, self.head)
-
-    def test_closed_unmerged_proposal_with_deleted_or_recreated_branch_is_respected(self):
-        for ref, filtered, empty in ((None, True, None), (None, False, None),
-                                     (self.head, True, ""), (self.head, False, "")):
-            with self.subTest(remaining_branch=ref, found_by_head_filter=filtered, merged_at=empty):
-                self.actions.clear()
-                self.ref = ref
-                # The old commit is irrelevant: matching a rejected pin/ref is enough.
-                prior = [self.historical_pr(head_sha="e" * 40, merged_at=empty)]
-                self.closed = prior if filtered else []
-                self.closed_main = [] if filtered else prior
-                self.propose().assert_not_called()
-                self.assertTrue(all(method == "GET" and path.startswith("pulls?state=closed")
-                                    for method, path in self.actions))
-                self.assertEqual(len(self.actions), 1 if filtered else 2)
-                self.assertEqual(self.ref, ref)
-
-    def test_merged_or_unrelated_closed_pr_does_not_veto_residual_branch(self):
-        for closed in (
-                self.historical_pr(merged_at="2026-01-01T00:00:00Z"),
-                self.historical_pr(head_ref="pin/other-v9.9.9"),
-                self.historical_pr(head_repo="another-owner/ModAVD"),
-                self.historical_pr(head_owner="another-owner"),
-                self.historical_pr(base_ref="release/1.0"),
-                self.historical_pr(base_repo="other-base/ModAVD"),
-                self.historical_pr(state="open")):
-            with self.subTest(closed=closed):
-                self.ref = self.head
-                self.pr = None
-                self.actions.clear()
-                self.closed = [closed]
-                self.closed_main = [closed]
-                self.propose().assert_called_once()
-                self.assertIn(("POST", "pulls"), self.actions)
-
-    def test_does_not_use_unrelated_residual_branch(self):
-        self.ref = self.head
-        self.files.append(("other.txt", "modified"))
-        self.propose().assert_not_called()
-        self.assertNotIn(("POST", "pulls"), self.actions)
-        self.assertEqual(self.ref, self.head)
-
-    def test_existing_pr_skips_duplicate_and_recovers_missing_dispatch(self):
-        self.ref = self.head
-        self.pr = {"head": {"sha": self.head}}
-        self.propose().assert_called_once()
-        self.runs = [{"head_sha": self.head}]
-        self.propose().assert_not_called()
-        self.assertNotIn(("POST", "pulls"), self.actions)
-        self.assertTrue(any("state=closed" in path for _, path in self.actions))
-
-    def test_prior_decline_also_prevents_dispatch_of_an_already_open_duplicate(self):
-        self.ref = self.head
-        self.pr = {"head": {"sha": self.head}}
-        self.closed_main = [self.historical_pr(head_sha="e" * 40)]
-        self.propose().assert_not_called()
-        self.assertTrue(all(method == "GET" and path.startswith("pulls?state=closed") for method, path in self.actions))
-
-    def test_ref_change_never_dispatches_against_wrong_head(self):
-        self.ref = "f" * 40
-        self.pr = {"head": {"sha": self.head}}
-        with self.assertRaisesRegex(RuntimeError, "branch moved"):
-            self.propose()
-        self.assertNotIn(("POST", "pulls"), self.actions)
-
-    def test_proposal_error_does_not_stop_later_components(self):
-        releases = [{"tag_name": self.tag}]
-        with (mock.patch.object(sys, "argv", ["pin_follow.py", "--apply"]),
-              mock.patch.object(pin_follow.subprocess, "run", return_value=SimpleNamespace(stdout=self.base)),
-              mock.patch.object(pin_follow, "api", return_value=releases),
-              mock.patch.object(pin_follow, "create_proposal", side_effect=[RuntimeError("first PR failed")] + [None] * 8) as propose,
-              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(pin_follow.main(), 1)
-            self.assertGreater(propose.call_count, 1)
-            self.assertIn("first PR failed", errors.getvalue())
 
 
 if __name__ == "__main__":

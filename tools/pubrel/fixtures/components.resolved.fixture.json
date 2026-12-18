@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "components": {
+    "manager": {
+      "repo": "ModAVD/ModAVDManager",
+      "tag": "v1.0.0",
+      "commit": "1111111111111111111111111111111111111111"
+    },
+    "extras": {
+      "repo": "ModAVD/ModAVDExtras",
+      "tag": "v1.0.0",
+      "commit": "2222222222222222222222222222222222222222"
+    },
+    "ime": {
+      "repo": "ModAVD/ModAVDHostIME",
+      "tag": "v1.1.0",
+      "commit": "3333333333333333333333333333333333333333"
+    },
+    "kernelsu": {
+      "repo": "ModAVD/ModAVDKernelSU",
+      "tag": "v1.0.0",
+      "commit": "4444444444444444444444444444444444444444"
+    },
+    "launcher": {
+      "repo": "ModAVD/ModAVDLauncher",
+      "tag": "v1.7.8",
+      "commit": "5555555555555555555555555555555555555555"
+    },
+    "bridge": {
+      "repo": "ModAVD/ModAVDBridge",
+      "tag": "v1.0.0",
+      "commit": "6666666666666666666666666666666666666666"
+    },
+    "installerx": {
+      "repo": "ModAVD/ModAVDInstallerX",
+      "tag": "26.09",
+      "commit": "7777777777777777777777777777777777777777"
+    },
+    "community_nuxtui": {
+      "repo": "ModAVD/ModAVD-NuxtUI",
+      "tag": "v0.45.0-nuxtui.3",
+      "commit": "8888888888888888888888888888888888888888"
+    },
+    "community_flutter": {
+      "repo": "ModAVD/ModAVD-FlutterUI",
+      "tag": "v0.54.0-flutterui.2",
+      "commit": "9999999999999999999999999999999999999999"
+    }
+  },
+  "sources": {
+    "classic": "v0.53.0"
+  },
+  "version": "1.0.0"
+}

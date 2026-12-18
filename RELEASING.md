@@ -2,11 +2,11 @@
 
 **简体中文** | [English](RELEASING.en.md)
 
-整包只组装，不编译、签名或发布组件。管理器单独发布，但版本号必须与整包一致：先用 `release-component.ps1 -Repo ModAVDManager -Version <X.Y.Z>` 发管理器。截图库、输入法、KernelSU 模块、桌面和执行桥仍独立编号。组件有新增或移除进第二位，只有修复或变更进第三位，第一位只在维护者要求时调整。各仓库核过自己的 CI 再从 main 触发其 `release.yml`；主仓的钉值 PR 不代发组件。
+整包只组装，不编译、签名或发布组件。管理器单独发布，但版本号必须与整包一致：先用 `release-component.ps1 -Repo ModAVDManager -Version <X.Y.Z>` 发管理器。截图库、输入法、KernelSU 模块、桌面和执行桥仍独立编号。组件有新增或移除进第二位，只有修复或变更进第三位，第一位只在维护者要求时调整。各仓库核过自己的 CI 再从 main 触发其 `release.yml`，与整包发版分开。
 
-## 先钉组件，再准备构建输入
+## 准备组件和构建输入
 
-1. 核对 [组件钉值表](tools/pubrel/config/components.json) 的仓库和 tag，并确认各 tag 下所需的正式 Release 附件和源码都已发布。桌面、输入法核正式签名，InstallerX 镜像要有对应源码。不能用分支头、本机重编件或自动换成最新 Release 代替。
+1. 确认组件已有可用的正式 Release。桌面、输入法核正式签名，InstallerX 镜像要有对应源码。链首选择最新 Release；要暂缓某个组件，在 [组件配置](tools/pubrel/config/components.json) 给它写 `tag`。不以分支头或本机重编件代替附件。
 2. 核对经典 SDK、新引擎和独立窗口的成品、源码锁与本版选中的补丁组。仅新引擎包须用正式双引擎整包作为 `-MinUpdater`，并给出共享运行库和源码的正式供体。沿用经典引擎时记录钉住的旧源码 tag，不再重打经典 tag。
 3. 配置源码基准、构建源码、回放副本、输出目录、Python、7-Zip 和本机隐私规则。组件和许可证不再需要本机私有目录；许可证文本在 `package/LICENSES/`。参考[组包工具说明](tools/pubrel/README.md)。
 
@@ -16,14 +16,14 @@
 
 | 阶段 | 做什么 |
 | --- | --- |
-| `changelog` | 汇总本仓说明，组件按上一版整包钉值与本版钉值比较。核 `-Hold`、`-Unhold`、`-KeepIncoming`。 |
-| `package` | 拉取固定附件，校验组装清单、来源、许可证、ZIP 及隐私。 |
+| `changelog` | 写入或复用工作目录的 `components.resolved.json`，按两次实际选版汇总组件更新。核 `-Hold`、`-Unhold`、`-KeepIncoming`。 |
+| `package` | 拉取本轮解析结果指定的附件，校验组装清单、来源、许可证、ZIP 及隐私。 |
 | `replay` | 回放本版重编的源码，与构建逐提交对照。沿用的经典源码只核旧 tag。 |
 | `issues` | 修复 PR 的合并提交须是本版选中组件 tag 的祖先。未进包的修复保留 pending。 |
-| `release-commit` | 写发版文件和源码清单，补完 BASE.md 里的待填内容。 |
+| `release-commit` | 写发版文件、源码清单和 `release/<版本>.components.json`，补完 BASE.md 里的待填内容。 |
 | `pr` | 推 fork、开主仓发版 PR，输出维护者发布计划。 |
 
-`-Until` 停在指定阶段。改好错误后原样续跑；钉值或其他输入变了就重打。离线试组装用 `-ComponentsDir`；`-DryRun` 不写远端，但不是自动断网，详见工具说明。
+`-Until` 停在指定阶段。改好错误后原样续跑；组件选择默认不变；用 `-RefreshComponents` 才重新选版，改变的组包输入须重打并回归。离线试组装用 `-ComponentsDir`；`-DryRun` 不写远端，但不是自动断网，详见工具说明。
 
 ## 合并、回归和发布
 

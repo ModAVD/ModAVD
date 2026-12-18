@@ -1,11 +1,11 @@
 #requires -Version 7.3
 <#
-release-chain.ps1：按独立组件的固定 Release 组装整包，准备 ModAVD 发版 PR；不发 Release。
+release-chain.ps1：按本轮解析出的组件 Release 组装整包，准备 ModAVD 发版 PR；不发 Release。
 
   -Until changelog / package / replay / issues / release-commit / pr。
   -ComponentsDir 使用已准备的离线组件附件和源码。-DryRun 不写远端；要全程离线，
   同时给 -NoFetch、-ComponentsDir 和本地回放仓库副本。Next-only 仍核官方过渡版。
-  续跑时校验固定表、工具、构建输入和候选包；不会编译组件、改组件版本或发组件。
+  续跑时复用本轮组件解析结果，并校验工具、构建输入和候选包；不会编译组件、改组件版本或发组件。
 #>
 [CmdletBinding()]
 param(
@@ -20,6 +20,8 @@ param(
     [string]$Repository,
     [string]$ComponentsDir,
     [string]$ComponentCache,
+    [string]$ResolvedComponents, # an existing resolution to import into this version's work directory
+    [switch]$RefreshComponents, # deliberate opt-in to fetching a new set of online component versions
     # local replay of the three source repositories (local config SrcRoot)
     [string]$SrcRoot,
     # the new engine's build source tree (local config NextSrc): goldfish under hardware\generic\goldfish, QEMU 11 under third_party\qemu;
@@ -402,10 +404,31 @@ if ($ComponentsDir -and (Test-Inside $ComponentsDir @($Output))) {
 if ($ComponentCache -and (Test-Inside $ComponentCache @($Repository, $Wt, $Output))) {
     Stop-Chain 'The component cache cannot be in a release checkout or owned package output'
 }
+$ComponentSelection = Join-Path $WorkRoot 'components.resolved.json'
+if ($RefreshComponents -and ($ResolvedComponents -or $ComponentsDir -or $NoFetch)) {
+    Stop-Chain '-RefreshComponents requires online resolution and no supplied component table'
+}
 $componentOptions = @(if ($ComponentsDir) { '-ComponentsDir', $ComponentsDir } else { '-ComponentCache', $ComponentCache })
+$componentOptions += @('-ResolvedComponents', $ComponentSelection)
 $log = Join-Path $WorkRoot "logs\chain-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
 Start-Transcript -LiteralPath $log -UseMinimalHeader | Out-Null
 Write-Host "ModAVD $Version（构建 $BuildFull，发版分支 $ReleaseBranch）；工作目录 $WorkRoot$(if ($DryRun) { '；试跑：什么都不离开本机' })"
+
+function Initialize-ReleaseComponents([string]$ToolPath) {
+    $selectArgs = @('resolve-components', '--version', $Version, '--repository', $Wt, '--output', $ComponentSelection)
+    if ($ResolvedComponents) { $selectArgs += @('--resolved-components', $ResolvedComponents) }
+    if ($ComponentsDir) { $selectArgs += @('--components-dir', $ComponentsDir) }
+    if ($NoFetch) { $selectArgs += '--offline-components' }
+    if ($RefreshComponents) { $selectArgs += '--refresh-components' }
+    & $Python -I -X utf8 $ToolPath @selectArgs
+    if ($LASTEXITCODE) { Stop-Chain '无法解析本版组件 Release；现有解析表不会被失败的刷新替换' }
+}
+function Read-ReleaseComponents {
+    if ($ComponentSelectionSha -and (Sha $ComponentSelection) -cne $ComponentSelectionSha) {
+        Stop-Chain '本轮组件解析表在发版链运行期间被改动；核对后重跑'
+    }
+    Get-Content -LiteralPath $ComponentSelection -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+}
 
 function Get-Fork([string]$repo) {
     $origin = Invoke-Git $repo remote get-url origin
@@ -626,7 +649,7 @@ function Get-PackageFingerprint {
         $in['emulator'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($tree)))
     }
     $in['private-rules'] = Sha $PrivateRules
-    $in['component-pins'] = Sha (Join-Path $Wt 'tools/pubrel/config/components.json')
+    $in['component-resolution'] = Sha $ComponentSelection
     # Offline fixture inputs are not immutable Release objects. Reuse must also bind their bytes.
     if ($ComponentsDir) { $in['offline-components'] = Get-TreeHash $ComponentsDir }
     $in['no-next-bridge'] = [bool]$NoNextBridge
@@ -881,9 +904,9 @@ function Invoke-Replay {
         $dir = $dirs[$repoPath].dir
         $s = $series | Where-Object dir -eq $dir | Select-Object -First 1
         if (-not $s) { Stop-Chain "$Output\patches\series.json 里没有 $dir" }
-        $frozen = (Get-Content -LiteralPath (Join-Path $Wt 'tools/pubrel/config/components.json') -Raw -Encoding utf8 | ConvertFrom-Json).sources.classic
+        $frozen = (Read-ReleaseComponents).sources.classic
         if ($frozen -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
-            Stop-Chain 'components.json sources.classic must be an existing tag'
+            Stop-Chain 'Resolved components sources.classic must be an existing tag'
         }
         if ($frozen.Substring(1) -ceq $BuildFull) {
             $r = Join-Path $SrcRoot $name
@@ -1321,10 +1344,9 @@ function Find-Issues([object[]]$sources) {
     if ($override.Count) { Note "按 $IssuesFile 的：$(($override.Keys | Sort-Object | ForEach-Object { "#$_" }) -join '、')" }
     $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
     $patchText = Get-IssuePatchText $sources $prevSeries
-    $pinFile = Join-Path $Wt 'tools/pubrel/config/components.json'
     $tags = @{}
-    foreach ($pin in (Get-Content -LiteralPath $pinFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable).components.Values) {
-        $tags[$pin.repo] = $pin.tag
+    foreach ($pin in (Read-ReleaseComponents).components.Values) {
+        if ($pin.repo -notin @('ModAVD/ModAVDInstallerX', 'ModAVD/ModAVD-NuxtUI', 'ModAVD/ModAVD-FlutterUI')) { $tags[$pin.repo] = $pin.commit }
     }
     $prFiles = @{}
     $out = @(); $missing = @()
@@ -1347,10 +1369,10 @@ function Find-Issues([object[]]$sources) {
                     } elseif ($pr -and -not $pr.only_notes) {
                         if ($tags.ContainsKey($repo)) {
                             if ($pr.merge -notmatch '^[0-9a-f]{40}$') { Stop-Chain "$ref 缺少合并提交" }
-                            $selectedTag = $tags[$repo]
-                            $status = Invoke-GhRead api "repos/$repo/compare/$($pr.merge)...$($selectedTag)?per_page=1" --jq .status
+                            $selectedCommit = $tags[$repo]
+                            $status = Invoke-GhRead api "repos/$repo/compare/$($pr.merge)...$($selectedCommit)?per_page=1" --jq .status
                             if ($status -cnotin @('ahead', 'identical')) {
-                                $unshipped += "$ref 不在 $selectedTag"
+                                $unshipped += "$ref 不在本版组件提交 $selectedCommit"
                                 return
                             }
                         }
@@ -1368,7 +1390,7 @@ function Find-Issues([object[]]$sources) {
         }
         if ($unshipped) {
             $reason = $unshipped -join '；'
-            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = "$reason；保留到组件钉值更新。" }
+            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = "$reason；保留到含修复的组件版本发出。" }
             Note "#$n（hold）：$reason"; continue
         }
         if ($prs) { $out += , @{ Issue = $n; Prs = $prs; Kind = $kind; Note = '' }; Note "#$n：$($prs -join '、')（$kind）"; continue }
@@ -1389,8 +1411,10 @@ function Write-Plan([object[]]$sources, [object[]]$issues) {
     $snap = Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json
     $own = $snap.own
     $pr = $State.pr
-    $pinsPath = Join-Path $Wt 'tools/pubrel/config/components.json'
-    $pinned = (Get-Content -LiteralPath $pinsPath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable).components
+    $pinned = (Read-ReleaseComponents).components
+    if ($snap.component_resolution_sha256 -and $snap.component_resolution_sha256 -cne (Sha $ComponentSelection)) {
+        Stop-Chain '发布清单的组件解析表与组包快照不一致'
+    }
     $tags = @(foreach ($name in ($pinned.Keys | Sort-Object)) { "$name = $(Q $pinned[$name].tag)" })
     $lines = @('@{',
         "    # ModAVD $Version 的发布清单：tools\pubrel\release-chain.ps1 生成（$((Get-Date).ToString('yyyy-MM-dd HH:mm'))），再跑会重写",
@@ -1470,6 +1494,8 @@ function Write-ReleaseCommits {
             @('source\SHA256SUMS.txt', "$Version.sources.SHA256SUMS.txt"))) {
         Copy-Item -LiteralPath (Join-Path $Output $pair[0]) -Destination (Join-Path $Wt "release\$($pair[1])") -Force
     }
+    Read-ReleaseComponents | Out-Null
+    Copy-Item -LiteralPath $ComponentSelection -Destination (Join-Path $Wt "release\$Version.components.json") -Force
     & $PwshExe -NoProfile -File (Join-Path $Wt 'tools\pubrel\release-pr.ps1') -PlanFile $PlanPath -Repository $Wt -Python $Python
     if ($LASTEXITCODE) { Stop-Chain "release-pr.ps1 返回 $LASTEXITCODE" }
     $ph = @(Select-String -LiteralPath $baseMd -SimpleMatch $Placeholder)
@@ -1671,6 +1697,8 @@ try {
             Stop-Chain "$Wt 在汇总前有未核对的改动，核对后再跑；如果只是 release.ps1 留下的 manifests/、incoming/ 中途产物，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming 还原"
         }
     }
+    Initialize-ReleaseComponents $wtTool
+    $ComponentSelectionSha = Sha $ComponentSelection
     if ($NextOnly) { $KeepIncoming = @(Resolve-NextOnlyIncomingHolds $KeepIncoming) }
     $ccl = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\collect-changelog.ps1'), '-Build', $Build, '-Version', $Version, '-Repository', $Wt,
         '-Python', $Python) + $componentOptions
@@ -1711,13 +1739,14 @@ try {
             $pk.data.worktree = $key
         }
         Ok "提交 $(Invoke-Git $Wt rev-parse --short=12 HEAD)：发版准备：$Version 更新内容汇总"
-    } else { Ok '更新内容和钉值都没变' }
+    } else { Ok '更新内容没变' }
     Done 'changelog'
     if ($Until -eq 'changelog') { return }
 
     # ================= 2. package
     $script:CurrentStage = 'package'
     Step '2. 打包（release.ps1）'
+    Read-ReleaseComponents | Out-Null
     $fp = Get-PackageFingerprint
     $pk = $State.stages['package']
     $have = Test-PackageReuse $pk $fp

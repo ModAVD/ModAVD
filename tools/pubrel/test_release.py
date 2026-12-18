@@ -4137,8 +4137,12 @@ if (-not $stage) { throw 'No release Step 4' }
         env = os.environ | {"MODAVD_TOOLS_CONFIG": str(cfg), "GIT_ALLOW_PROTOCOL": "file"}
         cache = root / "pinned"
         empty = root / "empty-source"
-        selected = release.pins.load_pins()["components"]
+        selection = release.load(HERE / "fixtures/components.resolved.fixture.json")
+        selected = selection["components"]
         self.commit_files(empty, {"README.md": b"empty component changelog fixture"})
+        for rec in selected.values():
+            rec["commit"] = release.git(empty, "rev-parse", "HEAD")
+        release.save(cache / release.pins.RESOLVED_NAME, selection)
         for tag in {rec["tag"] for rec in selected.values()}:
             release.git(empty, "tag", tag)
         for name, rec in selected.items():
@@ -4697,13 +4701,16 @@ if (-not $stage) { throw 'No release Step 4' }
                               "Double-click the tray icon to hide or show the manager (#188)"],
                       "Changed": ["An instance without a name shows as emu-N (#5)"],
                       "Fixed": ["Starting no longer hangs after raising the resolution (ModAVD/ModAVDManager#168)"]}
+        component_updates = {"manager": {"from": "v0.41.0", "to": "v0.41.1",
+                                         "items": {"新增": [1], "变更": [0], "修复": [0]}}}
         self.assertEqual(release.load(log), [{"version": "v0.41.1", "build": 41, "min_automas": "5.7.0", "changes": changes,
-                                              "changes_en": changes_en}, old])
+                                              "changes_en": changes_en, "component_updates": component_updates}, old])
         self.assertEqual(list(release.load(log)[0]["changes"]), ["新增", "变更", "修复"])
         self.assertEqual(list(release.load(log)[0]["changes_en"]), ["New", "Changed", "Fixed"])
         self.assertIn("ModAVDManager since v0.41.0: 3 new changelog.d files, 2 commits without one\n    补上英文 (#172)", said)
         self.assertIn("- 没起名的实例显示 emu-N", said)
-        self.assertIn("### Changed\n\n- An instance without a name shows as emu-N (#5)", said)
+        self.assertIn("## Component updates\n\n- **Manager v0.41.0 → v0.41.1**", said)
+        self.assertIn("  - An instance without a name shows as emu-N (#5)", said)
         # collecting again replaces the entry; the hand-written 说明 (with its English) and the AUTO-MAS version stay
         # unless given anew
         with self.assertRaisesRegex(ValueError, "each --note needs its English --note-en"):
@@ -5926,7 +5933,7 @@ Invoke-Git $Wt add -- tools/example
         release.save(manifest, descriptor)
         (fixture / "tools/pubrel/config/components.json").write_bytes(release.pins.PIN_PATH.read_bytes())
         (fixture / "tools/pubrel/collect-changelog.ps1").write_text(
-            "param([string]$Build, [string]$Version, [string]$Repository, [string]$Python, [string]$ComponentsDir, [string]$ComponentCache)\n"
+            "param([string]$Build, [string]$Version, [string]$Repository, [string]$Python, [string]$ComponentsDir, [string]$ComponentCache, [string]$ResolvedComponents)\n"
             "[IO.File]::WriteAllText($env:MODAVD_TEST_COMPONENT_SENTINEL, 'entered changelog')\n", encoding="utf-8")
         # Blank folders are not tracked: add a small stand-in to keep each patch group present.
         for record in lock["projects"]:
@@ -5938,6 +5945,8 @@ Invoke-Git $Wt add -- tools/example
             {"version": previous_tag, "build": "0.53.0", "min_automas": None,
              "changes": {"修复": ["Previous fixture release"]}},
         ])
+        component_selection = root / release.pins.RESOLVED_NAME
+        release.save(component_selection, release.load(HERE / "fixtures/components.resolved.fixture.json"))
         files = {p.relative_to(fixture).as_posix(): p.read_bytes() for p in fixture.rglob("*") if p.is_file()}
         files[".gitignore"] = b"__pycache__/\n"
         engine, next_meta = root / "engine.zip", root / "next.json"
@@ -5996,7 +6005,7 @@ Invoke-Git $Wt add -- tools/example
                     "-MajorReason", "fixture major release", "-Repository", str(repo),
                     "-WorkRoot", str(work), "-Python", sys.executable,
                     "-NoFetch", "-DryRun", "-Until", "changelog", "-Sdk", str(root), "-NextSrc", str(next_src),
-                    "-NextEngine", str(engine), "-NextEngineManifest", str(next_meta),
+                    "-ResolvedComponents", str(component_selection), "-NextEngine", str(engine), "-NextEngineManifest", str(next_meta),
                     "-WindowArchive", str(archive), "-WindowManifest", str(manifest), "-WindowSource", str(source))
                 code, out = self.run_script(root, env, exe, *args)
                 self.assertIn(squash(expected), out, out)

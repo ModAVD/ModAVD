@@ -262,8 +262,11 @@ def resolve_main_commit(gh, repo, number, merged, merged_at):
     return "", f"{repo}#{number}：{why}"
 
 
-def component_tags(gh, data):
-    """{repository name: (tag, commit or '')} of the components this release ships (issues.json manager, components)."""
+def component_tags(gh, data, resolution=None):
+    """Use the package's recorded tag commit; keep the old issues.json reader for historical packages."""
+    if resolution is not None:
+        return {pins.REPOSITORIES[key]: (record["tag"], record["commit"])
+                for key, record in resolution["components"].items() if key not in pins.EXTERNAL_COMPONENTS}
     components = data.get("components", {})
     independent = "manager" in components
     if independent:
@@ -320,11 +323,11 @@ def check_pr(gh, key, release_commit, tags, notes, *, independent=False):
     return ""   # a tool repository: not shipped in the package, merged is enough
 
 
-def plan_issues(gh, repo, data, tag, release_commit, notes):
+def plan_issues(gh, repo, data, tag, release_commit, notes, *, resolution=None):
     """What to do with each issue now. action: close / comment / done (the release link is already in a comment and
     nothing else is left) / skip (why says why). label: 0-pending-release is still on it and is to be removed."""
     url = release_url(repo, tag)
-    tags = component_tags(gh, data)
+    tags = component_tags(gh, data, resolution)
     def fixing_refs(issue):
         return [key for key in issue["prs"] if PR_RE.fullmatch(key)[1] not in EXTERNAL_COMPONENT_REPOS]
 
@@ -408,6 +411,18 @@ def issue_table(plan):
     return rows
 
 
+def release_component_record(gh, repo, version, commit, issues):
+    path = f"release/{version}.components.json"
+    raw = gh.file_bytes(repo, path, commit)
+    if raw is None:
+        return None  # Releases prepared before component resolutions went into the release commit.
+    selection = pins.parse_resolved(json.loads(raw.decode("utf-8")), version)
+    tags = {key: rec["tag"] for key, rec in selection["components"].items()}
+    if issues is not None and (issues.get("components") != tags or issues["manager"] != version):
+        raise ValueError(f"{path} differs from the issue plan's component versions")
+    return selection
+
+
 def close_issues(gh, repo, tag, dry_run=False):
     """Returns (exit code, summary lines)."""
     m = re.fullmatch(r"v(" + VERSION_RE.pattern + r")", tag or "")
@@ -425,17 +440,18 @@ def close_issues(gh, repo, tag, dry_run=False):
         return 1, [f"{tag}（{commit[:12]}）上没有 release/{version}.issues.json：发版 PR 要带上它（tools/pubrel/release-pr.ps1 生成）"]
     try:
         data = load_issues(json.loads(raw.decode("utf-8")), version)
+        resolution = release_component_record(gh, repo, version, commit, data)
     except (ValueError, UnicodeDecodeError) as e:
-        return 1, [f"release/{version}.issues.json 不对：{e}"]
+        return 1, [f"release/{version}.issues.json 或组件记录不对：{e}"]
     notes = []
-    plan = plan_issues(gh, repo, data, tag, commit, notes)
+    plan = plan_issues(gh, repo, data, tag, commit, notes, resolution=resolution)
     lines = [f"## 关 issue：ModAVD {tag}", "", f"发版提交 `{commit}`，管理器 v{data['manager']}，发布页 {release_url(repo, tag)}", ""]
     lines += [f"- 注意：{md(n)}" for n in notes]
     lines += ["", "### 这次要做的", ""] + issue_table(plan)
     if dry_run:
         return 0, lines + ["", "（--dry-run：什么都没改）"]
     failures = apply_plan(gh, repo, plan, tag)
-    after = plan_issues(gh, repo, data, tag, commit, [])
+    after = plan_issues(gh, repo, data, tag, commit, [], resolution=resolution)
     left = [x for x in after if x["action"] in ("close", "comment") or x["label"]]
     skipped = [x for x in after if x["action"] == "skip"]
     lines += ["", "### 做完以后", ""] + issue_table(after)
@@ -506,6 +522,19 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset):
     if status not in ("ahead", "identical"):
         problems.append(f"发版提交 {commit[:12]} 不在 {branch} 上（{status}）")
     info.append(f"发版提交 `{commit}`（{branch} 的头 `{branch_head[:12]}`）")
+
+    try:
+        # Legacy releases have no component record and retain their original release check.
+        record = release_component_record(gh, repo, version, commit, None)
+        if record is not None:
+            raw_issues = gh.file_bytes(repo, f"release/{version}.issues.json", commit)
+            if raw_issues is None:
+                raise ValueError("missing issues.json for the component resolution")
+            issue_data = load_issues(json.loads(raw_issues.decode("utf-8")), version)
+            if issue_data.get("components") != {key: rec["tag"] for key, rec in record["components"].items()}:
+                raise ValueError("component resolution differs from issues.json")
+    except (ValueError, UnicodeDecodeError) as exc:
+        problems.append(f"发版组件记录不对：{exc}")
 
     # assets against release/<version>.SHA256SUMS.txt on that commit
     sums_bytes = gh.file_bytes(repo, f"release/{version}.SHA256SUMS.txt", commit)

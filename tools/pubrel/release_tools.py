@@ -754,7 +754,7 @@ def commits_without_fragment(repo, since, commit):
 
 
 def collect_changelog(path, version, number, changes, notes=None, min_automas=..., notes_en=None, *,
-                      min_updater=None, next_only=False):
+                      min_updater=None, next_only=False, component_updates=None):
     """Writes this version's entry of changelog.json from `changes` ({category: [(Chinese, English), ...]}) and returns
     it. An entry that is already there is replaced, except for its hand-written NOTE_CATEGORY items (unless `notes`
     and `notes_en` give new ones, one English for each Chinese) and its min_automas (unless given); a new entry goes
@@ -778,13 +778,19 @@ def collect_changelog(path, version, number, changes, notes=None, min_automas=..
     if kept:
         changes[NOTE_CATEGORY] = kept
     if not changes:
-        raise ValueError(f"Nothing to announce for {tag}: no new {checks.FRAGMENT_DIR} file anywhere; add an item with --note")
+        # Machine consumers require a non-empty version map. A real, component-only change can have no fragments
+        # (in particular, external projects), so record that limited fact rather than copying external notes.
+        if not any(row.get("status") != "unknown" for row in (component_updates or {}).values()):
+            raise ValueError(f"Nothing to announce for {tag}: no new {checks.FRAGMENT_DIR} file anywhere; add an item with --note")
+        changes[NOTE_CATEGORY] = [("本版只有组件更新", "This release only updates components")]
     if min_automas is ...:
         min_automas = old["min_automas"] if old else (entries[0]["min_automas"] if entries else None)
     order = [c for c in checks.CATEGORIES if c in changes]
     entry = {"version": tag, "build": number, "min_automas": min_automas,
              "changes": {c: [zh for zh, _ in changes[c]] for c in order},
              "changes_en": {CATEGORY_EN[c]: [en for _, en in changes[c]] for c in order}}
+    if component_updates:
+        entry["component_updates"] = component_updates
     if min_updater not in (None, "none"):
         entry["min_updater"] = min_updater
     if next_only:
@@ -801,44 +807,159 @@ def collect_changelog(path, version, number, changes, notes=None, min_automas=..
     return entry
 
 
+def resolve_components_command(args):
+    """Reuse a versioned resolution by default; replace it only after successful explicit refresh."""
+    version = public_version(args)
+    if not args.output:
+        raise ValueError("resolve-components needs --output <components.resolved.json>")
+    path = pins.check_path(args.output)
+    if args.refresh_components and (args.components_dir or args.resolved_components or args.offline_components):
+        raise ValueError("Cannot refresh components from the network with a supplied table or offline inputs")
+    if path.is_file() and not args.refresh_components:
+        data = pins.parse_resolved(pins.read_table(path), version)
+        if args.resolved_components and pins.component_resolution(args, version) != data:
+            raise ValueError(f"{path}: existing component resolution differs from --resolved-components; "
+                             "use the saved table or a fresh work directory")
+    elif args.resolved_components or args.components_dir:
+        data = pins.component_resolution(args, version)
+        pins.write_resolution(path, data)
+    else:
+        if args.offline_components:
+            raise ValueError("Offline component resolution needs a saved table or --components-dir")
+        policy = pins.load_pins(Path(args.repository) / "tools/pubrel/config/components.json" if args.repository else None)
+        data = pins.resolve(policy, version)
+        pins.write_resolution(path, data)
+    pins.report_overrides(data["components"])
+    print("Selected releases: " + ", ".join(f"{p['repo']} {p['tag']}" for p in data["components"].values()))
+
+
+def previous_component_records(repo, before_tag):
+    """Read the exact previous package record, not today's latest tags."""
+    if not before_tag:
+        return {}, False
+    def text_from_release(path):
+        location = f"{before_tag}:{path}"
+        if not git(repo, "ls-tree", before_tag, "--", path):
+            return None
+        return git(repo, "show", location)
+
+    def json_from_release(path):
+        text = text_from_release(path)
+        return json.loads(text) if text is not None else None
+
+    version = before_tag.removeprefix("v")
+    recorded = json_from_release(f"release/{version}.components.json")
+    if recorded is not None:
+        return pins.parse_resolved(recorded, version, partial=True)["components"], True
+    exact = {}
+    if historical := json_from_release("tools/pubrel/config/components.json"):
+        exact.update({name: row for name, row in pins.parse_pins(historical)["components"].items() if row.get("tag")})
+    if legacy := json_from_release(f"release/{version}.issues.json"):
+        for name, tag in {"manager": legacy.get("manager"), **legacy.get("components", {})}.items():
+            if name in pins.REPOSITORIES and tag is not None:
+                if name not in ("installerx", "community_nuxtui", "community_flutter") and not tag.startswith("v"):
+                    tag = "v" + tag
+                pins.tag_key(name, tag)
+                exact[name] = {"tag": tag}
+    if "launcher" not in exact and (launcher := json_from_release("tools/pubrel/config/launcher.json")):
+        tag, commit = "v" + launcher["version"], launcher["commit"]
+        pins.tag_key("launcher", tag)
+        if not pins.COMMIT.fullmatch(commit):
+            raise ValueError("Historical launcher.json does not record a commit")
+        exact["launcher"] = {"tag": tag, "commit": commit, "untagged": True}
+    if "installerx" not in exact:
+        old_tools = text_from_release("tools/pubrel/release_tools.py") or ""
+        old_install = re.search(r'(?ms)^INSTALLER_UPSTREAM\s*=\s*\{(.*?)^\}', old_tools)
+        old_tag = (re.search(r'(?m)^\s*"tag":\s*"([^"]+)"', old_install[1]) if old_install else None)
+        if old_tag:
+            pins.tag_key("installerx", old_tag[1])
+            exact["installerx"] = {"tag": old_tag[1]}
+    if "bridge" not in exact and git(repo, "ls-tree", before_tag, "--", "bridge", "prefetch"):
+        exact["bridge"] = {"status": "split"}
+    # Older asset indexes and announcement headers only establish versions they explicitly name.
+    assets = json_from_release(f"release/{version}.assets.json") or {}
+    text = text_from_release(f"release/{version}.md") or ""
+    heading = "\n".join(line for line in text.splitlines() if line.startswith(f"ModAVD {version},")
+                        or line.startswith(f"ModAVD {version}，")) + "\n" + text.split("\n", 1)[0]
+    verified = verified_legacy_component_versions(before_tag, assets)
+    for name, tag in (legacy_announcement_versions(assets, heading) | verified).items():
+        exact.setdefault(name, {"tag": tag})
+    return exact, False
+
+
+def verified_legacy_component_versions(before_tag, assets):
+    """First migration only: known bundled executables were matched by SHA-256 to their upstream release ZIP members."""
+    evidence = load(HERE / "config/legacy-component-bundles.json").get(before_tag)
+    if not evidence or assets.get(evidence["asset"], {}).get("sha256") != evidence["sha256"]:
+        return {}
+    return {name: row["tag"] for name, row in evidence["components"].items()}
+
+
+def legacy_announcement_versions(assets, heading):
+    versions = {}
+    if manager := re.search(r"(?:管理器|\bmanager)\s+v?([0-9]+\.[0-9]+\.[0-9]+)\b", heading):
+        versions["manager"] = "v" + manager[1]
+    for name, label, family, archive in (
+        ("community_nuxtui", "NuxtUI", "nuxtui", COMMUNITY_ZIP),
+        ("community_flutter", "FlutterUI", "flutterui", FLUTTER_ZIP),
+    ):
+        candidates = {"v" + match[1].removeprefix("v") for asset in assets
+                      if (match := archive.fullmatch(asset))}
+        candidates.update("v" + found for found in re.findall(
+            rf"(?i)\b{label}\s+v?([0-9]+\.[0-9]+\.[0-9]+(?:-{family}\.[0-9]+)?)\b", heading))
+        if len(candidates) == 1:
+            candidate = next(iter(candidates))
+            try:
+                pins.tag_key(name, candidate)
+            except ValueError:
+                continue
+            versions[name] = candidate
+    return versions
+
+
 def collect_sources(args, version, before_tag):
-    """Return each first-party component at its current and exact previous pins."""
+    """Return each component at its current commit and previous packaged version."""
     modavd = getattr(args, "repository", None) or str(REPO)
     sources = [("ModAVD", modavd, "HEAD", "", version, ...)]
-    table = pins.load_pins()
-    pins.require_manager_version(table, version)
-    records = pins.package_pins(table)
-    try:
-        old_text = git(modavd, "show", f"{before_tag}:tools/pubrel/config/components.json") if before_tag else None
-    except RuntimeError:
-        old_text = None
-    previous = pins.parse_pins(json.loads(old_text))["components"] if old_text else None
+    records = pins.component_resolution(args, version)["components"]
+    previous, recorded = previous_component_records(modavd, before_tag)
     root, offline = pins.input_root(args)
     if not offline:
         manager = records["manager"]
-        try:
-            published = pins.published_assets(manager["repo"], manager["tag"])
-            zip_name = pins.ARCHIVES["manager"].format(version=version)
-            if zip_name not in published:
-                raise ValueError(f"{manager['repo']} {manager['tag']} lacks {zip_name}")
-        except ValueError as exc:
-            raise ValueError(f"{exc}; {pins.manager_release_hint(version)}") from None
+        published = pins.published_assets(manager["repo"], manager["tag"])
+        zip_name = pins.ARCHIVES["manager"].format(version=version)
+        if zip_name not in published:
+            raise ValueError(f"{manager['repo']} {manager['tag']} lacks {zip_name}")
+    args._component_previous = {}
+    args._component_current = {name: pin["tag"] for name, pin in records.items()}
+    args._component_status = {}
     for name, pin in records.items():
-        if name in pins.EXTERNAL_COMPONENTS:
-            continue
-        repo, commit = pins.source_checkout(root, name, pin, offline=offline)
-        tag = pin["tag"]
-        if previous is not None:
-            since = previous[name]["tag"]
-        elif before_tag:
-            since = previous_legacy_component_pin(args, name, pin, repo)
-        else:
-            since = None
-        if since:
-            if pins.tag_key(name, since) > pins.tag_key(name, tag):
-                raise ValueError(f"{pin['repo']}: component pin went backwards ({since} -> {tag})")
-            component_tag_here(args, repo, pin["repo"], since)
-        sources.append((pins.REPOSITORIES[name], repo, commit, pin["repo"], tag.removeprefix("v"), since))
+        old = previous.get(name, {})
+        since = old.get("tag")
+        args._component_previous[name] = since
+        if status := old.get("status"):
+            args._component_status[name] = status
+        elif since and pins.tag_key(name, pin["tag"]) < pins.tag_key(name, since):
+            args._component_status[name] = "held_back"
+        elif not since and before_tag and not recorded:
+            args._component_status[name] = "unknown"
+            print(f"{pin['repo']}: previous packaged version could not be established from {before_tag}; "
+                  f"showing current {pin['tag']} only, without an assumed changelog range")
+        repo = commit = None
+        if name not in pins.EXTERNAL_COMPONENTS and args._component_status.get(name) not in ("held_back", "unknown"):
+            repo, commit = pins.source_checkout(root, name, pin, offline=offline)
+            if since and old.get("untagged"):
+                old_commit = old["commit"]
+                if not offline:
+                    git(repo, "fetch", "--no-tags", f"https://github.com/{pin['repo']}.git", old_commit)
+                if git(repo, "rev-parse", "--verify", f"{old_commit}^{{commit}}") != old_commit:
+                    raise ValueError(f"{pin['repo']}: missing historical launcher commit")
+                since = old_commit
+            elif since:
+                found = component_tag_here(args, repo, pin["repo"], since)
+                if old.get("commit") is not None and found != old["commit"]:
+                    raise ValueError(f"{pin['repo']}: prior package tag {since} no longer points at its recorded commit")
+        sources.append((pins.REPOSITORIES[name], repo, commit, pin["repo"], pin["tag"].removeprefix("v"), since))
     return sources
 
 
@@ -853,20 +974,9 @@ def component_tag_here(args, repo, github_repo, tag):
         return git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
 
 
-def previous_legacy_component_pin(args, name, pin, repo):
-    """A first migrated release may not have a previous pin table."""
-    if getattr(args, "components_dir", None):
-        tags = git(repo, "tag", "--list", "v0.*").splitlines()
-    else:
-        source = f"https://github.com/{pin['repo']}.git"
-        tags = [line.split("refs/tags/", 1)[1] for line in git(repo, "ls-remote", "--refs", "--tags", source, "v0.*").splitlines()]
-    old = [t for t in tags if re.fullmatch(r"v0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", t)]
-    return max(old, key=lambda t: pins.tag_key(name, t), default=None)
-
-
 def collect_command(args):
     """`changelog-collect`: this version's 更新内容 from the new changelog.d files of the ModAVD checkout and of the
-    component checkouts selected by components.json; --note adds a
+    component checkouts selected by the release resolution; --note adds a
     hand-written 说明 item (with its English --note-en), --min-automas sets the AUTO-MAS version.
     --hold leaves files out (changelog-held.json); files the previous release held by hand stay held until --unhold."""
     version = public_version(args)
@@ -874,7 +984,7 @@ def collect_command(args):
     held = load(held_path) if held_path.is_file() else {}
     tag = "v" + version
     previous = held.pop(tag, {})
-    repos = ["ModAVD", *(repo for name, repo in pins.REPOSITORIES.items() if name not in pins.EXTERNAL_COMPONENTS)]
+    repos = ["ModAVD", *pins.REPOSITORIES.values()]
 
     def parse(items, option):
         """{(repository, file name)} of --hold / --unhold items, 'none' aside."""
@@ -941,14 +1051,38 @@ def collect_command(args):
     holding = {k: holding[k] for k in sorted(holding)}
     automatic = set()
     keep = getattr(args, "keep_incoming", None) if "none" not in given else None
-    changes, seen = {}, {}
-    for name, repo, commit, prefix, released_as, previous_pin in collect_sources(args, version, before_tag):
+    changes, seen, updates = {}, {}, {}
+    sources = collect_sources(args, version, before_tag)
+    by_repo = {repo: name for name, repo in pins.REPOSITORIES.items()}
+    for name, repo, commit, prefix, released_as, previous_pin in sources:
         mine = {t: v[name] for t, v in held.items() if name in v} if name == "ModAVD" else {}
         if name != "ModAVD" and previous_pin and name in held.get(before_tag, {}):
             mine[previous_pin] = held[before_tag][name]
         if name in holding:
             mine[tag] = holding[name]
-        seen[name] = set(fragment_blobs(repo, git(repo, "rev-parse", "--verify", "--quiet", commit + "^{commit}")))
+        component = by_repo.get(name)
+        if repo is not None:
+            seen[name] = set(fragment_blobs(repo, git(repo, "rev-parse", "--verify", "--quiet", commit + "^{commit}")))
+        previous_component = getattr(args, "_component_previous", {}).get(component, previous_pin)
+        # Production sources come from checked tags. The older function interface uses versions without v.
+        selected = getattr(args, "_component_current", {}).get(component)
+        if component and selected is None:
+            selected = ("v" if component != "installerx" else "") + released_as
+        update = None
+        if component:
+            if previous_component == selected:
+                if any(repo_name == name for repo_name, _ in unhold):
+                    raise ValueError(f"{name}: cannot announce a held component note without a new selected version")
+                print(f"{name}: still {selected}; no component update")
+                continue
+            update = updates[component] = {"from": previous_component, "to": selected, "items": {}}
+            if status := getattr(args, "_component_status", {}).get(component):
+                update["status"] = status
+                if status == "held_back":
+                    print(f"WARNING: {name}: 暂缓在 {selected}（上一整包 {previous_component}）; "
+                          f"held at {selected} (previous bundle used {previous_component})")
+            if component in pins.EXTERNAL_COMPONENTS or repo is None:
+                continue
         items, since = new_fragments(repo, commit, prefix, released_as, mine, tag,
                                      keep_incoming=keep if name == "ModAVD" else (),
                                      hold_next_bridge=name == "ModAVD" and getattr(args, "no_next_bridge", False),
@@ -958,7 +1092,10 @@ def collect_command(args):
         if holding.get(name):
             print(f"{name}: held back for {tag} (changelog-held.json): " + ", ".join(holding[name]))
         for category, zh, en in items:
-            changes.setdefault(category, []).append((zh, en))
+            group = changes.setdefault(category, [])
+            if update is not None:
+                update["items"].setdefault(category, []).append(len(group))
+            group.append((zh, en))
         silent = commits_without_fragment(repo, since, commit)
         print(f"{name} since {since or 'the beginning'}: {len(items)} new {checks.FRAGMENT_DIR} files, "
               f"{len(silent)} commits without one" + "".join(f"\n    {subject}" for subject in silent[:30])
@@ -982,7 +1119,7 @@ def collect_command(args):
     known = ... if args.min_automas is None else (None if args.min_automas == "none" else args.min_automas)
     entry = collect_changelog(args.changelog, version, build_number(args.build), changes, args.note, known,
                               getattr(args, "note_en", None), min_updater=getattr(args, "min_updater", None),
-                              next_only=getattr(args, "next_only", False))
+                              next_only=getattr(args, "next_only", False), component_updates=updates)
     if automatic:
         holding[AUTO_HELD] = sorted(automatic)
     if unheld:
@@ -994,8 +1131,9 @@ def collect_command(args):
             save(held_path, {k: held[k] for k in sorted(held, key=checks.version_key, reverse=True)})
         elif held_path.is_file():
             held_path.unlink()
-    print(f"\n{Path(args.changelog).name}: v{version}\n\n{render_changes(entry['changes'])}\n\n"
-          f"{render_changes_en(entry['changes_en'])}")
+    primary, updates = render_release_changes(entry)
+    primary_en, updates_en = render_release_changes(entry, english=True)
+    print("\n\n".join(filter(None, (f"{Path(args.changelog).name}: v{version}", primary, updates, primary_en, updates_en))))
 
 
 def require_next_bridge_hold(args, entry):
@@ -1035,9 +1173,9 @@ def read_changelog(path, version, number):
         raise ValueError("changelog.json must be a list")
     seen = []
     for e in entries:
-        if not isinstance(e, dict) or set(e) - {"changes_en", *checks.UPDATER_FIELDS} != {"version", "build", "min_automas", "changes"}:
+        if not isinstance(e, dict) or set(e) - {"changes_en", "component_updates", *checks.UPDATER_FIELDS} != {"version", "build", "min_automas", "changes"}:
             raise ValueError(f"changelog entry needs exactly version/build/min_automas/changes "
-                             f"(optional changes_en/min_updater/next_only): {e}")
+                             f"(optional changes_en/component_updates/min_updater/next_only): {e}")
         key = checks.version_key(e["version"])
         if not checks.is_build(e["build"]):
             raise ValueError(f"changelog build must be a positive integer (Pkg.BuildId mas-N) or \"0.N.0\": {e['version']}")
@@ -1049,6 +1187,8 @@ def read_changelog(path, version, number):
         checks.check_changes({e["version"]: e["changes"]})
         if "changes_en" in e:
             check_changes_en(e)
+        if "component_updates" in e:
+            component_note_indexes(e)
     versions = [e["version"] for e in entries]
     if "v" + version not in versions:
         raise ValueError(f"changelog.json has no entry for v{version}")
@@ -1284,7 +1424,7 @@ def check_window_build(data, sdk, version, repo=None):
 
 def checked_sources(args):
     # Check before any attachment download; every other component is separately versioned.
-    pins.require_manager_version(pins.load_pins(), public_version(args))
+    pins.component_resolution(args, public_version(args))
     return public_sources(args)
 
 
@@ -1384,7 +1524,7 @@ def preflight(args):
     extra_texts = ", LGPL-3.0 / GPL-3.0 full texts"
     print(f"Preflight OK: v{version} ({pkg_build_id(number)}, Emulator {upstream}), changes, changelog, release notes ({budget}), snapshot, baseline hashes, "
           f"AGPL-3.0 full text{extra_texts}, "
-          "tag-pinned components, disk budget, output path; "
+          "resolved components, disk budget, output path; "
           f"{describe_sources(own)}")
 
 
@@ -1830,9 +1970,9 @@ def component_inputs(args):
     if getattr(args, "_component_inputs", None) is not None:
         return args._component_inputs
     root, offline = pins.input_root(args)
-    records = pins.package_pins(pins.load_pins())
+    records = pins.component_resolution(args, getattr(args, "version", None))["components"]
     assets, sources = {}, {}
-    for name in ("manager", "extras", "ime", "launcher", "bridge", "kernelsu", "community_nuxtui", "community_flutter"):
+    for name in ("manager", "extras", "ime", "launcher", "bridge", "kernelsu", "community_nuxtui", "community_flutter", "installerx"):
         sources[name] = pins.source_checkout(root, name, records[name], offline=offline)
 
     manager, commit = sources["manager"]
@@ -1873,7 +2013,7 @@ def fetch_components(args):
         repo, commit = sources["manager"]
         for record in next_ksu_profile(repo, commit)["files"].values():
             ksu_input(args, record)
-    print("Pinned component attachments and tagged sources are available")
+    print("Resolved component attachments and exact tagged sources are available")
 
 
 def describe_sources(own):
@@ -3069,6 +3209,11 @@ def assemble(args):
         copy(dest / "LICENSES" / name0, dest / "sdk/emulator" / name0)
     check_bundled_bridge(dest, own)
     data["components"] = component_manifest(dest, own, records, next_only=next_only)
+    resolution = getattr(args, "resolved_components", None)
+    if not resolution and getattr(args, "components_dir", None):
+        resolution = Path(args.components_dir) / pins.RESOLVED_NAME
+    if resolution:
+        data["component_resolution_sha256"] = sha(resolution)
     save(out / "snapshot.json", data)
     write_manifest(dest, data)
     print(f"Assembled {sum(p.is_file() for p in dest.rglob('*'))} files including {MANIFEST}; excluded {len(removed)}; "
@@ -4911,6 +5056,87 @@ def render_changes_en(changes_en):
     return "\n\n".join(blocks)
 
 
+COMPONENT_LABELS = {
+    "manager": ("管理器", "Manager"), "extras": ("截图库", "Capture library"),
+    "ime": ("宿主输入法", "Host input method"), "launcher": ("应用列表桌面", "App list launcher"),
+    "kernelsu": ("KernelSU 模块", "KernelSU modules"), "bridge": ("执行桥", "Execution bridge"),
+    "installerx": ("InstallerX-Revived", "InstallerX-Revived"),
+    "community_nuxtui": ("社区 NuxtUI", "Community NuxtUI"),
+    "community_flutter": ("社区 FlutterUI", "Community FlutterUI"),
+}
+
+
+def component_note_indexes(entry):
+    updates = entry.get("component_updates", {})
+    if not isinstance(updates, dict) or set(updates) - set(COMPONENT_LABELS):
+        raise ValueError("Invalid component_updates names")
+    claimed = {}
+    for name, update in updates.items():
+        if (not isinstance(update, dict) or set(update) - {"status"} != {"from", "to", "items"}
+                or not isinstance(update["items"], dict)):
+            raise ValueError(f"{name}: invalid component update fields")
+        status = update.get("status")
+        if "status" in update and (status not in ("split", "unknown", "held_back")
+                or (status == "held_back") != (update["from"] is not None)
+                or (status == "split" and name != "bridge")
+                or (status in ("unknown", "held_back") and update["items"])):
+            raise ValueError(f"{name}: invalid component update status")
+        pins.tag_key(name, update["to"])
+        if update["from"] is not None:
+            pins.tag_key(name, update["from"])
+            if update["from"] == update["to"]:
+                raise ValueError(f"{name}: unchanged component in announcement")
+        for category, positions in update["items"].items():
+            length = len(entry["changes"].get(category, []))
+            used = claimed.setdefault(category, set())
+            if not isinstance(positions, list):
+                raise ValueError(f"{name}: invalid component note indexes")
+            for pos in positions:
+                if type(pos) is not int or pos < 0 or pos >= length or pos in used:
+                    raise ValueError(f"{name}: component note index is duplicate or outside the changelog")
+                used.add(pos)
+    if updates and "changes_en" not in entry:
+        raise ValueError("Component updates need bilingual release notes")
+    return claimed
+
+
+def render_release_changes(entry, english=False):
+    """Group component fragments for people; the machine comment still consumes every original item."""
+    hidden = component_note_indexes(entry)
+    get = (lambda c: entry["changes_en"][CATEGORY_EN[c]]) if english else entry["changes"].__getitem__
+    product = {}
+    for category in entry["changes"]:
+        remaining = [item for index, item in enumerate(get(category)) if index not in hidden.get(category, ())]
+        if remaining:
+            product[CATEGORY_EN[category] if english else category] = remaining
+    blocks = []
+    for name, update in entry.get("component_updates", {}).items():
+        label = COMPONENT_LABELS[name][int(english)]
+        current, previous, status = update["to"], update["from"], update.get("status")
+        if status == "split":
+            version = (f"split from ModAVD, first standalone release {current}" if english
+                       else f"从主仓拆出，首个独立版本 {current}")
+        elif status == "unknown":
+            version = current
+        elif status == "held_back":
+            version = (f"held at {current} (previous bundle: {previous})" if english
+                       else f"暂缓在 {current}（上一整包：{previous}）")
+        elif previous:
+            version = f"{previous} → {current}"
+        else:
+            version = f"New: {current}" if english else f"新增 {current}"
+        url = f"https://github.com/ModAVD/{pins.REPOSITORIES[name]}/releases/tag/{update['to']}"
+        blocks.append(f"- **{label} {version}** · [Release]({url})")
+        for category in checks.CATEGORIES:
+            for index in update["items"].get(category, ()):
+                blocks.append(f"  - {get(category)[index]}")
+    if blocks:
+        heading = "Component updates" if english else "组件更新"
+        return (render_changes_en(product) if english else render_changes(product),
+                f"## {heading}\n\n" + "\n".join(blocks))
+    return (render_changes_en(product) if english else render_changes(product)), ""
+
+
 def render_components(version, number, own, english=False, engine=None):
     """The announcement's component line: the emulator build and what `own` (the snapshot's) ships, each marked when
     it is new in this version. A component is new when it carries this version's number (a component repackaged for
@@ -4967,10 +5193,14 @@ def text_fields(version, number, upstream, changelog, own=None, engine=None, *, 
         components_en = components_en.rstrip(".")
         engine_text = f"；新引擎（预览）基于 QEMU 11（AOSP emu-main-next {baseline}）。"
         engine_text_en = f"; the new engine (preview) is based on QEMU 11 (AOSP emu-main-next {baseline})."
+    changes, updates = render_release_changes(log[0])
+    changes_en, updates_en = render_release_changes(log[0], english=True)
     return {"MACHINE": line, "VERSION": version, "UPSTREAM": upstream,
-            "COMPONENTS": components, "ENGINE_NEXT": engine_text, "CHANGES": render_changes(log[0]["changes"]),
+            "COMPONENTS": components, "ENGINE_NEXT": engine_text,
+            "PRODUCT_CHANGES": "\n\n## 更新内容\n\n" + changes if changes else "",
+            "COMPONENT_UPDATES": ("\n\n" + updates) if updates else "",
             "COMPONENTS_EN": components_en, "ENGINE_NEXT_EN": engine_text_en,
-            "CHANGES_EN": render_changes_en(log[0]["changes_en"])}
+            "CHANGES_EN": changes_en, "COMPONENT_UPDATES_EN": ("\n\n" + updates_en) if updates_en else ""}
 
 
 def render_notes(fields):
@@ -5284,13 +5514,15 @@ def main():
                                             "changelog-collect", "incoming-pr", "next-version", "release-version-check",
                                             "next-engine-series", "sync-next-engine", "reexport-candidate",
                                             "window-source-check", "next-only-input-check", "next-only-min-updater-check",
-                                            "next-only-incoming-plan", "fetch-components"])
-    for name in ("components-dir", "component-cache", "build", "sdk", "snapshot", "baseline", "package", "output",
+                                            "next-only-incoming-plan", "fetch-components", "resolve-components"])
+    for name in ("components-dir", "component-cache", "resolved-components", "build", "sdk", "snapshot", "baseline", "package", "output",
                  "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache", "next-engine",
                  "next-engine-manifest", "kernelsu-next-dir", "window-archive", "window-manifest", "window-source",
                  "next-shared-runtime", "next-shared-sources", "min-automas", "min-updater", "base-snapshot",
                  "fishtank", "compare"):
         parser.add_argument("--" + name)
+    parser.add_argument("--refresh-components", action="store_true")
+    parser.add_argument("--offline-components", action="store_true")
     parser.add_argument("--next-only", action="store_true")
     parser.add_argument("--no-next-bridge", action="store_true", help="Explicitly omit the optional Next bridge and hold its release fragment")
     # changelog-collect: a hand-written 说明 item (what the user has to do for this version); repeatable
@@ -5321,7 +5553,7 @@ def main():
     parser.add_argument("--changelog", default=str(HERE / "config/changelog.json"))
     args = parser.parse_args()
     args.package = args.package or str(REPO / "package")
-    commands = {"fetch-components": fetch_components, "snapshot": snapshot_data, "window-snapshot": window_snapshot_data,
+    commands = {"resolve-components": resolve_components_command, "fetch-components": fetch_components, "snapshot": snapshot_data, "window-snapshot": window_snapshot_data,
                 "preflight": release_preflight, "own": lambda a: owned(a, True), "check-owned": owned,
                 "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay,
                 "incoming": incoming, "sources": release_sources, "bundle": bundle, "sums": sums, "notes": notes,
