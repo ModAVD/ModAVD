@@ -298,6 +298,9 @@ HELD_FILE = "changelog-held.json"
 # Keep the per-repository lists as the full record read by the next release. Only this subset of ModAVD's
 # list is automatic and must be recalculated on a rerun. Unmarked files (including legacy holds) are manual.
 AUTO_HELD = "_auto_modavd"
+# changelog-held.json, under a version: the "<repository>:<file name>" entries that version released on purpose (--unhold)
+# although the previous version held them; without it a rerun would carry the hold over again
+UNHELD = "_unheld"
 NEXT_BRIDGE_FRAGMENT = "576-next-bridge-release.feat.md"
 COMPONENT_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 # ModAVDKernelSU: the module the manager downloads is pinned in its profile (tag, file, size, SHA-256); the repository
@@ -902,32 +905,78 @@ def collect_sources(args, version):
 def collect_command(args):
     """`changelog-collect`: this version's 更新内容 from the new changelog.d files of the ModAVD checkout and of the
     component checkouts (--manager-repo, --extras-repo, --ime-repo at upstream's --release-branch); --note adds a
-    hand-written 说明 item (with its English --note-en), --min-automas sets the AUTO-MAS version."""
+    hand-written 说明 item (with its English --note-en), --min-automas sets the AUTO-MAS version.
+    --hold leaves files out (changelog-held.json); files the previous release held by hand stay held until --unhold."""
     version = public_version(args)
     held_path = Path(args.changelog).with_name(HELD_FILE)
     held = load(held_path) if held_path.is_file() else {}
     tag = "v" + version
     previous = held.pop(tag, {})
-    given = getattr(args, "hold", None) or []
-    if given:
-        wanted = {}
-        for item in given:
+    repos = [n for _, n, _, _ in FRAGMENT_REPOS]
+
+    def parse(items, option):
+        """{(repository, file name)} of --hold / --unhold items, 'none' aside."""
+        pairs = set()
+        for item in items:
             if item == "none":
                 continue
             repo_name, sep, file_name = item.partition(":")
-            if not sep or repo_name not in {n for _, n, _, _ in FRAGMENT_REPOS} or "/" in file_name or not file_name:
-                raise ValueError(f"--hold 写成 <仓库>:<changelog.d 里的文件名>，仓库是 "
-                                 f"{', '.join(n for _, n, _, _ in FRAGMENT_REPOS)}：{item} / --hold takes "
-                                 f"<repository>:<file name in changelog.d>")
-            wanted.setdefault(repo_name, []).append(file_name)
-        holding = {k: sorted(set(v)) for k, v in sorted(wanted.items())}
+            if not sep or repo_name not in repos or "/" in file_name or not file_name:
+                raise ValueError(f"{option} 写成 <仓库>:<changelog.d 里的文件名>，仓库是 {', '.join(repos)}：{item} / "
+                                 f"{option} takes <repository>:<file name in changelog.d>")
+            pairs.add((repo_name, file_name))
+        return pairs
+
+    given = getattr(args, "hold", None) or []
+    explicit = parse(given, "--hold")
+    unhold = parse(getattr(args, "unhold", None) or [], "--unhold")
+    if both := explicit & unhold:
+        raise ValueError("同一个说明文件不能既 --hold 又 --unhold：" + ", ".join(f"{r}:{f}" for r, f in sorted(both))
+                         + " / the same file cannot be both held and unheld")
+    clear = "none" in given
+    if given:
+        holding = {}
+        for repo_name, file_name in sorted(explicit):
+            holding.setdefault(repo_name, []).append(file_name)
     else:
-        holding = previous.copy()
-        prior_auto = set(holding.pop(AUTO_HELD, []))
+        holding = {k: v for k, v in previous.items() if k not in (AUTO_HELD, UNHELD)}
+        prior_auto = set(previous.get(AUTO_HELD, []))
         if prior_auto:
             manual = sorted(set(holding.pop("ModAVD", [])) - prior_auto)
             if manual:
                 holding["ModAVD"] = manual
+    # A file the previous release held by hand and still has not announced stays held (ModAVD 0.54.1: the manager's
+    # 576-next-keymap-live.fix.md, held in v0.54.0, came back unless held again). Files held only automatically
+    # (-KeepIncoming, -NoNextBridge) are worked out again from this run's options instead. --unhold lets one go; that is
+    # recorded under this version (UNHELD) so a rerun does not carry it over again. "none" holds nothing at all.
+    unheld = set() if clear else (unhold | {tuple(i.split(":", 1)) for i in previous.get(UNHELD, [])}) - explicit
+    carried, before_tag = {}, None
+    if not clear:
+        before_tag = previous_release_tag(getattr(args, "repository", None) or str(HERE.parent.parent), version)
+        prior = held.get(before_tag, {}) if before_tag else {}
+        prior_auto = set(prior.get(AUTO_HELD, []))
+        for repo_name, files in prior.items():
+            if repo_name in repos:
+                for file_name in files:
+                    if not (repo_name == "ModAVD" and file_name in prior_auto):
+                        carried.setdefault(repo_name, set()).add(file_name)
+    held_now = {(r, f) for r, files in holding.items() for f in files} | {(r, f) for r, files in carried.items() for f in files}
+    if stray := unhold - held_now - {tuple(i.split(":", 1)) for i in previous.get(UNHELD, [])}:
+        raise ValueError("--unhold 的说明文件没有被扣下：" + ", ".join(f"{r}:{f}" for r, f in sorted(stray))
+                         + " / --unhold names files that are not held")
+    for repo_name, files in carried.items():
+        keep_held = sorted(files - {f for r, f in unheld if r == repo_name})
+        if keep_held:
+            holding[repo_name] = sorted(set(holding.get(repo_name, [])) | set(keep_held))
+            print(f"{repo_name}: still held from {before_tag} (changelog-held.json), let go with -Unhold "
+                  f"{repo_name}:<file>: " + ", ".join(keep_held))
+    for repo_name, file_name in sorted(unheld):
+        if file_name in holding.get(repo_name, []):
+            holding[repo_name] = [f for f in holding[repo_name] if f != file_name]
+            if not holding[repo_name]:
+                del holding[repo_name]
+        print(f"{repo_name}: {file_name} is not held for {tag} (-Unhold)")
+    holding = {k: holding[k] for k in sorted(holding)}
     automatic = set()
     keep = getattr(args, "keep_incoming", None) if "none" not in given else None
     changes, seen = {}, {}
@@ -950,7 +999,19 @@ def collect_command(args):
         print(f"{name} since {since or 'the beginning'}: {len(items)} new {checks.FRAGMENT_DIR} files, "
               f"{len(silent)} commits without one" + "".join(f"\n    {subject}" for subject in silent[:30])
               + (f"\n    ... {len(silent) - 30} more" if len(silent) > 30 else ""))
-    missing = [f"{r}:{f}" for r, files in holding.items() for f in files if f not in seen.get(r, set())]
+    # A carried-over hold of a file that is gone from changelog.d ends here; one of a component this release does not
+    # collect (not rebuilt) is kept for the next release that does.
+    for repo_name, files in carried.items():
+        for file_name in sorted(files):
+            if (repo_name, file_name) in explicit or file_name not in holding.get(repo_name, []):
+                continue
+            if repo_name in seen and file_name not in seen[repo_name]:
+                holding[repo_name] = [f for f in holding[repo_name] if f != file_name]
+                if not holding[repo_name]:
+                    del holding[repo_name]
+                print(f"{repo_name}: {file_name} (held in {before_tag}) is no longer in {checks.FRAGMENT_DIR}, not held any more")
+    missing = [f"{r}:{f}" for r, files in holding.items() for f in files
+               if f not in seen.get(r, set()) and not (r not in seen and f in carried.get(r, ()))]
     if missing:
         raise ValueError(f"要不带的说明文件这一版没有（仓库没在汇总里，或文件名写错）：{', '.join(missing)} / held files that are "
                          f"not in this release: {', '.join(missing)}")
@@ -960,6 +1021,8 @@ def collect_command(args):
                               next_only=getattr(args, "next_only", False))
     if automatic:
         holding[AUTO_HELD] = sorted(automatic)
+    if unheld:
+        holding[UNHELD] = sorted(f"{r}:{f}" for r, f in unheld)
     if holding != previous:
         if holding:
             held[tag] = holding
@@ -5944,6 +6007,9 @@ def main():
     parser.add_argument("--note-en", action="append", default=[])
     # changelog-collect: <repository>:<changelog.d file> this release holds back (ModAVD#354); "none" clears; repeatable
     parser.add_argument("--hold", action="append", default=[])
+    # changelog-collect: <repository>:<changelog.d file> the previous release held that this one announces after all
+    # (held files carry over by default); repeatable
+    parser.add_argument("--unhold", action="append", default=[])
     # release/<X>.<Y> of the ModAVD version: the manager and the extras library may be at the head of this branch
     # before their tags exist
     parser.add_argument("--release-branch")

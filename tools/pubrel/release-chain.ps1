@@ -4,19 +4,21 @@ release-chain.ps1：发版链从「改组件版本号」到「开好 ModAVD 发�
 头接 chain-components.ps1（改版本号、开组件 PR），尾接维护者本机的发布脚本（publish-release.ps1 -PlanFile <这里写的清单>）。
 
   pwsh -NoProfile -File tools\pubrel\release-chain.ps1 -Build 0.47 [-Version 0.47.0] [-MinorReason <理由>] [-KeepIncoming <主题,…>] [-Sdk <SDK 根>] [-Note … -NoteEn …]
-       [-Hold <仓库>:<changelog.d 文件名>] [-IssuesFile <清单片段.psd1>] [-Until <阶段>] [-DryRun]
+       [-Hold <仓库>:<changelog.d 文件名>,…] [-Unhold <仓库>:<changelog.d 文件名>,…] [-IssuesFile <清单片段.psd1>] [-Until <阶段>] [-WaitCi] [-DryRun]
 
 一路做下去，前一步没过就停；停下以后照提示处理再跑同一条命令，做过的认出来跳过，从断点接着做（状态在 <WorkRoot>\chain-state.json，
 但每一步都按 GitHub 和磁盘上的实际情况再核一遍，不只信状态文件）。阶段（-Until 停在它做完以后）：
   1. components：chain-components.ps1 -Apply（组件改版本号、共享脚本照 ModAVD main 同步、开 PR 进各自的 release/<X>.<Y>）。
-  2. merge-prep：等这些 PR 的检查过了，用合并提交合（发版准备 PR 由维护者自己的工具开、自己合，12-04 定）。
+  2. merge-prep：用合并提交合这些 PR（发版准备 PR 由维护者自己的工具开、自己合，12-04 定）。发版链自己开的 PR 默认不等检查，
+     开了就合（0.54.1：每个 PR 白等 Windows CI 10–15 分钟）；加 -WaitCi 才等检查跑完、全过再合。等的时候有人已经手动合了就不再等。
   3. artifacts：每个这一版重发的组件在发版分支头上出产物、写校验表：管理器本机 build.ps1 + mkzip；截图库取那个提交的 CI
      （windows-libs 产物、Linux / macOS 两个库的哈希从任务日志取；缺项或没过就自动重跑一次失败的任务，没有 CI 就手动触发，
      还不行明确报错停下）；输入法本机正式签名（release-local.ps1 -SignOnly，密钥取本机配置 ImeKey*，没配就停在这里要人签）。
      发版分支上还没有、或者和这次的不一样的，开 PR 写 release/<版本>.SHA256SUMS.txt 和 component-notes 生成的 release/<版本>.md，
-     等检查、合并。之后只改了 release/ 下文件的提交，产物沿用，不重编。
+     合并（同第 2 步，-WaitCi 才等检查）。之后只改了 release/ 下文件的提交，产物沿用，不重编。
   4. changelog：ModAVD 的发版 worktree（<WorkRoot>\ModAVD，分支 release-prep/<版本>，从 upstream 的 release/<X>.<Y>；没有这条分支就从
-     main 头建）里跑 collect-changelog.ps1（-Note、-NoteEn、-MinAutoMas、-MinUpdater、-NextOnly、-Hold、-KeepIncoming 照传），输入法重签了就把它的哈希钉进
+     main 头建）里跑 collect-changelog.ps1（-Note、-NoteEn、-MinAutoMas、-MinUpdater、-NextOnly、-Hold、-Unhold、-KeepIncoming 照传；
+     上一版扣下、还没发的说明文件这一版默认接着扣，见 collect-changelog.ps1 的 -Unhold），输入法重签了就把它的哈希钉进
      tools/pubrel/config/components.SHA256SUMS.txt，提交。
   5. package：用这个 worktree 的 release.ps1 打包。输入（worktree 里 package/、bridge/、prefetch/、scripts/、tools/pubrel/ 的树，组件发版
      分支头，组件产物、SDK、私有隐私规则、社区版管理器参数）记成指纹：指纹没变、输出还在且没有本轮产物以外的改动就不重打；任何一项变了（比如组件发版分支上改了
@@ -30,6 +32,8 @@ release-chain.ps1：发版链从「改组件版本号」到「开好 ModAVD 发�
   9. pr：推 release-prep/<版本> 到 fork（只快进），开 ModAVD 的发版 PR（进 release/<X>.<Y>，标签 enhancement），正文用私有规则扫过 0 失败
      才发；把 PR 号写进清单。开 PR 时不写 Reviewed-Head：回归过了，用 -ReviewedHead <回归测的那个头> 再跑一次，它等于现在的头
      才写进清单和正文。之后头变了（重打包、改了提交），再跑时旧标记作废、从正文里去掉，要按新包重新回归再标。
+     发版 PR 已经合了、合的头就是 -ReviewedHead：只把 Reviewed-Head 写进清单（正文不再改），照常做完。
+     upstream 的 release/<X>.<Y> 按全名单独 fetch（临时检出的 fetch 规则可能只取 main），没有才在 main 头上建。
 
 阶段之前每次都先预检应用列表桌面（-DryRun 也跑，纯本机）：LauncherApk、LauncherRepo 缺了、或和固定的提交、校验和不符（launcher-check，package 阶段用同一个函数再核一遍），
 在改组件版本号之前就停；打包指纹还含许可证包 LICENSES\ 的内容和源码基准的 SHA256SUMS-sources.txt。
@@ -58,9 +62,10 @@ param(
     # the new engine's build source tree (local config NextSrc): goldfish under hardware\generic\goldfish, QEMU 11 under third_party\qemu;
     # with -NextEngine the goldfish\ and qemu11\ replay repositories are under SrcRoot
     [string]$NextSrc,
-    # collect-changelog.ps1
+    # collect-changelog.ps1; -Hold and -Unhold take several <repository>:<file name> (an array or comma-separated) and are
+    # handed over as one comma-joined argument (pwsh -File binds only the first of separate ones)
     [string[]]$Note = @(), [string[]]$NoteEn = @(), [string]$MinAutoMas,
-    [ValidateNotNullOrEmpty()][string]$MinUpdater, [switch]$NextOnly, [string[]]$Hold = @(),
+    [ValidateNotNullOrEmpty()][string]$MinUpdater, [switch]$NextOnly, [string[]]$Hold = @(), [string[]]$Unhold = @(),
     # release.ps1 -CommunityManager: latest, or a ZIP
     [string]$CommunityManager = 'latest',
     # From 0.53.0: independent community Flutter UI; '' disables it.
@@ -88,6 +93,9 @@ param(
     [string]$Python,
     # waiting for checks and CI runs
     [double]$TimeoutMinutes = 90, [int]$PollSeconds = 30,
+    # wait for the checks of the PRs this chain opens itself (component version bump, component checksums) and stop on a
+    # failed one before merging; by default they are merged as soon as they are open
+    [switch]$WaitCi,
     [string]$MinorReason = '',
     [string]$MajorReason = '',
     # release.ps1 -KeepIncoming: incoming/ topics already merged but not in this release's patch series (the engine they
@@ -105,6 +113,8 @@ $Utf8 = [Text.UTF8Encoding]::new($false)
 # pwsh -File 把 `-IssueNumbers 1,2` 当成一个字符串
 $IssueNumbers = @($IssueNumbers | ForEach-Object { $_ -split ',' } | Where-Object { $_.Trim() } | ForEach-Object { [int]$_ })
 $SkipExtrasAsset = @($SkipExtrasAsset | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$Hold = @($Hold | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$Unhold = @($Unhold | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 function Stop-Chain([string]$m) { throw "停在「$script:CurrentStage」：$m`n处理完再跑同一条命令，做过的会跳过。" }
 # 第 0 步只读校验独立窗口归档、已检出的 Git 对象和源码基准。不推算版本、不创建工作目录、不修改远端；Next-only 会查询官方过渡版。
@@ -461,11 +471,30 @@ function Get-Fork([string]$repo) {
     if ($Matches[1] -eq $Org) { throw "$repo 的 origin 是组织仓库，不往那里推：改成你的 fork" }
     $Matches[1]
 }
+# upstream 的发版分支按全名单独取：临时检出的 fetch 规则可能只写了 main（0.54.1 的 125-054），普通 fetch 取不到 release/<X>.<Y>，
+# 后面就当它不存在、去 main 头上重建（gh api 失败）。upstream 确实没有这条分支（ls-remote 退出码 2）就不取，留下的旧远端引用删掉。
+function Fetch-ReleaseBranch([string]$repo) {
+    if ($NoFetch) { return }
+    $ref = "refs/heads/$ReleaseBranch"
+    $tracking = "refs/remotes/upstream/$ReleaseBranch"
+    & $GitExe -C $repo ls-remote --exit-code upstream $ref *> $null
+    $rc = $LASTEXITCODE
+    if ($rc -eq 2) {
+        if (Try-Git $repo rev-parse --verify --quiet $tracking) { Invoke-Git $repo update-ref -d $tracking | Out-Null }
+        return
+    }
+    if ($rc) { throw "git -C $repo ls-remote upstream $ref 返回 $rc" }
+    Invoke-Git $repo fetch -q upstream "+${ref}:$tracking" | Out-Null
+}
+function Fetch-Upstream([string]$repo, [switch]$WithReleaseBranch) {
+    Invoke-Git $repo fetch -q upstream --tags --prune | Out-Null
+    if ($WithReleaseBranch) { Fetch-ReleaseBranch $repo }
+}
 function Fetch-All([switch]$ComponentsOnly) {
     if ($NoFetch) { return }
-    if (-not $ComponentsOnly) { Invoke-Git $Repository fetch -q upstream --tags --prune | Out-Null }
-    foreach ($c in $Components.Values) { Invoke-Git $c.Repo fetch -q upstream --tags --prune | Out-Null }
-    Invoke-Git $KernelsuRepo fetch -q upstream --tags --prune | Out-Null
+    if (-not $ComponentsOnly) { Fetch-Upstream $Repository -WithReleaseBranch }
+    foreach ($c in $Components.Values) { Fetch-Upstream $c.Repo -WithReleaseBranch }
+    Fetch-Upstream $KernelsuRepo
 }
 function Invoke-Components([string]$toolsDir) {
     $ccArgs = @('-NoProfile', '-File', (Join-Path $toolsDir 'chain-components.ps1'), '-Version', $Version, '-Repository', $Repository,
@@ -489,22 +518,24 @@ function Get-Rebuilt {
     }
     $list
 }
-# 一个 PR 等检查跑完：全过返回 $true；有失败的停下
+# 一个 PR 等检查跑完（只在 -WaitCi 时用）：全过返回 $true；等的时候已经有人合了返回 $false，不再等；有失败的停下
 function Wait-PrChecks([string]$full, [int]$number) {
     $due = (Get-Date).AddMinutes($TimeoutMinutes)
     while ($true) {
+        if ((Get-GhJson pr view $number --repo $full --json state).state -eq 'MERGED') { return $false }
         # gh pr checks 有检查没跑完时退出码是 8、有失败的是 1：不按退出码，只看它打出的 JSON
         $raw = (& $GhExe pr checks $number --repo $full --json 'name,bucket,link' 2>$null) -join "`n"
         $checks = @(if ($raw.Trim()) { $raw | ConvertFrom-Json })
         $pending = @($checks | Where-Object { $_.bucket -eq 'pending' })
         $failed = @($checks | Where-Object { $_.bucket -in 'fail', 'cancel' })
         if ($failed) { Stop-Chain "$full#$number 的检查没过：$(($failed | ForEach-Object { "$($_.name) $($_.link)" }) -join '；')" }
-        if ($checks.Count -and -not $pending) { return }
+        if ($checks.Count -and -not $pending) { return $true }
         if ((Get-Date) -gt $due) { Stop-Chain "$full#$number 的检查 $TimeoutMinutes 分钟还没跑完" }
         Start-Sleep -Seconds $PollSeconds
     }
 }
-# 合一个 PR（合并提交）；被权限拦下就把命令交给人。给了 $expectHead（核过的那个头）就只合它：PR 的头变了就停，不换成新头
+# 合一个发版链自己开的 PR（合并提交）；被权限拦下就把命令交给人。给了 $expectHead（核过的那个头）就只合它：PR 的头变了就停，不换成新头。
+# 默认不等检查（内容是发版链自己生成的版本号、校验表，CI 跑的是同一份代码；每个 PR 等 Windows CI 要 10–15 分钟），-WaitCi 才等
 function Merge-Pr([string]$full, [int]$number, [string]$expectHead = '') {
     $pr = Get-GhJson pr view $number --repo $full --json 'state,headRefOid,mergeCommit,url'
     if ($expectHead -and $pr.headRefOid -ne $expectHead) {
@@ -513,7 +544,9 @@ function Merge-Pr([string]$full, [int]$number, [string]$expectHead = '') {
     if ($pr.state -eq 'MERGED') { Ok "$($pr.url) 已经合了"; return }
     if ($pr.state -ne 'OPEN') { Stop-Chain "$($pr.url) 是 $($pr.state)，不是开着的" }
     if ($DryRun) { Note "（试跑，不合）$($pr.url)"; return }
-    Wait-PrChecks $full $number
+    if ($WaitCi) {
+        if (-not (Wait-PrChecks $full $number)) { Ok "$($pr.url) 等检查的时候已经合了"; return }
+    } else { Note "$($pr.url)：不等检查直接合（要等检查就加 -WaitCi）" }
     $sha = if ($expectHead) { $expectHead } else { $pr.headRefOid }
     $cmd = @('pr', 'merge', "$number", '--repo', $full, '--merge', '--match-head-commit', $sha)
     & $GhExe @cmd
@@ -828,7 +861,7 @@ function Publish-ComponentFiles([string]$k, [string]$head, $art) {
     if (-not $pr -or $pr.state -eq 'MERGED') {
         $src = switch ($k) { 'manager' { '本机 build.ps1 + mkzip 编的（可复现）' } 'extras' { "CI $($art.run) 编的" } 'ime' { '本机正式签名的' } }
         $body = New-BodyFile "$($c.Name)-files" ("$($c.Name) $Version 的校验表 ``release/$Version.SHA256SUMS.txt`` 和发布说明 ``release/$Version.md``：" +
-            "文件是发版分支头 $($head.Substring(0, 12)) 上$src。由 ModAVD 的 ``tools/pubrel/release-chain.ps1`` 开、检查过了自己合。`n`nRefs ModAVD/ModAVD#354`n")
+            "文件是发版分支头 $($head.Substring(0, 12)) 上$src。由 ModAVD 的 ``tools/pubrel/release-chain.ps1`` 开、自己合（默认不等检查）。`n`nRefs ModAVD/ModAVD#354`n")
         Invoke-GhChange pr create --repo $full --base $ReleaseBranch --head "${fork}:$branch" --title $title --body-file $body --label enhancement | Out-Null
         $pr = Find-Pr $full $branch $ReleaseBranch $fork
         if (-not $pr) { Stop-Chain "开了 $full 的 PR 却找不到它（$branch）" }
@@ -1290,6 +1323,22 @@ function Test-PackageReuse($pk, $fp) {
     return $true
 }
 
+# 回放仓库里动工作区的 git（checkout、am）一律带 -c core.autocrlf=false，补丁按原始字节打：回放仓库继承了这台机器的
+# core.autocrlf=true 时，检出的文件是 CRLF，git am 报「does not match index」退出 128（0.54.0 的 qemu11）。
+# 检出以后按 autocrlf=false 还和索引对不上的只会是换行（各回放函数开头已核过没有未提交的改动）：从 HEAD 把它们重写一遍。
+function Invoke-ReplayCheckout([string]$r) {
+    Invoke-Git $r -c core.autocrlf=false checkout -q @args | Out-Null
+    $eol = @(Invoke-Git $r -c core.autocrlf=false diff --name-only)
+    if ($eol) {
+        Invoke-Git $r -c core.autocrlf=false checkout -q -f HEAD -- . | Out-Null
+        Note "$(Split-Path $r -Leaf)：$($eol.Count) 个文件的换行和索引不一致（core.autocrlf），已按 HEAD 重写"
+    }
+}
+function Invoke-ReplayAm([string]$r) {
+    & $GitExe -C $r -c core.autocrlf=false am -q --keep-cr --committer-date-is-author-date @args
+}
+function Stop-ReplayAm([string]$r) { & $GitExe -C $r -c core.autocrlf=false am --abort }
+
 # 三个源码仓库的本地回放（SrcRoot 下没有 remote 的 qemu、gfxstream、crashpad）：新补丁目录从基准 git am，沿用的指上一版分支头；
 # 打 v<版本>（轻量），逐提交核树（对 EmuSrc 里编译时的提交）、最后的树、Co-authored-by、超过 100 MB 的文件
 function Invoke-Replay {
@@ -1317,17 +1366,17 @@ function Invoke-Replay {
         elseif ($new) {
             $patches = @(Get-ChildItem -LiteralPath (Join-Path $Output "patches\$dir") -Filter *.patch | Sort-Object Name | ForEach-Object FullName)
             if ($patches.Count -ne [int]$s.count) { Stop-Chain "$Output\patches\$dir 有 $($patches.Count) 个补丁，series.json 记的是 $($s.count)" }
-            Invoke-Git $r checkout -q -B $ReleaseBranch $s.base | Out-Null
+            Invoke-ReplayCheckout $r -B $ReleaseBranch $s.base
             $saved = $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL
             # 提交者照以前的回放：维护者本人（不是隐私：源码仓库公开的提交里就是它）
             $env:GIT_COMMITTER_NAME = "$(Invoke-Git $Repository config user.name)".Trim(); $env:GIT_COMMITTER_EMAIL = "$(Invoke-Git $Repository config user.email)".Trim()
-            try { & $GitExe -C $r -c core.autocrlf=false am -q --keep-cr --committer-date-is-author-date @patches; $rc = $LASTEXITCODE }
+            try { Invoke-ReplayAm $r @patches; $rc = $LASTEXITCODE }
             finally { $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL = $saved }
-            if ($rc) { & $GitExe -C $r am --abort; Stop-Chain "$name：git am 返回 $rc" }
+            if ($rc) { Stop-ReplayAm $r; Stop-Chain "$name：git am 返回 $rc" }
             Ok "$name：$dir 从基准回放 $($patches.Count) 个补丁"
         } else {
             if ("$(Invoke-Git $r rev-parse "$prevHead^{tree}")".Trim() -ne $s.tree) { Stop-Chain "$name 沿用 $dir，但 $PrevBranch 的树不是 series.json 记的 $($s.tree)" }
-            Invoke-Git $r checkout -q -B $ReleaseBranch $prevHead | Out-Null
+            Invoke-ReplayCheckout $r -B $ReleaseBranch $prevHead
             Ok "$name：沿用 $dir，$ReleaseBranch 指 $PrevBranch 的头"
         }
         Invoke-Git $r tag -f $tag $ReleaseBranch | Out-Null
@@ -1344,7 +1393,9 @@ function Invoke-Replay {
         Note "$name：$ReleaseBranch = $($headSha.Substring(0, 12))，$tag；逐提交的树一致；作者 $($authors.Count) 种"
         $sources += , ([ordered]@{ Name = $name; Repo = $full; Dir = $dir; Head = $headSha; Prev = $prevHead })
     }
-    , $sources
+    # 一条条输出，和另外三个回放函数一样，调用处用 @(…) 收。以前是 `, $sources`（整个数组当一项）：
+    # 经典沿用、没有窗口组时 sources 就成了嵌套数组，issues 阶段报「没有 gfxstream/0.53.0 qemu/0.53.0 crashpad/… 的补丁」（0.54.0）
+    $sources
 }
 
 # 窗口程序自己的补丁组（build-sdk.ps1 -WindowOnly 的 window/<qemu|gfxstream|crashpad>/<版本>）：在同一个本地回放仓库里
@@ -1379,17 +1430,17 @@ function Invoke-ReplayWindow {
         elseif ($reused) {
             if (-not $prevHead) { Stop-Chain "$name（窗口）沿用 $dir，但 $r 没有上一版的 $prevWindowBranch" }
             if ("$(Invoke-Git $r rev-parse "$prevHead^{tree}")".Trim() -ne $s.tree) { Stop-Chain "$name（窗口）沿用 $dir，但 $prevWindowBranch 的树不是 series.json 记的 $($s.tree)" }
-            Invoke-Git $r checkout -q -B $WindowReleaseBranch $prevHead | Out-Null
+            Invoke-ReplayCheckout $r -B $WindowReleaseBranch $prevHead
             Ok "$name（窗口）：沿用 $dir，$WindowReleaseBranch 指 $prevWindowBranch 的头"
         } else {
             $patches = @(Get-ChildItem -LiteralPath (Get-PatchExport $dir) -Filter *.patch | Sort-Object Name | ForEach-Object FullName)
             if ($patches.Count -ne [int]$s.count) { Stop-Chain "$dir 有 $($patches.Count) 个补丁，series.json 记的是 $($s.count)" }
-            Invoke-Git $r checkout -q -B $WindowReleaseBranch $s.base | Out-Null
+            Invoke-ReplayCheckout $r -B $WindowReleaseBranch $s.base
             $saved = $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL
             $env:GIT_COMMITTER_NAME = "$(Invoke-Git $Repository config user.name)".Trim(); $env:GIT_COMMITTER_EMAIL = "$(Invoke-Git $Repository config user.email)".Trim()
-            try { & $GitExe -C $r -c core.autocrlf=false am -q --keep-cr --committer-date-is-author-date @patches; $rc = $LASTEXITCODE }
+            try { Invoke-ReplayAm $r @patches; $rc = $LASTEXITCODE }
             finally { $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL = $saved }
-            if ($rc) { & $GitExe -C $r am --abort; Stop-Chain "$name（窗口）：git am 返回 $rc" }
+            if ($rc) { Stop-ReplayAm $r; Stop-Chain "$name（窗口）：git am 返回 $rc" }
             Ok "$name（窗口）：$dir 从基准回放 $($patches.Count) 个补丁"
         }
         Invoke-Git $r tag -f $WindowTag $WindowReleaseBranch | Out-Null
@@ -1459,14 +1510,14 @@ function Invoke-ReplayNextGoldfish {
             if ($patches.Count -ne [int]$s.count) { Stop-Chain "$patchDir 有 $($patches.Count) 个补丁，series.json 记的是 $($s.count)" }
             $start =if ($prevHead) { $prevHead } else { $s.base }
             $skip = if ($prevHead) { [int]$prev.count } else { 0 }
-            Invoke-Git $r checkout -q -B $ReleaseBranch $start | Out-Null
+            Invoke-ReplayCheckout $r -B $ReleaseBranch $start
             if ($skip -lt $patches.Count) {
                 $saved = $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL
                 # 提交者照经典的回放：维护者本人
                 $env:GIT_COMMITTER_NAME = "$(Invoke-Git $Repository config user.name)".Trim(); $env:GIT_COMMITTER_EMAIL = "$(Invoke-Git $Repository config user.email)".Trim()
-                try { & $GitExe -C $r -c core.autocrlf=false am -q --keep-cr --committer-date-is-author-date @($patches | Select-Object -Skip $skip); $rc = $LASTEXITCODE }
+                try { Invoke-ReplayAm $r @($patches | Select-Object -Skip $skip); $rc = $LASTEXITCODE }
                 finally { $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL = $saved }
-                if ($rc) { & $GitExe -C $r am --abort; Stop-Chain "goldfish：git am 返回 $rc" }
+                if ($rc) { Stop-ReplayAm $r; Stop-Chain "goldfish：git am 返回 $rc" }
                 Ok "goldfish：$dir 从 $($start.Substring(0, 12)) 接着打 $($patches.Count - $skip) 个补丁"
             } else { Ok "goldfish：沿用 $dir，$ReleaseBranch 指 $($start.Substring(0, 12))" }
         }
@@ -1569,16 +1620,16 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
                 $start = $prevHead; $skip = $prevCount
             }
         }
-        Invoke-Git $r checkout -q --detach $start | Out-Null
+        Invoke-ReplayCheckout $r --detach $start
         if ($skip -lt $patches.Count) {
             $saved = $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL
             $env:GIT_COMMITTER_NAME = "$(Invoke-Git $Repository config user.name)".Trim()
             $env:GIT_COMMITTER_EMAIL = "$(Invoke-Git $Repository config user.email)".Trim()
             try {
-                & $GitExe -C $r -c core.autocrlf=false am -q --keep-cr --committer-date-is-author-date @($patches | Select-Object -Skip $skip | ForEach-Object FullName)
+                Invoke-ReplayAm $r @($patches | Select-Object -Skip $skip | ForEach-Object FullName)
                 $rc = $LASTEXITCODE
             } finally { $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL = $saved }
-            if ($rc) { & $GitExe -C $r am --abort; Invoke-Git $r checkout -q --detach $commit | Out-Null; Stop-Chain "QEMU 11：git am 返回 $rc" }
+            if ($rc) { Stop-ReplayAm $r; Invoke-ReplayCheckout $r --detach $commit; Stop-Chain "QEMU 11：git am 返回 $rc" }
         }
         $head = "$(Invoke-Git $r rev-parse HEAD)".Trim()
         $ours = @(Invoke-Git $r log --reverse --format=%T "$commit..$head")
@@ -1588,7 +1639,7 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
         if ($skip) { Ok "qemu11：$($group.dir) 从上一版的头 $($start.Substring(0, 12)) 接着打 $($patches.Count - $skip) 个补丁" }
         else { Ok "qemu11：$($group.dir) 从基线 $($commit.Substring(0, 12)) 打 $($patches.Count) 个补丁" }
     }
-    Invoke-Git $r checkout -q -B $NextReleaseBranch $head | Out-Null
+    Invoke-ReplayCheckout $r -B $NextReleaseBranch $head
     Invoke-Git $r tag -f $NextTag $NextReleaseBranch | Out-Null
     Ok "qemu11：$NextReleaseBranch = $($head.Substring(0, 12))，$NextTag"
     $entry = [ordered]@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = [string]$group.dir; Head = $head; Prev = $prevHead }
@@ -1895,6 +1946,7 @@ function Get-EngineSummaryLine($engine) {
 # Reviewed-Head 只在给了 -ReviewedHead、而且它就是现在的头时写；头变了，旧的标记作废
 function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
     $full = "$Org/ModAVD"; $fork = Get-Fork $Repository
+    Fetch-ReleaseBranch $Repository
     if (-not (Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch")) {
         $main = "$(Invoke-Git $Repository rev-parse refs/remotes/upstream/main)".Trim()
         Note "在 upstream main 头 $($main.Substring(0, 12)) 上建 $ReleaseBranch"
@@ -1907,7 +1959,17 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         if ($LASTEXITCODE) { Stop-Chain "推 $RelBranch 到 fork 没成（只快进，不 --force）：fork 上这条分支和本地分叉了，看一眼" }
     }
     $pr = if ($DryRun) { $null } else { Find-Pr $full $RelBranch $ReleaseBranch $fork }
-    if ($pr -and $pr.state -eq 'MERGED') { Stop-Chain "发版 PR $($pr.url) 已经合了；要改就另开" }
+    if ($pr -and $pr.state -eq 'MERGED') {
+        # 先合了发版 PR、再带 -ReviewedHead 重跑：合的就是回归过的头，只把它写进清单（正文不再改），照常做完
+        $merged = "$((Get-GhJson pr view $pr.number --repo $full --json headRefOid).headRefOid)".Trim()
+        if ($ReviewedHead -and $ReviewedHead -eq $merged) {
+            $State.reviewed = $merged; $State.pr = @{ number = [int]$pr.number; head = $merged; merged = $true }; Save-State
+            Write-Plan $sources $issues
+            Ok "发版 PR $($pr.url) 已经合了，合的头就是 -ReviewedHead $($merged.Substring(0, 12))：清单写上 Reviewed-Head"
+            return
+        }
+        Stop-Chain "发版 PR $($pr.url) 已经合了（头 $($merged.Substring(0, [Math]::Min(12, $merged.Length)))）；回归的就是这个头就加 -ReviewedHead $merged 再跑，要改就另开"
+    }
     if ($ReviewedHead -and $ReviewedHead -ne $head) {
         Stop-Chain "-ReviewedHead $($ReviewedHead.Substring(0, 12)) 不是发版 PR 现在的头 $($head.Substring(0, 12))（之后重打过包或改过提交）：按现在的包回归，再用这个头标"
     }
@@ -2017,7 +2079,7 @@ try {
         # The startup checker also guards canonical output paths, even when the
         # release worktree predates that protection. Never execute its helpers until verified.
         Confirm-WindowRegistration $Tool $Output
-        if (-not $NoFetch) { Invoke-Git $Repository fetch -q upstream --tags --prune | Out-Null }
+        if (-not $NoFetch) { Fetch-Upstream $Repository -WithReleaseBranch }
         $verifiedWindowHead = Confirm-WindowReleaseWorktree
         Ok "独立窗口锁已用实际发版 worktree 核验（$($verifiedWindowHead.Substring(0,12))）"
         $launcherPin = Get-LauncherPin $wtTool
@@ -2134,7 +2196,9 @@ try {
         $ccl += @('-KeepIncoming', ($KeepIncoming -join ','))
     }
     if ($NoNextBridge) { $ccl += '-NoNextBridge' }
-    if ($Hold.Count) { $ccl += @('-Hold'); $ccl += $Hold }
+    # 逗号连成一个实参：pwsh -File 把分开的几个当成位置参数，-Hold 只收到第一个（0.54.0）
+    if ($Hold.Count) { $ccl += @('-Hold', ($Hold -join ',')) }
+    if ($Unhold.Count) { $ccl += @('-Unhold', ($Unhold -join ',')) }
     & $PwshExe @ccl 2>&1 | Tee-Object -FilePath (Join-Path $WorkRoot 'logs\collect-changelog.log')
     if ($LASTEXITCODE) { Stop-Chain "collect-changelog.ps1 返回 $LASTEXITCODE（说明文件不合格就改那个文件再跑）" }
     $imeNote = ''
@@ -2243,7 +2307,9 @@ try {
     Open-ReleasePr $sources $issues
     Done 'pr'
     Write-Host ''
-    if ($State.reviewed -and $State.reviewed -eq $State.pr.head) {
+    if ($State.reviewed -and $State.reviewed -eq $State.pr.head -and $State.pr.merged) {
+        Write-Host "做完了，回归已标在 $($State.reviewed.Substring(0, 12))，发版 PR 已经合了。接下来：publish-release.ps1 -PlanFile $PlanPath" -ForegroundColor Green
+    } elseif ($State.reviewed -and $State.reviewed -eq $State.pr.head) {
         Write-Host "做完了，回归已标在 $($State.reviewed.Substring(0, 12))。接下来：合发版 PR → publish-release.ps1 -PlanFile $PlanPath" -ForegroundColor Green
     } else {
         Write-Host "做完了。接下来：发版回归（测 $Output 里的包，PR 头 $($State.pr.head)）→ 回归过了加 -ReviewedHead $($State.pr.head) 再跑一次 → 合发版 PR → publish-release.ps1 -PlanFile $PlanPath" -ForegroundColor Green

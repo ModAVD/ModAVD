@@ -69,7 +69,8 @@ $wanted = @('Invoke-Tool', 'Get-ReleaseVersionLine', 'Invoke-Components', 'Invok
     'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
     'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
-    'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs')
+    'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs',
+    'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Merge-Pr', 'Wait-PrChecks', 'Open-ReleasePr', 'Fetch-ReleaseBranch')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -698,6 +699,7 @@ Write-Host '== Repackage after automatic changelog commits'
             'collect-changelog.ps1' {
                 if ($calls.mustNotCollect) { throw 'collector must not run with an unverified HEAD' }
                 $calls.noNextBridge = $args.Contains('-NoNextBridge')
+                $calls.collectArgs = @($args)
                 & python -I -X utf8 $collector changelog-collect --build $Build --version $Version --repository $Wt `
                     --changelog $changelog --min-automas 5.9.0-beta.1 --note $args[$args.IndexOf('-Note') + 1] --note-en $args[$args.IndexOf('-NoteEn') + 1]
                 if ($LASTEXITCODE) { throw 'changelog-collect failed' }
@@ -732,8 +734,16 @@ Write-Host '== Repackage after automatic changelog commits'
     Remove-Item -LiteralPath $StatePath
 
     $NoNextBridge = $true
+    # 0.54.0: -Hold a b went to pwsh -File as separate arguments and only the first one bound
+    $Hold = @('ModAVD:a.fix.md', 'ModAVDManager:b.fix.md'); $Unhold = @('ModAVDHostIME:c.fix.md', 'ModAVD:d.fix.md')
     Run-To changelog '一'
     Check ($calls.noNextBridge) 'actual changelog dispatch forwards the explicit Next bridge opt-out'
+    $sent = $calls.collectArgs
+    $at = [Array]::IndexOf($sent, '-Hold'); $un = [Array]::IndexOf($sent, '-Unhold')
+    Check ($at -gt 0 -and $sent[$at + 1] -ceq 'ModAVD:a.fix.md,ModAVDManager:b.fix.md' -and $un -gt 0 -and
+        $sent[$un + 1] -ceq 'ModAVDHostIME:c.fix.md,ModAVD:d.fix.md' -and
+        @($sent | Where-Object { $_ -like '*.fix.md*' }).Count -eq 2) 'changelog dispatch passes all -Hold / -Unhold items as one comma-joined argument each'
+    $Hold = @(); $Unhold = @()
     $NoNextBridge = $false
     Run-To package '一'
     $first = Read-Package
@@ -1321,6 +1331,165 @@ Write-Plan @($gold, $patched) @()
 $qPlan = (Import-PowerShellDataFile -LiteralPath $PlanPath).Sources | Where-Object Name -eq 'qemu11'
 Check ($qPlan.Head -eq $patched.Head -and $qPlan.Dir -eq 'next/qemu/1' -and -not $qPlan.ContainsKey('Upstream') -and
     $qPlan.Branch -eq 'next/release/0.52' -and $qPlan.Tag -eq 'next-v0.52.1' -and $qPlan.PrevBranch -eq 'next/release/0.52') 'patched QEMU plan survives serialization'
+
+# ================= 经典三个仓库的回放（Invoke-Replay）：输出不再嵌套；回放仓库继承了 core.autocrlf=true 也能 git am
+Write-Host '== Invoke-Replay: flat sources, core.autocrlf=true replay repository'
+& {
+    $case = Join-Path $OwnRoot 'classic-replay'
+    $EmuSrc = Join-Path $case 'emu'
+    $SrcRoot = Join-Path $case 'src'
+    $Output = Join-Path $case 'out'
+    $Version = '0.54.0'; $prevTag = 'v0.53.0'; $PrevBranch = 'release/0.53'; $ReleaseBranch = 'release/0.54'
+    $text = { param([int]$n, [string]$line) ((1..40 | ForEach-Object { if ($_ -eq $n) { $line } else { "line $_" } }) -join "`n") + "`n" }
+    # qemu：新目录，一个补丁从基准 git am；crashpad：沿用上一版的目录，分支指上一版的头
+    $qEmu = New-Repo (Join-Path $EmuSrc 'external\qemu')
+    $qBase = Add-Commit $qEmu 'f.c' (& $text 0 '') 'base'
+    $qHead = Add-Commit $qEmu 'f.c' (& $text 10 'LINE TEN') 'fix ten'
+    $cEmu = New-Repo (Join-Path $EmuSrc 'external\crashpad')
+    $cBase = Add-Commit $cEmu 'c.c' (& $text 0 '') 'base'
+    $cHead = Add-Commit $cEmu 'c.c' (& $text 5 'FIVE') 'fix five'
+    $patchDir = Join-Path $Output 'patches\qemu\0.54.0'
+    New-Item -ItemType Directory -Force $patchDir, (Join-Path $Output 'logs'), $SrcRoot | Out-Null
+    & $GitExe -C $qEmu format-patch -q -1 $qHead -o $patchDir
+    $series = @(
+        [ordered]@{ dir = 'qemu/0.54.0'; base = $qBase; head = $qHead; tree = (Get-Tree $qEmu $qHead); count = 1 }
+        [ordered]@{ dir = 'crashpad/v1'; base = $cBase; head = $cHead; tree = (Get-Tree $cEmu $cHead); count = 1 })
+    [IO.File]::WriteAllText((Join-Path $Output 'patches\series.json'), (ConvertTo-Json -InputObject $series -Depth 4))
+    [IO.File]::WriteAllText((Join-Path $Output 'logs\patch-dirs.json'), '{"external/qemu":{"dir":"qemu/0.54.0"},"external/crashpad":{"dir":"crashpad/v1"}}')
+    $Repository = New-Repo (Join-Path $case 'modavd')
+    Add-Commit $Repository 'patches/series.json' '[{"dir":"qemu/0.53.0"},{"dir":"crashpad/v1"}]' 'previous release' | Out-Null
+    Invoke-Git $Repository tag $prevTag
+    foreach ($pair in @(@('qemu', $qEmu, $qBase), @('crashpad', $cEmu, $cHead))) {
+        $r = Join-Path $SrcRoot $pair[0]
+        & $GitExe clone -q $pair[1] $r
+        & $GitExe -C $r remote remove origin
+        & $GitExe -C $r config user.name 'Test'; & $GitExe -C $r config user.email 'test@example.com'
+        Invoke-Git $r branch -f $PrevBranch $pair[2]
+    }
+    # 0.54.0 的 qemu11：回放仓库继承了 core.autocrlf=true，检出的文件是 CRLF；索引对着 CRLF 的文件，git am 报 does not match index
+    $qr = Join-Path $SrcRoot 'qemu'
+    & $GitExe -C $qr config core.autocrlf true
+    & $GitExe -C $qr checkout -q -B stale $qBase
+    Check ([IO.File]::ReadAllText((Join-Path $qr 'f.c')).Contains("`r`n")) 'replay fixture: the checkout under core.autocrlf=true has CRLF files'
+    $sources = @(if ($true) { @(Invoke-Replay) + @(Invoke-ReplayWindow) })  # 同第 6 步的写法：经典沿用、没有窗口组
+    Check ($sources.Count -eq 2 -and -not @($sources | Where-Object { $_ -isnot [Collections.IDictionary] }).Count -and
+        (@($sources | ForEach-Object Name | Sort-Object) -join ',') -ceq 'crashpad,qemu') 'classic replay without a window group: sources are flat entries, not one nested array'
+    Check ((Get-Tree $qr $ReleaseBranch) -ceq (Get-Tree $qEmu $qHead) -and
+        -not [IO.File]::ReadAllText((Join-Path $qr 'f.c')).Contains("`r")) 'git am replays in a core.autocrlf=true repository, files keep the patch bytes'
+    Check ("$(Invoke-Git (Join-Path $SrcRoot 'crashpad') rev-parse $ReleaseBranch)".Trim() -ceq $cHead) 'reused classic directory points at the previous branch head'
+    $issuesSeen = @($sources | Where-Object { $_.Dir } | ForEach-Object { $_.Dir } | Sort-Object)
+    Check (($issuesSeen -join ' ') -ceq 'crashpad/v1 qemu/0.54.0') 'each source keeps its own patch directory (no 「没有 qemu/… crashpad/… 的补丁」)'
+}
+
+# ================= 发版链自己开的 PR：默认不等检查直接合；-WaitCi 才等，等的时候被人合了就不再等
+Write-Host '== Merge-Pr / Wait-PrChecks'
+& {
+    $DryRun = $false; $TimeoutMinutes = 5; $PollSeconds = 0
+    $sha = 'a' * 40
+    $G = @{ Calls = [Collections.Generic.List[string]]::new(); State = 'OPEN'; Checks = '[]'; MergeOnCheck = $false }
+    function Start-Sleep {}
+    function Get-GhJson {
+        $line = $args -join ' '; $G.Calls.Add("json $line")
+        if ($line -like '*state,headRefOid*') { return [pscustomobject]@{ state = 'OPEN'; headRefOid = $sha; url = 'https://example.invalid/pull/5' } }
+        [pscustomobject]@{ state = $G.State }
+    }
+    $GhExe = {
+        $line = $args -join ' '; $G.Calls.Add("gh $line")
+        if ($line -like 'pr checks*') { if ($G.MergeOnCheck) { $G.State = 'MERGED' }; $global:LASTEXITCODE = 8; return $G.Checks }
+        if ($line -like 'pr merge*') { $G.State = 'MERGED' }
+        $global:LASTEXITCODE = 0
+    }
+    $WaitCi = $false
+    Merge-Pr 'ModAVD/ModAVDManager' 5 $sha
+    Check (-not @($G.Calls | Where-Object { $_ -like 'gh pr checks*' }).Count -and
+        @($G.Calls | Where-Object { $_ -ceq "gh pr merge 5 --repo ModAVD/ModAVDManager --merge --match-head-commit $sha" }).Count -eq 1) 'default: merges right away with a merge commit at the checked head, no waiting for checks'
+
+    $WaitCi = $true
+    $G.Calls.Clear(); $G.State = 'OPEN'; $G.Checks = '[{"name":"build","bucket":"pending","link":"l"}]'; $G.MergeOnCheck = $true
+    Merge-Pr 'ModAVD/ModAVDManager' 5 $sha
+    Check (@($G.Calls | Where-Object { $_ -like 'gh pr checks*' }).Count -eq 1 -and -not @($G.Calls | Where-Object { $_ -like 'gh pr merge*' }).Count) '-WaitCi: a PR merged by hand while waiting stops the wait, no second merge'
+
+    $G.Calls.Clear(); $G.State = 'OPEN'; $G.Checks = '[{"name":"build","bucket":"fail","link":"l"}]'; $G.MergeOnCheck = $false
+    Check-Throws { Merge-Pr 'ModAVD/ModAVDManager' 5 $sha } '检查没过' '-WaitCi: a failed check stops the chain'
+    Check (-not @($G.Calls | Where-Object { $_ -like 'gh pr merge*' }).Count) '-WaitCi: nothing merged after a failed check'
+
+    $G.Calls.Clear(); $G.State = 'OPEN'; $G.Checks = '[{"name":"build","bucket":"pass","link":"l"}]'
+    Merge-Pr 'ModAVD/ModAVDManager' 5 $sha
+    Check (@($G.Calls | Where-Object { $_ -like 'gh pr merge*' }).Count -eq 1) '-WaitCi: merges after the checks pass'
+}
+
+# ================= 发版分支按全名单独取：临时检出的 upstream 只取 main 时也认得出 release/<X>.<Y>
+Write-Host '== Fetch-ReleaseBranch'
+& {
+    $case = Join-Path $OwnRoot 'release-fetch'
+    $up = New-Repo (Join-Path $case 'upstream')
+    $mainHead = Add-Commit $up 'a.txt' 'a' 'main'
+    & $GitExe -C $up branch -M main
+    $relHead = Add-Commit $up 'b.txt' 'b' 'release'
+    & $GitExe -C $up branch -f release/0.54 $relHead
+    & $GitExe -C $up reset -q --hard $mainHead
+    $repo = New-Repo (Join-Path $case 'clone')
+    & $GitExe -C $repo remote add upstream $up
+    & $GitExe -C $repo config remote.upstream.fetch '+refs/heads/main:refs/remotes/upstream/main'
+    & $GitExe -C $repo fetch -q upstream
+    Check (-not (Try-Git $repo rev-parse --verify --quiet refs/remotes/upstream/release/0.54)) 'fixture: a main-only refspec does not bring the release branch'
+    $NoFetch = $false; $ReleaseBranch = 'release/0.54'
+    Fetch-ReleaseBranch $repo
+    Check ("$(Try-Git $repo rev-parse --verify --quiet refs/remotes/upstream/release/0.54)".Trim() -ceq $relHead) 'the release branch is fetched by its full name'
+    Invoke-Git $repo update-ref refs/remotes/upstream/release/0.99 $mainHead
+    $ReleaseBranch = 'release/0.99'
+    Fetch-ReleaseBranch $repo
+    Check (-not (Try-Git $repo rev-parse --verify --quiet refs/remotes/upstream/release/0.99)) 'a branch upstream does not have: no error, the stale tracking ref goes'
+    $NoFetch = $true; $ReleaseBranch = 'release/0.54'
+    Invoke-Git $repo update-ref -d refs/remotes/upstream/release/0.54
+    Fetch-ReleaseBranch $repo
+    Check (-not (Try-Git $repo rev-parse --verify --quiet refs/remotes/upstream/release/0.54)) '-NoFetch: nothing is fetched'
+}
+
+# ================= 发版 PR 先合了、再带 -ReviewedHead 重跑：清单写上 ReviewedHead，不停下
+Write-Host '== Open-ReleasePr: already merged release PR'
+& {
+    $case = Join-Path $OwnRoot 'merged-release-pr'
+    $Wt = $Repository = New-Repo $case
+    $head = Add-Commit $Wt 'a.txt' 'release' 'release prep'
+    Invoke-Git $Wt update-ref "refs/remotes/upstream/release/0.52" $head
+    $ReleaseBranch = 'release/0.52'; $RelBranch = 'release-prep/0.52.1'; $NoFetch = $true; $DryRun = $false
+    $WorkRoot = $case; $StatePath = Join-Path $case 'chain-state.json'; $Utf8 = [Text.UTF8Encoding]::new($false)
+    $State = @{ pr = $null; reviewed = '' }
+    $realGit = $GitExe
+    $GitExe = { if ($args -contains 'push') { $global:LASTEXITCODE = 0; return }; & $realGit @args }
+    function Get-Fork { 'fork' }
+    function Find-Pr { [pscustomobject]@{ number = 715; state = 'MERGED'; url = 'https://example.invalid/pull/715' } }
+    function Get-GhJson { [pscustomobject]@{ headRefOid = $head } }
+    $ReviewedHead = $head
+    Open-ReleasePr @($gold, $patched) @()
+    $plan = Import-PowerShellDataFile -LiteralPath $PlanPath
+    Check ($plan.ReleasePr -eq 715 -and $plan.ReviewedHead -ceq $head -and $State.pr.merged) 'merged release PR whose head is -ReviewedHead: the plan gets ReviewedHead, the chain finishes'
+    $ReviewedHead = ''
+    Check-Throws { Open-ReleasePr @($gold, $patched) @() } "已经合了.*-ReviewedHead $head" 'merged release PR without -ReviewedHead still stops and says how to mark it'
+    $ReviewedHead = 'f' * 40
+    Check-Throws { Open-ReleasePr @($gold, $patched) @() } '已经合了' 'merged release PR with another head stops'
+}
+
+# ================= collect-changelog.ps1 自己也拆逗号（发版链给的是一个逗号连起来的实参）
+Write-Host '== collect-changelog.ps1 -Hold / -Unhold'
+& {
+    $case = Join-Path $OwnRoot 'collect-args'
+    New-Item -ItemType Directory -Path $case | Out-Null
+    $fake = Join-Path $case 'python.cmd'
+    [IO.File]::WriteAllText($fake, "@echo off`r`n(echo %*)>`"%~dp0args.txt`"`r`n")
+    $config = Join-Path $case 'local.psd1'
+    [IO.File]::WriteAllText($config, '@{}')
+    $saved = $env:MODAVD_TOOLS_CONFIG
+    try {
+        $env:MODAVD_TOOLS_CONFIG = $config
+        & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'collect-changelog.ps1') -Build 0.53 -Version 0.54.1 -Repository $case -Python $fake `
+            -Hold 'ModAVD:a.fix.md,ModAVDManager:b.fix.md' -Unhold 'ModAVDManager:576-next-keymap-live.fix.md' | Out-Null
+    } finally { $env:MODAVD_TOOLS_CONFIG = $saved }
+    $sent = if (Test-Path -LiteralPath (Join-Path $case 'args.txt')) { [IO.File]::ReadAllText((Join-Path $case 'args.txt')) } else { '' }
+    Check ($sent.Contains('--hold ModAVD:a.fix.md --hold ModAVDManager:b.fix.md') -and
+        $sent.Contains('--unhold ModAVDManager:576-next-keymap-live.fix.md')) "collect-changelog.ps1 splits a comma-joined -Hold / -Unhold into one --hold / --unhold each ($($sent.Trim()))"
+}
 
 # ================= Get-KernelsuNextDir：新引擎随包的 KernelSU 文件从哪取（gh 和 release_tools.py 都换成假的）
 $ArtifactRoot = Join-Path $OwnRoot 'ksu-artifacts'
