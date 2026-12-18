@@ -120,6 +120,13 @@ $IssuesFile = ''
     $holds = @(Resolve-NextOnlyIncomingHolds @())
     Check ($holds.Count -eq 1 -and $holds[0] -ceq 'classic-topic') 'incoming plan: an unlinked Classic topic is automatically held in both stages'
     Check ($IncomingWarnings.Count -eq 1 -and $IncomingWarnings[0] -match 'classic-topic') 'incoming plan: warn which Classic topics were retained automatically'
+    [IO.File]::WriteAllLines($wtTool, $contents + 'print("benign fixture warning from Python stderr", file=sys.stderr)')
+    $holds = @(Resolve-NextOnlyIncomingHolds @())
+    Check ($holds.Count -eq 1 -and $holds[0] -ceq 'classic-topic') 'incoming plan: parse valid stdout JSON despite a benign stderr diagnostic'
+
+    # Even valid stdout is not trustworthy when the child process failed.
+    [IO.File]::WriteAllLines($wtTool, $contents + @('print("fixture failure from Python stderr", file=sys.stderr)', 'sys.exit(23)'))
+    Check-Throws { Resolve-NextOnlyIncomingHolds @('classic-topic') } 'release_tools\.py 返回 23' 'incoming plan: a nonzero exit still stops before parsing valid stdout'
 }
 
 function New-Repo([string]$path) {

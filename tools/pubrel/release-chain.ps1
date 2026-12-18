@@ -1646,8 +1646,9 @@ function Resolve-NextOnlyIncomingHolds([string[]]$Explicit) {
         '--window-archive', $WindowArchive, '--window-manifest', $WindowManifest, '--window-source', $WindowSource,
         '--baseline', $WindowBaseline)
     $a += @($Explicit | ForEach-Object { "--keep-incoming=$_" })
-    $plan = (& $Python -B -I -X utf8 $wtTool @a 2>&1) -join [Environment]::NewLine
-    if ($LASTEXITCODE) { Stop-Chain "不能在汇总前核对仅新引擎包的 incoming：$plan" }
+    # The plan is machine-readable stdout. Let Python's stderr reach the console separately.
+    $plan = (& $Python -B -I -X utf8 $wtTool @a) -join [Environment]::NewLine
+    if ($LASTEXITCODE) { Stop-Chain "不能在汇总前核对仅新引擎包的 incoming（release_tools.py 返回 $LASTEXITCODE，详见上面的错误输出）。" }
     $auto = @($plan | ConvertFrom-Json)
     $related = @(foreach ($e in $auto) {
         if ($e.refs -or $e.fragments) { $e.topic; continue }
