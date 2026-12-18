@@ -119,7 +119,7 @@ if ($PSBoundParameters.ContainsKey('WindowArchive') -or $PSBoundParameters.Conta
     try { $Python = Resolve-ReleasePython $Python }
     catch { Stop-Chain $_.Exception.Message }
     if (-not $WindowArchive -or -not $WindowManifest) { Stop-Chain '-WindowArchive and -WindowManifest go together' }
-    if (-not $Version -or -not $WindowSource) { Stop-Chain 'Independent window requires explicit -Version and -WindowSource' }
+    if (-not $Version -or -not $WindowSource) { Stop-Chain 'Independent window requires explicit -Version and -WindowSource; see tools/build/README.en.md#rotating-the-lock-for-a-new-release' }
     try { $WindowBaseline = Use-Local Baseline $null '-Baseline' -Optional }
     catch { Stop-Chain $_.Exception.Message }
     $sourceArgs = @('window-source-check', '--window-archive', $WindowArchive, '--window-manifest', $WindowManifest,

@@ -371,9 +371,9 @@ pwsh -NoProfile -File tools/pubrel/test-release-chain.ps1
 sdk/emulator，独立窗口在 window/，不再额外放一份旧的根目录 fishtank.exe。随包管理器必须含 #491。
 传独立归档时发布链默认挑完整经典 SDK，不挑 -w SDK。发布链第 0 步、预检和组包用已有发版基准核源码登记：
 八份 Qt 6.5.3 官方模块源码需对上 0.53.0 公开校验和及冻结的基准校验和；归档内的
-LICENSES/window-source-lock.json 及 QEMU 提交须对上仓库钉好的 53 项清单和登记的补丁树（patches/BASE.md）。
+LICENSES/window-source-lock.json 及 QEMU 提交须对上仓库钉好的项目清单和登记的补丁树（patches/BASE.md）。
 发版离线从该检出核锁定提交的 Git 树，重算 window.xml 哈希，核归档中的 GPL-2.0 全文与 QEMU COPYING 钉值。
-锁登记的版本及 window/qemu/<版本> 必须对应 -Version；不能把 0.53.0 的经典来源旧锁或归档改名当 1.0.0 用。
+锁及 QEMU、gfxstream、Crashpad 补丁组对应 -Version；gfxstream 或 Crashpad 若无新补丁，必须显式登记实际沿用的早期版本。不能把旧锁或归档改名为新版，完整步骤见[新版本换锁](../build/README.md#新版本换锁)。
 源码 ZIP 带锁表和 SOURCES.txt 的独立窗口段落，附 [ModAVD 官方 Qt 源码镜像和校验表](https://github.com/ModAVD/ModAVDQt/releases/tag/v6.5.3)及 Qt Project 上游地址。
 沿用 0.53.0 源码包做法，不声称还原 Google 当时 CI 的
 确切输入。缺项或内容改变就停止；实际发放前仍需核升级路线。

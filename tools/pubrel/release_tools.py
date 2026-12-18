@@ -2922,7 +2922,8 @@ def standalone_window_args(args, snapshot):
             raise ValueError("--window-source only goes with an independent window archive and manifest")
         return None
     if not getattr(args, "version", None):
-        raise ValueError("Independent window requires an explicit numeric release version (--version)")
+        raise ValueError(f"Independent window requires an explicit numeric release version (--version); "
+                         f"see {window_source.LOCK_GUIDE}")
     if not getattr(args, "next_engine", None) or not getattr(args, "next_engine_manifest", None):
         raise ValueError("Independent window requires a checked Next engine")
     if snapshot.get("window_build"):
@@ -2950,15 +2951,18 @@ WINDOW_QT_MODULES = ("qtbase", "qtdeclarative", "qtimageformats", "qtpositioning
 
 def window_registration(baseline, version, source):
     """Verify the claimed release and checkout before trusting the official Qt baseline."""
-    lock, records = window_source.read_lock(WINDOW_SOURCE_LOCK.read_bytes(), WINDOW_MANIFEST.read_bytes(), version)
+    base = REPO / "patches/BASE.md"
+    lock, records = window_source.read_lock(WINDOW_SOURCE_LOCK.read_bytes(), WINDOW_MANIFEST.read_bytes(),
+                                           version, base.read_text(encoding="utf-8"))
     series = load(REPO / "patches/series.json")
     for path in window_source.PATCH_ROOTS:
         record = records[path]
         group = record["patch_group"]
         matched = [entry for entry in series if entry["dir"] == group]
         if (len(matched) != 1 or matched[0].get("repo") != path or matched[0].get("tree") != record["tree"]
-                or not (REPO / "patches" / group).is_dir() or not (REPO / "patches/BASE.md").is_file()):
-            raise ValueError(f"Independent window patch/source registration differs: {path} ({group})")
+                or not (REPO / "patches" / group).is_dir()):
+            raise ValueError(f"Independent window patch/source registration differs: {path} ({group}); "
+                             f"see {window_source.LOCK_GUIDE}")
     if not baseline:
         raise ValueError("Independent window needs the registered Qt source baseline (--baseline)")
     baseline = Path(baseline)
@@ -3009,7 +3013,9 @@ def check_window_source_member(inp, registration):
     actual = json.loads(raw, object_pairs_hook=checks.strict_json_pairs)
     # JSON formatting may differ, but bool/int equality in Python is not identity.
     if json.dumps(actual, sort_keys=True) != json.dumps(registration["lock"], sort_keys=True):
-        raise ValueError("Independent window archive source lock differs from the registered 53-project lock")
+        count = len(registration["lock"]["projects"])
+        raise ValueError(f"Independent window archive source lock differs from the registered {count}-project lock; "
+                         f"see {window_source.LOCK_GUIDE}")
     inp.seek(0)
 
 
@@ -4617,11 +4623,14 @@ def sources(args):
 
 def window_sources_text(window):
     lock = window["lock"]
-    replay = "\n".join(f"  {p['repo']} @ {p['commit']}: patches/{p['patch_group']}/; tree {p['tree']}"
-                       for p in lock["projects"] if "patch_group" in p)
+    def replay_line(p):
+        reused = (f"; unchanged from {p['reuse']['from_release']} (no new patches)" if "reuse" in p else "")
+        return f"  {p['repo']} @ {p['commit']}: patches/{p['patch_group']}/; tree {p['tree']}{reused}"
+    replay = "\n".join(replay_line(p) for p in lock["projects"] if "patch_group" in p)
+    count = len(lock["projects"])
     qt = "\n".join(f"  {digest}  {name}" for name, digest in window["qt_6_5_3"].items())
     return ("\n独立窗口 / Independent Fishtank window (sdk/emulator/window/)\n"
-            f"  Release lock: {lock['release_version']}; window-source-lock.json lists 53 public project URLs and commits.\n"
+            f"  Release lock: {lock['release_version']}; window-source-lock.json lists {count} public project URLs and commits.\n"
             f"  ModAVD public manifests/window.xml @ {lock['manifest_commit']}; SHA-256 {lock['manifest_sha256']} (LF).\n"
             "  Patched public sources (patches and original licences: patches/BASE.md in the ModAVD repository):\n"
             f"{replay}\n"

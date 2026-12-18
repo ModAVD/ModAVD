@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest import mock
+import xml.etree.ElementTree as ET
 import zipfile
 
 HERE = Path(__file__).resolve().parent
@@ -54,20 +55,41 @@ class WindowProducerTest(unittest.TestCase):
         return window.build_archive(self.install, self.licenses, self.out, **self.kw)
 
     def test_public_lock_matches_manifest_and_exact_windows_projects(self):
-        import xml.etree.ElementTree as ET
         manifest = (window.ROOT / "manifests/window.xml").read_bytes()
         root = ET.fromstring(manifest)
         records = json.loads(window.LOCK.read_bytes())
         self.assertRegex(records["manifest_commit"], r"^[a-f0-9]{40}$")
         self.assertRegex(records["manifest_sha256"], r"^[a-f0-9]{64}$")
-        self.assertEqual(window.window_source.read_lock(window.LOCK.read_bytes(), manifest, self.version)[0], records)
-        self.assertEqual(len(records["projects"]), 53)
+        base = (window.ROOT / "patches/BASE.md").read_text(encoding="utf-8")
+        self.assertEqual(window.window_source.read_lock(window.LOCK.read_bytes(), manifest, self.version, base)[0], records)
+        self.assertEqual(len(records["projects"]), len(root.findall("project")))
         self.assertEqual({x["path"] for x in records["projects"]}, {x.get("path") for x in root.findall("project")})
         for record in records["projects"]:
             self.assertRegex(record["commit"], r"^[a-f0-9]{40}$")
             entry = root.find(f"project[@path='{record['path']}']")
             if len(entry.get("revision")) == 40:
                 self.assertEqual(record["commit"], entry.get("revision"))
+
+    def test_project_count_follows_the_manifest_without_accepting_duplicates(self):
+        source = window.window_source
+        manifest = ET.fromstring((window.ROOT / source.MANIFEST_NAME).read_bytes())
+        lock = json.loads(window.LOCK.read_bytes())
+        base = (window.ROOT / "patches/BASE.md").read_text(encoding="utf-8")
+        removable = next(p for p in manifest.findall("project") if p.get("path") not in source.PATCH_ROOTS)
+        removed = removable.get("path")
+        manifest.remove(removable)
+        lock["projects"] = [p for p in lock["projects"] if p["path"] != removed]
+
+        def read():
+            raw = ET.tostring(manifest, encoding="utf-8")
+            lock["manifest_sha256"] = source.digest_lf(raw)
+            return source.read_lock(json.dumps(lock).encode(), raw, self.version, base)[1]
+
+        self.assertEqual(len(read()), len(manifest.findall("project")))
+        lock["projects"].append(lock["projects"][0])
+        count = len(lock["projects"])
+        with self.assertRaisesRegex(ValueError, f"{count}-entry project lock"):
+            read()
 
     def test_real_zip_round_trip_and_canonical_required_case(self):
         archive, manifest = self.create()
@@ -197,9 +219,13 @@ class WindowProducerTest(unittest.TestCase):
                     project_list.write_text(listing, encoding="utf-8")
                     window.lock_checkout(src, self.version)
             project_list.write_text(public_paths, encoding="utf-8")
-            active.write_text('<manifest><include name="full.xml" /></manifest>', encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "Effective Repo manifest"):
-                window.lock_checkout(src, self.version)
+            for spelling in ("./manifests/window.xml", "manifests\\window.xml"):
+                active.write_text(f'<manifest><include name="{spelling}" /></manifest>', encoding="utf-8")
+                self.assertEqual(window.lock_checkout(src, self.version)[0], self.kw["commit"])
+            for invalid in ("full.xml", "manifests/../manifests/window.xml", "C:/manifests/window.xml"):
+                active.write_text(f'<manifest><include name="{invalid}" /></manifest>', encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, r"repo init -m manifests/window.xml"):
+                    window.lock_checkout(src, self.version)
             active.write_text('<manifest><include name="manifests/window.xml" /></manifest>', encoding="utf-8")
             overlays = src / ".repo/local_manifests"
             overlays.mkdir()

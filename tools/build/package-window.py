@@ -54,20 +54,22 @@ def lock_checkout(root, version):
     raw = LOCK.read_bytes()
     manifest = root / ".repo/manifests" / window_source.MANIFEST_NAME
     ordinary(manifest)
-    lock, records = window_source.read_lock(raw, manifest.read_bytes(), version)
+    base_text = (ROOT / "patches/BASE.md").read_text(encoding="utf-8")
+    lock, records = window_source.read_lock(raw, manifest.read_bytes(), version, base_text)
     window_source.check_checkout_inventory(root, records)
     window_source.verify_objects(root, lock, records)
     for path, p in records.items():
         project = root / path
         ordinary(project, directory=True)
-        if (Path(git(project, "rev-parse", "--show-toplevel")).resolve() != project.resolve()
-                or git(project, "rev-parse", "HEAD") != p["commit"]):
-            raise ValueError(f"Checkout does not contain the locked public commit at {path}")
-        if git(project, "status", "--porcelain=v1", "--untracked-files=normal"):
-            raise ValueError(f"Tracked build source differs from its lock: {path}")
-        remotes = (git(project, "remote", "get-url", name) for name in git(project, "remote").splitlines())
-        if not any(url.rstrip("/").removesuffix(".git") == p["repo"] for url in remotes):
-            raise ValueError(f"Expected public source URL not found for {path}")
+        with window_source.require_checkout_objects(path, p["commit"]):
+            if (Path(git(project, "rev-parse", "--show-toplevel")).resolve() != project.resolve()
+                    or git(project, "rev-parse", "HEAD") != p["commit"]):
+                raise ValueError(f"Checkout does not contain the locked public commit at {path}")
+            if git(project, "status", "--porcelain=v1", "--untracked-files=normal"):
+                raise ValueError(f"Tracked build source differs from its lock: {path}")
+            remotes = (git(project, "remote", "get-url", name) for name in git(project, "remote").splitlines())
+            if not any(url.rstrip("/").removesuffix(".git") == p["repo"] for url in remotes):
+                raise ValueError(f"Expected public source URL not found for {path}")
     return records[window_source.QEMU]["commit"], raw
 
 

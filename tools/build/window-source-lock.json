@@ -50,7 +50,11 @@
       "repo": "https://github.com/ModAVD/ModAVDCrashpad",
       "commit": "048e02250ad89bad0a11d3c5d16702556f2aaf51",
       "patch_group": "crashpad/module-version22",
-      "tree": "0a3c056231f5257034514ae8d83192de388351f0"
+      "tree": "0a3c056231f5257034514ae8d83192de388351f0",
+      "reuse": {
+        "from_release": "0.51.0",
+        "no_new_patches": true
+      }
     },
     {
       "path": "external/curl",

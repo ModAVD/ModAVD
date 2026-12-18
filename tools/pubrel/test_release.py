@@ -95,8 +95,11 @@ def synthetic_window_source_baseline(root):
             files["COPYING"] = WINDOW_COPYING_FIXTURE
         record["commit"], record["tree"] = fixture_commit(source / path, files)
         registered = next(entry for entry in series if entry["dir"] == record["patch_group"])
-        if path == window_source.QEMU:
-            record["patch_group"] = "window/qemu/" + lock["release_version"]
+        family = window_source.PATCH_ROOTS[path]
+        if family == "crashpad":
+            record["reuse"] = {"from_release": "0.53.0", "no_new_patches": True}
+        else:
+            record["patch_group"] = f"window/{family}/{lock['release_version']}"
             registered["dir"] = record["patch_group"]
         registered["tree"] = record["tree"]
         (fixture / "patches" / record["patch_group"]).mkdir(parents=True)
@@ -1286,6 +1289,7 @@ class ReleaseChecks(unittest.TestCase):
         p = run()
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("patch group", p.stderr)
+        self.assertIn(window_source.LOCK_GUIDE, p.stderr)
         qemu["patch_group"] = group
         release.save(lock_file, lock)
         manifest_path = fixture / "manifests/window.xml"
@@ -1317,6 +1321,19 @@ class ReleaseChecks(unittest.TestCase):
         qemu["tree"] = group_record["tree"] = original_tree
         release.save(lock_file, lock)
         release.save(tree_file, series)
+        # Force a genuine missing local Git object without hitting a remote.
+        path = source / qemu["path"] / ".git/objects" / original_tree[:2] / original_tree[2:]
+        parked = path.with_suffix(".fixture-parked")
+        path.rename(parked)
+        try:
+            p = run()
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn(qemu["commit"], p.stderr)
+            self.assertIn("re-check out that exact commit", p.stderr)
+            self.assertIn(window_source.LOCK_GUIDE, p.stderr)
+            self.assertNotIn("exit status", p.stderr)
+        finally:
+            parked.rename(path)
         target = baseline / "source/qtwebengine-everywhere-src-6.5.3.tar.xz"
         valid = target.read_bytes()
         target.unlink()
@@ -1333,6 +1350,54 @@ class ReleaseChecks(unittest.TestCase):
         p = run()
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("differs from frozen mas30 reference", p.stderr)
+
+
+    def test_independent_window_dependency_groups_require_a_version_or_proven_reuse(self):
+        root = self.folder()
+        fixture, baseline, source, lock = synthetic_window_source_baseline(root)
+        lock_path = fixture / "tools/build/window-source-lock.json"
+        series_path = fixture / "patches/series.json"
+        base_path = fixture / "patches/BASE.md"
+        gfx = next(p for p in lock["projects"] if p["path"] == "hardware/google/gfxstream")
+        crashpad = next(p for p in lock["projects"] if p["path"] == "external/crashpad")
+        version = lock["release_version"]
+        with mock.patch.multiple(release, REPO=fixture, HERE=fixture / "tools/pubrel",
+                                 WINDOW_SOURCES_BASELINE=fixture / "release/0.53.0.sources.SHA256SUMS.txt",
+                                 WINDOW_SOURCE_LOCK=lock_path, WINDOW_MANIFEST=fixture / "manifests/window.xml"):
+            self.assertEqual(release.window_registration(baseline, version, source)["lock"], lock)
+            for record, edit in [
+                (gfx, {"patch_group": "gfxstream/0.53.0"}),
+                (gfx, {"patch_group": "gfxstream/0.53.0", "reuse": {"from_release": "0.51.0", "no_new_patches": True}}),
+                (gfx, {"patch_group": "gfxstream/0.53.0", "reuse": {"from_release": "0.53.0", "no_new_patches": False}}),
+                (crashpad, {"reuse": {"from_release": version, "no_new_patches": True}}),
+                (crashpad, {"reuse": {"from_release": "0.53.0", "no_new_patches": "true"}}),
+                (crashpad, {"reuse": None}),
+            ]:
+                original = record.copy()
+                record.update(edit)
+                release.save(lock_path, lock)
+                with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, "patch group.*no new patches"):
+                    release.window_registration(baseline, version, source)
+                record.clear()
+                record.update(original)
+            old_group = gfx["patch_group"]
+            # A previously published independent window group is also eligible.
+            prior_group = "window/gfxstream/0.99.0"
+            gfx.update(patch_group=prior_group, reuse={"from_release": "0.99.0", "no_new_patches": True})
+            series = release.load(series_path)
+            next(entry for entry in series if entry["dir"] == old_group)["dir"] = prior_group
+            (fixture / "patches" / prior_group).mkdir(parents=True)
+            release.save(series_path, series)
+            release.save(lock_path, lock)
+            verified = release.window_registration(baseline, version, source)
+            self.assertEqual(verified["lock"], lock)
+            self.assertIn("unchanged from 0.99.0 (no new patches)", release.window_sources_text(verified))
+            # For a Classic-named group, BASE.md must map the exact prior release.
+            old_base = base_path.read_text(encoding="utf-8")
+            base_path.write_text(old_base.replace("| crashpad/module-version22 |", "| crashpad/other-group |"),
+                                 encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "crashpad patch group"):
+                release.window_registration(baseline, version, source)
 
 
     def test_independent_window_sources_keeps_verified_qt_assets_and_lock(self):
@@ -1358,6 +1423,8 @@ class ReleaseChecks(unittest.TestCase):
                 self.assertIn(f"{digest}  {name}", described)
                 self.assertEqual(release.sha(src / name), digest)
             self.assertIn("patches/window/qemu/1.0.0/", described)
+            self.assertIn(f"lists {len(lock['projects'])} public project URLs", described)
+            self.assertIn("unchanged from 0.53.0 (no new patches)", described)
             self.assertIn(release.WINDOW_QT_SOURCE_OFFER, described)
             self.assertIn(release.WINDOW_QT_SOURCE_SUMS, described)
             self.assertIn(release.WINDOW_QT_UPSTREAM, described)

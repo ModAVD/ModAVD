@@ -1,10 +1,11 @@
 """Offline provenance and notice checks for the independent Windows window."""
+from contextlib import contextmanager
 import csv
 import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import stat
 import subprocess
@@ -16,7 +17,7 @@ import checks
 MANIFEST_NAME = "manifests/window.xml"
 QEMU = "external/qemu"
 PATCH_ROOTS = {QEMU: "qemu", "hardware/google/gfxstream": "gfxstream", "external/crashpad": "crashpad"}
-PROJECT_COUNT = 53
+LOCK_GUIDE = "tools/build/README.en.md#rotating-the-lock-for-a-new-release"
 VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 NOTICE_MAX = 8 * 1024 * 1024
 COPYING_MAX = 128 * 1024
@@ -32,23 +33,63 @@ def digest_lf(raw):
 
 def check_version(lock, version):
     if not is_match(VERSION, version):
-        raise ValueError("Independent window requires an explicit numeric release version")
+        raise ValueError(f"Independent window requires an explicit numeric release version; see {LOCK_GUIDE}")
     if not isinstance(lock, dict):
         raise ValueError("Invalid independent window source lock")
     if lock.get("release_version") != version:
         raise ValueError(f"Independent window source lock is for release {lock.get('release_version')!r}, not {version}; "
-                         "register this release's public window source and patch group first")
+                         f"register this release's public window source and patch groups first; see {LOCK_GUIDE}")
 
 
-def read_lock(raw, manifest, version):
+def version_key(version):
+    return tuple(map(int, version.split(".")))
+
+
+def classic_release_group(base_text, version, family):
+    """Read the earlier released group's identity from the Classic source table."""
+    index = tuple(PATCH_ROOTS.values()).index(family) + 1
+    rows = []
+    for line in base_text.splitlines():
+        if not line.startswith("|"):
+            continue
+        fields = [cell.strip().strip(chr(96)) for cell in line.split("|")[1:-1]]
+        if (len(fields) == 4 and re.match(re.escape(version) + r"(?:$|[（ (])", fields[0])
+                and all(group.startswith(family + "/") for family, group in zip(PATCH_ROOTS.values(), fields[1:]))):
+            rows.append(fields[index])
+    return rows[0] if len(rows) == 1 else None
+
+
+def check_patch_group(record, path, version, base_text):
+    family = PATCH_ROOTS[path]
+    group = record.get("patch_group")
+    if (not is_match(r"[a-f0-9]{40}", record.get("tree"))
+            or not is_match(r"(?:window/)?" + family + r"/[A-Za-z0-9][A-Za-z0-9_.-]*", group)):
+        raise ValueError(f"Invalid independent window patch/source registration: {path}; see {LOCK_GUIDE}")
+    # These two groups were the published 0.53.0 Classic source offer, not a
+    # precedent for choosing a stale group for a new release.
+    legacy = version == "0.53.0" and family in ("qemu", "gfxstream") and group == f"{family}/{version}"
+    if "reuse" not in record and (legacy or group == f"window/{family}/{version}"):
+        return
+    reuse = record.get("reuse")
+    if (path != QEMU and isinstance(reuse, dict) and set(reuse) == {"from_release", "no_new_patches"}
+            and reuse["no_new_patches"] is True and is_match(VERSION, reuse["from_release"])
+            and version_key(reuse["from_release"]) < version_key(version)):
+        previous = reuse["from_release"]
+        if group in (f"window/{family}/{previous}", classic_release_group(base_text, previous, family)):
+            return
+    raise ValueError(f"Independent window {family} patch group {group!r} does not match release {version}; "
+                     f"gfxstream/Crashpad reuse must name a verified earlier group with no new patches; see {LOCK_GUIDE}")
+
+
+def read_lock(raw, manifest, version, base_text):
     lock = json.loads(raw, object_pairs_hook=checks.strict_json_pairs)
     if not isinstance(lock, dict) or type(lock.get("schema")) is not int or lock["schema"] != 1:
         raise ValueError("Invalid independent window source lock schema")
     check_version(lock, version)
     if (not is_match(r"[a-f0-9]{40}", lock.get("manifest_commit"))
             or not is_match(r"[a-f0-9]{64}", lock.get("qemu_copying_sha256"))
-            or not isinstance(lock.get("projects"), list) or len(lock["projects"]) != PROJECT_COUNT):
-        raise ValueError("Independent window source registration lacks the public 53-project lock")
+            or not isinstance(lock.get("projects"), list) or not lock["projects"]):
+        raise ValueError(f"Independent window source registration lacks the public project lock; see {LOCK_GUIDE}")
     if digest_lf(manifest) != lock.get("manifest_sha256"):
         raise ValueError("Independent window window.xml SHA-256 differs from the registered manifest")
     try:
@@ -62,9 +103,10 @@ def read_lock(raw, manifest, version):
     remotes = {r.get("name"): r.get("fetch", "").rstrip("/") for r in root.findall("remote")}
     projects = {p.get("path"): p for p in root.findall("project")}
     records = {p["path"]: p for p in lock["projects"]}
-    if (len(root.findall("project")) != PROJECT_COUNT or len(projects) != PROJECT_COUNT
+    count = len(lock["projects"])
+    if (len(root.findall("project")) != len(projects) or len(records) != count
             or set(records) != set(projects) or not PATCH_ROOTS.keys() <= records.keys()):
-        raise ValueError("Independent window manifest/lock does not contain the exact 53-project set")
+        raise ValueError(f"Independent window manifest must match the exact {count}-entry project lock; see {LOCK_GUIDE}")
     for name, project in projects.items():
         if not is_match(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", name):
             raise ValueError("Unsafe project path in the independent window manifest")
@@ -78,17 +120,8 @@ def read_lock(raw, manifest, version):
                 or (is_match(r"[a-f0-9]{40}", revision) and found["commit"] != revision)):
             raise ValueError(f"Independent window source registration lock differs from the public manifest: {name}")
         if name in PATCH_ROOTS:
-            group = found.get("patch_group")
-            if (not is_match(r"[a-f0-9]{40}", found.get("tree"))
-                    or not is_match(r"(?:window/)?" + PATCH_ROOTS[name] + r"/[A-Za-z0-9][A-Za-z0-9_.-]*", group)):
-                raise ValueError(f"Invalid independent window patch/source registration: {name}")
-            if name == QEMU:
-                # 0.53 was recovered from the Classic source offer. New
-                # independent windows follow the existing window/ series convention.
-                legacy = version == "0.53.0" and group == "qemu/0.53.0"
-                if not legacy and group != f"window/qemu/{version}":
-                    raise ValueError(f"Independent window QEMU patch group {group!r} does not match release {version}")
-        elif "patch_group" in found or "tree" in found:
+            check_patch_group(found, name, version, base_text)
+        elif any(field in found for field in ("patch_group", "tree", "reuse")):
             raise ValueError(f"Unexpected patch/source registration: {name}")
     return lock, records
 
@@ -108,18 +141,30 @@ def git_bytes(repo, *args):
     env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     return subprocess.check_output(
         ["git", "--no-optional-locks", "--no-replace-objects", "-c", "core.fsmonitor=false",
-         "-C", str(repo), *args], env=env)
+         "-C", str(repo), *args], env=env, stderr=subprocess.PIPE)
 
 
 def git_text(repo, *args):
     return git_bytes(repo, *args).decode("utf-8").strip()
 
 
+@contextmanager
+def require_checkout_objects(label, commit):
+    try:
+        yield
+    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+        raise ValueError(f"Cannot read local Git objects for {label} at locked commit {commit}; "
+                         f"re-check out that exact commit in a fresh slim checkout (--source for packaging, "
+                         f"-WindowSource for release); "
+                         f"see {LOCK_GUIDE}") from exc
+
+
 def prove_project(project, commit):
     ordinary(project, directory=True)
     if (Path(git_text(project, "rev-parse", "--show-toplevel")).resolve() != project.resolve()
             or git_text(project, "rev-parse", "HEAD") != commit):
-        raise ValueError(f"Checkout does not contain the locked public commit at {project.name}")
+        raise ValueError(f"Checkout does not contain locked public commit {commit} at {project.name}; "
+                         f"re-check out that exact commit; see {LOCK_GUIDE}")
 
 
 def verify_objects(source, lock, records):
@@ -131,8 +176,9 @@ def verify_objects(source, lock, records):
         ordinary(folder, directory=True)
     manifest_checkout = source / ".repo/manifests"
     commit = lock["manifest_commit"]
-    prove_project(manifest_checkout, commit)
-    raw = git_bytes(manifest_checkout, "cat-file", "blob", f"{commit}:{MANIFEST_NAME}")
+    with require_checkout_objects("the public manifest", commit):
+        prove_project(manifest_checkout, commit)
+        raw = git_bytes(manifest_checkout, "cat-file", "blob", f"{commit}:{MANIFEST_NAME}")
     if digest_lf(raw) != lock["manifest_sha256"]:
         raise ValueError("Independent window window.xml Git blob differs from the registered manifest")
     for path in PATCH_ROOTS:
@@ -142,12 +188,15 @@ def verify_objects(source, lock, records):
                 break
             ordinary(parent, directory=True)
         record = records[path]
-        prove_project(project, record["commit"])
-        if git_text(project, "rev-parse", "--verify", record["commit"] + "^{tree}") != record["tree"]:
-            raise ValueError(f"Independent window locked commit tree differs: {path}")
-        if git_text(project, "cat-file", "-t", record["tree"]) != "tree":
-            raise ValueError(f"Independent window locked tree object is not available: {path}")
-    copying = git_bytes(source / QEMU, "cat-file", "blob", records[QEMU]["commit"] + ":COPYING")
+        commit = record["commit"]
+        with require_checkout_objects(path, commit):
+            prove_project(project, commit)
+            if git_text(project, "rev-parse", "--verify", commit + "^{tree}") != record["tree"]:
+                raise ValueError(f"Independent window locked commit tree differs: {path}")
+            if git_text(project, "cat-file", "-t", record["tree"]) != "tree":
+                raise ValueError(f"Independent window locked object is not a tree: {path}")
+    with require_checkout_objects(QEMU, records[QEMU]["commit"]):
+        copying = git_bytes(source / QEMU, "cat-file", "blob", records[QEMU]["commit"] + ":COPYING")
     check_copying(io.BytesIO(copying), lock)
 
 
@@ -159,20 +208,27 @@ def check_checkout_inventory(source, expected):
         if any(override.glob("*.xml")):
             raise ValueError("Local manifest overrides are not part of the pinned public build")
     active = repo / "manifest.xml"
-    pinned = repo / "manifests" / MANIFEST_NAME
+    checkout = repo / "manifests"
+    pinned = checkout / MANIFEST_NAME
+    guide = (f"Effective Repo manifest is not the locked {MANIFEST_NAME}; "
+             f"re-initialize the fresh checkout with repo init -m {MANIFEST_NAME}; see {LOCK_GUIDE}")
     if active.is_symlink():
         if active.resolve() != pinned.resolve():
-            raise ValueError("Effective Repo manifest is not the locked window.xml")
+            raise ValueError(guide)
     else:
         ordinary(active)
         try:
             xml = ET.parse(active).getroot()
         except ET.ParseError as exc:
-            raise ValueError("Effective Repo manifest is not the locked window.xml") from exc
+            raise ValueError(guide) from exc
         include = list(xml)
         if (xml.tag != "manifest" or len(include) != 1 or include[0].tag != "include"
-                or include[0].attrib != {"name": MANIFEST_NAME} or len(include[0])):
-            raise ValueError("Effective Repo manifest is not the locked window.xml")
+                or set(include[0].attrib) != {"name"} or len(include[0])):
+            raise ValueError(guide)
+        chosen = PurePosixPath(include[0].get("name").replace("\\", "/"))
+        if (not chosen.parts or chosen.is_absolute() or ".." in chosen.parts
+                or any(":" in part for part in chosen.parts) or (checkout / chosen).resolve() != pinned.resolve()):
+            raise ValueError(guide)
     listing = repo / "project.list"
     ordinary(listing)
     paths = listing.read_text(encoding="utf-8").splitlines()

@@ -118,7 +118,7 @@ $major = if ($Build.StartsWith('mas')) { 0 } else { [int]($Build -split '\.')[0]
 $givenVersion = $Version
 if ([bool]$WindowArchive -ne [bool]$WindowManifest) { throw '-WindowArchive and -WindowManifest go together' }
 if ($WindowArchive -and (-not $givenVersion -or -not $WindowSource)) {
-    throw 'Independent window requires explicit -Version and -WindowSource'
+    throw 'Independent window requires explicit -Version and -WindowSource; see tools/build/README.en.md#rotating-the-lock-for-a-new-release'
 }
 if ($WindowSource -and -not $WindowArchive) { throw '-WindowSource requires the independent window archive and manifest' }
 $minorArgs = @(if ($MinorReason.Trim()) { "--minor-reason=$MinorReason" })
