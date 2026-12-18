@@ -343,16 +343,21 @@ It covers output ownership, path escape, deleting incoming even in a checkout wi
 
 ### Standalone window runtime (E33 Step 1)
 
-Pass -WindowArchive and -WindowManifest together to release.ps1 or release-chain.ps1,
-alongside the existing -NextEngine/-NextEngineManifest pair and a complete classic SDK.
+Pass -WindowArchive, -WindowManifest, an explicit -Version and the retained slim checkout
+as -WindowSource to release.ps1 or release-chain.ps1. Also pass the existing
+-NextEngine/-NextEngineManifest pair and a complete classic SDK.
 Omit both window inputs to keep the old behavior; do not combine them with a WindowOnly SDK
 snapshot. A transition package retains both engines in sdk/emulator, puts the independent
 runtime under window/, and omits the old root-level fishtank.exe. The bundled Manager must
 contain #491. When these inputs are present, the release chain defaults to the plain classic SDK
-instead of a -w SDK. Chain step 0, preflight and assembly check the existing source baseline:
+instead of a -w SDK. Before changing components, chain step 0 verifies the lock both from the launching checkout and from the release worktree that will assemble the package. A stale or mismatched worktree stops the chain. Keep all three window inputs outside the release output; do not put the release output inside the slim checkout. Preflight and assembly check the existing source baseline:
 all eight Qt 6.5.3 module tarballs must match the published 0.53.0 and frozen source checksums,
 and the ZIP's LICENSES/window-source-lock.json and QEMU revision must match the repository's
-53-project lock and registered patch trees (patches/BASE.md). The source ZIP carries the lock
+project lock and registered patch trees (patches/BASE.md). The tools verify the locked Git trees and
+window.xml hash offline from that checkout, and check the archived GPL-2.0 text against the pinned QEMU
+COPYING. The lock's release and the groups for QEMU, gfxstream and Crashpad must correspond to -Version.
+If gfxstream or Crashpad has no new patches, name the actual earlier release in the lock rather than silently
+reusing its group. Do not relabel an old lock or archive. See [rotating the lock for a new release](../build/README.en.md#rotating-the-lock-for-a-new-release). The source ZIP carries the lock
 and a SOURCES.txt entry linking the [official ModAVD Qt source mirror and checksums](https://github.com/ModAVD/ModAVDQt/releases/tag/v6.5.3)
 and the original Qt Project upstream. This is the existing source-bundle convention, not a reconstruction
 of Google's exact upstream CI inputs. Missing or modified source assets stop the release.
@@ -372,7 +377,8 @@ described in tools/build/README.en.md; do not substitute files from a Classic SD
 
 The tools check archive and member sizes and raw SHA-256 before staging. The outer schema-1
 window.file, size and sha256 still refer only to the executable. The paired source manifest
-is retained as window/runtime-manifest.json. Both input hashes feed the chain fingerprint.
+is retained as window/runtime-manifest.json. Both input hashes and the source-registration files
+feed the chain fingerprint.
 An independent window can accompany the dual-engine package. For assembly without a
 Classic SDK, use the separate Next-only route below. Neither path replaces runtime acceptance.
 
@@ -381,7 +387,7 @@ Classic SDK, use the separate Next-only route below. Neither path replaces runti
 Pass `-NextOnly` to `release-chain.ps1` or to `release.ps1` to explicitly build this package layout. Without it, the existing dual-engine route still uses its reviewed Classic SDK and source snapshot. The Next-only route does not take `-Sdk`, `-Snapshot` or a Classic build checkout. It needs these inputs in addition to the usual signed-off release inputs:
 
 - `-NextEngine` + `-NextEngineManifest`: the Next engine ZIP and its build manifest; the existing Next patch and provenance checks still apply.
-- `-WindowArchive` + `-WindowManifest`: the independently built window and its manifest. Its source registration and the compatible manager are still required; an unregistered window is refused.
+- `-WindowArchive` + `-WindowManifest`: the independently built window and its manifest, together with the explicit release version and retained checkout (-WindowSource). Its source registration and the compatible manager are still required; an unregistered window is refused.
 - `-NextSharedRuntime` + `-NextSharedSources`: the published ModAVD 0.53.0 win-x64 and sources ZIPs. The release checksum tables pin both. Only `qemu-img.exe` and its shared runtime DLLs are copied from the binary ZIP; the SDK notices come from the usual reviewed license package. The selected adjacent DLLs are the reviewed non-system PE dependencies: Android emulator base logging, Abseil, GLib, MSVCP140 and VCRUNTIME140/140_1. A window-private or lib64 copy is not the disk tool's dependency. Source artifacts remain available under their verified hashes, with separate records in the source package; do not substitute a Classic SDK or copy its launcher and QEMU runtime.
 - `-Prefetch`: the ModAVD prefetch payload pinned in `tools/gate/payload.SHA256SUMS.txt`.
 

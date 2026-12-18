@@ -364,13 +364,16 @@ pwsh -NoProfile -File tools/pubrel/test-release-chain.ps1
 
 ### 独立窗口运行时（E33 第 1 步）
 
-在 PowerShell 入口 release.ps1 或 release-chain.ps1 同时传 -WindowArchive 和
--WindowManifest，并仍传现有的 -NextEngine/-NextEngineManifest 和完整经典 SDK。
+在 PowerShell 入口 release.ps1 或 release-chain.ps1 同时传 -WindowArchive、-WindowManifest、
+明确的 -Version 和本轮保留的精简检出 -WindowSource，并仍传现有的
+-NextEngine/-NextEngineManifest 和完整经典 SDK。
 不传窗口参数时沿用旧路径；不能同时使用 -WindowOnly 的 SDK 快照。组包后的双引擎都留在
 sdk/emulator，独立窗口在 window/，不再额外放一份旧的根目录 fishtank.exe。随包管理器必须含 #491。
-传独立归档时发布链默认挑完整经典 SDK，不挑 -w SDK。发布链第 0 步、预检和组包用已有发版基准核源码登记：
+传独立归档时发布链默认挑完整经典 SDK，不挑 -w SDK。第 0 步先核启动脚本所在检出，再用真正组包的发版 worktree 核锁，之后才改组件；旧工具、不匹配的锁或未同步的 worktree 都停止。三个窗口输入必须放在发版输出之外，精简源码和输出不能互相包含。预检和组包用已有发版基准核源码登记：
 八份 Qt 6.5.3 官方模块源码需对上 0.53.0 公开校验和及冻结的基准校验和；归档内的
-LICENSES/window-source-lock.json 及 QEMU 提交须对上仓库钉好的 53 项清单和登记的补丁树（patches/BASE.md）。
+LICENSES/window-source-lock.json 及 QEMU 提交须对上仓库钉好的项目清单和登记的补丁树（patches/BASE.md）。
+发版离线从该检出核锁定提交的 Git 树，重算 window.xml 哈希，核归档中的 GPL-2.0 全文与 QEMU COPYING 钉值。
+锁及 QEMU、gfxstream、Crashpad 补丁组对应 -Version；gfxstream 或 Crashpad 若无新补丁，必须显式登记实际沿用的早期版本。不能把旧锁或归档改名为新版，完整步骤见[新版本换锁](../build/README.md#新版本换锁)。
 源码 ZIP 带锁表和 SOURCES.txt 的独立窗口段落，附 [ModAVD 官方 Qt 源码镜像和校验表](https://github.com/ModAVD/ModAVDQt/releases/tag/v6.5.3)及 Qt Project 上游地址。
 沿用 0.53.0 源码包做法，不声称还原 Google 当时 CI 的
 确切输入。缺项或内容改变就停止；实际发放前仍需核升级路线。
@@ -386,7 +389,7 @@ NOTICE.txt、NOTICE.csv、LGPL-3.0 / GPL-3.0 和 QEMU GPL-2.0 全文。
 
 组包以整包哈希、逐文件大小和原始 SHA 反查，暂存通过后才移到目标目录。
 外层 schema 1 的 window.file、size、sha256 仍仅标识 EXE，输入归档的出处保留于窗口目录的
-runtime-manifest.json；release-chain 将两个输入的 SHA 都计入缓存指纹。独立窗口可用于双引擎包；
+runtime-manifest.json；release-chain 将归档、清单 SHA 和源码登记涉及的仓库文件计入缓存指纹。独立窗口可用于双引擎包；
 不带经典 SDK 的组包用下文路径。两者都不代替真实窗口运行验收。
 
 ### Windows 仅新引擎整包
@@ -394,7 +397,7 @@ runtime-manifest.json；release-chain 将两个输入的 SHA 都计入缓存指�
 给 `release-chain.ps1` 或 `release.ps1` 显式加 `-NextOnly`，才使用仅新引擎的组包路径。不传仍用已核过的经典 SDK 和源码快照照常组双引擎包。仅新引擎路径不接收 `-Sdk`、`-Snapshot`，也不读经典编译树。除原有的发版输入外，还需要：
 
 - `-NextEngine` 和 `-NextEngineManifest`：新引擎 ZIP 和构建清单，继续核新引擎补丁及来源。
-- `-WindowArchive` 和 `-WindowManifest`：独立编译的窗口和运行清单，仍须通过窗口源码登记和管理器兼容检查；未登记的窗口拒收。
+- `-WindowArchive` 和 `-WindowManifest`：独立编译的窗口和运行清单，也需传明确的 -Version 和保留的精简检出 -WindowSource；仍须通过窗口源码登记和管理器兼容检查；未登记的窗口拒收。
 - `-NextSharedRuntime` 和 `-NextSharedSources`：已发布的 ModAVD 0.53.0 win-x64 ZIP 和源码 ZIP，两份都按发版校验表核 SHA-256。只从二进制 ZIP 取 `qemu-img.exe` 和它用的 Windows 共用运行库（同目录的 Android 模拟器日志库、Abseil、GLib、MSVCP140 和 VCRUNTIME140/140_1；不借窗口或 lib64 内的 DLL）。SDK 许可声明照旧来自审核过的许可证包；源码包保留对应的已核源码和单独的来源记录，不拿经典 SDK 或它的 launcher、QEMU 运行目录替代。
 - `-Prefetch`：`tools/gate/payload.SHA256SUMS.txt` 钉住的 ModAVD 预读组件。
 

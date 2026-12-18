@@ -99,7 +99,7 @@ param(
     [switch]$Force,
     [switch]$DraftRelease,
     [string]$MinorReason = '',
-    [string]$WindowArchive, [string]$WindowManifest,
+    [string]$WindowArchive, [string]$WindowManifest, [string]$WindowSource,
     [switch]$NextOnly, [string]$NextSharedRuntime, [string]$NextSharedSources, [string]$Prefetch
 )
 $ErrorActionPreference = 'Stop'
@@ -124,6 +124,11 @@ $number = if ($Build.StartsWith('mas')) { [int]$Build.Substring(3) } else { [int
 $major = if ($Build.StartsWith('mas')) { 0 } else { [int]($Build -split '\.')[0] }
 # PowerShell 的变量名不分大小写：下面的 $version 就是参数 $Version，先把给的值另存
 $givenVersion = $Version
+if ([bool]$WindowArchive -ne [bool]$WindowManifest) { throw '-WindowArchive and -WindowManifest go together' }
+if ($WindowArchive -and (-not $givenVersion -or -not $WindowSource)) {
+    throw 'Independent window requires explicit -Version and -WindowSource; see tools/build/README.en.md#rotating-the-lock-for-a-new-release'
+}
+if ($WindowSource -and -not $WindowArchive) { throw '-WindowSource requires the independent window archive and manifest' }
 $minorArgs = @(if ($MinorReason.Trim()) { "--minor-reason=$MinorReason" })
 if ($givenVersion -and $Patch) { throw '-Version 已经是完整版本号，不再和 -Patch 一起用' }
 if (-not $givenVersion -and -not $Patch -and -not $Build.StartsWith('mas')) {
@@ -141,13 +146,13 @@ foreach ($pair in @(@('NextEngine', $NextEngine), @('NextEngineManifest', $NextE
     if ($pair[1] -and -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { throw "$($pair[0]) 指的文件不存在：$($pair[1])" }
 }
 $engineArgs = @(if ($NextEngine) { '--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest })
-if ([bool]$WindowArchive -ne [bool]$WindowManifest) { throw '-WindowArchive and -WindowManifest go together' }
+$windowSourceArgs = @(if ($WindowArchive) { '--window-source', $WindowSource })
 if ($WindowArchive) {
     if (-not $NextEngine) { throw '-WindowArchive requires -NextEngine and -NextEngineManifest' }
     foreach ($path in @($WindowArchive, $WindowManifest)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Window input does not exist: $path" }
     }
-    $engineArgs += @('--window-archive', $WindowArchive, '--window-manifest', $WindowManifest)
+    $engineArgs += @('--window-archive', $WindowArchive, '--window-manifest', $WindowManifest) + $windowSourceArgs
 }
 if ($NextOnly) {
     if (-not ($NextEngine -and $WindowArchive)) {
@@ -205,6 +210,7 @@ if (-not $PrivateRules -or -not (Test-Path -LiteralPath $PrivateRules -PathType 
 $root = [IO.Path]::GetFullPath($OutputRoot).TrimEnd('\', '/')
 $out = [IO.Path]::GetFullPath((Join-Path $root $OutputName))
 if ((Split-Path $out -Parent) -ne $root) { throw '输出必须是 OutputRoot 的直接子目录' }
+if ($WindowArchive) { Assert-WindowOutputInputs $out $WindowArchive $WindowManifest $WindowSource }
 # 源码、备份、生产目录（本机配置 ProtectedRoots）和源码树、SDK 里都不许写；发版克隆由 release_tools.py 用同一份清单查
 $protect = @(@(Use-Local ProtectedRoots $null '' -Optional) + @($EmuSrc, $Sdk, $LauncherRepo) | Where-Object { $_ })
 foreach ($file in $bridgePair) {
@@ -339,7 +345,7 @@ Step 4 '导出补丁并逐提交回放比对树和作者，核对并移除已收
 }
 Step 5 '复用源码、打不压缩的源码总包、同步仓库清单' {
     $sourceArgs = if ($NextOnly) { @('--next-shared-sources', $NextSharedSources) } else { @('--emu-src', $EmuSrc) }
-    Run-Python (@('sources', '--baseline', $Baseline, '--min-free-gb', $MinFreeGB) + $sourceArgs + $common)
+    Run-Python (@('sources', '--baseline', $Baseline, '--min-free-gb', $MinFreeGB) + $sourceArgs + $common + $windowSourceArgs)
     Run-Python (@('bundle', '--sevenzip', $SevenZip, '--repository', $Repository) + $protectArgs + $common)
 }
 Step 6 '生成两份 SHA256SUMS' { Run-Python (@('sums') + $common) }

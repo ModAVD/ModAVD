@@ -183,21 +183,30 @@ pwsh -NoProfile -File tools/build/build-sdk.ps1 -Build 0.42 -WhatIf
 出独立 Windows 窗口包时，用 [`window-source-lock.json`](window-source-lock.json) 记录的确切公开 ModAVD 清单提交，
 新建短路径检出；不要复制经典 SDK 或现成的 `objs`。按上文精简构建只做配置并运行 `fishtank.py build`，
 不运行把 EXE 复制到经典 SDK 的 `install`。Windows 上要让 Git 取出真正的工具别名符号链接（仅对检出进程设
-`core.symlinks=true`，配置前核实），并纳入锁定的 Windows 项目。如果旧清单的 repohooks 上游已不存在，
-先在本轮私有的 Repo 项目对象库取清单所钉的提交，不改清单、不换提交。
+`core.symlinks=true`，配置前核实），并纳入锁定的 Windows 项目。按锁定清单的 repohooks 分支提示取仓库，不改清单、不换提交。
 
 ```powershell
-python -I tools/build/package-window.py --source <精简根> --install <精简根>/objs/distribution-fishtank/fishtank --licenses <窗口许可目录> --output <新输出目录> --version 0.54.0 --toolchain "<实际工具链>" --protocol "<已核实协议>"
+python -I tools/build/package-window.py --source <精简根> --install <精简根>/objs/distribution-fishtank/fishtank --licenses <窗口许可目录> --output <新输出目录> --version <登记的发版版本> --toolchain "<实际工具链>" --protocol "<已核实协议>"
 ```
 
-出包脚本核清单和 53 个干净的公开项目头（包含原来指向组织分支的三个头），检查窗口 EXE 的直接 DLL，
+出包脚本核清单和锁中每个干净的公开项目头（包含原来指向组织分支的三个头），检查窗口 EXE 的直接 DLL，
 并检查**完整**的安装文件集，含 Qt WebEngine 的两处资源。ZIP 使用发版校验要求的 Windows 文件名。许可目录
 要有窗口专用的 `NOTICE.txt`、`NOTICE.csv`，Qt 对应的 `LGPL-3.0.txt`、`GPL-3.0.txt` 全文，及锁定 QEMU
 检出 `external/qemu/COPYING` 的全文（作 `GPL-2.0.txt`），以及适用的第三方许可文本。附 QEMU 的 GPL-2.0
-不改变 Fishtank 自有 Apache-2.0 源文件的许可。产出 ZIP 和 schema 1 清单，记 ZIP 和逐文件的大小、SHA-256；ZIP 另含 53 项
-**构建输入**锁表。多件、漏件或路径不安全都会停止。
+不改变 Fishtank 自有 Apache-2.0 源文件的许可。产出 ZIP 和 schema 1 清单，记 ZIP 和逐文件的大小、SHA-256；ZIP 另含
+**构建输入**锁表。多件、漏件或路径不安全都会停止。出包器核生效清单和 Repo 同步项目清单，只允许锁定的
+项目集合。NOTICE.csv 的「Binaries using the license」列须逐个列出 Qt DLL 和 lib64/qt/ 的文件，
+而不是只在其他列提到。保留本轮精简检出供发版离线核 Git 对象。
 
 发版预检另核配套源码：八份 Qt 6.5.3 官方 tarball 必须和 0.53.0 的公开校验和一致，归档锁必须对上
-登记过的公开源码。源码 ZIP 会附 53 项锁表及 `SOURCES.txt` 的独立窗口段落。这是沿用已有的源码包做法，
+登记过的公开源码。源码 ZIP 会附项目锁表及 `SOURCES.txt` 的独立窗口段落。这是沿用已有的源码包做法，
 不声称还原 Qt 的 Windows CI 输入。发版工具离线核本机基准文件，镜像链接用于取得源码、不是联网校验。正式包
 使用审核过的窗口专用许可。经典引擎和更新器不变。
+
+### 新版本换锁
+
+1. 由维护者把本版窗口补丁从公开基准回放到 ModAVDQemu 的 `release/<版本>` 分支，并推送可公开取得的提交。若 gfxstream 或 Crashpad 本版也有改动，同样回放到各自的公开源码仓库。
+2. 在 `patches/series.json`、`patches/BASE.md` 和补丁目录登记 `window/qemu/<版本>`；本版改动过的 gfxstream、Crashpad 分别登记 `window/gfxstream/<版本>`、`window/crashpad/<版本>`。
+3. 更新 `window-source-lock.json` 的 `release_version`、各项目的 `commit`、`tree`、`patch_group`，以及确有变化时的公开 `manifest_commit`、`manifest_sha256` 和 `qemu_copying_sha256`。若 gfxstream 或 Crashpad 本版无新补丁，保留以前已登记的组和树，显式填写 `"reuse": {"from_release": "0.53.0", "no_new_patches": true}`（版本填实际沿用值）。工具核来源版本比本版早、补丁组属于该版本、登记树等于锁定提交的树。同仓库从来源版本之后到本版有新组，就不能标记沿用。
+4. 按锁重新检出一个精简树，以 `repo init -m manifests/window.xml` 选清单，确保本机有全部锁定的 Git 对象。不要复用带 `local_manifests` 的 AOSP 工作树或旧 `objs`。用这次检出重新编，再用 `package-window.py --source <精简根> --version <版本>` 及上述其余参数出归档。遇到缺对象按提示重取明确的锁定提交，不另选修订、不关闭检查。
+5. 发版同时带本版归档和清单、明确的 `-Version` 及指向这次保留检出的 `-WindowSource`。不可复用旧版归档或只改标签。
