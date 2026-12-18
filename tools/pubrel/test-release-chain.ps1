@@ -864,7 +864,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     $got = Find-Issues @()
     Check ($got.Count -eq 2 -and ($seen.Keys | Sort-Object) -join ',' -eq '349,482,483,484,485,486,487,489,490,491,492,493,636,645') 'cache branch and file lookups, including release and notes-only PRs'
     foreach ($row in $got) {
-        Check ($row.Prs -join ',' -eq 'ModAVD#489,ModAVD#490,ModAVD#492,ModAVD#493,ModAVD#636,ModAVDManager#485,ModAVDManager#486,ModAVDManager#487') 'exclude current and legacy release pairs, not feature titles or lookalikes'
+        Check ($row.Prs -join ',' -eq 'ModAVD#485,ModAVD#486,ModAVD#487,ModAVD#489,ModAVD#490,ModAVD#492,ModAVD#493,ModAVD#636') 'exclude current and legacy release pairs, not feature titles or lookalikes'
     }
     Check-Throws { Get-IssuePr 'ModAVD/ModAVD' 488 } '来源或目标分支' 'missing PR metadata cannot count as a fix'
 }
@@ -1336,6 +1336,7 @@ Write-Host '== Open-ReleasePr: already merged release PR'
 & {
     $case = Join-Path $OwnRoot 'merged-release-pr'
     $Wt = $Repository = New-Repo $case
+    Add-Commit $Wt 'tools/pubrel/config/components.json' ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'config/components.json'))) 'pins' | Out-Null
     $head = Add-Commit $Wt 'a.txt' 'release' 'release prep'
     Invoke-Git $Wt update-ref "refs/remotes/upstream/release/0.52" $head
     $ReleaseBranch = 'release/0.52'; $RelBranch = 'release-prep/0.52.1'; $NoFetch = $true; $DryRun = $false
@@ -1368,7 +1369,7 @@ Write-Host '== collect-changelog.ps1 -Hold / -Unhold'
     $saved = $env:MODAVD_TOOLS_CONFIG
     try {
         $env:MODAVD_TOOLS_CONFIG = $config
-        & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'collect-changelog.ps1') -Build 0.53 -Version 0.54.1 -Repository $case -Python $fake `
+        & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'collect-changelog.ps1') -Build 0.53 -Version 0.54.1 -Repository $case -Python $fake -ComponentCache (Join-Path $case 'cache') `
             -Hold 'ModAVD:a.fix.md,ModAVDManager:b.fix.md' -Unhold 'ModAVDManager:576-next-keymap-live.fix.md' | Out-Null
     } finally { $env:MODAVD_TOOLS_CONFIG = $saved }
     $sent = if (Test-Path -LiteralPath (Join-Path $case 'args.txt')) { [IO.File]::ReadAllText((Join-Path $case 'args.txt')) } else { '' }
