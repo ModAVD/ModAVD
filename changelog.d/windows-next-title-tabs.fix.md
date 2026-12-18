@@ -1,2 +1,2 @@
-修复新引擎应用标签，显示实例名并保留主菜单键。
-Fix Next app tabs, show the instance name, and keep the Home button.
+修复 Windows 新引擎的应用标签；没有应用任务时显示实例名，并保留主菜单键
+On Windows, Next fixes app tabs, shows the instance name when no apps are open, and keeps the Home button
