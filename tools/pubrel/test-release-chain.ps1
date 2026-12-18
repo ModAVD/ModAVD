@@ -65,7 +65,7 @@ try {
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
-$wanted = @('Invoke-Components', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
+$wanted = @('Invoke-Tool', 'Get-ReleaseVersionLine', 'Invoke-Components', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
     'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
@@ -74,6 +74,13 @@ foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Lan
     . ([scriptblock]::Create($f.Extent.Text))
 }
 foreach ($name in $wanted) { if (-not (Get-Command $name -ErrorAction SilentlyContinue)) { throw "Could not extract $name from release-chain.ps1" } }
+
+Check ((Get-ReleaseVersionLine '0.54.0') -ceq '0.54') 'release branch: 0.54.0 keeps the old release line'
+Check ((Get-ReleaseVersionLine '1.0.0') -ceq '1.0') 'release branch: 1.0.0 uses the new major'
+Check ((Get-ReleaseVersionLine '1.0.4') -ceq '1.0') 'release branch: a 1.x repack stays on its release line'
+foreach ($bad in '1.0', '01.0.0', '1.00.0', '1.0.0-rc') {
+    Check-Throws { Get-ReleaseVersionLine $bad } 'X\.Y\.Z' "release branch: rejects $bad"
+}
 
 # ---- 发版链里的辅助函数：真的 git 版本，输出/stub 版本
 function Ok([string]$m) { Write-Host "   ok  $m" }
@@ -106,6 +113,22 @@ function Add-Commit([string]$repo, [string]$name, [string]$content, [string]$mes
     ("$(& $GitExe -C $repo rev-parse HEAD)").Trim()
 }
 function Get-Tree([string]$repo, [string]$rev) { ("$(& $GitExe -C $repo rev-parse "$rev^{tree}")").Trim() }
+
+# The extracted production functions use the real local release tools unless a fixture overrides them.
+$Python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$Tool = Join-Path $PSScriptRoot 'release_tools.py'
+# Use the actual PowerShell-to-Python tag lookup, against a repo with no remote.
+& {
+    $repo = New-Repo (Join-Path $OwnRoot 'cross-major-ime')
+    Add-Commit $repo 'ime/AndroidManifest.xml' '<manifest android:versionName="1.0" android:versionCode="1"/>' 'Historical standalone IME' | Out-Null
+    Invoke-Git $repo tag v1.0.0
+    Add-Commit $repo 'ime/AndroidManifest.xml' '<manifest android:versionName="0.51.0" android:versionCode="5100"/>' 'Current package-aligned IME' | Out-Null
+    Invoke-Git $repo tag v0.51.0
+    $Version = '0.54.3'
+    Check ((Get-LatestTag $repo ime) -ceq 'v0.51.0') 'HostIME: 0.54.3 reuses the current package-aligned IME'
+    $Version = '1.0.0'
+    Check ((Get-LatestTag $repo ime) -ceq 'v0.51.0') 'HostIME: crossing 0.54.x to 1.0.0 still selects v0.51.0, not historical v1.0.0'
+}
 
 # ================= -MinorReason：截取两个子脚本的实参，在磁盘上保存、重读打包指纹
 Write-Host '== MinorReason'
@@ -150,6 +173,18 @@ Write-Host '== MinorReason'
     Done 'package' @{ fingerprint = $fp.hash; inputs = $fp.inputs; output = $Output }
     $pk = (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable).stages.package
     Check ($pk.data.inputs.minor_reason -ceq $MinorReason) 'state records the reason'
+    $savedMinorReason = $MinorReason
+    $MinorReason = ''
+    $MajorReason = 'new major with spaces'
+    Invoke-Package $files
+    $majorArgv = $calls['release.ps1']
+    Check ($majorArgv.Contains('-MajorReason') -and $majorArgv[$majorArgv.IndexOf('-MajorReason') + 1] -ceq $MajorReason) 'the leaf packager receives MajorReason as one argument'
+    $majorFp = Get-PackageFingerprint $files
+    Check ($majorFp.inputs.major_reason -ceq $MajorReason) 'the fingerprint records the major reason'
+    $MajorReason = 'different major reason'
+    Check ((Get-PackageFingerprint $files).hash -cne $majorFp.hash) 'a different major reason requires a fresh package'
+    $MajorReason = ''
+    $MinorReason = $savedMinorReason
     New-Item -ItemType Directory -Path $Output | Out-Null
     New-Item -ItemType File -Path (Join-Path $Output '.modavd-release.json'), (Join-Path $Output "ModAVD-$Version-win-x64.zip") | Out-Null
     Check (Test-PackageReuse $pk (Get-PackageFingerprint $files)) 'same reason reuses the package'

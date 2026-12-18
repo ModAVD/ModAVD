@@ -2,7 +2,7 @@
 # (the maintainer's publish script does it in its step 6):
 #   gh workflow run verify-release.yml --repo ModAVD/ModAVD -f version=0.42.0
 # It downloads the draft's assets, compares them with release/<version>.SHA256SUMS.txt on the release commit (the
-# draft's target, which must be on release/0.<N>), the notes with release/<version>.md, and checks that the release
+# draft's target, which must be on release/<X>.<Y>), the notes with release/<version>.md, and checks that the release
 # PR's merge commit has the same tree as the head named on the "Reviewed-Head: <40 hex>" line of the PR body.
 # Draft releases are only visible to tokens that can write contents, so the first job has contents: write; it runs no
 # code from the repository, only gh and sha256sum, and passes the hashes to the read-only job that checks them.
@@ -33,8 +33,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$VERSION" =~ ^0\.[1-9][0-9]*\.(0|[1-9][0-9]*)$ ]]; then
-            echo "版本号不是 0.N.P：$VERSION" >&2
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "版本号不是 X.Y.Z：$VERSION" >&2
             exit 1
           fi
       - name: Download the release and its assets

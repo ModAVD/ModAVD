@@ -202,7 +202,7 @@ MANIFEST_MAS30 = REPO / "manifests/manifest-mas30.xml"
 # on them; a project this manifest lists must be there.
 WINDOW_MANIFEST = REPO / "manifests/window.xml"
 # Window-only builds (build-sdk.ps1 -WindowOnly) keep the classic engine of an earlier SDK and record their own patch
-# groups window/<qemu|gfxstream|crashpad>/<version>, replayed into the source repositories on window/release/<0.N>
+# groups window/<qemu|gfxstream|crashpad>/<version>, replayed into the source repositories on window/release/<X>.<Y>
 # with the tag window-v<version>.
 WINDOW_PREFIX = "window/"
 # SHA-256 of the AGPL-3.0 full text with LF line endings (the LICENSE file of AUTO-MAS, 34,523 bytes): the package's
@@ -544,11 +544,46 @@ def release_tags(repo, *, component=None):
             key = checks.version_key(tag)
         except ValueError:
             continue
+        commit = git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
         if component == "ime" and tag == "v1.0.0":
-            # This standalone IME release predates the package-aligned v0.N.P releases.
-            key = (-1, 0, 0)
-        tags[tag] = (key, git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"))
+            # The old standalone release tagged v1.0.0 shipped manifest 1.0 / code 1, not 1.0.0 / 10000.
+            # Keep it in release history, but distinct from any future package-aligned v1.0.0.
+            try:
+                manifest = git(repo, "show", f"{commit}:{IME_MANIFEST}")
+            except RuntimeError:
+                manifest = ""
+            if 'android:versionName="1.0"' in manifest and 'android:versionCode="1"' in manifest:
+                key = (-1, 0, 0)
+        tags[tag] = (key, commit)
     return tags
+
+
+def component_tag_at_release(repo, version, component):
+    """Newest public component tag at or below this package's version, excluding standalone IME history."""
+    ceiling = checks.version_key("v" + version)
+    tags = release_tags(repo, component=component)
+    eligible = (tag for tag, (key, _) in tags.items() if (0, 0, 0) <= key <= ceiling)
+    return max(eligible, key=lambda tag: tags[tag][0], default="")
+
+
+def component_tag_command(args):
+    print(component_tag_at_release(args.repository, args.version, args.component))
+
+
+def release_version_check_command(args):
+    """Use the packaging version policy against the last actual package before any component changes."""
+    tag, build = previous_package(args.repository, args.changelog or str(HERE / "config/changelog.json"))
+    version = args.version
+    if checks.version_key("v" + version) <= checks.version_key(tag):
+        raise ValueError(f"v{version} 已发布或比上一版 {tag} 早")
+    marker = engine_manifest_version(args.next_engine_manifest) if args.next_engine_manifest else None
+    if marker and engine_rebuilt_since(marker, tag) and marker != version:
+        raise ValueError(f"新引擎成品是按 {marker} 编的，这一版是 {version}：请核对成品")
+    entries = [{}, {"version": tag, "build": build}]
+    problem = emulator_version_problem(version, build_number(args.build), entries, args.minor_reason, marker, args.major_reason)
+    if problem:
+        raise ValueError(problem)
+    print(tag)
 
 
 def previous_release(repo, commit, version=None, *, component=None):
@@ -1368,6 +1403,7 @@ def preflight(args):
     aosp = aosp_comparisons(args, data["series"], entries)
     lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp,
                                   minor_reason=getattr(args, "minor_reason", ""),
+                                  major_reason=getattr(args, "major_reason", ""),
                                   engine_version=engine_info.get("version") if isinstance(engine_info, dict) else None)
     c = own.get("community")
     lines.append(f"  社区版管理器：{c['repo']} {c['tag']}，{c['file']} SHA-256 {c['sha256']}（不由 ModAVD 维护，取它当时最新的 Release）"
@@ -1921,14 +1957,24 @@ def latest_release(tags):
     return max(tags, key=lambda t: tags[t][0], default=None)
 
 
-def emulator_version_problem(version, number, entries, minor_reason="", engine_version=None):
-    """Check against the previous changelog entry. An explicit reason requests exactly the next minor. A rebuilt
+def emulator_version_problem(version, number, entries, minor_reason="", engine_version=None, major_reason=""):
+    """Check against the previous changelog entry. Explicit reasons request the exact next major or minor. A rebuilt
     emulator advances the minor version: the classic one (another build number) or, from 0.54, the new engine
     (`engine_version`, its marker, newer than the previous release). Otherwise only the patch version moves."""
+    major = major_reason.strip()
+    if major and minor_reason.strip():
+        return "不能同时给 -MajorReason 和 -MinorReason"
     if len(entries) < 2:
-        return ""
+        return "-MajorReason 需要上一版来核对主版本进位" if major else ""
     prev = entries[1]
     pv, now = checks.version_key(prev["version"]), checks.version_key("v" + version)
+    if major:
+        expected = (pv[0] + 1, 0, 0)
+        if now != expected:
+            return f"给了 -MajorReason，版本号必须从 {prev['version']} 进到 v{expected[0]}.0.0：v{version} 不对"
+        return ""
+    if now[0] != pv[0]:
+        return f"从 {prev['version']} 改主版本号须给 -MajorReason，只允许主版本加一、次版本和修订号归零：v{version} 不对"
     engine = engine_rebuilt_since(engine_version, prev["version"])
     if minor_reason.strip():
         if now != (pv[0], pv[1] + 1, 0):
@@ -1984,7 +2030,7 @@ def subject_lines(subjects, indent="      ", most=10):
 
 
 def component_table(own, version, number, entries, repository=None, aosp=(), main_ref="refs/remotes/upstream/main",
-                    minor_reason="", engine_version=None):
+                    minor_reason="", engine_version=None, major_reason=""):
     """The component version table preflight prints, and why the versions break the rules ([] = they do not).
     Each component: the version (tag) this package ships, the newest release of its repository, and what its main has
     that the shipped commit does not (commits, up to 10 subjects, and changelog.d files); a component that ships an
@@ -2018,7 +2064,7 @@ def component_table(own, version, number, entries, repository=None, aosp=(), mai
     if engine_version and prev:
         lines.append(f"  新引擎：成品按 {engine_version} 编，"
                      f"{'本版重编' if engine_rebuilt_since(engine_version, prev['version']) else '沿用'}")
-    why = emulator_version_problem(version, number, entries, minor_reason, engine_version)
+    why = emulator_version_problem(version, number, entries, minor_reason, engine_version, major_reason)
     if why:
         stop.append(why)
     if repository and ("v" + version) in release_tags(repository):
@@ -2070,11 +2116,14 @@ CHAIN_COMPONENTS = (("manager", "ModAVDManager", MANAGER_VERSION_FILE), ("extras
 
 
 def ime_version_code(version):
-    """versionCode of the host IME rebuilt for package version 0.N.P: N*100+P (agents/版本与仓库.md)."""
-    x, n, p = checks.version_key("v" + version)
-    if x != 0 or not 0 <= p < 100:
-        raise ValueError(f"the host IME versionCode is N*100+P of a 0.N.P version with P < 100: {version}")
-    return n * 100 + p
+    """Encode the package version as the host IME's numeric Android versionCode."""
+    major, minor, patch = checks.version_key("v" + version)
+    if minor >= 100 or patch >= 100:
+        raise ValueError(f"the host IME versionCode requires minor and patch below 100: {version}")
+    code = major * 10_000 + minor * 100 + patch
+    if code > 0x7fff_ffff:
+        raise ValueError(f"the host IME versionCode exceeds a signed 32-bit integer: {version}")
+    return code
 
 
 def sub_once(pattern, repl, text, what):
@@ -2086,7 +2135,7 @@ def sub_once(pattern, repl, text, what):
 
 def bump_version_text(component, text, version):
     """`text` of the component's version file with this release's version written in: the manager's buildinfo.go,
-    ModAVDExtras' CMakeLists.txt, the host IME's AndroidManifest.xml (versionName 0.N.P, versionCode N*100+P)."""
+    ModAVDExtras' CMakeLists.txt, the host IME's AndroidManifest.xml (versionName and numeric versionCode)."""
     checks.version_key("v" + version)
     if component == "manager":
         return sub_once(r'(?m)^((?:var|const)\s+Version\s*=\s*")[^"]+(")', rf"\g<1>{version}\g<2>", text, MANAGER_VERSION_FILE)
@@ -2117,6 +2166,7 @@ def chain_plan(repos, version, release_branch, main_ref="refs/remotes/upstream/m
       action: reuse (no new commit: keeps its last release) / bump (new commits: release/<X>.<Y> gets this version) /
       prepared (release/<X>.<Y> already says this version) / stop (why says why);
       branch (bump, prepared): missing / at-main / behind (an ancestor of main, moved to main) / prepared;
+      ime_version_code (IME bump): numeric code for the version shown in the PowerShell plan;
       kernelsu, kernelsu_next: (tag, file, size, sha256) for each target to change on the manager branch.
     ModAVDKernelSU moves only to a module pinned in targets.json at main (lkm_* not null: verified on a device); new
     commits without one keep the last module (why says so). When it moves, the manager moves too: its pin changes."""
@@ -2183,6 +2233,8 @@ def chain_plan(repos, version, release_branch, main_ref="refs/remotes/upstream/m
         item = plan[key]
         if item["action"] != "bump" or key == "kernelsu":
             continue
+        if key == "ime":
+            item["ime_version_code"] = ime_version_code(version)
         repo = item["repo"]
         try:
             head = git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{release_branch}^{{commit}}")
@@ -2498,7 +2550,7 @@ ENGINE_NEXT = "engine-next"
 ENGINE_MARKER = "modavd-engine.json"
 ENGINE_MARKER_FILES = ("emulator.exe", "bin/qemu-system-x86_64.exe")
 # The public repositories of the new engine's source: the patched goldfish (full source of a release on
-# its release/<version> branch) and QEMU 11 (on next/release/<0.N>, tag next-v<version>).
+# its release/<version> branch) and QEMU 11 (on next/release/<X>.<Y>, tag next-v<version>).
 # Named here once (SOURCES.txt and the release notes both use them).
 NEXT_ENGINE_SOURCE_REPO = "ModAVD/ModAVDGoldfish"
 NEXT_ENGINE_QEMU_REPO = "ModAVD/ModAVDQemu"
@@ -2511,13 +2563,15 @@ NEXT_UPSTREAM_REQUIRED = ("qemu", "gfxstream")
 
 
 def next_engine_branch(version):
-    """The ModAVDQemu branch holding QEMU 11 for a release: next/release/<major.minor>."""
+    """The ModAVDQemu branch holding QEMU 11 for a release: next/release/<X>.<Y> (the version's first two parts)."""
     return "next/" + next_engine_goldfish_branch(version)
 
 
 def next_engine_goldfish_branch(version):
-    """The ModAVDGoldfish branch holding the patched goldfish: release/<major.minor>."""
-    return "release/" + ".".join(str(version).split(".")[:2])
+    """The ModAVDGoldfish branch holding the patched goldfish for a release: release/<X>.<Y>, the same name the classic
+    source repositories use (the version's first two parts, not the whole version)."""
+    major, minor, _ = checks.version_key(f"v{version}")
+    return f"release/{major}.{minor}"
 
 
 def next_engine_tag(version):
@@ -3535,6 +3589,9 @@ def assemble(args):
     reason = getattr(args, "minor_reason", "").strip()
     if reason:
         print(f"进第二位的理由：{reason}")
+    major_reason = getattr(args, "major_reason", "").strip()
+    if major_reason:
+        print(f"进主版本的理由：{major_reason}")
     if next_only:
         no_links(out)
         data = next_only_release_metadata(args, current, version)
@@ -3553,6 +3610,8 @@ def assemble(args):
                     upstream=optional["engine_next"]["version"], min_automas=current["min_automas"], own=own, **optional)
         if reason:
             data["minor_reason"] = reason
+        if major_reason:
+            data["major_reason"] = major_reason
         save(out / "snapshot.json", data)
         removed, name = [], package_name(version)
     else:
@@ -3568,6 +3627,8 @@ def assemble(args):
                     own=own)
         if reason:
             data["minor_reason"] = reason
+        if major_reason:
+            data["major_reason"] = major_reason
         save(out / "snapshot.json", data)
         sdk = Path(args.sdk) / "emulator"
         name = package_name(version)
@@ -4429,7 +4490,7 @@ def merge_window_version(lines, window, classic, wdirs, columns):
         at = next((i for i, line in enumerate(lines) if line.startswith(NEXT_ENGINE_HEADING)), len(lines))
         block = [WINDOW_HEADING, "",
                  "0.54 起经典引擎本体不再重编，沿用 0.53.0 的 SDK，每版只重编窗口程序 fishtank.exe（`tools/build/build-sdk.ps1 "
-                 "-WindowOnly`）。窗口自己的补丁组在 `window/<仓库>/<版本>`，回放进源码仓库的 `window/release/<0.N>` 分支和 "
+                 "-WindowOnly`）。窗口自己的补丁组在 `window/<仓库>/<版本>`，回放进源码仓库的 `window/release/<X>.<Y>` 分支和 "
                  "`window-v<版本>` 标签；这一版没动的仓库沿用经典目录。",
                  "", "| 窗口版本 | " + " | ".join(columns) + " | fishtank.exe SHA-256 |",
                  "| --- | " + " | ".join("---" for _ in columns) + " | --- |", row, ""]
@@ -5404,7 +5465,7 @@ def cached_privacy_scan(privacy, files, allowlist, cache_path, write_only=False)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["snapshot", "window-snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
-                                            "changelog-collect", "incoming-pr", "component-notes", "next-version", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
+                                            "changelog-collect", "incoming-pr", "component-notes", "next-version", "component-tag", "release-version-check", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
                                             "chain-sync", "community-check", "flutter-select", "launcher-check", "launcher-status",
                                             "reexport-candidate", "window-source-check", "next-only-input-check"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
@@ -5435,6 +5496,7 @@ def main():
     # the public version X.Y.Z (release.ps1 -Version); without it 0.<N>.<--patch> from --build (masN or 0.N)
     parser.add_argument("--version")
     parser.add_argument("--minor-reason", default="", help="Reason to advance the minor version without a rebuild")
+    parser.add_argument("--major-reason", default="", help="Reason for an explicitly selected next major version")
     # next-version: the new engine is rebuilt for this release (advances the minor version, like a rebuilt emulator)
     parser.add_argument("--engine-rebuilt", action="store_true")
     # preflight: every component must be tagged (release.ps1 -DraftRelease)
@@ -5459,6 +5521,7 @@ def main():
                 "sources": sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
                 "privacy-release": privacy_release, "changelog-collect": collect_command, "incoming-pr": incoming_pr_command,
                 "component-notes": component_notes_command, "next-version": next_version_command,
+                "component-tag": component_tag_command, "release-version-check": release_version_check_command,
                 "next-engine-series": next_engine_series, "sync-next-engine": sync_next_engine, "next-ksu-profile": next_ksu_profile_command,
                 "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
                 "reexport-candidate": reexport_candidate,

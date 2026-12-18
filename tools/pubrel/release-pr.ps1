@@ -32,7 +32,7 @@ if (-not $Python) { $Python = if ($env:MODAVD_PYTHON) { $env:MODAVD_PYTHON } els
 $plan = Import-PowerShellDataFile -LiteralPath $PlanFile
 foreach ($k in 'Version', 'Manager', 'Issues') { if (-not $plan.ContainsKey($k)) { throw "the plan $PlanFile has no $k" } }
 $version = [string]$plan.Version
-if ($version -notmatch '^0\.[1-9][0-9]*\.(0|[1-9][0-9]*)$') { throw "the plan's Version is not 0.N.P: $version" }
+if ($version -notmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') { throw "the plan's Version is not X.Y.Z: $version" }
 $tool = Join-Path $PSScriptRoot 'release_ci.py'
 
 $items = @(foreach ($e in @($plan.Issues)) {

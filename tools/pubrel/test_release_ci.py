@@ -499,34 +499,36 @@ class ReviewedHead(unittest.TestCase):
 
 
 class VerifyScenario:
-    def __init__(self, target="sha"):
+    def __init__(self, target="sha", version=VER):
+        self.version = version
+        branch = f"release/{version.rsplit('.', 1)[0]}"
         g = self.gh = FakeGitHub()
         g.commit(REPO, "m0")
         self.head = g.commit(REPO, "prhead", ["m0"], tree=h("reltree"))
         self.rel = g.commit(REPO, "rel", ["m0"], tree=h("reltree"))
-        g.refs[(REPO, f"heads/{BRANCH}")] = self.rel
+        g.refs[(REPO, f"heads/{branch}")] = self.rel
         self.main_bytes, self.src_bytes = b"main zip bytes", b"source zip bytes"
-        self.main, self.src = f"ModAVD-{VER}-win-x64.zip", f"ModAVD-{VER}-sources.zip"
+        self.main, self.src = f"ModAVD-{version}-win-x64.zip", f"ModAVD-{version}-sources.zip"
         self.sums = f"{hashlib.sha256(self.main_bytes).hexdigest()}  {self.main}\n{hashlib.sha256(self.src_bytes).hexdigest()}  {self.src}\n".encode()
-        self.notes = "# ModAVD 0.42.0\n\n公告\n\n<!-- modavd:github-only -->\n\n哈希\n"
-        g.files[(REPO, f"release/{VER}.SHA256SUMS.txt", self.rel)] = self.sums
-        g.files[(REPO, f"release/{VER}.md", self.rel)] = self.notes.encode()
-        pr = {"number": 250, "merged_at": "2026-11-17T10:00:00Z", "merge_commit_sha": self.rel, "base": {"ref": BRANCH},
-              "body": f"发版 ModAVD 0.42.0。\r\n\r\nReviewed-Head: {self.head}\r\n\r\nRefs ModAVD/ModAVD#1\r\n"}
+        self.notes = f"# ModAVD {version}\n\n公告\n\n<!-- modavd:github-only -->\n\n哈希\n"
+        g.files[(REPO, f"release/{version}.SHA256SUMS.txt", self.rel)] = self.sums
+        g.files[(REPO, f"release/{version}.md", self.rel)] = self.notes.encode()
+        pr = {"number": 250, "merged_at": "2026-11-17T10:00:00Z", "merge_commit_sha": self.rel, "base": {"ref": branch},
+              "body": f"发版 ModAVD {version}。\r\n\r\nReviewed-Head: {self.head}\r\n\r\nRefs ModAVD/ModAVD#1\r\n"}
         g.pulls[(REPO, 250)] = pr
         g.commit_pull_list[self.rel] = [pr]
         g.pull_commit_list[(REPO, 250)] = [h("prfirst"), self.head]
         # the asset is the packaging output's CRLF copy of the committed LF file
         self.files = {self.main: self.main_bytes, self.src: self.src_bytes, "SHA256SUMS.txt": self.sums.replace(b"\n", b"\r\n")}
-        self.release = {"tag_name": TAG, "name": f"ModAVD {VER}", "draft": True, "html_url": "https://example.invalid/r",
-                        "target_commitish": self.rel if target == "sha" else BRANCH, "body": self.notes.replace("\n", "\r\n") + "\r\n",
+        self.release = {"tag_name": f"v{version}", "name": f"ModAVD {version}", "draft": True, "html_url": "https://example.invalid/r",
+                        "target_commitish": self.rel if target == "sha" else branch, "body": self.notes.replace("\n", "\r\n") + "\r\n",
                         "assets": [{"name": n, "size": len(b), "digest": f"sha256:{hashlib.sha256(b).hexdigest()}"} for n, b in self.files.items()]}
 
     def downloaded(self):
         return "".join(f"{hashlib.sha256(b).hexdigest()}  {n}\n" for n, b in self.files.items())
 
     def run(self):
-        return ci.verify_release(self.gh, REPO, VER, self.release, self.downloaded(), self.files.get("SHA256SUMS.txt"))
+        return ci.verify_release(self.gh, REPO, self.version, self.release, self.downloaded(), self.files.get("SHA256SUMS.txt"))
 
 
 class VerifyRelease(unittest.TestCase):
@@ -544,6 +546,33 @@ class VerifyRelease(unittest.TestCase):
         info = self.check(VerifyScenario())
         self.assertIn(f"#250 的合并提交和审过的头 `{VerifyScenario().head[:12]}` 树相同", info)
         self.check(VerifyScenario(target="branch"))
+
+    def test_release_lines_and_strict_versions(self):
+        for version in ("0.54.0", "1.0.0"):
+            with self.subTest(version=version):
+                self.check(VerifyScenario(target="branch", version=version))
+                self.check(VerifyScenario(version=version))
+        bad_branch = VerifyScenario(version="1.0.0")
+        bad_branch.gh.refs[(REPO, "heads/release/0.0")] = bad_branch.gh.refs.pop((REPO, "heads/release/1.0"))
+        self.check(bad_branch, "release/1.0")
+        for version in ("1.0", "01.0.0", "1.00.0", "1.0.0-beta", "1.0.0\n"):
+            with self.subTest(version=version):
+                self.check(VerifyScenario(version=version), "版本号不是 X.Y.Z")
+
+    def test_major_release_issue_file_and_tag(self):
+        g = FakeGitHub()
+        tag = "v1.0.0"
+        rel = g.commit(REPO, "major-release")
+        g.refs[(REPO, f"tags/{tag}")] = rel
+        g.releases[(REPO, tag)] = {"tag_name": tag, "draft": False}
+        g.files[(REPO, "release/1.0.0.issues.json", rel)] = json.dumps(
+            {"version": "1.0.0", "manager": "1.0.0", "issues": []}).encode()
+        code, lines = ci.close_issues(g, REPO, tag, dry_run=True)
+        self.assertEqual(code, 0, lines)
+        code, lines = ci.close_issues(g, REPO, "v1.0", dry_run=True)
+        self.assertEqual(code, 1)
+        self.assertIn("tag 不是 vX.Y.Z", lines[0])
+        self.assertEqual(g.calls, [])
 
     def test_published_with_tag(self):
         s = VerifyScenario()

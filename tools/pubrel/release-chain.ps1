@@ -8,26 +8,26 @@ release-chain.ps1：发版链从「改组件版本号」到「开好 ModAVD 发�
 
 一路做下去，前一步没过就停；停下以后照提示处理再跑同一条命令，做过的认出来跳过，从断点接着做（状态在 <WorkRoot>\chain-state.json，
 但每一步都按 GitHub 和磁盘上的实际情况再核一遍，不只信状态文件）。阶段（-Until 停在它做完以后）：
-  1. components：chain-components.ps1 -Apply（组件改版本号、共享脚本照 ModAVD main 同步、开 PR 进各自的 release/0.<N>）。
+  1. components：chain-components.ps1 -Apply（组件改版本号、共享脚本照 ModAVD main 同步、开 PR 进各自的 release/<X>.<Y>）。
   2. merge-prep：等这些 PR 的检查过了，用合并提交合（发版准备 PR 由维护者自己的工具开、自己合，12-04 定）。
   3. artifacts：每个这一版重发的组件在发版分支头上出产物、写校验表：管理器本机 build.ps1 + mkzip；截图库取那个提交的 CI
      （windows-libs 产物、Linux / macOS 两个库的哈希从任务日志取；缺项或没过就自动重跑一次失败的任务，没有 CI 就手动触发，
      还不行明确报错停下）；输入法本机正式签名（release-local.ps1 -SignOnly，密钥取本机配置 ImeKey*，没配就停在这里要人签）。
      发版分支上还没有、或者和这次的不一样的，开 PR 写 release/<版本>.SHA256SUMS.txt 和 component-notes 生成的 release/<版本>.md，
      等检查、合并。之后只改了 release/ 下文件的提交，产物沿用，不重编。
-  4. changelog：ModAVD 的发版 worktree（<WorkRoot>\ModAVD，分支 release-prep/<版本>，从 upstream 的 release/0.<N>；没有这条分支就从
+  4. changelog：ModAVD 的发版 worktree（<WorkRoot>\ModAVD，分支 release-prep/<版本>，从 upstream 的 release/<X>.<Y>；没有这条分支就从
      main 头建）里跑 collect-changelog.ps1（-Note、-NoteEn、-MinAutoMas、-MinUpdater、-NextOnly、-Hold、-KeepIncoming 照传），输入法重签了就把它的哈希钉进
      tools/pubrel/config/components.SHA256SUMS.txt，提交。
   5. package：用这个 worktree 的 release.ps1 打包。输入（worktree 里 package/、bridge/、prefetch/、scripts/、tools/pubrel/ 的树，组件发版
      分支头，组件产物、SDK、私有隐私规则、社区版管理器参数）记成指纹：指纹没变、输出还在且没有本轮产物以外的改动就不重打；任何一项变了（比如组件发版分支上改了
      更新说明）自动重打，后面的发版文件跟着重拼。
-  6. replay：按这一版的补丁在本机配置 SrcRoot 的三个源码仓库里回放 release/0.<N> 和 tag v<版本>（不推），逐提交核树、作者。
+  6. replay：按这一版的补丁在本机配置 SrcRoot 的三个源码仓库里回放 release/<X>.<Y> 和 tag v<版本>（不推），逐提交核树、作者。
   7. issues：带 0-pending-release 的 issue 逐个找修它的 PR（issue 时间线里引用它、已合的组件和 ModAVD PR，去掉发版 PR），
      找不到 PR 的在这一版新补丁的提交说明里找；都找不到就停，写进 -IssuesFile 再跑。写发布清单 <WorkRoot>\publish-<版本>.psd1。
   8. release-commit：打包带出的改动（manifests、收录的 incoming）一个提交；补丁系列、BASE.md、release/<版本>.*（说明、两份
      校验表、assets、release-pr.ps1 生成的 issues.json）一个提交。BASE.md 里新补丁的「发布前填写」（许可证、做了什么）要读补丁来写：有就停在这里，
      在 worktree 里写好再跑（写过的不会被盖掉）。
-  9. pr：推 release-prep/<版本> 到 fork（只快进），开 ModAVD 的发版 PR（进 release/0.<N>，标签 enhancement），正文用私有规则扫过 0 失败
+  9. pr：推 release-prep/<版本> 到 fork（只快进），开 ModAVD 的发版 PR（进 release/<X>.<Y>，标签 enhancement），正文用私有规则扫过 0 失败
      才发；把 PR 号写进清单。开 PR 时不写 Reviewed-Head：回归过了，用 -ReviewedHead <回归测的那个头> 再跑一次，它等于现在的头
      才写进清单和正文。之后头变了（重打包、改了提交），再跑时旧标记作废、从正文里去掉，要按新包重新回归再标。
 
@@ -89,6 +89,7 @@ param(
     # waiting for checks and CI runs
     [double]$TimeoutMinutes = 90, [int]$PollSeconds = 30,
     [string]$MinorReason = '',
+    [string]$MajorReason = '',
     # release.ps1 -KeepIncoming: incoming/ topics already merged but not in this release's patch series (the engine they
     # patch is not rebuilt this time); they stay in incoming/ for the next rebuild
     [string[]]$KeepIncoming = @(),
@@ -349,28 +350,40 @@ function Assert-IncomingTools {
     }
 }
 
+# Validate both user-supplied versions and versions from tags before deriving a branch.
+function Get-ReleaseVersionLine([string]$version) {
+    $parts = [regex]::Match($version, '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z')
+    if (-not $parts.Success) { throw "版本号不是 X.Y.Z：$version" }
+    "$($parts.Groups[1].Value).$($parts.Groups[2].Value)"
+}
+
 # ---- 版本、目录、状态
 $MinorReason = $MinorReason.Trim()
+$MajorReason = $MajorReason.Trim()
+if ($MajorReason -and -not $Version) { throw '给 -MajorReason 时也要给 -Version X.0.0' }
+if ($MajorReason -and $MinorReason) { throw '不能同时给 -MajorReason 和 -MinorReason' }
 # pwsh -File 把 `-KeepIncoming a,b` 当成一个字符串（同 release.ps1）
 $KeepIncoming = @($KeepIncoming | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique)
 if (-not $Version) {
     # 新引擎重编进第二位（0.54 起）：带了 -NextEngineManifest 就按成品标记的版本判断是不是这一版重编的
     $nvArgs = @(if ($NextEngineManifest) { '--next-engine-manifest', $NextEngineManifest })
     $Version = Invoke-Tool next-version --build $Build --repository $Repository "--minor-reason=$MinorReason" @nvArgs | Select-Object -Last 1
-    if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "算不出版本号：$Version；给 -Version" }
+    if ($Version -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
+        throw "算不出版本号：$Version；请给 -Version X.Y.Z"
+    }
 }
 if ($NextOnly -and $updaterVersion -ge [version]$Version) {
     Stop-Chain '-MinUpdater must be strictly older than the Next-only package'
 }
-$VersionLine = ($Version -split '\.')[0..1] -join '.'
+$ReleaseVersionLine = Get-ReleaseVersionLine $Version
 $BuildFull = if ($Build -match '^\d+\.\d+$') { "$Build.0" } else { $Build }
-$ReleaseBranch = "release/$VersionLine"
+$ReleaseBranch = "release/$ReleaseVersionLine"
 $RelBranch = "release-prep/$Version"
-# 新引擎在 ModAVDQemu 里的分支和标签（next/release/<0.N>、next-v<版本>）；goldfish 沿用 release/<0.N>、v<版本>
-$NextReleaseBranch = "next/release/$VersionLine"
+# 新引擎在 ModAVDQemu 里的分支和标签（next/release/<X>.<Y>、next-v<版本>）；goldfish 沿用 release/<X>.<Y>、v<版本>
+$NextReleaseBranch = "next/release/$ReleaseVersionLine"
 $NextTag = "next-v$Version"
-# 只编窗口时窗口自己的补丁组（window/<仓库>/<版本>）回放进三个源码仓库的 window/release/<0.N>、window-v<版本>
-$WindowReleaseBranch = "window/release/$VersionLine"
+# 只编窗口时窗口自己的补丁组（window/<仓库>/<版本>）回放进三个源码仓库的 window/release/<X>.<Y>、window-v<版本>
+$WindowReleaseBranch = "window/release/$ReleaseVersionLine"
 $WindowTag = "window-v$Version"
 # 不给 -Sdk 时的默认 SDK。只换了窗口程序的 SDK（build-sdk.ps1 -WindowOnly）叫 sdk-<构建号>-w<版本>：有这一版的就用它。
 # 没有这一版的、却有别的 sdk-<构建号>-w*（窗口编给了别的版本号，或这一版忘了编）时停下要求给 -Sdk：退回 sdk-<构建号>
@@ -402,6 +415,7 @@ $StatePath = Join-Path $WorkRoot 'chain-state.json'
 $State = if (Test-Path -LiteralPath $StatePath) { Get-Content -LiteralPath $StatePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable } else { @{} }
 if ($State.version -and $State.version -ne $Version) { throw "$StatePath 是 $($State.version) 的；这一版用另一个 -WorkRoot" }
 $State.version = $Version; $State.build = $BuildFull; $State.minor_reason = $MinorReason
+if ($MajorReason) { $State.major_reason = $MajorReason } else { $State.Remove('major_reason') | Out-Null }
 if (-not $State.stages) { $State.stages = @{} }
 function Save-State { Write-Lf $StatePath ($State | ConvertTo-Json -Depth 8) }
 function Done([string]$stage, $data = $null) { $State.stages[$stage] = @{ at = (Get-Date).ToString('s'); data = $data }; Save-State }
@@ -441,7 +455,7 @@ function Invoke-Components([string]$toolsDir) {
     if ($LASTEXITCODE) { Stop-Chain "chain-components.ps1 返回 $LASTEXITCODE（看上面它打的原因）" }
 }
 
-# 这一版重发的组件：upstream 的 release/0.<N> 头上写的版本号就是这一版
+# 这一版重发的组件：upstream 的 release/<X>.<Y> 头上写的版本号就是这一版
 function Get-Rebuilt {
     $list = [ordered]@{}
     foreach ($k in $Components.Keys) {
@@ -800,7 +814,7 @@ function Publish-ComponentFiles([string]$k, [string]$head, $art) {
     Merge-Pr $full $pr.number ("$(Invoke-Git $wt rev-parse HEAD)".Trim())
 }
 
-# ModAVD 的发版 worktree：分支 release-prep/<版本>，从 upstream 的 release/0.<N>（没有就从 main 头）；那条分支前进了就并进来
+# ModAVD 的发版 worktree：分支 release-prep/<版本>，从 upstream 的 release/<X>.<Y>（没有就从 main 头）；那条分支前进了就并进来
 # 上游发版分支并进来以后 HEAD 变了：组包摘要要是记在合并前的 HEAD 上（同一份工作树改动），就按新 HEAD 重算摘要、
 # 作废打包；别的变化仍然停下，并说清怎么恢复。
 function Sync-PackageAfterMerge([string]$before, [string]$upstream, [switch]$Manual) {
@@ -883,10 +897,8 @@ function Open-ReleaseWorktree {
 }
 
 # 组件上最新的发布 tag（不高于这一版）
-function Get-LatestTag([string]$repo) {
-    Invoke-Git $repo for-each-ref --format='%(refname:strip=2)' 'refs/tags/v*' |
-        Where-Object { $_ -match '^v\d+\.\d+\.\d+$' -and [version]$_.Substring(1) -le [version]$Version } |
-        Sort-Object { [version]$_.Substring(1) } | Select-Object -Last 1
+function Get-LatestTag([string]$repo, [string]$component) {
+    Invoke-Tool component-tag --repository $repo --version $Version --component $component
 }
 # 应用列表桌面：APK、源码克隆和固定的提交（config/launcher.json）、校验和对得上才往下走。开头预检和 package 阶段用这同一个函数，
 # $toolPath 是 release_tools.py（预检在发版 worktree 还没有时用本检出的，package 用 worktree 里的）。缺键、不符都走 Stop-Chain 给出怎么办
@@ -919,7 +931,7 @@ function Get-PackageFiles {
             foreach ($n in $art.files.Keys) { $paths[$n] = $art.files[$n].path }
             continue
         }
-        $tag = Get-LatestTag $c.Repo
+        $tag = Get-LatestTag $c.Repo $k
         if (-not $tag) { Stop-Chain "$($c.Name) 没有发布 tag，这一版又不重发" }
         $sums = Parse-Sums ((Invoke-Git $c.Repo show "${tag}:release/$($tag.Substring(1)).SHA256SUMS.txt") -join "`n")
         $dir = Join-Path $ArtifactRoot "$k-$tag"
@@ -995,6 +1007,7 @@ function Get-PackageFingerprint($files, $ksuProfile) {
         $in['sdk'] = Sha (Join-Path $Sdk 'build-info.json')
     }
     # 留在 incoming/ 的主题决定组包时收录哪些、发版提交删哪些
+    if ($MajorReason) { $in['major_reason'] = $MajorReason }
     $in['keep-incoming'] = $KeepIncoming -join ','
     foreach ($p in 'package', 'bridge', 'prefetch', 'scripts', 'tools/pubrel', 'tools/gate') { $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim() }
     # 每次读完整棵树，免得同名、等长、保留时间戳的替换漏掉。状态里只存汇总哈希。
@@ -1005,10 +1018,10 @@ function Get-PackageFingerprint($files, $ksuProfile) {
     $in['private-rules'] = Sha $PrivateRules
     foreach ($k in $Components.Keys) {
         $in["${k}:branch"] = "$(Try-Git $Components[$k].Repo rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch")".Trim()
-        $in["${k}:tag"] = Get-LatestTag $Components[$k].Repo
+        $in["${k}:tag"] = Get-LatestTag $Components[$k].Repo $k
     }
     $in['kernelsu:main'] = "$(Try-Git $KernelsuRepo rev-parse --verify --quiet refs/remotes/upstream/main)".Trim()
-    $in['kernelsu:tag'] = Get-LatestTag $KernelsuRepo
+    $in['kernelsu:tag'] = Get-LatestTag $KernelsuRepo kernelsu
     foreach ($n in 'Manager', 'ImeApk', 'ExtrasDll', 'MumuShim') { $in["file:$n"] = if ($files[$n]) { Sha $files[$n] } else { '' } }
     $in['launcher:commit'] = $files.Launcher.commit
     $in['launcher:filename'] = $files.Launcher.filename
@@ -1216,6 +1229,7 @@ function Invoke-Package($files) {
     } else { $a += @('-Sdk', $Sdk) }
     if ($previous.inputs -and $previous.inputs['private-rules'] -ne (Sha $PrivateRules)) { $a += '-NoPrivacyCache' }
     if ($MinorReason) { $a += @('-MinorReason', $MinorReason) }
+    if ($MajorReason) { $a += @('-MajorReason', $MajorReason) }
     if ($KeepIncoming) { $a += @('-KeepIncoming', ($KeepIncoming -join ',')) }
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
     if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
@@ -1312,7 +1326,7 @@ function Invoke-Replay {
 }
 
 # 窗口程序自己的补丁组（build-sdk.ps1 -WindowOnly 的 window/<qemu|gfxstream|crashpad>/<版本>）：在同一个本地回放仓库里
-# 建 window/release/<0.N>、打 window-v<版本>。新目录从基准 git am（补丁里前面那些就是经典引擎那一批，后面是窗口新加的）；
+# 建 window/release/<X>.<Y>、打 window-v<版本>。新目录从基准 git am（补丁里前面那些就是经典引擎那一批，后面是窗口新加的）；
 # 上一版已经发过的目录就指上一版的 window/release 分支头。逐提交核树（对 EmuSrc 里编译时的提交）、Co-authored-by、超过 100 MB 的文件。
 function Invoke-ReplayWindow {
     $dirs = Get-Content -LiteralPath (Join-Path $Output 'logs\patch-dirs.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
@@ -1321,7 +1335,7 @@ function Invoke-ReplayWindow {
     $series = @(Get-Content -LiteralPath (Join-Path $Output 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json)
     $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
     $names = @{ 'external/qemu' = @('qemu', 'ModAVD/ModAVDQemu'); 'hardware/google/gfxstream' = @('gfxstream', 'ModAVD/ModAVDGfxstream'); 'external/crashpad' = @('crashpad', 'ModAVD/ModAVDCrashpad') }
-    $prevWindowBranch = "window/release/$((($prevTag.Substring(1) -split '\.')[0..1]) -join '.')"
+    $prevWindowBranch = "window/release/$(Get-ReleaseVersionLine ($prevTag.Substring(1)))"
     $sources = @()
     foreach ($key in $keys) {
         $repoPath = $key.Substring('window:'.Length)
@@ -1379,9 +1393,9 @@ function Invoke-ReplayWindow {
 }
 
 # 新引擎 goldfish 的回放：<SrcRoot>\goldfish 是没有 remote 的完整克隆。上一版的补丁系列里已经有这个组，就从上一版
-# 的分支头（$PrevBranch，跨次版本时和这一版的 release/<0.N> 不是同一条）接着打新增的补丁；第一次（或换了补丁目录）
+# 的分支头（$PrevBranch，跨次版本时和这一版的 release/<X>.<Y> 不是同一条）接着打新增的补丁；第一次（或换了补丁目录）
 # 从 series.json 的基线提交 git am 整个目录。补丁文件取这次发版 worktree 里的 patches\next\（组包只导出经典三组）。
-# 分支 release/<0.N>、标签 v<版本>，和经典三个仓库一样。逐提交核树（对 NextSrc 下构建时的源码树）、Co-authored-by、
+# 分支 release/<X>.<Y>、标签 v<版本>，和经典三个仓库一样。逐提交核树（对 NextSrc 下构建时的源码树）、Co-authored-by、
 # 超过 100 MB 的文件；第一次没有上一版分支时，100 MB 那项从基线算起。
 function Invoke-ReplayNextGoldfish {
     $series = @(Get-Content -LiteralPath (Join-Path $Output 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json)
@@ -1408,7 +1422,7 @@ function Invoke-ReplayNextGoldfish {
         $prev = $prevSeries | Where-Object dir -eq $dir | Select-Object -First 1
         $prevHead = ''
         if ($prev) {
-            # 接着上一版的分支（跨次版本时是 release/0.<上一个 N>，不是这一版的分支），和经典三个仓库的回放一样
+            # 接着上一版的分支（跨次版本时是 release/<上一个 X>.<上一个 Y>，不是这一版的分支），和经典三个仓库的回放一样
             $prevHead = "$(Try-Git $r rev-parse --verify --quiet "refs/heads/$PrevBranch^{commit}")".Trim()
             if (-not $prevHead) { Stop-Chain "$r 没有 $PrevBranch，但上一版的补丁系列里已经有 $dir：先把上一版的回放分支准备好" }
         }
@@ -1491,7 +1505,7 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
     }
     & $GitExe -C $r cat-file -e "$commit^{commit}" 2>$null
     if ($LASTEXITCODE) { Stop-Chain "$r 里没有 QEMU 提交 $commit：先把上游这个提交取进本机仓库（git fetch）再跑" }
-    $prevNextBranch = "next/release/$((($prevTag.Substring(1) -split '\.')[0..1]) -join '.')"
+    $prevNextBranch = "next/release/$(Get-ReleaseVersionLine ($prevTag.Substring(1)))"
     $prevHead = ''
     if (-not $FirstNext) {
         $prevHead = "$(Try-Git $r rev-parse --verify --quiet "refs/heads/$prevNextBranch^{commit}")".Trim()
@@ -1823,7 +1837,7 @@ function Get-EngineSummaryLine($engine) {
     @("新引擎 $($engine.version)（成品 SHA-256 ``$($engine.artifact.sha256)``）：QEMU 11 $source，gfxstream ``$gfxCommit``。")
 }
 
-# 发版 PR：推 release-prep/<版本> 到 fork（只快进），开进 release/0.<N>；已经开着的只动 Reviewed-Head 那一行（正文里人写的回归不动）。
+# 发版 PR：推 release-prep/<版本> 到 fork（只快进），开进 release/<X>.<Y>；已经开着的只动 Reviewed-Head 那一行（正文里人写的回归不动）。
 # Reviewed-Head 只在给了 -ReviewedHead、而且它就是现在的头时写；头变了，旧的标记作废
 function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
     $full = "$Org/ModAVD"; $fork = Get-Fork $Repository
@@ -1961,11 +1975,9 @@ try {
     # fetch 可能新建、更新或移除发版分支。改组件之前，核对实际会用的基线。
     if ($KeepIncoming -and -not $NoFetch) { Assert-IncomingTools }
     if ($NoNextBridge) { Assert-NoNextBridgeTools }
-    $prevTag = Invoke-Git $Repository for-each-ref --format='%(refname:strip=2)' 'refs/tags/v*' |
-        Where-Object { $_ -match '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$' } |
-        Sort-Object { [version]($_.Substring(1)) } | Where-Object { [version]($_.Substring(1)) -lt [version]$Version } | Select-Object -Last 1
-    if (-not $prevTag) { throw "$Repository 里没有比 $Version 小的发布 tag：先 git fetch upstream --tags" }
-    $PrevBranch = "release/$((($prevTag.Substring(1) -split '\.')[0..1]) -join '.')"
+    $guardArgs = @(if ($NextEngineManifest) { '--next-engine-manifest', $NextEngineManifest })
+    $prevTag = Invoke-Tool release-version-check --repository $Repository --build $Build --version $Version "--minor-reason=$MinorReason" "--major-reason=$MajorReason" @guardArgs
+    $PrevBranch = "release/$(Get-ReleaseVersionLine ($prevTag.Substring(1)))"
     Note "上一版 $prevTag（源码仓库的上一版分支 $PrevBranch）"
     # 上一版有没有带过新引擎：决定 QEMU 11 的清单是第一次发还是接着上一版的分支（只在带新引擎时才看）
     $FirstNext = $true

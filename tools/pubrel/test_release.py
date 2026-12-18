@@ -142,6 +142,15 @@ class ReleaseChecks(unittest.TestCase):
         finally:
             privacy.use_rules(previous)
 
+    def test_next_source_release_branches_accept_major(self):
+        for version, line in (("0.54.0", "0.54"), ("1.0.0", "1.0"), ("1.12.3", "1.12")):
+            with self.subTest(version=version):
+                self.assertEqual(release.next_engine_branch(version), f"next/release/{line}")
+                self.assertEqual(release.next_engine_goldfish_branch(version), f"release/{line}")
+        for bad in ("1.0", "01.0.0", "1.00.0", "1.0.0-rc", "1.0.0\n"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                release.next_engine_branch(bad)
+
     def test_goldfish_hunks_keep_blank_context(self):
         # git am accepts a missing space on an empty context line (goldfish 0010).
         # Check the diff, not mail headers or the optional format-patch signature.
@@ -1695,12 +1704,16 @@ class ReleaseChecks(unittest.TestCase):
                   mock.patch.object(release, "package_licenses", side_effect=licenses),
                   mock.patch.object(release, "extend_texts")):
                 args.manager = args.package = args.changelog = None
+                # Preflight validates reasons; here check their propagation into the private snapshot only.
+                args.major_reason = "  fixture major reason  "
                 release.assemble(args)
             name = release.package_name(args.version)
             tree = args.output / "release" / name
             manifest = checks.check_manifest(tree)
             snapshot = release.load(args.output / "snapshot.json")
             self.assertTrue(manifest["next_only"])
+            self.assertEqual(snapshot["major_reason"], "fixture major reason")
+            self.assertNotIn("major_reason", manifest)
             self.assertEqual(manifest["min_updater"], current["min_updater"])
             self.assertEqual(manifest["window"]["file"], checks.WINDOW_PATH)
             self.assertEqual(snapshot["window_sources"], registration)
@@ -5375,7 +5388,8 @@ class ReleaseChecks(unittest.TestCase):
         git(extras, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
         # The IME moved from standalone v1.0.0 to aligned releases. Its branch head is already tagged.
         ime = root / "ime"
-        commit(ime, {"changelog.d/README.md": "怎么写", "changelog.d/d.feat.md": "输入法加的\nAdded in the IME"}, "1.0.0 (#1)",
+        commit(ime, {"changelog.d/README.md": "怎么写", "changelog.d/d.feat.md": "输入法加的\nAdded in the IME",
+                     release.IME_MANIFEST: '<manifest android:versionName="1.0" android:versionCode="1"/>'}, "1.0.0 (#1)",
                tag="v1.0.0")
         commit(ime, {"changelog.d/e.fix.md": "输入法修的\nFixed in the IME",
                      release.IME_MANIFEST: '<manifest android:versionName="0.44.0"/>'}, "输入法 (#13)", tag="v0.44.0")
@@ -5629,16 +5643,59 @@ class ChainRelease(unittest.TestCase):
             self.assertTrue(release.emulator_version_problem(version, build, [{}, prev]), (version, build))
         self.assertEqual(release.emulator_version_problem("0.1.0", "0.1.0", [{}]), "")
 
+    def test_major_reason(self):
+        prev = {"version": "v0.54.3", "build": "0.53.0"}
+        entries = [{"version": "v1.0.0"}, prev]
+        for no_reason in ("", "  "):
+            self.assertIn("-MajorReason", release.emulator_version_problem("1.0.0", "0.53.0", entries, major_reason=no_reason))
+        self.assertIn("-MajorReason", release.emulator_version_problem("1.0.0", "0.53.0", entries, engine_version="1.0.0"))
+        self.assertIn("-MajorReason", release.emulator_version_problem("1.0.0", "0.53.0", entries, minor_reason="minor"))
+        self.assertFalse(release.emulator_version_problem("1.0.0", "0.53.0", entries, major_reason=" new generation "))
+        for version in ("2.0.0", "1.1.0", "1.0.1", "0.55.0", "0.53.0"):
+            with self.subTest(version=version):
+                self.assertTrue(release.emulator_version_problem(version, "0.53.0", entries, major_reason="explicit"))
+        self.assertTrue(release.emulator_version_problem("1.0.0", "0.53.0", entries, minor_reason="minor", major_reason="major"))
+        _, stop = release.component_table({}, "1.0.0", "0.53.0", entries, major_reason="explicit")
+        self.assertFalse(stop, stop)
+        _, stop = release.component_table({}, "1.0.0", "0.53.0", entries)
+        self.assertTrue(stop, stop)
+
+    def test_component_tag_ignores_standalone_ime(self):
+        repo = self.folder() / "ime"
+        self.commit_files(repo, {release.IME_MANIFEST: b'<manifest android:versionCode="1" android:versionName="1.0"/>'}, "v1.0.0")
+        for version in ("0.9.9", "0.51.0", "1.1.0", "1.10.0"):
+            self.commit_files(repo, {release.IME_MANIFEST: f'<manifest android:versionName="{version}"/>'.encode()}, "v" + version)
+        self.assertEqual(release.release_tags(repo, component="ime")["v1.0.0"][0], (-1, 0, 0))
+        self.assertEqual(release.component_tag_at_release(repo, "1.0.0", "ime"), "v0.51.0")
+        self.assertEqual(release.component_tag_at_release(repo, "0.54.3", "ime"), "v0.51.0")
+        self.assertEqual(release.component_tag_at_release(repo, "1.9.0", "ime"), "v1.1.0")
+        self.assertEqual(release.component_tag_at_release(repo, "1.10.0", "ime"), "v1.10.0")
+        self.assertEqual(release.component_tag_at_release(repo, "1.0.0", "manager"), "v1.0.0")
+        args = [sys.executable, "-I", str(HERE / "release_tools.py"), "component-tag", "--repository", str(repo),
+                "--version", "1.0.0", "--component", "ime"]
+        self.assertEqual(subprocess.check_output(args, text=True).strip(), "v0.51.0")
+        self.commit_files(repo, {release.IME_MANIFEST: b'<manifest android:versionCode="10000" android:versionName="1.0.0"/>'})
+        release.git(repo, "tag", "-f", "v1.0.0")
+        self.assertEqual(release.component_tag_at_release(repo, "1.0.0", "ime"), "v1.0.0")
+
+    def test_ime_version_code(self):
+        expected = {"0.53.0": 5300, "0.54.0": 5400, "0.54.1": 5401, "0.99.99": 9999,
+                    "1.0.0": 10000, "1.2.3": 10203, "214748.36.47": 2147483647}
+        for version, code in expected.items():
+            with self.subTest(version=version):
+                self.assertEqual(release.ime_version_code(version), code)
+        for version in ("0.44.100", "0.100.0", "1.100.0", "1.0.100", "1.0", "1.02.3", "1.0.0-rc", "214748.36.48"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                release.ime_version_code(version)
+
     def test_version_files(self):
-        self.assertEqual(release.ime_version_code("0.45.0"), 4500)
-        self.assertEqual(release.ime_version_code("0.44.12"), 4412)
-        with self.assertRaises(ValueError):
-            release.ime_version_code("0.44.100")
         self.assertEqual(release.bump_version_text("manager", 'x\nvar Version = "0.44.0"\n', "0.45.0"), 'x\nvar Version = "0.45.0"\n')
         self.assertEqual(release.bump_version_text("extras", "project(ModAVDExtras VERSION 0.3.1 LANGUAGES C)\n", "0.45.0"),
                          "project(ModAVDExtras VERSION 0.45.0 LANGUAGES C)\n")
         self.assertEqual(release.bump_version_text("ime", '<m android:versionCode="1"\n android:versionName="1.0">', "0.45.1"),
                          '<m android:versionCode="4501"\n android:versionName="0.45.1">')
+        self.assertEqual(release.bump_version_text("ime", '<m android:versionCode="9999" android:versionName="0.99.99">', "1.0.0"),
+                         '<m android:versionCode="10000" android:versionName="1.0.0">')
         with self.assertRaisesRegex(ValueError, "exactly one"):
             release.bump_version_text("manager", 'var Version = "1"\nvar Version = "2"\n', "0.45.0")
         with self.assertRaises(ValueError):
@@ -5669,6 +5726,11 @@ class ChainRelease(unittest.TestCase):
         self.main_here(r["kernelsu"])
         plan = {i["key"]: i for i in release.chain_plan(r, "0.44.1", "release/0.44")}
         self.assertEqual((plan["ime"]["action"], plan["ime"]["branch"], plan["ime"]["commits"]), ("bump", "missing", ["x"]))
+        self.assertEqual(plan["ime"]["ime_version_code"], 4401)
+        plan_1x = {i["key"]: i for i in release.chain_plan(r, "1.2.3", "release/1.2")}
+        self.assertEqual((plan_1x["ime"]["action"], plan_1x["ime"]["ime_version_code"]), ("bump", 10203))
+        with self.assertRaisesRegex(ValueError, "minor and patch below 100"):
+            release.chain_plan(r, "1.2.100", "release/1.2")
         self.assertEqual(release.new_fragments(r["ime"], "HEAD", "ModAVD/ModAVDHostIME"), ([], "v0.44.0"))
         self.assertEqual((plan["kernelsu"]["action"], plan["manager"]["action"]), ("reuse", "reuse"))
         self.assertIn("还没上机验证", plan["kernelsu"]["why"])
@@ -6319,7 +6381,13 @@ Invoke-Git $Wt add -- tools/example
         here.mkdir(parents=True)
         shutil.copy(HERE.parent / "local.ps1", here.parent)
         shutil.copy(HERE / "release-chain.ps1", here)
-        (here / "release_tools.py").write_text('print(\'{"version":"1","commit":"0123456789ab"}\')\n')
+        (here / "release_tools.py").write_text(
+            "import subprocess, sys\n"
+            "if sys.argv[1] == 'launcher-check':\n"
+            "    print('{\"version\":\"1\",\"commit\":\"0123456789ab\"}')\n"
+            "else:\n"
+            f"    raise SystemExit(subprocess.call([sys.executable, '-I', {str(HERE / 'release_tools.py')!r}, *sys.argv[1:]]))\n",
+            encoding="utf-8")
         apk = root / "launcher.apk"
         apk.write_bytes(b"fixture")
         env = {**self.chain_env(root), "GIT_ALLOW_PROTOCOL": "file"}
@@ -6336,7 +6404,7 @@ Invoke-Git $Wt add -- tools/example
                    ("collect-changelog.ps1", "release.ps1", "release_tools.py", "release_ci.py")}
         # Stale and unsupported -> updated and supported: advance to the next check (no tags).
         # The reverse must still stop before touching any component.
-        for change, expected in [(current, "里没有比 0.52.0 小的发布 tag"), ({collector: old}, "不支持 -KeepIncoming")]:
+        for change, expected in [(current, "has no release tag"), ({collector: old}, "不支持 -KeepIncoming")]:
             self.commit_files(upstream, change)
             code, out = self.run_script(root, env, here / "release-chain.ps1", *args)
             self.assertNotEqual(code, 0, out)
@@ -6479,12 +6547,19 @@ Invoke-Git $Wt add -- tools/example
         for record in lock["projects"]:
             if "patch_group" in record:
                 (fixture / "patches" / record["patch_group"] / "fixture.txt").write_text("synthetic", encoding="utf-8")
+        previous_tag = "v0.53.0"
+        # The startup guard reads the tools' checkout, before entering the release worktree.
+        release.save(fixture / "tools/pubrel/config/changelog.json", [
+            {"version": previous_tag, "build": "0.53.0", "min_automas": None,
+             "changes": {"修复": ["Previous fixture release"]}},
+        ])
         files = {p.relative_to(fixture).as_posix(): p.read_bytes() for p in fixture.rglob("*") if p.is_file()}
         files[".gitignore"] = b"__pycache__/\n"
         launcher_before=release.git(launcher,"rev-parse","HEAD")
         engine, next_meta = root / "engine.zip", root / "next.json"
         engine.write_bytes(b"unread synthetic engine")
-        next_meta.write_bytes(b"unread synthetic engine manifest")
+        # This major release reuses the already-built Next engine.
+        release.save(next_meta, {"artifact": {"marker": {"version": previous_tag[1:]}}})
         next_src = root / "next-source"
         next_src.mkdir()
         exe = fixture / "tools/pubrel/release-chain.ps1"
@@ -6510,7 +6585,7 @@ Invoke-Git $Wt add -- tools/example
                     candidate["tools/pubrel/release.ps1"] = b"param([string]$Version, [string]$WindowArchive)\n"
                 elif mode in ("stale-new", "stale-resume"):
                     candidate["tools/build/window-source-lock.json"] = json.dumps({**lock, "release_version": "0.53.0"}).encode()
-                self.commit_files(repo, candidate, "v0.53.0")
+                self.commit_files(repo, candidate, previous_tag)
                 self.main_here(repo)
                 before = release.git(repo, "rev-parse", "HEAD")
                 if mode.endswith("resume") and mode != "foreign-resume":
@@ -6528,7 +6603,8 @@ Invoke-Git $Wt add -- tools/example
                         release.git(repo, "update-ref", "refs/remotes/upstream/" + release_branch, "HEAD")
                 repo_before = release.git(repo, "rev-parse", "HEAD")
                 code, out = self.run_script(
-                    root, env, exe, "-Build", "0.53", "-Version", lock["release_version"], "-Repository", str(repo),
+                    root, env, exe, "-Build", "0.53", "-Version", lock["release_version"],
+                    "-MajorReason", "fixture major release", "-Repository", str(repo),
                     "-WorkRoot", str(work), "-ManagerRepo", str(repo), "-ExtrasRepo", str(repo), "-ImeRepo", str(repo),
                     "-KernelsuRepo", str(repo), "-InstallerApk", str(apk), "-InstallerRepo", str(launcher), "-LauncherRepo", str(launcher), "-LauncherApk", str(apk), "-Python", sys.executable,
                     "-NoFetch", "-DryRun", "-Until", "components", "-Sdk", str(root), "-NextSrc", str(next_src),
@@ -6592,6 +6668,26 @@ Invoke-Git $Wt add -- tools/example
         self.assertIn(squash("上一版 v0.49.0"), out, out)
         self.assertIn(squash("1. 组件改版本号"), out, out)
         self.assertNotIn(squash("停在「preflight」"), out, out)
+
+        # The real entry point must reject bad release versions before even starting the component stage.
+        guard = base.copy()
+        guard[guard.index("-Build") + 1] = "0.49"  # same Classic build, no new engine
+        env["GIT_ALLOW_PROTOCOL"] = "file"
+        for version, reason_args, expect in (
+            ("1.0.0", [], "-MajorReason"),
+            ("1.0.0", ["-MajorReason", "   "], "-MajorReason"),
+            ("2.0.0", ["-MajorReason", "breaking changes"], "v1.0.0"),
+            ("0.60.0", [], "版本号只动第三位"),
+            ("0.48.0", [], "比上一版"),
+        ):
+            with self.subTest(version=version, reason_args=reason_args):
+                guard[guard.index("-Version") + 1] = version
+                code, out = self.run_chain(root, env, *guard, *reason_args,
+                                           "-LauncherApk", str(apk), "-LauncherRepo", str(repo))
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(squash(expect), out, out)
+                self.assertNotIn(squash("1. 组件"), out, out)
+                self.assertFalse((root / "work" / "components").exists())
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_resume_reports_committed_withdrawal_at_changelog(self):
@@ -7068,8 +7164,9 @@ class WindowOnly(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", required=True, type=Path)
+    parser.add_argument("tests", nargs="*", help="Run the named unittest cases instead of the full suite.")
     args = parser.parse_args()
     WORK = args.work
     if WORK.exists():
         parser.error("--work must be a fresh directory")
-    unittest.main(argv=[sys.argv[0]], verbosity=2)
+    unittest.main(argv=[sys.argv[0], *args.tests], verbosity=2)

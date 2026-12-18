@@ -2,13 +2,13 @@
 # 冻结时把各组件的版本号挪到这一版（ModAVD#341，维护者 11-30：「版本号不是发版脚本自己加吗」）。
 # 管理器、截图库、宿主输入法、KernelSU 模块：上次发布以后 upstream/main 有新提交的，这一版重新发，版本号取这一版整包的版本；
 # 没有新提交的沿用上一版，不动。整包版本不用手填：模拟器重编了（0.54 起是新引擎这一版重编，-EngineRebuilt；经典引擎 -Build 和上一版
-# 不同也算）或给了 -MinorReason 进第二位 0.(N+1).0，否则（只换窗口程序、管理器、组件）进第三位
-# 0.N.(P+1)（release_tools.py next-version；-Version 只用来覆盖）。模拟器本体要不要重编由人定，不在这里。
+# 不同也算）或给了 -MinorReason 进第二位 X.(Y+1).0，否则（只换窗口程序、管理器、组件）进第三位
+# X.Y.(Z+1)（release_tools.py next-version；-Version 只用来覆盖）。模拟器本体要不要重编由人定，不在这里。
 #
 # 要重发的组件（不带 -Apply 只打印，什么都不改）：
 #   - 管理器、截图库、输入法：组件仓库 upstream 的 release/<X>.<Y> 没有就在 main 头上建；落后 main 时不快进（release/* 只能经 PR 改），由下面改版本号的 PR 带上 main 的新提交、用合并提交合；
 #     在 <WorkRoot>\<仓库> 开 worktree（分支 release-prep/<版本>，从 main 头），改版本号（管理器 internal/buildinfo/buildinfo.go，
-#     截图库 CMakeLists.txt，输入法 ime/AndroidManifest.xml 的 versionName 0.N.P、versionCode N*100+P），提交，推到 fork，
+#     截图库 CMakeLists.txt，输入法 ime/AndroidManifest.xml 的 versionName M.N.P、versionCode M*10000+N*100+P），提交，推到 fork，
 #     开 PR 进 release/<X>.<Y>（标签 enhancement，正文 Refs ModAVD/ModAVD#341）。
 #   - KernelSU 模块：只有 main。main 的 targets.json 钉了值（上机验证过）才重发：tag v<版本> 由 publish-release.ps1 打在
 #     main 头上（release.yml 出草稿）；管理器这一版的发版分支上 internal/kernelsu/profile.go 的钉值（下载地址、大小、SHA-256）
@@ -124,7 +124,7 @@ foreach ($c in @($plan | Where-Object { $_.action -eq 'bump' -and $_.key -ne 'ke
     # 改版本号的 PR 从 main 头开，本身就带着 main 上的新提交；合的时候用合并提交（gh pr merge --merge），不用 squash。
     $s.MergeCommit = ($c.branch -eq 'behind')
     $edit = "$versionFile 改成 $Version"
-    if ($c.key -eq 'ime') { $p = $Version -split '\.'; $edit += "（versionCode $([int]$p[1] * 100 + [int]$p[2])）" }
+    if ($c.key -eq 'ime') { $edit += "（versionCode $($c.ime_version_code)）" }
     if ($c.kernelsu) { $edit += "，internal/kernelsu/profile.go 钉 ModAVDKernelSU $($c.kernelsu[0])（$($c.kernelsu[2]) 字节，$($c.kernelsu[3].Substring(0, 12))…）" }
     if ($c.kernelsu_next) { $edit += "，WindowsX64API37Profile 钉 $($c.kernelsu_next[0])/$($c.kernelsu_next[1])（$($c.kernelsu_next[2]) 字节，$($c.kernelsu_next[3].Substring(0, 12))…）" }
     $steps.Add(($s | Select-Object *)); $steps[-1].Kind = 'commit'; $steps[-1].What = "$($c.name)：在 $($s.Wt) 开 $prepBranch（从 $main12），$edit，提交"

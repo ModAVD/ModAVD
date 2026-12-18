@@ -9,29 +9,31 @@
 
 ## 版本号
 
-版本号 `0.<N>.<P>` 由工具自己算，不用手填（[#341](https://github.com/ModAVD/ModAVD/issues/341)）：0 表示内测阶段；按上一版的 tag 和它记在 `changelog.json` 的构建号，模拟器本体重新编译了（`-Build` 和上一版不同）就是 `0.(N+1).0`，没重编（只换管理器、截图库、输入法、KernelSU 模块等，或只重新打包）就是 `0.N.(P+1)`。没重编、但有需要区分开的大改动时，也可以给 `-MinorReason <理由>` 让版本号中间那位加一。理由非空时，预检只接受 `0.(N+1).0`，即使手动给了 `-Version` 也一样；没给理由或理由为空时，仍按上面的默认规则算。理由写进本机打包输出目录里的 `snapshot.json`（不在用户下载的整包里）；例如 0.52.0：新引擎实例换成了 Google Play 正式版系统镜像，模拟器本身没有重编（[#621](https://github.com/ModAVD/ModAVD/pull/621)）。`release.ps1`、`collect-changelog.ps1`、`chain-components.ps1` 不给 `-Version` 时都这样算（`release_tools.py next-version`），`-Version` 只用来覆盖；预检对不上这条规矩、或者 `v<版本>` 已经有了就停。
-管理器、截图库、输入法、KernelSU 模块跟整包走（[#216](https://github.com/ModAVD/ModAVD/issues/216)、[#341](https://github.com/ModAVD/ModAVD/issues/341)）：上次发布以后 main 有新提交的，这一版重新发，版本号取这一版的版本号；没有新提交的沿用上一版，不动。比如 0.42.3 只有管理器有新提交，管理器就是 0.42.3，截图库还是 0.42.0。输入法的 `versionCode` 是 `N*100+P`。冻结时由 `tools/pubrel/chain-components.ps1` 判断、改版本号（见下面「发版分支」）。
+版本号 `<X>.<Y>.<Z>` 由工具自己算，不用手填（[#341](https://github.com/ModAVD/ModAVD/issues/341)）：0 表示内测阶段；按上一版的 tag 和它记在 `changelog.json` 的构建号，模拟器本体重新编译了（`-Build` 和上一版不同）就是 `X.(Y+1).0`，没重编（只换管理器、截图库、输入法、KernelSU 模块等，或只重新打包）就是 `X.Y.(Z+1)`。没重编、但有需要区分开的大改动时，也可以给 `-MinorReason <理由>` 让版本号中间那位加一。理由非空时，预检只接受 `X.(Y+1).0`，即使手动给了 `-Version` 也一样；没给理由或理由为空时，仍按上面的默认规则算。理由写进本机打包输出目录里的 `snapshot.json`（不在用户下载的整包里）；例如 0.52.0：新引擎实例换成了 Google Play 正式版系统镜像，模拟器本身没有重编（[#621](https://github.com/ModAVD/ModAVD/pull/621)）。`release.ps1`、`collect-changelog.ps1`、`chain-components.ps1` 不给 `-Version` 时都这样算（`release_tools.py next-version`），`-Version` 只用来覆盖；预检对不上这条规矩、或者 `v<版本>` 已经有了就停。
+
+进主版本时，给 release-chain.ps1 或 release.ps1 同时传 -Version X.0.0 和 -MajorReason。主版本只允许加一；不要同时给 -MinorReason。理由只写进本机快照。
+管理器、截图库、输入法、KernelSU 模块跟整包走（[#216](https://github.com/ModAVD/ModAVD/issues/216)、[#341](https://github.com/ModAVD/ModAVD/issues/341)）：上次发布以后 main 有新提交的，这一版重新发，版本号取这一版的版本号；没有新提交的沿用上一版，不动。比如 0.42.3 只有管理器有新提交，管理器就是 0.42.3，截图库还是 0.42.0。输入法的 `versionCode` 是 `M*10000+N*100+P`，其中次版本和修订号都小于 100（如 1.0.0 是 10000）。冻结时由 `tools/pubrel/chain-components.ps1` 判断、改版本号（见下面「发版分支」）。
 应用列表桌面（[ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher)，MIT）不跟整包走，用自己的编号（现在 1.1.0，版本码 2）：不进 `chain-components.ps1` 的链，`publish-release.ps1` 也不为它打 tag、发 Release；每版沿用 `tools/pubrel/config/launcher.json` 钉的提交和 `components.SHA256SUMS.txt` 钉的签名 APK，换桌面见下面「换桌面」。
 模拟器构建号从 0.42.0 起写成这次重编对应的版本号 `0.N.0`（`source.properties` 的 `Pkg.BuildId=0.42.0`，`modavd-manifest.json`、公告机读行和 `changelog.json` 的 `build` 写同样的字符串 `"0.42.0"`）；口头和命令行参数叫 `0.N`（`-Build 0.42`），盘上一律写三段，只随模拟器重编变，重新打包的 0.42.3 还是 `0.42.0`（[#219](https://github.com/ModAVD/ModAVD/issues/219)）。公告、标题和 PR 里不写构建号。
 0.40.0 带的管理器 0.8.0 装包时还要求版本中间那位等于构建号，所以 0.40.0 之后先发 0.40.1（mas-40，带不再要这个对应的管理器 0.9.0）；装了 0.40.1 以后的根目录才能用「更新」装上版本号和构建号对不上的包。
-tag 是 `v0.<N>.<P>`，标题是 `ModAVD 0.<N>.<P>`；Release 说明第一句写明基于的 Google AOSP Android Emulator 版本和包里各组件的版本。
+tag 是 `v<X>.<Y>.<Z>`，标题是 `ModAVD <X>.<Y>.<Z>`；Release 说明第一句写明基于的 Google AOSP Android Emulator 版本和包里各组件的版本。
 0.32.1 到 0.40 是旧规矩：N 就是构建号，P 是不重编、只重新打包的次数，标题 `ModAVD mas-<N>（0.<N>.<P>）`。
 mas30、mas32 是旧写法 `v37.2.10-masN`，保持不变，算作 `0.N.0`；`0.32.1` 是 mas32 原样重新打包成新格式。
 
 ## 发版分支
 
-下面的 `release/0.<N>` 按版本号取（0.41.x 在 `release/0.41`），不按构建号。
+下面的 `release/<X>.<Y>` 按版本号取（0.41.x 在 `release/0.41`），不按构建号。
 
 发版在单独的分支上做，和 main 上的开发分开（[#175](https://github.com/ModAVD/ModAVD/issues/175)）：
 
-- 冻结时，本仓库从 main 切出 `release/0.<N>`（和三个源码仓库的叫法一样）；组件由 `pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.<N>` 处理：先不加 `-Apply` 看它打印的表（每个组件上次发布的 tag、main 上之后的提交、这一版重发还是沿用），再加 `-Apply` 照做。上次发布以后 main 有新提交的组件（ModAVDManager、ModAVDExtras、ModAVDHostIME），在 main 头上建或快进它的 `release/0.<N>`，把版本号改成这一版，推到 fork、开 PR 进那条分支；ModAVDKernelSU 只有 main，`targets.json` 钉了新模块（上机验证过）才重发，tag 由发布脚本打在 main 头上，管理器这一版的发版分支上 `internal/kernelsu/profile.go` 的钉值一起改（所以管理器也跟着重发）。main 照常合 PR。
-- 要进这一版的修复先合进 main，再开 PR 挑到 `release/0.<N>`。
-- 组件的发版准备提交（版本号、`release/<版本>.md`、`release/<版本>.SHA256SUMS.txt`）落在组件自己的 `release/0.<N>` 上；组件各用各的版本号和 tag。
-- 本仓库的钉版本（`tools/pubrel/config/components.SHA256SUMS.txt`，钉第三方的 APK 和自家桌面的签名 APK）、补丁系列、清单、`release/<版本>.*` 落在本仓库的 `release/0.<N>` 上，tag 打在这条分支的头上。
+- 冻结时，本仓库从 main 切出 `release/<X>.<Y>`（和三个源码仓库的叫法一样）；组件由 `pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.<N>` 处理：先不加 `-Apply` 看它打印的表（每个组件上次发布的 tag、main 上之后的提交、这一版重发还是沿用），再加 `-Apply` 照做。上次发布以后 main 有新提交的组件（ModAVDManager、ModAVDExtras、ModAVDHostIME），在 main 头上建或快进它的 `release/<X>.<Y>`，把版本号改成这一版，推到 fork、开 PR 进那条分支；ModAVDKernelSU 只有 main，`targets.json` 钉了新模块（上机验证过）才重发，tag 由发布脚本打在 main 头上，管理器这一版的发版分支上 `internal/kernelsu/profile.go` 的钉值一起改（所以管理器也跟着重发）。main 照常合 PR。
+- 要进这一版的修复先合进 main，再开 PR 挑到 `release/<X>.<Y>`。
+- 组件的发版准备提交（版本号、`release/<版本>.md`、`release/<版本>.SHA256SUMS.txt`）落在组件自己的 `release/<X>.<Y>` 上；组件各用各的版本号和 tag。
+- 本仓库的钉版本（`tools/pubrel/config/components.SHA256SUMS.txt`，钉第三方的 APK 和自家桌面的签名 APK）、补丁系列、清单、`release/<版本>.*` 落在本仓库的 `release/<X>.<Y>` 上，tag 打在这条分支的头上。
 - 打包和回归不用等组件发版：`release.ps1` 取组件发版分支头上的提交（KernelSU 模块取管理器钉的 tag，还没打就取 ModAVDKernelSU 的 main 头）。预检打一张组件版本表：模拟器构建和停放分支（本机配置 `AospParkBranches`）比上一版多的提交、每个组件这一版带的 tag、仓库最新发布、main 上包里没有的提交和 `changelog.d`；表只给人看，版本号不合规才停。回归通过的那个输出就是发出去的包。
 - 发布（维护者跑本机的发布脚本）：组件按 ModAVDKernelSU → ModAVDExtras → ModAVDHostIME → ModAVDManager 的顺序先把 tag 打在包里记的那个提交上、出**草稿**（管理器、截图库、KernelSU 由各自的 `release` workflow 出；输入法用本机签好的那份 APK 建草稿，再跑它的 `verify-release.yml` 核），核过附件；再推三个源码仓库、建本仓库的草稿，停一次给维护者过目（列出所有组件草稿）。维护者说「发」以后不再停：组件草稿依次转正式、核附件没变，最后发本仓库。这一声「发」就覆盖这一版带出的所有组件 Release。没变的组件沿用旧 tag。
-- 补丁版 `0.<N>.<P>` 接着在 `release/0.<N>` 上做。
-- 发完以后，每个仓库开 PR 把 `release/0.<N>` 并回 main。
+- 补丁版 `<X>.<Y>.<Z>` 接着在 `release/<X>.<Y>` 上做。
+- 发完以后，每个仓库开 PR 把 `release/<X>.<Y>` 并回 main。
 
 ## 发版链（一条命令）
 
@@ -41,11 +43,11 @@ mas30、mas32 是旧写法 `v37.2.10-masN`，保持不变，算作 `0.N.0`；`0.
 pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.<N> [-Note <说明> -NoteEn <英文>] [-Hold <仓库>:<changelog.d 文件名>]
 ```
 
-它依次做：`chain-components.ps1 -Apply` 改组件版本号、开 PR；等检查过了用合并提交合；给这一版重发的组件出产物（管理器本机 `build.ps1` + `mkzip`；截图库取发版分支头那个提交的 CI，要的任务没成功先重跑一次，还不行就停下说明；输入法本机正式签名），开 PR 写组件的 `release/<版本>.SHA256SUMS.txt` 和 `release/<版本>.md`、合掉；在本仓库的 `release-prep/<版本>` 上汇总更新内容、把输入法的哈希钉进 `components.SHA256SUMS.txt`；`release.ps1` 打包（输入记成指纹，任何一项变了才重打，比如组件发版分支上改了更新说明）；在本机回放源码仓库（经典三个；带新引擎时还有 goldfish 和 QEMU 11）的 `release/0.<N>` 和 tag；按 issue 时间线找修它的 PR、写发布清单；拼两个发版提交；推 fork、开发版 PR。停下以后照提示处理再跑同一条命令，做过的跳过。
+它依次做：`chain-components.ps1 -Apply` 改组件版本号、开 PR；等检查过了用合并提交合；给这一版重发的组件出产物（管理器本机 `build.ps1` + `mkzip`；截图库取发版分支头那个提交的 CI，要的任务没成功先重跑一次，还不行就停下说明；输入法本机正式签名），开 PR 写组件的 `release/<版本>.SHA256SUMS.txt` 和 `release/<版本>.md`、合掉；在本仓库的 `release-prep/<版本>` 上汇总更新内容、把输入法的哈希钉进 `components.SHA256SUMS.txt`；`release.ps1` 打包（输入记成指纹，任何一项变了才重打，比如组件发版分支上改了更新说明）；在本机回放源码仓库（经典三个；带新引擎时还有 goldfish 和 QEMU 11）的 `release/<X>.<Y>` 和 tag；按 issue 时间线找修它的 PR、写发布清单；拼两个发版提交；推 fork、开发版 PR。停下以后照提示处理再跑同一条命令，做过的跳过。
 
 只在这几处停下：输入法签名密钥没配、检查没过或合并被拦；`BASE.md` 有「发布前填写」（读新补丁，写上许可证和做了什么）、有 issue 找不到修它的 PR（写进 `-IssuesFile`），这两种由跑这条链的人或代理补上再跑，不用等维护者。开 PR 时不写 `Reviewed-Head`：回归过了，加 `-ReviewedHead <发版 PR 的头>` 再跑一次才写进清单和正文（头变过就不认，要按新包重新回归），然后合发版 PR，再由维护者跑发布脚本。阶段、参数和试跑见 [tools/pubrel/README.md](tools/pubrel/README.md)「发版链」。下面「发版前」「生成和核对」里组件、汇总、打包、发版提交那几步就是它内部做的，单独跑时照那里。
 
-带新引擎时（`-NextEngine`、`-NextEngineManifest`），回放阶段还在 `SrcRoot` 下的 `goldfish\`、`qemu11\` 两个没有 remote 的完整克隆里建分支和标签：goldfish 用 `release/0.<N>`、`v<版本>`，QEMU 11 在 ModAVDQemu 里用 `next/release/0.<N>`、`next-v<版本>`（默认分支不动）。构建时的源码树从本机配置 `NextSrc` 读（goldfish 在 `hardware\generic\goldfish`）。小版本不重编新引擎时沿用上一次的成品：标记里的版本小于整包版本，`BASE.md` 新引擎版本表的「编成品的版本」「成品 SHA-256」两列要对上；补丁系列变了要重编。发布清单多出 `NextEngine`、`Window` 和 `Sources` 里的 `New`、`Upstream`、`Branch`、`Tag`、`PrevBranch`，详见 [tools/pubrel/README.md](tools/pubrel/README.md)「带新引擎时」。
+带新引擎时（`-NextEngine`、`-NextEngineManifest`），回放阶段还在 `SrcRoot` 下的 `goldfish\`、`qemu11\` 两个没有 remote 的完整克隆里建分支和标签：goldfish 用 `release/<X>.<Y>`、`v<版本>`，QEMU 11 在 ModAVDQemu 里用 `next/release/<X>.<Y>`、`next-v<版本>`（默认分支不动）。构建时的源码树从本机配置 `NextSrc` 读（goldfish 在 `hardware\generic\goldfish`）。小版本不重编新引擎时沿用上一次的成品：标记里的版本小于整包版本，`BASE.md` 新引擎版本表的「编成品的版本」「成品 SHA-256」两列要对上；补丁系列变了要重编。发布清单多出 `NextEngine`、`Window` 和 `Sources` 里的 `New`、`Upstream`、`Branch`、`Tag`、`PrevBranch`，详见 [tools/pubrel/README.md](tools/pubrel/README.md)「带新引擎时」。
 
 新引擎执行桥另选：同时传 `-NextBridgeSo` 和 `-NextGateSo`，或在本机配置里同时设置 `NextBridgeSo` 和 `NextGateSo`。只接受新引擎构建的 `libmodavd_bridge.so` 和 `libmodavd_gate_next.so`。工具核对发版源码和管理器中记录的哈希，装入 `sdk/emulator/engine-next/bridge-next/`。参数和本机配置都不指定就不带，也不借经典库。临时跳过配置里的双库，用 `-NoNextBridge`；发版链自动把相应更新片段暂缓。带上文件不会自动给实例安装。
 
@@ -88,7 +90,7 @@ pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sd
 
 `-CommunityFlutter latest` 独立选取 [ModAVD-FlutterUI](https://github.com/ModAVD/ModAVD-FlutterUI/releases) 最新的非草稿 Release（含预发布，社区维护，非官方；[#635](https://github.com/ModAVD/ModAVD/issues/635)），不要求和整包同版，不运行或保证兼容。也可以给本地 `ModAVD-FlutterUI-<版本>-win-x64.zip`。如果有 `SHA256SUMS.txt` 必须核过（本地放在 ZIP 旁）；没有则自行计算。预检组件表和 `snapshot.json` 的 `own.community_flutter` 记录 tag、ZIP 和每个随包文件的 SHA-256。仅把 `ModAVD.exe` 改名为包根的 `ModAVD-FlutterUI(beta).exe`，原样保留 `ui/flutter/` 和 `LICENSES/ModAVD-FlutterUI-NOTICE.txt`，不取社区版 CLI。不管能不能用：不查字体许可和主程序名，ZIP 里只要有 `ModAVD.exe`、`NOTICE` 和 `ui/flutter/` 就带上。取不到、下载失败或核不过就警告并略过整个 FlutterUI，不影响 NuxtUI。`release-chain.ps1` 从 0.53.0 起默认取 `latest`，传 `-CommunityFlutter ''` 可关闭；直接跑 `release.ps1` 要显式指定。发版前核对组件表，没带就用 `-Hold` 暂缓相应的更新说明。
 
-0.39.0 起包里有 ModAVDExtras 的截图库 `extras\modavd_extras.dll`（LGPL-3.0-or-later）：`-ExtrasDll` 给它 Release 里的附件（还没发版时给发版分支头上 CI 编出的那份）。本仓库不钉它的版本和哈希，和管理器一样发版时自动取：版本取 ModAVDExtras `release/0.<N>` 头上 `CMakeLists.txt` 写的那一版（打了 tag 就认 tag），DLL 要和那个提交的 `release/<版本>.SHA256SUMS.txt` 对上，对不上就停。截图库发新版不用再改本仓库。同一版 ModAVDExtras 的 MuMu 兼容外壳 `external_renderer_ipc.dll` 放成 `mumu-shim\shell\sdk\external_renderer_ipc.dll`（`-MumuShim`），给单独装的 MAA 用：在 MAA 里把 MuMu 路径填成 `<ModAVD 根目录>\mumu-shim`；它和截图库要出自 ModAVDExtras 同一个提交的校验表，两个要一起给。管理器、截图库还没打 tag 时，取它们发版分支头上的提交（见上面「发版分支」和 [tools/pubrel/README.md](tools/pubrel/README.md)「组件还没打 tag 时」）。
+0.39.0 起包里有 ModAVDExtras 的截图库 `extras\modavd_extras.dll`（LGPL-3.0-or-later）：`-ExtrasDll` 给它 Release 里的附件（还没发版时给发版分支头上 CI 编出的那份）。本仓库不钉它的版本和哈希，和管理器一样发版时自动取：版本取 ModAVDExtras `release/<X>.<Y>` 头上 `CMakeLists.txt` 写的那一版（打了 tag 就认 tag），DLL 要和那个提交的 `release/<版本>.SHA256SUMS.txt` 对上，对不上就停。截图库发新版不用再改本仓库。同一版 ModAVDExtras 的 MuMu 兼容外壳 `external_renderer_ipc.dll` 放成 `mumu-shim\shell\sdk\external_renderer_ipc.dll`（`-MumuShim`），给单独装的 MAA 用：在 MAA 里把 MuMu 路径填成 `<ModAVD 根目录>\mumu-shim`；它和截图库要出自 ModAVDExtras 同一个提交的校验表，两个要一起给。管理器、截图库还没打 tag 时，取它们发版分支头上的提交（见上面「发版分支」和 [tools/pubrel/README.md](tools/pubrel/README.md)「组件还没打 tag 时」）。
 
 1. **组包**：依据已审核的文件政策复制 SDK、桌面 APK、随包脚本 `modavd-bridge.ps1`、说明与许可证，最后写 `modavd-manifest.json`（版本、构建号、上游版本、平台、最低 AUTO-MAS 版本，以及其余每个文件的大小和 SHA-256）。SDK 文件集改变时先复核政策；不在原 SDK 上删除文件。
 2. **主包 ZIP**：`ModAVD-0.34.0-win-x64.zip`，**没有外层文件夹**，包根就是 ModAVD 根目录（Mirror 酱按路径比文件，外层文件夹带版本号会让增量等于全量）。文件名带平台，以后可能有 `linux-x64`。条目使用 `/`，7-Zip `-mcu=on`，中文文件名带 UTF-8 标志。完成后不再替换 ZIP 内的单个文件；任何改动都重新走完整流程。
@@ -116,18 +118,18 @@ pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sd
 
 组件的 tag 和草稿、本仓库的草稿、「发」以后的转正式都由维护者本机的发布脚本按「发版分支」的顺序做（tag 打在包里记的那个提交上，预检的输出里有，也记在输出目录 `snapshot.json` 的 `own` 里）。下面的 `-DraftRelease` 是不经发布脚本、组件都已发布时的老办法。
 
-然后显式添加 `-DraftRelease` 重新生成并创建草稿：它只收组件都打了 tag 的包，隐私扫描不读缓存、全部重扫，草稿的 tag 指向 `release/0.<N>`。已有本地输出时可以使用 `-Force`，它只重建有匹配所有权标记的本次输出目录；失败时保留现场。
+然后显式添加 `-DraftRelease` 重新生成并创建草稿：它只收组件都打了 tag 的包，隐私扫描不读缓存、全部重扫，草稿的 tag 指向 `release/<X>.<Y>`。已有本地输出时可以使用 `-Force`，它只重建有匹配所有权标记的本次输出目录；失败时保留现场。
 
 ```powershell
 pwsh -NoProfile -File tools/pubrel/release.ps1 -Build 0.42 -Version <版本> -Sdk <SDK根目录> -Force -DraftRelease
 ```
 
 - [ ] 草稿附件**恰好三个**：主包 ZIP、源码总包 ZIP、外层 `SHA256SUMS.txt`。
-- [ ] 草稿建好后触发 `gh workflow run verify-release.yml --repo ModAVD/ModAVD -f version=<版本>`（[#134](https://github.com/ModAVD/ModAVD/issues/134)）：它在 GitHub 上下载附件，和 `release/0.<N>` 上发版提交的 `release/<版本>.SHA256SUMS.txt`、`release/<版本>.md` 核对，再核发版 PR 正文写的审过的头和合并提交的树相同。没过不发布。
+- [ ] 草稿建好后触发 `gh workflow run verify-release.yml --repo ModAVD/ModAVD -f version=<版本>`（[#134](https://github.com/ModAVD/ModAVD/issues/134)）：它在 GitHub 上下载附件，和 `release/<X>.<Y>` 上发版提交的 `release/<版本>.SHA256SUMS.txt`、`release/<版本>.md` 核对，再核发版 PR 正文写的审过的头和合并提交的树相同。没过不发布。
 - [ ] **人工过目草稿后再发布**：目标标签/提交、版本号、两层校验表、附件字节数与摘要、源码对应关系、许可证、隐私报告、issue 链接、升级说明和分隔行以上的公告均正确。
 - [ ] 经维护者确认后通过 GitHub 页面发布；自动脚本只创建草稿，不发布、不改仓库设置。
 - [ ] 发布时 `close-released-issues.yml` 自动跑：按 tag 所在提交上的 `release/<版本>.issues.json` 逐条核修它的 PR 进了这一版，过了的关掉（或补评论）、附发布链接、去掉 `0-pending-release`；核不过的留着标签，列在 job summary 里。看一眼 summary；失败了修好以后 `gh workflow run close-released-issues.yml --repo ModAVD/ModAVD -f version=<版本>` 重跑，只补还没做的。`release: published` 用的是 tag 所在提交上的 workflow 文件，所以发版分支上要有 `close-released-issues.yml`（发布脚本第 1 步会核）；没有就只能发布后手动跑上面那条。
-- [ ] 三个源码仓库的 `release/0.<N>` 和 tag、默认分支暂时还在本机推（要能跨仓库写的凭据，没上 CI）。
+- [ ] 三个源码仓库的 `release/<X>.<Y>` 和 tag、默认分支暂时还在本机推（要能跨仓库写的凭据，没上 CI）。
 - [ ] 发布后要改公告（例如补一条已知问题）就直接编辑 Release；分隔行和第一行机读注释不要删。
 
 ## 本地运行与 CI 相同的检查

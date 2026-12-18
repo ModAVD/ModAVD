@@ -59,6 +59,12 @@ jobs:
       - name: Test release chain with local fixtures
         shell: pwsh
         run: ./tools/pubrel/test-release-chain.ps1 -Work (Join-Path $env:RUNNER_TEMP modavd-release-chain-tests)
+      - name: Test release worktree gate before component actions
+        shell: pwsh
+        env:
+          GIT_ALLOW_PROTOCOL: file
+        run: |
+          python -I -B tools/pubrel/test_release.py --work (Join-Path $env:RUNNER_TEMP rw) ChainRelease.test_independent_window_rechecks_actual_release_worktree_before_components
 
   zizmor:
     name: Workflow security (zizmor)
