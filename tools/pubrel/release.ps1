@@ -38,6 +38,7 @@ param(
     # (the patches and the release notes go to the output folder). Default: the checkout these tools are in.
     [string]$Repository,
     [string]$History,
+    [switch]$AttachmentRelease,
     # merged incoming\<topic> held for a later release; every other merged topic must be in the new series
     [string[]]$KeepIncoming = @(),
     [switch]$RequirePlannedIncoming, # release-chain has already planned the shared changelog/issues holds
@@ -258,10 +259,11 @@ Step 2 '打主包 ZIP（没有顶层目录，UTF-8 文件名）' {
         if ($LASTEXITCODE -ne 0) { throw "7-Zip 返回 $LASTEXITCODE（主包）" }
     } finally { Pop-Location }
 }
-Step 3 'verify-zip：内容、条目路径、UTF-8 标志、排除文件、清单' { Run-Python (@('verify-zip') + $common) }
+Step 3 'verify-zip：内容、条目路径、UTF-8 标志、排除文件、清单' { Run-Python (@('verify-zip', '--repository', $Repository) + $common) }
 Step 4 '导出补丁并逐提交回放比对树和作者，核对并移除已收录的 incoming' {
     $classicSourceArgs = @(if (-not $NextOnly) { '--emu-src', $EmuSrc })
-    Run-Python (@('patches') + $classicSourceArgs + $common)
+    $recordArgs = @(if ($AttachmentRelease) { '--attachment-release' })
+    Run-Python (@('patches') + $classicSourceArgs + $common + $recordArgs)
     Run-Python (@('replay') + $classicSourceArgs + $common)
     $keepArgs = @($KeepIncoming | ForEach-Object { '--keep-incoming', $_ })
     $incomingMode = @(if ($NextOnly) { '--next-only' })

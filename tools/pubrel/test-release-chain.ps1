@@ -33,7 +33,7 @@ $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponents', 'Get-ReleaseVersionLine', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
-    'Get-ReleaseBase', 'Get-ReleaseRoute', 'New-ReleaseWorktree', 'Open-ReleaseWorktree', 'Complete-AttachmentRelease', 'Write-ReleaseRecords', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
+    'Assert-ReleaseTools', 'Assert-AttachmentPackage', 'Get-ReleaseBase', 'Get-ReleaseRoute', 'New-ReleaseWorktree', 'Open-ReleaseWorktree', 'Complete-AttachmentRelease', 'Write-ReleaseRecords', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
     'Get-PatchExport', 'Get-PreviousEngineRegistration', 'Get-PreviousPublishedSeries', 'Get-RegisteredSourceTagHead', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs',
@@ -66,6 +66,8 @@ $IssuesFile = ''
 $Wt = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $ComponentSelection = Join-Path $PSScriptRoot 'fixtures/components.resolved.fixture.json'
 
+$Tool = Join-Path $PSScriptRoot 'release_tools.py'
+$History = Join-Path $OwnRoot 'history'
 # Resolution arguments sent by the release chain; fixtures never contact GitHub.
 & {
     $ComponentSelection = Join-Path $OwnRoot 'resolved-fixture.json'
@@ -74,14 +76,14 @@ $ComponentSelection = Join-Path $PSScriptRoot 'fixtures/components.resolved.fixt
     $seen = [Collections.Generic.List[object]]::new()
     $Python = { $seen.Add($args) }
     $LASTEXITCODE = 0
-    Initialize-ReleaseComponents 'release_tools.py'
+    Initialize-ReleaseComponents
     Check ($seen[0].Contains('resolve-components') -and -not $seen[0].Contains('--refresh-components')) 'chain resolves once without refreshing by default'
     $RefreshComponents = $true
-    Initialize-ReleaseComponents 'release_tools.py'
+    Initialize-ReleaseComponents
     Check ($seen[1].Contains('--refresh-components')) 'chain forwards explicit component refresh'
     $RefreshComponents = $false
     $NoFetch = $true; $ResolvedComponents = 'existing selection'
-    Initialize-ReleaseComponents 'release_tools.py'
+    Initialize-ReleaseComponents
     Check ($seen[2].Contains('--offline-components') -and $seen[2].Contains('existing selection')) 'chain imports the requested component table offline'
 }
 
@@ -177,6 +179,22 @@ function Get-Tree([string]$repo, [string]$rev) { ("$(& $GitExe -C $repo rev-pars
 $Python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $ToolRoot = $PSScriptRoot
 $Tool = Join-Path $ToolRoot 'release_tools.py'
+# ================= 工具检出
+& {
+    $repo = New-Repo (Join-Path $OwnRoot 'caller')
+    $ToolRoot = Join-Path $repo 'tools/pubrel'
+    $head = Add-Commit $repo 'tools/pubrel/tool' 'clean' 'tool'
+    Invoke-Git $repo update-ref refs/remotes/upstream/main $head
+    $DryRun = $false
+    Assert-ReleaseTools
+    Add-Commit $repo 'scripts/check' 'new' 'ahead' | Out-Null
+    Check-Throws { Assert-ReleaseTools } 'upstream/main' 'real release requires current main'
+    $DryRun = $true
+    Assert-ReleaseTools
+    [IO.File]::WriteAllText((Join-Path $repo 'scripts/untracked'), 'dirty')
+    Check-Throws { Assert-ReleaseTools } '未提交' 'dry runs reject dirty tools too'
+}
+
 # ================= 进包目录、附件、回归头
 & {
     $WorkRoot = Join-Path $OwnRoot 'attachments'
@@ -185,9 +203,17 @@ $Tool = Join-Path $ToolRoot 'release_tools.py'
     $Version = '1.0.0'
     $ReleaseBranch = $PrevBranch = 'release/1.0'
     $RelBranch = ''
+    $Sdk = $WorkRoot
+    $info = Join-Path $Sdk 'build-info.json'
+    [IO.File]::WriteAllText($info, '{}')
+    Add-Commit $Repository 'patches/series.json' '[]' 'series' | Out-Null
+    Add-Commit $Repository 'patches/BASE.md' 'old' 'registration' | Out-Null
     $prevTag = Add-Commit $Repository 'package/one' 'original' 'base'
     $head = Add-Commit $Repository 'tools/pubrel/release-pr.ps1' "throw 'old tool ran'" 'tools only'
     Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $head
+    [IO.File]::WriteAllText($info, '{"window_build":{"version":"1.0.0"}}')
+    Check (-not (Get-ReleaseRoute).Attachments) 'a window rebuilt for this package requires a release PR'
+    [IO.File]::WriteAllText($info, '{}')
     $Route = Get-ReleaseRoute
     Check ($Route.Attachments -and $Route.Head -ceq $head) 'tools-only change keeps the release head'
     Open-ReleaseWorktree
@@ -205,6 +231,18 @@ $Tool = Join-Path $ToolRoot 'release_tools.py'
     Write-Lf (Join-Path $Output 'snapshot.json') '{"own":{"manager":{"version":"1.0.0"}}}'
     Write-Lf (Join-Path $config 'changelog.json') '[]'
     Write-Lf (Join-Path $config 'changelog-held.json') '{}'
+    Copy-Item (Join-Path $Wt 'patches') $Output -Recurse
+    New-Item -ItemType Directory (Join-Path $Output 'logs') | Out-Null
+    Write-Lf (Join-Path $Output 'logs/patch-dirs.json') '{"qemu":{"dir":"new","new":true}}'
+    Check-Throws { Assert-AttachmentPackage } 'RequireReleasePr' 'reject new patch directories'
+    Write-Lf (Join-Path $Output 'logs/patch-dirs.json') '{}'
+    Add-Content (Join-Path $Output 'patches/BASE.md') 'new row'
+    Check-Throws { Assert-AttachmentPackage } 'RequireReleasePr' 'reject new registration'
+    Copy-Item (Join-Path $Wt 'patches/BASE.md') (Join-Path $Output 'patches') -Force
+    New-Item -ItemType Directory (Join-Path $Wt 'manifests') | Out-Null
+    Write-Lf (Join-Path $Wt 'manifests/new.xml') 'new'
+    Check-Throws { Assert-AttachmentPackage } 'RequireReleasePr' 'reject generated manifest'
+    Remove-Item -LiteralPath (Join-Path $Wt 'manifests/new.xml')
     Write-Plan @() @()
     Complete-AttachmentRelease @() @()
     $ReviewedHead = $head
@@ -221,7 +259,17 @@ $Tool = Join-Path $ToolRoot 'release_tools.py'
     Check ((Get-PreviousEngineRegistration).tag -ceq 'v0.54.1') 'previous engine registration from attachment'
     Write-Lf (Join-Path $Output 'SHA256SUMS.txt') 'repack'
     Check-Throws { Complete-AttachmentRelease @() @() } '重新回归' 'cannot reuse review for changed ZIPs on the same head'
+    $ReviewedHead = ''
+    Remove-Item -LiteralPath (Join-Path $Output 'source/engine-sources.json')
+    Complete-AttachmentRelease @() @()
+    Check (-not (Test-Path (Join-Path $WorkRoot "release/$Version.engine-sources.json"))) 'stale engine attachment removed'
     $prevTag = $head
+    foreach ($name in 'window-source-lock.json', 'window-runtime-files.txt') {
+        $head = Add-Commit $Repository "tools/build/$name" 'changed' $name
+        Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $head
+        Check (-not (Get-ReleaseRoute).Attachments) "$name changes require a PR"
+        $prevTag = $head
+    }
     $head = Add-Commit $Repository 'package/one' 'new' 'package change'
     Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $head
     $Route = Get-ReleaseRoute
@@ -243,6 +291,8 @@ Write-Host '== MinorReason'
     New-Item -ItemType Directory -Force $Sdk, $Wt, (Join-Path $WorkRoot 'logs') | Out-Null
     New-Item -ItemType Directory -Force (Join-Path $Wt 'tools/pubrel/config'), (Join-Path $Wt 'package/LICENSES') | Out-Null
     $pinFixture = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'config/components.json'))
+    $Changelog = Join-Path $Wt 'tools/pubrel/config/changelog.json'
+    [IO.File]::WriteAllText($Changelog, '[]')
     [IO.File]::WriteAllText((Join-Path $Wt 'tools/pubrel/config/components.json'), $pinFixture)
     [IO.File]::WriteAllText((Join-Path $Sdk 'build-info.json'), '{}')
     $Utf8 = [Text.UTF8Encoding]::new($false)
@@ -320,7 +370,7 @@ Write-Host '== MinorReason'
     [IO.File]::WriteAllText($WindowArchive, 'synthetic archive')
     [IO.File]::WriteAllText($WindowManifest, 'synthetic manifest')
     $lockBlob = 'initial fixture lock'
-    function Try-Git { if ($args[0] -eq $ToolRoot -and $args[2] -eq 'HEAD:tools/build/window-source-lock.json') { $lockBlob } }
+    function Try-Git { if ($args[0] -eq $Wt -and $args[2] -eq 'HEAD:tools/build/window-source-lock.json') { $lockBlob } }
     $withWindow = Get-PackageFingerprint $files
     Check ($withWindow.hash -ne $fp.hash) 'adding an independent window requires repackaging'
     $lockBlob = 'different fixture lock'

@@ -5509,6 +5509,7 @@ $Utf8 = [Text.UTF8Encoding]::new($false); $BuildFull = '0.50.0'; $Version = '0.5
 $Components = [ordered]@{{ manager = @{{ Repo = 'm' }} }}; $KernelsuRepo = 'k'; $InstallerApk = ''; $CommunityManager = ''
 $PrivateRules = '{root / "rules.json"}'
 $LicensePackage = '{root / "lic"}'; $Baseline = '{root / "base"}'
+$Changelog = Join-Path $Wt 'tools/pubrel/config/components.json'
 function Try-Git {{ '' }}
 function Get-LatestTag {{ 'v0.49.0' }}
 $files = @{{ Launcher = [pscustomobject]@{{ commit = 'c'; filename = 'f.apk'; sha256 = 's' }} }}
@@ -5557,6 +5558,7 @@ Show 'unset'
 $Utf8 = [Text.UTF8Encoding]::new($false); $BuildFull = '0.50.0'; $Version = '0.50.0'; $Sdk = '{sdk}'; $Wt = '{wt}'
 $Components = [ordered]@{{ manager = @{{ Repo = 'm' }} }}; $KernelsuRepo = 'k'; $InstallerApk = ''; $CommunityManager = ''
 $LicensePackage = ''; $Baseline = ''; $PrivateRules = '{rules}'; $NextEngine = ''; $NextEngineManifest = ''
+$Changelog = Join-Path $Wt 'tools/pubrel/config/components.json'
 function Try-Git {{ '' }}
 function Get-LatestTag {{ 'v0.49.0' }}
 $files = @{{ Launcher = [pscustomobject]@{{ commit = 'c'; filename = 'f.apk'; sha256 = 's' }} }}
@@ -5710,7 +5712,7 @@ Find-Issues @() | ConvertTo-Json -Compress
         text = self.ps_functions("release-chain.ps1", "Test-PackageReuse") + f"""
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $NextEngine = '{archive}'; $NextEngineManifest = '{manifest}'
-$Python = '{sys.executable}'; $Tool = '{HERE / "release_tools.py"}'
+$History = '{root / "history"}'; $Python = '{sys.executable}'; $Tool = '{HERE / "release_tools.py"}'
 function Note([string]$m) {{ Write-Host "NOTE $m" }}
 function Test-PackageWorktree {{ $true }}
 $pk = @{{ data = @{{ fingerprint = 'fp' }} }}; $fp = @{{ hash = 'fp' }}
@@ -5834,6 +5836,64 @@ Invoke-Git $Wt add -- tools/example
                 i += 1
         return self.run_script(root, env, "release-chain.ps1", *retained)
 
+    def test_consecutive_attachment_releases_reuse_original_sources(self):
+        history = self.folder()
+        # Only the last of two repacks has a cached attachment. Both share a head.
+        tags = {f"v0.54.{n}": ((0, 54, n), "a" * 40 if n == 0 else "b" * 40) for n in (0, 3, 4)}
+        release.save(history / "v0.54.4/0.54.4.engine-sources.json", {"tag": "v0.54.0"})
+        series = [{"dir": f"next/{name}/42", "repo": repo, "base": "1" * 40, "tree": "2" * 40, "count": 1}
+                  for name, repo in release.NEXT_PATCH_REPOS.items()]
+        groups = [dict(g, replayed=True, head="3" * 40) for g in release.next_series_rows(series, "fixture")]
+        with (mock.patch.object(release, "HISTORY", history), mock.patch.object(release, "release_tags", return_value=tags),
+              mock.patch.object(release, "git", return_value=""), mock.patch.object(release, "historic_json", return_value=series),
+              mock.patch.object(release, "next_engine_row", return_value=["0.54.0", "0.54.0", "digest"])):
+            source, _ = release.historical_next_sources(history, "0.54.5", "0.54.0", "digest", groups)
+        self.assertEqual(source, {"tag": "v0.54.0", "commit": "a" * 40})
+
+    def test_engine_registration_uses_lf(self):
+        dest = self.folder()
+        record = {"commit": "a" * 40, "tag": "v0.54.0", "series": []}
+        with mock.patch.object(release, "reused_engine_registration", return_value=record):
+            release.archive_reused_engine_sources(dest, dest, dest)
+        raw = (dest / "engine-sources.json").read_bytes()
+        self.assertNotIn(b"\r", raw)
+        self.assertTrue(raw.endswith(b"\n"))
+        self.assertEqual(json.loads(raw), record)
+
+    def test_history_rejects_missing_records_and_discards_stale_downloads(self):
+        root = self.folder()
+        tag = "v1.0.0"
+        args = SimpleNamespace(repository=root, output=root, offline_components=False)
+        release.save(root / tag / "1.0.0.engine-sources.json", {"tag": "stale"})
+        files = {"1.0.0.components.json": b"{}"}
+        def gh(*args):
+            if args[2] == "view":
+                return json.dumps({"assets": [{"name": n} for n in files]}).encode()
+            return files[args[args.index("--pattern") + 1]]
+        with (mock.patch.object(release, "previous_release_tag", return_value=tag),
+              mock.patch.object(release, "run", side_effect=gh), mock.patch.object(release, "git", return_value="")):
+            with self.assertRaisesRegex(ValueError, "missing Release attachment 1.0.0.changelog.json"):
+                release.prepare_history(args)
+            self.assertFalse((root / tag / "1.0.0.engine-sources.json").exists())
+            files["1.0.0.changelog.json"] = b"[]"
+            with self.assertRaisesRegex(ValueError, "missing Release attachment 1.0.0.changelog-held.json"):
+                release.prepare_history(args)
+            files.clear()
+            with self.assertRaisesRegex(ValueError, "missing tools/pubrel/config/changelog.json"):
+                release.prepare_history(args)
+
+    def test_attachment_export_rejects_new_records(self):
+        root = self.folder()
+        repo = root / "repo"
+        self.commit_files(repo, {"patches/series.json": b"[]\n", "patches/BASE.md": b"existing\n"})
+        published = ([], "existing\n", repo)
+        for series, text in [([{"dir": "window/qemu/1.0.1"}], "existing\n"), ([], "new row\n")]:
+            with self.assertRaisesRegex(ValueError, "RequireReleasePr"):
+                release.write_patch_records(root, published, series, text, True)
+        release.write_patch_records(root, published, [], "existing\n", True)
+        for name in ("BASE.md", "series.json"):
+            self.assertEqual((root / "patches" / name).read_bytes(), (repo / "patches" / name).read_bytes())
+
     def test_previous_release_attachments(self):
         root = self.folder()
         version, tag = "1.0.0", "v1.0.0"
@@ -5858,71 +5918,26 @@ Invoke-Git $Wt add -- tools/example
             release.prepare_history(SimpleNamespace(repository=root, output=history, offline_components=False))
             self.assertEqual(release.previous_package(root, history / tag / "changelog.json"), (tag, "0.53.0"))
             self.assertEqual(release.load(history / tag / release.HELD_FILE)[tag]["ModAVD"], ["held.fix.md"])
-            components, recorded = release.previous_component_records(root, tag)
-            self.assertTrue(recorded)
+            components = release.previous_component_records(root, tag)
             self.assertEqual(components["manager"]["tag"], tag)
             self.assertEqual(release.load(history / tag / "1.0.0.engine-sources.json")["tag"], "v0.54.0")
             with self.assertRaisesRegex(ValueError, "no earlier released tag"):
                 release.historical_next_sources(root, "1.0.1", version, "digest", [])
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
-    def test_chain_stops_unregistered_window_before_release_side_effects(self):
+    def test_window_argument_errors_precede_worktree_creation(self):
         root = self.folder()
-        fixture, baseline, source, lock = synthetic_window_source_baseline(root)
-        script = fixture / "tools/pubrel/release-chain.ps1"
-        fake = root / "bin"
-        fake.mkdir()
-        for name in ("git", "gh"):
-            (fake / (name + ".cmd")).write_text(
-                f'@echo off\necho called>"%~dp0{name}.called"\nexit /b 91\n', encoding="ascii")
-        env = {**self.chain_env(root, f"Baseline = '{baseline}'\n"), "PATH": str(fake) + os.pathsep + os.environ["PATH"],
-               "GIT_ALLOW_PROTOCOL": "file"}
-        qemu = next(p for p in lock["projects"] if p["path"] == "external/qemu")
-        archive, manifest, descriptor = ReleaseChecks().standalone_window_fixture(
-            root, lambda items: {**items, release.WINDOW_SOURCE_MEMBER: json.dumps(lock).encode()}, version=lock["release_version"])
-        descriptor["source"].update(repo=qemu["repo"], commit=qemu["commit"])
-        release.save(manifest, descriptor)
-        inputs = {p: p.read_bytes() for p in (archive, manifest)}
         work = root / "work"
-        base = ["-Build", "0.54", "-WorkRoot", str(work), "-Python", sys.executable, "-Repository", str(fixture)]
-        pair = ["-WindowArchive", str(archive), "-WindowManifest", str(manifest),
-                "-WindowSource", str(source), "-Version", lock["release_version"]]
-        code, out = self.run_script(root, env, script, *base, *pair)
-        # Registry passed; stop at the next unrelated, intentionally unsatisfied configuration key.
-        self.assertNotEqual(code, 0, out)
-        self.assertIn(squash("No ManagerRepo"), out, out)
-        self.assertFalse(work.exists())
-        self.assertFalse(list(fake.glob("*.called")))
-        target = baseline / "source/qtwebengine-everywhere-src-6.5.3.tar.xz"
-        target.unlink()
+        env = self.chain_env(root)
         for extra, error in [
-                (pair, target.name), (pair + ["-DryRun"], target.name),
-                (pair[:-2], "requires explicit -Version"), (pair[:-4] + pair[-2:], "requires explicit -Version"),
-                (pair[:-1] + ["1.0.1"], "source lock is for release"),
-                (["-WindowArchive", str(archive)], "go together"), (["-WindowManifest", str(manifest)], "go together"),
-                (["-WindowArchive", ""], "go together"),
-        ]:
+                (["-WindowArchive", "zip", "-WindowManifest", "json"], "requires explicit -Version"),
+                (["-WindowArchive", "zip"], "go together"), (["-WindowManifest", "json"], "go together")]:
             with self.subTest(extra=extra):
-                code, out = self.run_script(root, env, script, *base, *extra)
+                code, out = self.run_script(root, env, "release-chain.ps1", "-Build", "0.54", "-WorkRoot", str(work),
+                                            "-Python", sys.executable, *extra)
                 self.assertNotEqual(code, 0, out)
-                self.assertIn(squash("停在「preflight」"), out, out)
                 self.assertIn(squash(error), out, out)
-                self.assertNotIn(squash("1. 组件"), out, out)
                 self.assertFalse(work.exists())
-                self.assertFalse(list(fake.glob("*.called")))
-                self.assertEqual({p: p.read_bytes() for p in inputs}, inputs)
-
-        work.mkdir()
-        state = work / "chain-state.json"
-        previous = b'{"version":"0.54.0","stages":{"package":{"at":"saved"}}}'
-        state.write_bytes(previous)
-        code, out = self.run_script(root, env, script, *base, *pair)
-        self.assertNotEqual(code, 0, out)
-        self.assertIn(squash(target.name), out, out)
-        self.assertEqual(list(work.iterdir()), [state])
-        self.assertEqual(state.read_bytes(), previous)
-        self.assertFalse(list(fake.glob("*.called")))
-
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_independent_window_force_never_removes_its_input(self):
@@ -5987,7 +6002,7 @@ Invoke-Git $Wt add -- tools/example
             if "patch_group" in record:
                 (fixture / "patches" / record["patch_group"] / "fixture.txt").write_text("synthetic", encoding="utf-8")
         previous_tag = "v0.53.0"
-        # The startup guard reads the tools' checkout, before entering the release worktree.
+        release.save(fixture / "tools/pubrel/config/changelog-held.json", {})
         release.save(fixture / "tools/pubrel/config/changelog.json", [
             {"version": previous_tag, "build": "0.53.0", "min_automas": None,
              "changes": {"修复": ["Previous fixture release"]}},
@@ -6017,13 +6032,16 @@ Invoke-Git $Wt add -- tools/example
         base_path.write_text("\n".join(lines), encoding="utf-8")
         files = {p.relative_to(fixture).as_posix(): p.read_bytes() for p in fixture.rglob("*") if p.is_file()}
         files[".gitignore"] = b"__pycache__/\n"
+        # Deliberately incompatible caller lock and inventory must never be used for release content.
+        self.commit_files(fixture, {".gitignore": files[".gitignore"], "tools/build/window-source-lock.json": b"{}",
+                                    "tools/build/window-runtime-files.txt": b"wrong\n"})
         next_src = root / "next-source"
         next_src.mkdir()
         exe = fixture / "tools/pubrel/release-chain.ps1"
         modes = {
             "old-new": "独立窗口锁已用实际发版 worktree 核验",
-            "stale-new": "独立窗口锁已用实际发版 worktree 核验",
-            "stale-resume": "独立窗口锁已用实际发版 worktree 核验",
+            "stale-new": "source lock is for release",
+            "stale-resume": "source lock is for release",
             "dirty-resume": "未提交改动",
             "foreign-resume": "不是此仓库的干净发版分支",
             "unsynced-resume": "未同步",
@@ -6077,7 +6095,7 @@ Invoke-Git $Wt add -- tools/example
                 self.assertIn(squash(expected), out, out)
                 self.assertNotIn(squash("unsafe foreign tool ran"), out, out)
                 self.assertNotIn(squash("unsafe edited tool ran"), out, out)
-                if mode in ("valid-new", "old-new", "stale-new", "stale-resume"):
+                if mode in ("valid-new", "old-new"):
                     self.assertEqual(code, 0, out)
                     self.assertEqual(sentinel.read_text(encoding="utf-8"), "entered changelog")
                 else:

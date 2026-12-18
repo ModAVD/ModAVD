@@ -94,12 +94,11 @@ def parse_pins(data):
     return data
 
 
-def validate_table(data, fields, *, partial=False):
+def validate_table(data, fields):
     if not isinstance(data, dict) or set(data) != fields or type(data["schema"]) is not int or data["schema"] != 1:
         raise ValueError("Invalid component table schema or fields")
     records, sources = data["components"], data["sources"]
-    if (not isinstance(records, dict) or set(records) - set(REPOSITORIES)
-            or (not partial and set(records) != set(REPOSITORIES))):
+    if not isinstance(records, dict) or set(records) != set(REPOSITORIES):
         raise ValueError("Component table has missing or unknown names")
     if (not isinstance(sources, dict) or set(sources) != {"classic"}
             or not isinstance(sources["classic"], str) or not VERSION.fullmatch(sources["classic"])):
@@ -109,8 +108,8 @@ def validate_table(data, fields, *, partial=False):
             raise ValueError(f"Component table: incorrect repository for {name}")
 
 
-def parse_resolved(data, version=None, *, partial=False):
-    validate_table(data, {"schema", "version", "components", "sources"}, partial=partial)
+def parse_resolved(data, version=None):
+    validate_table(data, {"schema", "version", "components", "sources"})
     actual = data["version"]
     if not isinstance(actual, str) or not VERSION.fullmatch("v" + actual) or (version is not None and actual != version):
         raise ValueError(f"Resolved component table is for {actual!r}, expected {version or 'X.Y.Z'}")

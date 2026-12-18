@@ -511,7 +511,8 @@ def check_attachment_target(version, commit):
     if not previous or previous[1:].rsplit(".", 1)[0] != version.rsplit(".", 1)[0]:
         raise ValueError("附件发版必须沿用上一版的发版线")
     if subprocess.run(["git", "diff", "--quiet", previous, commit, "--", "package", "patches", "incoming",
-                       "changelog.d", "manifests"]).returncode:
+                       "changelog.d", "manifests", "tools/build/window-source-lock.json",
+                       "tools/build/window-runtime-files.txt"]).returncode:
         raise ValueError(f"{previous} 到 {commit[:12]} 的进包内容不一致或无法核对")
 
 

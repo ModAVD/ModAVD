@@ -14,7 +14,7 @@ The package assembles binaries; it does not build, sign or publish components. T
 
 Run `tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z>` from an up-to-date `main` checkout. Supply engine, window or `-NextOnly` inputs as applicable. The caller supplies the tools and component policy. Package inputs come from `release/<X>.<Y>`. Tool updates need no merge into the release line.
 
-Preview the decision with `-DryRun -Until plan`. A new release line or changed package inputs follow the usual release commit, PR and merge back after publishing. When the same line has identical inputs at the preceding tag and branch head, the chain uses a detached HEAD and skips branch creation, commits, the release PR and the merge back. The records ship as GitHub Release assets and the tag targets the verified branch head.
+Preview the decision with `-DryRun -Until plan`. A new release line, changed package inputs or an SDK window rebuilt for this version follow the usual release commit, PR and merge back after publishing. When the same line has identical inputs at the preceding tag and branch head, the chain uses a detached HEAD and skips branch creation, commits, the release PR and the merge back. The records ship as GitHub Release assets and the tag targets the verified branch head.
 
 | Stage | What it does |
 | --- | --- |

@@ -14,7 +14,7 @@
 
 从最新的 `main` 检出运行 `tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z>`，按需要加入新引擎、窗口或 `-NextOnly` 的参数。发版工具和组件配置跟随调用方，进包文件取自 `release/<X>.<Y>`。不用为更新工具把 main 并进发版线。
 
-先用 `-DryRun -Until plan` 查看选择。新发版线或进包内容变化时，照常走发版提交、PR 和发布后并回。同一发版线从上一版 tag 到分支头进包内容未变时，使用分离 HEAD，跳过建分支、提交、发版 PR 和并回。发版记录作为 GitHub Release 附件上传，tag 指向核过的发版分支头。
+先用 `-DryRun -Until plan` 查看选择。新发版线、进包内容变化或 SDK 窗口按本版重编时，照常走发版提交、PR 和发布后并回。同一发版线从上一版 tag 到分支头进包内容未变时，使用分离 HEAD，跳过建分支、提交、发版 PR 和并回。发版记录作为 GitHub Release 附件上传，tag 指向核过的发版分支头。
 
 | 阶段 | 做什么 |
 | --- | --- |
