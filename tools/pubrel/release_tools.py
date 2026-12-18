@@ -705,6 +705,11 @@ def incoming_pr_command(args):
                       "topics": kept_topics(paths, args.keep_incoming)}))
 
 
+def fragment_add_history(commit, name):
+    """Follow a current fragment's single-file renames back to its original addition."""
+    return ("--follow", "--find-renames", "--diff-filter=A", commit, "--", f"{checks.FRAGMENT_DIR}/{name}")
+
+
 def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, *, keep_incoming=(),
                   hold_next_bridge=False, auto_held=None):
     """([(category, Chinese item, English item), ...] by file name, the previous release's tag or None) for the
@@ -747,7 +752,7 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, 
             continue
         # Follow single-file renames back to the original squash for both the hold and its PR credit.
         # The text may have been edited later, and a reference in it may name the issue, not the PR.
-        history = ("--follow", "--find-renames", "--diff-filter=A", commit, "--", f"{checks.FRAGMENT_DIR}/{name}")
+        history = fragment_add_history(commit, name)
         if keep_incoming:
             added = git(repo, "log", "-1", "--format=%H", *history)
             paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", added)
@@ -4773,50 +4778,87 @@ def incoming_patch(path):
     return patch_identity(data), checks.patch_author(data), patch_subject(data)
 
 
-def next_only_incoming_groups(snapshot, repo):
-    """Use checked artifact metadata, not the Classic export log or every group in the checkout."""
-    if snapshot.get("next_only") is not True:
-        raise ValueError("Next-only incoming needs the assembled Next-only snapshot")
+def registered_incoming_groups(snapshot, repo, next_only):
+    """Select the registered source groups of the optional artifacts checked at assembly."""
+    engine = snapshot.get("engine_next")
+    window = snapshot.get("window_sources")
+    if (next_only and engine is None) or ((next_only or snapshot.get("window_runtime")) and window is None):
+        raise ValueError("Incoming: assembled package is missing its checked engine or independent window registration")
+    if engine is None and window is None:
+        return [], []
     records = load(repo / "patches/series.json")
-    series = snapshot["engine_next"]["series"]
-    built_rows = [{k: v for k, v in g.items() if k != "head"} for g in series]
-    if sorted(built_rows, key=lambda g: g["dir"]) != sorted(next_series(repo / "patches/series.json"),
-                                                            key=lambda g: g["dir"]):
-        raise ValueError("Next-only incoming: engine patch groups differ from the release checkout")
-    lock = snapshot["window_sources"]["lock"]
-    version = snapshot["version"]
-    window_source.check_version(lock, version)
-    projects = [p for p in lock["projects"] if p["path"] in window_source.PATCH_ROOTS]
-    if (len(projects) != len(window_source.PATCH_ROOTS)
-            or {p["path"] for p in projects} != window_source.PATCH_ROOTS.keys()):
-        raise ValueError("Next-only incoming: incomplete independent window patch registration")
-    base_text = (repo / "patches/BASE.md").read_text(encoding="utf-8-sig")
-    window_source.check_reused_groups({p["path"]: p for p in projects}, records, version)
-    selected = {g["dir"] for g in series}
-    for p in projects:
-        window_source.check_patch_group(p, p["path"], version, base_text)
-        group = p["patch_group"]
-        chosen = [r for r in records if r["dir"] == group]
-        if len(chosen) != 1 or chosen[0]["repo"] != p["path"] or chosen[0]["tree"] != p["tree"]:
-            raise ValueError(f"Next-only incoming: window group {group} differs from the release checkout")
-        selected.add(group)
-    active, classic = [], []
-    for r in records:
-        group = r["dir"]
-        if group in selected:
-            path = repo / "patches" / safe_rel(group)
-            no_links(path)
-            patches = sorted(path.glob("*.patch"))
-            if not patches or len(patches) != r["count"]:
-                raise ValueError(f"Next-only incoming: missing patches in selected group {group}")
-            for p in patches:
-                no_links(p)
-                active.append((f"{group}/{p.name}", *incoming_patch(p)))
-        elif group.split("/")[0] in window_source.PATCH_ROOTS.values():
-            # A reused Classic group can be one of the window's selected groups; the branch above includes it.
-            classic.extend((repo / "patches" / safe_rel(group)).glob("*.patch"))
+    selected = set()
+    if next_only or engine is not None:
+        series = engine["series"]
+        built_rows = [{k: v for k, v in g.items() if k != "head"} for g in series]
+        if sorted(built_rows, key=lambda g: g["dir"]) != sorted(next_series(repo / "patches/series.json"),
+                                                                key=lambda g: g["dir"]):
+            raise ValueError("Incoming: engine patch groups differ from the release checkout")
+        selected.update(g["dir"] for g in series)
+    if next_only or window is not None:
+        lock = window["lock"]
+        version = snapshot["version"]
+        window_source.check_version(lock, version)
+        projects = [p for p in lock["projects"] if p["path"] in window_source.PATCH_ROOTS]
+        if (len(projects) != len(window_source.PATCH_ROOTS)
+                or {p["path"] for p in projects} != window_source.PATCH_ROOTS.keys()):
+            raise ValueError("Incoming: incomplete independent window patch registration")
+        base_text = (repo / "patches/BASE.md").read_text(encoding="utf-8-sig")
+        window_source.check_reused_groups({p["path"]: p for p in projects}, records, version)
+        for p in projects:
+            window_source.check_patch_group(p, p["path"], version, base_text)
+            group = p["patch_group"]
+            chosen = [r for r in records if r["dir"] == group]
+            if len(chosen) != 1 or chosen[0]["repo"] != p["path"] or chosen[0]["tree"] != p["tree"]:
+                raise ValueError(f"Incoming: window group {group} differs from the release checkout")
+            selected.add(group)
+    active = [r for r in records if r["dir"] in selected]
+    # Only Next-only omits Classic as a package role. On the dual route a missing Classic topic still fails unless
+    # explicitly held, even when that patch was found in an older, non-exported Classic series.
+    classic = [p for r in records if next_only and r["dir"] not in selected
+               and r["dir"].split("/")[0] in window_source.PATCH_ROOTS.values()
+               for p in (repo / "patches" / safe_rel(r["dir"])).glob("*.patch")]
     return active, classic
 
+
+def incoming_groups(snapshot, repo, next_only, out=None):
+    if next_only and snapshot.get("next_only") is not True:
+        raise ValueError("Next-only incoming needs the assembled Next-only snapshot")
+    registered, classic = registered_incoming_groups(snapshot, repo, next_only)
+
+    exported, exported_by_group = [], {}
+    if not next_only:
+        # A published export may have an alias in its snapshot. The export's directory map records its real
+        # registered name, which matters when the independent window explicitly reuses that source group.
+        dirs_file = out / "logs/patch-dirs.json"
+        dirs = load(dirs_file) if registered and dirs_file.is_file() else {}
+        for s in load(out / "logs/patch-series.json"):
+            patches = [(f"{s['dir']}/{p.name}", *incoming_patch(p))
+                       for p in sorted(export_dir(out, s).glob("*.patch"))]
+            exported.extend(patches)
+            group = dirs.get(series_key(s), {}).get("dir", s["dir"]) if dirs else s["dir"]
+            exported_by_group.setdefault(group, []).append([entry[1:] for entry in patches])
+
+    for row in registered:
+        group = row["dir"]
+        path = repo / "patches" / safe_rel(group)
+        no_links(path)
+        files = sorted(path.glob("*.patch"))
+        if not files or len(files) != row["count"]:
+            raise ValueError(f"Incoming: missing patches in selected group {group}")
+        patches = []
+        for p in files:
+            no_links(p)
+            patches.append((f"{group}/{p.name}", *incoming_patch(p)))
+        if group in exported_by_group:
+            expected = [entry[1:] for entry in patches]
+            if any(got != expected for got in exported_by_group[group]):
+                raise ValueError(f"Incoming: exported and registered patches differ for {group}")
+            # One selected source group seen via two artifacts is not two matches. Different source groups still
+            # contribute distinct entries so an incoming patch present in both remains ambiguous.
+            continue
+        exported.extend(patches)
+    return exported, classic
 
 def incoming_classic_pairs(paths, subjects):
     """Look for positive Classic evidence, not merely an absent match in the shipped series.
@@ -4883,6 +4925,7 @@ def classic_hold_context(repo, topic):
     commits = git(repo, "log", "--no-renames", "--diff-filter=A", "--format=%H", "HEAD", "--",
                   f":(glob)incoming/{topic}/*.patch").splitlines()
     fragments, prs, refs = set(), set(), False
+    missing_fragment = False
     for commit in commits:
         subject = git(repo, "show", "-s", "--format=%s", commit)
         if pr := PR_SUFFIX.search(subject):
@@ -4890,8 +4933,18 @@ def classic_hold_context(repo, topic):
         refs |= bool(INCOMING_REFS.search(git(repo, "show", "-s", "--format=%B", commit)))
         paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames",
                     "-r", "-z", commit).split("\0")
-        fragments.update(p for p in paths if p.startswith(checks.FRAGMENT_DIR + "/")
-                         and (repo / p).is_file() and p != f"{checks.FRAGMENT_DIR}/{checks.FRAGMENT_README}")
+        for path in paths:
+            if path.startswith(checks.FRAGMENT_DIR + "/") and path != f"{checks.FRAGMENT_DIR}/{checks.FRAGMENT_README}":
+                if (repo / path).is_file():
+                    fragments.add(path)
+                else:
+                    missing_fragment = True
+    if missing_fragment:
+        # Standalone packaging must also catch a fragment the separate collector would still announce after a rename.
+        for name in fragment_blobs(repo, "HEAD"):
+            path = f"{checks.FRAGMENT_DIR}/{name}"
+            if path not in fragments and git(repo, "log", "-1", "--format=%H", *fragment_add_history("HEAD", name)) in commits:
+                fragments.add(path)
     return {"topic": topic, "fragments": sorted(fragments), "prs": sorted(prs), "refs": refs}
 
 
@@ -4901,8 +4954,8 @@ def next_only_incoming_plan(args):
     engine = next_engine_info(args.next_engine, args.next_engine_manifest, args.version, repo / "patches/series.json")
     window = verified_window_registration(args.baseline, (args.window_archive, args.window_manifest),
                                           args.version, args.window_source)
-    exported, classic = next_only_incoming_groups({"next_only": True, "engine_next": engine,
-                                                    "version": args.version, "window_sources": window}, repo)
+    snapshot = {"next_only": True, "engine_next": engine, "version": args.version, "window_sources": window}
+    exported, classic = incoming_groups(snapshot, repo, True)
     planned, _ = incoming_plan(repo, exported, classic, set(args.keep_incoming or []))
     print(json.dumps([classic_hold_context(repo, e["topic"]) for e in planned
                       if e.get("reason") == "classic-series-not-shipped"], ensure_ascii=False))
@@ -4913,13 +4966,10 @@ def incoming(args):
     out = Path(args.output)
     repo = release_repository(args.repository, getattr(args, "protect", None))
     keep = set(args.keep_incoming or [])
-    if getattr(args, "next_only", False):
-        exported, classic = next_only_incoming_groups(load(out / "snapshot.json"), repo)
-    else:
-        exported, classic = [], []
-        for s in load(out / "logs/patch-series.json"):
-            for p in sorted(export_dir(out, s).glob("*.patch")):
-                exported.append((s["dir"] + "/" + p.name, *incoming_patch(p)))
+    next_only = getattr(args, "next_only", False)
+    snapshot_file = out / "snapshot.json"
+    snapshot = load(snapshot_file) if next_only or snapshot_file.is_file() else {}
+    exported, classic = incoming_groups(snapshot, repo, next_only, out)
     log, done = incoming_plan(repo, exported, classic, keep)
     auto = [e["topic"] for e in log if e.get("reason") == "classic-series-not-shipped"]
     unexpected = [topic for topic in auto if getattr(args, "require_planned_incoming", False)
@@ -4932,6 +4982,7 @@ def incoming(args):
         run("git", "-C", repo, "--no-optional-locks", "rm", "-r", "-q", "--", topic.relative_to(repo).as_posix(),
             env=STATUS_ENV)
     save(out / "logs/incoming.json", log)
+    save(out / "logs/incoming-author-subject.json", [e for e in log if e.get("matched_by") == "author+subject"])
     kept = [e["topic"] for e in log if e.get("kept")]
     print(f"Incoming: {len(done)} topics found in the new series and removed from the repository; kept {kept or 'none'}")
 

@@ -1646,8 +1646,9 @@ function Resolve-NextOnlyIncomingHolds([string[]]$Explicit) {
         '--window-archive', $WindowArchive, '--window-manifest', $WindowManifest, '--window-source', $WindowSource,
         '--baseline', $WindowBaseline)
     $a += @($Explicit | ForEach-Object { "--keep-incoming=$_" })
-    $plan = (& $Python -B -I -X utf8 $wtTool @a 2>&1) -join [Environment]::NewLine
-    if ($LASTEXITCODE) { Stop-Chain "不能在汇总前核对仅新引擎包的 incoming：$plan" }
+    # The plan is machine-readable stdout. Let Python's stderr reach the console separately.
+    $plan = (& $Python -B -I -X utf8 $wtTool @a) -join [Environment]::NewLine
+    if ($LASTEXITCODE) { Stop-Chain "不能在汇总前核对仅新引擎包的 incoming（release_tools.py 返回 $LASTEXITCODE，详见上面的错误输出）。" }
     $auto = @($plan | ConvertFrom-Json)
     $related = @(foreach ($e in $auto) {
         if ($e.refs -or $e.fragments) { $e.topic; continue }
@@ -1658,6 +1659,9 @@ function Resolve-NextOnlyIncomingHolds([string[]]$Explicit) {
     })
     if ($related) {
         Stop-Chain "这些经典主题不随包，但关联了更新说明或工单：$($related -join '、')。请明确加 -KeepIncoming $($related -join ',') 后再汇总、组包和生成关单计划。"
+    }
+    if ($auto) {
+        Warn "仅新引擎包自动保留的经典主题：$(($auto.topic | Sort-Object -Unique) -join '、')。"
     }
     @($Explicit + @($auto | ForEach-Object topic) | Sort-Object -Unique)
 }
