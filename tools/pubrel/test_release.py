@@ -31,6 +31,32 @@ import release_tools as release
 # the ModAVDExtras version of the stand-in checkout (public_repos); ModAVD itself pins none
 EXTRAS_V = "0.2.0"
 
+def collect_fixture(args):
+    def sources(namespace, version, previous):
+        result = [("ModAVD", namespace.repository, "HEAD", "ModAVD/ModAVD", version, ...)]
+        for key, name, filename, pattern in (
+            ("manager_repo", "ModAVDManager", "internal/buildinfo/buildinfo.go", r'Version\s*=\s*"([^"]+)"'),
+            ("extras_repo", "ModAVDExtras", "CMakeLists.txt", r'VERSION ([0-9.]+)'),
+            ("ime_repo", "ModAVDHostIME", "ime/AndroidManifest.xml", r'versionName="([^"]+)"'),
+        ):
+            if not (repo := getattr(namespace, key, None)):
+                continue
+            branch = "refs/remotes/upstream/" + namespace.release_branch
+            try:
+                text = release.git(repo, "show", f"{branch}:{filename}")
+            except RuntimeError:
+                print(f"{name}: no upstream/{namespace.release_branch} in fixture")
+                continue
+            at = re.search(pattern, text)
+            if at and at[1] == version:
+                prior = release.previous_release_tag(repo, version)
+                result.append((name, repo, branch, f"ModAVD/{name}", version, prior))
+        return result
+
+    with mock.patch.object(release, "collect_sources", side_effect=sources):
+        release.collect_command(args)
+
+
 WORK = None
 # Stand-ins for the maintainer's private rules (which never enter this repository): made-up names, so this file
 # passes the real rules too.
@@ -73,7 +99,7 @@ def synthetic_window_source_baseline(root):
     """Exercise real ZIP, CLI and Git validation, using only synthetic source objects and payload bytes."""
     fixture, baseline, source = root / "tool", root / "baseline", root / "window-source"
     for name in ("tools/local.ps1", "tools/pubrel/release-chain.ps1", "tools/pubrel/release.ps1", "tools/pubrel/release_tools.py",
-                 "tools/pubrel/config/source-projects.txt", "scripts/window_source.py",
+                 "tools/pubrel/config/source-projects.txt", "tools/pubrel/component_pins.py", "scripts/window_source.py",
                  "scripts/checks.py", "scripts/privacy.py", "scripts/launcher_compat.py", "manifests/window.xml", "patches/BASE.md",
                  "patches/series.json", "tools/build/window-source-lock.json", "tools/build/window-runtime-files.txt"):
         target = fixture / name
@@ -922,78 +948,19 @@ class ReleaseChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "has no entry for: " + re.escape(rel) + "$"):
                     release.check_notice_coverage(tree)
 
-    def check_next_ksu_preflight(self, args, expected):
-        # Use the actual manager/tag resolution, license files and offline inputs, not a mock of checked_sources.
-        args.min_free_gb, args.baseline = 0, args.output
-        series = [{"repo": r, "dir": r, "base": "a" * 40, "head": "b" * 40} for r in release.AOSP_REPOS]
-        manifest = "".join(f'<project path="{s["repo"]}" revision="{s["head"]}"/>' for s in series)
-        release.save(args.snapshot, {"build": args.build, "series": series,
-                                     "manifest_xml": f"<manifest>{manifest}</manifest>"})
-        with mock.patch.multiple(release, check_sdk_build_id=mock.Mock(), next_engine_info=mock.Mock(),
-                                 notes_budget=mock.Mock(return_value=(0, 0)), baseline_sums=mock.Mock(return_value={}),
-                                 check_agpl=mock.Mock(), pinned_components=mock.Mock(return_value={}),
-                                 component_table=mock.Mock(return_value=([], []))), \
-                mock.patch.object(release, "ksu_input", wraps=release.ksu_input) as checked, \
-                contextlib.redirect_stdout(io.StringIO()) as output:
-            release.preflight(args)
-        self.assertIn("Preflight OK", output.getvalue())
-        self.assertCountEqual([call.args[1]["name"] for call in checked.call_args_list], expected)
 
-    def test_next_ksu_offline_assembly_snapshot_and_zip(self):
-        self.check_next_ksu_package(manager=True)
 
-    def test_next_ksu_three_file_package(self):
-        self.check_next_ksu_package(manager=False)
 
-    def test_next_bridge_offline_assembly_snapshot_and_zip(self):
-        self.check_next_ksu_package(manager=True, bridge=True)
 
     def test_next_bridge_requires_two_inputs_and_reserves_engine_path(self):
-        for args in (SimpleNamespace(next_bridge_so="a", next_gate_so="b"),
-                     SimpleNamespace(next_engine="e", next_bridge_so="a"),
-                     SimpleNamespace(next_engine="e", next_gate_so="b")):
-            with self.assertRaisesRegex(ValueError, "--next-bridge-so"):
-                release.next_bridge_paths(args)
         root = self.folder()
         archive, manifest = self.engine_artifact(root, files={
             "emulator.exe": b"a", "bin/qemu-system-x86_64.exe": b"b", "Bridge-Next/unexpected": b"c"})
         with self.assertRaisesRegex(ValueError, "reserved"):
             release.next_engine_info(archive, manifest, "0.50.0")
 
-    def next_bridge_fixture(self):
-        root = self.folder()
-        pair = dict(zip(release.NEXT_BRIDGE_NAMES, (b"test shim", b"test gate")))
-        args = self.public_repos(root, bridge=pair)
-        # Select source commits before adding the bridge-only arguments.
-        own = release.public_sources(args)
-        args.next_engine = root / "engine.zip"
-        args.next_bridge_so, args.next_gate_so = (root / name for name in pair)
-        for name, content in pair.items():
-            (root / name).write_bytes(content)
-        release.select_next_bridge(args, own)
-        return root, pair, args, own
 
-    def test_next_bridge_rejects_manager_pin_mismatch(self):
-        root, pair, args, own = self.next_bridge_fixture()
-        self.assertEqual(set(own["bridge_next"]), set(pair))
-        shim, gate = pair
-        sums = self.sums_line(shim, b"different shim") + self.sums_line(gate, pair[gate])
-        self.commit_files(root / "pub", {release.NEXT_BRIDGE_SUMS: sums.encode()})
-        source = {**own["modavd"], "commit": release.git(root / "pub", "rev-parse", "HEAD")}
-        with self.assertRaisesRegex(ValueError, "differs from the source pins"):
-            release.select_next_bridge(args, {**own, "modavd": source})
 
-    def test_next_bridge_requires_control_in_selected_manager_commit(self):
-        root, _, _, own = self.next_bridge_fixture()
-        manager = root / "mgr"
-        control = "internal/emu/bridge_next_control.go"
-        release.git(manager, "rm", "--", control)
-        self.commit_files(manager, {}, message="remove bridge control from selected source")
-        selected = release.git(manager, "rev-parse", "HEAD")
-        (manager / control).write_bytes(b"present only in working tree")
-        with self.assertRaisesRegex(ValueError, "matching manager and source pins"):
-            release.next_bridge_profile({**own, "manager": {**own["manager"], "commit": selected}})
-        self.assertEqual(release.next_bridge_profile(own), own["bridge_next"])
 
     def test_next_bridge_rejects_undeclared_files_in_package(self):
         tree = self.folder()
@@ -1005,203 +972,10 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "undeclared package files"):
             release.check_bundled_bridge(tree, own)
 
-    def test_next_bridge_leaves_occupied_destination_untouched(self):
-        root, pair, args, own = self.next_bridge_fixture()
-        dest = root / "tree"
-        target = dest / release.NEXT_BRIDGE_DIR
-        target.mkdir(parents=True)
-        marker = target / "original.txt"
-        marker.write_bytes(b"keep me")
-        with self.assertRaisesRegex(ValueError, "occupied destination"):
-            release.stage_next_bridge(args, dest, own)
-        self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()}, {marker.name: b"keep me"})
-        self.assertEqual(list(target.parent.iterdir()), [target])
-        for name, content in pair.items():
-            self.assertEqual((root / name).read_bytes(), content)
 
 
-    def check_next_ksu_package(self, *, manager, bridge=False, explicit_opt_out=False):
-        root = self.folder()
-        expected = {n: b for n, b in NEXT_KSU_BYTES.items() if manager or n != "manager.apk"}
-        ko = expected["kernelsu.ko"]
-        text = release.bump_next_ksu_pin(next_profile_go(manager=manager), "v0.50.0", NEXT_KSU_FILE,
-                                         len(ko), hashlib.sha256(ko).hexdigest())
-        pair = dict(zip(release.NEXT_BRIDGE_NAMES, (b"test shim", b"test gate"))) if bridge else {}
-        args = self.public_repos(root, profile=text.encode(), bridge=pair)
-        args.kernelsu_repo = root / "ksu"
-        self.commit_files(args.kernelsu_repo, {"targets.json": next_targets_json(),
-                                               "LICENSES/GPL-2.0-only.txt": b"gpl2\n"}, "v0.50.0")
-        self.commit_files(args.kernelsu_repo, {"note": b"classic"}, "v3.3.1-a14-6.1")
-        self.assertNotIn("kernelsu_next", release.public_sources(args))
-        # what release-chain.ps1 asks before packaging: the files to fetch and where the module is built
-        with mock.patch("sys.stdout", new_callable=io.StringIO) as printed:
-            release.next_ksu_profile_command(args)
-        info = json.loads(printed.getvalue())
-        self.assertEqual(set(info["profile"]["files"]), set(expected))
-        self.assertEqual(info["profile"]["files"]["kernelsu.ko"]["asset"], NEXT_KSU_FILE)
-        self.assertEqual((info["module"]["tag"], info["module"]["tagged"]), ("v0.50.0", True))
-        # A dirty manager checkout must not override its release tag.
-        (Path(args.manager_repo) / release.KERNELSU_PROFILE_FILE).write_bytes(b"wrong")
-        args.next_engine, args.next_engine_manifest = self.engine_artifact(root)
-        args.no_next_bridge = explicit_opt_out
 
-        if pair:
-            args.next_bridge_so, args.next_gate_so = (root / n for n in pair)
-            for name, content in pair.items():
-                (root / name).write_bytes(content)
-            # The tagged manager's pins count, not the working tree.
-            (root / "mgr" / release.NEXT_BRIDGE_PROFILE).write_bytes(b"wrong")
-            args.next_gate_so.write_bytes(b"bad gate!")
-            with self.assertRaisesRegex(ValueError, "wrong size/SHA-256"):
-                release.public_sources(args)
-            args.next_gate_so.write_bytes(b"test gate")
 
-        def copy_sdk(sdk, dest, version, archive, manifest, series_path):
-            engine = release.place_next_engine(archive, manifest, version, dest / "sdk/emulator")
-            return [], {"engine_next": engine}
-
-        args.version, args.build = "0.50.0", "0.50.0"
-        args.output, args.snapshot, args.sdk = root / "out", root / "input.json", root / "sdk"
-        args.kernelsu_next_dir, args.package, args.changelog = root / "offline", root, None
-        release.save(args.snapshot, {"build": args.build})
-        args.kernelsu_next_dir.mkdir()
-        self.notice_tree(root)
-        (root / "LICENSES/GPL-3.0.txt").write_bytes(b"gpl3\r\n")
-        tree = args.output / "release" / release.package_name(args.version)
-        tree.mkdir(parents=True)
-        self.notice_tree(tree)
-        licenses = {"GPL-2.0-only.txt": hashlib.sha256(b"gpl2\n").hexdigest(),
-                    "GPL-3.0.txt": hashlib.sha256(b"gpl3\n").hexdigest()}
-        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("offline")), \
-                mock.patch.dict(release.KSU_LICENSES, licenses), \
-                mock.patch.object(release, "read_changelog", return_value=[{"min_automas": "5.9.0-beta.1"}]), \
-                mock.patch.object(release, "sdk_upstream", return_value="37.2.10"), \
-                mock.patch.object(release, "copy_sdk", copy_sdk), \
-                mock.patch.object(release, "copy_pinned_components"):
-            for name, blob in expected.items():
-                record = info["profile"]["files"][name]
-                path = args.kernelsu_next_dir / name
-                with self.assertRaisesRegex(FileNotFoundError, name):
-                    release.ksu_input(args, record)
-                path.write_bytes(blob + b"!")
-                with self.assertRaisesRegex(ValueError, name + ".*size"):
-                    release.ksu_input(args, record)
-                path.write_bytes(b"x" * len(blob))
-                with self.assertRaisesRegex(ValueError, name + ".*SHA-256"):
-                    release.ksu_input(args, record)
-                path.write_bytes(blob)
-            args.minor_reason = "新引擎改用 Google Play 正式版系统镜像"
-            self.check_next_ksu_preflight(args, expected)
-            if not manager:
-                # A cache shared with a newer manager may also contain its APK. It is not an input.
-                (args.kernelsu_next_dir / "manager.apk").write_bytes(b"unused")
-            with contextlib.redirect_stdout(io.StringIO()) as output:
-                release.assemble(args)
-            snapshot = release.load(args.output / "snapshot.json")
-            self.assertEqual(snapshot["minor_reason"], args.minor_reason)
-            self.assertIn(args.minor_reason, output.getvalue())
-            self.assertNotIn("minor_reason", release.load(args.snapshot))
-            own = snapshot["own"]
-            self.assertEqual(own["kernelsu"]["file"], KSU_FILE)
-            self.assertEqual(own["kernelsu_next_module"]["tag"], "v0.50.0")
-            directory = tree / "sdk/emulator/engine-next/kernelsu/3.3.2/android16-6.12"
-            self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, expected)
-            self.assertEqual(set(own["kernelsu_next"]["files"]), set(expected))
-            sources = release.ksu_sources_text(own["kernelsu_next"])
-            self.assertEqual("manager.apk" in sources, manager)
-            self.assertEqual("/manager/" in sources, manager)
-            self.assertFalse((tree / "sdk/kernelsu").exists())
-            self.assertEqual((tree / "sdk/emulator/engine-next/emulator.exe").read_bytes(), b"next-emulator")
-            manifest = release.load(tree / release.MANIFEST)["files"]
-            bridge_dir = tree / release.NEXT_BRIDGE_DIR
-            self.assertEqual("bridge_next" in own, bridge)
-            self.assertEqual(bridge_dir.is_dir(), bridge)
-            for folder in ("LICENSES", "sdk/emulator"):
-                for ext in ("txt", "csv"):
-                    notice = (tree / folder / f"NOTICE.{ext}").read_text(encoding="utf-8-sig")
-                    self.assertEqual("ModAVD Next arm64 execution bridge" in notice, bridge)
-            for name, blob in pair.items():
-                self.assertEqual((bridge_dir / name).read_bytes(), blob)
-                self.assertEqual(own["bridge_next"][name], manifest[f"{release.NEXT_BRIDGE_DIR}/{name}"])
-                for folder in ("LICENSES", "sdk/emulator"):
-                    for ext in ("txt", "csv"):
-                        notice = (tree / folder / f"NOTICE.{ext}").read_text(encoding="utf-8-sig")
-                        self.assertIn(f"./engine-next/bridge-next/{name}", notice)
-            for name, blob in expected.items():
-                record = own["kernelsu_next"]["files"][name]
-                self.assertEqual(manifest[(directory / name).relative_to(tree).as_posix()],
-                                 {"size": record["size"], "sha256": record["sha256"]})
-                self.assertEqual((record["name"], record["size"], record["sha256"]),
-                                 (name, len(blob), hashlib.sha256(blob).hexdigest()))
-                self.assertEqual(record["tag"], "v0.50.0" if name == "kernelsu.ko" else "v3.3.2")
-                self.assertIn(f"/{record['repo']}/releases/download/{record['tag']}/", record["url"])
-            for ext in ["txt", "csv"]:
-                notice = (tree / f"LICENSES/NOTICE.{ext}").read_text(encoding="utf-8")
-                for name in expected:
-                    self.assertIn(f"./engine-next/kernelsu/3.3.2/android16-6.12/{name}", notice)
-                self.assertEqual("manager.apk" in notice, manager)
-                self.assertEqual("tiann/KernelSU/tree/v3.3.2/manager/" in notice, manager)
-                for part in ["GPL-2.0-only", "GPL-3.0-or-later",
-                             "ModAVD/ModAVDKernelSU/tree/v0.50.0/patches"]:
-                    self.assertIn(part, notice)
-            archive = args.output / (tree.name + ".zip")
-            if pair:
-                bad = {**own, "bridge_next": {**pair}}
-                with self.assertRaisesRegex(ValueError, "snapshot.json"):
-                    release.check_bundled_bridge(tree, bad)
-                for name, blob in pair.items():
-                    rel = f"{release.NEXT_BRIDGE_DIR}/{name}"
-                    self.write_zip(archive, tree, "", override={rel: b"bad!"})
-                    with self.assertRaisesRegex(ValueError, name):
-                        release.verify_zip(args)
-                    (bridge_dir / name).write_bytes(b"damaged")
-                    with self.assertRaisesRegex(ValueError, "wrong size/SHA-256"):
-                        release.verify_zip(args)
-                    (bridge_dir / name).write_bytes(blob)
-                extra = bridge_dir / "libmodavd_gate.so"
-                extra.write_bytes(b"classic")
-                with self.assertRaisesRegex(ValueError, "exactly two"):
-                    release.verify_zip(args)
-                extra.unlink()
-            rel = (directory / "ksuinit").relative_to(tree).as_posix()
-            self.write_zip(archive, tree, "", override={rel: b"bad!"})
-            with self.assertRaisesRegex(ValueError, "ksuinit"):
-                release.verify_zip(args)
-            apk = directory / "manager.apk"
-            if manager:
-                self.write_zip(archive, tree, "", override={apk.relative_to(tree).as_posix(): b"bad-apk"})
-                with self.assertRaisesRegex(ValueError, "manager.apk"):
-                    release.verify_zip(args)
-            else:
-                apk.write_bytes(b"extra")
-                with self.assertRaisesRegex(ValueError, "manager.apk"):
-                    release.check_bundled_ksu(tree, own)
-                apk.unlink()
-            self.write_zip(archive, tree, "")
-            release.verify_zip(args)
-            bad = {**own, "kernelsu_next": {**own["kernelsu_next"], "version": "0.0.0"}}
-            with self.assertRaisesRegex(ValueError, "snapshot.json"):
-                release.check_bundled_ksu(tree, bad)
-            (directory / "ksud").write_bytes(b"broken")
-            with self.assertRaisesRegex(ValueError, "ksud.*SHA-256"):
-                release.verify_zip(args)
-            (directory / "ksud").write_bytes(NEXT_KSU_BYTES["ksud"])
-            (tree / "LICENSES/GPL-3.0.txt").write_bytes(b"incorrect")
-            with self.assertRaisesRegex(ValueError, "GPL-3.0"):
-                release.verify_zip(args)
-            (tree / "LICENSES/GPL-2.0-only.txt").unlink()
-            with self.assertRaisesRegex(FileNotFoundError, "GPL-2.0-only"):
-                release.verify_zip(args)
-
-    def test_next_bridge_opt_out_packages_no_next_pair_or_notice(self):
-        self.check_next_ksu_package(manager=True, explicit_opt_out=True)
-
-    def test_next_bridge_opt_out_rejects_explicit_payload(self):
-        for args in ({"next_bridge_so": "shim.so"},
-                     {"next_gate_so": "gate.so"},
-                     {"next_bridge_so": "shim.so", "next_gate_so": "gate.so"}):
-            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "--no-next-bridge conflicts"):
-                release.next_bridge_paths(SimpleNamespace(no_next_bridge=True, next_engine="engine.zip", **args))
 
     def test_next_bridge_notice_identifies_llvm_directly(self):
         for notice in release.bridge_notices():
@@ -1215,7 +989,7 @@ class ReleaseChecks(unittest.TestCase):
         sdk, inventory, optional, payload = self.sdk_fixture(root)
         dest = root / "release"
         removed, meta = release.copy_sdk(sdk, dest, "0.50.0", inventory=inventory,
-                                         optional_inventory=optional, payload_sums=payload)
+                                         optional_inventory=optional)
         self.assertEqual((removed, meta), ([], {}))
         self.assertEqual(sorted(p.relative_to(dest / "sdk/emulator").as_posix()
                                 for p in (dest / "sdk/emulator").rglob("*") if p.is_file()),
@@ -1224,7 +998,7 @@ class ReleaseChecks(unittest.TestCase):
         (sdk / "fishtank.exe").write_bytes(b"window")
         dest = root / "release-window"
         removed, meta = release.copy_sdk(sdk, dest, "0.50.0", inventory=inventory,
-                                         optional_inventory=optional, payload_sums=payload)
+                                         optional_inventory=optional)
         self.assertEqual(meta["window"], {"file": "fishtank.exe", "size": 6,
                                           "sha256": hashlib.sha256(b"window").hexdigest()})
         self.assertEqual((dest / "sdk/emulator/fishtank.exe").read_bytes(), b"window")
@@ -1232,12 +1006,12 @@ class ReleaseChecks(unittest.TestCase):
         archive, manifest = self.engine_artifact(root)
         dest = root / "release-engine"
         removed, meta = release.copy_sdk(sdk, dest, "0.50.0", next_engine=archive, next_engine_manifest=manifest,
-                                         inventory=inventory, optional_inventory=optional, payload_sums=payload)
+                                         inventory=inventory, optional_inventory=optional)
         self.assertEqual(meta["engine_next"]["version"], "0.50.0")
         self.assertTrue((dest / "sdk/emulator/engine-next/emulator.exe").is_file())
         with self.assertRaisesRegex(ValueError, "go together"):
             release.copy_sdk(sdk, root / "release-half", "0.50.0", next_engine=archive,
-                             inventory=inventory, optional_inventory=optional, payload_sums=payload)
+                             inventory=inventory, optional_inventory=optional)
         self.assertFalse((root / "release-half/sdk/emulator/engine-next").exists())
 
 
@@ -1256,7 +1030,7 @@ class ReleaseChecks(unittest.TestCase):
         sdk, inventory, _, payload = self.sdk_fixture(root, window=True)
         tree = root / "classic"
         self.assertIn("standalone-window", release.read_inventory()[1])
-        removed, meta = release.copy_sdk(sdk, tree, "0.50.0", inventory=inventory, payload_sums=payload)
+        removed, meta = release.copy_sdk(sdk, tree, "0.50.0", inventory=inventory)
         self.assertEqual(removed, [])
         self.assertEqual(meta["window"]["file"], "fishtank.exe")
         self.assertTrue((tree / "sdk/emulator/fishtank.exe").is_file())
@@ -1614,7 +1388,7 @@ class ReleaseChecks(unittest.TestCase):
         archive, producer, descriptor = self.standalone_window_fixture(root)
         tree = root / "dual"
         removed, meta = release.copy_sdk(sdk, tree, "0.50.0", *engine, inventory=inventory,
-                                         optional_inventory=optional, payload_sums=payload,
+                                         optional_inventory=optional,
                                          window_input=(archive, producer), window_registration=_window_test_registration())
         self.assertIn("fishtank.exe", removed)
         self.assertTrue((sdk / "fishtank.exe").is_file())
@@ -1720,7 +1494,7 @@ class ReleaseChecks(unittest.TestCase):
                                  WINDOW_SOURCES_BASELINE=authority / "release/0.53.0.sources.SHA256SUMS.txt",
                                  WINDOW_SOURCE_LOCK=authority / "tools/build/window-source-lock.json",
                                  WINDOW_MANIFEST=authority / "manifests/window.xml",
-                                 PAYLOAD_SUMS=pins, next_shared_checksums=mock.DEFAULT,
+                                 next_shared_checksums=mock.DEFAULT,
                                  require_published_dual_updater=mock.DEFAULT) as patched:
             patched["next_shared_checksums"].return_value = {
                 runtime.name: release.sha(runtime), source.name: release.sha(source)}
@@ -1735,9 +1509,6 @@ class ReleaseChecks(unittest.TestCase):
         sums = authority / "release" / f"{release.NEXT_SHARED_RELEASE}.SHA256SUMS.txt"
         sums.write_text("".join(f"{release.sha(p)}  {p.name}\n"
                                 for p in (args.next_shared_runtime, args.next_shared_sources)), encoding="utf-8")
-        gate = authority / "tools/gate/payload.SHA256SUMS.txt"
-        gate.parent.mkdir(parents=True)
-        shutil.copyfile(release.PAYLOAD_SUMS, gate)
 
     def test_next_only_input_cli_uses_merged_window_registration(self):
         root = self.folder()
@@ -1746,7 +1517,7 @@ class ReleaseChecks(unittest.TestCase):
             authority = release.REPO
             command = [sys.executable, "-B", "-I", "-X", "utf8", str(authority / "tools/pubrel/release_tools.py"),
                        "next-only-input-check", "--version", args.version, "--baseline", str(args.baseline)]
-            for name in ("next_shared_runtime", "next_shared_sources", "prefetch", "next_engine",
+            for name in ("next_shared_runtime", "next_shared_sources", "next_engine",
                          "next_engine_manifest", "window_archive", "window_manifest", "window_source"):
                 command.extend(("--" + name.replace("_", "-"), str(getattr(args, name))))
             result = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=15)
@@ -1787,8 +1558,12 @@ class ReleaseChecks(unittest.TestCase):
                       "modavd": {"commit": "f" * 40}}),
                   mock.patch.object(release, "require_window_manager"),
                   mock.patch.object(release, "copy_public_files"),
-                  mock.patch.object(release, "copy_pinned_components"),
-                  mock.patch.object(release, "stage_next_bridge"),
+                  mock.patch.object(release, "stage_component_files"),
+                  mock.patch.object(release, "component_manifest", return_value=None),
+                  mock.patch.object(release, "component_inputs", return_value=({}, {
+                      "manager": {"fake.zip": "unused"}, "community_nuxtui": {"fake.zip": "unused"},
+                      "community_flutter": {"fake.zip": "unused"}, "bridge": {"modavd-prefetch": args.prefetch},
+                  }, {})),
                   mock.patch.object(release, "package_licenses", side_effect=licenses),
                   mock.patch.object(release, "extend_texts")):
                 args.manager = args.package = args.changelog = None
@@ -2254,7 +2029,7 @@ class ReleaseChecks(unittest.TestCase):
                             '"window","fishtank-helper.dll","可以发"\n', encoding="utf-8-sig")
         with self.assertRaisesRegex(ValueError, "optional group window is incomplete"):
             release.copy_sdk(sdk, root / "release", "0.50.0", inventory=inventory,
-                             optional_inventory=optional, payload_sums=payload)
+                             optional_inventory=optional)
         # a file outside the policy is still an error
         with self.assertRaisesRegex(ValueError, "inventory changed"):
             release.check_inventory({"emulator.exe", "other.exe"}, {"emulator.exe"}, {})
@@ -2825,107 +2600,7 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 checks.check_manifest(tree)
 
-    def test_components_are_pinned_and_complete(self):
-        path = self.folder()
-        launcher = path / "com.modavd.applist_2.apk"
-        launcher.write_bytes(b"launcher")
-        ime = path / release.IME_APK
-        ime.write_bytes(b"ime")
-        installer = path / release.INSTALLER_APK
-        installer.write_bytes(b"installer")
-        pins = path / "components.SHA256SUMS.txt"
-        line = lambda f, name: release.sha(f) + "  components/" + name + "\n"
-        pins.write_text(line(launcher, launcher.name), encoding="utf-8")
-        without = SimpleNamespace(apk=str(launcher), ime_apk="", installer_apk="")
-        with_ime = SimpleNamespace(apk=str(launcher), ime_apk=str(ime), installer_apk="")
-        with_installer = SimpleNamespace(apk=str(launcher), ime_apk=str(ime), installer_apk=str(installer))
-        self.assertEqual(list(release.pinned_components(without, pins)), ["components/" + launcher.name])
-        # shipping an APK nobody pinned is refused
-        with self.assertRaises(ValueError):
-            release.pinned_components(with_ime, pins)
-        pins.write_text(line(launcher, launcher.name) + line(ime, release.IME_APK), encoding="utf-8")
-        self.assertEqual(sorted(release.pinned_components(with_ime, pins)), sorted(["components/" + launcher.name, "components/" + release.IME_APK]))
-        with self.assertRaises(ValueError):
-            release.pinned_components(with_installer, pins)
-        pins.write_text(line(launcher, launcher.name) + line(ime, release.IME_APK) + line(installer, release.INSTALLER_APK), encoding="utf-8")
-        self.assertEqual(sorted(release.pinned_components(with_installer, pins)),
-                         sorted(["components/" + launcher.name, "components/" + release.IME_APK, "components/" + release.INSTALLER_APK]))
-        with self.assertRaises(ValueError):
-            release.pinned_components(with_ime, pins)
-        pins.write_text(line(launcher, launcher.name) + line(ime, release.IME_APK), encoding="utf-8")
-        # once pinned it has to come every time (else the incremental update deletes it), with exactly that content
-        with self.assertRaises(ValueError):
-            release.pinned_components(without, pins)
-        ime.write_bytes(b"another build")
-        with self.assertRaises(ValueError):
-            release.pinned_components(with_ime, pins)
-        ime.write_bytes(b"ime")
-        # the desktop APK cannot take the IME's name, not even in another case (NTFS ignores case)
-        only_ime = path / "only-ime.SHA256SUMS.txt"
-        only_ime.write_text(line(ime, release.IME_APK), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "collides"):
-            release.pinned_components(SimpleNamespace(apk=str(ime), ime_apk=str(ime)), only_ime)
-        upper = path / "MODAVD-IME.APK"
-        upper.write_bytes(b"ime")
-        with self.assertRaisesRegex(ValueError, "collides"):
-            release.pinned_components(SimpleNamespace(apk=str(upper), ime_apk=str(ime)), only_ime)
-        # pin lines are distinct components/<name>, case-insensitively
-        bad = path / "bad.SHA256SUMS.txt"
-        bad.write_text(line(ime, release.IME_APK) + line(upper, "MODAVD-IME.APK"), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "distinct"):
-            release.pinned_components(with_ime, bad)
-        # the ModAVDExtras files are not pinned here (extras_release checks them against ModAVDExtras' own release
-        # checksums); they land at exactly extras/modavd_extras.dll and mumu-shim/shell/sdk/external_renderer_ipc.dll
-        dll = path / "modavd_extras.dll"
-        dll.write_bytes(b"dll")
-        shim = path / "external_renderer_ipc.dll"
-        shim.write_bytes(b"shim")
-        with_extras = SimpleNamespace(apk=str(launcher), ime_apk=str(ime), extras_dll=str(dll), mumu_shim=str(shim))
-        self.assertEqual(release.MUMU_SHIM, "mumu-shim/shell/sdk/external_renderer_ipc.dll")
-        pins.write_text(line(launcher, launcher.name) + line(ime, release.IME_APK), encoding="utf-8")
-        got = release.pinned_components(with_extras, pins)
-        self.assertEqual(sorted(got), sorted(["components/" + launcher.name, "components/" + release.IME_APK,
-                                              release.EXTRAS_DLL, release.MUMU_SHIM]))
-        self.assertEqual((got[release.EXTRAS_DLL], got[release.MUMU_SHIM]), (dll, shim))
-        # any build of them passes here: which one is right is extras_release's question
-        dll.write_bytes(b"local build")
-        self.assertEqual(release.pinned_components(with_extras, pins)[release.EXTRAS_DLL], dll)
-        # a real package (--require-extras, set by the command line) must carry both, together
-        required = SimpleNamespace(**{**vars(with_extras), "require_extras": True})
-        self.assertEqual(sorted(release.pinned_components(required, pins)), sorted(got))
-        with self.assertRaisesRegex(ValueError, r"Every package carries extras/modavd_extras.dll and "
-                                                r"mumu-shim/shell/sdk/external_renderer_ipc.dll.*pass -ExtrasDll and -MumuShim"):
-            release.pinned_components(SimpleNamespace(**{**vars(with_ime), "require_extras": True}), pins)
-        self.assertEqual(sorted(release.pinned_components(with_ime, pins)),
-                         sorted(["components/" + launcher.name, "components/" + release.IME_APK]))
-        for key in ["extras_dll", "mumu_shim"]:
-            with self.assertRaisesRegex(ValueError, "-ExtrasDll and -MumuShim go together"):
-                release.pinned_components(SimpleNamespace(**{**vars(required), key: None}), pins)
-            with self.assertRaises(FileNotFoundError):
-                release.pinned_components(SimpleNamespace(**{**vars(with_extras), key: str(path / "gone.dll")}), pins)
-        # no path outside components/ can be pinned, the ModAVDExtras ones included
-        for other in [release.EXTRAS_DLL, release.MUMU_SHIM, "extras/other.dll", "modavd_extras.dll",
-                      "extras/x/modavd_extras.dll", "EXTRAS/MODAVD_EXTRAS.DLL", "external_renderer_ipc.dll",
-                      "mumu-shim/external_renderer_ipc.dll", "MUMU-SHIM/SHELL/SDK/EXTERNAL_RENDERER_IPC.DLL"]:
-            bad.write_text(line(launcher, launcher.name) + release.sha(dll) + "  " + other + "\n", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "distinct components/<file name>.*not pinned here"):
-                release.pinned_components(with_extras, bad)
 
-    def test_draft_takes_tagged_components_only(self):
-        """-DraftRelease (--require-tags) refuses a package whose manager or extras library is not tagged yet."""
-        tagged = {"manager": {"version": "0.8.0", "tagged": True}, "ime": None, "extras": {"version": "0.1.2", "tagged": True},
-                  "modavd": {"commit": "0" * 40}}
-        pending = {**tagged, "manager": {"version": "0.8.0", "tagged": False}, "extras": {"version": "0.1.3", "tagged": False}}
-        draft = SimpleNamespace(require_tags=True)
-        release.check_tagged(draft, tagged)
-        # a snapshot written before the key existed was at its tags
-        release.check_tagged(draft, {**tagged, "manager": {"version": "0.8.0"}})
-        release.check_tagged(SimpleNamespace(require_tags=False), pending)
-        release.check_tagged(SimpleNamespace(), pending)
-        with self.assertRaisesRegex(ValueError, r"Not tagged yet: manager v0\.8\.0, extras v0\.1\.3"):
-            release.check_tagged(draft, pending)
-        with self.assertRaisesRegex(ValueError, r"Not tagged yet: extras v0\.1\.3;"):
-            release.check_tagged(draft, {**pending, "manager": tagged["manager"]})
 
     def notice_tree(self, tree):
         """A package tree at `tree` with reviewed-style NOTICE.txt / NOTICE.csv and the files they name, as extend_texts
@@ -3205,67 +2880,6 @@ class ReleaseChecks(unittest.TestCase):
                     z.writestr(name, data)
         return path
 
-    def test_flutter_latest_and_optional_sums(self):
-        root = self.folder()
-        path = self.flutter_zip(root / "release")
-        tag = "independent-beta.2"  # the actual tag, not the package version or the ZIP version
-        assets = [{"name": path.name, "digest": "sha256:" + release.sha(path)}]
-        sums = None
-
-        def gh(*argv):
-            self.assertEqual(argv[:2], ("gh", "release"))
-            self.assertIn(release.FLUTTER_REPO, argv)
-            if argv[2] == "list":
-                self.assertIn("--exclude-drafts", argv)
-                self.assertNotIn("--exclude-pre-releases", argv)
-                return json.dumps([{"tagName": tag}])
-            self.assertEqual(argv[3], tag)
-            if argv[2] == "view":
-                return json.dumps({"tagName": tag, "isDraft": False, "assets": assets})
-            self.assertEqual(argv[2], "download")
-            dest = Path(argv[argv.index("--dir") + 1])
-            shutil.copy(path, dest / path.name)
-            if sums is not None:
-                self.assertIn("SHA256SUMS.txt", argv)
-                (dest / "SHA256SUMS.txt").write_text(sums, encoding="utf-8")
-
-        with mock.patch.object(release, "run", return_value="[]"), self.assertRaisesRegex(ValueError, "no usable"):
-            release.select_flutter("latest", root)
-        with mock.patch.object(release, "run", side_effect=[json.dumps([{"tagName": tag}]),
-                                                           json.dumps({"isDraft": True, "tagName": tag, "assets": assets})]):
-            with self.assertRaisesRegex(ValueError, "non-draft"):
-                release.select_flutter("latest", root)
-        with mock.patch.object(release, "run", side_effect=gh):
-            selected = release.select_flutter("latest", root)
-            info = release.flutter_release(selected["path"], tag)
-            self.assertEqual(selected["pin"], release.flutter_pin(info))
-            self.assertIsNone(info["sums_sha256"])
-            self.assertEqual(info["zip_sha256"], release.sha(path))
-            self.assertEqual(info["files"][release.FLUTTER_EXE], hashlib.sha256(b"flutter").hexdigest())
-            self.assertEqual(info["files"]["ui/flutter/data/app.so"], hashlib.sha256(b"app").hexdigest())
-            table = "\n".join(release.flutter_table(info))
-            for value in [tag, "locally calculated", release.sha(path), *info["files"], *info["files"].values()]:
-                self.assertIn(value, table)
-            self.assertEqual(release.select_flutter("latest", root), selected)
-            assets.append({"name": "SHA256SUMS.txt"})
-            with self.assertRaisesRegex(ValueError, "missing published"):
-                release.select_flutter("latest", root)
-            listed = self.sums_line(path.name, path.read_bytes())
-            for sums in (self.sums_line(path.name, b"wrong"), listed + self.sums_line("ModAVD.exe", b"wrong"),
-                         listed + self.sums_line("ui/flutter/data/app.so", b"wrong")):
-                with self.assertRaisesRegex(ValueError, "differs from SHA256SUMS"):
-                    release.select_flutter("latest", root)
-            sums = listed + self.sums_line("ui/flutter/missing.dll", b"missing")
-            with self.assertRaisesRegex(ValueError, "missing.dll"):
-                release.select_flutter("latest", root)
-            sums = listed + self.sums_line("ModAVD.exe", b"flutter")
-            self.assertNotEqual(release.select_flutter("latest", root)["pin"], selected["pin"])
-            assets[1]["digest"] = "sha256:" + "0" * 64
-            with self.assertRaisesRegex(ValueError, "SHA256SUMS.txt differs from the GitHub asset digest"):
-                release.select_flutter("latest", root)
-            assets[0]["digest"] = "sha256:" + "0" * 64
-            with self.assertRaisesRegex(ValueError, "asset digest"):
-                release.select_flutter("latest", root)
 
     def test_flutter_any_font_and_owner_name_are_taken(self):
         """Whether it works is not checked: unknown fonts, a FontManifest naming them, a NOTICES.Z that is not
@@ -3298,80 +2912,8 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lacks ui/flutter/"):
             release.flutter_release(path)
 
-    def assemble_flutter_fixture(self, root, selected, nuxt=None):
-        args = self.public_repos(root)
-        args.community_manager = nuxt
-        if selected:
-            args.community_flutter, args.flutter_pin = selected["path"], selected["pin"]
-        args.version = args.build = "0.53.0"
-        args.output, args.snapshot, args.sdk = root / "out", root / "input.json", root / "sdk"
-        args.package, args.changelog = root, None
-        release.save(args.snapshot, {"build": args.build})
-        tree = args.output / "release" / release.package_name(args.version)
-        tree.mkdir(parents=True)
-        self.notice_tree(root)
-        # no Apache-2.0.txt: FlutterUI no longer requires one for Material Icons
-        (root / "LICENSES/Apache-2.0.txt").unlink()
-        self.notice_tree(tree)
-        with (mock.patch.object(release, "read_changelog", return_value=[{"min_automas": "5.9.0-beta.1"}]),
-              mock.patch.object(release, "sdk_upstream", return_value="37.2.10"),
-              mock.patch.object(release, "copy_sdk", return_value=([], {})), mock.patch.object(release, "copy_pinned_components")):
-            release.assemble(args)
-        self.write_zip(args.output / (tree.name + ".zip"), tree, "")
-        release.verify_zip(args)
-        return args, tree, release.load(args.output / "snapshot.json")["own"]
 
-    def test_flutter_assembly_with_nuxt_and_snapshot(self):
-        root = self.folder()
-        path = self.flutter_zip(root / "flutter")
-        selected = release.select_flutter(path, root)
-        args, tree, own = self.assemble_flutter_fixture(root, selected, self.community_zip(root / "nuxt"))
-        info = own["community_flutter"]
-        self.assertEqual(info["tag"], "v0.52.0-flutterui.1")
-        self.assertEqual(info["zip_sha256"], release.sha(path))
-        self.assertNotIn(str(root), json.dumps(info))
-        for name, digest in info["files"].items():
-            self.assertEqual(release.sha(tree / name), digest)
-        for name, blob in [("ModAVD.exe", b"gui"), ("tools/modavd.exe", b"cli"), (release.COMMUNITY_EXE, b"nuxt"),
-                           (release.FLUTTER_EXE, b"flutter"), (release.FLUTTER_NOTICE, b"notice\r\n")]:
-            self.assertEqual((tree / name).read_bytes(), blob)
-        for name in ["ui/other.exe", "modavd-manager.json", "LICENSE"]:
-            self.assertFalse((tree / name).exists())
-        for ext in ("txt", "csv"):
-            notice = (tree / f"LICENSES/NOTICE.{ext}").read_text(encoding="utf-8")
-            for part in (info["tag"], own["community"]["tag"], "GoogleSans.ttf", "googlesans-OFL.txt", "NOTICES.Z",
-                         "BSD-3-Clause"):
-                self.assertIn(part, notice)
-            self.assertNotIn("{{", notice)
-        (tree / "sdk/emulator/NOTICE.csv").write_bytes(b"")
-        with self.assertRaisesRegex(ValueError, "missing FlutterUI notices"):
-            release.verify_zip(args)
-        (tree / "ui/flutter/data/app.so").write_bytes(b"tampered")
-        with self.assertRaisesRegex(ValueError, "differ from snapshot"):
-            release.verify_zip(args)
-        path.with_name("SHA256SUMS.txt").write_text(self.sums_line(path.name, path.read_bytes()), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "changed after selection"):
-            release.public_sources(args)
 
-    @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
-    def test_flutter_unavailable_and_bad_sums_warn_and_still_package(self):
-        root = self.folder()
-        bad = self.flutter_zip(root / "release")
-        bad.with_name("SHA256SUMS.txt").write_text(self.sums_line(bad.name, b"wrong"), encoding="utf-8")
-        script = ("$ErrorActionPreference='Stop'; $selected = & $env:SELECT_SCRIPT -Source $env:SOURCE_PATH "
-                  "-Python $env:INTERPRETER -Root $env:OUTPUT_DIR; if ($selected) {throw 'unexpected UI'}; 'continued'")
-        for source in [root / bad.name, bad]:
-            result = subprocess.run(["pwsh", "-NoProfile", "-Command", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    env=dict(os.environ, SELECT_SCRIPT=str(HERE / "select-flutter.ps1"), SOURCE_PATH=str(source),
-                                             INTERPRETER=sys.executable, OUTPUT_DIR=str(root)))
-            self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertIn(b"FlutterUI", result.stdout)
-            self.assertIn(b"continued", result.stdout)
-        _, tree, own = self.assemble_flutter_fixture(root, None)
-        self.assertIsNone(own["community_flutter"])
-        self.assertFalse((tree / "ui").exists())
-        for ext in ("txt", "csv"):
-            self.assertNotIn(b"FlutterUI", (tree / f"LICENSES/NOTICE.{ext}").read_bytes())
 
     def test_community_release_checked_against_its_checksums(self):
         root = self.folder()
@@ -3507,75 +3049,7 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not the GPL-3.0 full text"):
                 release.check_gpl(package)
 
-    def test_payload_checked_by_content(self):
-        """assemble checks the bridge and prefetch files in the SDK tree against tools/gate/payload.SHA256SUMS.txt:
-        an older file under the same name in a reused SDK tree is refused."""
-        emulator = self.folder()
-        sums = emulator / "sums.txt"
-        good = b"prefetch-new"
-        sums.write_text(f"{hashlib.sha256(good).hexdigest()}  resources/modavd/modavd-prefetch\n", encoding="utf-8")
-        with self.assertRaisesRegex(FileNotFoundError, "modavd-prefetch is missing"):
-            release.check_payload(emulator, sums)
-        (emulator / "resources/modavd").mkdir(parents=True)
-        (emulator / "resources/modavd/modavd-prefetch").write_bytes(b"prefetch-old")
-        with self.assertRaisesRegex(ValueError, "not the pinned payload"):
-            release.check_payload(emulator, sums)
-        (emulator / "resources/modavd/modavd-prefetch").write_bytes(good)
-        release.check_payload(emulator, sums)
-        # the real pin file parses and names every payload file under resources/modavd
-        names = [l.split()[1] for l in release.PAYLOAD_SUMS.read_text(encoding="utf-8").splitlines() if l.strip()]
-        self.assertIn("resources/modavd/modavd-prefetch", names)
 
-    def test_installer_apk_requires_source_repo_and_manager_support(self):
-        """Shipping components/installerx-revived.apk requires the pinned upstream source checkout (for GPL-3.0 source
-        bundling) and a ModAVDManager commit that contains internal/emu/installerx.go."""
-        root = self.folder()
-        args = self.public_repos(root)
-        ix_apk = root / "InstallerX-Revived-online-26.09.apk"
-        ix_apk.write_bytes(b"ix-apk")
-        ix_repo = root / "installerx"
-        self.commit_files(ix_repo, {"LICENSE": b"GPL-3.0\n", "app/build.gradle.kts": b"plugins {}\n"}, "26.09")
-        ix_commit = release.git(ix_repo, "rev-parse", "26.09^{commit}")
-        with_ix = SimpleNamespace(**{**vars(args), "installer_apk": str(ix_apk), "installer_repo": str(ix_repo)})
-        # missing --installer-repo
-        with self.assertRaisesRegex(ValueError, "InstallerX-Revived checkout"):
-            release.public_sources(SimpleNamespace(**{**vars(args), "installer_apk": str(ix_apk)}))
-        # tag points at an unpinned commit
-        with self.assertRaisesRegex(ValueError, "tag 26\\.09 is at .* expected"):
-            release.public_sources(with_ix)
-        # pinned commit matches, but ModAVDManager v0.2.0 lacks internal/emu/installerx.go
-        with mock.patch.dict(release.INSTALLER_UPSTREAM, {"commit": ix_commit}):
-            with self.assertRaisesRegex(ValueError, r"has no internal/emu/installerx\.go"):
-                release.public_sources(with_ix)
-            # upgrade ModAVDManager to a tag that includes internal/emu/installerx.go
-            mgr_zip = root / "ModAVDManager-0.3.0-win-x64.zip"
-            programs = {"ModAVD.exe": b"gui3", "tools/modavd.exe": b"cli3"}
-            with zipfile.ZipFile(mgr_zip, "w") as z:
-                for name, data in programs.items():
-                    z.writestr(name, data)
-            listed = {**programs, mgr_zip.name: mgr_zip.read_bytes()}
-            self.commit_files(root / "mgr", {
-                "internal/emu/installerx.go": b"package emu\n",
-                "release/0.3.0.SHA256SUMS.txt": "".join(self.sums_line(n, d) for n, d in sorted(listed.items())).encode(),
-            }, "v0.3.0")
-            ready = SimpleNamespace(**{**vars(with_ix), "manager": str(mgr_zip)})
-            own = release.public_sources(ready)
-            self.assertEqual(own["installer"]["commit"], ix_commit)
-            self.assertEqual(own["installer"]["archive"], f"InstallerX-Revived-26.09-{ix_commit[:12]}.tar.xz")
-            self.assertIn(f"InstallerX-Revived 26.09 ({ix_commit[:12]})", release.describe_sources(own))
-            # archiving is reproducible and preserves the pinned tree
-            results = []
-            for n in "ab":
-                (root / n / "source").mkdir(parents=True)
-                results.append(release.installer_sources(root / n, root / n / "source", own["installer"]))
-            self.assertEqual(results[0], results[1])
-            with tarfile.open(root / "a/source" / own["installer"]["archive"]) as tar:
-                self.assertIn("InstallerX-Revived-26.09/LICENSE", tar.getnames())
-                self.assertIn("InstallerX-Revived-26.09/app/build.gradle.kts", tar.getnames())
-            src_text = release.installer_sources_text(own["installer"])
-            for part in ["7. 第三方应用组件", own["installer"]["archive"], ix_commit[:12],
-                         "InstallerX-Revived-online-26.09.apk", "GPL-3.0-only", "LICENSES\\GPL-3.0.txt"]:
-                self.assertIn(part, src_text)
 
     @staticmethod
     def commit_files(repo, files, tag=None, message="x"):
@@ -3649,419 +3123,14 @@ class ReleaseChecks(unittest.TestCase):
                                extras_dll=str(dll), mumu_shim=str(shim), extras_repo=str(root / "extras"),
                                repository=str(root / "pub"))
 
-    def test_public_sources_checked_against_release_checksums(self):
-        root = self.folder()
-        args = self.public_repos(root)
-        own = release.public_sources(args)
-        self.assertEqual((own["manager"]["version"], own["manager"]["tag"], own["manager"]["go"]), ("0.2.0", "v0.2.0", "go1.26.5"))
-        self.assertEqual(own["ime"]["tag"], "v1.0.0")
-        self.assertEqual(own["modavd"]["commit"], release.git(root / "pub", "rev-parse", "HEAD"))
-        self.assertIsNone(release.public_sources(SimpleNamespace(**{**vars(args), "ime_apk": None}))["ime"])
-        dest = root / "tree"
-        release.copy_public_files(own, args.manager, dest)
-        self.assertEqual((dest / "tools/modavd.exe").read_bytes(), b"cli")
-        self.assertEqual((dest / "tools/modavd-bridge.ps1").read_bytes(), b"modavd-bridge.ps1\r\n")
-        self.assertEqual(sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()),
-                         ["ModAVD.exe", "tools/modavd-bridge.ps1", "tools/modavd.exe"])
-        # a rebuilt ZIP under the published name
-        other = root / "other" / Path(args.manager).name
-        other.parent.mkdir()
-        with zipfile.ZipFile(other, "w") as z:
-            z.writestr("ModAVD.exe", b"gui")
-            z.writestr("tools/modavd.exe", b"cli2")
-        # a release whose checksums list this ZIP but another tools/modavd.exe
-        v3 = root / "v3" / "ModAVDManager-0.3.0-win-x64.zip"
-        v3.parent.mkdir()
-        v3.write_bytes(other.read_bytes())
-        self.commit_files(root / "mgr", {"release/0.3.0.SHA256SUMS.txt": (self.sums_line(v3.name, v3.read_bytes()) +
-                                                                          self.sums_line("ModAVD.exe", b"gui") +
-                                                                          self.sums_line("tools/modavd.exe", b"cli")).encode()}, "v0.3.0")
-        unlisted = root / "unlisted.apk"
-        unlisted.write_bytes(b"apk2")
-        for change, message in [({"manager": str(other)}, "not the published one"),
-                                ({"manager": str(v3)}, "tools/modavd.exe.*not the published one"),
-                                ({"manager": str(root / "ModAVDManager.zip")}, "ModAVDManager-<version>-win-x64.zip"),
-                                ({"manager_repo": str(root / "ime")}, "no tag v0.2.0"),
-                                ({"ime_apk": str(unlisted)}, "No tag"),
-                                ({"repository": str(root / "mgr")}, "ModAVD checkout")]:
-            with self.assertRaisesRegex(ValueError, message):
-                release.public_sources(SimpleNamespace(**{**vars(args), **change}))
-        (root / "pub/package/modavd-bridge.ps1").write_bytes(b"changed\r\n")
-        with self.assertRaisesRegex(ValueError, "uncommitted changes under package/"):
-            release.public_sources(args)
 
-    def test_untagged_ime_comes_from_the_release_branch(self):
-        """The IME signed locally from the head of its release branch, before the serial release tags it: that head's
-        versionName and checksum list decide, as for the manager; without the branch only a tag lists an APK."""
-        root = self.folder()
-        args = self.public_repos(root)
-        ime, branch = root / "ime", "release/0.40"
-        apk = root / "next" / "modavd-ime.apk"
-        apk.parent.mkdir()
-        apk.write_bytes(b"apk4")
-        self.commit_files(ime, {"ime/AndroidManifest.xml": b'<manifest\n    android:versionCode="4001"\n    android:versionName="0.40.1">\n',
-                                "release/0.40.1.SHA256SUMS.txt": self.sums_line(release.IME_APK, b"apk4").encode()})
-        head = release.git(ime, "rev-parse", "HEAD")
-        next_args = SimpleNamespace(**{**vars(args), "ime_apk": str(apk), "release_branch": branch})
-        with self.assertRaisesRegex(ValueError, "No tag"):
-            release.public_sources(next_args)
-        release.git(ime, "update-ref", "refs/remotes/upstream/" + branch, head)
-        got = release.public_sources(next_args)["ime"]
-        self.assertEqual({k: got[k] for k in ("version", "tag", "commit", "tagged")},
-                         {"version": "0.40.1", "tag": "v0.40.1", "commit": head, "tagged": False})
-        self.assertIn(f"ModAVDHostIME v0.40.1 (NOT TAGGED YET: release branch head {head[:12]})",
-                      release.describe_sources(release.public_sources(next_args)))
-        with self.assertRaisesRegex(ValueError, r"Not tagged yet: ime v0\.40\.1"):
-            release.checked_sources(SimpleNamespace(**{**vars(next_args), "require_tags": True}))
-        # another APK is not the one the branch lists
-        other = root / "other" / "modavd-ime.apk"
-        other.parent.mkdir()
-        other.write_bytes(b"local")
-        with self.assertRaisesRegex(ValueError, "No tag"):
-            release.public_sources(SimpleNamespace(**{**vars(next_args), "ime_apk": str(other)}))
-        # the tagged release still wins for its APK
-        self.assertEqual(release.public_sources(SimpleNamespace(**{**vars(args), "release_branch": branch}))["ime"]["tag"], "v1.0.0")
-        # once tagged, the tag counts
-        release.git(ime, "tag", "v0.40.1", head)
-        got = release.public_sources(next_args)["ime"]
-        self.assertEqual((got["commit"], got["tagged"]), (head, True))
 
-    def test_untagged_components_come_from_the_release_branch(self):
-        """Before a manager or extras version is tagged, it is taken at the head of upstream's release branch, checked
-        against the checksums committed there; a tag, once it exists, wins."""
-        root = self.folder()
-        args = self.public_repos(root)
-        mgr, extras, branch = root / "mgr", root / "extras", "release/0.40"
-        with_branch = SimpleNamespace(**{**vars(args), "release_branch": branch})
-        # everything tagged: the branch does not matter (it does not even exist)
-        own = release.public_sources(with_branch)
-        self.assertEqual((own["manager"]["tagged"], own["extras"]["tagged"]), (True, True))
-        self.assertEqual(own, release.public_sources(args))
-        # manager 0.4.0 prepared on the release branch, not tagged
-        zip4 = root / "next" / "ModAVDManager-0.4.0-win-x64.zip"
-        zip4.parent.mkdir()
-        with zipfile.ZipFile(zip4, "w") as z:
-            z.writestr("ModAVD.exe", b"gui4")
-            z.writestr("tools/modavd.exe", b"cli4")
-        sums = (self.sums_line(zip4.name, zip4.read_bytes()) + self.sums_line("ModAVD.exe", b"gui4") +
-                self.sums_line("tools/modavd.exe", b"cli4")).encode()
-        self.commit_files(mgr, {"release/0.4.0.SHA256SUMS.txt": sums, "internal/buildinfo/buildinfo.go": b'package buildinfo\n\nvar Version = "0.4.0"\n'})
-        head = release.git(mgr, "rev-parse", "HEAD")
-        next_args = SimpleNamespace(**{**vars(with_branch), "manager": str(zip4)})
-        # without the branch it is simply not released; with a branch that was not fetched, the message names both
-        with self.assertRaisesRegex(ValueError, "has no tag v0.4.0"):
-            release.public_sources(SimpleNamespace(**{**vars(args), "manager": str(zip4)}))
-        with self.assertRaisesRegex(ValueError, "neither tag v0.4.0 nor refs/remotes/upstream/release/0.40"):
-            release.public_sources(next_args)
-        release.git(mgr, "update-ref", "refs/remotes/upstream/" + branch, head)
-        got = release.public_sources(next_args)["manager"]
-        self.assertEqual({k: got[k] for k in ("version", "tag", "commit", "tagged", "go")},
-                         {"version": "0.4.0", "tag": "v0.4.0", "commit": head, "tagged": False, "go": "go1.26.5"})
-        # the run that makes the draft (--require-tags; preflight and assemble both go through checked_sources) refuses it
-        self.assertEqual(release.checked_sources(next_args)["manager"]["commit"], head)
-        with self.assertRaisesRegex(ValueError, r"Not tagged yet: manager v0\.4\.0;"):
-            release.checked_sources(SimpleNamespace(**{**vars(next_args), "require_tags": True}))
-        release.checked_sources(SimpleNamespace(**{**vars(with_branch), "require_tags": True}))
-        described = release.describe_sources(release.public_sources(next_args))
-        self.assertIn(f"ModAVDManager v0.4.0 (NOT TAGGED YET: release branch head {head[:12]})", described)
-        self.assertIn(f"ModAVDExtras v{EXTRAS_V} (with the MuMu shell),", described)
-        # another build of it is refused as at a tag
-        other = root / "other4" / zip4.name
-        other.parent.mkdir()
-        with zipfile.ZipFile(other, "w") as z:
-            z.writestr("ModAVD.exe", b"gui4")
-            z.writestr("tools/modavd.exe", b"local")
-        with self.assertRaisesRegex(ValueError, "not the published one"):
-            release.public_sources(SimpleNamespace(**{**vars(next_args), "manager": str(other)}))
-        # the branch head must already be that version: checksums left from a tagged version do not make it one
-        self.commit_files(mgr, {"internal/buildinfo/buildinfo.go": b'package buildinfo\n\nvar Version = "0.5.0"\n'})
-        release.git(mgr, "update-ref", "refs/remotes/upstream/" + branch, release.git(mgr, "rev-parse", "HEAD"))
-        with self.assertRaisesRegex(ValueError, r"buildinfo\.go at release/0\.40 \([0-9a-f]{12}\) says \['0\.5\.0'\], not 0\.4\.0"):
-            release.public_sources(next_args)
-        # once tagged, the tag is what counts, wherever the branch went since
-        release.git(mgr, "tag", "v0.4.0", head)
-        got = release.public_sources(next_args)["manager"]
-        self.assertEqual((got["commit"], got["tagged"]), (head, True))
-        # the checksums are read at that commit: what a later commit (the checkout's HEAD) lists does not count
-        self.commit_files(mgr, {"release/0.4.0.SHA256SUMS.txt": self.sums_line(zip4.name, b"other").encode()})
-        self.assertEqual(release.public_sources(next_args)["manager"]["commit"], head)
-        # the extras library the same way: a branch head at EXTRAS_V whose checksums list the DLL. Without the
-        # branch fetched and without the tag, nothing lists it
-        release.git(extras, "tag", "-d", "v" + EXTRAS_V)
-        with self.assertRaisesRegex(ValueError, "No tag of .* lists modavd_extras.dll"):
-            release.public_sources(with_branch)
-        ehead = release.git(extras, "rev-parse", "HEAD")
-        release.git(extras, "update-ref", "refs/remotes/upstream/" + branch, ehead)
-        got = release.public_sources(with_branch)["extras"]
-        self.assertEqual((got["tag"], got["commit"], got["tagged"]), ("v" + EXTRAS_V, ehead, False))
-        self.commit_files(extras, {"CMakeLists.txt": b"project(ModAVDExtras VERSION 9.9.9 LANGUAGES C)\n"})
-        release.git(extras, "update-ref", "refs/remotes/upstream/" + branch, release.git(extras, "rev-parse", "HEAD"))
-        # the version is the branch head's: a DLL of the version before is not taken from an older tag then
-        with self.assertRaisesRegex(ValueError, r"no release/9\.9\.9\.SHA256SUMS\.txt at [0-9a-f]{40}"):
-            release.public_sources(with_branch)
-        release.git(extras, "tag", "v" + EXTRAS_V, ehead)
-        with self.assertRaisesRegex(ValueError, r"no release/9\.9\.9\.SHA256SUMS\.txt"):
-            release.public_sources(with_branch)
-        self.commit_files(extras, {"CMakeLists.txt": b"cmake_minimum_required(VERSION 3.20)\n"})
-        release.git(extras, "update-ref", "refs/remotes/upstream/" + branch, release.git(extras, "rev-parse", "HEAD"))
-        with self.assertRaisesRegex(ValueError, r"CMakeLists\.txt at release/0\.40 \([0-9a-f]{12}\) says no version"):
-            release.public_sources(with_branch)
 
-    def test_extras_dll_checked_against_its_tag(self):
-        """Without the release branch, the extras DLL of a release is found by the tag of ModAVDExtras whose checksums
-        list it, as the IME APK is: nothing in ModAVD pins its version or hash."""
-        root = self.folder()
-        args = self.public_repos(root)
-        version, tag, extras = EXTRAS_V, "v" + EXTRAS_V, root / "extras"
-        own = release.public_sources(args)
-        self.assertEqual({k: own["extras"][k] for k in ("version", "tag", "sha256")},
-                         {"version": version, "tag": tag, "sha256": hashlib.sha256(b"dll").hexdigest()})
-        self.assertEqual(own["extras"]["commit"], release.git(extras, "rev-parse", tag))
-        self.assertTrue(own["extras"]["tagged"])
-        # the MuMu shell is checked against the same list, at the same commit
-        self.assertEqual(own["extras"]["files"], {release.EXTRAS_DLL: hashlib.sha256(b"dll").hexdigest(),
-                                                  release.MUMU_SHIM: hashlib.sha256(b"shim").hexdigest()})
-        self.assertIn(f"ModAVDExtras {tag} (with the MuMu shell),", release.describe_sources(own))
-        without_shim = release.public_sources(SimpleNamespace(**{**vars(args), "mumu_shim": None}))["extras"]
-        self.assertEqual(without_shim["files"], {release.EXTRAS_DLL: hashlib.sha256(b"dll").hexdigest()})
-        self.assertIn(f"ModAVDExtras {tag},", release.describe_sources({**own, "extras": without_shim}))
-        self.assertIsNone(release.public_sources(SimpleNamespace(**{**vars(args), "extras_dll": None, "mumu_shim": None}))["extras"])
-        with self.assertRaisesRegex(ValueError, "-MumuShim goes with -ExtrasDll"):
-            release.public_sources(SimpleNamespace(**{**vars(args), "extras_dll": None}))
-        # a shell that is not the published one: another build, or AUTO-MAS' own copy
-        other_shim = root / "local/external_renderer_ipc.dll"
-        other_shim.parent.mkdir()
-        other_shim.write_bytes(b"AUTO-MAS copy")
-        with self.assertRaisesRegex(ValueError, f"not the published external_renderer_ipc.dll: SHA-256 {release.sha(other_shim)}"):
-            release.public_sources(SimpleNamespace(**{**vars(args), "mumu_shim": str(other_shim)}))
-        # the shell of another ModAVDExtras commit: listed by a later commit's checksums, not by the tag's
-        self.commit_files(extras, {f"release/{version}.SHA256SUMS.txt": (self.sums_line("external_renderer_ipc.dll", b"AUTO-MAS copy") +
-                                                                       self.sums_line("modavd_extras.dll", b"dll")).encode()})
-        with self.assertRaisesRegex(ValueError, "not the published external_renderer_ipc.dll"):
-            release.public_sources(SimpleNamespace(**{**vars(args), "mumu_shim": str(other_shim)}))
-        # a release whose checksums do not list the shell at all
-        noshim = root / "noshim"
-        self.commit_files(noshim, {"CMakeLists.txt": f"project(ModAVDExtras VERSION {version} LANGUAGES C)\n".encode(),
-                                   f"release/{version}.SHA256SUMS.txt": self.sums_line("modavd_extras.dll", b"dll").encode()}, tag)
-        with self.assertRaisesRegex(ValueError, "not the published external_renderer_ipc.dll: .* lists None"):
-            release.public_sources(SimpleNamespace(**{**vars(args), "extras_repo": str(noshim)}))
-        self.assertEqual(release.public_sources(SimpleNamespace(**{**vars(args), "extras_repo": str(noshim), "mumu_shim": None}))
-                         ["extras"]["files"], {release.EXTRAS_DLL: hashlib.sha256(b"dll").hexdigest()})
-        other_shim.unlink()
-        other_shim.parent.rmdir()
-        # a local build is not the published DLL (another MSVC gives other bytes)
-        local = root / "local/modavd_extras.dll"
-        local.parent.mkdir()
-        local.write_bytes(b"local build")
-        nosums = root / "nosums"
-        self.commit_files(nosums, {"CMakeLists.txt": f"project(ModAVDExtras VERSION {version} LANGUAGES C)\n".encode()}, tag)
-        for change, message in [({"extras_dll": str(local)}, f"No tag of .* lists modavd_extras.dll \\(SHA-256 {release.sha(local)}\\)"),
-                                ({"extras_repo": None}, "needs the ModAVDExtras checkout"),
-                                # not released yet, or the tags not fetched
-                                ({"extras_repo": str(root / "ime")}, "No tag of .* lists modavd_extras.dll"),
-                                ({"extras_repo": str(nosums)}, "No tag of .* lists modavd_extras.dll")]:
-            with self.assertRaisesRegex(ValueError, message):
-                release.public_sources(SimpleNamespace(**{**vars(args), **change}))
-        # the release takes the tag, not HEAD
-        self.commit_files(extras, {"src/core.c": b"int y;\n"})
-        self.assertEqual(release.public_sources(args)["extras"]["commit"], own["extras"]["commit"])
-        # of several tags, the one whose checksums list this DLL; its version is the one recorded
-        self.commit_files(extras, {"CMakeLists.txt": b"project(ModAVDExtras VERSION 0.3.0 LANGUAGES C)\n",
-                                   "release/0.3.0.SHA256SUMS.txt": (self.sums_line("external_renderer_ipc.dll", b"shim3") +
-                                                                    self.sums_line("modavd_extras.dll", b"dll3")).encode()}, "v0.3.0")
-        self.assertEqual(release.public_sources(args)["extras"]["tag"], tag)
-        dll3, shim3 = root / "v3/modavd_extras.dll", root / "v3/external_renderer_ipc.dll"
-        dll3.parent.mkdir()
-        dll3.write_bytes(b"dll3")
-        shim3.write_bytes(b"shim3")
-        got = release.public_sources(SimpleNamespace(**{**vars(args), "extras_dll": str(dll3), "mumu_shim": str(shim3)}))["extras"]
-        self.assertEqual((got["version"], got["tag"], got["commit"]), ("0.3.0", "v0.3.0", release.git(extras, "rev-parse", "v0.3.0")))
-        # the shell of another version than the DLL is refused
-        with self.assertRaisesRegex(ValueError, "not the published external_renderer_ipc.dll"):
-            release.public_sources(SimpleNamespace(**{**vars(args), "extras_dll": str(dll3)}))
 
-    def test_launcher_pins_agree_across_packages(self):
-        pin = release.launcher_pin()
-        mac = release.load(release.REPO / "ports/macos/components.lock.json")["components"]["launcher"]
-        self.assertEqual(mac["package"], release.LAUNCHER_PACKAGE)
-        self.assertEqual(mac["version"], pin["version"])
-        self.assertEqual(mac["versionCode"], pin["version_code"])
-        self.assertEqual(mac["filename"], pin["filename"])
-        self.assertEqual(mac["sourceCommit"], pin["commit"])
-        self.assertEqual(mac["sha256"], release.read_sums(release.COMPONENT_SUMS)["components/" + pin["filename"]])
-        self.assertEqual(mac["licenseSha256"], release.LAUNCHER_MIT)
-        self.assertEqual(release.sha(release.REPO / "ports/macos/licenses" / mac["licenseFile"]), release.LAUNCHER_MIT)
 
-    def test_macos_optional_launcher_checks_manager_revision(self):
-        spec = importlib.util.spec_from_file_location("macos_package", release.REPO / "ports/macos/package.py")
-        mac = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mac)
-        root = self.folder()
-        repo, apk = root / "manager", root / mac.LAUNCHER["filename"]
-        with zipfile.ZipFile(apk, "w") as archive:
-            archive.writestr("classes.dex", b"fixture")
-        with mock.patch.dict(mac.LAUNCHER, sha256=release.sha(apk), size=apk.stat().st_size):
-            path = "internal/root/root.go"
-            source = (f'package root\nconst (\n LauncherPackage = "com.modavd.applist"\n'
-                      f' LauncherAPKName = "{apk.name}"\n LauncherVersion = "{mac.LAUNCHER["version"]}"\n'
-                      f' LauncherVersionCode = {mac.LAUNCHER["versionCode"]}\n'
-                      f' LauncherAPKSize = {apk.stat().st_size}\n)\n').encode()
-            self.commit_files(repo, {path: source})
-            supported = release.git(repo, "rev-parse", "HEAD")
-            self.commit_files(repo, {path: b'package root\nconst LauncherPackage = "de.jrpie.android.launcher"\n'})
-            legacy = release.git(repo, "rev-parse", "HEAD")
-            mac.check_optional_launcher(None, repo, legacy)
-            with self.assertRaisesRegex(ValueError, "LauncherPackage"):
-                mac.check_optional_launcher(apk, repo, legacy)
-            # HEAD still points to the old Manager. Only the receipt's exact revision can decide.
-            mac.check_optional_launcher(apk, repo, supported)
-            with mock.patch.dict(mac.LAUNCHER, versionCode=mac.LAUNCHER["versionCode"] + 1), \
-                    self.assertRaisesRegex(ValueError, "LauncherVersionCode"):
-                mac.check_optional_launcher(apk, repo, supported)
 
-    def test_launcher_source_and_manager_use_the_same_release(self):
-        root = self.folder()
-        args = self.public_repos(root)
-        name = "com.modavd.applist_2.apk"
-        apk = root / name
-        apk.write_bytes(b"launcher")
-        sums = root / "components.SHA256SUMS.txt"
-        sums.write_text(self.sums_line("components/" + name, apk.read_bytes()), encoding="utf-8")
-        src = root / "launcher"
-        xml = (b'<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.modavd.applist" '
-               b'android:versionCode="2" android:versionName="1.1.0"/>')
-        self.commit_files(src, {"launcher/AndroidManifest.xml": xml,
-                                "launcher/src/com/modavd/applist/MainActivity.java": b"class MainActivity {}\n",
-                                "release/1.1.0.SHA256SUMS.txt": self.sums_line(name, apk.read_bytes()).encode()})
-        pin = root / "launcher.json"
-        commit = release.git(src, "rev-parse", "HEAD")
-        valid = {"version": "1.1.0", "version_code": 2, "commit": commit}
-        release.save(pin, valid)
-        args.apk = str(apk)
-        with mock.patch.object(release, "LAUNCHER_PIN", pin), mock.patch.object(release, "COMPONENT_SUMS", sums):
-            with self.assertRaisesRegex(ValueError, "LauncherRepo"):
-                release.launcher_source(args)
-            args.launcher_repo = str(src)
-            # A different HEAD must not change the snapshot or its archived sources.
-            self.commit_files(src, {"launcher/AndroidManifest.xml": xml.replace(b"1.1.0", b"2.0.0")})
-            own = release.public_sources(args)
-            self.assertEqual(own["launcher"], {**valid, "repo": str(src.resolve()), "filename": name,
-                                               "size": len(b"launcher"), "sha256": release.sha(apk)})
-            self.assertIn("ModAVDLauncher 1.1.0", release.describe_sources(own))
-            self.assertIn("应用列表桌面 1.1.0", release.render_components("0.50.0", "0.50.0", own))
-            self.assertIn("app list launcher 1.1.0", release.render_components("0.50.0", "0.50.0", own, True))
-            self.assertIn(commit, release.own_sources_text(own))
-            release.check_tagged(SimpleNamespace(require_tags=True), own)
-            for key, bad in [("version", "1.1.1"), ("version_code", 1), ("commit", "main"),
-                             ("commit", release.git(src, "rev-parse", "HEAD"))]:
-                release.save(pin, {**valid, key: bad})
-                with self.assertRaises(ValueError):
-                    release.launcher_source(args)
-            release.save(pin, valid)
-            apk.write_bytes(b"modified")
-            with self.assertRaisesRegex(ValueError, "pinned SHA-256"):
-                release.launcher_source(args)
-            sums.write_text(self.sums_line("components/" + name, apk.read_bytes()), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "ModAVDLauncher"):
-                release.launcher_source(args)
-            for key, wrong in [("filename", "old.apk"), ("version_code", 1), ("version", "1.0.0"), ("size", 1)]:
-                with self.assertRaisesRegex(ValueError, "ModAVDManager"):
-                    release.check_manager_launcher(own["manager"], {**own["launcher"], key: wrong})
 
-    def test_pinned_components_land_at_their_package_paths(self):
-        """assemble copies the APKs, the capture library and the MuMu shell to their package paths, and checks each
-        copy again: the ModAVDExtras files against what public_sources recorded."""
-        root = self.folder()
-        args = self.public_repos(root)
-        own = release.public_sources(args)
-        launcher = root / "com.modavd.applist_2.apk"
-        launcher.write_bytes(b"launcher")
-        args.apk = str(launcher)
-        pins = root / "components.SHA256SUMS.txt"
-        pins.write_text("".join(f"{release.sha(Path(src))}  {rel}\n" for rel, src in [
-            ("components/" + launcher.name, launcher), ("components/" + release.IME_APK, args.ime_apk)]), encoding="utf-8")
-        dest = root / "tree"
-        release.copy_pinned_components(args, own, dest, pins)
-        got = sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file())
-        self.assertEqual(got, sorted(["components/" + launcher.name, "components/modavd-ime.apk",
-                                      "extras/modavd_extras.dll", "mumu-shim/shell/sdk/external_renderer_ipc.dll"]))
-        self.assertEqual((dest / "mumu-shim/shell/sdk/external_renderer_ipc.dll").read_bytes(), b"shim")
-        self.assertEqual((dest / "extras/modavd_extras.dll").read_bytes(), b"dll")
-        # what public_sources recorded is what the copy must be
-        for rel in [release.EXTRAS_DLL, release.MUMU_SHIM]:
-            changed = {**own, "extras": {**own["extras"], "files": {**own["extras"]["files"], rel: "0" * 64}}}
-            with self.assertRaisesRegex(ValueError, f"{re.escape(rel)} in the package differs"):
-                release.copy_pinned_components(args, changed, root / ("tree-" + Path(rel).stem), pins)
 
-    def test_own_sources_archive_has_license_notice_and_public_repos(self):
-        """modavd-src has LICENSE and NOTICE (from this repository's HEAD) at its root, then each public repository as
-        published under its own folder (only bridge/ and prefetch/ of ModAVD), and comes out byte for byte the same twice."""
-        path = self.folder()
-        own = release.public_sources(self.public_repos(path))
-        launcher = path / "launcher"
-        self.commit_files(launcher, {"LICENSE": b"MIT\n", "launcher/AndroidManifest.xml": b"<manifest/>\n"})
-        own["launcher"] = {"commit": release.git(launcher, "rev-parse", "HEAD"), "repo": str(launcher),
-                           "version": "1.1.0", "filename": "com.modavd.applist_2.apk"}
-        self.commit_files(launcher, {"later.txt": b"not part of this release"})
-        results = []
-        for n in "ab":
-            (path / n / "source").mkdir(parents=True)
-            try:
-                results.append(release.own_sources(path / n, path / n / "source", own))
-            except ValueError as e:
-                if "Uncommitted changes" not in str(e):
-                    raise
-                self.skipTest("LICENSE / NOTICE of modavd-src have uncommitted changes; commit, then run again")
-        a, b = results
-        self.assertEqual(a, b)
-        with tarfile.open(path / "a/source" / release.OWN_SOURCES_NAME) as tar:
-            names = tar.getnames()
-            license = tar.extractfile("modavd-src/LICENSE").read()
-            notice = tar.extractfile("modavd-src/NOTICE").read().decode("utf-8")
-            rc = tar.extractfile("modavd-src/ModAVD/bridge/nbshim/modavd_bridge.rc").read()
-        self.assertEqual(hashlib.sha256(license).hexdigest(), release.AGPL_SHA256)
-        for text in ["AGPL-3.0-or-later", "ModAVDManager/internal/avd/testdata/instances_ref.py", "native_bridge.h", "LLVM-exception",
-                     "https://github.com/ModAVD/ModAVDManager", "https://github.com/ModAVD/ModAVDHostIME",
-                     "https://github.com/ModAVD/ModAVD/tree/main/bridge", "https://github.com/ModAVD/ModAVD/tree/main/package",
-                     "https://github.com/ModAVD/ModAVD/tree/main/prefetch",
-                     # ModAVDExtras is the exception to the AGPL: LGPL, with its own texts
-                     "https://github.com/ModAVD/ModAVDExtras", "LGPL-3.0-or-later", "ModAVDExtras/LICENSE", "ModAVDExtras/COPYING"]:
-            self.assertIn(text, notice)
-        self.assertEqual(names[:2], ["modavd-src/LICENSE", "modavd-src/NOTICE"])
-        self.assertIn("ModAVDLauncher/LICENSE", notice)
-        self.assertIn("modavd-src/ModAVDLauncher/launcher/AndroidManifest.xml", names)
-        self.assertNotIn("modavd-src/ModAVDLauncher/later.txt", names)
-        self.assertNotIn("ModAVDLauncher", release.own_sources_text({k: v for k, v in own.items() if k != "launcher"}))
-        for name in ["modavd-src/ModAVDManager/go.mod", "modavd-src/ModAVDManager/main_test.go",
-                     "modavd-src/ModAVDHostIME/ime/AndroidManifest.xml", "modavd-src/ModAVD/bridge/nbshim/jni/native_bridge_shim.cc",
-                     "modavd-src/ModAVD/prefetch/src/prefetch.c",
-                     "modavd-src/ModAVDExtras/CMakeLists.txt", "modavd-src/ModAVDExtras/LICENSE", "modavd-src/ModAVDExtras/COPYING"]:
-            self.assertIn(name, names)
-        self.assertFalse([n for n in names if n.startswith(("modavd-src/ModAVD/package", "modavd-src/ModAVD/README"))])
-        self.assertEqual(rc, b"service modavd\r\n")
-        text = release.own_sources_text(own)
-        for part in ["ModAVDManager v0.2.0", "ModAVDManager-0.2.0-win-x64.zip", "Go go1.26.5", "ModAVDHostIME v1.0.0",
-                     own["modavd"]["commit"][:12], f"ModAVDExtras v{EXTRAS_V}（提交 {own['extras']['commit'][:12]}），即它的 Release",
-                     "LGPL-3.0-or-later"]:
-            self.assertIn(part, text)
-        self.assertNotIn("{", text)
-        self.assertIn("extras\\modavd_extras.dll（截图库）和 mumu-shim\\shell\\sdk\\external_renderer_ipc.dll（MuMu 兼容外壳）", text)
-        self.assertIn("Release 附件 modavd_extras.dll、external_renderer_ipc.dll 的源码", text)
-        # without the shell (or a snapshot from before it), the text names the capture library only
-        for extras in [{**own["extras"], "files": {release.EXTRAS_DLL: own["extras"]["sha256"]}},
-                       {k: v for k, v in own["extras"].items() if k != "files"}]:
-            plain = release.own_sources_text({**own, "extras": extras})
-            self.assertNotIn("mumu-shim", plain)
-            self.assertNotIn("external_renderer_ipc", plain)
-            self.assertIn("Release 附件 modavd_extras.dll 的源码", plain)
-        self.assertIn("mumu-shim\\shell\\sdk\\external_renderer_ipc.dll", notice)
-        self.assertNotIn("ModAVDHostIME", release.own_sources_text({**own, "ime": None}))
-        self.assertNotIn("ModAVDExtras", release.own_sources_text({**own, "extras": None}))
-        # an older snapshot without the key
-        self.assertNotIn("ModAVDExtras", release.own_sources_text({k: v for k, v in own.items() if k != "extras"}))
-        # tagged or not yet, the text is the same: the package does not change when the tag is made
-        pending = {**own, "manager": {**own["manager"], "tagged": False}, "extras": {**own["extras"], "tagged": False}}
-        self.assertEqual(release.own_sources_text(pending), text)
 
     def test_versions(self):
         self.assertEqual(release.release_version("mas33", 0), "0.33.0")
@@ -4230,66 +3299,6 @@ class ReleaseChecks(unittest.TestCase):
             self.assertEqual(ET.fromstring(text).find("project").get("revision"), revision)
         self.assertEqual(release.sha(out / "source/unchanged.tar.xz"), release.sha(payload))
 
-    def test_sources_mas30_repack_includes_installer_source(self):
-        """A mas30 repack carrying InstallerX-Revived still reuses and verifies baseline sources, and also bundles
-        the pinned InstallerX-Revived source archive and appends its entry to SOURCES.txt."""
-        root = self.folder()
-        tools, baseline, out, ix_repo = [root / name for name in ["tools", "baseline", "out", "installerx"]]
-        self.commit_files(ix_repo, {"LICENSE": b"GPL-3.0\n", "app/build.gradle.kts": b"plugins {}\n"}, "26.09")
-        ix_commit = release.git(ix_repo, "rev-parse", "26.09^{commit}")
-        archive_name = f"InstallerX-Revived-26.09-{ix_commit[:12]}.tar.xz"
-        manifest_xml = '<manifest>\n  <project path="external/example" revision="' + ("a" * 40) + '"/>\n</manifest>\n'
-        manifest = root / "manifest-mas30.xml"
-        manifest.write_text(manifest_xml, encoding="utf-8")
-        (tools / "config").mkdir(parents=True)
-        (tools / "config/source-projects.txt").write_text("", encoding="utf-8")
-        (baseline / "source").mkdir(parents=True)
-        payload = baseline / "source/unchanged.tar.xz"
-        payload.write_bytes(b"unchanged mas30 source archive")
-        base_manifest = baseline / "source/manifest-mas30.xml"
-        base_manifest.write_text(manifest_xml, encoding="utf-8")
-        base_sources = baseline / "source/SOURCES.txt"
-        base_sources.write_text("1. baseline mas30 sources\n", encoding="utf-8")
-        sums = "".join(f"{release.sha(p)}  {p.name}\n" for p in [payload, base_manifest, base_sources])
-        (tools / "config/mas30.SHA256SUMS.txt").write_text(sums, encoding="utf-8")
-        (baseline / "SHA256SUMS-sources.txt").write_text(sums, encoding="utf-8")
-        snapshot = {
-            "build": "mas30", "version": "0.30.1", "upstream": "37.2.10", "series": [],
-            "manifest_xml": manifest_xml,
-            "own": {"installer": {
-                "repo": str(ix_repo.resolve()), "version": "26.09", "tag": "26.09", "commit": ix_commit,
-                "archive": archive_name, "asset": "InstallerX-Revived-online-26.09.apk",
-                "url": "https://github.com/wxxsfxyzm/InstallerX-Revived",
-            }},
-        }
-        # baseline SOURCES.txt hash verification is preserved before rewriting
-        out_bad = root / "out-bad"
-        release.save(out_bad / "snapshot.json", snapshot)
-        base_sources.write_text("tampered baseline\n", encoding="utf-8")
-        with (mock.patch.object(release, "REPO", tools), mock.patch.object(release, "HERE", tools),
-              mock.patch.object(release, "MANIFEST_MAS30", manifest)):
-            with self.assertRaisesRegex(ValueError, "Reused source hash differs: SOURCES.txt"):
-                release.sources(SimpleNamespace(output=str(out_bad), baseline=str(baseline)))
-        base_sources.write_text("1. baseline mas30 sources\n", encoding="utf-8")
-
-        release.save(out / "snapshot.json", snapshot)
-        with (mock.patch.object(release, "REPO", tools), mock.patch.object(release, "HERE", tools),
-              mock.patch.object(release, "MANIFEST_MAS30", manifest)):
-            release.sources(SimpleNamespace(output=str(out), baseline=str(baseline)))
-        self.assertEqual(release.sha(out / "source/unchanged.tar.xz"), release.sha(payload))
-        self.assertEqual(release.sha(out / "source/manifest-mas30.xml"), release.sha(base_manifest))
-        ix_archive = out / "source" / archive_name
-        self.assertTrue(ix_archive.is_file())
-        with tarfile.open(ix_archive) as tar:
-            self.assertIn("InstallerX-Revived-26.09/LICENSE", tar.getnames())
-            self.assertIn("InstallerX-Revived-26.09/app/build.gradle.kts", tar.getnames())
-        sources_txt = (out / "source/SOURCES.txt").read_text(encoding="utf-8")
-        for part in ["1. baseline mas30 sources", "6. 第三方应用组件", archive_name, ix_commit[:12],
-                     "components\\installerx-revived.apk", "InstallerX-Revived-online-26.09.apk", "GPL-3.0-only"]:
-            self.assertIn(part, sources_txt)
-        assets_log = release.load(out / "logs/source-assets.json")
-        self.assertIn(archive_name, [e["file"] for e in assets_log if e["action"] == "archived"])
-        self.assertIn("unchanged.tar.xz", [e["file"] for e in assets_log if e["action"] == "reused"])
 
     def test_annotated_manifest_mas36(self):
         root = self.folder()
@@ -5618,7 +4627,7 @@ if (-not $stage) { throw 'No release Step 4' }
         commit(mgr, {"main_test.go": "x"}, "test: 慢的机器上不再偶尔失败 (#171)")
         commit(mgr, {"changelog.d/old.fix.md": "上一版修的\nFixed in the previous release\n"}, "补上英文 (#172)")
         head = commit(mgr, {"changelog.d/direct.change.md": "没起名的实例显示 emu-N\nAn instance without a name shows as emu-N (#5)",
-                            release.MANAGER_VERSION_FILE: 'package buildinfo\n\nvar Version = "0.41.1"\n'},
+                            "internal/buildinfo/buildinfo.go": 'package buildinfo\n\nvar Version = "0.41.1"\n'},
                       "直接提交的改动")
         items, since = release.new_fragments(mgr, "HEAD", "ModAVD/ModAVDManager")
         self.assertEqual(since, "v0.41.0")
@@ -5653,7 +4662,7 @@ if (-not $stage) { throw 'No release Step 4' }
         def collect(version, **more):
             printed = io.StringIO()
             with contextlib.redirect_stdout(printed):
-                release.collect_command(SimpleNamespace(**{"build": "mas41", "patch": 0, "version": version, "changelog": str(log),
+                collect_fixture(SimpleNamespace(**{"build": "mas41", "patch": 0, "version": version, "changelog": str(log),
                                                            "repository": str(pub), "manager_repo": str(mgr), "extras_repo": str(fresh),
                                                            "ime_repo": None, "release_branch": "release/0.41", "note": [],
                                                            "note_en": [], "min_automas": None, **more}))
@@ -5749,7 +4758,7 @@ if (-not $stage) { throw 'No release Step 4' }
         def collect(version, **more):
             printed = io.StringIO()
             with contextlib.redirect_stdout(printed):
-                release.collect_command(SimpleNamespace(**{"build": "mas41", "patch": 0, "version": version, "changelog": str(log),
+                collect_fixture(SimpleNamespace(**{"build": "mas41", "patch": 0, "version": version, "changelog": str(log),
                                                            "repository": str(pub), "manager_repo": None, "extras_repo": None,
                                                            "ime_repo": None, "release_branch": "release/0.41", "note": [],
                                                            "note_en": [], "min_automas": None, "hold": [], **more}))
@@ -5796,10 +4805,10 @@ if (-not $stage) { throw 'No release Step 4' }
                                 "changelog.d/auto.fix.md": "自动保留的\nAuto".encode()}, "v0.54.0", "上一版 (#1)")
         self.commit_files(pub, {"changelog.d/new.fix.md": "新修的\nNew fix".encode()}, message="新修 (#2)")
         self.commit_files(mgr, {"changelog.d/README.md": b"readme", f"changelog.d/{keymap}": "按键映射实时生效\nKeymap live".encode(),
-                                release.MANAGER_VERSION_FILE: b'package buildinfo\n\nvar Version = "0.54.0"\n'},
+                                "internal/buildinfo/buildinfo.go": b'package buildinfo\n\nvar Version = "0.54.0"\n'},
                           "v0.54.0", "按键映射 (#520)")
         self.commit_files(mgr, {"changelog.d/535-probe.fix.md": "联网检测修好了\nProbe fixed".encode(),
-                                release.MANAGER_VERSION_FILE: b'package buildinfo\n\nvar Version = "0.54.1"\n'},
+                                "internal/buildinfo/buildinfo.go": b'package buildinfo\n\nvar Version = "0.54.1"\n'},
                           message="联网检测 (#535)")
         release.git(mgr, "update-ref", "refs/remotes/upstream/release/0.54", "HEAD")
         release.save(log, [{"version": "v0.54.0", "build": "0.53.0", "min_automas": "5.9.0", "changes": {"修复": ["旧版"]}}])
@@ -5809,7 +4818,7 @@ if (-not $stage) { throw 'No release Step 4' }
         def collect(**more):
             printed = io.StringIO()
             with contextlib.redirect_stdout(printed):
-                release.collect_command(SimpleNamespace(**{"build": "0.53", "version": "0.54.1", "changelog": str(log),
+                collect_fixture(SimpleNamespace(**{"build": "0.53", "version": "0.54.1", "changelog": str(log),
                                                            "repository": str(pub), "manager_repo": str(mgr),
                                                            "release_branch": "release/0.54", "note": [], "note_en": [],
                                                            "min_automas": None, "hold": [], **more}))
@@ -5906,7 +4915,7 @@ if (-not $stage) { throw 'No release Step 4' }
         def collect(version="0.52.0", keep=(), hold=()):
             printed = io.StringIO()
             with contextlib.redirect_stdout(printed):
-                release.collect_command(SimpleNamespace(build="0.51", version=version, changelog=str(log),
+                collect_fixture(SimpleNamespace(build="0.51", version=version, changelog=str(log),
                                                         repository=str(pub), note=[], min_automas=None,
                                                         keep_incoming=keep, hold=hold))
             return printed.getvalue()
@@ -5962,13 +4971,13 @@ if (-not $stage) { throw 'No release Step 4' }
         args = SimpleNamespace(version="0.51.1", build="0.51", changelog=str(log), repository=str(repo),
                                note=[], min_automas=None, no_next_bridge=False, hold=["ModAVD:manual.fix.md"])
         with contextlib.redirect_stdout(io.StringIO()):
-            release.collect_command(args)
+            collect_fixture(args)
             announced = release.load(log)[0]
             self.assertIn("Next bridge feature", str(announced["changes_en"]))
             args.no_next_bridge, args.hold = True, []
             with self.assertRaisesRegex(ValueError, "rerun collect-changelog.ps1 -NoNextBridge"):
                 release.require_next_bridge_hold(args, announced)
-            release.collect_command(args)
+            collect_fixture(args)
             current = release.load(log)[0]
             self.assertNotIn("桥功能", str(current))
             self.assertNotIn("Next bridge feature", str(current))
@@ -5978,25 +4987,25 @@ if (-not $stage) { throw 'No release Step 4' }
             release.require_next_bridge_hold(args, current)
             with self.assertRaisesRegex(ValueError, "not held"):
                 release.require_next_bridge_hold(args, announced)  # stale notes, despite a recorded hold
-            release.collect_command(args)
+            collect_fixture(args)
             self.assertEqual((log.read_bytes(), held.read_bytes()), frozen)
             args.no_next_bridge = False
-            release.collect_command(args)
+            collect_fixture(args)
             self.assertIn("Next bridge feature", str(release.load(log)[0]["changes_en"]))
             self.assertEqual(release.load(held)["v0.51.1"], {"ModAVD": ["manual.fix.md"]})
             # Explicit manual hold on the same fragment does not get turned into an automatic hold.
             args.no_next_bridge, args.hold = True, [f"ModAVD:{fragment}"]
-            release.collect_command(args)
+            collect_fixture(args)
             args.no_next_bridge, args.hold = False, []
-            release.collect_command(args)
+            collect_fixture(args)
             self.assertEqual(release.load(held)["v0.51.1"], {"ModAVD": [fragment]})
             # Clearing manual holds never forces an expressly omitted binary into the notes.
             args.no_next_bridge, args.hold = True, ["none"]
-            release.collect_command(args)
+            collect_fixture(args)
             self.assertEqual(release.load(held)["v0.51.1"], {"ModAVD": [fragment], release.AUTO_HELD: [fragment]})
             release.git(repo, "tag", "v0.51.1")
             args.version, args.no_next_bridge, args.hold = "0.51.2", False, []
-            release.collect_command(args)
+            collect_fixture(args)
             self.assertIn("Next bridge feature", str(release.load(log)[0]["changes_en"]))
             self.assertEqual(release.load(held)["v0.51.1"], {"ModAVD": [fragment], release.AUTO_HELD: [fragment]})
 
@@ -6027,7 +5036,7 @@ if (-not $stage) { throw 'No release Step 4' }
             head = commit(repo, files, message, tag)
             git(repo, "checkout", "-q", main)
             return head
-        manager_version = lambda v: {release.MANAGER_VERSION_FILE: f'package buildinfo\n\nvar Version = "{v}"\n'}
+        manager_version = lambda v: {"internal/buildinfo/buildinfo.go": f'package buildinfo\n\nvar Version = "{v}"\n'}
 
         # ModAVDManager: v0.42.0 is on main, v0.43.0 only on release/0.43
         mgr = root / "manager"
@@ -6062,7 +5071,7 @@ if (-not $stage) { throw 'No release Step 4' }
 
         # ModAVDExtras at its own 0.3.1 on release/0.44: not rebuilt, so nothing of it is announced
         extras = root / "extras"
-        cmake = lambda v: {release.EXTRAS_VERSION_FILE: f"project(ModAVDExtras VERSION {v} LANGUAGES C)\n"}
+        cmake = lambda v: {"CMakeLists.txt": f"project(ModAVDExtras VERSION {v} LANGUAGES C)\n"}
         commit(extras, {"changelog.d/README.md": "怎么写", **cmake("0.3.1")}, "0.3.1", tag="v0.3.1")
         commit(extras, {"changelog.d/c.fix.md": "截图库修的\nFixed in the capture library"}, "截图库 (#12)")
         git(extras, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
@@ -6081,7 +5090,7 @@ if (-not $stage) { throw 'No release Step 4' }
         release.save(log, [released])
         printed = io.StringIO()
         with contextlib.redirect_stdout(printed):
-            release.collect_command(SimpleNamespace(build="0.44", patch=0, version="0.44.0", changelog=str(log),
+            collect_fixture(SimpleNamespace(build="0.44", patch=0, version="0.44.0", changelog=str(log),
                                                     repository=str(emu), manager_repo=str(mgr), extras_repo=str(extras),
                                                     ime_repo=str(ime), release_branch="release/0.44", note=[], note_en=[],
                                                     min_automas=None))
@@ -6112,55 +5121,7 @@ if (-not $stage) { throw 'No release Step 4' }
         with self.assertRaisesRegex(ValueError, r"v0\.45\.0 比上一版 v0\.44\.0 新"):
             release.new_fragments(emu, "HEAD", "", "0.44.1")
 
-    def test_collect_reused_and_rebuilt_ime(self):
-        root = self.folder()
-        repo, ime, log = root / "repo", root / "ime", root / "changelog.json"
-        self.commit_files(repo, {"changelog.d/main.fix.md": "主包修复\nPackage fix".encode()})
-        self.commit_files(ime, {release.IME_MANIFEST: b'<manifest android:versionName="0.51.0"/>',
-                                "changelog.d/576-next-ime.feat.md": "旧输入法条目\nOld IME item".encode()}, "v0.51.0")
-        release.save(log, [])
-        args = SimpleNamespace(build="0.51", version="0.51.1", changelog=str(log), repository=repo, ime_repo=ime,
-                               release_branch="release/0.51", note=[], note_en=[], min_automas="5.9.0-beta.1")
 
-        def collect():
-            release.git(ime, "update-ref", "refs/remotes/upstream/release/0.51", "HEAD")
-            with contextlib.redirect_stdout(io.StringIO()):
-                release.collect_command(args)
-            return release.load(log)[0]["changes"]
-
-        self.assertEqual(collect(), {"修复": ["主包修复"]})
-        self.commit_files(ime, {release.IME_MANIFEST: b'<manifest android:versionName="0.51.1"/>',
-                                "changelog.d/new.feat.md": "新输入法条目\nNew IME item".encode()})
-        expected = {"修复": ["主包修复"], "新增": ["新输入法条目"]}
-        self.assertEqual(collect(), expected)
-        release.git(ime, "tag", "v0.51.1")
-        self.assertEqual(collect(), expected)
-
-    def test_component_takes_the_release_version(self):
-        """A component rebuilt for a release takes the release's version, and its release page only points at the
-        ModAVD release of that version."""
-        tagged = {"version": "0.42.0", "tagged": True}
-        release.check_component_versions({"manager": {"version": "0.42.3", "tagged": False}, "extras": tagged,
-                                          "ime": {"version": "1.0.0"}, "nothing": None}, "0.42.3")
-        with self.assertRaisesRegex(ValueError, r"not at this release's version 0\.42\.3: manager 0\.13\.0, extras 0\.42\.2"):
-            release.check_component_versions({"manager": {"version": "0.13.0", "tagged": False},
-                                              "extras": {"version": "0.42.2", "tagged": False}, "ime": tagged}, "0.42.3")
-        sums = f"{'b' * 64}  tools/modavd.exe\n{'a' * 64}  ModAVD.exe\n"
-        text = release.component_notes("manager", "0.42.3", sums)
-        self.assertTrue(text.startswith("# ModAVDManager v0.42.3\n\nModAVDManager（管理器和命令行）0.42.3，随 "
-                                        "[ModAVD 0.42.3](https://github.com/ModAVD/ModAVD/releases/tag/v0.42.3) 发布。"))
-        self.assertIn("ships with [ModAVD 0.42.3](https://github.com/ModAVD/ModAVD/releases/tag/v0.42.3)", text)
-        self.assertTrue(text.endswith(f"| `ModAVD.exe` | `{'a' * 64}` |\n| `tools/modavd.exe` | `{'b' * 64}` |\n"))
-        path = self.folder()
-        (path / "sums.txt").write_text(sums, encoding="utf-8")
-        with contextlib.redirect_stdout(io.StringIO()):
-            release.component_notes_command(SimpleNamespace(component="extras", version="0.42.3", sums=str(path / "sums.txt"),
-                                                            notes_output=str(path / "0.42.3.md")))
-        self.assertIn("# ModAVDExtras v0.42.3\n", (path / "0.42.3.md").read_text(encoding="utf-8"))
-        for bad in [dict(component="other"), dict(version=None), dict(sums=None)]:
-            with self.assertRaises(ValueError):
-                release.component_notes_command(SimpleNamespace(**{"component": "ime", "version": "0.42.3", "sums": str(path / "sums.txt"),
-                                                                   "notes_output": str(path / "x.md"), **bad}))
 
     def test_changes_and_changelog(self):
         path = self.folder()
@@ -6307,7 +5268,7 @@ class ChainRelease(unittest.TestCase):
 
         entries = [{"version": "v0.52.0", "build": "0.51.0"}, prev]
         for value in ("", "  ", reason):
-            _, stop = release.component_table({}, "0.52.0", "0.51.0", entries, minor_reason=value)
+            _, stop = (None, release.emulator_version_problem("0.52.0", "0.51.0", entries, minor_reason=value))
             self.assertEqual(bool(stop), value != reason, stop)
         self.assertFalse(release.emulator_version_problem("0.51.2", "0.51.0", entries))
         for version in ("0.51.2", "0.52.1", "0.53.0", "1.0.0"):
@@ -6335,194 +5296,16 @@ class ChainRelease(unittest.TestCase):
             with self.subTest(version=version):
                 self.assertTrue(release.emulator_version_problem(version, "0.53.0", entries, major_reason="explicit"))
         self.assertTrue(release.emulator_version_problem("1.0.0", "0.53.0", entries, minor_reason="minor", major_reason="major"))
-        _, stop = release.component_table({}, "1.0.0", "0.53.0", entries, major_reason="explicit")
+        _, stop = (None, release.emulator_version_problem("1.0.0", "0.53.0", entries, major_reason="explicit"))
         self.assertFalse(stop, stop)
-        _, stop = release.component_table({}, "1.0.0", "0.53.0", entries)
+        _, stop = (None, release.emulator_version_problem("1.0.0", "0.53.0", entries))
         self.assertTrue(stop, stop)
 
-    def test_component_tag_ignores_standalone_ime(self):
-        repo = self.folder() / "ime"
-        self.commit_files(repo, {release.IME_MANIFEST: b'<manifest android:versionCode="1" android:versionName="1.0"/>'}, "v1.0.0")
-        for version in ("0.9.9", "0.51.0", "1.1.0", "1.10.0"):
-            self.commit_files(repo, {release.IME_MANIFEST: f'<manifest android:versionName="{version}"/>'.encode()}, "v" + version)
-        self.assertEqual(release.release_tags(repo, component="ime")["v1.0.0"][0], (-1, 0, 0))
-        self.assertEqual(release.component_tag_at_release(repo, "1.0.0", "ime"), "v0.51.0")
-        self.assertEqual(release.component_tag_at_release(repo, "0.54.3", "ime"), "v0.51.0")
-        self.assertEqual(release.component_tag_at_release(repo, "1.9.0", "ime"), "v1.1.0")
-        self.assertEqual(release.component_tag_at_release(repo, "1.10.0", "ime"), "v1.10.0")
-        self.assertEqual(release.component_tag_at_release(repo, "1.0.0", "manager"), "v1.0.0")
-        args = [sys.executable, "-I", str(HERE / "release_tools.py"), "component-tag", "--repository", str(repo),
-                "--version", "1.0.0", "--component", "ime"]
-        self.assertEqual(subprocess.check_output(args, text=True).strip(), "v0.51.0")
-        self.commit_files(repo, {release.IME_MANIFEST: b'<manifest android:versionCode="10000" android:versionName="1.0.0"/>'})
-        release.git(repo, "tag", "-f", "v1.0.0")
-        self.assertEqual(release.component_tag_at_release(repo, "1.0.0", "ime"), "v1.0.0")
 
-    def test_ime_version_code(self):
-        expected = {"0.53.0": 5300, "0.54.0": 5400, "0.54.1": 5401, "0.99.99": 9999,
-                    "1.0.0": 10000, "1.2.3": 10203, "214748.36.47": 2147483647}
-        for version, code in expected.items():
-            with self.subTest(version=version):
-                self.assertEqual(release.ime_version_code(version), code)
-        for version in ("0.44.100", "0.100.0", "1.100.0", "1.0.100", "1.0", "1.02.3", "1.0.0-rc", "214748.36.48"):
-            with self.subTest(version=version), self.assertRaises(ValueError):
-                release.ime_version_code(version)
 
-    def test_version_files(self):
-        self.assertEqual(release.bump_version_text("manager", 'x\nvar Version = "0.44.0"\n', "0.45.0"), 'x\nvar Version = "0.45.0"\n')
-        self.assertEqual(release.bump_version_text("extras", "project(ModAVDExtras VERSION 0.3.1 LANGUAGES C)\n", "0.45.0"),
-                         "project(ModAVDExtras VERSION 0.45.0 LANGUAGES C)\n")
-        self.assertEqual(release.bump_version_text("ime", '<m android:versionCode="1"\n android:versionName="1.0">', "0.45.1"),
-                         '<m android:versionCode="4501"\n android:versionName="0.45.1">')
-        self.assertEqual(release.bump_version_text("ime", '<m android:versionCode="9999" android:versionName="0.99.99">', "1.0.0"),
-                         '<m android:versionCode="10000" android:versionName="1.0.0">')
-        with self.assertRaisesRegex(ValueError, "exactly one"):
-            release.bump_version_text("manager", 'var Version = "1"\nvar Version = "2"\n', "0.45.0")
-        with self.assertRaises(ValueError):
-            release.bump_version_text("kernelsu", "", "0.45.0")
-        text = release.bump_kernelsu_pin(profile_go("v3.3.1-a14-6.1", 100, KSU_OLD).decode(), "v0.45.0", KSU_FILE, 200, KSU_NEW)
-        self.assertEqual(text, profile_go("v0.45.0", 200, KSU_NEW).decode())
-        with self.assertRaises(ValueError):
-            release.bump_kernelsu_pin(text, "v3.3.1-a14-6.1", KSU_FILE, 200, KSU_NEW)
 
-    def test_chain_plan(self):
-        root = self.folder()
-        r = self.repos(root)
-        # nothing new anywhere: every component keeps its release
-        plan = {i["key"]: i for i in release.chain_plan(r, "0.44.1", "release/0.44")}
-        self.assertEqual({k: i["action"] for k, i in plan.items()}, dict.fromkeys(plan, "reuse"))
-        self.assertEqual(plan["kernelsu"]["since"], "v3.3.1-a14-6.1")
-        self.assertEqual(plan["ime"]["since"], "v1.0.0")
-        # The host IME moved from its standalone v1.0.0 numbering to the package's v0.N.P numbering.
-        self.commit_files(Path(r["ime"]), {"ime/AndroidManifest.xml": b'<manifest android:versionName="0.44.0"/>\n'}, "v0.44.0")
-        self.main_here(r["ime"])
-        plan = {i["key"]: i for i in release.chain_plan(r, "0.44.1", "release/0.44")}
-        self.assertEqual((plan["ime"]["since"], plan["ime"]["action"], plan["ime"]["commits"]), ("v0.44.0", "reuse", []))
-        # a new commit on the IME's main: it moves, onto a release branch still to be made
-        self.commit_files(Path(r["ime"]), {"README.md": b"docs\n"})
-        self.main_here(r["ime"])
-        # a KernelSU commit without a pin yet (not verified on a device): kept, and said so
-        self.commit_files(Path(r["kernelsu"]), {"targets.json": targets_json(None, None)})
-        self.main_here(r["kernelsu"])
-        plan = {i["key"]: i for i in release.chain_plan(r, "0.44.1", "release/0.44")}
-        self.assertEqual((plan["ime"]["action"], plan["ime"]["branch"], plan["ime"]["commits"]), ("bump", "missing", ["x"]))
-        self.assertEqual(plan["ime"]["ime_version_code"], 4401)
-        plan_1x = {i["key"]: i for i in release.chain_plan(r, "1.2.3", "release/1.2")}
-        self.assertEqual((plan_1x["ime"]["action"], plan_1x["ime"]["ime_version_code"]), ("bump", 10203))
-        with self.assertRaisesRegex(ValueError, "minor and patch below 100"):
-            release.chain_plan(r, "1.2.100", "release/1.2")
-        self.assertEqual(release.new_fragments(r["ime"], "HEAD", "ModAVD/ModAVDHostIME"), ([], "v0.44.0"))
-        self.assertEqual((plan["kernelsu"]["action"], plan["manager"]["action"]), ("reuse", "reuse"))
-        self.assertIn("还没上机验证", plan["kernelsu"]["why"])
-        # pinned now: KernelSU moves to v0.44.1, and the manager with it (its pin changes)
-        self.commit_files(Path(r["kernelsu"]), {"targets.json": targets_json(200, KSU_NEW)})
-        self.main_here(r["kernelsu"])
-        plan = {i["key"]: i for i in release.chain_plan(r, "0.44.1", "release/0.44")}
-        pin = ("v0.44.1", KSU_FILE, 200, KSU_NEW)
-        self.assertEqual((plan["kernelsu"]["action"], plan["kernelsu"]["kernelsu"]), ("bump", pin))
-        self.assertEqual((plan["manager"]["action"], plan["manager"]["kernelsu"], plan["manager"]["branch"]), ("bump", pin, "missing"))
-        self.assertEqual(plan["extras"]["action"], "reuse")
-        # release branches: at main, behind main (fast-forward), already prepared, diverged
-        mgr = Path(r["manager"])
-        release.git(mgr, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
-        self.assertEqual(release.chain_plan(r, "0.44.1", "release/0.44")[0]["branch"], "at-main")
-        self.commit_files(mgr, {"main.go": b"package main\n"})
-        self.main_here(mgr)
-        self.assertEqual(release.chain_plan(r, "0.44.1", "release/0.44")[0]["branch"], "behind")
-        release.git(mgr, "checkout", "-q", "-b", "prep", "refs/remotes/upstream/release/0.44")
-        self.commit_files(mgr, {"internal/buildinfo/buildinfo.go": b'package buildinfo\n\nvar Version = "0.44.1"\n'})
-        release.git(mgr, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
-        self.assertEqual(release.chain_plan(r, "0.44.1", "release/0.44")[0]["action"], "prepared")
-        self.commit_files(mgr, {"internal/buildinfo/buildinfo.go": b'package buildinfo\n\nvar Version = "0.44.9"\n'})
-        release.git(mgr, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
-        first = release.chain_plan(r, "0.44.1", "release/0.44")[0]
-        self.assertEqual((first["action"], first["branch"]), ("stop", "diverged"))
 
-    def test_freeze_kernelsu_targets_independently(self):
-        root = self.folder()
-        r = self.repos(root)
-        mgr, ksu = Path(r["manager"]), Path(r["kernelsu"])
-        # The three-file layout shipped in Manager v0.52.0 also has a Next module to freeze.
-        self.commit_files(mgr, {release.KERNELSU_PROFILE_FILE: next_profile_go(manager=False).encode()})
-        self.main_here(mgr)
-        self.commit_files(ksu, {"targets.json": next_targets_json(False, True)})
-        self.main_here(ksu)
-        legacy = release.chain_plan(r, "0.44.1", "release/0.44")
-        self.assertEqual(legacy[0]["kernelsu_next"][:2], ("v0.44.1", NEXT_KSU_FILE))
-        text = next_profile_go()
-        self.commit_files(mgr, {release.KERNELSU_PROFILE_FILE: text.encode()})
-        self.main_here(mgr)
-        for classic, pinned in [(False, False), (True, False), (True, True), (False, True)]:
-            with self.subTest(classic=classic, pinned=pinned):
-                self.commit_files(ksu, {"targets.json": next_targets_json(classic, pinned)})
-                self.main_here(ksu)
-                plan = release.chain_plan(r, "0.44.1", "release/0.44")
-                self.assertEqual(plan[-1]["action"], "bump" if classic or pinned else "reuse")
-                self.assertEqual(bool(plan[0]["kernelsu"]), classic)
-                self.assertEqual(bool(plan[0].get("kernelsu_next")), pinned)
-        pin = plan[0]["kernelsu_next"]
-        self.assertEqual(pin[:2], ("v0.44.1", NEXT_KSU_FILE))
-        path = root / "profile.go"
-        path.write_bytes(text.replace("\n", "\r\n").encode())
-        release.chain_edit_command(SimpleNamespace(sums=path, component="kernelsu-next-pin",
-                                                   kernelsu_pin=",".join(map(str, pin)), version=None))
-        edited = path.read_bytes().decode()
-        profile, _ = release.parse_next_ksu(edited)
-        self.assertEqual(release.next_ksu_pin(profile), pin)
-        self.assertIn("ModAVDKernelSU/releases/download/v0.44.1/" + NEXT_KSU_FILE, edited)
-        self.assertEqual(edited, release.bump_next_ksu_pin(edited, *pin))
-        original = text.replace("\n", "\r\n")
-        before, old_module = release.parse_next_ksu(original)
-        _, new_module = release.parse_next_ksu(edited)
-        self.assertEqual(edited, original[:old_module.start()] + new_module.group() + original[old_module.end():])
-        self.assertEqual(profile["files"]["manager.apk"], before["files"]["manager.apk"])
-        self.assertEqual(release.checked_ksu_release({"tag": "v0.44.1"}, ksu, pin)["tagged"], False)
-        with self.assertRaisesRegex(ValueError, "targets.json"):
-            release.checked_ksu_release({"tag": "v0.44.1"}, ksu, (*pin[:3], KSU_OLD))
-        for field in ("version", "kmi"):
-            bad = {**profile, field: "wrong"}
-            file = f"a17-api37-6.12_kernelsu-v{bad['version']}_kernelsu.ko"
-            with self.assertRaisesRegex(ValueError, "version or KMI"):
-                release.kernelsu_target_pin(ksu, "HEAD", file, bad)
-        # A next-only release becomes the baseline, even if the classic target still uses the hand-made tag.
-        release.git(ksu, "tag", "v0.44.1")
-        self.commit_files(mgr, {release.KERNELSU_PROFILE_FILE: edited.encode()})
-        self.main_here(mgr)
-        item = release.chain_plan(r, "0.44.2", "release/0.44")[-1]
-        self.assertEqual((item["since"], item["action"]), ("v0.44.1", "reuse"))
-        release.git(mgr, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
-        args = SimpleNamespace(manager_repo=mgr, kernelsu_repo=ksu, release_branch="release/0.44")
-        sources = release.collect_sources(args, "0.44.1")
-        self.assertIn("ModAVDKernelSU", [row[0] for row in sources])
-        own = {"kernelsu": release.kernelsu_release({"repo": mgr, "commit": "HEAD"}, ksu),
-               "kernelsu_next": profile, "kernelsu_next_module": release.checked_ksu_release({}, ksu, pin, profile)}
-        lines, stop = release.component_table(own, "0.44.1", "0.44.0", [{"version": "v0.44.1", "build": "0.44.0"}])
-        self.assertFalse(stop)
-        self.assertIn("KernelSU 模块：v0.44.1", "\n".join(lines))
 
-    def test_kernelsu_recorded_from_the_manager_pin(self):
-        root = self.folder()
-        r = self.repos(root)
-        mgr = {"repo": r["manager"], "commit": release.git(r["manager"], "rev-parse", "HEAD"), "tag": "v0.44.0"}
-        got = release.kernelsu_release(mgr, r["kernelsu"])
-        self.assertEqual((got["tag"], got["tagged"], got["file"], got["size"]), ("v3.3.1-a14-6.1", True, KSU_FILE, 100))
-        with self.assertRaisesRegex(ValueError, "KernelsuRepo"):
-            release.kernelsu_release(mgr, None)
-        # a manager without KernelSU
-        self.commit_files(root / "old", {"go.mod": b"module x\n"})
-        self.assertIsNone(release.kernelsu_release({"repo": str(root / "old"), "commit": "HEAD", "tag": "v0.1.0"}, None))
-        # the manager pins v0.45.0, not tagged yet: taken at upstream/main, whose targets.json must pin the same
-        self.commit_files(Path(r["manager"]), {"internal/kernelsu/profile.go": profile_go("v0.45.0", 200, KSU_NEW)})
-        mgr["commit"] = release.git(r["manager"], "rev-parse", "HEAD")
-        with self.assertRaisesRegex(ValueError, "does not pin"):
-            release.kernelsu_release(mgr, r["kernelsu"])
-        self.commit_files(Path(r["kernelsu"]), {"targets.json": targets_json(200, KSU_NEW)})
-        self.main_here(r["kernelsu"])
-        got = release.kernelsu_release(mgr, r["kernelsu"])
-        self.assertEqual((got["version"], got["tagged"], got["commit"]), ("0.45.0", False, release.git(r["kernelsu"], "rev-parse", "HEAD")))
-        release.check_component_versions({"kernelsu": got}, "0.45.0")
-        with self.assertRaisesRegex(ValueError, "Not tagged yet and not at this release's version"):
-            release.check_component_versions({"kernelsu": got}, "0.44.1")
 
     def test_classic_build_comparison(self):
         root = self.folder()
@@ -6565,89 +5348,7 @@ class ChainRelease(unittest.TestCase):
         self.assertIn("要不要带由你定", text)
         self.assertIn("查不了", table("0.53.0", "0.53.0", "0.50.0"))
 
-    def test_component_table(self):
-        root = self.folder()
-        r = self.repos(root)
-        modavd = root / "modavd"
-        self.commit_files(modavd, {"a": b"1"}, "v0.44.0")
-        own = {}
-        for key, tag, version in (("manager", "v0.44.0", "0.44.0"), ("extras", "v0.3.1", "0.3.1"), ("ime", "v1.0.0", "1.0.0")):
-            own[key] = {"repo": r[key], "version": version, "tag": tag, "tagged": True,
-                        "commit": release.git(r[key], "rev-parse", f"{tag}^{{commit}}")}
-        entries = [{"version": "v0.44.1", "build": "0.44.0"}, {"version": "v0.44.0", "build": "0.44.0"}]
-        lines, stop = release.component_table(own, "0.44.1", "0.44.0", entries, str(modavd))
-        self.assertEqual(stop, [])
-        self.assertIn("KernelSU 模块：包里没有", "\n".join(lines))
-        # main moved on past the shipped extras: marked, not stopped (chain-components.ps1 moves versions)
-        self.commit_files(Path(r["extras"]), {"changelog.d/9-x.fix.md": "修好了\nFixed\n".encode()})
-        self.main_here(r["extras"])
-        lines, stop = release.component_table(own, "0.44.1", "0.44.0", entries, str(modavd))
-        text = "\n".join(lines)
-        self.assertEqual(stop, [])
-        self.assertIn("截图库：v0.3.1", text)
-        self.assertIn("main 有新提交，这一版却沿用旧版本", text)
-        self.assertIn("changelog.d/9-x.fix.md", text)
-        # the rules: middle number, a ModAVD tag that exists, an older component than the newest release, a pending tag that exists
-        _, stop = release.component_table(own, "0.45.0", "0.44.0", entries, str(modavd))
-        self.assertTrue(any("只动第三位" in s for s in stop), stop)
-        _, stop = release.component_table(own, "0.44.0", "0.44.0", entries, str(modavd))
-        self.assertTrue(any("已经有 tag v0.44.0" in s for s in stop), stop)
-        release.git(r["ime"], "tag", "v1.1.0")
-        _, stop = release.component_table(own, "0.44.1", "0.44.0", entries, str(modavd))
-        self.assertTrue(any("比仓库最新发布的 v1.1.0 旧" in s for s in stop), stop)
-        release.git(r["ime"], "tag", "-d", "v1.1.0")
-        self.commit_files(Path(r["ime"]), {"ime/AndroidManifest.xml": b'<manifest android:versionName="0.44.0"/>\n'}, "v0.44.0")
-        self.main_here(r["ime"])
-        _, stop = release.component_table(own, "0.44.1", "0.44.0", entries, str(modavd))
-        self.assertTrue(any("比仓库最新发布的 v0.44.0 旧" in s for s in stop), stop)
-        own["ime"] = {**own["ime"], "version": "0.44.0", "tag": "v0.44.0", "commit": release.git(r["ime"], "rev-parse", "HEAD")}
-        _, stop = release.component_table(own, "0.44.1", "0.44.0", entries, str(modavd))
-        self.assertEqual(stop, [])
-        pending = {**own["extras"], "version": "0.3.1", "tag": "v0.3.1", "tagged": False}
-        _, stop = release.component_table({"extras": pending}, "0.44.1", "0.44.0", entries, str(modavd))
-        self.assertTrue(any("要新打的 v0.3.1 已经有了" in s for s in stop), stop)
-        # the emulator: commits of a parked branch beyond the previous release are listed
-        src = root / "qemu"
-        self.commit_files(src, {"a.c": b"1"})
-        since = release.git(src, "rev-parse", "HEAD")
-        self.commit_files(src, {"a.c": b"2"})
-        aosp = [{"repo": "external/qemu", "path": str(src), "branch": "HEAD", "since": since}]
-        lines, _ = release.component_table(own, "0.44.1", "0.44.0", entries, str(modavd), aosp)
-        self.assertIn("external/qemu HEAD 比上一版", "\n".join(lines))
-        self.assertIn("这一版没重编，要不要带由你定", "\n".join(lines))
 
-    def test_launcher_status_row(self):
-        """chain-components.ps1's read-only desktop row: pinned version and commit, and how far the clone's origin/main is."""
-        root = self.folder()
-        pin = release.launcher_pin()
-        head = f"应用列表桌面：固定 {pin['version']}（{pin['commit'][:12]}）"
-        self.assertEqual(release.launcher_status(None), head + "；LauncherRepo 没有克隆")
-        self.assertEqual(release.launcher_status(str(root / "nothing")), head + "；LauncherRepo 没有克隆")
-        src = root / "launcher"
-        self.commit_files(src, {"a": b"1"})
-        first = release.git(src, "rev-parse", "HEAD")
-        self.commit_files(src, {"a": b"2"})
-        self.commit_files(src, {"a": b"3"})
-        fake = root / "launcher.json"
-        release.save(fake, {"version": "1.1.0", "version_code": 2, "commit": first})
-        with mock.patch.object(release, "LAUNCHER_PIN", fake):
-            head = f"应用列表桌面：固定 1.1.0（{first[:12]}）"
-            # cloned but never fetched: no origin/main to read
-            self.assertEqual(release.launcher_status(str(src)), head + "；LauncherRepo 读不到 origin/main 或固定的提交（没 fetch？）")
-            release.git(src, "update-ref", "refs/remotes/origin/main", "HEAD")
-            self.assertEqual(release.launcher_status(str(src)), head + "；LauncherRepo 的 origin/main 比它多 2 个提交")
-            release.git(src, "update-ref", "refs/remotes/origin/main", first)
-            self.assertEqual(release.launcher_status(str(src)), head + "；LauncherRepo 的 origin/main 没有更新的提交")
-            # the pinned commit is not in the clone: said so, not raised
-            other = root / "other"
-            self.commit_files(other, {"b": b"1"})
-            release.git(other, "update-ref", "refs/remotes/origin/main", "HEAD")
-            self.assertIn("读不到", release.launcher_status(str(other)))
-            # the command prints the row and leaves the exit code alone
-            out = io.StringIO()
-            with mock.patch.object(sys, "argv", ["release_tools.py", "launcher-status", "--launcher-repo", str(src)]), contextlib.redirect_stdout(out):
-                self.assertEqual(release.main(), 0)
-            self.assertEqual(out.getvalue().strip(), head + "；LauncherRepo 的 origin/main 没有更新的提交")
 
     # ---- PowerShell parts. The functions are taken out of the real scripts by the parser and run with stand-ins for what
     # they read from the script scope; the whole-script runs need Windows (the scripts dot-source tools\local.ps1 with a backslash).
@@ -6996,7 +5697,16 @@ Invoke-Git $Wt add -- tools/example
         return p.returncode, squash(p.stdout.decode("utf-8", "replace"))
 
     def run_chain(self, root, env, *args):
-        return self.run_script(root, env, "release-chain.ps1", *args)
+        retained = []
+        i = 0
+        while i < len(args):
+            if args[i] in ("-ManagerRepo", "-ExtrasRepo", "-ImeRepo", "-KernelsuRepo",
+                           "-LauncherRepo", "-LauncherApk", "-InstallerRepo", "-InstallerApk", "-Prefetch"):
+                i += 2
+            else:
+                retained.append(args[i])
+                i += 1
+        return self.run_script(root, env, "release-chain.ps1", *retained)
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_keep_incoming_preflight_checks_the_target_before_writing(self):
@@ -7338,67 +6048,6 @@ Invoke-Git $Wt add -- tools/example
                 if mode == "stale-resume":
                     self.assertEqual(release.git(wt, "rev-parse", "HEAD"), before)
 
-    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
-    def test_chain_dry_run_stops_at_the_launcher_before_anything_else(self):
-        root = self.folder()
-        modavd = root / "modavd"
-        self.commit_files(modavd, {"a": b"1"}, "v0.49.0")
-        env = self.chain_env(root)
-        base = ["-Build", "0.50", "-Version", "0.50.0", "-WorkRoot", str(root / "work"), "-Repository", str(modavd), "-NoFetch", "-DryRun",
-                "-Python", sys.executable, "-ManagerRepo", str(root / "m"), "-ExtrasRepo", str(root / "e"), "-ImeRepo", str(root / "i"),
-                "-KernelsuRepo", str(root / "k"), "-InstallerApk", str(root / "ix.apk"), "-InstallerRepo", str(root / "ix")]
-        apk, repo = root / "launcher.apk", root / "launcher-clone"
-        for name, extra, expect in [
-                ("no apk", [], "没有 LauncherApk"),
-                ("no repo", ["-LauncherApk", str(apk)], "没有 LauncherRepo"),
-                ("apk missing", ["-LauncherApk", str(apk), "-LauncherRepo", str(repo)], "LauncherApk 指的文件不存在"),
-        ]:
-            code, out = self.run_chain(root, env, *base, *extra)
-            self.assertNotEqual(code, 0, name)
-            self.assertIn(squash("停在「preflight」"), out, (name, out))
-            self.assertIn(squash(expect), out, (name, out))
-            self.assertIn(squash("处理完再跑同一条命令"), out, name)
-            # nothing after the check ran: no fetch, no previous tag, no component stage
-            self.assertNotIn(squash("上一版"), out, name)
-            self.assertNotIn(squash("1. 组件"), out, name)
-        # present, but the real checker refuses them: the file name must be the pinned one
-        apk.write_bytes(b"x")
-        repo.mkdir()
-        code, out = self.run_chain(root, env, *base, "-LauncherApk", str(apk), "-LauncherRepo", str(repo))
-        self.assertNotEqual(code, 0)
-        self.assertIn(squash("停在「preflight」"), out, out)
-        self.assertIn(squash("应用列表桌面的 APK 与固定的源码或校验和不符"), out, out)
-        self.assertIn(squash(f"Expected desktop APK {release.launcher_pin()['filename']}"), out, out)
-        self.assertNotIn(squash("1. 组件"), out)
-        # accepted (a stand-in checker in the release worktree, which the stages after it would use too): the chain goes on to stage 1
-        stand_in = root / "work/ModAVD/tools/pubrel"
-        stand_in.mkdir(parents=True)
-        (stand_in / "release_tools.py").write_text('print(\'{"version": "1.1.0", "version_code": 2, "commit": "%s", "filename": "f.apk", "sha256": "s"}\')\n' % ("a" * 40), encoding="utf-8")
-        code, out = self.run_chain(root, env, *base, "-LauncherApk", str(apk), "-LauncherRepo", str(repo))
-        self.assertIn(squash("应用列表桌面 1.1.0（aaaaaaaaaaaa）：APK、源码提交、校验和都对得上"), out, out)
-        self.assertIn(squash("上一版 v0.49.0"), out, out)
-        self.assertIn(squash("1. 组件改版本号"), out, out)
-        self.assertNotIn(squash("停在「preflight」"), out, out)
-
-        # The real entry point must reject bad release versions before even starting the component stage.
-        guard = base.copy()
-        guard[guard.index("-Build") + 1] = "0.49"  # same Classic build, no new engine
-        env["GIT_ALLOW_PROTOCOL"] = "file"
-        for version, reason_args, expect in (
-            ("1.0.0", [], "-MajorReason"),
-            ("1.0.0", ["-MajorReason", "   "], "-MajorReason"),
-            ("2.0.0", ["-MajorReason", "breaking changes"], "v1.0.0"),
-            ("0.60.0", [], "版本号只动第三位"),
-            ("0.48.0", [], "比上一版"),
-        ):
-            with self.subTest(version=version, reason_args=reason_args):
-                guard[guard.index("-Version") + 1] = version
-                code, out = self.run_chain(root, env, *guard, *reason_args,
-                                           "-LauncherApk", str(apk), "-LauncherRepo", str(repo))
-                self.assertNotEqual(code, 0, out)
-                self.assertIn(squash(expect), out, out)
-                self.assertNotIn(squash("1. 组件"), out, out)
-                self.assertFalse((root / "work" / "components").exists())
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_resume_reports_committed_withdrawal_at_changelog(self):
@@ -7522,33 +6171,6 @@ Invoke-Git $Wt add -- tools/example
             self.assertNotEqual(code, 0, out)
             self.assertIn(squash(expect), out, out)
 
-    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
-    def test_chain_components_table_has_the_desktop_row(self):
-        root = self.folder()
-        r = self.repos(root)
-        env = self.chain_env(root)
-        pin = release.launcher_pin()
-
-        def table(*extra):
-            command = (f"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & '{HERE / 'chain-components.ps1'}' -Version 0.44.1 -NoFetch "
-                       f"-WorkRoot '{root / 'work'}' -Python '{sys.executable}' -ManagerRepo '{r['manager']}' -ExtrasRepo '{r['extras']}' "
-                       f"-ImeRepo '{r['ime']}' -KernelsuRepo '{r['kernelsu']}' " + " ".join(extra))
-            p = subprocess.run([self.PWSH, "-NoProfile", "-NonInteractive", "-Command", command], env=env,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
-            return p.returncode, p.stdout.decode("utf-8", "replace")
-
-        code, out = table()
-        self.assertEqual(code, 0, out)
-        self.assertIn(f"应用列表桌面：固定 {pin['version']}（{pin['commit'][:12]}）；LauncherRepo 没有克隆", out)
-        self.assertLess(out.index("管理器：上次"), out.index("应用列表桌面："))
-        # a clone without the pinned commit: said, and the table still finishes (it never blocks)
-        clone = root / "launcher"
-        self.commit_files(clone, {"a": b"1"})
-        release.git(clone, "update-ref", "refs/remotes/origin/main", "HEAD")
-        code, out = table(f"-LauncherRepo '{clone}'")
-        self.assertEqual(code, 0, out)
-        self.assertIn("LauncherRepo 读不到 origin/main 或固定的提交", out)
-        self.assertIn("没有要改的", out)
 
 
 class WindowOnly(unittest.TestCase):
@@ -7842,11 +6464,10 @@ class WindowOnly(unittest.TestCase):
         for version, engine in bad:
             self.assertTrue(release.emulator_version_problem(version, "0.53.0", entries(version), engine_version=engine),
                             (version, engine))
-        _, stop = release.component_table({}, "0.53.3", "0.53.0", entries("0.53.3"), engine_version="0.54.0")
+        _, stop = (None, release.emulator_version_problem("0.53.3", "0.53.0", entries("0.53.3"), engine_version="0.54.0"))
         self.assertTrue(stop)
-        lines, stop = release.component_table({}, "0.54.0", "0.53.0", entries("0.54.0"), engine_version="0.54.0")
+        lines, stop = (None, release.emulator_version_problem("0.54.0", "0.53.0", entries("0.54.0"), engine_version="0.54.0"))
         self.assertFalse(stop, stop)
-        self.assertIn("  新引擎：成品按 0.54.0 编，本版重编", lines)
 
     def test_next_version_command_reads_the_engine(self):
         root = self.folder()

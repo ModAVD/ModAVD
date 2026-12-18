@@ -26,11 +26,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import component_pins as pins
+
 OWNER = "ModAVD"
 VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 # a fixing PR: "<repository>#<number>", or "<repository>@<commit>" when the commit itself is to be checked
-PR_RE = re.compile(r"(ModAVD[A-Za-z0-9]*)(?:#([1-9][0-9]*)|@([0-9a-f]{7,40}))")
+PR_RE = re.compile(r"(ModAVD[A-Za-z0-9-]*)(?:#([1-9][0-9]*)|@([0-9a-f]{7,40}))")
 # hold: the fix is not in this release yet (an incoming/ topic kept for the next rebuild): no comment, the issue keeps
 # 0-pending-release so the next release checks it again. keep is for a release that did ship part of it: comment, open,
 # label removed.
@@ -44,7 +47,8 @@ TOOL_REPOS = ("ModAVDE2E",)
 # components released with the package (ModAVD#341): a fix is in when its merge commit is in the component's tag of
 # this release, v<components[key]> (ModAVDManager: v<manager>). A component that keeps an older tag in this release
 # leaves its fixes for a later one.
-COMPONENT_REPOS = {"ModAVDExtras": "extras", "ModAVDHostIME": "ime", "ModAVDKernelSU": "kernelsu"}
+LEGACY_COMPONENT_REPOS = {"ModAVDExtras": "extras", "ModAVDHostIME": "ime", "ModAVDKernelSU": "kernelsu"}
+COMPONENT_REPOS = {repo: name for name, repo in pins.REPOSITORIES.items()}
 # a component version as its tag names it after the v: X.Y.Z, or an older ModAVDKernelSU tag (3.3.1-a14-6.1)
 TAG_VERSION_RE = re.compile(r"[0-9][0-9A-Za-z.-]{0,63}")
 ISSUE_KEYS = ("issue", "prs", "kind", "note")
@@ -179,9 +183,18 @@ def load_issues(data, version=None):
     if not isinstance(data, dict) or sorted(set(data) - {"components"}) != ["issues", "manager", "version"]:
         raise ValueError("issues.json must be an object with exactly version, manager, issues (and components)")
     components = data.get("components", {})
-    if not isinstance(components, dict) or set(components) - set(COMPONENT_REPOS.values()) or any(
+    if not isinstance(components, dict):
+        raise ValueError("issues.json components must be an object")
+    if "manager" in components:
+        if set(components) != set(pins.REPOSITORIES):
+            raise ValueError("issues.json components must record every selected tag")
+        for key, tag in components.items():
+            pins.tag_key(key, tag)
+        if components["manager"] != "v" + str(data["manager"]):
+            raise ValueError("issues.json manager identity disagrees with components.manager")
+    elif set(components) - set(LEGACY_COMPONENT_REPOS.values()) or any(
             not isinstance(v, str) or not TAG_VERSION_RE.fullmatch(v) for v in components.values()):
-        raise ValueError(f"issues.json components must map some of {', '.join(COMPONENT_REPOS.values())} to a version: {components!r}")
+        raise ValueError("issues.json legacy components must map extras, ime or kernelsu to unprefixed versions")
     if not isinstance(data["version"], str) or not VERSION_RE.fullmatch(data["version"]):
         raise ValueError(f"issues.json version is not X.Y.Z: {data['version']!r}")
     if version is not None and data["version"] != version:
@@ -250,14 +263,17 @@ def resolve_main_commit(gh, repo, number, merged, merged_at):
 
 def component_tags(gh, data):
     """{repository name: (tag, commit or '')} of the components this release ships (issues.json manager, components)."""
-    tags = {"ModAVDManager": "v" + data["manager"]}
-    for name, key in COMPONENT_REPOS.items():
-        if key in data.get("components", {}):
-            tags[name] = "v" + data["components"][key]
+    components = data.get("components", {})
+    independent = "manager" in components
+    if independent:
+        tags = {name: components[key] for name, key in COMPONENT_REPOS.items()}
+    else:
+        tags = {"ModAVDManager": "v" + data["manager"]}
+        tags.update({name: "v" + components[key] for name, key in LEGACY_COMPONENT_REPOS.items() if key in components})
     return {name: (tag, gh.ref_commit(f"{OWNER}/{name}", f"tags/{tag}")) for name, tag in tags.items()}
 
 
-def check_pr(gh, key, release_commit, tags, notes):
+def check_pr(gh, key, release_commit, tags, notes, *, independent=False):
     """'' when the fix `key` is in this release, else why not. tags: component_tags."""
     m = PR_RE.fullmatch(key)
     if not m:
@@ -281,11 +297,14 @@ def check_pr(gh, key, release_commit, tags, notes):
             return f"{key}：没有这个 PR"
         if not pr.get("merged_at") or not pr.get("merge_commit_sha"):
             return f"{key} 还没合（{pr.get('state')}）"
-        commit, why = resolve_main_commit(gh, repo, number, pr["merge_commit_sha"], pr["merged_at"])
-        if not commit:
-            return why
-        if commit != pr["merge_commit_sha"]:
-            notes.append(f"{key}：GitHub 记的合并提交 {pr['merge_commit_sha'][:12]} 不在 main 上，改按 main 上的 squash 提交 {commit[:12]} 核（标题以「 (#{number})」结尾、树相同）")
+        if independent and name in COMPONENT_REPOS:
+            commit = pr["merge_commit_sha"]
+        else:
+            commit, why = resolve_main_commit(gh, repo, number, pr["merge_commit_sha"], pr["merged_at"])
+            if not commit:
+                return why
+            if commit != pr["merge_commit_sha"]:
+                notes.append(f"{key}：GitHub 记的合并提交 {pr['merge_commit_sha'][:12]} 不在 main 上，改按 main 上的 squash 提交 {commit[:12]} 核（标题以「 (#{number})」结尾、树相同）")
     if name in tags:
         tag, sha = tags[name]
         if not sha:
@@ -304,7 +323,7 @@ def plan_issues(gh, repo, data, tag, release_commit, notes):
     url = release_url(repo, tag)
     tags = component_tags(gh, data)
     keys = sorted({k for e in data["issues"] for k in e["prs"]})
-    pr_why = {k: check_pr(gh, k, release_commit, tags, notes) for k in keys}
+    pr_why = {k: check_pr(gh, k, release_commit, tags, notes, independent="manager" in data.get("components", {})) for k in keys}
     plan = []
     for e in data["issues"]:
         issue = gh.issue(repo, e["issue"])
@@ -585,7 +604,7 @@ def main(argv=None, gh=None):
     p = sub.add_parser("issues-json")
     p.add_argument("--version", required=True)
     p.add_argument("--manager", required=True)
-    p.add_argument("--components", default="", help="JSON object {extras, ime, kernelsu: version} of the other components")
+    p.add_argument("--components", default="", help="JSON object of the exact selected component tags")
     p.add_argument("--input", required=True, help="JSON list of {issue, prs, kind, note}")
     p.add_argument("--output", required=True)
     p = sub.add_parser("reviewed-head")
