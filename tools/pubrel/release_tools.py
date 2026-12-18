@@ -3371,12 +3371,16 @@ def require_published_dual_updater(minimum):
     tag = "v" + minimum.removeprefix("v")
     asset_name = package_name(tag[1:]) + ".zip"
     try:
-        info = json.loads(run("gh", "release", "view", tag, "--repo", RELEASE_REPO,
-                              "--json", "tagName,isDraft,publishedAt,body,assets"),
+        info = json.loads(run("gh", "release", "view", tag, "--repo", "github.com/" + RELEASE_REPO,
+                              "--json", "tagName,isDraft,isPrerelease,publishedAt,body,assets"),
                           object_pairs_hook=checks.strict_json_pairs)
         if (not isinstance(info, dict) or info.get("tagName") != tag or info.get("isDraft") is not False
                 or not isinstance(info.get("publishedAt"), str) or not info["publishedAt"].strip()):
             raise ValueError("the exact official release is not published")
+        if info.get("isPrerelease") is True:
+            raise ValueError("the official release is a prerelease; use a stable bridge release")
+        if info.get("isPrerelease") is not False:
+            raise ValueError("the official release does not provide a valid prerelease status")
         assets = info.get("assets")
         if not isinstance(assets, list) or not all(isinstance(a, dict) for a in assets):
             raise ValueError("invalid release asset listing")
@@ -3401,6 +3405,16 @@ def require_published_dual_updater(minimum):
         detail = "published release lookup failed" if isinstance(exc, (OSError, RuntimeError)) else str(exc)
         raise ValueError(f"Next-only min_updater {tag} must point to a published dual-engine full package: "
                          f"{detail}") from None
+
+
+def next_only_min_updater_check(args):
+    """The release-chain step 0 policy check, before any stage with side effects."""
+    if not args.version:
+        raise ValueError("Next-only minimum updater verification requires --version")
+    checks.check_next_only_update_policy({"next_only": True, "min_updater": args.min_updater},
+                                         "v" + args.version)
+    require_published_dual_updater(args.min_updater)
+    print("verified")
 
 
 def next_only_release_metadata(args, current, version):
@@ -5907,7 +5921,7 @@ def main():
     parser.add_argument("command", choices=["snapshot", "window-snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "incoming-pr", "component-notes", "next-version", "component-tag", "release-version-check", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
                                             "chain-sync", "community-check", "flutter-select", "launcher-check", "launcher-status",
-                                            "reexport-candidate", "window-source-check", "next-only-input-check", "next-only-incoming-plan"])
+                                            "reexport-candidate", "window-source-check", "next-only-input-check", "next-only-min-updater-check", "next-only-incoming-plan"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "community-flutter", "flutter-pin", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
@@ -5967,6 +5981,7 @@ def main():
                 "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
                 "reexport-candidate": reexport_candidate,
                 "window-source-check": window_source_check, "next-only-input-check": next_only_input_check,
+                "next-only-min-updater-check": next_only_min_updater_check,
                 "next-only-incoming-plan": next_only_incoming_plan,
                 # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
                 "flutter-select": lambda a: print(json.dumps(select_flutter(a.community_flutter, a.output))),

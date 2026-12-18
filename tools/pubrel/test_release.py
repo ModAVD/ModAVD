@@ -1824,7 +1824,7 @@ class ReleaseChecks(unittest.TestCase):
             machine = {"version": tag, "build": "0.54.0", "upstream": "36.5.0", "min_automas": None,
                        "changes": {tag: {"修复": ["fixture"]}}, **(extra or {})}
             body = checks.machine_line(machine) + "\nSynthetic control\n" + checks.SEPARATOR + "\n"
-            return {"tagName": tag, "isDraft": False, "publishedAt": "2026-01-01T00:00:00Z",
+            return {"tagName": tag, "isDraft": False, "isPrerelease": False, "publishedAt": "2026-01-01T00:00:00Z",
                     "assets": [{"name": "ModAVD-0.54.0-win-x64.zip", "state": "uploaded", "size": 42}],
                     "body": body, **changes}
 
@@ -1839,6 +1839,8 @@ class ReleaseChecks(unittest.TestCase):
             (FileNotFoundError("gh unavailable"), "lookup failed"),
             (RuntimeError("remote release not found"), "lookup failed"),
             (published(isDraft=True), "not published"),
+            (published(isPrerelease=True), "is a prerelease"),
+            (published(isPrerelease=None), "valid prerelease status"),
             (published(tagName="v0.54.1"), "not published"),
             (published(publishedAt=None), "not published"),
             (published(assets=[]), "full Windows package"),
@@ -1861,8 +1863,8 @@ class ReleaseChecks(unittest.TestCase):
                     remote.return_value = json.dumps(info).encode()
                 with self.assertRaisesRegex(ValueError, failure or "subsequent source gate"):
                     release.preflight(args)
-                remote.assert_called_once_with("gh", "release", "view", "v0.54.0", "--repo", release.RELEASE_REPO,
-                                               "--json", "tagName,isDraft,publishedAt,body,assets")
+                remote.assert_called_once_with("gh", "release", "view", "v0.54.0", "--repo", "github.com/ModAVD/ModAVD",
+                                               "--json", "tagName,isDraft,isPrerelease,publishedAt,body,assets")
                 self.assertEqual(following.called, failure is None)
                 self.assertFalse(args.output.exists())
 
@@ -2065,7 +2067,36 @@ class ReleaseChecks(unittest.TestCase):
             self.pin_next_only_cli_fixture(args)
             config = root / "local.psd1"
             config.write_text("@{ Baseline = '" + str(args.baseline).replace("'", "''") + "' }\n", encoding="utf-8")
-            env = {**os.environ, "MODAVD_TOOLS_CONFIG": str(config)}
+            log = root / "query-log.txt"
+            fixture = root / "published-release.json"
+            # Inject the transport at the exact Python subprocess boundary, not on PATH
+            # (Windows may choose a real gh.exe ahead of a test .cmd shim).
+            startup_tool = release.HERE / "release_tools.py"
+            startup_tool.rename(startup_tool.with_name("release_tools_fixture.py"))
+            startup_tool.write_text(
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, str(Path(__file__).parent))\n"
+                "import release_tools_fixture as tool\n"
+                "real_run = tool.run\n"
+                "def offline_run(*args, **kwargs):\n"
+                "    if args[0] != 'gh':\n"
+                "        return real_run(*args, **kwargs)\n"
+                "    assert args == ('gh', 'release', 'view', 'v0.54.0', '--repo', 'github.com/ModAVD/ModAVD', "
+                "'--json', 'tagName,isDraft,isPrerelease,publishedAt,body,assets'), args\n"
+                "    with Path(os.environ['DOT118_QUERY_LOG']).open('a') as log:\n"
+                "        print('queried', file=log)\n"
+                "    return Path(os.environ['DOT118_RELEASE_DATA']).read_bytes()\n"
+                "tool.run = offline_run\n"
+                "sys.exit(tool.main())\n", encoding="ascii")
+            env = {**os.environ, "MODAVD_TOOLS_CONFIG": str(config), "GH_HOST": "fixture.invalid",
+                   "DOT118_QUERY_LOG": str(log), "DOT118_RELEASE_DATA": str(fixture)}
+            machine = {"version": "v0.54.0", "build": "0.54.0", "upstream": "36.5.0", "min_automas": None,
+                       "changes": {"v0.54.0": {"修复": ["fixture"]}}}
+            official = {"tagName": "v0.54.0", "isDraft": False, "isPrerelease": False,
+                        "publishedAt": "2026-01-01T00:00:00Z",
+                        "body": checks.machine_line(machine) + "\nSynthetic control\n" + checks.SEPARATOR,
+                        "assets": [{"name": "ModAVD-0.54.0-win-x64.zip", "state": "uploaded", "size": 42}]}
             command = ["pwsh", "-NoProfile", "-File", str(release.HERE / "release-chain.ps1"),
                        "-Build", "1.0", "-Version", args.version, "-WorkRoot", str(work),
                        "-NextOnly", "-MinUpdater", "0.54.0", "-Python", sys.executable]
@@ -2074,8 +2105,17 @@ class ReleaseChecks(unittest.TestCase):
                                  ("NextEngine", "next_engine"), ("NextEngineManifest", "next_engine_manifest"),
                                  ("WindowArchive", "window_archive"), ("WindowManifest", "window_manifest")):
                 command.extend(("-" + flag, str(getattr(args, member))))
-            for extra, expected in (([], "explicit -Version and -WindowSource"),
-                                    (["-WindowSource", str(args.window_source)], "No ManagerRepo:")):
+            source = ["-WindowSource", str(args.window_source)]
+            for extra, metadata, expected, calls in (
+                ([], None, "explicit -Version and -WindowSource", 0),
+                (source, None, "published release lookup failed", 1),
+                (source, {**official, "isPrerelease": True}, "is a prerelease", 1),
+                (source, official, "No ManagerRepo:", 1),
+            ):
+                if log.exists():
+                    log.unlink()
+                if metadata is not None:
+                    fixture.write_text(json.dumps(metadata), encoding="ascii")
                 result = subprocess.run(command + extra, env=env, capture_output=True, encoding="utf-8",
                                         errors="replace", timeout=25)
                 self.assertNotEqual(result.returncode, 0)
@@ -2083,6 +2123,9 @@ class ReleaseChecks(unittest.TestCase):
                 plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", result.stdout + result.stderr)
                 plain = re.sub(r"\n[ \t]*\|[ \t]+", " ", plain)
                 self.assertIn(expected, " ".join(plain.split()))
+                self.assertEqual(len(log.read_text().splitlines()) if log.exists() else 0, calls)
+                if metadata is None or metadata.get("isPrerelease"):
+                    self.assertNotIn("No ManagerRepo:", plain)
                 self.assertFalse(work.exists())
                 self.assertFalse(args.output.exists())
 

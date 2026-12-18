@@ -155,7 +155,14 @@ if ($NextOnly) {
     }
     try { $Python = Resolve-ReleasePython $Python; $WindowBaseline = Use-Local Baseline $null '-Baseline' }
     catch { Stop-Chain $_.Exception.Message }
-    Confirm-WindowRegistration (Join-Path $PSScriptRoot 'release_tools.py')
+    $startupTool = Join-Path $PSScriptRoot 'release_tools.py'
+    Confirm-WindowRegistration $startupTool
+    # This gate runs once at startup, before any git/release stages; assembly rechecks it.
+    $minimumArgs = @('next-only-min-updater-check', '--version', $Version, '--min-updater', $MinUpdater)
+    $minimumPolicy = (& $Python -B -I -X utf8 $startupTool @minimumArgs 2>&1) -join [Environment]::NewLine
+    if ($LASTEXITCODE -or $minimumPolicy.Trim() -cne 'verified') {
+        Stop-Chain "最低更新器预检失败 / minimum updater preflight failed: $minimumPolicy"
+    }
 } elseif ($NextSharedRuntime -or $NextSharedSources -or $Prefetch) {
     Stop-Chain '-NextSharedRuntime, -NextSharedSources and -Prefetch require -NextOnly'
 } elseif ($PSBoundParameters.ContainsKey('WindowArchive') -or $PSBoundParameters.ContainsKey('WindowManifest') -or
