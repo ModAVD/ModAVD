@@ -4862,7 +4862,7 @@ class ReleaseChecks(unittest.TestCase):
                                               "own": {"modavd": {"repo": str(pub)}}})
         return pub, src, out
 
-    def run_incoming_stage(self, root, repo, out, *, next_only, emu_src=None, keep=()):
+    def run_incoming_stage(self, root, repo, out, *, next_only, emu_src=None, keep=(), cwd=None):
         """Invoke the production Step 4 block and its Python CLI, without executing other release stages."""
         wrapper = root / "stage.ps1"
         wrapper.write_text("""
@@ -4894,7 +4894,7 @@ if (-not $stage) { throw 'No release Step 4' }
             args += ["-EmuSrc", str(emu_src)]
         if keep:
             args += ["-Kept", ",".join(keep)]
-        return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        return subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               encoding="utf-8", errors="replace", timeout=60)
 
     @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
@@ -5160,13 +5160,47 @@ if (-not $stage) { throw 'No release Step 4' }
         unknown = release.run("git", "-C", src, "format-patch", "-1", "--stdout")
         self.commit_files(pub, {"incoming/branding/0001.patch": icon, "incoming/input/0001.patch": window,
                                 "incoming/windows-next-qemu-misleading-name/0001.patch": unknown})
-        got = self.run_incoming_stage(root, pub, out, next_only=False, emu_src=root)
+        subdir = pub / "incoming"
+        got = self.run_incoming_stage(root, pub, out, next_only=False, emu_src=root, cwd=subdir)
         self.assertNotEqual(got.returncode, 0, got.stdout)
         self.assertIn("branding -> Next QEMU group (next/qemu/17124834)", got.stdout)
         self.assertIn("input -> window QEMU group (window/qemu/1.0.0)", got.stdout)
         self.assertIn("windows-next-qemu-misleading-name -> unknown; inspect the patch paths", got.stdout)
         self.assertEqual(release.git(pub, "status", "--porcelain"), "")
         self.assertFalse((out / "logs/incoming.json").exists())
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
+    def test_incoming_window_error_prefers_legacy_lock_to_package_version_guess(self):
+        root = self.folder()
+        pub, out = self.dual_incoming_fixture(root)
+        src = root / "src"
+        self.commit_files(src, {"android/android-ui/apps/fishtank/extra.cpp": b"1\n"}, message="Window example")
+        patch = release.run("git", "-C", src, "format-patch", "-1", "--stdout")
+        series = release.load(pub / "patches/series.json")
+        old_crashpad = next(r for r in series if r["dir"] == "window/crashpad/1.0.0")
+        crashpad = old_crashpad | {"dir": "window/crashpad/0.53.0"}
+        self.commit_files(pub, {"incoming/window-extra/0001.patch": patch,
+                                "patches/series.json": json.dumps(series + [crashpad]).encode(),
+                                f"patches/{crashpad['dir']}/0001-crashpad.patch":
+                                    (pub / "patches/window/crashpad/1.0.0/0001-crashpad.patch").read_bytes()})
+        snapshot = release.load(out / "snapshot.json")
+        snapshot["version"] = "0.53.0"
+        lock = snapshot["window_sources"]["lock"]
+        lock["release_version"] = "0.53.0"
+        groups = {"qemu": "qemu/0.53.0", "gfxstream": "gfxstream/0.53.0", "crashpad": crashpad["dir"]}
+        for project in lock["projects"]:
+            group = groups[window_source.PATCH_ROOTS[project["path"]]]
+            project.update(patch_group=group, tree=next(r["tree"] for r in series + [crashpad] if r["dir"] == group))
+            project.pop("reuse", None)
+        release.save(out / "snapshot.json", snapshot)
+        got = self.run_incoming_stage(root, pub, out, next_only=False, emu_src=root)
+        self.assertNotEqual(got.returncode, 0, got.stdout)
+        self.assertIn("window-extra -> window QEMU group (qemu/0.53.0)", got.stdout)
+        self.assertNotIn("window-extra -> window QEMU group (window/qemu/0.53.0", got.stdout)
+        self.assertEqual(release.git(pub, "status", "--porcelain"), "")
+        self.assertFalse((out / "logs/incoming.json").exists())
+        self.assertEqual(release.incoming_group_hint(pub, pub / "incoming/window-extra", {"version": "0.53.0"}),
+                         "window QEMU group (window/qemu/0.53.0; inferred from version)")
 
     def test_incoming_dual_does_not_count_an_export_alias_as_a_second_group(self):
         root = self.folder()
