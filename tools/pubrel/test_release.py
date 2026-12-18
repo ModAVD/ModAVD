@@ -2181,28 +2181,6 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no earlier released tag"):
             release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root)
 
-    def test_independent_window_older_archive_needs_matching_historical_lock(self):
-        root = self.folder()
-        archive, descriptor, _ = self.standalone_window_fixture(root)
-        old = _window_test_registration()
-        tag, commit = "v0.50.0", "a" * 40
-        earlier = {"tag": tag, "commit": commit}
-        with mock.patch.object(release, "release_tags", return_value={tag: ((0, 50, 0), commit)}), \
-                mock.patch.object(release, "historic_json", return_value=old["lock"]), \
-                mock.patch.object(release, "window_registration", return_value={**old, "reuse": earlier}) as auth:
-            reused = release.verified_window_registration(root, (archive, descriptor), "0.50.1", root,
-                                                         repository=root)
-            auth.assert_called_once_with(root, "0.50.0", root, history=earlier, repository=root)
-            self.assertEqual(reused["reuse"], earlier)
-            self.assertIn("窗口沿用 0.50.0 成品",
-                          release.render_components("0.50.1", 50, {}, window_reuse={"version":"0.50.0", **earlier}))
-            with self.assertRaisesRegex(ValueError, "needs a rebuild"):
-                release.verified_window_registration(root, (archive, descriptor), "0.50.1", root,
-                                                     repository=root, require_rebuilt=True)
-        with mock.patch.object(release, "release_tags", return_value={}):
-            with self.assertRaisesRegex(ValueError, "no matching published lock"):
-                release.verified_window_registration(root, (archive, descriptor), "0.50.1", root, repository=root)
-
     def test_community_notice_preflight_checks_dynamic_supplements_and_bad_files(self):
         own = {"launcher": {"filename": "test.apk"}, "community": {"tag": "public"},
                "community_flutter": {"files": {"unlisted.exe": "test"}}}
@@ -2393,7 +2371,7 @@ class ReleaseChecks(unittest.TestCase):
         groups = [{**g, "replayed": True, "head": head} for g, head in zip(reversed(release.next_series(path)),
                                                                           ["d" * 40, "e" * 40])]
         archive, manifest = self.engine_artifact(root, groups=groups, upstream=upstream)
-        args = SimpleNamespace(next_engine_manifest=manifest, repository=root)
+        args = SimpleNamespace(next_engine_manifest=manifest, next_engine=archive, version="0.50.0", repository=root)
         base = self.next_engine_base(root)
         release.next_engine_series(args)
         info = release.next_engine_info(archive, manifest, "0.50.0", path, base)
@@ -2459,21 +2437,23 @@ class ReleaseChecks(unittest.TestCase):
                 release.next_series(path)
 
     def test_next_engine_series_check_alone(self):
-        """The release chain's reuse check compares only the build manifest's groups with the plan, without the ZIP."""
+        """The release chain's reuse check checks the exact artifact and the registered groups."""
         root = self.folder()
         (root / "patches").mkdir()
         row = {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": "a" * 40, "count": 5, "tree": "b" * 40}
         release.save(root / "patches/series.json", [{"dir": "qemu/0.50.0", "repo": "external/qemu", "base": "a" * 40,
                                                     "count": 9, "tree": "a" * 40}, row])
-        manifest = root / "build-next-manifest.json"
-        args = SimpleNamespace(next_engine_manifest=str(manifest), repository=str(root))
         group = {k: row[k] for k in ("dir", "repo", "base", "tree")}
+        archive, manifest = self.engine_artifact(root, groups=[{**group, "patches": 5, "replayed": True}])
+        self.next_engine_base(root / "patches")
+        good = release.load(manifest)
+        args = SimpleNamespace(next_engine_manifest=manifest, next_engine=archive, version="0.50.0", repository=root)
         for groups, ok in [([{**group, "patches": 5, "replayed": True}], True),
                            ([{**group, "patches": 6, "replayed": True}], False),
                            ([{**group, "patches": 5, "tree": "c" * 40, "replayed": True}], False),
                            ([{**group, "patches": 5, "replayed": False}], False),
                            ([], False)]:
-            manifest.write_text(json.dumps({"schema": 2, "groups": groups}), encoding="utf-8")
+            release.save(manifest, {**good, "groups": groups})
             if ok:
                 release.next_engine_series(args)
             else:
@@ -5685,6 +5665,10 @@ $IssueNumbers = @('718')
 $script:EngineReusePlan = [pscustomobject]@{version='0.54.0';omitted=@([pscustomobject]@{issues=@(718);pr=727})}
 function Note([string]$m) { Write-Host $m }
 function Get-GhJson { throw 'held issue should not be queried' }
+function Get-PreviousEngineRegistration { }
+function Get-PreviousPublishedSeries { }
+function Get-IssuePatchText { }
+function Read-ReleaseComponents { @{components=@{}} }
 Find-Issues @() | ConvertTo-Json -Compress
 """
         code, got = self.pwsh_script(text)
