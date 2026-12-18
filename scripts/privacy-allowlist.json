@@ -133,6 +133,12 @@
       "reason": "Reviewed upstream attribution, vocabulary, encoded test data, or documented upstream example; exact file path and complete printable string."
     },
     {
+      "path": "sdk/emulator/engine-next/bin/qemu-system-x86_64.exe",
+      "rule": "realname",
+      "string_sha256": "122ab4029fa248b09b1f97c14146f3c9b4f82661f57f532b06e7fa7ca33e7249",
+      "reason": "Reviewed upstream attribution, vocabulary, encoded test data, or documented upstream example; exact file path and complete printable string."
+    },
+    {
       "path": "sdk/emulator/qemu/windows-x86_64/qemu-system-x86_64.exe",
       "rule": "user-path",
       "string_sha256": "63c7fab47ed1c7de8254ff1d39431b4f3dc1d738364fc512aadfd62d6c9e30f5",
