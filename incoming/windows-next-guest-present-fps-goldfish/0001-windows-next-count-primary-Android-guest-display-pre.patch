@@ -1,0 +1,254 @@
+From 2b991287a69b4867510d6adb3b9c416fb554650d Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 03:21:43 +0800
+Subject: [PATCH] windows-next: count primary Android guest display presents
+
+---
+ emulator/libs/display_pipeline/BUILD.bazel    | 11 +++++
+ .../display_pipeline/guest_present_meter.cc   | 16 +++++++
+ .../goldfish/display/guest_present_meter.h    | 47 +++++++++++++++++++
+ .../goldfish/display/guest_present_meter_c.h  | 22 +++++++++
+ .../emulator_controller_methods/BUILD.bazel   |  1 +
+ .../display_service.cc                        | 32 +++++++++++++
+ .../hal/virtio_gpu_gfxstream/BUILD.bazel      |  1 +
+ .../virtio_gpu_gfxstream.c                    |  7 +++
+ 8 files changed, 137 insertions(+)
+ create mode 100644 emulator/libs/display_pipeline/guest_present_meter.cc
+ create mode 100644 emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter.h
+ create mode 100644 emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter_c.h
+
+diff --git a/emulator/libs/display_pipeline/BUILD.bazel b/emulator/libs/display_pipeline/BUILD.bazel
+index c3bb4a0..3c4f3ca 100644
+--- a/emulator/libs/display_pipeline/BUILD.bazel
++++ b/emulator/libs/display_pipeline/BUILD.bazel
+@@ -183,3 +183,14 @@ clang_tidy_test(
+     ],
+     tidy_config_file = "//:clang_tidy_config",
+ )
++
++cc_library(
++    name = "guest_present_meter",
++    srcs = ["guest_present_meter.cc"],
++    hdrs = [
++        "include/goldfish/display/guest_present_meter.h",
++        "include/goldfish/display/guest_present_meter_c.h",
++    ],
++    includes = ["include"],
++    visibility = ["//visibility:public"],
++)
+diff --git a/emulator/libs/display_pipeline/guest_present_meter.cc b/emulator/libs/display_pipeline/guest_present_meter.cc
+new file mode 100644
+index 0000000..c6422f0
+--- /dev/null
++++ b/emulator/libs/display_pipeline/guest_present_meter.cc
+@@ -0,0 +1,16 @@
++#include "goldfish/display/guest_present_meter.h"
++
++namespace {
++auto& PrimaryGuestPresentMeter() {
++    static goldfish::display::GuestPresentMeter meter;
++    return meter;
++}
++}  // namespace
++
++void goldfish_record_primary_guest_present() {
++    PrimaryGuestPresentMeter().Record(goldfish::display::GuestPresentMeter::Clock::now());
++}
++
++GoldfishGuestPresentStats goldfish_read_primary_guest_present_stats() {
++    return PrimaryGuestPresentMeter().Read();
++}
+diff --git a/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter.h b/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter.h
+new file mode 100644
+index 0000000..96642f0
+--- /dev/null
++++ b/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter.h
+@@ -0,0 +1,47 @@
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <limits>
++
++#include "goldfish/display/guest_present_meter_c.h"
++
++namespace goldfish::display {
++
++// Every increment originates in one successful primary scanout RESOURCE_FLUSH.
++// Reads, repeats of the current surface and empty wall-clock seconds do not
++// commit samples. Closing a nonempty bucket always requires an actual flush.
++class GuestPresentMeter {
++public:
++    using Clock = std::chrono::steady_clock;
++    // Record() has exactly one producer: this device's QEMU command handler
++    // holds the BQL. Publish atomically; the RPC thread must never make the
++    // QEMU thread wait on a cross-thread meter lock.
++    void Record(Clock::time_point now) {
++        constexpr auto interval = std::chrono::seconds(1);
++        if (submitted_ == 0) {
++            start_ = now;
++        } else if (now - start_ >= interval) {
++            last_fps_.store(count_, std::memory_order_relaxed);
++            start_ = now - ((now - start_) % interval);
++            count_ = 0;
++        }
++        if (count_ < (std::numeric_limits<uint32_t>::max)()) ++count_;
++        published_submitted_.store(++submitted_, std::memory_order_release);
++    }
++
++    GoldfishGuestPresentStats Read() const {
++        return {published_submitted_.load(std::memory_order_acquire),
++                last_fps_.load(std::memory_order_relaxed)};
++    }
++
++private:
++    static_assert(std::atomic<uint64_t>::is_always_lock_free);
++    std::atomic<uint64_t> published_submitted_{0};
++    std::atomic<uint32_t> last_fps_{0};
++    uint64_t submitted_ = 0;
++    Clock::time_point start_{};
++    uint32_t count_ = 0;
++};
++
++}  // namespace goldfish::display
+diff --git a/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter_c.h b/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter_c.h
+new file mode 100644
+index 0000000..d7d31b0
+--- /dev/null
++++ b/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter_c.h
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct GoldfishGuestPresentStats {
++    uint64_t submitted;
++    // Zero means this process has not finalized a nonempty bucket yet.
++    uint32_t last_committed_fps;
++} GoldfishGuestPresentStats;
++
++// Only successful guest flushes presented to scanout 0 call this function.
++void goldfish_record_primary_guest_present(void);
++
++GoldfishGuestPresentStats goldfish_read_primary_guest_present_stats(void);
++
++#ifdef __cplusplus
++}  // extern "C"
++#endif
+diff --git a/emulator/plugin/grpc/services/emulator_controller_methods/BUILD.bazel b/emulator/plugin/grpc/services/emulator_controller_methods/BUILD.bazel
+index 927987d..1c7c7a6 100644
+--- a/emulator/plugin/grpc/services/emulator_controller_methods/BUILD.bazel
++++ b/emulator/plugin/grpc/services/emulator_controller_methods/BUILD.bazel
+@@ -37,6 +37,7 @@ cc_library(
+         "//emulator/libs/async:async_api",
+         "//emulator/libs/cpu",
+         "//emulator/libs/display_pipeline:core",
++        "//emulator/libs/display_pipeline:guest_present_meter",
+         "//emulator/libs/display_pipeline:cpu_pipeline",
+         "//emulator/libs/eventing",
+         "//emulator/libs/fps_calculator",
+diff --git a/emulator/plugin/grpc/services/emulator_controller_methods/display_service.cc b/emulator/plugin/grpc/services/emulator_controller_methods/display_service.cc
+index 14d4193..82fd8b0 100644
+--- a/emulator/plugin/grpc/services/emulator_controller_methods/display_service.cc
++++ b/emulator/plugin/grpc/services/emulator_controller_methods/display_service.cc
+@@ -12,6 +12,10 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
++#include "goldfish/display/guest_present_meter_c.h"
++
++#include <chrono>
++
+ #include "display_service.h"
+ 
+ #include <algorithm>
+@@ -257,6 +261,7 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
+     absl::Hash<std::string> hasher;
+     ::goldfish::FpsCalculator fps_calculator(10);
+ 
++
+     bool client_available = !context->IsCancelled();
+ 
+     bool last_frame_was_empty = reply.format().width() == 0;
+@@ -264,6 +269,16 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
+     ::goldfish::display::SharedDisplay display;
+     const bool hw_sensor_hinge = ::goldfish::avd::GetAvd().Props().hw_config.hw_sensor_hinge;
+     const bool foldable_primary = hw_sensor_hinge && request->display() == 0;
++    // Do not offer a primary-scanout metric for a different/foldable display.
++    // An additive extension of the existing stream, not a pixel message.
++    // Legacy clients never receive these opt-in control packets.
++    const auto& metadata = context->client_metadata();
++    const auto fps_option = metadata.find("x-modavd-guest-present-fps");
++    const bool report_guest_frames =
++            request->display() == 0 && !foldable_primary && fps_option != metadata.end() &&
++            fps_option->second == "1";
++    uint32_t last_guest_fps_sent = 0;
++    auto last_guest_probe = std::chrono::steady_clock::time_point{};
+     while (!context->IsCancelled()) {
+         auto res = mMultiDisplay.GetActiveDisplay(request->display(), hw_sensor_hinge);
+         if (res.ok()) {
+@@ -564,6 +579,23 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
+             }
+             last_frame_was_empty = empty_frame;
+         }
++
++        if (report_guest_frames && client_available && !context->IsCancelled()) {
++            const auto now = std::chrono::steady_clock::now();
++            if (now - last_guest_probe >= std::chrono::milliseconds(100)) {
++                last_guest_probe = now;
++                const auto stats = goldfish_read_primary_guest_present_stats();
++                if (stats.last_committed_fps && stats.last_committed_fps != last_guest_fps_sent) {
++                    // No ImageFormat, pixels, timestamp or image sequence.
++                    // This short, versioned string is an opt-in control record.
++                    Image telemetry;
++                    telemetry.set_image("modavd.guest-present-fps.v1:" +
++                                        std::to_string(stats.last_committed_fps));
++                    client_available = writer->Write(telemetry);
++                    if (client_available) last_guest_fps_sent = stats.last_committed_fps;
++                }
++            }
++        }
+     }
+     return Status::OK;
+ }
+diff --git a/emulator/plugin/hal/virtio_gpu_gfxstream/BUILD.bazel b/emulator/plugin/hal/virtio_gpu_gfxstream/BUILD.bazel
+index fa769b3..accff19 100644
+--- a/emulator/plugin/hal/virtio_gpu_gfxstream/BUILD.bazel
++++ b/emulator/plugin/hal/virtio_gpu_gfxstream/BUILD.bazel
+@@ -92,6 +92,7 @@ cc_library(
+     deps = [
+         ":gfxstream_renderer",
+         ":virtio_gpu_slot_index",
++        "//emulator/libs/display_pipeline:guest_present_meter",
+         "@pixman//:pixman-1",
+         "@qemu//:qemu-headers-exported",
+     ],
+diff --git a/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream.c b/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream.c
+index 3487ba5..414a7b5 100644
+--- a/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream.c
++++ b/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+ 
+ #include "goldfish/devices/virtio_gpu_gfxstream/virtio_gpu_gfxstream.h"
++#include "goldfish/display/guest_present_meter_c.h"
+ 
+ // clang-format off
+ // IWYU pragma: begin_keep
+@@ -584,6 +585,12 @@ static void gfxstream_cmd_resource_flush(VirtIOGPU* g, struct virtio_gpu_ctrl_co
+         scanout = &vb->scanout[i];
+         if ((res->scanout_bitmask & (1u << i)) && scanout->resource_id == rf.resource_id &&
+             qemu_console_is_visible(scanout->con)) {
++            // Count the guest command once for the primary scanout, before
++            // waking screenshot listeners. Do not count replay/readback paths
++            // or a second scanout showing the same resource.
++            if (i == 0) {
++                goldfish_record_primary_guest_present();
++            }
+             dpy_gfx_update_full(scanout->con);
+         }
+     }
