@@ -1565,7 +1565,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         }
         $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；回归过了再合。", '',
             '## 这个 PR 里有什么', '') + $commits + @('', '## 组件', '',
-            "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)，经典引擎 KernelSU 模块 $($own.kernelsu.version)$(if ($own.community) { "；社区版 NuxtUI $($own.community.tag)" })$(if ($own.community_flutter) { "；社区版 FlutterUI $($own.community_flutter.tag)" })。",
+            "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)$(if ($own.kernelsu_classic) { "，经典引擎 KernelSU 模块 $($own.kernelsu_classic.version)" })$(if ($own.community) { "；社区版 NuxtUI $($own.community.tag)" })$(if ($own.community_flutter) { "；社区版 FlutterUI $($own.community_flutter.tag)" })。",
             "应用列表桌面 [$($own.launcher.version)](https://github.com/ModAVD/ModAVDLauncher/tree/$($own.launcher.commit))，SHA-256 ``$($own.launcher.sha256)``。") + $engineLine + @('',
             '## 补丁目录', '') + @($sources | Where-Object { $_.Dir } | ForEach-Object { "- $($_.Name)：``$($_.Dir)``$(if ($_.Dir -in $prevDirs) { '（沿用）' } else { '（新）' })" }) + @('', '## 包', '') +
         @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + @('', '## 这一版关的 issue', '',

@@ -187,38 +187,6 @@ function Run-Python([string[]]$Arguments) {
     & $Python -I -X utf8 $helper @Arguments
     if ($LASTEXITCODE -ne 0) { throw "release_tools.py 返回 $LASTEXITCODE" }
 }
-# -CommunityManager latest：取 ModAVD/ModAVD-NuxtUI 最新的 Release（含预发布，不含草稿），把它的 win-x64 ZIP 和 SHA256SUMS.txt
-# 下载到 <OutputRoot>\community-manager\<时间> 这个新建的空目录，用 release_tools.py community-check 核过再用。社区维护的，
-# 不跟它对 tag、不管它能不能用；取不到、核不过只警告，返回 ''（包里不带），照常打包。
-function Get-LatestCommunityManager {
-    $repo = 'ModAVD/ModAVD-NuxtUI'
-    $previous = [Console]::OutputEncoding
-    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-    try {
-        $tag = (& gh release list --repo $repo --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName' 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or -not $tag) { Write-Warning "社区版管理器：$repo 没有 Release 或查不到（gh：$tag），包里不带"; return '' }
-        $dir = Join-Path $root ('community-manager\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-        if (Test-Path -LiteralPath $dir) { Write-Warning "社区版管理器：下载目录已存在：$dir，包里不带"; return '' }
-        New-Item -ItemType Directory -Path $dir | Out-Null
-        $got = (& gh release download $tag --repo $repo --dir $dir --pattern 'ModAVD-NuxtUI-*-win-x64.zip' --pattern 'SHA256SUMS.txt' 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0) { Write-Warning "社区版管理器：下载 $repo $tag 失败（gh：$got），包里不带"; return '' }
-        $zips = @(Get-ChildItem -LiteralPath $dir -File -Filter 'ModAVD-NuxtUI-*-win-x64.zip')
-        if ($zips.Count -ne 1) { Write-Warning "社区版管理器：$repo $tag 的 win-x64 ZIP 不是正好一个（$($zips.Count) 个），包里不带"; return '' }
-        $zipPath = $zips[0].FullName
-        $checked = (& $Python -I -X utf8 $helper community-check --community-manager $zipPath 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0) { Write-Warning "社区版管理器：$repo $tag 核不过（$checked），包里不带"; return '' }
-        $info = ($checked -split "`n" | Select-Object -Last 1) | ConvertFrom-Json
-        # NOTICE 按文件名里的版本写 tag v<版本>：和 Release 的 tag 对不上就不带，免得 NOTICE 指错源码
-        if ($info.tag -cne $tag) { Write-Warning "社区版管理器：Release 的 tag 是 $tag，ZIP 名里的版本是 $($info.tag)，对不上，包里不带"; return '' }
-        Write-Host "社区版管理器：$repo $tag，$($info.file) SHA-256 $($info.sha256)（$zipPath）"
-        return $zipPath
-    } catch {
-        Write-Warning "社区版管理器：取最新 Release 出错（$($_.Exception.Message)），包里不带"
-        return ''
-    } finally {
-        [Console]::OutputEncoding = $previous
-    }
-}
 function Step([int]$StepNumber, [string]$Title, [scriptblock]$Action) {
     Write-Host "[$StepNumber/8] $Title"
     try { & $Action } catch { throw "步骤 $StepNumber（$Title）失败：$($_.Exception.Message)" }

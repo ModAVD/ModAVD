@@ -1,4 +1,5 @@
 """Pin-based packaging fixtures: no network or installed SDK needed."""
+import base64
 import contextlib
 import csv
 import hashlib
@@ -159,11 +160,58 @@ class Pins(unittest.TestCase):
             fixture_git(repo, "tag", pin["tag"])
         args = SimpleNamespace(components_dir=cache, repository=root)
         with mock.patch.object(pins, "load_pins", return_value=self.data):
-            sources = release.collect_sources(args, "0.55.1", "v0.55.0")
+            sources = release.collect_sources(args, "1.2.0", "v0.55.0")
         name, repo, head, prefix, version, previous_pin = next(row for row in sources if row[0] == "ModAVDManager")
         self.assertEqual((name, version, previous_pin), ("ModAVDManager", "1.2.0", "v1.0.0"))
         items, _ = release.new_fragments(repo, head, prefix, version, previous_pin=previous_pin)
         self.assertEqual([row[2] for row in items], ["Intermediate fix", "New fix"])
+
+    def test_collection_legacy_fallback_excludes_external_notes(self):
+        root = self.root / "product"
+        init(root)
+        save_file(root, "README", b"legacy package, not a component pins table")
+        commit(root, "old package")
+        fixture_git(root, "tag", "v0.54.1")
+        cache = self.root / "offline"
+        self.data["components"]["manager"]["tag"] = "v1.0.0"
+        for name, pin in self.data["components"].items():
+            repo = cache / ".sources" / name / pin["tag"]
+            init(repo)
+            save_file(repo, "changelog.d/old.fix.md", "旧修复\nOld fix\n".encode())
+            commit(repo, "legacy note")
+            if name not in pins.EXTERNAL_COMPONENTS:
+                fixture_git(repo, "tag", "v0.54.1")
+            save_file(repo, "changelog.d/new.fix.md", f"新修复\nNew from {name}\n".encode())
+            commit(repo, "new note")
+            fixture_git(repo, "tag", pin["tag"])
+        args = SimpleNamespace(components_dir=cache, repository=root)
+        with (mock.patch.object(pins, "load_pins", return_value=self.data),
+              mock.patch.object(pins, "source_checkout", wraps=pins.source_checkout) as selected):
+            sources = release.collect_sources(args, "1.0.0", "v0.54.1")
+        self.assertEqual({call.args[1] for call in selected.call_args_list}, set(pins.REPOSITORIES) - pins.EXTERNAL_COMPONENTS)
+        for name, repo, commit_id, prefix, version, previous_pin in sources[1:]:
+            self.assertEqual(previous_pin, "v0.54.1")
+            items, _ = release.new_fragments(repo, commit_id, prefix, version, previous_pin=previous_pin)
+            self.assertEqual(len(items), 1)
+            self.assertTrue(items[0][2].startswith("New from "))
+
+    def test_collection_reports_missing_manager_release_before_source_fetch(self):
+        self.data["components"]["manager"]["tag"] = "v1.0.0"
+        args = SimpleNamespace(component_cache=self.root)
+        with (mock.patch.object(pins, "load_pins", return_value=self.data),
+              mock.patch.object(pins, "source_checkout") as source,
+              mock.patch.object(pins, "published_assets") as published):
+            with self.assertRaisesRegex(ValueError, "release-component.ps1 -Repo ModAVDManager -Version 0.54.1"):
+                release.collect_sources(args, "0.54.1", None)
+            published.assert_not_called()
+            published.side_effect = ValueError("Not Found (HTTP 404)")
+            with self.assertRaisesRegex(ValueError, "Not Found.*release-component.ps1 -Repo ModAVDManager -Version 1.0.0"):
+                release.collect_sources(args, "1.0.0", None)
+            published.side_effect = None
+            published.return_value = {"SHA256SUMS.txt"}
+            with self.assertRaisesRegex(ValueError, "lacks ModAVDManager-1.0.0-win-x64.zip.*release-component.ps1"):
+                release.collect_sources(args, "1.0.0", None)
+            source.assert_not_called()
 
     def test_tag_archive_is_from_pin_not_dirty_worktree(self):
         source = self.root / "archive-repo"
@@ -231,13 +279,160 @@ class Pins(unittest.TestCase):
         mock_gh = mock.Mock()
         mock_gh.ref_commit = mock.Mock(return_value="f" * 40)
         tags = ci.component_tags(mock_gh, data)
-        mock_gh.ref_commit.assert_any_call("ModAVD/ModAVDInstallerX", "tags/26.09")
+        self.assertNotIn("ModAVDInstallerX", tags)
+        self.assertNotIn("ModAVD-NuxtUI", tags)
+        self.assertNotIn("ModAVD-FlutterUI", tags)
         mock_gh.pull.return_value = {"merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "a" * 40}
         mock_gh.compare_status.return_value = "ahead"
         self.assertEqual(ci.check_pr(mock_gh, "ModAVDLauncher#22", "b" * 40, tags, [], independent=True), "")
         mock_gh.compare_status.assert_called_once_with("ModAVD/ModAVDLauncher", "a" * 40, "f" * 40)
         mock_gh.compare_status.return_value = "behind"
         self.assertIn("不在 v1.3.0", ci.check_pr(mock_gh, "ModAVDLauncher#22", "b" * 40, tags, [], independent=True))
+
+    def test_external_issue_references_neither_block_nor_prove_a_fix(self):
+        selected = {name: pin["tag"] for name, pin in self.data["components"].items()}
+        vendor = ["ModAVDInstallerX#9", "ModAVD-NuxtUI#10", "ModAVD-FlutterUI#11"]
+        refs = [{"issue": n, "prs": pr, "kind": "close", "note": ""} for n, pr in enumerate(
+            (["ModAVDLauncher#22", *vendor], vendor), start=1)]
+        data = ci.load_issues({"version": "0.55.0", "manager": "1.0.0", "components": selected, "issues": refs})
+        gh = mock.Mock()
+        gh.ref_commit.return_value = "f" * 40
+        gh.pull.return_value = {"merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "a" * 40}
+        gh.compare_status.return_value = "ahead"
+        gh.issue.return_value = {"state": "open", "title": "fixture", "labels": [ci.PENDING]}
+        gh.issue_comments.return_value = []
+        plan = ci.plan_issues(gh, "ModAVD/ModAVD", data, "v0.55.0", "b" * 40, [])
+        self.assertEqual([row["action"] for row in plan], ["close", "skip"])
+        self.assertEqual(plan[0]["prs"], refs[0]["prs"])
+        gh.pull.assert_called_once_with("ModAVD/ModAVDLauncher", 22)
+
+    def test_bridge_source_text_uses_tagged_archive_not_modavd_checkout(self):
+        bridge = {"tag": "v1.2.3", "commit": "b" * 40}
+        manager = {"tag": "v1.0.0", "version": "1.0.0", "commit": "c" * 40, "go": "go1.27.0"}
+        text = release.own_sources_text({"modavd": {"commit": "a" * 40}, "bridge": bridge, "manager": manager, "ime": None})
+        self.assertIn(f"ModAVDBridge v1.2.3（提交 {bridge['commit']}）", text)
+        for folder in ("bridge", "prefetch"):
+            self.assertIn(f"ModAVDBridge/{folder}/", text)
+            self.assertIn(f"/ModAVD/ModAVDBridge/tree/{bridge['commit']}/{folder}", text)
+        self.assertNotIn("ModAVD/bridge", text)
+
+
+class PinProposals(unittest.TestCase):
+    base = "a" * 40
+    head = "b" * 40
+    name = "bridge"
+    tag = "v9.9.9"
+    branch = f"pin/{name}-{tag}"
+
+    def setUp(self):
+        self.before = pins.PIN_PATH.read_text(encoding="utf-8")
+        self.after = pin_follow.updated_pin(self.before, self.name, self.tag)
+        self.ref = None
+        self.pr = None
+        self.fail_pr = False
+        self.files = [(pin_follow.PIN_FILE, "modified")]
+        self.author = pin_follow.BOT_AUTHOR
+        self.runs = []
+        self.actions = []
+
+    def github(self, endpoint, *, method="GET", body=None, paginate=False):
+        path = endpoint.split("repos/ModAVD/ModAVD/", 1)[1]
+        self.actions.append((method, path))
+        if path.startswith("pulls?"):
+            return [self.pr] if self.pr else []
+        if path == "pulls" and method == "POST":
+            if self.fail_pr:
+                raise RuntimeError("GitHub Actions is not permitted to create or approve pull requests")
+            self.pr = {"html_url": "https://example.invalid/pr/1", "head": {"sha": self.ref}}
+            return self.pr
+        if path.startswith("git/matching-refs/"):
+            return [{"ref": f"refs/heads/{self.branch}", "object": {"sha": self.ref}}] if self.ref else []
+        if path == "git/refs" and method == "POST":
+            self.ref = body["sha"]
+            return {}
+        if path == f"git/refs/heads/{self.branch}" and method == "DELETE":
+            self.ref = None
+            return None
+        if path == f"git/ref/heads/{self.branch}":
+            return {"object": {"sha": self.ref}}
+        if path == f"git/commits/{self.base}":
+            return {"tree": {"sha": "c" * 40}}
+        if path == f"git/commits/{self.head}":
+            return {"author": self.author, "parents": [{"sha": self.base}]}
+        if path == "git/trees" and method == "POST":
+            assert body["tree"] == [{"path": pin_follow.PIN_FILE, "mode": "100644", "type": "blob", "content": self.after}]
+            return {"sha": "d" * 40}
+        if path == "git/commits" and method == "POST":
+            return {"sha": self.head}
+        if path == f"compare/{self.base}...{self.head}":
+            return {"files": [{"filename": name, "status": status} for name, status in self.files]}
+        if path.startswith(f"contents/{pin_follow.PIN_FILE}?ref="):
+            return {"content": base64.b64encode((self.before if path.endswith(self.base) else self.after).encode()).decode()}
+        if path.startswith("actions/workflows/check.yml/runs?"):
+            assert self.head in path and "event=workflow_dispatch" in path
+            return {"workflow_runs": self.runs}
+        raise AssertionError((method, path))
+
+    def propose(self):
+        with (mock.patch.object(pin_follow, "api", side_effect=self.github),
+              mock.patch.object(pin_follow.subprocess, "run") as run,
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            pin_follow.create_proposal(self.name, self.tag, self.after, self.base)
+            return run
+
+    def test_create_proposal_dispatches_required_workflow_at_exact_branch(self):
+        run = self.propose()
+        self.assertEqual(self.ref, self.head)
+        self.assertEqual(self.pr["head"]["sha"], self.head)
+        run.assert_called_once_with(["gh", "workflow", "run", "check.yml", "--ref", self.branch,
+                                     "--repo", "github.com/ModAVD/ModAVD"], check=True, timeout=90)
+
+    def test_failed_pr_removes_only_new_branch_and_reports_settings(self):
+        self.fail_pr = True
+        with self.assertRaisesRegex(RuntimeError, "Allow GitHub Actions to create and approve pull requests"):
+            self.propose()
+        self.assertIn(("DELETE", f"git/refs/heads/{self.branch}"), self.actions)
+        self.assertIsNone(self.ref)
+
+    def test_reopens_verified_residual_branch_without_rewriting(self):
+        self.ref = self.head
+        self.propose().assert_called_once()
+        self.assertIn(("POST", "pulls"), self.actions)
+        self.assertNotIn(("POST", "git/refs"), self.actions)
+        self.assertEqual(self.ref, self.head)
+
+    def test_does_not_use_unrelated_residual_branch(self):
+        self.ref = self.head
+        self.files.append(("other.txt", "modified"))
+        self.propose().assert_not_called()
+        self.assertNotIn(("POST", "pulls"), self.actions)
+        self.assertEqual(self.ref, self.head)
+
+    def test_existing_pr_skips_duplicate_and_recovers_missing_dispatch(self):
+        self.ref = self.head
+        self.pr = {"head": {"sha": self.head}}
+        self.propose().assert_called_once()
+        self.runs = [{"head_sha": self.head}]
+        self.propose().assert_not_called()
+        self.assertNotIn(("POST", "pulls"), self.actions)
+
+    def test_ref_change_never_dispatches_against_wrong_head(self):
+        self.ref = "f" * 40
+        self.pr = {"head": {"sha": self.head}}
+        with self.assertRaisesRegex(RuntimeError, "branch moved"):
+            self.propose()
+        self.assertNotIn(("POST", "pulls"), self.actions)
+
+    def test_proposal_error_does_not_stop_later_components(self):
+        releases = [{"tag_name": self.tag}]
+        with (mock.patch.object(sys, "argv", ["pin_follow.py", "--apply"]),
+              mock.patch.object(pin_follow.subprocess, "run", return_value=SimpleNamespace(stdout=self.base)),
+              mock.patch.object(pin_follow, "api", return_value=releases),
+              mock.patch.object(pin_follow, "create_proposal", side_effect=[RuntimeError("first PR failed")] + [None] * 8) as propose,
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(pin_follow.main(), 1)
+            self.assertGreater(propose.call_count, 1)
+            self.assertIn("first PR failed", errors.getvalue())
 
 
 if __name__ == "__main__":

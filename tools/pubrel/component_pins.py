@@ -44,6 +44,7 @@ DIRECT = {
 INSTALLER_TARGET = "components/installerx-revived.apk"
 INSTALLER_SOURCE = re.compile(r"InstallerX-Revived-([0-9.]+)-[0-9a-f]{12}\.tar\.gz")
 APK_COMPS = {"ime", "launcher", "installerx"}
+EXTERNAL_COMPONENTS = frozenset({"community_nuxtui", "community_flutter", "installerx"})
 
 
 def tag_key(name, tag):
@@ -92,12 +93,16 @@ def parse_pins(data):
     return data
 
 
+def manager_release_hint(version):
+    return f"先用 release-component.ps1 -Repo ModAVDManager -Version {version} 发管理器"
+
+
 def require_manager_version(data, version):
     tag = data["components"]["manager"]["tag"]
     if tag != f"v{version}":
         raise ValueError(
             f"ModAVDManager pin {tag} must equal package version v{version}; "
-            f"先用 release-component.ps1 -Repo ModAVDManager -Version {version} 发管理器")
+            + manager_release_hint(version))
     return tag
 
 

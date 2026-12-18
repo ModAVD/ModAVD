@@ -186,8 +186,7 @@ FLUTTER_INPUTS = {FLUTTER_EXE: "ModAVD.exe", FLUTTER_NOTICE: "NOTICE"}
 PACKAGE_TOOLS = ["modavd-bridge.ps1"]
 # ModAVD's programs go into OWN_SOURCES_NAME. Each public repository is archived under its own folder:
 # ModAVDLauncher at its pinned commit, ModAVDManager at the tag of the shipped ZIP, ModAVDHostIME
-# at the tag whose release checksums list the shipped APK, and bridge/ (the arm64 execution bridge) and prefetch/ (the
-# launch prefetch program) of the ModAVD release checkout at the commit the bundled scripts come from.
+# at the tag of the shipped APK, and ModAVDBridge at the tag of the shipped execution bridge and launch prefetch.
 OWN_SOURCES_NAME = "modavd-src.tar.xz"
 # Added at the root of modavd-src/ (archive name: path in this repository, read from its HEAD): the AGPL-3.0 full
 # text and what in the archive is whose and where each part is published.
@@ -215,15 +214,15 @@ OWN_SOURCES_TEXT = """
                             （提交 {manager_commit}），即它的 Release 附件 ModAVDManager-{manager_version}-win-x64.zip
                             的源码。Go {go}，用其中的 build.ps1 编（固定 go.mod 的 toolchain、-trimpath，同一份源码
                             编出的字节相同）。https://github.com/ModAVD/ModAVDManager
-{ime}{launcher}{extras}     ModAVDBridge/bridge/         sdk\\emulator\\resources\\modavd 里的 arm64 执行桥：ModAVD 仓库提交 {modavd_commit} 的
-                            bridge/。libmodavd_bridge.so（nbshim/jni）、libmodavd_gate.so（companion/jni）用
+{ime}{launcher}{extras}     ModAVDBridge/bridge/         arm64 执行桥（经典和新引擎）：ModAVDBridge {bridge_tag}（提交 {bridge_commit}）的
+                            bridge/。libmodavd_bridge.so（nbshim/jni）、libmodavd_gate*.so（companion/jni）用
                             Android NDK r27c 的 ndk-build 按 jni 下的 Android.mk / Application.mk 编（bridge/scripts）；
-                            modavd_bridge.rc 是原文件。https://github.com/ModAVD/ModAVDBridge/tree/main/bridge
-     ModAVDBridge/prefetch/       同一目录里的启动预读客体程序 modavd-prefetch：同一提交的 prefetch/，用 Android NDK r27c
+                            modavd_bridge.rc 是原文件。https://github.com/ModAVD/ModAVDBridge/tree/{bridge_commit}/bridge
+     ModAVDBridge/prefetch/       启动预读客体程序 modavd-prefetch：同一 ModAVDBridge 提交的 prefetch/，用 Android NDK r27c
                             的 clang 编（prefetch/scripts/build-prefetch.ps1，x86_64、API 28，只动态链接 bionic）。
-                            https://github.com/ModAVD/ModAVDBridge/tree/main/prefetch
+                            https://github.com/ModAVD/ModAVDBridge/tree/{bridge_commit}/prefetch
    包里装执行桥的脚本（tools\\modavd-bridge.ps1）本身就是源码，随主包原样发出，不在这个归档里；
-   取自同一提交的 package/：https://github.com/ModAVD/ModAVD/tree/main/package。
+   取自 ModAVD 提交 {modavd_commit} 的 package/：https://github.com/ModAVD/ModAVD/tree/{modavd_commit}/package。
 """
 OWN_SOURCES_IME_TEXT = """\
      ModAVDHostIME/         components\\modavd-ime.apk（宿主输入法 org.modavd.ime）：ModAVDHostIME {ime_tag}
@@ -281,8 +280,13 @@ COMPONENT_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0
 # has only main, and a release tag v0.N.P goes on a commit of main whose targets.json pins the same module.
 KERNELSU_REPO = "ModAVD/ModAVDKernelSU"
 KERNELSU_PROFILE_FILE = "internal/kernelsu/profile.go"
-KERNELSU_URL_RE = (r'(?m)^\s*OfficialLKMDownloadURL\s*=\s*"https://github\.com/ModAVD/ModAVDKernelSU/releases/download/'
-                   r'(v[0-9A-Za-z.-]+)/([0-9A-Za-z._-]+\.ko)"')
+KERNELSU_CLASSIC_TARGET = "a14-api34-6.1"
+KERNELSU_CLASSIC_KMI = "android14-6.1"
+KERNELSU_URL_RE = r'(?m)^\s*OfficialLKMDownloadURL\s*=\s*"([^"\r\n]+)"[ \t]*\r?$'
+KERNELSU_CLASSIC_VERSION_RE = r'(?m)^\s*ComponentVersion\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"[ \t]*\r?$'
+KERNELSU_DOWNLOAD_RE = re.compile(
+    r"https://github\.com/(tiann/KernelSU|ModAVD/ModAVDKernelSU)/releases/download/"
+    r"((?:upstream-)?v[0-9A-Za-z.-]+)/([A-Za-z0-9_-][A-Za-z0-9_.-]*)")
 KERNELSU_SIZE_RE = r"(?m)^\s*OfficialLKMSize\s*=\s*([1-9][0-9]*)\s*$"
 KERNELSU_SHA_RE = r'(?m)^\s*OfficialLKMSHA256\s*=\s*"([0-9a-f]{64})"'
 # Written by hand (changelog-collect --note, with its English --note-en): what the user has to do for this version.
@@ -798,17 +802,30 @@ def collect_changelog(path, version, number, changes, notes=None, min_automas=..
 
 
 def collect_sources(args, version, before_tag):
-    """Return each component at its current pin and the exact installed previous pin."""
+    """Return each first-party component at its current and exact previous pins."""
     modavd = getattr(args, "repository", None) or str(REPO)
     sources = [("ModAVD", modavd, "HEAD", "", version, ...)]
-    records = pins.package_pins(pins.load_pins())
+    table = pins.load_pins()
+    pins.require_manager_version(table, version)
+    records = pins.package_pins(table)
     try:
         old_text = git(modavd, "show", f"{before_tag}:tools/pubrel/config/components.json") if before_tag else None
     except RuntimeError:
         old_text = None
     previous = pins.parse_pins(json.loads(old_text))["components"] if old_text else None
     root, offline = pins.input_root(args)
+    if not offline:
+        manager = records["manager"]
+        try:
+            published = pins.published_assets(manager["repo"], manager["tag"])
+            zip_name = pins.ARCHIVES["manager"].format(version=version)
+            if zip_name not in published:
+                raise ValueError(f"{manager['repo']} {manager['tag']} lacks {zip_name}")
+        except ValueError as exc:
+            raise ValueError(f"{exc}; {pins.manager_release_hint(version)}") from None
     for name, pin in records.items():
+        if name in pins.EXTERNAL_COMPONENTS:
+            continue
         repo, commit = pins.source_checkout(root, name, pin, offline=offline)
         tag = pin["tag"]
         if previous is not None:
@@ -849,7 +866,7 @@ def previous_legacy_component_pin(args, name, pin, repo):
 
 def collect_command(args):
     """`changelog-collect`: this version's 更新内容 from the new changelog.d files of the ModAVD checkout and of the
-    component checkouts (--manager-repo, --extras-repo, --ime-repo at upstream's --release-branch); --note adds a
+    component checkouts selected by components.json; --note adds a
     hand-written 说明 item (with its English --note-en), --min-automas sets the AUTO-MAS version.
     --hold leaves files out (changelog-held.json); files the previous release held by hand stay held until --unhold."""
     version = public_version(args)
@@ -857,7 +874,7 @@ def collect_command(args):
     held = load(held_path) if held_path.is_file() else {}
     tag = "v" + version
     previous = held.pop(tag, {})
-    repos = ["ModAVD", *pins.REPOSITORIES.values()]
+    repos = ["ModAVD", *(repo for name, repo in pins.REPOSITORIES.items() if name not in pins.EXTERNAL_COMPONENTS)]
 
     def parse(items, option):
         """{(repository, file name)} of --hold / --unhold items, 'none' aside."""
@@ -1479,18 +1496,59 @@ def flutter_notices(record):
     return render("txt", "\n"), render("csv", " ")
 
 
-def kernelsu_pin(manager_repo, manager_commit):
-    """(tag, file, size, sha256) of the KernelSU module the manager at `manager_commit` downloads (KERNELSU_PROFILE_FILE
-    pins it); None for a manager without KernelSU."""
+def ksu_attachment(url, name, version, kmi, target, *, profile, legacy_custom_tag=None):
+    source = KERNELSU_DOWNLOAD_RE.fullmatch(url)
+    if not source:
+        raise ValueError(f"{profile}: invalid DownloadURL for {name}")
+    repo, tag, asset = source.groups()
+    upstream_tag = "v" + version
+    mirror_tag = "upstream-" + upstream_tag
+    custom_asset = f"{target}_kernelsu-{upstream_tag}_kernelsu.ko"
+    if ((repo, tag) == ("tiann/KernelSU", upstream_tag) or
+            (repo, tag) == (KERNELSU_REPO, mirror_tag)):
+        if name == "manager.apk":
+            valid = re.fullmatch(rf"KernelSU_{re.escape(upstream_tag)}_[0-9]+-release\.apk", asset)
+        else:
+            valid = asset == {"ksuinit": "ksuinit-x86_64", "ksud": "ksud-x86_64-linux-android",
+                              "kernelsu.ko": f"lkm-x86_64-{kmi}_kernelsu.ko"}[name]
+    elif repo == KERNELSU_REPO and (COMPONENT_VERSION_RE.fullmatch(tag[1:]) or tag == legacy_custom_tag):
+        valid = name == "kernelsu.ko" and asset == custom_asset
+    else:
+        raise ValueError(f"{profile}: unapproved KernelSU release tag/source for {name}: {repo} {tag}")
+    if not valid:
+        raise ValueError(f"{profile}: wrong KernelSU attachment for {name}: {asset}")
+    return dict(name=name, url=url, repo=repo, tag=tag, asset=asset)
+
+
+def custom_ksu_module(record):
+    return record["repo"] == KERNELSU_REPO and not record["tag"].startswith("upstream-")
+
+
+def ksu_cache_pin(record):
+    tag = record["tag"] if record["repo"] == KERNELSU_REPO else "upstream-" + record["tag"]
+    return {"repo": KERNELSU_REPO, "tag": tag}
+
+
+def parse_classic_ksu(text):
+    """Read the Android 14 LKM pin; the classic SDK embeds no other files from this profile."""
+    url, size, digest, version = (re.findall(p, text) for p in (KERNELSU_URL_RE, KERNELSU_SIZE_RE, KERNELSU_SHA_RE,
+                                                               KERNELSU_CLASSIC_VERSION_RE))
+    if not all(len(field) == 1 for field in (url, size, digest, version)):
+        raise ValueError(f"{KERNELSU_PROFILE_FILE}: expected exactly one WindowsX64API34Profile LKM pin "
+                         "(ComponentVersion / OfficialLKMDownloadURL / OfficialLKMSize / OfficialLKMSHA256)")
+    version, = version
+    record = ksu_attachment(url[0], "kernelsu.ko", version, KERNELSU_CLASSIC_KMI, KERNELSU_CLASSIC_TARGET,
+                            profile="WindowsX64API34Profile", legacy_custom_tag=f"v{version}-a14-6.1")
+    return dict(record, version=version, size=int(size[0]), sha256=digest[0])
+
+
+def classic_ksu_profile(manager_repo, manager_commit):
+    """Return the Classic LKM record for the selected Manager tag, or None before KernelSU."""
     try:
         text = git(manager_repo, "show", f"{manager_commit}:{KERNELSU_PROFILE_FILE}")
     except RuntimeError:
         return None
-    url, size, digest = (re.findall(p, text) for p in (KERNELSU_URL_RE, KERNELSU_SIZE_RE, KERNELSU_SHA_RE))
-    if len(url) != 1 or len(size) != 1 or len(digest) != 1:
-        raise ValueError(f"{manager_repo}: {KERNELSU_PROFILE_FILE} at {manager_commit[:12]} does not pin exactly one "
-                         f"{KERNELSU_REPO} module (OfficialLKMDownloadURL / OfficialLKMSize / OfficialLKMSHA256)")
-    return url[0][0], url[0][1], int(size[0]), digest[0]
+    return parse_classic_ksu(text)
 
 
 NEXT_KSU_TARGET = "a17-api37-6.12"
@@ -1532,19 +1590,8 @@ def parse_next_ksu(text):
             if len(prefixes) != 1:
                 raise ValueError(f"{NEXT_KSU_PROFILE}: {name} needs exactly one nextURL")
             url = prefixes[0] + url
-        source = re.fullmatch(r"https://github\.com/(tiann/KernelSU|ModAVD/ModAVDKernelSU)/releases/download/"
-                              r"(v[0-9]+\.[0-9]+\.[0-9]+)/([A-Za-z0-9_-][A-Za-z0-9_.-]*)", url)
-        if not source:
-            raise ValueError(f"{NEXT_KSU_PROFILE}: invalid DownloadURL for {name}")
-        repo, tag, asset = source.groups()
-        if repo == KERNELSU_REPO:
-            if name != "kernelsu.ko" or asset != f"{NEXT_KSU_TARGET}_kernelsu-v{version}_kernelsu.ko":
-                raise ValueError(f"{NEXT_KSU_PROFILE}: wrong ModAVDKernelSU attachment for {name}: {asset}")
-        elif tag != "v" + version:
-            raise ValueError(f"{NEXT_KSU_PROFILE}: {name} tag {tag} differs from v{version}")
-        elif name == "manager.apk" and not re.fullmatch(rf"KernelSU_v{re.escape(version)}_[0-9]+-release\.apk", asset):
-            raise ValueError(f"{NEXT_KSU_PROFILE}: wrong manager attachment: {asset}")
-        files[name] = dict(name=name, size=int(size), sha256=digest, url=url, repo=repo, tag=tag, asset=asset)
+        record = ksu_attachment(url, name, version, kmi, NEXT_KSU_TARGET, profile=NEXT_KSU_PROFILE)
+        files[name] = dict(record, size=int(size), sha256=digest)
         if name == "kernelsu.ko":
             module = entry
     if missing := NEXT_KSU_REQUIRED - files.keys():
@@ -1564,7 +1611,7 @@ def next_ksu_profile(repo, commit, *, optional=False):
 def next_ksu_pin(profile):
     if profile:
         ko = profile["files"]["kernelsu.ko"]
-        if ko["repo"] == KERNELSU_REPO:
+        if custom_ksu_module(ko):
             return ko["tag"], ko["asset"], ko["size"], ko["sha256"]
 
 
@@ -1745,10 +1792,16 @@ def public_sources(args):
             own["kernelsu_next_module"] = checked_ksu_release(manager, path, module, profile)
     elif getattr(args, "kernelsu_next_dir", None):
         raise ValueError("--kernelsu-next-dir requires --next-engine")
-    if classic := kernelsu_pin(manager["repo"], manager["commit"]):
-        path, _ = sources["kernelsu_classic"]
+    if classic := classic_ksu_profile(manager["repo"], manager["commit"]):
+        path, commit = sources["kernelsu_classic"]
         # The profile remains the runtime pin, independently of the packaging table's current KernelSU tag.
-        own["kernelsu_classic"] = checked_ksu_release(manager, path, classic)
+        if custom_ksu_module(classic):
+            pin = tuple(classic[key] for key in ("tag", "asset", "size", "sha256"))
+            own["kernelsu_classic"] = checked_ksu_release(manager, path, pin)
+        else:
+            own["kernelsu_classic"] = {"repo": str(path), "version": classic["version"],
+                                      "tag": ksu_cache_pin(classic)["tag"], "commit": commit, "tagged": True,
+                                      "file": classic["asset"], "size": classic["size"], "sha256": classic["sha256"]}
 
     repo = release_repository(args.repository, getattr(args, "protect", None))
     if changed(repo, "package"):
@@ -1783,10 +1836,10 @@ def component_inputs(args):
         sources[name] = pins.source_checkout(root, name, records[name], offline=offline)
 
     manager, commit = sources["manager"]
-    if classic := kernelsu_pin(manager, commit):
-        tag, asset, *_ = classic
-        sources["kernelsu_classic"] = pins.source_checkout(root, "kernelsu", {"repo": KERNELSU_REPO, "tag": tag},
-                                                           offline=offline)
+    if classic := classic_ksu_profile(manager, commit):
+        sources["kernelsu_classic"] = pins.source_checkout(root, "kernelsu", ksu_cache_pin(classic), offline=offline)
+        if not custom_ksu_module(classic):
+            ksu_input(args, classic, allow_next_dir=False)
     if getattr(args, "next_engine", None):
         profile = next_ksu_profile(manager, commit)
         if module := next_ksu_pin(profile):
@@ -2780,7 +2833,7 @@ def check_ksu_licenses(files):
 def ksu_sources(profile):
     source = f"https://github.com/tiann/KernelSU/tree/v{profile['version']}"
     ko = profile["files"]["kernelsu.ko"]
-    if ko["repo"] == KERNELSU_REPO:
+    if custom_ksu_module(ko):
         fork = f"https://github.com/{KERNELSU_REPO}/tree/{ko['tag']}"
         return source, f"Module build and targets.json: {fork}\nPatches: {fork}/patches"
     return source, f"Unmodified upstream module: {ko['url']}"
@@ -2824,8 +2877,8 @@ def check_ksu_file(path, record):
         raise ValueError(f"KernelSU: {path} SHA-256 differs (expected {record['sha256']})")
 
 
-def ksu_input(args, record):
-    local = getattr(args, "kernelsu_next_dir", None)
+def ksu_input(args, record, *, allow_next_dir=True):
+    local = getattr(args, "kernelsu_next_dir", None) if allow_next_dir else None
     if local:
         path = pins.check_path(Path(local) / record["name"])
     else:
@@ -2836,8 +2889,7 @@ def ksu_input(args, record):
         if override is not None and override.is_file():
             path = override
         else:
-            tag = record["tag"] if record["repo"] == KERNELSU_REPO else "upstream-" + record["tag"]
-            path = pins.ensure_assets(root, "kernelsu", {"repo": KERNELSU_REPO, "tag": tag},
+            path = pins.ensure_assets(root, "kernelsu", ksu_cache_pin(record),
                                       dynamic=(record["asset"],), offline=offline)[record["asset"]]
     # The pinned Manager profile protects the bytes its installed runtime consumes.
     check_ksu_file(path, record)
@@ -2853,8 +2905,13 @@ def check_next_bridge_file(path, record):
         raise ValueError(f"Next bridge: missing, linked, or wrong size/SHA-256: {path.name}")
 
 
-def bridge_notices():
-    return tuple((HERE / f"config/notice-bridge-next.{ext}").read_text(encoding="utf-8") for ext in ("txt", "csv"))
+def fill_bridge_source(text, bridge):
+    return text.replace("{{BRIDGE_TAG}}", bridge["tag"]).replace("{{BRIDGE_COMMIT}}", bridge["commit"])
+
+
+def bridge_notices(bridge):
+    return tuple(fill_bridge_source((HERE / f"config/notice-bridge-next.{ext}").read_text(encoding="utf-8"), bridge)
+                 for ext in ("txt", "csv"))
 
 
 def check_bundled_bridge(tree, own):
@@ -2870,7 +2927,7 @@ def check_bundled_bridge(tree, own):
         raise ValueError("Next bridge: expected exactly two files")
     for name, record in profile.items():
         check_next_bridge_file(path / name, record)
-    txt, table = bridge_notices()
+    txt, table = bridge_notices(own["bridge"])
     rows = list(csv.reader(io.StringIO(table)))[1:]
     for folder in ("LICENSES", "sdk/emulator"):
         notice = (tree / folder / "NOTICE.txt").read_text(encoding="utf-8-sig")
@@ -2988,7 +3045,7 @@ def assemble(args):
         content = content.replace("mas-30", pkg_build_id(number)).replace("mas30", args.build)
         text.write_text(content, encoding="utf-8")
     extend_texts(dest, own["manager"]["go"], community=own.get("community"), kernelsu=profile,
-                 flutter=own.get("community_flutter"), bridge=own.get("bridge_next"))
+                 flutter=own.get("community_flutter"), bridge=own.get("bridge_next"), bridge_source=own["bridge"])
     if profile:
         check_bundled_ksu(dest, own)
     if window_input:
@@ -3230,14 +3287,14 @@ def next_distribution_notices(dest):
     return "\n".join(txt) + "\n", rows
 
 
-def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=None):
+def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=None, *, bridge_source):
     """Bring the P3-reviewed NOTICE.txt / NOTICE.csv up to what this package ships: ICON_NOTICE_EDITS
     (and the icon entry's name and note in NOTICE.csv), SCRIPT_NOTICE_EDITS (and SCRIPT_CSV_LICENSE), NOTICE_GONE_FILES out of their entries, NOTICE_MORE_FILES into entries already there, config/notice-additions.* at the end of Part 2
     (`go`: the Go version the manager was built with), and after them config/notice-community-manager.* when the
     package carries the community manager (`community`: own["community"], whose tag they name). Every anchor has to
     be there exactly once."""
     def fill(text):
-        text = text.replace("{{GO_VERSION}}", go)
+        text = fill_bridge_source(text.replace("{{GO_VERSION}}", go), bridge_source)
         return text.replace("{{COMMUNITY_TAG}}", community["tag"]) if community else text
     path = dest / "LICENSES/NOTICE.txt"
     text = path.read_text(encoding="utf-8-sig")
@@ -3275,7 +3332,7 @@ def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=N
         ksu_txt, ksu_csv = ksu_notices(kernelsu)
         additions += ksu_txt.rstrip("\n") + "\n\n"
     if bridge:
-        bridge_txt, bridge_csv = bridge_notices()
+        bridge_txt, bridge_csv = bridge_notices(bridge_source)
         additions += bridge_txt.rstrip("\n") + "\n\n"
     next_txt, next_rows = next_distribution_notices(dest)
     path.write_text(text[:part3[0].start()] + additions + next_txt + text[part3[0].start():], encoding="utf-8")
@@ -4625,15 +4682,14 @@ def own_sources_text(own):
     shim = bool(extras) and MUMU_SHIM in extras.get("files", {})
     return OWN_SOURCES_TEXT.format(
         name=OWN_SOURCES_NAME, manager_tag=m["tag"], manager_commit=m["commit"][:12], manager_version=m["version"], go=m["go"],
-        modavd_commit=own["modavd"]["commit"][:12],
+        modavd_commit=own["modavd"]["commit"], bridge_tag=own["bridge"]["tag"], bridge_commit=own["bridge"]["commit"],
         ime=OWN_SOURCES_IME_TEXT.format(ime_tag=ime["tag"], ime_commit=ime["commit"][:12]) if ime else "",
         launcher=OWN_SOURCES_LAUNCHER_TEXT.format(**own["launcher"]) if own.get("launcher") else "",
         extras=OWN_SOURCES_EXTRAS_TEXT.format(
             extras_tag=extras["tag"], extras_commit=extras["commit"][:12],
             shim="和 mumu-shim\\shell\\sdk\\external_renderer_ipc.dll（MuMu 兼容外壳）" if shim else "",
             shim_asset="、external_renderer_ipc.dll" if shim else "")
-        if extras else "") + (f"\nModAVDBridge: {own['bridge']['tag']} ({own['bridge']['commit']}); "
-                                   "https://github.com/ModAVD/ModAVDBridge\n")
+        if extras else "")
 
 
 def own_sources(out, dest, own):

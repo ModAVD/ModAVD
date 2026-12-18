@@ -28,32 +28,11 @@ import privacy
 import window_source
 import release_tools as release
 
-# the ModAVDExtras version of the stand-in checkout (public_repos); ModAVD itself pins none
-EXTRAS_V = "0.2.0"
 
-def collect_fixture(args):
+def collect_fixture(args, component_sources=()):
+    """Mock only source selection; these tests exercise changelog policy with explicit tagged fixtures."""
     def sources(namespace, version, previous):
-        result = [("ModAVD", namespace.repository, "HEAD", "", version, ...)]
-        for key, name, filename, pattern in (
-            ("manager_repo", "ModAVDManager", "internal/buildinfo/buildinfo.go", r'Version\s*=\s*"([^"]+)"'),
-            ("extras_repo", "ModAVDExtras", "CMakeLists.txt", r'VERSION ([0-9.]+)'),
-            ("ime_repo", "ModAVDHostIME", "ime/AndroidManifest.xml", r'versionName="([^"]+)"'),
-        ):
-            if not (repo := getattr(namespace, key, None)):
-                continue
-            branch = "refs/remotes/upstream/" + namespace.release_branch
-            try:
-                text = release.git(repo, "show", f"{branch}:{filename}")
-            except RuntimeError:
-                print(f"{name}: no upstream/{namespace.release_branch} in fixture")
-                continue
-            at = re.search(pattern, text)
-            if at and at[1] == version:
-                prior = release.previous_release(repo, release.git(repo, "rev-parse", branch), None if key == "ime_repo" else version)
-                result.append((name, repo, branch, f"ModAVD/{name}", version, prior))
-            else:
-                print(f"{name}: upstream/{namespace.release_branch} is at {at[1] if at else None}, not {version}, taken as not rebuilt")
-        return result
+        return [("ModAVD", namespace.repository, "HEAD", "", version, ...), *component_sources]
 
     with mock.patch.object(release, "collect_sources", side_effect=sources):
         release.collect_command(args)
@@ -66,6 +45,11 @@ TEST_RULES = {"rules": {"realname": {"pattern": "Qwerzy|Plonkett", "prefixes": [
 
 
 WINDOW_COPYING_FIXTURE = b"synthetic complete COPYING, line 1\nline 2\n"
+BRIDGE_SOURCE = {"tag": "v1.2.3", "commit": "b" * 40}
+
+
+def extend_fixture_notices(*args, **kwargs):
+    release.extend_texts(*args, **kwargs, bridge_source=BRIDGE_SOURCE)
 
 
 def _window_test_registration(version="0.50.0"):
@@ -932,6 +916,74 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ksuinit.*size"):
                 release.ksu_input(args, record)
 
+    def test_manager_ksu_profile_accepts_mirror_and_historical_sources(self):
+        old = next_profile_go()
+        direct = release.parse_next_ksu(old)[0]
+        mirror_url = "https://github.com/ModAVD/ModAVDKernelSU/releases/download/upstream-v3.3.2/"
+        old_url = "https://github.com/tiann/KernelSU/releases/download/v3.3.2/"
+        mirrored_text = old.replace(old_url, mirror_url)
+        mirror = release.parse_next_ksu(mirrored_text)[0]
+        stock_lkm = "lkm-x86_64-android16-6.12_kernelsu.ko"
+        self.assertIsNone(release.next_ksu_pin(mirror))
+        self.assertIn(mirror_url, release.ksu_sources(mirror)[1])
+        custom_text = mirrored_text.replace(f'nextURL + "{stock_lkm}"',
+            f'"https://github.com/ModAVD/ModAVDKernelSU/releases/download/v1.0.0/{NEXT_KSU_FILE}"')
+        current = release.parse_next_ksu(custom_text)[0]
+        self.assertEqual(release.next_ksu_pin(current)[:2], ("v1.0.0", NEXT_KSU_FILE))
+        self.assertIn("/tree/v1.0.0", release.ksu_sources(current)[1])
+        root = self.folder() / "cache"
+        for name, old_file in direct["files"].items():
+            path = Path("kernelsu") / "upstream-v3.3.2" / old_file["asset"]
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(NEXT_KSU_BYTES[name])
+            with mock.patch.object(release.pins, "run", side_effect=AssertionError("offline")):
+                args = SimpleNamespace(components_dir=root)
+                self.assertEqual(release.ksu_input(args, old_file), target)
+                self.assertEqual(release.ksu_input(args, mirror["files"][name]), target)
+                target.write_bytes(b"?" * target.stat().st_size)
+                with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
+                    release.ksu_input(args, mirror["files"][name])
+
+        stable_repo = "https://github.com/ModAVD/ModAVDKernelSU/releases/download/"
+        for bad in [
+                mirrored_text.replace("upstream-v3.3.2", "upstream-v3.3.1"),
+                mirrored_text.replace("upstream-v3.3.2/", "v3.3.2/"),
+                mirrored_text.replace("ModAVD/ModAVDKernelSU", "tiann/KernelSU"),
+                mirrored_text.replace("ksuinit-x86_64", "ksuinit-aarch64"),
+                mirrored_text.replace("ksud-x86_64-linux-android", "ksuinit-x86_64"),
+                mirrored_text.replace(stock_lkm, NEXT_KSU_FILE),
+                mirrored_text.replace(stock_lkm, stock_lkm + "?raw=true"),
+                mirrored_text.replace("KernelSU_v3.3.2_", "KernelSU_v3.3.1_"),
+                old.replace(stock_lkm, stock_lkm.replace("android16-6.12", "android17-6.18")),
+                custom_text.replace(stable_repo + "v1.0.0", stable_repo + "v1.0.0-rc"),
+                custom_text.replace(NEXT_KSU_FILE, KSU_FILE),
+        ]:
+            with self.subTest(candidate=bad.splitlines()[-3:]), self.assertRaisesRegex(ValueError, "WindowsX64API37Profile"):
+                release.parse_next_ksu(bad)
+
+    def test_classic_ksu_pin_accepts_only_reviewed_target_and_mirror(self):
+        classic = profile_go("v1.0.0", 100, KSU_OLD).decode()
+        stock = "lkm-x86_64-android14-6.1_kernelsu.ko"
+        direct = classic.replace("ModAVD/ModAVDKernelSU", "tiann/KernelSU").replace(f"v1.0.0/{KSU_FILE}", f"v3.3.1/{stock}")
+        mirror = classic.replace(f"v1.0.0/{KSU_FILE}", f"upstream-v3.3.1/{stock}")
+        for source in (classic, classic.replace("v1.0.0/", "v3.3.1-a14-6.1/")):
+            self.assertTrue(release.custom_ksu_module(release.parse_classic_ksu(source)))
+        for source in (direct, mirror):
+            record = release.parse_classic_ksu(source)
+            self.assertEqual((record["size"], record["sha256"]), (100, KSU_OLD))
+            self.assertFalse(release.custom_ksu_module(record))
+            self.assertEqual(release.ksu_cache_pin(record), {"repo": release.KERNELSU_REPO, "tag": "upstream-v3.3.1"})
+        for bad in [
+                classic.replace(KSU_FILE, NEXT_KSU_FILE), classic.replace("v1.0.0/", "v1.0.0-test/"),
+                mirror.replace("upstream-v3.3.1", "upstream-v3.3.2"), mirror.replace(stock, KSU_FILE),
+                direct.replace("https://github.com/", "https://github.com.example.invalid/"),
+                direct.replace(stock, "ksuinit-x86_64"), direct.replace(KSU_OLD, "0" * 63),
+                classic.replace(" = 100", " = 0"),
+        ]:
+            with self.subTest(candidate=bad), self.assertRaisesRegex(ValueError, "WindowsX64API34Profile"):
+                release.parse_classic_ksu(bad)
+
     def test_next_ksu_notice_coverage(self):
         tree = self.folder()
         profile, _ = release.parse_next_ksu(next_profile_go())
@@ -983,9 +1035,10 @@ class ReleaseChecks(unittest.TestCase):
 
 
     def test_next_bridge_notice_identifies_llvm_directly(self):
-        for notice in release.bridge_notices():
+        for notice in release.bridge_notices(BRIDGE_SOURCE):
             self.assertIn("Apache-2.0 WITH LLVM-exception", notice)
             self.assertIn("https://llvm.org/LICENSE.txt", notice)
+            self.assertIn(f"https://github.com/ModAVD/ModAVDBridge/tree/{BRIDGE_SOURCE['commit']}/bridge", notice)
             self.assertNotIn("classic bridge", notice)
             self.assertNotIn("resources/modavd", notice)
 
@@ -1563,7 +1616,7 @@ class ReleaseChecks(unittest.TestCase):
             with (mock.patch.object(release, "read_changelog", return_value=[current]),
                   mock.patch.object(release, "checked_sources", return_value={
                       "manager": {"go": "go-fixture", "tag": "v0.50.0"}, "ime": None,
-                      "modavd": {"commit": "f" * 40}}),
+                      "modavd": {"commit": "f" * 40}, "bridge": BRIDGE_SOURCE}),
                   mock.patch.object(release, "require_window_manager"),
                   mock.patch.object(release, "copy_public_files"),
                   mock.patch.object(release, "stage_component_files"),
@@ -2679,7 +2732,7 @@ class ReleaseChecks(unittest.TestCase):
                 (dest / "LICENSES" / name).write_bytes(value)
             self.assertEqual(release.package_licenses(dest, launcher), files)
             (dest / "components" / launcher["filename"]).write_bytes(b"apk")
-            release.extend_texts(dest, "go1.26.5")
+            extend_fixture_notices(dest, "go1.26.5")
             release.check_notice_coverage(dest)
             # Missing/extra entries, mixed license sets and an unreviewed upstream change all stop packaging.
             for name, bad in [("NOTICE.txt", text), ("NOTICE.csv", original["NOTICE.csv"] + release.LEGACY_LAUNCHER_ROW),
@@ -2708,7 +2761,7 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn("sdk/emulator/resources/modavd/modavd-prefetch", str(caught.exception))
         for rel in gone:
             (tree / rel).unlink()
-        release.extend_texts(tree, "go1.26.5")
+        extend_fixture_notices(tree, "go1.26.5")
         release.check_notice_coverage(tree)
         text = (tree / "LICENSES/NOTICE.txt").read_text(encoding="utf-8")
         self.assertIn("(package root) ModAVD.exe\nThe notices is included for the library: ModAVD program icon\n", text)
@@ -2747,6 +2800,9 @@ class ReleaseChecks(unittest.TestCase):
         for row in csv_rows[1:]:
             self.assertEqual(len(row), len(csv_rows[0]))
         self.assertEqual(csv_rows[4][2:4], ["AGPL-3.0-or-later", "./resources/modavd/modavd-prefetch"])
+        self.assertIn(f"ModAVDBridge {BRIDGE_SOURCE['tag']} (commit {BRIDGE_SOURCE['commit']})", text)
+        self.assertIn("ModAVDBridge/prefetch in modavd-src.tar.xz", text)
+        self.assertTrue(csv_rows[4][4].endswith(f"/{BRIDGE_SOURCE['commit']}/prefetch"))
         self.assertEqual(csv_rows[7][2:4], ["LGPL-3.0-or-later", "(package root) extras/modavd_extras.dll"])
         self.assertNotIn("说明", text)
         self.assertEqual(csv_rows[8][2:4], ["LGPL-3.0-or-later", "(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll"])
@@ -2765,34 +2821,34 @@ class ReleaseChecks(unittest.TestCase):
             for broken in [notice.replace(old, "\n"), notice + old]:
                 (tree / "LICENSES/NOTICE.txt").write_text(broken, encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "NOTICE.txt: the passage " + re.escape(repr(old.strip().splitlines()[0]))):
-                    release.extend_texts(tree, "go1.26.5")
+                    extend_fixture_notices(tree, "go1.26.5")
         (tree / "LICENSES/NOTICE.txt").write_text(notice, encoding="utf-8")
         rows_icon = [list(r) for r in rows]
         rows_icon[1][0] = release.ICON_ENTRY
         (tree / "LICENSES/NOTICE.csv").write_text(release.render_csv(rows_icon), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "NOTICE.csv: entry 'ModAVD program icon \\(fan art\\)'"):
-            release.extend_texts(tree, "go1.26.5")
+            extend_fixture_notices(tree, "go1.26.5")
         # a file to take out that the reviewed texts do not name (any more): refuse rather than guess, in either text
         (tree / "LICENSES/NOTICE.csv").write_text(release.render_csv(rows), encoding="utf-8")
         (tree / "LICENSES/NOTICE.txt").write_text(notice.replace("(package root) tools/collect-info.ps1\n", ""), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "NOTICE.txt.*collect-info.ps1"):
-            release.extend_texts(tree, "go1.26.5")
+            extend_fixture_notices(tree, "go1.26.5")
         (tree / "LICENSES/NOTICE.txt").write_text(notice, encoding="utf-8")
         rows_gone = [list(r) for r in rows]
         rows_gone[2][3] = rows_gone[2][3].replace(" (package root) tools/collect-info.ps1", "")
         (tree / "LICENSES/NOTICE.csv").write_text(release.render_csv(rows_gone), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "NOTICE.csv.*collect-info.ps1"):
-            release.extend_texts(tree, "go1.26.5")
+            extend_fixture_notices(tree, "go1.26.5")
         (tree / "LICENSES/NOTICE.txt").write_text(notice, encoding="utf-8")
         (tree / "LICENSES/NOTICE.csv").write_text(release.render_csv(rows), encoding="utf-8")
         # an entry the texts were reviewed with is gone: refuse rather than guess
         (tree / "LICENSES/NOTICE.txt").write_text(notice.replace("ModAVD scripts and documents", "Scripts"), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "ModAVD scripts and documents"):
-            release.extend_texts(tree, "go1.26.5")
+            extend_fixture_notices(tree, "go1.26.5")
         # from good texts again: a file nobody listed
         for rel, data in [("LICENSES/NOTICE.txt", notice), ("LICENSES/NOTICE.csv", release.render_csv(rows))]:
             (tree / rel).write_text(data, encoding="utf-8")
-        release.extend_texts(tree, "go1.26.5")
+        extend_fixture_notices(tree, "go1.26.5")
         release.check_notice_coverage(tree)
         (tree / "tools/new.ps1").write_bytes(b"x")
         with self.assertRaisesRegex(ValueError, "no entry for: tools/new.ps1$"):
@@ -2813,7 +2869,7 @@ class ReleaseChecks(unittest.TestCase):
         for tree in (without, shipped):
             tree.mkdir()
             self.notice_tree(tree)
-        release.extend_texts(without, "go1.26.5")
+        extend_fixture_notices(without, "go1.26.5")
         release.check_notice_coverage(without)
         text = (without / "LICENSES/NOTICE.txt").read_text(encoding="utf-8")
         table = (without / "LICENSES/NOTICE.csv").read_text(encoding="utf-8")
@@ -2827,7 +2883,7 @@ class ReleaseChecks(unittest.TestCase):
         tag = "v0.45.0-nuxtui.1"
         (shipped / release.COMMUNITY_EXE).write_bytes(b"x")
         (shipped / release.COMMUNITY_NOTICE).write_bytes(b"notice")
-        release.extend_texts(shipped, "go1.26.5", community={"tag": tag})
+        extend_fixture_notices(shipped, "go1.26.5", community={"tag": tag})
         release.check_notice_coverage(shipped)
         text2 = (shipped / "LICENSES/NOTICE.txt").read_text(encoding="utf-8")
         block = release.NOTICE_COMMUNITY.read_text(encoding="utf-8").replace("{{COMMUNITY_TAG}}", tag).rstrip("\n") + "\n\n"
@@ -3071,71 +3127,6 @@ class ReleaseChecks(unittest.TestCase):
     @staticmethod
     def sums_line(name, data):
         return f"{hashlib.sha256(data).hexdigest()}  {name}\n"
-
-    def public_repos(self, root, profile=None, bridge=None):
-        """Stand-ins for the public checkouts: ModAVDManager with tag v0.2.0 and its release checksums, ModAVDHostIME
-        with tag v1.0.0, and a ModAVD checkout with package/ and bridge/. Returns the arguments public_sources reads."""
-        manager = root / "ModAVDManager-0.2.0-win-x64.zip"
-        programs = {"ModAVD.exe": b"gui", "tools/modavd.exe": b"cli"}
-        with zipfile.ZipFile(manager, "w") as z:
-            for name, data in programs.items():
-                z.writestr(name, data)
-        listed = {**programs, manager.name: manager.read_bytes()}
-        bridge_files = {}
-        if bridge:
-            names, entries = [], []
-            for var, (name, blob) in zip(("nextShimName", "nextGateName"), bridge.items()):
-                names.append(f'{var} = "{name}"')
-                entries.append(f'{{Name: {var}, Size: {len(blob)}, SHA256: "{hashlib.sha256(blob).hexdigest()}"}},')
-            go = "\n".join([*names, "func nextBridgeProfile() kernelsu.Profile {",
-                            "return kernelsu.Profile{Files: []kernelsu.File{", *entries, "}}", "}"])
-            bridge_files = {release.NEXT_BRIDGE_PROFILE: go.encode(), "internal/emu/bridge_next_control.go": b"x"}
-        self.commit_files(root / "mgr", {**bridge_files, **({release.KERNELSU_PROFILE_FILE: profile} if profile else {}),
-                                         "go.mod": b"module modavd\n\ngo 1.26\n\ntoolchain go1.26.5\n", "main.go": b"package main\n",
-                                         "main_test.go": b"package main\n",
-                                         "internal/root/root.go": b'package root\nconst (\n'
-                                             b' LauncherPackage = "com.modavd.applist" // HOME\n'
-                                             b' LauncherAPKName = "com.modavd.applist_2.apk"\n'
-                                             b' LauncherVersion = "1.1.0"\n LauncherVersionCode = 2\n LauncherAPKSize = 8\n)\n',
-                                         "release/0.2.0.SHA256SUMS.txt": "".join(self.sums_line(n, d) for n, d in sorted(listed.items())).encode()},
-                          "v0.2.0")
-        apk = root / "modavd-ime.apk"
-        apk.write_bytes(b"apk")
-        self.commit_files(root / "ime", {"ime/AndroidManifest.xml": b"<manifest/>\n",
-                                         "release/1.0.0.SHA256SUMS.txt": self.sums_line(release.IME_APK, b"apk").encode()}, "v1.0.0")
-        # ModAVDExtras at tag v<EXTRAS_V>, whose release checksums list the DLL (in the order its workflow writes)
-        dll = root / "modavd_extras.dll"
-        dll.write_bytes(b"dll")
-        shim = root / "external_renderer_ipc.dll"
-        shim.write_bytes(b"shim")
-        version = EXTRAS_V
-        self.commit_files(root / "extras", {"CMakeLists.txt": f"project(ModAVDExtras VERSION {version} LANGUAGES C)\n".encode(),
-                                            "LICENSE": b"lgpl\n", "COPYING": b"gpl\n", "src/core.c": b"int x;\n",
-                                            f"release/{version}.SHA256SUMS.txt": (self.sums_line("external_renderer_ipc.dll", b"shim") +
-                                                                                  self.sums_line("modavd_extras.dll", b"dll")).encode()},
-                          "v" + version)
-        sums = "".join(self.sums_line(k, b) for k, b in (bridge or {}).items())
-        self.commit_files(root / "pub", {**({release.NEXT_BRIDGE_SUMS: sums.encode()} if bridge else {}),
-                                         ".gitattributes": b"package/** -text\nbridge/** -text\nprefetch/** -text\n",
-                                         "README.md": b"# ModAVD\n",
-                                         "patches/BASE.md": b"x\n", "bridge/nbshim/modavd_bridge.rc": b"service modavd\r\n",
-                                         "bridge/nbshim/jni/native_bridge_shim.cc": b"int x;\n",
-                                         "prefetch/src/prefetch.c": b"int y;\n",
-                                         # a batch file left in package/ is not shipped
-                                         "package/补全组件.bat": b"bat\r\n",
-                                         **{f"package/{n}": f"{n}\r\n".encode() for n in release.PACKAGE_TOOLS}})
-        return SimpleNamespace(manager=str(manager), manager_repo=str(root / "mgr"), ime_apk=str(apk), ime_repo=str(root / "ime"),
-                               extras_dll=str(dll), mumu_shim=str(shim), extras_repo=str(root / "extras"),
-                               repository=str(root / "pub"))
-
-
-
-
-
-
-
-
-
 
     def test_versions(self):
         self.assertEqual(release.release_version("mas33", 0), "0.33.0")
@@ -4665,23 +4656,23 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertEqual(release.new_fragments(bare, "HEAD", ""), ([], None))
         self.assertEqual(checks.check_fragments(bare), 0)
 
-        # the command: the ModAVD checkout at HEAD, the components at the head of upstream's release branch
+        # the command: the ModAVD checkout at HEAD and the selected component source
         pub = root / "pub"
         commit(pub, {"changelog.d/README.md": "怎么写"}, "上一版", tag="v0.41.0")
         commit(pub, {"changelog.d/185-maximize.feat.md": "带窗口的实例：标题栏加回最大化 / 还原按钮 (#185)\n"
                                                          "Windowed instances: the title bar has the maximize / restore button again"},
                "发版：补丁 (#211)")
-        git(mgr, "update-ref", "refs/remotes/upstream/release/0.41", head)
         log = root / "changelog.json"
         old = {"version": "v0.41.0", "build": 41, "min_automas": "5.7.0", "changes": {"修复": ["旧版"]}}
         release.save(log, [old])
-        def collect(version, **more):
+        def collect(version, *, include_manager=True, **more):
             printed = io.StringIO()
             with contextlib.redirect_stdout(printed):
                 collect_fixture(SimpleNamespace(**{"build": "mas41", "patch": 0, "version": version, "changelog": str(log),
-                                                           "repository": str(pub), "manager_repo": str(mgr), "extras_repo": str(fresh),
-                                                           "ime_repo": None, "release_branch": "release/0.41", "note": [],
-                                                           "note_en": [], "min_automas": None, **more}))
+                                                           "repository": str(pub), "note": [], "note_en": [],
+                                                           "min_automas": None, **more}),
+                                [("ModAVDManager", mgr, head, "ModAVD/ModAVDManager", version, "v0.41.0")]
+                                if include_manager else [])
             return printed.getvalue()
         said = collect("0.41.1")
         changes = {"新增": ["带窗口的实例：标题栏加回最大化 / 还原按钮 (#185)", "双击托盘图标隐藏或显示管理器窗口 (#188)"],
@@ -4695,7 +4686,6 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertEqual(list(release.load(log)[0]["changes"]), ["新增", "变更", "修复"])
         self.assertEqual(list(release.load(log)[0]["changes_en"]), ["New", "Changed", "Fixed"])
         self.assertIn("ModAVDManager since v0.41.0: 3 new changelog.d files, 2 commits without one\n    补上英文 (#172)", said)
-        self.assertIn("ModAVDExtras: no upstream/release/0.41", said)
         self.assertIn("- 没起名的实例显示 emu-N", said)
         self.assertIn("### Changed\n\n- An instance without a name shows as emu-N (#5)", said)
         # collecting again replaces the entry; the hand-written 说明 (with its English) and the AUTO-MAS version stay
@@ -4708,7 +4698,7 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertEqual((entry["min_automas"], entry["changes"], entry["changes_en"]),
                          ("5.8.0", {**changes, "说明": ["更新前先把实例都关机"]},
                           {**changes_en, "Notes": ["Shut down the instances before updating"]}))
-        collect("0.41.1", min_automas="none", manager_repo=None)
+        collect("0.41.1", min_automas="none", include_manager=False)
         entry = release.load(log)[0]
         self.assertEqual((entry["min_automas"], entry["changes"]), (None, {"新增": changes["新增"][:1], "说明": ["更新前先把实例都关机"]}))
         self.assertEqual(entry["changes_en"], {"New": changes_en["New"][:1], "Notes": ["Shut down the instances before updating"]})
@@ -4775,9 +4765,8 @@ if (-not $stage) { throw 'No release Step 4' }
             printed = io.StringIO()
             with contextlib.redirect_stdout(printed):
                 collect_fixture(SimpleNamespace(**{"build": "mas41", "patch": 0, "version": version, "changelog": str(log),
-                                                           "repository": str(pub), "manager_repo": None, "extras_repo": None,
-                                                           "ime_repo": None, "release_branch": "release/0.41", "note": [],
-                                                           "note_en": [], "min_automas": None, "hold": [], **more}))
+                                                           "repository": str(pub), "note": [], "note_en": [],
+                                                           "min_automas": None, "hold": [], **more}))
             return printed.getvalue()
         said = collect("0.41.1", hold=["ModAVD:a.feat.md"])
         self.assertIn("held back for v0.41.1 (changelog-held.json): a.feat.md", said)
@@ -4826,7 +4815,6 @@ if (-not $stage) { throw 'No release Step 4' }
         self.commit_files(mgr, {"changelog.d/535-probe.fix.md": "联网检测修好了\nProbe fixed".encode(),
                                 "internal/buildinfo/buildinfo.go": b'package buildinfo\n\nvar Version = "0.54.1"\n'},
                           message="联网检测 (#535)")
-        release.git(mgr, "update-ref", "refs/remotes/upstream/release/0.54", "HEAD")
         release.save(log, [{"version": "v0.54.0", "build": "0.53.0", "min_automas": "5.9.0", "changes": {"修复": ["旧版"]}}])
         release.save(held, {"v0.54.0": {"ModAVD": ["auto.fix.md", "keep.feat.md"], "ModAVDManager": [keymap],
                                         release.AUTO_HELD: ["auto.fix.md"]}})
@@ -4835,9 +4823,9 @@ if (-not $stage) { throw 'No release Step 4' }
             printed = io.StringIO()
             with contextlib.redirect_stdout(printed):
                 collect_fixture(SimpleNamespace(**{"build": "0.53", "version": "0.54.1", "changelog": str(log),
-                                                           "repository": str(pub), "manager_repo": str(mgr),
-                                                           "release_branch": "release/0.54", "note": [], "note_en": [],
-                                                           "min_automas": None, "hold": [], **more}))
+                                                           "repository": str(pub), "note": [], "note_en": [],
+                                                           "min_automas": None, "hold": [], **more}),
+                                [("ModAVDManager", mgr, "HEAD", "ModAVD/ModAVDManager", "0.54.1", "v0.54.0")])
             return printed.getvalue()
 
         def notes():
@@ -5085,12 +5073,6 @@ if (-not $stage) { throw 'No release Step 4' }
                          ([("新增", "0.44 加的 (#11)", "Added in 0.44 (#11)")], "v0.43.0"))
         self.assertEqual(release.new_fragments(emu, "HEAD", "", None)[1], "v0.43.0")
 
-        # ModAVDExtras at its own 0.3.1 on release/0.44: not rebuilt, so nothing of it is announced
-        extras = root / "extras"
-        cmake = lambda v: {"CMakeLists.txt": f"project(ModAVDExtras VERSION {v} LANGUAGES C)\n"}
-        commit(extras, {"changelog.d/README.md": "怎么写", **cmake("0.3.1")}, "0.3.1", tag="v0.3.1")
-        commit(extras, {"changelog.d/c.fix.md": "截图库修的\nFixed in the capture library"}, "截图库 (#12)")
-        git(extras, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
         # The IME moved from standalone v1.0.0 to aligned releases. Its branch head is already tagged.
         ime = root / "ime"
         commit(ime, {"changelog.d/README.md": "怎么写", "changelog.d/d.feat.md": "输入法加的\nAdded in the IME",
@@ -5098,7 +5080,6 @@ if (-not $stage) { throw 'No release Step 4' }
                tag="v1.0.0")
         commit(ime, {"changelog.d/e.fix.md": "输入法修的\nFixed in the IME",
                      release.IME_MANIFEST: '<manifest android:versionName="0.44.0"/>'}, "输入法 (#13)", tag="v0.44.0")
-        git(ime, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
 
         log = root / "changelog.json"
         released = {"version": "v0.43.0", "build": "0.43.0", "min_automas": "5.9.0-beta.1",
@@ -5107,17 +5088,17 @@ if (-not $stage) { throw 'No release Step 4' }
         printed = io.StringIO()
         with contextlib.redirect_stdout(printed):
             collect_fixture(SimpleNamespace(build="0.44", patch=0, version="0.44.0", changelog=str(log),
-                                                    repository=str(emu), manager_repo=str(mgr), extras_repo=str(extras),
-                                                    ime_repo=str(ime), release_branch="release/0.44", note=[], note_en=[],
-                                                    min_automas=None))
+                                                    repository=emu, note=[], note_en=[], min_automas=None), [
+                                ("ModAVDManager", mgr, head, "ModAVD/ModAVDManager", "0.44.0", "v0.43.0"),
+                                ("ModAVDHostIME", ime, "HEAD", "ModAVD/ModAVDHostIME", "0.44.0", "v1.0.0"),
+                            ])
         said = printed.getvalue()
         entry = release.load(log)[0]
         self.assertEqual((entry["version"], entry["changes"]),
                          ("v0.44.0", {"新增": ["0.44 加的 (#11)"],
                                       "修复": ["0.44 修的 (ModAVD/ModAVDManager#5)", "输入法修的 (ModAVD/ModAVDHostIME#13)"]}))
         self.assertEqual(release.load(log)[1:], [released])
-        for part in ["ModAVD since v0.43.0: 1 new", "ModAVDManager since v0.43.0: 1 new", "ModAVDHostIME since v1.0.0: 1 new",
-                     "ModAVDExtras: upstream/release/0.44 is at 0.3.1, not 0.44.0, taken as not rebuilt"]:
+        for part in ["ModAVD since v0.43.0: 1 new", "ModAVDManager since v0.43.0: 1 new", "ModAVDHostIME since v1.0.0: 1 new"]:
             self.assertIn(part, said)
 
         # a released Chinese line is still checked, against the new previous release
@@ -5209,6 +5190,7 @@ def next_profile_go(*, manager=True):
             continue
         flag = {"kernelsu.ko": "IsLKM: true, ", "manager.apk": "IsManager: true, "}.get(name, "")
         asset = {"manager.apk": "KernelSU_v3.3.2_32767-release.apk",
+                 "kernelsu.ko": "lkm-x86_64-android16-6.12_kernelsu.ko",
                  "ksud": "ksud-x86_64-linux-android"}.get(name, name + "-x86_64")
         text += (f'\t{{Name: "{name}", {flag}Size: {len(blob)}, SHA256: "{hashlib.sha256(blob).hexdigest()}", '
                  f'DownloadURL: nextURL + "{asset}"}},\n')

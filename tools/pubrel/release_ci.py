@@ -49,6 +49,7 @@ TOOL_REPOS = ("ModAVDE2E",)
 # leaves its fixes for a later one.
 LEGACY_COMPONENT_REPOS = {"ModAVDExtras": "extras", "ModAVDHostIME": "ime", "ModAVDKernelSU": "kernelsu"}
 COMPONENT_REPOS = {repo: name for name, repo in pins.REPOSITORIES.items()}
+EXTERNAL_COMPONENT_REPOS = {pins.REPOSITORIES[name] for name in pins.EXTERNAL_COMPONENTS}
 # a component version as its tag names it after the v: X.Y.Z, or an older ModAVDKernelSU tag (3.3.1-a14-6.1)
 TAG_VERSION_RE = re.compile(r"[0-9][0-9A-Za-z.-]{0,63}")
 ISSUE_KEYS = ("issue", "prs", "kind", "note")
@@ -266,7 +267,7 @@ def component_tags(gh, data):
     components = data.get("components", {})
     independent = "manager" in components
     if independent:
-        tags = {name: components[key] for name, key in COMPONENT_REPOS.items()}
+        tags = {name: components[key] for name, key in COMPONENT_REPOS.items() if name not in EXTERNAL_COMPONENT_REPOS}
     else:
         tags = {"ModAVDManager": "v" + data["manager"]}
         tags.update({name: "v" + components[key] for name, key in LEGACY_COMPONENT_REPOS.items() if key in components})
@@ -279,6 +280,8 @@ def check_pr(gh, key, release_commit, tags, notes, *, independent=False):
     if not m:
         return f"认不出的写法「{key}」"
     name = m.group(1)
+    if name in EXTERNAL_COMPONENT_REPOS:
+        return ""
     repo = f"{OWNER}/{name}"
     if name not in ("ModAVDManager", "ModAVD") + TOOL_REPOS + tuple(COMPONENT_REPOS):
         return f"不认识的仓库 {name}"
@@ -322,7 +325,10 @@ def plan_issues(gh, repo, data, tag, release_commit, notes):
     nothing else is left) / skip (why says why). label: 0-pending-release is still on it and is to be removed."""
     url = release_url(repo, tag)
     tags = component_tags(gh, data)
-    keys = sorted({k for e in data["issues"] for k in e["prs"]})
+    def fixing_refs(issue):
+        return [key for key in issue["prs"] if PR_RE.fullmatch(key)[1] not in EXTERNAL_COMPONENT_REPOS]
+
+    keys = sorted({k for e in data["issues"] for k in fixing_refs(e)})
     pr_why = {k: check_pr(gh, k, release_commit, tags, notes, independent="manager" in data.get("components", {})) for k in keys}
     plan = []
     for e in data["issues"]:
@@ -334,8 +340,11 @@ def plan_issues(gh, repo, data, tag, release_commit, notes):
                          "state": issue["state"], "action": "skip", "why": "留到下一版：" + (e["note"].strip() or "修复还没进这一版"),
                          "posted": posted, "label": False})
             continue
-        if e["prs"]:
-            why = "；".join(pr_why[k] for k in e["prs"] if pr_why[k])
+        refs = fixing_refs(e)
+        if refs:
+            why = "；".join(pr_why[k] for k in refs if pr_why[k])
+        elif e["prs"]:
+            why = "只有社区界面或 InstallerX 的引用，没有可核对的修复提交"
         else:
             why = "" if e["note"].strip() else "没写 PR，也不是写了说明的源码补丁"
         if why:
