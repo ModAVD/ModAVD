@@ -4682,19 +4682,87 @@ def patch_subject(data):
     return re.sub(r"^\[PATCH[^\]]*\]\s*", "", str(checks.patch_mail(data)["Subject"] or "")).strip()
 
 
+def incoming_patch(path):
+    data = path.read_bytes()
+    return patch_identity(data), checks.patch_author(data), patch_subject(data)
+
+
+def next_only_incoming_groups(out, repo):
+    """Use the verified Step 1 snapshot, not the Classic export log or every group in the checkout."""
+    snapshot = load(out / "snapshot.json")
+    if snapshot.get("next_only") is not True:
+        raise ValueError("Next-only incoming needs the assembled Next-only snapshot")
+    records = load(repo / "patches/series.json")
+    series = snapshot["engine_next"]["series"]
+    built_rows = [{k: v for k, v in g.items() if k != "head"} for g in series]
+    if sorted(built_rows, key=lambda g: g["dir"]) != sorted(next_series(repo / "patches/series.json"),
+                                                            key=lambda g: g["dir"]):
+        raise ValueError("Next-only incoming: engine patch groups differ from the release checkout")
+    lock = snapshot["window_sources"]["lock"]
+    version = snapshot["version"]
+    window_source.check_version(lock, version)
+    projects = [p for p in lock["projects"] if p["path"] in window_source.PATCH_ROOTS]
+    if (len(projects) != len(window_source.PATCH_ROOTS)
+            or {p["path"] for p in projects} != window_source.PATCH_ROOTS.keys()):
+        raise ValueError("Next-only incoming: incomplete independent window patch registration")
+    base_text = (repo / "patches/BASE.md").read_text(encoding="utf-8-sig")
+    window_source.check_reused_groups({p["path"]: p for p in projects}, records, version)
+    selected = {g["dir"] for g in series}
+    for p in projects:
+        window_source.check_patch_group(p, p["path"], version, base_text)
+        group = p["patch_group"]
+        chosen = [r for r in records if r["dir"] == group]
+        if len(chosen) != 1 or chosen[0]["repo"] != p["path"] or chosen[0]["tree"] != p["tree"]:
+            raise ValueError(f"Next-only incoming: window group {group} differs from the release checkout")
+        selected.add(group)
+    active, classic = [], []
+    for r in records:
+        group = r["dir"]
+        if group in selected:
+            path = repo / "patches" / safe_rel(group)
+            no_links(path)
+            patches = sorted(path.glob("*.patch"))
+            if not patches or len(patches) != r["count"]:
+                raise ValueError(f"Next-only incoming: missing patches in selected group {group}")
+            for p in patches:
+                no_links(p)
+                active.append((f"{group}/{p.name}", *incoming_patch(p)))
+        elif group.split("/")[0] in window_source.PATCH_ROOTS.values():
+            # A reused Classic group can be one of the window's selected groups; the branch above includes it.
+            classic.extend((repo / "patches" / safe_rel(group)).glob("*.patch"))
+    return active, classic
+
+
+def incoming_classic_ids(paths, subjects):
+    """Look for positive Classic evidence, not merely an absent match in the shipped series.
+    Read only headers for noncandidates, and require the stable diff ID before classifying a topic."""
+    ids = set()
+    for path in paths:
+        with path.open("rb") as f:
+            headers = []
+            for line in f:
+                if not line.strip():
+                    break
+                headers.append(line)
+        if patch_subject(b"".join(headers)) in subjects:
+            ids.add(patch_identity(path.read_bytes()))
+    return ids
+
+
 def incoming(args):
-    """Every merged incoming/<topic>/*.patch must be in the new series: same patch-id, or (after a rebase moved its
-    context) same author and subject. Matched topics are git rm'd from the release repository, into the release
-    commit; a topic held for a later release is named with --keep-incoming."""
+    """Check that merged topics occur exactly once in the shipped series; leave explicit holds and proven
+    Classic-only topics unmodified. On any mismatch do not remove any topics."""
     out = Path(args.output)
     repo = release_repository(args.repository, getattr(args, "protect", None))
     keep = set(args.keep_incoming or [])
-    exported = []
-    for s in load(out / "logs/patch-series.json"):
-        for p in sorted(export_dir(out, s).glob("*.patch")):
-            data = p.read_bytes()
-            exported.append((s["dir"] + "/" + p.name, patch_identity(data), checks.patch_author(data), patch_subject(data)))
-    log, missing, done = [], [], []
+    if getattr(args, "next_only", False):
+        exported, classic = next_only_incoming_groups(out, repo)
+    else:
+        exported, classic = [], []
+        for s in load(out / "logs/patch-series.json"):
+            for p in sorted(export_dir(out, s).glob("*.patch")):
+                exported.append((s["dir"] + "/" + p.name, *incoming_patch(p)))
+    log, missing, done, candidates = [], [], [], []
     for topic in sorted(d for d in (repo / "incoming").glob("*") if d.is_dir()):
         if topic.name in keep:
             log.append({"topic": topic.name, "kept": True})
@@ -4702,30 +4770,38 @@ def incoming(args):
         patches = sorted(topic.glob("*.patch"))
         if not patches:
             missing.append(topic.name + "/ (no patches)")
+        matched, unmatched = [], []
         for p in patches:
-            data = p.read_bytes()
-            ident, author, subject = patch_identity(data), checks.patch_author(data), patch_subject(data)
+            ident, author, subject = incoming_patch(p)
             hits = [(e[0], "patch-id") for e in exported if e[1] == ident]
             hits = hits or [(e[0], "author+subject") for e in exported if (e[2], e[3]) == (author, subject)]
             if len(hits) != 1:
-                missing.append(f"{topic.name}/{p.name}")
+                unmatched.append((p.name, ident, subject, bool(hits)))
             else:
-                log.append({"topic": topic.name, "patch": p.name, "in": hits[0][0], "matched_by": hits[0][1]})
-        done.append(topic)
+                matched.append({"topic": topic.name, "patch": p.name, "in": hits[0][0], "matched_by": hits[0][1]})
+        if classic and unmatched and not matched and not any(ambiguous for _, _, _, ambiguous in unmatched):
+            candidates.append((topic, unmatched))
+        else:
+            missing.extend(f"{topic.name}/{name}" for name, _, _, _ in unmatched)
+            log.extend(matched)
+            done.append(topic)
+    if candidates:
+        classic_ids = incoming_classic_ids(classic, {subject for _, patches in candidates for _, _, subject, _ in patches})
+        for topic, patches in candidates:
+            if all(ident in classic_ids for _, ident, _, _ in patches):
+                log.append({"topic": topic.name, "kept": True, "reason": "classic-series-not-shipped"})
+            else:
+                missing.extend(f"{topic.name}/{name}" for name, ident, _, _ in patches if ident not in classic_ids)
     if missing:
         raise ValueError(f"Merged incoming patches not found exactly once in the new series (import them, or pass "
                          f"--keep-incoming <topic>): {missing}")
     for topic in done:
-        # With the checkout's own line-ending settings (STATUS_ENV), like changed(): a text file of the topic other
-        # than its patches (*.patch -text) is CRLF in a core.autocrlf=true checkout, and under GIT_ENV's
-        # core.autocrlf=false git rm takes it for a local modification and refuses (0.38.0). Real local changes still
-        # stop it: no -f.
+        # Keep the checkout's own line-ending settings (STATUS_ENV); real local changes still stop git rm (no -f).
         run("git", "-C", repo, "--no-optional-locks", "rm", "-r", "-q", "--", topic.relative_to(repo).as_posix(),
             env=STATUS_ENV)
     save(out / "logs/incoming.json", log)
     kept = [e["topic"] for e in log if e.get("kept")]
     print(f"Incoming: {len(done)} topics found in the new series and removed from the repository; kept {kept or 'none'}")
-
 
 def replay(args):
     out = Path(args.output)

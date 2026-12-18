@@ -345,7 +345,8 @@ Step 4 '导出补丁并逐提交回放比对树和作者，核对并移除已收
     Run-Python (@('patches') + $classicSourceArgs + $common)
     Run-Python (@('replay') + $classicSourceArgs + $common)
     $keepArgs = @($KeepIncoming | ForEach-Object { '--keep-incoming', $_ })
-    Run-Python (@('incoming', '--repository', $Repository) + $protectArgs + $common + $keepArgs)
+    $incomingMode = @(if ($NextOnly) { '--next-only' })
+    Run-Python (@('incoming', '--repository', $Repository) + $protectArgs + $common + $incomingMode + $keepArgs)
 }
 Step 5 '复用源码、打不压缩的源码总包、同步仓库清单' {
     $sourceArgs = if ($NextOnly) { @('--next-shared-sources', $NextSharedSources) } else { @('--emu-src', $EmuSrc) }

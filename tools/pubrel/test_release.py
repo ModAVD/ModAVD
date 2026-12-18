@@ -4720,6 +4720,135 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(sorted(release.git(pub, "diff", "--cached", "--name-only").splitlines()),
                          ["incoming/fix-a/0001-fix.patch", "incoming/fix-b/0001-fix.patch", "incoming/fix-b/tests/probe.py"])
 
+    def next_incoming_fixture(self, root, *, missing=False, duplicate=False):
+        pub, src, out = root / "pub", root / "src", root / "out"
+        classic = self.commit_patch(src, "classic.txt", "classic\n", "classic topic", self.CONTRIBUTOR)
+        engine = self.commit_patch(src, "engine.txt", "engine\n", "engine topic", self.CONTRIBUTOR)
+        window = self.commit_patch(src, "window.txt", "window\n", "window topic", self.CONTRIBUTOR)
+        other = self.commit_patch(src, "other.txt", "other\n", "unselected topic", self.CONTRIBUTOR)
+        goldfish = {"dir": "next/goldfish/17124834", "repo": release.NEXT_PATCH_REPOS["goldfish"],
+                    "base": "a" * 40, "tree": "b" * 40, "count": 1}
+        classic_group = {"dir": "qemu/0.53.0", "repo": window_source.QEMU, "tree": "c" * 40, "count": 1}
+        records = [goldfish, classic_group]
+        files = {"README.md": b"# ModAVD\n", "patches/BASE.md": release.PATCH_SERIES.with_name("BASE.md").read_bytes(),
+                 f"patches/{goldfish['dir']}/0001-engine.patch": engine,
+                 f"patches/{classic_group['dir']}/0001-classic.patch": classic,
+                 "incoming/classic-only/0001-classic.patch": classic,
+                 "incoming/engine/0001-engine.patch": engine,
+                 "incoming/window/0001-window.patch": window}
+        projects = []
+        for path, family in window_source.PATCH_ROOTS.items():
+            group = f"window/{family}/1.0.0"
+            reuse = {}
+            if family == "gfxstream" and not duplicate:
+                group = "gfxstream/0.53.0"
+                reuse = {"reuse": {"from_release": "0.53.0", "no_new_patches": True}}
+            record = {"dir": group, "repo": path, "tree": "d" * 40, "count": 1}
+            records.append(record)
+            projects.append({"path": path, "tree": record["tree"], "patch_group": group, **reuse})
+            patch = (other if missing else window) if path == window_source.QEMU else (
+                engine if duplicate and family == "gfxstream" else
+                self.commit_patch(src, f"{family}.txt", "selected\n", family, self.CONTRIBUTOR))
+            files[f"patches/{group}/0001-{family}.patch"] = patch
+            if reuse:
+                files["incoming/window-reuse/0001-gfxstream.patch"] = patch
+        # A registered, unselected window group must never discharge an incoming requirement.
+        records.append({"dir": "window/qemu/0.54.0", "repo": window_source.QEMU, "tree": "e" * 40, "count": 1})
+        files["patches/window/qemu/0.54.0/0001-window.patch"] = window
+        files["patches/series.json"] = json.dumps(records).encode()
+        self.commit_files(pub, files)
+        engine_info = {"version": "1.0.0", "series": [{k: v for k, v in goldfish.items() if k != "count"} | {"patches": 1}],
+                       "artifact": {"sha256": "1" * 64},
+                       "upstream": [{"name": "qemu", "commit": "2" * 40},
+                                    {"name": "gfxstream", "commit": "3" * 40}]}
+        release.save(out / "snapshot.json", {"build": "0.53.0", "version": "1.0.0", "series": [], "next_only": True,
+                                              "engine_next": engine_info,
+                                              "window_sources": {"lock": {"release_version": "1.0.0", "projects": projects}},
+                                              "own": {"modavd": {"repo": str(pub)}}})
+        return pub, src, out
+
+    def run_incoming_stage(self, root, repo, out, *, next_only, emu_src=None):
+        """Invoke the production Step 4 block and its Python CLI, without executing other release stages."""
+        wrapper = root / "stage.ps1"
+        wrapper.write_text("""
+param([string]$Release, [string]$Python, [string]$Repository, [string]$Output,
+      [string]$Mode, [string]$EmuSrc)
+$ErrorActionPreference = 'Stop'
+$NextOnly = $Mode -eq 'next'
+$KeepIncoming = $protectArgs = @()
+$common = @('--output', $Output)
+$helper = Join-Path (Split-Path -Parent $Release) 'release_tools.py'
+$ast = [Management.Automation.Language.Parser]::ParseFile($Release, [ref]$null, [ref]$null)
+foreach ($f in $ast.FindAll({
+    param($n)
+    $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Step', 'Run-Python'
+}, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }
+$stage = $ast.Find({
+    param($n)
+    $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Step' -and
+    $n.CommandElements[1].Extent.Text -eq '4'
+}, $true)
+if (-not $stage) { throw 'No release Step 4' }
+& ([scriptblock]::Create($stage.Extent.Text))
+""", encoding="utf-8")
+        args = [shutil.which("pwsh"), "-NoProfile", "-File", str(wrapper), "-Release", str(HERE / "release.ps1"),
+                "-Python", sys.executable, "-Repository", str(repo), "-Output", str(out),
+                "-Mode", "next" if next_only else "dual"]
+        if emu_src is not None:
+            args += ["-EmuSrc", str(emu_src)]
+        return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              encoding="utf-8", errors="replace", timeout=60)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
+    def test_incoming_next_only_step_checks_actual_groups_and_keeps_classic(self):
+        root = self.folder()
+        pub, _, out = self.next_incoming_fixture(root)
+        got = self.run_incoming_stage(root, pub, out, next_only=True)
+        self.assertEqual(got.returncode, 0, got.stdout)
+        self.assertEqual(release.load(out / "logs/patch-series.json"), [])
+        self.assertEqual(release.load(out / "logs/patch-replay.json"), [])
+        log = {e["topic"]: e for e in release.load(out / "logs/incoming.json")}
+        self.assertEqual(log["classic-only"], {"topic": "classic-only", "kept": True,
+                                               "reason": "classic-series-not-shipped"})
+        self.assertEqual(log["window"]["in"], "window/qemu/1.0.0/0001-qemu.patch")
+        self.assertEqual(log["engine"]["in"], "next/goldfish/17124834/0001-engine.patch")
+        self.assertEqual(log["window-reuse"]["in"], "gfxstream/0.53.0/0001-gfxstream.patch")
+        self.assertEqual(release.git(pub, "diff", "--cached", "--name-only").splitlines(),
+                         ["incoming/engine/0001-engine.patch", "incoming/window-reuse/0001-gfxstream.patch",
+                          "incoming/window/0001-window.patch"])
+        self.assertTrue((pub / "incoming/classic-only/0001-classic.patch").is_file())
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
+    def test_incoming_next_only_step_rejects_missing_or_ambiguous_selected_topic(self):
+        root = self.folder()
+        for case, flags, expected in (("missing", {"missing": True}, "window/0001-window.patch"),
+                                      ("duplicate", {"duplicate": True}, "engine/0001-engine.patch")):
+            with self.subTest(case=case):
+                sub = root / case
+                pub, _, out = self.next_incoming_fixture(sub, **flags)
+                got = self.run_incoming_stage(sub, pub, out, next_only=True)
+                self.assertNotEqual(got.returncode, 0, got.stdout)
+                self.assertIn("Merged incoming patches not found exactly once", got.stdout)
+                self.assertIn(expected, got.stdout)
+                self.assertFalse((out / "logs/incoming.json").exists())
+                self.assertEqual(release.git(pub, "status", "--porcelain"), "")
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
+    def test_incoming_non_next_only_step_still_rejects_unexported_topic(self):
+        root = self.folder()
+        pub, src, out = self.next_incoming_fixture(root)
+        base = release.git(src, "rev-list", "--max-parents=0", "HEAD")
+        # Only the Classic SDK export (ending at the second commit) counts on the unchanged dual route.
+        head = release.git(src, "rev-list", "--reverse", "HEAD").splitlines()[1]
+        release.save(out / "snapshot.json", {"build": "0.53.0",
+            "series": [{"repo": "src", "dir": "qemu/0.53.0", "base": base, "head": head, "upstream": "platform/test"}]})
+        got = self.run_incoming_stage(root, pub, out, next_only=False, emu_src=root)
+        self.assertNotEqual(got.returncode, 0, got.stdout)
+        self.assertIn("Replayed qemu/0.53.0: 1 commits, every tree equal", got.stdout)
+        self.assertIn("Merged incoming patches not found exactly once", got.stdout)
+        self.assertIn("window/0001-window.patch", got.stdout)
+        self.assertEqual(release.git(pub, "status", "--porcelain"), "")
+
     def test_incoming_removed_from_crlf_checkout(self):
         """0.38.0: the release checkout was cloned with core.autocrlf=true, so the text files of a topic other than
         its patches (*.patch -text) were CRLF in the work tree. git rm under GIT_ENV's core.autocrlf=false took them
