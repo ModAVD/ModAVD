@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import component_pins as pins
 
 REPO = "ModAVD/ModAVD"
+OWNER = REPO.split("/", 1)[0]
 PIN_FILE = "tools/pubrel/config/components.json"
 BOT_AUTHOR = {"name": "github-actions[bot]", "email": "41898282+github-actions[bot]@users.noreply.github.com"}
 # Both required checks (check and Workflow security (zizmor)) are jobs of this dispatchable workflow.
@@ -109,18 +110,40 @@ def dispatch_checks(endpoints, branch, head):
                    check=True, timeout=90)
 
 
+def closed_main_proposals():
+    return api(f"repos/{REPO}/pulls?state=closed&base=main&per_page=100", paginate=True)
+
+
+def rejected_pin_ref(pr, branch):
+    head = pr.get("head") or {}
+    head_repo = head.get("repo") or {}
+    base = pr.get("base") or {}
+    base_repo = base.get("repo") or {}
+    return (pr.get("state") == "closed" and "merged_at" in pr and pr["merged_at"] in (None, "")
+            and head.get("ref") == branch and base.get("ref") == "main"
+            and (head_repo.get("full_name") or "").casefold() == REPO.casefold()
+            and ((head_repo.get("owner") or {}).get("login") or "").casefold() == OWNER.casefold()
+            and (base_repo.get("full_name") or "").casefold() == REPO.casefold())
+
+
 def create_proposal(name, tag, body, base):
     branch = f"pin/{name}-{tag}"
     endpoints = f"repos/{REPO}"
 
     def proposals(state, *, paginate=False):
-        query = urllib.parse.urlencode({"state": state, "head": f"ModAVD:{branch}", "base": "main", "per_page": 100})
+        query = urllib.parse.urlencode({"state": state, "head": f"{OWNER}:{branch}", "base": "main", "per_page": 100})
         return api(f"{endpoints}/pulls?{query}", paginate=paginate)
 
     def branch_head():
         return next((ref["object"]["sha"] for ref in api(f"{endpoints}/git/matching-refs/heads/{branch}")
                      if ref["ref"] == f"refs/heads/{branch}"), None)
 
+    # A rejected pin is a decision about the release/ref, even if its old PR's branch was deleted or recreated.
+    # GitHub's head filter can miss historical PRs (e.g. microsoft/terminal#20992); fall back to the base's list.
+    if (any(rejected_pin_ref(pr, branch) for pr in proposals("closed", paginate=True)) or
+            any(rejected_pin_ref(pr, branch) for pr in closed_main_proposals())):
+        print(f"{branch}: a prior PR for this pin was closed without merging; leaving it alone")
+        return
     if opened := proposals("open"):
         print(f"{branch}: proposal already open")
         # A previous dispatch can fail even after the PR was created. Do not lose that check forever.
@@ -140,15 +163,9 @@ def create_proposal(name, tag, body, base):
             "message": message, "tree": tree, "parents": [base], "author": BOT_AUTHOR,
         })["sha"]
         api(f"{endpoints}/git/refs", method="POST", body={"ref": f"refs/heads/{branch}", "sha": commit})
-    else:
-        rejected = any(pr.get("state") == "closed" and not pr.get("merged_at") and pr["head"]["sha"] == commit
-                       for pr in proposals("closed", paginate=True))
-        if rejected:
-            print(f"{branch}: the exact commit already had a PR closed without merging; leaving it alone")
-            return
-        if not existing_bot_head(endpoints, commit, base, name, tag):
-            print(f"{branch}: unrelated existing branch left unchanged", file=sys.stderr)
-            return
+    elif not existing_bot_head(endpoints, commit, base, name, tag):
+        print(f"{branch}: unrelated existing branch left unchanged", file=sys.stderr)
+        return
     try:
         pr = api(f"{endpoints}/pulls", method="POST", body={
             "base": "main", "head": branch, "title": message,

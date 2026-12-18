@@ -330,19 +330,30 @@ class PinProposals(unittest.TestCase):
         self.ref = None
         self.pr = None
         self.closed = []
+        self.closed_main = []
         self.fail_pr = False
         self.files = [(pin_follow.PIN_FILE, "modified")]
         self.author = pin_follow.BOT_AUTHOR
         self.runs = []
         self.actions = []
 
+    def historical_pr(self, *, head_ref=None, head_sha=None, head_repo=None, head_owner=None,
+                      base_ref="main", base_repo=None, state="closed", merged_at=None):
+        return {"state": state, "merged_at": merged_at,
+                "head": {"ref": head_ref or self.branch, "sha": head_sha or self.head,
+                         "repo": {"full_name": head_repo or pin_follow.REPO, "owner": {"login": head_owner or pin_follow.OWNER}}},
+                "base": {"ref": base_ref, "repo": {"full_name": base_repo or pin_follow.REPO}}}
+
     def github(self, endpoint, *, method="GET", body=None, paginate=False):
         path = endpoint.split("repos/ModAVD/ModAVD/", 1)[1]
         self.actions.append((method, path))
         if path.startswith("pulls?"):
             if "state=closed" in path:
-                assert paginate and "head=ModAVD%3Apin%2Fbridge-v9.9.9" in path
-                return self.closed
+                assert paginate and "base=main" in path
+                if "head=" in path:
+                    assert "head=ModAVD%3Apin%2Fbridge-v9.9.9" in path
+                    return self.closed
+                return self.closed_main
             return [self.pr] if self.pr else []
         if path == "pulls" and method == "POST":
             if self.fail_pr:
@@ -405,25 +416,37 @@ class PinProposals(unittest.TestCase):
         self.assertNotIn(("POST", "git/refs"), self.actions)
         self.assertEqual(self.ref, self.head)
 
-    def test_closed_unmerged_proposal_on_exact_head_is_respected(self):
-        for empty in (None, ""):
-            with self.subTest(merged_at=empty):
-                self.ref = self.head
-                self.closed = [{"state": "closed", "merged_at": empty, "head": {"sha": self.head}}]
+    def test_closed_unmerged_proposal_with_deleted_or_recreated_branch_is_respected(self):
+        for ref, filtered, empty in ((None, True, None), (None, False, None),
+                                     (self.head, True, ""), (self.head, False, "")):
+            with self.subTest(remaining_branch=ref, found_by_head_filter=filtered, merged_at=empty):
+                self.actions.clear()
+                self.ref = ref
+                # The old commit is irrelevant: matching a rejected pin/ref is enough.
+                prior = [self.historical_pr(head_sha="e" * 40, merged_at=empty)]
+                self.closed = prior if filtered else []
+                self.closed_main = [] if filtered else prior
                 self.propose().assert_not_called()
-                self.assertNotIn(("POST", "pulls"), self.actions)
-                self.assertEqual(self.ref, self.head)
+                self.assertTrue(all(method == "GET" and path.startswith("pulls?state=closed")
+                                    for method, path in self.actions))
+                self.assertEqual(len(self.actions), 1 if filtered else 2)
+                self.assertEqual(self.ref, ref)
 
-    def test_merged_or_different_head_closed_pr_does_not_veto_residual_branch(self):
+    def test_merged_or_unrelated_closed_pr_does_not_veto_residual_branch(self):
         for closed in (
-                {"state": "closed", "merged_at": "2026-01-01T00:00:00Z", "head": {"sha": self.head}},
-                {"state": "closed", "merged_at": None, "head": {"sha": "e" * 40}},
-                {"state": "open", "merged_at": None, "head": {"sha": self.head}}):
+                self.historical_pr(merged_at="2026-01-01T00:00:00Z"),
+                self.historical_pr(head_ref="pin/other-v9.9.9"),
+                self.historical_pr(head_repo="another-owner/ModAVD"),
+                self.historical_pr(head_owner="another-owner"),
+                self.historical_pr(base_ref="release/1.0"),
+                self.historical_pr(base_repo="other-base/ModAVD"),
+                self.historical_pr(state="open")):
             with self.subTest(closed=closed):
                 self.ref = self.head
                 self.pr = None
                 self.actions.clear()
                 self.closed = [closed]
+                self.closed_main = [closed]
                 self.propose().assert_called_once()
                 self.assertIn(("POST", "pulls"), self.actions)
 
@@ -441,7 +464,14 @@ class PinProposals(unittest.TestCase):
         self.runs = [{"head_sha": self.head}]
         self.propose().assert_not_called()
         self.assertNotIn(("POST", "pulls"), self.actions)
-        self.assertFalse(any("state=closed" in path for _, path in self.actions))
+        self.assertTrue(any("state=closed" in path for _, path in self.actions))
+
+    def test_prior_decline_also_prevents_dispatch_of_an_already_open_duplicate(self):
+        self.ref = self.head
+        self.pr = {"head": {"sha": self.head}}
+        self.closed_main = [self.historical_pr(head_sha="e" * 40)]
+        self.propose().assert_not_called()
+        self.assertTrue(all(method == "GET" and path.startswith("pulls?state=closed") for method, path in self.actions))
 
     def test_ref_change_never_dispatches_against_wrong_head(self):
         self.ref = "f" * 40
