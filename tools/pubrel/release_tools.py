@@ -1898,12 +1898,12 @@ def public_sources(args):
                 raise ValueError(f"Manager release must contain one non-empty {name}")
     filename, path = next(iter(assets["launcher"].items()))
     launcher = own["launcher"]
-    launcher.update(filename=filename, version_code=int(pins.LAUNCHER_ASSET.fullmatch(filename)[1]),
+    launcher.update(filename=filename, version_code=pins.launcher_apk_code(launcher["version"], filename),
                     size=path.stat().st_size, sha256=sha(path))
-    validate_tagged_apk(launcher, "launcher/AndroidManifest.xml", launcher["version_code"])
+    validate_tagged_apk(launcher, path, launcher["version_code"])
     ime = own["ime"]
     ime["version_code"] = pins.apk_code(ime["version"])
-    validate_tagged_apk(ime, IME_MANIFEST, ime["version_code"])
+    validate_tagged_apk(ime, assets["ime"]["modavd-ime.apk"], ime["version_code"])
     own["extras"]["files"] = {rel: sha(assets["extras"][name]) for name, rel in pins.DIRECT["extras"].items()}
 
     installer_pin = records["installerx"]
@@ -1958,12 +1958,13 @@ def public_sources(args):
     return own
 
 
-def validate_tagged_apk(record, manifest, version_code):
-    text = git(record["repo"], "show", f"{record['commit']}:{manifest}")
-    android = "{http://schemas.android.com/apk/res/android}"
-    attrs = ET.fromstring(text).attrib
-    if attrs.get(android + "versionName") != record["version"] or attrs.get(android + "versionCode") != str(version_code):
-        raise ValueError(f"{record['release_repo']} {record['tag']}: APK version metadata differs from the tag")
+def validate_tagged_apk(record, apk, version_code):
+    # The tagged source manifest may intentionally retain a development version.
+    version_name, actual_code = pins.apk_manifest_version(apk)
+    if version_name != record["version"] or actual_code != version_code:
+        raise ValueError(f"{record['release_repo']} {record['tag']}: APK version metadata differs from the tag "
+                         f"or expected version code (got {version_name!r}/{actual_code}, "
+                         f"expected {record['version']!r}/{version_code})")
 
 
 def component_inputs(args):
