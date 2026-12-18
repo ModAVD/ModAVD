@@ -69,7 +69,7 @@ $wanted = @('Invoke-Tool', 'Get-ReleaseVersionLine', 'Invoke-Components', 'Invok
     'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
     'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
-    'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor')
+    'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -95,6 +95,29 @@ function Get-GhJson { [pscustomobject]@{ state = 'OPEN'; title = 'a fix in the n
 function Invoke-GhRead { @() }
 $Org = 'ModAVD'
 $IssuesFile = ''
+
+# Stop before changelog / issue planning for linked, unacknowledged holds; use the same explicit set on retry.
+& {
+    $Wt = $WindowArchive = $WindowManifest = $WindowSource = $NextEngine = $NextEngineManifest = $WindowBaseline = 'fixture'
+    $Version = '1.0.0'
+    $Python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
+    $wtTool = Join-Path $OwnRoot 'incoming-plan-fixture.py'
+    $contents = @(
+        'import json, sys'
+        'held = "--keep-incoming=classic-topic" in sys.argv'
+        'print(json.dumps([] if held else [dict(topic="classic-topic", fragments=[], prs=[123], refs=False)]))'
+    )
+    [IO.File]::WriteAllLines($wtTool, $contents)
+    function Get-GhJson { @{ body = 'Refs ModAVD/ModAVD#129' } }
+    $message = ''
+    try { Resolve-NextOnlyIncomingHolds @() | Out-Null } catch { $message = $_.Exception.Message }
+    Check ($message -match 'classic-topic.*-KeepIncoming classic-topic') 'incoming plan: a deferred PR Ref stops before notes and issue planning'
+    $holds = @(Resolve-NextOnlyIncomingHolds @('classic-topic'))
+    Check ($holds.Count -eq 1 -and $holds[0] -ceq 'classic-topic') 'incoming plan: explicit retry passes the same hold to notes and issues'
+    function Get-GhJson { @{ body = 'no issue link' } }
+    $holds = @(Resolve-NextOnlyIncomingHolds @())
+    Check ($holds.Count -eq 1 -and $holds[0] -ceq 'classic-topic') 'incoming plan: an unlinked Classic topic is automatically held in both stages'
+}
 
 function New-Repo([string]$path) {
     New-Item -ItemType Directory -Path $path -Force | Out-Null

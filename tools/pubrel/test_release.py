@@ -4720,7 +4720,7 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(sorted(release.git(pub, "diff", "--cached", "--name-only").splitlines()),
                          ["incoming/fix-a/0001-fix.patch", "incoming/fix-b/0001-fix.patch", "incoming/fix-b/tests/probe.py"])
 
-    def next_incoming_fixture(self, root, *, missing=False, duplicate=False):
+    def next_incoming_fixture(self, root, *, missing=False, duplicate=False, classic_fragment=False):
         pub, src, out = root / "pub", root / "src", root / "out"
         classic = self.commit_patch(src, "classic.txt", "classic\n", "classic topic", self.CONTRIBUTOR)
         engine = self.commit_patch(src, "engine.txt", "engine\n", "engine topic", self.CONTRIBUTOR)
@@ -4756,6 +4756,13 @@ class ReleaseChecks(unittest.TestCase):
         records.append({"dir": "window/qemu/0.54.0", "repo": window_source.QEMU, "tree": "e" * 40, "count": 1})
         files["patches/window/qemu/0.54.0/0001-window.patch"] = window
         files["patches/series.json"] = json.dumps(records).encode()
+        if classic_fragment:
+            fragment = "changelog.d/hold-classic.fix.md"
+            # Intro with only the Classic topic and its fragment; the rest of the package comes later.
+            self.commit_files(pub, {"incoming/classic-only/0001-classic.patch":
+                                    files.pop("incoming/classic-only/0001-classic.patch"),
+                                    fragment: "推迟的经典修复\nDeferred Classic fix\n".encode()},
+                              message="Fixture classic (#123)\n\nRefs ModAVD/ModAVD#129")
         self.commit_files(pub, files)
         engine_info = {"version": "1.0.0", "series": [{k: v for k, v in goldfish.items() if k != "count"} | {"patches": 1}],
                        "artifact": {"sha256": "1" * 64},
@@ -4848,6 +4855,76 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertIn("Merged incoming patches not found exactly once", got.stdout)
         self.assertIn("window/0001-window.patch", got.stdout)
         self.assertEqual(release.git(pub, "status", "--porcelain"), "")
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
+    def test_incoming_next_only_rejects_cross_paired_classic_patches(self):
+        root = self.folder()
+        pub, src, out = self.next_incoming_fixture(root)
+        old = (pub / "incoming/classic-only/0001-classic.patch").read_bytes()
+        new = self.commit_patch(src, "classic-second.txt", "second\n", "another classic title", self.CONTRIBUTOR)
+        first_id_wrong_title = old.replace(b"Subject: [PATCH] classic topic", b"Subject: [PATCH] another classic title")
+        self.assertNotEqual(first_id_wrong_title, old)
+        self.assertEqual(release.patch_identity(first_id_wrong_title), release.patch_identity(old))
+        group = "patches/qemu/0.53.0"
+        self.commit_files(pub, {f"{group}/0001-classic.patch": first_id_wrong_title,
+                                f"{group}/0002-classic.patch": new,
+                                "incoming/classic-only/0002-classic.patch": new})
+        got = self.run_incoming_stage(root, pub, out, next_only=True)
+        self.assertNotEqual(got.returncode, 0, got.stdout)
+        self.assertIn("classic-only/0001-classic.patch", got.stdout)
+        self.assertEqual(release.git(pub, "status", "--porcelain"), "")
+        self.assertFalse((out / "logs/incoming.json").exists())
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
+    def test_incoming_next_only_with_linked_fragment_requires_explicit_hold(self):
+        root = self.folder()
+        pub, _, out = self.next_incoming_fixture(root, classic_fragment=True)
+        original = release.git(pub, "status", "--porcelain")
+        got = self.run_incoming_stage(root, pub, out, next_only=True)
+        self.assertNotEqual(got.returncode, 0, got.stdout)
+        self.assertIn("Classic-only incoming topics need an explicit hold", got.stdout)
+        self.assertIn("classic-only", got.stdout)
+        self.assertEqual(release.git(pub, "status", "--porcelain"), original)
+        self.assertFalse((out / "logs/incoming.json").exists())
+
+        # Retrying the incoming command on the same verified assembly isolates the explicit hold behavior.
+        args = SimpleNamespace(output=out, repository=pub, next_only=True, keep_incoming=["classic-only"],
+                               require_planned_incoming=True)
+        release.incoming(args)
+        log = {e["topic"]: e for e in release.load(out / "logs/incoming.json")}
+        self.assertEqual(log["classic-only"], {"topic": "classic-only", "kept": True})
+        self.assertTrue((pub / "incoming/classic-only/0001-classic.patch").is_file())
+        changes, _ = release.new_fragments(pub, "HEAD", "ModAVD/ModAVD", version="1.0.0",
+                                          keep_incoming={"classic-only"})
+        self.assertEqual(changes, [])
+
+    def test_incoming_next_only_rejects_the_hold_plan_changing_between_stages(self):
+        root = self.folder()
+        pub, _, out = self.next_incoming_fixture(root)
+        args = SimpleNamespace(output=out, repository=pub, next_only=True, keep_incoming=[],
+                               require_planned_incoming=True)
+        with self.assertRaisesRegex(ValueError, "Classic-only incoming topics need an explicit hold.*classic-only"):
+            release.incoming(args)
+        self.assertEqual(release.git(pub, "status", "--porcelain"), "")
+        self.assertFalse((out / "logs/incoming.json").exists())
+
+    def test_next_only_incoming_plan_reads_metadata_without_modifying_checkout(self):
+        root = self.folder()
+        pub, _, out = self.next_incoming_fixture(root, classic_fragment=True)
+        snapshot = release.load(out / "snapshot.json")
+        args = SimpleNamespace(repository=pub, version="1.0.0", next_engine="fixture.zip",
+                               next_engine_manifest="fixture.json", baseline="fixture",
+                               window_archive="window.zip", window_manifest="window.json",
+                               window_source="window-source", keep_incoming=[])
+        got = io.StringIO()
+        with (mock.patch.object(release, "next_engine_info", return_value=snapshot["engine_next"]),
+              mock.patch.object(release, "verified_window_registration", return_value=snapshot["window_sources"]),
+              contextlib.redirect_stdout(got)):
+            release.next_only_incoming_plan(args)
+        self.assertEqual(json.loads(got.getvalue()), [{"topic": "classic-only",
+                          "fragments": ["changelog.d/hold-classic.fix.md"], "prs": [123], "refs": True}])
+        self.assertEqual(release.git(pub, "status", "--porcelain"), "")
+        self.assertFalse((out / "logs/incoming.json").exists())
 
     def test_incoming_removed_from_crlf_checkout(self):
         """0.38.0: the release checkout was cloned with core.autocrlf=true, so the text files of a topic other than
