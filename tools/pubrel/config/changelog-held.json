@@ -1,4 +1,17 @@
 {
+  "v0.54.0": {
+    "ModAVD": [
+      "576-fishtank-keymap.feat.md",
+      "671-windows-next-rotation-stale-frame.fix.md",
+      "696-next-portrait-cold-start.fix.md",
+      "windows-fishtank-two-thirds.change.md",
+      "windows-next-qemu-icon.fix.md",
+      "windows-next-title-tabs.fix.md"
+    ],
+    "ModAVDManager": [
+      "576-next-keymap-live.fix.md"
+    ]
+  },
   "v0.53.0": {
     "ModAVD": [
       "windows-next-qemu-icon.fix.md"

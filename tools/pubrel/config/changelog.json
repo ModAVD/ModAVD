@@ -1,5 +1,114 @@
 [
   {
+    "version": "v0.54.0",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "新引擎整包可选带执行桥双库；实例启用后，默认兼容名单仅明日方舟官服 (#640)",
+        "新引擎问题包附所选实例的开机分段耗时和额外启动原因 (ModAVD/ModAVDManager#516)",
+        "Windows 管理器首次启动安卓 14 实例时只提示一次，可通过「导入游戏」迁移至安卓 17 (ModAVD/ModAVDManager#509)",
+        "新引擎的 Google Play 实例可按需安装执行桥，也可从管理器恢复原厂转译入口 (ModAVD/ModAVDManager#478)",
+        "管理器可以更新和检查独立窗口布局，旧版布局照常使用 (ModAVD/ModAVDManager#491)",
+        "可为单个实例设置安卓的 HTTPS 联网探测地址，默认不改 (ModAVD/ModAVDManager#500)",
+        "Windows 新引擎支持自选 1–6 核、1024–6144 MB 内存和 15–500 Hz 常用刷新率档位 (ModAVD/ModAVDManager#483)",
+        "Windows 新引擎的 Play 实例在获得支持时默认归还空闲内存，可在实例配置中关闭（需 KernelSU） (ModAVD/ModAVDManager#462)",
+        "Windows Next 的 Play 实例可开启智能优化内存，回收安卓文件缓存并裁剪 QEMU 工作集 (ModAVD/ModAVDManager#514)",
+        "问题包为新引擎 Play 实例记录同次开机的代理和应用清理回执、代理进程与脱敏诊断状态 (ModAVD/ModAVDManager#513)"
+      ],
+      "变更": [
+        "Windows 管理器为运行中的实例卡片加载更小的缩略图，减少刷新时的内存占用 (ModAVD/ModAVDManager#530)",
+        "用 AUTO-MAS 的请先更新 ModAVD 适配插件，再更新 ModAVD (ModAVD/ModAVDManager#485)",
+        "实例卡片最下面加一行开关机和显示按钮 (ModAVD/ModAVDManager#497)",
+        "新建实例时只显示一个进度条和预计剩余时间，具体步骤写进日志 (ModAVD/ModAVDManager#495)",
+        "问题包只为运行中的新引擎实例补采现场 logcat，经典实例仍使用已有日志 (ModAVD/ModAVDManager#524)",
+        "0.54 更新器会提示最低所需版本；有安卓 14 实例时，更新到仅新引擎整包会保留已装的经典引擎，旧实例照常能开 (ModAVD/ModAVDManager#496)"
+      ],
+      "修复": [
+        "修复 Windows 新引擎未收到禁用 Vulkan 叠加层开关的问题 (#678)",
+        "问题包补采现场日志时不再删除已收录的日志，多台实例的日志也不再超出共享上限 (ModAVD/ModAVDManager#477)",
+        "更新时显示保留经典引擎的进度 (ModAVD/ModAVDManager#525)",
+        "经典和新引擎混用时，电脑检查和恢复执行桥不再被另一边的问题挡住 (ModAVD/ModAVDManager#508)",
+        "更新器太旧时会告诉你先升到哪一版；只装了新引擎时，问题报告会正确检查硬件加速 (ModAVD/ModAVDManager#528)",
+        "新引擎可按需查看管理应用状态，关 KernelSU 时也能清理已证实的扩容残留 (ModAVD/ModAVDManager#490)",
+        "新引擎的问题包会附上可记录的各阶段关机耗时，便于排查关机异常 (ModAVD/ModAVDManager#488)",
+        "问题包标明已安装的引擎，读不到新引擎版本时也会标明，并报告实际硬件加速检查结果 (ModAVD/ModAVDManager#519)",
+        "管理器会更清楚地说明新引擎执行桥回退的原因 (ModAVD/ModAVDManager#505)",
+        "Windows 新引擎的智能优化内存在窗口状态不明时会跳过本轮后台回收 (ModAVD/ModAVDManager#529)",
+        "修复从雷电模拟器 9 导入游戏时，读取资源目录或统计文件大小失败的问题 (ModAVD/ModAVDManager#498)",
+        "删掉中间的实例后，新建的实例会排在最后，不再补进中间的空位 (ModAVD/ModAVDManager#493)",
+        "同时安装雷电 14 和 9 时，导入游戏可以选择任一版本的实例，耗时预估也跟随所选版本 (ModAVD/ModAVDManager#502)",
+        "本机导入游戏时会保留源游戏能读取的资源，并提示仍无法读取的目录 (ModAVD/ModAVDManager#506)",
+        "新引擎实例遇到 adb 授权不对时自动重启 adb，不再卡在新建 (ModAVD/ModAVD#662)",
+        "新引擎首次开机等待连接时，模拟器意外退出会提示失败，不再显示为取消 (ModAVD/ModAVDManager#486)",
+        "设置新引擎数据盘大小时，空间预检会计入下次开机可清理的扩容副本 (ModAVD/ModAVDManager#486)",
+        "新引擎会初始化「安装未知应用」的默认权限，保留已有实例的明确拒绝 (ModAVD/ModAVDManager#492)",
+        "新引擎会保留用户升级的 KernelSU 管理应用，不再在每次开机时尝试降级 (ModAVD/ModAVDManager#486)",
+        "应用 root 配置异常时仍显示待撤销授权；列表和详情不再反复查询管理应用 (ModAVD/ModAVDManager#486)",
+        "应用 root 设置的键名拼错或放错位置时，不再按默认关闭自动撤销授权和重启 (ModAVD/ModAVDManager#486)",
+        "新引擎接管时忽略损坏的服务记录并提示；代理须经当前这次开机确认才显示在线 (ModAVD/ModAVDManager#486)",
+        "Windows 上启动经典引擎时会避开 RTSS 的 Vulkan 叠加层 (ModAVD/ModAVDManager#501)",
+        "修复取消导入游戏或整理磁盘后，临时启动的实例有时仍在运行的问题 (ModAVD/ModAVDManager#475)"
+      ],
+      "移除": [
+        "Windows 只新建安卓 17 实例，不再下载安卓 14 镜像；旧实例可继续用已安装的镜像 (ModAVD/ModAVDManager#485)",
+        "实例卡片去掉 G 标识，list 备注不再写「已装 Google Play 商店」 (ModAVD/ModAVDManager#485)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Next packages can include both bridge libraries. With the bridge enabled, only official Arknights is listed by default (#640)",
+        "Next problem reports include boot timings for selected instances, with the reason if another launch was needed (ModAVD/ModAVDManager#516)",
+        "On Windows, the first Android 14 start offers a one-time prompt to import games into Android 17 (ModAVD/ModAVDManager#509)",
+        "Google Play instances on the new engine can opt into the bridge or restore the stock translator in the manager (ModAVD/ModAVDManager#478)",
+        "The manager can update and check the standalone window layout while still supporting existing packages (ModAVD/ModAVDManager#491)",
+        "Each instance can opt into a custom Android HTTPS connectivity probe URL (ModAVD/ModAVDManager#500)",
+        "Windows Next supports 1–6 CPU cores, 1024–6144 MB of memory and target refresh rate presets from 15 to 500 Hz (ModAVD/ModAVDManager#483)",
+        "Where supported, Windows Next Play returns idle memory by default with KernelSU. You can turn it off per instance (ModAVD/ModAVDManager#462)",
+        "Windows Next Play instances can opt in to reclaim Android file cache and trim the QEMU working set (ModAVD/ModAVDManager#514)",
+        "Next Play problem reports now include current-boot service receipts, proxy PID, and redacted status (ModAVD/ModAVDManager#513)"
+      ],
+      "Changed": [
+        "The Windows manager loads smaller instance card thumbnails to reduce memory use during refresh (ModAVD/ModAVDManager#530)",
+        "If you use AUTO-MAS, update the ModAVD adapter plugin before updating ModAVD (ModAVD/ModAVDManager#485)",
+        "Instance cards get a bottom row with a start / stop button and a Show button (ModAVD/ModAVDManager#497)",
+        "Creating an instance now shows one progress bar with the time left; step details go to the log (ModAVD/ModAVDManager#495)",
+        "Problem reports capture fresh logcat only for running Next instances; Classic uses existing logs (ModAVD/ModAVDManager#524)",
+        "0.54 updater shows the minimum version. Next-only updates keep installed Classic so Android 14 instances still run (ModAVD/ModAVDManager#496)"
+      ],
+      "Fixed": [
+        "Fixed the Windows Next engine not receiving Vulkan overlay exclusion switches (#678)",
+        "Problem reports keep existing logs and respect the shared limit on live logs from multiple instances (ModAVD/ModAVDManager#477)",
+        "Show progress while preserving the Classic engine during updates (ModAVD/ModAVDManager#525)",
+        "A failure in one engine no longer blocks the system-check summary or bridge recovery for the other engine (ModAVD/ModAVDManager#508)",
+        "Update checks show the required version; problem reports check hardware acceleration with only the new engine installed (ModAVD/ModAVDManager#528)",
+        "Next can check the manager app on demand and clear verified resize leftovers even with KernelSU off (ModAVD/ModAVDManager#490)",
+        "Next problem reports include available shutdown timings to help troubleshoot shutdown issues (ModAVD/ModAVDManager#488)",
+        "Problem reports identify installed engines and report acceleration checks, even when the Next build is unknown (ModAVD/ModAVDManager#519)",
+        "The manager gives a clearer explanation when the Next bridge falls back (ModAVD/ModAVDManager#505)",
+        "Smart memory optimization on Windows Next skips background reclaim when window state is unknown (ModAVD/ModAVDManager#529)",
+        "Fix game imports from LDPlayer 9 failing while listing resources or measuring file sizes (ModAVD/ModAVDManager#498)",
+        "New instances now go after the last one instead of filling a gap left by a deleted instance (ModAVD/ModAVDManager#493)",
+        "When both LDPlayer 14 and 9 are installed, you can choose either version for game imports and time estimates (ModAVD/ModAVDManager#502)",
+        "Local game imports keep resources readable by the source game and warn about any directories still skipped (ModAVD/ModAVDManager#506)",
+        "New-engine instances now restart adb on an \"unauthorized\" error instead of hanging on create (ModAVD/ModAVD#662)",
+        "Unexpected emulator exits while connecting on first boot now report a failure instead of cancellation (ModAVD/ModAVDManager#486)",
+        "Disk growth preflight now counts space reclaimable from a verified interrupted copy on the next boot (ModAVD/ModAVDManager#486)",
+        "Next sets the default for installing unknown apps and keeps existing explicit denials (ModAVD/ModAVDManager#492)",
+        "Next keeps a newer KernelSU manager instead of attempting a downgrade at every boot (ModAVD/ModAVDManager#486)",
+        "Pending grant cleanup stays visible with invalid settings. List and info no longer poll for the manager app (ModAVD/ModAVDManager#486)",
+        "A likely app root key typo no longer triggers automatic grant removal and a restart (ModAVD/ModAVDManager#486)",
+        "Next warns on unreadable service records and requires a proxy receipt for the current boot before showing online (ModAVD/ModAVDManager#486)",
+        "On Windows, Classic starts without the RTSS Vulkan overlay (ModAVD/ModAVDManager#501)",
+        "Fixed temporary instances sometimes staying on after canceling a game import or disk cleanup (ModAVD/ModAVDManager#475)"
+      ],
+      "Removed": [
+        "Windows creates only Android 17 instances and stops downloading Android 14 images; existing ones use installed images (ModAVD/ModAVDManager#485)",
+        "Instance cards drop the \"G\" mark and \"list\" no longer notes an installed Google Play Store (ModAVD/ModAVDManager#485)"
+      ]
+    }
+  },
+  {
     "version": "v0.53.0",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
