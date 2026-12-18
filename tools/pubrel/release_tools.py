@@ -4877,7 +4877,35 @@ def incoming_classic_pairs(paths, subjects):
     return pairs
 
 
-def incoming_plan(repo, exported, classic, keep):
+def incoming_group_hint(topic, snapshot):
+    """Conservative advice only: do not infer a target from the topic name or generic QEMU paths."""
+    paths = []
+    for patch in sorted(topic.glob("*.patch")):
+        result = subprocess.run(["git", "apply", "--numstat", "-z", "--", str(patch)], env=GIT_ENV,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if result.returncode:
+            return "unknown; inspect the patch paths"
+        for record in result.stdout.rstrip(b"\0").split(b"\0"):
+            fields = record.split(b"\t", 2)
+            if len(fields) != 3 or not fields[2]:
+                return "unknown; inspect the patch paths"
+            paths.append(fields[2])
+    if paths and all(p.startswith(b"android/android-ui/") for p in paths):
+        version = snapshot.get("version")
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+            version = "<this release>"
+        return f"window QEMU group (window/qemu/{version})"
+    if (paths and all(p == b"BUILD.bazel" or p.startswith((b"google/build/", b"platform/BUILD.windows-")) for p in paths)
+            and any(p.startswith(b"google/build/") for p in paths)
+            and any(p.startswith(b"platform/BUILD.windows-") for p in paths)):
+        engine = snapshot.get("engine_next") or {}
+        group = next((g["dir"] for g in engine.get("series", ()) if g["repo"] == NEXT_PATCH_REPOS["qemu"]),
+                     "next/qemu/<this release's registered group>")
+        return f"Next QEMU group ({group})"
+    return "unknown; inspect the patch paths"
+
+
+def incoming_plan(repo, exported, classic, keep, snapshot=None):
     """Check all topics before removing anything; also used before the release chain writes its changelog."""
     log, missing, done, candidates = [], [], [], []
     for topic in sorted(d for d in (repo / "incoming").glob("*") if d.is_dir()):
@@ -4912,8 +4940,11 @@ def incoming_plan(repo, exported, classic, keep):
             else:
                 log.append({"topic": topic.name, "kept": True, "reason": "classic-series-not-shipped"})
     if missing:
+        topics = sorted({entry.split("/", 1)[0] for entry in missing})
+        hints = "; ".join(f"{topic} -> {incoming_group_hint(repo / 'incoming' / topic, snapshot or {})}"
+                          for topic in topics)
         raise ValueError(f"Merged incoming patches not found exactly once in the new series (import them, or pass "
-                         f"--keep-incoming <topic>): {missing}")
+                         f"--keep-incoming <topic>): {missing}. Import group hints: {hints}")
     return log, done
 
 
@@ -4925,7 +4956,7 @@ def classic_hold_context(repo, topic):
     commits = git(repo, "log", "--no-renames", "--diff-filter=A", "--format=%H", "HEAD", "--",
                   f":(glob)incoming/{topic}/*.patch").splitlines()
     fragments, prs, refs = set(), set(), False
-    missing_fragment = False
+    missing_fragments = set()
     for commit in commits:
         subject = git(repo, "show", "-s", "--format=%s", commit)
         if pr := PR_SUFFIX.search(subject):
@@ -4938,14 +4969,24 @@ def classic_hold_context(repo, topic):
                 if (repo / path).is_file():
                     fragments.add(path)
                 else:
-                    missing_fragment = True
-    if missing_fragment:
-        # Standalone packaging must also catch a fragment the separate collector would still announce after a rename.
+                    missing_fragments.add(path)
+    if missing_fragments:
+        # Ask Git for the original path as well as the commit, so one recoverable rename cannot excuse an
+        # unrelated, completely rewritten fragment from the same commit.
         for name in fragment_blobs(repo, "HEAD"):
             path = f"{checks.FRAGMENT_DIR}/{name}"
-            if path not in fragments and git(repo, "log", "-1", "--format=%H", *fragment_add_history("HEAD", name)) in commits:
+            if path in fragments:
+                continue
+            history = git(repo, "log", "-1", "--format=%H", "--name-only",
+                          *fragment_add_history("HEAD", name))
+            lines = [line for line in history.splitlines() if line]
+            if lines and lines[0] in commits:
                 fragments.add(path)
-    return {"topic": topic, "fragments": sorted(fragments), "prs": sorted(prs), "refs": refs}
+                missing_fragments.difference_update(lines[1:])
+    context = {"topic": topic, "fragments": sorted(fragments), "prs": sorted(prs), "refs": refs}
+    if missing_fragments:
+        context["unresolved_fragments"] = sorted(missing_fragments)
+    return context
 
 
 def next_only_incoming_plan(args):
@@ -4956,7 +4997,7 @@ def next_only_incoming_plan(args):
                                           args.version, args.window_source)
     snapshot = {"next_only": True, "engine_next": engine, "version": args.version, "window_sources": window}
     exported, classic = incoming_groups(snapshot, repo, True)
-    planned, _ = incoming_plan(repo, exported, classic, set(args.keep_incoming or []))
+    planned, _ = incoming_plan(repo, exported, classic, set(args.keep_incoming or []), snapshot)
     print(json.dumps([classic_hold_context(repo, e["topic"]) for e in planned
                       if e.get("reason") == "classic-series-not-shipped"], ensure_ascii=False))
 
@@ -4970,13 +5011,18 @@ def incoming(args):
     snapshot_file = out / "snapshot.json"
     snapshot = load(snapshot_file) if next_only or snapshot_file.is_file() else {}
     exported, classic = incoming_groups(snapshot, repo, next_only, out)
-    log, done = incoming_plan(repo, exported, classic, keep)
-    auto = [e["topic"] for e in log if e.get("reason") == "classic-series-not-shipped"]
-    unexpected = [topic for topic in auto if getattr(args, "require_planned_incoming", False)
-                  or classic_hold_context(repo, topic)["fragments"]]
+    log, done = incoming_plan(repo, exported, classic, keep, snapshot)
+    contexts = [classic_hold_context(repo, e["topic"]) for e in log if e.get("reason") == "classic-series-not-shipped"]
+    unresolved = [p for c in contexts for p in c.get("unresolved_fragments", ())]
+    unexpected = [c["topic"] for c in contexts if getattr(args, "require_planned_incoming", False)
+                  or c["fragments"] or c.get("unresolved_fragments")]
     if unexpected:
+        detail = (f" Cannot trace missing changelog fragments: {unresolved}. Review the replacement notes; "
+                  "pass -Hold ModAVD:<file> to collect-changelog.ps1 for any still describing the unshipped fix."
+                  if unresolved else "")
         raise ValueError(f"Classic-only incoming topics need an explicit hold in the release notes: {unexpected}; "
-                         "collect the changelog and run packaging again with --keep-incoming for the same topics")
+                         "collect the changelog and run packaging again with --keep-incoming for the same topics."
+                         + detail)
     for topic in done:
         # Keep the checkout's own line-ending settings (STATUS_ENV); real local changes still stop git rm (no -f).
         run("git", "-C", repo, "--no-optional-locks", "rm", "-r", "-q", "--", topic.relative_to(repo).as_posix(),

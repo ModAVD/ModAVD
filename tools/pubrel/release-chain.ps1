@@ -1651,14 +1651,16 @@ function Resolve-NextOnlyIncomingHolds([string[]]$Explicit) {
     if ($LASTEXITCODE) { Stop-Chain "不能在汇总前核对仅新引擎包的 incoming（release_tools.py 返回 $LASTEXITCODE，详见上面的错误输出）。" }
     $auto = @($plan | ConvertFrom-Json)
     $related = @(foreach ($e in $auto) {
-        if ($e.refs -or $e.fragments) { $e.topic; continue }
+        if ($e.refs -or $e.fragments -or $e.unresolved_fragments) { $e.topic; continue }
         foreach ($number in $e.prs) {
             $body = (Get-GhJson pr view $number --repo "$Org/ModAVD" --json body).body
             if (Get-IncomingIssueRefs $body) { $e.topic; break }
         }
     })
     if ($related) {
-        Stop-Chain "这些经典主题不随包，但关联了更新说明或工单：$($related -join '、')。请明确加 -KeepIncoming $($related -join ',') 后再汇总、组包和生成关单计划。"
+        $missing = @($auto | ForEach-Object { $_.unresolved_fragments } | Where-Object { $_ } | Sort-Object -Unique)
+        $detail = if ($missing) { "找不到原更新说明或改名后的记录：$($missing -join '、')。请核对重写后的说明；还提到未随包修复的片段要用 -Hold 指定。" } else { '' }
+        Stop-Chain "这些经典主题不随包，但关联了更新说明或工单：$($related -join '、')。$($detail)请明确加 -KeepIncoming $($related -join ',') 后再汇总、组包和生成关单计划。"
     }
     if ($auto) {
         Warn "仅新引擎包自动保留的经典主题：$(($auto.topic | Sort-Object -Unique) -join '、')。"
