@@ -441,14 +441,22 @@ NEXT_SHARED_PREFETCH = "resources/modavd/modavd-prefetch"
 NEXT_SHARED_FILES = (*NEXT_SHARED_DISK_TOOLS, NEXT_SHARED_PREFETCH)
 
 
-def check_next_only(data, files):
-    if data["platform"] != "win-x64" or data.get("window", {}).get("file") != WINDOW_PATH or not data.get("engine_next"):
-        raise ValueError("Next-only needs the Windows Next engine and a verified independent window")
+def check_next_only_update_policy(data, version):
+    """The first supported updater must be newer than Classic 0.53.0, but available before this release."""
     if data.get("next_only") is not True or not data.get("min_updater"):
         raise ValueError("Next-only needs next_only: true and min_updater")
     check_updater_fields(data)
-    if data.get("version") and version_key("v" + data["min_updater"].removeprefix("v")) > version_key(data["version"]):
-        raise ValueError("The minimum updater cannot be newer than the Next-only package")
+    minimum = version_key("v" + data["min_updater"].removeprefix("v"))
+    if minimum <= version_key("v0.53.0"):
+        raise ValueError("Next-only min_updater must be newer than 0.53.0")
+    if minimum >= version_key(version):
+        raise ValueError("Next-only min_updater must be strictly older than the package")
+
+
+def check_next_only(data, files):
+    if data["platform"] != "win-x64" or data.get("window", {}).get("file") != WINDOW_PATH or not data.get("engine_next"):
+        raise ValueError("Next-only needs the Windows Next engine and a verified independent window")
+    check_next_only_update_policy(data, data["version"])
     if not all(files.get(SDK_EMULATOR + n, {}).get("size", 0) > 0 for n in NEXT_SHARED_FILES):
         raise ValueError("Next-only package lacks shared disk tools/runtime or prefetch")
     shared = {SDK_EMULATOR + n for n in (*NEXT_SHARED_FILES, "NOTICE.txt", "NOTICE.csv")}

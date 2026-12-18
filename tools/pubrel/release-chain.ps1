@@ -120,6 +120,11 @@ if ($NextOnly) {
     if ($MinUpdater -cnotmatch '^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
         Stop-Chain '-NextOnly requires -MinUpdater <version>'
     }
+    $updaterVersion = [version]$MinUpdater.TrimStart('v')
+    if ($updaterVersion -le [version]'0.53.0') { Stop-Chain '-MinUpdater must be newer than 0.53.0 for -NextOnly' }
+    if ($Version -and $updaterVersion -ge [version]$Version) {
+        Stop-Chain '-MinUpdater must be strictly older than the Next-only package'
+    }
     foreach ($value in @($WindowArchive, $WindowManifest, $NextEngine, $NextEngineManifest, $NextSharedRuntime, $NextSharedSources, $Prefetch)) {
         if (-not $value -or -not (Test-Path -LiteralPath $value -PathType Leaf)) {
             Stop-Chain '-NextOnly requires Next engine and window archive pairs, -NextSharedRuntime, -NextSharedSources and -Prefetch'
@@ -260,6 +265,9 @@ if (-not $Version) {
     $nvArgs = @(if ($NextEngineManifest) { '--next-engine-manifest', $NextEngineManifest })
     $Version = Invoke-Tool next-version --build $Build --repository $Repository "--minor-reason=$MinorReason" @nvArgs | Select-Object -Last 1
     if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "算不出版本号：$Version；给 -Version" }
+}
+if ($NextOnly -and $updaterVersion -ge [version]$Version) {
+    Stop-Chain '-MinUpdater must be strictly older than the Next-only package'
 }
 $VersionLine = ($Version -split '\.')[0..1] -join '.'
 $BuildFull = if ($Build -match '^\d+\.\d+$') { "$Build.0" } else { $Build }

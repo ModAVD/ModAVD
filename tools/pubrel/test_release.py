@@ -1256,14 +1256,14 @@ class ReleaseChecks(unittest.TestCase):
         (repo / "patches").mkdir(parents=True)
         shutil.copyfile(release.PATCH_SERIES, repo / "patches/series.json")
         (repo / "patches/BASE.md").write_text("# Test only\n", encoding="utf-8")
-        engine, manifest = self.engine_artifact(root, files={"emulator.exe": b"next", "emulator-check.exe": b"check",
+        engine, manifest = self.engine_artifact(root, version="1.0.0", files={"emulator.exe": b"next", "emulator-check.exe": b"check",
                                                           "bin/qemu-system-x86_64.exe": b"qemu"})
-        window, descriptor, _ = self.standalone_window_fixture(root)
-        args = SimpleNamespace(next_only=True, build="0.50.0", version="0.50.0", repository=repo,
+        window, descriptor, _ = self.standalone_window_fixture(root, version="1.0.0")
+        args = SimpleNamespace(next_only=True, build="1.0.0", version="1.0.0", repository=repo,
                                next_shared_runtime=runtime, next_shared_sources=source, prefetch=prefetch,
                                next_engine=engine, next_engine_manifest=manifest, window_archive=window,
                                window_manifest=descriptor, baseline=root, output=root / "release-out")
-        current = {"next_only": True, "min_updater": "v0.49.0", "min_automas": "5.9.0-beta.1"}
+        current = {"next_only": True, "min_updater": "v0.54.0", "min_automas": "5.9.0-beta.1"}
         registration = {"lock": {"projects": []}, "qt_6_5_3": {}}
         checked_window = release.checked_window_archive
         original_place = release.place_window_archive
@@ -1323,7 +1323,7 @@ class ReleaseChecks(unittest.TestCase):
             self.write_zip(args.output / (name + ".zip"), tree, "")
             with mock.patch.object(release, "check_bundled_ksu"):
                 release.verify_zip(args)
-                release.save(args.output / "snapshot.json", {**snapshot, "min_updater": "0.49.1"})
+                release.save(args.output / "snapshot.json", {**snapshot, "min_updater": "0.54.1"})
                 with self.assertRaisesRegex(ValueError, "policy differs"):
                     release.verify_zip(args)
 
@@ -1337,7 +1337,8 @@ class ReleaseChecks(unittest.TestCase):
             sdk = dest / "sdk/emulator"
             release.write_manifest(dest, data)
             for name in ("emulator.exe", "source.properties", "qemu/windows-x86_64/qemu-system-x86_64.exe",
-                         "sdk/system-images/android-34/google_apis/x86_64/system.img", "unmanaged.dll", "outside/emulator.exe"):
+                         "engine-next/qemu/classic.exe", "sdk/system-images/android-34/google_apis/x86_64/system.img",
+                         "unmanaged.dll", "outside/emulator.exe", "outside/qemu-system-x86_64.exe"):
                 path = (dest if name.startswith(("sdk/", "outside/")) else sdk) / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"foreign fixture")
@@ -1354,11 +1355,27 @@ class ReleaseChecks(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         release.write_manifest(dest, data)
                     p.write_bytes(contents)
+            args.sdk = root / "classic"
+            with self.assertRaisesRegex(ValueError, "does not take a Classic SDK"):
+                release.next_only_source_registration(args)
+            args.sdk = None
             args.window_archive = None
             with self.assertRaisesRegex(ValueError, "--window-archive"):
                 release.next_only_source_registration(args)
             with self.assertRaisesRegex(ValueError, "min_updater"):
                 release.next_only_release_metadata(args, {**current, "min_updater": None}, args.version)
+            for minimum, message in (("0.52.0", "newer than 0.53"), ("v0.53.0", "newer than 0.53"),
+                                     ("1.0.0", "strictly older"), ("v1.0.1", "strictly older")):
+                with self.subTest(minimum=minimum):
+                    with self.assertRaisesRegex(ValueError, message):
+                        release.next_only_release_metadata(args, {**current, "min_updater": minimum}, args.version)
+                    with self.assertRaisesRegex(ValueError, message):
+                        release.write_manifest(dest, {**data, "min_updater": minimum})
+            with self.assertRaisesRegex(ValueError, "needs next_only: true"):
+                checks.check_next_only({**data, "version": "v" + args.version, "platform": "win-x64",
+                                        "next_only": False}, {})
+            with self.assertRaisesRegex(ValueError, "needs next_only: true"):
+                release.next_only_release_metadata(args, {**current, "next_only": False}, args.version)
             args.prefetch.write_bytes(b"tampered")
             with self.assertRaisesRegex(ValueError, "prefetch differs"):
                 release.copy_next_shared(args)
@@ -1400,7 +1417,7 @@ class ReleaseChecks(unittest.TestCase):
 
         data = {"version": "1.0.0", "engine_next": {}, "own": {}, "window_sources": {
             "lock": {"projects": []}, "qt_6_5_3": {qt: sums[qt]}}}
-        args = SimpleNamespace(next_shared_sources=archive, baseline=root)
+        args = SimpleNamespace(next_shared_sources=archive, baseline=root, min_free_gb=23)
         out = root / "candidate"
         (out / "logs").mkdir(parents=True)
         dest = out / "source"
@@ -1412,14 +1429,22 @@ class ReleaseChecks(unittest.TestCase):
               mock.patch.object(release, "window_sources_text", create=True, return_value="Mock E33 source notice\n"),
               mock.patch.object(release, "own_sources", return_value={}),
               mock.patch.object(release, "own_sources_text", return_value="Mock release source notice\n"),
-              mock.patch.object(release, "engine_next_sources_text", return_value="Mock Next source notice\n")):
+              mock.patch.object(release, "engine_next_sources_text", return_value="Mock Next source notice\n"),
+              mock.patch.object(release, "disk_budget", side_effect=[RuntimeError("space guard"), None]) as budget):
+            with self.assertRaisesRegex(RuntimeError, "space guard"):
+                release.next_only_sources(out, dest, data, args)
+            self.assertEqual(list(dest.iterdir()), [])
             release.next_only_sources(out, dest, data, args)
+            self.assertEqual(budget.call_args_list, [mock.call(dest, 23), mock.call(dest, 23)])
         self.assertEqual(release.sha(dest / qt), sums[qt])
         self.assertEqual((dest / "shared-runtime-SOURCES.txt").read_bytes(), members["SOURCES.txt"])
         self.assertEqual((dest / "shared-runtime-classic-inputs.xml").read_bytes(), members["manifest-0.53.0.xml"])
         self.assertFalse((dest / "modavd-src.tar.xz").exists())
         self.assertEqual(release.load(dest / "window-source-lock.json"), data["window_sources"]["lock"])
         self.assertIn("Mock E33 source notice", (dest / "SOURCES.txt").read_text(encoding="utf-8"))
+        self.assertIn({"file": "window-source-lock.json", "action": "registered",
+                       "sha256": release.sha(dest / "window-source-lock.json")},
+                      release.load(out / "logs/source-assets.json"))
         # Wrong outer digest and out-of-scope members fail separately, without trusting the contents' claims.
         rogue = fixture("rogue.tar.xz")
         with mock.patch.object(release, "next_shared_checksums", return_value=trusted):
@@ -1431,6 +1456,40 @@ class ReleaseChecks(unittest.TestCase):
                 release.copy_next_shared_sources(archive, root)
 
     @unittest.skipUnless(shutil.which("pwsh"), "release chain runs on PowerShell")
+    def test_dual_engine_rejects_next_only_changelog_or_snapshot_before_writes(self):
+        root = self.folder()
+        snapshot = root / "snapshot.json"
+        series = [{"repo": r, "dir": r, "base": "a" * 40, "head": "b" * 40} for r in release.AOSP_REPOS]
+        projects = "".join(f'<project path="{r}" revision="{"b" * 40}"/>' for r in release.AOSP_REPOS)
+        old = {"build": "0.54.0", "version": "0.54.0", "series": series,
+               "manifest_xml": f"<manifest>{projects}</manifest>"}
+        sdk = root / "sdk"
+        (sdk / "emulator").mkdir(parents=True)
+        (sdk / "emulator/source.properties").write_text("Pkg.BuildId=0.54.0\n", encoding="utf-8")
+        args = SimpleNamespace(next_only=False, build="0.54.0", version="0.54.0", snapshot=snapshot,
+                               sdk=sdk, output=root / "output", changelog=root / "changelog.json", min_free_gb=0)
+        current = {"version": "v0.54.0", "build": "0.54.0", "min_automas": "5.9.0-beta.1", "changes": {"修复": ["夹具说明"]},
+                   "min_updater": "v0.53.0"}
+        for entry, sdk_record in (({**current, "next_only": True}, old), ({**current, "next_only": False}, old),
+                                  (current, {**old, "next_only": True}), (current, {**old, "next_only": False})):
+            with self.subTest(entry=entry, snapshot=sdk_record), mock.patch.object(release, "checked_sources") as trust:
+                release.save(snapshot, sdk_record)
+                release.save(args.changelog, [entry])
+                for cmd in (release.preflight, release.assemble):
+                    with self.assertRaisesRegex(ValueError, "Dual-engine packaging cannot use next_only"):
+                        cmd(args)
+                self.assertFalse(args.output.exists())
+                trust.assert_not_called()
+        release.save(args.changelog, [current])
+        release.require_dual_engine_policy(release.read_changelog(args.changelog, args.version, args.build)[0], old)
+        # Protect the separate notes command even if somebody changes the changelog after assembly.
+        args.output.mkdir()
+        release.save(args.output / "snapshot.json", old)
+        release.save(args.changelog, [{**current, "next_only": True}])
+        with self.assertRaisesRegex(ValueError, "Dual-engine packaging cannot use next_only"):
+            release.notes(args)
+        self.assertFalse((args.output / "release-notes.md").exists())
+
     def test_next_only_chain_fails_before_writing_worktree(self):
         root = self.folder()
         work = root / "no worktree"
@@ -1439,6 +1498,8 @@ class ReleaseChecks(unittest.TestCase):
         for flags, problem in [
                 (["-NextOnly"], "requires -MinUpdater"),
                 (["-NextOnly", "-MinUpdater", "0.99.0"], "requires Next engine and window archive pairs"),
+                (["-NextOnly", "-MinUpdater", "v0.53.0"], "must be newer than 0.53.0"),
+                (["-NextOnly", "-MinUpdater", "1.0.0"], "must be strictly older"),
                 (["-NextOnly", "-Sdk", str(root)], "does not use a Classic"),
                 (["-Prefetch", str(root / "payload")], "require -NextOnly")]:
             with self.subTest(flags=flags):
@@ -1887,6 +1948,15 @@ class ReleaseChecks(unittest.TestCase):
         text = release.engine_next_sources_text(info, version="0.52.3")
         self.assertIn("ModAVDGoldfish 的 release/0.52 分支", text)
         self.assertNotIn("release/0.52.3", text)
+
+    def test_next_only_sources_use_real_major_release_branches(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root, version="1.0.0")
+        info = release.next_engine_info(archive, manifest, "1.0.0")
+        text = release.engine_next_sources_text(info, version="1.0.0")
+        self.assertIn("ModAVDGoldfish 的 release/1.0 分支", text)
+        self.assertIn("ModAVDQemu 的 next/release/1.0 分支（标签 next-v1.0.0）", text)
+        self.assertNotIn("release/0.0", text)
 
     def test_release_notes_with_and_without_the_new_engine(self):
         """With the engine, the notes name it in the component line and say what it is based on; without it the
@@ -6251,7 +6321,10 @@ class WindowOnly(unittest.TestCase):
         sdk = root / "sdk/emulator"
         sdk.mkdir(parents=True)
         (sdk / "source.properties").write_text("Pkg.BuildId=0.53.0\n", encoding="utf-8")
-        args = SimpleNamespace(output=str(root / "out"), min_free_gb=0, snapshot=str(snapshot), build="0.53.0", series=[],
+        changelog = root / "changelog.json"
+        release.save(changelog, [{"version": "v0.54.1", "build": "0.53.0", "min_automas": "5.9.0-beta.1",
+                                  "changes": {"修复": ["夹具说明"]}}])
+        args = SimpleNamespace(output=str(root / "out"), min_free_gb=0, changelog=changelog, snapshot=str(snapshot), build="0.53.0", series=[],
                                version="0.54.1", patch=0, sdk=str(root / "sdk"), repository=str(root))
         (root / "out").mkdir()
         with self.assertRaisesRegex(ValueError, "no window_build"):

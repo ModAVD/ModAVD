@@ -1280,14 +1280,15 @@ def preflight(args):
     next_only = getattr(args, "next_only", False)
     version = public_version(args)
     number = build_number(args.build)
+    entries = read_changelog(args.changelog, version, number)
     if next_only:
-        current = read_changelog(args.changelog, version, number)[0]
-        data = next_only_release_metadata(args, current, version)
+        data = next_only_release_metadata(args, entries[0], version)
         next_only_source_registration(args, version)
         copy_next_shared(args)
         window_input = args.window_archive, args.window_manifest
     else:
         data = load(args.snapshot)
+        require_dual_engine_policy(entries[0], data)
         if data["build"] != args.build:
             raise ValueError("Snapshot build does not match -Build")
         manifest = ET.fromstring(data.get("manifest_xml") or MANIFEST_MAS30.read_text(encoding="utf-8"))
@@ -1363,7 +1364,6 @@ def preflight(args):
             raise ValueError(f"LICENSES/NOTICE.txt has no entry for {rel}")
     if getattr(args, "community_manager", None) and f"\n(package root) {COMMUNITY_EXE}\n" not in NOTICE_COMMUNITY.read_text(encoding="utf-8"):
         raise ValueError(f"LICENSES/NOTICE.txt has no entry for {COMMUNITY_EXE}")
-    entries = read_changelog(args.changelog, version, number)
     require_next_bridge_hold(args, entries[0])
     aosp = aosp_comparisons(args, data["series"], entries)
     lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp,
@@ -2511,14 +2511,13 @@ NEXT_UPSTREAM_REQUIRED = ("qemu", "gfxstream")
 
 
 def next_engine_branch(version):
-    """The ModAVDQemu branch holding QEMU 11 for a release: next/release/<0.N> (the version's first two parts)."""
-    return "next/release/0." + str(version).split(".")[1]
+    """The ModAVDQemu branch holding QEMU 11 for a release: next/release/<major.minor>."""
+    return "next/" + next_engine_goldfish_branch(version)
 
 
 def next_engine_goldfish_branch(version):
-    """The ModAVDGoldfish branch holding the patched goldfish for a release: release/<0.N>, the same name the classic
-    source repositories use (the version's first two parts, not the whole version)."""
-    return "release/0." + str(version).split(".")[1]
+    """The ModAVDGoldfish branch holding the patched goldfish: release/<major.minor>."""
+    return "release/" + ".".join(str(version).split(".")[:2])
 
 
 def next_engine_tag(version):
@@ -3184,10 +3183,15 @@ def next_only_release_metadata(args, current, version):
     if current.get("next_only") is not True or not current.get("min_updater"):
         raise ValueError("A Next-only package needs next_only: true and min_updater in its changelog; "
                          "collect with -NextOnly -MinUpdater <version> first")
-    checks.check_updater_fields(current)
-    if checks.version_key("v" + current["min_updater"].removeprefix("v")) > checks.version_key("v" + version):
-        raise ValueError("The minimum updater cannot be newer than the Next-only package")
+    checks.check_next_only_update_policy(current, "v" + version)
     return {"build": args.build, "series": [], "next_only": True, "min_updater": current["min_updater"]}
+
+
+def require_dual_engine_policy(current, snapshot):
+    """The notes must not announce any Next-only policy for a package assembled with Classic."""
+    if "next_only" in current or "next_only" in snapshot:
+        raise ValueError("Dual-engine packaging cannot use next_only in the current changelog or snapshot; "
+                         "use dual-engine release inputs and changelog, or explicitly select -NextOnly")
 
 
 def place_next_only_sdk(args, dest, version, registration, data):
@@ -3200,7 +3204,8 @@ def place_next_only_sdk(args, dest, version, registration, data):
                                            registration=registration)
     entries = {checks.SDK_EMULATOR + p.relative_to(emulator).as_posix(): {"size": p.stat().st_size}
                for p in emulator.rglob("*") if p.is_file()}
-    checks.check_next_only({**data, "platform": PLATFORM, "engine_next": engine, "window": window}, entries)
+    checks.check_next_only({**data, "version": "v" + version, "platform": PLATFORM,
+                            "engine_next": engine, "window": window}, entries)
     return {"engine_next": engine, "window": window, "window_runtime": runtime, "window_sources": registration}
 
 
@@ -3425,6 +3430,9 @@ def assemble(args):
     version = public_version(args)
     number = build_number(args.build)
     current = read_changelog(args.changelog, version, number)[0]
+    if not next_only:
+        data = load(args.snapshot)
+        require_dual_engine_policy(current, data)
     require_next_bridge_hold(args, current)
     own = checked_sources(args)
     reason = getattr(args, "minor_reason", "").strip()
@@ -3451,7 +3459,6 @@ def assemble(args):
         save(out / "snapshot.json", data)
         removed, name = [], package_name(version)
     else:
-        data = load(args.snapshot)
         window_input = standalone_window_args(args, data)
         if window_input:
             require_window_release_sources(own)
@@ -4622,11 +4629,14 @@ def next_only_sources(out, dest, data, args):
     describe = globals().get("window_sources_text")
     if verifier is None or describe is None or not registration or verifier(args.baseline) != registration:
         raise ValueError("Independent window source registration is absent or changed; cannot bundle Next-only sources")
+    disk_budget(dest, args.min_free_gb)
     summary = copy_next_shared_sources(args.next_shared_sources, dest)
     qt = registration["qt_6_5_3"]
     if {n: sha(dest / n) for n in qt} != qt:
         raise ValueError("Independent window Qt source hashes differ from the frozen baseline")
-    save(dest / "window-source-lock.json", registration["lock"])
+    lock = dest / "window-source-lock.json"
+    save(lock, registration["lock"])
+    summary.append({"file": lock.name, "action": "registered", "sha256": sha(lock)})
     own = data["own"]
     summary.append(own_sources(out, dest, own))
     text = (f"ModAVD {data['version']}: Windows Next-only / 仅新引擎。\n"
@@ -4992,11 +5002,12 @@ def render_components(version, number, own, english=False, engine=None):
 SAMPLE_OWN = {key: {"version": "0.999.999", "tagged": False} for key, _ in COMPONENT_NAMES}
 
 
-def text_fields(version, number, upstream, changelog, own=None, engine=None):
+def text_fields(version, number, upstream, changelog, own=None, engine=None, *, log=None):
     """The template fields that come from changelog.json and the shipped components (everything but the asset rows).
     With `engine` (the checked new engine info), the component line names it and ENGINE_NEXT says what it is based
     on; without it ENGINE_NEXT is empty, so the notes are exactly as before."""
-    log = read_changelog(changelog, version, number)
+    if log is None:
+        log = read_changelog(changelog, version, number)
     if "changes_en" not in log[0]:
         raise ValueError(f"changelog.json: v{version} 没有英文条目（changes_en），重新跑 collect-changelog.ps1 / the v{version} "
                          f"entry has no English items (changes_en): collect it again with collect-changelog.ps1")
@@ -5081,15 +5092,19 @@ def notes(args):
     out = Path(args.output)
     data = load(out / "snapshot.json")
     version, number = data["version"], build_number(data["build"])
+    log = read_changelog(args.changelog, version, number)
+    if data.get("next_only") is True:
+        checks.check_next_only_update_policy(data, "v" + version)
+        if log[0].get("next_only") is not True or log[0].get("min_updater") != data["min_updater"]:
+            raise ValueError("Release notes update policy differs from the Next-only package")
+    else:
+        require_dual_engine_policy(log[0], data)
     main, archive = release_assets(out)
     assets = sorted(p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt")
     def row(p):
         return f"| `{p.name}` | {p.stat().st_size:,} 字节 | `{sha(p)}` |"
-    if data.get("next_only"):
-        current = read_changelog(args.changelog, version, number)[0]
-        if current.get("next_only") is not True or current.get("min_updater") != data["min_updater"]:
-            raise ValueError("Release notes update policy differs from the Next-only package")
-    fields = {**text_fields(version, number, data["upstream"], args.changelog, data.get("own"), data.get("engine_next")),
+    fields = {**text_fields(version, number, data["upstream"], args.changelog, data.get("own"), data.get("engine_next"),
+                            log=log),
               "MAIN_ROW": row(main), "BUNDLE_ROW": row(archive),
               "SOURCE_COUNT": str(len(assets)), "SOURCE_BYTES": f"{sum(p.stat().st_size for p in assets):,}"}
     text = render_notes(fields)
