@@ -5,13 +5,11 @@
     "min_automas": "5.9.0-beta.1",
     "changes": {
       "修复": [
-        "管理器只在核验新引擎窗口后开放按键映射；重开窗口后，可以重新启用已停用的返回方案 (ModAVD/ModAVDManager#481)",
         "修复国内网络下新引擎 Google Play 实例联网检测不通、游戏资源下载不了的问题 (ModAVD/ModAVDManager#535)"
       ]
     },
     "changes_en": {
       "Fixed": [
-        "The manager enables key mapping only for verified Next windows; you can re-enable Back profiles after reopening (ModAVD/ModAVDManager#481)",
         "Fixed new-engine Google Play instances failing the connectivity check in mainland China and blocking game downloads (ModAVD/ModAVDManager#535)"
       ]
     }

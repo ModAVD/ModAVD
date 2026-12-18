@@ -1,5 +1,8 @@
 {
   "v0.54.1": {
+    "ModAVDManager": [
+      "576-next-keymap-live.fix.md"
+    ],
     "ModAVD": [
       "576-fishtank-keymap.feat.md",
       "671-windows-next-rotation-stale-frame.fix.md",
