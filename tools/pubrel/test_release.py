@@ -4701,13 +4701,16 @@ if (-not $stage) { throw 'No release Step 4' }
                               "Double-click the tray icon to hide or show the manager (#188)"],
                       "Changed": ["An instance without a name shows as emu-N (#5)"],
                       "Fixed": ["Starting no longer hangs after raising the resolution (ModAVD/ModAVDManager#168)"]}
+        component_updates = {"manager": {"from": "v0.41.0", "to": "v0.41.1",
+                                         "items": {"新增": [1], "变更": [0], "修复": [0]}}}
         self.assertEqual(release.load(log), [{"version": "v0.41.1", "build": 41, "min_automas": "5.7.0", "changes": changes,
-                                              "changes_en": changes_en}, old])
+                                              "changes_en": changes_en, "component_updates": component_updates}, old])
         self.assertEqual(list(release.load(log)[0]["changes"]), ["新增", "变更", "修复"])
         self.assertEqual(list(release.load(log)[0]["changes_en"]), ["New", "Changed", "Fixed"])
         self.assertIn("ModAVDManager since v0.41.0: 3 new changelog.d files, 2 commits without one\n    补上英文 (#172)", said)
         self.assertIn("- 没起名的实例显示 emu-N", said)
-        self.assertIn("### Changed\n\n- An instance without a name shows as emu-N (#5)", said)
+        self.assertIn("## Component updates\n\n- **Manager v0.41.0 → v0.41.1**", said)
+        self.assertIn("  - An instance without a name shows as emu-N (#5)", said)
         # collecting again replaces the entry; the hand-written 说明 (with its English) and the AUTO-MAS version stay
         # unless given anew
         with self.assertRaisesRegex(ValueError, "each --note needs its English --note-en"):
