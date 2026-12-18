@@ -1,3 +1,17 @@
+From 1fa44d21c803c773b0214ebda98c29cabd56ac1a Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 02:56:25 +0800
+Subject: [PATCH] fishtank: show submitted frames from the foreground Android
+ app
+
+---
+ .../android/skin/qt/emulator-container.cpp    |   3 +-
+ .../android/skin/qt/emulator-qt-window.cpp    |  47 ++-
+ .../src/android/skin/qt/emulator-qt-window.h  |   5 +
+ .../src/android/skin/qt/fishtank-game-fps.h   | 381 ++++++++++++++++++
+ 4 files changed, 434 insertions(+), 2 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
+
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
 index 64a6420..c07bd2b 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
@@ -13,7 +27,7 @@ index 64a6420..c07bd2b 100644
      }
  #endif
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index d5cee13..262d30e 100644
+index d5cee13..a136fa6 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 @@ -61,6 +61,7 @@
@@ -33,17 +47,21 @@ index d5cee13..262d30e 100644
      QPainter painter(this);
      QRect bg(QPoint(0, 0), this->size());
      painter.fillRect(bg, Qt::black);
-@@ -2230,6 +2231,9 @@ void EmulatorQtWindow::paintEvent(QPaintEvent*) {
-         if (!mRotatedScreenMaskPixmap.isNull()) {
+@@ -2231,6 +2232,13 @@ void EmulatorQtWindow::paintEvent(QPaintEvent*) {
              painter.drawPixmap(r, mRotatedScreenMaskPixmap);
          }
-+        if (mGameFps && !guestScreen.isNull()) {
-+            mGameFps->paint(painter, r, dpr, *event);
-+        }
      }
++    if (mGameFps) {
++        double dpr = 1.0;
++        slot_getDevicePixelRatio(&dpr);
++        const auto r = (mBackingSurface && mDeviceGeometry.isValid())
++                ? mDeviceGeometry : contentsRect();
++        mGameFps->paint(painter, r, dpr > 0.0 ? dpr : 1.0, *event);
++    }
  }
  
-@@ -2251,6 +2255,12 @@ void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
+ void EmulatorQtWindow::raise() {
+@@ -2251,6 +2259,12 @@ void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
      }
  }
  
@@ -56,7 +74,7 @@ index d5cee13..262d30e 100644
  void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
                                            StreamTransport transport_type) {
      using android::emulation::control::Image;
-@@ -2334,6 +2344,37 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+@@ -2334,6 +2348,37 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
              },
              // 0 × 0 取当前方向的原图，窗口缩放只在客户端做。
              0, 0, transport_type);
@@ -126,14 +144,16 @@ index 31fdb67..b1a7e7b 100644
  
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
 new file mode 100644
-index 0000000..6f29015
+index 0000000..deb3198
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,381 @@
 +#pragma once
 +
 +#include <QEvent>
 +#include <QFontMetrics>
++#include <QHash>
++#include <QSet>
 +#include <QLocale>
 +#include <QtMath>
 +#include <QKeySequence>
@@ -174,26 +194,105 @@ index 0000000..6f29015
 +    return selected;
 +}
 +
-+inline QString bufferLayer(const QString& dump, const QString& activity) {
++// Parentage comes from the layer ID graph, not from a SurfaceView name.
++struct LayerCandidate {
++    QString name;
++    int parent = -1;
++    double area = 0;
++};
++
++inline QString bufferLayer(const QString& list, const QString& frontend,
++                           const QString& activity, const QString& focusDump) {
 +    const auto slash = activity.indexOf('/');
 +    if (slash < 1) return {};
 +    const QString package = activity.left(slash);
 +    QString klass = activity.mid(slash + 1);
 +    if (klass.startsWith('.')) klass.prepend(package);
-+    const QString target = "SurfaceView[" + package + "/" + klass + "](BLAST)#";
-+    static const QRegularExpression listing(
-+        R"(^RequestedLayerState\{([a-fA-F0-9]+ SurfaceView\[[^\]]+\]\(BLAST\)#[0-9]+)(?: |\}))");
-+    QString selected;
-+    for (const auto& line : dump.split('\n')) {
-+        const auto match = listing.match(line);
-+        if (!match.hasMatch()) continue;
-+        const auto name = match.captured(1);
-+        const auto space = name.indexOf(' ');
-+        if (!name.mid(space + 1).startsWith(target)) continue;
-+        if (!selected.isEmpty() && selected != name) return {};
-+        selected = name;
++    const QString component = package + "/" + klass;
++    static const QRegularExpression record(
++        R"(\btopResumedActivity=(ActivityRecord\{[a-fA-F0-9]+ u[0-9]+ [A-Za-z0-9_.]+/[A-Za-z0-9_.$]+ t[0-9]+\}))");
++    const QString owner = record.match(focusDump).captured(1);
++    if (owner.isEmpty()) return {};
++
++    static const QRegularExpression entry(
++        R"(^RequestedLayerState\{(.+)#([0-9]+) parentId=(-?[0-9]+)(?: |\}))");
++    QHash<int, LayerCandidate> layers;
++    int root = -1;
++    for (const auto& line : list.split('\n')) {
++        const auto m = entry.match(line);
++        if (!m.hasMatch()) continue;
++        const int id = m.captured(2).toInt();
++        const QString label = m.captured(1);
++        layers.insert(id, {label + "#" + m.captured(2), m.captured(3).toInt(), 0});
++        if (label == owner) {
++            if (root != -1 && root != id) return {};
++            root = id;
++        }
 +    }
-+    return selected;
++    if (root < 0) return {};
++
++    // Require a compositor-visible buffer and positive cropped layer bounds.
++    // Ignore color/background layers, screenshots, and hidden surfaces.
++    static const QRegularExpression layerId(R"(^\s*Layer \[([0-9]+)\] )");
++    static const QRegularExpression bounds(
++        R"(\bbounds=\{(-?[0-9]+(?:\.[0-9]+)?),(-?[0-9]+(?:\.[0-9]+)?),(-?[0-9]+(?:\.[0-9]+)?),(-?[0-9]+(?:\.[0-9]+)?)\})");
++    int id = -1;
++    bool validBuffer = false;
++    for (const auto& line : frontend.split('\n')) {
++        const auto matchId = layerId.match(line);
++        if (matchId.hasMatch()) {
++            id = matchId.captured(1).toInt();
++            validBuffer = false;
++            continue;
++        }
++        if (id < 0) continue;
++        const auto t = line.trimmed();
++        if (t.startsWith("visible reason=")) validBuffer = t.contains(" buffer=");
++        if (!validBuffer) continue;
++        const auto m = bounds.match(t);
++        if (m.hasMatch() && layers.contains(id)) {
++            const auto w = m.captured(3).toDouble() - m.captured(1).toDouble();
++            const auto h = m.captured(4).toDouble() - m.captured(2).toDouble();
++            if (w > 0 && h > 0) {
++                auto& candidate = layers[id];
++                candidate.area = (std::max)(candidate.area, w * h);
++            }
++        }
++    }
++
++    const QString mainPrefix = "VRI-" + component + "#";
++    const LayerCandidate* main = nullptr;
++    std::vector<const LayerCandidate*> children;
++    for (auto i = layers.cbegin(); i != layers.cend(); ++i) {
++        const auto& candidate = i.value();
++        if (candidate.area <= 0) continue;
++        int parent = candidate.parent;
++        QSet<int> seen;
++        while (parent >= 0 && parent != root && !seen.contains(parent)) {
++            seen.insert(parent);
++            const auto node = layers.constFind(parent);
++            if (node == layers.cend()) break;
++            parent = node->parent;
++        }
++        if (parent != root) continue;
++        if (candidate.name.startsWith(mainPrefix)) {
++            if (main) return {};
++            main = &candidate;
++            continue;
++        }
++        // SurfaceView (GLES/Vulkan) and other standalone producers are both
++        // eligible when they are real, visible descendants of this activity.
++        children.push_back(&candidate);
++    }
++    std::sort(children.begin(), children.end(),
++              [](const auto* a, const auto* b) { return a->area > b->area; });
++    if (!children.empty() && (!main || children.front()->area >= main->area * 0.65)) {
++        // A clearly dominant separately queued layer wins over window chrome.
++        // Do not add independent layers together or arbitrarily pick a tie.
++        if (children.size() > 1 && children[1]->area * 1.25 >= children[0]->area) return {};
++        return children.front()->name;
++    }
++    return main ? main->name : QString{};
 +}
 +
 +inline std::vector<qint64> frameReadyTimes(const QString& timing) {
@@ -246,7 +345,9 @@ index 0000000..6f29015
 +    qint64 mPrevious = 0;
 +};
 +
-+inline QString badgeText(int rate) { return QStringLiteral("%1FPS").arg(rate); }
++inline QString badgeText(int rate) {
++    return rate > 0 ? QStringLiteral("%1FPS").arg(rate) : QStringLiteral("--FPS");
++}
 +
 +}  // namespace fishtank_game_fps
 +
@@ -266,7 +367,7 @@ index 0000000..6f29015
 +    }
 +
 +    void paint(QPainter& p, const QRect& guest, qreal dpr, const QPaintEvent&) {
-+        if (!mRunning || mRate < 1 || !p.isActive()) return;
++        if (!mRunning || !p.isActive()) return;
 +        if (mBadge.isNull() || mBadge.devicePixelRatio() != dpr) renderBadge(dpr);
 +        mBadgeRect = QRect(guest.topLeft() + QPoint(8, 8),
 +                           mBadge.deviceIndependentSize().toSize());
@@ -283,7 +384,7 @@ index 0000000..6f29015
 +            if (GetMenuState(menu, kToggleFps, MF_BYCOMMAND) == UINT(-1)) {
 +                InsertMenuW(menu, SC_CLOSE, MF_BYCOMMAND | MF_STRING, kToggleFps,
 +                  mChinese ? L"显示游戏帧率\tCtrl+Shift+F12"
-+                           : L"Show game FPS\tCtrl+Shift+F12");
++                           : L"Show Android FPS\tCtrl+Shift+F12");
 +            }
 +            CheckMenuItem(menu, kToggleFps, MF_BYCOMMAND |
 +                          (mEnabled ? MF_CHECKED : MF_UNCHECKED));
@@ -330,9 +431,9 @@ index 0000000..6f29015
 +    void setRunning(bool value) {
 +        if (mRunning == value) return;
 +        mRunning = value;
++        mScreen->update();
 +        ++mGeneration;
 +        mSample.reset();
-+        mCheckedPackage.clear();
 +        setRate(-1);
 +        if (mRunning) { mTimer.start(1000); poll(); }
 +        else mTimer.stop();
@@ -363,30 +464,23 @@ index 0000000..6f29015
 +    void poll() {
 +        if (mBusy || !mShell) return;
 +        launch("dumpsys activity activities; printf '\\nMODAVD_LAYER_LIST\\n'; "
-+               "dumpsys SurfaceFlinger --list", [this](QString dump) {
++               "dumpsys SurfaceFlinger --list; printf '\\nMODAVD_LAYER_FRONTEND\\n'; "
++               "dumpsys SurfaceFlinger --frontend", [this](QString dump) {
 +            const auto marker = dump.indexOf("\nMODAVD_LAYER_LIST\n");
-+            if (marker < 0) { noSample(); return; }
-+            const QString activity = fishtank_game_fps::focusedActivity(dump.left(marker));
-+            const QString layer = fishtank_game_fps::bufferLayer(dump.mid(marker), activity);
++            const auto frontend = dump.indexOf("\nMODAVD_LAYER_FRONTEND\n");
++            if (marker < 0 || frontend <= marker) { noSample(); return; }
++            const QString focus = dump.left(marker);
++            const QString activity = fishtank_game_fps::focusedActivity(focus);
++            const QString layer = fishtank_game_fps::bufferLayer(
++                dump.mid(marker, frontend - marker), dump.mid(frontend), activity, focus);
 +            if (layer.isEmpty()) { noSample(); return; }
-+            const QString package = activity.section('/', 0, 0);
-+            if (package == mCheckedPackage) {
-+                if (mIsGame) sample(activity, layer);
-+                else noSample();
-+                return;
-+            }
-+            launch("cmd game list-modes " + package, [this, activity, layer, package](QString result) {
-+                mCheckedPackage = package;
-+                mIsGame = result.startsWith(package + " current mode:");
-+                if (mIsGame) sample(activity, layer);
-+                else noSample();
-+            });
++            sample(activity, layer);
 +        });
 +    }
 +
 +    void sample(const QString& activity, const QString& layer) {
-+        // bufferLayer() understands only the exact alphanumeric activity + host
-+        // syntax. Quote once anyway; never execute a raw layer/dump fragment.
++        // Layer labels come from the guest. Single-quote the complete argument
++        // before invoking the guest shell; never interpolate an unquoted label.
 +        QString name = layer;
 +        name.replace("'", "'\\''");
 +        launch("dumpsys SurfaceFlinger --latency '" + name +
@@ -428,12 +522,10 @@ index 0000000..6f29015
 +    fishtank_game_fps::Sample mSample;
 +    QPixmap mBadge;
 +    QRect mBadgeRect;
-+    QString mCheckedPackage;
 +    unsigned mGeneration = 0;
 +    int mRate = -1;
 +    bool mEnabled = false;
 +    bool mRunning = false;
 +    bool mBusy = false;
-+    bool mIsGame = false;
 +    const bool mChinese = QLocale().language() == QLocale::Chinese;
 +};
