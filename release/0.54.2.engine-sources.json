@@ -1,0 +1,72 @@
+{
+  "build": "0.54.0",
+  "artifact_sha256": "ff15d48a7efcb95ed41f02b0e3c5dcc421f92bda9208d3232cfb250a35ea7eef",
+  "tag": "v0.54.1",
+  "commit": "1565bfe37d5019b40a7386bf2c3112cfdf6f24fe",
+  "series": [
+    {
+      "base": "e5796de409e8e612fa969f313ceabb4a9ea61d93",
+      "dir": "next/goldfish/17124834",
+      "head": "2f1093b9ec2aa5993651c96733efaf16e96ef12d",
+      "repo": "hardware/generic/goldfish",
+      "upstream": "platform/hardware/generic/goldfish",
+      "count": 12,
+      "platforms": [
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ]
+      ],
+      "tree": "23cc70d788e81af8a3faf85575ac3dec355b9b08"
+    },
+    {
+      "base": "e5999e05bcf002fbb49efe65942849d55b71488a",
+      "dir": "next/qemu/17124834",
+      "head": "acf87cf84ce3450bc34c18d0bc3c339af4bafdac",
+      "repo": "third_party/qemu",
+      "upstream": "platform/external/qemu",
+      "count": 2,
+      "platforms": [
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ]
+      ],
+      "tree": "73729c457954499bbf8cfa2b3ce123ae4a25c3a5"
+    }
+  ]
+}

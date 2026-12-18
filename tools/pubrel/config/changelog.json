@@ -1,5 +1,99 @@
 [
   {
+    "version": "v0.54.2",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "新引擎可按实例选择内置安卓机型预设，或恢复镜像默认机型；冷启动后生效 (ModAVD/ModAVDManager#543)",
+        "桌面支持长按拖动调整图标顺序，长按菜单改为显示在图标下方 (ModAVD/ModAVDLauncher#4)"
+      ],
+      "变更": [
+        "输入法等组件改为独立版本号，管理器版本号继续与整包一致 (#734)",
+        "经典和新引擎的 KernelSU 上游文件改用组织镜像，内核模块改用组件独立发布，文件校验值不变 (ModAVD/ModAVDManager#544)",
+        "组件发布必须带 Windows 和 Linux 库；macOS 库不可用时仍发布，并在说明中注明 (ModAVD/ModAVDExtras#53)"
+      ],
+      "修复": [
+        "从其他模拟器导入有大量资源文件的游戏时，不会再因统计命令的文件名参数太长而失败 (ModAVD/ModAVDManager#539)",
+        "修复鼠标长按无法拖动应用，以及方向键让焦点移出应用菜单的问题 (ModAVD/ModAVDLauncher#10)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Next instances can select a built-in Android device profile or restore the image default. Changes apply on cold boot (ModAVD/ModAVDManager#543)",
+        "Long-press and drag to reorder launcher icons; long-press menus now appear below the icon (ModAVD/ModAVDLauncher#4)"
+      ],
+      "Changed": [
+        "The input method and other components have independent versions; the manager still matches the package version (#734)",
+        "Use organization mirrors for KernelSU files and standalone releases for kernel modules; keep all existing hashes (ModAVD/ModAVDManager#544)",
+        "Component releases require Windows and Linux libraries and note when the macOS library is unavailable (ModAVD/ModAVDExtras#53)"
+      ],
+      "Fixed": [
+        "Importing a game with many resource files no longer fails because the size check passes too many file names at once (ModAVD/ModAVDManager#539)",
+        "Fix dragging apps with a mouse and keep arrow-key focus inside the app menu (ModAVD/ModAVDLauncher#10)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v0.54.1",
+        "to": "v0.54.2",
+        "items": {
+          "修复": [
+            0
+          ],
+          "变更": [
+            1
+          ],
+          "新增": [
+            0
+          ]
+        }
+      },
+      "extras": {
+        "from": "v0.54.0",
+        "to": "v1.0.0",
+        "items": {
+          "变更": [
+            2
+          ]
+        }
+      },
+      "ime": {
+        "from": "v0.54.0",
+        "to": "v1.1.0",
+        "items": {}
+      },
+      "kernelsu": {
+        "from": "v0.52.0",
+        "to": "v1.0.0",
+        "items": {}
+      },
+      "launcher": {
+        "from": "v1.2.0",
+        "to": "v1.4.1",
+        "items": {
+          "新增": [
+            1
+          ],
+          "修复": [
+            1
+          ]
+        }
+      },
+      "bridge": {
+        "from": null,
+        "to": "v1.0.0",
+        "items": {},
+        "status": "split"
+      },
+      "community_flutter": {
+        "from": "v0.54.0-flutterui.2",
+        "to": "v0.54.0-flutterui.3",
+        "items": {}
+      }
+    }
+  },
+  {
     "version": "v0.54.1",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
