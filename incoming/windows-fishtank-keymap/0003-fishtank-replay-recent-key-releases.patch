@@ -1,4 +1,4 @@
-From f1d4f213104010bcf7dd9918176874c745814e8f Mon Sep 17 00:00:00 2001
+From 6500812c2c01d1872ed988408f01f910a7bd279b Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 20:30:09 +0100
 Subject: [PATCH] =?UTF-8?q?Fishtank=20=E6=9A=82=E5=81=9C=E6=81=A2=E5=A4=8D?=
@@ -8,35 +8,81 @@ MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-仅新引擎窗口回补暂停确认滞后时的近期松键，关窗前主动清理。区分系统返回和映射返回的名称。
+仅新引擎窗口回补近期松键。明确暂停立即生效，连接查询连续失败两次才停止映射。保留关窗清理和返回键名称。
 
 Refs ModAVD/ModAVD#576
 ---
- android/android-ui/apps/fishtank/main.cpp     |  7 +++++--
+ .../apps/fishtank/agents/keymap_vm_state.h    | 20 +++++++++++++-----
+ android/android-ui/apps/fishtank/main.cpp     | 12 ++++++++---
  .../android/skin/qt/emulator-qt-window.cpp    |  6 ++++++
  .../src/android/skin/qt/emulator-qt-window.h  |  1 +
  .../android/skin/qt/modavd-keymap-editor.cpp  | 13 ++++++------
  .../skin/qt/modavd-keymap-guest-label.h       | 21 +++++++++++++++++++
  .../src/android/skin/qt/modavd-keymap.cpp     | 16 ++++++++++++--
  .../src/android/skin/qt/modavd-keymap.h       |  3 +++
- 7 files changed, 57 insertions(+), 10 deletions(-)
+ 8 files changed, 76 insertions(+), 16 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-guest-label.h
 
+diff --git a/android/android-ui/apps/fishtank/agents/keymap_vm_state.h b/android/android-ui/apps/fishtank/agents/keymap_vm_state.h
+index 6fdac9e5..1ed2952e 100644
+--- a/android/android-ui/apps/fishtank/agents/keymap_vm_state.h
++++ b/android/android-ui/apps/fishtank/agents/keymap_vm_state.h
+@@ -11,24 +11,34 @@ namespace android::fishtank {
+ // threads: a late RPC completion must not reference a destroyed Qt window.
+ class KeymapVmState {
+ public:
++    enum class Result { Pending, Stopped, Running, Failed };
++
+     template <class Query, class Changed>
+     void poll(Query query, Changed changed) {
+         const auto result = mReply->exchange(Result::Pending);
+         if (result == Result::Pending) {
+             return;
+         }
+-        const bool running = result == Result::Running;
++        // A real stopped reply takes effect immediately. One failed RPC
++        // gives no information about run state; preserve the last good value.
++        bool running = mRunning;
++        if (result == Result::Failed) {
++            if (mFailures < kFailuresToStop) ++mFailures;
++            if (mFailures == kFailuresToStop) running = false;
++        } else {
++            mFailures = 0;
++            running = result == Result::Running;
++        }
+         if (running != mRunning) {
+             mRunning = running;
+             changed(running);
+         }
+-        query([reply = mReply](bool ok) {
+-            reply->store(ok ? Result::Running : Result::Stopped);
+-        });
++        query([reply = mReply](Result result) { reply->store(result); });
+     }
+
+ private:
+-    enum class Result { Pending, Stopped, Running };
++    static constexpr int kFailuresToStop = 2;
++    int mFailures = 0;
+     std::shared_ptr<std::atomic<Result>> mReply =
+             std::make_shared<std::atomic<Result>>(Result::Stopped);
+     bool mRunning = false;
 diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
-index 5d962bd8..0639639a 100644
+index 5d962bd8..9885e401 100644
 --- a/android/android-ui/apps/fishtank/main.cpp
 +++ b/android/android-ui/apps/fishtank/main.cpp
-@@ -127,6 +127,9 @@ getGlobalRecordingClient() {
+@@ -127,6 +127,10 @@ getGlobalRecordingClient() {
  // has no VM transitions; query the connected engine without blocking Qt.
  static void watchKeymapVmState(EmulatorQtWindow* window) {
      using android::emulation::control::VmRunState;
 +    constexpr int kPollMs = 250;
 +    static constexpr int kDeadlineMs = 500;
-+    window->setKeymapGuestKeyReplayWindow(kPollMs + kDeadlineMs);
++    constexpr int kReplayMs = 1000;
++    window->setKeymapGuestKeyReplayWindow(kReplayMs);
      auto* timer = new QTimer(window);
      auto poll = [window, timer, client = gControlClient,
                   state = std::make_shared<android::fishtank::KeymapVmState>()] {
-@@ -137,7 +140,7 @@ static void watchKeymapVmState(EmulatorQtWindow* window) {
+@@ -137,13 +141,15 @@ static void watchKeymapVmState(EmulatorQtWindow* window) {
          state->poll([&](auto done) {
              auto ctx = client->client()->newContext();
              ctx->set_deadline(std::chrono::system_clock::now() +
@@ -45,7 +91,16 @@ index 5d962bd8..0639639a 100644
              auto request = std::make_shared<google::protobuf::Empty>();
              auto reply = std::make_shared<VmRunState>();
              client->service()->async()->getVmState(
-@@ -151,7 +154,7 @@ static void watchKeymapVmState(EmulatorQtWindow* window) {
+                     ctx.get(), request.get(), reply.get(),
+                     [client, ctx, request, reply, done](grpc::Status status) {
+-                        done(status.ok() && reply->state() == VmRunState::RUNNING);
++                        using Result = android::fishtank::KeymapVmState::Result;
++                        done(!status.ok() ? Result::Failed : reply->state() == VmRunState::RUNNING
++                                     ? Result::Running : Result::Stopped);
+                     });
+         }, [window](bool running) {
+             // Reuse the classic cancel/resume and capability receipt paths.
+@@ -151,7 +157,7 @@ static void watchKeymapVmState(EmulatorQtWindow* window) {
          });
      };
      QObject::connect(timer, &QTimer::timeout, window, poll);
@@ -60,7 +115,7 @@ index 3153faec..80d79ed6 100644
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 @@ -2986,6 +2986,8 @@ void EmulatorQtWindow::slot_releaseBitmap(SkinSurface* s,
  }
- 
+
  void EmulatorQtWindow::slot_requestClose(QSemaphore* semaphore) {
 +    // Queue releases before quit/shutdown even for a non-focus close path.
 +    if (mKeymap && keymapGuestKeyIsBack()) mKeymap->inputLost();
@@ -70,7 +125,7 @@ index 3153faec..80d79ed6 100644
 @@ -4611,6 +4613,10 @@ void EmulatorQtWindow::reportKeymapCapabilities() {
  #endif
  }
- 
+
 +void EmulatorQtWindow::setKeymapGuestKeyReplayWindow(int ms) {
 +    if (mKeymap) mKeymap->setGuestKeyReplayWindow(ms);
 +}
@@ -101,7 +156,7 @@ index a219d2d2..e754facf 100644
 +#include "android/skin/qt/modavd-keymap-guest-label.h"
  #include "android/skin/qt/modavd-keymap-save.h"
  #include "android/skin/qt/modavd-keymap.h"
- 
+
 @@ -117,16 +118,16 @@ QString localizedActionLabel(const QJsonObject& action, bool guestKeyIsBack) {
          return ui("LDPlayer joystick", "雷电摇杆");
      }
@@ -172,7 +227,7 @@ index 8de62457..5780b4d6 100644
      if (running) {
          // QEMU drops keyboard input while the VM is stopped. Release the old
 @@ -712,8 +720,12 @@ bool ModavdKeymap::beginContact(int rule, QPointF position, qint64 now) {
- 
+
  void ModavdKeymap::releaseGuestKey(int key) {
      mGuestKeyHolds.remove(key);
 -    if (mGuestRunning) mOutput.guestKey(key, false);
@@ -184,7 +239,7 @@ index 8de62457..5780b4d6 100644
 +        mPendingGuestKeyUps.append(key);
 +    }
  }
- 
+
  void ModavdKeymap::end(int rule) {
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
 index bf70b18b..c593bb7b 100644
