@@ -1,5 +1,20 @@
 [
   {
+    "version": "v0.54.1",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "修复": [
+        "修复国内网络下新引擎 Google Play 实例联网检测不通、游戏资源下载不了的问题 (ModAVD/ModAVDManager#535)"
+      ]
+    },
+    "changes_en": {
+      "Fixed": [
+        "Fixed new-engine Google Play instances failing the connectivity check in mainland China and blocking game downloads (ModAVD/ModAVDManager#535)"
+      ]
+    }
+  },
+  {
     "version": "v0.54.0",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
