@@ -126,6 +126,8 @@ function Add-Commit([string]$repo, [string]$name, [string]$content, [string]$mes
 function Get-Tree([string]$repo, [string]$rev) { ("$(& $GitExe -C $repo rev-parse "$rev^{tree}")").Trim() }
 
 # The extracted production functions use the real local release tools unless a fixture overrides them.
+$Python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$Tool = Join-Path $PSScriptRoot 'release_tools.py'
 # ================= -MinorReason：截取两个子脚本的实参，在磁盘上保存、重读打包指纹
 Write-Host '== MinorReason'
 & {

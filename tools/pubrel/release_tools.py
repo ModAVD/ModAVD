@@ -800,7 +800,7 @@ def collect_changelog(path, version, number, changes, notes=None, min_automas=..
 def collect_sources(args, version, before_tag):
     """Return each component at its current pin and the exact installed previous pin."""
     modavd = getattr(args, "repository", None) or str(REPO)
-    sources = [("ModAVD", modavd, "HEAD", "ModAVD/ModAVD", version, ...)]
+    sources = [("ModAVD", modavd, "HEAD", "", version, ...)]
     records = pins.package_pins(pins.load_pins())
     try:
         old_text = git(modavd, "show", f"{before_tag}:tools/pubrel/config/components.json") if before_tag else None
@@ -2642,7 +2642,7 @@ def next_only_source_registration(args, version=None):
     source = getattr(args, "window_source", None)
     if not source or not Path(source).is_dir():
         raise ValueError("--next-only needs the retained independent window checkout (--window-source)")
-    required = ("next_shared_runtime", "next_shared_sources", "prefetch", "next_engine",
+    required = ("next_shared_runtime", "next_shared_sources", "next_engine",
                 "next_engine_manifest", "window_archive", "window_manifest")
     for key in required:
         value = getattr(args, key, None)

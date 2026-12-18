@@ -33,7 +33,7 @@ EXTRAS_V = "0.2.0"
 
 def collect_fixture(args):
     def sources(namespace, version, previous):
-        result = [("ModAVD", namespace.repository, "HEAD", "ModAVD/ModAVD", version, ...)]
+        result = [("ModAVD", namespace.repository, "HEAD", "", version, ...)]
         for key, name, filename, pattern in (
             ("manager_repo", "ModAVDManager", "internal/buildinfo/buildinfo.go", r'Version\s*=\s*"([^"]+)"'),
             ("extras_repo", "ModAVDExtras", "CMakeLists.txt", r'VERSION ([0-9.]+)'),
@@ -49,8 +49,10 @@ def collect_fixture(args):
                 continue
             at = re.search(pattern, text)
             if at and at[1] == version:
-                prior = release.previous_release_tag(repo, version)
+                prior = release.previous_release(repo, release.git(repo, "rev-parse", branch), None if key == "ime_repo" else version)
                 result.append((name, repo, branch, f"ModAVD/{name}", version, prior))
+            else:
+                print(f"{name}: upstream/{namespace.release_branch} is at {at[1] if at else None}, not {version}, taken as not rebuilt")
         return result
 
     with mock.patch.object(release, "collect_sources", side_effect=sources):
@@ -996,7 +998,7 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual((removed, meta), ([], {}))
         self.assertEqual(sorted(p.relative_to(dest / "sdk/emulator").as_posix()
                                 for p in (dest / "sdk/emulator").rglob("*") if p.is_file()),
-                         ["emulator.exe", "lib/x.dll", "resources/modavd/libmodavd_bridge.so"])
+                         ["emulator.exe", "lib/x.dll"])
         # the window program is an optional group: present, it is copied and recorded
         (sdk / "fishtank.exe").write_bytes(b"window")
         dest = root / "release-window"
@@ -1393,6 +1395,9 @@ class ReleaseChecks(unittest.TestCase):
         removed, meta = release.copy_sdk(sdk, tree, "0.50.0", *engine, inventory=inventory,
                                          optional_inventory=optional,
                                          window_input=(archive, producer), window_registration=_window_test_registration())
+        prefetch_asset = tree / "sdk/emulator" / checks.NEXT_SHARED_PREFETCH
+        prefetch_asset.parent.mkdir(parents=True, exist_ok=True)
+        prefetch_asset.write_bytes(runtime[checks.NEXT_SHARED_PREFETCH])
         self.assertIn("fishtank.exe", removed)
         self.assertTrue((sdk / "fishtank.exe").is_file())
         self.assertFalse((tree / "sdk/emulator/fishtank.exe").exists())
@@ -1661,7 +1666,9 @@ class ReleaseChecks(unittest.TestCase):
         with self.next_only_fixture(root) as (args, current, registration):
             data = release.next_only_release_metadata(args, current, args.version)
             dest = root / "candidate"
-            meta = release.place_next_only_sdk(args, dest, args.version, registration, data)
+            with mock.patch.object(release, "component_inputs", return_value=({}, {
+                    "bridge": {"modavd-prefetch": args.prefetch}}, {})):
+                meta = release.place_next_only_sdk(args, dest, args.version, registration, data)
             data.update(version=args.version, upstream=args.version, min_automas=current["min_automas"], **meta)
             sdk = dest / "sdk/emulator"
             release.write_manifest(dest, data)
@@ -1705,10 +1712,6 @@ class ReleaseChecks(unittest.TestCase):
                                         "next_only": False}, {})
             with self.assertRaisesRegex(ValueError, "needs next_only: true"):
                 release.next_only_release_metadata(args, {**current, "next_only": False}, args.version)
-            args.prefetch.write_bytes(b"tampered")
-            with self.assertRaisesRegex(ValueError, "prefetch differs"):
-                release.copy_next_shared(args)
-            args.prefetch.write_bytes(b"fixture prefetch")
             adjacent = checks.SDK_EMULATOR + "libabseil_dll.dll"
             with zipfile.ZipFile(args.next_shared_runtime) as z:
                 members = {n: z.read(n) for n in z.namelist()}
@@ -1830,7 +1833,7 @@ class ReleaseChecks(unittest.TestCase):
                 (["-NextOnly", "-MinUpdater", "v0.53.0"], "must be newer than 0.53.0"),
                 (["-NextOnly", "-MinUpdater", "1.0.0"], "must be strictly older"),
                 (["-NextOnly", "-Sdk", str(root)], "does not use a Classic"),
-                (["-Prefetch", str(root / "payload")], "require -NextOnly")]:
+                (["-NextSharedRuntime", str(root / "payload")], "require -NextOnly")]:
             with self.subTest(flags=flags):
                 p = subprocess.run(command + flags, capture_output=True, encoding="utf-8", errors="replace", timeout=15)
                 self.assertNotEqual(p.returncode, 0)
@@ -1884,7 +1887,7 @@ class ReleaseChecks(unittest.TestCase):
                        "-Build", "1.0", "-Version", args.version, "-WorkRoot", str(work),
                        "-NextOnly", "-MinUpdater", "0.54.0", "-Python", sys.executable]
             for flag, member in (("NextSharedRuntime", "next_shared_runtime"),
-                                 ("NextSharedSources", "next_shared_sources"), ("Prefetch", "prefetch"),
+                                 ("NextSharedSources", "next_shared_sources"),
                                  ("NextEngine", "next_engine"), ("NextEngineManifest", "next_engine_manifest"),
                                  ("WindowArchive", "window_archive"), ("WindowManifest", "window_manifest")):
                 command.extend(("-" + flag, str(getattr(args, member))))
@@ -1893,7 +1896,7 @@ class ReleaseChecks(unittest.TestCase):
                 ([], None, False, "explicit -Version and -WindowSource", 0),
                 (source, None, False, "published release lookup failed", 1),
                 (source, {**official, "isPrerelease": True}, False, "is a prerelease", 1),
-                (source, official, False, "No ManagerRepo:", 1),
+                (source, official, False, "No SrcRoot:", 1),
                 (source, official, True, "minimum updater preflight failed (exit 23", 1),
             ):
                 if log.exists():
@@ -1913,7 +1916,7 @@ class ReleaseChecks(unittest.TestCase):
                     self.assertIn("benign minimum policy warning", result.stderr)
                     self.assertNotIn("benign minimum policy warning", result.stdout)
                 if metadata is None or metadata.get("isPrerelease") or force_nonzero:
-                    self.assertNotIn("No ManagerRepo:", plain)
+                    self.assertNotIn("No SrcRoot:", plain)
                 self.assertFalse(work.exists())
                 self.assertFalse(args.output.exists())
 
@@ -4125,9 +4128,20 @@ if (-not $stage) { throw 'No release Step 4' }
         release.save(log, [])
         cfg.write_text("@{}\n", encoding="utf-8")
         env = os.environ | {"MODAVD_TOOLS_CONFIG": str(cfg), "GIT_ALLOW_PROTOCOL": "file"}
+        cache = root / "pinned"
+        empty = root / "empty-source"
+        selected = release.pins.load_pins()["components"]
+        self.commit_files(empty, {"README.md": b"empty component changelog fixture"})
+        for tag in {rec["tag"] for rec in selected.values()}:
+            release.git(empty, "tag", tag)
+        for name, rec in selected.items():
+            repo = cache / ".sources" / name / rec["tag"]
+            repo.parent.mkdir(parents=True, exist_ok=True)
+            release.run("git", "clone", "-q", "--shared", str(empty), str(repo))
+
         collect = [shutil.which("pwsh"), "-NoProfile", "-File", str(HERE / "collect-changelog.ps1"),
                    "-Build", "0.53", "-Version", "1.0.0", "-Repository", str(pub), "-Python", sys.executable,
-                   "-Changelog", str(log), "-NextOnly", "-MinUpdater", "0.54.0", "-MinAutoMas", "5.9.0-beta.1"]
+                   "-Changelog", str(log), "-ComponentsDir", str(cache), "-NextOnly", "-MinUpdater", "0.54.0", "-MinAutoMas", "5.9.0-beta.1"]
 
         def collect_notes(*extra):
             got = subprocess.run(collect + list(extra), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

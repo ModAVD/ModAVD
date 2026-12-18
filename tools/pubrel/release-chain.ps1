@@ -45,8 +45,6 @@ param(
     [switch]$NoFetch,
     [string]$ModavdBase,
     [string]$Python,
-    # waiting for checks and CI runs
-    [double]$TimeoutMinutes = 90, [int]$PollSeconds = 30,
     [string]$MinorReason = '',
     [string]$MajorReason = '',
     # release.ps1 -KeepIncoming: incoming/ topics already merged but not in this release's patch series (the engine they
@@ -157,7 +155,6 @@ $PwshExe = (Get-Command pwsh -CommandType Application -ErrorAction Stop | Select
 # 版本无关的小工具（chain-sync、component-notes、next-version）用这份；随版本发的（汇总、打包、issues.json）用发版 worktree 里的
 $Tool = Join-Path $PSScriptRoot 'release_tools.py'
 $Org = 'ModAVD'
-$Stages = @('components', 'merge-prep', 'artifacts', 'changelog', 'package', 'replay', 'issues', 'release-commit', 'pr')
 
 # 只用 $args：声明了参数的话 git 的 -d、-D 会被 PowerShell 当成它的缩写吃掉；单独的 -- 要写成 '--'
 function Invoke-Git { $dir = $args[0]; $rest = @($args | Select-Object -Skip 1); $o = & $GitExe -C $dir @rest; if ($LASTEXITCODE) { throw "git -C $dir $($rest -join ' ') 返回 $LASTEXITCODE" }; $o }
