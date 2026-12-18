@@ -48,7 +48,7 @@
 
 先确认 [Git ≥ 2.31](https://git-scm.com/docs/git-config/2.31.0#Documentation/git-config.txt-GITCONFIGCOUNT) 和 [PowerShell ≥ 7.2](https://learn.microsoft.com/en-us/powershell/scripting/whats-new/what-s-new-in-powershell-72)：`git --version` 和 `$PSVersionTable.PSVersion` 可查看。脚本也会在开始下载前检查两者。前者提供 `GIT_CONFIG_COUNT`，后者内置带 `ResolveLinkTarget()` 的 .NET 6。
 
-在已经允许普通进程创建 NTFS 符号链接的 Windows 开发人员模式环境下，从包含 `ModAVD` 克隆的上一级短路径目录执行。Git 在 `core.symlinks=false` 时会把 `clang-cl.exe` 等别名写成文本，配置会失败；以下设置只作用于子 PowerShell 和它启动的 Git 进程。首次使用 `$mode = 'new'`，这会新建 `window-src`。若刚才在用同一清单的 `window-src` 里因 `repohooks` 的旧 `emu-main-dev` 提示同步失败，把 `$mode` 改成 `'resume'` 后在同一上级目录重跑；不重新初始化、不删源码。
+在已经允许普通进程创建 NTFS 符号链接的 Windows 开发人员模式环境下，从包含 `ModAVD` 克隆的上一级短路径目录执行。Git 在 `core.symlinks=false` 时会把 `clang-cl.exe` 等别名写成文本，配置会失败；以下设置只作用于子 PowerShell 和它启动的 Git 进程。首次使用 `$mode = 'new'`，这会新建 `window-src`。如果同一 `window-src` 已初始化但同步没跑完，把 `$mode` 改成 `'resume'` 后从同一上级目录重跑。脚本跳过初始化，`repo sync` 更新所跟随的清单并继续同步；不删源码。这里需要 ModAVD `main` 中修正后的 `window.xml`，其中官方 `main` 只是提示，`repohooks` 仍锁定到[原提交](https://android.googlesource.com/platform/tools/repohooks/+/ee593394dd36395f0f9433b738abf1859e92193d)。
 
 ```powershell
 $mode = 'new'
@@ -83,28 +83,12 @@ pwsh -NoProfile -Command {
         throw 'Resume requires the same initialized window checkout'
     }
 
-    [xml]$manifest = Get-Content -LiteralPath '.repo/manifests/manifests/window.xml' -Raw
-    $projects = @($manifest.SelectNodes('/manifest/project'))
-    $pin = 'ee593394dd36395f0f9433b738abf1859e92193d'
-    $hooks = @($projects | Where-Object { $_.GetAttribute('name') -eq 'platform/tools/repohooks' })
-    if ($projects.Count -ne 53 -or $hooks.Count -ne 1 -or $hooks[0].GetAttribute('revision') -ne $pin) {
-        throw 'The window manifest no longer matches this recovery procedure'
-    }
-    $store = Join-Path $src '.repo/project-objects/platform/tools/repohooks.git'
-    if (-not (Test-Path -LiteralPath $store)) {
-        git init --bare $store
-        if ($LASTEXITCODE -ne 0) { throw 'repohooks object-store initialization failed' }
-    }
-    $have = git --git-dir $store rev-parse --verify --quiet "$pin^{commit}"
-    if ($LASTEXITCODE -ne 0 -or $have -ne $pin) {
-        git --git-dir $store fetch --depth=1 --no-tags https://android.googlesource.com/platform/tools/repohooks $pin
-        if ($LASTEXITCODE -ne 0) { throw 'Pinned repohooks fetch failed' }
-        $fetched = git --git-dir $store rev-parse --verify 'FETCH_HEAD^{commit}'
-        if ($LASTEXITCODE -ne 0 -or $fetched -ne $pin) { throw 'Unexpected repohooks commit' }
-    }
-
     repo sync -c -j4 --no-tags --no-clone-bundle
     if ($LASTEXITCODE -ne 0) { throw 'repo sync failed; keep the directory and inspect the failing project' }
+
+    [xml]$manifest = Get-Content -LiteralPath '.repo/manifests/manifests/window.xml' -Raw
+    $projects = @($manifest.SelectNodes('/manifest/project'))
+    if ($projects.Count -ne 53) { throw 'Unexpected project count in the window manifest' }
     foreach ($p in $projects) {
         $path = $p.GetAttribute('path')
         if (-not $path) { $path = $p.GetAttribute('name') }
@@ -136,7 +120,7 @@ pwsh -NoProfile -Command {
 if ($LASTEXITCODE -ne 0) { throw 'Window checkout failed; stop before configuring' }
 ```
 
-只从官方项目取 [清单的 repohooks 锁定提交](https://android.googlesource.com/platform/tools/repohooks/+/ee593394dd36395f0f9433b738abf1859e92193d)，不是取分支最新提交。随后重新同步并核对 53 个工作区的 HEAD（逐项比清单 SHA，三个组织项目比本次同步取到的 `release/0.53` 引用），包含 Windows 专用的五项。全部匹配才会稀疏检出；别的项目同步失败不要跳过。
+同步完成后核对 53 个工作区的 HEAD（逐项比清单 SHA，三个组织项目比本次同步取到的 `release/0.53` 引用），包含 Windows 专用的五项。全部匹配才会稀疏检出；别的项目同步失败不要跳过。
 
 `window-sparse.ps1` 只改这三个项目自己的稀疏检出设置（git 非 cone 模式），`repo sync` 之后还在：
 

@@ -48,7 +48,7 @@ All 20 of the EXE’s direct non-system DLL imports were present in the install 
 
 Before downloading, check for [Git ≥ 2.31](https://git-scm.com/docs/git-config/2.31.0#Documentation/git-config.txt-GITCONFIGCOUNT) and [PowerShell ≥ 7.2](https://learn.microsoft.com/en-us/powershell/scripting/whats-new/what-s-new-in-powershell-72) with `git --version` and `$PSVersionTable.PSVersion`. The script also checks both versions before any download. Git supplies `GIT_CONFIG_COUNT`; PowerShell supplies the .NET runtime with `ResolveLinkTarget()`.
 
-Use a Windows Developer Mode environment where the current user can already create native NTFS symlinks. Run from a short parent directory containing the `ModAVD` clone. With `core.symlinks=false`, Git writes aliases such as `clang-cl.exe` as text and configuration fails. The override below applies only to the child PowerShell and its Git processes. On the first run, leave `$mode = 'new'` to create `window-src`. If sync failed in that same `window-src` checkout because of the stale `emu-main-dev` hint for `repohooks`, change `$mode` to `'resume'` and rerun from the same parent. Do not initialize again or delete the source.
+Use a Windows Developer Mode environment where the current user can already create native NTFS symlinks. Run from a short parent directory containing the `ModAVD` clone. With `core.symlinks=false`, Git writes aliases such as `clang-cl.exe` as text and configuration fails. The override below applies only to the child PowerShell and its Git processes. On the first run, leave `$mode = 'new'` to create `window-src`. If the same `window-src` was initialized but did not finish syncing, set `$mode` to `'resume'` and rerun from the same parent. The script skips initialization and `repo sync` refreshes the selected manifest and continues without deleting the source. Use the corrected `window.xml` from ModAVD `main`: the official `main` is only a branch hint, and `repohooks` stays pinned to [the same commit](https://android.googlesource.com/platform/tools/repohooks/+/ee593394dd36395f0f9433b738abf1859e92193d).
 
 ```powershell
 $mode = 'new'
@@ -83,28 +83,12 @@ pwsh -NoProfile -Command {
         throw 'Resume requires the same initialized window checkout'
     }
 
-    [xml]$manifest = Get-Content -LiteralPath '.repo/manifests/manifests/window.xml' -Raw
-    $projects = @($manifest.SelectNodes('/manifest/project'))
-    $pin = 'ee593394dd36395f0f9433b738abf1859e92193d'
-    $hooks = @($projects | Where-Object { $_.GetAttribute('name') -eq 'platform/tools/repohooks' })
-    if ($projects.Count -ne 53 -or $hooks.Count -ne 1 -or $hooks[0].GetAttribute('revision') -ne $pin) {
-        throw 'The window manifest no longer matches this recovery procedure'
-    }
-    $store = Join-Path $src '.repo/project-objects/platform/tools/repohooks.git'
-    if (-not (Test-Path -LiteralPath $store)) {
-        git init --bare $store
-        if ($LASTEXITCODE -ne 0) { throw 'repohooks object-store initialization failed' }
-    }
-    $have = git --git-dir $store rev-parse --verify --quiet "$pin^{commit}"
-    if ($LASTEXITCODE -ne 0 -or $have -ne $pin) {
-        git --git-dir $store fetch --depth=1 --no-tags https://android.googlesource.com/platform/tools/repohooks $pin
-        if ($LASTEXITCODE -ne 0) { throw 'Pinned repohooks fetch failed' }
-        $fetched = git --git-dir $store rev-parse --verify 'FETCH_HEAD^{commit}'
-        if ($LASTEXITCODE -ne 0 -or $fetched -ne $pin) { throw 'Unexpected repohooks commit' }
-    }
-
     repo sync -c -j4 --no-tags --no-clone-bundle
     if ($LASTEXITCODE -ne 0) { throw 'repo sync failed; keep the directory and inspect the failing project' }
+
+    [xml]$manifest = Get-Content -LiteralPath '.repo/manifests/manifests/window.xml' -Raw
+    $projects = @($manifest.SelectNodes('/manifest/project'))
+    if ($projects.Count -ne 53) { throw 'Unexpected project count in the window manifest' }
     foreach ($p in $projects) {
         $path = $p.GetAttribute('path')
         if (-not $path) { $path = $p.GetAttribute('name') }
@@ -136,7 +120,7 @@ pwsh -NoProfile -Command {
 if ($LASTEXITCODE -ne 0) { throw 'Window checkout failed; stop before configuring' }
 ```
 
-This fetches only the [manifest-pinned repohooks commit](https://android.googlesource.com/platform/tools/repohooks/+/ee593394dd36395f0f9433b738abf1859e92193d) from the official project, not the tip of a branch. It then syncs again and checks all 53 checkout HEADs, including the five Windows-only projects: pinned SHAs against the manifest and the three organization projects against the `release/0.53` refs fetched for this sync. Sparse checkout only runs after all match. Stop if another project fails to sync.
+After sync, the script checks all 53 checkout HEADs, including the five Windows-only projects: pinned SHAs against the manifest and the three organization projects against the `release/0.53` refs fetched for this sync. Sparse checkout only runs after all match. Stop if another project fails to sync.
 
 `window-sparse.ps1` only changes the sparse checkout settings of those three projects (git non-cone patterns); they survive `repo sync`:
 
