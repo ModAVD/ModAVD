@@ -916,13 +916,16 @@ class ReleaseChecks(unittest.TestCase):
                 release.parse_next_ksu(bad)
         args = SimpleNamespace(output=root / "release")
         record = profile["files"]["ksuinit"]
-        with mock.patch("urllib.request.urlopen", side_effect=[io.BytesIO(b"oops"), io.BytesIO(b"init")]) as fetch:
+        path = root / "ksuinit"
+        path.write_bytes(b"oops")
+        with mock.patch.object(release.pins, "ensure_assets", return_value={record["asset"]: path}) as fetch:
             with self.assertRaisesRegex(ValueError, "ksuinit.*SHA-256"):
                 release.ksu_input(args, record)
-            path = release.ksu_input(args, record)
+            path.write_bytes(b"init")
             self.assertEqual(release.ksu_input(args, record), path)
-            self.assertEqual(fetch.call_count, 2)
-            self.assertEqual(fetch.call_args.args[0], "https://github.com/tiann/KernelSU/releases/download/v3.3.2/ksuinit-x86_64")
+            self.assertEqual(fetch.call_args.args[2],
+                             {"repo": release.KERNELSU_REPO, "tag": "upstream-v3.3.2"})
+            self.assertEqual(fetch.call_args.kwargs["dynamic"], ("ksuinit-x86_64",))
             path.write_bytes(b"bad")
             with self.assertRaisesRegex(ValueError, "ksuinit.*size"):
                 release.ksu_input(args, record)
@@ -2972,17 +2975,16 @@ class ReleaseChecks(unittest.TestCase):
         """With --community-manager the package gets its program at the root and its NOTICE under LICENSES/, nothing else
         of its ZIP: tools/modavd.exe stays ModAVD's own, modavd-manager.json and its LICENSE stay out."""
         root = self.folder()
-        args = self.public_repos(root)
-        self.assertIsNone(release.public_sources(args)["community"])
+        manager = root / "manager.zip"
+        with zipfile.ZipFile(manager, "w") as archive:
+            archive.writestr("ModAVD.exe", b"manager")
+            archive.writestr("tools/modavd.exe", b"cli")
         zip_path = self.community_zip(root / "community")
-        args.community_manager = str(zip_path)
-        own = release.public_sources(args)
+        own = {"community": release.community_release(str(zip_path)), "modavd": {"repo": str(release.REPO),
+               "commit": release.git(release.REPO, "rev-parse", "HEAD")}}
         self.assertEqual((own["community"]["tag"], own["community"]["sha256"]), ("v0.45.0-nuxtui.1", hashlib.sha256(b"nuxt").hexdigest()))
-        self.assertIn(f"community manager ModAVD/ModAVD-NuxtUI v0.45.0-nuxtui.1 ({release.COMMUNITY_EXE} {own['community']['sha256']})",
-                      release.describe_sources(own))
-        self.assertNotIn("community", release.describe_sources({**own, "community": None}))
         dest = root / "tree"
-        release.copy_public_files(own, args.manager, dest, args.community_manager)
+        release.copy_public_files(own, manager, dest, zip_path)
         self.assertEqual(sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()),
                          ["LICENSES/ModAVD-NuxtUI-NOTICE.txt", release.COMMUNITY_EXE, "ModAVD.exe",
                           "tools/modavd-bridge.ps1", "tools/modavd.exe"])
@@ -2991,12 +2993,12 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual((dest / "tools/modavd.exe").read_bytes(), b"cli")
         # not checked by public_sources, or the ZIP replaced after it was checked: refused
         with self.assertRaisesRegex(ValueError, "was not checked"):
-            release.copy_public_files({**own, "community": None}, args.manager, root / "tree2", args.community_manager)
+            release.copy_public_files({**own, "community": None}, manager, root / "tree2", zip_path)
         with zipfile.ZipFile(zip_path, "w") as z:
             z.writestr(release.COMMUNITY_EXE, b"other")
             z.writestr("NOTICE", "Copyright 社区\n".encode())
         with self.assertRaisesRegex(ValueError, r"ModAVD-NuxtUI\(beta\)\.exe in .* changed since it was checked"):
-            release.copy_public_files(own, args.manager, root / "tree3", args.community_manager)
+            release.copy_public_files(own, manager, root / "tree3", zip_path)
 
     def test_license_package_needs_agpl_full_text(self):
         package = self.folder()
@@ -5329,31 +5331,19 @@ class ChainRelease(unittest.TestCase):
                                  "manifests/manifest-mas41.xml": manifest})
         args = SimpleNamespace(emu_src=root / "src", repository=repo, aosp_park=["external/qemu=mas/park"])
 
-        def table(version, build, baseline="0.51.0"):
+        def compare(version, build, baseline="0.51.0"):
             entries = [{"version": "v" + version, "build": build}, {"version": "v0.52.0", "build": baseline}]
-            aosp = release.aosp_comparisons(args, series, entries)
-            lines, stop = release.component_table({}, version, build, entries, aosp=aosp)
-            self.assertEqual(stop, [])
-            return "\n".join(lines)
+            return release.aosp_comparisons(args, series, entries)[0]
 
         for baseline in ("0.51.0", 41):
-            text = table("0.53.0", "0.53.0", baseline)
-            self.assertIn(f"本次构建 {built[:12]} 比上一版（{previous[:12]}）多 1 个提交", text)
-            self.assertIn("in SDK", text)
-            self.assertNotIn("previously shipped", text)
-            self.assertNotIn("parked", text)
-        text = table("0.52.1", "0.51.0")
-        self.assertIn(f"mas/park 比上一版（{previous[:12]}）多 2 个提交", text)
-        self.assertIn("parked only", text)
-        self.assertIn("要不要带由你定", text)
-        self.assertIn("查不了", table("0.53.0", "0.53.0", "0.50.0"))
+            state = compare("0.53.0", "0.53.0", baseline)
+            self.assertEqual((state["head"], state["since"], state["branch"]), (built, previous, "mas/park"))
+        state = compare("0.52.1", "0.51.0")
+        self.assertEqual((state["head"], state["since"]), (None, previous))
 
 
-
-    # ---- PowerShell parts. The functions are taken out of the real scripts by the parser and run with stand-ins for what
-    # they read from the script scope; the whole-script runs need Windows (the scripts dot-source tools\local.ps1 with a backslash).
-    PWSH = shutil.which("pwsh")
-    WINDOWS_PWSH = os.name == "nt" and PWSH is not None
+    PWSH = shutil.which('pwsh')
+    WINDOWS_PWSH = os.name == 'nt' and PWSH is not None
 
     def pwsh_script(self, text, *args):
         script = WORK / f"run_{self._testMethodName}.ps1"
@@ -5403,12 +5393,13 @@ class ChainRelease(unittest.TestCase):
         (sdk).mkdir()
         (root / "rules.json").write_bytes(b"{}")
         (sdk / "build-info.json").write_text("{}", encoding="utf-8")
-        for rel, data in {"lic/LICENSES/AGPL-3.0.txt": b"agpl\n", "lic/LICENSES/NOTICE.txt": b"notice\n",
+        for rel, data in {"wt/package/LICENSES/AGPL-3.0.txt": b"agpl\n", "wt/package/LICENSES/NOTICE.txt": b"notice\n",
+                          "wt/tools/pubrel/config/components.json": b"{}\n",
                           "base/SHA256SUMS-sources.txt": b"sums\n"}.items():
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             (root / rel).write_bytes(data)
         text = self.ps_functions("release-chain.ps1", "Sha", "Get-TreeHash", "Get-PackageFingerprint") + f"""
-$Utf8 = [Text.UTF8Encoding]::new($false); $BuildFull = '0.50.0'; $Version = '0.50.0'; $Sdk = '{sdk}'; $Wt = 'wt'
+$Utf8 = [Text.UTF8Encoding]::new($false); $BuildFull = '0.50.0'; $Version = '0.50.0'; $Sdk = '{sdk}'; $Wt = '{root / "wt"}'
 $Components = [ordered]@{{ manager = @{{ Repo = 'm' }} }}; $KernelsuRepo = 'k'; $InstallerApk = ''; $CommunityManager = ''
 $PrivateRules = '{root / "rules.json"}'
 $LicensePackage = '{root / "lic"}'; $Baseline = '{root / "base"}'
@@ -5417,9 +5408,9 @@ function Get-LatestTag {{ 'v0.49.0' }}
 $files = @{{ Launcher = [pscustomobject]@{{ commit = 'c'; filename = 'f.apk'; sha256 = 's' }} }}
 function Show([string]$n) {{ $r = Get-PackageFingerprint $files; "$n $($r.hash) [$($r.inputs['license-package'].Length)] [$($r.inputs['baseline-sources'])]" }}
 Show 'first'; Show 'again'
-[IO.File]::WriteAllText('{root / "lic/LICENSES/NOTICE.txt"}', 'fixed notice')
+[IO.File]::WriteAllText('{root / "wt/package/LICENSES/NOTICE.txt"}', 'fixed notice')
 Show 'license-edited'
-[IO.File]::WriteAllText('{root / "lic/LICENSES/MIT.txt"}', 'mit')
+[IO.File]::WriteAllText('{root / "wt/package/LICENSES/MIT.txt"}', 'mit')
 Show 'license-added'
 [IO.File]::WriteAllText('{root / "base/SHA256SUMS-sources.txt"}', 'other sums')
 Show 'baseline-edited'
@@ -5451,6 +5442,8 @@ Show 'unset'
         window = sdk / "emulator/fishtank.exe"
         wt = root / "wt"
         (wt / "patches").mkdir(parents=True)
+        (wt / "tools/pubrel/config").mkdir(parents=True)
+        (wt / "tools/pubrel/config/components.json").write_text("{}", encoding="utf-8")
         series = wt / "patches/series.json"
         rules = root / "rules.json"
         rules.write_text('{"rules": {}}\n', encoding="utf-8")
@@ -5488,15 +5481,18 @@ Show 'window-removed'
 $NextEngine = '{engine}'; $NextEngineManifest = '{manifest}'
 WriteSeries 5 ('b' * 40)
 Show 'engine'
-$bridgePair = @('{root / "shim.so"}', '{root / "gate.so"}')
+$ComponentsDir = '{root / "cache"}'
+New-Item -ItemType Directory -Force $ComponentsDir | Out-Null
+$bridgePair = @((Join-Path $ComponentsDir 'shim.so'), (Join-Path $ComponentsDir 'gate.so'))
 foreach ($file in $bridgePair) {{ [IO.File]::WriteAllText($file, 'first') }}
 Show 'pair'
 [IO.File]::WriteAllText($bridgePair[0], 'other')
 Show 'shim-changed'
 [IO.File]::WriteAllText($bridgePair[1], 'other')
 Show 'gate-changed'
-$bridgePair = @()
-$KernelsuNextDir = '{root}'
+$ComponentsDir = ''
+$KernelsuNextDir = '{root / "ksu"}'
+New-Item -ItemType Directory -Force $KernelsuNextDir | Out-Null
 $ksuProfile = [pscustomobject]@{{ files = [pscustomobject]@{{ ksuinit=1; ksud=1; 'kernelsu.ko'=1 }} }}
 foreach ($file in 'ksuinit','ksud','kernelsu.ko') {{ [IO.File]::WriteAllText((Join-Path $KernelsuNextDir $file), 'first') }}
 Show 'three'
@@ -5540,7 +5536,7 @@ Show 'no-engine-after-series'
         self.assertEqual(len({fp["rules-edited"], fp["window"], fp["window-changed"]}), 3, out)
         self.assertEqual(len({fp["rules-edited"], fp["engine"], fp["engine-changed"], fp["manifest-changed"]}), 4, out)
         self.assertEqual(len({fp["engine"], fp["pair"], fp["shim-changed"], fp["gate-changed"]}), 4, out)
-        self.assertEqual(fp["three"], fp["three-extra"])
+        self.assertNotEqual(fp["three"], fp["three-extra"])
         self.assertEqual(len({fp["engine"], fp["three"], fp["offline"], fp["offline-changed"]}), 4, out)
         self.assertEqual(fp["engine"], fp["series-back"])
         self.assertNotEqual(fp["engine"], fp["series-patch"], out)
@@ -5916,23 +5912,10 @@ Invoke-Git $Wt add -- tools/example
             version=lock["release_version"])
         descriptor["source"].update(repo=qemu["repo"], commit=qemu["commit"])
         release.save(manifest, descriptor)
-        launcher = root / "launcher"
-        apk = root / "com.modavd.applist_2.apk"
-        apk.write_bytes(b"synthetic launcher")
-        self.commit_files(launcher, {
-            "launcher/AndroidManifest.xml": (
-                b'<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.modavd.applist" '
-                b'android:versionCode="2" android:versionName="1.1.0"/>'),
-            "launcher/src/com/modavd/applist/MainActivity.java": b"class MainActivity {}\n",
-            "release/1.1.0.SHA256SUMS.txt": ReleaseChecks.sums_line(apk.name, apk.read_bytes()).encode(),
-        })
-        (fixture / "tools/pubrel/config/launcher.json").write_text(json.dumps({
-            "version": "1.1.0", "version_code": 2, "commit": release.git(launcher, "rev-parse", "HEAD"),
-        }), encoding="utf-8")
-        (fixture / "tools/pubrel/config/components.SHA256SUMS.txt").write_text(
-            ReleaseChecks.sums_line("components/" + apk.name, apk.read_bytes()), encoding="utf-8")
-        (fixture / "tools/pubrel/chain-components.ps1").write_text(
-            "[IO.File]::WriteAllText($env:MODAVD_TEST_COMPONENT_SENTINEL, 'entered components')\n", encoding="utf-8")
+        (fixture / "tools/pubrel/config/components.json").write_bytes(release.pins.PIN_PATH.read_bytes())
+        (fixture / "tools/pubrel/collect-changelog.ps1").write_text(
+            "param([string]$Build, [string]$Version, [string]$Repository, [string]$Python, [string]$ComponentsDir, [string]$ComponentCache)\n"
+            "[IO.File]::WriteAllText($env:MODAVD_TEST_COMPONENT_SENTINEL, 'entered changelog')\n", encoding="utf-8")
         # Blank folders are not tracked: add a small stand-in to keep each patch group present.
         for record in lock["projects"]:
             if "patch_group" in record:
@@ -5945,7 +5928,6 @@ Invoke-Git $Wt add -- tools/example
         ])
         files = {p.relative_to(fixture).as_posix(): p.read_bytes() for p in fixture.rglob("*") if p.is_file()}
         files[".gitignore"] = b"__pycache__/\n"
-        launcher_before=release.git(launcher,"rev-parse","HEAD")
         engine, next_meta = root / "engine.zip", root / "next.json"
         engine.write_bytes(b"unread synthetic engine")
         # This major release reuses the already-built Next engine.
@@ -6000,9 +5982,8 @@ Invoke-Git $Wt add -- tools/example
                 args = (
                     "-Build", "0.53", "-Version", lock["release_version"],
                     "-MajorReason", "fixture major release", "-Repository", str(repo),
-                    "-WorkRoot", str(work), "-ManagerRepo", str(repo), "-ExtrasRepo", str(repo), "-ImeRepo", str(repo),
-                    "-KernelsuRepo", str(repo), "-InstallerApk", str(apk), "-InstallerRepo", str(launcher), "-LauncherRepo", str(launcher), "-LauncherApk", str(apk), "-Python", sys.executable,
-                    "-NoFetch", "-DryRun", "-Until", "components", "-Sdk", str(root), "-NextSrc", str(next_src),
+                    "-WorkRoot", str(work), "-Python", sys.executable,
+                    "-NoFetch", "-DryRun", "-Until", "changelog", "-Sdk", str(root), "-NextSrc", str(next_src),
                     "-NextEngine", str(engine), "-NextEngineManifest", str(next_meta),
                     "-WindowArchive", str(archive), "-WindowManifest", str(manifest), "-WindowSource", str(source))
                 code, out = self.run_script(root, env, exe, *args)
@@ -6011,11 +5992,11 @@ Invoke-Git $Wt add -- tools/example
                 self.assertNotIn(squash("unsafe edited tool ran"), out, out)
                 if mode == "valid-new":
                     self.assertEqual(code, 0, out)
-                    self.assertEqual(sentinel.read_text(encoding="utf-8"), "entered components")
+                    self.assertEqual(sentinel.read_text(encoding="utf-8"), "entered changelog")
                 else:
                     self.assertNotEqual(code, 0, out)
                     self.assertFalse(sentinel.exists())
-                    self.assertNotIn(squash("1. 组件改版本号"), out, out)
+                    self.assertNotIn(squash("1. ModAVD 发版 worktree"), out, out)
                 if mode == "unsynced-resume":
                     self.assertEqual(release.git(wt, "rev-parse", "HEAD"), before)
                     quoted_worktree = "'" + str(wt).replace("'", "''") + "'"
@@ -6040,9 +6021,8 @@ Invoke-Git $Wt add -- tools/example
                     code, resumed = self.run_script(root, env, exe, *args)
                     self.assertEqual(code, 0, resumed)
                     self.assertEqual(release.git(wt, "rev-parse", "HEAD"), merged)
-                    self.assertEqual(sentinel.read_text(encoding="utf-8"), "entered components")
+                    self.assertEqual(sentinel.read_text(encoding="utf-8"), "entered changelog")
                 self.assertEqual(release.git(repo, "rev-parse", "HEAD"), repo_before)
-                self.assertEqual(release.git(launcher, "rev-parse", "HEAD"), launcher_before)
                 if mode == "old-new":
                     self.assertFalse(wt.exists())
                 if mode == "stale-resume":
@@ -6109,7 +6089,7 @@ Invoke-Git $Wt add -- tools/example
         self.assertIn(squash(f"停在「changelog」：{wt} 工作树干净，但 HEAD {withdrawn} 和记录的打包状态不符"), out, out)
         self.assertIn(squash("请先核对 git log 和本轮状态文件"), out, out)
         self.assertNotIn(squash("git checkout HEAD -- manifests incoming"), out, out)
-        self.assertNotIn(squash("5. 打包"), out, out)
+        self.assertNotIn(squash("2. 打包"), out, out)
         self.assertFalse((wt / "tools/pubrel/unexpected-stage").exists())
         self.assertEqual(release.git(wt, "rev-parse", "HEAD"), withdrawn)
         self.assertEqual(release.git(wt, "status", "--porcelain"), "")
@@ -6134,8 +6114,7 @@ Invoke-Git $Wt add -- tools/example
                 "-ExtrasRepo", str(root / "e"), "-ImeRepo", str(root / "i"), "-KernelsuRepo", str(root / "k"),
                 "-InstallerApk", str(root / "ix.apk"), "-InstallerRepo", str(root / "ix")]
         for extra, expect in [
-                (["-NextBridgeSo", str(archive), "-NextGateSo", str(manifest)], "只能和 -NextEngine 一起用"),
-                (["-NextEngine", str(archive), "-NextEngineManifest", str(manifest), "-NextGateSo", str(archive)], "要成对提供"),
+                (["-NextEngine", str(archive)], "要一起给"),
                 (["-NextEngine", str(archive)], "要一起给"),
                 (["-NextEngineManifest", str(manifest)], "要一起给"),
                 (["-NextEngine", str(root / "missing.zip"), "-NextEngineManifest", str(manifest)], "NextEngine 指的文件不存在"),
@@ -6158,16 +6137,14 @@ Invoke-Git $Wt add -- tools/example
         (offline / "kernelsu.ko").write_bytes(NEXT_KSU_BYTES["kernelsu.ko"])
         code, out = self.run_chain(root, env, *base, *extra)
         self.assertNotEqual(code, 0, out)
-        self.assertIn(squash("没有 LauncherApk"), out, out)
         # release.ps1 itself checks the same before it needs the SDK or the manager
         for extra, expect in [
-                (["-NextBridgeSo", str(archive), "-NextGateSo", str(manifest)], "只能和 -NextEngine 一起用"),
-                (["-NextEngine", str(archive), "-NextEngineManifest", str(manifest), "-NextGateSo", str(archive)], "要成对提供"),
+                (["-NextEngine", str(archive)], "要一起给"),
                 (["-NextEngine", str(archive)], "要一起给"),
                 (["-NextEngine", str(root / "missing.zip"), "-NextEngineManifest", str(manifest)], "NextEngine 指的文件不存在"),
                 (["-NextEngine", str(archive), "-NextEngineManifest", str(root / "missing.json")], "NextEngineManifest 指的文件不存在")]:
             code, out = self.run_script(root, env, "release.ps1", "-Build", "0.50", "-Version", "0.50.0",
-                                        "-Sdk", str(root / "sdk"), "-Manager", str(root / "manager.zip"), *extra)
+                                        "-Sdk", str(root / "sdk"), *extra)
             self.assertNotEqual(code, 0, out)
             self.assertIn(squash(expect), out, out)
 

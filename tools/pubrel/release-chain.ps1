@@ -813,7 +813,7 @@ function Invoke-Package {
     $a = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release.ps1'), '-Build', $Build, '-Version', $Version,
         '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-PrivateRules', $PrivateRules, '-Python', $Python) + $componentOptions
     if ($NextOnly) {
-        $a += @('-NextOnly', '-RequirePlannedIncoming', '-NextSharedRuntime', $NextSharedRuntime, '-NextSharedSources', $NextSharedSources, '-Prefetch')
+        $a += @('-NextOnly', '-RequirePlannedIncoming', '-NextSharedRuntime', $NextSharedRuntime, '-NextSharedSources', $NextSharedSources)
     } else { $a += @('-Sdk', $Sdk) }
     if ($previous.inputs -and $previous.inputs['private-rules'] -ne (Sha $PrivateRules)) { $a += '-NoPrivacyCache' }
     if ($MinorReason) { $a += @('-MinorReason', $MinorReason) }

@@ -175,7 +175,7 @@ class Pins(unittest.TestCase):
             folder = cache / name / records[name]["tag"]
             save_file(folder, asset, asset.encode())
             if name == "installerx":
-                save_file(folder, pins.INSTALLER_SOURCE, b"source fixture")
+                save_file(folder, "InstallerX-Revived-26.09-0123456789ab.tar.gz", b"source fixture")
             assets[name] = pins.ensure_assets(cache, name, records[name], offline=True)
         tree = self.root / "package"
         own = {"launcher": {"filename": "com.modavd.applist_4.apk", "version_code": 4},
