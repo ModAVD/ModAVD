@@ -5766,12 +5766,16 @@ if (-not $stage) { throw 'No release Step 4' }
             with self.assertRaisesRegex(ValueError, why):
                 collect("0.41.1", hold=bad)
         self.assertEqual((log.read_bytes(), held.read_bytes()), before)
-        # released with the hold: the next release announces the held file (it was not in the notes), not the others
+        # released with the hold: the next release keeps holding it until --unhold, then announces it (it was not in
+        # the notes), not the others
         git(pub, "tag", "v0.41.1")
         commit(pub, {"x.txt": "x"}, "别的 (#3)")
-        collect("0.41.2")
-        self.assertEqual(release.load(log)[0]["changes"], {"新增": ["加了安装程序 (#2)"]})
-        self.assertEqual(release.load(log)[0]["changes_en"], {"New": ["An installer (#2)"]})
+        said = collect("0.41.2", note=["更新前先关机"], note_en=["Shut down first"])
+        self.assertIn("ModAVD: still held from v0.41.1 (changelog-held.json)", said)
+        self.assertEqual(release.load(held)["v0.41.2"], {"ModAVD": ["a.feat.md"]})
+        collect("0.41.2", unhold=["ModAVD:a.feat.md"])
+        self.assertEqual(release.load(log)[0]["changes"], {"新增": ["加了安装程序 (#2)"], "说明": ["更新前先关机"]})
+        self.assertEqual(release.load(log)[0]["changes_en"], {"New": ["An installer (#2)"], "Notes": ["Shut down first"]})
         # "none" clears this version's hold and keeps the others; no hold left removes the file
         release.save(held, {"v0.41.2": {"ModAVD": ["b.fix.md"]}, "v0.41.1": {"ModAVD": ["a.feat.md"]}})
         collect("0.41.2", hold=["none"])
@@ -5779,6 +5783,70 @@ if (-not $stage) { throw 'No release Step 4' }
         release.save(held, {"v0.41.2": {"ModAVD": ["a.feat.md"]}})
         collect("0.41.2", hold=["none"], note=["更新前先关机"], note_en=["Shut down first"])
         self.assertFalse(held.exists())
+
+    def test_changelog_hold_carries_over(self):
+        """Files the previous release held by hand stay held in the next one until --unhold (0.54.0 -> 0.54.1: the
+        manager's 576-next-keymap-live.fix.md came back); ones it held only automatically (-KeepIncoming) do not."""
+        root = self.folder()
+        pub, mgr, log = root / "pub", root / "mgr", root / "config" / "changelog.json"
+        log.parent.mkdir()
+        held = log.with_name(release.HELD_FILE)
+        keymap = "576-next-keymap-live.fix.md"
+        self.commit_files(pub, {"changelog.d/README.md": b"readme", "changelog.d/keep.feat.md": "保留的\nKept".encode(),
+                                "changelog.d/auto.fix.md": "自动保留的\nAuto".encode()}, "v0.54.0", "上一版 (#1)")
+        self.commit_files(pub, {"changelog.d/new.fix.md": "新修的\nNew fix".encode()}, message="新修 (#2)")
+        self.commit_files(mgr, {"changelog.d/README.md": b"readme", f"changelog.d/{keymap}": "按键映射实时生效\nKeymap live".encode(),
+                                release.MANAGER_VERSION_FILE: b'package buildinfo\n\nvar Version = "0.54.0"\n'},
+                          "v0.54.0", "按键映射 (#520)")
+        self.commit_files(mgr, {"changelog.d/535-probe.fix.md": "联网检测修好了\nProbe fixed".encode(),
+                                release.MANAGER_VERSION_FILE: b'package buildinfo\n\nvar Version = "0.54.1"\n'},
+                          message="联网检测 (#535)")
+        release.git(mgr, "update-ref", "refs/remotes/upstream/release/0.54", "HEAD")
+        release.save(log, [{"version": "v0.54.0", "build": "0.53.0", "min_automas": "5.9.0", "changes": {"修复": ["旧版"]}}])
+        release.save(held, {"v0.54.0": {"ModAVD": ["auto.fix.md", "keep.feat.md"], "ModAVDManager": [keymap],
+                                        release.AUTO_HELD: ["auto.fix.md"]}})
+
+        def collect(**more):
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                release.collect_command(SimpleNamespace(**{"build": "0.53", "version": "0.54.1", "changelog": str(log),
+                                                           "repository": str(pub), "manager_repo": str(mgr),
+                                                           "release_branch": "release/0.54", "note": [], "note_en": [],
+                                                           "min_automas": None, "hold": [], **more}))
+            return printed.getvalue()
+
+        def notes():
+            return sorted(line for lines in release.load(log)[0]["changes"].values() for line in lines)
+
+        said = collect()
+        self.assertIn(f"ModAVDManager: still held from v0.54.0 (changelog-held.json), let go with -Unhold "
+                      f"ModAVDManager:<file>: {keymap}", said)
+        self.assertEqual(release.load(held)["v0.54.1"], {"ModAVD": ["keep.feat.md"], "ModAVDManager": [keymap]})
+        self.assertEqual(notes(), ["新修的 (#2)", "联网检测修好了 (ModAVD/ModAVDManager#535)", "自动保留的 (#1)"])
+        # an explicit -Hold adds to what carries over
+        collect(hold=["ModAVD:new.fix.md"])
+        self.assertEqual(release.load(held)["v0.54.1"], {"ModAVD": ["keep.feat.md", "new.fix.md"], "ModAVDManager": [keymap]})
+        # --unhold announces it and is remembered on a rerun without it
+        collect(unhold=[f"ModAVDManager:{keymap}"])
+        self.assertIn("按键映射实时生效 (ModAVD/ModAVDManager#520)", notes())
+        self.assertEqual(release.load(held)["v0.54.1"], {"ModAVD": ["keep.feat.md", "new.fix.md"],
+                                                         release.UNHELD: [f"ModAVDManager:{keymap}"]})
+        collect()
+        self.assertIn("按键映射实时生效 (ModAVD/ModAVDManager#520)", notes())
+        # an explicit -Hold of the same file wins again
+        collect(hold=[f"ModAVDManager:{keymap}"])
+        self.assertEqual(release.load(held)["v0.54.1"], {"ModAVD": ["keep.feat.md"], "ModAVDManager": [keymap]})
+        before = (log.read_bytes(), held.read_bytes())
+        for bad, why in [(dict(unhold=["ModAVD:new.fix.md"]), "not held"),
+                         (dict(hold=["ModAVD:new.fix.md"], unhold=["ModAVD:new.fix.md"]), "both held and unheld"),
+                         (dict(unhold=["new.fix.md"]), "--unhold takes")]:
+            with self.assertRaisesRegex(ValueError, why):
+                collect(**bad)
+        self.assertEqual((log.read_bytes(), held.read_bytes()), before)
+        # "none" holds nothing, carried-over files included
+        collect(hold=["none"])
+        self.assertNotIn("v0.54.1", release.load(held))
+        self.assertEqual(len(notes()), 5)
 
     def test_keep_incoming_pr(self):
         drag, socket = "windows-keymap-sequence-drag", "windows-socket-inheritance"

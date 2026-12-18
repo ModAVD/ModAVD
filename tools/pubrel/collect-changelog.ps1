@@ -28,9 +28,14 @@ param(
     # Only for this collection: minimum installed ModAVD version and whether classic instances block the update
     [ValidateNotNullOrEmpty()][string]$MinUpdater,
     [switch]$NextOnly,
-    # changelog.d files this release holds back, <repository>:<file name> (ModAVDManager:262-installer.feat.md); written
-    # to config\changelog-held.json for this version, kept on a rerun without -Hold; 'none' clears (ModAVD#354)
+    # changelog.d files this release holds back, <repository>:<file name> (ModAVDManager:262-installer.feat.md), several
+    # as an array or comma-separated (pwsh -File passes `-Hold a,b` as one string); written to config\changelog-held.json
+    # for this version, kept on a rerun without -Hold; 'none' holds nothing, not even what carries over (ModAVD#354).
+    # Files the previous release held by hand and still has not announced stay held without being named again.
     [string[]]$Hold = @(),
+    # files the previous release held (carried over by default) that this release announces after all, <repository>:<file
+    # name>, array or comma-separated; remembered for this version, so a rerun without -Unhold keeps announcing them
+    [string[]]$Unhold = @(),
     [switch]$NoNextBridge, # hold the unshipped new-engine bridge fragment through the normal Hold mechanism
     [string]$Python,
     [string]$MinorReason = '',
@@ -69,7 +74,8 @@ if ($MinAutoMas) { $arguments += @('--min-automas', $MinAutoMas) }
 if ($MinUpdater) { $arguments += @('--min-updater', $MinUpdater) }
 if ($NextOnly) { $arguments += '--next-only' }
 if ($NoNextBridge) { $arguments += '--no-next-bridge' }
-foreach ($item in $Hold) { $arguments += @('--hold', $item) }
+foreach ($item in @($Hold | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { $arguments += @('--hold', $item) }
+foreach ($item in @($Unhold | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { $arguments += @('--unhold', $item) }
 foreach ($topic in ($KeepIncoming -split ',')) {
     if ($topic.Trim()) { $arguments += @('--keep-incoming', $topic.Trim()) }
 }
