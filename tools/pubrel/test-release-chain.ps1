@@ -65,7 +65,7 @@ try {
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
-$wanted = @('Invoke-Components', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
+$wanted = @('Get-ReleaseVersionLine', 'Invoke-Components', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
     'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
@@ -74,6 +74,13 @@ foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Lan
     . ([scriptblock]::Create($f.Extent.Text))
 }
 foreach ($name in $wanted) { if (-not (Get-Command $name -ErrorAction SilentlyContinue)) { throw "Could not extract $name from release-chain.ps1" } }
+
+Check ((Get-ReleaseVersionLine '0.54.0') -ceq '0.54') 'release branch: 0.54.0 keeps the old release line'
+Check ((Get-ReleaseVersionLine '1.0.0') -ceq '1.0') 'release branch: 1.0.0 uses the new major'
+Check ((Get-ReleaseVersionLine '1.0.4') -ceq '1.0') 'release branch: a 1.x repack stays on its release line'
+foreach ($bad in '1.0', '01.0.0', '1.00.0', '1.0.0-rc') {
+    Check-Throws { Get-ReleaseVersionLine $bad } 'X\.Y\.Z' "release branch: rejects $bad"
+}
 
 # ---- 发版链里的辅助函数：真的 git 版本，输出/stub 版本
 function Ok([string]$m) { Write-Host "   ok  $m" }

@@ -201,7 +201,7 @@ MANIFEST_MAS30 = REPO / "manifests/manifest-mas30.xml"
 # on them; a project this manifest lists must be there.
 WINDOW_MANIFEST = REPO / "manifests/window.xml"
 # Window-only builds (build-sdk.ps1 -WindowOnly) keep the classic engine of an earlier SDK and record their own patch
-# groups window/<qemu|gfxstream|crashpad>/<version>, replayed into the source repositories on window/release/<0.N>
+# groups window/<qemu|gfxstream|crashpad>/<version>, replayed into the source repositories on window/release/<X>.<Y>
 # with the tag window-v<version>.
 WINDOW_PREFIX = "window/"
 # SHA-256 of the AGPL-3.0 full text with LF line endings (the LICENSE file of AUTO-MAS, 34,523 bytes): the package's
@@ -2488,7 +2488,7 @@ ENGINE_NEXT = "engine-next"
 ENGINE_MARKER = "modavd-engine.json"
 ENGINE_MARKER_FILES = ("emulator.exe", "bin/qemu-system-x86_64.exe")
 # The public repositories of the new engine's source: the patched goldfish (full source of a release on
-# its release/<version> branch) and QEMU 11 (on next/release/<0.N>, tag next-v<version>).
+# its release/<version> branch) and QEMU 11 (on next/release/<X>.<Y>, tag next-v<version>).
 # Named here once (SOURCES.txt and the release notes both use them).
 NEXT_ENGINE_SOURCE_REPO = "ModAVD/ModAVDGoldfish"
 NEXT_ENGINE_QEMU_REPO = "ModAVD/ModAVDQemu"
@@ -2501,14 +2501,15 @@ NEXT_UPSTREAM_REQUIRED = ("qemu", "gfxstream")
 
 
 def next_engine_branch(version):
-    """The ModAVDQemu branch holding QEMU 11 for a release: next/release/<0.N> (the version's first two parts)."""
-    return "next/release/0." + str(version).split(".")[1]
+    """The ModAVDQemu branch holding QEMU 11 for a release: next/release/<X>.<Y> (the version's first two parts)."""
+    return "next/" + next_engine_goldfish_branch(version)
 
 
 def next_engine_goldfish_branch(version):
-    """The ModAVDGoldfish branch holding the patched goldfish for a release: release/<0.N>, the same name the classic
+    """The ModAVDGoldfish branch holding the patched goldfish for a release: release/<X>.<Y>, the same name the classic
     source repositories use (the version's first two parts, not the whole version)."""
-    return "release/0." + str(version).split(".")[1]
+    major, minor, _ = checks.version_key(f"v{version}")
+    return f"release/{major}.{minor}"
 
 
 def next_engine_tag(version):
@@ -4144,7 +4145,7 @@ def merge_window_version(lines, window, classic, wdirs, columns):
         at = next((i for i, line in enumerate(lines) if line.startswith(NEXT_ENGINE_HEADING)), len(lines))
         block = [WINDOW_HEADING, "",
                  "0.54 起经典引擎本体不再重编，沿用 0.53.0 的 SDK，每版只重编窗口程序 fishtank.exe（`tools/build/build-sdk.ps1 "
-                 "-WindowOnly`）。窗口自己的补丁组在 `window/<仓库>/<版本>`，回放进源码仓库的 `window/release/<0.N>` 分支和 "
+                 "-WindowOnly`）。窗口自己的补丁组在 `window/<仓库>/<版本>`，回放进源码仓库的 `window/release/<X>.<Y>` 分支和 "
                  "`window-v<版本>` 标签；这一版没动的仓库沿用经典目录。",
                  "", "| 窗口版本 | " + " | ".join(columns) + " | fishtank.exe SHA-256 |",
                  "| --- | " + " | ".join("---" for _ in columns) + " | --- |", row, ""]

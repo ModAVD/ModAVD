@@ -2,7 +2,7 @@
 
   verify-release  .github/workflows/verify-release.yml: the (draft) release's downloaded assets against
                   release/<version>.SHA256SUMS.txt on the release commit, the release notes against release/<version>.md,
-                  the release commit on release/0.<N>, and the release PR's merge commit having the same tree as the
+                  the release commit on release/<X>.<Y>, and the release PR's merge commit having the same tree as the
                   head its body names on the Reviewed-Head line.
   close-issues    .github/workflows/close-released-issues.yml: after a release is published, go through
                   release/<version>.issues.json on the tagged commit; for every issue whose fixing PRs are in this
@@ -27,8 +27,7 @@ import urllib.parse
 import urllib.request
 
 OWNER = "ModAVD"
-VERSION_RE = re.compile(r"0\.([1-9][0-9]*)\.(0|[1-9][0-9]*)")
-COMPONENT_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 # a fixing PR: "<repository>#<number>", or "<repository>@<commit>" when the commit itself is to be checked
 PR_RE = re.compile(r"(ModAVD[A-Za-z0-9]*)(?:#([1-9][0-9]*)|@([0-9a-f]{7,40}))")
@@ -184,10 +183,10 @@ def load_issues(data, version=None):
             not isinstance(v, str) or not TAG_VERSION_RE.fullmatch(v) for v in components.values()):
         raise ValueError(f"issues.json components must map some of {', '.join(COMPONENT_REPOS.values())} to a version: {components!r}")
     if not isinstance(data["version"], str) or not VERSION_RE.fullmatch(data["version"]):
-        raise ValueError(f"issues.json version is not 0.N.P: {data['version']!r}")
+        raise ValueError(f"issues.json version is not X.Y.Z: {data['version']!r}")
     if version is not None and data["version"] != version:
         raise ValueError(f"issues.json is for {data['version']}, not {version}")
-    if not isinstance(data["manager"], str) or not COMPONENT_VERSION_RE.fullmatch(data["manager"]):
+    if not isinstance(data["manager"], str) or not VERSION_RE.fullmatch(data["manager"]):
         raise ValueError(f"issues.json manager is not X.Y.Z: {data['manager']!r}")
     if not isinstance(data["issues"], list):
         raise ValueError("issues.json issues must be a list")
@@ -385,7 +384,7 @@ def close_issues(gh, repo, tag, dry_run=False):
     """Returns (exit code, summary lines)."""
     m = re.fullmatch(r"v(" + VERSION_RE.pattern + r")", tag or "")
     if not m:
-        return 1, [f"tag 不是 v0.N.P：{tag!r}"]
+        return 1, [f"tag 不是 vX.Y.Z：{tag!r}"]
     version = m.group(1)
     release = gh.release_by_tag(repo, tag)
     if not release or release.get("draft"):
@@ -451,8 +450,8 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset):
     sums_asset: the bytes of the downloaded SHA256SUMS.txt asset (None if there was none)."""
     m = VERSION_RE.fullmatch(version or "")
     if not m:
-        return [f"版本号不是 0.N.P：{version!r}"], []
-    tag, branch = f"v{version}", f"release/0.{m.group(1)}"
+        return [f"版本号不是 X.Y.Z：{version!r}"], []
+    tag, branch = f"v{version}", f"release/{m[1]}.{m[2]}"
     main_zip, src_zip, sums_name = f"ModAVD-{version}-win-x64.zip", f"ModAVD-{version}-sources.zip", "SHA256SUMS.txt"
     problems, info = [], []
     if release.get("tag_name") != tag:

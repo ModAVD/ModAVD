@@ -53,6 +53,15 @@ class ReleaseChecks(unittest.TestCase):
         finally:
             privacy.use_rules(previous)
 
+    def test_next_source_release_branches_accept_major(self):
+        for version, line in (("0.54.0", "0.54"), ("1.0.0", "1.0"), ("1.12.3", "1.12")):
+            with self.subTest(version=version):
+                self.assertEqual(release.next_engine_branch(version), f"next/release/{line}")
+                self.assertEqual(release.next_engine_goldfish_branch(version), f"release/{line}")
+        for bad in ("1.0", "01.0.0", "1.00.0", "1.0.0-rc", "1.0.0\n"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                release.next_engine_branch(bad)
+
     def test_goldfish_hunks_keep_blank_context(self):
         # git am accepts a missing space on an empty context line (goldfish 0010).
         # Check the diff, not mail headers or the optional format-patch signature.
