@@ -1,0 +1,478 @@
+From 546e24460c9417d387142802a8bd085dd9a3cbd5 Mon Sep 17 00:00:00 2001
+From: ModAVD <modavd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:59:54 +0100
+Subject: [PATCH] virtio-balloon: move Windows free-page trimming out of BQL
+
+Keep the existing per-GiB summary visible in the launcher log without changing its global log level.
+---
+ hw/virtio/virtio-balloon.c         | 295 +++++++++++++++++++++++++++--
+ include/hw/virtio/virtio-balloon.h |   2 +
+ include/system/memory.h            |   6 +
+ system/physmem.c                   |  18 ++
+ 4 files changed, 300 insertions(+), 21 deletions(-)
+
+diff --git a/hw/virtio/virtio-balloon.c b/hw/virtio/virtio-balloon.c
+index c7fd8989..7e092ff3 100644
+--- a/hw/virtio/virtio-balloon.c
++++ b/hw/virtio/virtio-balloon.c
+@@ -18,6 +18,9 @@
+ #include "qemu/module.h"
+ #include "qemu/timer.h"
+ #include "qemu/madvise.h"
++#ifdef _WIN32
++#include "qemu/main-loop.h"
++#endif
+ #include "hw/virtio/virtio.h"
+ #include "hw/mem/pc-dimm.h"
+ #include "hw/core/qdev-properties.h"
+@@ -339,37 +342,219 @@ static void balloon_stats_set_poll_interval(Object *obj, Visitor *v,
+ }
+ 
+ #ifdef _WIN32
+-static void balloon_report_win32(VirtIOBalloon *dev, RAMBlock *rb,
+-                                 void *addr, size_t size)
+-{
+-    VirtIODevice *vdev = VIRTIO_DEVICE(dev);
+-    uint64_t before = dev->win32_reported_bytes;
+-    bool preserve;
++typedef struct Win32BalloonRange {
++    void *addr;
++    size_t size;
++} Win32BalloonRange;
+ 
++typedef struct Win32BalloonReport {
++    VirtQueueElement *elem;
++    unsigned nranges;
++    bool preserve;
++    uint64_t bytes, discard_ns;
++    Win32BalloonRange ranges[];
++} Win32BalloonReport;
++
++typedef struct Win32BalloonReporter {
++    VirtIOBalloon *dev;
++    Win32BalloonReport *pending;
++    QemuSemaphore work;
++    QemuEvent done;
++    QemuThread thread;
++    QEMUBH *complete;
++    MemoryListener memory;
++    bool exiting;
++} Win32BalloonReporter;
++
++static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq);
++
++static bool balloon_win32_valid(VirtIODevice *vdev, const RAMBlock *rb,
++                                const void *addr, size_t size)
++{
+     /* Only anonymous private RAM allocated by QEMU, not caller-owned RAM. */
+-    if (!virtio_vdev_has_feature(vdev, VIRTIO_BALLOON_F_REPORTING) ||
+-        rb->fd != -1 || rb->guest_memfd != -1 ||
+-        (rb->flags & ~(RAM_MIGRATABLE | RAM_RESIZEABLE)) ||
+-        !size || !QEMU_PTR_IS_ALIGNED(addr, qemu_ram_pagesize(rb))) {
++    return virtio_vdev_has_feature(vdev, VIRTIO_BALLOON_F_REPORTING) &&
++           rb->fd == -1 && rb->guest_memfd == -1 &&
++           !(rb->flags & ~(RAM_MIGRATABLE | RAM_RESIZEABLE)) &&
++           size && QEMU_PTR_IS_ALIGNED(addr, qemu_ram_pagesize(rb));
++}
++
++static void balloon_win32_trim(Win32BalloonReport *job)
++{
++    int64_t start;
++
++    /*
++     * Do not change inhibitor semantics: a disable waits for the current
++     * discard rather than failing or permitting a new discard to overlap it.
++     * The worker never needs BQL, and releases this guard before completion.
++     */
++    if (!ram_block_win32_discard_begin()) {
+         return;
+     }
++    start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    for (unsigned i = 0; i < job->nranges; i++) {
++        Win32BalloonRange *r = &job->ranges[i];
+ 
+-    /* Even a negotiated poison value of zero must survive the report. */
+-    preserve = virtio_vdev_has_feature(vdev, VIRTIO_BALLOON_F_PAGE_POISON);
+-    if (!qemu_win32_trim_reported_pages(addr, size, preserve)) {
++        if (qemu_win32_trim_reported_pages(r->addr, r->size, job->preserve)) {
++            job->bytes += r->size;
++        }
++    }
++    job->discard_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start;
++    ram_block_win32_discard_end();
++}
++
++static void balloon_win32_account(VirtIOBalloon *dev, Win32BalloonReport *job)
++{
++    uint64_t before = dev->win32_reported_bytes;
++
++    dev->win32_report_ns += job->discard_ns;
++    dev->win32_report_max_ns = MAX(dev->win32_report_max_ns, job->discard_ns);
++    if (!job->bytes) {
+         return;
+     }
+ 
++    /* Count accepted reports, not savings. Keep the launcher marker. */
++    dev->win32_reported_bytes += job->bytes;
++    if (!before || (before >> 30) != (dev->win32_reported_bytes >> 30)) {
++        /* Goldfish filters INFO by default; the launcher captures stderr. */
++        fprintf(stderr, "modavd:win32-balloon-report-v1: %" PRIu64
++                " bytes reported (%s), discard cumulative=%" PRIu64
++                " ms, longest batch=%" PRIu64 " ms\n",
++                dev->win32_reported_bytes,
++                job->preserve ? "preserve" : "discard",
++                dev->win32_report_ns / SCALE_MS,
++                dev->win32_report_max_ns / SCALE_MS);
++    }
++}
++
++static void *balloon_win32_worker(void *opaque)
++{
++    Win32BalloonReporter *worker = opaque;
++
++    for (;;) {
++        qemu_sem_wait(&worker->work);
++        if (worker->exiting) {
++            break;
++        }
++
++        balloon_win32_trim(worker->pending);
++        /*
++         * Schedule before publishing done: reset drains and cancels this
++         * exact BH without racing a subsequent schedule from the worker.
++         */
++        qemu_bh_schedule(worker->complete);
++        qemu_event_set(&worker->done);
++    }
++    return NULL;
++}
++
++static void balloon_win32_drain(VirtIOBalloon *dev, bool push)
++{
++    Win32BalloonReporter *worker = dev->win32_reporter;
++    Win32BalloonReport *job;
++
++    if (!worker || !worker->pending) {
++        return;
++    }
++    assert(bql_locked());
+     /*
+-     * Keep this capability marker in the binary for the launcher. Count
+-     * accepted reports, not savings: the guest may report a page again.
++     * This also handles guest-initiated status/queue reset on the vCPU
++     * holding BQL. Wait only for the worker (never for a BQL callback).
++     * Keep the element and all its mapped MemoryRegions alive until then.
+      */
+-    dev->win32_reported_bytes += size;
+-    if (!before || (before >> 30) != (dev->win32_reported_bytes >> 30)) {
+-        info_report("modavd:win32-balloon-report-v1: %" PRIu64
+-                    " bytes reported (%s)", dev->win32_reported_bytes,
+-                    preserve ? "preserve" : "discard");
++    qemu_event_wait(&worker->done);
++    qemu_bh_cancel(worker->complete);
++    job = worker->pending;
++    worker->pending = NULL;
++    balloon_win32_account(dev, job);
++    if (push) {
++        virtqueue_push(dev->reporting_vq, job->elem, 0);
++        virtio_notify(VIRTIO_DEVICE(dev), dev->reporting_vq);
++    } else {
++        /* Detach before the core clears the queue's in-use count. */
++        virtqueue_detach_element(dev->reporting_vq, job->elem, 0);
+     }
++    g_free(job->elem);
++    g_free(job);
++}
++
++static void balloon_win32_complete(void *opaque)
++{
++    Win32BalloonReporter *worker = opaque;
++    VirtIOBalloon *dev = worker->dev;
++    VirtIODevice *vdev = VIRTIO_DEVICE(dev);
++
++    balloon_win32_drain(dev, true);
++    if (vdev->vm_running && (vdev->status & VIRTIO_CONFIG_S_DRIVER_OK)) {
++        virtio_balloon_handle_report(vdev, dev->reporting_vq);
++    }
++}
++
++static void balloon_win32_memory_begin(MemoryListener *listener)
++{
++    Win32BalloonReporter *worker =
++        container_of(listener, Win32BalloonReporter, memory);
++
++    /* Finish before publishing any address-space topology update. */
++    balloon_win32_drain(worker->dev, true);
++}
++
++static bool balloon_win32_log_start(MemoryListener *listener, Error **errp)
++{
++    balloon_win32_memory_begin(listener);
++    return true;
++}
++
++static void balloon_win32_init(VirtIOBalloon *dev)
++{
++    Win32BalloonReporter *worker = g_new0(Win32BalloonReporter, 1);
++
++    dev->win32_reporter = worker;
++    worker->dev = dev;
++    qemu_event_init(&worker->done, false);
++    qemu_sem_init(&worker->work, 0);
++    worker->complete = aio_bh_new_guarded(qemu_get_aio_context(),
++                                          balloon_win32_complete, worker,
++                                          &DEVICE(dev)->mem_reentrancy_guard);
++    worker->memory.priority = MEMORY_LISTENER_PRIORITY_MIN;
++    worker->memory.begin = balloon_win32_memory_begin;
++    worker->memory.log_global_start = balloon_win32_log_start;
++    memory_listener_register(&worker->memory, &address_space_memory);
++    qemu_thread_create(&worker->thread, "balloon-report", balloon_win32_worker,
++                       worker, QEMU_THREAD_JOINABLE);
++}
++
++static void balloon_win32_uninit(VirtIOBalloon *dev)
++{
++    Win32BalloonReporter *worker = dev->win32_reporter;
++
++    if (!worker) {
++        return;
++    }
++    balloon_win32_drain(dev, false);
++    memory_listener_unregister(&worker->memory);
++    worker->exiting = true;
++    qemu_sem_post(&worker->work);
++    qemu_thread_join(&worker->thread);
++    qemu_bh_delete(worker->complete);
++    qemu_sem_destroy(&worker->work);
++    qemu_event_destroy(&worker->done);
++    dev->win32_reporter = NULL;
++    g_free(worker);
++}
++
++static void balloon_win32_queue_reset(VirtIODevice *vdev, uint32_t index)
++{
++    VirtIOBalloon *dev = VIRTIO_BALLOON(vdev);
++
++    if (dev->reporting_vq && index == virtio_get_queue_index(dev->reporting_vq)) {
++        balloon_win32_drain(dev, false);
++    }
++}
++
++static int balloon_win32_pre_save(void *opaque)
++{
++    balloon_win32_drain(VIRTIO_BALLOON(opaque), true);
++    return 0;
+ }
+ #endif
+ 
+@@ -377,9 +562,21 @@ static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
+ {
+     VirtIOBalloon *dev = VIRTIO_BALLOON(vdev);
+     VirtQueueElement *elem;
++#ifdef _WIN32
++    Win32BalloonReporter *worker = dev->win32_reporter;
++
++    if (worker->pending) {
++        return;
++    }
++#endif
+ 
+     while ((elem = virtqueue_pop(vq, sizeof(VirtQueueElement)))) {
+         unsigned int i;
++#ifdef _WIN32
++        g_autofree Win32BalloonReport *job = NULL;
++        bool async = !global_dirty_tracking && vdev->vm_running &&
++                     (vdev->status & VIRTIO_CONFIG_S_DRIVER_OK);
++#endif
+ 
+         /*
+          * Do not discard if another device or process needs these pages,
+@@ -390,6 +587,12 @@ static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
+             goto skip_element;
+         }
+ 
++#ifdef _WIN32
++        job = g_malloc0(sizeof(*job) + elem->in_num * sizeof(job->ranges[0]));
++        job->elem = elem;
++        /* Even a negotiated poison value of zero must survive the report. */
++        job->preserve = virtio_vdev_has_feature(vdev, VIRTIO_BALLOON_F_PAGE_POISON);
++#endif
+         for (i = 0; i < elem->in_num; i++) {
+             void *addr = elem->in_sg[i].iov_base;
+             size_t size = elem->in_sg[i].iov_len;
+@@ -424,12 +627,32 @@ static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
+             }
+ 
+ #ifdef _WIN32
+-            balloon_report_win32(dev, rb, addr, size);
++            if (balloon_win32_valid(vdev, rb, addr, size)) {
++                /*
++                 * A DMA mapping pins the region, but does not prevent an
++                 * in-place resize. Keep resizable RAM on the original BQL path.
++                 */
++                async = async && !(rb->flags & RAM_RESIZEABLE);
++                job->ranges[job->nranges++] = (Win32BalloonRange) { addr, size };
++            }
+ #else
+             ram_block_discard_range(rb, ram_offset, size);
+ #endif
+         }
+ 
++#ifdef _WIN32
++        if (job->nranges) {
++            if (async) {
++                qemu_event_reset(&worker->done);
++                worker->pending = g_steal_pointer(&job);
++                qemu_sem_post(&worker->work);
++                return;
++            }
++            balloon_win32_trim(job);
++            balloon_win32_account(dev, job);
++        }
++#endif
++
+ skip_element:
+         virtqueue_push(vq, elem, 0);
+         virtio_notify(vdev, vq);
+@@ -811,6 +1034,14 @@ static void virtio_balloon_set_config(VirtIODevice *vdev,
+         qapi_event_send_balloon_change(vm_ram_size -
+                         ((ram_addr_t) dev->actual << VIRTIO_BALLOON_PFN_SHIFT));
+     }
++#ifdef _WIN32
++    uint32_t poison = virtio_balloon_page_poison_support(dev) ?
++                      le32_to_cpu(config.poison_val) : 0;
++
++    if (poison != dev->poison_val) {
++        balloon_win32_drain(dev, true);
++    }
++#endif
+     dev->poison_val = 0;
+     if (virtio_balloon_page_poison_support(dev)) {
+         dev->poison_val = le32_to_cpu(config.poison_val);
+@@ -943,6 +1174,9 @@ static void virtio_balloon_device_realize(DeviceState *dev, Error **errp)
+     if (virtio_has_feature(s->host_features, VIRTIO_BALLOON_F_REPORTING)) {
+         s->reporting_vq = virtio_add_queue(vdev, 32,
+                                            virtio_balloon_handle_report);
++#ifdef _WIN32
++        balloon_win32_init(s);
++#endif
+     }
+ 
+     reset_stats(s);
+@@ -955,6 +1189,9 @@ static void virtio_balloon_device_unrealize(DeviceState *dev)
+     VirtIODevice *vdev = VIRTIO_DEVICE(dev);
+     VirtIOBalloon *s = VIRTIO_BALLOON(dev);
+ 
++#ifdef _WIN32
++    balloon_win32_uninit(s);
++#endif
+     qemu_unregister_resettable(OBJECT(dev));
+     if (s->free_page_bh) {
+         qemu_bh_delete(s->free_page_bh);
+@@ -980,6 +1217,9 @@ static void virtio_balloon_device_unrealize(DeviceState *dev)
+ static void virtio_balloon_device_reset(VirtIODevice *vdev)
+ {
+     VirtIOBalloon *s = VIRTIO_BALLOON(vdev);
++#ifdef _WIN32
++    balloon_win32_drain(s, false);
++#endif
+ 
+     if (virtio_balloon_free_page_support(s)) {
+         virtio_balloon_free_page_stop(s);
+@@ -997,6 +1237,13 @@ static void virtio_balloon_device_reset(VirtIODevice *vdev)
+ static int virtio_balloon_set_status(VirtIODevice *vdev, uint8_t status)
+ {
+     VirtIOBalloon *s = VIRTIO_BALLOON(vdev);
++#ifdef _WIN32
++    if (!(status & VIRTIO_CONFIG_S_DRIVER_OK)) {
++        balloon_win32_drain(s, false);
++    } else if (!vdev->vm_running) {
++        balloon_win32_drain(s, true);
++    }
++#endif
+ 
+     if (!s->stats_vq_elem && vdev->vm_running &&
+         (status & VIRTIO_CONFIG_S_DRIVER_OK) && virtqueue_rewind(s->svq, 1)) {
+@@ -1070,6 +1317,9 @@ static const VMStateDescription vmstate_virtio_balloon = {
+     .name = "virtio-balloon",
+     .minimum_version_id = 1,
+     .version_id = 1,
++#ifdef _WIN32
++    .pre_save = balloon_win32_pre_save,
++#endif
+     .fields = (const VMStateField[]) {
+         VMSTATE_VIRTIO_DEVICE,
+         VMSTATE_END_OF_LIST()
+@@ -1105,6 +1355,9 @@ static void virtio_balloon_class_init(ObjectClass *klass, const void *data)
+     vdc->realize = virtio_balloon_device_realize;
+     vdc->unrealize = virtio_balloon_device_unrealize;
+     vdc->reset = virtio_balloon_device_reset;
++#ifdef _WIN32
++    vdc->queue_reset = balloon_win32_queue_reset;
++#endif
+     vdc->get_config = virtio_balloon_get_config;
+     vdc->set_config = virtio_balloon_set_config;
+     vdc->get_features = virtio_balloon_get_features;
+diff --git a/include/hw/virtio/virtio-balloon.h b/include/hw/virtio/virtio-balloon.h
+index 2f4bf01b..b4704edb 100644
+--- a/include/hw/virtio/virtio-balloon.h
++++ b/include/hw/virtio/virtio-balloon.h
+@@ -72,7 +72,9 @@ struct VirtIOBalloon {
+ 
+     uint32_t poison_val;
+ #ifdef _WIN32
++    struct Win32BalloonReporter *win32_reporter;
+     uint64_t win32_reported_bytes; /* Host diagnostics, not migrated. */
++    uint64_t win32_report_ns, win32_report_max_ns;
+ #endif
+ 
+     /* State of the resettable container */
+diff --git a/include/system/memory.h b/include/system/memory.h
+index b13d236d..e82b69ec 100644
+--- a/include/system/memory.h
++++ b/include/system/memory.h
+@@ -3056,6 +3056,12 @@ int ram_block_coordinated_discard_require(bool state);
+  */
+ bool ram_block_discard_is_disabled(void);
+ 
++#ifdef _WIN32
++/* Guard an asynchronous uncoordinated Win32 discard against new inhibitors. */
++bool ram_block_win32_discard_begin(void);
++void ram_block_win32_discard_end(void);
++#endif
++
+ /*
+  * Test if any discarding of memory in ram blocks is required to work reliably.
+  */
+diff --git a/system/physmem.c b/system/physmem.c
+index 33bce652..70f4d615 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -4395,6 +4395,24 @@ int ram_block_coordinated_discard_require(bool state)
+     return ret;
+ }
+ 
++#ifdef _WIN32
++bool ram_block_win32_discard_begin(void)
++{
++    ram_block_discard_disable_mutex_lock();
++    if (ram_block_discard_disabled_cnt ||
++        ram_block_uncoordinated_discard_disabled_cnt) {
++        ram_block_discard_disable_mutex_unlock();
++        return false;
++    }
++    return true;
++}
++
++void ram_block_win32_discard_end(void)
++{
++    ram_block_discard_disable_mutex_unlock();
++}
++#endif
++
+ bool ram_block_discard_is_disabled(void)
+ {
+     return qatomic_read(&ram_block_discard_disabled_cnt) ||
+-- 
+2.54.0.windows.1
+
