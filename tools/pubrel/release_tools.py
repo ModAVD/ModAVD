@@ -31,8 +31,15 @@ import checks
 from launcher_compat import check_launcher_constants
 # Python -I deliberately omits the script directory.
 sys.path.insert(0, str(HERE))
-import next_source_closure as next_sources
 IDENTITY = checks.MAINTAINER
+
+
+def next_source_support():
+    # Window-only and Classic tools do not need the Next source helper.
+    import next_source_closure
+    return next_source_closure
+
+
 # Public version X.Y.Z. Up to 0.40 it was 0.<N>.<P> from the build mas<N> (P: repack count); since then the version is
 # given on its own (--version, release.ps1 -Version) and the build is only recorded next to it ("build" in the manifest
 # and the machine line). Without --version the old rule still applies: mas30 and mas32 were published as
@@ -1317,7 +1324,7 @@ def preflight(args):
                                        Path(repo) / "patches/series.json" if repo else None)
         if getattr(args, "verify_next_source_offer", False):
             _, lock = next_source_inputs(args.baseline, engine_info)
-            next_sources.check_firmware_zip(next_engine, lock)
+            next_source_support().check_firmware_zip(next_engine, lock)
     # Once a release shipped the new engine every later one must carry it, or the incremental update deletes it.
     check_next_engine_carried(getattr(args, "repository", None), version, bool(next_engine))
     upstream = sdk_upstream(args.sdk)
@@ -3480,6 +3487,7 @@ def next_distribution_notices(dest):
     engine = dest / "sdk/emulator" / ENGINE_NEXT
     if not (engine / ENGINE_MARKER_FILES[1]).is_file():
         return "", []
+    next_sources = next_source_support()
     lock = next_sources.load_lock()
     firmware = lock["components"]["firmware"]
     offer = "https://github.com/ModAVD/ModAVD/blob/main/tools/pubrel/NEXT-SOURCE-OFFER.md"
@@ -4733,6 +4741,7 @@ def bundle(args):
     name = "ModAVD-" + data["version"] + "-sources"
     source = out / "source"
     if engine := data.get("engine_next"):
+        next_sources = next_source_support()
         lock = next_sources.load_lock()
         next_sources.check_engine_base(lock, engine)
         check_staged_next_firmware(out, data["version"], lock)
@@ -5071,6 +5080,7 @@ def cached_privacy_scan(privacy, files, allowlist, cache_path, write_only=False)
 
 
 def next_source_inputs(baseline, engine):
+    next_sources = next_source_support()
     lock = next_sources.load_lock()
     next_sources.check_engine_base(lock, engine)
     if not baseline:
@@ -5091,7 +5101,7 @@ def release_preflight(args):
 def check_staged_next_firmware(out, version, lock):
     qemu = out / "release" / package_name(version) / "sdk/emulator/engine-next/share/qemu"
     no_links(qemu)
-    next_sources.check_firmware(qemu, lock)
+    next_source_support().check_firmware(qemu, lock)
 
 
 def release_sources(args):
@@ -5103,6 +5113,7 @@ def release_sources(args):
     if not engine:
         sources(args)
         return
+    next_sources = next_source_support()
     src, lock = next_source_inputs(args.baseline, engine)
     check_staged_next_firmware(out, data["version"], lock)
     sources(args)

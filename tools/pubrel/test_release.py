@@ -23,6 +23,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 sys.path.insert(0, str(HERE))
 import checks
+import next_source_closure as next_sources
 import privacy
 import release_tools as release
 
@@ -237,7 +238,7 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn("./engine-next/share/qemu/efi-virtio.rom", text)
         self.assertNotIn("vgabios-virtio.bin", text)
         notice = (engine / "notice.md").read_text(encoding="utf-8")
-        for name, pinned in release.next_sources.load_lock()["notice_licenses"].items():
+        for name, pinned in next_sources.load_lock()["notice_licenses"].items():
             self.assertIn("../../../LICENSES/" + name, notice)
             self.assertEqual(release.sha(license_root / name), pinned["sha256"])
         self.assertIn("Original license notices", notice)
@@ -6239,7 +6240,7 @@ class NextSourceClosureChecks(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name)
         self.baseline = self.work / "baseline"
-        self.src = self.baseline / release.next_sources.BASELINE_DIR
+        self.src = self.baseline / next_sources.BASELINE_DIR
         self.src.mkdir(parents=True)
         self.out = self.work / "out"
         (self.out / "logs").mkdir(parents=True)
@@ -6306,7 +6307,7 @@ class NextSourceClosureChecks(unittest.TestCase):
                 tar.addfile(member, io.BytesIO(body))
 
     def test_next_source_x264_same_api_passes_without_exact_prebuilt_revision(self):
-        with mock.patch.object(release.next_sources, "load_lock", return_value=self.lock):
+        with mock.patch.object(next_sources, "load_lock", return_value=self.lock):
             src, _ = release.next_source_inputs(self.baseline, self.engine)
             self.assertEqual(src, self.src)
         with mock.patch.object(release, "preflight") as preflight:
@@ -6316,7 +6317,7 @@ class NextSourceClosureChecks(unittest.TestCase):
             preflight.assert_called_once_with(args)
 
     def test_next_source_x264_requires_real_matching_archive_and_api(self):
-        with mock.patch.object(release.next_sources, "load_lock", return_value=self.lock):
+        with mock.patch.object(next_sources, "load_lock", return_value=self.lock):
             original = self.x264.read_bytes()
             self.x264.unlink()
             with self.assertRaisesRegex(ValueError, "missing or changed pinned file"):
@@ -6345,14 +6346,14 @@ class NextSourceClosureChecks(unittest.TestCase):
         for engine_zip, version in ((old, "0.53.0"), (new, "0.54.0")):
             info = dict(self.engine, artifact={"sha256": release.sha(engine_zip)}, version=version,
                         series=[{"repo": "third_party/qemu", "tree": "d" * 40}])
-            with mock.patch.object(release.next_sources, "load_lock", return_value=self.lock):
+            with mock.patch.object(next_sources, "load_lock", return_value=self.lock):
                 _, lock = release.next_source_inputs(self.baseline, info)
-                release.next_sources.check_firmware_zip(engine_zip, lock)
+                next_sources.check_firmware_zip(engine_zip, lock)
         changed = build_zip("changed-rom", bytes([stock[0] ^ 1]) + stock[1:])
         with self.assertRaisesRegex(ValueError, "changed firmware bios.bin.*update next-source-lock"):
-            release.next_sources.check_firmware_zip(changed, self.lock)
+            next_sources.check_firmware_zip(changed, self.lock)
         with self.assertRaisesRegex(ValueError, "unregistered AOSP Goldfish base.*update next-source-lock"):
-            release.next_sources.check_engine_base(self.lock, dict(self.engine, base_commit="f" * 40))
+            next_sources.check_engine_base(self.lock, dict(self.engine, base_commit="f" * 40))
 
     def test_next_source_is_shared_by_dual_and_next_only(self):
         for next_only in (False, True):
@@ -6365,15 +6366,15 @@ class NextSourceClosureChecks(unittest.TestCase):
 
                 def baseline(_args):
                     dest.mkdir()
-                    previous = release.next_sources.describe(self.lock, dict(self.engine, artifact={"sha256": "z" * 64}))
+                    previous = next_sources.describe(self.lock, dict(self.engine, artifact={"sha256": "z" * 64}))
                     (dest / "SOURCES.txt").write_text("Own source\n" + previous, encoding="utf-8")
                     release.save(self.out / "logs/source-assets.json", [])
 
-                with (mock.patch.object(release.next_sources, "load_lock", return_value=self.lock),
+                with (mock.patch.object(next_sources, "load_lock", return_value=self.lock),
                       mock.patch.object(release, "sources", side_effect=baseline) as stage):
                     release.release_sources(self.args)
                     stage.assert_called_once()
-                    self.assertEqual(release.load(dest / release.next_sources.LOCK_NAME), self.lock)
+                    self.assertEqual(release.load(dest / next_sources.LOCK_NAME), self.lock)
                     text = (dest / "SOURCES.txt").read_text(encoding="utf-8")
                     self.assertIn("Own source", text)
                     self.assertNotIn("z" * 64, text)
@@ -6381,7 +6382,7 @@ class NextSourceClosureChecks(unittest.TestCase):
                     self.assertIn("https://example.invalid/optional-release", text)
                     self.assertIn("https://example.org/7zip.tar.gz", text)
                     self.assertEqual({p.name for p in dest.iterdir()}, set(self.lock["assets"]) |
-                                     {"SOURCES.txt", release.next_sources.LOCK_NAME})
+                                     {"SOURCES.txt", next_sources.LOCK_NAME})
                     # Post-stage byte drift must fail before an archive is written.
                     (dest / self.x264.name).write_bytes(b"edited fixture")
                     with self.assertRaisesRegex(ValueError, "missing or changed pinned file"):
@@ -6391,7 +6392,7 @@ class NextSourceClosureChecks(unittest.TestCase):
     def test_next_source_rejects_unknown_base_bad_source_and_incomplete_roms_before_stage(self):
         def attempt(snapshot_engine, pattern):
             release.save(self.out / "snapshot.json", {"version": self.version, "engine_next": snapshot_engine})
-            with (mock.patch.object(release.next_sources, "load_lock", return_value=self.lock),
+            with (mock.patch.object(next_sources, "load_lock", return_value=self.lock),
                   mock.patch.object(release, "sources") as stage):
                 with self.assertRaisesRegex(ValueError, pattern):
                     release.release_sources(self.args)
