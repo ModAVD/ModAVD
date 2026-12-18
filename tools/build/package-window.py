@@ -1,8 +1,8 @@
 """Package the *entire* independently installed Fishtank component for E33.
 
 This producer creates the transport ZIP and schema-1 runtime manifest. It
-does not authorize distribution: pubrel separately requires registration of
-the complete corresponding source. The checkout lock identifies build inputs,
+does not authorize distribution: pubrel separately validates the registered
+window sources against its release baseline. The checkout lock identifies build inputs,
 including prebuilt repositories; it is not a substitute for their source.
 """
 import argparse

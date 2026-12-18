@@ -124,8 +124,8 @@ inputs must contain window-specific `NOTICE.txt`, `NOTICE.csv` and the full `LGP
 together with applicable third-party texts. It writes a ZIP plus schema-1 JSON with the archive and per-file SHA-256
 and size; the ZIP carries the 53-project **build-input** lock. Missing, extra or unsafe files stop packaging.
 
-**Not a release input yet.** The fixed Qt prebuilt import and the public Qt source references are not proof of all
-exact corresponding source used by that upstream binary build. A foreign binary distribution, a copy of Classic's
-NOTICES, or the input lock alone cannot close that gap. `SOURCES.txt` and `modavd-src` are unchanged, and the
-release chain and assembler still reject `-WindowArchive` / `-WindowManifest` until the exact release source
-registration is completed. No Classic engine or current updater change is part of this step.
+The formal release baseline must contain the same eight official Qt 6.5.3 tarballs as 0.53.0 with the same
+published hashes, and the archive's 53-project lock must match the registered public sources. The source ZIP carries
+the lock and a `SOURCES.txt` section. This is the existing source-package convention, not verification of the
+original Qt Windows CI inputs. Keep local test fixtures out of releases and use reviewed window-specific notices
+for release builds. No Classic engine or updater behavior changes.

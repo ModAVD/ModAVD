@@ -35,6 +35,42 @@ WORK = None
 TEST_RULES = {"rules": {"realname": {"pattern": "Qwerzy|Plonkett", "prefixes": ["Qwerzy", "Plonkett"]}}}
 
 
+def synthetic_window_source_baseline(root):
+    """Only the tiny Qt payload bytes/checksum authorities are stand-ins.
+
+    Run the unmodified stage-0 CLI and validator from a private fixture tree.
+    The real 53-project public lock, official manifest and patch tree claims
+    are copied as-is; nothing looks up a source, boots or publishes.
+    """
+    fixture, baseline = root / "tool", root / "baseline"
+    for name in ("tools/local.ps1", "tools/pubrel/release-chain.ps1", "tools/pubrel/release_tools.py",
+                 "tools/pubrel/config/source-projects.txt",
+                 "scripts/checks.py", "scripts/privacy.py", "scripts/launcher_compat.py", "manifests/window.xml", "patches/BASE.md",
+                 "patches/series.json", "tools/build/window-source-lock.json"):
+        target = fixture / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(release.REPO / name, target)
+    for group in release.WINDOW_PATCH_GROUPS.values():
+        (fixture / "patches" / group).mkdir(parents=True)
+    (baseline / "source").mkdir(parents=True)
+    (fixture / "tools/pubrel/config").mkdir(exist_ok=True)
+    (fixture / "release").mkdir()
+    frozen = {}
+    for module in release.WINDOW_QT_MODULES:
+        name = f"{module}-everywhere-src-6.5.3.tar.xz"
+        path = baseline / "source" / name
+        path.write_bytes(("local synthetic source fixture: " + name).encode())
+        frozen[name] = release.sha(path)
+    sources = baseline / "source/SOURCES.txt"
+    sources.write_text("Synthetic source inventory\n", encoding="utf8")
+    frozen[sources.name] = release.sha(sources)
+    sums = "".join(f"{value}  {name}\n" for name, value in sorted(frozen.items()))
+    for path in (baseline / "SHA256SUMS-sources.txt", fixture / "release/0.53.0.sources.SHA256SUMS.txt",
+                 fixture / "tools/pubrel/config/mas30.SHA256SUMS.txt"):
+        path.write_text(sums, encoding="utf-8")
+    return fixture, baseline
+
+
 class ReleaseChecks(unittest.TestCase):
     def folder(self):
         p = WORK / self._testMethodName
@@ -1114,14 +1150,12 @@ class ReleaseChecks(unittest.TestCase):
              self.assertRaisesRegex(ValueError, "encrypted entry"):
             release.checked_window_archive(archive, manifest, "0.50.0")
 
-    def test_independent_window_manager_and_source_checks_fail_closed(self):
+    def test_independent_window_manager_ancestor_checks_fail_closed(self):
         own = {"manager": {"repo": "fixture", "commit": "c" * 40}}
         with mock.patch.object(release, "git", return_value="") as git_call:
             release.require_window_manager(own)
             git_call.assert_called_once_with("fixture", "merge-base", "--is-ancestor",
                                              release.WINDOW_LAYOUT_MANAGER, "c" * 40)
-            with self.assertRaisesRegex(ValueError, "not registered in SOURCES / modavd-src"):
-                release.require_window_release_sources(own)
         with mock.patch.object(release, "git", side_effect=RuntimeError("not an ancestor")), \
              self.assertRaisesRegex(ValueError, "Manager containing ModAVDManager#491"):
             release.require_window_manager(own)
@@ -1144,6 +1178,82 @@ class ReleaseChecks(unittest.TestCase):
         manifest = root / "window-runtime.json"
         release.save(manifest, descriptor)
         return archive, manifest, descriptor
+
+    def test_independent_window_source_cli_requires_all_assets_and_exact_lock(self):
+        root = self.folder()
+        fixture, baseline = synthetic_window_source_baseline(root)
+        lock = release.load(release.WINDOW_SOURCE_LOCK)
+        qemu = next(p for p in lock["projects"] if p["path"] == "external/qemu")
+        cli = [sys.executable, "-B", "-I", "-X", "utf8", str(fixture / "tools/pubrel/release_tools.py"),
+               "window-source-check", "--baseline", str(baseline)]
+
+        def run(wanted_lock=lock, source_commit=qemu["commit"]):
+            archive, manifest, descriptor = self.standalone_window_fixture(
+                root, lambda items: {**items, release.WINDOW_SOURCE_MEMBER: json.dumps(wanted_lock).encode()})
+            descriptor["source"].update(repo=qemu["repo"], commit=source_commit)
+            release.save(manifest, descriptor)
+            return subprocess.run(cli + ["--window-archive", str(archive), "--window-manifest", str(manifest)],
+                                  text=True, encoding="utf-8", capture_output=True, check=False)
+
+        p = run()
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "registered"), p.stderr)
+        edited = json.loads(json.dumps(lock))
+        edited["projects"][-1]["commit"] = "1" * 40
+        p = run(edited)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("archive source lock differs", p.stderr)
+        p = run(source_commit="1" * 40)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("source repo/commit differs", p.stderr)
+        target = baseline / "source/qtwebengine-everywhere-src-6.5.3.tar.xz"
+        valid = target.read_bytes()
+        target.unlink()
+        for restore in (False, True):
+            if restore:
+                target.write_bytes(valid + b"altered")
+            p = run()
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn(f"Qt source is missing or differs from the registered hash: {target.name}", p.stderr)
+        target.write_bytes(valid)
+        # A forged local inventory is not an alternative authority.
+        inventory = baseline / "SHA256SUMS-sources.txt"
+        inventory.write_text(inventory.read_text().replace(release.sha(target), "1" * 64), encoding="utf-8")
+        p = run()
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("differs from frozen mas30 reference", p.stderr)
+
+
+    def test_independent_window_sources_keeps_verified_qt_assets_and_lock(self):
+        root = self.folder()
+        fixture, baseline = synthetic_window_source_baseline(root)
+        out = root / "output"
+        out.mkdir()
+        (out / "logs").mkdir()
+        with mock.patch.multiple(release, REPO=fixture, HERE=fixture / "tools/pubrel",
+                                WINDOW_SOURCES_BASELINE=fixture / "release/0.53.0.sources.SHA256SUMS.txt",
+                                WINDOW_SOURCE_LOCK=fixture / "tools/build/window-source-lock.json",
+                                WINDOW_MANIFEST=fixture / "manifests/window.xml"):
+            registration = release.window_registration(baseline)
+            snapshot = {"build": "mas30", "version": "0.54.0", "series": [], "window_runtime": {"archive": "fixture"},
+                        "window_sources": registration}
+            release.save(out / "snapshot.json", snapshot)
+            release.sources(SimpleNamespace(output=out, baseline=baseline, min_free_gb=0))
+            src = out / "source"
+            self.assertEqual(release.load(src / "window-source-lock.json"), registration["lock"])
+            described = (src / "SOURCES.txt").read_text(encoding="utf-8")
+            self.assertIn("Independent Fishtank window", described)
+            for name, digest in registration["qt_6_5_3"].items():
+                self.assertIn(f"{digest}  {name}", described)
+                self.assertEqual(release.sha(src / name), digest)
+            self.assertIn("patches/qemu/0.53.0/", described)
+            self.assertIn("not a reconstruction", described)
+            different = root / "wrong-snapshot"
+            different.mkdir()
+            release.save(different / "snapshot.json", {**snapshot, "window_sources": None})
+            with self.assertRaisesRegex(ValueError, "differs from the assembled package"):
+                release.sources(SimpleNamespace(output=different, baseline=baseline, min_free_gb=0))
+            self.assertFalse((different / "source").exists())
+
 
     def test_independent_window_dual_sdk_and_next_only_manifest(self):
         root = self.folder()
@@ -5590,48 +5700,59 @@ Invoke-Git $Wt add -- tools/example
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_stops_unregistered_window_before_release_side_effects(self):
         root = self.folder()
+        fixture, baseline = synthetic_window_source_baseline(root)
+        script = fixture / "tools/pubrel/release-chain.ps1"
         fake = root / "bin"
         fake.mkdir()
-        # No test invocation can reach Git or GitHub. Detect an attempt even if it ignores the exit code.
         for name in ("git", "gh"):
             (fake / (name + ".cmd")).write_text(
                 f'@echo off\necho called>"%~dp0{name}.called"\nexit /b 91\n', encoding="ascii")
-        env = {**self.chain_env(root), "PATH": str(fake) + os.pathsep + os.environ["PATH"], "GIT_ALLOW_PROTOCOL": "file"}
-        engine, engine_manifest, archive, manifest = [root / n for n in ("engine.zip", "engine.json", "window.zip", "window.json")]
-        for path in (engine, engine_manifest, archive, manifest):
-            path.write_bytes(b"synthetic input; preflight must not read it")
-        inputs = {p: p.read_bytes() for p in (engine, engine_manifest, archive, manifest)}
+        env = {**self.chain_env(root, f"Baseline = '{baseline}'\n"), "PATH": str(fake) + os.pathsep + os.environ["PATH"],
+               "GIT_ALLOW_PROTOCOL": "file"}
+        lock = release.load(release.WINDOW_SOURCE_LOCK)
+        qemu = next(p for p in lock["projects"] if p["path"] == "external/qemu")
+        archive, manifest, descriptor = ReleaseChecks().standalone_window_fixture(
+            root, lambda items: {**items, release.WINDOW_SOURCE_MEMBER: json.dumps(lock).encode()}, version="0.54.0")
+        descriptor["source"].update(repo=qemu["repo"], commit=qemu["commit"])
+        release.save(manifest, descriptor)
+        inputs = {p: p.read_bytes() for p in (archive, manifest)}
         work = root / "work"
-        base = ["-Build", "0.54", "-WorkRoot", str(work), "-Python", sys.executable,
-                "-NextEngine", str(engine), "-NextEngineManifest", str(engine_manifest)]
-        # Run the actual mutating-mode CLI in a scratch-only environment, as well as dry run and either lone option.
-        for extra in [
-                ["-WindowArchive", str(archive), "-WindowManifest", str(manifest)],
-                ["-WindowArchive", str(archive), "-WindowManifest", str(manifest), "-DryRun"],
-                ["-WindowArchive", str(archive)], ["-WindowManifest", str(manifest)],
-                ["-WindowArchive", ""],
+        base = ["-Build", "0.54", "-WorkRoot", str(work), "-Python", sys.executable, "-Repository", str(fixture)]
+        pair = ["-WindowArchive", str(archive), "-WindowManifest", str(manifest)]
+        code, out = self.run_script(root, env, script, *base, *pair)
+        # Registry passed; stop at the next unrelated, intentionally unsatisfied configuration key.
+        self.assertNotEqual(code, 0, out)
+        self.assertIn(squash("No ManagerRepo"), out, out)
+        self.assertFalse(work.exists())
+        self.assertFalse(list(fake.glob("*.called")))
+        target = baseline / "source/qtwebengine-everywhere-src-6.5.3.tar.xz"
+        target.unlink()
+        for extra, error in [
+                (pair, target.name), (pair + ["-DryRun"], target.name),
+                (["-WindowArchive", str(archive)], "go together"), (["-WindowManifest", str(manifest)], "go together"),
+                (["-WindowArchive", ""], "go together"),
         ]:
             with self.subTest(extra=extra):
-                code, out = self.run_chain(root, env, *base, *extra)
+                code, out = self.run_script(root, env, script, *base, *extra)
                 self.assertNotEqual(code, 0, out)
                 self.assertIn(squash("停在「preflight」"), out, out)
-                self.assertIn(squash("Independent window source is not registered in SOURCES / modavd-src"), out, out)
+                self.assertIn(squash(error), out, out)
                 self.assertNotIn(squash("1. 组件"), out, out)
                 self.assertFalse(work.exists())
                 self.assertFalse(list(fake.glob("*.called")))
                 self.assertEqual({p: p.read_bytes() for p in inputs}, inputs)
 
-        # A saved run must also stop without changing its state or creating a worktree/logs.
         work.mkdir()
         state = work / "chain-state.json"
         previous = b'{"version":"0.54.0","stages":{"package":{"at":"saved"}}}'
         state.write_bytes(previous)
-        code, out = self.run_chain(root, env, *base, "-WindowArchive", str(archive), "-WindowManifest", str(manifest))
+        code, out = self.run_script(root, env, script, *base, *pair)
         self.assertNotEqual(code, 0, out)
-        self.assertIn(squash("Independent window source is not registered in SOURCES / modavd-src"), out, out)
+        self.assertIn(squash(target.name), out, out)
         self.assertEqual(list(work.iterdir()), [state])
         self.assertEqual(state.read_bytes(), previous)
         self.assertFalse(list(fake.glob("*.called")))
+
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_dry_run_stops_at_the_launcher_before_anything_else(self):

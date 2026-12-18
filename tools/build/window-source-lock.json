@@ -46,7 +46,9 @@
     {
       "path": "external/crashpad",
       "repo": "https://github.com/ModAVD/ModAVDCrashpad",
-      "commit": "048e02250ad89bad0a11d3c5d16702556f2aaf51"
+      "commit": "048e02250ad89bad0a11d3c5d16702556f2aaf51",
+      "patch_group": "crashpad/module-version22",
+      "tree": "0a3c056231f5257034514ae8d83192de388351f0"
     },
     {
       "path": "external/curl",
@@ -151,7 +153,9 @@
     {
       "path": "external/qemu",
       "repo": "https://github.com/ModAVD/ModAVDQemu",
-      "commit": "60c5ff63766a552b507545c9d2fd7dc3918144b5"
+      "commit": "60c5ff63766a552b507545c9d2fd7dc3918144b5",
+      "patch_group": "qemu/0.53.0",
+      "tree": "84626d9af25f9937b5d7cb6c623648e15f28e5e7"
     },
     {
       "path": "external/rapidjson",
@@ -201,7 +205,9 @@
     {
       "path": "hardware/google/gfxstream",
       "repo": "https://github.com/ModAVD/ModAVDGfxstream",
-      "commit": "f9217a1b39a29a5e2779dea2fde13252608d6b12"
+      "commit": "f9217a1b39a29a5e2779dea2fde13252608d6b12",
+      "patch_group": "gfxstream/0.53.0",
+      "tree": "074ec6c70a22e779f5af8e76e6b7d497e2c13fc3"
     },
     {
       "path": "prebuilts/android-emulator-build/common",
