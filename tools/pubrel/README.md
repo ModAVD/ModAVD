@@ -368,17 +368,21 @@ pwsh -NoProfile -File tools/pubrel/test-release-chain.ps1
 -WindowManifest，并仍传现有的 -NextEngine/-NextEngineManifest 和完整经典 SDK。
 不传窗口参数时沿用旧路径；不能同时使用 -WindowOnly 的 SDK 快照。组包后的双引擎都留在
 sdk/emulator，独立窗口在 window/，不再额外放一份旧的根目录 fishtank.exe。随包管理器必须含 #491。
-传独立归档时发布链默认挑完整经典 SDK，不挑 -w SDK。正式预检与组包暂拒收独立归档：
-其确切对应源码尚未登记进 SOURCES / modavd-src。由生产者接入配套源码和许可；
-不要跳过门槛，也不能把归档自述的提交当作源码证明。实际发放前仍需核升级路线。
+传独立归档时发布链默认挑完整经典 SDK，不挑 -w SDK。发布链第 0 步、预检和组包用已有发版基准核源码登记：
+八份 Qt 6.5.3 官方模块源码需对上 0.53.0 公开校验和及冻结的基准校验和；归档内的
+LICENSES/window-source-lock.json 及 QEMU 提交须对上仓库钉好的 53 项清单和登记的补丁树（patches/BASE.md）。
+源码 ZIP 带锁表和 SOURCES.txt 的独立窗口段落，附 [ModAVD 官方 Qt 源码镜像和校验表](https://github.com/ModAVD/ModAVDQt/releases/tag/v6.5.3)及 Qt Project 上游地址。
+沿用 0.53.0 源码包做法，不声称还原 Google 当时 CI 的
+确切输入。缺项或内容改变就停止；实际发放前仍需核升级路线。
 
 生产者输入 ZIP 的根就是窗口运行时，不能带顶级目录前缀或目录条目。配套 JSON 的 schema=1、
 kind=standalone-window、platform=win-x64，version 必须等于目标发版版本（无 v 前缀）。
 archive 和 files 每条都写 size（字节）与小写 sha256，files 的键为 ZIP 内相对文件路径。
 source 记 repo（HTTPS 源码仓库）、commit（完整提交）、toolchain 和 protocol。
-必需的窗口闭包见 sdk-inventory-optional.csv 的 standalone-window 组；保留 Qt、WebEngine、
-地图相关组件、SwiftShader 和运行时资源，并提供 LICENSES/NOTICE.txt、LICENSES/NOTICE.csv 和完整许可正文。
-归档不带其他引擎、旧窗口 EXE 或顶层以外的 fishtank；独立输入历史重用策略与真实闭包复核留给后续步骤。
+发版核 tools/build/window-runtime-files.txt 的完整运行闭包，使用约定的 Windows 大小写；不只是
+sdk-inventory-optional.csv 的管理器下限。只允许在 LICENSES/ 里另加许可文本和登记的锁表；须提供窗口专用
+NOTICE.txt、NOTICE.csv、LGPL-3.0 / GPL-3.0 和 QEMU GPL-2.0 全文。
+归档不带其他引擎、旧窗口 EXE 或顶层以外的 fishtank；用 tools/build/README.md 的独立生产者，不用经典 SDK 文件代替。
 
 组包以整包哈希、逐文件大小和原始 SHA 反查，暂存通过后才移到目标目录。
 外层 schema 1 的 window.file、size、sha256 仍仅标识 EXE，输入归档的出处保留于窗口目录的

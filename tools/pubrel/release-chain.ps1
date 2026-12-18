@@ -105,7 +105,7 @@ $IssueNumbers = @($IssueNumbers | ForEach-Object { $_ -split ',' } | Where-Objec
 $SkipExtrasAsset = @($SkipExtrasAsset | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 function Stop-Chain([string]$m) { throw "停在「$script:CurrentStage」：$m`n处理完再跑同一条命令，做过的会跳过。" }
-# 第 0 步先挡还不能发版的独立窗口：不算版本、不读归档、不创建工作目录，也不查询或修改远端。
+# 第 0 步先读独立窗口归档与源码基准核登记。不推算版本、不创建工作目录、不查询或修改远端。
 $script:CurrentStage = 'preflight'
 function Resolve-ReleasePython([string]$configured) {
     if (-not $configured) { $configured = $env:MODAVD_PYTHON }
@@ -117,7 +117,13 @@ function Resolve-ReleasePython([string]$configured) {
 if ($PSBoundParameters.ContainsKey('WindowArchive') -or $PSBoundParameters.ContainsKey('WindowManifest')) {
     try { $Python = Resolve-ReleasePython $Python }
     catch { Stop-Chain $_.Exception.Message }
-    $registration = (& $Python -B -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') window-source-check 2>&1) -join [Environment]::NewLine
+    if (-not $WindowArchive -or -not $WindowManifest) { Stop-Chain '-WindowArchive and -WindowManifest go together' }
+    try { $WindowBaseline = Use-Local Baseline $null '-Baseline' -Optional }
+    catch { Stop-Chain $_.Exception.Message }
+    $sourceArgs = @('window-source-check', '--window-archive', $WindowArchive, '--window-manifest', $WindowManifest)
+    if ($WindowBaseline) { $sourceArgs += @('--baseline', $WindowBaseline) }
+    if ($Version) { $sourceArgs += @('--version', $Version) }
+    $registration = (& $Python -B -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') @sourceArgs 2>&1) -join [Environment]::NewLine
     if ($LASTEXITCODE) { Stop-Chain $registration }
     if ($registration.Trim() -cne 'registered') { Stop-Chain 'Cannot confirm independent window source registration' }
 }

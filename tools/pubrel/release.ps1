@@ -291,7 +291,7 @@ Run-Python @('own', '--output', $out, '--build', $Build)
 $common = @('--output', $out)
 Step 1 '组装 release 目录并写清单（管理器取它的 Release 包，随包脚本取 ModAVD 的 package/）' {
     Run-Python (@('assemble') + $tagArgs + $common + $texts + $public + @('--build', $Build, '--sdk', $Sdk, '--snapshot', $Snapshot,
-        '--package', $Package, '--apk', $Apk) + $componentArgs + $engineArgs)
+        '--package', $Package, '--apk', $Apk, '--baseline', $Baseline) + $componentArgs + $engineArgs)
 }
 # 主包带平台（以后可能有 linux-x64），源码包不带；和 release_tools.py 的 PLATFORM 一致
 $name = "ModAVD-$version-win-x64"

@@ -352,6 +352,52 @@ def check_window_paths(names):
         raise ValueError("Window archive has a file/directory conflict")
 
 
+def window_runtime_files(*, canonical=True):
+    """Exact reviewed Fishtank closure, with Windows names used on the wire.
+
+    The raw CMake install spells three MSVC names in lowercase. The producer
+    accepts those raw names before staging; consumers require canonical names.
+    """
+    path = Path(__file__).resolve().parents[1] / "tools/build/window-runtime-files.txt"
+    listed = path.read_text(encoding="utf-8").splitlines()
+    check_window_paths(listed)
+    if not listed or any(n.casefold().startswith("licenses/") for n in listed):
+        raise ValueError("Window runtime inventory must be nonempty and separate from the licence files")
+    spelling = {n.casefold(): n for n in WINDOW_REQUIRED}
+    names = {spelling.get(n.casefold(), n) for n in listed}
+    if (WINDOW_REQUIRED - {"LICENSES/NOTICE.txt", "LICENSES/NOTICE.csv"}) - names:
+        raise ValueError("Window runtime inventory disagrees with the required window files")
+    return names if canonical else set(listed)
+
+
+def check_window_inventory(names):
+    required = window_runtime_files()
+    files = set(names)
+    if missing := required - files:
+        raise ValueError(f"Window manifest missing runtime inventory files: {sorted(missing)}")
+    extra = files - required
+    if invalid := {n for n in extra if not n.startswith("LICENSES/") or
+                   (n != "LICENSES/window-source-lock.json" and not n.endswith((".txt", ".csv", ".md")))}:
+        raise ValueError(f"Window manifest has files outside the runtime inventory and licence texts: {sorted(invalid)}")
+
+
+def check_window_license_text(stream):
+    """LICENSES/ is a text exception, not an alternate binary payload directory."""
+    import codecs
+    decode = codecs.getincrementaldecoder("utf-8-sig")()
+    controls = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f]")
+    try:
+        while chunk := stream.read(64 * 1024):
+            if controls.search(decode.decode(chunk)):
+                raise ValueError("Window LICENSES member is not plain text")
+        decode.decode(b"", final=True)
+    except UnicodeError as exc:
+        raise ValueError("Window LICENSES member is not UTF-8 text") from exc
+
+
+WINDOW_FULL_LICENSES = frozenset({"LICENSES/GPL-2.0.txt", "LICENSES/GPL-3.0.txt", "LICENSES/LGPL-3.0.txt"})
+
+
 def check_window_descriptor(data, version):
     if (not isinstance(data, dict) or set(data) != {"schema", "kind", "platform", "version", "archive", "source", "files"}
             or type(data["schema"]) is not int or data["schema"] != 1
@@ -376,8 +422,9 @@ def check_window_descriptor(data, version):
     check_window_paths(files)
     if missing := WINDOW_REQUIRED - files.keys():
         raise ValueError(f"Window manifest missing required files: {sorted(missing)}")
-    if not any(n.startswith("LICENSES/") and n not in WINDOW_REQUIRED for n in files):
-        raise ValueError("Window manifest missing full license text")
+    check_window_inventory(files)
+    if missing := WINDOW_FULL_LICENSES - files.keys():
+        raise ValueError(f"Window manifest missing full license text: {sorted(missing)}")
     return files
 
 
@@ -401,6 +448,10 @@ def check_standalone_window(tree, data, files):
     expected = check_window_descriptor(descriptor, data["version"].removeprefix("v"))
     if standalone != {**{WINDOW_PREFIX + n: r for n, r in expected.items()}, manifest: standalone[manifest]}:
         raise ValueError("Independent window package contents differ from its verified runtime manifest")
+    for name in expected:
+        if name.startswith("LICENSES/"):
+            with (tree / WINDOW_PREFIX / name).open("rb") as stream:
+                check_window_license_text(stream)
     # Same shared files the Manager requires on an explicitly Next-only input.
     shared = ("qemu-img.exe", "resources/modavd/modavd-prefetch")
     core = ("engine-next/emulator.exe", "engine-next/emulator-check.exe",
