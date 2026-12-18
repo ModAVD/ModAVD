@@ -139,6 +139,8 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 仓库在基准提交上时新开一个 `modavd-next-` 开头的分支再 `git am --keep-cr`；已经在回放后的树上时，核过基准是祖先且提交数一致才沿用。工作区不干净或停在别的提交上
 都直接停下，不动你的改动。
 
+可选的 `next/gfxstream/<目录>` 对应 `hardware/google/gfxstream`。声明该组时，构建清单在 `upstream` 记公开基线，在 `groups` 记实际回放的 HEAD 和树；没有该组时照旧。
+
 ## 常见问题
 
 - **Bazel 把缓存写到系统盘。** 一定要带 `--output_user_root`。脚本把它指到 `<OutputRoot>\bazel-user-root`，

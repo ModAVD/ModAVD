@@ -60,7 +60,7 @@ param(
     # local replay of the three source repositories (local config SrcRoot)
     [string]$SrcRoot,
     # the new engine's build source tree (local config NextSrc): goldfish under hardware\generic\goldfish, QEMU 11 under third_party\qemu;
-    # with -NextEngine the goldfish\ and qemu11\ replay repositories are under SrcRoot
+    # with -NextEngine the goldfish\ and qemu11\ replay repositories are under SrcRoot (gfxstream-next\ only for a declared Next gfxstream series)
     [string]$NextSrc,
     # collect-changelog.ps1; -Hold and -Unhold take several <repository>:<file name> (an array or comma-separated) and are
     # handed over as one comma-joined argument (pwsh -File binds only the first of separate ones)
@@ -1473,8 +1473,8 @@ function Invoke-ReplayWindow {
 function Invoke-ReplayNextGoldfish {
     $series = @(Get-Content -LiteralPath (Join-Path $Output 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json)
     $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
-    # next/qemu/* 由 Invoke-ReplayNextQemu 回放；这里只管 goldfish，别的 next/ 组发版链不认识就停
-    $other = @($series | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) -and -not "$($_.dir)".StartsWith('next/qemu/', [StringComparison]::Ordinal) -and $_.repo -ne 'hardware/generic/goldfish' })
+    # QEMU / gfxstream 由 Invoke-ReplayNextDependency 分别回放。
+    $other = @($series | Where-Object { "$($_.dir)" -clike 'next/*' -and "$($_.dir)" -cnotlike 'next/qemu/*' -and "$($_.dir)" -cnotlike 'next/gfxstream/*' -and $_.repo -ne 'hardware/generic/goldfish' })
     if ($other) { Stop-Chain "这些 next/ 组不是 goldfish，发版链不知道怎么回放：$((@($other | ForEach-Object dir)) -join '、')" }
     $groups = @($series | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) -and $_.repo -eq 'hardware/generic/goldfish' })
     if (-not $groups.Count) { Stop-Chain "$Output\patches\series.json 里没有 next/ 组" }
@@ -1546,40 +1546,57 @@ function Invoke-ReplayNextGoldfish {
     $sources
 }
 
-# QEMU 11：先核公开基线，有 next/qemu 组时回放（上一版有同一目录就从上一版的头接着打，否则从基线），逐提交与构建源码核树后再更新分支和标签。
+# Next 依赖：先核公开基线，逐提交核对构建树后再更新分支和标签。
 function Invoke-ReplayNextQemu([bool]$FirstNext) {
-    $r = Join-Path $SrcRoot 'qemu11'
-    if (-not (Test-Path -LiteralPath $r -PathType Container)) { Stop-Chain "没有 $r：SrcRoot 下要放没有 remote 的完整克隆 qemu11\" }
+    Invoke-ReplayNextDependency $FirstNext 'qemu' 'third_party/qemu' 'qemu11' 'ModAVD/ModAVDQemu' 'QEMU 11'
+}
+
+function Invoke-ReplayNextSources([bool]$FirstNext) {
+    @(Invoke-ReplayNextGoldfish) + @(Invoke-ReplayNextQemu $FirstNext) + @(Invoke-ReplayNextGfxstream $FirstNext)
+}
+
+function Invoke-ReplayNextGfxstream([bool]$FirstNext) {
+    Invoke-ReplayNextDependency $FirstNext 'gfxstream' 'hardware/google/gfxstream' 'gfxstream-next' 'ModAVD/ModAVDGfxstream' 'gfxstream' -Optional
+}
+
+function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string]$SourcePath, [string]$Name, [string]$PublishRepo, [string]$DisplayName, [switch]$Optional) {
+    $prefix = "next/$Project"
+    $declared = Get-Content -LiteralPath (Join-Path $Wt 'patches/series.json') -Raw -Encoding utf8 | ConvertFrom-Json
+    $groups = @($declared | Where-Object { $_.dir -clike "$prefix/*" })
+    $bm = if ($NextEngineManifest) { Get-Content -LiteralPath $NextEngineManifest -Raw -Encoding utf8 | ConvertFrom-Json }
+    $built = @($bm.groups | Where-Object { $_.repo -ceq $SourcePath })
+    if ($groups.Count -gt 1) { Stop-Chain "发现多个 $prefix 补丁组" }
+    if ($built.Count -ne $groups.Count) { Stop-Chain "构建清单和 series.json 的 $DisplayName 补丁组数对不上" }
+    if ($Optional -and -not $groups.Count) { return }
+
+    $r = Join-Path $SrcRoot $Name
+    if (-not (Test-Path -LiteralPath $r -PathType Container)) { Stop-Chain "没有 $r：SrcRoot 下要放没有 remote 的完整克隆 $Name" }
     if (@(& $GitExe -C $r remote).Count) { Stop-Chain "$r 有 remote：SrcRoot 只放没有 remote 的本地回放仓库" }
     if ("$(Invoke-Git $r rev-parse --is-shallow-repository)".Trim() -ne 'false') { Stop-Chain "$r 是浅克隆：回放要完整的克隆" }
     if (Invoke-Git $r status --porcelain --untracked-files=no) { Stop-Chain "$r 有没提交的改动" }
     $snap = Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json
-    $bm = if ($NextEngineManifest) { Get-Content -LiteralPath $NextEngineManifest -Raw -Encoding utf8 | ConvertFrom-Json }
-    $q = @($snap.engine_next.upstream | Where-Object name -eq 'qemu')
-    if (-not $q.Count -and $bm) { $q = @($bm.upstream | Where-Object name -eq 'qemu') }
-    if ($q.Count -ne 1 -or $q[0].commit -cnotmatch '^[0-9a-f]{40}$') { Stop-Chain '需要唯一的 QEMU 40 位上游提交' }
+    $q = @($snap.engine_next.upstream | Where-Object name -eq $Project)
+    if (-not $q.Count -and $bm) { $q = @($bm.upstream | Where-Object name -eq $Project) }
+    if ($q.Count -ne 1 -or $q[0].commit -cnotmatch '^[0-9a-f]{40}$') { Stop-Chain "需要唯一的 $DisplayName 40 位上游提交" }
     $commit = $q[0].commit
-    # 先核 series.json 的 next/qemu 组和清单的上游对得上，再看本机仓库有没有这个提交：
-    # 上游误写成打过补丁的构建头时，要报来源不符，而不是让人去 fetch 一个公开仓库里没有的提交。
-    $declared = Get-Content -LiteralPath (Join-Path $Wt 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json
-    $groups = @($declared | Where-Object { $_.dir -clike 'next/qemu/*' })
-    if ($groups.Count -gt 1) { Stop-Chain '发现多个 next/qemu 补丁组' }
-    $built = @($bm.groups | Where-Object { $_.repo -ceq 'third_party/qemu' })
-    if ($built.Count -ne $groups.Count) { Stop-Chain '构建清单和 series.json 的 QEMU 补丁组数对不上' }
     $group = $null
     if ($groups.Count) {
         $group = $groups[0]
-        if ($group.dir -cnotmatch '^next/qemu/[A-Za-z0-9][A-Za-z0-9_.-]*$' -or
-            $group.dir.Contains('..') -or $group.repo -cne 'third_party/qemu' -or
+        if ($group.dir -cnotmatch "^${prefix}/[A-Za-z0-9][A-Za-z0-9_.-]*$" -or
+            $group.dir.Contains('..') -or $group.repo -cne $SourcePath -or
             $q[0].path -cne $group.repo -or $group.base -cne $commit -or
             $group.tree -cnotmatch '^[0-9a-f]{40}$') {
-            Stop-Chain 'next/qemu 与 QEMU 的仓库、公开基线或最终树不匹配'
+            Stop-Chain "$prefix 与 $Project 的仓库、公开基线或最终树不匹配"
         }
     }
     & $GitExe -C $r cat-file -e "$commit^{commit}" 2>$null
-    if ($LASTEXITCODE) { Stop-Chain "$r 里没有 QEMU 提交 $commit：先把上游这个提交取进本机仓库（git fetch）再跑" }
+    if ($LASTEXITCODE) { Stop-Chain "$r 里没有 $DisplayName 提交 $commit：先把上游这个提交取进本机仓库（git fetch）再跑" }
     $prevNextBranch = "next/release/$(Get-ReleaseVersionLine ($prevTag.Substring(1)))"
     $prevHead = ''
+    if ($Optional -and -not $FirstNext) {
+        $previous = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
+        $FirstNext = -not @($previous | Where-Object { $_.dir -clike "$prefix/*" }).Count
+    }
     if (-not $FirstNext) {
         $prevHead = "$(Try-Git $r rev-parse --verify --quiet "refs/heads/$prevNextBranch^{commit}")".Trim()
         if (-not $prevHead) { Stop-Chain "$r 没有上一版的 $prevNextBranch（上一版发过新引擎）：先把它准备好" }
@@ -1598,7 +1615,7 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
         $patches = @(Get-ChildItem -LiteralPath (Get-PatchExport $group.dir) -Filter *.patch -File |
                      Sort-Object Name)
         if ($patches.Count -lt 1 -or $patches.Count -ne $group.count) {
-            Stop-Chain "QEMU 11：补丁数量和 $($group.dir) 不匹配"
+            Stop-Chain "${DisplayName}：补丁数量和 $($group.dir) 不匹配"
         }
         # 构建和发布分别回放，提交号可能不同。核对时用构建清单的 head，不用导出补丁时的 head。
         $srcTree = Join-Path $NextSrc $group.repo
@@ -1612,11 +1629,11 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
             $prevGroup = @($prevSeries | Where-Object { $_.dir -ceq $group.dir }) | Select-Object -First 1
             if ($prevGroup -and $prevGroup.repo -ceq $group.repo -and $prevGroup.base -ceq $commit) {
                 $prevCount = [int]$prevGroup.count
-                if ($prevCount -lt 1 -or $prevCount -gt $patches.Count) { Stop-Chain "QEMU 11：上一版 $($group.dir) 记 $($prevGroup.count) 个补丁，这一版只有 $($patches.Count) 个" }
+                if ($prevCount -lt 1 -or $prevCount -gt $patches.Count) { Stop-Chain "${DisplayName}：上一版 $($group.dir) 记 $($prevGroup.count) 个补丁，这一版只有 $($patches.Count) 个" }
                 & $GitExe -C $r merge-base --is-ancestor $commit $prevHead
-                if ($LASTEXITCODE) { Stop-Chain "QEMU 11：上一版的头 $prevHead 不在基线 $commit 之上" }
+                if ($LASTEXITCODE) { Stop-Chain "${DisplayName}：上一版的头 $prevHead 不在基线 $commit 之上" }
                 $have = [int]"$(Invoke-Git $r rev-list --count "$commit..$prevHead")"
-                if ($have -ne $prevCount) { Stop-Chain "QEMU 11：上一版的头 $($prevHead.Substring(0, 12)) 在基线上有 $have 个提交，上一版 series.json 记的是 $prevCount" }
+                if ($have -ne $prevCount) { Stop-Chain "${DisplayName}：上一版的头 $($prevHead.Substring(0, 12)) 在基线上有 $have 个提交，上一版 series.json 记的是 $prevCount" }
                 $start = $prevHead; $skip = $prevCount
             }
         }
@@ -1629,20 +1646,20 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
                 Invoke-ReplayAm $r @($patches | Select-Object -Skip $skip | ForEach-Object FullName)
                 $rc = $LASTEXITCODE
             } finally { $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL = $saved }
-            if ($rc) { Stop-ReplayAm $r; Invoke-ReplayCheckout $r --detach $commit; Stop-Chain "QEMU 11：git am 返回 $rc" }
+            if ($rc) { Stop-ReplayAm $r; Invoke-ReplayCheckout $r --detach $commit; Stop-Chain "${DisplayName}：git am 返回 $rc" }
         }
         $head = "$(Invoke-Git $r rev-parse HEAD)".Trim()
         $ours = @(Invoke-Git $r log --reverse --format=%T "$commit..$head")
         if ($ours.Count -ne $group.count -or $ours[-1] -cne $group.tree -or ($ours -join ',') -cne ($orig -join ',')) {
-            Stop-Chain "QEMU 11：回放的提交数、最终树或逐提交的树与 $($group.dir) 和构建提交 $($g.head) 对不上"
+            Stop-Chain "${DisplayName}：回放的提交数、最终树或逐提交的树与 $($group.dir) 和构建提交 $($g.head) 对不上"
         }
-        if ($skip) { Ok "qemu11：$($group.dir) 从上一版的头 $($start.Substring(0, 12)) 接着打 $($patches.Count - $skip) 个补丁" }
-        else { Ok "qemu11：$($group.dir) 从基线 $($commit.Substring(0, 12)) 打 $($patches.Count) 个补丁" }
+        if ($skip) { Ok "${Name}：$($group.dir) 从上一版的头 $($start.Substring(0, 12)) 接着打 $($patches.Count - $skip) 个补丁" }
+        else { Ok "${Name}：$($group.dir) 从基线 $($commit.Substring(0, 12)) 打 $($patches.Count) 个补丁" }
     }
     Invoke-ReplayCheckout $r -B $NextReleaseBranch $head
     Invoke-Git $r tag -f $NextTag $NextReleaseBranch | Out-Null
-    Ok "qemu11：$NextReleaseBranch = $($head.Substring(0, 12))，$NextTag"
-    $entry = [ordered]@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = [string]$group.dir; Head = $head; Prev = $prevHead }
+    Ok "${Name}：$NextReleaseBranch = $($head.Substring(0, 12))，$NextTag"
+    $entry = [ordered]@{ Name = $Name; Repo = $PublishRepo; Dir = [string]$group.dir; Head = $head; Prev = $prevHead }
     if ($FirstNext) { $entry.New = $true }
     if (-not $group) { $entry.Upstream = $true }
     $entry.Branch = $NextReleaseBranch; $entry.Tag = $NextTag
@@ -2280,7 +2297,7 @@ try {
     Step "6. 源码仓库本地回放（$SrcRoot，不推）"
     $sources = @(if (-not $NextOnly) { @(Invoke-Replay) + @(Invoke-ReplayWindow) })
     if ($NextEngine) {
-        $sources = @($sources) + @(Invoke-ReplayNextGoldfish) + @(Invoke-ReplayNextQemu $FirstNext)
+        $sources = @($sources) + @(Invoke-ReplayNextSources $FirstNext)
     }
     Done 'replay' @{ sources = $sources }
     if ($Until -eq 'replay') { return }

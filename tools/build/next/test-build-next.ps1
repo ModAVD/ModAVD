@@ -247,10 +247,10 @@ Assert-BazelArgumentOrder ($startup + $shutdown) 'shutdown'
 if ($shutdown -match '^--config=') { throw 'shutdown does not accept --config.' }
 
 # 一个最小的源码仓库：基准提交 + 一个补丁，外加登记它的 series.json。
-function New-ReplayFixture([string]$Root) {
+function New-ReplayFixture([string]$Root, [string]$GroupName = 'goldfish', [string]$Project = 'hardware/generic/goldfish') {
     New-Item -ItemType Directory -Path $Root | Out-Null
     $source = Join-Path $Root 'src'
-    $repo = Join-Path $source 'hardware\generic\goldfish'
+    $repo = Join-Path $source $Project
     New-Item -ItemType Directory -Path $repo -Force | Out-Null
     & git -C $repo init -q -b main
     & git -C $repo config user.name 'Test'
@@ -268,7 +268,7 @@ function New-ReplayFixture([string]$Root) {
     & git -C $repo -c user.name='Patch Author' -c user.email='patch@example.com' commit -qm 'patch one'
     $tree = (Invoke-TestGit $repo @('rev-parse', 'HEAD^{tree}')).Trim()
 
-    $patchDir = Join-Path $Root 'patches\next\goldfish\1'
+    $patchDir = Join-Path $Root "patches/next/$GroupName/1"
     New-Item -ItemType Directory -Path $patchDir -Force | Out-Null
     & git -C $repo format-patch -1 --output-directory $patchDir | Out-Null
     & git -C $repo checkout -q $baseCommit
@@ -277,8 +277,8 @@ function New-ReplayFixture([string]$Root) {
     $series = Join-Path $Root 'patches\series.json'
     @([ordered]@{
             base = $baseCommit
-            dir = 'next/goldfish/1'
-            repo = 'hardware/generic/goldfish'
+            dir = "next/$GroupName/1"
+            repo = $Project
             count = 1
             tree = $tree
         }) | ConvertTo-Json -Depth 4 -AsArray | Set-Content -LiteralPath $series
@@ -306,6 +306,22 @@ if ((Invoke-TestGit $replay.Repo @('rev-parse', 'HEAD^{tree}')).Trim() -ne $repl
 if (-not (Invoke-TestGit $replay.Repo @('branch', '--list', 'modavd-next-goldfish-1'))) { throw 'Replay did not create its branch.' }
 $headAfterReplay = (Invoke-TestGit $replay.Repo @('rev-parse', 'HEAD')).Trim()
 if ($result[0].Head -ne $headAfterReplay) { throw "The replay result did not record the branch head: $($result[0].Head) is not $headAfterReplay." }
+
+# A synthetic non-runtime Next gfxstream patch goes through the same git replay and manifest code.
+$gfxReplay = New-ReplayFixture (Join-Path $base 'gfx-replay') 'gfxstream' 'hardware/google/gfxstream'
+$gfxResult = @(Invoke-FixtureReplay $gfxReplay)
+if ($gfxResult.Count -ne 1 -or -not $gfxResult[0].Replayed -or $gfxResult[0].Tree -cne $gfxReplay.Tree) {
+    throw 'Next gfxstream replay did not report the expected tree.'
+}
+$gfxManifest = @(Get-NextManifestGroups $gfxResult)
+if ($gfxManifest[0].dir -cne 'next/gfxstream/1' -or $gfxManifest[0].base -cne $gfxReplay.Base -or
+    $gfxManifest[0].head -cne (Invoke-TestGit $gfxReplay.Repo @('rev-parse', 'HEAD')).Trim()) {
+    throw 'Next gfxstream manifest did not distinguish the upstream base from the build HEAD.'
+}
+$gfxRow = @(Get-Content $gfxReplay.Series -Raw | ConvertFrom-Json)[0]
+$gfxRow.repo = 'third_party/qemu'
+@($gfxRow) | ConvertTo-Json -AsArray | Set-Content $gfxReplay.Series
+Assert-Failure { Get-NextSeriesGroups $gfxReplay.Series } 'Expected hardware/google/gfxstream'
 
 # base_commit 取 goldfish 组的基准，不是回放后的 HEAD。
 if ((Get-NextBaseCommit -Groups $result) -ne $replay.Base) { throw 'Get-NextBaseCommit did not return the goldfish base.' }
