@@ -9250,7 +9250,7 @@
   {
     "base": "e5999e05bcf002fbb49efe65942849d55b71488a",
     "dir": "next/qemu/17124834",
-    "head": "14c54e03f30de6e8cf4a193211113cc641bb16cf",
+    "head": "e677ec4a2cf5969bc2528678a0e316812408db38",
     "repo": "third_party/qemu",
     "upstream": "platform/external/qemu",
     "count": 3,
@@ -9265,6 +9265,6 @@
         "windows"
       ]
     ],
-    "tree": "6ec5185d14021d1622723c2abe1133814ab22ba4"
+    "tree": "0a5b605ce5f1db80c6c964c907f45ade552ea3e7"
   }
 ]
