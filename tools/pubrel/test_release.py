@@ -1920,7 +1920,10 @@ class ReleaseChecks(unittest.TestCase):
                 result = subprocess.run(command + extra, env=env, capture_output=True, encoding="utf-8",
                                         errors="replace", timeout=25)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(expected, result.stdout + result.stderr)
+                # PowerShell's concise view wraps and colorizes diagnostics according to the host width.
+                plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", result.stdout + result.stderr)
+                plain = re.sub(r"\n[ \t]*\|[ \t]+", " ", plain)
+                self.assertIn(expected, " ".join(plain.split()))
                 self.assertFalse(work.exists())
                 self.assertFalse(args.output.exists())
 
