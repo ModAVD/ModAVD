@@ -370,3 +370,14 @@ window.file, size and sha256 still refer only to the executable. The paired sour
 is retained as window/runtime-manifest.json. Both input hashes feed the chain fingerprint.
 Next-only is covered by synthetic verification fixtures only; the assembly entry point
 still requires the classic SDK. This is not release or live-window acceptance.
+
+### Windows package with the Next engine only
+
+Pass `-NextOnly` to `release-chain.ps1` or to `release.ps1` to explicitly build this package layout. Without it, the existing dual-engine route still uses its reviewed Classic SDK and source snapshot. The Next-only route does not take `-Sdk`, `-Snapshot` or a Classic build checkout. It needs these inputs in addition to the usual signed-off release inputs:
+
+- `-NextEngine` + `-NextEngineManifest`: the Next engine ZIP and its build manifest; the existing Next patch and provenance checks still apply.
+- `-WindowArchive` + `-WindowManifest`: the independently built window and its manifest. Its source registration and the compatible manager are still required; an unregistered window is refused.
+- `-NextSharedRuntime` + `-NextSharedSources`: the published ModAVD 0.53.0 win-x64 and sources ZIPs. The release checksum tables pin both. Only `qemu-img.exe`, its shared Windows runtime DLLs and the SDK notices are copied from the binary ZIP. The selected adjacent DLLs are the reviewed non-system PE dependencies: Android emulator base logging, Abseil, GLib, MSVCP140 and VCRUNTIME140/140_1. A window-private or lib64 copy is not the disk tool's dependency. Source artifacts remain available under their verified hashes, with separate records in the source package; do not substitute a Classic SDK or copy its launcher and QEMU runtime.
+- `-Prefetch`: the ModAVD prefetch payload pinned in `tools/gate/payload.SHA256SUMS.txt`.
+
+For the chain, also set `-MinUpdater <version>`; for a direct assembly run, first collect the version's changelog with `-NextOnly -MinUpdater <version>`. The package manifest and release notes both declare the package role and minimum updater. Use a minimum version that already supports safe updates of existing installations. Android 17 remains the component target: neither Android 14 nor Google's Android 17 system image is shipped in this ZIP. Verify the archive offline before using it as a release candidate; this is not a substitute for release runtime regression.

@@ -429,6 +429,43 @@ def check_standalone_window(tree, data, files):
             raise ValueError("Independent window package has an incomplete classic runtime")
 
 
+SDK_EMULATOR = "sdk/emulator/"
+# Reviewed non-system PE import closure of the published 0.53.0 qemu-img. Manager launches the SDK-root
+# executable directly: the identical lib64 copies and the independent window's private DLLs do not satisfy it.
+# Review imports again if changing the pinned donor; do not rely on the host PATH or an installed VC redist.
+NEXT_SHARED_DISK_TOOLS = (
+    "qemu-img.exe", "libandroid-emu-base-logging.dll", "libabseil_dll.dll",
+    "libglib2_windows_msvc-x86_64.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+)
+NEXT_SHARED_PREFETCH = "resources/modavd/modavd-prefetch"
+NEXT_SHARED_FILES = (*NEXT_SHARED_DISK_TOOLS, NEXT_SHARED_PREFETCH)
+
+
+def check_next_only(data, files):
+    if data["platform"] != "win-x64" or data.get("window", {}).get("file") != WINDOW_PATH or not data.get("engine_next"):
+        raise ValueError("Next-only needs the Windows Next engine and a verified independent window")
+    if data.get("next_only") is not True or not data.get("min_updater"):
+        raise ValueError("Next-only needs next_only: true and min_updater")
+    check_updater_fields(data)
+    if data.get("version") and version_key("v" + data["min_updater"].removeprefix("v")) > version_key(data["version"]):
+        raise ValueError("The minimum updater cannot be newer than the Next-only package")
+    if not all(files.get(SDK_EMULATOR + n, {}).get("size", 0) > 0 for n in NEXT_SHARED_FILES):
+        raise ValueError("Next-only package lacks shared disk tools/runtime or prefetch")
+    shared = {SDK_EMULATOR + n for n in (*NEXT_SHARED_FILES, "NOTICE.txt", "NOTICE.csv")}
+    for rel in files:
+        lower = rel.casefold()
+        parts = lower.split("/")
+        if "system-images" in parts:
+            raise ValueError(f"Next-only package must not redistribute system images: {rel}")
+        if lower.startswith(SDK_EMULATOR):
+            if (rel not in shared and not rel.startswith((SDK_EMULATOR + "engine-next/", WINDOW_PREFIX))
+                    or lower.startswith(SDK_EMULATOR + "engine-next/qemu/")):
+                raise ValueError(f"Unexpected Classic or unmanaged SDK file in Next-only package: {rel}")
+        elif (lower.startswith("sdk/") or parts[-1] in {"emulator.exe", "emulator-check.exe", "fishtank.exe"}
+              or parts[-1].startswith("qemu-system-")):
+            raise ValueError(f"Unexpected bundled SDK file in Next-only package: {rel}")
+
+
 def check_manifest(tree):
     """modavd-manifest.json lists every other file of the package with its size and SHA-256."""
     tree = Path(tree)
@@ -437,7 +474,7 @@ def check_manifest(tree):
     # Optional groups: a package that carries neither the new engine nor the window program has none
     # of these, and its manifest is exactly schema 1 as before.
     optional = {"engine_next", "window"}
-    if data.get("schema") != 1 or not fields <= set(data) or set(data) - fields - optional:
+    if data.get("schema") != 1 or not fields <= set(data) or set(data) - fields - optional - set(UPDATER_FIELDS):
         raise ValueError("Manifest fields differ from schema 1")
     for key in optional & set(data):
         if not isinstance(data[key], dict) or not data[key]:
@@ -467,6 +504,8 @@ def check_manifest(tree):
     if data["files"] != actual:
         raise ValueError("Manifest file list differs from the package")
     check_standalone_window(tree, data, actual)
+    if set(UPDATER_FIELDS) & data.keys():
+        check_next_only(data, actual)
     return data
 
 

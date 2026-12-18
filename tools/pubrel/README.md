@@ -384,3 +384,14 @@ source 记 repo（HTTPS 源码仓库）、commit（完整提交）、toolchain �
 外层 schema 1 的 window.file、size、sha256 仍仅标识 EXE，输入归档的出处保留于窗口目录的
 runtime-manifest.json；release-chain 将两个输入的 SHA 都计入缓存指纹。Next-only 仅离线夹具验证，
 仍由正式组包入口要求经典 SDK，不构成 Next-only 发布或真实窗口运行验收。
+
+### Windows 仅新引擎整包
+
+给 `release-chain.ps1` 或 `release.ps1` 显式加 `-NextOnly`，才使用仅新引擎的组包路径。不传仍用已核过的经典 SDK 和源码快照照常组双引擎包。仅新引擎路径不接收 `-Sdk`、`-Snapshot`，也不读经典编译树。除原有的发版输入外，还需要：
+
+- `-NextEngine` 和 `-NextEngineManifest`：新引擎 ZIP 和构建清单，继续核新引擎补丁及来源。
+- `-WindowArchive` 和 `-WindowManifest`：独立编译的窗口和运行清单，仍须通过窗口源码登记和管理器兼容检查；未登记的窗口拒收。
+- `-NextSharedRuntime` 和 `-NextSharedSources`：已发布的 ModAVD 0.53.0 win-x64 ZIP 和源码 ZIP，两份都按发版校验表核 SHA-256。只从二进制 ZIP 取 `qemu-img.exe`、它用的 Windows 共用运行库和 SDK 许可声明（静态核对只需同目录的 Android 模拟器日志库、Abseil、GLib、MSVCP140 和 VCRUNTIME140/140_1；不借窗口或 lib64 内的 DLL）；源码包保留对应的已核源码和单独的来源记录，不拿经典 SDK 或它的 launcher、QEMU 运行目录替代。
+- `-Prefetch`：`tools/gate/payload.SHA256SUMS.txt` 钉住的 ModAVD 预读组件。
+
+走发版链还要填 `-MinUpdater <版本>`；直接组包时，先用 `-NextOnly -MinUpdater <版本>` 汇总这一版的更新说明。整包清单和更新说明都注明包类型、最低更新器版本；应填已经支持安全更新已有安装的版本。组件仍针对安卓 17；ZIP 不含安卓 14 镜像，也不分发 Google 的安卓 17 系统镜像。候选包先做离线检查，不代替发版上机回归。

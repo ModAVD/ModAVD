@@ -92,7 +92,8 @@ param(
     # release.ps1 -KeepIncoming: incoming/ topics already merged but not in this release's patch series (the engine they
     # patch is not rebuilt this time); they stay in incoming/ for the next rebuild
     [string[]]$KeepIncoming = @(),
-    [string]$WindowArchive, [string]$WindowManifest
+    [string]$WindowArchive, [string]$WindowManifest,
+    [string]$NextSharedRuntime, [string]$NextSharedSources, [string]$Prefetch
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -114,7 +115,28 @@ function Resolve-ReleasePython([string]$configured) {
     if (-not $configured) { throw '找不到 Python 3.12：给 -Python，或者设 MODAVD_PYTHON、本机配置 Python' }
     $configured
 }
-if ($PSBoundParameters.ContainsKey('WindowArchive') -or $PSBoundParameters.ContainsKey('WindowManifest')) {
+if ($NextOnly) {
+    if ($Sdk) { Stop-Chain '-NextOnly does not use a Classic -Sdk' }
+    if ($MinUpdater -cnotmatch '^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+        Stop-Chain '-NextOnly requires -MinUpdater <version>'
+    }
+    foreach ($value in @($WindowArchive, $WindowManifest, $NextEngine, $NextEngineManifest, $NextSharedRuntime, $NextSharedSources, $Prefetch)) {
+        if (-not $value -or -not (Test-Path -LiteralPath $value -PathType Leaf)) {
+            Stop-Chain '-NextOnly requires Next engine and window archive pairs, -NextSharedRuntime, -NextSharedSources and -Prefetch'
+        }
+    }
+    try { $Python = Resolve-ReleasePython $Python; $Baseline = Use-Local Baseline $null '-Baseline' }
+    catch { Stop-Chain $_.Exception.Message }
+    $nextInputs = @('--baseline', $Baseline, '--window-archive', $WindowArchive, '--window-manifest', $WindowManifest,
+        '--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest,
+        '--next-shared-runtime', $NextSharedRuntime, '--next-shared-sources', $NextSharedSources, '--prefetch', $Prefetch)
+    if ($Version) { $nextInputs += @('--version', $Version) }
+    $registration = (& $Python -B -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') next-only-input-check @nextInputs 2>&1) -join [Environment]::NewLine
+    if ($LASTEXITCODE) { Stop-Chain $registration }
+    if ($registration.Trim() -cne 'verified') { Stop-Chain 'Cannot confirm Next-only inputs' }
+} elseif ($NextSharedRuntime -or $NextSharedSources -or $Prefetch) {
+    Stop-Chain '-NextSharedRuntime, -NextSharedSources and -Prefetch require -NextOnly'
+} elseif ($PSBoundParameters.ContainsKey('WindowArchive') -or $PSBoundParameters.ContainsKey('WindowManifest')) {
     try { $Python = Resolve-ReleasePython $Python }
     catch { Stop-Chain $_.Exception.Message }
     $registration = (& $Python -B -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') window-source-check 2>&1) -join [Environment]::NewLine
@@ -137,7 +159,7 @@ $LauncherRepo = Use-Local LauncherRepo $LauncherRepo '-LauncherRepo' -Optional
 # 打包指纹要读的两个外部输入（release.ps1 也从本机配置取同样的键）
 $Baseline = Use-Local Baseline $null '-Baseline' -Optional
 $LicensePackage = Use-Local LicensePackage $null '-LicensePackage' -Optional
-$EmuSrc = Use-Local EmuSrc $null '-EmuSrc'
+$EmuSrc = if (-not $NextOnly) { Use-Local EmuSrc $null '-EmuSrc' }
 $PrivateRules = if ($env:MODAVD_PRIVATE_RULES) { $env:MODAVD_PRIVATE_RULES } else { Use-Local PrivateRules $null '-PrivateRules' }
 $PrivateRules = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PrivateRules)
 $Python = Resolve-ReleasePython $Python
@@ -239,15 +261,15 @@ if (-not $Version) {
     $Version = Invoke-Tool next-version --build $Build --repository $Repository "--minor-reason=$MinorReason" @nvArgs | Select-Object -Last 1
     if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "算不出版本号：$Version；给 -Version" }
 }
-$Minor = [int]($Version -split '\.')[1]
+$VersionLine = ($Version -split '\.')[0..1] -join '.'
 $BuildFull = if ($Build -match '^\d+\.\d+$') { "$Build.0" } else { $Build }
-$ReleaseBranch = "release/0.$Minor"
+$ReleaseBranch = "release/$VersionLine"
 $RelBranch = "release-prep/$Version"
 # 新引擎在 ModAVDQemu 里的分支和标签（next/release/<0.N>、next-v<版本>）；goldfish 沿用 release/<0.N>、v<版本>
-$NextReleaseBranch = "next/release/0.$Minor"
+$NextReleaseBranch = "next/release/$VersionLine"
 $NextTag = "next-v$Version"
 # 只编窗口时窗口自己的补丁组（window/<仓库>/<版本>）回放进三个源码仓库的 window/release/<0.N>、window-v<版本>
-$WindowReleaseBranch = "window/release/0.$Minor"
+$WindowReleaseBranch = "window/release/$VersionLine"
 $WindowTag = "window-v$Version"
 # 不给 -Sdk 时的默认 SDK。只换了窗口程序的 SDK（build-sdk.ps1 -WindowOnly）叫 sdk-<构建号>-w<版本>：有这一版的就用它。
 # 没有这一版的、却有别的 sdk-<构建号>-w*（窗口编给了别的版本号，或这一版忘了编）时停下要求给 -Sdk：退回 sdk-<构建号>
@@ -269,7 +291,7 @@ function Get-DefaultSdk([string]$emuSrc, [string]$buildFull, [string]$version, [
     }
     Join-Path $emuSrc "sdk-$buildFull"
 }
-if (-not $Sdk) { $Sdk = Get-DefaultSdk $EmuSrc $BuildFull $Version ([bool]$WindowArchive) }
+if (-not $NextOnly -and -not $Sdk) { $Sdk = Get-DefaultSdk $EmuSrc $BuildFull $Version ([bool]$WindowArchive) }
 if (-not $WorkRoot) { $WorkRoot = Join-Path (Use-Local TempRoot $null '-WorkRoot') "rel-$Version" }
 $Wt = Join-Path $WorkRoot 'ModAVD'
 # 已有工作树按磁盘上的工具核；新建时除非明确不取上游，否则等 Fetch-All 后再选基线。
@@ -861,13 +883,24 @@ function Test-NextEngineShipped {
 }
 # 打包输入的指纹：任何一项变了就重打
 function Get-PackageFingerprint($files, $ksuProfile) {
-    $in = [ordered]@{ version = "$BuildFull $Version"; minor_reason = $MinorReason; sdk = (Sha (Join-Path $Sdk 'build-info.json')) }
+    $in = [ordered]@{ version = "$BuildFull $Version"; minor_reason = $MinorReason }
+    if ($NextOnly) {
+        $in['next-only'] = $true
+        $in['min-updater'] = $MinUpdater
+        $in['file:NextSharedRuntime'] = Sha $NextSharedRuntime
+        $in['file:NextSharedSources'] = Sha $NextSharedSources
+        $in['file:Prefetch'] = Sha $Prefetch
+    } else {
+        $in['sdk'] = Sha (Join-Path $Sdk 'build-info.json')
+    }
     # 留在 incoming/ 的主题决定组包时收录哪些、发版提交删哪些
     $in['keep-incoming'] = $KeepIncoming -join ','
     foreach ($p in 'package', 'bridge', 'prefetch', 'scripts', 'tools/pubrel', 'tools/gate') { $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim() }
     # 每次读完整棵树，免得同名、等长、保留时间戳的替换漏掉。状态里只存汇总哈希。
-    $tree = Get-TreeHash (Join-Path $Sdk 'emulator')
-    $in['emulator'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($tree)))
+    if (-not $NextOnly) {
+        $tree = Get-TreeHash (Join-Path $Sdk 'emulator')
+        $in['emulator'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($tree)))
+    }
     $in['private-rules'] = Sha $PrivateRules
     foreach ($k in $Components.Keys) {
         $in["${k}:branch"] = "$(Try-Git $Components[$k].Repo rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch")".Trim()
@@ -901,9 +934,11 @@ function Get-PackageFingerprint($files, $ksuProfile) {
     # 新引擎的补丁计划（patches/series.json 的 next/ 组）：成品照这些组编，只改了计划、旧 ZIP 和清单不动时也不能沿用旧包
     $in['patch-next'] = if ($NextEngine) { Get-NextSeriesKey (Join-Path $Wt 'patches\series.json') } else { '' }
     # 经典引擎成品里的窗口程序：有没有、实际是哪个文件都进指纹（同一份源码下 fishtank.exe 可能增、换）
-    $window = Join-Path $Sdk 'emulator\fishtank.exe'
-    $in['window:fishtank'] = [bool](Test-Path -LiteralPath $window -PathType Leaf)
-    $in['file:fishtank.exe'] = if (Test-Path -LiteralPath $window -PathType Leaf) { Sha $window } else { '' }
+    if (-not $NextOnly) {
+        $window = Join-Path $Sdk 'emulator\fishtank.exe'
+        $in['window:fishtank'] = [bool](Test-Path -LiteralPath $window -PathType Leaf)
+        $in['file:fishtank.exe'] = if (Test-Path -LiteralPath $window -PathType Leaf) { Sha $window } else { '' }
+    }
     # 许可证包的 LICENSES\ 和源码基准的校验表是 release.ps1 的外部输入：修了许可证（或换了基准）以后不能静默沿用旧包
     $in['license-package'] = if ($LicensePackage) { Get-TreeHash (Join-Path $LicensePackage 'LICENSES') } else { '' }
     $sourcesSums = if ($Baseline) { Join-Path $Baseline 'SHA256SUMS-sources.txt' } else { '' }
@@ -1055,7 +1090,7 @@ function Invoke-Package($files) {
     # 不然这次换了 -KeepIncoming，保留的主题仍会随旧的删除提交出去。已经撤回过就只是再记一次要重打。
     if ($previous.worktree) { Undo-PackageDirs $pk }
     # 只有这一构建号已有导出时才去核 SDK，确认同一未发版本重编后撤回上轮的补丁记录（新增提交，不回退 HEAD）。
-    if ($BuildFull -and @('qemu', 'gfxstream', 'crashpad' | Where-Object { Test-Path -LiteralPath (Join-Path $Wt "patches/$_/$BuildFull") -PathType Container })) {
+    if (-not $NextOnly -and $BuildFull -and @('qemu', 'gfxstream', 'crashpad' | Where-Object { Test-Path -LiteralPath (Join-Path $Wt "patches/$_/$BuildFull") -PathType Container })) {
         $before = Invoke-Git $Wt rev-parse HEAD
         & $Python -I -X utf8 $Tool reexport-candidate --repository $Wt --build $BuildFull --version $Version --snapshot (Join-Path $Sdk 'build-info.json')
         if ($LASTEXITCODE) { Stop-Chain '核对同一版重编的补丁导出失败（看上面的原因）' }
@@ -1067,10 +1102,13 @@ function Invoke-Package($files) {
             Save-State
         }
     }
-    $a = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release.ps1'), '-Build', $Build, '-Version', $Version, '-Sdk', $Sdk,
+    $a = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release.ps1'), '-Build', $Build, '-Version', $Version,
         '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-PrivateRules', $PrivateRules, '-Manager', $files.Manager, '-ManagerRepo', $ManagerRepo, '-ImeRepo', $ImeRepo,
         '-ExtrasRepo', $ExtrasRepo, '-KernelsuRepo', $KernelsuRepo, '-ImeApk', $files.ImeApk, '-ExtrasDll', $files.ExtrasDll,
         '-MumuShim', $files.MumuShim, '-Python', $Python, '-Apk', $files.LauncherApk, '-LauncherRepo', $files.LauncherRepo)
+    if ($NextOnly) {
+        $a += @('-NextOnly', '-NextSharedRuntime', $NextSharedRuntime, '-NextSharedSources', $NextSharedSources, '-Prefetch', $Prefetch)
+    } else { $a += @('-Sdk', $Sdk) }
     if ($previous.inputs -and $previous.inputs['private-rules'] -ne (Sha $PrivateRules)) { $a += '-NoPrivacyCache' }
     if ($MinorReason) { $a += @('-MinorReason', $MinorReason) }
     if ($KeepIncoming) { $a += @('-KeepIncoming', ($KeepIncoming -join ',')) }
@@ -1177,7 +1215,7 @@ function Invoke-ReplayWindow {
     $series = @(Get-Content -LiteralPath (Join-Path $Output 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json)
     $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
     $names = @{ 'external/qemu' = @('qemu', 'ModAVD/ModAVDQemu'); 'hardware/google/gfxstream' = @('gfxstream', 'ModAVD/ModAVDGfxstream'); 'external/crashpad' = @('crashpad', 'ModAVD/ModAVDCrashpad') }
-    $prevWindowBranch = "window/release/0.$((($prevTag.Substring(1) -split '\.')[1]))"
+    $prevWindowBranch = "window/release/$((($prevTag.Substring(1) -split '\.')[0..1]) -join '.')"
     $sources = @()
     foreach ($key in $keys) {
         $repoPath = $key.Substring('window:'.Length)
@@ -1347,7 +1385,7 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
     }
     & $GitExe -C $r cat-file -e "$commit^{commit}" 2>$null
     if ($LASTEXITCODE) { Stop-Chain "$r 里没有 QEMU 提交 $commit：先把上游这个提交取进本机仓库（git fetch）再跑" }
-    $prevNextBranch = "next/release/0.$((($prevTag.Substring(1) -split '\.')[1]))"
+    $prevNextBranch = "next/release/$((($prevTag.Substring(1) -split '\.')[0..1]) -join '.')"
     $prevHead = ''
     if (-not $FirstNext) {
         $prevHead = "$(Try-Git $r rev-parse --verify --quiet "refs/heads/$prevNextBranch^{commit}")".Trim()
@@ -1809,7 +1847,7 @@ try {
         Where-Object { $_ -match '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$' } |
         Sort-Object { [version]($_.Substring(1)) } | Where-Object { [version]($_.Substring(1)) -lt [version]$Version } | Select-Object -Last 1
     if (-not $prevTag) { throw "$Repository 里没有比 $Version 小的发布 tag：先 git fetch upstream --tags" }
-    $PrevBranch = "release/0.$(($prevTag.Substring(1) -split '\.')[1])"
+    $PrevBranch = "release/$((($prevTag.Substring(1) -split '\.')[0..1]) -join '.')"
     Note "上一版 $prevTag（源码仓库的上一版分支 $PrevBranch）"
     # 上一版有没有带过新引擎：决定 QEMU 11 的清单是第一次发还是接着上一版的分支（只在带新引擎时才看）
     $FirstNext = $true
@@ -1987,8 +2025,7 @@ try {
     # ================= 6. replay
     $script:CurrentStage = 'replay'
     Step "6. 源码仓库本地回放（$SrcRoot，不推）"
-    $sources = Invoke-Replay
-    $sources = @($sources) + @(Invoke-ReplayWindow)
+    $sources = @(if (-not $NextOnly) { @(Invoke-Replay) + @(Invoke-ReplayWindow) })
     if ($NextEngine) {
         $sources = @($sources) + @(Invoke-ReplayNextGoldfish) + @(Invoke-ReplayNextQemu $FirstNext)
     }
