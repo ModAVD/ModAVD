@@ -1,2 +1,2 @@
-新引擎将空闲页内存回收移到后台，减少 Windows 主线程停顿 (#718)
-Move Next-engine free-page reclamation to a worker to reduce Windows main-thread stalls
+新引擎开着空闲内存回收时，开机不再因此变慢、卡顿 (#718)
+Next engine with free-memory reclaim on no longer boots slower or stalls because of it (#718)
