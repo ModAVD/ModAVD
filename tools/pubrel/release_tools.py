@@ -4877,12 +4877,12 @@ def incoming_classic_pairs(paths, subjects):
     return pairs
 
 
-def incoming_group_hint(topic, snapshot):
+def incoming_group_hint(repo, topic, snapshot):
     """Conservative advice only: do not infer a target from the topic name or generic QEMU paths."""
     paths = []
     for patch in sorted(topic.glob("*.patch")):
-        result = subprocess.run(["git", "apply", "--numstat", "-z", "--", str(patch)], env=GIT_ENV,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        result = subprocess.run(["git", "-C", str(repo), "apply", "--numstat", "-z", "--", str(patch)],
+                                env=GIT_ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if result.returncode:
             return "unknown; inspect the patch paths"
         for record in result.stdout.rstrip(b"\0").split(b"\0"):
@@ -4891,10 +4891,16 @@ def incoming_group_hint(topic, snapshot):
                 return "unknown; inspect the patch paths"
             paths.append(fields[2])
     if paths and all(p.startswith(b"android/android-ui/") for p in paths):
+        # The independent window can use a differently named registered group, e.g. the 0.53 legacy lock.
+        lock = (snapshot.get("window_sources") or {}).get("lock") or {}
+        group = next((p["patch_group"] for p in lock.get("projects", ())
+                      if p["path"] == window_source.QEMU and p.get("patch_group")), None)
+        if group:
+            return f"window QEMU group ({group})"
         version = snapshot.get("version")
         if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
             version = "<this release>"
-        return f"window QEMU group (window/qemu/{version})"
+        return f"window QEMU group (window/qemu/{version}; inferred from version)"
     if (paths and all(p == b"BUILD.bazel" or p.startswith((b"google/build/", b"platform/BUILD.windows-")) for p in paths)
             and any(p.startswith(b"google/build/") for p in paths)
             and any(p.startswith(b"platform/BUILD.windows-") for p in paths)):
@@ -4941,7 +4947,7 @@ def incoming_plan(repo, exported, classic, keep, snapshot=None):
                 log.append({"topic": topic.name, "kept": True, "reason": "classic-series-not-shipped"})
     if missing:
         topics = sorted({entry.split("/", 1)[0] for entry in missing})
-        hints = "; ".join(f"{topic} -> {incoming_group_hint(repo / 'incoming' / topic, snapshot or {})}"
+        hints = "; ".join(f"{topic} -> {incoming_group_hint(repo, repo / 'incoming' / topic, snapshot or {})}"
                           for topic in topics)
         raise ValueError(f"Merged incoming patches not found exactly once in the new series (import them, or pass "
                          f"--keep-incoming <topic>): {missing}. Import group hints: {hints}")
