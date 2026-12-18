@@ -1236,7 +1236,7 @@ function Invoke-Package($files) {
         '-ExtrasRepo', $ExtrasRepo, '-KernelsuRepo', $KernelsuRepo, '-ImeApk', $files.ImeApk, '-ExtrasDll', $files.ExtrasDll,
         '-MumuShim', $files.MumuShim, '-Python', $Python, '-Apk', $files.LauncherApk, '-LauncherRepo', $files.LauncherRepo)
     if ($NextOnly) {
-        $a += @('-NextOnly', '-NextSharedRuntime', $NextSharedRuntime, '-NextSharedSources', $NextSharedSources, '-Prefetch', $Prefetch)
+        $a += @('-NextOnly', '-RequirePlannedIncoming', '-NextSharedRuntime', $NextSharedRuntime, '-NextSharedSources', $NextSharedSources, '-Prefetch', $Prefetch)
     } else { $a += @('-Sdk', $Sdk) }
     if ($previous.inputs -and $previous.inputs['private-rules'] -ne (Sha $PrivateRules)) { $a += '-NoPrivacyCache' }
     if ($MinorReason) { $a += @('-MinorReason', $MinorReason) }
@@ -1638,6 +1638,39 @@ function Get-IssuePatchText([object[]]$sources, [object[]]$prevSeries) {
     $text
 }
 
+# Keep the release-note and issue planners on the same incoming hold set. The artifact checker and matcher
+# are read-only here; release.ps1 rejects any new automatic hold not in this plan.
+function Resolve-NextOnlyIncomingHolds([string[]]$Explicit) {
+    $a = @('next-only-incoming-plan', '--repository', $Wt, '--version', $Version,
+        '--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest,
+        '--window-archive', $WindowArchive, '--window-manifest', $WindowManifest, '--window-source', $WindowSource,
+        '--baseline', $WindowBaseline)
+    $a += @($Explicit | ForEach-Object { "--keep-incoming=$_" })
+    $plan = (& $Python -B -I -X utf8 $wtTool @a 2>&1) -join [Environment]::NewLine
+    if ($LASTEXITCODE) { Stop-Chain "不能在汇总前核对仅新引擎包的 incoming：$plan" }
+    $auto = @($plan | ConvertFrom-Json)
+    $related = @(foreach ($e in $auto) {
+        if ($e.refs -or $e.fragments) { $e.topic; continue }
+        foreach ($number in $e.prs) {
+            $body = (Get-GhJson pr view $number --repo "$Org/ModAVD" --json body).body
+            if (Get-IncomingIssueRefs $body) { $e.topic; break }
+        }
+    })
+    if ($related) {
+        Stop-Chain "这些经典主题不随包，但关联了更新说明或工单：$($related -join '、')。请明确加 -KeepIncoming $($related -join ',') 后再汇总、组包和生成关单计划。"
+    }
+    @($Explicit + @($auto | ForEach-Object topic) | Sort-Object -Unique)
+}
+
+function Get-IncomingIssueRefs([string]$Body) {
+    # Only issue numbers immediately after Refs count; allow an inline list, not unrelated links.
+    $issueRef = 'ModAVD/ModAVD#(?<issue>[0-9]+)\b'
+    $list = "(?i)\bRefs(?:[ \t]+|[ \t]*[:：][ \t]*)$issueRef(?:[ \t,，、;；]+$issueRef)*"
+    foreach ($m in [regex]::Matches($Body, $list)) {
+        foreach ($id in $m.Groups['issue'].Captures) { [int]$id.Value }
+    }
+}
+
 # 逐页取完整的文件名（改名的两端都算），交给汇总更新说明用的同一套组包规则判断。
 function Get-IncomingPr([string]$repo, [int]$num) {
     $paths = Invoke-GhRead api "repos/$repo/pulls/$num/files" --paginate --jq '[.[] | .filename, (.previous_filename // empty)] | @json'
@@ -1645,16 +1678,9 @@ function Get-IncomingPr([string]$repo, [int]$num) {
     $result = $paths | & $Python -I -X utf8 $wtTool incoming-pr @opts
     if ($LASTEXITCODE) { Stop-Chain "判断 $repo#$num 是否留在 incoming/ 时出错" }
     $pr = $result | ConvertFrom-Json
-    # 只取 Refs 后紧跟的工单列表，允许行内引用、列表符号和尾注，不把同一行别处顺带提到的工单算进来。
-    $refs = @()
-    if ($pr.topics) {
-        $body = (Get-GhJson pr view $num --repo $repo --json body).body
-        $issueRef = 'ModAVD/ModAVD#(?<issue>[0-9]+)\b'
-        $list = "(?i)\bRefs(?:[ \t]+|[ \t]*[:：][ \t]*)$issueRef(?:[ \t,，、;；]+$issueRef)*"
-        $refs = @(foreach ($m in [regex]::Matches([string]$body, $list)) {
-            foreach ($id in $m.Groups['issue'].Captures) { [int]$id.Value }
-        })
-    }
+    $refs = @(if ($pr.topics) {
+        Get-IncomingIssueRefs (Get-GhJson pr view $num --repo $repo --json body).body
+    })
     @{ topics = $pr.topics; only_notes = $pr.only_notes; refs = $refs }
 }
 
@@ -2078,6 +2104,7 @@ try {
             Stop-Chain "$Wt 在汇总前有未核对的改动，核对后再跑；如果只是 release.ps1 留下的 manifests/、incoming/ 中途产物，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming 还原"
         }
     }
+    if ($NextOnly) { $KeepIncoming = @(Resolve-NextOnlyIncomingHolds $KeepIncoming) }
     $ccl = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\collect-changelog.ps1'), '-Build', $Build, '-Version', $Version, '-Repository', $Wt,
         '-ManagerRepo', $ManagerRepo, '-ExtrasRepo', $ExtrasRepo, '-ImeRepo', $ImeRepo, '-KernelsuRepo', $KernelsuRepo, '-Python', $Python)
     foreach ($n in $Note) { $ccl += @('-Note', $n) }

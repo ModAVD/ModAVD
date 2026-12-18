@@ -46,6 +46,7 @@ param(
     [string]$ImeRepo,
     # merged incoming\<topic> held for a later release; every other merged topic must be in the new series
     [string[]]$KeepIncoming = @(),
+    [switch]$RequirePlannedIncoming, # release-chain has already planned the shared changelog/issues holds
     # Signed desktop APK, shipped as components\<file name>, and the checkout with the pinned sources.
     [string]$Apk,
     [string]$LauncherRepo,
@@ -345,7 +346,9 @@ Step 4 '导出补丁并逐提交回放比对树和作者，核对并移除已收
     Run-Python (@('patches') + $classicSourceArgs + $common)
     Run-Python (@('replay') + $classicSourceArgs + $common)
     $keepArgs = @($KeepIncoming | ForEach-Object { '--keep-incoming', $_ })
-    Run-Python (@('incoming', '--repository', $Repository) + $protectArgs + $common + $keepArgs)
+    $incomingMode = @(if ($NextOnly) { '--next-only' })
+    if ($RequirePlannedIncoming) { $incomingMode += '--require-planned-incoming' }
+    Run-Python (@('incoming', '--repository', $Repository) + $protectArgs + $common + $incomingMode + $keepArgs)
 }
 Step 5 '复用源码、打不压缩的源码总包、同步仓库清单' {
     $sourceArgs = if ($NextOnly) { @('--next-shared-sources', $NextSharedSources) } else { @('--emu-src', $EmuSrc) }

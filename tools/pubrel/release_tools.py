@@ -4768,19 +4768,76 @@ def patch_subject(data):
     return re.sub(r"^\[PATCH[^\]]*\]\s*", "", str(checks.patch_mail(data)["Subject"] or "")).strip()
 
 
-def incoming(args):
-    """Every merged incoming/<topic>/*.patch must be in the new series: same patch-id, or (after a rebase moved its
-    context) same author and subject. Matched topics are git rm'd from the release repository, into the release
-    commit; a topic held for a later release is named with --keep-incoming."""
-    out = Path(args.output)
-    repo = release_repository(args.repository, getattr(args, "protect", None))
-    keep = set(args.keep_incoming or [])
-    exported = []
-    for s in load(out / "logs/patch-series.json"):
-        for p in sorted(export_dir(out, s).glob("*.patch")):
-            data = p.read_bytes()
-            exported.append((s["dir"] + "/" + p.name, patch_identity(data), checks.patch_author(data), patch_subject(data)))
-    log, missing, done = [], [], []
+def incoming_patch(path):
+    data = path.read_bytes()
+    return patch_identity(data), checks.patch_author(data), patch_subject(data)
+
+
+def next_only_incoming_groups(snapshot, repo):
+    """Use checked artifact metadata, not the Classic export log or every group in the checkout."""
+    if snapshot.get("next_only") is not True:
+        raise ValueError("Next-only incoming needs the assembled Next-only snapshot")
+    records = load(repo / "patches/series.json")
+    series = snapshot["engine_next"]["series"]
+    built_rows = [{k: v for k, v in g.items() if k != "head"} for g in series]
+    if sorted(built_rows, key=lambda g: g["dir"]) != sorted(next_series(repo / "patches/series.json"),
+                                                            key=lambda g: g["dir"]):
+        raise ValueError("Next-only incoming: engine patch groups differ from the release checkout")
+    lock = snapshot["window_sources"]["lock"]
+    version = snapshot["version"]
+    window_source.check_version(lock, version)
+    projects = [p for p in lock["projects"] if p["path"] in window_source.PATCH_ROOTS]
+    if (len(projects) != len(window_source.PATCH_ROOTS)
+            or {p["path"] for p in projects} != window_source.PATCH_ROOTS.keys()):
+        raise ValueError("Next-only incoming: incomplete independent window patch registration")
+    base_text = (repo / "patches/BASE.md").read_text(encoding="utf-8-sig")
+    window_source.check_reused_groups({p["path"]: p for p in projects}, records, version)
+    selected = {g["dir"] for g in series}
+    for p in projects:
+        window_source.check_patch_group(p, p["path"], version, base_text)
+        group = p["patch_group"]
+        chosen = [r for r in records if r["dir"] == group]
+        if len(chosen) != 1 or chosen[0]["repo"] != p["path"] or chosen[0]["tree"] != p["tree"]:
+            raise ValueError(f"Next-only incoming: window group {group} differs from the release checkout")
+        selected.add(group)
+    active, classic = [], []
+    for r in records:
+        group = r["dir"]
+        if group in selected:
+            path = repo / "patches" / safe_rel(group)
+            no_links(path)
+            patches = sorted(path.glob("*.patch"))
+            if not patches or len(patches) != r["count"]:
+                raise ValueError(f"Next-only incoming: missing patches in selected group {group}")
+            for p in patches:
+                no_links(p)
+                active.append((f"{group}/{p.name}", *incoming_patch(p)))
+        elif group.split("/")[0] in window_source.PATCH_ROOTS.values():
+            # A reused Classic group can be one of the window's selected groups; the branch above includes it.
+            classic.extend((repo / "patches" / safe_rel(group)).glob("*.patch"))
+    return active, classic
+
+
+def incoming_classic_pairs(paths, subjects):
+    """Look for positive Classic evidence, not merely an absent match in the shipped series.
+    Read only headers for noncandidates, and require the stable diff ID before classifying a topic."""
+    pairs = set()
+    for path in paths:
+        with path.open("rb") as f:
+            headers = []
+            for line in f:
+                if not line.strip():
+                    break
+                headers.append(line)
+        subject = patch_subject(b"".join(headers))
+        if subject in subjects:
+            pairs.add((subject, patch_identity(path.read_bytes())))
+    return pairs
+
+
+def incoming_plan(repo, exported, classic, keep):
+    """Check all topics before removing anything; also used before the release chain writes its changelog."""
+    log, missing, done, candidates = [], [], [], []
     for topic in sorted(d for d in (repo / "incoming").glob("*") if d.is_dir()):
         if topic.name in keep:
             log.append({"topic": topic.name, "kept": True})
@@ -4788,30 +4845,95 @@ def incoming(args):
         patches = sorted(topic.glob("*.patch"))
         if not patches:
             missing.append(topic.name + "/ (no patches)")
+        matched, unmatched = [], []
         for p in patches:
-            data = p.read_bytes()
-            ident, author, subject = patch_identity(data), checks.patch_author(data), patch_subject(data)
+            ident, author, subject = incoming_patch(p)
             hits = [(e[0], "patch-id") for e in exported if e[1] == ident]
             hits = hits or [(e[0], "author+subject") for e in exported if (e[2], e[3]) == (author, subject)]
             if len(hits) != 1:
-                missing.append(f"{topic.name}/{p.name}")
+                unmatched.append((p.name, ident, subject, bool(hits)))
             else:
-                log.append({"topic": topic.name, "patch": p.name, "in": hits[0][0], "matched_by": hits[0][1]})
-        done.append(topic)
+                matched.append({"topic": topic.name, "patch": p.name, "in": hits[0][0], "matched_by": hits[0][1]})
+        if classic and unmatched and not matched and not any(ambiguous for _, _, _, ambiguous in unmatched):
+            candidates.append((topic, unmatched))
+        else:
+            missing.extend(f"{topic.name}/{name}" for name, _, _, _ in unmatched)
+            log.extend(matched)
+            done.append(topic)
+    if candidates:
+        classic_pairs = incoming_classic_pairs(classic, {subject for _, patches in candidates
+                                                          for _, _, subject, _ in patches})
+        for topic, patches in candidates:
+            absent = [name for name, ident, subject, _ in patches if (subject, ident) not in classic_pairs]
+            if absent:
+                missing.extend(f"{topic.name}/{name}" for name in absent)
+            else:
+                log.append({"topic": topic.name, "kept": True, "reason": "classic-series-not-shipped"})
     if missing:
         raise ValueError(f"Merged incoming patches not found exactly once in the new series (import them, or pass "
                          f"--keep-incoming <topic>): {missing}")
+    return log, done
+
+
+INCOMING_REFS = re.compile(r"(?i)\bRefs(?:[ \t]+|[ \t]*[:：][ \t]*)ModAVD/ModAVD#[0-9]+\b")
+
+
+def classic_hold_context(repo, topic):
+    """Find associated fragments and PRs at the commits that introduced this topic's patches."""
+    commits = git(repo, "log", "--no-renames", "--diff-filter=A", "--format=%H", "HEAD", "--",
+                  f":(glob)incoming/{topic}/*.patch").splitlines()
+    fragments, prs, refs = set(), set(), False
+    for commit in commits:
+        subject = git(repo, "show", "-s", "--format=%s", commit)
+        if pr := PR_SUFFIX.search(subject):
+            prs.add(int(pr[1]))
+        refs |= bool(INCOMING_REFS.search(git(repo, "show", "-s", "--format=%B", commit)))
+        paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames",
+                    "-r", "-z", commit).split("\0")
+        fragments.update(p for p in paths if p.startswith(checks.FRAGMENT_DIR + "/")
+                         and (repo / p).is_file() and p != f"{checks.FRAGMENT_DIR}/{checks.FRAGMENT_README}")
+    return {"topic": topic, "fragments": sorted(fragments), "prs": sorted(prs), "refs": refs}
+
+
+def next_only_incoming_plan(args):
+    """Read-only plan from the actual artifact inputs, using the same validation and matcher as Step 4."""
+    repo = release_repository(args.repository, getattr(args, "protect", None))
+    engine = next_engine_info(args.next_engine, args.next_engine_manifest, args.version, repo / "patches/series.json")
+    window = verified_window_registration(args.baseline, (args.window_archive, args.window_manifest),
+                                          args.version, args.window_source)
+    exported, classic = next_only_incoming_groups({"next_only": True, "engine_next": engine,
+                                                    "version": args.version, "window_sources": window}, repo)
+    planned, _ = incoming_plan(repo, exported, classic, set(args.keep_incoming or []))
+    print(json.dumps([classic_hold_context(repo, e["topic"]) for e in planned
+                      if e.get("reason") == "classic-series-not-shipped"], ensure_ascii=False))
+
+
+def incoming(args):
+    """Check every topic against the shipped series before removing any of them."""
+    out = Path(args.output)
+    repo = release_repository(args.repository, getattr(args, "protect", None))
+    keep = set(args.keep_incoming or [])
+    if getattr(args, "next_only", False):
+        exported, classic = next_only_incoming_groups(load(out / "snapshot.json"), repo)
+    else:
+        exported, classic = [], []
+        for s in load(out / "logs/patch-series.json"):
+            for p in sorted(export_dir(out, s).glob("*.patch")):
+                exported.append((s["dir"] + "/" + p.name, *incoming_patch(p)))
+    log, done = incoming_plan(repo, exported, classic, keep)
+    auto = [e["topic"] for e in log if e.get("reason") == "classic-series-not-shipped"]
+    unexpected = [topic for topic in auto if getattr(args, "require_planned_incoming", False)
+                  or classic_hold_context(repo, topic)["fragments"]]
+    if unexpected:
+        raise ValueError(f"Classic-only incoming topics need an explicit hold in the release notes: {unexpected}; "
+                         "collect the changelog and run packaging again with --keep-incoming for the same topics")
     for topic in done:
-        # With the checkout's own line-ending settings (STATUS_ENV), like changed(): a text file of the topic other
-        # than its patches (*.patch -text) is CRLF in a core.autocrlf=true checkout, and under GIT_ENV's
-        # core.autocrlf=false git rm takes it for a local modification and refuses (0.38.0). Real local changes still
-        # stop it: no -f.
+        # Keep the checkout's own line-ending settings (STATUS_ENV); real local changes still stop git rm (no -f).
         run("git", "-C", repo, "--no-optional-locks", "rm", "-r", "-q", "--", topic.relative_to(repo).as_posix(),
             env=STATUS_ENV)
     save(out / "logs/incoming.json", log)
     kept = [e["topic"] for e in log if e.get("kept")]
     print(f"Incoming: {len(done)} topics found in the new series and removed from the repository; kept {kept or 'none'}")
-
 
 def replay(args):
     out = Path(args.output)
@@ -5642,7 +5764,7 @@ def main():
     parser.add_argument("command", choices=["snapshot", "window-snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "incoming-pr", "component-notes", "next-version", "component-tag", "release-version-check", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
                                             "chain-sync", "community-check", "flutter-select", "launcher-check", "launcher-status",
-                                            "reexport-candidate", "window-source-check", "next-only-input-check"])
+                                            "reexport-candidate", "window-source-check", "next-only-input-check", "next-only-incoming-plan"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "community-flutter", "flutter-pin", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
@@ -5677,6 +5799,7 @@ def main():
     # preflight: every component must be tagged (release.ps1 -DraftRelease)
     parser.add_argument("--require-tags", action="store_true")
     parser.add_argument("--keep-incoming", action="append", default=[])
+    parser.add_argument("--require-planned-incoming", action="store_true")
     # preflight: <repo>=<branch>, the parked development branch of each emulator source repository (AospParkBranches)
     parser.add_argument("--aosp-park", action="append", default=[])
     # privacy-release with --privacy-cache: scan everything and only write the cache (release.ps1 -DraftRelease)
@@ -5701,6 +5824,7 @@ def main():
                 "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
                 "reexport-candidate": reexport_candidate,
                 "window-source-check": window_source_check, "next-only-input-check": next_only_input_check,
+                "next-only-incoming-plan": next_only_incoming_plan,
                 # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
                 "flutter-select": lambda a: print(json.dumps(select_flutter(a.community_flutter, a.output))),
                 "community-check": lambda a: print(json.dumps(community_release(a.community_manager)))}
