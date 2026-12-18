@@ -102,3 +102,25 @@ pwsh -NoProfile -File tools/build/build-sdk.ps1 -Build 0.42 -WhatIf
 ```
 
 要完整检出。参数和步骤见 [tools/pubrel/README.md](../pubrel/README.md)「构建」。0.54 起正常不再走这条。
+
+## 独立 Fishtank 测试归档（E33）
+
+做**本地测试夹具**时，用 [`window-source-lock.json`](window-source-lock.json) 记录的确切公开 ModAVD 清单提交，
+新建短路径检出；不要复制经典 SDK 或现成的 `objs`。按上文精简构建只做配置并运行 `fishtank.py build`，
+不运行把 EXE 复制到经典 SDK 的 `install`。Windows 上要让 Git 取出真正的工具别名符号链接（仅对检出进程设
+`core.symlinks=true`，配置前核实），并纳入锁定的 Windows 项目。如果旧清单的 repohooks 上游已不存在，
+先在本轮私有的 Repo 项目对象库取清单所钉的提交，不改清单、不换提交。
+
+```powershell
+python -I tools/build/package-window.py --source <精简根> --install <精简根>/objs/distribution-fishtank/fishtank --licenses <窗口许可目录> --output <新输出目录> --version 0.54.0 --toolchain "<实际工具链>" --protocol "<已核实协议>"
+```
+
+出包脚本核清单和 53 个干净的公开项目头（包含原来指向组织分支的三个头），检查窗口 EXE 的直接 DLL，
+并检查**完整**的安装文件集，含 Qt WebEngine 的两处资源。ZIP 使用发版校验要求的 Windows 文件名。许可目录
+要有窗口专用的 `NOTICE.txt`、`NOTICE.csv`，LGPL/GPL 全文 `LGPL-3.0.txt`、`GPL-3.0.txt`，
+以及适用的第三方许可文本。产出 ZIP 和 schema 1 清单，记 ZIP 和逐文件的大小、SHA-256；ZIP 另含 53 项
+**构建输入**锁表。多件、漏件或路径不安全都会停止。
+
+**还不是正式发版输入。** 固定的 Qt 预编译导入与公开 Qt 源码指针不能证明那些上游二进制用了哪些完整对应源码。
+外部二进制发行包、抄经典版 NOTICE 或只有输入锁都不能补这个证据缺口。`SOURCES.txt` 和 `modavd-src` 不变；
+在补全确切的发版源码登记前，发版链和正式组包仍拒绝 `-WindowArchive` / `-WindowManifest`。本步不改经典引擎或更新器。

@@ -102,3 +102,30 @@ pwsh -NoProfile -File tools/build/build-sdk.ps1 -Build 0.42 -WhatIf
 ```
 
 Needs a full checkout. Parameters and steps: [tools/pubrel/README.en.md](../pubrel/README.en.md), "Build". From 0.54 releases normally do not take this path.
+
+## Independent Fishtank test archive (E33)
+
+For a **local test fixture**, use a new short checkout made from the exact public ModAVD manifest revision in
+[`window-source-lock.json`](window-source-lock.json), not a copy of a base Classic SDK or an existing `objs`.
+Use the slim build above to configure only and run `fishtank.py build`; don't run the `install` step that copies the EXE
+into a Classic SDK. On Windows ensure Git checks out tool aliases as real symlinks (set `core.symlinks=true` only in
+the checkout process, and check the aliases before configuring); use the pinned Windows projects too. If the
+manifest's old repohooks upstream is unavailable, first fetch its exact pinned commit into that private Repo
+project's object store, without changing the manifest or picking another revision.
+
+```powershell
+python -I tools/build/package-window.py --source <slim-root> --install <slim-root>/objs/distribution-fishtank/fishtank --licenses <reviewed-window-notices-directory> --output <new-output-dir> --version 0.54.0 --toolchain "<observed toolchain>" --protocol "<verified protocol>"
+```
+
+The producer checks the manifest and 53 clean public project heads (including the three formerly movable organisation
+branch heads), verifies the direct window DLL imports, and checks the **full** install inventory, including both
+locations of the Qt WebEngine resources. It uses the exact Windows names expected by the release reader. Licensing
+inputs must contain window-specific `NOTICE.txt`, `NOTICE.csv` and the full `LGPL-3.0.txt` and `GPL-3.0.txt`,
+together with applicable third-party texts. It writes a ZIP plus schema-1 JSON with the archive and per-file SHA-256
+and size; the ZIP carries the 53-project **build-input** lock. Missing, extra or unsafe files stop packaging.
+
+**Not a release input yet.** The fixed Qt prebuilt import and the public Qt source references are not proof of all
+exact corresponding source used by that upstream binary build. A foreign binary distribution, a copy of Classic's
+NOTICES, or the input lock alone cannot close that gap. `SOURCES.txt` and `modavd-src` are unchanged, and the
+release chain and assembler still reject `-WindowArchive` / `-WindowManifest` until the exact release source
+registration is completed. No Classic engine or current updater change is part of this step.
