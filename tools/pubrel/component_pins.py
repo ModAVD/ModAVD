@@ -370,9 +370,22 @@ def apk_code(version):
 
 
 def apk_manifest_version_code(apk):
-    """Read the Android versionCode attribute from an APK's compiled XML; no SDK tools or code execution."""
+    """Read only Android versionCode; preserved for InstallerX/older APKs."""
+    return _apk_manifest_version(apk, read_name=False)[1]
+
+
+def apk_manifest_version(apk):
+    """Read Android (versionName, versionCode) from the compiled APK manifest."""
+    return _apk_manifest_version(apk, read_name=True)
+
+
+def _apk_manifest_version(apk, *, read_name):
+    # Parse data only: no SDK tools, APK extraction, or code execution.
     with zipfile.ZipFile(apk) as archive:
-        info = archive.getinfo("AndroidManifest.xml")
+        manifests = [entry for entry in archive.infolist() if entry.filename == "AndroidManifest.xml"]
+        if len(manifests) != 1:
+            raise ValueError(f"{Path(apk).name}: expected exactly one AndroidManifest.xml")
+        info = manifests[0]
         if info.file_size < 8 or info.file_size > 1 << 20:
             raise ValueError(f"{Path(apk).name}: invalid AndroidManifest.xml size")
         data = archive.read(info)
@@ -444,15 +457,24 @@ def apk_manifest_version_code(apk):
             begin = offset + header + first
             if string(name) != "manifest" or first < 20 or stride < 20 or begin + count * stride > end:
                 raise ValueError("Invalid Android manifest root")
-            versions = []
+            names, codes = [], []
             for at in range(begin, begin + count * stride, stride):
                 namespace, attr, _, size, _, value_type, value = struct.unpack_from("<IIIHBBI", data, at)
-                if string(namespace) == "http://schemas.android.com/apk/res/android" and string(attr) == "versionCode":
+                if string(namespace) != "http://schemas.android.com/apk/res/android":
+                    continue
+                attr_name = string(attr)
+                if attr_name == "versionCode":
                     if size != 8 or value_type not in (0x10, 0x11) or not 0 < value <= 2_100_000_000:
                         raise ValueError("Unsupported Android versionCode value")
-                    versions.append(value)
-            if len(versions) != 1:
+                    codes.append(value)
+                elif read_name and attr_name == "versionName":
+                    if size != 8 or value_type != 0x03 or not (version_name := string(value)):
+                        raise ValueError("Unsupported Android versionName value")
+                    names.append(version_name)
+            if len(codes) != 1:
                 raise ValueError("Expected exactly one Android versionCode")
-            return versions[0]
+            if read_name and len(names) != 1:
+                raise ValueError("Expected exactly one Android versionName")
+            return (names[0] if read_name else None, codes[0])
         offset = end
     raise ValueError("Missing Android manifest root")

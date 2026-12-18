@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -42,12 +43,76 @@ def init(path):
     fixture_git(path, "init", "-q")
 
 
+def compiled_manifest(version_name, version_code, *, utf8=True):
+    """A minimal compiled Android XML manifest, not an installed app."""
+    strings = ["manifest", "http://schemas.android.com/apk/res/android", "versionCode", "versionName",
+               version_name or ""]
+    values, offsets = b"", []
+    for value in strings:
+        offsets.append(len(values))
+        if utf8:
+            encoded = value.encode("utf-8")
+            values += bytes([len(value), len(encoded)]) + encoded + b"\0"
+        else:
+            encoded = value.encode("utf-16-le")
+            values += struct.pack("<H", len(encoded) // 2) + encoded + b"\0\0"
+    values += b"\0" * (-len(values) % 4)
+    start = 28 + len(offsets) * 4
+    pool = (struct.pack("<HHIIIIII", 1, 28, start + len(values), len(offsets), 0,
+                        0x100 if utf8 else 0, start, 0)
+            + struct.pack(f"<{len(offsets)}I", *offsets) + values)
+    attrs = [struct.pack("<IIIHBBI", 1, 2, 0xFFFFFFFF, 8, 0, 0x10, version_code)]
+    if version_name is not None:
+        attrs.append(struct.pack("<IIIHBBI", 1, 3, 0xFFFFFFFF, 8, 0, 0x03, 4))
+    element = (struct.pack("<HHIII", 0x102, 16, 36 + 20 * len(attrs), 0, 0xFFFFFFFF)
+               + struct.pack("<IIHHHHHH", 0xFFFFFFFF, 0, 20, 20, len(attrs), 0, 0, 0)
+               + b"".join(attrs))
+    return struct.pack("<HHI", 3, 8, 8 + len(pool) + len(element)) + pool + element
+
+
 class Pins(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.data = pins.read_table(Path(__file__).with_name("fixtures") / "components.resolved.fixture.json")
+
+    def apk_fixture(self, filename, version_name, version_code, *, utf8=True):
+        apk = self.root / filename
+        with zipfile.ZipFile(apk, "w") as archive:
+            archive.writestr("AndroidManifest.xml", compiled_manifest(version_name, version_code, utf8=utf8))
+        return apk
+
+    def test_tagged_apk_reads_release_values_not_development_source(self):
+        repo = self.root / "source"
+        init(repo)
+        save_file(repo, "launcher/AndroidManifest.xml", b'<manifest versionName="1.4.0" versionCode="5"/>')
+        head = commit(repo, "development source placeholder")
+        record = dict(repo=repo, commit=head, release_repo="ModAVD/ModAVDLauncher",
+                      tag="v1.4.1", version="1.4.1")
+        for utf8 in (False, True):
+            with self.subTest(utf8=utf8):
+                apk = self.apk_fixture("com.modavd.applist_10401.apk", "1.4.1", 10401, utf8=utf8)
+                self.assertEqual(pins.apk_manifest_version(apk), ("1.4.1", 10401))
+                with mock.patch.object(release, "git", side_effect=AssertionError("must not read source manifest")):
+                    release.validate_tagged_apk(record, apk, 10401)
+
+    def test_tagged_apk_rejects_mismatched_metadata(self):
+        record = dict(release_repo="ModAVD/ModAVDHostIME", tag="v1.4.1", version="1.4.1")
+        for name, code in (("1.1.0", 10401), ("1.4.1", 10100)):
+            with self.subTest(name=name, code=code):
+                apk = self.apk_fixture("modavd-ime.apk", name, code)
+                with self.assertRaisesRegex(ValueError, "APK version metadata differs"):
+                    release.validate_tagged_apk(record, apk, pins.apk_code(record["version"]))
+
+    def test_legacy_launcher_code_and_code_only_installer(self):
+        record = dict(release_repo="ModAVD/ModAVDLauncher", tag="v1.4.0", version="1.4.0")
+        launcher = self.apk_fixture("com.modavd.applist_5.apk", "1.4.0", 5)
+        release.validate_tagged_apk(record, launcher, 5)
+        installer = self.apk_fixture("InstallerX-Revived-online-26.09.apk", None, 1553)
+        self.assertEqual(pins.apk_manifest_version_code(installer), 1553)
+        with self.assertRaisesRegex(ValueError, "exactly one Android versionName"):
+            pins.apk_manifest_version(installer)
 
     def record(self, root, version=None):
         data = self.data
