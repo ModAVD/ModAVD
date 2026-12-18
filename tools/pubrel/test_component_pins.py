@@ -287,7 +287,7 @@ class Pins(unittest.TestCase):
         self.assertEqual(ci.check_pr(mock_gh, "ModAVDLauncher#22", "b" * 40, tags, [], independent=True), "")
         mock_gh.compare_status.assert_called_once_with("ModAVD/ModAVDLauncher", "a" * 40, "f" * 40)
         mock_gh.compare_status.return_value = "behind"
-        self.assertIn("不在 v1.3.0", ci.check_pr(mock_gh, "ModAVDLauncher#22", "b" * 40, tags, [], independent=True))
+        self.assertIn(f"不在 {selected['launcher']}", ci.check_pr(mock_gh, "ModAVDLauncher#22", "b" * 40, tags, [], independent=True))
 
     def test_external_issue_references_neither_block_nor_prove_a_fix(self):
         selected = {name: pin["tag"] for name, pin in self.data["components"].items()}
