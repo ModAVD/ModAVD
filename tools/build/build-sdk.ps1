@@ -15,10 +15,6 @@ param(
     [string]$LogRoot,
     # 编之前要求源码树所在的盘至少空出多少 GiB（MinFreeGB；都没有就是 120，-WindowOnly 是 30）
     [int]$MinFreeGB,
-    # arm64 执行桥的三个载荷文件（tools\gate\）：一个已冻结的目录，里面就是那三个文件（启动预读的 modavd-prefetch
-    # 在里面就一起用，不在就按 stage-payload.ps1 的 -Prefetch 规矩找）。
-    # 不给就用 stage-payload.ps1 的默认产物位置。它们不是 AOSP 构建产物，所以编完单独放进 SDK 树。
-    [string]$GatePayload,
     # 只编窗口程序（ModAVD#576，0.54 起）：经典引擎本体不重编，沿用 -BaseSdk 的，只配置、只编只装 fishtank 一个目标，
     # 复制 -BaseSdk 成 sdk-<构建号>-w<Version>，换上新的 fishtank.exe（Pkg.BuildId 不变），它导入的 DLL 要和底子的是同一份代码（除链接时间戳外逐字节相同）。
     [switch]$WindowOnly,
@@ -74,9 +70,6 @@ $disabled = @('clean', 'removeleftover', 'prebuilts', 'ctest', 'emugentest', 'ge
 if ($WindowOnly) { $disabled += @('compile', 'distribution') }
 $buildArgs = @('android\build\python\cmake.py', '--out', (Join-Path $sourceRoot 'objs'), '--dist', (Join-Path $sourceRoot 'dist'))
 foreach ($task in $disabled) { $buildArgs += @('--task-disable', $task) }
-$stageGate = Join-Path $PSScriptRoot '..\gate\stage-payload.ps1'
-# 用哈希表展开：数组展开时 '-Payload' 只是一个普通字符串，会按位置绑到 -Sdk 或 -Payload 上
-$gateArgs = if ($GatePayload) { @{ Payload = $GatePayload } } else { @{} }
 Write-Host "并行上限：$Jobs；工作目录：$qemu"
 if ($WindowOnly) {
     Write-Host "只编窗口程序 $Version：经典引擎沿用 $BaseSdk（构建 $Build）"
@@ -95,11 +88,7 @@ if ($WindowOnly) {
     Write-Host "$Python -I -X utf8 $fishtank install --objs $(Join-Path $sourceRoot 'objs') --engine $(Join-Path $target 'emulator')（放窗口程序 fishtank.exe 并检查依赖）"
     Write-Host "写 $target\emulator\source.properties：Pkg.BuildId=$buildId"
 }
-Write-Host "放 arm64 执行桥载荷：$stageGate -Sdk $target$(if ($GatePayload) { " -Payload $GatePayload" })"
 Write-Host "保存源码提交快照：$target\build-info.json；日志：$logDir"
-# 载荷核对只读，放在 ShouldProcess 之前：-WhatIf 也要验一遍，免得编一个多小时之后才发现
-# 载荷没编或哈希没重新固定。对不上就直接 throw（见 tools\gate\README.md）。
-& $stageGate -CheckOnly @gateArgs
 if (-not $PSCmdlet.ShouldProcess($target, $(if ($WindowOnly) { '只编窗口程序并在底子 SDK 的副本上换上它' } else { '增量编译并安装独立 SDK' }))) { return }
 # 源码树可能是目录联接：看它真正所在的那个盘
 $real = (Get-Item -LiteralPath $sourceRoot).ResolveLinkTarget($true)
@@ -145,7 +134,6 @@ try {
         if ($LASTEXITCODE) { throw "换窗口程序 fishtank.exe 或 DLL 一致性检查失败；保留目标以便排查 / Failed to install fishtank.exe or the DLL identity check failed; the target is kept for inspection" }
         & $Python -I -X utf8 $helper @windowArgs --compare (Join-Path $logDir 'window-before.json') --fishtank (Join-Path $target 'emulator\fishtank.exe') --snapshot (Join-Path $target 'build-info.json')
         if ($LASTEXITCODE) { throw '写窗口程序的源码记录失败 / Failed to record the window build' }
-        & $stageGate -Sdk $target @gateArgs
         Write-Host "SDK 完成（只换了窗口程序，经典引擎沿用 $Build）：$target"
         return
     }
@@ -170,7 +158,6 @@ try {
     [IO.File]::WriteAllText($props, $text, [Text.UTF8Encoding]::new($false))
     # arm64 执行桥的三个载荷文件和启动预读的客体程序（emulator\resources\modavd\）。不是 AOSP 产物，所以在这里单独放进去。
     # 发版 assemble 对 config\sdk-inventory.csv 是全等判定，少一个就停，所以漏了不会静默发出去。
-    & $stageGate -Sdk $target @gateArgs
     Copy-Item -LiteralPath $snapshot -Destination (Join-Path $target 'build-info.json')
     Write-Host "SDK 完成：$target"
 } finally {
