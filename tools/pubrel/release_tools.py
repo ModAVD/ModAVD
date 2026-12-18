@@ -1515,15 +1515,7 @@ def preflight(args):
     if profile := own.get("kernelsu_next"):
         for record in profile["files"].values():
             ksu_input(args, record)
-    additions = NOTICE_ADDITIONS.read_text(encoding="utf-8")
-    for rel in component_package_files(own):
-        if rel.startswith(("sdk/", "LICENSES/")):
-            continue
-        # the entry is in the reviewed license package, or among the entries assemble adds (config/notice-additions.txt)
-        if f"(package root) {rel}" not in notice and f"\n(package root) {rel}\n" not in additions:
-            raise ValueError(f"LICENSES/NOTICE.txt has no entry for {rel}")
-    if own.get("community") and f"\n(package root) {COMMUNITY_EXE}\n" not in NOTICE_COMMUNITY.read_text(encoding="utf-8"):
-        raise ValueError(f"LICENSES/NOTICE.txt has no entry for {COMMUNITY_EXE}")
+    check_component_notice_preflight(notice, own)
     require_next_bridge_hold(args, entries[0])
     aosp = aosp_comparisons(args, data["series"], entries)
     enforce_package_version(args, version, number, entries, engine_info, aosp)
@@ -3401,6 +3393,20 @@ def assemble(args):
     write_manifest(dest, data)
     print(f"Assembled {sum(p.is_file() for p in dest.rglob('*'))} files including {MANIFEST}; excluded {len(removed)}; "
           f"{describe_sources(own)}")
+
+
+def check_component_notice_preflight(notice, own):
+    # Preflight sees reviewed base NOTICEs before assembly adds the separately rendered community entries.
+    supplements = [NOTICE_ADDITIONS.read_text(encoding="utf-8")]
+    if own.get("community"):
+        supplements.append(NOTICE_COMMUNITY.read_text(encoding="utf-8"))
+    if own.get("community_flutter"):
+        supplements.append(flutter_notices(own["community_flutter"])[0])
+    names = {line.removeprefix("(package root) ") for text in [notice, *supplements]
+             for line in text.splitlines() if line.startswith("(package root) ")}
+    for rel in component_package_files(own):
+        if not rel.startswith(("sdk/", "LICENSES/")) and rel not in names:
+            raise ValueError(f"LICENSES/NOTICE.txt has no entry for {rel}")
 
 
 def component_package_files(own):
