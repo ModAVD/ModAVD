@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
       - name: Test release tooling
         run: python3 -I tools/pubrel/test_release.py --work "$RUNNER_TEMP/modavd-release-tests"
-      - name: Test independent component pins
+      - name: Test independent component resolution
         run: python3 -I tools/pubrel/test_component_pins.py
       - name: Test the release workflows' checks
         run: python3 -I tools/pubrel/test_release_ci.py

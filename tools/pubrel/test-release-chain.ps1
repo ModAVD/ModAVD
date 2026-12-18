@@ -32,7 +32,7 @@ function Check-Throws([scriptblock]$block, [string]$pattern, [string]$what) {
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
-$wanted = @('Invoke-Tool', 'Get-ReleaseVersionLine', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
+$wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponents', 'Get-ReleaseVersionLine', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Open-ReleaseWorktree', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
     'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
@@ -64,6 +64,26 @@ function Invoke-GhRead { @() }
 $Org = 'ModAVD'
 $IssuesFile = ''
 $Wt = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$ComponentSelection = Join-Path $PSScriptRoot 'fixtures/components.resolved.fixture.json'
+
+# Resolution arguments sent by the release chain; fixtures never contact GitHub.
+& {
+    $ComponentSelection = Join-Path $OwnRoot 'resolved-fixture.json'
+    $Version = '1.0.0'; $ComponentsDir = ''; $ResolvedComponents = ''
+    $NoFetch = $false; $RefreshComponents = $false
+    $seen = [Collections.Generic.List[object]]::new()
+    $Python = { $seen.Add($args) }
+    $LASTEXITCODE = 0
+    Initialize-ReleaseComponents 'release_tools.py'
+    Check ($seen[0].Contains('resolve-components') -and -not $seen[0].Contains('--refresh-components')) 'chain resolves once without refreshing by default'
+    $RefreshComponents = $true
+    Initialize-ReleaseComponents 'release_tools.py'
+    Check ($seen[1].Contains('--refresh-components')) 'chain forwards explicit component refresh'
+    $RefreshComponents = $false
+    $NoFetch = $true; $ResolvedComponents = 'existing selection'
+    Initialize-ReleaseComponents 'release_tools.py'
+    Check ($seen[2].Contains('--offline-components') -and $seen[2].Contains('existing selection')) 'chain imports the requested component table offline'
+}
 
 # Stop before changelog / issue planning for linked, unacknowledged holds; use the same explicit set on retry.
 & {
@@ -200,10 +220,12 @@ Write-Host '== MinorReason'
     Invoke-Package $files
     Check ($calls['release.ps1'].Contains('-NoPrivacyCache')) 'a rules change forces a full scan'
     [IO.File]::WriteAllText($PrivateRules, '{}')
-    $pinPath = Join-Path $Wt 'tools/pubrel/config/components.json'
-    [IO.File]::AppendAllText($pinPath, [Environment]::NewLine)
-    Check ($fp.hash -cne (Get-PackageFingerprint).hash) 'a changed pin table requires repackaging'
-    [IO.File]::WriteAllText($pinPath, $pinFixture)
+    $ComponentSelection = Join-Path $WorkRoot 'components.resolved.json'
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/components.resolved.fixture.json') -Destination $ComponentSelection
+    $initial = Get-PackageFingerprint
+    [IO.File]::AppendAllText($ComponentSelection, [Environment]::NewLine)
+    Check ($initial.hash -cne (Get-PackageFingerprint).hash) 'a changed resolved table requires repackaging'
+    $ComponentSelection = Join-Path $PSScriptRoot 'fixtures/components.resolved.fixture.json'
     $NoNextBridge = $true
     Invoke-Package
     $argv = $calls['release.ps1']
@@ -309,6 +331,7 @@ Write-Host '== Package resume'
     Write-Lf $notes 'generated'
     Write-ReleaseCommits
     Check ((Test-PackageReuse $pk $fp) -and -not (Invoke-Git $Wt status --porcelain)) 'clean after release commits'
+    Check ((Sha (Join-Path $Wt "release/$Version.components.json")) -ceq (Sha $ComponentSelection)) 'release commit records the exact selection bytes'
 }
 
 # ================= release.ps1 在第 6–8 步失败后续跑：还原它留下的 manifests/、incoming/
@@ -628,12 +651,15 @@ Write-Host '== Repackage after automatic changelog commits'
     Add-Commit $Wt 'tools/pubrel/config/components.json' ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'config/components.json'))) 'pins' | Out-Null
     Add-Commit $Wt 'package/LICENSES/LICENSE.txt' 'fixture' 'licenses' | Out-Null
     $RelBranch = Invoke-Git $Wt branch --show-current
+    $componentOptions = @('-ResolvedComponents', $ComponentSelection)
     $calls = @{ packages = 0 }
     function Step {}
     function Get-PackageFiles { @{} }
     function Check-PackageOwn {}
     $Python = {
-        if ('verify-zip' -notin $args) { throw "unexpected Python call in fake packager: $args" }
+        if ('verify-zip' -notin $args -and 'resolve-components' -notin $args) {
+            throw "unexpected Python call in fake packager: $args"
+        }
         $global:LASTEXITCODE = 0
     }
     function Read-Package { (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable).stages.package }
@@ -657,6 +683,7 @@ Write-Host '== Repackage after automatic changelog commits'
             'release.ps1' {
                 if ($calls.preflightFails) { throw 'disk space preflight' }
                 $calls.packages++
+                $calls.packageArgs = @($args)
                 Invoke-Git $Wt rm -q -- incoming/topic/a.patch
                 Write-Lf $manifest 'generated'
                 New-Item -ItemType Directory -Force $Output | Out-Null
@@ -696,6 +723,9 @@ Write-Host '== Repackage after automatic changelog commits'
     Run-To package '一'
     $first = Read-Package
     Check ($calls.packages -eq 1 -and $first.data.worktree -and (Test-PackageWorktree $first)) 'package records manifest and staged deletion'
+    $notesPath = $calls.collectArgs[$calls.collectArgs.IndexOf('-ResolvedComponents') + 1]
+    $packagePath = $calls.packageArgs[$calls.packageArgs.IndexOf('-ResolvedComponents') + 1]
+    Check ($notesPath -ceq $ComponentSelection -and $packagePath -ceq $ComponentSelection) 'changelog and package take the same saved component resolution'
     Run-To package '二'
     $second = Read-Package
     Check ($calls.packages -eq 2 -and $second.data.fingerprint -ne $first.data.fingerprint -and (Test-PackageWorktree $second)) 'changed notes commit and repackage in one run'
@@ -855,7 +885,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         $data
     }
     function Invoke-GhRead {
-        if ($args[1] -cmatch '^repos/ModAVD/ModAVDManager/compare/e{40}\.\.\.v1\.0\.0\?per_page=1$') { return 'ahead' }
+        if ($args[1] -cmatch '^repos/ModAVD/ModAVDManager/compare/e{40}\.\.\.1{40}\?per_page=1$') { return 'ahead' }
         if ($args[1] -notlike '*/timeline' -or $args[-1] -match 'title' -or $args[-1] -notmatch 'merged_at') { throw "unexpected timeline $args" }
         'ModAVD/ModAVD#636', 'ModAVD/ModAVD#645', 'other/ModAVD#512', 'ModAVD/ModAVDManager#482',
         'ModAVD/ModAVDManager#483', 'ModAVD/ModAVD#484', 'ModAVD/ModAVD#485', 'ModAVD/ModAVD#486', 'ModAVD/ModAVD#487',
@@ -897,7 +927,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
         }
     }
     function Invoke-GhRead {
-        if ($args[1] -cmatch '^repos/ModAVD/ModAVDManager/compare/e{40}\.\.\.v1\.0\.0\?per_page=1$') { return 'ahead' }
+        if ($args[1] -cmatch '^repos/ModAVD/ModAVDManager/compare/e{40}\.\.\.1{40}\?per_page=1$') { return 'ahead' }
         if ($args[1] -match '/issues/(\d+)/timeline$') {
             $id = $Matches[1]
             if (-not $timeline.ContainsKey($id)) { throw "unexpected issue #$id" }

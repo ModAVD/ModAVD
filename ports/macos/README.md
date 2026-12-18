@@ -37,7 +37,7 @@ python3 ports/macos/package.py verify --output /path/to/new/ModAVD
 
 没有自编核心时，可明确使用 `--profile official-validation`，选择未改写的 Google 官方 emulator 37.2.13 / build 16740729。该模式逐项核验 Mach-O 签名；官方 SDK 顶层目录不作为自编包的签名单元验收。`custom` 则额外要求整个 emulator 目录通过严格签名验证，与原生更新协议一致。用于更新归档的核心须使用带文件签名的 bundle 结构（如 `Resources/Info.plist` 和 `_CodeSignature`）。更新归档无法保留目录级签名 xattr。官方验证包可用来进行 SDK 和 Manager 机器验收；它不具备自编核心身份，不能作为生产更新发布。官方输入的签名与内容核对也不等于对全部移植优化完成验收。
 
-宿主输入法和应用列表桌面都是可选组件。用 `--include-ime` 或 `--include-launcher` 从主仓 `tools/pubrel/config/components.json` 钉住的 Release 取附件；`--components-dir` 指向预备好的离线缓存。省略的组件不下载，清单记录未包含。
+宿主输入法和应用列表桌面都是可选组件。用 `--include-ime` 或 `--include-launcher` 取组件 Release；给 `--resolved-components` 可沿用 Windows 组包的选版，没有表时按相同规则取最新或配置里暂缓用的标签。`--components-dir` 指向带解析表的离线缓存。省略的组件不下载，清单记录未包含。
 
 桌面使用 [ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher) 与 Windows 整包相同的签名 APK，连同 MIT 许可放入包内。管理器应支持从整包组件表读取桌面信息；装配器写入 APK 的大小、哈希和版本码。
 

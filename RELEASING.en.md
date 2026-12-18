@@ -2,11 +2,11 @@
 
 [简体中文](RELEASING.md) | **English**
 
-The package assembles binaries; it does not build, sign or publish components. The manager is released separately, but its version must equal the package version. Publish it first with the maintainer's release-component.ps1 -Repo ModAVDManager -Version <X.Y.Z>. The capture library, host IME, KernelSU modules, launcher and bridge are independently versioned. A feature or removal bumps the minor version; fixes and changes bump the patch version. Only a maintainer decides to bump the major version. Release each component from its own main branch after CI; the ModAVD pin PR does not publish it.
+The package assembles binaries; it does not build, sign or publish components. The manager is released separately, but its version must equal the package version. Publish it first with the maintainer's release-component.ps1 -Repo ModAVDManager -Version <X.Y.Z>. The capture library, host IME, KernelSU modules, launcher and bridge are independently versioned. A feature or removal bumps the minor version; fixes and changes bump the patch version. Only a maintainer decides to bump the major version. Release each component from its own main branch after CI independently of the bundle release.
 
-## Pin components before preparing build inputs
+## Prepare components and build inputs
 
-1. Review the repositories and tags in the [component pin table](tools/pubrel/config/components.json). Confirm that each selected Release has the required attachments and corresponding sources. Check the launcher and IME's production signatures and the InstallerX mirror's source archive. Do not substitute branch heads, locally rebuilt files or an automatically selected latest version.
+1. Confirm that the components have published Releases with the required attachments and sources. Check the launcher and IME's production signatures and the InstallerX mirror's source archive. The chain selects the latest releases at the start; to hold one back, add a `tag` in the [component policy](tools/pubrel/config/components.json). Do not substitute branch heads or local builds.
 2. Check the Classic SDK, Next engine and independent window binaries, source locks and selected patch groups. Next-only requires a published dual-engine `-MinUpdater` and the official shared runtime/source donor. A carried Classic engine references its existing pinned source tag rather than creating a new one.
 3. Set up the source baseline, build sources, replay copies, output directory, Python, 7-Zip and local privacy rules. No private local component or license directory is necessary; the reviewed license texts are in `package/LICENSES/`. See the [tool reference](tools/pubrel/README.en.md).
 
@@ -16,14 +16,14 @@ Run `tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z>` from the relea
 
 | Stage | What it does |
 | --- | --- |
-| `changelog` | Collects ModAVD notes and compares the previous package's component pins with this package's. Check `-Hold`, `-Unhold` and `-KeepIncoming`. |
-| `package` | Fetches pinned attachments, verifies the assembled manifest, provenance, licenses, ZIP and privacy checks. |
+| `changelog` | Writes or reuses `components.resolved.json` in the work directory, then groups component updates against the last package's selection. Check `-Hold`, `-Unhold` and `-KeepIncoming`. |
+| `package` | Fetches attachments from this run's resolution, verifies the assembled manifest, provenance, licenses, ZIP and privacy checks. |
 | `replay` | Replays rebuilt sources and verifies their trees against the build. Carried Classic sources only check their old tags. |
 | `issues` | A component fix ships only when its PR's merge is an ancestor of the pinned tag. Unshipped fixes remain pending. |
-| `release-commit` | Writes release assets and source metadata. Resolve any remaining BASE.md placeholders. |
+| `release-commit` | Writes release assets, source metadata and `release/<version>.components.json`. Resolve any remaining BASE.md placeholders. |
 | `pr` | Pushes the fork branch, opens the release PR and records the maintainer's publish plan. |
 
-`-Until` stops after the chosen stage. Fix the problem and resume with the same command; changed pins or other inputs require a new package. Use `-ComponentsDir` for offline fixture assembly. `-DryRun` prevents remote writes, not all network accesses; see the tool reference.
+`-Until` stops after the chosen stage. Fix the problem and resume with the same command; the selection stays fixed unless `-RefreshComponents` is used. A changed input requires a new package and regression. Use `-ComponentsDir` for offline fixture assembly. `-DryRun` prevents remote writes, not all network accesses; see the tool reference.
 
 ## Regress, merge and publish
 

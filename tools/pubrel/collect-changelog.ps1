@@ -1,6 +1,6 @@
 #requires -Version 7.0
 # 把上一版以后各仓库 changelog.d 里新加的说明文件汇总成 config\changelog.json 最前面本版那一条（公告的「更新内容」和分隔行以下的英文 What's new）。
-# 组件按 components.json 对比前后两版整包的钉值，和组包复用组件源码缓存。
+# 组件按本版解析表和上一版发版记录对比，和组包复用组件源码缓存。
 [CmdletBinding()]
 param(
     # emulator build, as release.ps1 -Build: masN up to mas41, then 0.N (Pkg.BuildId=0.N.0)
@@ -13,6 +13,7 @@ param(
     [string]$Repository,
     [string]$ComponentsDir,
     [string]$ComponentCache,
+    [string]$ResolvedComponents,
     [string]$Changelog = (Join-Path $PSScriptRoot 'config\changelog.json'),
     # hand-written 说明 items: what the user has to do for this version
     [string[]]$Note = @(),
@@ -56,6 +57,7 @@ $arguments = @('changelog-collect', '--build', $Build, '--version', $Version, '-
     '--repository', $Repository)
 if ($ComponentsDir) { $arguments += @('--components-dir', $ComponentsDir) }
 if ($ComponentCache) { $arguments += @('--component-cache', $ComponentCache) }
+if ($ResolvedComponents) { $arguments += @('--resolved-components', $ResolvedComponents) }
 if (-not ($ComponentsDir -or $ComponentCache)) {
     $arguments += @('--component-cache', (Join-Path (Use-Local TempRoot $null '-ComponentCache') 'pubrel/components'))
 }

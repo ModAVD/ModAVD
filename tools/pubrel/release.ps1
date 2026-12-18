@@ -30,6 +30,7 @@ param(
     [string]$Package,
     [string]$ComponentsDir,
     [string]$ComponentCache,
+    [string]$ResolvedComponents,
     # ModAVD release checkout: the bundled scripts (package/) are taken from its HEAD,
     # its manifests/manifest-*.xml are synced and the incoming/<topic> folders this release takes in are removed
     # (the patches and the release notes go to the output folder). Default: the checkout these tools are in.
@@ -205,6 +206,15 @@ if ($ComponentCache -and (Test-Inside $ComponentCache ($protect + @($Repository,
     throw 'The component cache cannot be in a protected path, release checkout or owned package output'
 }
 $componentArgs = @(if ($ComponentsDir) { '--components-dir', $ComponentsDir } else { '--component-cache', $ComponentCache })
+if (-not $ResolvedComponents) {
+    if ($ComponentsDir) { $ResolvedComponents = Join-Path $ComponentsDir 'components.resolved.json' }
+    else {
+        $ResolvedComponents = Join-Path $root "components-v$version.resolved.json"
+        Run-Python @('resolve-components', '--version', $version, '--repository', $Repository, '--output', $ResolvedComponents)
+    }
+}
+if (Test-Inside $ResolvedComponents @($out)) { throw 'Resolved component table cannot be inside the release output' }
+$componentArgs += @('--resolved-components', $ResolvedComponents)
 $public = @('--repository', $Repository) + $protectArgs
 Run-Python (@('preflight') + $sdkArgs + @('--build', $Build, '--min-free-gb', $MinFreeGB,
     '--baseline', $Baseline, '--package', $Package, '--output', $out) + $public + $componentArgs + $engineArgs + $parkArgs + $texts)

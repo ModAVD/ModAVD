@@ -298,14 +298,21 @@ def properties(path):
 
 
 def optional_apks(args):
-    records = pins.load_pins()["components"]
+    names = [name for name in ("ime", "launcher")
+             if getattr(args, f"{name}_apk") or getattr(args, f"include_{name}")]
     selected = {}
-    for name in ("ime", "launcher"):
+    args._selected_apk_releases = {}
+    if not names:
+        return selected
+    if getattr(args, "resolved_components", None) or args.components_dir:
+        records = pins.component_resolution(args)["components"]
+    else:
+        records = pins.freeze_commits(pins.resolve_records(pins.load_pins(), names))
+    pins.report_overrides({name: records[name] for name in names})
+    for name in names:
         given = getattr(args, f"{name}_apk")
-        fetch = getattr(args, f"include_{name}")
-        if not (given or fetch):
-            continue
         pin = records[name]
+        args._selected_apk_releases[name] = pin
         filename, path = next(iter(pins.ensure_assets(
             args.components_dir or (args.output.parent / "component-cache"),
             name, pin, offline=bool(args.components_dir),
@@ -674,7 +681,7 @@ def assemble(args):
         apks = args._selected_apks
         components = {name: record for name, (_, record) in apks.items()}
         if apks:
-            extras.append((pins.PIN_PATH, "provenance/components.json"))
+            write_json(stage / "provenance/components.json", args._selected_apk_releases)
         for path, record in apks.values():
             extras.append((path, next(iter(record["files"]))))
         if "launcher" in apks:
@@ -728,7 +735,8 @@ def main():
     parser.add_argument("--launcher-apk", type=Path)
     parser.add_argument("--include-ime", action="store_true", help="Include the pinned IME release attachment")
     parser.add_argument("--include-launcher", action="store_true", help="Include the pinned launcher release attachment")
-    parser.add_argument("--components-dir", type=Path, help="Reuse a prepared offline pin attachment cache")
+    parser.add_argument("--components-dir", type=Path, help="Reuse an offline component cache and its components.resolved.json")
+    parser.add_argument("--resolved-components", type=Path, help="Use the same release resolution as the Windows package")
     parser.add_argument("--profile", choices=("custom", "official-validation"))
     parser.add_argument("--core-receipt", type=Path, help="Custom core: source object plus complete file SHA256 map")
     parser.add_argument("--version")

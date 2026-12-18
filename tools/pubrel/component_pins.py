@@ -1,4 +1,4 @@
-"""Independent component release pins and an isolated, reusable input cache."""
+"""Resolve component releases once, then use an exact, reusable input cache."""
 
 import json
 from pathlib import Path
@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import zipfile
 
+RESOLVED_NAME = "components.resolved.json"
+COMMIT = re.compile(r"[0-9a-f]{40}")
 PIN_PATH = Path(__file__).with_name("config") / "components.json"
 REPOSITORIES = dict(
     manager="ModAVDManager", extras="ModAVDExtras", ime="ModAVDHostIME",
@@ -63,34 +65,166 @@ def tag_key(name, tag):
     raise ValueError(f"{name}: unsupported release tag {tag!r}")
 
 
-def load_pins(path=None):
-    path = PIN_PATH if path is None else path
+def read_table(path):
     def pairs(items):
         result = {}
         for key, value in items:
             if key in result:
-                raise ValueError(f"duplicate pin table key: {key}")
+                raise ValueError(f"duplicate component table key: {key}")
             result[key] = value
         return result
 
-    return parse_pins(json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=pairs))
+    return json.loads(check_path(path).read_text(encoding="utf-8"), object_pairs_hook=pairs)
+
+
+def load_pins(path=None):
+    return parse_pins(read_table(PIN_PATH if path is None else path))
 
 
 def parse_pins(data):
-    if not isinstance(data, dict) or set(data) != {"schema", "components", "sources"} or type(data["schema"]) is not int or data["schema"] != 1:
-        raise ValueError("components.json: expected schema 1, components and sources")
-    records, sources = data["components"], data["sources"]
-    if not isinstance(records, dict) or set(records) != set(REPOSITORIES):
-        raise ValueError("components.json: missing or unknown component name")
-    if not isinstance(sources, dict) or set(sources) != {"classic"} or not isinstance(sources["classic"], str) or not VERSION.fullmatch(sources["classic"]):
-        raise ValueError("components.json: sources.classic must be vX.Y.Z")
-    for name, record in records.items():
-        if not isinstance(record, dict) or set(record) != {"repo", "tag"} or record["repo"] != f"ModAVD/{REPOSITORIES[name]}":
-            raise ValueError(f"components.json: incorrect repository or fields for {name}")
-        # The InstallerX initial mirror tag has not yet been selected. Do not silently drop it.
-        if name != "installerx" or record["tag"] is not None:
+    validate_table(data, {"schema", "components", "sources"})
+    for name, record in data["components"].items():
+        if set(record) - {"repo", "tag"}:
+            raise ValueError(f"components.json: unexpected fields for {name}")
+        # Historical tables could explicitly omit a not-yet-released mirror.
+        if record.get("tag") is not None:
             tag_key(name, record["tag"])
     return data
+
+
+def validate_table(data, fields, *, partial=False):
+    if not isinstance(data, dict) or set(data) != fields or type(data["schema"]) is not int or data["schema"] != 1:
+        raise ValueError("Invalid component table schema or fields")
+    records, sources = data["components"], data["sources"]
+    if (not isinstance(records, dict) or set(records) - set(REPOSITORIES)
+            or (not partial and set(records) != set(REPOSITORIES))):
+        raise ValueError("Component table has missing or unknown names")
+    if (not isinstance(sources, dict) or set(sources) != {"classic"}
+            or not isinstance(sources["classic"], str) or not VERSION.fullmatch(sources["classic"])):
+        raise ValueError("Component table sources.classic must be vX.Y.Z")
+    for name, record in records.items():
+        if not isinstance(record, dict) or record.get("repo") != f"ModAVD/{REPOSITORIES[name]}":
+            raise ValueError(f"Component table: incorrect repository for {name}")
+
+
+def parse_resolved(data, version=None, *, partial=False):
+    validate_table(data, {"schema", "version", "components", "sources"}, partial=partial)
+    actual = data["version"]
+    if not isinstance(actual, str) or not VERSION.fullmatch("v" + actual) or (version is not None and actual != version):
+        raise ValueError(f"Resolved component table is for {actual!r}, expected {version or 'X.Y.Z'}")
+    for name, record in data["components"].items():
+        if (set(record) - {"repo", "tag", "commit", "latest"} or not isinstance(record.get("commit"), str)
+                or not COMMIT.fullmatch(record["commit"])):
+            raise ValueError(f"Resolved component table: invalid fields or tag commit for {name}")
+        tag_key(name, record.get("tag"))
+        if "latest" in record:
+            tag_key(name, record["latest"])
+    require_manager_version(data, actual)
+    return data
+
+
+def eligible_tag(name, release):
+    if release.get("draft") or (release.get("prerelease") and name not in PRERELEASE):
+        return None
+    tag = release.get("tag_name")
+    try:
+        tag_key(name, tag)  # ignores upstream-/ksu-src- and other non-component tags
+    except ValueError:
+        return None
+    return tag
+
+
+def latest_release(name, records):
+    tags = {tag for release in records if (tag := eligible_tag(name, release))}
+    return max(tags, key=lambda tag: (tag_key(name, tag), tag), default=None)
+
+
+def release_list(repo):
+    pages = json.loads(run("gh", "api", "--hostname", "github.com", "--paginate", "--slurp",
+                           f"repos/{repo}/releases?per_page=100"))
+    return [release for page in pages for release in page]
+
+
+def github_tag_commit(repo, tag):
+    def object_at(path):
+        return json.loads(run("gh", "api", "--hostname", "github.com", f"repos/{repo}/git/{path}"))["object"]
+
+    obj = object_at(f"ref/tags/{tag}")
+    for _ in range(5):
+        commit = obj.get("sha")
+        if not isinstance(commit, str) or not COMMIT.fullmatch(commit):
+            break
+        if obj["type"] == "commit":
+            return commit
+        if obj["type"] != "tag":
+            break
+        obj = object_at(f"tags/{commit}")
+    raise ValueError(f"{repo} {tag}: tag must resolve to a 40-hex commit")
+
+
+def resolve_records(policy, names):
+    selected = {}
+    for name in names:
+        configured = policy["components"][name]
+        repo = configured["repo"]
+        published = release_list(repo)
+        latest = latest_release(name, published)
+        if not latest:
+            raise ValueError(f"{repo}: no eligible published component Release")
+        fixed = configured.get("tag")
+        if fixed and not any(eligible_tag(name, record) == fixed for record in published):
+            raise ValueError(f"{repo}: override {fixed} is not an eligible published Release")
+        selected[name] = {"repo": repo, "tag": fixed or latest}
+        if fixed:
+            selected[name]["latest"] = latest
+    return selected
+
+
+def freeze_commits(records):
+    return {name: {**record, "commit": github_tag_commit(record["repo"], record["tag"])}
+            for name, record in records.items()}
+
+
+def resolve(policy, version):
+    try:
+        manager = resolve_records(policy, ("manager",))
+        if manager["manager"].get("latest", manager["manager"]["tag"]) != f"v{version}":
+            raise ValueError(f"Latest ModAVDManager Release must equal package version v{version}")
+        require_manager_version({"components": manager}, version)
+        if ARCHIVES["manager"].format(version=version) not in published_assets(manager["manager"]["repo"], f"v{version}"):
+            raise ValueError(f"Manager Release lacks {ARCHIVES['manager'].format(version=version)}")
+    except ValueError as exc:
+        hint = manager_release_hint(version)
+        if hint in str(exc):
+            raise
+        raise ValueError(f"{exc}; {hint}") from None
+    records = {**manager, **resolve_records(policy, (n for n in REPOSITORIES if n != "manager"))}
+    return parse_resolved({"schema": 1, "version": version, "components": freeze_commits(records),
+                           "sources": policy["sources"]}, version)
+
+
+def report_overrides(records):
+    for record in records.values():
+        if "latest" in record:
+            print(f"{record['repo']}: 固定在 {record['tag']}，最新是 {record['latest']}")
+
+
+def write_resolution(path, data):
+    path = check_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".component-resolution-", dir=path.parent) as temp:
+        target = Path(temp) / RESOLVED_NAME
+        target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        target.replace(path)
+
+
+def component_resolution(args, version=None):
+    path = getattr(args, "resolved_components", None)
+    if not path and (offline := getattr(args, "components_dir", None)):
+        path = Path(offline) / RESOLVED_NAME
+    if not path:
+        raise ValueError("Pass --resolved-components from resolve-components (or put components.resolved.json in --components-dir)")
+    return parse_resolved(read_table(path), version)
 
 
 def manager_release_hint(version):
@@ -98,20 +232,12 @@ def manager_release_hint(version):
 
 
 def require_manager_version(data, version):
-    tag = data["components"]["manager"]["tag"]
+    tag = data["components"].get("manager", {}).get("tag")
     if tag != f"v{version}":
         raise ValueError(
             f"ModAVDManager pin {tag} must equal package version v{version}; "
             + manager_release_hint(version))
     return tag
-
-
-def package_pins(data):
-    records = data["components"]
-    pending = [name for name, pin in records.items() if not pin["tag"]]
-    if pending:
-        raise ValueError("Unresolved component release pin(s): " + ", ".join(pending) + "; set the approved mirror tag first")
-    return records
 
 
 def required_names(name, tag, dynamic=()):
@@ -154,7 +280,7 @@ def check_path(path):
 
 
 def published_assets(repo, tag):
-    release = json.loads(run("gh", "api", f"repos/{repo}/releases/tags/{tag}"))
+    release = json.loads(run("gh", "api", "--hostname", "github.com", f"repos/{repo}/releases/tags/{tag}"))
     if release["tag_name"] != tag or release["draft"]:
         raise ValueError(f"{repo} {tag}: expected an exact published release")
     return {entry["name"] for entry in release["assets"]}
@@ -217,6 +343,8 @@ def source_checkout(root, name, pin, *, offline=False):
         commit = run("git", "-C", str(path), "rev-parse", "--verify", f"{ref}^{{commit}}")
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError(f"{repo} {tag}: unexpected object ID")
+    if pin.get("commit") is not None and commit != pin["commit"]:
+        raise ValueError(f"{repo} {tag}: cached or fetched tag commit differs from the release resolution")
     return path, commit
 
 
