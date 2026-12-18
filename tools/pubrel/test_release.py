@@ -24,6 +24,7 @@ sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 sys.path.insert(0, str(HERE))
 import checks
 import privacy
+import window_source
 import release_tools as release
 
 # the ModAVDExtras version of the stand-in checkout (public_repos); ModAVD itself pins none
@@ -35,29 +36,75 @@ WORK = None
 TEST_RULES = {"rules": {"realname": {"pattern": "Qwerzy|Plonkett", "prefixes": ["Qwerzy", "Plonkett"]}}}
 
 
-def _window_test_registration():
-    # Use the real reviewed source lock and synthetic runtime bytes only. The
-    # live baseline path is tested separately by the real source-check CLI.
-    return {"lock": release.load(release.WINDOW_SOURCE_LOCK)}
+WINDOW_COPYING_FIXTURE = b"synthetic complete COPYING, line 1\nline 2\n"
+
+
+def _window_test_registration(version="0.50.0"):
+    # Transport-only fixtures use synthetic content. Stage 0 and sources below
+    # instead exercise local Git objects and a version-matched registration.
+    lock = release.load(release.WINDOW_SOURCE_LOCK)
+    lock.update(release_version=version, qemu_copying_sha256=window_source.digest_lf(WINDOW_COPYING_FIXTURE))
+    return {"lock": lock}
+
+
+def window_fixture_notice(names):
+    return ("Library,Binaries using the license\nQt," + " ".join("./" + name for name in sorted(names)) + "\n").encode()
+
+
+def fixture_commit(repo, files):
+    repo.mkdir(parents=True, exist_ok=True)
+    def run(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE).decode().strip()
+    if not (repo / ".git").is_dir():
+        run("init", "-q")
+        run("config", "core.autocrlf", "false")
+    for name, data in files.items():
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    run("add", "--", *files.keys())
+    run("-c", "user.name=Window Fixture", "-c", "user.email=window-fixture@users.noreply.github.com",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "offline window provenance fixture")
+    return run("rev-parse", "HEAD"), run("rev-parse", "HEAD^{tree}")
 
 
 def synthetic_window_source_baseline(root):
-    """Only the tiny Qt payload bytes/checksum authorities are stand-ins.
-
-    Run the unmodified stage-0 CLI and validator from a private fixture tree.
-    The real 53-project public lock, official manifest and patch tree claims
-    are copied as-is; nothing looks up a source, boots or publishes.
-    """
-    fixture, baseline = root / "tool", root / "baseline"
-    for name in ("tools/local.ps1", "tools/pubrel/release-chain.ps1", "tools/pubrel/release_tools.py",
-                 "tools/pubrel/config/source-projects.txt",
+    """Exercise real ZIP, CLI and Git validation, using only synthetic source objects and payload bytes."""
+    fixture, baseline, source = root / "tool", root / "baseline", root / "window-source"
+    for name in ("tools/local.ps1", "tools/pubrel/release-chain.ps1", "tools/pubrel/release.ps1", "tools/pubrel/release_tools.py",
+                 "tools/pubrel/config/source-projects.txt", "scripts/window_source.py",
                  "scripts/checks.py", "scripts/privacy.py", "scripts/launcher_compat.py", "manifests/window.xml", "patches/BASE.md",
                  "patches/series.json", "tools/build/window-source-lock.json", "tools/build/window-runtime-files.txt"):
         target = fixture / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(release.REPO / name, target)
-    for group in release.WINDOW_PATCH_GROUPS.values():
-        (fixture / "patches" / group).mkdir(parents=True)
+    manifest = (fixture / "manifests/window.xml").read_bytes()
+    lock_path = fixture / "tools/build/window-source-lock.json"
+    lock = release.load(lock_path)
+    lock.update(release_version="1.0.0", qemu_copying_sha256=window_source.digest_lf(WINDOW_COPYING_FIXTURE))
+    lock["manifest_commit"], _ = fixture_commit(source / ".repo/manifests", {"manifests/window.xml": manifest})
+    lock["manifest_sha256"] = window_source.digest_lf(manifest)
+    series_file = fixture / "patches/series.json"
+    series = release.load(series_file)
+    for record in lock["projects"]:
+        path = record["path"]
+        if path not in window_source.PATCH_ROOTS:
+            continue
+        files = {"fixture.txt": ("synthetic " + path).encode()}
+        if path == window_source.QEMU:
+            files["COPYING"] = WINDOW_COPYING_FIXTURE
+        record["commit"], record["tree"] = fixture_commit(source / path, files)
+        registered = next(entry for entry in series if entry["dir"] == record["patch_group"])
+        family = window_source.PATCH_ROOTS[path]
+        if family == "crashpad":
+            record["reuse"] = {"from_release": "0.53.0", "no_new_patches": True}
+        else:
+            record["patch_group"] = f"window/{family}/{lock['release_version']}"
+            registered["dir"] = record["patch_group"]
+        registered["tree"] = record["tree"]
+        (fixture / "patches" / record["patch_group"]).mkdir(parents=True)
+    release.save(lock_path, lock)
+    release.save(series_file, series)
     (baseline / "source").mkdir(parents=True)
     (fixture / "tools/pubrel/config").mkdir(exist_ok=True)
     (fixture / "release").mkdir()
@@ -74,7 +121,7 @@ def synthetic_window_source_baseline(root):
     for path in (baseline / "SHA256SUMS-sources.txt", fixture / "release/0.53.0.sources.SHA256SUMS.txt",
                  fixture / "tools/pubrel/config/mas30.SHA256SUMS.txt"):
         path.write_text(sums, encoding="utf-8")
-    return fixture, baseline
+    return fixture, baseline, source, lock
 
 
 class ReleaseChecks(unittest.TestCase):
@@ -1176,10 +1223,12 @@ class ReleaseChecks(unittest.TestCase):
              self.assertRaisesRegex(ValueError, "Manager containing ModAVDManager#491"):
             release.require_window_manager(own)
 
-    def standalone_window_fixture(self, root, entries=None, version="0.50.0"):
-        lock = _window_test_registration()["lock"]
+    def standalone_window_fixture(self, root, entries=None, version="0.50.0", *, lock=None):
+        lock = _window_test_registration(version)["lock"] if lock is None else lock
         qemu = next(item for item in lock["projects"] if item["path"] == "external/qemu")
         contents = {n: ("fixture " + n).encode() for n in sorted(checks.window_runtime_files() | checks.WINDOW_REQUIRED | checks.WINDOW_FULL_LICENSES)}
+        contents["LICENSES/GPL-2.0.txt"] = WINDOW_COPYING_FIXTURE
+        contents["LICENSES/NOTICE.csv"] = window_fixture_notice(n for n in contents if not n.startswith("LICENSES/"))
         contents[release.WINDOW_SOURCE_MEMBER] = json.dumps(lock).encode()
         if entries is not None:
             contents = entries(contents)
@@ -1199,19 +1248,24 @@ class ReleaseChecks(unittest.TestCase):
 
     def test_independent_window_source_cli_requires_all_assets_and_exact_lock(self):
         root = self.folder()
-        fixture, baseline = synthetic_window_source_baseline(root)
-        lock = release.load(release.WINDOW_SOURCE_LOCK)
+        fixture, baseline, source, lock = synthetic_window_source_baseline(root)
         qemu = next(p for p in lock["projects"] if p["path"] == "external/qemu")
         cli = [sys.executable, "-B", "-I", "-X", "utf8", str(fixture / "tools/pubrel/release_tools.py"),
                "window-source-check", "--baseline", str(baseline)]
+        version = lock["release_version"]
 
-        def run(wanted_lock=lock, source_commit=qemu["commit"], extra=None):
+        def run(wanted_lock=lock, source_commit=qemu["commit"], extra=None, requested=version, src=source):
             archive, manifest, descriptor = self.standalone_window_fixture(
-                root, lambda items: {**items, release.WINDOW_SOURCE_MEMBER: json.dumps(wanted_lock).encode(), **(extra or {})})
+                root, lambda items: {**items, release.WINDOW_SOURCE_MEMBER: json.dumps(wanted_lock).encode(), **(extra or {})},
+                version=version)
             descriptor["source"].update(repo=qemu["repo"], commit=source_commit)
             release.save(manifest, descriptor)
-            return subprocess.run(cli + ["--window-archive", str(archive), "--window-manifest", str(manifest)],
-                                  text=True, encoding="utf-8", capture_output=True, check=False)
+            inputs = ["--window-archive", str(archive), "--window-manifest", str(manifest)]
+            if requested is not None:
+                inputs += ["--version", requested]
+            if src is not None:
+                inputs += ["--window-source", str(src)]
+            return subprocess.run(cli + inputs, text=True, encoding="utf-8", capture_output=True, check=False)
 
         p = run()
         self.assertEqual((p.returncode, p.stdout.strip()), (0, "registered"), p.stderr)
@@ -1226,6 +1280,69 @@ class ReleaseChecks(unittest.TestCase):
         p = run(extra={"Qt6MultimediaAndroidEmu.dll": b"fixture extra module"})
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("outside the runtime inventory", p.stderr)
+        for kwargs, error in (
+                ({"requested": None}, "explicit numeric release version"),
+                ({"requested": "1.0.1"}, "source lock is for release"),
+                ({"src": None}, "requires the locked checkout"),
+                ({"extra": {"LICENSES/GPL-2.0.txt": b"truncated text but correct manifest hash"}}, "pinned QEMU full license"),
+                ({"extra": {"LICENSES/NOTICE.csv": b"Library,Binaries using the license\nQt,./Qt6CoreAndroidEmu.dll\n"}},
+                 "NOTICE.csv is missing Qt paths")):
+            with self.subTest(error=error):
+                p = run(**kwargs)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(error, p.stderr)
+        lock_file = fixture / "tools/build/window-source-lock.json"
+        group = qemu["patch_group"]
+        qemu["patch_group"] = "qemu/0.53.0"
+        release.save(lock_file, lock)
+        p = run()
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("patch group", p.stderr)
+        self.assertIn(window_source.LOCK_GUIDE, p.stderr)
+        qemu["patch_group"] = group
+        release.save(lock_file, lock)
+        manifest_path = fixture / "manifests/window.xml"
+        original = manifest_path.read_bytes()
+        manifest_path.write_bytes(original + b"\n<!-- altered public manifest -->")
+        p = run()
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("window.xml SHA-256 differs", p.stderr)
+        manifest_path.write_bytes(original)
+        official_manifest_commit = lock["manifest_commit"]
+        lock["manifest_commit"], _ = fixture_commit(source / ".repo/manifests",
+                                                    {"manifests/window.xml": original + b"\n<!-- wrong Git blob -->"})
+        release.save(lock_file, lock)
+        p = run()
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("window.xml Git blob differs", p.stderr)
+        release.git(source / ".repo/manifests", "switch", "--detach", official_manifest_commit)
+        lock["manifest_commit"] = official_manifest_commit
+        tree_file = fixture / "patches/series.json"
+        series = release.load(tree_file)
+        group_record = next(s for s in series if s["dir"] == group)
+        original_tree = qemu["tree"]
+        qemu["tree"] = group_record["tree"] = "b" * 40
+        release.save(lock_file, lock)
+        release.save(tree_file, series)
+        p = run()
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("locked commit tree differs", p.stderr)
+        qemu["tree"] = group_record["tree"] = original_tree
+        release.save(lock_file, lock)
+        release.save(tree_file, series)
+        # Force a genuine missing local Git object without hitting a remote.
+        path = source / qemu["path"] / ".git/objects" / original_tree[:2] / original_tree[2:]
+        parked = path.with_suffix(".fixture-parked")
+        path.rename(parked)
+        try:
+            p = run()
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn(qemu["commit"], p.stderr)
+            self.assertIn("re-check out that exact commit", p.stderr)
+            self.assertIn(window_source.LOCK_GUIDE, p.stderr)
+            self.assertNotIn("exit status", p.stderr)
+        finally:
+            parked.rename(path)
         target = baseline / "source/qtwebengine-everywhere-src-6.5.3.tar.xz"
         valid = target.read_bytes()
         target.unlink()
@@ -1244,9 +1361,118 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn("differs from frozen mas30 reference", p.stderr)
 
 
+    def test_independent_window_dependency_groups_require_a_version_or_proven_reuse(self):
+        root = self.folder()
+        fixture, baseline, source, lock = synthetic_window_source_baseline(root)
+        lock_path = fixture / "tools/build/window-source-lock.json"
+        series_path = fixture / "patches/series.json"
+        base_path = fixture / "patches/BASE.md"
+        gfx = next(p for p in lock["projects"] if p["path"] == "hardware/google/gfxstream")
+        crashpad = next(p for p in lock["projects"] if p["path"] == "external/crashpad")
+        version = lock["release_version"]
+        with mock.patch.multiple(release, REPO=fixture, HERE=fixture / "tools/pubrel",
+                                 WINDOW_SOURCES_BASELINE=fixture / "release/0.53.0.sources.SHA256SUMS.txt",
+                                 WINDOW_SOURCE_LOCK=lock_path, WINDOW_MANIFEST=fixture / "manifests/window.xml"):
+            self.assertEqual(release.window_registration(baseline, version, source)["lock"], lock)
+            for record, edit in [
+                (gfx, {"patch_group": "gfxstream/0.53.0"}),
+                (gfx, {"patch_group": "gfxstream/0.53.0", "reuse": {"from_release": "0.51.0", "no_new_patches": True}}),
+                (gfx, {"patch_group": "gfxstream/0.53.0", "reuse": {"from_release": "0.53.0", "no_new_patches": False}}),
+                (crashpad, {"reuse": {"from_release": version, "no_new_patches": True}}),
+                (crashpad, {"reuse": {"from_release": "0.53.0", "no_new_patches": "true"}}),
+                (crashpad, {"reuse": None}),
+            ]:
+                original = record.copy()
+                record.update(edit)
+                release.save(lock_path, lock)
+                with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, "patch group.*no new patches"):
+                    release.window_registration(baseline, version, source)
+                record.clear()
+                record.update(original)
+            old_group = gfx["patch_group"]
+            # A previously published independent window group is also eligible.
+            prior_group = "window/gfxstream/0.99.0"
+            gfx.update(patch_group=prior_group, reuse={"from_release": "0.99.0", "no_new_patches": True})
+            series = release.load(series_path)
+            next(entry for entry in series if entry["dir"] == old_group)["dir"] = prior_group
+            (fixture / "patches" / prior_group).mkdir(parents=True)
+            release.save(series_path, series)
+            release.save(lock_path, lock)
+            verified = release.window_registration(baseline, version, source)
+            self.assertEqual(verified["lock"], lock)
+            self.assertIn("unchanged from 0.99.0 (no new patches)", release.window_sources_text(verified))
+            # For a Classic-named group, BASE.md must map the exact prior release.
+            old_base = base_path.read_text(encoding="utf-8")
+            base_path.write_text(old_base.replace("| crashpad/module-version22 |", "| crashpad/other-group |"),
+                                 encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "crashpad patch group"):
+                release.window_registration(baseline, version, source)
+
+
+    def test_independent_window_reuse_rejects_newer_same_repository_groups(self):
+        root = self.folder()
+        fixture, baseline, source, lock = synthetic_window_source_baseline(root)
+        qemu = next(p for p in lock["projects"] if p["path"] == window_source.QEMU)
+        gfx = next(p for p in lock["projects"] if p["path"] == "hardware/google/gfxstream")
+        gfx.update(patch_group="gfxstream/0.53.0", reuse={"from_release": "0.53.0", "no_new_patches": True})
+        lock_path = fixture / "tools/build/window-source-lock.json"
+        series_path = fixture / "patches/series.json"
+        release.save(lock_path, lock)
+        series = release.load(series_path)
+        current = next(p for p in series if p["dir"] == "window/gfxstream/1.0.0")
+        base = [p for p in series if p != current] + [{**current, "dir": gfx["patch_group"]}]
+        (fixture / "patches" / gfx["patch_group"]).mkdir(parents=True)
+        archive, descriptor, data = self.standalone_window_fixture(
+            root, lambda files: {**files, release.WINDOW_SOURCE_MEMBER: json.dumps(lock).encode()}, version=lock["release_version"])
+        data["source"].update(repo=qemu["repo"], commit=qemu["commit"])
+        release.save(descriptor, data)
+        cli = [sys.executable, "-B", "-I", str(fixture / "tools/pubrel/release_tools.py"), "window-source-check",
+               "--version", "1.0.0", "--window-source", str(source), "--baseline", str(baseline),
+               "--window-archive", str(archive), "--window-manifest", str(descriptor)]
+
+        def run(records):
+            release.save(series_path, records)
+            return subprocess.run(cli, text=True, encoding="utf-8", capture_output=True, check=False)
+
+        for newer in ("window/gfxstream/1.0.0", "gfxstream/0.54.0", "window/gfxstream/0.99.0"):
+            with self.subTest(newer=newer):
+                p = run(base + [{**current, "dir": newer}])
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("newer registered patch group(s)", p.stderr)
+                self.assertIn(newer, p.stderr)
+        p = run(base + [{**current, "dir": "window/gfxstream/1.0.1"},
+                        {**current, "dir": "gfxstream/0.50.0"},
+                        {**current, "repo": "external/not-gfxstream"}])
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "registered"), p.stderr)
+
+    def test_independent_window_output_guard_rejects_link_alias_and_accepts_sibling(self):
+        root = self.folder()
+        output = root / "package"
+        sibling = root / "package-input"
+        for folder in (output, sibling):
+            folder.mkdir()
+        source = sibling / "source"
+        source.mkdir()
+        manifest = sibling / "manifest.json"
+        manifest.write_bytes(b"synthetic manifest")
+        archive = output / "archive.zip"
+        archive.write_bytes(b"synthetic archive")
+        alias = root / "outside-name.zip"
+        try:
+            alias.symlink_to(archive)
+        except OSError as exc:
+            self.skipTest(f"native link creation unavailable: {exc}")
+        with self.assertRaisesRegex(ValueError, r"WindowArchive.*linked path"):
+            window_source.check_output_inputs(output, alias, manifest, source)
+        sibling_archive = sibling / archive.name
+        sibling_archive.write_bytes(archive.read_bytes())
+        window_source.check_output_inputs(output, sibling_archive, manifest, source)
+        self.assertEqual(archive.read_bytes(), b"synthetic archive")
+        self.assertTrue(alias.is_symlink())
+
     def test_independent_window_sources_keeps_verified_qt_assets_and_lock(self):
         root = self.folder()
-        fixture, baseline = synthetic_window_source_baseline(root)
+        fixture, baseline, source, lock = synthetic_window_source_baseline(root)
         out = root / "output"
         out.mkdir()
         (out / "logs").mkdir()
@@ -1254,11 +1480,11 @@ class ReleaseChecks(unittest.TestCase):
                                 WINDOW_SOURCES_BASELINE=fixture / "release/0.53.0.sources.SHA256SUMS.txt",
                                 WINDOW_SOURCE_LOCK=fixture / "tools/build/window-source-lock.json",
                                 WINDOW_MANIFEST=fixture / "manifests/window.xml"):
-            registration = release.window_registration(baseline)
-            snapshot = {"build": "mas30", "version": "0.54.0", "series": [], "window_runtime": {"archive": "fixture"},
+            registration = release.window_registration(baseline, lock["release_version"], source)
+            snapshot = {"build": "mas30", "version": lock["release_version"], "series": [], "window_runtime": {"archive": "fixture"},
                         "window_sources": registration}
             release.save(out / "snapshot.json", snapshot)
-            release.sources(SimpleNamespace(output=out, baseline=baseline, min_free_gb=0))
+            release.sources(SimpleNamespace(output=out, baseline=baseline, min_free_gb=0, window_source=source))
             src = out / "source"
             self.assertEqual(release.load(src / "window-source-lock.json"), registration["lock"])
             described = (src / "SOURCES.txt").read_text(encoding="utf-8")
@@ -1266,7 +1492,9 @@ class ReleaseChecks(unittest.TestCase):
             for name, digest in registration["qt_6_5_3"].items():
                 self.assertIn(f"{digest}  {name}", described)
                 self.assertEqual(release.sha(src / name), digest)
-            self.assertIn("patches/qemu/0.53.0/", described)
+            self.assertIn("patches/window/qemu/1.0.0/", described)
+            self.assertIn(f"lists {len(lock['projects'])} public project URLs", described)
+            self.assertIn("unchanged from 0.53.0 (no new patches)", described)
             self.assertIn(release.WINDOW_QT_SOURCE_OFFER, described)
             self.assertIn(release.WINDOW_QT_SOURCE_SUMS, described)
             self.assertIn(release.WINDOW_QT_UPSTREAM, described)
@@ -1393,13 +1621,14 @@ class ReleaseChecks(unittest.TestCase):
         (repo / "patches/BASE.md").write_text("# Test only\n", encoding="utf-8")
         engine, manifest = self.engine_artifact(root, version="1.0.0", files={"emulator.exe": b"next", "emulator-check.exe": b"check",
                                                           "bin/qemu-system-x86_64.exe": b"qemu"})
-        window, descriptor, _ = self.standalone_window_fixture(root, version="1.0.0")
+        authority, baseline, checkout, lock = synthetic_window_source_baseline(root / "registered")
+        window, descriptor, _ = self.standalone_window_fixture(root, version="1.0.0", lock=lock)
         args = SimpleNamespace(next_only=True, build="1.0.0", version="1.0.0", repository=repo,
                                next_shared_runtime=runtime, next_shared_sources=source, prefetch=prefetch,
                                next_engine=engine, next_engine_manifest=manifest, window_archive=window,
-                               window_manifest=descriptor, baseline=root, output=root / "release-out")
+                               window_manifest=descriptor, window_source=checkout, baseline=baseline,
+                               output=root / "release-out")
         current = {"next_only": True, "min_updater": "v0.54.0", "min_automas": "5.9.0-beta.1"}
-        authority, args.baseline = synthetic_window_source_baseline(root / "registered")
         with mock.patch.multiple(release, REPO=authority, HERE=authority / "tools/pubrel",
                                  WINDOW_SOURCES_BASELINE=authority / "release/0.53.0.sources.SHA256SUMS.txt",
                                  WINDOW_SOURCE_LOCK=authority / "tools/build/window-source-lock.json",
@@ -1407,28 +1636,41 @@ class ReleaseChecks(unittest.TestCase):
                                  PAYLOAD_SUMS=pins, next_shared_checksums=mock.DEFAULT) as patched:
             patched["next_shared_checksums"].return_value = {
                 runtime.name: release.sha(runtime), source.name: release.sha(source)}
-            registration = release.window_registration(args.baseline)
+            registration = release.window_registration(args.baseline, args.version, args.window_source)
+            self.assertEqual(registration["lock"], lock)
             self.assertEqual(len(registration["lock"]["projects"]), 53)
             self.assertEqual(len(registration["qt_6_5_3"]), 8)
             yield args, current, registration
 
+    def pin_next_only_cli_fixture(self, args):
+        authority = release.REPO
+        sums = authority / "release" / f"{release.NEXT_SHARED_RELEASE}.SHA256SUMS.txt"
+        sums.write_text("".join(f"{release.sha(p)}  {p.name}\n"
+                                for p in (args.next_shared_runtime, args.next_shared_sources)), encoding="utf-8")
+        gate = authority / "tools/gate/payload.SHA256SUMS.txt"
+        gate.parent.mkdir(parents=True)
+        shutil.copyfile(release.PAYLOAD_SUMS, gate)
+
     def test_next_only_input_cli_uses_merged_window_registration(self):
         root = self.folder()
         with self.next_only_fixture(root) as (args, _, registration):
+            self.pin_next_only_cli_fixture(args)
             authority = release.REPO
-            sums = authority / "release" / f"{release.NEXT_SHARED_RELEASE}.SHA256SUMS.txt"
-            sums.write_text("".join(f"{release.sha(p)}  {p.name}\n"
-                                    for p in (args.next_shared_runtime, args.next_shared_sources)), encoding="utf-8")
-            gate = authority / "tools/gate/payload.SHA256SUMS.txt"
-            gate.parent.mkdir(parents=True)
-            shutil.copyfile(release.PAYLOAD_SUMS, gate)
             command = [sys.executable, "-B", "-I", "-X", "utf8", str(authority / "tools/pubrel/release_tools.py"),
                        "next-only-input-check", "--version", args.version, "--baseline", str(args.baseline)]
             for name in ("next_shared_runtime", "next_shared_sources", "prefetch", "next_engine",
-                         "next_engine_manifest", "window_archive", "window_manifest"):
+                         "next_engine_manifest", "window_archive", "window_manifest", "window_source"):
                 command.extend(("--" + name.replace("_", "-"), str(getattr(args, name))))
             result = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=15)
             self.assertEqual((result.returncode, result.stdout.strip()), (0, "verified"), result.stderr)
+            for flag, expected in (("--version", "explicit numeric release version"),
+                                   ("--window-source", "retained independent window checkout")):
+                i = command.index(flag)
+                rejected = subprocess.run(command[:i] + command[i + 2:], capture_output=True,
+                                          encoding="utf-8", timeout=15)
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn(expected, rejected.stderr)
+                self.assertFalse(args.output.exists())
             # The exact pinned window source lock must match, even with an otherwise valid descriptor.
             lock = registration["lock"]
             self.assertEqual(len(lock["projects"]), 53)
@@ -1616,7 +1858,6 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "source inventory"):
                 release.copy_next_shared_sources(archive, root)
 
-    @unittest.skipUnless(shutil.which("pwsh"), "release chain runs on PowerShell")
     def test_dual_engine_rejects_next_only_changelog_or_snapshot_before_writes(self):
         root = self.folder()
         snapshot = root / "snapshot.json"
@@ -1651,6 +1892,7 @@ class ReleaseChecks(unittest.TestCase):
             release.notes(args)
         self.assertFalse((args.output / "release-notes.md").exists())
 
+    @unittest.skipUnless(shutil.which("pwsh"), "release chain runs on PowerShell")
     def test_next_only_chain_fails_before_writing_worktree(self):
         root = self.folder()
         work = root / "no worktree"
@@ -1668,6 +1910,35 @@ class ReleaseChecks(unittest.TestCase):
                 self.assertNotEqual(p.returncode, 0)
                 self.assertIn(problem, p.stdout + p.stderr)
                 self.assertFalse(work.exists())
+
+    @unittest.skipUnless(shutil.which("pwsh"), "release chain runs on PowerShell")
+    def test_next_only_chain_forwards_version_and_window_checkout_to_startup_gate(self):
+        root = self.folder()
+        work = root / "no worktree"
+        with self.next_only_fixture(root) as (args, _, _):
+            self.pin_next_only_cli_fixture(args)
+            config = root / "local.psd1"
+            config.write_text("@{ Baseline = '" + str(args.baseline).replace("'", "''") + "' }\n", encoding="utf-8")
+            env = {**os.environ, "MODAVD_TOOLS_CONFIG": str(config)}
+            command = ["pwsh", "-NoProfile", "-File", str(release.HERE / "release-chain.ps1"),
+                       "-Build", "1.0", "-Version", args.version, "-WorkRoot", str(work),
+                       "-NextOnly", "-MinUpdater", "0.54.0", "-Python", sys.executable]
+            for flag, member in (("NextSharedRuntime", "next_shared_runtime"),
+                                 ("NextSharedSources", "next_shared_sources"), ("Prefetch", "prefetch"),
+                                 ("NextEngine", "next_engine"), ("NextEngineManifest", "next_engine_manifest"),
+                                 ("WindowArchive", "window_archive"), ("WindowManifest", "window_manifest")):
+                command.extend(("-" + flag, str(getattr(args, member))))
+            for extra, expected in (([], "explicit -Version and -WindowSource"),
+                                    (["-WindowSource", str(args.window_source)], "No ManagerRepo:")):
+                result = subprocess.run(command + extra, env=env, capture_output=True, encoding="utf-8",
+                                        errors="replace", timeout=25)
+                self.assertNotEqual(result.returncode, 0)
+                # PowerShell's concise view wraps and colorizes diagnostics according to the host width.
+                plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", result.stdout + result.stderr)
+                plain = re.sub(r"\n[ \t]*\|[ \t]+", " ", plain)
+                self.assertIn(expected, " ".join(plain.split()))
+                self.assertFalse(work.exists())
+                self.assertFalse(args.output.exists())
 
     def test_independent_window_zip_rejects_bad_manifests(self):
         root = self.folder()
@@ -1701,13 +1972,14 @@ class ReleaseChecks(unittest.TestCase):
                 checks.check_window_paths(names)
         root = self.folder()
         archive, manifest, descriptor = self.standalone_window_fixture(root)
+        with zipfile.ZipFile(archive) as z:
+            bodies = {n: z.read(n) for n in descriptor["files"]}
         with zipfile.ZipFile(archive, "w") as z:
-            for n in descriptor["files"]:
+            for n, content in bodies.items():
                 item = zipfile.ZipInfo(n)
                 if n == "fishtank.exe":
                     item.create_system = 3
                     item.external_attr = 0o120777 << 16
-                content = json.dumps(_window_test_registration()["lock"]).encode() if n == release.WINDOW_SOURCE_MEMBER else ("fixture " + n).encode()
                 z.writestr(item, content)
         descriptor["archive"] = {"size": archive.stat().st_size, "sha256": release.sha(archive)}
         release.save(manifest, descriptor)
@@ -1765,12 +2037,16 @@ class ReleaseChecks(unittest.TestCase):
 
     def test_independent_window_arguments_are_fail_closed(self):
         self.assertIsNone(release.standalone_window_args(SimpleNamespace(), {}))
-        for kw, snapshot in (({"window_archive": "zip"}, {}),
-                             ({"window_archive": "zip", "window_manifest": "json"}, {}),
-                             ({"window_archive": "zip", "window_manifest": "json", "next_engine": "next",
-                               "next_engine_manifest": "next-json"}, {"window_build": True})):
-            with self.assertRaises(ValueError):
+        valid = {"version": "1.0.0", "window_archive": "zip", "window_manifest": "json", "next_engine": "next",
+                 "next_engine_manifest": "next-json", "window_source": "checkout"}
+        for kw, snapshot, error in (({"window_archive": "zip"}, {}, "go together"),
+                                    ({"window_source": "checkout"}, {}, "only goes with"),
+                                    ({**valid, "version": None}, {}, "explicit numeric release version"),
+                                    ({**valid, "next_engine": None}, {}, "checked Next engine"),
+                                    (valid, {"window_build": True}, "Do not combine")):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
                 release.standalone_window_args(SimpleNamespace(**kw), snapshot)
+        self.assertEqual(release.standalone_window_args(SimpleNamespace(**valid), {}), ("zip", "json"))
 
     def test_optional_group_half_set_is_rejected(self):
         root = self.folder()
@@ -6105,7 +6381,13 @@ Invoke-Git $Wt add -- tools/example
         here.mkdir(parents=True)
         shutil.copy(HERE.parent / "local.ps1", here.parent)
         shutil.copy(HERE / "release-chain.ps1", here)
-        (here / "release_tools.py").write_text('print(\'{"version":"1","commit":"0123456789ab"}\')\n')
+        (here / "release_tools.py").write_text(
+            "import subprocess, sys\n"
+            "if sys.argv[1] == 'launcher-check':\n"
+            "    print('{\"version\":\"1\",\"commit\":\"0123456789ab\"}')\n"
+            "else:\n"
+            f"    raise SystemExit(subprocess.call([sys.executable, '-I', {str(HERE / 'release_tools.py')!r}, *sys.argv[1:]]))\n",
+            encoding="utf-8")
         apk = root / "launcher.apk"
         apk.write_bytes(b"fixture")
         env = {**self.chain_env(root), "GIT_ALLOW_PROTOCOL": "file"}
@@ -6122,7 +6404,7 @@ Invoke-Git $Wt add -- tools/example
                    ("collect-changelog.ps1", "release.ps1", "release_tools.py", "release_ci.py")}
         # Stale and unsupported -> updated and supported: advance to the next check (no tags).
         # The reverse must still stop before touching any component.
-        for change, expected in [(current, "里没有比 0.52.0 小的发布 tag"), ({collector: old}, "不支持 -KeepIncoming")]:
+        for change, expected in [(current, "has no release tag"), ({collector: old}, "不支持 -KeepIncoming")]:
             self.commit_files(upstream, change)
             code, out = self.run_script(root, env, here / "release-chain.ps1", *args)
             self.assertNotEqual(code, 0, out)
@@ -6134,7 +6416,7 @@ Invoke-Git $Wt add -- tools/example
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_stops_unregistered_window_before_release_side_effects(self):
         root = self.folder()
-        fixture, baseline = synthetic_window_source_baseline(root)
+        fixture, baseline, source, lock = synthetic_window_source_baseline(root)
         script = fixture / "tools/pubrel/release-chain.ps1"
         fake = root / "bin"
         fake.mkdir()
@@ -6143,16 +6425,16 @@ Invoke-Git $Wt add -- tools/example
                 f'@echo off\necho called>"%~dp0{name}.called"\nexit /b 91\n', encoding="ascii")
         env = {**self.chain_env(root, f"Baseline = '{baseline}'\n"), "PATH": str(fake) + os.pathsep + os.environ["PATH"],
                "GIT_ALLOW_PROTOCOL": "file"}
-        lock = release.load(release.WINDOW_SOURCE_LOCK)
         qemu = next(p for p in lock["projects"] if p["path"] == "external/qemu")
         archive, manifest, descriptor = ReleaseChecks().standalone_window_fixture(
-            root, lambda items: {**items, release.WINDOW_SOURCE_MEMBER: json.dumps(lock).encode()}, version="0.54.0")
+            root, lambda items: {**items, release.WINDOW_SOURCE_MEMBER: json.dumps(lock).encode()}, version=lock["release_version"])
         descriptor["source"].update(repo=qemu["repo"], commit=qemu["commit"])
         release.save(manifest, descriptor)
         inputs = {p: p.read_bytes() for p in (archive, manifest)}
         work = root / "work"
         base = ["-Build", "0.54", "-WorkRoot", str(work), "-Python", sys.executable, "-Repository", str(fixture)]
-        pair = ["-WindowArchive", str(archive), "-WindowManifest", str(manifest)]
+        pair = ["-WindowArchive", str(archive), "-WindowManifest", str(manifest),
+                "-WindowSource", str(source), "-Version", lock["release_version"]]
         code, out = self.run_script(root, env, script, *base, *pair)
         # Registry passed; stop at the next unrelated, intentionally unsatisfied configuration key.
         self.assertNotEqual(code, 0, out)
@@ -6163,6 +6445,8 @@ Invoke-Git $Wt add -- tools/example
         target.unlink()
         for extra, error in [
                 (pair, target.name), (pair + ["-DryRun"], target.name),
+                (pair[:-2], "requires explicit -Version"), (pair[:-4] + pair[-2:], "requires explicit -Version"),
+                (pair[:-1] + ["1.0.1"], "source lock is for release"),
                 (["-WindowArchive", str(archive)], "go together"), (["-WindowManifest", str(manifest)], "go together"),
                 (["-WindowArchive", ""], "go together"),
         ]:
@@ -6187,6 +6471,153 @@ Invoke-Git $Wt add -- tools/example
         self.assertEqual(state.read_bytes(), previous)
         self.assertFalse(list(fake.glob("*.called")))
 
+
+    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
+    def test_independent_window_force_never_removes_its_input(self):
+        root = self.folder()
+        env = self.chain_env(root)
+        (root / "rules.json").write_text("{}", encoding="utf-8")
+        for conflict in ("WindowArchive", "WindowManifest", "WindowSource", "OutputInsideSource"):
+            with self.subTest(conflict=conflict):
+                case = root / conflict
+                out_root = case / "out"
+                output = out_root / "0.53.0-v1.0.0"
+                output.mkdir(parents=True)
+                owner = output / ".modavd-release.json"
+                owner.write_bytes(b"synthetic owned output sentinel")
+                ordinary_archive = case / "archive.zip"
+                ordinary_manifest = case / "manifest.json"
+                ordinary_source = case / "source"
+                archive = output / ordinary_archive.name if conflict == "WindowArchive" else ordinary_archive
+                manifest = output / ordinary_manifest.name if conflict == "WindowManifest" else ordinary_manifest
+                source = output / "window-source" if conflict == "WindowSource" else (
+                    case if conflict == "OutputInsideSource" else ordinary_source)
+                archive.write_bytes(b"archive bytes")
+                manifest.write_bytes(b"manifest bytes")
+                source.mkdir(exist_ok=True)
+                kept = source / "kept.txt"
+                kept.write_bytes(b"precious source sentinel")
+                dummy = str(case)
+                # Provide input paths only; if the guard is missing, an absent test
+                # Python executable guarantees the release tool cannot run.
+                code, msg = self.run_script(
+                    root, env, "release.ps1", "-Build", "0.53", "-Version", "1.0.0", "-Sdk", dummy,
+                    "-Manager", dummy, "-ManagerRepo", dummy, "-ExtrasRepo", dummy, "-Apk", dummy,
+                    "-LauncherRepo", dummy, "-Baseline", dummy, "-Package", dummy, "-Force",
+                    "-OutputRoot", str(out_root), "-NextEngine", str(archive), "-NextEngineManifest", str(manifest),
+                    "-WindowArchive", str(archive), "-WindowManifest", str(manifest), "-WindowSource", str(source),
+                    "-Python", str(case / "must-not-run.exe"), "-SevenZip", str(case / "must-not-run-7z.exe"))
+                self.assertNotEqual(code, 0, msg)
+                expected = ("The release output directory cannot be inside -WindowSource"
+                            if conflict == "OutputInsideSource" else f"-{conflict} cannot be inside the release output directory")
+                self.assertIn(squash(expected), msg, msg)
+                self.assertEqual(archive.read_bytes(), b"archive bytes")
+                self.assertEqual(manifest.read_bytes(), b"manifest bytes")
+                self.assertEqual(kept.read_bytes(), b"precious source sentinel")
+                self.assertEqual(owner.read_bytes(), b"synthetic owned output sentinel")
+
+    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
+    def test_independent_window_rechecks_actual_release_worktree_before_components(self):
+        root = self.folder()
+        fixture, baseline, source, lock = synthetic_window_source_baseline(root)
+        qemu = next(p for p in lock["projects"] if p["path"] == window_source.QEMU)
+        archive, manifest, descriptor = ReleaseChecks().standalone_window_fixture(
+            root, lambda files: {**files, release.WINDOW_SOURCE_MEMBER: json.dumps(lock).encode()},
+            version=lock["release_version"])
+        descriptor["source"].update(repo=qemu["repo"], commit=qemu["commit"])
+        release.save(manifest, descriptor)
+        launcher = root / "launcher"
+        apk = root / "com.modavd.applist_2.apk"
+        apk.write_bytes(b"synthetic launcher")
+        self.commit_files(launcher, {
+            "launcher/AndroidManifest.xml": (
+                b'<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.modavd.applist" '
+                b'android:versionCode="2" android:versionName="1.1.0"/>'),
+            "launcher/src/com/modavd/applist/MainActivity.java": b"class MainActivity {}\n",
+            "release/1.1.0.SHA256SUMS.txt": ReleaseChecks.sums_line(apk.name, apk.read_bytes()).encode(),
+        })
+        (fixture / "tools/pubrel/config/launcher.json").write_text(json.dumps({
+            "version": "1.1.0", "version_code": 2, "commit": release.git(launcher, "rev-parse", "HEAD"),
+        }), encoding="utf-8")
+        (fixture / "tools/pubrel/config/components.SHA256SUMS.txt").write_text(
+            ReleaseChecks.sums_line("components/" + apk.name, apk.read_bytes()), encoding="utf-8")
+        (fixture / "tools/pubrel/chain-components.ps1").write_text(
+            "[IO.File]::WriteAllText($env:MODAVD_TEST_COMPONENT_SENTINEL, 'entered components')\n", encoding="utf-8")
+        # Blank folders are not tracked: add a small stand-in to keep each patch group present.
+        for record in lock["projects"]:
+            if "patch_group" in record:
+                (fixture / "patches" / record["patch_group"] / "fixture.txt").write_text("synthetic", encoding="utf-8")
+        files = {p.relative_to(fixture).as_posix(): p.read_bytes() for p in fixture.rglob("*") if p.is_file()}
+        files[".gitignore"] = b"__pycache__/\n"
+        launcher_before=release.git(launcher,"rev-parse","HEAD")
+        engine, next_meta = root / "engine.zip", root / "next.json"
+        engine.write_bytes(b"unread synthetic engine")
+        next_meta.write_bytes(b"unread synthetic engine manifest")
+        next_src = root / "next-source"
+        next_src.mkdir()
+        exe = fixture / "tools/pubrel/release-chain.ps1"
+        modes = {
+            "old-new": "不支持独立窗口参数",
+            "stale-new": "source lock is for release",
+            "stale-resume": "source lock is for release",
+            "dirty-resume": "未提交改动",
+            "foreign-resume": "不是此仓库的干净发版分支",
+            "unsynced-resume": "未同步",
+            "valid-new": "独立窗口锁已用实际发版 worktree 核验",
+        }
+        for mode, expected in modes.items():
+            with self.subTest(mode=mode):
+                case = root / mode
+                repo, work = case / "repo", case / "work"
+                wt = work / "ModAVD"
+                sentinel = case / "entered"
+                env = {**self.chain_env(root, f"Baseline = '{baseline}'\n"),
+                       "GIT_ALLOW_PROTOCOL": "file", "MODAVD_TEST_COMPONENT_SENTINEL": str(sentinel)}
+                candidate = dict(files)
+                if mode == "old-new":
+                    candidate["tools/pubrel/release.ps1"] = b"param([string]$Version, [string]$WindowArchive)\n"
+                elif mode in ("stale-new", "stale-resume"):
+                    candidate["tools/build/window-source-lock.json"] = json.dumps({**lock, "release_version": "0.53.0"}).encode()
+                self.commit_files(repo, candidate, "v0.53.0")
+                self.main_here(repo)
+                before = release.git(repo, "rev-parse", "HEAD")
+                if mode.endswith("resume") and mode != "foreign-resume":
+                    work.mkdir()
+                    release.git(repo, "worktree", "add", "-q", "-b", "release-prep/1.0.0", str(wt), "HEAD")
+                    if mode == "dirty-resume":
+                        (wt / "tools/pubrel/release_tools.py").write_bytes(b"raise RuntimeError('unsafe edited tool ran')\n")
+                if mode == "foreign-resume":
+                    self.commit_files(wt, {"tools/pubrel/release_tools.py":
+                                           b"raise RuntimeError('unsafe foreign tool ran')\n"})
+                if mode == "unsynced-resume":
+                    self.commit_files(repo, {"upstream.txt": b"later synthetic release base"})
+                    self.main_here(repo)
+                    for release_branch in ("release/0.0", "release/1.0"):
+                        release.git(repo, "update-ref", "refs/remotes/upstream/" + release_branch, "HEAD")
+                repo_before = release.git(repo, "rev-parse", "HEAD")
+                code, out = self.run_script(
+                    root, env, exe, "-Build", "0.53", "-Version", lock["release_version"], "-Repository", str(repo),
+                    "-WorkRoot", str(work), "-ManagerRepo", str(repo), "-ExtrasRepo", str(repo), "-ImeRepo", str(repo),
+                    "-KernelsuRepo", str(repo), "-InstallerApk", str(apk), "-InstallerRepo", str(launcher), "-LauncherRepo", str(launcher), "-LauncherApk", str(apk), "-Python", sys.executable,
+                    "-NoFetch", "-DryRun", "-Until", "components", "-Sdk", str(root), "-NextSrc", str(next_src),
+                    "-NextEngine", str(engine), "-NextEngineManifest", str(next_meta),
+                    "-WindowArchive", str(archive), "-WindowManifest", str(manifest), "-WindowSource", str(source))
+                self.assertIn(squash(expected), out, out)
+                self.assertNotIn(squash("unsafe foreign tool ran"), out, out)
+                self.assertNotIn(squash("unsafe edited tool ran"), out, out)
+                if mode == "valid-new":
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual(sentinel.read_text(encoding="utf-8"), "entered components")
+                else:
+                    self.assertNotEqual(code, 0, out)
+                    self.assertFalse(sentinel.exists())
+                    self.assertNotIn(squash("1. 组件改版本号"), out, out)
+                self.assertEqual(release.git(repo, "rev-parse", "HEAD"), repo_before)
+                self.assertEqual(release.git(launcher, "rev-parse", "HEAD"), launcher_before)
+                if mode == "old-new":
+                    self.assertFalse(wt.exists())
+                if mode in ("stale-resume", "unsynced-resume"):
+                    self.assertEqual(release.git(wt, "rev-parse", "HEAD"), before)
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_dry_run_stops_at_the_launcher_before_anything_else(self):
@@ -6279,6 +6710,7 @@ Invoke-Git $Wt add -- tools/example
             "tools/pubrel/release_tools.py": (HERE / "release_tools.py").read_bytes(),
             "scripts/checks.py": (HERE.parents[1] / "scripts/checks.py").read_bytes(),
             "scripts/launcher_compat.py": (HERE.parents[1] / "scripts/launcher_compat.py").read_bytes(),
+            "scripts/window_source.py": (HERE.parents[1] / "scripts/window_source.py").read_bytes(),
             "tools/pubrel/config/launcher.json": json.dumps(pin).encode(),
             "tools/pubrel/config/components.SHA256SUMS.txt":
                 ReleaseChecks.sums_line("components/" + apk.name, apk.read_bytes()).encode(),

@@ -184,24 +184,34 @@ For the independent Windows window archive, use a new short checkout from the ex
 [`window-source-lock.json`](window-source-lock.json), not a copy of a base Classic SDK or an existing `objs`.
 Use the slim build above to configure only and run `fishtank.py build`; don't run the `install` step that copies the EXE
 into a Classic SDK. On Windows ensure Git checks out tool aliases as real symlinks (set `core.symlinks=true` only in
-the checkout process, and check the aliases before configuring); use the pinned Windows projects too. If the
-manifest's old repohooks upstream is unavailable, first fetch its exact pinned commit into that private Repo
-project's object store, without changing the manifest or picking another revision.
+the checkout process, and check the aliases before configuring); use the pinned Windows projects too. Follow repohooks' branch hint
+in the locked manifest, without editing the manifest or substituting another revision.
 
 ```powershell
-python -I tools/build/package-window.py --source <slim-root> --install <slim-root>/objs/distribution-fishtank/fishtank --licenses <reviewed-window-notices-directory> --output <new-output-dir> --version 0.54.0 --toolchain "<observed toolchain>" --protocol "<verified protocol>"
+python -I tools/build/package-window.py --source <slim-root> --install <slim-root>/objs/distribution-fishtank/fishtank --licenses <reviewed-window-notices-directory> --output <new-output-dir> --version <registered-release-version> --toolchain "<observed toolchain>" --protocol "<verified protocol>"
 ```
 
-The producer checks the manifest and 53 clean public project heads (including the three formerly movable organisation
+The producer checks the manifest and every clean public project head in the lock (including the three formerly movable organisation
 branch heads), verifies the direct window DLL imports, and checks the **full** install inventory, including both
 locations of the Qt WebEngine resources. It uses the exact Windows names expected by the release reader. Licensing
 inputs must contain window-specific `NOTICE.txt` and `NOTICE.csv`, full `LGPL-3.0.txt` and `GPL-3.0.txt` for Qt,
 the pinned QEMU checkout's full `external/qemu/COPYING` as `GPL-2.0.txt`, and applicable third-party texts. The
 GPL-2.0 text retains the QEMU source terms; it does not change the licence of Fishtank's Apache-2.0 source. It writes a ZIP plus schema-1 JSON with the archive and per-file SHA-256
-and size; the ZIP carries the 53-project **build-input** lock. Missing, extra or unsafe files stop packaging.
+and size; the ZIP carries the **build-input** project lock. Missing, extra or unsafe files stop packaging.
+The effective Repo manifest and synced project list must contain exactly the locked set. List each Qt DLL and
+every file under lib64/qt/ in the NOTICE.csv "Binaries using the license" column, not merely in another
+column. Retain this slim checkout so the release tools can verify its local Git objects.
 
 The formal release baseline must contain the same eight official Qt 6.5.3 tarballs as 0.53.0 with the same
-published hashes, and the archive's 53-project lock must match the registered public sources. The source ZIP carries
+published hashes, and the archive's project lock must match the registered public sources. The source ZIP carries
 the lock and a `SOURCES.txt` section. This is the existing source-package convention, not proof of the original Qt Windows CI inputs. Release tools validate the hashes of
 the local source assets offline; the mirror link is a source offer, not an online validation step. Use reviewed
 window-specific notices for releases. No Classic engine or updater behavior changes.
+
+### Rotating the lock for a new release
+
+1. The maintainer replays the new window patches from the public base in ModAVDQemu's `release/<version>` branch and pushes the commit to that public repository. Do the same in the respective public repository if gfxstream or Crashpad changes.
+2. Register `window/qemu/<version>` in `patches/series.json`, `patches/BASE.md` and the patch directory. Register `window/gfxstream/<version>` or `window/crashpad/<version>` for any of those projects changed for this release.
+3. Update `release_version`, each relevant `commit`, `tree` and `patch_group` in `window-source-lock.json`, and update the public `manifest_commit`, `manifest_sha256` and `qemu_copying_sha256` when they actually change. If gfxstream or Crashpad has no new patches, keep its earlier registered group and tree and state `"reuse": {"from_release": "0.53.0", "no_new_patches": true}` (use the actual earlier release). The earlier version, its registered group and the locked commit tree must agree. A newer registered group for the same project, up to and including this release, blocks reuse.
+4. Make a fresh slim checkout with all the locked Git objects; select the manifest with `repo init -m manifests/window.xml`. Do not reuse an AOSP checkout with `local_manifests` or an old `objs`. Rebuild and run `package-window.py --source <slim-root> --version <version>` with the remaining arguments above. If an object is missing, check out the exact named commit rather than switching revisions or weakening verification.
+5. Pass the new archive and manifest, the explicit `-Version`, and `-WindowSource` pointing to that retained checkout when packaging the release. Do not reuse or relabel an older archive.

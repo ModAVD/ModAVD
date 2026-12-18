@@ -65,7 +65,7 @@ try {
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$tokens, [ref]$errors)
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
-$wanted = @('Get-ReleaseVersionLine', 'Invoke-Components', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
+$wanted = @('Invoke-Tool', 'Get-ReleaseVersionLine', 'Invoke-Components', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Open-ReleaseWorktree', 'Get-Rebuilt', 'Get-LatestTag', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
     'Get-PatchExport', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine', 'Get-KernelsuNextInfo', 'Get-KernelsuNextDir',
@@ -113,6 +113,22 @@ function Add-Commit([string]$repo, [string]$name, [string]$content, [string]$mes
     ("$(& $GitExe -C $repo rev-parse HEAD)").Trim()
 }
 function Get-Tree([string]$repo, [string]$rev) { ("$(& $GitExe -C $repo rev-parse "$rev^{tree}")").Trim() }
+
+# The extracted production functions use the real local release tools unless a fixture overrides them.
+$Python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$Tool = Join-Path $PSScriptRoot 'release_tools.py'
+# Use the actual PowerShell-to-Python tag lookup, against a repo with no remote.
+& {
+    $repo = New-Repo (Join-Path $OwnRoot 'cross-major-ime')
+    Add-Commit $repo 'ime/AndroidManifest.xml' '<manifest android:versionName="1.0" android:versionCode="1"/>' 'Historical standalone IME' | Out-Null
+    Invoke-Git $repo tag v1.0.0
+    Add-Commit $repo 'ime/AndroidManifest.xml' '<manifest android:versionName="0.51.0" android:versionCode="5100"/>' 'Current package-aligned IME' | Out-Null
+    Invoke-Git $repo tag v0.51.0
+    $Version = '0.54.3'
+    Check ((Get-LatestTag $repo ime) -ceq 'v0.51.0') 'HostIME: 0.54.3 reuses the current package-aligned IME'
+    $Version = '1.0.0'
+    Check ((Get-LatestTag $repo ime) -ceq 'v0.51.0') 'HostIME: crossing 0.54.x to 1.0.0 still selects v0.51.0, not historical v1.0.0'
+}
 
 # ================= -MinorReason：截取两个子脚本的实参，在磁盘上保存、重读打包指纹
 Write-Host '== MinorReason'
@@ -209,20 +225,27 @@ Write-Host '== MinorReason'
     $NoNextBridge = $false
     $WindowArchive = Join-Path $WorkRoot 'window fixture.zip'
     $WindowManifest = Join-Path $WorkRoot 'window fixture.json'
+    $WindowSource = Join-Path $WorkRoot 'source fixture'
     [IO.File]::WriteAllText($WindowArchive, 'synthetic archive')
     [IO.File]::WriteAllText($WindowManifest, 'synthetic manifest')
+    $lockBlob = 'initial fixture lock'
+    function Try-Git { if ($args[2] -eq 'HEAD:tools/build/window-source-lock.json') { $lockBlob } }
     $withWindow = Get-PackageFingerprint $files
     Check ($withWindow.hash -ne $fp.hash) 'adding an independent window requires repackaging'
+    $lockBlob = 'different fixture lock'
+    Check ($withWindow.hash -ne (Get-PackageFingerprint $files).hash) 'changed window registration requires repackaging'
+    $lockBlob = 'initial fixture lock'
     Invoke-Package $files
     $argv = $calls['release.ps1']
     Check ($argv.Contains('-WindowArchive') -and $argv[$argv.IndexOf('-WindowArchive') + 1] -ceq $WindowArchive -and
-        $argv.Contains('-WindowManifest') -and $argv[$argv.IndexOf('-WindowManifest') + 1] -ceq $WindowManifest) 'both independent window inputs are forwarded'
+        $argv.Contains('-WindowManifest') -and $argv[$argv.IndexOf('-WindowManifest') + 1] -ceq $WindowManifest -and
+        $argv.Contains('-WindowSource') -and $argv[$argv.IndexOf('-WindowSource') + 1] -ceq $WindowSource) 'independent window archive, manifest and source are forwarded'
     [IO.File]::WriteAllText($WindowManifest, 'modified manifest')
     Check ($withWindow.hash -ne (Get-PackageFingerprint $files).hash) 'modified window manifest requires repackaging'
     [IO.File]::WriteAllText($WindowManifest, 'synthetic manifest')
     [IO.File]::WriteAllText($WindowArchive, 'modified archive')
     Check ($withWindow.hash -ne (Get-PackageFingerprint $files).hash) 'modified window archive requires repackaging'
-    $WindowArchive = $WindowManifest = $null
+    $WindowArchive = $WindowManifest = $WindowSource = $null
     Check ($fp.hash -eq (Get-PackageFingerprint $files).hash) 'omitting window inputs keeps the original fingerprint'
     $MinorReason = '改动理由'
     Check (-not (Test-PackageReuse $pk (Get-PackageFingerprint $files))) 'changed reason requires repackaging'

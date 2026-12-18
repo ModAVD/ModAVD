@@ -10,8 +10,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
-import stat
 import subprocess
 import sys
 import zipfile
@@ -21,19 +19,14 @@ ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT / "scripts")]
 import checks
 import fishtank
+import window_source
+from window_source import ordinary
 
 CANONICAL = {name.casefold(): name for name in checks.WINDOW_REQUIRED}
 LOCK = HERE / "window-source-lock.json"
 INVENTORY = HERE / "window-runtime-files.txt"
 LOCK_MEMBER = "LICENSES/window-source-lock.json"
 SOURCE_REPO = "https://github.com/ModAVD/ModAVDQemu"
-
-
-def ordinary(path, *, directory=False):
-    st = path.lstat()
-    kind = stat.S_ISDIR if directory else stat.S_ISREG
-    if not kind(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-        raise ValueError(f"Not an ordinary {'directory' if directory else 'file'}: {path}")
 
 
 def raise_walk_error(exc):
@@ -54,39 +47,32 @@ def tree(path):
             yield file.relative_to(path).as_posix(), file
 
 
-def git(project, *args):
-    # Only query the separately checked-out public repos; don't fetch or modify them.
-    return subprocess.check_output(
-        ["git", "--no-optional-locks", "-C", str(project), *args], text=True, encoding="utf-8").strip()
+git = window_source.git_text
 
 
-def lock_checkout(root):
+def lock_checkout(root, version):
     raw = LOCK.read_bytes()
-    lock = json.loads(raw, object_pairs_hook=checks.strict_json_pairs)
-    if any((root / ".repo/local_manifests").glob("*.xml")):
-        raise ValueError("Local manifest overrides are not part of the pinned public build")
-    checkout = root / ".repo/manifests"
-    manifest = (checkout / "manifests/window.xml").read_bytes()
-    # Public Git bytes are LF; Windows Repo may materialize this text file as CRLF.
-    manifest = hashlib.sha256(manifest.replace(b"\r\n", b"\n")).hexdigest()
-    expected = lock["projects"]
-    if (lock["schema"] != 1 or manifest != lock["manifest_sha256"] or len(expected) != 53
-            or git(checkout, "rev-parse", "HEAD") != lock["manifest_commit"]
-            or len({p["path"] for p in expected}) != 53):
-        raise ValueError("Update/review the complete 53-project checkout lock for the public window manifest")
-    for p in expected:
-        project = root / p["path"]
+    manifest = root / ".repo/manifests" / window_source.MANIFEST_NAME
+    ordinary(manifest)
+    base_text = (ROOT / "patches/BASE.md").read_text(encoding="utf-8")
+    lock, records = window_source.read_lock(raw, manifest.read_bytes(), version, base_text)
+    series = json.loads((ROOT / "patches/series.json").read_bytes(), object_pairs_hook=checks.strict_json_pairs)
+    window_source.check_reused_groups(records, series, version)
+    window_source.check_checkout_inventory(root, records)
+    window_source.verify_objects(root, lock, records)
+    for path, p in records.items():
+        project = root / path
         ordinary(project, directory=True)
-        if (Path(git(project, "rev-parse", "--show-toplevel")).resolve() != project.resolve()
-                or git(project, "rev-parse", "HEAD") != p["commit"]):
-            raise ValueError(f"Checkout does not contain the locked public commit at {p['path']}")
-        if git(project, "status", "--porcelain=v1", "--untracked-files=normal"):
-            raise ValueError(f"Tracked build source differs from its lock: {p['path']}")
-        remotes = (git(project, "remote", "get-url", name) for name in git(project, "remote").splitlines())
-        if not any(url.rstrip("/").removesuffix(".git") == p["repo"] for url in remotes):
-            raise ValueError(f"Expected public source URL not found for {p['path']}")
-    qemu = next(p["commit"] for p in expected if p["repo"] == SOURCE_REPO)
-    return qemu, raw
+        with window_source.require_checkout_objects(path, p["commit"]):
+            if (Path(git(project, "rev-parse", "--show-toplevel")).resolve() != project.resolve()
+                    or git(project, "rev-parse", "HEAD") != p["commit"]):
+                raise ValueError(f"Checkout does not contain the locked public commit at {path}")
+            if git(project, "status", "--porcelain=v1", "--untracked-files=normal"):
+                raise ValueError(f"Tracked build source differs from its lock: {path}")
+            remotes = (git(project, "remote", "get-url", name) for name in git(project, "remote").splitlines())
+            if not any(url.rstrip("/").removesuffix(".git") == p["repo"] for url in remotes):
+                raise ValueError(f"Expected public source URL not found for {path}")
+    return records[window_source.QEMU]["commit"], raw
 
 
 def check_qemu_full_license(source, licenses):
@@ -119,6 +105,8 @@ def package_files(install, licenses):
     for p in license_files.values():
         with p.open("rb") as stream:
             checks.check_window_license_text(stream)
+    with license_files["LICENSES/NOTICE.csv"].open("rb") as stream:
+        window_source.check_notice(stream, members)
     return files
 
 
@@ -140,9 +128,11 @@ def zip_member(target, name, blocks):
 
 
 def build_archive(install, licenses, out, *, version, commit, toolchain, protocol, source_lock):
+    lock = json.loads(source_lock, object_pairs_hook=checks.strict_json_pairs)
+    window_source.check_version(lock, version)
     files = package_files(install, licenses)
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-        raise ValueError("Expected a numeric window/release version, without v prefix")
+    with files["LICENSES/GPL-2.0.txt"].open("rb") as stream:
+        window_source.check_copying(stream, lock)
     # Explicit new output directory avoids replacing earlier artifacts.
     ordinary(out.absolute().parent, directory=True)
     out.mkdir()
@@ -190,7 +180,7 @@ def main():
     try:
         if not args.install.resolve().is_relative_to(args.source.resolve() / "objs"):
             raise ValueError("The install must be under objs/ of the verified private source checkout")
-        commit, lock = lock_checkout(args.source)
+        commit, lock = lock_checkout(args.source, args.version)
         check_qemu_full_license(args.source, args.licenses)
         fishtank.check_dependencies(args.install / fishtank.EXE, args.install)
         files = build_archive(args.install, args.licenses, args.output, version=args.version, commit=commit,
