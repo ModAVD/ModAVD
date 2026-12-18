@@ -108,9 +108,15 @@ class WindowProducerTest(unittest.TestCase):
         checkout = src / ".repo/manifests"
         manifest = checkout / "manifests/window.xml"
         manifest.parent.mkdir(parents=True)
-        original = (window.ROOT / "manifests/window.xml").read_bytes()
+        original = (window.ROOT / "manifests/window.xml").read_bytes() + b"\n<!-- mock checkout manifest bytes -->\n"
         manifest.write_bytes(original)
-        lock = self.registration["lock"]
+        # With a mocked checkout, pin the byte identity of that fixture. The
+        # PR merge worktree may have changed an unrelated public branch hint
+        # since the real checkout lock was pinned at its historic commit.
+        lock = {**self.registration["lock"],
+                "manifest_sha256": hashlib.sha256(original.replace(b"\r\n", b"\n")).hexdigest()}
+        fixture_lock = src / "fixture-producer-lock.json"
+        fixture_lock.write_text(json.dumps(lock), encoding="utf-8")
         expected = {src / p["path"]: p for p in lock["projects"]}
         for project in expected:
             project.mkdir(parents=True)
@@ -134,7 +140,7 @@ class WindowProducerTest(unittest.TestCase):
                 return "https://example.com/other" if issue == "remote" and repo == changed else p["repo"] + ".git"
             self.fail(f"Unexpected command: {args}")
 
-        with mock.patch.object(window, "git", side_effect=verify_git):
+        with mock.patch.object(window, "LOCK", fixture_lock), mock.patch.object(window, "git", side_effect=verify_git):
             commit, raw = window.lock_checkout(src)
             self.assertEqual(commit, self.kw["commit"])
             self.assertEqual(json.loads(raw), lock)
