@@ -503,9 +503,11 @@ $externalProof = Join-Path $sourceProof 'external'
 $ff = Join-Path $externalProof 'ffmpeg+resolved'
 $x = Join-Path $externalProof 'x264+selected'
 $seven = Join-Path $externalProof 'sevenzip+exec'
+$glib = Join-Path $externalProof 'glib+selected'
+$glibRegistry = Join-Path $sourceProof 'build/bazel/registry/modules/glib/2.82.2.bcr.5.aemu'
 $sevenRegistry = Join-Path $sourceProof 'build/bazel/registry/modules/sevenzip/24.09'
 foreach ($dir in @($ff, "$x/windows_msvc-x86_64/lib", "$x/windows_msvc-x86_64/include", "$seven/CPP",
-                   $sevenRegistry, "$externalProof/x264+")) {
+                   $sevenRegistry, $glib, $glibRegistry, "$externalProof/x264+")) {
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
 }
 Invoke-TestGit $ff @('init', '-q') | Out-Null
@@ -521,9 +523,12 @@ Set-Content -LiteralPath "$x/windows_msvc-x86_64/include/x264.h" 'selected heade
 Set-Content -LiteralPath "$seven/MODULE.bazel" 'module(name = "sevenzip", version = "24.09")'
 Set-Content -LiteralPath "$seven/CPP/file.cpp" 'selected sevenzip source'
 Set-Content -LiteralPath "$sevenRegistry/source.json" '{}'
+Set-Content -LiteralPath "$glib/MODULE.bazel" 'module(name = "glib", version = "2.82.2.bcr.5.aemu")'
+Set-Content -LiteralPath "$glib/BUILD.bazel" 'selected patched GLib build'
+Set-Content -LiteralPath "$glibRegistry/source.json" '{}'
 $lines = @('INFO: query output', 'modavd-input|ffmpeg+resolved|ffmpeg', 'modavd-input|x264+selected|x264',
     'modavd-input|sevenzip+exec|7za', 'modavd-input|x264+selected|windows_msvc-x86_64/lib/libx264.lib',
-    'modavd-input|sevenzip+exec|7za')
+    'modavd-input|sevenzip+exec|7za', 'modavd-input|glib+selected|glib')
 $depQuery = Get-NextDependencyArguments $common $target
 Assert-BazelArgumentOrder ($startup + $depQuery) 'cquery'
 if ('--config=release' -notin $depQuery -or '--output=starlark' -notin $depQuery -or $depQuery[-1] -notlike "*deps($target)*") {
@@ -532,12 +537,18 @@ if ('--config=release' -notin $depQuery -or '--output=starlark' -notin $depQuery
 $inputs = Get-NextThirdPartyInputs $sourceProof $sourceProof $lines
 if ($inputs.ffmpeg.commit -cne $ffCommit -or $inputs.x264.version -cne '0.148' -or $inputs.sevenzip.version -cne '24.09' -or
     $inputs.x264.prebuilt_sha256 -cne (Get-NextInputHash "$x/windows_msvc-x86_64/lib/libx264.lib") -or
-    $inputs.sevenzip.registry_source_sha256 -cne (Get-NextInputHash "$sevenRegistry/source.json")) {
+    $inputs.sevenzip.registry_source_sha256 -cne (Get-NextInputHash "$sevenRegistry/source.json") -or
+    $inputs.glib.version -cne '2.82.2.bcr.5.aemu' -or
+    $inputs.glib.resolved_build_sha256 -cne (Get-NextInputHash "$glib/BUILD.bazel")) {
     throw 'Input provenance did not use the selected Git and Bazel dependencies.'
 }
 Set-Content -LiteralPath "$seven/CPP/file.cpp" 'changed sevenzip source'
 if ((Get-NextThirdPartyInputs $sourceProof $sourceProof $lines).sevenzip.resolved_tree_sha256 -ceq $inputs.sevenzip.resolved_tree_sha256) {
     throw 'A same-version changed 7-Zip repository did not change its identifier.'
+}
+Set-Content -LiteralPath "$glibRegistry/source.json" '{"changed":"GLib recipe"}'
+if ((Get-NextThirdPartyInputs $sourceProof $sourceProof $lines).glib.registry_source_sha256 -ceq $inputs.glib.registry_source_sha256) {
+    throw 'A same-version changed GLib registry recipe did not change its identifier.'
 }
 Assert-Failure { Read-NextDependencyRepos ($lines + 'modavd-input|x264+wrong|x264') } 'more than one repository'
 Assert-Failure { Read-NextDependencyRepos (@($lines | Where-Object { $_ -notlike '*/*.lib' })) } 'graph did not resolve'

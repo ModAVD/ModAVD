@@ -1,6 +1,7 @@
 """Offline, release-only verification of the reviewed Windows Next source offer."""
 import base64
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -110,6 +111,8 @@ BUILD_INPUT_SHAPES = {
     "ffmpeg": {"commit": SHA1},
     "x264": {"version": FILENAME, "module_sha256": SHA256, "build_sha256": SHA256,
              "prebuilt_sha256": SHA256, "headers_sha256": SHA256},
+    "glib": {"version": FILENAME, "module_sha256": SHA256, "registry_source_sha256": SHA256,
+             "resolved_build_sha256": SHA256},
     "sevenzip": {"version": FILENAME, "module_sha256": SHA256, "registry_source_sha256": SHA256,
                  "resolved_tree_sha256": SHA256},
 }
@@ -130,6 +133,24 @@ def valid_build_inputs(inputs):
 
 
 def check_build_inputs(lock, info, base):
+    expected = lock.get("reviewed_build_inputs")
+    if not valid_build_inputs(expected):
+        raise ValueError("Next source lock: malformed or incomplete reviewed third-party input identifiers")
+    # Check both records even for the immutable old ZIP. The source payload
+    # must still come from the registration for that historical Windows build.
+    ff = lock["components"]["ffmpeg"]
+    glib = lock["components"]["glib"]
+    seven = lock["components"]["sevenzip"]
+    x264 = lock["components"]["x264"]
+    if (expected["x264"]["version"] != f"0.{x264['api_build']}"
+            or expected["x264"]["prebuilt_sha256"] != x264.get("prebuilt_sha256")):
+        raise ValueError("Next source lock: x264 build version/API or prebuilt hash disagrees with its source registration")
+    if (expected["ffmpeg"]["commit"] != ff["aosp_commit"]
+            or expected["sevenzip"]["version"] != seven["upstream_tag"]
+            or expected["sevenzip"]["module_sha256"] != seven["members_sha256"]["MODULE.bazel"]
+            or expected["sevenzip"]["registry_source_sha256"] != seven["members_sha256"]["source.json"]
+            or any(expected["glib"][field] != glib.get(field) for field in BUILD_INPUT_SHAPES["glib"])):
+        raise ValueError("Next source lock: reviewed build identifiers do not match the pinned source registration")
     if BUILD_INPUTS not in info:
         # An already released, byte-for-byte pinned engine predates provenance.
         # This is not a wildcard and doesn't excuse a malformed present field.
@@ -143,18 +164,6 @@ def check_build_inputs(lock, info, base):
     actual = info[BUILD_INPUTS]
     if not valid_build_inputs(actual):
         raise ValueError("Next source offer: malformed or incomplete third-party input identifiers. " + UPDATE_INPUTS)
-    expected = lock.get("reviewed_build_inputs")
-    if not valid_build_inputs(expected):
-        raise ValueError("Next source lock: malformed or incomplete reviewed third-party input identifiers")
-    # Tie the selected FFmpeg and sevenzip profile to the original source
-    # registrations, so editing one section alone doesn't silently relabel it.
-    ff = lock["components"]["ffmpeg"]
-    seven = lock["components"]["sevenzip"]
-    if (expected["ffmpeg"]["commit"] != ff["aosp_commit"]
-            or expected["sevenzip"]["version"] != seven["upstream_tag"]
-            or expected["sevenzip"]["module_sha256"] != seven["members_sha256"]["MODULE.bazel"]
-            or expected["sevenzip"]["registry_source_sha256"] != seven["members_sha256"]["source.json"]):
-        raise ValueError("Next source lock: reviewed build identifiers do not match the pinned source registration")
     changed = [name for name, profile in expected.items() if actual[name] != profile]
     if changed:
         raise ValueError("Next source offer: selected third-party inputs changed: " + ", ".join(changed)
@@ -181,6 +190,74 @@ def check_assets(src, lock):
         checked_file(src, name, record)
     check_sevenzip_module(src, lock["components"]["sevenzip"])
     check_x264_snapshot(src, lock)
+
+
+def glib_source_records(lock):
+    glib = lock["components"]["glib"]
+    records = (glib["archive"], glib["module"])
+    names = [record["name"] for record in records]
+    if (not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", glib["shared_release"])
+            or not FILENAME.fullmatch(glib["version"])
+            or any(not FILENAME.fullmatch(name) for name in names)
+            or len({n.casefold() for n in names}) != 2
+            or {n.casefold() for n in names} & {n.casefold() for n in lock["assets"]}
+            or any(not isinstance(r["size"], int) or not 0 < r["size"] <= 64 * 1024 * 1024
+                   or not SHA256.fullmatch(r["sha256"]) for r in records)
+            or glib["module"]["size"] > 1024 * 1024):
+        raise ValueError("Next source lock: invalid or colliding shared GLib source registration")
+    return glib, records
+
+
+def check_glib_module(payload, glib):
+    # The outer module archive and original tarball are already byte-pinned.
+    # Read only the two small, known registry members, and connect its SRI
+    # back to the shared GNOME original. Never extract archive paths.
+    prefix = f"build/bazel/registry/modules/glib/{glib['version']}/"
+    fields = {"MODULE.bazel": "module_sha256", "source.json": "registry_source_sha256"}
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:xz") as tar:
+        for name, field in fields.items():
+            matches = [member for member in tar.getmembers() if member.name == prefix + name]
+            if len(matches) != 1 or not matches[0].isfile() or matches[0].size > 64 * 1024:
+                raise ValueError(f"Next source offer: missing or invalid GLib registry member {name}")
+            body = tar.extractfile(matches[0]).read()
+            if hashlib.sha256(body).hexdigest() != glib[field]:
+                raise ValueError(f"Next source offer: GLib registry member does not match its registration: {name}")
+            if name == "source.json":
+                pin = json.loads(body)
+                sri = "sha256-" + base64.b64encode(bytes.fromhex(glib["archive"]["sha256"])).decode("ascii")
+                if pin.get("integrity") != sri or pin.get("url") != glib["archive"]["url"]:
+                    raise ValueError("Next source offer: GLib registry does not identify the pinned original archive")
+
+
+def check_shared_glib_files(source, lock):
+    glib, records = glib_source_records(lock)
+    _, module = [checked_file(source, r["name"], r, message="missing or changed shared GLib source")
+                 for r in records]
+    check_glib_module(module.read_bytes(), glib)
+
+
+def check_shared_glib_zip(archive, lock):
+    # Next-only uses the original shared source ZIP. Its existing donor gate
+    # checks the whole artifact; this checks the exact two carried members
+    # against the GLib registration too.
+    glib, records = glib_source_records(lock)
+    prefix = f"ModAVD-{glib['shared_release']}-sources/"
+    with zipfile.ZipFile(archive) as z:
+        for record in records:
+            name = prefix + record["name"]
+            matches = [member for member in z.infolist() if member.orig_filename.casefold() == name.casefold()]
+            if (len(matches) != 1 or matches[0].orig_filename != name or matches[0].is_dir()
+                    or matches[0].file_size != record["size"]):
+                raise ValueError(f"Next source offer: missing or invalid shared GLib ZIP member: {record['name']}")
+            with z.open(matches[0]) as inp:
+                if record is glib["module"]:
+                    module = inp.read()
+                    digest = hashlib.sha256(module).hexdigest()
+                else:
+                    digest = hashlib.file_digest(inp, "sha256").hexdigest()
+            if digest != record["sha256"]:
+                raise ValueError(f"Next source offer: changed shared GLib ZIP member: {record['name']}")
+    check_glib_module(module, glib)
 
 
 def checked_firmware_set(lock, actual):
@@ -229,7 +306,7 @@ def describe(lock, info):
              f"  Registered AOSP Goldfish base: {info['base_commit']}.",
              f"  Exact inputs, firmware file hashes, upstream commits, build recipes and licenses: {LOCK_NAME}."]
     if BUILD_INPUTS in info:
-        lines.append("  Selected FFmpeg, Windows x264 and 7-Zip inputs match the reviewed build profile.")
+        lines.append("  Selected FFmpeg, Windows x264, GLib and 7-Zip inputs match the reviewed build profile.")
     else:
         lines.append("  This exact previously released ZIP predates build-input identifiers; its reviewed "
                      "legacy artifact SHA-256 is pinned in the lock.")
@@ -242,6 +319,9 @@ def describe(lock, info):
     lines.extend(f"  {name} SHA-256 {record['sha256']} — {record['url']}"
                  + (" (decode Gitiles TEXT/Base64)" if record.get("transport") == "gitiles-base64" else "")
                  for name, record in sorted(lock["assets"].items()))
+    glib, shared = glib_source_records(lock)
+    lines.append(f"  GLib: exact source artifacts retained from the v{glib['shared_release']} shared source offer:")
+    lines.extend(f"    {r['name']} SHA-256 {r['sha256']} — {r['url']}" for r in shared)
     if mirrors := lock.get("supplemental_mirrors"):
         lines.append("  Optional organization mirrors (same pinned bytes; offline verification never fetches them):")
         lines.extend(f"    {mirror['label']}: {mirror['release']} ({', '.join(mirror['files'])})"

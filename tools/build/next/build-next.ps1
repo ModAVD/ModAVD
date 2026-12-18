@@ -625,8 +625,8 @@ function Find-NextArtifact {
 # Android registry is not represented in MODULE.bazel.lock's registry hashes,
 # and a MODULE.bazel declaration alone does not prove selection.
 function Get-NextDependencyArguments([string[]]$Common, [string]$Target) {
-    $query = 'filter(":(ffmpeg|x264|7za|windows_msvc-x86_64/lib/libx264[.]lib)$", deps(' + $Target + '))'
-    $expr = "--starlark:expr='modavd-input|' + target.label.repo_name + '|' + target.label.name if not target.label.package else ''"
+    $query = 'filter(":(ffmpeg|x264|7za|glib|windows_msvc-x86_64/lib/libx264[.]lib)$", deps(' + $Target + '))'
+    $expr = "--starlark:expr='modavd-input|' + target.label.repo_name + '|' + target.label.name if not target.label.package or (target.label.package == 'glib' and target.label.name == 'glib') else ''"
     return @('cquery') + $Common + @('--config=release', '--output=starlark', $expr, $query)
 }
 
@@ -634,7 +634,7 @@ function Read-NextDependencyRepos([string[]]$Lines) {
     $repos = @{}
     foreach ($line in $Lines) {
         if (!$line.StartsWith('modavd-input|', [StringComparison]::Ordinal)) { continue }
-        if ($line -cnotmatch '^modavd-input\|([A-Za-z0-9_][A-Za-z0-9_.+~-]*)\|(ffmpeg|x264|7za|windows_msvc-x86_64/lib/libx264[.]lib)$') {
+        if ($line -cnotmatch '^modavd-input\|([A-Za-z0-9_][A-Za-z0-9_.+~-]*)\|(ffmpeg|x264|7za|glib|windows_msvc-x86_64/lib/libx264[.]lib)$') {
             throw "Next third-party inputs: malformed Bazel dependency label: $line"
         }
         $repo, $label = $Matches[1], $Matches[2]
@@ -643,7 +643,7 @@ function Read-NextDependencyRepos([string[]]$Lines) {
         }
         $repos[$label] = $repo
     }
-    foreach ($label in 'ffmpeg', 'x264', '7za', 'windows_msvc-x86_64/lib/libx264.lib') {
+    foreach ($label in 'ffmpeg', 'x264', '7za', 'glib', 'windows_msvc-x86_64/lib/libx264.lib') {
         if (!$repos.ContainsKey($label)) { throw "Next third-party inputs: release graph did not resolve $label" }
     }
     if ($repos.x264 -cne $repos['windows_msvc-x86_64/lib/libx264.lib']) {
@@ -701,6 +701,7 @@ function Get-NextThirdPartyInputs([string]$SourceRoot, [string]$OutputBase, [str
     $ffmpeg = Join-Path $external $repos.ffmpeg
     $x264 = Join-Path $external $repos.x264
     $sevenzip = Join-Path $external $repos['7za']
+    $glib = Join-Path $external $repos.glib
 
     # The current FFmpeg build compiles an AOSP Git checkout, not a prebuilt.
     # Refuse a different layout rather than mislabelling it with another HEAD.
@@ -718,6 +719,9 @@ function Get-NextThirdPartyInputs([string]$SourceRoot, [string]$OutputBase, [str
     $xModule = Join-Path $x264 'MODULE.bazel'
     $sevenModule = Join-Path $sevenzip 'MODULE.bazel'
     $sevenVersion = Get-NextInputModuleVersion $sevenModule 'sevenzip'
+    $glibModule = Join-Path $glib 'MODULE.bazel'
+    $glibVersion = Get-NextInputModuleVersion $glibModule 'glib'
+    $glibRegistry = Join-Path $SourceRoot "build/bazel/registry/modules/glib/$glibVersion/source.json"
     $registry = Join-Path $SourceRoot "build/bazel/registry/modules/sevenzip/$sevenVersion/source.json"
     return [ordered]@{
         ffmpeg = [ordered]@{ commit = $ffCommit }
@@ -733,6 +737,12 @@ function Get-NextThirdPartyInputs([string]$SourceRoot, [string]$OutputBase, [str
             module_sha256 = Get-NextInputHash $sevenModule
             registry_source_sha256 = Get-NextInputHash $registry
             resolved_tree_sha256 = Get-NextInputTreeHash $sevenzip
+        }
+        glib = [ordered]@{
+            version = $glibVersion
+            module_sha256 = Get-NextInputHash $glibModule
+            registry_source_sha256 = Get-NextInputHash $glibRegistry
+            resolved_build_sha256 = Get-NextInputHash (Join-Path $glib 'BUILD.bazel')
         }
     }
 }

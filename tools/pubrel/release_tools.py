@@ -1323,7 +1323,8 @@ def preflight(args):
         engine_info = next_engine_info(next_engine, next_engine_manifest, version,
                                        Path(repo) / "patches/series.json" if repo else None)
         if getattr(args, "verify_next_source_offer", False):
-            _, lock = next_source_inputs(args.baseline, engine_info)
+            _, lock = next_source_inputs(args.baseline, engine_info,
+                                         shared_glib_zip=shared_glib_zip(args, getattr(args, "next_only", False)))
             next_source_support().check_firmware_zip(next_engine, lock)
     # Once a release shipped the new engine every later one must carry it, or the incremental update deletes it.
     check_next_engine_carried(getattr(args, "repository", None), version, bool(next_engine))
@@ -4765,6 +4766,7 @@ def bundle(args):
         if load(source / next_sources.LOCK_NAME) != lock:
             raise ValueError("Next source offer: staged lock does not match the reviewed registration")
         next_sources.check_assets(source, lock)
+        next_sources.check_shared_glib_files(source, lock)
         if next_sources.describe(lock, engine) not in (source / "SOURCES.txt").read_text(encoding="utf-8"):
             raise ValueError("Next source offer: staged SOURCES.txt is missing the registered Next sources")
     files = sorted(source.iterdir())
@@ -5095,7 +5097,17 @@ def cached_privacy_scan(privacy, files, allowlist, cache_path, write_only=False)
     return report
 
 
-def next_source_inputs(baseline, engine):
+def shared_glib_zip(args, next_only):
+    if not next_only:
+        return None
+    archive = getattr(args, "next_shared_sources", None)
+    if not archive:
+        raise ValueError("Next source offer: Next-only needs the v0.53.0 shared source ZIP for GLib")
+    no_links(archive)
+    return archive
+
+
+def next_source_inputs(baseline, engine, *, shared_glib_zip=None):
     next_sources = next_source_support()
     lock = next_sources.load_lock()
     next_sources.check_engine_base(lock, engine)
@@ -5104,6 +5116,12 @@ def next_source_inputs(baseline, engine):
     src = Path(baseline) / next_sources.BASELINE_DIR
     no_links(src)
     next_sources.check_assets(src, lock)
+    if shared_glib_zip:
+        next_sources.check_shared_glib_zip(shared_glib_zip, lock)
+    else:
+        shared = Path(baseline) / "source"
+        no_links(shared)
+        next_sources.check_shared_glib_files(shared, lock)
     return src, lock
 
 
@@ -5130,10 +5148,12 @@ def release_sources(args):
         sources(args)
         return
     next_sources = next_source_support()
-    src, lock = next_source_inputs(args.baseline, engine)
+    src, lock = next_source_inputs(args.baseline, engine,
+                                   shared_glib_zip=shared_glib_zip(args, data.get("next_only")))
     check_staged_next_firmware(out, data["version"], lock)
     sources(args)
     dest = out / "source"
+    next_sources.check_shared_glib_files(dest, lock)
     summary_path = out / "logs/source-assets.json"
     summary = load(summary_path)
     for name, record in sorted(lock["assets"].items()):

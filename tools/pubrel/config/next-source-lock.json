@@ -45,6 +45,29 @@
       "upstream_tag": "24.09",
       "upstream_commit": "e5431fa6f5505e385c6f9367260717e9c47dc2ee"
     },
+    "glib": {
+      "description": "GLib/GModule 2.82.2 for Windows Next QEMU, with the reviewed AOSP Bazel overlay and three patches. Reuse the original pair already carried by the v0.53.0 source offer.",
+      "spdx": "LGPL-2.1-or-later (follow upstream file-specific notices)",
+      "version": "2.82.2.bcr.5.aemu",
+      "shared_release": "0.53.0",
+      "registry_commit": "3085c55124eb9bcf544c56032d154a1c7b3bdbf6",
+      "module_sha256": "718e3d93b2091d3ca7e74a90ca87ff17fdd5ee08071a7fe10985f54371236adc",
+      "registry_source_sha256": "1efdbd403a8b69a05480732968652c83416999c8557a2962e9b8e96c1e1477c6",
+      "resolved_build_sha256": "e0aac66c9c8f8ece61a1df02358d190aaf100afe3263dc431aff74ef8fd88344",
+      "archive": {
+        "name": "glib-2.82.2.tar.xz",
+        "size": 5555528,
+        "sha256": "ab45f5a323048b1659ee0fbda5cecd94b099ab3e4b9abf26ae06aeb3e781fd63",
+        "url": "https://download.gnome.org/sources/glib/2.82/glib-2.82.2.tar.xz"
+      },
+      "module": {
+        "name": "build-bazel-862d0ec34f27-glib-2.82.2.bcr.5.aemu.tar.xz",
+        "size": 28696,
+        "sha256": "54184dcc00f0d19d381a100e4f58c3c1adce008367ba37df76acf0f3fa1e936e",
+        "url": "https://github.com/ModAVD/ModAVD/releases/tag/v0.53.0",
+        "registry_url": "https://android.googlesource.com/platform/build/bazel/+/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/registry/modules/glib/2.82.2.bcr.5.aemu"
+      }
+    },
     "firmware": {
       "description": "Firmware and keymaps are pinned to QEMU 11 pc-bios. SeaBIOS BIOS/VGA, iPXE EFI and the historical EDK II EfiRom tool sources and QEMU recipes are offered separately; QEMU-native ROM sources and textual keymaps belong to the pinned QEMU tree.",
       "seabios": {
@@ -112,6 +135,12 @@
       "build_sha256": "a87d53d48fb94636aa75b6c7bef1961e72bb67cbad39e84bbfaf0e5f699a954d",
       "prebuilt_sha256": "53ea2c28a573ed86b8313acee4f968cc05cdb98128615880a1d5e0046873a7a2",
       "headers_sha256": "833fdc14b4f397fedc463ef706bd4c02f775a25e330a7e77cfab286e2fd2c4b2"
+    },
+    "glib": {
+      "version": "2.82.2.bcr.5.aemu",
+      "module_sha256": "718e3d93b2091d3ca7e74a90ca87ff17fdd5ee08071a7fe10985f54371236adc",
+      "registry_source_sha256": "1efdbd403a8b69a05480732968652c83416999c8557a2962e9b8e96c1e1477c6",
+      "resolved_build_sha256": "e0aac66c9c8f8ece61a1df02358d190aaf100afe3263dc431aff74ef8fd88344"
     },
     "sevenzip": {
       "version": "24.09",
