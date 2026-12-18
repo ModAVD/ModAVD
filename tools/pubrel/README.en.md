@@ -353,7 +353,8 @@ instead of a -w SDK. Chain step 0, preflight and assembly check the existing sou
 all eight Qt 6.5.3 module tarballs must match the published 0.53.0 and frozen source checksums,
 and the ZIP's LICENSES/window-source-lock.json and QEMU revision must match the repository's
 53-project lock and registered patch trees (patches/BASE.md). The source ZIP carries the lock
-and a SOURCES.txt entry. This is the existing source-bundle convention, not a reconstruction
+and a SOURCES.txt entry linking the [official ModAVD Qt source mirror and checksums](https://github.com/ModAVD/ModAVDQt/releases/tag/v6.5.3)
+and the original Qt Project upstream. This is the existing source-bundle convention, not a reconstruction
 of Google's exact upstream CI inputs. Missing or modified source assets stop the release.
 Confirm the upgrade route before distribution.
 

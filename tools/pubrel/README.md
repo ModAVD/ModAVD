@@ -371,7 +371,8 @@ sdk/emulator，独立窗口在 window/，不再额外放一份旧的根目录 fi
 传独立归档时发布链默认挑完整经典 SDK，不挑 -w SDK。发布链第 0 步、预检和组包用已有发版基准核源码登记：
 八份 Qt 6.5.3 官方模块源码需对上 0.53.0 公开校验和及冻结的基准校验和；归档内的
 LICENSES/window-source-lock.json 及 QEMU 提交须对上仓库钉好的 53 项清单和登记的补丁树（patches/BASE.md）。
-源码 ZIP 会带锁表和 SOURCES.txt 的独立窗口段落。沿用 0.53.0 源码包做法，不声称还原 Google 当时 CI 的
+源码 ZIP 带锁表和 SOURCES.txt 的独立窗口段落，附 [ModAVD 官方 Qt 源码镜像和校验表](https://github.com/ModAVD/ModAVDQt/releases/tag/v6.5.3)及 Qt Project 上游地址。
+沿用 0.53.0 源码包做法，不声称还原 Google 当时 CI 的
 确切输入。缺项或内容改变就停止；实际发放前仍需核升级路线。
 
 生产者输入 ZIP 的根就是窗口运行时，不能带顶级目录前缀或目录条目。配套 JSON 的 schema=1、

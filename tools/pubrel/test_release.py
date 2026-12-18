@@ -1246,6 +1246,9 @@ class ReleaseChecks(unittest.TestCase):
                 self.assertIn(f"{digest}  {name}", described)
                 self.assertEqual(release.sha(src / name), digest)
             self.assertIn("patches/qemu/0.53.0/", described)
+            self.assertIn(release.WINDOW_QT_SOURCE_OFFER, described)
+            self.assertIn(release.WINDOW_QT_SOURCE_SUMS, described)
+            self.assertIn(release.WINDOW_QT_UPSTREAM, described)
             self.assertIn("not a reconstruction", described)
             different = root / "wrong-snapshot"
             different.mkdir()

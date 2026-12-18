@@ -2936,6 +2936,9 @@ def require_window_manager(own):
 WINDOW_SOURCE_LOCK = REPO / "tools/build/window-source-lock.json"
 WINDOW_SOURCE_MEMBER = "LICENSES/window-source-lock.json"
 WINDOW_SOURCES_BASELINE = REPO / "release/0.53.0.sources.SHA256SUMS.txt"
+WINDOW_QT_SOURCE_OFFER = "https://github.com/ModAVD/ModAVDQt/releases/tag/v6.5.3"
+WINDOW_QT_SOURCE_SUMS = "https://github.com/ModAVD/ModAVDQt/releases/download/v6.5.3/SHA256SUMS.txt"
+WINDOW_QT_UPSTREAM = "https://download.qt.io/archive/qt/6.5/6.5.3/submodules/"
 WINDOW_QT_MODULES = ("qtbase", "qtdeclarative", "qtimageformats", "qtpositioning",
                      "qtsvg", "qtwebchannel", "qtwebengine", "qtwebsockets")
 WINDOW_PATCH_GROUPS = {"external/qemu": "qemu/0.53.0", "hardware/google/gfxstream": "gfxstream/0.53.0",
@@ -4627,6 +4630,9 @@ def window_sources_text(window):
             f"{replay}\n"
             "  Qt 6.5.3, including WebEngine: the same eight official module source tarballs as 0.53.0,\n"
             "  shipped in this source bundle, matching the published 0.53.0 source checksums.\n"
+            f"  Upstream Qt Project source: {WINDOW_QT_UPSTREAM}\n"
+            f"  ModAVD source mirror (unmodified upstream tarballs): {WINDOW_QT_SOURCE_OFFER}\n"
+            f"  Mirror checksum file: {WINDOW_QT_SOURCE_SUMS}\n"
             f"{qt}\n"
             "  This records the release source convention; it is not a reconstruction of the exact\n"
             "  upstream Qt Windows CI inputs. Refer to sdk/emulator/window/LICENSES for licences and notices.\n")
