@@ -5677,6 +5677,23 @@ Show 'no-engine-after-series'
         self.assertEqual(rows["engine-changed"][4], hashlib.sha256(b"other").hexdigest())
 
     @unittest.skipUnless(PWSH, "needs pwsh")
+    def test_issue_for_unshipped_engine_patch_is_held_without_network(self):
+        self.folder()
+        text = self.ps_functions("release-chain.ps1", "Find-Issues") + r"""
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$IssueNumbers = @('718')
+$script:EngineReusePlan = [pscustomobject]@{version='0.54.0';omitted=@([pscustomobject]@{issues=@(718);pr=727})}
+function Note([string]$m) { Write-Host $m }
+function Get-GhJson { throw 'held issue should not be queried' }
+Find-Issues @() | ConvertTo-Json -Compress
+"""
+        code, got = self.pwsh_script(text)
+        self.assertEqual(code, 0, got)
+        self.assertIn("补丁没进这一版的引擎", got)
+        rows = json.loads(got.strip().splitlines()[-1])
+        self.assertEqual([(r["Issue"], r["Kind"], r["Prs"]) for r in rows], [(718, "hold", [])])
+
+    @unittest.skipUnless(PWSH, "needs pwsh")
     def test_package_reuse_is_refused_when_the_patch_plan_changed(self):
         """A matching fingerprint is not the last word: carrying the new engine, the build manifest is checked
         against the current next/ series again before the old package is reused. Only an unchanged plan reuses."""
@@ -5687,8 +5704,8 @@ Show 'no-engine-after-series'
         (out / "ModAVD-0.50.0-win-x64.zip").write_bytes(b"old package")
         wt = root / "wt"
         (wt / "patches").mkdir(parents=True)
+        ReleaseChecks().next_engine_base(wt / "patches")
         series = wt / "patches/series.json"
-        manifest = root / "build-next-manifest.json"
         base, tree = "a" * 40, "b" * 40
         rows = [{"dir": "qemu/0.50.0", "repo": "external/qemu", "base": base, "count": 9, "tree": base},
                 {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": base, "count": 5, "tree": tree}]
@@ -5696,15 +5713,18 @@ Show 'no-engine-after-series'
         def write_plan(rows):
             series.write_text(json.dumps(rows), encoding="utf-8")
 
+        g = {**{k: v for k, v in rows[1].items() if k != "count"}, "patches": rows[1]["count"],
+             "replayed": True, "head": "c" * 40}
+        archive, manifest = ReleaseChecks().engine_artifact(root, groups=[g])
+        original = release.load(manifest)
+
         def write_manifest(**group):
-            g = {**{k: v for k, v in rows[1].items() if k != "count"}, "patches": rows[1]["count"], "replayed": True, **group}
-            manifest.write_text(json.dumps({"schema": 2, "groups": [g]}), encoding="utf-8")
+            release.save(manifest, {**original, "groups": [{**original["groups"][0], **group}]})
 
         write_plan(rows)
-        write_manifest()
         text = self.ps_functions("release-chain.ps1", "Test-PackageReuse") + f"""
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $NextEngine = '{root / "engine.zip"}'; $NextEngineManifest = '{manifest}'
+$Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $NextEngine = '{archive}'; $NextEngineManifest = '{manifest}'
 $Python = '{sys.executable}'; $Tool = '{HERE / "release_tools.py"}'
 function Note([string]$m) {{ Write-Host "NOTE $m" }}
 function Test-PackageWorktree {{ $true }}
@@ -5740,7 +5760,7 @@ $fp = @{{ hash = 'fp' }}
         got = run()
         self.assertIn("match True", got)
         write_plan([rows[0], {**rows[1], "count": 6}])
-        text_engine = text.replace("$NextEngine = '" + str(root / "engine.zip") + "'", "$NextEngine = ''")
+        text_engine = text.replace("$NextEngine = '" + str(archive) + "'", "$NextEngine = ''")
         code, got = self.pwsh_script(text_engine)
         self.assertEqual(code, 0, got)
         self.assertIn("match True", got)
