@@ -1,0 +1,289 @@
+From c388617d7fbbbad50f0171c9b485780044817911 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 01:39:08 +0900
+Subject: [PATCH] mm/page_reporting: add opt-in resumable manual reporting
+
+Allow an explicit, resumable free-page report at a caller-selected order without changing the default reporting order. Yield after eight batches per slice; keep existing zone watermarks and virtio reporting interface.
+
+Kernel source base: Android common android16-6.12-2026-06_r19 (4f69fc7b210c4319e69b69cd861e6efa5b096e2a).
+---
+ mm/page_reporting.c | 154 +++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 137 insertions(+), 17 deletions(-)
+
+diff --git a/mm/page_reporting.c b/mm/page_reporting.c
+index e4c428e..93c1118 100644
+--- a/mm/page_reporting.c
++++ b/mm/page_reporting.c
+@@ -7,6 +7,8 @@
+ #include <linux/module.h>
+ #include <linux/delay.h>
+ #include <linux/scatterlist.h>
++#include <linux/kstrtox.h>
++#include <linux/string.h>
+ 
+ #include "page_reporting.h"
+ #include "internal.h"
+@@ -49,6 +51,70 @@ EXPORT_SYMBOL_GPL(page_reporting_order);
+ 
+ #define PAGE_REPORTING_DELAY	(2 * HZ)
+ static struct page_reporting_dev_info __rcu *pr_dev_info __read_mostly;
++static DEFINE_MUTEX(page_reporting_mutex);
++
++/* Bound a work slice, not the total amount the manual scan can report. */
++#define PAGE_REPORTING_SLICE_BATCHES 8
++#define PAGE_REPORTING_SLICE_DELAY msecs_to_jiffies(250)
++static int page_reporting_manual_order = -1;
++static bool page_reporting_manual_paused;
++
++struct page_reporting_burst {
++	unsigned int left;
++	unsigned int batches;
++	unsigned int blocks;
++	unsigned long pages;
++	unsigned int watermark_skips;
++};
++
++static int page_reporting_now_set(const char *val, const struct kernel_param *kp)
++{
++	struct page_reporting_dev_info *prdev;
++	unsigned int order;
++	bool pause = sysfs_streq(val, "pause");
++	bool resume = sysfs_streq(val, "resume");
++	int err;
++
++	if (!pause && !resume) {
++		err = kstrtouint(val, 0, &order);
++		if (err)
++			return err;
++		if (order > 9 || order > MAX_PAGE_ORDER)
++			return -EINVAL;
++	}
++
++	mutex_lock(&page_reporting_mutex);
++	prdev = rcu_dereference_protected(pr_dev_info,
++					lockdep_is_held(&page_reporting_mutex));
++	if (!prdev) {
++		err = -ENODEV;
++	} else if (pause || resume) {
++		if (READ_ONCE(page_reporting_manual_order) < 0) {
++			err = -ENOENT;
++		} else {
++			WRITE_ONCE(page_reporting_manual_paused, pause);
++			if (resume)
++				mod_delayed_work(system_wq, &prdev->work, 0);
++			err = 0;
++		}
++	} else if (READ_ONCE(page_reporting_manual_order) >= 0) {
++		err = -EBUSY;
++	} else {
++		WRITE_ONCE(page_reporting_manual_paused, false);
++		WRITE_ONCE(page_reporting_manual_order, (int)order);
++		mod_delayed_work(system_wq, &prdev->work, 0);
++		err = 0;
++	}
++	mutex_unlock(&page_reporting_mutex);
++	return err;
++}
++
++static const struct kernel_param_ops page_reporting_now_ops = {
++	.set = page_reporting_now_set,
++};
++
++module_param_cb(page_reporting_now, &page_reporting_now_ops, NULL, 0200);
++MODULE_PARM_DESC(page_reporting_now, "Start a sliced free-page scan at order 0-9, or pause/resume it");
+ 
+ enum {
+ 	PAGE_REPORTING_IDLE = 0,
+@@ -142,10 +208,31 @@ page_reporting_drain(struct page_reporting_dev_info *prdev,
+  * idle. We will cycle through the first 3 stages until we cannot obtain a
+  * full scatterlist of pages, in that case we will switch to idle.
+  */
++static int page_reporting_send(struct page_reporting_dev_info *prdev,
++			       struct scatterlist *sgl, unsigned int nents,
++			       struct page_reporting_burst *burst)
++{
++	struct scatterlist *sg;
++	unsigned int i;
++	int err = prdev->report(prdev, sgl, nents);
++
++	if (burst) {
++		burst->left--;
++		if (!err) {
++			burst->batches++;
++			burst->blocks += nents;
++			for_each_sg(sgl, sg, nents, i)
++				burst->pages += sg->length >> PAGE_SHIFT;
++		}
++	}
++	return err;
++}
++
+ static int
+ page_reporting_cycle(struct page_reporting_dev_info *prdev, struct zone *zone,
+ 		     unsigned int order, unsigned int mt,
+-		     struct scatterlist *sgl, unsigned int *offset)
++		     struct scatterlist *sgl, unsigned int *offset,
++		     struct page_reporting_burst *burst)
+ {
+ 	struct free_area *area = &zone->free_area[order];
+ 	struct list_head *list = &area->free_list[mt];
+@@ -190,7 +277,7 @@ page_reporting_cycle(struct page_reporting_dev_info *prdev, struct zone *zone,
+ 		 * state to indicate that we are requesting additional
+ 		 * processing and exit this list.
+ 		 */
+-		if (budget < 0) {
++		if (!burst && budget < 0) {
+ 			atomic_set(&prdev->state, PAGE_REPORTING_REQUESTED);
+ 			next = page;
+ 			break;
+@@ -222,7 +309,8 @@ page_reporting_cycle(struct page_reporting_dev_info *prdev, struct zone *zone,
+ 		spin_unlock_irq(&zone->lock);
+ 
+ 		/* begin processing pages in local list */
+-		err = prdev->report(prdev, sgl, PAGE_REPORTING_CAPACITY);
++		err = page_reporting_send(prdev, sgl, PAGE_REPORTING_CAPACITY,
++					  burst);
+ 
+ 		/* reset offset since the full list was reported */
+ 		*offset = PAGE_REPORTING_CAPACITY;
+@@ -243,7 +331,7 @@ page_reporting_cycle(struct page_reporting_dev_info *prdev, struct zone *zone,
+ 		next = list_first_entry(list, struct page, lru);
+ 
+ 		/* exit on error */
+-		if (err)
++		if (err || (burst && !burst->left))
+ 			break;
+ 	}
+ 
+@@ -258,33 +346,39 @@ page_reporting_cycle(struct page_reporting_dev_info *prdev, struct zone *zone,
+ 
+ static int
+ page_reporting_process_zone(struct page_reporting_dev_info *prdev,
+-			    struct scatterlist *sgl, struct zone *zone)
++			    struct scatterlist *sgl, struct zone *zone,
++			    unsigned int min_order,
++			    struct page_reporting_burst *burst)
+ {
+-	unsigned int order, mt, leftover, offset = PAGE_REPORTING_CAPACITY;
++	unsigned int i, order, mt, leftover, offset = PAGE_REPORTING_CAPACITY;
+ 	unsigned long watermark;
+ 	int err = 0;
+ 
+ 	/* Generate minimum watermark to be able to guarantee progress */
+ 	watermark = low_wmark_pages(zone) +
+-		    (PAGE_REPORTING_CAPACITY << page_reporting_order);
++		    (PAGE_REPORTING_CAPACITY << min_order);
+ 
+ 	/*
+ 	 * Cancel request if insufficient free memory or if we failed
+ 	 * to allocate page reporting statistics for the zone.
+ 	 */
+-	if (!zone_watermark_ok(zone, 0, watermark, 0, ALLOC_CMA))
++	if (!zone_watermark_ok(zone, 0, watermark, 0, ALLOC_CMA)) {
++		if (burst && managed_zone(zone))
++			burst->watermark_skips++;
+ 		return err;
++	}
+ 
+-	/* Process each free list starting from lowest order/mt */
+-	for (order = page_reporting_order; order < NR_PAGE_ORDERS; order++) {
++	/* A manual burst starts with larger blocks for more bytes per batch. */
++	for (i = min_order; i < NR_PAGE_ORDERS; i++) {
++		order = burst ? NR_PAGE_ORDERS - 1 - (i - min_order) : i;
+ 		for (mt = 0; mt < MIGRATE_TYPES; mt++) {
+ 			/* We do not pull pages from the isolate free list */
+ 			if (is_migrate_isolate(mt))
+ 				continue;
+ 
+ 			err = page_reporting_cycle(prdev, zone, order, mt,
+-						   sgl, &offset);
+-			if (err)
++						   sgl, &offset, burst);
++			if (err || (burst && !burst->left))
+ 				return err;
+ 		}
+ 	}
+@@ -293,7 +387,7 @@ page_reporting_process_zone(struct page_reporting_dev_info *prdev,
+ 	leftover = PAGE_REPORTING_CAPACITY - offset;
+ 	if (leftover) {
+ 		sgl = &sgl[offset];
+-		err = prdev->report(prdev, sgl, leftover);
++		err = page_reporting_send(prdev, sgl, leftover, burst);
+ 
+ 		/* flush any remaining pages out from the last report */
+ 		spin_lock_irq(&zone->lock);
+@@ -312,6 +406,12 @@ static void page_reporting_process(struct work_struct *work)
+ 	int err = 0, state = PAGE_REPORTING_ACTIVE;
+ 	struct scatterlist *sgl;
+ 	struct zone *zone;
++	struct page_reporting_burst burst = { .left = PAGE_REPORTING_SLICE_BATCHES };
++	int order = READ_ONCE(page_reporting_manual_order);
++	struct page_reporting_burst *manual =
++		order >= 0 && !READ_ONCE(page_reporting_manual_paused) ? &burst : NULL;
++	unsigned int min_order = manual ? order : READ_ONCE(page_reporting_order);
++	bool more = false;
+ 
+ 	/*
+ 	 * Change the state to "Active" so that we can track if there is
+@@ -323,19 +423,38 @@ static void page_reporting_process(struct work_struct *work)
+ 
+ 	/* allocate scatterlist to store pages being reported on */
+ 	sgl = kmalloc_array(PAGE_REPORTING_CAPACITY, sizeof(*sgl), GFP_KERNEL);
+-	if (!sgl)
++	if (!sgl) {
++		err = -ENOMEM;
+ 		goto err_out;
++	}
+ 
+ 	sg_init_table(sgl, PAGE_REPORTING_CAPACITY);
+ 
+ 	for_each_zone(zone) {
+-		err = page_reporting_process_zone(prdev, sgl, zone);
+-		if (err)
++		err = page_reporting_process_zone(prdev, sgl, zone, min_order,
++						  manual);
++		if (err || (manual && !manual->left))
+ 			break;
+ 	}
+ 
+ 	kfree(sgl);
+ err_out:
++	if (manual) {
++		more = !err && !burst.left;
++		if (!more) {
++			WRITE_ONCE(page_reporting_manual_paused, false);
++			WRITE_ONCE(page_reporting_manual_order, -1);
++		}
++		pr_info("page_reporting: manual order=%d batches=%u blocks=%u acknowledged_pages=%lu more=%d watermark_skips=%u error=%d\n",
++			order, burst.batches, burst.blocks, burst.pages,
++			more, burst.watermark_skips, err);
++	}
++	/* All isolated ranges are drained before yielding to the next slice. */
++	if (more && !READ_ONCE(page_reporting_manual_paused)) {
++		atomic_set(&prdev->state, PAGE_REPORTING_REQUESTED);
++		schedule_delayed_work(&prdev->work, PAGE_REPORTING_SLICE_DELAY);
++		return;
++	}
+ 	/*
+ 	 * If the state has reverted back to requested then there may be
+ 	 * additional pages to be processed. We will defer for 2s to allow
+@@ -346,7 +465,6 @@ err_out:
+ 		schedule_delayed_work(&prdev->work, PAGE_REPORTING_DELAY);
+ }
+ 
+-static DEFINE_MUTEX(page_reporting_mutex);
+ DEFINE_STATIC_KEY_FALSE(page_reporting_enabled);
+ 
+ int page_reporting_register(struct page_reporting_dev_info *prdev)
+@@ -410,6 +528,8 @@ void page_reporting_unregister(struct page_reporting_dev_info *prdev)
+ 
+ 		/* Flush any existing work, and lock it out */
+ 		cancel_delayed_work_sync(&prdev->work);
++		WRITE_ONCE(page_reporting_manual_paused, false);
++		WRITE_ONCE(page_reporting_manual_order, -1);
+ 	}
+ 
+ 	mutex_unlock(&page_reporting_mutex);
+-- 
+2.56.1
+
