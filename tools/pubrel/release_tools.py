@@ -2762,6 +2762,20 @@ def engine_members(archive):
     return members
 
 
+def load_next_build_manifest(path):
+    def unique_fields(pairs):
+        result = {}
+        names = set()
+        for key, value in pairs:
+            folded = key.casefold()
+            if folded in names or (folded == "thirdpartyinputs" and key != "thirdPartyInputs"):
+                raise ValueError(f"new engine manifest: duplicate or noncanonical field {key!r}")
+            names.add(folded)
+            result[key] = value
+        return result
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+
+
 def next_engine_info(archive, manifest_path, version, series_path=None, base_md=None):
     """Check the new engine's built ZIP against its build manifest, the marker inside it and this
     checkout's planned next/ patch series, and return the metadata the package manifests record.
@@ -2771,7 +2785,7 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
     archive = Path(archive)
     if not archive.is_file():
         raise FileNotFoundError(archive)
-    manifest = load(manifest_path)
+    manifest = load_next_build_manifest(manifest_path)
     if not isinstance(manifest, dict):
         raise ValueError(f"{manifest_path}: not a JSON object")
     schema = manifest.get("schema")
@@ -2865,6 +2879,8 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
         raise
     info = {"version": marker_version, "base_commit": base_commit, "series": series, "upstream": upstream,
             "artifact": {"name": artifact.get("name"), "size": size, "sha256": digest}}
+    if "thirdPartyInputs" in manifest:
+        info["thirdPartyInputs"] = manifest["thirdPartyInputs"]
     goldfish = next(g for g in series if g["repo"] == NEXT_PATCH_REPOS["goldfish"])
     if goldfish["base"] != base_commit:
         raise ValueError("new engine marker: base_commit does not match the goldfish base")

@@ -102,6 +102,24 @@
       "basis": "This AOSP archive revision is in the official v0.53.0 manifest and its PACKAGES.TXT registers this upstream snapshot. The AOSP tree contains the separate clang-cl patch archive. The snapshot header says X264_BUILD 148. The script is historical evidence, not proof of the exact modern Bazel MSVC .lib build recipe."
     }
   },
+  "reviewed_build_inputs": {
+    "ffmpeg": {
+      "commit": "f01277b7d77e104c56c2586380007fe839eed888"
+    },
+    "x264": {
+      "version": "0.148",
+      "module_sha256": "33c868b1c78e5eb88a3babea601f584e50282f97679b0248b1c95e3fa3e88522",
+      "build_sha256": "a87d53d48fb94636aa75b6c7bef1961e72bb67cbad39e84bbfaf0e5f699a954d",
+      "prebuilt_sha256": "53ea2c28a573ed86b8313acee4f968cc05cdb98128615880a1d5e0046873a7a2",
+      "headers_sha256": "833fdc14b4f397fedc463ef706bd4c02f775a25e330a7e77cfab286e2fd2c4b2"
+    },
+    "sevenzip": {
+      "version": "24.09",
+      "module_sha256": "b71204dcf65cc4e9218989da6f25c927f129b3509031cfd4aaca174d5a107c40",
+      "registry_source_sha256": "2806baaa86c6a626eff6d6f0509b6eac0c37e0dd37d7ccf26763db755f4d8dc4",
+      "resolved_tree_sha256": "c1ec2f7d1b7ca602d2fd7c2387e93f2778d8344500745029c70537e36ea32369"
+    }
+  },
   "assets": {
     "7zip-24.09.tar.gz": {
       "url": "https://github.com/ip7z/7zip/archive/refs/tags/24.09.tar.gz",

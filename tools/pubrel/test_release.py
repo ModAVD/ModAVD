@@ -6280,7 +6280,8 @@ class NextSourceClosureChecks(unittest.TestCase):
         self.lock = {
             "schema": 1, "platform": "windows-x86_64",
             "firmware": {"bios.bin": record(self.firmware / "bios.bin")},
-            "aosp_source_bases": {self.base: {"reference_engine_zip_sha256": self.digest}},
+            "aosp_source_bases": {self.base: {"reference_engine_zip_sha256": self.digest,
+                                            "version": self.version}},
             "assets": {p.name: record(p) for p in self.src.iterdir()},
             "supplemental_mirrors": [{"label": "Supplemental source fixture",
                                       "release": "https://example.invalid/optional-release",
@@ -6342,18 +6343,65 @@ class NextSourceClosureChecks(unittest.TestCase):
 
         old = build_zip("0.53.0", stock)
         new = build_zip("0.54.0", stock)
+        self.lock["aosp_source_bases"][self.base] = {
+            "reference_engine_zip_sha256": release.sha(old), "version": "0.53.0"
+        }
+        profile = json.loads(json.dumps(next_sources.load_lock()["reviewed_build_inputs"]))
+        self.lock["reviewed_build_inputs"] = profile
+        self.lock["components"]["ffmpeg"] = {"aosp_commit": profile["ffmpeg"]["commit"]}
+        self.lock["components"]["sevenzip"].update(
+            upstream_tag=profile["sevenzip"]["version"],
+            members_sha256={"MODULE.bazel": profile["sevenzip"]["module_sha256"],
+                            "source.json": profile["sevenzip"]["registry_source_sha256"]},
+        )
+        old_info = dict(self.engine, artifact={"sha256": release.sha(old)}, version="0.53.0")
+        new_info = dict(self.engine, artifact={"sha256": release.sha(new)}, version="0.54.0",
+                        thirdPartyInputs=profile, series=[{"repo": "third_party/qemu", "tree": "d" * 40}])
         self.assertNotEqual(release.sha(old), release.sha(new))
-        for engine_zip, version in ((old, "0.53.0"), (new, "0.54.0")):
-            info = dict(self.engine, artifact={"sha256": release.sha(engine_zip)}, version=version,
-                        series=[{"repo": "third_party/qemu", "tree": "d" * 40}])
-            with mock.patch.object(next_sources, "load_lock", return_value=self.lock):
+        # This fixture already exercised archive registration separately. Only
+        # the synthetic profile is shared with the real lock here.
+        for engine_zip, info in ((old, old_info), (new, new_info)):
+            with (mock.patch.object(next_sources, "load_lock", return_value=self.lock),
+                  mock.patch.object(next_sources, "check_assets")):
                 _, lock = release.next_source_inputs(self.baseline, info)
                 next_sources.check_firmware_zip(engine_zip, lock)
+
+        for component, field, value in (
+                ("ffmpeg", "commit", "8" * 40),
+                ("x264", "prebuilt_sha256", "7" * 64),
+                ("x264", "version", "0.149"),
+                ("sevenzip", "version", "25.00"),
+                ("sevenzip", "resolved_tree_sha256", "9" * 64)):
+            with self.subTest(component=component, field=field):
+                candidate = json.loads(json.dumps(profile))
+                candidate[component][field] = value
+                with self.assertRaisesRegex(ValueError, "selected third-party inputs changed: " + component):
+                    next_sources.check_engine_base(self.lock, dict(new_info, thirdPartyInputs=candidate))
+
+        absent = {key: val for key, val in new_info.items() if key != "thirdPartyInputs"}
+        with self.assertRaisesRegex(ValueError, "not the exact registered legacy ZIP"):
+            next_sources.check_engine_base(self.lock, absent)
+        for malformed in (None, {}, [profile], {"x264": profile["x264"]},
+                          dict(profile, x264={**profile["x264"], "prebuilt_sha256": "x" * 64})):
+            # Even the exact pinned ZIP cannot take the legacy path when its
+            # manifest contains null, partial, or otherwise malformed IDs.
+            with self.subTest(malformed=type(malformed)):
+                with self.assertRaisesRegex(ValueError, "malformed or incomplete third-party input"):
+                    next_sources.check_engine_base(self.lock, dict(old_info, thirdPartyInputs=malformed))
         changed = build_zip("changed-rom", bytes([stock[0] ^ 1]) + stock[1:])
         with self.assertRaisesRegex(ValueError, "changed firmware bios.bin.*update next-source-lock"):
             next_sources.check_firmware_zip(changed, self.lock)
         with self.assertRaisesRegex(ValueError, "unregistered AOSP Goldfish base.*update next-source-lock"):
             next_sources.check_engine_base(self.lock, dict(self.engine, base_commit="f" * 40))
+
+    def test_manifest_dependency_field_is_not_allowed_to_be_ambiguous(self):
+        p = self.work / "manifest.json"
+        for text in ('{"thirdPartyInputs":null,"thirdPartyInputs":{}}',
+                     '{"ThirdPartyInputs":null}',
+                     '{"thirdPartyInputs":{"x264":{},"X264":{}}}'):
+            p.write_text(text, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate or noncanonical field"):
+                release.load_next_build_manifest(p)
 
     def test_next_source_is_shared_by_dual_and_next_only(self):
         for next_only in (False, True):

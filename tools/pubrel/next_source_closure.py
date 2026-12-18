@@ -105,12 +105,69 @@ def check_x264_snapshot(src, lock):
             raise ValueError("Next source offer: x264 snapshot header is not API build 148")
 
 
+BUILD_INPUTS = "thirdPartyInputs"
+BUILD_INPUT_SHAPES = {
+    "ffmpeg": {"commit": SHA1},
+    "x264": {"version": FILENAME, "module_sha256": SHA256, "build_sha256": SHA256,
+             "prebuilt_sha256": SHA256, "headers_sha256": SHA256},
+    "sevenzip": {"version": FILENAME, "module_sha256": SHA256, "registry_source_sha256": SHA256,
+                 "resolved_tree_sha256": SHA256},
+}
+UPDATE_INPUTS = ("Review the candidate and its corresponding source inputs, update next-source-lock.json "
+                 "and its pinned originals if necessary; see tools/pubrel/NEXT-SOURCE-OFFER.md.")
+
+
+def valid_build_inputs(inputs):
+    if not isinstance(inputs, dict) or inputs.keys() != BUILD_INPUT_SHAPES.keys():
+        return False
+    for name, shape in BUILD_INPUT_SHAPES.items():
+        group = inputs[name]
+        if (not isinstance(group, dict) or group.keys() != shape.keys()
+                or any(not isinstance(group[key], str) or not pattern.fullmatch(group[key])
+                       for key, pattern in shape.items())):
+            return False
+    return True
+
+
+def check_build_inputs(lock, info, base):
+    if BUILD_INPUTS not in info:
+        # An already released, byte-for-byte pinned engine predates provenance.
+        # This is not a wildcard and doesn't excuse a malformed present field.
+        reference = lock["aosp_source_bases"][base]
+        pin = reference.get("reference_engine_zip_sha256")
+        if (isinstance(pin, str) and SHA256.fullmatch(pin)
+                and info["artifact"]["sha256"] == pin and info["version"] == reference.get("version")):
+            return
+        raise ValueError("Next source offer: engine lacks third-party input identifiers and is not the "
+                         "exact registered legacy ZIP. Rebuild with current build-next.ps1. " + UPDATE_INPUTS)
+    actual = info[BUILD_INPUTS]
+    if not valid_build_inputs(actual):
+        raise ValueError("Next source offer: malformed or incomplete third-party input identifiers. " + UPDATE_INPUTS)
+    expected = lock.get("reviewed_build_inputs")
+    if not valid_build_inputs(expected):
+        raise ValueError("Next source lock: malformed or incomplete reviewed third-party input identifiers")
+    # Tie the selected FFmpeg and sevenzip profile to the original source
+    # registrations, so editing one section alone doesn't silently relabel it.
+    ff = lock["components"]["ffmpeg"]
+    seven = lock["components"]["sevenzip"]
+    if (expected["ffmpeg"]["commit"] != ff["aosp_commit"]
+            or expected["sevenzip"]["version"] != seven["upstream_tag"]
+            or expected["sevenzip"]["module_sha256"] != seven["members_sha256"]["MODULE.bazel"]
+            or expected["sevenzip"]["registry_source_sha256"] != seven["members_sha256"]["source.json"]):
+        raise ValueError("Next source lock: reviewed build identifiers do not match the pinned source registration")
+    changed = [name for name, profile in expected.items() if actual[name] != profile]
+    if changed:
+        raise ValueError("Next source offer: selected third-party inputs changed: " + ", ".join(changed)
+                         + ". " + UPDATE_INPUTS)
+
+
 def check_engine_base(lock, info):
     check_x264_registration(lock)
     base = info.get("base_commit")
     if not isinstance(base, str) or not SHA1.fullmatch(base) or base not in lock["aosp_source_bases"]:
         raise ValueError("Next source offer: unregistered AOSP Goldfish base. Review the candidate's "
                          "dependency source inputs and update next-source-lock.json; see tools/pubrel/NEXT-SOURCE-OFFER.md.")
+    check_build_inputs(lock, info, base)
     return base
 
 
@@ -171,6 +228,11 @@ def describe(lock, info):
              f"  Engine ZIP SHA-256: {info['artifact']['sha256']} (build integrity; not the source-profile key).",
              f"  Registered AOSP Goldfish base: {info['base_commit']}.",
              f"  Exact inputs, firmware file hashes, upstream commits, build recipes and licenses: {LOCK_NAME}."]
+    if BUILD_INPUTS in info:
+        lines.append("  Selected FFmpeg, Windows x264 and 7-Zip inputs match the reviewed build profile.")
+    else:
+        lines.append("  This exact previously released ZIP predates build-input identifiers; its reviewed "
+                     "legacy artifact SHA-256 is pinned in the lock.")
     lines.append("  The Windows Next QEMU binary that links FFmpeg and x264 is distributed as a whole under "
                  "GPL-2.0-or-later for that linked configuration. See section 8 and this section for source; "
                  "the included upstream notices still govern individual components.")
