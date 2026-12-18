@@ -705,6 +705,11 @@ def incoming_pr_command(args):
                       "topics": kept_topics(paths, args.keep_incoming)}))
 
 
+def fragment_add_history(commit, name):
+    """Follow a current fragment's single-file renames back to its original addition."""
+    return ("--follow", "--find-renames", "--diff-filter=A", commit, "--", f"{checks.FRAGMENT_DIR}/{name}")
+
+
 def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, *, keep_incoming=(),
                   hold_next_bridge=False, auto_held=None):
     """([(category, Chinese item, English item), ...] by file name, the previous release's tag or None) for the
@@ -747,7 +752,7 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, 
             continue
         # Follow single-file renames back to the original squash for both the hold and its PR credit.
         # The text may have been edited later, and a reference in it may name the issue, not the PR.
-        history = ("--follow", "--find-renames", "--diff-filter=A", commit, "--", f"{checks.FRAGMENT_DIR}/{name}")
+        history = fragment_add_history(commit, name)
         if keep_incoming:
             added = git(repo, "log", "-1", "--format=%H", *history)
             paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", added)
@@ -4920,6 +4925,7 @@ def classic_hold_context(repo, topic):
     commits = git(repo, "log", "--no-renames", "--diff-filter=A", "--format=%H", "HEAD", "--",
                   f":(glob)incoming/{topic}/*.patch").splitlines()
     fragments, prs, refs = set(), set(), False
+    missing_fragment = False
     for commit in commits:
         subject = git(repo, "show", "-s", "--format=%s", commit)
         if pr := PR_SUFFIX.search(subject):
@@ -4927,8 +4933,18 @@ def classic_hold_context(repo, topic):
         refs |= bool(INCOMING_REFS.search(git(repo, "show", "-s", "--format=%B", commit)))
         paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames",
                     "-r", "-z", commit).split("\0")
-        fragments.update(p for p in paths if p.startswith(checks.FRAGMENT_DIR + "/")
-                         and (repo / p).is_file() and p != f"{checks.FRAGMENT_DIR}/{checks.FRAGMENT_README}")
+        for path in paths:
+            if path.startswith(checks.FRAGMENT_DIR + "/") and path != f"{checks.FRAGMENT_DIR}/{checks.FRAGMENT_README}":
+                if (repo / path).is_file():
+                    fragments.add(path)
+                else:
+                    missing_fragment = True
+    if missing_fragment:
+        # Standalone packaging must also catch a fragment the separate collector would still announce after a rename.
+        for name in fragment_blobs(repo, "HEAD"):
+            path = f"{checks.FRAGMENT_DIR}/{name}"
+            if path not in fragments and git(repo, "log", "-1", "--format=%H", *fragment_add_history("HEAD", name)) in commits:
+                fragments.add(path)
     return {"topic": topic, "fragments": sorted(fragments), "prs": sorted(prs), "refs": refs}
 
 

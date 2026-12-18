@@ -4989,6 +4989,47 @@ if (-not $stage) { throw 'No release Step 4' }
                                           keep_incoming={"classic-only"})
         self.assertEqual(changes, [])
 
+    @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
+    def test_incoming_next_only_standalone_rejects_renamed_classic_fragment(self):
+        root = self.folder()
+        pub, _, out = self.next_incoming_fixture(root, classic_fragment=True)
+        old, renamed = "changelog.d/hold-classic.fix.md", "changelog.d/moved-classic.fix.md"
+        release.git(pub, "mv", old, renamed)
+        self.commit_files(pub, {}, message="Rename fragment (#124)")
+        self.assertFalse((pub / old).exists())
+        self.commit_files(pub, {"changelog.d/shipped.fix.md": "照常发布的修复\nShipped fix\n".encode()})
+        log, cfg = root / "changelog.json", root / "local.psd1"
+        release.save(log, [])
+        cfg.write_text("@{}\n", encoding="utf-8")
+        env = os.environ | {"MODAVD_TOOLS_CONFIG": str(cfg), "GIT_ALLOW_PROTOCOL": "file"}
+        collect = [shutil.which("pwsh"), "-NoProfile", "-File", str(HERE / "collect-changelog.ps1"),
+                   "-Build", "0.53", "-Version", "1.0.0", "-Repository", str(pub), "-Python", sys.executable,
+                   "-Changelog", str(log), "-NextOnly", "-MinUpdater", "0.54.0", "-MinAutoMas", "5.9.0-beta.1"]
+
+        def collect_notes(*extra):
+            got = subprocess.run(collect + list(extra), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 encoding="utf-8", errors="replace", timeout=60)
+            self.assertEqual(got.returncode, 0, got.stdout)
+            fixed = release.load(log)[0]["changes_en"]["Fixed"]
+            self.assertTrue(any("Shipped fix" in note for note in fixed), fixed)
+            return fixed
+
+        self.assertTrue(any("Deferred Classic fix" in note for note in collect_notes()))
+        got = self.run_incoming_stage(root, pub, out, next_only=True)
+        self.assertNotEqual(got.returncode, 0, got.stdout)
+        self.assertIn("Classic-only incoming topics need an explicit hold", got.stdout)
+        self.assertIn("classic-only", got.stdout)
+        self.assertEqual(release.git(pub, "status", "--porcelain"), "")
+        self.assertFalse((out / "logs/incoming.json").exists())
+
+        self.assertFalse(any("Deferred Classic fix" in note for note in collect_notes("-KeepIncoming", "classic-only")))
+        got = self.run_incoming_stage(root, pub, out, next_only=True, keep=("classic-only",))
+        self.assertEqual(got.returncode, 0, got.stdout)
+        holds = {e["topic"]: e for e in release.load(out / "logs/incoming.json")}
+        self.assertEqual(holds["classic-only"], {"topic": "classic-only", "kept": True})
+        self.assertTrue((pub / "incoming/classic-only/0001-classic.patch").is_file())
+        self.assertTrue((pub / renamed).is_file())
+
     def test_incoming_next_only_rejects_the_hold_plan_changing_between_stages(self):
         root = self.folder()
         pub, _, out = self.next_incoming_fixture(root)
