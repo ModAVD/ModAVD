@@ -4716,6 +4716,7 @@ class ReleaseChecks(unittest.TestCase):
         log = {e["topic"]: e for e in release.load(out / "logs/incoming.json")}
         self.assertEqual((log["fix-a"]["matched_by"], log["fix-b"]["matched_by"]), ("patch-id", "author+subject"))
         self.assertTrue(log["fix-c"]["kept"])
+        self.assertEqual(release.load(out / "logs/incoming-author-subject.json"), [log["fix-b"]])
         self.assertEqual([p.name for p in (pub / "incoming").iterdir()], ["fix-c"])
         self.assertEqual(sorted(release.git(pub, "diff", "--cached", "--name-only").splitlines()),
                          ["incoming/fix-a/0001-fix.patch", "incoming/fix-b/0001-fix.patch", "incoming/fix-b/tests/probe.py"])
@@ -4774,15 +4775,16 @@ class ReleaseChecks(unittest.TestCase):
                                               "own": {"modavd": {"repo": str(pub)}}})
         return pub, src, out
 
-    def run_incoming_stage(self, root, repo, out, *, next_only, emu_src=None):
+    def run_incoming_stage(self, root, repo, out, *, next_only, emu_src=None, keep=()):
         """Invoke the production Step 4 block and its Python CLI, without executing other release stages."""
         wrapper = root / "stage.ps1"
         wrapper.write_text("""
 param([string]$Release, [string]$Python, [string]$Repository, [string]$Output,
-      [string]$Mode, [string]$EmuSrc)
+      [string]$Mode, [string]$EmuSrc, [string]$Kept)
 $ErrorActionPreference = 'Stop'
 $NextOnly = $Mode -eq 'next'
-$KeepIncoming = $protectArgs = @()
+$KeepIncoming = @($Kept -split ',' | Where-Object { $_ })
+$protectArgs = @()
 $common = @('--output', $Output)
 $helper = Join-Path (Split-Path -Parent $Release) 'release_tools.py'
 $ast = [Management.Automation.Language.Parser]::ParseFile($Release, [ref]$null, [ref]$null)
@@ -4803,6 +4805,8 @@ if (-not $stage) { throw 'No release Step 4' }
                 "-Mode", "next" if next_only else "dual"]
         if emu_src is not None:
             args += ["-EmuSrc", str(emu_src)]
+        if keep:
+            args += ["-Kept", ",".join(keep)]
         return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               encoding="utf-8", errors="replace", timeout=60)
 
@@ -4925,6 +4929,92 @@ if (-not $stage) { throw 'No release Step 4' }
                           "fragments": ["changelog.d/hold-classic.fix.md"], "prs": [123], "refs": True}])
         self.assertEqual(release.git(pub, "status", "--porcelain"), "")
         self.assertFalse((out / "logs/incoming.json").exists())
+
+    def dual_incoming_fixture(self, root, *, missing=False):
+        pub, src, out = self.next_incoming_fixture(root, missing=missing)
+        data = release.load(out / "snapshot.json")
+        data.pop("next_only")
+        data.pop("own")  # Real export/replay, without updating an unrelated historical release ledger.
+        data["series"] = []
+        for source, group in (("classic-sdk", "qemu/0.53.0"), ("gfx-sdk", "gfxstream/0.53.0")):
+            work = root / source
+            self.commit_patch(work, "fixture-base.txt", "base\n", "base", self.CONTRIBUTOR)
+            patch = next((pub / "patches" / group).glob("*.patch"))
+            base = release.git(work, "rev-parse", "HEAD")
+            release.git(work, "am", "--keep-cr", patch)
+            data["series"].append({"repo": source, "dir": group, "base": base,
+                                   "head": release.git(work, "rev-parse", "HEAD"), "upstream": "platform/test"})
+
+        # An actually selected Next QEMU group (rather than a known but nonselected patch directory).
+        icon = self.commit_patch(src, "icon.txt", "icon\n", "Next taskbar icon", self.CONTRIBUTOR)
+        group = "next/qemu/17124834"
+        row = {"dir": group, "repo": release.NEXT_PATCH_REPOS["qemu"], "base": "2" * 40, "tree": "6" * 40}
+        series = release.load(pub / "patches/series.json") + [row | {"count": 1}]
+        self.commit_files(pub, {f"patches/{group}/0001-icon.patch": icon,
+                                "incoming/next-qemu-icon/0001-icon.patch": icon,
+                                "patches/series.json": json.dumps(series).encode()})
+        data["engine_next"]["series"].append(row | {"patches": 1})
+        release.save(out / "snapshot.json", data)
+        return pub, out
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
+    def test_incoming_dual_step_uses_exported_engine_and_locked_window_groups(self):
+        root = self.folder()
+        pub, out = self.dual_incoming_fixture(root)
+        got = self.run_incoming_stage(root, pub, out, next_only=False, emu_src=root)
+        self.assertEqual(got.returncode, 0, got.stdout)
+        self.assertIn("Replayed qemu/0.53.0: 1 commits, every tree equal", got.stdout)
+        log = {e["topic"]: e for e in release.load(out / "logs/incoming.json")}
+        self.assertEqual(log["classic-only"]["in"], "qemu/0.53.0/0001-classic-topic.patch")
+        self.assertEqual(log["engine"]["in"], "next/goldfish/17124834/0001-engine.patch")
+        self.assertEqual(log["next-qemu-icon"]["in"], "next/qemu/17124834/0001-icon.patch")
+        self.assertEqual(log["window"]["in"], "window/qemu/1.0.0/0001-qemu.patch")
+        # This source group is both a Classic export and a window input. It is not an ambiguous two-match.
+        self.assertEqual(log["window-reuse"]["in"], "gfxstream/0.53.0/0001-gfxstream.patch")
+        self.assertEqual(release.load(out / "logs/incoming-author-subject.json"), [])
+        self.assertEqual(sorted(release.git(pub, "diff", "--cached", "--name-only").splitlines()),
+                         ["incoming/classic-only/0001-classic.patch", "incoming/engine/0001-engine.patch",
+                          "incoming/next-qemu-icon/0001-icon.patch", "incoming/window-reuse/0001-gfxstream.patch",
+                          "incoming/window/0001-window.patch"])
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
+    def test_incoming_dual_step_rejects_unselected_window_and_preserves_a_hold(self):
+        root = self.folder()
+        for case, keep in (("reject", ()), ("hold", ("window",))):
+            with self.subTest(case=case):
+                sub = root / case
+                pub, out = self.dual_incoming_fixture(sub, missing=True)
+                got = self.run_incoming_stage(sub, pub, out, next_only=False, emu_src=sub, keep=keep)
+                self.assertTrue((pub / "incoming/window/0001-window.patch").is_file())
+                if keep:
+                    self.assertEqual(got.returncode, 0, got.stdout)
+                    log = {e["topic"]: e for e in release.load(out / "logs/incoming.json")}
+                    self.assertEqual(log["window"], {"topic": "window", "kept": True})
+                    self.assertFalse((pub / "incoming/engine").exists())
+                else:
+                    self.assertNotEqual(got.returncode, 0, got.stdout)
+                    self.assertIn("window/0001-window.patch", got.stdout)
+                    self.assertEqual(release.git(pub, "status", "--porcelain"), "")
+                    self.assertFalse((out / "logs/incoming.json").exists())
+                    self.assertFalse((out / "logs/incoming-author-subject.json").exists())
+
+    def test_incoming_dual_does_not_count_an_export_alias_as_a_second_group(self):
+        root = self.folder()
+        pub, out = self.dual_incoming_fixture(root)
+        snapshot = release.load(out / "snapshot.json")
+        group = "gfxstream/0.53.0"
+        rel = "work/patches-reused/gfxstream/retained"
+        copy = out / rel / "0001-gfxstream.patch"
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes((pub / "patches" / group / copy.name).read_bytes())
+        release.save(out / "logs/patch-series.json", [{"repo": "src", "dir": "gfxstream/retained", "path": rel}])
+        release.save(out / "logs/patch-dirs.json", {"src": {"dir": group, "new": False}})
+        exported, _ = release.incoming_groups(snapshot, pub, False, out)
+        ids = [row[0] for row in exported if row[1] == release.patch_identity(copy.read_bytes())]
+        self.assertEqual(ids, ["gfxstream/retained/0001-gfxstream.patch"])
+        copy.write_bytes((pub / "incoming/engine/0001-engine.patch").read_bytes())
+        with self.assertRaisesRegex(ValueError, "exported and registered patches differ"):
+            release.incoming_groups(snapshot, pub, False, out)
 
     def test_incoming_removed_from_crlf_checkout(self):
         """0.38.0: the release checkout was cloned with core.autocrlf=true, so the text files of a topic other than

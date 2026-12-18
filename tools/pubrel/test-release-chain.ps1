@@ -115,8 +115,11 @@ $IssuesFile = ''
     $holds = @(Resolve-NextOnlyIncomingHolds @('classic-topic'))
     Check ($holds.Count -eq 1 -and $holds[0] -ceq 'classic-topic') 'incoming plan: explicit retry passes the same hold to notes and issues'
     function Get-GhJson { @{ body = 'no issue link' } }
+    $script:IncomingWarnings = @()
+    function Warn([string]$m) { $script:IncomingWarnings += $m }
     $holds = @(Resolve-NextOnlyIncomingHolds @())
     Check ($holds.Count -eq 1 -and $holds[0] -ceq 'classic-topic') 'incoming plan: an unlinked Classic topic is automatically held in both stages'
+    Check ($IncomingWarnings.Count -eq 1 -and $IncomingWarnings[0] -match 'classic-topic') 'incoming plan: warn which Classic topics were retained automatically'
 }
 
 function New-Repo([string]$path) {

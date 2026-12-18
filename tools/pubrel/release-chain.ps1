@@ -1659,6 +1659,9 @@ function Resolve-NextOnlyIncomingHolds([string[]]$Explicit) {
     if ($related) {
         Stop-Chain "这些经典主题不随包，但关联了更新说明或工单：$($related -join '、')。请明确加 -KeepIncoming $($related -join ',') 后再汇总、组包和生成关单计划。"
     }
+    if ($auto) {
+        Warn "仅新引擎包自动保留的经典主题：$(($auto.topic | Sort-Object -Unique) -join '、')。"
+    }
     @($Explicit + @($auto | ForEach-Object topic) | Sort-Object -Unique)
 }
 
