@@ -538,7 +538,8 @@ class Pins(unittest.TestCase):
                  for name in ("manager", "extras", "ime", "launcher", "bridge", "kernelsu")}
         repos.update({name: {"source_checkout": str(source), "source_commit": rev}
                       for name in ("community", "community_flutter")})
-        # Project license is taken from the tested repository, not from component checkout.
+        # Project license comes from the recorded package checkout.
+        repos["modavd"] = {"repo": str(release.REPO), "commit": release.git(release.REPO, "rev-parse", "HEAD")}
         summary = release.own_sources(out, out, repos)
         import tarfile
         with tarfile.open(out / summary["file"], "r:xz") as archive:

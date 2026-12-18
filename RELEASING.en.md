@@ -12,7 +12,9 @@ The package assembles binaries; it does not build, sign or publish components. T
 
 ## Prepare the candidate
 
-Run `tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z>` from the release checkout. Supply engine, window or `-NextOnly` inputs as applicable. ModAVD release PRs still target `release/<X>.<Y>`; components no longer use that flow.
+Run `tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z>` from an up-to-date `main` checkout. Supply engine, window or `-NextOnly` inputs as applicable. The caller supplies the tools and component policy. Package inputs come from `release/<X>.<Y>`. Tool updates need no merge into the release line.
+
+Preview the decision with `-DryRun -Until plan`. A new release line or changed package inputs follow the usual release commit, PR and merge back after publishing. When the same line has identical inputs at the preceding tag and branch head, the chain uses a detached HEAD and skips branch creation, commits, the release PR and the merge back. The records ship as GitHub Release assets and the tag targets the verified branch head.
 
 | Stage | What it does |
 | --- | --- |
@@ -20,14 +22,14 @@ Run `tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z>` from the relea
 | `package` | Fetches attachments from this run's resolution, verifies the assembled manifest, provenance, licenses, ZIP and privacy checks. |
 | `replay` | Replays rebuilt sources and verifies their trees against the build. Carried Classic sources only check their old tags. |
 | `issues` | A component fix ships only when its PR's merge is an ancestor of the pinned tag. Unshipped fixes remain pending. |
-| `release-commit` | Writes release assets, source metadata and `release/<version>.components.json`. Resolve any remaining BASE.md placeholders. |
-| `pr` | Pushes the fork branch, opens the release PR and records the maintainer's publish plan. |
+| `release-commit` | Generates the same records for both paths. For a PR, resolve BASE.md placeholders and commit. Otherwise the chain saves records under `release/` in the work directory and finishes with the publish plan. |
+| `pr` | For a release PR only. Pushes the fork branch, opens the release PR and records the maintainer's publish plan. |
 
 `-Until` stops after the chosen stage. Fix the problem and resume with the same command; the selection stays fixed unless `-RefreshComponents` is used. A changed input requires a new package and regression. Use `-ComponentsDir` for offline fixture assembly. `-DryRun` prevents remote writes, not all network accesses; see the tool reference.
 
 ## Regress, merge and publish
 
 - Regress the actual candidate ZIP. At minimum check Android 17 creation, independent windows, key mapping, the signed-in game flow and the upgrade path required for this release. Follow the version's acceptance checklist for any Classic-instance tests. Verify the host IME version code advances and the launcher, bridge and launch prefetch use the packaged files.
-- Ensure both ZIPs, checksums and notes match. Record the exact regressed PR head via `-ReviewedHead`; a new head or rebuilt package requires another regression. Only a maintainer merges and publishes.
+- Ensure both ZIPs, checksums and notes match. Rerun with `-ReviewedHead` set to the tested PR head or, for attachments, the release branch head. A new head or rebuilt package requires another regression. Only a maintainer merges and publishes.
 - Verify preflight, live results and the privacy scan before the maintainer publishes. Advance source branches/tags only for sources rebuilt in this release. Check the issue plan; component Releases are not republished here.
-- Before adopting this flow, publish ModAVDBridge v1.0.0 and make the other initial component Releases, the mirrors and the matching maintainer publisher available. Historical release branches keep their original tools and steps.
+- Before adopting this flow, publish ModAVDBridge v1.0.0 and make the other initial component Releases, the mirrors and the matching maintainer publisher available. Without a PR, the publisher checks the previous release, package diff, tested head and every attachment digest.

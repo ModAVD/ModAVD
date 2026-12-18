@@ -5765,7 +5765,7 @@ $fp = @{{ hash = 'fp' }}
                                  "Invoke-Git", "Sha", "Invoke-Package", "Test-Privacy", "Stop-Chain",
                                  "Restore-PackageDirs", "Save-PackageTransition", "Try-Git", "Ok", "Save-State", "Write-Lf") + f"""
 $ErrorActionPreference = 'Stop'
-$Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $WorkRoot = $OutputRoot = $Scanner = '{root}'
+$ToolRoot = '{HERE}'; $Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $WorkRoot = $OutputRoot = $Scanner = '{root}'
 $GitExe = 'git'; $Utf8 = [Text.UTF8Encoding]::new($false)
 $PrivateRules = '{root / "chosen rules.json"}'
 $calls = @{{}}
@@ -5834,100 +5834,36 @@ Invoke-Git $Wt add -- tools/example
                 i += 1
         return self.run_script(root, env, "release-chain.ps1", *retained)
 
-    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
-    def test_keep_incoming_preflight_checks_the_target_before_writing(self):
+    def test_previous_release_attachments(self):
         root = self.folder()
-        repo, work = root / "repo", root / "work"
-        env = self.chain_env(root)
-        base = ["-Build", "0.51", "-Version", "0.52.0", "-WorkRoot", str(work), "-Repository", str(repo),
-                "-NoFetch", "-DryRun", "-Python", sys.executable, "-ManagerRepo", str(root / "m"),
-                "-ExtrasRepo", str(root / "e"), "-ImeRepo", str(root / "i"), "-KernelsuRepo", str(root / "k"),
-                "-InstallerApk", str(root / "ix.apk"), "-InstallerRepo", str(root / "ix")]
-        tools = {f"tools/pubrel/{f}": (HERE / f).read_bytes() for f in
-                 ("collect-changelog.ps1", "release.ps1", "release_tools.py", "release_ci.py")}
-        collector = "tools/pubrel/collect-changelog.ps1"
-        # The old branch can package a kept topic but cannot collect it. A comment is not a parameter.
-        old = b"# -KeepIncoming\nparam([string]$Build)\nthrow 'do not run the collector during preflight'\n"
-        self.commit_files(repo, {**tools, collector: old})
-        branch = "refs/remotes/upstream/release/0.52"
-        release.git(repo, "update-ref", branch, "HEAD")
-        self.commit_files(repo, {collector: tools[collector]})
-        self.main_here(repo)
-        keep = ["-KeepIncoming", "windows-keymap-sequence-drag"]
+        version, tag = "1.0.0", "v1.0.0"
+        history = root / "history"
+        files = {
+            "1.0.0.components.json": (HERE / "fixtures/components.resolved.fixture.json").read_bytes(),
+            "1.0.0.changelog.json": b'[{"version":"v1.0.0","build":"0.53.0"}]',
+            "1.0.0.changelog-held.json": b'{"v1.0.0":{"ModAVD":["held.fix.md"]}}',
+            "1.0.0.engine-sources.json": b'{"tag":"v0.54.0"}',
+        }
 
-        def check(expect, *extra):
-            code, out = self.run_chain(root, env, *base, *extra)
-            self.assertNotEqual(code, 0, out)
-            for part in ("停在「preflight」", expect):
-                self.assertIn(squash(part), out, out)
-            self.assertNotIn(squash("1. 组件"), out, out)
-            self.assertFalse((work / "chain-state.json").exists())
-            return out
+        def gh(*args):
+            self.assertEqual(args[:2], ("gh", "release"))
+            if args[2] == "view":
+                return json.dumps({"assets": [{"name": name} for name in files]}).encode()
+            self.assertEqual(args[2], "download")
+            return files[args[args.index("--pattern") + 1]]
 
-        out = check("不支持 -KeepIncoming", *keep)
-        for part in (branch, "collect-changelog.ps1", "先同步"):
-            self.assertIn(squash(part), out, out)
-        self.assertFalse(work.exists())
-        # Without the option or with an explicit compatible base, proceed to the usual launcher check.
-        check("没有 LauncherApk")
-        check("没有 LauncherApk", *keep, "-ModavdBase", "HEAD")
-        release.git(repo, "update-ref", "-d", branch)
-        check("没有 LauncherApk", *keep)  # fallback to upstream/main
-        # A resumed worktree wins over both main and an explicit base, including local edits to its tools.
-        wt = work / "ModAVD"
-        (wt / collector).parent.mkdir(parents=True)
-        for path, data in tools.items():
-            (wt / path).write_bytes(data)
-        (wt / collector).write_bytes(old)
-        prior = set(work.rglob("*"))
-        check("不支持 -KeepIncoming", *keep, "-ModavdBase", "HEAD")
-        self.assertEqual(set(work.rglob("*")), prior)
-        (wt / collector).write_bytes(tools[collector])
-        (wt / "tools/pubrel/release_ci.py").write_bytes(b'KINDS = ("close", "comment", "keep")\n')
-        check("release_ci.py", *keep)
-        (wt / "tools/pubrel/release_ci.py").write_bytes(tools["tools/pubrel/release_ci.py"])
-        check("没有 LauncherApk", *keep)
-
-    @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
-    def test_keep_incoming_preflight_uses_fetched_base(self):
-        root = self.folder()
-        upstream, repo, work = root / "upstream", root / "repo", root / "work"
-        # Run the real chain with a stub launcher check. All fetches go to this local remote.
-        here = root / "tools/pubrel"
-        here.mkdir(parents=True)
-        shutil.copy(HERE.parent / "local.ps1", here.parent)
-        shutil.copy(HERE / "release-chain.ps1", here)
-        (here / "release_tools.py").write_text(
-            "import subprocess, sys\n"
-            "if sys.argv[1] == 'launcher-check':\n"
-            "    print('{\"version\":\"1\",\"commit\":\"0123456789ab\"}')\n"
-            "else:\n"
-            f"    raise SystemExit(subprocess.call([sys.executable, '-I', {str(HERE / 'release_tools.py')!r}, *sys.argv[1:]]))\n",
-            encoding="utf-8")
-        apk = root / "launcher.apk"
-        apk.write_bytes(b"fixture")
-        env = {**self.chain_env(root), "GIT_ALLOW_PROTOCOL": "file"}
-        args = ["-Build", "0.51", "-Version", "0.52.0", "-WorkRoot", str(work), "-Repository", str(repo),
-                "-DryRun", "-KeepIncoming", "drag", "-Python", sys.executable, "-ManagerRepo", str(repo),
-                "-ExtrasRepo", str(repo), "-ImeRepo", str(repo), "-KernelsuRepo", str(repo),
-                "-LauncherApk", str(apk), "-LauncherRepo", str(repo), "-InstallerApk", str(apk), "-InstallerRepo", str(repo)]
-        collector = "tools/pubrel/collect-changelog.ps1"
-        old = b"param([string]$Build)\n"
-        self.commit_files(upstream, {collector: old})
-        release.git(upstream, "checkout", "-qb", "release/0.52")
-        release.git(root, "clone", "-q", "-o", "upstream", upstream, repo)
-        current = {f"tools/pubrel/{f}": (HERE / f).read_bytes() for f in
-                   ("collect-changelog.ps1", "release.ps1", "release_tools.py", "release_ci.py")}
-        # Stale and unsupported -> updated and supported: advance to the next check (no tags).
-        # The reverse must still stop before touching any component.
-        for change, expected in [(current, "has no release tag"), ({collector: old}, "不支持 -KeepIncoming")]:
-            self.commit_files(upstream, change)
-            code, out = self.run_script(root, env, here / "release-chain.ps1", *args)
-            self.assertNotEqual(code, 0, out)
-            self.assertIn(squash(expected), out, out)
-            self.assertNotIn(squash("1. 组件"), out, out)
-            self.assertEqual(release.git(repo, "rev-parse", "upstream/release/0.52"), release.git(upstream, "rev-parse", "HEAD"))
-            self.assertFalse((work / "chain-state.json").exists())
+        with (mock.patch.object(release, "HISTORY", history),
+              mock.patch.object(release, "release_tags", return_value={tag: ((1, 0, 0), "0" * 40)}),
+              mock.patch.object(release, "run", side_effect=gh)):
+            release.prepare_history(SimpleNamespace(repository=root, output=history, offline_components=False))
+            self.assertEqual(release.previous_package(root, history / tag / "changelog.json"), (tag, "0.53.0"))
+            self.assertEqual(release.load(history / tag / release.HELD_FILE)[tag]["ModAVD"], ["held.fix.md"])
+            components, recorded = release.previous_component_records(root, tag)
+            self.assertTrue(recorded)
+            self.assertEqual(components["manager"]["tag"], tag)
+            self.assertEqual(release.load(history / tag / "1.0.0.engine-sources.json")["tag"], "v0.54.0")
+            with self.assertRaisesRegex(ValueError, "no earlier released tag"):
+                release.historical_next_sources(root, "1.0.1", version, "digest", [])
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_stops_unregistered_window_before_release_side_effects(self):
@@ -6044,7 +5980,7 @@ Invoke-Git $Wt add -- tools/example
         release.save(manifest, descriptor)
         (fixture / "tools/pubrel/config/components.json").write_bytes(release.pins.PIN_PATH.read_bytes())
         (fixture / "tools/pubrel/collect-changelog.ps1").write_text(
-            "param([string]$Build, [string]$Version, [string]$Repository, [string]$Python, [string]$ComponentsDir, [string]$ComponentCache, [string]$ResolvedComponents)\n"
+            "param([string]$Build, [string]$Version, [string]$Repository, [string]$Python, [string]$ComponentsDir, [string]$ComponentCache, [string]$ResolvedComponents, [string]$Changelog, [string]$History)\n"
             "[IO.File]::WriteAllText($env:MODAVD_TEST_COMPONENT_SENTINEL, 'entered changelog')\n", encoding="utf-8")
         # Blank folders are not tracked: add a small stand-in to keep each patch group present.
         for record in lock["projects"]:
@@ -6085,9 +6021,9 @@ Invoke-Git $Wt add -- tools/example
         next_src.mkdir()
         exe = fixture / "tools/pubrel/release-chain.ps1"
         modes = {
-            "old-new": "不支持独立窗口参数",
-            "stale-new": "source lock is for release",
-            "stale-resume": "source lock is for release",
+            "old-new": "独立窗口锁已用实际发版 worktree 核验",
+            "stale-new": "独立窗口锁已用实际发版 worktree 核验",
+            "stale-resume": "独立窗口锁已用实际发版 worktree 核验",
             "dirty-resume": "未提交改动",
             "foreign-resume": "不是此仓库的干净发版分支",
             "unsynced-resume": "未同步",
@@ -6103,7 +6039,9 @@ Invoke-Git $Wt add -- tools/example
                        "GIT_ALLOW_PROTOCOL": "file", "MODAVD_TEST_COMPONENT_SENTINEL": str(sentinel)}
                 candidate = dict(files)
                 if mode == "old-new":
-                    candidate["tools/pubrel/release.ps1"] = b"param([string]$Version, [string]$WindowArchive)\n"
+                    candidate["tools/pubrel/release.ps1"] = b"throw 'old package tool'\n"
+                    candidate["tools/pubrel/collect-changelog.ps1"] = b"throw 'old collector'\n"
+                    candidate["tools/pubrel/release_tools.py"] = b"raise RuntimeError('old release tool')\n"
                 elif mode in ("stale-new", "stale-resume"):
                     candidate["tools/build/window-source-lock.json"] = json.dumps({**lock, "release_version": "0.53.0"}).encode()
                 self.commit_files(repo, candidate, previous_tag)
@@ -6113,7 +6051,7 @@ Invoke-Git $Wt add -- tools/example
                     work.mkdir()
                     release.git(repo, "worktree", "add", "-q", "-b", "release-prep/1.0.0", str(wt), "HEAD")
                     if mode == "dirty-resume":
-                        (wt / "tools/pubrel/release_tools.py").write_bytes(b"raise RuntimeError('unsafe edited tool ran')\n")
+                        (wt / "patches/BASE.md").write_bytes(b"dirty registration\n")
                 if mode == "foreign-resume":
                     self.commit_files(wt, {"tools/pubrel/release_tools.py":
                                            b"raise RuntimeError('unsafe foreign tool ran')\n"})
@@ -6139,7 +6077,7 @@ Invoke-Git $Wt add -- tools/example
                 self.assertIn(squash(expected), out, out)
                 self.assertNotIn(squash("unsafe foreign tool ran"), out, out)
                 self.assertNotIn(squash("unsafe edited tool ran"), out, out)
-                if mode == "valid-new":
+                if mode in ("valid-new", "old-new", "stale-new", "stale-resume"):
                     self.assertEqual(code, 0, out)
                     self.assertEqual(sentinel.read_text(encoding="utf-8"), "entered changelog")
                 else:
@@ -6172,8 +6110,6 @@ Invoke-Git $Wt add -- tools/example
                     self.assertEqual(release.git(wt, "rev-parse", "HEAD"), merged)
                     self.assertEqual(sentinel.read_text(encoding="utf-8"), "entered changelog")
                 self.assertEqual(release.git(repo, "rev-parse", "HEAD"), repo_before)
-                if mode == "old-new":
-                    self.assertFalse(wt.exists())
                 if mode == "stale-resume":
                     self.assertEqual(release.git(wt, "rev-parse", "HEAD"), before)
 

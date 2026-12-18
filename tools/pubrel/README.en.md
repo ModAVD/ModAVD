@@ -4,6 +4,17 @@
 
 See [RELEASING.en.md](../../RELEASING.en.md) for the full release checklist. These tools assemble and verify the package and prepare the release PR; they do not publish components.
 
+## Tools and release records
+
+Run the chain from main. The caller supplies PowerShell, Python, the scanner, component policy, templates and build locks. The release worktree supplies `package/` (including LICENSE and LICENSES), `patches/` (including BASE.md and series.json), `incoming/`, `changelog.d/` and `manifests/`. On an existing line, `git diff --quiet <previous-tag> <branch-head> -- package patches incoming changelog.d manifests` determines whether a PR is needed. Preview with `-DryRun -Until plan` before creating a worktree.
+
+With changes, commit the records under `release/` in the release checkout. Otherwise the publisher uploads the following records from the work directory's `release/`, each prefixed with `<version>.`, alongside both ZIPs and the original `SHA256SUMS.txt`.
+
+- `md`, `SHA256SUMS.txt`, `sources.SHA256SUMS.txt`, `assets.json`, `components.json`, `issues.json` and, when present, `engine-sources.json`.
+- `changelog.json` and `changelog-held.json` preserve version history and deferred entries. Changed records require another regression even at the same head.
+
+The next run selects the preceding tag by version even when tags share a commit. It stages the required assets in `history/v<version>/` and reads missing records from the tag's `release/` and `tools/pubrel/config/`. Query or download errors stop the chain. For `-NoFetch`, put the previous version-prefixed records in that directory first. When collecting and packaging separately, pass the same `-Repository`, `-History` and `-Changelog` to both scripts.
+
 ## Component attachments
 
 Stage one selects the newest eligible published Release by version from each component repository and saves its repository, tag and tag commit in `components.resolved.json` in the release work directory. Drafts are excluded, and only the two community UIs can use prereleases. KernelSU's upstream/source mirrors are not component versions; InstallerX uses its own tag format. The newest published Manager must match the bundle version.
@@ -15,7 +26,7 @@ python -I tools/pubrel/release_tools.py resolve-components --version <bundle-ver
 python -I tools/pubrel/release_tools.py fetch-components --resolved-components <work>/components.resolved.json --component-cache <cache> [--next-engine <Next ZIP>]
 ```
 
-Collection, assembly, issue checks and the release PR use that same resolution. Resuming reuses it and rejects an explicitly supplied table that differs. Both the release chain and standalone `release.ps1` accept `-RefreshComponents` to choose a new online set deliberately; rebuild the package and rerun regression afterward. The release PR keeps a copy at `release/<version>.components.json`; `issues.json` also retains its compatibility tag map. The historical `config/legacy-component-bundles.json` records versions verified from published ZIP and executable hashes for migration only; it does not select current components.
+Collection, assembly, issue checks and the release PR use that same resolution. Resuming reuses it and rejects an explicitly supplied table that differs. Both the release chain and standalone `release.ps1` accept `-RefreshComponents` to choose a new online set deliberately; rebuild the package and rerun regression afterward. The release records include `<version>.components.json`; `issues.json` also retains its compatibility tag map. The historical `config/legacy-component-bundles.json` records versions verified from published ZIP and executable hashes for migration only; it does not select current components.
 
 Attachments are cached under `<cache>/<component>/<tag>/`, with Git objects in `.sources/<component>/<tag>/`. The current checkout for each component also needs the prior tag when collecting notes offline. The bundle records the size and SHA-256 of every included file; KernelSU runtime inputs retain the selected Manager profile's exact size and hash checks. InstallerX needs both the APK and its matching source archive.
 

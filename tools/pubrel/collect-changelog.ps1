@@ -11,6 +11,7 @@ param(
     [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')][string]$Version,
     # ModAVD release checkout (default: the checkout these tools are in); read at its HEAD
     [string]$Repository,
+    [string]$History,
     [string]$ComponentsDir,
     [string]$ComponentCache,
     [string]$ResolvedComponents,
@@ -56,6 +57,7 @@ if (-not $Version) {
 
 $arguments = @('changelog-collect', '--build', $Build, '--version', $Version, '--changelog', $Changelog,
     '--repository', $Repository)
+if ($History) { $arguments += @('--history', $History) }
 if ($ComponentsDir) { $arguments += @('--components-dir', $ComponentsDir) }
 if ($ComponentCache) { $arguments += @('--component-cache', $ComponentCache) }
 if ($ResolvedComponents) { $arguments += @('--resolved-components', $ResolvedComponents) }

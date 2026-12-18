@@ -325,6 +325,21 @@ class CloseIssues(unittest.TestCase):
         self.assertEqual((code, s.gh.calls), (1, []))
         self.assertIn("not 0.42.0", lines[0])
 
+    def test_attached_issue_and_component_records(self):
+        s = Scenario()
+        selection = json.loads((HERE / "fixtures/components.resolved.fixture.json").read_text(encoding="utf-8"))
+        selection["version"] = VER
+        selection["components"]["manager"].update(tag=TAG, commit=s.gtag)
+        records = {f"{VER}.components.json": json.dumps(selection).encode(),
+                   f"{VER}.issues.json": ci.dump_issues({
+                       "version": VER, "manager": VER, "issues": [entry(201, ["ModAVDManager#130"])],
+                       "components": {k: v["tag"] for k, v in selection["components"].items()}}).encode()}
+        s.gh.releases[REPO, TAG]["assets"] = [{"name": n} for n in records]
+        s.gh.asset_bytes = lambda repo, asset: records[asset["name"]]
+        code, lines = s.run()
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(s.gh.calls, [("comment", 201), ("close", 201), ("unlabel", 201)])
+
     def test_issues_file_from_the_tagged_commit(self):
         """A different issues.json at the release branch head (after the release) is not read."""
         s = Scenario()
@@ -532,6 +547,29 @@ class VerifyScenario:
 
 
 class VerifyRelease(unittest.TestCase):
+    def test_attachment_draft_without_pr(self):
+        s = VerifyScenario(version="1.0.1")
+        s.gh.files.clear()
+        s.gh.commit_pull_list.clear()
+        selection = json.loads((HERE / "fixtures/components.resolved.fixture.json").read_text(encoding="utf-8"))
+        selection["version"] = s.version
+        selection["components"]["manager"]["tag"] = "v1.0.1"
+        tags = {k: v["tag"] for k, v in selection["components"].items()}
+        records = {"1.0.1." + n: b"{}" for n in ("changelog.json", "changelog-held.json", "assets.json", "sources.SHA256SUMS.txt")}
+        records.update({"1.0.1.components.json": json.dumps(selection).encode(),
+                        "1.0.1.issues.json": ci.dump_issues(dict(version=s.version, manager=s.version, components=tags, issues=[])).encode(),
+                        "1.0.1.md": s.notes.encode(), "1.0.1.SHA256SUMS.txt": s.sums})
+        s.files.update(records)
+        s.release["assets"].extend({"name": n, "digest": "sha256:" + hashlib.sha256(b).hexdigest()} for n, b in records.items())
+        with (mock.patch.object(ci.subprocess, "check_output", return_value="v1.0.0\n"),
+              mock.patch.object(ci.subprocess, "run") as diff):
+            diff.return_value.returncode = 0
+            args = (s.gh, REPO, s.version, s.release, s.downloaded(), s.files["SHA256SUMS.txt"], records)
+            self.assertEqual(ci.verify_release(*args)[0], [])
+            diff.return_value.returncode = 1
+            self.assertIn("进包内容", ci.verify_release(*args)[0][0])
+
+
     def check(self, s, *needles):
         problems, info = s.run()
         if not needles:

@@ -2,7 +2,7 @@
 <#
 release-chain.ps1：按本轮解析出的组件 Release 组装整包，准备 ModAVD 发版 PR；不发 Release。
 
-  -Until changelog / package / replay / issues / release-commit / pr。
+  -Until plan / changelog / package / replay / issues / release-commit / pr。
   -ComponentsDir 使用已准备的离线组件附件和源码。-DryRun 不写远端；要全程离线，
   同时给 -NoFetch、-ComponentsDir 和本地回放仓库副本。Next-only 仍核官方过渡版。
   续跑时复用本轮组件解析结果，并校验工具、构建输入和候选包；不会编译组件、改组件版本或发组件。
@@ -39,7 +39,7 @@ param(
     [string]$IssuesFile,
     # the issues to look at instead of the open ones labelled 0-pending-release (a dry run of a published release)
     [string[]]$IssueNumbers = @(),
-    [ValidateSet('changelog', 'package', 'replay', 'issues', 'release-commit', 'pr')][string]$Until,
+    [ValidateSet('plan', 'changelog', 'package', 'replay', 'issues', 'release-commit', 'pr')][string]$Until,
     # after the regression passed: the release PR head the regressed package was made from (40 hex); written to the plan
     # and the PR body only when it is the current head
     [ValidatePattern('^([0-9a-f]{40})?$')][string]$ReviewedHead,
@@ -77,7 +77,7 @@ function Resolve-ReleasePython([string]$configured) {
     if (-not $configured) { throw '找不到 Python 3.12：给 -Python，或者设 MODAVD_PYTHON、本机配置 Python' }
     $configured
 }
-function Confirm-WindowRegistration([string]$ToolPath, [string]$OutputPath) {
+function Confirm-WindowRegistration([string]$ToolPath, [string]$OutputPath, [string]$ContentRoot) {
     if (-not (Test-Path -LiteralPath $ToolPath -PathType Leaf)) {
         Stop-Chain "发版工具缺少 $ToolPath，不能核独立窗口源码锁"
     }
@@ -90,6 +90,7 @@ function Confirm-WindowRegistration([string]$ToolPath, [string]$OutputPath) {
             '--next-shared-runtime', $NextSharedRuntime, '--next-shared-sources', $NextSharedSources)
     }
     if ($WindowBaseline) { $sourceArgs += @('--baseline', $WindowBaseline) }
+    if ($ContentRoot) { $sourceArgs += @('--repository', $ContentRoot) }
     if ($OutputPath) { $sourceArgs += @('--output', $OutputPath) }
     $registration = (& $Python -B -I -X utf8 $ToolPath @sourceArgs 2>&1) -join [Environment]::NewLine
     if ($LASTEXITCODE -or $registration.Trim() -cne $expected) {
@@ -156,7 +157,8 @@ $GitExe = (Get-Command git -CommandType Application -ErrorAction Stop | Select-O
 $GhExe = (Get-Command gh -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $PwshExe = (Get-Command pwsh -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 # 版本无关的小工具（chain-sync、component-notes、next-version）用这份；随版本发的（汇总、打包、issues.json）用发版 worktree 里的
-$Tool = Join-Path $PSScriptRoot 'release_tools.py'
+$ToolRoot = $PSScriptRoot
+$Tool = Join-Path $ToolRoot 'release_tools.py'
 $Org = 'ModAVD'
 
 # 只用 $args：声明了参数的话 git 的 -d、-D 会被 PowerShell 当成它的缩写吃掉；单独的 -- 要写成 '--'
@@ -186,22 +188,34 @@ function Parse-Sums([string]$text) {
     $m
 }
 
-# 新 worktree 和预检要选同一个基线；已有 worktree 以它实际会执行的文件为准。
+# 新 worktree 和预检选同一个内容基线。
 function Get-ReleaseBase {
     if ($ModavdBase) { return $ModavdBase }
     $ref = "refs/remotes/upstream/$ReleaseBranch"
     if (Try-Git $Repository rev-parse --verify --quiet "${ref}^{commit}") { return $ref }
     'refs/remotes/upstream/main'
 }
-function Assert-WindowReleaseParameters([string]$ScriptText, [string]$Target) {
-    $tokens = $errors = $null
-    $ast = [Management.Automation.Language.Parser]::ParseInput($ScriptText.TrimStart([char]0xfeff), [ref]$tokens, [ref]$errors)
-    $parameters = @($ast.ParamBlock.Parameters.Name.VariablePath.UserPath)
-    $required = @('Version', 'WindowArchive', 'WindowManifest', 'WindowSource')
-    if ($NextOnly) { $required += @('NextOnly', 'NextSharedRuntime', 'NextSharedSources', 'Prefetch') }
-    $missing = @($required | Where-Object { $_ -notin $parameters })
-    if ($errors -or $missing.Count) {
-        Stop-Chain "$Target 的 release.ps1 不支持独立窗口参数（$($missing -join '、')）：先同步发版 worktree 的工具和源码锁"
+function Get-ReleaseRoute {
+    $branchRef = "refs/remotes/upstream/$ReleaseBranch"
+    $base = Get-ReleaseBase
+    $head = Invoke-Git $Repository rev-parse --verify "$base^{commit}"
+    $unchanged = $false
+    if ($PrevBranch -ceq $ReleaseBranch -and (Try-Git $Repository rev-parse --verify --quiet "$branchRef^{commit}") -ceq $head) {
+        & $GitExe -C $Repository diff --quiet $prevTag $head -- package patches incoming changelog.d manifests
+        if ($LASTEXITCODE -notin 0, 1) { Stop-Chain '比较进包内容失败' }
+        $unchanged = $LASTEXITCODE -eq 0
+    }
+    @{ Head = $head; Attachments = $unchanged }
+}
+
+function New-ReleaseWorktree([string]$Path, [string]$Base) {
+    if ($Route.Attachments) {
+        Invoke-Git $Repository worktree add -q --detach $Path $Route.Head | Out-Null
+    } else {
+        if (Try-Git $Repository rev-parse --verify --quiet "refs/heads/$RelBranch") {
+            Stop-Chain "$Repository 已经有本地分支 $RelBranch（不在 $Path）：先核对，不能挪用它"
+        }
+        Invoke-Git $Repository worktree add -q -b $RelBranch $Path $Base | Out-Null
     }
 }
 
@@ -221,13 +235,7 @@ function Confirm-WindowReleaseWorktree([string]$VerifiedHead) {
         if ($VerifiedHead) { Stop-Chain '已经核验的发版 worktree 不存在；重新预检，不能改用别的工具' }
         $base = "$(Try-Git $Repository rev-parse --verify --quiet "$(Get-ReleaseBase)^{commit}")".Trim()
         if ($base -notmatch '^[a-f0-9]{40}$') { Stop-Chain '不能确定独立窗口发版 worktree 的基线提交' }
-        $script = (Try-Git $Repository cat-file blob "$($base):tools/pubrel/release.ps1") -join [Environment]::NewLine
-        Assert-WindowReleaseParameters $script $base
-        if (Try-Git $Repository rev-parse --verify --quiet "refs/heads/$RelBranch") {
-            Stop-Chain "$Repository 已经有本地分支 $RelBranch（不在 $Wt）：先核对，不能挪用它"
-        }
-        # This is the intended release worktree, created before component PRs; never prune or alter another checkout.
-        Invoke-Git $Repository worktree add -q -b $RelBranch $wtPath $base | Out-Null
+        New-ReleaseWorktree $wtPath $base
     }
 
     $top = "$(Try-Git $wtPath rev-parse --show-toplevel)".Trim()
@@ -235,11 +243,11 @@ function Confirm-WindowReleaseWorktree([string]$VerifiedHead) {
     $repoCommon = "$(Try-Git $Repository rev-parse --path-format=absolute --git-common-dir)".Trim()
     if (-not $top -or [IO.Path]::GetFullPath($top) -ne [IO.Path]::GetFullPath($wtPath) -or
             -not $common -or -not $repoCommon -or [IO.Path]::GetFullPath($common) -ne [IO.Path]::GetFullPath($repoCommon) -or
-            (Try-Git $wtPath branch --show-current) -cne $RelBranch -or (Try-Git $wtPath rev-parse --verify --quiet MERGE_HEAD)) {
+            "$(Try-Git $wtPath branch --show-current)" -cne $RelBranch -or (Try-Git $wtPath rev-parse --verify --quiet MERGE_HEAD)) {
         Stop-Chain "$Wt 不是此仓库的干净发版分支 $RelBranch；先核对，不会借用或合并其他 worktree"
     }
     $head = "$(Invoke-Git $wtPath rev-parse HEAD)".Trim()
-    if ($VerifiedHead -and $head -cne $VerifiedHead) {
+    if (($VerifiedHead -and $head -cne $VerifiedHead) -or ($Route.Attachments -and $head -cne $Route.Head)) {
         Stop-Chain "$Wt 自独立窗口预检后变更了提交；重新预检，不能沿用旧核验"
     }
     $upRef = "refs/remotes/upstream/$ReleaseBranch"
@@ -257,72 +265,12 @@ function Confirm-WindowReleaseWorktree([string]$VerifiedHead) {
             "fetch 失败就先停；若有冲突，先解决并完成合并。工作区干净后，按原参数和 -WorkRoot 重跑；仍会重新核验窗口源码锁。"
         ) -join [Environment]::NewLine)
     }
-    $guardPaths = @('scripts', 'tools/local.ps1', 'tools/pubrel/release.ps1', 'tools/pubrel/release_tools.py',
-        'tools/pubrel/component_pins.py', 'tools/pubrel/config/components.json', 'tools/pubrel/config/mas30.SHA256SUMS.txt',
-        'tools/build/window-source-lock.json', 'tools/build/window-runtime-files.txt',
-        'manifests/window.xml', 'release/0.53.0.sources.SHA256SUMS.txt', 'patches')
-    if ($NextOnly) { $guardPaths += 'release/0.53.0.SHA256SUMS.txt' }
-    if (Invoke-Git $wtPath --no-optional-locks -c core.fsmonitor=false status --porcelain --untracked-files=all '--' @guardPaths) {
-        Stop-Chain "$Wt 的独立窗口工具或登记有未提交改动；先核对，不运行改动过的工具"
+    if (Invoke-Git $wtPath --no-optional-locks -c core.fsmonitor=false status --porcelain --untracked-files=all '--' manifests/window.xml patches) {
+        Stop-Chain "$Wt 的独立窗口登记有未提交改动"
     }
-    foreach ($p in 'tools', 'tools/pubrel', 'tools/pubrel/config', 'tools/pubrel/component_pins.py',
-        'tools/pubrel/config/components.json', 'tools/pubrel/release.ps1', 'tools/pubrel/release_tools.py') {
-        $item = Get-Item -LiteralPath (Join-Path $wtPath $p) -Force -ErrorAction SilentlyContinue
-        if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            Stop-Chain "$Wt 的 $p 不存在或是链接；不能运行未核验的发版工具"
-        }
-    }
-    $releaseScript = Join-Path $wtPath 'tools/pubrel/release.ps1'
-    if (-not (Test-Path -LiteralPath $releaseScript -PathType Leaf)) { Stop-Chain "$releaseScript 不存在" }
-    Assert-WindowReleaseParameters ([IO.File]::ReadAllText($releaseScript)) $wtPath
-    Confirm-WindowRegistration (Join-Path $wtPath 'tools/pubrel/release_tools.py') $Output
+    Confirm-WindowRegistration $Tool $Output $wtPath
     if ((Invoke-Git $wtPath rev-parse HEAD) -cne $head) { Stop-Chain "$Wt 在独立窗口核验期间变更了提交" }
     return $head
-}
-
-function Assert-NoNextBridgeTools {
-    $existing = Test-Path -LiteralPath $Wt
-    $target = if ($existing) { $Wt } else { Get-ReleaseBase }
-    foreach ($name in 'collect-changelog.ps1', 'release.ps1') {
-        $file = "tools/pubrel/$name"
-        $src = if ($existing) {
-            $path = Join-Path $Wt $file
-            if (Test-Path -LiteralPath $path -PathType Leaf) { [IO.File]::ReadAllText($path) }
-        } else { ((Try-Git $Repository cat-file blob "$($target):$file") -join [Environment]::NewLine).TrimStart([char]0xfeff) }
-        $tokens = $errors = $null
-        $ast = [Management.Automation.Language.Parser]::ParseInput([string]$src, [ref]$tokens, [ref]$errors)
-        if ($errors -or $ast.ParamBlock.Parameters.Name.VariablePath.UserPath -notcontains 'NoNextBridge') {
-            Stop-Chain "$target 的 $file 不支持 -NoNextBridge：先同步发版工具再跑，不能忽略不带双库的要求。"
-        }
-    }
-}
-function Assert-IncomingTools {
-    $existing = Test-Path -LiteralPath $Wt
-    $target = if ($existing) { $Wt } else { Get-ReleaseBase }
-    # 只读代码，不执行待检分支上的脚本；旧版可能只在打包时认识 -KeepIncoming。
-    function Read-Tool([string]$file) {
-        $path = "tools/pubrel/$file"
-        if (-not $existing) {
-            # git cat-file 会保留 UTF-8 BOM，和 ReadAllText 一样在解析前去掉。
-            return ((Try-Git $Repository cat-file blob "${target}:$path") -join "`n").TrimStart([char]0xfeff)
-        }
-        $local = Join-Path $Wt $path
-        if (Test-Path -LiteralPath $local -PathType Leaf) { return [IO.File]::ReadAllText($local) }
-        ''
-    }
-    $missing = @()
-    foreach ($file in 'collect-changelog.ps1', 'release.ps1') {
-        $tokens = $errors = $null
-        $ast = [Management.Automation.Language.Parser]::ParseInput((Read-Tool $file), [ref]$tokens, [ref]$errors)
-        if ($errors -or $ast.ParamBlock.Parameters.Name.VariablePath.UserPath -notcontains 'KeepIncoming') { $missing += $file }
-    }
-    # 必须同时能重算自动保留、判断 PR、识别 hold，不能只把新参数补到入口。
-    $tool = Read-Tool 'release_tools.py'
-    if ($tool -cnotmatch '(?m)^AUTO_HELD\s*=' -or $tool -notmatch 'incoming-pr') { $missing += 'release_tools.py' }
-    if ((Read-Tool 'release_ci.py') -cnotmatch '(?m)^KINDS\s*=\s*\([^)]*["'']hold["'']') { $missing += 'release_ci.py' }
-    if ($missing) {
-        Stop-Chain "$target 的发版工具不支持 -KeepIncoming（$($missing -join '、')）：先同步 tools/pubrel 下的配套脚本和发版分支，再跑；不能忽略这个参数。"
-    }
 }
 
 # Validate both user-supplied versions and versions from tags before deriving a branch.
@@ -339,10 +287,18 @@ if ($MajorReason -and -not $Version) { throw '给 -MajorReason 时也要给 -Ver
 if ($MajorReason -and $MinorReason) { throw '不能同时给 -MajorReason 和 -MinorReason' }
 # pwsh -File 把 `-KeepIncoming a,b` 当成一个字符串（同 release.ps1）
 $KeepIncoming = @($KeepIncoming | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+function Initialize-History {
+    $opts = @(if ($NoFetch) { '--offline-components' })
+    $script:prevTag = Invoke-Tool prepare-history --repository $Repository --output $History @opts
+    $script:PreviousDir = Join-Path $History $prevTag
+}
+$History = Join-Path $(if ($WorkRoot) { $WorkRoot } else { Use-Local TempRoot $null '-WorkRoot' }) 'history'
 if (-not $Version) {
+    if (-not $NoFetch) { Invoke-Git $Repository fetch -q upstream --tags --prune | Out-Null }
+    Initialize-History
     # 新引擎重编进第二位（0.54 起）：带了 -NextEngineManifest 就按成品标记的版本判断是不是这一版重编的
     $nvArgs = @(if ($NextEngineManifest) { '--next-engine-manifest', $NextEngineManifest })
-    $Version = Invoke-Tool next-version --build $Build --repository $Repository "--minor-reason=$MinorReason" @nvArgs | Select-Object -Last 1
+    $Version = Invoke-Tool next-version --changelog (Join-Path $PreviousDir "changelog.json") --build $Build --repository $Repository "--minor-reason=$MinorReason" @nvArgs | Select-Object -Last 1
     if ($Version -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
         throw "算不出版本号：$Version；请给 -Version X.Y.Z"
     }
@@ -383,8 +339,6 @@ function Get-DefaultSdk([string]$emuSrc, [string]$buildFull, [string]$version, [
 if (-not $NextOnly -and -not $Sdk) { $Sdk = Get-DefaultSdk $EmuSrc $BuildFull $Version ([bool]$WindowArchive) }
 if (-not $WorkRoot) { $WorkRoot = Join-Path (Use-Local TempRoot $null '-WorkRoot') "rel-$Version" }
 $Wt = Join-Path $WorkRoot 'ModAVD'
-# 已有工作树按磁盘上的工具核；新建时除非明确不取上游，否则等 Fetch-All 后再选基线。
-if ($KeepIncoming -and ($NoFetch -or (Test-Path -LiteralPath $Wt))) { Assert-IncomingTools }
 New-Item -ItemType Directory -Force $WorkRoot, (Join-Path $WorkRoot 'logs') | Out-Null
 $StatePath = Join-Path $WorkRoot 'chain-state.json'
 $State = if (Test-Path -LiteralPath $StatePath) { Get-Content -LiteralPath $StatePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable } else { @{} }
@@ -457,10 +411,6 @@ function Fetch-Upstream([string]$repo, [switch]$WithReleaseBranch) {
     if ($WithReleaseBranch) { Fetch-ReleaseBranch $repo }
 }
 
-# 这一版重发的组件：upstream 的 release/<X>.<Y> 头上写的版本号就是这一版
-# 一个 PR 等检查跑完（只在 -WaitCi 时用）：全过返回 $true；等的时候已经有人合了返回 $false，不再等；有失败的停下
-# 合一个发版链自己开的 PR（合并提交）；被权限拦下就把命令交给人。给了 $expectHead（核过的那个头）就只合它：PR 的头变了就停，不换成新头。
-# 默认不等检查（内容是发版链自己生成的版本号、校验表，CI 跑的是同一份代码；每个 PR 等 Windows CI 要 10–15 分钟），-WaitCi 才等
 # fork 上某个分支开进 base 的 PR（开着的或已经合了的）
 function Find-Pr([string]$full, [string]$head, [string]$base, [string]$owner) {
     @(Get-GhJson pr list --repo $full --head $head --base $base --state all --json 'number,state,headRepositoryOwner,url' |
@@ -480,28 +430,6 @@ function New-BodyFile([string]$name, [string]$text) {
 function Q([string]$s) { "'" + $s.Replace("'", "''") + "'" }
 $Placeholder = '发布前填写'
 $GoExe = if ($env:MODAVD_GO) { $env:MODAVD_GO } else { (Get-Command go -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
-
-# ---- 各阶段用到的函数
-# 组件仓库在某个提交上的分离 worktree（<WorkRoot> 下，由本脚本建、本脚本换）
-# <WorkRoot> 下本脚本自己的目录：清空重建
-# 产物记录：{ commit; sums = { 名字 = 哈希 }; files = { 名字 = { path; sha256 } } }
-
-# 管理器：本机 build.ps1 + mkzip（可复现，和 CI、别的机器编的字节相同）
-
-# 截图库：取发版分支头那个提交的 CI（ci.yml）。Windows 两个 DLL 从产物 windows-libs 下载；Linux、macOS 的库不上传，
-# 哈希从 posix 两个任务的日志里取（cmake -E sha256sum 那一行）。要的任务没成功就重跑一次失败的任务，还不行就停
-
-# 离线和自动取件共用这份清单，以整包实际选中的管理器 ZIP 为准。
-
-# 新引擎随包的 KernelSU 文件从哪来。管理器钉的模块已经是公开的 Release 附件（或用的是上游的模块）时返回空串：
-# release_tools.py 按清单里的地址下载进缓存。钉的是这一版才发的 tag、Release 还没公开时那个地址取不到：有草稿就取草稿的附件；
-# 没有就取 ModAVDKernelSU main 上那个提交手动触发的 build-ksu-lkm.yml（产物 verified-ksu-lkm-<目标>，targets.json 钉了的
-# 目标才出），没有带这个产物的运行就触发一次。和清单列出的上游文件一起放进 <ArtifactRoot>\kernelsu-next-<模块哈希前 12 位>，
-# 每个文件都按管理器的清单核大小和 SHA-256（打包时 release_tools.py 还会再核一遍）。
-
-# 输入法：本机正式签名（ModAVDHostIME 的 scripts\release-local.ps1 -SignOnly，编那个提交、签名、不建 Release）
-
-# 组件发版分支上的校验表和发布说明：在发版分支头上开 release-files/<版本>，写好、同步共享脚本、提交，推 fork、开 PR、等检查、合
 
 # ModAVD 的发版 worktree：分支 release-prep/<版本>，从 upstream 的 release/<X>.<Y>（没有就从 main 头）；那条分支前进了就并进来
 # 上游发版分支并进来以后 HEAD 变了：组包摘要要是记在合并前的 HEAD 上（同一份工作树改动），就按新 HEAD 重算摘要、
@@ -543,14 +471,16 @@ function Open-ReleaseWorktree {
     if (-not (Test-Path -LiteralPath $Wt)) {
         $base = Get-ReleaseBase
         if (-not $up -and -not $ModavdBase) { Warn "upstream 还没有 $ReleaseBranch：从 main 头开，开发版 PR 前在 main 头上建它" }
-        Invoke-Git $Repository worktree prune | Out-Null
-        if (Try-Git $Repository rev-parse --verify --quiet "refs/heads/$RelBranch") { Stop-Chain "$Repository 已经有本地分支 $RelBranch（不在 $Wt）：看一眼，删掉再跑" }
-        Invoke-Git $Repository worktree add -q -b $RelBranch $Wt $base | Out-Null
-        Ok "$Wt（$RelBranch，从 $base）"
+        New-ReleaseWorktree $Wt $base
+        Ok "$Wt（$(if ($Route.Attachments) { '分离 HEAD' } else { $RelBranch })，从 $base）"
         return
     }
     $branch = "$(Invoke-Git $Wt branch --show-current)".Trim()
     if ($branch -ne $RelBranch) { Stop-Chain "$Wt 不在 $RelBranch 上（在 $branch）" }
+    if ($Route.Attachments) {
+        if ((Invoke-Git $Wt rev-parse HEAD) -cne $Route.Head) { Stop-Chain '发版分支头已变，换新工作目录重新组包' }
+        return
+    }
     if ($up -and -not $ModavdBase) { Sync-PackageAfterMerge -upstream $up -Manual }
     if ($up -and -not $ModavdBase -and -not (Test-Ancestor $Wt $up 'HEAD')) {
         Note "upstream 的 $ReleaseBranch 前进了，并进 $RelBranch"
@@ -643,7 +573,12 @@ function Get-PackageFingerprint {
     # 留在 incoming/ 的主题决定组包时收录哪些、发版提交删哪些
     if ($MajorReason) { $in['major_reason'] = $MajorReason }
     $in['keep-incoming'] = $KeepIncoming -join ','
-    foreach ($p in 'package', 'scripts', 'tools/pubrel') { $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim() }
+    $in['modavd:package'] = "$(Try-Git $Wt rev-parse HEAD:package)".Trim()
+    foreach ($p in 'scripts', 'tools/pubrel', 'tools/local.ps1', 'tools/build') {
+        $in["modavd:$p"] = "$(Try-Git $ToolRoot rev-parse "HEAD:$p")".Trim()
+    }
+    if ($Changelog) { $in['changelog'] = Sha $Changelog }
+    if ($Route.Attachments) { $in['release-head'] = $Route.Head }
     # 每次读完整棵树，免得同名、等长、保留时间戳的替换漏掉。状态里只存汇总哈希。
     if (-not $NextOnly) {
         $tree = Get-TreeHash (Join-Path $Sdk 'emulator')
@@ -663,8 +598,7 @@ function Get-PackageFingerprint {
     if ($WindowArchive) {
         $in['file:WindowArchive'] = Sha $WindowArchive
         $in['file:WindowManifest'] = Sha $WindowManifest
-        foreach ($p in 'tools/build/window-source-lock.json', 'tools/build/window-runtime-files.txt',
-            'manifests/window.xml', 'patches/series.json', 'patches/BASE.md') {
+        foreach ($p in 'manifests/window.xml', 'patches/series.json', 'patches/BASE.md') {
             $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim()
         }
     }
@@ -823,7 +757,7 @@ function Invoke-Package {
     # 不然这次换了 -KeepIncoming，保留的主题仍会随旧的删除提交出去。已经撤回过就只是再记一次要重打。
     if ($previous.worktree) { Undo-PackageDirs $pk }
     # 只有这一构建号已有导出时才去核 SDK，确认同一未发版本重编后撤回上轮的补丁记录（新增提交，不回退 HEAD）。
-    if (-not $NextOnly -and $BuildFull -and @('qemu', 'gfxstream', 'crashpad' | Where-Object { Test-Path -LiteralPath (Join-Path $Wt "patches/$_/$BuildFull") -PathType Container })) {
+    if (-not $Route.Attachments -and -not $NextOnly -and $BuildFull -and @('qemu', 'gfxstream', 'crashpad' | Where-Object { Test-Path -LiteralPath (Join-Path $Wt "patches/$_/$BuildFull") -PathType Container })) {
         $before = Invoke-Git $Wt rev-parse HEAD
         & $Python -I -X utf8 $Tool reexport-candidate --repository $Wt --build $BuildFull --version $Version --snapshot (Join-Path $Sdk 'build-info.json')
         if ($LASTEXITCODE) { Stop-Chain '核对同一版重编的补丁导出失败（看上面的原因）' }
@@ -835,8 +769,8 @@ function Invoke-Package {
             Save-State
         }
     }
-    $a = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release.ps1'), '-Build', $Build, '-Version', $Version,
-        '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-PrivateRules', $PrivateRules, '-Python', $Python) + $componentOptions
+    $a = @('-NoProfile', '-File', (Join-Path $ToolRoot 'release.ps1'), '-Build', $Build, '-Version', $Version,
+        '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-Changelog', $Changelog, '-History', $History, '-PrivateRules', $PrivateRules, '-Python', $Python) + $componentOptions
     if ($NextOnly) {
         $a += @('-NextOnly', '-RequirePlannedIncoming', '-NextSharedRuntime', $NextSharedRuntime, '-NextSharedSources', $NextSharedSources)
     } else { $a += @('-Sdk', $Sdk) }
@@ -856,7 +790,7 @@ function Invoke-Package {
     if ($LASTEXITCODE) { Stop-Chain "release.ps1 返回 $LASTEXITCODE（日志 $(Join-Path $WorkRoot 'logs\release.log')）" }
 }
 function Check-PackageOwn {
-    & $Python -I -X utf8 (Join-Path $Wt 'tools\pubrel\release_tools.py') check-owned --output $Output --build $BuildFull | Out-Null
+    & $Python -I -X utf8 $Tool check-owned --output $Output --build $BuildFull | Out-Null
     if ($LASTEXITCODE) { Stop-Chain "$Output 不是 release.ps1 建的输出" }
     foreach ($line in Get-Content -LiteralPath (Join-Path $Output 'SHA256SUMS.txt') -Encoding utf8) { if ($line.Trim()) { Ok $line } }
 }
@@ -868,10 +802,9 @@ function Test-PackageReuse($pk, $fp) {
               (Test-Path -LiteralPath (Join-Path $Output "ModAVD-$Version-win-x64.zip")))) { return $false }
     if (-not (Test-PackageWorktree $pk)) { return $false }
     if (-not $NextEngine) { return $true }
-    $toolPath = Join-Path $Wt 'tools\pubrel\release_tools.py'
-    if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) { $toolPath = $Tool }
     $required = @(if ($RequireRebuiltEngine) { "--require-rebuilt-engine" })
-    $check = & $Python -I -X utf8 $toolPath next-engine-series --next-engine $NextEngine --next-engine-manifest $NextEngineManifest --version $Version --repository $Wt @required 2>&1
+    if ($History) { $required += @('--history', $History) }
+    $check = & $Python -I -X utf8 $Tool next-engine-series --next-engine $NextEngine --next-engine-manifest $NextEngineManifest --version $Version --repository $Wt @required 2>&1
     if ($LASTEXITCODE) {
         Note "指纹相同，但旧包的新引擎清单和当前补丁计划对不上，不沿用：$((@($check | ForEach-Object { "$_" }) -join ' ').Trim())"
         return $false
@@ -1043,7 +976,11 @@ function Invoke-ReplayWindow {
 
 # After a carry-forward release the checkout's Next groups may be ahead of the published sources.
 function Get-PreviousEngineRegistration {
-    $record = "release/$($prevTag.Substring(1)).engine-sources.json"
+    $name = "$($prevTag.Substring(1)).engine-sources.json"
+    if ($PreviousDir -and (Test-Path -LiteralPath (Join-Path $PreviousDir $name))) {
+        return Get-Content -Raw -LiteralPath (Join-Path $PreviousDir $name) | ConvertFrom-Json
+    }
+    $record = "release/$name"
     if (Invoke-Git $Repository ls-tree $prevTag '--' $record) {
         (Invoke-Git $Repository show "${prevTag}:$record") -join "`n" | ConvertFrom-Json
     }
@@ -1333,7 +1270,8 @@ function Resolve-NextOnlyIncomingHolds([string[]]$Explicit) {
         '--baseline', $WindowBaseline)
     $a += @($Explicit | ForEach-Object { "--keep-incoming=$_" })
     # The plan is machine-readable stdout. Let Python's stderr reach the console separately.
-    $plan = (& $Python -B -I -X utf8 $wtTool @a) -join [Environment]::NewLine
+    if ($History) { $a += @('--history', $History) }
+    $plan = (& $Python -B -I -X utf8 $Tool @a) -join [Environment]::NewLine
     if ($LASTEXITCODE) { Stop-Chain "不能在汇总前核对仅新引擎包的 incoming（release_tools.py 返回 $LASTEXITCODE，详见上面的错误输出）。" }
     $auto = @($plan | ConvertFrom-Json)
     $related = @(foreach ($e in $auto) {
@@ -1367,7 +1305,7 @@ function Get-IncomingIssueRefs([string]$Body) {
 function Get-IncomingPr([string]$repo, [int]$num) {
     $paths = Invoke-GhRead api "repos/$repo/pulls/$num/files" --paginate --jq '[.[] | .filename, (.previous_filename // empty)] | @json'
     $opts = @($KeepIncoming | ForEach-Object { "--keep-incoming=$_" })
-    $result = $paths | & $Python -I -X utf8 $wtTool incoming-pr @opts
+    $result = $paths | & $Python -I -X utf8 $Tool incoming-pr @opts
     if ($LASTEXITCODE) { Stop-Chain "判断 $repo#$num 是否留在 incoming/ 时出错" }
     $pr = $result | ConvertFrom-Json
     $refs = @(if ($pr.topics) {
@@ -1480,10 +1418,10 @@ function Find-Issues([object[]]$sources) {
 }
 
 # 发布清单（publish-release.ps1 -PlanFile 读；格式见 release-pr.ps1 和维护者本机的发布脚本）
-function Write-Plan([object[]]$sources, [object[]]$issues) {
+function Write-Plan([object[]]$sources, [object[]]$issues, [string]$Records) {
     $snap = Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json
     $own = $snap.own
-    $pr = $State.pr
+    $pr = if ($Route.Attachments) { @{ head = $Route.Head } } else { $State.pr }
     $pinned = (Read-ReleaseComponents).components
     if ($snap.component_resolution_sha256 -and $snap.component_resolution_sha256 -cne (Sha $ComponentSelection)) {
         Stop-Chain '发布清单的组件解析表与组包快照不一致'
@@ -1498,6 +1436,10 @@ function Write-Plan([object[]]$sources, [object[]]$issues) {
         "    PrevBranch = $(Q $PrevBranch)",
         "    Manager = $(Q $own.manager.version)",
         "    Components = @{ $($tags -join '; ') }")
+    if ($Records) {
+        $lines += "    ReleaseHead = $(Q $Route.Head); PreviousTag = $(Q $prevTag)"
+        $lines += "    RecordHashes = $(Q $State.candidate.records)"
+    }
     $lines += '    Sources = @('
     foreach ($s in $sources) {
         $line = "        @{ Name = $(Q $s.Name); Repo = $(Q $s.Repo); Dir = $(Q $s.Dir); Head = $(Q $s.Head); Prev = $(Q $s.Prev)"
@@ -1522,6 +1464,51 @@ function Write-Plan([object[]]$sources, [object[]]$issues) {
     $lines += '}'
     [IO.File]::WriteAllText($PlanPath, ($lines -join "`r`n") + "`r`n", [Text.UTF8Encoding]::new($true))
     Import-PowerShellDataFile -LiteralPath $PlanPath | Out-Null
+}
+
+# 同一份记录进发版提交，或留在工作目录等发布时上传。
+function Write-ReleaseRecords([string]$Root) {
+    New-Item -ItemType Directory -Force (Join-Path $Root 'release') | Out-Null
+    foreach ($pair in @(@('release-notes.md', "$Version.md"), @('SHA256SUMS.txt', "$Version.SHA256SUMS.txt"), @('release-assets.json', "$Version.assets.json"),
+            @('source\SHA256SUMS.txt', "$Version.sources.SHA256SUMS.txt"))) {
+        Copy-Item -LiteralPath (Join-Path $Output $pair[0]) -Destination (Join-Path $Root "release\$($pair[1])") -Force
+    }
+    Read-ReleaseComponents | Out-Null
+    Copy-Item -LiteralPath $ComponentSelection -Destination (Join-Path $Root "release\$Version.components.json") -Force
+    $reuseRecord = Join-Path $Output 'source\engine-sources.json'
+    if (Test-Path -LiteralPath $reuseRecord -PathType Leaf) {
+        Copy-Item -LiteralPath $reuseRecord -Destination (Join-Path $Root "release\$Version.engine-sources.json") -Force
+    }
+    & $PwshExe -NoProfile -File (Join-Path $ToolRoot 'release-pr.ps1') -PlanFile $PlanPath -Repository $Root -Python $Python
+    if ($LASTEXITCODE) { Stop-Chain "release-pr.ps1 返回 $LASTEXITCODE" }
+    if ($Route.Attachments) {
+        foreach ($name in 'changelog.json', 'changelog-held.json') {
+            Copy-Item -LiteralPath (Join-Path $config $name) -Destination (Join-Path $Root "release\$Version.$name") -Force
+        }
+    }
+}
+
+function Complete-AttachmentRelease([object[]]$sources, [object[]]$issues) {
+    if ((Invoke-Git $Wt rev-parse HEAD) -cne $Route.Head -or -not (Test-PackageWorktree $State.stages.package)) {
+        Stop-Chain '发版工作树在组包后变了，不能沿用本轮记录'
+    }
+    Write-ReleaseRecords $WorkRoot
+    # 同一个提交可以发不同的包。只有这批记录（含 ZIP 校验表）没变才能沿用回归结果。
+    $records = Join-Path $WorkRoot 'release'
+    $key = Get-TreeHash $records
+    $same = $State.candidate.head -ceq $Route.Head -and $State.candidate.records -ceq $key
+    if (-not $same) { $State.reviewed = '' }
+    $State.candidate = @{ head = $Route.Head; records = $key }
+    Save-State
+    if ($ReviewedHead) {
+        if (-not $same -or $ReviewedHead -cne $Route.Head) { Stop-Chain '候选包、记录或分支头已变，重新回归再标记' }
+        $State.reviewed = $ReviewedHead
+    }
+    Write-Plan $sources $issues -Records $records
+    Done 'attachments'
+    Ok "发版记录 $records，v$Version -> $($Route.Head)，跳过发版 PR 和并回"
+    if (-not $State.reviewed) { Note "按 $Output 回归后加 -ReviewedHead $($Route.Head) 重跑" }
+    else { Note "回归已标记，接下来：publish-release.ps1 -PlanFile $PlanPath" }
 }
 
 # 发版提交：打包带出的改动一个；补丁系列、BASE.md、release/<版本>.* 一个。BASE.md 的「发布前填写」要读补丁来写，有就停
@@ -1551,7 +1538,7 @@ function Write-ReleaseCommits {
     if (@($newDirs | Where-Object { -not $baseText.Contains("``$_``") })) { Copy-Item -LiteralPath (Join-Path $Output 'patches\BASE.md') -Destination $baseMd -Force }
     # 只重编新引擎时没有新的经典补丁目录。单独合入新引擎版本行，重跑时也核对已填过的表。
     if ($NextEngine) {
-        & $Python -I -X utf8 (Join-Path $Wt 'tools\pubrel\release_tools.py') sync-next-engine --repository $Wt --output $Output
+        & $Python -I -X utf8 $Tool sync-next-engine --repository $Wt --output $Output
         if ($LASTEXITCODE) { Stop-Chain "核对新引擎版本表失败：$baseMd" }
     }
     Copy-Item -LiteralPath (Join-Path $Output 'patches\series.json') -Destination (Join-Path $Wt 'patches\series.json') -Force
@@ -1562,19 +1549,7 @@ function Write-ReleaseCommits {
         New-Item -ItemType Directory -Force (Split-Path $dst -Parent) | Out-Null
         Copy-Item -LiteralPath $src -Destination $dst -Recurse
     }
-    New-Item -ItemType Directory -Force (Join-Path $Wt 'release') | Out-Null
-    foreach ($pair in @(@('release-notes.md', "$Version.md"), @('SHA256SUMS.txt', "$Version.SHA256SUMS.txt"), @('release-assets.json', "$Version.assets.json"),
-            @('source\SHA256SUMS.txt', "$Version.sources.SHA256SUMS.txt"))) {
-        Copy-Item -LiteralPath (Join-Path $Output $pair[0]) -Destination (Join-Path $Wt "release\$($pair[1])") -Force
-    }
-    Read-ReleaseComponents | Out-Null
-    Copy-Item -LiteralPath $ComponentSelection -Destination (Join-Path $Wt "release\$Version.components.json") -Force
-    $reuseRecord = Join-Path $Output 'source\engine-sources.json'
-    if (Test-Path -LiteralPath $reuseRecord -PathType Leaf) {
-        Copy-Item -LiteralPath $reuseRecord -Destination (Join-Path $Wt "release\$Version.engine-sources.json") -Force
-    }
-    & $PwshExe -NoProfile -File (Join-Path $Wt 'tools\pubrel\release-pr.ps1') -PlanFile $PlanPath -Repository $Wt -Python $Python
-    if ($LASTEXITCODE) { Stop-Chain "release-pr.ps1 返回 $LASTEXITCODE" }
+    Write-ReleaseRecords $Wt
     $ph = @(Select-String -LiteralPath $baseMd -SimpleMatch $Placeholder)
     if ($ph) {
         $pk.data.worktree = Get-PackageWorktreeKey $true
@@ -1681,7 +1656,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         @('', '## 回归', '', '（回归后补；回归过了用 `-ReviewedHead <这个 PR 的头>` 再跑一次发版链，才写 Reviewed-Head）', '')
         Write-Lf $body ($text -join "`n")
     }
-    $rp = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release-pr.ps1'), '-PlanFile', $PlanPath, '-Repository', $Wt, '-Python', $Python)
+    $rp = @('-NoProfile', '-File', (Join-Path $ToolRoot 'release-pr.ps1'), '-PlanFile', $PlanPath, '-Repository', $Wt, '-Python', $Python)
     if ($reviewed) { $rp += @('-BodyFile', $body) }
     & $PwshExe @rp
     if ($LASTEXITCODE) { Stop-Chain "release-pr.ps1 返回 $LASTEXITCODE" }
@@ -1734,25 +1709,27 @@ try {
         if (-not $NextSrc) { Stop-Chain '带新引擎时要有 NextSrc（本机配置，见 tools\local.example.psd1）：新引擎的源码树和回放仓库都在它下面' }
         if (-not (Test-Path -LiteralPath $NextSrc -PathType Container)) { Stop-Chain "NextSrc 指的目录不存在：$NextSrc" }
     }
-    $wtTool = Join-Path $Wt 'tools\pubrel\release_tools.py'
-    $verifiedWindowHead = ''
-    if ($WindowArchive) {
-        # The startup checker also guards canonical output paths, even when the
-        # release worktree predates that protection. Never execute its helpers until verified.
-        Confirm-WindowRegistration $Tool $Output
-        if (-not $NoFetch) { Fetch-Upstream $Repository -WithReleaseBranch }
-        $verifiedWindowHead = Confirm-WindowReleaseWorktree
-        Ok "独立窗口锁已用实际发版 worktree 核验（$($verifiedWindowHead.Substring(0,12))）"
-    } elseif (-not $NoFetch) {
-        Fetch-Upstream $Repository -WithReleaseBranch
-    }
-    # Recheck the selected baseline after fetch and before opening the release worktree.
-    if ($KeepIncoming -and -not $NoFetch) { Assert-IncomingTools }
-    if ($NoNextBridge) { Assert-NoNextBridgeTools }
+    if (-not $NoFetch) { Fetch-Upstream $Repository -WithReleaseBranch }
+    if (-not $PreviousDir) { Initialize-History }
     $guardArgs = @(if ($NextEngineManifest) { '--next-engine-manifest', $NextEngineManifest })
-    $prevTag = Invoke-Tool release-version-check --repository $Repository --build $Build --version $Version "--minor-reason=$MinorReason" "--major-reason=$MajorReason" @guardArgs
+    $checkedTag = Invoke-Tool release-version-check --repository $Repository --build $Build --version $Version --changelog (Join-Path $PreviousDir 'changelog.json') "--minor-reason=$MinorReason" "--major-reason=$MajorReason" @guardArgs
+    if ($checkedTag -cne $prevTag) { Stop-Chain '上一版 tag 已变，重新核对版本后再跑' }
     $PrevBranch = "release/$(Get-ReleaseVersionLine ($prevTag.Substring(1)))"
     Note "上一版 $prevTag（源码仓库的上一版分支 $PrevBranch）"
+    $Route = Get-ReleaseRoute
+    if ($Route.Attachments) {
+        $RelBranch = ''
+        Note "进包内容未变：记录随 Release 上传，不建分支、不提交、不开 PR、不并回；v$Version -> $ReleaseBranch $($Route.Head)"
+    } else {
+        Note "进包内容变化或新发版线：$RelBranch -> $ReleaseBranch $($Route.Head)，提交记录、开发版 PR、发布后并回"
+    }
+    if ($Until -eq 'plan') { return }
+    $verifiedWindowHead = ''
+    if ($WindowArchive) {
+        Confirm-WindowRegistration $Tool $Output
+        $verifiedWindowHead = Confirm-WindowReleaseWorktree
+        Ok "独立窗口锁已用实际发版 worktree 核验（$($verifiedWindowHead.Substring(0,12))）"
+    }
     # 上一版有没有带过新引擎：决定 QEMU 11 的清单是第一次发还是接着上一版的分支（只在带新引擎时才看）
     $FirstNext = $true
     if ($NextEngine) {
@@ -1778,15 +1755,28 @@ try {
             Stop-Chain "$Wt 在汇总前有未核对的改动，核对后再跑；如果只是 release.ps1 留下的 manifests/、incoming/ 中途产物，确认后 git checkout HEAD -- manifests incoming 加 git clean -fd -- manifests incoming 还原"
         }
     }
-    Initialize-ReleaseComponents $wtTool
+    $config = if ($Route.Attachments) { Join-Path $WorkRoot 'config' } else { Join-Path $Wt 'tools/pubrel/config' }
+    $Changelog = Join-Path $config 'changelog.json'
+    if ($PreviousDir -and $State.historyTag -cne $prevTag) {
+        New-Item -ItemType Directory -Force $config | Out-Null
+        foreach ($name in 'changelog.json', 'changelog-held.json') {
+            $previousFile = Join-Path $PreviousDir $name
+            if ($name -eq 'changelog-held.json' -and -not $Route.Attachments -and
+                -not (Test-Path -LiteralPath (Join-Path $config $name)) -and
+                -not (Get-Content -Raw -LiteralPath $previousFile | ConvertFrom-Json -AsHashtable).Count) { continue }
+            Copy-Item -LiteralPath $previousFile -Destination $config -Force
+        }
+        $State.historyTag = $prevTag
+    }
+    Initialize-ReleaseComponents $Tool
     $ComponentSelectionSha = Sha $ComponentSelection
     $script:EngineReusePlan = $null
     if ($NextEngine) {
-        $reuseArgs = @('next-reuse-plan', '--repository', $Wt, '--version', $Version,
+        $reuseArgs = @('next-reuse-plan', '--history', $History, '--repository', $Wt, '--version', $Version,
             '--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest)
         if ($RequireRebuiltEngine) { $reuseArgs += '--require-rebuilt-engine' }
         $reuseArgs += @($Hold | ForEach-Object { "--hold=$_" })
-        $reuseJson = (& $Python -B -I -X utf8 $wtTool @reuseArgs) -join "`n"
+        $reuseJson = (& $Python -B -I -X utf8 $Tool @reuseArgs) -join "`n"
         if ($LASTEXITCODE) { Stop-Chain '新引擎成品或沿用计划未通过核对（详见上面的错误输出）。' }
         $script:EngineReusePlan = $reuseJson | ConvertFrom-Json
         if ($script:EngineReusePlan.version) {
@@ -1797,15 +1787,14 @@ try {
         }
     }
     if ($NextOnly) { $KeepIncoming = @(Resolve-NextOnlyIncomingHolds $KeepIncoming) }
-    $ccl = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\collect-changelog.ps1'), '-Build', $Build, '-Version', $Version, '-Repository', $Wt,
-        '-Python', $Python) + $componentOptions
+    $ccl = @('-NoProfile', '-File', (Join-Path $ToolRoot 'collect-changelog.ps1'), '-Build', $Build, '-Version', $Version, '-Repository', $Wt,
+        '-Python', $Python, '-Changelog', $Changelog, '-History', $History) + $componentOptions
     foreach ($n in $Note) { $ccl += @('-Note', $n) }
     foreach ($n in $NoteEn) { $ccl += @('-NoteEn', $n) }
     if ($MinAutoMas) { $ccl += @('-MinAutoMas', $MinAutoMas) }
     if ($MinUpdater) { $ccl += @('-MinUpdater', $MinUpdater) }
     if ($NextOnly) { $ccl += '-NextOnly' }
     if ($KeepIncoming) {
-        Assert-IncomingTools  # worktree 可能刚并入了更新的发版分支
         $ccl += @('-KeepIncoming', ($KeepIncoming -join ','))
     }
     if ($NoNextBridge) { $ccl += '-NoNextBridge' }
@@ -1816,29 +1805,31 @@ try {
     if ($Unhold.Count) { $ccl += @('-Unhold', ($Unhold -join ',')) }
     & $PwshExe @ccl 2>&1 | Tee-Object -FilePath (Join-Path $WorkRoot 'logs\collect-changelog.log')
     if ($LASTEXITCODE) { Stop-Chain "collect-changelog.ps1 返回 $LASTEXITCODE（说明文件不合格就改那个文件再跑）" }
-    Invoke-Git $Wt add -A '--' tools/pubrel/config | Out-Null
-    # 比较文件名、模式和完整对象号。暂存的 incoming/ 删除不能混进这次提交。
-    $diffArgs = @('--raw', '--no-abbrev', '--no-renames')
-    $expected = @(Invoke-Git $Wt diff --cached @diffArgs $beforeNotes '--' tools/pubrel/config)
-    if ($expected) {
-        if ($expected -cnotmatch '\ttools/pubrel/config/(changelog(-held)?\.json)$') {
-            Stop-Chain "$Wt 汇总时有预期以外的配置改动，核对后再跑"
-        }
-        Invoke-Git $Wt commit -q -m "发版准备：$Version 更新内容汇总" '--' tools/pubrel/config | Out-Null
-        $afterNotes = Invoke-Git $Wt rev-parse HEAD
-        $actual = @(Invoke-Git $Wt diff @diffArgs $beforeNotes $afterNotes)
-        if ((Invoke-Git $Wt rev-list --parents -n 1 $afterNotes) -cne "$afterNotes $beforeNotes" -or
-                ($actual -join "`n") -cne ($expected -join "`n")) {
-            Stop-Chain "$Wt 的汇总提交和预期不符，核对后再跑"
-        }
-        # 只续接本轮工作树摘要，随 Done 一起写盘；保留旧输入指纹，让下一步按新说明重打。
-        if ($pk.data.worktree) {
-            $key = Get-PackageWorktreeKey ([bool]$pk.data.filling) $afterNotes $beforeNotes $pk.data.worktree
-            if (-not $key) { Stop-Chain "$Wt 的打包产物在汇总时改过，核对后再跑" }
-            $pk.data.worktree = $key
-        }
-        Ok "提交 $(Invoke-Git $Wt rev-parse --short=12 HEAD)：发版准备：$Version 更新内容汇总"
-    } else { Ok '更新内容没变' }
+    if (-not $Route.Attachments) {
+        Invoke-Git $Wt add -A '--' tools/pubrel/config | Out-Null
+        # 比较文件名、模式和完整对象号。暂存的 incoming/ 删除不能混进这次提交。
+        $diffArgs = @('--raw', '--no-abbrev', '--no-renames')
+        $expected = @(Invoke-Git $Wt diff --cached @diffArgs $beforeNotes '--' tools/pubrel/config)
+        if ($expected) {
+            if ($expected -cnotmatch '\ttools/pubrel/config/(changelog(-held)?\.json)$') {
+                Stop-Chain "$Wt 汇总时有预期以外的配置改动，核对后再跑"
+            }
+            Invoke-Git $Wt commit -q -m "发版准备：$Version 更新内容汇总" '--' tools/pubrel/config | Out-Null
+            $afterNotes = Invoke-Git $Wt rev-parse HEAD
+            $actual = @(Invoke-Git $Wt diff @diffArgs $beforeNotes $afterNotes)
+            if ((Invoke-Git $Wt rev-list --parents -n 1 $afterNotes) -cne "$afterNotes $beforeNotes" -or
+                    ($actual -join "`n") -cne ($expected -join "`n")) {
+                Stop-Chain "$Wt 的汇总提交和预期不符，核对后再跑"
+            }
+            # 只续接本轮工作树摘要，随 Done 一起写盘；保留旧输入指纹，让下一步按新说明重打。
+            if ($pk.data.worktree) {
+                $key = Get-PackageWorktreeKey ([bool]$pk.data.filling) $afterNotes $beforeNotes $pk.data.worktree
+                if (-not $key) { Stop-Chain "$Wt 的打包产物在汇总时改过，核对后再跑" }
+                $pk.data.worktree = $key
+            }
+            Ok "提交 $(Invoke-Git $Wt rev-parse --short=12 HEAD)：发版准备：$Version 更新内容汇总"
+        } else { Ok '更新内容没变' }
+    }
     Done 'changelog'
     if ($Until -eq 'changelog') { return }
 
@@ -1865,7 +1856,7 @@ try {
     Check-PackageOwn
     if ($have) {
         # 沿用时没有跑 release.ps1 的第 3 步，仍须复核包内 KernelSU、FlutterUI 和许可证。
-        & $Python -I -X utf8 (Join-Path $Wt 'tools\pubrel\release_tools.py') verify-zip --output $Output
+        & $Python -I -X utf8 $Tool verify-zip --output $Output
         if ($LASTEXITCODE) { Stop-Chain '沿用的整包未通过 verify-zip' }
     }
     if ($Until -eq 'package') { return }
@@ -1895,6 +1886,12 @@ try {
     Ok "发布清单 $PlanPath（$(@($issues).Count) 个 issue）"
     Done 'issues'
     if ($Until -eq 'issues') { return }
+
+    if ($Route.Attachments) {
+        $script:CurrentStage = 'attachments'
+        Complete-AttachmentRelease $sources $issues
+        return
+    }
 
     # ================= 5. release-commit
     $script:CurrentStage = 'release-commit'
