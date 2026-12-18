@@ -292,6 +292,7 @@ KERNELSU_SHA_RE = r'(?m)^\s*OfficialLKMSHA256\s*=\s*"([0-9a-f]{64})"'
 # Written by hand (changelog-collect --note, with its English --note-en): what the user has to do for this version.
 # Kept when collecting again.
 NOTE_CATEGORY = "说明"
+COMPONENT_ONLY_NOTE = ("本版只有组件更新", "This release only updates components")
 # changelog.json keeps the English items next to the Chinese ones as "changes_en", under these names; they are
 # rendered below the separator (What's new), so neither MirrorChyan nor the machine line carries them.
 CATEGORY_EN = {"新增": "New", "变更": "Changed", "修复": "Fixed", "移除": "Removed", "说明": "Notes"}
@@ -774,7 +775,8 @@ def collect_changelog(path, version, number, changes, notes=None, min_automas=..
         if len(kept_zh) != len(kept_en):
             raise ValueError(f"{tag} 已有的「{NOTE_CATEGORY}」没有英文：用 --note 和 --note-en 重新给 / the {tag} entry's "
                              f"{NOTE_CATEGORY} items have no English: give them again with --note and --note-en")
-        kept = list(zip(kept_zh, kept_en))
+        # Re-evaluate the fallback against current fragments and components instead of preserving it as a manual note.
+        kept = [pair for pair in zip(kept_zh, kept_en) if pair != COMPONENT_ONLY_NOTE]
     if kept:
         changes[NOTE_CATEGORY] = kept
     if not changes:
@@ -782,7 +784,7 @@ def collect_changelog(path, version, number, changes, notes=None, min_automas=..
         # (in particular, external projects), so record that limited fact rather than copying external notes.
         if not any(row.get("status") != "unknown" for row in (component_updates or {}).values()):
             raise ValueError(f"Nothing to announce for {tag}: no new {checks.FRAGMENT_DIR} file anywhere; add an item with --note")
-        changes[NOTE_CATEGORY] = [("本版只有组件更新", "This release only updates components")]
+        changes[NOTE_CATEGORY] = [COMPONENT_ONLY_NOTE]
     if min_automas is ...:
         min_automas = old["min_automas"] if old else (entries[0]["min_automas"] if entries else None)
     order = [c for c in checks.CATEGORIES if c in changes]
@@ -1049,7 +1051,12 @@ def collect_command(args):
                 del holding[repo_name]
         print(f"{repo_name}: {file_name} is not held for {tag} (-Unhold)")
     holding = {k: holding[k] for k in sorted(holding)}
-    automatic = set()
+    automatic = set(getattr(args, "engine_hold", ()))
+    if automatic:
+        if automatic & {f for repo, f in unheld if repo == "ModAVD"}:
+            raise ValueError("Cannot unhold a fragment for a patch absent from the reused engine")
+        holding["ModAVD"] = sorted(set(holding.get("ModAVD", ())) | automatic)
+        print("ModAVD: held back for reused engine: " + ", ".join(sorted(automatic)))
     keep = getattr(args, "keep_incoming", None) if "none" not in given else None
     changes, seen, updates = {}, {}, {}
     sources = collect_sources(args, version, before_tag)
@@ -1475,7 +1482,8 @@ def preflight(args):
     if next_engine:
         repo = getattr(args, "repository", None)
         engine_info = next_engine_info(next_engine, next_engine_manifest, version,
-                                       Path(repo) / "patches/series.json" if repo else None)
+                                       Path(repo) / "patches/series.json" if repo else None, repository=repo,
+                                       require_rebuilt=getattr(args, "require_rebuilt_engine", False))
         if getattr(args, "verify_next_source_offer", False):
             _, lock = next_source_inputs(args.baseline, engine_info,
                                          shared_glib_zip=shared_glib_zip(args, getattr(args, "next_only", False)))
@@ -1509,15 +1517,7 @@ def preflight(args):
     if profile := own.get("kernelsu_next"):
         for record in profile["files"].values():
             ksu_input(args, record)
-    additions = NOTICE_ADDITIONS.read_text(encoding="utf-8")
-    for rel in component_package_files(own):
-        if rel.startswith(("sdk/", "LICENSES/")):
-            continue
-        # the entry is in the reviewed license package, or among the entries assemble adds (config/notice-additions.txt)
-        if f"(package root) {rel}" not in notice and f"\n(package root) {rel}\n" not in additions:
-            raise ValueError(f"LICENSES/NOTICE.txt has no entry for {rel}")
-    if own.get("community") and f"\n(package root) {COMMUNITY_EXE}\n" not in NOTICE_COMMUNITY.read_text(encoding="utf-8"):
-        raise ValueError(f"LICENSES/NOTICE.txt has no entry for {COMMUNITY_EXE}")
+    check_component_notice_preflight(notice, own)
     require_next_bridge_hold(args, entries[0])
     aosp = aosp_comparisons(args, data["series"], entries)
     enforce_package_version(args, version, number, entries, engine_info, aosp)
@@ -1898,12 +1898,12 @@ def public_sources(args):
                 raise ValueError(f"Manager release must contain one non-empty {name}")
     filename, path = next(iter(assets["launcher"].items()))
     launcher = own["launcher"]
-    launcher.update(filename=filename, version_code=int(pins.LAUNCHER_ASSET.fullmatch(filename)[1]),
+    launcher.update(filename=filename, version_code=pins.launcher_apk_code(launcher["version"], filename),
                     size=path.stat().st_size, sha256=sha(path))
-    validate_tagged_apk(launcher, "launcher/AndroidManifest.xml", launcher["version_code"])
+    validate_tagged_apk(launcher, path, launcher["version_code"])
     ime = own["ime"]
     ime["version_code"] = pins.apk_code(ime["version"])
-    validate_tagged_apk(ime, IME_MANIFEST, ime["version_code"])
+    validate_tagged_apk(ime, assets["ime"]["modavd-ime.apk"], ime["version_code"])
     own["extras"]["files"] = {rel: sha(assets["extras"][name]) for name, rel in pins.DIRECT["extras"].items()}
 
     installer_pin = records["installerx"]
@@ -1958,12 +1958,13 @@ def public_sources(args):
     return own
 
 
-def validate_tagged_apk(record, manifest, version_code):
-    text = git(record["repo"], "show", f"{record['commit']}:{manifest}")
-    android = "{http://schemas.android.com/apk/res/android}"
-    attrs = ET.fromstring(text).attrib
-    if attrs.get(android + "versionName") != record["version"] or attrs.get(android + "versionCode") != str(version_code):
-        raise ValueError(f"{record['release_repo']} {record['tag']}: APK version metadata differs from the tag")
+def validate_tagged_apk(record, apk, version_code):
+    # The tagged source manifest may intentionally retain a development version.
+    version_name, actual_code = pins.apk_manifest_version(apk)
+    if version_name != record["version"] or actual_code != version_code:
+        raise ValueError(f"{record['release_repo']} {record['tag']}: APK version metadata differs from the tag "
+                         f"or expected version code (got {version_name!r}/{actual_code}, "
+                         f"expected {record['version']!r}/{version_code})")
 
 
 def component_inputs(args):
@@ -2177,7 +2178,10 @@ def next_series(path=PATCH_SERIES):
     """The new engine's planned groups in this checkout's patches/series.json (dir next/...), as
     {dir, repo, base, patches, tree}. Its build manifest has to agree with these."""
     path = Path(PATCH_SERIES if path is None else path)
-    data = load(path)
+    return next_series_rows(load(path), path)
+
+
+def next_series_rows(data, path):
     if not isinstance(data, list):
         raise ValueError(f"{path}: patch series must be a list")
     rows = []
@@ -2255,7 +2259,11 @@ def next_baseline(info):
     raise ValueError("new engine manifest: no next/goldfish/<baseline> patch group")
 
 
-def check_next_series(groups, series_path=None):
+class NextSeriesMismatch(ValueError):
+    """The build recorded different patch groups from the current registration."""
+
+
+def check_next_series(groups, series_path=None, *, planned=None):
     """The new engine manifest's groups must be this checkout's planned next/ series: every group replayed,
     and directory, repository, base, patch count and tree after replay equal (as a set). Returns the groups as
     recorded in the manifests. Used by the package itself and by the release chain before it reuses an old
@@ -2268,12 +2276,12 @@ def check_next_series(groups, series_path=None):
             raise ValueError(f"new engine manifest: group {g.get('dir')!r} was not replayed "
                              "(replayed is not true): its patches are not in the artifact")
         series.append({k: g[k] for k in ("repo", "dir", "base", "patches", "tree", "head") if k in g})
-    planned = next_series(series_path)
+    planned = next_series(series_path) if planned is None else planned
     # A build's replay commits need not have the same committer or timestamp as the exported series.
     built_rows = [{k: v for k, v in g.items() if k != "head"} for g in series]
     if (any(type(g.get("patches")) is not int for g in built_rows)
             or sorted(built_rows, key=lambda g: str(g.get("dir"))) != sorted(planned, key=lambda g: g["dir"])):
-        raise ValueError("new engine manifest: its patch series does not match this repository's "
+        raise NextSeriesMismatch("new engine manifest: its patch series does not match this repository's "
                          "patches/series.json next/ groups: "
                          f"built {built_rows}, planned {planned}: the artifact was not built from the current patch series")
     # Legacy goldfish-only manifests can omit head. Never invent a build commit from series.json.
@@ -2347,7 +2355,8 @@ def load_next_build_manifest(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
 
 
-def next_engine_info(archive, manifest_path, version, series_path=None, base_md=None):
+def next_engine_info(archive, manifest_path, version, series_path=None, base_md=None, *,
+                     repository=None, require_rebuilt=False):
     """Check the new engine's built ZIP against its build manifest, the marker inside it and this
     checkout's planned next/ patch series, and return the metadata the package manifests record.
     The marker version may be older than the package's when this release reuses the engine built for an
@@ -2409,6 +2418,8 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
         if marker_key > package_key:
             raise ValueError(f"new engine marker version {marker_version} is newer than this package's {version}: "
                              "an engine cannot be built for a later release than the one shipping it")
+        if require_rebuilt and marker_key < package_key:
+            raise ValueError(f"--require-rebuilt-engine: Next {marker_version} was not rebuilt for {version}")
         # Reuse requires a published row. A rerun of the original release must match its row too.
         if base_md is None and series_path:
             base_md = Path(series_path).parent / "BASE.md"
@@ -2441,15 +2452,20 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
                 got = hashlib.file_digest(f, "sha256").hexdigest()
             if got != want:
                 raise ValueError(f"new engine {rel}: SHA-256 {got} differs from the marker's {want}")
+    reuse = None
     try:
         series = check_next_series(manifest.get("groups"), series_path)
-    except ValueError as exc:
-        if marker_key < package_key:
+    except NextSeriesMismatch as exc:
+        if marker_key == package_key:
+            raise
+        if not repository:
             raise ValueError(f"{exc}：补丁系列变了，要重编 / the patch series changed, so the old engine cannot be "
                              f"reused: rebuild it for {version}") from None
-        raise
+        reuse, series = historical_next_sources(Path(repository), version, marker_version, digest, manifest.get("groups"))
     info = {"version": marker_version, "base_commit": base_commit, "series": series, "upstream": upstream,
             "artifact": {"name": artifact.get("name"), "size": size, "sha256": digest}}
+    if reuse:
+        info["reuse"] = {key: reuse[key] for key in ("tag", "commit")}
     if "thirdPartyInputs" in manifest:
         info["thirdPartyInputs"] = manifest["thirdPartyInputs"]
     goldfish = next(g for g in series if g["repo"] == NEXT_PATCH_REPOS["goldfish"])
@@ -2461,28 +2477,162 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
     return info
 
 
+
+def historic_json(repo, commit, file):
+    return json.loads(run("git", "-C", repo, "--no-optional-locks", "show", f"{commit}:{file}").decode("utf-8-sig"))
+
+
+def historical_next_sources(repo, version, built, digest, groups):
+    """Select a complete published artifact match by release tag, never by a newer working-tree file."""
+    low, high = checks.version_key("v" + built), checks.version_key("v" + version)
+    tags = sorted(release_tags(repo).items(), key=lambda item: item[1][0], reverse=True)
+    for tag, (key, commit) in tags:
+        if not low <= key < high:
+            continue
+        # A release that reused these bytes did not publish new source tags.
+        reused_record = "release/" + tag.removeprefix("v") + ".engine-sources.json"
+        if git(repo, "ls-tree", commit, "--", reused_record):
+            continue
+        try:
+            base = git(repo, "show", f"{commit}:patches/BASE.md")
+            row = next_engine_row(base, built)
+            if not row or row[2] != digest:
+                continue
+            records = historic_json(repo, commit, "patches/series.json")
+            validated = check_next_series(groups, planned=next_series_rows(records, commit))
+        except (RuntimeError, ValueError):
+            continue
+        if not any(group["repo"] == NEXT_PATCH_REPOS["qemu"] for group in validated):
+            raise ValueError(f"{tag}: reused Next source needs the published QEMU patch group")
+        return {"tag": tag, "commit": commit}, validated
+    raise ValueError(f"Next {built}: no earlier released tag records this exact artifact and all its patch groups; "
+                     f"fetch the official release history or rebuild for {version}")
+
+
+def historical_patch_files(repo, commit, record):
+    """Old mailboxes, byte for byte from the pinned release commit, including mode/count checks."""
+    directory = "patches/" + safe_rel(record["dir"])
+    entries = git(repo, "ls-tree", "-z", f"{commit}:{directory}").split("\0")
+    result = {}
+    for entry in entries:
+        header, _, name = entry.partition("\t")
+        if not name.endswith(".patch"):
+            continue
+        blob = header.split()[-1]
+        result[f"{directory}/{name}"] = run("git", "-C", repo, "--no-optional-locks", "cat-file", "blob", blob)
+    if len(result) != record["count"]:
+        raise ValueError(f"{commit}:{directory}: expected {record['count']} patches, found {len(result)}")
+    return dict(sorted(result.items()))
+
+
+def published_engine_selection(engine, repo):
+    """Read the exact groups from the commit already selected at preflight."""
+    records = historic_json(repo, engine["reuse"]["commit"], "patches/series.json")
+    return [r for r in records if r["dir"].startswith("next/")]
+
+
+def reused_engine_registration(out, repo):
+    data = load(out / "snapshot.json")
+    if not (engine := data.get("engine_next")) or not engine.get("reuse"):
+        return None
+    records = published_engine_selection(engine, repo)
+    return {"build": engine["version"], "artifact_sha256": engine["artifact"]["sha256"],
+            **engine["reuse"], "series": records}
+
+
+def archive_reused_engine_sources(out, dest, repo):
+    registration = reused_engine_registration(out, repo)
+    if registration is None:
+        return
+    path = dest / "engine-sources.json"
+    save(path, registration)
+    payload = {}
+    for record in registration["series"]:
+        payload.update(historical_patch_files(repo, registration["commit"], record))
+    payload["patches/series.json"] = (json.dumps(registration["series"], ensure_ascii=False, indent=2) + "\n").encode()
+    archive = dest / "reused-next-patches.zip"
+    with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as z:
+        for name, blob in sorted(payload.items()):
+            # Fixed member timestamps/mode, including on Windows.
+            entry = zipfile.ZipInfo(name)
+            entry.external_attr = 0o100644 << 16
+            z.writestr(entry, blob, compress_type=zipfile.ZIP_DEFLATED)
+    print(f"Reused Next source registration {registration['tag']}: "
+          + ", ".join(f"{r['dir']} = {r['count']} patches" for r in registration["series"]))
+    return {"file": archive.name, "action": "reused", "sha256": sha(archive)}
+
+
+def deferred_patch_context(repo, omitted, explicit=()):
+    """Associate each missing mailbox with its addition commit, fragments, and fixed issues."""
+    manual = {value.split(":", 1)[1] for value in explicit if value.startswith("ModAVD:")}
+    fragments = fragment_blobs(repo, "HEAD")
+    result = []
+    for path, patch in sorted(omitted.items()):
+        commit = git(repo, "log", "-1", "--diff-filter=A", "--format=%H", "HEAD", "--", path)
+        subject = git(repo, "show", "-s", "--format=%s", commit)
+        message = git(repo, "show", "-s", "--format=%B", commit)
+        paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames",
+                    "--diff-filter=A", "-r", "-z", commit).split("\0")
+        added = {p.removeprefix("changelog.d/") for p in paths
+                 if p.startswith("changelog.d/") and p != "changelog.d/README.md"}
+        unresolved = added - fragments.keys() - manual
+        if unresolved:
+            required = ", ".join(f"-Hold ModAVD:{name}" for name in sorted(unresolved))
+            raise ValueError(f"不能确定沿用成品未带补丁 {path} 的更新说明；核对后显式指定 {required} / "
+                             "Confirm the named deferred fragments with -Hold")
+        notes = added & fragments.keys()
+        # Match repository-qualified issue refs in both the patch mail and its introducing merge message.
+        refs = {int(n) for n in re.findall(r"(?i)\bModAVD/ModAVD#([1-9][0-9]*)\b",
+                                          message + "\n" + patch.decode("utf-8", "replace").split("\n---", 1)[0])}
+        pr = PR_SUFFIX.search(subject)
+        result.append({"path": path, "pr": int(pr[1]) if pr else None, "issues": sorted(refs), "fragments": sorted(notes)})
+    return result
+
+
+def omitted_by_reuse(repo, commit, prior_records, current_records):
+    old = {}
+    for record in prior_records:
+        old.setdefault(record["repo"], set()).update(patch_identity(blob)
+            for blob in historical_patch_files(repo, commit, record).values())
+    head = git(repo, "rev-parse", "HEAD")
+    return {name: blob for record in current_records
+            for name, blob in historical_patch_files(repo, head, record).items()
+            if patch_identity(blob) not in old.get(record["repo"], ())}
+
+
+def next_reuse_plan(args):
+    """Machine-readable pre-changelog plan from the real Next ZIP."""
+    repo = Path(args.repository)
+    current = load(repo / "patches/series.json")
+    engine = next_engine_info(args.next_engine, args.next_engine_manifest, args.version,
+                              repo / "patches/series.json", repository=repo,
+                              require_rebuilt=args.require_rebuilt_engine)
+    plan = {}
+    if "reuse" in engine:
+        records = published_engine_selection(engine, repo)
+        omitted = omitted_by_reuse(repo, engine["reuse"]["commit"], records,
+                                   [r for r in current if r["dir"].startswith("next/")])
+        plan = dict(version=engine["version"], **engine["reuse"],
+                    omitted=deferred_patch_context(repo, omitted, args.hold))
+    print(json.dumps(plan, ensure_ascii=False))
+
+
 def next_engine_series(args):
-    """Check the series and patched QEMU's upstream base without opening the ZIP. A matching fingerprint
-    alone is not enough for the release chain to reuse a package."""
-    if not args.next_engine_manifest:
-        raise ValueError("--next-engine-manifest is needed")
-    manifest = load(args.next_engine_manifest)
-    if not isinstance(manifest, dict):
-        raise ValueError(f"{args.next_engine_manifest}: not a JSON object")
-    schema = manifest.get("schema")
-    if schema != 2:
-        raise ValueError(f"new engine manifest: schema {schema!r} is not 2: rebuild it with the current build-next.ps1"
-                         "（用现在的 build-next.ps1 重新出一份）")
-    series = check_next_series(manifest.get("groups"),
-                               Path(args.repository) / "patches/series.json" if args.repository else None)
-    if any(g["repo"] == NEXT_PATCH_REPOS["qemu"] for g in series):
-        next_qemu_base({"series": series, "upstream": next_upstream_commits(manifest.get("upstream"))})
+    """Recheck the artifact and its source series before accepting a cached package."""
+    if not (args.next_engine and args.next_engine_manifest and args.version and args.repository):
+        raise ValueError("next-engine-series needs --next-engine, --next-engine-manifest, --version and --repository")
+    repo = Path(args.repository)
+    next_engine_info(args.next_engine, args.next_engine_manifest, args.version,
+                     repo / "patches/series.json", repository=repo,
+                     require_rebuilt=getattr(args, "require_rebuilt_engine", False))
 
 
-def place_next_engine(archive, manifest_path, version, emulator, series_path=None):
+def place_next_engine(archive, manifest_path, version, emulator, series_path=None, *, repository=None,
+                      require_rebuilt=False):
     """Validate the new engine and extract the ZIP's emulator/ layer into <emulator>/engine-next,
     all of it or none of it. Returns the metadata next_engine_info recorded."""
-    info = next_engine_info(archive, manifest_path, version, series_path)
+    info = next_engine_info(archive, manifest_path, version, series_path, repository=repository,
+                            require_rebuilt=require_rebuilt)
     target = Path(emulator) / ENGINE_NEXT
     if target.exists():
         raise ValueError(f"{target} already exists")
@@ -2743,7 +2893,7 @@ def next_only_notices(dest):
 
 def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, series_path=None,
              inventory=SDK_INVENTORY, optional_inventory=SDK_INVENTORY_OPTIONAL, *, window_input=None,
-             window_registration=None):
+             window_registration=None, repository=None, require_rebuilt=False):
     """Check the classic engine against the reviewed inventory (base + optional groups), copy what
     ships to <dest>/sdk/emulator, then add the optional new engine from its ZIP. Returns
     (excluded files, metadata for the manifests); a group is either complete or not there at all."""
@@ -2776,7 +2926,8 @@ def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, se
         raise ValueError("--next-engine and --next-engine-manifest go together")
     if next_engine:
         meta["engine_next"] = place_next_engine(next_engine, next_engine_manifest, version,
-                                               dest / "sdk/emulator", series_path)
+                                               dest / "sdk/emulator", series_path, repository=repository,
+                                               require_rebuilt=require_rebuilt)
     if window_input:
         meta["window"], meta["window_runtime"] = place_window_archive(
             *window_input, version, dest / "sdk/emulator", registration=window_registration)
@@ -2936,7 +3087,9 @@ def place_next_only_sdk(args, dest, version, registration, data):
     _, assets, _ = component_inputs(args)
     copy(assets["bridge"]["modavd-prefetch"], emulator / checks.NEXT_SHARED_PREFETCH)
     series = Path(args.repository) / "patches/series.json"
-    engine = place_next_engine(args.next_engine, args.next_engine_manifest, version, emulator, series)
+    engine = place_next_engine(args.next_engine, args.next_engine_manifest, version, emulator, series,
+                               repository=args.repository,
+                               require_rebuilt=getattr(args, "require_rebuilt_engine", False))
     window, runtime = place_window_archive(args.window_archive, args.window_manifest, version, emulator,
                                            registration=registration)
     entries = {checks.SDK_EMULATOR + p.relative_to(emulator).as_posix(): {"size": p.stat().st_size}
@@ -3171,6 +3324,7 @@ def assemble(args):
         removed, optional = copy_sdk(sdk, dest, version, getattr(args, "next_engine", None),
                                      getattr(args, "next_engine_manifest", None),
                                      Path(repo) / "patches/series.json" if repo else None,
+                                     repository=repo, require_rebuilt=getattr(args, "require_rebuilt_engine", False),
                                      **({"window_input": window_input, "window_registration": registration} if window_input else {}))
         if optional:
             data.update(optional)
@@ -3218,6 +3372,20 @@ def assemble(args):
     write_manifest(dest, data)
     print(f"Assembled {sum(p.is_file() for p in dest.rglob('*'))} files including {MANIFEST}; excluded {len(removed)}; "
           f"{describe_sources(own)}")
+
+
+def check_component_notice_preflight(notice, own):
+    # Preflight sees reviewed base NOTICEs before assembly adds the separately rendered community entries.
+    supplements = [NOTICE_ADDITIONS.read_text(encoding="utf-8")]
+    if own.get("community"):
+        supplements.append(NOTICE_COMMUNITY.read_text(encoding="utf-8"))
+    if own.get("community_flutter"):
+        supplements.append(flutter_notices(own["community_flutter"])[0])
+    names = {line.removeprefix("(package root) ") for text in [notice, *supplements]
+             for line in text.splitlines() if line.startswith("(package root) ")}
+    for rel in component_package_files(own):
+        if not rel.startswith(("sdk/", "LICENSES/")) and rel not in names:
+            raise ValueError(f"LICENSES/NOTICE.txt has no entry for {rel}")
 
 
 def component_package_files(own):
@@ -4343,14 +4511,18 @@ def registered_incoming_groups(snapshot, repo, next_only):
     if engine is None and window is None:
         return [], []
     records = load(repo / "patches/series.json")
-    selected = set()
+    selected, reused_rows = set(), []
     if next_only or engine is not None:
         series = engine["series"]
         built_rows = [{k: v for k, v in g.items() if k != "head"} for g in series]
-        if sorted(built_rows, key=lambda g: g["dir"]) != sorted(next_series(repo / "patches/series.json"),
-                                                                key=lambda g: g["dir"]):
-            raise ValueError("Incoming: engine patch groups differ from the release checkout")
-        selected.update(g["dir"] for g in series)
+        if engine.get("reuse"):
+            reused_rows = [dict(r, source_commit=engine["reuse"]["commit"])
+                           for r in published_engine_selection(engine, repo)]
+        else:
+            if sorted(built_rows, key=lambda g: g["dir"]) != sorted(next_series(repo / "patches/series.json"),
+                                                                    key=lambda g: g["dir"]):
+                raise ValueError("Incoming: engine patch groups differ from the release checkout")
+            selected.update(g["dir"] for g in series)
     if next_only or window is not None:
         lock = window["lock"]
         version = snapshot["version"]
@@ -4368,7 +4540,7 @@ def registered_incoming_groups(snapshot, repo, next_only):
             if len(chosen) != 1 or chosen[0]["repo"] != p["path"] or chosen[0]["tree"] != p["tree"]:
                 raise ValueError(f"Incoming: window group {group} differs from the release checkout")
             selected.add(group)
-    active = [r for r in records if r["dir"] in selected]
+    active = [r for r in records if r["dir"] in selected] + reused_rows
     # Only Next-only omits Classic as a package role. On the dual route a missing Classic topic still fails unless
     # explicitly held, even when that patch was found in an older, non-exported Classic series.
     classic = [p for r in records if next_only and r["dir"] not in selected
@@ -4397,15 +4569,19 @@ def incoming_groups(snapshot, repo, next_only, out=None):
 
     for row in registered:
         group = row["dir"]
-        path = repo / "patches" / safe_rel(group)
-        no_links(path)
-        files = sorted(path.glob("*.patch"))
-        if not files or len(files) != row["count"]:
-            raise ValueError(f"Incoming: missing patches in selected group {group}")
-        patches = []
-        for p in files:
-            no_links(p)
-            patches.append((f"{group}/{p.name}", *incoming_patch(p)))
+        if commit := row.get("source_commit"):
+            patches = [(f"{group}/{Path(name).name}", patch_identity(blob), checks.patch_author(blob), patch_subject(blob))
+                       for name, blob in historical_patch_files(repo, commit, row).items()]
+        else:
+            path = repo / "patches" / safe_rel(group)
+            no_links(path)
+            files = sorted(path.glob("*.patch"))
+            if not files or len(files) != row["count"]:
+                raise ValueError(f"Incoming: missing patches in selected group {group}")
+            patches = []
+            for p in files:
+                no_links(p)
+                patches.append((f"{group}/{p.name}", *incoming_patch(p)))
         if group in exported_by_group:
             expected = [entry[1:] for entry in patches]
             if any(got != expected for got in exported_by_group[group]):
@@ -4554,7 +4730,8 @@ def classic_hold_context(repo, topic):
 def next_only_incoming_plan(args):
     """Read-only plan from the actual artifact inputs, using the same validation and matcher as Step 4."""
     repo = release_repository(args.repository, getattr(args, "protect", None))
-    engine = next_engine_info(args.next_engine, args.next_engine_manifest, args.version, repo / "patches/series.json")
+    engine = next_engine_info(args.next_engine, args.next_engine_manifest, args.version, repo / "patches/series.json",
+                              repository=repo, require_rebuilt=getattr(args, "require_rebuilt_engine", False))
     window = verified_window_registration(args.baseline, (args.window_archive, args.window_manifest),
                                           args.version, args.window_source)
     snapshot = {"next_only": True, "engine_next": engine, "version": args.version, "window_sources": window}
@@ -4909,8 +5086,14 @@ def engine_next_sources_text(info, version=None):
     repositories, and the patch series. `version` is the package's (the QEMU source branch and tag
     follow the release, not the engine's own build)."""
     version = version or info["version"]
+    reuse = info.get("reuse")
+    if reuse:
+        version = reuse["tag"].removeprefix("v")
     qemu = next((g for g in info["series"] if g["repo"] == NEXT_PATCH_REPOS["qemu"]), None)
-    qemu_patches = f"QEMU 11：ModAVD 的补丁在 patches/{qemu['dir']}/。" if qemu else "QEMU 11：没有 ModAVD 补丁，照上游提交用。"
+    if reuse:
+        qemu_patches = f"QEMU 11：沿用的 ModAVD 补丁在 reused-next-patches.zip 内的 patches/{qemu['dir']}/。"
+    else:
+        qemu_patches = f"QEMU 11：ModAVD 的补丁在 patches/{qemu['dir']}/。" if qemu else "QEMU 11：没有 ModAVD 补丁，照上游提交用。"
     series = "\n".join(
         f"      {g['dir']}：{g['repo']}，基准 {g['base']}，{g['patches']} 个补丁，"
         + (f"构建时的头 {g['head']}，" if g.get("head") else "") + f"回放后的树 {g['tree']}"
@@ -4921,13 +5104,23 @@ def engine_next_sources_text(info, version=None):
             where=NEXT_UPSTREAM_PROJECTS.get(e["name"], "(不在 AOSP 主清单里)"),
             commit=e["commit"])
         for e in info["upstream"])
-    return ENGINE_NEXT_SOURCES_TEXT.format(version=info["version"], base_commit=info["base_commit"],
+    text = ENGINE_NEXT_SOURCES_TEXT.format(version=info["version"], base_commit=info["base_commit"],
                                           name=info["artifact"].get("name") or "?",
                                           sha256=info["artifact"]["sha256"], upstream=upstream,
                                           baseline=next_baseline(info), source_repo=NEXT_ENGINE_SOURCE_REPO,
                                           goldfish_branch=next_engine_goldfish_branch(version), qemu_repo=NEXT_ENGINE_QEMU_REPO,
                                           qemu_branch=next_engine_branch(version), qemu_tag=next_engine_tag(version),
                                           qemu_patches=qemu_patches, series=series)
+    if not reuse:
+        return text
+    # Never point the corresponding-source offer at an advancing branch or this release’s unbuilt patches.
+    return (text.replace(f"{next_engine_goldfish_branch(version)} 分支", f"标签 {reuse['tag']}")
+            .replace(f"{next_engine_branch(version)} 分支（标签 {next_engine_tag(version)}）",
+                     f"标签 {next_engine_tag(version)}")
+            .replace("与本仓库 patches/series.json 的 next/ 组逐项核对",
+                     f"与上一发行标签 {reuse['tag']} 的 next/ 组逐项核对")
+            + f"   沿用 {info['version']} 成品 / Reused {info['version']} build. "
+              "The exact patch group record and mailboxes are in engine-sources.json and reused-next-patches.zip.\n")
 
 
 def installer_sources(out, dest, info):
@@ -5149,7 +5342,11 @@ def render_components(version, number, own, english=False, engine=None):
     emulator = f"0.{number}.0" if type(number) is int else number
     parts = [f"{'emulator' if english else '模拟器'} {emulator}{new(emulator)}"]
     if engine:
-        parts.append(f"{'new engine' if english else '新引擎'} {engine['version']}")
+        if engine.get("reuse"):
+            parts.append(f"new engine reuses the {engine['version']} build" if english else
+                         f"新引擎沿用 {engine['version']} 成品")
+        else:
+            parts.append(f"{'new engine' if english else '新引擎'} {engine['version']}")
     for key, name in COMPONENT_NAMES:
         part = (own or {}).get(key)
         if part:
@@ -5200,7 +5397,8 @@ def text_fields(version, number, upstream, changelog, own=None, engine=None, *, 
             "PRODUCT_CHANGES": "\n\n## 更新内容\n\n" + changes if changes else "",
             "COMPONENT_UPDATES": ("\n\n" + updates) if updates else "",
             "COMPONENTS_EN": components_en, "ENGINE_NEXT_EN": engine_text_en,
-            "CHANGES_EN": changes_en, "COMPONENT_UPDATES_EN": ("\n\n" + updates_en) if updates_en else ""}
+            "CHANGES_EN": ("\n\n" + changes_en) if changes_en else "",
+            "COMPONENT_UPDATES_EN": ("\n\n" + updates_en) if updates_en else ""}
 
 
 def render_notes(fields):
@@ -5500,6 +5698,8 @@ def release_sources(args):
         raise ValueError("Next source offer lock collides with baseline")
     save(lock_path, lock)
     summary.append({"file": lock_path.name, "action": "registered-next-source", "sha256": sha(lock_path)})
+    if engine.get("reuse"):
+        summary.append(archive_reused_engine_sources(out, dest, Path(data["own"]["modavd"]["repo"])))
     save(summary_path, summary)
     sources_txt = dest / "SOURCES.txt"
     text = next_sources.replace_description(sources_txt.read_text(encoding="utf-8-sig"), lock, engine)
@@ -5512,7 +5712,7 @@ def main():
                                             "assemble", "verify-zip", "patches", "replay", "incoming", "sources",
                                             "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "incoming-pr", "next-version", "release-version-check",
-                                            "next-engine-series", "sync-next-engine", "reexport-candidate",
+                                            "next-engine-series", "next-reuse-plan", "sync-next-engine", "reexport-candidate",
                                             "window-source-check", "next-only-input-check", "next-only-min-updater-check",
                                             "next-only-incoming-plan", "fetch-components", "resolve-components"])
     for name in ("components-dir", "component-cache", "resolved-components", "build", "sdk", "snapshot", "baseline", "package", "output",
@@ -5540,6 +5740,8 @@ def main():
     parser.add_argument("--major-reason", default="", help="Reason for an explicitly selected next major version")
     # next-version: the new engine is rebuilt for this release (advances the minor version, like a rebuilt emulator)
     parser.add_argument("--engine-rebuilt", action="store_true")
+    parser.add_argument("--require-rebuilt-engine", action="store_true")
+    parser.add_argument("--engine-hold", action="append", default=[])
     parser.add_argument("--keep-incoming", action="append", default=[])
     parser.add_argument("--require-planned-incoming", action="store_true")
     # preflight: <repo>=<branch>, the parked development branch of each emulator source repository (AospParkBranches)
@@ -5560,6 +5762,7 @@ def main():
                 "notes-budget": notes_budget_command, "privacy-release": privacy_release, "changelog-collect": collect_command,
                 "incoming-pr": incoming_pr_command, "next-version": next_version_command,
                 "release-version-check": release_version_check_command, "next-engine-series": next_engine_series,
+                "next-reuse-plan": next_reuse_plan,
                 "sync-next-engine": sync_next_engine, "reexport-candidate": reexport_candidate,
                 "window-source-check": window_source_check, "next-only-input-check": next_only_input_check,
                 "next-only-min-updater-check": next_only_min_updater_check, "next-only-incoming-plan": next_only_incoming_plan}

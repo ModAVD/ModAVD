@@ -31,3 +31,9 @@ python -I tools/pubrel/release_tools.py fetch-components --resolved-components <
 - `release-chain.ps1 -Until package` 先解析、汇总再组装，可按 `replay`、`issues`、`release-commit`、`pr` 继续生成发版文件与 PR。改了本轮组件解析结果或其他组包输入须重新组装。
 - `-DryRun` 无远端写操作，并不阻止查官方版本、下载已发布附件或只读查询工单。离线准备使用 `-NoFetch -ComponentsDir ... -Until package`，仅 Next 对正式过渡版的现有只读验证仍然执行。
 - 源码包从所选组件 tag 的确切提交归档，InstallerX 用同 Release 的对应源码。主包 `modavd-manifest.json.components` 记录仓库、版本、APK 版本码（仅 APK）和实际文件 `size`/`sha256`。发布计划与 issue 清单保留实际 tag。
+
+### 沿用已发的新引擎成品
+
+同版成品仍必须与当前补丁登记一致。小版本如果不重编，可传原来的新引擎 ZIP 和构建清单：组包仍核 ZIP 大小、SHA-256、内部标记与每个文件。当补丁登记已前移时，必须在以前的正式发行标签上同时找到成品的摘要、补丁基线、数量和树。源码包附旧标签的准确补丁和登记，发版链只核组织源码仓库的旧标签，不回放或再发它们。没有可核登记就停。未发生补丁漂移时走原流程；再次重编会从实际发布的旧源码头接着打。
+
+这一版未带的补丁、相关更新说明和 issue 会留到重编；说明不能自动对应时，要先核对，再用 `-Hold ModAVD:<文件名>`。日志、发版 PR 和公告会说明沿用的版本。要强制重编时，给 `release-chain.ps1` 或 `release.ps1` 加 `-RequireRebuiltEngine`。

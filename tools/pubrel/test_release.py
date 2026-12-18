@@ -2109,6 +2109,90 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inventory changed"):
             release.check_inventory({"emulator.exe", "other.exe"}, {"emulator.exe"}, {})
 
+    def test_reused_next_selects_historical_tree_and_defers_only_unshipped_patch(self):
+        def patch(label):
+            return (f"From: Example <example@example.invalid>\nSubject: [PATCH] {label}\n\n"
+                    f"---\ndiff --git a/test b/test\n--- a/test\n+++ b/test\n@@ -1 +1 @@\n-a\n+{label}\n").encode()
+
+        root = self.folder()
+        release.git(root, "init", "-q")
+        release.git(root, "config", "user.name", "Fixture")
+        release.git(root, "config", "user.email", "fixture@example.invalid")
+        gold = {"dir": "next/goldfish/42", "repo": "hardware/generic/goldfish", "base": "a" * 40,
+                "head": "b" * 40, "count": 1, "tree": "c" * 40}
+        qemu = {"dir": "next/qemu/42", "repo": "third_party/qemu", "base": "1" * 40,
+                "head": "2" * 40, "count": 2, "tree": "3" * 40}
+        record_path = root / "patches/series.json"
+        for record in (gold, qemu):
+            folder = root / "patches" / record["dir"]
+            folder.mkdir(parents=True)
+            for n in range(1, record["count"] + 1):
+                (folder / f"{n:04d}.patch").write_bytes(patch(folder.parent.name + str(n)))
+        release.save(record_path, [gold, qemu])
+        upstream = [{"name": "qemu", "path": qemu["repo"], "commit": qemu["base"]},
+                    {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "4" * 40}]
+        groups = [dict(g, replayed=True, head="8" * 40) for g in release.next_series(record_path)]
+        archive, manifest = self.engine_artifact(root, groups=groups, upstream=upstream)
+        base = self.next_engine_base(root)
+        same = release.next_engine_info(archive, manifest, "0.50.0", record_path, base, repository=root)
+        self.assertNotIn("reuse", same)
+        lines = base.read_text("utf-8").splitlines()
+        release.merge_next_engine_version(lines, same, "0.50.0")
+        base.write_text("\n".join(lines), encoding="utf-8")
+        (root / "patches/BASE.md").write_text(base.read_text("utf-8"), encoding="utf-8")
+        release.git(root, "add", "patches")
+        release.git(root, "commit", "-qm", "published historical sources")
+        release.git(root, "tag", "v0.50.0")
+        previous = release.git(root, "rev-parse", "HEAD")
+        extra = root / "patches" / qemu["dir"] / "0003.patch"
+        extra.write_bytes(patch("new"))
+        changes = root / "changelog.d"
+        changes.mkdir()
+        (changes / "718-deferred.fix.md").write_text("变更\nDeferred fix\n", encoding="utf-8")
+        future = dict(qemu, count=3, tree="9" * 40)
+        release.save(record_path, [gold, future])
+        release.git(root, "add", "patches", "changelog.d")
+        release.git(root, "commit", "-qm", "Defer unseen patch (#727)", "-m", "Refs ModAVD/ModAVD#718")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            release.next_engine_info(archive, manifest, "0.50.0", record_path, base, repository=root)
+        with self.assertRaisesRegex(ValueError, "require-rebuilt-engine"):
+            release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root, require_rebuilt=True)
+        reused = release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root)
+        self.assertEqual(reused["reuse"], {"tag":"v0.50.0", "commit":previous})
+        self.assertIn("新引擎沿用 0.50.0 成品", release.render_components("0.50.1", 50, {}, engine=reused))
+        self.assertIn("next-v0.50.0", release.engine_next_sources_text(reused, "0.50.1"))
+        out = root / "out"
+        src = out / "source"
+        src.mkdir(parents=True)
+        release.save(out / "snapshot.json", {"engine_next": reused})
+        release.archive_reused_engine_sources(out, src, root)
+        with zipfile.ZipFile(src / "reused-next-patches.zip") as z:
+            self.assertNotIn(extra.relative_to(root).as_posix(), z.namelist())
+            rows = json.loads(z.read("patches/series.json"))
+            self.assertEqual([(r["repo"], r["count"], r["tree"]) for r in rows],
+                             [(gold["repo"], 1, gold["tree"]), (qemu["repo"], 2, qemu["tree"])])
+        with mock.patch("builtins.print") as printed:
+            release.next_reuse_plan(SimpleNamespace(repository=root, version="0.50.1", next_engine=archive,
+                next_engine_manifest=manifest, require_rebuilt_engine=False, hold=[]))
+        plan = json.loads(printed.call_args.args[0])
+        self.assertEqual(plan["omitted"], [{"path": extra.relative_to(root).as_posix(), "pr": 727,
+                                          "issues": [718], "fragments": ["718-deferred.fix.md"]}])
+        release.git(root, "tag", "-d", "v0.50.0")
+        with self.assertRaisesRegex(ValueError, "no earlier released tag"):
+            release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root)
+
+    def test_community_notice_preflight_checks_dynamic_supplements_and_bad_files(self):
+        own = {"launcher": {"filename": "test.apk"}, "community": {"tag": "public"},
+               "community_flutter": {"files": {"unlisted.exe": "test"}}}
+        files = [p for p in release.component_package_files(own)
+                 if not p.startswith(("sdk/", "LICENSES/")) and p not in (release.COMMUNITY_EXE, "unlisted.exe")]
+        base = "\n".join("(package root) " + f for f in files)
+        with mock.patch.object(release, "flutter_notices", return_value=("(package root) unlisted.exe\n", "")):
+            release.check_component_notice_preflight(base, own)
+        with mock.patch.object(release, "flutter_notices", return_value=("(package root) unlisted.exe.bak\n", "")):
+            with self.assertRaisesRegex(ValueError, "unlisted.exe"):
+                release.check_component_notice_preflight(base, own)
+
     def test_new_engine_zip_is_checked_and_extracted(self):
         root = self.folder()
         archive, manifest = self.engine_artifact(root)
@@ -2287,8 +2371,9 @@ class ReleaseChecks(unittest.TestCase):
         groups = [{**g, "replayed": True, "head": head} for g, head in zip(reversed(release.next_series(path)),
                                                                           ["d" * 40, "e" * 40])]
         archive, manifest = self.engine_artifact(root, groups=groups, upstream=upstream)
-        args = SimpleNamespace(next_engine_manifest=manifest, repository=root)
+        args = SimpleNamespace(next_engine_manifest=manifest, next_engine=archive, version="0.50.0", repository=root)
         base = self.next_engine_base(root)
+        self.next_engine_base(root / "patches")
         release.next_engine_series(args)
         info = release.next_engine_info(archive, manifest, "0.50.0", path, base)
         self.assertEqual(info["upstream"], upstream)
@@ -2353,21 +2438,23 @@ class ReleaseChecks(unittest.TestCase):
                 release.next_series(path)
 
     def test_next_engine_series_check_alone(self):
-        """The release chain's reuse check compares only the build manifest's groups with the plan, without the ZIP."""
+        """The release chain's reuse check checks the exact artifact and the registered groups."""
         root = self.folder()
         (root / "patches").mkdir()
         row = {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": "a" * 40, "count": 5, "tree": "b" * 40}
         release.save(root / "patches/series.json", [{"dir": "qemu/0.50.0", "repo": "external/qemu", "base": "a" * 40,
                                                     "count": 9, "tree": "a" * 40}, row])
-        manifest = root / "build-next-manifest.json"
-        args = SimpleNamespace(next_engine_manifest=str(manifest), repository=str(root))
         group = {k: row[k] for k in ("dir", "repo", "base", "tree")}
+        archive, manifest = self.engine_artifact(root, groups=[{**group, "patches": 5, "replayed": True}])
+        self.next_engine_base(root / "patches")
+        good = release.load(manifest)
+        args = SimpleNamespace(next_engine_manifest=manifest, next_engine=archive, version="0.50.0", repository=root)
         for groups, ok in [([{**group, "patches": 5, "replayed": True}], True),
                            ([{**group, "patches": 6, "replayed": True}], False),
                            ([{**group, "patches": 5, "tree": "c" * 40, "replayed": True}], False),
                            ([{**group, "patches": 5, "replayed": False}], False),
                            ([], False)]:
-            manifest.write_text(json.dumps({"schema": 2, "groups": groups}), encoding="utf-8")
+            release.save(manifest, {**good, "groups": groups})
             if ok:
                 release.next_engine_series(args)
             else:
@@ -5571,6 +5658,27 @@ Show 'no-engine-after-series'
         self.assertEqual(rows["engine-changed"][4], hashlib.sha256(b"other").hexdigest())
 
     @unittest.skipUnless(PWSH, "needs pwsh")
+    def test_issue_for_unshipped_engine_patch_is_held_without_network(self):
+        self.folder()
+        text = self.ps_functions("release-chain.ps1", "Find-Issues") + r"""
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$IssueNumbers = @('718')
+$script:EngineReusePlan = [pscustomobject]@{version='0.54.0';omitted=@([pscustomobject]@{issues=@(718);pr=727})}
+function Note([string]$m) { Write-Host $m }
+function Get-GhJson { throw 'held issue should not be queried' }
+function Get-PreviousEngineRegistration { }
+function Get-PreviousPublishedSeries { }
+function Get-IssuePatchText { }
+function Read-ReleaseComponents { @{components=@{}} }
+Find-Issues @() | ConvertTo-Json -Compress
+"""
+        code, got = self.pwsh_script(text)
+        self.assertEqual(code, 0, got)
+        self.assertIn("补丁没进这一版的引擎", got)
+        rows = json.loads(got.strip().splitlines()[-1])
+        self.assertEqual([(r["Issue"], r["Kind"], r["Prs"]) for r in rows], [(718, "hold", [])])
+
+    @unittest.skipUnless(PWSH, "needs pwsh")
     def test_package_reuse_is_refused_when_the_patch_plan_changed(self):
         """A matching fingerprint is not the last word: carrying the new engine, the build manifest is checked
         against the current next/ series again before the old package is reused. Only an unchanged plan reuses."""
@@ -5581,8 +5689,8 @@ Show 'no-engine-after-series'
         (out / "ModAVD-0.50.0-win-x64.zip").write_bytes(b"old package")
         wt = root / "wt"
         (wt / "patches").mkdir(parents=True)
+        ReleaseChecks().next_engine_base(wt / "patches")
         series = wt / "patches/series.json"
-        manifest = root / "build-next-manifest.json"
         base, tree = "a" * 40, "b" * 40
         rows = [{"dir": "qemu/0.50.0", "repo": "external/qemu", "base": base, "count": 9, "tree": base},
                 {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": base, "count": 5, "tree": tree}]
@@ -5590,15 +5698,18 @@ Show 'no-engine-after-series'
         def write_plan(rows):
             series.write_text(json.dumps(rows), encoding="utf-8")
 
+        g = {**{k: v for k, v in rows[1].items() if k != "count"}, "patches": rows[1]["count"],
+             "replayed": True, "head": "c" * 40}
+        archive, manifest = ReleaseChecks().engine_artifact(root, groups=[g])
+        original = release.load(manifest)
+
         def write_manifest(**group):
-            g = {**{k: v for k, v in rows[1].items() if k != "count"}, "patches": rows[1]["count"], "replayed": True, **group}
-            manifest.write_text(json.dumps({"schema": 2, "groups": [g]}), encoding="utf-8")
+            release.save(manifest, {**original, "groups": [{**original["groups"][0], **group}]})
 
         write_plan(rows)
-        write_manifest()
         text = self.ps_functions("release-chain.ps1", "Test-PackageReuse") + f"""
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $NextEngine = '{root / "engine.zip"}'; $NextEngineManifest = '{manifest}'
+$Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $NextEngine = '{archive}'; $NextEngineManifest = '{manifest}'
 $Python = '{sys.executable}'; $Tool = '{HERE / "release_tools.py"}'
 function Note([string]$m) {{ Write-Host "NOTE $m" }}
 function Test-PackageWorktree {{ $true }}
@@ -5634,7 +5745,7 @@ $fp = @{{ hash = 'fp' }}
         got = run()
         self.assertIn("match True", got)
         write_plan([rows[0], {**rows[1], "count": 6}])
-        text_engine = text.replace("$NextEngine = '" + str(root / "engine.zip") + "'", "$NextEngine = ''")
+        text_engine = text.replace("$NextEngine = '" + str(archive) + "'", "$NextEngine = ''")
         code, got = self.pwsh_script(text_engine)
         self.assertEqual(code, 0, got)
         self.assertIn("match True", got)
@@ -5947,12 +6058,29 @@ Invoke-Git $Wt add -- tools/example
         ])
         component_selection = root / release.pins.RESOLVED_NAME
         release.save(component_selection, release.load(HERE / "fixtures/components.resolved.fixture.json"))
+        # Gate succeeds even if this major release also carries forward an older verified Next build.
+        series_path = fixture / "patches/series.json"
+        series = [r for r in release.load(series_path) if not r["dir"].startswith("next/")]
+        gold = {"dir": "next/goldfish/fixture", "repo": "hardware/generic/goldfish", "base": "1" * 40,
+                "head": "2" * 40, "tree": "3" * 40, "count": 1}
+        release.save(series_path, series + [gold])
+        mailbox = fixture / "patches" / gold["dir"] / "0001-fixture.patch"
+        mailbox.parent.mkdir(parents=True)
+        mailbox.write_bytes(b"diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-a\n+b\n")
+        groups = [dict(g, replayed=True, head=gold["head"]) for g in release.next_series(series_path)]
+        built = previous_tag[1:]
+        engine, next_meta = ReleaseChecks().engine_artifact(root, version=built, groups=groups)
+        base_path = fixture / "patches/BASE.md"
+        text = base_path.read_text(encoding="utf-8")
+        a, b = release.next_engine_bounds(text.splitlines())
+        lines = text.splitlines()
+        lines[a:b] = [line for line in lines[a:b] if not line.startswith(f"| {built} |")]
+        base_path.write_text("\n".join(lines), encoding="utf-8")
+        engine_info = release.next_engine_info(engine, next_meta, built, series_path)
+        release.merge_next_engine_version(lines, engine_info, built)
+        base_path.write_text("\n".join(lines), encoding="utf-8")
         files = {p.relative_to(fixture).as_posix(): p.read_bytes() for p in fixture.rglob("*") if p.is_file()}
         files[".gitignore"] = b"__pycache__/\n"
-        engine, next_meta = root / "engine.zip", root / "next.json"
-        engine.write_bytes(b"unread synthetic engine")
-        # This major release reuses the already-built Next engine.
-        release.save(next_meta, {"artifact": {"marker": {"version": previous_tag[1:]}}})
         next_src = root / "next-source"
         next_src.mkdir()
         exe = fixture / "tools/pubrel/release-chain.ps1"

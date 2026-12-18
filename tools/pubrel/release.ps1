@@ -12,6 +12,7 @@ param(
     # Offline source of ksuinit, ksud, kernelsu.ko and, when declared, manager.apk. Otherwise cache by SHA-256 under OutputRoot.
     [string]$KernelsuNextDir,
     [switch]$NoNextBridge,
+    [switch]$RequireRebuiltEngine,
     [ValidateRange(0, 999)][int]$Patch = 0,
     # public version X.Y.Z, counted on its own since 0.41 (the build is only recorded next to it); with it -Patch is
     # left out. Without it (ModAVD#341) the tools work it out from the newest ModAVD release tag: the emulator rebuilt (from 0.54 the new engine: -NextEngineManifest marked newer than the last release)
@@ -109,6 +110,10 @@ foreach ($pair in @(@('NextEngine', $NextEngine), @('NextEngineManifest', $NextE
     if ($pair[1] -and -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { throw "$($pair[0]) 指的文件不存在：$($pair[1])" }
 }
 $engineArgs = @(if ($NextEngine) { '--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest })
+if ($RequireRebuiltEngine) {
+    if (-not $NextEngine) { throw '-RequireRebuiltEngine requires -NextEngine and -NextEngineManifest' }
+    $engineArgs += '--require-rebuilt-engine'
+}
 $windowSourceArgs = @(if ($WindowArchive) { '--window-source', $WindowSource })
 if ($WindowArchive) {
     if (-not $NextEngine) { throw '-WindowArchive requires -NextEngine and -NextEngineManifest' }

@@ -34,6 +34,7 @@ param(
     # release.ps1 -NextEngine/-NextEngineManifest: the optional new engine's built ZIP and its build manifest
     [string]$NextEngine, [string]$NextEngineManifest, [string]$KernelsuNextDir,
     [switch]$NoNextBridge,
+    [switch]$RequireRebuiltEngine,
     # .psd1 with Issues = @( @{ Issue = 1; Prs = @(); Kind = 'keep'; Note = '…' } ): replaces the found entries of those issues
     [string]$IssuesFile,
     # the issues to look at instead of the open ones labelled 0-pending-release (a dry run of a published release)
@@ -655,6 +656,8 @@ function Get-PackageFingerprint {
     $in['no-next-bridge'] = [bool]$NoNextBridge
     # 新引擎是可选的：带没带，以及成品和清单各自的哈希，都进指纹（路径在预检里核过，不会把「没给」和「给了一个不存在的」算成一样）
     $in['next-engine'] = [bool]$NextEngine
+    if ($RequireRebuiltEngine) { $in['require-rebuilt-engine'] = $true }
+    if ($script:EngineReusePlan.version) { $in['engine-reuse'] = $script:EngineReusePlan | ConvertTo-Json -Compress -Depth 12 }
     $in['file:NextEngine'] = if ($NextEngine) { Sha $NextEngine } else { '' }
     $in['file:NextEngineManifest'] = if ($NextEngineManifest) { Sha $NextEngineManifest } else { '' }
     if ($WindowArchive) {
@@ -841,6 +844,7 @@ function Invoke-Package {
     if ($MinorReason) { $a += @('-MinorReason', $MinorReason) }
     if ($MajorReason) { $a += @('-MajorReason', $MajorReason) }
     if ($KeepIncoming) { $a += @('-KeepIncoming', ($KeepIncoming -join ',')) }
+    if ($RequireRebuiltEngine) { $a += '-RequireRebuiltEngine' }
     if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
     if ($WindowArchive) { $a += @('-WindowArchive', $WindowArchive, '-WindowManifest', $WindowManifest,
         '-WindowSource', $WindowSource) }
@@ -866,7 +870,8 @@ function Test-PackageReuse($pk, $fp) {
     if (-not $NextEngine) { return $true }
     $toolPath = Join-Path $Wt 'tools\pubrel\release_tools.py'
     if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) { $toolPath = $Tool }
-    $check = & $Python -I -X utf8 $toolPath next-engine-series --next-engine-manifest $NextEngineManifest --repository $Wt 2>&1
+    $required = @(if ($RequireRebuiltEngine) { "--require-rebuilt-engine" })
+    $check = & $Python -I -X utf8 $toolPath next-engine-series --next-engine $NextEngine --next-engine-manifest $NextEngineManifest --version $Version --repository $Wt @required 2>&1
     if ($LASTEXITCODE) {
         Note "指纹相同，但旧包的新引擎清单和当前补丁计划对不上，不沿用：$((@($check | ForEach-Object { "$_" }) -join ' ').Trim())"
         return $false
@@ -1035,9 +1040,55 @@ function Invoke-ReplayWindow {
 # 从 series.json 的基线提交 git am 整个目录。补丁文件取这次发版 worktree 里的 patches\next\（组包只导出经典三组）。
 # 分支 release/<X>.<Y>、标签 v<版本>，和经典三个仓库一样。逐提交核树（对 NextSrc 下构建时的源码树）、Co-authored-by、
 # 超过 100 MB 的文件；第一次没有上一版分支时，100 MB 那项从基线算起。
+
+# After a carry-forward release the checkout's Next groups may be ahead of the published sources.
+function Get-PreviousEngineRegistration {
+    $record = "release/$($prevTag.Substring(1)).engine-sources.json"
+    if (Invoke-Git $Repository ls-tree $prevTag '--' $record) {
+        (Invoke-Git $Repository show "${prevTag}:$record") -join "`n" | ConvertFrom-Json
+    }
+}
+
+function Get-PreviousPublishedSeries($Registration) {
+    $series = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
+    if (-not $Registration) { return $series }
+    @($series | Where-Object dir -cnotlike 'next/*') + @($Registration.series)
+}
+
+function Get-RegisteredSourceTagHead([string]$Repo, [string]$Tag, [string]$Base, [string]$Tree, [int]$Count) {
+    $head = "$(Try-Git $Repo rev-parse --verify --quiet "refs/tags/$Tag^{commit}")".Trim()
+    if (-not $head) { Stop-Chain "$Repo 没有旧标签 $Tag；先取组织仓库的同一标签" }
+    if ("$(Invoke-Git $Repo rev-parse "$head^{tree}")".Trim() -cne $Tree -or
+            -not (Test-Ancestor $Repo $Base $head) -or
+            [int]"$(Invoke-Git $Repo rev-list --count "$Base..$head")" -ne $Count) {
+        Stop-Chain "$Repo 的旧标签 $Tag 与沿用成品登记的树、基线或补丁数对不上"
+    }
+    $head
+}
+
+# Verify the existing remote tag too. No checkout, replay, branch or tag is performed here.
+function Get-ReusedEngineSource($engine, [string]$Name, [string]$Full, [string]$RepoPath, [string]$Tag) {
+    $record = @($engine.series | Where-Object repo -ceq $RepoPath)
+    if ($record.Count -ne 1) { Stop-Chain "$Name：沿用的成品缺唯一补丁组 $RepoPath" }
+    $g = $record[0]
+    $r = Join-Path $SrcRoot $Name
+    $head = Get-RegisteredSourceTagHead $r $Tag $g.base $g.tree $g.patches
+    if (-not $NoFetch) {
+        $ref = "refs/tags/$Tag"
+        $lines = @(& $GitExe ls-remote --exit-code "https://github.com/$Full.git" $ref "$ref^{}")
+        if ($LASTEXITCODE) { Stop-Chain "$Name：组织仓库没有旧标签 $Tag 或查询失败" }
+        $peeled = @($lines | Where-Object { ($_ -split "`t", 2)[1] -ceq "$ref^{}" })
+        $remote = if ($peeled) { $peeled[0] } else { @($lines | Where-Object { ($_ -split "`t", 2)[1] -ceq $ref })[0] }
+        if (($remote -split "`t", 2)[0] -cne $head) { Stop-Chain "$Name：本机 $Tag 不是组织仓库的旧标签" }
+    }
+    Ok "$Name：沿用 $Tag（只读核对，不建分支、不打 tag）"
+    [ordered]@{ Name = $Name; Repo = $Full; Dir = $g.dir; Head = $head; Prev = $head; Tag = $Tag; Reused = $true }
+}
+
 function Invoke-ReplayNextGoldfish {
     $series = @(Get-Content -LiteralPath (Join-Path $Output 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json)
-    $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
+    $previousEngine = Get-PreviousEngineRegistration
+    $prevSeries = @(Get-PreviousPublishedSeries $previousEngine)
     # next/qemu/* 由 Invoke-ReplayNextQemu 回放；这里只管 goldfish，别的 next/ 组发版链不认识就停
     $other = @($series | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) -and -not "$($_.dir)".StartsWith('next/qemu/', [StringComparison]::Ordinal) -and $_.repo -ne 'hardware/generic/goldfish' })
     if ($other) { Stop-Chain "这些 next/ 组不是 goldfish，发版链不知道怎么回放：$((@($other | ForEach-Object dir)) -join '、')" }
@@ -1059,7 +1110,9 @@ function Invoke-ReplayNextGoldfish {
         $dir = $s.dir
         $prev = $prevSeries | Where-Object dir -eq $dir | Select-Object -First 1
         $prevHead = ''
-        if ($prev) {
+        if ($prev -and $previousEngine) {
+            $prevHead = Get-RegisteredSourceTagHead $r $previousEngine.tag $prev.base $prev.tree $prev.count
+        } elseif ($prev) {
             # 接着上一版的分支（跨次版本时是 release/<上一个 X>.<上一个 Y>，不是这一版的分支），和经典三个仓库的回放一样
             $prevHead = "$(Try-Git $r rev-parse --verify --quiet "refs/heads/$PrevBranch^{commit}")".Trim()
             if (-not $prevHead) { Stop-Chain "$r 没有 $PrevBranch，但上一版的补丁系列里已经有 $dir：先把上一版的回放分支准备好" }
@@ -1144,8 +1197,14 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
     & $GitExe -C $r cat-file -e "$commit^{commit}" 2>$null
     if ($LASTEXITCODE) { Stop-Chain "$r 里没有 QEMU 提交 $commit：先把上游这个提交取进本机仓库（git fetch）再跑" }
     $prevNextBranch = "next/release/$(Get-ReleaseVersionLine ($prevTag.Substring(1)))"
+    $previousEngine = Get-PreviousEngineRegistration
     $prevHead = ''
-    if (-not $FirstNext) {
+    if (-not $FirstNext -and $previousEngine) {
+        $previousQemu = @($previousEngine.series | Where-Object repo -ceq 'third_party/qemu')
+        if ($previousQemu.Count -ne 1) { Stop-Chain '上一版沿用的引擎登记缺唯一 QEMU 11 补丁组' }
+        $old = $previousQemu[0]
+        $prevHead = Get-RegisteredSourceTagHead $r "next-$($previousEngine.tag)" $old.base $old.tree $old.count
+    } elseif (-not $FirstNext) {
         $prevHead = "$(Try-Git $r rev-parse --verify --quiet "refs/heads/$prevNextBranch^{commit}")".Trim()
         if (-not $prevHead) { Stop-Chain "$r 没有上一版的 $prevNextBranch（上一版发过新引擎）：先把它准备好" }
         # 同一次版本重跑时，本机的分支可能已经指到本轮的头，上一版的标签不会动。
@@ -1173,7 +1232,7 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
         # 新头才是上一版头的后代（发布脚本核「上一版远端分支是祖先」）。第一次、换目录或换基线才从基线打整组。
         $start = $commit; $skip = 0
         if ($prevHead) {
-            $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
+            $prevSeries = @(Get-PreviousPublishedSeries $previousEngine)
             $prevGroup = @($prevSeries | Where-Object { $_.dir -ceq $group.dir }) | Select-Object -First 1
             if ($prevGroup -and $prevGroup.repo -ceq $group.repo -and $prevGroup.base -ceq $commit) {
                 $prevCount = [int]$prevGroup.count
@@ -1256,7 +1315,7 @@ function Get-IssuePatchText([object[]]$sources, [object[]]$prevSeries) {
         $text += "`n" + (@(Get-ChildItem -LiteralPath (Get-PatchExport $s.Dir) -Filter *.patch | Sort-Object Name |
                 Where-Object { -not $known.ContainsKey("$(Get-PatchId $_.FullName)") } | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n")
     }
-    foreach ($s in @($sources | Where-Object { $_.Dir -like 'next/*' })) {
+    foreach ($s in @($sources | Where-Object { -not $_.Reused -and $_.Dir -like 'next/*' })) {
         $prev = $prevSeries | Where-Object dir -eq $s.Dir | Select-Object -First 1
         $skip = if ($prev) { [int]$prev.count } else { 0 }
         $text += "`n" + (@(Get-ChildItem -LiteralPath (Get-PatchExport $s.Dir) -Filter *.patch | Sort-Object Name |
@@ -1342,25 +1401,34 @@ function Find-Issues([object[]]$sources) {
     if ($IssuesFile) { foreach ($e in @((Import-PowerShellDataFile -LiteralPath $IssuesFile).Issues)) { $override[[int]$e.Issue] = $e } }
     foreach ($n in $override.Keys) { if ($n -notin $nums) { $nums += $n } }
     if ($override.Count) { Note "按 $IssuesFile 的：$(($override.Keys | Sort-Object | ForEach-Object { "#$_" }) -join '、')" }
-    $prevSeries = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
+    $prevSeries = @(Get-PreviousPublishedSeries (Get-PreviousEngineRegistration))
     $patchText = Get-IssuePatchText $sources $prevSeries
     $tags = @{}
     foreach ($pin in (Read-ReleaseComponents).components.Values) {
         if ($pin.repo -notin @('ModAVD/ModAVDInstallerX', 'ModAVD/ModAVD-NuxtUI', 'ModAVD/ModAVD-FlutterUI')) { $tags[$pin.repo] = $pin.commit }
     }
     $prFiles = @{}
+    $deferred = @($script:EngineReusePlan.omitted | Where-Object { $_ })
     $out = @(); $missing = @()
     # gh 给的号是 Int64，$override 的键是 Int32：ContainsKey 按类型比，先都转成 [int]
     foreach ($n in @($nums | ForEach-Object { [int]$_ } | Sort-Object -Unique)) {
+        if (@($deferred | Where-Object { $n -in $_.issues }).Count) {
+            $reason = '补丁没进这一版的引擎（沿用成品），保留到重编后。'
+            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
+            Note "#$n（hold）：$reason"; continue
+        }
         if ($override.ContainsKey($n)) { $out += , $override[$n]; Note "#$n：按 $IssuesFile"; continue }
         $issue = Get-GhJson issue view $n --repo "$Org/ModAVD" --json 'state,title'
         $kind = if ($issue.state -eq 'CLOSED') { 'comment' } else { 'close' }
         $jq = '.[] | select(.event == "cross-referenced" and .source.issue.pull_request.merged_at != null) | "\(.source.issue.repository.full_name)#\(.source.issue.number)"'
-        $kept = @(); $unshipped = @()
+        $kept = @(); $unshipped = @(); $unshippedEngine = @()
         $prs = @(Invoke-GhRead api "repos/$Org/ModAVD/issues/$n/timeline" --paginate --jq $jq | ForEach-Object {
                 $ref = $_
                 $repo, $num = $ref -split '#'
                 $short = $repo.Substring($repo.IndexOf('/') + 1)
+                if ($repo -ceq "$Org/ModAVD" -and @($deferred | Where-Object pr -eq ([int]$num)).Count) {
+                    $unshippedEngine += "$ref"; return
+                }
                 if ($repo -ceq "$Org/ModAVD" -or $tags.ContainsKey($repo)) {
                     if (-not $prFiles.ContainsKey($ref)) { $prFiles[$ref] = Get-IssuePr $repo $num }
                     $pr = $prFiles[$ref]
@@ -1385,6 +1453,11 @@ function Find-Issues([object[]]$sources) {
             $topics = ($kept | Sort-Object -Unique | ForEach-Object { "incoming/$_" }) -join '、'
             $reason = "修复所需的补丁还留在 $topics，未随 ModAVD $Version 发布，等对应引擎重编后再关。"
             # hold：不评论、留着 0-pending-release，下一版再核（keep 会去掉标签，下一版就扫不到了）
+            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
+            Note "#$n（hold）：$reason"; continue
+        }
+        if ($unshippedEngine) {
+            $reason = "补丁没进这一版的引擎（$($unshippedEngine -join '、')；沿用成品）。"
             $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
             Note "#$n（hold）：$reason"; continue
         }
@@ -1496,6 +1569,10 @@ function Write-ReleaseCommits {
     }
     Read-ReleaseComponents | Out-Null
     Copy-Item -LiteralPath $ComponentSelection -Destination (Join-Path $Wt "release\$Version.components.json") -Force
+    $reuseRecord = Join-Path $Output 'source\engine-sources.json'
+    if (Test-Path -LiteralPath $reuseRecord -PathType Leaf) {
+        Copy-Item -LiteralPath $reuseRecord -Destination (Join-Path $Wt "release\$Version.engine-sources.json") -Force
+    }
     & $PwshExe -NoProfile -File (Join-Path $Wt 'tools\pubrel\release-pr.ps1') -PlanFile $PlanPath -Repository $Wt -Python $Python
     if ($LASTEXITCODE) { Stop-Chain "release-pr.ps1 返回 $LASTEXITCODE" }
     $ph = @(Select-String -LiteralPath $baseMd -SimpleMatch $Placeholder)
@@ -1524,7 +1601,11 @@ function Get-EngineSummaryLine($engine) {
     $gfxCommit = @($engine.upstream | Where-Object name -eq 'gfxstream' | ForEach-Object commit) | Select-Object -First 1
     $qemu = $engine.series | Where-Object repo -eq 'third_party/qemu'
     $source = if ($qemu) { "基线 ``$qemuCommit``（$($qemu.dir)，回放后的树 ``$($qemu.tree)``）" } else { "``$qemuCommit``" }
-    @("新引擎 $($engine.version)（成品 SHA-256 ``$($engine.artifact.sha256)``）：QEMU 11 $source，gfxstream ``$gfxCommit``。")
+    $versionText = if ($engine.reuse) { "新引擎沿用 $($engine.version) 成品（源码 $($engine.reuse.tag)）" } else { "新引擎 $($engine.version)" }
+    @("$versionText（成品 SHA-256 ``$($engine.artifact.sha256)``）：QEMU 11 $source，gfxstream ``$gfxCommit``。")
+    foreach ($omission in @($script:EngineReusePlan.omitted | Where-Object { $_ })) {
+        "- 这一版没带（沿用成品）：``$($omission.path)``$(if ($omission.pr) { ' (ModAVD#' + $omission.pr + ')' })。"
+    }
 }
 
 # 发版 PR：推 release-prep/<版本> 到 fork（只快进），开进 release/<X>.<Y>；已经开着的只动 Reviewed-Head 那一行（正文里人写的回归不动）。
@@ -1593,7 +1674,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
             '## 这个 PR 里有什么', '') + $commits + @('', '## 组件', '',
             "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)$(if ($own.kernelsu_classic) { "，经典引擎 KernelSU 模块 $($own.kernelsu_classic.version)" })$(if ($own.community) { "；社区版 NuxtUI $($own.community.tag)" })$(if ($own.community_flutter) { "；社区版 FlutterUI $($own.community_flutter.tag)" })。",
             "应用列表桌面 [$($own.launcher.version)](https://github.com/ModAVD/ModAVDLauncher/tree/$($own.launcher.commit))，SHA-256 ``$($own.launcher.sha256)``。") + $engineLine + @('',
-            '## 补丁目录', '') + @($sources | Where-Object { $_.Dir } | ForEach-Object { "- $($_.Name)：``$($_.Dir)``$(if ($_.Dir -in $prevDirs) { '（沿用）' } else { '（新）' })" }) + @('', '## 包', '') +
+            '## 补丁目录', '') + @($sources | Where-Object { $_.Dir } | ForEach-Object { "- $($_.Name)：``$($_.Dir)``$(if ($_.Reused -or $_.Dir -in $prevDirs) { '（沿用）' } else { '（新）' })" }) + @('', '## 包', '') +
         @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + @('', '## 这一版关的 issue', '',
             "发布时由 ``release/$Version.issues.json`` 核对后关：") + @($issues | ForEach-Object {
                 "- ModAVD/ModAVD#$($_.Issue)（$($_.Kind)）：$(if (@($_.Prs).Count) { (@($_.Prs) | ForEach-Object { "ModAVD/$_" }) -join '、' } else { $_.Note })" }) +
@@ -1699,6 +1780,22 @@ try {
     }
     Initialize-ReleaseComponents $wtTool
     $ComponentSelectionSha = Sha $ComponentSelection
+    $script:EngineReusePlan = $null
+    if ($NextEngine) {
+        $reuseArgs = @('next-reuse-plan', '--repository', $Wt, '--version', $Version,
+            '--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest)
+        if ($RequireRebuiltEngine) { $reuseArgs += '--require-rebuilt-engine' }
+        $reuseArgs += @($Hold | ForEach-Object { "--hold=$_" })
+        $reuseJson = (& $Python -B -I -X utf8 $wtTool @reuseArgs) -join "`n"
+        if ($LASTEXITCODE) { Stop-Chain '新引擎成品或沿用计划未通过核对（详见上面的错误输出）。' }
+        $script:EngineReusePlan = $reuseJson | ConvertFrom-Json
+        if ($script:EngineReusePlan.version) {
+            Ok "新引擎沿用 $($script:EngineReusePlan.version) 成品；补丁来自 $($script:EngineReusePlan.tag)"
+        }
+        foreach ($omission in @($script:EngineReusePlan.omitted | Where-Object { $_ })) {
+            Note "这一版没带（沿用成品）：$($omission.path)"
+        }
+    }
     if ($NextOnly) { $KeepIncoming = @(Resolve-NextOnlyIncomingHolds $KeepIncoming) }
     $ccl = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\collect-changelog.ps1'), '-Build', $Build, '-Version', $Version, '-Repository', $Wt,
         '-Python', $Python) + $componentOptions
@@ -1712,6 +1809,8 @@ try {
         $ccl += @('-KeepIncoming', ($KeepIncoming -join ','))
     }
     if ($NoNextBridge) { $ccl += '-NoNextBridge' }
+    $engineHolds = @($script:EngineReusePlan.omitted | ForEach-Object { $_.fragments } | Sort-Object -Unique)
+    if ($engineHolds.Count) { $ccl += @('-EngineHold', ($engineHolds -join ',')) }
     # 逗号连成一个实参：pwsh -File 把分开的几个当成位置参数，-Hold 只收到第一个（0.54.0）
     if ($Hold.Count) { $ccl += @('-Hold', ($Hold -join ',')) }
     if ($Unhold.Count) { $ccl += @('-Unhold', ($Unhold -join ',')) }
@@ -1776,7 +1875,14 @@ try {
     Step "3. 源码仓库本地回放（$SrcRoot，不推）"
     $sources = @(if (-not $NextOnly) { @(Invoke-Replay) + @(Invoke-ReplayWindow) })
     if ($NextEngine) {
-        $sources = @($sources) + @(Invoke-ReplayNextGoldfish) + @(Invoke-ReplayNextQemu $FirstNext)
+        $packedEngine = (Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json).engine_next
+        if ($packedEngine.reuse) {
+            $tag = $packedEngine.reuse.tag
+            $sources = @($sources) + @(Get-ReusedEngineSource $packedEngine 'goldfish' 'ModAVD/ModAVDGoldfish' 'hardware/generic/goldfish' $tag) +
+                @(Get-ReusedEngineSource $packedEngine 'qemu11' 'ModAVD/ModAVDQemu' 'third_party/qemu' "next-$tag")
+        } else {
+            $sources = @($sources) + @(Invoke-ReplayNextGoldfish) + @(Invoke-ReplayNextQemu $FirstNext)
+        }
     }
     Done 'replay' @{ sources = $sources }
     if ($Until -eq 'replay') { return }
