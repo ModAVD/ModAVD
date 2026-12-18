@@ -393,6 +393,30 @@ NOTICE.txt、NOTICE.csv、LGPL-3.0 / GPL-3.0 和 QEMU GPL-2.0 全文。
 runtime-manifest.json；release-chain 将归档、清单 SHA 和源码登记涉及的仓库文件计入缓存指纹。独立窗口可用于双引擎包；
 不带经典 SDK 的组包用下文路径。两者都不代替真实窗口运行验收。
 
+#### upstream 发版分支往前走了怎么办
+
+用独立窗口归档时，发版链会停下，不会自动合并。请在报错给出的 **ModAVD 发版 worktree**
+（本轮 WorkRoot 下的 ModAVD 目录）操作，不是在启动脚本的检出或 WindowSource 里做。
+下面的 PowerShell 示例用本地 **release-prep/1.0.0** 和官方 **release/1.0**，
+实际以报错里的路径和分支名为准。
+
+```powershell
+$wt = 'C:\release-work\ModAVD'
+git -C $wt status --short --branch
+git -C $wt remote get-url upstream
+```
+
+确认工作区干净、当前是报错指定的 release-prep 分支、upstream 指向官方 ModAVD/ModAVD 仓库后，再执行：
+
+```powershell
+git -C $wt fetch --no-tags upstream 'refs/heads/release/1.0:refs/remotes/upstream/release/1.0'
+git -C $wt merge --no-ff --no-edit 'refs/remotes/upstream/release/1.0'
+```
+
+用 merge，不用 rebase。保留合并提交，续跑才能识别两个父提交。fetch 失败就先停；
+有冲突先解决并完成合并。工作区干净后，用原命令、原参数和原 WorkRoot 重跑。
+发版链还会核验窗口源码锁；若锁变了，仍须使用与它相符的窗口输入。
+
 ### Windows 仅新引擎整包
 
 给 `release-chain.ps1` 或 `release.ps1` 显式加 `-NextOnly`，才使用仅新引擎的组包路径。不传仍用已核过的经典 SDK 和源码快照照常组双引擎包。仅新引擎路径不接收 `-Sdk`、`-Snapshot`，也不读经典编译树。除原有的发版输入外，还需要：

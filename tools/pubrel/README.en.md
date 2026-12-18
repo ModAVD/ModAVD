@@ -383,6 +383,33 @@ feed the chain fingerprint.
 An independent window can accompany the dual-engine package. For assembly without a
 Classic SDK, use the separate Next-only route below. Neither path replaces runtime acceptance.
 
+#### When the upstream release branch advances
+
+With the independent window archive, the chain stops rather than merging upstream automatically.
+Use the exact ModAVD release worktree reported in the error (the ModAVD directory under this run's
+WorkRoot), **not** the checkout you launched from or WindowSource. The following PowerShell
+example uses the local **release-prep/1.0.0** branch and the official **release/1.0** branch; use the
+path and branch names printed for your run.
+
+```powershell
+$wt = 'C:\release-work\ModAVD'
+git -C $wt status --short --branch
+git -C $wt remote get-url upstream
+```
+
+Proceed only if the worktree is clean, the current branch is the reported release-prep branch,
+and upstream points to the official ModAVD/ModAVD repository:
+
+```powershell
+git -C $wt fetch --no-tags upstream 'refs/heads/release/1.0:refs/remotes/upstream/release/1.0'
+git -C $wt merge --no-ff --no-edit 'refs/remotes/upstream/release/1.0'
+```
+
+Use merge, not rebase. The merge commit lets the chain recognize both parents on resume.
+If fetch fails, stop; if merge conflicts, resolve and finish it before retrying. Once the worktree
+is clean, rerun the original release-chain command with the same arguments and WorkRoot. The chain
+checks the source lock again; a changed lock must still match the window inputs.
+
 ### Windows package with the Next engine only
 
 Pass `-NextOnly` to `release-chain.ps1` or to `release.ps1` to explicitly build this package layout. Without it, the existing dual-engine route still uses its reviewed Classic SDK and source snapshot. The Next-only route does not take `-Sdk`, `-Snapshot` or a Classic build checkout. It needs these inputs in addition to the usual signed-off release inputs:
