@@ -9203,7 +9203,7 @@
   {
     "base": "e5796de409e8e612fa969f313ceabb4a9ea61d93",
     "dir": "next/goldfish/17124834",
-    "head": "cb41997602442c0f634f08919b602035e73c038e",
+    "head": "2f1093b9ec2aa5993651c96733efaf16e96ef12d",
     "repo": "hardware/generic/goldfish",
     "upstream": "platform/hardware/generic/goldfish",
     "count": 12,
@@ -9245,7 +9245,7 @@
         "windows"
       ]
     ],
-    "tree": "f59cf9fbd41a9e8fdd308b4567a9cfb14b362b9d"
+    "tree": "23cc70d788e81af8a3faf85575ac3dec355b9b08"
   },
   {
     "base": "e5999e05bcf002fbb49efe65942849d55b71488a",

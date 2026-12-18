@@ -73,8 +73,9 @@ TEST_F(UserEventAgentTest, KeymapRequiresAnInputWriter) {
     EXPECT_TRUE(mCapturingWriter->captured.empty());
 }
 
-TEST(KeymapVmStateTest, SingleFlightFailClosedAndReportTransitionsOnly) {
-    std::function<void(bool)> finish;
+TEST(KeymapVmStateTest, SingleFlightExplicitStopsAndConsecutiveFailuresOnly) {
+    using Result = KeymapVmState::Result;
+    std::function<void(Result)> finish;
     std::vector<bool> changes;
     int calls = 0;
     auto query = [&](auto done) { ++calls; finish = done; };
@@ -85,13 +86,27 @@ TEST(KeymapVmStateTest, SingleFlightFailClosedAndReportTransitionsOnly) {
         state.poll(query, changed);
         EXPECT_EQ(calls, 1);
         EXPECT_TRUE(changes.empty());
-        for (bool running : {false, true, true, false, false, true}) {
-            finish(running);
+        auto reply = [&](Result result) {
+            finish(result);
             state.poll(query, changed);
-        }
-        EXPECT_EQ(calls, 7);
-        EXPECT_EQ(changes, (std::vector<bool>{true, false, true}));
+        };
+        reply(Result::Failed);
+        EXPECT_TRUE(changes.empty());  // never assume running at startup
+        reply(Result::Running);
+        reply(Result::Failed);
+        EXPECT_EQ(changes, (std::vector<bool>{true}));
+        reply(Result::Running);  // clears the failure count
+        reply(Result::Failed);
+        EXPECT_EQ(changes, (std::vector<bool>{true}));
+        reply(Result::Stopped);  // real pause still takes effect immediately
+        reply(Result::Running);
+        reply(Result::Failed);
+        reply(Result::Failed);
+        reply(Result::Failed);  // reports transitions, not repeated failures
+        reply(Result::Running);
+        EXPECT_EQ(calls, 12);
+        EXPECT_EQ(changes, (std::vector<bool>{true, false, true, false, true}));
     }
-    finish(false);  // Completion after the window and its timer are gone.
-    EXPECT_EQ(changes.size(), 3u);
+    finish(Result::Failed);  // Completion after the window and its timer are gone.
+    EXPECT_EQ(changes.size(), 5u);
 }

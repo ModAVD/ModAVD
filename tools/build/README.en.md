@@ -26,26 +26,101 @@ Since new instances use only the new engine, the classic engine (Android 14) its
 
 ## Slim source checkout
 
-A full AOSP emulator checkout (`emu-main-dev`, depth=1) downloads about 32 GB and takes about 64 GB unpacked, and a build adds 50 GB or more of `objs` and `dist`. For the window program alone use the slim checkout:
+Historical full-build figures: a full AOSP emulator checkout (`emu-main-dev`, depth=1) downloads about 32 GB and takes about 64 GB unpacked; `objs` and `dist` add 50 GB or more, and a classic engine build with debug info takes about 45 GB. The table below describes the separate window-only path. A release also copies the roughly 1.1 GiB base SDK `sdk-0.53.0`; that copy is not part of this table.
 
-| | Download | Unpacked |
-| --- | ---: | ---: |
-| Full checkout | about 32 GB | about 64 GB |
-| `manifests/window.xml` | about 7.4 GB | about 33 GB |
-| plus `window-sparse.ps1` | about 7.4 GB (git objects unchanged) | about 7 GB |
+**One clean build on 2026-12-18**: Windows x64 Release, 53 projects from the public manifest, no old SDK or `objs` and no system-wide Qt. The checkout used four workers and the build used four jobs. The host had Visual Studio 2022 Build Tools 17.14.37710 and Python 3.12; CMake 4.1.2 and Ninja came from the source tree.
 
-Measured on the 0.53.0 checkout (GiB). Building only `fishtank`: the first build leaves about 10 GB of `objs` and no `dist`. The base SDK `sdk-0.53.0` is about 1.1 GiB, and each version copies it once more. Rebuilding the classic engine from scratch (normally no longer needed): the full checkout unpacks to about 64 GB, and one build with debug info adds about 45 GB.
+| Stage | Window-only measurement |
+| --- | ---: |
+| Git packs retained from the fresh checkout | 8.38 GiB |
+| Source working tree (excluding `.repo` and `objs`) | 32.88 GiB before sparse checkout; 7.17 GiB after |
+| CMake configure, measured separately | 44.30 seconds |
+| Cold Fishtank build and component install | 22 min 13.48 seconds |
+| Warm build after changing one comment in one C++ translation unit, then relink and install | 11.16 seconds |
+| Cold `objs` (includes the install directory below) | 3.93 GiB |
+| Fishtank install directory | 170 files, 335.51 MiB total |
+
+The 8.38 GiB is retained Git pack data, not network interface traffic; protocol/TLS overhead and loose objects that were not counted are excluded. The measured 8.51 GiB in `.repo` already includes the packs. A fresh checkout takes up the pre-sparse space before it is trimmed. These figures are not a peak disk requirement or a timing guarantee.
+
+All 20 of the EXE’s direct non-system DLL imports were present in the install directory. This shows the public slim tree builds the window component and passes that static import check; the window and emulator were not run, and dynamic loading, Windows compatibility and equivalence to the old SDK were not verified. The other 169 files matched between cold and warm builds; the EXEs differed even after normalizing timestamp and checksum fields. This is not a bit-for-bit reproducibility result. It does not validate a separate build system or a release artifact produced by `-WindowOnly`.
 
 `window.xml` derives from `manifest-0.53.0.xml` without what only the classic engine itself uses: jdk, deqp, adt-infra, archive, mesa3d, mesa, mesa-deps, tools/emulator and system-images. The CMake configuration of `external/qemu` needs the whole tree, so the small projects it reads stay. qemu, gfxstream and crashpad come straight from the organisation's source repositories [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu), [ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream) and [ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) at `release/0.53`, already replayed from `patches/`.
 
+Before downloading, check for [Git ≥ 2.31](https://git-scm.com/docs/git-config/2.31.0#Documentation/git-config.txt-GITCONFIGCOUNT) and [PowerShell ≥ 7.2](https://learn.microsoft.com/en-us/powershell/scripting/whats-new/what-s-new-in-powershell-72) with `git --version` and `$PSVersionTable.PSVersion`. The script also checks both versions before any download. Git supplies `GIT_CONFIG_COUNT`; PowerShell supplies the .NET runtime with `ResolveLinkTarget()`.
+
+Use a Windows Developer Mode environment where the current user can already create native NTFS symlinks. Run from a short parent directory containing the `ModAVD` clone. With `core.symlinks=false`, Git writes aliases such as `clang-cl.exe` as text and configuration fails. The override below applies only to the child PowerShell and its Git processes. On the first run, leave `$mode = 'new'` to create `window-src`. If the same `window-src` was initialized but did not finish syncing, set `$mode` to `'resume'` and rerun from the same parent. The script skips initialization and `repo sync` refreshes the selected manifest and continues without deleting the source. Use the corrected `window.xml` from ModAVD `main`: the official `main` is only a branch hint, and `repohooks` stays pinned to [the same commit](https://android.googlesource.com/platform/tools/repohooks/+/ee593394dd36395f0f9433b738abf1859e92193d).
+
 ```powershell
-# a new checkout (keep the folder name short: without long paths enabled, the deepest paths are near 260 characters)
-mkdir E:\aosp; cd E:\aosp
-repo init -u https://github.com/ModAVD/ModAVD -b main -m manifests/window.xml --depth=1
-repo sync -c -j8 --no-tags --no-clone-bundle
-# keep only what Windows needs from Qt, common and clang (run from a ModAVD clone; -Disable restores the full checkout)
-pwsh -NoProfile -File <ModAVD clone>\tools\build\window-sparse.ps1 -Root E:\aosp
+$mode = 'new'
+$modavd = (Resolve-Path -LiteralPath '.\ModAVD' -ErrorAction Stop).Path
+$src = Join-Path $PWD.Path 'window-src'
+
+pwsh -NoProfile -Command {
+    param([string]$src, [string]$modavd, [ValidateSet('new','resume')][string]$mode)
+    $ErrorActionPreference = 'Stop'
+    if ($PSVersionTable.PSVersion -lt [version]'7.2') {
+        throw 'PowerShell 7.2 or newer is required'
+    }
+    $gitOutput = git --version
+    $gitVersion = [regex]::Match([string]$gitOutput, '^git version (\d+\.\d+(?:\.\d+)?)')
+    if ($LASTEXITCODE -ne 0 -or -not $gitVersion.Success -or
+        [version]$gitVersion.Groups[1].Value -lt [version]'2.31') {
+        throw 'Git 2.31 or newer is required'
+    }
+
+    $n = [int]$env:GIT_CONFIG_COUNT
+    Set-Item "Env:GIT_CONFIG_KEY_$n" 'core.symlinks'
+    Set-Item "Env:GIT_CONFIG_VALUE_$n" 'true'
+    $env:GIT_CONFIG_COUNT = ($n + 1).ToString()
+
+    if ($mode -eq 'new') { New-Item -ItemType Directory -Path $src | Out-Null }
+    Set-Location -LiteralPath $src
+    if ($mode -eq 'new') {
+        repo init -u https://github.com/ModAVD/ModAVD -b main -m manifests/window.xml --depth=1
+        if ($LASTEXITCODE -ne 0) { throw 'repo init failed' }
+    }
+    if (-not (Test-Path -LiteralPath '.repo/manifest.xml' -PathType Leaf)) {
+        throw 'Resume requires the same initialized window checkout'
+    }
+
+    repo sync -c -j4 --no-tags --no-clone-bundle
+    if ($LASTEXITCODE -ne 0) { throw 'repo sync failed; keep the directory and inspect the failing project' }
+
+    [xml]$manifest = Get-Content -LiteralPath '.repo/manifests/manifests/window.xml' -Raw
+    $projects = @($manifest.SelectNodes('/manifest/project'))
+    if ($projects.Count -ne 53) { throw 'Unexpected project count in the window manifest' }
+    foreach ($p in $projects) {
+        $path = $p.GetAttribute('path')
+        if (-not $path) { $path = $p.GetAttribute('name') }
+        if (-not (Test-Path -LiteralPath (Join-Path $path '.git'))) { throw "Missing checkout: $path" }
+        $rev = $p.GetAttribute('revision')
+        if ($rev -match '^[0-9a-f]{40}$') {
+            $expected = $rev
+        } elseif ($p.GetAttribute('remote') -eq 'modavd' -and $rev -eq 'release/0.53') {
+            $expected = git -C $path rev-parse --verify "refs/remotes/modavd/$rev^{commit}"
+            if ($LASTEXITCODE -ne 0) { throw "Missing fetched release ref: $path" }
+        } else {
+            throw "Unexpected manifest revision: $path"
+        }
+        $head = git -C $path rev-parse --verify HEAD
+        if ($LASTEXITCODE -ne 0 -or $head -ne $expected) { throw "HEAD mismatch: $path" }
+    }
+    Write-Host "Verified $($projects.Count) project HEADs"
+    & "$modavd/tools/build/window-sparse.ps1" -Root $src
+
+    $clang = (Get-Content 'external/qemu/android/build/toolchains.json' -Raw | ConvertFrom-Json).clang
+    $bin = (Resolve-Path -LiteralPath "prebuilts/clang/host/windows-x86/$clang/bin").Path
+    foreach ($exe in 'clang-cl.exe', 'lld-link.exe', 'llvm-lib.exe') {
+        $link = Get-Item -LiteralPath (Join-Path $bin $exe) -Force
+        if ($link.LinkType -ne 'SymbolicLink' -or -not $link.ResolveLinkTarget($true).Exists) {
+            throw "$exe is not a native symlink to an existing tool"
+        }
+    }
+} -args @($src, $modavd, $mode)
+if ($LASTEXITCODE -ne 0) { throw 'Window checkout failed; stop before configuring' }
 ```
+
+After sync, the script checks all 53 checkout HEADs, including the five Windows-only projects: pinned SHAs against the manifest and the three organization projects against the `release/0.53` refs fetched for this sync. Sparse checkout only runs after all match. Stop if another project fails to sync.
 
 `window-sparse.ps1` only changes the sparse checkout settings of those three projects (git non-cone patterns); they survive `repo sync`:
 
@@ -62,7 +137,7 @@ An existing full checkout can become a slim one in place: remove the projects ab
 - Visual Studio 2022 Build Tools (`toolchains.json` wants 17 or later): "Desktop development with C++" with MSVC v143 (0.53.0 used 14.44) and C++ ATL (linking needs `atls.lib`); the DIA SDK comes with the Build Tools.
 - Windows SDK 10.0.26100.
 - Python 3.12 (`cmake.py` and CMake use the one on PATH; `build-sdk.ps1` looks at `-Python`, `MODAVD_PYTHON` and the local config `Python`).
-- Git 2.27 or later (`sparse-checkout`), repo, PowerShell 7.
+- Git 2.31 or later, repo, and PowerShell 7.2 or later.
 - The compiler clang (`clang-r596125`), CMake and ninja are in the tree's `prebuilts\`; nothing else to install.
 - A base SDK: maintainers use `<EmuSrc>\sdk-0.53.0` (with `build-info.json`). Developers who only want to build and try it use `sdk\emulator` of an installed ModAVD 0.53.0 or later as the run-time environment (below).
 
@@ -82,18 +157,18 @@ Drop `-WhatIf` to build. `-Build` is optional: it is the base SDK's build (if gi
 4. The base SDK's `emulator\` is copied to `sdk-0.53.0-w<version>\emulator\`; `fishtank.py install --require-same-dlls` puts the new exe in and compares the DLLs.
 5. `build-info.json` (with the hash of `fishtank.exe`) is written and the execution bridge payload put in, as for a normal build.
 
-Developers building to try it (no release, no snapshot):
+Developers building to try it (no release, no snapshot): continue in the same PowerShell session after the checkout succeeds, with the same `$src` and `$modavd`. Leave `clean` and `removeleftover` disabled; `clean` deletes all of `--out` by default (the incremental build cache here).
 
 ```powershell
-cd E:\aosp\external\qemu
-# always disable clean and removeleftover: clean deletes the whole --out by default (here the incremental objs cache)
-python android\build\python\cmake.py --out E:\aosp\objs --task-disable clean --task-disable removeleftover --task-disable compile --task-disable distribution --task-disable prebuilts --task-disable ctest --task-disable emugentest --task-disable genentriestest --task-disable coveragereport --task-disable packagesamples --task-disable zipintegrationtests --task-disable integrationtest
-python <ModAVD clone>\tools\build\fishtank.py build --aosp E:\aosp --objs E:\aosp\objs
-# the result is E:\aosp\objs\distribution-fishtank\fishtank\fishtank.exe. Compare its DLLs with sdk\emulator of ModAVD 0.53.0 or later:
-python <ModAVD clone>\tools\build\fishtank.py install --objs E:\aosp\objs --engine <a copy of the ModAVD root>\sdk\emulator --require-same-dlls
+$objs = Join-Path $src 'objs'
+Set-Location -LiteralPath (Join-Path $src 'external/qemu')
+python android/build/python/cmake.py --out $objs --task-disable clean --task-disable removeleftover --task-disable compile --task-disable distribution --task-disable prebuilts --task-disable ctest --task-disable emugentest --task-disable genentriestest --task-disable coveragereport --task-disable packagesamples --task-disable zipintegrationtests --task-disable integrationtest
+if ($LASTEXITCODE -ne 0) { throw 'Fishtank configure failed' }
+python "$modavd/tools/build/fishtank.py" build --aosp $src --objs $objs
+if ($LASTEXITCODE -ne 0) { throw 'Fishtank build failed' }
 ```
 
-`install` overwrites `fishtank.exe` in the target: use a copy of the ModAVD root, not the one in use.
+The component goes into `$objs\distribution-fishtank\fishtank\`. To test compatibility with an installed SDK separately, use `fishtank.py install --objs $objs --engine <copy path> --require-same-dlls` on a **copy** of `sdk\emulator`. This checks the DLLs and overwrites `fishtank.exe` in the target. Do not run it on the SDK in use. The measured clean build stopped at component install, before this comparison.
 
 ## Full build (the classic engine itself)
 
