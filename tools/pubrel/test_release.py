@@ -1214,8 +1214,8 @@ class ReleaseChecks(unittest.TestCase):
              self.assertRaisesRegex(ValueError, "Manager containing ModAVDManager#491"):
             release.require_window_manager(own)
 
-    def standalone_window_fixture(self, root, entries=None, version="0.50.0"):
-        lock = _window_test_registration(version)["lock"]
+    def standalone_window_fixture(self, root, entries=None, version="0.50.0", *, lock=None):
+        lock = _window_test_registration(version)["lock"] if lock is None else lock
         qemu = next(item for item in lock["projects"] if item["path"] == "external/qemu")
         contents = {n: ("fixture " + n).encode() for n in sorted(checks.window_runtime_files() | checks.WINDOW_REQUIRED | checks.WINDOW_FULL_LICENSES)}
         contents["LICENSES/GPL-2.0.txt"] = WINDOW_COPYING_FIXTURE
@@ -1586,6 +1586,343 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "contents differ"):
             release.write_manifest(tree, {**data, "window": {"file": checks.WINDOW_PATH, "size": 5,
                                                             "sha256": hashlib.sha256(b"wrong").hexdigest()}})
+
+    @contextlib.contextmanager
+    def next_only_fixture(self, root):
+        runtime = root / release.NEXT_SHARED_ZIP
+        members = {checks.SDK_EMULATOR + n: ("fixture " + n).encode() for n in checks.NEXT_SHARED_DISK_TOOLS}
+        # The signed-off donor contains Classic, but extraction has a strict positive list.
+        for n in ("emulator.exe", "fishtank.exe", "source.properties", "qemu/windows-x86_64/qemu-system-x86_64.exe"):
+            members[checks.SDK_EMULATOR + n] = b"donor-only Classic"
+        with zipfile.ZipFile(runtime, "w") as z:
+            for n, body in members.items():
+                z.writestr(n, body)
+            z.writestr(release.MANIFEST, json.dumps({"files": {
+                n: {"size": len(body), "sha256": hashlib.sha256(body).hexdigest()} for n, body in members.items()}}))
+        source = root / release.NEXT_SHARED_SOURCES
+        with zipfile.ZipFile(source, "w") as z:
+            z.writestr("source-fixture", b"proof")
+        prefetch = root / "prefetch"
+        prefetch.write_bytes(b"fixture prefetch")
+        pins = root / "payload.SHA256SUMS.txt"
+        pins.write_text(f"{release.sha(prefetch)}  {checks.NEXT_SHARED_PREFETCH}\n", encoding="utf-8")
+        repo = root / "repo"
+        (repo / "patches").mkdir(parents=True)
+        shutil.copyfile(release.PATCH_SERIES, repo / "patches/series.json")
+        (repo / "patches/BASE.md").write_text("# Test only\n", encoding="utf-8")
+        engine, manifest = self.engine_artifact(root, version="1.0.0", files={"emulator.exe": b"next", "emulator-check.exe": b"check",
+                                                          "bin/qemu-system-x86_64.exe": b"qemu"})
+        authority, baseline, checkout, lock = synthetic_window_source_baseline(root / "registered")
+        window, descriptor, _ = self.standalone_window_fixture(root, version="1.0.0", lock=lock)
+        args = SimpleNamespace(next_only=True, build="1.0.0", version="1.0.0", repository=repo,
+                               next_shared_runtime=runtime, next_shared_sources=source, prefetch=prefetch,
+                               next_engine=engine, next_engine_manifest=manifest, window_archive=window,
+                               window_manifest=descriptor, window_source=checkout, baseline=baseline,
+                               output=root / "release-out")
+        current = {"next_only": True, "min_updater": "v0.54.0", "min_automas": "5.9.0-beta.1"}
+        with mock.patch.multiple(release, REPO=authority, HERE=authority / "tools/pubrel",
+                                 WINDOW_SOURCES_BASELINE=authority / "release/0.53.0.sources.SHA256SUMS.txt",
+                                 WINDOW_SOURCE_LOCK=authority / "tools/build/window-source-lock.json",
+                                 WINDOW_MANIFEST=authority / "manifests/window.xml",
+                                 PAYLOAD_SUMS=pins, next_shared_checksums=mock.DEFAULT) as patched:
+            patched["next_shared_checksums"].return_value = {
+                runtime.name: release.sha(runtime), source.name: release.sha(source)}
+            registration = release.window_registration(args.baseline, args.version, args.window_source)
+            self.assertEqual(registration["lock"], lock)
+            self.assertEqual(len(registration["lock"]["projects"]), 53)
+            self.assertEqual(len(registration["qt_6_5_3"]), 8)
+            yield args, current, registration
+
+    def pin_next_only_cli_fixture(self, args):
+        authority = release.REPO
+        sums = authority / "release" / f"{release.NEXT_SHARED_RELEASE}.SHA256SUMS.txt"
+        sums.write_text("".join(f"{release.sha(p)}  {p.name}\n"
+                                for p in (args.next_shared_runtime, args.next_shared_sources)), encoding="utf-8")
+        gate = authority / "tools/gate/payload.SHA256SUMS.txt"
+        gate.parent.mkdir(parents=True)
+        shutil.copyfile(release.PAYLOAD_SUMS, gate)
+
+    def test_next_only_input_cli_uses_merged_window_registration(self):
+        root = self.folder()
+        with self.next_only_fixture(root) as (args, _, registration):
+            self.pin_next_only_cli_fixture(args)
+            authority = release.REPO
+            command = [sys.executable, "-B", "-I", "-X", "utf8", str(authority / "tools/pubrel/release_tools.py"),
+                       "next-only-input-check", "--version", args.version, "--baseline", str(args.baseline)]
+            for name in ("next_shared_runtime", "next_shared_sources", "prefetch", "next_engine",
+                         "next_engine_manifest", "window_archive", "window_manifest", "window_source"):
+                command.extend(("--" + name.replace("_", "-"), str(getattr(args, name))))
+            result = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=15)
+            self.assertEqual((result.returncode, result.stdout.strip()), (0, "verified"), result.stderr)
+            for flag, expected in (("--version", "explicit numeric release version"),
+                                   ("--window-source", "retained independent window checkout")):
+                i = command.index(flag)
+                rejected = subprocess.run(command[:i] + command[i + 2:], capture_output=True,
+                                          encoding="utf-8", timeout=15)
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn(expected, rejected.stderr)
+                self.assertFalse(args.output.exists())
+            # The exact pinned window source lock must match, even with an otherwise valid descriptor.
+            lock = registration["lock"]
+            self.assertEqual(len(lock["projects"]), 53)
+            record = release.load(args.window_manifest)
+            record["source"]["commit"] = "1" * 40
+            release.save(args.window_manifest, record)
+            result = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("source repo/commit differs", result.stderr)
+            self.assertFalse(args.output.exists())
+
+    def test_next_only_assemble_and_zip_without_classic_snapshot_or_tree(self):
+        root = self.folder()
+        with self.next_only_fixture(root) as (args, current, registration):
+            def licenses(*_):
+                return {"NOTICE.txt": b"(package root) LICENSES/NOTICE.txt\n"
+                                      b"(package root) LICENSES/NOTICE.csv\n"
+                                      b"./resources/modavd/modavd-prefetch\n./emulator.exe\n",
+                        "NOTICE.csv": release.NOTICE_ADDITIONS_CSV.read_bytes().splitlines()[0] + b"\n"}
+
+            # External component trust and the E33 source gate use synthetic stand-ins. Engine/ZIP/member hashes,
+            # scope, notices, actual root layout and update manifest all use the real production checks.
+            with (mock.patch.object(release, "read_changelog", return_value=[current]),
+                  mock.patch.object(release, "checked_sources", return_value={
+                      "manager": {"go": "go-fixture", "tag": "v0.50.0"}, "ime": None,
+                      "modavd": {"commit": "f" * 40}}),
+                  mock.patch.object(release, "require_window_manager"),
+                  mock.patch.object(release, "copy_public_files"),
+                  mock.patch.object(release, "copy_pinned_components"),
+                  mock.patch.object(release, "stage_next_bridge"),
+                  mock.patch.object(release, "package_licenses", side_effect=licenses),
+                  mock.patch.object(release, "extend_texts")):
+                args.manager = args.package = args.changelog = None
+                release.assemble(args)
+            name = release.package_name(args.version)
+            tree = args.output / "release" / name
+            manifest = checks.check_manifest(tree)
+            snapshot = release.load(args.output / "snapshot.json")
+            self.assertTrue(manifest["next_only"])
+            self.assertEqual(manifest["min_updater"], current["min_updater"])
+            self.assertEqual(manifest["window"]["file"], checks.WINDOW_PATH)
+            self.assertEqual(snapshot["window_sources"], registration)
+            self.assertEqual(snapshot["series"], [])
+            sdk = tree / "sdk/emulator"
+            self.assertEqual({p.name for p in sdk.iterdir() if p.is_file()},
+                             {*[n for n in checks.NEXT_SHARED_FILES if "/" not in n], "NOTICE.txt", "NOTICE.csv"})
+            self.assertTrue((sdk / checks.NEXT_SHARED_PREFETCH).is_file())
+            self.assertNotIn("./emulator.exe", (tree / "LICENSES/NOTICE.txt").read_text(encoding="utf-8"))
+            self.write_zip(args.output / (name + ".zip"), tree, "")
+            with mock.patch.object(release, "check_bundled_ksu"):
+                release.verify_zip(args)
+                release.save(args.output / "snapshot.json", {**snapshot, "min_updater": "0.54.1"})
+                with self.assertRaisesRegex(ValueError, "policy differs"):
+                    release.verify_zip(args)
+
+    def test_next_only_rejects_extra_classic_missing_next_or_window(self):
+        root = self.folder()
+        with self.next_only_fixture(root) as (args, current, registration):
+            data = release.next_only_release_metadata(args, current, args.version)
+            dest = root / "candidate"
+            meta = release.place_next_only_sdk(args, dest, args.version, registration, data)
+            data.update(version=args.version, upstream=args.version, min_automas=current["min_automas"], **meta)
+            sdk = dest / "sdk/emulator"
+            release.write_manifest(dest, data)
+            for name in ("emulator.exe", "source.properties", "qemu/windows-x86_64/qemu-system-x86_64.exe",
+                         "engine-next/qemu/classic.exe", "sdk/system-images/android-34/google_apis/x86_64/system.img",
+                         "unmanaged.dll", "outside/emulator.exe", "outside/qemu-system-x86_64.exe"):
+                path = (dest if name.startswith(("sdk/", "outside/")) else sdk) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"foreign fixture")
+                with self.subTest(extra=name), self.assertRaises(ValueError):
+                    release.write_manifest(dest, data)
+                path.unlink()
+            for name in ("engine-next/emulator-check.exe", "engine-next/modavd-engine.json", "window/fishtank.exe",
+                         "window/runtime-manifest.json", "qemu-img.exe", "libglib2_windows_msvc-x86_64.dll",
+                         "libandroid-emu-base-logging.dll", "libabseil_dll.dll", "vcruntime140_1.dll"):
+                with self.subTest(missing=name):
+                    p = sdk / name
+                    contents = p.read_bytes()
+                    p.unlink()
+                    with self.assertRaises(ValueError):
+                        release.write_manifest(dest, data)
+                    p.write_bytes(contents)
+            args.sdk = root / "classic"
+            with self.assertRaisesRegex(ValueError, "does not take a Classic SDK"):
+                release.next_only_source_registration(args)
+            args.sdk = None
+            args.window_archive = None
+            with self.assertRaisesRegex(ValueError, "--window-archive"):
+                release.next_only_source_registration(args)
+            with self.assertRaisesRegex(ValueError, "min_updater"):
+                release.next_only_release_metadata(args, {**current, "min_updater": None}, args.version)
+            for minimum, message in (("0.52.0", "newer than 0.53"), ("v0.53.0", "newer than 0.53"),
+                                     ("1.0.0", "strictly older"), ("v1.0.1", "strictly older")):
+                with self.subTest(minimum=minimum):
+                    with self.assertRaisesRegex(ValueError, message):
+                        release.next_only_release_metadata(args, {**current, "min_updater": minimum}, args.version)
+                    with self.assertRaisesRegex(ValueError, message):
+                        release.write_manifest(dest, {**data, "min_updater": minimum})
+            with self.assertRaisesRegex(ValueError, "needs next_only: true"):
+                checks.check_next_only({**data, "version": "v" + args.version, "platform": "win-x64",
+                                        "next_only": False}, {})
+            with self.assertRaisesRegex(ValueError, "needs next_only: true"):
+                release.next_only_release_metadata(args, {**current, "next_only": False}, args.version)
+            args.prefetch.write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "prefetch differs"):
+                release.copy_next_shared(args)
+            args.prefetch.write_bytes(b"fixture prefetch")
+            adjacent = checks.SDK_EMULATOR + "libabseil_dll.dll"
+            with zipfile.ZipFile(args.next_shared_runtime) as z:
+                members = {n: z.read(n) for n in z.namelist()}
+            body = members.pop(adjacent)
+            members[checks.SDK_EMULATOR + "lib64/libabseil_dll.dll"] = body
+            with zipfile.ZipFile(args.next_shared_runtime, "w") as z:
+                for n, content in members.items():
+                    z.writestr(n, content)
+            with mock.patch.object(release, "next_shared_checksums", return_value={
+                    release.NEXT_SHARED_ZIP: release.sha(args.next_shared_runtime),
+                    release.NEXT_SHARED_SOURCES: release.sha(args.next_shared_sources)}):
+                with self.assertRaisesRegex(ValueError, "donor lacks sdk/emulator/libabseil_dll.dll"):
+                    release.copy_next_shared(args)
+
+    def test_next_only_pins_shared_source_inventory_and_qt(self):
+        root = self.folder()
+        archive = root / release.NEXT_SHARED_SOURCES
+        prefix = archive.stem + "/"
+        qt = "qtbase-everywhere-src-6.5.3.tar.xz"
+        members = {qt: b"mock Qt source", "SOURCES.txt": b"mock donor sources",
+                   "manifest-0.53.0.xml": b"<manifest />", "modavd-src.tar.xz": b"old ModAVD sources"}
+        sums = {n: hashlib.sha256(body).hexdigest() for n, body in members.items()}
+        reference = root / "release" / "0.53.0.sources.SHA256SUMS.txt"
+        reference.parent.mkdir()
+        reference.write_text("".join(f"{digest}  {n}\n" for n, digest in sums.items()), encoding="utf-8")
+
+        def fixture(extra=""):
+            with zipfile.ZipFile(archive, "w") as z:
+                for n, body in members.items():
+                    z.writestr(prefix + n, body)
+                z.writestr(prefix + "SHA256SUMS.txt", reference.read_bytes())
+                if extra:
+                    z.writestr(prefix + extra, b"stray source")
+            return {archive.name: release.sha(archive)}
+
+        data = {"version": "1.0.0", "engine_next": {}, "own": {}, "window_sources": {
+            "lock": {"projects": []}, "qt_6_5_3": {qt: sums[qt]}}}
+        args = SimpleNamespace(next_shared_sources=archive, baseline=root, min_free_gb=23)
+        out = root / "candidate"
+        (out / "logs").mkdir(parents=True)
+        dest = out / "source"
+        dest.mkdir()
+        trusted = fixture()
+        with (mock.patch.object(release, "REPO", root),
+              mock.patch.object(release, "next_shared_checksums", return_value=trusted),
+              mock.patch.object(release, "window_registration", return_value=data["window_sources"]),
+              mock.patch.object(release, "window_sources_text", return_value="Mock E33 source notice\n"),
+              mock.patch.object(release, "own_sources", return_value={}),
+              mock.patch.object(release, "own_sources_text", return_value="Mock release source notice\n"),
+              mock.patch.object(release, "engine_next_sources_text", return_value="Mock Next source notice\n"),
+              mock.patch.object(release, "disk_budget", side_effect=[RuntimeError("space guard"), None]) as budget):
+            with self.assertRaisesRegex(RuntimeError, "space guard"):
+                release.next_only_sources(out, dest, data, args)
+            self.assertEqual(list(dest.iterdir()), [])
+            release.next_only_sources(out, dest, data, args)
+            self.assertEqual(budget.call_args_list, [mock.call(dest, 23), mock.call(dest, 23)])
+        self.assertEqual(release.sha(dest / qt), sums[qt])
+        self.assertEqual((dest / "shared-runtime-SOURCES.txt").read_bytes(), members["SOURCES.txt"])
+        self.assertEqual((dest / "shared-runtime-classic-inputs.xml").read_bytes(), members["manifest-0.53.0.xml"])
+        self.assertFalse((dest / "modavd-src.tar.xz").exists())
+        self.assertEqual(release.load(dest / "window-source-lock.json"), data["window_sources"]["lock"])
+        self.assertIn("Mock E33 source notice", (dest / "SOURCES.txt").read_text(encoding="utf-8"))
+        self.assertIn({"file": "window-source-lock.json", "action": "registered",
+                       "sha256": release.sha(dest / "window-source-lock.json")},
+                      release.load(out / "logs/source-assets.json"))
+        # Wrong outer digest and out-of-scope members fail separately, without trusting the contents' claims.
+        rogue = fixture("rogue.tar.xz")
+        with mock.patch.object(release, "next_shared_checksums", return_value=trusted):
+            with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
+                release.copy_next_shared_sources(archive, root)
+        with (mock.patch.object(release, "REPO", root),
+              mock.patch.object(release, "next_shared_checksums", return_value=rogue)):
+            with self.assertRaisesRegex(ValueError, "source inventory"):
+                release.copy_next_shared_sources(archive, root)
+
+    def test_dual_engine_rejects_next_only_changelog_or_snapshot_before_writes(self):
+        root = self.folder()
+        snapshot = root / "snapshot.json"
+        series = [{"repo": r, "dir": r, "base": "a" * 40, "head": "b" * 40} for r in release.AOSP_REPOS]
+        projects = "".join(f'<project path="{r}" revision="{"b" * 40}"/>' for r in release.AOSP_REPOS)
+        old = {"build": "0.54.0", "version": "0.54.0", "series": series,
+               "manifest_xml": f"<manifest>{projects}</manifest>"}
+        sdk = root / "sdk"
+        (sdk / "emulator").mkdir(parents=True)
+        (sdk / "emulator/source.properties").write_text("Pkg.BuildId=0.54.0\n", encoding="utf-8")
+        args = SimpleNamespace(next_only=False, build="0.54.0", version="0.54.0", snapshot=snapshot,
+                               sdk=sdk, output=root / "output", changelog=root / "changelog.json", min_free_gb=0)
+        current = {"version": "v0.54.0", "build": "0.54.0", "min_automas": "5.9.0-beta.1", "changes": {"修复": ["夹具说明"]},
+                   "min_updater": "v0.53.0"}
+        for entry, sdk_record in (({**current, "next_only": True}, old), ({**current, "next_only": False}, old),
+                                  (current, {**old, "next_only": True}), (current, {**old, "next_only": False})):
+            with self.subTest(entry=entry, snapshot=sdk_record), mock.patch.object(release, "checked_sources") as trust:
+                release.save(snapshot, sdk_record)
+                release.save(args.changelog, [entry])
+                for cmd in (release.preflight, release.assemble):
+                    with self.assertRaisesRegex(ValueError, "Dual-engine packaging cannot use next_only"):
+                        cmd(args)
+                self.assertFalse(args.output.exists())
+                trust.assert_not_called()
+        release.save(args.changelog, [current])
+        release.require_dual_engine_policy(release.read_changelog(args.changelog, args.version, args.build)[0], old)
+        # Protect the separate notes command even if somebody changes the changelog after assembly.
+        args.output.mkdir()
+        release.save(args.output / "snapshot.json", old)
+        release.save(args.changelog, [{**current, "next_only": True}])
+        with self.assertRaisesRegex(ValueError, "Dual-engine packaging cannot use next_only"):
+            release.notes(args)
+        self.assertFalse((args.output / "release-notes.md").exists())
+
+    @unittest.skipUnless(shutil.which("pwsh"), "release chain runs on PowerShell")
+    def test_next_only_chain_fails_before_writing_worktree(self):
+        root = self.folder()
+        work = root / "no worktree"
+        command = ["pwsh", "-NoProfile", "-File", str(HERE / "release-chain.ps1"),
+                   "-Build", "1.0", "-Version", "1.0.0", "-WorkRoot", str(work)]
+        for flags, problem in [
+                (["-NextOnly"], "requires -MinUpdater"),
+                (["-NextOnly", "-MinUpdater", "0.99.0"], "requires Next engine and window archive pairs"),
+                (["-NextOnly", "-MinUpdater", "v0.53.0"], "must be newer than 0.53.0"),
+                (["-NextOnly", "-MinUpdater", "1.0.0"], "must be strictly older"),
+                (["-NextOnly", "-Sdk", str(root)], "does not use a Classic"),
+                (["-Prefetch", str(root / "payload")], "require -NextOnly")]:
+            with self.subTest(flags=flags):
+                p = subprocess.run(command + flags, capture_output=True, encoding="utf-8", errors="replace", timeout=15)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(problem, p.stdout + p.stderr)
+                self.assertFalse(work.exists())
+
+    @unittest.skipUnless(shutil.which("pwsh"), "release chain runs on PowerShell")
+    def test_next_only_chain_forwards_version_and_window_checkout_to_startup_gate(self):
+        root = self.folder()
+        work = root / "no worktree"
+        with self.next_only_fixture(root) as (args, _, _):
+            self.pin_next_only_cli_fixture(args)
+            config = root / "local.psd1"
+            config.write_text("@{ Baseline = '" + str(args.baseline).replace("'", "''") + "' }\n", encoding="utf-8")
+            env = {**os.environ, "MODAVD_TOOLS_CONFIG": str(config)}
+            command = ["pwsh", "-NoProfile", "-File", str(release.HERE / "release-chain.ps1"),
+                       "-Build", "1.0", "-Version", args.version, "-WorkRoot", str(work),
+                       "-NextOnly", "-MinUpdater", "0.54.0", "-Python", sys.executable]
+            for flag, member in (("NextSharedRuntime", "next_shared_runtime"),
+                                 ("NextSharedSources", "next_shared_sources"), ("Prefetch", "prefetch"),
+                                 ("NextEngine", "next_engine"), ("NextEngineManifest", "next_engine_manifest"),
+                                 ("WindowArchive", "window_archive"), ("WindowManifest", "window_manifest")):
+                command.extend(("-" + flag, str(getattr(args, member))))
+            for extra, expected in (([], "explicit -Version and -WindowSource"),
+                                    (["-WindowSource", str(args.window_source)], "No ManagerRepo:")):
+                result = subprocess.run(command + extra, env=env, capture_output=True, encoding="utf-8",
+                                        errors="replace", timeout=25)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stdout + result.stderr)
+                self.assertFalse(work.exists())
+                self.assertFalse(args.output.exists())
 
     def test_independent_window_zip_rejects_bad_manifests(self):
         root = self.folder()
@@ -2082,6 +2419,15 @@ class ReleaseChecks(unittest.TestCase):
         text = release.engine_next_sources_text(info, version="0.52.3")
         self.assertIn("ModAVDGoldfish 的 release/0.52 分支", text)
         self.assertNotIn("release/0.52.3", text)
+
+    def test_next_only_sources_use_real_major_release_branches(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root, version="1.0.0")
+        info = release.next_engine_info(archive, manifest, "1.0.0")
+        text = release.engine_next_sources_text(info, version="1.0.0")
+        self.assertIn("ModAVDGoldfish 的 release/1.0 分支", text)
+        self.assertIn("ModAVDQemu 的 next/release/1.0 分支（标签 next-v1.0.0）", text)
+        self.assertNotIn("release/0.0", text)
 
     def test_release_notes_with_and_without_the_new_engine(self):
         """With the engine, the notes name it in the component line and say what it is based on; without it the
@@ -6607,7 +6953,10 @@ class WindowOnly(unittest.TestCase):
         sdk = root / "sdk/emulator"
         sdk.mkdir(parents=True)
         (sdk / "source.properties").write_text("Pkg.BuildId=0.53.0\n", encoding="utf-8")
-        args = SimpleNamespace(output=str(root / "out"), min_free_gb=0, snapshot=str(snapshot), build="0.53.0", series=[],
+        changelog = root / "changelog.json"
+        release.save(changelog, [{"version": "v0.54.1", "build": "0.53.0", "min_automas": "5.9.0-beta.1",
+                                  "changes": {"修复": ["夹具说明"]}}])
+        args = SimpleNamespace(output=str(root / "out"), min_free_gb=0, changelog=changelog, snapshot=str(snapshot), build="0.53.0", series=[],
                                version="0.54.1", patch=0, sdk=str(root / "sdk"), repository=str(root))
         (root / "out").mkdir()
         with self.assertRaisesRegex(ValueError, "no window_build"):

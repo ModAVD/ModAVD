@@ -1278,32 +1278,41 @@ def check_tagged(args, own):
 def preflight(args):
     disk_budget(args.output, args.min_free_gb)
     no_links(args.output)
-    data = load(args.snapshot)
-    if data["build"] != args.build:
-        raise ValueError("Snapshot build does not match -Build")
-    manifest = ET.fromstring(data.get("manifest_xml") or MANIFEST_MAS30.read_text(encoding="utf-8"))
-    revisions = {p.get("path"): p.get("revision") for p in manifest.findall("project")}
-    if {s["repo"] for s in data["series"]} != {"external/qemu", "hardware/google/gfxstream", "external/crashpad"}:
-        raise ValueError("Expected exactly three patched source repositories")
-    for s in data["series"]:
-        safe_rel(s["dir"])
-        if not re.fullmatch(r"[0-9a-f]{40}", s["base"]) or not re.fullmatch(r"[0-9a-f]{40}", s["head"]) or revisions.get(s["repo"]) != s["head"]:
-            raise ValueError("Patch series and manifest revisions disagree")
-    if data.get("omitted"):
-        raise ValueError("The classic engine of this SDK was built in a slim checkout (without "
-                         + ", ".join(data["omitted"]) + "); release a classic SDK from a full checkout, or a window-only "
-                         "SDK (build-sdk.ps1 -WindowOnly) on top of one")
+    next_only = getattr(args, "next_only", False)
     version = public_version(args)
     number = build_number(args.build)
-    check_sdk_build_id(args.sdk, number)
-    window_input = standalone_window_args(args, data)
-    if window_input:
-        verified_window_registration(args.baseline, window_input, version, getattr(args, "window_source", None),
-                                     output=args.output)
-    elif data.get("window_build"):
-        check_window_build(data, args.sdk, version, getattr(args, "repository", None))
+    entries = read_changelog(args.changelog, version, number)
+    if next_only:
+        data = next_only_release_metadata(args, entries[0], version)
+        next_only_source_registration(args, version)
+        copy_next_shared(args)
+        window_input = args.window_archive, args.window_manifest
     else:
-        check_window_carried(getattr(args, "repository", None))
+        data = load(args.snapshot)
+        require_dual_engine_policy(entries[0], data)
+        if data["build"] != args.build:
+            raise ValueError("Snapshot build does not match -Build")
+        manifest = ET.fromstring(data.get("manifest_xml") or MANIFEST_MAS30.read_text(encoding="utf-8"))
+        revisions = {p.get("path"): p.get("revision") for p in manifest.findall("project")}
+        if {s["repo"] for s in data["series"]} != {"external/qemu", "hardware/google/gfxstream", "external/crashpad"}:
+            raise ValueError("Expected exactly three patched source repositories")
+        for s in data["series"]:
+            safe_rel(s["dir"])
+            if not re.fullmatch(r"[0-9a-f]{40}", s["base"]) or not re.fullmatch(r"[0-9a-f]{40}", s["head"]) or revisions.get(s["repo"]) != s["head"]:
+                raise ValueError("Patch series and manifest revisions disagree")
+        if data.get("omitted"):
+            raise ValueError("The classic engine of this SDK was built in a slim checkout (without "
+                             + ", ".join(data["omitted"]) + "); release a classic SDK from a full checkout, or a window-only "
+                             "SDK (build-sdk.ps1 -WindowOnly) on top of one")
+        check_sdk_build_id(args.sdk, number)
+        window_input = standalone_window_args(args, data)
+        if window_input:
+            verified_window_registration(args.baseline, window_input, version, getattr(args, "window_source", None),
+                                         output=args.output)
+        elif data.get("window_build"):
+            check_window_build(data, args.sdk, version, getattr(args, "repository", None))
+        else:
+            check_window_carried(getattr(args, "repository", None))
     # The optional new engine is checked here too, before the long steps: its ZIP against the build
     # manifest, and the marker inside against this release's version.
     next_engine, next_engine_manifest = getattr(args, "next_engine", None), getattr(args, "next_engine_manifest", None)
@@ -1316,7 +1325,7 @@ def preflight(args):
                                        Path(repo) / "patches/series.json" if repo else None)
     # Once a release shipped the new engine every later one must carry it, or the incremental update deletes it.
     check_next_engine_carried(getattr(args, "repository", None), version, bool(next_engine))
-    upstream = sdk_upstream(args.sdk)
+    upstream = engine_info["version"] if next_only else sdk_upstream(args.sdk)
     # reads and checks changelog.json, and the release notes' length limits (step 7 checks them again)
     budget = describe_budget(*notes_budget(version, number, upstream, args.changelog, engine_info))
     baseline = Path(args.baseline)
@@ -1342,7 +1351,7 @@ def preflight(args):
     if changed(REPO, *OWN_SOURCES_ROOT.values()):
         raise ValueError("Uncommitted changes under " + ", ".join(OWN_SOURCES_ROOT.values()) + "; commit first")
     own = checked_sources(args)
-    if window_input:
+    if next_only or window_input:
         require_window_manager(own)
     notice = package_licenses(args.package, own.get("launcher"), own)["NOTICE.txt"].decode("utf-8-sig")
     if profile := own.get("kernelsu_next"):
@@ -1355,7 +1364,6 @@ def preflight(args):
             raise ValueError(f"LICENSES/NOTICE.txt has no entry for {rel}")
     if getattr(args, "community_manager", None) and f"\n(package root) {COMMUNITY_EXE}\n" not in NOTICE_COMMUNITY.read_text(encoding="utf-8"):
         raise ValueError(f"LICENSES/NOTICE.txt has no entry for {COMMUNITY_EXE}")
-    entries = read_changelog(args.changelog, version, number)
     require_next_bridge_hold(args, entries[0])
     aosp = aosp_comparisons(args, data["series"], entries)
     lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp,
@@ -2503,14 +2511,13 @@ NEXT_UPSTREAM_REQUIRED = ("qemu", "gfxstream")
 
 
 def next_engine_branch(version):
-    """The ModAVDQemu branch holding QEMU 11 for a release: next/release/<0.N> (the version's first two parts)."""
-    return "next/release/0." + str(version).split(".")[1]
+    """The ModAVDQemu branch holding QEMU 11 for a release: next/release/<major.minor>."""
+    return "next/" + next_engine_goldfish_branch(version)
 
 
 def next_engine_goldfish_branch(version):
-    """The ModAVDGoldfish branch holding the patched goldfish for a release: release/<0.N>, the same name the classic
-    source repositories use (the version's first two parts, not the whole version)."""
-    return "release/0." + str(version).split(".")[1]
+    """The ModAVDGoldfish branch holding the patched goldfish: release/<major.minor>."""
+    return "release/" + ".".join(str(version).split(".")[:2])
 
 
 def next_engine_tag(version):
@@ -3125,6 +3132,24 @@ def standalone_window_notices(dest):
     table.write_text(render_csv(rows), encoding="utf-8")
 
 
+def next_only_notices(dest):
+    """Prune file references to the omitted SDK, not the reviewed license texts themselves."""
+    root = dest / "sdk/emulator"
+    notice = dest / "LICENSES/NOTICE.txt"
+    rows = (notice.read_text(encoding="utf-8-sig")).splitlines()
+    rows = [line for line in rows if not line.startswith("./") or (root / line[2:]).is_file()]
+    notice.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    table = dest / "LICENSES/NOTICE.csv"
+    rows = list(csv.reader(io.StringIO(table.read_text(encoding="utf-8-sig"))))
+    column = rows[0].index("Binaries using the license")
+    for row in rows[1:]:
+        row[column] = " ".join(
+            item for item in row[column].split(" ")
+            if not item.startswith("./") or (root / item[2:]).is_file()
+        )
+    table.write_text(render_csv(rows), encoding="utf-8")
+
+
 def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, series_path=None,
              inventory=SDK_INVENTORY, optional_inventory=SDK_INVENTORY_OPTIONAL, payload_sums=PAYLOAD_SUMS, *, window_input=None,
              window_registration=None):
@@ -3162,6 +3187,123 @@ def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, se
         meta["window"], meta["window_runtime"] = place_window_archive(
             *window_input, version, dest / "sdk/emulator", registration=window_registration)
     return removed, meta
+
+
+# Carry the shared disk tool from its checksum-pinned published release. The corresponding source asset is
+# required too. A new Classic SDK, its launcher and its build-info snapshot are not inputs to this path.
+NEXT_SHARED_RELEASE = "0.53.0"
+NEXT_SHARED_ZIP = f"ModAVD-{NEXT_SHARED_RELEASE}-win-x64.zip"
+NEXT_SHARED_SOURCES = f"ModAVD-{NEXT_SHARED_RELEASE}-sources.zip"
+
+
+def next_shared_checksums():
+    return read_sums(REPO / "release" / f"{NEXT_SHARED_RELEASE}.SHA256SUMS.txt")
+
+
+def inspect_published_zip(stream, filename):
+    """Check the official asset, using the same open stream for subsequent extraction."""
+    expected = next_shared_checksums()[filename]
+    if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+        raise ValueError(f"{filename}: SHA-256 differs from the reviewed v{NEXT_SHARED_RELEASE} asset")
+    stream.seek(0)
+    return zipfile.ZipFile(stream)
+
+
+def copy_next_shared(args, emulator=None):
+    """Select the reviewed shared disk runtime and independently pin the current ModAVD prefetch payload."""
+    prefetch = Path(args.prefetch)
+    expected_prefetch = read_sums(PAYLOAD_SUMS)[checks.NEXT_SHARED_PREFETCH]
+    if not prefetch.is_file() or prefetch.stat().st_size <= 0 or sha(prefetch) != expected_prefetch:
+        raise ValueError("Next-only: modavd-prefetch differs from the current reviewed payload pin")
+    with Path(args.next_shared_sources).open("rb") as stream, inspect_published_zip(stream, NEXT_SHARED_SOURCES):
+        pass
+    with Path(args.next_shared_runtime).open("rb") as stream, inspect_published_zip(stream, NEXT_SHARED_ZIP) as z:
+        records = json.loads(z.read(MANIFEST), object_pairs_hook=checks.strict_json_pairs)
+        files = records["files"]
+        for rel in checks.NEXT_SHARED_DISK_TOOLS:
+            member = checks.SDK_EMULATOR + rel
+            try:
+                info = z.getinfo(member)
+            except KeyError as exc:
+                raise ValueError(f"Next-only: reviewed donor lacks {member}") from exc
+            expected = files.get(member, {})
+            if info.is_dir() or info.file_size <= 0 or info.file_size != expected.get("size"):
+                raise ValueError(f"Next-only: reviewed donor lacks {member}")
+            with z.open(info) as inp:
+                if emulator is None:
+                    digest = hashlib.file_digest(inp, "sha256").hexdigest()
+                else:
+                    dest = emulator / rel
+                    with dest.open("xb") as target:
+                        shutil.copyfileobj(inp, target)
+                    digest = sha(dest)
+            if digest != expected.get("sha256"):
+                raise ValueError(f"Next-only: {member} differs from the donor's manifest")
+    if emulator is not None:
+        dest = emulator / checks.NEXT_SHARED_PREFETCH
+        copy(prefetch, dest)
+        if sha(dest) != expected_prefetch:
+            raise ValueError("Next-only: staged prefetch differs from the reviewed pin")
+
+
+def next_only_source_registration(args, version=None):
+    """Require reviewed inputs and use the registered E33 source gate."""
+    if getattr(args, "sdk", None) or getattr(args, "snapshot", None):
+        raise ValueError("--next-only does not take a Classic SDK or build-info snapshot")
+    explicit_version = getattr(args, "version", None)
+    if not explicit_version:
+        raise ValueError(f"Independent window requires an explicit numeric release version (--version); "
+                         f"see {window_source.LOCK_GUIDE}")
+    source = getattr(args, "window_source", None)
+    if not source or not Path(source).is_dir():
+        raise ValueError("--next-only needs the retained independent window checkout (--window-source)")
+    required = ("next_shared_runtime", "next_shared_sources", "prefetch", "next_engine",
+                "next_engine_manifest", "window_archive", "window_manifest")
+    for key in required:
+        value = getattr(args, key, None)
+        if not value or not Path(value).is_file():
+            raise ValueError(f"--next-only needs an existing --{key.replace('_', '-')}")
+        no_links(value)
+        if getattr(args, "output", None) and inside(value, [args.output]):
+            raise ValueError(f"--{key.replace('_', '-')} must be outside the output directory")
+    return verified_window_registration(args.baseline, (args.window_archive, args.window_manifest),
+                                        version or explicit_version, source, output=getattr(args, "output", None))
+
+
+def next_only_input_check(args):
+    next_only_source_registration(args, args.version)
+    copy_next_shared(args)
+    print("verified")
+
+
+def next_only_release_metadata(args, current, version):
+    if current.get("next_only") is not True or not current.get("min_updater"):
+        raise ValueError("A Next-only package needs next_only: true and min_updater in its changelog; "
+                         "collect with -NextOnly -MinUpdater <version> first")
+    checks.check_next_only_update_policy(current, "v" + version)
+    return {"build": args.build, "series": [], "next_only": True, "min_updater": current["min_updater"]}
+
+
+def require_dual_engine_policy(current, snapshot):
+    """The notes must not announce any Next-only policy for a package assembled with Classic."""
+    if "next_only" in current or "next_only" in snapshot:
+        raise ValueError("Dual-engine packaging cannot use next_only in the current changelog or snapshot; "
+                         "use dual-engine release inputs and changelog, or explicitly select -NextOnly")
+
+
+def place_next_only_sdk(args, dest, version, registration, data):
+    emulator = Path(dest) / "sdk/emulator"
+    emulator.mkdir(parents=True)
+    copy_next_shared(args, emulator)
+    series = Path(args.repository) / "patches/series.json"
+    engine = place_next_engine(args.next_engine, args.next_engine_manifest, version, emulator, series)
+    window, runtime = place_window_archive(args.window_archive, args.window_manifest, version, emulator,
+                                           registration=registration)
+    entries = {checks.SDK_EMULATOR + p.relative_to(emulator).as_posix(): {"size": p.stat().st_size}
+               for p in emulator.rglob("*") if p.is_file()}
+    checks.check_next_only({**data, "version": "v" + version, "platform": PLATFORM,
+                            "engine_next": engine, "window": window}, entries)
+    return {"engine_next": engine, "window": window, "window_runtime": runtime, "window_sources": registration}
 
 
 def owned(args, create=False):
@@ -3381,37 +3523,64 @@ def check_bundled_ksu(tree, own):
 
 def assemble(args):
     out = Path(args.output)
-    data = load(args.snapshot)
+    next_only = getattr(args, "next_only", False)
     version = public_version(args)
     number = build_number(args.build)
     current = read_changelog(args.changelog, version, number)[0]
+    if not next_only:
+        data = load(args.snapshot)
+        require_dual_engine_policy(current, data)
     require_next_bridge_hold(args, current)
-    window_input = standalone_window_args(args, data)
-    registration = (verified_window_registration(getattr(args, "baseline", None), window_input, version,
-                                                 getattr(args, "window_source", None), output=out) if window_input else None)
     own = checked_sources(args)
-    if registration is not None:
-        require_window_manager(own)
-        data["window_sources"] = registration
-    # Later steps take the public version and the public sources from the output copy of the snapshot.
-    data.update(version=version, patch=checks.version_key("v" + version)[2], upstream=sdk_upstream(args.sdk), min_automas=current["min_automas"],
-                own=own)
-    if reason := getattr(args, "minor_reason", "").strip():
-        data["minor_reason"] = reason
+    reason = getattr(args, "minor_reason", "").strip()
+    if reason:
         print(f"进第二位的理由：{reason}")
-    save(out / "snapshot.json", data)
-    sdk = Path(args.sdk) / "emulator"
-    name = package_name(version)
-    dest = out / "release" / name
-    repo = getattr(args, "repository", None)
-    removed, optional = copy_sdk(sdk, dest, version, getattr(args, "next_engine", None),
-                                 getattr(args, "next_engine_manifest", None),
-                                 Path(repo) / "patches/series.json" if repo else None,
-                                 **({"window_input": window_input, "window_registration": registration} if window_input else {}))
-    if optional:
-        data.update(optional)
-        # The snapshot later steps read carries what the optional groups added, as the manifest does.
+    if next_only:
+        no_links(out)
+        data = next_only_release_metadata(args, current, version)
+        registration = next_only_source_registration(args, version)
+        require_window_manager(own)
+        window_input = args.window_archive, args.window_manifest
+        dest = out / "release" / package_name(version)
+        if dest.exists():
+            raise ValueError(f"{dest} already exists; use a clean owned output")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".next-only-", dir=dest.parent) as tmp:
+            stage = Path(tmp) / "sdk"
+            optional = place_next_only_sdk(args, stage, version, registration, data)
+            stage.rename(dest)
+        data.update(version=version, patch=checks.version_key("v" + version)[2],
+                    upstream=optional["engine_next"]["version"], min_automas=current["min_automas"], own=own, **optional)
+        if reason:
+            data["minor_reason"] = reason
         save(out / "snapshot.json", data)
+        removed, name = [], package_name(version)
+    else:
+        window_input = standalone_window_args(args, data)
+        registration = (verified_window_registration(args.baseline, window_input, version,
+                                                     getattr(args, "window_source", None), output=out)
+                        if window_input else None)
+        if registration is not None:
+            require_window_manager(own)
+            data["window_sources"] = registration
+        # Later steps take the public version and the public sources from the output copy of the snapshot.
+        data.update(version=version, patch=checks.version_key("v" + version)[2], upstream=sdk_upstream(args.sdk), min_automas=current["min_automas"],
+                    own=own)
+        if reason:
+            data["minor_reason"] = reason
+        save(out / "snapshot.json", data)
+        sdk = Path(args.sdk) / "emulator"
+        name = package_name(version)
+        dest = out / "release" / name
+        repo = getattr(args, "repository", None)
+        removed, optional = copy_sdk(sdk, dest, version, getattr(args, "next_engine", None),
+                                     getattr(args, "next_engine_manifest", None),
+                                     Path(repo) / "patches/series.json" if repo else None,
+                                     **({"window_input": window_input, "window_registration": registration} if window_input else {}))
+        if optional:
+            data.update(optional)
+            # The snapshot later steps read carries what the optional groups added, as the manifest does.
+            save(out / "snapshot.json", data)
     (out / "removed-files.txt").write_text("\n".join(sorted(removed)) + "\n", encoding="utf-8")
     copy_public_files(own, args.manager, dest, getattr(args, "community_manager", None), getattr(args, "community_flutter", None))
     copy_pinned_components(args, own, dest)
@@ -3436,6 +3605,8 @@ def assemble(args):
         check_bundled_ksu(dest, own)
     if window_input:
         standalone_window_notices(dest)
+    if next_only:
+        next_only_notices(dest)
     check_notice_coverage(dest)
     for name0 in ["NOTICE.txt", "NOTICE.csv"]:
         copy(dest / "LICENSES" / name0, dest / "sdk/emulator" / name0)
@@ -3712,6 +3883,8 @@ def write_manifest(tree, data):
     for key in ("engine_next", "window"):
         if data.get(key):
             manifest[key] = data[key]
+    if data.get("next_only"):
+        manifest.update(next_only=True, min_updater=data["min_updater"])
     save(Path(tree) / MANIFEST, manifest)
     checks.check_manifest(tree)
 
@@ -3789,6 +3962,8 @@ def verify_zip(args):
     if any("sdk/emulator/" + r in got for r in removed):
         raise ValueError(f"{archive.name}: excluded SDK file is present")
     verified = checks.check_manifest(tree)
+    if (verified.get("next_only"), verified.get("min_updater")) != (data.get("next_only"), data.get("min_updater")):
+        raise ValueError("ZIP update policy differs from packing snapshot")
     if (verified.get("window", {}).get("file") == checks.WINDOW_PATH) != bool(data.get("window_runtime")):
         raise ValueError("Independent window package layout differs from packing snapshot")
     if runtime := data.get("window_runtime"):
@@ -3861,6 +4036,17 @@ def platform_summary(platforms):
 def export_patches(args):
     out = Path(args.output)
     data = load(out / "snapshot.json")
+    if data.get("next_only"):
+        # The independent window descriptor already verifies its published AOSP source. Update the checked
+        # Next engine row, but do not claim a new Classic build, copy or replay an imaginary Classic series.
+        records, text, _ = published_patches(data)
+        lines = text.split("\n")
+        merge_next_engine_version(lines, data["engine_next"], data["version"])
+        save(out / "patches/series.json", records)
+        (out / "patches/BASE.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
+        save(out / "logs/patch-dirs.json", {})
+        save(out / "logs/patch-series.json", [])
+        return
     series_log = []
     # A window-only SDK (build-sdk.ps1 -WindowOnly) adds its window/ groups to the classic ones it keeps.
     for series in data["series"] + list((data.get("window_build") or {}).get("series") or []):
@@ -4509,6 +4695,72 @@ def replay(args):
     save(out / "logs/patch-replay.json", summaries)
 
 
+def copy_next_shared_sources(archive, dest):
+    """Carry the reviewed source inputs of the retained qemu-img/runtime. Source-only provenance is separate
+    from the binary package; don't publish the donor build's Classic runtime or overwrite its historical metadata."""
+    origin = read_sums(REPO / "release" / f"{NEXT_SHARED_RELEASE}.sources.SHA256SUMS.txt")
+    prefix = NEXT_SHARED_SOURCES.removesuffix(".zip") + "/"
+    renamed = {"SOURCES.txt": "shared-runtime-SOURCES.txt",
+               "manifest-aosp-base.xml": "shared-runtime-aosp-base.xml",
+               f"manifest-{NEXT_SHARED_RELEASE}.xml": "shared-runtime-classic-inputs.xml"}
+    summary = []
+    with Path(archive).open("rb") as stream, inspect_published_zip(stream, NEXT_SHARED_SOURCES) as z:
+        names = [entry.orig_filename for entry in z.infolist() if not entry.is_dir()]
+        if len(set(names)) != len(names) or set(names) != {prefix + n for n in (*origin, "SHA256SUMS.txt")}:
+            raise ValueError("Shared Next runtime source archive differs from the published source inventory")
+        for name, digest in sorted(origin.items()):
+            # These are to be regenerated from the *current* candidate's component sources instead.
+            if name == OWN_SOURCES_NAME or name.startswith("InstallerX-Revived-"):
+                continue
+            safe_rel(name)
+            if "/" in name:
+                raise ValueError("Unexpected subdirectory in the reviewed shared runtime source inventory")
+            key = renamed.get(name, name)
+            with z.open(prefix + name) as inp, (dest / key).open("xb") as target:
+                shutil.copyfileobj(inp, target)
+            if sha(dest / key) != digest:
+                raise ValueError(f"Shared runtime source member hash differs: {name}")
+            summary.append({"file": key, "action": "reused", "sha256": digest})
+    return summary
+
+
+def next_only_sources(out, dest, data, args):
+    registration = data.get("window_sources")
+    if not registration or window_registration(
+            args.baseline, data["version"], getattr(args, "window_source", None)) != registration:
+        raise ValueError("Independent window source registration is absent or changed; cannot bundle Next-only sources")
+    disk_budget(dest, args.min_free_gb)
+    summary = copy_next_shared_sources(args.next_shared_sources, dest)
+    qt = registration["qt_6_5_3"]
+    if {n: sha(dest / n) for n in qt} != qt:
+        raise ValueError("Independent window Qt source hashes differ from the frozen baseline")
+    lock = dest / "window-source-lock.json"
+    save(lock, registration["lock"])
+    summary.append({"file": lock.name, "action": "registered", "sha256": sha(lock)})
+    own = data["own"]
+    summary.append(own_sources(out, dest, own))
+    text = (f"ModAVD {data['version']}: Windows Next-only / 仅新引擎。\n"
+            f"Shared Windows disk tools (qemu-img and its runtime DLLs): official ModAVD v{NEXT_SHARED_RELEASE}; "
+            "see shared-runtime-SOURCES.txt, the two shared-runtime XML records and the retained source archives. "
+            "The original Classic launcher and QEMU runtime are not in the Windows package.\n"
+            + own_sources_text(own) + window_sources_text(registration)
+            + engine_next_sources_text(data["engine_next"], version=data["version"]))
+    if installer := own.get("installer"):
+        summary.append(installer_sources(out, dest, installer))
+        text += installer_sources_text(installer)
+    if profile := own.get("kernelsu_next"):
+        text += ksu_sources_text(profile)
+    if own.get("bridge_next"):
+        text += "\nNext arm64 bridge: ModAVD/bridge in modavd-src.tar.xz; build both libraries with -Next.\n"
+    if flutter := own.get("community_flutter"):
+        text += (f"\nCommunity manager (unofficial): {flutter['repo']} {flutter['tag']} (AGPL-3.0-or-later); "
+                 f"source: https://github.com/{flutter['repo']}/tree/{flutter['tag']}.\n"
+                 f"{flutter['zip']} SHA-256 {flutter['zip_sha256']}; no community CLI.\n")
+    (dest / "SOURCES.txt").write_text(text, encoding="utf-8")
+    save(out / "logs/source-assets.json", summary)
+    print(f"Next-only sources: {len(summary)} verified shared and current sources; no Classic build export")
+
+
 def sources(args):
     out = Path(args.output)
     data = load(out / "snapshot.json")
@@ -4519,6 +4771,9 @@ def sources(args):
         raise ValueError("Independent window source registration differs from the assembled package")
     dest = out / "source"
     dest.mkdir()
+    if data.get("next_only"):
+        next_only_sources(out, dest, data, args)
+        return
     old_manifest = ET.parse(MANIFEST_MAS30).getroot()
     new_text = data.get("manifest_xml") or MANIFEST_MAS30.read_text(encoding="utf-8")
     new_manifest = ET.fromstring(new_text)
@@ -4886,11 +5141,12 @@ def render_components(version, number, own, english=False, engine=None):
 SAMPLE_OWN = {key: {"version": "0.999.999", "tagged": False} for key, _ in COMPONENT_NAMES}
 
 
-def text_fields(version, number, upstream, changelog, own=None, engine=None):
+def text_fields(version, number, upstream, changelog, own=None, engine=None, *, log=None):
     """The template fields that come from changelog.json and the shipped components (everything but the asset rows).
     With `engine` (the checked new engine info), the component line names it and ENGINE_NEXT says what it is based
     on; without it ENGINE_NEXT is empty, so the notes are exactly as before."""
-    log = read_changelog(changelog, version, number)
+    if log is None:
+        log = read_changelog(changelog, version, number)
     if "changes_en" not in log[0]:
         raise ValueError(f"changelog.json: v{version} 没有英文条目（changes_en），重新跑 collect-changelog.ps1 / the v{version} "
                          f"entry has no English items (changes_en): collect it again with collect-changelog.ps1")
@@ -4975,11 +5231,19 @@ def notes(args):
     out = Path(args.output)
     data = load(out / "snapshot.json")
     version, number = data["version"], build_number(data["build"])
+    log = read_changelog(args.changelog, version, number)
+    if data.get("next_only") is True:
+        checks.check_next_only_update_policy(data, "v" + version)
+        if log[0].get("next_only") is not True or log[0].get("min_updater") != data["min_updater"]:
+            raise ValueError("Release notes update policy differs from the Next-only package")
+    else:
+        require_dual_engine_policy(log[0], data)
     main, archive = release_assets(out)
     assets = sorted(p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt")
     def row(p):
         return f"| `{p.name}` | {p.stat().st_size:,} 字节 | `{sha(p)}` |"
-    fields = {**text_fields(version, number, data["upstream"], args.changelog, data.get("own"), data.get("engine_next")),
+    fields = {**text_fields(version, number, data["upstream"], args.changelog, data.get("own"), data.get("engine_next"),
+                            log=log),
               "MAIN_ROW": row(main), "BUNDLE_ROW": row(archive),
               "SOURCE_COUNT": str(len(assets)), "SOURCE_BYTES": f"{sum(p.stat().st_size for p in assets):,}"}
     text = render_notes(fields)
@@ -5142,13 +5406,13 @@ def main():
     parser.add_argument("command", choices=["snapshot", "window-snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "incoming-pr", "component-notes", "next-version", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
                                             "chain-sync", "community-check", "flutter-select", "launcher-check", "launcher-status",
-                                            "reexport-candidate", "window-source-check"])
+                                            "reexport-candidate", "window-source-check", "next-only-input-check"])
     for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
                  "output", "manager", "community-manager", "community-flutter", "flutter-pin", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
                  "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
                  # the optional new engine: its built ZIP and the build-next-manifest.json next to it
                  "next-engine", "next-engine-manifest", "kernelsu-next-dir", "next-bridge-so", "next-gate-so",
-                 "window-archive", "window-manifest", "window-source",
+                 "window-archive", "window-manifest", "window-source", "next-shared-runtime", "next-shared-sources", "prefetch",
                  # changelog-collect: the AUTO-MAS and ModAVD versions this release needs ("none" = no requirement)
                  "min-automas", "min-updater",
                  # component-notes
@@ -5198,7 +5462,7 @@ def main():
                 "next-engine-series": next_engine_series, "sync-next-engine": sync_next_engine, "next-ksu-profile": next_ksu_profile_command,
                 "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
                 "reexport-candidate": reexport_candidate,
-                "window-source-check": window_source_check,
+                "window-source-check": window_source_check, "next-only-input-check": next_only_input_check,
                 # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
                 "flutter-select": lambda a: print(json.dumps(select_flutter(a.community_flutter, a.output))),
                 "community-check": lambda a: print(json.dumps(community_release(a.community_manager)))}
