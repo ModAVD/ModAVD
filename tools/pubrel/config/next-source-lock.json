@@ -499,5 +499,34 @@
       "source": "seabios",
       "last_rom_update": "cba36cf3881e907553ba2de38abd5edf7f952de1"
     }
-  }
+  },
+  "supplemental_mirrors": [
+    {
+      "label": "ModAVDFFmpeg v8.0",
+      "release": "https://github.com/ModAVD/ModAVDFFmpeg/releases/tag/v8.0",
+      "files": [
+        "ffmpeg-8.0.tar.xz",
+        "ffmpeg-8.0.tar.xz.asc",
+        "ffmpeg-android-f01277b7.tar.gz",
+        "ffmpeg-devel.asc"
+      ]
+    },
+    {
+      "label": "ModAVD7Zip v24.09",
+      "release": "https://github.com/ModAVD/ModAVD7Zip/releases/tag/v24.09",
+      "files": [
+        "7zip-24.09.tar.gz",
+        "sevenzip-24.09-module.tar.gz"
+      ]
+    },
+    {
+      "label": "ModAVDQemu Next firmware",
+      "release": "https://github.com/ModAVD/ModAVDQemu/releases/tag/next-roms-3d7e5bcd",
+      "files": [
+        "edk2-efirom-20d2e5a1.tar.gz",
+        "ipxe-4bd064de.tar.gz",
+        "seabios-b52ca86e.tar.gz"
+      ]
+    }
+  ]
 }

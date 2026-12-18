@@ -6196,6 +6196,9 @@ class NextSourceClosureChecks(unittest.TestCase):
             "artifacts": {self.digest: {"version": self.version, "goldfish_base": self.base,
                                         "qemu_base": self.base, "qemu_tree": self.tree}},
             "assets": {p.name: record(p) for p in self.src.iterdir()},
+            "supplemental_mirrors": [{"label": "Supplemental source fixture",
+                                      "release": "https://example.invalid/optional-release",
+                                      "files": ["7zip.tar.gz"]}],
             "components": {"sevenzip": dict(self.seven, description="7-Zip fixture"),
                            "x264": {"source_origin": "aosp-archive", "api_build": 148, "source_archive": self.x264.name,
                                     "patch_archive": "x264-aosp-patch.tar", "aosp_build_script": "aosp-build-x264.sh",
@@ -6273,6 +6276,8 @@ class NextSourceClosureChecks(unittest.TestCase):
                     self.assertIn("Own source", text)
                     self.assertNotIn("z" * 64, text)
                     self.assertIn(self.digest, text)
+                    self.assertIn("https://example.invalid/optional-release", text)
+                    self.assertIn("https://example.org/7zip.tar.gz", text)
                     self.assertEqual({p.name for p in dest.iterdir()}, set(self.lock["assets"]) |
                                      {"SOURCES.txt", release.next_sources.LOCK_NAME})
                     # Post-stage byte drift must fail before an archive is written.

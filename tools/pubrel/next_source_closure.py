@@ -152,6 +152,10 @@ def describe(lock, info):
     lines.extend(f"  {name} SHA-256 {record['sha256']} — {record['url']}"
                  + (" (decode Gitiles TEXT/Base64)" if record.get("transport") == "gitiles-base64" else "")
                  for name, record in sorted(lock["assets"].items()))
+    if mirrors := lock.get("supplemental_mirrors"):
+        lines.append("  Optional organization mirrors (same pinned bytes; offline verification never fetches them):")
+        lines.extend(f"    {mirror['label']}: {mirror['release']} ({', '.join(mirror['files'])})"
+                     for mirror in mirrors)
     return "\n".join(lines + [SOURCES_END]) + "\n"
 
 
