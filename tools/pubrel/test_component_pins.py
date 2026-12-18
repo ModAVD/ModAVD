@@ -371,9 +371,9 @@ class Pins(unittest.TestCase):
         fields = release.text_fields("1.0.0", "0.53.0", "37.2.10", changelog)
         announcement = release.render_notes({**fields, **release.SAMPLE_ASSETS})
         self.assertNotIn("## 更新内容", announcement)
-        self.assertIn("从主仓拆出，首个独立版本 v1.0.0", announcement)
-        self.assertIn("**社区 FlutterUI v0.54.0-flutterui.2**", announcement)
-        self.assertIn("split from ModAVD, first standalone release v1.0.0", announcement)
+        self.assertIn("从主仓拆出，首个独立版本 [v1.0.0](", announcement)
+        self.assertIn("**社区 FlutterUI [v0.54.0-flutterui.2](", announcement)
+        self.assertIn("split from ModAVD, first standalone release [v1.0.0](", announcement)
 
     def test_legacy_community_provenance_requires_exact_published_bundle_hash(self):
         evidence = release.load(release.HERE / "config/legacy-component-bundles.json")["v0.54.1"]
@@ -421,8 +421,8 @@ class Pins(unittest.TestCase):
             release.collect_command(args)
         self.assertIn("WARNING: ModAVDLauncher: 暂缓在 v1.7.8", out.getvalue())
         fields = release.text_fields("1.0.0", "0.53.0", "37.2.10", changelog)
-        self.assertIn("暂缓在 v1.7.8", fields["COMPONENT_UPDATES"])
-        self.assertIn("held at v1.7.8", fields["COMPONENT_UPDATES_EN"])
+        self.assertIn("暂缓在 [v1.7.8](", fields["COMPONENT_UPDATES"])
+        self.assertIn("held at [v1.7.8](", fields["COMPONENT_UPDATES_EN"])
         self.assertNotIn("v1.8.0 → v1.7.8", fields["COMPONENT_UPDATES"])
 
     def test_component_only_version_without_fragments_keeps_machine_changes_valid(self):
@@ -434,7 +434,7 @@ class Pins(unittest.TestCase):
         self.assertEqual(entry["changes"], {release.NOTE_CATEGORY: ["本版只有组件更新"]})
         fields = release.text_fields("1.0.0", "0.53.0", "37.2.10", changelog)
         self.assertIn("This release only updates components", fields["CHANGES_EN"])
-        self.assertIn("26.08 → 26.09", fields["COMPONENT_UPDATES"])
+        self.assertIn("26.08 → [26.09](", fields["COMPONENT_UPDATES"])
         self.assertNotIn("本版只有组件更新", fields["COMPONENT_UPDATES"])
         release.checks.check_announcement(release.render_notes({**fields, **release.SAMPLE_ASSETS}))
 
@@ -511,8 +511,8 @@ class Pins(unittest.TestCase):
         text = release.render_notes({**fields, **release.SAMPLE_ASSETS})
         upper, lower = text.split(release.checks.SEPARATOR)
         self.assertIn("## 组件更新", upper)
-        self.assertIn("v1.2.0 → v1.7.8", upper)
-        self.assertIn("新增 v1.0.0", upper)
+        self.assertIn("v1.2.0 → [v1.7.8](", upper)
+        self.assertIn("新增 [v1.0.0](", upper)
         self.assertIn("ModAVDLauncher/releases/tag/v1.7.8", upper)
         self.assertEqual("\n".join(upper.splitlines()[1:]).count(change[0]), 1)
         self.assertEqual(lower.count(change[1]), 1)

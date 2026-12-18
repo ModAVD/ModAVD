@@ -5305,7 +5305,9 @@ def render_release_changes(entry, english=False):
     blocks = []
     for name, update in entry.get("component_updates", {}).items():
         label = COMPONENT_LABELS[name][int(english)]
-        current, previous, status = update["to"], update["from"], update.get("status")
+        previous, status = update["from"], update.get("status")
+        # The bundled version itself links to that component's Release page.
+        current = f"[{update['to']}](https://github.com/ModAVD/{pins.REPOSITORIES[name]}/releases/tag/{update['to']})"
         if status == "split":
             version = (f"split from ModAVD, first standalone release {current}" if english
                        else f"从主仓拆出，首个独立版本 {current}")
@@ -5318,8 +5320,7 @@ def render_release_changes(entry, english=False):
             version = f"{previous} → {current}"
         else:
             version = f"New: {current}" if english else f"新增 {current}"
-        url = f"https://github.com/ModAVD/{pins.REPOSITORIES[name]}/releases/tag/{update['to']}"
-        blocks.append(f"- **{label} {version}** · [Release]({url})")
+        blocks.append(f"- **{label} {version}**")
         for category in checks.CATEGORIES:
             for index in update["items"].get(category, ()):
                 blocks.append(f"  - {get(category)[index]}")
