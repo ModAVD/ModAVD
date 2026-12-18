@@ -6547,12 +6547,19 @@ Invoke-Git $Wt add -- tools/example
         for record in lock["projects"]:
             if "patch_group" in record:
                 (fixture / "patches" / record["patch_group"] / "fixture.txt").write_text("synthetic", encoding="utf-8")
+        previous_tag = "v0.53.0"
+        # The startup guard reads the tools' checkout, before entering the release worktree.
+        release.save(fixture / "tools/pubrel/config/changelog.json", [
+            {"version": previous_tag, "build": "0.53.0", "min_automas": None,
+             "changes": {"修复": ["Previous fixture release"]}},
+        ])
         files = {p.relative_to(fixture).as_posix(): p.read_bytes() for p in fixture.rglob("*") if p.is_file()}
         files[".gitignore"] = b"__pycache__/\n"
         launcher_before=release.git(launcher,"rev-parse","HEAD")
         engine, next_meta = root / "engine.zip", root / "next.json"
         engine.write_bytes(b"unread synthetic engine")
-        next_meta.write_bytes(b"unread synthetic engine manifest")
+        # This major release reuses the already-built Next engine.
+        release.save(next_meta, {"artifact": {"marker": {"version": previous_tag[1:]}}})
         next_src = root / "next-source"
         next_src.mkdir()
         exe = fixture / "tools/pubrel/release-chain.ps1"
@@ -6578,7 +6585,7 @@ Invoke-Git $Wt add -- tools/example
                     candidate["tools/pubrel/release.ps1"] = b"param([string]$Version, [string]$WindowArchive)\n"
                 elif mode in ("stale-new", "stale-resume"):
                     candidate["tools/build/window-source-lock.json"] = json.dumps({**lock, "release_version": "0.53.0"}).encode()
-                self.commit_files(repo, candidate, "v0.53.0")
+                self.commit_files(repo, candidate, previous_tag)
                 self.main_here(repo)
                 before = release.git(repo, "rev-parse", "HEAD")
                 if mode.endswith("resume") and mode != "foreign-resume":
@@ -6596,7 +6603,8 @@ Invoke-Git $Wt add -- tools/example
                         release.git(repo, "update-ref", "refs/remotes/upstream/" + release_branch, "HEAD")
                 repo_before = release.git(repo, "rev-parse", "HEAD")
                 code, out = self.run_script(
-                    root, env, exe, "-Build", "0.53", "-Version", lock["release_version"], "-Repository", str(repo),
+                    root, env, exe, "-Build", "0.53", "-Version", lock["release_version"],
+                    "-MajorReason", "fixture major release", "-Repository", str(repo),
                     "-WorkRoot", str(work), "-ManagerRepo", str(repo), "-ExtrasRepo", str(repo), "-ImeRepo", str(repo),
                     "-KernelsuRepo", str(repo), "-InstallerApk", str(apk), "-InstallerRepo", str(launcher), "-LauncherRepo", str(launcher), "-LauncherApk", str(apk), "-Python", sys.executable,
                     "-NoFetch", "-DryRun", "-Until", "components", "-Sdk", str(root), "-NextSrc", str(next_src),
@@ -7156,8 +7164,9 @@ class WindowOnly(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", required=True, type=Path)
+    parser.add_argument("tests", nargs="*", help="Run the named unittest cases instead of the full suite.")
     args = parser.parse_args()
     WORK = args.work
     if WORK.exists():
         parser.error("--work must be a fresh directory")
-    unittest.main(argv=[sys.argv[0]], verbosity=2)
+    unittest.main(argv=[sys.argv[0], *args.tests], verbosity=2)
