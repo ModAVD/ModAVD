@@ -1466,7 +1466,8 @@ def preflight(args):
         window_input = standalone_window_args(args, data)
         if window_input:
             verified_window_registration(args.baseline, window_input, version, getattr(args, "window_source", None),
-                                         output=args.output)
+                                         output=args.output, repository=getattr(args, "repository", None),
+                                         require_rebuilt=getattr(args, "require_rebuilt_engine", False))
         elif data.get("window_build"):
             check_window_build(data, args.sdk, version, getattr(args, "repository", None))
         else:
@@ -2598,30 +2599,46 @@ def deferred_patch_context(repo, omitted, explicit=()):
     return result
 
 
-def next_reuse_plan(args):
-    """Machine-readable pre-changelog plan from the real ZIP (same checks as assembly)."""
-    repo = Path(args.repository)
-    engine = next_engine_info(args.next_engine, args.next_engine_manifest, args.version,
-                              repo / "patches/series.json", repository=repo,
-                              require_rebuilt=args.require_rebuilt_engine)
-    if "reuse" not in engine:
-        print("{}")
-        return
-    records = published_engine_selection(engine, repo)
+def omitted_by_reuse(repo, commit, prior_records, current_records):
     old = {}
-    for record in records:
+    for record in prior_records:
         old.setdefault(record["repo"], set()).update(patch_identity(blob)
-            for blob in historical_patch_files(repo, engine["reuse"]["commit"], record).values())
-    omitted = {}
-    current = load(repo / "patches/series.json")
+            for blob in historical_patch_files(repo, commit, record).values())
     head = git(repo, "rev-parse", "HEAD")
-    for record in current:
-        if record["dir"].startswith("next/"):
-            for name, blob in historical_patch_files(repo, head, record).items():
-                if patch_identity(blob) not in old.get(record["repo"], ()):
-                    omitted[name] = blob
-    print(json.dumps({"version": engine["version"], **engine["reuse"],
-                      "omitted": deferred_patch_context(repo, omitted, args.hold)}, ensure_ascii=False))
+    return {name: blob for record in current_records
+            for name, blob in historical_patch_files(repo, head, record).items()
+            if patch_identity(blob) not in old.get(record["repo"], ())}
+
+
+def next_reuse_plan(args):
+    """Machine-readable pre-changelog plan from the real archives (same checks as assembly)."""
+    repo = Path(args.repository)
+    current = load(repo / "patches/series.json")
+    omitted, plan = {}, {}
+    if args.next_engine or args.next_engine_manifest:
+        engine = next_engine_info(args.next_engine, args.next_engine_manifest, args.version,
+                                  repo / "patches/series.json", repository=repo,
+                                  require_rebuilt=args.require_rebuilt_engine)
+        if "reuse" in engine:
+            records = published_engine_selection(engine, repo)
+            omitted.update(omitted_by_reuse(repo, engine["reuse"]["commit"], records,
+                                           [r for r in current if r["dir"].startswith("next/")]))
+            plan.update(version=engine["version"], **engine["reuse"])
+    if pair := standalone_window_args(args, {}):
+        window = verified_window_registration(args.baseline, pair, args.version, args.window_source,
+                                              repository=repo, require_rebuilt=args.require_rebuilt_engine)
+        if reuse := window.get("reuse"):
+            old_records = historic_json(repo, reuse["commit"], "patches/series.json")
+            old_dirs = {p["patch_group"] for p in window["lock"]["projects"] if p.get("patch_group")}
+            current_lock = load(repo / "tools/build/window-source-lock.json")
+            current_dirs = {p["patch_group"] for p in current_lock["projects"] if p.get("patch_group")}
+            omitted.update(omitted_by_reuse(repo, reuse["commit"],
+                                           [r for r in old_records if r["dir"] in old_dirs],
+                                           [r for r in current if r["dir"] in current_dirs]))
+            plan["window"] = {"version": window["lock"]["release_version"], **reuse}
+    if plan:
+        plan["omitted"] = deferred_patch_context(repo, omitted, args.hold)
+    print(json.dumps(plan, ensure_ascii=False))
 
 
 def next_engine_series(args):
@@ -2719,21 +2736,34 @@ WINDOW_QT_MODULES = ("qtbase", "qtdeclarative", "qtimageformats", "qtpositioning
                      "qtsvg", "qtwebchannel", "qtwebengine", "qtwebsockets")
 
 
-def window_registration(baseline, version, source):
+def window_registration(baseline, version, source, *, history=None, repository=None):
     """Verify the claimed release and checkout before trusting the official Qt baseline."""
-    base = REPO / "patches/BASE.md"
-    lock, records = window_source.read_lock(WINDOW_SOURCE_LOCK.read_bytes(), WINDOW_MANIFEST.read_bytes(),
-                                           version, base.read_text(encoding="utf-8"))
-    series = load(REPO / "patches/series.json")
+    if history:
+        commit = history["commit"]
+        repo = Path(repository)
+        if git(repo, "rev-parse", f"refs/tags/{history['tag']}^{{commit}}") != commit:
+            raise ValueError("Independent window source release tag changed")
+        read = lambda name: run("git", "-C", repo, "--no-optional-locks", "show", f"{commit}:{name}")
+        base_text = read("patches/BASE.md").decode("utf-8-sig")
+        lock_raw, manifest = read("tools/build/window-source-lock.json"), read("manifests/window.xml")
+        series = historic_json(repo, commit, "patches/series.json")
+    else:
+        repo = Path(repository) if repository else REPO
+        base_text = (repo / "patches/BASE.md").read_text(encoding="utf-8")
+        lock_raw, manifest = (WINDOW_SOURCE_LOCK.read_bytes(), WINDOW_MANIFEST.read_bytes())
+        series = load(repo / "patches/series.json")
+    lock, records = window_source.read_lock(lock_raw, manifest, version, base_text)
     window_source.check_reused_groups(records, series, version)
     for path in window_source.PATCH_ROOTS:
         record = records[path]
         group = record["patch_group"]
         matched = [entry for entry in series if entry["dir"] == group]
         if (len(matched) != 1 or matched[0].get("repo") != path or matched[0].get("tree") != record["tree"]
-                or not (REPO / "patches" / group).is_dir()):
+                or (not history and not (repo / "patches" / group).is_dir())):
             raise ValueError(f"Independent window patch/source registration differs: {path} ({group}); "
                              f"see {window_source.LOCK_GUIDE}")
+        if history:
+            historical_patch_files(repo, history["commit"], matched[0])
     if not baseline:
         raise ValueError("Independent window needs the registered Qt source baseline (--baseline)")
     baseline = Path(baseline)
@@ -2751,13 +2781,49 @@ def window_registration(baseline, version, source):
             raise ValueError(f"Independent window Qt source is missing or differs from the registered hash: {name}")
         qt[name] = want
     window_source.verify_objects(source, lock, records)
-    return {"lock": lock, "qt_6_5_3": qt}
+    registration = {"lock": lock, "qt_6_5_3": qt}
+    if history:
+        registration["reuse"] = history
+    return registration
 
 
-def verified_window_registration(baseline, pair, version, source, *, output=None):
+def verified_window_registration(baseline, pair, version, source, *, output=None, repository=None,
+                                 require_rebuilt=False):
+    if not version:
+        raise ValueError(f"Independent window requires an explicit numeric release version (--version); {window_source.LOCK_GUIDE}")
     window_source.check_output_inputs(output, *pair, source)
-    registration = window_registration(baseline, version, source)
-    checked_window_archive(*pair, version, registration=registration)
+    desc = json.loads(Path(pair[1]).read_text("utf-8-sig"), object_pairs_hook=checks.strict_json_pairs)
+    built = desc.get("version") if isinstance(desc, dict) else None
+    if not isinstance(built, str) or not COMPONENT_VERSION_RE.fullmatch(built):
+        raise ValueError("Invalid independent window manifest version")
+    prior = checks.version_key("v" + built)
+    current = checks.version_key("v" + version)
+    if prior == current:
+        registration = window_registration(baseline, version, source)
+    else:
+        if prior > current or require_rebuilt:
+            raise ValueError(f"Independent window manifest version {built} needs a rebuild for {version}")
+        repo = Path(repository or REPO)
+        try:
+            ordered = sorted(release_tags(repo).items(), key=lambda item: item[1][0], reverse=True)
+        except RuntimeError as err:
+            raise ValueError(f"Independent window source lock is for release {built}; no matching release tag for {version}") from err
+        for tag, (key, commit) in ordered:
+            if not prior <= key < current:
+                continue
+            try:
+                lock = historic_json(repo, commit, "tools/build/window-source-lock.json")
+            except (RuntimeError, ValueError):
+                continue
+            qemu = [p for p in lock.get("projects", []) if p.get("path") == window_source.QEMU]
+            if (lock.get("release_version") == built and len(qemu) == 1 and
+                    qemu[0].get("commit") == desc.get("source", {}).get("commit")):
+                registration = window_registration(baseline, built, source,
+                                                   history={"tag": tag, "commit": commit}, repository=repo)
+                break
+        else:
+            raise ValueError(f"Independent window source lock is for release {built}; no matching published lock; rebuild for {version}")
+    checked_window_archive(*pair, built, registration=registration)
     return registration
 
 
@@ -2765,7 +2831,8 @@ def window_source_check(args):
     if not args.window_archive or not args.window_manifest:
         raise ValueError("--window-archive and --window-manifest go together")
     verified_window_registration(args.baseline, (args.window_archive, args.window_manifest), args.version,
-                                 args.window_source, output=args.output)
+                                 args.window_source, output=args.output, repository=getattr(args, "repository", None),
+                                 require_rebuilt=getattr(args, "require_rebuilt_engine", False))
     print("registered")
 
 
@@ -2950,8 +3017,10 @@ def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, se
                                                dest / "sdk/emulator", series_path, repository=repository,
                                                require_rebuilt=require_rebuilt)
     if window_input:
+        if window_registration.get("reuse"):
+            meta["window_reuse"] = {"version": window_registration["lock"]["release_version"], **window_registration["reuse"]}
         meta["window"], meta["window_runtime"] = place_window_archive(
-            *window_input, version, dest / "sdk/emulator", registration=window_registration)
+            *window_input, meta.get("window_reuse", {}).get("version", version), dest / "sdk/emulator", registration=window_registration)
     return removed, meta
 
 
@@ -3024,7 +3093,9 @@ def next_only_source_registration(args, version=None):
         if getattr(args, "output", None) and inside(value, [args.output]):
             raise ValueError(f"--{key.replace('_', '-')} must be outside the output directory")
     return verified_window_registration(args.baseline, (args.window_archive, args.window_manifest),
-                                        version or explicit_version, source, output=getattr(args, "output", None))
+                                        version or explicit_version, source, output=getattr(args, "output", None),
+                                        repository=getattr(args, "repository", None),
+                                        require_rebuilt=getattr(args, "require_rebuilt_engine", False))
 
 
 def next_only_input_check(args):
@@ -3111,13 +3182,17 @@ def place_next_only_sdk(args, dest, version, registration, data):
     engine = place_next_engine(args.next_engine, args.next_engine_manifest, version, emulator, series,
                                repository=args.repository,
                                require_rebuilt=getattr(args, "require_rebuilt_engine", False))
-    window, runtime = place_window_archive(args.window_archive, args.window_manifest, version, emulator,
+    window_version = registration["lock"]["release_version"] if "reuse" in registration else version
+    window, runtime = place_window_archive(args.window_archive, args.window_manifest, window_version, emulator,
                                            registration=registration)
     entries = {checks.SDK_EMULATOR + p.relative_to(emulator).as_posix(): {"size": p.stat().st_size}
                for p in emulator.rglob("*") if p.is_file()}
     checks.check_next_only({**data, "version": "v" + version, "platform": PLATFORM,
                             "engine_next": engine, "window": window}, entries)
-    return {"engine_next": engine, "window": window, "window_runtime": runtime, "window_sources": registration}
+    result = {"engine_next": engine, "window": window, "window_runtime": runtime, "window_sources": registration}
+    if "reuse" in registration:
+        result["window_reuse"] = {"version": window_version, **registration["reuse"]}
+    return result
 
 
 def owned(args, create=False):
@@ -3325,7 +3400,9 @@ def assemble(args):
     else:
         window_input = standalone_window_args(args, data)
         registration = (verified_window_registration(args.baseline, window_input, version,
-                                                     getattr(args, "window_source", None), output=out)
+                                                     getattr(args, "window_source", None), output=out,
+                                                     repository=getattr(args, "repository", None),
+                                                     require_rebuilt=getattr(args, "require_rebuilt_engine", False))
                         if window_input else None)
         if registration is not None:
             require_window_manager(own)
@@ -3775,7 +3852,7 @@ def write_manifest(tree, data):
     manifest = {"schema": 1, "version": "v" + data["version"], "build": build_number(data["build"]),
                 "upstream": data["upstream"], "platform": PLATFORM, "min_automas": data["min_automas"], "files": files}
     # Optional groups: absent from a package that does not carry them, so its manifest is as before.
-    for key in ("engine_next", "window", "components"):
+    for key in ("engine_next", "window", "window_reuse", "components"):
         if data.get(key):
             manifest[key] = data[key]
     if data.get("next_only"):
@@ -4546,21 +4623,29 @@ def registered_incoming_groups(snapshot, repo, next_only):
             selected.update(g["dir"] for g in series)
     if next_only or window is not None:
         lock = window["lock"]
-        version = snapshot["version"]
+        history = window.get("reuse")
+        version = lock["release_version"] if history else snapshot["version"]
         window_source.check_version(lock, version)
+        if history and git(repo, "rev-parse", f"refs/tags/{history['tag']}^{{commit}}") != history["commit"]:
+            raise ValueError("Independent window source release tag changed")
+        window_records = historic_json(repo, history["commit"], "patches/series.json") if history else records
         projects = [p for p in lock["projects"] if p["path"] in window_source.PATCH_ROOTS]
         if (len(projects) != len(window_source.PATCH_ROOTS)
                 or {p["path"] for p in projects} != window_source.PATCH_ROOTS.keys()):
             raise ValueError("Incoming: incomplete independent window patch registration")
-        base_text = (repo / "patches/BASE.md").read_text(encoding="utf-8-sig")
-        window_source.check_reused_groups({p["path"]: p for p in projects}, records, version)
+        base_text = (git(repo, "show", f"{history['commit']}:patches/BASE.md") if history else
+                     (repo / "patches/BASE.md").read_text(encoding="utf-8-sig"))
+        window_source.check_reused_groups({p["path"]: p for p in projects}, window_records, version)
         for p in projects:
             window_source.check_patch_group(p, p["path"], version, base_text)
             group = p["patch_group"]
-            chosen = [r for r in records if r["dir"] == group]
+            chosen = [r for r in window_records if r["dir"] == group]
             if len(chosen) != 1 or chosen[0]["repo"] != p["path"] or chosen[0]["tree"] != p["tree"]:
                 raise ValueError(f"Incoming: window group {group} differs from the release checkout")
-            selected.add(group)
+            if history:
+                reused_rows.append(dict(chosen[0], source_commit=history["commit"]))
+            else:
+                selected.add(group)
     active = [r for r in records if r["dir"] in selected] + reused_rows
     # Only Next-only omits Classic as a package role. On the dual route a missing Classic topic still fails unless
     # explicitly held, even when that patch was found in an older, non-exported Classic series.
@@ -4754,7 +4839,8 @@ def next_only_incoming_plan(args):
     engine = next_engine_info(args.next_engine, args.next_engine_manifest, args.version, repo / "patches/series.json",
                               repository=repo, require_rebuilt=getattr(args, "require_rebuilt_engine", False))
     window = verified_window_registration(args.baseline, (args.window_archive, args.window_manifest),
-                                          args.version, args.window_source)
+                                          args.version, args.window_source, repository=repo,
+                                          require_rebuilt=getattr(args, "require_rebuilt_engine", False))
     snapshot = {"next_only": True, "engine_next": engine, "version": args.version, "window_sources": window}
     exported, classic = incoming_groups(snapshot, repo, True)
     planned, _ = incoming_plan(repo, exported, classic, set(args.keep_incoming or []), snapshot)
@@ -4852,8 +4938,7 @@ def copy_next_shared_sources(archive, dest):
 
 def next_only_sources(out, dest, data, args):
     registration = data.get("window_sources")
-    if not registration or window_registration(
-            args.baseline, data["version"], getattr(args, "window_source", None)) != registration:
+    if not registration:
         raise ValueError("Independent window source registration is absent or changed; cannot bundle Next-only sources")
     disk_budget(dest, args.min_free_gb)
     summary = copy_next_shared_sources(args.next_shared_sources, dest)
@@ -4882,6 +4967,8 @@ def next_only_sources(out, dest, data, args):
         text += (f"\nCommunity manager (unofficial): {flutter['repo']} {flutter['tag']} (AGPL-3.0-or-later); "
                  f"source: https://github.com/{flutter['repo']}/tree/{flutter['tag']}.\n"
                  f"{flutter['zip']} SHA-256 {flutter['zip_sha256']}; no community CLI.\n")
+    if data.get("window_reuse"):
+        stage_reused_window_patches(dest, Path(data["own"]["modavd"]["repo"]), data["window_sources"], summary)
     (dest / "SOURCES.txt").write_text(text, encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Next-only sources: {len(summary)} verified shared and current sources; no Classic build export")
@@ -4893,7 +4980,9 @@ def sources(args):
     baseline = Path(args.baseline)
     runtime, window = data.get("window_runtime"), data.get("window_sources")
     if bool(runtime) != bool(window) or (window and window != window_registration(
-            baseline, data["version"], getattr(args, "window_source", None))):
+            baseline, window["lock"]["release_version"] if window.get("reuse") else data["version"],
+            getattr(args, "window_source", None),
+            **({"history": window["reuse"], "repository": data["own"]["modavd"]["repo"]} if window.get("reuse") else {}))):
         raise ValueError("Independent window source registration differs from the assembled package")
     dest = out / "source"
     dest.mkdir()
@@ -5006,6 +5095,20 @@ def sources(args):
     print(f"Source assets: reused {sum(s['action']=='reused' for s in summary)}, archived {sum(s['action']=='archived' for s in summary)}")
 
 
+def stage_reused_window_patches(dest, repo, window, summary):
+    history = window["reuse"]
+    records = historic_json(repo, history["commit"], "patches/series.json")
+    selected = {p["patch_group"] for p in window["lock"]["projects"] if p.get("patch_group")}
+    records = [r for r in records if r["dir"] in selected]
+    archive = dest / "reused-window-patches.zip"
+    with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as z:
+        for record in records:
+            for name, blob in historical_patch_files(repo, history["commit"], record).items():
+                z.writestr(zipfile.ZipInfo(name), blob, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr(zipfile.ZipInfo("patches/series.json"), json.dumps(records, ensure_ascii=False, indent=2) + "\n")
+    summary.append({"file": archive.name, "action": "reused", "sha256": sha(archive)})
+
+
 def window_sources_text(window):
     lock = window["lock"]
     def replay_line(p):
@@ -5014,7 +5117,10 @@ def window_sources_text(window):
     replay = "\n".join(replay_line(p) for p in lock["projects"] if "patch_group" in p)
     count = len(lock["projects"])
     qt = "\n".join(f"  {digest}  {name}" for name, digest in window["qt_6_5_3"].items())
+    reused = (f"  Reused {lock['release_version']} window; archived patches from {window['reuse']['tag']} "
+              "are in reused-window-patches.zip.\n" if window.get("reuse") else "")
     return ("\n独立窗口 / Independent Fishtank window (sdk/emulator/window/)\n"
+            f"{reused}"
             f"  Release lock: {lock['release_version']}; window-source-lock.json lists {count} public project URLs and commits.\n"
             f"  ModAVD public manifests/window.xml @ {lock['manifest_commit']}; SHA-256 {lock['manifest_sha256']} (LF).\n"
             "  Patched public sources (patches and original licences: patches/BASE.md in the ModAVD repository):\n"
@@ -5348,7 +5454,7 @@ def render_release_changes(entry, english=False):
     return (render_changes_en(product) if english else render_changes(product)), ""
 
 
-def render_components(version, number, own, english=False, engine=None):
+def render_components(version, number, own, english=False, engine=None, window_reuse=None):
     """The announcement's component line: the emulator build and what `own` (the snapshot's) ships, each marked when
     it is new in this version. A component is new when it carries this version's number (a component repackaged for
     a release takes that release's version) or was not tagged yet when packaged; the emulator when this is 0.<N>.0.
@@ -5365,6 +5471,9 @@ def render_components(version, number, own, english=False, engine=None):
                          f"新引擎沿用 {engine['version']} 成品")
         else:
             parts.append(f"{'new engine' if english else '新引擎'} {engine['version']}")
+    if window_reuse:
+        parts.append(f"window reuses the {window_reuse['version']} build" if english else
+                     f"窗口沿用 {window_reuse['version']} 成品")
     for key, name in COMPONENT_NAMES:
         part = (own or {}).get(key)
         if part:
@@ -5380,7 +5489,7 @@ def render_components(version, number, own, english=False, engine=None):
 SAMPLE_OWN = {key: {"version": "0.999.999", "tagged": False} for key, _ in COMPONENT_NAMES}
 
 
-def text_fields(version, number, upstream, changelog, own=None, engine=None, *, log=None):
+def text_fields(version, number, upstream, changelog, own=None, engine=None, *, log=None, window_reuse=None):
     """The template fields that come from changelog.json and the shipped components (everything but the asset rows).
     With `engine` (the checked new engine info), the component line names it and ENGINE_NEXT says what it is based
     on; without it ENGINE_NEXT is empty, so the notes are exactly as before."""
@@ -5398,8 +5507,8 @@ def text_fields(version, number, upstream, changelog, own=None, engine=None, *, 
         line = checks.machine_line(machine)
         if len(line) <= checks.MAX_MACHINE_CHARS:
             break
-    components = render_components(version, number, own, engine=engine)
-    components_en = render_components(version, number, own, english=True, engine=engine)
+    components = render_components(version, number, own, engine=engine, window_reuse=window_reuse)
+    components_en = render_components(version, number, own, english=True, engine=engine, window_reuse=window_reuse)
     engine_text = engine_text_en = ""
     if engine:
         baseline = next_baseline(engine)
@@ -5486,7 +5595,7 @@ def notes(args):
     def row(p):
         return f"| `{p.name}` | {p.stat().st_size:,} 字节 | `{sha(p)}` |"
     fields = {**text_fields(version, number, data["upstream"], args.changelog, data.get("own"), data.get("engine_next"),
-                            log=log),
+                            log=log, window_reuse=data.get("window_reuse")),
               "MAIN_ROW": row(main), "BUNDLE_ROW": row(archive),
               "SOURCE_COUNT": str(len(assets)), "SOURCE_BYTES": f"{sum(p.stat().st_size for p in assets):,}"}
     text = render_notes(fields)
@@ -5717,6 +5826,8 @@ def release_sources(args):
     summary.append({"file": lock_path.name, "action": "registered-next-source", "sha256": sha(lock_path)})
     if reused := archive_reused_engine_sources(out, dest, Path(data["own"]["modavd"]["repo"])):
         summary.append(reused)
+    if data.get("window_reuse"):
+        stage_reused_window_patches(dest, Path(data["own"]["modavd"]["repo"]), data["window_sources"], summary)
     save(summary_path, summary)
     sources_txt = dest / "SOURCES.txt"
     text = next_sources.replace_description(sources_txt.read_text(encoding="utf-8-sig"), lock, engine)

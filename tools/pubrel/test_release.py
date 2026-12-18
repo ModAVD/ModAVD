@@ -2109,6 +2109,112 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inventory changed"):
             release.check_inventory({"emulator.exe", "other.exe"}, {"emulator.exe"}, {})
 
+    def test_reused_next_selects_historical_tree_and_defers_only_unshipped_patch(self):
+        def patch(label):
+            return (f"From: Example <example@example.invalid>\nSubject: [PATCH] {label}\n\n"
+                    f"---\ndiff --git a/test b/test\n--- a/test\n+++ b/test\n@@ -1 +1 @@\n-a\n+{label}\n").encode()
+
+        root = self.folder()
+        release.git(root, "init", "-q")
+        release.git(root, "config", "user.name", "Fixture")
+        release.git(root, "config", "user.email", "fixture@example.invalid")
+        gold = {"dir": "next/goldfish/42", "repo": "hardware/generic/goldfish", "base": "a" * 40,
+                "head": "b" * 40, "count": 1, "tree": "c" * 40}
+        qemu = {"dir": "next/qemu/42", "repo": "third_party/qemu", "base": "1" * 40,
+                "head": "2" * 40, "count": 2, "tree": "3" * 40}
+        record_path = root / "patches/series.json"
+        for record in (gold, qemu):
+            folder = root / "patches" / record["dir"]
+            folder.mkdir(parents=True)
+            for n in range(1, record["count"] + 1):
+                (folder / f"{n:04d}.patch").write_bytes(patch(folder.parent.name + str(n)))
+        release.save(record_path, [gold, qemu])
+        upstream = [{"name": "qemu", "path": qemu["repo"], "commit": qemu["base"]},
+                    {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "4" * 40}]
+        groups = [dict(g, replayed=True, head="8" * 40) for g in release.next_series(record_path)]
+        archive, manifest = self.engine_artifact(root, groups=groups, upstream=upstream)
+        base = self.next_engine_base(root)
+        same = release.next_engine_info(archive, manifest, "0.50.0", record_path, base, repository=root)
+        self.assertNotIn("reuse", same)
+        lines = base.read_text("utf-8").splitlines()
+        release.merge_next_engine_version(lines, same, "0.50.0")
+        base.write_text("\n".join(lines), encoding="utf-8")
+        (root / "patches/BASE.md").write_text(base.read_text("utf-8"), encoding="utf-8")
+        release.git(root, "add", "patches")
+        release.git(root, "commit", "-qm", "published historical sources")
+        release.git(root, "tag", "v0.50.0")
+        previous = release.git(root, "rev-parse", "HEAD")
+        extra = root / "patches" / qemu["dir"] / "0003.patch"
+        extra.write_bytes(patch("new"))
+        changes = root / "changelog.d"
+        changes.mkdir()
+        (changes / "718-deferred.fix.md").write_text("变更\nDeferred fix\n", encoding="utf-8")
+        future = dict(qemu, count=3, tree="9" * 40)
+        release.save(record_path, [gold, future])
+        release.git(root, "add", "patches", "changelog.d")
+        release.git(root, "commit", "-qm", "Defer unseen patch (#727)", "-m", "Refs ModAVD/ModAVD#718")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            release.next_engine_info(archive, manifest, "0.50.0", record_path, base, repository=root)
+        with self.assertRaisesRegex(ValueError, "require-rebuilt-engine"):
+            release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root, require_rebuilt=True)
+        reused = release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root)
+        self.assertEqual(reused["reuse"], {"tag":"v0.50.0", "commit":previous})
+        self.assertIn("新引擎沿用 0.50.0 成品", release.render_components("0.50.1", 50, {}, engine=reused))
+        self.assertIn("next-v0.50.0", release.engine_next_sources_text(reused, "0.50.1"))
+        out = root / "out"
+        src = out / "source"
+        src.mkdir(parents=True)
+        release.save(out / "snapshot.json", {"engine_next": reused})
+        release.archive_reused_engine_sources(out, src, root)
+        with zipfile.ZipFile(src / "reused-next-patches.zip") as z:
+            self.assertNotIn(extra.relative_to(root).as_posix(), z.namelist())
+            rows = json.loads(z.read("patches/series.json"))
+            self.assertEqual([(r["repo"], r["count"], r["tree"]) for r in rows],
+                             [(gold["repo"], 1, gold["tree"]), (qemu["repo"], 2, qemu["tree"])])
+        with mock.patch("builtins.print") as printed:
+            release.next_reuse_plan(SimpleNamespace(repository=root, version="0.50.1", next_engine=archive,
+                next_engine_manifest=manifest, require_rebuilt_engine=False, hold=[]))
+        plan = json.loads(printed.call_args.args[0])
+        self.assertEqual(plan["omitted"], [{"path": extra.relative_to(root).as_posix(), "pr": 727,
+                                          "issues": [718], "fragments": ["718-deferred.fix.md"]}])
+        release.git(root, "tag", "-d", "v0.50.0")
+        with self.assertRaisesRegex(ValueError, "no earlier released tag"):
+            release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root)
+
+    def test_independent_window_older_archive_needs_matching_historical_lock(self):
+        root = self.folder()
+        archive, descriptor, _ = self.standalone_window_fixture(root)
+        old = _window_test_registration()
+        tag, commit = "v0.50.0", "a" * 40
+        earlier = {"tag": tag, "commit": commit}
+        with mock.patch.object(release, "release_tags", return_value={tag: ((0, 50, 0), commit)}), \
+                mock.patch.object(release, "historic_json", return_value=old["lock"]), \
+                mock.patch.object(release, "window_registration", return_value={**old, "reuse": earlier}) as auth:
+            reused = release.verified_window_registration(root, (archive, descriptor), "0.50.1", root,
+                                                         repository=root)
+            auth.assert_called_once_with(root, "0.50.0", root, history=earlier, repository=root)
+            self.assertEqual(reused["reuse"], earlier)
+            self.assertIn("窗口沿用 0.50.0 成品",
+                          release.render_components("0.50.1", 50, {}, window_reuse={"version":"0.50.0", **earlier}))
+            with self.assertRaisesRegex(ValueError, "needs a rebuild"):
+                release.verified_window_registration(root, (archive, descriptor), "0.50.1", root,
+                                                     repository=root, require_rebuilt=True)
+        with mock.patch.object(release, "release_tags", return_value={}):
+            with self.assertRaisesRegex(ValueError, "no matching published lock"):
+                release.verified_window_registration(root, (archive, descriptor), "0.50.1", root, repository=root)
+
+    def test_community_notice_preflight_checks_dynamic_supplements_and_bad_files(self):
+        own = {"launcher": {"filename": "test.apk"}, "community": {"tag": "public"},
+               "community_flutter": {"files": {"unlisted.exe": "test"}}}
+        files = [p for p in release.component_package_files(own)
+                 if not p.startswith(("sdk/", "LICENSES/")) and p not in (release.COMMUNITY_EXE, "unlisted.exe")]
+        base = "\n".join("(package root) " + f for f in files)
+        with mock.patch.object(release, "flutter_notices", return_value=("(package root) unlisted.exe\n", "")):
+            release.check_component_notice_preflight(base, own)
+        with mock.patch.object(release, "flutter_notices", return_value=("(package root) unlisted.exe.bak\n", "")):
+            with self.assertRaisesRegex(ValueError, "unlisted.exe"):
+                release.check_component_notice_preflight(base, own)
+
     def test_new_engine_zip_is_checked_and_extracted(self):
         root = self.folder()
         archive, manifest = self.engine_artifact(root)

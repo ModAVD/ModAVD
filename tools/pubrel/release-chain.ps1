@@ -90,6 +90,8 @@ function Confirm-WindowRegistration([string]$ToolPath, [string]$OutputPath) {
             '--next-shared-runtime', $NextSharedRuntime, '--next-shared-sources', $NextSharedSources)
     }
     if ($WindowBaseline) { $sourceArgs += @('--baseline', $WindowBaseline) }
+    $sourceArgs += @('--repository', (Split-Path (Split-Path (Split-Path $ToolPath -Parent) -Parent) -Parent))
+    if ($RequireRebuiltEngine) { $sourceArgs += '--require-rebuilt-engine' }
     if ($OutputPath) { $sourceArgs += @('--output', $OutputPath) }
     $registration = (& $Python -B -I -X utf8 $ToolPath @sourceArgs 2>&1) -join [Environment]::NewLine
     if ($LASTEXITCODE -or $registration.Trim() -cne $expected) {
@@ -657,7 +659,7 @@ function Get-PackageFingerprint {
     # 新引擎是可选的：带没带，以及成品和清单各自的哈希，都进指纹（路径在预检里核过，不会把「没给」和「给了一个不存在的」算成一样）
     $in['next-engine'] = [bool]$NextEngine
     if ($RequireRebuiltEngine) { $in['require-rebuilt-engine'] = $true }
-    if ($script:EngineReusePlan.version) { $in['engine-reuse'] = $script:EngineReusePlan | ConvertTo-Json -Compress -Depth 12 }
+    if ($script:EngineReusePlan.version -or $script:EngineReusePlan.window) { $in['engine-reuse'] = $script:EngineReusePlan | ConvertTo-Json -Compress -Depth 12 }
     $in['file:NextEngine'] = if ($NextEngine) { Sha $NextEngine } else { '' }
     $in['file:NextEngineManifest'] = if ($NextEngineManifest) { Sha $NextEngineManifest } else { '' }
     if ($WindowArchive) {
@@ -1393,7 +1395,7 @@ function Find-Issues([object[]]$sources) {
     # gh 给的号是 Int64，$override 的键是 Int32：ContainsKey 按类型比，先都转成 [int]
     foreach ($n in @($nums | ForEach-Object { [int]$_ } | Sort-Object -Unique)) {
         if (@($deferred | Where-Object { $n -in $_.issues }).Count) {
-            $reason = "补丁没进这一版的引擎（沿用 $($script:EngineReusePlan.version) 成品），保留到重编后。"
+            $reason = '补丁没进这一版的引擎或窗口（沿用成品），保留到重编后。'
             $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
             Note "#$n（hold）：$reason"; continue
         }
@@ -1437,7 +1439,7 @@ function Find-Issues([object[]]$sources) {
             Note "#$n（hold）：$reason"; continue
         }
         if ($unshippedEngine) {
-            $reason = "补丁没进这一版的引擎（$($unshippedEngine -join '、')；沿用 $($script:EngineReusePlan.version) 成品）。"
+            $reason = "补丁没进这一版的引擎或窗口（$($unshippedEngine -join '、')；沿用成品）。"
             $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
             Note "#$n（hold）：$reason"; continue
         }
@@ -1583,6 +1585,9 @@ function Get-EngineSummaryLine($engine) {
     $source = if ($qemu) { "基线 ``$qemuCommit``（$($qemu.dir)，回放后的树 ``$($qemu.tree)``）" } else { "``$qemuCommit``" }
     $versionText = if ($engine.reuse) { "新引擎沿用 $($engine.version) 成品（源码 $($engine.reuse.tag)）" } else { "新引擎 $($engine.version)" }
     @("$versionText（成品 SHA-256 ``$($engine.artifact.sha256)``）：QEMU 11 $source，gfxstream ``$gfxCommit``。")
+    if ($script:EngineReusePlan.window) {
+        "独立窗口沿用 $($script:EngineReusePlan.window.version) 成品（源码锁来自 $($script:EngineReusePlan.window.tag)）。"
+    }
     foreach ($omission in @($script:EngineReusePlan.omitted | Where-Object { $_ })) {
         "- 这一版没带（沿用成品）：``$($omission.path)``$(if ($omission.pr) { ' (ModAVD#' + $omission.pr + ')' })。"
     }
@@ -1761,19 +1766,26 @@ try {
     Initialize-ReleaseComponents $wtTool
     $ComponentSelectionSha = Sha $ComponentSelection
     $script:EngineReusePlan = $null
-    if ($NextEngine) {
-        $reuseArgs = @('next-reuse-plan', '--repository', $Wt, '--version', $Version,
-            '--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest)
+    if ($NextEngine -or $WindowArchive) {
+        $reuseArgs = @('next-reuse-plan', '--repository', $Wt, '--version', $Version)
+        if ($NextEngine) { $reuseArgs += @('--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest) }
+        if ($WindowArchive) {
+            $reuseArgs += @('--window-archive', $WindowArchive, '--window-manifest', $WindowManifest,
+                '--window-source', $WindowSource, '--baseline', $WindowBaseline)
+        }
         if ($RequireRebuiltEngine) { $reuseArgs += '--require-rebuilt-engine' }
         $reuseArgs += @($Hold | ForEach-Object { "--hold=$_" })
         $reuseJson = (& $Python -B -I -X utf8 $wtTool @reuseArgs) -join "`n"
-        if ($LASTEXITCODE) { Stop-Chain '新引擎成品或沿用计划未通过核对（详见上面的错误输出）。' }
+        if ($LASTEXITCODE) { Stop-Chain '新引擎、窗口或沿用计划未通过核对（详见上面的错误输出）。' }
         $script:EngineReusePlan = $reuseJson | ConvertFrom-Json
         if ($script:EngineReusePlan.version) {
             Ok "新引擎沿用 $($script:EngineReusePlan.version) 成品；补丁来自 $($script:EngineReusePlan.tag)"
-            foreach ($omission in @($script:EngineReusePlan.omitted | Where-Object { $_ })) {
-                Note "这一版没带（沿用成品）：$($omission.path)"
-            }
+        }
+        if ($script:EngineReusePlan.window) {
+            Ok "独立窗口沿用 $($script:EngineReusePlan.window.version) 成品；补丁来自 $($script:EngineReusePlan.window.tag)"
+        }
+        foreach ($omission in @($script:EngineReusePlan.omitted | Where-Object { $_ })) {
+            Note "这一版没带（沿用成品）：$($omission.path)"
         }
     }
     if ($NextOnly) { $KeepIncoming = @(Resolve-NextOnlyIncomingHolds $KeepIncoming) }

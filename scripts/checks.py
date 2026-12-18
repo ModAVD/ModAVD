@@ -432,6 +432,8 @@ def check_standalone_window(tree, data, files):
     window = data.get("window") or {}
     standalone = {name: record for name, record in files.items() if name.lower().startswith(WINDOW_PREFIX)}
     if not standalone and window.get("file") != WINDOW_PATH:
+        if "window_reuse" in data:
+            raise ValueError("Window reuse metadata is only valid for an independent window")
         return  # old layout or no optional window
     if data["platform"] != "win-x64" or window.get("file") != WINDOW_PATH or not data.get("engine_next"):
         raise ValueError("Independent window needs explicit Windows manifest and Next engine")
@@ -445,7 +447,24 @@ def check_standalone_window(tree, data, files):
     if manifest not in standalone:
         raise ValueError("Missing embedded standalone window manifest")
     descriptor = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=strict_json_pairs)
-    expected = check_window_descriptor(descriptor, data["version"].removeprefix("v"))
+    version = data["version"].removeprefix("v")
+    if reuse := data.get("window_reuse"):
+        if (not isinstance(reuse, dict) or set(reuse) != {"version", "tag", "commit"} or
+                not isinstance(reuse["commit"], str) or not re.fullmatch(r"[a-f0-9]{40}", reuse["commit"]) or
+                not isinstance(reuse["version"], str) or not isinstance(reuse["tag"], str) or
+                not WINDOW_NEXT_MIN_BUILD <= version_key("v" + reuse["version"]) <= version_key(reuse["tag"]) < version_key(data["version"])):
+            raise ValueError("Independent window reuse provenance is invalid")
+        lock_path = WINDOW_PREFIX + "LICENSES/window-source-lock.json"
+        if lock_path not in standalone:
+            raise ValueError("Reused independent window is missing its embedded source lock")
+        lock = json.loads((tree / lock_path).read_text(encoding="utf-8-sig"), object_pairs_hook=strict_json_pairs)
+        projects = lock.get("projects", []) if isinstance(lock, dict) else []
+        qemu = [p for p in projects if isinstance(p, dict) and p.get("path") == "external/qemu"]
+        if (not isinstance(lock, dict) or lock.get("release_version") != reuse["version"] or len(qemu) != 1
+                or qemu[0].get("commit") != descriptor.get("source", {}).get("commit")):
+            raise ValueError("Reused independent window source lock disagrees with runtime descriptor")
+        version = reuse["version"]
+    expected = check_window_descriptor(descriptor, version)
     if standalone != {**{WINDOW_PREFIX + n: r for n, r in expected.items()}, manifest: standalone[manifest]}:
         raise ValueError("Independent window package contents differ from its verified runtime manifest")
     for name in expected:
@@ -555,7 +574,7 @@ def check_manifest(tree):
     fields = {"schema", "version", "build", "upstream", "platform", "min_automas", "files"}
     # Optional groups: a package that carries neither the new engine nor the window program has none
     # of these, and its manifest is exactly schema 1 as before.
-    optional = {"engine_next", "window", "components"}
+    optional = {"engine_next", "window", "window_reuse", "components"}
     if data.get("schema") != 1 or not fields <= set(data) or set(data) - fields - optional - set(UPDATER_FIELDS):
         raise ValueError("Manifest fields differ from schema 1")
     for key in optional & set(data):
