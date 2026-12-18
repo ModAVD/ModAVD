@@ -574,7 +574,7 @@ function Get-PackageFingerprint {
     if ($MajorReason) { $in['major_reason'] = $MajorReason }
     $in['keep-incoming'] = $KeepIncoming -join ','
     $in['modavd:package'] = "$(Try-Git $Wt rev-parse HEAD:package)".Trim()
-    foreach ($p in 'scripts', 'tools/pubrel', 'tools/local.ps1', 'tools/build') {
+    foreach ($p in 'scripts', 'tools/pubrel', 'tools/local.ps1') {
         $in["modavd:$p"] = "$(Try-Git $ToolRoot rev-parse "HEAD:$p")".Trim()
     }
     if ($Changelog) { $in['changelog'] = Sha $Changelog }
@@ -598,6 +598,9 @@ function Get-PackageFingerprint {
     if ($WindowArchive) {
         $in['file:WindowArchive'] = Sha $WindowArchive
         $in['file:WindowManifest'] = Sha $WindowManifest
+        foreach ($p in 'tools/build/window-source-lock.json', 'tools/build/window-runtime-files.txt') {
+            $in["modavd:$p"] = "$(Try-Git $ToolRoot rev-parse "HEAD:$p")".Trim()
+        }
         foreach ($p in 'manifests/window.xml', 'patches/series.json', 'patches/BASE.md') {
             $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim()
         }
@@ -1677,9 +1680,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
 }
 
 try {
-    # ================= 0. 预检（不是阶段，每次都跑，-DryRun 也跑；纯本机，不联网）：新桌面的 APK、源码克隆、固定的提交和校验和缺了或不符，
-    # 在 fetch 和改组件版本号之前就停，不等做完四个阶段才在 package 停下
-    Step '0. 预检：新引擎参数、应用列表桌面'
+    Step '0. 预检：构建输入、上一版记录和发版分支'
     # 新引擎的两个参数必须成对，给了的路径要存在：只给一个或路径不在时，不能当成「不带新引擎」继续，
     # 否则指纹和沿用旧包的判断都会把它当成没给
     if ([bool]$NextEngine -ne [bool]$NextEngineManifest) {
@@ -1739,7 +1740,7 @@ try {
 
     # ================= 1. changelog
     $script:CurrentStage = 'changelog'
-    Step "1. ModAVD 发版 worktree $Wt（$RelBranch）、汇总更新内容"
+    Step "1. ModAVD 发版 worktree $Wt、汇总更新内容"
     if ($WindowArchive) {
         Confirm-WindowReleaseWorktree $verifiedWindowHead | Out-Null
         $up = Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch^{commit}"

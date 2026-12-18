@@ -72,13 +72,15 @@ class Api:
     def _call(self, method, url, body=None, accept="application/vnd.github+json"):
         if not url.startswith(self.base + "/"):
             url = f"{self.base}/{url}"
-        headers = {"Authorization": f"Bearer {self.token}", "Accept": accept, "X-GitHub-Api-Version": "2022-11-28",
+        headers = {"Accept": accept, "X-GitHub-Api-Version": "2022-11-28",
                    "User-Agent": "modavd-release-ci"}
         data = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
+        # Asset downloads redirect to storage. Only the API request needs the token.
+        request.add_unredirected_header("Authorization", f"Bearer {self.token}")
         try:
             with urllib.request.urlopen(request, timeout=120) as response:
                 return response.read(), response.headers

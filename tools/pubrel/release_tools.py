@@ -27,7 +27,6 @@ HERE = Path(__file__).resolve().parent
 # The ModAVD checkout these tools are in (tools/pubrel -> the repository root).
 REPO = HERE.parents[1]
 # The CLI binds package inputs to --repository. Code, policy and the scanner stay in this checkout.
-CONTENT = REPO
 HISTORY = None
 sys.path.insert(0, str(REPO / "scripts"))
 import checks
@@ -2733,17 +2732,19 @@ WINDOW_QT_MODULES = ("qtbase", "qtdeclarative", "qtimageformats", "qtpositioning
 
 def window_registration(baseline, version, source):
     """Verify the claimed release and checkout before trusting the official Qt baseline."""
-    base = CONTENT / "patches/BASE.md"
+    # The patch groups and window manifest belong to the same content checkout.
+    patches = WINDOW_MANIFEST.parents[1] / "patches"
+    base = patches / "BASE.md"
     lock, records = window_source.read_lock(WINDOW_SOURCE_LOCK.read_bytes(), WINDOW_MANIFEST.read_bytes(),
                                            version, base.read_text(encoding="utf-8"))
-    series = load(CONTENT / "patches/series.json")
+    series = load(patches / "series.json")
     window_source.check_reused_groups(records, series, version)
     for path in window_source.PATCH_ROOTS:
         record = records[path]
         group = record["patch_group"]
         matched = [entry for entry in series if entry["dir"] == group]
         if (len(matched) != 1 or matched[0].get("repo") != path or matched[0].get("tree") != record["tree"]
-                or not (CONTENT / "patches" / group).is_dir()):
+                or not (patches / group).is_dir()):
             raise ValueError(f"Independent window patch/source registration differs: {path} ({group}); "
                              f"see {window_source.LOCK_GUIDE}")
     if not baseline:
@@ -5741,7 +5742,7 @@ def release_sources(args):
 
 
 def main():
-    global CONTENT, HISTORY, MANIFEST_MAS30, WINDOW_MANIFEST, PATCH_SERIES
+    global HISTORY, MANIFEST_MAS30, WINDOW_MANIFEST, PATCH_SERIES
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["prepare-history", "snapshot", "window-snapshot", "preflight", "own", "check-owned",
                                             "assemble", "verify-zip", "patches", "replay", "incoming", "sources",
@@ -5789,12 +5790,12 @@ def main():
     parser.add_argument("--patch", type=int, default=0)
     parser.add_argument("--changelog", default=str(HERE / "config/changelog.json"))
     args = parser.parse_args()
-    CONTENT = Path(args.repository).resolve() if args.repository else REPO
-    MANIFEST_MAS30 = CONTENT / "manifests/manifest-mas30.xml"
-    WINDOW_MANIFEST = CONTENT / "manifests/window.xml"
-    PATCH_SERIES = CONTENT / "patches/series.json"
+    content = Path(args.repository).resolve() if args.repository else REPO
+    MANIFEST_MAS30 = content / "manifests/manifest-mas30.xml"
+    WINDOW_MANIFEST = content / "manifests/window.xml"
+    PATCH_SERIES = content / "patches/series.json"
     HISTORY = Path(args.history) if args.history else None
-    args.package = args.package or str(CONTENT / "package")
+    args.package = args.package or str(content / "package")
     commands = {"prepare-history": prepare_history, "resolve-components": resolve_components_command, "fetch-components": fetch_components, "snapshot": snapshot_data, "window-snapshot": window_snapshot_data,
                 "preflight": release_preflight, "own": lambda a: owned(a, True), "check-owned": owned,
                 "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay,

@@ -320,7 +320,7 @@ Write-Host '== MinorReason'
     [IO.File]::WriteAllText($WindowArchive, 'synthetic archive')
     [IO.File]::WriteAllText($WindowManifest, 'synthetic manifest')
     $lockBlob = 'initial fixture lock'
-    function Try-Git { if ($args[2] -eq 'HEAD:tools/build/window-source-lock.json') { $lockBlob } }
+    function Try-Git { if ($args[0] -eq $ToolRoot -and $args[2] -eq 'HEAD:tools/build/window-source-lock.json') { $lockBlob } }
     $withWindow = Get-PackageFingerprint $files
     Check ($withWindow.hash -ne $fp.hash) 'adding an independent window requires repackaging'
     $lockBlob = 'different fixture lock'
