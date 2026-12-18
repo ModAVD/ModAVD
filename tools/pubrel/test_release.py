@@ -984,6 +984,22 @@ class ReleaseChecks(unittest.TestCase):
             with self.subTest(candidate=bad), self.assertRaisesRegex(ValueError, "WindowsX64API34Profile"):
                 release.parse_classic_ksu(bad)
 
+    def test_classic_stock_module_missing_mirror_has_clear_next_step(self):
+        custom = profile_go("v1.0.0", 100, KSU_OLD).decode()
+        stock = "lkm-x86_64-android14-6.1_kernelsu.ko"
+        module = release.parse_classic_ksu(custom.replace(f"v1.0.0/{KSU_FILE}", f"upstream-v3.3.1/{stock}"))
+        online = SimpleNamespace(component_cache=self.folder())
+        offline = SimpleNamespace(components_dir=online.component_cache)
+        for args, failure in ((online, FileNotFoundError("missing attachment")),
+                              (online, ValueError("gh: Not Found (HTTP 404)")),
+                              (offline, FileNotFoundError("offline attachments missing"))):
+            with (mock.patch.object(release.pins, "ensure_assets", side_effect=failure),
+                  self.assertRaisesRegex(ValueError, r"upstream-v3\.3\.1.*lkm-x86_64-android14-6\.1.*先镜像该附件")):
+                release.verify_classic_stock_module(args, module)
+        with (mock.patch.object(release.pins, "ensure_assets", side_effect=ValueError("SHA-256 differs")),
+              self.assertRaisesRegex(ValueError, "^SHA-256 differs$")):
+            release.verify_classic_stock_module(online, module)
+
     def test_next_ksu_notice_coverage(self):
         tree = self.folder()
         profile, _ = release.parse_next_ksu(next_profile_go())

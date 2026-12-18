@@ -329,6 +329,7 @@ class PinProposals(unittest.TestCase):
         self.after = pin_follow.updated_pin(self.before, self.name, self.tag)
         self.ref = None
         self.pr = None
+        self.closed = []
         self.fail_pr = False
         self.files = [(pin_follow.PIN_FILE, "modified")]
         self.author = pin_follow.BOT_AUTHOR
@@ -339,6 +340,9 @@ class PinProposals(unittest.TestCase):
         path = endpoint.split("repos/ModAVD/ModAVD/", 1)[1]
         self.actions.append((method, path))
         if path.startswith("pulls?"):
+            if "state=closed" in path:
+                assert paginate and "head=ModAVD%3Apin%2Fbridge-v9.9.9" in path
+                return self.closed
             return [self.pr] if self.pr else []
         if path == "pulls" and method == "POST":
             if self.fail_pr:
@@ -401,6 +405,28 @@ class PinProposals(unittest.TestCase):
         self.assertNotIn(("POST", "git/refs"), self.actions)
         self.assertEqual(self.ref, self.head)
 
+    def test_closed_unmerged_proposal_on_exact_head_is_respected(self):
+        for empty in (None, ""):
+            with self.subTest(merged_at=empty):
+                self.ref = self.head
+                self.closed = [{"state": "closed", "merged_at": empty, "head": {"sha": self.head}}]
+                self.propose().assert_not_called()
+                self.assertNotIn(("POST", "pulls"), self.actions)
+                self.assertEqual(self.ref, self.head)
+
+    def test_merged_or_different_head_closed_pr_does_not_veto_residual_branch(self):
+        for closed in (
+                {"state": "closed", "merged_at": "2026-01-01T00:00:00Z", "head": {"sha": self.head}},
+                {"state": "closed", "merged_at": None, "head": {"sha": "e" * 40}},
+                {"state": "open", "merged_at": None, "head": {"sha": self.head}}):
+            with self.subTest(closed=closed):
+                self.ref = self.head
+                self.pr = None
+                self.actions.clear()
+                self.closed = [closed]
+                self.propose().assert_called_once()
+                self.assertIn(("POST", "pulls"), self.actions)
+
     def test_does_not_use_unrelated_residual_branch(self):
         self.ref = self.head
         self.files.append(("other.txt", "modified"))
@@ -415,6 +441,7 @@ class PinProposals(unittest.TestCase):
         self.runs = [{"head_sha": self.head}]
         self.propose().assert_not_called()
         self.assertNotIn(("POST", "pulls"), self.actions)
+        self.assertFalse(any("state=closed" in path for _, path in self.actions))
 
     def test_ref_change_never_dispatches_against_wrong_head(self):
         self.ref = "f" * 40

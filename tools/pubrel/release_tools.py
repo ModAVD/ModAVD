@@ -1837,9 +1837,9 @@ def component_inputs(args):
 
     manager, commit = sources["manager"]
     if classic := classic_ksu_profile(manager, commit):
-        sources["kernelsu_classic"] = pins.source_checkout(root, "kernelsu", ksu_cache_pin(classic), offline=offline)
         if not custom_ksu_module(classic):
-            ksu_input(args, classic, allow_next_dir=False)
+            verify_classic_stock_module(args, classic)
+        sources["kernelsu_classic"] = pins.source_checkout(root, "kernelsu", ksu_cache_pin(classic), offline=offline)
     if getattr(args, "next_engine", None):
         profile = next_ksu_profile(manager, commit)
         if module := next_ksu_pin(profile):
@@ -2894,6 +2894,18 @@ def ksu_input(args, record, *, allow_next_dir=True):
     # The pinned Manager profile protects the bytes its installed runtime consumes.
     check_ksu_file(path, record)
     return path
+
+
+def verify_classic_stock_module(args, record):
+    try:
+        return ksu_input(args, record, allow_next_dir=False)
+    except (FileNotFoundError, ValueError) as exc:
+        if not isinstance(exc, FileNotFoundError) and "HTTP 404" not in str(exc):
+            raise
+        pin = ksu_cache_pin(record)
+        cache = "（离线缓存缺失时先补齐缓存）" if getattr(args, "components_dir", None) else ""
+        raise ValueError(f"{exc}; Classic stock KernelSU LKM 必须来自 {pin['repo']} {pin['tag']} 的原附件 "
+                         f"{record['asset']}：镜像没有时请先镜像该附件{cache}，不使用别的模块代替。") from None
 
 
 NEXT_BRIDGE_DIR = f"sdk/emulator/{ENGINE_NEXT}/bridge-next"

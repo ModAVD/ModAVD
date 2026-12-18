@@ -111,16 +111,17 @@ def dispatch_checks(endpoints, branch, head):
 
 def create_proposal(name, tag, body, base):
     branch = f"pin/{name}-{tag}"
-    query = urllib.parse.urlencode({"state": "open", "head": f"ModAVD:{branch}", "base": "main"})
     endpoints = f"repos/{REPO}"
-    def open_prs():
-        return api(f"{endpoints}/pulls?{query}")
+
+    def proposals(state, *, paginate=False):
+        query = urllib.parse.urlencode({"state": state, "head": f"ModAVD:{branch}", "base": "main", "per_page": 100})
+        return api(f"{endpoints}/pulls?{query}", paginate=paginate)
 
     def branch_head():
         return next((ref["object"]["sha"] for ref in api(f"{endpoints}/git/matching-refs/heads/{branch}")
                      if ref["ref"] == f"refs/heads/{branch}"), None)
 
-    if opened := open_prs():
+    if opened := proposals("open"):
         print(f"{branch}: proposal already open")
         # A previous dispatch can fail even after the PR was created. Do not lose that check forever.
         head = opened[0]["head"]["sha"]
@@ -139,9 +140,15 @@ def create_proposal(name, tag, body, base):
             "message": message, "tree": tree, "parents": [base], "author": BOT_AUTHOR,
         })["sha"]
         api(f"{endpoints}/git/refs", method="POST", body={"ref": f"refs/heads/{branch}", "sha": commit})
-    elif not existing_bot_head(endpoints, commit, base, name, tag):
-        print(f"{branch}: unrelated existing branch left unchanged", file=sys.stderr)
-        return
+    else:
+        rejected = any(pr.get("state") == "closed" and not pr.get("merged_at") and pr["head"]["sha"] == commit
+                       for pr in proposals("closed", paginate=True))
+        if rejected:
+            print(f"{branch}: the exact commit already had a PR closed without merging; leaving it alone")
+            return
+        if not existing_bot_head(endpoints, commit, base, name, tag):
+            print(f"{branch}: unrelated existing branch left unchanged", file=sys.stderr)
+            return
     try:
         pr = api(f"{endpoints}/pulls", method="POST", body={
             "base": "main", "head": branch, "title": message,
@@ -152,7 +159,7 @@ def create_proposal(name, tag, body, base):
         if created:
             try:
                 # On a lost response check first: GitHub may have created the PR, or the branch may have moved.
-                if not open_prs() and branch_head() == commit:
+                if not proposals("open") and branch_head() == commit:
                     api(f"{endpoints}/git/refs/heads/{branch}", method="DELETE")
             except (KeyError, RuntimeError, ValueError, OSError, subprocess.SubprocessError) as rollback:
                 recovery = f"; could not clean up the new branch: {rollback}"

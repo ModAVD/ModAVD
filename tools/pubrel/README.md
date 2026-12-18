@@ -21,7 +21,7 @@ python -I tools/pubrel/release_tools.py fetch-components --output <缓存父目�
 ## 组装和核验
 
 - `release.ps1 -Build <经典构建> -Version <整包版本> -Sdk <SDK>` 使用完整的经典 SDK。加 `-NextEngine` 与 `-NextEngineManifest`，或再带独立窗口的 `-WindowArchive`、`-WindowManifest`、`-WindowSource`。仅 Next 的方式不带 `-Sdk`，要给这两组和 `-NextSharedRuntime`、`-NextSharedSources`。
-- `collect-changelog.ps1` 要求管理器已发出与整包同版的 tag，汇总当前主仓和两次整包钉值之间的自有组件说明。NuxtUI、FlutterUI 和 InstallerX 不计入更新说明和关 issue 的修复依据。第一版切换遇到旧包没有表时，自有组件以各自最高的历史 `v0.N.P` tag 为基准。手动扣下的说明会继承，需带出时明确传 `-Unhold <仓库>:<文件>`。
+- `collect-changelog.ps1` 要求管理器已发出与整包同版的 tag，汇总当前主仓和两次整包钉值之间的自有组件说明。NuxtUI、FlutterUI 和 InstallerX 不计入更新说明和关 issue 的修复依据。只引用这些仓库的 issue 不会自动关闭；有对应的自有修复就补上 PR 或提交引用，修复只在外部仓库则人工核实后关闭。第一版切换遇到旧包没有表时，自有组件以各自最高的历史 `v0.N.P` tag 为基准。手动扣下的说明会继承，需带出时明确传 `-Unhold <仓库>:<文件>`。
 - `release-chain.ps1 -Until package` 先汇总再组装，继续可按 `replay`、`issues`、`release-commit`、`pr` 生成发版文件与 PR。允许续跑；变了钉值、许可证、构建输入或包选项须重新组装。
 - `-DryRun` 无远端写操作，并不阻止查官方版本、下载已发布附件或只读查询工单。离线准备使用 `-NoFetch -ComponentsDir ... -Until package`，仅 Next 对正式过渡版的现有只读验证仍然执行。
 - 源码包从所选组件 tag 的确切提交归档，InstallerX 用同 Release 的对应源码。主包 `modavd-manifest.json.components` 记录仓库、版本、APK 版本码（仅 APK）和实际文件 `size`/`sha256`。发布计划与 issue 清单保留实际 tag。
