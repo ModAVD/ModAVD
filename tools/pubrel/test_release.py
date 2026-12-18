@@ -4796,7 +4796,9 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertEqual(list(release.load(log)[0]["changes_en"]), ["New", "Changed", "Fixed"])
         self.assertIn("ModAVDManager since v0.41.0: 3 new changelog.d files, 2 commits without one\n    补上英文 (#172)", said)
         self.assertIn("- 没起名的实例显示 emu-N", said)
-        self.assertIn("## Component updates\n\n- **Manager v0.41.0 → v0.41.1**", said)
+        self.assertIn("## Component updates\n\n- **Manager v0.41.0 → "
+                      "[v0.41.1](https://github.com/ModAVD/ModAVDManager/releases/tag/v0.41.1)**", said)
+        self.assertNotIn("[Release]", said)
         self.assertIn("  - An instance without a name shows as emu-N (#5)", said)
         # collecting again replaces the entry; the hand-written 说明 (with its English) and the AUTO-MAS version stay
         # unless given anew
