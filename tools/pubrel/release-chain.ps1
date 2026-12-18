@@ -280,9 +280,20 @@ function Confirm-WindowReleaseWorktree([string]$VerifiedHead) {
     if ($VerifiedHead -and $head -cne $VerifiedHead) {
         Stop-Chain "$Wt 自独立窗口预检后变更了提交；重新预检，不能沿用旧核验"
     }
-    $up = Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch^{commit}"
+    $upRef = "refs/remotes/upstream/$ReleaseBranch"
+    $up = Try-Git $Repository rev-parse --verify --quiet "$upRef^{commit}"
     if ($up -and -not $ModavdBase -and -not (Test-Ancestor $wtPath $up $head)) {
-        Stop-Chain "$Wt 未同步 $ReleaseBranch；先核对并同步发版 worktree、再跑，不能沿用旧窗口工具"
+        $worktreeArg = "'" + $wtPath.Replace("'", "''") + "'"
+        $fetchRef = "refs/heads/$($ReleaseBranch):$upRef"
+        Stop-Chain (@(
+            "$Wt 未同步 $ReleaseBranch；独立窗口发版链不会自动合并。请在 PowerShell 核对："
+            "  git -C $worktreeArg status --short --branch"
+            "  git -C $worktreeArg remote get-url upstream"
+            "工作区干净、当前是 $RelBranch、upstream 确认是官方 ModAVD 仓库后，手动并入发版分支（不用 rebase）："
+            "  git -C $worktreeArg fetch --no-tags upstream '$fetchRef'"
+            "  git -C $worktreeArg merge --no-ff --no-edit '$upRef'"
+            "fetch 失败就先停；若有冲突，先解决并完成合并。工作区干净后，按原参数和 -WorkRoot 重跑；仍会重新核验窗口源码锁。"
+        ) -join [Environment]::NewLine)
     }
     $guardPaths = @('scripts', 'tools/local.ps1', 'tools/pubrel/release.ps1', 'tools/pubrel/release_tools.py',
         'tools/pubrel/config/mas30.SHA256SUMS.txt', 'tools/build/window-source-lock.json', 'tools/build/window-runtime-files.txt',

@@ -6574,7 +6574,7 @@ Invoke-Git $Wt add -- tools/example
         }
         for mode, expected in modes.items():
             with self.subTest(mode=mode):
-                case = root / mode
+                case = root / ("unsynced resume's worktree" if mode == "unsynced-resume" else mode)
                 repo, work = case / "repo", case / "work"
                 wt = work / "ModAVD"
                 sentinel = case / "entered"
@@ -6599,17 +6599,23 @@ Invoke-Git $Wt add -- tools/example
                 if mode == "unsynced-resume":
                     self.commit_files(repo, {"upstream.txt": b"later synthetic release base"})
                     self.main_here(repo)
-                    for release_branch in ("release/0.0", "release/1.0"):
-                        release.git(repo, "update-ref", "refs/remotes/upstream/" + release_branch, "HEAD")
+                    upstream = case / "upstream.git"
+                    subprocess.run(["git", "init", "-q", "--bare", str(upstream)], env=env, check=True)
+                    release.git(repo, "push", str(upstream), "HEAD:refs/heads/release/1.0")
+                    release.git(repo, "remote", "add", "upstream", str(upstream))
+                    release.git(repo, "config", "user.name", "t")
+                    release.git(repo, "config", "user.email", "t@example.com")
+                    release.git(repo, "update-ref", "refs/remotes/upstream/release/1.0", "HEAD")
                 repo_before = release.git(repo, "rev-parse", "HEAD")
-                code, out = self.run_script(
-                    root, env, exe, "-Build", "0.53", "-Version", lock["release_version"],
+                args = (
+                    "-Build", "0.53", "-Version", lock["release_version"],
                     "-MajorReason", "fixture major release", "-Repository", str(repo),
                     "-WorkRoot", str(work), "-ManagerRepo", str(repo), "-ExtrasRepo", str(repo), "-ImeRepo", str(repo),
                     "-KernelsuRepo", str(repo), "-InstallerApk", str(apk), "-InstallerRepo", str(launcher), "-LauncherRepo", str(launcher), "-LauncherApk", str(apk), "-Python", sys.executable,
                     "-NoFetch", "-DryRun", "-Until", "components", "-Sdk", str(root), "-NextSrc", str(next_src),
                     "-NextEngine", str(engine), "-NextEngineManifest", str(next_meta),
                     "-WindowArchive", str(archive), "-WindowManifest", str(manifest), "-WindowSource", str(source))
+                code, out = self.run_script(root, env, exe, *args)
                 self.assertIn(squash(expected), out, out)
                 self.assertNotIn(squash("unsafe foreign tool ran"), out, out)
                 self.assertNotIn(squash("unsafe edited tool ran"), out, out)
@@ -6620,11 +6626,36 @@ Invoke-Git $Wt add -- tools/example
                     self.assertNotEqual(code, 0, out)
                     self.assertFalse(sentinel.exists())
                     self.assertNotIn(squash("1. 组件改版本号"), out, out)
+                if mode == "unsynced-resume":
+                    self.assertEqual(release.git(wt, "rev-parse", "HEAD"), before)
+                    quoted_worktree = "'" + str(wt).replace("'", "''") + "'"
+                    prefix = f"git -C {quoted_worktree}"
+                    commands = (
+                        f"{prefix} status --short --branch",
+                        f"{prefix} remote get-url upstream",
+                        f"{prefix} fetch --no-tags upstream 'refs/heads/release/1.0:refs/remotes/upstream/release/1.0'",
+                        f"{prefix} merge --no-ff --no-edit 'refs/remotes/upstream/release/1.0'",
+                    )
+                    self.assertIn(squash("原参数和 -WorkRoot 重跑"), out, out)
+                    for command in commands:
+                        self.assertIn(squash(command), out, out)
+                        # Run the printed PowerShell commands against the private local remote, including a path with an apostrophe.
+                        manual = subprocess.run([self.PWSH, "-NoProfile", "-NonInteractive", "-Command", command],
+                                                env=env, capture_output=True, timeout=30)
+                        self.assertEqual(manual.returncode, 0, manual.stdout + manual.stderr)
+                    parents = release.git(wt, "log", "-1", "--format=%P").split()
+                    self.assertEqual(parents, [before, repo_before])
+                    self.assertEqual(release.git(wt, "status", "--porcelain"), "")
+                    merged = release.git(wt, "rev-parse", "HEAD")
+                    code, resumed = self.run_script(root, env, exe, *args)
+                    self.assertEqual(code, 0, resumed)
+                    self.assertEqual(release.git(wt, "rev-parse", "HEAD"), merged)
+                    self.assertEqual(sentinel.read_text(encoding="utf-8"), "entered components")
                 self.assertEqual(release.git(repo, "rev-parse", "HEAD"), repo_before)
                 self.assertEqual(release.git(launcher, "rev-parse", "HEAD"), launcher_before)
                 if mode == "old-new":
                     self.assertFalse(wt.exists())
-                if mode in ("stale-resume", "unsynced-resume"):
+                if mode == "stale-resume":
                     self.assertEqual(release.git(wt, "rev-parse", "HEAD"), before)
 
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
