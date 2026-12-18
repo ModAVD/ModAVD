@@ -350,24 +350,51 @@ Omit both window inputs to keep the old behavior; do not combine them with a Win
 snapshot. A transition package retains both engines in sdk/emulator, puts the independent
 runtime under window/, and omits the old root-level fishtank.exe. The bundled Manager must
 contain #491. When these inputs are present, the release chain defaults to the plain classic SDK
-instead of a -w SDK. The production preflight and assembly currently reject an independent
-archive because its exact corresponding source is not registered in SOURCES / modavd-src.
-Source and license registration belongs to the producer integration. Do not bypass the gate
-or treat an archive-authored commit as proof. Confirm the upgrade route before distribution.
+instead of a -w SDK. Chain step 0, preflight and assembly check the existing source baseline:
+all eight Qt 6.5.3 module tarballs must match the published 0.53.0 and frozen source checksums,
+and the ZIP's LICENSES/window-source-lock.json and QEMU revision must match the repository's
+53-project lock and registered patch trees (patches/BASE.md). The source ZIP carries the lock
+and a SOURCES.txt entry linking the [official ModAVD Qt source mirror and checksums](https://github.com/ModAVD/ModAVDQt/releases/tag/v6.5.3)
+and the original Qt Project upstream. This is the existing source-bundle convention, not a reconstruction
+of Google's exact upstream CI inputs. Missing or modified source assets stop the release.
+Confirm the upgrade route before distribution.
 
 The ZIP root is the runtime itself, with no enclosing folder or directory entries. Its
 paired JSON has schema=1, kind=standalone-window, platform=win-x64, and version equal to the
 target release without a v prefix. Its archive object and each entry of its files map
 contain size (bytes) and lowercase sha256. Map keys are relative ZIP file paths. The source
 object records repo (an HTTPS source repository), commit (the full revision), toolchain, and
-protocol. The standalone-window group in sdk-inventory-optional.csv defines the required
-runtime floor: retain Qt, WebEngine, mapping dependencies, SwiftShader and runtime assets.
-Supply LICENSES/NOTICE.txt, LICENSES/NOTICE.csv and full license text. Do not include another
-engine, the old window executable or a nested fishtank.exe. Reuse of earlier builds and
-verification of a real producer's runtime closure are later work.
+protocol. The consumer requires the exact runtime inventory in tools/build/window-runtime-files.txt,
+with the canonical Windows names, not merely the Manager's floor in sdk-inventory-optional.csv.
+Only licence texts and the registered source lock may be added under LICENSES/. Supply the window
+NOTICE.txt and NOTICE.csv and the full LGPL-3.0, GPL-3.0 and QEMU GPL-2.0 texts. Do not include another
+engine, the old window executable or a nested fishtank.exe. Use the independent producer
+described in tools/build/README.en.md; do not substitute files from a Classic SDK.
 
 The tools check archive and member sizes and raw SHA-256 before staging. The outer schema-1
 window.file, size and sha256 still refer only to the executable. The paired source manifest
 is retained as window/runtime-manifest.json. Both input hashes feed the chain fingerprint.
-Next-only is covered by synthetic verification fixtures only; the assembly entry point
-still requires the classic SDK. This is not release or live-window acceptance.
+An independent window can accompany the dual-engine package. For assembly without a
+Classic SDK, use the separate Next-only route below. Neither path replaces runtime acceptance.
+
+### Windows package with the Next engine only
+
+Pass `-NextOnly` to `release-chain.ps1` or to `release.ps1` to explicitly build this package layout. Without it, the existing dual-engine route still uses its reviewed Classic SDK and source snapshot. The Next-only route does not take `-Sdk`, `-Snapshot` or a Classic build checkout. It needs these inputs in addition to the usual signed-off release inputs:
+
+- `-NextEngine` + `-NextEngineManifest`: the Next engine ZIP and its build manifest; the existing Next patch and provenance checks still apply.
+- `-WindowArchive` + `-WindowManifest`: the independently built window and its manifest. Its source registration and the compatible manager are still required; an unregistered window is refused.
+- `-NextSharedRuntime` + `-NextSharedSources`: the published ModAVD 0.53.0 win-x64 and sources ZIPs. The release checksum tables pin both. Only `qemu-img.exe` and its shared runtime DLLs are copied from the binary ZIP; the SDK notices come from the usual reviewed license package. The selected adjacent DLLs are the reviewed non-system PE dependencies: Android emulator base logging, Abseil, GLib, MSVCP140 and VCRUNTIME140/140_1. A window-private or lib64 copy is not the disk tool's dependency. Source artifacts remain available under their verified hashes, with separate records in the source package; do not substitute a Classic SDK or copy its launcher and QEMU runtime.
+- `-Prefetch`: the ModAVD prefetch payload pinned in `tools/gate/payload.SHA256SUMS.txt`.
+
+For the chain, also set `-MinUpdater <version>`; for a direct assembly run, first collect the version's changelog with `-NextOnly -MinUpdater <version>`. The package manifest and release notes both declare the package role and minimum updater. Set the minimum to an already published updater that supports safe updates of existing installations, strictly newer than 0.53.0 and strictly older than this package. The 0.53.0 and older updaters ignore both flags: do not advertise the Next-only asset to them as a direct update. A dual-engine build must not use a changelog entry or SDK snapshot containing `next_only`. Android 17 remains the component target: neither Android 14 nor Google's Android 17 system image is shipped in this ZIP. Verify the archive offline before using it as a release candidate; this is not a substitute for release runtime regression.
+
+**Before the first real release:** Rehearse locally with the actual candidate Next and window
+archives, prepared component artifacts, reviewed license package, and pinned prefetch and
+shared donors. Use the already prepared release changelog, an isolated disposable release
+checkout for `-Repository`, and a fresh `-OutputRoot` outside all source checkouts and
+installations. Run `release.ps1 -NextOnly` with that version and those inputs, **without**
+`-DraftRelease`; do not use the release chain to run this package-only rehearsal. It
+runs the real component copy and bridge checks, writes and verifies the binary and
+source ZIPs and notes, and checks privacy locally. Compare the binary file list and source
+asset log with the intended contents before discarding the trial output. This is not
+a publication or a live test.

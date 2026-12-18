@@ -369,19 +369,36 @@ pwsh -NoProfile -File tools/pubrel/test-release-chain.ps1
 -WindowManifest，并仍传现有的 -NextEngine/-NextEngineManifest 和完整经典 SDK。
 不传窗口参数时沿用旧路径；不能同时使用 -WindowOnly 的 SDK 快照。组包后的双引擎都留在
 sdk/emulator，独立窗口在 window/，不再额外放一份旧的根目录 fishtank.exe。随包管理器必须含 #491。
-传独立归档时发布链默认挑完整经典 SDK，不挑 -w SDK。正式预检与组包暂拒收独立归档：
-其确切对应源码尚未登记进 SOURCES / modavd-src。由生产者接入配套源码和许可；
-不要跳过门槛，也不能把归档自述的提交当作源码证明。实际发放前仍需核升级路线。
+传独立归档时发布链默认挑完整经典 SDK，不挑 -w SDK。发布链第 0 步、预检和组包用已有发版基准核源码登记：
+八份 Qt 6.5.3 官方模块源码需对上 0.53.0 公开校验和及冻结的基准校验和；归档内的
+LICENSES/window-source-lock.json 及 QEMU 提交须对上仓库钉好的 53 项清单和登记的补丁树（patches/BASE.md）。
+源码 ZIP 带锁表和 SOURCES.txt 的独立窗口段落，附 [ModAVD 官方 Qt 源码镜像和校验表](https://github.com/ModAVD/ModAVDQt/releases/tag/v6.5.3)及 Qt Project 上游地址。
+沿用 0.53.0 源码包做法，不声称还原 Google 当时 CI 的
+确切输入。缺项或内容改变就停止；实际发放前仍需核升级路线。
 
 生产者输入 ZIP 的根就是窗口运行时，不能带顶级目录前缀或目录条目。配套 JSON 的 schema=1、
 kind=standalone-window、platform=win-x64，version 必须等于目标发版版本（无 v 前缀）。
 archive 和 files 每条都写 size（字节）与小写 sha256，files 的键为 ZIP 内相对文件路径。
 source 记 repo（HTTPS 源码仓库）、commit（完整提交）、toolchain 和 protocol。
-必需的窗口闭包见 sdk-inventory-optional.csv 的 standalone-window 组；保留 Qt、WebEngine、
-地图相关组件、SwiftShader 和运行时资源，并提供 LICENSES/NOTICE.txt、LICENSES/NOTICE.csv 和完整许可正文。
-归档不带其他引擎、旧窗口 EXE 或顶层以外的 fishtank；独立输入历史重用策略与真实闭包复核留给后续步骤。
+发版核 tools/build/window-runtime-files.txt 的完整运行闭包，使用约定的 Windows 大小写；不只是
+sdk-inventory-optional.csv 的管理器下限。只允许在 LICENSES/ 里另加许可文本和登记的锁表；须提供窗口专用
+NOTICE.txt、NOTICE.csv、LGPL-3.0 / GPL-3.0 和 QEMU GPL-2.0 全文。
+归档不带其他引擎、旧窗口 EXE 或顶层以外的 fishtank；用 tools/build/README.md 的独立生产者，不用经典 SDK 文件代替。
 
 组包以整包哈希、逐文件大小和原始 SHA 反查，暂存通过后才移到目标目录。
 外层 schema 1 的 window.file、size、sha256 仍仅标识 EXE，输入归档的出处保留于窗口目录的
-runtime-manifest.json；release-chain 将两个输入的 SHA 都计入缓存指纹。Next-only 仅离线夹具验证，
-仍由正式组包入口要求经典 SDK，不构成 Next-only 发布或真实窗口运行验收。
+runtime-manifest.json；release-chain 将两个输入的 SHA 都计入缓存指纹。独立窗口可用于双引擎包；
+不带经典 SDK 的组包用下文路径。两者都不代替真实窗口运行验收。
+
+### Windows 仅新引擎整包
+
+给 `release-chain.ps1` 或 `release.ps1` 显式加 `-NextOnly`，才使用仅新引擎的组包路径。不传仍用已核过的经典 SDK 和源码快照照常组双引擎包。仅新引擎路径不接收 `-Sdk`、`-Snapshot`，也不读经典编译树。除原有的发版输入外，还需要：
+
+- `-NextEngine` 和 `-NextEngineManifest`：新引擎 ZIP 和构建清单，继续核新引擎补丁及来源。
+- `-WindowArchive` 和 `-WindowManifest`：独立编译的窗口和运行清单，仍须通过窗口源码登记和管理器兼容检查；未登记的窗口拒收。
+- `-NextSharedRuntime` 和 `-NextSharedSources`：已发布的 ModAVD 0.53.0 win-x64 ZIP 和源码 ZIP，两份都按发版校验表核 SHA-256。只从二进制 ZIP 取 `qemu-img.exe` 和它用的 Windows 共用运行库（同目录的 Android 模拟器日志库、Abseil、GLib、MSVCP140 和 VCRUNTIME140/140_1；不借窗口或 lib64 内的 DLL）。SDK 许可声明照旧来自审核过的许可证包；源码包保留对应的已核源码和单独的来源记录，不拿经典 SDK 或它的 launcher、QEMU 运行目录替代。
+- `-Prefetch`：`tools/gate/payload.SHA256SUMS.txt` 钉住的 ModAVD 预读组件。
+
+走发版链还要填 `-MinUpdater <版本>`；直接组包时，先用 `-NextOnly -MinUpdater <版本>` 汇总这一版的更新说明。整包清单和更新说明都注明包类型、最低更新器版本；应填已发布、支持安全更新已有安装的版本，必须严格高于 0.53.0、低于这一整包版本。0.53.0 及更老的更新器不认这两个字段，不能把仅新引擎包设为它们的直接更新目标。双引擎的更新说明条目和 SDK 快照不能带 `next_only`。组件仍针对安卓 17；ZIP 不含安卓 14 镜像，也不分发 Google 的安卓 17 系统镜像。候选包先做离线检查，不代替发版上机回归。
+
+**首次正式出包前做一次实料干跑。** 准备候选的新引擎和窗口归档、已检好的组件成品、许可证包、预读载荷和共享供体，用已经汇总的发版说明。在可丢的独立发版检出里指定 `-Repository`，`-OutputRoot` 放在源码和安装根以外的全新目录，带上述参数运行 `release.ps1 -NextOnly`，**不加** `-DraftRelease`；不走会准备远端分支的整条发版链。它会用真实文件复制组件、核双库、组装并校验二进制／源码 ZIP、生成说明、私扫。核实际文件清单和源码日志符合预期再丢弃试跑目录。这不是发布，也不上机。

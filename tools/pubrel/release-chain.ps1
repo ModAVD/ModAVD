@@ -93,7 +93,8 @@ param(
     # release.ps1 -KeepIncoming: incoming/ topics already merged but not in this release's patch series (the engine they
     # patch is not rebuilt this time); they stay in incoming/ for the next rebuild
     [string[]]$KeepIncoming = @(),
-    [string]$WindowArchive, [string]$WindowManifest
+    [string]$WindowArchive, [string]$WindowManifest,
+    [string]$NextSharedRuntime, [string]$NextSharedSources, [string]$Prefetch
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -106,7 +107,7 @@ $IssueNumbers = @($IssueNumbers | ForEach-Object { $_ -split ',' } | Where-Objec
 $SkipExtrasAsset = @($SkipExtrasAsset | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 function Stop-Chain([string]$m) { throw "停在「$script:CurrentStage」：$m`n处理完再跑同一条命令，做过的会跳过。" }
-# 第 0 步先挡还不能发版的独立窗口：不算版本、不读归档、不创建工作目录，也不查询或修改远端。
+# 第 0 步先读独立窗口归档与源码基准核登记。不推算版本、不创建工作目录、不查询或修改远端。
 $script:CurrentStage = 'preflight'
 function Resolve-ReleasePython([string]$configured) {
     if (-not $configured) { $configured = $env:MODAVD_PYTHON }
@@ -115,10 +116,42 @@ function Resolve-ReleasePython([string]$configured) {
     if (-not $configured) { throw '找不到 Python 3.12：给 -Python，或者设 MODAVD_PYTHON、本机配置 Python' }
     $configured
 }
-if ($PSBoundParameters.ContainsKey('WindowArchive') -or $PSBoundParameters.ContainsKey('WindowManifest')) {
+if ($NextOnly) {
+    if ($Sdk) { Stop-Chain '-NextOnly does not use a Classic -Sdk' }
+    if ($MinUpdater -cnotmatch '^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+        Stop-Chain '-NextOnly requires -MinUpdater <version>'
+    }
+    $updaterVersion = [version]$MinUpdater.TrimStart('v')
+    if ($updaterVersion -le [version]'0.53.0') { Stop-Chain '-MinUpdater must be newer than 0.53.0 for -NextOnly' }
+    if ($Version -and $updaterVersion -ge [version]$Version) {
+        Stop-Chain '-MinUpdater must be strictly older than the Next-only package'
+    }
+    foreach ($value in @($WindowArchive, $WindowManifest, $NextEngine, $NextEngineManifest, $NextSharedRuntime, $NextSharedSources, $Prefetch)) {
+        if (-not $value -or -not (Test-Path -LiteralPath $value -PathType Leaf)) {
+            Stop-Chain '-NextOnly requires Next engine and window archive pairs, -NextSharedRuntime, -NextSharedSources and -Prefetch'
+        }
+    }
+    try { $Python = Resolve-ReleasePython $Python; $Baseline = Use-Local Baseline $null '-Baseline' }
+    catch { Stop-Chain $_.Exception.Message }
+    $nextInputs = @('--baseline', $Baseline, '--window-archive', $WindowArchive, '--window-manifest', $WindowManifest,
+        '--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest,
+        '--next-shared-runtime', $NextSharedRuntime, '--next-shared-sources', $NextSharedSources, '--prefetch', $Prefetch)
+    if ($Version) { $nextInputs += @('--version', $Version) }
+    $registration = (& $Python -B -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') next-only-input-check @nextInputs 2>&1) -join [Environment]::NewLine
+    if ($LASTEXITCODE) { Stop-Chain $registration }
+    if ($registration.Trim() -cne 'verified') { Stop-Chain 'Cannot confirm Next-only inputs' }
+} elseif ($NextSharedRuntime -or $NextSharedSources -or $Prefetch) {
+    Stop-Chain '-NextSharedRuntime, -NextSharedSources and -Prefetch require -NextOnly'
+} elseif ($PSBoundParameters.ContainsKey('WindowArchive') -or $PSBoundParameters.ContainsKey('WindowManifest')) {
     try { $Python = Resolve-ReleasePython $Python }
     catch { Stop-Chain $_.Exception.Message }
-    $registration = (& $Python -B -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') window-source-check 2>&1) -join [Environment]::NewLine
+    if (-not $WindowArchive -or -not $WindowManifest) { Stop-Chain '-WindowArchive and -WindowManifest go together' }
+    try { $WindowBaseline = Use-Local Baseline $null '-Baseline' -Optional }
+    catch { Stop-Chain $_.Exception.Message }
+    $sourceArgs = @('window-source-check', '--window-archive', $WindowArchive, '--window-manifest', $WindowManifest)
+    if ($WindowBaseline) { $sourceArgs += @('--baseline', $WindowBaseline) }
+    if ($Version) { $sourceArgs += @('--version', $Version) }
+    $registration = (& $Python -B -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') @sourceArgs 2>&1) -join [Environment]::NewLine
     if ($LASTEXITCODE) { Stop-Chain $registration }
     if ($registration.Trim() -cne 'registered') { Stop-Chain 'Cannot confirm independent window source registration' }
 }
@@ -138,7 +171,7 @@ $LauncherRepo = Use-Local LauncherRepo $LauncherRepo '-LauncherRepo' -Optional
 # 打包指纹要读的两个外部输入（release.ps1 也从本机配置取同样的键）
 $Baseline = Use-Local Baseline $null '-Baseline' -Optional
 $LicensePackage = Use-Local LicensePackage $null '-LicensePackage' -Optional
-$EmuSrc = Use-Local EmuSrc $null '-EmuSrc'
+$EmuSrc = if (-not $NextOnly) { Use-Local EmuSrc $null '-EmuSrc' }
 $PrivateRules = if ($env:MODAVD_PRIVATE_RULES) { $env:MODAVD_PRIVATE_RULES } else { Use-Local PrivateRules $null '-PrivateRules' }
 $PrivateRules = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PrivateRules)
 $Python = Resolve-ReleasePython $Python
@@ -252,6 +285,9 @@ if (-not $Version) {
         throw "算不出版本号：$Version；请给 -Version X.Y.Z"
     }
 }
+if ($NextOnly -and $updaterVersion -ge [version]$Version) {
+    Stop-Chain '-MinUpdater must be strictly older than the Next-only package'
+}
 $ReleaseVersionLine = Get-ReleaseVersionLine $Version
 $BuildFull = if ($Build -match '^\d+\.\d+$') { "$Build.0" } else { $Build }
 $ReleaseBranch = "release/$ReleaseVersionLine"
@@ -282,7 +318,7 @@ function Get-DefaultSdk([string]$emuSrc, [string]$buildFull, [string]$version, [
     }
     Join-Path $emuSrc "sdk-$buildFull"
 }
-if (-not $Sdk) { $Sdk = Get-DefaultSdk $EmuSrc $BuildFull $Version ([bool]$WindowArchive) }
+if (-not $NextOnly -and -not $Sdk) { $Sdk = Get-DefaultSdk $EmuSrc $BuildFull $Version ([bool]$WindowArchive) }
 if (-not $WorkRoot) { $WorkRoot = Join-Path (Use-Local TempRoot $null '-WorkRoot') "rel-$Version" }
 $Wt = Join-Path $WorkRoot 'ModAVD'
 # 已有工作树按磁盘上的工具核；新建时除非明确不取上游，否则等 Fetch-All 后再选基线。
@@ -774,10 +810,8 @@ function Open-ReleaseWorktree {
 }
 
 # 组件上最新的发布 tag（不高于这一版）
-function Get-LatestTag([string]$repo) {
-    Invoke-Git $repo for-each-ref --format='%(refname:strip=2)' 'refs/tags/v*' |
-        Where-Object { $_ -match '^v\d+\.\d+\.\d+$' -and [version]$_.Substring(1) -le [version]$Version } |
-        Sort-Object { [version]$_.Substring(1) } | Select-Object -Last 1
+function Get-LatestTag([string]$repo, [string]$component) {
+    Invoke-Tool component-tag --repository $repo --version $Version --component $component
 }
 # 应用列表桌面：APK、源码克隆和固定的提交（config/launcher.json）、校验和对得上才往下走。开头预检和 package 阶段用这同一个函数，
 # $toolPath 是 release_tools.py（预检在发版 worktree 还没有时用本检出的，package 用 worktree 里的）。缺键、不符都走 Stop-Chain 给出怎么办
@@ -810,7 +844,7 @@ function Get-PackageFiles {
             foreach ($n in $art.files.Keys) { $paths[$n] = $art.files[$n].path }
             continue
         }
-        $tag = Get-LatestTag $c.Repo
+        $tag = Get-LatestTag $c.Repo $k
         if (-not $tag) { Stop-Chain "$($c.Name) 没有发布 tag，这一版又不重发" }
         $sums = Parse-Sums ((Invoke-Git $c.Repo show "${tag}:release/$($tag.Substring(1)).SHA256SUMS.txt") -join "`n")
         $dir = Join-Path $ArtifactRoot "$k-$tag"
@@ -875,21 +909,32 @@ function Test-NextEngineShipped {
 }
 # 打包输入的指纹：任何一项变了就重打
 function Get-PackageFingerprint($files, $ksuProfile) {
-    $in = [ordered]@{ version = "$BuildFull $Version"; minor_reason = $MinorReason; sdk = (Sha (Join-Path $Sdk 'build-info.json')) }
+    $in = [ordered]@{ version = "$BuildFull $Version"; minor_reason = $MinorReason }
+    if ($NextOnly) {
+        $in['next-only'] = $true
+        $in['min-updater'] = $MinUpdater
+        $in['file:NextSharedRuntime'] = Sha $NextSharedRuntime
+        $in['file:NextSharedSources'] = Sha $NextSharedSources
+        $in['file:Prefetch'] = Sha $Prefetch
+    } else {
+        $in['sdk'] = Sha (Join-Path $Sdk 'build-info.json')
+    }
     # 留在 incoming/ 的主题决定组包时收录哪些、发版提交删哪些
     if ($MajorReason) { $in['major_reason'] = $MajorReason }
     $in['keep-incoming'] = $KeepIncoming -join ','
     foreach ($p in 'package', 'bridge', 'prefetch', 'scripts', 'tools/pubrel', 'tools/gate') { $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim() }
     # 每次读完整棵树，免得同名、等长、保留时间戳的替换漏掉。状态里只存汇总哈希。
-    $tree = Get-TreeHash (Join-Path $Sdk 'emulator')
-    $in['emulator'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($tree)))
+    if (-not $NextOnly) {
+        $tree = Get-TreeHash (Join-Path $Sdk 'emulator')
+        $in['emulator'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($tree)))
+    }
     $in['private-rules'] = Sha $PrivateRules
     foreach ($k in $Components.Keys) {
         $in["${k}:branch"] = "$(Try-Git $Components[$k].Repo rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch")".Trim()
-        $in["${k}:tag"] = Get-LatestTag $Components[$k].Repo
+        $in["${k}:tag"] = Get-LatestTag $Components[$k].Repo $k
     }
     $in['kernelsu:main'] = "$(Try-Git $KernelsuRepo rev-parse --verify --quiet refs/remotes/upstream/main)".Trim()
-    $in['kernelsu:tag'] = Get-LatestTag $KernelsuRepo
+    $in['kernelsu:tag'] = Get-LatestTag $KernelsuRepo kernelsu
     foreach ($n in 'Manager', 'ImeApk', 'ExtrasDll', 'MumuShim') { $in["file:$n"] = if ($files[$n]) { Sha $files[$n] } else { '' } }
     $in['launcher:commit'] = $files.Launcher.commit
     $in['launcher:filename'] = $files.Launcher.filename
@@ -916,9 +961,11 @@ function Get-PackageFingerprint($files, $ksuProfile) {
     # 新引擎的补丁计划（patches/series.json 的 next/ 组）：成品照这些组编，只改了计划、旧 ZIP 和清单不动时也不能沿用旧包
     $in['patch-next'] = if ($NextEngine) { Get-NextSeriesKey (Join-Path $Wt 'patches\series.json') } else { '' }
     # 经典引擎成品里的窗口程序：有没有、实际是哪个文件都进指纹（同一份源码下 fishtank.exe 可能增、换）
-    $window = Join-Path $Sdk 'emulator\fishtank.exe'
-    $in['window:fishtank'] = [bool](Test-Path -LiteralPath $window -PathType Leaf)
-    $in['file:fishtank.exe'] = if (Test-Path -LiteralPath $window -PathType Leaf) { Sha $window } else { '' }
+    if (-not $NextOnly) {
+        $window = Join-Path $Sdk 'emulator\fishtank.exe'
+        $in['window:fishtank'] = [bool](Test-Path -LiteralPath $window -PathType Leaf)
+        $in['file:fishtank.exe'] = if (Test-Path -LiteralPath $window -PathType Leaf) { Sha $window } else { '' }
+    }
     # 许可证包的 LICENSES\ 和源码基准的校验表是 release.ps1 的外部输入：修了许可证（或换了基准）以后不能静默沿用旧包
     $in['license-package'] = if ($LicensePackage) { Get-TreeHash (Join-Path $LicensePackage 'LICENSES') } else { '' }
     $sourcesSums = if ($Baseline) { Join-Path $Baseline 'SHA256SUMS-sources.txt' } else { '' }
@@ -1070,7 +1117,7 @@ function Invoke-Package($files) {
     # 不然这次换了 -KeepIncoming，保留的主题仍会随旧的删除提交出去。已经撤回过就只是再记一次要重打。
     if ($previous.worktree) { Undo-PackageDirs $pk }
     # 只有这一构建号已有导出时才去核 SDK，确认同一未发版本重编后撤回上轮的补丁记录（新增提交，不回退 HEAD）。
-    if ($BuildFull -and @('qemu', 'gfxstream', 'crashpad' | Where-Object { Test-Path -LiteralPath (Join-Path $Wt "patches/$_/$BuildFull") -PathType Container })) {
+    if (-not $NextOnly -and $BuildFull -and @('qemu', 'gfxstream', 'crashpad' | Where-Object { Test-Path -LiteralPath (Join-Path $Wt "patches/$_/$BuildFull") -PathType Container })) {
         $before = Invoke-Git $Wt rev-parse HEAD
         & $Python -I -X utf8 $Tool reexport-candidate --repository $Wt --build $BuildFull --version $Version --snapshot (Join-Path $Sdk 'build-info.json')
         if ($LASTEXITCODE) { Stop-Chain '核对同一版重编的补丁导出失败（看上面的原因）' }
@@ -1082,10 +1129,13 @@ function Invoke-Package($files) {
             Save-State
         }
     }
-    $a = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release.ps1'), '-Build', $Build, '-Version', $Version, '-Sdk', $Sdk,
+    $a = @('-NoProfile', '-File', (Join-Path $Wt 'tools\pubrel\release.ps1'), '-Build', $Build, '-Version', $Version,
         '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-PrivateRules', $PrivateRules, '-Manager', $files.Manager, '-ManagerRepo', $ManagerRepo, '-ImeRepo', $ImeRepo,
         '-ExtrasRepo', $ExtrasRepo, '-KernelsuRepo', $KernelsuRepo, '-ImeApk', $files.ImeApk, '-ExtrasDll', $files.ExtrasDll,
         '-MumuShim', $files.MumuShim, '-Python', $Python, '-Apk', $files.LauncherApk, '-LauncherRepo', $files.LauncherRepo)
+    if ($NextOnly) {
+        $a += @('-NextOnly', '-NextSharedRuntime', $NextSharedRuntime, '-NextSharedSources', $NextSharedSources, '-Prefetch', $Prefetch)
+    } else { $a += @('-Sdk', $Sdk) }
     if ($previous.inputs -and $previous.inputs['private-rules'] -ne (Sha $PrivateRules)) { $a += '-NoPrivacyCache' }
     if ($MinorReason) { $a += @('-MinorReason', $MinorReason) }
     if ($MajorReason) { $a += @('-MajorReason', $MajorReason) }
@@ -1821,10 +1871,8 @@ try {
     # fetch 可能新建、更新或移除发版分支。改组件之前，核对实际会用的基线。
     if ($KeepIncoming -and -not $NoFetch) { Assert-IncomingTools }
     if ($NoNextBridge) { Assert-NoNextBridgeTools }
-    $prevTag = Invoke-Git $Repository for-each-ref --format='%(refname:strip=2)' 'refs/tags/v*' |
-        Where-Object { $_ -match '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$' } |
-        Sort-Object { [version]($_.Substring(1)) } | Where-Object { [version]($_.Substring(1)) -lt [version]$Version } | Select-Object -Last 1
-    if (-not $prevTag) { throw "$Repository 里没有比 $Version 小的发布 tag：先 git fetch upstream --tags" }
+    $guardArgs = @(if ($NextEngineManifest) { '--next-engine-manifest', $NextEngineManifest })
+    $prevTag = Invoke-Tool release-version-check --repository $Repository --build $Build --version $Version "--minor-reason=$MinorReason" "--major-reason=$MajorReason" @guardArgs
     $PrevBranch = "release/$(Get-ReleaseVersionLine ($prevTag.Substring(1)))"
     Note "上一版 $prevTag（源码仓库的上一版分支 $PrevBranch）"
     # 上一版有没有带过新引擎：决定 QEMU 11 的清单是第一次发还是接着上一版的分支（只在带新引擎时才看）
@@ -2003,8 +2051,7 @@ try {
     # ================= 6. replay
     $script:CurrentStage = 'replay'
     Step "6. 源码仓库本地回放（$SrcRoot，不推）"
-    $sources = Invoke-Replay
-    $sources = @($sources) + @(Invoke-ReplayWindow)
+    $sources = @(if (-not $NextOnly) { @(Invoke-Replay) + @(Invoke-ReplayWindow) })
     if ($NextEngine) {
         $sources = @($sources) + @(Invoke-ReplayNextGoldfish) + @(Invoke-ReplayNextQemu $FirstNext)
     }
