@@ -30,7 +30,17 @@ sys.path.insert(0, str(REPO / "scripts"))
 import checks
 import window_source
 from launcher_compat import check_launcher_constants
+# Python -I deliberately omits the script directory.
+sys.path.insert(0, str(HERE))
 IDENTITY = checks.MAINTAINER
+
+
+def next_source_support():
+    # Window-only and Classic tools do not need the Next source helper.
+    import next_source_closure
+    return next_source_closure
+
+
 # Public version X.Y.Z. Up to 0.40 it was 0.<N>.<P> from the build mas<N> (P: repack count); since then the version is
 # given on its own (--version, release.ps1 -Version) and the build is only recorded next to it ("build" in the manifest
 # and the machine line). Without --version the old rule still applies: mas30 and mas32 were published as
@@ -1358,6 +1368,10 @@ def preflight(args):
         repo = getattr(args, "repository", None)
         engine_info = next_engine_info(next_engine, next_engine_manifest, version,
                                        Path(repo) / "patches/series.json" if repo else None)
+        if getattr(args, "verify_next_source_offer", False):
+            _, lock = next_source_inputs(args.baseline, engine_info,
+                                         shared_glib_zip=shared_glib_zip(args, getattr(args, "next_only", False)))
+            next_source_support().check_firmware_zip(next_engine, lock)
     # Once a release shipped the new engine every later one must carry it, or the incremental update deletes it.
     check_next_engine_carried(getattr(args, "repository", None), version, bool(next_engine))
     upstream = engine_info["version"] if next_only else sdk_upstream(args.sdk)
@@ -2812,6 +2826,20 @@ def engine_members(archive):
     return members
 
 
+def load_next_build_manifest(path):
+    def unique_fields(pairs):
+        result = {}
+        names = set()
+        for key, value in pairs:
+            folded = key.casefold()
+            if folded in names or (folded == "thirdpartyinputs" and key != "thirdPartyInputs"):
+                raise ValueError(f"new engine manifest: duplicate or noncanonical field {key!r}")
+            names.add(folded)
+            result[key] = value
+        return result
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+
+
 def next_engine_info(archive, manifest_path, version, series_path=None, base_md=None):
     """Check the new engine's built ZIP against its build manifest, the marker inside it and this
     checkout's planned next/ patch series, and return the metadata the package manifests record.
@@ -2821,7 +2849,7 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
     archive = Path(archive)
     if not archive.is_file():
         raise FileNotFoundError(archive)
-    manifest = load(manifest_path)
+    manifest = load_next_build_manifest(manifest_path)
     if not isinstance(manifest, dict):
         raise ValueError(f"{manifest_path}: not a JSON object")
     schema = manifest.get("schema")
@@ -2915,6 +2943,8 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
         raise
     info = {"version": marker_version, "base_commit": base_commit, "series": series, "upstream": upstream,
             "artifact": {"name": artifact.get("name"), "size": size, "sha256": digest}}
+    if "thirdPartyInputs" in manifest:
+        info["thirdPartyInputs"] = manifest["thirdPartyInputs"]
     goldfish = next(g for g in series if g["repo"] == NEXT_PATCH_REPOS["goldfish"])
     if goldfish["base"] != base_commit:
         raise ValueError("new engine marker: base_commit does not match the goldfish base")
@@ -3800,6 +3830,61 @@ def render_csv(rows):
     return buf.getvalue()
 
 
+def next_distribution_notices(dest):
+    """Add package NOTICE entries and bundle verbatim license texts for shipped Next files."""
+    engine = dest / "sdk/emulator" / ENGINE_NEXT
+    if not (engine / ENGINE_MARKER_FILES[1]).is_file():
+        return "", []
+    next_sources = next_source_support()
+    lock = next_sources.load_lock()
+    firmware = lock["components"]["firmware"]
+    offer = "https://github.com/ModAVD/ModAVD/blob/main/tools/pubrel/NEXT-SOURCE-OFFER.md"
+    entries = [
+        ("Windows Next QEMU (FFmpeg and x264 linked)", "GPL-2.0-or-later", (ENGINE_MARKER_FILES[1],),
+         "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html", offer, ("FFmpeg-x264-GPL-2.0.txt",),
+         "This Windows Next binary links FFmpeg and x264 and is distributed as a whole under GPL-2.0-or-later "
+         "for that linked configuration. See SOURCES.txt sections for Next and its third-party sources. "
+         "Individual upstream notices remain applicable."),
+    ]
+    for name, key, license_name, license_files, link in (
+        ("SeaBIOS 1.17.0", "seabios", "LGPL-3.0 (SeaBIOS)", ("SeaBIOS-LGPL-3.0.txt", "SeaBIOS-GPL-3.0.txt"),
+         "https://www.gnu.org/licenses/lgpl-3.0.html"),
+        ("iPXE EFI ROMs", "ipxe", "GPL-2.0 with applicable UBDL and file-specific terms",
+         ("iPXE-GPL-2.0.txt", "iPXE-UBDL.txt"), "https://ipxe.org/licence"),
+    ):
+        files = tuple("share/qemu/" + n for n, record in lock["firmware"].items()
+                      if record["source"] == key and (engine / "share/qemu" / n).is_file())
+        if files:
+            component = firmware[key]
+            entries.append((name, license_name, files, link, component["upstream"], license_files,
+                            f"Source commit: {component['commit']}. See the applicable license texts."))
+    txt, md, rows = [], [], []
+    for name, license_name, files, link, source, license_files, note in entries:
+        for filename in license_files:
+            checked = next_sources.checked_file(HERE / "config/next-notice-licenses", filename, lock["notice_licenses"][filename])
+            content = checked.read_bytes()
+            target = dest / "LICENSES" / filename
+            if target.exists():
+                if target.read_bytes() != content:
+                    raise ValueError(f"Next license text would overwrite a different file: {filename}")
+            else:
+                target.write_bytes(content)
+        file_list = [f"./{ENGINE_NEXT}/{n}" for n in files]
+        references = " ".join(f"LICENSES/{n}" for n in license_files)
+        txt.extend(["", "Notices for file(s):", *file_list, f"The notices is included for the library: {name}",
+                    f"License: {license_name}; full texts: {references}.", f"Source: {source}", note, ""])
+        md.extend([f"### {name}", "", note, "", "License texts: " +
+                   ", ".join(f"[{n}](../../../LICENSES/{n})" for n in license_files) + ".", "", f"Source: {source}", ""])
+        rows.append([name, link, license_name, " ".join(file_list), source, f"{note} Full texts: {references}."])
+    notice = engine / "notice.md"
+    original = notice.read_text(encoding="utf-8-sig") if notice.is_file() else "# Open Source Software Notices\n"
+    heading = "## ModAVD Windows Next distribution"
+    if heading in original:
+        raise ValueError("Next engine notice already contains the package distribution section")
+    notice.write_text(original.rstrip() + "\n\n" + heading + "\n\n" + "\n".join(md), encoding="utf-8")
+    return "\n".join(txt) + "\n", rows
+
+
 def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=None):
     """Bring the P3-reviewed NOTICE.txt / NOTICE.csv up to what this package ships: ICON_NOTICE_EDITS
     (and the icon entry's name and note in NOTICE.csv), SCRIPT_NOTICE_EDITS (and SCRIPT_CSV_LICENSE), NOTICE_GONE_FILES out of their entries, NOTICE_MORE_FILES into entries already there, config/notice-additions.* at the end of Part 2
@@ -3847,7 +3932,8 @@ def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=N
     if bridge:
         bridge_txt, bridge_csv = bridge_notices()
         additions += bridge_txt.rstrip("\n") + "\n\n"
-    path.write_text(text[:part3[0].start()] + additions + text[part3[0].start():], encoding="utf-8")
+    next_txt, next_rows = next_distribution_notices(dest)
+    path.write_text(text[:part3[0].start()] + additions + next_txt + text[part3[0].start():], encoding="utf-8")
 
     path = dest / "LICENSES/NOTICE.csv"
     original = path.read_text(encoding="utf-8-sig")
@@ -3903,7 +3989,7 @@ def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=N
         if more[0] != rows[0]:
             raise ValueError("config/notice-bridge-next.csv: header differs from NOTICE.csv")
         added += more[1:]
-    path.write_text(render_csv(rows + added[1:]), encoding="utf-8")
+    path.write_text(render_csv(rows + added[1:] + next_rows), encoding="utf-8")
 
 
 def check_notice_coverage(dest):
@@ -5282,6 +5368,18 @@ def bundle(args):
     data = load(out / "snapshot.json")
     name = "ModAVD-" + data["version"] + "-sources"
     source = out / "source"
+    if engine := data.get("engine_next"):
+        next_sources = next_source_support()
+        lock = next_sources.load_lock()
+        next_sources.check_engine_base(lock, engine)
+        check_staged_next_firmware(out, data["version"], lock)
+        no_links(source)
+        if load(source / next_sources.LOCK_NAME) != lock:
+            raise ValueError("Next source offer: staged lock does not match the reviewed registration")
+        next_sources.check_assets(source, lock)
+        next_sources.check_shared_glib_files(source, lock)
+        if next_sources.describe(lock, engine) not in (source / "SOURCES.txt").read_text(encoding="utf-8"):
+            raise ValueError("Next source offer: staged SOURCES.txt is missing the registered Next sources")
     files = sorted(source.iterdir())
     (source / "SHA256SUMS.txt").write_text("".join(f"{sha(p)}  {p.name}\n" for p in files), encoding="utf-8")
     stage = out / "work/source-bundle" / name
@@ -5509,8 +5607,7 @@ def privacy_release(args):
         raise ValueError("Privacy failures; see logs/privacy.json")
 
 
-PRIVACY_CACHE_VERSION = 1
-PRIVACY_ARCHIVES = (".tar.xz", ".tar.gz")   # what privacy.scan_files opens and scans member by member
+PRIVACY_CACHE_VERSION = 2
 
 
 def privacy_fingerprint(privacy):
@@ -5534,15 +5631,19 @@ def privacy_entry_ok(entry):
     """An entry as cached_privacy_scan writes it. Anything else is dropped and its file scanned again."""
     return (isinstance(entry, dict) and type(entry.get("files")) is int and entry["files"] >= 1
             and isinstance(entry.get("allowed"), list)
-            and all(isinstance(a, dict) and all(isinstance(a.get(k), str) for k in PRIVACY_ALLOWED_FIELDS) for a in entry["allowed"]))
+            and all(isinstance(a, dict) and all(isinstance(a.get(k), str) for k in PRIVACY_ALLOWED_FIELDS)
+                    and all(k not in a or isinstance(a[k], str) for k in ("archive_sha256", "archive_member"))
+                    for a in entry["allowed"]))
 
 
 def privacy_key(path, name):
     """The file's SHA-256 and where an exception by path would look, as privacy.scan_files computes it: the name
     without the ModAVD-<version>-<platform>/ folder of the package (so an unchanged file of the last release hits).
     An archive is checked member by member under the member names, so only its content counts."""
+    from privacy import is_source_archive
+
     digest = sha(path)
-    if name.endswith(PRIVACY_ARCHIVES):
+    if is_source_archive(name):
         return digest + "\t!archive"
     logical = name.split("!", 1)[-1]
     if logical.startswith("ModAVD-") and "/" in logical:
@@ -5579,37 +5680,34 @@ def cached_privacy_scan(privacy, files, allowlist, cache_path, write_only=False)
                 note = "scanner or rules changed, cache dropped"
         except (ValueError, KeyError, TypeError, AttributeError):
             note = "cache unreadable, dropped"
-    # read as privacy.scan_files reads it
-    exceptions = load(allowlist)["exceptions"]
-    by_file = {(e["file_sha256"], e["rule"], e["string_sha256"]) for e in exceptions if "file_sha256" in e}
-    by_path = {(e["path"], e["rule"], e["string_sha256"]) for e in exceptions if "path" in e}
-    def still_allowed(a):
-        return (a["file_sha256"], a["rule"], a["string_sha256"]) in by_file or (a["path"], a["rule"], a["string_sha256"]) in by_path
+    rules = privacy.read_allowlist(allowlist)
     report = {"files_scanned": 0, "failures": [], "allowed": []}
     fresh, todo = {}, []
     for path, name in files:
         key = privacy_key(path, name)
         entry = entries.get(key)
-        if entry is not None and all(still_allowed(a) for a in entry["allowed"]):
+        if entry is not None and all(privacy.allowed_exception(a, rules, name) for a in entry["allowed"]):
             report["files_scanned"] += entry["files"]
             report["allowed"] += [{"file": name + a["member"], **{k: v for k, v in a.items() if k != "member"}} for a in entry["allowed"]]
             fresh[key] = entry
         else:
             todo.append((path, name, key))
     # plain files in one pass; each archive on its own, so its member count and exceptions stay its own
-    batches = [[t for t in todo if not t[1].endswith(PRIVACY_ARCHIVES)]] + [[t] for t in todo if t[1].endswith(PRIVACY_ARCHIVES)]
+    batches = [[t for t in todo if not privacy.is_source_archive(t[1])]] + [[t] for t in todo if privacy.is_source_archive(t[1])]
     for batch in [b for b in batches if b]:
         sub = privacy.scan_files([(p, n) for p, n, _ in batch], allowlist)
         for k in ["failures", "allowed"]:
             report[k] += sub[k]
         report["files_scanned"] += sub["files_scanned"]
         for path, name, key in batch:
-            archive = name.endswith(PRIVACY_ARCHIVES)
+            archive = privacy.is_source_archive(name)
             mine = (lambda e: e["file"].startswith(name + "!")) if archive else (lambda e: e["file"] == name)
             if any(mine(e) for e in sub["failures"]):
                 continue
             fresh[key] = {"files": sub["files_scanned"] if archive else 1,
-                          "allowed": [{"member": e["file"][len(name):], **{k: e[k] for k in ("path", "rule", "file_sha256", "string_sha256")}}
+                          "allowed": [{"member": e["file"][len(name):],
+                                       **{k: e[k] for k in ("path", "rule", "file_sha256", "string_sha256",
+                                                            "archive_sha256", "archive_member") if k in e}}
                                       for e in sub["allowed"] if mine(e)]}
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     temp = cache_path.with_name(cache_path.name + ".tmp")
@@ -5617,6 +5715,83 @@ def cached_privacy_scan(privacy, files, allowlist, cache_path, write_only=False)
     os.replace(temp, cache_path)
     report["cache"] = {"file": str(cache_path), "hits": len(files) - len(todo), "scanned": len(todo), "note": note}
     return report
+
+
+def shared_glib_zip(args, next_only):
+    if not next_only:
+        return None
+    archive = getattr(args, "next_shared_sources", None)
+    if not archive:
+        raise ValueError("Next source offer: Next-only needs the v0.53.0 shared source ZIP for GLib")
+    no_links(archive)
+    return archive
+
+
+def next_source_inputs(baseline, engine, *, shared_glib_zip=None):
+    next_sources = next_source_support()
+    lock = next_sources.load_lock()
+    next_sources.check_engine_base(lock, engine)
+    if not baseline:
+        raise ValueError("Next source offer requires --baseline with next-sources/; see tools/pubrel/NEXT-SOURCE-OFFER.md")
+    src = Path(baseline) / next_sources.BASELINE_DIR
+    no_links(src)
+    next_sources.check_assets(src, lock)
+    if shared_glib_zip:
+        next_sources.check_shared_glib_zip(shared_glib_zip, lock)
+    else:
+        shared = Path(baseline) / "source"
+        no_links(shared)
+        next_sources.check_shared_glib_files(shared, lock)
+    return src, lock
+
+
+def release_preflight(args):
+    # The actual engine build manifest and ZIP are verified first by the existing
+    # preflight. Source correspondence adds the base and shipped ROM byte check.
+    args.verify_next_source_offer = True
+    preflight(args)
+
+
+def check_staged_next_firmware(out, version, lock):
+    qemu = out / "release" / package_name(version) / "sdk/emulator/engine-next/share/qemu"
+    no_links(qemu)
+    next_source_support().check_firmware(qemu, lock)
+
+
+def release_sources(args):
+    # This is the common source stage for dual and Next-only releases. Wrap the
+    # baseline writer so an early return in either layout cannot drop the offer.
+    out = Path(args.output)
+    data = load(out / "snapshot.json")
+    engine = data.get("engine_next")
+    if not engine:
+        sources(args)
+        return
+    next_sources = next_source_support()
+    src, lock = next_source_inputs(args.baseline, engine,
+                                   shared_glib_zip=shared_glib_zip(args, data.get("next_only")))
+    check_staged_next_firmware(out, data["version"], lock)
+    sources(args)
+    dest = out / "source"
+    next_sources.check_shared_glib_files(dest, lock)
+    summary_path = out / "logs/source-assets.json"
+    summary = load(summary_path)
+    for name, record in sorted(lock["assets"].items()):
+        target = dest / name
+        if target.exists() or target.is_symlink():
+            raise ValueError(f"Next source offer filename collides with baseline: {name}")
+        copy(src / name, target)
+        next_sources.checked_file(dest, name, record)
+        summary.append({"file": name, "action": "registered-next-source", "sha256": record["sha256"]})
+    lock_path = dest / next_sources.LOCK_NAME
+    if lock_path.exists() or lock_path.is_symlink():
+        raise ValueError("Next source offer lock collides with baseline")
+    save(lock_path, lock)
+    summary.append({"file": lock_path.name, "action": "registered-next-source", "sha256": sha(lock_path)})
+    save(summary_path, summary)
+    sources_txt = dest / "SOURCES.txt"
+    text = next_sources.replace_description(sources_txt.read_text(encoding="utf-8-sig"), lock, engine)
+    sources_txt.write_text(text, encoding="utf-8")
 
 
 def main():
@@ -5672,11 +5847,11 @@ def main():
     args = parser.parse_args()
     # a real package always carries the ModAVDExtras files (see pinned_components); only unit tests build without
     args.require_extras = True
-    commands = {"snapshot": snapshot_data, "window-snapshot": window_snapshot_data, "preflight": preflight, "own": lambda a: owned(a, True), "check-owned": owned,
+    commands = {"snapshot": snapshot_data, "window-snapshot": window_snapshot_data, "preflight": release_preflight, "own": lambda a: owned(a, True), "check-owned": owned,
                 "launcher-check": lambda a: print(json.dumps(launcher_source(a))),
                 "launcher-status": lambda a: print(launcher_status(a.launcher_repo)),
                 "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay, "incoming": incoming,
-                "sources": sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
+                "sources": release_sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
                 "privacy-release": privacy_release, "changelog-collect": collect_command, "incoming-pr": incoming_pr_command,
                 "component-notes": component_notes_command, "next-version": next_version_command,
                 "component-tag": component_tag_command, "release-version-check": release_version_check_command,

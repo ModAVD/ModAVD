@@ -10,6 +10,8 @@
 和本机有关的路径（源码树、临时目录、外部输入）一律是参数；没给的从本机配置取，见 [tools/README.md](../README.md)
 和 [tools/local.example.psd1](../local.example.psd1)。两处都没有就报错，不猜默认值。
 
+带 Windows 新引擎的版本，先按 [Next 对应源码登记](NEXT-SOURCE-OFFER.md) 准备发版基准内的 `next-sources\`：从钉表的官方原址或同哈希的补充镜像取原件，不解包、不重新压缩。预检按 AOSP 基准和固件字节核，不按新 ZIP 的整包摘要登记对应源码。
+
 ## 版本号
 
 公开版本号 `X.Y.Z` 不用手填（[#341](https://github.com/ModAVD/ModAVD/issues/341)）。不给 `-Version` 时，`release-chain.ps1`、`chain-components.ps1`、`collect-changelog.ps1` 和 `release.ps1` 按发版克隆里最大的 `vX.Y.Z` tag 和 `changelog.json` 里对应的构建号算（`python -I tools/pubrel/release_tools.py next-version --build 0.45`）。模拟器重编了进第二位，版本为 `X.(Y+1).0`：0.54 起经典引擎本体固定在 0.53.0、不再重编，「模拟器重编」指新引擎这一版重编了（带 `-NextEngineManifest` 时按成品标记的版本比上一版新来判断，成品要按这一版的版本号编；还没编时 `chain-components.ps1`、`collect-changelog.ps1` 给 `-EngineRebuilt`），经典引擎真重编了（`-Build` 和上一版不同）也算。只换窗口程序（`build-sdk.ps1 -WindowOnly`）、管理器或其他组件时只进第三位，版本为 `X.Y.(Z+1)`。预检按同样的规矩核：新引擎这一版重编了，版本号就要进第二位、第三位归零。手填 `-Version` 仍要过预检，版本号不合规或 ModAVD 已有这个 tag 就停。
