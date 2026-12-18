@@ -1,18 +1,18 @@
-From 2b991287a69b4867510d6adb3b9c416fb554650d Mon Sep 17 00:00:00 2001
+From 51963f338ee7e3006ac60264b490beefe2d4aba3 Mon Sep 17 00:00:00 2001
 From: wess09 <152146621+wess09@users.noreply.github.com>
-Date: Sat, 19 Dec 2026 03:21:43 +0800
+Date: Sat, 19 Dec 2026 07:14:00 +0900
 Subject: [PATCH] windows-next: count primary Android guest display presents
 
 ---
- emulator/libs/display_pipeline/BUILD.bazel    | 11 +++++
- .../display_pipeline/guest_present_meter.cc   | 16 +++++++
- .../goldfish/display/guest_present_meter.h    | 47 +++++++++++++++++++
- .../goldfish/display/guest_present_meter_c.h  | 22 +++++++++
+ emulator/libs/display_pipeline/BUILD.bazel    | 11 +++
+ .../display_pipeline/guest_present_meter.cc   | 19 +++++
+ .../goldfish/display/guest_present_meter.h    | 73 +++++++++++++++++++
+ .../goldfish/display/guest_present_meter_c.h  | 22 ++++++
  .../emulator_controller_methods/BUILD.bazel   |  1 +
- .../display_service.cc                        | 32 +++++++++++++
+ .../display_service.cc                        | 30 ++++++++
  .../hal/virtio_gpu_gfxstream/BUILD.bazel      |  1 +
- .../virtio_gpu_gfxstream.c                    |  7 +++
- 8 files changed, 137 insertions(+)
+ .../virtio_gpu_gfxstream.c                    |  7 ++
+ 8 files changed, 164 insertions(+)
  create mode 100644 emulator/libs/display_pipeline/guest_present_meter.cc
  create mode 100644 emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter.h
  create mode 100644 emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter_c.h
@@ -38,10 +38,13 @@ index c3bb4a0..3c4f3ca 100644
 +)
 diff --git a/emulator/libs/display_pipeline/guest_present_meter.cc b/emulator/libs/display_pipeline/guest_present_meter.cc
 new file mode 100644
-index 0000000..c6422f0
+index 0000000..49c54ad
 --- /dev/null
 +++ b/emulator/libs/display_pipeline/guest_present_meter.cc
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,19 @@
++// Copyright 2026 ModAVD contributors.
++// SPDX-License-Identifier: Apache-2.0
++
 +#include "goldfish/display/guest_present_meter.h"
 +
 +namespace {
@@ -55,68 +58,97 @@ index 0000000..c6422f0
 +    PrimaryGuestPresentMeter().Record(goldfish::display::GuestPresentMeter::Clock::now());
 +}
 +
-+GoldfishGuestPresentStats goldfish_read_primary_guest_present_stats() {
-+    return PrimaryGuestPresentMeter().Read();
++int32_t goldfish_read_primary_guest_present_fps() {
++    return PrimaryGuestPresentMeter().Read(goldfish::display::GuestPresentMeter::Clock::now());
 +}
 diff --git a/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter.h b/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter.h
 new file mode 100644
-index 0000000..96642f0
+index 0000000..a640417
 --- /dev/null
 +++ b/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter.h
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,73 @@
++// Copyright 2026 ModAVD contributors.
++// SPDX-License-Identifier: Apache-2.0
++
 +#pragma once
 +
 +#include <atomic>
 +#include <chrono>
-+#include <limits>
 +
 +#include "goldfish/display/guest_present_meter_c.h"
 +
 +namespace goldfish::display {
 +
-+// Every increment originates in one successful primary scanout RESOURCE_FLUSH.
-+// Reads, repeats of the current surface and empty wall-clock seconds do not
-+// commit samples. Closing a nonempty bucket always requires an actual flush.
++// Only a successful guest RESOURCE_FLUSH for primary scanout calls Record.
 +class GuestPresentMeter {
 +public:
 +    using Clock = std::chrono::steady_clock;
-+    // Record() has exactly one producer: this device's QEMU command handler
-+    // holds the BQL. Publish atomically; the RPC thread must never make the
-+    // QEMU thread wait on a cross-thread meter lock.
++
++    // QEMU holds the BQL for the sole producer. A single lock-free snapshot
++    // keeps the guest command handler independent of the screenshot thread.
 +    void Record(Clock::time_point now) {
 +        constexpr auto interval = std::chrono::seconds(1);
-+        if (submitted_ == 0) {
++        if (count_ == 0 || now - last_present_ > interval) {
++            // Start a fresh window after silence. Never publish the incomplete
++            // window preceding the pause, even if the stream did not poll it.
 +            start_ = now;
++            count_ = 0;
++            if (last_fps_ != kUnknown) last_fps_ = 0;
 +        } else if (now - start_ >= interval) {
-+            last_fps_.store(count_, std::memory_order_relaxed);
-+            start_ = now - ((now - start_) % interval);
++            last_fps_ = count_;
++            start_ = now;
 +            count_ = 0;
 +        }
-+        if (count_ < (std::numeric_limits<uint32_t>::max)()) ++count_;
-+        published_submitted_.store(++submitted_, std::memory_order_release);
++        if (count_ < kMaxFps) ++count_;
++        last_present_ = now;
++        snapshot_.store((Tick(now) << kRateBits) | last_fps_, std::memory_order_relaxed);
 +    }
 +
-+    GoldfishGuestPresentStats Read() const {
-+        return {published_submitted_.load(std::memory_order_acquire),
-+                last_fps_.load(std::memory_order_relaxed)};
++    // May be called from any screenshot stream even while guest frames stop.
++    // The timed stream wake does not substitute any host refresh statistic.
++    int Read(Clock::time_point now) const {
++        const auto snapshot = snapshot_.load(std::memory_order_relaxed);
++        const auto fps = snapshot & kRateMask;
++        if (fps == kUnknown) return GOLDFISH_GUEST_PRESENT_FPS_UNKNOWN;
++        const auto age = (Tick(now) - (snapshot >> kRateBits)) & kTickMask;
++        // The producer might have sampled just after the caller read the
++        // clock; interpret that small negative age as still active.
++        if (age >= 1000000 && age <= kTickMask / 2) return 0;
++        return static_cast<int>(fps);
 +    }
 +
 +private:
++    static constexpr unsigned kRateBits = 14;
++    static constexpr uint64_t kRateMask = (uint64_t{1} << kRateBits) - 1;
++    static constexpr uint64_t kTickMask = (uint64_t{1} << (64 - kRateBits)) - 1;
++    static constexpr uint64_t kUnknown = kRateMask;
++    static constexpr uint32_t kMaxFps = 9999;
++
++    // A microsecond tick wraps after over 35 years. It shares the same atomic
++    // with the sample, so concurrent readers cannot pair data from two frames.
++    static uint64_t Tick(Clock::time_point point) {
++        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
++                                             point.time_since_epoch()).count()) & kTickMask;
++    }
++
 +    static_assert(std::atomic<uint64_t>::is_always_lock_free);
-+    std::atomic<uint64_t> published_submitted_{0};
-+    std::atomic<uint32_t> last_fps_{0};
-+    uint64_t submitted_ = 0;
++    std::atomic<uint64_t> snapshot_{kUnknown};
 +    Clock::time_point start_{};
++    Clock::time_point last_present_{};
 +    uint32_t count_ = 0;
++    uint32_t last_fps_ = static_cast<uint32_t>(kUnknown);
 +};
 +
 +}  // namespace goldfish::display
 diff --git a/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter_c.h b/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter_c.h
 new file mode 100644
-index 0000000..d7d31b0
+index 0000000..2ac268f
 --- /dev/null
 +++ b/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter_c.h
 @@ -0,0 +1,22 @@
++// Copyright 2026 ModAVD contributors.
++// SPDX-License-Identifier: Apache-2.0
++
 +#pragma once
 +
 +#include <stdint.h>
@@ -125,16 +157,13 @@ index 0000000..d7d31b0
 +extern "C" {
 +#endif
 +
-+typedef struct GoldfishGuestPresentStats {
-+    uint64_t submitted;
-+    // Zero means this process has not finalized a nonempty bucket yet.
-+    uint32_t last_committed_fps;
-+} GoldfishGuestPresentStats;
++enum { GOLDFISH_GUEST_PRESENT_FPS_UNKNOWN = -1 };
 +
 +// Only successful guest flushes presented to scanout 0 call this function.
 +void goldfish_record_primary_guest_present(void);
 +
-+GoldfishGuestPresentStats goldfish_read_primary_guest_present_stats(void);
++// Unknown before a complete measurement, zero after a full second of silence.
++int32_t goldfish_read_primary_guest_present_fps(void);
 +
 +#ifdef __cplusplus
 +}  // extern "C"
@@ -152,29 +181,26 @@ index 927987d..1c7c7a6 100644
          "//emulator/libs/eventing",
          "//emulator/libs/fps_calculator",
 diff --git a/emulator/plugin/grpc/services/emulator_controller_methods/display_service.cc b/emulator/plugin/grpc/services/emulator_controller_methods/display_service.cc
-index 14d4193..82fd8b0 100644
+index 14d4193..1e7a379 100644
 --- a/emulator/plugin/grpc/services/emulator_controller_methods/display_service.cc
 +++ b/emulator/plugin/grpc/services/emulator_controller_methods/display_service.cc
-@@ -12,6 +12,10 @@
- // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- // See the License for the specific language governing permissions and
- // limitations under the License.
-+#include "goldfish/display/guest_present_meter_c.h"
-+
-+#include <chrono>
-+
- #include "display_service.h"
+@@ -16,6 +16,7 @@
  
  #include <algorithm>
-@@ -257,6 +261,7 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
-     absl::Hash<std::string> hasher;
-     ::goldfish::FpsCalculator fps_calculator(10);
- 
-+
-     bool client_available = !context->IsCancelled();
- 
-     bool last_frame_was_empty = reply.format().width() == 0;
-@@ -264,6 +269,16 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
+ #include <array>
++#include <chrono>
+ #include <cstdint>
+ #include <cstring>
+ #include <memory>
+@@ -49,6 +50,7 @@
+ #include "goldfish/display/display_frames.h"
+ #include "goldfish/display/frame.h"
+ #include "goldfish/display/geometry.h"
++#include "goldfish/display/guest_present_meter_c.h"
+ #include "goldfish/display/multi_display_callbacks.h"
+ #include "goldfish/display/pixman_display.h"
+ #include "goldfish/display/write_png.h"
+@@ -264,6 +266,16 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
      ::goldfish::display::SharedDisplay display;
      const bool hw_sensor_hinge = ::goldfish::avd::GetAvd().Props().hw_config.hw_sensor_hinge;
      const bool foldable_primary = hw_sensor_hinge && request->display() == 0;
@@ -186,32 +212,40 @@ index 14d4193..82fd8b0 100644
 +    const bool report_guest_frames =
 +            request->display() == 0 && !foldable_primary && fps_option != metadata.end() &&
 +            fps_option->second == "1";
-+    uint32_t last_guest_fps_sent = 0;
++    int32_t last_guest_fps_sent = GOLDFISH_GUEST_PRESENT_FPS_UNKNOWN;
 +    auto last_guest_probe = std::chrono::steady_clock::time_point{};
      while (!context->IsCancelled()) {
          auto res = mMultiDisplay.GetActiveDisplay(request->display(), hw_sensor_hinge);
          if (res.ok()) {
-@@ -564,6 +579,23 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
+@@ -455,6 +467,23 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
+             need_sync = std::exchange(displays_dirty, false);
+         }
+ 
++        // AwaitWithTimeout wakes even if no guest frame arrives. Check before
++        // any screenshot read or retry can bypass the telemetry update.
++        if (report_guest_frames && !context->IsCancelled()) {
++            const auto now = std::chrono::steady_clock::now();
++            if (now - last_guest_probe >= std::chrono::milliseconds(100)) {
++                last_guest_probe = now;
++                const auto fps = goldfish_read_primary_guest_present_fps();
++                if (fps != GOLDFISH_GUEST_PRESENT_FPS_UNKNOWN && fps != last_guest_fps_sent) {
++                    // Keep the negotiated v1 control record separate from pixels.
++                    Image telemetry;
++                    telemetry.set_image("modavd.guest-present-fps.v1:" + std::to_string(fps));
++                    if (!writer->Write(telemetry)) break;
++                    last_guest_fps_sent = fps;
++                }
++            }
++        }
++
+         bool should_read = first_time || retrying || wake_by_fold;
+         if (foldable_primary) {
+             auto active_res = mMultiDisplay.GetActiveDisplay(request->display(), hw_sensor_hinge);
+@@ -564,6 +593,7 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
              }
              last_frame_was_empty = empty_frame;
          }
 +
-+        if (report_guest_frames && client_available && !context->IsCancelled()) {
-+            const auto now = std::chrono::steady_clock::now();
-+            if (now - last_guest_probe >= std::chrono::milliseconds(100)) {
-+                last_guest_probe = now;
-+                const auto stats = goldfish_read_primary_guest_present_stats();
-+                if (stats.last_committed_fps && stats.last_committed_fps != last_guest_fps_sent) {
-+                    // No ImageFormat, pixels, timestamp or image sequence.
-+                    // This short, versioned string is an opt-in control record.
-+                    Image telemetry;
-+                    telemetry.set_image("modavd.guest-present-fps.v1:" +
-+                                        std::to_string(stats.last_committed_fps));
-+                    client_available = writer->Write(telemetry);
-+                    if (client_available) last_guest_fps_sent = stats.last_committed_fps;
-+                }
-+            }
-+        }
      }
      return Status::OK;
  }
@@ -252,3 +286,5 @@ index 3487ba5..414a7b5 100644
              dpy_gfx_update_full(scanout->con);
          }
      }
+-- 
+2.56.1
