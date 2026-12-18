@@ -103,9 +103,9 @@ pwsh -NoProfile -File tools/build/build-sdk.ps1 -Build 0.42 -WhatIf
 
 Needs a full checkout. Parameters and steps: [tools/pubrel/README.en.md](../pubrel/README.en.md), "Build". From 0.54 releases normally do not take this path.
 
-## Independent Fishtank test archive (E33)
+## Independent Fishtank archive (E33)
 
-For a **local test fixture**, use a new short checkout made from the exact public ModAVD manifest revision in
+For the independent Windows window archive, use a new short checkout from the exact public ModAVD manifest revision in
 [`window-source-lock.json`](window-source-lock.json), not a copy of a base Classic SDK or an existing `objs`.
 Use the slim build above to configure only and run `fishtank.py build`; don't run the `install` step that copies the EXE
 into a Classic SDK. On Windows ensure Git checks out tool aliases as real symlinks (set `core.symlinks=true` only in
@@ -120,12 +120,13 @@ python -I tools/build/package-window.py --source <slim-root> --install <slim-roo
 The producer checks the manifest and 53 clean public project heads (including the three formerly movable organisation
 branch heads), verifies the direct window DLL imports, and checks the **full** install inventory, including both
 locations of the Qt WebEngine resources. It uses the exact Windows names expected by the release reader. Licensing
-inputs must contain window-specific `NOTICE.txt`, `NOTICE.csv` and the full `LGPL-3.0.txt` and `GPL-3.0.txt`,
-together with applicable third-party texts. It writes a ZIP plus schema-1 JSON with the archive and per-file SHA-256
+inputs must contain window-specific `NOTICE.txt` and `NOTICE.csv`, full `LGPL-3.0.txt` and `GPL-3.0.txt` for Qt,
+the pinned QEMU checkout's full `external/qemu/COPYING` as `GPL-2.0.txt`, and applicable third-party texts. The
+GPL-2.0 text retains the QEMU source terms; it does not change the licence of Fishtank's Apache-2.0 source. It writes a ZIP plus schema-1 JSON with the archive and per-file SHA-256
 and size; the ZIP carries the 53-project **build-input** lock. Missing, extra or unsafe files stop packaging.
 
 The formal release baseline must contain the same eight official Qt 6.5.3 tarballs as 0.53.0 with the same
 published hashes, and the archive's 53-project lock must match the registered public sources. The source ZIP carries
-the lock and a `SOURCES.txt` section. This is the existing source-package convention, not verification of the
-original Qt Windows CI inputs. Keep local test fixtures out of releases and use reviewed window-specific notices
-for release builds. No Classic engine or updater behavior changes.
+the lock and a `SOURCES.txt` section. This is the existing source-package convention, not proof of the original Qt Windows CI inputs. Release tools validate the hashes of
+the local source assets offline; the mirror link is a source offer, not an online validation step. Use reviewed
+window-specific notices for releases. No Classic engine or updater behavior changes.

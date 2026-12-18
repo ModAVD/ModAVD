@@ -363,9 +363,10 @@ paired JSON has schema=1, kind=standalone-window, platform=win-x64, and version 
 target release without a v prefix. Its archive object and each entry of its files map
 contain size (bytes) and lowercase sha256. Map keys are relative ZIP file paths. The source
 object records repo (an HTTPS source repository), commit (the full revision), toolchain, and
-protocol. The standalone-window group in sdk-inventory-optional.csv defines the required
-runtime floor: retain Qt, WebEngine, mapping dependencies, SwiftShader and runtime assets.
-Supply LICENSES/NOTICE.txt, LICENSES/NOTICE.csv and full license text. Do not include another
+protocol. The consumer requires the exact runtime inventory in tools/build/window-runtime-files.txt,
+with the canonical Windows names, not merely the Manager's floor in sdk-inventory-optional.csv.
+Only licence texts and the registered source lock may be added under LICENSES/. Supply the window
+NOTICE.txt and NOTICE.csv and the full LGPL-3.0, GPL-3.0 and QEMU GPL-2.0 texts. Do not include another
 engine, the old window executable or a nested fishtank.exe. Use the independent producer
 described in tools/build/README.en.md; do not substitute files from a Classic SDK.
 

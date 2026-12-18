@@ -89,23 +89,36 @@ def lock_checkout(root):
     return qemu, raw
 
 
+def check_qemu_full_license(source, licenses):
+    """Keep the full GPL-2.0 text from the same public QEMU checkout."""
+    original = source / "external/qemu/COPYING"
+    supplied = licenses / "GPL-2.0.txt"
+    ordinary(original)
+    ordinary(supplied)
+    norm = lambda p: p.read_bytes().replace(b"\r\n", b"\n")
+    if norm(original) != norm(supplied):
+        raise ValueError("GPL-2.0.txt differs from the full COPYING at the locked QEMU commit")
+
+
 def package_files(install, licenses):
     # Refuse even optional-looking missing files: compare the *entire* recorded Windows install,
     # not just the floor used by the consumer. Normalize only the required Windows names' case.
     members = dict(tree(install))
-    expected = set(INVENTORY.read_text(encoding="utf-8").splitlines())
+    expected = checks.window_runtime_files(canonical=False)
     if members.keys() != expected:
         raise ValueError(f"Incomplete/different Fishtank install; missing {sorted(expected - members.keys())}, "
                          f"unexpected {sorted(members.keys() - expected)}")
     members = {CANONICAL.get(k.casefold(), k): v for k, v in members.items()}
     license_files = {"LICENSES/" + k: v for k, v in tree(licenses)}
-    mandatory = {"LICENSES/NOTICE.txt", "LICENSES/NOTICE.csv", "LICENSES/LGPL-3.0.txt", "LICENSES/GPL-3.0.txt"}
+    mandatory = {"LICENSES/NOTICE.txt", "LICENSES/NOTICE.csv"} | checks.WINDOW_FULL_LICENSES
     if not mandatory <= license_files.keys() or LOCK_MEMBER in license_files:
-        raise ValueError(f"Need independent window notices and LGPL/GPL texts: {sorted(mandatory - license_files.keys())}")
+        raise ValueError(f"Need independent window notices and LGPL/GPL full texts: {sorted(mandatory - license_files.keys())}")
     files = members | license_files
     checks.check_window_paths([*files, LOCK_MEMBER])
-    if set(checks.WINDOW_REQUIRED) - files.keys():
-        raise ValueError("Producer's exact inventory conflicts with the consumer's required window files")
+    checks.check_window_inventory([*files, LOCK_MEMBER])
+    for p in license_files.values():
+        with p.open("rb") as stream:
+            checks.check_window_license_text(stream)
     return files
 
 
@@ -178,6 +191,7 @@ def main():
         if not args.install.resolve().is_relative_to(args.source.resolve() / "objs"):
             raise ValueError("The install must be under objs/ of the verified private source checkout")
         commit, lock = lock_checkout(args.source)
+        check_qemu_full_license(args.source, args.licenses)
         fishtank.check_dependencies(args.install / fishtank.EXE, args.install)
         files = build_archive(args.install, args.licenses, args.output, version=args.version, commit=commit,
                               toolchain=args.toolchain, protocol=args.protocol, source_lock=lock)

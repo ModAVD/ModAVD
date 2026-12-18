@@ -3031,8 +3031,10 @@ def check_window_source_member(inp, registration):
     inp.seek(0)
 
 
-def checked_window_archive(archive, manifest, version, stage=None, *, registration=None):
+def checked_window_archive(archive, manifest, version, stage=None, *, registration):
     """Stream through the pinned archive, never use ZIP extraction paths."""
+    if registration is None:
+        raise ValueError("Independent window requires verified source registration")
     raw = Path(manifest).read_bytes()
     descriptor = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=checks.strict_json_pairs)
     if version is None:
@@ -3040,8 +3042,7 @@ def checked_window_archive(archive, manifest, version, stage=None, *, registrati
         if not isinstance(version, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version):
             raise ValueError("Invalid independent window manifest version")
     files = checks.check_window_descriptor(descriptor, version)
-    if registration is not None:
-        check_registered_window(descriptor, registration)
+    check_registered_window(descriptor, registration)
     with Path(archive).open("rb") as stream:
         if (os.fstat(stream.fileno()).st_size != descriptor["archive"]["size"]
                 or hashlib.file_digest(stream, "sha256").hexdigest() != descriptor["archive"]["sha256"]):
@@ -3065,8 +3066,11 @@ def checked_window_archive(archive, manifest, version, stage=None, *, registrati
                         or entry.flag_bits & 1 or entry.file_size != want["size"]):
                     raise ValueError(f"Independent window ZIP member is not a regular file of the declared size: {name}")
                 with z.open(entry) as inp:
-                    if registration is not None and name == WINDOW_SOURCE_MEMBER:
+                    if name == WINDOW_SOURCE_MEMBER:
                         check_window_source_member(inp, registration)
+                    elif name.startswith("LICENSES/"):
+                        checks.check_window_license_text(inp)
+                        inp.seek(0)
                     if stage is None:
                         digest = hashlib.file_digest(inp, "sha256").hexdigest()
                     else:
@@ -3087,7 +3091,9 @@ def checked_window_archive(archive, manifest, version, stage=None, *, registrati
     }
 
 
-def place_window_archive(archive, manifest, version, emulator, *, registration=None):
+def place_window_archive(archive, manifest, version, emulator, *, registration):
+    if registration is None:
+        raise ValueError("Independent window requires verified source registration")
     target = emulator / "window"
     no_links(target)
     if target.exists() or (emulator / WINDOW_PROGRAM).exists():
@@ -3134,6 +3140,8 @@ def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, se
     independent = groups.pop("standalone-window", set())
     check_inventory(actual, base, groups)
     if window_input:
+        if window_registration is None:
+            raise ValueError("Independent window requires verified source registration")
         if not (next_engine and next_engine_manifest):
             raise ValueError("Independent window needs the Next ZIP and manifest")
         if independent != {"window/" + rel for rel in checks.WINDOW_REQUIRED}:
@@ -4634,6 +4642,8 @@ def window_sources_text(window):
             f"  ModAVD source mirror (unmodified upstream tarballs): {WINDOW_QT_SOURCE_OFFER}\n"
             f"  Mirror checksum file: {WINDOW_QT_SOURCE_SUMS}\n"
             f"{qt}\n"
+            "  Rebuild (pinned Repo manifest, sparse checkout, Fishtank build and packaging):\n"
+            "  https://github.com/ModAVD/ModAVD/blob/main/tools/build/README.en.md#independent-fishtank-archive-e33\n"
             "  This records the release source convention; it is not a reconstruction of the exact\n"
             "  upstream Qt Windows CI inputs. Refer to sdk/emulator/window/LICENSES for licences and notices.\n")
 

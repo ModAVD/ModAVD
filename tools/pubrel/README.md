@@ -379,8 +379,9 @@ LICENSES/window-source-lock.json 及 QEMU 提交须对上仓库钉好的 53 项�
 kind=standalone-window、platform=win-x64，version 必须等于目标发版版本（无 v 前缀）。
 archive 和 files 每条都写 size（字节）与小写 sha256，files 的键为 ZIP 内相对文件路径。
 source 记 repo（HTTPS 源码仓库）、commit（完整提交）、toolchain 和 protocol。
-必需的窗口闭包见 sdk-inventory-optional.csv 的 standalone-window 组；保留 Qt、WebEngine、
-地图相关组件、SwiftShader 和运行时资源，并提供 LICENSES/NOTICE.txt、LICENSES/NOTICE.csv 和完整许可正文。
+发版核 tools/build/window-runtime-files.txt 的完整运行闭包，使用约定的 Windows 大小写；不只是
+sdk-inventory-optional.csv 的管理器下限。只允许在 LICENSES/ 里另加许可文本和登记的锁表；须提供窗口专用
+NOTICE.txt、NOTICE.csv、LGPL-3.0 / GPL-3.0 和 QEMU GPL-2.0 全文。
 归档不带其他引擎、旧窗口 EXE 或顶层以外的 fishtank；用 tools/build/README.md 的独立生产者，不用经典 SDK 文件代替。
 
 组包以整包哈希、逐文件大小和原始 SHA 反查，暂存通过后才移到目标目录。

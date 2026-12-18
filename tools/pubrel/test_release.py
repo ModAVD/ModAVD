@@ -35,6 +35,12 @@ WORK = None
 TEST_RULES = {"rules": {"realname": {"pattern": "Qwerzy|Plonkett", "prefixes": ["Qwerzy", "Plonkett"]}}}
 
 
+def _window_test_registration():
+    # Use the real reviewed source lock and synthetic runtime bytes only. The
+    # live baseline path is tested separately by the real source-check CLI.
+    return {"lock": release.load(release.WINDOW_SOURCE_LOCK)}
+
+
 def synthetic_window_source_baseline(root):
     """Only the tiny Qt payload bytes/checksum authorities are stand-ins.
 
@@ -46,7 +52,7 @@ def synthetic_window_source_baseline(root):
     for name in ("tools/local.ps1", "tools/pubrel/release-chain.ps1", "tools/pubrel/release_tools.py",
                  "tools/pubrel/config/source-projects.txt",
                  "scripts/checks.py", "scripts/privacy.py", "scripts/launcher_compat.py", "manifests/window.xml", "patches/BASE.md",
-                 "patches/series.json", "tools/build/window-source-lock.json"):
+                 "patches/series.json", "tools/build/window-source-lock.json", "tools/build/window-runtime-files.txt"):
         target = fixture / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(release.REPO / name, target)
@@ -1118,7 +1124,7 @@ class ReleaseChecks(unittest.TestCase):
         archive, producer, _ = self.standalone_window_fixture(
             root, entries=lambda files: {n: b for n, b in files.items() if n != "libabseil_dll.dll"})
         with self.assertRaisesRegex(ValueError, r"missing required files: .*libabseil_dll[.]dll"):
-            release.checked_window_archive(archive, producer, "0.50.0")
+            release.checked_window_archive(archive, producer, "0.50.0", registration=_window_test_registration())
 
     def test_independent_window_zip_requires_exact_regular_unencrypted_members(self):
         root = self.folder()
@@ -1131,8 +1137,9 @@ class ReleaseChecks(unittest.TestCase):
             descriptor["archive"] = {"size": archive.stat().st_size, "sha256": release.sha(archive)}
             release.save(manifest, descriptor)
             with self.assertRaisesRegex(ValueError, message):
-                release.checked_window_archive(archive, manifest, "0.50.0")
-        entries = [(n, ("fixture " + n).encode()) for n in descriptor["files"]]
+                release.checked_window_archive(archive, manifest, "0.50.0", registration=_window_test_registration())
+        with zipfile.ZipFile(archive) as original:
+            entries = [(n, original.read(n)) for n in descriptor["files"]]
         for variant, error in [(entries + [("unexpected.dat", b"extra")], "file list differs"),
                                (entries[1:], "file list differs"),
                                (entries + [("directory/", b"")], "directory entry"),
@@ -1148,7 +1155,7 @@ class ReleaseChecks(unittest.TestCase):
         # Exercise handling of the parsed flag, not a password or a real encrypted artifact.
         with mock.patch.object(zipfile.ZipFile, "infolist", encrypted_flag), \
              self.assertRaisesRegex(ValueError, "encrypted entry"):
-            release.checked_window_archive(archive, manifest, "0.50.0")
+            release.checked_window_archive(archive, manifest, "0.50.0", registration=_window_test_registration())
 
     def test_independent_window_manager_ancestor_checks_fail_closed(self):
         own = {"manager": {"repo": "fixture", "commit": "c" * 40}}
@@ -1161,8 +1168,10 @@ class ReleaseChecks(unittest.TestCase):
             release.require_window_manager(own)
 
     def standalone_window_fixture(self, root, entries=None, version="0.50.0"):
-        contents = {n: ("fixture " + n).encode() for n in checks.WINDOW_REQUIRED}
-        contents["LICENSES/SAMPLE.txt"] = b"fixture full license"
+        lock = _window_test_registration()["lock"]
+        qemu = next(item for item in lock["projects"] if item["path"] == "external/qemu")
+        contents = {n: ("fixture " + n).encode() for n in sorted(checks.window_runtime_files() | checks.WINDOW_REQUIRED | checks.WINDOW_FULL_LICENSES)}
+        contents[release.WINDOW_SOURCE_MEMBER] = json.dumps(lock).encode()
         if entries is not None:
             contents = entries(contents)
         archive = root / "window-runtime.zip"
@@ -1170,7 +1179,7 @@ class ReleaseChecks(unittest.TestCase):
             for n, body in contents.items():
                 z.writestr(n, body)
         descriptor = {"schema": 1, "kind": "standalone-window", "platform": "win-x64", "version": version,
-                      "source": {"repo": "https://example.com/team/window", "commit": "a" * 40,
+                      "source": {"repo": qemu["repo"], "commit": qemu["commit"],
                                  "toolchain": "clang 20", "protocol": "emulator gRPC 1"},
                       "archive": {"size": archive.stat().st_size, "sha256": release.sha(archive)},
                       "files": {n: {"size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
@@ -1187,9 +1196,9 @@ class ReleaseChecks(unittest.TestCase):
         cli = [sys.executable, "-B", "-I", "-X", "utf8", str(fixture / "tools/pubrel/release_tools.py"),
                "window-source-check", "--baseline", str(baseline)]
 
-        def run(wanted_lock=lock, source_commit=qemu["commit"]):
+        def run(wanted_lock=lock, source_commit=qemu["commit"], extra=None):
             archive, manifest, descriptor = self.standalone_window_fixture(
-                root, lambda items: {**items, release.WINDOW_SOURCE_MEMBER: json.dumps(wanted_lock).encode()})
+                root, lambda items: {**items, release.WINDOW_SOURCE_MEMBER: json.dumps(wanted_lock).encode(), **(extra or {})})
             descriptor["source"].update(repo=qemu["repo"], commit=source_commit)
             release.save(manifest, descriptor)
             return subprocess.run(cli + ["--window-archive", str(archive), "--window-manifest", str(manifest)],
@@ -1205,6 +1214,9 @@ class ReleaseChecks(unittest.TestCase):
         p = run(source_commit="1" * 40)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("source repo/commit differs", p.stderr)
+        p = run(extra={"Qt6MultimediaAndroidEmu.dll": b"fixture extra module"})
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("outside the runtime inventory", p.stderr)
         target = baseline / "source/qtwebengine-everywhere-src-6.5.3.tar.xz"
         valid = target.read_bytes()
         target.unlink()
@@ -1249,6 +1261,7 @@ class ReleaseChecks(unittest.TestCase):
             self.assertIn(release.WINDOW_QT_SOURCE_OFFER, described)
             self.assertIn(release.WINDOW_QT_SOURCE_SUMS, described)
             self.assertIn(release.WINDOW_QT_UPSTREAM, described)
+            self.assertIn("tools/build/README.en.md#independent-fishtank-archive-e33", described)
             self.assertIn("not a reconstruction", described)
             different = root / "wrong-snapshot"
             different.mkdir()
@@ -1278,7 +1291,7 @@ class ReleaseChecks(unittest.TestCase):
         tree = root / "dual"
         removed, meta = release.copy_sdk(sdk, tree, "0.50.0", *engine, inventory=inventory,
                                          optional_inventory=optional, payload_sums=payload,
-                                         window_input=(archive, producer))
+                                         window_input=(archive, producer), window_registration=_window_test_registration())
         self.assertIn("fishtank.exe", removed)
         self.assertTrue((sdk / "fishtank.exe").is_file())
         self.assertFalse((tree / "sdk/emulator/fishtank.exe").exists())
@@ -1349,9 +1362,9 @@ class ReleaseChecks(unittest.TestCase):
     def test_independent_window_zip_rejects_bad_manifests(self):
         root = self.folder()
         archive, manifest, descriptor = self.standalone_window_fixture(root)
-        release.checked_window_archive(archive, manifest, "0.50.0")
+        release.checked_window_archive(archive, manifest, "0.50.0", registration=_window_test_registration())
         with self.assertRaisesRegex(ValueError, "release version"):
-            release.checked_window_archive(archive, manifest, "0.50.1")
+            release.checked_window_archive(archive, manifest, "0.50.1", registration=_window_test_registration())
         for expect, broken in (("ZIP size or SHA", {**descriptor, "archive": {**descriptor["archive"], "sha256": "0"*64}}),
                                ("required files", {**descriptor, "files": {n:r for n,r in descriptor["files"].items()
                                                                           if "QtWebEngineProcess" not in n}}),
@@ -1360,13 +1373,13 @@ class ReleaseChecks(unittest.TestCase):
             with self.subTest(expect=expect):
                 release.save(manifest, broken)
                 with self.assertRaisesRegex(ValueError, expect):
-                    release.checked_window_archive(archive, manifest, "0.50.0")
+                    release.checked_window_archive(archive, manifest, "0.50.0", registration=_window_test_registration())
         release.save(manifest, descriptor)
         staged = root / "emulator"
         staged.mkdir()
         (staged / "fishtank.exe").write_bytes(b"legacy")
         with self.assertRaisesRegex(ValueError, "collides"):
-            release.place_window_archive(archive, manifest, "0.50.0", staged)
+            release.place_window_archive(archive, manifest, "0.50.0", staged, registration=_window_test_registration())
         self.assertFalse((staged / "window").exists())
 
     def test_independent_window_rejects_ambiguous_names_and_nonregular_members(self):
@@ -1384,11 +1397,61 @@ class ReleaseChecks(unittest.TestCase):
                 if n == "fishtank.exe":
                     item.create_system = 3
                     item.external_attr = 0o120777 << 16
-                z.writestr(item, ("fixture " + n).encode())
+                content = json.dumps(_window_test_registration()["lock"]).encode() if n == release.WINDOW_SOURCE_MEMBER else ("fixture " + n).encode()
+                z.writestr(item, content)
         descriptor["archive"] = {"size": archive.stat().st_size, "sha256": release.sha(archive)}
         release.save(manifest, descriptor)
         with self.assertRaisesRegex(ValueError, "not a regular file"):
-            release.checked_window_archive(archive, manifest, "0.50.0")
+            release.checked_window_archive(archive, manifest, "0.50.0", registration=_window_test_registration())
+
+    def test_registered_runtime_rejects_extra_missing_and_disguised_dlls(self):
+        root = self.folder()
+        for index, (edit, expected) in enumerate((
+            (lambda f: {**f, "Qt6LocationAndroidEmu.dll": b"synthetic extra DLL"}, "outside the runtime inventory"),
+            (lambda f: {**f, "LICENSES/Qt6LocationAndroidEmu.dll": b"synthetic extra DLL"}, "outside the runtime inventory"),
+            (lambda f: {**f, "LICENSES/extra.txt": b"MZ\0synthetic extra DLL"}, "not plain text"),
+            (lambda f: {n: b for n, b in f.items() if n != "lib64/qt/bin/qtwebengine_locales/am.pak"}, "missing runtime inventory"),
+            (lambda f: {("msvcp140.dll" if n == "MSVCP140.dll" else n): b for n, b in f.items()}, "missing required"),
+        )):
+            with self.subTest(expected=expected):
+                folder = root / str(index)
+                folder.mkdir()
+                archive, manifest, _ = self.standalone_window_fixture(folder, entries=edit)
+                with self.assertRaisesRegex(ValueError, expected):
+                    release.checked_window_archive(archive, manifest, "0.50.0", registration=_window_test_registration())
+        archive, manifest, _ = self.standalone_window_fixture(root)
+        with self.assertRaisesRegex(ValueError, "verified source registration"):
+            release.checked_window_archive(archive, manifest, "0.50.0", registration=None)
+        with self.assertRaisesRegex(ValueError, "verified source registration"):
+            release.place_window_archive(archive, manifest, "0.50.0", root / "emulator", registration=None)
+        self.assertFalse((root / "emulator").exists())
+
+    def test_runtime_qt_libraries_plugins_and_helper_map_to_registered_source_modules(self):
+        modules = {
+            "qtbase": {"Qt6CoreAndroidEmu.dll", "Qt6GuiAndroidEmu.dll", "Qt6NetworkAndroidEmu.dll",
+                       "Qt6OpenGLAndroidEmu.dll", "Qt6WidgetsAndroidEmu.dll",
+                       "qwindowsAndroidEmu.dll", "qgifAndroidEmu.dll", "qicoAndroidEmu.dll",
+                       "qjpegAndroidEmu.dll"},
+            "qtdeclarative": {"Qt6QmlAndroidEmu.dll", "Qt6QmlModelsAndroidEmu.dll",
+                              "Qt6QuickAndroidEmu.dll", "Qt6QuickWidgetsAndroidEmu.dll"},
+            "qtimageformats": {"qicnsAndroidEmu.dll", "qtgaAndroidEmu.dll", "qtiffAndroidEmu.dll",
+                               "qwbmpAndroidEmu.dll", "qwebpAndroidEmu.dll"},
+            "qtpositioning": {"Qt6PositioningAndroidEmu.dll"},
+            "qtsvg": {"Qt6SvgAndroidEmu.dll", "Qt6SvgWidgetsAndroidEmu.dll", "qsvgAndroidEmu.dll",
+                      "qsvgiconAndroidEmu.dll"},
+            "qtwebchannel": {"Qt6WebChannelAndroidEmu.dll"},
+            "qtwebengine": {"Qt6WebEngineCoreAndroidEmu.dll", "Qt6WebEngineWidgetsAndroidEmu.dll",
+                            "QtWebEngineProcess.exe"},
+            "qtwebsockets": {"Qt6WebSocketsAndroidEmu.dll"},
+        }
+        self.assertEqual(set(modules), set(release.WINDOW_QT_MODULES))
+        pairs = [n for names in modules.values() for n in names]
+        self.assertEqual(len(set(pairs)), len(pairs))
+        actual = {name.rsplit("/", 1)[-1] for name in checks.window_runtime_files()
+                  if re.search(r"(?:^|/)Qt6[^/]+[.]dll$", name, re.I)
+                  or (name.startswith("lib64/qt/") and name.lower().endswith((".dll", ".exe")))}
+        self.assertEqual(actual, set(pairs))
+
 
     def test_independent_window_arguments_are_fail_closed(self):
         self.assertIsNone(release.standalone_window_args(SimpleNamespace(), {}))
