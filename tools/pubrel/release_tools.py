@@ -4967,8 +4967,6 @@ def next_only_sources(out, dest, data, args):
         text += (f"\nCommunity manager (unofficial): {flutter['repo']} {flutter['tag']} (AGPL-3.0-or-later); "
                  f"source: https://github.com/{flutter['repo']}/tree/{flutter['tag']}.\n"
                  f"{flutter['zip']} SHA-256 {flutter['zip_sha256']}; no community CLI.\n")
-    if data.get("window_reuse"):
-        stage_reused_window_patches(dest, Path(data["own"]["modavd"]["repo"]), data["window_sources"], summary)
     (dest / "SOURCES.txt").write_text(text, encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Next-only sources: {len(summary)} verified shared and current sources; no Classic build export")
@@ -5824,8 +5822,8 @@ def release_sources(args):
         raise ValueError("Next source offer lock collides with baseline")
     save(lock_path, lock)
     summary.append({"file": lock_path.name, "action": "registered-next-source", "sha256": sha(lock_path)})
-    if reused := archive_reused_engine_sources(out, dest, Path(data["own"]["modavd"]["repo"])):
-        summary.append(reused)
+    if engine.get("reuse"):
+        summary.append(archive_reused_engine_sources(out, dest, Path(data["own"]["modavd"]["repo"])))
     if data.get("window_reuse"):
         stage_reused_window_patches(dest, Path(data["own"]["modavd"]["repo"]), data["window_sources"], summary)
     save(summary_path, summary)
