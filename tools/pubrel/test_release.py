@@ -2373,6 +2373,7 @@ class ReleaseChecks(unittest.TestCase):
         archive, manifest = self.engine_artifact(root, groups=groups, upstream=upstream)
         args = SimpleNamespace(next_engine_manifest=manifest, next_engine=archive, version="0.50.0", repository=root)
         base = self.next_engine_base(root)
+        self.next_engine_base(root / "patches")
         release.next_engine_series(args)
         info = release.next_engine_info(archive, manifest, "0.50.0", path, base)
         self.assertEqual(info["upstream"], upstream)
