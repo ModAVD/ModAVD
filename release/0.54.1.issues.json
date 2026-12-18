@@ -1,0 +1,19 @@
+{
+  "version": "0.54.1",
+  "manager": "0.54.1",
+  "components": {
+    "extras": "0.54.0",
+    "ime": "0.54.0",
+    "kernelsu": "0.52.0"
+  },
+  "issues": [
+    {
+      "issue": 717,
+      "prs": [
+        "ModAVDManager#535"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}
