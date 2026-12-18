@@ -15,7 +15,7 @@ param(
     [ValidateRange(0, 999)][int]$Patch = 0,
     # public version X.Y.Z, counted on its own since 0.41 (the build is only recorded next to it); with it -Patch is
     # left out. Without it (ModAVD#341) the tools work it out from the newest ModAVD release tag: the emulator rebuilt (from 0.54 the new engine: -NextEngineManifest marked newer than the last release)
-    # or -MinorReason given -> 0.(N+1).0, otherwise -> 0.N.(P+1) (release_tools.py next-version);
+    # or -MinorReason given -> X.(Y+1).0, otherwise -> X.Y.(Z+1) (release_tools.py next-version);
     # give it only to override that. With a masN build and -Patch, 0.<N>.<Patch> as up to 0.40.
     [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')][string]$Version,
     # Paths not given here come from the local configuration (tools\local.ps1, keys in tools\local.example.psd1);
@@ -99,6 +99,7 @@ param(
     [switch]$Force,
     [switch]$DraftRelease,
     [string]$MinorReason = '',
+    [string]$MajorReason = '',
     [string]$WindowArchive, [string]$WindowManifest
 )
 $ErrorActionPreference = 'Stop'
@@ -116,6 +117,9 @@ $number = if ($Build.StartsWith('mas')) { [int]$Build.Substring(3) } else { [int
 $major = if ($Build.StartsWith('mas')) { 0 } else { [int]($Build -split '\.')[0] }
 # PowerShell 的变量名不分大小写：下面的 $version 就是参数 $Version，先把给的值另存
 $givenVersion = $Version
+$MajorReason = $MajorReason.Trim()
+if ($MajorReason -and -not $givenVersion) { throw '给 -MajorReason 时也要给 -Version X.0.0' }
+if ($MajorReason -and $MinorReason.Trim()) { throw '不能同时给 -MajorReason 和 -MinorReason' }
 $minorArgs = @(if ($MinorReason.Trim()) { "--minor-reason=$MinorReason" })
 if ($givenVersion -and $Patch) { throw '-Version 已经是完整版本号，不再和 -Patch 一起用' }
 if (-not $givenVersion -and -not $Patch -and -not $Build.StartsWith('mas')) {
@@ -257,7 +261,7 @@ function Step([int]$StepNumber, [string]$Title, [scriptblock]$Action) {
 # preflight validates the SDK, version, release texts, immutable baseline assets, the license package (AGPL-3.0 full text),
 # disk budget and snapshot before any deletion.
 if (-not $Snapshot) { $Snapshot = Join-Path $Sdk 'build-info.json' }
-$texts = $minorArgs + @('--patch', $Patch) + $versionArgs + @('--changelog', $Changelog)
+$texts = $minorArgs + @(if ($MajorReason) { "--major-reason=$MajorReason" }) + @('--patch', $Patch) + $versionArgs + @('--changelog', $Changelog)
 $componentArgs = @(if ($ImeApk) { '--ime-apk', $ImeApk, '--ime-repo', $ImeRepo })
 $componentArgs += @('--launcher-repo', $LauncherRepo)
 if ($InstallerApk) { $componentArgs += @('--installer-apk', $InstallerApk, '--installer-repo', $InstallerRepo) }

@@ -1358,6 +1358,7 @@ def preflight(args):
     aosp = aosp_comparisons(args, data["series"], entries)
     lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp,
                                   minor_reason=getattr(args, "minor_reason", ""),
+                                  major_reason=getattr(args, "major_reason", ""),
                                   engine_version=engine_info.get("version") if isinstance(engine_info, dict) else None)
     c = own.get("community")
     lines.append(f"  社区版管理器：{c['repo']} {c['tag']}，{c['file']} SHA-256 {c['sha256']}（不由 ModAVD 维护，取它当时最新的 Release）"
@@ -1911,14 +1912,24 @@ def latest_release(tags):
     return max(tags, key=lambda t: tags[t][0], default=None)
 
 
-def emulator_version_problem(version, number, entries, minor_reason="", engine_version=None):
-    """Check against the previous changelog entry. An explicit reason requests exactly the next minor. A rebuilt
+def emulator_version_problem(version, number, entries, minor_reason="", engine_version=None, major_reason=""):
+    """Check against the previous changelog entry. Explicit reasons request the exact next major or minor. A rebuilt
     emulator advances the minor version: the classic one (another build number) or, from 0.54, the new engine
     (`engine_version`, its marker, newer than the previous release). Otherwise only the patch version moves."""
+    major = major_reason.strip()
+    if major and minor_reason.strip():
+        return "不能同时给 -MajorReason 和 -MinorReason"
     if len(entries) < 2:
-        return ""
+        return "-MajorReason 需要上一版来核对主版本进位" if major else ""
     prev = entries[1]
     pv, now = checks.version_key(prev["version"]), checks.version_key("v" + version)
+    if major:
+        expected = (pv[0] + 1, 0, 0)
+        if now != expected:
+            return f"给了 -MajorReason，版本号必须从 {prev['version']} 进到 v{expected[0]}.0.0：v{version} 不对"
+        return ""
+    if now[0] != pv[0]:
+        return f"从 {prev['version']} 改主版本号须给 -MajorReason，只允许主版本加一、次版本和修订号归零：v{version} 不对"
     engine = engine_rebuilt_since(engine_version, prev["version"])
     if minor_reason.strip():
         if now != (pv[0], pv[1] + 1, 0):
@@ -1974,7 +1985,7 @@ def subject_lines(subjects, indent="      ", most=10):
 
 
 def component_table(own, version, number, entries, repository=None, aosp=(), main_ref="refs/remotes/upstream/main",
-                    minor_reason="", engine_version=None):
+                    minor_reason="", engine_version=None, major_reason=""):
     """The component version table preflight prints, and why the versions break the rules ([] = they do not).
     Each component: the version (tag) this package ships, the newest release of its repository, and what its main has
     that the shipped commit does not (commits, up to 10 subjects, and changelog.d files); a component that ships an
@@ -2008,7 +2019,7 @@ def component_table(own, version, number, entries, repository=None, aosp=(), mai
     if engine_version and prev:
         lines.append(f"  新引擎：成品按 {engine_version} 编，"
                      f"{'本版重编' if engine_rebuilt_since(engine_version, prev['version']) else '沿用'}")
-    why = emulator_version_problem(version, number, entries, minor_reason, engine_version)
+    why = emulator_version_problem(version, number, entries, minor_reason, engine_version, major_reason)
     if why:
         stop.append(why)
     if repository and ("v" + version) in release_tags(repository):
@@ -3307,6 +3318,9 @@ def assemble(args):
     if reason := getattr(args, "minor_reason", "").strip():
         data["minor_reason"] = reason
         print(f"进第二位的理由：{reason}")
+    if reason := getattr(args, "major_reason", "").strip():
+        data["major_reason"] = reason
+        print(f"进主版本的理由：{reason}")
     save(out / "snapshot.json", data)
     sdk = Path(args.sdk) / "emulator"
     name = package_name(version)
@@ -5040,6 +5054,7 @@ def main():
     # the public version X.Y.Z (release.ps1 -Version); without it 0.<N>.<--patch> from --build (masN or 0.N)
     parser.add_argument("--version")
     parser.add_argument("--minor-reason", default="", help="Reason to advance the minor version without a rebuild")
+    parser.add_argument("--major-reason", default="", help="Reason for an explicitly selected next major version")
     # next-version: the new engine is rebuilt for this release (advances the minor version, like a rebuilt emulator)
     parser.add_argument("--engine-rebuilt", action="store_true")
     # preflight: every component must be tagged (release.ps1 -DraftRelease)

@@ -89,6 +89,7 @@ param(
     # waiting for checks and CI runs
     [double]$TimeoutMinutes = 90, [int]$PollSeconds = 30,
     [string]$MinorReason = '',
+    [string]$MajorReason = '',
     # release.ps1 -KeepIncoming: incoming/ topics already merged but not in this release's patch series (the engine they
     # patch is not rebuilt this time); they stay in incoming/ for the next rebuild
     [string[]]$KeepIncoming = @(),
@@ -238,12 +239,18 @@ function Get-ReleaseVersionLine([string]$version) {
 
 # ---- 版本、目录、状态
 $MinorReason = $MinorReason.Trim()
+$MajorReason = $MajorReason.Trim()
+if ($MajorReason -and -not $Version) { throw '给 -MajorReason 时也要给 -Version X.0.0' }
+if ($MajorReason -and $MinorReason) { throw '不能同时给 -MajorReason 和 -MinorReason' }
 # pwsh -File 把 `-KeepIncoming a,b` 当成一个字符串（同 release.ps1）
 $KeepIncoming = @($KeepIncoming | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique)
 if (-not $Version) {
     # 新引擎重编进第二位（0.54 起）：带了 -NextEngineManifest 就按成品标记的版本判断是不是这一版重编的
     $nvArgs = @(if ($NextEngineManifest) { '--next-engine-manifest', $NextEngineManifest })
     $Version = Invoke-Tool next-version --build $Build --repository $Repository "--minor-reason=$MinorReason" @nvArgs | Select-Object -Last 1
+    if ($Version -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
+        throw "算不出版本号：$Version；请给 -Version X.Y.Z"
+    }
 }
 $ReleaseVersionLine = Get-ReleaseVersionLine $Version
 $BuildFull = if ($Build -match '^\d+\.\d+$') { "$Build.0" } else { $Build }
@@ -285,6 +292,7 @@ $StatePath = Join-Path $WorkRoot 'chain-state.json'
 $State = if (Test-Path -LiteralPath $StatePath) { Get-Content -LiteralPath $StatePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable } else { @{} }
 if ($State.version -and $State.version -ne $Version) { throw "$StatePath 是 $($State.version) 的；这一版用另一个 -WorkRoot" }
 $State.version = $Version; $State.build = $BuildFull; $State.minor_reason = $MinorReason
+if ($MajorReason) { $State.major_reason = $MajorReason } else { $State.Remove('major_reason') | Out-Null }
 if (-not $State.stages) { $State.stages = @{} }
 function Save-State { Write-Lf $StatePath ($State | ConvertTo-Json -Depth 8) }
 function Done([string]$stage, $data = $null) { $State.stages[$stage] = @{ at = (Get-Date).ToString('s'); data = $data }; Save-State }
@@ -869,6 +877,7 @@ function Test-NextEngineShipped {
 function Get-PackageFingerprint($files, $ksuProfile) {
     $in = [ordered]@{ version = "$BuildFull $Version"; minor_reason = $MinorReason; sdk = (Sha (Join-Path $Sdk 'build-info.json')) }
     # 留在 incoming/ 的主题决定组包时收录哪些、发版提交删哪些
+    if ($MajorReason) { $in['major_reason'] = $MajorReason }
     $in['keep-incoming'] = $KeepIncoming -join ','
     foreach ($p in 'package', 'bridge', 'prefetch', 'scripts', 'tools/pubrel', 'tools/gate') { $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim() }
     # 每次读完整棵树，免得同名、等长、保留时间戳的替换漏掉。状态里只存汇总哈希。
@@ -1079,6 +1088,7 @@ function Invoke-Package($files) {
         '-MumuShim', $files.MumuShim, '-Python', $Python, '-Apk', $files.LauncherApk, '-LauncherRepo', $files.LauncherRepo)
     if ($previous.inputs -and $previous.inputs['private-rules'] -ne (Sha $PrivateRules)) { $a += '-NoPrivacyCache' }
     if ($MinorReason) { $a += @('-MinorReason', $MinorReason) }
+    if ($MajorReason) { $a += @('-MajorReason', $MajorReason) }
     if ($KeepIncoming) { $a += @('-KeepIncoming', ($KeepIncoming -join ',')) }
     if ($InstallerApk) { $a += @('-InstallerApk', $InstallerApk, '-InstallerRepo', $InstallerRepo) }
     if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }

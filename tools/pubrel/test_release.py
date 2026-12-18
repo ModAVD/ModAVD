@@ -4880,6 +4880,23 @@ class ChainRelease(unittest.TestCase):
             self.assertTrue(release.emulator_version_problem(version, build, [{}, prev]), (version, build))
         self.assertEqual(release.emulator_version_problem("0.1.0", "0.1.0", [{}]), "")
 
+    def test_major_reason(self):
+        prev = {"version": "v0.54.3", "build": "0.53.0"}
+        entries = [{"version": "v1.0.0"}, prev]
+        for no_reason in ("", "  "):
+            self.assertIn("-MajorReason", release.emulator_version_problem("1.0.0", "0.53.0", entries, major_reason=no_reason))
+        self.assertIn("-MajorReason", release.emulator_version_problem("1.0.0", "0.53.0", entries, engine_version="1.0.0"))
+        self.assertIn("-MajorReason", release.emulator_version_problem("1.0.0", "0.53.0", entries, minor_reason="minor"))
+        self.assertFalse(release.emulator_version_problem("1.0.0", "0.53.0", entries, major_reason=" new generation "))
+        for version in ("2.0.0", "1.1.0", "1.0.1", "0.55.0", "0.53.0"):
+            with self.subTest(version=version):
+                self.assertTrue(release.emulator_version_problem(version, "0.53.0", entries, major_reason="explicit"))
+        self.assertTrue(release.emulator_version_problem("1.0.0", "0.53.0", entries, minor_reason="minor", major_reason="major"))
+        _, stop = release.component_table({}, "1.0.0", "0.53.0", entries, major_reason="explicit")
+        self.assertFalse(stop, stop)
+        _, stop = release.component_table({}, "1.0.0", "0.53.0", entries)
+        self.assertTrue(stop, stop)
+
     def test_ime_version_code(self):
         expected = {"0.53.0": 5300, "0.54.0": 5400, "0.54.1": 5401, "0.99.99": 9999,
                     "1.0.0": 10000, "1.2.3": 10203, "214748.36.47": 2147483647}

@@ -234,6 +234,7 @@ pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.45 -Apply   # �
 | `-MinorReason` | 可选，进第二位的理由（Python 用 `--minor-reason`）。只含空白视为没给。打包时打印理由并写进 `snapshot.json` 的 `minor_reason`，发布说明不变。发版链重跑时沿用相同的理由，改了理由会重新打包 |
 | `-KernelsuNextDir` | 带 `-NextEngine` 时可给，目录下直接放 `ksuinit`、`ksud`、`kernelsu.ko` 和清单列出时的 `manager.apk`，供离线组包 |
 | `-KernelsuRepo` | ModAVDKernelSU 的克隆（`KernelsuRepo`）；管理器带 KernelSU 钉值时要有，先 `git fetch upstream --tags` |
+| `-MajorReason` | 主版本只进一位、次和修归零时的非空理由，须同时给 `-Version X.0.0`，不与 `-MinorReason` 一起用。记录在本机快照；修改理由会重打包。 |
 | `-Patch` | 只给 `masN` 的旧构建用（0.40 及以前的旧规矩）：默认 0，只重新打包时加一，版本变成 `0.<N>.<P>`，输出目录 `<构建号>-pP` |
 | `-Changelog` | 默认 `config/changelog.json`；试运行时指向临时副本 |
 | `-Snapshot` | 默认读 SDK 的 `build-info.json` |

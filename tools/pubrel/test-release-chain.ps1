@@ -157,6 +157,18 @@ Write-Host '== MinorReason'
     Done 'package' @{ fingerprint = $fp.hash; inputs = $fp.inputs; output = $Output }
     $pk = (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -AsHashtable).stages.package
     Check ($pk.data.inputs.minor_reason -ceq $MinorReason) 'state records the reason'
+    $savedMinorReason = $MinorReason
+    $MinorReason = ''
+    $MajorReason = 'new major with spaces'
+    Invoke-Package $files
+    $majorArgv = $calls['release.ps1']
+    Check ($majorArgv.Contains('-MajorReason') -and $majorArgv[$majorArgv.IndexOf('-MajorReason') + 1] -ceq $MajorReason) 'the leaf packager receives MajorReason as one argument'
+    $majorFp = Get-PackageFingerprint $files
+    Check ($majorFp.inputs.major_reason -ceq $MajorReason) 'the fingerprint records the major reason'
+    $MajorReason = 'different major reason'
+    Check ((Get-PackageFingerprint $files).hash -cne $majorFp.hash) 'a different major reason requires a fresh package'
+    $MajorReason = ''
+    $MinorReason = $savedMinorReason
     New-Item -ItemType Directory -Path $Output | Out-Null
     New-Item -ItemType File -Path (Join-Path $Output '.modavd-release.json'), (Join-Path $Output "ModAVD-$Version-win-x64.zip") | Out-Null
     Check (Test-PackageReuse $pk (Get-PackageFingerprint $files)) 'same reason reuses the package'

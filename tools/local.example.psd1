@@ -55,7 +55,7 @@
     # 7-Zip 的 7z.exe；空着就找 PATH，再找 Program Files 下的
     SevenZip       = ''
     # 三个源码仓库（qemu、gfxstream、crashpad）本地回放的目录，下面是没有 remote 的 qemu\、gfxstream\、crashpad\：
-    # release-chain.ps1 按这一版的补丁回放 release/0.<N> 和 tag，发布脚本从这里推（清单的 SrcRoot）
+    # release-chain.ps1 按这一版的补丁回放 release/<X>.<Y> 和 tag，发布脚本从这里推（清单的 SrcRoot）
     SrcRoot        = ''
     # 新引擎构建时的源码树根（emu-main-next 的检出，比如 E:\next\aosp；goldfish 在 hardware\generic\goldfish）：
     # release-chain.ps1 带 -NextEngine 时用它逐提交核对回放出的树；不带新引擎时不要求有这个键

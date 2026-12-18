@@ -224,6 +224,7 @@ With `-NextEngine`, every package includes `ksuinit`, `ksud` and `kernelsu.ko` u
 | `-MinorReason` | Optional reason for advancing the minor version (`--minor-reason` in Python). Whitespace alone counts as no reason. Packaging prints the reason and saves it as `minor_reason` in `snapshot.json`. Release notes stay unchanged. Use the same reason to resume the release chain. Changing it triggers repackaging. |
 | `-KernelsuNextDir` | Optional with `-NextEngine`. Local directory containing `ksuinit`, `ksud` and `kernelsu.ko`, plus `manager.apk` if listed, for offline packaging |
 | `-KernelsuRepo` | The ModAVDKernelSU clone (`KernelsuRepo`); needed when the manager pins a KernelSU module; run `git fetch upstream --tags` first |
+| `-MajorReason` | Nonblank reason for advancing exactly one major and resetting minor and patch. Requires explicit `-Version X.0.0` and cannot be combined with `-MinorReason`. Recorded in the local snapshot; changing it triggers repackaging. |
 | `-Patch` | Only for the old `masN` builds (the old rule of 0.40 and earlier): default 0; add one when only repackaging, the version becomes `0.<N>.<P>`, and the output directory is `<build>-pP` |
 | `-Changelog` | Default `config/changelog.json`; point it at a temporary copy for a trial run |
 | `-Snapshot` | By default reads the SDK's `build-info.json` |
