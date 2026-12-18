@@ -173,6 +173,15 @@ class Pins(unittest.TestCase):
             args.output = self.root / "import" / pins.RESOLVED_NAME
             release.resolve_components_command(args)
             self.assertEqual(args.output.read_bytes(), second)
+            imported = args.output
+            args.components_dir = None
+            args.resolved_components = imported
+            args.output = path
+            release.resolve_components_command(args)
+            pins.write_resolution(imported, self.data)
+            with self.assertRaisesRegex(ValueError, "existing component resolution differs"):
+                release.resolve_components_command(args)
+            self.assertEqual(path.read_bytes(), second)
 
     def test_github_tag_verified_as_a_commit_and_peels_annotated_tags(self):
         with mock.patch.object(pins, "run", side_effect=[
@@ -233,33 +242,133 @@ class Pins(unittest.TestCase):
         items, _ = release.new_fragments(repo, head, prefix, version, previous_pin=previous_pin)
         self.assertEqual([row[2] for row in items], ["Intermediate fix", "New fix"])
 
-    def test_collection_legacy_fallback_keeps_old_tag_and_marks_new_component(self):
-        root = self.root / "product"
-        init(root)
-        save_file(root, "README", b"legacy package, not a component pins table")
-        commit(root, "old package")
-        fixture_git(root, "tag", "v0.54.1")
+    def test_collection_legacy_baseline_skips_external_history_and_uses_verified_versions(self):
         cache = self.root / "offline"
+        legacy_tags = {"manager": "v0.54.1", "extras": "v0.54.0", "ime": "v0.54.0",
+                       "kernelsu": "v0.52.0", "launcher": "v1.2.0"}
         for name, pin in self.data["components"].items():
             repo = cache / ".sources" / name / pin["tag"]
             init(repo)
-            save_file(repo, "changelog.d/old.fix.md", "旧修复\nOld fix\n".encode())
-            commit(repo, "legacy note")
-            if name not in pins.EXTERNAL_COMPONENTS:
-                fixture_git(repo, "tag", "v0.54.1")
+            # External mirrors can have old notes with duplicate content or a historical invalid format.
+            data = b"invalid external legacy line\n" if name in pins.EXTERNAL_COMPONENTS else "旧修复\nOld fix\n".encode()
+            save_file(repo, "changelog.d/legacy.fix.md", data)
+            old = commit(repo, "legacy note")
+            if name in legacy_tags:
+                fixture_git(repo, "tag", legacy_tags[name])
+                if name == "launcher":
+                    old_launcher = old
             save_file(repo, "changelog.d/new.fix.md", f"新修复\nNew from {name}\n".encode())
             pin["commit"] = commit(repo, "new note")
             fixture_git(repo, "tag", pin["tag"])
-        self.record(cache)
-        args = SimpleNamespace(components_dir=cache, repository=root)
-        sources = release.collect_sources(args, "1.0.0", "v0.54.1")
-        self.assertEqual(args._component_previous["manager"], "v0.54.1")
-        self.assertIsNone(args._component_previous["installerx"])
-        for name, repo, commit_id, prefix, version, previous_pin in sources[1:]:
-            items, _ = release.new_fragments(repo, commit_id, prefix, version, previous_pin=previous_pin)
-            self.assertTrue(any(x[2].startswith("New from ") for x in items))
 
-    def test_collection_reports_missing_manager_release_before_source_fetch(self):
+        root = self.root / "product"
+        init(root)
+        save_file(root, "release/0.54.1.issues.json",
+                  b'{"components":{"extras":"0.54.0","ime":"0.54.0","kernelsu":"0.52.0"}}')
+        save_file(root, "release/0.54.1.assets.json",
+                  b'{"ModAVD-NuxtUI-0.44.0-nuxtui.2-win-x64.zip":{}}')
+        save_file(root, "release/0.54.1.md", b'ModAVD 0.54.1, built. manager 0.54.1\n')
+        save_file(root, "tools/pubrel/config/launcher.json",
+                  json.dumps({"version": "1.2.0", "commit": old_launcher}).encode())
+        save_file(root, "tools/pubrel/release_tools.py", b'INSTALLER_UPSTREAM = {\n "tag": "26.09",\n}\n')
+        save_file(root, "bridge/README.md", b"previously bundled")
+        commit(root, "old package")
+        fixture_git(root, "tag", "v0.54.1")
+        self.record(cache)
+        changelog = self.root / "changelog.json"
+        release.save(changelog, [])
+        args = SimpleNamespace(components_dir=cache, repository=root, version="1.0.0", build="0.53.0",
+                               changelog=changelog, note=None, min_automas="5.9.0-beta.1")
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            release.collect_command(args)
+        result = release.read_changelog(changelog, "1.0.0", "0.53.0")[0]
+        updates = result["component_updates"]
+        for name, tag in legacy_tags.items():
+            self.assertEqual(updates[name]["from"], tag)
+        self.assertNotIn("installerx", updates, "same known version")
+        self.assertEqual(updates["bridge"]["status"], "split")
+        self.assertEqual(updates["community_nuxtui"]["from"], "v0.44.0-nuxtui.2")
+        self.assertEqual(updates["community_nuxtui"]["items"], {})
+        self.assertEqual(updates["community_flutter"]["status"], "unknown")
+        self.assertEqual(updates["community_flutter"]["items"], {})
+        self.assertIn("from launcher", str(result["changes_en"]))
+        self.assertNotIn("from community", str(result["changes_en"]))
+        self.assertNotIn("from installerx", str(result["changes_en"]))
+        self.assertIn("previous packaged version could not be established", printed.getvalue())
+        self.assertIn("\n\n## 组件更新", printed.getvalue())
+        self.assertNotIn(r"\n\n## 组件更新", printed.getvalue())
+        fields = release.text_fields("1.0.0", "0.53.0", "37.2.10", changelog)
+        announcement = release.render_notes({**fields, **release.SAMPLE_ASSETS})
+        self.assertNotIn("## 更新内容", announcement)
+        self.assertIn("从主仓拆出，首个独立版本 v1.0.0", announcement)
+        self.assertIn("**社区 FlutterUI v0.54.0-flutterui.2**", announcement)
+        self.assertIn("split from ModAVD, first standalone release v1.0.0", announcement)
+
+    def test_legacy_community_provenance_requires_exact_published_bundle_hash(self):
+        evidence = release.load(release.HERE / "config/legacy-component-bundles.json")["v0.54.1"]
+        assets = {evidence["asset"]: {"sha256": evidence["sha256"]}}
+        self.assertEqual(release.verified_legacy_component_versions("v0.54.1", assets),
+                         {"community_nuxtui": "v0.45.0-nuxtui.3", "community_flutter": "v0.54.0-flutterui.2"})
+        self.assertEqual(release.verified_legacy_component_versions("v0.54.0", assets), {})
+        assets[evidence["asset"]]["sha256"] = "0" * 64
+        self.assertEqual(release.verified_legacy_component_versions("v0.54.1", assets), {})
+
+    def test_components_held_back_warn_and_do_not_list_backward_changelog(self):
+        cache = self.root / "cache"
+        root = self.root / "modavd"
+        init(root)
+        previous = json.loads(json.dumps(self.data))
+        previous["version"] = "0.54.1"
+        previous["components"]["manager"]["tag"] = "v0.54.1"
+        previous["components"]["launcher"]["tag"] = "v1.8.0"
+        self.data["components"]["launcher"]["latest"] = "v1.8.0"
+        save_file(root, "release/0.54.1.components.json", json.dumps(previous).encode())
+        commit(root, "old package")
+        fixture_git(root, "tag", "v0.54.1")
+        self.record(cache)
+        for name, pin in self.data["components"].items():
+            if name not in pins.EXTERNAL_COMPONENTS and name != "launcher":
+                repo = cache / ".sources" / name / pin["tag"]
+                init(repo)
+                save_file(repo, "README", b"real sources")
+                actual = commit(repo, "sources")
+                fixture_git(repo, "tag", pin["tag"])
+                self.data["components"][name]["commit"] = actual
+                previous["components"][name]["commit"] = actual
+                if name == "manager":
+                    fixture_git(repo, "tag", "v0.54.1")
+        save_file(root, "release/0.54.1.components.json", json.dumps(previous).encode())
+        commit(root, "with actual fixture commits")
+        fixture_git(root, "tag", "-f", "v0.54.1")
+        self.record(cache)
+        changelog = self.root / "changelog.json"
+        release.save(changelog, [])
+        args = SimpleNamespace(components_dir=cache, repository=root, version="1.0.0", build="0.53.0",
+                               changelog=changelog, note=None, min_automas="5.9.0-beta.1")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            release.collect_command(args)
+        self.assertIn("WARNING: ModAVDLauncher: 暂缓在 v1.7.8", out.getvalue())
+        fields = release.text_fields("1.0.0", "0.53.0", "37.2.10", changelog)
+        self.assertIn("暂缓在 v1.7.8", fields["COMPONENT_UPDATES"])
+        self.assertIn("held at v1.7.8", fields["COMPONENT_UPDATES_EN"])
+        self.assertNotIn("v1.8.0 → v1.7.8", fields["COMPONENT_UPDATES"])
+
+    def test_component_only_version_without_fragments_keeps_machine_changes_valid(self):
+        changelog = self.root / "changelog.json"
+        release.save(changelog, [])
+        updates = {"installerx": {"from": "26.08", "to": "26.09", "items": {}}}
+        entry = release.collect_changelog(changelog, "1.0.0", "0.53.0", {}, min_automas="5.9.0-beta.1",
+                                          component_updates=updates)
+        self.assertEqual(entry["changes"], {release.NOTE_CATEGORY: ["本版只有组件更新"]})
+        fields = release.text_fields("1.0.0", "0.53.0", "37.2.10", changelog)
+        self.assertIn("This release only updates components", fields["CHANGES_EN"])
+        self.assertIn("26.08 → 26.09", fields["COMPONENT_UPDATES"])
+        self.assertNotIn("本版只有组件更新", fields["COMPONENT_UPDATES"])
+        release.checks.check_announcement(release.render_notes({**fields, **release.SAMPLE_ASSETS}))
+
+    def test_collection_keeps_github_error_separate_from_manager_version_hint(self):
         path = self.record(self.root)
         args = SimpleNamespace(component_cache=self.root, resolved_components=path)
         with (mock.patch.object(pins, "source_checkout") as source,
@@ -267,14 +376,20 @@ class Pins(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expected 0.54.1"):
                 release.collect_sources(args, "0.54.1", None)
             published.assert_not_called()
-            published.side_effect = ValueError("Not Found (HTTP 404)")
-            with self.assertRaisesRegex(ValueError, "Not Found.*release-component.ps1 -Repo ModAVDManager -Version 1.0.0"):
+            published.side_effect = ValueError("API rate limit (HTTP 429)")
+            with self.assertRaisesRegex(ValueError, "^API rate limit .*429\\)$"):
                 release.collect_sources(args, "1.0.0", None)
             published.side_effect = None
             published.return_value = {"SHA256SUMS.txt"}
-            with self.assertRaisesRegex(ValueError, "lacks ModAVDManager-1.0.0-win-x64.zip.*release-component.ps1"):
+            with self.assertRaisesRegex(ValueError, "lacks ModAVDManager-1.0.0-win-x64.zip$"):
                 release.collect_sources(args, "1.0.0", None)
             source.assert_not_called()
+        with mock.patch.object(pins, "release_list", side_effect=ValueError("API unavailable")):
+            with self.assertRaisesRegex(ValueError, "^API unavailable$"):
+                pins.resolve(pins.load_pins(), "1.0.0")
+        with mock.patch.object(pins, "release_list", return_value=[{"tag_name": "v0.54.1"}]):
+            with self.assertRaisesRegex(ValueError, "must equal package version .*release-component.ps1"):
+                pins.resolve(pins.load_pins(), "1.0.0")
 
     def test_release_notes_component_section_and_machine_comment(self):
         zh, en, kind = "主仓修复", "Product fix", "修复"

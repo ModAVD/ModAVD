@@ -85,6 +85,34 @@ $ComponentSelection = Join-Path $PSScriptRoot 'fixtures/components.resolved.fixt
     Check ($seen[2].Contains('--offline-components') -and $seen[2].Contains('existing selection')) 'chain imports the requested component table offline'
 }
 
+# Exercise the real standalone component-selection block with only its Python invocation stubbed.
+& {
+    $standalone = Join-Path $PSScriptRoot 'release.ps1'
+    $releaseAst = [System.Management.Automation.Language.Parser]::ParseFile($standalone, [ref]$null, [ref]$null)
+    $resolution = @($releaseAst.EndBlock.Statements | Where-Object {
+        $_.Extent.Text.StartsWith('if ($RefreshComponents -and ($ResolvedComponents -or $ComponentsDir))') -or
+        $_.Extent.Text.StartsWith('if (-not $ResolvedComponents)')
+    })
+    Check ($resolution.Count -eq 2) 'extract standalone resolved component selection'
+    $select = [scriptblock]::Create(($resolution.Extent.Text -join [Environment]::NewLine))
+    $root = $OwnRoot; $Repository = $Wt; $out = Join-Path $OwnRoot 'package'
+    $version = '0.54.2'; $ResolvedComponents = $ComponentsDir = ''
+    $seen = [Collections.Generic.List[object]]::new()
+    function Run-Python([string[]]$Arguments) { $seen.Add($Arguments) }
+    function Test-Inside { $false }
+    $RefreshComponents = $false
+    . $select
+    Check ($ResolvedComponents -ceq (Join-Path $root 'components-v0.54.2.resolved.json') -and
+        -not $seen[0].Contains('--refresh-components')) 'standalone reuses its versioned table by default'
+    $ResolvedComponents = ''; $RefreshComponents = $true
+    . $select
+    Check ($seen[1].Contains('--refresh-components')) 'standalone explicitly refreshes the same versioned table'
+    Check-Throws { . $select } 'requires online resolution' 'standalone refuses refresh of supplied table'
+    $ResolvedComponents = ''; $ComponentsDir = $OwnRoot
+    Check-Throws { . $select } 'requires online resolution' 'standalone refuses refresh of offline cache'
+    Check ($seen.Count -eq 2) 'invalid refresh does not invoke Python'
+}
+
 # Stop before changelog / issue planning for linked, unacknowledged holds; use the same explicit set on retry.
 & {
     $Wt = $WindowArchive = $WindowManifest = $WindowSource = $NextEngine = $NextEngineManifest = $WindowBaseline = 'fixture'

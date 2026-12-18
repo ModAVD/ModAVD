@@ -304,10 +304,7 @@ def optional_apks(args):
     args._selected_apk_releases = {}
     if not names:
         return selected
-    if getattr(args, "resolved_components", None) or args.components_dir:
-        records = pins.component_resolution(args)["components"]
-    else:
-        records = pins.freeze_commits(pins.resolve_records(pins.load_pins(), names))
+    records = pins.component_resolution(args, args.version)["components"]
     pins.report_overrides({name: records[name] for name in names})
     for name in names:
         given = getattr(args, f"{name}_apk")
@@ -326,7 +323,7 @@ def optional_apks(args):
                 fail("Launcher APK versionCode differs from the release filename")
             check_launcher(path)
         elif code != pins.apk_code(version):
-            fail("IME APK versionCode differs from the pinned tag")
+            fail("IME APK versionCode differs from the selected tag")
         selected[name] = (path, {"repo": pin["repo"], "version": version, "version_code": code,
                                  "files": {"components/" + filename: {
                                      "size": path.stat().st_size, "sha256": digest(path)}}})
@@ -733,8 +730,8 @@ def main():
     parser.add_argument("--runtime-root", type=Path, help="Isolated root with SDK components prepared by Manager fetch")
     parser.add_argument("--ime-apk", type=Path)
     parser.add_argument("--launcher-apk", type=Path)
-    parser.add_argument("--include-ime", action="store_true", help="Include the pinned IME release attachment")
-    parser.add_argument("--include-launcher", action="store_true", help="Include the pinned launcher release attachment")
+    parser.add_argument("--include-ime", action="store_true", help="Include the selected IME release attachment")
+    parser.add_argument("--include-launcher", action="store_true", help="Include the selected launcher release attachment")
     parser.add_argument("--components-dir", type=Path, help="Reuse an offline component cache and its components.resolved.json")
     parser.add_argument("--resolved-components", type=Path, help="Use the same release resolution as the Windows package")
     parser.add_argument("--profile", choices=("custom", "official-validation"))

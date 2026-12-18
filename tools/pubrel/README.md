@@ -15,7 +15,7 @@ python -I tools/pubrel/release_tools.py resolve-components --version <整包版�
 python -I tools/pubrel/release_tools.py fetch-components --resolved-components <工作目录>/components.resolved.json --component-cache <缓存目录> [--next-engine <Next ZIP>]
 ```
 
-同一轮发版的公告、组包、issue 核对和发版 PR 都用该文件。续跑默认复用，确认要换组件才给 `-RefreshComponents`，并重打包和回归。发版 PR 会提交 `release/<整包版本>.components.json`；`issues.json` 仍保留兼容 tag 清单。
+同一轮发版的公告、组包、issue 核对和发版 PR 都用该文件。续跑默认复用；显式传入的表与已保存的不一致会报错。发版链和单独运行的 `release.ps1` 都只在确认要在线换组件时给 `-RefreshComponents`，并重打包和回归。发版 PR 会提交 `release/<整包版本>.components.json`；`issues.json` 仍保留兼容 tag 清单。首次迁移可从旧包记录还原版本；`config/legacy-component-bundles.json` 仅记录按已发布 ZIP 和包内文件摘要核实的历史版本，不参与本版选版。
 
 附件放 `<缓存目录>/<名字>/<tag>/`，`.sources/<名字>/<tag>/` 保存对应 Git 提交，跨版说明用得到的旧 tag 也要存在于当前源码缓存。许可证文本在 `package/LICENSES`，包清单按实际文件记录大小和 SHA-256。KernelSU 另按选中的管理器版本读取 profile.go，核对运行时附件的哈希和大小。InstallerX 镜像必须同时有 APK 和对应源码归档。
 

@@ -15,7 +15,7 @@ python -I tools/pubrel/release_tools.py resolve-components --version <bundle-ver
 python -I tools/pubrel/release_tools.py fetch-components --resolved-components <work>/components.resolved.json --component-cache <cache> [--next-engine <Next ZIP>]
 ```
 
-Collection, assembly, issue checks and the release PR use that same resolution. Resuming reuses it; `-RefreshComponents` deliberately chooses a new set and requires a new candidate and regression. The release PR keeps a copy at `release/<version>.components.json`; `issues.json` also retains its compatibility tag map.
+Collection, assembly, issue checks and the release PR use that same resolution. Resuming reuses it and rejects an explicitly supplied table that differs. Both the release chain and standalone `release.ps1` accept `-RefreshComponents` to choose a new online set deliberately; rebuild the package and rerun regression afterward. The release PR keeps a copy at `release/<version>.components.json`; `issues.json` also retains its compatibility tag map. The historical `config/legacy-component-bundles.json` records versions verified from published ZIP and executable hashes for migration only; it does not select current components.
 
 Attachments are cached under `<cache>/<component>/<tag>/`, with Git objects in `.sources/<component>/<tag>/`. The current checkout for each component also needs the prior tag when collecting notes offline. The bundle records the size and SHA-256 of every included file; KernelSU runtime inputs retain the selected Manager profile's exact size and hash checks. InstallerX needs both the APK and its matching source archive.
 

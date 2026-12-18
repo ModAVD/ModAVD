@@ -186,18 +186,15 @@ def freeze_commits(records):
 
 
 def resolve(policy, version):
-    try:
-        manager = resolve_records(policy, ("manager",))
-        if manager["manager"].get("latest", manager["manager"]["tag"]) != f"v{version}":
-            raise ValueError(f"Latest ModAVDManager Release must equal package version v{version}")
-        require_manager_version({"components": manager}, version)
-        if ARCHIVES["manager"].format(version=version) not in published_assets(manager["manager"]["repo"], f"v{version}"):
-            raise ValueError(f"Manager Release lacks {ARCHIVES['manager'].format(version=version)}")
-    except ValueError as exc:
-        hint = manager_release_hint(version)
-        if hint in str(exc):
-            raise
-        raise ValueError(f"{exc}; {hint}") from None
+    manager = resolve_records(policy, ("manager",))
+    latest = manager["manager"].get("latest", manager["manager"]["tag"])
+    if latest != f"v{version}":
+        raise ValueError(f"Latest ModAVDManager Release ({latest}) must equal package version v{version}; "
+                         + manager_release_hint(version))
+    require_manager_version({"components": manager}, version)
+    archive = ARCHIVES["manager"].format(version=version)
+    if archive not in published_assets(manager["manager"]["repo"], f"v{version}"):
+        raise ValueError(f"Manager Release lacks {archive}")
     records = {**manager, **resolve_records(policy, (n for n in REPOSITORIES if n != "manager"))}
     return parse_resolved({"schema": 1, "version": version, "components": freeze_commits(records),
                            "sources": policy["sources"]}, version)
