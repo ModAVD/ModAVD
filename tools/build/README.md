@@ -26,26 +26,101 @@
 
 ## 精简源码检出
 
-完整的 AOSP 模拟器检出（`emu-main-dev`，depth=1）要下载约 32 GB、展开约 64 GB，编完 `objs` 和 `dist` 再加 50 GB 以上。只编窗口时用精简检出：
+历史参考：完整的 AOSP 模拟器检出（`emu-main-dev`，depth=1）约下载 32 GB、展开 64 GB，`objs` 和 `dist` 再加 50 GB 以上；其中带调试信息的经典引擎一次构建约 45 GB。下表是另一条路径，只编窗口。发版才会另外复制约 1.1 GiB 的底子 SDK `sdk-0.53.0`，不计入下表。
 
-| | 下载 | 展开 |
-| --- | ---: | ---: |
-| 完整检出 | 约 32 GB | 约 64 GB |
-| `manifests/window.xml` | 约 7.4 GB | 约 33 GB |
-| 再加 `window-sparse.ps1` | 约 7.4 GB（git 对象不变） | 约 7 GB |
+**一次从零编译的实测（2026-12-18）**：Windows x64 Release，全新检出公开清单的 53 个项目，不用旧 SDK、旧 `objs` 或全局 Qt。同步用 4 个 worker，构建用 4 个 jobs；Visual Studio 2022 Build Tools 17.14.37710、Python 3.12，CMake 4.1.2 和 Ninja 取自源码树。
 
-数字是 0.53.0 那份检出量出来的（GiB）。只编 `fishtank`：第一次编译的 `objs` 约 10 GB，不再有 `dist`；底子 SDK `sdk-0.53.0` 约 1.1 GiB，每版再复制一份。重新从头编经典引擎（正常不再需要）：完整检出展开约 64 GB，编一次带调试信息约 45 GB。
+| 阶段 | 只编窗口的实测 |
+| --- | ---: |
+| 新检出保留的 Git 对象包 | 8.38 GiB |
+| 源码工作树（不含 `.repo`、`objs`） | 稀疏前 32.88 GiB，稀疏后 7.17 GiB |
+| 单独 CMake 配置 | 44.30 秒 |
+| 冷编 Fishtank 并安装组件 | 22 分 13.48 秒 |
+| 只改一个 C++ 编译单元的单行注释后热编、重链并安装 | 11.16 秒 |
+| 冷编 `objs`（含下行的安装目录） | 3.93 GiB |
+| Fishtank 安装目录 | 170 个文件，共 335.51 MiB |
+
+8.38 GiB 是保留下来的 Git pack，不是网卡流量；不含协议/TLS 开销及未计入的散对象。实测 `.repo` 为 8.51 GiB，已经包含这些 pack，不能再加一遍。稀疏是同步之后做，新检出会先占用稀疏前的空间；上表不是总磁盘峰值或耗时保证。
+
+安装目录包含 `fishtank.exe` 直接导入的全部 20 个非系统 DLL。这只证明公开精简树能编成窗口组件，并作了静态导入检查；没有启动窗口或模拟器、核实动态加载或 Windows 兼容性，也没有与旧 SDK 比对。冷／热其余 169 个文件相同，EXE 即使规范化时间戳和校验字段也不同；不据此声称字节可重现。没有验证另一个独立构建系统或发版的 `-WindowOnly` 产物。
 
 `window.xml` 从 `manifest-0.53.0.xml` 来，去掉了经典引擎本体才用的 jdk、deqp、adt-infra、archive、mesa3d、mesa、mesa-deps、tools/emulator、system-images；`external/qemu` 的 CMake 配置要整棵树，配置阶段读到的小项目都留着。qemu、gfxstream、crashpad 直接取组织源码仓库 [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu)、[ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream)、[ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) 的 `release/0.53`，已经按 `patches/` 回放好，不用自己回放。
 
+先确认 [Git ≥ 2.31](https://git-scm.com/docs/git-config/2.31.0#Documentation/git-config.txt-GITCONFIGCOUNT) 和 [PowerShell ≥ 7.2](https://learn.microsoft.com/en-us/powershell/scripting/whats-new/what-s-new-in-powershell-72)：`git --version` 和 `$PSVersionTable.PSVersion` 可查看。脚本也会在开始下载前检查两者。前者提供 `GIT_CONFIG_COUNT`，后者内置带 `ResolveLinkTarget()` 的 .NET 6。
+
+在已经允许普通进程创建 NTFS 符号链接的 Windows 开发人员模式环境下，从包含 `ModAVD` 克隆的上一级短路径目录执行。Git 在 `core.symlinks=false` 时会把 `clang-cl.exe` 等别名写成文本，配置会失败；以下设置只作用于子 PowerShell 和它启动的 Git 进程。首次使用 `$mode = 'new'`，这会新建 `window-src`。如果同一 `window-src` 已初始化但同步没跑完，把 `$mode` 改成 `'resume'` 后从同一上级目录重跑。脚本跳过初始化，`repo sync` 更新所跟随的清单并继续同步；不删源码。这里需要 ModAVD `main` 中修正后的 `window.xml`，其中官方 `main` 只是提示，`repohooks` 仍锁定到[原提交](https://android.googlesource.com/platform/tools/repohooks/+/ee593394dd36395f0f9433b738abf1859e92193d)。
+
 ```powershell
-# 新检出（目录名尽量短：Windows 没开长路径时源码树里最深的路径接近 260 个字符）
-mkdir E:\aosp; cd E:\aosp
-repo init -u https://github.com/ModAVD/ModAVD -b main -m manifests/window.xml --depth=1
-repo sync -c -j8 --no-tags --no-clone-bundle
-# Qt、common、clang 只留 Windows 要的（在 ModAVD 的克隆里跑；-Disable 恢复完整检出）
-pwsh -NoProfile -File <ModAVD 克隆>\tools\build\window-sparse.ps1 -Root E:\aosp
+$mode = 'new'
+$modavd = (Resolve-Path -LiteralPath '.\ModAVD' -ErrorAction Stop).Path
+$src = Join-Path $PWD.Path 'window-src'
+
+pwsh -NoProfile -Command {
+    param([string]$src, [string]$modavd, [ValidateSet('new','resume')][string]$mode)
+    $ErrorActionPreference = 'Stop'
+    if ($PSVersionTable.PSVersion -lt [version]'7.2') {
+        throw 'PowerShell 7.2 or newer is required'
+    }
+    $gitOutput = git --version
+    $gitVersion = [regex]::Match([string]$gitOutput, '^git version (\d+\.\d+(?:\.\d+)?)')
+    if ($LASTEXITCODE -ne 0 -or -not $gitVersion.Success -or
+        [version]$gitVersion.Groups[1].Value -lt [version]'2.31') {
+        throw 'Git 2.31 or newer is required'
+    }
+
+    $n = [int]$env:GIT_CONFIG_COUNT
+    Set-Item "Env:GIT_CONFIG_KEY_$n" 'core.symlinks'
+    Set-Item "Env:GIT_CONFIG_VALUE_$n" 'true'
+    $env:GIT_CONFIG_COUNT = ($n + 1).ToString()
+
+    if ($mode -eq 'new') { New-Item -ItemType Directory -Path $src | Out-Null }
+    Set-Location -LiteralPath $src
+    if ($mode -eq 'new') {
+        repo init -u https://github.com/ModAVD/ModAVD -b main -m manifests/window.xml --depth=1
+        if ($LASTEXITCODE -ne 0) { throw 'repo init failed' }
+    }
+    if (-not (Test-Path -LiteralPath '.repo/manifest.xml' -PathType Leaf)) {
+        throw 'Resume requires the same initialized window checkout'
+    }
+
+    repo sync -c -j4 --no-tags --no-clone-bundle
+    if ($LASTEXITCODE -ne 0) { throw 'repo sync failed; keep the directory and inspect the failing project' }
+
+    [xml]$manifest = Get-Content -LiteralPath '.repo/manifests/manifests/window.xml' -Raw
+    $projects = @($manifest.SelectNodes('/manifest/project'))
+    if ($projects.Count -ne 53) { throw 'Unexpected project count in the window manifest' }
+    foreach ($p in $projects) {
+        $path = $p.GetAttribute('path')
+        if (-not $path) { $path = $p.GetAttribute('name') }
+        if (-not (Test-Path -LiteralPath (Join-Path $path '.git'))) { throw "Missing checkout: $path" }
+        $rev = $p.GetAttribute('revision')
+        if ($rev -match '^[0-9a-f]{40}$') {
+            $expected = $rev
+        } elseif ($p.GetAttribute('remote') -eq 'modavd' -and $rev -eq 'release/0.53') {
+            $expected = git -C $path rev-parse --verify "refs/remotes/modavd/$rev^{commit}"
+            if ($LASTEXITCODE -ne 0) { throw "Missing fetched release ref: $path" }
+        } else {
+            throw "Unexpected manifest revision: $path"
+        }
+        $head = git -C $path rev-parse --verify HEAD
+        if ($LASTEXITCODE -ne 0 -or $head -ne $expected) { throw "HEAD mismatch: $path" }
+    }
+    Write-Host "Verified $($projects.Count) project HEADs"
+    & "$modavd/tools/build/window-sparse.ps1" -Root $src
+
+    $clang = (Get-Content 'external/qemu/android/build/toolchains.json' -Raw | ConvertFrom-Json).clang
+    $bin = (Resolve-Path -LiteralPath "prebuilts/clang/host/windows-x86/$clang/bin").Path
+    foreach ($exe in 'clang-cl.exe', 'lld-link.exe', 'llvm-lib.exe') {
+        $link = Get-Item -LiteralPath (Join-Path $bin $exe) -Force
+        if ($link.LinkType -ne 'SymbolicLink' -or -not $link.ResolveLinkTarget($true).Exists) {
+            throw "$exe is not a native symlink to an existing tool"
+        }
+    }
+} -args @($src, $modavd, $mode)
+if ($LASTEXITCODE -ne 0) { throw 'Window checkout failed; stop before configuring' }
 ```
+
+同步完成后核对 53 个工作区的 HEAD（逐项比清单 SHA，三个组织项目比本次同步取到的 `release/0.53` 引用），包含 Windows 专用的五项。全部匹配才会稀疏检出；别的项目同步失败不要跳过。
 
 `window-sparse.ps1` 只改这三个项目自己的稀疏检出设置（git 非 cone 模式），`repo sync` 之后还在：
 
@@ -62,7 +137,7 @@ pwsh -NoProfile -File <ModAVD 克隆>\tools\build\window-sparse.ps1 -Root E:\aos
 - Visual Studio 2022 Build Tools（`toolchains.json` 要求 17 以上）：「使用 C++ 的桌面开发」，含 MSVC v143（0.53.0 用的是 14.44）、C++ ATL（链接要 `atls.lib`）；DIA SDK 随 Build Tools 带。
 - Windows SDK 10.0.26100。
 - Python 3.12（`cmake.py` 和 CMake 用 PATH 里的；`build-sdk.ps1` 按 `-Python`、`MODAVD_PYTHON`、本机配置 `Python` 找）。
-- Git 2.27 以上（`sparse-checkout`）、repo、PowerShell 7。
+- Git 2.31 以上、repo、PowerShell 7.2 以上。
 - 编译器 clang（`clang-r596125`）、CMake、ninja 都在源码树的 `prebuilts\` 里，不用另装。
 - 底子 SDK：维护者用 `<EmuSrc>\sdk-0.53.0`（带 `build-info.json`）。只想自己编来试的开发者，用装好的 ModAVD 0.53.0 及以后版本根目录下的 `sdk\emulator` 做运行环境（见下）。
 
@@ -82,18 +157,18 @@ pwsh -NoProfile -File tools/build/build-sdk.ps1 -WindowOnly -Version 0.54.0 -Wha
 4. 复制底子 SDK 的 `emulator\` 到 `sdk-0.53.0-w<版本>\emulator\`，`fishtank.py install --require-same-dlls` 换上新 exe 并比 DLL。
 5. 写 `build-info.json`（带 `fishtank.exe` 的哈希），放执行桥载荷（同普通构建）。
 
-开发者自己编来试（不发版、不要快照）：
+开发者自己编来试（不发版、不要快照）：在上面检出成功的 PowerShell 会话里继续，使用同一份 `$src` 和 `$modavd`。必须关闭 `clean` 和 `removeleftover`；`clean` 默认会删掉整个 `--out`（这里是增量构建缓存）。
 
 ```powershell
-cd E:\aosp\external\qemu
-# clean、removeleftover 一定要关：clean 默认会删掉整个 --out（这里就是 objs 增量编译缓存）
-python android\build\python\cmake.py --out E:\aosp\objs --task-disable clean --task-disable removeleftover --task-disable compile --task-disable distribution --task-disable prebuilts --task-disable ctest --task-disable emugentest --task-disable genentriestest --task-disable coveragereport --task-disable packagesamples --task-disable zipintegrationtests --task-disable integrationtest
-python <ModAVD 克隆>\tools\build\fishtank.py build --aosp E:\aosp --objs E:\aosp\objs
-# 编出来的在 E:\aosp\objs\distribution-fishtank\fishtank\fishtank.exe。和 ModAVD 0.53.0 起的 sdk\emulator 比 DLL：
-python <ModAVD 克隆>\tools\build\fishtank.py install --objs E:\aosp\objs --engine <ModAVD 根目录的副本>\sdk\emulator --require-same-dlls
+$objs = Join-Path $src 'objs'
+Set-Location -LiteralPath (Join-Path $src 'external/qemu')
+python android/build/python/cmake.py --out $objs --task-disable clean --task-disable removeleftover --task-disable compile --task-disable distribution --task-disable prebuilts --task-disable ctest --task-disable emugentest --task-disable genentriestest --task-disable coveragereport --task-disable packagesamples --task-disable zipintegrationtests --task-disable integrationtest
+if ($LASTEXITCODE -ne 0) { throw 'Fishtank configure failed' }
+python "$modavd/tools/build/fishtank.py" build --aosp $src --objs $objs
+if ($LASTEXITCODE -ne 0) { throw 'Fishtank build failed' }
 ```
 
-`install` 会覆盖目标里的 `fishtank.exe`：对着 ModAVD 根目录的副本做，不要直接改正在用的那份。
+组件装到 `$objs\distribution-fishtank\fishtank\`。如需另测能否换用已经安装的 SDK，可在 `sdk\emulator` **副本**上运行 `fishtank.py install --objs $objs --engine <副本路径> --require-same-dlls`；它会检查 DLL 并覆盖目标的 `fishtank.exe`。不要对正在用的 SDK 跑。上面的干净构建实测止于组件安装，没有做这一步。
 
 ## 完整构建（经典引擎本体）
 
