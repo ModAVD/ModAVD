@@ -127,6 +127,15 @@ $IssuesFile = ''
     # Even valid stdout is not trustworthy when the child process failed.
     [IO.File]::WriteAllLines($wtTool, $contents + @('print("fixture failure from Python stderr", file=sys.stderr)', 'sys.exit(23)'))
     Check-Throws { Resolve-NextOnlyIncomingHolds @('classic-topic') } 'release_tools\.py 返回 23' 'incoming plan: a nonzero exit still stops before parsing valid stdout'
+    $contents = @(
+        'import json, sys'
+        'held = "--keep-incoming=classic-topic" in sys.argv'
+        'print(json.dumps([] if held else [dict(topic="classic-topic", fragments=[], prs=[], refs=False, unresolved_fragments=["changelog.d/original.fix.md"])]))'
+    )
+    [IO.File]::WriteAllLines($wtTool, $contents)
+    Check-Throws { Resolve-NextOnlyIncomingHolds @() } 'original\.fix\.md.*-KeepIncoming classic-topic' 'incoming plan: an untraceable missing fragment stops before notes and issue planning'
+    $holds = @(Resolve-NextOnlyIncomingHolds @('classic-topic'))
+    Check ($holds.Count -eq 1 -and $holds[0] -ceq 'classic-topic') 'incoming plan: explicit hold still works after unresolved rename warning'
 }
 
 function New-Repo([string]$path) {

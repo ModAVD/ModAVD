@@ -5030,6 +5030,26 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertTrue((pub / "incoming/classic-only/0001-classic.patch").is_file())
         self.assertTrue((pub / renamed).is_file())
 
+    @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
+    def test_incoming_next_only_standalone_stops_when_renamed_note_is_rewritten(self):
+        root = self.folder()
+        pub, _, out = self.next_incoming_fixture(root, classic_fragment=True)
+        old, renamed = "changelog.d/hold-classic.fix.md", "changelog.d/rewritten.fix.md"
+        release.git(pub, "rm", old)
+        self.commit_files(pub, {renamed: "另一种写法，保留这条修复\nA complete rewrite about the same repair\n".encode()})
+        self.assertIn("A complete rewrite", release.new_fragments(pub, "HEAD", "", "1.0.0")[0][0][2])
+        got = self.run_incoming_stage(root, pub, out, next_only=True)
+        self.assertNotEqual(got.returncode, 0, got.stdout)
+        self.assertIn("Cannot trace missing changelog fragments", got.stdout)
+        self.assertIn(old, got.stdout)
+        self.assertIn("--keep-incoming", got.stdout)
+        self.assertEqual(release.git(pub, "status", "--porcelain"), "")
+        self.assertFalse((out / "logs/incoming.json").exists())
+        # Explicit is still actionable; an unlinked replacement must be held separately in collection.
+        got = self.run_incoming_stage(root, pub, out, next_only=True, keep=("classic-only",))
+        self.assertEqual(got.returncode, 0, got.stdout)
+        self.assertTrue((pub / "incoming/classic-only/0001-classic.patch").is_file())
+
     def test_incoming_next_only_rejects_the_hold_plan_changing_between_stages(self):
         root = self.folder()
         pub, _, out = self.next_incoming_fixture(root)
@@ -5125,6 +5145,28 @@ if (-not $stage) { throw 'No release Step 4' }
                     self.assertEqual(release.git(pub, "status", "--porcelain"), "")
                     self.assertFalse((out / "logs/incoming.json").exists())
                     self.assertFalse((out / "logs/incoming-author-subject.json").exists())
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
+    def test_incoming_dual_errors_point_to_known_groups_without_guessing_unknowns(self):
+        root = self.folder()
+        pub, out = self.dual_incoming_fixture(root)
+        src = root / "src"
+        self.commit_files(src, {"BUILD.bazel": b"next\n", "google/build/branding.ico": b"fixture\n",
+                                "platform/BUILD.windows-x86_64": b"icon\n"}, message="Next QEMU example")
+        icon = release.run("git", "-C", src, "format-patch", "-1", "--stdout")
+        self.commit_files(src, {"android/android-ui/apps/fishtank/fixture.cpp": b"1\n"}, message="Fishtank example")
+        window = release.run("git", "-C", src, "format-patch", "-1", "--stdout")
+        self.commit_files(src, {"shared/example.txt": b"1\n"}, message="ambiguous path")
+        unknown = release.run("git", "-C", src, "format-patch", "-1", "--stdout")
+        self.commit_files(pub, {"incoming/branding/0001.patch": icon, "incoming/input/0001.patch": window,
+                                "incoming/windows-next-qemu-misleading-name/0001.patch": unknown})
+        got = self.run_incoming_stage(root, pub, out, next_only=False, emu_src=root)
+        self.assertNotEqual(got.returncode, 0, got.stdout)
+        self.assertIn("branding -> Next QEMU group (next/qemu/17124834)", got.stdout)
+        self.assertIn("input -> window QEMU group (window/qemu/1.0.0)", got.stdout)
+        self.assertIn("windows-next-qemu-misleading-name -> unknown; inspect the patch paths", got.stdout)
+        self.assertEqual(release.git(pub, "status", "--porcelain"), "")
+        self.assertFalse((out / "logs/incoming.json").exists())
 
     def test_incoming_dual_does_not_count_an_export_alias_as_a_second_group(self):
         root = self.folder()
