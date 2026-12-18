@@ -5,9 +5,7 @@ ModAVD {{VERSION}}，基于 Google AOSP Android Emulator {{UPSTREAM}} 构建。{
 
 ## What's new
 
-ModAVD {{VERSION}}, built on Google AOSP Android Emulator {{UPSTREAM}}. {{COMPONENTS_EN}}{{ENGINE_NEXT_EN}} Installation, updates and feedback: see the [documentation](https://modavd.github.io/en/).
-
-{{CHANGES_EN}}{{COMPONENT_UPDATES_EN}}
+ModAVD {{VERSION}}, built on Google AOSP Android Emulator {{UPSTREAM}}. {{COMPONENTS_EN}}{{ENGINE_NEXT_EN}} Installation, updates and feedback: see the [documentation](https://modavd.github.io/en/).{{CHANGES_EN}}{{COMPONENT_UPDATES_EN}}
 
 ## 下载
 

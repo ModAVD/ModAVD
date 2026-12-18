@@ -368,6 +368,39 @@ class Pins(unittest.TestCase):
         self.assertNotIn("本版只有组件更新", fields["COMPONENT_UPDATES"])
         release.checks.check_announcement(release.render_notes({**fields, **release.SAMPLE_ASSETS}))
 
+    def test_rerun_replaces_component_only_auto_note_but_preserves_manual_note(self):
+        log = self.root / "rerun.json"
+        release.save(log, [])
+        updates = {"installerx": {"from": "26.08", "to": "26.09", "items": {}}}
+        first = release.collect_changelog(log, "1.0.0", "0.53.0", {}, min_automas="5.9.0-beta.1",
+                                          component_updates=updates)
+        self.assertEqual(release.collect_changelog(log, "1.0.0", "0.53.0", {}, component_updates=updates), first)
+        with self.assertRaisesRegex(ValueError, "Nothing to announce"):
+            release.collect_changelog(log, "1.0.0", "0.53.0", {})
+        # Simulate retaining hand-written notes alongside a previously generated line.
+        first["changes"][release.NOTE_CATEGORY].append("手写说明")
+        first["changes_en"]["Notes"].append("Hand-written note")
+        release.save(log, [first])
+        rerun = release.collect_changelog(log, "1.0.0", "0.53.0", {"修复": [("修复开机", "Fix startup")]},
+                                          component_updates=updates)
+        self.assertEqual(rerun["changes"], {"修复": ["修复开机"], release.NOTE_CATEGORY: ["手写说明"]})
+        self.assertEqual(rerun["changes_en"], {"Fixed": ["Fix startup"], "Notes": ["Hand-written note"]})
+        rendered = release.render_notes({**release.text_fields("1.0.0", "0.53.0", "37.2.10", log),
+                                         **release.SAMPLE_ASSETS})
+        self.assertIn("Fix startup", rendered)
+        self.assertNotIn("This release only updates components", rendered)
+
+    def test_english_component_only_section_has_one_blank_line_after_intro(self):
+        log = self.root / "component-only-layout.json"
+        release.save(log, [])
+        updates = {"launcher": {"from": "v1.3.0", "to": "v1.4.0", "items": {"修复": [0]}}}
+        release.collect_changelog(log, "1.0.0", "0.53.0", {"修复": [("修复菜单", "Fix the menu")]},
+                                  min_automas="5.9.0-beta.1", component_updates=updates)
+        rendered = release.render_notes({**release.text_fields("1.0.0", "0.53.0", "37.2.10", log),
+                                         **release.SAMPLE_ASSETS})
+        self.assertIn("(https://modavd.github.io/en/).\n\n## Component updates\n\n", rendered)
+        self.assertIn("Fix the menu", rendered)
+
     def test_collection_keeps_github_error_separate_from_manager_version_hint(self):
         path = self.record(self.root)
         args = SimpleNamespace(component_cache=self.root, resolved_components=path)
