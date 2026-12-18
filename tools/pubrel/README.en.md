@@ -350,7 +350,7 @@ Omit both window inputs to keep the old behavior; do not combine them with a Win
 snapshot. A transition package retains both engines in sdk/emulator, puts the independent
 runtime under window/, and omits the old root-level fishtank.exe. The bundled Manager must
 contain #491. When these inputs are present, the release chain defaults to the plain classic SDK
-instead of a -w SDK. Chain step 0, preflight and assembly check the existing source baseline:
+instead of a -w SDK. Before changing components, chain step 0 verifies the lock both from the launching checkout and from the release worktree that will assemble the package. A stale or mismatched worktree stops the chain. Keep all three window inputs outside the release output; do not put the release output inside the slim checkout. Preflight and assembly check the existing source baseline:
 all eight Qt 6.5.3 module tarballs must match the published 0.53.0 and frozen source checksums,
 and the ZIP's LICENSES/window-source-lock.json and QEMU revision must match the repository's
 project lock and registered patch trees (patches/BASE.md). The tools verify the locked Git trees and

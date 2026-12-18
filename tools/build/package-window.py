@@ -56,6 +56,8 @@ def lock_checkout(root, version):
     ordinary(manifest)
     base_text = (ROOT / "patches/BASE.md").read_text(encoding="utf-8")
     lock, records = window_source.read_lock(raw, manifest.read_bytes(), version, base_text)
+    series = json.loads((ROOT / "patches/series.json").read_bytes(), object_pairs_hook=checks.strict_json_pairs)
+    window_source.check_reused_groups(records, series, version)
     window_source.check_checkout_inventory(root, records)
     window_source.verify_objects(root, lock, records)
     for path, p in records.items():

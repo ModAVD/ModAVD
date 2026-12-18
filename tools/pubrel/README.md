@@ -369,7 +369,7 @@ pwsh -NoProfile -File tools/pubrel/test-release-chain.ps1
 -NextEngine/-NextEngineManifest 和完整经典 SDK。
 不传窗口参数时沿用旧路径；不能同时使用 -WindowOnly 的 SDK 快照。组包后的双引擎都留在
 sdk/emulator，独立窗口在 window/，不再额外放一份旧的根目录 fishtank.exe。随包管理器必须含 #491。
-传独立归档时发布链默认挑完整经典 SDK，不挑 -w SDK。发布链第 0 步、预检和组包用已有发版基准核源码登记：
+传独立归档时发布链默认挑完整经典 SDK，不挑 -w SDK。第 0 步先核启动脚本所在检出，再用真正组包的发版 worktree 核锁，之后才改组件；旧工具、不匹配的锁或未同步的 worktree 都停止。三个窗口输入必须放在发版输出之外，精简源码和输出不能互相包含。预检和组包用已有发版基准核源码登记：
 八份 Qt 6.5.3 官方模块源码需对上 0.53.0 公开校验和及冻结的基准校验和；归档内的
 LICENSES/window-source-lock.json 及 QEMU 提交须对上仓库钉好的项目清单和登记的补丁树（patches/BASE.md）。
 发版离线从该检出核锁定提交的 Git 树，重算 window.xml 哈希，核归档中的 GPL-2.0 全文与 QEMU COPYING 钉值。

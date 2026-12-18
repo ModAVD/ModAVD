@@ -190,6 +190,7 @@ if (-not $PrivateRules -or -not (Test-Path -LiteralPath $PrivateRules -PathType 
 $root = [IO.Path]::GetFullPath($OutputRoot).TrimEnd('\', '/')
 $out = [IO.Path]::GetFullPath((Join-Path $root $OutputName))
 if ((Split-Path $out -Parent) -ne $root) { throw '输出必须是 OutputRoot 的直接子目录' }
+if ($WindowArchive) { Assert-WindowOutputInputs $out $WindowArchive $WindowManifest $WindowSource }
 # 源码、备份、生产目录（本机配置 ProtectedRoots）和源码树、SDK 里都不许写；发版克隆由 release_tools.py 用同一份清单查
 $protect = @(@(Use-Local ProtectedRoots $null '' -Optional) + @($EmuSrc, $Sdk, $LauncherRepo) | Where-Object { $_ })
 foreach ($file in $bridgePair) {

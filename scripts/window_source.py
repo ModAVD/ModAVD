@@ -81,6 +81,28 @@ def check_patch_group(record, path, version, base_text):
                      f"gfxstream/Crashpad reuse must name a verified earlier group with no new patches; see {LOCK_GUIDE}")
 
 
+def check_reused_groups(records, series, version):
+    """A prior tree is valid only when this range has no registered successor."""
+    upper = version_key(version)
+    for path, record in records.items():
+        if "reuse" not in record:
+            continue
+        family = PATCH_ROOTS[path]
+        prior = record["reuse"]["from_release"]
+        lower = version_key(prior)
+        newer = []
+        for entry in series:
+            if entry.get("repo") != path:
+                continue
+            group = entry.get("dir", "")
+            match = re.fullmatch(rf"(?:window/)?{re.escape(family)}/(?P<version>{VERSION})", group)
+            if match and lower < version_key(match["version"]) <= upper:
+                newer.append(group)
+        if newer:
+            raise ValueError(f"Independent window {family} cannot reuse {prior} for {version}: "
+                             f"newer registered patch group(s) {', '.join(sorted(set(newer)))}; see {LOCK_GUIDE}")
+
+
 def read_lock(raw, manifest, version, base_text):
     lock = json.loads(raw, object_pairs_hook=checks.strict_json_pairs)
     if not isinstance(lock, dict) or type(lock.get("schema")) is not int or lock["schema"] != 1:
@@ -131,6 +153,29 @@ def ordinary(path, *, directory=False):
     kind = stat.S_ISDIR if directory else stat.S_ISREG
     if not kind(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise ValueError(f"Not an ordinary {'directory' if directory else 'file'}: {path}")
+
+
+def check_output_inputs(output, archive, manifest, source):
+    """Guard actual filesystem targets as well as the Windows spelling used by the wrapper."""
+    if not output:
+        return
+
+    def canonical(path, label, required):
+        if not path:
+            raise ValueError(f"{label} is required for an independent window")
+        path = Path(path).absolute()
+        for part in (*reversed(path.parents), path):
+            if part.is_symlink() or part.is_junction():
+                raise ValueError(f"{label} cannot use a linked path: {part}")
+        return path.resolve(strict=required)
+
+    directory = canonical(output, "Independent window release output", False)
+    for label, path in (("-WindowArchive", archive), ("-WindowManifest", manifest), ("-WindowSource", source)):
+        entry = canonical(path, label, True)
+        if entry.is_relative_to(directory):
+            raise ValueError(f"{label} cannot be inside the release output directory")
+        if label == "-WindowSource" and directory.is_relative_to(entry):
+            raise ValueError("The release output directory cannot be inside -WindowSource")
 
 
 def git_bytes(repo, *args):

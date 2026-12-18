@@ -114,6 +114,19 @@ function Resolve-ReleasePython([string]$configured) {
     if (-not $configured) { throw '找不到 Python 3.12：给 -Python，或者设 MODAVD_PYTHON、本机配置 Python' }
     $configured
 }
+function Confirm-WindowRegistration([string]$ToolPath, [string]$OutputPath) {
+    if (-not (Test-Path -LiteralPath $ToolPath -PathType Leaf)) {
+        Stop-Chain "发版工具缺少 $ToolPath，不能核独立窗口源码锁"
+    }
+    $sourceArgs = @('window-source-check', '--window-archive', $WindowArchive, '--window-manifest', $WindowManifest,
+        '--window-source', $WindowSource, '--version', $Version)
+    if ($WindowBaseline) { $sourceArgs += @('--baseline', $WindowBaseline) }
+    if ($OutputPath) { $sourceArgs += @('--output', $OutputPath) }
+    $registration = (& $Python -B -I -X utf8 $ToolPath @sourceArgs 2>&1) -join [Environment]::NewLine
+    if ($LASTEXITCODE -or $registration.Trim() -cne 'registered') {
+        Stop-Chain "独立窗口源码未在 $ToolPath 核验：$registration"
+    }
+}
 if ($PSBoundParameters.ContainsKey('WindowArchive') -or $PSBoundParameters.ContainsKey('WindowManifest') -or
     $PSBoundParameters.ContainsKey('WindowSource')) {
     try { $Python = Resolve-ReleasePython $Python }
@@ -122,12 +135,7 @@ if ($PSBoundParameters.ContainsKey('WindowArchive') -or $PSBoundParameters.Conta
     if (-not $Version -or -not $WindowSource) { Stop-Chain 'Independent window requires explicit -Version and -WindowSource; see tools/build/README.en.md#rotating-the-lock-for-a-new-release' }
     try { $WindowBaseline = Use-Local Baseline $null '-Baseline' -Optional }
     catch { Stop-Chain $_.Exception.Message }
-    $sourceArgs = @('window-source-check', '--window-archive', $WindowArchive, '--window-manifest', $WindowManifest,
-        '--window-source', $WindowSource, '--version', $Version)
-    if ($WindowBaseline) { $sourceArgs += @('--baseline', $WindowBaseline) }
-    $registration = (& $Python -B -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') @sourceArgs 2>&1) -join [Environment]::NewLine
-    if ($LASTEXITCODE) { Stop-Chain $registration }
-    if ($registration.Trim() -cne 'registered') { Stop-Chain 'Cannot confirm independent window source registration' }
+    Confirm-WindowRegistration (Join-Path $PSScriptRoot 'release_tools.py')
 }
 
 # ---- 参数和本机配置
@@ -192,6 +200,77 @@ function Get-ReleaseBase {
     if (Try-Git $Repository rev-parse --verify --quiet "${ref}^{commit}") { return $ref }
     'refs/remotes/upstream/main'
 }
+function Assert-WindowReleaseParameters([string]$ScriptText, [string]$Target) {
+    $tokens = $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput($ScriptText.TrimStart([char]0xfeff), [ref]$tokens, [ref]$errors)
+    $parameters = @($ast.ParamBlock.Parameters.Name.VariablePath.UserPath)
+    $missing = @('Version', 'WindowArchive', 'WindowManifest', 'WindowSource' | Where-Object { $_ -notin $parameters })
+    if ($errors -or $missing.Count) {
+        Stop-Chain "$Target 的 release.ps1 不支持独立窗口参数（$($missing -join '、')）：先同步发版 worktree 的工具和源码锁"
+    }
+}
+
+function Confirm-WindowReleaseWorktree([string]$VerifiedHead) {
+    $wtPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Wt)
+    $parent = $wtPath
+    while ($parent) {
+        $item = Get-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Stop-Chain "独立窗口发版 worktree 不能经过链接：$parent"
+        }
+        $nextParent = Split-Path $parent -Parent
+        if ($nextParent -eq $parent) { break }
+        $parent = $nextParent
+    }
+    if (-not (Test-Path -LiteralPath $wtPath)) {
+        if ($VerifiedHead) { Stop-Chain '已经核验的发版 worktree 不存在；重新预检，不能改用别的工具' }
+        $base = "$(Try-Git $Repository rev-parse --verify --quiet "$(Get-ReleaseBase)^{commit}")".Trim()
+        if ($base -notmatch '^[a-f0-9]{40}$') { Stop-Chain '不能确定独立窗口发版 worktree 的基线提交' }
+        $script = (Try-Git $Repository cat-file blob "$($base):tools/pubrel/release.ps1") -join [Environment]::NewLine
+        Assert-WindowReleaseParameters $script $base
+        if (Try-Git $Repository rev-parse --verify --quiet "refs/heads/$RelBranch") {
+            Stop-Chain "$Repository 已经有本地分支 $RelBranch（不在 $Wt）：先核对，不能挪用它"
+        }
+        # This is the intended release worktree, created before component PRs; never prune or alter another checkout.
+        Invoke-Git $Repository worktree add -q -b $RelBranch $wtPath $base | Out-Null
+    }
+
+    $top = "$(Try-Git $wtPath rev-parse --show-toplevel)".Trim()
+    $common = "$(Try-Git $wtPath rev-parse --path-format=absolute --git-common-dir)".Trim()
+    $repoCommon = "$(Try-Git $Repository rev-parse --path-format=absolute --git-common-dir)".Trim()
+    if (-not $top -or [IO.Path]::GetFullPath($top) -ne [IO.Path]::GetFullPath($wtPath) -or
+            -not $common -or -not $repoCommon -or [IO.Path]::GetFullPath($common) -ne [IO.Path]::GetFullPath($repoCommon) -or
+            (Try-Git $wtPath branch --show-current) -cne $RelBranch -or (Try-Git $wtPath rev-parse --verify --quiet MERGE_HEAD)) {
+        Stop-Chain "$Wt 不是此仓库的干净发版分支 $RelBranch；先核对，不会借用或合并其他 worktree"
+    }
+    $head = "$(Invoke-Git $wtPath rev-parse HEAD)".Trim()
+    if ($VerifiedHead -and $head -cne $VerifiedHead) {
+        Stop-Chain "$Wt 自独立窗口预检后变更了提交；重新预检，不能沿用旧核验"
+    }
+    $up = Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch^{commit}"
+    if ($up -and -not $ModavdBase -and -not (Test-Ancestor $wtPath $up $head)) {
+        Stop-Chain "$Wt 未同步 $ReleaseBranch；先核对并同步发版 worktree、再跑，不能沿用旧窗口工具"
+    }
+    $guardPaths = @('scripts', 'tools/local.ps1', 'tools/pubrel/release.ps1', 'tools/pubrel/release_tools.py',
+        'tools/pubrel/config/mas30.SHA256SUMS.txt', 'tools/build/window-source-lock.json', 'tools/build/window-runtime-files.txt',
+        'manifests/window.xml', 'release/0.53.0.sources.SHA256SUMS.txt', 'patches')
+    if (Invoke-Git $wtPath --no-optional-locks -c core.fsmonitor=false status --porcelain --untracked-files=all '--' @guardPaths) {
+        Stop-Chain "$Wt 的独立窗口工具或登记有未提交改动；先核对，不运行改动过的工具"
+    }
+    foreach ($p in 'tools', 'tools/pubrel', 'tools/pubrel/release.ps1', 'tools/pubrel/release_tools.py') {
+        $item = Get-Item -LiteralPath (Join-Path $wtPath $p) -Force -ErrorAction SilentlyContinue
+        if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Stop-Chain "$Wt 的 $p 不存在或是链接；不能运行未核验的发版工具"
+        }
+    }
+    $releaseScript = Join-Path $wtPath 'tools/pubrel/release.ps1'
+    if (-not (Test-Path -LiteralPath $releaseScript -PathType Leaf)) { Stop-Chain "$releaseScript 不存在" }
+    Assert-WindowReleaseParameters ([IO.File]::ReadAllText($releaseScript)) $wtPath
+    Confirm-WindowRegistration (Join-Path $wtPath 'tools/pubrel/release_tools.py') $Output
+    if ((Invoke-Git $wtPath rev-parse HEAD) -cne $head) { Stop-Chain "$Wt 在独立窗口核验期间变更了提交" }
+    return $head
+}
+
 function Assert-NoNextBridgeTools {
     $existing = Test-Path -LiteralPath $Wt
     $target = if ($existing) { $Wt } else { Get-ReleaseBase }
@@ -310,9 +389,9 @@ function Get-Fork([string]$repo) {
     if ($Matches[1] -eq $Org) { throw "$repo 的 origin 是组织仓库，不往那里推：改成你的 fork" }
     $Matches[1]
 }
-function Fetch-All {
+function Fetch-All([switch]$ComponentsOnly) {
     if ($NoFetch) { return }
-    Invoke-Git $Repository fetch -q upstream --tags --prune | Out-Null
+    if (-not $ComponentsOnly) { Invoke-Git $Repository fetch -q upstream --tags --prune | Out-Null }
     foreach ($c in $Components.Values) { Invoke-Git $c.Repo fetch -q upstream --tags --prune | Out-Null }
     Invoke-Git $KernelsuRepo fetch -q upstream --tags --prune | Out-Null
 }
@@ -1789,6 +1868,8 @@ try {
     if ([bool]$WindowArchive -ne [bool]$WindowManifest) { Stop-Chain '-WindowArchive and -WindowManifest go together' }
     if ($WindowArchive) {
         if (-not $NextEngine) { Stop-Chain '-WindowArchive requires -NextEngine and -NextEngineManifest' }
+        try { Assert-WindowOutputInputs $Output $WindowArchive $WindowManifest $WindowSource }
+        catch { Stop-Chain $_.Exception.Message }
         foreach ($path in @($WindowArchive, $WindowManifest)) {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Stop-Chain "Window input does not exist: $path" }
         }
@@ -1811,10 +1892,20 @@ try {
         if (-not (Test-Path -LiteralPath $NextSrc -PathType Container)) { Stop-Chain "NextSrc 指的目录不存在：$NextSrc" }
     }
     $wtTool = Join-Path $Wt 'tools\pubrel\release_tools.py'
-    $launcherPin = Get-LauncherPin $(if (Test-Path -LiteralPath $wtTool -PathType Leaf) { $wtTool } else { $Tool })
+    $verifiedWindowHead = ''
+    if ($WindowArchive) {
+        # The startup checker also guards canonical output paths, even when the
+        # release worktree predates that protection. Never execute its helpers until verified.
+        Confirm-WindowRegistration $Tool $Output
+        if (-not $NoFetch) { Invoke-Git $Repository fetch -q upstream --tags --prune | Out-Null }
+        $verifiedWindowHead = Confirm-WindowReleaseWorktree
+        Ok "独立窗口锁已用实际发版 worktree 核验（$($verifiedWindowHead.Substring(0,12))）"
+        $launcherPin = Get-LauncherPin $wtTool
+    } else {
+        $launcherPin = Get-LauncherPin $(if (Test-Path -LiteralPath $wtTool -PathType Leaf) { $wtTool } else { $Tool })
+    }
     Ok "应用列表桌面 $($launcherPin.version)（$($launcherPin.commit.Substring(0, 12))）：APK、源码提交、校验和都对得上"
-
-    Fetch-All
+    Fetch-All -ComponentsOnly:([bool]$WindowArchive)
     # fetch 可能新建、更新或移除发版分支。改组件之前，核对实际会用的基线。
     if ($KeepIncoming -and -not $NoFetch) { Assert-IncomingTools }
     if ($NoNextBridge) { Assert-NoNextBridgeTools }
@@ -1897,7 +1988,11 @@ try {
     # ================= 4. changelog
     $script:CurrentStage = 'changelog'
     Step "4. ModAVD 发版 worktree $Wt（$RelBranch）、汇总更新内容"
-    Open-ReleaseWorktree
+    if ($WindowArchive) {
+        Confirm-WindowReleaseWorktree $verifiedWindowHead | Out-Null
+        $up = Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch^{commit}"
+        if ($up -and -not $ModavdBase) { Sync-PackageAfterMerge -upstream $up -Manual }
+    } else { Open-ReleaseWorktree }
     $pk = $State.stages.package
     $beforeNotes = Invoke-Git $Wt rev-parse HEAD
     # 旧版本（或主线）留下的状态没有工作树摘要：不要求它，组包前的还原和拦截在 Invoke-Package 里做。

@@ -1298,7 +1298,8 @@ def preflight(args):
     check_sdk_build_id(args.sdk, number)
     window_input = standalone_window_args(args, data)
     if window_input:
-        verified_window_registration(args.baseline, window_input, version, getattr(args, "window_source", None))
+        verified_window_registration(args.baseline, window_input, version, getattr(args, "window_source", None),
+                                     output=args.output)
     elif data.get("window_build"):
         check_window_build(data, args.sdk, version, getattr(args, "repository", None))
     else:
@@ -2955,6 +2956,7 @@ def window_registration(baseline, version, source):
     lock, records = window_source.read_lock(WINDOW_SOURCE_LOCK.read_bytes(), WINDOW_MANIFEST.read_bytes(),
                                            version, base.read_text(encoding="utf-8"))
     series = load(REPO / "patches/series.json")
+    window_source.check_reused_groups(records, series, version)
     for path in window_source.PATCH_ROOTS:
         record = records[path]
         group = record["patch_group"]
@@ -2983,7 +2985,8 @@ def window_registration(baseline, version, source):
     return {"lock": lock, "qt_6_5_3": qt}
 
 
-def verified_window_registration(baseline, pair, version, source):
+def verified_window_registration(baseline, pair, version, source, *, output=None):
+    window_source.check_output_inputs(output, *pair, source)
     registration = window_registration(baseline, version, source)
     checked_window_archive(*pair, version, registration=registration)
     return registration
@@ -2992,7 +2995,8 @@ def verified_window_registration(baseline, pair, version, source):
 def window_source_check(args):
     if not args.window_archive or not args.window_manifest:
         raise ValueError("--window-archive and --window-manifest go together")
-    verified_window_registration(args.baseline, (args.window_archive, args.window_manifest), args.version, args.window_source)
+    verified_window_registration(args.baseline, (args.window_archive, args.window_manifest), args.version,
+                                 args.window_source, output=args.output)
     print("registered")
 
 
@@ -3384,7 +3388,7 @@ def assemble(args):
     require_next_bridge_hold(args, current)
     window_input = standalone_window_args(args, data)
     registration = (verified_window_registration(getattr(args, "baseline", None), window_input, version,
-                                                 getattr(args, "window_source", None)) if window_input else None)
+                                                 getattr(args, "window_source", None), output=out) if window_input else None)
     own = checked_sources(args)
     if registration is not None:
         require_window_manager(own)
