@@ -4,7 +4,7 @@ param(
     # emulator build: masN up to mas41, then 0.N (0.N.0 also taken), the version the emulator was built for
     # (Pkg.BuildId=0.N.0); release_tools.py refuses 0.N up to 0.41
     [Parameter(Mandatory)][ValidatePattern('^(mas[1-9][0-9]*|(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.0)?)$')][string]$Build,
-    [Parameter(Mandatory)][string]$Sdk,
+    [string]$Sdk,
     # optional new engine (ModAVD#576): the built sdk-repo-windows-emulator-developer.zip and the
     # build-next-manifest.json next to it. Both or neither; without them the package has no engine-next.
     [string]$NextEngine,
@@ -99,13 +99,21 @@ param(
     [switch]$Force,
     [switch]$DraftRelease,
     [string]$MinorReason = '',
-    [string]$WindowArchive, [string]$WindowManifest
+    [string]$WindowArchive, [string]$WindowManifest,
+    [switch]$NextOnly, [string]$NextSharedRuntime, [string]$NextSharedSources, [string]$Prefetch
 )
 $ErrorActionPreference = 'Stop'
 [cultureinfo]::CurrentCulture = [cultureinfo]::InvariantCulture
 [cultureinfo]::CurrentUICulture = [cultureinfo]::InvariantCulture
 $PSNativeCommandUseErrorActionPreference = $false
 . (Join-Path $PSScriptRoot '..\local.ps1')
+if ($NextOnly -and ($Sdk -or $Snapshot -or $EmuSrc)) {
+    throw '-NextOnly does not take -Sdk, -Snapshot or -EmuSrc'
+}
+if (-not $NextOnly -and -not $Sdk) { throw '-Sdk is required without -NextOnly' }
+if (-not $NextOnly -and ($NextSharedRuntime -or $NextSharedSources -or $Prefetch)) {
+    throw '-NextSharedRuntime, -NextSharedSources and -Prefetch require -NextOnly'
+}
 # pwsh -File 把 `-KeepIncoming a,b` 当成一个字符串
 $KeepIncoming = @($KeepIncoming | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 # 公开版本号用 -Version 给：模拟器重编（0.54 起是新引擎重编）或给了 -MinorReason 加第二位，只换窗口程序、管理器、组件加第三位；构建号只记在清单和公告机读行的 build 里。
@@ -141,6 +149,18 @@ if ($WindowArchive) {
     }
     $engineArgs += @('--window-archive', $WindowArchive, '--window-manifest', $WindowManifest)
 }
+if ($NextOnly) {
+    if (-not ($NextEngine -and $WindowArchive)) {
+        throw '-NextOnly requires both the Next engine and independent window archive pairs'
+    }
+    foreach ($value in @($NextSharedRuntime, $NextSharedSources, $Prefetch)) {
+        if (-not $value -or -not (Test-Path -LiteralPath $value -PathType Leaf)) {
+            throw '-NextOnly requires existing -NextSharedRuntime, -NextSharedSources and -Prefetch files'
+        }
+    }
+    $engineArgs += @('--next-only', '--next-shared-runtime', $NextSharedRuntime,
+        '--next-shared-sources', $NextSharedSources, '--prefetch', $Prefetch)
+}
 if ($KernelsuNextDir) {
     if (-not $NextEngine) { throw '-KernelsuNextDir 只和 -NextEngine 一起用' }
     $engineArgs += @('--kernelsu-next-dir', $KernelsuNextDir)
@@ -157,7 +177,7 @@ $defaultName = if ($givenVersion) { "$Build-v$givenVersion" } elseif ($Patch) { 
 if (-not $OutputName) { $OutputName = $defaultName }
 if ($OutputName -notin @($defaultName, "$defaultName-check")) { throw "OutputName 只能是 $defaultName 或 $defaultName-check" }
 
-$EmuSrc = Use-Local EmuSrc $EmuSrc '-EmuSrc'
+if (-not $NextOnly) { $EmuSrc = Use-Local EmuSrc $EmuSrc '-EmuSrc' }
 if (-not $OutputRoot) { $OutputRoot = Join-Path (Use-Local TempRoot $null '-OutputRoot') 'pubrel' }
 $Baseline = Use-Local Baseline $Baseline '-Baseline'
 $Package = Use-Local LicensePackage $Package '-Package'
@@ -171,7 +191,7 @@ $ExtrasRepo = Use-Local ExtrasRepo $ExtrasRepo '-ExtrasRepo' -Optional:(-not $Ex
 $KernelsuRepo = Use-Local KernelsuRepo $KernelsuRepo '-KernelsuRepo' -Optional
 # 预检按 SDK 快照列这次重编相对上一版的提交；沿用旧构建时才比较本机配置 AospParkBranches 里的停放分支
 $parks = Use-Local AospParkBranches $null '' -Optional
-$parkArgs = @(if ($parks) { '--emu-src'; $EmuSrc; foreach ($k in @($parks.Keys)) { '--aosp-park'; "$k=$($parks[$k])" } })
+$parkArgs = @(if ($parks -and -not $NextOnly) { '--emu-src'; $EmuSrc; foreach ($k in @($parks.Keys)) { '--aosp-park'; "$k=$($parks[$k])" } })
 if (-not $Repository) { $Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
 if (-not $MinFreeGB) { $MinFreeGB = [int](Use-Local MinFreeGB $null '-MinFreeGB' -Optional) }
 if (-not $MinFreeGB) { $MinFreeGB = 120 }
@@ -256,7 +276,10 @@ function Step([int]$StepNumber, [string]$Title, [scriptblock]$Action) {
 }
 # preflight validates the SDK, version, release texts, immutable baseline assets, the license package (AGPL-3.0 full text),
 # disk budget and snapshot before any deletion.
-if (-not $Snapshot) { $Snapshot = Join-Path $Sdk 'build-info.json' }
+$sdkArgs = @(if (-not $NextOnly) {
+    if (-not $Snapshot) { $Snapshot = Join-Path $Sdk 'build-info.json' }
+    '--sdk', $Sdk, '--snapshot', $Snapshot
+})
 $texts = $minorArgs + @('--patch', $Patch) + $versionArgs + @('--changelog', $Changelog)
 $componentArgs = @(if ($ImeApk) { '--ime-apk', $ImeApk, '--ime-repo', $ImeRepo })
 $componentArgs += @('--launcher-repo', $LauncherRepo)
@@ -278,7 +301,7 @@ $public = @('--repository', $Repository, '--manager', $Manager, '--manager-repo'
     '--release-branch', $releaseBranch) + $protectArgs
 # 建草稿的那一轮只收已经打了 tag 的组件
 $tagArgs = @(if ($DraftRelease) { '--require-tags' })
-Run-Python (@('preflight') + $tagArgs + @('--build', $Build, '--sdk', $Sdk, '--snapshot', $Snapshot, '--min-free-gb', $MinFreeGB,
+Run-Python (@('preflight') + $tagArgs + $sdkArgs + @('--build', $Build, '--min-free-gb', $MinFreeGB,
     '--baseline', $Baseline, '--package', $Package, '--apk', $Apk, '--output', $out) + $public + $componentArgs + $engineArgs + $parkArgs + $texts)
 if (Test-Path -LiteralPath $out) {
     if (-not $Force) { throw "输出已存在：$out（-Force 只清理本脚本创建并标记的同名输出目录）" }
@@ -290,7 +313,7 @@ New-Item -ItemType Directory -Path $out | Out-Null
 Run-Python @('own', '--output', $out, '--build', $Build)
 $common = @('--output', $out)
 Step 1 '组装 release 目录并写清单（管理器取它的 Release 包，随包脚本取 ModAVD 的 package/）' {
-    Run-Python (@('assemble') + $tagArgs + $common + $texts + $public + @('--build', $Build, '--sdk', $Sdk, '--snapshot', $Snapshot,
+    Run-Python (@('assemble') + $tagArgs + $common + $texts + $public + $sdkArgs + @('--build', $Build,
         '--package', $Package, '--apk', $Apk, '--baseline', $Baseline) + $componentArgs + $engineArgs)
 }
 # 主包带平台（以后可能有 linux-x64），源码包不带；和 release_tools.py 的 PLATFORM 一致
@@ -308,13 +331,15 @@ Step 2 '打主包 ZIP（没有顶层目录，UTF-8 文件名）' {
 }
 Step 3 'verify-zip：内容、条目路径、UTF-8 标志、排除文件、清单' { Run-Python (@('verify-zip') + $common) }
 Step 4 '导出补丁并逐提交回放比对树和作者，核对并移除已收录的 incoming' {
-    Run-Python (@('patches', '--emu-src', $EmuSrc) + $common)
-    Run-Python (@('replay', '--emu-src', $EmuSrc) + $common)
+    $classicSourceArgs = @(if (-not $NextOnly) { '--emu-src', $EmuSrc })
+    Run-Python (@('patches') + $classicSourceArgs + $common)
+    Run-Python (@('replay') + $classicSourceArgs + $common)
     $keepArgs = @($KeepIncoming | ForEach-Object { '--keep-incoming', $_ })
     Run-Python (@('incoming', '--repository', $Repository) + $protectArgs + $common + $keepArgs)
 }
 Step 5 '复用源码、打不压缩的源码总包、同步仓库清单' {
-    Run-Python (@('sources', '--emu-src', $EmuSrc, '--baseline', $Baseline, '--min-free-gb', $MinFreeGB) + $common)
+    $sourceArgs = if ($NextOnly) { @('--next-shared-sources', $NextSharedSources) } else { @('--emu-src', $EmuSrc) }
+    Run-Python (@('sources', '--baseline', $Baseline, '--min-free-gb', $MinFreeGB) + $sourceArgs + $common)
     Run-Python (@('bundle', '--sevenzip', $SevenZip, '--repository', $Repository) + $protectArgs + $common)
 }
 Step 6 '生成两份 SHA256SUMS' { Run-Python (@('sums') + $common) }

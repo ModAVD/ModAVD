@@ -386,5 +386,18 @@ NOTICE.txt、NOTICE.csv、LGPL-3.0 / GPL-3.0 和 QEMU GPL-2.0 全文。
 
 组包以整包哈希、逐文件大小和原始 SHA 反查，暂存通过后才移到目标目录。
 外层 schema 1 的 window.file、size、sha256 仍仅标识 EXE，输入归档的出处保留于窗口目录的
-runtime-manifest.json；release-chain 将两个输入的 SHA 都计入缓存指纹。Next-only 仅离线夹具验证，
-仍由正式组包入口要求经典 SDK，不构成 Next-only 发布或真实窗口运行验收。
+runtime-manifest.json；release-chain 将两个输入的 SHA 都计入缓存指纹。独立窗口可用于双引擎包；
+不带经典 SDK 的组包用下文路径。两者都不代替真实窗口运行验收。
+
+### Windows 仅新引擎整包
+
+给 `release-chain.ps1` 或 `release.ps1` 显式加 `-NextOnly`，才使用仅新引擎的组包路径。不传仍用已核过的经典 SDK 和源码快照照常组双引擎包。仅新引擎路径不接收 `-Sdk`、`-Snapshot`，也不读经典编译树。除原有的发版输入外，还需要：
+
+- `-NextEngine` 和 `-NextEngineManifest`：新引擎 ZIP 和构建清单，继续核新引擎补丁及来源。
+- `-WindowArchive` 和 `-WindowManifest`：独立编译的窗口和运行清单，仍须通过窗口源码登记和管理器兼容检查；未登记的窗口拒收。
+- `-NextSharedRuntime` 和 `-NextSharedSources`：已发布的 ModAVD 0.53.0 win-x64 ZIP 和源码 ZIP，两份都按发版校验表核 SHA-256。只从二进制 ZIP 取 `qemu-img.exe` 和它用的 Windows 共用运行库（同目录的 Android 模拟器日志库、Abseil、GLib、MSVCP140 和 VCRUNTIME140/140_1；不借窗口或 lib64 内的 DLL）。SDK 许可声明照旧来自审核过的许可证包；源码包保留对应的已核源码和单独的来源记录，不拿经典 SDK 或它的 launcher、QEMU 运行目录替代。
+- `-Prefetch`：`tools/gate/payload.SHA256SUMS.txt` 钉住的 ModAVD 预读组件。
+
+走发版链还要填 `-MinUpdater <版本>`；直接组包时，先用 `-NextOnly -MinUpdater <版本>` 汇总这一版的更新说明。整包清单和更新说明都注明包类型、最低更新器版本；应填已发布、支持安全更新已有安装的版本，必须严格高于 0.53.0、低于这一整包版本。0.53.0 及更老的更新器不认这两个字段，不能把仅新引擎包设为它们的直接更新目标。双引擎的更新说明条目和 SDK 快照不能带 `next_only`。组件仍针对安卓 17；ZIP 不含安卓 14 镜像，也不分发 Google 的安卓 17 系统镜像。候选包先做离线检查，不代替发版上机回归。
+
+**首次正式出包前做一次实料干跑。** 准备候选的新引擎和窗口归档、已检好的组件成品、许可证包、预读载荷和共享供体，用已经汇总的发版说明。在可丢的独立发版检出里指定 `-Repository`，`-OutputRoot` 放在源码和安装根以外的全新目录，带上述参数运行 `release.ps1 -NextOnly`，**不加** `-DraftRelease`；不走会准备远端分支的整条发版链。它会用真实文件复制组件、核双库、组装并校验二进制／源码 ZIP、生成说明、私扫。核实际文件清单和源码日志符合预期再丢弃试跑目录。这不是发布，也不上机。
