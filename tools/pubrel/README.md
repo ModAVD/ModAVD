@@ -14,7 +14,7 @@
 
 公开版本号 `X.Y.Z` 不用手填（[#341](https://github.com/ModAVD/ModAVD/issues/341)）。不给 `-Version` 时，`release-chain.ps1`、`chain-components.ps1`、`collect-changelog.ps1` 和 `release.ps1` 按发版克隆里最大的 `vX.Y.Z` tag 和 `changelog.json` 里对应的构建号算（`python -I tools/pubrel/release_tools.py next-version --build 0.45`）。模拟器重编了进第二位，版本为 `X.(Y+1).0`：0.54 起经典引擎本体固定在 0.53.0、不再重编，「模拟器重编」指新引擎这一版重编了（带 `-NextEngineManifest` 时按成品标记的版本比上一版新来判断，成品要按这一版的版本号编；还没编时 `chain-components.ps1`、`collect-changelog.ps1` 给 `-EngineRebuilt`），经典引擎真重编了（`-Build` 和上一版不同）也算。只换窗口程序（`build-sdk.ps1 -WindowOnly`）、管理器或其他组件时只进第三位，版本为 `X.Y.(Z+1)`。预检按同样的规矩核：新引擎这一版重编了，版本号就要进第二位、第三位归零。手填 `-Version` 仍要过预检，版本号不合规或 ModAVD 已有这个 tag 就停。
 
-没重编时，如果有需要区分的大改动，也可以用 `-MinorReason` 写明理由，第二位正好加一，第三位归零。例如上一版是 0.51.1，给 `-Build 0.51 -MinorReason "新引擎实例从调试版系统镜像换成 Google Play 正式版系统镜像"` 得到 0.52.0，不给理由得到 0.51.2。
+没重编时，如果有需要区分的大改动，也可以用 `-MinorReason` 写明理由，次版本号正好加一，修订号归零；即使手动给了 `-Version`，预检也只接受这个版本号。例如上一版是 0.51.1，给 `-Build 0.51 -MinorReason "新引擎实例从调试版系统镜像换成 Google Play 正式版系统镜像"` 得到 0.52.0，不给理由得到 0.51.2。
 
 构建号从 0.42 起是这次重编对应的版本号，参数写 `-Build 0.42`（`0.42.0` 也收），盘上一律三段：`sdk-0.42.0`、`Pkg.BuildId=0.42.0`、补丁目录 `qemu/0.42.0`、`manifest-0.42.0.xml`；`modavd-manifest.json`、公告机读行和 `changelog.json` 每条的 `build` 写字符串 `"0.42.0"`（[#219](https://github.com/ModAVD/ModAVD/issues/219)）。0.41 及以前是 mas-N（`sdk-masN`、`Pkg.BuildId=mas-N`、补丁目录 `qemu/masN`，`build` 写整数 N）：已发的目录、清单和条目都不改名，校验两种都认，`-Build masN` 只留给重编这些历史构建。新写法从 0.42 起，`-Build 0.41` 及以前会被拒。
 tag 是 `v<版本>`，标题 `ModAVD 0.41.0`；上游版本（`Pkg.Revision`，如 37.2.10）写进公告第一句「ModAVD 0.40.2，基于 Google AOSP Android Emulator 37.2.10 构建」；构建号只记在清单和公告机读行的 `build` 里，公告正文不写。
@@ -231,7 +231,7 @@ pwsh -NoProfile -File tools/pubrel/chain-components.ps1 -Build 0.45 -Apply   # �
 | `-Build` / `-Sdk` | 必填，构建号 `0.N`（0.42 起；旧构建 `masNN`，mas32 及更早的只能重新打包）、SDK 根目录；检查 `Pkg.BuildId`（`0.N.0` 或 `mas-NN`），`Pkg.Revision` 记为上游版本 |
 | `-NextEngine` / `-NextEngineManifest` | 可选的新引擎成品 ZIP 和它的构建清单 JSON（`build-next-manifest.json`），两个一起给或者都不给，给了的路径必须存在。给了就核对大小、SHA-256、清单是 `schema` 2、`upstream` 里 QEMU 和 gfxstream 的提交号、没有 `android.exe`、不是对照构建（`stockOnly`）、每组都回放过（`replayed`）、补丁系列和本仓库 `patches/series.json` 的 `next/` 组一致、标记文件的版本和哈希（版本等于整包版本是新编的；小于整包版本是沿用，要能在 `BASE.md` 新引擎版本表里找到编成品的版本和成品 SHA-256，补丁系列变了不能沿用；大于整包版本被拒），放进 `sdk\emulator\engine-next\`，并在清单里记下版本、基线提交、上游提交和补丁系列。发过新引擎以后每一版都要带：预检看到上一版 `BASE.md` 的新引擎版本表里有行、这一版却没给，就报错停下（增量更新按文件清单走，不带会删掉用户电脑上的新引擎），没有跳过的开关 |
 | `-Version` | 公开版本号 `X.Y.Z`，要比 `changelog.json` 里已有的都新；不给就按上一版算（见「版本号」）。输出目录 `<构建号>-v<版本>`（`0.42.0-v0.42.0`、`mas40-v0.41.0`）。给了就不再用 `-Patch` |
-| `-MinorReason` | 可选，进第二位的理由（Python 用 `--minor-reason`）。只含空白视为没给。打包时打印理由并写进 `snapshot.json` 的 `minor_reason`，发布说明不变。发版链重跑时沿用相同的理由，改了理由会重新打包 |
+| `-MinorReason` | 可选，提升次版本号的理由（Python 用 `--minor-reason`）。只含空白视为没给。打包时打印理由并写进 `snapshot.json` 的 `minor_reason`，发布说明不变。发版链重跑时沿用相同的理由，改了理由会重新打包 |
 | `-KernelsuNextDir` | 带 `-NextEngine` 时可给，目录下直接放 `ksuinit`、`ksud`、`kernelsu.ko` 和清单列出时的 `manager.apk`，供离线组包 |
 | `-KernelsuRepo` | ModAVDKernelSU 的克隆（`KernelsuRepo`）；管理器带 KernelSU 钉值时要有，先 `git fetch upstream --tags` |
 | `-MajorReason` | 主版本只进一位、次和修归零时的非空理由，须同时给 `-Version X.0.0`，不与 `-MinorReason` 一起用。记录在本机快照；修改理由会重打包。 |
@@ -410,6 +410,11 @@ git -C $wt remote get-url upstream
 
 ```powershell
 git -C $wt fetch --no-tags upstream 'refs/heads/release/1.0:refs/remotes/upstream/release/1.0'
+```
+
+确认上一步 fetch 成功，再执行合并：
+
+```powershell
 git -C $wt merge --no-ff --no-edit 'refs/remotes/upstream/release/1.0'
 ```
 

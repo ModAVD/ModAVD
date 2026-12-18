@@ -13,7 +13,7 @@ Paths that depend on the machine (source tree, temp directory, external inputs) 
 
 The tools calculate the public version `X.Y.Z` automatically ([#341](https://github.com/ModAVD/ModAVD/issues/341)). Without `-Version`, `release-chain.ps1`, `chain-components.ps1`, `collect-changelog.ps1` and `release.ps1` use the highest `vX.Y.Z` tag in the release clone and its build in `changelog.json` (`python -I tools/pubrel/release_tools.py next-version --build 0.45`). Rebuilding the emulator advances the minor version to `X.(Y+1).0`. From 0.54 the classic engine itself stays at 0.53.0 and is not rebuilt, so this means the new engine is rebuilt for this release (with `-NextEngineManifest`, its marker version is newer than the previous release, and it must be built as this release's version; before it is built, give `-EngineRebuilt` to `chain-components.ps1` or `collect-changelog.ps1`); a real classic rebuild (a different `-Build`) still counts. A release that only rebuilds the window program (`build-sdk.ps1 -WindowOnly`) or changes the manager or other components advances the patch version to `X.Y.(Z+1)`. Preflight checks the same rule: a rebuilt new engine needs the next minor version with patch zero. Preflight also checks an explicit `-Version` and stops if it breaks the rule or ModAVD already has that tag.
 
-If another major change needs a distinct version, use `-MinorReason` to explain why. This increments the minor version by exactly one and resets the patch version to zero even with the same build. For example, after 0.51.1, `-Build 0.51 -MinorReason "New engine instances switched from a debug system image to the production Google Play image"` gives 0.52.0. Without a reason the result is 0.51.2.
+If another major change needs a distinct version, use `-MinorReason` to explain why. This increments the minor version by exactly one and resets the patch version to zero even with the same build. Preflight requires that exact version even with an explicit `-Version`. For example, after 0.51.1, `-Build 0.51 -MinorReason "New engine instances switched from a debug system image to the production Google Play image"` gives 0.52.0. Without a reason the result is 0.51.2.
 
 From 0.42, the build number is the version of the rebuild it belongs to; the argument is written `-Build 0.42` (`0.42.0` is also accepted), and on disk it is always three parts: `sdk-0.42.0`, `Pkg.BuildId=0.42.0`, the patch directory `qemu/0.42.0`, `manifest-0.42.0.xml`; `build` in `modavd-manifest.json`, in the machine-readable line of the notes and in every entry of `changelog.json` is the string `"0.42.0"` ([#219](https://github.com/ModAVD/ModAVD/issues/219)). 0.41 and earlier use mas-N (`sdk-masN`, `Pkg.BuildId=mas-N`, the patch directory `qemu/masN`, and `build` is the integer N): directories, manifests and entries that were already released are not renamed, and the checks accept both; `-Build masN` is kept only for rebuilding those historical builds. The new form starts at 0.42, and `-Build 0.41` and earlier is rejected.
 The tag is `v<version>` and the title is `ModAVD 0.41.0`; the upstream version (`Pkg.Revision`, such as 37.2.10) goes into the first sentence of the notes, "ModAVD 0.40.2, built on Google AOSP Android Emulator 37.2.10"; the build number is recorded only in the manifest and in `build` of the machine-readable line, and is not written in the body of the notes.
@@ -402,6 +402,11 @@ and upstream points to the official ModAVD/ModAVD repository:
 
 ```powershell
 git -C $wt fetch --no-tags upstream 'refs/heads/release/1.0:refs/remotes/upstream/release/1.0'
+```
+
+Wait for fetch to succeed before running the merge:
+
+```powershell
 git -C $wt merge --no-ff --no-edit 'refs/remotes/upstream/release/1.0'
 ```
 
