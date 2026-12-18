@@ -1815,7 +1815,11 @@ def component_inputs(args):
 
 def fetch_components(args):
     args._fetch_all_components = True
-    component_inputs(args)
+    _, _, sources = component_inputs(args)
+    if getattr(args, "next_engine", None):
+        repo, commit = sources["manager"]
+        for record in next_ksu_profile(repo, commit)["files"].values():
+            ksu_input(args, record)
     print("Pinned component attachments and tagged sources are available")
 
 
@@ -2824,13 +2828,17 @@ def ksu_input(args, record):
     local = getattr(args, "kernelsu_next_dir", None)
     if local:
         path = pins.check_path(Path(local) / record["name"])
-    elif getattr(args, "components_dir", None):
-        path = pins.check_path(Path(args.components_dir) / "kernelsu-profile" / record["tag"] / record["asset"])
     else:
-        root, _ = pins.input_root(args)
-        tag = record["tag"] if record["repo"] == KERNELSU_REPO else "upstream-" + record["tag"]
-        path = pins.ensure_assets(root, "kernelsu", {"repo": KERNELSU_REPO, "tag": tag},
-                                  dynamic=(record["asset"],))[record["asset"]]
+        root, offline = pins.input_root(args)
+        # Explicit historical fixture overrides remain valid. A cache populated by
+        # fetch-components is also a complete, transport-independent offline input.
+        override = pins.check_path(root / "kernelsu-profile" / record["tag"] / record["asset"]) if offline else None
+        if override is not None and override.is_file():
+            path = override
+        else:
+            tag = record["tag"] if record["repo"] == KERNELSU_REPO else "upstream-" + record["tag"]
+            path = pins.ensure_assets(root, "kernelsu", {"repo": KERNELSU_REPO, "tag": tag},
+                                      dynamic=(record["asset"],), offline=offline)[record["asset"]]
     # The pinned Manager profile protects the bytes its installed runtime consumes.
     check_ksu_file(path, record)
     return path

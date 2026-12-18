@@ -92,6 +92,29 @@ class Pins(unittest.TestCase):
             self.assertEqual(pins.ensure_assets(self.root, "extras", pin, offline=True), {a.name: a, b.name: b})
             self.assertEqual(pins.ensure_assets(self.root, "extras", pin), {a.name: a, b.name: b})
 
+    def test_fetch_next_runtime_can_be_reused_offline(self):
+        cache = self.root / "cache"
+        upstream = {"repo": "tiann/KernelSU", "name": "ksud", "tag": "v3.3.2", "asset": "ksud-x86_64-linux-android"}
+        custom = {"repo": release.KERNELSU_REPO, "name": "kernelsu.ko", "tag": "v1.0.0", "asset": "a17_kernelsu.ko"}
+        paths = []
+        for record, folder, data in ((upstream, "upstream-v3.3.2", b"daemon"), (custom, "v1.0.0", b"module")):
+            record.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+            paths.append(save_file(cache / "kernelsu" / folder, record["asset"], data))
+        profile = {"files": {"ksud": upstream, "kernelsu.ko": custom}}
+        with (mock.patch.object(pins, "run", side_effect=AssertionError("not allowed in offline cache")),
+              mock.patch.object(release, "component_inputs", return_value=({}, {}, {"manager": ("manager", "a" * 40)})),
+              mock.patch.object(release, "next_ksu_profile", return_value=profile) as selected,
+              mock.patch.object(release, "ksu_input", wraps=release.ksu_input) as fetched):
+            release.fetch_components(SimpleNamespace(component_cache=cache, next_engine="next.zip"))
+            selected.assert_called_once_with("manager", "a" * 40)
+            self.assertEqual([call.args[1] for call in fetched.call_args_list], [upstream, custom])
+            args = SimpleNamespace(components_dir=cache)
+            self.assertEqual(release.ksu_input(args, upstream), paths[0])
+            self.assertEqual(release.ksu_input(args, custom), paths[1])
+            paths[1].write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "KernelSU.*size differs"):
+                release.ksu_input(args, custom)
+
     def test_only_newer_releases_and_single_pin_line(self):
         current = "v1.0.0"
         list_releases = [{"tag_name": tag, "prerelease": pre, "draft": draft} for tag, pre, draft in (

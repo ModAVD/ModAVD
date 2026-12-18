@@ -14,7 +14,7 @@ python -I tools/pubrel/release_tools.py fetch-components --output <缓存父目�
 
 附件放 `<缓存父目录>/components/<名字>/<tag>/`，同一 tag 的完整缓存复用。许可证文本在 `package/LICENSES`；组件的 `SHA256SUMS.txt` 供下载者对照，不用作主仓的第二张钉值表。包清单仍按实际放入的文件计算大小和 SHA-256。KernelSU 另按选中的管理器版本读取 profile.go，核对已有运行时的文件哈希与大小。上游 KernelSU 输入取组织镜像的 `upstream-v*` 附件，不读取运行中用户实例。
 
-`release.ps1`、`release-chain.ps1` 可传 `-ComponentCache` 复用已有目录；测试用 `-ComponentsDir` 只从已备好的目录取组件。该目录下用相同的 `<名字>/<tag>/` 布局，`.sources/<名字>/<tag>/` 放含实际 tag 的 Git 仓库；跨版说明用得到的旧 tag 也要存在于该组件的当前源码缓存。Next 的 KernelSU 离线输入放 `kernelsu-profile/<profile 中的 tag>/<附件名>`，或者显式传 `-KernelsuNextDir`。InstallerX 镜像需同时有 APK 和 `InstallerX-Revived-<version>-<commit12>.tar.gz`，钉值未定时明确停止，不去上游猜。
+`release.ps1`、`release-chain.ps1` 可传 `-ComponentCache` 复用已有目录；测试用 `-ComponentsDir` 只从已备好的目录取组件。该目录下用相同的 `<名字>/<tag>/` 布局，`.sources/<名字>/<tag>/` 放含实际 tag 的 Git 仓库；跨版说明用得到的旧 tag 也要存在于该组件的当前源码缓存。Next 的 KernelSU 离线输入放 `kernelsu-profile/<profile 中的 tag>/<附件名>`，或者显式传 `-KernelsuNextDir`。InstallerX 镜像需同时有 APK 和 `InstallerX-Revived-<version>-<commit12>.tar.gz`，钉值未定时明确停止，不去上游猜。 用 `--next-engine` 预取时会写入运行时 KernelSU 缓存，同一缓存可直接交给 `-ComponentsDir` 离线使用。
 
 桥与预读附件来自 ModAVDBridge；经典文件落在 `sdk/emulator/resources/modavd/`，Next 双库落在 `sdk/emulator/engine-next/bridge-next/`。两种包都会带预读；明确指定 `-NoNextBridge` 才不放入 Next 双库，相关更新说明也保留到下次。SDK 编译不再暂存这些组件。
 
