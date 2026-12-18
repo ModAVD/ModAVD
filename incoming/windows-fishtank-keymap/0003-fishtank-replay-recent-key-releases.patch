@@ -1,28 +1,26 @@
-From b2d72b57245abaaacbe9af6005a0fe6adf4ae0b1 Mon Sep 17 00:00:00 2001
+From 6500812c2c01d1872ed988408f01f910a7bd279b Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 20:30:09 +0100
 Subject: [PATCH] =?UTF-8?q?Fishtank=20=E6=9A=82=E5=81=9C=E6=81=A2=E5=A4=8D?=
- =?UTF-8?q?=E5=90=8E=E8=A1=A5=E5=8F=91=E8=BF=91=E6=9C=9F=E6=9D=BE=E9=94=AE?=
- =?UTF-8?q?=E5=92=8C=E8=A7=A6=E6=91=B8=E6=8A=AC=E8=B5=B7?=
+ =?UTF-8?q?=E5=90=8E=E8=A1=A5=E5=8F=91=E6=9C=80=E8=BF=91=E7=9A=84=E6=98=A0?=
+ =?UTF-8?q?=E5=B0=84=E6=9D=BE=E9=94=AE?=
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-仅新引擎窗口回补近期松键和触摸抬起。明确暂停立即生效，连接查询连续失败两次才停止映射。保留关窗清理和返回键名称。
+仅新引擎窗口回补近期松键。明确暂停立即生效，连接查询连续失败两次才停止映射。保留关窗清理和返回键名称。
 
 Refs ModAVD/ModAVD#576
 ---
- .../apps/fishtank/agents/keymap_vm_state.h    |  20 +++-
- .../apps/fishtank/agents/user_event_agent.cpp | 108 ++++++++++++++++++
- .../apps/fishtank/fishtank_agents.h           |   3 +
- android/android-ui/apps/fishtank/main.cpp     |  18 ++-
- .../android/skin/qt/emulator-qt-window.cpp    |   6 +
- .../src/android/skin/qt/emulator-qt-window.h  |   1 +
- .../android/skin/qt/modavd-keymap-editor.cpp  |  13 ++-
- .../skin/qt/modavd-keymap-guest-label.h       |  21 ++++
- .../src/android/skin/qt/modavd-keymap.cpp     |  16 ++-
- .../src/android/skin/qt/modavd-keymap.h       |   3 +
- 10 files changed, 192 insertions(+), 17 deletions(-)
+ .../apps/fishtank/agents/keymap_vm_state.h    | 20 +++++++++++++-----
+ android/android-ui/apps/fishtank/main.cpp     | 12 ++++++++---
+ .../android/skin/qt/emulator-qt-window.cpp    |  6 ++++++
+ .../src/android/skin/qt/emulator-qt-window.h  |  1 +
+ .../android/skin/qt/modavd-keymap-editor.cpp  | 13 ++++++------
+ .../skin/qt/modavd-keymap-guest-label.h       | 21 +++++++++++++++++++
+ .../src/android/skin/qt/modavd-keymap.cpp     | 16 ++++++++++++--
+ .../src/android/skin/qt/modavd-keymap.h       |  3 +++
+ 8 files changed, 76 insertions(+), 16 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-guest-label.h
 
 diff --git a/android/android-ui/apps/fishtank/agents/keymap_vm_state.h b/android/android-ui/apps/fishtank/agents/keymap_vm_state.h
@@ -69,182 +67,11 @@ index 6fdac9e5..1ed2952e 100644
      std::shared_ptr<std::atomic<Result>> mReply =
              std::make_shared<std::atomic<Result>>(Result::Stopped);
      bool mRunning = false;
-diff --git a/android/android-ui/apps/fishtank/agents/user_event_agent.cpp b/android/android-ui/apps/fishtank/agents/user_event_agent.cpp
-index 6d701ca7..4017e03d 100644
---- a/android/android-ui/apps/fishtank/agents/user_event_agent.cpp
-+++ b/android/android-ui/apps/fishtank/agents/user_event_agent.cpp
-@@ -11,7 +11,12 @@
- // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- // See the License for the specific language governing permissions and
- // limitations under the License.
-+#include <algorithm>
-+#include <chrono>
- #include <map>
-+#include <memory>
-+#include <mutex>
-+#include <utility>
- #include <vector>
-
- #include "aemu/base/logging/LogSeverity.h"
-@@ -41,8 +46,47 @@ static EmulatorControlClient* sClient = nullptr;
- static std::map<int, std::vector<Touch>> sTouchBuffer;
- static std::map<int, std::vector<Touch>> sTouchpadBuffer;
-
-+// Replay the existing window's touch-up packets, never a down or a move.
-+// Re-enqueuing a skin touch-end would be dropped: the host skin has already
-+// removed that finger. Keep display as well as id, and never cross writers.
-+using ReplayClock = std::chrono::steady_clock;
-+struct RecentTouchUp {
-+    Touch touch;
-+    ReplayClock::time_point sent;
-+};
-+static std::mutex sTouchMutex;
-+static std::map<std::pair<int, int>, RecentTouchUp> sRecentTouchUps;
-+static std::chrono::milliseconds sReplayWindow{0};
-+static bool sTouchVmRunning = false;
-+static bool sTouchVmHasRun = false;
-+static std::weak_ptr<grpc::ClientContext> sTouchWriterContext;
-+static constexpr size_t kMaxRecentTouchUps = 128;
-+
-+static void pruneTouchUps(ReplayClock::time_point now) {
-+    for (auto it = sRecentTouchUps.begin(); it != sRecentTouchUps.end();) {
-+        if (now - it->second.sent > sReplayWindow) it = sRecentTouchUps.erase(it);
-+        else ++it;
-+    }
-+}
-+
-+static void resetTouchReplay() {
-+    sRecentTouchUps.clear();
-+    sTouchWriterContext.reset();
-+    sTouchVmRunning = sTouchVmHasRun = false;
-+}
-+
- void initializeGrpcUserEventAgent(EmulatorControlClient* client) {
-+    const std::lock_guard<std::mutex> lock(sTouchMutex);
-     sClient = client;
-+    sReplayWindow = std::chrono::milliseconds{0};
-+    resetTouchReplay();
-+    sTouchBuffer.clear();
-+}
-+
-+void setGrpcTouchReplayWindow(int milliseconds) {
-+    const std::lock_guard<std::mutex> lock(sTouchMutex);
-+    sReplayWindow = std::chrono::milliseconds(milliseconds);
-+    resetTouchReplay();
- }
-
- static SimpleClientWriter<InputEvent>* getWriter() {
-@@ -52,6 +96,67 @@ static SimpleClientWriter<InputEvent>* getWriter() {
-     return sClient->asyncInputEventWriter();
- }
-
-+void grpcTouchVmStateChanged(bool running) {
-+    const std::lock_guard<std::mutex> lock(sTouchMutex);
-+    if (sReplayWindow.count() <= 0 || sTouchVmRunning == running) return;
-+    sTouchVmRunning = running;
-+    if (!running) {
-+        // Expire releases that predate the pause; keep the remaining ones
-+        // through a long pause, including releases observed while stopped.
-+        pruneTouchUps(ReplayClock::now());
-+        return;
-+    }
-+    sTouchVmHasRun = true;
-+    auto context = sTouchWriterContext.lock();
-+    auto* writer = !sRecentTouchUps.empty() && context ? getWriter() : nullptr;
-+    if (writer && writer->context_shared() == context) {
-+        std::map<int, InputEvent> byDisplay;
-+        for (const auto& [id, up] : sRecentTouchUps) {
-+            auto* event = byDisplay[id.first].mutable_touch_event();
-+            event->set_display(id.first);
-+            event->add_touches()->CopyFrom(up.touch);
-+        }
-+        for (const auto& entry : byDisplay) writer->Write(entry.second);
-+    }
-+    sRecentTouchUps.clear();
-+    sTouchWriterContext.reset();
-+}
-+
-+// Called with sTouchMutex held at the point these touches go on the stream.
-+static void rememberTouchUps(SimpleClientWriter<InputEvent>* writer,
-+                             int display, const std::vector<Touch>& touches) {
-+    if (sReplayWindow.count() <= 0 || !sTouchVmHasRun) return;
-+    auto context = writer->context_shared();
-+    // A new stream can reuse the previous writer's address; its context
-+    // still changes. Keep only a weak reference to the original context.
-+    if (!context) {
-+        sRecentTouchUps.clear();
-+        sTouchWriterContext.reset();
-+        return;
-+    }
-+    if (sTouchWriterContext.lock() != context) {
-+        sRecentTouchUps.clear();
-+        sTouchWriterContext = context;
-+    }
-+    const auto now = ReplayClock::now();
-+    if (sTouchVmRunning) pruneTouchUps(now);
-+    for (const auto& touch : touches) {
-+        const auto id = std::make_pair(display, touch.identifier());
-+        if (touch.pressure() < 0) continue;
-+        if (touch.pressure() > 0) {
-+            // A later contact using the same id must not get an old release.
-+            sRecentTouchUps.erase(id);
-+            continue;
-+        }
-+        if (sRecentTouchUps.size() >= kMaxRecentTouchUps && !sRecentTouchUps.count(id)) {
-+            const auto oldest = std::min_element(sRecentTouchUps.begin(), sRecentTouchUps.end(),
-+                    [](const auto& a, const auto& b) { return a.second.sent < b.second.sent; });
-+            sRecentTouchUps.erase(oldest);
-+        }
-+        sRecentTouchUps.insert_or_assign(id, RecentTouchUp{touch, now});
-+    }
-+}
-+
- static void grpc_sendKey(unsigned keycode, bool is_down) {
-     auto writer = getWriter();
-     if (!writer)
-@@ -149,6 +254,7 @@ static void flushBufferedTouches(SimpleClientWriter<InputEvent>* writer,
-             touchEvent->add_touches()->CopyFrom(touch);
-         }
-         touchEvent->set_display(id);
-+        rememberTouchUps(writer, id, touches);
-         if (VERBOSE_CHECK(keys))
-             LOG(INFO) << "Touch: " << touchEvent->ShortDebugString();
-     }
-@@ -157,6 +263,7 @@ static void flushBufferedTouches(SimpleClientWriter<InputEvent>* writer,
- }
-
- static void grpc_sendTouchEvents(const SkinEvent* const event, int displayId) {
-+    const std::lock_guard<std::mutex> lock(sTouchMutex);
-     auto writer = getWriter();
-     if (!writer)
-         return;
-@@ -198,6 +305,7 @@ static void grpc_sendMouseEvent(int dx,
-     // Check if this is a simulated multi-touch event (pinch-zoom)
-     // using kShiftShouldSkipSync (0x2) or kShiftSecondaryTouch (0x4).
-     if (buttons_state & (kShiftShouldSkipSync | kShiftSecondaryTouch)) {
-+        const std::lock_guard<std::mutex> lock(sTouchMutex);
-         Touch touch;
-         touch.set_x(dx);
-         touch.set_y(dy);
-diff --git a/android/android-ui/apps/fishtank/fishtank_agents.h b/android/android-ui/apps/fishtank/fishtank_agents.h
-index cbc6a0ce..11ef5661 100644
---- a/android/android-ui/apps/fishtank/fishtank_agents.h
-+++ b/android/android-ui/apps/fishtank/fishtank_agents.h
-@@ -83,6 +83,9 @@ std::shared_ptr<android::emulation::control::SimpleScreenRecordingClient> getGlo
-
- void initializeGrpcUserEventAgent(
-         android::emulation::control::EmulatorControlClient* client);
-+// Enabled only by the visible, managed Fishtank VM-state watcher.
-+void setGrpcTouchReplayWindow(int milliseconds);
-+void grpcTouchVmStateChanged(bool running);
- void initializeGrpcNotifications(
-         android::emulation::control::EmulatorControlClient* client);
- void injectFishtankConsoleAgents();
 diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
-index 5d962bd8..c0affae3 100644
+index 5d962bd8..9885e401 100644
 --- a/android/android-ui/apps/fishtank/main.cpp
 +++ b/android/android-ui/apps/fishtank/main.cpp
-@@ -127,31 +127,41 @@ getGlobalRecordingClient() {
+@@ -127,6 +127,10 @@ getGlobalRecordingClient() {
  // has no VM transitions; query the connected engine without blocking Qt.
  static void watchKeymapVmState(EmulatorQtWindow* window) {
      using android::emulation::control::VmRunState;
@@ -252,15 +79,10 @@ index 5d962bd8..c0affae3 100644
 +    static constexpr int kDeadlineMs = 500;
 +    constexpr int kReplayMs = 1000;
 +    window->setKeymapGuestKeyReplayWindow(kReplayMs);
-+    setGrpcTouchReplayWindow(kReplayMs);
      auto* timer = new QTimer(window);
      auto poll = [window, timer, client = gControlClient,
                   state = std::make_shared<android::fishtank::KeymapVmState>()] {
-         if (!window->hasKeymap() || window->engineExited()) {
-+            setGrpcTouchReplayWindow(0);
-             timer->stop();
-             return;
-         }
+@@ -137,13 +141,15 @@ static void watchKeymapVmState(EmulatorQtWindow* window) {
          state->poll([&](auto done) {
              auto ctx = client->client()->newContext();
              ctx->set_deadline(std::chrono::system_clock::now() +
@@ -277,11 +99,8 @@ index 5d962bd8..c0affae3 100644
 +                                     ? Result::Running : Result::Stopped);
                      });
          }, [window](bool running) {
--            // Reuse the classic cancel/resume and capability receipt paths.
-+            // Replay touch-ups the skin already consumed before restoring
-+            // the mapping. Its ordinary pause cleanup still runs below.
-+            grpcTouchVmStateChanged(running);
-             window->keymapGuestState(running, false);
+             // Reuse the classic cancel/resume and capability receipt paths.
+@@ -151,7 +157,7 @@ static void watchKeymapVmState(EmulatorQtWindow* window) {
          });
      };
      QObject::connect(timer, &QTimer::timeout, window, poll);
