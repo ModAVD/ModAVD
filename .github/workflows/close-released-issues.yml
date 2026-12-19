@@ -1,5 +1,5 @@
 # After a ModAVD release is published, close the issues it fixes (ModAVD/ModAVD#134). Reads
-# release/<version>.issues.json on the tagged commit (written into the release PR by tools/pubrel/release-pr.ps1);
+# the versioned issues.json attachment or release/<version>.issues.json on the tagged commit;
 # an issue is closed (or commented on), linked to the release and loses 0-pending-release only when every PR that fixes
 # it is in this release. Issues that do not check out are skipped and listed in the job summary. Running it again
 # only does what is still missing:
@@ -46,6 +46,7 @@ jobs:
       - name: Checkout without persistent credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           persist-credentials: false
       - name: Close the issues this release fixes
         shell: bash

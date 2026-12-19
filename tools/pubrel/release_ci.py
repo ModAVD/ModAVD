@@ -5,7 +5,7 @@
                   the release commit on release/<X>.<Y>, and the release PR's merge commit having the same tree as the
                   head its body names on the Reviewed-Head line.
   close-issues    .github/workflows/close-released-issues.yml: after a release is published, go through
-                  release/<version>.issues.json on the tagged commit; for every issue whose fixing PRs are in this
+                  the issues.json attachment or release/<version>.issues.json on the tagged commit; for every issue whose fixing PRs are in this
                   release, close it (or comment), link the release, remove 0-pending-release. Issues that do not check
                   out are skipped and listed. Running it again does nothing more than what is still missing.
   issues-json     write release/<version>.issues.json (tools/pubrel/release-pr.ps1 calls it from the publish plan).
@@ -22,15 +22,19 @@ import os
 from pathlib import Path
 import re
 import sys
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import component_pins as pins
 
 OWNER = "ModAVD"
 VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 # a fixing PR: "<repository>#<number>", or "<repository>@<commit>" when the commit itself is to be checked
-PR_RE = re.compile(r"(ModAVD[A-Za-z0-9]*)(?:#([1-9][0-9]*)|@([0-9a-f]{7,40}))")
+PR_RE = re.compile(r"(ModAVD[A-Za-z0-9-]*)(?:#([1-9][0-9]*)|@([0-9a-f]{7,40}))")
 # hold: the fix is not in this release yet (an incoming/ topic kept for the next rebuild): no comment, the issue keeps
 # 0-pending-release so the next release checks it again. keep is for a release that did ship part of it: comment, open,
 # label removed.
@@ -44,7 +48,9 @@ TOOL_REPOS = ("ModAVDE2E",)
 # components released with the package (ModAVD#341): a fix is in when its merge commit is in the component's tag of
 # this release, v<components[key]> (ModAVDManager: v<manager>). A component that keeps an older tag in this release
 # leaves its fixes for a later one.
-COMPONENT_REPOS = {"ModAVDExtras": "extras", "ModAVDHostIME": "ime", "ModAVDKernelSU": "kernelsu"}
+LEGACY_COMPONENT_REPOS = {"ModAVDExtras": "extras", "ModAVDHostIME": "ime", "ModAVDKernelSU": "kernelsu"}
+COMPONENT_REPOS = {repo: name for name, repo in pins.REPOSITORIES.items()}
+EXTERNAL_COMPONENT_REPOS = {pins.REPOSITORIES[name] for name in pins.EXTERNAL_COMPONENTS}
 # a component version as its tag names it after the v: X.Y.Z, or an older ModAVDKernelSU tag (3.3.1-a14-6.1)
 TAG_VERSION_RE = re.compile(r"[0-9][0-9A-Za-z.-]{0,63}")
 ISSUE_KEYS = ("issue", "prs", "kind", "note")
@@ -66,13 +72,15 @@ class Api:
     def _call(self, method, url, body=None, accept="application/vnd.github+json"):
         if not url.startswith(self.base + "/"):
             url = f"{self.base}/{url}"
-        headers = {"Authorization": f"Bearer {self.token}", "Accept": accept, "X-GitHub-Api-Version": "2022-11-28",
+        headers = {"Accept": accept, "X-GitHub-Api-Version": "2022-11-28",
                    "User-Agent": "modavd-release-ci"}
         data = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
+        # Asset downloads redirect to storage. Only the API request needs the token.
+        request.add_unredirected_header("Authorization", f"Bearer {self.token}")
         try:
             with urllib.request.urlopen(request, timeout=120) as response:
                 return response.read(), response.headers
@@ -140,6 +148,10 @@ class Api:
         except NotFound:
             return None
 
+    def asset_bytes(self, repo, asset):
+        return self._call("GET", f"repos/{repo}/releases/assets/{int(asset['id'])}",
+                          accept="application/octet-stream")[0]
+
     def release_by_tag(self, repo, tag):
         try:
             return self.get(f"repos/{repo}/releases/tags/{urllib.parse.quote(tag)}")
@@ -179,9 +191,18 @@ def load_issues(data, version=None):
     if not isinstance(data, dict) or sorted(set(data) - {"components"}) != ["issues", "manager", "version"]:
         raise ValueError("issues.json must be an object with exactly version, manager, issues (and components)")
     components = data.get("components", {})
-    if not isinstance(components, dict) or set(components) - set(COMPONENT_REPOS.values()) or any(
+    if not isinstance(components, dict):
+        raise ValueError("issues.json components must be an object")
+    if "manager" in components:
+        if set(components) != set(pins.REPOSITORIES):
+            raise ValueError("issues.json components must record every selected tag")
+        for key, tag in components.items():
+            pins.tag_key(key, tag)
+        if components["manager"] != "v" + str(data["manager"]):
+            raise ValueError("issues.json manager identity disagrees with components.manager")
+    elif set(components) - set(LEGACY_COMPONENT_REPOS.values()) or any(
             not isinstance(v, str) or not TAG_VERSION_RE.fullmatch(v) for v in components.values()):
-        raise ValueError(f"issues.json components must map some of {', '.join(COMPONENT_REPOS.values())} to a version: {components!r}")
+        raise ValueError("issues.json legacy components must map extras, ime or kernelsu to unprefixed versions")
     if not isinstance(data["version"], str) or not VERSION_RE.fullmatch(data["version"]):
         raise ValueError(f"issues.json version is not X.Y.Z: {data['version']!r}")
     if version is not None and data["version"] != version:
@@ -248,21 +269,29 @@ def resolve_main_commit(gh, repo, number, merged, merged_at):
     return "", f"{repo}#{number}：{why}"
 
 
-def component_tags(gh, data):
-    """{repository name: (tag, commit or '')} of the components this release ships (issues.json manager, components)."""
-    tags = {"ModAVDManager": "v" + data["manager"]}
-    for name, key in COMPONENT_REPOS.items():
-        if key in data.get("components", {}):
-            tags[name] = "v" + data["components"][key]
+def component_tags(gh, data, resolution=None):
+    """Use the package's recorded tag commit; keep the old issues.json reader for historical packages."""
+    if resolution is not None:
+        return {pins.REPOSITORIES[key]: (record["tag"], record["commit"])
+                for key, record in resolution["components"].items() if key not in pins.EXTERNAL_COMPONENTS}
+    components = data.get("components", {})
+    independent = "manager" in components
+    if independent:
+        tags = {name: components[key] for name, key in COMPONENT_REPOS.items() if name not in EXTERNAL_COMPONENT_REPOS}
+    else:
+        tags = {"ModAVDManager": "v" + data["manager"]}
+        tags.update({name: "v" + components[key] for name, key in LEGACY_COMPONENT_REPOS.items() if key in components})
     return {name: (tag, gh.ref_commit(f"{OWNER}/{name}", f"tags/{tag}")) for name, tag in tags.items()}
 
 
-def check_pr(gh, key, release_commit, tags, notes):
+def check_pr(gh, key, release_commit, tags, notes, *, independent=False):
     """'' when the fix `key` is in this release, else why not. tags: component_tags."""
     m = PR_RE.fullmatch(key)
     if not m:
         return f"认不出的写法「{key}」"
     name = m.group(1)
+    if name in EXTERNAL_COMPONENT_REPOS:
+        return ""
     repo = f"{OWNER}/{name}"
     if name not in ("ModAVDManager", "ModAVD") + TOOL_REPOS + tuple(COMPONENT_REPOS):
         return f"不认识的仓库 {name}"
@@ -281,11 +310,14 @@ def check_pr(gh, key, release_commit, tags, notes):
             return f"{key}：没有这个 PR"
         if not pr.get("merged_at") or not pr.get("merge_commit_sha"):
             return f"{key} 还没合（{pr.get('state')}）"
-        commit, why = resolve_main_commit(gh, repo, number, pr["merge_commit_sha"], pr["merged_at"])
-        if not commit:
-            return why
-        if commit != pr["merge_commit_sha"]:
-            notes.append(f"{key}：GitHub 记的合并提交 {pr['merge_commit_sha'][:12]} 不在 main 上，改按 main 上的 squash 提交 {commit[:12]} 核（标题以「 (#{number})」结尾、树相同）")
+        if independent and name in COMPONENT_REPOS:
+            commit = pr["merge_commit_sha"]
+        else:
+            commit, why = resolve_main_commit(gh, repo, number, pr["merge_commit_sha"], pr["merged_at"])
+            if not commit:
+                return why
+            if commit != pr["merge_commit_sha"]:
+                notes.append(f"{key}：GitHub 记的合并提交 {pr['merge_commit_sha'][:12]} 不在 main 上，改按 main 上的 squash 提交 {commit[:12]} 核（标题以「 (#{number})」结尾、树相同）")
     if name in tags:
         tag, sha = tags[name]
         if not sha:
@@ -298,13 +330,16 @@ def check_pr(gh, key, release_commit, tags, notes):
     return ""   # a tool repository: not shipped in the package, merged is enough
 
 
-def plan_issues(gh, repo, data, tag, release_commit, notes):
+def plan_issues(gh, repo, data, tag, release_commit, notes, *, resolution=None):
     """What to do with each issue now. action: close / comment / done (the release link is already in a comment and
     nothing else is left) / skip (why says why). label: 0-pending-release is still on it and is to be removed."""
     url = release_url(repo, tag)
-    tags = component_tags(gh, data)
-    keys = sorted({k for e in data["issues"] for k in e["prs"]})
-    pr_why = {k: check_pr(gh, k, release_commit, tags, notes) for k in keys}
+    tags = component_tags(gh, data, resolution)
+    def fixing_refs(issue):
+        return [key for key in issue["prs"] if PR_RE.fullmatch(key)[1] not in EXTERNAL_COMPONENT_REPOS]
+
+    keys = sorted({k for e in data["issues"] for k in fixing_refs(e)})
+    pr_why = {k: check_pr(gh, k, release_commit, tags, notes, independent="manager" in data.get("components", {})) for k in keys}
     plan = []
     for e in data["issues"]:
         issue = gh.issue(repo, e["issue"])
@@ -315,8 +350,11 @@ def plan_issues(gh, repo, data, tag, release_commit, notes):
                          "state": issue["state"], "action": "skip", "why": "留到下一版：" + (e["note"].strip() or "修复还没进这一版"),
                          "posted": posted, "label": False})
             continue
-        if e["prs"]:
-            why = "；".join(pr_why[k] for k in e["prs"] if pr_why[k])
+        refs = fixing_refs(e)
+        if refs:
+            why = "；".join(pr_why[k] for k in refs if pr_why[k])
+        elif e["prs"]:
+            why = "只有社区界面或 InstallerX 的引用，没有可核对的修复提交"
         else:
             why = "" if e["note"].strip() else "没写 PR，也不是写了说明的源码补丁"
         if why:
@@ -380,6 +418,25 @@ def issue_table(plan):
     return rows
 
 
+def release_record(gh, repo, release, commit, name):
+    asset = next((a for a in release.get("assets", []) if a["name"] == name), None)
+    if asset:
+        return gh.asset_bytes(repo, asset)
+    return gh.file_bytes(repo, "release/" + name, commit)
+
+
+def release_component_record(gh, repo, version, commit, issues, release=None):
+    path = f"release/{version}.components.json"
+    raw = release_record(gh, repo, release or {}, commit, f"{version}.components.json")
+    if raw is None:
+        return None  # Releases prepared before component resolutions went into the release commit.
+    selection = pins.parse_resolved(json.loads(raw.decode("utf-8")), version)
+    tags = {key: rec["tag"] for key, rec in selection["components"].items()}
+    if issues is not None and (issues.get("components") != tags or issues["manager"] != version):
+        raise ValueError(f"{path} differs from the issue plan's component versions")
+    return selection
+
+
 def close_issues(gh, repo, tag, dry_run=False):
     """Returns (exit code, summary lines)."""
     m = re.fullmatch(r"v(" + VERSION_RE.pattern + r")", tag or "")
@@ -392,22 +449,23 @@ def close_issues(gh, repo, tag, dry_run=False):
     commit = gh.ref_commit(repo, f"tags/{tag}")
     if not commit:
         return 1, [f"{repo} 没有 tag {tag}"]
-    raw = gh.file_bytes(repo, f"release/{version}.issues.json", commit)
+    raw = release_record(gh, repo, release, commit, f"{version}.issues.json")
     if raw is None:
         return 1, [f"{tag}（{commit[:12]}）上没有 release/{version}.issues.json：发版 PR 要带上它（tools/pubrel/release-pr.ps1 生成）"]
     try:
         data = load_issues(json.loads(raw.decode("utf-8")), version)
+        resolution = release_component_record(gh, repo, version, commit, data, release)
     except (ValueError, UnicodeDecodeError) as e:
-        return 1, [f"release/{version}.issues.json 不对：{e}"]
+        return 1, [f"release/{version}.issues.json 或组件记录不对：{e}"]
     notes = []
-    plan = plan_issues(gh, repo, data, tag, commit, notes)
+    plan = plan_issues(gh, repo, data, tag, commit, notes, resolution=resolution)
     lines = [f"## 关 issue：ModAVD {tag}", "", f"发版提交 `{commit}`，管理器 v{data['manager']}，发布页 {release_url(repo, tag)}", ""]
     lines += [f"- 注意：{md(n)}" for n in notes]
     lines += ["", "### 这次要做的", ""] + issue_table(plan)
     if dry_run:
         return 0, lines + ["", "（--dry-run：什么都没改）"]
     failures = apply_plan(gh, repo, plan, tag)
-    after = plan_issues(gh, repo, data, tag, commit, [])
+    after = plan_issues(gh, repo, data, tag, commit, [], resolution=resolution)
     left = [x for x in after if x["action"] in ("close", "comment") or x["label"]]
     skipped = [x for x in after if x["action"] == "skip"]
     lines += ["", "### 做完以后", ""] + issue_table(after)
@@ -444,7 +502,21 @@ def reviewed_heads(body):
     return REVIEWED_RE.findall((body or "").replace("\r\n", "\n"))
 
 
-def verify_release(gh, repo, version, release, downloaded, sums_asset):
+def check_attachment_target(version, commit):
+    # The read-only workflow checks out main with full history. Tags may share a commit.
+    tags = subprocess.check_output(["git", "tag", "--list", "v*", "--sort=-version:refname"], text=True)
+    key = tuple(map(int, version.split(".")))
+    previous = next((t for t in tags.splitlines() if VERSION_RE.fullmatch(t[1:])
+                     and tuple(map(int, t[1:].split("."))) < key), None)
+    if not previous or previous[1:].rsplit(".", 1)[0] != version.rsplit(".", 1)[0]:
+        raise ValueError("附件发版必须沿用上一版的发版线")
+    if subprocess.run(["git", "diff", "--quiet", previous, commit, "--", "package", "patches", "incoming",
+                       "changelog.d", "manifests", "tools/build/window-source-lock.json",
+                       "tools/build/window-runtime-files.txt"]).returncode:
+        raise ValueError(f"{previous} 到 {commit[:12]} 的进包内容不一致或无法核对")
+
+
+def verify_release(gh, repo, version, release, downloaded, sums_asset, records=None):
     """Problems with a (draft) release, as a list of strings (empty = it may be published), and what was checked.
     release: the release as the API lists it; downloaded: sha256sum output of every downloaded asset;
     sums_asset: the bytes of the downloaded SHA256SUMS.txt asset (None if there was none)."""
@@ -479,9 +551,43 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset):
         problems.append(f"发版提交 {commit[:12]} 不在 {branch} 上（{status}）")
     info.append(f"发版提交 `{commit}`（{branch} 的头 `{branch_head[:12]}`）")
 
+    assets = {a["name"]: a for a in release.get("assets") or []}
+    attached = f"{version}.components.json" in assets
+    if attached:
+        names = {f"{version}.{suffix}" for suffix in ("md", "SHA256SUMS.txt", "sources.SHA256SUMS.txt", "assets.json",
+                                                       "components.json", "issues.json", "changelog.json", "changelog-held.json")}
+        if f"{version}.engine-sources.json" in assets:
+            names.add(f"{version}.engine-sources.json")
+        if not records or set(records) != names or not names <= assets.keys():
+            return problems + ["发版附件记录不完整"], info
+        if commit != branch_head:
+            problems.append(f"附件发版的目标不是 {branch} 的头")
+        try:
+            check_attachment_target(version, commit)
+        except ValueError as exc:
+            problems.append(str(exc))
+
+    def read_record(suffix):
+        name = f"{version}.{suffix}"
+        return records[name] if attached else gh.file_bytes(repo, "release/" + name, commit)
+
+    try:
+        # Legacy releases have no component record and retain their original release check.
+        raw_record = read_record("components.json")
+        record = pins.parse_resolved(json.loads(raw_record), version) if raw_record is not None else None
+        if record is not None:
+            raw_issues = read_record("issues.json")
+            if raw_issues is None:
+                raise ValueError("missing issues.json for the component resolution")
+            issue_data = load_issues(json.loads(raw_issues.decode("utf-8")), version)
+            if issue_data.get("components") != {key: rec["tag"] for key, rec in record["components"].items()}:
+                raise ValueError("component resolution differs from issues.json")
+    except (ValueError, UnicodeDecodeError) as exc:
+        problems.append(f"发版组件记录不对：{exc}")
+
     # assets against release/<version>.SHA256SUMS.txt on that commit
-    sums_bytes = gh.file_bytes(repo, f"release/{version}.SHA256SUMS.txt", commit)
-    notes_bytes = gh.file_bytes(repo, f"release/{version}.md", commit)
+    sums_bytes = read_record("SHA256SUMS.txt")
+    notes_bytes = read_record("md")
     if sums_bytes is None or notes_bytes is None:
         return problems + [f"{commit[:12]} 上没有 release/{version}.SHA256SUMS.txt 或 release/{version}.md"], info
     listed = parse_sums(sums_bytes.decode("utf-8"))
@@ -492,7 +598,8 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset):
         problems.append(f"附件 SHA256SUMS.txt 的内容和 {commit[:12]} 上的 release/{version}.SHA256SUMS.txt 不一样")
     expected = {main_zip: listed.get(main_zip), src_zip: listed.get(src_zip),
                 sums_name: hashlib.sha256(sums_asset).hexdigest() if sums_asset is not None else None}
-    assets = {a["name"]: a for a in release.get("assets") or []}
+    if attached:
+        expected.update({name: hashlib.sha256(data).hexdigest() for name, data in records.items()})
     got = parse_sums(downloaded)
     if sorted(assets) != sorted(expected):
         problems.append(f"附件应该正好是 {', '.join(sorted(expected))}：现在是 {', '.join(sorted(assets)) or '没有'}")
@@ -510,6 +617,9 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset):
         info.append(f"`{got[name]}`  {name}")
     if norm(release.get("body") or "") != norm(notes_bytes.decode("utf-8")):
         problems.append(f"Release 说明和 {commit[:12]} 上的 release/{version}.md 不一样")
+
+    if attached:
+        return problems, info
 
     # the release PR: merged into the release branch as this commit; the reviewed head named in its body has this tree
     prs = [p for p in gh.commit_pulls(repo, commit)
@@ -585,7 +695,7 @@ def main(argv=None, gh=None):
     p = sub.add_parser("issues-json")
     p.add_argument("--version", required=True)
     p.add_argument("--manager", required=True)
-    p.add_argument("--components", default="", help="JSON object {extras, ime, kernelsu: version} of the other components")
+    p.add_argument("--components", default="", help="JSON object of the exact selected component tags")
     p.add_argument("--input", required=True, help="JSON list of {issue, prs, kind, note}")
     p.add_argument("--output", required=True)
     p = sub.add_parser("reviewed-head")
@@ -616,12 +726,13 @@ def main(argv=None, gh=None):
         release = json.loads(Path(args.release_json).read_text(encoding="utf-8"))
         downloaded = Path(args.downloaded).read_text(encoding="utf-8")
         sums_asset = Path(args.sums_asset).read_bytes() if Path(args.sums_asset).is_file() else None
-        problems, info = verify_release(gh, args.repo, args.version, release, downloaded, sums_asset)
+        records = {p.name: p.read_bytes() for p in Path(args.release_json).parent.glob(f"{args.version}.*") if p.is_file()}
+        problems, info = verify_release(gh, args.repo, args.version, release, downloaded, sums_asset, records)
         lines = [f"## 核对 ModAVD {args.version} 的 Release", ""] + [f"- {md(i)}" for i in info]
         if problems:
             lines += ["", "### 对不上，不能发布", ""] + [f"- {md(x)}" for x in problems]
         else:
-            lines += ["", "全部对上：附件 = 发版提交上的校验表，说明 = release 文件，合并提交 = 审过的头。可以发布。"]
+            lines += ["", "附件、说明和目标提交核对通过，可以发布。"]
         write_summary(args.summary, lines)
         return 1 if problems else 0
     except Exception as e:   # noqa: BLE001

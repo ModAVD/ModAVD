@@ -26,12 +26,15 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 # The ModAVD checkout these tools are in (tools/pubrel -> the repository root).
 REPO = HERE.parents[1]
+# The CLI binds package inputs to --repository. Code, policy and the scanner stay in this checkout.
+HISTORY = None
 sys.path.insert(0, str(REPO / "scripts"))
 import checks
 import window_source
-from launcher_compat import check_launcher_constants
 # Python -I deliberately omits the script directory.
 sys.path.insert(0, str(HERE))
+import component_pins as pins
+
 IDENTITY = checks.MAINTAINER
 
 
@@ -63,23 +66,13 @@ PLATFORM = "win-x64"
 IME_APK = "modavd-ime.apk"
 IME_MANIFEST = "ime/AndroidManifest.xml"
 LAUNCHER_PACKAGE = "com.modavd.applist"
-LAUNCHER_PIN = HERE / "config/launcher.json"
 # Bundled guest package installer (InstallerX-Revived, ModAVD/ModAVD#294), shipped as components/<this name>; fixed
 # name so upgrades replace it in place and the manager finds it by name.
 INSTALLER_APK = "installerx-revived.apk"
 # Pinned upstream release for INSTALLER_APK (GPL-3.0-only): the source bundle archives this exact tag/commit so every
 # distributed binary is accompanied by its corresponding source (GPL-3.0 Section 6(d)).
-INSTALLER_UPSTREAM = {
-    "version": "26.09",
-    "tag": "26.09",
-    "commit": "816ea54141c452934de71f40813872ad88079e79",
-    "asset": "InstallerX-Revived-online-26.09.apk",
-    "url": "https://github.com/wxxsfxyzm/InstallerX-Revived",
-}
 # Path in ModAVDManager that deploys components/installerx-revived.apk into bridged guests.
-MANAGER_INSTALLER_FILE = "internal/emu/installerx.go"
 # Every APK under components/, pinned by SHA-256 (see pinned_components).
-COMPONENT_SUMS = HERE / "config/components.SHA256SUMS.txt"
 # ModAVDExtras' capture library (LGPL-3.0-or-later, mas-39+): tools such as MAA load it from <ModAVD root>\extras\, so
 # the path never changes. Every package carries it (release.ps1 -ExtrasDll): once shipped, a package without it would
 # make the incremental update delete it on users' machines. Nothing about it is pinned here, as for the manager: its
@@ -88,8 +81,6 @@ COMPONENT_SUMS = HERE / "config/components.SHA256SUMS.txt"
 # modavd_extras.dll; the source bundle archives that commit (see extras_release).
 EXTRAS_DLL = "extras/modavd_extras.dll"
 # How ModAVDExtras writes its version (its release workflow checks the tag against it).
-EXTRAS_VERSION_FILE = "CMakeLists.txt"
-EXTRAS_VERSION_RE = r"(?m)^project\(ModAVDExtras VERSION (\d+\.\d+\.\d+)"
 # ModAVDExtras' MuMu compatibility shell external_renderer_ipc.dll, from the same ModAVDExtras commit as EXTRAS_DLL:
 # MAA loads shell\sdk\external_renderer_ipc.dll under the MuMu path it is given, so users who run MAA on its own set
 # that path to <ModAVD root>\mumu-shim (an interim measure until MAA / MaaFramework support ModAVD natively). Every
@@ -171,7 +162,6 @@ ICON_CSV_NOTE = ("Added by ModAVD: missing from the AOSP-generated notices. The 
 # The Go programs come from the ModAVDManager release ZIP (--manager), checked against release/<version>.SHA256SUMS.txt
 # at tag v<version> of a ModAVDManager checkout (--manager-repo): path in the ZIP -> package path.
 MODAVD_FILES = {"tools/modavd.exe": "tools/modavd.exe", "ModAVD.exe": "ModAVD.exe"}
-MANAGER_ZIP = re.compile(r"ModAVDManager-(\d+\.\d+\.\d+)-win-x64\.zip")
 # The community manager (ModAVD/ModAVD-NuxtUI, maintained by the community, not by ModAVD), optional
 # (--community-manager, release.ps1 -CommunityManager): the newest release there, whatever its version, taken as it is.
 # Only its program goes into the package, at the root next to ModAVD.exe, with its NOTICE as COMMUNITY_NOTICE; its own
@@ -198,8 +188,7 @@ FLUTTER_INPUTS = {FLUTTER_EXE: "ModAVD.exe", FLUTTER_NOTICE: "NOTICE"}
 PACKAGE_TOOLS = ["modavd-bridge.ps1"]
 # ModAVD's programs go into OWN_SOURCES_NAME. Each public repository is archived under its own folder:
 # ModAVDLauncher at its pinned commit, ModAVDManager at the tag of the shipped ZIP, ModAVDHostIME
-# at the tag whose release checksums list the shipped APK, and bridge/ (the arm64 execution bridge) and prefetch/ (the
-# launch prefetch program) of the ModAVD release checkout at the commit the bundled scripts come from.
+# at the tag of the shipped APK, and ModAVDBridge at the tag of the shipped execution bridge and launch prefetch.
 OWN_SOURCES_NAME = "modavd-src.tar.xz"
 # Added at the root of modavd-src/ (archive name: path in this repository, read from its HEAD): the AGPL-3.0 full
 # text and what in the archive is whose and where each part is published.
@@ -227,15 +216,15 @@ OWN_SOURCES_TEXT = """
                             （提交 {manager_commit}），即它的 Release 附件 ModAVDManager-{manager_version}-win-x64.zip
                             的源码。Go {go}，用其中的 build.ps1 编（固定 go.mod 的 toolchain、-trimpath，同一份源码
                             编出的字节相同）。https://github.com/ModAVD/ModAVDManager
-{ime}{launcher}{extras}     ModAVD/bridge/         sdk\\emulator\\resources\\modavd 里的 arm64 执行桥：ModAVD 仓库提交 {modavd_commit} 的
-                            bridge/。libmodavd_bridge.so（nbshim/jni）、libmodavd_gate.so（companion/jni）用
+{ime}{launcher}{extras}     ModAVDBridge/bridge/         arm64 执行桥（经典和新引擎）：ModAVDBridge {bridge_tag}（提交 {bridge_commit}）的
+                            bridge/。libmodavd_bridge.so（nbshim/jni）、libmodavd_gate*.so（companion/jni）用
                             Android NDK r27c 的 ndk-build 按 jni 下的 Android.mk / Application.mk 编（bridge/scripts）；
-                            modavd_bridge.rc 是原文件。https://github.com/ModAVD/ModAVD/tree/main/bridge
-     ModAVD/prefetch/       同一目录里的启动预读客体程序 modavd-prefetch：同一提交的 prefetch/，用 Android NDK r27c
+                            modavd_bridge.rc 是原文件。https://github.com/ModAVD/ModAVDBridge/tree/{bridge_commit}/bridge
+     ModAVDBridge/prefetch/       启动预读客体程序 modavd-prefetch：同一 ModAVDBridge 提交的 prefetch/，用 Android NDK r27c
                             的 clang 编（prefetch/scripts/build-prefetch.ps1，x86_64、API 28，只动态链接 bionic）。
-                            https://github.com/ModAVD/ModAVD/tree/main/prefetch
+                            https://github.com/ModAVD/ModAVDBridge/tree/{bridge_commit}/prefetch
    包里装执行桥的脚本（tools\\modavd-bridge.ps1）本身就是源码，随主包原样发出，不在这个归档里；
-   取自同一提交的 package/：https://github.com/ModAVD/ModAVD/tree/main/package。
+   取自 ModAVD 提交 {modavd_commit} 的 package/：https://github.com/ModAVD/ModAVD/tree/{modavd_commit}/package。
 """
 OWN_SOURCES_IME_TEXT = """\
      ModAVDHostIME/         components\\modavd-ime.apk（宿主输入法 org.modavd.ime）：ModAVDHostIME {ime_tag}
@@ -254,13 +243,6 @@ OWN_SOURCES_EXTRAS_TEXT = """\
                             按 LGPL-3.0-or-later 发布（不是 AGPL），全文是其中的 LICENSE（LGPL-3.0）和 COPYING（GPL-3.0），
                             另见其中的 NOTICE。用 CMake 和 MSVC 编（cmake -A x64，--config Release，/Brepro）。
                             https://github.com/ModAVD/ModAVDExtras
-"""
-INSTALLER_SOURCES_TEXT = """
-{section}. 第三方应用组件（GPL-3.0-only，不是 ModAVD 自己的程序，也不是 AOSP 的一部分）：
-   {name}   InstallerX Revived {version}（tag {tag}，提交 {commit}）的 git archive，原样。
-     对应主包里的 components\\installerx-revived.apk（上游 GitHub Release 原包 {asset}）。
-     按 GPL-3.0-only 发布，许可证全文见主包 LICENSES\\GPL-3.0.txt。
-     {url}
 """
 # Section 8 of SOURCES.txt when the package carries the new engine: what is known about it from its
 # own build manifest. The patched source repositories are named with it; unpatched gfxstream
@@ -284,14 +266,7 @@ ENGINE_NEXT_SOURCES_TEXT = """
 # (argument with the checkout, GitHub repository, what goes before #N in an item's reference, where the component
 # writes its version: (file, pattern), as its release workflow checks the tag against it)
 RELEASE_REPO = "ModAVD/ModAVD"
-MANAGER_VERSION_FILE = "internal/buildinfo/buildinfo.go"
-MANAGER_VERSION_RE = r'(?m)^(?:var|const)\s+Version\s*=\s*"([^"]+)"'
 IME_VERSION_NAME_RE = r'android:versionName="([^"]*)"'
-FRAGMENT_REPOS = (("repository", "ModAVD", "", None),
-                  ("manager_repo", "ModAVDManager", "ModAVD/ModAVDManager", (MANAGER_VERSION_FILE, MANAGER_VERSION_RE)),
-                  ("extras_repo", "ModAVDExtras", "ModAVD/ModAVDExtras", (EXTRAS_VERSION_FILE, EXTRAS_VERSION_RE)),
-                  ("ime_repo", "ModAVDHostIME", "ModAVD/ModAVDHostIME", (IME_MANIFEST, IME_VERSION_NAME_RE)),
-                  ("kernelsu_repo", "ModAVDKernelSU", "ModAVD/ModAVDKernelSU", None))
 # Next to changelog.json: {"v0.45.0": {"ModAVD": ["262-installer.feat.md"]}}, the changelog.d files a release holds
 # back (the feature is not in that release), by repository name of FRAGMENT_REPOS (ModAVD#354; new_fragments).
 HELD_FILE = "changelog-held.json"
@@ -307,13 +282,19 @@ COMPONENT_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0
 # has only main, and a release tag v0.N.P goes on a commit of main whose targets.json pins the same module.
 KERNELSU_REPO = "ModAVD/ModAVDKernelSU"
 KERNELSU_PROFILE_FILE = "internal/kernelsu/profile.go"
-KERNELSU_URL_RE = (r'(?m)^\s*OfficialLKMDownloadURL\s*=\s*"https://github\.com/ModAVD/ModAVDKernelSU/releases/download/'
-                   r'(v[0-9A-Za-z.-]+)/([0-9A-Za-z._-]+\.ko)"')
+KERNELSU_CLASSIC_TARGET = "a14-api34-6.1"
+KERNELSU_CLASSIC_KMI = "android14-6.1"
+KERNELSU_URL_RE = r'(?m)^\s*OfficialLKMDownloadURL\s*=\s*"([^"\r\n]+)"[ \t]*\r?$'
+KERNELSU_CLASSIC_VERSION_RE = r'(?m)^\s*ComponentVersion\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"[ \t]*\r?$'
+KERNELSU_DOWNLOAD_RE = re.compile(
+    r"https://github\.com/(tiann/KernelSU|ModAVD/ModAVDKernelSU)/releases/download/"
+    r"((?:upstream-)?v[0-9A-Za-z.-]+)/([A-Za-z0-9_-][A-Za-z0-9_.-]*)")
 KERNELSU_SIZE_RE = r"(?m)^\s*OfficialLKMSize\s*=\s*([1-9][0-9]*)\s*$"
 KERNELSU_SHA_RE = r'(?m)^\s*OfficialLKMSHA256\s*=\s*"([0-9a-f]{64})"'
 # Written by hand (changelog-collect --note, with its English --note-en): what the user has to do for this version.
 # Kept when collecting again.
 NOTE_CATEGORY = "说明"
+COMPONENT_ONLY_NOTE = ("本版只有组件更新", "This release only updates components")
 # changelog.json keeps the English items next to the Chinese ones as "changes_en", under these names; they are
 # rendered below the separator (What's new), so neither MirrorChyan nor the machine line carries them.
 CATEGORY_EN = {"新增": "New", "变更": "Changed", "修复": "Fixed", "移除": "Removed", "说明": "Notes"}
@@ -505,6 +486,42 @@ def engine_rebuilt_since(engine_version, previous_tag):
     return bool(engine_version) and checks.version_key("v" + engine_version) > checks.version_key(previous_tag)
 
 
+def prepare_history(args):
+    """Stage only the prior records needed by the chain. An API error is not a missing attachment."""
+    repo = args.repository
+    tag = previous_release_tag(repo, None)
+    if not tag:
+        raise ValueError(f"{repo} has no release tag; fetch the tags first")
+    root = Path(args.output) / tag
+    root.mkdir(parents=True, exist_ok=True)
+    version = tag[1:]
+    names = {f"{version}.{suffix}" for suffix in ("components.json", "engine-sources.json",
+                                                   "changelog.json", HELD_FILE)}
+    if not args.offline_components:
+        remote = ("--repo", "ModAVD/ModAVD")
+        assets = json.loads(run("gh", "release", "view", tag, *remote, "--json", "assets"))["assets"]
+        available = {a["name"] for a in assets}
+        # Only the current Release decides which records exist, even on a retry.
+        for name in names:
+            (root / name).unlink(missing_ok=True)
+        for name in sorted(names & available):
+            (root / name).write_bytes(run("gh", "release", "download", tag, *remote, "--pattern", name, "--output", "-"))
+    attached = (root / f"{version}.components.json").is_file()
+    for name in ("changelog.json", HELD_FILE):
+        attachment = root / f"{version}.{name}"
+        if attachment.is_file():
+            data = load(attachment)
+        else:
+            if attached:
+                raise ValueError(f"{tag}: missing Release attachment {attachment.name}")
+            path = "tools/pubrel/config/" + name
+            if not git(repo, "ls-tree", tag, "--", path):
+                raise ValueError(f"{tag}: missing {path}")
+            data = historic_json(repo, tag, path)
+        save(root / name, data)
+    print(tag)
+
+
 def previous_package(repo, changelog):
     """(tag, build) of the newest released ModAVD version: the highest release tag of the checkout `repo` and the build
     changelog.json records for it."""
@@ -548,7 +565,7 @@ def sdk_upstream(sdk):
     return m[1]
 
 
-def release_tags(repo, *, component=None):
+def release_tags(repo):
     """{tag: (release order, commit)} of the release tags of `repo`: exactly v<X>.<Y>.<Z> (checks.version_key).
     Any other v* tag (ModAVD's legacy v37.2.10-mas32, a pre-release or other suffix) is no release here."""
     tags = {}
@@ -558,29 +575,8 @@ def release_tags(repo, *, component=None):
         except ValueError:
             continue
         commit = git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
-        if component == "ime" and tag == "v1.0.0":
-            # The old standalone release tagged v1.0.0 shipped manifest 1.0 / code 1, not 1.0.0 / 10000.
-            # Keep it in release history, but distinct from any future package-aligned v1.0.0.
-            try:
-                manifest = git(repo, "show", f"{commit}:{IME_MANIFEST}")
-            except RuntimeError:
-                manifest = ""
-            if 'android:versionName="1.0"' in manifest and 'android:versionCode="1"' in manifest:
-                key = (-1, 0, 0)
         tags[tag] = (key, commit)
     return tags
-
-
-def component_tag_at_release(repo, version, component):
-    """Newest public component tag at or below this package's version, excluding standalone IME history."""
-    ceiling = checks.version_key("v" + version)
-    tags = release_tags(repo, component=component)
-    eligible = (tag for tag, (key, _) in tags.items() if (0, 0, 0) <= key <= ceiling)
-    return max(eligible, key=lambda tag: tags[tag][0], default="")
-
-
-def component_tag_command(args):
-    print(component_tag_at_release(args.repository, args.version, args.component))
 
 
 def release_version_check_command(args):
@@ -599,7 +595,7 @@ def release_version_check_command(args):
     print(tag)
 
 
-def previous_release(repo, commit, version=None, *, component=None):
+def previous_release(repo, commit, version=None):
     """The release tag that `commit` (a full commit id), released as `version`, is compared with: by version, not by
     ancestry. With squash merges only, a release commit made on release/<X>.<Y> never comes back to main, so the next
     release branch, cut from main, does not descend from it (ModAVD#277). It is the release tag (release_tags) of the
@@ -608,7 +604,7 @@ def previous_release(repo, commit, version=None, *, component=None):
     A release tag above the chosen one that is not on `commit` means `commit` is not the newest release of its
     repository: this version was already released from another commit, or a newer one exists. That is refused, so a
     wrong previous release is never compared against silently."""
-    tags = release_tags(repo, component=component)
+    tags = release_tags(repo)
     if version is None:
         below = [t for t, (_, at) in tags.items() if at != commit]
     else:
@@ -714,7 +710,7 @@ def fragment_add_history(commit, name):
 
 
 def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, *, keep_incoming=(),
-                  hold_next_bridge=False, auto_held=None):
+                  hold_next_bridge=False, auto_held=None, previous_pin=...):
     """([(category, Chinese item, English item), ...] by file name, the previous release's tag or None) for the
     changelog.d files `commit` (released as `version`, None when not known) has and the previous release
     (previous_release) did not have. The items are the file's two lines; a line that names no issue or pull request
@@ -732,7 +728,7 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, 
     held = held or {}
     hold_for = hold_for or ("v" + version if version else None)
     commit = git(repo, "rev-parse", "--verify", "--quiet", commit + "^{commit}")
-    since = previous_release(repo, commit, version, component="ime" if prefix == "ModAVD/ModAVDHostIME" else None)
+    since = previous_release(repo, commit, version) if previous_pin is ... else previous_pin
     now, before = fragment_blobs(repo, commit), (fragment_blobs(repo, since) if since else {})
     for name in held.get(since, []) if since else []:
         before.pop(name, None)
@@ -797,7 +793,7 @@ def commits_without_fragment(repo, since, commit):
 
 
 def collect_changelog(path, version, number, changes, notes=None, min_automas=..., notes_en=None, *,
-                      min_updater=None, next_only=False):
+                      min_updater=None, next_only=False, component_updates=None):
     """Writes this version's entry of changelog.json from `changes` ({category: [(Chinese, English), ...]}) and returns
     it. An entry that is already there is replaced, except for its hand-written NOTE_CATEGORY items (unless `notes`
     and `notes_en` give new ones, one English for each Chinese) and its min_automas (unless given); a new entry goes
@@ -817,17 +813,24 @@ def collect_changelog(path, version, number, changes, notes=None, min_automas=..
         if len(kept_zh) != len(kept_en):
             raise ValueError(f"{tag} 已有的「{NOTE_CATEGORY}」没有英文：用 --note 和 --note-en 重新给 / the {tag} entry's "
                              f"{NOTE_CATEGORY} items have no English: give them again with --note and --note-en")
-        kept = list(zip(kept_zh, kept_en))
+        # Re-evaluate the fallback against current fragments and components instead of preserving it as a manual note.
+        kept = [pair for pair in zip(kept_zh, kept_en) if pair != COMPONENT_ONLY_NOTE]
     if kept:
         changes[NOTE_CATEGORY] = kept
     if not changes:
-        raise ValueError(f"Nothing to announce for {tag}: no new {checks.FRAGMENT_DIR} file anywhere; add an item with --note")
+        # Machine consumers require a non-empty version map. A real, component-only change can have no fragments
+        # (in particular, external projects), so record that limited fact rather than copying external notes.
+        if not any(row.get("status") != "unknown" for row in (component_updates or {}).values()):
+            raise ValueError(f"Nothing to announce for {tag}: no new {checks.FRAGMENT_DIR} file anywhere; add an item with --note")
+        changes[NOTE_CATEGORY] = [COMPONENT_ONLY_NOTE]
     if min_automas is ...:
         min_automas = old["min_automas"] if old else (entries[0]["min_automas"] if entries else None)
     order = [c for c in checks.CATEGORIES if c in changes]
     entry = {"version": tag, "build": number, "min_automas": min_automas,
              "changes": {c: [zh for zh, _ in changes[c]] for c in order},
              "changes_en": {CATEGORY_EN[c]: [en for _, en in changes[c]] for c in order}}
+    if component_updates:
+        entry["component_updates"] = component_updates
     if min_updater not in (None, "none"):
         entry["min_updater"] = min_updater
     if next_only:
@@ -844,67 +847,93 @@ def collect_changelog(path, version, number, changes, notes=None, min_automas=..
     return entry
 
 
-def version_at(repo, commit, version_file, version_pattern):
-    """The version a component writes in `version_file` at `commit`; exactly one, or it stops."""
-    try:
-        found = re.findall(version_pattern, git(repo, "show", f"{commit}:{version_file}"))
-    except RuntimeError:
-        found = []
-    if len(found) != 1:
-        raise ValueError(f"{repo}: {version_file} at {commit[:12]} says {found or 'no version'}")
-    return found[0]
+def resolve_components_command(args):
+    """Reuse a versioned resolution by default; replace it only after successful explicit refresh."""
+    version = public_version(args)
+    if not args.output:
+        raise ValueError("resolve-components needs --output <components.resolved.json>")
+    path = pins.check_path(args.output)
+    if args.refresh_components and (args.components_dir or args.resolved_components or args.offline_components):
+        raise ValueError("Cannot refresh components from the network with a supplied table or offline inputs")
+    if path.is_file() and not args.refresh_components:
+        data = pins.parse_resolved(pins.read_table(path), version)
+        if args.resolved_components and pins.component_resolution(args, version) != data:
+            raise ValueError(f"{path}: existing component resolution differs from --resolved-components; "
+                             "use the saved table or a fresh work directory")
+    elif args.resolved_components or args.components_dir:
+        data = pins.component_resolution(args, version)
+        pins.write_resolution(path, data)
+    else:
+        if args.offline_components:
+            raise ValueError("Offline component resolution needs a saved table or --components-dir")
+        policy = pins.load_pins()
+        data = pins.resolve(policy, version)
+        pins.write_resolution(path, data)
+    pins.report_overrides(data["components"])
+    print("Selected releases: " + ", ".join(f"{p['repo']} {p['tag']}" for p in data["components"].values()))
 
 
-def collect_sources(args, version):
-    """[(GitHub repository, checkout, commit, reference prefix, version it is released as), ...] changelog-collect
-    reads: the ModAVD release checkout at HEAD (--repository; default: the checkout these tools are in) as `version`,
-    and each component checkout that is given at the head of upstream's --release-branch. A component without that
-    branch is not rebuilt for this release and adds nothing; nor does one whose version file says another version
-    there (a component rebuilt for a release takes that release's version, see check_component_versions).
-    A reused branch can still point at the previous tag. Pass the target version to previous_release even
-    when collecting a rebuilt IME, so that only older tags are used as the baseline."""
-    sources, branch = [], getattr(args, "release_branch", None)
-    for argument, name, prefix, version_file in FRAGMENT_REPOS:
-        repo = getattr(args, argument, None)
-        if argument == "repository":
-            sources.append((name, repo or str(HERE.parent.parent), "HEAD", prefix, version))
-        elif argument == "kernelsu_repo":
-            # only main: a new module ships when the manager of this release pins tag v<version> (chain-components.ps1
-            # writes it on the manager's release branch); it is read at that tag, or before it exists at main's head
-            if not repo:
-                continue
-            manager = getattr(args, "manager_repo", None)
-            try:
-                head = git(manager, "rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{branch}^{{commit}}") if manager and branch else None
-            except RuntimeError:
-                head = None
-            pin = kernelsu_pin(manager, head) if head else None
-            tag = newest_ksu_tag(pin[0], next_ksu_profile(manager, head, optional=True)) if pin else None
-            if tag != "v" + version:
-                print(f"{name}: the manager's upstream/{branch} does not pin v{version}, taken as not rebuilt for this release")
-                continue
-            try:
-                commit = git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/v{version}^{{commit}}")
-            except RuntimeError:
-                commit = git(repo, "rev-parse", "--verify", "--quiet", "refs/remotes/upstream/main^{commit}")
-            sources.append((name, repo, commit, prefix, version))
-        elif repo and branch:
-            try:
-                head = git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{branch}^{{commit}}")
-            except RuntimeError:
-                print(f"{name}: no upstream/{branch} in {repo}, taken as not rebuilt for this release")
-                continue
-            at = version_at(repo, head, *version_file) if version_file else None
-            if version_file and at != version:
-                print(f"{name}: upstream/{branch} is at {at}, not {version}, taken as not rebuilt for this release")
-                continue
-            sources.append((name, repo, head, prefix, at))
+def previous_component_records(repo, before_tag):
+    """Read the exact previous package record, not today's latest tags."""
+    if not before_tag:
+        return {}
+    version = before_tag.removeprefix("v")
+    name = f"{version}.components.json"
+    attachment = HISTORY / before_tag / name if HISTORY else None
+    if attachment and attachment.is_file():
+        recorded = load(attachment)
+    elif git(repo, "ls-tree", before_tag, "--", f"release/{name}"):
+        recorded = historic_json(repo, before_tag, f"release/{name}")
+    else:
+        raise ValueError(f"{before_tag}: missing {name} in both Release assets and the tagged release/ directory")
+    return pins.parse_resolved(recorded, version)["components"]
+
+
+def collect_sources(args, version, before_tag):
+    """Return each component at its current commit and previous packaged version."""
+    modavd = getattr(args, "repository", None) or str(REPO)
+    sources = [("ModAVD", modavd, "HEAD", "", version, ...)]
+    records = pins.component_resolution(args, version)["components"]
+    previous = previous_component_records(modavd, before_tag)
+    root, offline = pins.input_root(args)
+    if not offline:
+        manager = records["manager"]
+        published = pins.published_assets(manager["repo"], manager["tag"])
+        zip_name = pins.ARCHIVES["manager"].format(version=version)
+        if zip_name not in published:
+            raise ValueError(f"{manager['repo']} {manager['tag']} lacks {zip_name}")
+    args._component_previous = {}
+    args._component_current = {name: pin["tag"] for name, pin in records.items()}
+    args._component_status = {}
+    for name, pin in records.items():
+        old = previous.get(name, {})
+        since = old.get("tag")
+        args._component_previous[name] = since
+        if since and pins.tag_key(name, pin["tag"]) < pins.tag_key(name, since):
+            args._component_status[name] = "held_back"
+        repo = commit = None
+        if name not in pins.EXTERNAL_COMPONENTS and name not in args._component_status:
+            repo, commit = pins.source_checkout(root, name, pin, offline=offline)
+            if since and component_tag_here(args, repo, pin["repo"], since) != old["commit"]:
+                raise ValueError(f"{pin['repo']}: prior package tag {since} no longer points at its recorded commit")
+        sources.append((pins.REPOSITORIES[name], repo, commit, pin["repo"], pin["tag"].removeprefix("v"), since))
     return sources
+
+
+def component_tag_here(args, repo, github_repo, tag):
+    ref = f"refs/tags/{tag}"
+    try:
+        return git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    except RuntimeError:
+        if getattr(args, "components_dir", None):
+            raise ValueError(f"{github_repo}: offline source cache lacks prior package pin {tag}") from None
+        git(repo, "fetch", "--no-tags", f"https://github.com/{github_repo}.git", f"{ref}:{ref}")
+        return git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
 
 
 def collect_command(args):
     """`changelog-collect`: this version's 更新内容 from the new changelog.d files of the ModAVD checkout and of the
-    component checkouts (--manager-repo, --extras-repo, --ime-repo at upstream's --release-branch); --note adds a
+    component checkouts selected by the release resolution; --note adds a
     hand-written 说明 item (with its English --note-en), --min-automas sets the AUTO-MAS version.
     --hold leaves files out (changelog-held.json); files the previous release held by hand stay held until --unhold."""
     version = public_version(args)
@@ -912,7 +941,7 @@ def collect_command(args):
     held = load(held_path) if held_path.is_file() else {}
     tag = "v" + version
     previous = held.pop(tag, {})
-    repos = [n for _, n, _, _ in FRAGMENT_REPOS]
+    repos = ["ModAVD", *pins.REPOSITORIES.values()]
 
     def parse(items, option):
         """{(repository, file name)} of --hold / --unhold items, 'none' aside."""
@@ -950,9 +979,9 @@ def collect_command(args):
     # (-KeepIncoming, -NoNextBridge) are worked out again from this run's options instead. --unhold lets one go; that is
     # recorded under this version (UNHELD) so a rerun does not carry it over again. "none" holds nothing at all.
     unheld = set() if clear else (unhold | {tuple(i.split(":", 1)) for i in previous.get(UNHELD, [])}) - explicit
-    carried, before_tag = {}, None
+    carried = {}
+    before_tag = previous_release_tag(getattr(args, "repository", None) or str(REPO), version)
     if not clear:
-        before_tag = previous_release_tag(getattr(args, "repository", None) or str(HERE.parent.parent), version)
         prior = held.get(before_tag, {}) if before_tag else {}
         prior_auto = set(prior.get(AUTO_HELD, []))
         for repo_name, files in prior.items():
@@ -977,24 +1006,58 @@ def collect_command(args):
                 del holding[repo_name]
         print(f"{repo_name}: {file_name} is not held for {tag} (-Unhold)")
     holding = {k: holding[k] for k in sorted(holding)}
-    automatic = set()
+    automatic = set(getattr(args, "engine_hold", ()))
+    if automatic:
+        if automatic & {f for repo, f in unheld if repo == "ModAVD"}:
+            raise ValueError("Cannot unhold a fragment for a patch absent from the reused engine")
+        holding["ModAVD"] = sorted(set(holding.get("ModAVD", ())) | automatic)
+        print("ModAVD: held back for reused engine: " + ", ".join(sorted(automatic)))
     keep = getattr(args, "keep_incoming", None) if "none" not in given else None
-    changes, seen = {}, {}
-    for name, repo, commit, prefix, released_as in collect_sources(args, version):
-        mine = {t: v[name] for t, v in held.items() if name in v}
+    changes, seen, updates = {}, {}, {}
+    sources = collect_sources(args, version, before_tag)
+    by_repo = {repo: name for name, repo in pins.REPOSITORIES.items()}
+    for name, repo, commit, prefix, released_as, previous_pin in sources:
+        mine = {t: v[name] for t, v in held.items() if name in v} if name == "ModAVD" else {}
+        if name != "ModAVD" and previous_pin and name in held.get(before_tag, {}):
+            mine[previous_pin] = held[before_tag][name]
         if name in holding:
             mine[tag] = holding[name]
-        seen[name] = set(fragment_blobs(repo, git(repo, "rev-parse", "--verify", "--quiet", commit + "^{commit}")))
+        component = by_repo.get(name)
+        if repo is not None:
+            seen[name] = set(fragment_blobs(repo, git(repo, "rev-parse", "--verify", "--quiet", commit + "^{commit}")))
+        previous_component = getattr(args, "_component_previous", {}).get(component, previous_pin)
+        # Production sources come from checked tags. The older function interface uses versions without v.
+        selected = getattr(args, "_component_current", {}).get(component)
+        if component and selected is None:
+            selected = ("v" if component != "installerx" else "") + released_as
+        update = None
+        if component:
+            if previous_component == selected:
+                if any(repo_name == name for repo_name, _ in unhold):
+                    raise ValueError(f"{name}: cannot announce a held component note without a new selected version")
+                print(f"{name}: still {selected}; no component update")
+                continue
+            update = updates[component] = {"from": previous_component, "to": selected, "items": {}}
+            if status := getattr(args, "_component_status", {}).get(component):
+                update["status"] = status
+                if status == "held_back":
+                    print(f"WARNING: {name}: 暂缓在 {selected}（上一整包 {previous_component}）; "
+                          f"held at {selected} (previous bundle used {previous_component})")
+            if component in pins.EXTERNAL_COMPONENTS or repo is None:
+                continue
         items, since = new_fragments(repo, commit, prefix, released_as, mine, tag,
                                      keep_incoming=keep if name == "ModAVD" else (),
                                      hold_next_bridge=name == "ModAVD" and getattr(args, "no_next_bridge", False),
-                                     auto_held=automatic)
+                                     auto_held=automatic, previous_pin=previous_pin)
         if name == "ModAVD" and automatic:
             holding[name] = sorted(set(holding.get(name, [])) | automatic)
         if holding.get(name):
             print(f"{name}: held back for {tag} (changelog-held.json): " + ", ".join(holding[name]))
         for category, zh, en in items:
-            changes.setdefault(category, []).append((zh, en))
+            group = changes.setdefault(category, [])
+            if update is not None:
+                update["items"].setdefault(category, []).append(len(group))
+            group.append((zh, en))
         silent = commits_without_fragment(repo, since, commit)
         print(f"{name} since {since or 'the beginning'}: {len(items)} new {checks.FRAGMENT_DIR} files, "
               f"{len(silent)} commits without one" + "".join(f"\n    {subject}" for subject in silent[:30])
@@ -1018,7 +1081,7 @@ def collect_command(args):
     known = ... if args.min_automas is None else (None if args.min_automas == "none" else args.min_automas)
     entry = collect_changelog(args.changelog, version, build_number(args.build), changes, args.note, known,
                               getattr(args, "note_en", None), min_updater=getattr(args, "min_updater", None),
-                              next_only=getattr(args, "next_only", False))
+                              next_only=getattr(args, "next_only", False), component_updates=updates)
     if automatic:
         holding[AUTO_HELD] = sorted(automatic)
     if unheld:
@@ -1030,8 +1093,9 @@ def collect_command(args):
             save(held_path, {k: held[k] for k in sorted(held, key=checks.version_key, reverse=True)})
         elif held_path.is_file():
             held_path.unlink()
-    print(f"\n{Path(args.changelog).name}: v{version}\n\n{render_changes(entry['changes'])}\n\n"
-          f"{render_changes_en(entry['changes_en'])}")
+    primary, updates = render_release_changes(entry)
+    primary_en, updates_en = render_release_changes(entry, english=True)
+    print("\n\n".join(filter(None, (f"{Path(args.changelog).name}: v{version}", primary, updates, primary_en, updates_en))))
 
 
 def require_next_bridge_hold(args, entry):
@@ -1071,9 +1135,9 @@ def read_changelog(path, version, number):
         raise ValueError("changelog.json must be a list")
     seen = []
     for e in entries:
-        if not isinstance(e, dict) or set(e) - {"changes_en", *checks.UPDATER_FIELDS} != {"version", "build", "min_automas", "changes"}:
+        if not isinstance(e, dict) or set(e) - {"changes_en", "component_updates", *checks.UPDATER_FIELDS} != {"version", "build", "min_automas", "changes"}:
             raise ValueError(f"changelog entry needs exactly version/build/min_automas/changes "
-                             f"(optional changes_en/min_updater/next_only): {e}")
+                             f"(optional changes_en/component_updates/min_updater/next_only): {e}")
         key = checks.version_key(e["version"])
         if not checks.is_build(e["build"]):
             raise ValueError(f"changelog build must be a positive integer (Pkg.BuildId mas-N) or \"0.N.0\": {e['version']}")
@@ -1085,6 +1149,8 @@ def read_changelog(path, version, number):
         checks.check_changes({e["version"]: e["changes"]})
         if "changes_en" in e:
             check_changes_en(e)
+        if "component_updates" in e:
+            component_note_indexes(e)
     versions = [e["version"] for e in entries]
     if "v" + version not in versions:
         raise ValueError(f"changelog.json has no entry for v{version}")
@@ -1318,74 +1384,10 @@ def check_window_build(data, sdk, version, repo=None):
                              f"{window['version']}, but the newest released one was built for {rows[0][0]}: that would roll it back")
 
 
-def pinned_components(args, pinned_path=COMPONENT_SUMS):
-    """{package path: source} of the files taken from other projects' releases: the APKs that go into components/,
-    checked against config/components.SHA256SUMS.txt, and EXTRAS_DLL with MUMU_SHIM, which extras_release checks
-    against ModAVDExtras' own release checksums instead.
-
-    Every APK the package carries is pinned there, and every pinned APK must come with exactly that content: once a
-    file has shipped, a release without it would make the incremental update delete it on users' machines. An APK that
-    is not pinned is refused, so shipping a new one (or a new build of one) is a reviewed change to that file. The two
-    ModAVDExtras files come together, and with --require-extras (every real package) they must come.
-    """
-    pinned = read_sums(pinned_path)
-    # NTFS ignores case: two names that differ only in case would be one file in the package
-    if (any(not re.fullmatch(r"components/[^/]+", rel) for rel in pinned)
-            or len({r.casefold() for r in pinned}) != len(pinned)):
-        raise ValueError(f"{Path(pinned_path).name}: every line must be a distinct components/<file name> "
-                         f"(case-insensitive); {EXTRAS_DLL} and {MUMU_SHIM} are checked against ModAVDExtras' own "
-                         "release checksums, not pinned here")
-    ime, installer = getattr(args, "ime_apk", None), getattr(args, "installer_apk", None)
-    extras = getattr(args, "extras_dll", None)
-    shim = getattr(args, "mumu_shim", None)
-    if bool(shim) != bool(extras):
-        raise ValueError("-ExtrasDll and -MumuShim go together: both come from the same ModAVDExtras commit")
-    if not extras and getattr(args, "require_extras", False):
-        raise ValueError(f"Every package carries {EXTRAS_DLL} and {MUMU_SHIM} (a release without them would make the "
-                         "incremental update delete them): pass -ExtrasDll and -MumuShim")
-    given = {"components/" + Path(args.apk).name: Path(args.apk)}
-    if ime:
-        given["components/" + IME_APK] = Path(ime)
-    if installer:
-        given["components/" + INSTALLER_APK] = Path(installer)
-    if len({r.casefold() for r in given}) != 1 + bool(ime) + bool(installer):
-        raise ValueError("desktop APK name collides with another pinned APK under components/")
-    for rel, src in given.items():
-        if not src.is_file():
-            raise FileNotFoundError(src)
-        if rel not in pinned:
-            raise ValueError(f"{rel} is not pinned in {Path(pinned_path).name}")
-        if sha(src) != pinned[rel]:
-            raise ValueError(f"{rel} differs from its pinned SHA-256 ({src})")
-    missing = sorted(set(pinned) - set(given))
-    if missing:
-        raise ValueError(f"Pinned components missing from this release (pass -ImeApk / -InstallerApk / -Apk): {missing}")
-    if extras:
-        given[EXTRAS_DLL] = Path(extras)
-        given[MUMU_SHIM] = Path(shim)
-        for src in (given[EXTRAS_DLL], given[MUMU_SHIM]):
-            if not src.is_file():
-                raise FileNotFoundError(src)
-    return given
-
-
 def checked_sources(args):
-    """public_sources, and with --require-tags every component at its tag (check_tagged): what preflight and assemble
-    both go by, so the snapshot cannot record an untagged component in a run that makes the draft."""
-    own = public_sources(args)
-    check_tagged(args, own)
-    return own
-
-
-def check_tagged(args, own):
-    """--require-tags (release.ps1 -DraftRelease): every component is at its tag. A package built before the tags
-    exist (component_ref) is published by the serial release, which tags the recorded commits first."""
-    if not getattr(args, "require_tags", False):
-        return
-    pending = [f"{name} v{part['version']}" for name, part in own.items() if part and part.get("tagged") is False]
-    if pending:
-        raise ValueError("Not tagged yet: " + ", ".join(pending) + "; -DraftRelease takes released components only "
-                         "(tag them first, or leave the draft to the serial release)")
+    # Check before any attachment download; every other component is separately versioned.
+    pins.component_resolution(args, public_version(args))
+    return public_sources(args)
 
 
 def preflight(args):
@@ -1435,7 +1437,8 @@ def preflight(args):
     if next_engine:
         repo = getattr(args, "repository", None)
         engine_info = next_engine_info(next_engine, next_engine_manifest, version,
-                                       Path(repo) / "patches/series.json" if repo else None)
+                                       Path(repo) / "patches/series.json" if repo else None, repository=repo,
+                                       require_rebuilt=getattr(args, "require_rebuilt_engine", False))
         if getattr(args, "verify_next_source_offer", False):
             _, lock = next_source_inputs(args.baseline, engine_info,
                                          shared_glib_zip=shared_glib_zip(args, getattr(args, "next_only", False)))
@@ -1457,16 +1460,11 @@ def preflight(args):
         if not (Path(args.package) / name).is_file():
             raise FileNotFoundError(name)
     check_agpl(args.package)
-    components = pinned_components(args)
-    lgpl = any(rel in EXTRAS_FILES for rel in components)
-    gpl_installer = ("components/" + INSTALLER_APK) in components
-    if lgpl:
-        check_lgpl(args.package)
-    elif gpl_installer:
-        check_gpl(args.package)
-    # modavd-src takes LICENSE and NOTICE from HEAD
-    if changed(REPO, *OWN_SOURCES_ROOT.values()):
-        raise ValueError("Uncommitted changes under " + ", ".join(OWN_SOURCES_ROOT.values()) + "; commit first")
+    check_lgpl(args.package)
+    check_gpl(args.package)
+    # LICENSE comes from the recorded package commit. NOTICE belongs to the tool checkout.
+    if changed(REPO, OWN_SOURCES_ROOT["NOTICE"]):
+        raise ValueError("Uncommitted changes under " + OWN_SOURCES_ROOT["NOTICE"] + "; commit first")
     own = checked_sources(args)
     if next_only or window_input:
         require_window_manager(own)
@@ -1474,30 +1472,14 @@ def preflight(args):
     if profile := own.get("kernelsu_next"):
         for record in profile["files"].values():
             ksu_input(args, record)
-    additions = NOTICE_ADDITIONS.read_text(encoding="utf-8")
-    for rel in components:
-        # the entry is in the reviewed license package, or among the entries assemble adds (config/notice-additions.txt)
-        if f"(package root) {rel}" not in notice and f"\n(package root) {rel}\n" not in additions:
-            raise ValueError(f"LICENSES/NOTICE.txt has no entry for {rel}")
-    if getattr(args, "community_manager", None) and f"\n(package root) {COMMUNITY_EXE}\n" not in NOTICE_COMMUNITY.read_text(encoding="utf-8"):
-        raise ValueError(f"LICENSES/NOTICE.txt has no entry for {COMMUNITY_EXE}")
+    check_component_notice_preflight(notice, own)
     require_next_bridge_hold(args, entries[0])
     aosp = aosp_comparisons(args, data["series"], entries)
-    lines, stop = component_table(own, version, number, entries, own["modavd"]["repo"], aosp,
-                                  minor_reason=getattr(args, "minor_reason", ""),
-                                  major_reason=getattr(args, "major_reason", ""),
-                                  engine_version=engine_info.get("version") if isinstance(engine_info, dict) else None)
-    c = own.get("community")
-    lines.append(f"  社区版管理器：{c['repo']} {c['tag']}，{c['file']} SHA-256 {c['sha256']}（不由 ModAVD 维护，取它当时最新的 Release）"
-                 if c else "  社区版管理器：包里没有")
-    lines.extend(flutter_table(own.get("community_flutter")))
-    print("组件版本表 / component versions (v" + version + "):\n" + "\n".join(lines))
-    if stop:
-        raise ValueError("版本号不合规 / the versions break the rules: " + "; ".join(stop))
-    extra_texts = ", LGPL-3.0 / GPL-3.0 full texts" if lgpl else (", GPL-3.0 full text" if gpl_installer else "")
+    enforce_package_version(args, version, number, entries, engine_info, aosp)
+    extra_texts = ", LGPL-3.0 / GPL-3.0 full texts"
     print(f"Preflight OK: v{version} ({pkg_build_id(number)}, Emulator {upstream}), changes, changelog, release notes ({budget}), snapshot, baseline hashes, "
           f"AGPL-3.0 full text{extra_texts}, "
-          f"pinned components ({', '.join(sorted(Path(r).name for r in components))}), disk budget, output path; "
+          "resolved components, disk budget, output path; "
           f"{describe_sources(own)}")
 
 
@@ -1517,68 +1499,7 @@ def go_toolchain(gomod):
     return m[1]
 
 
-def component_ref(repo, version, branch=None, version_file=None, version_pattern=None):
-    """(commit, where, tagged) of release `version` of a component in the checkout `repo`.
-
-    Released: tag v<version>. Not tagged yet, and `branch` given (release/<X>.<Y> of the ModAVD version): the head of the
-    remote-tracking refs/remotes/upstream/<branch>, which must already be that version (`version_pattern` finds it in
-    `version_file`, as the component's release workflow checks at the tag). release/<version>.SHA256SUMS.txt is
-    committed before the tag in both cases, so the files are checked the same way; the package records the commit, and
-    the serial release puts the tag on exactly that commit before it publishes."""
-    tag = "v" + version
-    try:
-        return git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"), tag, True
-    except RuntimeError:
-        pass
-    if not branch:
-        raise ValueError(f"{repo} has no tag {tag}; fetch the tags first (git -C {repo} fetch upstream --tags)")
-    ref = f"refs/remotes/upstream/{branch}"
-    try:
-        commit = git(repo, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
-    except RuntimeError:
-        raise ValueError(f"{repo} has neither tag {tag} nor {ref}; fetch first (git -C {repo} fetch upstream --tags)") from None
-    try:
-        found = re.findall(version_pattern, git(repo, "show", f"{commit}:{version_file}"))
-    except RuntimeError:
-        found = []
-    if found != [version]:
-        raise ValueError(f"{repo}: {version_file} at {branch} ({commit[:12]}) says {found or 'no version'}, not {version}")
-    return commit, commit, False
-
-
-def manager_release(zip_path, repo, branch=None):
-    """The ModAVDManager release ZIP (ModAVDManager-<version>-win-x64.zip, from its GitHub Release or built from the
-    release branch): the ZIP and the programs in it are the ones release/<version>.SHA256SUMS.txt lists at tag
-    v<version> of the checkout `repo`, or before that tag exists at the head of `branch` (component_ref)."""
-    path = Path(zip_path or "")
-    m = MANAGER_ZIP.fullmatch(path.name)
-    if not m:
-        raise ValueError(f"--manager must be ModAVDManager-<version>-win-x64.zip (its GitHub Release asset, or built from its release branch), got {zip_path!r}")
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    version = m[1]
-    commit, tag, is_tagged = component_ref(repo, version, branch, MANAGER_VERSION_FILE, MANAGER_VERSION_RE)
-    try:
-        # read at the commit, not by name: the name is only for messages
-        listed = parse_sums(git(repo, "show", f"{commit}:release/{version}.SHA256SUMS.txt"), f"{tag}:release/{version}.SHA256SUMS.txt")
-    except RuntimeError:
-        raise ValueError(f"{repo}: no release/{version}.SHA256SUMS.txt at {tag}") from None
-    got = {path.name: sha(path)}
-    with zipfile.ZipFile(path) as z:
-        for name in MODAVD_FILES:
-            try:
-                got[name] = hashlib.sha256(z.read(name)).hexdigest()
-            except KeyError:
-                raise ValueError(f"{path.name} has no {name}") from None
-    for name, digest in got.items():
-        if listed.get(name) != digest:
-            raise ValueError(f"{name} in {path} is not the published one: SHA-256 {digest}, "
-                             f"release/{version}.SHA256SUMS.txt at {tag} lists {listed.get(name)}")
-    return {"repo": str(Path(repo).resolve()), "version": version, "tag": "v" + version, "commit": commit, "tagged": is_tagged,
-            "go": go_toolchain(git(repo, "show", f"{commit}:go.mod"))}
-
-
-def community_release(zip_path):
+def community_release(zip_path, *, verify_sums=True):
     """The community manager's release ZIP (ModAVD-NuxtUI-<version>-win-x64.zip, COMMUNITY_ZIP) and the SHA256SUMS.txt
     of the same release next to it: the ZIP and COMMUNITY_EXE in it are the ones that list names, the ZIP has its NOTICE,
     and its LICENSE is the AGPL-3.0 full text (it is a copy of the manager). Nothing pins which release: the one given."""
@@ -1589,9 +1510,9 @@ def community_release(zip_path):
     if not path.is_file():
         raise FileNotFoundError(path)
     sums_path = path.with_name("SHA256SUMS.txt")
-    if not sums_path.is_file():
+    if verify_sums and not sums_path.is_file():
         raise FileNotFoundError(f"{sums_path}: the SHA256SUMS.txt of the same {COMMUNITY_REPO} release goes next to the ZIP")
-    listed = read_sums(sums_path)
+    listed = read_sums(sums_path) if verify_sums else None
     got = {path.name: sha(path)}
     with zipfile.ZipFile(path) as z:
         missing = [n for n in (COMMUNITY_EXE, "NOTICE", "LICENSE") if n not in z.namelist()]
@@ -1601,7 +1522,7 @@ def community_release(zip_path):
         notice = z.read("NOTICE")
         license_text = z.read("LICENSE")
     for name, digest in got.items():
-        if listed.get(name) != digest:
+        if listed is not None and listed.get(name) != digest:
             raise ValueError(f"{name} in {path} does not match its SHA256SUMS.txt: SHA-256 {digest}, listed {listed.get(name)}")
     if hashlib.sha256(license_text.replace(b"\r\n", b"\n")).hexdigest() != AGPL_SHA256:
         raise ValueError(f"{path.name}: LICENSE is not the AGPL-3.0 full text; its NOTICE entry here says AGPL-3.0-or-later")
@@ -1613,7 +1534,7 @@ def community_release(zip_path):
             "file": COMMUNITY_EXE, "sha256": got[COMMUNITY_EXE], "notice_sha256": hashlib.sha256(notice).hexdigest()}
 
 
-def flutter_release(path, tag=None):
+def flutter_release(path, tag=None, *, verify_sums=True):
     """Check a standalone FlutterUI release. Record destination hashes, never private input paths.
     Whether it works is not checked: the ZIP only has to be safe to unpack and carry the two inputs and ui/flutter/."""
     path = Path(path)
@@ -1624,7 +1545,7 @@ def flutter_release(path, tag=None):
     if not FLUTTER_TAG.fullmatch(tag):
         raise ValueError("unsafe FlutterUI release tag")
     sums = path.with_name("SHA256SUMS.txt")
-    listed = read_sums(sums) if sums.exists() else {}
+    listed = read_sums(sums) if verify_sums and sums.exists() else {}
     digest = sha(path)
     if listed and listed.get(path.name) != digest:
         raise ValueError(f"{path.name} differs from SHA256SUMS.txt")
@@ -1660,53 +1581,6 @@ def flutter_release(path, tag=None):
             "sums_sha256": sha(sums) if listed else None, "files": dict(sorted(files.items()))}
 
 
-def flutter_pin(record):
-    """Include the resolved tag, actual ZIP, presence/content of SUMS and every packaged file in the chain key."""
-    return record["tag"] + ":" + hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
-
-
-def select_flutter(source, root):
-    """Resolve latest once, including prereleases. A published but unavailable SUMS is never 'no SUMS'."""
-    if source != "latest":
-        path = Path(source).resolve()
-        return {"path": str(path), "pin": flutter_pin(flutter_release(path))}
-    cmd = ("--repo", FLUTTER_REPO)
-    releases = json.loads(run("gh", "release", "list", *cmd, "--exclude-drafts", "--limit", "1", "--json", "tagName"))
-    if not releases or not FLUTTER_TAG.fullmatch(releases[0]["tagName"]):
-        raise ValueError("no usable FlutterUI release")
-    tag = releases[0]["tagName"]
-    info = json.loads(run("gh", "release", "view", tag, *cmd, "--json", "tagName,isDraft,assets"))
-    zips = [a for a in info["assets"] if FLUTTER_ZIP.fullmatch(a["name"])]
-    if info["isDraft"] or info["tagName"] != tag or len(zips) != 1:
-        raise ValueError(f"{tag}: expected one non-draft FlutterUI win-x64 ZIP")
-    asset = zips[0]
-    sums = next((a for a in info["assets"] if a["name"] == "SHA256SUMS.txt"), None)
-    base = Path(root).absolute() / "community-flutter"
-    no_links(base)
-    base.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=base) as scratch:
-        staging = Path(scratch) / "download"
-        staging.mkdir()
-        args = ["--pattern", asset["name"]]
-        if sums:
-            args += ["--pattern", "SHA256SUMS.txt"]
-        run("gh", "release", "download", tag, *cmd, "--dir", staging, *args)
-        path = staging / asset["name"]
-        if sums and not path.with_name("SHA256SUMS.txt").is_file():
-            raise ValueError(f"{tag}: missing published SHA256SUMS.txt")
-        record = flutter_release(path, tag)
-        for entry, key in ((asset, "zip_sha256"), (sums, "sums_sha256")):
-            if entry and entry.get("digest") and entry["digest"] != "sha256:" + record[key]:
-                raise ValueError(f"{tag}: {entry['name']} differs from the GitHub asset digest")
-        pin = flutter_pin(record)
-        dest = base / pin.split(":")[1]
-        if not dest.exists():
-            staging.rename(dest)  # publish the verified pair together, never a ZIP while SUMS is still missing
-        elif flutter_pin(flutter_release(dest / path.name, tag)) != pin:
-            raise ValueError("cached FlutterUI inputs have changed")
-        return {"path": str(dest / path.name), "pin": pin}
-
-
 def flutter_notices(record):
     names = ["(package root) " + n for n in record["files"] if n != FLUTTER_NOTICE]
 
@@ -1717,144 +1591,59 @@ def flutter_notices(record):
     return render("txt", "\n"), render("csv", " ")
 
 
-def flutter_table(record):
-    lines = []
-    if record:
-        txt, table = flutter_notices(record)
-        sums = "SHA256SUMS.txt " + record["sums_sha256"] if record["sums_sha256"] else "自行计算 / locally calculated"
-        lines.append(f"  社区版 FlutterUI：{record['repo']} {record['tag']}，{record['zip']} SHA-256 {record['zip_sha256']}（{sums}）")
-        for name, digest in record["files"].items():
-            if name != FLUTTER_NOTICE and (f"\n(package root) {name}\n" not in txt or f"(package root) {name}" not in table):
-                raise ValueError(f"FlutterUI NOTICE entry missing for {name}")
-            lines.append(f"    {name} SHA-256 {digest}")
+def ksu_attachment(url, name, version, kmi, target, *, profile, legacy_custom_tag=None):
+    source = KERNELSU_DOWNLOAD_RE.fullmatch(url)
+    if not source:
+        raise ValueError(f"{profile}: invalid DownloadURL for {name}")
+    repo, tag, asset = source.groups()
+    upstream_tag = "v" + version
+    mirror_tag = "upstream-" + upstream_tag
+    custom_asset = f"{target}_kernelsu-{upstream_tag}_kernelsu.ko"
+    if ((repo, tag) == ("tiann/KernelSU", upstream_tag) or
+            (repo, tag) == (KERNELSU_REPO, mirror_tag)):
+        if name == "manager.apk":
+            valid = re.fullmatch(rf"KernelSU_{re.escape(upstream_tag)}_[0-9]+-release\.apk", asset)
+        else:
+            valid = asset == {"ksuinit": "ksuinit-x86_64", "ksud": "ksud-x86_64-linux-android",
+                              "kernelsu.ko": f"lkm-x86_64-{kmi}_kernelsu.ko"}[name]
+    elif repo == KERNELSU_REPO and (COMPONENT_VERSION_RE.fullmatch(tag[1:]) or tag == legacy_custom_tag):
+        valid = name == "kernelsu.ko" and asset == custom_asset
     else:
-        lines.append("  社区版 FlutterUI：包里没有")
-    return lines
+        raise ValueError(f"{profile}: unapproved KernelSU release tag/source for {name}: {repo} {tag}")
+    if not valid:
+        raise ValueError(f"{profile}: wrong KernelSU attachment for {name}: {asset}")
+    return dict(name=name, url=url, repo=repo, tag=tag, asset=asset)
 
 
-def ime_release(apk, repo, branch=None):
-    """The ModAVDHostIME tag whose release/<version>.SHA256SUMS.txt lists this APK as modavd-ime.apk; before that tag
-    exists, with `branch` (release/<X>.<Y> of the ModAVD version), the head of upstream's branch, whose versionName is
-    the version and whose checksum list has the APK (component_ref). The APK is signed locally from that commit, and
-    the serial release tags exactly that commit before it publishes."""
-    digest = sha(apk)
-    for tag in git(repo, "tag", "--list", "v*").split():
-        version = tag[1:]
-        try:
-            text = git(repo, "show", f"{tag}:release/{version}.SHA256SUMS.txt")
-        except RuntimeError:
-            continue
-        if parse_sums(text, f"{tag}:release/{version}.SHA256SUMS.txt").get(IME_APK) == digest:
-            return {"repo": str(Path(repo).resolve()), "version": version, "tag": tag, "commit": tagged(repo, tag), "tagged": True}
-    head = None
-    if branch:
-        try:
-            head = git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{branch}^{{commit}}")
-        except RuntimeError:
-            pass
-    if head:
-        try:
-            found = re.findall(IME_VERSION_NAME_RE, git(repo, "show", f"{head}:{IME_MANIFEST}"))
-        except RuntimeError:
-            found = []
-        if len(found) == 1:
-            version = found[0]
-            commit, where, is_tagged = component_ref(repo, version, branch, IME_MANIFEST, IME_VERSION_NAME_RE)
-            try:
-                text = git(repo, "show", f"{commit}:release/{version}.SHA256SUMS.txt")
-            except RuntimeError:
-                text = ""
-            if text and parse_sums(text, f"{branch}:release/{version}.SHA256SUMS.txt").get(IME_APK) == digest:
-                return {"repo": str(Path(repo).resolve()), "version": version, "tag": "v" + version, "commit": commit,
-                        "tagged": is_tagged}
-    raise ValueError(f"No tag of {repo} lists {Path(apk).name} (SHA-256 {digest}) as {IME_APK} in release/<version>.SHA256SUMS.txt; "
-                     f"use the APK of a published release and fetch the tags (git -C {repo} fetch upstream --tags)")
+def custom_ksu_module(record):
+    return record["repo"] == KERNELSU_REPO and not record["tag"].startswith("upstream-")
 
 
-def extras_version(dll, repo, branch=None):
-    """The ModAVDExtras version this release ships, read from `repo` (nothing in ModAVD pins it): when `branch` (the
-    release branch, release/<X>.<Y> of the ModAVD version) exists as refs/remotes/upstream/<branch>, the version in
-    EXTRAS_VERSION_FILE at its head, tagged or not (so a DLL of an older version is refused there); otherwise the tag
-    v<version> whose release/<version>.SHA256SUMS.txt lists this DLL as modavd_extras.dll (as ime_release finds the
-    IME)."""
-    head = None
-    if branch:
-        try:
-            head = git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{branch}^{{commit}}")
-        except RuntimeError:
-            pass
-    if head:
-        try:
-            found = re.findall(EXTRAS_VERSION_RE, git(repo, "show", f"{head}:{EXTRAS_VERSION_FILE}"))
-        except RuntimeError:
-            found = []
-        if len(found) != 1:
-            raise ValueError(f"{repo}: {EXTRAS_VERSION_FILE} at {branch} ({head[:12]}) says {found or 'no version'}")
-        return found[0]
-    digest = sha(dll)
-    for tag in git(repo, "tag", "--list", "v*").split():
-        try:
-            text = git(repo, "show", f"{tag}:release/{tag[1:]}.SHA256SUMS.txt")
-        except RuntimeError:
-            continue
-        if parse_sums(text, f"{tag}:release/{tag[1:]}.SHA256SUMS.txt").get(EXTRAS_FILES[EXTRAS_DLL]) == digest:
-            return tag[1:]
-    raise ValueError(f"No tag of {repo} lists {Path(dll).name} (SHA-256 {digest}) as modavd_extras.dll in "
-                     f"release/<version>.SHA256SUMS.txt; use the DLL of a published release and fetch the tags "
-                     f"(git -C {repo} fetch upstream --tags), or fetch its release branch (--release-branch)")
+def ksu_cache_pin(record):
+    tag = record["tag"] if record["repo"] == KERNELSU_REPO else "upstream-" + record["tag"]
+    return {"repo": KERNELSU_REPO, "tag": tag}
 
 
-def extras_release(dll, repo, branch=None, shim=None):
-    """The ModAVDExtras source of the shipped EXTRAS_DLL (and MUMU_SHIM, `shim`) in the checkout `repo`: the version
-    extras_version reads, at tag v<version> or before that tag exists the head of `branch` (component_ref).
-    release/<version>.SHA256SUMS.txt at that one commit lists this DLL as modavd_extras.dll and the shell as
-    external_renderer_ipc.dll, so both are of the same ModAVDExtras version and commit: the workflows there build them
-    and check them against that list (another MSVC gives other bytes, so the files are the ones CI built, not a local
-    build)."""
-    if not repo:
-        raise ValueError("--extras-dll needs the ModAVDExtras checkout (release.ps1 -ExtrasRepo, local configuration ExtrasRepo)")
-    version = extras_version(dll, repo, branch)
-    commit, tag, is_tagged = component_ref(repo, version, branch, EXTRAS_VERSION_FILE, EXTRAS_VERSION_RE)
-    where = f"{tag}:release/{version}.SHA256SUMS.txt"
-    try:
-        listed = parse_sums(git(repo, "show", f"{commit}:release/{version}.SHA256SUMS.txt"), where)
-    except RuntimeError:
-        raise ValueError(f"{repo}: no release/{version}.SHA256SUMS.txt at {tag}") from None
-    files = {}
-    for rel, path in [(EXTRAS_DLL, dll), (MUMU_SHIM, shim)]:
-        if not path:
-            continue
-        digest, name = sha(path), EXTRAS_FILES[rel]
-        if listed.get(name) != digest:
-            raise ValueError(f"{path} is not the published {name}: SHA-256 {digest}, {where} lists {listed.get(name)}")
-        files[rel] = digest
-    return {"repo": str(Path(repo).resolve()), "version": version, "tag": "v" + version, "commit": commit,
-            "tagged": is_tagged, "sha256": files[EXTRAS_DLL], "files": files}
+def parse_classic_ksu(text):
+    """Read the Android 14 LKM pin; the classic SDK embeds no other files from this profile."""
+    url, size, digest, version = (re.findall(p, text) for p in (KERNELSU_URL_RE, KERNELSU_SIZE_RE, KERNELSU_SHA_RE,
+                                                               KERNELSU_CLASSIC_VERSION_RE))
+    if not all(len(field) == 1 for field in (url, size, digest, version)):
+        raise ValueError(f"{KERNELSU_PROFILE_FILE}: expected exactly one WindowsX64API34Profile LKM pin "
+                         "(ComponentVersion / OfficialLKMDownloadURL / OfficialLKMSize / OfficialLKMSHA256)")
+    version, = version
+    record = ksu_attachment(url[0], "kernelsu.ko", version, KERNELSU_CLASSIC_KMI, KERNELSU_CLASSIC_TARGET,
+                            profile="WindowsX64API34Profile", legacy_custom_tag=f"v{version}-a14-6.1")
+    return dict(record, version=version, size=int(size[0]), sha256=digest[0])
 
 
-def check_component_versions(own, version):
-    """A component that is repackaged for a release takes that release's version; one that is not rebuilt keeps its
-    own. So a component still without its tag (new in this release, component_ref) must be at `version`, and a tagged
-    one is taken as it is."""
-    wrong = [f"{key} {part['version']}" for key, part in own.items()
-             if part and part.get("tagged") is False and part["version"] != version]
-    if wrong:
-        raise ValueError(f"Not tagged yet and not at this release's version {version}: {', '.join(wrong)}; a component "
-                         f"rebuilt for a release takes the release's version (set it in the component's release branch)")
-
-
-def kernelsu_pin(manager_repo, manager_commit):
-    """(tag, file, size, sha256) of the KernelSU module the manager at `manager_commit` downloads (KERNELSU_PROFILE_FILE
-    pins it); None for a manager without KernelSU."""
+def classic_ksu_profile(manager_repo, manager_commit):
+    """Return the Classic LKM record for the selected Manager tag, or None before KernelSU."""
     try:
         text = git(manager_repo, "show", f"{manager_commit}:{KERNELSU_PROFILE_FILE}")
     except RuntimeError:
         return None
-    url, size, digest = (re.findall(p, text) for p in (KERNELSU_URL_RE, KERNELSU_SIZE_RE, KERNELSU_SHA_RE))
-    if len(url) != 1 or len(size) != 1 or len(digest) != 1:
-        raise ValueError(f"{manager_repo}: {KERNELSU_PROFILE_FILE} at {manager_commit[:12]} does not pin exactly one "
-                         f"{KERNELSU_REPO} module (OfficialLKMDownloadURL / OfficialLKMSize / OfficialLKMSHA256)")
-    return url[0][0], url[0][1], int(size[0]), digest[0]
+    return parse_classic_ksu(text)
 
 
 NEXT_KSU_TARGET = "a17-api37-6.12"
@@ -1896,19 +1685,8 @@ def parse_next_ksu(text):
             if len(prefixes) != 1:
                 raise ValueError(f"{NEXT_KSU_PROFILE}: {name} needs exactly one nextURL")
             url = prefixes[0] + url
-        source = re.fullmatch(r"https://github\.com/(tiann/KernelSU|ModAVD/ModAVDKernelSU)/releases/download/"
-                              r"(v[0-9]+\.[0-9]+\.[0-9]+)/([A-Za-z0-9_-][A-Za-z0-9_.-]*)", url)
-        if not source:
-            raise ValueError(f"{NEXT_KSU_PROFILE}: invalid DownloadURL for {name}")
-        repo, tag, asset = source.groups()
-        if repo == KERNELSU_REPO:
-            if name != "kernelsu.ko" or asset != f"{NEXT_KSU_TARGET}_kernelsu-v{version}_kernelsu.ko":
-                raise ValueError(f"{NEXT_KSU_PROFILE}: wrong ModAVDKernelSU attachment for {name}: {asset}")
-        elif tag != "v" + version:
-            raise ValueError(f"{NEXT_KSU_PROFILE}: {name} tag {tag} differs from v{version}")
-        elif name == "manager.apk" and not re.fullmatch(rf"KernelSU_v{re.escape(version)}_[0-9]+-release\.apk", asset):
-            raise ValueError(f"{NEXT_KSU_PROFILE}: wrong manager attachment: {asset}")
-        files[name] = dict(name=name, size=int(size), sha256=digest, url=url, repo=repo, tag=tag, asset=asset)
+        record = ksu_attachment(url, name, version, kmi, NEXT_KSU_TARGET, profile=NEXT_KSU_PROFILE)
+        files[name] = dict(record, size=int(size), sha256=digest)
         if name == "kernelsu.ko":
             module = entry
     if missing := NEXT_KSU_REQUIRED - files.keys():
@@ -1928,41 +1706,8 @@ def next_ksu_profile(repo, commit, *, optional=False):
 def next_ksu_pin(profile):
     if profile:
         ko = profile["files"]["kernelsu.ko"]
-        if ko["repo"] == KERNELSU_REPO:
+        if custom_ksu_module(ko):
             return ko["tag"], ko["asset"], ko["size"], ko["sha256"]
-
-
-def newest_ksu_tag(classic_tag, profile):
-    # A release may have built only one of the two targets. The old hand-made classic tag predates v0.N.P.
-    other = next_ksu_pin(profile)
-    if other and (not COMPONENT_VERSION_RE.fullmatch(classic_tag[1:])
-                  or checks.version_key(other[0]) > checks.version_key(classic_tag)):
-        return other[0]
-    return classic_tag
-
-
-def bump_next_ksu_pin(text, tag, file, size, digest):
-    _, entry = parse_next_ksu(text)
-    url = f"https://github.com/{KERNELSU_REPO}/releases/download/{tag}/{file}"
-    for field, value in (("url", f'"{url}"'), ("sha256", digest), ("size", str(size))):
-        start, end = entry.span(field)
-        text = text[:start] + value + text[end:]
-    if next_ksu_pin(parse_next_ksu(text)[0]) != (tag, file, size, digest):
-        raise ValueError(f"{NEXT_KSU_PROFILE}: invalid pin for kernelsu.ko")
-    return text
-
-
-def next_ksu_profile_command(args):
-    """`next-ksu-profile --manager <zip> --manager-repo R [--release-branch B] [--kernelsu-repo K]`: one JSON line for
-    release-chain.ps1. `profile` is the bundled KernelSU of the manager this package ships (null when that manager has
-    none); `module` is the ModAVDKernelSU release its kernelsu.ko comes from (commit, tag, tagged), null for the
-    upstream module. The manager commit is found the way the package finds it (manager_release)."""
-    manager = manager_release(args.manager, args.manager_repo, getattr(args, "release_branch", None))
-    profile = next_ksu_profile(manager["repo"], manager["commit"], optional=True)
-    module = None
-    if pin := next_ksu_pin(profile):
-        module = checked_ksu_release(manager, getattr(args, "kernelsu_repo", None), pin, profile)
-    print(json.dumps({"profile": profile, "module": module}))
 
 
 def kernelsu_target_pin(repo, commit, file, profile=None):
@@ -1989,49 +1734,20 @@ def kernelsu_target_pin(repo, commit, file, profile=None):
     return None
 
 
-def kernelsu_release(manager, repo):
-    """The ModAVDKernelSU release the shipped manager downloads its module from (the pins stay in the manager's
-    KERNELSU_PROFILE_FILE; a new module is pinned on the manager's release branch with its version). Recorded in the
-    snapshot like the other components: at its tag when that exists, else (a v0.N.P tag still to be made by the serial
-    release) at the head of upstream/main, whose targets.json must pin exactly the size and SHA-256 the manager pins.
-    None for a manager without KernelSU."""
-    pin = kernelsu_pin(manager["repo"], manager["commit"])
-    if pin is None:
-        return None
-    return checked_ksu_release(manager, repo, pin)
-
-
 def checked_ksu_release(manager, repo, pin, profile=None):
     tag, file, size, digest = pin
     if not repo:
         raise ValueError(f"ModAVDManager {manager['tag']} pins the KernelSU module of {KERNELSU_REPO} {tag}: give "
                          "its checkout (release.ps1 -KernelsuRepo, local configuration KernelsuRepo)")
-    try:
-        commit, is_tagged = git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"), True
-    except RuntimeError:
-        if not COMPONENT_VERSION_RE.fullmatch(tag[1:]):
-            raise ValueError(f"{repo} has no tag {tag}; fetch the tags first (git -C {repo} fetch upstream --tags)") from None
-        try:
-            commit, is_tagged = git(repo, "rev-parse", "--verify", "--quiet", "refs/remotes/upstream/main^{commit}"), False
-        except RuntimeError:
-            raise ValueError(f"{repo} has neither tag {tag} nor upstream/main; fetch first (git -C {repo} fetch upstream --tags)") from None
+    commit = git(repo, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
+    is_tagged = True
     # the old tags (v3.3.1-a14-6.1) were made by hand before targets.json pinned the release build; v0.N.P ones by its
     # release workflow, which checks the build against targets.json at the tag
     if COMPONENT_VERSION_RE.fullmatch(tag[1:]) and kernelsu_target_pin(repo, commit, file, profile) != (size, digest):
-        raise ValueError(f"{repo}: targets.json at {tag if is_tagged else 'upstream/main'} ({commit[:12]}) does not pin "
+        raise ValueError(f"{repo}: targets.json at {tag} ({commit[:12]}) does not pin "
                          f"{file} as the manager does ({size} bytes, {digest}): pin the same module on both sides")
     return {"repo": str(Path(repo).resolve()), "version": tag[1:], "tag": tag, "commit": commit, "tagged": is_tagged,
             "file": file, "size": size, "sha256": digest}
-
-
-def fragment_names_missing(repo, commit, ref):
-    """changelog.d files at `ref` that `commit` does not have (by name)."""
-    return sorted(set(fragment_blobs(repo, ref)) - set(fragment_blobs(repo, commit)))
-
-
-def commits_missing(repo, commit, ref):
-    """Subjects of the commits on `ref` that `commit` does not have, merges aside."""
-    return [line for line in git(repo, "log", "--no-merges", "--format=%s", f"{commit}..{ref}").splitlines() if line]
 
 
 def latest_release(tags):
@@ -2075,7 +1791,6 @@ def emulator_version_problem(version, number, entries, minor_reason="", engine_v
     return ""
 
 
-COMPONENT_TABLE = (("manager", "管理器"), ("extras", "截图库"), ("ime", "宿主输入法"), ("kernelsu", "KernelSU 模块"))
 # Classic source repositories in the component table.
 AOSP_REPOS = ("external/qemu", "hardware/google/gfxstream", "external/crashpad")
 
@@ -2111,261 +1826,9 @@ def subject_lines(subjects, indent="      ", most=10):
     return [indent + s for s in subjects[:most]] + ([f"{indent}……还有 {len(subjects) - most} 个"] if len(subjects) > most else [])
 
 
-def component_table(own, version, number, entries, repository=None, aosp=(), main_ref="refs/remotes/upstream/main",
-                    minor_reason="", engine_version=None, major_reason=""):
-    """The component version table preflight prints, and why the versions break the rules ([] = they do not).
-    Each component: the version (tag) this package ships, the newest release of its repository, and what its main has
-    that the shipped commit does not (commits, up to 10 subjects, and changelog.d files); a component that ships an
-    older version while main has new commits is marked (chain-components.ps1 should have moved it to this version).
-    The emulator: exact built revisions against the previous release's build, or, for a repack, parked branch
-    changes to consider before deciding whether to rebuild. These rows are advisory.
-    It stops on a version that breaks the rules: the middle number (emulator_version_problem), a ModAVD v<version>
-    tag that already exists, a component older than its repository's newest release, a component still to be tagged
-    whose tag already exists."""
-    lines, stop = [], []
-    emulator = f"0.{number}.0" if type(number) is int else number
-    prev = entries[1] if len(entries) > 1 else None
-    if prev:
-        lines.append(f"  模拟器：构建 {emulator}，{'本版重编' if prev['build'] != number else '沿用'}（上一版 {prev['version']} 是 {prev['build']}）")
-    else:
-        lines.append(f"  模拟器：构建 {emulator}")
-    for a in aosp:
-        head = a.get("head")
-        label = f"本次构建 {head[:12]}" if head else a["branch"]
-        if not re.fullmatch(r"[0-9a-f]{40}", a["since"] or ""):
-            lines.append(f"      {a['repo']} {label}：查不了（上一版构建清单缺少有效提交）")
-            continue
-        try:
-            ahead = commits_missing(a["path"], a["since"], head or a["branch"])
-        except (RuntimeError, OSError) as e:
-            lines.append(f"      {a['repo']} {label}：查不了（{e}）")
-            continue
-        lines.append(f"      {a['repo']} {label} 比上一版（{a['since'][:12]}）多 {len(ahead)} 个提交"
-                     + ("  <<< 这一版没重编，要不要带由你定" if ahead and prev and prev["build"] == number else ""))
-        lines += subject_lines(ahead, "        ")
-    if engine_version and prev:
-        lines.append(f"  新引擎：成品按 {engine_version} 编，"
-                     f"{'本版重编' if engine_rebuilt_since(engine_version, prev['version']) else '沿用'}")
-    why = emulator_version_problem(version, number, entries, minor_reason, engine_version, major_reason)
-    if why:
-        stop.append(why)
-    if repository and ("v" + version) in release_tags(repository):
-        stop.append(f"ModAVD 已经有 tag v{version}：这一版发过了")
-    if launcher := (own or {}).get("launcher"):
-        lines.append(f"  应用列表桌面：{launcher['version']}（固定提交 {launcher['commit'][:12]}）")
-    if profile := (own or {}).get("kernelsu_next"):
-        lines.append(f"  新引擎 KernelSU：v{profile['version']}，{profile['kmi']}，"
-                     f"模块来自 {profile['files']['kernelsu.ko']['url']}")
-    for key, name in COMPONENT_TABLE:
-        part = (own or {}).get(key)
-        if key == "kernelsu" and (other := (own or {}).get("kernelsu_next_module")):
-            if not part or newest_ksu_tag(part["tag"], profile) == other["tag"]:
-                part = other
-        if not part:
-            lines.append(f"  {name}：包里没有")
-            continue
-        repo, commit = part["repo"], part["commit"]
-        pending = part.get("tagged") is False
-        new = pending or part["version"] == version
-        state = "本版新版本，还没打 tag" if pending else ("本版新版本" if new else "沿用上一版")
-        tags = release_tags(repo, component=key)
-        latest = latest_release(tags)
-        lines.append(f"  {name}：{part['tag']}（{commit[:12]}，{state}），仓库最新发布 {latest or '没有'}")
-        if pending and part["tag"] in tags:
-            stop.append(f"{name} 要新打的 {part['tag']} 已经有了（{tags[part['tag']][1][:12]}）")
-        if latest and COMPONENT_VERSION_RE.fullmatch(part["version"]) and not pending:
-            tag = part["tag"]
-            shipped_order = tags[tag][0] if tag in tags else checks.version_key(tag)
-            if tags[latest][0] > shipped_order:
-                stop.append(f"{name} 带的是 {tag}，比仓库最新发布的 {latest} 旧")
-        try:
-            git(repo, "rev-parse", "--verify", "--quiet", main_ref + "^{commit}")
-        except RuntimeError:
-            lines.append(f"      没有 {main_ref}，查不了 main（先 git -C {repo} fetch upstream）")
-            continue
-        subjects, fragments = commits_missing(repo, commit, main_ref), fragment_names_missing(repo, commit, main_ref)
-        lines[-1] += (f"；main 上包里没有的提交 {len(subjects)} 个、changelog.d {len(fragments)} 个"
-                      + ("  <<< main 有新提交，这一版却沿用旧版本" if subjects and not new else ""))
-        lines += subject_lines(subjects) + [f"      changelog.d/{f}" for f in fragments]
-    return lines, stop
-
-
 # ---------------------------------------------------------------- chain-components (ModAVD#341)
 # Each component the package ships: the GitHub repository and the file its version is written in.
 # ModAVDKernelSU writes none: its tag goes on main, and the manager's profile pins the module.
-CHAIN_COMPONENTS = (("manager", "ModAVDManager", MANAGER_VERSION_FILE), ("extras", "ModAVDExtras", EXTRAS_VERSION_FILE),
-                    ("ime", "ModAVDHostIME", "ime/AndroidManifest.xml"), ("kernelsu", "ModAVDKernelSU", None))
-
-
-def ime_version_code(version):
-    """Encode the package version as the host IME's numeric Android versionCode."""
-    major, minor, patch = checks.version_key("v" + version)
-    if minor >= 100 or patch >= 100:
-        raise ValueError(f"the host IME versionCode requires minor and patch below 100: {version}")
-    code = major * 10_000 + minor * 100 + patch
-    if code > 0x7fff_ffff:
-        raise ValueError(f"the host IME versionCode exceeds a signed 32-bit integer: {version}")
-    return code
-
-
-def sub_once(pattern, repl, text, what):
-    new, count = re.subn(pattern, repl, text)
-    if count != 1:
-        raise ValueError(f"{what}: expected exactly one match, found {count}")
-    return new
-
-
-def bump_version_text(component, text, version):
-    """`text` of the component's version file with this release's version written in: the manager's buildinfo.go,
-    ModAVDExtras' CMakeLists.txt, the host IME's AndroidManifest.xml (versionName and numeric versionCode)."""
-    checks.version_key("v" + version)
-    if component == "manager":
-        return sub_once(r'(?m)^((?:var|const)\s+Version\s*=\s*")[^"]+(")', rf"\g<1>{version}\g<2>", text, MANAGER_VERSION_FILE)
-    if component == "extras":
-        return sub_once(r"(?m)^(project\(ModAVDExtras VERSION )\d+\.\d+\.\d+", rf"\g<1>{version}", text, EXTRAS_VERSION_FILE)
-    if component == "ime":
-        text = sub_once(r'(android:versionCode=")[0-9]+(")', rf"\g<1>{ime_version_code(version)}\g<2>", text, "versionCode")
-        return sub_once(r'(android:versionName=")[^"]*(")', rf"\g<1>{version}\g<2>", text, "versionName")
-    raise ValueError(f"{component} writes no version")
-
-
-def bump_kernelsu_pin(text, tag, file, size, digest):
-    """The manager's internal/kernelsu/profile.go with the module of ModAVDKernelSU `tag` pinned (URL, size, SHA-256)."""
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or not re.fullmatch(r"[0-9A-Za-z._-]+\.ko", file) \
-            or not re.fullmatch(r"[0-9a-f]{64}", digest) or int(size) <= 0:
-        raise ValueError(f"not a module pin: {tag} {file} {size} {digest}")
-    url = f"https://github.com/{KERNELSU_REPO}/releases/download/{tag}/{file}"
-    text = sub_once(r'(?m)^(\s*OfficialLKMDownloadURL\s*=\s*")[^"]*(")', rf"\g<1>{url}\g<2>", text, "OfficialLKMDownloadURL")
-    text = sub_once(r"(?m)^(\s*OfficialLKMSize\s*=\s*)[0-9]+([ \t]*)$", rf"\g<1>{int(size)}\g<2>", text, "OfficialLKMSize")
-    return sub_once(r'(?m)^(\s*OfficialLKMSHA256\s*=\s*")[0-9a-f]{64}(")', rf"\g<1>{digest}\g<2>", text, "OfficialLKMSHA256")
-
-
-def chain_plan(repos, version, release_branch, main_ref="refs/remotes/upstream/main"):
-    """What chain-components.ps1 does for each component (ModAVD#341, maintainer 11-30: the release script moves the
-    versions itself). repos: {key: checkout}. A list in CHAIN_COMPONENTS order of dicts:
-      key, name, repo; since: its last release (by release_tags order; ModAVDKernelSU: the tag the manager's main
-      pins), since_commit; main: head of upstream/main; commits: subjects on main since then, merges aside;
-      action: reuse (no new commit: keeps its last release) / bump (new commits: release/<X>.<Y> gets this version) /
-      prepared (release/<X>.<Y> already says this version) / stop (why says why);
-      branch (bump, prepared): missing / at-main / behind (an ancestor of main, moved to main) / prepared;
-      ime_version_code (IME bump): numeric code for the version shown in the PowerShell plan;
-      kernelsu, kernelsu_next: (tag, file, size, sha256) for each target to change on the manager branch.
-    ModAVDKernelSU moves only to a module pinned in targets.json at main (lkm_* not null: verified on a device); new
-    commits without one keep the last module (why says so). When it moves, the manager moves too: its pin changes."""
-    plan = {}
-    for key, name, _ in CHAIN_COMPONENTS:
-        repo = repos.get(key)
-        item = {"key": key, "name": name, "repo": repo, "since": None, "since_commit": None, "main": None, "commits": [],
-                "action": "reuse", "branch": None, "why": "", "kernelsu": None}
-        plan[key] = item
-        if not repo:
-            item.update(action="stop", why="没有它的工作克隆（本机配置）")
-            continue
-        try:
-            item["main"] = git(repo, "rev-parse", "--verify", "--quiet", main_ref + "^{commit}")
-        except RuntimeError:
-            item.update(action="stop", why=f"没有 {main_ref}：先 git -C {repo} fetch upstream --tags")
-            continue
-        if key == "kernelsu":
-            pinned = kernelsu_pin(repos["manager"], main_ref) if repos.get("manager") else None
-            if not pinned:
-                item.update(action="stop", why="管理器 main 上没有 KernelSU 钉值，查不了上一版")
-                continue
-            profile = next_ksu_profile(repos["manager"], main_ref, optional=True)
-            item["since"] = newest_ksu_tag(pinned[0], profile)
-            try:
-                item["since_commit"] = git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/{item['since']}^{{commit}}")
-            except RuntimeError:
-                item.update(action="stop", why=f"没有管理器钉的 tag {item['since']}：先 git -C {repo} fetch upstream --tags")
-                continue
-        else:
-            tags = release_tags(repo, component=key)
-            item["since"] = latest_release(tags)
-            if item["since"]:
-                item["since_commit"] = tags[item["since"]][1]
-        if item["since_commit"]:
-            item["commits"] = commits_missing(repo, item["since_commit"], item["main"])
-        else:
-            item["commits"] = [s for s in git(repo, "log", "--no-merges", "--format=%s", item["main"]).splitlines() if s]
-        if not item["commits"]:
-            continue
-        if key == "kernelsu":
-            file = pinned[1]
-            pin = kernelsu_target_pin(repo, item["main"], file)
-            if profile:
-                next_file = f"{NEXT_KSU_TARGET}_kernelsu-v{profile['version']}_kernelsu.ko"
-                next_pin = kernelsu_target_pin(repo, item["main"], next_file, profile)
-                if next_pin:
-                    item["kernelsu_next"] = ("v" + version, next_file, *next_pin)
-            if not pin and not item.get("kernelsu_next"):
-                item["why"] = (f"main 有 {len(item['commits'])} 个新提交，但 targets.json 没钉 {file}（还没上机验证），"
-                               f"沿用 {item['since']}")
-                continue
-            if pin:
-                item["kernelsu"] = ("v" + version, file, *pin)
-        item["action"] = "bump"
-    ksu, mgr = plan["kernelsu"], plan["manager"]
-    if ksu["action"] == "bump" and mgr["action"] != "stop":
-        mgr["kernelsu"] = ksu["kernelsu"]
-        mgr["kernelsu_next"] = ksu.get("kernelsu_next")
-        if mgr["action"] == "reuse":
-            mgr.update(action="bump", why="KernelSU 模块换了，管理器的钉值跟着改")
-    patterns = {"manager": MANAGER_VERSION_RE, "extras": EXTRAS_VERSION_RE, "ime": IME_VERSION_NAME_RE}
-    for key, _, version_file in CHAIN_COMPONENTS:
-        item = plan[key]
-        if item["action"] != "bump" or key == "kernelsu":
-            continue
-        if key == "ime":
-            item["ime_version_code"] = ime_version_code(version)
-        repo = item["repo"]
-        try:
-            head = git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/upstream/{release_branch}^{{commit}}")
-        except RuntimeError:
-            item["branch"] = "missing"
-            continue
-        try:
-            found = re.findall(patterns[key], git(repo, "show", f"{head}:{version_file}"))
-        except RuntimeError:
-            found = []
-        if found == [version]:
-            if key == "manager" and item.get("kernelsu_next"):
-                current = next_ksu_profile(repo, head)
-                if next_ksu_pin(current) != item["kernelsu_next"]:
-                    item.update(action="stop", why=f"upstream/{release_branch} 的新引擎 KernelSU 钉值和本次冻结不符")
-                    continue
-            item.update(action="prepared", branch="prepared")
-        elif head == item["main"]:
-            item["branch"] = "at-main"
-        elif git(repo, "merge-base", head, item["main"]) == head:
-            item["branch"] = "behind"
-        else:
-            item.update(action="stop", branch="diverged",
-                        why=f"upstream/{release_branch} 有 main 上没有的提交，又不是这一版的版本号：人工处理")
-    return [plan[key] for key, _, _ in CHAIN_COMPONENTS]
-
-
-def chain_plan_command(args):
-    """`chain-plan --version V --release-branch B --manager-repo .. --extras-repo .. --ime-repo .. --kernelsu-repo ..
-    --output plan.json`: chain_plan as JSON for chain-components.ps1."""
-    checks.version_key("v" + args.version)
-    repos = {"manager": args.manager_repo, "extras": args.extras_repo, "ime": args.ime_repo, "kernelsu": args.kernelsu_repo}
-    plan = chain_plan(repos, args.version, args.release_branch)
-    Path(args.output).write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def chain_edit_command(args):
-    """`chain-edit --component manager|extras|ime --version V --sums <file>`: write the version into that file in place;
-    `chain-edit --component kernelsu-pin|kernelsu-next-pin --sums <profile.go> --kernelsu-pin <tag>,<file>,<size>,<sha256>`: the pin."""
-    path = Path(args.sums)
-    text = path.read_bytes().decode("utf-8")
-    if args.component in ("kernelsu-pin", "kernelsu-next-pin"):
-        tag, file, size, digest = args.kernelsu_pin.split(",")
-        bump = bump_next_ksu_pin if args.component == "kernelsu-next-pin" else bump_kernelsu_pin
-        new = bump(text, tag, file, int(size), digest)
-    else:
-        new = bump_version_text(args.component, text, args.version)
-    path.write_bytes(new.encode("utf-8"))
-    print(f"{path}: {args.component} -> {args.version or args.kernelsu_pin}")
 
 
 # Scripts each component repository carries as a byte-for-byte copy of ModAVD main's (its CI "Shared scripts are
@@ -2373,211 +1836,164 @@ def chain_edit_command(args):
 SHARED_SCRIPTS = ("scripts/privacy.py",)
 
 
-def chain_sync(modavd, worktree, ref="refs/remotes/upstream/main"):
-    """Copy SHARED_SCRIPTS from `ref` of the ModAVD checkout `modavd` into the component `worktree` where its copy (at
-    HEAD) is another blob; a script the component does not carry is left out. Returns the paths written."""
-    written = []
-    for rel in SHARED_SCRIPTS:
-        try:
-            have = git(worktree, "rev-parse", "--verify", "--quiet", f"HEAD:{rel}")
-        except RuntimeError:
-            continue
-        want = git(modavd, "rev-parse", "--verify", "--quiet", f"{ref}:{rel}")
-        if have != want:
-            data = subprocess.run(["git", "-C", str(modavd), "cat-file", "blob", want], capture_output=True, check=True).stdout
-            (Path(worktree) / rel).write_bytes(data)
-            written.append(rel)
-    return written
-
-
-def chain_sync_command(args):
-    """`chain-sync --repository <ModAVD checkout> --sums <component worktree>`: chain_sync against upstream/main."""
-    for rel in chain_sync(args.repository, args.sums):
-        print(f"{rel}: copied from ModAVD upstream/main")
-
-
-def component_notes(component, version, sums_text):
-    """The release page of a component repository (its release/<version>.md): it ships with the ModAVD release of the
-    same version, whose notes say what changed, so this only points there and lists the checksums."""
-    repo, zh, en = COMPONENT_REPOS[component]
-    checks.version_key("v" + version)
-    listed = parse_sums(sums_text, f"release/{version}.SHA256SUMS.txt")
-    url = f"https://github.com/{RELEASE_REPO}/releases/tag/v{version}"
-    rows = "\n".join(f"| `{name}` | `{digest}` |" for name, digest in sorted(listed.items()))
-    return (f"# {repo} v{version}\n\n"
-            f"{repo}（{zh}）{version}，随 [ModAVD {version}]({url}) 发布。这一版改了什么，见 ModAVD 的发布说明。\n\n"
-            f"{repo} ({en}) {version} ships with [ModAVD {version}]({url}); the ModAVD release notes say what changed.\n\n"
-            f"## 核对 / Checksums\n\n| 文件 / File | SHA-256 |\n| --- | --- |\n{rows}\n")
-
-
-def component_notes_command(args):
-    """`component-notes --component manager|extras|ime --version X.Y.Z --sums release/X.Y.Z.SHA256SUMS.txt
-    --notes-output release/X.Y.Z.md`, run in the component's release branch when its version is set."""
-    if args.component not in COMPONENT_REPOS:
-        raise ValueError(f"--component must be one of {', '.join(COMPONENT_REPOS)}")
-    if not (args.version and args.sums and args.notes_output):
-        raise ValueError("component-notes needs --version, --sums and --notes-output")
-    text = component_notes(args.component, args.version, Path(args.sums).read_text(encoding="utf-8-sig"))
-    Path(args.notes_output).write_text(text, encoding="utf-8", newline="\n")
-    print(f"{args.notes_output}: {COMPONENT_REPOS[args.component][0]} v{args.version}, {text.count(chr(10) + '| `')} files")
-
-
-def installer_release(apk, repo, upstream=INSTALLER_UPSTREAM):
-    """The pinned upstream InstallerX-Revived source for INSTALLER_APK: the checkout `repo` must carry the pinned tag
-    pointing at the pinned commit so sources() can archive its exact GPL-3.0 corresponding source."""
-    if not repo:
-        raise ValueError("--installer-apk needs the InstallerX-Revived checkout "
-                         "(release.ps1 -InstallerRepo, local configuration InstallerRepo)")
-    commit = tagged(repo, upstream["tag"])
-    if commit != upstream["commit"]:
-        raise ValueError(f"{repo}: tag {upstream['tag']} is at {commit[:12]}, expected {upstream['commit'][:12]}")
-    return {"repo": str(Path(repo).resolve()), "version": upstream["version"], "tag": upstream["tag"],
-            "commit": commit, "archive": f"InstallerX-Revived-{upstream['version']}-{commit[:12]}.tar.xz",
-            "asset": upstream["asset"], "url": upstream["url"]}
-
-
-def launcher_pin():
-    """The launcher has its own version sequence, independent of the emulator release branches."""
-    pin = load(LAUNCHER_PIN)
-    if (not isinstance(pin, dict) or set(pin) != {"commit", "version", "version_code"}
-            or not isinstance(pin["commit"], str) or not re.fullmatch(r"[0-9a-f]{40}", pin["commit"])
-            or not isinstance(pin["version"], str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", pin["version"])
-            or type(pin.get("version_code")) is not int or pin["version_code"] <= 0):
-        raise ValueError(f"Invalid ModAVDLauncher pin in {LAUNCHER_PIN}")
-    return {**pin, "filename": f"{LAUNCHER_PACKAGE}_{pin['version_code']}.apk"}
-
-
-def launcher_source(args):
-    """Match the signed file to both repositories. Only read committed source, even in a dirty checkout."""
-    repo = getattr(args, "launcher_repo", None)
-    if not repo:
-        raise ValueError("Give the ModAVDLauncher checkout with --launcher-repo (LauncherRepo)")
-    if not getattr(args, "apk", None):
-        raise ValueError("Give the signed desktop APK with --apk (LauncherApk)")
-    pin = launcher_pin()
-    commit, version, name = pin["commit"], pin["version"], pin["filename"]
-    apk = Path(args.apk)
-    if apk.name != name:
-        raise ValueError(f"Expected desktop APK {name}, got {apk.name}")
-    digest = sha(apk)
-    if read_sums(COMPONENT_SUMS).get("components/" + name) != digest:
-        raise ValueError(f"{name} differs from its pinned SHA-256 in {COMPONENT_SUMS.name}")
-    sums = f"release/{version}.SHA256SUMS.txt"
-    try:
-        manifest = ET.fromstring(git(repo, "show", f"{commit}:launcher/AndroidManifest.xml"))
-        listed = parse_sums(git(repo, "show", f"{commit}:{sums}"), sums)
-        git(repo, "cat-file", "-e", f"{commit}:launcher/src/com/modavd/applist/MainActivity.java")
-    except (RuntimeError, ET.ParseError) as e:
-        raise ValueError(f"Cannot read ModAVDLauncher {commit} from {repo}: {e}") from e
-    android = "{http://schemas.android.com/apk/res/android}"
-    if (manifest.get("package") != LAUNCHER_PACKAGE or manifest.get(android + "versionName") != version
-            or manifest.get(android + "versionCode") != str(pin["version_code"])):
-        raise ValueError(f"ModAVDLauncher {commit} manifest disagrees with {LAUNCHER_PIN.name}")
-    if listed != {name: digest}:
-        raise ValueError(f"{name} differs from ModAVDLauncher {commit}:{sums}")
-    return {**pin, "repo": str(Path(repo).resolve()), "sha256": digest, "size": apk.stat().st_size}
-
-
-def launcher_status(repo=None):
-    """The read-only desktop row of chain-components.ps1: the pinned version and commit (config/launcher.json), and how many
-    commits origin/main of the ModAVDLauncher checkout has past the pinned one. Never fetches; what cannot be read is said so
-    and never stops the chain (launcher_source is what stops it)."""
-    pin = launcher_pin()
-    line = f"应用列表桌面：固定 {pin['version']}（{pin['commit'][:12]}）"
-    if not repo or not Path(repo).is_dir():
-        return line + "；LauncherRepo 没有克隆"
-    try:
-        ahead = int(git(repo, "rev-list", "--count", f"{pin['commit']}..refs/remotes/origin/main"))
-    except (RuntimeError, ValueError):
-        return line + "；LauncherRepo 读不到 origin/main 或固定的提交（没 fetch？）"
-    return line + (f"；LauncherRepo 的 origin/main 比它多 {ahead} 个提交" if ahead else "；LauncherRepo 的 origin/main 没有更新的提交")
-
-
-def check_manager_launcher(manager, launcher):
-    """Reject a manager that cannot identify or upgrade the launcher in this package."""
-    root = git(manager["repo"], "show", f"{manager['commit']}:internal/root/root.go")
-    check_launcher_constants(root, manager["commit"], package=LAUNCHER_PACKAGE, filename=launcher["filename"],
-                             version=launcher["version"], version_code=launcher["version_code"], size=launcher["size"])
-
-
 def public_sources(args):
-    """What the package takes from the public repositories, checked: the manager ZIP against the checksums at its
-    tag, the IME APK against the tag that lists it, the extras DLL against the checksums of the ModAVDExtras version
-    extras_version reads, the InstallerX-Revived source checkout at its pinned tag when --installer-apk is shipped,
-    and package/ and bridge/ of the ModAVD release checkout unchanged since its HEAD. With --release-branch the
-    manager and the extras library may also be at the head of that branch of their repository, before their tags
-    exist (component_ref). assemble records the result in the snapshot, so every later step uses the same revisions."""
-    extras, shim = getattr(args, "extras_dll", None), getattr(args, "mumu_shim", None)
-    if shim and not extras:
-        raise ValueError("-MumuShim goes with -ExtrasDll: both come from the same ModAVDExtras release")
-    branch = getattr(args, "release_branch", None)
-    installer = getattr(args, "installer_apk", None)
-    own = {"manager": manager_release(args.manager, args.manager_repo, branch),
-           "ime": ime_release(args.ime_apk, args.ime_repo, branch) if getattr(args, "ime_apk", None) else None,
-           "extras": extras_release(extras, getattr(args, "extras_repo", None), branch, shim) if extras else None,
-           "installer": installer_release(installer, getattr(args, "installer_repo", None)) if installer else None}
-    ksu_repo = getattr(args, "kernelsu_repo", None)
-    own["kernelsu"] = kernelsu_release(own["manager"], ksu_repo)
+    records, assets, sources = component_inputs(args)
+    own = {}
+    for key in ("manager", "ime", "extras", "launcher", "bridge", "kernelsu"):
+        pin = records[key]
+        path, commit = sources[key]
+        own[key] = {"repo": str(path), "release_repo": pin["repo"], "commit": commit,
+                    "tag": pin["tag"], "tagged": True, "version": pin["tag"].removeprefix("v")}
+    manager = own["manager"]
+    manager["go"] = go_toolchain(git(manager["repo"], "show", f"{manager['commit']}:go.mod"))
+    with zipfile.ZipFile(next(iter(assets["manager"].values()))) as archive:
+        for name in MODAVD_FILES:
+            matches = [info for info in archive.infolist() if info.filename.casefold() == name.casefold()]
+            if len(matches) != 1 or matches[0].filename != name or matches[0].file_size <= 0:
+                raise ValueError(f"Manager release must contain one non-empty {name}")
+    filename, path = next(iter(assets["launcher"].items()))
+    launcher = own["launcher"]
+    launcher.update(filename=filename, version_code=pins.launcher_apk_code(launcher["version"], filename),
+                    size=path.stat().st_size, sha256=sha(path))
+    validate_tagged_apk(launcher, path, launcher["version_code"])
+    ime = own["ime"]
+    ime["version_code"] = pins.apk_code(ime["version"])
+    validate_tagged_apk(ime, assets["ime"]["modavd-ime.apk"], ime["version_code"])
+    own["extras"]["files"] = {rel: sha(assets["extras"][name]) for name, rel in pins.DIRECT["extras"].items()}
+
+    installer_pin = records["installerx"]
+    apk = next(path for name, path in assets["installerx"].items() if pins.INSTALLER_ASSET.fullmatch(name))
+    version = installer_pin["tag"].removeprefix("v")
+    source = next(path for name, path in assets["installerx"].items() if pins.INSTALLER_SOURCE.fullmatch(name))
+    if apk.name != f"InstallerX-Revived-online-{version}.apk":
+        raise ValueError(f"{installer_pin['repo']}: InstallerX APK name does not match the pinned tag")
+    own["installer"] = dict(repo=installer_pin["repo"], url=f"https://github.com/{installer_pin['repo']}",
+                            tag=installer_pin["tag"], version=version, asset=apk.name,
+                            version_code=pins.apk_manifest_version_code(apk),
+                            archive=source.name, archive_path=str(source))
+    community = own["community"] = community_release(next(iter(assets["community_nuxtui"].values())), verify_sums=False)
+    if (community["repo"], community["tag"]) != (records["community_nuxtui"]["repo"], records["community_nuxtui"]["tag"]):
+        raise ValueError("Community NuxtUI release layout does not match the pinned tag")
+    own["community_flutter"] = flutter_release(next(iter(assets["community_flutter"].values())),
+                                                records["community_flutter"]["tag"], verify_sums=False)
+    for key, part in (("community_nuxtui", own["community"]), ("community_flutter", own["community_flutter"])):
+        source, commit = sources[key]
+        part.update(source_checkout=str(source), source_commit=commit)
     if getattr(args, "next_engine", None):
-        manager = own["manager"]
         profile = next_ksu_profile(manager["repo"], manager["commit"])
         own["kernelsu_next"] = profile
-        if pin := next_ksu_pin(profile):
-            own["kernelsu_next_module"] = checked_ksu_release(manager, ksu_repo, pin, profile)
+        if module := next_ksu_pin(profile):
+            path, commit = sources["kernelsu_next_module"]
+            own["kernelsu_next_module"] = checked_ksu_release(manager, path, module, profile)
     elif getattr(args, "kernelsu_next_dir", None):
         raise ValueError("--kernelsu-next-dir requires --next-engine")
-    if getattr(args, "apk", None):
-        own["launcher"] = launcher_source(args)
-        check_manager_launcher(own["manager"], own["launcher"])
-    community = getattr(args, "community_manager", None)
-    own["community"] = community_release(community) if community else None
-    flutter = getattr(args, "community_flutter", None)
-    pin = getattr(args, "flutter_pin", None)
-    own["community_flutter"] = flutter_release(flutter, pin.split(":")[0] if pin else None) if flutter else None
-    if pin and (not flutter or flutter_pin(own["community_flutter"]) != pin):
-        raise ValueError("FlutterUI inputs changed after selection; rerun selection before packaging")
-    if installer:
-        mgr = own["manager"]
-        try:
-            git(mgr["repo"], "cat-file", "-e", f"{mgr['commit']}:{MANAGER_INSTALLER_FILE}")
-        except RuntimeError:
-            raise ValueError(f"ModAVDManager {mgr['tag']} ({mgr['commit'][:12]}) has no {MANAGER_INSTALLER_FILE}: "
-                             f"shipping components/{INSTALLER_APK} requires a ModAVDManager build that deploys it") from None
-    if getattr(args, "build", None) or getattr(args, "version", None):
-        check_component_versions(own, public_version(args))
+    if classic := classic_ksu_profile(manager["repo"], manager["commit"]):
+        path, commit = sources["kernelsu_classic"]
+        # The profile remains the runtime pin, independently of the packaging table's current KernelSU tag.
+        if custom_ksu_module(classic):
+            pin = tuple(classic[key] for key in ("tag", "asset", "size", "sha256"))
+            own["kernelsu_classic"] = checked_ksu_release(manager, path, pin)
+        else:
+            own["kernelsu_classic"] = {"repo": str(path), "version": classic["version"],
+                                      "tag": ksu_cache_pin(classic)["tag"], "commit": commit, "tagged": True,
+                                      "file": classic["asset"], "size": classic["size"], "sha256": classic["sha256"]}
+
     repo = release_repository(args.repository, getattr(args, "protect", None))
-    if changed(repo, "package", "bridge", "prefetch"):
-        raise ValueError(f"{repo}: uncommitted changes under package/, bridge/ or prefetch/; the package takes them from HEAD")
+    if changed(repo, "package"):
+        raise ValueError(f"{repo}: uncommitted changes under package/; the package takes it from HEAD")
     commit = git(repo, "rev-parse", "HEAD")
-    for rel in [*("package/" + n for n in PACKAGE_TOOLS), "bridge/nbshim/modavd_bridge.rc", "prefetch/src/prefetch.c"]:
-        try:
-            git(repo, "cat-file", "-e", f"{commit}:{rel}")
-        except RuntimeError:
-            raise ValueError(f"{repo}: no {rel} at HEAD {commit[:12]}") from None
+    for rel in ("package/" + n for n in PACKAGE_TOOLS):
+        git(repo, "cat-file", "-e", f"{commit}:{rel}")
     own["modavd"] = {"repo": str(repo), "commit": commit}
-    select_next_bridge(args, own)
+    if getattr(args, "next_engine", None) and not getattr(args, "no_next_bridge", False):
+        own["bridge_next"] = {
+            Path(rel).name: {"size": assets["bridge"][name].stat().st_size, "sha256": sha(assets["bridge"][name])}
+            for name, rel in pins.DIRECT["bridge"].items() if rel.startswith(NEXT_BRIDGE_DIR + "/")
+        }
     return own
 
 
+def validate_tagged_apk(record, apk, version_code):
+    # The tagged source manifest may intentionally retain a development version.
+    version_name, actual_code = pins.apk_manifest_version(apk)
+    if version_name != record["version"] or actual_code != version_code:
+        raise ValueError(f"{record['release_repo']} {record['tag']}: APK version metadata differs from the tag "
+                         f"or expected version code (got {version_name!r}/{actual_code}, "
+                         f"expected {record['version']!r}/{version_code})")
+
+
+def component_inputs(args):
+    if getattr(args, "_component_inputs", None) is not None:
+        return args._component_inputs
+    root, offline = pins.input_root(args)
+    records = pins.component_resolution(args, getattr(args, "version", None))["components"]
+    assets, sources = {}, {}
+    for name in ("manager", "extras", "ime", "launcher", "bridge", "kernelsu", "community_nuxtui", "community_flutter", "installerx"):
+        sources[name] = pins.source_checkout(root, name, records[name], offline=offline)
+
+    manager, commit = sources["manager"]
+    if classic := classic_ksu_profile(manager, commit):
+        if not custom_ksu_module(classic):
+            verify_classic_stock_module(args, classic)
+        sources["kernelsu_classic"] = pins.source_checkout(root, "kernelsu", ksu_cache_pin(classic), offline=offline)
+    if getattr(args, "next_engine", None):
+        profile = next_ksu_profile(manager, commit)
+        if module := next_ksu_pin(profile):
+            tag, asset, *_ = module
+            sources["kernelsu_next_module"] = pins.source_checkout(
+                root, "kernelsu", {"repo": KERNELSU_REPO, "tag": tag}, offline=offline)
+    # Validate that the selected KernelSU component release exists, with all declared module assets.
+    ksu_repo, ksu_commit = sources["kernelsu"]
+    targets = json.loads(git(ksu_repo, "show", f"{ksu_commit}:targets.json"))["targets"]
+    ksu_assets = tuple(f"{t['id']}_kernelsu-{t['ksu_version']}_kernelsu.ko"
+                       for t in targets if t.get("lkm_sha256") and t.get("lkm_size"))
+    for name, pin in records.items():
+        required = ()
+        if name == "kernelsu":
+            required = ksu_assets
+        elif name == "bridge" and not getattr(args, "_fetch_all_components", False):
+            has_next = bool(getattr(args, "next_engine", None)) and not getattr(args, "no_next_bridge", False)
+            has_classic = not getattr(args, "next_only", False)
+            required = tuple(asset for asset, path in pins.DIRECT["bridge"].items()
+                             if (asset == "modavd-prefetch" or (f"/{ENGINE_NEXT}/" in path and has_next) or
+                                 (f"/{ENGINE_NEXT}/" not in path and has_classic)))
+        assets[name] = pins.ensure_assets(root, name, pin, offline=offline, dynamic=required)
+    args._component_inputs = records, assets, sources
+    return args._component_inputs
+
+
+def fetch_components(args):
+    args._fetch_all_components = True
+    _, _, sources = component_inputs(args)
+    if getattr(args, "next_engine", None):
+        repo, commit = sources["manager"]
+        for record in next_ksu_profile(repo, commit)["files"].values():
+            ksu_input(args, record)
+    print("Resolved component attachments and exact tagged sources are available")
+
+
 def describe_sources(own):
-    def at(part):
-        return part["tag"] if part.get("tagged", True) else f"{part['tag']} (NOT TAGGED YET: release branch head {part['commit'][:12]})"
-    ime = f", ModAVDHostIME {at(own['ime'])}" if own["ime"] else ""
-    launcher = (f", ModAVDLauncher {own['launcher']['version']} ({own['launcher']['commit'][:12]})"
-                if own.get("launcher") else "")
-    extras = (f", ModAVDExtras {at(own['extras'])}{' (with the MuMu shell)' if MUMU_SHIM in own['extras'].get('files', {}) else ''}"
-              if own.get("extras") else "")
-    installer = (f", InstallerX-Revived {own['installer']['version']} ({own['installer']['commit'][:12]})"
-                 if own.get("installer") else "")
-    kernelsu = f", ModAVDKernelSU {at(own['kernelsu'])} ({own['kernelsu']['file']})" if own.get("kernelsu") else ""
+    fields = [f"{key} {part['tag']}" for key, part in own.items()
+              if key not in {"kernelsu_next", "kernelsu_classic", "kernelsu_next_module", "bridge_next", "modavd"}
+              and part and "tag" in part]
     if profile := own.get("kernelsu_next"):
-        kernelsu += f", bundled KernelSU v{profile['version']} ({profile['kmi']}, {profile['files']['kernelsu.ko']['url']})"
-    community = (f", community manager {own['community']['repo']} {own['community']['tag']} "
-                 f"({own['community']['file']} {own['community']['sha256']})" if own.get("community") else "")
-    if f := own.get("community_flutter"):
-        community += f", {f['repo']} {f['tag']} ({f['zip']} {f['zip_sha256']})"
-    return (f"ModAVDManager {at(own['manager'])} (Go {own['manager']['go']}){ime}{launcher}{extras}{installer}{kernelsu}{community}, "
-            f"ModAVD package/, bridge/ and prefetch/ at {own['modavd']['commit'][:12]}")
+        fields.append(f"bundled KernelSU v{profile['version']} ({profile['kmi']})")
+    fields.append(f"ModAVD package/ at {own['modavd']['commit'][:12]}")
+    return ", ".join(fields)
+
+
+def enforce_package_version(args, version, number, entries, engine, aosp):
+    # Product version policy is independent of the selected component upgrades.
+    if problem := emulator_version_problem(
+            version, number, entries, getattr(args, "minor_reason", ""), engine["version"] if engine else None,
+            getattr(args, "major_reason", "")):
+        raise ValueError(problem)
+    if "v" + version in release_tags(args.repository):
+        raise ValueError(f"ModAVD 已经有 tag v{version}：这一版发过了")
+    for group in aosp:
+        head, since = group["head"], group["since"]
+        if head and since:
+            print(f"AOSP {group['repo']}: {head[:12]} (baseline {since[:12]})")
 
 
 def check_agpl(package):
@@ -2619,7 +2035,6 @@ def check_gpl(package):
         raise ValueError(f"{path} is not the GPL-3.0 full text: SHA-256 with LF line endings is {got}, expected {expected}")
 
 
-PAYLOAD_SUMS = HERE.parent / "gate" / "payload.SHA256SUMS.txt"
 # The reviewed SDK packaging policy: sdk-inventory.csv is the base file set (every file required);
 # sdk-inventory-optional.csv adds named groups that are either complete or absent. A package without
 # the new engine and without the window program has exactly the base set.
@@ -2669,26 +2084,6 @@ WINDOW_PROGRAM = "fishtank.exe"
 PATCH_SERIES = REPO / "patches/series.json"
 
 
-def check_payload(emulator, sums=None):
-    """The execution bridge and the launch prefetch program are not AOSP build outputs: stage-payload.ps1 puts them
-    into the SDK tree against tools/gate/payload.SHA256SUMS.txt. A reused SDK tree can still hold an older file under
-    the same name, and the inventory only compares names, so check the actual files against this commit's pins."""
-    lines = [l for l in Path(sums or PAYLOAD_SUMS).read_text(encoding="utf-8-sig").splitlines() if l.strip()]
-    if not lines:
-        raise ValueError(f"{sums or PAYLOAD_SUMS} pins nothing")
-    for line in lines:
-        m = re.fullmatch(r"([0-9a-f]{64}) [ *](\S+)", line.strip())
-        if not m:
-            raise ValueError(f"Bad line in {sums or PAYLOAD_SUMS}: {line!r}")
-        path = Path(emulator) / safe_rel(m.group(2))
-        if not path.is_file():
-            raise FileNotFoundError(f"{path} is missing: run tools/gate/stage-payload.ps1 -Sdk <SDK root>")
-        got = sha(path)
-        if got != m.group(1):
-            raise ValueError(f"{path} is not the pinned payload: SHA-256 {got}, expected {m.group(1)}; "
-                             "run tools/gate/stage-payload.ps1 -Sdk <SDK root> again")
-
-
 def inventory_policy(rows, optional_rows=()):
     """The SDK file set as the reviewed policy: base files (all required) and named optional groups
     (each either complete or absent)."""
@@ -2736,11 +2131,14 @@ def read_inventory(path=SDK_INVENTORY, optional_path=SDK_INVENTORY_OPTIONAL):
     return base, groups, {r["文件"]: r for r in rows + optional}
 
 
-def next_series(path=PATCH_SERIES):
+def next_series(path=None):
     """The new engine's planned groups in this checkout's patches/series.json (dir next/...), as
     {dir, repo, base, patches, tree}. Its build manifest has to agree with these."""
     path = Path(PATCH_SERIES if path is None else path)
-    data = load(path)
+    return next_series_rows(load(path), path)
+
+
+def next_series_rows(data, path):
     if not isinstance(data, list):
         raise ValueError(f"{path}: patch series must be a list")
     rows = []
@@ -2818,7 +2216,11 @@ def next_baseline(info):
     raise ValueError("new engine manifest: no next/goldfish/<baseline> patch group")
 
 
-def check_next_series(groups, series_path=None):
+class NextSeriesMismatch(ValueError):
+    """The build recorded different patch groups from the current registration."""
+
+
+def check_next_series(groups, series_path=None, *, planned=None):
     """The new engine manifest's groups must be this checkout's planned next/ series: every group replayed,
     and directory, repository, base, patch count and tree after replay equal (as a set). Returns the groups as
     recorded in the manifests. Used by the package itself and by the release chain before it reuses an old
@@ -2831,12 +2233,12 @@ def check_next_series(groups, series_path=None):
             raise ValueError(f"new engine manifest: group {g.get('dir')!r} was not replayed "
                              "(replayed is not true): its patches are not in the artifact")
         series.append({k: g[k] for k in ("repo", "dir", "base", "patches", "tree", "head") if k in g})
-    planned = next_series(series_path)
+    planned = next_series(series_path) if planned is None else planned
     # A build's replay commits need not have the same committer or timestamp as the exported series.
     built_rows = [{k: v for k, v in g.items() if k != "head"} for g in series]
     if (any(type(g.get("patches")) is not int for g in built_rows)
             or sorted(built_rows, key=lambda g: str(g.get("dir"))) != sorted(planned, key=lambda g: g["dir"])):
-        raise ValueError("new engine manifest: its patch series does not match this repository's "
+        raise NextSeriesMismatch("new engine manifest: its patch series does not match this repository's "
                          "patches/series.json next/ groups: "
                          f"built {built_rows}, planned {planned}: the artifact was not built from the current patch series")
     # Legacy goldfish-only manifests can omit head. Never invent a build commit from series.json.
@@ -2915,7 +2317,8 @@ def load_next_build_manifest(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
 
 
-def next_engine_info(archive, manifest_path, version, series_path=None, base_md=None):
+def next_engine_info(archive, manifest_path, version, series_path=None, base_md=None, *,
+                     repository=None, require_rebuilt=False):
     """Check the new engine's built ZIP against its build manifest, the marker inside it and this
     checkout's planned next/ patch series, and return the metadata the package manifests record.
     The marker version may be older than the package's when this release reuses the engine built for an
@@ -2977,6 +2380,8 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
         if marker_key > package_key:
             raise ValueError(f"new engine marker version {marker_version} is newer than this package's {version}: "
                              "an engine cannot be built for a later release than the one shipping it")
+        if require_rebuilt and marker_key < package_key:
+            raise ValueError(f"--require-rebuilt-engine: Next {marker_version} was not rebuilt for {version}")
         # Reuse requires a published row. A rerun of the original release must match its row too.
         if base_md is None and series_path:
             base_md = Path(series_path).parent / "BASE.md"
@@ -3009,15 +2414,20 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
                 got = hashlib.file_digest(f, "sha256").hexdigest()
             if got != want:
                 raise ValueError(f"new engine {rel}: SHA-256 {got} differs from the marker's {want}")
+    reuse = None
     try:
         series = check_next_series(manifest.get("groups"), series_path)
-    except ValueError as exc:
-        if marker_key < package_key:
+    except NextSeriesMismatch as exc:
+        if marker_key == package_key:
+            raise
+        if not repository:
             raise ValueError(f"{exc}：补丁系列变了，要重编 / the patch series changed, so the old engine cannot be "
                              f"reused: rebuild it for {version}") from None
-        raise
+        reuse, series = historical_next_sources(Path(repository), version, marker_version, digest, manifest.get("groups"))
     info = {"version": marker_version, "base_commit": base_commit, "series": series, "upstream": upstream,
             "artifact": {"name": artifact.get("name"), "size": size, "sha256": digest}}
+    if reuse:
+        info["reuse"] = {key: reuse[key] for key in ("tag", "commit")}
     if "thirdPartyInputs" in manifest:
         info["thirdPartyInputs"] = manifest["thirdPartyInputs"]
     goldfish = next(g for g in series if g["repo"] == NEXT_PATCH_REPOS["goldfish"])
@@ -3029,32 +2439,164 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
     return info
 
 
+
+def historic_json(repo, commit, file):
+    return json.loads(run("git", "-C", repo, "--no-optional-locks", "show", f"{commit}:{file}").decode("utf-8-sig"))
+
+
+def historical_next_sources(repo, version, built, digest, groups):
+    """Select a complete published artifact match by release tag, never by a newer working-tree file."""
+    low, high = checks.version_key("v" + built), checks.version_key("v" + version)
+    # Later repacks can share this commit without publishing their own source tags.
+    tags = sorted(release_tags(repo).items(), key=lambda item: item[1][0])
+    for tag, (key, commit) in tags:
+        if not low <= key < high:
+            continue
+        # A release that reused these bytes did not publish new source tags.
+        reused_record = "release/" + tag.removeprefix("v") + ".engine-sources.json"
+        if (HISTORY and (HISTORY / tag / Path(reused_record).name).is_file()
+                or git(repo, "ls-tree", commit, "--", reused_record)):
+            continue
+        try:
+            base = git(repo, "show", f"{commit}:patches/BASE.md")
+            row = next_engine_row(base, built)
+            if not row or row[2] != digest:
+                continue
+            records = historic_json(repo, commit, "patches/series.json")
+            validated = check_next_series(groups, planned=next_series_rows(records, commit))
+        except (RuntimeError, ValueError):
+            continue
+        if not any(group["repo"] == NEXT_PATCH_REPOS["qemu"] for group in validated):
+            raise ValueError(f"{tag}: reused Next source needs the published QEMU patch group")
+        return {"tag": tag, "commit": commit}, validated
+    raise ValueError(f"Next {built}: no earlier released tag records this exact artifact and all its patch groups; "
+                     f"fetch the official release history or rebuild for {version}")
+
+
+def historical_patch_files(repo, commit, record):
+    """Old mailboxes, byte for byte from the pinned release commit, including mode/count checks."""
+    directory = "patches/" + safe_rel(record["dir"])
+    entries = git(repo, "ls-tree", "-z", f"{commit}:{directory}").split("\0")
+    result = {}
+    for entry in entries:
+        header, _, name = entry.partition("\t")
+        if not name.endswith(".patch"):
+            continue
+        blob = header.split()[-1]
+        result[f"{directory}/{name}"] = run("git", "-C", repo, "--no-optional-locks", "cat-file", "blob", blob)
+    if len(result) != record["count"]:
+        raise ValueError(f"{commit}:{directory}: expected {record['count']} patches, found {len(result)}")
+    return dict(sorted(result.items()))
+
+
+def published_engine_selection(engine, repo):
+    """Read the exact groups from the commit already selected at preflight."""
+    records = historic_json(repo, engine["reuse"]["commit"], "patches/series.json")
+    return [r for r in records if r["dir"].startswith("next/")]
+
+
+def reused_engine_registration(out, repo):
+    data = load(out / "snapshot.json")
+    if not (engine := data.get("engine_next")) or not engine.get("reuse"):
+        return None
+    records = published_engine_selection(engine, repo)
+    return {"build": engine["version"], "artifact_sha256": engine["artifact"]["sha256"],
+            **engine["reuse"], "series": records}
+
+
+def archive_reused_engine_sources(out, dest, repo):
+    registration = reused_engine_registration(out, repo)
+    if registration is None:
+        return
+    path = dest / "engine-sources.json"
+    path.write_text(json.dumps(registration, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    payload = {}
+    for record in registration["series"]:
+        payload.update(historical_patch_files(repo, registration["commit"], record))
+    payload["patches/series.json"] = (json.dumps(registration["series"], ensure_ascii=False, indent=2) + "\n").encode()
+    archive = dest / "reused-next-patches.zip"
+    with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as z:
+        for name, blob in sorted(payload.items()):
+            # Fixed member timestamps/mode, including on Windows.
+            entry = zipfile.ZipInfo(name)
+            entry.external_attr = 0o100644 << 16
+            z.writestr(entry, blob, compress_type=zipfile.ZIP_DEFLATED)
+    print(f"Reused Next source registration {registration['tag']}: "
+          + ", ".join(f"{r['dir']} = {r['count']} patches" for r in registration["series"]))
+    return {"file": archive.name, "action": "reused", "sha256": sha(archive)}
+
+
+def deferred_patch_context(repo, omitted, explicit=()):
+    """Associate each missing mailbox with its addition commit, fragments, and fixed issues."""
+    manual = {value.split(":", 1)[1] for value in explicit if value.startswith("ModAVD:")}
+    fragments = fragment_blobs(repo, "HEAD")
+    result = []
+    for path, patch in sorted(omitted.items()):
+        commit = git(repo, "log", "-1", "--diff-filter=A", "--format=%H", "HEAD", "--", path)
+        subject = git(repo, "show", "-s", "--format=%s", commit)
+        message = git(repo, "show", "-s", "--format=%B", commit)
+        paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames",
+                    "--diff-filter=A", "-r", "-z", commit).split("\0")
+        added = {p.removeprefix("changelog.d/") for p in paths
+                 if p.startswith("changelog.d/") and p != "changelog.d/README.md"}
+        unresolved = added - fragments.keys() - manual
+        if unresolved:
+            required = ", ".join(f"-Hold ModAVD:{name}" for name in sorted(unresolved))
+            raise ValueError(f"不能确定沿用成品未带补丁 {path} 的更新说明；核对后显式指定 {required} / "
+                             "Confirm the named deferred fragments with -Hold")
+        notes = added & fragments.keys()
+        # Match repository-qualified issue refs in both the patch mail and its introducing merge message.
+        refs = {int(n) for n in re.findall(r"(?i)\bModAVD/ModAVD#([1-9][0-9]*)\b",
+                                          message + "\n" + patch.decode("utf-8", "replace").split("\n---", 1)[0])}
+        pr = PR_SUFFIX.search(subject)
+        result.append({"path": path, "pr": int(pr[1]) if pr else None, "issues": sorted(refs), "fragments": sorted(notes)})
+    return result
+
+
+def omitted_by_reuse(repo, commit, prior_records, current_records):
+    old = {}
+    for record in prior_records:
+        old.setdefault(record["repo"], set()).update(patch_identity(blob)
+            for blob in historical_patch_files(repo, commit, record).values())
+    head = git(repo, "rev-parse", "HEAD")
+    return {name: blob for record in current_records
+            for name, blob in historical_patch_files(repo, head, record).items()
+            if patch_identity(blob) not in old.get(record["repo"], ())}
+
+
+def next_reuse_plan(args):
+    """Machine-readable pre-changelog plan from the real Next ZIP."""
+    repo = Path(args.repository)
+    current = load(repo / "patches/series.json")
+    engine = next_engine_info(args.next_engine, args.next_engine_manifest, args.version,
+                              repo / "patches/series.json", repository=repo,
+                              require_rebuilt=args.require_rebuilt_engine)
+    plan = {}
+    if "reuse" in engine:
+        records = published_engine_selection(engine, repo)
+        omitted = omitted_by_reuse(repo, engine["reuse"]["commit"], records,
+                                   [r for r in current if r["dir"].startswith("next/")])
+        plan = dict(version=engine["version"], **engine["reuse"],
+                    omitted=deferred_patch_context(repo, omitted, args.hold))
+    print(json.dumps(plan, ensure_ascii=False))
+
+
 def next_engine_series(args):
-    """Check the series and patched dependencies' upstream bases without opening the ZIP. A matching fingerprint
-    alone is not enough for the release chain to reuse a package."""
-    if not args.next_engine_manifest:
-        raise ValueError("--next-engine-manifest is needed")
-    manifest = load(args.next_engine_manifest)
-    if not isinstance(manifest, dict):
-        raise ValueError(f"{args.next_engine_manifest}: not a JSON object")
-    schema = manifest.get("schema")
-    if schema != 2:
-        raise ValueError(f"new engine manifest: schema {schema!r} is not 2: rebuild it with the current build-next.ps1"
-                         "（用现在的 build-next.ps1 重新出一份）")
-    series = check_next_series(manifest.get("groups"),
-                               Path(args.repository) / "patches/series.json" if args.repository else None)
-    patched = {g["repo"] for g in series}
-    components = [name for name in NEXT_UPSTREAM_REQUIRED if NEXT_PATCH_REPOS[name] in patched]
-    if components:
-        info = {"series": series, "upstream": next_upstream_commits(manifest.get("upstream"))}
-        for name in components:
-            next_component_base(info, name)
+    """Recheck the artifact and its source series before accepting a cached package."""
+    if not (args.next_engine and args.next_engine_manifest and args.version and args.repository):
+        raise ValueError("next-engine-series needs --next-engine, --next-engine-manifest, --version and --repository")
+    repo = Path(args.repository)
+    next_engine_info(args.next_engine, args.next_engine_manifest, args.version,
+                     repo / "patches/series.json", repository=repo,
+                     require_rebuilt=getattr(args, "require_rebuilt_engine", False))
 
 
-def place_next_engine(archive, manifest_path, version, emulator, series_path=None):
+def place_next_engine(archive, manifest_path, version, emulator, series_path=None, *, repository=None,
+                      require_rebuilt=False):
     """Validate the new engine and extract the ZIP's emulator/ layer into <emulator>/engine-next,
     all of it or none of it. Returns the metadata next_engine_info recorded."""
-    info = next_engine_info(archive, manifest_path, version, series_path)
+    info = next_engine_info(archive, manifest_path, version, series_path, repository=repository,
+                            require_rebuilt=require_rebuilt)
     target = Path(emulator) / ENGINE_NEXT
     if target.exists():
         raise ValueError(f"{target} already exists")
@@ -3122,17 +2664,19 @@ WINDOW_QT_MODULES = ("qtbase", "qtdeclarative", "qtimageformats", "qtpositioning
 
 def window_registration(baseline, version, source):
     """Verify the claimed release and checkout before trusting the official Qt baseline."""
-    base = REPO / "patches/BASE.md"
+    # The patch groups and window manifest belong to the same content checkout.
+    patches = WINDOW_MANIFEST.parents[1] / "patches"
+    base = patches / "BASE.md"
     lock, records = window_source.read_lock(WINDOW_SOURCE_LOCK.read_bytes(), WINDOW_MANIFEST.read_bytes(),
                                            version, base.read_text(encoding="utf-8"))
-    series = load(REPO / "patches/series.json")
+    series = load(patches / "series.json")
     window_source.check_reused_groups(records, series, version)
     for path in window_source.PATCH_ROOTS:
         record = records[path]
         group = record["patch_group"]
         matched = [entry for entry in series if entry["dir"] == group]
         if (len(matched) != 1 or matched[0].get("repo") != path or matched[0].get("tree") != record["tree"]
-                or not (REPO / "patches" / group).is_dir()):
+                or not (patches / group).is_dir()):
             raise ValueError(f"Independent window patch/source registration differs: {path} ({group}); "
                              f"see {window_source.LOCK_GUIDE}")
     if not baseline:
@@ -3314,14 +2858,18 @@ def next_only_notices(dest):
 
 
 def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, series_path=None,
-             inventory=SDK_INVENTORY, optional_inventory=SDK_INVENTORY_OPTIONAL, payload_sums=PAYLOAD_SUMS, *, window_input=None,
-             window_registration=None):
+             inventory=SDK_INVENTORY, optional_inventory=SDK_INVENTORY_OPTIONAL, *, window_input=None,
+             window_registration=None, repository=None, require_rebuilt=False):
     """Check the classic engine against the reviewed inventory (base + optional groups), copy what
     ships to <dest>/sdk/emulator, then add the optional new engine from its ZIP. Returns
     (excluded files, metadata for the manifests); a group is either complete or not there at all."""
     sdk, dest = Path(sdk), Path(dest)
     base, groups, rows = read_inventory(inventory, optional_inventory)
-    actual = {p.relative_to(sdk).as_posix() for p in sdk.rglob("*") if p.is_file()}
+    managed_payload = {rel.removeprefix("sdk/emulator/") for rel in pins.DIRECT["bridge"].values()
+                       if rel.startswith("sdk/emulator/resources/")}
+    # Ignore bundled copies in older SDKs; their published bytes now come only from the bridge pin.
+    base -= managed_payload
+    actual = {p.relative_to(sdk).as_posix() for p in sdk.rglob("*") if p.is_file()} - managed_payload
     independent = groups.pop("standalone-window", set())
     check_inventory(actual, base, groups)
     if window_input:
@@ -3331,7 +2879,6 @@ def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, se
             raise ValueError("Independent window needs the Next ZIP and manifest")
         if independent != {"window/" + rel for rel in checks.WINDOW_REQUIRED}:
             raise ValueError("Independent window inventory disagrees with the required runtime")
-    check_payload(sdk, payload_sums)
     removed, meta = [], {}
     for rel in sorted(actual):
         row = rows[rel]
@@ -3345,7 +2892,8 @@ def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, se
         raise ValueError("--next-engine and --next-engine-manifest go together")
     if next_engine:
         meta["engine_next"] = place_next_engine(next_engine, next_engine_manifest, version,
-                                               dest / "sdk/emulator", series_path)
+                                               dest / "sdk/emulator", series_path, repository=repository,
+                                               require_rebuilt=require_rebuilt)
     if window_input:
         meta["window"], meta["window_runtime"] = place_window_archive(
             *window_input, version, dest / "sdk/emulator", registration=window_registration)
@@ -3373,11 +2921,7 @@ def inspect_published_zip(stream, filename):
 
 
 def copy_next_shared(args, emulator=None):
-    """Select the reviewed shared disk runtime and independently pin the current ModAVD prefetch payload."""
-    prefetch = Path(args.prefetch)
-    expected_prefetch = read_sums(PAYLOAD_SUMS)[checks.NEXT_SHARED_PREFETCH]
-    if not prefetch.is_file() or prefetch.stat().st_size <= 0 or sha(prefetch) != expected_prefetch:
-        raise ValueError("Next-only: modavd-prefetch differs from the current reviewed payload pin")
+    """Copy the shared disk tool and DLLs without importing any Classic or old payload files."""
     with Path(args.next_shared_sources).open("rb") as stream, inspect_published_zip(stream, NEXT_SHARED_SOURCES):
         pass
     with Path(args.next_shared_runtime).open("rb") as stream, inspect_published_zip(stream, NEXT_SHARED_ZIP) as z:
@@ -3402,11 +2946,6 @@ def copy_next_shared(args, emulator=None):
                     digest = sha(dest)
             if digest != expected.get("sha256"):
                 raise ValueError(f"Next-only: {member} differs from the donor's manifest")
-    if emulator is not None:
-        dest = emulator / checks.NEXT_SHARED_PREFETCH
-        copy(prefetch, dest)
-        if sha(dest) != expected_prefetch:
-            raise ValueError("Next-only: staged prefetch differs from the reviewed pin")
 
 
 def next_only_source_registration(args, version=None):
@@ -3420,7 +2959,7 @@ def next_only_source_registration(args, version=None):
     source = getattr(args, "window_source", None)
     if not source or not Path(source).is_dir():
         raise ValueError("--next-only needs the retained independent window checkout (--window-source)")
-    required = ("next_shared_runtime", "next_shared_sources", "prefetch", "next_engine",
+    required = ("next_shared_runtime", "next_shared_sources", "next_engine",
                 "next_engine_manifest", "window_archive", "window_manifest")
     for key in required:
         value = getattr(args, key, None)
@@ -3511,8 +3050,12 @@ def place_next_only_sdk(args, dest, version, registration, data):
     emulator = Path(dest) / "sdk/emulator"
     emulator.mkdir(parents=True)
     copy_next_shared(args, emulator)
+    _, assets, _ = component_inputs(args)
+    copy(assets["bridge"]["modavd-prefetch"], emulator / checks.NEXT_SHARED_PREFETCH)
     series = Path(args.repository) / "patches/series.json"
-    engine = place_next_engine(args.next_engine, args.next_engine_manifest, version, emulator, series)
+    engine = place_next_engine(args.next_engine, args.next_engine_manifest, version, emulator, series,
+                               repository=args.repository,
+                               require_rebuilt=getattr(args, "require_rebuilt_engine", False))
     window, runtime = place_window_archive(args.window_archive, args.window_manifest, version, emulator,
                                            registration=registration)
     entries = {checks.SDK_EMULATOR + p.relative_to(emulator).as_posix(): {"size": p.stat().st_size}
@@ -3549,7 +3092,7 @@ def check_ksu_licenses(files):
 def ksu_sources(profile):
     source = f"https://github.com/tiann/KernelSU/tree/v{profile['version']}"
     ko = profile["files"]["kernelsu.ko"]
-    if ko["repo"] == KERNELSU_REPO:
+    if custom_ksu_module(ko):
         fork = f"https://github.com/{KERNELSU_REPO}/tree/{ko['tag']}"
         return source, f"Module build and targets.json: {fork}\nPatches: {fork}/patches"
     return source, f"Unmodified upstream module: {ko['url']}"
@@ -3593,70 +3136,39 @@ def check_ksu_file(path, record):
         raise ValueError(f"KernelSU: {path} SHA-256 differs (expected {record['sha256']})")
 
 
-def ksu_input(args, record):
-    local = getattr(args, "kernelsu_next_dir", None)
+def ksu_input(args, record, *, allow_next_dir=True):
+    local = getattr(args, "kernelsu_next_dir", None) if allow_next_dir else None
     if local:
-        path = Path(local) / record["name"]
+        path = pins.check_path(Path(local) / record["name"])
     else:
-        path = Path(args.output).parent / "kernelsu-next-cache" / record["sha256"] / record["name"]
-        no_links(path)
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
-                    staged = Path(tmp) / path.name
-                    with urllib.request.urlopen(record["url"], timeout=60) as response:
-                        staged.write_bytes(response.read(record["size"] + 1))
-                    check_ksu_file(staged, record)
-                    staged.replace(path)
-            except (OSError, http.client.HTTPException) as exc:
-                raise RuntimeError(f"KernelSU: cannot download {path.name} from {record['url']}: {exc}. "
-                                   "For an unpublished release use -KernelsuNextDir") from exc
+        root, offline = pins.input_root(args)
+        # Explicit historical fixture overrides remain valid. A cache populated by
+        # fetch-components is also a complete, transport-independent offline input.
+        override = pins.check_path(root / "kernelsu-profile" / record["tag"] / record["asset"]) if offline else None
+        if override is not None and override.is_file():
+            path = override
+        else:
+            path = pins.ensure_assets(root, "kernelsu", ksu_cache_pin(record),
+                                      dynamic=(record["asset"],), offline=offline)[record["asset"]]
+    # The pinned Manager profile protects the bytes its installed runtime consumes.
     check_ksu_file(path, record)
     return path
 
 
-# Optional, independent of the classic bridge. Read the manager at the
-# selected release commit; never trust a local checkout or execute Go.
+def verify_classic_stock_module(args, record):
+    try:
+        return ksu_input(args, record, allow_next_dir=False)
+    except (FileNotFoundError, ValueError) as exc:
+        if not isinstance(exc, FileNotFoundError) and "HTTP 404" not in str(exc):
+            raise
+        pin = ksu_cache_pin(record)
+        cache = "（离线缓存缺失时先补齐缓存）" if getattr(args, "components_dir", None) else ""
+        raise ValueError(f"{exc}; Classic stock KernelSU LKM 必须来自 {pin['repo']} {pin['tag']} 的原附件 "
+                         f"{record['asset']}：镜像没有时请先镜像该附件{cache}，不使用别的模块代替。") from None
+
+
 NEXT_BRIDGE_DIR = f"sdk/emulator/{ENGINE_NEXT}/bridge-next"
 NEXT_BRIDGE_NAMES = ("libmodavd_bridge.so", "libmodavd_gate_next.so")
-NEXT_BRIDGE_SUMS = "tools/gate/next-payload.SHA256SUMS.txt"
-NEXT_BRIDGE_PROFILE = "internal/emu/kernelsu_next_bridge.go"
-
-
-def next_bridge_profile(own):
-    mgr, src = own["manager"], own["modavd"]
-    try:
-        text = git(mgr["repo"], "show", f"{mgr['commit']}:{NEXT_BRIDGE_PROFILE}")
-        git(mgr["repo"], "cat-file", "-e", f"{mgr['commit']}:internal/emu/bridge_next_control.go")
-        sums = parse_sums(git(src["repo"], "show", f"{src['commit']}:{NEXT_BRIDGE_SUMS}"), NEXT_BRIDGE_SUMS)
-    except RuntimeError:
-        raise ValueError("Next bridge requires the matching manager and source pins") from None
-    if set(sums) != set(NEXT_BRIDGE_NAMES):
-        raise ValueError(f"{NEXT_BRIDGE_SUMS}: expected the exact Next bridge pair")
-    # The manager pins a literal two-record profile. Reject computed values,
-    # repeated entries or another name even if the file sizes happen to match.
-    pattern = (r'(?m)^func nextBridgeProfile\(\) kernelsu\.Profile \{\s*'
-               r'return kernelsu\.Profile\{Files: \[\]kernelsu\.File\{\s*')
-    for key, name in zip(("nextShimName", "nextGateName"), NEXT_BRIDGE_NAMES):
-        if re.findall(rf'(?m)^\s*{key}\s*=\s*"([^"]+)"\s*$', text) != [name]:
-            raise ValueError(f"Next bridge: manager name differs for {key}")
-        pattern += rf'\{{Name: {key}, Size: ([1-9][0-9]*), SHA256: "{sums[name]}"\}},\s*'
-    matches = re.findall(pattern + r'\}\}\s*\}', text)
-    if len(matches) != 1:
-        raise ValueError(f"Next bridge: {NEXT_BRIDGE_PROFILE} differs from the source pins")
-    return {n: {"size": int(size), "sha256": sums[n]} for n, size in zip(NEXT_BRIDGE_NAMES, matches[0])}
-
-
-def next_bridge_paths(args):
-    paths = (getattr(args, "next_bridge_so", None), getattr(args, "next_gate_so", None))
-    if getattr(args, "no_next_bridge", False) and any(paths):
-        raise ValueError("--no-next-bridge conflicts with --next-bridge-so/--next-gate-so")
-    if not any(paths):
-        return {}
-    if not all(paths) or not getattr(args, "next_engine", None):
-        raise ValueError("--next-bridge-so and --next-gate-so require each other and --next-engine")
-    return dict(zip(NEXT_BRIDGE_NAMES, map(Path, paths)))
 
 
 def check_next_bridge_file(path, record):
@@ -3664,35 +3176,13 @@ def check_next_bridge_file(path, record):
         raise ValueError(f"Next bridge: missing, linked, or wrong size/SHA-256: {path.name}")
 
 
-def select_next_bridge(args, own):
-    paths = next_bridge_paths(args)
-    if paths:
-        profile = next_bridge_profile(own)
-        for name, path in paths.items():
-            check_next_bridge_file(path, profile[name])
-        own["bridge_next"] = profile
+def fill_bridge_source(text, bridge):
+    return text.replace("{{BRIDGE_TAG}}", bridge["tag"]).replace("{{BRIDGE_COMMIT}}", bridge["commit"])
 
 
-def stage_next_bridge(args, dest, own):
-    if not (profile := own.get("bridge_next")):
-        return
-    target = dest / NEXT_BRIDGE_DIR
-    sources = next_bridge_paths(args)
-    if set(sources) != set(NEXT_BRIDGE_NAMES) or target.exists() or target.is_symlink():
-        raise ValueError("Next bridge: missing input pair or occupied destination")
-    # Verify the copies too: an offline input may have been rebuilt after
-    # preflight. Never leave one of the two files at the final path.
-    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
-        pair = Path(tmp) / "pair"
-        for name, path in sources.items():
-            check_next_bridge_file(path, profile[name])
-            copy(path, pair / name)
-            check_next_bridge_file(pair / name, profile[name])
-        pair.rename(target)
-
-
-def bridge_notices():
-    return tuple((HERE / f"config/notice-bridge-next.{ext}").read_text(encoding="utf-8") for ext in ("txt", "csv"))
+def bridge_notices(bridge):
+    return tuple(fill_bridge_source((HERE / f"config/notice-bridge-next.{ext}").read_text(encoding="utf-8"), bridge)
+                 for ext in ("txt", "csv"))
 
 
 def check_bundled_bridge(tree, own):
@@ -3701,14 +3191,14 @@ def check_bundled_bridge(tree, own):
         if path.exists() or path.is_symlink():
             raise ValueError("Next bridge: undeclared package files")
         return
-    if profile != next_bridge_profile(own):
-        raise ValueError("snapshot.json: own.bridge_next differs from the pinned pair")
+    if set(profile) != set(NEXT_BRIDGE_NAMES):
+        raise ValueError("snapshot.json: own.bridge_next must describe exactly two files")
     if (path.is_symlink() or not path.is_dir() or
             {p.name for p in path.iterdir()} != set(NEXT_BRIDGE_NAMES)):
         raise ValueError("Next bridge: expected exactly two files")
     for name, record in profile.items():
         check_next_bridge_file(path / name, record)
-    txt, table = bridge_notices()
+    txt, table = bridge_notices(own["bridge"])
     rows = list(csv.reader(io.StringIO(table)))[1:]
     for folder in ("LICENSES", "sdk/emulator"):
         notice = (tree / folder / "NOTICE.txt").read_text(encoding="utf-8-sig")
@@ -3800,20 +3290,23 @@ def assemble(args):
         removed, optional = copy_sdk(sdk, dest, version, getattr(args, "next_engine", None),
                                      getattr(args, "next_engine_manifest", None),
                                      Path(repo) / "patches/series.json" if repo else None,
+                                     repository=repo, require_rebuilt=getattr(args, "require_rebuilt_engine", False),
                                      **({"window_input": window_input, "window_registration": registration} if window_input else {}))
         if optional:
             data.update(optional)
             # The snapshot later steps read carries what the optional groups added, as the manifest does.
             save(out / "snapshot.json", data)
     (out / "removed-files.txt").write_text("\n".join(sorted(removed)) + "\n", encoding="utf-8")
-    copy_public_files(own, args.manager, dest, getattr(args, "community_manager", None), getattr(args, "community_flutter", None))
-    copy_pinned_components(args, own, dest)
+    records, assets, _ = component_inputs(args)
+    copy_public_files(own, next(iter(assets["manager"].values())), dest,
+                      next(iter(assets["community_nuxtui"].values())),
+                      next(iter(assets["community_flutter"].values())))
+    stage_component_files(args, own, dest, assets)
     (dest / "LICENSES").mkdir(exist_ok=True)
     profile = own.get("kernelsu_next")
     if profile:
         for name, record in profile["files"].items():
             copy(ksu_input(args, record), dest / profile["directory"] / name)
-    stage_next_bridge(args, dest, own)
     for filename, content in package_licenses(args.package, own.get("launcher"), own).items():
         (dest / "LICENSES" / filename).write_bytes(content)
     # The reviewed P3 texts say "37.2.10-mas30": the folder name becomes ModAVD-<version>-<platform>, the product
@@ -3824,7 +3317,7 @@ def assemble(args):
         content = content.replace("mas-30", pkg_build_id(number)).replace("mas30", args.build)
         text.write_text(content, encoding="utf-8")
     extend_texts(dest, own["manager"]["go"], community=own.get("community"), kernelsu=profile,
-                 flutter=own.get("community_flutter"), bridge=own.get("bridge_next"))
+                 flutter=own.get("community_flutter"), bridge=own.get("bridge_next"), bridge_source=own["bridge"])
     if profile:
         check_bundled_ksu(dest, own)
     if window_input:
@@ -3835,21 +3328,88 @@ def assemble(args):
     for name0 in ["NOTICE.txt", "NOTICE.csv"]:
         copy(dest / "LICENSES" / name0, dest / "sdk/emulator" / name0)
     check_bundled_bridge(dest, own)
+    data["components"] = component_manifest(dest, own, records, next_only=next_only)
+    resolution = getattr(args, "resolved_components", None)
+    if not resolution and getattr(args, "components_dir", None):
+        resolution = Path(args.components_dir) / pins.RESOLVED_NAME
+    if resolution:
+        data["component_resolution_sha256"] = sha(resolution)
+    save(out / "snapshot.json", data)
     write_manifest(dest, data)
     print(f"Assembled {sum(p.is_file() for p in dest.rglob('*'))} files including {MANIFEST}; excluded {len(removed)}; "
           f"{describe_sources(own)}")
 
 
-def copy_pinned_components(args, own, dest, pinned_path=COMPONENT_SUMS):
-    """Into the package tree `dest`, at their package paths: the files pinned_components checks. Each is checked again
-    after the copy, as the source may have been rebuilt in between: the ModAVDExtras files against what public_sources
-    recorded for them (`own`), the APKs against their pinned SHA-256."""
-    pinned = read_sums(pinned_path)
-    for rel, src in pinned_components(args, pinned_path).items():
-        copy(src, dest / rel)
-        want = own["extras"]["files"][rel] if rel in EXTRAS_FILES else pinned[rel]
-        if sha(dest / rel) != want:
-            raise ValueError(f"{rel} in the package differs from its pinned SHA-256")
+def check_component_notice_preflight(notice, own):
+    # Preflight sees reviewed base NOTICEs before assembly adds the separately rendered community entries.
+    supplements = [NOTICE_ADDITIONS.read_text(encoding="utf-8")]
+    if own.get("community"):
+        supplements.append(NOTICE_COMMUNITY.read_text(encoding="utf-8"))
+    if own.get("community_flutter"):
+        supplements.append(flutter_notices(own["community_flutter"])[0])
+    names = {line.removeprefix("(package root) ") for text in [notice, *supplements]
+             for line in text.splitlines() if line.startswith("(package root) ")}
+    for rel in component_package_files(own):
+        if not rel.startswith(("sdk/", "LICENSES/")) and rel not in names:
+            raise ValueError(f"LICENSES/NOTICE.txt has no entry for {rel}")
+
+
+def component_package_files(own):
+    return [*MODAVD_FILES.values(), *pins.DIRECT["extras"].values(), *pins.DIRECT["ime"].values(),
+            "components/" + own["launcher"]["filename"], pins.INSTALLER_TARGET, COMMUNITY_EXE,
+            COMMUNITY_NOTICE, *own["community_flutter"]["files"]]
+
+
+def bridge_payload_paths(own, *, next_only):
+    for asset, rel in pins.DIRECT["bridge"].items():
+        if rel.startswith(NEXT_BRIDGE_DIR + "/"):
+            if not own.get("bridge_next"):
+                continue
+        elif next_only and asset != "modavd-prefetch":
+            continue
+        yield asset, rel
+
+
+def stage_component_files(args, own, dest, assets):
+    groups = {name: pins.DIRECT[name] for name in ("extras", "ime")}
+    groups["launcher"] = {own["launcher"]["filename"]: "components/" + own["launcher"]["filename"]}
+    groups["installerx"] = {own["installer"]["asset"]: pins.INSTALLER_TARGET}
+    groups["bridge"] = dict(bridge_payload_paths(own, next_only=getattr(args, "next_only", False)))
+    for group, files in groups.items():
+        for name, rel in files.items():
+            target = dest / rel
+            if target.exists() or target.is_symlink():
+                # Next-only staging copied prefetch before checking the required runtime layout.
+                if not (getattr(args, "next_only", False) and rel == "sdk/emulator/" + checks.NEXT_SHARED_PREFETCH
+                        and target.is_file() and not target.is_symlink() and sha(target) == sha(assets[group][name])):
+                    raise ValueError(f"Component payload destination is occupied: {rel}")
+            else:
+                copy(assets[group][name], target)
+            if group == "bridge" and rel.startswith(NEXT_BRIDGE_DIR + "/"):
+                check_next_bridge_file(target, own["bridge_next"][Path(rel).name])
+
+
+def component_manifest(dest, own, records, *, next_only=False):
+    """The runtime manifest associates exact shipped bytes with their release's provenance."""
+    files = {
+        "manager": tuple(MODAVD_FILES.values()), "extras": tuple(pins.DIRECT["extras"].values()),
+        "ime": tuple(pins.DIRECT["ime"].values()), "launcher": ("components/" + own["launcher"]["filename"],),
+        "bridge": tuple(rel for _, rel in bridge_payload_paths(own, next_only=next_only)),
+        "installerx": (pins.INSTALLER_TARGET,), "community_nuxtui": (COMMUNITY_EXE, COMMUNITY_NOTICE),
+        "community_flutter": tuple(own["community_flutter"]["files"]),
+    }
+    version_codes = {name: own["installer" if name == "installerx" else name]["version_code"] for name in pins.APK_COMPS}
+    manifest = {}
+    for name, paths in files.items():
+        record = records[name]
+        entry = {"repo": record["repo"], "version": record["tag"].removeprefix("v"), "files": {}}
+        if name in version_codes:
+            entry["version_code"] = version_codes[name]
+        for rel in sorted(paths):
+            path = dest / safe_rel(rel)
+            entry["files"][rel] = {"size": path.stat().st_size, "sha256": sha(path)}
+        manifest[name] = entry
+    return manifest
 
 
 def copy_public_files(own, manager, dest, community=None, flutter=None):
@@ -4018,14 +3578,14 @@ def next_distribution_notices(dest):
     return "\n".join(txt) + "\n", rows
 
 
-def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=None):
+def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=None, *, bridge_source):
     """Bring the P3-reviewed NOTICE.txt / NOTICE.csv up to what this package ships: ICON_NOTICE_EDITS
     (and the icon entry's name and note in NOTICE.csv), SCRIPT_NOTICE_EDITS (and SCRIPT_CSV_LICENSE), NOTICE_GONE_FILES out of their entries, NOTICE_MORE_FILES into entries already there, config/notice-additions.* at the end of Part 2
     (`go`: the Go version the manager was built with), and after them config/notice-community-manager.* when the
     package carries the community manager (`community`: own["community"], whose tag they name). Every anchor has to
     be there exactly once."""
     def fill(text):
-        text = text.replace("{{GO_VERSION}}", go)
+        text = fill_bridge_source(text.replace("{{GO_VERSION}}", go), bridge_source)
         return text.replace("{{COMMUNITY_TAG}}", community["tag"]) if community else text
     path = dest / "LICENSES/NOTICE.txt"
     text = path.read_text(encoding="utf-8-sig")
@@ -4063,7 +3623,7 @@ def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=N
         ksu_txt, ksu_csv = ksu_notices(kernelsu)
         additions += ksu_txt.rstrip("\n") + "\n\n"
     if bridge:
-        bridge_txt, bridge_csv = bridge_notices()
+        bridge_txt, bridge_csv = bridge_notices(bridge_source)
         additions += bridge_txt.rstrip("\n") + "\n\n"
     next_txt, next_rows = next_distribution_notices(dest)
     path.write_text(text[:part3[0].start()] + additions + next_txt + text[part3[0].start():], encoding="utf-8")
@@ -4160,7 +3720,7 @@ def write_manifest(tree, data):
     manifest = {"schema": 1, "version": "v" + data["version"], "build": build_number(data["build"]),
                 "upstream": data["upstream"], "platform": PLATFORM, "min_automas": data["min_automas"], "files": files}
     # Optional groups: absent from a package that does not carry them, so its manifest is as before.
-    for key in ("engine_next", "window"):
+    for key in ("engine_next", "window", "components"):
         if data.get(key):
             manifest[key] = data[key]
     if data.get("next_only"):
@@ -4242,6 +3802,8 @@ def verify_zip(args):
     if any("sdk/emulator/" + r in got for r in removed):
         raise ValueError(f"{archive.name}: excluded SDK file is present")
     verified = checks.check_manifest(tree)
+    if verified.get("components") != data.get("components"):
+        raise ValueError("ZIP component manifest differs from the packing snapshot")
     if (verified.get("next_only"), verified.get("min_updater")) != (data.get("next_only"), data.get("min_updater")):
         raise ValueError("ZIP update policy differs from packing snapshot")
     if (verified.get("window", {}).get("file") == checks.WINDOW_PATH) != bool(data.get("window_runtime")):
@@ -4313,17 +3875,30 @@ def platform_summary(platforms):
     return " / ".join(sorted(found, key=lambda p: (rank.get(p, len(rank)), p)))
 
 
+def write_patch_records(out, published, records, text, attachments):
+    if attachments:
+        old_records, old_text, repo = published
+        if records != old_records or text != old_text:
+            raise ValueError("新增补丁或 BASE.md 登记，换新工作目录加 -RequireReleasePr 走发版 PR")
+        for name in ("series.json", "BASE.md"):
+            copy(repo / "patches" / name, out / "patches" / name)
+    else:
+        save(out / "patches/series.json", records)
+        (out / "patches/BASE.md").write_text(text, encoding="utf-8", newline="\n")
+
+
 def export_patches(args):
     out = Path(args.output)
     data = load(out / "snapshot.json")
+    attachments = getattr(args, "attachment_release", False)
     if data.get("next_only"):
         # The independent window descriptor already verifies its published AOSP source. Update the checked
         # Next engine row, but do not claim a new Classic build, copy or replay an imaginary Classic series.
-        records, text, _ = published_patches(data)
+        published = published_patches(data)
+        records, text, _ = published
         lines = text.split("\n")
         merge_next_engine_version(lines, data["engine_next"], data["version"])
-        save(out / "patches/series.json", records)
-        (out / "patches/BASE.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
+        write_patch_records(out, published, records, "\n".join(lines), attachments)
         save(out / "logs/patch-dirs.json", {})
         save(out / "logs/patch-series.json", [])
         return
@@ -4382,7 +3957,8 @@ def export_patches(args):
         # already published keeps its directory: its export moves out of patches/, so only new directories are
         # there to copy into the checkout.
         records, text, dirs = merge_patch_records(series_log, *published, out, data["version"], build_number(data["build"]),
-                                                  engine=data.get("engine_next"), window=data.get("window_build"))
+                                                  engine=data.get("engine_next"), window=data.get("window_build"),
+                                                  record_repack=not attachments)
         for s in series_log:
             if not dirs[series_key(s)]["new"]:
                 moved = out / "work/patches-reused" / safe_rel(s["dir"])
@@ -4392,8 +3968,7 @@ def export_patches(args):
         for d in sorted((out / "patches").iterdir()):
             if d.is_dir() and not any(d.iterdir()):
                 d.rmdir()
-        save(out / "patches/series.json", records)
-        (out / "patches/BASE.md").write_text(text, encoding="utf-8", newline="\n")
+        write_patch_records(out, published, records, text, attachments)
         save(out / "logs/patch-dirs.json", dirs)
         print("Patch directories: " + "; ".join(f"{r} -> {d['dir']} ({'new' if d['new'] else 'already published'})"
                                                  for r, d in dirs.items()))
@@ -4682,6 +4257,8 @@ def sync_next_engine(args):
     if next_engine_rows(after) != next_engine_rows(exported):
         raise ValueError("patches/BASE.md: new engine history differs from the package export")
     if after != before:
+        if getattr(args, "attachment_release", False):
+            raise ValueError("patches/BASE.md: new engine registration requires a release PR")
         path.write_text(after, encoding="utf-8", newline="\n")
 
 
@@ -4729,7 +4306,7 @@ def merge_window_version(lines, window, classic, wdirs, columns):
     lines.insert(head + 2, row)
 
 
-def merge_patch_records(series_log, published, base_text, repo, out, version, number, engine=None, window=None):
+def merge_patch_records(series_log, published, base_text, repo, out, version, number, engine=None, window=None, *, record_repack=True):
     """series.json and BASE.md for the release checkout: the published ones with this release added.
 
     A series with the repository, base and head of a published one is that series: it keeps the published directory
@@ -4780,7 +4357,7 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
         if row[1:] != want:
             raise ValueError(f"patches/BASE.md: the row for {build_id} names {row[1:]}, this build exports {want}")
         # the version as a whole (0.4.0 is not in 0.40.0)
-        if not re.search(rf"(?<![0-9.]){re.escape(version)}(?![0-9])", row[0]):
+        if record_repack and not re.search(rf"(?<![0-9.]){re.escape(version)}(?![0-9])", row[0]):
             # another version of a published build: 0.37.0（`Pkg.BuildId=mas-37`；0.37.1 相同）
             row[0] = re.sub(r"）$", f"；{version} 相同）", row[0]) if row[0].endswith("）") else f"{row[0]}（{version} 相同）"
             lines[row_index] = "| " + " | ".join(row) + " |"
@@ -4915,14 +4492,18 @@ def registered_incoming_groups(snapshot, repo, next_only):
     if engine is None and window is None:
         return [], []
     records = load(repo / "patches/series.json")
-    selected = set()
+    selected, reused_rows = set(), []
     if next_only or engine is not None:
         series = engine["series"]
         built_rows = [{k: v for k, v in g.items() if k != "head"} for g in series]
-        if sorted(built_rows, key=lambda g: g["dir"]) != sorted(next_series(repo / "patches/series.json"),
-                                                                key=lambda g: g["dir"]):
-            raise ValueError("Incoming: engine patch groups differ from the release checkout")
-        selected.update(g["dir"] for g in series)
+        if engine.get("reuse"):
+            reused_rows = [dict(r, source_commit=engine["reuse"]["commit"])
+                           for r in published_engine_selection(engine, repo)]
+        else:
+            if sorted(built_rows, key=lambda g: g["dir"]) != sorted(next_series(repo / "patches/series.json"),
+                                                                    key=lambda g: g["dir"]):
+                raise ValueError("Incoming: engine patch groups differ from the release checkout")
+            selected.update(g["dir"] for g in series)
     if next_only or window is not None:
         lock = window["lock"]
         version = snapshot["version"]
@@ -4940,7 +4521,7 @@ def registered_incoming_groups(snapshot, repo, next_only):
             if len(chosen) != 1 or chosen[0]["repo"] != p["path"] or chosen[0]["tree"] != p["tree"]:
                 raise ValueError(f"Incoming: window group {group} differs from the release checkout")
             selected.add(group)
-    active = [r for r in records if r["dir"] in selected]
+    active = [r for r in records if r["dir"] in selected] + reused_rows
     # Only Next-only omits Classic as a package role. On the dual route a missing Classic topic still fails unless
     # explicitly held, even when that patch was found in an older, non-exported Classic series.
     classic = [p for r in records if next_only and r["dir"] not in selected
@@ -4969,15 +4550,19 @@ def incoming_groups(snapshot, repo, next_only, out=None):
 
     for row in registered:
         group = row["dir"]
-        path = repo / "patches" / safe_rel(group)
-        no_links(path)
-        files = sorted(path.glob("*.patch"))
-        if not files or len(files) != row["count"]:
-            raise ValueError(f"Incoming: missing patches in selected group {group}")
-        patches = []
-        for p in files:
-            no_links(p)
-            patches.append((f"{group}/{p.name}", *incoming_patch(p)))
+        if commit := row.get("source_commit"):
+            patches = [(f"{group}/{Path(name).name}", patch_identity(blob), checks.patch_author(blob), patch_subject(blob))
+                       for name, blob in historical_patch_files(repo, commit, row).items()]
+        else:
+            path = repo / "patches" / safe_rel(group)
+            no_links(path)
+            files = sorted(path.glob("*.patch"))
+            if not files or len(files) != row["count"]:
+                raise ValueError(f"Incoming: missing patches in selected group {group}")
+            patches = []
+            for p in files:
+                no_links(p)
+                patches.append((f"{group}/{p.name}", *incoming_patch(p)))
         if group in exported_by_group:
             expected = [entry[1:] for entry in patches]
             if any(got != expected for got in exported_by_group[group]):
@@ -5126,7 +4711,8 @@ def classic_hold_context(repo, topic):
 def next_only_incoming_plan(args):
     """Read-only plan from the actual artifact inputs, using the same validation and matcher as Step 4."""
     repo = release_repository(args.repository, getattr(args, "protect", None))
-    engine = next_engine_info(args.next_engine, args.next_engine_manifest, args.version, repo / "patches/series.json")
+    engine = next_engine_info(args.next_engine, args.next_engine_manifest, args.version, repo / "patches/series.json",
+                              repository=repo, require_rebuilt=getattr(args, "require_rebuilt_engine", False))
     window = verified_window_registration(args.baseline, (args.window_archive, args.window_manifest),
                                           args.version, args.window_source)
     snapshot = {"next_only": True, "engine_next": engine, "version": args.version, "window_sources": window}
@@ -5251,7 +4837,7 @@ def next_only_sources(out, dest, data, args):
     if profile := own.get("kernelsu_next"):
         text += ksu_sources_text(profile)
     if own.get("bridge_next"):
-        text += "\nNext arm64 bridge: ModAVD/bridge in modavd-src.tar.xz; build both libraries with -Next.\n"
+        text += "\nNext arm64 bridge: ModAVDBridge/bridge in modavd-src.tar.xz; build both libraries with -Next.\n"
     if flutter := own.get("community_flutter"):
         text += (f"\nCommunity manager (unofficial): {flutter['repo']} {flutter['tag']} (AGPL-3.0-or-later); "
                  f"source: https://github.com/{flutter['repo']}/tree/{flutter['tag']}.\n"
@@ -5335,6 +4921,15 @@ def sources(args):
             annotated_manifest((baseline / "source/manifest-aosp-base.xml").read_text(encoding="utf-8-sig"), base,
                                data["build"], series, data["upstream"], published_series),
             encoding="utf-8")
+        # Reusing a build does not regenerate the manifest just to change its header date.
+        for manifest in dest.glob("manifest-*.xml"):
+            original = Path(data["own"]["modavd"]["repo"]) / "manifests" / manifest.name
+            if original.is_file():
+                old_text = original.read_text(encoding="utf-8")
+                new_text = manifest.read_text(encoding="utf-8")
+                date = r"\d{4}-\d{2}-\d{2} 生成"
+                if re.sub(date, "", old_text, count=1) == re.sub(date, "", new_text, count=1):
+                    shutil.copyfile(original, manifest)
         text = (baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
         # "ModAVD-37.2.10-mas30.zip" is the main ZIP name, which is now ModAVD-<version>-<platform>.zip.
         text = text.replace("ModAVD-37.2.10-mas30", package_name(data["version"])).replace("37.2.10-mas30", data["version"])
@@ -5357,7 +4952,7 @@ def sources(args):
         if profile := data.get("own", {}).get("kernelsu_next"):
             section += ksu_sources_text(profile)
         if data.get("own", {}).get("bridge_next"):
-            section += "\nNext arm64 bridge: ModAVD/bridge in modavd-src.tar.xz; build both libraries with -Next.\n"
+            section += "\nNext arm64 bridge: ModAVDBridge/bridge in modavd-src.tar.xz; build both libraries with -Next.\n"
         sources_txt.write_text(base_text.rstrip("\n") + "\n" + section, encoding="utf-8")
     if window:
         present = {a["file"]: a["sha256"] for a in summary}
@@ -5411,7 +5006,7 @@ def own_sources_text(own):
     shim = bool(extras) and MUMU_SHIM in extras.get("files", {})
     return OWN_SOURCES_TEXT.format(
         name=OWN_SOURCES_NAME, manager_tag=m["tag"], manager_commit=m["commit"][:12], manager_version=m["version"], go=m["go"],
-        modavd_commit=own["modavd"]["commit"][:12],
+        modavd_commit=own["modavd"]["commit"], bridge_tag=own["bridge"]["tag"], bridge_commit=own["bridge"]["commit"],
         ime=OWN_SOURCES_IME_TEXT.format(ime_tag=ime["tag"], ime_commit=ime["commit"][:12]) if ime else "",
         launcher=OWN_SOURCES_LAUNCHER_TEXT.format(**own["launcher"]) if own.get("launcher") else "",
         extras=OWN_SOURCES_EXTRAS_TEXT.format(
@@ -5426,10 +5021,9 @@ def own_sources(out, dest, own):
     modavd-src/, then the public repositories as published, each under its own folder (see OWN_SOURCES_NAME).
     Reproducible: git archive stamps every entry with its commit time and fixed owner and modes, the root files get
     the newest of those commit times, the parts go in a fixed order, xz at a fixed preset."""
-    repo = REPO
-    if changed(repo, *OWN_SOURCES_ROOT.values()):
-        raise ValueError("Uncommitted changes under " + ", ".join(OWN_SOURCES_ROOT.values()) + "; the source bundle takes them from HEAD")
-    rev = git(repo, "rev-parse", "HEAD")
+    if changed(REPO, OWN_SOURCES_ROOT["NOTICE"]):
+        raise ValueError("Commit the source NOTICE before packaging")
+    tools_commit = git(REPO, "rev-parse", "HEAD")
     parts = [("ModAVDManager", own["manager"]["repo"], own["manager"]["commit"], [])]
     if own["ime"]:
         parts.append(("ModAVDHostIME", own["ime"]["repo"], own["ime"]["commit"], []))
@@ -5437,7 +5031,14 @@ def own_sources(out, dest, own):
         parts.append(("ModAVDLauncher", own["launcher"]["repo"], own["launcher"]["commit"], []))
     if own.get("extras"):
         parts.append(("ModAVDExtras", own["extras"]["repo"], own["extras"]["commit"], []))
-    parts.append(("ModAVD", own["modavd"]["repo"], own["modavd"]["commit"], ["bridge", "prefetch"]))
+    for key in ("bridge", "kernelsu"):
+        part = own[key]
+        parts.append((pins.REPOSITORIES[key], part["repo"], part["commit"], []))
+    for folder, key in (("ModAVD-NuxtUI", "community"), ("ModAVD-FlutterUI", "community_flutter")):
+        if part := own.get(key):
+            parts.append((folder, part["source_checkout"], part["source_commit"], []))
+    if (next_module := own.get("kernelsu_next_module")) and next_module["commit"] != own["kernelsu"]["commit"]:
+        parts.append(("ModAVDKernelSU-NextModule", next_module["repo"], next_module["commit"], []))
     work = out / "work/modavd-src"
     work.mkdir(parents=True, exist_ok=True)
     for folder, path, commit, paths in parts:
@@ -5447,6 +5048,8 @@ def own_sources(out, dest, own):
     tar = work / OWN_SOURCES_NAME[:-3]
     with tarfile.open(tar, "w", format=tarfile.PAX_FORMAT) as target:
         for entry, path in OWN_SOURCES_ROOT.items():
+            repo, rev = ((own["modavd"]["repo"], own["modavd"]["commit"]) if entry == "LICENSE"
+                         else (REPO, tools_commit))
             blob = run("git", "-C", repo, "--no-optional-locks", "cat-file", "blob", f"{rev}:{path}")
             if entry == "LICENSE" and hashlib.sha256(blob).hexdigest() != AGPL_SHA256:
                 raise ValueError(f"{path} at {rev[:12]} is not the AGPL-3.0 full text with LF line endings")
@@ -5464,10 +5067,8 @@ def own_sources(out, dest, own):
 
 
 def installer_sources_text(info, section=7):
-    """Section of SOURCES.txt for the corresponding GPL-3.0 source archive of InstallerX-Revived."""
-    return INSTALLER_SOURCES_TEXT.format(
-        section=section, name=info["archive"], version=info["version"], tag=info["tag"],
-        commit=info["commit"][:12], asset=info["asset"], url=info["url"])
+    return (f"\n{section}. InstallerX-Revived: {info['asset']} is mirrored with corresponding GPL-3.0 source.\n"
+            f"   {info['url']}/releases/tag/{info['tag']} — source archive: {info['archive']}\n")
 
 
 def engine_next_sources_text(info, version=None):
@@ -5476,12 +5077,19 @@ def engine_next_sources_text(info, version=None):
     repositories, and the patch series. `version` is the package's (the QEMU source branch and tag
     follow the release, not the engine's own build)."""
     version = version or info["version"]
+    reuse = info.get("reuse")
+    if reuse:
+        version = reuse["tag"].removeprefix("v")
     qemu = next((g for g in info["series"] if g["repo"] == NEXT_PATCH_REPOS["qemu"]), None)
-    qemu_patches = f"QEMU 11：ModAVD 的补丁在 patches/{qemu['dir']}/。" if qemu else "QEMU 11：没有 ModAVD 补丁，照上游提交用。"
     gfxstream = next((g for g in info["series"] if g["repo"] == NEXT_PATCH_REPOS["gfxstream"]), None)
+    if reuse:
+        qemu_patches = f"QEMU 11：沿用的 ModAVD 补丁在 reused-next-patches.zip 内的 patches/{qemu['dir']}/。"
+    else:
+        qemu_patches = f"QEMU 11：ModAVD 的补丁在 patches/{qemu['dir']}/。" if qemu else "QEMU 11：没有 ModAVD 补丁，照上游提交用。"
     if gfxstream:
         next_component_base(info, "gfxstream")
-        gfxstream_source = (f"gfxstream 补丁在 patches/{gfxstream['dir']}/，"
+        where = "沿用的 ModAVD 补丁在 reused-next-patches.zip 内的" if reuse else "补丁在"
+        gfxstream_source = (f"gfxstream {where} patches/{gfxstream['dir']}/，"
                             f"完整源码在 https://github.com/{NEXT_ENGINE_GFXSTREAM_REPO} 的 "
                             f"{next_engine_branch(version)} 分支（标签 {next_engine_tag(version)}）。")
     else:
@@ -5496,26 +5104,34 @@ def engine_next_sources_text(info, version=None):
             where=NEXT_UPSTREAM_PROJECTS.get(e["name"], "(不在 AOSP 主清单里)"),
             commit=e["commit"])
         for e in info["upstream"])
-    return ENGINE_NEXT_SOURCES_TEXT.format(version=info["version"], base_commit=info["base_commit"],
+    text = ENGINE_NEXT_SOURCES_TEXT.format(version=info["version"], base_commit=info["base_commit"],
                                           name=info["artifact"].get("name") or "?",
                                           sha256=info["artifact"]["sha256"], upstream=upstream,
                                           baseline=next_baseline(info), source_repo=NEXT_ENGINE_SOURCE_REPO,
                                           goldfish_branch=next_engine_goldfish_branch(version), qemu_repo=NEXT_ENGINE_QEMU_REPO,
                                           qemu_branch=next_engine_branch(version), qemu_tag=next_engine_tag(version),
                                           qemu_patches=qemu_patches, gfxstream_source=gfxstream_source, series=series)
+    if not reuse:
+        return text
+    # Never point the corresponding-source offer at an advancing branch or this release’s unbuilt patches.
+    return (text.replace(f"{next_engine_goldfish_branch(version)} 分支", f"标签 {reuse['tag']}")
+            .replace(f"{next_engine_branch(version)} 分支（标签 {next_engine_tag(version)}）",
+                     f"标签 {next_engine_tag(version)}")
+            .replace("与本仓库 patches/series.json 的 next/ 组逐项核对",
+                     f"与上一发行标签 {reuse['tag']} 的 next/ 组逐项核对")
+            + f"   沿用 {info['version']} 成品 / Reused {info['version']} build. "
+              "The exact patch group record and mailboxes are in engine-sources.json and reused-next-patches.zip.\n")
 
 
 def installer_sources(out, dest, info):
-    """Reproducible git archive (.tar.xz) of the pinned InstallerX-Revived commit into dest."""
-    name = info["archive"]
-    work = out / "work"
-    work.mkdir(parents=True, exist_ok=True)
-    tar = work / name[:-3]
-    git(info["repo"], "archive", "--format=tar", f"--prefix=InstallerX-Revived-{info['version']}/",
-        "-o", str(tar), info["commit"])
-    with open(tar, "rb") as src, lzma.open(dest / name, "wb", preset=6) as target:
-        shutil.copyfileobj(src, target)
-    return {"file": name, "action": "archived", "revision": info["commit"], "sha256": sha(dest / name)}
+    """Use the corresponding-source attachment from the same mirror release as the APK."""
+    source = pins.check_path(info["archive_path"])
+    name = safe_rel(info["archive"])
+    with tarfile.open(source, "r:*") as archive:
+        if not any(member.isfile() for member in archive):
+            raise ValueError("InstallerX mirrored source attachment is empty")
+    copy(source, dest / name)
+    return {"file": name, "action": "mirrored", "tag": info["tag"], "sha256": sha(dest / name)}
 
 
 def manifest_shape(root):
@@ -5633,6 +5249,88 @@ def render_changes_en(changes_en):
     return "\n\n".join(blocks)
 
 
+COMPONENT_LABELS = {
+    "manager": ("管理器", "Manager"), "extras": ("截图库", "Capture library"),
+    "ime": ("宿主输入法", "Host input method"), "launcher": ("应用列表桌面", "App list launcher"),
+    "kernelsu": ("KernelSU 模块", "KernelSU modules"), "bridge": ("执行桥", "Execution bridge"),
+    "installerx": ("InstallerX-Revived", "InstallerX-Revived"),
+    "community_nuxtui": ("社区 NuxtUI", "Community NuxtUI"),
+    "community_flutter": ("社区 FlutterUI", "Community FlutterUI"),
+}
+
+
+def component_note_indexes(entry):
+    updates = entry.get("component_updates", {})
+    if not isinstance(updates, dict) or set(updates) - set(COMPONENT_LABELS):
+        raise ValueError("Invalid component_updates names")
+    claimed = {}
+    for name, update in updates.items():
+        if (not isinstance(update, dict) or set(update) - {"status"} != {"from", "to", "items"}
+                or not isinstance(update["items"], dict)):
+            raise ValueError(f"{name}: invalid component update fields")
+        status = update.get("status")
+        if "status" in update and (status not in ("split", "unknown", "held_back")
+                or (status == "held_back") != (update["from"] is not None)
+                or (status == "split" and name != "bridge")
+                or (status in ("unknown", "held_back") and update["items"])):
+            raise ValueError(f"{name}: invalid component update status")
+        pins.tag_key(name, update["to"])
+        if update["from"] is not None:
+            pins.tag_key(name, update["from"])
+            if update["from"] == update["to"]:
+                raise ValueError(f"{name}: unchanged component in announcement")
+        for category, positions in update["items"].items():
+            length = len(entry["changes"].get(category, []))
+            used = claimed.setdefault(category, set())
+            if not isinstance(positions, list):
+                raise ValueError(f"{name}: invalid component note indexes")
+            for pos in positions:
+                if type(pos) is not int or pos < 0 or pos >= length or pos in used:
+                    raise ValueError(f"{name}: component note index is duplicate or outside the changelog")
+                used.add(pos)
+    if updates and "changes_en" not in entry:
+        raise ValueError("Component updates need bilingual release notes")
+    return claimed
+
+
+def render_release_changes(entry, english=False):
+    """Group component fragments for people; the machine comment still consumes every original item."""
+    hidden = component_note_indexes(entry)
+    get = (lambda c: entry["changes_en"][CATEGORY_EN[c]]) if english else entry["changes"].__getitem__
+    product = {}
+    for category in entry["changes"]:
+        remaining = [item for index, item in enumerate(get(category)) if index not in hidden.get(category, ())]
+        if remaining:
+            product[CATEGORY_EN[category] if english else category] = remaining
+    blocks = []
+    for name, update in entry.get("component_updates", {}).items():
+        label = COMPONENT_LABELS[name][int(english)]
+        previous, status = update["from"], update.get("status")
+        # The bundled version itself links to that component's Release page.
+        current = f"[{update['to']}](https://github.com/ModAVD/{pins.REPOSITORIES[name]}/releases/tag/{update['to']})"
+        if status == "split":
+            version = (f"split from ModAVD, first standalone release {current}" if english
+                       else f"从主仓拆出，首个独立版本 {current}")
+        elif status == "unknown":
+            version = current
+        elif status == "held_back":
+            version = (f"held at {current} (previous bundle: {previous})" if english
+                       else f"暂缓在 {current}（上一整包：{previous}）")
+        elif previous:
+            version = f"{previous} → {current}"
+        else:
+            version = f"New: {current}" if english else f"新增 {current}"
+        blocks.append(f"- **{label} {version}**")
+        for category in checks.CATEGORIES:
+            for index in update["items"].get(category, ()):
+                blocks.append(f"  - {get(category)[index]}")
+    if blocks:
+        heading = "Component updates" if english else "组件更新"
+        return (render_changes_en(product) if english else render_changes(product),
+                f"## {heading}\n\n" + "\n".join(blocks))
+    return (render_changes_en(product) if english else render_changes(product)), ""
+
+
 def render_components(version, number, own, english=False, engine=None):
     """The announcement's component line: the emulator build and what `own` (the snapshot's) ships, each marked when
     it is new in this version. A component is new when it carries this version's number (a component repackaged for
@@ -5645,7 +5343,11 @@ def render_components(version, number, own, english=False, engine=None):
     emulator = f"0.{number}.0" if type(number) is int else number
     parts = [f"{'emulator' if english else '模拟器'} {emulator}{new(emulator)}"]
     if engine:
-        parts.append(f"{'new engine' if english else '新引擎'} {engine['version']}")
+        if engine.get("reuse"):
+            parts.append(f"new engine reuses the {engine['version']} build" if english else
+                         f"新引擎沿用 {engine['version']} 成品")
+        else:
+            parts.append(f"{'new engine' if english else '新引擎'} {engine['version']}")
     for key, name in COMPONENT_NAMES:
         part = (own or {}).get(key)
         if part:
@@ -5689,10 +5391,15 @@ def text_fields(version, number, upstream, changelog, own=None, engine=None, *, 
         components_en = components_en.rstrip(".")
         engine_text = f"；新引擎（预览）基于 QEMU 11（AOSP emu-main-next {baseline}）。"
         engine_text_en = f"; the new engine (preview) is based on QEMU 11 (AOSP emu-main-next {baseline})."
+    changes, updates = render_release_changes(log[0])
+    changes_en, updates_en = render_release_changes(log[0], english=True)
     return {"MACHINE": line, "VERSION": version, "UPSTREAM": upstream,
-            "COMPONENTS": components, "ENGINE_NEXT": engine_text, "CHANGES": render_changes(log[0]["changes"]),
+            "COMPONENTS": components, "ENGINE_NEXT": engine_text,
+            "PRODUCT_CHANGES": "\n\n## 更新内容\n\n" + changes if changes else "",
+            "COMPONENT_UPDATES": ("\n\n" + updates) if updates else "",
             "COMPONENTS_EN": components_en, "ENGINE_NEXT_EN": engine_text_en,
-            "CHANGES_EN": render_changes_en(log[0]["changes_en"])}
+            "CHANGES_EN": ("\n\n" + changes_en) if changes_en else "",
+            "COMPONENT_UPDATES_EN": ("\n\n" + updates_en) if updates_en else ""}
 
 
 def render_notes(fields):
@@ -5992,6 +5699,8 @@ def release_sources(args):
         raise ValueError("Next source offer lock collides with baseline")
     save(lock_path, lock)
     summary.append({"file": lock_path.name, "action": "registered-next-source", "sha256": sha(lock_path)})
+    if engine.get("reuse"):
+        summary.append(archive_reused_engine_sources(out, dest, Path(data["own"]["modavd"]["repo"])))
     save(summary_path, summary)
     sources_txt = dest / "SOURCES.txt"
     text = next_sources.replace_description(sources_txt.read_text(encoding="utf-8-sig"), lock, engine)
@@ -5999,25 +5708,24 @@ def release_sources(args):
 
 
 def main():
+    global HISTORY, MANIFEST_MAS30, WINDOW_MANIFEST, WINDOW_SOURCE_LOCK, PATCH_SERIES
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["snapshot", "window-snapshot", "preflight", "own", "check-owned", "assemble", "verify-zip", "patches", "replay", "incoming", "sources", "bundle", "sums", "notes", "notes-budget", "privacy-release",
-                                            "changelog-collect", "incoming-pr", "component-notes", "next-version", "component-tag", "release-version-check", "next-engine-series", "sync-next-engine", "next-ksu-profile", "chain-plan", "chain-edit",
-                                            "chain-sync", "community-check", "flutter-select", "launcher-check", "launcher-status",
-                                            "reexport-candidate", "window-source-check", "next-only-input-check", "next-only-min-updater-check", "next-only-incoming-plan"])
-    for name in ["build", "sdk", "snapshot", "baseline", "package", "apk", "launcher-repo", "ime-apk", "installer-apk", "installer-repo",
-                 "output", "manager", "community-manager", "community-flutter", "flutter-pin", "manager-repo", "ime-repo", "kernelsu-repo", "kernelsu-pin",
-                 "extras-dll", "mumu-shim", "extras-repo", "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache",
-                 # the optional new engine: its built ZIP and the build-next-manifest.json next to it
-                 "next-engine", "next-engine-manifest", "kernelsu-next-dir", "next-bridge-so", "next-gate-so",
-                 "window-archive", "window-manifest", "window-source", "next-shared-runtime", "next-shared-sources", "prefetch",
-                 # changelog-collect: the AUTO-MAS and ModAVD versions this release needs ("none" = no requirement)
-                 "min-automas", "min-updater",
-                 # component-notes
-                 "component", "sums", "notes-output",
-                 # window-snapshot (build-sdk.ps1 -WindowOnly): the base SDK's build-info.json, the built fishtank.exe,
-                 # and the capture taken before the build to compare with
-                 "base-snapshot", "fishtank", "compare"]:
+    parser.add_argument("command", choices=["prepare-history", "snapshot", "window-snapshot", "preflight", "own", "check-owned",
+                                            "assemble", "verify-zip", "patches", "replay", "incoming", "sources",
+                                            "bundle", "sums", "notes", "notes-budget", "privacy-release",
+                                            "changelog-collect", "incoming-pr", "next-version", "release-version-check",
+                                            "next-engine-series", "next-reuse-plan", "sync-next-engine", "reexport-candidate",
+                                            "window-source-check", "next-only-input-check", "next-only-min-updater-check",
+                                            "next-only-incoming-plan", "fetch-components", "resolve-components"])
+    for name in ("history", "components-dir", "component-cache", "resolved-components", "build", "sdk", "snapshot", "baseline", "package", "output",
+                 "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache", "next-engine",
+                 "next-engine-manifest", "kernelsu-next-dir", "window-archive", "window-manifest", "window-source",
+                 "next-shared-runtime", "next-shared-sources", "min-automas", "min-updater", "base-snapshot",
+                 "fishtank", "compare"):
         parser.add_argument("--" + name)
+    parser.add_argument("--refresh-components", action="store_true")
+    parser.add_argument("--offline-components", action="store_true")
+    parser.add_argument("--attachment-release", action="store_true")
     parser.add_argument("--next-only", action="store_true")
     parser.add_argument("--no-next-bridge", action="store_true", help="Explicitly omit the optional Next bridge and hold its release fragment")
     # changelog-collect: a hand-written 说明 item (what the user has to do for this version); repeatable
@@ -6029,17 +5737,14 @@ def main():
     # changelog-collect: <repository>:<changelog.d file> the previous release held that this one announces after all
     # (held files carry over by default); repeatable
     parser.add_argument("--unhold", action="append", default=[])
-    # release/<X>.<Y> of the ModAVD version: the manager and the extras library may be at the head of this branch
-    # before their tags exist
-    parser.add_argument("--release-branch")
     # the public version X.Y.Z (release.ps1 -Version); without it 0.<N>.<--patch> from --build (masN or 0.N)
     parser.add_argument("--version")
     parser.add_argument("--minor-reason", default="", help="Reason to advance the minor version without a rebuild")
     parser.add_argument("--major-reason", default="", help="Reason for an explicitly selected next major version")
     # next-version: the new engine is rebuilt for this release (advances the minor version, like a rebuilt emulator)
     parser.add_argument("--engine-rebuilt", action="store_true")
-    # preflight: every component must be tagged (release.ps1 -DraftRelease)
-    parser.add_argument("--require-tags", action="store_true")
+    parser.add_argument("--require-rebuilt-engine", action="store_true")
+    parser.add_argument("--engine-hold", action="append", default=[])
     parser.add_argument("--keep-incoming", action="append", default=[])
     parser.add_argument("--require-planned-incoming", action="store_true")
     # preflight: <repo>=<branch>, the parked development branch of each emulator source repository (AospParkBranches)
@@ -6052,25 +5757,25 @@ def main():
     parser.add_argument("--patch", type=int, default=0)
     parser.add_argument("--changelog", default=str(HERE / "config/changelog.json"))
     args = parser.parse_args()
-    # a real package always carries the ModAVDExtras files (see pinned_components); only unit tests build without
-    args.require_extras = True
-    commands = {"snapshot": snapshot_data, "window-snapshot": window_snapshot_data, "preflight": release_preflight, "own": lambda a: owned(a, True), "check-owned": owned,
-                "launcher-check": lambda a: print(json.dumps(launcher_source(a))),
-                "launcher-status": lambda a: print(launcher_status(a.launcher_repo)),
-                "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay, "incoming": incoming,
-                "sources": release_sources, "bundle": bundle, "sums": sums, "notes": notes, "notes-budget": notes_budget_command,
-                "privacy-release": privacy_release, "changelog-collect": collect_command, "incoming-pr": incoming_pr_command,
-                "component-notes": component_notes_command, "next-version": next_version_command,
-                "component-tag": component_tag_command, "release-version-check": release_version_check_command,
-                "next-engine-series": next_engine_series, "sync-next-engine": sync_next_engine, "next-ksu-profile": next_ksu_profile_command,
-                "chain-plan": chain_plan_command, "chain-edit": chain_edit_command, "chain-sync": chain_sync_command,
-                "reexport-candidate": reexport_candidate,
+    content = Path(args.repository).resolve() if args.repository else REPO
+    MANIFEST_MAS30 = content / "manifests/manifest-mas30.xml"
+    WINDOW_MANIFEST = content / "manifests/window.xml"
+    WINDOW_SOURCE_LOCK = content / "tools/build/window-source-lock.json"
+    checks.WINDOW_RUNTIME_PATH = content / "tools/build/window-runtime-files.txt"
+    PATCH_SERIES = content / "patches/series.json"
+    HISTORY = Path(args.history) if args.history else None
+    args.package = args.package or str(content / "package")
+    commands = {"prepare-history": prepare_history, "resolve-components": resolve_components_command, "fetch-components": fetch_components, "snapshot": snapshot_data, "window-snapshot": window_snapshot_data,
+                "preflight": release_preflight, "own": lambda a: owned(a, True), "check-owned": owned,
+                "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay,
+                "incoming": incoming, "sources": release_sources, "bundle": bundle, "sums": sums, "notes": notes,
+                "notes-budget": notes_budget_command, "privacy-release": privacy_release, "changelog-collect": collect_command,
+                "incoming-pr": incoming_pr_command, "next-version": next_version_command,
+                "release-version-check": release_version_check_command, "next-engine-series": next_engine_series,
+                "next-reuse-plan": next_reuse_plan,
+                "sync-next-engine": sync_next_engine, "reexport-candidate": reexport_candidate,
                 "window-source-check": window_source_check, "next-only-input-check": next_only_input_check,
-                "next-only-min-updater-check": next_only_min_updater_check,
-                "next-only-incoming-plan": next_only_incoming_plan,
-                # release.ps1 -CommunityManager latest: check the downloaded ZIP before passing it on (one JSON line)
-                "flutter-select": lambda a: print(json.dumps(select_flutter(a.community_flutter, a.output))),
-                "community-check": lambda a: print(json.dumps(community_release(a.community_manager)))}
+                "next-only-min-updater-check": next_only_min_updater_check, "next-only-incoming-plan": next_only_incoming_plan}
     try:
         # -Build 0.42 and 0.42.0 are the same build: every command, the snapshot and the ownership marker see 0.42.0
         if args.build is not None:

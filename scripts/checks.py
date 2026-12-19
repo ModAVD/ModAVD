@@ -352,14 +352,16 @@ def check_window_paths(names):
         raise ValueError("Window archive has a file/directory conflict")
 
 
+WINDOW_RUNTIME_PATH = Path(__file__).resolve().parents[1] / "tools/build/window-runtime-files.txt"
+
+
 def window_runtime_files(*, canonical=True):
     """Exact reviewed Fishtank closure, with Windows names used on the wire.
 
     The raw CMake install spells three MSVC names in lowercase. The producer
     accepts those raw names before staging; consumers require canonical names.
     """
-    path = Path(__file__).resolve().parents[1] / "tools/build/window-runtime-files.txt"
-    listed = path.read_text(encoding="utf-8").splitlines()
+    listed = WINDOW_RUNTIME_PATH.read_text(encoding="utf-8").splitlines()
     check_window_paths(listed)
     if not listed or any(n.casefold().startswith("licenses/") for n in listed):
         raise ValueError("Window runtime inventory must be nonempty and separate from the licence files")
@@ -525,6 +527,29 @@ def check_next_only(data, files):
             raise ValueError(f"Unexpected bundled SDK file in Next-only package: {rel}")
 
 
+def check_component_manifest(components, files):
+    expected = {"manager", "extras", "ime", "launcher", "bridge", "installerx", "community_nuxtui", "community_flutter"}
+    if set(components) != expected:
+        raise ValueError("Manifest component names differ from the Windows component schema")
+    seen = set()
+    for name, component in components.items():
+        apk = name in {"ime", "launcher", "installerx"}
+        keys = {"repo", "version", "files"} | ({"version_code"} if apk else set())
+        if not isinstance(component, dict) or set(component) != keys:
+            raise ValueError(f"Manifest {name}: invalid component fields")
+        if not re.fullmatch(r"ModAVD/ModAVD[A-Za-z0-9-]+", str(component["repo"])):
+            raise ValueError(f"Manifest {name}: invalid component repository")
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}(?:-[a-z]+\.[0-9]+)?", str(component["version"])):
+            raise ValueError(f"Manifest {name}: invalid component version")
+        if apk and (type(component["version_code"]) is not int or not 0 < component["version_code"] <= 2_100_000_000):
+            raise ValueError(f"Manifest {name}: invalid APK versionCode")
+        records = component["files"]
+        if not isinstance(records, dict) or not records or seen.intersection(records) or any(
+                rel not in files or files[rel] != record for rel, record in records.items()):
+            raise ValueError(f"Manifest {name}: component payload differs from the package manifest")
+        seen.update(records)
+
+
 def check_manifest(tree):
     """modavd-manifest.json lists every other file of the package with its size and SHA-256."""
     tree = Path(tree)
@@ -532,7 +557,7 @@ def check_manifest(tree):
     fields = {"schema", "version", "build", "upstream", "platform", "min_automas", "files"}
     # Optional groups: a package that carries neither the new engine nor the window program has none
     # of these, and its manifest is exactly schema 1 as before.
-    optional = {"engine_next", "window"}
+    optional = {"engine_next", "window", "components"}
     if data.get("schema") != 1 or not fields <= set(data) or set(data) - fields - optional - set(UPDATER_FIELDS):
         raise ValueError("Manifest fields differ from schema 1")
     for key in optional & set(data):
@@ -562,6 +587,8 @@ def check_manifest(tree):
                 actual[rel] = {"size": p.stat().st_size, "sha256": hashlib.file_digest(f, "sha256").hexdigest()}
     if data["files"] != actual:
         raise ValueError("Manifest file list differs from the package")
+    if "components" in data:
+        check_component_manifest(data["components"], actual)
     check_standalone_window(tree, data, actual)
     if set(UPDATER_FIELDS) & data.keys():
         check_next_only(data, actual)

@@ -10,5 +10,7 @@ Optional native bridge shim and companion for the new engine, separate
 from the classic payload. Licensed under AGPL-3.0-or-later. The companion
 also statically links the Android NDK's LLVM libc++ and libc++abi
 (Apache-2.0 WITH LLVM-exception; https://llvm.org/LICENSE.txt).
-Corresponding source: ModAVD/bridge in modavd-src.tar.xz
-in the sources ZIP of this release.
+Corresponding source: ModAVDBridge {{BRIDGE_TAG}} (commit {{BRIDGE_COMMIT}}),
+https://github.com/ModAVD/ModAVDBridge/tree/{{BRIDGE_COMMIT}}/bridge.
+Find it under ModAVDBridge/bridge in modavd-src.tar.xz in this release's
+sources ZIP.
