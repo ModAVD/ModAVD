@@ -352,14 +352,16 @@ def check_window_paths(names):
         raise ValueError("Window archive has a file/directory conflict")
 
 
+WINDOW_RUNTIME_PATH = Path(__file__).resolve().parents[1] / "tools/build/window-runtime-files.txt"
+
+
 def window_runtime_files(*, canonical=True):
     """Exact reviewed Fishtank closure, with Windows names used on the wire.
 
     The raw CMake install spells three MSVC names in lowercase. The producer
     accepts those raw names before staging; consumers require canonical names.
     """
-    path = Path(__file__).resolve().parents[1] / "tools/build/window-runtime-files.txt"
-    listed = path.read_text(encoding="utf-8").splitlines()
+    listed = WINDOW_RUNTIME_PATH.read_text(encoding="utf-8").splitlines()
     check_window_paths(listed)
     if not listed or any(n.casefold().startswith("licenses/") for n in listed):
         raise ValueError("Window runtime inventory must be nonempty and separate from the licence files")

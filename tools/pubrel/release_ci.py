@@ -5,7 +5,7 @@
                   the release commit on release/<X>.<Y>, and the release PR's merge commit having the same tree as the
                   head its body names on the Reviewed-Head line.
   close-issues    .github/workflows/close-released-issues.yml: after a release is published, go through
-                  release/<version>.issues.json on the tagged commit; for every issue whose fixing PRs are in this
+                  the issues.json attachment or release/<version>.issues.json on the tagged commit; for every issue whose fixing PRs are in this
                   release, close it (or comment), link the release, remove 0-pending-release. Issues that do not check
                   out are skipped and listed. Running it again does nothing more than what is still missing.
   issues-json     write release/<version>.issues.json (tools/pubrel/release-pr.ps1 calls it from the publish plan).
@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -71,13 +72,15 @@ class Api:
     def _call(self, method, url, body=None, accept="application/vnd.github+json"):
         if not url.startswith(self.base + "/"):
             url = f"{self.base}/{url}"
-        headers = {"Authorization": f"Bearer {self.token}", "Accept": accept, "X-GitHub-Api-Version": "2022-11-28",
+        headers = {"Accept": accept, "X-GitHub-Api-Version": "2022-11-28",
                    "User-Agent": "modavd-release-ci"}
         data = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
+        # Asset downloads redirect to storage. Only the API request needs the token.
+        request.add_unredirected_header("Authorization", f"Bearer {self.token}")
         try:
             with urllib.request.urlopen(request, timeout=120) as response:
                 return response.read(), response.headers
@@ -144,6 +147,10 @@ class Api:
             return self._call("GET", f"repos/{repo}/contents/{urllib.parse.quote(path)}?ref={ref}", accept="application/vnd.github.raw")[0]
         except NotFound:
             return None
+
+    def asset_bytes(self, repo, asset):
+        return self._call("GET", f"repos/{repo}/releases/assets/{int(asset['id'])}",
+                          accept="application/octet-stream")[0]
 
     def release_by_tag(self, repo, tag):
         try:
@@ -411,9 +418,16 @@ def issue_table(plan):
     return rows
 
 
-def release_component_record(gh, repo, version, commit, issues):
+def release_record(gh, repo, release, commit, name):
+    asset = next((a for a in release.get("assets", []) if a["name"] == name), None)
+    if asset:
+        return gh.asset_bytes(repo, asset)
+    return gh.file_bytes(repo, "release/" + name, commit)
+
+
+def release_component_record(gh, repo, version, commit, issues, release=None):
     path = f"release/{version}.components.json"
-    raw = gh.file_bytes(repo, path, commit)
+    raw = release_record(gh, repo, release or {}, commit, f"{version}.components.json")
     if raw is None:
         return None  # Releases prepared before component resolutions went into the release commit.
     selection = pins.parse_resolved(json.loads(raw.decode("utf-8")), version)
@@ -435,12 +449,12 @@ def close_issues(gh, repo, tag, dry_run=False):
     commit = gh.ref_commit(repo, f"tags/{tag}")
     if not commit:
         return 1, [f"{repo} 没有 tag {tag}"]
-    raw = gh.file_bytes(repo, f"release/{version}.issues.json", commit)
+    raw = release_record(gh, repo, release, commit, f"{version}.issues.json")
     if raw is None:
         return 1, [f"{tag}（{commit[:12]}）上没有 release/{version}.issues.json：发版 PR 要带上它（tools/pubrel/release-pr.ps1 生成）"]
     try:
         data = load_issues(json.loads(raw.decode("utf-8")), version)
-        resolution = release_component_record(gh, repo, version, commit, data)
+        resolution = release_component_record(gh, repo, version, commit, data, release)
     except (ValueError, UnicodeDecodeError) as e:
         return 1, [f"release/{version}.issues.json 或组件记录不对：{e}"]
     notes = []
@@ -488,7 +502,21 @@ def reviewed_heads(body):
     return REVIEWED_RE.findall((body or "").replace("\r\n", "\n"))
 
 
-def verify_release(gh, repo, version, release, downloaded, sums_asset):
+def check_attachment_target(version, commit):
+    # The read-only workflow checks out main with full history. Tags may share a commit.
+    tags = subprocess.check_output(["git", "tag", "--list", "v*", "--sort=-version:refname"], text=True)
+    key = tuple(map(int, version.split(".")))
+    previous = next((t for t in tags.splitlines() if VERSION_RE.fullmatch(t[1:])
+                     and tuple(map(int, t[1:].split("."))) < key), None)
+    if not previous or previous[1:].rsplit(".", 1)[0] != version.rsplit(".", 1)[0]:
+        raise ValueError("附件发版必须沿用上一版的发版线")
+    if subprocess.run(["git", "diff", "--quiet", previous, commit, "--", "package", "patches", "incoming",
+                       "changelog.d", "manifests", "tools/build/window-source-lock.json",
+                       "tools/build/window-runtime-files.txt"]).returncode:
+        raise ValueError(f"{previous} 到 {commit[:12]} 的进包内容不一致或无法核对")
+
+
+def verify_release(gh, repo, version, release, downloaded, sums_asset, records=None):
     """Problems with a (draft) release, as a list of strings (empty = it may be published), and what was checked.
     release: the release as the API lists it; downloaded: sha256sum output of every downloaded asset;
     sums_asset: the bytes of the downloaded SHA256SUMS.txt asset (None if there was none)."""
@@ -523,11 +551,32 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset):
         problems.append(f"发版提交 {commit[:12]} 不在 {branch} 上（{status}）")
     info.append(f"发版提交 `{commit}`（{branch} 的头 `{branch_head[:12]}`）")
 
+    assets = {a["name"]: a for a in release.get("assets") or []}
+    attached = f"{version}.components.json" in assets
+    if attached:
+        names = {f"{version}.{suffix}" for suffix in ("md", "SHA256SUMS.txt", "sources.SHA256SUMS.txt", "assets.json",
+                                                       "components.json", "issues.json", "changelog.json", "changelog-held.json")}
+        if f"{version}.engine-sources.json" in assets:
+            names.add(f"{version}.engine-sources.json")
+        if not records or set(records) != names or not names <= assets.keys():
+            return problems + ["发版附件记录不完整"], info
+        if commit != branch_head:
+            problems.append(f"附件发版的目标不是 {branch} 的头")
+        try:
+            check_attachment_target(version, commit)
+        except ValueError as exc:
+            problems.append(str(exc))
+
+    def read_record(suffix):
+        name = f"{version}.{suffix}"
+        return records[name] if attached else gh.file_bytes(repo, "release/" + name, commit)
+
     try:
         # Legacy releases have no component record and retain their original release check.
-        record = release_component_record(gh, repo, version, commit, None)
+        raw_record = read_record("components.json")
+        record = pins.parse_resolved(json.loads(raw_record), version) if raw_record is not None else None
         if record is not None:
-            raw_issues = gh.file_bytes(repo, f"release/{version}.issues.json", commit)
+            raw_issues = read_record("issues.json")
             if raw_issues is None:
                 raise ValueError("missing issues.json for the component resolution")
             issue_data = load_issues(json.loads(raw_issues.decode("utf-8")), version)
@@ -537,8 +586,8 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset):
         problems.append(f"发版组件记录不对：{exc}")
 
     # assets against release/<version>.SHA256SUMS.txt on that commit
-    sums_bytes = gh.file_bytes(repo, f"release/{version}.SHA256SUMS.txt", commit)
-    notes_bytes = gh.file_bytes(repo, f"release/{version}.md", commit)
+    sums_bytes = read_record("SHA256SUMS.txt")
+    notes_bytes = read_record("md")
     if sums_bytes is None or notes_bytes is None:
         return problems + [f"{commit[:12]} 上没有 release/{version}.SHA256SUMS.txt 或 release/{version}.md"], info
     listed = parse_sums(sums_bytes.decode("utf-8"))
@@ -549,7 +598,8 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset):
         problems.append(f"附件 SHA256SUMS.txt 的内容和 {commit[:12]} 上的 release/{version}.SHA256SUMS.txt 不一样")
     expected = {main_zip: listed.get(main_zip), src_zip: listed.get(src_zip),
                 sums_name: hashlib.sha256(sums_asset).hexdigest() if sums_asset is not None else None}
-    assets = {a["name"]: a for a in release.get("assets") or []}
+    if attached:
+        expected.update({name: hashlib.sha256(data).hexdigest() for name, data in records.items()})
     got = parse_sums(downloaded)
     if sorted(assets) != sorted(expected):
         problems.append(f"附件应该正好是 {', '.join(sorted(expected))}：现在是 {', '.join(sorted(assets)) or '没有'}")
@@ -567,6 +617,9 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset):
         info.append(f"`{got[name]}`  {name}")
     if norm(release.get("body") or "") != norm(notes_bytes.decode("utf-8")):
         problems.append(f"Release 说明和 {commit[:12]} 上的 release/{version}.md 不一样")
+
+    if attached:
+        return problems, info
 
     # the release PR: merged into the release branch as this commit; the reviewed head named in its body has this tree
     prs = [p for p in gh.commit_pulls(repo, commit)
@@ -673,12 +726,13 @@ def main(argv=None, gh=None):
         release = json.loads(Path(args.release_json).read_text(encoding="utf-8"))
         downloaded = Path(args.downloaded).read_text(encoding="utf-8")
         sums_asset = Path(args.sums_asset).read_bytes() if Path(args.sums_asset).is_file() else None
-        problems, info = verify_release(gh, args.repo, args.version, release, downloaded, sums_asset)
+        records = {p.name: p.read_bytes() for p in Path(args.release_json).parent.glob(f"{args.version}.*") if p.is_file()}
+        problems, info = verify_release(gh, args.repo, args.version, release, downloaded, sums_asset, records)
         lines = [f"## 核对 ModAVD {args.version} 的 Release", ""] + [f"- {md(i)}" for i in info]
         if problems:
             lines += ["", "### 对不上，不能发布", ""] + [f"- {md(x)}" for x in problems]
         else:
-            lines += ["", "全部对上：附件 = 发版提交上的校验表，说明 = release 文件，合并提交 = 审过的头。可以发布。"]
+            lines += ["", "附件、说明和目标提交核对通过，可以发布。"]
         write_summary(args.summary, lines)
         return 1 if problems else 0
     except Exception as e:   # noqa: BLE001

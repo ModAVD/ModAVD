@@ -26,6 +26,8 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 # The ModAVD checkout these tools are in (tools/pubrel -> the repository root).
 REPO = HERE.parents[1]
+# The CLI binds package inputs to --repository. Code, policy and the scanner stay in this checkout.
+HISTORY = None
 sys.path.insert(0, str(REPO / "scripts"))
 import checks
 import window_source
@@ -484,6 +486,42 @@ def engine_rebuilt_since(engine_version, previous_tag):
     return bool(engine_version) and checks.version_key("v" + engine_version) > checks.version_key(previous_tag)
 
 
+def prepare_history(args):
+    """Stage only the prior records needed by the chain. An API error is not a missing attachment."""
+    repo = args.repository
+    tag = previous_release_tag(repo, None)
+    if not tag:
+        raise ValueError(f"{repo} has no release tag; fetch the tags first")
+    root = Path(args.output) / tag
+    root.mkdir(parents=True, exist_ok=True)
+    version = tag[1:]
+    names = {f"{version}.{suffix}" for suffix in ("components.json", "engine-sources.json",
+                                                   "changelog.json", HELD_FILE)}
+    if not args.offline_components:
+        remote = ("--repo", "ModAVD/ModAVD")
+        assets = json.loads(run("gh", "release", "view", tag, *remote, "--json", "assets"))["assets"]
+        available = {a["name"] for a in assets}
+        # Only the current Release decides which records exist, even on a retry.
+        for name in names:
+            (root / name).unlink(missing_ok=True)
+        for name in sorted(names & available):
+            (root / name).write_bytes(run("gh", "release", "download", tag, *remote, "--pattern", name, "--output", "-"))
+    attached = (root / f"{version}.components.json").is_file()
+    for name in ("changelog.json", HELD_FILE):
+        attachment = root / f"{version}.{name}"
+        if attachment.is_file():
+            data = load(attachment)
+        else:
+            if attached:
+                raise ValueError(f"{tag}: missing Release attachment {attachment.name}")
+            path = "tools/pubrel/config/" + name
+            if not git(repo, "ls-tree", tag, "--", path):
+                raise ValueError(f"{tag}: missing {path}")
+            data = historic_json(repo, tag, path)
+        save(root / name, data)
+    print(tag)
+
+
 def previous_package(repo, changelog):
     """(tag, build) of the newest released ModAVD version: the highest release tag of the checkout `repo` and the build
     changelog.json records for it."""
@@ -828,7 +866,7 @@ def resolve_components_command(args):
     else:
         if args.offline_components:
             raise ValueError("Offline component resolution needs a saved table or --components-dir")
-        policy = pins.load_pins(Path(args.repository) / "tools/pubrel/config/components.json" if args.repository else None)
+        policy = pins.load_pins()
         data = pins.resolve(policy, version)
         pins.write_resolution(path, data)
     pins.report_overrides(data["components"])
@@ -838,85 +876,17 @@ def resolve_components_command(args):
 def previous_component_records(repo, before_tag):
     """Read the exact previous package record, not today's latest tags."""
     if not before_tag:
-        return {}, False
-    def text_from_release(path):
-        location = f"{before_tag}:{path}"
-        if not git(repo, "ls-tree", before_tag, "--", path):
-            return None
-        return git(repo, "show", location)
-
-    def json_from_release(path):
-        text = text_from_release(path)
-        return json.loads(text) if text is not None else None
-
-    version = before_tag.removeprefix("v")
-    recorded = json_from_release(f"release/{version}.components.json")
-    if recorded is not None:
-        return pins.parse_resolved(recorded, version, partial=True)["components"], True
-    exact = {}
-    if historical := json_from_release("tools/pubrel/config/components.json"):
-        exact.update({name: row for name, row in pins.parse_pins(historical)["components"].items() if row.get("tag")})
-    if legacy := json_from_release(f"release/{version}.issues.json"):
-        for name, tag in {"manager": legacy.get("manager"), **legacy.get("components", {})}.items():
-            if name in pins.REPOSITORIES and tag is not None:
-                if name not in ("installerx", "community_nuxtui", "community_flutter") and not tag.startswith("v"):
-                    tag = "v" + tag
-                pins.tag_key(name, tag)
-                exact[name] = {"tag": tag}
-    if "launcher" not in exact and (launcher := json_from_release("tools/pubrel/config/launcher.json")):
-        tag, commit = "v" + launcher["version"], launcher["commit"]
-        pins.tag_key("launcher", tag)
-        if not pins.COMMIT.fullmatch(commit):
-            raise ValueError("Historical launcher.json does not record a commit")
-        exact["launcher"] = {"tag": tag, "commit": commit, "untagged": True}
-    if "installerx" not in exact:
-        old_tools = text_from_release("tools/pubrel/release_tools.py") or ""
-        old_install = re.search(r'(?ms)^INSTALLER_UPSTREAM\s*=\s*\{(.*?)^\}', old_tools)
-        old_tag = (re.search(r'(?m)^\s*"tag":\s*"([^"]+)"', old_install[1]) if old_install else None)
-        if old_tag:
-            pins.tag_key("installerx", old_tag[1])
-            exact["installerx"] = {"tag": old_tag[1]}
-    if "bridge" not in exact and git(repo, "ls-tree", before_tag, "--", "bridge", "prefetch"):
-        exact["bridge"] = {"status": "split"}
-    # Older asset indexes and announcement headers only establish versions they explicitly name.
-    assets = json_from_release(f"release/{version}.assets.json") or {}
-    text = text_from_release(f"release/{version}.md") or ""
-    heading = "\n".join(line for line in text.splitlines() if line.startswith(f"ModAVD {version},")
-                        or line.startswith(f"ModAVD {version}，")) + "\n" + text.split("\n", 1)[0]
-    verified = verified_legacy_component_versions(before_tag, assets)
-    for name, tag in (legacy_announcement_versions(assets, heading) | verified).items():
-        exact.setdefault(name, {"tag": tag})
-    return exact, False
-
-
-def verified_legacy_component_versions(before_tag, assets):
-    """First migration only: known bundled executables were matched by SHA-256 to their upstream release ZIP members."""
-    evidence = load(HERE / "config/legacy-component-bundles.json").get(before_tag)
-    if not evidence or assets.get(evidence["asset"], {}).get("sha256") != evidence["sha256"]:
         return {}
-    return {name: row["tag"] for name, row in evidence["components"].items()}
-
-
-def legacy_announcement_versions(assets, heading):
-    versions = {}
-    if manager := re.search(r"(?:管理器|\bmanager)\s+v?([0-9]+\.[0-9]+\.[0-9]+)\b", heading):
-        versions["manager"] = "v" + manager[1]
-    for name, label, family, archive in (
-        ("community_nuxtui", "NuxtUI", "nuxtui", COMMUNITY_ZIP),
-        ("community_flutter", "FlutterUI", "flutterui", FLUTTER_ZIP),
-    ):
-        candidates = {"v" + match[1].removeprefix("v") for asset in assets
-                      if (match := archive.fullmatch(asset))}
-        candidates.update("v" + found for found in re.findall(
-            rf"(?i)\b{label}\s+v?([0-9]+\.[0-9]+\.[0-9]+(?:-{family}\.[0-9]+)?)\b", heading))
-        if len(candidates) == 1:
-            candidate = next(iter(candidates))
-            try:
-                pins.tag_key(name, candidate)
-            except ValueError:
-                continue
-            versions[name] = candidate
-    return versions
+    version = before_tag.removeprefix("v")
+    name = f"{version}.components.json"
+    attachment = HISTORY / before_tag / name if HISTORY else None
+    if attachment and attachment.is_file():
+        recorded = load(attachment)
+    elif git(repo, "ls-tree", before_tag, "--", f"release/{name}"):
+        recorded = historic_json(repo, before_tag, f"release/{name}")
+    else:
+        raise ValueError(f"{before_tag}: missing {name} in both Release assets and the tagged release/ directory")
+    return pins.parse_resolved(recorded, version)["components"]
 
 
 def collect_sources(args, version, before_tag):
@@ -924,7 +894,7 @@ def collect_sources(args, version, before_tag):
     modavd = getattr(args, "repository", None) or str(REPO)
     sources = [("ModAVD", modavd, "HEAD", "", version, ...)]
     records = pins.component_resolution(args, version)["components"]
-    previous, recorded = previous_component_records(modavd, before_tag)
+    previous = previous_component_records(modavd, before_tag)
     root, offline = pins.input_root(args)
     if not offline:
         manager = records["manager"]
@@ -939,28 +909,13 @@ def collect_sources(args, version, before_tag):
         old = previous.get(name, {})
         since = old.get("tag")
         args._component_previous[name] = since
-        if status := old.get("status"):
-            args._component_status[name] = status
-        elif since and pins.tag_key(name, pin["tag"]) < pins.tag_key(name, since):
+        if since and pins.tag_key(name, pin["tag"]) < pins.tag_key(name, since):
             args._component_status[name] = "held_back"
-        elif not since and before_tag and not recorded:
-            args._component_status[name] = "unknown"
-            print(f"{pin['repo']}: previous packaged version could not be established from {before_tag}; "
-                  f"showing current {pin['tag']} only, without an assumed changelog range")
         repo = commit = None
-        if name not in pins.EXTERNAL_COMPONENTS and args._component_status.get(name) not in ("held_back", "unknown"):
+        if name not in pins.EXTERNAL_COMPONENTS and name not in args._component_status:
             repo, commit = pins.source_checkout(root, name, pin, offline=offline)
-            if since and old.get("untagged"):
-                old_commit = old["commit"]
-                if not offline:
-                    git(repo, "fetch", "--no-tags", f"https://github.com/{pin['repo']}.git", old_commit)
-                if git(repo, "rev-parse", "--verify", f"{old_commit}^{{commit}}") != old_commit:
-                    raise ValueError(f"{pin['repo']}: missing historical launcher commit")
-                since = old_commit
-            elif since:
-                found = component_tag_here(args, repo, pin["repo"], since)
-                if old.get("commit") is not None and found != old["commit"]:
-                    raise ValueError(f"{pin['repo']}: prior package tag {since} no longer points at its recorded commit")
+            if since and component_tag_here(args, repo, pin["repo"], since) != old["commit"]:
+                raise ValueError(f"{pin['repo']}: prior package tag {since} no longer points at its recorded commit")
         sources.append((pins.REPOSITORIES[name], repo, commit, pin["repo"], pin["tag"].removeprefix("v"), since))
     return sources
 
@@ -1507,9 +1462,9 @@ def preflight(args):
     check_agpl(args.package)
     check_lgpl(args.package)
     check_gpl(args.package)
-    # modavd-src takes LICENSE and NOTICE from HEAD
-    if changed(REPO, *OWN_SOURCES_ROOT.values()):
-        raise ValueError("Uncommitted changes under " + ", ".join(OWN_SOURCES_ROOT.values()) + "; commit first")
+    # LICENSE comes from the recorded package commit. NOTICE belongs to the tool checkout.
+    if changed(REPO, OWN_SOURCES_ROOT["NOTICE"]):
+        raise ValueError("Uncommitted changes under " + OWN_SOURCES_ROOT["NOTICE"] + "; commit first")
     own = checked_sources(args)
     if next_only or window_input:
         require_window_manager(own)
@@ -2174,7 +2129,7 @@ def read_inventory(path=SDK_INVENTORY, optional_path=SDK_INVENTORY_OPTIONAL):
     return base, groups, {r["文件"]: r for r in rows + optional}
 
 
-def next_series(path=PATCH_SERIES):
+def next_series(path=None):
     """The new engine's planned groups in this checkout's patches/series.json (dir next/...), as
     {dir, repo, base, patches, tree}. Its build manifest has to agree with these."""
     path = Path(PATCH_SERIES if path is None else path)
@@ -2485,13 +2440,15 @@ def historic_json(repo, commit, file):
 def historical_next_sources(repo, version, built, digest, groups):
     """Select a complete published artifact match by release tag, never by a newer working-tree file."""
     low, high = checks.version_key("v" + built), checks.version_key("v" + version)
-    tags = sorted(release_tags(repo).items(), key=lambda item: item[1][0], reverse=True)
+    # Later repacks can share this commit without publishing their own source tags.
+    tags = sorted(release_tags(repo).items(), key=lambda item: item[1][0])
     for tag, (key, commit) in tags:
         if not low <= key < high:
             continue
         # A release that reused these bytes did not publish new source tags.
         reused_record = "release/" + tag.removeprefix("v") + ".engine-sources.json"
-        if git(repo, "ls-tree", commit, "--", reused_record):
+        if (HISTORY and (HISTORY / tag / Path(reused_record).name).is_file()
+                or git(repo, "ls-tree", commit, "--", reused_record)):
             continue
         try:
             base = git(repo, "show", f"{commit}:patches/BASE.md")
@@ -2545,7 +2502,7 @@ def archive_reused_engine_sources(out, dest, repo):
     if registration is None:
         return
     path = dest / "engine-sources.json"
-    save(path, registration)
+    path.write_text(json.dumps(registration, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     payload = {}
     for record in registration["series"]:
         payload.update(historical_patch_files(repo, registration["commit"], record))
@@ -2700,17 +2657,19 @@ WINDOW_QT_MODULES = ("qtbase", "qtdeclarative", "qtimageformats", "qtpositioning
 
 def window_registration(baseline, version, source):
     """Verify the claimed release and checkout before trusting the official Qt baseline."""
-    base = REPO / "patches/BASE.md"
+    # The patch groups and window manifest belong to the same content checkout.
+    patches = WINDOW_MANIFEST.parents[1] / "patches"
+    base = patches / "BASE.md"
     lock, records = window_source.read_lock(WINDOW_SOURCE_LOCK.read_bytes(), WINDOW_MANIFEST.read_bytes(),
                                            version, base.read_text(encoding="utf-8"))
-    series = load(REPO / "patches/series.json")
+    series = load(patches / "series.json")
     window_source.check_reused_groups(records, series, version)
     for path in window_source.PATCH_ROOTS:
         record = records[path]
         group = record["patch_group"]
         matched = [entry for entry in series if entry["dir"] == group]
         if (len(matched) != 1 or matched[0].get("repo") != path or matched[0].get("tree") != record["tree"]
-                or not (REPO / "patches" / group).is_dir()):
+                or not (patches / group).is_dir()):
             raise ValueError(f"Independent window patch/source registration differs: {path} ({group}); "
                              f"see {window_source.LOCK_GUIDE}")
     if not baseline:
@@ -3909,17 +3868,30 @@ def platform_summary(platforms):
     return " / ".join(sorted(found, key=lambda p: (rank.get(p, len(rank)), p)))
 
 
+def write_patch_records(out, published, records, text, attachments):
+    if attachments:
+        old_records, old_text, repo = published
+        if records != old_records or text != old_text:
+            raise ValueError("新增补丁或 BASE.md 登记，换新工作目录加 -RequireReleasePr 走发版 PR")
+        for name in ("series.json", "BASE.md"):
+            copy(repo / "patches" / name, out / "patches" / name)
+    else:
+        save(out / "patches/series.json", records)
+        (out / "patches/BASE.md").write_text(text, encoding="utf-8", newline="\n")
+
+
 def export_patches(args):
     out = Path(args.output)
     data = load(out / "snapshot.json")
+    attachments = getattr(args, "attachment_release", False)
     if data.get("next_only"):
         # The independent window descriptor already verifies its published AOSP source. Update the checked
         # Next engine row, but do not claim a new Classic build, copy or replay an imaginary Classic series.
-        records, text, _ = published_patches(data)
+        published = published_patches(data)
+        records, text, _ = published
         lines = text.split("\n")
         merge_next_engine_version(lines, data["engine_next"], data["version"])
-        save(out / "patches/series.json", records)
-        (out / "patches/BASE.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
+        write_patch_records(out, published, records, "\n".join(lines), attachments)
         save(out / "logs/patch-dirs.json", {})
         save(out / "logs/patch-series.json", [])
         return
@@ -3978,7 +3950,8 @@ def export_patches(args):
         # already published keeps its directory: its export moves out of patches/, so only new directories are
         # there to copy into the checkout.
         records, text, dirs = merge_patch_records(series_log, *published, out, data["version"], build_number(data["build"]),
-                                                  engine=data.get("engine_next"), window=data.get("window_build"))
+                                                  engine=data.get("engine_next"), window=data.get("window_build"),
+                                                  record_repack=not attachments)
         for s in series_log:
             if not dirs[series_key(s)]["new"]:
                 moved = out / "work/patches-reused" / safe_rel(s["dir"])
@@ -3988,8 +3961,7 @@ def export_patches(args):
         for d in sorted((out / "patches").iterdir()):
             if d.is_dir() and not any(d.iterdir()):
                 d.rmdir()
-        save(out / "patches/series.json", records)
-        (out / "patches/BASE.md").write_text(text, encoding="utf-8", newline="\n")
+        write_patch_records(out, published, records, text, attachments)
         save(out / "logs/patch-dirs.json", dirs)
         print("Patch directories: " + "; ".join(f"{r} -> {d['dir']} ({'new' if d['new'] else 'already published'})"
                                                  for r, d in dirs.items()))
@@ -4278,6 +4250,8 @@ def sync_next_engine(args):
     if next_engine_rows(after) != next_engine_rows(exported):
         raise ValueError("patches/BASE.md: new engine history differs from the package export")
     if after != before:
+        if getattr(args, "attachment_release", False):
+            raise ValueError("patches/BASE.md: new engine registration requires a release PR")
         path.write_text(after, encoding="utf-8", newline="\n")
 
 
@@ -4325,7 +4299,7 @@ def merge_window_version(lines, window, classic, wdirs, columns):
     lines.insert(head + 2, row)
 
 
-def merge_patch_records(series_log, published, base_text, repo, out, version, number, engine=None, window=None):
+def merge_patch_records(series_log, published, base_text, repo, out, version, number, engine=None, window=None, *, record_repack=True):
     """series.json and BASE.md for the release checkout: the published ones with this release added.
 
     A series with the repository, base and head of a published one is that series: it keeps the published directory
@@ -4376,7 +4350,7 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
         if row[1:] != want:
             raise ValueError(f"patches/BASE.md: the row for {build_id} names {row[1:]}, this build exports {want}")
         # the version as a whole (0.4.0 is not in 0.40.0)
-        if not re.search(rf"(?<![0-9.]){re.escape(version)}(?![0-9])", row[0]):
+        if record_repack and not re.search(rf"(?<![0-9.]){re.escape(version)}(?![0-9])", row[0]):
             # another version of a published build: 0.37.0（`Pkg.BuildId=mas-37`；0.37.1 相同）
             row[0] = re.sub(r"）$", f"；{version} 相同）", row[0]) if row[0].endswith("）") else f"{row[0]}（{version} 相同）"
             lines[row_index] = "| " + " | ".join(row) + " |"
@@ -4940,6 +4914,15 @@ def sources(args):
             annotated_manifest((baseline / "source/manifest-aosp-base.xml").read_text(encoding="utf-8-sig"), base,
                                data["build"], series, data["upstream"], published_series),
             encoding="utf-8")
+        # Reusing a build does not regenerate the manifest just to change its header date.
+        for manifest in dest.glob("manifest-*.xml"):
+            original = Path(data["own"]["modavd"]["repo"]) / "manifests" / manifest.name
+            if original.is_file():
+                old_text = original.read_text(encoding="utf-8")
+                new_text = manifest.read_text(encoding="utf-8")
+                date = r"\d{4}-\d{2}-\d{2} 生成"
+                if re.sub(date, "", old_text, count=1) == re.sub(date, "", new_text, count=1):
+                    shutil.copyfile(original, manifest)
         text = (baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
         # "ModAVD-37.2.10-mas30.zip" is the main ZIP name, which is now ModAVD-<version>-<platform>.zip.
         text = text.replace("ModAVD-37.2.10-mas30", package_name(data["version"])).replace("37.2.10-mas30", data["version"])
@@ -5031,10 +5014,9 @@ def own_sources(out, dest, own):
     modavd-src/, then the public repositories as published, each under its own folder (see OWN_SOURCES_NAME).
     Reproducible: git archive stamps every entry with its commit time and fixed owner and modes, the root files get
     the newest of those commit times, the parts go in a fixed order, xz at a fixed preset."""
-    repo = REPO
-    if changed(repo, *OWN_SOURCES_ROOT.values()):
-        raise ValueError("Uncommitted changes under " + ", ".join(OWN_SOURCES_ROOT.values()) + "; the source bundle takes them from HEAD")
-    rev = git(repo, "rev-parse", "HEAD")
+    if changed(REPO, OWN_SOURCES_ROOT["NOTICE"]):
+        raise ValueError("Commit the source NOTICE before packaging")
+    tools_commit = git(REPO, "rev-parse", "HEAD")
     parts = [("ModAVDManager", own["manager"]["repo"], own["manager"]["commit"], [])]
     if own["ime"]:
         parts.append(("ModAVDHostIME", own["ime"]["repo"], own["ime"]["commit"], []))
@@ -5059,6 +5041,8 @@ def own_sources(out, dest, own):
     tar = work / OWN_SOURCES_NAME[:-3]
     with tarfile.open(tar, "w", format=tarfile.PAX_FORMAT) as target:
         for entry, path in OWN_SOURCES_ROOT.items():
+            repo, rev = ((own["modavd"]["repo"], own["modavd"]["commit"]) if entry == "LICENSE"
+                         else (REPO, tools_commit))
             blob = run("git", "-C", repo, "--no-optional-locks", "cat-file", "blob", f"{rev}:{path}")
             if entry == "LICENSE" and hashlib.sha256(blob).hexdigest() != AGPL_SHA256:
                 raise ValueError(f"{path} at {rev[:12]} is not the AGPL-3.0 full text with LF line endings")
@@ -5708,15 +5692,16 @@ def release_sources(args):
 
 
 def main():
+    global HISTORY, MANIFEST_MAS30, WINDOW_MANIFEST, WINDOW_SOURCE_LOCK, PATCH_SERIES
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["snapshot", "window-snapshot", "preflight", "own", "check-owned",
+    parser.add_argument("command", choices=["prepare-history", "snapshot", "window-snapshot", "preflight", "own", "check-owned",
                                             "assemble", "verify-zip", "patches", "replay", "incoming", "sources",
                                             "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "incoming-pr", "next-version", "release-version-check",
                                             "next-engine-series", "next-reuse-plan", "sync-next-engine", "reexport-candidate",
                                             "window-source-check", "next-only-input-check", "next-only-min-updater-check",
                                             "next-only-incoming-plan", "fetch-components", "resolve-components"])
-    for name in ("components-dir", "component-cache", "resolved-components", "build", "sdk", "snapshot", "baseline", "package", "output",
+    for name in ("history", "components-dir", "component-cache", "resolved-components", "build", "sdk", "snapshot", "baseline", "package", "output",
                  "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache", "next-engine",
                  "next-engine-manifest", "kernelsu-next-dir", "window-archive", "window-manifest", "window-source",
                  "next-shared-runtime", "next-shared-sources", "min-automas", "min-updater", "base-snapshot",
@@ -5724,6 +5709,7 @@ def main():
         parser.add_argument("--" + name)
     parser.add_argument("--refresh-components", action="store_true")
     parser.add_argument("--offline-components", action="store_true")
+    parser.add_argument("--attachment-release", action="store_true")
     parser.add_argument("--next-only", action="store_true")
     parser.add_argument("--no-next-bridge", action="store_true", help="Explicitly omit the optional Next bridge and hold its release fragment")
     # changelog-collect: a hand-written 说明 item (what the user has to do for this version); repeatable
@@ -5755,8 +5741,15 @@ def main():
     parser.add_argument("--patch", type=int, default=0)
     parser.add_argument("--changelog", default=str(HERE / "config/changelog.json"))
     args = parser.parse_args()
-    args.package = args.package or str(REPO / "package")
-    commands = {"resolve-components": resolve_components_command, "fetch-components": fetch_components, "snapshot": snapshot_data, "window-snapshot": window_snapshot_data,
+    content = Path(args.repository).resolve() if args.repository else REPO
+    MANIFEST_MAS30 = content / "manifests/manifest-mas30.xml"
+    WINDOW_MANIFEST = content / "manifests/window.xml"
+    WINDOW_SOURCE_LOCK = content / "tools/build/window-source-lock.json"
+    checks.WINDOW_RUNTIME_PATH = content / "tools/build/window-runtime-files.txt"
+    PATCH_SERIES = content / "patches/series.json"
+    HISTORY = Path(args.history) if args.history else None
+    args.package = args.package or str(content / "package")
+    commands = {"prepare-history": prepare_history, "resolve-components": resolve_components_command, "fetch-components": fetch_components, "snapshot": snapshot_data, "window-snapshot": window_snapshot_data,
                 "preflight": release_preflight, "own": lambda a: owned(a, True), "check-owned": owned,
                 "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay,
                 "incoming": incoming, "sources": release_sources, "bundle": bundle, "sums": sums, "notes": notes,

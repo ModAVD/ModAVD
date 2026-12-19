@@ -37,6 +37,8 @@ param(
     # its manifests/manifest-*.xml are synced and the incoming/<topic> folders this release takes in are removed
     # (the patches and the release notes go to the output folder). Default: the checkout these tools are in.
     [string]$Repository,
+    [string]$History,
+    [switch]$AttachmentRelease,
     # merged incoming\<topic> held for a later release; every other merged topic must be in the new series
     [string[]]$KeepIncoming = @(),
     [switch]$RequirePlannedIncoming, # release-chain has already planned the shared changelog/issues holds
@@ -148,11 +150,11 @@ if ($OutputName -notin @($defaultName, "$defaultName-check")) { throw "OutputNam
 if (-not $NextOnly) { $EmuSrc = Use-Local EmuSrc $EmuSrc '-EmuSrc' }
 if (-not $OutputRoot) { $OutputRoot = Join-Path (Use-Local TempRoot $null '-OutputRoot') 'pubrel' }
 $Baseline = Use-Local Baseline $Baseline '-Baseline'
-if (-not $Package) { $Package = (Join-Path $PSScriptRoot '../../package') }
 # 预检按 SDK 快照列这次重编相对上一版的提交；沿用旧构建时才比较本机配置 AospParkBranches 里的停放分支
 $parks = Use-Local AospParkBranches $null '' -Optional
 $parkArgs = @(if ($parks -and -not $NextOnly) { '--emu-src'; $EmuSrc; foreach ($k in @($parks.Keys)) { '--aosp-park'; "$k=$($parks[$k])" } })
 if (-not $Repository) { $Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
+if (-not $Package) { $Package = Join-Path $Repository 'package' }
 if (-not $MinFreeGB) { $MinFreeGB = [int](Use-Local MinFreeGB $null '-MinFreeGB' -Optional) }
 if (-not $MinFreeGB) { $MinFreeGB = 120 }
 # 私有规则在第 8 步才用，先确认有，免得跑完前七步才停
@@ -228,6 +230,7 @@ if (-not $ResolvedComponents) {
 if (Test-Inside $ResolvedComponents @($out)) { throw 'Resolved component table cannot be inside the release output' }
 $componentArgs += @('--resolved-components', $ResolvedComponents)
 $public = @('--repository', $Repository) + $protectArgs
+if ($History) { $public += @('--history', $History) }
 Run-Python (@('preflight') + $sdkArgs + @('--build', $Build, '--min-free-gb', $MinFreeGB,
     '--baseline', $Baseline, '--package', $Package, '--output', $out) + $public + $componentArgs + $engineArgs + $parkArgs + $texts)
 if (Test-Path -LiteralPath $out) {
@@ -256,10 +259,11 @@ Step 2 '打主包 ZIP（没有顶层目录，UTF-8 文件名）' {
         if ($LASTEXITCODE -ne 0) { throw "7-Zip 返回 $LASTEXITCODE（主包）" }
     } finally { Pop-Location }
 }
-Step 3 'verify-zip：内容、条目路径、UTF-8 标志、排除文件、清单' { Run-Python (@('verify-zip') + $common) }
+Step 3 'verify-zip：内容、条目路径、UTF-8 标志、排除文件、清单' { Run-Python (@('verify-zip', '--repository', $Repository) + $common) }
 Step 4 '导出补丁并逐提交回放比对树和作者，核对并移除已收录的 incoming' {
     $classicSourceArgs = @(if (-not $NextOnly) { '--emu-src', $EmuSrc })
-    Run-Python (@('patches') + $classicSourceArgs + $common)
+    $recordArgs = @(if ($AttachmentRelease) { '--attachment-release' })
+    Run-Python (@('patches') + $classicSourceArgs + $common + $recordArgs)
     Run-Python (@('replay') + $classicSourceArgs + $common)
     $keepArgs = @($KeepIncoming | ForEach-Object { '--keep-incoming', $_ })
     $incomingMode = @(if ($NextOnly) { '--next-only' })
@@ -268,7 +272,7 @@ Step 4 '导出补丁并逐提交回放比对树和作者，核对并移除已收
 }
 Step 5 '复用源码、打不压缩的源码总包、同步仓库清单' {
     $sourceArgs = if ($NextOnly) { @('--next-shared-sources', $NextSharedSources) } else { @('--emu-src', $EmuSrc) }
-    Run-Python (@('sources', '--baseline', $Baseline, '--min-free-gb', $MinFreeGB) + $sourceArgs + $common + $windowSourceArgs)
+    Run-Python (@('sources', '--repository', $Repository, '--baseline', $Baseline, '--min-free-gb', $MinFreeGB) + $sourceArgs + $common + $windowSourceArgs)
     Run-Python (@('bundle', '--sevenzip', $SevenZip, '--repository', $Repository) + $protectArgs + $common)
 }
 Step 6 '生成两份 SHA256SUMS' { Run-Python (@('sums') + $common) }
