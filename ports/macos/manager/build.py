@@ -51,13 +51,16 @@ def version_string(value, field):
     return ".".join(match.groups())
 
 
-def package_identity(version, build):
-    version = version_string(version, "--version")
+def build_identity(build):
     if type(build) is int and 0 < build <= (1 << 31) - 1:
-        return version, build
+        return build
     if isinstance(build, str):
-        return version, version_string(build, "--build")
+        return version_string(build, "--build")
     raise RuntimeError("--build must be X.Y.Z or a positive legacy integer up to 2147483647")
+
+
+def package_identity(version, build):
+    return version_string(version, "--version"), build_identity(build)
 
 
 def build_arg(value):
