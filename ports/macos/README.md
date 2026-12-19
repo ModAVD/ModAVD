@@ -48,3 +48,15 @@ python3 ports/macos/package.py verify --output /path/to/new/ModAVD
 装配核对精确 Manager 源码/构建收据、SDK 逐文件摘要、ARM64 Mach-O、代码签名和包清单。拒绝特殊文件、大小写冲突、越出所属目录单元的链接、输入输出嵌套与已有输出路径。文件优先 APFS clone，失败后检查空间再复制；新目录原子发布。`PACKAGE-MANIFEST.json` schema 3 核对随更新替换的程序文件。装配时显式选中的 APK 也纳入清单。已有本地组件和用户数据可独立维护。SDK 在装配时由 Manager 按组件收据验收。旧版 schema 2 仍可用原有整包范围校验。
 
 代码签名使用输入已有签名和 Manager 本地 ad-hoc 签名，校验的是完整性。Developer ID、公证、下载隔离与远端发布须按发行流程单独完成；装配成功不声明这些验收已通过。机器验收结果、截图和日志保存在仓库外并提交对应 issue。
+
+## 本机验证硬件虚拟化
+
+在支持 Hypervisor.framework 的 Apple Silicon Mac 上安装 Xcode 命令行工具，用下面的命令验证当前宿主能否运行一个虚拟 CPU。需要 Python 3.11 或更高版本。
+
+```sh
+python3 -B ports/macos/tests/hvf.py
+```
+
+脚本在临时目录编译并临时签名一个测试程序。程序只给来宾映射一页只读、可执行内存，执行加一和 HVC 两条指令，核对退出原因和寄存器值。成功时 JSON 中的 `hvf.exit` 为 `hvc`，`hvf.x0` 为 `42`。脚本退出时清理临时文件。
+
+可加 `--core /path/to/emulator` 复用装配器对带窗和无头 QEMU 的 ARM64 切片权限检查，并核验两者的签名。此项只读取核心文件。测试不启动 QEMU 或 Android，也不验证图形加速。托管虚拟机可能不提供嵌套虚拟化，因此保留为手动验收。
