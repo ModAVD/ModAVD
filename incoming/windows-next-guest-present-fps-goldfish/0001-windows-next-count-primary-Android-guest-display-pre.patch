@@ -1,4 +1,4 @@
-From 51963f338ee7e3006ac60264b490beefe2d4aba3 Mon Sep 17 00:00:00 2001
+From 4b47017df25e26ab07ea5251e32a184af50a6a88 Mon Sep 17 00:00:00 2001
 From: wess09 <152146621+wess09@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 07:14:00 +0900
 Subject: [PATCH] windows-next: count primary Android guest display presents
@@ -6,13 +6,13 @@ Subject: [PATCH] windows-next: count primary Android guest display presents
 ---
  emulator/libs/display_pipeline/BUILD.bazel    | 11 +++
  .../display_pipeline/guest_present_meter.cc   | 19 +++++
- .../goldfish/display/guest_present_meter.h    | 73 +++++++++++++++++++
+ .../goldfish/display/guest_present_meter.h    | 77 +++++++++++++++++++
  .../goldfish/display/guest_present_meter_c.h  | 22 ++++++
  .../emulator_controller_methods/BUILD.bazel   |  1 +
  .../display_service.cc                        | 30 ++++++++
  .../hal/virtio_gpu_gfxstream/BUILD.bazel      |  1 +
  .../virtio_gpu_gfxstream.c                    |  7 ++
- 8 files changed, 164 insertions(+)
+ 8 files changed, 168 insertions(+)
  create mode 100644 emulator/libs/display_pipeline/guest_present_meter.cc
  create mode 100644 emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter.h
  create mode 100644 emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter_c.h
@@ -63,10 +63,10 @@ index 0000000..49c54ad
 +}
 diff --git a/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter.h b/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter.h
 new file mode 100644
-index 0000000..a640417
+index 0000000..55f9776
 --- /dev/null
 +++ b/emulator/libs/display_pipeline/include/goldfish/display/guest_present_meter.h
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,77 @@
 +// Copyright 2026 ModAVD contributors.
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -95,7 +95,11 @@ index 0000000..a640417
 +            count_ = 0;
 +            if (last_fps_ != kUnknown) last_fps_ = 0;
 +        } else if (now - start_ >= interval) {
-+            last_fps_ = count_;
++            // The window closes on the first present at or past one second, so
++            // it may span almost two. Scale to the time that actually passed.
++            const auto elapsed = static_cast<uint64_t>(
++                    std::chrono::duration_cast<std::chrono::microseconds>(now - start_).count());
++            last_fps_ = static_cast<uint32_t>((uint64_t{count_} * 1000000 + elapsed / 2) / elapsed);
 +            start_ = now;
 +            count_ = 0;
 +        }
