@@ -9266,5 +9266,22 @@
       ]
     ],
     "tree": "0a5b605ce5f1db80c6c964c907f45ade552ea3e7"
+  },
+  {
+    "base": "5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942",
+    "dir": "next/gfxstream/17124834",
+    "head": "edd2caca8f799850ea58157ec5280985ee479aea",
+    "repo": "hardware/google/gfxstream",
+    "upstream": "platform/hardware/google/gfxstream",
+    "count": 2,
+    "platforms": [
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ]
+    ],
+    "tree": "399efbb3d8e907944712e57de1d0d0587019928d"
   }
 ]

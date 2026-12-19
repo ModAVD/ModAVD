@@ -129,6 +129,7 @@ function Get-NextSeriesGroups {
         $expected = switch -CaseSensitive -Regex ($s.dir) {
             '^next/goldfish/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'hardware/generic/goldfish' }
             '^next/qemu/[A-Za-z0-9][A-Za-z0-9_.-]*$'     { 'third_party/qemu' }
+            '^next/gfxstream/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'hardware/google/gfxstream' }
             default { throw "Unknown next/ patch group: $($s.dir)" }
         }
         if ($s.repo -cne $expected) { throw "Expected $expected for $($s.dir), got $($s.repo)" }

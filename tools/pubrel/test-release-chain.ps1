@@ -34,7 +34,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$t
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponents', 'Get-ReleaseVersionLine', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Assert-ReleaseTools', 'Assert-AttachmentPackage', 'Get-ReleaseBase', 'Get-ReleaseRoute', 'New-ReleaseWorktree', 'Open-ReleaseWorktree', 'Complete-AttachmentRelease', 'Write-ReleaseRecords', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
-    'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
+    'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayNextGfxstream', 'Invoke-ReplayNextSources', 'Invoke-ReplayNextDependency', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
     'Get-PatchExport', 'Get-PreviousEngineRegistration', 'Get-PreviousPublishedSeries', 'Get-RegisteredSourceTagHead', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs',
     'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch')
@@ -1249,6 +1249,41 @@ Check-Throws { Invoke-ReplayNextQemu $false } '公开基线.*不匹配' 'QEMU up
 $snapshot.engine_next.upstream[0].commit = $q
 [IO.File]::WriteAllText($snapPath, ($snapshot | ConvertTo-Json -Depth 6))
 Check ((Invoke-Git $replay rev-parse $NextReleaseBranch) -eq $q -and -not (Invoke-Git $replay tag --list $NextTag)) 'no changed release refs after failed validation'
+# Enabling the Next gfxstream lane is entirely data driven. A plain-text synthetic
+# patch exercises the real git replay and build-manifest functions, never shipping code.
+Check (@(Invoke-ReplayNextGfxstream $false).Count -eq 0 -and
+    -not (Test-Path (Join-Path $SrcRoot 'gfxstream-next'))) 'gfxstream: no group needs no replay checkout'
+$gfxHead = Add-Commit $gfxSrc 'gfx.txt' "gfx test`n" 'synthetic gfxstream patch'
+$gfxTree = Get-Tree $gfxSrc $gfxHead
+$gfxDir = Join-Path $Wt 'patches/next/gfxstream/1'
+New-Item -ItemType Directory -Path $gfxDir -Force | Out-Null
+Invoke-Git $gfxSrc format-patch -q "$gfx..$gfxHead" -o $gfxDir
+$gfxReplay = Join-Path $SrcRoot 'gfxstream-next'
+& $GitExe clone -q -c core.autocrlf=false $gfxSrc $gfxReplay
+Invoke-Git $gfxReplay remote remove origin
+Invoke-Git $gfxSrc checkout -q --detach $gfx
+$gfxSeries = [ordered]@{ dir = 'next/gfxstream/1'; repo = 'hardware/google/gfxstream'; base = $gfx; head = $gfxHead; count = 1; tree = $gfxTree }
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject (@($gfxSeries) + $rows)))
+Copy-Item -LiteralPath $seriesPath -Destination (Join-Path $Output 'patches/series.json')
+Check-Throws { Invoke-ReplayNextGfxstream $false } '补丁组数对不上' 'gfxstream: rejects missing build provenance'
+$gfxBuild = & {
+    . (Join-Path $PSScriptRoot '../build/next/build-next.ps1')
+    $results = @(Invoke-PatchReplay -SourceRoot $NextSrc -SeriesFile $seriesPath -PatchesRoot (Join-Path $Wt 'patches'))
+    [ordered]@{ schema = 2; stockOnly = $false; upstream = @(Get-UpstreamCommits $NextSrc -Groups $results); groups = @(Get-NextManifestGroups $results) }
+}
+$gfxBuilt = $gfxBuild.groups | Where-Object repo -eq 'hardware/google/gfxstream'
+Check (($gfxBuild.upstream | Where-Object name -eq 'gfxstream').commit -eq $gfx -and $gfxBuilt.head -ne $gfx -and
+    $gfxBuilt.tree -eq $gfxTree) 'gfxstream: build manifest keeps upstream base and actual replay tree separate'
+[IO.File]::WriteAllText($NextEngineManifest, ($gfxBuild | ConvertTo-Json -Depth 6))
+$nextSources = @(Invoke-ReplayNextSources $false)
+Check (($nextSources.Name -join ',') -eq 'goldfish,qemu11,gfxstream-next') 'Next release dispatcher returns all declared source lanes'
+$gfxEntry = $nextSources | Where-Object Name -eq 'gfxstream-next'
+Check ($gfxEntry.Repo -eq 'ModAVD/ModAVDGfxstream' -and $gfxEntry.New -and $gfxEntry.Dir -eq $gfxSeries.dir -and
+    $gfxEntry.Branch -eq $NextReleaseBranch -and $gfxEntry.Tag -eq $NextTag -and
+    (Get-Tree $gfxReplay $gfxEntry.Head) -eq $gfxTree) 'gfxstream: first optional series matches the build tree and uses separate Next refs'
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
+Copy-Item -LiteralPath $seriesPath -Destination (Join-Path $Output 'patches/series.json')
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
 $gold = Invoke-ReplayNextGoldfish
 $patched = Invoke-ReplayNextQemu $false
 Check ($gold.Dir -eq 'next/goldfish/1' -and (Get-Tree (Join-Path $SrcRoot 'goldfish') $gold.Head) -eq $tree3) 'goldfish still replays with a QEMU group present'

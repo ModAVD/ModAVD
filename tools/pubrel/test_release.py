@@ -833,6 +833,9 @@ class ReleaseChecks(unittest.TestCase):
     def qemu_base(self):
         return next((g["base"] for g in release.next_series() if g["repo"] == "third_party/qemu"), "1" * 40)
 
+    def gfxstream_base(self):
+        return next((g["base"] for g in release.next_series() if g["repo"] == "hardware/google/gfxstream"), "2" * 40)
+
     def engine_artifact(self, root, version="0.50.0", files=None, marker=None, with_marker=True,
                         groups=None, stock_only=False, upstream=None):
         """A small stand-in for the new engine's built ZIP (the emulator/ layer) and its build-next-manifest.json
@@ -856,7 +859,7 @@ class ReleaseChecks(unittest.TestCase):
                 z.writestr("emulator/" + name, data)
         if upstream is None:
             upstream = [{"name": "qemu", "path": "third_party/qemu", "commit": self.qemu_base()},
-                        {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "2" * 40}]
+                        {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": self.gfxstream_base()}]
         manifest = {"schema": 2, "engine": "emu-main-next", "stockOnly": stock_only, "groups": groups,
                     "upstream": upstream,
                     "artifact": {"name": zip_name, "size": archive.stat().st_size, "sha256": release.sha(archive),
@@ -2283,7 +2286,7 @@ class ReleaseChecks(unittest.TestCase):
 
         def row(sha256, built="0.49.0"):
             return (f"| 0.49.0（`Pkg.BuildId=0.49.0`） | {built} | {sha256} | next/goldfish/17124834 | "
-                    + self.qemu_base() + " | " + "2" * 40 + " |")
+                    + self.qemu_base() + " | " + self.gfxstream_base() + " |")
 
         info = release.next_engine_info(archive, manifest, "0.50.0", base_md=self.next_engine_base(root, row(digest)))
         self.assertEqual((info["version"], info["artifact"]["sha256"]), ("0.49.0", digest))
@@ -2312,7 +2315,7 @@ class ReleaseChecks(unittest.TestCase):
         archive, manifest = self.engine_artifact(root, version="0.51.9")
         digest = release.sha(archive)
         base = self.next_engine_base(root, f"| 0.51.9（`Pkg.BuildId=0.51.9`） | 0.51.9 | {digest} | next/goldfish/17124834 | "
-                                          + self.qemu_base() + " | " + "2" * 40 + " |")
+                                          + self.qemu_base() + " | " + self.gfxstream_base() + " |")
         self.assertEqual(release.next_engine_info(archive, manifest, "0.51.10", base_md=base)["version"], "0.51.9")
         archive, manifest = self.engine_artifact(root, version="0.51.10")
         with self.assertRaisesRegex(ValueError, "newer than this package's 0.51.9"):
@@ -2426,6 +2429,55 @@ class ReleaseChecks(unittest.TestCase):
                 release.next_engine_series(args)
             release.save(path, [goldfish])
 
+    def test_next_gfxstream_optional_provenance(self):
+        root = self.folder()
+        (root / "patches").mkdir()
+        path = root / "patches/series.json"
+        goldfish = {"dir": "next/goldfish/42", "repo": "hardware/generic/goldfish",
+                    "base": "a" * 40, "count": 1, "tree": "b" * 40}
+        gfx = {"dir": "next/gfxstream/42", "repo": "hardware/google/gfxstream",
+               "base": "c" * 40, "count": 1, "tree": "d" * 40}
+        upstream = [{"name": "qemu", "path": "third_party/qemu", "commit": "1" * 40},
+                    {"name": "gfxstream", "path": gfx["repo"], "commit": gfx["base"]}]
+        release.save(path, [goldfish, gfx])
+        groups = [{**g, "replayed": True, "head": "e" * 40} for g in release.next_series(path)]
+        archive, manifest = self.engine_artifact(root, groups=groups, upstream=upstream)
+        args = SimpleNamespace(next_engine_manifest=manifest, next_engine=archive, version="0.50.0", repository=root)
+        # next_engine_series reads patches/BASE.md next to series.json
+        base = self.next_engine_base(root / "patches")
+        release.next_engine_series(args)
+        info = release.next_engine_info(archive, manifest, "0.50.0", path, base)
+        self.assertEqual(release.next_engine_columns(info)[-1], gfx["base"])
+        # A reused engine names the old tags, not the advancing branch, for the gfxstream source too
+        qemu_row = {"dir": "next/qemu/42", "repo": "third_party/qemu", "base": "1" * 40, "patches": 1, "tree": "9" * 40}
+        reused = release.engine_next_sources_text({**info, "series": [*info["series"], qemu_row],
+                                                   "reuse": {"tag": "v0.50.0", "commit": "f" * 40}}, "0.50.1")
+        self.assertIn("reused-next-patches.zip 内的 patches/next/gfxstream/42/", reused)
+        self.assertNotIn("ModAVDGfxstream 的 next/release", reused)
+        note = release.engine_next_sources_text(info, "0.50.1")
+        for part in ("patches/next/gfxstream/42/", "github.com/ModAVD/ModAVDGfxstream",
+                     "next/release/0.50", "next-v0.50.1", groups[-1]["head"]):
+            self.assertIn(part, note)
+        self.assertNotIn("gfxstream 没有 ModAVD 补丁", note)
+        good = release.load(manifest)
+        for changes, reason in [
+            ({"groups": groups[:-1]}, "does not match"),
+            ({"groups": [groups[0], {**groups[-1], "head": gfx["base"]}]}, "valid replay head"),
+            ({"upstream": [upstream[0], {**upstream[1], "commit": groups[-1]["head"]}]}, "upstream gfxstream"),
+        ]:
+            release.save(manifest, {**good, **changes})
+            with self.assertRaisesRegex(ValueError, reason):
+                release.next_engine_series(args)
+            with self.assertRaisesRegex(ValueError, reason):
+                release.next_engine_info(archive, manifest, "0.50.0", path, base)
+        release.save(path, [goldfish])
+        legacy = {**good, "groups": [{**groups[0]}]}
+        del legacy["groups"][0]["head"]
+        release.save(manifest, legacy)
+        release.next_engine_series(args)
+        old = release.next_engine_info(archive, manifest, "0.50.0", path, base)
+        self.assertIn("gfxstream 没有 ModAVD 补丁", release.engine_next_sources_text(old))
+
     def test_next_series_rejects_unknown_or_ambiguous_destinations(self):
         path = self.folder() / "series.json"
         valid = {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": "a" * 40,
@@ -2492,7 +2544,7 @@ class ReleaseChecks(unittest.TestCase):
         archive, manifest = self.engine_artifact(root)
         good = release.load(manifest)
         qemu = {"name": "qemu", "path": "third_party/qemu", "commit": self.qemu_base()}
-        gfx = {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "2" * 40}
+        gfx = {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": self.gfxstream_base()}
         for upstream, pattern in [
             (None, "upstream must be a list"),
             ("qemu", "upstream must be a list"),
@@ -2550,7 +2602,7 @@ class ReleaseChecks(unittest.TestCase):
         text = release.engine_next_sources_text(info, version="0.50.0")
         for part in ["版本 0.50.0", "基线提交 " + info["base_commit"],
                      "QEMU：上游项目 platform/external/qemu，提交 " + self.qemu_base(),
-                     "gfxstream：上游项目 platform/hardware/google/gfxstream，提交 " + "2" * 40,
+                     "gfxstream：上游项目 platform/hardware/google/gfxstream，提交 " + self.gfxstream_base(),
                      "https://github.com/ModAVD/ModAVDQemu 的 next/release/0.50 分支（标签 next-v0.50.0）",
                      "patches/next/goldfish/17124834/",
                      "https://github.com/ModAVD/ModAVDGoldfish 的 release/0.50 分支"]:
@@ -2562,7 +2614,7 @@ class ReleaseChecks(unittest.TestCase):
         # a reuse release names this release's QEMU branch, not the engine's own build
         archive, manifest = self.engine_artifact(root, version="0.49.0")
         base = self.next_engine_base(root, f"| 0.49.0（`Pkg.BuildId=0.49.0`） | 0.49.0 | {release.sha(archive)} | "
-                                          "next/goldfish/17124834 | " + self.qemu_base() + " | " + "2" * 40 + " |")
+                                          "next/goldfish/17124834 | " + self.qemu_base() + " | " + self.gfxstream_base() + " |")
         info = release.next_engine_info(archive, manifest, "0.50.0", base_md=base)
         text = release.engine_next_sources_text(info, version="0.50.0")
         self.assertIn("版本 0.49.0", text)

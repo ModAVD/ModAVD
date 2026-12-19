@@ -163,6 +163,8 @@ At the base commit the script creates a branch starting with `modavd-next-` and 
 a matching tree only if the base is an ancestor and the commit count matches. A dirty working tree or any other commit makes the script stop
 without touching your changes.
 
+Optional `next/gfxstream/<directory>` groups map to `hardware/google/gfxstream`. For a declared group, the manifest records the public baseline under `upstream` and the replayed HEAD and tree under `groups`. Without a group, the existing unpatched path is unchanged.
+
 ## Common problems
 
 - **Bazel writes its cache to the system drive.** Always pass `--output_user_root`. The script points it at

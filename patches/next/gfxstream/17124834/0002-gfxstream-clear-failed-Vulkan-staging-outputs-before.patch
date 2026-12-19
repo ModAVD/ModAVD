@@ -1,0 +1,43 @@
+From 898cc640df504f5441d39f2410749401e3627d52 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:02:09 +0800
+Subject: [PATCH] gfxstream: clear failed Vulkan staging outputs before cleanup
+
+Port the three staging-buffer failure branches from Classic ModAVD PR #552. Vulkan does not guarantee usable output values from these calls when they fail. Do not free, destroy, or unmap resources that the call never acquired; the old staging buffer remains active.
+---
+ host/vulkan/vk_common_operations.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index abae2e1..645a0cb 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -304,6 +304,9 @@ bool VkEmulation::StagingBuffer::create(VulkanDispatch* vk, VkDevice device,
+ 
+     VkResult bufCreateRes = vk->vkCreateBuffer(device, &bufCi, nullptr, &mBuffer);
+     if (bufCreateRes != VK_SUCCESS) {
++        // Failed Vulkan calls need not leave output arguments untouched. Only
++        // pass successfully created resources to destroy() on the retry path.
++        mBuffer = VK_NULL_HANDLE;
+         GFXSTREAM_ERROR("Failed to create staging buffer. Error: %s [%d].",
+                         string_VkResult(bufCreateRes), bufCreateRes);
+         return false;
+@@ -348,6 +351,7 @@ bool VkEmulation::StagingBuffer::create(VulkanDispatch* vk, VkDevice device,
+ 
+     VkResult allocRes = vk->vkAllocateMemory(device, &allocInfo, nullptr, &mMemory);
+     if (allocRes != VK_SUCCESS) {
++        mMemory = VK_NULL_HANDLE;
+         GFXSTREAM_ERROR("%s: failed in vkAllocateMemory: %s [%d]", __func__,
+                         string_VkResult(allocRes), allocRes);
+         return false;
+@@ -355,6 +359,7 @@ bool VkEmulation::StagingBuffer::create(VulkanDispatch* vk, VkDevice device,
+ 
+     VkResult mapRes = vk->vkMapMemory(device, mMemory, 0, VK_WHOLE_SIZE, 0, &mMappedPtr);
+     if (mapRes != VK_SUCCESS) {
++        mMappedPtr = nullptr;
+         GFXSTREAM_ERROR("%s: failed in vkMapMemory: %s", __func__, string_VkResult(mapRes));
+         return false;
+     }
+-- 
+2.56.1.windows.2
+

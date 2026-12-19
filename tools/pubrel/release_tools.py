@@ -245,8 +245,8 @@ OWN_SOURCES_EXTRAS_TEXT = """\
                             https://github.com/ModAVD/ModAVDExtras
 """
 # Section 8 of SOURCES.txt when the package carries the new engine: what is known about it from its
-# own build manifest. The QEMU 11 and goldfish source repositories are named with it; gfxstream has no
-# ModAVD patches, so only its upstream project and commit are recorded.
+# own build manifest. The patched source repositories are named with it; unpatched gfxstream
+# continues to name only its public upstream.
 ENGINE_NEXT_SOURCES_TEXT = """
 8. 新引擎（emu-main-next，不在 AOSP 主清单里）：
    版本 {version}，goldfish 基线提交 {base_commit}，成品 {name}（SHA-256 {sha256}）。
@@ -259,7 +259,7 @@ ENGINE_NEXT_SOURCES_TEXT = """
    构建和发布分别回放，提交号可能不同，逐提交的树须一致。
 {series}
    新引擎的源码归档不在随包的源码里：goldfish 的完整源码在 https://github.com/{source_repo} 的 {goldfish_branch} 分支，
-   QEMU 11 的在 https://github.com/{qemu_repo} 的 {qemu_branch} 分支（标签 {qemu_tag}）；gfxstream 没有 ModAVD 补丁，照上游提交用。
+   QEMU 11 的在 https://github.com/{qemu_repo} 的 {qemu_branch} 分支（标签 {qemu_tag}）；{gfxstream_source}
 """
 # changelog-collect: this version's 更新内容 comes from the changelog.d files of the public repositories (see
 # checks.fragment_item), one item each: the ones a repository has now and did not have at its previous release.
@@ -2051,8 +2051,10 @@ ENGINE_MARKER_FILES = ("emulator.exe", "bin/qemu-system-x86_64.exe")
 # Named here once (SOURCES.txt and the release notes both use them).
 NEXT_ENGINE_SOURCE_REPO = "ModAVD/ModAVDGoldfish"
 NEXT_ENGINE_QEMU_REPO = "ModAVD/ModAVDQemu"
+NEXT_ENGINE_GFXSTREAM_REPO = "ModAVD/ModAVDGfxstream"
 # Paths in the build tree are not AOSP project names. There is one public branch per patched checkout.
-NEXT_PATCH_REPOS = {"goldfish": "hardware/generic/goldfish", "qemu": "third_party/qemu"}
+NEXT_PATCH_REPOS = {"goldfish": "hardware/generic/goldfish", "qemu": "third_party/qemu",
+                    "gfxstream": "hardware/google/gfxstream"}
 # The upstream entries name public base commits, whether or not a project also has patches.
 NEXT_UPSTREAM_PROJECTS = {"qemu": "platform/external/qemu",
                           "gfxstream": "platform/hardware/google/gfxstream"}
@@ -2240,9 +2242,9 @@ def check_next_series(groups, series_path=None, *, planned=None):
                          "patches/series.json next/ groups: "
                          f"built {built_rows}, planned {planned}: the artifact was not built from the current patch series")
     # Legacy goldfish-only manifests can omit head. Never invent a build commit from series.json.
-    patched_qemu = any(g["repo"] == NEXT_PATCH_REPOS["qemu"] for g in series)
+    patched_optional = any(g["repo"] != NEXT_PATCH_REPOS["goldfish"] for g in series)
     for group in series:
-        if not patched_qemu and "head" not in group:
+        if not patched_optional and "head" not in group:
             continue
         head = group.get("head")
         if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head) or head == group["base"]:
@@ -2250,19 +2252,24 @@ def check_next_series(groups, series_path=None, *, planned=None):
     return series
 
 
-def next_qemu_base(engine):
-    """The BASE.md QEMU column is public upstream, never either of the two local replay commits."""
-    upstream = next_upstream(engine, "qemu")
-    group = next((g for g in engine["series"] if g["repo"] == NEXT_PATCH_REPOS["qemu"]), None)
+def next_component_base(engine, name):
+    """Check an optional patch group's public upstream base, not its replayed head."""
+    upstream = next_upstream(engine, name)
+    group = next((g for g in engine["series"] if g["repo"] == NEXT_PATCH_REPOS[name]), None)
     if group and (upstream["path"] != group["repo"] or upstream["commit"] != group["base"]):
-        raise ValueError(f"new engine manifest: upstream qemu must match the repo and base of {group['dir']}")
+        raise ValueError(f"new engine manifest: upstream {name} must match the repo and base of {group['dir']}")
     return upstream["commit"]
+
+
+def next_qemu_base(engine):
+    """The BASE.md QEMU column is public upstream, never a local replay commit."""
+    return next_component_base(engine, "qemu")
 
 
 def next_engine_columns(engine):
     """The five stable columns after the release label in the original six-column table."""
     return [engine["version"], engine["artifact"]["sha256"], f"next/goldfish/{next_baseline(engine)}",
-            next_qemu_base(engine), next_upstream(engine, "gfxstream")["commit"]]
+            next_qemu_base(engine), next_component_base(engine, "gfxstream")]
 
 
 def engine_members(archive):
@@ -5074,10 +5081,19 @@ def engine_next_sources_text(info, version=None):
     if reuse:
         version = reuse["tag"].removeprefix("v")
     qemu = next((g for g in info["series"] if g["repo"] == NEXT_PATCH_REPOS["qemu"]), None)
+    gfxstream = next((g for g in info["series"] if g["repo"] == NEXT_PATCH_REPOS["gfxstream"]), None)
     if reuse:
         qemu_patches = f"QEMU 11：沿用的 ModAVD 补丁在 reused-next-patches.zip 内的 patches/{qemu['dir']}/。"
     else:
         qemu_patches = f"QEMU 11：ModAVD 的补丁在 patches/{qemu['dir']}/。" if qemu else "QEMU 11：没有 ModAVD 补丁，照上游提交用。"
+    if gfxstream:
+        next_component_base(info, "gfxstream")
+        where = "沿用的 ModAVD 补丁在 reused-next-patches.zip 内的" if reuse else "补丁在"
+        gfxstream_source = (f"gfxstream {where} patches/{gfxstream['dir']}/，"
+                            f"完整源码在 https://github.com/{NEXT_ENGINE_GFXSTREAM_REPO} 的 "
+                            f"{next_engine_branch(version)} 分支（标签 {next_engine_tag(version)}）。")
+    else:
+        gfxstream_source = "gfxstream 没有 ModAVD 补丁，照上游提交用。"
     series = "\n".join(
         f"      {g['dir']}：{g['repo']}，基准 {g['base']}，{g['patches']} 个补丁，"
         + (f"构建时的头 {g['head']}，" if g.get("head") else "") + f"回放后的树 {g['tree']}"
@@ -5094,7 +5110,7 @@ def engine_next_sources_text(info, version=None):
                                           baseline=next_baseline(info), source_repo=NEXT_ENGINE_SOURCE_REPO,
                                           goldfish_branch=next_engine_goldfish_branch(version), qemu_repo=NEXT_ENGINE_QEMU_REPO,
                                           qemu_branch=next_engine_branch(version), qemu_tag=next_engine_tag(version),
-                                          qemu_patches=qemu_patches, series=series)
+                                          qemu_patches=qemu_patches, gfxstream_source=gfxstream_source, series=series)
     if not reuse:
         return text
     # Never point the corresponding-source offer at an advancing branch or this release’s unbuilt patches.
