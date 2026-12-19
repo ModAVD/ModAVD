@@ -1,0 +1,306 @@
+From ea4121d055a603b3d1f5948bf062fa97cb9eb3e6 Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 21:34:14 +0800
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E6=A0=87=E9=A2=98=E6=A0=8F?=
+ =?UTF-8?q?=E4=B8=80=E9=94=AE=E5=88=87=E6=8D=A2=E5=AA=92=E4=BD=93=E9=9D=99?=
+ =?UTF-8?q?=E9=9F=B3?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ android/android-ui/apps/fishtank/main.cpp     |  5 ++
+ .../src/android/skin/qt/lean-title-bar.cpp    | 27 +++++-
+ .../src/android/skin/qt/lean-title-bar.h      |  6 ++
+ .../src/android/skin/qt/lean-volume.cpp       | 90 ++++++++++++++++++-
+ .../src/android/skin/qt/lean-volume.h         | 11 ++-
+ .../src/android/skin/qt/tool-window.cpp       |  3 +-
+ 6 files changed, 135 insertions(+), 7 deletions(-)
+
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index 9885e401fc244363094a52e10c978421f40a216c..dc17a21d794f5ac4e80bd592cab89b4e97389fbc 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -51,6 +51,7 @@
+ #include "android/skin/qt/SharedMemoryRenderer.h"
+ #include "android/skin/qt/emulator-qt-window.h"
+ #include "android/skin/qt/tool-window.h"
++#include "android/skin/qt/lean-title-bar.h"
+ #include "emulator_controller.pb.h"
+ #include "android/emulation/resizable_display_config.h"
+ #include "android/skin/qt/init-qt.h"
+@@ -693,6 +694,10 @@ int main(int argc, char* argv[]) {
+             if (window->hasKeymap()) {
+                 watchKeymapVmState(window);
+             }
++            auto* tools = window->toolWindow();
++            if (auto* bar = tools ? tools->leanTitleBar() : nullptr) {
++                bar->enableMediaMute();
++            }
+             android::fishtank::installAppTabs(*window,
+                     resolveAdbPathFromSdkRoot(), requestedSerial, discoveredSerial,
+                     opts->adb_server_port);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+index 4dcac846bf5128b25bf8849316886ccaba673266..24ff4ec99af7046436bf660ed842e18eccd470e0 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+@@ -645,7 +645,7 @@ void LeanTitleBar::applyTheme() {
+             updateButtonIcon(item.close);
+         }
+     }
+-    for (QPushButton* button : {mKeymap, mVolume, mRotate, mBack, mHome,
++    for (QPushButton* button : {mKeymap, mVolume, mMediaMute, mRotate, mBack, mHome,
+                                 mMinimize, mMaximize, mClose}) {
+         if (button) {
+             updateButtonIcon(button);
+@@ -805,7 +805,7 @@ void LeanTitleBar::updateAppTabRoom() {
+     // Reserve room for the tabs on portrait windows, but never increase the
+     // emulator's minimum size or consume any of those buttons' minimum widths.
+     int rightMinimum = 0;
+-    for (const auto* button : {mKeymap, mVolume, mRotate, mBack, mHome,
++    for (const auto* button : {mKeymap, mVolume, mMediaMute, mRotate, mBack, mHome,
+                                mMinimize, mMaximize, mClose}) {
+         if (button && !button->isHidden()) {
+             rightMinimum += button->minimumWidth();
+@@ -1073,6 +1073,7 @@ int LeanTitleBar::buttonsLeft() const {
+     // The first button shown; back or home may be hidden for some AVDs.
+     for (QWidget* widget : {static_cast<QWidget*>(mKeymap),
+                             static_cast<QWidget*>(mVolume),
++                            static_cast<QWidget*>(mMediaMute),
+                             static_cast<QWidget*>(mRotate),
+                             static_cast<QWidget*>(mBack),
+                             static_cast<QWidget*>(mHome),
+@@ -1115,10 +1116,29 @@ void LeanTitleBar::updateGuestButtons() {
+     if (mVolume) {
+         mVolume->setEnabled(enabled && mVolumeAvailable);
+     }
++    if (mMediaMute) {
++        mMediaMute->setEnabled(enabled && mVolumeAvailable);
++    }
+     mRotate->setEnabled(enabled && mRotateAvailable);
+     updateAppTabAvailability();
+ }
+ 
++#ifdef _WIN32
++void LeanTitleBar::enableMediaMute() {
++    if (!mVolume || mMediaMute) {
++        return;
++    }
++    mMediaMute = addButton("key_volume_mute", tr("切换媒体静音"), kWindowIconSize);
++    mMediaMute->setToolTip(tr("切换媒体静音，不影响铃声或通知"));
++    mMediaMute->installEventFilter(this);
++    auto* row = static_cast<QHBoxLayout*>(layout());
++    row->insertWidget(row->indexOf(mVolume) + 1, mMediaMute);
++    connect(mMediaMute, &QPushButton::clicked, this, &LeanTitleBar::mediaMuteRequested);
++    updateGuestButtons();
++    updateAppTabRoom();
++}
++#endif
++
+ void LeanTitleBar::setVolumeAvailable(bool available, const QString& reason) {
+     mVolumeAvailable = available;
+     if (!mVolume) {
+@@ -1186,7 +1206,8 @@ bool LeanTitleBar::eventFilter(QObject* watched, QEvent* event) {
+     if (watched == mTitleArea && event->type() == QEvent::Resize && mClose) {
+         layoutAppTabs();
+     }
+-    if ((watched == mKeymap || watched == mVolume || watched == mRotate ||
++    if ((watched == mKeymap || watched == mVolume || watched == mMediaMute ||
++         watched == mRotate ||
+          watched == mBack || watched == mHome) &&
+         (event->type() == QEvent::Hide || event->type() == QEvent::Show)) {
+         updateAppTabRoom();
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+index 827f283af9a583e2456ab073b7c23e2d0695956a..f1b095cd6cfc5df66c85b7a9254994406ffd1795 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+@@ -81,12 +81,17 @@ public:
+ signals:
+     void appTabActivated(const QString& id);
+     void appTabClosed(const QString& id);
++    void mediaMuteRequested();
+ 
+ public:
+ 
+     QPushButton* keymapButton() const { return mKeymap; }
+     // Null without sound.
+     QPushButton* volumeButton() const { return mVolume; }
++#ifdef _WIN32
++    void enableMediaMute();
++    QPushButton* mediaMuteButton() const { return mMediaMute; }
++#endif
+     // Whether the volume button can be used: without adb it is disabled
+     // and its tool tip says |reason| (the only title bar button with one).
+     void setVolumeAvailable(bool available, const QString& reason);
+@@ -163,6 +168,7 @@ private:
+     bool mAppTabsEnabled = false;
+     QPushButton* mKeymap = nullptr;
+     QPushButton* mVolume = nullptr;
++    QPushButton* mMediaMute = nullptr;
+     bool mVolumeAvailable = true;
+     QPushButton* mRotate = nullptr;
+     bool mRotateAvailable = true;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.cpp
+index 49f0fe490d888d51b2a5fa8b70e98dfff9a381ee..8a030d3f45e6e22dab81a240e620ffd4444ff10d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.cpp
+@@ -14,6 +14,12 @@
+ #include "android/skin/qt/lean-volume.h"
+ 
+ #include <QPushButton>
++#ifdef _WIN32
++#include <QCoreApplication>
++#include <QPointer>
++#include <QToolTip>
++#include <istream>
++#endif
+ #include <QString>
+ 
+ #include <string>
+@@ -35,15 +41,21 @@ constexpr int kAdbTimeoutMs = 5000;
+ 
+ LeanVolumeControl::LeanVolumeControl(LeanTitleBar* titleBar,
+                                      AdbGetter adb,
+-                                     std::string adbServerPort)
++                                     std::string adbServerPort,
++                                     int serialPort)
+     : QObject(titleBar),
+       mTitleBar(titleBar),
+       mAdb(std::move(adb)),
+       mAdbServerPort(tb::resolveAdbServerPort(
+               adbServerPort.empty() ? nullptr : adbServerPort.c_str(),
+-              nullptr)) {
++              nullptr)),
++      mSerialPort(serialPort) {
+     connect(mTitleBar->volumeButton(), &QPushButton::clicked, this,
+             &LeanVolumeControl::showPanel);
++#ifdef _WIN32
++    connect(mTitleBar, &LeanTitleBar::mediaMuteRequested, this,
++            &LeanVolumeControl::toggleMediaMute);
++#endif
+ 
+     if (mAdbServerPort.empty()) {
+         mTitleBar->setVolumeAvailable(
+@@ -72,3 +84,77 @@ void LeanVolumeControl::showPanel() {
+             tb::withAdbServerPort(mAdbServerPort, tb::showVolumePanelArgs()),
+             [](const OptionalAdbCommandResult&) {}, kAdbTimeoutMs, false);
+ }
++
++#ifdef _WIN32
++void LeanVolumeControl::showMediaMuteStatus(const QString& text) {
++    auto* button = mTitleBar->mediaMuteButton();
++    QToolTip::showText(button->mapToGlobal(QPoint(0, button->height())), text,
++                       button);
++}
++
++void LeanVolumeControl::toggleMediaMute() {
++    if (mMediaMutePending) {
++        return;
++    }
++    mMediaMutePending = true;
++    runMediaMuteStep(MediaMuteStep::Read);
++}
++
++void LeanVolumeControl::runMediaMuteStep(MediaMuteStep step, bool mute) {
++    auto* adb = mAdb ? mAdb() : nullptr;
++    if (!adb || mSerialPort <= 0 || mAdbServerPort.empty()) {
++        mMediaMutePending = false;
++        showMediaMuteStatus(tr("当前实例的安卓连接不可用"));
++        return;
++    }
++    if (adb->serialString().empty()) {
++        adb->setSerialNumberPort(mSerialPort);
++    }
++    if (adb->serialString() != "emulator-" + std::to_string(mSerialPort)) {
++        mMediaMutePending = false;
++        showMediaMuteStatus(tr("无法确认当前实例的安卓连接"));
++        return;
++    }
++    // Keep each guest command as fixed argv words: on Windows the existing
++    // ADB output capture also goes through cmd.exe.
++    const char* action = step == MediaMuteStep::Change
++            ? (mute ? "adj-mute" : "adj-unmute")
++            : "is-stream-mute";
++    QPointer<LeanVolumeControl> self(this);
++    auto task = adb->runAdbCommand(
++            tb::withAdbServerPort(
++                    mAdbServerPort, {"shell", "cmd", "audio", action, "3"}),
++            [self, step, mute](const OptionalAdbCommandResult& result) {
++                bool ok = result && result->exit_code == 0;
++                std::string state;
++                if (ok && step != MediaMuteStep::Change) {
++                    ok = result->output && (*result->output >> state) &&
++                            (state == "true" || state == "false");
++                }
++                const bool muted = state == "true";
++                QMetaObject::invokeMethod(QCoreApplication::instance(),
++                        [self, step, mute, ok, muted] {
++                            if (!self) {
++                                return;
++                            }
++                            if (ok && step == MediaMuteStep::Read) {
++                                self->runMediaMuteStep(MediaMuteStep::Change, !muted);
++                                return;
++                            }
++                            if (ok && step == MediaMuteStep::Change) {
++                                self->runMediaMuteStep(MediaMuteStep::Verify, mute);
++                                return;
++                            }
++                            self->mMediaMutePending = false;
++                            self->showMediaMuteStatus(!ok || muted != mute
++                                    ? tr("安卓未确认媒体静音状态")
++                                    : (muted ? tr("媒体已静音") : tr("已取消媒体静音")));
++                        }, Qt::QueuedConnection);
++            },
++            kAdbTimeoutMs, step != MediaMuteStep::Change);
++    if (!task) {
++        mMediaMutePending = false;
++        showMediaMuteStatus(tr("当前实例的安卓连接不可用"));
++    }
++}
++#endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.h
+index 2f76b2106eec425cb4e9a2ee3396b2b75b495174..314fa1eb01e87762098d68ef26709b4930559c4a 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.h
+@@ -41,7 +41,8 @@ public:
+ 
+     LeanVolumeControl(LeanTitleBar* titleBar,
+                       AdbGetter adb,
+-                      std::string adbServerPort);
++                      std::string adbServerPort,
++                      int serialPort);
+ 
+     // Disables the button when there is no adb or no adb server of the
+     // manager's to talk to. Asks the AdbInterface, so it is called once the
+@@ -50,8 +51,16 @@ public:
+ 
+ private:
+     void showPanel();
++#ifdef _WIN32
++    enum class MediaMuteStep { Read, Change, Verify };
++    void toggleMediaMute();
++    void runMediaMuteStep(MediaMuteStep step, bool mute = false);
++    void showMediaMuteStatus(const QString& text);
++    bool mMediaMutePending = false;
++#endif
+ 
+     LeanTitleBar* mTitleBar;
+     AdbGetter mAdb;
+     std::string mAdbServerPort;
++    int mSerialPort;
+ };
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+index fa6a5ae6d0223297921cd0a4ef32c4abb7c7db35..b9189f1b90e66152c1f75ffc6699c50535821ca2 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+@@ -998,7 +998,8 @@ void ToolWindow::createLeanTitleBar() {
+         EmulatorQtWindow* window = mEmulatorWindow;
+         auto* volume = new LeanVolumeControl(
+                 mLeanTitleBar, [window] { return window->getAdbInterface(); },
+-                window->adbServerPort());
++                window->adbServerPort(),
++                getConsoleAgents()->settings->android_serial_number_port());
+         // The AdbInterface finds adb when it is first asked for; ask once
+         // the window is up.
+         QTimer::singleShot(0, volume, [volume] { volume->checkAvailable(); });
