@@ -2442,11 +2442,18 @@ class ReleaseChecks(unittest.TestCase):
         release.save(path, [goldfish, gfx])
         groups = [{**g, "replayed": True, "head": "e" * 40} for g in release.next_series(path)]
         archive, manifest = self.engine_artifact(root, groups=groups, upstream=upstream)
-        args = SimpleNamespace(next_engine_manifest=manifest, repository=root)
-        base = self.next_engine_base(root)
+        args = SimpleNamespace(next_engine_manifest=manifest, next_engine=archive, version="0.50.0", repository=root)
+        # next_engine_series reads patches/BASE.md next to series.json
+        base = self.next_engine_base(root / "patches")
         release.next_engine_series(args)
         info = release.next_engine_info(archive, manifest, "0.50.0", path, base)
         self.assertEqual(release.next_engine_columns(info)[-1], gfx["base"])
+        # A reused engine names the old tags, not the advancing branch, for the gfxstream source too
+        qemu_row = {"dir": "next/qemu/42", "repo": "third_party/qemu", "base": "1" * 40, "patches": 1, "tree": "9" * 40}
+        reused = release.engine_next_sources_text({**info, "series": [*info["series"], qemu_row],
+                                                   "reuse": {"tag": "v0.50.0", "commit": "f" * 40}}, "0.50.1")
+        self.assertIn("reused-next-patches.zip 内的 patches/next/gfxstream/42/", reused)
+        self.assertNotIn("ModAVDGfxstream 的 next/release", reused)
         note = release.engine_next_sources_text(info, "0.50.1")
         for part in ("patches/next/gfxstream/42/", "github.com/ModAVD/ModAVDGfxstream",
                      "next/release/0.50", "next-v0.50.1", groups[-1]["head"]):

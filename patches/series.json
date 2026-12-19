@@ -9270,7 +9270,7 @@
   {
     "base": "5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942",
     "dir": "next/gfxstream/17124834",
-    "head": "898cc640df504f5441d39f2410749401e3627d52",
+    "head": "edd2caca8f799850ea58157ec5280985ee479aea",
     "repo": "hardware/google/gfxstream",
     "upstream": "platform/hardware/google/gfxstream",
     "count": 2,

@@ -1,5 +1,5 @@
 From bd31c81ed222694a0786fe2387c2c43042569cde Mon Sep 17 00:00:00 2001
-From: ModAVD local build verification <modavd-build@users.noreply.github.com>
+From: wess09 <152146621+wess09@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 17:54:29 +0800
 Subject: [PATCH] gfxstream: grow Vulkan staging allocation on demand
 
