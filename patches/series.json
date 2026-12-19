@@ -9270,11 +9270,14 @@
   {
     "base": "5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942",
     "dir": "next/gfxstream/17124834",
-    "head": "edd2caca8f799850ea58157ec5280985ee479aea",
+    "head": "62ec8da6f0dce9de22e47d2f903fde8279b27001",
     "repo": "hardware/google/gfxstream",
     "upstream": "platform/hardware/google/gfxstream",
-    "count": 2,
+    "count": 3,
     "platforms": [
+      [
+        "windows"
+      ],
       [
         "windows"
       ],
@@ -9282,6 +9285,6 @@
         "windows"
       ]
     ],
-    "tree": "399efbb3d8e907944712e57de1d0d0587019928d"
+    "tree": "a7c5a92817fad0fbfe9930bc64bd6c0a88d6ca99"
   }
 ]

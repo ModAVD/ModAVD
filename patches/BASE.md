@@ -185,7 +185,7 @@ git am --keep-cr ../patches/qemu/0.53.0/*.patch
 | --- | --- | --- | --- | --- | --- | --- |
 | `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 12 | windows / all | `2f1093b9ec2aa5993651c96733efaf16e96ef12d` | 按所改文件，见下文：5 个 Apache-2.0，7 个按文件分 |
 | `next/qemu/17124834` | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 3 | windows | `e677ec4a2cf5969bc2528678a0e316812408db38` | 0001（WHPX x86）为 GPL-2.0-only，0002–0003 按所改文件，见下文 |
-| `next/gfxstream/17124834` | `platform/hardware/google/gfxstream` | `5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942` | 2 | windows | `edd2caca8f799850ea58157ec5280985ee479aea` | Apache-2.0 |
+| `next/gfxstream/17124834` | `platform/hardware/google/gfxstream` | `5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942` | 3 | windows | `62ec8da6f0dce9de22e47d2f903fde8279b27001` | Apache-2.0 |
 
 `next/goldfish/17124834` 收这几类改动：
 - 隐私（0001–0004，标题以 `MAS local:` 开头，平台 `all`）：启动器不再下载远端特性开关（0001）、不再检查更新（0002）、不再上传使用统计，也不读 Android Studio 的统计授权（0003，`-metrics-to-console`、`-metrics-to-file` 照旧写本地），不再上传崩溃报告，`crashreport --upload` 直接报错（0004）。
@@ -207,6 +207,8 @@ git am --keep-cr ../patches/qemu/0.53.0/*.patch
 0002 所改的 `hw/virtio/virtio-balloon.c` 和 `include/hw/virtio/virtio-balloon.h` 是 GPL-2.0-only，`include/qemu/osdep.h` 是 GPL-2.0-or-later，`util/oslib-win32.c` 是 MIT。
 
 0003（Windows，ModAVD/ModAVD#718）在后台处理空闲页回收，不在 QEMU 主锁里逐段回收；回收完成后才归还队列描述符，已在处理的请求会在设备重置、迁移以及 WHPX 解除本批内存块映射前收尾；无关内存变更不等待。按每约 1 GiB 上报在默认模拟器日志汇总回收耗时以及非完成回调的主锁等待。改动的气球设备源文件及 `include/system/memory.h` 为 GPL-2.0-only，`system/physmem.c` 为 LGPL-2.1-or-later。
+
+`next/gfxstream/17124834` 的 0003（Windows，ModAVD/ModAVD#754）只加诊断日志：开机时在默认模拟器日志里逐行记下宿主 Vulkan 显卡（名称、厂商和设备编号、驱动版本、Vulkan 版本、是否选中）；宿主拼合的图层组合变化时，记下各层和输出图像的格式、尺寸、tiling、用途和导入导出方式，同一组合每分钟只记一次，至少隔 1 秒，每分钟最多 120 行，超出的只计数。不改选卡、特性开关和建图像的方式。改的文件都是 Apache-2.0 文件头。
 
 「回放后的树」一栏是本地分支头的提交编号，它不在公开服务器上；核对时比的是树：回放后的树（`git rev-parse HEAD^{tree}`）和这个提交的树相同。
 
