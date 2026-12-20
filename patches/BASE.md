@@ -183,8 +183,8 @@ git am --keep-cr ../patches/qemu/0.53.0/*.patch
 
 | 目录（新一代引擎） | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁数 | 平台 | 回放后的树 = 本地分支头 | 许可证 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 12 | windows / all | `2f1093b9ec2aa5993651c96733efaf16e96ef12d` | 按所改文件，见下文：5 个 Apache-2.0，7 个按文件分 |
-| `next/qemu/17124834` | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 3 | windows | `e677ec4a2cf5969bc2528678a0e316812408db38` | 0001（WHPX x86）为 GPL-2.0-only，0002–0003 按所改文件，见下文 |
+| `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 15 | windows / all | `1332e63ca73c25bfacf055b749bff812d3fbae07` | 原 12 份及新增安卓画面呈现计数、空白数据盘 inode 修复，逐件保留原许可证和作者 |
+| `next/qemu/17124834` | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 5 | windows | `cc24e6ac04b00018350dd114d9569dfda7cb88a8` | 原 3 份及新增 Windows 进程图标、WHPX 客体重启修复，逐件保留原许可证和作者 |
 | `next/gfxstream/17124834` | `platform/hardware/google/gfxstream` | `5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942` | 3 | windows | `62ec8da6f0dce9de22e47d2f903fde8279b27001` | Apache-2.0 |
 
 `next/goldfish/17124834` 收这几类改动：
@@ -226,3 +226,11 @@ git fetch --depth 1 https://android.googlesource.com/platform/external/qemu e599
 git checkout -b next FETCH_HEAD
 git am --keep-cr ../patches/next/qemu/17124834/*.patch
 ```
+
+## Windows 0.55.0 独立窗口
+
+| 目录 | 上游项目 | 基准提交 | 补丁数 | 平台 | 头提交 | 说明 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `window/qemu/0.55.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 208 | windows / all | `add40401fcce55cd0fe899549ac25807bc77ba61` | 原 194 份加 14 份 Windows 窗口补丁；保留逐件原许可证和作者 |
+
+独立窗口沿用已核的 0.53.0 gfxstream 和 0.51.0 Crashpad 补丁组，它们的锁定树没有新补丁。Windows 包不消费 Linux 独立窗口主题。
