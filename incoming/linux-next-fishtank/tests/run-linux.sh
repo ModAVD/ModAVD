@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Run against a patched AOSP external/qemu checkout with the host Qt 6 SDK.
+# On a shared tree, start with patches/qemu/0.53.0 and apply the complete
+# linux-next-fishtank group before windows-fishtank-keymap and windows-next-title-tabs
+# using git am --keep-cr. Linux 0005 separates the hooks changed by Windows 0004.
 set -euo pipefail
 qemu=${1:?Usage: run-linux.sh /path/to/external/qemu}
 ui="$qemu/android/android-ui"

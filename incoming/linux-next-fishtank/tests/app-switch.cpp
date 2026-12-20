@@ -2,7 +2,9 @@
 #include "focus.h"
 #include "input.h"
 #include "modavd-keymap.h"
+#include "profile-selection.h"
 #include <QCoreApplication>
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QTemporaryDir>
@@ -125,6 +127,62 @@ int main(int argc, char** argv) {
     CHECK(key(true));
     CHECK(map.document()["activeProfileId"] == "alternate");
     key(false);
+
+    // A has two profiles and A2 ("alternate") is active. A regular save in B
+    // changes its binding, but must not replace A's only tie-breaker.
+    using namespace modavd::keymap;
+    const auto filesPackage = QStringLiteral("com.google.android.documentsui");
+    map.setPackage(filesPackage);
+    map.setEditing(true);
+    auto draft = editorDraft(doc, filesPackage);
+    CHECK(draft["activeProfileId"] == "files");
+    CHECK(doc["activeProfileId"] == "alternate");
+    auto changed = draft["profiles"].toArray();
+    auto files = changed.at(1).toObject();
+    auto binding = files["bindings"].toArray().first().toObject();
+    auto trigger = binding["trigger"].toObject();
+    trigger["code"] = "KeyG";
+    binding["trigger"] = trigger;
+    files["bindings"] = QJsonArray{binding};
+    changed[1] = files;
+    draft["profiles"] = changed;
+    auto request = saveRequest(draft, doc, SaveAction::Save);
+    CHECK(request["enabled"].toBool() && request["activeProfileId"] == "alternate");
+    CHECK(request["revision"] == doc["revision"]);
+    request["revision"] = doc["revision"].toInteger() + 1;
+    save(QJsonDocument(request).toJson());
+    CHECK(map.reload());
+    map.setEditing(false);
+    CHECK(!key(true) && !key(false));
+    CHECK(map.input(KEY_G, "KeyG", 0, true, false, true, false));
+    CHECK(events.last().second == QPointF(.75,.6));
+    CHECK(map.input(KEY_G, "KeyG", 0, false, false, true, false));
+    map.setPackage("com.android.settings");
+    CHECK(map.document()["activeProfileId"] == "alternate");
+    CHECK(key(true) && key(false));
+
+    // The editor remains pinned to B on a second save. Explicit activation
+    // changes the selection; ordinary saves also preserve a paused instance.
+    const auto again = editorDraft(request, filesPackage, "files");
+    CHECK(again["activeProfileId"] == "files");
+    CHECK(saveRequest(again, request, SaveAction::Save) == request);
+    request["enabled"] = false;
+    CHECK(saveRequest(again, request, SaveAction::Save) == request);
+    const auto enabled = saveRequest(again, request, SaveAction::SaveAndEnable);
+    CHECK(enabled["enabled"].toBool() && enabled["activeProfileId"] == "files");
+    CHECK(editorDraft(enabled, "com.android.settings")["activeProfileId"] == "");
+    const auto settings = editorDraft(request, "com.android.settings", "settings");
+    CHECK(settings["activeProfileId"] == "settings");
+    CHECK(saveRequest(settings, request, SaveAction::Save) == request);
+    auto removed = again;
+    changed.removeLast();
+    removed["profiles"] = changed;
+    CHECK(saveRequest(removed, request, SaveAction::Save)["activeProfileId"] == "files");
+    removed["profiles"] = QJsonArray{};
+    removed["activeProfileId"] = "";
+    const auto empty = saveRequest(removed, doc, SaveAction::Save);
+    CHECK(!empty["enabled"].toBool() && empty["activeProfileId"] == "");
+
     doc["enabled"] = false;
     save(QJsonDocument(doc).toJson());
     CHECK(map.reload());
