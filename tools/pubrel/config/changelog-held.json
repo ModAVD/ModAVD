@@ -1,4 +1,16 @@
 {
+  "v0.55.0": {
+    "ModAVDManager": [
+      "576-next-keymap-live.fix.md",
+      "linux-x64-manager.feat.md"
+    ],
+    "ModAVD": [
+      "linux-next-keymap.feat.md"
+    ],
+    "_auto_modavd": [
+      "linux-next-keymap.feat.md"
+    ]
+  },
   "v0.54.2": {
     "ModAVDManager": [
       "576-next-keymap-live.fix.md"
