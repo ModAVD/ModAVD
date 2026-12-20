@@ -1,5 +1,122 @@
 [
   {
+    "version": "v0.55.0",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "Windows 新引擎窗口现在支持按键映射，可用键盘触发触摸操作和 Android 返回 (#639)",
+        "搭配新版管理器，新引擎可带返回键方案开窗，并向管理器报告实际生效的方案版本 (#761)",
+        "新引擎窗口可绑定多指宏和松键动作。标题栏支持急停，失焦或急停时不会触发松键动作 (#761)",
+        "Windows 新引擎支持显示安卓实际输出帧率，画面停止提交一秒后显示 0FPS (#733)",
+        "新引擎问题包加入宿主帧对照，排查花屏时可关闭宿主拼合 (ModAVD/ModAVDManager#553)",
+        "Windows 新引擎实例可在「更多 → 按键映射」导入方案、检查雷电宏，另存改写前会提示行为差异 (ModAVD/ModAVDManager#555)",
+        "新引擎支持跨实例复制方案、编辑和预演单次及按下松开两段宏，首次升级前会备份原方案 (ModAVD/ModAVDManager#555)",
+        "Linux Next 的实例窗口改用独立的 Fishtank，可为无头运行的实例打开窗口。无头启动无需安装窗口组件 (ModAVD/ModAVDManager#561)",
+        "Linux x64 可单独构建命令行和 GTK 桌面管理器，窗口支持跟随系统深浅色 (ModAVD/ModAVDManager#551)",
+        "Linux Next 可按实例启用机型预设。选择系统默认并冷启动可恢复原版启动镜像 (ModAVD/ModAVDManager#561)",
+        "新引擎实例可在配置中开关 Android 主屏帧率，下次打开模拟器窗口时生效 (ModAVD/ModAVDManager#541)",
+        "Windows 上单击托盘图标只打开或显示管理器，不再恢复藏着的实例窗口；实例仍可用老板键恢复 (ModAVD/ModAVDManager#546)"
+      ],
+      "变更": [
+        "新引擎新建空白数据盘时减少首次写盘，大盘初始可建文件数约为 105 万，已有盘不变 (#762)",
+        "Windows x64 上，新引擎窗口从 1080p 缩到 720p 等精确三分之二尺寸时，画面缩放更快 (#644)",
+        "新引擎（Windows）刚开机时少占一部分内存 (#730)",
+        "Linux 仅支持 Preview 37.1.11（QEMU 11.0.2）。请保留旧实例并新建 Next 实例 (ModAVD/ModAVDManager#561)",
+        "加快新引擎实例的首次初始化，减少停用预装应用的等待时间，游戏预读服务留到实际开机时启动 (ModAVD/ModAVDManager#549)"
+      ],
+      "修复": [
+        "修复 Windows 新引擎窗口旋转时旧画面被拉伸的问题：等新方向的画面到达前，保持旧画面原有比例 (#671)",
+        "Windows 新引擎实例设为竖屏时，从启动画面开始就显示竖屏 (#696)",
+        "新引擎开着空闲内存回收时，开机不再因此变慢、卡顿 (#718)",
+        "修复 Windows 上 Next 实例在 Android 系统内重启时可能直接退出的问题 (#743)",
+        "Windows 任务管理器中的 Android 17 新引擎进程显示 ModAVD 图标 (#605)",
+        "修复 Windows 新引擎的应用标签；没有应用任务时显示实例名，并保留主菜单键 (#669)",
+        "新引擎 Play 实例开机时，联网检查正常结束不再误报未启动 (ModAVD/ModAVD#728)",
+        "关机后移动或重命名整个 ModAVD 文件夹，开机时自动修复实例路径 (ModAVD/ModAVD#748)",
+        "导入游戏时同时显示应用名和包名，读不到名称时只显示包名 (ModAVD/ModAVDManager#547)",
+        "Linux 上仅更改整包目录的大小写后，若密钥盘仍指向已失效的旧路径，开机前会报错并保留原盘 (ModAVD/ModAVDManager#561)",
+        "Linux Next 开机时将高于 60 Hz 的刷新率同步到 Android。运行中改档或重开窗口，下次开机才生效 (ModAVD/ModAVDManager#561)",
+        "Linux Next 冷启动中断后，再次启动同一实例会按本次启动的显示模式补齐 Android 刷新率设置 (ModAVD/ModAVDManager#561)",
+        "Linux 上的开机检查将 Vulkan 标为未探测，不再误报缺少 Windows 的 vulkan-1.dll (ModAVD/ModAVDManager#551)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "On Windows, you can now map keys to touch actions and Android Back in the Next engine window (#639)",
+        "With a matching manager, Next can start with a Back binding and report the active keymap revision (#761)",
+        "Next supports multi-touch macros and release actions. Focus loss and the title bar stop button cancel release actions (#761)",
+        "Windows Next can show actual Android output FPS, dropping to 0FPS after one second without new frames (#733)",
+        "Next engine reports compare guest and host frames and offer a host composition toggle for troubleshooting (ModAVD/ModAVDManager#553)",
+        "On Windows, Next can import keymaps, inspect LDPlayer macros and review changes before saving a modified copy (ModAVD/ModAVDManager#555)",
+        "Next can copy profiles across instances, preview macros and edit release actions. Upgrading backs up your profiles (ModAVD/ModAVDManager#555)",
+        "Linux Next uses Fishtank for separate windows. You can open one later or run headless without Fishtank (ModAVD/ModAVDManager#561)",
+        "Linux x64 supports separate CLI and GTK desktop builds. The manager follows the desktop color scheme (ModAVD/ModAVDManager#551)",
+        "Linux Next adds opt-in device profiles. Select the system default and cold boot to use the stock boot image (ModAVD/ModAVDManager#561)",
+        "Toggle Android primary-display FPS in Next settings. The change applies the next time the window opens (ModAVD/ModAVDManager#541)",
+        "On Windows, a single tray click only opens or shows the manager. To restore hidden instances, use their boss keys (ModAVD/ModAVDManager#546)"
+      ],
+      "Changed": [
+        "New blank Next disks write less at setup. Large disks start with about 1.05M file slots. Existing disks are unchanged (#762)",
+        "On Windows x64, the Next window scales frames faster at exactly two-thirds size, e.g. 1080p to 720p (#644)",
+        "The new engine on Windows uses less memory right after startup (#730)",
+        "Linux now requires Preview 37.1.11 (QEMU 11.0.2). Keep old disks and create a new Next instance (ModAVD/ModAVDManager#561)",
+        "Speed up new instance setup by batching app changes and starting game prefetch on the first regular boot (ModAVD/ModAVDManager#549)"
+      ],
+      "Fixed": [
+        "Windows Next window rotation keeps the old frame proportional until a frame in the new orientation arrives (#671)",
+        "Windows Next instances set to portrait now open in portrait from the startup screen (#696)",
+        "Next engine with free-memory reclaim on no longer boots slower or stalls because of it (#718)",
+        "Fix Next instances on Windows sometimes exiting instead of restarting Android (#743)",
+        "The Android 17 engine process displays the ModAVD icon in Windows Task Manager (#605)",
+        "On Windows, Next fixes app tabs, shows the instance name when no apps are open, and keeps the Home button (#669)",
+        "Starting a new-engine Play instance no longer warns that a connectivity check which finished normally failed to start (ModAVD/ModAVD#728)",
+        "Instance paths are repaired at startup after moving or renaming the ModAVD folder while shut down (ModAVD/ModAVD#748)",
+        "Game import shows app names next to package IDs, or just the IDs when names are unavailable (ModAVD/ModAVDManager#547)",
+        "On Linux, if a case-only folder rename breaks the key disk’s backing path, startup stops before modifying the disk (ModAVD/ModAVDManager#561)",
+        "Linux Next applies refresh targets above 60 Hz to Android at boot. Reopening a window leaves pending changes alone (ModAVD/ModAVDManager#561)",
+        "Linux Next now syncs Android’s refresh rate to the current display mode when resuming an interrupted cold boot (ModAVD/ModAVDManager#561)",
+        "On Linux, the startup check reports Vulkan as untested instead of warning that the Windows vulkan-1.dll is missing (ModAVD/ModAVDManager#551)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v0.54.2",
+        "to": "v0.55.0",
+        "items": {
+          "修复": [
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          "新增": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11
+          ],
+          "变更": [
+            3,
+            4
+          ]
+        }
+      },
+      "community_flutter": {
+        "from": "v0.54.0-flutterui.3",
+        "to": "v0.54.2-flutterui.3",
+        "items": {}
+      }
+    }
+  },
+  {
     "version": "v0.54.2",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
