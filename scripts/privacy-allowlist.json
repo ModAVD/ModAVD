@@ -553,6 +553,13 @@
       "reason": "Reviewed upstream attribution, vocabulary, encoded test data, or documented upstream example; exact file path and complete printable string."
     },
     {
+      "path": "sdk/emulator/window/lib/ca-bundle.pem",
+      "file_sha256": "0f119da204025da7808273fab42ed8e030cafb5c7ea4e1deda4e75f066f528fb",
+      "rule": "realname",
+      "string_sha256": "48f6f224acfd2c0b19a2949c491af874876fdff17de4513c1313eec88c28df46",
+      "reason": "The independent Windows window ships the public AOSP QEMU CA bundle unchanged; this exact PEM and certificate payload are already reviewed in its source copy (public ModAVDQemu blob 759a4d6f3f96680a57eaa67a37a0ac67501660f5)."
+    },
+    {
       "path": "external/qemu/android/scripts/WinRegMemoryDumpSettings.py",
       "rule": "user-path",
       "string_sha256": "88169fc14b98319948a2f61fc794bda26df18749ccc073f48691b13bc6ff2eeb",
