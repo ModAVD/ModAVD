@@ -6227,38 +6227,12 @@ Invoke-Git $Wt add -- tools/example
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_resume_reports_committed_withdrawal_at_changelog(self):
         root = self.folder()
-        repos = self.repos(root)
-        fake = root / "bin"
-        fake.mkdir()
-        # Only the read-only PR listing is expected; never invoke the host's gh.
-        (fake / "gh.cmd").write_text('@echo off\nif not "%~1 %~2"=="pr list" exit /b 91\necho []\n', encoding="ascii")
-        for repo in repos.values():
-            release.git(repo, "remote", "add", "origin", "https://github.com/test-fork/synthetic.git")
-        env = {**self.chain_env(root), "PATH": str(fake) + os.pathsep + os.environ["PATH"], "GIT_ALLOW_PROTOCOL": "file"}
-
-        launcher, apk = root / "launcher", root / "com.modavd.applist_2.apk"
-        apk.write_bytes(b"synthetic launcher")
-        self.commit_files(launcher, {
-            "launcher/AndroidManifest.xml": (
-                b'<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.modavd.applist" '
-                b'android:versionCode="2" android:versionName="1.1.0"/>'),
-            "launcher/src/com/modavd/applist/MainActivity.java": b"class MainActivity {}\n",
-            "release/1.1.0.SHA256SUMS.txt": ReleaseChecks.sums_line(apk.name, apk.read_bytes()).encode(),
-        })
-        pin = dict(version="1.1.0", version_code=2, commit=release.git(launcher, "rev-parse", "HEAD"))
+        # Reach the real resume guard without old pre-component repositories or a network call.
+        env = {**self.chain_env(root), "GIT_ALLOW_PROTOCOL": "file"}
         repo, work = root / "modavd", root / "work"
-        guard = b"New-Item -ItemType File -Path (Join-Path $PSScriptRoot unexpected-stage) | Out-Null\nexit 92\n"
         self.commit_files(repo, {
-            ".gitignore": b"__pycache__/\n",
-            "tools/pubrel/release_tools.py": (HERE / "release_tools.py").read_bytes(),
-            "scripts/checks.py": (HERE.parents[1] / "scripts/checks.py").read_bytes(),
-            "scripts/launcher_compat.py": (HERE.parents[1] / "scripts/launcher_compat.py").read_bytes(),
-            "scripts/window_source.py": (HERE.parents[1] / "scripts/window_source.py").read_bytes(),
-            "tools/pubrel/config/launcher.json": json.dumps(pin).encode(),
-            "tools/pubrel/config/components.SHA256SUMS.txt":
-                ReleaseChecks.sums_line("components/" + apk.name, apk.read_bytes()).encode(),
-            "tools/pubrel/collect-changelog.ps1": guard,
-            "tools/pubrel/release.ps1": guard,
+            "tools/pubrel/config/changelog.json": json.dumps([{"version": "v0.44.0", "build": "0.44.0"}]).encode(),
+            "tools/pubrel/config/changelog-held.json": b"{}",
         }, "v0.44.0")
         release.git(repo, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
         wt = work / "ModAVD"
@@ -6277,9 +6251,7 @@ Invoke-Git $Wt add -- tools/example
         code, out = self.run_chain(
             root, env, "-Build", "0.44", "-Version", "0.44.1", "-WorkRoot", str(work), "-Repository", str(repo),
             "-NoFetch", "-DryRun", "-Until", "package", "-Python", sys.executable,
-            "-ManagerRepo", repos["manager"], "-ExtrasRepo", repos["extras"], "-ImeRepo", repos["ime"],
-            "-KernelsuRepo", repos["kernelsu"], "-InstallerApk", str(root / "installer.apk"),
-            "-InstallerRepo", str(root / "installer"), "-LauncherApk", str(apk), "-LauncherRepo", str(launcher))
+            "-RequireReleasePr", "-Sdk", str(root))
         self.assertNotEqual(code, 0, out)
         self.assertIn(squash(f"停在「changelog」：{wt} 工作树干净，但 HEAD {withdrawn} 和记录的打包状态不符"), out, out)
         self.assertIn(squash("请先核对 git log 和本轮状态文件"), out, out)

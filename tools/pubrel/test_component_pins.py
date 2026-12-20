@@ -389,7 +389,19 @@ class Pins(unittest.TestCase):
         fixture_git(root, "tag", "v1.0.0")
         self.record(cache, "0.56.1", "1.2.0")
         args = SimpleNamespace(components_dir=cache, repository=root)
-        sources = release.collect_sources(args, "0.56.1", "v1.0.0")
+        with mock.patch.object(pins, "published_assets", side_effect=AssertionError("offline network call")):
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                sources = release.collect_sources(args, "0.56.1", "v1.0.0")
+            self.assertIn("published platforms: not verified (offline); packaging win-x64", stdout.getvalue())
+            names = sorted(pins.manager_asset("v1.2.0", p) for p in ("win-x64", "linux-x64"))
+            save_file(cache, "manager/v1.2.0/SHA256SUMS.txt",
+                      "".join(f"{'0' * 64}  {n}\n" for n in names).encode())
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                release.collect_sources(args, "0.56.1", "v1.0.0")
+            self.assertIn("manager v1.0.0 -> v1.2.0; published platforms: win-x64, linux-x64; packaging win-x64",
+                          stdout.getvalue())
         name, repo, head, prefix, version, previous_pin = next(row for row in sources if row[0] == "ModAVDManager")
         self.assertEqual((name, version, previous_pin), ("ModAVDManager", "1.2.0", "v1.0.0"))
         items, _ = release.new_fragments(repo, head, prefix, version, previous_pin=previous_pin)

@@ -915,12 +915,20 @@ def collect_sources(args, version, before_tag):
     records = pins.component_resolution(args, version)["components"]
     previous = previous_component_records(modavd, before_tag)
     root, offline = pins.input_root(args)
+    manager = records["manager"]
+    tag = manager["tag"]
     if not offline:
-        manager = records["manager"]
-        published = pins.published_assets(manager["repo"], manager["tag"])
-        platforms = pins.manager_platforms(manager["tag"], published)
-        print(f"Package {version}; manager {previous.get('manager', {}).get('tag', 'none')} -> {manager['tag']}; "
-              f"published platforms: {', '.join(platforms)}; packaging win-x64")
+        platforms = pins.manager_platforms(tag, pins.published_assets(manager["repo"], tag))
+    elif not pins.independent_manager(tag):
+        platforms = ["win-x64"]
+    else:
+        sums = pins.check_path(root / "manager" / tag / pins.MANAGER_SUMS)
+        platforms = (pins.manager_platforms(tag, set(pins.manager_sums(sums, tag)) | {pins.MANAGER_SUMS})
+                     if sums.is_file() else [])
+    previous_tag = previous.get("manager", {}).get("tag", "none")
+    reuse = " (reused)" if previous_tag == tag else ""
+    print(f"Package {version}; manager {previous_tag} -> {tag}{reuse}; "
+          f"published platforms: {', '.join(platforms) or 'not verified (offline)'}; packaging win-x64")
     args._component_previous = {}
     args._component_current = {name: pin["tag"] for name, pin in records.items()}
     args._component_status = {}
