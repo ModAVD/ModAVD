@@ -91,12 +91,12 @@ def synthetic_window_source_baseline(root):
         target = fixture / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(release.REPO / name, target)
-    manifest = (fixture / "manifests/window.xml").read_bytes()
+    manifest_path = fixture / "manifests/window.xml"
+    manifest_xml = ET.parse(manifest_path).getroot()
+    projects = {p.get("path"): p for p in manifest_xml.findall("project")}
     lock_path = fixture / "tools/build/window-source-lock.json"
     lock = release.load(lock_path)
     lock.update(release_version="1.0.0", qemu_copying_sha256=window_source.digest_lf(WINDOW_COPYING_FIXTURE))
-    lock["manifest_commit"], _ = fixture_commit(source / ".repo/manifests", {"manifests/window.xml": manifest})
-    lock["manifest_sha256"] = window_source.digest_lf(manifest)
     series_file = fixture / "patches/series.json"
     series = release.load(series_file)
     for record in lock["projects"]:
@@ -107,15 +107,23 @@ def synthetic_window_source_baseline(root):
         if path == window_source.QEMU:
             files["COPYING"] = WINDOW_COPYING_FIXTURE
         record["commit"], record["tree"] = fixture_commit(source / path, files)
+        # Bind the public fixture's patched projects to the same synthetic commits
+        # as the lock and checkout, not to the shipping manifest's real revisions.
+        projects[path].set("revision", record["commit"])
         registered = next(entry for entry in series if entry["dir"] == record["patch_group"])
         family = window_source.PATCH_ROOTS[path]
         if family == "crashpad":
             record["reuse"] = {"from_release": "0.53.0", "no_new_patches": True}
         else:
+            record.pop("reuse", None)
             record["patch_group"] = f"window/{family}/{lock['release_version']}"
             registered["dir"] = record["patch_group"]
         registered["tree"] = record["tree"]
         (fixture / "patches" / record["patch_group"]).mkdir(parents=True)
+    manifest = ET.tostring(manifest_xml, encoding="utf-8", xml_declaration=True)
+    manifest_path.write_bytes(manifest)
+    lock["manifest_commit"], _ = fixture_commit(source / ".repo/manifests", {"manifests/window.xml": manifest})
+    lock["manifest_sha256"] = window_source.digest_lf(manifest)
     release.save(lock_path, lock)
     release.save(series_file, series)
     (baseline / "source").mkdir(parents=True)
@@ -1246,6 +1254,14 @@ class ReleaseChecks(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("window.xml SHA-256 differs", p.stderr)
         manifest_path.write_bytes(original)
+        pinned_commit = qemu["commit"]
+        qemu["commit"] = "1" * 40
+        release.save(lock_file, lock)
+        p = run(source_commit=qemu["commit"])
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("differs from the public manifest: external/qemu", p.stderr)
+        qemu["commit"] = pinned_commit
+        release.save(lock_file, lock)
         official_manifest_commit = lock["manifest_commit"]
         lock["manifest_commit"], _ = fixture_commit(source / ".repo/manifests",
                                                     {"manifests/window.xml": original + b"\n<!-- wrong Git blob -->"})
@@ -6342,9 +6358,9 @@ class WindowOnly(unittest.TestCase):
         return SimpleNamespace(**kw)
 
     def test_window_manifest_is_a_subset_that_keeps_what_fishtank_needs(self):
-        """manifests/window.xml: every project comes from the 0.53.0 manifest (same path), the classic-only projects
-        are gone, the three patched repositories come from the organisation's release/0.53."""
-        window = ET.parse(release.WINDOW_MANIFEST).getroot()
+        """The slim manifest keeps the required projects and the registered organisation sources."""
+        manifest = release.WINDOW_MANIFEST.read_bytes()
+        window = ET.fromstring(manifest)
         full = {p.get("path") for p in ET.parse(release.REPO / "manifests/manifest-0.53.0.xml").getroot().findall("project")}
         paths = {p.get("path") for p in window.findall("project")}
         self.assertTrue(paths < full)
@@ -6358,11 +6374,25 @@ class WindowOnly(unittest.TestCase):
             self.assertIn(needed, paths)
         remotes = {r.get("name"): r.get("fetch") for r in window.findall("remote")}
         self.assertEqual(remotes["modavd"], "https://github.com/ModAVD/")
-        own = {p.get("path"): (p.get("name"), p.get("remote"), p.get("revision")) for p in window.findall("project")
-               if p.get("remote") == "modavd"}
-        self.assertEqual(own, {"external/qemu": ("ModAVDQemu", "modavd", "release/0.53"),
-                               "hardware/google/gfxstream": ("ModAVDGfxstream", "modavd", "release/0.53"),
-                               "external/crashpad": ("ModAVDCrashpad", "modavd", "release/0.53")})
+        own = {p.get("path"): p for p in window.findall("project") if p.get("remote") == "modavd"}
+        self.assertEqual({path: p.get("name") for path, p in own.items()},
+                         {"external/qemu": "ModAVDQemu", "hardware/google/gfxstream": "ModAVDGfxstream",
+                          "external/crashpad": "ModAVDCrashpad"})
+        raw_lock = release.WINDOW_SOURCE_LOCK.read_text(encoding="utf-8")
+        version = json.loads(raw_lock)["release_version"]
+        _, records = window_source.read_lock(
+            raw_lock, manifest, version, (release.REPO / "patches/BASE.md").read_text(encoding="utf-8"))
+        for path, project in own.items():
+            with self.subTest(path=path):
+                record = records[path]
+                revision = project.get("revision")
+                if revision == "release/0.53":
+                    if version != "0.53.0":
+                        self.assertTrue(record.get("reuse", {}).get("no_new_patches"))
+                else:
+                    self.assertEqual(revision, record["commit"])
+                    source_version = record.get("reuse", {}).get("from_release", version)
+                    self.assertEqual(project.get("upstream"), "refs/heads/release/" + source_version.rsplit(".", 1)[0])
         # the snapshot template's projects a slim checkout may omit are exactly the dropped ones
         template = {p.get("path") for p in ET.parse(release.MANIFEST_MAS30).getroot().findall("project")}
         self.assertTrue(template - paths <= dropped | (template - full), template - paths)
