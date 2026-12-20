@@ -60,6 +60,7 @@ ModAVD 在 AOSP `emu-main-dev` 上改了三个仓库。每个目录是该仓库�
 | `gfxstream/mas35` | `platform/hardware/google/gfxstream` | `04d0287b04f72d908c621a919fa2ea5c563b1a66` | 23 | windows / all | `28437bb6c4b3fdef705d1919813467af465a718d` | Apache-2.0 |
 | `gfxstream/fixq28` | `platform/hardware/google/gfxstream` | `04d0287b04f72d908c621a919fa2ea5c563b1a66` | 22 | windows / all | `d027890c4799a8537ce1e981fec784a99a269ade` | Apache-2.0 |
 | `crashpad/module-version22` | `platform/external/crashpad` | `dd7db6790d73210abaef36a04f2a2bd52cf22b89` | 1 | windows | `377d2d398368c38d43f4ecbca084c89a68c10530` | Apache-2.0 |
+| `window/qemu/0.55.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 208 | windows / all | `add40401fcce55cd0fe899549ac25807bc77ba61` | 原 194 份加 14 份 Windows 窗口补丁；保留逐件原许可证和作者 |
 
 
 ## 平台判断和待实测
@@ -228,9 +229,5 @@ git am --keep-cr ../patches/next/qemu/17124834/*.patch
 ```
 
 ## Windows 0.55.0 独立窗口
-
-| 目录 | 上游项目 | 基准提交 | 补丁数 | 平台 | 头提交 | 说明 |
-| --- | --- | --- | --- | --- | --- | --- |
-| `window/qemu/0.55.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 208 | windows / all | `add40401fcce55cd0fe899549ac25807bc77ba61` | 原 194 份加 14 份 Windows 窗口补丁；保留逐件原许可证和作者 |
 
 独立窗口沿用已核的 0.53.0 gfxstream 和 0.51.0 Crashpad 补丁组，它们的锁定树没有新补丁。Windows 包不消费 Linux 独立窗口主题。
