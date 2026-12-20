@@ -428,6 +428,43 @@ class ReleaseChecks(unittest.TestCase):
                 self.assertEqual(allowed["failures"], [])
                 self.assertEqual(allowed["allowed"], [{k: v for k, v in expected.items() if k != "sample"}])
 
+    def test_privacy_path_and_file_exception_requires_all_four_fields(self):
+        path = self.folder()
+        target, allow, cache = path / "sample", path / "allow.json", path / "cache.json"
+        destination = "sdk/emulator/window/lib/sample.pem"
+        text = "synthetic path C:" + chr(92) + "Users" + chr(92) + "Example" + chr(92) + "test end"
+        original = text.encode("ascii") + b"\x00"
+        target.write_bytes(original)
+
+        def config(exceptions):
+            allow.write_text(json.dumps({"exceptions": exceptions}), encoding="utf-8")
+
+        config([])
+        report = privacy.scan_files([(target, destination)], allow)
+        failure, = report["failures"]
+        record = {k: failure[k] for k in ("path", "file_sha256", "rule", "string_sha256")}
+        config([record])
+        report = release.cached_privacy_scan(privacy, [(target, destination)], allow, cache)
+        self.assertEqual(len(report["allowed"]), 1)
+        self.assertEqual(report["failures"], [])
+
+        renamed = release.cached_privacy_scan(privacy, [(target, destination + ".other")], allow, cache)
+        self.assertEqual(len(renamed["failures"]), 1)
+        self.assertEqual(renamed["allowed"], [])
+
+        target.write_bytes(original + b"unrelated edit\n")
+        modified = release.cached_privacy_scan(privacy, [(target, destination)], allow, cache)
+        self.assertEqual(len(modified["failures"]), 1)
+        self.assertEqual(modified["failures"][0]["string_sha256"], record["string_sha256"])
+
+        target.write_bytes(original)
+        for key, wrong in (("rule", "email"), ("string_sha256", "0" * 64)):
+            with self.subTest(field=key):
+                config([dict(record, **{key: wrong})])
+                result = release.cached_privacy_scan(privacy, [(target, destination)], allow, cache)
+                self.assertEqual(len(result["failures"]), 1)
+                self.assertEqual(result["allowed"], [])
+
     def test_privacy_utf16_prefix_on_other_alignment_does_not_hide_path(self):
         path = self.folder()
         file, allow = path / "binary", path / "allow.json"

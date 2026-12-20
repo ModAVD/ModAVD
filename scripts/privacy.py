@@ -161,17 +161,23 @@ def is_source_archive(name):
 def read_allowlist(allowlist):
     rules = json.loads(Path(allowlist).read_text(encoding="utf-8"))
     return (
-        {(e["file_sha256"], e["rule"], e["string_sha256"]) for e in rules["exceptions"] if "file_sha256" in e},
-        {(e["path"], e["rule"], e["string_sha256"]) for e in rules["exceptions"] if "path" in e},
+        {(e["file_sha256"], e["rule"], e["string_sha256"]) for e in rules["exceptions"]
+         if "file_sha256" in e and "path" not in e},
+        {(e["path"], e["rule"], e["string_sha256"]) for e in rules["exceptions"]
+         if "path" in e and "file_sha256" not in e},
         {(e["archive"], e["archive_sha256"], e["member"], e["member_sha256"], e["rule"])
          for e in rules.get("immutable_archive_members", [])},
+        {(e["path"], e["file_sha256"], e["rule"], e["string_sha256"]) for e in rules["exceptions"]
+         if "path" in e and "file_sha256" in e},
     )
 
 
 def allowed_exception(entry, rules, archive_name=None):
-    by_file, by_path, by_archive = rules
+    by_file, by_path, by_archive, by_path_and_file = rules
     rule, string = entry["rule"], entry["string_sha256"]
-    return ((entry["file_sha256"], rule, string) in by_file or
+    # A combined entry may never grant either of its weaker matches on its own.
+    return ((entry["path"], entry["file_sha256"], rule, string) in by_path_and_file or
+            (entry["file_sha256"], rule, string) in by_file or
             (entry["path"], rule, string) in by_path or
             (archive_name, entry.get("archive_sha256"), entry.get("archive_member"), entry["file_sha256"], rule) in by_archive)
 
