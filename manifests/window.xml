@@ -2,7 +2,7 @@
 <!-- ModAVD 窗口程序 fishtank.exe 的精简源码清单 / Slim source manifest for the window program fishtank.exe.
      从 manifest-0.53.0.xml 来：只留编 fishtank 和 CMake 配置要读的项目，去掉经典引擎本体才用的
      jdk、deqp、adt-infra、archive、mesa3d、mesa、mesa-deps、tools/emulator、system-images。
-     qemu、gfxstream、crashpad 直接取组织源码仓库的 release/0.53（已按 patches/ 回放好），不用自己回放补丁。
+     qemu、gfxstream、crashpad 直接取组织的已回放源码；本版 QEMU 锁到 release/0.55 的精确提交，另两项沿用 release/0.53。
      Qt、common、clang 三个预编译项目再用 tools/build/window-sparse.ps1 稀疏检出，只留 Windows 要的部分。
      用法和要装的东西见 tools/build/README.md（English: tools/build/README.en.md）。
      Derived from manifest-0.53.0.xml, keeping only what building fishtank and configuring CMake read. Usage:
@@ -44,7 +44,7 @@
   <project name="platform/external/nasm" path="external/nasm" revision="645e4f02c622ba67eb754000cc00c9db8be31f85" upstream="emu-main-dev" dest-branch="emu-main-dev"/>
   <project name="platform/external/perfetto" path="external/perfetto" revision="37518c39e3db120322359090db3d54f6ac100078" upstream="emu-main-dev" dest-branch="emu-main-dev"/>
   <project name="platform/external/protobuf" path="external/protobuf" revision="623d88a75a0b17ad2cc4be8fa79c3b97e7384a40" upstream="emu-main-dev" dest-branch="emu-main-dev"/>
-  <project name="ModAVDQemu" path="external/qemu" revision="release/0.53" remote="modavd" clone-depth="1">
+  <project name="ModAVDQemu" path="external/qemu" revision="add40401fcce55cd0fe899549ac25807bc77ba61" upstream="refs/heads/release/0.55" remote="modavd" clone-depth="1">
     <copyfile src="android/vscode/emu.code-workspace" dest="emu.code-workspace"/>
     <linkfile src="toplevel.MODULE.bazel" dest="MODULE.bazel"/>
     <linkfile src="toplevel.MODULE.bazel.lock" dest="MODULE.bazel.lock"/>
