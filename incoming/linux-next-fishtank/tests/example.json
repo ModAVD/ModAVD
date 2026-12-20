@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "enabled": true,
+  "activeProfileId": "settings",
+  "profiles": [
+    {
+      "id": "settings",
+      "name": "设置",
+      "application": {"packageName": "com.android.settings"},
+      "viewport": {"displayId": 0, "width": 1280, "height": 720, "rotation": 0},
+      "bindings": [
+        {"id": "settings-f", "trigger": {"type": "button", "device": "keyboard", "code": "KeyF"},
+         "action": {"type": "hold", "point": [0.25, 0.24]}}
+      ]
+    },
+    {
+      "id": "files",
+      "name": "文件",
+      "application": {"packageName": "com.google.android.documentsui"},
+      "viewport": {"displayId": 0, "width": 1280, "height": 720, "rotation": 0},
+      "bindings": [
+        {"id": "files-f", "trigger": {"type": "button", "device": "keyboard", "code": "KeyF"},
+         "action": {"type": "hold", "point": [0.75, 0.6]}}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#include "focus.h"
+#include "input.h"
+#include "modavd-keymap.h"
+#include <QCoreApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QTemporaryDir>
+#include <QDebug>
+
+#define CHECK(condition) do { if (!(condition)) qFatal("Failed at %d: %s", __LINE__, #condition); } while (0)
+
+int main(int argc, char** argv) {
+    QCoreApplication app(argc, argv);
+    CHECK(argc == 2);
+    const auto hold = holdAction({.25, .24});
+    CHECK(hold["type"] == "hold");
+    CHECK(hold["point"].toArray() == QJsonArray({.25, .24}));
+    CHECK(!hold.contains("durationMs"));
+    CHECK(primaryRotation("Display: mDisplayId=1\n mRotation=3\nDisplay: mDisplayId=0\n mRotation=1 mDeferredRotationPauseCount=0") == 1);
+    CHECK(primaryRotation("Display: mDisplayId=1\n mRotation=2") == -1);
+    CHECK(primaryRotation("Display: mDisplayId=0\n mRotation=4") == -1);
+    CHECK(focusedPackage("Display: mDisplayId=0 (organized)\n"
+                         "  mCurrentFocus=Window{7df1 u0 com.example.game/.Main}") == "com.example.game");
+    CHECK(focusedPackage("Display: mDisplayId=0\n  mCurrentFocus=null\n"
+                         "Display: mDisplayId=1\n mCurrentFocus=Window{012 u0 com.other/.Main}").isEmpty());
+    CHECK(focusedPackage("Display: mDisplayId=0\n mCurrentFocus=Window{123 u0 NotificationShade}").isEmpty());
+    CHECK(panelPoint({0,0}, {720,1280}, 0) == QPoint(0,0));
+    CHECK(panelPoint({1,1}, {1280,720}, 1) == QPoint(0,1279));
+    CHECK(panelPoint({1,1}, {720,1280}, 2) == QPoint(0,0));
+    CHECK(panelPoint({1,1}, {1280,720}, 3) == QPoint(719,0));
+    CHECK(modavdKeymapCodeForScan(profileScan(KEY_UP)) == "ArrowUp");
+    CHECK(modavdKeymapCodeForScan(profileScan(KEY_F)) == "KeyF");
+
+    QTemporaryDir dir;
+    CHECK(dir.isValid());
+    QFile file(dir.filePath("keymap.json"));
+    QFile example(QString::fromUtf8(argv[1]));
+    CHECK(example.open(QIODevice::ReadOnly));
+    auto bytes = example.readAll();
+    auto save = [&](QByteArray json) {
+        CHECK(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        CHECK(file.write(json) == json.size());
+        file.close();
+    };
+    save(bytes);
+    using Touch = ModavdKeymap::Touch;
+    QList<QPair<Touch,QPointF>> events;
+    ModavdKeymap::Output out;
+    out.touch = [&](Touch phase, int, QPointF p) { events.append({phase,p}); };
+    out.changed = [] {};
+    ModavdKeymap map(file.fileName(), out);
+    map.viewportChanged({1280,720}, 0);
+    auto key = [&](bool down, bool repeat = false) {
+        return map.input(KEY_F,"KeyF",0,down,repeat,true,false);
+    };
+    map.setPackage("com.android.settings");
+    CHECK(key(true));
+    CHECK(events.size() == 1 && events.last().second == QPointF(.25,.24));
+    // Qt can auto-repeat with synthetic release/press pairs. Only the final
+    // physical release ends the hold, even after several such pairs.
+    for (int i = 0; i < 3; ++i) {
+        CHECK(key(false, true));
+        CHECK(key(true, true));
+    }
+    CHECK(events.size() == 1 && events.first().first == Touch::Down);
+    CHECK(key(false));
+    CHECK(events.size() == 2 && events.last().first == Touch::Up);
+    events.clear();
+    CHECK(key(true));
+    map.setPackage("com.google.android.documentsui");
+    CHECK(events.size() == 2 && events.last().first == Touch::Up);
+    CHECK(key(false, true));
+    CHECK(key(true, true));
+    CHECK(events.size() == 2);
+    CHECK(key(false));
+    CHECK(key(true));
+    CHECK(events.last().second == QPointF(.75,.6));
+    map.inputLost();
+    CHECK(events.size() == 4 && events.last().first == Touch::Up);
+    key(false);
+    map.setPackage("com.android.settings.extra");
+    CHECK(!key(true));
+    CHECK(!key(false, true));
+    CHECK(!key(true, true));
+    CHECK(!key(false));
+    map.setPackage("com.android.settings");
+    map.viewportChanged({720,1280}, 90);
+    CHECK(!key(true));
+    map.viewportChanged({1280,720}, 0);
+    CHECK(key(true));
+    map.setPackage({});
+    CHECK(events.size() == 6 && events.last().first == Touch::Up);
+    key(false);
+    // Mapping stays suspended while editing across guest rotations and app changes.
+    // The editor owns the draft, the runtime only changes its view of the file.
+    map.setPackage("com.android.settings");
+    map.setEditing(true);
+    map.viewportChanged({720,1280}, 90);
+    map.setPackage({});
+    map.setPackage("com.google.android.documentsui");
+    map.viewportChanged({1280,720}, 0);
+    CHECK(map.editing() && !map.hintsVisible());
+    CHECK(!key(true));
+    CHECK(!key(false));
+    CHECK(events.size() == 6);
+    map.setEditing(false);
+    CHECK(map.document()["enabled"].toBool() && map.document()["activeProfileId"] == "files");
+    CHECK(file.open(QIODevice::ReadOnly));
+    CHECK(file.readAll() == bytes);
+    file.close();
+    auto doc = QJsonDocument::fromJson(bytes).object();
+    auto profiles = doc["profiles"].toArray();
+    auto another = profiles.first().toObject();
+    another["id"] = "alternate";
+    profiles.append(another);
+    doc["profiles"] = profiles;
+    doc["activeProfileId"] = "files";
+    save(QJsonDocument(doc).toJson());
+    map.setPackage("com.android.settings");
+    CHECK(!key(true));  // No tie-breaker for this app.
+    doc["activeProfileId"] = "alternate";
+    save(QJsonDocument(doc).toJson());
+    CHECK(map.reload());
+    CHECK(key(true));
+    CHECK(map.document()["activeProfileId"] == "alternate");
+    key(false);
+    doc["enabled"] = false;
+    save(QJsonDocument(doc).toJson());
+    CHECK(map.reload());
+    CHECK(!key(true));
+    save("invalid");
+    CHECK(!map.reload());
+    CHECK(!key(true));
+    save(bytes);
+    CHECK(map.reload());
+    CHECK(key(true));
+    map.inputLost();
+    return 0;
+}
