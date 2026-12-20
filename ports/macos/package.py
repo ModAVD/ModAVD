@@ -424,7 +424,8 @@ def validate_inputs(args):
         pin = args._manager_release
         if args.manager_revision != pin["commit"]:
             fail("Manager SDK source commit differs from the frozen Manager release")
-        receipt = mgr_component.verify(manager, pin["tag"], state, builder)
+        receipt = mgr_component.verify(manager, pin["tag"], state, builder,
+                                       expected_builder=builder.manager_builder_pin(args.manager_source, pin["commit"]))
         if receipt["toolchain"] != builder.pinned_go(args.manager_source):
             fail("Manager component toolchain differs from the frozen source")
     else:
@@ -579,7 +580,13 @@ def verify_component_provenance(root, receipt, identity):
     component = identity.get("components", {}).get("manager")
     if not isinstance(component, dict):
         fail("Package lacks its independently versioned Manager identity")
-    frozen = mgr_component.read_json(root / "provenance/components.json")["manager"]
+    parent = root.resolve(strict=True)
+    def checked(name):
+        p = root / name
+        if p.resolve(strict=True) != parent / name or not p.is_file():
+            fail("Linked or missing Manager provenance: " + name)
+        return p
+    frozen = mgr_component.read_json(checked("provenance/components.json"))["manager"]
     tag = frozen["tag"]
     if (frozen["repo"] != "ModAVD/ModAVDManager" or frozen.get("platform") != PLATFORM
             or frozen.get("asset") != mgr_component.asset_name(tag)
@@ -588,15 +595,15 @@ def verify_component_provenance(root, receipt, identity):
             or receipt.get("tag") != tag or receipt.get("revision") != frozen["commit"]
             or any(component.get(k) != frozen[k] for k in ("asset", "sha256", "repo", "commit", "tag"))):
         fail("Package Manager identity differs from the frozen component")
-    provenance = root / "provenance/manager"
-    if mgr_component.read_json(provenance / mgr_component.RECEIPT) != receipt:
+    provenance = "provenance/manager/"
+    if mgr_component.read_json(checked(provenance + mgr_component.RECEIPT)) != receipt:
         fail("Package Manager receipt differs from provenance")
-    checksums = mgr_component.read_json(provenance / mgr_component.CHECKSUMS)
+    checksums = mgr_component.read_json(checked(provenance + mgr_component.CHECKSUMS))
     if set(checksums) != mgr_component.FILES - {mgr_component.CHECKSUMS}:
         fail("Package Manager file inventory differs from the frozen payload")
     for name, value in checksums.items():
-        path = (root if name.startswith(("ModAVD.app/", "tools/")) else provenance) / name
-        if path.is_symlink() or not path.is_file() or digest(path) != value:
+        path = checked(name if name.startswith(("ModAVD.app/", "tools/")) else provenance + name)
+        if digest(path) != value:
             fail("Copied Manager file differs from its signed component: " + name)
 
 
@@ -618,9 +625,6 @@ def verify(output):
     if (version != manifest["version"] or build_id != manifest["build"]
             or type(identity.get("build")) is not type(build_id)):
         fail("Package version and build must use their normalized forms")
-    manager = manifest.get("manager", {})
-    if manager.get("schema") == mgr_component.SCHEMA or "manager" in identity.get("components", {}):
-        verify_component_provenance(output, manager, identity)
     legacy = manifest["schema"] == 2
     files = manifest.get("files")
     if not isinstance(files, dict):
@@ -633,6 +637,9 @@ def verify(output):
     include_components = any(name.startswith("components/") for name in files)
     if inventory(output, legacy=legacy, include_components=include_components) != files:
         fail("Package payload differs from its inventory")
+    manager = manifest.get("manager") or {}
+    if (isinstance(manager, dict) and manager.get("schema") == mgr_component.SCHEMA) or "manager" in (identity.get("components") or {}):
+        verify_component_provenance(output, manager, identity)
     verify_signatures(output / "sdk/emulator", bundle=manifest.get("profile") == "custom")
     verify_hypervisor(output / "sdk/emulator")
     verify_signatures(output / "ModAVD.app", bundle=True)

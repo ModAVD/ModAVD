@@ -39,6 +39,8 @@ def run(smoke, executable, preview_dir):
     baseline = smoke.run("git", "-C", smoke.manager_source, "rev-parse", "HEAD").strip()
     require(not smoke.run("git", "-C", smoke.manager_source, "status", "--porcelain").strip(),
             "Component preview requires a clean pinned Manager checkout")
+    actual_builder = smoke.run("git", "-C", PORT.parents[1], "rev-parse", "HEAD").strip()
+    (smoke.manager / "scripts/macos-builder.sha").write_text(actual_builder + "\n", encoding="ascii", newline="\n")
     helper = smoke.manager / "scripts/prepare_component_version.py"
     fixture_helper = not helper.is_file()
     if fixture_helper:
@@ -58,12 +60,12 @@ def run(smoke, executable, preview_dir):
     assembler = smoke.release_module().assembler
     builder = assembler.manager_module()
     state = builder.source_state(smoke.manager, smoke.revision)
-    receipt = component.verify(extracted, tag, state, builder, probe=True)
+    receipt = component.verify(extracted, tag, state, builder, expected_builder=actual_builder, probe=True)
     hashes = {name: component.sha(extracted / name) for name in sorted(component.PROGRAMS | {component.PLIST})}
     release_digest = component.sha(archive)
     sums = assets / "SHA256SUMS.txt"
     win_line = hashlib.sha256(b"unrequested Windows fixture").hexdigest() + "  ModAVDManager-1.0.0-win-x64.zip\n"
-    sums.write_text(win_line + release_digest + "  " + archive.name + "\n", encoding="ascii", newline="\n")
+    sums.write_text(release_digest + "  " + archive.name + "\n" + win_line, encoding="ascii", newline="\n")
 
     smoke.runtime = smoke.work / "runtime-component"
     smoke.fetch(extracted / component.CLI, executable)
@@ -96,7 +98,7 @@ def run(smoke, executable, preview_dir):
               "--sha256", release_digest, reject="缺少 macOS 更新清单")
     rejected = smoke.work / "must-not-exist"
     inputs("0.56.1", rejected, rev="2" * 40, fail="differs from the frozen Manager release")
-    sums.write_text(win_line + "0" * 64 + "  " + archive.name + "\n", encoding="ascii", newline="\n")
+    sums.write_text("0" * 64 + "  " + archive.name + "\n" + win_line, encoding="ascii", newline="\n")
     inputs("0.56.1", rejected, fail="differs from SHA256SUMS.txt")
     sums.write_text(win_line, encoding="ascii", newline="\n")
     archive.rename(assets / "held-aside.zip")

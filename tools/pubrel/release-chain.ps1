@@ -39,6 +39,8 @@ param(
     [string]$IssuesFile,
     # the issues to look at instead of the open ones labelled 0-pending-release (a dry run of a published release)
     [string[]]$IssueNumbers = @(),
+    # Optional merged manager PR numbers that must already be in the selected release.
+    [int[]]$RequiredManagerPr = @(),
     [ValidateSet('plan', 'changelog', 'package', 'replay', 'issues', 'release-commit', 'pr')][string]$Until,
     # after the regression passed: the release PR head the regressed package was made from (40 hex); written to the plan
     # and the PR body only when it is the current head
@@ -380,6 +382,7 @@ Write-Host "ModAVD $Version（构建 $BuildFull，发版分支 $ReleaseBranch）
 
 function Initialize-ReleaseComponents {
     $selectArgs = @('resolve-components', '--version', $Version, '--repository', $Wt, '--output', $ComponentSelection)
+    foreach ($number in $RequiredManagerPr) { $selectArgs += @('--required-manager-pr', "$number") }
     if ($ResolvedComponents) { $selectArgs += @('--resolved-components', $ResolvedComponents) }
     if ($ComponentsDir) { $selectArgs += @('--components-dir', $ComponentsDir) }
     if ($NoFetch) { $selectArgs += '--offline-components' }

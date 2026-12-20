@@ -2685,22 +2685,34 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn("ModAVDQemu 的 next/release/1.0 分支（标签 next-v1.0.0）", text)
         self.assertNotIn("release/0.0", text)
 
-    def test_release_notes_with_and_without_the_new_engine(self):
-        """With the engine, the notes name it in the component line and say what it is based on; without it the
-        rendered notes are exactly the template with {{ENGINE_NEXT}} absent, and the machine line is unchanged."""
-        root = self.folder()
-        changelog = root / "changelog.json"
-        release.save(changelog, [{"version": "v0.50.0", "build": "0.50.0", "min_automas": "5.9.0-beta.1",
-                                  "changes": {"修复": ["修好一处"]}, "changes_en": {"Fixed": ["Fixed one thing"]}}])
-        archive, manifest = self.engine_artifact(root)
-        info = release.next_engine_info(archive, manifest, "0.50.0")
-        number = release.build_number("0.50")
-        plain = release.render_notes({**release.text_fields("0.50.0", number, "37.2.10", changelog),
-                                      **release.SAMPLE_ASSETS})
-        self.assertEqual(plain.splitlines()[1], "ModAVD 模拟器 0.50.0")
-        self.assertEqual(plain.split(checks.SEPARATOR)[1].strip().splitlines()[0], "ModAVD Emulator 0.50.0")
-        self.assertNotIn("AOSP emu-main-next", plain)
-        self.assertEqual(checks.check_announcement(plain, "v0.50.0", number)["upstream"], "37.2.10")
+    def test_visible_bundle_heading_with_historical_independent_and_reused_manager(self):
+        for version, build, changed, note in (("0.55.0", "0.53.0", False, False),
+                ("0.55.1", "0.53.0", True, True), ("0.56.1", "0.55.0", False, False)):
+            with self.subTest(version=version):
+                changes = {"说明": ["升级前先备份"]} if note else {"修复": ["修正显示"]}
+                en = {"Notes": ["Back up before upgrading"]} if note else {"Fixed": ["Correct the display"]}
+                entry = {"version": "v"+version, "build": build, "min_automas": None,
+                         "changes": changes, "changes_en": en}
+                entry["min_updater"] = "0.54.0"
+                if changed:
+                    changes["修复"] = ["修正管理器窗口"]
+                    en["Fixed"] = ["Fix the manager window"]
+                    entry["component_updates"] = {"manager": {"from": "v0.55.0", "to": "v1.0.0",
+                            "items": {"修复": [0]}}}
+                fields = release.text_fields(version, build, "37.2.10", None, log=[entry])
+                text = release.render_notes({**fields, **release.SAMPLE_ASSETS})
+                mirror, english = text.split(checks.SEPARATOR)
+                self.assertEqual(mirror.splitlines()[1], f"ModAVD 模拟器 {version}")
+                self.assertEqual(english.strip().splitlines()[0], f"ModAVD Emulator {version}")
+                self.assertNotIn("AOSP emu-main-next", text)
+                self.assertNotIn("旧引擎沿用", text)
+                self.assertEqual("## 组件更新" in mirror, changed)
+                self.assertEqual("## Component updates" in english, changed)
+                self.assertEqual("升级前先备份" in "\n".join(mirror.splitlines()[1:]), note)
+                # Same frozen input, byte-for-byte identical legacy updater header.
+                legacy = checks.machine_line({"version": "v"+version, "build": build, "upstream":"37.2.10",
+                    "min_automas": None, "min_updater": "0.54.0", "changes": {"v"+version: changes}})
+                self.assertEqual(text.splitlines()[0], legacy)
 
     def test_base_md_records_the_new_engine_version(self):
         """The new engine has its own version table in its section: version -> goldfish patch directory, QEMU and

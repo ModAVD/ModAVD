@@ -6,7 +6,7 @@
 
 ## 从指定 tag 重建
 
-使用 Apple Silicon Mac、Python 3.11+、macOS SDK 和管理器 `go.mod` 指定的 Go 工具链；最低目标系统为 macOS 13。准备两个独立的检出：含本地 tag 引用的干净管理器源码，以及该管理器发版工作流以完整提交钉住的主仓构建器。输出放在两者之外，不能覆盖已有文件。
+使用 Apple Silicon Mac、Python 3.11+、macOS SDK 和管理器 `go.mod` 指定的 Go 工具链；最低目标系统为 macOS 13。准备两个独立的检出：含本地 tag 引用的干净管理器源码，以及该管理器提交中 `scripts/macos-builder.sha` 钉住的主仓构建器。输出放在两者之外，不能覆盖已有文件。
 
 ```sh
 TAG=v1.0.0
@@ -17,7 +17,7 @@ python3 -B "$BUILDER/ports/macos/manager/build.py" \
   --output "$OUT/ModAVDManager-$M-macos-arm64.zip"
 ```
 
-构建器先核 tag 和检出，再在**临时源码快照**中运行管理器自己的 `scripts/prepare_component_version.py` 写入 M。宿主启用 CGO；重新生成 Linux 客体 `arm64-v8a` 和 `x86_64` 两个代理，检查每个宿主程序均嵌入二者，执行原生 Go 测试和 vet，然后签名。双 ABI 指客体，Mac 宿主只支持 Apple Silicon。
+构建器先核 tag 和检出，再在**临时源码快照**中运行管理器自己的 `scripts/prepare_component_version.py` 写入 M，并在该快照重新生成资源以供跨平台测试；不更改 tag 检出。宿主启用 CGO；重新生成 Linux 客体 `arm64-v8a` 和 `x86_64` 两个代理，检查每个宿主程序均嵌入二者，执行原生 Go 测试和 vet，然后签名。双 ABI 指客体，Mac 宿主只支持 Apple Silicon。
 
 ZIP 只含 `ModAVD.app`、`tools/modavd`、`tools/modavd-manager`、`LICENSE`、`NOTICE`、`.modavd-manager-build.json` 和 `SHA256SUMS.json`。schema 4 收据记录管理器 tag、M、commit/tree、构建器提交、协议、平台、Go、检查与签名状态，以及签名前二进制和客体摘要，不含 B 或核心 build。plist 的两个版本都为 M。构建器解到新目录，复核文件白名单、摘要、执行权限、纯 ARM64、部署目标、工具严格签名、应用 deep/strict 签名以及各入口回报的版本和协议。独立图形入口和 app 内入口分别签名，签后不要求字节相同。
 

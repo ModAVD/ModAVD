@@ -115,6 +115,17 @@ def checked_builder():
     return revision
 
 
+def manager_builder_pin(source, revision):
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise RuntimeError("Manager builder pin requires the exact source commit")
+    result = run(["git", "-C", source, "cat-file", "blob", f"{revision}:scripts/macos-builder.sha"],
+                 capture=True, timeout=30)
+    match = re.fullmatch(r"([0-9a-f]{40})\n?", result.stdout)
+    if not match:
+        raise RuntimeError("Manager source must pin an exact macOS builder commit")
+    return match[1]
+
+
 def checked_tag(source, tag, revision):
     component.asset_name(tag)
     actual = run(["git", "-C", source, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
@@ -247,6 +258,8 @@ def build(args):
     source = args.source
     space(source.parent)
     state = prepare(source, args.revision)
+    if tag and manager_builder_pin(source, args.revision) != builder_commit:
+        raise RuntimeError("Manager source selected a different macOS builder commit")
     output = args.output
     if os.path.lexists(output):
         raise RuntimeError("Output already exists; choose a new --output")
@@ -273,6 +286,8 @@ def build(args):
         snapshot = source_snapshot(source, args.revision, temporary)
         if tag:
             inject_version(snapshot, version, state["protocol"])
+            # The cross-platform winres consistency test checks the stamped sources, even on macOS.
+            run(["go", "generate", "./cmd/modavd-gui"], cwd=snapshot, env=env)
         payloads, embedded = build_guest_payloads(snapshot, env)
         if args.skip_checks:
             run(["go", "test", "-run", "^TestProxyDaemon$", "./internal/guest"], cwd=snapshot, env=env)

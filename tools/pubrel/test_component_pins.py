@@ -140,6 +140,32 @@ class Pins(unittest.TestCase):
                 release.checked_sources(args)
             self.assertEqual(tagged.call_count, 1)
 
+    def test_required_manager_pr_rejects_unmerged_or_missing_from_frozen_tag(self):
+        path = self.root / "selection.json"
+        pins.write_resolution(path, self.data)
+        before = path.read_bytes()
+        args = SimpleNamespace(output=str(path), version=self.data["version"], refresh_components=False,
+                               components_dir=None, offline_components=False, resolved_components=None,
+                               required_manager_pr=[42])
+        merged = "c" * 40
+        for state, status, ok in [(False, None, False), (True, "behind", False),
+                                  (True, "identical", True), (True, "ahead", True)]:
+            responses = [json.dumps({"merged_at": "now" if state else None, "merge_commit_sha": merged}),
+                         json.dumps({"status": status})]
+            with self.subTest(state=state,status=status), mock.patch.object(pins, "run", side_effect=responses) as gh:
+                if ok:
+                    release.resolve_components_command(args)
+                else:
+                    with self.assertRaisesRegex(ValueError, "ModAVDManager#42"):
+                        release.resolve_components_command(args)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertIn("repos/ModAVD/ModAVDManager/pulls/42", gh.call_args_list[0].args)
+                self.assertEqual(gh.call_count, 2 if state else 1)
+        args.offline_components = True
+        with mock.patch.object(pins, "run", side_effect=AssertionError("network in offline mode")):
+            with self.assertRaisesRegex(ValueError, "Offline.*ModAVDManager#42"):
+                release.resolve_components_command(args)
+
     def test_manager_platform_downloads_and_rechecks_selected_zip_only(self):
         tag = "v1.0.0"
         pin = self.data["components"]["manager"]

@@ -1,7 +1,5 @@
 """Portable contract checks. Actual Mach-O, codesign and double assembly are tested by smoke.py --component."""
 
-import copy
-from contextlib import contextmanager
 import io
 import json
 from pathlib import Path
@@ -155,7 +153,7 @@ class Contract(unittest.TestCase):
         rejected("2" * 40, "differs from the frozen Manager release")
         rejected("1" * 40, filename)
         local.write_bytes(self.archive().getvalue())
-        (paths / "SHA256SUMS.txt").write_text(win + "0"*64 + "  " + filename + "\n", encoding="ascii", newline="\n")
+        (paths / "SHA256SUMS.txt").write_text("0"*64 + "  " + filename + "\n" + win, encoding="ascii", newline="\n")
         rejected("1" * 40, "differs from SHA256SUMS.txt")
         table["version"] = "0.56.0"
         frozen.write_text(json.dumps(table))
@@ -184,9 +182,17 @@ class Contract(unittest.TestCase):
             git("-c", "user.name=Local fixture", "-c", "user.email=fixture@example.invalid",
                 "-c", "commit.gpgSign=false", "commit", "--allow-empty", "--quiet", "-m", "Local component fixture")
             return git("rev-parse", "HEAD")
+        (snapshot / "scripts/macos-builder.sha").write_text("d" * 40 + "\n", encoding="ascii")
+        git("add", "scripts/macos-builder.sha")
         first = commit()
+        self.assertEqual(build.manager_builder_pin(snapshot, first), "d" * 40)
         git("-c", "tag.gpgSign=false", "tag", "v1.0.0")
+        (snapshot / "scripts/macos-builder.sha").write_text("not-a-commit\n", encoding="ascii")
+        git("add", "scripts/macos-builder.sha")
         second = commit()
+        with self.assertRaisesRegex(RuntimeError, "must pin an exact"):
+            build.manager_builder_pin(snapshot, second)
+        self.assertEqual(build.manager_builder_pin(snapshot, first), "d" * 40)
         build.checked_tag(snapshot, "v1.0.0", first)
         with self.assertRaisesRegex(RuntimeError, "does not point"):
             build.checked_tag(snapshot, "v1.0.0", second)

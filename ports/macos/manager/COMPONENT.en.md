@@ -6,7 +6,7 @@
 
 ## Rebuild the component
 
-Use an Apple Silicon Mac, Python 3.11+, the macOS SDK, the exact Go toolchain declared in the Manager's `go.mod` and a deployment target of macOS 13. Use two separate checkouts: the clean Manager tag (including its local tag ref), and the main-repository builder at the full commit pinned by that Manager's release workflow. The output must be new and outside both trees.
+Use an Apple Silicon Mac, Python 3.11+, the macOS SDK, the exact Go toolchain declared in the Manager's `go.mod` and a deployment target of macOS 13. Use two separate checkouts: the clean Manager tag (including its local tag ref), and the main-repository builder at the exact commit pinned in that Manager revision's `scripts/macos-builder.sha`. The output must be new and outside both trees.
 
 ```sh
 TAG=v1.0.0
@@ -17,7 +17,7 @@ python3 -B "$BUILDER/ports/macos/manager/build.py" \
   --output "$OUT/ModAVDManager-$M-macos-arm64.zip"
 ```
 
-The builder checks the tag and checkout before injecting M into an archived **temporary source copy** with the Manager's `scripts/prepare_component_version.py`. It uses CGO for the native host, regenerates and checks the Linux guest proxies for `arm64-v8a` and `x86_64` in each host program, runs native Go tests and vet, and then signs. These guest ABIs do not make this a universal Mac build.
+The builder checks the tag and checkout before injecting M into an archived **temporary source copy** with the Manager's `scripts/prepare_component_version.py`. It regenerates test resources in that snapshot, not in the tag checkout. It uses CGO for the native host, regenerates and checks the Linux guest proxies for `arm64-v8a` and `x86_64` in each host program, runs native Go tests and vet, and then signs. These guest ABIs do not make this a universal Mac build.
 
 The ZIP contains only `ModAVD.app`, `tools/modavd`, `tools/modavd-manager`, `LICENSE`, `NOTICE`, `.modavd-manager-build.json` and `SHA256SUMS.json`. The schema 4 build receipt identifies the Manager tag, version, revision and tree, builder commit, protocol, platform, Go, checks, pre-signing hashes, guest hashes and signing status; it contains no package version or core build. Both plist versions are M. After extraction into a fresh directory the builder checks the file inventory, hashes, executable modes, thin ARM64 slices, deployment target, strict tool signatures, deep/strict bundle signature, and version/protocol replies. The standalone GUI and bundle executable are signed separately and need not be byte-for-byte identical.
 

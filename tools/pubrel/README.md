@@ -28,6 +28,8 @@ python -I tools/pubrel/release_tools.py fetch-components --resolved-components <
 
 同一轮发版的公告、组包、issue 核对和发版 PR 都用该文件。续跑默认复用；显式传入的表与已保存的不一致会报错。发版链和单独运行的 `release.ps1` 都只在确认要在线换组件时给 `-RefreshComponents`，并重打包和回归。发版记录包含 `<整包版本>.components.json`；`issues.json` 仍保留兼容 tag 清单。两处都缺少精确组件记录时停止。
 
+如指定必须带的管理器改动，在线预检可以给 `-RequiredManagerPr <PR号>`；未合入所选 tag 或离线无法核验时停止，不会改写冻结表。
+
 附件放 `<缓存目录>/<名字>/<tag>/`，`.sources/<名字>/<tag>/` 保存对应 Git 提交，跨版说明用得到的旧 tag 也要存在于当前源码缓存。许可证文本在 `package/LICENSES`，包清单按实际文件记录大小和 SHA-256。KernelSU 另按选中的管理器版本读取 profile.go，核对运行时附件的哈希和大小。InstallerX 镜像必须同时有 APK 和对应源码归档。
 
 离线用 `-ComponentsDir` 与其中的 `components.resolved.json`，或再用 `-ResolvedComponents` 指定解析表；不会重新查询最新版本。Next 运行时 KernelSU 附件由 `fetch-components --next-engine` 一并准备，或给 `-KernelsuNextDir`。

@@ -81,10 +81,14 @@ $History = Join-Path $OwnRoot 'history'
     $RefreshComponents = $true
     Initialize-ReleaseComponents
     Check ($seen[1].Contains('--refresh-components')) 'chain forwards explicit component refresh'
-    $RefreshComponents = $false
+    $State = @{remoteWriteStarted = $true}
+    Check-Throws { Initialize-ReleaseComponents } 'ReviewedHead' 'refresh cannot replace a candidate after a remote write'
+    $State = @{}; $ReviewedHead = 'f' * 40
+    Check-Throws { Initialize-ReleaseComponents } 'ReviewedHead' 'refresh cannot reuse its regression head'
+    $RefreshComponents = $false; $ReviewedHead = $null; $RequiredManagerPr = @(41)
     $NoFetch = $true; $ResolvedComponents = 'existing selection'
     Initialize-ReleaseComponents
-    Check ($seen[2].Contains('--offline-components') -and $seen[2].Contains('existing selection')) 'chain imports the requested component table offline'
+    Check ($seen[2].Contains('--required-manager-pr') -and $seen[2].Contains('41') -and $seen[2].Contains('--offline-components') -and $seen[2].Contains('existing selection')) 'chain imports the requested component table offline'
 }
 
 # Exercise the real standalone component-selection block with only its Python invocation stubbed.

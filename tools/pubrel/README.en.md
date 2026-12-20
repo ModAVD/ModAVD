@@ -28,6 +28,8 @@ python -I tools/pubrel/release_tools.py fetch-components --resolved-components <
 
 Collection, assembly, issue checks and the release PR use that same resolution. Resuming reuses it and rejects an explicitly supplied table that differs. Both the release chain and standalone `release.ps1` accept `-RefreshComponents` to choose a new online set deliberately; rebuild the package and rerun regression afterward. The release records include `<version>.components.json`; `issues.json` also retains its compatibility tag map. Missing component records in both locations stop collection.
 
+Pass `-RequiredManagerPr <number>` to require a specific merged manager PR before packaging; an excluded PR or unverifiable offline request stops the run without replacing the frozen table.
+
 Attachments are cached under `<cache>/<component>/<tag>/`, with Git objects in `.sources/<component>/<tag>/`. The current checkout for each component also needs the prior tag when collecting notes offline. The bundle records the size and SHA-256 of every included file; KernelSU runtime inputs retain the selected Manager profile's exact size and hash checks. InstallerX needs both the APK and its matching source archive.
 
 For offline assembly, use `-ComponentsDir` with its `components.resolved.json`, or supply `-ResolvedComponents` explicitly. `fetch-components --next-engine` also prepares the Next KernelSU cache; `-KernelsuNextDir` remains available for explicitly provided inputs. The bridge and prefetch are release assets and are not staged into the SDK during builds.

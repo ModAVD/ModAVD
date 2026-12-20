@@ -852,19 +852,36 @@ def resolve_components_command(args):
     old = pins.parse_resolved(pins.read_table(path), version) if path.is_file() else None
     if args.refresh_components and (args.components_dir or args.resolved_components or args.offline_components):
         raise ValueError("Cannot refresh components from the network with a supplied table or offline inputs")
-    if old is not None and not args.refresh_components:
+    reuse = old is not None and not args.refresh_components
+    if reuse:
         data = old
         if args.resolved_components and pins.component_resolution(args, version) != data:
             raise ValueError(f"{path}: existing component resolution differs from --resolved-components; "
                              "use the saved table or a fresh work directory")
     elif args.resolved_components or args.components_dir:
         data = pins.component_resolution(args, version)
-        pins.write_resolution(path, data)
     else:
         if args.offline_components:
             raise ValueError("Offline component resolution needs a saved table or --components-dir")
         policy = pins.load_pins()
         data = pins.resolve(policy, version)
+    for number in sorted(set(getattr(args, "required_manager_pr", None) or [])):
+        if number < 1:
+            raise ValueError(f"Invalid required manager PR number: {number}")
+        if args.offline_components or args.components_dir:
+            raise ValueError(f"Offline preflight cannot verify ModAVDManager#{number} against its official merged PR")
+        manager = data["components"]["manager"]
+        repo = manager["repo"]
+        endpoint = f"repos/{repo}/pulls/{number}"
+        pr = json.loads(pins.run("gh", "api", "--hostname", "github.com", endpoint))
+        merged = pr.get("merge_commit_sha") or ""
+        if not pr.get("merged_at") or not pins.COMMIT.fullmatch(merged):
+            raise ValueError(f"ModAVDManager#{number} has not been merged into the selected {manager['tag']}")
+        compare = f"repos/{repo}/compare/{merged}...{manager['commit']}?per_page=1"
+        status = json.loads(pins.run("gh", "api", "--hostname", "github.com", compare)).get("status")
+        if status not in {"ahead", "identical"}:
+            raise ValueError(f"ModAVDManager#{number} is not in the selected {manager['tag']}; do not package it")
+    if not reuse:
         pins.write_resolution(path, data)
     if args.refresh_components and old:
         for name, current in data["components"].items():
@@ -5706,6 +5723,8 @@ def main():
                  "next-shared-runtime", "next-shared-sources", "min-automas", "min-updater", "base-snapshot",
                  "fishtank", "compare"):
         parser.add_argument("--" + name)
+    parser.add_argument("--required-manager-pr", action="append", type=int,
+                        help="Require a merged official manager PR to be in the frozen tag before packaging")
     parser.add_argument("--refresh-components", action="store_true")
     parser.add_argument("--offline-components", action="store_true")
     parser.add_argument("--attachment-release", action="store_true")
