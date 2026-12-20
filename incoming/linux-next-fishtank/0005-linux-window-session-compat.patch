@@ -1,0 +1,250 @@
+From 6b9cda6519d942cd1d4c1d7ef9fd0ac3b0285b02 Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:18:33 +0800
+Subject: [PATCH] =?UTF-8?q?linux:=20=E5=B0=86=E5=BA=94=E7=94=A8=E9=80=89?=
+ =?UTF-8?q?=E6=8B=A9=E9=99=90=E4=BA=8E=E6=9C=AC=E5=9C=B0=E6=96=87=E4=BB=B6?=
+ =?UTF-8?q?=E8=AF=BB=E5=8F=96=EF=BC=8C=E5=85=BC=E5=AE=B9=20Windows=20Next?=
+ =?UTF-8?q?=20=E4=BC=9A=E8=AF=9D=E8=A1=A5=E4=B8=81?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../android/skin/qt/modavd-keymap-save.cpp    | 61 ++++++++-------
+ .../src/android/skin/qt/modavd-keymap.cpp     | 74 ++++++++++---------
+ .../src/android/skin/qt/modavd-keymap.h       |  6 +-
+ 3 files changed, 71 insertions(+), 70 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+index 9cf3d15518..75800924a9 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+@@ -41,15 +41,7 @@ QString message(const char* english, const char* chinese) {
+                                                                               : english);
+ }
+ 
+-QString documentPath() {
+-#ifdef __linux__
+-    const auto root = qEnvironmentVariable("MODAVD_FISHTANK_ROOT");
+-    const auto instance = qEnvironmentVariable("MODAVD_INSTANCE_INDEX");
+-    if (!root.isEmpty() && !instance.isEmpty())
+-        return root + "/avd/mas_" + instance + ".avd/modavd-keymap.json";
+-#endif
+-    return qEnvironmentVariable("MODAVD_KEYMAP_DOCUMENT");
+-}
++QString documentPath() { return qEnvironmentVariable("MODAVD_KEYMAP_DOCUMENT"); }
+ 
+ // Owned by the single EmulatorQtWindow on its UI thread.
+ QSet<int> windowEditableGuestKeys;
+@@ -359,13 +351,13 @@ bool hasEditorContext() {
+ }
+ 
+ bool isStandaloneSnapshot() {
+-#ifdef __linux__
+-    if (hasEditorContext()) return false;
+-#endif
+     const QString root = qEnvironmentVariable("MODAVD_KEYMAP_ROOT");
+     const QString document = documentPath();
+     bool validInstance = false;
+     const int instance = qEnvironmentVariableIntValue("MODAVD_KEYMAP_INSTANCE", &validInstance);
++#ifdef __linux__
++    if (hasEditorContext()) return false;
++#endif
+     const auto owner = QJsonDocument::fromJson(
+         qEnvironmentVariable("MODAVD_KEYMAP_MANAGED_CONTEXT").toUtf8()).object();
+     return !validInstance || instance < 0 || !QDir::isAbsolutePath(root) ||
+@@ -375,7 +367,24 @@ bool isStandaloneSnapshot() {
+ 
+ void saveDraftCopy(QObject* owner, const QString& path, const QJsonObject& document,
+                       std::function<void(QString)> finished) {
+-#ifdef _WIN32
++#ifdef __linux__
++    Q_UNUSED(owner);
++    // Export profiles only, just like the Windows CLI import format.
++    QJsonObject copy{{"format", "modavd-keymap"}, {"schemaVersion", 1},
++                     {"profiles", document.value("profiles")}};
++    const auto bytes = QJsonDocument(copy).toJson(QJsonDocument::Compact);
++    QFile file(path);
++    if (!QDir::isAbsolutePath(path) || !path.endsWith(".modavd-keymap.json") ||
++        bytes.size() > kMaxDocumentBytes || !file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
++        finished(message("Choose a new .modavd-keymap.json file.", "请选择新的 .modavd-keymap.json 文件。"));
++    } else if (file.write(bytes) != bytes.size() || !file.flush()) {
++        file.remove();
++        finished(message("Could not create the copy. Your draft is still open.",
++                         "无法创建副本，草稿仍然保留。"));
++    } else {
++        finished({});
++    }
++#elif defined(_WIN32)
+     if (const auto error = guestKeyEditError(document); !error.isEmpty()) {
+         finished(error);
+         return;
+@@ -476,23 +485,6 @@ void saveDraftCopy(QObject* owner, const QString& path, const QJsonObject& docum
+     // validate never opens an instance or resolves this root.
+     const auto root = qEnvironmentVariable("MODAVD_KEYMAP_ROOT", QFileInfo(cli).absolutePath());
+     process->begin(cli, {"--root", root, "keymap", "validate"}, bytes);
+-#elif defined(__linux__)
+-    Q_UNUSED(owner);
+-    // Export profiles only, just like the Windows CLI import format.
+-    QJsonObject copy{{"format", "modavd-keymap"}, {"schemaVersion", 1},
+-                     {"profiles", document.value("profiles")}};
+-    const auto bytes = QJsonDocument(copy).toJson(QJsonDocument::Compact);
+-    QFile file(path);
+-    if (!QDir::isAbsolutePath(path) || !path.endsWith(".modavd-keymap.json") ||
+-        bytes.size() > kMaxDocumentBytes || !file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+-        finished(message("Choose a new .modavd-keymap.json file.", "请选择新的 .modavd-keymap.json 文件。"));
+-    } else if (file.write(bytes) != bytes.size() || !file.flush()) {
+-        file.remove();
+-        finished(message("Could not create the copy. Your draft is still open.",
+-                         "无法创建副本，草稿仍然保留。"));
+-    } else {
+-        finished({});
+-    }
+ #else
+     Q_UNUSED(owner);
+     Q_UNUSED(path);
+@@ -502,7 +494,14 @@ void saveDraftCopy(QObject* owner, const QString& path, const QJsonObject& docum
+ }
+ 
+ QJsonObject loadDocument(QString* error) {
+-    QFile file(documentPath());
++    auto path = documentPath();
++#ifdef __linux__
++    const auto root = qEnvironmentVariable("MODAVD_FISHTANK_ROOT");
++    const auto instance = qEnvironmentVariable("MODAVD_INSTANCE_INDEX");
++    if (!root.isEmpty() && !instance.isEmpty())
++        path = root + "/avd/mas_" + instance + ".avd/modavd-keymap.json";
++#endif
++    QFile file(path);
+     if (!file.exists()) {
+         return {{"schemaVersion", 1},      {"revision", 0},      {"enabled", false},
+                 {"activeProfileId", ""},   {"showHints", false}, {"hintOpacity", 0.75},
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+index c355017f3e..20330ee628 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+@@ -136,6 +136,41 @@ bool modavdKeymapGuestKeyTrigger(const QJsonObject& trigger) {
+            ordinaryKey(code) && (code.startsWith("Key") || code.startsWith("Digit") || code == "Space");
+ }
+ 
++#ifdef __linux__
++static void selectPackageProfile(QJsonObject& doc, const QString& package) {
++    // An instance's active ID only breaks ties *within* this package.
++    // No unscoped fallback: a desktop or system dialog must never inherit a game.
++    if (doc.isEmpty() || !doc["enabled"].isBool() || !doc["activeProfileId"].isString())
++        return;
++    const auto selected = doc["activeProfileId"].toString();
++    QStringList matches;
++    QSet<QString> ids;
++    for (const auto value : doc["profiles"].toArray()) {
++        const auto profile = value.toObject();
++        const auto id = profile["id"].toString();
++        if (id.isEmpty() || ids.contains(id)) {
++            doc = {};
++            return;
++        }
++        ids.insert(id);
++        if (!package.isEmpty() &&
++            profile["application"].toObject()["packageName"].toString() == package)
++            matches.append(id);
++    }
++    const QString id = matches.contains(selected) ? selected :
++                       matches.size() == 1 ? matches.first() : QString();
++    doc["activeProfileId"] = id;
++    doc["enabled"] = doc["enabled"].toBool() && !id.isEmpty();
++}
++
++void ModavdKeymap::setPackage(const QString& package) {
++    if (mPackage == package) return;
++    inputLost();
++    mPackage = package;
++    readDocument(false);
++}
++#endif
++
+ bool modavdKeymapViewportMatches(const QJsonObject& v, QSize size, int rotation) {
+     const int w = v["width"].toInt(), h = v["height"].toInt();
+     if (w < 1 || h < 1 || size.isEmpty() || !validRotation(rotation) ||
+@@ -271,15 +306,6 @@ void ModavdKeymap::setError(const QString& error) {
+     }
+ }
+ 
+-#ifdef __linux__
+-void ModavdKeymap::setPackage(const QString& package) {
+-    if (mPackage == package) return;
+-    inputLost();
+-    mPackage = package;
+-    readDocument(false);
+-}
+-#endif
+-
+ bool ModavdKeymap::reload() {
+     return readDocument(true);
+ }
+@@ -296,39 +322,15 @@ bool ModavdKeymap::readDocument(bool retryOnReadError) {
+             const auto bytes = file.read(8 * 1024 * 1024 + 1);
+             if (file.error() == QFileDevice::NoError) doc = QJsonDocument::fromJson(bytes).object();
+         }
++#ifdef __linux__
++        if (mPackage) selectPackageProfile(doc, *mPackage);
++#endif
+         if (retryOnReadError && file.error() != QFileDevice::NoError) {
+             if (!mReadRetry.isActive()) mReadRetry.start(200);
+             return false;
+         }
+     }
+     mReadRetry.stop();
+-#ifdef __linux__
+-    // An instance's active ID only breaks ties *within* this package.
+-    // No unscoped fallback: a desktop or system dialog must never inherit a game.
+-    if (mPackage && !doc.isEmpty() && doc["enabled"].isBool() && doc["activeProfileId"].isString()) {
+-        const auto selected = doc["activeProfileId"].toString();
+-        QStringList matches;
+-        QSet<QString> ids;
+-        for (const auto value : doc["profiles"].toArray()) {
+-            const auto profile = value.toObject();
+-            const auto id = profile["id"].toString();
+-            if (id.isEmpty() || ids.contains(id)) {
+-                doc = {};
+-                break;
+-            }
+-            ids.insert(id);
+-            if (!mPackage->isEmpty() &&
+-                profile["application"].toObject()["packageName"].toString() == *mPackage)
+-                matches.append(id);
+-        }
+-        if (!doc.isEmpty()) {
+-            const QString id = matches.contains(selected) ? selected :
+-                               matches.size() == 1 ? matches.first() : QString();
+-            doc["activeProfileId"] = id;
+-            doc["enabled"] = doc["enabled"].toBool() && !id.isEmpty();
+-        }
+-    }
+-#endif
+     if (!doc.isEmpty() && mDocument == doc) return true;
+     cancel();
+     QJsonObject active;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+index 3738a7999a..378bad6c9f 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+@@ -23,6 +23,9 @@ bool modavdKeymapViewportMatches(const QJsonObject& viewport, QSize size,
+ 
+ class ModavdKeymap final {
+ public:
++#ifdef __linux__
++    void setPackage(const QString& package);
++#endif
+     enum class Touch { Down, Move, Up };
+     enum Modifier { Shift = 1, Control = 2, Alt = 4 };
+     struct Output {
+@@ -37,9 +40,6 @@ public:
+     using Clock = qint64 (*)();  // monotonic milliseconds
+     ModavdKeymap(QString path, Output output, Clock clock = nullptr);
+     bool reload();
+-#ifdef __linux__
+-    void setPackage(const QString& package);
+-#endif
+     void viewportChanged(QSize size, int rotation);
+     void setCapabilities(const QJsonObject& capabilities);
+     void setEditing(bool editing);
