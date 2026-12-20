@@ -383,7 +383,12 @@ function Initialize-ReleaseComponents {
     if ($ResolvedComponents) { $selectArgs += @('--resolved-components', $ResolvedComponents) }
     if ($ComponentsDir) { $selectArgs += @('--components-dir', $ComponentsDir) }
     if ($NoFetch) { $selectArgs += '--offline-components' }
-    if ($RefreshComponents) { $selectArgs += '--refresh-components' }
+    if ($RefreshComponents) {
+        if ($State.pr.number -or $State.remoteWriteStarted -or $ReviewedHead) {
+            Stop-Chain '组件刷新不能与既有远端写入或 ReviewedHead 混用；保留原候选，核实远端后使用新的工作目录'
+        }
+        $selectArgs += '--refresh-components'
+    }
     & $Python -I -X utf8 $Tool @selectArgs
     if ($LASTEXITCODE) { Stop-Chain '无法解析本版组件 Release；现有解析表不会被失败的刷新替换' }
 }
@@ -1638,6 +1643,7 @@ function Get-EngineSummaryLine($engine) {
 function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
     $full = "$Org/ModAVD"; $fork = Get-Fork $Repository
     Fetch-ReleaseBranch $Repository
+    if (-not $DryRun) { $State.remoteWriteStarted = $true; Save-State }
     if (-not (Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch")) {
         $main = "$(Invoke-Git $Repository rev-parse refs/remotes/upstream/main)".Trim()
         Note "在 upstream main 头 $($main.Substring(0, 12)) 上建 $ReleaseBranch"

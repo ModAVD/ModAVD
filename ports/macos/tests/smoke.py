@@ -85,9 +85,9 @@ class Smoke:
                         PYTHONDONTWRITEBYTECODE="1", GIT_CONFIG_NOSYSTEM="1", NO_PROXY="127.0.0.1", MODAVD_LANG="zh-CN",
                         GOOS="darwin", GOARCH="arm64", CGO_ENABLED="1")
 
-    def run(self, *args, cwd=None, reject=None, stdin=None, umask=0o022):
+    def run(self, *args, cwd=None, reject=None, stdin=None, umask=0o022, timeout=600):
         result = subprocess.run([str(arg) for arg in args], cwd=cwd, env=self.env, text=True, capture_output=True,
-                                input=stdin, timeout=600, umask=umask)
+                                input=stdin, timeout=timeout, umask=umask)
         text = result.stdout + result.stderr
         if reject is None:
             require(result.returncode == 0, f"Command failed: {args!r}\n{text[-5000:]}")
@@ -449,9 +449,12 @@ class Smoke:
         self.fetch(cli, executable)
         print("Signed ARM64 Manager CLI, both guest proxies and SDK receipts passed.", flush=True)
 
-    def execute(self, quick=False):
+    def execute(self, quick=False, component=False, preview_dir=None):
         self.snapshot()
         executable = self.fixture_executable()
+        if component:
+            import component_smoke
+            return component_smoke.run(self, executable, preview_dir)
         if quick:
             return self.quick(executable)
         for slug, version, build_id in VERSIONS:
@@ -483,9 +486,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manager-source", type=Path, required=True, help="Local ModAVDManager checkout, including working edits")
     parser.add_argument("--work-parent", type=Path, help="Optional parent for the disposable smoke-test directory")
-    parser.add_argument("--quick", action="store_true", help="Test CLI, proxies and SDK fetch without packaging")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--quick", action="store_true", help="Test CLI, proxies and SDK fetch without packaging")
+    mode.add_argument("--component", action="store_true", help="Build and assemble one frozen independent Manager into two full package fixtures")
+    parser.add_argument("--preview-dir", type=Path, help="New directory for the component preview ZIP and verification evidence")
+
     parser.add_argument("--gomodcache", type=Path, help="Pre-populated Go module cache for the offline build")
     args = parser.parse_args()
+    if args.preview_dir is not None and not args.component:
+        parser.error("--preview-dir requires --component")
     if sys.version_info < (3, 11):
         parser.error("This smoke test requires Python 3.11 or later")
     if args.gomodcache is not None:
@@ -495,7 +504,8 @@ def main():
     if sys.platform != "darwin" or platform.machine() != "arm64":
         parser.error("This smoke test requires Apple Silicon macOS")
     with tempfile.TemporaryDirectory(prefix="modavd-sdk-smoke-", dir=args.work_parent) as work:
-        Smoke(Path(work).resolve(), args.manager_source.resolve(strict=True), args.gomodcache).execute(quick=args.quick)
+        Smoke(Path(work).resolve(), args.manager_source.resolve(strict=True), args.gomodcache).execute(
+            quick=args.quick, component=args.component, preview_dir=args.preview_dir)
 
 
 if __name__ == "__main__":

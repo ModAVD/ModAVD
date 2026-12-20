@@ -119,26 +119,83 @@ class Pins(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exactly one Android versionName"):
             pins.apk_manifest_version(installer)
 
-    def record(self, root, version=None):
+    def record(self, root, version=None, manager=None):
         data = self.data
         if version:
             data["version"] = version
-            data["components"]["manager"]["tag"] = "v" + version
+        if manager:
+            data["components"]["manager"]["tag"] = "v" + manager
         path = root / pins.RESOLVED_NAME
         pins.write_resolution(path, data)
         return path
 
-    def test_manager_version_guard_runs_before_attachment_lookup(self):
-        args = SimpleNamespace(build="0.53.0", version="1.0.0", resolved_components=self.record(self.root))
+    def test_expected_bundle_required_but_manager_version_is_independent(self):
+        path = self.record(self.root, "0.56.1", "1.0.0")
+        args = SimpleNamespace(build="0.55.0", version="0.56.1", resolved_components=path)
         with mock.patch.object(release, "public_sources") as tagged:
-            self.data["components"]["manager"]["tag"] = "v0.54.1"
-            self.record(self.root)
-            with self.assertRaisesRegex(ValueError, "release-component.ps1 -Repo ModAVDManager -Version 1.0.0"):
-                release.checked_sources(args)
-            tagged.assert_not_called()
-            self.record(self.root, "1.0.0")
             release.checked_sources(args)
             tagged.assert_called_once_with(args)
+            args.version = "0.56.2"
+            with self.assertRaisesRegex(ValueError, "expected 0.56.2"):
+                release.checked_sources(args)
+            self.assertEqual(tagged.call_count, 1)
+
+    def test_manager_platform_downloads_and_rechecks_selected_zip_only(self):
+        tag = "v1.0.0"
+        pin = self.data["components"]["manager"]
+        win, mac, linux = [pins.manager_asset(tag, p) for p in pins.MANAGER_PLATFORMS]
+        sha = lambda data: hashlib.sha256(data).hexdigest()
+        blobs = {win: b"win", mac: b"mac", linux: b"linux"}
+        files = {**blobs, pins.MANAGER_SUMS: "".join(f"{sha(v)}  {k}\n" for k,v in sorted(blobs.items())).encode()}
+        def download(*cmd):
+            out = Path(cmd[cmd.index("--dir") + 1])
+            for i, arg in enumerate(cmd):
+                if arg == "--pattern":
+                    (out / cmd[i+1]).write_bytes(files[cmd[i+1]])
+        with mock.patch.object(pins, "published_assets", return_value=set(files)), mock.patch.object(pins,"run",side_effect=download):
+            path = pins.fetch_manager_platform(self.root, pin, "win-x64")
+            self.assertEqual({p.name for p in path.parent.iterdir()}, {win, pins.MANAGER_SUMS})
+            self.assertEqual(pins.ensure_assets(self.root, "manager", pin, offline=True), {win: path})
+            with self.assertRaisesRegex(FileNotFoundError, "offline attachments"):
+                pins.fetch_manager_platform(self.root, pin, "macos-arm64", offline=True)
+            pins.fetch_manager_platform(self.root, pin, "macos-arm64")
+            self.assertFalse((path.parent / linux).exists())
+        with mock.patch.object(pins, "published_assets", return_value=set(files) - {linux}):
+            with self.assertRaisesRegex(ValueError, "published ZIPs differ"):
+                pins.fetch_manager_platform(self.root, pin, "win-x64")
+        for platform in ("macos-arm64", "linux-x64"):
+            with self.assertRaisesRegex(ValueError, "no independent manager"):
+                pins.fetch_manager_platform(self.root, {**pin, "tag": "v0.55.0"}, platform, offline=True)
+        sums = path.parent / pins.MANAGER_SUMS
+        with mock.patch.object(pins, "run", side_effect=AssertionError("network in offline mode")):
+            path.write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "differs from SHA256SUMS"):
+                pins.fetch_manager_platform(self.root, pin, "win-x64", offline=True)
+            path.write_bytes(blobs[win])
+            for bad in [files[pins.MANAGER_SUMS] * 2, files[pins.MANAGER_SUMS].replace(b"1.0.0", b"2.0.0"), b"", b"bad", b"0"*64+b"  ../file.zip\n"]:
+                with self.subTest(bad=bad[:8]), self.assertRaises((ValueError, FileNotFoundError)):
+                    sums.write_bytes(bad)
+                    pins.fetch_manager_platform(self.root, pin, "win-x64", offline=True)
+
+    def test_inner_windows_manifest_has_exact_version_members_and_hashes(self):
+        import io
+        blobs = {n: n.encode() for n in ("ModAVD.exe","tools/modavd.exe","LICENSE","NOTICE","LICENSES/Go-LICENSE.txt")}
+        expected = {n: hashlib.sha256(b).hexdigest() for n,b in blobs.items()}
+        def check(m, hashes, extra=None):
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as archive:
+                for n,b in blobs.items():
+                    archive.writestr(n,b)
+                archive.writestr("modavd-manager.json", json.dumps({"version":m,"files":hashes}))
+                if extra:
+                    archive.writestr(extra, b"extra")
+            with zipfile.ZipFile(data) as archive:
+                release.verify_windows_manager(archive, "v1.0.0")
+        check("1.0.0", expected)
+        for vals in [("0.56.1",expected,None),("1.0.0",{**expected,"ModAVD.exe":"0"*64},None),
+                     ("1.0.0",expected,"other")]:
+            with self.subTest(case=vals[0:1]), self.assertRaises(ValueError):
+                check(*vals)
 
     def test_strict_override_and_resolved_tables(self):
         policy = pins.load_pins()
@@ -304,9 +361,9 @@ class Pins(unittest.TestCase):
         save_file(root, "release/1.0.0.components.json", json.dumps(old).encode())
         commit(root, "prior product")
         fixture_git(root, "tag", "v1.0.0")
-        self.record(cache, "1.2.0")
+        self.record(cache, "0.56.1", "1.2.0")
         args = SimpleNamespace(components_dir=cache, repository=root)
-        sources = release.collect_sources(args, "1.2.0", "v1.0.0")
+        sources = release.collect_sources(args, "0.56.1", "v1.0.0")
         name, repo, head, prefix, version, previous_pin = next(row for row in sources if row[0] == "ModAVDManager")
         self.assertEqual((name, version, previous_pin), ("ModAVDManager", "1.2.0", "v1.0.0"))
         items, _ = release.new_fragments(repo, head, prefix, version, previous_pin=previous_pin)
@@ -405,7 +462,7 @@ class Pins(unittest.TestCase):
         self.assertIn("(https://modavd.github.io/en/).\n\n## Component updates\n\n", rendered)
         self.assertIn("Fix the menu", rendered)
 
-    def test_collection_keeps_github_error_separate_from_manager_version_hint(self):
+    def test_collection_uses_selected_manager_and_preserves_lookup_errors(self):
         path = self.record(self.root)
         args = SimpleNamespace(component_cache=self.root, resolved_components=path)
         with (mock.patch.object(pins, "source_checkout") as source,
@@ -424,8 +481,9 @@ class Pins(unittest.TestCase):
         with mock.patch.object(pins, "release_list", side_effect=ValueError("API unavailable")):
             with self.assertRaisesRegex(ValueError, "^API unavailable$"):
                 pins.resolve(pins.load_pins(), "1.0.0")
-        with mock.patch.object(pins, "release_list", return_value=[{"tag_name": "v0.54.1"}]):
-            with self.assertRaisesRegex(ValueError, "must equal package version .*release-component.ps1"):
+        with mock.patch.object(pins, "release_list", return_value=[{"tag_name": "v0.54.1"}]), \
+                mock.patch.object(pins, "published_assets", return_value=set()):
+            with self.assertRaisesRegex(ValueError, "lacks ModAVDManager-0.54.1-win-x64.zip"):
                 pins.resolve(pins.load_pins(), "1.0.0")
 
     def test_release_notes_component_section_and_machine_comment(self):
@@ -541,12 +599,14 @@ class Pins(unittest.TestCase):
         data = ci.load_issues({"version": "1.0.0", "manager": "1.0.0", "components": selected, "issues": []})
         gh = mock.Mock()
         gh.file_bytes.return_value = json.dumps(self.data).encode()
-        resolved = ci.release_component_record(gh, "ModAVD/ModAVD", "1.0.0", "b" * 40, data)
+        self.data["version"] = data["version"] = "0.56.1"
+        gh.file_bytes.return_value = json.dumps(self.data).encode()
+        resolved = ci.release_component_record(gh, "ModAVD/ModAVD", "0.56.1", "b" * 40, data)
         self.assertEqual(resolved, self.data)
-        gh.file_bytes.assert_called_once_with("ModAVD/ModAVD", "release/1.0.0.components.json", "b" * 40)
+        gh.file_bytes.assert_called_once_with("ModAVD/ModAVD", "release/0.56.1.components.json", "b" * 40)
         data["components"]["launcher"] = "v9.9.9"
         with self.assertRaisesRegex(ValueError, "differs from"):
-            ci.release_component_record(gh, "ModAVD/ModAVD", "1.0.0", "b" * 40, data)
+            ci.release_component_record(gh, "ModAVD/ModAVD", "0.56.1", "b" * 40, data)
 
     def test_external_issue_references_neither_block_nor_prove_a_fix(self):
         selected = {name: pin["tag"] for name, pin in self.data["components"].items()}

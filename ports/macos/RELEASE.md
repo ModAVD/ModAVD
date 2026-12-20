@@ -46,6 +46,8 @@ Treat it as a local development artifact, not a public distribution.
 
 ## Public distribution
 
+The [independent Manager component](manager/COMPONENT.en.md) is ad-hoc signed, without Developer ID or notarization. Its original bytes may be reused in local packages but do not meet the requirements below. Never re-sign the frozen component in assembly or submit its ZIP as an emulator update. The following identity-signed path is for the legacy local Manager builder, not the independent release job.
+
 Build the Manager with an explicit `--sign-identity` for the release maintainer's
 Developer ID Application identity. This enables hardened runtime and secure
 timestamps. Add `--notary-profile` to submit the app and both standalone tools to

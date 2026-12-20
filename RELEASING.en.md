@@ -2,7 +2,7 @@
 
 [简体中文](RELEASING.md) | **English**
 
-The package assembles binaries; it does not build, sign or publish components. The manager is released separately, but its version must equal the package version. Publish it first with the maintainer's release-component.ps1 -Repo ModAVDManager -Version <X.Y.Z>. The capture library, host IME, KernelSU modules, launcher and bridge are independently versioned. A feature or removal bumps the minor version; fixes and changes bump the patch version. Only a maintainer decides to bump the major version. Release each component from its own main branch after CI independently of the bundle release.
+The package assembles binaries; it does not build, sign or publish components. The manager is versioned independently. Several bundle versions (B) can ship the same manager (M). Do not publish a manager just to build a bundle: use a published component and verify its frozen repository, tag, commit and assets. Only the maintainer creates the first independent tag, after three-platform previews and bundle and local-tool checks pass. The capture library, host IME, KernelSU modules, launcher and bridge are independently versioned. A feature or removal bumps the minor version; fixes and changes bump the patch version. Only a maintainer decides to bump the major version. Release each component from its own main branch after CI independently of the bundle release.
 
 ## Prepare components and build inputs
 
