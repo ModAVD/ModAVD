@@ -33,7 +33,8 @@ int main(int argc, char** argv) {
     bool valid = true;
     QSet<int> live;
     ModavdKeymap::Output out;
-    out.changed = [] {};
+    std::function<void()> onChange = [] {};
+    out.changed = [&] { onChange(); };
     out.snapshot = [&](QObject*, quint32, auto done) { done(doc); };
     out.touch = [&](Touch phase, int id, QPointF point) {
         if ((phase == Touch::Down) == live.contains(id) || id > -16 || id < -23 ||
@@ -252,6 +253,25 @@ int main(int argc, char** argv) {
     CHECK(key(33, true) && key(33, false));
     tick(5380);
     CHECK(edges.size() == 8 && live.isEmpty());
+    // Two runs need two more fingers at the same deadline. Reporting
+    // the first failure can synchronously revoke the window's capabilities.
+    steps({fingers[0], wait, fingers[1], fingers[2], wait, release});
+    edges.clear();
+    CHECK(key(33, true) && key(33, false) && key(34, true) && key(34, false));
+    for (int id = 1; id <= 5; ++id)
+        CHECK(map.nativeTouch(9, id, Touch::Down, {0.5, 0.5}));
+    CHECK(live.size() == 2);
+    onChange = [&] { map.setCapabilities({}); };
+    tick(5405);
+    onChange = [] {};
+    CHECK(map.runtime()["state"] == "unsupported");
+    CHECK(live.isEmpty() && edges.size() == 4);
+    for (int id = 1; id <= 5; ++id)
+        CHECK(map.nativeTouch(9, id, Touch::Up, {0.5, 0.5}));
+    map.setCapabilities(both);
+    tick(5500);
+    CHECK(live.isEmpty() && edges.size() == 4);
+
     // The release phase must be balanced and cannot reuse press slots.
     for (const auto invalid : {QJsonArray{}, QJsonArray{fingers.first()},
                                QJsonArray{QJsonObject{{"op","touchUp"},{"slot",0}}}}) {

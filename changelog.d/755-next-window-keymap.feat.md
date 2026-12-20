@@ -1,2 +1,2 @@
-搭配新版管理器，新引擎可带返回键方案开窗，并向管理器报告实际生效的方案版本。
-With a matching manager, Next can start with a Back binding and report the active keymap revision.
+新引擎开窗后可直接使用绑定的 Android 返回键，也能在新版管理器里查看当前生效的方案。
+Use your Android Back binding when Next opens and check which profile is active in the updated manager.

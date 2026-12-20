@@ -1,0 +1,388 @@
+From 193ba8bf4dbea4a239743b7d1b81466397f058ba Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:54:28 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E9=80=82=E9=85=8D=E5=92=8C=E6=8B=96?=
+ =?UTF-8?q?=E5=8A=A8=E5=AE=8F=E6=97=B6=E4=B8=80=E8=B5=B7=E7=A7=BB=E5=8A=A8?=
+ =?UTF-8?q?=E6=89=80=E6=9C=89=E8=A7=A6=E7=82=B9=EF=BC=8C=E4=BF=9D=E7=95=99?=
+ =?UTF-8?q?=E5=85=B6=E4=BB=96=E6=8C=89=E9=94=AE=E7=9A=84=E4=BD=8D=E7=BD=AE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+旋转时同步调整按下和松开两段动作。拖动时按整组触点限制移动范围，只在其他按键或方案仍引用原宏时复制。找不到引用的宏时保留草稿并提示。
+
+Refs ModAVD/ModAVD#765
+---
+ .../android/skin/qt/modavd-keymap-editor.cpp  | 138 +++++++++--------
+ .../skin/qt/modavd-keymap-macro-edit.h        | 145 ++++++++++++++++++
+ 2 files changed, 217 insertions(+), 66 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-edit.h
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+index 56769fa196a35ef335934d8ab311f2860040ea2a..6aed2259fe870b86e3a0f7711e51e305b061b64e 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+@@ -51,6 +51,7 @@
+ #include "android/skin/qt/emulator-qt-window.h"
+ #include "android/skin/qt/modavd-keymap-capture.h"
+ #include "android/skin/qt/modavd-keymap-guest-label.h"
++#include "android/skin/qt/modavd-keymap-macro-edit.h"
+ #include "android/skin/qt/modavd-keymap-save.h"
+ #include "android/skin/qt/modavd-keymap.h"
+
+@@ -462,17 +463,23 @@ class KeymapEditor : public QDialog {
+         int step;
+         QPointF start;
+         bool started = false;
++        QPointF macroOffset = {};
+     };
+
+     QPushButton* button(QHBoxLayout* row, const QString& caption,
+                         const std::function<void()>& click);
++    QJsonObject referencedMacro(const QJsonObject& action) const {
++        for (const auto value : mDraft.value("macros").toArray()) {
++            const auto macro = value.toObject();
++            if (macro.value("id") == action.value("macroId")) return macro;
++        }
++        return {};
++    }
+     QString actionLabel(const QJsonObject& action) const {
+         if (action.value("type") == "macroRef") {
+-            for (const auto value : mDraft.value("macros").toArray()) {
+-                const auto macro = value.toObject();
+-                if (macro.value("id") == action.value("macroId"))
+-                    return ui("Macro · %1", "宏 · %1").arg(macro.value("name").toString());
+-            }
++            const auto macro = referencedMacro(action);
++            if (macro.isEmpty()) return ui("Missing macro", "找不到引用的宏");
++            return ui("Macro · %1", "宏 · %1").arg(macro.value("name").toString());
+         }
+         return localizedActionLabel(action, mWindow && mWindow->keymapGuestKeyIsBack());
+     }
+@@ -492,6 +499,7 @@ class KeymapEditor : public QDialog {
+     void renameProfile();
+     void deleteProfile();
+     void adaptProfile();
++    bool editMacroPositions(QJsonObject viewport, qsizetype dragged = -1, QPointF offset = {});
+     void addControl(QString type);
+     void addBinding(QJsonObject action, QJsonObject trigger = {});
+     void movePoint(QPointF at, PointEvent event);
+@@ -1055,28 +1063,26 @@ void KeymapEditor::refreshCanvas() {
+     // Even a proportional resize changes the coordinate system of the press.
+     if (!editing || !show || mBusy || mCanvas->size() != content.size()) mDrag.reset();
+     auto items = mDrag ? mDrag->preview : profile.value("bindings").toArray();
+-    // Macro hints use the first actual contact. Do not add a draggable
+-    // point to the saved reference or change a macro shared by other keys.
++    // Only the display copy gets an anchor, never the stored reference.
+     if (show && document.value("schemaVersion") == 2) {
+         QHash<QString, QJsonValue> anchors;
+         for (const auto value : document.value("macros").toArray()) {
+             const auto macro = value.toObject();
+-            for (const auto entry : macro.value("onPress").toArray()) {
+-                const auto step = entry.toObject();
+-                const auto anchor = step.value(step.value("op") == "swipe" ? "from" : "point");
+-                if (anchor.isArray()) {
+-                    anchors.insert(macro.value("id").toString(), anchor);
+-                    break;
+-                }
+-            }
++            anchors.insert(macro.value("id").toString(), modavd::keymap::macroAnchor(macro));
+         }
+-        for (auto item : items) {
+-            auto binding = item.toObject();
++        for (qsizetype i = 0; i < items.size(); ++i) {
++            auto binding = items.at(i).toObject();
+             auto action = binding.value("action").toObject();
+             if (action.value("type") != "macroRef") continue;
+-            action.insert("point", anchors.value(action.value("macroId").toString()));
++            auto point = anchors.value(action.value("macroId").toString()).toArray();
++            if (point.size() != 2) continue;
++            if (mDrag && mDrag->binding == i) {
++                point = pointJson(QPointF(point[0].toDouble(), point[1].toDouble()) +
++                                  mDrag->macroOffset);
++            }
++            action.insert("point", point);
+             binding.insert("action", action);
+-            item = binding;
++            items.replace(i, binding);
+         }
+     }
+     mCanvas->display(content, show ? items : QJsonArray(),
+@@ -1225,51 +1231,32 @@ void KeymapEditor::deleteProfile() {
+     edit(document);
+ }
+
++bool KeymapEditor::editMacroPositions(QJsonObject viewport, qsizetype dragged, QPointF offset) {
++    auto doc = mDraft;
++    auto profile = selectedProfile(doc);
++    using modavd::keymap::MacroEdit;
++    switch (modavd::keymap::editMacros(doc, profile, viewport, dragged, offset)) {
++        case MacroEdit::Missing:
++            mNotice->setText(ui("Referenced macro not found. Reload the profile.",
++                                "找不到方案引用的宏，请重新加载方案。"));
++            return false;
++        case MacroEdit::Full:
++            mNotice->setText(ui("Make room in the library for a copy of the shared macro.",
++                                "需要复制共用的宏，请先在宏库中腾出空间。"));
++            return false;
++        case MacroEdit::Ok:
++            replaceProfile(&doc, profile);
++            edit(doc);
++            return true;
++    }
++    return false;
++}
++
+ void KeymapEditor::adaptProfile() {
+-    if (mWindow->keymapGuestSize().isEmpty()) {
+-        return;
++    if (!mWindow->keymapGuestSize().isEmpty() && editMacroPositions(viewportFor(mWindow))) {
++        mNotice->setText(ui("Check the control positions before saving.",
++                            "保存前请检查各控件的位置。"));
+     }
+-    auto profile = selectedProfile(mDraft);
+-    auto doc = mDraft;
+-    const auto viewport = viewportFor(mWindow);
+-    profile.insert("viewport", viewport);
+-    auto macros = doc.value("macros").toArray();
+-    auto entries = profile.value("bindings").toArray();
+-    QHash<QString, QString> adapted;
+-    for (auto it : entries) {
+-        auto binding = it.toObject();
+-        auto action = binding.value("action").toObject();
+-        if (action.value("type") != "macroRef") continue;
+-        const auto id = action.value("macroId").toString();
+-        if (!adapted.contains(id)) {
+-            if (macros.size() >= 128) {
+-                mNotice->setText(ui("Make room for an adapted macro copy first.", "请先为适配后的宏副本腾出空间。"));
+-                return;
+-            }
+-            auto copy = QJsonObject{};
+-            for (const auto value : macros) {
+-                if (value.toObject().value("id") == id) { copy = value.toObject(); break; }
+-            }
+-            if (copy.isEmpty()) return;
+-            const QString newId = freshId();
+-            adapted.insert(id, newId);
+-            copy.insert("id", newId);
+-            copy.insert("viewport", viewport);
+-            copy.insert("name", ui("Adapted macro %1", "已适配的宏 %1").arg(newId.left(8)));
+-            macros.append(copy);
+-        }
+-        action.insert("macroId", adapted.value(id));
+-        binding.insert("action", action);
+-        it = binding;
+-    }
+-    if (!adapted.isEmpty()) {
+-        doc.insert("macros", macros);
+-        profile.insert("bindings", entries);
+-    }
+-    replaceProfile(&doc, profile);
+-    edit(doc);
+-    mNotice->setText(
+-        ui("Check the control positions before saving.", "保存前请检查各控件的位置。"));
+ }
+
+ void KeymapEditor::addControl(QString type) {
+@@ -1369,14 +1356,18 @@ void KeymapEditor::movePoint(QPointF at, PointEvent event) {
+             const auto consider = [&](QJsonValue value, const char* field, int step = -1) {
+                 if (!value.isArray()) return;
+                 const qreal candidate = QLineF(pixelPoint(content, value), at).length();
+-                // Keep ordinary controls reachable when a sequence shares their position.
++                // Overlapping references can share an anchor. Prefer the
++                // selected key, and ordinary controls over sequence steps.
+                 if (candidate < distance ||
+-                    (candidate == distance && mDrag && mDrag->step >= 0 && step < 0)) {
++                    (candidate == distance && mDrag && step < 0 &&
++                     (mDrag->step >= 0 || binding.value("id") == mSelection))) {
+                     distance = candidate;
+                     mDrag = Drag{items, i, field, step, at};
+                 }
+             };
+-            if (action.value("type") == "sequence") {
++            if (action.value("type") == "macroRef") {
++                consider(modavd::keymap::macroAnchor(referencedMacro(action)), "point");
++            } else if (action.value("type") == "sequence") {
+                 // Selected sequences use numbered steps and explicit point picking.
+                 if (binding.value("id") == mSelection || !modavdKeymapSequenceRemainingMs(action))
+                     continue;
+@@ -1400,12 +1391,27 @@ void KeymapEditor::movePoint(QPointF at, PointEvent event) {
+     if (!mDrag) return;
+     auto binding = items.at(mDrag->binding).toObject();
+     auto action = binding.value("action").toObject();
+-    if (mDrag->step >= 0) {
++    if (mDrag->step >= 0 || action.value("type") == "macroRef") {
+         // Only use the distance threshold to start a drag, even if the pointer returns.
+         if (!mDrag->started &&
+             (at - mDrag->start).manhattanLength() >= QApplication::startDragDistance()) {
+             mDrag->started = true;
+         }
++        if (action.value("type") == "macroRef") {
++            if (mDrag->started) {
++                mDrag->macroOffset = modavd::keymap::boundedMacroOffset(
++                        referencedMacro(action), point - normalizedPoint(content, mDrag->start));
++            }
++            if (released) {
++                const auto drag = *mDrag;
++                mDrag.reset();
++                if (!drag.macroOffset.isNull())
++                    editMacroPositions(selectedProfile(mDraft).value("viewport").toObject(),
++                                       drag.binding, drag.macroOffset);
++            }
++            refreshCanvas();
++            return;
++        }
+         if (mDrag->started) {
+             auto steps = action.value("steps").toArray();
+             auto step = steps.at(mDrag->step).toObject();
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-edit.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-edit.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a711f21c3ec5110662ed1454550cabded14dd2b0
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-edit.h
+@@ -0,0 +1,145 @@
++// Copyright 2026 Ji Mao Cai
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <QHash>
++#include <QJsonArray>
++#include <QJsonObject>
++#include <QPointF>
++#include <QSet>
++#include <QUuid>
++#include <algorithm>
++
++namespace modavd::keymap {
++
++inline QJsonValue macroAnchor(const QJsonObject& macro) {
++    for (const auto entry : macro.value("onPress").toArray()) {
++        const auto step = entry.toObject();
++        const auto point = step.value(step.value("op") == "swipe" ? "from" : "point");
++        if (point.isArray()) return point;
++    }
++    return {};
++}
++
++// Apply one translation to the entire gesture. Clamping points separately
++// could flatten a swipe or change the distance between two fingers.
++inline QPointF boundedMacroOffset(const QJsonObject& macro, QPointF offset) {
++    for (const char* phase : {"onPress", "onRelease"}) {
++        for (const auto entry : macro.value(phase).toArray()) {
++            const auto step = entry.toObject();
++            for (const char* field : {"point", "from", "to"}) {
++                const auto p = step.value(field).toArray();
++                if (p.size() != 2) continue;
++                const double x = p[0].toDouble(), y = p[1].toDouble();
++                offset.setX(std::clamp(offset.x(), -x, 1.0 - x));
++                offset.setY(std::clamp(offset.y(), -y, 1.0 - y));
++            }
++        }
++    }
++    return offset;
++}
++
++inline void transformMacro(QJsonObject& macro, const QJsonObject& viewport, QPointF offset) {
++    const int rotation = (viewport.value("rotation").toInt() -
++                          macro.value("viewport").toObject().value("rotation").toInt() + 360) % 360;
++    macro.insert("viewport", viewport);
++    // Points are normalized to the displayed image. Resizing at the same
++    // rotation already scales both axes, but a quarter turn swaps them.
++    if (!rotation && offset.isNull()) return;
++    for (const char* phase : {"onPress", "onRelease"}) {
++        if (!macro.contains(phase)) continue;
++        auto steps = macro.value(phase).toArray();
++        for (auto entry : steps) {
++            auto step = entry.toObject();
++            for (const char* field : {"point", "from", "to"}) {
++                const auto p = step.value(field).toArray();
++                if (p.size() != 2) continue;
++                const double x = p[0].toDouble(), y = p[1].toDouble();
++                QPointF point(x, y);
++                if (rotation == 90) point = {1 - y, x};
++                if (rotation == 180) point = {1 - x, 1 - y};
++                if (rotation == 270) point = {y, 1 - x};
++                point += offset;
++                step.insert(field, QJsonArray{point.x(), point.y()});
++            }
++            entry = step;
++        }
++        macro.insert(phase, steps);
++    }
++}
++
++inline QString macroCopyName(const QString& name, const QJsonArray& macros) {
++    QSet<QString> names;
++    for (const auto value : macros)
++        names.insert(value.toObject().value("name").toString().toCaseFolded());
++    for (int n = 2; ; ++n) {
++        const auto suffix = QStringLiteral(" (%1)").arg(n);
++        auto stem = name.left(128 - suffix.size());
++        if (!stem.isEmpty() && stem.back().isHighSurrogate()) stem.chop(1);
++        const auto candidate = stem + suffix;
++        if (!names.contains(candidate.toCaseFolded())) return candidate;
++    }
++}
++
++enum class MacroEdit { Ok, Missing, Full };
++
++// Adapt a whole profile, or drag a single binding. Only split definitions
++// used outside that edit. A second edit then reuses the private definition.
++inline MacroEdit editMacros(QJsonObject& document, QJsonObject& profile,
++                            const QJsonObject& viewport, qsizetype dragged = -1,
++                            QPointF offset = {}) {
++    auto macros = document.value("macros").toArray();
++    auto bindings = profile.value("bindings").toArray();
++    QSet<QString> shared;
++    const auto protect = [&](const QJsonObject& other) {
++        for (const auto entry : other.value("bindings").toArray())
++            shared.insert(entry.toObject().value("action").toObject().value("macroId").toString());
++    };
++    for (const auto value : document.value("profiles").toArray()) {
++        const auto other = value.toObject();
++        if (other.value("id") != profile.value("id")) protect(other);
++    }
++    protect(document.value("replacementBackup").toObject().value("profile").toObject());
++    if (dragged >= 0) {
++        for (qsizetype i = 0; i < bindings.size(); ++i)
++            if (i != dragged)
++                shared.insert(bindings.at(i).toObject().value("action").toObject().value("macroId").toString());
++    }
++
++    QHash<QString, QString> edited;
++    for (qsizetype i = 0; i < bindings.size(); ++i) {
++        if (dragged >= 0 && i != dragged) continue;
++        auto binding = bindings.at(i).toObject();
++        auto action = binding.value("action").toObject();
++        if (action.value("type") != "macroRef") continue;
++        const auto id = action.value("macroId").toString();
++        if (!edited.contains(id)) {
++            qsizetype index = 0;
++            while (index < macros.size() && macros.at(index).toObject().value("id") != id)
++                ++index;
++            if (id.isEmpty() || index == macros.size()) return MacroEdit::Missing;
++            auto macro = macros.at(index).toObject();
++            transformMacro(macro, viewport, offset);
++            if (shared.contains(id)) {
++                if (macros.size() >= 128) return MacroEdit::Full;
++                macro.insert("id", QUuid::createUuid().toString(QUuid::WithoutBraces));
++                macro.insert("name", macroCopyName(macro.value("name").toString(), macros));
++                macros.append(macro);
++            } else {
++                macros.replace(index, macro);
++            }
++            edited.insert(id, macro.value("id").toString());
++        }
++        action.insert("macroId", edited.value(id));
++        binding.insert("action", action);
++        bindings.replace(i, binding);
++    }
++    if (!edited.isEmpty()) {
++        document.insert("macros", macros);
++        profile.insert("bindings", bindings);
++    }
++    profile.insert("viewport", viewport);
++    return MacroEdit::Ok;
++}
++
++}  // namespace modavd::keymap
