@@ -42,5 +42,6 @@ cmake -S "$incoming/tests" -B build -DCLASSIC_ROOT="$PWD" \
     -DQt6Svg_DIR="$svg/lib/cmake/Qt6Svg" \
     -DQt6SvgWidgets_DIR="$svg/lib/cmake/Qt6SvgWidgets" \
     -DCMAKE_PREFIX_PATH="$(brew --prefix qtbase);$svg;$(brew --prefix)"
-cmake --build build --target classic-window game-window-cocoa --parallel 2
+cmake --build build --target classic-window classic-headless game-window-cocoa --parallel 2
+ctest --test-dir build -R '^classic-.*-imports$' --no-tests=error
 ctest --test-dir build -R '^qt-cocoa$' --no-tests=error --verbose --output-on-failure

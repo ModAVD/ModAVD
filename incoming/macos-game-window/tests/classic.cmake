@@ -12,22 +12,27 @@ qt6_wrap_ui(forms
     "${pages}/display/src/android/skin/qt/extended-pages/multi-display-page.ui"
     "${pages}/microphone/src/android/skin/qt/extended-pages/microphone-page.ui"
     "${pages}/snapshot/src/android/skin/qt/extended-pages/snapshot-page.ui")
+set(entry "${qemu}/android-qemu2-glue/main.cpp")
+add_library(classic-config INTERFACE)
 add_library(classic-window OBJECT ${forms}
     "${qt}/emulator-qt-window.cpp" "${qt}/emulator-container.cpp" "${qt}/tool-window.cpp"
-    "${qemu}/android-qemu2-glue/main.cpp")
-# Match the windowed ARM64 entry point in android/build/cmake/android.cmake.
-set_source_files_properties("${qemu}/android-qemu2-glue/main.cpp" PROPERTIES
+    "${entry}")
+add_library(classic-headless OBJECT "${entry}")
+# Match both ARM64 variants in android/build/cmake/android.cmake.
+set_source_files_properties("${entry}" PROPERTIES
     COMPILE_DEFINITIONS "NEED_CPU_H;CONFIG_ANDROID")
-target_compile_features(classic-window PRIVATE cxx_std_17)
-target_compile_definitions(classic-window PRIVATE
+target_compile_features(classic-config INTERFACE cxx_std_17)
+target_compile_definitions(classic-config INTERFACE
     __STDC_LIMIT_MACROS=1 __STDC_FORMAT_MACROS=1 _FILE_OFFSET_BITS=64 _LARGEFILE_SOURCE)
-target_compile_options(classic-window PRIVATE -fno-exceptions -Wno-extern-c-compat)
-target_link_libraries(classic-window PRIVATE Qt6::Widgets Qt6::Network Qt6::OpenGLWidgets Qt6::SvgWidgets)
+target_compile_options(classic-config INTERFACE -fno-exceptions -Wno-extern-c-compat)
+target_compile_definitions(classic-headless PRIVATE CONFIG_HEADLESS)
+target_link_libraries(classic-headless PRIVATE classic-config)
+target_link_libraries(classic-window PRIVATE classic-config Qt6::Widgets Qt6::Network Qt6::OpenGLWidgets Qt6::SvgWidgets)
 
 find_path(PROTOBUF_INCLUDE google/protobuf/message.h REQUIRED)
 find_path(GRPC_INCLUDE grpcpp/grpcpp.h REQUIRED)
 find_path(AVCODEC_INCLUDE libavcodec/avcodec.h REQUIRED)
-target_include_directories(classic-window PRIVATE
+target_include_directories(classic-config INTERFACE
     "${CMAKE_CURRENT_BINARY_DIR}" "${CLASSIC_ROOT}/generated"
     "${AEMU_UI_SRC}" "${modules}/aemu-ui-qt/include" "${modules}/aemu-ui-common/include"
     "${modules}/aemu-ui-window/include" "${modules}/aemu-recording/include"
@@ -45,15 +50,23 @@ target_include_directories(classic-window PRIVATE
     "${PROTOBUF_INCLUDE}" "${GRPC_INCLUDE}" "${AVCODEC_INCLUDE}" "${qemu}/include")
 foreach(part adb/interface agents avd base check crashreport feature files gps hardware
              host-common metrics sockets telephony utils)
-    target_include_directories(classic-window PRIVATE "${qemu}/android/emu/${part}/include")
+    target_include_directories(classic-config INTERFACE "${qemu}/android/emu/${part}/include")
 endforeach()
 foreach(page camera car display microphone settings snapshot telephony)
-    target_include_directories(classic-window PRIVATE "${pages}/${page}/src")
+    target_include_directories(classic-config INTERFACE "${pages}/${page}/src")
 endforeach()
 
 if(APPLE)
     # Classic's Darwin toolchain uses this for the host camera headers.
-    target_compile_definitions(classic-window PRIVATE _DARWIN_C_SOURCE=1)
+    target_compile_definitions(classic-config INTERFACE _DARWIN_C_SOURCE=1)
+    # Only the graphical entry point may reference the Qt capture hook.
+    foreach(target classic-window classic-headless)
+        add_test(NAME ${target}-imports COMMAND "${CMAKE_NM}" -u
+            $<TARGET_OBJECTS:${target}> COMMAND_EXPAND_LISTS)
+    endforeach()
+    set_tests_properties(classic-window-imports PROPERTIES PASS_REGULAR_EXPRESSION "androidQtCaptureGameWindowGate")
+    set_tests_properties(classic-headless-imports PROPERTIES FAIL_REGULAR_EXPRESSION "androidQtCaptureGameWindowGate")
+
     enable_language(OBJCXX)
     add_executable(game-window-cocoa game-window-cocoa.mm
         "${modules}/aemu-ui-common/src/android/skin/qt/mac-native-window.mm")

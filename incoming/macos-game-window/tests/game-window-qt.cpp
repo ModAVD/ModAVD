@@ -45,8 +45,8 @@ int main(int argc, char** argv) {
     GameWindowGate idleGate(idlePath);
     GameWindowPresentation closed, pending, noFrame;
     {
-        QObject owner;
         GameWindowGate closingGate(path);
+        QObject owner;  // Destroy the timer before its captured gate.
         closed.hold(&owner, [&](bool request) { return closingGate.waiting(request); },
                     [](bool) { std::abort(); });
         assert(closed.deferShow());
