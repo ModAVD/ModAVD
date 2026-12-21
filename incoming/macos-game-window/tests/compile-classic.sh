@@ -34,7 +34,11 @@ for proto in aemu/protos/services/emulator-controller/emulator_controller.proto 
     protoc -I "$(dirname "$proto")" -I "$(brew --prefix protobuf)/include" --cpp_out=generated "$proto"
 done
 
+# Homebrew splits QtBase and QtSvg between different formula prefixes.
+svg=$(brew --prefix qtsvg)
 cmake -S "$incoming/tests" -B build -DCLASSIC_ROOT="$PWD" \
     -DAEMU_UI_SRC="$PWD/qemu/android/android-ui/modules/aemu-ui-qt/src" \
-    -DCMAKE_PREFIX_PATH="$(brew --prefix qtbase);$(brew --prefix qtsvg);$(brew --prefix)"
+    -DQt6Svg_DIR="$svg/lib/cmake/Qt6Svg" \
+    -DQt6SvgWidgets_DIR="$svg/lib/cmake/Qt6SvgWidgets" \
+    -DCMAKE_PREFIX_PATH="$(brew --prefix qtbase);$svg;$(brew --prefix)"
 cmake --build build --target classic-window --parallel 2
