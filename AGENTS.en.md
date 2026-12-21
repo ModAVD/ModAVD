@@ -33,6 +33,7 @@ AI tools working in this repository (Codex, Claude Code and others) read this fi
 - If you changed `tools/pubrel/` or `scripts/`: `python -I tools/pubrel/test_release.py --work <fresh temp dir>`.
 - If you changed `bridge/`: a successful build is not a test. Run the native tests on a test instance as described in `bridge/README.en.md`, then run games for real on an instance that has the bridge installed.
 - In the PR, state the checks you actually ran, the conditions and the results, and the known limits; say plainly what was not tested.
+- In the PR description, report the model name, version and actual reasoning effort for each task you or other AI tools performed. Follow the [minimum effort and examples](https://modavd.github.io/en/develop/ai#ai-pr). Do not guess missing values.
 - Name the issue on a line of its own in the PR description, `Refs ModAVD/ModAVD#<number>`, and do not write `Fixes` or `Closes`: the issue is closed when a release that contains the fix is published. How PRs are reviewed and merged is in CONTRIBUTING.en.md.
 
 ## When you run the emulator
