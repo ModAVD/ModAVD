@@ -58,6 +58,7 @@ jobs:
           for record in "$assets/$VERSION".*; do
             if [[ -f "$record" ]]; then cp -- "$record" "$out/"; fi
           done
+          if [[ -f "$assets/ModAVD-$VERSION-release-record.zip" ]]; then cp -- "$assets/ModAVD-$VERSION-release-record.zip" "$out/"; fi
       - name: Hand the records and hashes to the read-only job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

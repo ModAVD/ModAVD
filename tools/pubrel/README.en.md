@@ -13,7 +13,7 @@ Changes or an SDK window rebuilt for this version require a release PR with reco
 - `md`, `SHA256SUMS.txt`, `sources.SHA256SUMS.txt`, `assets.json`, `components.json`, `issues.json` and, when present, `engine-sources.json`.
 - `changelog.json` and `changelog-held.json` preserve version history and deferred entries. Changed records require another regression even at the same head.
 
-The next run selects the preceding tag by version even when tags share a commit. It stages the required assets in `history/v<version>/` and requires both changelog assets when the component record is attached. For a PR release, it reads the tag's `release/` and `tools/pubrel/config/`. Query or download errors stop the chain. For `-NoFetch`, put the previous version-prefixed records in that directory first. When collecting and packaging separately, pass the same `-Repository`, `-History` and `-Changelog` to both scripts.
+The next run selects the preceding tag by version even when tags share a commit. It stages the required assets in `history/v<version>/` and requires both changelog assets when the component record is attached. Readers prefer `ModAVD-<version>-release-record.zip`, then the individual version-prefixed attachments (still the upload format). A bad archive is an error, not a reason to fall back. Without attached records, the chain reads the tagged configuration only if the tag contains that version's `release/<version>.md`. Query or download errors stop the chain. For `-NoFetch`, put the previous version-prefixed records in that directory first. When collecting and packaging separately, pass the same `-Repository`, `-History` and `-Changelog` to both scripts.
 
 ## Component attachments
 

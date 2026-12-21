@@ -500,8 +500,19 @@ def prepare_history(args):
         # Only the current Release decides which records exist, even on a retry.
         for name in names:
             (root / name).unlink(missing_ok=True)
-        for name in sorted(names & available):
-            (root / name).write_bytes(run("gh", "release", "download", tag, *remote, "--pattern", name, "--output", "-"))
+        from release_records import archive_name, read_archive
+
+        def download(name):
+            return run("gh", "release", "download", tag, *remote, "--pattern", name, "--output", "-")
+
+        archive = archive_name(version)
+        if archive in available:
+            records = read_archive(download(archive), version)
+            for name in names & records.keys():
+                (root / name).write_bytes(records[name])
+        else:
+            for name in sorted(names & available):
+                (root / name).write_bytes(download(name))
     attached = (root / f"{version}.components.json").is_file()
     for name in ("changelog.json", HELD_FILE):
         attachment = root / f"{version}.{name}"
@@ -510,6 +521,9 @@ def prepare_history(args):
         else:
             if attached:
                 raise ValueError(f"{tag}: missing Release attachment {attachment.name}")
+            marker = f"release/{version}.md"
+            if not git(repo, "ls-tree", tag, "--", marker):
+                raise ValueError(f"{tag}: no release record for this version (missing {marker})")
             path = "tools/pubrel/config/" + name
             if not git(repo, "ls-tree", tag, "--", path):
                 raise ValueError(f"{tag}: missing {path}")

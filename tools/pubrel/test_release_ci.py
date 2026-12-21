@@ -9,6 +9,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import warnings
+import zipfile
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -22,6 +24,14 @@ VER = "0.42.0"
 TAG = "v0.42.0"
 URL = f"https://github.com/{REPO}/releases/tag/{TAG}"
 BRANCH = "release/0.42"
+
+
+def packed_records(entries):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, value in entries:
+            archive.writestr(name, value)
+    return buf.getvalue()
 
 
 def h(name):
@@ -334,11 +344,28 @@ class CloseIssues(unittest.TestCase):
                    f"{VER}.issues.json": ci.dump_issues({
                        "version": VER, "manager": VER, "issues": [entry(201, ["ModAVDManager#130"])],
                        "components": {k: v["tag"] for k, v in selection["components"].items()}}).encode()}
-        s.gh.releases[REPO, TAG]["assets"] = [{"name": n} for n in records]
-        s.gh.asset_bytes = lambda repo, asset: records[asset["name"]]
-        code, lines = s.run()
-        self.assertEqual(code, 0, lines)
-        self.assertEqual(s.gh.calls, [("comment", 201), ("close", 201), ("unlabel", 201)])
+        for compact in (False, True):
+            with self.subTest(compact=compact):
+                s = Scenario()
+                files = records.copy()
+                if compact:
+                    members = {f"{VER}.{suffix}": b"{}" for suffix in ci.REQUIRED}
+                    members.update(records)
+                    archive = ci.archive_name(VER)
+                    files = {archive: packed_records(members.items()), f"{VER}.issues.json": b"bad flat backup"}
+                s.gh.releases[REPO, TAG]["assets"] = [{"name": n} for n in files]
+                fetch = s.gh.asset_bytes = mock.Mock(side_effect=lambda repo, asset: files[asset["name"]])
+                code, lines = s.run()
+                self.assertEqual(code, 0, lines)
+                self.assertEqual(s.gh.calls, [("comment", 201), ("close", 201), ("unlabel", 201)])
+                if compact:
+                    fetch.assert_called_once_with(REPO, {"name": archive})
+                    del members[f"{VER}.issues.json"]
+                    files[archive] = packed_records(members.items())
+                    s.gh.calls.clear()
+                    code, lines = s.run()
+                    self.assertEqual((code, s.gh.calls), (1, []), lines)
+                    self.assertIn(f"{VER}.issues.json", lines[0])
 
     def test_issues_file_from_the_tagged_commit(self):
         """A different issues.json at the release branch head (after the release) is not read."""
@@ -547,7 +574,7 @@ class VerifyScenario:
 
 
 class VerifyRelease(unittest.TestCase):
-    def test_attachment_draft_without_pr(self):
+    def attachment_fixture(self):
         s = VerifyScenario(version="1.0.1")
         s.gh.files.clear()
         s.gh.commit_pull_list.clear()
@@ -559,6 +586,10 @@ class VerifyRelease(unittest.TestCase):
         records.update({"1.0.1.components.json": json.dumps(selection).encode(),
                         "1.0.1.issues.json": ci.dump_issues(dict(version=s.version, manager=s.version, components=tags, issues=[])).encode(),
                         "1.0.1.md": s.notes.encode(), "1.0.1.SHA256SUMS.txt": s.sums})
+        return s, records
+
+    def test_attachment_draft_without_pr(self):
+        s, records = self.attachment_fixture()
         s.files.update(records)
         s.release["assets"].extend({"name": n, "digest": "sha256:" + hashlib.sha256(b).hexdigest()} for n, b in records.items())
         with (mock.patch.object(ci.subprocess, "check_output", return_value="v1.0.0\n"),
@@ -569,6 +600,69 @@ class VerifyRelease(unittest.TestCase):
             diff.return_value.returncode = 1
             self.assertIn("进包内容", ci.verify_release(*args)[0][0])
 
+
+    def test_compact_draft_through_verify_command(self):
+        cases = {"ok": "", "without archive": "缺少下载", "missing runtime": "附件应该正好是",
+                 "stray flat": "不能和散件记录混用", "inner sums": "不一样", "missing member": "1.0.1.assets.json",
+                 "missing digest": "GitHub 摘要", "wrong digest": "GitHub 摘要", "wrong local hash": "下载下来是",
+                 "optional source record": ""}
+        for case, error in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                s, records = self.attachment_fixture()
+                name = ci.archive_name(s.version)
+                if case == "inner sums":
+                    records["1.0.1.SHA256SUMS.txt"] = records["1.0.1.SHA256SUMS.txt"].replace(
+                        hashlib.sha256(s.main_bytes).hexdigest().encode(), b"4" * 64)
+                elif case == "missing member":
+                    del records["1.0.1.assets.json"]
+                elif case == "optional source record":
+                    records["1.0.1.engine-sources.json"] = b"{}"
+                packed = s.files[name] = packed_records(records.items())
+                if case == "missing runtime":
+                    del s.files[s.main]
+                if case == "stray flat":
+                    s.files["1.0.1.md"] = s.notes.encode()
+                s.release["assets"] = [{"name": n, "digest": "sha256:" + hashlib.sha256(b).hexdigest()}
+                                       for n, b in s.files.items()]
+                if case in {"missing digest", "wrong digest"}:
+                    item = next(a for a in s.release["assets"] if a["name"] == name)
+                    item["digest"] = None if case == "missing digest" else "sha256:" + "0" * 64
+                d = Path(tmp)
+                if case != "without archive":
+                    (d / name).write_bytes(packed)
+                if case == "wrong local hash":
+                    s.files[name] = b"different bytes"
+                (d / "release.json").write_text(json.dumps(s.release), encoding="utf-8")
+                (d / "downloaded").write_text(s.downloaded(), encoding="utf-8")
+                (d / "sums").write_bytes(s.files["SHA256SUMS.txt"])
+                with (mock.patch.object(ci, "check_attachment_target") as check_target,
+                      mock.patch("sys.stdout", new_callable=io.StringIO) as output):
+                    code = ci.main(["verify-release", "--repo", REPO, "--version", s.version,
+                                    "--release-json", str(d / "release.json"), "--downloaded", str(d / "downloaded"),
+                                    "--sums-asset", str(d / "sums")], gh=s.gh)
+                self.assertEqual(code, int(bool(error)), output.getvalue())
+                if error:
+                    self.assertIn(error, output.getvalue())
+                else:
+                    check_target.assert_called_once_with(s.version, s.rel)
+
+    def test_archive_rejects_bad_names_duplicates_and_large_members(self):
+        import release_records
+        s, files = self.attachment_fixture()
+        for name, value in [("../1.0.1.md", b""), ("sub/1.0.1.md", b""), ("index.json", b""),
+                            ("1.0.1.md", b"twice"), ("1.0.1.engine-sources.json", bytes(16 * 1024 * 1024 + 1))]:
+            with self.subTest(name=name), warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="Duplicate name:", category=UserWarning)
+                raw = packed_records([*files.items(), (name, value)])
+                with self.assertRaises(ValueError) as caught:
+                    release_records.read_archive(raw, s.version)
+                self.assertIn(name, str(caught.exception))
+        # the last member's central directory record claims more bytes than the member holds
+        raw = bytearray(packed_records(files.items()))
+        record = raw.rindex(b"PK\x01\x02")
+        raw[record + 24:record + 28] = (500).to_bytes(4, "little")
+        with self.assertRaisesRegex(ValueError, "not the size the archive declares"):
+            release_records.read_archive(bytes(raw), s.version)
 
     def check(self, s, *needles):
         problems, info = s.run()
