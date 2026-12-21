@@ -5,9 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        提之前先搜一下有没有人报过。哪些能公开贴、崩溃转储怎么私下发，见[反馈问题](https://modavd.github.io/guide/feedback)。安全问题不要公开发，请发邮件到 qiyinxi@foxmail.com。AUTO-MAS 的界面、任务、调度问题，请到 [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS/issues) 提。
+        提之前先搜一下有没有人报过。安全问题请私下发邮件到 qiyinxi@foxmail.com。AUTO-MAS 的界面、任务、调度问题请到 [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS/issues) 提。
 
-        Search first in case someone has already reported it. What you may post publicly and how to send crash dumps privately is in [Report a problem](https://modavd.github.io/en/guide/feedback). Do not post security problems in public; e-mail them to qiyinxi@foxmail.com. For problems with AUTO-MAS's interface, tasks or scheduling, please go to [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS/issues).
+        Search for an existing report first. Email security issues privately to qiyinxi@foxmail.com. Report issues with the AUTO-MAS interface, tasks or scheduling to [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS/issues).
   - type: dropdown
     id: component
     attributes:
@@ -15,10 +15,10 @@ body:
       description: 拿不准就选「不确定」。 / If you are not sure, pick "Not sure".
       options:
         - 模拟器本体（开机、画面、性能、游戏能不能跑） / The emulator itself
-        - 管理器和命令行（ModAVD.exe、tools\modavd.exe，含补全组件、收集问题信息、复制配置信息） / Manager and CLI (including fetching components and problem reports)
+        - 管理器和命令行（含补全组件、导出日志、复制配置信息） / Manager and CLI (components, log export, configuration reports)
         - 宿主输入法 / Host IME
         - arm64 执行桥 / arm64 execution bridge
-        - 随包脚本（tools\modavd-bridge.ps1；0.38.1 及更早包里的 .bat） / Bundled scripts
+        - 随包脚本（tools\modavd-bridge.ps1） / Bundled scripts
         - 文档站 / Docs site
         - 发版前回归（ModAVDE2E） / Pre-release regression (ModAVDE2E)
         - 不确定 / Not sure
@@ -28,12 +28,27 @@ body:
     id: version
     attributes:
       label: 版本 / Version
-      description: ModAVD 的版本，例如 0.37.0；单独下载的管理器写管理器的版本。 / The ModAVD version, for example 0.37.0; for a separately downloaded manager, the manager's version.
+      description: 请填写 ModAVD 整包版本。单独更新过管理器或窗口程序的，也请写上对应版本。 / Give the ModAVD package version and the versions of any separately updated manager or window program.
+  - type: input
+    id: host
+    attributes:
+      label: 电脑系统和版本 / Host OS and version
+      description: 画面或性能问题请补充显卡型号和驱动版本。 / For graphics or performance issues, include the GPU model and driver version.
+      placeholder: Windows 11 24H2
+  - type: dropdown
+    id: engine
+    attributes:
+      label: 出问题的实例用哪个引擎 / Affected engine
+      options:
+        - 新引擎（Android 17） / Next (Android 17)
+        - 经典引擎（Android 14） / Classic (Android 14)
+        - 两者都有 / Both
+        - 不确定或与实例无关 / Not sure or not applicable
   - type: textarea
     id: what
     attributes:
       label: 出了什么问题 / What happened
-      description: 看到了什么，本来应该是什么样。 / What you saw, and what you expected instead.
+      description: 写明大致发生时间、当时在做什么、实际结果和预期结果。涉及游戏时请写明游戏名和区服。 / Include the approximate time, what you were doing, what happened and what you expected. For games, name the game and server.
     validations:
       required: true
   - type: textarea
@@ -45,4 +60,9 @@ body:
     id: report
     attributes:
       label: 问题包和日志 / Problem report and logs
-      description: 出问题后先别关模拟器，在管理器「设置」→「组件与问题反馈」里点「收集问题信息」（或运行 tools\modavd.exe collect-info）生成问题包；0.38.1 及更早的包是双击「收集问题信息.bat」。公开贴只贴不含 crash 文件夹的部分，带崩溃转储的完整问题包请发邮件。 / Before closing the emulator, make a problem report: in the manager, Settings → Components and problem reports → Collect problem info, or run tools\modavd.exe collect-info; in 0.38.1 and earlier packages, double-click 收集问题信息.bat. Post only the parts without the crash folder here; e-mail the full report with crash dumps.
+      description: |
+        先别关模拟器。在管理器顶栏点「问题反馈」，勾选出问题的实例，点「导出日志」，或运行 `tools\modavd.exe collect-info`。
+        **附件公开可见。** 上传前请从压缩包中移除 `crash` 目录，检查截图和日志，遮住账号、用户名等隐私信息。含崩溃转储的完整问题包请按[反馈说明](https://modavd.github.io/guide/feedback)私下发邮件。
+
+        Before closing the emulator, open **Problem reports** in the top bar, select the affected instance and click **Export logs**, or run `tools\modavd.exe collect-info`.
+        **Attachments are public.** Remove the `crash` folder from the ZIP and redact private details in screenshots and logs. Email the full report with crash dumps privately as described in the [reporting guide](https://modavd.github.io/en/guide/feedback).
