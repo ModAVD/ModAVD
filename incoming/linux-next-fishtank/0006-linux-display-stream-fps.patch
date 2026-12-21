@@ -1,0 +1,206 @@
+From 270c87a4721cafc4dee72596313f66d858369a9d Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:17:37 +0800
+Subject: [PATCH] =?UTF-8?q?linux:=20=E6=A0=B9=E6=8D=AE=E4=B8=BB=E5=B1=8F?=
+ =?UTF-8?q?=E7=94=BB=E9=9D=A2=E6=B5=81=E5=BA=8F=E5=8F=B7=E6=98=BE=E7=A4=BA?=
+ =?UTF-8?q?=E5=B8=A7=E7=8E=87=EF=BC=8C=E4=BF=9D=E5=AD=98=E5=BC=80=E5=85=B3?=
+ =?UTF-8?q?=E5=90=8E=E5=AE=9E=E6=97=B6=E6=9B=B4=E6=96=B0?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../android-ui/apps/fishtank/linux/attach.cpp |  4 +
+ .../apps/fishtank/linux/fps-badge.h           | 77 +++++++++++++++++++
+ .../apps/fishtank/linux/stream-fps.h          | 21 +++++
+ .../android/skin/qt/emulator-qt-window.cpp    |  6 ++
+ .../src/android/skin/qt/emulator-qt-window.h  | 11 +++
+ 5 files changed, 119 insertions(+)
+ create mode 100644 android/android-ui/apps/fishtank/linux/fps-badge.h
+ create mode 100644 android/android-ui/apps/fishtank/linux/stream-fps.h
+
+diff --git a/android/android-ui/apps/fishtank/linux/attach.cpp b/android/android-ui/apps/fishtank/linux/attach.cpp
+index 984aab1..004a3e4 100644
+--- a/android/android-ui/apps/fishtank/linux/attach.cpp
++++ b/android/android-ui/apps/fishtank/linux/attach.cpp
+@@ -1,6 +1,7 @@
+ // Copyright 2026 3265204
+ // SPDX-License-Identifier: AGPL-3.0-or-later
+ #include "mapped-display.h"
++#include "fps-badge.h"
+ #include "keymap-style.h"
+ #include "input.h"
+ #include "android/skin/qt/emulator-qt-window.h"
+@@ -93,6 +94,9 @@ MappedDisplay::MappedDisplay(EmulatorQtWindow* parent, QString root, QString ins
+     show();
+     map.setPackage({});
+     attachModavdKeymapEditor(bar->keymapButton(),this);
++    new FpsBadge(this, root, instance,
++                 [this] { return display->primaryFrameSequence(); },
++                 [this] { return keymapContentRect(); });
+     qApp->installEventFilter(this);
+ }
+ MappedDisplay::~MappedDisplay() {
+diff --git a/android/android-ui/apps/fishtank/linux/fps-badge.h b/android/android-ui/apps/fishtank/linux/fps-badge.h
+new file mode 100644
+index 0000000..101ab88
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/fps-badge.h
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++#pragma once
++#include "stream-fps.h"
++#include <QElapsedTimer>
++#include <QFile>
++#include <QFileSystemWatcher>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QLabel>
++#include <QTimer>
++#include <functional>
++#include <utility>
++
++// This belongs to the local window. It never touches guest pixels or input.
++class FpsBadge final : public QLabel {
++public:
++    FpsBadge(QWidget* parent, const QString& root, const QString& instance,
++             std::function<qint64()> read, std::function<QRect()> bounds)
++        : QLabel(parent), readSequence(std::move(read)), contentRect(std::move(bounds)) {
++        setAttribute(Qt::WA_TransparentForMouseEvents);
++        setFocusPolicy(Qt::NoFocus);
++        setAlignment(Qt::AlignCenter);
++        setStyleSheet("QLabel { color: #ffffff; background: rgba(15,19,24,195); "
++                      "border: none; border-radius: 5px; font-size: 14px; font-weight: bold; }");
++        setFixedSize(84, 26);
++        hide();
++        connect(&timer, &QTimer::timeout, this, [this] { refresh(); });
++        timer.setTimerType(Qt::PreciseTimer);
++        setEnabledForInstance(qgetenv("MODAVD_SHOW_FPS") == "1");
++
++        // Also accept a live Flutter save. The manager atomically replaces
++        // mas-avd.json, so re-arm the file watch and handle directory changes.
++        const QString path = root + "/mas-avd.json";
++        reload.setSingleShot(true);
++        reload.setInterval(100);
++        connect(&files, &QFileSystemWatcher::fileChanged, this, [this] { reload.start(); });
++        connect(&files, &QFileSystemWatcher::directoryChanged, this, [this] { reload.start(); });
++        connect(&reload, &QTimer::timeout, this, [this, path, instance] {
++            if (!files.files().contains(path)) files.addPath(path);
++            QFile file(path);
++            if (!file.open(QIODevice::ReadOnly) || file.size() > 4194304) return;
++            const auto data = QJsonDocument::fromJson(file.readAll()).object();
++            auto flag = data.value("instances").toObject().value(instance)
++                            .toObject().value("showWindowFps");
++            if (flag.isBool()) setEnabledForInstance(flag.toBool());
++        });
++        files.addPath(root);
++        reload.start();
++    }
++
++private:
++    void setEnabledForInstance(bool on) {
++        if (on == timer.isActive()) return;
++        if (!on) {
++            timer.stop();
++            hide();
++            return;
++        }
++        counter = {};
++        clock.start();
++        refresh();
++        show();
++        timer.start(1000);
++    }
++    void refresh() {
++        const int fps = counter.sample(readSequence(), clock.elapsed());
++        setText(fps < 0 ? QStringLiteral("-- FPS") : QStringLiteral("%1 FPS").arg(fps));
++        move(contentRect().topLeft() + QPoint(8, 8));
++        raise();
++    }
++    std::function<qint64()> readSequence;
++    std::function<QRect()> contentRect;
++    StreamFps counter;
++    QElapsedTimer clock;
++    QTimer timer, reload;
++    QFileSystemWatcher files;
++};
+diff --git a/android/android-ui/apps/fishtank/linux/stream-fps.h b/android/android-ui/apps/fishtank/linux/stream-fps.h
+new file mode 100644
+index 0000000..ff4606d
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/stream-fps.h
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++#pragma once
++#include <QtGlobal>
++
++// Each stream starts a new uint32 sequence. A gap represents multiple renderer
++// events coalesced in one message. A repeat is not a newly rendered frame.
++class StreamFps {
++public:
++    int sample(qint64 seq, qint64 ms) {
++        const auto elapsed = ms - lastMs;
++        const auto frames = seq - last;
++        const bool valid = last >= 0 && seq >= last && elapsed > 0 && elapsed <= 3000;
++        last = seq;
++        lastMs = ms;
++        return valid ? qRound(1000.0 * frames / elapsed) : -1;
++    }
++
++private:
++    qint64 last = -1;
++    qint64 lastMs = 0;
++};
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 9abeb51..498aded 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -2301,6 +2301,9 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+     using android::emulation::control::Image;
+     using android::emulation::control::ImageFormat;
+ 
++#ifdef __linux__
++    mPrimaryFrameSequence.store(-1, std::memory_order_relaxed);
++#endif
+     connect(this, &EmulatorQtWindow::frameReady, this,
+             &EmulatorQtWindow::slot_updateGuestScreen);
+ 
+@@ -2339,6 +2342,9 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                 mActiveDisplayId = image->format().display();
+ #ifdef __linux__
+                 const auto& fmt = image->format();
++                const bool primary = fmt.display() == 0 && fmt.width() && fmt.height();
++                mPrimaryFrameSequence.store(primary ? int64_t(image->seq()) : -1,
++                                            std::memory_order_relaxed);
+                 const QRect spec(int(fmt.rotation().rotation()), 0, fmt.width(), fmt.height());
+                 if (spec != mMappingFrame) {
+                     mMappingFrame = spec;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index a0dc17f..a1a24e4 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -541,6 +541,14 @@ public slots:
+     bool event(QEvent* ev) override;  // Used to resume the MV on un-minimize
+ 
+ public:
++#ifdef __linux__
++    // Preview's streamScreenshot sequence advances for renderer frames, not
++    // for sensor-only messages or for Qt expose/paint events.
++    int64_t primaryFrameSequence() const {
++        return mPrimaryFrameSequence.load(std::memory_order_relaxed);
++    }
++#endif
++
+     bool isMainThreadRunning() const {
+         return mMainLoopThread && mMainLoopThread->isRunning();
+     }
+@@ -558,6 +566,9 @@ signals:
+ 
+ private:
+     std::unique_ptr<SharedMemoryRenderer> mSharedMemoryRenderer;
++#ifdef __linux__
++    std::atomic<int64_t> mPrimaryFrameSequence{-1};
++#endif
+     std::unique_ptr<SharedStreamEmulator> mStreamer;
+     std::atomic<uint32_t> mActiveDisplayId{0};
+     QPixmap mScreenMaskPixmap;
