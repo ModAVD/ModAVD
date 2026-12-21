@@ -1,5 +1,135 @@
 [
   {
+    "version": "v0.56.0",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "新增使用统计，每月上报安卓版本、开机结果等少量信息，可在设置里关闭 (ModAVD/ModAVD#722)",
+        "整包不再附带社区版管理器时，更新会保留已装的社区版管理器 (ModAVD/ModAVD#781)"
+      ],
+      "变更": [
+        "整包公告开头只显示整包号，管理器有版本变化时在「组件更新」中说明 (#772)"
+      ],
+      "修复": [
+        "Windows 新引擎启用声音后，左键点音量按钮可调节媒体音量，点喇叭可静音或恢复原音量 (#753)",
+        "修复 LDPlayer 14 使用独立 NAT 辅助进程时，ModAVD 导入游戏等待本机 ADB 连接超时的问题 (ModAVD/ModAVDManager#578)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Added a small monthly usage count (Android version, boot result and similar); it can be turned off in Settings (ModAVD/ModAVD#722)",
+        "Updating to a package without the community managers now keeps the installed ones (ModAVD/ModAVD#781)"
+      ],
+      "Changed": [
+        "Release notes lead with the bundle version and report actual manager changes under Component updates (#772)"
+      ],
+      "Fixed": [
+        "With sound on in Next for Windows, click Volume to adjust media volume. Click the speaker to mute or restore it (#753)",
+        "Fix ModAVD game imports timing out while waiting for local ADB on LDPlayer 14 instances using the separate NAT helper (ModAVD/ModAVDManager#578)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.0.1",
+        "to": "v1.1.0",
+        "items": {
+          "新增": [
+            0,
+            1
+          ],
+          "修复": [
+            1
+          ]
+        }
+      },
+      "community_flutter": {
+        "from": "v0.54.2-flutterui.3",
+        "to": "v0.55.0-flutterui.3",
+        "items": {}
+      }
+    }
+  },
+  {
+    "version": "v0.55.2",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "变更": [
+        "Windows 新建实例时，默认跳过第二次开机重复读取的最多 2 GB 数据 (ModAVD/ModAVDManager#567)",
+        "Windows 上新建的新引擎实例默认不加密数据盘，可在新建时改回加密 (ModAVD/ModAVDManager#575)",
+        "减少 Windows 管理器刷新实例缩略图时的内存分配 (ModAVD/ModAVDManager#570)"
+      ],
+      "修复": [
+        "Linux 新引擎启动窗口时会把当前实例的“显示 Android 帧率”开关传给窗口程序 (ModAVD/ModAVDManager#569)",
+        "修复 Windows 问题包中新引擎的加速检查，并收集新引擎在本地保存的崩溃转储 (ModAVD/ModAVDManager#577)"
+      ]
+    },
+    "changes_en": {
+      "Changed": [
+        "On Windows, skip up to 2 GB of repeated data disk reads by default on the second boot during instance creation (ModAVD/ModAVDManager#567)",
+        "New Windows Next-engine instances now use an unencrypted data disk by default; encryption can be chosen at creation (ModAVD/ModAVDManager#575)",
+        "Reduced memory allocations when the Windows manager refreshes instance thumbnails (ModAVD/ModAVDManager#570)"
+      ],
+      "Fixed": [
+        "On Linux, Next now passes the instance’s Show Android FPS preference to the window process at launch (ModAVD/ModAVDManager#569)",
+        "Fix the Windows diagnostic package’s acceleration check for the new engine and include its locally saved crash dumps (ModAVD/ModAVDManager#577)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.0.0",
+        "to": "v1.0.1",
+        "items": {
+          "变更": [
+            0,
+            1,
+            2
+          ],
+          "修复": [
+            0,
+            1
+          ]
+        }
+      }
+    }
+  },
+  {
+    "version": "v0.55.1",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "Windows 上新建的新引擎 Google Play 实例支持关闭数据加密，现有实例不受影响 (ModAVD/ModAVDManager#560)"
+      ],
+      "变更": [
+        "管理器可独立下载，主页显示本机整包版本，问题反馈分别列出整包和管理器版本 (ModAVD/ModAVDManager#568)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "New Windows Next engine Google Play instances can disable data encryption; existing instances are unchanged (ModAVD/ModAVDManager#560)"
+      ],
+      "Changed": [
+        "Download the manager separately; home shows the installed package version and reports identify both versions (ModAVD/ModAVDManager#568)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v0.55.0",
+        "to": "v1.0.0",
+        "items": {
+          "新增": [
+            0
+          ],
+          "变更": [
+            0
+          ]
+        }
+      }
+    }
+  },
+  {
     "version": "v0.55.0",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
