@@ -19,4 +19,4 @@ set_tests_properties(qt-unlock qt-cold-timeout PROPERTIES TIMEOUT 55 ENVIRONMENT
 
 if(DEFINED CLASSIC_ROOT)
     include(classic.cmake)
-endif
+endif()
