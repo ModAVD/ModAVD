@@ -1450,7 +1450,8 @@ def preflight(args):
         window_input = standalone_window_args(args, data)
         if window_input:
             verified_window_registration(args.baseline, window_input, version, getattr(args, "window_source", None),
-                                         output=args.output)
+                                         output=args.output, published=getattr(args, "window_reuse_package", None),
+                                         require_rebuilt=getattr(args, "require_rebuilt_engine", False))
         elif data.get("window_build"):
             check_window_build(data, args.sdk, version, getattr(args, "repository", None))
         else:
@@ -2686,6 +2687,8 @@ def standalone_window_args(args, snapshot):
     if not archive:
         if getattr(args, "window_source", None):
             raise ValueError("--window-source only goes with an independent window archive and manifest")
+        if getattr(args, "window_reuse_package", None):
+            raise ValueError("--window-reuse-package only goes with an independent window archive and manifest")
         return None
     if not getattr(args, "version", None):
         raise ValueError(f"Independent window requires an explicit numeric release version (--version); "
@@ -2715,11 +2718,205 @@ WINDOW_QT_MODULES = ("qtbase", "qtdeclarative", "qtimageformats", "qtpositioning
                      "qtsvg", "qtwebchannel", "qtwebengine", "qtwebsockets")
 
 
-def window_registration(baseline, version, source):
-    """Verify the claimed release and checkout before trusting the official Qt baseline."""
+VERSION_PATTERN = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+# What defines the independent window besides its patch groups: a reused archive needs all of it unchanged since the
+# release that built it (paths relative to the release content checkout).
+WINDOW_DEFINITION = ("tools/build/window-source-lock.json", "manifests/window.xml", "tools/build/window-runtime-files.txt")
+WINDOW_REUSE_OPTION = "--window-reuse-package (release-chain.ps1 / release.ps1 -WindowReusePackage)"
+
+
+def window_rebuild_hint(version):
+    return f"rebuild the window for {version}; see {window_source.LOCK_GUIDE}"
+
+
+def window_archive_version(manifest):
+    """The release an independent window archive was built for (its runtime manifest's version), None when the
+    manifest cannot say; the full descriptor check happens later either way."""
+    try:
+        descriptor = json.loads(Path(manifest).read_bytes().decode("utf-8-sig"), object_pairs_hook=checks.strict_json_pairs)
+    except (OSError, UnicodeError, ValueError):
+        return None
+    version = descriptor.get("version") if isinstance(descriptor, dict) else None
+    return version if isinstance(version, str) and re.fullmatch(VERSION_PATTERN, version) else None
+
+
+def window_built_version(registration, version):
+    """The version the registered window was built for: `version` itself, or the earlier release it is reused from."""
+    reuse = (registration or {}).get("reuse")
+    return reuse["version"] if reuse else version
+
+
+def window_blobs_at(repo, ref, rel):
+    """{path: blob id} of the files at or below `rel` in commit `ref` ({} when it has none)."""
+    listing = run("git", "-C", repo, "--no-optional-locks", "ls-tree", "-r", "-z", "--full-tree", ref, "--", rel)
+    blobs = {}
+    for entry in filter(None, listing.decode("utf-8").split("\0")):
+        header, _, path = entry.partition("\t")
+        if path != rel and not path.startswith(rel + "/"):
+            continue
+        _, kind, blob = header.split()
+        if kind != "blob":
+            raise ValueError(f"{ref}:{path} is not a regular file")
+        blobs[path] = blob
+    return blobs
+
+
+def window_blobs_here(content, rel):
+    """{path: blob id} of the files at or below `rel` in the content checkout, as `git add` would store them (the
+    checkout's own line-ending settings); untracked and ignored files count too."""
+    target = content / safe_rel(rel)
+    no_links(target)
+    files = [target] if target.is_file() else sorted(p for p in target.rglob("*") if p.is_file()) if target.is_dir() else []
+    names = [p.relative_to(content).as_posix() for p in files]
+    if not names:
+        return {}
+    blobs = run("git", "-C", content, "--no-optional-locks", "hash-object", "--", *names, env=STATUS_ENV).decode().split()
+    if len(blobs) != len(names):
+        raise RuntimeError(f"git hash-object returned {len(blobs)} ids for {len(names)} files under {rel}")
+    return dict(zip(names, blobs))
+
+
+def window_registration_groups(lock, series):
+    """The patch directories that define the window: every window/ group and the groups the lock names."""
+    named = {p["patch_group"] for p in (lock or {}).get("projects", ()) if isinstance(p, dict) and p.get("patch_group")}
+    return {entry.get("dir") for entry in series if str(entry.get("dir", "")).startswith(WINDOW_PREFIX)} | named
+
+
+def window_reuse_registration(content, built, version):
+    """An independent window built for the earlier release `built` may ship in `version` only as released: `vbuilt`
+    is a release tag here whose release/<built>.SHA256SUMS.txt names the published bundle ZIP; nothing that defines
+    the window (lock, window.xml, runtime file list, window/ and locked patch groups with their series.json entries)
+    changed since that tag; and no release between them shipped another window. Returns the reuse record; the bundle
+    ZIP itself is checked against it by check_published_window. Reads local Git objects only."""
+    def refuse(problem):
+        raise ValueError(f"Independent window built for {built} cannot be reused in {version}: {problem}; "
+                         f"{window_rebuild_hint(version)}")
+
+    low, high = checks.version_key("v" + built), checks.version_key("v" + version)
+    if low > high:
+        raise ValueError(f"Independent window archive was built for {built}, newer than this package's {version}: "
+                         "a window cannot be built for a later release than the one shipping it")
+    if low == high:
+        raise ValueError(f"Independent window built for {version} is not a reuse")
+    tags = release_tags(content)
+    tag = "v" + built
+    if tag not in tags:
+        refuse(f"{tag} is not a published ModAVD release tag in {content} (fetch the tags: git fetch upstream --tags)")
+    commit = tags[tag][1]
+
+    def released(rel):
+        try:
+            return run("git", "-C", content, "--no-optional-locks", "show", f"{commit}:{rel}").decode("utf-8-sig")
+        except RuntimeError:
+            refuse(f"{tag} has no {rel}")
+
+    # 2. Released as `built`: the tag records the published bundle ZIP (check_published_window reads its copy).
+    package = package_name(built) + ".zip"
+    record = f"release/{built}.SHA256SUMS.txt"
+    published = parse_sums(released(record), f"{tag}:{record}")
+    if package not in published:
+        refuse(f"{tag}:{record} does not list {package}")
+    # 3. Nothing that defines the window changed since it was released.
+    series_rel = "patches/series.json"
+    then = json.loads(released(series_rel))
+    now = load(content / series_rel)
+    then_lock = json.loads(released(WINDOW_DEFINITION[0]))
+    groups = window_registration_groups(then_lock, then) | window_registration_groups(load(content / WINDOW_DEFINITION[0]), now)
+    for rel in WINDOW_DEFINITION + tuple("patches/" + safe_rel(g) for g in sorted(groups)):
+        if window_blobs_at(content, commit, rel) != window_blobs_here(content, rel):
+            refuse(f"{rel} changed since {tag}")
+    if [e for e in then if e.get("dir") in groups] != [e for e in now if e.get("dir") in groups]:
+        refuse(f"the series.json entries of {', '.join(sorted(groups))} changed since {tag}")
+    # A patch group registered after `built` for a project the window patches (window/ or Classic-named, as
+    # window_source.check_reused_groups reads them) would be silently left out of the reused build.
+    for record in then_lock.get("projects", ()):
+        family = window_source.PATCH_ROOTS.get(record.get("path"))
+        for entry in now if family else ():
+            found = re.fullmatch(rf"(?:window/)?{re.escape(family)}/(?P<version>{VERSION_PATTERN})", str(entry.get("dir", "")))
+            if entry.get("repo") == record["path"] and found and low < checks.version_key("v" + found["version"]) <= high:
+                refuse(f"patch group {entry['dir']} was registered after {built}")
+    # 4. The newest released window: no release after `built` shipped another one (mirrors check_window_build).
+    lock_blobs = window_blobs_at(content, commit, WINDOW_DEFINITION[0])
+    for later, (key, at) in sorted(tags.items(), key=lambda item: item[1][0]):
+        if not low < key < high:
+            continue
+        if window_blobs_at(content, at, WINDOW_DEFINITION[0]) != lock_blobs:
+            refuse(f"{later} was released with another window source lock: reusing the {built} window would roll the "
+                   "window back")
+        try:
+            rows = window_rows(git(content, "show", f"{at}:patches/BASE.md"))
+        except RuntimeError:
+            rows = []
+        if rows and checks.version_key("v" + rows[0][0]) > low:
+            refuse(f"{later} shipped the window built for {rows[0][0]}: reusing {built} would roll the window back")
+    rows = window_rows((content / "patches/BASE.md").read_text(encoding="utf-8-sig"))
+    if rows and checks.version_key("v" + rows[0][0]) > low:
+        refuse(f"patches/BASE.md records a newer window built for {rows[0][0]}: reusing {built} would roll it back")
+    return {"version": built, "tag": tag, "commit": commit, "package": package, "package_sha256": published[package]}
+
+
+def check_published_window(package, manifest, reuse):
+    """The reused archive is the window the release reuse["tag"] shipped: `package` is the local copy of its
+    published bundle ZIP (the SHA-256 recorded at the tag), whose modavd-manifest.json lists exactly this archive's
+    files and this runtime manifest under sdk/emulator/window/ and names its fishtank.exe as the window."""
+    tag, built = reuse["tag"], reuse["version"]
+    if not package:
+        raise ValueError(f"Independent window built for {built}: reusing it needs the published {reuse['package']} of "
+                         f"{tag} ({WINDOW_REUSE_OPTION}); otherwise {window_rebuild_hint('this release')}")
+    package = Path(package)
+    no_links(package)
+    if package.name != reuse["package"] or not package.is_file():
+        raise ValueError(f"{WINDOW_REUSE_OPTION} must be the published {reuse['package']} of {tag}, not {package}")
+    raw = Path(manifest).read_bytes()
+    descriptor = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=checks.strict_json_pairs)
+    expected = {checks.WINDOW_PREFIX + name: record for name, record in descriptor["files"].items()}
+    expected[checks.WINDOW_PREFIX + checks.WINDOW_DESCRIPTOR] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+    with package.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != reuse["package_sha256"]:
+            raise ValueError(f"{package.name}: SHA-256 differs from release/{built}.SHA256SUMS.txt at {tag}: "
+                             f"not the published bundle; {window_rebuild_hint('this release')}")
+        stream.seek(0)
+        try:
+            with zipfile.ZipFile(stream) as z:
+                shipped = json.loads(z.read(MANIFEST).decode("utf-8-sig"), object_pairs_hook=checks.strict_json_pairs)
+                files = shipped.get("files") if isinstance(shipped, dict) else None
+                window = ({n: r for n, r in files.items() if n.lower().startswith(checks.WINDOW_PREFIX)}
+                          if isinstance(files, dict) else None)
+                member = z.read(checks.WINDOW_PREFIX + checks.WINDOW_DESCRIPTOR)
+        except (KeyError, zipfile.BadZipFile, UnicodeError, ValueError) as exc:
+            raise ValueError(f"{package.name} of {tag} has no readable {MANIFEST} and window runtime manifest: "
+                             f"{window_rebuild_hint('this release')}") from exc
+    if (not isinstance(shipped, dict) or shipped.get("version") != tag or window != expected or member != raw
+            or shipped.get("window") != {"file": checks.WINDOW_PATH, **descriptor["files"][WINDOW_PROGRAM]}):
+        raise ValueError(f"Independent window archive is not the window {tag} published in {package.name}: "
+                         f"{window_rebuild_hint('this release')}")
+
+
+def check_window_reuse_request(built, version, published, require_rebuilt):
+    """Before any registration: a window built for another release than `version` ships only as an explicit,
+    verified reuse of an earlier published one."""
+    if checks.version_key("v" + built) > checks.version_key("v" + version):
+        raise ValueError(f"Independent window archive was built for {built}, newer than this package's {version}: "
+                         "a window cannot be built for a later release than the one shipping it")
+    if require_rebuilt:
+        raise ValueError(f"--require-rebuilt-engine: the independent window was built for {built}, not rebuilt for "
+                         f"{version}; {window_rebuild_hint(version)}")
+    if not published:
+        raise ValueError(f"Independent window archive was built for {built}, not {version}: {window_rebuild_hint(version)}; "
+                         f"or, to ship the released {built} window unchanged, pass its published "
+                         f"{package_name(built)}.zip as {WINDOW_REUSE_OPTION}")
+
+
+def window_registration(baseline, version, source, *, built=None):
+    """Verify the claimed release and checkout before trusting the official Qt baseline. With `built` (an earlier
+    release the window archive was built for), the registration is that release's, verified as reused."""
     # The patch groups and window manifest belong to the same content checkout.
     patches = WINDOW_MANIFEST.parents[1] / "patches"
     base = patches / "BASE.md"
+    reuse = None
+    if built is not None and built != version:
+        reuse = window_reuse_registration(WINDOW_MANIFEST.parents[1], built, version)
+        version = built
     lock, records = window_source.read_lock(WINDOW_SOURCE_LOCK.read_bytes(), WINDOW_MANIFEST.read_bytes(),
                                            version, base.read_text(encoding="utf-8"))
     series = load(patches / "series.json")
@@ -2749,13 +2946,28 @@ def window_registration(baseline, version, source):
             raise ValueError(f"Independent window Qt source is missing or differs from the registered hash: {name}")
         qt[name] = want
     window_source.verify_objects(source, lock, records)
-    return {"lock": lock, "qt_6_5_3": qt}
+    result = {"lock": lock, "qt_6_5_3": qt}
+    if reuse:
+        result["reuse"] = reuse
+    return result
 
 
-def verified_window_registration(baseline, pair, version, source, *, output=None):
-    window_source.check_output_inputs(output, *pair, source)
-    registration = window_registration(baseline, version, source)
-    checked_window_archive(*pair, version, registration=registration)
+def verified_window_registration(baseline, pair, version, source, *, output=None, published=None, require_rebuilt=False):
+    """The registration of the window archive `pair` for package `version`. An archive built for an earlier release
+    is accepted only as an explicit reuse (`published`: the local copy of that release's bundle ZIP)."""
+    window_source.check_output_inputs(output, *pair, source, published)
+    built = window_archive_version(pair[1])
+    reused = (isinstance(version, str) and re.fullmatch(VERSION_PATTERN, version) is not None
+              and built is not None and built != version)
+    if reused:
+        check_window_reuse_request(built, version, published, require_rebuilt)
+    elif published:
+        raise ValueError(f"{WINDOW_REUSE_OPTION} is only for a window built for an earlier release; this archive was "
+                         f"built for {built or version}")
+    registration = window_registration(baseline, version, source, built=built if reused else None)
+    checked_window_archive(*pair, built if reused else version, registration=registration)
+    if reused:
+        check_published_window(published, pair[1], registration["reuse"])
     return registration
 
 
@@ -2763,7 +2975,9 @@ def window_source_check(args):
     if not args.window_archive or not args.window_manifest:
         raise ValueError("--window-archive and --window-manifest go together")
     verified_window_registration(args.baseline, (args.window_archive, args.window_manifest), args.version,
-                                 args.window_source, output=args.output)
+                                 args.window_source, output=args.output,
+                                 published=getattr(args, "window_reuse_package", None),
+                                 require_rebuilt=getattr(args, "require_rebuilt_engine", False))
     print("registered")
 
 
@@ -2865,9 +3079,15 @@ def place_window_archive(archive, manifest, version, emulator, *, registration):
     with tempfile.TemporaryDirectory(prefix=".window-stage-", dir=emulator) as tmp:
         stage = Path(tmp) / "window"
         stage.mkdir()
-        info = checked_window_archive(archive, manifest, version, stage, registration=registration)
+        window, runtime = checked_window_archive(archive, manifest, window_built_version(registration, version), stage,
+                                                 registration=registration)
         stage.rename(target)
-    return info
+    if reuse := registration.get("reuse"):
+        # The package manifest says which published release this unchanged window comes from (checks.py).
+        window = {**window, "reuse": dict(reuse)}
+        print(f"Independent window: reused unchanged from {reuse['tag']} (built for {reuse['version']}; "
+              f"{reuse['package']} SHA-256 {reuse['package_sha256']})")
+    return window, runtime
 
 
 def standalone_window_notices(dest):
@@ -3014,7 +3234,8 @@ def next_only_source_registration(args, version=None):
         raise ValueError("--next-only needs the retained independent window checkout (--window-source)")
     required = ("next_shared_runtime", "next_shared_sources", "next_engine",
                 "next_engine_manifest", "window_archive", "window_manifest")
-    for key in required:
+    optional = ("window_reuse_package",) if getattr(args, "window_reuse_package", None) else ()
+    for key in required + optional:
         value = getattr(args, key, None)
         if not value or not Path(value).is_file():
             raise ValueError(f"--next-only needs an existing --{key.replace('_', '-')}")
@@ -3022,7 +3243,9 @@ def next_only_source_registration(args, version=None):
         if getattr(args, "output", None) and inside(value, [args.output]):
             raise ValueError(f"--{key.replace('_', '-')} must be outside the output directory")
     return verified_window_registration(args.baseline, (args.window_archive, args.window_manifest),
-                                        version or explicit_version, source, output=getattr(args, "output", None))
+                                        version or explicit_version, source, output=getattr(args, "output", None),
+                                        published=getattr(args, "window_reuse_package", None),
+                                        require_rebuilt=getattr(args, "require_rebuilt_engine", False))
 
 
 def next_only_input_check(args):
@@ -3323,7 +3546,9 @@ def assemble(args):
     else:
         window_input = standalone_window_args(args, data)
         registration = (verified_window_registration(args.baseline, window_input, version,
-                                                     getattr(args, "window_source", None), output=out)
+                                                     getattr(args, "window_source", None), output=out,
+                                                     published=getattr(args, "window_reuse_package", None),
+                                                     require_rebuilt=getattr(args, "require_rebuilt_engine", False))
                         if window_input else None)
         if registration is not None:
             require_window_manager(own)
@@ -4559,7 +4784,8 @@ def registered_incoming_groups(snapshot, repo, next_only):
             selected.update(g["dir"] for g in series)
     if next_only or window is not None:
         lock = window["lock"]
-        version = snapshot["version"]
+        # A reused window keeps the registration (lock and groups) of the release it was built for.
+        version = window_built_version(window, snapshot["version"])
         window_source.check_version(lock, version)
         projects = [p for p in lock["projects"] if p["path"] in window_source.PATCH_ROOTS]
         if (len(projects) != len(window_source.PATCH_ROOTS)
@@ -4767,7 +4993,9 @@ def next_only_incoming_plan(args):
     engine = next_engine_info(args.next_engine, args.next_engine_manifest, args.version, repo / "patches/series.json",
                               repository=repo, require_rebuilt=getattr(args, "require_rebuilt_engine", False))
     window = verified_window_registration(args.baseline, (args.window_archive, args.window_manifest),
-                                          args.version, args.window_source)
+                                          args.version, args.window_source,
+                                          published=getattr(args, "window_reuse_package", None),
+                                          require_rebuilt=getattr(args, "require_rebuilt_engine", False))
     snapshot = {"next_only": True, "engine_next": engine, "version": args.version, "window_sources": window}
     exported, classic = incoming_groups(snapshot, repo, True)
     planned, _ = incoming_plan(repo, exported, classic, set(args.keep_incoming or []), snapshot)
@@ -4866,7 +5094,8 @@ def copy_next_shared_sources(archive, dest):
 def next_only_sources(out, dest, data, args):
     registration = data.get("window_sources")
     if not registration or window_registration(
-            args.baseline, data["version"], getattr(args, "window_source", None)) != registration:
+            args.baseline, data["version"], getattr(args, "window_source", None),
+            built=window_built_version(registration, None)) != registration:
         raise ValueError("Independent window source registration is absent or changed; cannot bundle Next-only sources")
     disk_budget(dest, args.min_free_gb)
     summary = copy_next_shared_sources(args.next_shared_sources, dest)
@@ -4906,7 +5135,8 @@ def sources(args):
     baseline = Path(args.baseline)
     runtime, window = data.get("window_runtime"), data.get("window_sources")
     if bool(runtime) != bool(window) or (window and window != window_registration(
-            baseline, data["version"], getattr(args, "window_source", None))):
+            baseline, data["version"], getattr(args, "window_source", None),
+            built=window_built_version(window, None))):
         raise ValueError("Independent window source registration differs from the assembled package")
     dest = out / "source"
     dest.mkdir()
@@ -5036,8 +5266,14 @@ def window_sources_text(window):
     replay = "\n".join(replay_line(p) for p in lock["projects"] if "patch_group" in p)
     count = len(lock["projects"])
     qt = "\n".join(f"  {digest}  {name}" for name, digest in window["qt_6_5_3"].items())
+    reuse = window.get("reuse")
+    reused = (f"  Reused unchanged from ModAVD {reuse['tag']} (tag commit {reuse['commit']}): the window built for "
+              f"{reuse['version']}, byte-identical to the one in its published {reuse['package']} (SHA-256 "
+              f"{reuse['package_sha256']}). Its sources below are the ones published with {reuse['tag']}; "
+              "this release adds no window source branch, tag or patch group.\n") if reuse else ""
     return ("\n独立窗口 / Independent Fishtank window (sdk/emulator/window/)\n"
             f"  Release lock: {lock['release_version']}; window-source-lock.json lists {count} public project URLs and commits.\n"
+            f"{reused}"
             f"  ModAVD public manifests/window.xml @ {lock['manifest_commit']}; SHA-256 {lock['manifest_sha256']} (LF).\n"
             "  Patched public sources (patches and original licences: patches/BASE.md in the ModAVD repository):\n"
             f"{replay}\n"
@@ -5728,6 +5964,7 @@ def main():
     for name in ("history", "components-dir", "component-cache", "resolved-components", "build", "sdk", "snapshot", "baseline", "package", "output",
                  "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache", "next-engine",
                  "next-engine-manifest", "kernelsu-next-dir", "window-archive", "window-manifest", "window-source",
+                 "window-reuse-package",
                  "next-shared-runtime", "next-shared-sources", "min-automas", "min-updater", "base-snapshot",
                  "fishtank", "compare"):
         parser.add_argument("--" + name)

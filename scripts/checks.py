@@ -430,6 +430,25 @@ def check_window_descriptor(data, version):
     return files
 
 
+WINDOW_REUSE_FIELDS = frozenset({"version", "tag", "commit", "package", "package_sha256"})
+
+
+def window_reuse_version(reuse, data):
+    """The version an explicitly reused independent window was built for: an earlier published release whose
+    bundle (package, package_sha256 recorded at tag) shipped exactly these window files."""
+    version = reuse.get("version") if isinstance(reuse, dict) else None
+    if (not isinstance(reuse, dict) or set(reuse) != WINDOW_REUSE_FIELDS or not isinstance(version, str)
+            or not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version)
+            or reuse["tag"] != "v" + version
+            or not isinstance(reuse["commit"], str) or not re.fullmatch(r"[0-9a-f]{40}", reuse["commit"])
+            or reuse["package"] != f"ModAVD-{version}-{data['platform']}.zip"
+            or not isinstance(reuse["package_sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", reuse["package_sha256"])):
+        raise ValueError("Window reuse marker needs the published version, tag, commit, package and package SHA-256")
+    if version_key("v" + version) >= version_key(data["version"]):
+        raise ValueError("A reused window must have been built for an earlier release than the package")
+    return version
+
+
 def check_standalone_window(tree, data, files):
     window = data.get("window") or {}
     standalone = {name: record for name, record in files.items() if name.lower().startswith(WINDOW_PREFIX)}
@@ -439,15 +458,18 @@ def check_standalone_window(tree, data, files):
         raise ValueError("Independent window needs explicit Windows manifest and Next engine")
     if any(n.lower() == "sdk/emulator/fishtank.exe" for n in files):
         raise ValueError("Independent window cannot coexist with the old window EXE")
+    built = data["version"].removeprefix("v")
+    if "reuse" in window:
+        built = window_reuse_version(window["reuse"], data)
     entry = standalone.get(WINDOW_PREFIX + "fishtank.exe")
-    if not entry or window != {"file": WINDOW_PATH, **entry}:
+    if not entry or {k: v for k, v in window.items() if k != "reuse"} != {"file": WINDOW_PATH, **entry}:
         raise ValueError("Window file/size/SHA must identify the independent EXE")
     manifest = WINDOW_PREFIX + WINDOW_DESCRIPTOR
     path = tree / manifest
     if manifest not in standalone:
         raise ValueError("Missing embedded standalone window manifest")
     descriptor = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=strict_json_pairs)
-    expected = check_window_descriptor(descriptor, data["version"].removeprefix("v"))
+    expected = check_window_descriptor(descriptor, built)
     if standalone != {**{WINDOW_PREFIX + n: r for n, r in expected.items()}, manifest: standalone[manifest]}:
         raise ValueError("Independent window package contents differ from its verified runtime manifest")
     for name in expected:

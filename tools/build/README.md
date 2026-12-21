@@ -209,4 +209,8 @@ python -I tools/build/package-window.py --source <精简根> --install <精简�
 2. 在 `patches/series.json`、`patches/BASE.md` 和补丁目录登记 `window/qemu/<版本>`；本版改动过的 gfxstream、Crashpad 分别登记 `window/gfxstream/<版本>`、`window/crashpad/<版本>`。
 3. 更新 `window-source-lock.json` 的 `release_version`、各项目的 `commit`、`tree`、`patch_group`，以及确有变化时的公开 `manifest_commit`、`manifest_sha256` 和 `qemu_copying_sha256`。若 gfxstream 或 Crashpad 本版无新补丁，保留以前已登记的组和树，显式填写 `"reuse": {"from_release": "0.53.0", "no_new_patches": true}`（版本填实际沿用值）。工具核来源版本比本版早、补丁组属于该版本、登记树等于锁定提交的树。同仓库从来源版本之后到本版有新组，就不能标记沿用。
 4. 按锁重新检出一个精简树，以 `repo init -m manifests/window.xml` 选清单，确保本机有全部锁定的 Git 对象。不要复用带 `local_manifests` 的 AOSP 工作树或旧 `objs`。用这次检出重新编，再用 `package-window.py --source <精简根> --version <版本>` 及上述其余参数出归档。遇到缺对象按提示重取明确的锁定提交，不另选修订、不关闭检查。
-5. 发版同时带本版归档和清单、明确的 `-Version` 及指向这次保留检出的 `-WindowSource`。不可复用旧版归档或只改标签。
+5. 发版同时带本版归档和清单、明确的 `-Version` 及指向这次保留检出的 `-WindowSource`。不可给旧版归档只改标签；原样沿用见下一节。
+
+### 沿用已发布的窗口（不换锁）
+
+窗口没有任何改动时，可以不重编、不换锁，把版本 W 已发布的窗口原样放进更新的版本 V：给发版链或 `release.ps1` 同一份 W 的归档、清单和 `-WindowSource`，再加 `-WindowReusePackage <本机的 ModAVD-W-win-x64.zip>`（W 正式发布的整包）。工具核对：归档是为比 V 早的 W 编的；`vW` 是已发布的 tag，这个 ZIP 的 SHA-256 等于该 tag 下 `release/W.SHA256SUMS.txt` 记的值，ZIP 里 `modavd-manifest.json` 的窗口项和 `sdk/emulator/window/` 各文件与这份归档逐个一致；`window-source-lock.json`（`release_version` 仍是 W）、`manifests/window.xml`、`window-runtime-files.txt`、全部 `window/` 补丁组和锁里点名的补丁组（含 `series.json` 条目）与 `vW` 完全相同；W 之后、V 之前发布的版本没有换过窗口锁，`BASE.md` 也没有更新的窗口行。任何一条不满足，或者给了 `-RequireRebuiltEngine`，都要按上一节换锁重编。沿用不新增补丁组、`BASE.md` 行、窗口源码分支或 tag；整包 `modavd-manifest.json` 的 `window` 项多一个 `reuse` 标记，源码包 `SOURCES.txt` 写明窗口沿用自 `vW`。

@@ -57,6 +57,9 @@ param(
     # patch is not rebuilt this time); they stay in incoming/ for the next rebuild
     [string[]]$KeepIncoming = @(),
     [string]$WindowArchive, [string]$WindowManifest, [string]$WindowSource,
+    # the published ModAVD-<W>-win-x64.zip of release W: ships the window archive built for that earlier release
+    # unchanged (verified reuse, release_tools.py --window-reuse-package); never for a window rebuilt for -Version
+    [string]$WindowReusePackage,
     [string]$NextSharedRuntime, [string]$NextSharedSources
 )
 $ErrorActionPreference = 'Stop'
@@ -92,6 +95,8 @@ function Confirm-WindowRegistration([string]$ContentRoot) {
             '--next-shared-runtime', $NextSharedRuntime, '--next-shared-sources', $NextSharedSources)
     }
     if ($WindowBaseline) { $sourceArgs += @('--baseline', $WindowBaseline) }
+    if ($WindowReusePackage) { $sourceArgs += @('--window-reuse-package', $WindowReusePackage) }
+    if ($RequireRebuiltEngine) { $sourceArgs += '--require-rebuilt-engine' }
     $sourceArgs += @('--repository', $ContentRoot, '--output', $Output)
     $registration = (& $Python -B -I -X utf8 $Tool @sourceArgs 2>&1) -join [Environment]::NewLine
     if ($LASTEXITCODE -or $registration.Trim() -cne $expected) {
@@ -131,13 +136,16 @@ if ($NextOnly) {
 } elseif ($NextSharedRuntime -or $NextSharedSources) {
     Stop-Chain '-NextSharedRuntime, -NextSharedSources require -NextOnly'
 } elseif ($PSBoundParameters.ContainsKey('WindowArchive') -or $PSBoundParameters.ContainsKey('WindowManifest') -or
-    $PSBoundParameters.ContainsKey('WindowSource')) {
+    $PSBoundParameters.ContainsKey('WindowSource') -or $PSBoundParameters.ContainsKey('WindowReusePackage')) {
     try { $Python = Resolve-ReleasePython $Python }
     catch { Stop-Chain $_.Exception.Message }
     if (-not $WindowArchive -or -not $WindowManifest) { Stop-Chain '-WindowArchive and -WindowManifest go together' }
     if (-not $Version -or -not $WindowSource) { Stop-Chain 'Independent window requires explicit -Version and -WindowSource; see tools/build/README.en.md#rotating-the-lock-for-a-new-release' }
     try { $WindowBaseline = Use-Local Baseline $null '-Baseline' -Optional }
     catch { Stop-Chain $_.Exception.Message }
+}
+if ($WindowReusePackage -and -not (Test-Path -LiteralPath $WindowReusePackage -PathType Leaf)) {
+    Stop-Chain "-WindowReusePackage does not exist: $WindowReusePackage (the published ModAVD-<version>-win-x64.zip of the release the window was built for)"
 }
 
 # ---- 参数和本机配置
@@ -213,6 +221,12 @@ function Get-ReleaseRoute {
         if ($unchanged -and -not $NextOnly) {
             $buildInfo = Get-Content -Raw -LiteralPath (Join-Path $Sdk 'build-info.json') | ConvertFrom-Json
             if ($buildInfo.window_build.version -ceq $Version) { $unchanged = $false }
+        }
+        # An independent window built for this version is new content (its lock rotates too); one reused from an
+        # earlier release (-WindowReusePackage) is not.
+        if ($unchanged -and $WindowArchive -and $WindowManifest) {
+            $windowBuilt = (Get-Content -Raw -LiteralPath $WindowManifest -Encoding utf8 | ConvertFrom-Json).version
+            if ($windowBuilt -ceq $Version) { $unchanged = $false }
         }
     }
     @{ Head = $head; Attachments = $unchanged }
@@ -615,6 +629,8 @@ function Get-PackageFingerprint {
     if ($WindowArchive) {
         $in['file:WindowArchive'] = Sha $WindowArchive
         $in['file:WindowManifest'] = Sha $WindowManifest
+        # Only a reused window has this key, so a rebuilt window's fingerprint stays as before.
+        if ($WindowReusePackage) { $in['file:WindowReusePackage'] = Sha $WindowReusePackage }
         foreach ($p in 'tools/build/window-source-lock.json', 'tools/build/window-runtime-files.txt',
             'manifests/window.xml', 'patches/series.json', 'patches/BASE.md') {
             $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim()
@@ -801,6 +817,7 @@ function Invoke-Package {
     if ($NextEngine -and $NextEngineManifest) { $a += @('-NextEngine', $NextEngine, '-NextEngineManifest', $NextEngineManifest) }
     if ($WindowArchive) { $a += @('-WindowArchive', $WindowArchive, '-WindowManifest', $WindowManifest,
         '-WindowSource', $WindowSource) }
+    if ($WindowReusePackage) { $a += @('-WindowReusePackage', $WindowReusePackage) }
     if ($KernelsuNextDir) { $a += @('-KernelsuNextDir', $KernelsuNextDir) }
     if ($NoNextBridge) { $a += '-NoNextBridge' }
     if (Test-Path -LiteralPath $Output) { $a += '-Force' }
@@ -1305,6 +1322,8 @@ function Resolve-NextOnlyIncomingHolds([string[]]$Explicit) {
         '--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest,
         '--window-archive', $WindowArchive, '--window-manifest', $WindowManifest, '--window-source', $WindowSource,
         '--baseline', $WindowBaseline)
+    if ($WindowReusePackage) { $a += @('--window-reuse-package', $WindowReusePackage) }
+    if ($RequireRebuiltEngine) { $a += '--require-rebuilt-engine' }
     $a += @($Explicit | ForEach-Object { "--keep-incoming=$_" })
     # The plan is machine-readable stdout. Let Python's stderr reach the console separately.
     $a += @('--history', $History)
@@ -1746,9 +1765,10 @@ try {
         if ($pair[1] -and -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { Stop-Chain "$($pair[0]) 指的文件不存在：$($pair[1])" }
     }
     if ([bool]$WindowArchive -ne [bool]$WindowManifest) { Stop-Chain '-WindowArchive and -WindowManifest go together' }
+    if ($WindowReusePackage -and -not $WindowArchive) { Stop-Chain '-WindowReusePackage only goes with -WindowArchive and -WindowManifest' }
     if ($WindowArchive) {
         if (-not $NextEngine) { Stop-Chain '-WindowArchive requires -NextEngine and -NextEngineManifest' }
-        try { Assert-WindowOutputInputs $Output $WindowArchive $WindowManifest $WindowSource }
+        try { Assert-WindowOutputInputs $Output $WindowArchive $WindowManifest $WindowSource $WindowReusePackage }
         catch { Stop-Chain $_.Exception.Message }
         foreach ($path in @($WindowArchive, $WindowManifest)) {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Stop-Chain "Window input does not exist: $path" }
@@ -1786,6 +1806,10 @@ try {
     if ($WindowArchive) {
         $verifiedWindowHead = Confirm-WindowReleaseWorktree
         Ok "独立窗口锁已用实际发版 worktree 核验（$($verifiedWindowHead.Substring(0,12))）"
+        if ($WindowReusePackage) {
+            $windowBuilt = (Get-Content -Raw -LiteralPath $WindowManifest -Encoding utf8 | ConvertFrom-Json).version
+            Ok "独立窗口沿用已发布的 v$windowBuilt 成品（和 $(Split-Path $WindowReusePackage -Leaf) 里的逐文件一致），不建窗口源码分支、标签 / the window is reused unchanged from v$windowBuilt"
+        }
     }
     # 上一版有没有带过新引擎：决定 QEMU 11 的清单是第一次发还是接着上一版的分支（只在带新引擎时才看）
     $FirstNext = $true
