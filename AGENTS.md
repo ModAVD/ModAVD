@@ -33,6 +33,7 @@
 - 改了 `tools/pubrel/` 或 `scripts/`：`python -I tools/pubrel/test_release.py --work <全新临时目录>`。
 - 改了 `bridge/`：编译通过不等于测过，按 `bridge/README.md` 在测试实例上跑原生测试，再在装了桥的实例上实跑游戏。
 - PR 里写明实际运行过的检查、条件和结果，以及已知限制；没测的照实写没测。
+- 在 PR 正文里按任务写明你和其他 AI 实际用的模型名称、版本和推理强度。按[最低推理强度和填写示例](https://modavd.github.io/develop/ai#ai-pr)填写，查不到的值不要猜。
 - 对应的 issue 在 PR 正文里单独写一行 `Refs ModAVD/ModAVD#<编号>`，不写 `Fixes`、`Closes`：issue 在带着这个修复的版本发布时才关。PR 怎么审、怎么合见 CONTRIBUTING.md。
 
 ## 开模拟器的时候
