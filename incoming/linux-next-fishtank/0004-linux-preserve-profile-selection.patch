@@ -1,0 +1,243 @@
+From 6675de743eb584c3c3b6ea326e00bd1662a0e800 Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:17:51 +0800
+Subject: [PATCH] =?UTF-8?q?linux:=20=E6=99=AE=E9=80=9A=E4=BF=9D=E5=AD=98?=
+ =?UTF-8?q?=E5=8F=AA=E6=9B=B4=E6=96=B0=E9=94=AE=E4=BD=8D=EF=BC=8C=E4=BF=9D?=
+ =?UTF-8?q?=E7=95=99=E5=AE=9E=E4=BE=8B=E5=B7=B2=E9=80=89=E6=96=B9=E6=A1=88?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+保存和保存并继续沿用已有的选择，显式保存并启用才切换方案。编辑时保留当前应用的光标，暂停时仍写回原始选择。
+---
+ .../fishtank/linux/modavd-keymap-editor.cpp   | 56 ++++++++-----------
+ .../apps/fishtank/linux/profile-selection.h   | 55 ++++++++++++++++++
+ 2 files changed, 79 insertions(+), 32 deletions(-)
+ create mode 100644 android/android-ui/apps/fishtank/linux/profile-selection.h
+
+diff --git a/android/android-ui/apps/fishtank/linux/modavd-keymap-editor.cpp b/android/android-ui/apps/fishtank/linux/modavd-keymap-editor.cpp
+index 64bb9f5669..a6425c72be 100644
+--- a/android/android-ui/apps/fishtank/linux/modavd-keymap-editor.cpp
++++ b/android/android-ui/apps/fishtank/linux/modavd-keymap-editor.cpp
+@@ -57,6 +57,7 @@
+ #include "keymap-style.h"
+ #include "android/skin/qt/lean-title-bar.h"
+ #include "mapped-display.h"
++#include "profile-selection.h"
+ #include "modavd-keymap-capture.h"
+ #include "android/skin/qt/modavd-keymap-save.h"
+ #include "android/skin/qt/modavd-keymap.h"
+@@ -525,7 +526,8 @@ class KeymapEditor : public QWidget {
+     void updateSteps(QJsonArray steps, int selected);
+     void changeParameter(int value);
+     void proceed(const std::function<void()>& next);
+-    void save(bool enable, const std::function<void(bool)>& next = {});
++    using SaveAction = modavd::keymap::SaveAction;
++    void save(SaveAction action, const std::function<void(bool)>& next = {});
+     void saveCopy(const std::function<void()>& next = {});
+     void pause();
+ 
+@@ -540,7 +542,8 @@ class KeymapEditor : public QWidget {
+     bool mOpened = false;
+     bool mOnLeft = false;
+     QString mPackage;
+-    QJsonObject mSaved;
++    QJsonObject mSaved;          // Full manager document, including the global choice.
++    QJsonObject mEditorBaseline; // Clean draft scoped to the package pinned on open.
+     QJsonObject mDraft;
+     QString mSelection;
+     QString mPlacing;
+@@ -842,10 +845,10 @@ KeymapEditor::KeymapEditor(MappedDisplay* window)
+     mCancel = button(finishing, ui("Cancel", "取消"), [this] { reject(); });
+     finishing->addStretch();
+     mSave = button(finishing, ui("Save", "保存"),
+-                   [this] { save(mSaved.value("enabled").toBool()); });
++                   [this] { save(SaveAction::Save); });
+     mCopy = button(finishing, ui("Save a copy…", "另存副本…"), [this] { saveCopy(); });
+     mEnable = button(finishing, ui("Save and enable", "保存并启用"), [this] {
+-        save(true, [this](bool applied) {
++        save(SaveAction::SaveAndEnable, [this](bool applied) {
+             if (applied) {
+                 closeToGuest();
+             }
+@@ -946,22 +949,12 @@ void KeymapEditor::reloadDraft() {
+     mLoadError.clear();
+     mSaved = modavd::keymap::loadDocument(&mLoadError);
+     mNotice->clear();
+-    // Never silently edit another app's profile. Pin the package until the editor closes.
+-    if (!mSaved.isEmpty()) {
+-        QStringList matches;
+-        for (const auto entry : mSaved.value("profiles").toArray()) {
+-            const auto p = entry.toObject();
+-            if (p.value("application").toObject().value("packageName") == mPackage)
+-                matches.append(p.value("id").toString());
+-        }
+-        if (!matches.contains(mSaved.value("activeProfileId").toString()))
+-            mSaved.insert("activeProfileId", matches.size() == 1 ? matches.first() : QString());
+-    }
++    mEditorBaseline = modavd::keymap::editorDraft(mSaved, mPackage);
+     mUndo.clear();
+     mSelection.clear();
+-    applyDraft(mSaved);
++    applyDraft(mEditorBaseline);
+     if (!mSaved.isEmpty() && !mProfiles->count() && !mWindow->keymapGuestSize().isEmpty()) {
+-        auto doc = mSaved;
++        auto doc = mEditorBaseline;
+         auto profiles = doc.value("profiles").toArray();
+         const auto id = freshId();
+         profiles.append(QJsonObject{{"id",id},{"name",mPackage.right(128)},
+@@ -1086,7 +1079,7 @@ void KeymapEditor::refresh() {
+     mOpacity->setValue(qRound(mDraft.value("hintOpacity").toDouble(0.75) * 100));
+     mOpacity->setEnabled(mHints->isChecked());
+     mPercent->setText(QString::number(mOpacity->value()) + "%");
+-    mSave->setEnabled(!mBusy && valid && mDraft != mSaved);
++    mSave->setEnabled(!mBusy && valid && mDraft != mEditorBaseline);
+     mEnable->setEnabled(!mBusy && hasProfile && compatible);
+     mCopy->setEnabled(!mBusy && valid);
+     mPause->setText(ui("Pause all apps", "暂停全部应用"));
+@@ -1751,7 +1744,7 @@ void KeymapEditor::proceed(const std::function<void()>& next) {
+     if (mBusy) {
+         return;
+     }
+-    if (mDraft == mSaved) {
++    if (mDraft == mEditorBaseline) {
+         next();
+         return;
+     }
+@@ -1771,16 +1764,16 @@ void KeymapEditor::proceed(const std::function<void()>& next) {
+         if (modavd::keymap::isStandaloneSnapshot()) {
+             saveCopy(next);
+         } else {
+-            save(mSaved.value("enabled").toBool(), [next](bool) { next(); });
++            save(SaveAction::Save, [next](bool) { next(); });
+         }
+     } else if (box.clickedButton() == discard) {
+         mUndo.clear();
+-        applyDraft(mSaved);
++        applyDraft(mEditorBaseline);
+         next();
+     }
+ }
+ 
+-void KeymapEditor::save(bool enable, const std::function<void(bool)>& next) {
++void KeymapEditor::save(SaveAction action, const std::function<void(bool)>& next) {
+     if (mBusy || mDraft.isEmpty()) {
+         return;
+     }
+@@ -1810,13 +1803,8 @@ void KeymapEditor::save(bool enable, const std::function<void(bool)>& next) {
+             return;
+         }
+     }
+-    auto document = mDraft;
+-    const bool enablesMapping = enable && !profile.isEmpty();
+-    if (profile.isEmpty() && !document.value("profiles").toArray().isEmpty()) {
+-        auto other = document.value("profiles").toArray().first().toObject();
+-        document.insert("activeProfileId",other.value("id"));
+-    }
+-    document.insert("enabled", enable && !document.value("activeProfileId").toString().isEmpty());
++    const auto document = modavd::keymap::saveRequest(mDraft, mSaved, action);
++    const bool enablesMapping = action == SaveAction::SaveAndEnable && !profile.isEmpty();
+     mBusy = true;
+     mNotice->setText(ui("Saving…", "正在保存…"));
+     refresh();
+@@ -1839,10 +1827,11 @@ void KeymapEditor::save(bool enable, const std::function<void(bool)>& next) {
+                 reloaded &&
+                 (!enablesMapping || viewportMatches(mWindow, selectedProfile(saved)));
+             mCopy->hide();
+-            if (selectedProfile(mDraft).isEmpty()) saved.insert("activeProfileId",QString());
+             mSaved = std::move(saved);
++            mEditorBaseline = modavd::keymap::editorDraft(
++                    mSaved, mPackage, mDraft.value("activeProfileId").toString());
+             mUndo.clear();
+-            applyDraft(mSaved);
++            applyDraft(mEditorBaseline);
+             mNotice->setText(applied ? ui("Saved.", "已保存。")
+                                      : ui("Saved. The mapping has not been applied.",
+                                           "已保存，映射尚未生效。"));
+@@ -1875,6 +1864,7 @@ void KeymapEditor::saveCopy(const std::function<void()>& next) {
+         mBusy = false;
+         if (error.isEmpty() && modavd::keymap::isStandaloneSnapshot()) {
+             mSaved = mDraft;
++            mEditorBaseline = mDraft;
+         }
+         refresh();
+         mNotice->setText(error.isEmpty() ? ui("Saved a copy to %1", "副本已保存到 %1").arg(path)
+@@ -1916,7 +1906,7 @@ void KeymapEditor::pause() {
+         mBusy = false;
+         if (!error.isEmpty()) {
+             refresh();
+-            if (mDraft != mSaved) {
++            if (mDraft != mEditorBaseline) {
+                 mCopy->show();
+             }
+             mNotice->setText(
+@@ -1924,6 +1914,8 @@ void KeymapEditor::pause() {
+             return;
+         }
+         mSaved = std::move(saved);
++        mEditorBaseline = modavd::keymap::editorDraft(
++                mSaved, mPackage, mEditorBaseline.value("activeProfileId").toString());
+         if (mWindow->reloadKeymap() &&
+             mWindow->keymapDocument().value("revision") == mSaved.value("revision")) {
+             mWindow->setKeymapPaused(false);
+diff --git a/android/android-ui/apps/fishtank/linux/profile-selection.h b/android/android-ui/apps/fishtank/linux/profile-selection.h
+new file mode 100644
+index 0000000000..4503fa495a
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/profile-selection.h
+@@ -0,0 +1,55 @@
++// Copyright 2026 3265204
++// SPDX-License-Identifier: AGPL-3.0-or-later
++#pragma once
++
++#include <QJsonArray>
++#include <QJsonObject>
++#include <QString>
++#include <QStringList>
++
++namespace modavd::keymap {
++
++// The document has only one instance-wide selection. Use a local cursor while
++// editing another application's bindings, including after a successful save.
++inline QJsonObject editorDraft(QJsonObject saved, const QString& package,
++                               const QString& preferred = {}) {
++    if (saved.isEmpty()) return {};
++    const auto active = saved.value("activeProfileId").toString();
++    QStringList matches;
++    for (const auto entry : saved.value("profiles").toArray()) {
++        const auto profile = entry.toObject();
++        if (profile.value("application").toObject().value("packageName") == package)
++            matches.append(profile.value("id").toString());
++    }
++    const QString id = matches.contains(preferred) ? preferred :
++                       matches.contains(active) ? active :
++                       matches.size() == 1 ? matches.first() : QString();
++    saved.insert("activeProfileId", id);
++    return saved;
++}
++
++enum class SaveAction { Save, SaveAndEnable };
++
++inline QJsonObject saveRequest(QJsonObject draft, const QJsonObject& saved,
++                               SaveAction action) {
++    const auto profiles = draft.value("profiles").toArray();
++    const auto active = saved.value("activeProfileId").toString();
++    auto selected = draft.value("activeProfileId").toString();
++    const bool activate = action == SaveAction::SaveAndEnable;
++    if (!activate) {
++        for (const auto entry : profiles) {
++            if (entry.toObject().value("id") == active) {
++                selected = active;
++                break;
++            }
++        }
++    }
++    // Deleting the selected profile can leave this app with no profiles.
++    if (selected.isEmpty() && !profiles.isEmpty())
++        selected = profiles.first().toObject().value("id").toString();
++    draft.insert("activeProfileId", selected);
++    draft.insert("enabled", !selected.isEmpty() && (activate || saved.value("enabled").toBool()));
++    return draft;
++}
++
++}  // namespace modavd::keymap

@@ -26,6 +26,12 @@ import zipfile
 from xml.parsers.expat import ExpatError
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "tools/pubrel"))
+import component_pins as pins
+sys.path.insert(0, str(ROOT / "ports/macos"))
+from manager import component as mgr_component
+
 RESERVE = 20 * 1024**3
 MARKER = ".modavd-macos-package.json"
 MANIFEST = "PACKAGE-MANIFEST.json"
@@ -41,10 +47,9 @@ INVENTORY_SCHEMA = 3
 PAYLOAD_FILES = (MARKER, "README.zh-CN.txt", "modavd-manifest.json")
 SIGNATURE_XATTRS = frozenset(("com.apple.cs.CodeDirectory", "com.apple.cs.CodeRequirements",
                              "com.apple.cs.CodeSignature", "com.apple.cs.CodeEntitlements"))
-APK_LOCK_PATH = ROOT / "ports/macos/components.lock.json"
-APK_LOCK = json.loads(APK_LOCK_PATH.read_text())
-IME, LAUNCHER = (APK_LOCK["components"][name] for name in ("ime", "launcher"))
-LIBC = ctypes.CDLL(None, use_errno=True)
+LAUNCHER_LICENSE = "app-list-LICENSE.txt"
+LAUNCHER_LICENSE_SHA256 = "31d2bdde09dfc4b04a16ff211e473c936029c1fd32c550f37e74269a7c91db42"
+LIBC = ctypes.CDLL(None, use_errno=True) if sys.platform in ("darwin", "linux") else None
 if sys.platform == "darwin":
     for name, arguments in (
         ("listxattr", (ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)),
@@ -296,21 +301,55 @@ def properties(path):
     return result
 
 
-def check_apk(path, config, label):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size != config["size"] or digest(path) != config["sha256"]:
-        fail(f"{label} APK differs from fixed size/SHA256: {path}")
+def component_inputs(args):
+    return args.components_dir or args.component_cache or (args.output.parent / "component-cache")
+
+
+def release_records(args):
+    if not hasattr(args, "_release_records"):
+        args._release_records = pins.component_resolution(args, args.version)["components"]
+    return args._release_records
+
+
+def optional_apks(args):
+    names = [name for name in ("ime", "launcher")
+             if getattr(args, f"{name}_apk") or getattr(args, f"include_{name}")]
+    selected = {}
+    args._selected_apk_releases = {}
+    if not names:
+        return selected
+    records = release_records(args)
+    pins.report_overrides({name: records[name] for name in names})
+    for name in names:
+        given = getattr(args, f"{name}_apk")
+        pin = records[name]
+        args._selected_apk_releases[name] = pin
+        filename, path = next(iter(pins.ensure_assets(
+            component_inputs(args),
+            name, pin, offline=bool(args.components_dir),
+        ).items()))
+        if given and (not given.is_file() or digest(given) != digest(path)):
+            fail(f"{name}: supplied APK differs from the selected release attachment")
+        code = pins.apk_manifest_version_code(path)
+        version = pin["tag"].removeprefix("v")
+        if name == "launcher":
+            if code != int(pins.LAUNCHER_ASSET.fullmatch(filename)[1]):
+                fail("Launcher APK versionCode differs from the release filename")
+            check_launcher(path)
+        elif code != pins.apk_code(version):
+            fail("IME APK versionCode differs from the selected tag")
+        selected[name] = (path, {"repo": pin["repo"], "version": version, "version_code": code,
+                                 "files": {"components/" + filename: {
+                                     "size": path.stat().st_size, "sha256": digest(path)}}})
+    return selected
 
 
 def check_launcher(path):
-    check_apk(path, LAUNCHER, "Launcher")
-    for file_key, hash_key in (("licenseFile", "licenseSha256"), ("embeddedLicenseFile", "embeddedLicenseSha256")):
-        if digest(ROOT / "ports/macos/licenses" / LAUNCHER[file_key]) != LAUNCHER[hash_key]:
-            fail("Launcher license differs from the component lock")
+    if digest(ROOT / "ports/macos/licenses" / LAUNCHER_LICENSE) != LAUNCHER_LICENSE_SHA256:
+        fail("Launcher license differs from the reviewed MIT text")
     with zipfile.ZipFile(path) as apk:
         if "classes.dex" not in apk.namelist():
             fail("Launcher APK lacks classes.dex")
-        if hashlib.sha256(apk.read(LAUNCHER["embeddedLicenseMember"])).hexdigest() != LAUNCHER["embeddedLicenseSha256"]:
-            fail("Launcher embedded license differs from its lock")
         for member in apk.infolist():
             if member.filename.startswith("lib/") or member.filename.lower().endswith((".so", ".dll", ".dylib")):
                 fail("Launcher contains unexpected native code")
@@ -434,30 +473,36 @@ def validate_inputs(args):
         receipt = json.loads(args.core_receipt.read_text())
         verify_core_receipt(emulator, receipt, props)
         core["receipt"] = receipt
-    receipt = json.loads((manager / builder.RECEIPT).read_text())
     state = builder.source_state(args.manager_source, args.manager_revision)
-    if (receipt.get("schema") != builder.RECEIPT_SCHEMA or receipt.get("upstream") != builder.UPSTREAM or
-            receipt.get("platform") != PLATFORM or receipt.get("version") != version or
-            type(receipt.get("build")) is not type(build_id) or receipt["build"] != build_id or
-            any(receipt.get(k) != v for k, v in state.items())):
-        fail("Manager receipt differs from the exact source/platform/package identity; rebuild with manager/build.py")
-    builder.validate_guest_receipts(receipt.get("guestPayloads"))
-    binaries = receipt.get("builtBinarySha256", {})
-    if (set(binaries) != {"modavd", "modavd-manager"} or
-            any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in binaries.values())):
-        fail("Manager receipt lacks the built host executable identities")
-    checksums = json.loads((manager / "SHA256SUMS.json").read_text())
-    verify_receipt(manager, {**checksums, "SHA256SUMS.json": digest(manager / "SHA256SUMS.json")})
-    for name in ("tools/modavd", "tools/modavd-manager", "ModAVD.app/Contents/MacOS/ModAVD"):
-        arm64_executable(manager / name)
-    info = plistlib.loads((manager / "ModAVD.app/Contents/Info.plist").read_bytes())
-    if (info.get("CFBundleExecutable") != "ModAVD" or info.get("CFBundleShortVersionString") != state["managerVersion"] or
-            info.get("CFBundleVersion") != version):
-        fail("Manager plist and build receipt disagree")
-    if args.ime_apk:
-        check_apk(args.ime_apk, IME, "IME")
-    if args.launcher_apk:
-        check_launcher(args.launcher_apk)
+    if args.manager_component:
+        pin = args._manager_release
+        if args.manager_revision != pin["commit"]:
+            fail("Manager SDK source commit differs from the frozen Manager release")
+        receipt = mgr_component.verify(manager, pin["tag"], state, builder,
+                                       expected_builder=builder.manager_builder_pin(args.manager_source, pin["commit"]))
+        if receipt["toolchain"] != builder.pinned_go(args.manager_source):
+            fail("Manager component toolchain differs from the frozen source")
+    else:
+        receipt = json.loads((manager / builder.RECEIPT).read_text())
+        if (receipt.get("schema") != builder.RECEIPT_SCHEMA or receipt.get("upstream") != builder.UPSTREAM or
+                receipt.get("platform") != PLATFORM or receipt.get("version") != version or
+                type(receipt.get("build")) is not type(build_id) or receipt["build"] != build_id or
+                any(receipt.get(k) != v for k, v in state.items())):
+            fail("Manager receipt differs from the exact source/platform/package identity; rebuild with manager/build.py")
+        builder.validate_guest_receipts(receipt.get("guestPayloads"))
+        binaries = receipt.get("builtBinarySha256", {})
+        if (set(binaries) != {"modavd", "modavd-manager"} or
+                any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in binaries.values())):
+            fail("Manager receipt lacks the built host executable identities")
+        checksums = json.loads((manager / "SHA256SUMS.json").read_text())
+        verify_receipt(manager, {**checksums, "SHA256SUMS.json": digest(manager / "SHA256SUMS.json")})
+        for name in ("tools/modavd", "tools/modavd-manager", "ModAVD.app/Contents/MacOS/ModAVD"):
+            arm64_executable(manager / name)
+        info = plistlib.loads((manager / "ModAVD.app/Contents/Info.plist").read_bytes())
+        if (info.get("CFBundleExecutable") != "ModAVD" or info.get("CFBundleShortVersionString") != state["managerVersion"] or
+                info.get("CFBundleVersion") != version):
+            fail("Manager plist and build receipt disagree")
+    args._selected_apks = optional_apks(args)
     verify_signatures(emulator, bundle=args.profile == "custom")
     verify_signatures(manager)
     verify_signatures(manager / "ModAVD.app", bundle=True)
@@ -584,6 +629,38 @@ def inventory(root, *, legacy=False, include_components=False):
     return result
 
 
+def verify_component_provenance(root, receipt, identity):
+    # The update/package schemas are unchanged. The component is copied, never retagged or re-signed.
+    component = identity.get("components", {}).get("manager")
+    if not isinstance(component, dict):
+        fail("Package lacks its independently versioned Manager identity")
+    parent = root.resolve(strict=True)
+    def checked(name):
+        p = root / name
+        if p.resolve(strict=True) != parent / name or not p.is_file():
+            fail("Linked or missing Manager provenance: " + name)
+        return p
+    frozen = mgr_component.read_json(checked("provenance/components.json"))["manager"]
+    tag = frozen["tag"]
+    if (frozen["repo"] != "ModAVD/ModAVDManager" or frozen.get("platform") != PLATFORM
+            or frozen.get("asset") != mgr_component.asset_name(tag)
+            or not isinstance(frozen.get("sha256"), str) or not mgr_component.SHA.fullmatch(frozen["sha256"])
+            or component.get("version") != tag[1:] or receipt.get("managerVersion") != tag[1:]
+            or receipt.get("tag") != tag or receipt.get("revision") != frozen["commit"]
+            or any(component.get(k) != frozen[k] for k in ("asset", "sha256", "repo", "commit", "tag"))):
+        fail("Package Manager identity differs from the frozen component")
+    provenance = "provenance/manager/"
+    if mgr_component.read_json(checked(provenance + mgr_component.RECEIPT)) != receipt:
+        fail("Package Manager receipt differs from provenance")
+    checksums = mgr_component.read_json(checked(provenance + mgr_component.CHECKSUMS))
+    if set(checksums) != mgr_component.FILES - {mgr_component.CHECKSUMS}:
+        fail("Package Manager file inventory differs from the frozen payload")
+    for name, value in checksums.items():
+        path = checked(name if name.startswith(("ModAVD.app/", "tools/")) else provenance + name)
+        if digest(path) != value:
+            fail("Copied Manager file differs from its signed component: " + name)
+
+
 def verify(output):
     if output.is_symlink() or (output / MARKER).is_symlink() or not (output / MARKER).is_file():
         fail("Output lacks an owned package marker")
@@ -614,6 +691,9 @@ def verify(output):
     include_components = any(name.startswith("components/") for name in files)
     if inventory(output, legacy=legacy, include_components=include_components) != files:
         fail("Package payload differs from its inventory")
+    manager = manifest.get("manager") or {}
+    if (isinstance(manager, dict) and manager.get("schema") == mgr_component.SCHEMA) or "manager" in (identity.get("components") or {}):
+        verify_component_provenance(output, manager, identity)
     emulator = output / "sdk/emulator"
     verify_signatures(emulator, bundle=manifest.get("profile") == "custom")
     if legacy:
@@ -665,8 +745,9 @@ def stage_sdk(args, temporary, stage, stats):
     env = builder.build_environment()
     env.update(GOTOOLCHAIN="local", GOPROXY="off", GOSUMDB="off")
     version = builder.run(["go", "env", "GOVERSION"], cwd=snapshot, env=env, capture=True).stdout.strip()
-    if version != builder.TOOLCHAIN:
-        fail(f"SDK verification requires {builder.TOOLCHAIN} on PATH, found {version}")
+    expected = builder.pinned_go(snapshot) if args.manager_component else builder.TOOLCHAIN
+    if version != expected:
+        fail(f"SDK verification requires {expected} on PATH, found {version}")
     builder.run(["go", "build", "-trimpath", "-buildvcs=false", "-o", tool, "./internal/tools/macossdk"],
                 cwd=snapshot, env=env)
     catalogue = sdk_tool_result(builder, [tool, "catalogue"])
@@ -694,6 +775,53 @@ def stage_sdk(args, temporary, stage, stats):
 
 
 def assemble(args):
+    if not args.manager_component:
+        return assemble_local(args)
+    if os.path.lexists(args.output):
+        fail("Refusing to overwrite an existing output or installation")
+    # Resolve before looking for a single optional APK. Never substitute a Windows ZIP or another tag.
+    pin = release_records(args)["manager"]
+    if pin["commit"] != args.manager_revision:
+        fail("Manager SDK source commit differs from the frozen Manager release")
+    if not pins.independent_manager(pin["tag"]):
+        fail(f"Mac distribution unavailable for historical Manager {pin['tag']}; use its original schema 3 input")
+    cache = component_inputs(args)
+    for path in (cache, args.manager_source, args.runtime_root, args.emulator):
+        if args.output.is_relative_to(path) or path.is_relative_to(args.output):
+            fail("Output and input paths must not overlap")
+    pins.report_overrides({"manager": pin})
+    try:
+        archive = pins.fetch_manager_platform(cache, pin, PLATFORM, offline=bool(args.components_dir))
+    except FileNotFoundError as error:
+        fail(f"Mac distribution unavailable for {pin['tag']}: {error}")
+    if archive.name != mgr_component.asset_name(pin["tag"]):
+        fail("Incorrect platform-specific Manager attachment")
+    args._manager_release = pin
+    expected = pins.manager_sums(archive.parent / pins.MANAGER_SUMS, pin["tag"]).get(archive.name)
+    if not expected:
+        fail(f"Mac distribution unavailable for {pin['tag']}: checksum list has no {archive.name}")
+    args._manager_artifact = {"asset": archive.name, "sha256": expected}
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    space(args.output.parent, 1 << 30)
+    with tempfile.TemporaryDirectory(prefix=".manager-component-", dir=args.output.parent) as directory:
+        # A concurrent cache refill must not change the bytes between hash verification and extraction.
+        snapshot = Path(directory) / archive.name
+        size, checksum = 0, hashlib.sha256()
+        with archive.open("rb") as src, snapshot.open("xb") as dst:
+            while chunk := src.read(1 << 20):
+                size += len(chunk)
+                if size > 512 << 20:
+                    fail("Manager ZIP exceeds the component size limit")
+                checksum.update(chunk)
+                dst.write(chunk)
+        if checksum.hexdigest() != expected:
+            fail("Manager ZIP changed after release checksum verification")
+        args.manager = Path(directory) / "manager"
+        mgr_component.unpack(snapshot, args.manager)
+        return assemble_local(args)
+
+
+def assemble_local(args):
     output = args.output
     if os.path.lexists(output):
         fail("Refusing to overwrite an existing output or installation")
@@ -715,14 +843,20 @@ def assemble(args):
             copy_tree(source, stage / relative, stats)
         (stage / "components").mkdir()
         extras = [(ROOT / "LICENSE", "licenses/port-LICENSE")]
-        if args.ime_apk or args.launcher_apk:
-            extras.append((APK_LOCK_PATH, "provenance/components.lock.json"))
-        if args.ime_apk:
-            extras.append((args.ime_apk, "components/modavd-ime.apk"))
-        if args.launcher_apk:
-            extras.append((args.launcher_apk, "components/" + LAUNCHER["filename"]))
-            for key in ("licenseFile", "embeddedLicenseFile"):
-                extras.append((ROOT / "ports/macos/licenses" / LAUNCHER[key], "licenses/" + LAUNCHER[key]))
+        apks = args._selected_apks
+        components = {name: record for name, (_, record) in apks.items()}
+        records = dict(args._selected_apk_releases)
+        if args.manager_component:
+            pin = args._manager_release
+            records["manager"] = {**pin, **args._manager_artifact, "platform": PLATFORM}
+            components["manager"] = {"repo": pin["repo"], "commit": pin["commit"], "tag": pin["tag"],
+                                     "version": pin["tag"][1:], **args._manager_artifact}
+        if records:
+            write_json(stage / "provenance/components.json", records)
+        for path, record in apks.values():
+            extras.append((path, next(iter(record["files"]))))
+        if "launcher" in apks:
+            extras.append((ROOT / "ports/macos/licenses" / LAUNCHER_LICENSE, "licenses/" + LAUNCHER_LICENSE))
         for name in ("LICENSE", "NOTICE", "SHA256SUMS.json", ".modavd-manager-build.json"):
             path = args.manager / name
             if path.is_file():
@@ -740,15 +874,18 @@ def assemble(args):
             + ("官方 37.2.13 仅用于机器验收，不是 ModAVD 自编核心，不能当作生产更新包。\n"
                if args.profile == "official-validation" else "自编核心身份见 provenance/core.json。\n")
             + "来源、平台、版本与逐文件摘要见 PACKAGE-MANIFEST.json；分享前检查自己生成的问题包。\n")
-        write_json(stage / "modavd-manifest.json", {"schema": 1, "version": version, "build": build_id,
-                                                    "platform": PLATFORM, "channel": "local-development", "profile": args.profile})
+        updater = {"schema": 1, "version": version, "build": build_id,
+                   "platform": PLATFORM, "channel": "local-development", "profile": args.profile}
+        if components:
+            updater["components"] = components
+        write_json(stage / "modavd-manifest.json", updater)
         manifest = {"schema": INVENTORY_SCHEMA, "owner": owner, "createdAt": dt.datetime.now(dt.timezone.utc).isoformat(),
                     "platform": PLATFORM, "channel": "local-development", "version": version, "build": build_id,
                     "profile": args.profile, "emulatorProperties": core["sourceProperties"], "core": core,
-                    "manager": manager, "ime": IME if args.ime_apk else {"included": False, "optional": True},
-                    "launcher": LAUNCHER if args.launcher_apk else {"included": False, "optional": True},
+                    "manager": manager, "ime": components.get("ime", {"included": False, "optional": True}),
+                    "launcher": components.get("launcher", {"included": False, "optional": True}),
                     "sdkComponents": sdk_components,
-                    "validation": "not_run_by_assembler", "copyStatistics": stats, "files": inventory(stage, include_components=bool(args.ime_apk or args.launcher_apk))}
+                    "validation": "not_run_by_assembler", "copyStatistics": stats, "files": inventory(stage, include_components=bool(apks))}
         write_json(stage / MANIFEST, manifest)
         verify(stage)
         # Recheck the original Manager and core inputs before publishing.
@@ -761,12 +898,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("assemble", "verify"))
     parser.add_argument("--emulator", type=Path)
-    parser.add_argument("--manager", type=Path)
+    manager_input = parser.add_mutually_exclusive_group()
+    manager_input.add_argument("--manager", type=Path, help="Local legacy schema 3 Manager directory")
+    manager_input.add_argument("--manager-component", action="store_true", help="Use the frozen independent macos-arm64 ZIP")
     parser.add_argument("--manager-source", type=Path)
     parser.add_argument("--manager-revision")
     parser.add_argument("--runtime-root", type=Path, help="Isolated root with SDK components prepared by Manager fetch")
     parser.add_argument("--ime-apk", type=Path)
     parser.add_argument("--launcher-apk", type=Path)
+    parser.add_argument("--include-ime", action="store_true", help="Include the selected IME release attachment")
+    parser.add_argument("--include-launcher", action="store_true", help="Include the selected launcher release attachment")
+    cache_input = parser.add_mutually_exclusive_group()
+    cache_input.add_argument("--components-dir", type=Path, help="Reuse an offline component cache and its components.resolved.json")
+    cache_input.add_argument("--component-cache", type=Path, help="Reuse/fill this online component attachment cache")
+    parser.add_argument("--resolved-components", type=Path, help="Use the same release resolution as the Windows package")
     parser.add_argument("--profile", choices=("custom", "official-validation"))
     parser.add_argument("--core-receipt", type=Path, help="Custom core: source object plus complete file SHA256 map")
     parser.add_argument("--version")
@@ -778,7 +923,9 @@ def main():
             path = Path(os.path.abspath(value.expanduser()))
             setattr(args, key, path.parent.resolve() / path.name)
     if args.command == "assemble":
-        for key in ("emulator", "manager", "manager_source", "manager_revision", "runtime_root", "profile", "version", "build"):
+        if not (args.manager or args.manager_component):
+            parser.error("assemble requires --manager or --manager-component")
+        for key in ("emulator", "manager_source", "manager_revision", "runtime_root", "profile", "version", "build"):
             if getattr(args, key) is None:
                 parser.error("assemble requires --" + key.replace("_", "-"))
         assemble(args)

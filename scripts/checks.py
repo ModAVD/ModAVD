@@ -115,6 +115,20 @@ def is_build(value):
         and value != "0.0.0"
 
 
+UPDATER_FIELDS = ("min_updater", "next_only")
+
+
+def check_updater_fields(data):
+    if "min_updater" in data:
+        value = data["min_updater"]
+        try:
+            version_key("v" + value.removeprefix("v") if isinstance(value, str) else value)
+        except ValueError as exc:
+            raise ValueError(f"min_updater must look like v0.53.0 or 0.53.0: {value!r}") from exc
+    if "next_only" in data and not isinstance(data["next_only"], bool):
+        raise ValueError("next_only must be a boolean")
+
+
 def check_min_automas(value):
     if value is not None and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta)\.[0-9]+)?", value if isinstance(value, str) else ""):
         raise ValueError(f"min_automas must be null or like 5.7.0 / 5.7.0-beta.5: {value!r}")
@@ -224,12 +238,13 @@ def check_announcement(text, version=None, build=None):
     if not m or "--" in m[1]:
         raise ValueError("First line must be a single machine-readable <!-- modavd: {...} --> comment")
     data = json.loads(m[1])
-    if set(data) != {"version", "build", "upstream", "min_automas", "changes"}:
-        raise ValueError("Machine line needs exactly version/build/upstream/min_automas/changes")
+    if set(data).difference(UPDATER_FIELDS) != {"version", "build", "upstream", "min_automas", "changes"}:
+        raise ValueError("Machine line needs version/build/upstream/min_automas/changes with optional min_updater/next_only")
     key = version_key(data["version"])
     if not is_build(data["build"]) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(data["upstream"])):
         raise ValueError("Machine line build/upstream invalid")
     check_min_automas(data["min_automas"])
+    check_updater_fields(data)
     check_changes(data["changes"])
     keys = [version_key(v) for v in data["changes"]]
     if keys[0] != key or keys != sorted(set(keys), reverse=True) or len(keys) > MACHINE_VERSIONS:
@@ -246,12 +261,318 @@ def check_announcement(text, version=None, build=None):
     return data
 
 
+
+# Independent window runtime, aligned with Manager #491; NOTICE files come from its producer.
+WINDOW_PATH = "window/fishtank.exe"
+WINDOW_PREFIX = "sdk/emulator/window/"
+WINDOW_DESCRIPTOR = "runtime-manifest.json"
+# Manager #491 (root.MinEmulatorBuild); lockstep tested against its source snapshot.
+WINDOW_NEXT_MIN_BUILD = (0, 25, 0)
+WINDOW_BLOCKED_SUFFIXES = (".bat", ".cmd", ".com", ".scr", ".ps1", ".psm1", ".vbs", ".vbe",
+                           ".js", ".jse", ".wsf", ".wsh", ".hta", ".msi", ".msp", ".lnk", ".url")
+WINDOW_REQUIRED = frozenset({
+    "LICENSES/NOTICE.csv",
+    "LICENSES/NOTICE.txt",
+    "MSVCP140.dll",
+    "Qt6CoreAndroidEmu.dll",
+    "Qt6GuiAndroidEmu.dll",
+    "Qt6NetworkAndroidEmu.dll",
+    "Qt6OpenGLAndroidEmu.dll",
+    "Qt6PositioningAndroidEmu.dll",
+    "Qt6QmlAndroidEmu.dll",
+    "Qt6QmlModelsAndroidEmu.dll",
+    "Qt6QuickAndroidEmu.dll",
+    "Qt6QuickWidgetsAndroidEmu.dll",
+    "Qt6SvgAndroidEmu.dll",
+    "Qt6SvgWidgetsAndroidEmu.dll",
+    "Qt6WebChannelAndroidEmu.dll",
+    "Qt6WebEngineCoreAndroidEmu.dll",
+    "Qt6WebEngineWidgetsAndroidEmu.dll",
+    "Qt6WebSocketsAndroidEmu.dll",
+    "Qt6WidgetsAndroidEmu.dll",
+    "VCRUNTIME140.dll",
+    "VCRUNTIME140_1.dll",
+    "fishtank.exe",
+    "libabseil_dll.dll",
+    "lib/ca-bundle.pem",
+    "lib64/gles_swiftshader/libEGL.dll",
+    "lib64/gles_swiftshader/libGLES_CM.dll",
+    "lib64/gles_swiftshader/libGLESv2.dll",
+    "lib64/qt/bin/QtWebEngineProcess.exe",
+    "lib64/qt/plugins/iconengines/qsvgiconAndroidEmu.dll",
+    "lib64/qt/plugins/platforms/qwindowsAndroidEmu.dll",
+    "lib64/qt/resources/icudtl.dat",
+    "lib64/qt/resources/qtwebengine_devtools_resources.pak",
+    "lib64/qt/resources/qtwebengine_resources.pak",
+    "lib64/qt/resources/qtwebengine_resources_100p.pak",
+    "lib64/qt/resources/qtwebengine_resources_200p.pak",
+    "lib64/qt/translations/qtwebengine_locales/en-US.pak",
+    "libandroid-emu-agents.dll",
+    "libandroid-emu-base-logging.dll",
+    "libandroid-emu-curl.dll",
+    "libandroid-emu-metrics.dll",
+    "libandroid-emu-protos.dll",
+    "liblibprotobuf.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+})
+
+def strict_json_pairs(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError(f"Duplicate manifest key: {key!r}")
+        result[key] = value
+    return result
+
+
+def check_window_paths(names):
+    """Only unambiguous regular Windows paths under the component's private root."""
+    files, dirs = set(), {}
+    for name in names:
+        parts = name.split("/")
+        key = name.lower()
+        for part in parts:
+            if (not re.fullmatch(r"[A-Za-z0-9._+-]+", part) or part.endswith(".")
+                    or re.fullmatch(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])", part.split(".")[0], re.I)):
+                raise ValueError(f"Unsafe window archive path: {name!r}")
+        if (key == WINDOW_DESCRIPTOR or parts[0].lower() in {"engine-next", "qemu", "window"}
+                or parts[-1].lower() in {"source.properties", "build-info.json", "modavd-engine.json"}
+                or key.endswith(WINDOW_BLOCKED_SUFFIXES)
+                or (key.endswith(".exe") and key not in {"fishtank.exe", "lib64/qt/bin/qtwebengineprocess.exe"})):
+            raise ValueError(f"Unexpected engine or old executable in window archive: {name!r}")
+        if key in files:
+            raise ValueError(f"Duplicate or case-conflicting window file: {name!r}")
+        files.add(key)
+        for i in range(1, len(parts)):
+            folder = "/".join(parts[:i])
+            if dirs.setdefault(folder.lower(), folder) != folder:
+                raise ValueError(f"Case-conflicting window directory: {folder!r}")
+    if files & dirs.keys():
+        raise ValueError("Window archive has a file/directory conflict")
+
+
+WINDOW_RUNTIME_PATH = Path(__file__).resolve().parents[1] / "tools/build/window-runtime-files.txt"
+
+
+def window_runtime_files(*, canonical=True):
+    """Exact reviewed Fishtank closure, with Windows names used on the wire.
+
+    The raw CMake install spells three MSVC names in lowercase. The producer
+    accepts those raw names before staging; consumers require canonical names.
+    """
+    listed = WINDOW_RUNTIME_PATH.read_text(encoding="utf-8").splitlines()
+    check_window_paths(listed)
+    if not listed or any(n.casefold().startswith("licenses/") for n in listed):
+        raise ValueError("Window runtime inventory must be nonempty and separate from the licence files")
+    spelling = {n.casefold(): n for n in WINDOW_REQUIRED}
+    names = {spelling.get(n.casefold(), n) for n in listed}
+    if (WINDOW_REQUIRED - {"LICENSES/NOTICE.txt", "LICENSES/NOTICE.csv"}) - names:
+        raise ValueError("Window runtime inventory disagrees with the required window files")
+    return names if canonical else set(listed)
+
+
+def check_window_inventory(names):
+    required = window_runtime_files()
+    files = set(names)
+    if missing := required - files:
+        raise ValueError(f"Window manifest missing runtime inventory files: {sorted(missing)}")
+    extra = files - required
+    if invalid := {n for n in extra if not n.startswith("LICENSES/") or
+                   (n != "LICENSES/window-source-lock.json" and not n.endswith((".txt", ".csv", ".md")))}:
+        raise ValueError(f"Window manifest has files outside the runtime inventory and licence texts: {sorted(invalid)}")
+
+
+def check_window_license_text(stream):
+    """LICENSES/ is a text exception, not an alternate binary payload directory."""
+    import codecs
+    decode = codecs.getincrementaldecoder("utf-8-sig")()
+    controls = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f]")
+    try:
+        while chunk := stream.read(64 * 1024):
+            if controls.search(decode.decode(chunk)):
+                raise ValueError("Window LICENSES member is not plain text")
+        decode.decode(b"", final=True)
+    except UnicodeError as exc:
+        raise ValueError("Window LICENSES member is not UTF-8 text") from exc
+
+
+WINDOW_FULL_LICENSES = frozenset({"LICENSES/GPL-2.0.txt", "LICENSES/GPL-3.0.txt", "LICENSES/LGPL-3.0.txt"})
+
+
+def check_window_descriptor(data, version):
+    if (not isinstance(data, dict) or set(data) != {"schema", "kind", "platform", "version", "archive", "source", "files"}
+            or type(data["schema"]) is not int or data["schema"] != 1
+            or data["kind"] != "standalone-window" or data["platform"] != "win-x64"
+            or data["version"] != version):
+        raise ValueError("Window manifest kind, platform, schema or release version differs")
+    src = data["source"]
+    if (not isinstance(src, dict) or set(src) != {"repo", "commit", "toolchain", "protocol"}
+            or not isinstance(src["repo"], str)
+            or not re.fullmatch(r"https://[A-Za-z0-9.-]+/[A-Za-z0-9_.\-/]+", src["repo"])
+            or not isinstance(src["commit"], str) or not re.fullmatch(r"[a-f0-9]{40}", src["commit"])
+            or any(not isinstance(src[k], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._+/,:=-]{0,199}", src[k])
+                   for k in ("toolchain", "protocol"))):
+        raise ValueError("Window manifest needs pinned source, toolchain and protocol")
+    archive, files = data["archive"], data["files"]
+    def digest(item):
+        return (isinstance(item, dict) and set(item) == {"size", "sha256"}
+                and type(item["size"]) is int and item["size"] > 0
+                and isinstance(item["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", item["sha256"]))
+    if not digest(archive) or not isinstance(files, dict) or any(not digest(item) for item in files.values()):
+        raise ValueError("Window manifest has an invalid size or SHA-256")
+    check_window_paths(files)
+    if missing := WINDOW_REQUIRED - files.keys():
+        raise ValueError(f"Window manifest missing required files: {sorted(missing)}")
+    check_window_inventory(files)
+    if missing := WINDOW_FULL_LICENSES - files.keys():
+        raise ValueError(f"Window manifest missing full license text: {sorted(missing)}")
+    return files
+
+
+def check_standalone_window(tree, data, files):
+    window = data.get("window") or {}
+    standalone = {name: record for name, record in files.items() if name.lower().startswith(WINDOW_PREFIX)}
+    if not standalone and window.get("file") != WINDOW_PATH:
+        return  # old layout or no optional window
+    if data["platform"] != "win-x64" or window.get("file") != WINDOW_PATH or not data.get("engine_next"):
+        raise ValueError("Independent window needs explicit Windows manifest and Next engine")
+    if any(n.lower() == "sdk/emulator/fishtank.exe" for n in files):
+        raise ValueError("Independent window cannot coexist with the old window EXE")
+    entry = standalone.get(WINDOW_PREFIX + "fishtank.exe")
+    if not entry or window != {"file": WINDOW_PATH, **entry}:
+        raise ValueError("Window file/size/SHA must identify the independent EXE")
+    manifest = WINDOW_PREFIX + WINDOW_DESCRIPTOR
+    path = tree / manifest
+    if manifest not in standalone:
+        raise ValueError("Missing embedded standalone window manifest")
+    descriptor = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=strict_json_pairs)
+    expected = check_window_descriptor(descriptor, data["version"].removeprefix("v"))
+    if standalone != {**{WINDOW_PREFIX + n: r for n, r in expected.items()}, manifest: standalone[manifest]}:
+        raise ValueError("Independent window package contents differ from its verified runtime manifest")
+    for name in expected:
+        if name.startswith("LICENSES/"):
+            with (tree / WINDOW_PREFIX / name).open("rb") as stream:
+                check_window_license_text(stream)
+    # Same shared files the Manager requires on an explicitly Next-only input.
+    shared = ("qemu-img.exe", "resources/modavd/modavd-prefetch")
+    core = ("engine-next/emulator.exe", "engine-next/emulator-check.exe",
+            "engine-next/bin/qemu-system-x86_64.exe", "engine-next/modavd-engine.json")
+    prefix = "sdk/emulator/"
+    if any(files.get(prefix + n, {}).get("size", 0) <= 0 for n in core + shared):
+        raise ValueError("Independent window package lacks essential Next or shared runtime files")
+    marker = json.loads((tree / prefix / core[-1]).read_text(encoding="utf-8-sig"), object_pairs_hook=strict_json_pairs)
+    next_info = data["engine_next"]
+    if (not isinstance(marker, dict) or marker.get("version") != next_info["version"] or marker.get("base_commit") != next_info["base_commit"]
+            or not WINDOW_NEXT_MIN_BUILD <= version_key("v" + marker["version"]) <= version_key(data["version"])):
+        raise ValueError("Standalone window package has a mismatched Next engine marker")
+    sums = marker.get("sha256")
+    if not isinstance(sums, dict):
+        raise ValueError("Standalone window package lacks Next engine hashes")
+    for n in (core[0], core[2]):
+        rel = n.removeprefix("engine-next/")
+        if sums.get(rel) != files[prefix + n]["sha256"]:
+            raise ValueError("Standalone window package has a mismatched Next engine hash")
+    # Reject a half-present classic runtime; the assembly path still checks the full SDK inventory.
+    classic = ("emulator.exe", "source.properties", "qemu/windows-x86_64/qemu-system-x86_64.exe",
+               "qemu/windows-x86_64/qemu-system-x86_64-headless.exe")
+    if any(n.lower() in {prefix + classic[0], prefix + classic[1]} or n.lower().startswith(prefix + "qemu/")
+           for n in files):
+        if any(files.get(prefix + n, {}).get("size", 0) <= 0 for n in classic):
+            raise ValueError("Independent window package has an incomplete classic runtime")
+
+
+SDK_EMULATOR = "sdk/emulator/"
+# Reviewed non-system PE import closure of the published 0.53.0 qemu-img. Manager launches the SDK-root
+# executable directly: the identical lib64 copies and the independent window's private DLLs do not satisfy it.
+# Review imports again if changing the pinned donor; do not rely on the host PATH or an installed VC redist.
+NEXT_SHARED_DISK_TOOLS = (
+    "qemu-img.exe", "libandroid-emu-base-logging.dll", "libabseil_dll.dll",
+    "libglib2_windows_msvc-x86_64.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+)
+NEXT_SHARED_PREFETCH = "resources/modavd/modavd-prefetch"
+NEXT_SHARED_FILES = (*NEXT_SHARED_DISK_TOOLS, NEXT_SHARED_PREFETCH)
+
+
+def check_next_only_update_policy(data, version):
+    """The first supported updater must be newer than Classic 0.53.0, but available before this release."""
+    if data.get("next_only") is not True or not data.get("min_updater"):
+        raise ValueError("Next-only needs next_only: true and min_updater")
+    check_updater_fields(data)
+    minimum = version_key("v" + data["min_updater"].removeprefix("v"))
+    if minimum <= version_key("v0.53.0"):
+        raise ValueError("Next-only min_updater must be newer than 0.53.0")
+    if minimum >= version_key(version):
+        raise ValueError("Next-only min_updater must be strictly older than the package")
+
+
+def check_next_only(data, files):
+    if data["platform"] != "win-x64" or data.get("window", {}).get("file") != WINDOW_PATH or not data.get("engine_next"):
+        raise ValueError("Next-only needs the Windows Next engine and a verified independent window")
+    check_next_only_update_policy(data, data["version"])
+    if not all(files.get(SDK_EMULATOR + n, {}).get("size", 0) > 0 for n in NEXT_SHARED_FILES):
+        raise ValueError("Next-only package lacks shared disk tools/runtime or prefetch")
+    shared = {SDK_EMULATOR + n for n in (*NEXT_SHARED_FILES, "NOTICE.txt", "NOTICE.csv")}
+    for rel in files:
+        lower = rel.casefold()
+        parts = lower.split("/")
+        if "system-images" in parts:
+            raise ValueError(f"Next-only package must not redistribute system images: {rel}")
+        if lower.startswith(SDK_EMULATOR):
+            if (rel not in shared and not rel.startswith((SDK_EMULATOR + "engine-next/", WINDOW_PREFIX))
+                    or lower.startswith(SDK_EMULATOR + "engine-next/qemu/")):
+                raise ValueError(f"Unexpected Classic or unmanaged SDK file in Next-only package: {rel}")
+        elif (lower.startswith("sdk/") or parts[-1] in {"emulator.exe", "emulator-check.exe", "fishtank.exe"}
+              or parts[-1].startswith("qemu-system-")):
+            raise ValueError(f"Unexpected bundled SDK file in Next-only package: {rel}")
+
+
+def check_component_manifest(components, files):
+    expected = {"manager", "extras", "ime", "launcher", "bridge", "installerx", "community_nuxtui", "community_flutter"}
+    if set(components) != expected:
+        raise ValueError("Manifest component names differ from the Windows component schema")
+    seen = set()
+    for name, component in components.items():
+        apk = name in {"ime", "launcher", "installerx"}
+        keys = {"repo", "version", "files"} | ({"version_code"} if apk else set())
+        if not isinstance(component, dict) or set(component) != keys:
+            raise ValueError(f"Manifest {name}: invalid component fields")
+        if not re.fullmatch(r"ModAVD/ModAVD[A-Za-z0-9-]+", str(component["repo"])):
+            raise ValueError(f"Manifest {name}: invalid component repository")
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}(?:-[a-z]+\.[0-9]+)?", str(component["version"])):
+            raise ValueError(f"Manifest {name}: invalid component version")
+        if apk and (type(component["version_code"]) is not int or not 0 < component["version_code"] <= 2_100_000_000):
+            raise ValueError(f"Manifest {name}: invalid APK versionCode")
+        records = component["files"]
+        if not isinstance(records, dict) or not records or seen.intersection(records) or any(
+                rel not in files or files[rel] != record for rel, record in records.items()):
+            raise ValueError(f"Manifest {name}: component payload differs from the package manifest")
+        seen.update(records)
+
+
 def check_manifest(tree):
     """modavd-manifest.json lists every other file of the package with its size and SHA-256."""
     tree = Path(tree)
     data = json.loads((tree / MANIFEST).read_text(encoding="utf-8"))
-    if data.get("schema") != 1 or set(data) != {"schema", "version", "build", "upstream", "platform", "min_automas", "files"}:
+    fields = {"schema", "version", "build", "upstream", "platform", "min_automas", "files"}
+    # Optional groups: a package that carries neither the new engine nor the window program has none
+    # of these, and its manifest is exactly schema 1 as before.
+    optional = {"engine_next", "window", "components"}
+    if data.get("schema") != 1 or not fields <= set(data) or set(data) - fields - optional - set(UPDATER_FIELDS):
         raise ValueError("Manifest fields differ from schema 1")
+    for key in optional & set(data):
+        if not isinstance(data[key], dict) or not data[key]:
+            raise ValueError(f"Manifest {key} must be a non-empty object")
+    if "engine_next" in data:
+        engine = data["engine_next"]
+        if not {"version", "base_commit", "series", "artifact"} <= set(engine):
+            raise ValueError("Manifest engine_next lacks version, base_commit, series or artifact")
+        if not isinstance(engine["version"], str) or not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", engine["version"]):
+            raise ValueError(f"Manifest engine_next version invalid: {engine['version']!r}")
+        if not isinstance(engine["base_commit"], str) or not re.fullmatch(r"[0-9a-f]{40}", engine["base_commit"]):
+            raise ValueError(f"Manifest engine_next base_commit invalid: {engine['base_commit']!r}")
+        if not isinstance(engine["series"], list) or not isinstance(engine["artifact"], dict):
+            raise ValueError("Manifest engine_next series must be a list and artifact an object")
     version_key(data["version"])
     if not is_build(data["build"]):
         raise ValueError(f"Manifest build must be a positive integer (Pkg.BuildId mas-N) or \"0.N.0\": {data['build']!r}")
@@ -266,6 +587,11 @@ def check_manifest(tree):
                 actual[rel] = {"size": p.stat().st_size, "sha256": hashlib.file_digest(f, "sha256").hexdigest()}
     if data["files"] != actual:
         raise ValueError("Manifest file list differs from the package")
+    if "components" in data:
+        check_component_manifest(data["components"], actual)
+    check_standalone_window(tree, data, actual)
+    if set(UPDATER_FIELDS) & data.keys():
+        check_next_only(data, actual)
     return data
 
 
@@ -386,8 +712,10 @@ def replay(root, work):
         check_base_row(base_text, s)
         directory = s["dir"]
         # from 0.42 new series directories are named after the version (qemu/0.42.0): the second part may have dots,
-        # but not start with one (so never . or ..)
-        if not re.fullmatch(r"[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", directory):
+        # but not start with one (so never . or ..). The next-generation engine's series sit one level down, under
+        # next/ (next/goldfish/17124834), apart from the classic ones; so do the window program's own groups of a
+        # window-only build, under window/ (window/qemu/0.54.0).
+        if not re.fullmatch(r"(?:next/|window/)?[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", directory):
             raise ValueError("Unsafe series directory")
         repo = work / directory.replace("/", "-")
         repo.mkdir()

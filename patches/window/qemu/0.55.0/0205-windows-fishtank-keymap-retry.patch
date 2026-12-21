@@ -1,0 +1,66 @@
+From 210517d7848e97c80db563adfa9ec63249732b6a Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 04:18:59 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E9=A6=96=E6=AC=A1=E6=A0=B8=E9=AA=8C?=
+ =?UTF-8?q?=E7=AA=97=E5=8F=A3=E6=9A=82=E6=97=B6=E5=A4=B1=E8=B4=A5=E6=97=B6?=
+ =?UTF-8?q?=E9=87=8D=E8=AF=95=E4=B8=80=E6=AC=A1=E5=8F=AA=E8=AF=BB=E5=8A=A0?=
+ =?UTF-8?q?=E8=BD=BD?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+冷启动或客体恢复后，首次读取失败时保持映射暂停。短暂等待后重新发布能力并核验文档，期间若有新请求或客体已切换则丢弃旧回调。保存与导入没有自动重试。
+
+Refs ModAVD/ModAVD#755
+---
+ .../src/android/skin/qt/modavd-keymap.cpp         | 15 +++++++++++++--
+ .../src/android/skin/qt/modavd-keymap.h           |  2 +-
+ 2 files changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+index df2fb0279c6..788317cdcdf 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+@@ -389,16 +389,27 @@ bool ModavdKeymap::reload() {
+     return false;
+ }
+
+-void ModavdKeymap::requestSnapshot() {
++void ModavdKeymap::requestSnapshot(bool retryHandshake) {
+     // One callback at a time. A new file event or VM transition invalidates
+     // the result even when the selected profile and revision are unchanged.
+     mInFlight = true;
+-    mOutput.snapshot(&mWatcher, mGuestEpoch, [this, serial = mRequested](QJsonObject doc) {
++    mOutput.snapshot(&mWatcher, mGuestEpoch, [this, serial = mRequested, retryHandshake](QJsonObject doc) {
+         mInFlight = false;
+         if (serial != mRequested) {
+             if (mGuestRunning && mLoading) requestSnapshot();
+             return;
+         }
++        // A cold launch may briefly fail to publish the receipt or start
++        // the helper. Retry only this read, once, with no routing in between.
++        if (retryHandshake && !mVerified && doc.isEmpty() && mGuestRunning) {
++            QTimer::singleShot(250, &mWatcher, [this, serial] {
++                if (serial != mRequested || !mGuestRunning || !mLoading || mInFlight) return;
++                mOutput.changed();
++                if (serial == mRequested && mGuestRunning && mLoading && !mInFlight)
++                    requestSnapshot(false);
++            });
++            return;
++        }
+         mLoading = false;
+         mVerified = !doc.isEmpty();
+         applyDocument(doc);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+index 2fe00a772ab..6e15e1dccea 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+@@ -137,7 +137,7 @@ private:
+         std::optional<WheelMotion> wheel;
+     };
+
+-    void requestSnapshot();
++    void requestSnapshot(bool retryHandshake = true);
+     bool readDocument(bool retryOnReadError, const QJsonObject* saved = nullptr);
+     bool applyDocument(const QJsonObject& doc);
+     bool parseRules(const QJsonObject& profile, const QJsonArray& macros, QVector<Rule>* rules) const;

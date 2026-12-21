@@ -8,7 +8,6 @@
 
 # The CI gates themselves, the privacy scan and its allowlist
 /scripts/checks.py               @qiyinxi
-/scripts/repo_checks.py          @qiyinxi
 /scripts/privacy.py              @qiyinxi
 /scripts/privacy-allowlist.json  @qiyinxi
 

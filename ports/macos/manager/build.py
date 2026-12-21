@@ -15,8 +15,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "ports/macos"))
+from manager import component
+
 UPSTREAM = "https://github.com/ModAVD/ModAVDManager.git"
 TOOLCHAIN = "go1.26.5"
 RESERVE = 20 * 1024**3
@@ -76,7 +80,7 @@ def source_state(source, revision):
         raise RuntimeError("--revision must be the full 40-character Manager commit SHA")
     def git(*args):
         return run(["git", "-C", source, *args], capture=True, timeout=30).stdout.strip()
-    if git("rev-parse", "--show-toplevel") != str(source):
+    if Path(git("rev-parse", "--show-toplevel")).resolve() != source.resolve():
         raise RuntimeError("--source must be the checkout root")
     if git("rev-parse", "HEAD") != revision:
         raise RuntimeError("Manager HEAD differs from --revision; the checkout was not modified")
@@ -100,6 +104,57 @@ def source_state(source, revision):
         raise RuntimeError("Cannot read Manager buildinfo version/protocol")
     return {"revision": revision, "tree": git("rev-parse", "HEAD^{tree}"),
             "managerVersion": match[1], "protocol": int(protocol[1])}
+
+
+def checked_builder():
+    sources = ["ports/macos/manager/build.py", "ports/macos/manager/component.py"]
+    if Path(run(["git", "-C", ROOT, "rev-parse", "--show-toplevel"], capture=True).stdout.strip()).resolve() != ROOT:
+        raise RuntimeError("Run component builds from a checked-out ModAVD builder commit")
+    run(["git", "-C", ROOT, "ls-files", "--error-unmatch", "--", *sources], capture=True)
+    run(["git", "-C", ROOT, "diff", "--quiet", "HEAD", "--", *sources])
+    revision = run(["git", "-C", ROOT, "rev-parse", "--verify", "HEAD^{commit}"], capture=True).stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise RuntimeError("Invalid builder commit identity")
+    return revision
+
+
+def manager_builder_pin(source, revision):
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise RuntimeError("Manager builder pin requires the exact source commit")
+    result = run(["git", "-C", source, "cat-file", "blob", f"{revision}:scripts/macos-builder.sha"],
+                 capture=True, timeout=30)
+    match = re.fullmatch(r"([0-9a-f]{40})\n?", result.stdout)
+    if not match:
+        raise RuntimeError("Manager source must pin an exact macOS builder commit")
+    return match[1]
+
+
+def checked_tag(source, tag, revision):
+    component.asset_name(tag)
+    actual = run(["git", "-C", source, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
+                 capture=True, timeout=30).stdout.strip()
+    if actual != revision:
+        raise RuntimeError("Manager component tag does not point to --revision")
+
+
+def pinned_go(source):
+    matches = re.findall(r"^toolchain[ \t]+(go[0-9]+\.[0-9]+\.[0-9]+)$",
+                         (source / "go.mod").read_text(encoding="utf-8"), re.M)
+    if len(matches) != 1:
+        raise RuntimeError("Manager must pin one exact Go toolchain")
+    return matches[0]
+
+
+def inject_version(snapshot, version, protocol):
+    entry = snapshot / "scripts/prepare_component_version.py"
+    if not entry.is_file() or entry.is_symlink():
+        raise RuntimeError("Manager commit lacks its shared version preparation entry point")
+    run([sys.executable, "-B", entry, "--source", snapshot, "--version", version], cwd=snapshot)
+    text = (snapshot / "internal/buildinfo/buildinfo.go").read_text(encoding="utf-8")
+    versions = re.findall(r'^var Version = "([^"]+)"$', text, re.M)
+    protocols = re.findall(r"^const Protocol = ([0-9]+)$", text, re.M)
+    if versions != [version] or protocols != [str(protocol)]:
+        raise RuntimeError("Version preparation did not write the unique Manager version or changed the protocol")
 
 
 def prepare(source, revision):
@@ -155,7 +210,8 @@ def build_guest_payloads(snapshot, env):
         if path.stat().st_size != entry["bytes"]:
             raise RuntimeError("Manager guest proxy does not match its receipt: " + entry["filename"])
         binary = path.read_bytes()
-        if hashlib.sha256(binary).hexdigest() != entry["sha256"]:
+        if (binary[:6] != b"\x7fELF\x02\x01" or int.from_bytes(binary[18:20], "little") != entry["machine"]
+                or hashlib.sha256(binary).hexdigest() != entry["sha256"]):
             raise RuntimeError("Manager guest proxy does not match its receipt: " + entry["filename"])
         embedded.append(binary)
     return payloads, embedded
@@ -183,7 +239,20 @@ def submit_notary(archive, profile, env=None):
 def build(args):
     if sys.platform != "darwin" or platform.machine() != "arm64":
         raise RuntimeError("Build requires an Apple Silicon Mac and the macOS SDK")
-    version, build_id = package_identity(args.version, args.build)
+    tag = args.component_tag
+    if tag:
+        filename = component.asset_name(tag)
+        version, build_id = version_string(tag[1:], "component tag"), None
+        if args.version is not None or args.build is not None or args.output.name != filename:
+            raise RuntimeError(f"Component builds take no --version/--build and require --output ending in {filename}")
+        if args.skip_checks or args.sign_identity != "-" or args.notary_profile:
+            raise RuntimeError("Component builds require the full tests/vet and ad-hoc integrity signing")
+        if not args.source.is_dir() or args.output.is_relative_to(ROOT) or args.source.is_relative_to(ROOT):
+            raise RuntimeError("Supply a separate existing Manager checkout and a new ZIP outside the builder repository")
+        builder_commit = checked_builder()
+        checked_tag(args.source, tag, args.revision)
+    else:
+        version, build_id = package_identity(args.version, args.build)
     if args.notary_profile and args.sign_identity == "-":
         raise RuntimeError("Notarization requires an explicit Developer ID Application signing identity")
     signing = ["/usr/bin/codesign", "--force", "--sign", args.sign_identity]
@@ -192,6 +261,8 @@ def build(args):
     source = args.source
     space(source.parent)
     state = prepare(source, args.revision)
+    if tag and manager_builder_pin(source, args.revision) != builder_commit:
+        raise RuntimeError("Manager source selected a different macOS builder commit")
     output = args.output
     if os.path.lexists(output):
         raise RuntimeError("Output already exists; choose a new --output")
@@ -200,6 +271,15 @@ def build(args):
     output.parent.mkdir(parents=True, exist_ok=True)
     space(output.parent)
     env = build_environment(args.developer_dir)
+    toolchain = TOOLCHAIN
+    if tag:
+        toolchain = pinned_go(source)
+        env["GOTOOLCHAIN"] = "local"
+        actual = run(["go", "env", "GOVERSION", "GOOS", "GOARCH", "CGO_ENABLED"], cwd=source,
+                     env=env, capture=True).stdout.splitlines()
+        sdk = run(["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], env=env, capture=True).stdout.strip()
+        if actual != [toolchain, "darwin", "arm64", "1"] or not Path(sdk).is_dir():
+            raise RuntimeError(f"Component requires {toolchain}, native macOS SDK, arm64, CGO and deployment target 13.0")
     # Everything is generated outside the source checkout, including go:embed inputs.
     with tempfile.TemporaryDirectory(prefix=".modavd-manager-", dir=output.parent) as directory:
         temporary = Path(directory)
@@ -207,6 +287,10 @@ def build(args):
         tools = stage / "tools"
         tools.mkdir(parents=True)
         snapshot = source_snapshot(source, args.revision, temporary)
+        if tag:
+            inject_version(snapshot, version, state["protocol"])
+            # The cross-platform winres consistency test checks the stamped sources, even on macOS.
+            run(["go", "generate", "./cmd/modavd-gui"], cwd=snapshot, env=env)
         payloads, embedded = build_guest_payloads(snapshot, env)
         if args.skip_checks:
             run(["go", "test", "-run", "^TestProxyDaemon$", "./internal/guest"], cwd=snapshot, env=env)
@@ -216,7 +300,10 @@ def build(args):
         built_hashes = {}
         for name, package in (("modavd", "."), ("modavd-manager", "./cmd/modavd-gui")):
             space(output.parent)
-            run(["go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w",
+            flags = "-s -w"
+            if tag:
+                flags += " -linkmode=external -extldflags=-mmacosx-version-min=13.0"
+            run(["go", "build", "-trimpath", "-buildvcs=false", "-ldflags=" + flags,
                  "-o", tools / name, package], cwd=snapshot, env=env)
             binary = (tools / name).read_bytes()
             if any(payload not in binary for payload in embedded):
@@ -230,10 +317,10 @@ def build(args):
         shutil.copy2(tools / "modavd-manager", binaries / "ModAVD")
         info = {"CFBundleName": "ModAVD", "CFBundleDisplayName": "ModAVD", "CFBundleExecutable": "ModAVD",
                 "CFBundleIdentifier": "org.modavd.manager", "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": state["managerVersion"], "CFBundleVersion": version,
+                "CFBundleShortVersionString": version if tag else state["managerVersion"], "CFBundleVersion": version,
                 "LSMinimumSystemVersion": "13.0", "NSHighResolutionCapable": True}
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
-        run([*signing, stage / "ModAVD.app"], env=env, timeout=120)
+        run([*signing, *(["--identifier", "org.modavd.manager"] if tag else []), stage / "ModAVD.app"], env=env, timeout=120)
         # Bundle signing binds Info.plist; the standalone entry keeps its own signature.
         run(["/usr/bin/codesign", "--verify", "--deep", "--strict", stage / "ModAVD.app"], timeout=60)
         for name in ("modavd", "modavd-manager"):
@@ -251,22 +338,36 @@ def build(args):
                 shutil.copy2(source / name, stage / name)
         if source_state(source, args.revision) != state:
             raise RuntimeError("Manager source changed during the build")
-        receipt = {"schema": RECEIPT_SCHEMA, "upstream": UPSTREAM, **state, "toolchain": TOOLCHAIN,
+        receipt = {"schema": RECEIPT_SCHEMA, "upstream": UPSTREAM, **state, "toolchain": toolchain,
                    "platform": "macos-arm64", "version": version, "build": build_id,
                    "signature": "ad-hoc-integrity" if args.sign_identity == "-" else "identity-signed",
                    "appNotarized": submission_id is not None, "notarySubmission": submission_id, "checks": "proxy-daemon-only" if args.skip_checks else "test-and-vet",
                    "builtBinarySha256": built_hashes, "guestPayloads": payloads}
+        if tag:
+            checked_tag(source, tag, args.revision)
+            if checked_builder() != builder_commit:
+                raise RuntimeError("Builder commit changed during component build")
+            del receipt["version"], receipt["build"]
+            receipt.update(schema=component.SCHEMA, component="manager", tag=tag, managerVersion=version,
+                           builderRepo="ModAVD/ModAVD", builderCommit=builder_commit)
         (stage / RECEIPT).write_text(json.dumps(receipt, indent=2) + "\n")
         checksums = {p.relative_to(stage).as_posix(): digest(p) for p in sorted(stage.rglob("*")) if p.is_file()}
         (stage / "SHA256SUMS.json").write_text(json.dumps(checksums, indent=2) + "\n")
         space(output.parent)
+        publish = stage
+        if tag:
+            publish = temporary / output.name
+            component.pack(stage, publish)
+            extracted = temporary / "from-zip"
+            component.unpack(publish, extracted)
+            component.verify(extracted, tag, state, sys.modules[__name__], expected_builder=builder_commit, probe=True)
         # Atomic, exclusive publication. Do not overwrite a path created during the build.
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
         rename = libc.renamex_np
         rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
         rename.restype = ctypes.c_int
-        if rename(os.fsencode(stage), os.fsencode(output), 4):
+        if rename(os.fsencode(publish), os.fsencode(output), 4):
             error = ctypes.get_errno()
             raise OSError(error, os.strerror(error), str(output))
     print(json.dumps({"output": str(output), **receipt}, indent=2))
@@ -277,6 +378,7 @@ def main():
     parser.add_argument("action", choices=("prepare", "build"), nargs="?", default="build")
     parser.add_argument("--source", type=Path, default=ROOT / ".macos-work/manager")
     parser.add_argument("--revision", required=True, help="Exact clean ModAVDManager commit; never a moving branch")
+    parser.add_argument("--component-tag", help="Build and verify an independent ad-hoc Apple Silicon Manager ZIP for this exact tag")
     parser.add_argument("--version", help="ModAVD package version X.Y.Z (Manager version comes from its buildinfo)")
     parser.add_argument("--build", type=build_arg, help="Full core version X.Y.Z, or legacy integer Y")
     parser.add_argument("--output", type=Path, default=ROOT / ".macos-work/manager-dist")
@@ -288,17 +390,21 @@ def main():
     args.source = args.source.expanduser().resolve()
     args.output = Path(os.path.abspath(args.output.expanduser()))
     args.output = args.output.parent.resolve() / args.output.name
+    if sys.version_info < (3, 11):
+        parser.error("Python 3.11 or later is required")
     if args.action == "prepare":
+        if args.component_tag:
+            parser.error("--component-tag is for build; supply the checked-out tag")
         prepare(args.source, args.revision)
     else:
-        if args.version is None or args.build is None:
-            parser.error("build requires --version and --build")
+        if not args.component_tag and (args.version is None or args.build is None):
+            parser.error("build requires --component-tag or both --version and --build")
         build(args)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (RuntimeError, OSError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)

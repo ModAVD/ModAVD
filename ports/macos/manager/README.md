@@ -1,6 +1,8 @@
 # 构建 macOS 管理器
 
-`build.py` 为 Apple Silicon 构建当前 Go CLI 与管理器 `.app`。Python 3.11+、Git、Go 启动器和 macOS SDK 是构建依赖；Go 工具链固定为 `go1.26.5`，最低 macOS 版本为 13.0。不依赖 Swift/WKWebView，不修改系统的 Developer Directory。
+`build.py` 为 Apple Silicon 构建当前 Go CLI 与管理器 `.app`。Python 3.11+、Git、Go 启动器和 macOS SDK 是构建依赖；旧版目录模式的 Go 工具链固定为 `go1.26.5`，最低 macOS 版本为 13.0。不依赖 Swift/WKWebView，不修改系统的 Developer Directory。
+
+独立管理器用正式 tag 和不可变的 Mac ZIP，见[组件模式](COMPONENT.md)（[English](COMPONENT.en.md)）。下面是仅用于旧版配套收据的目录模式。
 
 ```sh
 ports/macos/manager/build.sh \

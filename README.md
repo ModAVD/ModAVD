@@ -13,7 +13,7 @@
 [![Discord](https://img.shields.io/badge/Discord-%E5%8A%A0%E5%85%A5-5865F2?logo=discord&logoColor=white)](https://discord.gg/jauZQgGBH2)
 [![Discussions](https://img.shields.io/github/discussions/ModAVD/ModAVD?label=Discussions)](https://github.com/ModAVD/ModAVD/discussions)
 
-ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平台。
+ModAVD 是一款安卓模拟器。本 README 以 Windows 上的 Android 17 新引擎为主。
 
 ~~bug滞销，帮帮我们~~
 
@@ -24,7 +24,8 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 - [这是什么](#这是什么)
 - [已实测的游戏](#已实测的游戏)
 - [适用环境](#适用环境)
-- [安装](#安装)
+- [安装 Android 17](#安装)
+- [老实例（安卓 14）](#classic-instances)
 - [升级](#升级)
 - [许可证与源码](#许可证与源码)
 - [反馈](#反馈)
@@ -36,24 +37,30 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 
 ## 这是什么
 
+Android 17（新引擎）用 Google Play 正式版镜像，自带 Play 商店。开机要用的 KernelSU 随包提供，默认不给应用 root。**0.53.0 新建时先选「新引擎（预览）」；下一版起，Windows 只新建 Android 17。** [已有安卓 14 实例](#classic-instances)不需要为此重建。
+
 - 用管理器带窗口启动，或用命令行无窗口运行。
-- 复制出来的实例也带着原来的游戏、登录状态和设置。
+- 复制 Android 17 实例会保留游戏、登录状态和设置。从经典实例迁移请用[导入游戏](#classic-instances)，它不搬登录状态。
 - 每台实例都可以单独选择分辨率和横竖屏方向。
 - 在模拟器窗口里，可以直接用 Windows 输入法打字。
 - 更新 ModAVD 时会保留已有的实例、游戏和登录状态。
 - ModAVD 可以接入 AUTO-MAS、MAA 等自动化工具。
 
-<!-- 管理器实例列表截图待补。 -->
+![管理器主页：两台实例的卡片，一台已关机、一台在运行](assets/readme/manager-home.png)
 
 | 实例设置 | 模拟器窗口 |
 | --- | --- |
-| ![管理器里的分辨率、DPI 和横竖屏设置](assets/readme/manager-settings.png) | ![打开安卓系统设置的模拟器窗口，标题栏上有截图、旋转、最大化和音量按钮](assets/readme/instance-window.png) |
+| ![管理器里的分辨率、DPI 和横竖屏设置](assets/readme/manager-settings.png) | ![显示应用列表桌面的模拟器窗口](assets/readme/instance-window.png) |
 
-和官方模拟器相比，已发布的 0.43.0 不再向 Google 上传使用统计和崩溃报告，也不向 Google 检查更新、下载特性开关；write-through 降低强行结束时 qcow2 元数据损坏的风险，但仍应先执行 `sync`；安卓释放的内存还给 Windows；数据盘默认 256 GB、电脑上只按实际写入占空间，也可以改成指定大小；明日方舟、终末地下资源走单独的下载盘，不再被频繁落盘拖慢；带窗口时标题栏有最大化、截图、旋转按钮，开了声音的实例还有音量按钮；修了一批图形、网络和 WHPX 的问题；0.36.0 起带 arm64 执行桥，让一部分只有 arm64 版本的游戏也能跑，其他只有 arm64 的游戏仍需逐个验证。实测过哪些游戏见[已实测的游戏](https://modavd.github.io/develop/testing#tested-games)。逐项说明见文档站的[和官方模拟器有什么不同](https://modavd.github.io/guide/changes)，逐个补丁见 `patches/`。
+新引擎原有的窗口、数据盘等功能见 [0.53.0 发布说明](https://github.com/ModAVD/ModAVD/releases/tag/v0.53.0)。是否能运行某个游戏，请按所用版本和引擎查下方的[实测结果](#已实测的游戏)。
 
-版本号写成 `0.<Y>.<Z>`，0 表示还在内测。中间那位只在模拟器重新编译时加，只换管理器、截图库这些组件时加最后一位。0.42.0 起模拟器构建号就写成那次重编的版本号（如 `0.42.0`）；0.41 及以前的构建号是 mas-N，中间那位就是 N。
+如果你用 0.51.x 建过预览实例，**升级前请趁旧版还能开机，先导出要保留的本地数据**。升级后这些实例要删除重建，见[公告](https://github.com/ModAVD/ModAVD/issues/614)。
 
-这个仓库放的是模拟器补丁、arm64 执行桥（[bridge/](bridge/)）和随包脚本（[package/](package/)）。管理器和命令行在 [ModAVDManager](https://github.com/ModAVD/ModAVDManager)，宿主输入法在 [ModAVDHostIME](https://github.com/ModAVD/ModAVDHostIME)，截图库在 [ModAVDExtras](https://github.com/ModAVD/ModAVDExtras)。
+和官方模拟器相比，现在的 ModAVD 不再向 Google 上传使用统计和崩溃报告，也不向 Google 检查更新、下载特性开关；write-through 降低强行结束时 qcow2 元数据损坏的风险，但仍应先执行 `sync`；数据盘可按实际写入占空间，也可以改成指定大小；带窗口时标题栏有最大化、旋转按钮，开了声音的实例还有音量按钮；修了一批图形、网络和 WHPX 的问题。实测过哪些游戏见[已实测的游戏](https://modavd.github.io/develop/testing#tested-games)。逐项说明见文档站的[和官方模拟器有什么不同](https://modavd.github.io/guide/changes)，逐个补丁见 `patches/`。
+
+版本号写成 `0.<Y>.<Z>`，0 表示还在内测。中间那位通常在模拟器重新编译时加，只换管理器、截图库这些组件时加最后一位。0.54 起经典引擎固定在 0.53.0 不再重编：重编新引擎加中间那位，只换窗口程序、管理器、组件加最后一位。需要区分开的大改动也会加中间那位，例如 0.52.0：新引擎实例换成了 Google Play 正式版系统镜像，模拟器本身没有重编。0.42.0 起模拟器构建号就写成那次重编的版本号（如 `0.42.0`）；0.41 及以前的构建号是 mas-N，中间那位就是 N。
+
+这个仓库放的是模拟器补丁、arm64 执行桥（[bridge/](bridge/)）和随包脚本（[package/](package/)）。管理器和命令行在 [ModAVDManager](https://github.com/ModAVD/ModAVDManager)，应用列表桌面在 [ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher)，宿主输入法在 [ModAVDHostIME](https://github.com/ModAVD/ModAVDHostIME)，截图库在 [ModAVDExtras](https://github.com/ModAVD/ModAVDExtras)。
 
 ## 已实测的游戏
 
@@ -67,8 +74,8 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 | CPU | x86_64（Intel / AMD），BIOS 里开着虚拟化（Intel VT-x / AMD SVM） |
 | Windows 功能 | 「Windows 虚拟机监控程序平台」（WHPX） |
 | 显卡 | 支持 Vulkan 的独立显卡或较新的集成显卡 |
-| 内存 | 每台实例默认 6 GB（可选 3、4、5、6、8 GB），开机时电脑要再空出约 1.5 GB |
-| 硬盘 | 放在 NTFS 盘。补全组件时要约 6.5 GB 可用；每台实例第一次开机要 10 GB 以上可用，之后随游戏数据增长，一个游戏通常几十 GB |
+| 内存 | Windows 新引擎默认 6 GB，0.53.0 可选 3、4、6 GB。下一版可填 1024–6144 MB；运行时还要给宿主系统留余量 |
+| 硬盘 | 放在 NTFS 盘。给 Android 17 镜像的下载和解压留空间；每台实例第一次开机要 10 GB 以上可用，之后一个游戏通常需要几十 GB |
 | 路径 | 只含英文、数字的路径，例如 `D:\ModAVD` |
 | AUTO-MAS（可选） | 用 AUTO-MAS 管理实例时，请查看所用 ModAVD 版本的发布说明，确认兼容的 AUTO-MAS 版本 |
 
@@ -76,10 +83,18 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 
 1. 从[最新发布页](../../releases/latest)下载 Windows x64 整包 `ModAVD-<版本>-win-x64.zip`。
 2. 右键「全部解压缩」（压缩包里没有外层文件夹，不要用「解压到当前文件夹」），把得到的文件夹放到一个只含英文、数字的路径，例如 `D:\ModAVD`。
-3. 双击文件夹里的 `ModAVD.exe`（管理器），点上方提示里的「补全组件」，选好下载源、同意 Google 的许可协议后，它下载 adb 和 Android 14 系统镜像（约 1.5 GB）。也可以在这个文件夹里运行 `tools\modavd.exe components fetch`。
-4. 用管理器 `ModAVD.exe` 或命令行 `tools\modavd.exe` 新建并启动实例。如果用 AUTO-MAS，在它的模拟器管理里添加 ModAVD，选择解压后的文件夹。
+3. 打开 `ModAVD.exe`，补全 adb 和 Android 17 Google Play 镜像（约 2.2 GB）。**0.53.0** 在新建表单先选「新引擎（预览）」再按提示下载，命令行用 `tools\modavd.exe components fetch --engine next`；**下一版 Windows** 直接「补全组件」，或用 `tools\modavd.exe components fetch`。
+4. 在管理器新建 Android 17 并点「开机」。用命令行时，0.53.0 在 `create` 后加 `--engine next`，下一版可不加。用 AUTO-MAS 的，升级到下一版 ModAVD 前先更新 ModAVD 适配插件。
 
 详细步骤、开启虚拟化和常见问题见文档站的[安装](https://modavd.github.io/guide/install)。
+
+<a id="classic-instances"></a>
+
+## 老实例（安卓 14）
+
+- **可以继续用**：已建好的经典实例仍可开关机、改设置，已装的镜像和组件继续用。下一版只在 Windows 停止新建、复制经典实例和下载 Android 14 镜像；不等于删除旧实例，也不改变其他宿主的经典路径。还有经典实例时，不要用只带新引擎的包覆盖原目录。
+- **搬游戏**：在同一个 ModAVD 目录里新建并开机一台 Android 17 实例，打开它的「更多操作」→「从模拟器导入游戏…」，选本机的经典实例。安装包和可读取的资源可以搬，登录状态和应用私有目录不搬；进新实例后自行登录并检查游戏，确认后再决定是否清理旧实例。见[导入游戏](https://modavd.github.io/guide/apps#from-old-instance)。
+- 经典引擎从 0.36.0 起带 [arm64 执行桥](https://modavd.github.io/guide/bridge)，不是所有只提供 arm64 的游戏都能跑。明日方舟、终末地仍可用独立下载盘。经典实例的[商店组件](https://modavd.github.io/guide/playstore)和 [KernelSU](https://modavd.github.io/guide/kernelsu)另见旧实例说明。
 
 ## 升级
 
@@ -91,19 +106,20 @@ ModAVD 是一款安卓模拟器，目前支持 Windows，计划支持更多平�
 
 ## 许可证与源码
 
-- **除 `package/`、`bridge/`、`prefetch/`、`assets/` 和 `patches/` 下的 `.patch` 补丁以外，本仓库的内容**（README 等文档、`docs/`、`scripts/`、发版和编译工具 `tools/`、`.github/` 等）：Apache License 2.0，见根目录的 [LICENSE](LICENSE)。Copyright 2026 qiyinxi。文件头另写了许可证的按文件头（`tools/gate/stage-payload.ps1` 是 AGPL-3.0-or-later）。`package/`、`bridge/` 和 `prefetch/` 按 AGPL-3.0-or-later（见下一条），补丁按各自所改文件的许可证（见「补丁」一条），`assets/` 下的图片和程序图标见[图标与美术](#图标与美术)。
-- **ModAVD 自己的程序**：0.36.0 起都是 GNU Affero General Public License 第 3 版或更新版本（AGPL-3.0-or-later）。
+- **除 `package/`、`assets/` 和 `patches/` 下的 `.patch` 补丁以外，本仓库的内容**（README 等文档、`docs/`、`scripts/`、发版和编译工具 `tools/`、`.github/` 等）：Apache License 2.0，见根目录的 [LICENSE](LICENSE)。Copyright 2026 qiyinxi。文件头另写了许可证的按文件头。`package/`、`bridge/` 和 `prefetch/` 按 AGPL-3.0-or-later（见下一条），补丁按各自所改文件的许可证（见「补丁」一条），`assets/` 下的图片和程序图标见[图标与美术](#图标与美术)。
+- **ModAVD 的以下程序**从 0.36.0 起采用 GNU Affero General Public License 第 3 版或更新版本（AGPL-3.0-or-later）。
   - 包里装执行桥的脚本 `tools\modavd-bridge.ps1`：本仓库的 [package/](package/)，许可证全文见 [package/LICENSE](package/LICENSE)。补全组件、收集问题信息、复制配置信息在管理器和命令行里（见下面 ModAVDManager 一条）；0.38.1 及更早的包里做这三件事的 `.bat` 和脚本也是从 `package/` 发出的。0.35.0 及更早的包里的脚本按 Apache License 2.0 发布。
   - arm64 执行桥（`sdk\emulator\resources\modavd\`，0.36.0 起）：本仓库的 [bridge/](bridge/)，许可证全文见 [bridge/LICENSE](bridge/LICENSE)；也在同一个 Release 的源码包里（见下面「源码」一条）。
   - 启动预读的客体程序 `sdk\emulator\resources\modavd\modavd-prefetch`：本仓库的 [prefetch/](prefetch/)，许可证全文见 [prefetch/LICENSE](prefetch/LICENSE)；也在同一个 Release 的源码包里。
   - 管理器 `ModAVD.exe` 和命令行 `tools\modavd.exe`（0.36.0 起）：在 [ModAVD/ModAVDManager](https://github.com/ModAVD/ModAVDManager) 仓库。
   - 宿主输入法 `components\modavd-ime.apk`（0.36.0 起）：在 [ModAVD/ModAVDHostIME](https://github.com/ModAVD/ModAVDHostIME) 仓库。
+- **应用列表桌面** `components\com.modavd.applist_3.apk` 采用 MIT 许可，源码和许可证见 [ModAVD/ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher)。
 - **截图库** `extras\modavd_extras.dll`（0.39.0 起）和 MuMu 兼容外壳 `mumu-shim\`（0.40.1 起）：ModAVD 自己写的，但不是 AGPL，按 GNU Lesser General Public License 第 3 版或更新版本（LGPL-3.0-or-later）发布。源码在 [ModAVD/ModAVDExtras](https://github.com/ModAVD/ModAVDExtras) 仓库，也在同一个 Release 的源码包里。
 - **补丁**：每个补丁按它所改文件的许可证发布，与上游文件头一致：
   - QEMU 仓库（`platform/external/qemu`）里，改 QEMU 本体文件的、改带 GPL-2.0 文件头的文件的，按 GPL-2.0；改带 Apache-2.0 文件头的文件的（`android/`、`android-qemu2-glue/` 下的一部分），按 Apache License 2.0。逐个补丁的许可证见 [patches/BASE.md](patches/BASE.md)。
   - gfxstream 和 Crashpad 的补丁按 Apache License 2.0 发布，与它们本身相同。
 - **Release 里的程序**：含有 QEMU（GPL-2.0）、FFmpeg（GPL-2.0 或更新版本，静态链接）、Qt 6.5.3（LGPL-3.0）、GLib 和 libusb（LGPL-2.1）等第三方组件。`qemu-system` 等程序整体按 GPL-2.0 发布。每个组件的许可证见包里的 `LICENSES\NOTICE.txt`，摘要见 [THIRD_PARTY.md](THIRD_PARTY.md)。
-- **源码**：同一个 Release 的源码包（`ModAVD-<版本>-sources.zip`）里有完整的对应源码：编进程序的 24 个仓库在编译时的确切版本（每个仓库一个 `.tar.xz`，QEMU 仓库里含构建脚本）、FFmpeg / libvpx / libxml2 / pixman 的源码包、SeaBIOS 和 iPXE 源码、Qt 6.5.3 源码、`netsimd.exe` 静态链接的 GLib 2.82.2 及其构建模块和 netsim 源码、两份仓库清单（本仓库的 [manifests/](manifests/) 里也有）；0.36.0 起还有 `modavd-src.tar.xz`（0.36.0 时叫 `modavd-src-<提交>.tar.xz`），是 ModAVD 自己的程序（管理器和命令行、arm64 执行桥、宿主输入法，0.39.0 起还有截图库，以及启动预读的客体程序）的源码，按 AGPL-3.0-or-later 发布（截图库是 LGPL-3.0-or-later），`LICENSE` 和 `NOTICE` 在归档里；以及逐个说明这些文件的 `SOURCES.txt`。补丁在本仓库的 [patches/](patches/)，自己编译见文档站的[从源码构建](https://modavd.github.io/develop/build)。打好补丁的源码也放在 [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu)、[ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream)、[ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) 三个仓库：AOSP 的历史加上 ModAVD 的补丁，每一版一个 `release/0.<N>` 分支和 `v0.<N>.<P>` tag（0.36.0 是 `release/0.36`、`v0.36.0`），源码树和用 `patches/` 回放出来的相同。
+- **源码**：同一个 Release 的源码包（`ModAVD-<版本>-sources.zip`）里有完整的对应源码：编进程序的 24 个仓库在编译时的确切版本（每个仓库一个 `.tar.xz`，QEMU 仓库里含构建脚本）、FFmpeg / libvpx / libxml2 / pixman 的源码包、SeaBIOS 和 iPXE 源码、Qt 6.5.3 源码、`netsimd.exe` 静态链接的 GLib 2.82.2 及其构建模块和 netsim 源码、两份仓库清单（本仓库的 [manifests/](manifests/) 里也有）；0.36.0 起还有 `modavd-src.tar.xz`（0.36.0 时叫 `modavd-src-<提交>.tar.xz`），是 ModAVD 自己的程序（管理器和命令行、arm64 执行桥、宿主输入法，0.39.0 起还有截图库，以及启动预读的客体程序和应用列表桌面）的源码。应用列表桌面采用 MIT 许可，截图库采用 LGPL-3.0-or-later，其余上述程序采用 AGPL-3.0-or-later，`LICENSE` 和 `NOTICE` 在归档里；以及逐个说明这些文件的 `SOURCES.txt`。补丁在本仓库的 [patches/](patches/)，自己编译见文档站的[从源码构建](https://modavd.github.io/develop/build)。打好补丁的源码也放在 [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu)、[ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream)、[ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) 三个仓库：AOSP 的历史加上 ModAVD 的补丁，每一版一个 `release/0.<N>` 分支和 `v0.<N>.<P>` tag（0.36.0 是 `release/0.36`、`v0.36.0`），源码树和用 `patches/` 回放出来的相同。
 - **Google 的组件**：adb 和系统镜像不在 Release 里，由管理器的「补全组件」或 `tools\modavd.exe components fetch` 从官方渠道下载，受《Android 软件开发套件许可协议》约束，下载前要你同意。
 
 ## 反馈

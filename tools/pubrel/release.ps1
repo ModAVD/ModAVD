@@ -1,14 +1,22 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 [CmdletBinding()]
 param(
     # emulator build: masN up to mas41, then 0.N (0.N.0 also taken), the version the emulator was built for
     # (Pkg.BuildId=0.N.0); release_tools.py refuses 0.N up to 0.41
     [Parameter(Mandatory)][ValidatePattern('^(mas[1-9][0-9]*|(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.0)?)$')][string]$Build,
-    [Parameter(Mandatory)][string]$Sdk,
+    [string]$Sdk,
+    # optional new engine (ModAVD#576): the built sdk-repo-windows-emulator-developer.zip and the
+    # build-next-manifest.json next to it. Both or neither; without them the package has no engine-next.
+    [string]$NextEngine,
+    [string]$NextEngineManifest,
+    # Offline source of ksuinit, ksud, kernelsu.ko and, when declared, manager.apk. Otherwise cache by SHA-256 under OutputRoot.
+    [string]$KernelsuNextDir,
+    [switch]$NoNextBridge,
+    [switch]$RequireRebuiltEngine,
     [ValidateRange(0, 999)][int]$Patch = 0,
     # public version X.Y.Z, counted on its own since 0.41 (the build is only recorded next to it); with it -Patch is
-    # left out. Without it (ModAVD#341) the tools work it out from the newest ModAVD release tag: the emulator rebuilt
-    # (another -Build than that release's) -> 0.(N+1).0, not rebuilt -> 0.N.(P+1) (release_tools.py next-version);
+    # left out. Without it (ModAVD#341) the tools work it out from the newest ModAVD release tag: the emulator rebuilt (from 0.54 the new engine: -NextEngineManifest marked newer than the last release)
+    # or -MinorReason given -> X.(Y+1).0, otherwise -> X.Y.(Z+1) (release_tools.py next-version);
     # give it only to override that. With a masN build and -Patch, 0.<N>.<Patch> as up to 0.40.
     [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')][string]$Version,
     # Paths not given here come from the local configuration (tools\local.ps1, keys in tools\local.example.psd1);
@@ -19,55 +27,21 @@ param(
     [string]$OutputName,
     # source baseline: unchanged source archives are reused after checking their frozen hashes (Baseline)
     [string]$Baseline,
-    # reviewed LICENSES\ (LicensePackage); preflight refuses a package without LICENSES\AGPL-3.0.txt or
-    # with another text in it (SHA-256 after CRLF -> LF, release_tools.py AGPL_SHA256)
+    # Reviewed LICENSES are checked in under package/. An explicit -Package is only for local fixtures.
     [string]$Package,
-    # ModAVD release checkout: the bundled scripts (package/) and the bridge and prefetch sources (bridge/, prefetch/) are taken from its HEAD,
+    [string]$ComponentsDir,
+    [string]$ComponentCache,
+    [string]$ResolvedComponents,
+    [switch]$RefreshComponents, # refresh this saved online selection, never an explicit/offline table
+    # ModAVD release checkout: the bundled scripts (package/) are taken from its HEAD,
     # its manifests/manifest-*.xml are synced and the incoming/<topic> folders this release takes in are removed
     # (the patches and the release notes go to the output folder). Default: the checkout these tools are in.
     [string]$Repository,
-    # ModAVDManager-<version>-win-x64.zip: ModAVD.exe and tools\modavd.exe come from it. From the manager's GitHub
-    # Release, or before that release exists built from its release branch (build.ps1 and mkzip there; same bytes).
-    [Parameter(Mandatory)][string]$Manager,
-    # checkouts of the public repositories, fetched from upstream with tags: the manager ZIP and the IME APK are checked
-    # against the release checksums at their tags, and the source bundle archives those commits (ManagerRepo / ImeRepo;
-    # ExtrasRepo below). A manager or extras version that has no tag yet is taken at the head of upstream's
-    # release/<X>.<Y> (X.Y of this ModAVD version), which already carries its release/<version>.SHA256SUMS.txt: the package can be
-    # built and tested before the components are tagged, and the serial release tags exactly those commits.
-    # -DraftRelease refuses a package with untagged components.
-    [string]$ManagerRepo,
-    [string]$ImeRepo,
+    [string]$History,
+    [switch]$AttachmentRelease,
     # merged incoming\<topic> held for a later release; every other merged topic must be in the new series
     [string[]]$KeepIncoming = @(),
-    # desktop APK, shipped as components\<file name> (LauncherApk)
-    [string]$Apk,
-    # host input method APK, shipped as components\modavd-ime.apk; '' = not shipped. Every APK in the package is pinned
-    # in config\components.SHA256SUMS.txt: an unpinned one is refused, a pinned one that is missing fails the release.
-    [string]$ImeApk = '',
-    # guest package installer APK (InstallerX-Revived), shipped as components\installerx-revived.apk (InstallerApk),
-    # and a checkout of its upstream repository at the pinned tag/commit for the GPL-3.0 source bundle (InstallerRepo)
-    [string]$InstallerApk = '',
-    [string]$InstallerRepo,
-    # ModAVDExtras' capture library modavd_extras.dll, shipped as extras\modavd_extras.dll. Required: every package carries
-    # it. Nothing in ModAVD pins it: its version is the one in CMakeLists.txt at the head of release/<X>.<Y> of -ExtrasRepo
-    # (local configuration ExtrasRepo; once tagged, the tag v<version>), and release/<version>.SHA256SUMS.txt at that commit
-    # must list it; the source bundle archives that commit. The DLL is the one its CI built: another MSVC gives other bytes.
-    [string]$ExtrasDll = '',
-    # ModAVDExtras' MuMu compatibility shell external_renderer_ipc.dll, shipped as mumu-shim\shell\sdk\external_renderer_ipc.dll
-    # (MAA's MuMu path set to <root>\mumu-shim finds it there). Required with -ExtrasDll, from the same ModAVDExtras commit:
-    # the same release/<version>.SHA256SUMS.txt must list both.
-    [string]$MumuShim = '',
-    [string]$ExtrasRepo,
-    # ModAVDKernelSU checkout (KernelsuRepo): the module the manager pins in internal/kernelsu/profile.go is recorded in
-    # the snapshot at its tag, or before a v0.N.P tag exists at the head of upstream/main (targets.json must pin the same)
-    [string]$KernelsuRepo,
-    # optional: the community manager's ModAVD-NuxtUI-<version>-win-x64.zip from the newest GitHub Release of
-    # ModAVD/ModAVD-NuxtUI (maintained by the community, not by ModAVD), with that release's SHA256SUMS.txt next to it.
-    # Only ModAVD-NuxtUI(beta).exe (package root) and its NOTICE (LICENSES\ModAVD-NuxtUI-NOTICE.txt) are shipped.
-    # 'latest': download the newest release there (prereleases included) with gh into a new folder under OutputRoot
-    # and use it; when there is none, the download fails or the check fails, warn and build without it.
-    # Not given: the package has no community manager, as before.
-    [string]$CommunityManager = '',
+    [switch]$RequirePlannedIncoming, # release-chain has already planned the shared changelog/issues holds
     [string]$Changelog = (Join-Path $PSScriptRoot 'config\changelog.json'),
     [string]$Snapshot,
     # privacy-private-rules.json, kept outside this repository (PrivateRules, else MODAVD_PRIVATE_RULES): the release
@@ -85,55 +59,102 @@ param(
     [string]$Python,
     [string]$SevenZip,
     [switch]$Force,
-    [switch]$DraftRelease
+    [switch]$DraftRelease,
+    [string]$MinorReason = '',
+    [string]$MajorReason = '',
+    [string]$WindowArchive, [string]$WindowManifest, [string]$WindowSource,
+    [switch]$NextOnly, [string]$NextSharedRuntime, [string]$NextSharedSources
 )
 $ErrorActionPreference = 'Stop'
 [cultureinfo]::CurrentCulture = [cultureinfo]::InvariantCulture
 [cultureinfo]::CurrentUICulture = [cultureinfo]::InvariantCulture
 $PSNativeCommandUseErrorActionPreference = $false
 . (Join-Path $PSScriptRoot '..\local.ps1')
+if ($NextOnly -and ($Sdk -or $Snapshot -or $EmuSrc)) {
+    throw '-NextOnly does not take -Sdk, -Snapshot or -EmuSrc'
+}
+if (-not $NextOnly -and -not $Sdk) { throw '-Sdk is required without -NextOnly' }
+if (-not $NextOnly -and ($NextSharedRuntime -or $NextSharedSources)) {
+    throw '-NextSharedRuntime, -NextSharedSources require -NextOnly'
+}
 # pwsh -File 把 `-KeepIncoming a,b` 当成一个字符串
 $KeepIncoming = @($KeepIncoming | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-# 公开版本号用 -Version 给：模拟器重编才加第二位，没重编只加第三位；构建号只记在清单和公告机读行的 build 里。
+# 公开版本号用 -Version 给：模拟器重编（0.54 起是新引擎重编）或给了 -MinorReason 加第二位，只换窗口程序、管理器、组件加第三位；构建号只记在清单和公告机读行的 build 里。
 # 构建号到 mas41 是 masN（Pkg.BuildId=mas-N），0.42 起是这次重编对应的版本号 0.N.0（-Build 0.N，Pkg.BuildId=0.N.0）。
-# 不给 -Version 照 0.40 及以前的旧规矩：0.<N>.<P>，N 是构建号的那个数，P 是不重编、只重新打包的次数（RELEASING.md「版本号」）
+# 旧构建不给 -Version 照 0.40 及以前的旧规矩：0.<N>.<P>，N 是构建号的那个数，P 是不重编、只重新打包的次数（RELEASING.md「版本号」）
 if ($Build -match '^(\d+)\.(\d+)(\.0)?$') { $Build = "$([int]$Matches[1]).$([int]$Matches[2]).0" }
 $number = if ($Build.StartsWith('mas')) { [int]$Build.Substring(3) } else { [int]($Build -split '\.')[1] }
 $major = if ($Build.StartsWith('mas')) { 0 } else { [int]($Build -split '\.')[0] }
 # PowerShell 的变量名不分大小写：下面的 $version 就是参数 $Version，先把给的值另存
 $givenVersion = $Version
+$MajorReason = $MajorReason.Trim()
+if ($MajorReason -and -not $givenVersion) { throw '给 -MajorReason 时也要给 -Version X.0.0' }
+if ($MajorReason -and $MinorReason.Trim()) { throw '不能同时给 -MajorReason 和 -MinorReason' }
+if ([bool]$WindowArchive -ne [bool]$WindowManifest) { throw '-WindowArchive and -WindowManifest go together' }
+if ($WindowArchive -and (-not $givenVersion -or -not $WindowSource)) {
+    throw 'Independent window requires explicit -Version and -WindowSource; see tools/build/README.en.md#rotating-the-lock-for-a-new-release'
+}
+if ($WindowSource -and -not $WindowArchive) { throw '-WindowSource requires the independent window archive and manifest' }
+$minorArgs = @(if ($MinorReason.Trim()) { "--minor-reason=$MinorReason" })
 if ($givenVersion -and $Patch) { throw '-Version 已经是完整版本号，不再和 -Patch 一起用' }
 if (-not $givenVersion -and -not $Patch -and -not $Build.StartsWith('mas')) {
-    # ModAVD#341：版本号由工具按上一版算（模拟器重编进第二位，没重编进第三位），-Version 只用来覆盖
+    # ModAVD#341：版本号由工具按上一版算（模拟器重编——0.54 起是新引擎重编——或给了 -MinorReason 进第二位，否则进第三位），-Version 只用来覆盖
     $nvPython = if ($Python) { $Python } elseif ($env:MODAVD_PYTHON) { $env:MODAVD_PYTHON } else { (Get-Command python.exe -ErrorAction Stop).Source }
     $nvRepo = if ($Repository) { $Repository } else { (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
-    $givenVersion = (& $nvPython -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') next-version --build $Build --repository $nvRepo --changelog $Changelog | Select-Object -Last 1)
+    $givenVersion = (& $nvPython -I -X utf8 (Join-Path $PSScriptRoot 'release_tools.py') next-version --build $Build --repository $nvRepo --changelog $Changelog @minorArgs @(if ($NextEngineManifest) { '--next-engine-manifest', $NextEngineManifest }) | Select-Object -Last 1)
     if ($LASTEXITCODE -or $givenVersion -notmatch '^\d+\.\d+\.\d+$') { throw "算不出这一版的版本号（release_tools.py next-version）：$givenVersion；给 -Version" }
     Write-Host "版本号：$givenVersion（按上一版和 -Build $Build 算的；要别的就给 -Version）"
 }
 $versionArgs = @(if ($givenVersion) { '--version', $givenVersion })
+# 新引擎是可选的：成品 ZIP 和它的清单 JSON 一起给，或者都不给；给了的路径必须存在
+if ([bool]$NextEngine -ne [bool]$NextEngineManifest) { throw '-NextEngine 和 -NextEngineManifest 要一起给：成品 ZIP 和它的 build-next-manifest.json' }
+foreach ($pair in @(@('NextEngine', $NextEngine), @('NextEngineManifest', $NextEngineManifest))) {
+    if ($pair[1] -and -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { throw "$($pair[0]) 指的文件不存在：$($pair[1])" }
+}
+$engineArgs = @(if ($NextEngine) { '--next-engine', $NextEngine, '--next-engine-manifest', $NextEngineManifest })
+if ($RequireRebuiltEngine) {
+    if (-not $NextEngine) { throw '-RequireRebuiltEngine requires -NextEngine and -NextEngineManifest' }
+    $engineArgs += '--require-rebuilt-engine'
+}
+$windowSourceArgs = @(if ($WindowArchive) { '--window-source', $WindowSource })
+if ($WindowArchive) {
+    if (-not $NextEngine) { throw '-WindowArchive requires -NextEngine and -NextEngineManifest' }
+    foreach ($path in @($WindowArchive, $WindowManifest)) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Window input does not exist: $path" }
+    }
+    $engineArgs += @('--window-archive', $WindowArchive, '--window-manifest', $WindowManifest) + $windowSourceArgs
+}
+if ($NextOnly) {
+    if (-not ($NextEngine -and $WindowArchive)) {
+        throw '-NextOnly requires both the Next engine and independent window archive pairs'
+    }
+    foreach ($value in @($NextSharedRuntime, $NextSharedSources)) {
+        if (-not $value -or -not (Test-Path -LiteralPath $value -PathType Leaf)) {
+            throw '-NextOnly requires existing -NextSharedRuntime and -NextSharedSources files'
+        }
+    }
+    $engineArgs += @('--next-only', '--next-shared-runtime', $NextSharedRuntime,
+        '--next-shared-sources', $NextSharedSources)
+}
+if ($KernelsuNextDir) {
+    if (-not $NextEngine) { throw '-KernelsuNextDir 只和 -NextEngine 一起用' }
+    $engineArgs += @('--kernelsu-next-dir', $KernelsuNextDir)
+}
+if ($NoNextBridge) { $engineArgs += '--no-next-bridge' }
 $version = if ($givenVersion) { $givenVersion } else { "$major.$number.$Patch" }
 # 发版分支按公开版本号的前两位：0.41.x 在 release/0.41
-$releaseBranch = 'release/' + (($version -split '\.')[0..1] -join '.')
 $defaultName = if ($givenVersion) { "$Build-v$givenVersion" } elseif ($Patch) { "$Build-p$Patch" } else { $Build }
 if (-not $OutputName) { $OutputName = $defaultName }
 if ($OutputName -notin @($defaultName, "$defaultName-check")) { throw "OutputName 只能是 $defaultName 或 $defaultName-check" }
 
-$EmuSrc = Use-Local EmuSrc $EmuSrc '-EmuSrc'
+if (-not $NextOnly) { $EmuSrc = Use-Local EmuSrc $EmuSrc '-EmuSrc' }
 if (-not $OutputRoot) { $OutputRoot = Join-Path (Use-Local TempRoot $null '-OutputRoot') 'pubrel' }
 $Baseline = Use-Local Baseline $Baseline '-Baseline'
-$Package = Use-Local LicensePackage $Package '-Package'
-$Apk = Use-Local LauncherApk $Apk '-Apk'
-$InstallerApk = Use-Local InstallerApk $InstallerApk '-InstallerApk' -Optional
-$InstallerRepo = Use-Local InstallerRepo $InstallerRepo '-InstallerRepo' -Optional:(-not $InstallerApk)
-$ManagerRepo = Use-Local ManagerRepo $ManagerRepo '-ManagerRepo'
-$ImeRepo = Use-Local ImeRepo $ImeRepo '-ImeRepo' -Optional:(-not $ImeApk)
-$ExtrasRepo = Use-Local ExtrasRepo $ExtrasRepo '-ExtrasRepo' -Optional:(-not $ExtrasDll)
-$KernelsuRepo = Use-Local KernelsuRepo $KernelsuRepo '-KernelsuRepo' -Optional
-# E:\aosp 各源码仓库停放的开发分支（本机配置 AospParkBranches）：预检的版本表列出它们比上一版多的提交
+# 预检按 SDK 快照列这次重编相对上一版的提交；沿用旧构建时才比较本机配置 AospParkBranches 里的停放分支
 $parks = Use-Local AospParkBranches $null '' -Optional
-$parkArgs = @(if ($parks) { '--emu-src'; $EmuSrc; foreach ($k in @($parks.Keys)) { '--aosp-park'; "$k=$($parks[$k])" } })
+$parkArgs = @(if ($parks -and -not $NextOnly) { '--emu-src'; $EmuSrc; foreach ($k in @($parks.Keys)) { '--aosp-park'; "$k=$($parks[$k])" } })
 if (-not $Repository) { $Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
+if (-not $Package) { $Package = Join-Path $Repository 'package' }
 if (-not $MinFreeGB) { $MinFreeGB = [int](Use-Local MinFreeGB $null '-MinFreeGB' -Optional) }
 if (-not $MinFreeGB) { $MinFreeGB = 120 }
 # 私有规则在第 8 步才用，先确认有，免得跑完前七步才停
@@ -146,8 +167,10 @@ if (-not $PrivateRules -or -not (Test-Path -LiteralPath $PrivateRules -PathType 
 $root = [IO.Path]::GetFullPath($OutputRoot).TrimEnd('\', '/')
 $out = [IO.Path]::GetFullPath((Join-Path $root $OutputName))
 if ((Split-Path $out -Parent) -ne $root) { throw '输出必须是 OutputRoot 的直接子目录' }
+if ($WindowArchive) { Assert-WindowOutputInputs $out $WindowArchive $WindowManifest $WindowSource }
 # 源码、备份、生产目录（本机配置 ProtectedRoots）和源码树、SDK 里都不许写；发版克隆由 release_tools.py 用同一份清单查
 $protect = @(@(Use-Local ProtectedRoots $null '' -Optional) + @($EmuSrc, $Sdk) | Where-Object { $_ })
+if ($KernelsuNextDir -and (Test-Inside $KernelsuNextDir @($out))) { throw "KernelSU 输入不能放在发版输出目录里：$KernelsuNextDir" }
 $hit = Test-Inside $root ($protect + @($Repository))
 if ($hit) { throw "OutputRoot 必须使用独立的临时数据目录，不能在源码、发版克隆或生产目录里：$root 在 $hit 下" }
 $protectArgs = @($protect | ForEach-Object { '--protect', $_ })
@@ -173,61 +196,43 @@ function Run-Python([string[]]$Arguments) {
     & $Python -I -X utf8 $helper @Arguments
     if ($LASTEXITCODE -ne 0) { throw "release_tools.py 返回 $LASTEXITCODE" }
 }
-# -CommunityManager latest：取 ModAVD/ModAVD-NuxtUI 最新的 Release（含预发布，不含草稿），把它的 win-x64 ZIP 和 SHA256SUMS.txt
-# 下载到 <OutputRoot>\community-manager\<时间> 这个新建的空目录，用 release_tools.py community-check 核过再用。社区维护的，
-# 不跟它对 tag、不管它能不能用；取不到、核不过只警告，返回 ''（包里不带），照常打包。
-function Get-LatestCommunityManager {
-    $repo = 'ModAVD/ModAVD-NuxtUI'
-    $previous = [Console]::OutputEncoding
-    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-    try {
-        $tag = (& gh release list --repo $repo --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName' 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or -not $tag) { Write-Warning "社区版管理器：$repo 没有 Release 或查不到（gh：$tag），包里不带"; return '' }
-        $dir = Join-Path $root ('community-manager\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-        if (Test-Path -LiteralPath $dir) { Write-Warning "社区版管理器：下载目录已存在：$dir，包里不带"; return '' }
-        New-Item -ItemType Directory -Path $dir | Out-Null
-        $got = (& gh release download $tag --repo $repo --dir $dir --pattern 'ModAVD-NuxtUI-*-win-x64.zip' --pattern 'SHA256SUMS.txt' 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0) { Write-Warning "社区版管理器：下载 $repo $tag 失败（gh：$got），包里不带"; return '' }
-        $zips = @(Get-ChildItem -LiteralPath $dir -File -Filter 'ModAVD-NuxtUI-*-win-x64.zip')
-        if ($zips.Count -ne 1) { Write-Warning "社区版管理器：$repo $tag 的 win-x64 ZIP 不是正好一个（$($zips.Count) 个），包里不带"; return '' }
-        $zipPath = $zips[0].FullName
-        $checked = (& $Python -I -X utf8 $helper community-check --community-manager $zipPath 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0) { Write-Warning "社区版管理器：$repo $tag 核不过（$checked），包里不带"; return '' }
-        $info = ($checked -split "`n" | Select-Object -Last 1) | ConvertFrom-Json
-        # NOTICE 按文件名里的版本写 tag v<版本>：和 Release 的 tag 对不上就不带，免得 NOTICE 指错源码
-        if ($info.tag -cne $tag) { Write-Warning "社区版管理器：Release 的 tag 是 $tag，ZIP 名里的版本是 $($info.tag)，对不上，包里不带"; return '' }
-        Write-Host "社区版管理器：$repo $tag，$($info.file) SHA-256 $($info.sha256)（$zipPath）"
-        return $zipPath
-    } catch {
-        Write-Warning "社区版管理器：取最新 Release 出错（$($_.Exception.Message)），包里不带"
-        return ''
-    } finally {
-        [Console]::OutputEncoding = $previous
-    }
-}
 function Step([int]$StepNumber, [string]$Title, [scriptblock]$Action) {
     Write-Host "[$StepNumber/8] $Title"
     try { & $Action } catch { throw "步骤 $StepNumber（$Title）失败：$($_.Exception.Message)" }
 }
 # preflight validates the SDK, version, release texts, immutable baseline assets, the license package (AGPL-3.0 full text),
 # disk budget and snapshot before any deletion.
-if (-not $Snapshot) { $Snapshot = Join-Path $Sdk 'build-info.json' }
-$texts = @('--patch', $Patch) + $versionArgs + @('--changelog', $Changelog)
-$componentArgs = @(if ($ImeApk) { '--ime-apk', $ImeApk, '--ime-repo', $ImeRepo })
-if ($InstallerApk) { $componentArgs += @('--installer-apk', $InstallerApk, '--installer-repo', $InstallerRepo) }
-if ($ExtrasDll) { $componentArgs += @('--extras-dll', $ExtrasDll, '--extras-repo', $ExtrasRepo) }
-if ($MumuShim) { $componentArgs += @('--mumu-shim', $MumuShim) }
-if ($KernelsuRepo) { $componentArgs += @('--kernelsu-repo', $KernelsuRepo) }
-# 社区版管理器（可选）：preflight 和 assemble 都经 public_sources 核它；latest = 现取它最新的 Release，取不到只警告
-if ($CommunityManager -eq 'latest') { $CommunityManager = Get-LatestCommunityManager }
-if ($CommunityManager) { $componentArgs += @('--community-manager', $CommunityManager) }
-# 还没打 tag 的管理器、截图库取各自仓库 upstream 的发版分支头（release_tools.py 的 component_ref）
-$public = @('--repository', $Repository, '--manager', $Manager, '--manager-repo', $ManagerRepo,
-    '--release-branch', $releaseBranch) + $protectArgs
-# 建草稿的那一轮只收已经打了 tag 的组件
-$tagArgs = @(if ($DraftRelease) { '--require-tags' })
-Run-Python (@('preflight') + $tagArgs + @('--build', $Build, '--sdk', $Sdk, '--snapshot', $Snapshot, '--min-free-gb', $MinFreeGB,
-    '--baseline', $Baseline, '--package', $Package, '--apk', $Apk, '--output', $out) + $public + $componentArgs + $parkArgs + $texts)
+$sdkArgs = @(if (-not $NextOnly) {
+    if (-not $Snapshot) { $Snapshot = Join-Path $Sdk 'build-info.json' }
+    '--sdk', $Sdk, '--snapshot', $Snapshot
+})
+$texts = $minorArgs + @(if ($MajorReason) { "--major-reason=$MajorReason" }) + @('--patch', $Patch) + $versionArgs + @('--changelog', $Changelog)
+if ($ComponentsDir -and $ComponentCache) { throw 'Give either -ComponentsDir or -ComponentCache, not both' }
+if (-not ($ComponentsDir -or $ComponentCache)) { $ComponentCache = Join-Path $root 'components' }
+if ($ComponentsDir -and (Test-Inside $ComponentsDir @($out))) { throw 'Offline component inputs cannot be inside the release output' }
+if ($ComponentCache -and (Test-Inside $ComponentCache ($protect + @($Repository, $out)))) {
+    throw 'The component cache cannot be in a protected path, release checkout or owned package output'
+}
+$componentArgs = @(if ($ComponentsDir) { '--components-dir', $ComponentsDir } else { '--component-cache', $ComponentCache })
+if ($RefreshComponents -and ($ResolvedComponents -or $ComponentsDir)) {
+    throw '-RefreshComponents requires online resolution and no supplied component table'
+}
+if (-not $ResolvedComponents) {
+    if ($ComponentsDir) { $ResolvedComponents = Join-Path $ComponentsDir 'components.resolved.json' }
+    else {
+        $ResolvedComponents = Join-Path $root "components-v$version.resolved.json"
+        if (Test-Inside $ResolvedComponents @($out)) { throw 'Resolved component table cannot be inside the release output' }
+        $selectArgs = @('resolve-components', '--version', $version, '--repository', $Repository, '--output', $ResolvedComponents)
+        if ($RefreshComponents) { $selectArgs += '--refresh-components' }
+        Run-Python $selectArgs
+    }
+}
+if (Test-Inside $ResolvedComponents @($out)) { throw 'Resolved component table cannot be inside the release output' }
+$componentArgs += @('--resolved-components', $ResolvedComponents)
+$public = @('--repository', $Repository) + $protectArgs
+if ($History) { $public += @('--history', $History) }
+Run-Python (@('preflight') + $sdkArgs + @('--build', $Build, '--min-free-gb', $MinFreeGB,
+    '--baseline', $Baseline, '--package', $Package, '--output', $out) + $public + $componentArgs + $engineArgs + $parkArgs + $texts)
 if (Test-Path -LiteralPath $out) {
     if (-not $Force) { throw "输出已存在：$out（-Force 只清理本脚本创建并标记的同名输出目录）" }
     # Reject junctions/symlinks at every level; validate the ownership marker and exact path before Remove-Item.
@@ -238,8 +243,8 @@ New-Item -ItemType Directory -Path $out | Out-Null
 Run-Python @('own', '--output', $out, '--build', $Build)
 $common = @('--output', $out)
 Step 1 '组装 release 目录并写清单（管理器取它的 Release 包，随包脚本取 ModAVD 的 package/）' {
-    Run-Python (@('assemble') + $tagArgs + $common + $texts + $public + @('--build', $Build, '--sdk', $Sdk, '--snapshot', $Snapshot,
-        '--package', $Package, '--apk', $Apk) + $componentArgs)
+    Run-Python (@('assemble') + $common + $texts + $public + $sdkArgs + @('--build', $Build,
+        '--package', $Package, '--baseline', $Baseline) + $componentArgs + $engineArgs)
 }
 # 主包带平台（以后可能有 linux-x64），源码包不带；和 release_tools.py 的 PLATFORM 一致
 $name = "ModAVD-$version-win-x64"
@@ -254,15 +259,20 @@ Step 2 '打主包 ZIP（没有顶层目录，UTF-8 文件名）' {
         if ($LASTEXITCODE -ne 0) { throw "7-Zip 返回 $LASTEXITCODE（主包）" }
     } finally { Pop-Location }
 }
-Step 3 'verify-zip：内容、条目路径、UTF-8 标志、排除文件、清单' { Run-Python (@('verify-zip') + $common) }
+Step 3 'verify-zip：内容、条目路径、UTF-8 标志、排除文件、清单' { Run-Python (@('verify-zip', '--repository', $Repository) + $common) }
 Step 4 '导出补丁并逐提交回放比对树和作者，核对并移除已收录的 incoming' {
-    Run-Python (@('patches', '--emu-src', $EmuSrc) + $common)
-    Run-Python (@('replay', '--emu-src', $EmuSrc) + $common)
+    $classicSourceArgs = @(if (-not $NextOnly) { '--emu-src', $EmuSrc })
+    $recordArgs = @(if ($AttachmentRelease) { '--attachment-release' })
+    Run-Python (@('patches') + $classicSourceArgs + $common + $recordArgs)
+    Run-Python (@('replay') + $classicSourceArgs + $common)
     $keepArgs = @($KeepIncoming | ForEach-Object { '--keep-incoming', $_ })
-    Run-Python (@('incoming', '--repository', $Repository) + $protectArgs + $common + $keepArgs)
+    $incomingMode = @(if ($NextOnly) { '--next-only' })
+    if ($RequirePlannedIncoming) { $incomingMode += '--require-planned-incoming' }
+    Run-Python (@('incoming', '--repository', $Repository) + $protectArgs + $common + $incomingMode + $keepArgs)
 }
 Step 5 '复用源码、打不压缩的源码总包、同步仓库清单' {
-    Run-Python (@('sources', '--emu-src', $EmuSrc, '--baseline', $Baseline, '--min-free-gb', $MinFreeGB) + $common)
+    $sourceArgs = if ($NextOnly) { @('--next-shared-sources', $NextSharedSources) } else { @('--emu-src', $EmuSrc) }
+    Run-Python (@('sources', '--repository', $Repository, '--baseline', $Baseline, '--min-free-gb', $MinFreeGB) + $sourceArgs + $common + $windowSourceArgs)
     Run-Python (@('bundle', '--sevenzip', $SevenZip, '--repository', $Repository) + $protectArgs + $common)
 }
 Step 6 '生成两份 SHA256SUMS' { Run-Python (@('sums') + $common) }

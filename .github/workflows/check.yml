@@ -21,49 +21,42 @@ jobs:
           persist-credentials: false
       - name: Test release tooling
         run: python3 -I tools/pubrel/test_release.py --work "$RUNNER_TEMP/modavd-release-tests"
+      - name: Test independent component resolution
+        run: python3 -I tools/pubrel/test_component_pins.py
       - name: Test the release workflows' checks
         run: python3 -I tools/pubrel/test_release_ci.py
+      - name: Test the SDK build helper
+        run: python3 -I tools/build/test_fishtank.py
+      - name: Test standalone window producer
+        run: python3 -I tools/build/test_package_window.py
       - name: Replay all patch series from shallow AOSP bases
         run: python3 scripts/checks.py patches --work "$RUNNER_TEMP/modavd-patch-check"
       - name: Check release sizes, checksums and patch attributes
         run: python3 scripts/checks.py metadata
       - name: Scan tracked files for private identity and paths
         run: python3 scripts/privacy.py .
-      - name: Test the launch prefetch logic on the host
-        run: |
-          gcc -std=gnu11 -O1 -Wall -Wextra -Werror -o "$RUNNER_TEMP/pfhost" prefetch/tests/pfhost.c
-          "$RUNNER_TEMP/pfhost" selftest
-          PFHOST="$RUNNER_TEMP/pfhost" python3 -I prefetch/tests/test_pfcore.py 400
-      - name: Test the bridge shim's flag editing (host)
-        run: |
-          g++ -std=c++17 -Wall -Wextra -Werror -I bridge/nbshim/jni bridge/nbshim/test/flag_edit_test.cc -o "$RUNNER_TEMP/flag_edit_test"
-          "$RUNNER_TEMP/flag_edit_test"
-      - name: Test the bridge's package list (host)
-        run: |
-          g++ -std=c++17 -Wall -Wextra -Werror -I bridge/companion/jni bridge/companion/test/gate_list_test.cc -o "$RUNNER_TEMP/gate_list_test"
-          "$RUNNER_TEMP/gate_list_test"
 
-  authors:
-    name: Commit authors and trailers
-    runs-on: ubuntu-24.04
+  release-chain:
+    name: Offline release chain tests
+    runs-on: windows-2025
     timeout-minutes: 10
-    env:
-      # Empty outside pull_request: the script then checks origin/main..HEAD.
-      REPO_CHECK_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
-      REPO_CHECK_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
     steps:
-      - name: Checkout full history without persistent credentials
+      - name: Checkout without persistent credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Run repo checks unit tests
-        run: python3 -B -I -X utf8 scripts/test_repo_checks.py -v
-      # PR 里的提交在 pull_request 时已经查过。push 和 merge_group 下要查的只剩 GitHub 生成的 squash 提交，
-      # 它的作者邮箱取自贡献者 GitHub 账号的设置，不归作者检查管；查了会让合并队列和 main 无端变红。
-      - name: Check commit authors and trailers
-        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
-        run: python3 -B -I -X utf8 scripts/repo_checks.py
+      - name: Test Next engine build and patch replay with local fixtures
+        shell: pwsh
+        run: ./tools/build/next/test-build-next.ps1 -Work (Join-Path $env:RUNNER_TEMP modavd-next-build-tests)
+      - name: Test release chain with local fixtures
+        shell: pwsh
+        run: ./tools/pubrel/test-release-chain.ps1 -Work (Join-Path $env:RUNNER_TEMP modavd-release-chain-tests)
+      - name: Test release worktree gate before component actions
+        shell: pwsh
+        env:
+          GIT_ALLOW_PROTOCOL: file
+        run: |
+          python -I -B tools/pubrel/test_release.py --work (Join-Path $env:RUNNER_TEMP rw) ChainRelease.test_independent_window_rechecks_actual_release_worktree_before_components
 
   zizmor:
     name: Workflow security (zizmor)

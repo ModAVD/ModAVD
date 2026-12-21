@@ -16,7 +16,9 @@ permissions:
 jobs:
   mirrorchyan:
     if: ${{ github.repository_owner == 'ModAVD' }}
-    runs-on: macos-latest
+    # Ubuntu, not macOS: on 0.52.0 the macOS job never got a runner and was
+    # cancelled after 15 minutes, so the mirror stayed on 0.51.1.
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false

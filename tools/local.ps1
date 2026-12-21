@@ -44,3 +44,17 @@ function Test-Inside([string]$Path, [string[]]$Roots) {
     }
     return $null
 }
+
+function Assert-WindowOutputInputs([string]$Output, [string]$Archive, [string]$Manifest, [string]$Source) {
+    # Use the same output boundary as the other -Force inputs. release_tools.py
+    # also checks resolved filesystem paths and rejects links before using them.
+    $fullOutput = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
+    foreach ($entry in @(@('-WindowArchive', $Archive), @('-WindowManifest', $Manifest), @('-WindowSource', $Source))) {
+        if (-not $entry[1]) { throw "$($entry[0]) is required for an independent window" }
+        $fullInput = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($entry[1])
+        if (Test-Inside $fullInput @($fullOutput)) { throw "$($entry[0]) cannot be inside the release output directory" }
+        if ($entry[0] -eq '-WindowSource' -and (Test-Inside $fullOutput @($fullInput))) {
+            throw 'The release output directory cannot be inside -WindowSource'
+        }
+    }
+}

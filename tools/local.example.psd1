@@ -11,8 +11,10 @@
     TempRoot       = ''
     # 输出目录和发版克隆绝不能落进去的目录（源码、备份、生产环境的根目录）。EmuSrc 和被打包的 SDK 总是算在内
     ProtectedRoots = @()
-    # 写之前要求磁盘至少空出多少 GiB；不写就是 120
+    # 写之前要求磁盘至少空出多少 GiB；不写就是 120（build-sdk.ps1 -WindowOnly 是 30）
     # MinFreeGB    = 120
+    # build-sdk.ps1 -WindowOnly 的底子 SDK（经典引擎沿用它的，有 emulator\ 和 build-info.json）；空着就是 <EmuSrc>\sdk-0.53.0
+    WindowBaseSdk  = ''
 
     # ---- 发版（tools\pubrel\release.ps1）
     # 私有隐私规则 privacy-private-rules.json（真名、私人邮箱、主机名、本机目录这类规则）：只放在本机、仓库外面，
@@ -42,6 +44,8 @@
     Baseline       = ''
     # 已审核的许可证目录（里面有 LICENSES\）
     LicensePackage = ''
+    # 应用列表桌面：独立仓库的工作克隆（只读 config/launcher.json 固定的提交），以及已正式签名的 APK
+    LauncherRepo   = ''
     # 随包的桌面 APK，放成 components\<文件名>；哈希固定在 tools\pubrel\config\components.SHA256SUMS.txt
     LauncherApk    = ''
     # 随包的应用安装器 APK（InstallerX-Revived），放成 components\installerx-revived.apk；哈希固定在 tools\pubrel\config\components.SHA256SUMS.txt
@@ -51,8 +55,11 @@
     # 7-Zip 的 7z.exe；空着就找 PATH，再找 Program Files 下的
     SevenZip       = ''
     # 三个源码仓库（qemu、gfxstream、crashpad）本地回放的目录，下面是没有 remote 的 qemu\、gfxstream\、crashpad\：
-    # release-chain.ps1 按这一版的补丁回放 release/0.<N> 和 tag，发布脚本从这里推（清单的 SrcRoot）
+    # release-chain.ps1 按这一版的补丁回放 release/<X>.<Y> 和 tag，发布脚本从这里推（清单的 SrcRoot）
     SrcRoot        = ''
+    # 新引擎构建时的源码树根（emu-main-next 的检出，比如 E:\next\aosp；goldfish 在 hardware\generic\goldfish）：
+    # release-chain.ps1 带 -NextEngine 时用它逐提交核对回放出的树；不带新引擎时不要求有这个键
+    NextSrc        = ''
 
     # ---- arm64 执行桥载荷（tools\gate\stage-payload.ps1）
     # 已冻结的载荷目录，里面就是 libmodavd_bridge.so、libmodavd_gate.so、modavd_bridge.rc；给了就只认它
@@ -60,6 +67,10 @@
     # 不给 GatePayload 时两个 .so 各自的位置；空着就是 bridge\scripts 编出来的默认位置（%TEMP%\modavd-nbbridge\……）
     BridgeSo       = ''
     GateSo         = ''
+    # 新引擎整包的可选执行桥：只接受同一版本的两个 -Next 产物，不复用经典库。
+    # 两项留空就不带。整包带上也不为实例自动开启。
+    NextBridgeSo   = ''
+    NextGateSo     = ''
     # 启动预读的客体程序 modavd-prefetch（不在 GatePayload 里时）；空着就是 prefetch\scripts 编出来的默认位置（%TEMP%\modavd-prefetch\）
     PrefetchBin    = ''
 }

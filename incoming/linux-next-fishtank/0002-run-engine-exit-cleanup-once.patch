@@ -1,0 +1,45 @@
+From 5621502ca5cd751830a4ebc12a1285c9ef323e7f Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:42:55 +0800
+Subject: [PATCH] =?UTF-8?q?Fishtank=20=E5=85=B3=E9=97=AD=E6=97=B6=E5=8F=AA?=
+ =?UTF-8?q?=E6=89=A7=E8=A1=8C=E4=B8=80=E6=AC=A1=E5=BC=95=E6=93=8E=E9=80=80?=
+ =?UTF-8?q?=E5=87=BA=E5=9B=9E=E8=B0=83?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+窗口关闭和析构都可能清理连接。先清空回调，再执行它，避免依赖移动后 std::function 是否为空。
+---
+ .../aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp    | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index cd486513..9abeb51b 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -149,6 +149,7 @@
+ #include <string>
+ #include <string_view>
+ #include <unordered_map>
++#include <utility>
+ #include <vector>
+ 
+ #ifdef __linux__
+@@ -1299,7 +1300,7 @@ EmulatorQtWindow::~EmulatorQtWindow() {
+     // reach the window.
+     mSafeShutdown->detach();
+     if (mEngineExitCleanup) {
+-        auto cleanup = std::move(mEngineExitCleanup);
++        auto cleanup = std::exchange(mEngineExitCleanup, {});
+         cleanup();
+     }
+     if (mStreamer) {
+@@ -2711,7 +2712,7 @@ void EmulatorQtWindow::slot_clearInstance() {
+     mDecoupledExitPolicy->markClosed();
+     mEngineExitTimer.stop();
+     if (mEngineExitCleanup) {
+-        auto cleanup = std::move(mEngineExitCleanup);
++        auto cleanup = std::exchange(mEngineExitCleanup, {});
+         cleanup();
+     }
+     if (mStreamer) {

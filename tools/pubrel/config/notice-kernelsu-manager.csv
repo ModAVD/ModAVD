@@ -1,0 +1,2 @@
+External Library Name,Link to License,License Name,Binaries using the license,URL,ModAVD note
+KernelSU v{version} Manager,https://www.gnu.org/licenses/gpl-3.0.html,GPL-3.0-or-later,./{directory}/manager.apk,{source}/manager/,Official unmodified APK. Full text in LICENSES\GPL-3.0.txt.

@@ -1,0 +1,41 @@
+{
+  "version": "0.52.0",
+  "manager": "0.52.0",
+  "components": {
+    "extras": "0.49.0",
+    "ime": "0.51.0",
+    "kernelsu": "0.52.0"
+  },
+  "issues": [
+    {
+      "issue": 483,
+      "prs": [],
+      "kind": "keep",
+      "note": "修它的 ModAVD/ModAVD#549 是经典引擎 incoming/ 里的补丁，0.52.0 经典没重编，没收进这一版，等经典重编那版再关"
+    },
+    {
+      "issue": 499,
+      "prs": [
+        "ModAVD#500",
+        "ModAVDManager#343",
+        "ModAVDManager#382"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 535,
+      "prs": [],
+      "kind": "keep",
+      "note": "其中 ModAVD/ModAVD#563 的旋转重试是经典引擎 incoming/ 里的补丁，0.52.0 经典没重编，没收进这一版，等经典重编那版再关"
+    },
+    {
+      "issue": 536,
+      "prs": [
+        "ModAVDManager#386"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}

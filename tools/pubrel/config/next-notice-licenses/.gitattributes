@@ -1,0 +1,2 @@
+# Copyright/license snapshots are exact upstream bytes, including line endings and spacing.
+*.txt -text -whitespace
