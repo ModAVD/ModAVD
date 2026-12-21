@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -18,9 +17,8 @@ import tempfile
 import time
 import zipfile
 
-SPEC = importlib.util.spec_from_file_location("modavd_assembler", Path(__file__).with_name("package.py"))
-assembler = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(assembler)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import package as assembler
 
 TRANSPORT = "modavd-update-manifest.json"
 DIRECTORIES = ("sdk/emulator", "ModAVD.app", "tools", "components", "licenses", "provenance")

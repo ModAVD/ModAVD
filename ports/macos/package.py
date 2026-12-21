@@ -20,7 +20,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import types
 import uuid
 import zipfile
 from xml.parsers.expat import ExpatError
@@ -37,6 +36,8 @@ MARKER = ".modavd-macos-package.json"
 MANIFEST = "PACKAGE-MANIFEST.json"
 SDK_CATALOGUE = "provenance/runtime/sdk-catalogue.json"
 PLATFORM = "macos-arm64"
+CORE_RECEIPT = "modavd-macos-core-v1"
+CORE_PROJECTS = ("external/qemu", "hardware/google/gfxstream", "external/crashpad")
 QEMU = ("qemu/darwin-aarch64/qemu-system-aarch64", "qemu/darwin-aarch64/qemu-system-aarch64-headless")
 HVF = "com.apple.security.hypervisor"
 PROGRAM_DIRS = ("sdk/emulator", "tools", "ModAVD.app", "provenance", "licenses")
@@ -379,25 +380,20 @@ def verify_receipt(directory, files):
 
 
 def manager_module():
-    path = ROOT / "ports/macos/manager/build.py"
-    module = types.ModuleType("modavd_manager_builder")
-    module.__file__ = str(path)
-    exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
-    return module
+    from manager import build
+    return build
 
 
-def validate_inputs(args):
-    emulator, manager, runtime = args.emulator, args.manager, args.runtime_root
-    for directory in (emulator, manager, runtime):
-        if directory.is_symlink() or not directory.is_dir():
-            fail(f"Input is not a real directory: {directory}")
-    builder = manager_module()
-    version, build_id = builder.package_identity(args.version, args.build)
+def check_core(emulator, profile, build_id, builder):
+    if emulator.is_symlink() or not emulator.is_dir():
+        fail("Core must be a real directory")
     for name in ("emulator", "qemu-img"):
         arm64_executable(emulator / name)
     verify_hypervisor(emulator)
+    if (emulator / "source.properties").is_symlink():
+        fail("Linked core properties are unsupported")
     props = properties(emulator / "source.properties")
-    if args.profile == "official-validation":
+    if profile == "official-validation":
         if props.get("Pkg.BuildId") != "16740729" or props.get("Pkg.Revision") not in ("37.2.13", "37.2.13.0"):
             fail("official-validation requires unchanged official emulator 37.2.13 / build 16740729")
     else:
@@ -406,19 +402,102 @@ def validate_inputs(args):
         headless = emulator / QEMU[1]
         if not contains(headless, b"free-page-reporting"):
             fail("Custom core lacks the free-page-reporting capability marker")
-        if args.core_receipt is None:
-            fail("Custom builds require --core-receipt with source identity and complete file hashes")
+    for name in ("NOTICE.txt", "NOTICE.csv"):
+        if (emulator / name).is_symlink() or not (emulator / name).is_file() or not (emulator / name).stat().st_size:
+            fail("Core lacks license inventory: " + name)
+    return props
+
+
+def core_state(emulator):
+    # Guard the interval between hashing and checking signatures without
+    # reading the entire emulator a second time. Never persist this snapshot.
+    if emulator.is_symlink() or not emulator.is_dir():
+        fail("Core must be a real directory")
+    def stamp(path):
+        st = path.lstat()
+        return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return {p: stamp(p) for p in (emulator, *entries(emulator))}
+
+
+def core_files(emulator, *, verified=None):
+    if signature_xattrs(emulator):
+        fail("Expected a file-based core bundle signature")
+    files, folded = {}, set()
+    for path in entries(emulator):
+        name = path.relative_to(emulator).as_posix()
+        if name.lower() in folded:
+            fail("Case-ambiguous core entry: " + name)
+        folded.add(name.lower())
+        if path.is_symlink():
+            target = os.readlink(path)
+            files[name] = {"type": "symlink", "target": target, "sha256": hashlib.sha256(target.encode()).hexdigest()}
+        elif path.is_dir():
+            if signature_xattrs(path):
+                fail("Directory signatures cannot travel in an update: " + name)
+        else:
+            mode = stat.S_IMODE(path.stat().st_mode)
+            if verified is None:
+                sha = digest(path)
+            else:
+                # Only verify() supplies its freshly computed inventory.
+                item = verified.get("sdk/emulator/" + name)
+                if not item or item.get("type") != "file" or item["mode"] != mode or item["bytes"] != path.stat().st_size:
+                    fail("Core file differs from the verified package: " + name)
+                sha = item["sha256"]
+            files[name] = {"type": "file", "mode": mode, "sha256": sha}
+    return files
+
+
+def verify_core_receipt(emulator, receipt, props, *, verified=None):
+    if (not isinstance(receipt, dict) or not isinstance(receipt.get("source"), dict)
+            or not receipt["source"] or not isinstance(receipt.get("files"), dict) or not receipt["files"]):
+        fail("Core receipt requires source identity and complete files")
+    if "format" not in receipt:
+        # A damaged versioned receipt must not opt into the historical schema.
+        if set(receipt) != {"source", "files"} or {"manifestSha256", "buildRecordSha256"} & receipt["source"].keys():
+            fail("Core receipt without format contains versioned fields")
+        actual = core_files(emulator, verified=verified)
+        for name, expected in receipt["files"].items():
+            if isinstance(expected, str) and actual.get(name, {}).get("type") == "file":
+                actual[name] = actual[name]["sha256"]
+        if actual != receipt["files"]:
+            fail("Legacy core receipt differs from the signed file map")
+        return
+    source = receipt["source"]
+    projects = source.get("projects")
+    if (set(receipt) != {"format", "platform", "buildId", "revision", "source", "files"}
+            or receipt["format"] != CORE_RECEIPT or receipt["platform"] != PLATFORM
+            or receipt["buildId"] != props["Pkg.BuildId"] or receipt["revision"] != props["Pkg.Revision"]
+            or set(source) != {"projects", "manifestSha256", "buildRecordSha256"}
+            or not isinstance(projects, dict) or "external/qemu" not in projects
+            or projects.keys() - set(CORE_PROJECTS)
+            or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{40}", v) or v == "0" * 40
+                   for v in projects.values())
+            or any(not isinstance(source[k], str) or not re.fullmatch(r"[0-9a-f]{64}", source[k])
+                   for k in ("manifestSha256", "buildRecordSha256"))):
+        fail("Core receipt source or build identity mismatch")
+    if receipt["files"] != core_files(emulator, verified=verified):
+        fail("Core receipt differs from the signed file map")
+
+
+def validate_inputs(args):
+    emulator, manager, runtime = args.emulator, args.manager, args.runtime_root
+    for directory in (manager, runtime):
+        if directory.is_symlink() or not directory.is_dir():
+            fail(f"Input is not a real directory: {directory}")
+    builder = manager_module()
+    version, build_id = builder.package_identity(args.version, args.build)
+    props = check_core(emulator, args.profile, build_id, builder)
+    if args.profile == "custom" and args.core_receipt is None:
+        fail("Custom builds require --core-receipt with source identity and complete file hashes")
     core = {"profile": args.profile, "sourceProperties": props,
             "identity": "local-signed-input" if args.profile == "official-validation" else "custom-build-receipt"}
     if args.core_receipt:
-        receipt = json.loads(args.core_receipt.read_text())
-        if not isinstance(receipt.get("source"), dict) or not receipt["source"] or not receipt.get("files"):
-            fail("Core receipt requires source identity and complete files")
-        verify_receipt(emulator, receipt["files"])
+        if args.core_receipt.is_symlink() or not args.core_receipt.is_file():
+            fail("Expected a regular core receipt")
+        receipt = mgr_component.read_json(args.core_receipt)
+        verify_core_receipt(emulator, receipt, props)
         core["receipt"] = receipt
-    for name in ("NOTICE.txt", "NOTICE.csv"):
-        if not (emulator / name).is_file() or not (emulator / name).stat().st_size:
-            fail("Core lacks license inventory: " + name)
     state = builder.source_state(args.manager_source, args.manager_revision)
     if args.manager_component:
         pin = args._manager_release
@@ -429,7 +508,7 @@ def validate_inputs(args):
         if receipt["toolchain"] != builder.pinned_go(args.manager_source):
             fail("Manager component toolchain differs from the frozen source")
     else:
-        receipt = json.loads((manager / builder.RECEIPT).read_text())
+        receipt = mgr_component.read_json(manager / builder.RECEIPT)
         if (receipt.get("schema") != builder.RECEIPT_SCHEMA or receipt.get("upstream") != builder.UPSTREAM or
                 receipt.get("platform") != PLATFORM or receipt.get("version") != version or
                 type(receipt.get("build")) is not type(build_id) or receipt["build"] != build_id or
@@ -440,7 +519,7 @@ def validate_inputs(args):
         if (set(binaries) != {"modavd", "modavd-manager"} or
                 any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in binaries.values())):
             fail("Manager receipt lacks the built host executable identities")
-        checksums = json.loads((manager / "SHA256SUMS.json").read_text())
+        checksums = mgr_component.read_json(manager / "SHA256SUMS.json")
         verify_receipt(manager, {**checksums, "SHA256SUMS.json": digest(manager / "SHA256SUMS.json")})
         for name in ("tools/modavd", "tools/modavd-manager", "ModAVD.app/Contents/MacOS/ModAVD"):
             arm64_executable(manager / name)
@@ -612,14 +691,15 @@ def verify(output):
         fail("Output lacks an owned package marker")
     if (output / MANIFEST).is_symlink() or not (output / MANIFEST).is_file():
         fail("Output lacks its immutable inventory")
-    marker = json.loads((output / MARKER).read_text())
-    manifest = json.loads((output / MANIFEST).read_text())
+    marker = mgr_component.read_json(output / MARKER)
+    manifest = mgr_component.read_json(output / MANIFEST)
     if (marker.get("schema") != 1 or marker.get("tool") != "ModAVD macOS local assembler" or
             manifest.get("schema") not in (2, INVENTORY_SCHEMA) or manifest.get("owner") != marker.get("owner") or
             manifest.get("platform") != PLATFORM or manifest.get("profile") not in ("custom", "official-validation")):
         fail("Package marker and inventory disagree")
-    version, build_id = manager_module().package_identity(manifest.get("version"), manifest.get("build"))
-    identity = json.loads((output / "modavd-manifest.json").read_text())
+    builder = manager_module()
+    version, build_id = builder.package_identity(manifest.get("version"), manifest.get("build"))
+    identity = mgr_component.read_json(output / "modavd-manifest.json")
     if any(identity.get(key) != manifest.get(key) for key in ("platform", "version", "build", "channel", "profile")):
         fail("Package manifest and runtime identity disagree")
     if (version != manifest["version"] or build_id != manifest["build"]
@@ -635,13 +715,27 @@ def verify(output):
             if isinstance(entry, dict) and entry.get("type") == "symlink":
                 entry.pop("mode", None)
     include_components = any(name.startswith("components/") for name in files)
-    if inventory(output, legacy=legacy, include_components=include_components) != files:
+    emulator = output / "sdk/emulator"
+    before = core_state(emulator) if not legacy and manifest["profile"] == "custom" else None
+    checked = inventory(output, legacy=legacy, include_components=include_components)
+    if checked != files:
         fail("Package payload differs from its inventory")
     manager = manifest.get("manager") or {}
     if (isinstance(manager, dict) and manager.get("schema") == mgr_component.SCHEMA) or "manager" in (identity.get("components") or {}):
         verify_component_provenance(output, manager, identity)
-    verify_signatures(output / "sdk/emulator", bundle=manifest.get("profile") == "custom")
-    verify_hypervisor(output / "sdk/emulator")
+    verify_signatures(emulator, bundle=manifest.get("profile") == "custom")
+    if legacy:
+        verify_hypervisor(emulator)
+    else:
+        props = check_core(emulator, manifest["profile"], build_id, builder)
+        core = mgr_component.read_json(output / "provenance/core.json")
+        if (not isinstance(core, dict) or core != manifest.get("core") or core.get("profile") != manifest["profile"]
+                or props != core.get("sourceProperties") or props != manifest.get("emulatorProperties")):
+            fail("Core provenance differs from the packaged core")
+        if manifest["profile"] == "custom":
+            verify_core_receipt(emulator, core.get("receipt"), props, verified=checked)
+            if core_state(emulator) != before:
+                fail("Core changed during package verification")
     verify_signatures(output / "ModAVD.app", bundle=True)
     verify_signatures(output / "tools")
     if legacy:

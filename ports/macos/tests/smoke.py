@@ -256,6 +256,9 @@ class Smoke:
         link.symlink_to("X.class")
         self.sign_core(core)
         receipt = core.with_suffix(".json")
+        if slug in ("quick", "modern", "component"):
+            self.core_receipt(core, build_id, receipt)
+            return core, receipt
         files = {path.relative_to(core).as_posix(): digest(path)
                  for path in core.rglob("*") if path.is_file() and not path.is_symlink()}
         files[link.relative_to(core).as_posix()] = {
@@ -265,6 +268,35 @@ class Smoke:
         if missing_hvf is None:
             self.release_module().assembler.verify_hypervisor(core)
         return core, receipt
+
+    def core_receipt(self, core, build, receipt):
+        # The revision is synthetic. No developer checkout or real build metadata is read.
+        manifest, record = self.work / "fixture-manifest.xml", self.work / "fixture-build.txt"
+        revision = digest(self.work / "fixture.c", "sha1")
+        project = f'<project name="synthetic" path="external/qemu" revision="{revision}"/>'
+        manifest.write_text(f'<manifest>{project}<project name="local/build-only" revision="{revision}"/></manifest>')
+        record.write_text(f"Synthetic build in {self.work}")
+        cmd = (sys.executable, self.port / "core.py", "--emulator", core, "--build", build,
+               "--source-manifest", manifest, "--build-record", record)
+        self.run(*cmd, "--output", receipt)
+        self.run(*cmd, "--verify", receipt)
+        self.run(*cmd, "--output", receipt, reject="Refusing to overwrite")
+        self.run(*cmd, "--output", core / "invalid.json", reject="outside the core")
+        self.run(*cmd[:-1], core / "source.properties", "--verify", receipt, reject="build records outside the core")
+        raw = receipt.read_text()
+        data = json.loads(raw)
+        require(str(self.work) not in raw and data["source"]["projects"] == {"external/qemu": revision}
+                and data["source"]["manifestSha256"] == digest(manifest)
+                and data["source"]["buildRecordSha256"] == digest(record)
+                and data["files"]["Resources/linked-class"]["type"] == "symlink"
+                and data["files"]["emulator"]["mode"] & 0o100, "Incomplete core receipt")
+        record.write_text("changed")
+        self.run(*cmd, "--verify", receipt, reject="differs from the signed files or build inputs")
+        manifest.write_text('<manifest><project name="synthetic" path="external/qemu" revision="main"/></manifest>')
+        self.run(*cmd, "--verify", receipt, reject="pinned revision")
+        manifest.write_text(f'<manifest>{project}<extend-project name="synthetic" revision="main"/></manifest>')
+        self.run(*cmd, "--verify", receipt, reject="flattened repo manifest")
+        print("Core receipt generation, verification, privacy and source drift checks passed.", flush=True)
 
     def assemble(self, manager, version, build_id, core, receipt, output, reject=None):
         self.run(sys.executable, self.port / "package.py", "assemble", "--runtime-root", self.runtime,
@@ -307,6 +339,16 @@ class Smoke:
 
     def release(self, package, version, build_id):
         self.run(sys.executable, self.port / "package.py", "verify", "--output", package)
+        inventory = package / "PACKAGE-MANIFEST.json"
+        original = inventory.read_bytes()
+        mismatch = json.loads(original)
+        mismatch["core"]["receipt"]["source"] = {"changed": True}
+        try:
+            write_json(inventory, mismatch)
+            self.run(sys.executable, self.port / "package.py", "verify", "--output", package,
+                     reject="Core provenance differs")
+        finally:
+            inventory.write_bytes(original)
         archive = self.work / "assets" / f"ModAVD-{version}-macos-arm64.zip"
         self.run(sys.executable, self.port / "release.py", "--source", package, "--output", archive)
         catalogue = json.loads((package / "provenance/runtime/sdk-catalogue.json").read_text())
@@ -430,9 +472,7 @@ class Smoke:
     def quick(self, executable):
         """Exercise real tools in a disposable checkout, without creating a package."""
         self.patch_sdk_catalogue(executable, "legacy")
-        spec = importlib.util.spec_from_file_location("modavd_assembler", self.port / "package.py")
-        assembler = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(assembler)
+        assembler = self.release_module().assembler
         core, receipt = self.core_fixture("quick", 38, executable)
         assembler.verify_receipt(core, json.loads(receipt.read_bytes())["files"])
         for path in assembler.entries(core):
@@ -465,6 +505,16 @@ class Smoke:
             self.fetch(manager / "tools/modavd", executable)
             if slug == "legacy":
                 self.reject_mutations(manager, version, build_id, core, receipt)
+            if slug == "modern":
+                bad = self.work / "mismatched-receipt.json"
+                invalid = self.work / "mismatched-receipt-package"
+                data = json.loads(receipt.read_bytes())
+                write_json(bad, dict(data, buildId="mas-38"))
+                self.assemble(manager, version, build_id, core, bad, invalid, reject="Core receipt source or build identity")
+                del data["files"]["Resources/linked-class"]
+                write_json(bad, data)
+                self.assemble(manager, version, build_id, core, bad, invalid, reject="differs from the signed file map")
+                require(not invalid.exists(), "A mismatched core receipt was published")
             output = self.work / f"package-{slug}"
             self.assemble(manager, version, build_id, core, receipt, output)
             if slug == "legacy":
