@@ -155,6 +155,7 @@ If ModAVD is useful to you, a Star is welcome.
 - In the current version, crash dumps stay on your computer, and the emulator does not upload them to Google.
 - **Fetch components** only contacts the download mirrors after you click it (or run `components fetch`), and **Collect problem info** only packs files locally and uploads nothing.
 - An update check or download that you trigger explicitly in the manager or the CLI is component behavior started by you, and it is not the same as the emulator's own network activity.
+- Versions with a **Usage count** switch under **Settings → General** in the manager report the ModAVD and Android versions, whether the data disk is encrypted, the system and architecture, the GPU maker and the start result after an instance starts. It is on by default and can be turned off; it contains nothing that identifies you.
 
 For details see [Privacy](https://modavd.github.io/en/guide/privacy) on the docs site.
 
