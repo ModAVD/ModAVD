@@ -158,13 +158,13 @@ index 9abeb51..498aded 100644
 @@ -2301,6 +2301,9 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
      using android::emulation::control::Image;
      using android::emulation::control::ImageFormat;
- 
+
 +#ifdef __linux__
 +    mPrimaryFrameSequence.store(-1, std::memory_order_relaxed);
 +#endif
      connect(this, &EmulatorQtWindow::frameReady, this,
              &EmulatorQtWindow::slot_updateGuestScreen);
- 
+
 @@ -2339,6 +2342,9 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
                  mActiveDisplayId = image->format().display();
  #ifdef __linux__
@@ -181,7 +181,7 @@ index a0dc17f..a1a24e4 100644
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 @@ -541,6 +541,14 @@ public slots:
      bool event(QEvent* ev) override;  // Used to resume the MV on un-minimize
- 
+
  public:
 +#ifdef __linux__
 +    // Preview's streamScreenshot sequence advances for renderer frames, not
@@ -195,7 +195,7 @@ index a0dc17f..a1a24e4 100644
          return mMainLoopThread && mMainLoopThread->isRunning();
      }
 @@ -558,6 +566,9 @@ signals:
- 
+
  private:
      std::unique_ptr<SharedMemoryRenderer> mSharedMemoryRenderer;
 +#ifdef __linux__
