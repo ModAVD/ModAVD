@@ -657,6 +657,12 @@ class VerifyRelease(unittest.TestCase):
                 with self.assertRaises(ValueError) as caught:
                     release_records.read_archive(raw, s.version)
                 self.assertIn(name, str(caught.exception))
+        # the last member's central directory record claims more bytes than the member holds
+        raw = bytearray(packed_records(files.items()))
+        record = raw.rindex(b"PK\x01\x02")
+        raw[record + 24:record + 28] = (500).to_bytes(4, "little")
+        with self.assertRaisesRegex(ValueError, "not the size the archive declares"):
+            release_records.read_archive(bytes(raw), s.version)
 
     def check(self, s, *needles):
         problems, info = s.run()

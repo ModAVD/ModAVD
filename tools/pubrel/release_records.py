@@ -29,7 +29,10 @@ def read_archive(raw, version):
                     raise ValueError(f"{archive_name(version)}: duplicate member {name!r}")
                 if info.file_size > LIMIT:
                     raise ValueError(f"{archive_name(version)}: member {name!r} exceeds 16 MiB")
-                records[name] = archive.read(info)
+                data = archive.read(info)
+                if len(data) != info.file_size:
+                    raise ValueError(f"{archive_name(version)}: member {name!r} is not the size the archive declares")
+                records[name] = data
     except (BadZipFile, EOFError, OSError, RuntimeError, UnicodeError, ZlibError) as exc:
         raise ValueError(f"{archive_name(version)}: cannot read {where!r}: {exc}") from exc
     if missing := required - records.keys():
