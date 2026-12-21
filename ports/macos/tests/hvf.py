@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 from pathlib import Path
 import platform
@@ -13,16 +12,12 @@ import subprocess
 import sys
 import tempfile
 
-SPEC = importlib.util.spec_from_file_location("modavd_package", Path(__file__).resolve().parents[1] / "package.py")
-assembler = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(assembler)
-
 
 def run(*args, timeout=30):
     return subprocess.run(args, check=True, stdout=subprocess.PIPE, timeout=timeout).stdout
 
 
-def probe(parent):
+def probe(parent, assembler):
     supported = run("/usr/sbin/sysctl", "-n", "kern.hv_support").strip()
     if supported != b"1":
         raise RuntimeError("Hypervisor.framework is unavailable on this host")
@@ -49,7 +44,11 @@ def main():
     args = parser.parse_args()
     if sys.platform != "darwin" or platform.machine() != "arm64":
         parser.error("Apple Silicon macOS required")
-    result = {"hvf": probe(args.work_parent), "qemu_checked": []}
+    # Keep --help and unsupported hosts independent of the packaging toolchain.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import package as assembler
+
+    result = {"hvf": probe(args.work_parent, assembler), "qemu_checked": []}
     if args.core:
         assembler.verify_hypervisor(args.core)
         for name in assembler.QEMU:
