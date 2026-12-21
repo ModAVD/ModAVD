@@ -1,0 +1,2 @@
+5ee2914fe24b3d3957a3edc68f138eb45ddde5229800a210642bdf0d0bd4eb77  ModAVD-0.56.0-sources.zip
+0048ff0de5decb3222a81f644ee22e52acee3e6e7f695f5e11e339c79044927b  ModAVD-0.56.0-win-x64.zip

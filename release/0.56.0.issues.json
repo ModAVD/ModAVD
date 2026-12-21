@@ -1,0 +1,33 @@
+{
+  "version": "0.56.0",
+  "manager": "1.1.0",
+  "components": {
+    "bridge": "v1.0.0",
+    "community_flutter": "v0.55.0-flutterui.3",
+    "community_nuxtui": "v0.45.0-nuxtui.3",
+    "extras": "v1.0.0",
+    "ime": "v1.1.0",
+    "installerx": "26.09",
+    "kernelsu": "v1.0.0",
+    "launcher": "v1.4.1",
+    "manager": "v1.1.0"
+  },
+  "issues": [
+    {
+      "issue": 751,
+      "prs": [
+        "ModAVD#753"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 783,
+      "prs": [
+        "ModAVDManager#578"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}
