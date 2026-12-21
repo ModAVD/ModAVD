@@ -1,4 +1,41 @@
 {
+  "v0.56.0": {
+    "ModAVD": [
+      "linux-next-keymap.feat.md",
+      "linux-next-window-fps.feat.md"
+    ],
+    "ModAVDManager": [
+      "576-next-keymap-live.fix.md",
+      "linux-x64-manager.feat.md"
+    ],
+    "_auto_modavd": [
+      "linux-next-keymap.feat.md"
+    ]
+  },
+  "v0.55.2": {
+    "ModAVDManager": [
+      "576-next-keymap-live.fix.md",
+      "linux-x64-manager.feat.md"
+    ],
+    "ModAVD": [
+      "linux-next-keymap.feat.md"
+    ],
+    "_auto_modavd": [
+      "linux-next-keymap.feat.md"
+    ]
+  },
+  "v0.55.1": {
+    "ModAVDManager": [
+      "576-next-keymap-live.fix.md",
+      "linux-x64-manager.feat.md"
+    ],
+    "ModAVD": [
+      "linux-next-keymap.feat.md"
+    ],
+    "_auto_modavd": [
+      "linux-next-keymap.feat.md"
+    ]
+  },
   "v0.55.0": {
     "ModAVDManager": [
       "576-next-keymap-live.fix.md",
