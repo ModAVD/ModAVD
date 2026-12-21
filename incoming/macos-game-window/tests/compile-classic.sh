@@ -30,7 +30,8 @@ python3 -I -B qemu/android/scripts/gen-hw-config.py \
     qemu/android/emu/avd/src/android/avd/hardware-properties.ini generated/android/avd/hw-config-defs.h
 for proto in aemu/protos/services/emulator-controller/emulator_controller.proto \
              qemu/android/android-grpc/client/proto/grpc_endpoint_description.proto \
-             qemu/android/emu/metrics/protos/studio_stats.proto qemu/android/emu/protos/xr_emulator_conn.proto; do
+             qemu/android/emu/metrics/protos/studio_stats.proto \
+             qemu/android/emu/protos/automation.proto qemu/android/emu/protos/xr_emulator_conn.proto; do
     protoc -I "$(dirname "$proto")" -I "$(brew --prefix protobuf)/include" --cpp_out=generated "$proto"
 done
 

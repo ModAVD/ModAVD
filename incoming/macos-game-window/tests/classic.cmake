@@ -13,7 +13,11 @@ qt6_wrap_ui(forms
     "${pages}/microphone/src/android/skin/qt/extended-pages/microphone-page.ui"
     "${pages}/snapshot/src/android/skin/qt/extended-pages/snapshot-page.ui")
 add_library(classic-window OBJECT ${forms}
-    "${qt}/emulator-qt-window.cpp" "${qt}/emulator-container.cpp" "${qt}/tool-window.cpp")
+    "${qt}/emulator-qt-window.cpp" "${qt}/emulator-container.cpp" "${qt}/tool-window.cpp"
+    "${qemu}/android-qemu2-glue/main.cpp")
+# Match the windowed ARM64 entry point in android/build/cmake/android.cmake.
+set_source_files_properties("${qemu}/android-qemu2-glue/main.cpp" PROPERTIES
+    COMPILE_DEFINITIONS "NEED_CPU_H;CONFIG_ANDROID")
 target_compile_features(classic-window PRIVATE cxx_std_17)
 target_compile_definitions(classic-window PRIVATE
     __STDC_LIMIT_MACROS=1 __STDC_FORMAT_MACROS=1 _FILE_OFFSET_BITS=64 _LARGEFILE_SOURCE)
@@ -30,6 +34,7 @@ target_include_directories(classic-window PRIVATE
     "${modules}/aemu-gl-bridge/src" "${modules}/aemu-ui-headless/include"
     "${modules}/aemu-ui-widgets/src" "${qemu}/android/emu/cmdline/include"
     "${qemu}" "${qemu}/android-qemu2-glue/config/darwin-aarch64"
+    "${qemu}/android-qemu2-glue/config/target-arm64" "${qemu}/android/android-net"
     "${qemu}/android/android-emu" "${qemu}/android/android-emu-base"
     "${qemu}/android/android-emu/android/ver/include" "${qemu}/android/third_party/modem-simulator"
     "${qemu}/android/android-grpc/client/include" "${qemu}/android/android-grpc/utils/include"
@@ -38,7 +43,7 @@ target_include_directories(classic-window PRIVATE
     "${CLASSIC_ROOT}/gfx/third_party/glm/include" "${CLASSIC_ROOT}/gfx/third_party/opengl/include"
     "${CLASSIC_ROOT}/crash" "${CLASSIC_ROOT}/crash/third_party/mini_chromium/mini_chromium"
     "${PROTOBUF_INCLUDE}" "${GRPC_INCLUDE}" "${AVCODEC_INCLUDE}" "${qemu}/include")
-foreach(part adb/interface agents avd base check crashreport feature files hardware
+foreach(part adb/interface agents avd base check crashreport feature files gps hardware
              host-common metrics sockets telephony utils)
     target_include_directories(classic-window PRIVATE "${qemu}/android/emu/${part}/include")
 endforeach()
