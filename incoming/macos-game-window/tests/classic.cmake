@@ -52,6 +52,8 @@ foreach(page camera car display microphone settings snapshot telephony)
 endforeach()
 
 if(APPLE)
+    # Classic's Darwin toolchain uses this for the host camera headers.
+    target_compile_definitions(classic-window PRIVATE _DARWIN_C_SOURCE=1)
     enable_language(OBJCXX)
     add_executable(game-window-cocoa game-window-cocoa.mm
         "${modules}/aemu-ui-common/src/android/skin/qt/mac-native-window.mm")
