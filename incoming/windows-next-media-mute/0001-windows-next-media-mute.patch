@@ -27,8 +27,7 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-titl
 index c2603aa37e34fe1e81a7fd4a4cd2fbd172b7824a..6eafdea13bdddf13f61cc6e41f4cb5cea700053b 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
-@@ -1135,6 +1135,16 @@ void LeanTitleBar::setKeymapStopState(bool visible, bool stopped) {
-     mKeymapStop->setVisible(visible);
+@@ -1136,4 +1136,14 @@ void LeanTitleBar::setKeymapStopState(bool visible, bool stopped) {
  }
 
 +void LeanTitleBar::setMediaMuted(bool muted) {
@@ -43,7 +42,6 @@ index c2603aa37e34fe1e81a7fd4a4cd2fbd172b7824a..6eafdea13bdddf13f61cc6e41f4cb5ce
 +
  void LeanTitleBar::setVolumeAvailable(bool available, const QString& reason) {
      mVolumeAvailable = available;
-     if (!mVolume) {
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
 index d4c37e1091838f6e2f1982c1f1c0121891a0341a..b9c20a06462c7774d53d83d1c05ffd6d9be9c719 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
