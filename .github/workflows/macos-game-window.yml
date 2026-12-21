@@ -1,0 +1,41 @@
+name: Classic game window
+
+on:
+  pull_request:
+    paths:
+      - 'incoming/macos-game-window/**'
+      - '.github/workflows/macos-game-window.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  window:
+    name: Apple Silicon Qt first show
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile the two new headers from the incoming patch
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          brew install qtbase
+          src=android/android-ui/modules/aemu-ui-qt/src
+          qt="$src/android/skin/qt"
+          incoming="$GITHUB_WORKSPACE/incoming/macos-game-window"
+          mkdir "$RUNNER_TEMP/window"
+          cd "$RUNNER_TEMP/window"
+          git apply --no-index --include="$qt/game-window-presentation.h" \
+            --include="$qt/internal/posix/game-window-gate.h" \
+            "$incoming/0001-macos-delay-first-game-window.patch"
+          cmake -S "$incoming/tests" -B build -DAEMU_UI_SRC="$PWD/$src" \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix qtbase)"
+          cmake --build build --parallel 2
+          ctest --test-dir build --verbose --output-on-failure
