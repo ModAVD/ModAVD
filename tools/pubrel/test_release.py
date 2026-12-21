@@ -103,7 +103,8 @@ def synthetic_window_source_baseline(root):
     """Exercise real ZIP, CLI and Git validation, using only synthetic source objects and payload bytes."""
     fixture, baseline, source = root / "tool", root / "baseline", root / "window-source"
     for name in ("tools/local.ps1", "tools/pubrel/release-chain.ps1", "tools/pubrel/release.ps1", "tools/pubrel/release_tools.py",
-                 "tools/pubrel/config/source-projects.txt", "tools/pubrel/config/components.json", "tools/pubrel/component_pins.py", "scripts/window_source.py",
+                 "tools/pubrel/config/source-projects.txt", "tools/pubrel/config/components.json", "tools/pubrel/component_pins.py", "tools/pubrel/release_records.py",
+                 "scripts/window_source.py",
                  "scripts/checks.py", "scripts/privacy.py", "scripts/launcher_compat.py", "manifests/window.xml", "patches/BASE.md",
                  "patches/series.json", "tools/build/window-source-lock.json", "tools/build/window-runtime-files.txt"):
         target = fixture / name
@@ -6203,8 +6204,68 @@ Invoke-Git $Wt add -- tools/example
             with self.assertRaisesRegex(ValueError, "missing Release attachment 1.0.0.changelog-held.json"):
                 release.prepare_history(args)
             files.clear()
-            with self.assertRaisesRegex(ValueError, "missing tools/pubrel/config/changelog.json"):
+            with self.assertRaisesRegex(ValueError, "no release record for this version.*release/1.0.0.md"):
                 release.prepare_history(args)
+
+    def test_history_compact_records_override_flat_and_do_not_fall_back(self):
+        root = self.folder()
+        version, tag = "1.0.0", "v1.0.0"
+        archive = "ModAVD-1.0.0-release-record.zip"
+        args = SimpleNamespace(repository=root, output=root, offline_components=False)
+        files = {f"{version}.{suffix}": b"{}" for suffix in
+                 ("md", "assets.json", "SHA256SUMS.txt", "sources.SHA256SUMS.txt", "components.json",
+                  "issues.json", "changelog.json", "changelog-held.json", "engine-sources.json")}
+        files["1.0.0.changelog.json"] = b'[{"source":"archive"}]'
+
+        def pack():
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as z:
+                for name, value in files.items():
+                    z.writestr(name, value)
+            return data.getvalue()
+
+        raw = pack()
+        downloads = []
+        def gh(*cmd):
+            if cmd[2] == "view":
+                return json.dumps({"assets": [{"name": n} for n in (archive, *files)]}).encode()
+            downloads.append(cmd[cmd.index("--pattern") + 1])
+            self.assertEqual(downloads[-1], archive)
+            return raw
+
+        with (mock.patch.object(release, "previous_release_tag", return_value=tag),
+              mock.patch.object(release, "run", side_effect=gh),
+              mock.patch.object(release, "historic_json", side_effect=AssertionError("unexpected tag fallback"))):
+            release.prepare_history(args)
+            self.assertEqual(downloads, [archive])
+            self.assertEqual(release.load(root / tag / "changelog.json"), [{"source": "archive"}])
+            self.assertEqual({p.name for p in (root / tag).iterdir()}, {
+                "1.0.0.components.json", "1.0.0.engine-sources.json", "1.0.0.changelog.json",
+                "1.0.0.changelog-held.json", "changelog.json", "changelog-held.json"})
+            del files["1.0.0.issues.json"]
+            for raw, error in [(pack(), "1.0.0.issues.json"), (b"not a zip", archive)]:
+                with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                    release.prepare_history(args)
+
+    def test_history_requires_exact_record_on_shared_tag_commit(self):
+        root = self.folder()
+        repo = root / "repo"
+        self.commit_files(repo, {"release/0.55.0.md": b"old",
+                                 "tools/pubrel/config/changelog.json": b'[{"version":"v0.55.0"}]',
+                                 "tools/pubrel/config/changelog-held.json": b"{}"}, "v0.55.0")
+        release.git(repo, "tag", "v0.55.1")
+        for offline in (False, True):
+            args = SimpleNamespace(repository=repo, output=root / str(offline), offline_components=offline)
+            # Fake only the asset listing (no network); ls-tree and the tagged config read are real.
+            real_run = release.run
+            def command(*a, **k):
+                return b'{"assets":[]}' if a[0] == "gh" else real_run(*a, **k)
+            with mock.patch.object(release, "run", side_effect=command):
+                with self.assertRaisesRegex(ValueError, "v0.55.1.*release/0.55.1.md"):
+                    release.prepare_history(args)
+                with mock.patch.object(release, "previous_release_tag", return_value="v0.55.0"):
+                    release.prepare_history(args)
+                self.assertEqual(release.load(args.output / "v0.55.0/changelog.json"), [{"version": "v0.55.0"}])
 
     def test_attachment_export_rejects_new_records(self):
         root = self.folder()
@@ -6325,6 +6386,8 @@ Invoke-Git $Wt add -- tools/example
             if "patch_group" in record:
                 (fixture / "patches" / record["patch_group"] / "fixture.txt").write_text("synthetic", encoding="utf-8")
         previous_tag = "v0.53.0"
+        (fixture / "release").mkdir(exist_ok=True)
+        (fixture / "release/0.53.0.md").write_bytes(b"Previous fixture release\n")
         release.save(fixture / "tools/pubrel/config/changelog-held.json", {})
         release.save(fixture / "tools/pubrel/config/changelog.json", [
             {"version": previous_tag, "build": "0.53.0", "min_automas": None,
