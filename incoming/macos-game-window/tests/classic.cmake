@@ -45,3 +45,16 @@ endforeach()
 foreach(page camera car display microphone settings snapshot telephony)
     target_include_directories(classic-window PRIVATE "${pages}/${page}/src")
 endforeach()
+
+if(APPLE)
+    enable_language(OBJCXX)
+    add_executable(game-window-cocoa game-window-cocoa.mm
+        "${modules}/aemu-ui-common/src/android/skin/qt/mac-native-window.mm")
+    set_target_properties(game-window-cocoa PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
+    target_compile_options(game-window-cocoa PRIVATE -UNDEBUG)
+    target_include_directories(game-window-cocoa PRIVATE
+        "${AEMU_UI_SRC}" "${modules}/aemu-ui-common/include" "${qemu}/android/android-emu-base")
+    target_link_libraries(game-window-cocoa PRIVATE Qt6::Widgets "-framework Cocoa" "-framework Carbon")
+    add_test(NAME qt-cocoa COMMAND game-window-cocoa)
+    set_tests_properties(qt-cocoa PROPERTIES TIMEOUT 25 ENVIRONMENT "QT_QPA_PLATFORM=cocoa")
+endif()

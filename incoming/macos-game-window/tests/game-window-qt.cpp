@@ -39,11 +39,16 @@ int main(int argc, char** argv) {
     QElapsedTimer elapsed;
     elapsed.start();
     GameWindowGate gate(path);
-    auto locked = [&](bool requested) { return gate.waiting(requested); };
+    char idlePath[] = "/tmp/modavd-game-XXXXXX";
+    const int idleFd = mkstemp(idlePath);
+    assert(idleFd >= 0 && flock(idleFd, LOCK_EX | LOCK_NB) == 0);
+    GameWindowGate idleGate(idlePath);
     GameWindowPresentation closed, pending, noFrame;
     {
         QObject owner;
-        closed.hold(&owner, locked, [](bool) { std::abort(); });
+        GameWindowGate closingGate(path);
+        closed.hold(&owner, [&](bool request) { return closingGate.waiting(request); },
+                    [](bool) { std::abort(); });
         assert(closed.deferShow());
     }  // Closing the window must cancel its pending callback.
 
@@ -54,28 +59,33 @@ int main(int argc, char** argv) {
     QObject::connect(&startupTimer, &QTimer::timeout, [&] { ++startup; });
     noFrame.hold(&app, [&](bool requested) {
         assert(!requested);
-        return locked(requested);
+        return idleGate.waiting(requested);
     }, [&](bool requested) {
         assert(!requested);
         ++unrequested;
+        QTimer::singleShot(350, &loop, &QEventLoop::quit);
     });
     auto maskWindowFrame = [&] {
 #ifdef QT_WIDGETS_LIB
         frame.setMask(QRegion(0, 0, 64, 64));
-        if (!pending.held()) {
-            frame.show();
-        }
-        assert(frame.isVisible() == !pending.held());
+        assert(pending.held() && !frame.isVisible());
 #endif
     };
-    pending.hold(&app, locked, [&](bool requested) {
+    pending.hold(&app, [&](bool request) { return gate.waiting(request); }, [&](bool requested) {
         assert(requested && !pending.held() && !pending.deferShow());
         if (cold) {
             assert(elapsed.elapsed() >= 30000);
         }
-        maskWindowFrame();
+        // The real release path shows the already masked frame. An idle
+        // second window has not started its deadline and must still wait.
+        assert(noFrame.held() && unrequested == 0);
+#ifdef QT_WIDGETS_LIB
+        assert(!frame.isVisible() && frame.mask() == QRegion(0, 0, 64, 64));
+        frame.show();
+        assert(frame.isVisible());
+#endif
         ++shown;
-        QTimer::singleShot(350, &loop, &QEventLoop::quit);
+        assert(close(idleFd) == 0);
     });
     if (!pending.held()) {
         startupTimer.start(500);
@@ -96,6 +106,7 @@ int main(int argc, char** argv) {
         assert(close(fd) == 0);
     }
     assert(unlink(path) == 0);
+    assert(unlink(idlePath) == 0);
     std::printf("Qt %s: %s after %lld ms, one show, no startup popup\n",
                 qVersion(), cold ? "timeout" : "unlock",
                 static_cast<long long>(elapsed.elapsed()));
