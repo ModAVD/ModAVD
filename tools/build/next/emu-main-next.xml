@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <!-- Local manifest for the AOSP checkout described in README.md. -->
+  <extend-project name="platform/build/bazel" path="build/bazel">
+    <linkfile src="toplevel.BUILD.bazel" dest="BUILD.bazel" />
+    <linkfile src="toplevel.REPO.bazel" dest="REPO.bazel" />
+    <linkfile src="bzlmod" dest="build/bzlmod" />
+    <linkfile src="bzlmod/aosp.MODULE.bazel" dest="vendor.MODULE.bazel" />
+  </extend-project>
+  <!-- Match goldfish build 17124834. The manifest's studio-main lacks three required protos. -->
+  <extend-project name="platform/tools/analytics-library" path="tools/analytics-library"
+                  base-rev="studio-main" upstream="emu-main-next"
+                  revision="29b3bf3920daf6c5574b3bf4a7c9001e8aecadde" />
+  <!-- The matching startup.proto is used by stage-netsim.ps1 outside this checkout. -->
+  <extend-project name="platform/tools/netsim" path="tools/netsim"
+                  base-rev="main" upstream="emu-main-dev"
+                  revision="80f683d1787dc543c0a43483fd5e650fea2cd172" />
+</manifest>

@@ -1,0 +1,258 @@
+{
+  "version": "0.50.0",
+  "manager": "0.50.0",
+  "components": {
+    "extras": "0.49.0",
+    "ime": "0.49.0",
+    "kernelsu": "0.49.0"
+  },
+  "issues": [
+    {
+      "issue": 6,
+      "prs": [
+        "ModAVDManager#367"
+      ],
+      "kind": "keep",
+      "note": "0.50.0：Windows 新建带执行桥的实例时，首次磁盘回收挪到装桥之后（ModAVDManager#367）。空装首次开机占用的其余部分仍按本 issue 跟踪。"
+    },
+    {
+      "issue": 306,
+      "prs": [
+        "ModAVDManager#364"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 353,
+      "prs": [
+        "ModAVDManager#365"
+      ],
+      "kind": "keep",
+      "note": "0.50.0：Windows 管理器起模拟器时关闭已知的 Vulkan 叠加层（ModAVDManager#365）。nvspcap64.dll、amdihk64.dll 等非 Vulkan 的驱动钩子还没有可靠的按进程关闭办法，issue 留着。"
+    },
+    {
+      "issue": 366,
+      "prs": [
+        "ModAVDManager#346"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 385,
+      "prs": [
+        "ModAVD#547",
+        "ModAVDManager#379"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 400,
+      "prs": [
+        "ModAVD#528"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 408,
+      "prs": [
+        "ModAVD#528"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 412,
+      "prs": [
+        "ModAVD#527",
+        "ModAVDManager#365"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 419,
+      "prs": [
+        "ModAVDManager#366"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 421,
+      "prs": [
+        "ModAVD#530"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 431,
+      "prs": [
+        "ModAVD#526"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 485,
+      "prs": [
+        "ModAVD#526"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 487,
+      "prs": [
+        "ModAVDManager#354"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 488,
+      "prs": [
+        "ModAVD#512",
+        "ModAVDManager#351"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 489,
+      "prs": [
+        "ModAVD#510",
+        "ModAVDManager#353"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 494,
+      "prs": [
+        "ModAVDManager#363"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 496,
+      "prs": [
+        "ModAVDManager#363"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 497,
+      "prs": [
+        "ModAVDManager#363"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 499,
+      "prs": [
+        "ModAVD#500",
+        "ModAVDManager#343"
+      ],
+      "kind": "keep",
+      "note": "0.50.0：窗口按键表协商客体键能力并支持 Android ESCAPE 点按和保持（ModAVD#500），雷电宏分阶段预览与客体键导入（ModAVDManager#343）。能力兼容的后续补丁（ModAVDManager#382）这一版不带，issue 留着。"
+    },
+    {
+      "issue": 503,
+      "prs": [
+        "ModAVDManager#345",
+        "ModAVDManager#347"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 507,
+      "prs": [
+        "ModAVDManager#349"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 508,
+      "prs": [
+        "ModAVDManager#350"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 509,
+      "prs": [
+        "ModAVD#513",
+        "ModAVDManager#352"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 518,
+      "prs": [
+        "ModAVDManager#358"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 519,
+      "prs": [
+        "ModAVDManager#359"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 520,
+      "prs": [
+        "ModAVDManager#360"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 521,
+      "prs": [
+        "ModAVDManager#361"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 522,
+      "prs": [
+        "ModAVDManager#371"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 525,
+      "prs": [
+        "ModAVDManager#362"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 551,
+      "prs": [
+        "ModAVD#553"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}

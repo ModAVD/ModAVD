@@ -1,0 +1,45 @@
+From dfab03ac13c1150f3fc4d22f3c95528c7b9dc6bb Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Mon, 14 Dec 2026 23:26:45 +0100
+Subject: [PATCH 186/187] =?UTF-8?q?fishtank:=20=E9=A6=96=E6=AC=A1=E6=98=BE?=
+ =?UTF-8?q?=E7=A4=BA=E5=89=8D=E6=8C=89=E4=BF=9D=E5=AD=98=E4=BD=8D=E7=BD=AE?=
+ =?UTF-8?q?=E9=80=89=E5=AE=9A=E7=AA=97=E5=8F=A3=E6=89=80=E5=9C=A8=E7=9A=84?=
+ =?UTF-8?q?=E5=B1=8F=E5=B9=95?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+前台窗口在 150% 的副屏、保存位置在 100% 的主屏时，fishtank 已按主屏的像素比算出初始缩放，但皮肤层在显示后才恢复窗口位置。顶层窗口创建时可能沿用副屏的像素比，把 1920×1080 的画面放大成 2880×1620。
+
+带 -grpc-ui 且首次显示时，在 showNormal() 前用保存位置查找屏幕，先给顶层容器设置屏幕并移到该位置，让 Qt 创建原生窗口时用上与初始缩放一致的屏幕。保存位置不在任何屏上时沿用原流程。经典窗口和缩放算法不变。
+
+Refs ModAVD/ModAVD#576
+
+Test: ninja -C E:\aosp\objs fishtank.exe 编译通过。用 Qt 6.5.3 离屏插件单独验证新增代码，双屏选屏、活动窗口在另一屏、离屏坐标、经典窗口和非首次调用共 7 项通过。
+
+Change-Id: I27569e56c9d5a2245052c9cb70ec261ba0735afa
+---
+ .../src/android/skin/qt/emulator-qt-window.cpp         | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 9a18752ab..b84e1338d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -3049,6 +3049,16 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
+         }
+     }
+ 
++    if (mFirstShowWindowCall &&
++        getConsoleAgents()->settings->android_cmdLineOptions()->grpc_ui) {
++        // 创建顶层窗口时就使用初始缩放所依据的屏幕，避免按前台屏幕的
++        // 像素比换算首次窗口尺寸。皮肤层稍后才会恢复窗口位置。
++        const QPoint origin = savedWindowPosition();
++        if (auto* screen = QGuiApplication::screenAt(origin)) {
++            mContainer.setScreen(screen);
++            mContainer.move(origin);
++        }
++    }
+     showNormal();
+     const QSize guestBefore = size();
+     setFixedSize(rect.size());

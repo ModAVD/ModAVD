@@ -1,8 +1,12 @@
 # macOS ARM64 打包
 
-这里仅放生产构建与装配工具。管理器来自指定的干净 ModAVDManager 提交，SDK 与核心来自明确选择的本地输入；装配不启动模拟器、不接受许可、不下载组件，也不覆盖已有包。构建和复制期间保留至少 20 GiB 可用空间。Python 3.11+、Go 1.26.5 和 macOS SDK 用于构建；运行包中的组件、诊断和问题包功能直接使用 Go CLI，不需要 Python。
+这里仅放生产构建与装配工具。管理器来自指定的干净 ModAVDManager 提交，SDK 与核心来自明确选择的本地输入；装配不启动模拟器、不接受许可，也不覆盖已有包。默认本地输入；显式选择独立组件时可复用在线缓存，离线使用 `--components-dir`。构建和复制期间保留至少 20 GiB 可用空间。Python 3.11+、Manager 的 go.mod 所钉工具链和 macOS SDK 用于构建；运行包中的组件、诊断和问题包功能直接使用 Go CLI，不需要 Python。
 
-## 构建管理器
+## 选择管理器输入
+
+独立发行的管理器使用冻结的 `components.resolved.json`、平台 `macos-arm64` 和组件自己的版本号。见[独立组件的构建和装配](manager/COMPONENT.md)（[English](manager/COMPONENT.en.md)）。历史本地 schema 3 输入沿用下面的步骤，不能跨整包版本复用。
+
+## 构建旧版管理器
 
 见 [manager/README.md](manager/README.md)。必须固定完整的 Manager 提交 SHA，不能使用旧的整体移植补丁或移动分支名。示例中的包版本和构建号应换成本次实际版本。新版核心使用 `X.Y.Z`，旧版使用整型 `Y`。整包版本和核心构建号可独立变化。
 
@@ -33,11 +37,13 @@ python3 ports/macos/package.py assemble \
 python3 ports/macos/package.py verify --output /path/to/new/ModAVD
 ```
 
-`custom` 要求核心自身声明与 `--build` 对应的 `Pkg.BuildId`，并包含自编核心能力标记。示例使用 `Pkg.BuildId=0.42.0`；旧整型构建号 38 对应 `Pkg.BuildId=mas-38`。已完成的旧版整包仍可校验。重新装配需要用新版构建器生成 schema 3 的 Manager 收据。核心收据的 `source` 对象记录真实仓库、提交和构建输入；`files` 覆盖每个非目录项：普通文件可用 SHA256 字符串，或含 `type: file`、`mode`、`sha256` 的对象；符号链接使用 `type: symlink`、`target`、`sha256`（目标 UTF-8 字节的摘要）。收据不代替可复现构建或发布者签名，不得修改 `source.properties` 冒充另一个构建。
+`custom` 要求核心自身声明与 `--build` 对应的 `Pkg.BuildId`，并包含自编核心能力标记。示例使用 `Pkg.BuildId=0.42.0`；旧整型构建号 38 对应 `Pkg.BuildId=mas-38`。已完成的旧版整包仍可校验。使用本地 `--manager` 目录重新装配时仍需 schema 3；独立 ZIP 使用 `--manager-component` 和 schema 4 收据。核心收据的 `source` 对象记录真实仓库、提交和构建输入；`files` 覆盖每个非目录项：普通文件可用 SHA256 字符串，或含 `type: file`、`mode`、`sha256` 的对象；符号链接使用 `type: symlink`、`target`、`sha256`（目标 UTF-8 字节的摘要）。收据不代替可复现构建或发布者签名，不得修改 `source.properties` 冒充另一个构建。
 
 没有自编核心时，可明确使用 `--profile official-validation`，选择未改写的 Google 官方 emulator 37.2.13 / build 16740729。该模式逐项核验 Mach-O 签名；官方 SDK 顶层目录不作为自编包的签名单元验收。`custom` 则额外要求整个 emulator 目录通过严格签名验证，与原生更新协议一致。用于更新归档的核心须使用带文件签名的 bundle 结构（如 `Resources/Info.plist` 和 `_CodeSignature`）。更新归档无法保留目录级签名 xattr。官方验证包可用来进行 SDK 和 Manager 机器验收；它不具备自编核心身份，不能作为生产更新发布。官方输入的签名与内容核对也不等于对全部移植优化完成验收。
 
-IME 和桌面 APK 可用 `--ime-apk /path/modavd-ime.apk`、`--launcher-apk /path/launcher.apk` 显式加入。它们是可选项，仅接受 `components.lock.json` 固定的大小与 SHA256；随选中的桌面一起保存其许可。省略时不会下载，清单记录未包含。
+宿主输入法和应用列表桌面都是可选组件。用 `--include-ime` 或 `--include-launcher` 时，发版必须用 `--resolved-components` 传入与 Windows 组包相同的解析表；离线可用 `--components-dir` 和其中同一份 `components.resolved.json`。不独立查最新版。省略的组件不下载，清单记录未包含。
+
+桌面使用 [ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher) 与 Windows 整包相同的签名 APK，连同 MIT 许可放入包内。管理器应支持从整包组件表读取桌面信息；装配器写入 APK 的大小、哈希和版本码。
 
 输出含 `.app`、`tools/modavd`、`tools/modavd-manager`、SDK、许可与来源清单。路径统一使用 `macos-arm64`。应用默认使用系统浏览器；此构建不加入旧 WKWebView 辅助程序、Python 维护命令、QA 工具、游戏、用户 AVD 或凭据。
 

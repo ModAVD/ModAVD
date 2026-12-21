@@ -13,6 +13,10 @@ Public License, version 3 or (at your option) any later version
   ModAVDHostIME/   the host input method components\modavd-ime.apk
                    (org.modavd.ime).
                    Public repository: https://github.com/ModAVD/ModAVDHostIME
+  ModAVDLauncher/  the Android home screen (com.modavd.applist).
+                   Licensed under MIT. See ModAVDLauncher/LICENSE and
+                   ModAVDLauncher/NOTICE for the upstream attribution.
+                   Public repository: https://github.com/ModAVD/ModAVDLauncher
   ModAVDExtras/    the capture library extras\modavd_extras.dll (from 0.39.0)
                    and the MuMu compatibility shell
                    mumu-shim\shell\sdk\external_renderer_ipc.dll.
@@ -21,12 +25,12 @@ Public License, version 3 or (at your option) any later version
                    texts are ModAVDExtras/LICENSE (LGPL-3.0) and
                    ModAVDExtras/COPYING (GPL-3.0), see also ModAVDExtras/NOTICE.
                    Public repository: https://github.com/ModAVD/ModAVDExtras
-  ModAVD/bridge/   the arm64 execution bridge in sdk\emulator\resources\modavd
+  ModAVDBridge/bridge/   the arm64 execution bridge in sdk\emulator\resources\modavd
                    (libmodavd_bridge.so, libmodavd_gate.so, modavd_bridge.rc).
-                   Public: https://github.com/ModAVD/ModAVD/tree/main/bridge
-  ModAVD/prefetch/ the launch prefetch program modavd-prefetch in
+                   Public: https://github.com/ModAVD/ModAVDBridge/tree/main/bridge
+  ModAVDBridge/prefetch/ the launch prefetch program modavd-prefetch in
                    sdk\emulator\resources\modavd.
-                   Public: https://github.com/ModAVD/ModAVD/tree/main/prefetch
+                   Public: https://github.com/ModAVD/ModAVDBridge/tree/main/prefetch
 
 The script of the package that installs the bridge (tools\modavd-bridge.ps1)
 is also AGPL-3.0-or-later. It is shipped as source code, so it is not in this
@@ -44,11 +48,11 @@ Exceptions and third-party parts:
     ModAVDManager/internal/ui/web/assets/ are ModAVD's own icon. They are not
     covered by the AGPL or any other license here, and no license to them is
     granted.
-  - ModAVD/bridge/nbshim/jni/native_bridge_shim.cc declares the
+  - ModAVDBridge/bridge/nbshim/jni/native_bridge_shim.cc declares the
     NativeBridgeCallbacks structure following AOSP libnativebridge's
     native_bridge.h (Apache License 2.0), so that libnativebridge and the
     translator recognize it.
-  - libmodavd_gate.so (ModAVD/bridge/companion/jni) is statically linked with
+  - libmodavd_gate.so (ModAVDBridge/bridge/companion/jni) is statically linked with
     the Android NDK's LLVM libc++ and libc++abi (Apache-2.0 WITH
     LLVM-exception, https://llvm.org/LICENSE.txt). ModAVD.exe and
     tools\modavd.exe contain the Go runtime and standard library
@@ -73,10 +77,10 @@ Copyright 2026 qiyinxi
                    全文是 ModAVDExtras/LICENSE（LGPL-3.0）和 ModAVDExtras/COPYING（GPL-3.0），
                    另见 ModAVDExtras/NOTICE。
                    公开仓库：https://github.com/ModAVD/ModAVDExtras
-  ModAVD/bridge/   sdk\emulator\resources\modavd 里的 arm64 执行桥。
-                   公开位置：https://github.com/ModAVD/ModAVD/tree/main/bridge
-  ModAVD/prefetch/ sdk\emulator\resources\modavd 里的启动预读客体程序 modavd-prefetch。
-                   公开位置：https://github.com/ModAVD/ModAVD/tree/main/prefetch
+  ModAVDBridge/bridge/   sdk\emulator\resources\modavd 里的 arm64 执行桥。
+                   公开位置：https://github.com/ModAVD/ModAVDBridge/tree/main/bridge
+  ModAVDBridge/prefetch/ sdk\emulator\resources\modavd 里的启动预读客体程序 modavd-prefetch。
+                   公开位置：https://github.com/ModAVD/ModAVDBridge/tree/main/prefetch
 
 包里装执行桥的脚本（tools\modavd-bridge.ps1）也按 AGPL-3.0-or-later 发布。
 它本身就是源码，随包原样发出，所以不在本归档里；公开位置：

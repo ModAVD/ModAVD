@@ -1,0 +1,55 @@
+From b809216092325e0577c281b7ffa239c757255b71 Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 07:48:32 +0800
+Subject: [PATCH 115/117] =?UTF-8?q?vk:=20=E7=BB=9F=E4=B8=80=E6=A8=A1?=
+ =?UTF-8?q?=E6=8B=9F=E5=8E=8B=E7=BC=A9=E7=BA=B9=E7=90=86=E7=9A=84=2032=20?=
+ =?UTF-8?q?=E4=BD=8D=E5=92=8C=2064=20=E4=BD=8D=E6=A0=BC=E5=BC=8F=E8=83=BD?=
+ =?UTF-8?q?=E5=8A=9B=E9=99=90=E5=88=B6?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+让没有 BC3 备选格式的 ASTC 和 ETC2 也经过同一组限制。
+保留 64 位结果的高位，继续按支持的扩展筛选。
+---
+ host/vulkan/vk_decoder_global_state.cpp | 20 ++++++++++----------
+ 1 file changed, 10 insertions(+), 10 deletions(-)
+
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 90e7b8d5..3840d0d9 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -11066,9 +11066,15 @@ class VkDecoderGlobalState::Impl {
+     }
+ 
+     void maskFormatPropertiesForEmulatedTextures(VkFormatProperties2* pFormatProp) {
+-        pFormatProp->formatProperties.linearTilingFeatures &= kEmulatedTextureBufferFeatureMask;
+-        pFormatProp->formatProperties.optimalTilingFeatures &= kEmulatedTextureOptimalTilingMask;
+-        pFormatProp->formatProperties.bufferFeatures &= kEmulatedTextureBufferFeatureMask;
++        maskFormatPropertiesForEmulatedTextures(&pFormatProp->formatProperties);
++        // Apply the same emulation limits with or without a BC3 alternative.
++        // Storage and depth features do not apply to the emulated color formats.
++        if (auto* props3 = vk_find_struct<VkFormatProperties3>(pFormatProp)) {
++            constexpr auto transfer = VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
++            props3->linearTilingFeatures &= kEmulatedTextureBufferFeatureMask | transfer;
++            props3->optimalTilingFeatures &= kEmulatedTextureOptimalTilingMask | transfer;
++            props3->bufferFeatures &= kEmulatedTextureBufferFeatureMask;
++        }
+     }
+ 
+     // MAS local (ModAVD/ModAVD#254): keeps only the optimal tiling features `other` has as well.
+@@ -11095,13 +11101,7 @@ class VkDecoderGlobalState::Impl {
+         };
+         query(device, other, &other2);
+         props->formatProperties.optimalTilingFeatures &= other2.formatProperties.optimalTilingFeatures;
+-        if (props3) {
+-            // The legacy result is masked again for emulated images. Apply
+-            // the same limits to overlapping bits without narrowing flags2.
+-            constexpr VkFormatFeatureFlags2 highBits = ~VkFormatFeatureFlags2{UINT32_MAX};
+-            props3->optimalTilingFeatures &= other3.optimalTilingFeatures &
+-                                             (kEmulatedTextureOptimalTilingMask | highBits);
+-        }
++        if (props3) props3->optimalTilingFeatures &= other3.optimalTilingFeatures;
+     }
+ 
+     static const VkFormatFeatureFlags kSupportedFormatFeatureFlags =

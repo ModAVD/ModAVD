@@ -1,0 +1,288 @@
+{
+  "schema": 1,
+  "release_version": "0.55.0",
+  "manifest_commit": "8c8539c07c46fb503597a0cd47800b6dad4c14f0",
+  "manifest_sha256": "5567b10227049e87fc0b23ec82c93a9010bb8d29e36f695635a3a9a40cfe9f57",
+  "qemu_copying_sha256": "6f04ae8364d0079a192b14635f4b1da294ce18724c034c39a6a41d1b09df6100",
+  "projects": [
+    {
+      "path": "build/bazel",
+      "repo": "https://android.googlesource.com/platform/build/bazel",
+      "commit": "0d382f91916499455604916a191e3bcf0cddf4fe"
+    },
+    {
+      "path": "build/make",
+      "repo": "https://android.googlesource.com/platform/build",
+      "commit": "0984226dbac1a947ad34490e0647cf7e5c5e6d14"
+    },
+    {
+      "path": "device/google/cuttlefish",
+      "repo": "https://android.googlesource.com/device/google/cuttlefish",
+      "commit": "e14cb71de2fd7443ff923c00e783fe97943e7640"
+    },
+    {
+      "path": "external/abseil-cpp",
+      "repo": "https://android.googlesource.com/platform/external/abseil-cpp",
+      "commit": "000dabbd0c985dae5c40eb3a9531d4c8ee3f9d18"
+    },
+    {
+      "path": "external/angle",
+      "repo": "https://android.googlesource.com/platform/external/angle",
+      "commit": "901e32aa9923b05c3a2af846f8a28fc79c93d0be"
+    },
+    {
+      "path": "external/astc-codec",
+      "repo": "https://android.googlesource.com/platform/external/astc-codec",
+      "commit": "17ae36822a8084f45ae51f9031e81f8318254f33"
+    },
+    {
+      "path": "external/boringssl",
+      "repo": "https://android.googlesource.com/platform/external/boringssl",
+      "commit": "54ed1d5a4e7cdacd82f95a0aec1e89a488db84e6"
+    },
+    {
+      "path": "external/cares",
+      "repo": "https://android.googlesource.com/platform/external/c-ares",
+      "commit": "42cf8dee534419f1826f474d2f5fd67ac94a1706"
+    },
+    {
+      "path": "external/crashpad",
+      "repo": "https://github.com/ModAVD/ModAVDCrashpad",
+      "commit": "048e02250ad89bad0a11d3c5d16702556f2aaf51",
+      "patch_group": "crashpad/module-version22",
+      "tree": "0a3c056231f5257034514ae8d83192de388351f0",
+      "reuse": {
+        "from_release": "0.51.0",
+        "no_new_patches": true
+      }
+    },
+    {
+      "path": "external/curl",
+      "repo": "https://android.googlesource.com/platform/external/curl",
+      "commit": "1da4b04273638c8afe6f88bd7a7ccfb693640773"
+    },
+    {
+      "path": "external/dtc",
+      "repo": "https://android.googlesource.com/platform/external/dtc",
+      "commit": "793ba05b3773657925e47630181c9a1bcd297b7f"
+    },
+    {
+      "path": "external/flatbuffers",
+      "repo": "https://android.googlesource.com/platform/external/flatbuffers",
+      "commit": "696f46b5ac8fc8a326f8361d8007d9d9ba341ab0"
+    },
+    {
+      "path": "external/fmtlib",
+      "repo": "https://android.googlesource.com/platform/external/fmtlib",
+      "commit": "e488b7aacbf0059d473d0e464497b66b93c98a71"
+    },
+    {
+      "path": "external/gfxstream-protocols",
+      "repo": "https://android.googlesource.com/platform/external/gfxstream-protocols",
+      "commit": "9bc1eed18fdb082e78966ecb9324a08f7cd8d76f"
+    },
+    {
+      "path": "external/glib",
+      "repo": "https://android.googlesource.com/platform/external/bluetooth/glib",
+      "commit": "9f3ee561eee2bc195845201a4931d4709ff597e5"
+    },
+    {
+      "path": "external/google-benchmark",
+      "repo": "https://android.googlesource.com/platform/external/google-benchmark",
+      "commit": "1bff076dad8a0cbb740e7f68586d59c3bb3e1bfd"
+    },
+    {
+      "path": "external/google-breakpad",
+      "repo": "https://android.googlesource.com/platform/external/google-breakpad",
+      "commit": "5f320a2fd0f8192fcce0407fc8b721351e518789"
+    },
+    {
+      "path": "external/googletest",
+      "repo": "https://android.googlesource.com/platform/external/googletest",
+      "commit": "e81bfbe1acc9f2b1672d7c566e136f8d3a214cba"
+    },
+    {
+      "path": "external/grpc",
+      "repo": "https://android.googlesource.com/platform/external/grpc-grpc",
+      "commit": "fea7de5acfa2da17203f8eea78f974b41bcb6807"
+    },
+    {
+      "path": "external/libpng",
+      "repo": "https://android.googlesource.com/platform/external/libpng",
+      "commit": "7b1535de9846d23a766ee63a1d0ddfd5808e0a18"
+    },
+    {
+      "path": "external/libslirp",
+      "repo": "https://android.googlesource.com/trusty/external/qemu-libslirp",
+      "commit": "f5b10930fefe77d285189cd2438f69c679466e01"
+    },
+    {
+      "path": "external/libusb",
+      "repo": "https://android.googlesource.com/platform/external/libusb",
+      "commit": "23f123a3f531572d14a253db3451c950e21d2447"
+    },
+    {
+      "path": "external/libxml2",
+      "repo": "https://android.googlesource.com/platform/external/libxml2",
+      "commit": "27570c2a5b96dc5aea1a0085f610f37ab744f643"
+    },
+    {
+      "path": "external/lz4",
+      "repo": "https://android.googlesource.com/platform/external/lz4",
+      "commit": "1733cd0bd46619829b46b1667f3af091d9337c34"
+    },
+    {
+      "path": "external/mobly-bundled-snippets",
+      "repo": "https://android.googlesource.com/platform/external/mobly-bundled-snippets",
+      "commit": "b0bdd3a435593ede2e353d4ff80cc3d949cf5529"
+    },
+    {
+      "path": "external/moltenvk",
+      "repo": "https://android.googlesource.com/platform/external/moltenvk",
+      "commit": "4d44e42aacc0734d4c55e26602e5aded66f73f6c"
+    },
+    {
+      "path": "external/nasm",
+      "repo": "https://android.googlesource.com/platform/external/nasm",
+      "commit": "645e4f02c622ba67eb754000cc00c9db8be31f85"
+    },
+    {
+      "path": "external/perfetto",
+      "repo": "https://android.googlesource.com/platform/external/perfetto",
+      "commit": "37518c39e3db120322359090db3d54f6ac100078"
+    },
+    {
+      "path": "external/protobuf",
+      "repo": "https://android.googlesource.com/platform/external/protobuf",
+      "commit": "623d88a75a0b17ad2cc4be8fa79c3b97e7384a40"
+    },
+    {
+      "path": "external/qemu",
+      "repo": "https://github.com/ModAVD/ModAVDQemu",
+      "commit": "add40401fcce55cd0fe899549ac25807bc77ba61",
+      "patch_group": "window/qemu/0.55.0",
+      "tree": "fce134e7db6e05d2652f4e0f8b0baa6d0e46d089"
+    },
+    {
+      "path": "external/rapidjson",
+      "repo": "https://android.googlesource.com/platform/external/rapidjson",
+      "commit": "4d42830893d6728eba192789c0629d76a359fca0"
+    },
+    {
+      "path": "external/regex-re2",
+      "repo": "https://android.googlesource.com/platform/external/regex-re2",
+      "commit": "3b76205b4a5ab7fd9a11df8ac930d21cf52ad189"
+    },
+    {
+      "path": "external/tink",
+      "repo": "https://android.googlesource.com/platform/external/tink",
+      "commit": "f416fdeb6d1ebafda566d4ecff80eace51a750f2"
+    },
+    {
+      "path": "external/tinyobjloader",
+      "repo": "https://android.googlesource.com/platform/external/tinyobjloader",
+      "commit": "d16a940067fbc191364fc1d3e2a2d907209c9320"
+    },
+    {
+      "path": "external/virglrenderer",
+      "repo": "https://android.googlesource.com/platform/external/virglrenderer",
+      "commit": "5d6e453751926c5209c7bad5ef7a6285feef5bb6"
+    },
+    {
+      "path": "external/webrtc",
+      "repo": "https://android.googlesource.com/platform/external/webrtc",
+      "commit": "34c5ae008bf811fce3006818f26f922b3647237a"
+    },
+    {
+      "path": "external/wpa_supplicant_8",
+      "repo": "https://android.googlesource.com/platform/external/wpa_supplicant_8",
+      "commit": "db64ab725acee6991a7ee9746d960731cca0b563"
+    },
+    {
+      "path": "external/zlib",
+      "repo": "https://android.googlesource.com/platform/external/zlib",
+      "commit": "5a4f1701693dff36e495d13dd14b70e15abe0d01"
+    },
+    {
+      "path": "hardware/google/aemu",
+      "repo": "https://android.googlesource.com/platform/hardware/google/aemu",
+      "commit": "b556b00ac5fffde13c5cbad1b659c528832f9da6"
+    },
+    {
+      "path": "hardware/google/gfxstream",
+      "repo": "https://github.com/ModAVD/ModAVDGfxstream",
+      "commit": "f9217a1b39a29a5e2779dea2fde13252608d6b12",
+      "patch_group": "gfxstream/0.53.0",
+      "tree": "074ec6c70a22e779f5af8e76e6b7d497e2c13fc3",
+      "reuse": {
+        "from_release": "0.53.0",
+        "no_new_patches": true
+      }
+    },
+    {
+      "path": "prebuilts/android-emulator-build/common",
+      "repo": "https://android.googlesource.com/platform/prebuilts/android-emulator-build/common",
+      "commit": "77441b3b04746081afbd0aa6f360b6704da58cc2"
+    },
+    {
+      "path": "prebuilts/android-emulator-build/qemu-android-deps",
+      "repo": "https://android.googlesource.com/platform/prebuilts/android-emulator-build/qemu-android-deps",
+      "commit": "b06aee625002d0738c5576bbf437b9378229bef0"
+    },
+    {
+      "path": "prebuilts/android-emulator-build/qt",
+      "repo": "https://android.googlesource.com/platform/prebuilts/android-emulator-build/qt",
+      "commit": "f2d41b8d15c2a628e95c2e755ed92186d03b763c"
+    },
+    {
+      "path": "prebuilts/bazel/windows-x86_64",
+      "repo": "https://android.googlesource.com/platform/prebuilts/bazel/windows-x86_64",
+      "commit": "1c6b2b08c3719423b6f1059581f14b6eeb2426d6"
+    },
+    {
+      "path": "prebuilts/clang/host/windows-x86",
+      "repo": "https://android.googlesource.com/platform/prebuilts/clang/host/windows-x86",
+      "commit": "28707216dd908300d0ae7616697bd65842eb0dd6"
+    },
+    {
+      "path": "prebuilts/cmake/windows-x86",
+      "repo": "https://android.googlesource.com/platform/prebuilts/cmake/windows-x86",
+      "commit": "7e749a06ad6ad862a30bcb15c2cab42cbb865e44"
+    },
+    {
+      "path": "prebuilts/ninja/windows-x86",
+      "repo": "https://android.googlesource.com/platform/prebuilts/ninja/windows-x86",
+      "commit": "da5e168e07dda6b4cdc5f5144468ae97f43808b1"
+    },
+    {
+      "path": "prebuilts/python/windows-x86",
+      "repo": "https://android.googlesource.com/platform/prebuilts/python/windows-x86",
+      "commit": "7119932cd3cea23f16db62e683b69c23e415ff09"
+    },
+    {
+      "path": "third_party/pkg-config",
+      "repo": "https://android.googlesource.com/platform/external/pkg-config",
+      "commit": "110660333d9126a57154408fff5f675867cfd1f7"
+    },
+    {
+      "path": "tools/buildSrc",
+      "repo": "https://android.googlesource.com/platform/tools/buildSrc",
+      "commit": "84f5a11087cc9fcd353ccd6cfc490fb2a226948e"
+    },
+    {
+      "path": "tools/netsim",
+      "repo": "https://android.googlesource.com/platform/tools/netsim",
+      "commit": "350cb06552eafca597f3868612234c1bc2d2cad0"
+    },
+    {
+      "path": "tools/repohooks",
+      "repo": "https://android.googlesource.com/platform/tools/repohooks",
+      "commit": "ee593394dd36395f0f9433b738abf1859e92193d"
+    },
+    {
+      "path": "tools/rootcanal",
+      "repo": "https://android.googlesource.com/platform/tools/rootcanal",
+      "commit": "8e3819a6928aa76eda71407860e95bd8291cfe5f"
+    }
+  ]
+}

@@ -1,0 +1,92 @@
+From 2fa26678e5e156de6c1374eaceae9a4b5234b675 Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:12:14 +0800
+Subject: [PATCH] =?UTF-8?q?linux:=20=E5=8F=B3=E9=94=AE=E7=A9=BA=E7=99=BD?=
+ =?UTF-8?q?=E5=A4=84=E5=88=9B=E5=BB=BA=E9=95=BF=E6=8C=89=E9=94=AE=EF=BC=8C?=
+ =?UTF-8?q?=E6=9D=BE=E9=94=AE=E6=97=B6=E7=BB=93=E6=9D=9F=E8=A7=A6=E6=91=B8?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+去掉单次点按的新增入口。保留已有点按方案和连续点按中的步骤。
+---
+ android/android-ui/apps/fishtank/linux/input.h     |  7 +++++++
+ .../apps/fishtank/linux/modavd-keymap-editor.cpp   | 14 +++++++-------
+ 2 files changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/android/android-ui/apps/fishtank/linux/input.h b/android/android-ui/apps/fishtank/linux/input.h
+index 5cea4ccf2f..bcedf5127a 100644
+--- a/android/android-ui/apps/fishtank/linux/input.h
++++ b/android/android-ui/apps/fishtank/linux/input.h
+@@ -1,10 +1,17 @@
+ // Copyright 2026 3265204
+ // SPDX-License-Identifier: AGPL-3.0-or-later
+ #pragma once
++#include <QJsonArray>
++#include <QJsonObject>
+ #include <QPointF>
+ #include <QSize>
+ #include <linux/input-event-codes.h>
+ 
++// A newly placed button tracks the physical key until release.
++inline QJsonObject holdAction(QPointF point) {
++    return {{"type", "hold"}, {"point", QJsonArray{point.x(), point.y()}}};
++}
++
+ // Qt's Wayland and XCB backends expose XKB scan codes. The shared mapping
+ // engine uses the extended PC scan code for the right modifiers and arrows.
+ inline int profileScan(int evdev) {
+diff --git a/android/android-ui/apps/fishtank/linux/modavd-keymap-editor.cpp b/android/android-ui/apps/fishtank/linux/modavd-keymap-editor.cpp
+index 3bbbe3516e..64bb9f5669 100644
+--- a/android/android-ui/apps/fishtank/linux/modavd-keymap-editor.cpp
++++ b/android/android-ui/apps/fishtank/linux/modavd-keymap-editor.cpp
+@@ -114,7 +114,7 @@ QString actionLabel(const QJsonObject& action) {
+         return ui("Tap", "点按");
+     }
+     if (type == "hold") {
+-        return ui("Hold", "按住");
++        return ui("Hold", "长按");
+     }
+     if (type == "swipe") {
+         return ui("Swipe", "滑动");
+@@ -685,7 +685,7 @@ KeymapEditor::KeymapEditor(MappedDisplay* window)
+     mBindings->viewport()->installEventFilter(this);
+     mBindings->setEditTriggers(QAbstractItemView::NoEditTriggers);
+     mBindings->setFocusPolicy(Qt::StrongFocus);
+-    mEmpty = new QLabel(ui("Right-click empty space in the view to add a tap", "右键点击画面空白处添加点按"),mBindings->viewport());
++    mEmpty = new QLabel(ui("Right-click an empty spot to add a hold binding", "右键点击画面空白处添加长按键"),mBindings->viewport());
+     mEmpty->setObjectName("muted");
+     mEmpty->setAlignment(Qt::AlignCenter);
+     mEmpty->setWordWrap(true);
+@@ -717,7 +717,7 @@ KeymapEditor::KeymapEditor(MappedDisplay* window)
+     auto* controls = new QHBoxLayout;
+     mAdd = new QPushButton(ui("Add control", "添加控件"), mBody);
+     auto* addMenu = new QMenu(mAdd);
+-    for (const char* type : {"tap", "hold", "swipe", "joystick", "sequence"}) {
++    for (const char* type : {"hold", "swipe", "joystick", "sequence"}) {
+         addMenu->addAction(actionLabel({{"type", type}}), this,
+                            [this, type] { addControl(type); });
+     }
+@@ -1429,10 +1429,10 @@ void KeymapEditor::movePoint(QPointF at, PointEvent event) {
+             action.insert(
+                 "to", pointJson({point.x() + (point.x() > 0.7 ? -0.2 : 0.2), point.y()}));
+             action.insert("durationMs", 250);
+-        } else if (mPlacing == "tap") {
+-            action = tapAction(point);
++        } else if (mPlacing == "hold") {
++            action = holdAction(point);
+         } else {
+-            action.insert("point", pointJson(point));
++            return;
+         }
+         addBinding(action, trigger);
+         return;
+@@ -1487,7 +1487,7 @@ void KeymapEditor::movePoint(QPointF at, PointEvent event) {
+         }
+         if (!mDrag) {
+             if (event == PointEvent::RightClick) {
+-                addBinding(tapAction(point));
++                addBinding(holdAction(point));
+             } else {
+                 mSelection.clear();
+                 mBindings->setCurrentRow(-1);

@@ -1,4 +1,96 @@
 {
+  "v0.55.0": {
+    "ModAVDManager": [
+      "576-next-keymap-live.fix.md",
+      "linux-x64-manager.feat.md"
+    ],
+    "ModAVD": [
+      "linux-next-keymap.feat.md"
+    ],
+    "_auto_modavd": [
+      "linux-next-keymap.feat.md"
+    ]
+  },
+  "v0.54.2": {
+    "ModAVDManager": [
+      "576-next-keymap-live.fix.md"
+    ],
+    "ModAVD": [
+      "576-fishtank-keymap.feat.md",
+      "671-windows-next-rotation-stale-frame.fix.md",
+      "696-next-portrait-cold-start.fix.md",
+      "718-win-balloon-bql.fix.md",
+      "windows-fishtank-two-thirds.change.md",
+      "windows-next-qemu-icon.fix.md",
+      "windows-next-title-tabs.fix.md"
+    ],
+    "_auto_modavd": [
+      "576-fishtank-keymap.feat.md",
+      "671-windows-next-rotation-stale-frame.fix.md",
+      "696-next-portrait-cold-start.fix.md",
+      "718-win-balloon-bql.fix.md",
+      "windows-fishtank-two-thirds.change.md",
+      "windows-next-qemu-icon.fix.md",
+      "windows-next-title-tabs.fix.md"
+    ]
+  },
+  "v0.54.1": {
+    "ModAVDManager": [
+      "576-next-keymap-live.fix.md"
+    ],
+    "ModAVD": [
+      "576-fishtank-keymap.feat.md",
+      "671-windows-next-rotation-stale-frame.fix.md",
+      "696-next-portrait-cold-start.fix.md",
+      "windows-fishtank-two-thirds.change.md",
+      "windows-next-qemu-icon.fix.md",
+      "windows-next-title-tabs.fix.md"
+    ],
+    "_auto_modavd": [
+      "576-fishtank-keymap.feat.md",
+      "671-windows-next-rotation-stale-frame.fix.md",
+      "696-next-portrait-cold-start.fix.md",
+      "windows-fishtank-two-thirds.change.md",
+      "windows-next-qemu-icon.fix.md",
+      "windows-next-title-tabs.fix.md"
+    ]
+  },
+  "v0.54.0": {
+    "ModAVD": [
+      "576-fishtank-keymap.feat.md",
+      "671-windows-next-rotation-stale-frame.fix.md",
+      "696-next-portrait-cold-start.fix.md",
+      "windows-fishtank-two-thirds.change.md",
+      "windows-next-qemu-icon.fix.md",
+      "windows-next-title-tabs.fix.md"
+    ],
+    "ModAVDManager": [
+      "576-next-keymap-live.fix.md"
+    ]
+  },
+  "v0.53.0": {
+    "ModAVD": [
+      "windows-next-qemu-icon.fix.md"
+    ],
+    "_auto_modavd": [
+      "windows-next-qemu-icon.fix.md"
+    ]
+  },
+  "v0.52.0": {
+    "ModAVD": [
+      "483-sequence-drag.fix.md"
+    ]
+  },
+  "v0.50.1": {
+    "ModAVD": [
+      "399-boot-cancel-shutdown.fix.md"
+    ]
+  },
+  "v0.50.0": {
+    "ModAVD": [
+      "399-boot-cancel-shutdown.fix.md"
+    ]
+  },
   "v0.49.0": {
     "ModAVD": [
       "399-boot-cancel-shutdown.fix.md"

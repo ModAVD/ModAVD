@@ -1,0 +1,621 @@
+{
+  "schema": 1,
+  "platform": "windows-x86_64",
+  "documentation": "tools/pubrel/NEXT-SOURCE-OFFER.md",
+  "components": {
+    "ffmpeg": {
+      "description": "FFmpeg 8.0 upstream originals and the complete fixed AOSP build tree, including build configuration. Windows x86-64 enables GPL and libx264; no nonfree flag. Follow file-specific terms.",
+      "spdx": "GPL-2.0-or-later for the registered Windows configuration; see COPYING.GPLv2 and LGPL notices for relevant files",
+      "upstream_archive": "ffmpeg-8.0.tar.xz",
+      "signer_fingerprint": "FCF986EA15E6E293A5644F10B4322F04D67658D8",
+      "aosp_tree_archive": "ffmpeg-android-f01277b7.tar.gz",
+      "aosp_repo": "https://android.googlesource.com/platform/external/ffmpeg",
+      "aosp_commit": "f01277b7d77e104c56c2586380007fe839eed888",
+      "aosp_tree": "a9acb57b2c5b6c32860685f47451a7bc54895ac2",
+      "aosp_parent": "310d90f564bfb8df642bbf7e54fcf054b7ab4e75",
+      "selected_build_files_sha256": {
+        "BUILD.bazel": "5e5e20355a5ed25fec39962b5e99afc1ad67b56e96635615b9b428e27156fd39",
+        "MODULE.bazel": "3903bf226b4ba08fa1986946b4e1653d0f363c7d5d9fc76a83384f522b64e9ad",
+        "platform/windows-x86_64/config.h": "930b8c01f833e270e5b8295fb9a4e156337f401c8472e5d7824ff16627313140",
+        "platform/windows-x86_64/config.sh": "f98a2cd64e355483a7e14a724318312dd114cabca618daed58dec69b313583ee",
+        "COPYING.GPLv2": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+        "COPYING.LGPLv2.1": "246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189c30"
+      },
+      "upstream_tag": "n8.0",
+      "upstream_commit": "140fd653aed8cad774f991ba083e2d01e86420c7"
+    },
+    "sevenzip": {
+      "description": "7-Zip 24.09 official archive, original Bazel registry metadata, path-mapping patch and full overlay.",
+      "spdx": "LGPL-2.1-or-later AND BSD-3-Clause AND BSD-2-Clause (compiled target). The upstream source archive also contains files subject to the unRAR restriction; this Windows target does not compile the Rar portion.",
+      "archive": "7zip-24.09.tar.gz",
+      "module": "sevenzip-24.09-module.tar.gz",
+      "registry_commit": "3085c55124eb9bcf544c56032d154a1c7b3bdbf6",
+      "url": "https://github.com/ip7z/7zip/archive/refs/tags/24.09.tar.gz",
+      "sri": "sha256-5HV7MHklInckogRGURk2ZLo9BOmsE7jmMfFmeJYBS78=",
+      "strip_prefix": "7zip-24.09",
+      "patch_strip": 1,
+      "members_sha256": {
+        "MODULE.bazel": "b71204dcf65cc4e9218989da6f25c927f129b3509031cfd4aaca174d5a107c40",
+        "overlay/BUILD.bazel": "8278a10cec94aaba4713ef795c8f5df1de35114731e9db5fe53c9a18c75ff1c0",
+        "overlay/LICENSE": "f52fd39301929f317b0f41e223d09b5c7046cab99eaae8c4e692b5677a64f0b1",
+        "overlay/MODULE.bazel": "b71204dcf65cc4e9218989da6f25c927f129b3509031cfd4aaca174d5a107c40",
+        "patches/0001-path-mapping.patch": "ba60f824a3cc3b51e463f4408eccce66508bc7463afc6ec71eafbf7e4d1d1729",
+        "source.json": "2806baaa86c6a626eff6d6f0509b6eac0c37e0dd37d7ccf26763db755f4d8dc4"
+      },
+      "upstream_tag": "24.09",
+      "upstream_commit": "e5431fa6f5505e385c6f9367260717e9c47dc2ee"
+    },
+    "glib": {
+      "description": "GLib/GModule 2.82.2 for Windows Next QEMU, with the reviewed AOSP Bazel overlay and three patches. Reuse the original pair already carried by the v0.53.0 source offer.",
+      "spdx": "LGPL-2.1-or-later (follow upstream file-specific notices)",
+      "version": "2.82.2.bcr.5.aemu",
+      "shared_release": "0.53.0",
+      "registry_commit": "3085c55124eb9bcf544c56032d154a1c7b3bdbf6",
+      "module_sha256": "718e3d93b2091d3ca7e74a90ca87ff17fdd5ee08071a7fe10985f54371236adc",
+      "registry_source_sha256": "1efdbd403a8b69a05480732968652c83416999c8557a2962e9b8e96c1e1477c6",
+      "resolved_build_sha256": "e0aac66c9c8f8ece61a1df02358d190aaf100afe3263dc431aff74ef8fd88344",
+      "archive": {
+        "name": "glib-2.82.2.tar.xz",
+        "size": 5555528,
+        "sha256": "ab45f5a323048b1659ee0fbda5cecd94b099ab3e4b9abf26ae06aeb3e781fd63",
+        "url": "https://download.gnome.org/sources/glib/2.82/glib-2.82.2.tar.xz"
+      },
+      "module": {
+        "name": "build-bazel-862d0ec34f27-glib-2.82.2.bcr.5.aemu.tar.xz",
+        "size": 28696,
+        "sha256": "54184dcc00f0d19d381a100e4f58c3c1adce008367ba37df76acf0f3fa1e936e",
+        "url": "https://github.com/ModAVD/ModAVD/releases/tag/v0.53.0",
+        "registry_url": "https://android.googlesource.com/platform/build/bazel/+/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/registry/modules/glib/2.82.2.bcr.5.aemu"
+      }
+    },
+    "firmware": {
+      "description": "Firmware and keymaps are pinned to QEMU 11 pc-bios. SeaBIOS BIOS/VGA, iPXE EFI and the historical EDK II EfiRom tool sources and QEMU recipes are offered separately; QEMU-native ROM sources and textual keymaps belong to the pinned QEMU tree.",
+      "seabios": {
+        "commit": "b52ca86e094d19b58e2304417787e96b940e39c6",
+        "archive": "seabios-b52ca86e.tar.gz",
+        "upstream": "https://gitlab.com/qemu-project/seabios",
+        "licenses": "SeaBIOS carries GPL-3.0 and LGPL-3.0 texts (COPYING and COPYING.LESSER); component/file terms apply.",
+        "rom_update": "cba36cf3881e907553ba2de38abd5edf7f952de1"
+      },
+      "ipxe": {
+        "commit": "4bd064de239dab2426b31c9789a1f4d78087dc63",
+        "archive": "ipxe-4bd064de.tar.gz",
+        "upstream": "https://gitlab.com/qemu-project/ipxe",
+        "licenses": "GPL-2.0 family, COPYING.GPLv2 and UBDL or file-specific exceptions in the source tree.",
+        "rom_update": "3e570a9ae9b966362596fd649f2cbcff0b2199c9"
+      },
+      "efirom": {
+        "commit": "20d2e5a125e34fc8501026613a71549b2a1a3e54",
+        "archive": "edk2-efirom-20d2e5a1.tar.gz",
+        "upstream": "https://github.com/tianocore/edk2",
+        "licenses": "See Pinned EDK II License.txt and BaseTools file notices; build tool only, not EDK II firmware in the package.",
+        "basis": "roms/edk2 gitlink in the last iPXE EFI ROM-update commit, not current QEMU's unrelated newer gitlink."
+      },
+      "qemu_recipes": [
+        "qemu-roms-Makefile",
+        "qemu-roms-config.seabios-128k",
+        "qemu-roms-config.seabios-256k",
+        "qemu-roms-config.vga-cirrus",
+        "qemu-roms-config.vga-stdvga",
+        "qemu-roms-config.vga-virtio"
+      ]
+    },
+    "x264": {
+      "description": "x264 API build 148: official AOSP archive snapshot plus its clang-cl patch and historical Android x264 build script. The AOSP Windows prebuilt does not record its exact source revision; the supplied snapshot has the same API version (0.148), not proven exact inputs or bit-for-bit reproducibility.",
+      "spdx": "GPL-2.0-or-later per AOSP prebuilt declaration",
+      "registry_commit": "3085c55124eb9bcf544c56032d154a1c7b3bdbf6",
+      "module": "x264-module-0.148.tar.gz",
+      "prebuilt_repo": "https://android.googlesource.com/platform/prebuilts/android-emulator-build/common",
+      "prebuilt_commit": "9a1433b8f1217e4f50f0c8c423dbbc3b167fd230",
+      "prebuilt_path": "x264/windows_msvc-x86_64/lib/libx264.lib",
+      "prebuilt_sha256": "53ea2c28a573ed86b8313acee4f968cc05cdb98128615880a1d5e0046873a7a2",
+      "prebuilt_size": 1156910,
+      "source_origin": "aosp-archive",
+      "api_build": 148,
+      "source_archive": "x264-snapshot-20170103-2245.tar.bz2",
+      "patch_archive": "x264-snapshot-20170103-2245-patches.tar.xz",
+      "aosp_build_script": "aosp-build-x264.sh",
+      "snapshot_prefix": "x264-snapshot-20170103-2245",
+      "archive_revision": "9b0bdade8b09267282fb901d21219ab6af013c60",
+      "build_script_revision": "3b6a6c01e3d78ff2c70950920aa4cebdf2ea3eb8",
+      "packages_txt": "https://android.googlesource.com/platform/prebuilts/android-emulator-build/archive/+/9b0bdade8b09267282fb901d21219ab6af013c60/PACKAGES.TXT",
+      "sha1_from_packages_txt": "e20b187fa3907c7a6e42354a6edcb8f8a5389f47",
+      "historical_patch": "0001-Add-cross-compile-support-for-clang-cl.patch",
+      "patch_container": "uncompressed tar under the original AOSP .tar.xz filename",
+      "basis": "This AOSP archive revision is in the official v0.53.0 manifest and its PACKAGES.TXT registers this upstream snapshot. The AOSP tree contains the separate clang-cl patch archive. The snapshot header says X264_BUILD 148. The script is historical evidence, not proof of the exact modern Bazel MSVC .lib build recipe."
+    }
+  },
+  "reviewed_build_inputs": {
+    "ffmpeg": {
+      "commit": "f01277b7d77e104c56c2586380007fe839eed888"
+    },
+    "x264": {
+      "version": "0.148",
+      "module_sha256": "33c868b1c78e5eb88a3babea601f584e50282f97679b0248b1c95e3fa3e88522",
+      "build_sha256": "a87d53d48fb94636aa75b6c7bef1961e72bb67cbad39e84bbfaf0e5f699a954d",
+      "prebuilt_sha256": "53ea2c28a573ed86b8313acee4f968cc05cdb98128615880a1d5e0046873a7a2",
+      "headers_sha256": "833fdc14b4f397fedc463ef706bd4c02f775a25e330a7e77cfab286e2fd2c4b2"
+    },
+    "glib": {
+      "version": "2.82.2.bcr.5.aemu",
+      "module_sha256": "718e3d93b2091d3ca7e74a90ca87ff17fdd5ee08071a7fe10985f54371236adc",
+      "registry_source_sha256": "1efdbd403a8b69a05480732968652c83416999c8557a2962e9b8e96c1e1477c6",
+      "resolved_build_sha256": "e0aac66c9c8f8ece61a1df02358d190aaf100afe3263dc431aff74ef8fd88344"
+    },
+    "sevenzip": {
+      "version": "24.09",
+      "module_sha256": "b71204dcf65cc4e9218989da6f25c927f129b3509031cfd4aaca174d5a107c40",
+      "registry_source_sha256": "2806baaa86c6a626eff6d6f0509b6eac0c37e0dd37d7ccf26763db755f4d8dc4",
+      "resolved_tree_sha256": "c1ec2f7d1b7ca602d2fd7c2387e93f2778d8344500745029c70537e36ea32369"
+    }
+  },
+  "assets": {
+    "7zip-24.09.tar.gz": {
+      "url": "https://github.com/ip7z/7zip/archive/refs/tags/24.09.tar.gz",
+      "size": 2189204,
+      "sha256": "e4757b307925227724a2044651193664ba3d04e9ac13b8e631f1667896014bbf"
+    },
+    "aosp-build-x264.sh": {
+      "url": "https://android.googlesource.com/platform/external/qemu/+/3b6a6c01e3d78ff2c70950920aa4cebdf2ea3eb8/android/scripts/build-x264.sh?format=TEXT",
+      "transport": "gitiles-base64",
+      "size": 2653,
+      "sha256": "ead01b43a794135cdbcadcc9418c27b01369a38a80111101e83731dcd7becc5a",
+      "git_blob": "9ff4db81426d5f883c14ddae13dbfb966646b404"
+    },
+    "edk2-efirom-20d2e5a1.tar.gz": {
+      "url": "https://codeload.github.com/tianocore/edk2/tar.gz/20d2e5a125e34fc8501026613a71549b2a1a3e54",
+      "size": 14567879,
+      "sha256": "34c0074a04dde906e6f15e2d0dcc089333e56a07cf30e487f1cbc6af937ee8c3"
+    },
+    "ffmpeg-8.0.tar.xz": {
+      "url": "https://ffmpeg.org/releases/ffmpeg-8.0.tar.xz",
+      "size": 11384428,
+      "sha256": "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e"
+    },
+    "ffmpeg-8.0.tar.xz.asc": {
+      "url": "https://ffmpeg.org/releases/ffmpeg-8.0.tar.xz.asc",
+      "size": 520,
+      "sha256": "63669c057f14efd07e00fb3ffd891d5a0a43d8a77cbe10cbfeade33c75d33e84"
+    },
+    "ffmpeg-android-f01277b7.tar.gz": {
+      "url": "https://android.googlesource.com/platform/external/ffmpeg/+archive/f01277b7d77e104c56c2586380007fe839eed888.tar.gz",
+      "size": 17446681,
+      "sha256": "7dc44af93f50016ad0b0adeb3d4dbb13be9ad73529af332356c5ba75cac27bc3"
+    },
+    "ffmpeg-devel.asc": {
+      "url": "https://ffmpeg.org/ffmpeg-devel.asc",
+      "size": 1709,
+      "sha256": "397b3becedcd5a98769967ff1ff8501ddc89f8368b8f766e4701377d7dbaabe5"
+    },
+    "ipxe-4bd064de.tar.gz": {
+      "url": "https://codeload.github.com/qemu/ipxe/tar.gz/4bd064de239dab2426b31c9789a1f4d78087dc63",
+      "size": 3894850,
+      "sha256": "4850691d6f196eaf4d6210f2de01383251b3ea1b928141da9ce28c0b06a90938"
+    },
+    "qemu-roms-Makefile": {
+      "url": "https://raw.githubusercontent.com/ModAVD/ModAVDQemu/3d7e5bcdcd72096c8242d022f390c1924b92a8f8/roms/Makefile",
+      "size": 8390,
+      "sha256": "674d68f910ad630234da2b0f3b7acf50984715898ce5d0fb2e6e27333809f31d"
+    },
+    "qemu-roms-config.seabios-128k": {
+      "url": "https://raw.githubusercontent.com/ModAVD/ModAVDQemu/3d7e5bcdcd72096c8242d022f390c1924b92a8f8/roms/config.seabios-128k",
+      "size": 554,
+      "sha256": "d52e34eb7a20f2153938f360b584952053ec4857a3624a548d2d72d077679c24"
+    },
+    "qemu-roms-config.seabios-256k": {
+      "url": "https://raw.githubusercontent.com/ModAVD/ModAVDQemu/3d7e5bcdcd72096c8242d022f390c1924b92a8f8/roms/config.seabios-256k",
+      "size": 88,
+      "sha256": "ae24be1993d21b62683b9b274e9f219c705c0d0106816362ae5250cbc92e18b4"
+    },
+    "qemu-roms-config.vga-cirrus": {
+      "url": "https://raw.githubusercontent.com/ModAVD/ModAVDQemu/3d7e5bcdcd72096c8242d022f390c1924b92a8f8/roms/config.vga-cirrus",
+      "size": 60,
+      "sha256": "888ad874052d301981a8cc6fa4bc72b1edd14ba937e7de113f71ce3fd2f8c253"
+    },
+    "qemu-roms-config.vga-stdvga": {
+      "url": "https://raw.githubusercontent.com/ModAVD/ModAVDQemu/3d7e5bcdcd72096c8242d022f390c1924b92a8f8/roms/config.vga-stdvga",
+      "size": 59,
+      "sha256": "ca7367ae57665fa01e0ebb741ba5823d646f4b65a9a87657ea163cc9f362a8a8"
+    },
+    "qemu-roms-config.vga-virtio": {
+      "url": "https://raw.githubusercontent.com/ModAVD/ModAVDQemu/3d7e5bcdcd72096c8242d022f390c1924b92a8f8/roms/config.vga-virtio",
+      "size": 128,
+      "sha256": "afa7d59e1c18ed770cf0e83e3d5dc70866f75fdde83064fbea6e115f79504066"
+    },
+    "seabios-b52ca86e.tar.gz": {
+      "url": "https://codeload.github.com/qemu/seabios/tar.gz/b52ca86e094d19b58e2304417787e96b940e39c6",
+      "size": 617867,
+      "sha256": "8b7082d885be6f5e11fc6570c0913165649ddbec8aa9af254ab081735edca8e5"
+    },
+    "sevenzip-24.09-module.tar.gz": {
+      "url": "https://android.googlesource.com/platform/build/bazel/+archive/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/registry/modules/sevenzip/24.09.tar.gz",
+      "size": 8138,
+      "sha256": "76376909d3d86cb89b87fcc0ac0d616be4e47affc706eda930ad0101d2397c9c"
+    },
+    "x264-module-0.148.tar.gz": {
+      "url": "https://android.googlesource.com/platform/build/bazel/+archive/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/registry/modules/x264/0.148.tar.gz",
+      "size": 847,
+      "sha256": "4a2b8c28569504364d21b98b8535a4b08c50904f65a3a54820ef06c8a863b87e"
+    },
+    "x264-snapshot-20170103-2245-patches.tar.xz": {
+      "url": "https://android.googlesource.com/platform/prebuilts/android-emulator-build/archive/+/9b0bdade8b09267282fb901d21219ab6af013c60/x264-snapshot-20170103-2245-patches.tar.xz?format=TEXT",
+      "transport": "gitiles-base64",
+      "size": 10240,
+      "sha256": "46c77a0d3ced498e59d2c643724e0c99befb4c29fee66a03245bebcb55c0260e",
+      "git_blob": "7803372fccb3661f5a7121704a58e4774d17f3bc"
+    },
+    "x264-snapshot-20170103-2245.tar.bz2": {
+      "url": "https://android.googlesource.com/platform/prebuilts/android-emulator-build/archive/+/9b0bdade8b09267282fb901d21219ab6af013c60/x264-snapshot-20170103-2245.tar.bz2?format=TEXT",
+      "transport": "gitiles-base64",
+      "size": 733932,
+      "sha256": "99410ce5c6d67ac26a2d3fee1b6a088681063035f44bd5b2dbb243426e4eceeb",
+      "git_blob": "91a3e6adbe87754cf90ce8860e09bb5461f9ac5d"
+    }
+  },
+  "firmware": {
+    "bios-256k.bin": {
+      "size": 262144,
+      "sha256": "ae6f6aa973aaccc143f57aa960fb035fd9de4daee4ad0cd713322f8c259e7650",
+      "pc_bios_git_blob": "509f3988e49dcf37028a1c88ce9204a0956301d5",
+      "source": "seabios",
+      "last_rom_update": "cba36cf3881e907553ba2de38abd5edf7f952de1"
+    },
+    "bios.bin": {
+      "size": 131072,
+      "sha256": "3dfd946d0c03ab0e022f84f10c3eb5f1dd507761f73e7d8067511ba35a10f776",
+      "pc_bios_git_blob": "4b81a969a9d63b6deac2a38ec5729625dae87d12",
+      "source": "seabios",
+      "last_rom_update": "cba36cf3881e907553ba2de38abd5edf7f952de1"
+    },
+    "efi-e1000.rom": {
+      "size": 159232,
+      "sha256": "f37222fcdf0481bfbaf7a16d9aaf740aeb41d3d24c187801eb6e9a628cec0fc8",
+      "pc_bios_git_blob": "6312b11c2f5868bb6e5f0f15dfa31ad7dbda0a02",
+      "source": "ipxe",
+      "last_rom_update": "3e570a9ae9b966362596fd649f2cbcff0b2199c9"
+    },
+    "efi-e1000e.rom": {
+      "size": 159232,
+      "sha256": "102c20348be2d0ebe45a77b076b31848182c2f7b4364775b6bc2ece6e97b4024",
+      "pc_bios_git_blob": "1f9e0e9dd8d4a0a2fdcfb74fcd8fe0c73d22018e",
+      "source": "ipxe",
+      "last_rom_update": "3e570a9ae9b966362596fd649f2cbcff0b2199c9"
+    },
+    "efi-virtio.rom": {
+      "size": 160768,
+      "sha256": "26be36901db7f8181c306cc62bd74891d8646528965a78e40cceadba5dd7c8e7",
+      "pc_bios_git_blob": "70e8588ccdc6e0e25eedfc8611f2183a55112ddb",
+      "source": "ipxe",
+      "last_rom_update": "3e570a9ae9b966362596fd649f2cbcff0b2199c9"
+    },
+    "keymaps/ar": {
+      "size": 28605,
+      "sha256": "059ab719df4296edb800d399501e3823e1e6f470cc06a3a4564f4bb2dbd5c1fc",
+      "pc_bios_git_blob": "32049d86e9948c644765ab73f39dbaecd70ffbb0",
+      "source": "qemu"
+    },
+    "keymaps/bepo": {
+      "size": 27809,
+      "sha256": "01ccdb7e2d0b20f517e03d39cc70802ad83dfc1ed2e5d50ff9b4a4f77e37a9f8",
+      "pc_bios_git_blob": "99d280ca74f2a153ef1b82018547faa4fc163216",
+      "source": "qemu"
+    },
+    "keymaps/cz": {
+      "size": 29209,
+      "sha256": "3664b3f13e6cfff0e6d05f12000aa6610eff04f570707261ec35ca830ded6c36",
+      "pc_bios_git_blob": "60ac603489a041d6c1fe01262bea8f72a74d2846",
+      "source": "qemu"
+    },
+    "keymaps/da": {
+      "size": 29230,
+      "sha256": "95ef0c168f0b25e936a7ff944da820a43af8028b515cc6709724f457e105c187",
+      "pc_bios_git_blob": "4e42d9ece2b54e27cdfb00995c5a310c72153b9e",
+      "source": "qemu"
+    },
+    "keymaps/de": {
+      "size": 29183,
+      "sha256": "cda7dc9656f007ca3e88e5bac50f20c7f61f934bcec2e87c6d61859e632ddb98",
+      "pc_bios_git_blob": "7be0030dde146f349ee500f270922f53b35f70e4",
+      "source": "qemu"
+    },
+    "keymaps/de-ch": {
+      "size": 29214,
+      "sha256": "3260cb64fdcdf48e2b53c5d0573dc2a9410d7d3aae227ed42dda945f9ab74e06",
+      "pc_bios_git_blob": "4aad3129226cbac66d0a4292ded7e29fb6b1fe83",
+      "source": "qemu"
+    },
+    "keymaps/en-gb": {
+      "size": 29219,
+      "sha256": "e14229b7f9165bf226bf4de968fd5f6a504014a2179de08c2b2184cefe68174e",
+      "pc_bios_git_blob": "0fd8198b3e2326d952caf2d37c3719a11392b1d9",
+      "source": "qemu"
+    },
+    "keymaps/en-us": {
+      "size": 27086,
+      "sha256": "52cf4c523e686078699ed58761c7e1443080305237a5f67a3716832570c5c8e5",
+      "pc_bios_git_blob": "70cc7a2e62568913518f21ab499d92b031dfcc11",
+      "source": "qemu"
+    },
+    "keymaps/es": {
+      "size": 29203,
+      "sha256": "d9b1da8193232882705bd4a312c0923b6d91268f1e1a8eed2afbd7fc37681c06",
+      "pc_bios_git_blob": "b8fe3dc90f1a6d31a6b4b8e57220a27ecfd040ef",
+      "source": "qemu"
+    },
+    "keymaps/et": {
+      "size": 27291,
+      "sha256": "95af1e25132185e3cb271d491086ccf09cb667033afb718f1a11e974e80a838f",
+      "pc_bios_git_blob": "946e3888362244463027bb167385ac0303367e17",
+      "source": "qemu"
+    },
+    "keymaps/fi": {
+      "size": 28604,
+      "sha256": "4c5cd5359c18635187d7af9570088a7bbd21f96d961aedbc4c9fb1e5df099281",
+      "pc_bios_git_blob": "c8e943b8e7864794841505c15aaae4326207fddc",
+      "source": "qemu"
+    },
+    "keymaps/fo": {
+      "size": 29217,
+      "sha256": "3750b8090caea3cf6c827b97f5ecc2d1172c33d960141c50f96e61c53f682ccf",
+      "pc_bios_git_blob": "20791e1f1f68bf40c7fb85d7b27379420b427282",
+      "source": "qemu"
+    },
+    "keymaps/fr": {
+      "size": 29204,
+      "sha256": "60d9baa3565b7727b4178704100bffb02cbd5b527a9dcc9f9ca76d76767b166e",
+      "pc_bios_git_blob": "f8655127587bca7c5c9dc7ccf3d828b226c07288",
+      "source": "qemu"
+    },
+    "keymaps/fr-be": {
+      "size": 29211,
+      "sha256": "522b5e758375e3d796fba096a46077766bd44548c8c61a4abe946e3116c1ad97",
+      "pc_bios_git_blob": "e680abb319650094269968d2b578e8d2808454c2",
+      "source": "qemu"
+    },
+    "keymaps/fr-ca": {
+      "size": 27564,
+      "sha256": "9ee3fc13beec6e74f40fb6d150d7fe3b0afe4557fdf0769601e662a122a88cc0",
+      "pc_bios_git_blob": "e0b741adc3a6b1ff39aca6783964fd132a7d7044",
+      "source": "qemu"
+    },
+    "keymaps/fr-ch": {
+      "size": 29215,
+      "sha256": "7b2ad2929f3b7b4f5d60176bd7e1852f91efbcfe2700e8df9bc9b891609a7170",
+      "pc_bios_git_blob": "fe200ea39c606e7bbbe8c352bdc20ee818f3a8fd",
+      "source": "qemu"
+    },
+    "keymaps/hr": {
+      "size": 29255,
+      "sha256": "e8391ed09015ce8459a98e3470daddd3a6d95c4c7e93b750098f5a321fd57482",
+      "pc_bios_git_blob": "f936a256e4e5b7e40f970b6feb9362aba30b800e",
+      "source": "qemu"
+    },
+    "keymaps/hu": {
+      "size": 29207,
+      "sha256": "763a938ed2fdd224b9cb8ad606d02aabc93a0e3fb7a5e5e9caafa0ec8c05d422",
+      "pc_bios_git_blob": "bef6c19f9093e29c3620fa8dbdb2996b2a11c2c8",
+      "source": "qemu"
+    },
+    "keymaps/is": {
+      "size": 29254,
+      "sha256": "6eb4e5bd93ca2f7a2059a31fd014444108eb684ecd97902da2492b0a0f6e3cdc",
+      "pc_bios_git_blob": "115c2d09bbde30be1a7655bde5cf660b01ca54da",
+      "source": "qemu"
+    },
+    "keymaps/it": {
+      "size": 29312,
+      "sha256": "12d090cdcb6af0e95a0c0330b8b7f0ac0446ab8cf7140b4f8c6c797c08e9c219",
+      "pc_bios_git_blob": "66f46e7ae3451df422d1bbfb39a09824e95800f1",
+      "source": "qemu"
+    },
+    "keymaps/ja": {
+      "size": 27163,
+      "sha256": "a4561aefcc2fd2f4ba01604001c9c0dc67469514ea0a665063b72e79d5d9c687",
+      "pc_bios_git_blob": "4589dd29b7bba215c2c5b6b665a26544672d0b59",
+      "source": "qemu"
+    },
+    "keymaps/lt": {
+      "size": 29166,
+      "sha256": "0bfc98e913451c0b9082d0317deffa03c6f0c53a1422cb4f4c1ef64dc3939d2f",
+      "pc_bios_git_blob": "141286f0af06b9f92a947e0bbf6f9e5edc5abbbe",
+      "source": "qemu"
+    },
+    "keymaps/lv": {
+      "size": 28618,
+      "sha256": "be4f1e28325ae2ea927bd51e31863a327e64c0a938725fd02c2a7260660bdf77",
+      "pc_bios_git_blob": "240d8d3e85761b919335e7e35390dfe3e2d0bd82",
+      "source": "qemu"
+    },
+    "keymaps/mk": {
+      "size": 27685,
+      "sha256": "71068ffe163ce6684b35f423e897e00c97debe0c3df555c43d26b46a79ca68e7",
+      "pc_bios_git_blob": "d331b23bbaf007ef9855133131066265700c5430",
+      "source": "qemu"
+    },
+    "keymaps/nl": {
+      "size": 29268,
+      "sha256": "70cb1b41f184d61520867e639e6b69cddea4b0e2458c5502c7c40512301876c7",
+      "pc_bios_git_blob": "d6522d117b525ffa6c9e314d0339701ff766bdf7",
+      "source": "qemu"
+    },
+    "keymaps/no": {
+      "size": 29563,
+      "sha256": "95b3fe5258264b827ba01acc7a774bd9edbaec52c54e582a0737c33087a92514",
+      "pc_bios_git_blob": "631f4dc1a7e3656ca0b415a1413a1f12226d45ad",
+      "source": "qemu"
+    },
+    "keymaps/pl": {
+      "size": 29327,
+      "sha256": "5f3da802f81f385c58179272e48c4f8680dfdfe55383c504a6d84b3b7a8aadfb",
+      "pc_bios_git_blob": "6a966f539229213cdd1c06be903004b60fc8cc84",
+      "source": "qemu"
+    },
+    "keymaps/pt": {
+      "size": 29195,
+      "sha256": "29161e1b8b61b761c3f3bff237ca73ce4ee3316a99090890b32469824b5eed8a",
+      "pc_bios_git_blob": "31c1dccc2c619392ec065677936d2b07d980aa27",
+      "source": "qemu"
+    },
+    "keymaps/pt-br": {
+      "size": 29175,
+      "sha256": "fbb9491c0bfc4253cced9d8a20965aca98d0249c4626fe6e7d31358b24e34e8d",
+      "pc_bios_git_blob": "0bac9e34a341aacdaa969df7281f6bfc097c25e0",
+      "source": "qemu"
+    },
+    "keymaps/ru": {
+      "size": 27704,
+      "sha256": "afa015a736cd935fc38a0df62fd6ab2f3c64b44c48b3e6d95969cbbfcdc43e91",
+      "pc_bios_git_blob": "9f3492ef5db86a59ff2fdfc3f0a399d4ede1d196",
+      "source": "qemu"
+    },
+    "keymaps/sl": {
+      "size": 4632,
+      "sha256": "bea8fe8ac0ca281038ac0e1788c39f090507ff0646bd4f57cc18f6873b030147",
+      "pc_bios_git_blob": "73eb956d046db501e84fdc7f3cde6a9f345853e8",
+      "source": "qemu"
+    },
+    "keymaps/sv": {
+      "size": 3346,
+      "sha256": "97731fbe91f254d81c005ffc232180a8dd7baeb6d699f0f0fc15e341672f96b3",
+      "pc_bios_git_blob": "0717b7114fb1ff1e6d33e7b9514ee791599ee99c",
+      "source": "qemu"
+    },
+    "keymaps/th": {
+      "size": 27829,
+      "sha256": "6dd9562a2b10c81f658ad96075fd87832777e87357620e89c7d070e4097fbbb9",
+      "pc_bios_git_blob": "2c4a17f0e562b4fb623d199d76e5c296a992cb0b",
+      "source": "qemu"
+    },
+    "keymaps/tr": {
+      "size": 29142,
+      "sha256": "f59f8cc154f0dc8b45166b524b9c1e649ba027e39381aac286663ad2227ddce8",
+      "pc_bios_git_blob": "2f5bd621a334bf1bd71138a66346e6337c97efe7",
+      "source": "qemu"
+    },
+    "kvmvapic.bin": {
+      "size": 9216,
+      "sha256": "cdf057a71b07e3b52b19cbe210bdefa59250d01a9810b960f7fe1f98eed95a27",
+      "pc_bios_git_blob": "045f5c2884823428b6e947c4474dc3d2e6446669",
+      "source": "qemu",
+      "last_rom_update": "3babcc8704f593473ccd0f66d6e39c949c672477"
+    },
+    "linuxboot_dma.bin": {
+      "size": 1536,
+      "sha256": "9c49e255340c78fc12e54ed043462bca02fb7fca29b7cfab62ff88a5344b6950",
+      "pc_bios_git_blob": "d176f62797813e4b926dca9dfce7ce554dc1a4d6",
+      "source": "qemu",
+      "last_rom_update": "7e018385103cd7a571b9ea0d6f994af6b1129fe7"
+    },
+    "multiboot_dma.bin": {
+      "size": 1024,
+      "sha256": "46def003b1c413cc4a5880d858ca54456ad6978d5fdb6e1b7d086b2905a66df0",
+      "pc_bios_git_blob": "e6d0c97093b4fc11bc87fd58cbe6e577c2841cd0",
+      "source": "qemu",
+      "last_rom_update": "4c8f69b94839f72314c69902312068d0b9b05a34"
+    },
+    "vgabios-cirrus.bin": {
+      "size": 39424,
+      "sha256": "10ecbac600620eb589f0c6d98f3f32a073d745c8a7f390b1704155d46a6b59d7",
+      "pc_bios_git_blob": "f7b06f214c431bf141874fca904c99dcb87e80dd",
+      "source": "seabios",
+      "last_rom_update": "cba36cf3881e907553ba2de38abd5edf7f952de1"
+    },
+    "vgabios-stdvga.bin": {
+      "size": 39424,
+      "sha256": "e8fc9e55790dbe3cb31f019a3deb57206ba6c54f5e581adb2ab2677a9d391472",
+      "pc_bios_git_blob": "5b48ca860af0da4d43127c45e3b33e088212e345",
+      "source": "seabios",
+      "last_rom_update": "cba36cf3881e907553ba2de38abd5edf7f952de1"
+    },
+    "vgabios-virtio.bin": {
+      "size": 39424,
+      "sha256": "02853140c262001ecb7245b151ffe47a0f0c79767a6fb2a9eb60f5f1938c5cee",
+      "pc_bios_git_blob": "f580c33794a5c5be464719ecb563b1eaf468b07d",
+      "source": "seabios",
+      "last_rom_update": "cba36cf3881e907553ba2de38abd5edf7f952de1"
+    }
+  },
+  "supplemental_mirrors": [
+    {
+      "label": "ModAVDFFmpeg v8.0",
+      "release": "https://github.com/ModAVD/ModAVDFFmpeg/releases/tag/v8.0",
+      "files": [
+        "ffmpeg-8.0.tar.xz",
+        "ffmpeg-8.0.tar.xz.asc",
+        "ffmpeg-android-f01277b7.tar.gz",
+        "ffmpeg-devel.asc"
+      ]
+    },
+    {
+      "label": "ModAVD7Zip v24.09",
+      "release": "https://github.com/ModAVD/ModAVD7Zip/releases/tag/v24.09",
+      "files": [
+        "7zip-24.09.tar.gz",
+        "sevenzip-24.09-module.tar.gz"
+      ]
+    },
+    {
+      "label": "ModAVDQemu Next firmware",
+      "release": "https://github.com/ModAVD/ModAVDQemu/releases/tag/next-roms-3d7e5bcd",
+      "files": [
+        "edk2-efirom-20d2e5a1.tar.gz",
+        "ipxe-4bd064de.tar.gz",
+        "seabios-b52ca86e.tar.gz"
+      ]
+    },
+    {
+      "label": "ModAVDx264 v0.148",
+      "release": "https://github.com/ModAVD/ModAVDx264/releases/tag/v0.148",
+      "files": [
+        "aosp-build-x264.sh",
+        "x264-module-0.148.tar.gz",
+        "x264-snapshot-20170103-2245-patches.tar.xz",
+        "x264-snapshot-20170103-2245.tar.bz2"
+      ],
+      "checksum_list_sha256": "4771a88f582cc921572d206798ade69c0633b9651e3e0822949f4cb04b16b1af"
+    }
+  ],
+  "aosp_source_bases": {
+    "e5796de409e8e612fa969f313ceabb4a9ea61d93": {
+      "reference_engine_zip_sha256": "584659f2b13aee91d333cc47b10277d58ec735b77e64f3be5113f2fec7ade9a4",
+      "reference_qemu_source_tree": "796fe4a6b72053d2726c9e164dffee362df9e85a",
+      "version": "0.53.0",
+      "qemu_base": "e5999e05bcf002fbb49efe65942849d55b71488a",
+      "qemu_source": "https://github.com/ModAVD/ModAVDQemu/tree/3d7e5bcdcd72096c8242d022f390c1924b92a8f8",
+      "published_release": "https://github.com/ModAVD/ModAVD/releases/tag/v0.53.0",
+      "basis": "Official v0.53.0 reference bytes establish the source offer for this AOSP Goldfish base and exact unchanged firmware. A rebuilt engine ZIP and QEMU patch tree are allowed; the build manifest/ZIP integrity and shipped firmware are checked separately."
+    }
+  },
+  "notice_licenses": {
+    "FFmpeg-x264-GPL-2.0.txt": {
+      "archive": "ffmpeg-android-f01277b7.tar.gz",
+      "member": "COPYING.GPLv2",
+      "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+      "size": 18092
+    },
+    "SeaBIOS-GPL-3.0.txt": {
+      "archive": "seabios-b52ca86e.tar.gz",
+      "member": "seabios-b52ca86e094d19b58e2304417787e96b940e39c6/COPYING",
+      "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+      "size": 35147
+    },
+    "SeaBIOS-LGPL-3.0.txt": {
+      "archive": "seabios-b52ca86e.tar.gz",
+      "member": "seabios-b52ca86e094d19b58e2304417787e96b940e39c6/COPYING.LESSER",
+      "sha256": "a853c2ffec17057872340eee242ae4d96cbf2b520ae27d903e1b2fef1a5f9d1c",
+      "size": 7639
+    },
+    "iPXE-GPL-2.0.txt": {
+      "archive": "ipxe-4bd064de.tar.gz",
+      "member": "ipxe-4bd064de239dab2426b31c9789a1f4d78087dc63/COPYING.GPLv2",
+      "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+      "size": 18092
+    },
+    "iPXE-UBDL.txt": {
+      "archive": "ipxe-4bd064de.tar.gz",
+      "member": "ipxe-4bd064de239dab2426b31c9789a1f4d78087dc63/COPYING.UBDL",
+      "sha256": "5be9d2f0268908f2eeb87578d9b730caf6f7b36bdc7a520b1a176f9ac0bf1db8",
+      "size": 2931
+    }
+  }
+}

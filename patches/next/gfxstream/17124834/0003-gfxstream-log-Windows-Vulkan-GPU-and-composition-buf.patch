@@ -1,0 +1,342 @@
+From 62ec8da6f0dce9de22e47d2f903fde8279b27001 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 19 Dec 2026 15:04:35 +0100
+Subject: [PATCH] gfxstream: log Windows Vulkan GPU and composition buffers
+
+Report the selected host device and a bounded Vulkan composition trace without changing device selection, feature flags, or image allocation.
+
+Refs ModAVD/ModAVD#754
+Test: replay the gfxstream series and inspect boot/composition diagnostics on Windows Next.
+---
+ host/frame_buffer.cpp                | 13 ++--
+ host/frame_buffer.h                  |  3 +-
+ host/virtio_gpu_resource.cpp         |  2 +-
+ host/vulkan/color_buffer_vk.h        |  5 ++
+ host/vulkan/compositor_vk.cpp        | 89 ++++++++++++++++++++++++++++
+ host/vulkan/compositor_vk.h          | 16 +++++
+ host/vulkan/vk_common_operations.cpp | 29 ++++++++-
+ host/vulkan/vk_common_operations.h   |  2 +
+ 8 files changed, 152 insertions(+), 7 deletions(-)
+
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+index 18a3152..80b3e93 100644
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -640,7 +640,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+                                      size_t bytesSize);
+     bool invalidateColorBufferForVk(HandleType colorBufferHandle);
+ 
+-    std::optional<BlobDescriptorInfo> exportColorBuffer(HandleType colorBufferHandle);
++    std::optional<BlobDescriptorInfo> exportColorBuffer(HandleType colorBufferHandle,
++                                                         bool forVirtioBlob);
+     std::optional<BlobDescriptorInfo> exportBuffer(HandleType bufferHandle);
+ 
+ #if GFXSTREAM_ENABLE_HOST_GLES
+@@ -4523,7 +4524,7 @@ bool FrameBuffer::Impl::invalidateColorBufferForVk(HandleType colorBufferHandle)
+ }
+ 
+ std::optional<BlobDescriptorInfo> FrameBuffer::Impl::exportColorBuffer(
+-    HandleType colorBufferHandle) {
++    HandleType colorBufferHandle, bool forVirtioBlob) {
+     AutoLock mutex(m_lock);
+ 
+     auto colorBuffer = findColorBuffer(colorBufferHandle);
+@@ -4531,6 +4532,9 @@ std::optional<BlobDescriptorInfo> FrameBuffer::Impl::exportColorBuffer(
+         return std::nullopt;
+     }
+ 
++    if (forVirtioBlob && m_emulationVk) {
++        m_emulationVk->markColorBufferFromVirtioBlob(colorBufferHandle);
++    }
+     return colorBuffer->exportBlob();
+ }
+ 
+@@ -5544,8 +5548,9 @@ bool FrameBuffer::invalidateColorBufferForVk(HandleType colorBufferHandle) {
+     return mImpl->invalidateColorBufferForVk(colorBufferHandle);
+ }
+ 
+-std::optional<BlobDescriptorInfo> FrameBuffer::exportColorBuffer(HandleType colorBufferHandle) {
+-    return mImpl->exportColorBuffer(colorBufferHandle);
++std::optional<BlobDescriptorInfo> FrameBuffer::exportColorBuffer(
++    HandleType colorBufferHandle, bool forVirtioBlob) {
++    return mImpl->exportColorBuffer(colorBufferHandle, forVirtioBlob);
+ }
+ 
+ std::optional<BlobDescriptorInfo> FrameBuffer::exportBuffer(HandleType bufferHandle) {
+diff --git a/host/frame_buffer.h b/host/frame_buffer.h
+index b845f07..5df50c9 100644
+--- a/host/frame_buffer.h
++++ b/host/frame_buffer.h
+@@ -444,7 +444,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
+                                      size_t bytesSize);
+     bool invalidateColorBufferForVk(HandleType colorBufferHandle);
+ 
+-    std::optional<BlobDescriptorInfo> exportColorBuffer(HandleType colorBufferHandle);
++    std::optional<BlobDescriptorInfo> exportColorBuffer(HandleType colorBufferHandle,
++                                                         bool forVirtioBlob = false);
+     std::optional<BlobDescriptorInfo> exportBuffer(HandleType bufferHandle);
+ 
+     bool hasEmulationGl() const;
+diff --git a/host/virtio_gpu_resource.cpp b/host/virtio_gpu_resource.cpp
+index 726438b..bcbec13 100644
+--- a/host/virtio_gpu_resource.cpp
++++ b/host/virtio_gpu_resource.cpp
+@@ -240,7 +240,7 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
+         if (resourceType == VirtioGpuResourceType::BUFFER) {
+             descriptorInfoOpt = FrameBuffer::getFB()->exportBuffer(resourceId);
+         } else if (resourceType == VirtioGpuResourceType::COLOR_BUFFER) {
+-            descriptorInfoOpt = FrameBuffer::getFB()->exportColorBuffer(resourceId);
++            descriptorInfoOpt = FrameBuffer::getFB()->exportColorBuffer(resourceId, /*forVirtioBlob=*/true);
+         } else {
+             GFXSTREAM_ERROR("failed to create blob resource: unhandled type.");
+             return std::nullopt;
+diff --git a/host/vulkan/color_buffer_vk.h b/host/vulkan/color_buffer_vk.h
+index f04bc89..e254d21 100644
+--- a/host/vulkan/color_buffer_vk.h
++++ b/host/vulkan/color_buffer_vk.h
+@@ -49,6 +49,11 @@ struct ColorBufferVkImageInfo {
+     VkImageView imageView = VK_NULL_HANDLE;
+     VkImageCreateInfo imageCreateInfoShallow = {};
+     GfxstreamFormat imageFormat = GfxstreamFormat::UNKNOWN;
++#ifdef _WIN32
++    bool fromVirtioBlob = false;
++    VkExternalMemoryHandleTypeFlags importHandleType = 0;
++    uint32_t exportHandleType = 0;
++#endif
+     VkImageLayout preBorrowLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+     uint32_t preBorrowQueueFamilyIndex = 0;
+     VkImageLayout postBorrowLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+diff --git a/host/vulkan/compositor_vk.cpp b/host/vulkan/compositor_vk.cpp
+index 5eacac9..475fc5b 100644
+--- a/host/vulkan/compositor_vk.cpp
++++ b/host/vulkan/compositor_vk.cpp
+@@ -17,6 +17,7 @@
+ #include <string.h>
+ #include <vulkan/vk_enum_string_helper.h>
+ 
++#include <algorithm>
+ #include <cinttypes>
+ #include <glm/gtc/matrix_transform.hpp>
+ #include <optional>
+@@ -185,6 +186,9 @@ CompositorVk::CompositorVk(const VulkanDispatch& vk, VkDevice vkDevice,
+       m_renderTargetCache(k_renderTargetCacheSize) {}
+ 
+ CompositorVk::~CompositorVk() {
++#ifdef _WIN32
++    flushCompositionLogOmissions();
++#endif
+     {
+         gfxstream::base::AutoLock lock(*m_vkQueueLock);
+         VK_CHECK(m_vk.vkQueueWaitIdle(m_vkQueue));
+@@ -1428,8 +1432,93 @@ CompositorVk::CompositionFinishedWaitable CompositorVk::compose(
+     return compose(compositionRequestVk);
+ }
+ 
++#ifdef _WIN32
++void CompositorVk::flushCompositionLogOmissions() {
++    if (m_compositionLogOmitted) {
++        GFXSTREAM_WARNING("Host Vulkan composer omitted %" PRIu64 " diagnostic lines",
++                          m_compositionLogOmitted);
++        m_compositionLogOmitted = 0;
++    }
++}
++
++void CompositorVk::logCompositionChange(const CompositionRequestVk& request) {
++    // All composition requests run on the post worker. No extra lock or GPU query.
++    const auto now = std::chrono::steady_clock::now();
++    if (now - m_compositionLogWindow >= std::chrono::minutes(1)) {
++        flushCompositionLogOmissions();
++        m_compositionLogWindow = now;
++        m_compositionLogLines = 0;
++        m_loggedCompositions.clear();
++    }
++
++    // Only the input layer arrangement defines a change. The rotating output
++    // buffers are logged with a sample, but don't trigger another sample.
++    m_compositionLogKey.clear();
++    for (const auto& layer : request.layers) {
++        const auto* image = layer.source;
++        m_compositionLogKey.emplace_back(layer.props.composeMode, image ? image->id : 0,
++                                         image ? image->image : VK_NULL_HANDLE);
++    }
++    if (m_haveObservedComposition && m_compositionLogKey == m_lastObservedComposition) {
++        return;
++    }
++    m_haveObservedComposition = true;
++    // Exchange the vector storage so steady-state frames don't allocate.
++    m_lastObservedComposition.swap(m_compositionLogKey);
++    // Guests can rotate between the same two or three buffers each frame.
++    // Remember emitted arrangements within this minute; the line budget
++    // also bounds the memory used by this list.
++    if (std::find(m_loggedCompositions.begin(), m_loggedCompositions.end(),
++                  m_lastObservedComposition) != m_loggedCompositions.end()) {
++        return;
++    }
++
++    // Keep an entire changed composition together or count it as omitted.
++    constexpr size_t kMaxLinesPerMinute = 120;
++    const size_t lines = request.layers.size() + 2;
++    // Keep boot animations from spending the whole minute's budget at once.
++    if (now < m_nextCompositionLogSample || lines > kMaxLinesPerMinute - m_compositionLogLines) {
++        m_compositionLogOmitted += lines;
++        return;
++    }
++    m_compositionLogLines += lines;
++    m_nextCompositionLogSample = now + std::chrono::seconds(1);
++    m_loggedCompositions.push_back(m_lastObservedComposition);
++
++    auto logImage = [](const char* role, size_t index, int32_t mode,
++                       const ColorBufferVkImageInfo* image) {
++        if (!image) {
++            GFXSTREAM_WARNING("Host Vulkan composer %s=%zu mode=%d image=none",
++                              role, index, mode);
++            return;
++        }
++        const auto& ci = image->imageCreateInfoShallow;
++        const char* imported = image->importHandleType
++            ? "VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT" : "none";
++        const char* exported = image->exportHandleType == STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32
++            ? "STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32" : "none";
++        GFXSTREAM_WARNING(
++            "Host Vulkan composer %s=%zu mode=%d buffer=%u source=%s format=%s size=%ux%u "
++            "tiling=%s usage=0x%x flags=0x%x import_handle=%s export_handle=%s drm_modifier=%s",
++            role, index, mode, image->id, image->fromVirtioBlob ? "virtio-blob" : "other",
++            string_VkFormat(ci.format), ci.extent.width, ci.extent.height,
++            string_VkImageTiling(ci.tiling), ci.usage, ci.flags, imported, exported,
++            ci.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ? "yes" : "no");
++    };
++    GFXSTREAM_WARNING("Host Vulkan composer changed layers=%zu", request.layers.size());
++    for (size_t i = 0; i < request.layers.size(); ++i) {
++        const auto& layer = request.layers[i];
++        logImage("layer", i, layer.props.composeMode, layer.source);
++    }
++    logImage("output", 0, -1, request.target);
++}
++#endif
++
+ CompositorVk::CompositionFinishedWaitable CompositorVk::compose(
+     const CompositionRequestVk& compositionRequest) {
++#ifdef _WIN32
++    logCompositionChange(compositionRequest);
++#endif
+     static uint32_t sCompositionNumber = 0;
+     const uint32_t thisCompositionNumber = sCompositionNumber++;
+ 
+diff --git a/host/vulkan/compositor_vk.h b/host/vulkan/compositor_vk.h
+index 4ed6582..8dfca0e 100644
+--- a/host/vulkan/compositor_vk.h
++++ b/host/vulkan/compositor_vk.h
+@@ -15,6 +15,8 @@
+ #ifndef COMPOSITOR_VK_H
+ #define COMPOSITOR_VK_H
+ 
++#include <chrono>
++#include <tuple>
+ #include <array>
+ #include <deque>
+ #include <future>
+@@ -391,6 +393,20 @@ class CompositorVk : protected CompositorVkBase, public Compositor {
+     };
+     void buildCompositionVk(const CompositionRequestVk& compositionRequest,
+                             CompositionVk* compositionVk);
++#ifdef _WIN32
++    void logCompositionChange(const CompositionRequestVk& request);
++    void flushCompositionLogOmissions();
++    using CompositionBuffer = std::tuple<int32_t, uint32_t, VkImage>;
++    using CompositionKey = std::vector<CompositionBuffer>;
++    bool m_haveObservedComposition = false;
++    CompositionKey m_lastObservedComposition;
++    CompositionKey m_compositionLogKey;
++    std::vector<CompositionKey> m_loggedCompositions;
++    std::chrono::steady_clock::time_point m_compositionLogWindow;
++    std::chrono::steady_clock::time_point m_nextCompositionLogSample;
++    size_t m_compositionLogLines = 0;
++    uint64_t m_compositionLogOmitted = 0;
++#endif
+ 
+     void updateDescriptorSetsIfChanged(const FrameDescriptorSetsContents& contents,
+                                        PerFrameResources* frameResources);
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index 645a0cb..ceaddff 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -665,7 +665,7 @@ static std::string decodeDriverVersion(uint32_t vendorId, uint32_t driverVersion
+             result << high << '.' << low;
+             break;
+         }
+-        case 0x002:  // amd
++        case 0x1002:  // AMD uses the Vulkan major/minor/patch layout.
+         default: {
+             uint32_t major = VK_API_VERSION_MAJOR(driverVersion);
+             uint32_t minor = VK_API_VERSION_MINOR(driverVersion);
+@@ -1342,6 +1342,19 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+     emulation->mPhysicalDevice = physicalDevices[selectedGpuIndex];
+     emulation->mPhysicalDeviceIndex = selectedGpuIndex;
+     emulation->mDeviceInfo = deviceInfos[selectedGpuIndex];
++#ifdef _WIN32
++    for (size_t i = 0; i < deviceInfos.size(); ++i) {
++        const auto& props = deviceInfos[i].physdevProps;
++        GFXSTREAM_WARNING(
++            "Host Vulkan GPU index=%zu selected=%s name=\"%s\" vendorID=0x%04x deviceID=0x%04x "
++            "driverVersion=%s driverVersionRaw=0x%08x apiVersion=%u.%u.%u",
++            i, i == static_cast<size_t>(selectedGpuIndex) ? "yes" : "no", props.deviceName,
++            props.vendorID, props.deviceID,
++            decodeDriverVersion(props.vendorID, props.driverVersion).c_str(), props.driverVersion,
++            VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
++            VK_API_VERSION_PATCH(props.apiVersion));
++    }
++#endif
+     // Postcondition: emulation has valid device support info
+ 
+     // Collect image support info of the selected device
+@@ -3476,6 +3489,13 @@ bool VkEmulation::createVkColorBuffer(uint32_t width, uint32_t height, Gfxstream
+                                      colorBufferHandle, vulkanOnly, memoryProperty, mipLevels);
+ }
+ 
++void VkEmulation::markColorBufferFromVirtioBlob(uint32_t colorBufferHandle) {
++    std::lock_guard<std::mutex> lock(mMutex);
++    if (auto* info = gfxstream::base::find(mColorBuffers, colorBufferHandle)) {
++        info->fromVirtioBlob = true;
++    }
++}
++
+ std::optional<VkEmulation::VkColorBufferMemoryExport> VkEmulation::exportColorBufferMemory(
+     uint32_t colorBufferHandle) {
+     std::lock_guard<std::mutex> lock(mMutex);
+@@ -5880,6 +5900,13 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForCompos
+     compositorInfo->imageView = colorBufferInfo->imageView;
+     compositorInfo->imageCreateInfoShallow = colorBufferInfo->imageCreateInfoShallow;
+     compositorInfo->imageFormat = colorBufferInfo->format;
++#ifdef _WIN32
++    compositorInfo->fromVirtioBlob = colorBufferInfo->fromVirtioBlob;
++    const auto& memory = colorBufferInfo->memory;
++    compositorInfo->importHandleType = memory.hostAllocationPtr
++        ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT : 0;
++    compositorInfo->exportHandleType = memory.handleInfo ? memory.handleInfo->streamHandleType : 0;
++#endif
+     compositorInfo->preBorrowLayout = colorBufferInfo->currentLayout;
+     compositorInfo->preBorrowQueueFamilyIndex = colorBufferInfo->currentQueueFamilyIndex;
+     if (colorBufferIsTarget && mDisplayVk) {
+diff --git a/host/vulkan/vk_common_operations.h b/host/vulkan/vk_common_operations.h
+index b503972..bf17fd5 100644
+--- a/host/vulkan/vk_common_operations.h
++++ b/host/vulkan/vk_common_operations.h
+@@ -394,6 +394,7 @@ class VkEmulation {
+ 
+         bool glExported = false;
+         bool externalMemoryCompatible = false;
++        bool fromVirtioBlob = false;
+ 
+         VulkanMode vulkanMode = VulkanMode::Default;
+     };
+@@ -443,6 +444,7 @@ class VkEmulation {
+         bool linearTiling = false;
+         bool dedicatedAllocation = false;
+     };
++    void markColorBufferFromVirtioBlob(uint32_t colorBufferHandle);
+     std::optional<VkColorBufferMemoryExport> exportColorBufferMemory(uint32_t colorBufferHandle);
+ 
+     bool setColorBufferVulkanMode(uint32_t colorBufferHandle, uint32_t vulkanMode);
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,323 @@
+From bd31c81ed222694a0786fe2387c2c43042569cde Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:54:29 +0800
+Subject: [PATCH] gfxstream: grow Vulkan staging allocation on demand
+
+---
+ host/vulkan/vk_common_operations.cpp | 116 ++++++++++++++++++++-------
+ host/vulkan/vk_common_operations.h   |  13 ++-
+ 2 files changed, 95 insertions(+), 34 deletions(-)
+
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index 2727497..abae2e1 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -19,10 +19,12 @@
+ #include <vulkan/vk_enum_string_helper.h>
+ 
+ #include <glm/gtc/type_ptr.hpp>
++#include <algorithm>
+ #include <iomanip>
+ #include <ostream>
+ #include <sstream>
+ #include <unordered_set>
++#include <utility>
+ 
+ #include "compositor_vk.h"
+ #include "gfxstream/Macros.h"
+@@ -368,6 +370,7 @@ bool VkEmulation::StagingBuffer::create(VulkanDispatch* vk, VkDevice device,
+     debugUtilsHelper.addDebugLabel(mMemory, "AEMU_StagingBufferMemory");
+     debugUtilsHelper.addDebugLabel(mBuffer, "AEMU_StagingBuffer");
+ 
++    mBufferSize = size;
+     return true;
+ }
+ 
+@@ -388,6 +391,47 @@ void VkEmulation::StagingBuffer::destroy(VulkanDispatch* vk, VkDevice device) {
+         vk->vkFreeMemory(device, mMemory, nullptr);
+         mMemory = VK_NULL_HANDLE;
+     }
++    mAllocationSize = 0;
++    mBufferSize = 0;
++    mIsHostCoherent = false;
++}
++
++bool VkEmulation::ensureStagingBufferSizeLocked(VkDeviceSize size) {
++    if (size > kMaxStagingBufferSize) {
++        return false;
++    }
++
++    // The usual path waits and resets before dropping mMutex. After a failed
++    // wait/reset, do not reuse or free memory the GPU could still reference.
++    if (mStagingFencePending) {
++        if (mDvk->vkGetFenceStatus(mDevice, mCommandBufferFence) != VK_SUCCESS ||
++            mDvk->vkResetFences(mDevice, 1, &mCommandBufferFence) != VK_SUCCESS) {
++            return false;
++        }
++        mStagingFencePending = false;
++    }
++
++    if (mStaging.mMappedPtr && size <= mStaging.mBufferSize) {
++        return true;
++    }
++
++    const VkDeviceSize oldSize = mStaging.mBufferSize;
++    const VkDeviceSize grownSize = std::min(kMaxStagingBufferSize, oldSize * 2);
++    const VkDeviceSize newSize = std::max({size, kInitialStagingBufferSize, grownSize});
++
++    // Allocation/mapping/binding can fail under pressure. Keep the old buffer
++    // usable until *all* setup of the replacement has succeeded.
++    StagingBuffer replacement;
++    if (!replacement.create(mDvk, mDevice, &mDeviceInfo.memProps, mDebugUtilsHelper, newSize)) {
++        replacement.destroy(mDvk, mDevice);
++        GFXSTREAM_ERROR("Failed to grow Vulkan staging buffer to %" PRIu64 " bytes.", newSize);
++        return false;
++    }
++    std::swap(mStaging, replacement);
++    replacement.destroy(mDvk, mDevice);
++    GFXSTREAM_INFO("Grew Vulkan staging buffer from %" PRIu64 " to %" PRIu64 " bytes.",
++                   oldSize, mStaging.mBufferSize);
++    return true;
+ }
+ 
+ ExternalMemory::Mode VkEmulation::getExternalMemoryMode() const {
+@@ -1624,7 +1668,7 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+     if (!emulation->mStaging.create(dvk, emulation->mDevice,
+                                     &emulation->mDeviceInfo.memProps,
+                                     emulation->mDebugUtilsHelper,
+-                                    kDefaultStagingBufferSize)) {
++                                    kInitialStagingBufferSize)) {
+         GFXSTREAM_FATAL("Failed: Could not allocate staging buffer for Vulkan emulation");
+     }
+ 
+@@ -3566,11 +3610,9 @@ bool VkEmulation::readColorBufferToBytes(uint32_t colorBufferHandle, std::vector
+         return false;
+     }
+ 
+-    if (transferInfo.stagingBufferCopySize > mStaging.mAllocationSize) {
+-        GFXSTREAM_ERROR("Failed to read from ColorBuffer:%d, transfer size %" PRIu64
+-                        " too large for staging buffer size:%" PRIu64 ".",
+-                        colorBufferHandle, transferInfo.stagingBufferCopySize,
+-                        mStaging.mAllocationSize);
++    if (!ensureStagingBufferSizeLocked(transferInfo.stagingBufferCopySize)) {
++        GFXSTREAM_ERROR("Failed to stage read of ColorBuffer:%d (%" PRIu64 " bytes).",
++                        colorBufferHandle, transferInfo.stagingBufferCopySize);
+         return false;
+     }
+ 
+@@ -3630,11 +3672,9 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
+     VkDeviceSize bufferCopySize = transferInfo.stagingBufferCopySize;
+     const std::vector<VkBufferImageCopy>& bufferImageCopies = transferInfo.bufferImageCopies;
+ 
+-    const VkDeviceSize stagingBufferSize = mStaging.mAllocationSize;
+-    if (bufferCopySize > stagingBufferSize) {
+-        GFXSTREAM_ERROR("Failed to read ColorBuffer:%d, transfer size %" PRIu64
+-                        " too large for staging buffer size:%" PRIu64 ".",
+-                        colorBufferHandle, bufferCopySize, stagingBufferSize);
++    if (!ensureStagingBufferSizeLocked(bufferCopySize)) {
++        GFXSTREAM_ERROR("Failed to stage read of ColorBuffer:%d (%" PRIu64 " bytes).",
++                        colorBufferHandle, bufferCopySize);
+         return false;
+     }
+ 
+@@ -3741,6 +3781,7 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
+     {
+         gfxstream::base::AutoLock queueLock(*mQueueLock);
+         VK_CHECK(vk->vkQueueSubmit(mQueue, 1, &submitInfo, mCommandBufferFence));
++        mStagingFencePending = true;
+     }
+ 
+     static constexpr uint64_t ANB_MAX_WAIT_NS = 5ULL * 1000ULL * 1000ULL * 1000ULL;
+@@ -3759,6 +3800,7 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
+     VK_CHECK(waitRes);
+ 
+     VK_CHECK(vk->vkResetFences(mDevice, 1, &mCommandBufferFence));
++    mStagingFencePending = false;
+ 
+     if (!mStaging.mIsHostCoherent) {
+         // Invalidate host cache lines to ensure the subsequent readback
+@@ -4035,11 +4077,9 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
+     // Verify the staging buffer is large enough for the scaled readback.
+     const VkDeviceSize requiredStagingSize =
+         static_cast<VkDeviceSize>(pixelsWidth) * static_cast<VkDeviceSize>(pixelsHeight) * readbackBpp;
+-    if (requiredStagingSize > mStaging.mAllocationSize) {
+-        GFXSTREAM_ERROR(
+-            "%s: Failed to read ColorBuffer:%u, transfer size %" PRIu64
+-            " too large for staging buffer size:%" PRIu64 ".",
+-            __func__, colorBufferHandle, requiredStagingSize, mStaging.mAllocationSize);
++    if (!ensureStagingBufferSizeLocked(requiredStagingSize)) {
++        GFXSTREAM_ERROR("%s: Failed to stage read of ColorBuffer:%u (%" PRIu64 " bytes).",
++                        __func__, colorBufferHandle, requiredStagingSize);
+         return false;
+     }
+ 
+@@ -4348,6 +4388,7 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
+         cleanupTemporaryResources();
+         return false;
+     }
++    mStagingFencePending = true;
+ 
+     static constexpr uint64_t ANB_MAX_WAIT_NS = 5ULL * 1000ULL * 1000ULL * 1000ULL;
+     VkResult waitRes =
+@@ -4359,15 +4400,27 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
+     }
+     if (waitRes != VK_SUCCESS) {
+         GFXSTREAM_ERROR("%s: vkWaitForFences failed with %s", __func__, string_VkResult(waitRes));
+-        mCompositorVk->releaseImmediateModeResources(imResources);
++        VkResult idleRes;
+         {
+             gfxstream::base::AutoLock queueLock(*mQueueLock);
+-            mDvk->vkQueueWaitIdle(mQueue);
++            idleRes = mDvk->vkQueueWaitIdle(mQueue);
+         }
++        if (idleRes == VK_SUCCESS &&
++            mDvk->vkResetFences(mDevice, 1, &mCommandBufferFence) == VK_SUCCESS) {
++            mStagingFencePending = false;
++        }
++        mCompositorVk->releaseImmediateModeResources(imResources);
++        cleanupTemporaryResources();
++        return false;
++    }
++    const VkResult resetRes = mDvk->vkResetFences(mDevice, 1, &mCommandBufferFence);
++    if (resetRes != VK_SUCCESS) {
++        GFXSTREAM_ERROR("%s: vkResetFences failed with %s", __func__, string_VkResult(resetRes));
++        mCompositorVk->releaseImmediateModeResources(imResources);
+         cleanupTemporaryResources();
+         return false;
+     }
+-    mDvk->vkResetFences(mDevice, 1, &mCommandBufferFence);
++    mStagingFencePending = false;
+ 
+     // Release ImmediateModeResources after the fence is signaled.
+     mCompositorVk->releaseImmediateModeResources(imResources);
+@@ -4433,10 +4486,9 @@ bool VkEmulation::clearColorBuffer(uint32_t colorBufferHandle) {
+     }
+ 
+     VkDeviceSize dstBufferSize = transferInfo.stagingBufferCopySize;
+-    if (dstBufferSize > mStaging.mAllocationSize) {
+-        GFXSTREAM_ERROR("Failed to clear ColorBuffer:%d, transfer size %" PRIu64
+-                        " too large for staging buffer size:%" PRIu64 ".",
+-                        colorBufferHandle, dstBufferSize, mStaging.mAllocationSize);
++    if (!ensureStagingBufferSizeLocked(dstBufferSize)) {
++        GFXSTREAM_ERROR("Failed to stage clear of ColorBuffer:%d (%" PRIu64 " bytes).",
++                        colorBufferHandle, dstBufferSize);
+         return false;
+     }
+     const std::vector<uint8_t> clearData(dstBufferSize, 0);
+@@ -4505,11 +4557,9 @@ bool VkEmulation::updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, u
+     VkDeviceSize dstBufferSize = transferInfo.stagingBufferCopySize;
+     const std::vector<VkBufferImageCopy>& bufferImageCopies = transferInfo.bufferImageCopies;
+ 
+-    const VkDeviceSize stagingBufferSize = mStaging.mAllocationSize;
+-    if (dstBufferSize > stagingBufferSize) {
+-        GFXSTREAM_ERROR("Failed to update ColorBuffer:%d, transfer size %" PRIu64
+-                        " too large for staging buffer size:%" PRIu64 ".",
+-                        colorBufferHandle, dstBufferSize, stagingBufferSize);
++    if (!ensureStagingBufferSizeLocked(dstBufferSize)) {
++        GFXSTREAM_ERROR("Failed to stage update of ColorBuffer:%d (%" PRIu64 " bytes).",
++                        colorBufferHandle, dstBufferSize);
+         return false;
+     }
+ 
+@@ -4681,12 +4731,14 @@ bool VkEmulation::updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, u
+     {
+         gfxstream::base::AutoLock queueLock(*mQueueLock);
+         VK_CHECK(vk->vkQueueSubmit(mQueue, 1, &submitInfo, mCommandBufferFence));
++        mStagingFencePending = true;
+     }
+ 
+     static constexpr uint64_t ANB_MAX_WAIT_NS = 5ULL * 1000ULL * 1000ULL * 1000ULL;
+     VK_CHECK(vk->vkWaitForFences(mDevice, 1, &mCommandBufferFence, VK_TRUE, ANB_MAX_WAIT_NS));
+ 
+     VK_CHECK(vk->vkResetFences(mDevice, 1, &mCommandBufferFence));
++    mStagingFencePending = false;
+ 
+     return true;
+ }
+@@ -5322,7 +5374,7 @@ bool VkEmulation::readBufferToBytes(uint32_t bufferHandle, uint64_t offset, uint
+     }
+ 
+     const auto& stagingBufferInfo = mStaging;
+-    if (size > stagingBufferInfo.mAllocationSize) {
++    if (!ensureStagingBufferSizeLocked(size)) {
+         GFXSTREAM_ERROR("Failed to read from Buffer:%d, staging buffer too small.", bufferHandle);
+         return false;
+     }
+@@ -5364,6 +5416,7 @@ bool VkEmulation::readBufferToBytes(uint32_t bufferHandle, uint64_t offset, uint
+     {
+         gfxstream::base::AutoLock queueLock(*mQueueLock);
+         VK_CHECK(vk->vkQueueSubmit(mQueue, 1, &submitInfo, mCommandBufferFence));
++        mStagingFencePending = true;
+     }
+ 
+     static constexpr uint64_t ANB_MAX_WAIT_NS = 5ULL * 1000ULL * 1000ULL * 1000ULL;
+@@ -5371,6 +5424,7 @@ bool VkEmulation::readBufferToBytes(uint32_t bufferHandle, uint64_t offset, uint
+     VK_CHECK(vk->vkWaitForFences(mDevice, 1, &mCommandBufferFence, VK_TRUE, ANB_MAX_WAIT_NS));
+ 
+     VK_CHECK(vk->vkResetFences(mDevice, 1, &mCommandBufferFence));
++    mStagingFencePending = false;
+ 
+     if (!stagingBufferInfo.mIsHostCoherent) {
+         // Invalidate host cache lines to ensure the subsequent readback
+@@ -5429,7 +5483,7 @@ bool VkEmulation::updateBufferFromBytes(uint32_t bufferHandle, uint64_t offset,
+     }
+ 
+     const auto& stagingBufferInfo = mStaging;
+-    if (size > stagingBufferInfo.mAllocationSize) {
++    if (!ensureStagingBufferSizeLocked(size)) {
+         GFXSTREAM_ERROR("Failed to update Buffer:%d, staging buffer too small.", bufferHandle);
+         return false;
+     }
+@@ -5491,12 +5545,14 @@ bool VkEmulation::updateBufferFromBytes(uint32_t bufferHandle, uint64_t offset,
+     {
+         gfxstream::base::AutoLock queueLock(*mQueueLock);
+         VK_CHECK(vk->vkQueueSubmit(mQueue, 1, &submitInfo, mCommandBufferFence));
++        mStagingFencePending = true;
+     }
+ 
+     static constexpr uint64_t ANB_MAX_WAIT_NS = 5ULL * 1000ULL * 1000ULL * 1000ULL;
+     VK_CHECK(vk->vkWaitForFences(mDevice, 1, &mCommandBufferFence, VK_TRUE, ANB_MAX_WAIT_NS));
+ 
+     VK_CHECK(vk->vkResetFences(mDevice, 1, &mCommandBufferFence));
++    mStagingFencePending = false;
+ 
+     return true;
+ }
+diff --git a/host/vulkan/vk_common_operations.h b/host/vulkan/vk_common_operations.h
+index 24cad99..b503972 100644
+--- a/host/vulkan/vk_common_operations.h
++++ b/host/vulkan/vk_common_operations.h
+@@ -735,14 +735,18 @@ class VkEmulation {
+ 
+     vk_util::YcbcrSamplerPool mYcbcrSamplerPool;
+ 
+-    // 128 mb staging buffer (really, just a few 4K frames or one 4k HDR frame)
+-    // ought to be big enough for anybody!
+-    static constexpr VkDeviceSize kDefaultStagingBufferSize = 128ULL * 1048576ULL;
++    // Keep the existing transfer limit without committing its full size at startup.
++    static constexpr VkDeviceSize kInitialStagingBufferSize = 16ULL * 1048576ULL;
++    static constexpr VkDeviceSize kMaxStagingBufferSize = 128ULL * 1048576ULL;
++
++    bool ensureStagingBufferSizeLocked(VkDeviceSize size) REQUIRES(mMutex);
+ 
+     struct StagingBuffer {
+         VkDeviceMemory mMemory = VK_NULL_HANDLE;
+         VkBuffer mBuffer = VK_NULL_HANDLE;
+-        VkDeviceSize mAllocationSize;
++        VkDeviceSize mAllocationSize = 0;
++        // VkMemoryRequirements may be rounded up; the actual VkBuffer is not.
++        VkDeviceSize mBufferSize = 0;
+         void* mMappedPtr = nullptr;
+         bool mIsHostCoherent = false;
+ 
+@@ -758,6 +762,7 @@ class VkEmulation {
+ 
+     // Staging buffer to perform reads and updates on color buffers.
+     StagingBuffer mStaging GUARDED_BY(mMutex);
++    bool mStagingFencePending GUARDED_BY(mMutex) = false;
+ 
+     // ColorBuffers are intended to back the guest's shareable images.
+     // For example:
+-- 
+2.56.1.windows.2
+

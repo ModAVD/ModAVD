@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'ports/macos/**'
+      - 'tools/pubrel/component_pins.py'
+      - 'tools/pubrel/config/components.json'
       - '.github/workflows/macos-p0-smoke.yml'
   workflow_dispatch:
     inputs:
@@ -23,7 +25,7 @@ jobs:
   macos:
     name: Apple Silicon packaging
     runs-on: macos-15
-    timeout-minutes: 35
+    timeout-minutes: 60
     env:
       GOTOOLCHAIN: local
       GOENV: 'off'
@@ -35,7 +37,7 @@ jobs:
       - name: Validate the Manager commit
         id: pin
         env:
-          MANAGER_SHA: ${{ github.event_name == 'pull_request' && 'dfcd39bc10c140b0e66720b3a8789abd68d5e544' || inputs.manager_sha }}
+          MANAGER_SHA: ${{ github.event_name == 'pull_request' && '11c2c6ee3a91117fe963ad59ac6bab3b6bd2a64d' || inputs.manager_sha }}
         run: |
           set -euo pipefail
           if [[ ! "$MANAGER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -97,14 +99,22 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
           uname -sm
 
-      - name: Check the signed CLI, guest payloads and SDK receipts
-        if: github.event_name == 'pull_request'
+      - name: Build one signed Manager and assemble two package versions offline
         run: |
           set -euo pipefail
-          python3 -B modavd/ports/macos/tests/smoke.py --quick \
+          python3 -B modavd/ports/macos/tests/smoke.py --component \
             --manager-source "$GITHUB_WORKSPACE/manager" \
             --gomodcache "$RUNNER_TEMP/gomodcache" \
-            --work-parent "$RUNNER_TEMP"
+            --work-parent "$RUNNER_TEMP" --preview-dir "$RUNNER_TEMP/assembly-preview"
+          cat "$RUNNER_TEMP/assembly-preview/preview-proof.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the native fixture and proof (never a release input)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preview-macos-manager-assembly
+          path: ${{ runner.temp }}/assembly-preview/
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Exercise assembly, release and offline update
         if: github.event_name == 'workflow_dispatch'

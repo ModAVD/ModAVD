@@ -1,0 +1,88 @@
+From 1b3216d2ebe6c2d174ac7c7bc2b8242d4fed1e2e Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sun, 13 Dec 2026 11:40:23 +0100
+Subject: [PATCH 5/5] launcher: whpx: expose userdata as write-through so hard
+ kills keep qcow2 metadata
+
+Every qcow2 drive was attached with write-cache=on on the virtio-blk
+device and cache.no-flush=on on the blockdev. The guest then sees a
+volatile write cache, and the flushes it sends are dropped on the host,
+so when the emulator is killed (task manager, power loss, a host crash)
+qcow2 metadata and data the guest believed were on disk can be lost and
+the data partition comes back damaged. The classic engine's ModAVD
+patches already keep the data partition write-through for this reason.
+
+For the drive named userdata on WHPX the launcher now passes:
+
+- write-cache=off,config-wce=off on the device, so the guest sees a
+  write-through disk and cannot switch the cache mode back on;
+- cache.no-flush=off on the blockdev, so flush requests still reach
+  the qcow2 file.
+
+Device options set by the launcher take precedence over -global, which
+is why this is done here rather than with a -global on the command
+line. Every other drive, and every drive under KVM or HVF, keeps
+write-cache=on and cache.no-flush=on as before. cache.direct stays off.
+
+disk_drive_test checks the userdata parameters on WHPX and that a
+second qcow2 drive on WHPX (cache) keeps the old ones.
+
+A clean shutdown that reads the data back proves nothing about the
+cases this is for; forced termination, simulated power loss, a full
+host disk and the write latency of real games still have to be measured
+on the new engine.
+
+Refs ModAVD/ModAVD#299
+---
+ emulator/launcher/launch_qemu/disk_drive.cc      |  9 +++++++--
+ emulator/launcher/launch_qemu/disk_drive_test.cc | 11 +++++++++--
+ 2 files changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/emulator/launcher/launch_qemu/disk_drive.cc b/emulator/launcher/launch_qemu/disk_drive.cc
+index d73efe3..9bfa121 100644
+--- a/emulator/launcher/launch_qemu/disk_drive.cc
++++ b/emulator/launcher/launch_qemu/disk_drive.cc
+@@ -101,13 +101,18 @@ std::vector<std::string> RoDrive::getQemuParameters(const EmulatorConfig& emulat
+ }
+ 
+ std::vector<std::string> Qcow2Drive::getQemuParameters(const EmulatorConfig& emulator) const {
++    // Launcher device options take precedence over -global. Keep the userdata
++    // device and its qcow2 backend consistent, including guest flush requests.
++    const bool write_through = id() == "userdata" && cpu_device_.accelerator() == "whpx";
+     return {"-device",
+-            absl::StrCat(getDeviceParam(emulator.avd(), id(), addr()), ",write-cache=on",
++            absl::StrCat(getDeviceParam(emulator.avd(), id(), addr()),
++                         write_through ? ",write-cache=off,config-wce=off" : ",write-cache=on",
+                          GetIothreadDeviceSuffix(cpu_device_)),
+             "-blockdev",
+             absl::StrCat("driver=qcow2,node-name=", id(), ",file.driver=file,file.filename=",
+                          EscapeQemuOptionValue(qcow2_image_.string()),
+-                         ",overlap-check=none,cache.direct=off,cache.no-flush=on")};
++                         ",overlap-check=none,cache.direct=off,cache.no-flush=",
++                         write_through ? "off" : "on")};
+ }
+ 
+ absl::Status Qcow2Drive::MakeQcow2(const bool wipe) const {
+diff --git a/emulator/launcher/launch_qemu/disk_drive_test.cc b/emulator/launcher/launch_qemu/disk_drive_test.cc
+index 4b55c5e..82a89ed 100644
+--- a/emulator/launcher/launch_qemu/disk_drive_test.cc
++++ b/emulator/launcher/launch_qemu/disk_drive_test.cc
+@@ -605,9 +605,16 @@ TEST(DiskDriveIothreadTest, AttachesDiskIothreadOnlyWhenAcceleratorIsKvm) {
+     WritableImgDrive rw_whpx("userdata", "05.0", user_data, qcow2_image, whpx_cpu);
+     ASSERT_OK(rw_whpx.initialize(emu.config()));
+     EXPECT_THAT(rw_whpx.getQemuParameters(emu.config()),
++                testing::ElementsAre(
++                        "-device",
++                        "virtio-blk-pci,addr=05.0,drive=userdata,write-cache=off,config-wce=off",
++                        "-blockdev", testing::EndsWith(",cache.no-flush=off")));
++
++    WritableImgDrive other_whpx("cache", "06.0", user_data, qcow2_image, whpx_cpu);
++    EXPECT_THAT(other_whpx.getQemuParameters(emu.config()),
+                 testing::ElementsAre("-device",
+-                                     "virtio-blk-pci,addr=05.0,drive=userdata,write-cache=on",
+-                                     "-blockdev", testing::_));
++                                     "virtio-blk-pci,addr=06.0,drive=cache,write-cache=on",
++                                     "-blockdev", testing::EndsWith(",cache.no-flush=on")));
+ 
+     // ARM64 virtio-blk-device (virtio-mmio): attaches disk-iothread on KVM, omits on HVF.
+     EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(testing::Return(Avd::CpuArchitecture::kArm));

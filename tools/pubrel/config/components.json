@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "components": {
+    "manager": {
+      "repo": "ModAVD/ModAVDManager"
+    },
+    "extras": {
+      "repo": "ModAVD/ModAVDExtras"
+    },
+    "ime": {
+      "repo": "ModAVD/ModAVDHostIME"
+    },
+    "kernelsu": {
+      "repo": "ModAVD/ModAVDKernelSU"
+    },
+    "launcher": {
+      "repo": "ModAVD/ModAVDLauncher"
+    },
+    "bridge": {
+      "repo": "ModAVD/ModAVDBridge"
+    },
+    "installerx": {
+      "repo": "ModAVD/ModAVDInstallerX"
+    },
+    "community_nuxtui": {
+      "repo": "ModAVD/ModAVD-NuxtUI"
+    },
+    "community_flutter": {
+      "repo": "ModAVD/ModAVD-FlutterUI"
+    }
+  },
+  "sources": {
+    "classic": "v0.53.0"
+  }
+}

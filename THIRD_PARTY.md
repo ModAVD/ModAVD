@@ -76,7 +76,7 @@ Qt 的预编译文件来自 AOSP，Google 没有记录对应的确切提交，�
 
 | 文件 | 许可证 |
 |---|---|
-| `components\de.jrpie.android.launcher_57.apk`（µLauncher 0.2.12，F-Droid 发布的原包） | MIT；按它的构建文件，APK 里还有 AndroidX、Material Components、Kotlin 标准库、kotlinx.serialization，都是 Apache-2.0 |
+| `components\com.modavd.applist_3.apk`（应用列表桌面 1.2.0） | MIT；基于 [android-app-list](https://github.com/alexeygrigorev/android-app-list)，只用 Android SDK，不含第三方库；许可证全文在 `LICENSES\app-list-LICENSE.txt`，源码在 [ModAVD/ModAVDLauncher](https://github.com/ModAVD/ModAVDLauncher) |
 | `components\installerx-revived.apk`（InstallerX Revived 26.09，上游 GitHub Release 原包 `InstallerX-Revived-online-26.09.apk`） | GPL-3.0-only，Copyright iamr0s 及 InstallerX Revived 贡献者；许可证全文在 `LICENSES\GPL-3.0.txt`。对应源码归档 `InstallerX-Revived-26.09-816ea54141c4.tar.xz` 随同一 Release 的源码包发布，上游仓库在 [wxxsfxyzm/InstallerX-Revived](https://github.com/wxxsfxyzm/InstallerX-Revived)（tag `26.09`，提交 `816ea54141c4`） |
 | `补全组件.bat`、`收集问题信息.bat`、`tools\*.ps1`、`LICENSES\NOTICE.*` | Apache-2.0，Copyright 2026 qiyinxi |
 | `ModAVD.exe`（管理器）、`tools\modavd.exe`（命令行、MCP），0.36.0 起 | AGPL-3.0-or-later，Copyright 2026 qiyinxi；静态链接的 Go 运行时和标准库是 BSD-3-Clause；`ModAVD.exe` 的程序图标同上文「程序图标」。源码在 [ModAVD/ModAVDManager](https://github.com/ModAVD/ModAVDManager) |
@@ -114,7 +114,7 @@ AOSP 构建会自动生成 `NOTICE.txt` / `NOTICE.csv`，有 62 项，但有错�
   - `ffmpeg` 原来指向 3.4.5、写的是 LGPL-2.1，改为实际链接的 4.4.2、GPL-2.0-or-later，文件列表按实际链接改；
   - `bios` 原来标 LGPL-2.0-or-later、挂在 `emulator.exe` 上，改为 SeaBIOS LGPL-3.0、iPXE GPL-2.0-or-later、QEMU 选项 ROM GPL-2.0，挂在 `lib\pc-bios\` 的固件上；
   - `gtest` 下面原来误放了 QEMU 的许可证，换成 GoogleTest 自己的。
-- **补上**：zlib、libusb、BoringSSL、c-ares、WebRTC、RE2、Crashpad、Perfetto、Cuttlefish、Mesa lavapipe、Vulkan 运行时许可证、Chromium（Qt WebEngine）、微软再分发文件、Mozilla 证书包、µLauncher、模拟器数据文件、我们自己的脚本；原表漏列的 `netsimd.exe`、`lib\hostapd.conf`、QEMU 键盘映射等文件。
+- **补上**：zlib、libusb、BoringSSL、c-ares、WebRTC、RE2、Crashpad、Perfetto、Cuttlefish、Mesa lavapipe、Vulkan 运行时许可证、Chromium（Qt WebEngine）、微软再分发文件、Mozilla 证书包、应用列表桌面、模拟器数据文件、我们自己的脚本；原表漏列的 `netsimd.exe`、`lib\hostapd.conf`、QEMU 键盘映射等文件。
 - **补上（第二批）**：mman-win32（MIT；AOSP 构建把它登记在「regex」名下，生成 NOTICE 时被合并掉了）；`netsimd.exe` 里的组件和 Rust crate。
 - **注明**：`qemu`、`Qt 6`、`vulkan-sdk`、`angle-renderer`、`vcredist`、`libvpx`（实际链接 v1.12.0）、`LibXml2`、`pixman-1`（实际链接 0.34.0）、`Netsim` 加了版本、源码或归属说明。
 - **删掉**：只对应已拿掉文件的 `e2fs` 一项；各项文件列表里删掉了包里没有的文件。
@@ -132,7 +132,7 @@ AOSP 构建会自动生成 `NOTICE.txt` / `NOTICE.csv`，有 62 项，但有错�
 | `GPL-3.0.txt` | https://www.gnu.org/licenses/gpl-3.0.txt |
 | `LGPL-3.0.txt` | https://www.gnu.org/licenses/lgpl-3.0.txt |
 | `MPL-2.0.txt` | https://www.mozilla.org/media/MPL/2.0/index.txt |
-| `uLauncher-LICENSE.txt` | µLauncher 0.2.12 源码的 LICENSE |
+| `app-list-LICENSE.txt` | 应用列表桌面所基于的 android-app-list 项目 LICENSE |
 | `AGPL-3.0.txt`（0.36.0 起） | AUTO-MAS 仓库的 LICENSE（与 https://www.gnu.org/licenses/agpl-3.0.txt 内容相同） |
 
 GPL-2.0、LGPL-2.1、GPL-3.0、LGPL-3.0 和 MPL-2.0 这五份文本是 2026-10-17 从上面的官方地址下载的现行版本。`AGPL-3.0.txt` 是 ModAVD 自己的程序（见[包根目录的其他文件](#包根目录的其他文件)）的许可证，取自 AUTO-MAS 仓库的 LICENSE，内容与本仓库的 [package/LICENSE](package/LICENSE) 相同。这六份放进包里时都只把换行改成了 CRLF；`NOTICE.txt` 第 3 部分记了每份文本（LF 换行）的 SHA-256。
