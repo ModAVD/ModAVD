@@ -37,7 +37,8 @@ $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponen
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayNextGfxstream', 'Invoke-ReplayNextSources', 'Invoke-ReplayNextDependency', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
     'Get-PatchExport', 'Get-PreviousEngineRegistration', 'Get-PreviousPublishedSeries', 'Get-RegisteredSourceTagHead', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs',
-    'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch')
+    'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch',
+    'Confirm-WindowRegistration')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -117,6 +118,23 @@ $History = Join-Path $OwnRoot 'history'
     $ResolvedComponents = ''; $ComponentsDir = $OwnRoot
     Check-Throws { . $select } 'requires online resolution' 'standalone refuses refresh of offline cache'
     Check ($seen.Count -eq 2) 'invalid refresh does not invoke Python'
+}
+
+# The startup window gate forwards a reuse package (and must-rebuild) to release_tools.py only when given.
+& {
+    $NextOnly = $false; $Version = '1.0.1'; $Output = 'fixture output'; $Tool = 'fixture tool'
+    $WindowArchive = 'window.zip'; $WindowManifest = 'window.json'; $WindowSource = 'checkout'; $WindowBaseline = 'baseline'
+    $RequireRebuiltEngine = $false; $WindowReusePackage = ''
+    $seen = [Collections.Generic.List[object]]::new()
+    $Python = { $seen.Add(@($args)); 'registered' }
+    $LASTEXITCODE = 0
+    Confirm-WindowRegistration 'content'
+    Check (-not $seen[0].Contains('--window-reuse-package') -and -not $seen[0].Contains('--require-rebuilt-engine')) 'window gate: a rebuilt window passes no reuse arguments'
+    $WindowReusePackage = 'ModAVD-1.0.0-win-x64.zip'; $RequireRebuiltEngine = $true
+    Confirm-WindowRegistration 'content'
+    $argv = $seen[1]
+    Check ($argv.Contains('--window-reuse-package') -and $argv[$argv.IndexOf('--window-reuse-package') + 1] -ceq $WindowReusePackage -and
+        $argv.Contains('--require-rebuilt-engine')) 'window gate: the reuse package and must-rebuild reach release_tools.py'
 }
 
 # Stop before changelog / issue planning for linked, unacknowledged holds; use the same explicit set on retry.
@@ -218,6 +236,13 @@ $Tool = Join-Path $ToolRoot 'release_tools.py'
     [IO.File]::WriteAllText($info, '{"window_build":{"version":"1.0.0"}}')
     Check (-not (Get-ReleaseRoute).Attachments) 'a window rebuilt for this package requires a release PR'
     [IO.File]::WriteAllText($info, '{}')
+    $WindowArchive = Join-Path $WorkRoot 'window.zip'
+    $WindowManifest = Join-Path $WorkRoot 'window.json'
+    [IO.File]::WriteAllText($WindowManifest, '{"version":"1.0.0"}')
+    Check (-not (Get-ReleaseRoute).Attachments) 'an independent window built for this package requires a release PR'
+    [IO.File]::WriteAllText($WindowManifest, '{"version":"0.9.0"}')
+    Check ((Get-ReleaseRoute).Attachments) 'an independent window reused from an earlier release keeps the attachment route'
+    $WindowArchive = $WindowManifest = $null
     $Route = Get-ReleaseRoute
     Check ($Route.Attachments -and $Route.Head -ceq $head) 'tools-only change keeps the release head'
     Open-ReleaseWorktree
@@ -385,6 +410,16 @@ Write-Host '== MinorReason'
     Check ($argv.Contains('-WindowArchive') -and $argv[$argv.IndexOf('-WindowArchive') + 1] -ceq $WindowArchive -and
         $argv.Contains('-WindowManifest') -and $argv[$argv.IndexOf('-WindowManifest') + 1] -ceq $WindowManifest -and
         $argv.Contains('-WindowSource') -and $argv[$argv.IndexOf('-WindowSource') + 1] -ceq $WindowSource) 'independent window archive, manifest and source are forwarded'
+    Check (-not $argv.Contains('-WindowReusePackage')) 'a rebuilt window forwards no published bundle'
+    $WindowReusePackage = Join-Path $WorkRoot 'ModAVD-0.51.0-win-x64.zip'
+    [IO.File]::WriteAllText($WindowReusePackage, 'synthetic published bundle')
+    $reusing = Get-PackageFingerprint $files
+    Check ($reusing.hash -ne $withWindow.hash -and $reusing.inputs['file:WindowReusePackage'] -ceq (Sha $WindowReusePackage)) 'a reused window binds its published bundle into the fingerprint'
+    Invoke-Package $files
+    $argv = $calls['release.ps1']
+    Check ($argv.Contains('-WindowReusePackage') -and $argv[$argv.IndexOf('-WindowReusePackage') + 1] -ceq $WindowReusePackage) 'the published bundle of a reused window is forwarded'
+    $WindowReusePackage = $null
+    Check ($withWindow.hash -eq (Get-PackageFingerprint $files).hash) 'without a reuse package the window fingerprint is unchanged'
     [IO.File]::WriteAllText($WindowManifest, 'modified manifest')
     Check ($withWindow.hash -ne (Get-PackageFingerprint $files).hash) 'modified window manifest requires repackaging'
     [IO.File]::WriteAllText($WindowManifest, 'synthetic manifest')

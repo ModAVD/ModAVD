@@ -155,8 +155,9 @@ def ordinary(path, *, directory=False):
         raise ValueError(f"Not an ordinary {'directory' if directory else 'file'}: {path}")
 
 
-def check_output_inputs(output, archive, manifest, source):
-    """Guard actual filesystem targets as well as the Windows spelling used by the wrapper."""
+def check_output_inputs(output, archive, manifest, source, published=None):
+    """Guard actual filesystem targets as well as the Windows spelling used by the wrapper. `published` is the
+    optional local copy of the released bundle ZIP a reused window is checked against."""
     if not output:
         return
 
@@ -170,7 +171,10 @@ def check_output_inputs(output, archive, manifest, source):
         return path.resolve(strict=required)
 
     directory = canonical(output, "Independent window release output", False)
-    for label, path in (("-WindowArchive", archive), ("-WindowManifest", manifest), ("-WindowSource", source)):
+    inputs = (("-WindowArchive", archive), ("-WindowManifest", manifest), ("-WindowSource", source))
+    if published:
+        inputs += (("-WindowReusePackage", published),)
+    for label, path in inputs:
         entry = canonical(path, label, True)
         if entry.is_relative_to(directory):
             raise ValueError(f"{label} cannot be inside the release output directory")

@@ -64,6 +64,24 @@ def window_fixture_notice(names):
     return ("Library,Binaries using the license\nQt," + " ".join("./" + name for name in sorted(names)) + "\n").encode()
 
 
+def published_window_bundle(path, archive, manifest, *, version=None, window=None, extra=None, runtime=None):
+    """Stand-in for a published bundle ZIP: its modavd-manifest.json and sdk/emulator/window/ part only."""
+    raw = Path(manifest).read_bytes()
+    descriptor = json.loads(raw)
+    with zipfile.ZipFile(archive) as z:
+        members = {checks.WINDOW_PREFIX + name: z.read(name) for name in descriptor["files"]}
+    members[checks.WINDOW_PREFIX + checks.WINDOW_DESCRIPTOR] = raw if runtime is None else runtime
+    files = {n: {"size": len(b), "sha256": hashlib.sha256(b).hexdigest()} for n, b in members.items()}
+    files.update(extra or {})
+    shipped = {"schema": 1, "version": version or "v" + descriptor["version"], "files": files,
+               "window": window or {"file": checks.WINDOW_PATH, **descriptor["files"]["fishtank.exe"]}}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(release.MANIFEST, json.dumps(shipped))
+        for name, body in members.items():
+            z.writestr(name, body)
+
+
 def fixture_commit(repo, files):
     repo.mkdir(parents=True, exist_ok=True)
     def run(*args):
@@ -1265,7 +1283,9 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn("outside the runtime inventory", p.stderr)
         for kwargs, error in (
                 ({"requested": None}, "explicit numeric release version"),
-                ({"requested": "1.0.1"}, "source lock is for release"),
+                # Without the published bundle an older archive is never relabelled: rebuild, or reuse explicitly.
+                ({"requested": "1.0.1"}, "was built for 1.0.0, not 1.0.1: rebuild the window for 1.0.1"),
+                ({"requested": "0.99.0"}, "newer than this package's 0.99.0"),
                 ({"src": None}, "requires the locked checkout"),
                 ({"extra": {"LICENSES/GPL-2.0.txt": b"truncated text but correct manifest hash"}}, "pinned QEMU full license"),
                 ({"extra": {"LICENSES/NOTICE.csv": b"Library,Binaries using the license\nQt,./Qt6CoreAndroidEmu.dll\n"}},
@@ -1436,6 +1456,184 @@ class ReleaseChecks(unittest.TestCase):
                         {**current, "repo": "external/not-gfxstream"}])
         self.assertEqual((p.returncode, p.stdout.strip()), (0, "registered"), p.stderr)
 
+    def window_reuse_fixture(self, root):
+        """A content checkout whose release tag v1.0.0 registered and published the synthetic window: the archive,
+        the published bundle ZIP (only its window part and modavd-manifest.json) and release/1.0.0.SHA256SUMS.txt."""
+        fixture, baseline, source, lock = synthetic_window_source_baseline(root)
+        archive, manifest, descriptor = self.standalone_window_fixture(root, version="1.0.0", lock=lock)
+        published = root / "published" / "ModAVD-1.0.0-win-x64.zip"
+        published_window_bundle(published, archive, manifest)
+        def run_git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(fixture), "-c", "user.name=Window Fixture", "-c",
+                 "user.email=window-fixture@users.noreply.github.com", "-c", "commit.gpgsign=false", *args],
+                stderr=subprocess.PIPE).decode().strip()
+        run_git("init", "-q")
+        run_git("config", "core.autocrlf", "false")
+        run_git("add", "-A")
+        run_git("commit", "-qm", "window registered for 1.0.0")
+        unrecorded = run_git("rev-parse", "HEAD")
+        (fixture / "release/1.0.0.SHA256SUMS.txt").write_text(
+            f"{release.sha(published)}  {published.name}\n{'0' * 64}  ModAVD-1.0.0-sources.zip\n", encoding="utf-8")
+        run_git("add", "-A")
+        run_git("commit", "-qm", "release records for 1.0.0")
+        run_git("tag", "v1.0.0")
+        return SimpleNamespace(fixture=fixture, baseline=baseline, source=source, lock=lock, archive=archive,
+                               manifest=manifest, descriptor=descriptor, published=published, git=run_git,
+                               unrecorded=unrecorded)
+
+    def test_independent_window_reuse_needs_the_published_unchanged_newest_window(self):
+        root = self.folder()
+        f = self.window_reuse_fixture(root)
+        cli = [sys.executable, "-B", "-I", "-X", "utf8", str(f.fixture / "tools/pubrel/release_tools.py"),
+               "window-source-check", "--baseline", str(f.baseline), "--window-source", str(f.source),
+               "--window-archive", str(f.archive), "--window-manifest", str(f.manifest)]
+
+        def run(version="1.0.1", package=f.published, *extra):
+            command = cli + ["--version", version] + (["--window-reuse-package", str(package)] if package else []) + list(extra)
+            return subprocess.run(command, text=True, encoding="utf-8", capture_output=True, check=False)
+
+        def refused(pattern, *args, **kwargs):
+            p = run(*args, **kwargs)
+            self.assertNotEqual(p.returncode, 0, p.stdout)
+            self.assertRegex(p.stderr, pattern)
+            return p
+
+        # Accepted: published as v1.0.0, nothing changed since, no newer window released.
+        p = run()
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "registered"), p.stderr)
+        p = run("1.0.0", None)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "registered"), p.stderr)
+        # 1. and 5.: newer windows, a reuse marker on a rebuilt window, and must-rebuild releases.
+        refused("newer than this package's 0.99.0", "0.99.0")
+        refused("only for a window built for an earlier release", "1.0.0")
+        refused("require-rebuilt-engine.*rebuild the window for 1.0.1", "1.0.1", f.published, "--require-rebuilt-engine")
+        refused("built for 1.0.0, not 1.0.1: rebuild the window for 1.0.1.*--window-reuse-package", "1.0.1", None)
+        # 2. Released as 1.0.0: the tag, its checksum record and the exact published ZIP.
+        f.git("tag", "-d", "v1.0.0")
+        refused("v1.0.0 is not a published ModAVD release tag.*rebuild the window for 1.0.1")
+        f.git("tag", "v1.0.0", f.unrecorded)
+        refused("v1.0.0 has no release/1.0.0.SHA256SUMS.txt")
+        f.git("tag", "-f", "v1.0.0", "HEAD")
+        other = root / "copy" / f.published.name
+        other.parent.mkdir()
+        other.write_bytes(f.published.read_bytes() + b"\0")
+        refused("SHA-256 differs from release/1.0.0.SHA256SUMS.txt at v1.0.0", "1.0.1", other)
+        renamed = root / "copy" / "ModAVD-1.0.0-win-x64-copy.zip"
+        shutil.copyfile(f.published, renamed)
+        refused("must be the published ModAVD-1.0.0-win-x64.zip of v1.0.0", "1.0.1", renamed)
+        refused("must be the published ModAVD-1.0.0-win-x64.zip", "1.0.1", root / "missing" / f.published.name)
+        # 3. Nothing that defines the window changed since v1.0.0.
+        qemu_group = next(p for p in f.lock["projects"] if p["path"] == window_source.QEMU)["patch_group"]
+        for rel, edit in (("tools/build/window-source-lock.json", lambda b: b + b"\n"),
+                          ("manifests/window.xml", lambda b: b + b"<!-- edited -->"),
+                          ("tools/build/window-runtime-files.txt", lambda b: b + b"\n"),
+                          (f"patches/{qemu_group}/0001-new.patch", lambda b: b"new window patch\n")):
+            path = f.fixture / rel
+            before = path.read_bytes() if path.exists() else None
+            path.write_bytes(edit(before or b""))
+            try:
+                with self.subTest(changed=rel):
+                    refused(re.escape(f"{rel.rsplit('/', 1)[0] if rel.endswith('.patch') else rel} changed since v1.0.0"))
+            finally:
+                path.write_bytes(before) if before is not None else path.unlink()
+        series_path = f.fixture / "patches/series.json"
+        original_series = series_path.read_bytes()
+        series = release.load(series_path)
+        next(s for s in series if s["dir"] == qemu_group)["count"] = 99
+        release.save(series_path, series)
+        refused("series.json entries of .* changed since v1.0.0")
+        series_path.write_bytes(original_series)
+        series = release.load(series_path)
+        gfx_group = next(p for p in f.lock["projects"] if p["path"] == "hardware/google/gfxstream")["patch_group"]
+        series.append({**next(s for s in series if s["dir"] == gfx_group), "dir": "gfxstream/1.0.1"})
+        release.save(series_path, series)
+        refused("patch group gfxstream/1.0.1 was registered after 1.0.0")
+        series_path.write_bytes(original_series)
+        # 4. The newest released window: a later release with another lock, or a newer window row, is a rollback.
+        lock_path = f.fixture / "tools/build/window-source-lock.json"
+        original_lock = lock_path.read_bytes()
+        lock_path.write_bytes(original_lock + b"\n")
+        f.git("commit", "-qam", "1.0.1 rotates the window lock")
+        f.git("tag", "v1.0.1")
+        lock_path.write_bytes(original_lock)
+        f.git("commit", "-qam", "lock moved back")
+        refused("v1.0.1 was released with another window source lock.*roll the window back", "1.0.2")
+        f.git("tag", "-d", "v1.0.1")
+        p = run("1.0.2")
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "registered"), p.stderr)
+        base_path = f.fixture / "patches/BASE.md"
+        original_base = base_path.read_bytes()
+        base_path.write_text(original_base.decode("utf-8") + "\n## 窗口程序\n\n| 窗口版本 | qemu | gfxstream | Crashpad | fishtank.exe SHA-256 |\n"
+                             "| --- | --- | --- | --- | --- |\n| 1.0.1 | window/qemu/1.0.1 | gfxstream/0.53.0 | crashpad/x | `"
+                             + "a" * 64 + "` |\n", encoding="utf-8")
+        refused("newer window built for 1.0.1.*roll it back", "1.0.2")
+        base_path.write_bytes(original_base)
+
+    def test_independent_window_reuse_compares_the_published_window_files(self):
+        root = self.folder()
+        archive, manifest, descriptor = self.standalone_window_fixture(root)
+        good = root / "good" / "ModAVD-0.50.0-win-x64.zip"
+        published_window_bundle(good, archive, manifest)
+        reuse = {"version": "0.50.0", "tag": "v0.50.0", "commit": "c" * 40, "package": good.name,
+                 "package_sha256": release.sha(good)}
+        release.check_published_window(good, manifest, reuse)
+        fishtank = descriptor["files"]["fishtank.exe"]
+        for name, change in (("another fishtank.exe", {"window": {"file": checks.WINDOW_PATH, **fishtank, "size": 1}}),
+                             ("another version", {"version": "v0.50.1"}),
+                             ("an extra window file", {"extra": {checks.WINDOW_PREFIX + "extra.dll": {"size": 1, "sha256": "1" * 64}}}),
+                             ("another runtime manifest", {"runtime": b"{}"})):
+            with self.subTest(published=name):
+                bad = root / name.replace(" ", "-") / good.name
+                published_window_bundle(bad, archive, manifest, **change)
+                with self.assertRaisesRegex(ValueError, "is not the window v0.50.0 published"):
+                    release.check_published_window(bad, manifest, {**reuse, "package_sha256": release.sha(bad)})
+        with self.assertRaisesRegex(ValueError, "needs the published ModAVD-0.50.0-win-x64.zip"):
+            release.check_published_window(None, manifest, reuse)
+
+    def test_independent_window_reuse_registration_flows_to_sources_and_incoming(self):
+        root = self.folder()
+        f = self.window_reuse_fixture(root)
+        out = root / "output"
+        (out / "logs").mkdir(parents=True)
+        with mock.patch.multiple(release, REPO=f.fixture, HERE=f.fixture / "tools/pubrel",
+                                 WINDOW_SOURCES_BASELINE=f.fixture / "release/0.53.0.sources.SHA256SUMS.txt",
+                                 WINDOW_SOURCE_LOCK=f.fixture / "tools/build/window-source-lock.json",
+                                 WINDOW_MANIFEST=f.fixture / "manifests/window.xml"):
+            plain = release.window_registration(f.baseline, "1.0.0", f.source)
+            self.assertNotIn("reuse", plain)
+            registration = release.verified_window_registration(
+                f.baseline, (f.archive, f.manifest), "1.0.1", f.source, published=f.published)
+            self.assertEqual({k: v for k, v in registration.items() if k != "reuse"}, plain)
+            commit = f.git("rev-parse", "v1.0.0^{commit}")
+            self.assertEqual(registration["reuse"], {"version": "1.0.0", "tag": "v1.0.0", "commit": commit,
+                                                     "package": f.published.name,
+                                                     "package_sha256": release.sha(f.published)})
+            self.assertEqual(release.window_registration(f.baseline, "1.0.1", f.source, built="1.0.0"), registration)
+            text = release.window_sources_text(registration)
+            self.assertIn("Release lock: 1.0.0", text)
+            self.assertIn(f"Reused unchanged from ModAVD v1.0.0 (tag commit {commit})", text)
+            self.assertIn("adds no window source branch, tag or patch group", text)
+            self.assertNotIn("Reused unchanged", release.window_sources_text(plain))
+            # The package carries the reuse marker next to the unchanged window entry.
+            emulator = root / "package/sdk/emulator"
+            emulator.mkdir(parents=True)
+            window, runtime = release.place_window_archive(f.archive, f.manifest, "1.0.1", emulator,
+                                                           registration=registration)
+            self.assertEqual(window, {"file": checks.WINDOW_PATH, **f.descriptor["files"]["fishtank.exe"],
+                                      "reuse": registration["reuse"]})
+            self.assertEqual(runtime["manifest_sha256"], release.sha(f.manifest))
+            # Incoming selects the groups registered for 1.0.0, not a guessed 1.0.1 group.
+            snapshot = {"version": "1.0.1", "window_runtime": runtime, "window_sources": registration}
+            active, _ = release.registered_incoming_groups(snapshot, f.fixture, False)
+            locked = {p["patch_group"] for p in f.lock["projects"] if p.get("patch_group")}
+            self.assertEqual({r["dir"] for r in active}, locked)
+            # The sources step recomputes the same reuse registration from the tag, without the ZIP.
+            release.save(out / "snapshot.json", {"build": "mas30", "series": [], **snapshot})
+            release.sources(SimpleNamespace(output=out, baseline=f.baseline, min_free_gb=0, window_source=f.source))
+            self.assertIn("Reused unchanged from ModAVD v1.0.0", (out / "source/SOURCES.txt").read_text(encoding="utf-8"))
+            self.assertEqual(release.load(out / "source/window-source-lock.json"), f.lock)
+
     def test_independent_window_output_guard_rejects_link_alias_and_accepts_sibling(self):
         root = self.folder()
         output = root / "package"
@@ -1530,6 +1728,22 @@ class ReleaseChecks(unittest.TestCase):
         data = {"version": "0.50.0", "build": "0.50.0", "upstream": "37.2.10", "min_automas": "5.9.0-beta.1", **meta}
         release.write_manifest(tree, data)
         self.assertEqual(checks.check_manifest(tree)["window"], meta["window"])
+        # The same window reused from the published 0.50.0 bundle: the unchanged entry plus an explicit marker.
+        marker = {"version": "0.50.0", "tag": "v0.50.0", "commit": "c" * 40,
+                  "package": "ModAVD-0.50.0-win-x64.zip", "package_sha256": "d" * 64}
+        reused = {**data, "version": "0.50.1", "window": {**meta["window"], "reuse": marker}}
+        release.write_manifest(tree, reused)
+        self.assertEqual(checks.check_manifest(tree)["window"]["reuse"], marker)
+        for bad, error in (({**marker, "version": "0.50.1", "tag": "v0.50.1", "package": "ModAVD-0.50.1-win-x64.zip"},
+                            "earlier release"),
+                           ({**marker, "tag": "v0.49.0"}, "reuse marker"),
+                           ({k: v for k, v in marker.items() if k != "commit"}, "reuse marker")):
+            with self.subTest(marker=bad), self.assertRaisesRegex(ValueError, error):
+                release.write_manifest(tree, {**reused, "window": {**meta["window"], "reuse": bad}})
+        # Without the marker a 0.50.0 window never passes as a 0.50.1 one.
+        with self.assertRaisesRegex(ValueError, "release version differs"):
+            release.write_manifest(tree, {**data, "version": "0.50.1"})
+        release.write_manifest(tree, data)
         # Recheck package ZIP and snapshot provenance, not only the extraction helper.
         out = root / "out"
         name = release.package_name(data["version"])
@@ -2146,12 +2360,29 @@ class ReleaseChecks(unittest.TestCase):
                  "next_engine_manifest": "next-json", "window_source": "checkout"}
         for kw, snapshot, error in (({"window_archive": "zip"}, {}, "go together"),
                                     ({"window_source": "checkout"}, {}, "only goes with"),
+                                    ({"window_reuse_package": "ModAVD-0.9.0-win-x64.zip"}, {}, "reuse-package only goes with"),
                                     ({**valid, "version": None}, {}, "explicit numeric release version"),
                                     ({**valid, "next_engine": None}, {}, "checked Next engine"),
                                     (valid, {"window_build": True}, "Do not combine")):
             with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
                 release.standalone_window_args(SimpleNamespace(**kw), snapshot)
         self.assertEqual(release.standalone_window_args(SimpleNamespace(**valid), {}), ("zip", "json"))
+
+    def test_next_only_forwards_the_window_reuse_inputs(self):
+        root = self.folder()
+        names = ("next_shared_runtime", "next_shared_sources", "next_engine", "next_engine_manifest",
+                 "window_archive", "window_manifest", "window_reuse_package")
+        for name in names:
+            (root / name).write_bytes(b"fixture")
+        args = SimpleNamespace(version="1.0.1", window_source=root, baseline="baseline", output=root / "out",
+                               require_rebuilt_engine=True, **{name: root / name for name in names})
+        with mock.patch.object(release, "verified_window_registration", return_value={"lock": {}}) as verify:
+            release.next_only_source_registration(args, "1.0.1")
+        self.assertEqual(verify.call_args.kwargs["published"], root / "window_reuse_package")
+        self.assertIs(verify.call_args.kwargs["require_rebuilt"], True)
+        (root / "window_reuse_package").unlink()
+        with self.assertRaisesRegex(ValueError, "existing --window-reuse-package"):
+            release.next_only_source_registration(args, "1.0.1")
 
     def test_optional_group_half_set_is_rejected(self):
         root = self.folder()

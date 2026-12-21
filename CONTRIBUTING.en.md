@@ -4,7 +4,7 @@
 
 <!-- CONTRIBUTING.md and CONTRIBUTING.en.md match section by section: if you change one, change the other in the same PR. -->
 
-The full contributor guide is on the docs site: **[Contributing](https://modavd.github.io/en/develop/)**. For the environment and hardware each area needs, how to verify a change, and which model to pick when you use an AI tool, see [Areas and common requirements](https://modavd.github.io/en/develop/overview). To get a game running, see [Adapting a new game](https://modavd.github.io/en/develop/adapt-game).
+The full contributor guide is on the docs site: **[Contributing](https://modavd.github.io/en/develop/)**. For the environment and hardware each area needs and how to verify a change, see [Areas and common requirements](https://modavd.github.io/en/develop/overview). To get a game running, see [Adapting a new game](https://modavd.github.io/en/develop/adapt-game).
 
 Issues, PRs, comments and commit messages can be in English or Chinese.
 
@@ -47,6 +47,7 @@ The full version is on the docs site: [How pull requests are reviewed and merged
 
 - Open PRs from your own fork. For the first PR from a newly registered GitHub account, CI runs only after a maintainer approves it.
 - In the PR description, say what changed and which checks you actually ran. Name the issue on a line of its own, `Refs ModAVD/ModAVD#<number>`, and do not write `Fixes` or `Closes`: the issue is closed when a release that contains the fix is published.
+- If AI helped, the PR description must list the actual model name, version and reasoning effort for each task. List planning, execution and review separately. For a toggle, write on or off. Mark hidden automatic choices as “auto (undisclosed)”. See [minimum effort and examples](https://modavd.github.io/en/develop/ai#ai-pr).
 - For a change that users can see, add a file `changelog.d/<name>.<feat|fix|change|remove>.md` in the same PR, with two lines written for users, Chinese first, then English; the release notes (更新内容 in Chinese, "What's new" in English) are collected from these files. How to write it is in [changelog.d/README.md](changelog.d/README.md). The repositories of the manager, the capture library and the host IME work the same way.
 - A PR can be merged only when CI is all green. For a PR that touches one of the high-risk paths in [.github/CODEOWNERS](.github/CODEOWNERS), GitHub asks the code owner for a review automatically; wait for it before merging. Other PRs need no approval.
 - Problems raised in review are graded P0 to P3: P0, P1 and P2 are fixed before merging; P3 does not block the merge and becomes an issue afterwards.
