@@ -1,0 +1,223 @@
+From b93d680a29e6210118057d2132a29420a0b5a44a Mon Sep 17 00:00:00 2001
+From: TrivialHe <45675009+TrivialHe@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 19:10:01 +0800
+Subject: [PATCH] =?UTF-8?q?macos:=20=E6=8C=89=E6=B8=B8=E6=88=8F=E4=BC=9A?=
+ =?UTF-8?q?=E8=AF=9D=E7=9A=84=E7=AA=97=E5=8F=A3=E9=94=81=E5=BB=B6=E5=90=8E?=
+ =?UTF-8?q?=E9=A6=96=E6=AC=A1=E6=98=BE=E7=A4=BA?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+仅在新开的有窗口进程收到管理器的独占锁时等待。在 Qt 事件循环里观察同一个文件，解锁、超时或异常时恢复原有显示流程。关闭中的窗口保持关闭。
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 37a0d970c7e7b54edcda67010ade24f10a341a4e..2b213d5220636b6b37ebc91fde6d6caa61b9b159 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -156,6 +156,7 @@
+ // because it defines macros/types that conflict with
+ // qt's own macros/types.
+ #elif defined(__APPLE__)
++#include "android/skin/qt/internal/macos/game-window-presentation.h"
+ #include "android/skin/qt/mac-native-window.h"
+ #else  // windows
+ #include <windows.h>
+@@ -880,6 +881,21 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+     // bug: 74520987
+     // CrashReporter::get()->hangDetector().addWatchedLooper(mLooper);
+
++#ifdef __APPLE__
++    // Only hold a new windowed boot. Adoption and headless launches
++    // never receive a gate. Replay a pending show only on a live window.
++    mGameWindowHeld = android::skin::waitForGameWindow(
++            this, std::getenv("MODAVD_GAME_WINDOW_GATE"), [this] {
++                mGameWindowHeld = false;
++                if (mGameShowRequested && mToolWindow && !mClearedForQuit &&
++                    !mClosed && !mHiddenForSafeShutdown &&
++                    !mDecoupledExitPolicy->engineExited()) {
++                    show();
++                    mToolWindow->dockMainWindow();
++                }
++            });
++#endif
++
+     // Start a timer. If the main window doesn't
+     // appear before the timer expires, show a
+     // pop-up to let the user know we're still
+@@ -2179,7 +2195,7 @@ void EmulatorQtWindow::maskWindowFrame() {
+             mContainer.setMask(bitmap);
+         }
+     }
+-    if (!mHiddenForSafeShutdown) {
++    if (!mHiddenForSafeShutdown && !mGameWindowHeld) {
+         mContainer.show();
+     }
+     mToolWindow->dockMainWindow();
+@@ -2375,6 +2391,10 @@ void EmulatorQtWindow::show() {
+         mDecoupledExitPolicy->engineExited()) {
+         return;
+     }
++    if (mGameWindowHeld) {
++        mGameShowRequested = true;
++        return;
++    }
+     mContainer.show();
+     QFrame::show();
+     mToolWindow->show();
+@@ -2404,7 +2424,9 @@ void EmulatorQtWindow::setFrameAlways(bool frameAlways) {
+     mFrameAlways = frameAlways;
+     if (mStartupDone) {
+         maskWindowFrame();
+-        mContainer.show();
++        if (!mGameWindowHeld) {
++            mContainer.show();
++        }
+     }
+
+     D("%s: kEventScreenChanged", __FUNCTION__);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 830cb61827a1b52254a67522b7ca010c7799b751..661472e3122ef144c1ef0aadfddbee49e714baab 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -786,6 +786,8 @@ private:
+     bool mHasForcedRenderer = false;
+     bool mShouldShowGpuWarning = false;
+     bool mFirstShowWindowCall = true;
++    bool mGameWindowHeld = false;
++    bool mGameShowRequested = false;
+     bool mFirstShowEvent = true;
+     // The room the guest screen was last asked to fit into again; see
+     // resizeContainerForGuest().
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/internal/macos/game-window-presentation.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/internal/macos/game-window-presentation.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa80a1eac7103178f435ac911686af1eecd7d668
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/internal/macos/game-window-presentation.h
+@@ -0,0 +1,44 @@
++// Copyright 2026 The ModAVD Authors
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include "android/skin/qt/internal/posix/game-window-gate.h"
++
++#include <QObject>
++#include <QTimer>
++#include <functional>
++#include <memory>
++#include <utility>
++
++namespace android {
++namespace skin {
++
++// Classic on macOS has one Qt container. Leave the event loop running
++// while a new game window is held. The caller owns the window, so its
++// destruction must cancel the callback even if the manager disappears.
++inline bool waitForGameWindow(QObject* window, const char* path,
++                              std::function<void()> ready) {
++    if (!path || !*path) {
++        return false;
++    }
++    auto gate = std::make_shared<GameWindowGate>(path);
++    if (!gate->waiting()) {
++        return false;
++    }
++    auto* timer = new QTimer(window);
++    QObject::connect(timer, &QTimer::timeout, window,
++                     [timer, gate, ready = std::move(ready)] {
++                         if (gate->waiting()) {
++                             return;
++                         }
++                         timer->stop();
++                         timer->deleteLater();
++                         ready();
++                     });
++    timer->start(100);
++    return true;
++}
++
++}  // namespace skin
++}  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/internal/posix/game-window-gate.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/internal/posix/game-window-gate.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..da01808164673480d7a713aed9ff90a9183d802f
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/internal/posix/game-window-gate.h
+@@ -0,0 +1,77 @@
++// Copyright 2026 The ModAVD Authors
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <cerrno>
++#include <chrono>
++#include <cstring>
++#include <fcntl.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace android {
++namespace skin {
++
++// The manager holds an exclusive lock until the target has drawn, launch
++// fails or it exits. Bind to one inode and never stall the UI on a lock.
++// Missing support on either side leaves the normal first show intact.
++class GameWindowGate {
++public:
++    using Clock = std::chrono::steady_clock;
++
++    explicit GameWindowGate(const char* path, Clock::time_point start = Clock::now())
++        : mDeadline(start + std::chrono::seconds(30)) {
++        if (!path || path[0] != '/') {
++            return;
++        }
++        const char* name = std::strrchr(path, '/') + 1;
++        constexpr char prefix[] = "modavd-game-";
++        if (std::strncmp(name, prefix, sizeof(prefix) - 1) != 0) {
++            return;
++        }
++        const int fd = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
++        if (fd < 0) {
++            return;
++        }
++        struct stat st;
++        if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
++            st.st_uid == ::geteuid() && st.st_nlink == 1 &&
++            (st.st_mode & 0777) == 0600 && st.st_size == 0) {
++            mFd = fd;
++        } else {
++            ::close(fd);
++        }
++    }
++
++    ~GameWindowGate() { release(); }
++    GameWindowGate(const GameWindowGate&) = delete;
++    GameWindowGate& operator=(const GameWindowGate&) = delete;
++
++    bool waiting(Clock::time_point now = Clock::now()) {
++        if (mFd < 0) {
++            return false;
++        }
++        if (now < mDeadline && ::flock(mFd, LOCK_SH | LOCK_NB) == -1 &&
++            errno == EWOULDBLOCK) {
++            return true;
++        }
++        release();
++        return false;
++    }
++
++private:
++    void release() {
++        if (mFd >= 0) {
++            ::close(mFd);
++            mFd = -1;
++        }
++    }
++
++    int mFd = -1;
++    const Clock::time_point mDeadline;
++};
++
++}  // namespace skin
++}  // namespace android
