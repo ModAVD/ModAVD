@@ -3,6 +3,7 @@
 #include "input.h"
 #include "modavd-keymap.h"
 #include "profile-selection.h"
+#include "stream-fps.h"
 #include <QCoreApplication>
 #include <QFile>
 #include <QJsonArray>
@@ -15,6 +16,18 @@
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     CHECK(argc == 2);
+    StreamFps fps;
+    CHECK(fps.sample(-1, 0) == -1);         // no stream
+    CHECK(fps.sample(100, 1000) == -1);    // baseline
+    CHECK(fps.sample(160, 2000) == 60);
+    CHECK(fps.sample(340, 3500) == 120);   // late timer, coalesced messages
+    CHECK(fps.sample(340, 4500) == 0);     // idle display
+    CHECK(fps.sample(1, 5500) == -1);      // sequence reset
+    CHECK(fps.sample(31, 6500) == 30);
+    CHECK(fps.sample(35, 6500) == -1);
+    CHECK(fps.sample(60, 11000) == -1);    // paused clock
+    CHECK(fps.sample(-1, 12000) == -1);
+    CHECK(fps.sample(400, 13000) == -1);
     const auto hold = holdAction({.25, .24});
     CHECK(hold["type"] == "hold");
     CHECK(hold["point"].toArray() == QJsonArray({.25, .24}));
