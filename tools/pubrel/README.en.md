@@ -17,7 +17,7 @@ The next run selects the preceding tag by version even when tags share a commit.
 
 ## Component attachments
 
-Stage one selects the newest eligible published Release by version from each component repository and saves its repository, tag and tag commit in `components.resolved.json` in the release work directory. Drafts are excluded, and only the two community UIs can use prereleases. KernelSU's upstream/source mirrors are not component versions; InstallerX uses its own tag format. The newest published Manager must match the bundle version.
+Stage one selects the newest eligible published Release by version from each component repository and saves its repository, tag and tag commit in `components.resolved.json` in the release work directory. Drafts are excluded, and only the two community UIs can use prereleases. KernelSU's upstream/source mirrors are not component versions; InstallerX uses its own tag format. Select and freeze the manager's own stable tag; it need not match the bundle. Windows downloads only its ZIP and `SHA256SUMS.txt`. macOS selects the ARM64 ZIP at the same commit; if missing, skip that platform rather than changing versions. Linux x64 is a standalone manager, not a bundle. The announcement opens with the bundle version; component changes are measured from the preceding bundle's actual tags.
 
 To temporarily hold a component back, add its `"tag": "vX.Y.Z"` (use the component's own tag format) in [`config/components.json`](config/components.json). Without a tag the tool selects the newest; for an override it verifies the selected Release and reports the held and latest tags. The release PR does not write the selection back to this policy file.
 
@@ -27,6 +27,8 @@ python -I tools/pubrel/release_tools.py fetch-components --resolved-components <
 ```
 
 Collection, assembly, issue checks and the release PR use that same resolution. Resuming reuses it and rejects an explicitly supplied table that differs. Both the release chain and standalone `release.ps1` accept `-RefreshComponents` to choose a new online set deliberately; rebuild the package and rerun regression afterward. The release records include `<version>.components.json`; `issues.json` also retains its compatibility tag map. Missing component records in both locations stop collection.
+
+Pass `-RequiredManagerPr <number>` to require a specific merged manager PR before packaging; an excluded PR or unverifiable offline request stops the run without replacing the frozen table.
 
 Attachments are cached under `<cache>/<component>/<tag>/`, with Git objects in `.sources/<component>/<tag>/`. The current checkout for each component also needs the prior tag when collecting notes offline. The bundle records the size and SHA-256 of every included file; KernelSU runtime inputs retain the selected Manager profile's exact size and hash checks. InstallerX needs both the APK and its matching source archive.
 

@@ -432,7 +432,8 @@ def release_component_record(gh, repo, version, commit, issues, release=None):
         return None  # Releases prepared before component resolutions went into the release commit.
     selection = pins.parse_resolved(json.loads(raw.decode("utf-8")), version)
     tags = {key: rec["tag"] for key, rec in selection["components"].items()}
-    if issues is not None and (issues.get("components") != tags or issues["manager"] != version):
+    if issues is not None and (issues.get("version") != version or issues.get("components") != tags
+                               or "v" + str(issues.get("manager")) != tags["manager"]):
         raise ValueError(f"{path} differs from the issue plan's component versions")
     return selection
 

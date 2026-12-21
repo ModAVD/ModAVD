@@ -2215,7 +2215,6 @@ class ReleaseChecks(unittest.TestCase):
             release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root, require_rebuilt=True)
         reused = release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root)
         self.assertEqual(reused["reuse"], {"tag":"v0.50.0", "commit":previous})
-        self.assertIn("新引擎沿用 0.50.0 成品", release.render_components("0.50.1", 50, {}, engine=reused))
         self.assertIn("next-v0.50.0", release.engine_next_sources_text(reused, "0.50.1"))
         out = root / "out"
         src = out / "source"
@@ -2686,34 +2685,34 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn("ModAVDQemu 的 next/release/1.0 分支（标签 next-v1.0.0）", text)
         self.assertNotIn("release/0.0", text)
 
-    def test_release_notes_with_and_without_the_new_engine(self):
-        """With the engine, the notes name it in the component line and say what it is based on; without it the
-        rendered notes are exactly the template with {{ENGINE_NEXT}} absent, and the machine line is unchanged."""
-        root = self.folder()
-        changelog = root / "changelog.json"
-        release.save(changelog, [{"version": "v0.50.0", "build": "0.50.0", "min_automas": "5.9.0-beta.1",
-                                  "changes": {"修复": ["修好一处"]}, "changes_en": {"Fixed": ["Fixed one thing"]}}])
-        archive, manifest = self.engine_artifact(root)
-        info = release.next_engine_info(archive, manifest, "0.50.0")
-        number = release.build_number("0.50")
-        plain = release.render_notes({**release.text_fields("0.50.0", number, "37.2.10", changelog),
-                                      **release.SAMPLE_ASSETS})
-        text = release.render_notes({**release.text_fields("0.50.0", number, "37.2.10", changelog, engine=info),
-                                     **release.SAMPLE_ASSETS})
-        for part in ["新引擎 0.50.0", "；新引擎（预览）基于 QEMU 11（AOSP emu-main-next 17124834）。",
-                     "new engine 0.50.0", "; the new engine (preview) is based on QEMU 11 (AOSP emu-main-next 17124834)."]:
-            self.assertIn(part, text)
-        checks.check_announcement(text, "v0.50.0", number)
-        self.assertEqual(plain.splitlines()[0], text.splitlines()[0])
-        self.assertNotIn("新引擎", plain)
-        self.assertNotIn("new engine", plain)
-        # the template with the placeholder taken out, everything else filled in
-        expected = (release.HERE / "release-notes.template.md").read_text(encoding="utf-8")
-        expected = expected.replace("{{ENGINE_NEXT}}", "").replace("{{ENGINE_NEXT_EN}}", "")
-        fields = release.text_fields("0.50.0", number, "37.2.10", changelog)
-        for key, value in {**fields, **release.SAMPLE_ASSETS}.items():
-            expected = expected.replace("{{" + key + "}}", value)
-        self.assertEqual(plain, expected)
+    def test_visible_bundle_heading_with_historical_independent_and_reused_manager(self):
+        for version, build, changed, note in (("0.55.0", "0.53.0", False, False),
+                ("0.55.1", "0.53.0", True, True), ("0.56.1", "0.55.0", False, False)):
+            with self.subTest(version=version):
+                changes = {"说明": ["升级前先备份"]} if note else {"修复": ["修正显示"]}
+                en = {"Notes": ["Back up before upgrading"]} if note else {"Fixed": ["Correct the display"]}
+                entry = {"version": "v"+version, "build": build, "min_automas": None,
+                         "changes": changes, "changes_en": en}
+                entry["min_updater"] = "0.54.0"
+                if changed:
+                    changes["修复"] = ["修正管理器窗口"]
+                    en["Fixed"] = ["Fix the manager window"]
+                    entry["component_updates"] = {"manager": {"from": "v0.55.0", "to": "v1.0.0",
+                            "items": {"修复": [0]}}}
+                fields = release.text_fields(version, build, "37.2.10", None, log=[entry])
+                text = release.render_notes({**fields, **release.SAMPLE_ASSETS})
+                mirror, english = text.split(checks.SEPARATOR)
+                self.assertEqual(mirror.splitlines()[1], f"ModAVD 模拟器 {version}")
+                self.assertEqual(english.strip().splitlines()[0], f"ModAVD Emulator {version}")
+                self.assertNotIn("AOSP emu-main-next", text)
+                self.assertNotIn("旧引擎沿用", text)
+                self.assertEqual("## 组件更新" in mirror, changed)
+                self.assertEqual("## Component updates" in english, changed)
+                self.assertEqual("升级前先备份" in "\n".join(mirror.splitlines()[1:]), note)
+                # Same frozen input, byte-for-byte identical legacy updater header.
+                legacy = checks.machine_line({"version": "v"+version, "build": build, "upstream":"37.2.10",
+                    "min_automas": None, "min_updater": "0.54.0", "changes": {"v"+version: changes}})
+                self.assertEqual(text.splitlines()[0], legacy)
 
     def test_base_md_records_the_new_engine_version(self):
         """The new engine has its own version table in its section: version -> goldfish patch directory, QEMU and
@@ -3385,9 +3384,6 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(release.release_version("0.42", 0), "0.42.0")
         self.assertEqual(release.release_version("0.42.0", 3), "0.42.3")
         self.assertEqual(release.public_version(SimpleNamespace(build="0.42.0", patch=0, version="0.42.0")), "0.42.0")
-        self.assertEqual(release.render_components("0.42.0", "0.42.0", None), "组件：模拟器 0.42.0（本版更新）。")
-        self.assertEqual(release.render_components("0.42.1", "0.42.0", None), "组件：模拟器 0.42.0。")
-        self.assertEqual(release.render_components("0.41.1", 41, None), "组件：模拟器 0.41.0。")
         # preflight: the SDK's Pkg.BuildId is this build's, written the same way
         sdk = self.folder()
         props = sdk / "emulator/source.properties"
@@ -4624,7 +4620,7 @@ if (-not $stage) { throw 'No release Step 4' }
         def collect(build, expected, **options):
             version = f"0.{build}.0"
             release.collect_changelog(log, version, build, {"修复": [("修好一处", "Fixed one thing")]}, **options)
-            fields = release.text_fields(version, build, "37.2.10", log, release.SAMPLE_OWN)
+            fields = release.text_fields(version, build, "37.2.10", log)
             machine = checks.check_announcement(release.render_notes({**fields, **release.SAMPLE_ASSETS}))
             for data in (release.load(log)[0], machine):
                 self.assertEqual({k: data[k] for k in guards if k in data}, expected)
@@ -4713,8 +4709,7 @@ if (-not $stage) { throw 'No release Step 4' }
                                                        "changes": {"修复": [item]}, "changes_en": {"Fixed": [en]}}
         release.save(changelog, [entry(39, "修好一处")] + [entry(b, "旧版") for b in range(38, 29, -1)])
         machine, upper = release.notes_budget("0.39.0", 39, "37.2.10", changelog)
-        # measured with the longest component line there can be, before the components are known
-        fields = release.text_fields("0.39.0", 39, "37.2.10", changelog, release.SAMPLE_OWN)
+        fields = release.text_fields("0.39.0", 39, "37.2.10", changelog)
         self.assertEqual(machine, len(fields["MACHINE"]))
         self.assertLess(upper, 600)
         # the same numbers step 7 would measure: the asset rows only sit below the separator
@@ -4728,8 +4723,7 @@ if (-not $stage) { throw 'No release Step 4' }
         # however long it is, the announcement's length stays the same
         above, below = text.split(checks.SEPARATOR)
         self.assertNotIn("Fixed one thing", above)
-        self.assertIn("\n## What's new\n\nModAVD 0.39.0, built on Google AOSP Android Emulator 37.2.10. Components: "
-                      "emulator 0.39.0 (updated in this release), manager 0.999.999 (updated in this release), ", below)
+        self.assertEqual(below.strip().splitlines()[0], "ModAVD Emulator 0.39.0")
         self.assertIn("\n### Fixed\n\n- Fixed one thing\n\n## 下载\n", below)
         self.assertLess(below.index("## What's new"), below.index("## 下载"))
         release.save(changelog, [entry(39, "修好一处", "long " * 1000)] + [entry(b, "旧版") for b in range(38, 29, -1)])
@@ -4770,25 +4764,17 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertRegex(printed.getvalue(), r"v0\.39\.0: machine line \d+/8000, announcement \d+/4000")
         # the version is given on its own: 0.40.2 repackages the same emulator as 0.40.0 (build 40)
         release.save(changelog, [{**entry(40, "修好一处"), "version": "v0.40.2", "min_automas": "5.7.0"}, entry(40, "旧版"), entry(39, "旧版")])
-        own = {"manager": {"version": "0.40.2", "tagged": False}, "extras": {"version": "0.40.0", "tagged": True},
-               "ime": {"version": "1.0.0"}}
-        fields = release.text_fields("0.40.2", 40, "37.2.10", changelog, own)
+        fields = release.text_fields("0.40.2", 40, "37.2.10", changelog)
         self.assertEqual(fields["VERSION"], "0.40.2")
         text = release.render_notes({**fields, **release.SAMPLE_ASSETS})
         upper = text.split("<!-- modavd:github-only -->")[0].split("\n", 1)[1]
-        # the announcement names the version and what the package carries; only what is new in this version is marked
-        self.assertEqual(text.split("\n")[1], "ModAVD 0.40.2，基于 Google AOSP Android Emulator 37.2.10 构建。"
-                         "组件：模拟器 0.40.0、管理器 0.40.2（本版更新）、截图库 0.40.0、宿主输入法 1.0.0。"
-                         "安装、升级和反馈见[文档站](https://modavd.github.io/)。")
+        self.assertEqual(upper.splitlines()[:3], ["ModAVD 模拟器 0.40.2", "", "安装、升级和反馈见[文档站](https://modavd.github.io/)。"])
         self.assertNotIn("mas", upper)
         # that line and 更新内容 are the whole announcement: nothing else is written for a release
         self.assertEqual(re.findall(r"(?m)^## .*$", upper), ["## 更新内容"])
         for gone in ["## 怎么更新", "## AUTO-MAS 版本", "## 已知问题", "发布前回归"]:
             self.assertNotIn(gone, text)
         self.assertEqual(checks.check_announcement(text, "v0.40.2", 40)["build"], 40)
-        # a rebuilt emulator is new in 0.<N>.0; a component taken before its tag is new whatever its number
-        self.assertEqual(release.render_components("0.41.0", 41, {"manager": {"version": "0.12.0", "tagged": False}, "ime": None}),
-                         "组件：模拟器 0.41.0（本版更新）、管理器 0.12.0（本版更新）。")
         release.notes_budget("0.40.2", 40, "37.2.10", changelog)
         printed = io.StringIO()
         with contextlib.redirect_stdout(printed):
@@ -6076,8 +6062,7 @@ Invoke-Git $Wt add -- tools/example
                 # Python executable guarantees the release tool cannot run.
                 code, msg = self.run_script(
                     root, env, "release.ps1", "-Build", "0.53", "-Version", "1.0.0", "-Sdk", dummy,
-                    "-Manager", dummy, "-ManagerRepo", dummy, "-ExtrasRepo", dummy, "-Apk", dummy,
-                    "-LauncherRepo", dummy, "-Baseline", dummy, "-Package", dummy, "-Force",
+                    "-ComponentsDir", dummy, "-Baseline", dummy, "-Package", dummy, "-Force",
                     "-OutputRoot", str(out_root), "-NextEngine", str(archive), "-NextEngineManifest", str(manifest),
                     "-WindowArchive", str(archive), "-WindowManifest", str(manifest), "-WindowSource", str(source),
                     "-Python", str(case / "must-not-run.exe"), "-SevenZip", str(case / "must-not-run-7z.exe"))
@@ -6242,38 +6227,12 @@ Invoke-Git $Wt add -- tools/example
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_resume_reports_committed_withdrawal_at_changelog(self):
         root = self.folder()
-        repos = self.repos(root)
-        fake = root / "bin"
-        fake.mkdir()
-        # Only the read-only PR listing is expected; never invoke the host's gh.
-        (fake / "gh.cmd").write_text('@echo off\nif not "%~1 %~2"=="pr list" exit /b 91\necho []\n', encoding="ascii")
-        for repo in repos.values():
-            release.git(repo, "remote", "add", "origin", "https://github.com/test-fork/synthetic.git")
-        env = {**self.chain_env(root), "PATH": str(fake) + os.pathsep + os.environ["PATH"], "GIT_ALLOW_PROTOCOL": "file"}
-
-        launcher, apk = root / "launcher", root / "com.modavd.applist_2.apk"
-        apk.write_bytes(b"synthetic launcher")
-        self.commit_files(launcher, {
-            "launcher/AndroidManifest.xml": (
-                b'<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.modavd.applist" '
-                b'android:versionCode="2" android:versionName="1.1.0"/>'),
-            "launcher/src/com/modavd/applist/MainActivity.java": b"class MainActivity {}\n",
-            "release/1.1.0.SHA256SUMS.txt": ReleaseChecks.sums_line(apk.name, apk.read_bytes()).encode(),
-        })
-        pin = dict(version="1.1.0", version_code=2, commit=release.git(launcher, "rev-parse", "HEAD"))
+        # Reach the real resume guard without old pre-component repositories or a network call.
+        env = {**self.chain_env(root), "GIT_ALLOW_PROTOCOL": "file"}
         repo, work = root / "modavd", root / "work"
-        guard = b"New-Item -ItemType File -Path (Join-Path $PSScriptRoot unexpected-stage) | Out-Null\nexit 92\n"
         self.commit_files(repo, {
-            ".gitignore": b"__pycache__/\n",
-            "tools/pubrel/release_tools.py": (HERE / "release_tools.py").read_bytes(),
-            "scripts/checks.py": (HERE.parents[1] / "scripts/checks.py").read_bytes(),
-            "scripts/launcher_compat.py": (HERE.parents[1] / "scripts/launcher_compat.py").read_bytes(),
-            "scripts/window_source.py": (HERE.parents[1] / "scripts/window_source.py").read_bytes(),
-            "tools/pubrel/config/launcher.json": json.dumps(pin).encode(),
-            "tools/pubrel/config/components.SHA256SUMS.txt":
-                ReleaseChecks.sums_line("components/" + apk.name, apk.read_bytes()).encode(),
-            "tools/pubrel/collect-changelog.ps1": guard,
-            "tools/pubrel/release.ps1": guard,
+            "tools/pubrel/config/changelog.json": json.dumps([{"version": "v0.44.0", "build": "0.44.0"}]).encode(),
+            "tools/pubrel/config/changelog-held.json": b"{}",
         }, "v0.44.0")
         release.git(repo, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
         wt = work / "ModAVD"
@@ -6292,9 +6251,7 @@ Invoke-Git $Wt add -- tools/example
         code, out = self.run_chain(
             root, env, "-Build", "0.44", "-Version", "0.44.1", "-WorkRoot", str(work), "-Repository", str(repo),
             "-NoFetch", "-DryRun", "-Until", "package", "-Python", sys.executable,
-            "-ManagerRepo", repos["manager"], "-ExtrasRepo", repos["extras"], "-ImeRepo", repos["ime"],
-            "-KernelsuRepo", repos["kernelsu"], "-InstallerApk", str(root / "installer.apk"),
-            "-InstallerRepo", str(root / "installer"), "-LauncherApk", str(apk), "-LauncherRepo", str(launcher))
+            "-RequireReleasePr", "-Sdk", str(root))
         self.assertNotEqual(code, 0, out)
         self.assertIn(squash(f"停在「changelog」：{wt} 工作树干净，但 HEAD {withdrawn} 和记录的打包状态不符"), out, out)
         self.assertIn(squash("请先核对 git log 和本轮状态文件"), out, out)

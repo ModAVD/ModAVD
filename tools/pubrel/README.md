@@ -17,7 +17,7 @@
 
 ## 组件附件
 
-发版链第 1 步从各组件已经公开的 Release 中按版本选最新（不取草稿，只有两款社区界面接受预发布），并在发版工作目录保存 `components.resolved.json`：每个组件的仓库、tag 和 tag 指向的提交。KernelSU 的 `upstream-*` 和 `ksu-src-*` 不是组件版本；InstallerX 沿用镜像自己的标签。管理器的最新正式版必须等于整包版本，缺少就先发同版管理器。
+发版链第 1 步从各组件已经公开的 Release 中按版本选最新（不取草稿，只有两款社区界面接受预发布），并在发版工作目录保存 `components.resolved.json`：每个组件的仓库、tag 和 tag 指向的提交。KernelSU 的 `upstream-*` 和 `ksu-src-*` 不是组件版本；InstallerX 沿用镜像自己的标签。管理器按组件自己的正式 tag 选择和冻结，不要求与整包同号。Windows 只下载对应的 ZIP 和 `SHA256SUMS.txt`；Mac 按同一提交取单独的 ARM64 ZIP，缺包就跳过该平台，不换版本。Linux x64 是独立管理器，不是整包。整包公告开头只报整包号，组件更新按上一个整包实际使用的 tag 计算。
 
 如需暂缓某个组件，在 [`config/components.json`](config/components.json) 的组件条目下加 `"tag": "vX.Y.Z"`（InstallerX、社区界面使用各自标签）。没有 `tag` 就取最新；有则校验指定的 Release，同时记录「固定在 X，最新是 Y」。整包发版不回写这份配置。
 
@@ -27,6 +27,8 @@ python -I tools/pubrel/release_tools.py fetch-components --resolved-components <
 ```
 
 同一轮发版的公告、组包、issue 核对和发版 PR 都用该文件。续跑默认复用；显式传入的表与已保存的不一致会报错。发版链和单独运行的 `release.ps1` 都只在确认要在线换组件时给 `-RefreshComponents`，并重打包和回归。发版记录包含 `<整包版本>.components.json`；`issues.json` 仍保留兼容 tag 清单。两处都缺少精确组件记录时停止。
+
+如指定必须带的管理器改动，在线预检可以给 `-RequiredManagerPr <PR号>`；未合入所选 tag 或离线无法核验时停止，不会改写冻结表。
 
 附件放 `<缓存目录>/<名字>/<tag>/`，`.sources/<名字>/<tag>/` 保存对应 Git 提交，跨版说明用得到的旧 tag 也要存在于当前源码缓存。许可证文本在 `package/LICENSES`，包清单按实际文件记录大小和 SHA-256。KernelSU 另按选中的管理器版本读取 profile.go，核对运行时附件的哈希和大小。InstallerX 镜像必须同时有 APK 和对应源码归档。
 

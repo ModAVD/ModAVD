@@ -214,8 +214,8 @@ OWN_SOURCES_TEXT = """
      （取自 AUTO-MAS 的测试参照、管理器图标、按 AOSP 头文件声明的结构体、NDK 的 libc++、Go 运行时）。
      ModAVDManager/         ModAVD.exe（管理器）和 tools\\modavd.exe（命令行、MCP）：ModAVDManager {manager_tag}
                             （提交 {manager_commit}），即它的 Release 附件 ModAVDManager-{manager_version}-win-x64.zip
-                            的源码。Go {go}，用其中的 build.ps1 编（固定 go.mod 的 toolchain、-trimpath，同一份源码
-                            编出的字节相同）。https://github.com/ModAVD/ModAVDManager
+                            的源码。Go {go}（固定 go.mod 的 toolchain、-trimpath）。{manager_rebuild}
+                            https://github.com/ModAVD/ModAVDManager
 {ime}{launcher}{extras}     ModAVDBridge/bridge/         arm64 执行桥（经典和新引擎）：ModAVDBridge {bridge_tag}（提交 {bridge_commit}）的
                             bridge/。libmodavd_bridge.so（nbshim/jni）、libmodavd_gate*.so（companion/jni）用
                             Android NDK r27c 的 ndk-build 按 jni 下的 Android.mk / Application.mk 编（bridge/scripts）；
@@ -300,10 +300,6 @@ COMPONENT_ONLY_NOTE = ("本版只有组件更新", "This release only updates co
 CATEGORY_EN = {"新增": "New", "变更": "Changed", "修复": "Fixed", "移除": "Removed", "说明": "Notes"}
 # A squash merge's subject ends with the pull request: the item of a fragment refers to the one that added it.
 PR_SUFFIX = re.compile(r"\(#([1-9][0-9]*)\)$")
-# The component line of the announcement, in this order; the emulator comes first, from the build number.
-COMPONENT_NAMES = (("manager", "管理器"), ("extras", "截图库"), ("ime", "宿主输入法"), ("launcher", "应用列表桌面"))
-# the same names in What's new
-COMPONENT_NAMES_EN = {"manager": "manager", "extras": "capture library", "ime": "host input method", "launcher": "app list launcher"}
 # component-notes: the short release page of a component repository.
 COMPONENT_REPOS = {"manager": ("ModAVDManager", "管理器和命令行", "manager and command line"),
                    "extras": ("ModAVDExtras", "截图库", "capture library"),
@@ -853,22 +849,45 @@ def resolve_components_command(args):
     if not args.output:
         raise ValueError("resolve-components needs --output <components.resolved.json>")
     path = pins.check_path(args.output)
+    old = pins.parse_resolved(pins.read_table(path), version) if path.is_file() else None
     if args.refresh_components and (args.components_dir or args.resolved_components or args.offline_components):
         raise ValueError("Cannot refresh components from the network with a supplied table or offline inputs")
-    if path.is_file() and not args.refresh_components:
-        data = pins.parse_resolved(pins.read_table(path), version)
+    reuse = old is not None and not args.refresh_components
+    if reuse:
+        data = old
         if args.resolved_components and pins.component_resolution(args, version) != data:
             raise ValueError(f"{path}: existing component resolution differs from --resolved-components; "
                              "use the saved table or a fresh work directory")
     elif args.resolved_components or args.components_dir:
         data = pins.component_resolution(args, version)
-        pins.write_resolution(path, data)
     else:
         if args.offline_components:
             raise ValueError("Offline component resolution needs a saved table or --components-dir")
         policy = pins.load_pins()
         data = pins.resolve(policy, version)
+    for number in sorted(set(getattr(args, "required_manager_pr", None) or [])):
+        if number < 1:
+            raise ValueError(f"Invalid required manager PR number: {number}")
+        if args.offline_components or args.components_dir:
+            raise ValueError(f"Offline preflight cannot verify ModAVDManager#{number} against its official merged PR")
+        manager = data["components"]["manager"]
+        repo = manager["repo"]
+        endpoint = f"repos/{repo}/pulls/{number}"
+        pr = json.loads(pins.run("gh", "api", "--hostname", "github.com", endpoint))
+        merged = pr.get("merge_commit_sha") or ""
+        if not pr.get("merged_at") or not pins.COMMIT.fullmatch(merged):
+            raise ValueError(f"ModAVDManager#{number} has not been merged into the selected {manager['tag']}")
+        compare = f"repos/{repo}/compare/{merged}...{manager['commit']}?per_page=1"
+        status = json.loads(pins.run("gh", "api", "--hostname", "github.com", compare)).get("status")
+        if status not in {"ahead", "identical"}:
+            raise ValueError(f"ModAVDManager#{number} is not in the selected {manager['tag']}; do not package it")
+    if not reuse:
         pins.write_resolution(path, data)
+    if args.refresh_components and old:
+        for name, current in data["components"].items():
+            before = old["components"][name]
+            if (before["tag"], before["commit"]) != (current["tag"], current["commit"]):
+                print(f"{name}: {before['tag']} ({before['commit'][:12]}) -> {current['tag']} ({current['commit'][:12]})")
     pins.report_overrides(data["components"])
     print("Selected releases: " + ", ".join(f"{p['repo']} {p['tag']}" for p in data["components"].values()))
 
@@ -896,12 +915,20 @@ def collect_sources(args, version, before_tag):
     records = pins.component_resolution(args, version)["components"]
     previous = previous_component_records(modavd, before_tag)
     root, offline = pins.input_root(args)
+    manager = records["manager"]
+    tag = manager["tag"]
     if not offline:
-        manager = records["manager"]
-        published = pins.published_assets(manager["repo"], manager["tag"])
-        zip_name = pins.ARCHIVES["manager"].format(version=version)
-        if zip_name not in published:
-            raise ValueError(f"{manager['repo']} {manager['tag']} lacks {zip_name}")
+        platforms = pins.manager_platforms(tag, pins.published_assets(manager["repo"], tag))
+    elif not pins.independent_manager(tag):
+        platforms = ["win-x64"]
+    else:
+        sums = pins.check_path(root / "manager" / tag / pins.MANAGER_SUMS)
+        platforms = (pins.manager_platforms(tag, set(pins.manager_sums(sums, tag)) | {pins.MANAGER_SUMS})
+                     if sums.is_file() else [])
+    previous_tag = previous.get("manager", {}).get("tag", "none")
+    reuse = " (reused)" if previous_tag == tag else ""
+    print(f"Package {version}; manager {previous_tag} -> {tag}{reuse}; "
+          f"published platforms: {', '.join(platforms) or 'not verified (offline)'}; packaging win-x64")
     args._component_previous = {}
     args._component_current = {name: pin["tag"] for name, pin in records.items()}
     args._component_status = {}
@@ -1385,7 +1412,7 @@ def check_window_build(data, sdk, version, repo=None):
 
 
 def checked_sources(args):
-    # Check before any attachment download; every other component is separately versioned.
+    # Check the frozen table belongs to this bundle before downloading; manager has its own version.
     pins.component_resolution(args, public_version(args))
     return public_sources(args)
 
@@ -1447,7 +1474,7 @@ def preflight(args):
     check_next_engine_carried(getattr(args, "repository", None), version, bool(next_engine))
     upstream = engine_info["version"] if next_only else sdk_upstream(args.sdk)
     # reads and checks changelog.json, and the release notes' length limits (step 7 checks them again)
-    budget = describe_budget(*notes_budget(version, number, upstream, args.changelog, engine_info))
+    budget = describe_budget(*notes_budget(version, number, upstream, args.changelog))
     baseline = Path(args.baseline)
     sums = baseline_sums(baseline)
     for name, expected in sums.items():
@@ -1836,6 +1863,31 @@ def subject_lines(subjects, indent="      ", most=10):
 SHARED_SCRIPTS = ("scripts/privacy.py",)
 
 
+def verify_windows_manager(archive, tag):
+    """Validate all inner file digests for independent ZIPs before copying executables."""
+    if not pins.independent_manager(tag):
+        return
+    files = {"ModAVD.exe", "tools/modavd.exe", "LICENSE", "NOTICE", "LICENSES/Go-LICENSE.txt"}
+    manifest = "modavd-manager.json"
+    members = archive.infolist()
+    if len(members) != len(files) + 1 or {m.filename for m in members} != files | {manifest}:
+        raise ValueError("Unexpected, missing or duplicate file in Windows manager ZIP")
+    if archive.getinfo(manifest).file_size > 8192:
+        raise ValueError("Manager manifest is too large")
+    def unique(items):
+        if len(dict(items)) != len(items):
+            raise ValueError("Duplicate manager manifest field")
+        return dict(items)
+    obj = json.loads(archive.read(manifest), object_pairs_hook=unique)
+    if (not isinstance(obj, dict) or set(obj) != {"version", "files"} or obj["version"] != tag[1:] or
+            not isinstance(obj["files"], dict) or obj["files"].keys() != files):
+        raise ValueError(f"Windows manager manifest does not describe {tag} and its exact files")
+    for name in sorted(files):
+        with archive.open(name) as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != obj["files"][name]:
+                raise ValueError(f"Windows manager manifest digest differs for {name}")
+
+
 def public_sources(args):
     records, assets, sources = component_inputs(args)
     own = {}
@@ -1847,6 +1899,7 @@ def public_sources(args):
     manager = own["manager"]
     manager["go"] = go_toolchain(git(manager["repo"], "show", f"{manager['commit']}:go.mod"))
     with zipfile.ZipFile(next(iter(assets["manager"].values()))) as archive:
+        verify_windows_manager(archive, manager["tag"])
         for name in MODAVD_FILES:
             matches = [info for info in archive.infolist() if info.filename.casefold() == name.casefold()]
             if len(matches) != 1 or matches[0].filename != name or matches[0].file_size <= 0:
@@ -5006,6 +5059,8 @@ def own_sources_text(own):
     shim = bool(extras) and MUMU_SHIM in extras.get("files", {})
     return OWN_SOURCES_TEXT.format(
         name=OWN_SOURCES_NAME, manager_tag=m["tag"], manager_commit=m["commit"][:12], manager_version=m["version"], go=m["go"],
+        manager_rebuild=("按该 tag 的组件发布说明，在临时源码副本注入所选管理器版本、运行 go generate ./cmd/modavd-gui，再用 build.ps1 编译。"
+                         if pins.independent_manager(m["tag"]) else "用该 tag 自带的 build.ps1 编译。"),
         modavd_commit=own["modavd"]["commit"], bridge_tag=own["bridge"]["tag"], bridge_commit=own["bridge"]["commit"],
         ime=OWN_SOURCES_IME_TEXT.format(ime_tag=ime["tag"], ime_commit=ime["commit"][:12]) if ime else "",
         launcher=OWN_SOURCES_LAUNCHER_TEXT.format(**own["launcher"]) if own.get("launcher") else "",
@@ -5331,42 +5386,8 @@ def render_release_changes(entry, english=False):
     return (render_changes_en(product) if english else render_changes(product)), ""
 
 
-def render_components(version, number, own, english=False, engine=None):
-    """The announcement's component line: the emulator build and what `own` (the snapshot's) ships, each marked when
-    it is new in this version. A component is new when it carries this version's number (a component repackaged for
-    a release takes that release's version) or was not tagged yet when packaged; the emulator when this is 0.<N>.0.
-    With the new engine, it is one more item. With `english`, the same line for What's new."""
-    def new(part_version, also=False):
-        if part_version == version or also:
-            return " (updated in this release)" if english else "（本版更新）"
-        return ""
-    emulator = f"0.{number}.0" if type(number) is int else number
-    parts = [f"{'emulator' if english else '模拟器'} {emulator}{new(emulator)}"]
-    if engine:
-        if engine.get("reuse"):
-            parts.append(f"new engine reuses the {engine['version']} build" if english else
-                         f"新引擎沿用 {engine['version']} 成品")
-        else:
-            parts.append(f"{'new engine' if english else '新引擎'} {engine['version']}")
-    for key, name in COMPONENT_NAMES:
-        part = (own or {}).get(key)
-        if part:
-            label = COMPONENT_NAMES_EN[key] if english else name
-            suffix = "" if key == "launcher" else new(part['version'], part.get('tagged') is False)
-            parts.append(f"{label} {part['version']}{suffix}")
-    if english:
-        return "Components: " + ", ".join(parts) + "."
-    return "组件：" + "、".join(parts) + "。"
-
-
-# What notes_budget measures with before the components are known: no real line is longer.
-SAMPLE_OWN = {key: {"version": "0.999.999", "tagged": False} for key, _ in COMPONENT_NAMES}
-
-
-def text_fields(version, number, upstream, changelog, own=None, engine=None, *, log=None):
-    """The template fields that come from changelog.json and the shipped components (everything but the asset rows).
-    With `engine` (the checked new engine info), the component line names it and ENGINE_NEXT says what it is based
-    on; without it ENGINE_NEXT is empty, so the notes are exactly as before."""
+def text_fields(version, number, upstream, changelog, *, log=None):
+    """Render the bundle identity for readers; preserve the updater's complete machine record."""
     if log is None:
         log = read_changelog(changelog, version, number)
     if "changes_en" not in log[0]:
@@ -5381,24 +5402,12 @@ def text_fields(version, number, upstream, changelog, own=None, engine=None, *, 
         line = checks.machine_line(machine)
         if len(line) <= checks.MAX_MACHINE_CHARS:
             break
-    components = render_components(version, number, own, engine=engine)
-    components_en = render_components(version, number, own, english=True, engine=engine)
-    engine_text = engine_text_en = ""
-    if engine:
-        baseline = next_baseline(engine)
-        # the component line ends in a full stop; the engine sentence continues it with a semicolon
-        components = components.rstrip("。")
-        components_en = components_en.rstrip(".")
-        engine_text = f"；新引擎（预览）基于 QEMU 11（AOSP emu-main-next {baseline}）。"
-        engine_text_en = f"; the new engine (preview) is based on QEMU 11 (AOSP emu-main-next {baseline})."
     changes, updates = render_release_changes(log[0])
     changes_en, updates_en = render_release_changes(log[0], english=True)
-    return {"MACHINE": line, "VERSION": version, "UPSTREAM": upstream,
-            "COMPONENTS": components, "ENGINE_NEXT": engine_text,
+    return {"MACHINE": line, "VERSION": version,
             "PRODUCT_CHANGES": "\n\n## 更新内容\n\n" + changes if changes else "",
             "COMPONENT_UPDATES": ("\n\n" + updates) if updates else "",
-            "COMPONENTS_EN": components_en, "ENGINE_NEXT_EN": engine_text_en,
-            "CHANGES_EN": ("\n\n" + changes_en) if changes_en else "",
+            "CHANGES_EN": ("\n\n## What's new\n\n" + changes_en) if changes_en else "",
             "COMPONENT_UPDATES_EN": ("\n\n" + updates_en) if updates_en else ""}
 
 
@@ -5416,12 +5425,12 @@ SAMPLE_ASSETS = {"MAIN_ROW": "| `ModAVD-0.0.0-win-x64.zip` | 1 字节 | `" + "0"
                  "BUNDLE_ROW": "| `ModAVD-0.0.0-sources.zip` | 1 字节 | `" + "0" * 64 + "` |", "SOURCE_COUNT": "1", "SOURCE_BYTES": "1"}
 
 
-def notes_budget(version, number, upstream, changelog, engine=None):
+def notes_budget(version, number, upstream, changelog):
     """How long the two limited parts of the release notes will be, from the texts alone: the machine-readable first
     line (MAX_MACHINE_CHARS) and the announcement above the separator (MAX_ANNOUNCEMENT_CHARS). Neither depends on the
     assets, so preflight and `notes-budget` tell before packaging, instead of step 7 after it (0.38.0: 9157 and 4532).
     Raises with both numbers when one is over; returns (machine, announcement)."""
-    text = render_notes({**text_fields(version, number, upstream, changelog, SAMPLE_OWN, engine), **SAMPLE_ASSETS})
+    text = render_notes({**text_fields(version, number, upstream, changelog), **SAMPLE_ASSETS})
     lines = text.splitlines()
     machine = len(lines[0])
     upper = len("\n".join(lines[1:lines.index(checks.SEPARATOR)])) if checks.SEPARATOR in lines else 0
@@ -5469,8 +5478,7 @@ def notes(args):
     assets = sorted(p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt")
     def row(p):
         return f"| `{p.name}` | {p.stat().st_size:,} 字节 | `{sha(p)}` |"
-    fields = {**text_fields(version, number, data["upstream"], args.changelog, data.get("own"), data.get("engine_next"),
-                            log=log),
+    fields = {**text_fields(version, number, data["upstream"], args.changelog, log=log),
               "MAIN_ROW": row(main), "BUNDLE_ROW": row(archive),
               "SOURCE_COUNT": str(len(assets)), "SOURCE_BYTES": f"{sum(p.stat().st_size for p in assets):,}"}
     text = render_notes(fields)
@@ -5723,6 +5731,8 @@ def main():
                  "next-shared-runtime", "next-shared-sources", "min-automas", "min-updater", "base-snapshot",
                  "fishtank", "compare"):
         parser.add_argument("--" + name)
+    parser.add_argument("--required-manager-pr", action="append", type=int,
+                        help="Require a merged official manager PR to be in the frozen tag before packaging")
     parser.add_argument("--refresh-components", action="store_true")
     parser.add_argument("--offline-components", action="store_true")
     parser.add_argument("--attachment-release", action="store_true")
