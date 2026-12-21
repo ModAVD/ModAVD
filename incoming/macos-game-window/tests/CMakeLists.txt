@@ -16,3 +16,7 @@ add_test(NAME lock COMMAND game-window-gate)
 add_test(NAME qt-unlock COMMAND game-window-qt)
 add_test(NAME qt-cold-timeout COMMAND game-window-qt --cold)
 set_tests_properties(qt-unlock qt-cold-timeout PROPERTIES TIMEOUT 55 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+if(DEFINED CLASSIC_ROOT)
+    include(classic.cmake)
+endif

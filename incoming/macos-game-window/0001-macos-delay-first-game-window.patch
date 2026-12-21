@@ -1,6 +1,6 @@
-From 9f2a2807e1d0521a09edf358b2efaeaa2fb1b0d6 Mon Sep 17 00:00:00 2001
+From 6d629c2aad79f8f9338f50cefd2ee3992315eb8e Mon Sep 17 00:00:00 2001
 From: TrivialHe <45675009+TrivialHe@users.noreply.github.com>
-Date: Mon, 21 Dec 2026 20:54:35 +0800
+Date: Mon, 21 Dec 2026 22:40:07 +0800
 Subject: [PATCH] =?UTF-8?q?feat(macos):=20=E9=80=9A=E8=BF=87=E7=AA=97?=
  =?UTF-8?q?=E5=8F=A3=E9=94=81=E5=BB=B6=E5=90=8E=E6=B8=B8=E6=88=8F=E9=A6=96?=
  =?UTF-8?q?=E6=AC=A1=E6=98=BE=E7=A4=BA=E5=8F=8A=E5=90=AF=E5=8A=A8=E6=8F=90?=
@@ -9,21 +9,105 @@ MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-只在管理器提供锁时由 Qt 计时器观察，最长等待 30 秒。窗口关闭或尚未请求显示时不补发显示事件。
+进程入口消费一次性锁。Qt 推迟主窗口和工具栏，首次显示请求起最多等待 30 秒，关窗后不补发。
 
+diff --git a/android-qemu2-glue/main.cpp b/android-qemu2-glue/main.cpp
+index 59fc89d072f7c5518129e430406711883c3e285b..eaa3b01e198f7e93453c8fb7a08dbcffddfe1d5c 100644
+--- a/android-qemu2-glue/main.cpp
++++ b/android-qemu2-glue/main.cpp
+@@ -98,6 +98,9 @@
+ #include "host-common/window_agent.h"
+
+ #include "android/skin/winsys.h"
++#if defined(__APPLE__) && !defined(CONFIG_HEADLESS)
++#include "android/skin/qt/init-qt.h"
++#endif
+
+ #include "config-target.h"
+
+@@ -1788,6 +1791,9 @@ static SnapshotCompatibleType checkCompatable(std::string srcAvdDir,
+
+ extern "C" AndroidProxyCB* gAndroidProxyCB;
+ extern "C" int main(int argc, char** argv) {
++#if defined(__APPLE__) && !defined(CONFIG_HEADLESS)
++    androidQtCaptureGameWindowGate();
++#endif
+ #ifndef _WIN32
+     if (getenv("ANDROID_CLI") && strcmp(getenv("ANDROID_CLI"), "1") == 0) {
+         if (setsid() == -1 && errno != EPERM) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/include/android/skin/qt/init-qt.h b/android/android-ui/modules/aemu-ui-qt/include/android/skin/qt/init-qt.h
+index b58bdb74ff9eeea502dc70eb13e1429d0cd99590..f508fd1cf874cfe1b42644058f3152c06562b7be 100644
+--- a/android/android-ui/modules/aemu-ui-qt/include/android/skin/qt/init-qt.h
++++ b/android/android-ui/modules/aemu-ui-qt/include/android/skin/qt/init-qt.h
+@@ -13,3 +13,8 @@
+ // Run the default Qt initialization - fonts, resources, name/org etc
+ // The best place to call it is right after the QApplication creation
+ void androidQtDefaultInit();
++
++#ifdef __APPLE__
++// Consume the launcher's one-shot gate before starting any threads.
++void androidQtCaptureGameWindowGate();
++#endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+index 7805b7a0b721840f2e69cca73744b05b32224e85..4f532b8a43a713cd52e598266f6d4a2d7b4030ff 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+@@ -693,6 +693,14 @@ void EmulatorContainer::showEvent(QShowEvent* event) {
+     }
+ }
+
++// QWidget::showNormal() and window-state changes bypass our show() helper.
++void EmulatorContainer::setVisible(bool visible) {
++    if (visible && mEmulatorWindow->firstShowHeld()) {
++        return;
++    }
++    QScrollArea::setVisible(visible);
++}
++
+ void EmulatorContainer::show() {
+     // When emulator is running in embedded mode,
+     // hide all windows except for extended controls window.
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.h
+index a1fad6645a6364fad5184f96610f5fc8d2264460..72431883f19854f178a26018b3d0681b2e693573 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.h
+@@ -74,6 +74,7 @@ public:
+     bool viewportEvent(QEvent* event) override;
+
+     void show();
++    void setVisible(bool visible) override;
+     void showMinimized();
+
+     void stopResizeTimer();
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index 37a0d970c7e7b54edcda67010ade24f10a341a4e..86f43005eb6b965d67eac8eabacbcf037c8c2e69 100644
+index 37a0d970c7e7b54edcda67010ade24f10a341a4e..dc3269f67909d586ed2e14b7f1e5ccda134d81e3 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-@@ -156,6 +156,7 @@
+@@ -156,6 +156,8 @@
  // because it defines macros/types that conflict with
  // qt's own macros/types.
  #elif defined(__APPLE__)
++#include "android/skin/qt/init-qt.h"
 +#include "android/skin/qt/internal/posix/game-window-gate.h"
  #include "android/skin/qt/mac-native-window.h"
  #else  // windows
  #include <windows.h>
-@@ -880,15 +881,37 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+@@ -163,6 +165,14 @@
+ #include "android/skin/qt/windows-boot-cover.h"
+ #endif
+
++#ifdef __APPLE__
++static std::shared_ptr<android::skin::GameWindowGate> sLaunchGate;
++
++void androidQtCaptureGameWindowGate() {
++    sLaunchGate = android::skin::GameWindowGate::fromEnvironment();
++}
++#endif
++
+ using android::base::AutoLock;
+ using android::base::c_str;
+ using android::base::kNullopt;
+@@ -880,15 +890,42 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
      // bug: 74520987
      // CrashReporter::get()->hangDetector().addWatchedLooper(mLooper);
 
@@ -40,25 +124,30 @@ index 37a0d970c7e7b54edcda67010ade24f10a341a4e..86f43005eb6b965d67eac8eabacbcf03
 +#ifdef __APPLE__
 +    // Only a new Classic window receives a gate. Never synthesize a show
 +    // on expiry if the guest has not requested its first frame yet.
-+    if (const char* path = std::getenv("MODAVD_GAME_WINDOW_GATE")) {
-+        auto gate = std::make_shared<android::skin::GameWindowGate>(path);
-+        mGameWindow.hold(this, [gate] { return gate->waiting(); },
-+                         [this](bool requested) {
-+                             if (mClearedForQuit || mClosed ||
-+                                 mHiddenForSafeShutdown ||
-+                                 mDecoupledExitPolicy->engineExited()) {
-+                                 return;
-+                             }
-+                             if (requested && mToolWindow) {
-+                                 maskWindowFrame();
-+                                 show();
-+                                 if (!mFirstShowWindowCall) {
-+                                     showStartupWarnings();
-+                                 }
-+                             } else if (!mStartupDone) {
-+                                 mStartupTimer.start();
-+                             }
-+                         });
++    if (auto gate = std::move(sLaunchGate)) {
++        mGameWindow.hold(
++                this, [gate](bool requested) { return gate->waiting(requested); },
++                [this](bool requested) {
++                    if (mClearedForQuit || mClosed || mHiddenForSafeShutdown ||
++                        mDecoupledExitPolicy->engineExited()) {
++                        return;
++                    }
++                    if (!requested || !mToolWindow) {
++                        if (!mStartupDone) {
++                            mStartupTimer.start();
++                        }
++                        return;
++                    }
++                    // slot_showWindow already computed the mask while hidden.
++                    // The container's first showEvent attaches the Mac toolbar.
++                    if (!mFirstShowWindowCall) {
++                        showNormal();
++                    }
++                    show();
++                    if (!mFirstShowWindowCall) {
++                        showStartupWarnings();
++                    }
++                });
 +    }
 +#endif
 +    if (!mGameWindow.held()) {
@@ -67,16 +156,20 @@ index 37a0d970c7e7b54edcda67010ade24f10a341a4e..86f43005eb6b965d67eac8eabacbcf03
 
      mBackingSurface = NULL;
 
-@@ -2179,7 +2202,7 @@ void EmulatorQtWindow::maskWindowFrame() {
+@@ -2179,10 +2216,10 @@ void EmulatorQtWindow::maskWindowFrame() {
              mContainer.setMask(bitmap);
          }
      }
 -    if (!mHiddenForSafeShutdown) {
 +    if (!mHiddenForSafeShutdown && !mGameWindow.held()) {
          mContainer.show();
++        mToolWindow->dockMainWindow();
      }
-     mToolWindow->dockMainWindow();
-@@ -2375,6 +2398,9 @@ void EmulatorQtWindow::show() {
+-    mToolWindow->dockMainWindow();
+
+     if (haveFrame != mPreviouslyFramed) {
+         // We are switching between framed and frameless. We need to
+@@ -2375,6 +2412,9 @@ void EmulatorQtWindow::show() {
          mDecoupledExitPolicy->engineExited()) {
          return;
      }
@@ -86,7 +179,7 @@ index 37a0d970c7e7b54edcda67010ade24f10a341a4e..86f43005eb6b965d67eac8eabacbcf03
      mContainer.show();
      QFrame::show();
      mToolWindow->show();
-@@ -2404,7 +2430,9 @@ void EmulatorQtWindow::setFrameAlways(bool frameAlways) {
+@@ -2404,7 +2444,9 @@ void EmulatorQtWindow::setFrameAlways(bool frameAlways) {
      mFrameAlways = frameAlways;
      if (mStartupDone) {
          maskWindowFrame();
@@ -97,7 +190,18 @@ index 37a0d970c7e7b54edcda67010ade24f10a341a4e..86f43005eb6b965d67eac8eabacbcf03
      }
 
      D("%s: kEventScreenChanged", __FUNCTION__);
-@@ -3223,19 +3251,25 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
+@@ -3168,7 +3210,9 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
+             mContainer.move(origin);
+         }
+     }
+-    showNormal();
++    if (!mGameWindow.held()) {
++        showNormal();
++    }
+     const QSize guestBefore = size();
+     setFixedSize(rect.size());
+
+@@ -3223,19 +3267,25 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
      // x86 AVD. This cannot be done on the construction of the window since the
      // Qt UI thread has not been properly initialized yet.
      if (mFirstShowWindowCall) {
@@ -131,7 +235,7 @@ index 37a0d970c7e7b54edcda67010ade24f10a341a4e..86f43005eb6b965d67eac8eabacbcf03
                                                 const QSize& guestBefore) {
      const QSize chrome = ToolWindow::windowChrome();
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
-index 830cb61827a1b52254a67522b7ca010c7799b751..b30d0faef507bf0cebeddd8b212796b5ba9722ce 100644
+index 830cb61827a1b52254a67522b7ca010c7799b751..e7b5a490e81ec90bb3c76b50435289be2eed49af 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 @@ -27,6 +27,7 @@
@@ -142,7 +246,15 @@ index 830cb61827a1b52254a67522b7ca010c7799b751..b30d0faef507bf0cebeddd8b212796b5
  #include "android/skin/qt/guest-screen-image.h"
  #include "android/skin/qt/modavd-keymap.h"
  #include "android/skin/qt/error-dialog.h"
-@@ -617,6 +618,7 @@ private:
+@@ -292,6 +293,7 @@ public:
+     QSize guestAreaSize() const;
+     bool hasPortraitBootFrame() const { return mPortraitBootArea.isValid(); }
+     bool isInZoomMode() const;
++    bool firstShowHeld() const { return mGameWindow.held(); }
+     bool isWindowMinimized() const { return mWindowIsMinimized; }
+     ToolWindow* toolWindow() const;
+     CarClusterWindow* carClusterWindow() const;
+@@ -617,6 +619,7 @@ private:
      bool mKeymapGameOverride = false;
 
      void maskWindowFrame();
@@ -150,7 +262,16 @@ index 830cb61827a1b52254a67522b7ca010c7799b751..b30d0faef507bf0cebeddd8b212796b5
      bool startsInPortrait() const;
      void setPortraitBootFrame(const QSize& target, QPoint origin, QScreen* screen);
      void scaleWindow(const QSize& target);
-@@ -786,6 +788,7 @@ private:
+@@ -660,7 +663,7 @@ private:
+     bool mShouldShowSnapshotModalOverlay = false;
+     android::base::Lock mSnapshotStateLock;
+
+-    ToolWindow* mToolWindow;
++    ToolWindow* mToolWindow = nullptr;
+     CarClusterWindow* mCarClusterWindow;
+     CarClusterConnector* mCarClusterConnector;
+
+@@ -786,6 +789,7 @@ private:
      bool mHasForcedRenderer = false;
      bool mShouldShowGpuWarning = false;
      bool mFirstShowWindowCall = true;
@@ -160,7 +281,7 @@ index 830cb61827a1b52254a67522b7ca010c7799b751..b30d0faef507bf0cebeddd8b212796b5
      // resizeContainerForGuest().
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/game-window-presentation.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/game-window-presentation.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f7c7d0627b1189ca4a368e53c0a9ed667e25288
+index 0000000000000000000000000000000000000000..1803e52871ec8f0bd66d2fc32db189d16ea6a3fa
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/game-window-presentation.h
 @@ -0,0 +1,54 @@
@@ -181,16 +302,16 @@ index 0000000000000000000000000000000000000000..4f7c7d0627b1189ca4a368e53c0a9ed6
 +// Qt owns the timer and disconnects it when the window goes away.
 +class GameWindowPresentation {
 +public:
-+    void hold(QObject* window, std::function<bool()> waiting,
++    void hold(QObject* window, std::function<bool(bool)> waiting,
 +              std::function<void(bool)> ready) {
-+        if (!waiting()) {
++        if (!waiting(false)) {
 +            return;
 +        }
 +        mHeld = true;
 +        QObject::connect(&mPoll, &QTimer::timeout, window,
 +                         [this, waiting = std::move(waiting),
 +                          ready = std::move(ready)] {
-+                             if (waiting()) {
++                             if (waiting(mRequested)) {
 +                                 return;
 +                             }
 +                             mPoll.stop();
@@ -220,10 +341,10 @@ index 0000000000000000000000000000000000000000..4f7c7d0627b1189ca4a368e53c0a9ed6
 +}  // namespace android
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/internal/posix/game-window-gate.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/internal/posix/game-window-gate.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..da01808164673480d7a713aed9ff90a9183d802f
+index 0000000000000000000000000000000000000000..bcbe2846b06ab2eb43182c0376926aba2d22ff7e
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/internal/posix/game-window-gate.h
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,94 @@
 +// Copyright 2026 The ModAVD Authors
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -231,7 +352,9 @@ index 0000000000000000000000000000000000000000..da01808164673480d7a713aed9ff90a9
 +
 +#include <cerrno>
 +#include <chrono>
++#include <cstdlib>
 +#include <cstring>
++#include <memory>
 +#include <fcntl.h>
 +#include <sys/file.h>
 +#include <sys/stat.h>
@@ -247,8 +370,19 @@ index 0000000000000000000000000000000000000000..da01808164673480d7a713aed9ff90a9
 +public:
 +    using Clock = std::chrono::steady_clock;
 +
-+    explicit GameWindowGate(const char* path, Clock::time_point start = Clock::now())
-+        : mDeadline(start + std::chrono::seconds(30)) {
++    // Called at process entry, before workers or helper processes are started.
++    static std::shared_ptr<GameWindowGate> fromEnvironment() {
++        constexpr char key[] = "MODAVD_GAME_WINDOW_GATE";
++        const char* path = std::getenv(key);
++        if (!path) {
++            return {};
++        }
++        auto gate = std::make_shared<GameWindowGate>(path);
++        ::unsetenv(key);
++        return gate;
++    }
++
++    explicit GameWindowGate(const char* path) {
 +        if (!path || path[0] != '/') {
 +            return;
 +        }
@@ -264,7 +398,7 @@ index 0000000000000000000000000000000000000000..da01808164673480d7a713aed9ff90a9
 +        struct stat st;
 +        if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
 +            st.st_uid == ::geteuid() && st.st_nlink == 1 &&
-+            (st.st_mode & 0777) == 0600 && st.st_size == 0) {
++            (st.st_mode & 07777) == 0600 && st.st_size == 0) {
 +            mFd = fd;
 +        } else {
 +            ::close(fd);
@@ -275,9 +409,13 @@ index 0000000000000000000000000000000000000000..da01808164673480d7a713aed9ff90a9
 +    GameWindowGate(const GameWindowGate&) = delete;
 +    GameWindowGate& operator=(const GameWindowGate&) = delete;
 +
-+    bool waiting(Clock::time_point now = Clock::now()) {
++    bool waiting(bool requested, Clock::time_point now = Clock::now()) {
 +        if (mFd < 0) {
 +            return false;
++        }
++        // Booting without a frame does not consume the first-show budget.
++        if (requested && mDeadline == Clock::time_point::max()) {
++            mDeadline = now + std::chrono::seconds(30);
 +        }
 +        if (now < mDeadline && ::flock(mFd, LOCK_SH | LOCK_NB) == -1 &&
 +            errno == EWOULDBLOCK) {
@@ -296,8 +434,42 @@ index 0000000000000000000000000000000000000000..da01808164673480d7a713aed9ff90a9
 +    }
 +
 +    int mFd = -1;
-+    const Clock::time_point mDeadline;
++    Clock::time_point mDeadline = Clock::time_point::max();
 +};
 +
 +}  // namespace skin
 +}  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+index fa6a5ae6d0223297921cd0a4ef32c4abb7c7db35..3d3f840e233d9472f5dd70bed37cd568c3bd0954 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+@@ -944,6 +944,9 @@ void ToolWindow::hideEvent(QHideEvent*) {
+ }
+
+ void ToolWindow::show() {
++    if (mEmulatorWindow->firstShowHeld()) {
++        return;
++    }
+     setVisible(true);
+     if (leanToolbar()) {
+         setFixedWidth(sizeHint().width());
+@@ -965,6 +968,9 @@ void ToolWindow::show() {
+ }
+
+ void ToolWindow::setVisible(bool visible) {
++    if (visible && mEmulatorWindow->firstShowHeld()) {
++        return;
++    }
+     if (inWindowNav()) {
+         // The title bar stands in for this window.
+         QFrame::setVisible(false);
+@@ -1805,6 +1811,9 @@ void ToolWindow::closeExtendedWindow() {
+ }
+
+ void ToolWindow::dockMainWindow() {
++    if (mEmulatorWindow->firstShowHeld()) {
++        return;
++    }
+     if (inWindowNav()) {
+         // This window stays hidden; the title bar is in the main window,
+         // above the guest screen.

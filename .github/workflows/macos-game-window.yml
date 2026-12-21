@@ -39,3 +39,22 @@ jobs:
             -DCMAKE_PREFIX_PATH="$(brew --prefix qtbase)"
           cmake --build build --parallel 2
           ctest --test-dir build --verbose --output-on-failure
+
+  classic:
+    name: Apple Silicon Classic 0.53.0 objects
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile the patched Classic window, container and toolbar
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          brew install qtbase qtsvg grpc protobuf ffmpeg
+          bash incoming/macos-game-window/tests/compile-classic.sh "$RUNNER_TEMP/classic"

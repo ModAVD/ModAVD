@@ -33,13 +33,13 @@ int main(int argc, char** argv) {
     const int fd = mkstemp(path);
     assert(fd >= 0);
     GameWindowPresentation ordinary;
-    ordinary.hold(&app, [] { return false; }, [](bool) { std::abort(); });
+    ordinary.hold(&app, [](bool) { return false; }, [](bool) { std::abort(); });
     assert(!ordinary.held() && !ordinary.deferShow());
     assert(flock(fd, LOCK_EX | LOCK_NB) == 0);
     QElapsedTimer elapsed;
     elapsed.start();
     GameWindowGate gate(path);
-    auto locked = [&] { return gate.waiting(); };
+    auto locked = [&](bool requested) { return gate.waiting(requested); };
     GameWindowPresentation closed, pending, noFrame;
     {
         QObject owner;
@@ -52,7 +52,10 @@ int main(int argc, char** argv) {
     QTimer startupTimer;
     startupTimer.setSingleShot(true);
     QObject::connect(&startupTimer, &QTimer::timeout, [&] { ++startup; });
-    noFrame.hold(&app, locked, [&](bool requested) {
+    noFrame.hold(&app, [&](bool requested) {
+        assert(!requested);
+        return locked(requested);
+    }, [&](bool requested) {
         assert(!requested);
         ++unrequested;
     });

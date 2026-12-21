@@ -1,0 +1,47 @@
+# Compile the actual Classic translation units. No emulator link or guest boot.
+find_package(Qt6 REQUIRED COMPONENTS Network OpenGLWidgets SvgWidgets)
+set(qemu "${CLASSIC_ROOT}/qemu")
+set(modules "${qemu}/android/android-ui/modules")
+set(qt "${AEMU_UI_SRC}/android/skin/qt")
+set(pages "${modules}/aemu-ext-pages")
+qt6_wrap_ui(forms
+    "${qt}/tools.ui"
+    "${qt}/virtualscene-info-dialog.ui"
+    "${modules}/aemu-ui-widgets/src/android/skin/qt/touchpad-holder.ui"
+    "${pages}/camera/src/android/skin/qt/extended-pages/virtual-sensors-page.ui"
+    "${pages}/display/src/android/skin/qt/extended-pages/multi-display-page.ui"
+    "${pages}/microphone/src/android/skin/qt/extended-pages/microphone-page.ui"
+    "${pages}/snapshot/src/android/skin/qt/extended-pages/snapshot-page.ui")
+add_library(classic-window OBJECT ${forms}
+    "${qt}/emulator-qt-window.cpp" "${qt}/emulator-container.cpp" "${qt}/tool-window.cpp")
+target_compile_features(classic-window PRIVATE cxx_std_17)
+target_compile_definitions(classic-window PRIVATE
+    __STDC_LIMIT_MACROS=1 __STDC_FORMAT_MACROS=1 _FILE_OFFSET_BITS=64 _LARGEFILE_SOURCE)
+target_compile_options(classic-window PRIVATE -fno-exceptions -Wno-extern-c-compat)
+target_link_libraries(classic-window PRIVATE Qt6::Widgets Qt6::Network Qt6::OpenGLWidgets Qt6::SvgWidgets)
+
+find_path(PROTOBUF_INCLUDE google/protobuf/message.h REQUIRED)
+find_path(GRPC_INCLUDE grpcpp/grpcpp.h REQUIRED)
+find_path(AVCODEC_INCLUDE libavcodec/avcodec.h REQUIRED)
+target_include_directories(classic-window PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}" "${CLASSIC_ROOT}/generated"
+    "${AEMU_UI_SRC}" "${modules}/aemu-ui-qt/include" "${modules}/aemu-ui-common/include"
+    "${modules}/aemu-ui-window/include" "${modules}/aemu-recording/include"
+    "${modules}/aemu-gl-bridge/src" "${modules}/aemu-ui-headless/include"
+    "${modules}/aemu-ui-widgets/src" "${qemu}/android/emu/cmdline/include"
+    "${qemu}" "${qemu}/android-qemu2-glue/config/darwin-aarch64"
+    "${qemu}/android/android-emu" "${qemu}/android/android-emu-base"
+    "${qemu}/android/android-emu/android/ver/include" "${qemu}/android/third_party/modem-simulator"
+    "${qemu}/android/android-grpc/client/include" "${qemu}/android/android-grpc/utils/include"
+    "${CLASSIC_ROOT}/aemu/base/include" "${CLASSIC_ROOT}/aemu/host-common/include"
+    "${CLASSIC_ROOT}/gfx/host/include" "${CLASSIC_ROOT}/gfx/host/features/include"
+    "${CLASSIC_ROOT}/gfx/third_party/glm/include" "${CLASSIC_ROOT}/gfx/third_party/opengl/include"
+    "${CLASSIC_ROOT}/crash" "${CLASSIC_ROOT}/crash/third_party/mini_chromium/mini_chromium"
+    "${PROTOBUF_INCLUDE}" "${GRPC_INCLUDE}" "${AVCODEC_INCLUDE}" "${qemu}/include")
+foreach(part adb/interface agents avd base check crashreport feature files hardware
+             host-common metrics sockets telephony utils)
+    target_include_directories(classic-window PRIVATE "${qemu}/android/emu/${part}/include")
+endforeach()
+foreach(page camera car display microphone settings snapshot telephony)
+    target_include_directories(classic-window PRIVATE "${pages}/${page}/src")
+endforeach()
