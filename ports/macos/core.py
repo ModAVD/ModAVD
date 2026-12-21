@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,10 +15,9 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 
-SPEC = importlib.util.spec_from_file_location("modavd_package", Path(__file__).with_name("package.py"))
-package = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(package)
-builder = package.manager_module()
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import package
+from manager import build as builder, component
 
 
 def source_identity(manifest, record):
@@ -58,14 +56,14 @@ def inspect(emulator, build, manifest, record):
     if any(path.resolve().is_relative_to(emulator.resolve()) for path in (manifest, record)):
         raise ValueError("Keep source manifests and build records outside the core")
     source = source_identity(manifest, record)
-    props = package.check_core(emulator, "custom", build)
+    before = package.core_state(emulator)
+    props = package.check_core(emulator, "custom", build, builder)
     files = package.core_files(emulator)
     package.verify_signatures(emulator, bundle=True)
     receipt = {"format": package.CORE_RECEIPT, "platform": package.PLATFORM,
                "buildId": props["Pkg.BuildId"], "revision": props["Pkg.Revision"],
                "source": source, "files": files}
-    package.verify_core_receipt(emulator, receipt, props)
-    if source_identity(manifest, record) != source or package.check_core(emulator, "custom", build) != props:
+    if package.core_state(emulator) != before or source_identity(manifest, record) != source:
         raise RuntimeError("Core or build inputs changed during validation")
     return receipt
 
@@ -88,7 +86,7 @@ def main():
         parser.error("Refusing to overwrite a core receipt")
     receipt = inspect(emulator, args.build, args.source_manifest, args.build_record)
     if args.verify:
-        if target.is_symlink() or not target.is_file() or json.loads(target.read_bytes()) != receipt:
+        if target.is_symlink() or not target.is_file() or component.read_json(target) != receipt:
             raise ValueError("Core receipt differs from the signed files or build inputs")
     else:
         target.parent.mkdir(parents=True, exist_ok=True)

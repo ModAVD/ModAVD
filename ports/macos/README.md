@@ -52,7 +52,7 @@ python3 ports/macos/package.py assemble \
 python3 ports/macos/package.py verify --output /path/to/new/ModAVD
 ```
 
-`custom` 要求核心自身声明与 `--build` 对应的 `Pkg.BuildId`，并包含自编核心能力标记。示例使用 `Pkg.BuildId=0.42.0`；旧整型构建号 38 对应 `Pkg.BuildId=mas-38`。已完成的旧版整包仍可校验。使用本地 `--manager` 目录重新装配时仍需 schema 3 的 Manager 收据。独立 ZIP 使用 `--manager-component` 和 schema 4 收据。新版 `modavd-macos-core-v1` 收据记录每个普通文件的类型、模式与摘要，以及符号链接的目标和目标文本摘要。装配器也接受没有 `format` 字段的旧收据，要求 `source` 记录来源，`files` 覆盖所有非目录项，普通文件可以只写 SHA-256。收据不代替可复现构建或发布者签名，不得修改 `source.properties` 冒充另一个构建。
+`custom` 要求核心自身声明与 `--build` 对应的 `Pkg.BuildId`，并包含自编核心能力标记。示例使用 `Pkg.BuildId=0.42.0`；旧整型构建号 38 对应 `Pkg.BuildId=mas-38`。已完成的旧版整包仍可校验。使用本地 `--manager` 目录重新装配时仍需 schema 3 的 Manager 收据。独立 ZIP 使用 `--manager-component` 和 schema 4 收据。新版 `modavd-macos-core-v1` 收据记录每个普通文件的类型、模式与摘要，以及符号链接的目标和目标文本摘要。装配器仅在旧收据顶层只有 `source`、`files` 时允许省略 `format`。来源必须非空，不能混入新版的清单或构建记录摘要。`files` 须覆盖所有非目录项，普通文件可以只写 SHA-256，链接仍需目标文本和摘要。未知格式、缺少 `format` 的新版收据和重复 JSON 键都会被拒绝。收据不代替可复现构建或发布者签名，不得修改 `source.properties` 冒充另一个构建。
 
 没有自编核心时，可明确使用 `--profile official-validation`，选择未改写的 Google 官方 emulator 37.2.13 / build 16740729。该模式逐项核验 Mach-O 签名；官方 SDK 顶层目录不作为自编包的签名单元验收。`custom` 则额外要求整个 emulator 目录通过严格签名验证，与原生更新协议一致。用于更新归档的核心须使用带文件签名的 bundle 结构（如 `Resources/Info.plist` 和 `_CodeSignature`）。更新归档无法保留目录级签名 xattr。官方验证包可用来进行 SDK 和 Manager 机器验收；它不具备自编核心身份，不能作为生产更新发布。官方输入的签名与内容核对也不等于对全部移植优化完成验收。
 

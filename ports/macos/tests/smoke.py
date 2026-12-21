@@ -256,7 +256,7 @@ class Smoke:
         link.symlink_to("X.class")
         self.sign_core(core)
         receipt = core.with_suffix(".json")
-        if slug in ("quick", "modern"):
+        if slug in ("quick", "modern", "component"):
             self.core_receipt(core, build_id, receipt)
             return core, receipt
         files = {path.relative_to(core).as_posix(): digest(path)
@@ -472,9 +472,7 @@ class Smoke:
     def quick(self, executable):
         """Exercise real tools in a disposable checkout, without creating a package."""
         self.patch_sdk_catalogue(executable, "legacy")
-        spec = importlib.util.spec_from_file_location("modavd_assembler", self.port / "package.py")
-        assembler = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(assembler)
+        assembler = self.release_module().assembler
         core, receipt = self.core_fixture("quick", 38, executable)
         assembler.verify_receipt(core, json.loads(receipt.read_bytes())["files"])
         for path in assembler.entries(core):
