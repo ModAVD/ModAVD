@@ -3,6 +3,11 @@ Notices for file(s):
 ./engine-next/unity-refresh/x86_64/libmodavd_unity_refresh.modavdunity.so
 ./engine-next/unity-refresh/arm64-v8a/libmodavd_unity_refresh.modavdunity.so
 ./engine-next/unity-refresh/public.libraries-modavdunity.txt
+./engine-next/unity-refresh/loader.py
+./engine-next/unity-refresh/loader-cmodule.py
+./engine-next/unity-refresh/loader-cmodule.js
+./engine-next/unity-refresh/payload.SHA256SUMS.txt
+./engine-next/unity-refresh/requirements.txt
 The notices is included for the library: ModAVD Unity refresh developer plugin
 
 ===========================================================

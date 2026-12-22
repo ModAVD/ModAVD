@@ -1,5 +1,7 @@
 """Offline guard tests; never import Frida or access an emulator."""
 import importlib.util
+import json
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -32,6 +34,25 @@ class LoaderTests(unittest.TestCase):
 
     def valid(self):
         return loader.validate(lambda *a: self.data[a], self.args, "emulator-20080", "mas_8", "1234")
+
+    def test_manager_private_port_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            avd = root / "avd" / "mas_8.avd"
+            avd.mkdir(parents=True)
+            (avd.parent / "mas_8.ini").write_text(f"path={avd}\n", encoding="utf-8")
+            adb = root / "sdk" / "platform-tools" / "adb.exe"
+            adb.parent.mkdir(parents=True)
+            adb.touch()
+            metadata = {"instances": {"8": {"engine":"next", "initialized":True}}}
+            def configure(**fields):
+                (root / "mas-avd.json").write_text(json.dumps(metadata | fields), encoding="utf-8")
+                return loader.device_config(root, 8)
+            self.assertEqual(configure(scriptAdbServerPort=20049), (adb,20050,"emulator-20080","mas_8"))
+            self.assertEqual(configure(portBase=21000,adbServerPort=21099,scriptAdbServerPort=21098),
+                             (adb,21099,"emulator-21080","mas_8"))
+            for port in (5037,20080,20081,20082,20001,20049):
+                with self.assertRaises(RuntimeError): configure(adbServerPort=port,scriptAdbServerPort=20049)
 
     def test_valid(self):
         self.assertEqual(self.valid(), "1234")

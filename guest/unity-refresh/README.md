@@ -1,49 +1,51 @@
-# 可选 Unity 原生刷新率兼容开发组件
+# 可选 Unity 原生高帧率兼容开发组件
 
 **简体中文** | [English](README.en.md)
 
-本组件是独立构建的 Android 原生共享库，不是 ARM 转译桥、插帧器或默认应用注入器。仅用于操作者明确授权的隔离 Next 开发实例与测试应用；默认不安装、不启用。
+本组件是独立构建的 Android 原生动态库，面向开发者的可选功能，不是 ARM 转译桥、插帧器或默认应用注入器。默认不安装、不启动、不启用任何组件。
 
 ## 原生接口
 
-应用相关操作位于 `libmodavd_unity_refresh.modavdunity.so`。C ABI 只导出 `modavd_unity_apply_v1`、`modavd_unity_restore_v1`。调用方传入明确选择的 Android 包名、目标帧率和已加载的 IL2CPP 公开导出解析器地址，并在实际 `UnityMain` 线程调用。模块检查进程身份、线程、已知安全组件、解析器导出及 Unity 方法地址所属可执行 ELF 段。只调用具名的 Unity 目标帧率 getter/setter，不使用私有偏移或补丁。setter 不能读回目标时尝试回滚；恢复时保留应用自己更新的值。应用重启丢弃此次内存状态。不持续强制覆盖应用设置，不挂钩引擎代码。
+应用专用操作由 `libmodavd_unity_refresh.modavdunity.so` 实现，C ABI 仅导出 `modavd_unity_apply_v1` 与 `modavd_unity_restore_v1`。调用方需在实际 UnityMain 线程上提供明确选定的包名和已加载 IL2CPP 的导出解析器。库验证进程身份、线程、已知安全组件，以及解析器和 Unity getter/setter 的可执行 ELF 归属。仅调用具名的 Unity 目标帧率接口，不使用偏移量或补丁；恢复原始目标或保留应用更新设置的目标。重启应用即丢弃内存会话，不持续覆盖应用设置或挂钩引擎代码。
 
-自有应用可以作为 Unity 原生插件主动调用接口。另有手动开发加载器，仅用 Frida 标准接口连接用户选定的已运行进程、加载原生库及调用两个导出函数，不重复实现 Unity setter。要求开发库已通过合法方式暴露、已有明确授权的 root/调试能力、匹配的官方 Frida 客户端与服务端，以及已有的实例专用回环 ADB 转发。加载器不安装 Frida、不改应用或 root 设置、不改 APK、不绕过任何保护、不尝试替代加载手段。遇到已知安全组件或访问拒绝就结束实验；已知名称列表不能证明其他保护不存在。仅在应用所有者许可下使用。加载器未接入管理器、界面、启动流程或应用自动发现。该测试传输使用 Frida Process.runOnThread：在 UnityMain 上执行不等于与已知安全的 Unity Player Loop 回调同步，被挂起的线程可能持有引擎或加载器锁，调用可能死锁或导致测试应用崩溃。在安全帧边界（优先由自有应用回调触发）获得验证前，仅限开发实验，不得以此作为自动生产开关。出现卡死或崩溃时结束会话，正常重启可丢弃的测试应用。
+有合作开发者的应用可在自己的 Unity 原生插件与安全帧边界显式调用 C ABI。手动 CModule 传输通过 Frida 文档所载的 [二进制 CModule API](https://frida.re/docs/javascript-api/#cmodule)，在用户授权的开发会话中加载同一原生 ELF；无需 Guest 公共库、文件系统挂载、链接器变更或 SELinux 变更。如果 API 拒绝，不尝试替代映射。另见 [Frida 17.25 ELF 映射器](https://frida.re/news/2026/10/30/frida-17-25-0-released/)。
 
-## 离线构建与可选部署
+## 构建与可选引擎包
 
-在 Windows 使用 Android NDK r28c（28.2.13676358）与 PowerShell：
+在 Windows 上使用 Android NDK r28c (28.2.13676358) 和 PowerShell：
 
 ```powershell
-./guest/unity-refresh/build.ps1 -Ndk <NDK目录> -OutDir <外部输出目录>
+./guest/unity-refresh/build.ps1 -Ndk <ndk-directory> -OutDir <external-output-directory>
 ```
 
-构建 x86_64 与 arm64-v8a 两种原生 Guest ABI，API 30+、16 KiB 对齐。输出位于 `libs/<abi>/`，哈希锁定在 `payload.SHA256SUMS.txt`。不提交二进制。若需在引擎发行包中显式选配此产物，见[可选打包说明](../../tools/pubrel/UNITY-REFRESH.md)。arm64 产物面向原生 ARM64 Android Guest，不代表在 x86 Guest 上转译 ARM 应用已兼容。当前 Next 的 ARM 转译桥不能自动将本库加载进原生 x86_64 应用。
+API 30+ x86_64 与 arm64-v8a 输出均具备 16 KiB LOAD 对齐，固定哈希见 `payload.SHA256SUMS.txt`。不提交二进制。可选发布组装会[打包原生载荷和源码锁定的宿主传输脚本](../../tools/pubrel/UNITY-REFRESH.md)，不会安装 Guest 组件或 Frida。arm64 库面向原生 ARM64 Android 开发 Guest，不代表 Android-on-x86 的 ARM 转译兼容已经验证；当前外部传输仅支持 Next x86_64 API 37。
 
-授权开发镜像可以使用 Android 官方[设备制造商公开原生库命名空间机制](https://source.android.com/docs/core/permissions/namespaces_libraries)，增量提供 `/system/lib64/libmodavd_unity_refresh.modavdunity.so` 及 `/system/etc/public.libraries-modavdunity.txt`。目标 API 31 及以上应用必须在自己的 manifest 声明 `<uses-native-library>`；不修改他人应用 manifest、不改链接器命名空间或 SELinux 规避要求。未经修改的 Google Play 镜像原本没有这两个文件。合法开发镜像可按平台要求提供公开库标签及权限。可选归档构建器生成增量 [KernelSU 模块](https://kernelsu.org/guide/module.html)：
+## 明确授权的开发者会话（无需 Guest 挂载）
+
+只在可弃置、自有开发实例中使用：明确选定已运行应用，获得应用方授权，使用官方匹配的 Frida 客户端/服务端 (17.32.1)、已有合法 root/调试能力及独立的 Manager 私有 ADB 转发。在用户选定、可信的 Python 环境中使用 `pip install --require-hashes -r requirements.txt` 安装客户端，以在安装时校验固定 wheel 哈希。运行时仅校验已安装客户端的版本与服务端实际可执行文件哈希；控制器不重新校验整个已安装客户端环境。此前 QA 使用的官方 Android x86_64 服务端归档 SHA-256 为 `8f3ae0a4218fb02122ff5a193597d65c301538010ecceaa30b6e2a342c6dd2bb`，解压后为 `b1b2eadc628290ceec15b16b9baf02d18a907a0ca90f17351a05486a55111ec4`。不随包分发官方 Frida 二进制。通过受支持的 root 能力启动已核验服务端，仅绑定 Guest 回环端口 27042，使用新生成的认证令牌；宿主会话通过环境变量 `MODAVD_FRIDA_TOKEN` 接收相同的 32 字节令牌（64 位小写十六进制，不写日志或回执）。将控制器及已核验的相邻依赖放在会话私有目录，环境变量 `MODAVD_FRIDA_CANCEL` 指定该目录下初始不存在的 `cancel` 哨兵文件绝对路径。创建该文件可请求协作式取消。结束后清理会话专属服务端及转发。只按[官方 Frida 开发文档](https://frida.re/docs/android/)进行正常授权调试；遇到安全限制即停止，不隐藏、不规避。
+
+自有可调试应用必须显式导出自己拥有的原生帧边界函数，并在 UnityMain 执行。传输验证安装 APK 精确哈希、所选进程、前台应用、模块归属、具名导出回调及可执行地址。默认以下命令只映射后释放；添加 `--apply` 才明确请求一次有界会话：
 
 ```text
-python guest/unity-refresh/build-overlay.py --payload <输出>/libs --abi x86_64 --output <外部输出>/unity-refresh.zip
+python loader-cmodule.py --root <modavd-root> --instance <test-index> --package <authorized-app> --apk-sha256 <selected-digest> --native-library <pinned-x86-library> --frida-port <existing-loopback-port> --fps 240 --seconds 15 --authorized-app --owned-boundary-module <app-owned-library.so> --owned-boundary-symbol <app-owned-frame-callback> [--apply]
 ```
 
-归档仅包含元数据、文件冲突及 ABI 检查、模块根目录的 LICENSE/NOTICE，以及上述两个挂载文件。如果安装的 KernelSU 版本采用元模块机制，则要求已有受支持的系统挂载元模块（如官方 meta-overlayfs）。本工具不会自行启用或安装元模块、挂载或开启 root。开发者明确选择可丢弃的测试实例后，可使用 ModAVD 已有 `ksu <i> module install <zip>`、`ksu <i> module remove modavd-unity-refresh` 流程。安装和移除需要实例重启，本工具不自动执行。任一公开库路径已经存在时模块拒绝安装；不替换共享镜像或既有系统文件。需在授权镜像验证文件标签及命名空间暴露，失败即停止。成功生成归档不等于实际 Guest 安装已经可用。
+若没有自有回调，另行授权的可弃置开发诊断可将两个帧边界参数替换为 `--experimental-async-unity-main --activity <exactfullyqualified.ForegroundActivity>`。这**不是**已知安全的 Player Loop 回调：Frida Process.runOnThread 可能在 UnityMain 持有引擎或加载器锁时暂停线程，导致死锁或崩溃。异步模式明确限制目标会话时长最多 30 秒（自有回调 60 秒，另有有界的准备及恢复调用），并要求指定 Activity 始终在前台。这只是名义停留时间，不是应用设置保持修改状态的绝对时限：准备和恢复调用、阻塞的原生回调或传输断开均可能使恢复无法及时完成。哨兵在附加/修改前和停留期间检查，但协作式取消不是 Guest 看门狗。卸载脚本、断开连接或关闭服务端均无法保证恢复已经变更的目标。授权或状态检查拒绝后不重试；无法取得有效恢复回执时，停止实验并正常重启可弃置应用。不自动杀死应用，也不在脚本卸载期间尝试不安全的回调。不得将其作为自动生产兼容功能开放。加载器不启动应用、不搜索任意目标、不自动更改帧率，不会重新附加到重启的进程。
 
-## 手动开发会话
+检查 JSON 回执：`probe` 必须确认 mapped/disposed；`applied.code=0` 代表目标 setter 往返校验成功，`code=1` 代表未变；`restored.code=0` 为恢复原始值、`code=1` 为未修改、`code=2` 为保留应用选择的新值；恢复成功必须有 `disposed=true`。这些是目标值而**非实测 FPS**。加载器校验精确 PID、APK 哈希、前台 Activity、应用模块、活动显示、SELinux Enforcing、已知安全组件（不穷尽）及专用私有回环转发。身份变化、访问拒绝、发现保护、调用卡住或无法确认恢复时，停止操作，必要时正常重启可弃置测试应用。不得修改 APK、安全策略、隐藏或使用备用规避路径。
 
-可选加载器当前只支持已验证的 x86_64 服务端二进制，限制时长 1–300 秒，要求授权应用已运行、有唯一进程、只有一个安装 APK 且 SHA-256 已明确选择，Android 显示实际开启高刷新率。单独安装官方 Frida 17.32.1 客户端（见 `requirements.txt` 中锁定 SHA-256 的 Windows x64 wheel）及官方 Android 服务端。之前 QA 使用的官方 Android x86_64 服务端压缩包 SHA-256 为 `8f3ae0a4218fb02122ff5a193597d65c301538010ecceaa30b6e2a342c6dd2bb`，解压后为 `b1b2eadc628290ceec15b16b9baf02d18a907a0ca90f17351a05486a55111ec4`。本仓库不分发客户端或服务端。仅参考[Frida 官方开发文档](https://frida.re/docs/android/)中的常规授权调试功能，不采用隐藏工具或规避游戏安全的手段。Guest 服务端必须仅监听回环 27042 端口；加载器在连接前核对监听进程和其可执行文件 SHA-256。现有专用 ADB 转发必须将选中实例服务端映射到本机回环端口，结束后移除该转发和服务端。
+## 旧公共库挂载实验（不推荐）
 
-```text
-python guest/unity-refresh/loader.py --root <ModAVD根目录> --instance <测试实例编号> --package <授权应用> --apk-sha256 <选中APK哈希> --guest-library /system/lib64/libmodavd_unity_refresh.modavdunity.so --library-sha256 <产物哈希> --frida-port <已有回环端口> --fps 240 --seconds 30 --authorized-app
-```
+Android 的[厂商公共库机制](https://source.android.com/docs/core/permissions/namespaces_libraries)支持在适当的开发镜像中添加系统库和公共名单。目标 API 31+ 的应用需自行声明本库。现有 Next Google Play Guest 未提供这些文件。之前隔离测试中，官方 KernelSU OverlayFS 依赖接受了模块归档，但文件没有实际进入 system 或 zygote 命名空间；两个实验组件已卸载。因此不依赖此方式。保留的 `build-overlay.py` 与 `loader.py` 公共库入口仅用于旧离线/开发实验，不是推荐传输方式。可选引擎包中的 `loader.py` 只是供 `loader-cmodule.py` 导入的共享校验模块；旧公共库 `loader.js` 及挂载归档构建器仅在源码检出目录提供。不得为使其运行而覆盖链接器命名空间、放松安全策略、安装未受支持的挂载模块或修改其他应用的 Manifest。
 
-加载器不负责启动或关闭应用。AVD 不匹配、非本机专用转发、进程变化、APK/库哈希不符（库哈希也必须匹配源码锁定的 ABI 哈希）、SELinux 未强制、Unity 导出缺失或已知保护组件都拒绝继续。会话结束时尝试恢复；出现安全拒绝、进程退出或访问问题而无法验证恢复时，停止连接并正常重启选定测试应用。本库加载、应用重启时不会自动执行，每次进程重启需明确开启新会话。选择某一应用不代表授权操作无关应用。
-
-## 测试与限制
+## 测试及已知限制
 
 ```text
 python -I -B guest/unity-refresh/tests/test_loader.py
 python -I -B guest/unity-refresh/tests/test_overlay.py
+python -I -B guest/unity-refresh/tests/test_cmodule_loader.py
 node guest/unity-refresh/tests/test_loader.js
+node guest/unity-refresh/tests/test_cmodule_loader.js
 ```
 
-`tests/policy_test.cpp` 可将 `include/` 加入头文件目录，使用普通 C++17 编译测试。测试不访问模拟器。指定 NDK 在两个输出目录构建的原生产物字节完全一致；核对 ELF64 架构、SONAME、导出符号与 LOAD 对齐。尚未实机验证新原生库、归档或加载器。之前独立运行时实验中，未经修改的 Unity 游戏仅在初始协议界面出现 29.84 → 195.25 → 29.59 的实际 EGL FPS，Vulkan 与 SurfaceFlinger 一致；不证明本次新库已经生效，也不证明登录/战斗、所有引擎、ARM 转译或稳定 240FPS。目标接口可能缺失、不兼容或由应用重设。不可将目标值或显示刷新率当作应用实测渲染帧率。
+C++17 策略测试夹具位于 `tests/policy_test.cpp`。这些测试均不访问模拟器。此前 API 37 x86_64 QA 实测：原生 ELF 通过官方 CModule 传输，在自有应用安全帧边界运行，EGL 实际约 59.48 → 206.08 → 60.00 FPS，Vulkan / SurfaceFlinger 相符并确认释放。另一项有界、未修改的原版 Unity 应用初始协议界面测试接受了相同的原生 ELF，目标 setter -1 → 240 → -1；当时 Surface 空闲，**不能证明实际 FPS 提升**。较早的直接运行时诊断曾在渲染中的初始界面实测约 29.84 → 195.25 → 29.59 FPS，当时尚未使用此原生传输。新的通用控制器、认证服务端、发布打包和 Manager 编排目前只有离线测试。尚无证据验证登录/战斗场景兼容性、所有环境下异步调用安全、所有引擎、ARM 转译或稳定 240 FPS；目标 API 可能缺失、不兼容或之后被应用重设。

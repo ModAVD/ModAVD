@@ -7286,6 +7286,9 @@ class UnityRefreshPayloadTests(unittest.TestCase):
         def source(*args):
             if args[-1].endswith("/LICENSE"):
                 return (release.REPO / "package/LICENSES/Apache-2.0.txt").read_bytes()
+            name = args[-1].rsplit("/", 1)[-1]
+            if name in release.UNITY_REFRESH_HOST_FILES:
+                return (f"fixture host source {name}\n").encode()
             return release.UNITY_REFRESH_PUBLIC_BYTES
         return mock.patch.object(release, "run", side_effect=source)
 
@@ -7330,6 +7333,17 @@ class UnityRefreshPayloadTests(unittest.TestCase):
             path = self.dest / release.UNITY_REFRESH_DIR / next(iter(self.sums))
             path.write_bytes(path.read_bytes() + b"changed")
             with self.assertRaisesRegex(ValueError, "SHA-256"):
+                release.check_bundled_unity_refresh(self.dest, self.own)
+
+    def test_host_transport_source_drift_rejected(self):
+        self.stage()
+        self.notices()
+        name = "loader-cmodule.js"
+        package = self.dest / release.UNITY_REFRESH_DIR / name
+        with self.pins(), self.source_list():
+            release.check_bundled_unity_refresh(self.dest, self.own)
+            package.write_bytes(b"changed host source")
+            with self.assertRaisesRegex(ValueError, "host source differs"):
                 release.check_bundled_unity_refresh(self.dest, self.own)
 
     def test_missing_license_or_notice_rejected(self):

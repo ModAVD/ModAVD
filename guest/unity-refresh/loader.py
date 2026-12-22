@@ -49,25 +49,36 @@ def device_config(root, index):
     ini = ini_config(root / "avd" / f"mas_{index}.ini")
     require(Path(ini.get("path", "")).resolve() == avd.resolve(strict=True), "AVD identity mismatch")
     base = metadata.get("portBase", 20000)
-    private = metadata.get("scriptAdbServerPort", 20049)
+    # Manager-owned ADB server uses emulator-<console> serials. The separate
+    # script-facing ADB server uses NAT endpoint identities, and may omit the
+    # selected Next instance entirely. Never scan/fallback to another server.
+    private = metadata.get("adbServerPort", 20050)
+    script = metadata.get("scriptAdbServerPort", 20048 if private == 20049 else 20049)
     require(type(base) is int and 1100 <= base <= 49000 and base % 100 == 0 and base != 5500,
             "Unsupported private instance port plan")
-    require(type(private) is int and 1024 <= private <= 65535 and private != 5037 and private != base + index * 10,
-            "Invalid script ADB port")
+    instance_ports = {base + i * 10 + j for i in range(10) if i != 5 for j in range(3)}
+    require(type(private) is int and 1024 <= private <= 65535 and private != 5037 and
+            private not in instance_ports and private != script, "Invalid manager private ADB port")
     executable = root / "sdk" / "platform-tools" / "adb.exe"
     require(executable.is_file(), "ModAVD SDK ADB missing")
     return executable, private, f"emulator-{base + index * 10}", f"mas_{index}"
 
 
-def adb_for(executable, private, serial):
+def adb_for(executable, private, serial, *, deadline=None):
     def adb(*args):
+        timeout = 15
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Dwell validation deadline reached")
+            timeout = min(timeout, remaining)
         return subprocess.run([str(executable), "-H", "127.0.0.1", "-P", str(private), "-s", serial, *args],
                               check=True, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=15).stdout.strip()
+                              errors="replace", timeout=timeout).stdout.strip()
     return adb
 
 
-def validate(adb, args, serial, avd, pid=None):
+def validate_context(adb, args, serial, avd, pid=None):
     require(adb("emu", "avd", "name").splitlines()[:1] == [avd], "ADB instance identity mismatch")
     require(adb("shell", "getenforce") == "Enforcing", "SELinux must stay enforcing")
     require(adb("shell", "su", "0", "id").startswith("uid=0("), "Existing authorized root required")
@@ -90,10 +101,6 @@ def validate(adb, args, serial, avd, pid=None):
             ".." not in apk.split("/"), "One ordinary installed APK path required")
     digest = adb("shell", "sha256sum", apk[8:]).split()
     require(digest and digest[0] == args.apk_sha256, "Selected APK digest mismatch")
-    expected = expected_payload_digest()
-    require(args.library_sha256 == expected, "Selected native payload digest differs from source pin")
-    library = adb("shell", "sha256sum", args.guest_library).split()
-    require(library and library[0] == expected, "Native payload digest mismatch")
     actual = adb("shell", "pidof", args.package)
     require(actual.isdecimal() and (pid is None or actual == pid), "App process absent or changed")
     maps = adb("shell", "su", "0", "cat", "/proc/" + actual + "/maps")
@@ -103,6 +110,15 @@ def validate(adb, args, serial, avd, pid=None):
     rows = [line.split() for line in adb("forward", "--list").splitlines()]
     selected = [r for r in rows if len(r) == 3 and r[1] == f"tcp:{args.frida_port}"]
     require(selected == [[serial, f"tcp:{args.frida_port}", "tcp:27042"]], "Not exclusive loopback transport")
+    return actual
+
+
+def validate(adb, args, serial, avd, pid=None):
+    actual = validate_context(adb, args, serial, avd, pid)
+    expected = expected_payload_digest()
+    require(args.library_sha256 == expected, "Selected native payload digest differs from source pin")
+    library = adb("shell", "sha256sum", args.guest_library).split()
+    require(library and library[0] == expected, "Native payload digest mismatch")
     return actual
 
 
