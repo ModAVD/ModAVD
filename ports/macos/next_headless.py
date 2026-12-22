@@ -221,6 +221,45 @@ def allocation(pool, requested):
         os.close(fd)
 
 
+def failure_detail(result, root, executable):
+    # Manager writes its --json failure envelope to stdout. Never print a
+    # raw payload, partial data, arbitrary details or the sandbox command.
+    fields = []
+    if len(result.stdout) <= 1 << 20:
+        try:
+            obj = json.loads(result.stdout, object_pairs_hook=unique_object)
+        except (ValueError, RecursionError):
+            obj = None
+        if isinstance(obj, dict) and obj.get("ok") is False and isinstance(obj.get("error"), dict):
+            for key in ("code", "message", "advice"):
+                value = obj["error"].get(key)
+                if isinstance(value, str) and value.strip():
+                    fields.append(value)
+    if not fields and len(result.stderr) <= 1 << 20:
+        fields.append(result.stderr.decode("utf-8", "replace"))
+    # Replace longer paths first, including a tool inside the root and
+    # paths containing spaces. Then flatten whitespace and control bytes.
+    detail = " ".join(fields)
+    paths = {}
+    for path, label in ((executable, "<tool>"), (root, "<root>"), (executable.parent, "<tools>")):
+        for value in (str(path), os.path.realpath(path)):
+            if value not in ("/", "."):
+                paths.setdefault(value, label)
+    for value in sorted(paths, key=len, reverse=True):
+        detail = detail.replace(value, paths[value])
+    detail = " ".join("".join(c if c.isprintable() else " " for c in detail).split())
+    detail = re.sub(r"(?i)\b(?:authorization|bearer|token|password|secret|api[_-]?key)\b.*", "<redacted>", detail)
+    detail = re.sub(r"(?:https?://|/)[^\s]*", "<path>", detail)
+    return detail[:1024] or "no usable error details"
+
+
+def check_tool(path):
+    try:
+        pkg.arm64_executable(path)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        raise ValueError("Expected an executable arm64 SDK tool") from None
+
+
 def invoke(root, args, port=None):
     # Staging must work offline. Components fetch may contact its pinned
     # loopback catalog server only. Boot tests are a separate, explicit step.
@@ -230,16 +269,22 @@ def invoke(root, args, port=None):
     profile += '(deny file-write* (require-all (require-not (subpath (param "ROOT"))) (require-not (subpath "/dev"))))'
     env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="en_US.UTF-8",
                HOME=str(root / "home"), CFFIXED_USER_HOME=str(root / "home"), TMPDIR=str(root / "tmp") + "/")
-    result = subprocess.run(["/usr/bin/sandbox-exec", "-D", "ROOT=" + str(root), "-p", profile, *args],
-                            cwd=root, env=env, capture_output=True, timeout=300)
+    executable = Path(args[0])
+    label = "modavd" if executable == root / "tools/modavd" else "macossdk"
+    try:
+        result = subprocess.run(["/usr/bin/sandbox-exec", "-D", "ROOT=" + str(root), "-p", profile, *args],
+                                cwd=root, env=env, capture_output=True, timeout=300)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f"Cannot run {label} during package validation ({type(error).__name__})") from None
     if result.returncode:
-        detail = result.stderr[-1024:].decode("utf-8", "replace").strip().replace(str(root), "<root>")
-        raise ValueError(f"{Path(args[0]).name} failed during package validation (exit {result.returncode}): {detail}")
+        detail = failure_detail(result, root, executable)
+        raise ValueError(f"{label} failed during package validation (exit {result.returncode}): {detail}")
     return json.loads(result.stdout, object_pairs_hook=unique_object)
 
 
 def verify_catalogue(catalogue):
-    require(catalogue["platform"] == "macos-arm64" and catalogue["schema"] == 1, "Wrong SDK contract")
+    require(catalogue["platform"] == "macos-arm64" and type(catalogue["schema"]) is int and
+            catalogue["schema"] == 1, "Wrong SDK contract")
     pins = {row["package"]: row for row in PINS}
     rows = catalogue["components"]
     require(len(rows) == 2 and {r["id"] for r in rows} == COMPONENTS.keys(), "Unexpected SDK component set")
@@ -347,7 +392,7 @@ def assemble(args):
     data = catalogs(args.catalogs)
     texts = license_texts(data)
     pkg.arm64_executable(args.manager)
-    pkg.arm64_executable(args.sdk_tool)
+    check_tool(args.sdk_tool)
     pkg.space(output.parent, 9 * 1024**3)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".next-stage-") as directory:
         temp = Path(directory)
@@ -377,11 +422,12 @@ def verify(args):
     private_dir(args.output)
     root = args.output.resolve(strict=True)
     marker = read_json(root / MARKER)
-    require(marker["schema"] in (1, 2) and marker["scope"] == SCOPE and marker["sources"] == PINS and
+    require(type(marker["schema"]) is int and marker["schema"] in (1, 2) and
+            marker["scope"] == SCOPE and marker["sources"] == PINS and
             marker["consentSHA256"] == check_consent(args.accepted, marker["schema"]), "Wrong package or consent receipt")
     check_config(root / CONFIG, marker["portBase"])
     require(inventory(root) == marker["inventory"], "Immutable package content or signature changed")
-    pkg.arm64_executable(args.sdk_tool)
+    check_tool(args.sdk_tool)
     validate(root, args.sdk_tool)
     return marker["portBase"]
 

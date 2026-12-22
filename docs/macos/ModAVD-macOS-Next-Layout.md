@@ -4,7 +4,7 @@
 
 > **进度同步**：Core 的文档与 macOS 测试迁移（`docs/macos/`、`tests/macos/`、`/tests/contracts/` CODEOWNERS）已在 [PR #796](https://github.com/ModAVD/ModAVD/pull/796)（`fbb385c9`）合入；N0a/N0b 结果已在 [PR #797](https://github.com/ModAVD/ModAVD/pull/797)（`71cecfa`）合入。Manager 批次（`M1`、`M2-UI`）及 Core `tests/pubrel/` 仍待活跃 PR 收敛，跟踪见 [Issue #795](https://github.com/ModAVD/ModAVD/issues/795)。同时 macOS 范围已收敛为 **Next-only + 原生 Swift/AppKit/Metal 窗口（取消 Qt）**。
 
-**先稳定接口，再分批迁移路径。** 在 Mac 上先固定干净基线，完成 N0a、N0b 的可行性判断，提交 N1 的引擎选择和 R0 的恢复修复，核对 #572 的 Linux 变更，#774 已归档。之后文档、测试和目录搬迁各自独立评审。引擎解耦按功能逐段推进，不依赖整库换目录。本文所有目标路径均为提议，未执行移动。
+**先稳定接口，再分批迁移路径。** 在 Mac 上先固定干净基线，完成 N0a、N0b 的可行性判断，提交 N1 的引擎选择和 R0 的恢复修复，核对 #572 的 Linux 变更，#774 已归档。之后文档、测试和目录搬迁各自独立评审。引擎解耦按功能逐段推进，不依赖整库换目录。Core 的首批迁移见 #796，尚未实施的目标路径按下表分批推进。
 
 ## 1　先按将要合入的提交盘点
 

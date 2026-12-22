@@ -11,8 +11,8 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest import mock
 from types import SimpleNamespace
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler
 
@@ -105,7 +105,8 @@ class NextPackage(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 404)
                 caught.exception.close()
 
-    def test_exact_p37_exception_only(self):
+    @staticmethod
+    def catalogue():
         pins = {item["package"]: item for item in nextpkg.PINS}
         rows = []
         for key, name in nextpkg.COMPONENTS.items():
@@ -117,7 +118,12 @@ class NextPackage(unittest.TestCase):
             if key == "system-image":
                 row.update(catalogueRevision="8", revision="7")
             rows.append(row)
-        catalog = dict(platform="macos-arm64", schema=1, components=rows)
+        return dict(platform="macos-arm64", schema=1, components=rows)
+
+    def test_exact_p37_exception_only(self):
+        catalog = self.catalogue()
+        with self.assertRaises(ValueError):
+            nextpkg.verify_catalogue(dict(catalog, schema=True))
         nextpkg.verify_catalogue(catalog)
         for field, bad in (("catalogueRevision", "7"), ("revision", "8"), ("destination", "other"),
                            ("archivePath", "unverified.zip")):
@@ -229,9 +235,11 @@ class NextPackage(unittest.TestCase):
         os.symlink(self.consent, self.pool / "tools/redirect")
         with self.assertRaises((ValueError, RuntimeError, FileNotFoundError)):
             nextpkg.inventory(self.pool)
-        with mock.patch.object(nextpkg.pkg, "entries", return_value=[self.pool / "tools/redirect"]):
-            with self.assertRaisesRegex(ValueError, "Unexpected symlink"):
-                nextpkg.inventory(self.pool)
+        (self.pool / "tools/redirect").unlink()
+        (self.pool / "tools/resource").write_bytes(b"inside")
+        (self.pool / "tools/redirect").symlink_to("resource")
+        with self.assertRaisesRegex(ValueError, "Unexpected symlink"):
+            nextpkg.inventory(self.pool)
         for pin in nextpkg.PINS:
             if pin["package"] in nextpkg.PROGRAMS:
                 directory = self.pool / "sdk" / nextpkg.PROGRAMS[pin["package"]]
@@ -241,6 +249,106 @@ class NextPackage(unittest.TestCase):
         with mock.patch.object(nextpkg.pkg, "list_xattrs", return_value=nextpkg.pkg.SIGNATURE_XATTRS):
             with self.assertRaisesRegex(ValueError, "Missing signed resource"):
                 nextpkg.signatures(self.pool)
+
+    def test_failed_invocation_redacts_before_truncating(self):
+        tool = self.pool / "private   tools" / "custom-verifier"
+        bad = dict(ok=False, error=dict(code="not_ready", message=f"missing {self.output}/sdk and {tool}",
+                                        advice="fix first\npassword=do-not-print", details=dict(raw="private")),
+                   data="sensitive")
+        for stdout, stderr, want in [
+                (json.dumps(bad).encode(), b"ignored", "not_ready missing"),
+                (b"malformed sensitive", f"cannot read {tool} token=do-not-print".encode(), "cannot read"),
+                (b'{"ok":true,"data":"private"}', b"", "no usable error details"),
+                (b'{"ok":false,"ok":true}', b"fallback", "fallback"),
+                (b"oops", b"x" * 2048 + str(tool).encode(), "xxx")]:
+            result = SimpleNamespace(returncode=4, stderr=stderr, stdout=stdout)
+            with self.subTest(want=want), mock.patch.object(nextpkg.subprocess, "run", return_value=result):
+                with self.assertRaisesRegex(ValueError, want) as caught:
+                    nextpkg.invoke(self.output, [tool, "verify"])
+                text = str(caught.exception)
+                self.assertLessEqual(len(text), 1100)
+                for secret in (str(self.pool), tool.name, "sensitive", "private", "do-not-print", "\n", "ignored"):
+                    self.assertNotIn(secret, text)
+        with mock.patch.object(nextpkg.subprocess, "run", side_effect=nextpkg.subprocess.TimeoutExpired([tool], 300)):
+            with self.assertRaisesRegex(ValueError, "TimeoutExpired") as caught:
+                nextpkg.invoke(self.output, [tool, "catalogue"])
+            self.assertNotIn(str(tool), str(caught.exception))
+        with self.assertRaisesRegex(ValueError, "SDK tool") as caught:
+            nextpkg.check_tool(tool)
+        self.assertNotIn(str(tool), str(caught.exception))
+
+    def test_verify_rejects_noninteger_schema_before_receipt(self):
+        self.output.mkdir(mode=0o700)
+        for schema in (True, False, 1.0, 2.0, "1", 3):
+            with self.subTest(schema=schema):
+                (self.output / nextpkg.MARKER).write_text(json.dumps(dict(schema=schema)))
+                with self.assertRaisesRegex(ValueError, "Wrong package"):
+                    nextpkg.verify(SimpleNamespace(output=self.output))
+
+    @unittest.skipUnless(Path("/usr/bin/sandbox-exec").is_file(), "macOS sandbox required")
+    def test_install_and_verify_through_sandbox(self):
+        # Real processes and isolated loopback server. Only the signed SDK
+        # payloads are substituted, with synthetic license and receipt data.
+        root = self.output
+        root.mkdir(mode=0o700)
+        for name in ("tools", "sdk", "licenses", "home", "tmp"):
+            (root / name).mkdir(mode=0o700)
+        tool = self.pool / "private verifier"
+        manager = root / "tools/modavd"
+        pins = copy.deepcopy(nextpkg.PINS)
+        for pin in pins:
+            payload = pin["license_id"].encode()
+            (root / "licenses" / (pin["license_id"] + ".txt")).write_bytes(payload)
+            pin["license_sha256"] = hashlib.sha256(payload).hexdigest()
+        with mock.patch.object(nextpkg, "PINS", pins), mock.patch.object(nextpkg, "signatures"), \
+                mock.patch.object(nextpkg.pkg, "arm64_executable"):
+            catalog = self.catalogue()
+            summary = {c["id"]: dict(archiveSha256=c["archive"]["sha256"]) for c in catalog["components"]}
+            tool.write_text("#!/bin/sh\ncase $1 in\ncatalogue) echo '" + json.dumps(catalog) +
+                            "' ;;\nverify) echo '" + json.dumps(summary) + "' ;;\n*) exit 1 ;;\nesac\n")
+            tool.chmod(0o700)
+            manager.write_text("""#!/bin/sh
+set -eu
+test "$1" = --root && test "$2" = "$PWD" && test "$3" = --json || exit 2
+test "$4 $5 $6 $8" = "components fetch --mirror-url --accept-license" || exit 3
+case "$7" in http://127.0.0.1:*/) ;; *) exit 4 ;; esac
+if [ "$#" -eq 8 ]; then
+    test ! -e sdk/installed || exit 5
+    touch sdk/installed
+    skip=false
+else
+    test "$9 ${10}" = "--engine next" && test -f sdk/installed || exit 6
+    skip=true
+fi
+echo '{"ok":true,"data":{"components":[{"id":"platform-tools","skipped":'$skip'},{"id":"system-image","skipped":'$skip'}]}}'
+""")
+            manager.chmod(0o700)
+            root = root.resolve()
+            nextpkg.install_components(root, tool, {})
+            args = SimpleNamespace(output=root, accepted=self.consent, sdk_tool=tool)
+            nextpkg.write_json(root / nextpkg.CONFIG, dict(nextpkg.port_config(21200), instances={}))
+            marker = dict(schema=2, scope=nextpkg.SCOPE, sources=pins, portBase=21200,
+                          inventory=nextpkg.inventory(root), consentSHA256=self.receipt(self.accepted()))
+            nextpkg.write_json(root / nextpkg.MARKER, marker)
+            self.assertEqual(nextpkg.verify(args), 21200)
+            original = tool.read_text()
+            digest = summary["system-image"]["archiveSha256"]
+            # Only corrupt the verify response, leaving the catalogue intact.
+            head, tail = original.split("verify) echo ")
+            tool.write_text(head + "verify) echo " + tail.replace(digest, "0" * 64))
+            with self.assertRaisesRegex(ValueError, "Receipt digest mismatch"):
+                nextpkg.verify(args)
+            tool.write_text("#!/bin/sh\necho '{\"ok\":false,\"error\":{\"code\":\"not_ready\"}}'\nexit 4\n")
+            with self.assertRaisesRegex(ValueError, "not_ready"):
+                nextpkg.verify(args)
+            (root / "sdk/installed").write_text("tampered")
+            with self.assertRaisesRegex(ValueError, "Immutable"):
+                nextpkg.verify(args)
+            (root / "sdk/installed").unlink()
+            tool.write_text(original)
+            manager.write_text(manager.read_text().replace("skip=true", "skip=false"))
+            with self.assertRaisesRegex(ValueError, "install or reuse"):
+                nextpkg.install_components(root, tool, {})
 
     def test_existing_output_and_failed_stage_are_never_published(self):
         args = SimpleNamespace(output=self.output, accepted=self.consent, catalogs=self.pool,
