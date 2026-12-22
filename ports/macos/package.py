@@ -46,6 +46,9 @@ INVENTORY_SCHEMA = 3
 PAYLOAD_FILES = (MARKER, "README.zh-CN.txt", "modavd-manifest.json")
 SIGNATURE_XATTRS = frozenset(("com.apple.cs.CodeDirectory", "com.apple.cs.CodeRequirements",
                              "com.apple.cs.CodeSignature", "com.apple.cs.CodeEntitlements"))
+# Only the 37.3 SDK test payload carries the alternate requirement.
+# Keep the release package allowlist unchanged.
+SDK_37_3_SIGNATURE_XATTRS = SIGNATURE_XATTRS | {"com.apple.cs.CodeRequirements-1"}
 LAUNCHER_LICENSE = "app-list-LICENSE.txt"
 LAUNCHER_LICENSE_SHA256 = "31d2bdde09dfc4b04a16ff211e473c936029c1fd32c550f37e74269a7c91db42"
 LIBC = ctypes.CDLL(None, use_errno=True) if sys.platform in ("darwin", "linux") else None
