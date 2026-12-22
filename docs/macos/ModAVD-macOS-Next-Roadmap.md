@@ -379,4 +379,4 @@ Qt 在 3 个工程日内未过线且引擎接口已通过，记录失败原因�
 
 N0a 和 N0b 的脱敏结果见[验收表 F](ModAVD-macOS-Next-Checks.md#n0a-无头冷启)。先让 N1 的显式选择、默认策略和负例可独立评审。R0 单独修 #375。#572 在当前主线上核查启动计数、挂窗失败和焦点归属，#774 保持 Classic 专项。目录变更按[独立迁移表](ModAVD-macOS-Next-Layout.md)分批完成。跨仓实现以样例版本和兼容矩阵交接，不依赖同步合并。
 
-提交组织沿用 [Core 贡献约定](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/CONTRIBUTING.md) 和 [Manager 项目要求](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/AGENTS.md)。底层贡献放 `incoming/<主题>/`，测试夹具放补丁外。正式补丁系列、版本清单和发布交由对应流程处理。用户可见变化附双语发行条目，成对文档同步。Mac 范围可跟踪 [#68](https://github.com/ModAVD/ModAVD/issues/68)。本计划没有提交代码、创建远端任务、执行 Mac 测试或发布任何制品。
+提交组织沿用 [Core 贡献约定](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/CONTRIBUTING.md) 和 [Manager 项目要求](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/AGENTS.md)。底层贡献放 `incoming/<主题>/`，测试夹具放补丁外。正式补丁系列、版本清单和发布交由对应流程处理。用户可见变化附双语发行条目，成对文档同步。Mac 范围可跟踪 [#68](https://github.com/ModAVD/ModAVD/issues/68)。本文未涉及正式发布，N0a/N0b 外其余实现待执行。
