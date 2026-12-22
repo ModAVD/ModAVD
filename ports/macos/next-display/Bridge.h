@@ -10,18 +10,27 @@ typedef struct {
     const uint8_t *bytes;
     uint32_t width, height, rotation, seq;
     uint64_t epoch, geometry;
+    uint32_t panelWidth, panelHeight;
+#ifdef ND_TESTING
     int32_t stamp;
+#endif
     int32_t active;
 } NDFrame;
 typedef struct {
     uint64_t epoch, received, valid, invalid, duplicates, superseded, gaps, geometry, first_seq;
     uint32_t state, reason, booted, auth_refused, hint, latest_seq, latest_rot;
 } NDStats;
+#ifdef ND_TESTING
 typedef struct {
     double cpu;
     uint64_t rss, footprint;
     uint32_t brew;
 } NDResources;
+#endif
+// Lifecycle calls are serialized and drain all outstanding RPCs before
+// start/stop/close. Input is FIFO. Orientation probes and text may run on
+// separate workers. take/stats are safe on the UI thread. The callback
+// only signals work, and its context must remain live until close returns.
 // Read a loopback port and credential from the parent pipe. The caller owns fd.
 void *nd_open(int fd, NDNotify callback, void *context);
 int nd_start(void *client);
@@ -36,7 +45,9 @@ int nd_touch(void *client, int32_t x, int32_t y, int32_t pressure, uint64_t epoc
              uint64_t geometry);
 int nd_key(void *client, int32_t code, int32_t down, uint64_t epoch);
 int nd_commit(void *client, const char *utf8, uint64_t epoch);
+#ifdef ND_TESTING
 NDResources nd_resources(void);
+#endif
 #ifdef __cplusplus
 }
 #endif

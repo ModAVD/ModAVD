@@ -7,6 +7,13 @@ private func notify(_ context: UnsafeMutableRawPointer?) {
     guard let context = context else { return }
     Unmanaged<DisplayApp>.fromOpaque(context).takeUnretainedValue().wake.add(data: 1)
 }
+// Lifetime is owned by DisplayApp. The two queues drain in order before
+// nd_close, and no new tasks are admitted after closing is set on main.
+private struct SessionHandle: @unchecked Sendable {
+    let raw: UnsafeMutableRawPointer
+    init(_ raw: UnsafeMutableRawPointer) { self.raw = raw }
+}
+
 @main
 final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static func main() {
@@ -27,6 +34,8 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let connectedMode = CommandLine.arguments.contains("--attach")
     let supervised = CommandLine.arguments.contains("--supervised")
     var testing: Bool { lab || probe }
+    static let toolbarHeight = 40
+    static let minimumCanvas = CGSize(width: 345, height: 291)
     var win: NSWindow!
     let canvas = MetalCanvas()
     let label = NSTextField(labelWithString: "")
@@ -37,22 +46,34 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let imeButton = NSButton()
     let stack = NSStackView()
     let input = DispatchQueue(label: "org.modavd.NextDisplay.input", qos: .userInteractive)
+    let control = DispatchQueue(label: "org.modavd.NextDisplay.control", qos: .userInitiated)
     let wake = DispatchSource.makeUserDataAddSource(queue: .main)
     var timer: Timer?
     var session: UnsafeMutableRawPointer?
     var active = false
     var closing = false
     var changing = false
-    var errorCode = 0, events = 0, failures = 0, commitResult = -1
+    #if ND_TESTING
+        var errorCode = 0, events = 0, failures = 0, commitResult = -1
+        var angleRefreshes = 0
+    #endif
     var placedInitialWindow = false
-    var inputEpoch: UInt64 = 0
+    var opening = false, terminated = false, awaitingReply = false
+    var frameWait = FrameWait()
     var lastRx = 0.0
     var loops = 0
-    var checkingAngle = false, angleRefreshes = 0
+    var checkingAngle = false
     var requestedAt = 0.0, firstAfterConnect = 0.0
     var firstConnect = true
     func applicationDidFinishLaunching(_ note: Notification) {
-        do { try canvas.start() } catch {
+        wake.setEventHandler { [weak self] in self?.onFrame() }
+        wake.activate()
+        do {
+            #if ND_TESTING
+                if probe && CommandLine.arguments.contains("--fail-setup") { throw PreviewError.unavailable }
+            #endif
+            try canvas.start()
+        } catch {
             writeReport(["error": "metal_setup", "kind": (error as NSError).code])
             NSApp.terminate(nil)
             return
@@ -64,8 +85,6 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         canvas.standby = { [weak self] on in self?.placeholder.isHidden = !on }
         setupWindow()
-        wake.setEventHandler { [weak self] in self?.onFrame() }
-        wake.activate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: true) { [weak self] _ in self?.tick() }
         #if ND_TESTING
             if probe {
@@ -96,7 +115,11 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // Only the private launcher holds the write end. EOF requests normal window closure.
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 var byte: UInt8 = 0
-                while Darwin.read(0, &byte, 1) < 0 && errno == EINTR {}
+                while true {
+                    let count = Darwin.read(0, &byte, 1)
+                    if count == 0 { break }
+                    if count < 0 && errno != EINTR { return }
+                }
                 DispatchQueue.main.async { [weak self] in self?.win.performClose(nil) }
             }
         }
@@ -113,7 +136,8 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         win.isReleasedWhenClosed = false
         win.delegate = self
         win.isRestorable = false
-        win.minSize = CGSize(width: 344, height: 310)
+        win.contentMinSize = CGSize(
+            width: Self.minimumCanvas.width, height: Self.minimumCanvas.height + CGFloat(Self.toolbarHeight))
         win.appearance = NSAppearance(named: .darkAqua)
         win.backgroundColor = NSColor(srgbRed: 0.065, green: 0.08, blue: 0.098, alpha: 1)
         win.collectionBehavior = [.fullScreenPrimary]
@@ -180,7 +204,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             bar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             bar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            bar.heightAnchor.constraint(equalToConstant: 40),
+            bar.heightAnchor.constraint(equalToConstant: CGFloat(Self.toolbarHeight)),
             placeholder.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
             placeholder.centerYAnchor.constraint(equalTo: canvas.centerYAnchor),
             hint.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
@@ -198,7 +222,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             stack.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -12),
             stack.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
         ])
-        if !testing { buildMenu() }
+        buildMenu()
         win.center()
         win.makeFirstResponder(canvas)
         showStatus("正在连接")
@@ -251,10 +275,10 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let scale = min((area.width - 96) / Double(v.width), (area.height - 128) / Double(v.height), 1.0)
         guard scale > 0 else { return }
-        let width = max(345, Int((Double(v.width) * scale).rounded()))
-        let height = max(291, Int((Double(v.height) * scale).rounded()))
+        let width = max(Int(Self.minimumCanvas.width), Int((Double(v.width) * scale).rounded()))
+        let height = max(Int(Self.minimumCanvas.height), Int((Double(v.height) * scale).rounded()))
         let old = win.frame
-        win.setContentSize(NSSize(width: width, height: height + 40))
+        win.setContentSize(NSSize(width: width, height: height + Self.toolbarHeight))
         let f = win.frame
         let x = max(area.minX, min(area.maxX - f.width, old.midX - f.width / 2))
         let y = max(area.minY, min(area.maxY - f.height, old.midY - f.height / 2))
@@ -267,20 +291,29 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func tick() {
         if closing { return }
         loops += 1
-        canvas.meter.sample()
+        #if ND_TESTING
+            canvas.meter.sample()
+        #endif
         canvas.restoreVisibility()
-        if changing && requestedAt > 0 && clockNow() - requestedAt > 2 && !active { showStatus("等待画面") }
+        if changing && !active && frameWait.timedOut(now: clockNow()) {
+            showStatus("等待画面")
+            if lab || supervised { writeReport(["frame_timeout": true]) }
+        }
         guard loops % 3 == 0 else { return }
         if canvas.live {
             let v = canvas.viewport
-            let fps = canvas.meter.summary()["current_fps"] as? Int ?? 0
-            info.stringValue = "\(v.width) × \(v.height)   ·   " + (fps == 0 ? "静止" : "\(fps) fps")
+            #if ND_TESTING
+                let fps = canvas.meter.summary()["current_fps"] as? Int ?? 0
+                info.stringValue = "\(v.width) × \(v.height)   ·   " + (fps == 0 ? "静止" : "\(fps) fps")
+            #else
+                info.stringValue = "\(v.width) × \(v.height)"
+            #endif
         } else {
             info.stringValue = "AppKit  ·  Metal"
         }
     }
     func onFrame() {
-        guard !closing, let s = session else { return }
+        guard !closing, !opening, let s = session else { return }
         let st = nd_stats(s)
         if st.state == 4 {
             active = false
@@ -292,11 +325,11 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !changing && !active { return }
         canvas.receive(s)
         if canvas.live && canvas.viewport.epoch == st.epoch && st.state == 2 {
+            frameWait.cancel()
             active = true
             lastRx = clockNow()
             if st.hint == 1 { confirmOrientation(st.epoch, st.geometry) }
             if changing {
-                inputEpoch = st.epoch
                 changing = false
                 firstAfterConnect = 1000 * (lastRx - requestedAt)
                 showStatus(canvas.isEditing ? "文字输入" : "已连接")
@@ -314,6 +347,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         } else if st.state == 3 {
             active = false
+            frameWait.cancel()
             showStatus("屏幕不活动")
             changing = true
             requestedAt = clockNow()
@@ -328,42 +362,60 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 own.checkingAngle = false
                 return
             }
-            let address = UInt(bitPattern: ptr)
-            own.input.async { [weak own] in
+            let handle = SessionHandle(ptr)
+            own.control.async { [weak own] in
                 let verified =
-                    nd_verify_orientation(UnsafeMutableRawPointer(bitPattern: address), epoch, geometry) == 1
+                    nd_verify_orientation(handle.raw, epoch, geometry) == 1
                 DispatchQueue.main.async { [weak own] in
                     guard let a = own else { return }
                     a.checkingAngle = false
                     guard verified, !a.closing, a.active, !a.changing, let ref = a.session else { return }
                     let st = nd_stats(ref)
                     guard st.state == 2, st.epoch == epoch, st.geometry == geometry else { return }
-                    a.angleRefreshes += 1
+                    #if ND_TESTING
+                        a.angleRefreshes += 1
+                    #endif
                     a.reconnect()
                 }
             }
         }
     }
+    // Main enqueues lifecycle barriers only after disabling input. The fast
+    // queue first drains releases, then the control queue drains long RPCs.
+    private func afterInput<T: Sendable>(
+        _ operation: @escaping @Sendable () -> T,
+        then completion: @escaping @MainActor @Sendable (T) -> Void
+    ) {
+        input.async { [control] in
+            control.async {
+                let result = operation()
+                DispatchQueue.main.async { completion(result) }
+            }
+        }
+    }
     @objc func reconnect() {
-        guard let ptr = session, !closing, !changing else { return }
+        guard let ptr = session, !closing, !opening else { return }
         canvas.releaseAll()
         active = false
         canvas.reset()
         changing = true
         requestedAt = clockNow()
         showStatus("正在连接")
-        let p = UInt(bitPattern: ptr)
-        input.async { [weak self] in
-            let code = nd_start(UnsafeMutableRawPointer(bitPattern: p))
-            DispatchQueue.main.async {
-                guard let owner = self, !owner.closing else { return }
-                if code != 0 {
-                    owner.changing = false
-                    owner.showStatus("认证或连接失败")
-                    if owner.lab && owner.firstConnect { writeReport(["connect_error": code]) }
-                } else {
-                    owner.onFrame()
-                }
+        frameWait.cancel()
+        opening = true
+        let handle = SessionHandle(ptr)
+        afterInput {
+            nd_start(handle.raw)
+        } then: { [weak self] code in
+            guard let owner = self, !owner.closing else { return }
+            owner.opening = false
+            if code != 0 {
+                owner.changing = false
+                owner.showStatus("认证或连接失败")
+                if (owner.lab || owner.supervised) && owner.firstConnect { writeReport(["connect_error": code]) }
+            } else {
+                owner.frameWait.start(now: clockNow())
+                owner.onFrame()
             }
         }
     }
@@ -373,25 +425,34 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             canvas.releaseAll()
             active = false
             changing = false
-            input.sync { nd_stop(ptr) }
+            let handle = SessionHandle(ptr)
+            afterInput {
+                nd_stop(handle.raw)
+            } then: { _ in
+            }
             canvas.reset()
             showStatus("已断开")
         }
     #endif
     func ordered(_ task: @escaping (UnsafeMutableRawPointer) -> Int32, _ text: Bool = false) {
         guard !closing, let ptr = session else { return }
-        let p = UInt(bitPattern: ptr)
-        input.async { [weak self] in
-            guard let q = UnsafeMutableRawPointer(bitPattern: p) else { return }
-            let rc = task(q)
+        let handle = SessionHandle(ptr)
+        (text ? control : input).async { [weak self] in
+            let rc = task(handle.raw)
             DispatchQueue.main.async { [weak self] in
-                guard let own = self else { return }
-                if text { own.commitResult = Int(rc) }
-                own.events += 1
+                guard let own = self, !own.closing else { return }
+                #if ND_TESTING
+                    if text { own.commitResult = Int(rc) }
+                    own.events += 1
+                    if rc != 0 {
+                        own.errorCode = Int(rc)
+                        own.failures += 1
+                    }
+                #endif
                 if rc != 0 {
-                    own.errorCode = Int(rc)
-                    own.failures += 1
-                    own.showStatus(text ? "文字未提交" : "输入暂停")
+                    own.dot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+                    own.label.stringValue = text ? "文字未提交" : "输入暂停"
+                    // Keep the session usable for releases.
                 }
             }
         }
@@ -403,13 +464,15 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ordered({ nd_key($0, Int32(code), down ? 1 : 0, epoch) })
     }
     func commitText(_ text: String, _ epoch: UInt64) {
-        commitResult = -1
+        #if ND_TESTING
+            commitResult = -1
+        #endif
         ordered({ ptr in text.withCString { nd_commit(ptr, $0, epoch) } }, true)
     }
     func tapKey(_ key: Int) {
         guard active else { return }
-        sendKey(key, true, inputEpoch)
-        sendKey(key, false, inputEpoch)
+        sendKey(key, true, canvas.viewport.epoch)
+        sendKey(key, false, canvas.viewport.epoch)
     }
     @objc func goBack() { tapKey(158) }
     @objc func home() { tapKey(102) }
@@ -434,29 +497,35 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // An accessory window may temporarily leave the window list while hidden.
     // Only windowWillClose should shut down the local session.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ notification: Notification) { clean() }
-    func clean() {
-        if closing { return }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if terminated { return .terminateNow }
+        awaitingReply = true
+        finish()
+        return .terminateLater
+    }
+    func finish() {
+        guard !closing else { return }
         canvas.releaseAll()
         closing = true
         active = false
         timer?.invalidate()
         wake.cancel()
-        if let s = session {
-            input.sync { nd_close(s) }
-            session = nil
+        win?.orderOut(nil)
+        let handle = session.map(SessionHandle.init)
+        session = nil
+        afterInput {
+            if let handle { nd_close(handle.raw) }
+        } then: { [self] _ in
+            terminated = true
+            if lab || supervised {
+                var result: DataRow = ["closed": true, "clean": true]
+                #if ND_TESTING
+                    result["presented"] = canvas.meter.summary()["presented"] ?? 0
+                    result["brew"] = nd_resources().brew
+                #endif
+                writeReport(result)
+            }
+            if awaitingReply { NSApp.reply(toApplicationShouldTerminate: true) } else { NSApp.terminate(nil) }
         }
-    }
-    func finish() {
-        if closing { return }
-        let feedback = canvas.meter.summary()
-        clean()
-        if lab || supervised {
-            writeReport([
-                "closed": true, "clean": session == nil, "presented": feedback["presented"] ?? 0,
-                "brew": nd_resources().brew,
-            ])
-        }
-        DispatchQueue.main.async { NSApp.terminate(nil) }
     }
 }

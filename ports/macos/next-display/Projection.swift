@@ -15,10 +15,14 @@ struct Projection {
     var width = 0, height = 0, rot = 0
     var epoch: UInt64 = 0, geometry: UInt64 = 0, seq: UInt32 = 0
     var box = Box()
+    // Oriented panel dimensions can differ from the downloaded raster.
+    var panelWidth = 0, panelHeight = 0
     // N11 rotation enum -> clockwise degrees. The incoming RGBA image is top-first.
     var cw: Int { [0, 270, 180, 90][rot] }
     func place(_ px: Int, _ py: Int) -> (Int, Int, Int, Int)? {
         guard width > 0, height > 0, box.hit(px, py) else { return nil }
+        let width = panelWidth > 0 ? panelWidth : self.width
+        let height = panelHeight > 0 ? panelHeight : self.height
         // Sample backing-pixel centers, then invert rotation into the natural panel.
         let x = ((px - box.x) * 2 + 1) * width / (2 * box.w)
         let y = ((py - box.y) * 2 + 1) * height / (2 * box.h)

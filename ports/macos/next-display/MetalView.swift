@@ -6,7 +6,9 @@ import QuartzCore
 enum PreviewError: Error { case unavailable, readback }
 final class MetalCanvas: NSView {
     weak var owner: DisplayApp?
-    var meter = Meter()
+    #if ND_TESTING
+        var meter = Meter()
+    #endif
     var viewport = Projection()
     var live = false, isEditing = false
     var marked = NSMutableAttributedString(string: "")
@@ -14,8 +16,12 @@ final class MetalCanvas: NSView {
     var caretPos = NSPoint.zero
     var touchPoint: (Int, Int)?
     var keys = [UInt16: Int]()
-    var imeCommits = 0, imeCancel = 0, preedits = 0
-    var ignored = 0, pointEvents = 0
+    #if ND_TESTING
+        var imeCommits = 0, imeCancel = 0, preedits = 0
+    #endif
+    #if ND_TESTING
+        var ignored = 0, pointEvents = 0
+    #endif
     var activeSize = CGSize.zero
     var scaling = 1.0
     let surface = CAMetalLayer()
@@ -28,13 +34,18 @@ final class MetalCanvas: NSView {
     ]
     private var front = -1
     private var redraw = false, pendingVisible = false
-    var occluded = 0, retries = 0
+    #if ND_TESTING
+        var occluded = 0, retries = 0
+    #endif
     private var retryBudget = 0
     var visibleForPresentation: Bool {
         guard let host = window else { return false }
         return host.isVisible && !host.isMiniaturized && host.occlusionState.contains(.visible)
     }
-    var lastStamp: Int32 = -1
+    #if ND_TESTING
+        var lastStamp: Int32 = -1
+        private var failAllocation = false
+    #endif
     var standby: ((Bool) -> Void)?
     var cursorHint: ((String) -> Void)?
     override var isFlipped: Bool { true }
@@ -129,7 +140,7 @@ final class MetalCanvas: NSView {
         pool = [nil, nil, nil]
         viewport = Projection()
         standby?(true)
-        if old && window?.isVisible == true, let cmd = queue.makeCommandBuffer(),
+        if old && visibleForPresentation, let cmd = queue.makeCommandBuffer(),
             let dst = surface.nextDrawable()
         {
             let pass = MTLRenderPassDescriptor()
@@ -148,6 +159,9 @@ final class MetalCanvas: NSView {
     private func texture(_ w: Int, _ h: Int, _ format: MTLPixelFormat, _ usage: MTLTextureUsage)
         -> MTLTexture?
     {
+        #if ND_TESTING
+            if failAllocation { return nil }
+        #endif
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: format, width: w, height: h, mipmapped: false)
         desc.storageMode = .shared
@@ -181,7 +195,9 @@ final class MetalCanvas: NSView {
         guard let tex = pool[slot], let cmd = queue.makeCommandBuffer(), let out = surface.nextDrawable()
         else {
             fence.signal()
-            meter.late += 1
+            #if ND_TESTING
+                meter.late += 1
+            #endif
             return
         }
         let b = Box.fit(out.texture.width, out.texture.height, tex.width, tex.height)
@@ -190,50 +206,86 @@ final class MetalCanvas: NSView {
             return
         }
         let seq = viewport.seq
-        let stamp = lastStamp
         let epoch = viewport.epoch
-        let record = meter
+        #if ND_TESTING
+            let stamp = lastStamp
+            let record = meter
+        #endif
         if new {
             out.addPresentedHandler { [weak self] drawable in
                 let t = drawable.presentedTime
-                record.didPresent(t, seq, stamp, epoch)
+                #if ND_TESTING
+                    record.didPresent(t, seq, stamp, epoch)
+                #endif
                 // A transition out of occlusion can retire the first drawable
                 // without a presentation. Keep only the newest static frame.
-                if t <= 0 {
+                if !t.isFinite || t <= 0 {
                     DispatchQueue.main.async { [weak self] in
                         guard let s = self, s.live, s.front == slot, s.viewport.epoch == epoch,
                             s.viewport.seq == seq, s.retryBudget > 0
                         else { return }
                         s.retryBudget -= 1
-                        s.retries += 1
+                        #if ND_TESTING
+                            s.retries += 1
+                        #endif
                         s.pendingVisible = true
                     }
                 }
             }
-            record.submitted += 1
+            #if ND_TESTING
+                record.submitted += 1
+            #endif
         }
         cmd.addCompletedHandler { done in
-            if done.status == .error { record.failure() }
+            #if ND_TESTING
+                if done.status == .error { record.failure() }
+            #endif
             fence.signal()
         }
         cmd.present(out)
         cmd.commit()
     }
     #if ND_TESTING
+        // Force both early returns in the real upload path. No guest is attached.
+        func probeRejectedFrames() {
+            let previous = standby
+            standby = { _ in preconditionFailure("dropped frame changed standby") }
+            defer {
+                standby = previous
+                viewport = Projection()
+                live = false
+                touchPoint = nil
+            }
+            var f = NDFrame()
+            f.width = 1
+            f.height = 1
+            f.epoch = 1
+            f.geometry = 2
+            f.active = 1
+            var pixel: UInt32 = 0
+            withUnsafeBytes(of: &pixel) { bytes in
+                f.bytes = bytes.bindMemory(to: UInt8.self).baseAddress
+                for fence in fences { precondition(fence.wait(timeout: .now()) == .success) }
+                upload(f)
+                for fence in fences { fence.signal() }
+                precondition(!live && viewport.epoch == 0 && front == -1)
+                live = true
+                viewport = Projection(width: 2, height: 2, epoch: 1, geometry: 1)
+                touchPoint = (1, 1)
+                failAllocation = true
+                upload(f)
+                failAllocation = false
+                precondition(live && viewport.geometry == 1 && touchPoint != nil && front == -1)
+                for fence in fences {
+                    precondition(fence.wait(timeout: .now()) == .success)
+                    fence.signal()
+                }
+            }
+        }
+
         func drawProbe(_ serial: Int) {
             let w = 320
             let h = 180
-            viewport = Projection(width: w, height: h, rot: 0, epoch: 1, geometry: 1, seq: UInt32(serial))
-            position()
-            live = true
-            lastStamp = Int32(serial)
-            standby?(false)
-            let slot = serial % 3
-            guard fences[slot].wait(timeout: .now()) == .success else {
-                meter.late += 1
-                return
-            }
-            if pool[slot] == nil { pool[slot] = texture(w, h, .rgba8Unorm, .shaderRead) }
             var px = [UInt32](repeating: 0xff2c_2116, count: w * h)
             for y in 0..<h {
                 for x in 0..<w {
@@ -246,13 +298,18 @@ final class MetalCanvas: NSView {
                     }
                 }
             }
-            px.withUnsafeBytes {
-                pool[slot]?.replace(
-                    region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!,
-                    bytesPerRow: w * 4)
+            px.withUnsafeBytes { bytes in
+                var f = NDFrame()
+                f.width = UInt32(w)
+                f.height = UInt32(h)
+                f.epoch = 1
+                f.geometry = 1
+                f.active = 1
+                f.seq = UInt32(serial)
+                f.stamp = Int32(serial)
+                f.bytes = bytes.bindMemory(to: UInt8.self).baseAddress
+                upload(f)
             }
-            front = slot
-            draw(slot, new: true)
         }
     #endif
     func restoreVisibility() {
@@ -270,6 +327,9 @@ final class MetalCanvas: NSView {
         var f = NDFrame()
         guard nd_take(session, &f) == 1 else { return }
         defer { nd_release(&f) }
+        upload(f)
+    }
+    private func upload(_ f: NDFrame) {
         guard f.active == 1, let data = f.bytes, f.rotation < 4 else {
             reset()
             return
@@ -277,14 +337,6 @@ final class MetalCanvas: NSView {
         guard f.epoch >= viewport.epoch else { return }
         let w = Int(f.width)
         let h = Int(f.height)
-        if !live || viewport.epoch != f.epoch || viewport.geometry != f.geometry {
-            if live { releaseAll() }
-            viewport = Projection(
-                width: w, height: h, rot: Int(f.rotation), epoch: f.epoch, geometry: f.geometry, seq: f.seq)
-            position()
-            live = true
-            standby?(false)
-        }
         var at = -1
         for i in 1...3 {
             let k = (front + i) % 3
@@ -294,24 +346,38 @@ final class MetalCanvas: NSView {
             }
         }
         if at < 0 {
-            meter.late += 1
+            #if ND_TESTING
+                meter.late += 1
+            #endif
             return
         }
-        if pool[at]?.width != w || pool[at]?.height != h {
-            pool[at] = texture(w, h, .rgba8Unorm, .shaderRead)
-        }
-        guard let tex = pool[at] else {
+        let reusable = pool[at]?.width == w && pool[at]?.height == h
+        guard let tex = reusable ? pool[at] : texture(w, h, .rgba8Unorm, .shaderRead) else {
             fences[at].signal()
             return
         }
         tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: data, bytesPerRow: w * 4)
+        pool[at] = tex
+        if !live || viewport.epoch != f.epoch || viewport.geometry != f.geometry {
+            if live { releaseAll() }
+            viewport = Projection(
+                width: w, height: h, rot: Int(f.rotation), epoch: f.epoch, geometry: f.geometry, seq: f.seq,
+                panelWidth: Int(f.panelWidth), panelHeight: Int(f.panelHeight))
+            position()
+            live = true
+            standby?(false)
+        }
         viewport.seq = f.seq
-        lastStamp = f.stamp
+        #if ND_TESTING
+            lastStamp = f.stamp
+        #endif
         front = at
         retryBudget = 3
         if !visibleForPresentation {
             pendingVisible = true
-            occluded += 1
+            #if ND_TESTING
+                occluded += 1
+            #endif
             fences[at].signal()
             return
         }
@@ -323,9 +389,8 @@ final class MetalCanvas: NSView {
             guard live, front >= 0, let tex = pool[front], scale == 1 || scale == 2 else {
                 throw PreviewError.readback
             }
-            let portrait = viewport.width < viewport.height
-            let width = (portrait ? 489 : 871) * scale
-            let height = (portrait ? 817 : 507) * scale
+            let width = viewport.fixtureSize.0 * scale
+            let height = viewport.fixtureSize.1 * scale
             let rect = Box.fit(width, height, tex.width, tex.height)
             guard let target = texture(width, height, .bgra8Unorm, .renderTarget),
                 let cmd = queue.makeCommandBuffer(), encode(cmd, tex, target, rect)

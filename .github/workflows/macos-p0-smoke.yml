@@ -67,6 +67,10 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Check NextDisplay input and replay the window contract
+        working-directory: modavd
+        run: python3 -B -I -m unittest discover -s tests/macos -p 'test_next_display.py'
+
       - name: Read the Manager toolchain
         id: go
         run: |

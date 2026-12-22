@@ -1,7 +1,7 @@
 import AppKit
 
 extension MetalCanvas: NSTextInputClient {
-    static var keysByCode: [UInt16: Int] {
+    static let keysByCode: [UInt16: Int] =
         [
             0: 30, 1: 31, 2: 32, 3: 33, 4: 35, 5: 34, 6: 44, 7: 45, 8: 46, 9: 47, 11: 48, 12: 16, 13: 17,
             14: 18, 15: 19,
@@ -14,7 +14,6 @@ extension MetalCanvas: NSTextInputClient {
             61: 100, 62: 97, 76: 28, 115: 102, 116: 104, 117: 111, 119: 107, 121: 109, 123: 105, 124: 106,
             125: 108, 126: 103,
         ]
-    }
     func mouse(_ e: NSEvent, action: Int) {
         let local = convert(e.locationInWindow, from: nil)
         let p = convertToBacking(local)
@@ -26,11 +25,15 @@ extension MetalCanvas: NSTextInputClient {
         if action == 0 && touchPoint != nil { releaseTouch() }
         if action != 0 && touchPoint == nil { return }
         guard let p = g.place(x, y) else {
-            ignored += 1
+            #if ND_TESTING
+                ignored += 1
+            #endif
             if action != 0 { releaseTouch() }
             return
         }
-        pointEvents += 1
+        #if ND_TESTING
+            pointEvents += 1
+        #endif
         owner?.sendTouch(p.0, p.1, action == 2 ? 0 : 512, g)
         touchPoint = action == 2 ? nil : (p.0, p.1)
     }
@@ -52,17 +55,7 @@ extension MetalCanvas: NSTextInputClient {
         }
     }
     func press(_ e: NSEvent) {
-        if e.modifierFlags.contains(.command) {
-            if e.charactersIgnoringModifiers == "i" {
-                owner?.toggleEdit()
-                return
-            }
-            if e.charactersIgnoringModifiers == "r" {
-                owner?.reconnect()
-                return
-            }
-            return
-        }
+        if e.modifierFlags.contains(.command) { return }
         guard live, owner?.active == true else { return }
         if isEditing {
             interpretKeyEvents([e])
@@ -75,13 +68,7 @@ extension MetalCanvas: NSTextInputClient {
     }
     func modifiers(_ e: NSEvent) {
         guard live, owner?.active == true, !isEditing, let code = Self.keysByCode[e.keyCode] else { return }
-        let down: Bool
-        switch e.keyCode {
-        case 56, 60: down = e.modifierFlags.contains(.shift)
-        case 58, 61: down = e.modifierFlags.contains(.option)
-        case 59, 62: down = e.modifierFlags.contains(.control)
-        default: return
-        }
+        guard let down = modifierDown(e.keyCode, e.modifierFlags, held: keys[e.keyCode] != nil) else { return }
         if down && keys[e.keyCode] == nil {
             keys[e.keyCode] = code
             owner?.sendKey(code, true, viewport.epoch)
@@ -104,7 +91,9 @@ extension MetalCanvas: NSTextInputClient {
         marked.setAttributedString(a)
         let p = r.location == NSNotFound ? a.length : min(r.location, a.length)
         selection = NSRange(location: p, length: min(r.length, a.length - p))
-        preedits += 1
+        #if ND_TESTING
+            preedits += 1
+        #endif
         cursorHint?(marked.string)
         inputContext?.invalidateCharacterCoordinates()
     }
@@ -137,15 +126,20 @@ extension MetalCanvas: NSTextInputClient {
         clearMarked()
         guard isEditing, live, owner?.active == true, !t.isEmpty, !t.utf8.contains(0), t.utf8.count <= 1024
         else { return }
-        imeCommits += 1
+        #if ND_TESTING
+            imeCommits += 1
+        #endif
         owner?.commitText(t, viewport.epoch)
     }
     func selectorCommand(_ sel: Selector) {
         switch NSStringFromSelector(sel) {
         case "cancelOperation:":
             if hasMarkedText() {
-                imeCancel += 1
+                #if ND_TESTING
+                    imeCancel += 1
+                #endif
                 clearMarked()
+                inputContext?.discardMarkedText()
             } else {
                 owner?.tapKey(158)
             }

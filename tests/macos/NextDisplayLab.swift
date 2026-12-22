@@ -2,6 +2,10 @@ import AppKit
 import Foundation
 import QuartzCore
 
+extension Projection {
+    var fixtureSize: (Int, Int) { width > height ? (871, 507) : (489, 817) }
+}
+
 // Local validation driver. Accept a fixed vocabulary on the inherited pipe, never a network port.
 extension DisplayApp {
     func summary() -> DataRow {
@@ -42,7 +46,29 @@ extension DisplayApp {
         }
         return s
     }
+    // No session exists during --probe. Exercise the actual NSResponder path
+    // without injecting keys into any guest or synthesizing system input.
+    func probeModifiers() -> Int {
+        precondition(session == nil && !active && !canvas.live && canvas.keys.isEmpty)
+        active = true
+        canvas.live = true
+        defer {
+            active = false
+            canvas.live = false
+        }
+        return checkModifierEvents { key, flags in
+            let event = NSEvent.keyEvent(
+                with: .flagsChanged, location: .zero, modifierFlags: flags, timestamp: clockNow(),
+                windowNumber: win.windowNumber, context: nil, characters: "",
+                charactersIgnoringModifiers: "", isARepeat: false, keyCode: key)!
+            canvas.flagsChanged(with: event)
+            return Set(canvas.keys.keys)
+        }
+    }
+
     func runProbe() {
+        let modifiers = probeModifiers()
+        canvas.probeRejectedFrames()
         canvas.meter.begin(NDStats())
         var n = 0
         _ = Timer.scheduledTimer(withTimeInterval: 1.0 / 50.0, repeats: true) { [self] t in
@@ -53,7 +79,7 @@ extension DisplayApp {
             }
             t.invalidate()
             canvas.meter.end(NDStats()) { [self] stats in
-                writeReport(["probe": summary(), "sample": stats])
+                writeReport(["probe": summary(), "sample": stats, "modifier_events": modifiers])
                 finish()
             }
         }
@@ -108,10 +134,11 @@ extension DisplayApp {
         case "layout":
             out = [
                 "valid": win.contentView?.hasAmbiguousLayout == false && !canvas.hasAmbiguousLayout
-                    && !stack.hasAmbiguousLayout, "buttons": stack.arrangedSubviews.count, "bar_height": 40,
+                    && !stack.hasAmbiguousLayout, "buttons": stack.arrangedSubviews.count,
+                "bar_height": Self.toolbarHeight,
             ]
         case "resize" where p.count == 2 && (320...2048).contains(p[0]) && (270...1600).contains(p[1]):
-            win.setContentSize(NSSize(width: p[0], height: p[1] + 40))
+            win.setContentSize(NSSize(width: p[0], height: p[1] + Self.toolbarHeight))
             win.center()
             win.contentView?.layoutSubtreeIfNeeded()
             canvas.resizeSurface()
@@ -170,8 +197,7 @@ extension DisplayApp {
                     return
                 }
                 let scale = p[2]
-                let w = v.width > v.height ? 871 : 489
-                let h = v.width > v.height ? 507 : 817
+                let (w, h) = v.fixtureSize
                 g.box = Box.fit(w * scale, h * scale, v.width, v.height)
             }
             let b = g.box

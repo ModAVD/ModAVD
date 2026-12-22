@@ -1,4 +1,5 @@
 #include "Bridge.h"
+#include "FrameRules.h"
 #include "emulator_controller.grpc.pb.h"
 #include <algorithm>
 #include <cerrno>
@@ -24,8 +25,7 @@ struct Point {
 };
 
 bool validFrame(uint32_t w, uint32_t h, size_t bytes) {
-    return w > 0 && h > 0 && w <= 1920 && h <= 1920 && uint64_t(w) * h <= 2073600 &&
-           uint64_t(w) * h * 4 == bytes;
+    return nd_decide(1, 1, -1, 0, 1, w, h, bytes) == ND_ACCEPT;
 }
 
 #ifdef ND_TESTING
@@ -51,7 +51,6 @@ struct Pixels {
         return stamp;
     }
 };
-#endif
 
 inline double cpuS() {
     struct rusage r{};
@@ -59,6 +58,8 @@ inline double cpuS() {
         return -1;
     return r.ru_utime.tv_sec + r.ru_stime.tv_sec + (r.ru_utime.tv_usec + r.ru_stime.tv_usec) * 1e-6;
 }
+
+#endif
 
 static void wipe(std::string &s) {
     volatile char *q = s.data();
@@ -128,6 +129,7 @@ class Client final {
         return int(stub->sendTouch(&x, req, &resp).error_code());
     }
 
+#ifdef ND_EXPERIMENTAL_CLIPBOARD
     grpc::Status pasteText(const string &text) {
         grpc::ClientContext x;
         setup(x, 2);
@@ -148,6 +150,7 @@ class Client final {
         wipe(*data.mutable_text());
         return result;
     }
+#endif
     int typeAscii(const string &text) {
         grpc::ClientContext x;
         setup(x, 2);
@@ -156,13 +159,29 @@ class Client final {
         req.set_text(text);
         return (int)stub->sendKey(&x, req, &resp).error_code();
     }
-    std::unique_ptr<grpc::ClientReader<ec::Image>> frames(grpc::ClientContext *ctx) {
+    // Only negotiate downscaling when the primary panel is known. Some
+    // builds disable multi-display, in which case request native pixels.
+    Point panel() {
+        grpc::ClientContext x;
+        setup(x, 1);
+        Empty req;
+        ec::DisplayConfigurations config;
+        if (stub->getDisplayConfigurations(&x, req, &config).ok()) {
+            for (const auto &d : config.displays()) {
+                if (!d.display() && ((d.width() == 1080 && d.height() == 2400) ||
+                                     (d.width() == 2400 && d.height() == 1080)))
+                    return {int(d.width()), int(d.height())};
+            }
+        }
+        return {};
+    }
+    std::unique_ptr<grpc::ClientReader<ec::Image>> frames(grpc::ClientContext *ctx, Point panel) {
         ctx->AddMetadata("authorization", header);
         ec::ImageFormat req;
         req.set_format(ec::ImageFormat::RGBA8888);
         req.set_display(0);
-        req.set_width(0);
-        req.set_height(0);
+        req.set_width(panel.x ? 1920 : 0);
+        req.set_height(panel.y ? 1920 : 0);
         req.mutable_transport()->set_channel(ec::ImageTransport::TRANSPORT_CHANNEL_UNSPECIFIED);
         return stub->streamScreenshot(ctx, req);
     }
@@ -170,10 +189,13 @@ class Client final {
 struct Frame {
     ec::Image image;
     uint64_t epoch = 0, geo = 0;
+    uint32_t panelWidth = 0, panelHeight = 0;
+#ifdef ND_TESTING
     int stamp = -1;
+#endif
     bool active = false;
 };
-// The serial input queue owns lifecycle and control RPCs. The stream reader
+// Lifecycle operations drain both input and control queues. The stream reader
 // publishes one replaceable frame under lock. The callback only signals a
 // dispatch source and must never call back into the session synchronously.
 struct Session {
@@ -187,6 +209,7 @@ struct Session {
     std::unique_ptr<grpc::ClientContext> stream;
     std::thread thread;
     bool enabled = false;
+    Point panel{};
     int w = 0, h = 0, rot = -1;
     Session(int port, const string &secret, NDNotify cb, void *cookie)
         : port(port), ctrl({port, 1}, secret), display({port, 12}, secret), callback(cb),
@@ -196,9 +219,22 @@ struct Session {
         return enabled && stats.state == 2 && stats.epoch == epoch &&
                (!geometry || geometry == stats.geometry);
     }
+    bool acceptsTouch(Point p, int pressure, uint64_t epoch, uint64_t geometry) {
+        std::lock_guard<std::mutex> g(lock);
+        if (!enabled || stats.epoch != epoch)
+            return false;
+        // A release belongs to the old geometry, even after rotation or sleep.
+        if (!pressure)
+            return true;
+        if (stats.state != 2 || stats.geometry != geometry)
+            return false;
+        int naturalWidth = panel.x ? panel.x : (rot % 2 ? h : w);
+        int naturalHeight = panel.y ? panel.y : (rot % 2 ? w : h);
+        return p.x < naturalWidth && p.y < naturalHeight;
+    }
     void read(uint64_t epoch) {
         int64_t last = -1;
-        auto reader = display.frames(stream.get());
+        auto reader = display.frames(stream.get(), panel);
         std::unique_ptr<Frame> f(new Frame);
         while (reader->Read(&f->image)) {
             auto &p = f->image;
@@ -206,33 +242,42 @@ struct Session {
             uint32_t width = fmt.width(), height = fmt.height(), angle = fmt.rotation().rotation();
             auto &bytes = p.image();
             {
-                std::lock_guard<std::mutex> g(lock);
+                std::unique_lock<std::mutex> g(lock);
                 if (epoch != stats.epoch || !enabled)
                     break;
                 ++stats.received;
-                bool line = fmt.display() == 0 && fmt.format() == ec::ImageFormat::RGBA8888 &&
-                            fmt.transport().channel() ==
-                                ec::ImageTransport::TRANSPORT_CHANNEL_UNSPECIFIED &&
-                            angle <= 3;
-                bool inactive = width == 0 && height == 0 && bytes.empty();
-                if (!line || (!inactive && !validFrame(width, height, bytes.size()))) {
+                bool line =
+                    fmt.display() == 0 && fmt.format() == ec::ImageFormat::RGBA8888 &&
+                    fmt.transport().channel() == ec::ImageTransport::TRANSPORT_CHANNEL_UNSPECIFIED &&
+                    angle <= 3;
+                auto decision =
+                    nd_decide(epoch, stats.epoch, last, p.seq(), line, width, height, bytes.size());
+                if (decision == ND_INVALID || decision == ND_STALE) {
                     ++stats.invalid;
                     continue;
                 }
-                if (!inactive) {
-                    stats.latest_seq = p.seq();
-                    stats.latest_rot = angle;
-                    if (int64_t(p.seq()) <= last) {
+                if (decision != ND_INACTIVE) {
+                    if (decision == ND_OLD || decision == ND_DUPLICATE) {
                         ++stats.duplicates;
                         // Never display a repeated sequence. An independent subscription
                         // can confirm the panel when N11 sends a sensor-only notification.
                         if (int64_t(p.seq()) == last && stats.state == 2 &&
                             (int(angle) != rot || int(width) != w || int(height) != h)) {
                             stats.hint = 1;
+                            g.unlock();
                             callback(cookie);
                         }
                         continue;
                     }
+                    f->panelWidth = angle % 2 ? panel.y : panel.x;
+                    f->panelHeight = angle % 2 ? panel.x : panel.y;
+                    if (panel.x &&
+                        uint64_t(width) * f->panelHeight != uint64_t(height) * f->panelWidth) {
+                        ++stats.invalid;
+                        continue;
+                    }
+                    stats.latest_seq = p.seq();
+                    stats.latest_rot = angle;
                     stats.hint = 0;
                     if (last < 0)
                         stats.first_seq = p.seq();
@@ -294,7 +339,7 @@ struct Session {
         }
         grpc::ClientContext ctx;
         ctx.set_deadline(std::chrono::system_clock::now() + milliseconds(800));
-        auto check = display.frames(&ctx);
+        auto check = display.frames(&ctx, panel);
         ec::Image image;
         bool ok = check->Read(&image);
         ctx.TryCancel();
@@ -347,6 +392,7 @@ struct Session {
             stats.reason = 51;
             return 51;
         }
+        panel = ctrl.panel();
         stream = std::make_unique<grpc::ClientContext>();
         uint64_t epoch = 0;
         {
@@ -368,7 +414,8 @@ struct Session {
 };
 static bool lineFrom(int fd, std::string &s, size_t max) {
     char c;
-    while (s.size() <= max) {
+    s.reserve(max);
+    for (;;) {
         ssize_t n = ::read(fd, &c, 1);
         if (n < 0 && errno == EINTR)
             continue;
@@ -376,18 +423,18 @@ static bool lineFrom(int fd, std::string &s, size_t max) {
             return false;
         if (c == '\n')
             return !s.empty();
-        if (c < '!' || c > '~')
+        if (s.size() == max || c < '!' || c > '~')
             return false;
         s.push_back(c);
     }
-    return false;
 }
 } // namespace
 
 extern "C" void *nd_open(int fd, NDNotify fn, void *opaque) {
     struct stat mode{};
-    if (!fn || fd < 0 || fstat(fd, &mode) != 0 || !S_ISFIFO(mode.st_mode) ||
-        fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
+    int flags = fcntl(fd, F_GETFD);
+    if (!fn || fd < 0 || fstat(fd, &mode) != 0 || !S_ISFIFO(mode.st_mode) || flags < 0 ||
+        fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0)
         return nullptr;
     std::string port, auth;
     Session *s = nullptr;
@@ -430,7 +477,11 @@ extern "C" int nd_take(void *c, NDFrame *dst) {
             p.seq(),
             f->epoch,
             f->geo,
+            f->panelWidth,
+            f->panelHeight,
+#ifdef ND_TESTING
             f->stamp,
+#endif
             f->active ? 1 : 0};
     f.release();
     return 1;
@@ -450,16 +501,11 @@ extern "C" NDStats nd_stats(void *c) {
 }
 extern "C" int nd_touch(void *c, int32_t x, int32_t y, int32_t pressure, uint64_t epoch,
                         uint64_t geo) {
-    if (!c || x < 0 || x >= 1920 || y < 0 || y >= 1920 || pressure < 0 || pressure > 1024)
+    if (!c || x < 0 || x >= 2400 || y < 0 || y >= 2400 || pressure < 0 || pressure > 1024)
         return -1;
     auto &s = *(Session *)c;
-    if (pressure > 0 && !s.safe(epoch, geo))
+    if (!s.acceptsTouch({x, y}, pressure, epoch, geo))
         return -2;
-    if (!pressure) {
-        std::lock_guard<std::mutex> g(s.lock);
-        if (!s.enabled || epoch != s.stats.epoch)
-            return -2;
-    }
     return s.ctrl.touch({x, y}, pressure);
 }
 extern "C" int nd_key(void *c, int32_t code, int32_t down, uint64_t epoch) {
@@ -480,11 +526,18 @@ extern "C" int nd_commit(void *c, const char *utf8, uint64_t epoch) {
     if (!s.safe(epoch))
         return -2;
     string text(utf8);
-    if (std::all_of(text.begin(), text.end(),
-                    [](unsigned char x) { return x >= 32 && x <= 126; })) {
+    if (std::all_of(text.begin(), text.end(), [](unsigned char x) { return x >= 32 && x <= 126; })) {
         int rc = s.ctrl.typeAscii(text);
         wipe(text);
         return rc;
+    }
+#ifndef ND_EXPERIMENTAL_CLIPBOARD
+    wipe(text);
+    return 76;
+#else
+    if (std::any_of(text.begin(), text.end(), [](unsigned char c) { return c < 32 || c == 127; })) {
+        wipe(text);
+        return 76;
     }
     // Refuse a visibly nonempty guest clipboard. Never access the host pasteboard.
     if (s.ctrl.readText("") != 0) {
@@ -511,7 +564,9 @@ extern "C" int nd_commit(void *c, const char *utf8, uint64_t epoch) {
         rc = 75;
     wipe(text);
     return rc;
+#endif
 }
+#ifdef ND_TESTING
 extern "C" NDResources nd_resources() {
     task_vm_info_data_t vm{};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -527,3 +582,4 @@ extern "C" NDResources nd_resources() {
     }
     return {cpuS(), vm.resident_size, vm.phys_footprint, brew};
 }
+#endif

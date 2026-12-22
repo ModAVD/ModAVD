@@ -6,11 +6,13 @@ import QuartzCore
 typealias DataRow = [String: Any]
 func clockNow() -> Double { CACurrentMediaTime() }
 func round3(_ x: Double) -> Double { (x * 1000).rounded() / 1000 }
+#if ND_TESTING
 func percentile(_ values: [Double], _ p: Double) -> Double {
     let v = values.sorted()
     if v.isEmpty { return -1 }
     return v[max(0, min(v.count - 1, Int(ceil(Double(v.count) * p)) - 1))]
 }
+#endif
 func writeReport(_ r: DataRow) {
     guard let d = try? JSONSerialization.data(withJSONObject: r, options: [.sortedKeys]) else { return }
     var line = d
@@ -26,6 +28,7 @@ func writeReport(_ r: DataRow) {
         }
     }
 }
+#if ND_TESTING
 struct Mark {
     var time: Double
     var seq: UInt32
@@ -145,8 +148,8 @@ final class Meter: @unchecked Sendable {
                 "seconds": round3(s), "cpu_pct": round3(cpu),
                 "peak_rss_mib": round3(Double(peakRSS) / 1_048_576),
                 "peak_phys_mib": round3(Double(mem) / 1_048_576), "memory_samples": samplesM + 1,
-                "presented": times.count, "unique": unique.count, "fps": round3(Double(unique.count) / s),
-                "all_presented_fps": round3(Double(times.count) / s),
+                "presented": times.count, "unique": unique.count, "fps": s > 0 ? round3(Double(unique.count) / s) : 0,
+                "all_presented_fps": s > 0 ? round3(Double(times.count) / s) : 0,
                 "first_ms": round3(((unique.first?.time ?? start) - start) * 1000),
                 "last_ms": round3(((unique.last?.time ?? start) - start) * 1000),
                 "interval_count": dt.count, "over_25ms": dt.filter { $0 > 25.0 }.count,
@@ -169,3 +172,4 @@ final class Meter: @unchecked Sendable {
         }
     }
 }
+#endif

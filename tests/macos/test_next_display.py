@@ -1,5 +1,7 @@
-"""Test the actual Swift viewport math without a guest, display or gRPC SDK."""
+"""Check the native window without a guest, graphical session or gRPC SDK."""
 
+import hashlib
+import json
 import shutil
 import subprocess
 import sys
@@ -12,8 +14,62 @@ HERE = Path(__file__).resolve().parent
 DISPLAY = HERE.parents[1] / "ports" / "macos" / "next-display"
 
 
+CONTRACT = HERE.parent / "contracts" / "window" / "v1"
+
+
+class WindowManifestTests(unittest.TestCase):
+    def test_pins(self):
+        manifest = json.loads((CONTRACT / "manifest.json").read_bytes())
+        self.assertEqual(manifest["fixture"], "replay.json")
+        data = (CONTRACT / manifest["fixture"]).read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(), manifest["fixture_sha256"])
+        fixture = json.loads(data)
+        for key in ("window_protocol", "engine_build"):
+            self.assertEqual(manifest[key], fixture[key])
+        self.assertEqual(len(fixture["events"]), 31)
+        self.assertIn(manifest["proto_sha256"], (DISPLAY / "Offline.cmake").read_text())
+        self.assertIn(
+            f'verify(controller.pb {manifest["descriptor_sha256"]})',
+            (DISPLAY / "VerifyGenerated.cmake").read_text(),
+        )
+
+
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "requires macOS CLT")
 class NextDisplayTests(unittest.TestCase):
+    def test_window_contract(self):
+        with tempfile.TemporaryDirectory() as work:
+            executable = Path(work) / "replay"
+            subprocess.run(
+                [
+                    "xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "5",
+                    "-import-objc-header", DISPLAY / "FrameRules.h",
+                    DISPLAY / "Projection.swift", DISPLAY / "Modifiers.swift", DISPLAY / "FrameWait.swift",
+                    HERE / "testdata" / "NextDisplayModifiers.swift",
+                    HERE / "testdata" / "NextDisplayReplay.swift",
+                    "-o", executable,
+                ],
+                check=True,
+            )
+            counts = subprocess.check_output([executable, CONTRACT / "replay.json"], text=True)
+            self.assertEqual(list(map(int, counts.split())), [31, 1, 48])
+
+    def test_default_and_probe_interfaces(self):
+        for testing in (False, True):
+            with self.subTest(testing=testing):
+                files = sorted(DISPLAY.glob("*.swift"))
+                if testing:
+                    files.extend([HERE / "NextDisplayLab.swift", HERE / "testdata" / "NextDisplayModifiers.swift"])
+                subprocess.run(
+                    [
+                        "xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "5",
+                        "-target", "arm64-apple-macos13.0", "-parse-as-library", "-typecheck",
+                        "-import-objc-header", DISPLAY / "Bridge.h",
+                        *(["-D", "ND_TESTING", "-Xcc", "-DND_TESTING"] if testing else []),
+                        *files,
+                    ],
+                    check=True,
+                )
+
     def test_projection(self):
         with tempfile.TemporaryDirectory() as work:
             executable = Path(work) / "projection"
