@@ -1,8 +1,10 @@
 # Mac 首轮核对表与 Next 补丁清单
 
-2026-12-22 · R3 定稿（含实施补充） · [迁移路线](ModAVD-macOS-Next-Roadmap.md) · [目录与 CI 迁移表](ModAVD-macOS-Next-Layout.md) · 勾选项均待执行
+2026-12-22 · R3 定稿（含实施补充） · [迁移路线](ModAVD-macOS-Next-Roadmap.md) · [目录与 CI 迁移表](ModAVD-macOS-Next-Layout.md) · [N0a 实测](#n0a-无头冷启) · [N0b 实测](#n0b-显示与输入)
 
 **首日目标**　N0a 先验证 Apple Silicon 上由 Preview 启动 Android 17，确认实际使用 Next 和 HVF，以私有 ADB 打开系统设置，关机重开仍有数据。N0b 用独立探针验证带认证的画面与输入、吞吐和资源开销。无头通过就可以接 Manager，图形验证与之并行。此轮无需自编 Classic、购买证书或接入更新器。
+
+**2026-12-22 实机结论。** 两版 Preview 的无头主验通过。独立 C++ 探针验证了认证画面、输入和重连，原始帧吞吐达标。可以并行推进 N4 与 Manager 路线。全进程严格离线退出仍有例外，独立窗口、游戏和分发尚未验收。勾选仅表示本轮完成该项，未勾选项包括尚未覆盖的部分。
 
 ## A　输入清单
 
@@ -20,10 +22,10 @@
 ### A1　已经从上游包核实的事实
 
 - 两份 Preview 都声明 `Pkg.Path=emulators;<对应构建号>`，依赖普通 `emulator#36.6.11`。两种 37.0 镜像声明依赖普通 `emulator#37.2.11`。用 37.3.10 满足两者的版本下限，Preview 的 37.1.x 单独对比。不能用 37.1.12 和普通 SDK 的 37.2.11 直接比较来拒绝组合。
-- 两份 Preview 的 `emulator`、`bin/qemu-system-aarch64`、`lib/qemu/libgoldfish.dylib`、`lib/qemu/libgfxstream_backend.dylib` 的 Mach-O 头均为 ARM64。N12 的 QEMU 权限声明包含 `com.apple.security.hypervisor=true`。两包另有 `emulator-check`。目录内未见 Fishtank、Classic 的双 QEMU 布局或 `qemu-img`，普通 37.3.10 包内有 `qemu-img`。文件和声明只能证明存在，签名、动态链接、图形及实际 HVF 仍须在 Mac 验证。
+- 两份 Preview 的 `emulator`、`bin/qemu-system-aarch64`、`lib/qemu/libgoldfish.dylib`、`lib/qemu/libgfxstream_backend.dylib` 的 Mach-O 头均为 ARM64。N12 的 QEMU 权限声明包含 `com.apple.security.hypervisor=true`。两包另有 `emulator-check`。目录内未见 Fishtank、Classic 的双 QEMU 布局或 `qemu-img`，普通 37.3.10 包内有 `qemu-img`。两版在实机上均走本包 QEMU 11.0.2 与 HVF，加载 Goldfish、gfxstream 和 KosmicKrisp Vulkan 库。签名和运行归属分别见 A4、B2。
 - P37、G37 均含 `kernel-ranchu`、`ramdisk.img`、`system.img`、`vendor.img`、`encryptionkey.img`。`build.prop` 显示 SDK 37、Android 17 和 arm64-v8a。P37 的 build ID 为 `CE2A.260420.051.A2`，G37 为 `CE2A.260420.051.A3`。
-- **两种镜像的目录版本是 8，压缩包内的 `Pkg.Revision` 是 7。** [现行 MetadataMatches](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/root/components.go#L276-L292) 要求唯一 revision 和 `Version` 相等。为这两个包分开记录目录版本、包内版本、API 37.0、ExtensionLevel 22、标签、ABI、依赖、归档大小、可信摘要与来源。安装前先对完整归档做校验，并复核 SDK 工具安装后的实际元数据。仅为已复核的精确组合建测试，未知组合和重复属性仍拒绝。禁止改写 Google 文件或全局关闭严格检查。
-- 此处使用 HTTP 范围读取了 ZIP 文件表、选定文件和二进制头。没有对全部归档做完整下载、SHA-256 校验、Apple 签名验证或执行。接入正式下载器前需独立冻结完整摘要、许可摘要和所需文件清单。Preview 的许可标识为 `android-sdk-preview-license`，镜像为 `android-sdk-arm-dbt-license`。按原有流程由用户接受相应条款。
+- **两种镜像的目录版本是 8，压缩包内的 `Pkg.Revision` 是 7。** [现行 MetadataMatches](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/root/components.go#L276-L292) 要求唯一 revision 和 `Version` 相等。为这两个包分开记录目录版本、包内版本、API 37.0、ExtensionLevel 22、标签、ABI、依赖、归档大小、可信摘要与来源。P37 安装实测为 `8 / 8 / 7 / 7`，字段顺序和适用范围见 A3。仅为已复核的精确组合建测试，未知组合和重复属性仍拒绝。禁止改写 Google 文件或全局关闭严格检查。
+- 初查通过 HTTP 范围请求核对目录、ZIP 文件表和选定成员。N0a 另对普通 SDK、N11、N12、P37 及配套工具做了完整校验。G37 仍只有初查证据，未完整下载、安装或开机。G35 的 Classic 对照未执行。
 
 ### A2　为什么必须核对实际子进程
 
@@ -31,18 +33,34 @@
 
 ### A3　许可与安装后元数据
 
-目前 [许可说明](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/ports/macos/runtime/README.md) 对应的[目录](https://github.com/ModAVD/ModAVD/tree/109991900a92cc2da9a1585787e51050a3503062/ports/macos/runtime/licenses) 只有 `android-sdk-license.txt` 与 `android-sdk-arm-dbt-license.txt`。N2 要增加从对应 Google 仓库清单取得的 `android-sdk-preview-license.txt`。本次规划没有复制条款、下载完整归档或代替用户接受许可。
+目前 [许可说明](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/ports/macos/runtime/README.md) 对应的[目录](https://github.com/ModAVD/ModAVD/tree/109991900a92cc2da9a1585787e51050a3503062/ports/macos/runtime/licenses) 只有 `android-sdk-license.txt` 与 `android-sdk-arm-dbt-license.txt`。N2 要增加从对应 Google 仓库清单取得的 `android-sdk-preview-license.txt`。本轮普通 SDK 工具对应 `android-sdk-license`，Preview 对应 `android-sdk-preview-license`，P37 对应 `android-sdk-arm-dbt-license`。N0a 在用户明确确认三项许可及范围后才安装，仅限本次隔离验证。个人收据留在本地，不随仓库或更新包分发。
 
 - [ ] 把每项收据绑定包路径、来源、构建、完整归档摘要、license ID、按现有规则规范化后的许可文本 SHA-256、用户明确同意时间与适用范围。相同 ID 的文本变化必须重新展示。拒绝或取消时不安装、不写同意记录。个人收据不进入更新 ZIP。既有 SDK 的使用和新组件安装分别处理，不凭“目录存在”推断许可。
-- [ ] 对 P37 与 G37 分别保存原始 ZIP 文件表和安装后采样。解析 `package.xml` 的 `localPackage.path` 与结构化 revision，对照 `source.properties` 的 `Pkg.Revision`、标签、ABI 和 API。核对前固定 [SDK 工具版本](https://developer.android.com/tools/sdkmanager) 和输入来源，避免混用两种安装模式。
+- [x] P37 已核对完整归档、安装后 `package.xml` 和两份 `source.properties`。复测时固定 [SDK 工具版本](https://developer.android.com/tools/sdkmanager) 和来源，分别保存原始 ZIP 文件表和安装后采样。下表的四项顺序为**目录 revision / 安装 XML revision / 包内属性 / 安装后属性**。
+- [ ] 对 G37 单独核实完整归档及安装结果。不得沿用 P37 的 XML、属性或摘要。
 - [ ] 获取、校验、`components status`、`fetch` 和 `macossdk verify` 用同一份比对规则。状态页读取已核验的本地收据与元数据，不用轮询触发下载。连续两次状态查询和两次补全均不重下完整组件。
 
 | 安装来源 | 对账策略 | 结果 |
 |---|---|---|
-| 当前 r08 原始归档 | 目录 revision 8 与压缩包内 revision 7 分列。必须精确匹配包路径、API 37.0、标签、ABI 与冻结摘要 | 该差异限于已验证的 P37 或 G37 组合，禁止全局接受相差 1 |
+| 当前 r08 原始归档 | P37 原 ZIP 不含 `package.xml`，目录为 8，包内属性为 7。匹配包路径、API、扩展、标签、ABI、依赖及完整摘要 | G37 初查也见目录 8、包内 7，安装后两项未知 |
 | 项目控制的原样解压 | 可无 `package.xml`，但应存在项目的完整校验收据、原始元数据和文件证据。若存在 XML，纳入核验 | 已确认的镜像可复用。缺本机收据提示复核来源，不自动重装已有 SDK |
-| SDK Manager 管理的安装 | XML 应能唯一定位安装项。把 XML revision、安装后属性和原 ZIP 分开取样。把 `8 / 8 / 7`（目录 / XML / 安装后属性）列为待核实样例 | 只有真实安装后确认的精确组合才进入例外表。若工具改写属性，单独建立来源和版本限定的样例 |
+| SDK Manager 管理的安装 | P37 实测 **8 / 8 / 7 / 7**。`localPackage.path` 与 A 表一致，结构化 revision 的 major 为 8。两份属性逐字节一致，API 37.0、扩展 22、`google_apis_playstore`、`arm64-v8a` | 只将此来源、包和摘要列为 N2 例外候选。禁止全局放宽为相差 1，工具改写属性须另建样例 |
 | 不匹配或缺少证据 | 重复字段、包路径冲突、属性损坏、未确认的摘要或版本组合均拒绝自动发布 | 给出“需要核对”原因，保留原件。禁止改写 XML、属性文件或循环重下 |
+
+**安装复核。** 使用 Temurin 21 和命令行工具 24.0。外层入口尝试引导额外下载，被沙箱拦截。改用同包官方 `SdkManagerCli`，受控回环服务仅提供原始官方目录和获准归档。普通 SDK、N11、N12、P37 各重复请求安装两次，连续列出两次安装状态，均未再请求组件 ZIP，元数据不变。ADB 单独原样解压。产品级的三条命令仍待验证。
+
+| 完整归档或规范化许可文本 | 本轮 SHA-256 |
+|---|---|
+| 普通 SDK 37.3.10（16970787） | `9824ef77c4319fe123e6446d9a8b88e49c51eea458ef85986f7fc309499ee3ac` |
+| N11（17204250） | `28cfbeb248277405fbe68d3e11821839d9de9ba20e29c9b88a0a05dea13beb0d` |
+| N12（17269585） | `0bb8f0d21181e303bb3fa0471c9a279740851ab47e060a8f41a72eaab83d0263` |
+| P37（r08） | `6c671df4611aef040600cf929fee56dc6306ce44a6b94183f845d66437faf859` |
+| platform-tools 37.0.1（15733141） | `ee39ad5967e95c2a07f04dbcbde96b1a0c916ba376096db5d2f498b7727a5d1d` |
+| cmdline-tools 24.0（17093898） | `ad8b5eb52d4c3138caa7cc23533d6ac2fb2768276c4c2ccf903965e89a39bb9a` |
+| Temurin JRE 21.0.13.1+2（ARM64） | `848feb1906c7de79de4f8391636042193fbd46eff86e26299506c4656f62c260` |
+| `android-sdk-license` | `1f8729233617b193fd619213792ae16a41b95d2bbbf525dfe66998252ba68b16` |
+| `android-sdk-preview-license` | `4812a1e9b8aedc1abc00cfbd39a2b7f40a4e60080dd5de8f717eee2fdc3d686b` |
+| `android-sdk-arm-dbt-license` | `0682da42e0ca119ce29503c265587f8ae17277094f9262b54c1d2bb99557c6f5` |
 
 ### A4　进程签名与系统权限矩阵
 
@@ -58,11 +76,20 @@
 
 **分发分两条路线。** 当前按 [#30](https://github.com/ModAVD/ModAVD/issues/30) 的 ad-hoc 路线验收并标注未公证。若选 Developer ID，再启用 Hardened Runtime，按内层到外层签名并完成[公证验证](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)。优先把自有依赖以同一团队签名，官方 SDK 保留原签名并在独立进程使用。遇到库验证错误先定位载入者与签名链。只有可复现实证和逐进程评审后才评估例外，不能把权限扩散到所有进程。
 
+**N0a 严格验签。** N11、N12 各 32/32 个 ARM64 Mach-O 和 ADB 包 9/9 通过。核对 Google 原签名、权限、`otool -L` 和搜索路径，未见开发机私有绝对依赖。上游两版启动器与 QEMU 均声明虚拟化、JIT、库验证例外和麦克风权限。未重签或给项目进程增加权限。
+
+**普通 SDK 37.3.10 有一项未通过。** 同一 ZIP 的两种安装结果如下。两份启动器、`NOTICE.csv`、`qemu-img` 文件内容逐项相同。N2 须在实际安装后重验资源扩展属性和签名。
+
+| 安装方式 | `NOTICE.csv` 的代码签名扩展属性（xattr） | 严格验签 |
+|---|---|---|
+| SDK Manager | 0 个，另留 `._NOTICE.csv` | 19/20，Classic 启动器因 `NOTICE.csv` 失败，`qemu-img` 通过 |
+| `ditto -x -k` | 5 个 | Classic 启动器和 `qemu-img` 均通过，未启动 Classic |
+
 **隔离属性。** 从实际浏览器下载件开始，记录 ZIP、解压目录、暂存、最终应用和嵌套程序的 `com.apple.quarantine` 存在性。保留系统与解压工具给出的隔离标记，复制和替换过程不主动剥离。传播缺失或异常时记录所用工具、来源和原因，先停止分发验收。禁止把移除隔离或关闭 [Gatekeeper](https://support.apple.com/guide/security/gatekeeper-and-runtime-protection-sec5599b66df/web) 作为正常安装步骤。在另一台未使用过此制品的 Mac 上核验首次启动和升级。
 
 ### A5　官方 Preview 的网络行为
 
-以下结论限于 [N11 对应的 Goldfish 源码](https://android.googlesource.com/platform/hardware/generic/goldfish/+/3614968952096ce601e4e421bf5ced98c25a8535/emulator/launcher/main_lib.cc#192)。N11 与 N12 的官方 Mac 二进制均需单独实测。以下开关只注入对应的 Preview 子进程，不修改系统环境或用户 Android Studio 设置。
+下表的开关依据 [N11 对应的 Goldfish 源码](https://android.googlesource.com/platform/hardware/generic/goldfish/+/3614968952096ce601e4e421bf5ced98c25a8535/emulator/launcher/main_lib.cc#192)。两版官方 Mac 二进制的独立实测见表后。以下开关只注入对应的 Preview 子进程，不修改系统环境或用户 Android Studio 设置。
 
 | 行为 | 建议默认值与证据 | 验收 |
 |---|---|---|
@@ -71,13 +98,17 @@
 | 更新检查与特性下载 | [启动器另有后台检查](https://android.googlesource.com/platform/hardware/generic/goldfish/+/3614968952096ce601e4e421bf5ced98c25a8535/emulator/launcher/main_lib.cc#719)，更新配置包含 user ID。尚未确认通用的关闭参数。不能用 `-no-metrics` 推断这些请求也被关闭 | 新配置首次冷启、重复启动、离线、恢复联网、正常退出分别观察。只记进程、目的服务类别、时间和成功与否。一次未观测到流量不能证明永远无请求 |
 | Manager 与客体流量 | Manager 自身版本检查和启动统计、Android 系统和游戏联网分别归类 | 按原用户选择处理。验收样例不发送生产统计。不抓取或保留用户通信内容 |
 
+**实机观察。** 两组均单独设置 `-no-metrics` 和 `ANDROID_EMU_ENABLE_CRASH_REPORTING=0`，实际参数无统计冲突。启动器与真实 QEMU 均收到值 0，后继报告禁止上传。未观察到 `crashpad_handler`、转储或可疑统计文件。未注入崩溃，故障上传行为未证实。
+
+两组首次冷启都生成本地标识和功能配置，后续出现更新检查状态。首启、复启和恢复联网均观察到网络活动，离线对照未见外联。仅凭套接字无法区分更新、特性、统计或客体流量，不能承诺零外发。全进程严格离线的退出例外见 B2。
+
 建议给实验入口的隐私提示为“此模式使用 Google 官方预览引擎。启动时会请求关闭用量统计和崩溃报告。引擎仍可能访问 Google 的更新或功能配置服务。需要严格离线时，请使用已验证的离线方案。”若项目交付要求无后台外发，未确认的官方组合不得进入默认发布。另行评估自编 Goldfish 0001–0004 并重复验证。
 
 **宿主隔离与开关透传。** 先在隔离安装中创建工作区专属的私有测试主目录 `H`。仅为本轮 SDK 工具、launcher、QEMU、两个 ADB 服务和相关客户端配置 [Android 用户目录变量](https://developer.android.com/tools/variables)。设 `HOME=H`，`ANDROID_USER_HOME=H/.android`，`ANDROID_EMULATOR_HOME=H/.android`，`ANDROID_AVD_HOME` 明确指向本根的 AVD 目录。若兼容工具读取 `ANDROID_SDK_HOME`，将它指向 `H` 而非其下的 `.android`。`ANDROID_HOME` 与 `ANDROID_SDK_ROOT` 仍指向已验证 SDK。不得全局修改用户环境、复制真实 `~/.android` 或混用另一工作区的账号与密钥。
 
-- [ ] 记录隔离根与宿主原目录中 `userid`、`emu-update-last-check.ini`、`emu-last-feature-flags.protobuf` 和 ADB 密钥的存在性及变更情况。避免后台 Studio 等干扰。A、B 各冷启两次，验证写入仅在自己的隔离根内。若出现 ID，只在本机比对根间是否共用，不记录原值。用户主目录有意外变化或两个根共享标识时先排查实际解析路径。
-- [ ] 同一工作区的服务共用一套新生成的测试 `adbkey` 和公钥。先串行完成初始化，目录 `0700`、私钥 `0600`，两端使用同一受控 HOME，不继承外部 `ADB_VENDOR_KEYS`。确需指定时两端都只指向该根的同一个私钥文件。上游 [ADB 客户端](https://android.googlesource.com/platform/packages/modules/adb/+/HEAD/client/auth.cpp#210) 还有默认用户键路径，不能只设附加密钥变量。核实真实读取路径、两端公钥指纹相同且跨根不同，只记录比较结论。不得把私钥复制给窗口或打入诊断包。
-- [ ] 在实际 `emulator → trampoline → bin/qemu-system-aarch64` 链路逐段验证 `ANDROID_EMU_ENABLE_CRASH_REPORTING=0`。只读取白名单变量并记录存在性与是否等于 0，检查真实后继是否创建 Crashpad 子进程、写转储或请求上传。启动器收到变量、后继继承变量、功能实际关闭三项分别取证。无法验证或变量被过滤时记未通过，不公开承诺关闭。
+- [x] A、B 各冷启两次，核对根内标识、更新检查、功能配置与密钥的变化。两根标识和密钥独立，仅保留比较结论。未访问用户的 Android 目录，未做根外文件的前后比对。若两个根共享标识或意外写到根外，先排查实际解析路径。
+- [x] 同一工作区的服务共用一套新生成的测试 `adbkey` 和公钥。先串行完成初始化，目录 `0700`、私钥 `0600`，两端使用同一受控 HOME，不继承外部 `ADB_VENDOR_KEYS`。确需指定时两端都只指向该根的同一个私钥文件。上游 [ADB 客户端](https://android.googlesource.com/platform/packages/modules/adb/+/HEAD/client/auth.cpp#210) 还有默认用户键路径，不能只设附加密钥变量。核实真实读取路径、两端公钥指纹相同且跨根不同，只记录比较结论。不得把私钥复制给窗口或打入诊断包。
+- [ ] 补测受控故障时的上传行为。在实际 `emulator → trampoline → bin/qemu-system-aarch64` 链路逐段验证 `ANDROID_EMU_ENABLE_CRASH_REPORTING=0`。只读取白名单变量并记录存在性与是否等于 0，检查真实后继是否创建 Crashpad 子进程、写转储或请求上传。启动器收到变量、后继继承变量、功能实际关闭三项分别取证。无法验证或变量被过滤时记未通过，不公开承诺关闭。
 
 ## B　首日执行单
 
@@ -101,6 +132,11 @@ python3 -B -I tests/macos/hvf.py
 ```
 
 期望 Apple Silicon 原生终端、适配的 Xcode 和 Python 3.11+。HVF 用例输出 `hvf.exit=hvc`、`hvf.x0=42`。[脚本说明](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/ports/macos/README.md#L71-L81) 的 `--core` 按 Classic 两份 QEMU 校验，只对 Classic 使用。若不通过，先查宿主虚拟化、权限与工具链。托管虚拟机的结果不能替代实体 Mac。
+
+**实测基线。** 2026-12-22，实体 Mac M（Mac18,5），Apple M6，arm64，12 核，24 GiB。macOS 27.2.1（26B131），1920 × 1080 @ 240 Hz，交流供电。单一 APFS 卷约 460 GiB，N0a 下载前可用约 134 GiB。宿主页 16384 B，P37 客体页 4096 B。Core `fbb385c9aba1f6d9717b03ca8bbeeba1798084cd`，Manager 只读基线 `0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e`。
+
+- Python 3.12.15 的 HVF 用例实测 `hvf.exit=hvc`、`hvf.x0=42`。macOS SDK 27.2、Swift 6.4.2。仅有 Command Line Tools，`xcodebuild -version` 退出 1。未找到 Go，未执行 Go 版 `CheckPorts` 或 Manager 构建。Node 26.11.1 与 CI 的 24 不同。
+- 两版 `emulator-check accel` 均退出 0，报告 Hypervisor.framework 27.2。QEMU 实际参数含 `-accel hvf`，采样命中 `hvf_cpu`，未见 TCG。
 
 - [ ] 通过官方 SDK 管理工具按版本安装需要的包。将 `SDK_EMULATOR` 指向普通包的 `emulator/`，`NEXT` 指向指定 Preview 解压后实际含启动器和 `bin/` 的目录，`ADB` 指向隔离目录的 adb。避免两个同名归档根互相覆盖。在本机确认以下路径与签名。
 
@@ -129,6 +165,8 @@ otool -L "$NEXT/bin/qemu-system-aarch64"
 
 `emulator-check accel` 是仓库现有 Next 探测形式，先核对本包帮助、返回码及实际输出。若入口不同，记录差异并适配。检查动态库搜索路径无开发机私有绝对路径。实际启动后再确认没有落到软件 CPU 模拟。另查原 ZIP 与最终应用的隔离属性。这里只查询属性名，缺少隔离标记正常返回，`xattr` 调用失败保留非零状态并停止这一步。使用 `set -e` 与 `pipefail` 时也能区分两者。分别测有标记、无标记和不可读路径。只保存属性存在性，不上传原始路径或完整属性值。
 
+**隔离属性实测。** 上述写法在 `set -e` 与 `pipefail` 下，带标记、无标记、不可读三种夹具分别退出 0、0、1。命令行下载的归档和所查安装件未见 `com.apple.quarantine`，未移除属性。浏览器下载后的标记传播、最终应用、第二台 Mac 首次打开、公证和升级均未执行。
+
 ### B1　每次只改变一个因素
 
 | 编号 | 引擎与镜像 | 用途 | 停止条件 |
@@ -138,16 +176,20 @@ otool -L "$NEXT/bin/qemu-system-aarch64"
 | ③ | N11 + P37 + 37.3.10 工具 | N0a。第一条 Next 无头路径 | 发现转交 Classic、HVF 不可用、端口归属不明时暂停接管 |
 | ④ | N12 + P37 + 同一工具 | 在相同条件下只变 Preview | 新版有回归时保留 N11 可选，不自动跟随 Canary |
 | ⑤ | 同一已通过的 Next + G37 | 只变镜像，按需排查 Play 差异 | 不把两种镜像的结果合并成统一结论 |
-| ⑥ | 选定 Next + P37 + 独立窗口 | N0b / N4。只加窗口和输入。后续再接游戏会话 | 无头通过、窗口失败时只排查显示与认证链路 |
+| ⑥ | 选定 Next + P37 + 认证客户端 | N0b 先用独立探针，N4 再加窗口和输入，后续接游戏会话 | 无头通过、窗口失败时先排查显示与认证链路 |
 
 ①② 与 ③ 之间同时变更镜像和引擎，只比较整体体验。N0 分两步。上游对照可先用 Android Studio 的新 Phone AVD 验证设备支持。随后必须在隔离环境中由指定 Preview 直接启动，确认脱离 Studio 的运行条件。测试期间关闭快照，不复用任何跨版本 Quick Boot 数据。
 
+**本轮覆盖。** ③ A 组 N11、④ B 组 N12 均通过无头主验，⑥ 完成探针部分。两组固定 P37、37.3.10 工具与同规格 Phone AVD，分用 HOME、密钥、端口和数据盘。没有交叉升级同一可写盘，也未执行 ①②⑤。样本用于核对兼容性，不据此给两版性能排名。
+
+**启动参数对照。** 两版均指定本组 `-avd`、`-ports` 和须认证的 `-grpc`，使用 `-no-window -no-snapshot -memory 4096 -accel on -gpu host -no-audio -no-netsim -no-metrics -verbose`，崩溃开关见 A5。单独追加 `-no-qt` 时两版均报未知选项，在创建 QEMU 前退出 1。单独追加 `-share-vid` 可开机，未观察到预期的命名共享内存。两项均不放入基线，不能据此判定 gRPC MMAP 是否可用。
+
 ### B2　开机、身份和关机
 
-- [ ] 记录启动器及子进程的路径、内核级进程创建时间、意向租约与交接状态、哪个进程持锁、实际发现目录和运行记录、端口、GPU 后端、真正的 QEMU 版本。对照 [Goldfish 进程发现](https://android.googlesource.com/platform/hardware/generic/goldfish/+/3614968952096ce601e4e421bf5ced98c25a8535/emulator/libs/discovery/ARCHITECTURE.md) 和 [Manager 的 POSIX 认领规则](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/adb/identity_posix.go#L167-L213)。手动 N0a 先采集进程证据，N3 再同租约对账。只保存必要字段，不复制含 token 的运行记录。
-- [ ] 按路线 4.1 为每个测试工作区分别配置 Manager 内部 ADB 服务、脚本 ADB 服务和实例端口段。核实监听者与归属。查看 Preview 帮助后，从 `-avd`、无快照、无窗口、显式内存、端口、认证 gRPC 等最小参数开始。便携测试根显式关闭 `shareDefaultAdbServer`。按 A5 单独注入统计与崩溃开关。Linux 的 `-no-qt`、`-share-vid` 以及图形相关参数逐个加入。首轮留存脱敏后的生效参数与拒绝原因。
-- [ ] 仅在本次启动环境设 `ANDROID_ADB_SERVER_PORT=本工作区的内部端口`，移除继承的 `ADB_SERVER_SOCKET` 和 `ANDROID_ADB_SERVER_ADDRESS`，设置 `ADB_LOCAL_TRANSPORT_MAX_PORT=5554`。按路线 4.1 确认脚本端的注册。直接启动 Preview 时也要先验证内部服务再单独建立脚本服务的映射，不能假定两个服务天然都能看到同一 serial。
-- [ ] `ADB_PORT` 取当前测试根 `mas-avd.json` 的 `scriptAdbServerPort`，`SERIAL` 取本轮验证过的实例。N0a 手动运行也要先给隔离测试根准备该文件并固定端口计划。执行前先确认脚本服务已就绪并认领此实例。不能推断为 Manager 的 `adbServerPort`、客体 ADB 端口或 5037。以下只读命令检查目标。先在同一隔离根验证内部与脚本服务的实际密钥来源、注册、设备授权和本轮 `boot_id` 一致。内部端口检查由受控程序执行。手工命令仅用脚本端口。出现 `unauthorized` 时保留现场，先查 A5 的用户目录与密钥，不要重置宿主密钥。
+- [ ] N3 将启动器、QEMU 的实际路径和内核创建时间、锁、发现记录和监听者与意向租约和交接阶段逐项对账。对照 [Goldfish 进程发现](https://android.googlesource.com/platform/hardware/generic/goldfish/+/3614968952096ce601e4e421bf5ced98c25a8535/emulator/libs/discovery/ARCHITECTURE.md) 和 [Manager 的 POSIX 认领规则](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/adb/identity_posix.go#L167-L213)。只保存必要的归属结论，不复制运行记录。
+- [x] N0a 按路线 4.1 分配内部 ADB 服务、脚本 ADB 服务和实例段。先检查整段实际占用，绑定后复核归属。两个便携测试根均显式设置 `"shareDefaultAdbServer": false`。生效参数和被拒选项见 B1。
+- [x] 仅在本次启动环境设 `ANDROID_ADB_SERVER_PORT=本工作区的内部端口`，移除继承的 `ADB_SERVER_SOCKET` 和 `ANDROID_ADB_SERVER_ADDRESS`，设置 `ADB_LOCAL_TRANSPORT_MAX_PORT=5554`。按路线 4.1 确认脚本端的注册。直接启动 Preview 时也要先验证内部服务再单独建立脚本服务的映射，不能假定两个服务天然都能看到同一 serial。
+- [x] `ADB_PORT` 取当前测试根 `mas-avd.json` 的 `scriptAdbServerPort`，`SERIAL` 取本轮验证过的实例。N0a 手动运行也要先给隔离测试根准备该文件并固定端口计划。执行前先确认脚本服务已就绪并认领此实例。不能推断为 Manager 的 `adbServerPort`、客体 ADB 端口或 5037。以下只读命令检查目标。先在同一隔离根验证内部与脚本服务的实际密钥来源、注册、设备授权和本轮 `boot_id` 一致。内部端口检查由受控程序执行。手工命令仅用脚本端口。出现 `unauthorized` 时保留现场，先查 A5 的用户目录与密钥，不要重置宿主密钥。
 
 ```sh
 "$ADB" -P "$ADB_PORT" -s "$SERIAL" shell getprop sys.boot_completed
@@ -158,54 +200,109 @@ otool -L "$NEXT/bin/qemu-system-aarch64"
 "$ADB" -P "$ADB_PORT" -s "$SERIAL" shell pm path com.android.settings
 ```
 
-- [ ] N0b / N4 独立检查。打开设置，验证认证画面流连续更新，并用目标窗口输入改变页面。另用 ADB 截图比对。“ADB 能截图”“gRPC 连续出画”“窗口实际显示”和“窗口输入可用”各记一项。关闭连接后能再次连接。若只有 Android Studio 内嵌显示正常，独立窗口仍待验，继续进行下一项无头检查。完成 B3.1 的持续动态画面负载记录。没有窗口时先用独立探针，窗口呈现项记未覆盖。
-- [ ] N0a 必测。在新数据盘中创建无敏感内容的测试标记，再次校验本轮身份与脚本端口，按[项目关机约定](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/AGENTS.md#L39-L45)先执行 `"$ADB" -P "$ADB_PORT" -s "$SERIAL" shell sync`，确认成功且目标未改变后才执行同一目标的 `emu kill`。同步失败或身份不明时停止。确认锁、运行记录和端口释放。再次冷启应出现新 `boot_id`、旧标记保留且磁盘链一致。禁止直接强杀宿主进程来代替本流程。
+- [x] N0b 独立探针分别证明 ADB 能截图、认证 gRPC 连续出画、触摸和按键改变设置页面，且断开可重连。持续动态负载见 B3.1。
+- [ ] N4 单独核对窗口实际显示、窗口输入、关闭后重挂。Android Studio 内嵌显示或独立探针不能替代窗口验收。
+- [x] N0a 常规冷启与重开。在新数据盘中创建无敏感内容的测试标记，再次校验本轮身份与脚本端口，按[项目关机约定](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/AGENTS.md#L39-L45)先执行 `"$ADB" -P "$ADB_PORT" -s "$SERIAL" shell sync`，确认成功且目标未改变后才执行同一目标的 `emu kill`。同步失败或身份不明时停止。确认锁、运行记录和端口释放。再次冷启应出现新 `boot_id`、旧标记保留且磁盘链一致。禁止直接强杀宿主进程来代替本流程。
+
+**N0a 运行归属。** 两组均从 `emulator` 经 trampoline 进入本包 `bin/qemu-system-aarch64`，未转交 Classic。启动器持有 `hardware-qemu.ini.lock` 并监听 console。QEMU 在 `H/Library/Caches/TemporaryItems/avd/running` 写入当前记录，监听客体 ADB 和 gRPC。H 为 A5 的隔离 HOME。两个服务分别注册并核对同轮 `boot_id`，重复注册跳过。13 次进入客体均确认开机完成、API 37、`arm64-v8a`、页大小 4096 B、Play 软件包和设置前台。
+
+**交接后的环境边界。** QEMU 保留同一 `HOME`、归一化后相同的临时目录、`ANDROID_ADB_SERVER_PORT` 和崩溃开关。未保留 `ANDROID_USER_HOME`、`ANDROID_AVD_HOME`、`ANDROID_SDK_ROOT`、`ADB_LOCAL_TRANSPORT_MAX_PORT`。N3 应在启动器和两个服务上核对相应环境，再用进程创建时间、父子关系、实际路径、AVD、锁、记录和各端口归属认领后继。证据不足时停止接管。
+
+**严格离线退出未通过，后续恢复通过。** A7 对 N11 整条启动链收紧回环访问。正常同步关机后 QEMU 已退出，记录消失，五个计划端口均空闲。启动器仍持运行锁及两个额外本地监听超过 5 分钟，采样见线程等待，根因未证实。距关机约 385 秒，确认客体已退出并再次核实身份，经单独授权仅向该启动器发送一次 `SIGTERM`，留下失效锁。未强杀客体，未手删锁。A8 按常规配置冷启，启动器自行重新取得锁，21.072 秒就绪，旧标记与磁盘链正常。再次同步关机，启动器退出 0，五端口在 0.916 秒内释放。该次人工干预不作为自动恢复步骤。
+
+N12 未重复 A7。B7 仅收紧 ADB 的回环访问，启动器自然退出，五端口在 0.935 秒内释放。N0b 用替代高端口验证常规启动器策略，80/80 通过。另一候选离线沙箱的 IPv4、IPv6 连接对照仅通过 12/20、16/20，未用于启动客体，未重做滞留采样。
 
 ### B3　N0b / N4 跨仓验收样例
 
-**建议冻结为 v1。** [上游 17204250 的 EmulatorController 原文件](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto) 在 AEMU 提交 `27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b`，本次对 Gitiles 返回的原始文件字节计算 SHA-256，得到 `976605f326083d7a561b00a5ec6b82a53a623ef09654c626b57aec5755f8b56c`。该值只标识这个 proto 文件。正式样例还要记录导入的 `google/protobuf/empty.proto`、生成器版本以及包含依赖的 descriptor set 摘要。N12 的配套版本与实际接口仍待核实。源码或描述符变更先审兼容性与实测，不能用“进程已启动”代替。按路线 4.2.2 在 Core 构建期生成 C++ stub，记录 `protoc 35.1`、C++ runtime `7.35.1`、`grpc_cpp_plugin` 与 gRPC C++ `1.86.1` 的实际制品摘要。这个建议组合仍待编译验证。
+**建议冻结为 v1。** [上游 17204250 的 EmulatorController 原文件](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto) 在 AEMU 提交 `27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b`。N0b 用 Gitiles 原始字节核对下表第一项。两个 Preview 均未附可直接使用的同版原始 proto，未用普通 SDK 的文件代替。
+
+**实测协议。** 各取 N11、N12 启动器和 `lib/qemu/libgoldfish.dylib` 内嵌的文件描述符，四份一致，均有 51 个方法。`protoc --include_imports` 产生的集合为 18,864 B。逐项核实 204 个 `json_name` 均为自动推导的默认名，去除这些字段后与两版依赖在前的内嵌集合（16,860 B）逐字节相同。未见接口差异。没有独立绑定 17269585 的原始源码，无法断言 N12 的文本摘要相同。变更时仍需审查兼容性并实测。
+
+| 对象 | SHA-256 |
+|---|---|
+| N11 `emulator_controller.proto` 原文 | `976605f326083d7a561b00a5ec6b82a53a623ef09654c626b57aec5755f8b56c` |
+| `google/protobuf/empty.proto` 原文 | `ecef3d54cc9e079673b9816c67bac770f7f3bf6dada2d4596ba69d71daa971e6` |
+| 客户端 descriptor set（含导入） | `c7f65cddfe21416754be152b5f907ceba2f50275aa9e99a3f66649f7e80b3feb` |
+| N11 / N12 内嵌控制器文件描述符 | `6d7eae3f0686219e079e24683a33172ce3d441920a1d479aa1ebb95318368ad0` |
+| N11 / N12 内嵌 Empty 文件描述符 | `0555769ad996450d230c4e2308c2c9fd7db780d44281230cb0d824137020a435` |
+| N11 / N12 内嵌 descriptor set（含依赖） | `439be11097985f7b45cd8d14d71058946c119338e74883423f094590b431fbb7` |
+
+**实测工具链。** Apple Clang 21.0.0、CMake 3.31.10、Ninja 1.13.0、gRPC C++ 与 `grpc_cpp_plugin` 1.86.1、protobuf / `protoc` 35.1、C++ runtime 7.35.1。按路线 4.2.2 在隔离目录离线生成 C++ stub。gRPC 源码包缺少未使用的辅助协议文件，仅在构建副本中给对应 CMake 复制步骤加文件存在判断。未改运行库。复用已装 c-ares 1.34.8、OpenSSL 3.6.5 和系统 zlib，未验证窗口脱离宿主依赖后的分发。
+
+最初两次干净构建的生成器、四份 C++ 生成文件、描述符和探针一致。三个静态库的 1,047 个目标成员及顺序相同，归档时间字段不同。使用 `-ffile-prefix-map`、`ZERO_AR_DATE=1` 和固定的 `SOURCE_DATE_EPOCH` 后再次干净构建两次，11/11 项摘要相同。压力数据来自原构建，归一化探针在 N11 复测四项 RPC 通过。四份生成文件和含依赖的描述符集合在归一化前后均未改变。
+
+| 工具链与探针 | SHA-256 |
+|---|---|
+| gRPC 1.86.1 源码归档 | `b53ea98ecd8f5faeb0243aa51e9890ebe2e3350c7c1fbb32b5704cea08d95f29` |
+| protobuf 35.1 源码归档 | `f0b6838e7522a8da96126d487068c959bc624926368f3024ac8fd03abd0a1ac4` |
+| 生成文件 `emulator_controller.grpc.pb.cc` | `1182f3ad9613fd531e7f4409757e5e55438fff8d916745a40ca067aac65f50de` |
+| 生成文件 `emulator_controller.pb.cc` | `67c4c5fa12663f70b4ca75d2b755dc63527b08956e5a15c07a523a4fc1e4da5f` |
+| 生成文件 `emulator_controller.grpc.pb.h` | `270cbe8a8817d615497481343889b8a5a885d8559f7ab1844b29fb607edf39e0` |
+| 生成文件 `emulator_controller.pb.h` | `c8e54fa1739d43303e0fc855e745854f8af87d1a4b46bedc41a8362a5b269e59` |
+| 原构建 `protoc` | `ee2939ebc88d63c64f1dc6963b7587b5fcf45b379632fdb50d54d7ee35497aa7` |
+| 原构建 `grpc_cpp_plugin` | `34cbd2d17594a0f3d131fd1eebec7022781e59f1070077aea7b87f87f9e2a6c8` |
+| 原构建 `libprotobuf.a` | `3b890fb06d3611fc8c7aac199d91a1362820033db1fd7bb0c0389a404acdf13a` |
+| 原构建 `libgrpc++.a` | `ce1a8d85e5a02331bd6b4043bd1c0cdd5eb0b8d0cdf68298b91c88d27533eabb` |
+| 原构建 `libgrpc.a` | `8dcb35b7ea81b52ab5dad3a55dc83b2dff682a75f03aab682981b742e1deb2cc` |
+| 原构建 独立探针 | `ef4b41d7594d6a0bc35bb5b4967cc998af9859ad0a07ba98b0ae9cfb2d9b73bb` |
+| 归一化 `protoc` | `522172bf43b279f1f8977e420ce0a69f04dcb99df530244a52519f9d1fc21814` |
+| 归一化 `grpc_cpp_plugin` | `03b9cd6dba9ce7b1242cd90a38d2d298924a41c03c7cb21fe5ffba1756f9b20b` |
+| 归一化 `libprotobuf.a` | `f9e94f591c138cc440bdef96b131b65244e85ac523868a6e47563742b270e471` |
+| 归一化 `libgrpc++.a` | `73f5002d9d732055650fa6afb29868a74b7e0d17f7f710ae1b4c8ccee4e5ad47` |
+| 归一化 `libgrpc.a` | `f8e867b9556605d8aaa2fab2139aa2a3f7408b3d324e346d562068ddbaf70e4f` |
+| 归一化 独立探针 | `9fbfa38eb39370aa65e261926ce485c69cdf626fd178d4aea50756b39929474a` |
+
+**认证实测。** N11、N12 的四项必需 RPC 都经真实端点验证。每版以缺失、错误凭据各试四项，均收到 gRPC 16（`UNAUTHENTICATED`），归为 `auth_failed`，未降级。伪造记录、旧代次、监听者替换和非回环等用合成证据测试。通用检查最初容许启动器持有画面端口，主探针另有逐端口复核。诊断入口统一要求该端口属于 QEMU 后，负例均被拒绝。Manager 与窗口的双向验证未执行。
 
 | 协议面 | 必测输入 | 期望行为 |
 |---|---|---|
 | Manager ↔ 窗口 | `window_protocol`、引擎构建、会话三元组、能力、挂接与退出原因 | 每次连接双方先验证审计令牌、动态代码、角色和协议主版本。未知可选字段可忽略。主版本不兼容则返回 `protocol_mismatch`，不交付凭据 |
 | 认证与连接 | 回环目标、有效 / 缺失 / 错误凭据、伪造发现文件、对端身份变化 | 核实所需 RPC 的访问控制和实际授权结果。未授权控制不能成功。失败返回 `auth_failed` 或 `owner_unverified`，保留客体，拒绝降级重试 |
 | 必需 RPC | `android.emulation.control.EmulatorController` 的 `getStatus`、`streamScreenshot`、`sendTouch`、`sendKey` | 必须通过真实端点完成状态、取帧、按下和释放。只声明但返回未实现也记 `missing_rpc` |
-| 帧与方向 | display 0、实际返回尺寸、RGBA8888、0° / 90° / 180° / 270°、首帧 0、跳号、重复、乱序、断流重连 | 校验像素大小与行序、上下方向和裁剪。按[流内序号规则](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto#1724)接受跳号，丢弃旧帧和旧流回调。新流可从 0 开始，方向变化后重算坐标，不复用旧投影 |
+| 帧与方向 | display 0、实际返回尺寸、RGBA8888、0° / 90° / 180° / 270°、首序号为 0 或非零、跳号、重复、乱序、断流重连 | 校验像素大小与行序、上下方向和裁剪。按[流内序号规则](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto#1724)接受跳号，丢弃旧帧和旧流回调。新流按 B3.2 重置本地基线，方向变化后重算坐标，不复用旧投影 |
 | 输入与可选能力 | 按键和触摸在旋转、失焦、休眠、会话被替换时中断。另测主动旋转、剪贴板、共享内存 | 先释放旧触点与按键。主动旋转按实测的 `setPhysicalModel` 或受支持的等价途径协商。共享内存缺失或失败时回退已认证的普通帧流。未验证的剪贴板和主动旋转入口保持关闭 |
 | 旧会话与无帧 | 旧窗口迟到的帧、输入、退出回调，新窗口连接后没有有效帧 | `stale_session` 不改变当前输入和窗口记录。`frame_timeout` 与客体的 `game.window=timeout` 分开报告，不谎报画面已呈现 |
 
 #### B3.1　帧格式、带宽与触摸坐标
 
-**v1 原始帧请求。** N11 [`ImageFormat` 定义](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto#1658) 的 `format` 缺省是 `PNG=0`。首轮显式请求 `format=RGBA8888`、`display=0`、`width=0`、`height=0`、`transport.channel=TRANSPORT_CHANNEL_UNSPECIFIED`，即原分辨率、gRPC 消息内传输。`rotation` 仅从返回值读取。使用响应的 `Image.format.width / height / rotation`，不用废弃的顶层宽高，也不把请求尺寸当作返回值。N12 重新验证。
+**v1 原始帧请求。** N11 [`ImageFormat` 定义](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto#1658) 的 `format` 缺省是 `PNG=0`。N11、N12 均显式请求 `format=RGBA8888`、`display=0`、`width=0`、`height=0`、`transport.channel=TRANSPORT_CHANNEL_UNSPECIFIED`，即原分辨率、gRPC 消息内传输。`rotation` 仅从返回值读取。使用响应的 `Image.format.width / height / rotation`，不用废弃的顶层宽高，也不把请求尺寸当作返回值。
 
-- 按 [Image 字节顺序](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto#1718) 从左到右、自下向上解读，每像素 4 字节。协议未提供行跨度字段。v1 仅接受通过实测的紧密排列，`rowBytes = width × 4`，`image.size = rowBytes × height`。先检查整数溢出、像素上限和消息大小再分配。传给 Metal 的对齐缓冲区可另有 stride，不能读成线上的 padding。用四角不同色块验证 RGBA、上下方向及是否重复翻转。
-- [屏幕不活动时允许零尺寸帧](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto#435)。它只更新显示状态，不记首帧或格式错误；目标仍可信时同步释放当前活跃触点，避免亮屏后卡触点。未协商的像素格式、单边零尺寸、越界和长度不符均丢弃，返回 `invalid_frame`，不推进有效帧序号。`MMAP` 协商成功时 `image` 为空属正常，需按 [ImageTransport](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto#1625) 复核共享区句柄、容量、所有者、生命周期与帧一致性。撕裂或映射异常即关闭该能力，重开有认证的普通流。
-- gRPC C++ 1.86.1 的[默认接收上限是 4 MiB](https://github.com/grpc/grpc/blob/v1.86.1/include/grpc/impl/grpc_types.h#L167)。1080p 单帧已超过该值。探针与窗口在独立画面 channel 上用 [`SetMaxReceiveMessageSize`](https://github.com/grpc/grpc/blob/v1.86.1/include/grpcpp/support/channel_arguments.h#L76) 显式设 **12 MiB**，另限原始画面像素不超过 2,073,600、长边不超过 1920，超出时重新协商缩放或报错。控制消息另设小上限，禁止全局不限长。验证 4 MiB 默认失败、调整后 1080p 通过和超限拒绝三种情况。
+- **两版实测首行在上，左上原点无需翻转。** [上游 Image 注释](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto#1718)描述自下向上。本次对照 ADB，按收到的顺序从左到右、从上到下读取，每像素 4 字节。协议未提供行跨度字段。v1 仅接受通过实测的紧密排列，`rowBytes = width × 4`，`image.size = rowBytes × height`。先检查整数溢出、像素上限和消息大小再分配。传给 Metal 的对齐缓冲区可另有 stride，不能读成线上的 padding。
+- [屏幕不活动时允许零尺寸帧](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto#435)。两版实机确认客体熄屏后，原流和新订阅均未观察到 `0×0`，新订阅仍收到 8,294,400 B。不能靠零尺寸帧判断熄屏。收到合法的 `0×0` 空帧时只更新显示状态，不计首帧或错误。确认不活动且目标仍可信时释放旧触点，实测唤醒后无残留。未协商的像素格式、单边零尺寸、越界和长度不符均丢弃，返回 `invalid_frame`，不推进有效帧序号。`MMAP` 协商成功时 `image` 为空属正常，需按 [ImageTransport](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto#1625) 复核共享区句柄、容量、所有者、生命周期与帧一致性。撕裂或映射异常即关闭该能力，重开有认证的普通流。
+- gRPC C++ 1.86.1 的[默认接收上限是 4 MiB](https://github.com/grpc/grpc/blob/v1.86.1/include/grpc/impl/grpc_types.h#L167)。1080p 单帧已超过该值。探针与窗口在独立画面 channel 上用 [`SetMaxReceiveMessageSize`](https://github.com/grpc/grpc/blob/v1.86.1/include/grpcpp/support/channel_arguments.h#L76) 显式设 **12 MiB**，另限原始画面像素不超过 2,073,600、长边不超过 1920，超出时重新协商缩放或报错。控制消息单独限长，探针设为 1 MiB，禁止全局不限长。
+
+**尺寸与颜色实测。** N11、N12 在 720 × 1280 下用默认上限均收到 3,686,400 B。在 1080 × 1920 和 1920 × 1080 下，默认 4 MiB 均返回 gRPC 8（`RESOURCE_EXHAUSTED`），12 MiB 收到完整的 8,294,400 B。N11 原面板 1080 × 2400 的 10,368,000 B 虽可接收，仍被本地几何上限拒绝。N4 应选择受支持的尺寸或协商缩放。
+
+两版的左上、右上、左下、右下色块按 RGBA 读出 `FF0000FF / 00FF00FF / 0000FFFF / FFFF00FF`。四个方向逐像素比对，**距最近边缘 101 px 内有 RGB 差异，原因待查**。Alpha 一致，去掉 160 px 外圈后的内区与 ADB 一致。不能据此外推全图一致或修改触摸投影。
 
 | RGBA / 60 fps | 每行字节 | 每帧字节 | 纯像素字节 / 秒 | 十进制 MB/s |
 |---|---:|---:|---:|---:|
 | 1280 × 720 | 5,120 | 3,686,400 | 221,184,000 | 221.18 |
 | 1920 × 1080 | 7,680 | 8,294,400 | 497,664,000 | 497.66 |
 
-这是连续每秒 60 张完整帧的单程估算，未含序列化、内存拷贝、合成与缩放。[上游流](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto#437) 按内容或传感器变化发帧。N0b 先用持续运动的受控场景，分开记录只接收、拷贝、上传与呈现。采集源帧数、收到与有效帧数、实际载荷字节 / 秒、队列深度、丢帧、CPU、内存和 P95。探针没有呈现就留空。分别标注 N11 / N12、720p / 1080p，保持相同宿主与场景。
+这是连续每秒 60 张完整帧的单程估算，未含序列化、内存拷贝、合成与缩放。[上游流](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto#437) 按内容或传感器变化发帧。N0b 用持续运动的色条和双份绘制计数区分序号缺口、重复内容与撕裂，另由客体计数交叉核对源速率。同步读取时应用层待处理队列深度为 0，未计 gRPC 内部缓存。两版 720p 各 3 轮均达到约 60 fps，超过 57 fps 要求，探针平均 CPU 低于单核 50%，未触发 MMAP 对比。接收与额外复制的实测见 [F 表](#n0b-显示与输入)。上传和呈现留给 N4。
 
-- [ ] 先用有界的最新帧队列，至多 2 帧待处理。若持续 60 fps 的测试源在 720p 下连只接收都无法稳定达到 57 fps，或探针平均 CPU 已超过单核 50%，在决定窗口框架前先比较 MMAP。两种传输按相同条件复测。若只有 1080p 超限，首版收窄到 720p，不影响无头。N4 的呈现与进程预算见路线 4.2.2。
+- [ ] N4 先用有界的最新帧队列，至多 2 帧待处理。若持续 60 fps 的测试源在 720p 下连只接收都无法稳定达到 57 fps，或探针平均 CPU 已超过单核 50%，在决定窗口框架前先比较 MMAP。两种传输按相同条件复测。若只有 1080p 超限，首版收窄到 720p，不影响无头。N4 的呈现与进程预算见路线 4.2.2。
 - [ ] `MMAP` 是协议的可选通道。`-share-vid` 需验证其实际实现与同步约定。`IOSurface` 仅作为有明确生产端支持时的原生共享候选。三者不可直接互换。不要仅因普通帧流带宽高就切前端。
 
 **坐标约定。** [`sendTouch`](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto#252) 接收**未旋转物理面板的自然像素坐标**，原点在左上。它返回成功仅表示事件已排队。N11 也将该接口标记为已弃用，先锁定现有兼容性，后续对 `streamInputEvent` 或 v2 另作迁移，不能静默切换。按 [Touch 定义](https://android.googlesource.com/platform/hardware/google/aemu/+/27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b/protos/services/emulator-controller/emulator_controller.proto#1122) 跟踪 identifier，接触用正 pressure，释放必须发 `pressure=0`。同一个面板的触点槽位跨流共享。
 
-1. 将 AppKit 点换成 backing 像素，统一左上原点。排除黑边、裁剪和工具栏，在可见内容矩形内换算到旋转后的全尺寸画面。原始帧的行翻转只做一次。先通过角标校准上游旋转枚举与可见画面，禁止假设枚举数值等于顺时针角度。
+1. 将 AppKit 点换成 backing 像素，统一左上原点。排除黑边、裁剪和工具栏，在可见内容矩形内换算到旋转后的全尺寸画面。本轮左上原点直接使用收到的行序。纹理原点不同时单独校准，避免重复翻转。先通过角标校准上游旋转枚举与可见画面，禁止假设枚举数值等于顺时针角度。
 2. 令自然面板为 `W × H`，`r` 是自然画面到可见画面的**顺时针**转角。可见全尺寸 `Dw × Dh` 在 90° / 270° 时为 `H × W`，其他为 `W × H`。去掉边框后的整数像素 `(u,v)` 在 `w × h` 的内容区，令 `x=floor((u+0.5)×Dw/w)`、`y=floor((v+0.5)×Dh/h)`。面板值按有效像素索引收敛，不将黑边点击夹到游戏边缘。
 3. **先量化到整数像素，再按下表逆旋转。** 缩放时可用整数式 `floor((2u+1)×Dw/(2w))`，纵轴同理，乘法先检查溢出。例如 360×640 的点 `(50,150)` 先变为 `(101,301)`，逆转 90° 得 `(301,618)`。先逆转连续坐标再取整会差 1 像素。方向或尺寸变化先向仍受信的原目标释放全部旧触点，清空旧变换并增加 `geometry_epoch`，再启用新尺寸。丢弃上一轮排队输入。每个方向在 1×、2× 和带黑边的窗口实测四角、中心和拖动轨迹。
 
-| `r` | 发送的自然面板坐标 | `W=1280, H=720` 时用可见点 `(100,300)` 验算 |
-|---|---|---|
-| 0° | `(x, y)` | `(100,300)` |
-| 90° | `(y, H−1−x)` | `(300,619)` |
-| 180° | `(W−1−x, H−1−y)` | `(1179,419)` |
-| 270° | `(W−1−y, x)` | `(979,100)` |
+| `r`（顺时针） | N11 / N12 返回枚举 | 发送的自然面板坐标 | `W=1280, H=720` 时用可见点 `(100,300)` 验算 |
+|---|---|---|---|
+| 0° | 0 | `(x, y)` | `(100,300)` |
+| 90° | 3 | `(y, H−1−x)` | `(300,619)` |
+| 180° | 2 | `(W−1−x, H−1−y)` | `(1179,419)` |
+| 270° | 1 | `(W−1−y, x)` | `(979,100)` |
+
+**输入实测。** 同步改变测试页方向和 `setPhysicalModel`，核对角标、返回尺寸和实际可见方向。N11 只改 Activity 方向时枚举可能仍为 0。每版按 4 个方向 × 3 种模拟内容区（1×、2×、带黑边）各测四角区、中心和一次拖动。60 次点击、12 次拖动均通过，收到 192 个移动事件。起止点最大单轴误差 1 个客体像素，72/72 次 `pressure=0` 后均收到抬起。按键 A 的按下与释放各方向均通过。用客体状态和 ADB 截图交叉核对，并验证旋转前释放触点及按键。真实 Retina 窗口未测。
 
 #### B3.2　跨仓回放样例与结束条件
+
+**实机与回放分开判定。** 每版新建 8 个通道，另在 720p、1080p 各复用同一客户端重开 12 条流。两版合计 **64/64 重连出画，首个 `Image.seq` 均非零**。静态画面下，同组 12 条流首序号相同。受信的 `open_stream` 递增本地 `stream_epoch`，清空上一条流的已接受序号。首个有效序号可以是 0 或非零，无需等待 0。只在同一轮内比较序号并要求递增。下例的 `reset_seq` 表示重置客户端基线，保留 `seq=0` 验证兼容性。
 
 以下是两仓待落库的合成样例，不含真实标识或传输载荷。`active` 为初始授权，省略的 session 继承 W2。设备自然面板固定。`size` 是本次有效帧与测试内容区的宽高，`cw` 是校准后的顺时针角度。省略时沿用上一次有效几何，正常帧默认紧密排列，格式和字节数覆盖仅对当前事件生效。`down` 的预期为面板坐标。`release` 列出须在旧几何下释放的触点。`client_eof` 仅结束控制连接。`boot_changed` 撤销原授权，不能认领新一轮。
 
@@ -258,6 +355,8 @@ otool -L "$NEXT/bin/qemu-system-aarch64"
 ```
 
 **断言顺序。** 先验证会话与流，再校验格式、尺寸和长度，再接受递增序号。重复、乱序、旧流、坏帧不能改变有效画面或当前输入权。重新挂接后另测旧窗口回调不可删除新记录。输入授权变更与显示丢帧分别计数。
+
+**独立探针回放通过。** 上述 31/31 个事件符合预期，包括实机未观察到的 `0×0`、从 0 开始的新流、迟到回调和几何切换。假时钟在 1,999 ms 仍等待，2,000 ms 只报一次超时。结束时输入权已撤销，触点为空，流为 5，末序号为 0。另验 240 个投影和 48 个越界点。两仓 CI、真实窗口与版本兼容矩阵仍待执行。
 
 - [ ] Core 保存版本化样例、描述符清单、错误语义和兼容表。Manager 固定已评审提交并离线读取同一份内容。相关路径见[迁移表](ModAVD-macOS-Next-Layout.md)。Core 校验真实显示适配器和字节摘要，Manager 在测试中校验相同样例、控制行为和错误映射，不引入生产 gRPC 依赖，变更先让接收方兼读旧版，再更新生产方，最后才移除旧样例。
 - [ ] 至少测试当前 Manager × 当前 / 上一窗口、上一 Manager × 当前窗口，以及不支持此协议的旧 Manager。后者要明确拒绝或继续使用原 Classic 路径，不能通过旧方式泄露凭据。每格注明 N11 / N12、实机或夹具及支持范围。
@@ -418,6 +517,64 @@ python3 -B -I tests/macos/smoke.py --manager-source "$MANAGER_SOURCE" --gomodcac
 两份原始树匹配的是同一批 8 个差异块。优先检查容器、`leanToolbar`、`inWindowNav`、标题栏、遮罩与安全关机等既有变化，再单独移植 #774。该比对只说明文本前提，不能代替回放、编译、链接或窗口联调，也不能据此断言只需 13 个前置补丁。
 
 ## F　每组保存一份结果
+
+以下两表记录 2026-12-22 在 B0 同一台实体 Mac 上的结果，A 对应 N11，B 对应 N12。制品、许可与签名见 A3–A4。两组使用 P37 和普通 SDK 37.3.10 工具，关闭快照。原生 AVD 未声明 `disk_layout_version`。各组串行启动，未测试多开、跨引擎换盘或 Manager 租约交接。
+
+### N0a 无头冷启
+
+主验均为新盘首启、写入测试标记、`sync → emu kill`、二次冷启。时间按首启 / 二启分列，从启动请求起计秒，释放耗时单独从关机请求起算。
+
+| 项目 | A · N11 37.1.11（17204250） | B · N12 37.1.12（17269585） |
+|---|---|---|
+| 实验组合 | A1 / A2，独立 HOME、密钥与数据盘 | B1 / B2，规格相同，隔离根独立 |
+| 制品与镜像 | P37，8 / 8 / 7 / 7，Android 17，arm64-v8a，4096 B 页 | 同一镜像和工具，只切换 Preview 版本 |
+| 引擎与界面 | QEMU 11.0.2、HVF、gfxstream、KosmicKrisp，无 Classic 转交 | 同左，两版均无窗口，未测呈现 |
+| 运行归属 | console / 客体 ADB / gRPC 为 21000 / 21001 / 21002，内部 / 脚本为 21050 / 21049 | 21100 / 21101 / 21102，内部 / 脚本为 21150 / 21149 |
+| 时间序列 | QEMU 1.203 / 0.137，内部在线 23.544 / 18.406，脚本在线 24.647 / 19.531，就绪 25.580 / 20.534，设置前台 30.266 / 25.821，退出 35.882 / 30.819 | QEMU 0.657 / 0.136，内部在线 24.043 / 18.439，脚本在线 25.161 / 19.559，就绪 26.160 / 20.591，设置前台 29.988 / 24.277，退出 36.432 / 30.283 |
+| 运行质量 | 主验 2/2，五端口释放 0.925 / 0.923 秒，QEMU RSS 峰值 6107.2 / 4478.06 MiB。含补测共 8 次尝试，7 次进入客体 | 主验 2/2，五端口释放 0.914 / 0.951 秒，QEMU RSS 峰值 5445.8 / 4624.36 MiB。含补测共 7 次尝试，6 次进入客体 |
+| 画面压力与回放 | 1080 × 2400、420 dpi，未采帧 | 同左，画面结论见 N0b |
+| 宿主与隐私 | 同根双服务同钥，跨根分离，崩溃开关透传，未见转储 | 同左，联网有连接，未证实用途，见 A5 |
+| 结论 | **主验通过**。A7 严格离线退出未通过，A8 恢复通过 | **主验通过**。未在 N12 重做 A7，保留 N11 作回退 |
+
+两版主验均确认开机身份更新、旧标记保留、磁盘链一致，各 3 个覆盖盘离线检查通过。含补测共 15 次尝试，2 次因 `-no-qt` 在 QEMU 前失败。13 次进入客体均同步后正常发出关机请求，12 次启动器自然退出，另 1 次见 B2。APFS 最低可用 121.41 GiB，最终无残留进程、运行记录、持锁者或计划端口占用。
+
+### N0b 显示与输入
+
+沿用 A、B 两组，停机后调整测试面板，结束后恢复原配置。下表时间序列取 1080p 竖屏轮，从开机请求起计秒。首帧延迟单独从探针请求计到首个有效帧，不含 Android 启动和窗口呈现。
+
+| 项目 | A · N11 | B · N12 |
+|---|---|---|
+| 实验组合 | 独立 ARM64 C++ 探针，4 次实际冷启，含超限验证 | 同一探针与运动场景，2 次实际冷启 |
+| 制品与镜像 | 沿用 N0a 组合，720 × 1280 / 280 dpi、1080 × 1920 / 420 dpi | 同左，横屏通过方向切换验证 |
+| 引擎与界面 | 四项 RPC、ADB 截图、连续出画、探针输入通过。设置页切换收到 71 帧 | 四项 RPC 和三项独立检查通过，设置页切换收到 78 帧 |
+| 运行归属 | 沿用 A 组端口和 B2 的进程归属，32 条重连流均出画 | 沿用 B 组端口和相同归属，32 条重连流均出画 |
+| 时间序列 | QEMU 0.245，内部 / 脚本在线 28.094 / 29.218，就绪 30.106，设置前台 33.434，退出 1131.366，五端口释放 1131.919 | QEMU 0.173，内部 / 脚本在线 19.384 / 20.510，就绪 21.415，设置前台 24.542，退出 1082.583，五端口释放 1083.144 |
+| 运行质量 | 4/4 正常关闭，新通道首帧中位数 / P95 为 6.09 / 9.38 ms，720p 帧间隔最差一轮 P95 为 17.55 ms | 2/2 正常关闭，新通道首帧中位数 / P95 为 5.75 / 6.82 ms，720p 帧间隔最差一轮 P95 为 17.50 ms |
+| 画面压力与回放 | 720p 60.000 fps，CPU 6.78%，触摸 72/72，最大误差 1 px | 720p 60.000 fps，CPU 6.23%，触摸 72/72，最大误差 1 px。共用回放见 B3.2 |
+| 宿主与隐私 | APFS 最低可用 119.57 GiB，未见崩溃处理进程或转储 | APFS 最低可用 119.77 GiB，未见崩溃处理进程或转储 |
+| 结论 | **有条件通过**。按实测行序、流轮次和尺寸限制进入 N4 | **有条件通过**。同样需要适配，无需切换主候选 |
+
+**画面压力。** 主测每轮预热 30 秒、采样 120 秒，另做一次逐帧完整复制的短测（预热 5 秒、采样 30 秒）。源帧数按采样窗内首末绘制计数之差加一计算，无法推断首末帧之外的丢失。每行源帧数、收到数、有效数和唯一帧数相等，合并列出。窗内未见源计数或流序号缺口、重复或撕裂。
+载荷仅计像素，MB/s 按十进制。探针用 `getrusage` 统计 gRPC、解包与帧校验的总 CPU，单核为 100%。fps 和 CPU 按各轮秒数加权。用 `TASK_VM_INFO` 在开始、每 9 帧和结束时采样，RSS 和 `phys_footprint` 取观测峰值，间隔 P95 取各轮最大值。
+
+| 版本 | 返回尺寸 | 模式 × 轮数 | 帧数 | fps | MB/s | CPU % | RSS / phys MiB | P95 ms |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| N11 | 1280 × 720 | 只接收 × 3 | 21,602 | 60.000 | 221.185 | 6.78 | 41.89 / 32.44 | 17.55 |
+| N11 | 1080 × 1920 | 只接收 × 3 | 21,600 | 59.999 | 497.659 | 14.34 | 64.86 / 55.23 | 18.48 |
+| N11 | 1920 × 1080 | 只接收 × 1 | 7,200 | 59.999 | 497.658 | 15.31 | 59.42 / 45.55 | 18.20 |
+| N11 | 1280 × 720 | 另复制 × 1 | 1,800 | 59.999 | 221.180 | 7.12 | 40.31 / 29.47 | 17.46 |
+| N11 | 1080 × 1920 | 另复制 × 1 | 1,800 | 59.999 | 497.657 | 16.10 | 69.47 / 57.19 | 18.45 |
+| N12 | 1280 × 720 | 只接收 × 3 | 21,600 | 60.000 | 221.184 | 6.23 | 40.45 / 28.14 | 17.50 |
+| N12 | 1080 × 1920 | 只接收 × 3 | 21,599 | 59.997 | 497.639 | 14.47 | 71.23 / 63.77 | 18.66 |
+| N12 | 1920 × 1080 | 只接收 × 1 | 7,199 | 59.984 | 497.534 | 14.72 | 60.95 / 51.20 | 18.36 |
+| N12 | 1280 × 720 | 另复制 × 1 | 1,799 | 59.966 | 221.058 | 6.37 | 40.39 / 29.53 | 17.57 |
+| N12 | 1080 × 1920 | 另复制 × 1 | 1,801 | 60.002 | 497.679 | 15.64 | 64.41 / 53.56 | 18.42 |
+
+采样窗内 108,000 张源帧均收到且有效，其中 100,800 帧只接收，7,200 帧另复制。720p 只接收时，相对同场景未订阅的短基准，QEMU 平均 CPU 增量为 +4.65 / +6.06 个百分点，WindowServer 为 +2.22 / −0.55 个百分点（N11 / N12）。负值可能来自基准波动。采样期间系统热状态 0、内存压力 1。6 轮均先同步再关机，五端口释放耗时 0.919–1.343 秒。配置恢复，磁盘链与 N0a 基线一致，最终无残留。
+
+**未证实或未执行。** 线上首序号恒为 0 的预期未通过。实机未见零尺寸帧，边缘 RGB 差异与 A7 等待的成因待查。未测 MMAP、剪贴板、实际上传与窗口呈现、真实 Retina 和中文组合输入、双向身份与跨版本挂接、宿主睡眠与心跳、音频切换、游戏、签名分发和升级。N4 先验证 Qt，失败时保留无头组合。
+
+### 后续复测模板
 
 | 项目 | 待填内容 |
 |---|---|
