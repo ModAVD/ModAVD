@@ -1,6 +1,10 @@
 # macOS ARM64 打包
 
-这里仅放生产构建与装配工具。管理器来自指定的干净 ModAVDManager 提交，SDK 与核心来自明确选择的本地输入；装配不启动模拟器、不接受许可，也不覆盖已有包。默认本地输入；显式选择独立组件时可复用在线缓存，离线使用 `--components-dir`。构建和复制期间保留至少 20 GiB 可用空间。Python 3.11+、Manager 的 go.mod 所钉工具链和 macOS SDK 用于构建；运行包中的组件、诊断和问题包功能直接使用 Go CLI，不需要 Python。
+本目录提供 macOS 构建与装配工具。管理器来自指定的干净 ModAVDManager 提交，SDK 与核心来自明确选择的本地输入。装配不启动模拟器、不接受许可，也不覆盖已有包。默认本地输入。显式选择独立组件时可复用在线缓存，离线使用 `--components-dir`。构建和复制期间保留至少 20 GiB 可用空间。Python 3.11+、Manager 的 go.mod 所钉工具链和 macOS SDK 用于构建。运行包中的组件、诊断和问题包功能直接使用 Go CLI，不需要 Python。
+
+打包完成后，按[发行指南](../../docs/macos/RELEASE.md)生成更新归档并验证离线更新。Apple Silicon 上的 Next 引擎迁移仍在规划中，见[路线图](../../docs/macos/ModAVD-macOS-Next-Roadmap.md)、[验收清单](../../docs/macos/ModAVD-macOS-Next-Checks.md)和[目录迁移表](../../docs/macos/ModAVD-macOS-Next-Layout.md)。
+
+新增 macOS 设计、规划、验收清单或发行流程文档请放在 [`docs/macos/`](../../docs/macos/)，文件名不带日期，并从这里或相关文档添加相对链接。配套 README 和组件契约留在工具旁。
 
 ## 选择管理器输入
 
@@ -66,7 +70,7 @@ python3 ports/macos/package.py verify --output /path/to/new/ModAVD
 
 装配核对精确 Manager 源码/构建收据、SDK 逐文件摘要、ARM64 Mach-O、代码签名和包清单。拒绝特殊文件、大小写冲突、越出所属目录单元的链接、输入输出嵌套与已有输出路径。文件优先 APFS clone，失败后检查空间再复制；新目录原子发布。`PACKAGE-MANIFEST.json` schema 3 核对随更新替换的程序文件。装配时显式选中的 APK 也纳入清单。已有本地组件和用户数据可独立维护。SDK 在装配时由 Manager 按组件收据验收。旧版 schema 2 仍可用原有整包范围校验。
 
-代码签名使用输入已有签名和 Manager 本地 ad-hoc 签名，校验的是完整性。Developer ID、公证、下载隔离与远端发布须按发行流程单独完成；装配成功不声明这些验收已通过。机器验收结果、截图和日志保存在仓库外并提交对应 issue。
+代码签名使用输入已有签名和 Manager 本地 ad-hoc 签名，校验的是完整性。Developer ID、公证、下载隔离与远端发布须按[公开发行流程](../../docs/macos/RELEASE.md#public-distribution)单独完成。装配成功不声明这些验收已通过。机器验收结果、截图和日志保存在仓库外并提交对应 issue。
 
 ## 本机验证硬件虚拟化
 

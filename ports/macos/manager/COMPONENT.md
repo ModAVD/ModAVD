@@ -21,7 +21,7 @@ python3 -B "$BUILDER/ports/macos/manager/build.py" \
 
 ZIP 只含 `ModAVD.app`、`tools/modavd`、`tools/modavd-manager`、`LICENSE`、`NOTICE`、`.modavd-manager-build.json` 和 `SHA256SUMS.json`。schema 4 收据记录管理器 tag、M、commit/tree、构建器提交、协议、平台、Go、检查与签名状态，以及签名前二进制和客体摘要，不含 B 或核心 build。plist 的两个版本都为 M。构建器解到新目录，复核文件白名单、摘要、执行权限、纯 ARM64、部署目标、工具严格签名、应用 deep/strict 签名以及各入口回报的版本和协议。独立图形入口和 app 内入口分别签名，签后不要求字节相同。
 
-**ad-hoc 签名只验证完整性**，不是 Developer ID、苹果公证或 Gatekeeper 发行验证，无需证书或凭据。整包 `release.py --distribution` 的检查不变。
+**ad-hoc 签名只验证完整性**，不是 Developer ID、苹果公证或 Gatekeeper 发行验证，无需证书或凭据。整包 `release.py --distribution` 的检查不变，见[公开发行要求](../../../docs/macos/RELEASE.md#public-distribution)。
 
 ## 用冻结记录装配
 

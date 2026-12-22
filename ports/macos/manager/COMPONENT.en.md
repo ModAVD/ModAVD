@@ -21,7 +21,7 @@ The builder checks the tag and checkout before injecting M into an archived **te
 
 The ZIP contains only `ModAVD.app`, `tools/modavd`, `tools/modavd-manager`, `LICENSE`, `NOTICE`, `.modavd-manager-build.json` and `SHA256SUMS.json`. The schema 4 build receipt identifies the Manager tag, version, revision and tree, builder commit, protocol, platform, Go, checks, pre-signing hashes, guest hashes and signing status; it contains no package version or core build. Both plist versions are M. After extraction into a fresh directory the builder checks the file inventory, hashes, executable modes, thin ARM64 slices, deployment target, strict tool signatures, deep/strict bundle signature, and version/protocol replies. The standalone GUI and bundle executable are signed separately and need not be byte-for-byte identical.
 
-Signing is **ad hoc for integrity only**: no Developer ID, notarization or Gatekeeper distribution claim. No signing key or credentials are required. The separate `release.py --distribution` whole-package checks are unchanged.
+Signing is **ad hoc for integrity only**: no Developer ID, notarization or Gatekeeper distribution claim. No signing key or credentials are required. The separate `release.py --distribution` whole-package checks are unchanged. See the [public distribution requirements](../../../docs/macos/RELEASE.md#public-distribution).
 
 ## Assemble a package from frozen inputs
 
