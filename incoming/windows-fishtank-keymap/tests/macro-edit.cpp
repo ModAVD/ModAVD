@@ -37,15 +37,14 @@ int main() {
     CHECK(macro(0) == source && doc["macros"].toArray().size() == 2);
     CHECK(macro(1)["name"] == "Pair (2)" && macro(1)["viewport"] == portrait);
     CHECK(action(0) == action(1) && action(0)["macroId"] == macro(1)["id"]);
-    CHECK(macroAnchor(macro(1)) == QJsonArray({0.5, 0.25}));
-    CHECK(macro(1)["onPress"].toArray()[2].toObject()["point"] == QJsonArray({0.25, 0.5}));
-    const auto swipe = macro(1)["onRelease"].toArray().first().toObject();
-    CHECK(swipe["from"] == QJsonArray({0.75, 0.125}) && swipe["to"] == QJsonArray({0.5, 0.75}));
-    CHECK(swipe["durationMs"] == 120 && swipe["slot"] == 1);
-    for (int pass = 0; pass < 3; ++pass) {
-        CHECK(editMacros(doc, profile, landscape) == MacroEdit::Ok);
+    // The window shows the guest upright at every rotation. Macros must stay
+    // where they are, as ordinary controls do, including between 90 and 270.
+    for (int turn : {90, 270, 90, 180, 0}) {
+        auto view = turn % 180 ? portrait : landscape;
+        view.insert("rotation", turn);
+        CHECK(editMacros(doc, profile, view) == MacroEdit::Ok);
+        CHECK(macro(1)["viewport"] == view && profile["viewport"] == view);
         CHECK(macro(1)["onPress"] == source["onPress"] && macro(1)["onRelease"] == source["onRelease"]);
-        CHECK(editMacros(doc, profile, portrait) == MacroEdit::Ok);
     }
     CHECK(doc["macros"].toArray().size() == 2);
     CHECK(editMacros(doc, profile, landscape) == MacroEdit::Ok);
@@ -75,5 +74,5 @@ int main() {
     doc.insert("macros", QJsonArray{});
     CHECK(editMacros(doc, profile, portrait) == MacroEdit::Missing);
     CHECK(profile == before && doc["macros"].toArray().isEmpty());
-    std::puts("OK: rotation, shared bindings, bounded translation, missing and full libraries");
+    std::puts("OK: upright adaptation, shared bindings, bounded translation, missing and full libraries");
 }
