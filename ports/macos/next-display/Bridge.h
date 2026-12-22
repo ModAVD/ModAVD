@@ -11,10 +11,10 @@ typedef struct {
     uint32_t width, height, rotation, seq;
     uint64_t epoch, geometry;
     uint32_t panelWidth, panelHeight;
+    int32_t active;
 #ifdef ND_TESTING
     int32_t stamp;
 #endif
-    int32_t active;
 } NDFrame;
 typedef struct {
     uint64_t epoch, received, valid, invalid, duplicates, superseded, gaps, geometry, first_seq;

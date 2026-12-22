@@ -56,7 +56,7 @@ extension DisplayApp {
             active = false
             canvas.live = false
         }
-        return checkModifierEvents { key, flags in
+        func flagsChanged(_ key: UInt16, _ flags: NSEvent.ModifierFlags) -> Set<UInt16> {
             let event = NSEvent.keyEvent(
                 with: .flagsChanged, location: .zero, modifierFlags: flags, timestamp: clockNow(),
                 windowNumber: win.windowNumber, context: nil, characters: "",
@@ -64,12 +64,37 @@ extension DisplayApp {
             canvas.flagsChanged(with: event)
             return Set(canvas.keys.keys)
         }
+        let count = checkModifierEvents(flagsChanged)
+        for command: UInt16 in [55, 54] {
+            precondition(flagsChanged(56, .shift) == [56])
+            for key: UInt16 in [0, 1] {
+                let down = NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: .shift, timestamp: clockNow(),
+                    windowNumber: win.windowNumber, context: nil, characters: "A",
+                    charactersIgnoringModifiers: "a", isARepeat: false, keyCode: key)!
+                canvas.keyDown(with: down)
+            }
+            precondition(Set(canvas.keys.keys) == [0, 1, 56])
+            precondition(flagsChanged(command, [.command, .shift]) == [56])
+            // AppKit swallows both ordinary releases.
+            precondition(flagsChanged(command, .shift) == [56])
+            precondition(flagsChanged(56, []).isEmpty)
+        }
+        return count
     }
 
     func runProbe() {
         let modifiers = probeModifiers()
+        let previous = label.stringValue
+        inputCompleted(1, text: true, epoch: canvas.viewport.epoch)
+        active = true
+        inputCompleted(1, text: false, epoch: canvas.viewport.epoch + 1)
+        active = false
+        precondition(label.stringValue == previous && events == 0 && failures == 0)
         canvas.probeRejectedFrames()
-        canvas.meter.begin(NDStats())
+        canvas.probeMissingDrawable()
+        precondition(canvas.meter.begin(NDStats()))
+        precondition(!canvas.meter.begin(NDStats()))
         var n = 0
         _ = Timer.scheduledTimer(withTimeInterval: 1.0 / 50.0, repeats: true) { [self] t in
             n += 1
@@ -78,19 +103,25 @@ extension DisplayApp {
                 return
             }
             t.invalidate()
-            canvas.meter.end(NDStats()) { [self] stats in
+            let accepted = canvas.meter.end(NDStats()) { [self] stats in
                 writeReport(["probe": summary(), "sample": stats, "modifier_events": modifiers])
                 finish()
             }
+            precondition(accepted && !canvas.meter.begin(NDStats()))
+            precondition(!canvas.meter.end(NDStats()) { _ in preconditionFailure("duplicate end") })
         }
     }
     func listen() {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            while let line = readLine(), line.utf8.count < 80 {
+            while let line = readLine() {
+                guard line.utf8.count <= 80 else {
+                    DispatchQueue.main.async { writeReport(["error": "command_too_long"]) }
+                    continue
+                }
                 DispatchQueue.main.async { [weak self] in self?.labCommand(line) }
                 if line == "close" { return }
             }
-            DispatchQueue.main.async { [weak self] in self?.win.performClose(nil) }
+            DispatchQueue.main.async { [weak self] in self?.finish() }
         }
     }
     func mouseEvent(_ px: Int, _ py: Int, _ action: Int) {
@@ -147,10 +178,11 @@ extension DisplayApp {
             disconnect()
             out = summary()
         case "reconnect": reconnect()
-        case "begin": canvas.meter.begin(nd_stats(ptr))
-        case "end" where canvas.meter.measuring:
-            canvas.meter.end(nd_stats(ptr)) { writeReport($0) }
-            return
+        case "begin":
+            if !canvas.meter.begin(nd_stats(ptr)) { out = ["error": "measurement_busy"] }
+        case "end":
+            if canvas.meter.end(nd_stats(ptr), reply: { writeReport($0) }) { return }
+            out = ["error": "not_measuring"]
         case "project" where p.count == 1 && [1, 2].contains(p[0]):
             if let r = try? canvas.projectedFixture(p[0]) { out = r } else { out = ["error": "target"] }
         case "focus-loss":
@@ -238,7 +270,7 @@ extension DisplayApp {
             canvas.insertText(
                 c == "commit" ? "中文测试" : "abc", replacementRange: NSRange(location: NSNotFound, length: 0))
         case "close":
-            win.performClose(nil)
+            finish()
             return
         default: out = ["error": "unsupported"]
         }

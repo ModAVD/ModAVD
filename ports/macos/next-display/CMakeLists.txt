@@ -4,12 +4,27 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_CURRENT_BINARY_DIR)
 endif()
 set(CMAKE_OSX_ARCHITECTURES arm64)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
+# Configure builds OpenSSL. Ninja runs separately, so put the same values
+# in the actual compiler, linker, archive, generator and Swift commands.
+set(nd_epoch 1735689600)
 set(ENV{ZERO_AR_DATE} 1)
-set(ENV{SOURCE_DATE_EPOCH} 1735689600)
+set(ENV{SOURCE_DATE_EPOCH} ${nd_epoch})
+set(nd_env /usr/bin/env ZERO_AR_DATE=1 SOURCE_DATE_EPOCH=${nd_epoch})
 project(NextDisplay LANGUAGES C CXX)
 if(NOT APPLE OR NOT CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64")
   message(FATAL_ERROR "NextDisplay requires an Apple Silicon Mac")
 endif()
+foreach(lang C CXX)
+  foreach(stage COMPILER LINKER)
+    list(PREPEND CMAKE_${lang}_${stage}_LAUNCHER ${nd_env})
+  endforeach()
+  foreach(step CREATE APPEND FINISH)
+    set(rule CMAKE_${lang}_ARCHIVE_${step})
+    if(DEFINED ${rule} AND NOT "${${rule}}" STREQUAL "")
+      list(TRANSFORM ${rule} PREPEND "/usr/bin/env ZERO_AR_DATE=1 SOURCE_DATE_EPOCH=${nd_epoch} ")
+    endif()
+  endforeach()
+endforeach()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_FIND_USE_PACKAGE_REGISTRY OFF)
@@ -28,7 +43,7 @@ set(controller "${gen}/emulator_controller")
 add_custom_command(
   OUTPUT "${controller}.pb.cc" "${controller}.grpc.pb.cc"
          "${controller}.pb.h" "${controller}.grpc.pb.h" "${gen}/controller.pb"
-  COMMAND protobuf::protoc -I "${gen}" -I "${pb_src}/src" --include_imports
+  COMMAND ${nd_env} "$<TARGET_FILE:protobuf::protoc>" -I "${gen}" -I "${pb_src}/src" --include_imports
           "--descriptor_set_out=${gen}/controller.pb" "--cpp_out=${gen}" "--grpc_out=${gen}"
           "--plugin=protoc-gen-grpc=$<TARGET_FILE:grpc_cpp_plugin>" emulator_controller.proto
   DEPENDS protobuf::protoc grpc_cpp_plugin "${controller}.proto" "${pb_src}/src/google/protobuf/empty.proto"
@@ -53,8 +68,10 @@ endif()
 list(TRANSFORM swift_files PREPEND "${src}/")
 set(obj "${out}/NextDisplay.swift.o")
 add_custom_command(OUTPUT "${obj}"
-  COMMAND xcrun --sdk macosx swiftc -swift-version 5 -O -whole-module-optimization -parse-as-library
+  COMMAND ${nd_env} xcrun --sdk "${sdk}" swiftc -swift-version 5 -O -whole-module-optimization -parse-as-library
           -target arm64-apple-macos${CMAKE_OSX_DEPLOYMENT_TARGET} -module-name NextDisplay
+          -file-prefix-map "${out}=." -file-prefix-map "${CMAKE_SOURCE_DIR}=src"
+          -file-prefix-map "${src}/../../../tests=tests"
           -sdk "${sdk}" -module-cache-path "${out}/swiftcache" ${swift_flags}
           -import-objc-header "${src}/Bridge.h" -emit-object ${swift_files} -o "${obj}"
   DEPENDS ${swift_files} Bridge.h VERBATIM)

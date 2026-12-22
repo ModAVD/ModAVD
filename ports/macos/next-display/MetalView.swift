@@ -44,7 +44,7 @@ final class MetalCanvas: NSView {
     }
     #if ND_TESTING
         var lastStamp: Int32 = -1
-        private var failAllocation = false
+        private var failAllocation = false, failDrawable = false
     #endif
     var standby: ((Bool) -> Void)?
     var cursorHint: ((String) -> Void)?
@@ -190,13 +190,32 @@ final class MetalCanvas: NSView {
         e.endEncoding()
         return true
     }
+    // restoreVisibility runs on the existing timer. A single static frame
+    // can recover from a missing drawable without polling on the main queue.
+    private func retryPresentation(_ slot: Int, _ epoch: UInt64, _ seq: UInt32) {
+        guard live, front == slot, viewport.epoch == epoch, viewport.seq == seq,
+            retryBudget > 0, !pendingVisible
+        else { return }
+        retryBudget -= 1
+        pendingVisible = true
+        #if ND_TESTING
+            retries += 1
+        #endif
+    }
+    private func nextDrawable() -> CAMetalDrawable? {
+        #if ND_TESTING
+            if failDrawable { return nil }
+        #endif
+        return surface.nextDrawable()
+    }
     private func draw(_ slot: Int, new: Bool) {
         let fence = fences[slot]
-        guard let tex = pool[slot], let cmd = queue.makeCommandBuffer(), let out = surface.nextDrawable()
+        guard let tex = pool[slot], let cmd = queue.makeCommandBuffer(), let out = nextDrawable()
         else {
             fence.signal()
+            retryPresentation(slot, viewport.epoch, viewport.seq)
             #if ND_TESTING
-                meter.late += 1
+                meter.busy()
             #endif
             return
         }
@@ -221,19 +240,12 @@ final class MetalCanvas: NSView {
                 // without a presentation. Keep only the newest static frame.
                 if !t.isFinite || t <= 0 {
                     DispatchQueue.main.async { [weak self] in
-                        guard let s = self, s.live, s.front == slot, s.viewport.epoch == epoch,
-                            s.viewport.seq == seq, s.retryBudget > 0
-                        else { return }
-                        s.retryBudget -= 1
-                        #if ND_TESTING
-                            s.retries += 1
-                        #endif
-                        s.pendingVisible = true
+                        self?.retryPresentation(slot, epoch, seq)
                     }
                 }
             }
             #if ND_TESTING
-                record.submitted += 1
+                record.submit()
             #endif
         }
         cmd.addCompletedHandler { done in
@@ -246,6 +258,34 @@ final class MetalCanvas: NSView {
         cmd.commit()
     }
     #if ND_TESTING
+        // Force missing drawables for a static frame. The next tick may retry
+        // the same slot, but a permanently missing drawable must not spin.
+        func probeMissingDrawable() {
+            live = true
+            failDrawable = true
+            front = 0
+            viewport = Projection(width: 1, height: 1, epoch: 1, seq: 2)
+            pool[0] = texture(1, 1, .rgba8Unorm, .shaderRead)
+            precondition(pool[0] != nil)
+            retryBudget = 1
+            retryPresentation(0, 0, 2)
+            retryPresentation(0, 1, 1)
+            precondition(!pendingVisible && retryBudget == 1)
+            for expected in [true, false] {
+                precondition(fences[0].wait(timeout: .now()) == .success)
+                pendingVisible = false
+                draw(0, new: true)
+                precondition(pendingVisible == expected && retryBudget == 0)
+            }
+            precondition(fences[0].wait(timeout: .now()) == .success)
+            fences[0].signal()
+            live = false
+            failDrawable = false
+            pool[0] = nil
+            front = -1
+            viewport = Projection()
+        }
+
         // Force both early returns in the real upload path. No guest is attached.
         func probeRejectedFrames() {
             let previous = standby
@@ -347,7 +387,7 @@ final class MetalCanvas: NSView {
         }
         if at < 0 {
             #if ND_TESTING
-                meter.late += 1
+                meter.busy()
             #endif
             return
         }

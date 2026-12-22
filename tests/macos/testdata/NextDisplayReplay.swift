@@ -121,6 +121,13 @@ struct Replay {
         precondition(nd_decide(7, 7, -1, 73, 1, 1080, 2400, 10_368_000) == ND_ACCEPT)
         precondition(nd_decide(7, 7, -1, 74, 1, 2400, 2400, 23_040_000) == ND_INVALID)
         precondition(nd_decide(7, 7, 0, 1, 1, 864, 1920, 6_635_520) == ND_ACCEPT)
+        precondition(nd_matches_panel(864, 1920, 1080, 2400) != 0)
+        precondition(nd_matches_panel(864, 1919, 1080, 2400) != 0)
+        precondition(nd_matches_panel(1919, 864, 2400, 1080) != 0)
+        precondition(nd_matches_panel(865, 1920, 1080, 2400) == 0)
+        precondition(nd_matches_panel(720, 1280, 1080, 2400) == 0)
+        precondition(nd_matches_panel(864, 1920, 0, 0) == 0)
+        precondition(nd_matches_panel(UInt32.max, 1, 1, UInt32.max) == 0)
         let tall = Projection(
             width: 864, height: 1920, box: Box(w: 864, h: 1920),
             panelWidth: 1080, panelHeight: 2400)

@@ -67,7 +67,16 @@ extension MetalCanvas: NSTextInputClient {
         }
     }
     func modifiers(_ e: NSEvent) {
-        guard live, owner?.active == true, !isEditing, let code = Self.keysByCode[e.keyCode] else { return }
+        guard live, owner?.active == true, !isEditing else { return }
+        // AppKit can consume the keyUp of an ordinary key held across a
+        // Command shortcut. Keep physical modifiers until their own release.
+        if e.modifierFlags.contains(.command) {
+            for (key, code) in keys where modifierDown(key, e.modifierFlags, held: true) == nil {
+                keys.removeValue(forKey: key)
+                owner?.sendKey(code, false, viewport.epoch)
+            }
+        }
+        guard let code = Self.keysByCode[e.keyCode] else { return }
         guard let down = modifierDown(e.keyCode, e.modifierFlags, held: keys[e.keyCode] != nil) else { return }
         if down && keys[e.keyCode] == nil {
             keys[e.keyCode] = code

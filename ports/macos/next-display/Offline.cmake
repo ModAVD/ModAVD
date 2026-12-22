@@ -58,8 +58,17 @@ set(HAVE_PIPE2 OFF CACHE INTERNAL "No pipe2 before macOS 27" FORCE)
 
 # FindOpenSSL needs headers and archives at configure time. Use an isolated
 # build per deployment target and SDK. Never fall back to the host prefix.
-execute_process(COMMAND xcrun --sdk macosx --show-sdk-path OUTPUT_VARIABLE sdk
-                OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+set(sdk "${CMAKE_OSX_SYSROOT}")
+if(NOT sdk)
+  set(sdk macosx)
+endif()
+if(NOT IS_ABSOLUTE "${sdk}")
+  execute_process(COMMAND xcrun --sdk "${sdk}" --show-sdk-path OUTPUT_VARIABLE sdk
+                  OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+endif()
+if(NOT IS_DIRECTORY "${sdk}/usr/lib/swift")
+  message(FATAL_ERROR "Expected a macOS SDK in CMAKE_OSX_SYSROOT")
+endif()
 # Configure builds from relative paths. OpenSSL stores CFLAGS verbatim in
 # libcrypto, so an absolute -ffile-prefix-map here would leak the build root.
 set(ssl_flags "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET} -O2")

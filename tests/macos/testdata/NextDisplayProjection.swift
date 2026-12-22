@@ -3,6 +3,10 @@ import Foundation
 @main
 struct ProjectionTests {
     static func main() {
+        for rotation in [Int.min, -1, 4, Int.max] {
+            let g = Projection(width: 1, height: 1, rot: rotation, box: Box(w: 1, h: 1))
+            precondition(g.cw == -1 && g.place(0, 0) == nil)
+        }
         var count = 0
         var rejected = 0
         var scenarios = 0

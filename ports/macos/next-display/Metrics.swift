@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import Metal
 import QuartzCore
 
 typealias DataRow = [String: Any]
@@ -36,7 +35,9 @@ struct Mark {
     var epoch: UInt64
 }
 final class Meter: @unchecked Sendable {
-    let lock = NSLock()
+    private let lock = NSLock()
+    private enum Phase { case idle, recording, draining }
+    private var phase = Phase.idle
     private var marks: [Mark] = []
     private var samples: [Mark] = []
     private var total = 0, nonpositive = 0, gpuErrors = 0
@@ -44,8 +45,17 @@ final class Meter: @unchecked Sendable {
     private var sampleCPU = 0.0, rss: UInt64 = 0, memory: UInt64 = 0, samplesM = 0
     private var baseline = NDStats()
     private var startSubmitted = 0, startLate = 0, startFailures = 0, startNoTime = 0
-    var submitted = 0, late = 0
-    private(set) var measuring = false
+    private var submitted = 0, late = 0
+    func submit() {
+        lock.lock()
+        submitted += 1
+        lock.unlock()
+    }
+    func busy() {
+        lock.lock()
+        late += 1
+        lock.unlock()
+    }
     func didPresent(_ time: Double, _ seq: UInt32, _ stamp: Int32, _ epoch: UInt64) {
         lock.lock()
         defer { lock.unlock() }
@@ -57,7 +67,7 @@ final class Meter: @unchecked Sendable {
         total += 1
         marks.append(m)
         if marks.count > 180 { marks.removeFirst(60) }
-        if measuring && time >= start && (stop <= 0 || time < stop) { samples.append(m) }
+        if phase != .idle && time >= start && (phase == .recording || time < stop) { samples.append(m) }
     }
     func failure() {
         lock.lock()
@@ -74,10 +84,11 @@ final class Meter: @unchecked Sendable {
             "last_presented": round3(marks.last?.time ?? 0),
         ]
     }
-    func begin(_ stats: NDStats) {
-        let r = nd_resources()
+    func begin(_ stats: NDStats) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        guard phase == .idle else { return false }
+        let r = nd_resources()
         baseline = stats
         startSubmitted = submitted
         startLate = late
@@ -90,20 +101,34 @@ final class Meter: @unchecked Sendable {
         samples.removeAll(keepingCapacity: true)
         stop = 0
         start = clockNow()
-        measuring = true
+        phase = .recording
+        return true
     }
     func sample() {
-        if !measuring || stop > 0 { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard phase == .recording else { return }
         let r = nd_resources()
         memory = max(memory, r.footprint)
         rss = max(rss, r.rss)
         samplesM += 1
     }
-    func end(_ stats: NDStats, reply: @escaping (DataRow) -> Void) {
-        let r = nd_resources()
+    func end(_ stats: NDStats, reply: @escaping (DataRow) -> Void) -> Bool {
         lock.lock()
+        guard phase == .recording else {
+            lock.unlock()
+            return false
+        }
+        // Freeze counters now. While draining, accept only delayed presentation
+        // timestamps within this interval. A second begin/end cannot take it over.
+        phase = .draining
         stop = clockNow()
-        let s = stop - start
+        let r = nd_resources()
+        let first = start, last = stop, initial = baseline
+        let memorySamples = samplesM + 1
+        let failed = gpuErrors - startFailures
+        let missing = nonpositive - startNoTime
+        let s = last - first
         let submittedCount = submitted - startSubmitted
         let busyCount = late - startLate
         let mem = max(r.footprint, memory)
@@ -112,11 +137,10 @@ final class Meter: @unchecked Sendable {
         lock.unlock()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [self] in
             lock.lock()
-            measuring = false
-            let times = samples.filter { $0.time >= start && $0.time < stop }.sorted { $0.time < $1.time }
-            let failed = gpuErrors - startFailures
-            let missing = nonpositive - startNoTime
+            let collected = samples
+            phase = .idle
             lock.unlock()
+            let times = collected.filter { $0.time >= first && $0.time < last }.sorted { $0.time < $1.time }
             let valid = times.filter { $0.stamp >= 0 }
             var dt = [Double]()
             var gaps = 0
@@ -147,11 +171,11 @@ final class Meter: @unchecked Sendable {
             var info: DataRow = [
                 "seconds": round3(s), "cpu_pct": round3(cpu),
                 "peak_rss_mib": round3(Double(peakRSS) / 1_048_576),
-                "peak_phys_mib": round3(Double(mem) / 1_048_576), "memory_samples": samplesM + 1,
+                "peak_phys_mib": round3(Double(mem) / 1_048_576), "memory_samples": memorySamples,
                 "presented": times.count, "unique": unique.count, "fps": s > 0 ? round3(Double(unique.count) / s) : 0,
                 "all_presented_fps": s > 0 ? round3(Double(times.count) / s) : 0,
-                "first_ms": round3(((unique.first?.time ?? start) - start) * 1000),
-                "last_ms": round3(((unique.last?.time ?? start) - start) * 1000),
+                "first_ms": round3(((unique.first?.time ?? first) - first) * 1000),
+                "last_ms": round3(((unique.last?.time ?? first) - first) * 1000),
                 "interval_count": dt.count, "over_25ms": dt.filter { $0 > 25.0 }.count,
                 "p50_ms": round3(percentile(dt, 0.50)),
                 "p95_ms": round3(percentile(dt, 0.95)), "p99_ms": round3(percentile(dt, 0.99)),
@@ -159,17 +183,18 @@ final class Meter: @unchecked Sendable {
                 "present_gaps": gaps, "duplicate": repeated, "unreadable": times.count - valid.count,
                 "out_of_order": tears, "submitted": submittedCount, "busy": busyCount, "gpu_errors": failed,
                 "no_time": missing,
-                "single_epoch": stats.epoch == baseline.epoch, "brew_images": r.brew,
+                "single_epoch": stats.epoch == initial.epoch, "brew_images": r.brew,
             ]
-            if stats.epoch == baseline.epoch {
-                info["received"] = stats.received - baseline.received
-                info["valid"] = stats.valid - baseline.valid
-                info["skipped"] = stats.superseded - baseline.superseded
-                info["seq_gaps"] = stats.gaps - baseline.gaps
-                info["bad"] = stats.invalid - baseline.invalid
+            if stats.epoch == initial.epoch {
+                info["received"] = stats.received - initial.received
+                info["valid"] = stats.valid - initial.valid
+                info["skipped"] = stats.superseded - initial.superseded
+                info["seq_gaps"] = stats.gaps - initial.gaps
+                info["bad"] = stats.invalid - initial.invalid
             }
             reply(info)
         }
+        return true
     }
 }
 #endif

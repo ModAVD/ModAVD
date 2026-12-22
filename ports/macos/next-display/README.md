@@ -21,7 +21,6 @@
 
 ```sh
 umask 077
-export ZERO_AR_DATE=1 SOURCE_DATE_EPOCH=1735689600
 cmake -S ports/macos/next-display -B "$BUILD" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_SYSROOT="$(xcrun --sdk macosx --show-sdk-path)" \
   -DND_ARCHIVES="$ND_ARCHIVES" -DND_PROTO="$ND_PROTO"
@@ -33,18 +32,18 @@ xcrun vtool -show-build "$BIN"
 shasum -a 256 "$BIN" "$BUILD/generated/controller.pb"
 ```
 
-编译时用 `-ffile-prefix-map` 归一化路径，OpenSSL 在单独目录使用相对源码路径。每次构建都用 [VerifyGenerated.cmake](VerifyGenerated.cmake) 对照 N0b 的五项 SHA-256，覆盖含依赖的描述符、两份 C++ 源码和两份头文件。生成命令与依赖版本见 [CMakeLists.txt](CMakeLists.txt) 和 [Offline.cmake](Offline.cmake)。复核可在另一个全新目录、同一 SDK 与工具链下重复构建并比较摘要。
+CMake 为配置阶段和 Ninja 生成的构建命令固定归档时间与构建时间。C/C++ 使用 `-ffile-prefix-map`，Swift 使用 `-file-prefix-map`，OpenSSL 在单独目录使用相对源码路径。Swift 和 OpenSSL 使用所选的 `CMAKE_OSX_SYSROOT`。每次构建都用 [VerifyGenerated.cmake](VerifyGenerated.cmake) 对照 N0b 的五项 SHA-256，覆盖含依赖的描述符、两份 C++ 源码和两份头文件。生成命令与依赖版本见 [CMakeLists.txt](CMakeLists.txt) 和 [Offline.cmake](Offline.cmake)。复核可在另一个全新目录、同一 SDK 与工具链下重复构建并比较摘要。
 
 产物为本机 ad-hoc 签名的 arm64 应用，第三方声明在包内 `Contents/Resources/Legal`。仅供本地验证。
 
 ## 连接和操作
 
-由可信的本地测试启动器核实目标进程与端口归属后，以 `--attach` 启动包内可执行文件。父进程把匿名管道接到标准输入，依次写入十进制端口和凭据原值，每行以 LF 结束。仅接受回环地址的测试端口 21002 和 21102。不要通过命令行、环境变量、文件或日志传递凭据。加上 `--supervised` 时，启动器保持写端打开，关闭写端产生 EOF 才请求窗口退出，普通字节不触发退出。直接双击只显示未连接窗口。此处不包含私有启动器，也未实现发行环境的进程身份互验或心跳。
+由可信的本地测试启动器核实目标进程与端口归属后，以 `--attach` 启动包内可执行文件。父进程把匿名管道接到标准输入，依次写入十进制端口和凭据原值，每行以 LF 结束。仅接受回环地址的测试端口 21002 和 21102。不要通过命令行、环境变量、文件或日志传递凭据。加上 `--supervised` 时，启动器保持写端打开，关闭写端产生 EOF 才请求窗口退出，普通字节不触发退出。受管启动仅在首次就绪之前报告连接错误或首帧超时。就绪后的重连状态由窗口显示。直接双击只显示未连接窗口。此处不包含私有启动器，也未实现发行环境的进程身份互验或心跳。
 
 - 连接时检查 `getStatus`，并要求无凭据和错误凭据的请求都返回未认证。画面通道上限为 12 MiB，控制通道为 1 MiB。
 - 显示器 0 的 RGBA8888 图像从左上角开始，逐行紧密排列。每次重连以新流首帧建立序号基线。窗口按 backing 像素中心采样，剔除黑边后逆旋转到自然面板，顺时针 0°、90°、180°、270° 的枚举依次为 0、3、2、1。
-- 1080 × 1920 使用原像素。若 `getDisplayConfigurations` 确认主面板为 1080 × 2400 或横向等价尺寸，则请求长边不超过 1920 的等比画面，按实际返回尺寸呈现，输入还原到原面板。无法确认时请求原像素。单边至多 2400，总像素至多 2,592,000。
-- 鼠标操作单个触点。松手、拖出画面、失焦、几何变化和不活动帧都会释放触点。⌘R 重连，⌘0 适应画面，⌘[ 返回，⌘1 回主屏幕。
+- 1080 × 1920 使用原像素。若 `getDisplayConfigurations` 确认主面板为 1080 × 2400 或横向等价尺寸，则请求长边不超过 1920 的等比画面，允许缩放后的短边有不足一个像素的取整偏差，按实际返回尺寸呈现，输入还原到原面板。无法确认时请求原像素。单边至多 2400，总像素至多 2,592,000。
+- 鼠标操作单个触点。松手、拖出画面、失焦、几何变化和不活动帧都会释放触点。按下 Command 时释放已按住的普通键，保留仍按下的 Shift、Option 和 Control。⌘R 重连，⌘0 适应画面，⌘[ 返回，⌘1 回主屏幕。
 - ⌘I 切换按键和文字输入。中文预编辑留在本机。默认只提交可打印 ASCII，拒绝其他文字和控制字符，不访问任一端的剪贴板。
 - 只有同时配置 `ND_TESTING=ON` 和 `ND_EXPERIMENTAL_CLIPBOARD=ON` 才编入非 ASCII 剪贴板实验。N11 回读可能错误地返回空串，粘贴及清理可能覆盖客体原有内容。仅在允许丢弃剪贴板的隔离客体显式启用。
 - 关窗只断开客户端。模拟器仍由原启动器在私有 ADB 端口先执行 `shell sync`，再执行 `emu kill`，并核查进程、端口与锁。
@@ -65,7 +64,9 @@ cmake --build "$BUILD" --target NextDisplay -j 8
 
 macOS CI 对默认版和测试版做 Swift 类型检查，并运行[投影与回放测试](../../../tests/macos/test_next_display.py)。[B3.2 样例](../../../tests/contracts/window/v1/replay.json)的 31 个事件使用实际帧判定、投影和首帧时钟。控制会话由测试驱动模拟，尚未接入 Manager。[清单](../../../tests/contracts/window/v1/manifest.json)记录引擎、协议版本与样例、协议和描述符的摘要。修改样例时先让接收端兼读新版。
 
-`--probe` 需要可见桌面，使用合成帧，不连接客体。验证修饰键交叠按放、纹理槽耗尽和分配失败，随后通过与连接模式相同的上传路径提交 44 帧。`--fail-setup` 注入初始化失败，预期报告 `metal_setup` 后正常退出。测试构建还接受 `--lab`，通过同一管道在交接后逐行接收[固定测试指令](../../../tests/macos/NextDisplayLab.swift)，如 `status`、`begin`、`end`、`close`。默认构建不编入这些入口。
+`--probe` 需要可见桌面，使用合成帧，不连接客体。验证修饰键交叠按放、Command 快捷键释放、过期输入回调、纹理槽耗尽、分配失败和静态帧重绘次数上限，随后通过与连接模式相同的上传路径提交 44 帧。`--fail-setup` 注入初始化失败，预期报告 `metal_setup` 后正常退出。测试构建还接受 `--lab`，通过同一管道在交接后逐行接收[固定测试指令](../../../tests/macos/NextDisplayLab.swift)，如 `status`、`begin`、`end`、`close`。指令不含行尾最多 80 个 UTF-8 字节，超出时报告 `command_too_long` 并继续监听。
+
+每次 `begin` 对应一次 `end`。结束时立即冻结采样区间，再等待 250 ms 收齐区间内的上屏回调。测量中或等待回调时再次开始会报告 `measurement_busy`，没有进行中的测量时结束会报告 `not_measuring`。默认构建不编入这些入口。
 
 ## 早期隔离原型记录
 

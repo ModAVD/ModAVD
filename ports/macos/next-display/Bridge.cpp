@@ -271,8 +271,7 @@ struct Session {
                     }
                     f->panelWidth = angle % 2 ? panel.y : panel.x;
                     f->panelHeight = angle % 2 ? panel.x : panel.y;
-                    if (panel.x &&
-                        uint64_t(width) * f->panelHeight != uint64_t(height) * f->panelWidth) {
+                    if (panel.x && !nd_matches_panel(width, height, f->panelWidth, f->panelHeight)) {
                         ++stats.invalid;
                         continue;
                     }
@@ -479,10 +478,11 @@ extern "C" int nd_take(void *c, NDFrame *dst) {
             f->geo,
             f->panelWidth,
             f->panelHeight,
+            f->active ? 1 : 0,
 #ifdef ND_TESTING
             f->stamp,
 #endif
-            f->active ? 1 : 0};
+    };
     f.release();
     return 1;
 }

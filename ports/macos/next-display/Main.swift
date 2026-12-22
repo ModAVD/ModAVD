@@ -120,7 +120,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     if count == 0 { break }
                     if count < 0 && errno != EINTR { return }
                 }
-                DispatchQueue.main.async { [weak self] in self?.win.performClose(nil) }
+                DispatchQueue.main.async { [weak self] in self?.finish() }
             }
         }
     }
@@ -297,7 +297,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         canvas.restoreVisibility()
         if changing && !active && frameWait.timedOut(now: clockNow()) {
             showStatus("等待画面")
-            if lab || supervised { writeReport(["frame_timeout": true]) }
+            if lab || (supervised && firstConnect) { writeReport(["frame_timeout": true]) }
         }
         guard loops % 3 == 0 else { return }
         if canvas.live {
@@ -412,7 +412,9 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if code != 0 {
                 owner.changing = false
                 owner.showStatus("认证或连接失败")
-                if (owner.lab || owner.supervised) && owner.firstConnect { writeReport(["connect_error": code]) }
+                if owner.lab || (owner.supervised && owner.firstConnect) {
+                    writeReport(["connect_error": code])
+                }
             } else {
                 owner.frameWait.start(now: clockNow())
                 owner.onFrame()
@@ -434,40 +436,43 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             showStatus("已断开")
         }
     #endif
-    func ordered(_ task: @escaping (UnsafeMutableRawPointer) -> Int32, _ text: Bool = false) {
+    func ordered(_ epoch: UInt64, _ task: @escaping (UnsafeMutableRawPointer) -> Int32, _ text: Bool = false) {
         guard !closing, let ptr = session else { return }
         let handle = SessionHandle(ptr)
         (text ? control : input).async { [weak self] in
             let rc = task(handle.raw)
             DispatchQueue.main.async { [weak self] in
-                guard let own = self, !own.closing else { return }
-                #if ND_TESTING
-                    if text { own.commitResult = Int(rc) }
-                    own.events += 1
-                    if rc != 0 {
-                        own.errorCode = Int(rc)
-                        own.failures += 1
-                    }
-                #endif
-                if rc != 0 {
-                    own.dot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-                    own.label.stringValue = text ? "文字未提交" : "输入暂停"
-                    // Keep the session usable for releases.
-                }
+                self?.inputCompleted(rc, text: text, epoch: epoch)
             }
         }
     }
+    func inputCompleted(_ rc: Int32, text: Bool, epoch: UInt64) {
+        guard !closing, active, canvas.viewport.epoch == epoch else { return }
+        #if ND_TESTING
+            if text { commitResult = Int(rc) }
+            events += 1
+            if rc != 0 {
+                errorCode = Int(rc)
+                failures += 1
+            }
+        #endif
+        if rc != 0 {
+            // Keep the session usable for releases.
+            dot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+            label.stringValue = text ? "文字未提交" : "输入暂停"
+        }
+    }
     func sendTouch(_ x: Int, _ y: Int, _ pressure: Int, _ g: Projection) {
-        ordered({ nd_touch($0, Int32(x), Int32(y), Int32(pressure), g.epoch, g.geometry) })
+        ordered(g.epoch, { nd_touch($0, Int32(x), Int32(y), Int32(pressure), g.epoch, g.geometry) })
     }
     func sendKey(_ code: Int, _ down: Bool, _ epoch: UInt64) {
-        ordered({ nd_key($0, Int32(code), down ? 1 : 0, epoch) })
+        ordered(epoch, { nd_key($0, Int32(code), down ? 1 : 0, epoch) })
     }
     func commitText(_ text: String, _ epoch: UInt64) {
         #if ND_TESTING
             commitResult = -1
         #endif
-        ordered({ ptr in text.withCString { nd_commit(ptr, $0, epoch) } }, true)
+        ordered(epoch, { ptr in text.withCString { nd_commit(ptr, $0, epoch) } }, true)
     }
     func tapKey(_ key: Int) {
         guard active else { return }
@@ -495,7 +500,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func windowWillClose(_ notification: Notification) { finish() }
     // An accessory window may temporarily leave the window list while hidden.
-    // Only windowWillClose should shut down the local session.
+    // End the session on explicit close, termination or supervised EOF.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if terminated { return .terminateNow }

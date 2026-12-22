@@ -1,6 +1,15 @@
 #pragma once
 #include <stdint.h>
 
+// The server scales one axis to fit and rounds the other to an integer.
+// Accept an error strictly below one raster pixel on the rounded axis.
+static inline int nd_matches_panel(uint32_t w, uint32_t h, uint32_t pw, uint32_t ph) {
+    if (!w || !h || !pw || !ph)
+        return 0;
+    uint64_t a = (uint64_t)w * ph, b = (uint64_t)h * pw;
+    return (a > b ? a - b : b - a) < (pw > ph ? pw : ph);
+}
+
 // Classification is pure so invalid payloads cannot consume a sequence.
 // An inactive notification has no image and may repeat the last sequence.
 enum NDDecision { ND_ACCEPT, ND_INACTIVE, ND_INVALID, ND_DUPLICATE, ND_OLD, ND_STALE };

@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'ports/macos/**'
+      - 'docs/macos/ModAVD-macOS-Next-Checks.md'
       - 'tests/macos/**'
       - 'tests/contracts/**'
       - 'tools/pubrel/component_pins.py'

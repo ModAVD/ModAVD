@@ -57,6 +57,20 @@ class NextDisplayTests(unittest.TestCase):
             counts = subprocess.check_output([executable, CONTRACT / "replay.json"], text=True)
             self.assertEqual(list(map(int, counts.split())), [31, 1, 48])
 
+    def test_measurement_windows(self):
+        with tempfile.TemporaryDirectory() as work:
+            executable = Path(work) / "meter"
+            subprocess.run(
+                [
+                    "xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "5",
+                    "-D", "ND_TESTING", "-Xcc", "-DND_TESTING",
+                    "-import-objc-header", DISPLAY / "Bridge.h", DISPLAY / "Metrics.swift",
+                    HERE / "testdata" / "NextDisplayMeter.swift", "-o", executable,
+                ],
+                check=True,
+            )
+            subprocess.run([executable], check=True, timeout=10)
+
     def test_default_and_probe_interfaces(self):
         for testing in (False, True):
             with self.subTest(testing=testing):

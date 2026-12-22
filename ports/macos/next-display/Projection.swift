@@ -18,7 +18,15 @@ struct Projection {
     // Oriented panel dimensions can differ from the downloaded raster.
     var panelWidth = 0, panelHeight = 0
     // N11 rotation enum -> clockwise degrees. The incoming RGBA image is top-first.
-    var cw: Int { [0, 270, 180, 90][rot] }
+    var cw: Int {
+        switch rot {
+        case 0: return 0
+        case 1: return 270
+        case 2: return 180
+        case 3: return 90
+        default: return -1
+        }
+    }
     func place(_ px: Int, _ py: Int) -> (Int, Int, Int, Int)? {
         guard width > 0, height > 0, box.hit(px, py) else { return nil }
         let width = panelWidth > 0 ? panelWidth : self.width
