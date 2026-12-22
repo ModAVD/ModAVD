@@ -40,12 +40,20 @@ class WindowManifestTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "requires macOS CLT")
 class NextDisplayTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Reuse SDK modules within this run without reading the user's cache.
+        cache = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cache.cleanup)
+        cls.swiftc = ["xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "5",
+                      "-target", "arm64-apple-macos13.0", "-module-cache-path", cache.name]
+
     def test_window_contract(self):
         with tempfile.TemporaryDirectory() as work:
             executable = Path(work) / "replay"
             subprocess.run(
                 [
-                    "xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "5",
+                    *self.swiftc,
                     "-import-objc-header", DISPLAY / "FrameRules.h",
                     DISPLAY / "Projection.swift", DISPLAY / "Modifiers.swift", DISPLAY / "FrameWait.swift",
                     HERE / "testdata" / "NextDisplayModifiers.swift",
@@ -62,7 +70,7 @@ class NextDisplayTests(unittest.TestCase):
             executable = Path(work) / "meter"
             subprocess.run(
                 [
-                    "xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "5",
+                    *self.swiftc,
                     "-D", "ND_TESTING", "-Xcc", "-DND_TESTING",
                     "-import-objc-header", DISPLAY / "Bridge.h", DISPLAY / "Metrics.swift",
                     HERE / "testdata" / "NextDisplayMeter.swift", "-o", executable,
@@ -79,8 +87,8 @@ class NextDisplayTests(unittest.TestCase):
                     files.extend([HERE / "NextDisplayLab.swift", HERE / "testdata" / "NextDisplayModifiers.swift"])
                 subprocess.run(
                     [
-                        "xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "5",
-                        "-target", "arm64-apple-macos13.0", "-parse-as-library", "-typecheck",
+                        *self.swiftc,
+                        "-parse-as-library", "-typecheck",
                         "-import-objc-header", DISPLAY / "Bridge.h",
                         *(["-D", "ND_TESTING", "-Xcc", "-DND_TESTING"] if testing else []),
                         *files,
@@ -93,8 +101,7 @@ class NextDisplayTests(unittest.TestCase):
             executable = Path(work) / "projection"
             subprocess.run(
                 [
-                    "xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "5",
-                    "-module-cache-path", str(Path(work) / "modules"),
+                    *self.swiftc,
                     str(DISPLAY / "Projection.swift"),
                     str(HERE / "testdata" / "NextDisplayProjection.swift"),
                     "-o", str(executable),

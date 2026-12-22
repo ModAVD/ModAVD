@@ -56,6 +56,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     #if ND_TESTING
         var errorCode = 0, events = 0, failures = 0, commitResult = -1
         var angleRefreshes = 0
+        var probeTimer: Timer?
     #endif
     var placedInitialWindow = false
     var opening = false, terminated = false, awaitingReply = false
@@ -514,6 +515,10 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         closing = true
         active = false
         timer?.invalidate()
+        #if ND_TESTING
+            probeTimer?.invalidate()
+            probeTimer = nil
+        #endif
         wake.cancel()
         win?.orderOut(nil)
         let handle = session.map(SessionHandle.init)

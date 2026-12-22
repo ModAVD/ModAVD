@@ -96,16 +96,22 @@ extension DisplayApp {
         precondition(canvas.meter.begin(NDStats()))
         precondition(!canvas.meter.begin(NDStats()))
         var n = 0
-        _ = Timer.scheduledTimer(withTimeInterval: 1.0 / 50.0, repeats: true) { [self] t in
+        probeTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 50.0, repeats: true) { [weak self] t in
+            guard let self, !closing else {
+                t.invalidate()
+                return
+            }
             n += 1
             if n <= 44 {
                 canvas.drawProbe(n)
                 return
             }
             t.invalidate()
-            let accepted = canvas.meter.end(NDStats()) { [self] stats in
-                writeReport(["probe": summary(), "sample": stats, "modifier_events": modifiers])
-                finish()
+            probeTimer = nil
+            let accepted = canvas.meter.end(NDStats()) { stats in
+                guard !self.closing else { return }
+                writeReport(["probe": self.summary(), "sample": stats, "modifier_events": modifiers])
+                self.finish()
             }
             precondition(accepted && !canvas.meter.begin(NDStats()))
             precondition(!canvas.meter.end(NDStats()) { _ in preconditionFailure("duplicate end") })
