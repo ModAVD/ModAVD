@@ -110,7 +110,7 @@ the full assembly, release and offline update test shown below. Keep at least
 MANAGER_SOURCE=/path/to/local/ModAVDManager
 CACHE=$(cd "$MANAGER_SOURCE" && go env GOMODCACHE)
 (cd "$MANAGER_SOURCE" && go mod download && go mod verify)
-python3 -B ports/macos/tests/smoke.py --manager-source "$MANAGER_SOURCE" --gomodcache "$CACHE"
+python3 -B -I tests/macos/smoke.py --manager-source "$MANAGER_SOURCE" --gomodcache "$CACHE"
 ```
 
 The test checks the bundled license texts against the Manager catalogue, then

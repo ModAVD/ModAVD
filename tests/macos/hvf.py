@@ -12,6 +12,9 @@ import subprocess
 import sys
 import tempfile
 
+TESTS = Path(__file__).resolve().parent
+PORT = TESTS.parents[1] / "ports/macos"
+
 
 def run(*args, timeout=30):
     return subprocess.run(args, check=True, stdout=subprocess.PIPE, timeout=timeout).stdout
@@ -25,7 +28,7 @@ def probe(parent, assembler):
         binary = Path(tmp) / "hvf-probe"
         entitlements = Path(tmp) / "hvf.plist"
         entitlements.write_bytes(plistlib.dumps({assembler.HVF: True}))
-        source = Path(__file__).parent / "testdata/hvf_guest.c"
+        source = TESTS / "testdata/hvf_guest.c"
         run("/usr/bin/xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=13.0",
             "-Wall", "-Wextra", "-Werror", source, "-framework", "Hypervisor", "-o", binary, timeout=90)
         run("/usr/bin/codesign", "--force", "--sign", "-", "--entitlements", entitlements, binary)
@@ -38,14 +41,16 @@ def probe(parent, assembler):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Run from the Core repository root.\n  python3 -B -I tests/macos/hvf.py")
     parser.add_argument("--work-parent", type=Path, help="Parent of the temporary build directory")
     parser.add_argument("--core", type=Path, help="Also inspect both QEMU signatures in an emulator directory")
     args = parser.parse_args()
     if sys.platform != "darwin" or platform.machine() != "arm64":
         parser.error("Apple Silicon macOS required")
     # Keep --help and unsupported hosts independent of the packaging toolchain.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(PORT))
     import package as assembler
 
     result = {"hvf": probe(args.work_parent, assembler), "qemu_checked": []}

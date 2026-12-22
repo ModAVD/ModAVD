@@ -72,12 +72,20 @@ python3 ports/macos/package.py verify --output /path/to/new/ModAVD
 
 代码签名使用输入已有签名和 Manager 本地 ad-hoc 签名，校验的是完整性。Developer ID、公证、下载隔离与远端发布须按[公开发行流程](../../docs/macos/RELEASE.md#public-distribution)单独完成。装配成功不声明这些验收已通过。机器验收结果、截图和日志保存在仓库外并提交对应 issue。
 
+## 打包测试
+
+在仓库根目录使用 Python 3.11 或更高版本运行[收据和组件契约测试](../../tests/macos/)。原生装配和离线更新另见[跨仓冒烟测试](../../docs/macos/RELEASE.md#local-cross-repository-smoke-test)。
+
+```sh
+python3 -B -I -m unittest discover -s tests/macos -p 'test_*.py'
+```
+
 ## 本机验证硬件虚拟化
 
 在支持 Hypervisor.framework 的 Apple Silicon Mac 上安装 Xcode 命令行工具，用下面的命令验证当前宿主能否运行一个虚拟 CPU。需要 Python 3.11 或更高版本。
 
 ```sh
-python3 -B ports/macos/tests/hvf.py
+python3 -B -I tests/macos/hvf.py
 ```
 
 脚本在临时目录编译并临时签名一个测试程序。程序只给来宾映射一页只读、可执行内存，执行加一和 HVC 两条指令，核对退出原因和寄存器值。成功时 JSON 中的 `hvf.exit` 为 `hvc`，`hvf.x0` 为 `42`。脚本退出时清理临时文件。

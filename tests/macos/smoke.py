@@ -25,7 +25,9 @@ import xml.etree.ElementTree as ET
 import zipfile
 from unittest.mock import patch
 
-PORT = Path(__file__).resolve().parents[1]
+TESTS = Path(__file__).resolve().parent
+ROOT = TESTS.parents[1]
+PORT = ROOT / "ports/macos"
 VERSIONS = (("legacy", "0.39.2", 38), ("modern", "0.42.1", "0.42.0"))
 
 
@@ -69,7 +71,9 @@ class Smoke:
         self.work = work
         self.manager_source = manager_source
         self.manager = work / "manager"
-        self.port = work / "modavd/ports/macos"
+        self.repo = work / "modavd"
+        self.port = self.repo / "ports/macos"
+        self.tests = self.repo / "tests/macos"
         self.mirror = work / "mirror"
         home, tmp = work / "home", work / "tmp"
         for path in (home, tmp, self.manager, self.mirror):
@@ -107,11 +111,13 @@ class Smoke:
             target = self.manager / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
+        # Mirror the source layout so the disposable tools and fixtures resolve independently.
         shutil.copytree(PORT, self.port)
-        shutil.copy2(PORT.parents[1] / "LICENSE", self.port.parents[1] / "LICENSE")
+        shutil.copytree(TESTS, self.tests)
+        shutil.copy2(ROOT / "LICENSE", self.repo / "LICENSE")
         # The isolated macOS packager uses precisely the same component pins as Windows.
-        source = PORT.parents[1] / "tools/pubrel"
-        destination = self.port.parents[1] / "tools/pubrel"
+        source = ROOT / "tools/pubrel"
+        destination = self.repo / "tools/pubrel"
         (destination / "config").mkdir(parents=True)
         shutil.copy2(source / "component_pins.py", destination)
         shutil.copy2(source / "config/components.json", destination / "config")
@@ -493,6 +499,8 @@ class Smoke:
         self.snapshot()
         executable = self.fixture_executable()
         if component:
+            # Python -I omits the script directory from the import path.
+            sys.path.insert(0, str(TESTS))
             import component_smoke
             return component_smoke.run(self, executable, preview_dir)
         if quick:
@@ -533,7 +541,11 @@ class Smoke:
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='Run from the Core repository root with a verified Go module cache.\n'
+               '  python3 -B -I tests/macos/smoke.py --component \\\n'
+               '    --manager-source "$MANAGER_SOURCE" --gomodcache "$GOMODCACHE"')
     parser.add_argument("--manager-source", type=Path, required=True, help="Local ModAVDManager checkout, including working edits")
     parser.add_argument("--work-parent", type=Path, help="Optional parent for the disposable smoke-test directory")
     mode = parser.add_mutually_exclusive_group()

@@ -42,4 +42,4 @@ python3 -B "$BUILDER/ports/macos/package.py" verify --output "$OUT/ModAVD"
 
 ## 不发版的预演
 
-`python3 -B ports/macos/tests/test_manager_component.py -v` 运行可移植契约测试。在 Apple Silicon 上，`python3 -B ports/macos/tests/smoke.py --component --manager-source "$MANAGER" --gomodcache "$GOMODCACHE" --work-parent "$TMPDIR"` 只建**本地合成 tag**：临时仓库使用合成 SDK 夹具，若固定的旧源码尚无共享版本脚本，才加入测试用版本准备夹具。正式构建入口只构建一次 ZIP，再把相同的签名应用和工具装入两个 B，并验证旧收据、损坏输入和原生更新器拒绝管理器 ZIP。PR 中 `preview-…` 附件及哈希报告不是正式发版输入。
+`python3 -B -I tests/macos/test_manager_component.py -v` 运行可移植契约测试。在 Apple Silicon 上，`python3 -B -I tests/macos/smoke.py --component --manager-source "$MANAGER" --gomodcache "$GOMODCACHE" --work-parent "$TMPDIR"` 只建**本地合成 tag**：临时仓库使用合成 SDK 夹具，若固定的旧源码尚无共享版本脚本，才加入测试用版本准备夹具。正式构建入口只构建一次 ZIP，再把相同的签名应用和工具装入两个 B，并验证旧收据、损坏输入和原生更新器拒绝管理器 ZIP。PR 中 `preview-…` 附件及哈希报告不是正式发版输入。

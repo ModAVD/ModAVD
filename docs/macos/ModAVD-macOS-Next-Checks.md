@@ -85,7 +85,7 @@
 
 - [ ] 使用独立测试根和全新 AVD，每组用自己的可写数据盘。保留原用户根、默认 ADB、已有 SDK 和旧程序。记录 Mac 型号、内存、系统版本、显示器、刷新率、电源、可用磁盘、APFS 和 API 页大小。准备无私人账号的测试游戏和脱敏日志目录。先按 A5 建立隔离用户目录，再运行 SDK 工具或 Preview。记录所有者与实际使用的目录代号。
 - [ ] 在两个干净检出分别记录 `git rev-parse HEAD` 和 `git status --short --branch`。核对 #572、#774 和 #378 是否变化，记录使用的精确提交。正式 Manager 1.1.0 与含 #572 的开发构建分开存放。
-- [ ] 在 ModAVD 根目录做基础探测。下列命令按迁移前路径编写，目录调整时同步更新。另在 Manager 根重跑 `go version` 并核对 `go env GOTOOLCHAIN` 和 [go.mod](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/go.mod) 的 `toolchain go1.26.5`。Node 基准为 CI 使用的 24。检查工具可用性和目录授权，不把环境输出直接上传。
+- [ ] 在 ModAVD 根目录做基础探测。macOS 测试从 `tests/macos/` 运行，打包工具仍在 `ports/macos/`。另在 Manager 根重跑 `go version` 并核对 `go env GOTOOLCHAIN` 和 [go.mod](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/go.mod) 的 `toolchain go1.26.5`。Node 基准为 CI 使用的 24。检查工具可用性和目录授权，不把环境输出直接上传。
 
 ```sh
 uname -m
@@ -97,7 +97,7 @@ swift --version
 go version
 node --version
 df -h .
-python3 -B ports/macos/tests/hvf.py
+python3 -B -I tests/macos/hvf.py
 ```
 
 期望 Apple Silicon 原生终端、适配的 Xcode 和 Python 3.11+。HVF 用例输出 `hvf.exit=hvc`、`hvf.x0=42`。[脚本说明](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/ports/macos/README.md#L71-L81) 的 `--core` 按 Classic 两份 QEMU 校验，只对 Classic 使用。若不通过，先查宿主虚拟化、权限与工具链。托管虚拟机的结果不能替代实体 Mac。
@@ -387,18 +387,18 @@ node --experimental-vm-modules --test scripts/test_create_cancel.mjs
 
 带 #572 的检出可补 `MODAVD_TEST_GAME_WINDOW=1 go test -count=1 -run TestActivateGameWindowFromWorker ./internal/macos`，需要当前用户的图形桌面。观察窗口是否真的获得焦点，记录系统拒绝的情况。游戏命令参考 [#572 的会话说明](https://github.com/ModAVD/ModAVDManager/blob/892735e31c3a246ac5055e13ad0cd88a2dd5b1c0/docs/posix-game-sessions.md#L1-L21)。`create --engine next` 和 `play` 是完成相应阶段后验证的目标能力，不能拿现行 macOS Manager 1.1.0 直接验收。
 
-**Core。** `MANAGER_SOURCE` 指向独立的 Manager 检出。下列检查覆盖现有打包与组件契约。Next 新的正反例还要随实现补齐。
+**Core。** `MANAGER_SOURCE` 指向独立的干净 Manager 检出。在仓库根运行以下命令。冒烟测试需要预先[下载并验证 Go 模块](RELEASE.md#local-cross-repository-smoke-test)，并将 `GOMODCACHE` 设为该缓存的绝对路径。下列检查覆盖现有打包与组件契约。Next 新的正反例还要随实现补齐。
 
 ```sh
 python3 -B scripts/checks.py metadata
 python3 -B scripts/privacy.py .
-python3 -B -m unittest discover -s ports/macos/tests -p 'test_*.py'
-python3 -B ports/macos/tests/smoke.py --manager-source "$MANAGER_SOURCE" --component
+python3 -B -I -m unittest discover -s tests/macos -p 'test_*.py'
+python3 -B -I tests/macos/smoke.py --manager-source "$MANAGER_SOURCE" --gomodcache "$GOMODCACHE" --component
 ```
 
 改补丁另跑 `python3 -B scripts/checks.py patches --work "$NEW_PATCH_WORK"`，工作目录必须是新路径。正式组件与开发构建分别验收，见 [独立组件协议](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/ports/macos/manager/COMPONENT.md)。正式装配使用冻结的 `components.resolved.json` 和对应 tag，开发提交不得冒充正式版本。
 
-**Classic 专项。** #774 的检出可运行 `bash incoming/macos-game-window/tests/compile-classic.sh "$NEW_CLASSIC_WORK"`，参数为尚不存在的目录。该脚本构建局部对象与测试窗口。完整自编核心仍需按 [Core 构建收据说明](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/ports/macos/README.md#L19-L32) 生成和复核收据，再执行 `python3 -B ports/macos/tests/hvf.py --core "$CLASSIC_EMULATOR"` 和真实开机。检查 Xcode SDK 是否满足[所选源码脚本](https://android.googlesource.com/platform/external/qemu/+/538bcdea5479b3857cd8885cbb9306bfec9c7247/android/scripts/unix/gen-android-sdk-toolchain.sh#785)，部分宿主构建工具可能需要 Rosetta 2。
+**Classic 专项。** #774 的检出可运行 `bash incoming/macos-game-window/tests/compile-classic.sh "$NEW_CLASSIC_WORK"`，参数为尚不存在的目录。该脚本构建局部对象与测试窗口。完整自编核心仍需按 [Core 构建收据说明](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/ports/macos/README.md#L19-L32) 生成和复核收据，再执行 `python3 -B -I tests/macos/hvf.py --core "$CLASSIC_EMULATOR"` 和真实开机。检查 Xcode SDK 是否满足[所选源码脚本](https://android.googlesource.com/platform/external/qemu/+/538bcdea5479b3857cd8885cbb9306bfec9c7247/android/scripts/unix/gen-android-sdk-toolchain.sh#785)，部分宿主构建工具可能需要 Rosetta 2。
 
 ### #774 的静态依赖核对
 
