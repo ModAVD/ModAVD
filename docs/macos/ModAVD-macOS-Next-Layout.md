@@ -128,7 +128,13 @@ Core 的[源码包说明](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2d
 
 [`emu/contract`](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/contract/README.md#L1-L9) 只收确有多个使用方的轻量类型、协议常量和纯校验。依赖接口放在使用方附近，系统调用、全局状态与 GUI 类型不进入共享格式。先扩展现有 `emu.Manager` 的用例，不新建一套平行管理层。
 
+<a id="manager-archcheck"></a>
+
 ### 6.2　自动检查和反例
+
+在 Manager 仓库根运行 `go test -count=1 ./scripts/archcheck` 可独立验证夹具。在原生 Apple Silicon Mac 上执行 `CGO_ENABLED=1 go test -tags=archcheck -count=1 -v ./scripts/archcheck`，同时生成三平台生产图，按 `pkg.Module != nil && pkg.Module.Main` 筛选原始源码。标签只启用测试入口。反例、符号检查和例外表见 Manager 的 `scripts/archcheck/README.md`。
+
+[本机结果](ModAVD-macOS-Next-Checks.md#manager-headless)只覆盖本地环境。第 6.2.1 节的托管作业待 Manager #572 合入后接线，当前没有修改工作流。
 
 1. **导入图。** N1 在 Windows amd64、Linux amd64 和 Darwin arm64 分别采集生产依赖图。以 `ImportPath / Imports` 的直接边定位违规，再检查传递可达性，防止经第三包绕回。测试导入另列。Darwin 以 6.2.1 的原生作业为准。
 2. **方向。** 对新业务代码限定 `cli/ui/mcp → emu 用例`，禁止入口绕过用例直达启动、进程、窗口、磁盘变更与版本选择。禁止 `root → engine`、`engine → emu`、`emu/<功能包> → emu`、`contract → 业务执行包`。检查类型与方法调用时用 `go/types` 识别真正引用，保留必要的只读展示类型。

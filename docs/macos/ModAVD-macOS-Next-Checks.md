@@ -1,6 +1,6 @@
 # Mac 首轮核对表与 Next 补丁清单
 
-2026-12-22 · R3 定稿（含实施补充） · [迁移路线](ModAVD-macOS-Next-Roadmap.md) · [目录与 CI 迁移表](ModAVD-macOS-Next-Layout.md) · [N0a 实测](#n0a-无头冷启) · [N0b 实测](#n0b-显示与输入)
+2026-12-22 · R3 定稿（含实施补充） · [迁移路线](ModAVD-macOS-Next-Roadmap.md) · [目录与 CI 迁移表](ModAVD-macOS-Next-Layout.md) · [N0a 实测](#n0a-无头冷启) · [N0b 实测](#n0b-显示与输入) · [Manager 无头实测](#manager-headless)
 
 **首日目标**　N0a 先验证 Apple Silicon 上由 Preview 启动 Android 17，确认实际使用 Next 和 HVF，以私有 ADB 打开系统设置，关机重开仍有数据。N0b 用独立探针验证带认证的画面与输入、吞吐和资源开销。无头通过就可以接 Manager，图形验证与之并行。此轮无需自编 Classic、购买证书或接入更新器。
 
@@ -589,3 +589,40 @@ python3 -B -I tests/macos/smoke.py --manager-source "$MANAGER_SOURCE" --gomodcac
 | 结论 | 通过 / 有条件通过 / 未通过 / 未执行，最短复现、退回组合和下一项验证 |
 
 保留本地脱敏日志和必要截图，避免记录账号、密钥、gRPC 认证字段、真实设备标识或含隐私的屏幕。对照历史 [#28 API 35 图形实测](https://github.com/ModAVD/ModAVD/issues/28#issuecomment-6656851751) 与 [Linux 窗口验证](https://github.com/ModAVD/ModAVD/pull/767) 时，单独注明系统、引擎和镜像差异。
+
+<a id="manager-headless"></a>
+
+## G　Manager N1–N3 本地无头验收
+
+2026-12-22 · Apple Silicon M6 / macOS 27.2 / arm64 / HVF · Manager 基线 `0e458c9b`，本地候选 `9a4b977b607e901862b61c0fc325c76e6728a3cc`。本节记录本机隔离测试，A–F 中的旧引擎共存与默认切换用例已退出 Mac 路线。[装配和复验步骤](../../ports/macos/NextHeadless.md) · [English instructions](../../ports/macos/NextHeadless.en.md)
+
+### 组合与边界
+
+- 普通 SDK 37.3.10 仅提供工具，N11 37.1.11 的启动器实际进入 `bin/qemu-system-aarch64`。用 `ditto` 保留签名资源，程序目录同级并单独验签。测试期间禁止执行普通 SDK 的启动器与 QEMU。
+- Android 17 / API 37.0 / Google Play / arm64-v8a。P37 的目录、SDK Manager 安装 XML、原始包属性、安装后属性依次为 **8/8/7/7**。原始 r08 ZIP 没有 XML。核对 N0a 固定输入，不改写属性。
+- 仅在另行确认三份许可对本次本机隔离装配和测试生效后复用四份归档。装配时仅通过回环读取固定目录。启动时使用独立 HOME、临时目录和两台私有 ADB 服务，禁止默认 5037、读写用户目录与外接卷。无头冷启不传 `-no-qt`，不依赖 `-share-vid`，关闭快照、指标和崩溃上报。未证明客体或启动器全程离线。
+- 启动器持锁并监听 console，QEMU 监听 ADB 与认证 gRPC。注册记录的 `avd.id` 对应稳定实例名，`avd.name` 可为自定义标题。两台私有 ADB 服务读到同一客体开机标识，确认 `sys.boot_completed=1` 与 `pm path android`。客体页 4096 B，宿主页 16384 B。
+
+### 实机结果
+
+| 核对项 | 观察 |
+|---|---|
+| 默认与显式创建 | 省略引擎或传 `--engine next` 都创建 Next，中文标题可用，初始化后同步关机。缺省启动与 `--headless` 均无窗口。未知引擎拒绝。 |
+| 分项预检 | 分别移去普通 SDK 的 `qemu-img`、N11 的 `emulator-check`、adb 和 P37 的 `source.properties`，每次只报告对应缺项。创建返回 `not_ready`，未写入 AVD。恢复文件后验包通过。 |
+| 同一根两个编号 | 从干净候选提交构建并装配，`check` 返回 `ready=true`。0 号在线时创建并启动 1 号。两者均在线且无窗口，启动标识、开机标识、进程和端口独立。停 0 号后 1 号租约逐字节不变，重复 `start 1` 返回 `launched=false`。1 号同步停止后两者均离线，重新验包通过。 |
+| 两个根同编号 | 两个便携根分别运行同编号实例。另用临时驱动调用 `WithProgram`，工作区外程序目录禁止写入，在一个便携根和一个绑定工作区同时启动同编号实例。私钥、端口、开机标识和客体标记独立，关闭一方不影响另一方。 |
+| 接管与恢复 | 冷启限定 3 秒触发超时。换一个 Manager 进程重试，沿用同一启动标识与启动器，返回 `launched=false`。另将本次租约阶段分别回放为 `intent`、`launching` 和 `bound`，均核验同一客体后接管。启动期间取消创建再用 `create --resume 0` 完成。重启脚本端私有服务后重新注册，无重复实例。 |
+| 拒绝串实例 | 注入其他工作区租约、模拟 PID 创建时间变化、替换开机标识、损坏租约 JSON。四次停止均返回 `busy`，两边客体继续运行。拒绝 `--force` 和 `--window`。 |
+| 关机与数据 | 单实例停止和 `stop --all` 返回 `synced=true` 与 `method=emu_kill`。启动器、QEMU、运行记录、锁和本次三个端口释放。再次冷启后进程身份、启动标识和客体开机标识变化，写入标记保留。停机检查 userdata（16 GiB）和 encryptionkey（18 MiB）覆盖链，backing 正确，未见 dirty 或 corrupt 标记。 |
+
+原生绑定通过临时驱动直接调用 Manager 核心验证，尚未验收发行安装器。绑定工作区禁用仅凭根路径派生的后台守护，客体单独重启后需再次执行 `start`。无法证明启动者或后继身份时保留占用，未实现 R1 的自动回收。
+
+### 仓库检查
+
+Core 的 macOS 测试共 23 项通过。两仓隐私扫描均通过。
+
+Manager 使用 Go 1.26.5、Apple clang、macOS SDK 27.2 和 `CGO_ENABLED=1`。在干净候选提交运行 `go test -race -count=1 -tags=archcheck -v ./scripts/archcheck`，生产图无附加构建标签。Darwin 307 个包中主模块 88 个，原始 `GoFiles` 532 个，`CgoFiles` 11 个。确认 `proc_darwin.go` 进入 cgo 列表，`readonly_darwin.go`、`sync_darwin.go` 和 generation 必需源码进入 Go 列表。禁用 cgo、缺包、缺 proc、必需文件落入忽略列表及截断图五个反例均按预期拒绝。
+
+`gofmt -l .` 无输出。原生 vet、全量测试、受影响的 21 个包竞态检测和 Linux、Windows amd64 交叉 vet 通过。额外全仓竞态检测仅 `internal/bootscreen.TestCharacterFrameIsCheap` 超过 150 ms 阈值。交替复测时基线与候选在普通构建约 9 ms，启用竞态插桩约 204–206 ms。未修改阈值。两张交叉生产图通过，未在 Windows、Linux 或托管 Mac 作业上实跑。未验证窗口、游戏、发行与升级。
+
+**English summary.** The Apple Silicon build selects Next for both implicit and explicit creation. N11 booted the pinned P37 guest under HVF. Two instances ran in one root, and separate roots also ran the same instance number concurrently. Stopping the first left the other lease unchanged. Reattachment, identity mismatch refusal, synchronized shutdown and persistent data were verified locally. The additional race run exceeded the same frame timing threshold on the base and candidate. Windows and Linux checks covered cross-vet and production graphs only. Hosted CI, distribution, upgrades and a graphical session remain unverified.

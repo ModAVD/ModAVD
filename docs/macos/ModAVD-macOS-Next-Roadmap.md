@@ -1,14 +1,14 @@
 # ModAVD 在 Apple Silicon 上的 Next 迁移路线
 
-2026-12-22 · R3 定稿（含实施补充） · N0a / N0b 已在实机验证，产品改造待实施
+2026-12-22 · R3 实施更新 · N0a 与 Manager N1–N3 已通过本机无头验证，N0b 探针有条件通过
 
-**建议把 Next 定为新实例的目标引擎。先在独立目录启动 Google 的 ARM64 Next Preview，打通无头与独立窗口，再开放给新实例。存量 Classic 始终按原引擎开机。**
+**Apple Silicon 上的 macOS 只走 Next。** 省略引擎和显式选择 `next` 都使用 Android 17 / API 37.0、Google Play ARM64（P37）、HVF。当前本地装配仅支持无头运行。此决定取代原稿里的 Mac 双引擎、旧包兼容与分阶段切换默认值计划。Windows 和 Linux 的策略保持不变。
 
-同一台 Apple Silicon Mac 上，[N0a 无头主验](ModAVD-macOS-Next-Checks.md#n0a-无头冷启)通过，[N0b 认证画面与输入](ModAVD-macOS-Next-Checks.md#n0b-显示与输入)有条件通过。两版 Preview 都可用私有 ADB 启动并重开 Android 17，独立探针的原始帧已达标。窗口实际呈现和游戏体验仍待验证，Mac 新建默认策略不变。
+同一台 Apple Silicon Mac 上，[N0a 无头主验](ModAVD-macOS-Next-Checks.md#n0a-无头冷启)通过，[N0b 认证画面与输入](ModAVD-macOS-Next-Checks.md#n0b-显示与输入)有条件通过。两版 Preview 都可用私有 ADB 启动并重开 Android 17，独立探针的原始帧已达标。窗口实际呈现和游戏体验仍待验证。
 
-配套文件包括[实机验收与 23 个 Next 补丁清单](ModAVD-macOS-Next-Checks.md)、[仓库目录与 CI 迁移表](ModAVD-macOS-Next-Layout.md)。复制三份文件到 Mac 上的同一目录即可交接。
+配套文件包括[实机验收与 23 个 Next 补丁清单](ModAVD-macOS-Next-Checks.md)、[仓库目录与 CI 迁移表](ModAVD-macOS-Next-Layout.md)。本机复验见[无头装配说明](../../ports/macos/NextHeadless.md)（[English](../../ports/macos/NextHeadless.en.md)）和[验收表 G](ModAVD-macOS-Next-Checks.md#manager-headless)。
 
-**下一步。** N1 选择策略、N4 独立窗口原型与 R0 恢复修复可以并行。N1 同步验证 Darwin 原生 cgo 依赖，成功后按 N2 → N3 推进。N3 和 N4 分别按已定的租约、端口与窗口协议实施。目录搬迁等 #572 / #774 的差异核对完成后另开小 PR，避开正在变更的文件。
+N1 的依赖与 AST 检查已有独立入口。托管 Mac 作业等 Manager #572 合入后再接线。N2 和 N3 的实机结论限本机隔离测试，尚未验证公开发行、跨版本升级或自动回收。
 
 ### 开工前已定的四项约束
 
@@ -35,7 +35,7 @@
 | 决定 | 实施边界 |
 |---|---|
 | Next 主线 | 首选 Apple Silicon + HVF + Android 17 Phone / API 37.0 / Google Play / arm64-v8a。首轮采用原版镜像，关闭快照，建议 4 vCPU、4096 MiB、1280×720。所有新参数需以本机实际生效值为准。 |
-| Classic 兼容线 | 保持 Android 15 / API 35 Google APIs ARM64 和旧数据。先把官方 SDK 对照与工具升至 37.3.10，自编 Classic 单独评估和发布，详见第 7 节。 |
+| 引擎范围 | Mac 仅 Next，无旧包迁移路径。普通 SDK 37.3.10 提供工具，N11 37.1.11 负责启动。两份程序目录独立验签。 |
 | 窗口 | 用独立 `.app` 承载窗口。认证画面与输入已通过探针验证，下一步给 Fishtank Qt 原型 3 个工程日。若 Qt 超预算且引擎接口已通过，切 AppKit / Metal，最多再投 4 个工程日。详见 4.2.2。 |
 | 用户体验 | 借鉴 TapTap 的游戏入口、实例复用、首帧后展示、故障定位。CLI、自动化、MAA 和 GUI 共享实例。关窗口、停止观察、停止实例为三个操作。 |
 | 首版暂缓 | 旧盘就地转换、跨引擎快照、ART 模板、复杂键位、Root / KernelSU、Windows 执行桥、内存气球调优和自建常驻服务。没有这些功能也能验收完整的游戏启动链路。 |
@@ -85,9 +85,9 @@ Manager 管理生命周期和权限，只传控制信号与结果。大帧数据
 
 | 判断 | 现有耦合位置 | 建议改造与回归条件 |
 |---|---|---|
-| 宿主能否运行、允许新建、默认选谁、已有实例是什么 | [engine.go](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/engine/engine.go#L70-L100)、[definitionFor](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/engine/engine.go#L290-L345)、[avd.go](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/avd/avd.go#L987-L1041) | 当前 `DefaultForHost` 会优先返回受支持且已开放的 Next。先把默认策略独立，预览仅允许显式选择。旧记录缺引擎键仍作 Classic，未知值拒绝。预览关闭时允许列出、诊断、停止已有 Next。 |
-| 引擎类型、安装来源、客体规格 | [platform.go](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/root/platform.go#L57-L105)、[engine.Spec](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/engine/engine.go#L346-L450) | 仍只用 `classic` 和 `next`。新增 Darwin Next 规格，暂用 `LaunchPackage / WindowManager / SetupStock`。镜像、ABI、磁盘、启动器、加速检查由所选规格决定。Mac 同时支持两种引擎，勿把全局 `SDKEngine()` 改成 Next 或套用 Linux 单引擎过滤。 |
-| 引擎程序、普通 SDK 工具、实例数据在哪 | [WithProgram](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/root/workspace_darwin.go#L48-L81)、[launcherExe](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/engine.go#L214-L242)、[EngineEmulatorDir](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/root/engine_components.go#L321-L325) | 新增一次解析的运行路径快照。启动、预检、身份核对、窗口、诊断和更新都读取这份快照。原生工作区继续拒绝 `sdk/emulator`。便携布局由单独适配器保留。 |
+| 宿主能否运行、允许新建、默认选谁、已有实例是什么 | [engine.go](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/engine/engine.go#L70-L100)、[definitionFor](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/engine/engine.go#L290-L345)、[avd.go](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/avd/avd.go#L987-L1041) | 由装配入口传递宿主事实与开关。预览只允许显式选择，不能改变缺省。Darwin 的 Next 是正式的选择策略，与上游包名中的 Preview 无关。读取旧记录时缺键仍为 Classic，未知值拒绝。Mac 不会把旧记录解释为 Next。 |
+| 引擎类型、安装来源、客体规格 | [platform.go](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/root/platform.go#L57-L105)、[engine.Spec](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/engine/engine.go#L346-L450) | Darwin Next 选择 `LaunchPackage / WindowNone / SetupStock` 与 `DarwinNextProcess`。镜像、ABI、磁盘、启动器、加速检查分别从规格和绑定目录解析。缺组件只提示相应修复操作。 |
+| 引擎程序、普通 SDK 工具、实例数据在哪 | [WithProgram](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/root/workspace_darwin.go#L48-L81)、[launcherExe](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/engine.go#L214-L242)、[EngineEmulatorDir](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/root/engine_components.go#L321-L325) | 便携根使用同级 `sdk/emulator` 与 `sdk/engine-next`。原生工作区通过 `WithProgram` 绑定工作区外的同级程序，拒绝在可写 SDK 内放任一引擎目录。运行租约绑定程序和数据目录身份及端口快照。 |
 | 引擎在跑、窗口在跑、游戏已绘制、主机已呈现 | [启动流程](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/start.go)、[窗口进程](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/window/proc.go#L371-L429)、[游戏会话草案](https://github.com/ModAVD/ModAVDManager/blob/892735e31c3a246ac5055e13ad0cd88a2dd5b1c0/internal/emu/game_posix.go#L22-L99) | 拆开进程身份与窗口身份。`play` 要有可用窗口，普通无头启动允许独立成功。显示状态不能从 PID、ADB 在线或客体绘制状态推算。 |
 
 ### 3.2　最小代码边界
@@ -157,28 +157,28 @@ N1 随测试建立 `go list` 导入边与 Go AST 检查。新业务代码禁止�
 |---|---|---|
 | N0a · 无头主验通过 | 普通 SDK 37.3.10 + Preview 37.1.11 对齐 Linux，再测 37.1.12。固定 Android 17 ARM64 Play。独立测试目录，保留旧 Classic 对照 | 使用私有 ADB 验证两次冷启、写入标记、正常关机和重开。核实实际进程路径、HVF、Android 版本和端口归属。未通过时先排查上游和环境。 |
 | N0b · 显示协议有条件通过 | 复用 N0a 的隔离工作区，用独立 C++ 探针验证认证画面和输入 | 设置页面随触摸更新，重连和吞吐通过。N4 按 4.2.2 适配行序、流轮次和尺寸上限。 |
-| N1 · Manager 选择策略 | 拆分是否支持、显式创建、默认创建、存量解释。新增 Darwin 双引擎表驱动用例和依赖检查，暂不打开入口 | 打开实验开关也不会把省略引擎参数的新建请求切成 Next。Windows 默认 Next、Linux 仅 Next、旧 Mac 实例行为不变。 |
-| N2 · Manager 路径和组件 | 为路径快照接入便携与工作区适配器。先支持已验证的本地输入，再加 Preview 许可、元数据对账和收据。独立验证普通 SDK、Next、窗口和镜像 | 两引擎共存互不覆盖。预检、启动、进程认领和报告解析同一制品。缺组件时只显示对应修复操作。 |
-| N3 · Manager 无头运行 | 接入 Darwin Next 参数、发现目录、启动前的持久化租约、进程交接、按工作区隔离的 ADB、冷启和安全停止，先开放显式实验入口 | 同时运行 Classic 和 Next、两个不同工作区同编号实例。关闭一个不影响其他实例。重启 Manager 能正确接管，证据不足拒绝操作。 |
+| N1 · Manager 选择策略 | 拆分支持、显式新建、缺省新建和存量解释。跨平台表驱动测试配合生产依赖和 AST 检查 | Windows 默认 Next 并可运行原有实例。Linux 与 Apple Silicon Mac 只支持 Next。开关不影响默认值。[本地检查入口](ModAVD-macOS-Next-Layout.md#manager-archcheck)已验证。 |
+| N2 · Manager 路径和组件 | 绑定便携和工作区程序目录，按许可、摘要和版本核对本机归档，校验 P37 特例 | 预检、启动和身份判定使用同一程序。分开校验 SDK 工具、N11、adb 和镜像。逐项缺失时在写入实例前拒绝创建。 |
+| N3 · Manager 无头运行 | 启动前持久化租约，分开核验启动器与 QEMU，隔离两套私有 ADB | [实机验收](ModAVD-macOS-Next-Checks.md#manager-headless)覆盖省略和显式创建、冷启、超时接管、同编号跨根并发、同步关机与重开。证据不完整时保留现场。 |
 | N4 · Core 窗口可行性 | N0b 必需能力已核实，可与 N1–N3 并行。以 Linux 窗口为参考，先做 Darwin 独立窗口的连接、画面、输入和重连。分开提交可编译适配与交互功能 | 连续画面、单点、拖动、旋转、Retina 坐标、断开重连均通过。按 4.2.1 核对双向身份、管理端退出及多开。按 4.2.2 决定 Qt 或原生实现，均不通过则只保留无头。 |
 | N5 · Manager 窗口与游戏会话 | 汇合 N3、N4 和 #572 的冲突修复。把挂窗结果、焦点目标和首帧信号接入 `play` | 冷启、复用、无头转挂窗和窗口崩溃可恢复。应用启动、客体绘制和主机显示各有证据。旧 `start`、`launch` 和 JSON 契约通过。 |
 | R0 · 版本状态机补强 | 可与 N1–N4 并行。先处理已合入 #375 的回退取消和首次安装持久性，再接入真实试启 | 取消不遗留本次的占位。进程崩溃恢复和并发升级后，始终能识别最近已验证组合或返回明确的阻塞原因。 |
 | R1 · 安装、装配与回退 | N2、N3、N5、R0 完成后，选择本地 SDK 自备或可分发自编核心。接入工作区绑定、代际租约、兼容清单、更新和诊断 | 在第二台干净 Mac 上完成首次安装、升级、失败回退、旧实例重开。程序更新无权覆盖用户数据。 |
-| N6 · 可选预览到默认 | 先由用户显式选择，再根据实机表决定是否把 Mac 新建默认改为 Next | 达到第 8 节标准才切换。撤销默认只影响后续新建。已创建的 Next 仍能用相容 Next 运行。 |
-| C0–C2 · Classic 升级 | C0 与 N0 共用新版普通 SDK。C1、C2 在主线之外独立验证，按第 7 节执行 | 旧版本一直可用。自编 Classic 迁移和 #774 不阻塞 Next 无头或窗口验证。 |
+| N6 · 原默认切换计划 | 已取消。Mac 的新建策略直接为 Next | 第 8 节的实机矩阵留作发行评估。 |
+| C0–C2 · 原兼容计划 | 已退出 Mac 主线 | 第 7 节仅存档。 |
 
-**两条路径在 N5 汇合。** N0a 已满足无头前置条件，N1 通过后进入 N2 → N3。窗口路径为 N0a → N0b → N4。R0 独立推进。N5 与 R0 都通过后进入 R1，满足第 8 节再做 N6。目录调整独立排期，不占用 Next 的合入条件。
+**后续阶段。** 无头路径已经完成本机闭环。窗口和游戏体验仍须独立验收，R0 独立推进，R1 负责安装、更新和回退。目录调整单独排期。
 
 ### 4.1　N0 到 N3 的具体改造
 
-**N0a 已验证的范围。** A 组 N11（37.1.11）与 B 组 N12（37.1.12）分别使用独立数据盘，固定 P37 和普通 SDK 37.3.10 工具。两组各两次主验冷启均进入 `bin/qemu-system-aarch64` 11.0.2，使用 HVF、gfxstream 和 KosmicKrisp，未转交 Classic。Android 17 / API 37，arm64-v8a，客体页 4096 B，宿主页 16384 B。按脚本服务同步关机后重开，开机身份更新、标记保留、磁盘链一致。保留 N11 为基准，N12 为对照。未验证 Manager 接管、多开或默认发布。
+**N0a 已验证的范围。** A 组 N11（37.1.11）与 B 组 N12（37.1.12）分别使用独立数据盘，固定 P37 和普通 SDK 37.3.10 工具。两组各两次主验冷启均进入 `bin/qemu-system-aarch64` 11.0.2，使用 HVF、gfxstream 和 KosmicKrisp，未转交 Classic。Android 17 / API 37，arm64-v8a，客体页 4096 B，宿主页 16384 B。按脚本服务同步关机后重开，开机身份更新、标记保留、磁盘链一致。保留 N11 为基准，N12 为对照。N0a 未覆盖的 Manager 接管和多工作区并发见[验收表 G](ModAVD-macOS-Next-Checks.md#manager-headless)。
 
 1. **验证真正的引擎。** 从 `emulators;17204250` 与 `emulators;17269585` 各自的启动器出发，记录实际子进程、程序目录和版本。Next 的 QEMU 在 `bin/qemu-system-aarch64`。Classic 在 `qemu/darwin-aarch64/`。[上游启动器](https://android.googlesource.com/platform/hardware/generic/goldfish/+/3614968952096ce601e4e421bf5ced98c25a8535/emulator/launcher/trampoline.cc#44) 在特定条件下会转交旧引擎。只看到 Android 17 或名为 `emulator` 的进程无法判定引擎。先验证无窗口启动，再验证 gRPC，最后加游戏。
-2. **抽出规格、安装来源和镜像。** 在 [DarwinComponents](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/root/components.go#L180-L217) 旁新增按引擎选目录的入口。API 35 继续用 rev 9。API 37.0 单独校验 `SystemImage.Abi`、标签、API、包内 revision、镜像摘要及 `encryptionkey.img`。同步修改 [Darwin 预检](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/precheck/check_darwin.go#L15-L52)、[组件判定](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/precheck/check.go#L614-L680)、`components status / fetch` 和验包工具。复用 Linux 的 Stock 思路，勿继承其硬编码的 `x86_64`。P37 的目录 / 安装 XML / 包内属性 / 安装后属性实测为 `8 / 8 / 7 / 7`。只按验收表 A3 的来源与完整摘要核对该精确组合，不外推 G37。
-3. **分离路径。** 便携测试目录可以参照 [Linux 布局](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/README.md#L500-L505)，将普通工具与 `engine-next` 分开。该目录限隔离试验。原生工作区 `sdk` 仅含经批准的数据及组件，如 platform-tools、系统镜像。把 SDK 运行工具、Classic、Next 和窗口放入工作区之外的只读程序目录。若 Preview 依赖固定相对布局，在只读制品内保留整个所需结构，禁止回填到工作区。N2 还须核对解压后的资源签名。同一 37.3.10 ZIP 经 SDK Manager 安装时，`NOTICE.csv` 的代码签名扩展属性为 0 个，Classic 启动器严格验签失败。`ditto -x -k` 解压后为 5 个且通过。两份 `qemu-img` 均通过。
+2. **抽出规格、安装来源和镜像。** [DarwinComponents](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/root/components.go#L180-L217) 已指向平台工具与 P37。API 37.0 单独校验 `SystemImage.Abi`、标签、API、包内 revision、镜像摘要及 `encryptionkey.img`。同步修改 [Darwin 预检](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/precheck/check_darwin.go#L15-L52)、[组件判定](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/precheck/check.go#L614-L680)、`components status / fetch` 和验包工具。复用 Linux 的 Stock 思路，勿继承其硬编码的 `x86_64`。P37 的目录 / 安装 XML / 包内属性 / 安装后属性实测为 `8 / 8 / 7 / 7`。只按验收表 A3 的来源与完整摘要核对该精确组合，不外推 G37。
+3. **分离路径。** 便携根将工具放在 `sdk/emulator`，将 N11 放在同级 `sdk/engine-next`。不能把 N11 嵌入 SDK 的签名资源树。原生工作区只在 `sdk` 里放 platform-tools 与系统镜像，两份程序从工作区外绑定。用 `ditto -x -k` 保留资源签名扩展属性，分别严格验签。
 4. **整理启动参数。** 复用 [NextArgs](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/hostlaunch/args.go#L145-L216) 里经过验证的参数。两版均使用 `-no-window`、`-no-snapshot`、`-accel on`、`-gpu host`、认证 gRPC 和 `-no-metrics`，崩溃开关设为 `ANDROID_EMU_ENABLE_CRASH_REPORTING=0`。两版都拒绝 `-no-qt`。加 `-share-vid` 虽能开机，未观察到预期的命名共享内存。两项均从基线排除，不强制 Windows 的 `trampoline.force_version=10`。完整组合见验收表 B1，端口按本节下表分配。
-5. **用明确的能力选进程模型。** [environment.go](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/hostlaunch/environment.go#L47-L69)、[discoveryDirFor](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/engine.go#L265-L272) 的非 Linux 包分支会带出 Windows 假设。把发现目录、环境变量、窗口启动时机分别交给实现。实测启动器持有 `hardware-qemu.ini.lock`、监听 console，QEMU 监听客体 ADB 和 gRPC，在隔离 HOME 下的 `Library/Caches/TemporaryItems/avd/running` 写入记录。Classic 的 [Darwin 目录规则](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/adb/discovery_darwin.go) 只作线索。
-6. **确认身份后再操作。** [NextRuntimeOf](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/adb/identity_posix.go#L167-L194) 当前直接拒绝非 Linux。Darwin 实现至少核对 PID、创建时间、实际可执行路径、当前运行记录、工作区的 AVD 路径与名字、端口归属。开机后附加 `boot_id`。遇到 PID 复用、过期记录、权限不足或指向其他根，停止认领，不允许盲目结束进程。按同一规则覆盖状态、接管、停止、窗口、错误报告，避免各写一套。
+5. **用明确的能力选进程模型。** [environment.go](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/hostlaunch/environment.go#L47-L69)、[discoveryDirFor](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/engine.go#L265-L272) 按进程模型区分宿主。实测启动器持有 `hardware-qemu.ini.lock`、监听 console，QEMU 监听客体 ADB 和 gRPC，在隔离 HOME 下的 `Library/Caches/TemporaryItems/avd/running` 写入记录。Classic 的 [Darwin 目录规则](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/adb/discovery_darwin.go) 只作线索。
+6. **确认身份后再操作。** [NextRuntimeOf](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/adb/identity_posix.go#L167-L194) 的 Darwin 分支核对 PID、创建时间、实际可执行路径、当前运行记录、工作区的 AVD 路径与稳定的 `avd.id`（`avd.name` 可为自定义标题）、端口归属。开机后附加 `boot_id`。遇到 PID 复用、过期记录、权限不足或指向其他根，停止认领，不允许盲目结束进程。按同一规则覆盖状态、接管、停止、窗口、错误报告，避免各写一套。
 7. **逐步解除宿主判断。** 首次切入点是 `engine.definitionFor` 和 `engineOps`，之后逐个迁移预检、参数、进程、窗口和磁盘。宿主系统调用留在 Darwin 文件，业务代码只按能力和策略分派。保留跨平台表驱动测试和旧接口适配层，调用方迁完再移除重复字段。
 
 **N3 交接。** 两版 QEMU 均保留隔离 `HOME`、归一化的临时目录、内部 ADB 端口和崩溃开关。未保留 `ANDROID_USER_HOME`、`ANDROID_AVD_HOME`、`ANDROID_SDK_ROOT` 和 `ADB_LOCAL_TRANSPORT_MAX_PORT` 等。启动器与 ADB 服务仍须逐项验证环境。对真实后继，结合父子关系、内核创建时间、可执行路径、工作区、当前记录、锁及各端口监听者复核。不能只靠继承环境认领，也不能因字段缺失跳过身份检查。
@@ -303,12 +303,12 @@ Qt 在 3 个工程日内未过线且引擎接口已通过，记录失败原因�
 
 ## 5　实例、版本和用户数据的隔离
 
-### 5.1　已有用户如何迁移
+### 5.1　实例边界
 
-- **已有 Classic。** 读取原 `mas-avd.json` 和 AVD 配置，缺引擎键沿用 Classic。保留 API 35 的系统镜像、`userdata-qemu.img`、覆盖层、密钥和实例 ID。升级程序不改变这些内容。
-- **新建 Next。** 单独生成实例 ID，使用所属工作区端口计划。把 `engine=next`、磁盘格式及实际镜像标识写入实例元数据。以全新数据盘开机，验证 `userdata.img`、`userdata.img.qcow2`、`encryptionkey.img.qcow2` 的实机布局与 backing 关系。当前 [Next 规格](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/engine/engine.go#L427-L449) 只能作为检验起点。
-- **用户希望换引擎。** 提供“新建 Next 实例并沿用兼容设置”。第一版只允许复制经验证的分辨率、语言、按键方案等偏好。应用通过合法安装来源重新安装，存档走应用自身同步。保留来源实例，展示预计空间。禁止把旧 AVD 原地改成 Next，禁止跨引擎复用用户盘、快照、账号、加密密钥或设备身份。
-- **失败后的去向。** 新建失败只影响新实例。旧实例继续可见、可启动。Next 启动失败引导修复该 Next 组合或选择另一个旧 Classic 实例，禁止让 Classic 尝试打开 Next 数据盘。需要回退程序版本时先检查其对当前实例格式的读取与写入兼容性。
+- **读取记录。** 缺失引擎键不触发新建策略。Mac 只运行已标明 Next 且规格匹配的实例，保留无法识别的原始记录供诊断。
+- **新建 Next。** 在工作区独立分配实例 ID、端口与数据盘，持久化 `engine=next`。停机核对 `userdata.img.qcow2` 和 `encryptionkey.img.qcow2` 的 backing 关系。
+- **实例隔离。** 使用全新数据盘，禁止跨引擎复用用户盘、快照、账号、加密密钥或设备身份。
+- **失败后的去向。** 保留已写入的阶段和租约，先核对进程身份，再恢复未完成的创建。启动失败时修复对应的 Next 组合。程序回退前先确认它能安全读写当前实例格式。
 - **后续优化。** 先做配额、独占使用检查、正常关机、重开校验和备份恢复演练。#378 若重启，需重新验证 API 37 的文件系统格式、SELinux 标签、加密、身份隔离、缓存失效和真实启动收益，仅对新实例开放。
 
 #### 创建事务与磁盘格式
@@ -352,7 +352,7 @@ Qt 在 3 个工程日内未过线且引擎接口已通过，记录失败原因�
 
 **N2 与 R1 的验收分工。** N2 先补 `android-sdk-preview-license`、逐包同意摘要和 37.0 镜像的三方版本核对。R1 按[验收表](ModAVD-macOS-Next-Checks.md) A3–A5 复核进程权限、隔离属性和外发。官方 Preview 的 `-no-metrics` 与崩溃开关不覆盖更新检查和特性下载。未证明符合项目隐私约定前只做已知情的隔离实验，不能把这套官方二进制设为无提示默认。
 
-## 7　Classic 升级单独交付
+## 7　原兼容计划存档（已退出 Mac 路线）
 
 | 阶段 | 做什么 | 验收后才推进 |
 |---|---|---|
@@ -364,19 +364,19 @@ Qt 在 3 个工程日内未过线且引擎接口已通过，记录失败原因�
 
 **补丁处理。** [0.53.0 平台说明](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/patches/BASE.md#L66-L80) 对应 194 个 QEMU、117 个 gfxstream、1 个 Crashpad 补丁。先建依赖与上游替代清单，再在每组内按原始序号回放，不能只筛 `all`。优先关注 0035 空闲页标记、0060 输入法、精简工具栏、关机、旋转、图形压缩格式和 Vulkan 内存。标记存在、功能已启用、HVF 真正释放内存要分别验证。#774 只控制 Classic 窗口，其 30 秒计时从首次请求显示起算。#572 客体等待的 5 秒从前台确认起算。两者独立。
 
-## 8　什么情况下改默认
+## 8　后续发行的验证门槛
 
 以下是建议验收线。N0b 只有探针数据，尚无 Mac 实际窗口与游戏对照。以相同 Mac、内存、分辨率、电源和同一游戏版本做比较，保留失败样本。不同 Android 版本间的差异只能说明用户体验差异。判断引擎改动收益时固定镜像与运行配置。
 
 - **恢复与系统门槛。** 按验收表 D1–D3 在每个高风险写入点模拟退出，覆盖 GC 中间态、窗口控制端离开和槽位耗尽。至少完成 3 轮运行中合盖或系统睡眠、唤醒、重新验证身份及恢复输入的实机测试。验证工作区并发、APFS 空间不足、4 KiB / 16 KiB 客体页与旧应用兼容性。缺少某种页大小的目标镜像时收窄声明范围，记录未测组合。
-- **只开放实验。** N0a 与 N1–N3 通过，手动选择 Next 可创建、冷启、接管和停止。两份工作区同编号实例零误认。缺窗时只开放无头能力。
+- **本地无头。** N0a 与 N1–N3 通过，省略参数与显式选择 Next 都能创建、冷启、接管和停止。两份工作区同编号实例零误认。
 - **开放游戏预览。** N4–N5 通过。至少一款真实 ARM64 游戏覆盖资源加载、登录跳转、战斗或场景切换、音画、退出与重进。再选一个不同图形路径的游戏交叉验证。游戏登录由用户控制。MAA 或同类只读截图链路单列结果。
-- **切换新建默认。** 至少两种 Apple Silicon 配置，覆盖目标最低系统和常用系统。建议每台候选组合做 20 次冷启、20 次热接入、10 次停机重开、一次 60 分钟游戏、两实例并发与三轮升级回退。要求零数据损坏、零串实例、零错误认领和可重复恢复。逐项记录成功率、失败原因、中位数与 P95。出现可复现黑屏、丢输入、死锁或存档损坏则暂停切换。样本少时以原始记录为准。
-- **性能判断。** 从请求到 ADB、开机完成、应用前台、客体绘制、主机首帧分别计时。记录帧间隔、引擎与窗口各自 CPU 和内存、系统压力、关机后回收。若关键游戏的首帧或帧间隔 P95 比稳定对照劣化超过建议值 10%，先复测和定位，继续显式预览。
-- **撤销默认。** 先关闭新建默认策略，保留显式入口及已装兼容程序。程序回退只切换通过验证的兼容组合，用户盘与 SDK 收据不跟随回退。遇到新磁盘格式无法降级时停止并保留最后可读版本。
+- **评估发行。** 至少两种 Apple Silicon 配置，覆盖目标最低系统和常用系统。建议每台候选组合做 20 次冷启、20 次热接入、10 次停机重开、一次 60 分钟游戏、两实例并发与三轮升级回退。要求零数据损坏、零串实例、零错误认领和可重复恢复。逐项记录成功率、失败原因、中位数与 P95。出现可复现黑屏、丢输入、死锁或存档损坏则暂停切换。样本少时以原始记录为准。
+- **性能判断。** 从请求到 ADB、开机完成、应用前台、客体绘制、主机首帧分别计时。记录帧间隔、引擎与窗口各自 CPU 和内存、系统压力、关机后回收。若关键游戏的首帧或帧间隔 P95 比稳定对照劣化超过建议值 10%，先复测和定位，暂缓发行。
+- **撤回发行。** 保留最近验证过的程序组合。程序回退只切换通过验证的兼容组合，用户盘与 SDK 收据不跟随回退。遇到新磁盘格式无法降级时停止并保留最后可读版本。
 
 ## 9　交接给 Mac 上的实现者
 
-N0a 和 N0b 的脱敏结果见[验收表 F](ModAVD-macOS-Next-Checks.md#n0a-无头冷启)。先让 N1 的显式选择、默认策略和负例可独立评审。R0 单独修 #375。#572 在当前主线上核查启动计数、挂窗失败和焦点归属，#774 保持 Classic 专项。目录变更按[独立迁移表](ModAVD-macOS-Next-Layout.md)分批完成。跨仓实现以样例版本和兼容矩阵交接，不依赖同步合并。
+N0a 和 N0b 的脱敏结果见[验收表 F](ModAVD-macOS-Next-Checks.md#n0a-无头冷启)。N1–N3 的本地复验见[验收表 G](ModAVD-macOS-Next-Checks.md#manager-headless)。R0 单独修 #375。#572 在当前主线上核查启动计数、挂窗失败和焦点归属，#774 保持 Classic 专项。目录变更按[独立迁移表](ModAVD-macOS-Next-Layout.md)分批完成。跨仓实现以样例版本和兼容矩阵交接，不依赖同步合并。
 
 提交组织沿用 [Core 贡献约定](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/CONTRIBUTING.md) 和 [Manager 项目要求](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/AGENTS.md)。底层贡献放 `incoming/<主题>/`，测试夹具放补丁外。正式补丁系列、版本清单和发布交由对应流程处理。用户可见变化附双语发行条目，成对文档同步。Mac 范围可跟踪 [#68](https://github.com/ModAVD/ModAVD/issues/68)。本文未涉及正式发布，N0a/N0b 外其余实现待执行。

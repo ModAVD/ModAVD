@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Build an isolated, local-only Apple silicon Next test root from pinned inputs."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager, ExitStack
+import datetime as dt
+import errno
+import fcntl
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import xml.etree.ElementTree as ET
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import package as pkg
+
+PINS = json.loads((HERE / "next-headless.json").read_bytes())
+SCOPE = "N2/N3 isolated local packaging and tests only"
+MARKER = ".modavd-next-local.json"
+CONFIG = "mas-avd.json"
+CATALOGS = {
+    "/repository2-3.xml": ("sdk.xml", "6673061ae88325abbee208c52bcab1e9a5cfd3c73fbbaab9df155639d1c62d2e"),
+    "/sys-img/google_apis_playstore/sys-img2-3.xml":
+        ("play.xml", "4fec2f65616f6daabf4e0a37bb275924bea37c6948a74b4631dd1c8e56e67e66"),
+}
+PROGRAMS = {"emulators;17204250": "engine-next", "emulator": "emulator"}
+COMPONENTS = {"platform-tools": "platform-tools",
+              "system-image": "system-images;android-37.0;google_apis_playstore;arm64-v8a"}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def unique_object(items):
+    obj = dict(items)
+    require(len(obj) == len(items), "Duplicate JSON field")
+    return obj
+
+
+def read_file(path, limit=65536):
+    st = path.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_size <= limit, f"Invalid file: {path.name}")
+    return path.read_bytes()
+
+
+def read_json(path):
+    return json.loads(read_file(path), object_pairs_hook=unique_object)
+
+
+def write_json(path, obj):
+    with path.open("x", encoding="utf-8") as out:
+        json.dump(obj, out, indent=2, sort_keys=True)
+        out.write("\n")
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def consent_plan():
+    # A template only. Nothing in this command records or implies consent.
+    return [dict({k: v for k, v in row.items() if k != "size"},
+                 scope=SCOPE, confirmed_at_utc="") for row in PINS]
+
+
+def check_consent(path):
+    info = path.lstat()
+    require(info.st_uid == os.geteuid() and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600,
+            "Use a private receipt file (0600)")
+    data = read_file(path)
+    rows = json.loads(data, object_pairs_hook=unique_object)
+    expected = {item["package"]: item for item in consent_plan()}
+    require(isinstance(rows, list) and len(rows) == len(expected), "Expected one consent per package")
+    for row in rows:
+        require(isinstance(row, dict) and isinstance(row.get("package"), str), "Invalid consent row")
+        reference = expected.pop(row["package"], None)
+        require(reference is not None, "Unexpected or duplicate package")
+        when = row.get("confirmed_at_utc")
+        require(isinstance(when, str) and when.endswith("Z"), "Explicit UTC consent time required")
+        require(dt.datetime.fromisoformat(when) <= dt.datetime.now(dt.UTC), "Consent time is in the future")
+        reference["confirmed_at_utc"] = when
+        require(row == reference, "Package, URL, digest, license or local scope differs from the plan")
+    return hashlib.sha256(data).hexdigest()
+
+
+def catalogs(directory):
+    result = {}
+    for route, (name, digest) in CATALOGS.items():
+        data = read_file(directory / name, 16 << 20)
+        require(hashlib.sha256(data).hexdigest() == digest, f"Catalog changed: {name}")
+        result[route] = data
+    return result
+
+
+def license_texts(data):
+    # Read the exact locally supplied texts. Preserve leading and trailing
+    # whitespace and all Unicode characters in the catalog.
+    result = {}
+    for row in PINS:
+        key = row["license_id"]
+        if key not in result:
+            source = "/sys-img/google_apis_playstore/sys-img2-3.xml" if key == "android-sdk-arm-dbt-license" else "/repository2-3.xml"
+            nodes = [el for el in ET.fromstring(data[source])
+                     if el.tag.rsplit("}", 1)[-1] == "license" and el.get("id") == key]
+            require(len(nodes) == 1 and nodes[0].text and not len(nodes[0]), f"Missing or ambiguous license: {key}")
+            result[key] = nodes[0].text.encode("utf-8")
+        require(hashlib.sha256(result[key]).hexdigest() == row["license_sha256"], f"License text changed: {key}")
+    return result
+
+
+@contextmanager
+def local_catalogs(data):
+    # Serve only the two immutable license manifests to Manager's existing
+    # installer. No filesystem routes, proxies, redirects or upstream requests.
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path not in data:
+                self.send_error(404)
+                return
+            body = data[self.path]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def port_config(base):
+    require(type(base) is int and 21000 <= base <= 49000 and base % 100 == 0, "Invalid test port base")
+    return dict(portBase=base, adbServerPort=base + 50, scriptAdbServerPort=base + 49, shareDefaultAdbServer=False)
+
+
+def private_dir(path):
+    st = path.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & 0o077,
+            f"Private directory required (0700): {path}")
+
+
+def check_config(path, base):
+    config = read_json(path)
+    for key, value in port_config(base).items():
+        require(type(config.get(key)) is type(value) and config[key] == value, f"Changed port or sharing setting: {key}")
+    require(isinstance(config.get("instances"), dict) and "5" not in config["instances"], "Invalid instance map")
+    require(not config.get("sdkRoot"), "External SDK is not supported for this isolated root")
+
+
+def reserved_bases(pool):
+    reserved = set()
+    for other in pool.iterdir():
+        if other.is_symlink() or not other.is_dir() or not os.path.lexists(other / MARKER):
+            continue
+        private_dir(other)
+        base = read_json(other / MARKER)["portBase"]
+        check_config(other / CONFIG, base)
+        require(base not in reserved, "Existing test roots overlap")
+        reserved.add(base)
+    return reserved
+
+
+def reserve_block(stack, base):
+    for port in range(base, base + 100):
+        for family, addr in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+            sock = stack.enter_context(socket.socket(family, socket.SOCK_STREAM))
+            if family == socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.bind((addr, port))
+
+
+@contextmanager
+def allocation(pool, requested):
+    """All test roots for this user live directly in one private pool."""
+    private_dir(pool)
+    fd = os.open(pool, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        used = reserved_bases(pool)
+        for base in ([requested] if requested is not None else range(21200, 49001, 100)):
+            plan = port_config(base)
+            if base in used:
+                continue
+            with ExitStack() as stack:
+                try:
+                    reserve_block(stack, base)
+                except OSError as error:
+                    if error.errno != errno.EADDRINUSE:
+                        raise
+                    continue
+                yield plan
+                return
+        raise ValueError("No unused port block available for this test root")
+    finally:
+        os.close(fd)
+
+
+def invoke(root, args, port=None):
+    # Staging must work offline. Components fetch may contact its pinned
+    # loopback catalog server only. Boot tests are a separate, explicit step.
+    profile = '(version 1)(allow default)(deny network-outbound)(deny network-bind)'
+    if port is not None:
+        profile += f'(allow network-outbound (remote ip "localhost:{port}"))'
+    profile += '(deny file-write* (require-all (require-not (subpath (param "ROOT"))) (require-not (subpath "/dev"))))'
+    env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="en_US.UTF-8",
+               HOME=str(root / "home"), CFFIXED_USER_HOME=str(root / "home"), TMPDIR=str(root / "tmp") + "/")
+    result = subprocess.run(["/usr/bin/sandbox-exec", "-D", "ROOT=" + str(root), "-p", profile, *args],
+                            cwd=root, env=env, capture_output=True, timeout=300)
+    if result.returncode:
+        raise ValueError(f"{Path(args[0]).name} failed during package validation (exit {result.returncode})")
+    return json.loads(result.stdout, object_pairs_hook=unique_object)
+
+
+def verify_catalogue(catalogue):
+    require(catalogue["platform"] == "macos-arm64" and catalogue["schema"] == 1, "Wrong SDK contract")
+    pins = {row["package"]: row for row in PINS}
+    rows = catalogue["components"]
+    require(len(rows) == 2 and {r["id"] for r in rows} == COMPONENTS.keys(), "Unexpected SDK component set")
+    for row in rows:
+        pin = pins[COMPONENTS[row["id"]]]
+        require(row["archive"]["sha256"] == pin["sha256"] and row["archive"]["size"] == pin["size"]
+                and row["license"]["id"] == pin["license_id"] and row["license"]["sha256"] == pin["license_sha256"]
+                and row["archivePath"] == pin["url"].split("/repository/", 1)[1], "SDK and package pins differ")
+        if row["id"] == "system-image":
+            require(row["catalogueRevision"] == "8" and row["revision"] == "7" and
+                    row["destination"] == "system-images/android-37.0/google_apis_playstore/arm64-v8a",
+                    "P37 requires catalog 8 and installed properties 7")
+        else:
+            require(row["revision"] == pin["revision"] and row["destination"] == "platform-tools",
+                    "Unexpected platform tools")
+
+
+def stage_inputs(root, temp, archives):
+    for row in PINS:
+        name = row["url"].rsplit("/", 1)[-1]
+        source = archives / name
+        st = source.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_size == row["size"], f"Missing or wrong-size input: {name}")
+        target = PROGRAMS.get(row["package"])
+        archive = (temp if target else root / "downloads") / name
+        # Verify a private snapshot before ditto or Manager sees it.
+        shutil.copyfile(source, archive, follow_symlinks=False)
+        require(not archive.is_symlink() and pkg.digest(archive) == row["sha256"], f"Archive changed: {name}")
+        if target:
+            extracted = temp / ("unpack-" + target)
+            subprocess.run(["/usr/bin/ditto", "-x", "-k", archive, extracted], check=True, timeout=180)
+            require(list(extracted.iterdir()) == [extracted / "emulator"], "Unexpected emulator archive layout")
+            pkg.rename_exclusive(extracted / "emulator", root / "sdk" / target)
+
+
+def install_components(root, tool, data):
+    verify_catalogue(invoke(root, [tool, "catalogue"]))
+    with local_catalogs(data) as port:
+        for extra in ([], ["--engine", "next"]):
+            result = invoke(root, [root / "tools/modavd", "--root", root, "--json", "components", "fetch",
+                                   "--mirror-url", f"http://127.0.0.1:{port}/", "--accept-license", *extra], port)
+            rows = result["data"]["components"]
+            require(result["ok"] and len(rows) == 2 and {r["id"] for r in rows} == COMPONENTS.keys()
+                    and all(r["skipped"] is bool(extra) for r in rows), "Unexpected SDK install or reuse result")
+
+
+def signatures(root):
+    sdk = root / "sdk"
+    for name, target in PROGRAMS.items():
+        directory = sdk / target
+        properties = pkg.properties(directory / "source.properties")
+        pin = next(p for p in PINS if p["package"] == name)
+        require(properties["Pkg.Path"] == name and properties["Pkg.Revision"] == pin["revision"],
+                f"Program identity changed: {name}")
+    wanted = pkg.SIGNATURE_XATTRS | {"com.apple.cs.CodeRequirements-1"}
+    for file in ("LICENSE", "NOTICE.csv", "NOTICE.txt", "source.properties"):
+        path = sdk / "emulator" / file
+        actual = {k for k in pkg.list_xattrs(path) if k.startswith("com.apple.cs.")}
+        require(actual == wanted and all(pkg.get_xattr(path, k) for k in wanted), f"Missing signed resource: {file}")
+    for unit in ("tools", "sdk/emulator", "sdk/engine-next", "sdk/platform-tools"):
+        pkg.verify_signatures(root / unit)
+    for file in ("tools/modavd", "sdk/emulator/qemu-img", "sdk/engine-next/emulator-check", "sdk/platform-tools/adb"):
+        pkg.arm64_executable(root / file)
+    for name in ("emulator", "bin/qemu-system-aarch64"):
+        path = sdk / "engine-next" / name
+        pkg.arm64_executable(path)
+        pkg.verify_hypervisor_slice(path, name, "arm64")
+
+
+def inventory(root):
+    """Fingerprint immutable files and sealed resources only. Exclude guest state, keys, logs and timestamps."""
+    digest = hashlib.sha256()
+    for name in ("tools", "sdk", "licenses"):
+        unit = root / name
+        require(not unit.is_symlink() and unit.is_dir(), f"Missing directory: {name}")
+        for file in pkg.entries(unit):
+            require(not file.is_symlink(), "Unexpected symlink in a pinned payload")
+            attrs = {k: hashlib.sha256(pkg.get_xattr(file, k)).hexdigest()
+                     for k in pkg.list_xattrs(file) if k.startswith("com.apple.cs.")}
+            value = pkg.digest(file) if file.is_file() else "dir"
+            record = [file.relative_to(root).as_posix(), file.stat().st_mode, value, attrs]
+            digest.update(json.dumps(record, sort_keys=True).encode() + b"\n")
+    return digest.hexdigest()
+
+
+def validate(root, tool):
+    for row in PINS:
+        require(pkg.digest(root / "licenses" / (row["license_id"] + ".txt")) == row["license_sha256"],
+                "Bundled license text changed")
+    signatures(root)
+    verify_catalogue(invoke(root, [tool, "catalogue"]))
+    summary = invoke(root, [tool, "verify", root / "sdk", root / "licenses"])
+    pins = {row["package"]: row for row in PINS}
+    require(summary.keys() == COMPONENTS.keys(), "Missing component receipts")
+    for key, name in COMPONENTS.items():
+        require(summary[key]["archiveSha256"] == pins[name]["sha256"], "Receipt digest mismatch")
+
+
+def assemble(args):
+    output = args.output.absolute()
+    require(not os.path.lexists(output), "Output already exists")
+    private_dir(output.parent)
+    output = output.parent.resolve(strict=True) / output.name
+    accepted = check_consent(args.accepted)
+    data = catalogs(args.catalogs)
+    texts = license_texts(data)
+    pkg.arm64_executable(args.manager)
+    pkg.arm64_executable(args.sdk_tool)
+    pkg.space(output.parent, 9 * 1024**3)
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".next-stage-") as directory:
+        temp = Path(directory)
+        root = temp / "root"
+        for unit in ("tools", "sdk", "licenses", "downloads", "tmp", "home/Library/Application Support/ModAVD"):
+            (root / unit).mkdir(mode=0o700, parents=True)
+        write_json(root / "home/Library/Application Support/ModAVD/boot-count.json", {"enabled": False})
+        shutil.copy2(args.manager, root / "tools/modavd")
+        for name, text in texts.items():
+            (root / "licenses" / (name + ".txt")).write_bytes(text)
+        stage_inputs(root, temp, args.archives)
+        with allocation(output.parent, args.port_base) as plan:
+            write_json(root / CONFIG, dict(plan, instances={}))
+            install_components(root, args.sdk_tool, data)
+            fingerprint = inventory(root)
+            validate(root, args.sdk_tool)
+            check_config(root / CONFIG, plan["portBase"])
+            marker = dict(schema=1, scope=SCOPE, sources=PINS, inventory=fingerprint,
+                          consentSHA256=accepted, portBase=plan["portBase"])
+            write_json(root / MARKER, marker)
+            pkg.space(output.parent)
+            pkg.rename_exclusive(root, output)
+    return marker["portBase"]
+
+
+def verify(args):
+    private_dir(args.output)
+    root = args.output.resolve(strict=True)
+    marker = read_json(root / MARKER)
+    require(marker["schema"] == 1 and marker["scope"] == SCOPE and marker["sources"] == PINS and
+            marker["consentSHA256"] == check_consent(args.accepted), "Wrong package or consent receipt")
+    check_config(root / CONFIG, marker["portBase"])
+    require(inventory(root) == marker["inventory"], "Immutable package content or signature changed")
+    pkg.arm64_executable(args.sdk_tool)
+    validate(root, args.sdk_tool)
+    return marker["portBase"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("plan", help="Print the exact package plan with blank consent times")
+    show = commands.add_parser("licenses", help="Print the three verified texts from the supplied local catalogs")
+    show.add_argument("--catalogs", type=Path, required=True)
+    build = commands.add_parser("assemble", help="Create a new local test root")
+    check = commands.add_parser("verify", help="Recheck previously staged files without booting")
+    for command in (build, check):
+        for key in ("output", "sdk-tool", "accepted"):
+            command.add_argument("--" + key, type=Path, required=True)
+    for key in ("manager", "archives", "catalogs"):
+        build.add_argument("--" + key, type=Path, required=True)
+    build.add_argument("--port-base", type=int)
+    args = parser.parse_args()
+    if args.action == "plan":
+        print(json.dumps(consent_plan(), indent=2))
+        return
+    if args.action == "licenses":
+        for name, text in license_texts(catalogs(args.catalogs)).items():
+            sys.stdout.buffer.write(name.encode() + b"\n" + text + b"\n")
+        return
+    require(sys.platform == "darwin" and platform.machine() == "arm64", "Native Apple silicon required")
+    args.sdk_tool = args.sdk_tool.absolute()
+    os.umask(0o077)
+    base = assemble(args) if args.action == "assemble" else verify(args)
+    print(json.dumps(dict(ok=True, scope=SCOPE, **port_config(base))))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, ET.ParseError, subprocess.SubprocessError) as error:
+        sys.exit(f"Next package failed: {error}")
