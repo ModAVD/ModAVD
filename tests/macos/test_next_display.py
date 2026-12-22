@@ -27,6 +27,10 @@ class WindowManifestTests(unittest.TestCase):
         for key in ("window_protocol", "engine_build"):
             self.assertEqual(manifest[key], fixture[key])
         self.assertEqual(len(fixture["events"]), 31)
+        checks = HERE.parents[1] / "docs" / "macos" / "ModAVD-macOS-Next-Checks.md"
+        section = checks.read_text(encoding="utf-8").split("#### B3.2", 1)[1]
+        example = section.split("```json", 1)[1].split("```", 1)[0]
+        self.assertEqual(json.loads(example), fixture)
         self.assertIn(manifest["proto_sha256"], (DISPLAY / "Offline.cmake").read_text())
         self.assertIn(
             f'verify(controller.pb {manifest["descriptor_sha256"]})',
