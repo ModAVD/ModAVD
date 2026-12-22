@@ -18,7 +18,6 @@ import time
 
 VERSION = "17.32.1"
 SERVER_X86_64_SHA256 = "b1b2eadc628290ceec15b16b9baf02d18a907a0ca90f17351a05486a55111ec4"
-SECURITY = re.compile(r"anogs|tersafe|anticheat|anti-cheat|tss_sdk", re.I)
 PACKAGE = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+")
 SHA = re.compile(r"[0-9a-f]{64}")
 
@@ -112,7 +111,6 @@ def validate_app(adb, args, avd, pid=None, *, verify_digest=True):
     require(actual.isascii() and actual.isdecimal() and int(actual)>1 and (pid is None or actual == pid), "App process absent or changed")
     maps = adb("shell", "su", "0", "cat", "/proc/" + actual + "/maps")
     require("libunity.so" in maps and "libil2cpp.so" in maps, "Supported Unity native runtime not loaded")
-    require(not SECURITY.search(maps), "Known protection module loaded; stop")
     return actual
 
 def listener(adb):

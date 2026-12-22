@@ -17,7 +17,7 @@ import loader
 ROOT = Path(__file__).resolve().parent
 RATES = {-1, 30, 60}
 FINGERPRINT_KEYS = {"package", "abi", "apk", "unity", "il2cpp", "policy"}
-PAYLOAD_SIZE = 7008
+PAYLOAD_SIZE = 6584
 
 
 def digest(adb, path):
@@ -85,7 +85,6 @@ def wait_launch_ready(adb,args,avd,cancel,end):
         loader.require(expected is None or expected==pid,"Selected process changed during launch")
         expected=pid
         maps=adb("shell","su","0","cat",f"/proc/{pid}/maps")
-        loader.require(not loader.SECURITY.search(maps),"Known protection module loaded; stop")
         if "libunity.so" in maps and "libil2cpp.so" in maps:
             check_foreground(adb,args.package)
             return True

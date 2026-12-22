@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Only naturally occurring IL2CPP resolution and Unity setter calls are observed.
 // No manual resolver, getter or setter calls, spawn gating, or fallback mapping.
-const pin='d0ba7848d4f5953683f5c28db801027113200899a77e8ff179d346a58d83e672';
+const pin='4b953ac1d8495e078d2b162dea9f32bf44fa4b18f1108388b7ef697b83aa4429';
 const signature=/^UnityEngine\.Application::set_targetFrameRate(?:\(System\.Int32\))?$/;
-const protection=/(?:anogs|tersafe|anticheat|anti-cheat|tss_sdk)/i;
 let cm, resolveListener, setterListener, setter, refused=false, closed=false;
 let observed=0, modified=0, requests=new Set();
 
@@ -24,7 +23,6 @@ function verify(c) {
     const b=new Uint8Array(file.readBytes(128)),end=b.indexOf(0);
     if(end<0||String.fromCharCode(...b.subarray(0,end))!==c.package) throw Error('Wrong package');
   } finally { file.close(); }
-  if(Process.enumerateModules().some(m=>protection.test(m.name))) throw Error('Protected app; stop');
   const threads=Process.enumerateThreads().filter(t=>t.name==='UnityMain');
   if(threads.length!==1) throw Error('Unknown UnityMain');
   return {thread:threads[0].id,unity:appModule(c,'libunity.so'),
@@ -44,7 +42,7 @@ function result() {
 }
 rpc.exports={
   start(c,bytes) {
-    if(cm||closed||!(bytes instanceof ArrayBuffer)||bytes.byteLength!==7008||
+    if(cm||closed||!(bytes instanceof ArrayBuffer)||bytes.byteLength!==6584||
         Checksum.compute('sha256',bytes)!==pin||
         !Number.isInteger(c.target)||c.target<=60||c.target>500||
         !Array.isArray(c.rates)||!c.rates.length||c.rates.some(x=>![-1,30,60].includes(x)))

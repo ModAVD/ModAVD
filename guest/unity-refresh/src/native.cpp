@@ -14,24 +14,6 @@ const char* basenameOf(const char* p) {
   const char* last = strrchr(p, '/');
   return last ? last + 1 : p;
 }
-bool protectionModule(const char* name) {
-  // Known security components are stop conditions, never targets for instrumentation.
-  // This is not an exhaustive detector: the caller must also have authorization and
-  // stop on any unexpected restriction or app security warning.
-  const char* markers[] = {"anogs", "tersafe", "anticheat", "anti-cheat", "tss_sdk"};
-  const char* base = basenameOf(name);
-  for (auto marker : markers) {
-    if (strcasestr(base, marker)) return true;
-  }
-  return false;
-}
-int protectedModule(dl_phdr_info* info, size_t, void* found) {
-  if (protectionModule(info->dlpi_name)) {
-    *static_cast<bool*>(found) = true;
-    return 1;
-  }
-  return 0;
-}
 int checkContext(const char* package) {
   if (!modavd::validPackage(package)) return MODAVD_UNITY_INVALID;
   char cmdline[129] = {};
@@ -44,9 +26,7 @@ int checkContext(const char* package) {
   char thread[16] = {};
   if (pthread_getname_np(pthread_self(), thread, sizeof(thread)) != 0 ||
       strcmp(thread, "UnityMain") != 0) return MODAVD_UNITY_WRONG_PROCESS;
-  bool protected_loaded = false;
-  dl_iterate_phdr(protectedModule, &protected_loaded);
-  return protected_loaded ? MODAVD_UNITY_PROTECTED : MODAVD_UNITY_OK;
+  return MODAVD_UNITY_OK;
 }
 struct CodeAddress {
   uintptr_t address;

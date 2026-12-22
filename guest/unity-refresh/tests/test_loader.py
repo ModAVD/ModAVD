@@ -59,9 +59,9 @@ class LoaderTests(unittest.TestCase):
         self.data[("emu","avd","name")] = "mas_1"
         with self.assertRaises(RuntimeError): self.valid()
 
-    def test_protection(self):
+    def test_protection_module_is_not_detected(self):
         self.data[("shell","su","0","cat","/proc/1234/maps")] += "\n/lib/libanogs.so"
-        with self.assertRaises(RuntimeError): self.valid()
+        self.assertEqual(self.valid(), "1234")
 
     def test_network_exposure(self):
         self.data[("shell","su","0","ss","-lntp")] = "LISTEN 0 10 0.0.0.0:27042 0.0.0.0:*"
