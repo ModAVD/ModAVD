@@ -105,7 +105,7 @@
 
 | 位置 | 必改项 | 可复核结果 |
 |---|---|---|
-| Core `tests/contracts/window/v1/` | 在 `.github/workflows/macos-p0-smoke.yml` 的 `pull_request.paths` 增加 `tests/contracts/**`，保留原有入口。给 [`check.yml`](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/.github/workflows/check.yml) 添加可移植的契约解析与回放，并在适用的 Mac 作业覆盖实际客户端 | 单独变更 JSON 也有对应检查。若客户端尚未落地，明确只有夹具检查，不能宣称已跑真实客户端 |
+| Core `tests/contracts/window/v1/` | [macOS 工作流](../../.github/workflows/macos-p0-smoke.yml)已覆盖 `tests/contracts/**` 和原生回放。给 [`check.yml`](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/.github/workflows/check.yml) 补充可移植的契约解析与回放 | 单独变更 JSON 也会触发检查。当前使用原生窗口的帧判定、投影和时钟，控制连接由夹具模拟 |
 | Core `.github/CODEOWNERS` | 保护 `/tests/contracts/`，覆盖样例、预期、描述符和清单。另保留 `/tests/pubrel/` 的发布检查所有权 | 按现有风险路径使用同一有效负责人。验证路径匹配、规则顺序和负责人请求，检查合并规则是否实际要求审批 |
 | Manager `internal/emu/window/testdata/protocol/` | 增加同等 CODEOWNERS 保护。将本地协议夹具路径置于 `docs_only` 通用 Markdown 分支之前，确保夹具改动触发回放。沿用现有 CI 的事件和最小权限 | 一次只改样例，核对测试确实读取改动后的文件。单独改协议说明也不得绕过清单校验 |
 
@@ -142,7 +142,7 @@ Core 的[源码包说明](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2d
 2. **方向。** 对新业务代码限定 `cli/ui/mcp → emu 用例`，禁止入口绕过用例直达启动、进程、窗口、磁盘变更与版本选择。禁止 `root → engine`、`engine → emu`、`emu/<功能包> → emu`、`contract → 业务执行包`。检查类型与方法调用时用 `go/types` 识别真正引用，保留必要的只读展示类型。
 3. **宿主假设。** 用 `go/parser` 与 `go/ast` 检查业务包中的 `runtime.GOOS`、`runtime.GOARCH`、`root.CurrentPlatform()` 和直接读取预览环境变量。覆盖别名、点导入、包级初始化与函数值转交。宿主探测只允许在明确列出的装配与系统适配入口。纯策略测试用注入值覆盖三平台、两引擎、显式与缺省、旧实例与未知值、实验开关和缺组件，避免修改真实全局环境。
 4. **渐进收紧。** 首次建立现有例外表，记录调用方、目标符号、理由、移除阶段及允许的出现次数。禁止新例外悄悄沿用旧计数。已迁完的包清零。把反例放在隔离夹具中，注入反向导入、宿主判断、改名导入和前端绕过，要求检查能指出文件、符号与违规方向。正常跨平台适配器应通过。
-5. **跨仓协议。** Core 拟在 `tests/contracts/window/v1/` 保存公开样例和清单，Manager 拟在 `internal/emu/window/testdata/protocol/v1/` 固定相同副本。清单单列源提交、协议版本、引擎构建、样例 SHA-256、原 proto 摘要与描述符摘要。提交号由消费仓记录，不把文件自身的提交号写入被摘要的内容。双方 CI 离线运行验收表 B3 的同一组行为断言。更新时从固定提交独立校验字节，任一摘要或预期改变必须评审。共享样例不含 token、设备标识与真实路径。兼容顺序为接收端兼读、发送端切换、旧版退出。
+5. **跨仓协议。** Core 已在 `tests/contracts/window/v1/` 保存[公开样例](../../tests/contracts/window/v1/replay.json)和[摘要清单](../../tests/contracts/window/v1/manifest.json)。Manager 拟在 `internal/emu/window/testdata/protocol/v1/` 固定相同副本。清单记录协议版本、引擎构建、样例 SHA-256、原 proto 摘要与描述符摘要。源提交号由消费仓记录，不把文件自身的提交号写入被摘要的内容。双方 CI 离线运行验收表 B3 的同一组行为断言。更新时从固定提交独立校验字节，任一摘要或预期改变必须评审。共享样例不含 token、设备标识与真实路径。兼容顺序为接收端兼读、发送端切换、旧版退出。
 
 #### 6.2.1　Darwin 原生依赖图的通过条件
 

@@ -8,6 +8,8 @@ Apple Silicon 上的 Next 无头验证请使用[独立装配入口](NextHeadless
 
 新增 macOS 设计、规划、验收清单或发行流程文档请放在 [`docs/macos/`](../../docs/macos/)，文件名不带日期，并从这里或相关文档添加相对链接。配套 README 和组件契约留在工具旁。
 
+[NextDisplay 原生窗口原型](next-display/README.md)用于本地验证 Next 的显示与输入协议，独立构建，不参与发行装配。
+
 ## 选择管理器输入
 
 独立发行的管理器使用冻结的 `components.resolved.json`、平台 `macos-arm64` 和组件自己的版本号。见[独立组件的构建和装配](manager/COMPONENT.md)（[English](manager/COMPONENT.en.md)）。历史本地 schema 3 输入沿用下面的步骤，不能跨整包版本复用。
