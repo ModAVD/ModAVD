@@ -26,48 +26,15 @@ inline bool validPackage(const char* p) {
 inline bool validTarget(int target) { return target > 60 && target <= 500; }
 inline bool validCurrent(int target) { return target >= -1 && target <= 500; }
 
-struct State {
-  bool active = false;
-  int before = 0;
-  int applied = 0;
-};
-template <typename Get, typename Set>
-int apply(State& s, int target, ModavdUnityRates& r, Get get, Set set) {
-  if (!validTarget(target)) return MODAVD_UNITY_INVALID;
-  if (s.active) return MODAVD_UNITY_ALREADY_ACTIVE;
-  const int before = get();
-  r = {before, before};
-  if (!validCurrent(before)) return MODAVD_UNITY_UNSUPPORTED;
-  if (before >= target) return MODAVD_UNITY_UNCHANGED;
-  s = {true, before, target};
-  set(target);
-  r.after = get();
-  if (r.after == target) return MODAVD_UNITY_OK;
-  // A setter that does not round-trip is unsupported. Restore immediately and
-  // report a separate failure if that cannot be confirmed.
-  set(before);
-  r.after = get();
-  if (r.after == before) {
-    s = {};
-    return MODAVD_UNITY_SET_FAILED;
-  }
-  s.applied = r.after;  // only restore if this failed-set value has not changed again
-  return MODAVD_UNITY_RESTORE_FAILED;
+inline unsigned rateBit(int rate) {
+  return rate == -1 ? 1u : rate == 30 ? 2u : rate == 60 ? 4u : 0u;
 }
-template <typename Get, typename Set>
-int restore(State& s, ModavdUnityRates& r, Get get, Set set) {
-  const int current = get();
-  r = {current, current};
-  if (!s.active) return MODAVD_UNITY_UNCHANGED;
-  // Do not overwrite a newer value selected by the application itself.
-  if (current != s.applied) {
-    s = {};
-    return MODAVD_UNITY_APP_CHANGED;
-  }
-  set(s.before);
-  r.after = get();
-  if (r.after != s.before) return MODAVD_UNITY_RESTORE_FAILED;
-  s = {};
+inline int adjust(int requested, unsigned approved_mask, int target, int& adjusted) {
+  adjusted = requested;
+  if (!validTarget(target) || !validCurrent(requested) || !approved_mask || (approved_mask & ~7u))
+    return MODAVD_UNITY_INVALID;
+  if (!(rateBit(requested) & approved_mask) || target <= requested) return MODAVD_UNITY_UNCHANGED;
+  adjusted = target;
   return MODAVD_UNITY_OK;
 }
 }  // namespace modavd

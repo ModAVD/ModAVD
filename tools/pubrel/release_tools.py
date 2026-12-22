@@ -3508,10 +3508,9 @@ UNITY_REFRESH_FILES = {"x86_64/libmodavd_unity_refresh.modavdunity.so": 62,
                        "arm64-v8a/libmodavd_unity_refresh.modavdunity.so": 183}
 UNITY_REFRESH_SOURCES = "guest/unity-refresh"
 UNITY_REFRESH_SUMS = UNITY_REFRESH_SOURCES + "/payload.SHA256SUMS.txt"
-UNITY_REFRESH_PUBLIC_LIST = "public.libraries-modavdunity.txt"
 UNITY_REFRESH_HOST_FILES = {"loader.py", "loader-cmodule.py", "loader-cmodule.js",
-                            "payload.SHA256SUMS.txt", "requirements.txt"}
-UNITY_REFRESH_PUBLIC_BYTES = b"libmodavd_unity_refresh.modavdunity.so\n"
+                            "payload.SHA256SUMS.txt", "requirements.txt", "profiles.json",
+                            "bootstrap-runtime.ps1", "build_runtime.py", "runtime.SHA256SUMS.txt"}
 UNITY_REFRESH_LICENSE_SHA256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
 
 
@@ -3525,7 +3524,7 @@ def unity_refresh_pins(own):
 
 def unity_refresh_layout(path, *, packaged=False):
     no_links(path)
-    expected = {"x86_64", "arm64-v8a"} | (({UNITY_REFRESH_PUBLIC_LIST} | UNITY_REFRESH_HOST_FILES) if packaged else set())
+    expected = {"x86_64", "arm64-v8a"} | (UNITY_REFRESH_HOST_FILES if packaged else set())
     if (not path.is_dir() or {p.name for p in path.iterdir()} != expected or
             any(not (path / abi).is_dir() or {p.name for p in (path / abi).iterdir()} != {"libmodavd_unity_refresh.modavdunity.so"}
                 for abi in ("x86_64", "arm64-v8a"))):
@@ -3547,18 +3546,12 @@ def unity_refresh_file(path, name, digest):
     return {"size": size, "sha256": digest}
 
 
-def unity_refresh_public_list(own):
+def check_unity_refresh_source_license(own):
     source = own["modavd"]
-    data = run("git", "-C", source["repo"], "--no-optional-locks", "cat-file", "blob",
-               f"{source['commit']}:{UNITY_REFRESH_SOURCES}/{UNITY_REFRESH_PUBLIC_LIST}")
-    if data != UNITY_REFRESH_PUBLIC_BYTES:
-        raise ValueError("Unity refresh: invalid source-pinned public library list")
     license_bytes = run("git", "-C", source["repo"], "--no-optional-locks", "cat-file", "blob",
                         f"{source['commit']}:{UNITY_REFRESH_SOURCES}/LICENSE")
     if hashlib.sha256(license_bytes.replace(b"\r\n", b"\n")).hexdigest() != UNITY_REFRESH_LICENSE_SHA256:
         raise ValueError("Unity refresh: incorrect source Apache-2.0 license text")
-    return data, {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
-
 
 
 def unity_refresh_host_sources(own):
@@ -3587,7 +3580,7 @@ def select_unity_refresh(args, own):
     unity_refresh_layout(path)
     pins = unity_refresh_pins(own)
     profile = {name: unity_refresh_file(path / name, name, digest) for name, digest in pins.items()}
-    _, profile[UNITY_REFRESH_PUBLIC_LIST] = unity_refresh_public_list(own)
+    check_unity_refresh_source_license(own)
     profile.update({name: record for name, (_, record) in unity_refresh_host_sources(own).items()})
     own["unity_refresh"] = profile
 
@@ -3604,11 +3597,9 @@ def stage_unity_refresh(args, dest, own):
         raise ValueError("Unity refresh: occupied destination")
     unity_refresh_layout(source)
     pins = unity_refresh_pins(own)
-    if set(profile) != set(pins) | {UNITY_REFRESH_PUBLIC_LIST} | UNITY_REFRESH_HOST_FILES:
+    if set(profile) != set(pins) | UNITY_REFRESH_HOST_FILES:
         raise ValueError("Unity refresh: snapshot has unexpected payload files")
-    public_bytes, public_record = unity_refresh_public_list(own)
-    if public_record != profile[UNITY_REFRESH_PUBLIC_LIST]:
-        raise ValueError("Unity refresh: public library list differs from snapshot")
+    check_unity_refresh_source_license(own)
     host_sources = unity_refresh_host_sources(own)
     if any(record != profile[name] for name, (_, record) in host_sources.items()):
         raise ValueError("Unity refresh: host sources differ from snapshot")
@@ -3622,7 +3613,6 @@ def stage_unity_refresh(args, dest, own):
             copy(source / name, staged / name)
             if unity_refresh_file(staged / name, name, digest) != profile[name]:
                 raise ValueError("Unity refresh: staged file differs from snapshot")
-        (staged / UNITY_REFRESH_PUBLIC_LIST).write_bytes(public_bytes)
         for name, (data, _) in host_sources.items():
             (staged / name).write_bytes(data)
         staged.rename(target)
@@ -3643,12 +3633,9 @@ def check_bundled_unity_refresh(tree, own):
         return
     unity_refresh_layout(path, packaged=True)
     pins = unity_refresh_pins(own)
-    if set(profile) != set(pins) | {UNITY_REFRESH_PUBLIC_LIST} | UNITY_REFRESH_HOST_FILES:
+    if set(profile) != set(pins) | UNITY_REFRESH_HOST_FILES:
         raise ValueError("Unity refresh: snapshot has unexpected payload files")
-    public_bytes, public_record = unity_refresh_public_list(own)
-    if ((path / UNITY_REFRESH_PUBLIC_LIST).read_bytes() != public_bytes or
-            profile[UNITY_REFRESH_PUBLIC_LIST] != public_record):
-        raise ValueError("Unity refresh: public library list differs from snapshot")
+    check_unity_refresh_source_license(own)
     for name, digest in pins.items():
         if unity_refresh_file(path / name, name, digest) != profile[name]:
             raise ValueError("Unity refresh: package differs from snapshot")

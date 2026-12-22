@@ -1,17 +1,19 @@
-"""Explicit developer-session loader for native ModAVD Unity refresh library.
-
-No install, root enable, process spawn, security-policy change or APK change.
-Requires an already provisioned, authorized rooted developer image and a local
-official Frida server forwarded over the selected private ADB connection.
-"""
+"""Shared identity, integrity and private-transport guards for the CModule developer controller."""
 from __future__ import annotations
 
-import argparse
+import ctypes
+import hashlib
 import json
+import math
+import os
 from pathlib import Path
 import re
+import secrets
+import shlex
+import socket
+import struct
 import subprocess
-import threading
+import tempfile
 import time
 
 VERSION = "17.32.1"
@@ -19,7 +21,6 @@ SERVER_X86_64_SHA256 = "b1b2eadc628290ceec15b16b9baf02d18a907a0ca90f17351a05486a
 SECURITY = re.compile(r"anogs|tersafe|anticheat|anti-cheat|tss_sdk", re.I)
 PACKAGE = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+")
 SHA = re.compile(r"[0-9a-f]{64}")
-LIBRARIES = ("/system/lib64/libmodavd_unity_refresh.modavdunity.so",)
 
 
 def require(ok, message):
@@ -65,8 +66,7 @@ def device_config(root, index):
 
 
 def adb_for(executable, private, serial, *, deadline=None):
-    def adb(*args):
-        timeout = 15
+    def adb(*args, timeout=15):
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -78,127 +78,269 @@ def adb_for(executable, private, serial, *, deadline=None):
     return adb
 
 
-def validate_context(adb, args, serial, avd, pid=None):
-    require(adb("emu", "avd", "name").splitlines()[:1] == [avd], "ADB instance identity mismatch")
+def check_avd(adb, avd):
+    lines = [x.strip() for x in adb("emu", "avd", "name").splitlines() if x.strip()]
+    require(lines in ([avd], [avd, "OK"]), "ADB instance identity mismatch")
+
+
+def select_target(configured, display):
+    """Use only verified current Android render rates, never a synthetic 240 cap."""
+    require(type(configured) is int and 15 <= configured <= 500, "Configured refresh is outside 15-500 Hz")
+    active = [float(x) for x in re.findall(r"mActiveRenderFrameRate=([0-9]+(?:\.[0-9]+)?)(?=\s|[,}]|$)", display)]
+    require(active and all(math.isfinite(rate) and 0 < rate <= 1000 for rate in active),
+            "Active display render rate not verified")
+    # If multiple render displays are reported, use the lowest verified rate
+    # instead of claiming another display's rate applies to the selected app.
+    return min(configured, math.floor(min(active)+0.01))
+
+
+def validate_app(adb, args, avd, pid=None, *, verify_digest=True):
+    check_avd(adb, avd)
     require(adb("shell", "getenforce") == "Enforcing", "SELinux must stay enforcing")
     require(adb("shell", "su", "0", "id").startswith("uid=0("), "Existing authorized root required")
     require(adb("shell", "getprop", "ro.product.cpu.abi") == "x86_64",
-            "Only the pinned x86_64 official server is supported by this loader")
-    sockets = adb("shell", "su", "0", "ss", "-lntp")
-    listeners = [line for line in sockets.splitlines()
-                 if len(line.split()) >= 5 and line.split()[3].endswith(":27042")]
-    require(len(listeners) == 1 and listeners[0].split()[3] == "127.0.0.1:27042",
-            "Frida server must bind guest loopback only")
-    server_pids = set(re.findall(r"\bpid=(\d+)\b", listeners[0]))
-    require(len(server_pids) == 1, "Cannot verify listener owner")
-    server = adb("shell", "su", "0", "sha256sum", "/proc/" + next(iter(server_pids)) + "/exe").split()
-    require(server and server[0] == SERVER_X86_64_SHA256, "Official Frida server digest mismatch")
-    display = adb("shell", "dumpsys", "display")
-    active = re.findall(r"mActiveRenderFrameRate=([0-9.]+)", display)
-    require(any(float(rate) + .01 >= args.fps for rate in active), "Active display rate below target")
+            "Only the pinned x86_64 official server is supported by this controller")
+    require(select_target(args.fps, adb("shell","dumpsys","display")) == args.fps,
+            "Active display rate below session target")
     apk = adb("shell", "pm", "path", args.package)
     require(re.fullmatch(r"package:/data/app/[A-Za-z0-9_~./=-]+/base\.apk", apk) and
             ".." not in apk.split("/"), "One ordinary installed APK path required")
-    digest = adb("shell", "sha256sum", apk[8:]).split()
-    require(digest and digest[0] == args.apk_sha256, "Selected APK digest mismatch")
+    if verify_digest:
+        digest = adb("shell", "sha256sum", apk[8:]).split()
+        require(digest and digest[0] == args.apk_sha256, "Selected APK digest mismatch")
     actual = adb("shell", "pidof", args.package)
-    require(actual.isdecimal() and (pid is None or actual == pid), "App process absent or changed")
+    require(actual.isascii() and actual.isdecimal() and int(actual)>1 and (pid is None or actual == pid), "App process absent or changed")
     maps = adb("shell", "su", "0", "cat", "/proc/" + actual + "/maps")
     require("libunity.so" in maps and "libil2cpp.so" in maps, "Supported Unity native runtime not loaded")
     require(not SECURITY.search(maps), "Known protection module loaded; stop")
-    # Never contact a remote host or a forward assigned to another instance.
-    rows = [line.split() for line in adb("forward", "--list").splitlines()]
-    selected = [r for r in rows if len(r) == 3 and r[1] == f"tcp:{args.frida_port}"]
-    require(selected == [[serial, f"tcp:{args.frida_port}", "tcp:27042"]], "Not exclusive loopback transport")
     return actual
 
+def listener(adb):
+    rows = [line for line in adb("shell", "su", "0", "ss", "-lntp").splitlines()
+            if len(line.split()) >= 5 and line.split()[3].endswith(":27042")]
+    if not rows:
+        return None
+    pids = re.findall(r"\bpid=(\d+)\b", rows[0])
+    require(len(rows) == 1 and rows[0].split()[3] == "127.0.0.1:27042" and
+            len(pids) == 1 and int(pids[0]) > 1, "Unexpected debugger listener")
+    return pids[0]
 
-def validate(adb, args, serial, avd, pid=None):
-    actual = validate_context(adb, args, serial, avd, pid)
-    expected = expected_payload_digest()
-    require(args.library_sha256 == expected, "Selected native payload digest differs from source pin")
-    library = adb("shell", "sha256sum", args.guest_library).split()
-    require(library and library[0] == expected, "Native payload digest mismatch")
-    return actual
+
+def forward_rows(adb):
+    return [line.split() for line in adb("forward", "--list").splitlines() if line.strip()]
 
 
-def run(args):
-    import frida
-    require(frida.__version__ == VERSION, "Unexpected Frida dependency version")
-    executable, private, serial, avd = device_config(args.root, args.instance)
-    adb = adb_for(executable, private, serial)
+def forward_matches(adb, serial, port):
+    selected = [r for r in forward_rows(adb) if len(r) >= 2 and r[1] == f"tcp:{port}"]
+    if not selected:
+        return False
+    require(selected == [[serial, f"tcp:{port}", "tcp:27042"]], "Debugger forward ownership changed")
+    return True
 
-    def bounded(fn, *argv):
-        token = frida.Cancellable()
-        timer = threading.Timer(15, token.cancel)
-        timer.daemon = True
-        timer.start()
+
+def host_listener(port, owner=None):
+    """Windows TCP owner-PID listener table; reject wildcards or other owners."""
+    require(os.name == "nt", "Windows developer transport required")
+    api = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+    api.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.c_int,
+                    ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    api.restype = ctypes.c_ulong
+    found = []
+    for family, fmt in ((socket.AF_INET, "<6I"), (socket.AF_INET6, "<16sII16sIIII")):
+        size = ctypes.c_ulong()
+        code = api(None, ctypes.byref(size), 0, family, 3, 0)
+        require(code in (0, 122) and 4 <= size.value <= 16 * 1024 * 1024, "Cannot inspect host TCP listeners")
+        table = ctypes.create_string_buffer(size.value)
+        require(api(table, ctypes.byref(size), 0, family, 3, 0) == 0, "Cannot inspect host TCP listeners")
+        count, = struct.unpack_from("<I", table)
+        step = struct.calcsize(fmt)
+        require(4 + count * step <= len(table), "Invalid host TCP table")
+        for offset in range(4, 4 + count * step, step):
+            row = struct.unpack_from(fmt, table, offset)
+            address = struct.pack("<I", row[1]) if family == socket.AF_INET else row[0]
+            local_port, pid = socket.ntohs(row[2] & 0xffff), row[-1]
+            if local_port == port:
+                allowed = (address == b"\x7f\x00\x00\x01" if family == socket.AF_INET else
+                           address == b"\x00" * 15 + b"\x01")
+                require(allowed and pid > 1 and (owner is None or owner == pid),
+                        "Host ADB/forward listener is not verified loopback-only")
+                found.append((family, pid))
+    require(any(f == socket.AF_INET for f, _ in found) and len({p for _, p in found}) == 1,
+            "Expected one verified host listener owner")
+    return found[0][1]
+
+
+GUEST_SERVER_SIZE = 174471208
+LAUNCHER = """#!/system/bin/sh
+dir="$1"
+cleanup() { rm -f "$dir/frida-server" "$dir/token" "$dir/pid" "$dir/run.sh"; rmdir "$dir"; }
+trap cleanup EXIT
+timeout -k 5 "$2" sh -c 'echo "$$" > "$1/pid"; exec "$1/frida-server" --listen 127.0.0.1:27042 --token "$(cat "$1/token")"' sh "$dir"
+"""
+
+
+def copy_server(source, dest):
+    require(source.is_absolute() and source.is_file() and source.stat().st_size == GUEST_SERVER_SIZE,
+            "Select the exact pinned official Frida server executable")
+    digest = hashlib.sha256()
+    with source.open("rb") as inp, dest.open("xb") as out:
+        size = 0
+        while chunk := inp.read(1024*1024):
+            size += len(chunk)
+            require(size <= GUEST_SERVER_SIZE, "Frida server size changed")
+            digest.update(chunk)
+            out.write(chunk)
+    require(size == GUEST_SERVER_SIZE and digest.hexdigest() == SERVER_X86_64_SHA256,
+            "Official Frida server digest mismatch")
+
+
+class Transport:
+    """One instance, boot, root-owned server and forward; no mounting or policy changes."""
+    def __init__(self, args, cancel):
+        self.args, self.cancel = args, cancel
+        self.executable, self.private, self.serial, self.avd = device_config(args.root, args.instance)
+        self.adb = adb_for(self.executable, self.private, self.serial)
+        self.remote = "/data/local/tmp/modavd-unity-" + secrets.token_hex(16)
+        self.token = secrets.token_hex(32)
+        self.boot = self.adb("shell", "cat", "/proc/sys/kernel/random/boot_id")
+        require(not self.args.expected_boot_id or self.args.expected_boot_id==self.boot,
+                "Selected launch belongs to an old guest boot")
+        require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", self.boot),
+                "Cannot verify guest boot identity")
+        self.allocated = self.launched = self.forward_attempted = False
+        self.port = None
+        self.pid = None
+
+    def check_enabled(self):
+        metadata = json.loads((self.args.root/"mas-avd.json").read_text(encoding="utf-8-sig"))
+        value = metadata["instances"][str(self.args.instance)].get("unityHighRefresh", True)
+        require(value is True,"High-refresh compatibility disabled or invalid preference")
+
+    def check_boot(self, adb=None):
+        adb = adb or self.adb
+        check_avd(adb, self.avd)
+        require(adb("shell", "cat", "/proc/sys/kernel/random/boot_id") == self.boot,
+                "Selected guest boot changed")
+
+    def check_cancel(self):
+        require(not (self.cancel.exists() or self.cancel.is_symlink()), "Developer session cancelled")
+
+    def root(self, command, timeout=15):
+        return self.adb("shell", "su 0 sh -c " + shlex.quote(command), timeout=timeout)
+
+    def owned(self, pid, adb=None):
+        adb = adb or self.adb
+        if not pid or not pid.isdecimal() or int(pid) <= 1:
+            return False
         try:
-            with token:
-                return fn(*argv)
-        finally:
-            timer.cancel()
+            return (adb("shell", "su", "0", "readlink", f"/proc/{pid}/exe") == self.remote+"/frida-server" and
+                    adb("shell", "su", "0", "sha256sum", f"/proc/{pid}/exe").split() ==
+                    [SERVER_X86_64_SHA256, f"/proc/{pid}/exe"])
+        except subprocess.CalledProcessError:
+            return False
 
-    pid = validate(adb, args, serial, avd)
-    device = bounded(frida.get_device_manager().add_remote_device, f"127.0.0.1:{args.frida_port}")
-    require(len([app for app in bounded(device.enumerate_applications)
-                 if app.identifier == args.package and app.pid == int(pid)]) == 1, "Frida app identity mismatch")
-    validate(adb, args, serial, avd, pid)
-    session = bounded(device.attach, int(pid))
-    script = None
-    pending_restore = False
-    try:
-        script = bounded(session.create_script, Path(__file__).with_name("loader.js").read_text(encoding="utf-8"))
-        bounded(script.load)
-        validate(adb, args, serial, avd, pid)
-        pending_restore = True
-        result = bounded(script.exports_sync.apply, args.package, int(pid), args.guest_library, args.fps)
-        require(result["code"] in (0, 1), f"Native adapter declined: {result}")
-        print(json.dumps({"applied": result}), flush=True)
-        deadline = time.monotonic() + args.seconds
-        while time.monotonic() < deadline:
-            time.sleep(min(1, max(0, deadline - time.monotonic())))
-            validate(adb, args, serial, avd, pid)
-            bounded(script.exports_sync.status, args.package, int(pid))
-    finally:
+    def open(self):
+        self.check_cancel()
+        self.check_enabled()
+        self.check_boot()
+        self.host_pid = host_listener(self.private)
+        require(self.root('[ -x /data/adb/ksud ] && command -v timeout >/dev/null && command -v nohup >/dev/null && echo ready') == "ready",
+                "Supported existing KernelSU developer root required")
+        require(listener(self.adb) is None and
+                not any(r[:1] == [self.serial] and r[-1:] == ["tcp:27042"] for r in forward_rows(self.adb)),
+                "Debugger port already in use")
+        with tempfile.TemporaryDirectory(prefix="transport-", dir=Path(__file__).parent) as temp:
+            temp = Path(temp)
+            asset = "/data/adb/modules/modavd/assets/unity-refresh/frida-server"
+            present = self.root(f"if [ -e {asset} ] || [ -L {asset} ]; then echo present; fi") == "present"
+            if present:
+                self.root(f'test "$(readlink -f {asset})" = {asset} && '
+                          f'test "$(stat -c %u {asset})" = 0 && '
+                          f'test "$(sha256sum {asset} | cut -d " " -f 1)" = {SERVER_X86_64_SHA256}')
+            else:
+                copy_server(self.args.frida_server, temp/"frida-server")
+            (temp/"token").write_text(self.token, encoding="ascii")
+            (temp/"run.sh").write_bytes(LAUNCHER.encode("ascii"))
+            launch_hash = hashlib.sha256(LAUNCHER.encode("ascii")).hexdigest()
+            self.check_cancel()
+            self.adb("shell", "mkdir", "-m", "700", self.remote)
+            self.allocated = True
+            for name in ("frida-server", "token", "run.sh"):
+                self.check_cancel()
+                if name == "frida-server" and present:
+                    self.root(f"cp {asset} {self.remote}/frida-server", 30)
+                else:
+                    self.adb("push", str(temp/name), self.remote+"/"+name, timeout=120)
+            d = self.remote
+            self.root(f'test "$(sha256sum {d}/frida-server | cut -d " " -f 1)" = {SERVER_X86_64_SHA256} && '
+                      f'test "$(sha256sum {d}/run.sh | cut -d " " -f 1)" = {launch_hash} && '
+                      f'chown 0:0 {d} {d}/frida-server {d}/token {d}/run.sh && '
+                      f'chmod 700 {d} {d}/frida-server {d}/run.sh && chmod 600 {d}/token', 30)
+            self.check_boot()
+            self.check_cancel()
+            self.launched = True
+            self.root(f"nohup sh {d}/run.sh {d} {self.args.seconds+600} >/dev/null 2>&1 </dev/null &")
+        for _ in range(20):
+            self.check_cancel()
+            self.pid = listener(self.adb)
+            if self.pid:
+                break
+            time.sleep(.5)
+        require(self.owned(self.pid), "Official debugger listener identity not verified")
+        self.forward_attempted = True
+        value = self.adb("forward", "--no-rebind", "tcp:0", "tcp:27042")
+        require(value.isdecimal() and 1024 <= int(value) <= 65535 and int(value) != 5037,
+                "Unable to allocate private debugger forward")
+        self.port = int(value)
+        metadata = json.loads((self.args.root/"mas-avd.json").read_text(encoding="utf-8-sig"))
+        base = metadata.get("portBase",20000)
+        reserved = {base+i*10+j for i in range(10) if i != 5 for j in range(3)}
+        reserved |= {self.private, metadata.get("scriptAdbServerPort",20048 if self.private == 20049 else 20049)}
+        require(self.port not in reserved and forward_matches(self.adb,self.serial,self.port),
+                "Private debugger forward collided or ownership changed")
+        host_listener(self.port, self.host_pid)
+        self.check_boot()
+
+    def verify(self, adb=None, *, strict=True):
+        adb = adb or self.adb
+        self.check_enabled()
+        self.check_boot(adb)
+        require(listener(adb) == self.pid and
+                (self.owned(self.pid,adb) if strict else
+                 adb("shell","su","0","readlink",f"/proc/{self.pid}/exe")==self.remote+"/frida-server") and
+                forward_matches(adb,self.serial,self.port), "Owned debugger transport changed")
+        host_listener(self.private,self.host_pid)
+        host_listener(self.port,self.host_pid)
+
+    def close(self):
+        if not self.allocated:
+            return
+        self.check_boot()
+        failures = []
         try:
-            if pending_restore and script is not None:
-                validate(adb, args, serial, avd, pid)
-                restored = bounded(script.exports_sync.restore, args.package, int(pid))
-                require(restored["code"] >= 0, f"Restoration not verified: {restored}")
-                print(json.dumps({"restored": restored}), flush=True)
-        except Exception as err:
-            # Do not work around a security check or a process exit. Restarting
-            # the app naturally discards this session's in-memory modification.
-            raise RuntimeError("Restoration unavailable; close/restart selected app without adapter") from err
-        finally:
-            try:
-                if script is not None:
-                    bounded(script.unload)
-            finally:
-                bounded(session.detach)
-
-
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--root", type=Path, required=True)
-    p.add_argument("--instance", type=int, required=True)
-    p.add_argument("--package", required=True)
-    p.add_argument("--apk-sha256", required=True)
-    p.add_argument("--guest-library", choices=LIBRARIES, required=True)
-    p.add_argument("--library-sha256", required=True)
-    p.add_argument("--frida-port", type=int, required=True)
-    p.add_argument("--fps", type=int, required=True)
-    p.add_argument("--seconds", type=int, default=30)
-    p.add_argument("--authorized-app", action="store_true", required=True,
-                   help="I control this test app/image or have explicit app-operator authorization")
-    args = p.parse_args()
-    require(PACKAGE.fullmatch(args.package) and len(args.package) < 128, "Invalid package")
-    require(SHA.fullmatch(args.apk_sha256) and SHA.fullmatch(args.library_sha256), "SHA-256 required")
-    require(1024 <= args.frida_port <= 65535 and args.frida_port != 5037, "Invalid loopback port")
-    require(60 < args.fps <= 500 and 1 <= args.seconds <= 300, "Unsupported session range")
-    run(args)
-
-
-if __name__ == "__main__":
-    main()
+            if self.port is None and self.forward_attempted:
+                require(not any(r[:1] == [self.serial] and r[-1:] == ["tcp:27042"]
+                                for r in forward_rows(self.adb)), "Unknown forward; cleanup not confirmed")
+            elif self.port is not None and forward_matches(self.adb,self.serial,self.port):
+                self.adb("forward","--remove",f"tcp:{self.port}")
+                require(not forward_matches(self.adb,self.serial,self.port), "Debugger forward cleanup not confirmed")
+        except Exception:
+            failures.append("forward")
+        try:
+            if self.launched:
+                d = self.remote
+                pid = self.root(f"if [ -f {d}/pid ]; then cat {d}/pid; fi")
+                if self.owned(pid):
+                    self.root(f'test "$(readlink /proc/{pid}/exe)" = {d}/frida-server && '
+                              f'test "$(sha256sum /proc/{pid}/exe | cut -d " " -f 1)" = {SERVER_X86_64_SHA256} && kill -TERM {pid}', 20)
+                    for _ in range(10):
+                        if not self.owned(pid):
+                            break
+                        time.sleep(.2)
+                    require(not self.owned(pid), "Debugger stop not confirmed")
+                require(listener(self.adb) is None, "Debugger listener remains")
+            d = self.remote
+            self.root(f"if [ -d {d} ]; then rm -f {d}/frida-server {d}/token {d}/pid {d}/run.sh && rmdir {d}; fi; test ! -e {d}")
+        except Exception:
+            failures.append("guest")
+        require(not failures, "Developer transport cleanup unavailable; guest watchdog may expire")

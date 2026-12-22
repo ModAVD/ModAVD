@@ -14,7 +14,6 @@ spec.loader.exec_module(loader)
 class LoaderTests(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(package="com.example.game", apk_sha256="a"*64,
-                                    library_sha256=loader.expected_payload_digest(), guest_library=loader.LIBRARIES[0],
                                     frida_port=27142, fps=240)
         self.data = {
             ("emu","avd","name"): "mas_8\nOK",
@@ -26,14 +25,13 @@ class LoaderTests(unittest.TestCase):
             ("shell","dumpsys","display"): "mActiveRenderFrameRate=240.00005",
             ("shell","pm","path",self.args.package): "package:/data/app/test/base.apk",
             ("shell","sha256sum","/data/app/test/base.apk"): "a"*64+"  /data/app/test/base.apk",
-            ("shell","sha256sum",self.args.guest_library): loader.expected_payload_digest()+"  payload",
             ("shell","pidof",self.args.package): "1234",
             ("shell","su","0","cat","/proc/1234/maps"): "/lib/libunity.so\n/lib/libil2cpp.so",
             ("forward","--list"): "emulator-20080 tcp:27142 tcp:27042",
         }
 
     def valid(self):
-        return loader.validate(lambda *a: self.data[a], self.args, "emulator-20080", "mas_8", "1234")
+        return loader.validate_app(lambda *a: self.data[a], self.args, "mas_8", "1234")
 
     def test_manager_private_port_plan(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -67,24 +65,35 @@ class LoaderTests(unittest.TestCase):
 
     def test_network_exposure(self):
         self.data[("shell","su","0","ss","-lntp")] = "LISTEN 0 10 0.0.0.0:27042 0.0.0.0:*"
-        with self.assertRaises(RuntimeError): self.valid()
+        with self.assertRaises(RuntimeError): loader.listener(lambda *a: self.data[a])
+
+    def test_configured_target_clamps_to_active_rate(self):
+        self.assertEqual(loader.select_target(300,"mActiveRenderFrameRate=300.00005"),300)
+        self.assertEqual(loader.select_target(500,"mActiveRenderFrameRate=499.99997"),500)
+        self.assertEqual(loader.select_target(500,"mActiveRenderFrameRate=300.0"),300)
+        self.assertEqual(loader.select_target(300,"mActiveRenderFrameRate=500"),300)
+        self.assertEqual(loader.select_target(500,"mActiveRenderFrameRate=500\nmActiveRenderFrameRate=120"),120)
+        for configured in (14,501,-1):
+            with self.assertRaises(RuntimeError):loader.select_target(configured,"mActiveRenderFrameRate=500")
+        with self.assertRaises(RuntimeError):loader.select_target(500,"invalid")
 
     def test_display_cap(self):
         self.data[("shell","dumpsys","display")] = "mActiveRenderFrameRate=60.0"
         with self.assertRaises(RuntimeError): self.valid()
 
-    def test_server_digest(self):
-        self.data[("shell","su","0","sha256sum","/proc/321/exe")] = "c"*64+"  server"
-        with self.assertRaises(RuntimeError): self.valid()
+    def test_server_owner(self):
+        remote="/data/local/tmp/example"
+        self.data[("shell","su","0","readlink","/proc/321/exe")] = remote+"/frida-server"
+        self.data[("shell","su","0","sha256sum","/proc/321/exe")] = loader.SERVER_X86_64_SHA256+"  /proc/321/exe"
+        t=SimpleNamespace(adb=lambda *a:self.data[a],remote=remote)
+        self.assertTrue(loader.Transport.owned(t,"321"))
+        self.data[("shell","su","0","sha256sum","/proc/321/exe")] = "c"*64+"  /proc/321/exe"
+        self.assertFalse(loader.Transport.owned(t,"321"))
 
-    def test_library_digest(self):
-        self.data[("shell","sha256sum",self.args.guest_library)] = "c"*64+"  payload"
-        with self.assertRaises(RuntimeError): self.valid()
-
-    def test_forged_matching_library_digest(self):
-        self.args.library_sha256 = "b"*64
-        self.data[("shell","sha256sum",self.args.guest_library)] = "b"*64+"  replacement"
-        with self.assertRaises(RuntimeError): self.valid()
+    def test_listener_no_owner_or_other_address(self):
+        self.assertEqual(loader.listener(lambda *a:self.data[a]),"321")
+        self.data[("shell","su","0","ss","-lntp")] = ""
+        self.assertIsNone(loader.listener(lambda *a:self.data[a]))
 
     def test_app_digest(self):
         self.data[("shell","sha256sum","/data/app/test/base.apk")] = "c"*64+"  base"
@@ -96,7 +105,7 @@ class LoaderTests(unittest.TestCase):
 
     def test_forward_mismatch(self):
         self.data[("forward","--list")] = "emulator-20010 tcp:27142 tcp:27042"
-        with self.assertRaises(RuntimeError): self.valid()
+        with self.assertRaises(RuntimeError): loader.forward_matches(lambda *a:self.data[a],"emulator-20080",27142)
 
 if __name__ == "__main__":
     unittest.main()

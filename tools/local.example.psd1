@@ -5,6 +5,8 @@
     # ---- 共用
     # Python 3.12（只用标准库）。环境变量 MODAVD_PYTHON 优先；这里也空着就用 PATH 里的 python.exe
     Python         = ''
+    # Optional Unity compatibility build: Android NDK r28c (28.2.13676358).
+    UnityRefreshNdk = ''
     # AOSP 模拟器源码树（repo 的根，下面有 external\qemu、hardware\google\gfxstream……）：编译、导出补丁、归档源码用
     EmuSrc         = ''
     # 临时输出的根目录：发版输出在 <TempRoot>\pubrel，编译日志在 <TempRoot>\build-sdk

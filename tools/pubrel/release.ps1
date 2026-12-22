@@ -13,6 +13,7 @@ param(
     [string]$KernelsuNextDir,
     [switch]$NoNextBridge,
     [string]$UnityRefreshDir,
+    [switch]$NoUnityRefresh,
     [switch]$RequireRebuiltEngine,
     [ValidateRange(0, 999)][int]$Patch = 0,
     # public version X.Y.Z, counted on its own since 0.41 (the build is only recorded next to it); with it -Patch is
@@ -151,6 +152,7 @@ if ($KernelsuNextDir) {
     $engineArgs += @('--kernelsu-next-dir', $KernelsuNextDir)
 }
 if ($NoNextBridge) { $engineArgs += '--no-next-bridge' }
+if ($UnityRefreshDir -and $NoUnityRefresh) { throw '-UnityRefreshDir and -NoUnityRefresh are mutually exclusive' }
 if ($UnityRefreshDir) {
     if (-not $NextEngine -or -not (Test-Path -LiteralPath $UnityRefreshDir -PathType Container)) {
         throw '-UnityRefreshDir requires -NextEngine and an existing ABI payload directory'
@@ -190,6 +192,39 @@ $protect = @(@(Use-Local ProtectedRoots $null '' -Optional) + @($EmuSrc, $Sdk) |
 if ($KernelsuNextDir -and (Test-Inside $KernelsuNextDir @($out))) { throw "KernelSU 输入不能放在发版输出目录里：$KernelsuNextDir" }
 $hit = Test-Inside $root ($protect + @($Repository))
 if ($hit) { throw "OutputRoot 必须使用独立的临时数据目录，不能在源码、发版克隆或生产目录里：$root 在 $hit 下" }
+# Build the Next compatibility component from the exact release checkout HEAD.
+# Historical checkouts without this component remain packageable; a current Next build
+# must succeed or be explicitly disabled. No third-party runtime is downloaded here.
+if ($NextEngine -and -not $UnityRefreshDir -and -not $NoUnityRefresh) {
+    & git -C $Repository cat-file -e HEAD:guest/unity-refresh/payload.SHA256SUMS.txt 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        if (-not $IsWindows) { throw 'Unity refresh native build needs Windows; use -UnityRefreshDir or -NoUnityRefresh' }
+        $ndk = Use-Local UnityRefreshNdk $null '' -Optional
+        if (-not $ndk) { $ndk = $env:ANDROID_NDK_HOME }
+        if (-not $ndk -and $env:ANDROID_HOME) { $ndk = Join-Path $env:ANDROID_HOME 'ndk/28.2.13676358' }
+        if (-not $ndk -or -not (Test-Path -LiteralPath (Join-Path $ndk 'source.properties') -PathType Leaf) -or
+            -not (Select-String -LiteralPath (Join-Path $ndk 'source.properties') -Pattern '^Pkg.Revision\s*=\s*28\.2\.13676358\s*$' -Quiet)) {
+            throw 'Unity refresh requires Android NDK r28c (28.2.13676358); configure UnityRefreshNdk, use -UnityRefreshDir, or explicitly -NoUnityRefresh'
+        }
+        # This is before Python preflight; reject linked ancestors before creating a build scratch directory.
+        for ($dir = [IO.DirectoryInfo]::new($root); $dir; $dir = $dir.Parent) {
+            if ($dir.Exists -and ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Unity refresh build output has a linked ancestor: $dir"
+            }
+        }
+        $scratch = Join-Path $root ('unity-build-' + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $scratch
+        $archive = Join-Path $scratch 'src.zip'
+        & git -C $Repository archive --format=zip "--output=$archive" HEAD guest/unity-refresh
+        if ($LASTEXITCODE) { throw 'Could not archive Unity refresh source from release HEAD' }
+        $source = Join-Path $scratch 'src'
+        Expand-Archive -LiteralPath $archive -DestinationPath $source
+        & (Join-Path $source 'guest/unity-refresh/build.ps1') -Ndk $ndk -OutDir (Join-Path $scratch 'build')
+        $UnityRefreshDir = Join-Path $scratch 'build/libs'
+        # release_tools.py preflight and assembly verify both ELF files against HEAD's SHA-256 pins.
+        $engineArgs += @('--unity-refresh-dir', $UnityRefreshDir)
+    }
+}
 $protectArgs = @($protect | ForEach-Object { '--protect', $_ })
 if ($NoPrivacyCache) { $PrivacyCache = '' }
 else {

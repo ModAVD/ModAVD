@@ -9,14 +9,6 @@
 #include "policy.h"
 
 namespace {
-using Resolve = void* (*)(const char*);
-using Get = int (*)();
-using Set = void (*)(int);
-struct Api { void* resolver = nullptr; Get get = nullptr; Set set = nullptr; };
-modavd::State state;
-Api active;
-char package_name[128] = {};
-
 const char* basenameOf(const char* p) {
   if (!p) return "";
   const char* last = strrchr(p, '/');
@@ -87,62 +79,24 @@ bool codeIn(void* address, const char* owner, uintptr_t& base) {
   base = needle.base;
   return needle.found;
 }
-void* lookup(Resolve resolve, const char* signature, const char* registration, uintptr_t& base) {
-  void* address = resolve(signature);
-  if (!address) address = resolve(registration);
-  return codeIn(address, "libunity.so", base) ? address : nullptr;
-}
-bool resolveApi(void* address, Api& api) {
-  uintptr_t resolver_base = 0;
-  if (!codeIn(address, "libil2cpp.so", resolver_base)) return false;
-  // Accept only the named, exact exported resolver, never an offset or pattern.
+bool validResolver(void* resolver) {
+  uintptr_t base = 0;
+  if (!codeIn(resolver, "libil2cpp.so", base)) return false;
   Dl_info info = {};
-  if (!dladdr(address, &info) || !info.dli_sname ||
-      strcmp(info.dli_sname, "il2cpp_resolve_icall") != 0 || info.dli_saddr != address)
-    return false;
-  auto resolve = reinterpret_cast<Resolve>(address);
-  uintptr_t get_base = 0, set_base = 0;
-  void* g = lookup(resolve, "UnityEngine.Application::get_targetFrameRate()",
-                   "UnityEngine.Application::get_targetFrameRate", get_base);
-  void* s = lookup(resolve, "UnityEngine.Application::set_targetFrameRate(System.Int32)",
-                   "UnityEngine.Application::set_targetFrameRate", set_base);
-  if (!g || !s || get_base != set_base) return false;
-  api = {address, reinterpret_cast<Get>(g), reinterpret_cast<Set>(s)};
-  return true;
+  return dladdr(resolver, &info) && info.dli_sname &&
+      strcmp(info.dli_sname, "il2cpp_resolve_icall") == 0 && info.dli_saddr == resolver;
 }
 }  // namespace
 
-extern "C" int modavd_unity_apply_v1(const char* package, int target, void* resolver,
-                                    ModavdUnityRates* rates) {
-  if (!rates || !modavd::validTarget(target)) return MODAVD_UNITY_INVALID;
-  *rates = {};
+extern "C" int modavd_unity_adjust_natural_v1(const char* package, int requested,
+                                             unsigned approved_mask, int target, void* resolver,
+                                             void* setter, int* adjusted) {
+  if (!adjusted) return MODAVD_UNITY_INVALID;
+  *adjusted = requested;
   const int status = checkContext(package);
   if (status != MODAVD_UNITY_OK) return status;
-  if (state.active) return MODAVD_UNITY_ALREADY_ACTIVE;
-  Api api;
-  if (!resolveApi(resolver, api)) return MODAVD_UNITY_UNSUPPORTED;
-  const int result = modavd::apply(state, target, *rates, api.get, api.set);
-  if (state.active) {
-    active = api;
-    memcpy(package_name, package, strlen(package) + 1);
-  }
-  return result;
-}
-
-extern "C" int modavd_unity_restore_v1(const char* package, ModavdUnityRates* rates) {
-  if (!rates) return MODAVD_UNITY_INVALID;
-  *rates = {};
-  const int status = checkContext(package);
-  if (status != MODAVD_UNITY_OK) return status;
-  if (!state.active) return MODAVD_UNITY_UNCHANGED;
-  if (strcmp(package_name, package) != 0) return MODAVD_UNITY_WRONG_PROCESS;
-  Api current;
-  if (!resolveApi(active.resolver, current) || current.get != active.get || current.set != active.set)
+  uintptr_t base = 0;
+  if (!validResolver(resolver) || !codeIn(setter, "libunity.so", base))
     return MODAVD_UNITY_UNSUPPORTED;
-  const int result = modavd::restore(state, *rates, current.get, current.set);
-  if (!state.active) {
-    active = {};
-    package_name[0] = 0;
-  }
-  return result;
+  return modavd::adjust(requested, approved_mask, target, *adjusted);
 }

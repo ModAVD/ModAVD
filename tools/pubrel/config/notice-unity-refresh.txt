@@ -2,16 +2,19 @@
 Notices for file(s):
 ./engine-next/unity-refresh/x86_64/libmodavd_unity_refresh.modavdunity.so
 ./engine-next/unity-refresh/arm64-v8a/libmodavd_unity_refresh.modavdunity.so
-./engine-next/unity-refresh/public.libraries-modavdunity.txt
 ./engine-next/unity-refresh/loader.py
 ./engine-next/unity-refresh/loader-cmodule.py
 ./engine-next/unity-refresh/loader-cmodule.js
 ./engine-next/unity-refresh/payload.SHA256SUMS.txt
 ./engine-next/unity-refresh/requirements.txt
-The notices is included for the library: ModAVD Unity refresh developer plugin
+./engine-next/unity-refresh/profiles.json
+./engine-next/unity-refresh/bootstrap-runtime.ps1
+./engine-next/unity-refresh/build_runtime.py
+./engine-next/unity-refresh/runtime.SHA256SUMS.txt
+The notices is included for the library: ModAVD experimental Unity compatibility component
 
 ===========================================================
 [ModAVD]
-Optional Apache-2.0 native plugin; not loaded or injected automatically.
+Optional Apache-2.0 compatibility component; only activated by an explicit app selection.
 Corresponding source: https://github.com/ModAVD/ModAVD/tree/{{MODAVD_COMMIT}}/guest/unity-refresh
 Find it under ModAVD/guest/unity-refresh in modavd-src.tar.xz.

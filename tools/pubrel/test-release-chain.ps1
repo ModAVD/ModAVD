@@ -393,6 +393,23 @@ Write-Host '== MinorReason'
     $argv = $calls['release.ps1']
     Check ($argv.Contains('-NoNextBridge') -and $fp.hash -cne (Get-PackageFingerprint).hash) 'the Next bridge opt-out requires repackaging'
     $NoNextBridge = $false
+    $NextEngine = Join-Path $WorkRoot 'next fixture.zip'
+    $NextEngineManifest = Join-Path $WorkRoot 'next fixture.json'
+    [IO.File]::WriteAllText($NextEngine, 'synthetic engine')
+    [IO.File]::WriteAllText($NextEngineManifest, '{}')
+    $unityTree = 'fixture-unity-tree-a'
+    function Get-NextSeriesKey { 'fixture-next-series' }
+    function Try-Git { if ($args[-1] -ceq 'HEAD:guest/unity-refresh') { $unityTree } }
+    $unityFingerprint = Get-PackageFingerprint
+    Check ($unityFingerprint.inputs['modavd:unity-refresh'] -ceq $unityTree) 'Next packages bind the selected Unity source tree'
+    $unityTree = 'fixture-unity-tree-b'
+    Check ((Get-PackageFingerprint).hash -cne $unityFingerprint.hash) 'changed Unity source requires repackaging'
+    $NoUnityRefresh = $true
+    $withoutUnity = Get-PackageFingerprint
+    Invoke-Package
+    Check ($withoutUnity.inputs['no-unity-refresh'] -and $calls['release.ps1'].Contains('-NoUnityRefresh')) 'Unity opt-out is fingerprinted and passed to release.ps1'
+    $NoUnityRefresh = $false
+    $NextEngine = ''; $NextEngineManifest = ''
     $WindowArchive = Join-Path $WorkRoot 'window fixture.zip'
     $WindowManifest = Join-Path $WorkRoot 'window fixture.json'
     $WindowSource = Join-Path $WorkRoot 'source fixture'

@@ -9,28 +9,20 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-// All calls must be on UnityMain of the explicitly selected package. No constructor,
-// process discovery, persistent hook, or privileged operation is performed by this library.
+// Called only at a naturally occurring Unity setter entry on UnityMain.
+// Returns 0 if the approved incoming target may be raised, 1 if unchanged,
+// or a negative refusal. Never calls the Unity getter, setter or resolver.
 enum ModavdUnityResult {
   MODAVD_UNITY_OK = 0,
   MODAVD_UNITY_UNCHANGED = 1,
-  MODAVD_UNITY_APP_CHANGED = 2,
   MODAVD_UNITY_INVALID = -1,
   MODAVD_UNITY_WRONG_PROCESS = -2,
   MODAVD_UNITY_PROTECTED = -3,
-  MODAVD_UNITY_UNSUPPORTED = -4,
-  MODAVD_UNITY_ALREADY_ACTIVE = -5,
-  MODAVD_UNITY_SET_FAILED = -6,
-  MODAVD_UNITY_RESTORE_FAILED = -7
+  MODAVD_UNITY_UNSUPPORTED = -4
 };
-struct ModavdUnityRates {
-  int before;
-  int after;
-};
-MODAVD_REFRESH_EXPORT int modavd_unity_apply_v1(
-    const char* package, int target, void* il2cpp_resolver, struct ModavdUnityRates* rates);
-MODAVD_REFRESH_EXPORT int modavd_unity_restore_v1(
-    const char* package, struct ModavdUnityRates* rates);
+MODAVD_REFRESH_EXPORT int modavd_unity_adjust_natural_v1(
+    const char* package, int requested, unsigned approved_mask, int target,
+    void* resolver, void* setter, int* adjusted);
 #ifdef __cplusplus
 }
 #endif

@@ -35,6 +35,7 @@ param(
     [string]$NextEngine, [string]$NextEngineManifest, [string]$KernelsuNextDir,
     [switch]$NoNextBridge,
     [string]$UnityRefreshDir,
+    [switch]$NoUnityRefresh,
     [switch]$RequireRebuiltEngine,
     # .psd1 with Issues = @( @{ Issue = 1; Prs = @(); Kind = 'keep'; Note = '…' } ): replaces the found entries of those issues
     [string]$IssuesFile,
@@ -216,7 +217,7 @@ function Get-ReleaseRoute {
     $head = Invoke-Git $Repository rev-parse --verify "$base^{commit}"
     $unchanged = $false
     if (-not $RequireReleasePr -and $PrevBranch -ceq $ReleaseBranch -and (Try-Git $Repository rev-parse --verify --quiet "$branchRef^{commit}") -ceq $head) {
-        & $GitExe -C $Repository diff --quiet $prevTag $head -- package patches incoming changelog.d manifests tools/build/window-source-lock.json tools/build/window-runtime-files.txt
+        & $GitExe -C $Repository diff --quiet $prevTag $head -- package patches incoming changelog.d manifests tools/build/window-source-lock.json tools/build/window-runtime-files.txt guest/unity-refresh
         if ($LASTEXITCODE -notin 0, 1) { Stop-Chain '比较进包内容失败' }
         $unchanged = $LASTEXITCODE -eq 0
         if ($unchanged -and -not $NextOnly) {
@@ -621,6 +622,13 @@ function Get-PackageFingerprint {
     # Offline fixture inputs are not immutable Release objects. Reuse must also bind their bytes.
     if ($ComponentsDir) { $in['offline-components'] = Get-TreeHash $ComponentsDir }
     $in['no-next-bridge'] = [bool]$NoNextBridge
+    if ($UnityRefreshDir -and $NoUnityRefresh) { Stop-Chain '-UnityRefreshDir and -NoUnityRefresh are mutually exclusive' }
+    if ($NextEngine) {
+        $in['no-unity-refresh'] = [bool]$NoUnityRefresh
+        if (-not $NoUnityRefresh) {
+            $in['modavd:unity-refresh'] = "$(Try-Git $Wt rev-parse --verify HEAD:guest/unity-refresh)".Trim()
+        }
+    }
     if ($UnityRefreshDir) { $in['unity-refresh'] = Get-TreeHash $UnityRefreshDir }
     # 新引擎是可选的：带没带，以及成品和清单各自的哈希，都进指纹（路径在预检里核过，不会把「没给」和「给了一个不存在的」算成一样）
     $in['next-engine'] = [bool]$NextEngine
@@ -823,6 +831,7 @@ function Invoke-Package {
     if ($KernelsuNextDir) { $a += @('-KernelsuNextDir', $KernelsuNextDir) }
     if ($NoNextBridge) { $a += '-NoNextBridge' }
     if ($UnityRefreshDir) { $a += @('-UnityRefreshDir', $UnityRefreshDir) }
+    if ($NoUnityRefresh) { $a += '-NoUnityRefresh' }
     if (Test-Path -LiteralPath $Output) { $a += '-Force' }
     New-Item -ItemType Directory -Force $OutputRoot | Out-Null
     & $PwshExe @a 2>&1 | Tee-Object -FilePath (Join-Path $WorkRoot 'logs\release.log')

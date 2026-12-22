@@ -7289,7 +7289,7 @@ class UnityRefreshPayloadTests(unittest.TestCase):
             name = args[-1].rsplit("/", 1)[-1]
             if name in release.UNITY_REFRESH_HOST_FILES:
                 return (f"fixture host source {name}\n").encode()
-            return release.UNITY_REFRESH_PUBLIC_BYTES
+            raise AssertionError(f"Unexpected source blob path: {args[-1]}")
         return mock.patch.object(release, "run", side_effect=source)
 
     def stage(self):
@@ -7389,18 +7389,31 @@ class UnityRefreshPayloadTests(unittest.TestCase):
                 release.stage_unity_refresh(self.args, self.dest, self.own)
         self.assertFalse((self.dest / release.UNITY_REFRESH_DIR).exists())
 
-    def test_source_and_staged_public_list_are_checked(self):
+    def test_bad_source_license_or_host_source_rejected(self):
         with self.pins(), mock.patch.object(release, "run", return_value=b"unexpected\n"):
-            with self.assertRaisesRegex(ValueError, "invalid source-pinned public library list"):
-                release.select_unity_refresh(self.args, self.own)
-        with self.pins(), mock.patch.object(release, "run", side_effect=[release.UNITY_REFRESH_PUBLIC_BYTES, b"bad"]):
             with self.assertRaisesRegex(ValueError, "incorrect source Apache-2.0 license"):
                 release.select_unity_refresh(self.args, self.own)
-        self.stage()
-        self.notices()
-        (self.dest / release.UNITY_REFRESH_DIR / release.UNITY_REFRESH_PUBLIC_LIST).write_bytes(b"drift\n")
-        with self.pins(), self.source_list(), self.assertRaisesRegex(ValueError, "public library list differs"):
-            release.check_bundled_unity_refresh(self.dest, self.own)
+        with self.pins(), mock.patch.object(release, "run", side_effect=[
+                (release.REPO / "package/LICENSES/Apache-2.0.txt").read_bytes(), b""]):
+            with self.assertRaisesRegex(ValueError, "invalid host transport source"):
+                release.select_unity_refresh(self.args, self.own)
+
+    def test_runtime_builder_rejects_wrong_digest_and_path_traversal(self):
+        spec = importlib.util.spec_from_file_location("unity_runtime_builder",
+            release.REPO / "guest/unity-refresh/build_runtime.py")
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        archive = self.root / builder.ARCHIVES["python"][0]
+        archive.write_bytes(b"incorrect archive")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            builder.read_archive(archive, "python")
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("../escape", b"bad")
+        out = self.root / "runtime-test"
+        out.mkdir()
+        with self.assertRaisesRegex(ValueError, "Unsafe"):
+            builder.extract_zip(archive, out)
+        self.assertFalse((self.root / "escape").exists())
 
     def test_requires_next_and_separate_output(self):
         self.args.next_engine = None
