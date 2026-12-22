@@ -15,7 +15,9 @@ Run from the Core repository root. Set the following variables to absolute paths
 ~~~sh
 umask 077
 STAGE=$(mktemp -d)
-POOL=$(mktemp -d /private/tmp/modavd-next.XXXXXXXX)
+POOL="/private/tmp/modavd-next-$(id -u)"
+mkdir -p -m 700 "$POOL"
+# Reuse POOL and choose a new child name for each root.
 R="$POOL/a"
 CGO_ENABLED=1 go -C "$MANAGER" build -trimpath -o "$STAGE/modavd" .
 CGO_ENABLED=1 go -C "$MANAGER" build -trimpath -o "$STAGE/macossdk" ./internal/tools/macossdk
@@ -35,9 +37,9 @@ python3 -B -I ports/macos/next_headless.py verify \
   --output "$R" --sdk-tool "$STAGE/macossdk" --accepted "$STAGE/accepted.json"
 ~~~
 
-The assembler verifies private copies before extracting with `ditto`. Keep `sdk/emulator` and `sdk/engine-next` as siblings to preserve Google's resource signatures. The assembler checks Mach-O files, arm64 support, HVF entitlements and signature attributes. Once consent is verified, Manager installs adb and P37 from verified local archives. The sandbox allows outbound connections only to a loopback port serving the two pinned catalogs. A second fetch with explicit Next selection must skip both components. P37 revisions are **8/8/7/7** for the catalog, installed XML, archived properties and installed properties respectively. The original ZIP contains no XML. Keep Google's files unchanged.
+The assembler verifies private copies before extracting with `ditto`. Keep `sdk/emulator` and `sdk/engine-next` as siblings to preserve Google's resource signatures. The assembler checks Mach-O files, arm64 support, HVF entitlements and signature attributes. Once consent is verified, Manager installs adb and P37 from verified local archives. The sandbox allows outbound connections only to a loopback port serving the two pinned catalogs. A second fetch with explicit Next selection must skip both components. The **8/8/7/7** comparison includes a separate SDK Manager installation. Assembly checks catalog revision 8, pins the ZIP (including revision 7 properties) by SHA-256 and checks installed revision 7 directly. The raw ZIP lacks package.xml. Manager verifies that file only when present.
 
-Use one private `POOL` per user. Give each new test root a fresh name directly below it, such as `R="$POOL/b"`. Under a directory lock, the assembler checks other allocations and binds an entire block of 100 TCP ports on IPv4 and IPv6 before publishing a root. To choose a base, pass `--port-base` with a multiple of 100 from 21000 through 49000. An occupied block fails. Index 5 is reserved. Existing assignments stay fixed. The inventory covers `tools`, `sdk`, `licenses` and signature attributes. It excludes keys, logs and guest data. Keep the private receipt for verification.
+Use one private `POOL` per user. Give each new test root a fresh name directly below it, such as `R="$POOL/b"`. Under a directory lock, the assembler checks other allocations and probes 100 TCP ports one at a time on IPv4 and available IPv6. Other programs can still take a port before launch. To choose a base, pass `--port-base` with a multiple of 100 from 21000 through 49000. An occupied block fails. Index 5 is reserved. Existing assignments stay fixed. The inventory covers `tools`, `sdk`, `licenses` and signature attributes. It excludes keys, logs and guest data. Keep the private receipt for verification.
 
 ## Run the headless test
 

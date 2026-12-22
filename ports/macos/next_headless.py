@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager
 import datetime as dt
 import errno
 import fcntl
@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import socket
 import stat
@@ -26,6 +27,7 @@ import xml.etree.ElementTree as ET
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import package as pkg
+from manager.component import need as require, unique_pairs as unique_object
 
 PINS = json.loads((HERE / "next-headless.json").read_bytes())
 SCOPE = "N2/N3 isolated local packaging and tests only"
@@ -41,21 +43,18 @@ COMPONENTS = {"platform-tools": "platform-tools",
               "system-image": "system-images;android-37.0;google_apis_playstore;arm64-v8a"}
 
 
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
-def unique_object(items):
-    obj = dict(items)
-    require(len(obj) == len(items), "Duplicate JSON field")
-    return obj
-
-
-def read_file(path, limit=65536):
-    st = path.lstat()
-    require(stat.S_ISREG(st.st_mode) and st.st_size <= limit, f"Invalid file: {path.name}")
-    return path.read_bytes()
+def read_file(path, limit=65536, *, private=False):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_size <= limit, f"Invalid file: {path.name}")
+        if private:
+            require(info.st_uid == os.geteuid() and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600,
+                    "Use a private receipt file (0600)")
+        data = stream.read(limit + 1)
+        require(len(data) == info.st_size and info.st_ctime_ns == os.fstat(fd).st_ctime_ns,
+                f"File changed while reading: {path.name}")
+        return data
 
 
 def read_json(path):
@@ -76,11 +75,8 @@ def consent_plan():
                  scope=SCOPE, confirmed_at_utc="") for row in PINS]
 
 
-def check_consent(path):
-    info = path.lstat()
-    require(info.st_uid == os.geteuid() and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600,
-            "Use a private receipt file (0600)")
-    data = read_file(path)
+def check_consent(path, schema=2):
+    data = read_file(path, private=True)
     rows = json.loads(data, object_pairs_hook=unique_object)
     expected = {item["package"]: item for item in consent_plan()}
     require(isinstance(rows, list) and len(rows) == len(expected), "Expected one consent per package")
@@ -89,11 +85,14 @@ def check_consent(path):
         reference = expected.pop(row["package"], None)
         require(reference is not None, "Unexpected or duplicate package")
         when = row.get("confirmed_at_utc")
-        require(isinstance(when, str) and when.endswith("Z"), "Explicit UTC consent time required")
+        require(isinstance(when, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z", when), "Explicit UTC consent time required")
         require(dt.datetime.fromisoformat(when) <= dt.datetime.now(dt.UTC), "Consent time is in the future")
         reference["confirmed_at_utc"] = when
         require(row == reference, "Package, URL, digest, license or local scope differs from the plan")
-    return hashlib.sha256(data).hexdigest()
+    if schema == 1:
+        return hashlib.sha256(data).hexdigest()
+    canonical = json.dumps(sorted(rows, key=lambda row: row["package"]), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def catalogs(directory):
@@ -106,8 +105,7 @@ def catalogs(directory):
 
 
 def license_texts(data):
-    # Read the exact locally supplied texts. Preserve leading and trailing
-    # whitespace and all Unicode characters in the catalog.
+    # Match Manager: trim outer whitespace and append one newline.
     result = {}
     for row in PINS:
         key = row["license_id"]
@@ -116,7 +114,7 @@ def license_texts(data):
             nodes = [el for el in ET.fromstring(data[source])
                      if el.tag.rsplit("}", 1)[-1] == "license" and el.get("id") == key]
             require(len(nodes) == 1 and nodes[0].text and not len(nodes[0]), f"Missing or ambiguous license: {key}")
-            result[key] = nodes[0].text.encode("utf-8")
+            result[key] = (nodes[0].text.strip() + "\n").encode("utf-8")
         require(hashlib.sha256(result[key]).hexdigest() == row["license_sha256"], f"License text changed: {key}")
     return result
 
@@ -181,13 +179,21 @@ def reserved_bases(pool):
     return reserved
 
 
-def reserve_block(stack, base):
+def probe_block(base):
+    # The pool lock serializes publication. Probe each socket separately so
+    # a 100-port block also works with a small file descriptor limit.
     for port in range(base, base + 100):
         for family, addr in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
-            sock = stack.enter_context(socket.socket(family, socket.SOCK_STREAM))
-            if family == socket.AF_INET6:
-                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-            sock.bind((addr, port))
+            try:
+                with socket.socket(family, socket.SOCK_STREAM) as sock:
+                    if family == socket.AF_INET6:
+                        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    sock.bind((addr, port))
+            except OSError as error:
+                if family == socket.AF_INET6 and error.errno in (
+                        errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.EADDRNOTAVAIL):
+                    continue
+                raise
 
 
 @contextmanager
@@ -202,15 +208,14 @@ def allocation(pool, requested):
             plan = port_config(base)
             if base in used:
                 continue
-            with ExitStack() as stack:
-                try:
-                    reserve_block(stack, base)
-                except OSError as error:
-                    if error.errno != errno.EADDRINUSE:
-                        raise
-                    continue
-                yield plan
-                return
+            try:
+                probe_block(base)
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            yield plan
+            return
         raise ValueError("No unused port block available for this test root")
     finally:
         os.close(fd)
@@ -228,7 +233,8 @@ def invoke(root, args, port=None):
     result = subprocess.run(["/usr/bin/sandbox-exec", "-D", "ROOT=" + str(root), "-p", profile, *args],
                             cwd=root, env=env, capture_output=True, timeout=300)
     if result.returncode:
-        raise ValueError(f"{Path(args[0]).name} failed during package validation (exit {result.returncode})")
+        detail = result.stderr[-1024:].decode("utf-8", "replace").strip().replace(str(root), "<root>")
+        raise ValueError(f"{Path(args[0]).name} failed during package validation (exit {result.returncode}): {detail}")
     return json.loads(result.stdout, object_pairs_hook=unique_object)
 
 
@@ -243,8 +249,8 @@ def verify_catalogue(catalogue):
                 and row["license"]["id"] == pin["license_id"] and row["license"]["sha256"] == pin["license_sha256"]
                 and row["archivePath"] == pin["url"].split("/repository/", 1)[1], "SDK and package pins differ")
         if row["id"] == "system-image":
-            require(row["catalogueRevision"] == "8" and row["revision"] == "7" and
-                    row["destination"] == "system-images/android-37.0/google_apis_playstore/arm64-v8a",
+            require(row["catalogueRevision"] == pin["revision"] and row["revision"] == "7" and
+                    row["destination"] == pin["package"].replace(";", "/"),
                     "P37 requires catalog 8 and installed properties 7")
         else:
             require(row["revision"] == pin["revision"] and row["destination"] == "platform-tools",
@@ -288,7 +294,7 @@ def signatures(root):
         pin = next(p for p in PINS if p["package"] == name)
         require(properties["Pkg.Path"] == name and properties["Pkg.Revision"] == pin["revision"],
                 f"Program identity changed: {name}")
-    wanted = pkg.SIGNATURE_XATTRS | {"com.apple.cs.CodeRequirements-1"}
+    wanted = pkg.SDK_37_3_SIGNATURE_XATTRS
     for file in ("LICENSE", "NOTICE.csv", "NOTICE.txt", "source.properties"):
         path = sdk / "emulator" / file
         actual = {k for k in pkg.list_xattrs(path) if k.startswith("com.apple.cs.")}
@@ -359,7 +365,7 @@ def assemble(args):
             fingerprint = inventory(root)
             validate(root, args.sdk_tool)
             check_config(root / CONFIG, plan["portBase"])
-            marker = dict(schema=1, scope=SCOPE, sources=PINS, inventory=fingerprint,
+            marker = dict(schema=2, scope=SCOPE, sources=PINS, inventory=fingerprint,
                           consentSHA256=accepted, portBase=plan["portBase"])
             write_json(root / MARKER, marker)
             pkg.space(output.parent)
@@ -371,8 +377,8 @@ def verify(args):
     private_dir(args.output)
     root = args.output.resolve(strict=True)
     marker = read_json(root / MARKER)
-    require(marker["schema"] == 1 and marker["scope"] == SCOPE and marker["sources"] == PINS and
-            marker["consentSHA256"] == check_consent(args.accepted), "Wrong package or consent receipt")
+    require(marker["schema"] in (1, 2) and marker["scope"] == SCOPE and marker["sources"] == PINS and
+            marker["consentSHA256"] == check_consent(args.accepted, marker["schema"]), "Wrong package or consent receipt")
     check_config(root / CONFIG, marker["portBase"])
     require(inventory(root) == marker["inventory"], "Immutable package content or signature changed")
     pkg.arm64_executable(args.sdk_tool)

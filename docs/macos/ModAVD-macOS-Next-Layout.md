@@ -1,8 +1,10 @@
 # 两仓目录重构与 CI 迁移表
 
-2026-12-22 · R3 定稿（含实施补充） · [Next 迁移路线](ModAVD-macOS-Next-Roadmap.md) · [实机与仓库核对表](ModAVD-macOS-Next-Checks.md)
+2026-12-22 · R4 范围收敛（基于 Core `71cecfa` 同步） · [Next 迁移路线](ModAVD-macOS-Next-Roadmap.md) · [实机与仓库核对表](ModAVD-macOS-Next-Checks.md)
 
-**先稳定接口，再分批迁移路径。** 在 Mac 上先固定干净基线，完成 N0a、N0b 的可行性判断，提交 N1 的引擎选择和 R0 的恢复修复，核对 #572 与 #774 的重叠文件。之后文档、测试和目录搬迁各自独立评审。引擎解耦按功能逐段推进，不依赖整库换目录。本文所有目标路径均为提议，未执行移动。
+> **进度同步**：Core 的文档与 macOS 测试迁移（`docs/macos/`、`tests/macos/`、`/tests/contracts/` CODEOWNERS）已在 [PR #796](https://github.com/ModAVD/ModAVD/pull/796)（`fbb385c9`）合入；N0a/N0b 结果已在 [PR #797](https://github.com/ModAVD/ModAVD/pull/797)（`71cecfa`）合入。Manager 批次（`M1`、`M2-UI`）及 Core `tests/pubrel/` 仍待活跃 PR 收敛，跟踪见 [Issue #795](https://github.com/ModAVD/ModAVD/issues/795)。同时 macOS 范围已收敛为 **Next-only + 原生 Swift/AppKit/Metal 窗口（取消 Qt）**。
+
+**先稳定接口，再分批迁移路径。** 在 Mac 上先固定干净基线，完成 N0a、N0b 的可行性判断，提交 N1 的引擎选择和 R0 的恢复修复，核对 #572 的 Linux 变更，#774 已归档。之后文档、测试和目录搬迁各自独立评审。引擎解耦按功能逐段推进，不依赖整库换目录。本文所有目标路径均为提议，未执行移动。
 
 ## 1　先按将要合入的提交盘点
 
@@ -119,10 +121,10 @@ Core 的[源码包说明](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2d
 
 | 开始阶段 | 接口归属 | 首批检查位置和验收 |
 |---|---|---|
-| N1 | `internal/engine` 管引擎策略与规格，`internal/root` 管路径与布局。由 `internal/emu` 组合 | [预览开关](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/engine/engine.go#L44) 与[包级 hostPlatform](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/engine/engine.go#L308-L333) 移至显式装配入口。平台事实由参数传入。`root` 不导入 `engine`，既有 `engine → root` 单向过渡逐步清除。抽出纯策略时不复制平台枚举和默认表 |
+| N1 | `internal/engine` 管引擎策略与规格，`internal/root` 管路径与布局。由 `internal/emu` 组合 | macOS 收敛为 **Next-only**（与 Linux 一致，不新增 Mac 双引擎或 Classic 兼容分支），保持 Windows 默认 Next / Classic 与 Linux 仅 Next。平台事实由参数传入，`root` 不导入 `engine`，暂不改 `ci.yml`（避开 #572）。 |
 | N2 | `root` 提供已绑定快照，`components` 负责来源和验包，[`emu/precheck`](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/precheck/README.md) 报告缺口 | 避免在 CLI、UI、MCP 单独拼 SDK 路径或推算是否支持。三端对未知引擎、缺许可、缺工具、缺窗口返回相同原因 |
 | N3 | `emu/start.go`、`launch.go` 与 `process_lifecycle.go` 保留跨包事务。[`hostlaunch`](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/hostlaunch/README.md) 构造参数和环境，`boot` 与 `adb` 验证启动、就绪和身份 | 从一份运行快照读程序、端口和代际。生命周期层持有租约，宿主层上报可核实的进程事实。禁止子包反向导入父包。取消和崩溃按验收表 D1 验证 |
-| N4 | [`emu/window`](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/window/README.md) 延伸现有 ProcService，`windowrec` 记录身份，Core 的显示端监听短路径控制套接字 | 认证、窗口进程与输入所有权都绑定开机轮次。CLI 结束后仍可输入。控制端重连须重新双向校验。错误不能触发重新开机。窗口不解析游戏策略 |
+| N4 | [`emu/window`](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/emu/window/README.md) 延伸现有 ProcService，`windowrec` 记录身份，macOS 独立原生 Swift/AppKit + Metal `.app`（取消 Qt）承接显示端 | 原型期先通核心可玩闭环；R1 加固期补短路径控制套接字、双向 `LOCAL_PEERTOKEN` 与 `SCM_RIGHTS` 心跳。错误不能触发重新开机。窗口不解析游戏策略 |
 | N5 | `emu` 编排 `play`，#572 的 `emu/game` 处理观察和等待。CLI、UI、MCP 只发用例请求 | 不让 `game` 持有全局 Manager、启动窗口或直接管理回收。用模拟时钟、Guest、窗口适配器分别测取消、过期回调和只计一次真实开机 |
 | R0 / R1 | `posix/generation` 保留选择、恢复和状态锁，安装器组织试启与不可变组合 | 状态机测试同包保留，真实启动验证放到单独的实机入口。禁止把回退选择写进各个前端或显示端 |
 
@@ -134,7 +136,7 @@ Core 的[源码包说明](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2d
 
 在 Manager 仓库根运行 `go test -count=1 ./scripts/archcheck` 可独立验证夹具。在原生 Apple Silicon Mac 上执行 `CGO_ENABLED=1 go test -tags=archcheck -count=1 -v ./scripts/archcheck`，同时生成三平台生产图，按 `pkg.Module != nil && pkg.Module.Main` 筛选原始源码。标签只启用测试入口。反例、符号检查和例外表见 Manager 的 `scripts/archcheck/README.md`。
 
-[本机结果](ModAVD-macOS-Next-Checks.md#manager-headless)只覆盖本地环境。第 6.2.1 节的托管作业待 Manager #572 合入后接线，当前没有修改工作流。
+依赖检查独立接入 Manager CI，原生 cgo 与 Ubuntu 的 Darwin 无 cgo 交叉 vet 分别验证。
 
 1. **导入图。** N1 在 Windows amd64、Linux amd64 和 Darwin arm64 分别采集生产依赖图。以 `ImportPath / Imports` 的直接边定位违规，再检查传递可达性，防止经第三包绕回。测试导入另列。Darwin 以 6.2.1 的原生作业为准。
 2. **方向。** 对新业务代码限定 `cli/ui/mcp → emu 用例`，禁止入口绕过用例直达启动、进程、窗口、磁盘变更与版本选择。禁止 `root → engine`、`engine → emu`、`emu/<功能包> → emu`、`contract → 业务执行包`。检查类型与方法调用时用 `go/types` 识别真正引用，保留必要的只读展示类型。
@@ -167,7 +169,7 @@ Core 的[源码包说明](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2d
 
 | 次序 | 独立改动 | 可以进入下一步的条件 |
 |---|---|---|
-| 0 | 固定两仓主线，分别验证 N0a / N0b、N1、R0，核对 #572 / #774 的差异 | 记录验证结果，明确哪些路径仍在变动。优先避开活跃冲突文件。协议失败只阻塞窗口路径 |
+| 0 | 固定两仓主线，分别验证 N0a / N0b、N1、R0，核对 #572 的差异 | 记录验证结果，明确哪些路径仍在变动。优先避开活跃冲突文件。协议失败只阻塞窗口路径 |
 | 1 | 文档分类与链接。另开一个仅处理嵌入说明的 PR | 原锚点、新相对链接、授权内容、干净构建通过。保持 proxyd 的匹配文件 |
 | 2 | Manager 先 `tests/ui`，再 guards、guest、verify。每组一个 PR | 保持任务名、环境、入口与结果集。每组单独回退。测试增强另提，后续再评估桌面测试 |
 | 3 | Core 先 `tests/pubrel`，再 `tests/macos` | 原发布链、组件和独立打包均可复验，新路径单独修改能触发工作流 |

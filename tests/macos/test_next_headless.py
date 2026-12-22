@@ -1,6 +1,5 @@
 """Synthetic tests for the local Next assembler. No Android SDK or guest required."""
 
-from contextlib import ExitStack
 import copy
 import errno
 import hashlib
@@ -80,15 +79,15 @@ class NextPackage(unittest.TestCase):
                 nextpkg.stage_inputs(temp, temp, self.pool)
             run.assert_not_called()
 
-    def test_license_selection_preserves_exact_catalog_bytes(self):
+    def test_license_selection_matches_manager_whitespace(self):
         sample = "  terms & conditions — 示例\n".encode()
         key = "android-sdk-preview-license"
-        pin = dict(license_id=key, license_sha256=hashlib.sha256(sample).hexdigest())
+        pin = dict(license_id=key, license_sha256=hashlib.sha256(sample.lstrip()).hexdigest())
         node = b'<license id="android-sdk-preview-license">' + sample.replace(b"&", b"&amp;") + b"</license>"
         with mock.patch.object(nextpkg, "PINS", [pin]):
             data = {"/repository2-3.xml": b"<sdk>" + node + b"</sdk>"}
-            self.assertEqual(nextpkg.license_texts(data), {key: sample})
-            for value in (node * 2, node.replace(b"  terms", b"terms"), b""):
+            self.assertEqual(nextpkg.license_texts(data), {key: sample.lstrip()})
+            for value in (node * 2, node.replace(b"  terms", b"Terms"), b""):
                 with self.assertRaises(ValueError):
                     nextpkg.license_texts({"/repository2-3.xml": b"<sdk>" + value + b"</sdk>"})
 
@@ -135,21 +134,17 @@ class NextPackage(unittest.TestCase):
 
     def test_port_conflict_rolls_back_whole_block(self):
         attempts = []
-        released = []
 
-        def reserve(stack, base):
+        def reserve(base):
             attempts.append(base)
-            stack.callback(released.append, base)
             if base == 21200:
                 raise OSError(errno.EADDRINUSE, "in use")
 
-        with mock.patch.object(nextpkg, "reserve_block", side_effect=reserve):
+        with mock.patch.object(nextpkg, "probe_block", side_effect=reserve):
             with nextpkg.allocation(self.pool, None) as plan:
                 self.assertEqual(attempts, [21200, 21300])
-                self.assertEqual(released, [21200])
                 self.assertEqual(plan, dict(portBase=21300, adbServerPort=21350,
                                             scriptAdbServerPort=21349, shareDefaultAdbServer=False))
-            self.assertEqual(released, attempts)
             with self.assertRaises(ValueError):
                 with nextpkg.allocation(self.pool, 21200):
                     self.fail("must not remap an explicit port base")
@@ -166,7 +161,7 @@ class NextPackage(unittest.TestCase):
             except Exception as error:
                 errors.append(error)
 
-        with mock.patch.object(nextpkg, "reserve_block"):
+        with mock.patch.object(nextpkg, "probe_block"):
             threads = [threading.Thread(target=allocate, args=(name,)) for name in ("one", "two")]
             for thread in threads:
                 thread.start()
@@ -187,14 +182,41 @@ class NextPackage(unittest.TestCase):
                 nextpkg.reserved_bases(self.pool)
 
     def test_all_ports_on_both_address_families(self):
-        with ExitStack() as stack, mock.patch.object(socket, "socket") as factory:
-            nextpkg.reserve_block(stack, 21200)
+        with mock.patch.object(socket, "socket") as factory:
+            nextpkg.probe_block(21200)
+            self.assertEqual(factory.return_value.__exit__.call_count, 200)
             expected = [(addr, p) for p in range(21200, 21300) for addr in ("0.0.0.0", "::")]
             self.assertEqual([call.args[0] for call in factory.return_value.__enter__.return_value.bind.call_args_list],
                              expected)
         for bad in (5037, 20000, 21201, 49100, False):
             with self.assertRaises(ValueError):
                 nextpkg.port_config(bad)
+
+    def test_missing_ipv6_and_real_conflict(self):
+        def ipv4(family, kind):
+            if family == socket.AF_INET6:
+                raise OSError(errno.EAFNOSUPPORT, "disabled")
+            return mock.MagicMock()
+        with mock.patch.object(socket, "socket", side_effect=ipv4):
+            nextpkg.probe_block(21200)
+        with mock.patch.object(socket, "socket", side_effect=OSError(errno.EMFILE, "limit")):
+            with self.assertRaises(OSError):
+                nextpkg.probe_block(21200)
+
+    def test_receipt_identity(self):
+        rows = self.accepted()
+        digest = self.receipt(rows)
+        original = nextpkg.check_consent(self.consent, 1)
+        self.consent.write_text(json.dumps(rows[::-1], indent=4))
+        self.assertEqual(nextpkg.check_consent(self.consent), digest)
+        self.assertNotEqual(nextpkg.check_consent(self.consent, 1), original)
+        link = self.pool / "link"
+        link.symlink_to(self.consent)
+        with self.assertRaises(OSError):
+            nextpkg.check_consent(link)
+        rows[0]["confirmed_at_utc"] = "2026-01-01 00:00:00Z"
+        with self.assertRaises(ValueError):
+            self.receipt(rows)
 
     def test_signature_loss_and_inventory_tamper(self):
         for unit in ("tools", "sdk", "licenses"):
@@ -207,6 +229,9 @@ class NextPackage(unittest.TestCase):
         os.symlink(self.consent, self.pool / "tools/redirect")
         with self.assertRaises((ValueError, RuntimeError, FileNotFoundError)):
             nextpkg.inventory(self.pool)
+        with mock.patch.object(nextpkg.pkg, "entries", return_value=[self.pool / "tools/redirect"]):
+            with self.assertRaisesRegex(ValueError, "Unexpected symlink"):
+                nextpkg.inventory(self.pool)
         for pin in nextpkg.PINS:
             if pin["package"] in nextpkg.PROGRAMS:
                 directory = self.pool / "sdk" / nextpkg.PROGRAMS[pin["package"]]

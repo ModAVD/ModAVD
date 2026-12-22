@@ -15,7 +15,9 @@
 ~~~sh
 umask 077
 STAGE=$(mktemp -d)
-POOL=$(mktemp -d /private/tmp/modavd-next.XXXXXXXX)
+POOL="/private/tmp/modavd-next-$(id -u)"
+mkdir -p -m 700 "$POOL"
+# 每次复用这个池，只为新根更换子目录名。
 R="$POOL/a"
 CGO_ENABLED=1 go -C "$MANAGER" build -trimpath -o "$STAGE/modavd" .
 CGO_ENABLED=1 go -C "$MANAGER" build -trimpath -o "$STAGE/macossdk" ./internal/tools/macossdk
@@ -35,9 +37,9 @@ python3 -B -I ports/macos/next_headless.py verify \
   --output "$R" --sdk-tool "$STAGE/macossdk" --accepted "$STAGE/accepted.json"
 ~~~
 
-脚本校验私有副本，再用 `ditto` 解压。普通工具和 N11 保持在 `sdk/emulator` 与 `sdk/engine-next` 两个同级目录，嵌套会破坏资源签名。核对 Mach-O、arm64、HVF 权限及签名扩展属性。仅在许可检查通过后，让 Manager 从本机已核验归档安装 adb 和镜像，沙箱只允许连接提供两份固定目录的回环端口。再次显式指定 Next 补全时，两项均须跳过。P37 的目录、已安装 XML、归档属性和已安装属性版本为 **8/8/7/7**，原始 ZIP 不含 XML，保留 Google 文件原样。
+脚本校验私有副本，再用 `ditto` 解压。普通工具和 N11 保持在 `sdk/emulator` 与 `sdk/engine-next` 两个同级目录，嵌套会破坏资源签名。核对 Mach-O、arm64、HVF 权限及签名扩展属性。仅在许可检查通过后，让 Manager 从本机已核验归档安装 adb 和镜像，沙箱只允许连接提供两份固定目录的回环端口。再次显式指定 Next 补全时，两项均须跳过。**8/8/7/7** 是与另一次 SDK Manager 安装的对账结果。装配核对目录版本 8，通过 ZIP 的 SHA-256 间接确认包内属性版本 7，直接核对安装属性版本 7。原始 ZIP 不带 package.xml，Manager 仅在它存在时检查该文件。
 
-同一用户的测试根放在同一私有 `POOL` 下。每次指定未存在的直接子目录，例如 `R="$POOL/b"`。装配器在目录锁下检查其他根的分配，试绑定整段 100 个 IPv4 和 IPv6 TCP 端口后发布新目录。`--port-base` 可指定 21000 到 49000 之间的整百值，已占用则失败。实例 5 保留。现有根不会自动改配。清单摘要覆盖 `tools`、`sdk`、`licenses` 与签名属性，不收集密钥、日志或客体数据。核验时使用同一份私有收据。
+同一用户的测试根放在同一私有 `POOL` 下。每次指定未存在的直接子目录，例如 `R="$POOL/b"`。装配器在目录锁下检查其他根的分配，逐个探测 100 个 IPv4 和可用的 IPv6 TCP 端口，探测后立即释放。启动前其他程序仍可能占用端口。`--port-base` 可指定 21000 到 49000 之间的整百值，已占用则失败。实例 5 保留。现有根不会自动改配。清单摘要覆盖 `tools`、`sdk`、`licenses` 与签名属性，不收集密钥、日志或客体数据。核验时使用同一份私有收据。
 
 ## 执行无头测试
 
