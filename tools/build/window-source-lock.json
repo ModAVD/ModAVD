@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "release_version": "0.53.0",
-  "manifest_commit": "36f6df16b9c7a99f8e8c303fae06cc5e93296789",
-  "manifest_sha256": "f553ab6ab92df84319f2184751daf9cfff304ad34a8b1b82b9e42124c52399d3",
+  "release_version": "0.56.0",
+  "manifest_commit": "d5ee2026809adadef1a021e686625f2c7d9413ae",
+  "manifest_sha256": "54776b1716d0fda3785c3a09663883cc8ad071c9b5d9a2eae794eee77cfc1613",
   "qemu_copying_sha256": "6f04ae8364d0079a192b14635f4b1da294ce18724c034c39a6a41d1b09df6100",
   "projects": [
     {
@@ -159,9 +159,9 @@
     {
       "path": "external/qemu",
       "repo": "https://github.com/ModAVD/ModAVDQemu",
-      "commit": "60c5ff63766a552b507545c9d2fd7dc3918144b5",
-      "patch_group": "qemu/0.53.0",
-      "tree": "84626d9af25f9937b5d7cb6c623648e15f28e5e7"
+      "commit": "18e9acf7eb071c51fc0ef6a37422844adc0d02ca",
+      "patch_group": "window/qemu/0.56.0",
+      "tree": "66a0b6c387ab04a703e614ad1d6b12b060e5e2f1"
     },
     {
       "path": "external/rapidjson",
@@ -213,7 +213,11 @@
       "repo": "https://github.com/ModAVD/ModAVDGfxstream",
       "commit": "f9217a1b39a29a5e2779dea2fde13252608d6b12",
       "patch_group": "gfxstream/0.53.0",
-      "tree": "074ec6c70a22e779f5af8e76e6b7d497e2c13fc3"
+      "tree": "074ec6c70a22e779f5af8e76e6b7d497e2c13fc3",
+      "reuse": {
+        "from_release": "0.53.0",
+        "no_new_patches": true
+      }
     },
     {
       "path": "prebuilts/android-emulator-build/common",

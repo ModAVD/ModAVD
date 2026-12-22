@@ -1,5 +1,6 @@
 """Resolve component releases once, then use an exact, reusable input cache."""
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -26,7 +27,6 @@ LEGACY_LAUNCHER_CODES = {"1.3.0": 4, "1.4.0": 5}
 INSTALLER_ASSET = re.compile(r"InstallerX-Revived-online-[0-9]+(?:\.[0-9]+){1,2}\.apk")
 INSTALLER_TAG = re.compile(r"v?[0-9]{1,6}(?:\.[0-9]{1,6}){1,2}")
 ARCHIVES = {
-    "manager": "ModAVDManager-{version}-win-x64.zip",
     "community_nuxtui": "ModAVD-NuxtUI-{version}-win-x64.zip",
     "community_flutter": "ModAVD-FlutterUI-{version}-win-x64.zip",
 }
@@ -120,7 +120,6 @@ def parse_resolved(data, version=None):
         tag_key(name, record.get("tag"))
         if "latest" in record:
             tag_key(name, record["latest"])
-    require_manager_version(data, actual)
     return data
 
 
@@ -188,14 +187,8 @@ def freeze_commits(records):
 
 def resolve(policy, version):
     manager = resolve_records(policy, ("manager",))
-    latest = manager["manager"].get("latest", manager["manager"]["tag"])
-    if latest != f"v{version}":
-        raise ValueError(f"Latest ModAVDManager Release ({latest}) must equal package version v{version}; "
-                         + manager_release_hint(version))
-    require_manager_version({"components": manager}, version)
-    archive = ARCHIVES["manager"].format(version=version)
-    if archive not in published_assets(manager["manager"]["repo"], f"v{version}"):
-        raise ValueError(f"Manager Release lacks {archive}")
+    pin = manager["manager"]
+    manager_platforms(pin["tag"], published_assets(pin["repo"], pin["tag"]))
     records = {**manager, **resolve_records(policy, (n for n in REPOSITORIES if n != "manager"))}
     return parse_resolved({"schema": 1, "version": version, "components": freeze_commits(records),
                            "sources": policy["sources"]}, version)
@@ -225,20 +218,84 @@ def component_resolution(args, version=None):
     return parse_resolved(read_table(path), version)
 
 
-def manager_release_hint(version):
-    return f"先用 release-component.ps1 -Repo ModAVDManager -Version {version} 发管理器"
+MANAGER_PLATFORMS = ("win-x64", "macos-arm64", "linux-x64")
+MANAGER_SUMS = "SHA256SUMS.txt"
 
 
-def require_manager_version(data, version):
-    tag = data["components"].get("manager", {}).get("tag")
-    if tag != f"v{version}":
-        raise ValueError(
-            f"ModAVDManager pin {tag} must equal package version v{version}; "
-            + manager_release_hint(version))
-    return tag
+def manager_asset(tag, platform):
+    tag_key("manager", tag)
+    if platform not in MANAGER_PLATFORMS:
+        raise ValueError(f"Unknown manager platform {platform!r}")
+    return f"ModAVDManager-{tag[1:]}-{platform}.zip"
+
+
+def independent_manager(tag):
+    # All published 0.x packages predate the independent component contract.
+    return tag_key("manager", tag)[0] >= 1
+
+
+def manager_platforms(tag, names):
+    names = set(names)
+    win = manager_asset(tag, "win-x64")
+    if win not in names:
+        raise ValueError(f"ModAVD/ModAVDManager {tag} lacks {win}")
+    expected = {manager_asset(tag, p) for p in MANAGER_PLATFORMS}
+    if independent_manager(tag) and (MANAGER_SUMS not in names or names - expected - {MANAGER_SUMS}):
+        raise ValueError(f"ModAVD/ModAVDManager {tag}: incomplete or unexpected release attachments")
+    return [p for p in MANAGER_PLATFORMS if manager_asset(tag, p) in names]
+
+
+def manager_sums(path, tag):
+    """The immutable release lists all successful platforms, not just this host."""
+    if not 0 < path.stat().st_size <= 2048:
+        raise ValueError(f"{MANAGER_SUMS}: invalid size")
+    raw = path.read_bytes()
+    if not raw or len(raw) > 2048 or not raw.endswith(b"\n") or b"\r" in raw:
+        raise ValueError(f"{MANAGER_SUMS}: invalid size or line endings")
+    rows = {}
+    allowed = {manager_asset(tag, p) for p in MANAGER_PLATFORMS}
+    for line in raw[:-1].decode("ascii").split("\n"):
+        match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9.-]+)", line)
+        if not match or match[2] not in allowed or match[2] in rows:
+            raise ValueError(f"{MANAGER_SUMS}: invalid, duplicate or wrong-version entry")
+        rows[match[2]] = match[1]
+    if list(rows) != sorted(rows):
+        raise ValueError(f"{MANAGER_SUMS}: names are not sorted")
+    manager_platforms(tag, set(rows) | {MANAGER_SUMS})
+    return rows
+
+
+def fetch_manager_platform(root, pin, platform, *, offline=False):
+    """Fetch only one ZIP and its checksum list; verify cached bytes even offline."""
+    if pin.get("repo") != "ModAVD/ModAVDManager" or not COMMIT.fullmatch(pin.get("commit") or ""):
+        raise ValueError("Expected the frozen official manager repository and commit")
+    tag = pin["tag"]
+    asset = manager_asset(tag, platform)
+    independent = independent_manager(tag)
+    if not independent and platform != "win-x64":
+        raise ValueError(f"{tag}: no independent manager was published for {platform}")
+    names = (asset, MANAGER_SUMS) if independent else (asset,)
+    listed = None
+    if independent and not offline:
+        listed = published_assets(pin["repo"], tag)
+        manager_platforms(tag, listed)
+    files = _named_assets(root, "manager", pin, names, offline=offline, listed=listed)
+    if independent:
+        sums = manager_sums(files[MANAGER_SUMS], tag)
+        if listed is not None and set(sums) != listed - {MANAGER_SUMS}:
+            raise ValueError(f"{tag}: published ZIPs differ from {MANAGER_SUMS}")
+        expected = sums.get(asset)
+        if not expected:
+            raise ValueError(f"{tag}: manager was not published for {platform}")
+        with files[asset].open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                raise ValueError(f"{asset} differs from {MANAGER_SUMS}")
+    return files[asset]
 
 
 def required_names(name, tag, dynamic=()):
+    if name == "manager":
+        return (manager_asset(tag, "win-x64"),)
     if name in ARCHIVES:
         return (ARCHIVES[name].format(version=tag.removeprefix("v")),)
     if name in DIRECT:
@@ -279,13 +336,16 @@ def check_path(path):
 
 def published_assets(repo, tag):
     release = json.loads(run("gh", "api", "--hostname", "github.com", f"repos/{repo}/releases/tags/{tag}"))
-    if release["tag_name"] != tag or release["draft"]:
+    if release["tag_name"] != tag or release["draft"] or (repo == "ModAVD/ModAVDManager" and release.get("prerelease")):
         raise ValueError(f"{repo} {tag}: expected an exact published release")
     return {entry["name"] for entry in release["assets"]}
 
 
 def ensure_assets(root, name, pin, *, dynamic=(), offline=False):
     """Reuse complete input directories. Fresh downloads publish only after verifying all requested names."""
+    if name == "manager":
+        path = fetch_manager_platform(root, pin, "win-x64", offline=offline)
+        return {path.name: path}
     repo, tag = pin["repo"], pin["tag"]
     folder = check_path(Path(root) / name / tag)
     if not dynamic and name in {"launcher", "installerx"}:
@@ -297,14 +357,20 @@ def ensure_assets(root, name, pin, *, dynamic=(), offline=False):
             patterns.append(INSTALLER_SOURCE)
         choices = present if offline or all(any(p.fullmatch(n) for n in present) for p in patterns) else published_assets(repo, tag)
         dynamic = tuple(unique_match(choices, p, descriptor) for p in patterns)
-    names = required_names(name, tag, dynamic)
+    return _named_assets(root, name, pin, required_names(name, tag, dynamic), offline=offline)
+
+
+def _named_assets(root, name, pin, names, *, offline, listed=None):
+    repo, tag = pin["repo"], pin["tag"]
+    folder = check_path(Path(root) / name / tag)
     if not names or any(Path(asset).name != asset or not re.fullmatch(r"[A-Za-z0-9_.-]+", asset) for asset in names):
         raise ValueError(f"{repo} {tag}: missing or invalid required attachment names")
     missing = [asset for asset in names if not check_path(folder / asset).is_file() or (folder / asset).stat().st_size == 0]
     if missing and offline:
         raise FileNotFoundError(f"{repo} {tag}: offline attachments missing or empty: {', '.join(missing)}")
     if missing:
-        listed = published_assets(repo, tag)
+        if listed is None:
+            listed = published_assets(repo, tag)
         if absent := sorted(set(names) - listed):
             raise FileNotFoundError(f"{repo} {tag}: release is missing {', '.join(absent)}")
         folder.mkdir(parents=True, exist_ok=True)

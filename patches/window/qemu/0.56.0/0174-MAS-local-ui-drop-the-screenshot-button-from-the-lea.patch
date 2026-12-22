@@ -1,0 +1,292 @@
+From 0bb4740bed7f55216dc7e5a681f33d7fe9efe54f Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Sat, 12 Dec 2026 23:16:43 +0100
+Subject: [PATCH 174/194] MAS local: ui: drop the screenshot button from the
+ lean title bar
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The lean window's title bar had a screenshot button left of volume
+(ModAVD#231). It is taken out again: the title bar now starts with the
+keymap button where there is one, then volume while the emulator plays
+sound, rotate, back, home and the window buttons. The lean side toolbar
+off Windows no longer keeps its screenshot button either.
+
+Ctrl+S still takes a screenshot, saved where -save-path says with the
+flash. When it is not saved the lean window still shows 截图没存上 and
+opens no dialog, now always in the message overlay, since there is no
+button to show it under. The full toolbar (ANDROID_EMU_FULL_TOOLBAR=1)
+keeps its screenshot button and dialog.
+
+lean_title_bar::items() loses Item::Screenshot; its two tests in
+aemu-ui-lean-window_unittests expect the order without it.
+
+Refs ModAVD/ModAVD#551
+
+Change-Id: Ia281e061a94eb37257edf00468fa056eb788adf6
+---
+ .../android/skin/qt/emulator-qt-window.cpp    | 16 +++++-------
+ .../src/android/skin/qt/lean-title-bar.cpp    | 25 +++++--------------
+ .../src/android/skin/qt/lean-title-bar.h      | 10 ++------
+ .../src/android/skin/qt/tool-window.cpp       | 12 +++------
+ .../include/android/lean-title-bar-logic.h    |  9 +++----
+ .../src/android/lean-title-bar-logic.cpp      |  2 +-
+ .../android/lean-title-bar-logic_unittest.cpp | 14 +++++------
+ 7 files changed, 29 insertions(+), 59 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 0a7349596..b95b255dd 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -3251,16 +3251,12 @@ void EmulatorQtWindow::screenshotFailed(const QString& dialogText) {
+         showErrorDialog(dialogText, tr("Screenshot"));
+         return;
+     }
+-    // The lean window says it in a short note that goes away by itself
+-    // (ModAVD#231): no dialog to dismiss.
+-    const QString text = QString::fromUtf8("截图没存上");
+-    if (LeanTitleBar* titleBar = mToolWindow->leanTitleBar()) {
+-        titleBar->showScreenshotNotice(text);
+-    } else {
+-        constexpr int kNoticeMs = 4000;
+-        mContainer.messageCenter().addMessage(
+-                text, Ui::OverlayMessageType::Error, kNoticeMs);
+-    }
++    // The lean window says it in a short note in the message overlay that goes
++    // away by itself (ModAVD#231): no dialog to dismiss.
++    constexpr int kNoticeMs = 4000;
++    mContainer.messageCenter().addMessage(QString::fromUtf8("截图没存上"),
++                                          Ui::OverlayMessageType::Error,
++                                          kNoticeMs);
+ }
+ 
+ void EmulatorQtWindow::screenshot() {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+index aeaa447ed..9debea732 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+@@ -75,8 +75,8 @@ QString themeStyleSheet(const tb::Palette& p) {
+ 
+ // An icon whose disabled look is its own picture at |opacity| over the title
+ // bar, in either theme (ModAVD#386), instead of what the style makes of it
+-// from the application's palette, which follows neither theme. The
+-// screenshot, rotate, back and home buttons are disabled while the guest
++// from the application's palette, which follows neither theme. The rotate,
++// back and home buttons are disabled while the guest
+ // boots (ModAVD#387) and must still be seen to be there.
+ class DimmedWhenDisabled final : public QIconEngine {
+ public:
+@@ -193,10 +193,8 @@ LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown, bool keymapShown)
+         layout->addWidget(mKeymap);
+     }
+ 
+-    // The screenshot and volume icons are drawn at the window buttons' size,
+-    // as on the side toolbar.
+-    mScreenshot = addButton("screen_shot", QString::fromUtf8("截图"),
+-                            kWindowIconSize);
++    // The volume icon is drawn at the window buttons' size, as on the side
++    // toolbar.
+     if (volumeShown) {
+         mVolume = addButton("volume_up", QString::fromUtf8("音量"),
+                             kWindowIconSize);
+@@ -218,9 +216,6 @@ LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown, bool keymapShown)
+     using android::lean_title_bar::Item;
+     for (Item item : android::lean_title_bar::items(volumeShown)) {
+         switch (item) {
+-            case Item::Screenshot:
+-                layout->addWidget(mScreenshot);
+-                break;
+             case Item::Volume:
+                 layout->addWidget(mVolume);
+                 break;
+@@ -269,7 +264,7 @@ void LeanTitleBar::applyTheme() {
+     }
+     mDark = dark;
+     setStyleSheet(themeStyleSheet(tb::palette(mDark)));
+-    for (QPushButton* button : {mKeymap, mScreenshot, mVolume, mRotate, mBack, mHome,
++    for (QPushButton* button : {mKeymap, mVolume, mRotate, mBack, mHome,
+                                 mMinimize, mMaximize, mClose}) {
+         if (button) {
+             updateButtonIcon(button);
+@@ -310,7 +305,6 @@ QPushButton* LeanTitleBar::addButton(const char* icon,
+ int LeanTitleBar::buttonsLeft() const {
+     // The first button shown; back or home may be hidden for some AVDs.
+     for (QWidget* widget : {static_cast<QWidget*>(mKeymap),
+-                            static_cast<QWidget*>(mScreenshot),
+                             static_cast<QWidget*>(mVolume),
+                             static_cast<QWidget*>(mRotate),
+                             static_cast<QWidget*>(mBack),
+@@ -347,7 +341,7 @@ void LeanTitleBar::setBootCovered(bool covered) {
+ void LeanTitleBar::updateGuestButtons() {
+     const bool enabled = mButtonsEnabled && !mBootCovered;
+     if (mKeymap) mKeymap->setEnabled(enabled);
+-    for (QPushButton* button : {mScreenshot, mBack, mHome}) {
++    for (QPushButton* button : {mBack, mHome}) {
+         button->setEnabled(enabled);
+     }
+     if (mVolume) {
+@@ -376,13 +370,6 @@ void LeanTitleBar::setRotateAvailable(bool available, const QString& reason) {
+                                          : reason);
+ }
+ 
+-void LeanTitleBar::showScreenshotNotice(const QString& text) {
+-    constexpr int kNoticeMs = 4000;
+-    QToolTip::showText(
+-            mScreenshot->mapToGlobal(QPoint(0, mScreenshot->height())), text,
+-            mScreenshot, QRect(), kNoticeMs);
+-}
+-
+ void LeanTitleBar::setMaximizedQuery(std::function<bool()> query) {
+     mMaximizedQuery = std::move(query);
+     updateMaximizeButton();
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+index c981eac8f..01a95fef2 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+@@ -25,9 +25,8 @@ class QPushButton;
+ class QResizeEvent;
+ 
+ // The title bar the lean window draws itself (ModAVD#58), at the top of the
+-// emulator window: the window's icon and title on the left, then screenshot
+-// (ModAVD#231), volume while the emulator plays sound (ModAVD#226), rotate
+-// (ModAVD#225), back,
++// emulator window: the window's icon and title on the left, then volume while
++// the emulator plays sound (ModAVD#226), rotate (ModAVD#225), back,
+ // home, a divider, minimize, maximize / restore (ModAVD#185) and close on the
+ // right (lean_title_bar::items()). It shows the title and icon of the window
+ // it sits in. Moving the window by the title bar, and the system menu, are
+@@ -55,16 +54,12 @@ public:
+     void setBootCovered(bool covered);
+ 
+     QPushButton* keymapButton() const { return mKeymap; }
+-    QPushButton* screenshotButton() const { return mScreenshot; }
+     // Null without sound.
+     QPushButton* volumeButton() const { return mVolume; }
+     // Whether the volume button can be used: without adb it is disabled
+     // and its tool tip says |reason| (the only title bar button with one).
+     void setVolumeAvailable(bool available, const QString& reason);
+     bool volumeAvailable() const { return mVolumeAvailable; }
+-    // A short note under the screenshot button that goes away by itself, as
+-    // when a screenshot was not saved; it does not stop anything.
+-    void showScreenshotNotice(const QString& text);
+     QPushButton* rotateButton() const { return mRotate; }
+     // Whether the rotate button can be used, as setVolumeAvailable(): it
+     // turns the guest's picture over adb.
+@@ -105,7 +100,6 @@ private:
+     QLabel* mIcon = nullptr;
+     QLabel* mTitle = nullptr;
+     QPushButton* mKeymap = nullptr;
+-    QPushButton* mScreenshot = nullptr;
+     QPushButton* mVolume = nullptr;
+     bool mVolumeAvailable = true;
+     QPushButton* mRotate = nullptr;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+index b1b2223bf..f9f04664d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+@@ -679,12 +679,12 @@ ToolWindow::ToolWindow(EmulatorQtWindow* window,
+ 
+     if (leanToolbar()) {
+         // Hide everything else; all_apps_button remains the home button for
+-        // AVDs that use AllAppsForHomeTray. The screenshot button stays
+-        // (ModAVD#231); on Windows the title bar has its own.
++        // AVDs that use AllAppsForHomeTray. No screenshot button: Ctrl+S
++        // still takes a screenshot.
+         const QPushButton* keep[] = {
+                 mToolsUi->close_button,    mToolsUi->minimize_button,
+                 mToolsUi->back_button,     mToolsUi->home_button,
+-                mToolsUi->all_apps_button, mToolsUi->scrShot_button,
++                mToolsUi->all_apps_button,
+         };
+         for (QPushButton* button : findChildren<QPushButton*>()) {
+             if (std::find(std::begin(keep), std::end(keep), button) ==
+@@ -994,12 +994,6 @@ void ToolWindow::createLeanTitleBar() {
+     mEmulatorWindow->containerWindow()->setLeanTitleBarHeight(
+             LeanTitleBar::kHeight);
+ 
+-    // The screenshot goes where -save-path says, as the side toolbar's
+-    // (ModAVD#231).
+-    QObject::connect(mLeanTitleBar->screenshotButton(), &QPushButton::clicked,
+-                     this, [this] {
+-                         handleUICommand(QtUICommand::TAKE_SCREENSHOT, true);
+-                     });
+     if (volumeShown) {
+         EmulatorQtWindow* window = mEmulatorWindow;
+         auto* volume = new LeanVolumeControl(
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h b/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h
+index d4ee339c7..5c50be99e 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h
+@@ -17,15 +17,13 @@
+ #include <vector>
+ 
+ // What the lean window's title bar shows and what its volume and rotate
+-// buttons ask of the guest (ModAVD#231 screenshot, ModAVD#226 volume,
+-// ModAVD#225 rotate), without any windowing system, so that it can be tested
++// buttons ask of the guest (ModAVD#226 volume, ModAVD#225 rotate), without any windowing system, so that it can be tested
+ // on its own.
+ namespace android {
+ namespace lean_title_bar {
+ 
+ // The title bar's buttons, left to right, after the icon and the title.
+ enum class Item {
+-    Screenshot,
+     Volume,
+     Rotate,
+     Back,
+@@ -36,8 +34,9 @@ enum class Item {
+     Close,
+ };
+ 
+-// The title bar's items in order: screenshot, volume when it is shown, rotate
+-// right next to back, then home, a divider and the window buttons.
++// The title bar's items in order: volume when it is shown, rotate right next
++// to back, then home, a divider and the window buttons. There is no screenshot
++// button (ModAVD#231 had one); Ctrl+S still takes a screenshot.
+ std::vector<Item> items(bool volumeShown);
+ 
+ // Whether the title bar has the volume button: only while the emulator plays
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp b/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp
+index 6349b360b..833de30ab 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp
++++ b/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp
+@@ -28,7 +28,7 @@ constexpr char kMusicStream[] = "3";
+ }  // namespace
+ 
+ std::vector<Item> items(bool volumeShown) {
+-    std::vector<Item> result = {Item::Screenshot};
++    std::vector<Item> result;
+     if (volumeShown) {
+         result.push_back(Item::Volume);
+     }
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
+index 2f087fe1a..0686e39c9 100644
+--- a/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
++++ b/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
+@@ -21,18 +21,18 @@ using tb::Item;
+ 
+ TEST(LeanTitleBarLogic, ItemsWithVolume) {
+     const std::vector<Item> expected = {
+-            Item::Screenshot, Item::Volume,   Item::Rotate,
+-            Item::Back,       Item::Home,     Item::Divider,
+-            Item::Minimize,   Item::Maximize, Item::Close};
++            Item::Volume,   Item::Rotate,   Item::Back,
++            Item::Home,     Item::Divider,  Item::Minimize,
++            Item::Maximize, Item::Close};
+     EXPECT_EQ(tb::items(true), expected);
+ }
+ 
+ TEST(LeanTitleBarLogic, ItemsWithoutVolume) {
+     // Rotate stays right next to back.
+-    const std::vector<Item> expected = {Item::Screenshot, Item::Rotate,
+-                                        Item::Back,       Item::Home,
+-                                        Item::Divider,    Item::Minimize,
+-                                        Item::Maximize,   Item::Close};
++    const std::vector<Item> expected = {Item::Rotate,   Item::Back,
++                                        Item::Home,     Item::Divider,
++                                        Item::Minimize, Item::Maximize,
++                                        Item::Close};
+     EXPECT_EQ(tb::items(false), expected);
+ }
+ 

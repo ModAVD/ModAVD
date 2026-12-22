@@ -64,6 +64,24 @@ def window_fixture_notice(names):
     return ("Library,Binaries using the license\nQt," + " ".join("./" + name for name in sorted(names)) + "\n").encode()
 
 
+def published_window_bundle(path, archive, manifest, *, version=None, window=None, extra=None, runtime=None):
+    """Stand-in for a published bundle ZIP: its modavd-manifest.json and sdk/emulator/window/ part only."""
+    raw = Path(manifest).read_bytes()
+    descriptor = json.loads(raw)
+    with zipfile.ZipFile(archive) as z:
+        members = {checks.WINDOW_PREFIX + name: z.read(name) for name in descriptor["files"]}
+    members[checks.WINDOW_PREFIX + checks.WINDOW_DESCRIPTOR] = raw if runtime is None else runtime
+    files = {n: {"size": len(b), "sha256": hashlib.sha256(b).hexdigest()} for n, b in members.items()}
+    files.update(extra or {})
+    shipped = {"schema": 1, "version": version or "v" + descriptor["version"], "files": files,
+               "window": window or {"file": checks.WINDOW_PATH, **descriptor["files"]["fishtank.exe"]}}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(release.MANIFEST, json.dumps(shipped))
+        for name, body in members.items():
+            z.writestr(name, body)
+
+
 def fixture_commit(repo, files):
     repo.mkdir(parents=True, exist_ok=True)
     def run(*args):
@@ -85,18 +103,19 @@ def synthetic_window_source_baseline(root):
     """Exercise real ZIP, CLI and Git validation, using only synthetic source objects and payload bytes."""
     fixture, baseline, source = root / "tool", root / "baseline", root / "window-source"
     for name in ("tools/local.ps1", "tools/pubrel/release-chain.ps1", "tools/pubrel/release.ps1", "tools/pubrel/release_tools.py",
-                 "tools/pubrel/config/source-projects.txt", "tools/pubrel/config/components.json", "tools/pubrel/component_pins.py", "scripts/window_source.py",
+                 "tools/pubrel/config/source-projects.txt", "tools/pubrel/config/components.json", "tools/pubrel/component_pins.py", "tools/pubrel/release_records.py",
+                 "scripts/window_source.py",
                  "scripts/checks.py", "scripts/privacy.py", "scripts/launcher_compat.py", "manifests/window.xml", "patches/BASE.md",
                  "patches/series.json", "tools/build/window-source-lock.json", "tools/build/window-runtime-files.txt"):
         target = fixture / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(release.REPO / name, target)
-    manifest = (fixture / "manifests/window.xml").read_bytes()
+    manifest_path = fixture / "manifests/window.xml"
+    manifest_xml = ET.parse(manifest_path).getroot()
+    projects = {p.get("path"): p for p in manifest_xml.findall("project")}
     lock_path = fixture / "tools/build/window-source-lock.json"
     lock = release.load(lock_path)
     lock.update(release_version="1.0.0", qemu_copying_sha256=window_source.digest_lf(WINDOW_COPYING_FIXTURE))
-    lock["manifest_commit"], _ = fixture_commit(source / ".repo/manifests", {"manifests/window.xml": manifest})
-    lock["manifest_sha256"] = window_source.digest_lf(manifest)
     series_file = fixture / "patches/series.json"
     series = release.load(series_file)
     for record in lock["projects"]:
@@ -107,15 +126,23 @@ def synthetic_window_source_baseline(root):
         if path == window_source.QEMU:
             files["COPYING"] = WINDOW_COPYING_FIXTURE
         record["commit"], record["tree"] = fixture_commit(source / path, files)
+        # Bind the public fixture's patched projects to the same synthetic commits
+        # as the lock and checkout, not to the shipping manifest's real revisions.
+        projects[path].set("revision", record["commit"])
         registered = next(entry for entry in series if entry["dir"] == record["patch_group"])
         family = window_source.PATCH_ROOTS[path]
         if family == "crashpad":
             record["reuse"] = {"from_release": "0.53.0", "no_new_patches": True}
         else:
+            record.pop("reuse", None)
             record["patch_group"] = f"window/{family}/{lock['release_version']}"
             registered["dir"] = record["patch_group"]
         registered["tree"] = record["tree"]
         (fixture / "patches" / record["patch_group"]).mkdir(parents=True)
+    manifest = ET.tostring(manifest_xml, encoding="utf-8", xml_declaration=True)
+    manifest_path.write_bytes(manifest)
+    lock["manifest_commit"], _ = fixture_commit(source / ".repo/manifests", {"manifests/window.xml": manifest})
+    lock["manifest_sha256"] = window_source.digest_lf(manifest)
     release.save(lock_path, lock)
     release.save(series_file, series)
     (baseline / "source").mkdir(parents=True)
@@ -427,6 +454,43 @@ class ReleaseChecks(unittest.TestCase):
                 allowed = privacy.scan_files([(file, file.name)], allow)
                 self.assertEqual(allowed["failures"], [])
                 self.assertEqual(allowed["allowed"], [{k: v for k, v in expected.items() if k != "sample"}])
+
+    def test_privacy_path_and_file_exception_requires_all_four_fields(self):
+        path = self.folder()
+        target, allow, cache = path / "sample", path / "allow.json", path / "cache.json"
+        destination = "sdk/emulator/window/lib/sample.pem"
+        text = "synthetic path C:" + chr(92) + "Users" + chr(92) + "Example" + chr(92) + "test end"
+        original = text.encode("ascii") + b"\x00"
+        target.write_bytes(original)
+
+        def config(exceptions):
+            allow.write_text(json.dumps({"exceptions": exceptions}), encoding="utf-8")
+
+        config([])
+        report = privacy.scan_files([(target, destination)], allow)
+        failure, = report["failures"]
+        record = {k: failure[k] for k in ("path", "file_sha256", "rule", "string_sha256")}
+        config([record])
+        report = release.cached_privacy_scan(privacy, [(target, destination)], allow, cache)
+        self.assertEqual(len(report["allowed"]), 1)
+        self.assertEqual(report["failures"], [])
+
+        renamed = release.cached_privacy_scan(privacy, [(target, destination + ".other")], allow, cache)
+        self.assertEqual(len(renamed["failures"]), 1)
+        self.assertEqual(renamed["allowed"], [])
+
+        target.write_bytes(original + b"unrelated edit\n")
+        modified = release.cached_privacy_scan(privacy, [(target, destination)], allow, cache)
+        self.assertEqual(len(modified["failures"]), 1)
+        self.assertEqual(modified["failures"][0]["string_sha256"], record["string_sha256"])
+
+        target.write_bytes(original)
+        for key, wrong in (("rule", "email"), ("string_sha256", "0" * 64)):
+            with self.subTest(field=key):
+                config([dict(record, **{key: wrong})])
+                result = release.cached_privacy_scan(privacy, [(target, destination)], allow, cache)
+                self.assertEqual(len(result["failures"]), 1)
+                self.assertEqual(result["allowed"], [])
 
     def test_privacy_utf16_prefix_on_other_alignment_does_not_hide_path(self):
         path = self.folder()
@@ -1220,7 +1284,9 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn("outside the runtime inventory", p.stderr)
         for kwargs, error in (
                 ({"requested": None}, "explicit numeric release version"),
-                ({"requested": "1.0.1"}, "source lock is for release"),
+                # Without the published bundle an older archive is never relabelled: rebuild, or reuse explicitly.
+                ({"requested": "1.0.1"}, "was built for 1.0.0, not 1.0.1: rebuild the window for 1.0.1"),
+                ({"requested": "0.99.0"}, "newer than this package's 0.99.0"),
                 ({"src": None}, "requires the locked checkout"),
                 ({"extra": {"LICENSES/GPL-2.0.txt": b"truncated text but correct manifest hash"}}, "pinned QEMU full license"),
                 ({"extra": {"LICENSES/NOTICE.csv": b"Library,Binaries using the license\nQt,./Qt6CoreAndroidEmu.dll\n"}},
@@ -1246,6 +1312,14 @@ class ReleaseChecks(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("window.xml SHA-256 differs", p.stderr)
         manifest_path.write_bytes(original)
+        pinned_commit = qemu["commit"]
+        qemu["commit"] = "1" * 40
+        release.save(lock_file, lock)
+        p = run(source_commit=qemu["commit"])
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("differs from the public manifest: external/qemu", p.stderr)
+        qemu["commit"] = pinned_commit
+        release.save(lock_file, lock)
         official_manifest_commit = lock["manifest_commit"]
         lock["manifest_commit"], _ = fixture_commit(source / ".repo/manifests",
                                                     {"manifests/window.xml": original + b"\n<!-- wrong Git blob -->"})
@@ -1383,6 +1457,184 @@ class ReleaseChecks(unittest.TestCase):
                         {**current, "repo": "external/not-gfxstream"}])
         self.assertEqual((p.returncode, p.stdout.strip()), (0, "registered"), p.stderr)
 
+    def window_reuse_fixture(self, root):
+        """A content checkout whose release tag v1.0.0 registered and published the synthetic window: the archive,
+        the published bundle ZIP (only its window part and modavd-manifest.json) and release/1.0.0.SHA256SUMS.txt."""
+        fixture, baseline, source, lock = synthetic_window_source_baseline(root)
+        archive, manifest, descriptor = self.standalone_window_fixture(root, version="1.0.0", lock=lock)
+        published = root / "published" / "ModAVD-1.0.0-win-x64.zip"
+        published_window_bundle(published, archive, manifest)
+        def run_git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(fixture), "-c", "user.name=Window Fixture", "-c",
+                 "user.email=window-fixture@users.noreply.github.com", "-c", "commit.gpgsign=false", *args],
+                stderr=subprocess.PIPE).decode().strip()
+        run_git("init", "-q")
+        run_git("config", "core.autocrlf", "false")
+        run_git("add", "-A")
+        run_git("commit", "-qm", "window registered for 1.0.0")
+        unrecorded = run_git("rev-parse", "HEAD")
+        (fixture / "release/1.0.0.SHA256SUMS.txt").write_text(
+            f"{release.sha(published)}  {published.name}\n{'0' * 64}  ModAVD-1.0.0-sources.zip\n", encoding="utf-8")
+        run_git("add", "-A")
+        run_git("commit", "-qm", "release records for 1.0.0")
+        run_git("tag", "v1.0.0")
+        return SimpleNamespace(fixture=fixture, baseline=baseline, source=source, lock=lock, archive=archive,
+                               manifest=manifest, descriptor=descriptor, published=published, git=run_git,
+                               unrecorded=unrecorded)
+
+    def test_independent_window_reuse_needs_the_published_unchanged_newest_window(self):
+        root = self.folder()
+        f = self.window_reuse_fixture(root)
+        cli = [sys.executable, "-B", "-I", "-X", "utf8", str(f.fixture / "tools/pubrel/release_tools.py"),
+               "window-source-check", "--baseline", str(f.baseline), "--window-source", str(f.source),
+               "--window-archive", str(f.archive), "--window-manifest", str(f.manifest)]
+
+        def run(version="1.0.1", package=f.published, *extra):
+            command = cli + ["--version", version] + (["--window-reuse-package", str(package)] if package else []) + list(extra)
+            return subprocess.run(command, text=True, encoding="utf-8", capture_output=True, check=False)
+
+        def refused(pattern, *args, **kwargs):
+            p = run(*args, **kwargs)
+            self.assertNotEqual(p.returncode, 0, p.stdout)
+            self.assertRegex(p.stderr, pattern)
+            return p
+
+        # Accepted: published as v1.0.0, nothing changed since, no newer window released.
+        p = run()
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "registered"), p.stderr)
+        p = run("1.0.0", None)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "registered"), p.stderr)
+        # 1. and 5.: newer windows, a reuse marker on a rebuilt window, and must-rebuild releases.
+        refused("newer than this package's 0.99.0", "0.99.0")
+        refused("only for a window built for an earlier release", "1.0.0")
+        refused("require-rebuilt-engine.*rebuild the window for 1.0.1", "1.0.1", f.published, "--require-rebuilt-engine")
+        refused("built for 1.0.0, not 1.0.1: rebuild the window for 1.0.1.*--window-reuse-package", "1.0.1", None)
+        # 2. Released as 1.0.0: the tag, its checksum record and the exact published ZIP.
+        f.git("tag", "-d", "v1.0.0")
+        refused("v1.0.0 is not a published ModAVD release tag.*rebuild the window for 1.0.1")
+        f.git("tag", "v1.0.0", f.unrecorded)
+        refused("v1.0.0 has no release/1.0.0.SHA256SUMS.txt")
+        f.git("tag", "-f", "v1.0.0", "HEAD")
+        other = root / "copy" / f.published.name
+        other.parent.mkdir()
+        other.write_bytes(f.published.read_bytes() + b"\0")
+        refused("SHA-256 differs from release/1.0.0.SHA256SUMS.txt at v1.0.0", "1.0.1", other)
+        renamed = root / "copy" / "ModAVD-1.0.0-win-x64-copy.zip"
+        shutil.copyfile(f.published, renamed)
+        refused("must be the published ModAVD-1.0.0-win-x64.zip of v1.0.0", "1.0.1", renamed)
+        refused("must be the published ModAVD-1.0.0-win-x64.zip", "1.0.1", root / "missing" / f.published.name)
+        # 3. Nothing that defines the window changed since v1.0.0.
+        qemu_group = next(p for p in f.lock["projects"] if p["path"] == window_source.QEMU)["patch_group"]
+        for rel, edit in (("tools/build/window-source-lock.json", lambda b: b + b"\n"),
+                          ("manifests/window.xml", lambda b: b + b"<!-- edited -->"),
+                          ("tools/build/window-runtime-files.txt", lambda b: b + b"\n"),
+                          (f"patches/{qemu_group}/0001-new.patch", lambda b: b"new window patch\n")):
+            path = f.fixture / rel
+            before = path.read_bytes() if path.exists() else None
+            path.write_bytes(edit(before or b""))
+            try:
+                with self.subTest(changed=rel):
+                    refused(re.escape(f"{rel.rsplit('/', 1)[0] if rel.endswith('.patch') else rel} changed since v1.0.0"))
+            finally:
+                path.write_bytes(before) if before is not None else path.unlink()
+        series_path = f.fixture / "patches/series.json"
+        original_series = series_path.read_bytes()
+        series = release.load(series_path)
+        next(s for s in series if s["dir"] == qemu_group)["count"] = 99
+        release.save(series_path, series)
+        refused("series.json entries of .* changed since v1.0.0")
+        series_path.write_bytes(original_series)
+        series = release.load(series_path)
+        gfx_group = next(p for p in f.lock["projects"] if p["path"] == "hardware/google/gfxstream")["patch_group"]
+        series.append({**next(s for s in series if s["dir"] == gfx_group), "dir": "gfxstream/1.0.1"})
+        release.save(series_path, series)
+        refused("patch group gfxstream/1.0.1 was registered after 1.0.0")
+        series_path.write_bytes(original_series)
+        # 4. The newest released window: a later release with another lock, or a newer window row, is a rollback.
+        lock_path = f.fixture / "tools/build/window-source-lock.json"
+        original_lock = lock_path.read_bytes()
+        lock_path.write_bytes(original_lock + b"\n")
+        f.git("commit", "-qam", "1.0.1 rotates the window lock")
+        f.git("tag", "v1.0.1")
+        lock_path.write_bytes(original_lock)
+        f.git("commit", "-qam", "lock moved back")
+        refused("v1.0.1 was released with another window source lock.*roll the window back", "1.0.2")
+        f.git("tag", "-d", "v1.0.1")
+        p = run("1.0.2")
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "registered"), p.stderr)
+        base_path = f.fixture / "patches/BASE.md"
+        original_base = base_path.read_bytes()
+        base_path.write_text(original_base.decode("utf-8") + "\n## 窗口程序\n\n| 窗口版本 | qemu | gfxstream | Crashpad | fishtank.exe SHA-256 |\n"
+                             "| --- | --- | --- | --- | --- |\n| 1.0.1 | window/qemu/1.0.1 | gfxstream/0.53.0 | crashpad/x | `"
+                             + "a" * 64 + "` |\n", encoding="utf-8")
+        refused("newer window built for 1.0.1.*roll it back", "1.0.2")
+        base_path.write_bytes(original_base)
+
+    def test_independent_window_reuse_compares_the_published_window_files(self):
+        root = self.folder()
+        archive, manifest, descriptor = self.standalone_window_fixture(root)
+        good = root / "good" / "ModAVD-0.50.0-win-x64.zip"
+        published_window_bundle(good, archive, manifest)
+        reuse = {"version": "0.50.0", "tag": "v0.50.0", "commit": "c" * 40, "package": good.name,
+                 "package_sha256": release.sha(good)}
+        release.check_published_window(good, manifest, reuse)
+        fishtank = descriptor["files"]["fishtank.exe"]
+        for name, change in (("another fishtank.exe", {"window": {"file": checks.WINDOW_PATH, **fishtank, "size": 1}}),
+                             ("another version", {"version": "v0.50.1"}),
+                             ("an extra window file", {"extra": {checks.WINDOW_PREFIX + "extra.dll": {"size": 1, "sha256": "1" * 64}}}),
+                             ("another runtime manifest", {"runtime": b"{}"})):
+            with self.subTest(published=name):
+                bad = root / name.replace(" ", "-") / good.name
+                published_window_bundle(bad, archive, manifest, **change)
+                with self.assertRaisesRegex(ValueError, "is not the window v0.50.0 published"):
+                    release.check_published_window(bad, manifest, {**reuse, "package_sha256": release.sha(bad)})
+        with self.assertRaisesRegex(ValueError, "needs the published ModAVD-0.50.0-win-x64.zip"):
+            release.check_published_window(None, manifest, reuse)
+
+    def test_independent_window_reuse_registration_flows_to_sources_and_incoming(self):
+        root = self.folder()
+        f = self.window_reuse_fixture(root)
+        out = root / "output"
+        (out / "logs").mkdir(parents=True)
+        with mock.patch.multiple(release, REPO=f.fixture, HERE=f.fixture / "tools/pubrel",
+                                 WINDOW_SOURCES_BASELINE=f.fixture / "release/0.53.0.sources.SHA256SUMS.txt",
+                                 WINDOW_SOURCE_LOCK=f.fixture / "tools/build/window-source-lock.json",
+                                 WINDOW_MANIFEST=f.fixture / "manifests/window.xml"):
+            plain = release.window_registration(f.baseline, "1.0.0", f.source)
+            self.assertNotIn("reuse", plain)
+            registration = release.verified_window_registration(
+                f.baseline, (f.archive, f.manifest), "1.0.1", f.source, published=f.published)
+            self.assertEqual({k: v for k, v in registration.items() if k != "reuse"}, plain)
+            commit = f.git("rev-parse", "v1.0.0^{commit}")
+            self.assertEqual(registration["reuse"], {"version": "1.0.0", "tag": "v1.0.0", "commit": commit,
+                                                     "package": f.published.name,
+                                                     "package_sha256": release.sha(f.published)})
+            self.assertEqual(release.window_registration(f.baseline, "1.0.1", f.source, built="1.0.0"), registration)
+            text = release.window_sources_text(registration)
+            self.assertIn("Release lock: 1.0.0", text)
+            self.assertIn(f"Reused unchanged from ModAVD v1.0.0 (tag commit {commit})", text)
+            self.assertIn("adds no window source branch, tag or patch group", text)
+            self.assertNotIn("Reused unchanged", release.window_sources_text(plain))
+            # The package carries the reuse marker next to the unchanged window entry.
+            emulator = root / "package/sdk/emulator"
+            emulator.mkdir(parents=True)
+            window, runtime = release.place_window_archive(f.archive, f.manifest, "1.0.1", emulator,
+                                                           registration=registration)
+            self.assertEqual(window, {"file": checks.WINDOW_PATH, **f.descriptor["files"]["fishtank.exe"],
+                                      "reuse": registration["reuse"]})
+            self.assertEqual(runtime["manifest_sha256"], release.sha(f.manifest))
+            # Incoming selects the groups registered for 1.0.0, not a guessed 1.0.1 group.
+            snapshot = {"version": "1.0.1", "window_runtime": runtime, "window_sources": registration}
+            active, _ = release.registered_incoming_groups(snapshot, f.fixture, False)
+            locked = {p["patch_group"] for p in f.lock["projects"] if p.get("patch_group")}
+            self.assertEqual({r["dir"] for r in active}, locked)
+            # The sources step recomputes the same reuse registration from the tag, without the ZIP.
+            release.save(out / "snapshot.json", {"build": "mas30", "series": [], **snapshot})
+            release.sources(SimpleNamespace(output=out, baseline=f.baseline, min_free_gb=0, window_source=f.source))
+            self.assertIn("Reused unchanged from ModAVD v1.0.0", (out / "source/SOURCES.txt").read_text(encoding="utf-8"))
+            self.assertEqual(release.load(out / "source/window-source-lock.json"), f.lock)
+
     def test_independent_window_output_guard_rejects_link_alias_and_accepts_sibling(self):
         root = self.folder()
         output = root / "package"
@@ -1477,6 +1729,22 @@ class ReleaseChecks(unittest.TestCase):
         data = {"version": "0.50.0", "build": "0.50.0", "upstream": "37.2.10", "min_automas": "5.9.0-beta.1", **meta}
         release.write_manifest(tree, data)
         self.assertEqual(checks.check_manifest(tree)["window"], meta["window"])
+        # The same window reused from the published 0.50.0 bundle: the unchanged entry plus an explicit marker.
+        marker = {"version": "0.50.0", "tag": "v0.50.0", "commit": "c" * 40,
+                  "package": "ModAVD-0.50.0-win-x64.zip", "package_sha256": "d" * 64}
+        reused = {**data, "version": "0.50.1", "window": {**meta["window"], "reuse": marker}}
+        release.write_manifest(tree, reused)
+        self.assertEqual(checks.check_manifest(tree)["window"]["reuse"], marker)
+        for bad, error in (({**marker, "version": "0.50.1", "tag": "v0.50.1", "package": "ModAVD-0.50.1-win-x64.zip"},
+                            "earlier release"),
+                           ({**marker, "tag": "v0.49.0"}, "reuse marker"),
+                           ({k: v for k, v in marker.items() if k != "commit"}, "reuse marker")):
+            with self.subTest(marker=bad), self.assertRaisesRegex(ValueError, error):
+                release.write_manifest(tree, {**reused, "window": {**meta["window"], "reuse": bad}})
+        # Without the marker a 0.50.0 window never passes as a 0.50.1 one.
+        with self.assertRaisesRegex(ValueError, "release version differs"):
+            release.write_manifest(tree, {**data, "version": "0.50.1"})
+        release.write_manifest(tree, data)
         # Recheck package ZIP and snapshot provenance, not only the extraction helper.
         out = root / "out"
         name = release.package_name(data["version"])
@@ -2093,12 +2361,29 @@ class ReleaseChecks(unittest.TestCase):
                  "next_engine_manifest": "next-json", "window_source": "checkout"}
         for kw, snapshot, error in (({"window_archive": "zip"}, {}, "go together"),
                                     ({"window_source": "checkout"}, {}, "only goes with"),
+                                    ({"window_reuse_package": "ModAVD-0.9.0-win-x64.zip"}, {}, "reuse-package only goes with"),
                                     ({**valid, "version": None}, {}, "explicit numeric release version"),
                                     ({**valid, "next_engine": None}, {}, "checked Next engine"),
                                     (valid, {"window_build": True}, "Do not combine")):
             with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
                 release.standalone_window_args(SimpleNamespace(**kw), snapshot)
         self.assertEqual(release.standalone_window_args(SimpleNamespace(**valid), {}), ("zip", "json"))
+
+    def test_next_only_forwards_the_window_reuse_inputs(self):
+        root = self.folder()
+        names = ("next_shared_runtime", "next_shared_sources", "next_engine", "next_engine_manifest",
+                 "window_archive", "window_manifest", "window_reuse_package")
+        for name in names:
+            (root / name).write_bytes(b"fixture")
+        args = SimpleNamespace(version="1.0.1", window_source=root, baseline="baseline", output=root / "out",
+                               require_rebuilt_engine=True, **{name: root / name for name in names})
+        with mock.patch.object(release, "verified_window_registration", return_value={"lock": {}}) as verify:
+            release.next_only_source_registration(args, "1.0.1")
+        self.assertEqual(verify.call_args.kwargs["published"], root / "window_reuse_package")
+        self.assertIs(verify.call_args.kwargs["require_rebuilt"], True)
+        (root / "window_reuse_package").unlink()
+        with self.assertRaisesRegex(ValueError, "existing --window-reuse-package"):
+            release.next_only_source_registration(args, "1.0.1")
 
     def test_optional_group_half_set_is_rejected(self):
         root = self.folder()
@@ -2162,7 +2447,6 @@ class ReleaseChecks(unittest.TestCase):
             release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root, require_rebuilt=True)
         reused = release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root)
         self.assertEqual(reused["reuse"], {"tag":"v0.50.0", "commit":previous})
-        self.assertIn("新引擎沿用 0.50.0 成品", release.render_components("0.50.1", 50, {}, engine=reused))
         self.assertIn("next-v0.50.0", release.engine_next_sources_text(reused, "0.50.1"))
         out = root / "out"
         src = out / "source"
@@ -2633,34 +2917,34 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn("ModAVDQemu 的 next/release/1.0 分支（标签 next-v1.0.0）", text)
         self.assertNotIn("release/0.0", text)
 
-    def test_release_notes_with_and_without_the_new_engine(self):
-        """With the engine, the notes name it in the component line and say what it is based on; without it the
-        rendered notes are exactly the template with {{ENGINE_NEXT}} absent, and the machine line is unchanged."""
-        root = self.folder()
-        changelog = root / "changelog.json"
-        release.save(changelog, [{"version": "v0.50.0", "build": "0.50.0", "min_automas": "5.9.0-beta.1",
-                                  "changes": {"修复": ["修好一处"]}, "changes_en": {"Fixed": ["Fixed one thing"]}}])
-        archive, manifest = self.engine_artifact(root)
-        info = release.next_engine_info(archive, manifest, "0.50.0")
-        number = release.build_number("0.50")
-        plain = release.render_notes({**release.text_fields("0.50.0", number, "37.2.10", changelog),
-                                      **release.SAMPLE_ASSETS})
-        text = release.render_notes({**release.text_fields("0.50.0", number, "37.2.10", changelog, engine=info),
-                                     **release.SAMPLE_ASSETS})
-        for part in ["新引擎 0.50.0", "；新引擎（预览）基于 QEMU 11（AOSP emu-main-next 17124834）。",
-                     "new engine 0.50.0", "; the new engine (preview) is based on QEMU 11 (AOSP emu-main-next 17124834)."]:
-            self.assertIn(part, text)
-        checks.check_announcement(text, "v0.50.0", number)
-        self.assertEqual(plain.splitlines()[0], text.splitlines()[0])
-        self.assertNotIn("新引擎", plain)
-        self.assertNotIn("new engine", plain)
-        # the template with the placeholder taken out, everything else filled in
-        expected = (release.HERE / "release-notes.template.md").read_text(encoding="utf-8")
-        expected = expected.replace("{{ENGINE_NEXT}}", "").replace("{{ENGINE_NEXT_EN}}", "")
-        fields = release.text_fields("0.50.0", number, "37.2.10", changelog)
-        for key, value in {**fields, **release.SAMPLE_ASSETS}.items():
-            expected = expected.replace("{{" + key + "}}", value)
-        self.assertEqual(plain, expected)
+    def test_visible_bundle_heading_with_historical_independent_and_reused_manager(self):
+        for version, build, changed, note in (("0.55.0", "0.53.0", False, False),
+                ("0.55.1", "0.53.0", True, True), ("0.56.1", "0.55.0", False, False)):
+            with self.subTest(version=version):
+                changes = {"说明": ["升级前先备份"]} if note else {"修复": ["修正显示"]}
+                en = {"Notes": ["Back up before upgrading"]} if note else {"Fixed": ["Correct the display"]}
+                entry = {"version": "v"+version, "build": build, "min_automas": None,
+                         "changes": changes, "changes_en": en}
+                entry["min_updater"] = "0.54.0"
+                if changed:
+                    changes["修复"] = ["修正管理器窗口"]
+                    en["Fixed"] = ["Fix the manager window"]
+                    entry["component_updates"] = {"manager": {"from": "v0.55.0", "to": "v1.0.0",
+                            "items": {"修复": [0]}}}
+                fields = release.text_fields(version, build, "37.2.10", None, log=[entry])
+                text = release.render_notes({**fields, **release.SAMPLE_ASSETS})
+                mirror, english = text.split(checks.SEPARATOR)
+                self.assertEqual(mirror.splitlines()[1], f"ModAVD 模拟器 {version}")
+                self.assertEqual(english.strip().splitlines()[0], f"ModAVD Emulator {version}")
+                self.assertNotIn("AOSP emu-main-next", text)
+                self.assertNotIn("旧引擎沿用", text)
+                self.assertEqual("## 组件更新" in mirror, changed)
+                self.assertEqual("## Component updates" in english, changed)
+                self.assertEqual("升级前先备份" in "\n".join(mirror.splitlines()[1:]), note)
+                # Same frozen input, byte-for-byte identical legacy updater header.
+                legacy = checks.machine_line({"version": "v"+version, "build": build, "upstream":"37.2.10",
+                    "min_automas": None, "min_updater": "0.54.0", "changes": {"v"+version: changes}})
+                self.assertEqual(text.splitlines()[0], legacy)
 
     def test_base_md_records_the_new_engine_version(self):
         """The new engine has its own version table in its section: version -> goldfish patch directory, QEMU and
@@ -3332,9 +3616,6 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(release.release_version("0.42", 0), "0.42.0")
         self.assertEqual(release.release_version("0.42.0", 3), "0.42.3")
         self.assertEqual(release.public_version(SimpleNamespace(build="0.42.0", patch=0, version="0.42.0")), "0.42.0")
-        self.assertEqual(release.render_components("0.42.0", "0.42.0", None), "组件：模拟器 0.42.0（本版更新）。")
-        self.assertEqual(release.render_components("0.42.1", "0.42.0", None), "组件：模拟器 0.42.0。")
-        self.assertEqual(release.render_components("0.41.1", 41, None), "组件：模拟器 0.41.0。")
         # preflight: the SDK's Pkg.BuildId is this build's, written the same way
         sdk = self.folder()
         props = sdk / "emulator/source.properties"
@@ -4571,7 +4852,7 @@ if (-not $stage) { throw 'No release Step 4' }
         def collect(build, expected, **options):
             version = f"0.{build}.0"
             release.collect_changelog(log, version, build, {"修复": [("修好一处", "Fixed one thing")]}, **options)
-            fields = release.text_fields(version, build, "37.2.10", log, release.SAMPLE_OWN)
+            fields = release.text_fields(version, build, "37.2.10", log)
             machine = checks.check_announcement(release.render_notes({**fields, **release.SAMPLE_ASSETS}))
             for data in (release.load(log)[0], machine):
                 self.assertEqual({k: data[k] for k in guards if k in data}, expected)
@@ -4660,8 +4941,7 @@ if (-not $stage) { throw 'No release Step 4' }
                                                        "changes": {"修复": [item]}, "changes_en": {"Fixed": [en]}}
         release.save(changelog, [entry(39, "修好一处")] + [entry(b, "旧版") for b in range(38, 29, -1)])
         machine, upper = release.notes_budget("0.39.0", 39, "37.2.10", changelog)
-        # measured with the longest component line there can be, before the components are known
-        fields = release.text_fields("0.39.0", 39, "37.2.10", changelog, release.SAMPLE_OWN)
+        fields = release.text_fields("0.39.0", 39, "37.2.10", changelog)
         self.assertEqual(machine, len(fields["MACHINE"]))
         self.assertLess(upper, 600)
         # the same numbers step 7 would measure: the asset rows only sit below the separator
@@ -4675,8 +4955,7 @@ if (-not $stage) { throw 'No release Step 4' }
         # however long it is, the announcement's length stays the same
         above, below = text.split(checks.SEPARATOR)
         self.assertNotIn("Fixed one thing", above)
-        self.assertIn("\n## What's new\n\nModAVD 0.39.0, built on Google AOSP Android Emulator 37.2.10. Components: "
-                      "emulator 0.39.0 (updated in this release), manager 0.999.999 (updated in this release), ", below)
+        self.assertEqual(below.strip().splitlines()[0], "ModAVD Emulator 0.39.0")
         self.assertIn("\n### Fixed\n\n- Fixed one thing\n\n## 下载\n", below)
         self.assertLess(below.index("## What's new"), below.index("## 下载"))
         release.save(changelog, [entry(39, "修好一处", "long " * 1000)] + [entry(b, "旧版") for b in range(38, 29, -1)])
@@ -4717,25 +4996,17 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertRegex(printed.getvalue(), r"v0\.39\.0: machine line \d+/8000, announcement \d+/4000")
         # the version is given on its own: 0.40.2 repackages the same emulator as 0.40.0 (build 40)
         release.save(changelog, [{**entry(40, "修好一处"), "version": "v0.40.2", "min_automas": "5.7.0"}, entry(40, "旧版"), entry(39, "旧版")])
-        own = {"manager": {"version": "0.40.2", "tagged": False}, "extras": {"version": "0.40.0", "tagged": True},
-               "ime": {"version": "1.0.0"}}
-        fields = release.text_fields("0.40.2", 40, "37.2.10", changelog, own)
+        fields = release.text_fields("0.40.2", 40, "37.2.10", changelog)
         self.assertEqual(fields["VERSION"], "0.40.2")
         text = release.render_notes({**fields, **release.SAMPLE_ASSETS})
         upper = text.split("<!-- modavd:github-only -->")[0].split("\n", 1)[1]
-        # the announcement names the version and what the package carries; only what is new in this version is marked
-        self.assertEqual(text.split("\n")[1], "ModAVD 0.40.2，基于 Google AOSP Android Emulator 37.2.10 构建。"
-                         "组件：模拟器 0.40.0、管理器 0.40.2（本版更新）、截图库 0.40.0、宿主输入法 1.0.0。"
-                         "安装、升级和反馈见[文档站](https://modavd.github.io/)。")
+        self.assertEqual(upper.splitlines()[:3], ["ModAVD 模拟器 0.40.2", "", "安装、升级和反馈见[文档站](https://modavd.github.io/)。"])
         self.assertNotIn("mas", upper)
         # that line and 更新内容 are the whole announcement: nothing else is written for a release
         self.assertEqual(re.findall(r"(?m)^## .*$", upper), ["## 更新内容"])
         for gone in ["## 怎么更新", "## AUTO-MAS 版本", "## 已知问题", "发布前回归"]:
             self.assertNotIn(gone, text)
         self.assertEqual(checks.check_announcement(text, "v0.40.2", 40)["build"], 40)
-        # a rebuilt emulator is new in 0.<N>.0; a component taken before its tag is new whatever its number
-        self.assertEqual(release.render_components("0.41.0", 41, {"manager": {"version": "0.12.0", "tagged": False}, "ime": None}),
-                         "组件：模拟器 0.41.0（本版更新）、管理器 0.12.0（本版更新）。")
         release.notes_budget("0.40.2", 40, "37.2.10", changelog)
         printed = io.StringIO()
         with contextlib.redirect_stdout(printed):
@@ -5933,8 +6204,68 @@ Invoke-Git $Wt add -- tools/example
             with self.assertRaisesRegex(ValueError, "missing Release attachment 1.0.0.changelog-held.json"):
                 release.prepare_history(args)
             files.clear()
-            with self.assertRaisesRegex(ValueError, "missing tools/pubrel/config/changelog.json"):
+            with self.assertRaisesRegex(ValueError, "no release record for this version.*release/1.0.0.md"):
                 release.prepare_history(args)
+
+    def test_history_compact_records_override_flat_and_do_not_fall_back(self):
+        root = self.folder()
+        version, tag = "1.0.0", "v1.0.0"
+        archive = "ModAVD-1.0.0-release-record.zip"
+        args = SimpleNamespace(repository=root, output=root, offline_components=False)
+        files = {f"{version}.{suffix}": b"{}" for suffix in
+                 ("md", "assets.json", "SHA256SUMS.txt", "sources.SHA256SUMS.txt", "components.json",
+                  "issues.json", "changelog.json", "changelog-held.json", "engine-sources.json")}
+        files["1.0.0.changelog.json"] = b'[{"source":"archive"}]'
+
+        def pack():
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as z:
+                for name, value in files.items():
+                    z.writestr(name, value)
+            return data.getvalue()
+
+        raw = pack()
+        downloads = []
+        def gh(*cmd):
+            if cmd[2] == "view":
+                return json.dumps({"assets": [{"name": n} for n in (archive, *files)]}).encode()
+            downloads.append(cmd[cmd.index("--pattern") + 1])
+            self.assertEqual(downloads[-1], archive)
+            return raw
+
+        with (mock.patch.object(release, "previous_release_tag", return_value=tag),
+              mock.patch.object(release, "run", side_effect=gh),
+              mock.patch.object(release, "historic_json", side_effect=AssertionError("unexpected tag fallback"))):
+            release.prepare_history(args)
+            self.assertEqual(downloads, [archive])
+            self.assertEqual(release.load(root / tag / "changelog.json"), [{"source": "archive"}])
+            self.assertEqual({p.name for p in (root / tag).iterdir()}, {
+                "1.0.0.components.json", "1.0.0.engine-sources.json", "1.0.0.changelog.json",
+                "1.0.0.changelog-held.json", "changelog.json", "changelog-held.json"})
+            del files["1.0.0.issues.json"]
+            for raw, error in [(pack(), "1.0.0.issues.json"), (b"not a zip", archive)]:
+                with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                    release.prepare_history(args)
+
+    def test_history_requires_exact_record_on_shared_tag_commit(self):
+        root = self.folder()
+        repo = root / "repo"
+        self.commit_files(repo, {"release/0.55.0.md": b"old",
+                                 "tools/pubrel/config/changelog.json": b'[{"version":"v0.55.0"}]',
+                                 "tools/pubrel/config/changelog-held.json": b"{}"}, "v0.55.0")
+        release.git(repo, "tag", "v0.55.1")
+        for offline in (False, True):
+            args = SimpleNamespace(repository=repo, output=root / str(offline), offline_components=offline)
+            # Fake only the asset listing (no network); ls-tree and the tagged config read are real.
+            real_run = release.run
+            def command(*a, **k):
+                return b'{"assets":[]}' if a[0] == "gh" else real_run(*a, **k)
+            with mock.patch.object(release, "run", side_effect=command):
+                with self.assertRaisesRegex(ValueError, "v0.55.1.*release/0.55.1.md"):
+                    release.prepare_history(args)
+                with mock.patch.object(release, "previous_release_tag", return_value="v0.55.0"):
+                    release.prepare_history(args)
+                self.assertEqual(release.load(args.output / "v0.55.0/changelog.json"), [{"version": "v0.55.0"}])
 
     def test_attachment_export_rejects_new_records(self):
         root = self.folder()
@@ -6023,8 +6354,7 @@ Invoke-Git $Wt add -- tools/example
                 # Python executable guarantees the release tool cannot run.
                 code, msg = self.run_script(
                     root, env, "release.ps1", "-Build", "0.53", "-Version", "1.0.0", "-Sdk", dummy,
-                    "-Manager", dummy, "-ManagerRepo", dummy, "-ExtrasRepo", dummy, "-Apk", dummy,
-                    "-LauncherRepo", dummy, "-Baseline", dummy, "-Package", dummy, "-Force",
+                    "-ComponentsDir", dummy, "-Baseline", dummy, "-Package", dummy, "-Force",
                     "-OutputRoot", str(out_root), "-NextEngine", str(archive), "-NextEngineManifest", str(manifest),
                     "-WindowArchive", str(archive), "-WindowManifest", str(manifest), "-WindowSource", str(source),
                     "-Python", str(case / "must-not-run.exe"), "-SevenZip", str(case / "must-not-run-7z.exe"))
@@ -6056,6 +6386,8 @@ Invoke-Git $Wt add -- tools/example
             if "patch_group" in record:
                 (fixture / "patches" / record["patch_group"] / "fixture.txt").write_text("synthetic", encoding="utf-8")
         previous_tag = "v0.53.0"
+        (fixture / "release").mkdir(exist_ok=True)
+        (fixture / "release/0.53.0.md").write_bytes(b"Previous fixture release\n")
         release.save(fixture / "tools/pubrel/config/changelog-held.json", {})
         release.save(fixture / "tools/pubrel/config/changelog.json", [
             {"version": previous_tag, "build": "0.53.0", "min_automas": None,
@@ -6189,38 +6521,12 @@ Invoke-Git $Wt add -- tools/example
     @unittest.skipUnless(WINDOWS_PWSH, "needs Windows PowerShell 7 (the scripts use backslash paths)")
     def test_chain_resume_reports_committed_withdrawal_at_changelog(self):
         root = self.folder()
-        repos = self.repos(root)
-        fake = root / "bin"
-        fake.mkdir()
-        # Only the read-only PR listing is expected; never invoke the host's gh.
-        (fake / "gh.cmd").write_text('@echo off\nif not "%~1 %~2"=="pr list" exit /b 91\necho []\n', encoding="ascii")
-        for repo in repos.values():
-            release.git(repo, "remote", "add", "origin", "https://github.com/test-fork/synthetic.git")
-        env = {**self.chain_env(root), "PATH": str(fake) + os.pathsep + os.environ["PATH"], "GIT_ALLOW_PROTOCOL": "file"}
-
-        launcher, apk = root / "launcher", root / "com.modavd.applist_2.apk"
-        apk.write_bytes(b"synthetic launcher")
-        self.commit_files(launcher, {
-            "launcher/AndroidManifest.xml": (
-                b'<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.modavd.applist" '
-                b'android:versionCode="2" android:versionName="1.1.0"/>'),
-            "launcher/src/com/modavd/applist/MainActivity.java": b"class MainActivity {}\n",
-            "release/1.1.0.SHA256SUMS.txt": ReleaseChecks.sums_line(apk.name, apk.read_bytes()).encode(),
-        })
-        pin = dict(version="1.1.0", version_code=2, commit=release.git(launcher, "rev-parse", "HEAD"))
+        # Reach the real resume guard without old pre-component repositories or a network call.
+        env = {**self.chain_env(root), "GIT_ALLOW_PROTOCOL": "file"}
         repo, work = root / "modavd", root / "work"
-        guard = b"New-Item -ItemType File -Path (Join-Path $PSScriptRoot unexpected-stage) | Out-Null\nexit 92\n"
         self.commit_files(repo, {
-            ".gitignore": b"__pycache__/\n",
-            "tools/pubrel/release_tools.py": (HERE / "release_tools.py").read_bytes(),
-            "scripts/checks.py": (HERE.parents[1] / "scripts/checks.py").read_bytes(),
-            "scripts/launcher_compat.py": (HERE.parents[1] / "scripts/launcher_compat.py").read_bytes(),
-            "scripts/window_source.py": (HERE.parents[1] / "scripts/window_source.py").read_bytes(),
-            "tools/pubrel/config/launcher.json": json.dumps(pin).encode(),
-            "tools/pubrel/config/components.SHA256SUMS.txt":
-                ReleaseChecks.sums_line("components/" + apk.name, apk.read_bytes()).encode(),
-            "tools/pubrel/collect-changelog.ps1": guard,
-            "tools/pubrel/release.ps1": guard,
+            "tools/pubrel/config/changelog.json": json.dumps([{"version": "v0.44.0", "build": "0.44.0"}]).encode(),
+            "tools/pubrel/config/changelog-held.json": b"{}",
         }, "v0.44.0")
         release.git(repo, "update-ref", "refs/remotes/upstream/release/0.44", "HEAD")
         wt = work / "ModAVD"
@@ -6239,9 +6545,7 @@ Invoke-Git $Wt add -- tools/example
         code, out = self.run_chain(
             root, env, "-Build", "0.44", "-Version", "0.44.1", "-WorkRoot", str(work), "-Repository", str(repo),
             "-NoFetch", "-DryRun", "-Until", "package", "-Python", sys.executable,
-            "-ManagerRepo", repos["manager"], "-ExtrasRepo", repos["extras"], "-ImeRepo", repos["ime"],
-            "-KernelsuRepo", repos["kernelsu"], "-InstallerApk", str(root / "installer.apk"),
-            "-InstallerRepo", str(root / "installer"), "-LauncherApk", str(apk), "-LauncherRepo", str(launcher))
+            "-RequireReleasePr", "-Sdk", str(root))
         self.assertNotEqual(code, 0, out)
         self.assertIn(squash(f"停在「changelog」：{wt} 工作树干净，但 HEAD {withdrawn} 和记录的打包状态不符"), out, out)
         self.assertIn(squash("请先核对 git log 和本轮状态文件"), out, out)
@@ -6342,9 +6646,9 @@ class WindowOnly(unittest.TestCase):
         return SimpleNamespace(**kw)
 
     def test_window_manifest_is_a_subset_that_keeps_what_fishtank_needs(self):
-        """manifests/window.xml: every project comes from the 0.53.0 manifest (same path), the classic-only projects
-        are gone, the three patched repositories come from the organisation's release/0.53."""
-        window = ET.parse(release.WINDOW_MANIFEST).getroot()
+        """The slim manifest keeps the required projects and the registered organisation sources."""
+        manifest = release.WINDOW_MANIFEST.read_bytes()
+        window = ET.fromstring(manifest)
         full = {p.get("path") for p in ET.parse(release.REPO / "manifests/manifest-0.53.0.xml").getroot().findall("project")}
         paths = {p.get("path") for p in window.findall("project")}
         self.assertTrue(paths < full)
@@ -6358,11 +6662,25 @@ class WindowOnly(unittest.TestCase):
             self.assertIn(needed, paths)
         remotes = {r.get("name"): r.get("fetch") for r in window.findall("remote")}
         self.assertEqual(remotes["modavd"], "https://github.com/ModAVD/")
-        own = {p.get("path"): (p.get("name"), p.get("remote"), p.get("revision")) for p in window.findall("project")
-               if p.get("remote") == "modavd"}
-        self.assertEqual(own, {"external/qemu": ("ModAVDQemu", "modavd", "release/0.53"),
-                               "hardware/google/gfxstream": ("ModAVDGfxstream", "modavd", "release/0.53"),
-                               "external/crashpad": ("ModAVDCrashpad", "modavd", "release/0.53")})
+        own = {p.get("path"): p for p in window.findall("project") if p.get("remote") == "modavd"}
+        self.assertEqual({path: p.get("name") for path, p in own.items()},
+                         {"external/qemu": "ModAVDQemu", "hardware/google/gfxstream": "ModAVDGfxstream",
+                          "external/crashpad": "ModAVDCrashpad"})
+        raw_lock = release.WINDOW_SOURCE_LOCK.read_text(encoding="utf-8")
+        version = json.loads(raw_lock)["release_version"]
+        _, records = window_source.read_lock(
+            raw_lock, manifest, version, (release.REPO / "patches/BASE.md").read_text(encoding="utf-8"))
+        for path, project in own.items():
+            with self.subTest(path=path):
+                record = records[path]
+                revision = project.get("revision")
+                if revision == "release/0.53":
+                    if version != "0.53.0":
+                        self.assertTrue(record.get("reuse", {}).get("no_new_patches"))
+                else:
+                    self.assertEqual(revision, record["commit"])
+                    source_version = record.get("reuse", {}).get("from_release", version)
+                    self.assertEqual(project.get("upstream"), "refs/heads/release/" + source_version.rsplit(".", 1)[0])
         # the snapshot template's projects a slim checkout may omit are exactly the dropped ones
         template = {p.get("path") for p in ET.parse(release.MANIFEST_MAS30).getroot().findall("project")}
         self.assertTrue(template - paths <= dropped | (template - full), template - paths)

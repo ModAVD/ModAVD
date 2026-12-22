@@ -1,0 +1,8 @@
+{
+  "window_protocol": 1,
+  "engine_build": "17204250",
+  "fixture": "replay.json",
+  "fixture_sha256": "4d78dccc07f0eba3bc85b8d291f4a846f0f57fccbd98fcab40de9859d097ae05",
+  "proto_sha256": "976605f326083d7a561b00a5ec6b82a53a623ef09654c626b57aec5755f8b56c",
+  "descriptor_sha256": "c7f65cddfe21416754be152b5f907ceba2f50275aa9e99a3f66649f7e80b3feb"
+}

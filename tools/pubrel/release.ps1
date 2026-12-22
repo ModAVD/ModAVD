@@ -63,6 +63,9 @@ param(
     [string]$MinorReason = '',
     [string]$MajorReason = '',
     [string]$WindowArchive, [string]$WindowManifest, [string]$WindowSource,
+    # the published ModAVD-<W>-win-x64.zip when the window archive was built for the earlier release W and is
+    # reused unchanged (release_tools.py --window-reuse-package checks it against release/<W>.SHA256SUMS.txt at vW)
+    [string]$WindowReusePackage,
     [switch]$NextOnly, [string]$NextSharedRuntime, [string]$NextSharedSources
 )
 $ErrorActionPreference = 'Stop'
@@ -95,6 +98,7 @@ if ($WindowArchive -and (-not $givenVersion -or -not $WindowSource)) {
     throw 'Independent window requires explicit -Version and -WindowSource; see tools/build/README.en.md#rotating-the-lock-for-a-new-release'
 }
 if ($WindowSource -and -not $WindowArchive) { throw '-WindowSource requires the independent window archive and manifest' }
+if ($WindowReusePackage -and -not $WindowArchive) { throw '-WindowReusePackage requires the independent window archive and manifest' }
 $minorArgs = @(if ($MinorReason.Trim()) { "--minor-reason=$MinorReason" })
 if ($givenVersion -and $Patch) { throw '-Version 已经是完整版本号，不再和 -Patch 一起用' }
 if (-not $givenVersion -and -not $Patch -and -not $Build.StartsWith('mas')) {
@@ -123,6 +127,11 @@ if ($WindowArchive) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Window input does not exist: $path" }
     }
     $engineArgs += @('--window-archive', $WindowArchive, '--window-manifest', $WindowManifest) + $windowSourceArgs
+    if ($WindowReusePackage) {
+        if (-not (Test-Path -LiteralPath $WindowReusePackage -PathType Leaf)) { throw "Window input does not exist: $WindowReusePackage" }
+        # preflight and assemble verify the reuse; sources rechecks it from the snapshot without the ZIP
+        $engineArgs += @('--window-reuse-package', $WindowReusePackage)
+    }
 }
 if ($NextOnly) {
     if (-not ($NextEngine -and $WindowArchive)) {
@@ -167,7 +176,7 @@ if (-not $PrivateRules -or -not (Test-Path -LiteralPath $PrivateRules -PathType 
 $root = [IO.Path]::GetFullPath($OutputRoot).TrimEnd('\', '/')
 $out = [IO.Path]::GetFullPath((Join-Path $root $OutputName))
 if ((Split-Path $out -Parent) -ne $root) { throw '输出必须是 OutputRoot 的直接子目录' }
-if ($WindowArchive) { Assert-WindowOutputInputs $out $WindowArchive $WindowManifest $WindowSource }
+if ($WindowArchive) { Assert-WindowOutputInputs $out $WindowArchive $WindowManifest $WindowSource $WindowReusePackage }
 # 源码、备份、生产目录（本机配置 ProtectedRoots）和源码树、SDK 里都不许写；发版克隆由 release_tools.py 用同一份清单查
 $protect = @(@(Use-Local ProtectedRoots $null '' -Optional) + @($EmuSrc, $Sdk) | Where-Object { $_ })
 if ($KernelsuNextDir -and (Test-Inside $KernelsuNextDir @($out))) { throw "KernelSU 输入不能放在发版输出目录里：$KernelsuNextDir" }

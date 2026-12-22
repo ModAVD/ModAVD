@@ -11,6 +11,9 @@
 /scripts/privacy.py              @qiyinxi
 /scripts/privacy-allowlist.json  @qiyinxi
 
+# Shared protocol fixtures and expected results
+/tests/contracts/                @qiyinxi
+
 # Release tooling, release records and checksums
 /tools/pubrel/                   @qiyinxi
 /release/                        @qiyinxi

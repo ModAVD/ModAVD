@@ -29,6 +29,7 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import component_pins as pins
+from release_records import REQUIRED, archive_name, read_archive
 
 OWNER = "ModAVD"
 VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -418,21 +419,31 @@ def issue_table(plan):
     return rows
 
 
-def release_record(gh, repo, release, commit, name):
-    asset = next((a for a in release.get("assets", []) if a["name"] == name), None)
-    if asset:
-        return gh.asset_bytes(repo, asset)
-    return gh.file_bytes(repo, "release/" + name, commit)
+def release_record(gh, repo, release, commit, version):
+    """Choose one record source; fetch and validate a compact archive only once."""
+    assets = {a["name"]: a for a in release.get("assets") or []}
+    archive = archive_name(version)
+    if archive in assets:
+        return read_archive(gh.asset_bytes(repo, assets[archive]), version).__getitem__
+
+    def read(name):
+        if name in assets:
+            return gh.asset_bytes(repo, assets[name])
+        return gh.file_bytes(repo, "release/" + name, commit)
+    return read
 
 
-def release_component_record(gh, repo, version, commit, issues, release=None):
+def release_component_record(gh, repo, version, commit, issues, read=None):
     path = f"release/{version}.components.json"
-    raw = release_record(gh, repo, release or {}, commit, f"{version}.components.json")
+    if read is None:
+        read = release_record(gh, repo, {}, commit, version)
+    raw = read(f"{version}.components.json")
     if raw is None:
         return None  # Releases prepared before component resolutions went into the release commit.
     selection = pins.parse_resolved(json.loads(raw.decode("utf-8")), version)
     tags = {key: rec["tag"] for key, rec in selection["components"].items()}
-    if issues is not None and (issues.get("components") != tags or issues["manager"] != version):
+    if issues is not None and (issues.get("version") != version or issues.get("components") != tags
+                               or "v" + str(issues.get("manager")) != tags["manager"]):
         raise ValueError(f"{path} differs from the issue plan's component versions")
     return selection
 
@@ -449,12 +460,13 @@ def close_issues(gh, repo, tag, dry_run=False):
     commit = gh.ref_commit(repo, f"tags/{tag}")
     if not commit:
         return 1, [f"{repo} 没有 tag {tag}"]
-    raw = release_record(gh, repo, release, commit, f"{version}.issues.json")
-    if raw is None:
-        return 1, [f"{tag}（{commit[:12]}）上没有 release/{version}.issues.json：发版 PR 要带上它（tools/pubrel/release-pr.ps1 生成）"]
     try:
+        read = release_record(gh, repo, release, commit, version)
+        raw = read(f"{version}.issues.json")
+        if raw is None:
+            return 1, [f"{tag}（{commit[:12]}）上没有 release/{version}.issues.json：发版 PR 要带上它（tools/pubrel/release-pr.ps1 生成）"]
         data = load_issues(json.loads(raw.decode("utf-8")), version)
-        resolution = release_component_record(gh, repo, version, commit, data, release)
+        resolution = release_component_record(gh, repo, version, commit, data, read)
     except (ValueError, UnicodeDecodeError) as e:
         return 1, [f"release/{version}.issues.json 或组件记录不对：{e}"]
     notes = []
@@ -516,7 +528,7 @@ def check_attachment_target(version, commit):
         raise ValueError(f"{previous} 到 {commit[:12]} 的进包内容不一致或无法核对")
 
 
-def verify_release(gh, repo, version, release, downloaded, sums_asset, records=None):
+def verify_release(gh, repo, version, release, downloaded, sums_asset, records=None, packed=None):
     """Problems with a (draft) release, as a list of strings (empty = it may be published), and what was checked.
     release: the release as the API lists it; downloaded: sha256sum output of every downloaded asset;
     sums_asset: the bytes of the downloaded SHA256SUMS.txt asset (None if there was none)."""
@@ -552,14 +564,25 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset, records=N
     info.append(f"发版提交 `{commit}`（{branch} 的头 `{branch_head[:12]}`）")
 
     assets = {a["name"]: a for a in release.get("assets") or []}
-    attached = f"{version}.components.json" in assets
-    if attached:
-        names = {f"{version}.{suffix}" for suffix in ("md", "SHA256SUMS.txt", "sources.SHA256SUMS.txt", "assets.json",
-                                                       "components.json", "issues.json", "changelog.json", "changelog-held.json")}
+    archive = archive_name(version)
+    compact = archive in assets
+    attached = compact or f"{version}.components.json" in assets
+    if compact:
+        if any(name.startswith(f"{version}.") for name in assets):
+            return problems + [f"{archive} 不能和散件记录混用"], info
+        if packed is None:
+            return problems + [f"缺少下载的 {archive}"], info
+        try:
+            records = read_archive(packed, version)
+        except ValueError as exc:
+            return problems + [str(exc)], info
+    elif attached:
+        names = {f"{version}.{suffix}" for suffix in REQUIRED}
         if f"{version}.engine-sources.json" in assets:
             names.add(f"{version}.engine-sources.json")
         if not records or set(records) != names or not names <= assets.keys():
             return problems + ["发版附件记录不完整"], info
+    if attached:
         if commit != branch_head:
             problems.append(f"附件发版的目标不是 {branch} 的头")
         try:
@@ -598,7 +621,9 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset, records=N
         problems.append(f"附件 SHA256SUMS.txt 的内容和 {commit[:12]} 上的 release/{version}.SHA256SUMS.txt 不一样")
     expected = {main_zip: listed.get(main_zip), src_zip: listed.get(src_zip),
                 sums_name: hashlib.sha256(sums_asset).hexdigest() if sums_asset is not None else None}
-    if attached:
+    if compact:
+        expected[archive] = hashlib.sha256(packed).hexdigest()
+    elif attached:
         expected.update({name: hashlib.sha256(data).hexdigest() for name, data in records.items()})
     got = parse_sums(downloaded)
     if sorted(assets) != sorted(expected):
@@ -612,7 +637,7 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset, records=N
             where = "下载下来的 SHA256SUMS.txt 文件" if name == sums_name else "提交上的校验表"
             problems.append(f"附件 {name} 下载下来是 {got[name]}，{where}是 {expected[name] or '（没有）'}")
         digest = assets[name].get("digest")
-        if digest and digest != f"sha256:{got[name]}":
+        if (digest or (compact and name == archive)) and digest != f"sha256:{got[name]}":
             problems.append(f"附件 {name} 的 GitHub 摘要 {digest} 和下载下来的 {got[name]} 不一样")
         info.append(f"`{got[name]}`  {name}")
     if norm(release.get("body") or "") != norm(notes_bytes.decode("utf-8")):
@@ -726,8 +751,14 @@ def main(argv=None, gh=None):
         release = json.loads(Path(args.release_json).read_text(encoding="utf-8"))
         downloaded = Path(args.downloaded).read_text(encoding="utf-8")
         sums_asset = Path(args.sums_asset).read_bytes() if Path(args.sums_asset).is_file() else None
-        records = {p.name: p.read_bytes() for p in Path(args.release_json).parent.glob(f"{args.version}.*") if p.is_file()}
-        problems, info = verify_release(gh, args.repo, args.version, release, downloaded, sums_asset, records)
+        if not VERSION_RE.fullmatch(args.version):
+            raise ValueError(f"版本号不是 X.Y.Z：{args.version!r}")
+        directory = Path(args.release_json).parent
+        archive = directory / archive_name(args.version)
+        compact = any(a["name"] == archive.name for a in release.get("assets") or [])
+        packed = archive.read_bytes() if compact and archive.is_file() else None
+        records = None if compact else {p.name: p.read_bytes() for p in directory.glob(f"{args.version}.*") if p.is_file()}
+        problems, info = verify_release(gh, args.repo, args.version, release, downloaded, sums_asset, records, packed)
         lines = [f"## 核对 ModAVD {args.version} 的 Release", ""] + [f"- {md(i)}" for i in info]
         if problems:
             lines += ["", "### 对不上，不能发布", ""] + [f"- {md(x)}" for x in problems]

@@ -13,11 +13,11 @@
 - `md`、`SHA256SUMS.txt`、`sources.SHA256SUMS.txt`、`assets.json`、`components.json`、`issues.json`，以及沿用登记存在时的 `engine-sources.json`。
 - `changelog.json` 和 `changelog-held.json` 保存版本历史与暂缓说明。回归头相同但记录变了也要重测。
 
-下一版按版本号选前一个 tag，即使多个 tag 指向同一提交。发版链将上一版需要的附件放在 `history/v<版本>/`，上一版有组件附件时，更新历史和暂缓说明也必须取自附件。走 PR 的版本读 tag 上的 `release/` 和 `tools/pubrel/config/`。查询或下载失败会停下。离线用 `-NoFetch` 时先把上一版带版本前缀的记录放到该目录。单独运行汇总和组包脚本时传同一份 `-Repository`、`-History` 和 `-Changelog`。
+下一版按版本号选前一个 tag，即使多个 tag 指向同一提交。发版链将上一版需要的附件放在 `history/v<版本>/`，上一版有组件附件时，更新历史和暂缓说明也必须取自附件。读取时优先用 `ModAVD-<版本>-release-record.zip`，其次用带版本前缀的散件（当前仍按散件上传）；记录包损坏会报错，不回退。没有记录附件时，只有 tag 上存在本版的 `release/<版本>.md` 才读该提交的配置。查询或下载失败会停下。离线用 `-NoFetch` 时先把上一版带版本前缀的记录放到该目录。单独运行汇总和组包脚本时传同一份 `-Repository`、`-History` 和 `-Changelog`。
 
 ## 组件附件
 
-发版链第 1 步从各组件已经公开的 Release 中按版本选最新（不取草稿，只有两款社区界面接受预发布），并在发版工作目录保存 `components.resolved.json`：每个组件的仓库、tag 和 tag 指向的提交。KernelSU 的 `upstream-*` 和 `ksu-src-*` 不是组件版本；InstallerX 沿用镜像自己的标签。管理器的最新正式版必须等于整包版本，缺少就先发同版管理器。
+发版链第 1 步从各组件已经公开的 Release 中按版本选最新（不取草稿，只有两款社区界面接受预发布），并在发版工作目录保存 `components.resolved.json`：每个组件的仓库、tag 和 tag 指向的提交。KernelSU 的 `upstream-*` 和 `ksu-src-*` 不是组件版本；InstallerX 沿用镜像自己的标签。管理器按组件自己的正式 tag 选择和冻结，不要求与整包同号。Windows 只下载对应的 ZIP 和 `SHA256SUMS.txt`；Mac 按同一提交取单独的 ARM64 ZIP，缺包就跳过该平台，不换版本。Linux x64 是独立管理器，不是整包。整包公告开头只报整包号，组件更新按上一个整包实际使用的 tag 计算。
 
 如需暂缓某个组件，在 [`config/components.json`](config/components.json) 的组件条目下加 `"tag": "vX.Y.Z"`（InstallerX、社区界面使用各自标签）。没有 `tag` 就取最新；有则校验指定的 Release，同时记录「固定在 X，最新是 Y」。整包发版不回写这份配置。
 
@@ -28,6 +28,8 @@ python -I tools/pubrel/release_tools.py fetch-components --resolved-components <
 
 同一轮发版的公告、组包、issue 核对和发版 PR 都用该文件。续跑默认复用；显式传入的表与已保存的不一致会报错。发版链和单独运行的 `release.ps1` 都只在确认要在线换组件时给 `-RefreshComponents`，并重打包和回归。发版记录包含 `<整包版本>.components.json`；`issues.json` 仍保留兼容 tag 清单。两处都缺少精确组件记录时停止。
 
+如指定必须带的管理器改动，在线预检可以给 `-RequiredManagerPr <PR号>`；未合入所选 tag 或离线无法核验时停止，不会改写冻结表。
+
 附件放 `<缓存目录>/<名字>/<tag>/`，`.sources/<名字>/<tag>/` 保存对应 Git 提交，跨版说明用得到的旧 tag 也要存在于当前源码缓存。许可证文本在 `package/LICENSES`，包清单按实际文件记录大小和 SHA-256。KernelSU 另按选中的管理器版本读取 profile.go，核对运行时附件的哈希和大小。InstallerX 镜像必须同时有 APK 和对应源码归档。
 
 离线用 `-ComponentsDir` 与其中的 `components.resolved.json`，或再用 `-ResolvedComponents` 指定解析表；不会重新查询最新版本。Next 运行时 KernelSU 附件由 `fetch-components --next-engine` 一并准备，或给 `-KernelsuNextDir`。
@@ -36,7 +38,7 @@ python -I tools/pubrel/release_tools.py fetch-components --resolved-components <
 
 ## 组装和核验
 
-- `release.ps1 -Build <经典构建> -Version <整包版本> -Sdk <SDK>` 使用完整的经典 SDK。加 `-NextEngine` 与 `-NextEngineManifest`，或再带独立窗口的 `-WindowArchive`、`-WindowManifest`、`-WindowSource`。仅 Next 的方式不带 `-Sdk`，要给这两组和 `-NextSharedRuntime`、`-NextSharedSources`。
+- `release.ps1 -Build <经典构建> -Version <整包版本> -Sdk <SDK>` 使用完整的经典 SDK。加 `-NextEngine` 与 `-NextEngineManifest`，或再带独立窗口的 `-WindowArchive`、`-WindowManifest`、`-WindowSource`；原样沿用较早版本发布的窗口时再加 `-WindowReusePackage <该版正式整包 ZIP>`（见 [编译说明](../build/README.md#沿用已发布的窗口不换锁)）。仅 Next 的方式不带 `-Sdk`，要给这两组和 `-NextSharedRuntime`、`-NextSharedSources`。
 - `collect-changelog.ps1` 比较前后两版整包的组件版本。公告将变化的组件及其 changelog 条目统一放在末尾的「组件更新」，机读注释仍包含全部条目。手动扣下的说明会继承，需带出时明确传 `-Unhold <仓库>:<文件>`。
 - 只有 InstallerX 或社区仓库引用的 issue 不会自动关闭。补上能证明修复随包发出的自有 PR 或提交引用；修复只在外部仓库时，人工核实后关闭。
 - `release-chain.ps1 -Until package` 先解析、汇总再组装，可按 `replay`、`issues`、`release-commit`、`pr` 继续生成发版文件与 PR。改了本轮组件解析结果或其他组包输入须重新组装。
