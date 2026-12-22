@@ -1,0 +1,2 @@
+External Library Name,Link to License,License Name,Binaries using the license,URL,ModAVD note
+ModAVD Unity refresh developer plugin,https://www.apache.org/licenses/LICENSE-2.0,Apache-2.0,./engine-next/unity-refresh/x86_64/libmodavd_unity_refresh.modavdunity.so ./engine-next/unity-refresh/arm64-v8a/libmodavd_unity_refresh.modavdunity.so ./engine-next/unity-refresh/public.libraries-modavdunity.txt,https://github.com/ModAVD/ModAVD/tree/{{MODAVD_COMMIT}}/guest/unity-refresh,Optional native developer plugin; no automatic loading or injection.

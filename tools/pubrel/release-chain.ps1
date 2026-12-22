@@ -34,6 +34,7 @@ param(
     # release.ps1 -NextEngine/-NextEngineManifest: the optional new engine's built ZIP and its build manifest
     [string]$NextEngine, [string]$NextEngineManifest, [string]$KernelsuNextDir,
     [switch]$NoNextBridge,
+    [string]$UnityRefreshDir,
     [switch]$RequireRebuiltEngine,
     # .psd1 with Issues = @( @{ Issue = 1; Prs = @(); Kind = 'keep'; Note = '…' } ): replaces the found entries of those issues
     [string]$IssuesFile,
@@ -620,6 +621,7 @@ function Get-PackageFingerprint {
     # Offline fixture inputs are not immutable Release objects. Reuse must also bind their bytes.
     if ($ComponentsDir) { $in['offline-components'] = Get-TreeHash $ComponentsDir }
     $in['no-next-bridge'] = [bool]$NoNextBridge
+    if ($UnityRefreshDir) { $in['unity-refresh'] = Get-TreeHash $UnityRefreshDir }
     # 新引擎是可选的：带没带，以及成品和清单各自的哈希，都进指纹（路径在预检里核过，不会把「没给」和「给了一个不存在的」算成一样）
     $in['next-engine'] = [bool]$NextEngine
     if ($RequireRebuiltEngine) { $in['require-rebuilt-engine'] = $true }
@@ -820,6 +822,7 @@ function Invoke-Package {
     if ($WindowReusePackage) { $a += @('-WindowReusePackage', $WindowReusePackage) }
     if ($KernelsuNextDir) { $a += @('-KernelsuNextDir', $KernelsuNextDir) }
     if ($NoNextBridge) { $a += '-NoNextBridge' }
+    if ($UnityRefreshDir) { $a += @('-UnityRefreshDir', $UnityRefreshDir) }
     if (Test-Path -LiteralPath $Output) { $a += '-Force' }
     New-Item -ItemType Directory -Force $OutputRoot | Out-Null
     & $PwshExe @a 2>&1 | Tee-Object -FilePath (Join-Path $WorkRoot 'logs\release.log')

@@ -1,0 +1,6 @@
+ModAVD Unity native refresh compatibility module
+Copyright the ModAVD contributors
+Licensed under Apache License, Version 2.0 (see accompanying LICENSE).
+The optional developer loader uses a separately installed Frida dependency.
+No Frida binaries, Unity code, original game files, or game-specific offsets
+are redistributed here.

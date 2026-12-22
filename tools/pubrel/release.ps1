@@ -12,6 +12,7 @@ param(
     # Offline source of ksuinit, ksud, kernelsu.ko and, when declared, manager.apk. Otherwise cache by SHA-256 under OutputRoot.
     [string]$KernelsuNextDir,
     [switch]$NoNextBridge,
+    [string]$UnityRefreshDir,
     [switch]$RequireRebuiltEngine,
     [ValidateRange(0, 999)][int]$Patch = 0,
     # public version X.Y.Z, counted on its own since 0.41 (the build is only recorded next to it); with it -Patch is
@@ -150,6 +151,12 @@ if ($KernelsuNextDir) {
     $engineArgs += @('--kernelsu-next-dir', $KernelsuNextDir)
 }
 if ($NoNextBridge) { $engineArgs += '--no-next-bridge' }
+if ($UnityRefreshDir) {
+    if (-not $NextEngine -or -not (Test-Path -LiteralPath $UnityRefreshDir -PathType Container)) {
+        throw '-UnityRefreshDir requires -NextEngine and an existing ABI payload directory'
+    }
+    $engineArgs += @('--unity-refresh-dir', $UnityRefreshDir)
+}
 $version = if ($givenVersion) { $givenVersion } else { "$major.$number.$Patch" }
 # 发版分支按公开版本号的前两位：0.41.x 在 release/0.41
 $defaultName = if ($givenVersion) { "$Build-v$givenVersion" } elseif ($Patch) { "$Build-p$Patch" } else { $Build }
@@ -177,6 +184,7 @@ $root = [IO.Path]::GetFullPath($OutputRoot).TrimEnd('\', '/')
 $out = [IO.Path]::GetFullPath((Join-Path $root $OutputName))
 if ((Split-Path $out -Parent) -ne $root) { throw '输出必须是 OutputRoot 的直接子目录' }
 if ($WindowArchive) { Assert-WindowOutputInputs $out $WindowArchive $WindowManifest $WindowSource $WindowReusePackage }
+if ($UnityRefreshDir -and (Test-Inside $UnityRefreshDir @($out))) { throw "Unity refresh input must not be inside release output" }
 # 源码、备份、生产目录（本机配置 ProtectedRoots）和源码树、SDK 里都不许写；发版克隆由 release_tools.py 用同一份清单查
 $protect = @(@(Use-Local ProtectedRoots $null '' -Optional) + @($EmuSrc, $Sdk) | Where-Object { $_ })
 if ($KernelsuNextDir -and (Test-Inside $KernelsuNextDir @($out))) { throw "KernelSU 输入不能放在发版输出目录里：$KernelsuNextDir" }

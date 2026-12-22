@@ -1,0 +1,12 @@
+===========================================================
+Notices for file(s):
+./engine-next/unity-refresh/x86_64/libmodavd_unity_refresh.modavdunity.so
+./engine-next/unity-refresh/arm64-v8a/libmodavd_unity_refresh.modavdunity.so
+./engine-next/unity-refresh/public.libraries-modavdunity.txt
+The notices is included for the library: ModAVD Unity refresh developer plugin
+
+===========================================================
+[ModAVD]
+Optional Apache-2.0 native plugin; not loaded or injected automatically.
+Corresponding source: https://github.com/ModAVD/ModAVD/tree/{{MODAVD_COMMIT}}/guest/unity-refresh
+Find it under ModAVD/guest/unity-refresh in modavd-src.tar.xz.

@@ -1,0 +1,2 @@
+# Verified Windows x64 CPython stable ABI wheel; no dependency is bundled.
+frida==17.32.1 --hash=sha256:93ad6ddb85f93373fdd3fc93981c3e8f373e97e4d617968fa1682ab267e9f912

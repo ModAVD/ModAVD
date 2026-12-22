@@ -1,0 +1,2 @@
+0f0c0bacc8ab585ac84e25d2d8acfe28a32ada336ab6736ee6c2596f613a3272  x86_64/libmodavd_unity_refresh.modavdunity.so
+82b8e5e59bc28e7f2fbcddd78d91fcf56cccced42c025bbadb688041793a3b2a  arm64-v8a/libmodavd_unity_refresh.modavdunity.so

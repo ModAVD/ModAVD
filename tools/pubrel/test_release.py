@@ -7256,6 +7256,148 @@ class NextSourceClosureChecks(unittest.TestCase):
         attempt(self.engine, "shipped firmware does not match.*bios.bin")
 
 
+
+class UnityRefreshPayloadTests(unittest.TestCase):
+    """Offline synthetic ELF headers exercise release guards, not device compatibility."""
+
+    def setUp(self):
+        self.root = WORK / self._testMethodName
+        self.src = self.root / "payload"
+        self.dest = self.root / "release"
+        (self.dest / "sdk/emulator/engine-next").mkdir(parents=True)
+        self.args = SimpleNamespace(unity_refresh_dir=self.src, next_engine="engine.zip", output=self.dest)
+        self.own = {"modavd": {"repo": self.root / "repo", "commit": "a" * 40}}
+        self.sums = {}
+        import struct
+        for name, machine in release.UNITY_REFRESH_FILES.items():
+            path = self.src / name
+            path.parent.mkdir(parents=True)
+            header = bytearray(64)
+            header[:7] = b"\x7fELF\x02\x01\x01"
+            struct.pack_into("<HHI", header, 16, 3, machine, 1)
+            path.write_bytes(header)
+            self.sums[name] = release.sha(path)
+
+    def pins(self):
+        return mock.patch.object(release, "git", return_value="\n".join(
+            f"{digest}  {name}" for name, digest in self.sums.items()))
+
+    def source_list(self):
+        def source(*args):
+            if args[-1].endswith("/LICENSE"):
+                return (release.REPO / "package/LICENSES/Apache-2.0.txt").read_bytes()
+            return release.UNITY_REFRESH_PUBLIC_BYTES
+        return mock.patch.object(release, "run", side_effect=source)
+
+    def stage(self):
+        with self.pins() as git, self.source_list():
+            release.select_unity_refresh(self.args, self.own)
+            git.assert_called_with(self.own["modavd"]["repo"], "show",
+                                   f"{self.own['modavd']['commit']}:{release.UNITY_REFRESH_SUMS}")
+            release.stage_unity_refresh(self.args, self.dest, self.own)
+
+    def notices(self):
+        txt, table = release.unity_refresh_notices(self.own)
+        for folder in ("LICENSES", "sdk/emulator"):
+            path = self.dest / folder
+            path.mkdir(parents=True, exist_ok=True)
+            (path / "NOTICE.txt").write_text(txt + "(package root) LICENSES/NOTICE.txt\n"
+                                            "(package root) LICENSES/NOTICE.csv\n", encoding="utf-8")
+            (path / "NOTICE.csv").write_text(table, encoding="utf-8")
+        shutil.copyfile(release.REPO / "package/LICENSES/Apache-2.0.txt", self.dest / "LICENSES/Apache-2.0.txt")
+
+    def test_optional_absent_and_undeclared(self):
+        release.select_unity_refresh(SimpleNamespace(), self.own)
+        release.stage_unity_refresh(SimpleNamespace(), self.dest, self.own)
+        release.check_bundled_unity_refresh(self.dest, self.own)
+        self.assertNotIn("unity_refresh", self.own)
+        (self.dest / release.UNITY_REFRESH_DIR).mkdir()
+        with self.assertRaisesRegex(ValueError, "undeclared"):
+            release.check_bundled_unity_refresh(self.dest, self.own)
+
+    def test_pinned_abi_stage_notice_and_post_stage_drift(self):
+        self.stage()
+        self.notices()
+        with self.pins(), self.source_list():
+            release.check_bundled_unity_refresh(self.dest, self.own)
+            release.check_notice_coverage(self.dest)
+            # Both binaries must be covered by the ordinary package manifest.
+            data = dict(version="0.56.1", build="0.56.0", upstream="37.2.10", min_automas="5.9.0-beta.1")
+            release.write_manifest(self.dest, data)
+            manifest = release.load(self.dest / release.MANIFEST)
+            self.assertEqual({name: manifest["files"][f"{release.UNITY_REFRESH_DIR}/{name}"]
+                              for name in self.own["unity_refresh"]}, self.own["unity_refresh"])
+            path = self.dest / release.UNITY_REFRESH_DIR / next(iter(self.sums))
+            path.write_bytes(path.read_bytes() + b"changed")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                release.check_bundled_unity_refresh(self.dest, self.own)
+
+    def test_missing_license_or_notice_rejected(self):
+        self.stage()
+        self.notices()
+        with self.pins(), self.source_list():
+            (self.dest / "LICENSES/Apache-2.0.txt").unlink()
+            with self.assertRaisesRegex(ValueError, "license text"):
+                release.check_bundled_unity_refresh(self.dest, self.own)
+            (self.dest / "LICENSES/Apache-2.0.txt").write_bytes(b"wrong")
+            with self.assertRaisesRegex(ValueError, "license text"):
+                release.check_bundled_unity_refresh(self.dest, self.own)
+            self.notices()
+            (self.dest / "sdk/emulator/NOTICE.txt").write_text("wrong", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing Unity refresh notices"):
+                release.check_bundled_unity_refresh(self.dest, self.own)
+
+    def test_bad_abi_and_unpinned_files_rejected(self):
+        name = next(iter(self.sums))
+        path = self.src / name
+        original = path.read_bytes()
+        path.write_bytes(b"not an ELF")
+        self.sums[name] = release.sha(path)
+        with self.pins(), self.assertRaisesRegex(ValueError, "ELF ABI"):
+            release.select_unity_refresh(self.args, self.own)
+        path.write_bytes(original)
+        self.sums[name] = release.sha(path)
+        (self.src / "unexpected").write_bytes(b"extra")
+        with self.pins(), self.assertRaisesRegex(ValueError, "exactly the two ABI"):
+            release.select_unity_refresh(self.args, self.own)
+
+    def test_missing_pin_and_drift_never_stage(self):
+        name = next(iter(self.sums))
+        digest = self.sums.pop(name)
+        with self.pins(), self.assertRaisesRegex(ValueError, "exactly the x86_64"):
+            release.select_unity_refresh(self.args, self.own)
+        self.sums[name] = digest
+        with self.pins(), self.source_list():
+            release.select_unity_refresh(self.args, self.own)
+            path = self.src / name
+            path.write_bytes(path.read_bytes() + b"drift")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                release.stage_unity_refresh(self.args, self.dest, self.own)
+        self.assertFalse((self.dest / release.UNITY_REFRESH_DIR).exists())
+
+    def test_source_and_staged_public_list_are_checked(self):
+        with self.pins(), mock.patch.object(release, "run", return_value=b"unexpected\n"):
+            with self.assertRaisesRegex(ValueError, "invalid source-pinned public library list"):
+                release.select_unity_refresh(self.args, self.own)
+        with self.pins(), mock.patch.object(release, "run", side_effect=[release.UNITY_REFRESH_PUBLIC_BYTES, b"bad"]):
+            with self.assertRaisesRegex(ValueError, "incorrect source Apache-2.0 license"):
+                release.select_unity_refresh(self.args, self.own)
+        self.stage()
+        self.notices()
+        (self.dest / release.UNITY_REFRESH_DIR / release.UNITY_REFRESH_PUBLIC_LIST).write_bytes(b"drift\n")
+        with self.pins(), self.source_list(), self.assertRaisesRegex(ValueError, "public library list differs"):
+            release.check_bundled_unity_refresh(self.dest, self.own)
+
+    def test_requires_next_and_separate_output(self):
+        self.args.next_engine = None
+        with self.assertRaisesRegex(ValueError, "requires --next-engine"):
+            release.select_unity_refresh(self.args, self.own)
+        self.args.next_engine = "engine.zip"
+        self.args.output = self.root
+        with self.assertRaisesRegex(ValueError, "inside release output"):
+            release.select_unity_refresh(self.args, self.own)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", required=True, type=Path)

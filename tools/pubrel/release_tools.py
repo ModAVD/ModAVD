@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -1973,6 +1974,7 @@ def public_sources(args):
     for rel in ("package/" + n for n in PACKAGE_TOOLS):
         git(repo, "cat-file", "-e", f"{commit}:{rel}")
     own["modavd"] = {"repo": str(repo), "commit": commit}
+    select_unity_refresh(args, own)
     if getattr(args, "next_engine", None) and not getattr(args, "no_next_bridge", False):
         own["bridge_next"] = {
             Path(rel).name: {"size": assets["bridge"][name].stat().st_size, "sha256": sha(assets["bridge"][name])}
@@ -2426,6 +2428,8 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
     members = engine_members(archive)
     if any(rel.split("/")[0].rstrip(" .").casefold() == "bridge-next" for rel in members):
         raise ValueError("new engine ZIP: bridge-next is reserved for the manager-pinned pair")
+    if any(rel.split("/")[0].rstrip(" .").casefold() == "unity-refresh" for rel in members):
+        raise ValueError("new engine ZIP: unity-refresh is reserved for the source-pinned plugin")
     marker_name = members.get(ENGINE_MARKER.casefold())
     if not marker_name:
         raise ValueError(f"new engine ZIP: no {ENGINE_MARKER} marker")
@@ -3497,6 +3501,147 @@ def check_bundled_bridge(tree, own):
             raise ValueError(f"{folder}: missing Next bridge notices")
 
 
+
+# Optional standalone Unity native developer plugin, separate from the arm64 execution bridge.
+UNITY_REFRESH_DIR = f"sdk/emulator/{ENGINE_NEXT}/unity-refresh"
+UNITY_REFRESH_FILES = {"x86_64/libmodavd_unity_refresh.modavdunity.so": 62,
+                       "arm64-v8a/libmodavd_unity_refresh.modavdunity.so": 183}
+UNITY_REFRESH_SOURCES = "guest/unity-refresh"
+UNITY_REFRESH_SUMS = UNITY_REFRESH_SOURCES + "/payload.SHA256SUMS.txt"
+UNITY_REFRESH_PUBLIC_LIST = "public.libraries-modavdunity.txt"
+UNITY_REFRESH_PUBLIC_BYTES = b"libmodavd_unity_refresh.modavdunity.so\n"
+UNITY_REFRESH_LICENSE_SHA256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+
+def unity_refresh_pins(own):
+    source = own["modavd"]
+    sums = parse_sums(git(source["repo"], "show", f"{source['commit']}:{UNITY_REFRESH_SUMS}"), UNITY_REFRESH_SUMS)
+    if set(sums) != set(UNITY_REFRESH_FILES):
+        raise ValueError("Unity refresh: expected exactly the x86_64 and arm64-v8a library pins")
+    return sums
+
+
+def unity_refresh_layout(path, *, packaged=False):
+    no_links(path)
+    expected = {"x86_64", "arm64-v8a"} | ({UNITY_REFRESH_PUBLIC_LIST} if packaged else set())
+    if (not path.is_dir() or {p.name for p in path.iterdir()} != expected or
+            any(not (path / abi).is_dir() or {p.name for p in (path / abi).iterdir()} != {"libmodavd_unity_refresh.modavdunity.so"}
+                for abi in ("x86_64", "arm64-v8a"))):
+        raise ValueError("Unity refresh: expected exactly the two ABI library files")
+
+
+def unity_refresh_file(path, name, digest):
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"Unity refresh: missing or linked library {name}")
+    with path.open("rb") as f:
+        header = f.read(64)
+    # ELF64 little-endian shared object, matching the declared Android architecture.
+    if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01" or
+            struct.unpack_from("<HHI", header, 16) != (3, UNITY_REFRESH_FILES[name], 1)):
+        raise ValueError(f"Unity refresh: incorrect ELF ABI/type: {name}")
+    size = path.stat().st_size
+    if sha(path) != digest:
+        raise ValueError(f"Unity refresh: wrong source-pinned SHA-256: {name}")
+    return {"size": size, "sha256": digest}
+
+
+def unity_refresh_public_list(own):
+    source = own["modavd"]
+    data = run("git", "-C", source["repo"], "--no-optional-locks", "cat-file", "blob",
+               f"{source['commit']}:{UNITY_REFRESH_SOURCES}/{UNITY_REFRESH_PUBLIC_LIST}")
+    if data != UNITY_REFRESH_PUBLIC_BYTES:
+        raise ValueError("Unity refresh: invalid source-pinned public library list")
+    license_bytes = run("git", "-C", source["repo"], "--no-optional-locks", "cat-file", "blob",
+                        f"{source['commit']}:{UNITY_REFRESH_SOURCES}/LICENSE")
+    if hashlib.sha256(license_bytes.replace(b"\r\n", b"\n")).hexdigest() != UNITY_REFRESH_LICENSE_SHA256:
+        raise ValueError("Unity refresh: incorrect source Apache-2.0 license text")
+    return data, {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def select_unity_refresh(args, own):
+    value = getattr(args, "unity_refresh_dir", None)
+    if not value:
+        return
+    if not getattr(args, "next_engine", None):
+        raise ValueError("--unity-refresh-dir requires --next-engine")
+    path = Path(value)
+    if getattr(args, "output", None) and inside(path, [args.output]):
+        raise ValueError("Unity refresh: input must not be inside release output")
+    unity_refresh_layout(path)
+    pins = unity_refresh_pins(own)
+    profile = {name: unity_refresh_file(path / name, name, digest) for name, digest in pins.items()}
+    _, profile[UNITY_REFRESH_PUBLIC_LIST] = unity_refresh_public_list(own)
+    own["unity_refresh"] = profile
+
+
+def stage_unity_refresh(args, dest, own):
+    profile = own.get("unity_refresh")
+    if not profile:
+        return
+    # The input is not trusted to stay unchanged between preflight and assembly.
+    source = Path(args.unity_refresh_dir)
+    target = dest / UNITY_REFRESH_DIR
+    no_links(target)
+    if target.exists():
+        raise ValueError("Unity refresh: occupied destination")
+    unity_refresh_layout(source)
+    pins = unity_refresh_pins(own)
+    if set(profile) != set(pins) | {UNITY_REFRESH_PUBLIC_LIST}:
+        raise ValueError("Unity refresh: snapshot has unexpected payload files")
+    public_bytes, public_record = unity_refresh_public_list(own)
+    if public_record != profile[UNITY_REFRESH_PUBLIC_LIST]:
+        raise ValueError("Unity refresh: public library list differs from snapshot")
+    if not target.parent.is_dir():
+        raise ValueError("Unity refresh: Next engine must be staged first")
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        staged = Path(tmp) / "payload"
+        for name, digest in pins.items():
+            if unity_refresh_file(source / name, name, digest) != profile[name]:
+                raise ValueError("Unity refresh: source differs from snapshot")
+            copy(source / name, staged / name)
+            if unity_refresh_file(staged / name, name, digest) != profile[name]:
+                raise ValueError("Unity refresh: staged file differs from snapshot")
+        (staged / UNITY_REFRESH_PUBLIC_LIST).write_bytes(public_bytes)
+        staged.rename(target)
+
+
+def unity_refresh_notices(own):
+    commit = own["modavd"]["commit"]
+    return tuple((HERE / f"config/notice-unity-refresh.{ext}").read_text(encoding="utf-8")
+                 .replace("{{MODAVD_COMMIT}}", commit) for ext in ("txt", "csv"))
+
+
+def check_bundled_unity_refresh(tree, own):
+    path = tree / UNITY_REFRESH_DIR
+    profile = own.get("unity_refresh")
+    if not profile:
+        if path.exists() or path.is_symlink():
+            raise ValueError("Unity refresh: undeclared package files")
+        return
+    unity_refresh_layout(path, packaged=True)
+    pins = unity_refresh_pins(own)
+    if set(profile) != set(pins) | {UNITY_REFRESH_PUBLIC_LIST}:
+        raise ValueError("Unity refresh: snapshot has unexpected payload files")
+    public_bytes, public_record = unity_refresh_public_list(own)
+    if ((path / UNITY_REFRESH_PUBLIC_LIST).read_bytes() != public_bytes or
+            profile[UNITY_REFRESH_PUBLIC_LIST] != public_record):
+        raise ValueError("Unity refresh: public library list differs from snapshot")
+    for name, digest in pins.items():
+        if unity_refresh_file(path / name, name, digest) != profile[name]:
+            raise ValueError("Unity refresh: package differs from snapshot")
+    license_path = tree / "LICENSES/Apache-2.0.txt"
+    if (not license_path.is_file() or license_path.is_symlink() or
+            hashlib.sha256(license_path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != UNITY_REFRESH_LICENSE_SHA256):
+        raise ValueError("Unity refresh: missing or modified Apache-2.0 license text")
+    txt, table = unity_refresh_notices(own)
+    rows = list(csv.reader(io.StringIO(table)))[1:]
+    for folder in ("LICENSES", "sdk/emulator"):
+        notice = (tree / folder / "NOTICE.txt").read_text(encoding="utf-8-sig")
+        csv_rows = list(csv.reader(io.StringIO((tree / folder / "NOTICE.csv").read_text(encoding="utf-8-sig"))))
+        if txt.rstrip() not in notice or not all(row in csv_rows for row in rows):
+            raise ValueError(f"{folder}: missing Unity refresh notices")
+
+
 def check_bundled_ksu(tree, own):
     manager = own["manager"]
     profile = next_ksu_profile(manager["repo"], manager["commit"])
@@ -3594,6 +3739,7 @@ def assemble(args):
                       next(iter(assets["community_nuxtui"].values())),
                       next(iter(assets["community_flutter"].values())))
     stage_component_files(args, own, dest, assets)
+    stage_unity_refresh(args, dest, own)
     (dest / "LICENSES").mkdir(exist_ok=True)
     profile = own.get("kernelsu_next")
     if profile:
@@ -3609,7 +3755,8 @@ def assemble(args):
         content = content.replace("mas-30", pkg_build_id(number)).replace("mas30", args.build)
         text.write_text(content, encoding="utf-8")
     extend_texts(dest, own["manager"]["go"], community=own.get("community"), kernelsu=profile,
-                 flutter=own.get("community_flutter"), bridge=own.get("bridge_next"), bridge_source=own["bridge"])
+                 flutter=own.get("community_flutter"), bridge=own.get("bridge_next"), bridge_source=own["bridge"],
+                 unity_refresh=own if own.get("unity_refresh") else None)
     if profile:
         check_bundled_ksu(dest, own)
     if window_input:
@@ -3620,6 +3767,7 @@ def assemble(args):
     for name0 in ["NOTICE.txt", "NOTICE.csv"]:
         copy(dest / "LICENSES" / name0, dest / "sdk/emulator" / name0)
     check_bundled_bridge(dest, own)
+    check_bundled_unity_refresh(dest, own)
     data["components"] = component_manifest(dest, own, records, next_only=next_only)
     resolution = getattr(args, "resolved_components", None)
     if not resolution and getattr(args, "components_dir", None):
@@ -3870,7 +4018,7 @@ def next_distribution_notices(dest):
     return "\n".join(txt) + "\n", rows
 
 
-def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=None, *, bridge_source):
+def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=None, *, bridge_source, unity_refresh=None):
     """Bring the P3-reviewed NOTICE.txt / NOTICE.csv up to what this package ships: ICON_NOTICE_EDITS
     (and the icon entry's name and note in NOTICE.csv), SCRIPT_NOTICE_EDITS (and SCRIPT_CSV_LICENSE), NOTICE_GONE_FILES out of their entries, NOTICE_MORE_FILES into entries already there, config/notice-additions.* at the end of Part 2
     (`go`: the Go version the manager was built with), and after them config/notice-community-manager.* when the
@@ -3917,6 +4065,9 @@ def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=N
     if bridge:
         bridge_txt, bridge_csv = bridge_notices(bridge_source)
         additions += bridge_txt.rstrip("\n") + "\n\n"
+    if unity_refresh:
+        unity_txt, unity_csv = unity_refresh_notices(unity_refresh)
+        additions += unity_txt.rstrip("\n") + "\n\n"
     next_txt, next_rows = next_distribution_notices(dest)
     path.write_text(text[:part3[0].start()] + additions + next_txt + text[part3[0].start():], encoding="utf-8")
 
@@ -3974,6 +4125,11 @@ def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=N
         if more[0] != rows[0]:
             raise ValueError("config/notice-bridge-next.csv: header differs from NOTICE.csv")
         added += more[1:]
+    if unity_refresh:
+        more = list(csv.reader(io.StringIO(unity_csv)))
+        if more[0] != rows[0]:
+            raise ValueError("config/notice-unity-refresh.csv: header differs from NOTICE.csv")
+        added += more[1:]
     path.write_text(render_csv(rows + added[1:] + next_rows), encoding="utf-8")
 
 
@@ -3994,7 +4150,7 @@ def check_notice_coverage(dest):
             continue
         if rel.startswith("sdk/"):
             sub = rel.removeprefix("sdk/emulator/")
-            if sub.startswith(("resources/modavd/", f"{ENGINE_NEXT}/kernelsu/", f"{ENGINE_NEXT}/bridge-next/", "window/")) and sub not in named_sdk:
+            if sub.startswith(("resources/modavd/", f"{ENGINE_NEXT}/kernelsu/", f"{ENGINE_NEXT}/bridge-next/", f"{ENGINE_NEXT}/unity-refresh/", "window/")) and sub not in named_sdk:
                 missing.append(rel)
         elif rel not in named:
             missing.append(rel)
@@ -4069,6 +4225,7 @@ def verify_zip(args):
     if data.get("engine_next") or (tree / "sdk/emulator" / ENGINE_NEXT).exists():
         check_bundled_ksu(tree, data["own"])
     check_bundled_bridge(tree, data.get("own") or {})
+    check_bundled_unity_refresh(tree, data.get("own") or {})
     expected = map_files(tree)
     flutter = (data.get("own") or {}).get("community_flutter")
     roots = {n.lower() for n in FLUTTER_INPUTS}
@@ -5134,6 +5291,8 @@ def next_only_sources(out, dest, data, args):
         text += ksu_sources_text(profile)
     if own.get("bridge_next"):
         text += "\nNext arm64 bridge: ModAVDBridge/bridge in modavd-src.tar.xz; build both libraries with -Next.\n"
+    if own.get("unity_refresh"):
+        text += "\nOptional Unity refresh developer plugin: ModAVD/guest/unity-refresh in modavd-src.tar.xz; not automatically loaded.\n"
     if flutter := own.get("community_flutter"):
         text += (f"\nCommunity manager (unofficial): {flutter['repo']} {flutter['tag']} (AGPL-3.0-or-later); "
                  f"source: https://github.com/{flutter['repo']}/tree/{flutter['tag']}.\n"
@@ -5250,6 +5409,8 @@ def sources(args):
             section += ksu_sources_text(profile)
         if data.get("own", {}).get("bridge_next"):
             section += "\nNext arm64 bridge: ModAVDBridge/bridge in modavd-src.tar.xz; build both libraries with -Next.\n"
+        if data.get("own", {}).get("unity_refresh"):
+            section += "\nOptional Unity refresh developer plugin: ModAVD/guest/unity-refresh in modavd-src.tar.xz; not automatically loaded.\n"
         sources_txt.write_text(base_text.rstrip("\n") + "\n" + section, encoding="utf-8")
     if window:
         present = {a["file"]: a["sha256"] for a in summary}
@@ -5344,6 +5505,9 @@ def own_sources(out, dest, own):
             parts.append((folder, part["source_checkout"], part["source_commit"], []))
     if (next_module := own.get("kernelsu_next_module")) and next_module["commit"] != own["kernelsu"]["commit"]:
         parts.append(("ModAVDKernelSU-NextModule", next_module["repo"], next_module["commit"], []))
+    if own.get("unity_refresh"):
+        source = own["modavd"]
+        parts.append(("ModAVD", source["repo"], source["commit"], [UNITY_REFRESH_SOURCES]))
     work = out / "work/modavd-src"
     work.mkdir(parents=True, exist_ok=True)
     for folder, path, commit, paths in parts:
@@ -5356,6 +5520,9 @@ def own_sources(out, dest, own):
             repo, rev = ((own["modavd"]["repo"], own["modavd"]["commit"]) if entry == "LICENSE"
                          else (REPO, tools_commit))
             blob = run("git", "-C", repo, "--no-optional-locks", "cat-file", "blob", f"{rev}:{path}")
+            if entry == "NOTICE" and own.get("unity_refresh"):
+                blob += (b"\nModAVD/guest/unity-refresh: optional native developer plugin licensed under Apache-2.0; "
+                         b"see ModAVD/guest/unity-refresh/LICENSE.\n")
             if entry == "LICENSE" and hashlib.sha256(blob).hexdigest() != AGPL_SHA256:
                 raise ValueError(f"{path} at {rev[:12]} is not the AGPL-3.0 full text with LF line endings")
             info = tarfile.TarInfo("modavd-src/" + entry)
@@ -5977,7 +6144,7 @@ def main():
                                             "next-only-incoming-plan", "fetch-components", "resolve-components"])
     for name in ("history", "components-dir", "component-cache", "resolved-components", "build", "sdk", "snapshot", "baseline", "package", "output",
                  "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache", "next-engine",
-                 "next-engine-manifest", "kernelsu-next-dir", "window-archive", "window-manifest", "window-source",
+                 "next-engine-manifest", "kernelsu-next-dir", "unity-refresh-dir", "window-archive", "window-manifest", "window-source",
                  "window-reuse-package",
                  "next-shared-runtime", "next-shared-sources", "min-automas", "min-updater", "base-snapshot",
                  "fishtank", "compare"):
