@@ -1,0 +1,1136 @@
+From e75f9ef76ab2fb59fc003668f213a0c9f75ebab8 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:29:50 +0800
+Subject: [PATCH] Windows: opt-in AMD FSR host frame generation
+
+---
+ .../modules/aemu-ui-qt/CMakeLists.txt         |  43 +++
+ .../android/skin/qt/emulator-qt-window.cpp    |  84 ++++-
+ .../src/android/skin/qt/emulator-qt-window.h  |   6 +
+ .../skin/qt/fsr_display_plane_provider.cpp    | 234 +++++++++++++
+ .../skin/qt/fsr_display_plane_provider.h      |  28 ++
+ .../android/skin/qt/host-frame-generation.cpp | 324 ++++++++++++++++++
+ .../android/skin/qt/host-frame-generation.h   |  86 +++++
+ .../skin/qt/host-frame-interpolator.cpp       |  99 ++++++
+ .../android/skin/qt/host-frame-interpolator.h |  23 ++
+ .../android/skin/qt/latest-frame-mailbox.h    |  57 +++
+ 10 files changed, 976 insertions(+), 8 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr_display_plane_provider.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr_display_plane_provider.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/latest-frame-mailbox.h
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+index 6aad365..341f1e1 100644
+--- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+@@ -208,3 +208,46 @@ android_add_test(
+   DEPS gmock_main ui-frame-scaler webrtc-yuv)
+ 
+ target_include_directories(ui-frame-scaler_unittest PRIVATE src test)
++
++# Optional AMD FSR host presentation for Windows.
++if(WIN32)
++  target_sources(aemu-ui-qt PRIVATE
++    src/android/skin/qt/host-frame-generation.cpp
++    src/android/skin/qt/host-frame-generation.h
++    src/android/skin/qt/latest-frame-mailbox.h
++    src/android/skin/qt/host-frame-interpolator.cpp
++    src/android/skin/qt/host-frame-interpolator.h)
++endif()
++# Optional official AMD FSR frame-generation runtime. Source includes headers
++# from the explicitly supplied public SDK, never vendors DLLs or guesses a version.
++if(WIN32)
++  set(MODAVD_HOST_FRAMEGEN_FSR_SDK_ROOT "" CACHE PATH
++      "AMD FSR SDK 2.4.0 root or Kits/FidelityFX directory (optional)")
++  if(MODAVD_HOST_FRAMEGEN_FSR_SDK_ROOT)
++    set(_modavd_fsr_kit "${MODAVD_HOST_FRAMEGEN_FSR_SDK_ROOT}")
++    if(EXISTS "${_modavd_fsr_kit}/Kits/FidelityFX/api/include/ffx_api.h")
++      set(_modavd_fsr_kit "${_modavd_fsr_kit}/Kits/FidelityFX")
++    endif()
++    if(EXISTS "${_modavd_fsr_kit}/api/include/ffx_api.h" AND
++       EXISTS "${_modavd_fsr_kit}/api/include/dx12/ffx_api_dx12.h" AND
++       EXISTS "${_modavd_fsr_kit}/framegeneration/include/ffx_framegeneration.h")
++      target_sources(aemu-ui-qt PRIVATE
++        src/android/skin/qt/fsr_display_plane_provider.cpp
++        src/android/skin/qt/fsr_display_plane_provider.h)
++      target_include_directories(aemu-ui-qt PRIVATE
++        "${_modavd_fsr_kit}/api/include"
++        "${_modavd_fsr_kit}/framegeneration/include")
++      target_compile_definitions(aemu-ui-qt PRIVATE MODAVD_HOST_FRAMEGEN_FSR=1)
++      android_license(TARGET d3d12 LIBNAME None SPDX None LICENSE None LOCAL None)
++      android_license(TARGET dxgi LIBNAME None SPDX None LICENSE None LOCAL None)
++      target_link_libraries(aemu-ui-qt PRIVATE d3d12 dxgi)
++      if(MSVC)
++        # Provider catches failures internally. Only this TU uses C++ exceptions.
++        set_source_files_properties(src/android/skin/qt/fsr_display_plane_provider.cpp
++            PROPERTIES COMPILE_OPTIONS "/EHsc;/U_HAS_EXCEPTIONS;/U_NO_EXCEPTIONS")
++      endif()
++    else()
++      message(WARNING "Host FSR: SDK 2.4.0 headers not found; FSR request will pass originals")
++    endif()
++  endif()
++endif()
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 37a0d97..276edec 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -1305,6 +1305,9 @@ EmulatorQtWindow::~EmulatorQtWindow() {
+     if (mStreamer) {
+         mStreamer.reset();
+     }
++#ifdef _WIN32
++    mHostFrameGen.reset();
++#endif
+     if (mHostIme) {
+         mHostIme->unsubscribe();
+         mHostIme.reset();
+@@ -2250,6 +2253,9 @@ void EmulatorQtWindow::paintEvent(QPaintEvent*) {
+         const QSize pixelSize(qRound(r.width() * dpr), qRound(r.height() * dpr));
+         const QImage& guestScreen = mGuestScreen.scaledTo(pixelSize, dpr);
+         painter.drawImage(r.topLeft(), guestScreen);
++#ifdef _WIN32
++        if (mHostFrameGen) mHostFrameGen->notePaint(guestScreen, windowsBootCoverActive(mContainer.internalWinId()));
++#endif
+         if (mScreenMaskChanged) {
+             updateScreenMask();
+         }
+@@ -2268,22 +2274,66 @@ void EmulatorQtWindow::raise() {
+ }
+ 
+ void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
++#ifdef _WIN32
++    if (mHostFrameGen) mHostFrameGen->resetStream();
++#endif
+     mSharedMemoryRenderer.reset(renderer);
+     if (mSharedMemoryRenderer) {
+-        // Connect the signal from the renderer to our slot.
+-        // Qt will handle the cross-thread invocation automatically.
+-        connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
+-                this, &EmulatorQtWindow::slot_updateGuestScreen);
++        // QA takes the owned snapshot directly on the producer thread.
++#ifdef _WIN32
++        if (mHostFrameGen) {
++            connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
++                    mHostFrameGen.get(),
++                    &android::skin::HostFrameGeneration::enqueueBorrowedFrame,
++                    Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
++        } else
++#endif
++        {
++            connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
++                    this, &EmulatorQtWindow::slot_updateGuestScreen);
++        }
+     }
+ }
+ 
+ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                                           StreamTransport transport_type) {
++#ifdef _WIN32
++    if (android::skin::HostFrameGeneration::requested()) {
++        // Stop and join the old screenshot producer before replacing its receiver.
++        if (mStreamer) mStreamer.reset();
++        mHostFrameGen.reset();
++        mHostFrameGen = std::make_unique<android::skin::HostFrameGeneration>(
++            [this](const QImage& image, bool) {
++                mGuestScreen.setFrame(image);
++                if (isVisible() && !window()->isMinimized() &&
++                    qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_SYNC_PAINT") != 0)
++                    repaint(); // QA only: avoid QWidget::update coalescing.
++                else
++                    update();
++            },
++            [this] { return isVisible() && !window()->isMinimized(); },
++            [this]() -> qint64 {
++                const auto* handle=window()->windowHandle();
++                const auto* screen=handle?handle->screen():nullptr;
++                const double hz=screen?screen->refreshRate():0.0;
++                return std::isfinite(hz)&&hz>1.0?qint64(1e9/hz):0;
++            });
++    }
++#endif
+     using android::emulation::control::Image;
+     using android::emulation::control::ImageFormat;
+ 
+-    connect(this, &EmulatorQtWindow::frameReady, this,
+-            &EmulatorQtWindow::slot_updateGuestScreen);
++#ifdef _WIN32
++    if (mHostFrameGen) {
++        connect(this, &EmulatorQtWindow::frameReady, mHostFrameGen.get(),
++                &android::skin::HostFrameGeneration::enqueueOwnedFrame,
++                Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
++    } else
++#endif
++    {
++        connect(this, &EmulatorQtWindow::frameReady, this,
++                &EmulatorQtWindow::slot_updateGuestScreen);
++    }
+ 
+     if (transport_type == StreamTransport::MMAP) {
+         const auto* hw = getConsoleAgents()->settings->hw();
+@@ -2307,8 +2357,18 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+             return;
+         }
+ 
+-        connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
+-                this, &EmulatorQtWindow::slot_updateGuestScreen);
++#ifdef _WIN32
++        if (mHostFrameGen) {
++            connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
++                    mHostFrameGen.get(),
++                    &android::skin::HostFrameGeneration::enqueueBorrowedFrame,
++                    Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
++        } else
++#endif
++        {
++            connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
++                    this, &EmulatorQtWindow::slot_updateGuestScreen);
++        }
+     }
+ 
+     mStreamer = std::make_unique<SharedStreamEmulator>(
+@@ -2318,6 +2378,9 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                     return;
+                 }
+                 mActiveDisplayId = image->format().display();
++#ifdef _WIN32
++                if (mHostFrameGen) mHostFrameGen->notifyDisplay(static_cast<uint32_t>(image->format().display()));
++#endif
+                 if (transport_type == StreamTransport::MMAP) {
+                     mSharedMemoryRenderer->update(image->format().width(),
+                                                   image->format().height());
+@@ -2689,6 +2752,11 @@ void EmulatorQtWindow::slot_clearInstance() {
+     if (mStreamer) {
+         mStreamer.reset();
+     }
++#ifdef _WIN32
++    // The producer is joined, so pending GUI drains and GPU work cannot outlive
++    // this receiver or the Qt platform teardown.
++    mHostFrameGen.reset();
++#endif
+ #ifndef __APPLE__
+     if (mToolWindow) {
+         delete mToolWindow;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 830cb61..c033cd9 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -28,6 +28,9 @@
+ #include "android/skin/qt/emulator-container.h"
+ #include "android/skin/qt/emulator-overlay.h"
+ #include "android/skin/qt/guest-screen-image.h"
++#ifdef _WIN32
++#include "android/skin/qt/host-frame-generation.h"
++#endif
+ #include "android/skin/qt/modavd-keymap.h"
+ #include "android/skin/qt/error-dialog.h"
+ // #include "android/skin/qt/extended-pages/car-cluster-connector/car-cluster-connector.h"
+@@ -650,6 +653,9 @@ private:
+     SkinSurface* mBackingSurface;
+ 
+     GuestScreenImage mGuestScreen;
++#ifdef _WIN32
++    std::unique_ptr<android::skin::HostFrameGeneration> mHostFrameGen;
++#endif
+     QPixmap mScaledBackingImage;
+     bool mBackingBitmapChanged = true;
+ 
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr_display_plane_provider.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr_display_plane_provider.cpp
+new file mode 100644
+index 0000000..1a6c458
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr_display_plane_provider.cpp
+@@ -0,0 +1,234 @@
++// SPDX-License-Identifier: MIT
++// Copyright 2026 wess09
++// Reusable host-only FSR display-plane provider. No guest or process injection.
++#include "fsr_display_plane_provider.h"
++#include <filesystem>
++#define NOMINMAX
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <d3d12.h>
++#include <dxgi1_6.h>
++#include <wrl/client.h>
++#include "ffx_api.h"
++#include "dx12/ffx_api_dx12.h"
++#include "ffx_framegeneration.h"
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <stdexcept>
++#include <string>
++#include <vector>
++using Microsoft::WRL::ComPtr;
++namespace {
++void hr(HRESULT x,const char* n){if(FAILED(x)){std::fprintf(stderr,"%s HRESULT=0x%08lx\n",n,(unsigned long)x);throw std::runtime_error(n);}}
++void ck(ffxReturnCode_t x,const char* n){if(x!=FFX_API_RETURN_OK){std::fprintf(stderr,"%s FFX return=%u\n",n,unsigned(x));throw std::runtime_error(n);}}
++struct Ffx {
++ HMODULE dll=nullptr; ffxContext ctx=nullptr;
++ PfnFfxCreateContext create=nullptr; PfnFfxDestroyContext destroy=nullptr;
++ PfnFfxConfigure configure=nullptr; PfnFfxDispatch dispatch=nullptr; PfnFfxQuery query=nullptr;
++ template<class T> T load(const char*n){auto p=reinterpret_cast<T>(GetProcAddress(dll,n));if(!p)throw std::runtime_error(n);return p;}
++ Ffx(const std::wstring& dir){
++  const auto path=std::filesystem::path(dir)/L"amd_fidelityfx_loader_dx12.dll";
++  if(!path.is_absolute())throw std::runtime_error("FSR SDK path must be absolute");
++  dll=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
++  if(!dll)throw std::runtime_error("official AMD loader unavailable in executable directory");
++  try {create=load<PfnFfxCreateContext>("ffxCreateContext"); destroy=load<PfnFfxDestroyContext>("ffxDestroyContext");
++  configure=load<PfnFfxConfigure>("ffxConfigure"); dispatch=load<PfnFfxDispatch>("ffxDispatch");query=load<PfnFfxQuery>("ffxQuery");}
++  catch(...){FreeLibrary(dll);dll=nullptr;throw;}
++ }
++ ~Ffx(){if(ctx)destroy(&ctx,nullptr);if(dll)FreeLibrary(dll);}
++};
++struct Dx {
++ ComPtr<ID3D12Device> dev;ComPtr<ID3D12CommandQueue> queue;ComPtr<ID3D12CommandAllocator> alloc;
++ ComPtr<ID3D12GraphicsCommandList> cmd;ComPtr<ID3D12Fence> fence;HANDLE event=nullptr;UINT64 serial=0;
++ UINT W=0,H=0;
++ Dx(){
++  ComPtr<IDXGIFactory6> factory;hr(CreateDXGIFactory2(0,IID_PPV_ARGS(&factory)),"factory");
++  for(UINT i=0;;i++){ComPtr<IDXGIAdapter1> a;HRESULT r=factory->EnumAdapters1(i,&a);if(r==DXGI_ERROR_NOT_FOUND)break;hr(r,"adapter");DXGI_ADAPTER_DESC1 d{};a->GetDesc1(&d);
++   if(d.VendorId!=0x10de||(d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE))continue;
++   if(SUCCEEDED(D3D12CreateDevice(a.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&dev)))){std::printf("FSR GPU %ls\n",d.Description);break;}}
++  if(!dev)throw std::runtime_error("NVIDIA D3D12 adapter unavailable");
++  D3D12_COMMAND_QUEUE_DESC q{};q.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;hr(dev->CreateCommandQueue(&q,IID_PPV_ARGS(&queue)),"queue");
++  hr(dev->CreateCommandAllocator(q.Type,IID_PPV_ARGS(&alloc)),"allocator");
++  hr(dev->CreateCommandList(0,q.Type,alloc.Get(),nullptr,IID_PPV_ARGS(&cmd)),"command list");
++  hr(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"fence");
++  event=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!event)throw std::runtime_error("event");
++ }
++ ~Dx(){if(event)CloseHandle(event);}
++ void submit(){
++  hr(cmd->Close(),"close command list");ID3D12CommandList* ls[]={cmd.Get()};queue->ExecuteCommandLists(1,ls);
++  hr(queue->Signal(fence.Get(),++serial),"signal");hr(fence->SetEventOnCompletion(serial,event),"fence wait");
++  if(WaitForSingleObject(event,30000)!=WAIT_OBJECT_0)throw std::runtime_error("GPU completion timeout");
++  hr(alloc->Reset(),"reset allocator");hr(cmd->Reset(alloc.Get(),nullptr),"reset list");
++ }
++ ComPtr<ID3D12Resource> buffer(UINT64 n,D3D12_HEAP_TYPE type,D3D12_RESOURCE_STATES state){
++  D3D12_HEAP_PROPERTIES heap{};heap.Type=type;heap.CreationNodeMask=heap.VisibleNodeMask=1;
++  D3D12_RESOURCE_DESC d{};d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;d.Width=n;d.Height=1;d.DepthOrArraySize=1;d.MipLevels=1;d.SampleDesc.Count=1;d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++  ComPtr<ID3D12Resource> r;hr(dev->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,state,nullptr,IID_PPV_ARGS(&r)),"buffer");return r;
++ }
++ ComPtr<ID3D12Resource> image(DXGI_FORMAT fmt,D3D12_RESOURCE_FLAGS flags,D3D12_RESOURCE_STATES state){
++  D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
++  D3D12_RESOURCE_DESC d{};d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=W;d.Height=H;d.DepthOrArraySize=1;d.MipLevels=1;d.SampleDesc.Count=1;d.Format=fmt;d.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;d.Flags=flags;
++  ComPtr<ID3D12Resource> r;hr(dev->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,state,nullptr,IID_PPV_ARGS(&r)),"texture");return r;
++ }
++ void barrier(ID3D12Resource* r,D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after){if(before==after)return;D3D12_RESOURCE_BARRIER b{};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition.pResource=r;b.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;b.Transition.StateBefore=before;b.Transition.StateAfter=after;cmd->ResourceBarrier(1,&b);}
++ struct Transfer{ComPtr<ID3D12Resource> buf;D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};UINT64 n=0;};
++ Transfer transfer(ID3D12Resource* r,D3D12_HEAP_TYPE t){
++  Transfer x;auto d=r->GetDesc();dev->GetCopyableFootprints(&d,0,1,0,&x.fp,nullptr,nullptr,&x.n);
++  x.buf=buffer(x.n,t,t==D3D12_HEAP_TYPE_UPLOAD?D3D12_RESOURCE_STATE_GENERIC_READ:D3D12_RESOURCE_STATE_COPY_DEST);return x;
++ }
++ D3D12_TEXTURE_COPY_LOCATION location(Transfer& t){D3D12_TEXTURE_COPY_LOCATION l{};l.pResource=t.buf.Get();l.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;l.PlacedFootprint=t.fp;return l;}
++ D3D12_TEXTURE_COPY_LOCATION location(ID3D12Resource* r){D3D12_TEXTURE_COPY_LOCATION l{};l.pResource=r;l.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;return l;}
++ void upload(ID3D12Resource* r,Transfer& t,const void* bytes,UINT rowBytes,D3D12_RESOURCE_STATES prior){
++  void* p=nullptr;D3D12_RANGE noRead{0,0};hr(t.buf->Map(0,&noRead,&p),"map upload");
++  for(UINT y=0;y<H;y++)memcpy(static_cast<uint8_t*>(p)+t.fp.Offset+size_t(y)*t.fp.Footprint.RowPitch,static_cast<const uint8_t*>(bytes)+size_t(y)*rowBytes,rowBytes);t.buf->Unmap(0,nullptr);
++  barrier(r,prior,D3D12_RESOURCE_STATE_COPY_DEST);auto src=location(t),dst=location(r);cmd->CopyTextureRegion(&dst,0,0,0,&src,nullptr);barrier(r,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++ }
++ void read(ID3D12Resource* r,Transfer& t,D3D12_RESOURCE_STATES prior){
++  barrier(r,prior,D3D12_RESOURCE_STATE_COPY_SOURCE);auto src=location(r),dst=location(t);cmd->CopyTextureRegion(&dst,0,0,0,&src,nullptr);barrier(r,D3D12_RESOURCE_STATE_COPY_SOURCE,prior);
++ }
++ std::vector<uint8_t> bytes(Transfer& t,UINT rowBytes){
++  void*p=nullptr;D3D12_RANGE range{0,SIZE_T(t.n)};hr(t.buf->Map(0,&range,&p),"map readback");
++  std::vector<uint8_t> out(size_t(rowBytes)*H);for(UINT y=0;y<H;y++)memcpy(out.data()+size_t(y)*rowBytes,static_cast<uint8_t*>(p)+t.fp.Offset+size_t(y)*t.fp.Footprint.RowPitch,rowBytes);
++  D3D12_RANGE noWrite{0,0};t.buf->Unmap(0,&noWrite);return out;
++ }
++};
++} // namespace
++struct FsrDisplayPlaneProvider::Impl {
++    std::unique_ptr<Dx> dx;
++    std::unique_ptr<Ffx> api;
++    uint64_t selected=0, frameID=0;
++    std::string failure, actualVersion;
++    bool failed=false;
++    // Dimensions and same-device resources persist, context state is sequential.
++    ComPtr<ID3D12Resource> col,depth,motion,out;
++    Dx::Transfer uColor,uDepth,uMotion,read;
++    std::vector<float> dep,mv;
++    std::vector<uint8_t> lastAnchor,previous,current;
++    static constexpr auto readState=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    static constexpr auto writeState=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++    // FFX API descriptor chains must remain alive through context destruction.
++    ffxCreateBackendDX12Desc backend{};
++    ffxOverrideVersion overrideVersion{};
++    ffxCreateContextDescFrameGenerationVersion apiVersion{};
++    ffxCreateContextDescFrameGeneration create{};
++
++    ~Impl() { if(api&&api->ctx){api->destroy(&api->ctx,nullptr);api->ctx=nullptr;} }
++    bool init(const std::wstring& path){
++        dx=std::make_unique<Dx>();api=std::make_unique<Ffx>(path);
++        ffxQueryDescGetVersions v{};v.header.type=FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
++        v.createDescType=FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;v.device=dx->dev.Get();
++        uint64_t count=0;v.outputCount=&count;ck(api->query(nullptr,&v.header),"query provider count");
++        if(!count||count>64)throw std::runtime_error("invalid provider count");
++        std::vector<uint64_t> ids(count);std::vector<const char*> names(count);v.versionIds=ids.data();v.versionNames=names.data();
++        ck(api->query(nullptr,&v.header),"query providers");
++        for(size_t i=0;i<count;++i)
++            if(names[i]&&std::strcmp(names[i],"3.1.6")==0)selected=ids[i];
++        if(!selected)throw std::runtime_error("FSR 3.1.6 analytic provider unavailable");
++        return true;
++    }
++    void resize(UINT w,UINT h) {
++        if(api->ctx&&dx->W==w&&dx->H==h)return;
++        if(api->ctx){ck(api->destroy(&api->ctx,nullptr),"destroy old FG context");api->ctx=nullptr;}
++        dx->W=w;dx->H=h;frameID=0;lastAnchor.clear();
++        backend={};backend.header.type=FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;backend.device=dx->dev.Get();
++        overrideVersion={};overrideVersion.header.type=FFX_API_DESC_TYPE_OVERRIDE_VERSION;overrideVersion.header.pNext=&backend.header;overrideVersion.versionId=selected;
++        apiVersion={};apiVersion.header.type=FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;apiVersion.header.pNext=&overrideVersion.header;apiVersion.version=FFX_FRAMEGENERATION_VERSION;
++        create={};create.header.type=FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;create.header.pNext=&apiVersion.header;create.displaySize={w,h};create.maxRenderSize={w,h};create.backBufferFormat=ffxApiGetSurfaceFormatDX12(DXGI_FORMAT_R8G8B8A8_UNORM);
++        ck(api->create(&api->ctx,&create.header,nullptr),"create FG context");
++        ffxQueryGetProviderVersion actual{};actual.header.type=FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
++        ck(api->query(&api->ctx,&actual.header),"query actual FSR provider");
++        if(actual.versionId!=selected||!actual.versionName||std::strcmp(actual.versionName,"3.1.6"))
++            throw std::runtime_error("wrong FSR context provider");
++        actualVersion=actual.versionName;
++        col=dx->image(DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_FLAG_NONE,readState);
++        depth=dx->image(DXGI_FORMAT_R32_FLOAT,D3D12_RESOURCE_FLAG_NONE,readState);
++        motion=dx->image(DXGI_FORMAT_R32G32_FLOAT,D3D12_RESOURCE_FLAG_NONE,readState);
++        out=dx->image(DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,writeState);
++        uColor=dx->transfer(col.Get(),D3D12_HEAP_TYPE_UPLOAD);
++        uDepth=dx->transfer(depth.Get(),D3D12_HEAP_TYPE_UPLOAD);
++        uMotion=dx->transfer(motion.Get(),D3D12_HEAP_TYPE_UPLOAD);
++        read=dx->transfer(out.Get(),D3D12_HEAP_TYPE_READBACK);
++        dep.assign(size_t(w)*h,.5f);mv.assign(size_t(w)*h*2,0.f);
++        // Upload actual static 2D display-plane geometry once per extent. Pixel
++        // motion is estimated internally by official FSR optical flow, not fake game MVs.
++        dx->upload(depth.Get(),uDepth,dep.data(),w*4,readState);
++        dx->upload(motion.Get(),uMotion,mv.data(),w*8,readState);
++        dx->submit();
++    }
++    void dispatch(const std::vector<uint8_t>& source,bool reset,float frameTimeMs,std::vector<uint8_t>* result){
++        const UINT w=dx->W,h=dx->H;
++        dx->upload(col.Get(),uColor,source.data(),w*4,readState);
++        ffxConfigureDescFrameGeneration config{};config.header.type=FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
++        config.frameGenerationEnabled=true;config.flags=FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY;
++        config.generationRect={0,0,int(w),int(h)};config.frameID=frameID;
++        ck(api->configure(&api->ctx,&config.header),"configure FG");
++        ffxDispatchDescFrameGenerationPrepareV2 prep{};prep.header.type=FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
++        prep.frameID=frameID;prep.flags=config.flags;prep.commandList=dx->cmd.Get();prep.renderSize={w,h};
++        prep.motionVectorScale={1,1};prep.frameTimeDelta=frameTimeMs;prep.reset=reset;
++        prep.cameraNear=.1f;prep.cameraFar=100.f;prep.cameraFovAngleVertical=1.0472f;prep.viewSpaceToMetersFactor=1.f;
++        prep.cameraUp[1]=1.f;prep.cameraRight[0]=1.f;prep.cameraForward[2]=1.f;
++        prep.depth=ffxApiGetResourceDX12(depth.Get());prep.motionVectors=ffxApiGetResourceDX12(motion.Get());
++        ck(api->dispatch(&api->ctx,&prep.header),"prepare FG");
++        ffxDispatchDescFrameGeneration fg{};fg.header.type=FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;fg.commandList=dx->cmd.Get();
++        fg.presentColor=ffxApiGetResourceDX12(col.Get());fg.outputs[0]=ffxApiGetResourceDX12(out.Get(),FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
++        fg.numGeneratedFrames=1;fg.reset=reset;fg.backbufferTransferFunction=FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
++        fg.minMaxLuminance[0]=0;fg.minMaxLuminance[1]=1000;fg.generationRect=config.generationRect;fg.frameID=frameID;
++        ck(api->dispatch(&api->ctx,&fg.header),"dispatch FG");
++        if(result)dx->read(out.Get(),read,writeState);
++        dx->submit();++frameID;
++        if(result)*result=dx->bytes(read,w*4);
++        lastAnchor=source;
++    }
++    static void snapshot(std::vector<uint8_t>& target,const uint8_t* ptr,size_t stride,UINT w,UINT h){
++        target.resize(size_t(w)*h*4);for(UINT y=0;y<h;++y)
++            std::memcpy(target.data()+size_t(y)*w*4,ptr+size_t(y)*stride,size_t(w)*4);
++    }
++    static bool sameRgb(const std::vector<uint8_t>& a,const std::vector<uint8_t>& b){
++        if(a.size()!=b.size())return false;
++        for(size_t i=0;i<a.size();i+=4)if(a[i]!=b[i]||a[i+1]!=b[i+1]||a[i+2]!=b[i+2])return false;
++        return true;
++    }
++    static bool clearCut(const std::vector<uint8_t>& a,const std::vector<uint8_t>& b,int w,int h){
++        // Conservative cheap rejection for near-global large color discontinuity.
++        // Official SDK scene-change logic also runs. This is not a complete detector.
++        unsigned large=0,n=0;uint64_t sum=0;
++        for(int y=0;y<h;y+=std::max(1,h/18))for(int x=0;x<w;x+=std::max(1,w/32)){
++            size_t i=(size_t(y)*w+x)*4;
++            unsigned d=0;for(unsigned c=0;c<3;c++)d+=unsigned(std::abs(int(a[i+c])-int(b[i+c])));
++            sum+=d;large+=d>3*64;++n;
++        }
++        return n&&uint64_t(large)*100>uint64_t(n)*85&&sum>uint64_t(n)*3*96;
++    }
++    bool make(const uint8_t* a,const uint8_t* b,int w,int h,size_t sa,size_t sb,bool cut,float frameTimeMs,std::vector<uint8_t>& result){
++        if(failed||!api||!dx)return false;
++        if(!std::isfinite(frameTimeMs)||frameTimeMs<5.f||frameTimeMs>100.f)return false;
++        if(!a||!b||w<64||h<64||w>4096||h>4096||sa<size_t(w)*4||sb<size_t(w)*4||
++           sa>SIZE_MAX/size_t(h)||sb>SIZE_MAX/size_t(h))return false;
++        resize(UINT(w),UINT(h));snapshot(previous,a,sa,w,h);snapshot(current,b,sb,w,h);
++        if(clearCut(previous,current,w,h)||sameRgb(previous,current)){
++            // New content epoch: never interpolate across a clear cut or duplicate.
++            if(lastAnchor!=current||cut){dispatch(current,true,frameTimeMs,nullptr);}
++            return false;
++        }
++        if(cut||lastAnchor!=previous)dispatch(previous,true,frameTimeMs,nullptr);
++        dispatch(current,false,frameTimeMs,&result);
++        if(sameRgb(result,previous)||sameRgb(result,current)){result.clear();return false;}
++        return true;
++    }
++};
++FsrDisplayPlaneProvider::FsrDisplayPlaneProvider():p(std::make_unique<Impl>()) {}
++FsrDisplayPlaneProvider::~FsrDisplayPlaneProvider()=default;
++bool FsrDisplayPlaneProvider::initialize(const std::wstring& d){
++    if(p->api||p->failed)return false;
++    try{return p->init(d);}catch(const std::exception& e){p->failure=e.what();p->failed=true;return false;}
++}
++bool FsrDisplayPlaneProvider::generate(const uint8_t* a,const uint8_t* b,int w,int h,
++                                      size_t sa,size_t sb,bool cut,float frameTimeMs,std::vector<uint8_t>& output){
++    output.clear();try{return p->make(a,b,w,h,sa,sb,cut,frameTimeMs,output);}catch(const std::exception& e){p->failure=e.what();p->failed=true;output.clear();return false;}
++}
++const std::string& FsrDisplayPlaneProvider::error()const{return p->failure;}
++const std::string& FsrDisplayPlaneProvider::version()const{return p->actualVersion;}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr_display_plane_provider.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr_display_plane_provider.h
+new file mode 100644
+index 0000000..2ff23dc
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr_display_plane_provider.h
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: MIT
++// Copyright 2026 wess09
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++// Host-only experimental FSR 3.1.6 on an owned flat display plane.
++// Single caller thread. No Android/game process access or swapchain patching.
++class FsrDisplayPlaneProvider {
++public:
++    FsrDisplayPlaneProvider();
++    ~FsrDisplayPlaneProvider();
++    FsrDisplayPlaneProvider(const FsrDisplayPlaneProvider&)=delete;
++    FsrDisplayPlaneProvider& operator=(const FsrDisplayPlaneProvider&)=delete;
++    bool initialize(const std::wstring& sdkDirectory);
++    // discontinuity resets SDK history and primes previous; a clear cut between
++    // the pair itself is separately rejected.
++    bool generate(const uint8_t* previousRGBA,const uint8_t* currentRGBA,
++                  int width,int height,size_t stridePrev,size_t strideCurrent,
++                  bool discontinuity,float frameTimeMs,std::vector<uint8_t>& outputRGBA);
++    const std::string& error() const;
++    const std::string& version() const;
++private:
++    struct Impl;
++    std::unique_ptr<Impl> p;
++};
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+new file mode 100644
+index 0000000..041a068
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.cpp
+@@ -0,0 +1,324 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2026 wess09
++#include "android/skin/qt/host-frame-generation.h"
++#include "android/skin/qt/host-frame-interpolator.h"
++
++#include <QDebug>
++#include <QMetaObject>
++#include <QtGlobal>
++#include <algorithm>
++#include <utility>
++
++namespace android::skin {
++namespace {
++constexpr qint64 ms = 1000000;
++int delayMs(qint64 ns) { return static_cast<int>(std::max<qint64>(1,(ns+ms-1)/ms)); }
++}
++bool HostFrameGeneration::requested() {
++    // Only the explicit FSR host presentation mode opts in; otherwise unchanged.
++    #ifdef MODAVD_HOST_FRAMEGEN_FSR
++    return qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION") == 1 &&
++           qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_FSR") == 1;
++#else
++    return false;
++#endif
++}
++
++HostFrameGeneration::HostFrameGeneration(Present present, Visible visible, DisplayInterval displayInterval)
++    : mPresent(std::move(present)), mVisible(std::move(visible)), mDisplayInterval(std::move(displayInterval)) {
++    mClock.start();
++    mTraceFrames=qEnvironmentVariableIntValue("MODAVD_HOST_FRAME_GENERATION_TRACE_FRAMES")==1;
++    mDeadline.setSingleShot(true);
++    mMiddleTimer.setSingleShot(true);
++    mRealTimer.setSingleShot(true);
++    mDeadline.setTimerType(Qt::PreciseTimer);
++    mMiddleTimer.setTimerType(Qt::PreciseTimer);
++    mRealTimer.setTimerType(Qt::PreciseTimer);
++    connect(&mDeadline, &QTimer::timeout, this, [this] { ++mDeadlineTimeout; flush(); });
++    connect(&mMiddleTimer, &QTimer::timeout, this, [this] { publishMiddle(); });
++    connect(&mRealTimer, &QTimer::timeout, this, [this] { flush(); });
++    mWorker = std::thread([this] { workerLoop(); });
++}
++HostFrameGeneration::~HostFrameGeneration() {
++    // Caller has stopped and joined the screenshot producer before destruction.
++    mInput.close();
++    mDeadline.stop(); mMiddleTimer.stop(); mRealTimer.stop();
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mStopping = true;
++        mJob.reset();
++    }
++    mCv.notify_one();
++    if (mWorker.joinable()) mWorker.join();
++}
++void HostFrameGeneration::notifyDisplay(uint32_t display) {
++    // A same-sized different Android display is not continuous source motion.
++    if (mDisplayId.exchange(display)!=display) mInputEpoch.fetch_add(1);
++}
++void HostFrameGeneration::resetStream() {
++    mDisplayId.store(std::numeric_limits<uint32_t>::max());
++    mGuiEpoch=mInputEpoch.fetch_add(1)+1;
++    discardHistory();
++}
++void HostFrameGeneration::enqueueOwnedFrame(const QImage& frame) {
++    // Already-owned immutable decoder output; retain its shared storage.
++    const auto stamp=mClock.nsecsElapsed();
++    const auto epoch=mInputEpoch.load();
++    enqueue(frame,stamp,epoch,mTraceFrames?sample(frame):FrameSample{});
++}
++void HostFrameGeneration::enqueueBorrowedFrame(const QImage& frame) {
++    // Snapshot the producer MMAP only once, and stamp before copying.
++    const auto stamp=mClock.nsecsElapsed();
++    const auto epoch=mInputEpoch.load();
++    const auto raw=mTraceFrames?sample(frame):FrameSample{};
++    enqueue(frame.copy(),stamp,epoch,raw);
++}
++void HostFrameGeneration::enqueue(QImage frame,qint64 stamp,uint64_t epoch,FrameSample raw) {
++    if(epoch!=mInputEpoch.load())return;
++    if (mInput.offer(StampedFrame{std::move(frame),stamp,epoch,raw})) {
++        if (!QMetaObject::invokeMethod(this, [this] { drain(); }, Qt::QueuedConnection)) {
++            mInput.cancel();
++        }
++    }
++}
++void HostFrameGeneration::drain() {
++    if (auto latest=mInput.take()) {
++        if(latest->epoch!=mInputEpoch.load())return;
++        if(latest->epoch!=mGuiEpoch){discardHistory();mGuiEpoch=latest->epoch;}
++        if(mTraceFrames)observeSample(mRawSourceTrace,latest->raw);
++        submit(latest->image,latest->arrivalNs);
++    }
++}
++void HostFrameGeneration::workerLoop() {
++    HostFrameInterpolator backend; // Context and GPU resources live here.
++    if (!backend.initialize()) {
++        qWarning() << "Host frame generation backend unavailable; originals only:" << backend.lastError();
++        return;
++    }
++    QMetaObject::invokeMethod(this, [this] { mReady = true; }, Qt::QueuedConnection);
++    for (;;) {
++        Job job;
++        {
++            std::unique_lock<std::mutex> lock(mMutex);
++            mCv.wait(lock, [this] { return mStopping || bool(mJob); });
++            if (mStopping) break;
++            job = std::move(*mJob);
++            mJob.reset();
++        }
++        QElapsedTimer work; work.start();
++        QImage generated = backend.interpolate(job.previous, job.current, 0.5f, float(job.periodNs)/float(ms));
++        const qint64 workNs=work.nsecsElapsed();
++        QMetaObject::invokeMethod(this,
++                [this, seq = job.serial, image = std::move(generated), workNs]() mutable {
++                    result(seq, std::move(image),workNs);
++                }, Qt::QueuedConnection);
++    }
++}
++void HostFrameGeneration::publish(const QImage& frame, bool generated) {
++    if (frame.isNull()) return;
++    ++mPublished;
++    mPublishedGenerated = generated;
++    const qint64 start=mClock.nsecsElapsed();
++    mPresent(frame, generated);
++    const qint64 cost=mClock.nsecsElapsed()-start;
++    mPaintCostNs=(3*mPaintCostNs+cost)/4;
++}
++void HostFrameGeneration::discardHistory() {
++    mDeadline.stop(); mMiddleTimer.stop(); mRealTimer.stop();
++    mMiddle=QImage();mPending=QImage();mPrevious=QImage();
++    mLastArrival=-1;mWasVisible=false;++mSerial;
++    std::lock_guard<std::mutex> lock(mMutex);
++    mJob.reset();
++}
++qint64 HostFrameGeneration::latestMiddle() const {
++    return std::max<qint64>(1, mPeriod-mMinDwell-mPaintCostNs);
++}
++void HostFrameGeneration::flush() {
++    if(mGuiEpoch!=mInputEpoch.load()){discardHistory();return;}
++    mDeadline.stop(); mMiddleTimer.stop(); mRealTimer.stop();
++    mMiddle = QImage();
++    ++mSerial; // Invalidate pending/in-flight computation on timeout or new input.
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mJob.reset(); // Never execute an obsolete queued pair after fallback.
++    }
++    if (!mPending.isNull()) {
++        QImage real = std::move(mPending);
++        publish(real, false);
++    }
++}
++void HostFrameGeneration::submit(const QImage& frame, qint64 sourceArrivalNs) {
++    if (frame.isNull()) {
++        flush();
++        mPrevious = QImage();
++        mLastArrival = -1;
++        mPresent(frame, false);
++        return;
++    }
++    const qint64 now = mClock.nsecsElapsed();
++    // A newly arrived source must never overtake an earlier real frame.
++    if (!mPending.isNull() && !mRealTimer.isActive()) ++mOvertaken;
++    flush();
++    ++mSourceCount;
++    if(mTraceFrames)observe(mSourceTrace,frame);
++    if (mReportStart < 0) mReportStart = now;
++    QImage owned = frame; // Already owned by the source-thread mailbox.
++    if (owned.isNull()) {
++        mPrevious = QImage(); mLastArrival = -1;
++        publish(frame, false);
++        return;
++    }
++    const qint64 period = sourceArrivalNs - mLastArrival;
++    const qint64 age=std::max<qint64>(0,now-sourceArrivalNs);
++    if(mLastArrival>=0 && period>=0) {
++        ++mPeriodSamples;mPeriodSum+=period;
++        mPeriodMin=std::min(mPeriodMin,period);mPeriodMax=std::max(mPeriodMax,period);
++    }
++    ++mAgeSamples;mAgeSum+=age;mAgeMin=std::min(mAgeMin,age);mAgeMax=std::max(mAgeMax,age);
++    const bool visible = mVisible();
++    const qint64 displayInterval=mDisplayInterval?mDisplayInterval():0;
++    // Report one primary admission reason per source input. Preserve arrival
++    // timings independently of admission so QA can identify a stalled source.
++    bool valid=false;
++    if(!mReady)++mNoReady;
++    else if(!visible||!mWasVisible)++mHidden;
++    else if(mLastArrival<0||mPrevious.isNull())++mNoPrior;
++    else if(period<5*ms||period>100*ms)++mBadPeriod;
++    else if(age>=period/2)++mOldSource;
++    else if(mPrevious.size()!=owned.size())++mChangedSize;
++    else if(mPrevious==owned)++mDuplicate;
++    else if(displayInterval>0&&displayInterval>=period*8/10)++mDisplayLimited;
++    else valid=true;
++    mLastArrival = sourceArrivalNs;
++    mWasVisible = visible;
++    if (!valid) {
++        mPrevious = std::move(owned);
++        publish(mPrevious, false);
++        report();
++        return;
++    }
++    mPending = owned;
++    mPeriod = period;
++    // Approximate at least one display refresh of midpoint dwell, bounded by
++    // half a source interval, with a small timer tolerance. This is a paint
++    // scheduling budget, not monitor scanout verification.
++    mMinDwell=std::max<qint64>(ms,std::min(period/2,displayInterval>0?displayInterval*85/100:period/3));
++    mArrival = sourceArrivalNs;
++    ++mSubmitted;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        // Exactly one pending pair plus at most one executing pair.
++        mJob = Job{mSerial, std::move(mPrevious), owned, period};
++    }
++    mPrevious = std::move(owned);
++    mCv.notify_one();
++    // Do not let a late computation stall the actual guest frame.
++    const qint64 remaining=latestMiddle()-(mClock.nsecsElapsed()-mArrival);
++    if(remaining<=0){++mDeadlineTimeout;flush();return;}
++    mDeadline.start(delayMs(remaining));
++    report();
++}
++void HostFrameGeneration::result(uint64_t serial, QImage generated,qint64 workNs) {
++    ++mResults; mWorkNs+=workNs; mMaxWorkNs=std::max(mMaxWorkNs,workNs);
++    if(mGuiEpoch!=mInputEpoch.load()){++mStale;discardHistory();return;}
++    if (serial != mSerial || mPending.isNull()) {++mStale;return;}
++    const qint64 elapsed = mClock.nsecsElapsed() - mArrival;
++    if (!mVisible() || generated.isNull() || generated.size() != mPending.size() ||
++        generated == mPrevious) {++mInvalid;flush();return;}
++    if (elapsed >= latestMiddle()) {++mLate;flush();return;}
++    mDeadline.stop();
++    mMiddle=std::move(generated);
++    // One source-frame buffer. Near the midpoint after B arrived, show A-B,
++    // then B at the next source boundary; never publish B followed by A-B.
++    const qint64 desired=std::min(mPeriod/2,std::max<qint64>(0,latestMiddle()-ms));
++    if (elapsed<desired) mMiddleTimer.start(delayMs(desired-elapsed));
++    else publishMiddle();
++}
++void HostFrameGeneration::publishMiddle() {
++    if(mGuiEpoch!=mInputEpoch.load()){discardHistory();return;}
++    if (mMiddle.isNull() || mPending.isNull() || !mVisible()) {flush();return;}
++    const qint64 elapsed=mClock.nsecsElapsed()-mArrival;
++    if (elapsed>=latestMiddle()) {++mLate;flush();return;}
++    QImage image=std::move(mMiddle);
++    publish(image,true);
++    const qint64 remaining=mPeriod-(mClock.nsecsElapsed()-mArrival);
++    if(remaining<=0)flush();
++    else mRealTimer.start(delayMs(remaining));
++}
++void HostFrameGeneration::notePaint(const QImage& drawn,bool covered) {
++    // Only count unique images that actually reached this paint handler.
++    // This is not physical monitor scanout, which requires an external trace.
++    if (mPainted != mPublished) {
++        mPainted = mPublished;
++        if(mTraceFrames){observe(mPaintTrace,drawn);mCoveredPaints+=covered;}
++        if (mPublishedGenerated) ++mGeneratedPaints;
++        else ++mRealPaints;
++    }
++}
++HostFrameGeneration::FrameSample HostFrameGeneration::sample(const QImage& image) {
++    if(image.isNull())return {};
++    const int w=image.width(),h=image.height();
++    uint64_t hash=14695981039346656037ull;
++    const auto mix=[&](int x){hash^=static_cast<uint64_t>(x);hash*=1099511628211ull;};
++    mix(w);mix(h);
++    bool allBlack=true,centerBlack=true;
++    for(int y=0;y<16;++y)for(int x=0;x<16;++x) {
++        const QRgb px=image.pixel(x*(w-1)/15,y*(h-1)/15);
++        const int rgb=int(px&0x00ffffffu);
++        mix(rgb);allBlack=allBlack&&rgb==0;
++    }
++    const int cw=std::min(w,192),ch=std::min(h,192);
++    for(int y=0;y<8;++y)for(int x=0;x<8;++x) {
++        const int sx=(w-cw)/2+x*(cw-1)/7,sy=(h-ch)/2+y*(ch-1)/7;
++        const int rgb=int(image.pixel(sx,sy)&0x00ffffffu);
++        mix(rgb);centerBlack=centerBlack&&rgb==0;
++    }
++    return FrameSample{hash,allBlack,centerBlack,true,image.size()};
++}
++void HostFrameGeneration::observeSample(Trace& trace,const FrameSample& s) {
++    if(!s.valid)return;
++    if(trace.seen&&trace.lastHash!=s.hash)++trace.changes;
++    trace.seen=true;trace.lastHash=s.hash;trace.size=s.size;
++    ++trace.frames;trace.black+=s.black;trace.centerBlack+=s.centerBlack;
++}
++void HostFrameGeneration::observe(Trace& trace,const QImage& image) {
++    observeSample(trace,sample(image));
++}
++void HostFrameGeneration::traceReport(Trace& trace,const char* name) {
++    qInfo()<<"Host FG QA sample"<<name<<"size"<<trace.size
++           <<"sampled/hash-changes/all-black/center-black"
++           <<trace.frames<<trace.changes<<trace.black<<trace.centerBlack
++           <<"last sampled RGB hash"<<QString::number(trace.lastHash,16);
++    trace.frames=trace.changes=trace.black=trace.centerBlack=0;
++}
++void HostFrameGeneration::report() {
++    const qint64 now = mClock.nsecsElapsed();
++    if (mReportStart < 0 || now - mReportStart < 1000*ms) return;
++    const double scale = 1e9 / (now - mReportStart);
++    const auto dropped = mInput.takeDrops();
++    qInfo() << "Host FG QA source events/s" << (mSourceCount + dropped) * scale
++            << "mailbox dropped/s" << dropped * scale
++            << "original paints/s" << mRealPaints * scale
++            << "generated paints/s" << mGeneratedPaints * scale
++            << "submitted/results/stale/invalid/late/deadline/overtaken"
++            << mSubmitted << mResults << mStale << mInvalid << mLate << mDeadlineTimeout << mOvertaken
++            << "worker avg/max ms" << (mResults?double(mWorkNs)/mResults/ms:0.0) << double(mMaxWorkNs)/ms
++            << "submit rejected no-ready/hidden/no-prior/period/age/size/duplicate/display"
++            << mNoReady << mHidden << mNoPrior << mBadPeriod << mOldSource << mChangedSize << mDuplicate << mDisplayLimited
++            << "source period min/avg/max ms" << (mPeriodSamples?double(mPeriodMin)/ms:0.0)
++            << (mPeriodSamples?double(mPeriodSum)/mPeriodSamples/ms:0.0)<<double(mPeriodMax)/ms
++            << "source age min/avg/max ms" << (mAgeSamples?double(mAgeMin)/ms:0.0)
++            << (mAgeSamples?double(mAgeSum)/mAgeSamples/ms:0.0)<<double(mAgeMax)/ms;
++    if(mTraceFrames){traceReport(mRawSourceTrace,"raw-producer");traceReport(mSourceTrace,"owned-source");traceReport(mPaintTrace,"drawn-QImage");
++        qInfo()<<"Host FG QA original Qt boot-cover acknowledged during paints"<<mCoveredPaints;
++        mCoveredPaints=0;
++    }
++    mReportStart = now;
++    mSourceCount = mRealPaints = mGeneratedPaints = 0;
++    mSubmitted=mResults=mStale=mInvalid=mLate=mDeadlineTimeout=mOvertaken=0;
++    mWorkNs=mMaxWorkNs=0;
++    mNoReady=mHidden=mBadPeriod=mOldSource=mNoPrior=mChangedSize=mDuplicate=mDisplayLimited=0;
++    mPeriodSamples=mAgeSamples=0;mPeriodSum=mAgeSum=mPeriodMax=mAgeMax=0;
++    mPeriodMin=mAgeMin=std::numeric_limits<qint64>::max();
++}
++} // namespace android::skin
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
+new file mode 100644
+index 0000000..36b5ebc
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-generation.h
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2026 wess09
++#pragma once
++
++#include <QElapsedTimer>
++#include <QImage>
++#include <QObject>
++#include <QTimer>
++#include <condition_variable>
++#include <atomic>
++#include <limits>
++#include <cstdint>
++#include <functional>
++#include <mutex>
++#include <optional>
++#include <thread>
++#include "android/skin/qt/latest-frame-mailbox.h"
++
++namespace android::skin {
++// GUI-thread controller. Worker only handles owned, immutable image pairs.
++// The callback publishes presentation images; it must not feed submit().
++class HostFrameGeneration final : public QObject {
++public:
++    using Present = std::function<void(const QImage&, bool generated)>;
++    using Visible = std::function<bool()>;
++    using DisplayInterval = std::function<qint64()>;
++    explicit HostFrameGeneration(Present present, Visible visible, DisplayInterval displayInterval = {});
++    ~HostFrameGeneration() override;
++    // DirectConnection slots: safe on the screenshot source thread.
++    void enqueueOwnedFrame(const QImage& frame);
++    void enqueueBorrowedFrame(const QImage& frame);
++    void notifyDisplay(uint32_t display); // screenshot producer thread
++    void resetStream(); // GUI thread, after source replacement/stoppage
++    static bool requested();
++    void notePaint(const QImage& drawn,bool covered);
++private:
++    struct Job { uint64_t serial; QImage previous, current; qint64 periodNs; };
++    struct FrameSample { uint64_t hash=0; bool black=false,centerBlack=false,valid=false; QSize size; };
++    void enqueue(QImage frame, qint64 stamp, uint64_t epoch,FrameSample raw);
++    void drain();
++    void submit(const QImage& frame, qint64 sourceArrivalNs);
++    void workerLoop();
++    void result(uint64_t serial, QImage generated, qint64 workNs);
++    void publishMiddle();
++    void flush();
++    void discardHistory();
++    qint64 latestMiddle() const;
++    void publish(const QImage& frame, bool generated);
++    void report();
++    struct Trace { uint64_t frames=0, changes=0, black=0, centerBlack=0, lastHash=0; QSize size; bool seen=false; };
++    static FrameSample sample(const QImage& image);
++    void observeSample(Trace& trace,const FrameSample& sample);
++    void observe(Trace& trace,const QImage& image);
++    void traceReport(Trace& trace,const char* name);
++    Present mPresent;
++    Visible mVisible;
++    DisplayInterval mDisplayInterval;
++    QTimer mDeadline, mMiddleTimer, mRealTimer;
++    QElapsedTimer mClock;
++    struct StampedFrame { QImage image; qint64 arrivalNs; uint64_t epoch; FrameSample raw; };
++    std::atomic<uint64_t> mInputEpoch{1};
++    std::atomic<uint32_t> mDisplayId{std::numeric_limits<uint32_t>::max()};
++    uint64_t mGuiEpoch=0;
++    LatestFrameMailbox<StampedFrame> mInput;
++    QImage mPrevious, mPending, mMiddle;
++    qint64 mLastArrival = -1, mArrival = -1, mPeriod = 0, mReportStart = -1;
++    uint64_t mSerial = 0, mPublished = 0, mPainted = 0, mSourceCount = 0;
++    uint64_t mGeneratedPaints = 0, mRealPaints = 0;
++    uint64_t mSubmitted = 0, mResults = 0, mStale = 0, mInvalid = 0, mLate = 0, mDeadlineTimeout = 0, mOvertaken = 0;
++    qint64 mWorkNs = 0, mMaxWorkNs = 0;
++    qint64 mMinDwell=0, mPaintCostNs=0;
++    uint64_t mNoReady=0,mHidden=0,mBadPeriod=0,mOldSource=0,mNoPrior=0,mChangedSize=0,mDuplicate=0,mDisplayLimited=0;
++    uint64_t mPeriodSamples=0,mAgeSamples=0;
++    qint64 mPeriodSum=0,mPeriodMin=std::numeric_limits<qint64>::max(),mPeriodMax=0;
++    qint64 mAgeSum=0,mAgeMin=std::numeric_limits<qint64>::max(),mAgeMax=0;
++    bool mTraceFrames=false;
++    Trace mRawSourceTrace,mSourceTrace,mPaintTrace;
++    uint64_t mCoveredPaints=0;
++    bool mPublishedGenerated = false, mReady = false, mWasVisible = false;
++    std::mutex mMutex;
++    std::condition_variable mCv;
++    std::optional<Job> mJob;
++    bool mStopping = false;
++    std::thread mWorker;
++};
++}  // namespace android::skin
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.cpp
+new file mode 100644
+index 0000000..00ffc73
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.cpp
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2026 wess09
++#include "host-frame-interpolator.h"
++#include <QCoreApplication>
++#include <QDebug>
++#include <QtGlobal>
++#include <cmath>
++#include <cstring>
++#include <vector>
++#ifdef MODAVD_HOST_FRAMEGEN_FSR
++#include "fsr_display_plane_provider.h"
++#endif
++
++struct HostFrameInterpolator::Impl {
++    QString error;
++#ifdef MODAVD_HOST_FRAMEGEN_FSR
++    std::unique_ptr<FsrDisplayPlaneProvider> fsr;
++    std::vector<uint8_t> fsrOutput;
++    qint64 fsrLastCurrentKey=0;
++    bool fsrWarned=false,fsrVersionReported=false;
++#endif
++};
++HostFrameInterpolator::HostFrameInterpolator():m(std::make_unique<Impl>()){}
++HostFrameInterpolator::~HostFrameInterpolator()=default;
++QString HostFrameInterpolator::lastError()const{return m->error;}
++bool HostFrameInterpolator::initialize() {
++#ifdef MODAVD_HOST_FRAMEGEN_FSR
++    const QString dir=qEnvironmentVariable("MODAVD_HOST_FRAME_GENERATION_FSR_SDK_DIR",QCoreApplication::applicationDirPath());
++    m->fsr=std::make_unique<FsrDisplayPlaneProvider>();
++    if(dir.isEmpty() || !m->fsr->initialize(dir.toStdWString())) {
++        m->error=dir.isEmpty()?QStringLiteral("FSR SDK directory missing"):QString::fromStdString(m->fsr->error());
++        m->fsr.reset();
++        return false;
++    }
++    return true;
++#else
++    m->error=QStringLiteral("FSR SDK backend not compiled");
++    return false;
++#endif
++}
++QImage HostFrameInterpolator::interpolate(const QImage& a,const QImage& b,float fraction,float frameTimeMs){
++#ifdef MODAVD_HOST_FRAMEGEN_FSR
++    // Explicit FSR never falls through to the custom block match or NVIDIA OF.
++    if(!m->fsr||a.isNull()||b.isNull()||a.size()!=b.size()||
++       fraction!=0.5f||!std::isfinite(frameTimeMs)||frameTimeMs<=0.0f||a==b)return {};
++    const QImage ra=a.convertToFormat(QImage::Format_RGBA8888);
++    const QImage rb=b.convertToFormat(QImage::Format_RGBA8888);
++    if(ra.isNull()||rb.isNull())return {};
++    const bool discontinuity=a.cacheKey()!=m->fsrLastCurrentKey;
++    const bool generated=m->fsr->generate(ra.constBits(),rb.constBits(),ra.width(),ra.height(),
++                         size_t(ra.bytesPerLine()),size_t(rb.bytesPerLine()),
++                         discontinuity,frameTimeMs,m->fsrOutput);
++    if(!m->fsrVersionReported&&!m->fsr->version().empty()) {
++        qInfo()<<"Host FG actual AMD FSR context"<<QString::fromStdString(m->fsr->version())
++               <<"host-flat-plane inputs";
++        m->fsrVersionReported=true;
++    }
++    if(!generated) {
++        // A reset/failed dispatch leaves the original-pair fallback; don't
++        // guess context history or use the previous custom backend.
++        const QString why=QString::fromStdString(m->fsr->error());
++        // A clean rejection may already have primed current; the provider also
++        // checks exact byte history, so cache key is never its sole authority.
++        m->fsrLastCurrentKey=why.isEmpty()?b.cacheKey():0;
++        if(!why.isEmpty()&&!m->fsrWarned) {
++            qWarning()<<"Host FG FSR output unavailable; originals only:"<<why;
++            m->fsrWarned=true;
++        }
++        return {};
++    }
++    m->fsrLastCurrentKey=b.cacheKey();
++    const size_t expected=size_t(ra.width())*size_t(ra.height())*4u;
++    if(m->fsrOutput.size()!=expected)return {};
++    const QImage borrowed(m->fsrOutput.data(),ra.width(),ra.height(),ra.width()*4,QImage::Format_RGBA8888);
++    // Unique means unique RGB content, not just an alpha-channel change.
++    bool sameA=true,sameB=true;
++    for(int y=0;y<ra.height()&&(sameA||sameB);++y) {
++        const uchar* q=borrowed.constScanLine(y);
++        const uchar* pa=ra.constScanLine(y);
++        const uchar* pb=rb.constScanLine(y);
++        for(int x=0;x<ra.width()&&(sameA||sameB);++x) {
++            sameA=sameA&&!std::memcmp(q+4*x,pa+4*x,3);
++            sameB=sameB&&!std::memcmp(q+4*x,pb+4*x,3);
++        }
++    }
++    if(sameA||sameB)return {};
++    // A failed/blank output must not be presented as a generated frame.
++    bool outputBlack=true,anchorBlack=true;
++    for(int y=0;y<8;++y)for(int x=0;x<8;++x) {
++        const int sx=x*(ra.width()-1)/7,sy=y*(ra.height()-1)/7;
++        outputBlack=outputBlack&&!(borrowed.pixel(sx,sy)&0xffffffu);
++        anchorBlack=anchorBlack&&!(ra.pixel(sx,sy)&0xffffffu)&&!(rb.pixel(sx,sy)&0xffffffu);
++    }
++    if(outputBlack&&!anchorBlack){m->fsrLastCurrentKey=0;return {};}
++    return borrowed.copy();
++#else
++    return {};
++#endif
++}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.h
+new file mode 100644
+index 0000000..0b9176e
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-interpolator.h
+@@ -0,0 +1,23 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2026 wess09
++#pragma once
++#include <memory>
++#include <QImage>
++#include <QString>
++
++// Owned and invoked exclusively on the worker thread.
++// Empty image means error, cut or the pair did not produce a novel frame.
++class HostFrameInterpolator final {
++public:
++    HostFrameInterpolator();
++    ~HostFrameInterpolator();
++    HostFrameInterpolator(const HostFrameInterpolator&)=delete;
++    HostFrameInterpolator& operator=(const HostFrameInterpolator&)=delete;
++
++    bool initialize();
++    QImage interpolate(const QImage& a,const QImage& b,float fraction=0.5f,float frameTimeMs=16.667f);
++    QString lastError() const;
++private:
++    struct Impl;
++    std::unique_ptr<Impl> m;
++};
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/latest-frame-mailbox.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/latest-frame-mailbox.h
+new file mode 100644
+index 0000000..4b8a56e
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/latest-frame-mailbox.h
+@@ -0,0 +1,57 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2026 wess09
++#pragma once
++#include <cstdint>
++#include <mutex>
++#include <optional>
++#include <utility>
++
++namespace android::skin {
++// A producer offers owned immutable frames. The GUI consumer receives only
++// the latest value. offer() returns true to request a single queued drain.
++// take() clears that notification slot before consuming. Producers can then
++// post at most one new drain while the old GUI callback is executing.
++template <class T>
++class LatestFrameMailbox {
++public:
++    bool offer(T frame) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (mClosed) return false;
++        if (mLatest) ++mDropped;
++        mLatest = std::move(frame);
++        if (mPosted) return false;
++        mPosted = true;
++        return true;
++    }
++    std::optional<T> take() {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mPosted = false;
++        auto value = std::move(mLatest);
++        mLatest.reset();
++        return value;
++    }
++    void cancel() {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (mLatest) ++mDropped;
++        mLatest.reset();
++        mPosted = false;
++    }
++    uint64_t takeDrops() {
++        std::lock_guard<std::mutex> lock(mMutex);
++        const auto drops = mDropped;
++        mDropped = 0;
++        return drops;
++    }
++    void close() {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mClosed = true;
++        mPosted = false;
++        mLatest.reset();
++    }
++private:
++    std::mutex mMutex;
++    std::optional<T> mLatest;
++    uint64_t mDropped = 0;
++    bool mPosted = false, mClosed = false;
++};
++}  // namespace android::skin
+-- 
+2.56.1.windows.2
+
