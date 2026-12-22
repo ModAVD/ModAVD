@@ -248,16 +248,16 @@ def failure_detail(result, root, executable):
     for value in sorted(paths, key=len, reverse=True):
         detail = detail.replace(value, paths[value])
     detail = " ".join("".join(c if c.isprintable() else " " for c in detail).split())
-    detail = re.sub(r"(?i)\b(?:authorization|bearer|token|password|secret|api[_-]?key)\b.*", "<redacted>", detail)
+    detail = re.sub(r"(?i)(?:\b|(?<=_))(?:authorization|bearer|token|password|secret|api[_-]?key)\b.*", "<redacted>", detail)
     detail = re.sub(r"(?:https?://|/)[^\s]*", "<path>", detail)
-    return detail[:1024] or "no usable error details"
+    return detail.encode("utf-8")[:1024].decode("utf-8", "ignore") or "no usable error details"
 
 
-def check_tool(path):
+def check_tool(path, label="SDK tool"):
     try:
         pkg.arm64_executable(path)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        raise ValueError("Expected an executable arm64 SDK tool") from None
+        raise ValueError(f"Expected an executable arm64 {label}") from None
 
 
 def invoke(root, args, port=None):
@@ -391,7 +391,7 @@ def assemble(args):
     accepted = check_consent(args.accepted)
     data = catalogs(args.catalogs)
     texts = license_texts(data)
-    pkg.arm64_executable(args.manager)
+    check_tool(args.manager, "Manager")
     check_tool(args.sdk_tool)
     pkg.space(output.parent, 9 * 1024**3)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".next-stage-") as directory:
@@ -400,7 +400,10 @@ def assemble(args):
         for unit in ("tools", "sdk", "licenses", "downloads", "tmp", "home/Library/Application Support/ModAVD"):
             (root / unit).mkdir(mode=0o700, parents=True)
         write_json(root / "home/Library/Application Support/ModAVD/boot-count.json", {"enabled": False})
-        shutil.copy2(args.manager, root / "tools/modavd")
+        try:
+            shutil.copy2(args.manager, root / "tools/modavd")
+        except OSError:
+            raise ValueError("Cannot stage the Manager executable") from None
         for name, text in texts.items():
             (root / "licenses" / (name + ".txt")).write_bytes(text)
         stage_inputs(root, temp, args.archives)

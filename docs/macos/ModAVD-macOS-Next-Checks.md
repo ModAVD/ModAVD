@@ -500,7 +500,7 @@ python3 -B -I tests/macos/smoke.py --manager-source "$MANAGER_SOURCE" --gomodcac
 
 ### 历史记录 · 已关闭的 #774 静态依赖核对（不再执行）
 
-当时读取 [#774 补丁](https://github.com/ModAVD/ModAVD/pull/774/files)，对 7 个既有文件的 21 个差异块提取修改前的原始行序列，包括空行。在三棵树中作逐块文本匹配。两个新增头文件不参与计数。
+当时读取 [#774 在 4eb6388d 的补丁](https://github.com/ModAVD/ModAVD/blob/4eb6388d29a11c549ba9f2610c470ffd6f1c4d8c/incoming/macos-game-window/0001-macos-delay-first-game-window.patch)，对 7 个既有文件的 21 个差异块提取修改前的原始行序列，包括空行。在三棵树中作逐块文本匹配。两个新增头文件不参与计数。
 
 | 既有文件 | 差异块 | [ModAVD 0.53.0 对应树](https://github.com/ModAVD/ModAVDQemu/tree/60c5ff63766a552b507545c9d2fd7dc3918144b5) | [原始旧版](https://android.googlesource.com/platform/external/qemu/+/f0c183f1cc7456ecd6f3607f2f47893768ae4334) | [原始 37.3.10](https://android.googlesource.com/platform/external/qemu/+/538bcdea5479b3857cd8885cbb9306bfec9c7247) |
 |---|---:|---:|---:|---:|

@@ -257,6 +257,8 @@ class NextPackage(unittest.TestCase):
                    data="sensitive")
         for stdout, stderr, want in [
                 (json.dumps(bad).encode(), b"ignored", "not_ready missing"),
+                (b'{"ok":false,"error":{"message":"access_token=do-not-print"}}', b"", "<redacted>"),
+                (b"", b"client_secret=do-not-print", "<redacted>"),
                 (b"malformed sensitive", f"cannot read {tool} token=do-not-print".encode(), "cannot read"),
                 (b'{"ok":true,"data":"private"}', b"", "no usable error details"),
                 (b'{"ok":false,"ok":true}', b"fallback", "fallback"),
@@ -276,6 +278,27 @@ class NextPackage(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SDK tool") as caught:
             nextpkg.check_tool(tool)
         self.assertNotIn(str(tool), str(caught.exception))
+
+    def test_failure_detail_limits_utf8_bytes(self):
+        result = SimpleNamespace(stdout=b"", stderr=("界" * 400).encode())
+        detail = nextpkg.failure_detail(result, self.output, self.pool / "verifier")
+        self.assertEqual(detail, "界" * 341)
+
+    def test_assemble_does_not_print_manager_path(self):
+        manager = self.pool / "private-manager-name"
+        args = SimpleNamespace(output=self.output, accepted=self.consent, catalogs=self.pool,
+                               manager=manager, sdk_tool=self.pool, archives=self.pool, port_base=None)
+        self.receipt(self.accepted())
+        with mock.patch.object(nextpkg, "catalogs", return_value={}), mock.patch.object(nextpkg, "license_texts", return_value={}):
+            with self.assertRaisesRegex(ValueError, "arm64 Manager") as caught:
+                nextpkg.assemble(args)
+            self.assertNotIn(manager.name, str(caught.exception))
+            self.assertNotIn(str(self.pool), str(caught.exception))
+            with mock.patch.object(nextpkg.pkg, "arm64_executable"), mock.patch.object(nextpkg.pkg, "space"):
+                with self.assertRaisesRegex(ValueError, "stage the Manager") as caught:
+                    nextpkg.assemble(args)
+                self.assertNotIn(str(self.pool), str(caught.exception))
+        self.assertFalse(self.output.exists())
 
     def test_verify_rejects_noninteger_schema_before_receipt(self):
         self.output.mkdir(mode=0o700)

@@ -25,7 +25,7 @@
 | 所有 Go 同包测试、包内 `testdata/`、特定构建标签文件 | 保留 Go 的白盒测试、覆盖率、条件编译与相对样本路径。拆生产包时连同其对应测试迁到新包，禁止集中到仓库顶层。只把独立执行的跨进程黑盒测试放进 `tests/integration/` |
 | `internal/ui/web`、`internal/i18n/locales`、`internal/bootscreen/art`、`internal/guest/{scripts,proxyd,regional}`、`internal/report/*.ps1`、`internal/uiwindow/modavd.ico` | [Go embed 规则](https://pkg.go.dev/embed) 按所属包解析，不允许 `..`。保持资源与生成器的相对位置，比较嵌入清单和运行时读取结果。两份被嵌入的说明文件分开处理，见第 3 节 |
 | 两仓 `scripts/privacy.py`、各自的隐私白名单、Core `scripts/checks.py` | [shared-scripts](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/.github/workflows/ci.yml#L166-L196) 逐字节对照的是 `privacy.py`，另从 Core 取得 `checks.py` 校验发布片段。当前 Manager 无 `scripts/repo_checks.py` 或 `scripts/test_repo_checks.py`。不凭旧快照增加同步项，不扩大白名单 |
-| Core `patches/`、`manifests/`、`release/`、`changelog.d/`、`incoming/`、生产工具与发布配置 | 构建、发布与元数据检查按路径读取。[补丁收件目录规则](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/scripts/checks.py#L79-L87) 允许 `incoming/<topic>/tests/`。保留 #774 的随补丁测试与调用位置 |
+| Core `patches/`、`manifests/`、`release/`、`changelog.d/`、`incoming/`、生产工具与发布配置 | 构建、发布与元数据检查按路径读取。[补丁收件目录规则](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/scripts/checks.py#L79-L87) 允许 `incoming/<topic>/tests/`。#774 已归档，其随补丁测试不再迁移 |
 | 两仓根部现有的 README、AGENTS、CONTRIBUTING、RELEASING、LICENSE、NOTICE 与语言版本 | 保留外链、工具发现和授权声明。各仓按实际已有文件处理。独立交付的 package、bridge、prefetch 等目录保留简短入口 |
 
 ## 3　文档迁移批次
@@ -151,7 +151,7 @@ Core 的[源码包说明](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2d
 | 层次 | 必须同时满足 |
 |---|---|
 | 宿主 | `uname -m` 是 `arm64`，`go env GOHOSTOS GOHOSTARCH GOOS GOARCH CGO_ENABLED` 依次为 `darwin arm64 darwin arm64 1`，记录实际构建标签、工具链和 SDK。环境不符直接失败 |
-| 采集 | `go list -deps -json ./...` 成功。按连续 JSON 对象解析，禁止忽略错误。检查 `Error`、`DepsErrors`、`Incomplete`，缺任一必需包、结果为空或不完整即失败。只用 `-deps` 做生产图。测试与覆盖另跑 |
+| 采集 | `go list -deps -export -json ./...` 成功。按连续 JSON 对象解析，禁止忽略错误。检查 `Error`、`DepsErrors`、`Incomplete`，缺任一必需包、结果为空或不完整即失败。只用 `-deps` 做生产图。测试与覆盖另跑 |
 | `modavd/internal/macos` | [`generation_darwin.go`](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/macos/generation_darwin.go#L1-L10) 与 [`types_darwin.go`](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/macos/types_darwin.go#L1-L4) 在 `GoFiles`，而 [`proc_darwin.go`](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/macos/proc_darwin.go#L1-L38) 必须在 `CgoFiles`。该包的两组文件均非空 |
 | `modavd/internal/posix/generation` | `GoFiles` 至少包含 `launcher.go`、`recovery.go`、`schema.go`、`store.go`。当前是 [`darwin` 或 `linux`](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/posix/generation/store.go#L1-L3)，不要求此包有 `CgoFiles`。同时确认 `modavd/internal/posix` 纳入 `sync_darwin.go` |
 | `modavd/internal/adb` | [`readonly_darwin.go`](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/internal/adb/readonly_darwin.go#L1-L13) 带 cgo 构建条件，文件本身未导入 C，必须进入 `GoFiles`。这些必需文件均不能只出现在 `IgnoredGoFiles` |
