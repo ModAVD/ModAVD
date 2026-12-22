@@ -1,0 +1,89 @@
+cmake_minimum_required(VERSION 3.25)
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_CURRENT_BINARY_DIR)
+  message(FATAL_ERROR "Use a separate build directory")
+endif()
+set(CMAKE_OSX_ARCHITECTURES arm64)
+set(CMAKE_OSX_DEPLOYMENT_TARGET 27.0)
+project(NextDisplay LANGUAGES C CXX)
+if(NOT APPLE OR NOT CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64")
+  message(FATAL_ERROR "NextDisplay requires an Apple Silicon Mac")
+endif()
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_FIND_USE_PACKAGE_REGISTRY OFF)
+set(CMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY OFF)
+option(ND_TESTING "Include the local window test driver" OFF)
+include(Offline.cmake)
+
+set(src "${CMAKE_CURRENT_SOURCE_DIR}")
+set(out "${CMAKE_CURRENT_BINARY_DIR}")
+set(gen "${out}/generated")
+file(MAKE_DIRECTORY "${gen}")
+configure_file("${ND_PROTO}" "${gen}/emulator_controller.proto" COPYONLY)
+set(controller "${gen}/emulator_controller")
+add_custom_command(
+  OUTPUT "${controller}.pb.cc" "${controller}.grpc.pb.cc"
+         "${controller}.pb.h" "${controller}.grpc.pb.h" "${gen}/controller.pb"
+  COMMAND protobuf::protoc -I "${gen}" -I "${pb_src}/src" --include_imports
+          "--descriptor_set_out=${gen}/controller.pb" "--cpp_out=${gen}" "--grpc_out=${gen}"
+          "--plugin=protoc-gen-grpc=$<TARGET_FILE:grpc_cpp_plugin>" emulator_controller.proto
+  DEPENDS protobuf::protoc grpc_cpp_plugin "${controller}.proto" "${pb_src}/src/google/protobuf/empty.proto"
+  VERBATIM)
+add_library(controller STATIC "${controller}.pb.cc" "${controller}.grpc.pb.cc")
+target_include_directories(controller PUBLIC "${gen}")
+target_link_libraries(controller PUBLIC grpc++ libprotobuf z)
+target_compile_options(controller PRIVATE -Wno-deprecated-declarations)
+
+set(swift_files Main.swift Input.swift Projection.swift MetalView.swift Metrics.swift)
+if(ND_TESTING)
+  list(APPEND swift_files ../../../tests/macos/NextDisplayLab.swift)
+  set(swift_flags -D ND_TESTING)
+endif()
+list(TRANSFORM swift_files PREPEND "${src}/")
+execute_process(COMMAND xcrun --sdk macosx --show-sdk-path OUTPUT_VARIABLE sdk
+                OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+set(obj "${out}/NextDisplay.swift.o")
+add_custom_command(OUTPUT "${obj}"
+  COMMAND xcrun --sdk macosx swiftc -swift-version 5 -O -whole-module-optimization -parse-as-library
+          -target arm64-apple-macos${CMAKE_OSX_DEPLOYMENT_TARGET} -module-name NextDisplay
+          -sdk "${sdk}" -module-cache-path "${out}/swiftcache" ${swift_flags}
+          -import-objc-header "${src}/Bridge.h" -emit-object ${swift_files} -o "${obj}"
+  DEPENDS ${swift_files} Bridge.h VERBATIM)
+set_source_files_properties("${obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+add_executable(NextDisplay MACOSX_BUNDLE "${obj}" Bridge.cpp)
+if(ND_TESTING)
+  target_compile_definitions(NextDisplay PRIVATE ND_TESTING)
+endif()
+target_link_directories(NextDisplay PRIVATE "${sdk}/usr/lib/swift")
+target_link_libraries(NextDisplay PRIVATE controller "-framework Foundation" "-framework AppKit"
+  "-framework Metal" "-framework QuartzCore" "-framework CoreGraphics" "-framework CoreVideo"
+  "-framework CoreFoundation" "-framework Security")
+target_link_options(NextDisplay PRIVATE -Wl,-dead_strip)
+set_target_properties(NextDisplay PROPERTIES
+  BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "/usr/lib/swift"
+  MACOSX_BUNDLE_INFO_PLIST "${src}/Info.plist")
+# Carry the notices for the static inputs in the local bundle.
+set(ND_CARES_LICENSE "${c-ares_DIR}/../../../LICENSE.md" CACHE FILEPATH "c-ares license")
+set(ND_OPENSSL_LICENSE "${OPENSSL_ROOT_DIR}/LICENSE.txt" CACHE FILEPATH "OpenSSL license")
+function(notice name file)
+  set(dest "${out}/legal/${name}.txt")
+  configure_file("${file}" "${dest}" COPYONLY)
+  set_source_files_properties("${dest}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources/Legal)
+  target_sources(NextDisplay PRIVATE "${dest}")
+  set_property(TARGET NextDisplay APPEND PROPERTY LINK_DEPENDS "${dest}")
+endfunction()
+notice(grpc "${grpc_src}/LICENSE")
+notice(grpc-NOTICE "${grpc_src}/NOTICE.txt")
+notice(grpc-utf8_range "${grpc_src}/third_party/utf8_range/LICENSE")
+notice(protobuf "${pb_src}/LICENSE")
+notice(protobuf-utf8_range "${pb_src}/third_party/utf8_range/LICENSE")
+notice(abseil "${absl_src}/LICENSE")
+notice(re2 "${re2_src}/LICENSE")
+notice(c-ares "${ND_CARES_LICENSE}")
+notice(openssl "${ND_OPENSSL_LICENSE}")
+
+add_custom_command(TARGET NextDisplay POST_BUILD
+  COMMAND /usr/bin/strip -S -x "$<TARGET_FILE:NextDisplay>"
+  COMMAND /usr/bin/codesign --force --sign - --timestamp=none "$<TARGET_BUNDLE_DIR:NextDisplay>"
+  COMMAND /usr/bin/codesign --verify --strict "$<TARGET_BUNDLE_DIR:NextDisplay>"
+  VERBATIM)

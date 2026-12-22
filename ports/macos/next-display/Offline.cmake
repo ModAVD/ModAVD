@@ -1,0 +1,68 @@
+# Offline N0b inputs. Never write to the cache or the checkout.
+set(ND_ARCHIVES "" CACHE PATH "Directory containing the four N0b source archives")
+set(ND_PROTO "" CACHE FILEPATH "Local N11 emulator_controller.proto")
+if(NOT ND_ARCHIVES OR NOT ND_PROTO OR NOT EXISTS "${ND_PROTO}")
+  message(FATAL_ERROR "Set ND_ARCHIVES and ND_PROTO to local N0b inputs")
+endif()
+file(SHA256 "${ND_PROTO}" actual)
+if(NOT actual STREQUAL "976605f326083d7a561b00a5ec6b82a53a623ef09654c626b57aec5755f8b56c")
+  message(FATAL_ERROR "Unexpected N11 controller proto SHA-256")
+endif()
+
+set(deps "${CMAKE_CURRENT_BINARY_DIR}/sources")
+function(unpack name directory digest)
+  set(archive "${ND_ARCHIVES}/${name}.tar.gz")
+  file(SHA256 "${archive}" actual)
+  if(NOT actual STREQUAL digest)
+    message(FATAL_ERROR "Unexpected ${name} archive SHA-256")
+  endif()
+  if(NOT EXISTS "${deps}/${directory}/CMakeLists.txt")
+    file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${deps}")
+  endif()
+  set(${name}_src "${deps}/${directory}" PARENT_SCOPE)
+endfunction()
+
+unpack(absl abseil-cpp-20260526.0 6e1aee535473414164bf83e4ebc40240dec71a4701f8a642d906e95bea1aea0c)
+unpack(re2 re2-2025-11-05 87f6029d2f6de8aa023654240a03ada90e876ce9a4676e258dd01ea4c26ffd67)
+unpack(pb protobuf-35.1 f0b6838e7522a8da96126d487068c959bc624926368f3024ac8fd03abd0a1ac4)
+unpack(grpc grpc-1.86.1 b53ea98ecd8f5faeb0243aa51e9890ebe2e3350c7c1fbb32b5704cea08d95f29)
+
+# The source archive omits auxiliary protos from submodules. Skip only
+# the unused copy in gRPC's CMake helper. Its runtime sources stay intact.
+function(replace_once path old new)
+  file(READ "${path}" value)
+  string(FIND "${value}" "${new}" done)
+  if(done EQUAL -1)
+    string(REPLACE "${old}" "${new}" patched "${value}")
+    if(patched STREQUAL value)
+      message(FATAL_ERROR "Unexpected build rules in ${path}")
+    endif()
+    file(WRITE "${path}" "${patched}")
+  endif()
+endfunction()
+replace_once("${grpc_src}/CMakeLists.txt"
+  [[  file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/${FILE_LOCATION} DESTINATION ${_gRPC_PROTO_SRCS_DIR}/${REL_DIR})]]
+  [[  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${FILE_LOCATION}")
+    file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/${FILE_LOCATION} DESTINATION ${_gRPC_PROTO_SRCS_DIR}/${REL_DIR})
+  endif()]])
+replace_once("${grpc_src}/cmake/cares.cmake"
+  [[set(_gRPC_CARES_LIBRARIES c-ares::cares)]]
+  [[set(_gRPC_CARES_LIBRARIES c-ares::cares_static)]])
+
+set(ABSL_ROOT_DIR "${absl_src}")
+set(RE2_ROOT_DIR "${re2_src}")
+set(PROTOBUF_ROOT_DIR "${pb_src}")
+set(OPENSSL_USE_STATIC_LIBS TRUE)
+set(FETCHCONTENT_FULLY_DISCONNECTED ON CACHE BOOL "" FORCE)
+set(protobuf_LOCAL_DEPENDENCIES_ONLY ON CACHE BOOL "" FORCE)
+foreach(flag BUILD_SHARED_LIBS gRPC_DOWNLOAD_ARCHIVES gRPC_BUILD_TESTS gRPC_INSTALL
+             protobuf_BUILD_TESTS protobuf_INSTALL protobuf_WITH_ZLIB ABSL_ENABLE_INSTALL RE2_INSTALL)
+  set(${flag} OFF CACHE BOOL "" FORCE)
+endforeach()
+foreach(lang CSHARP NODE OBJECTIVE_C PHP PYTHON RUBY)
+  set(gRPC_BUILD_GRPC_${lang}_PLUGIN OFF CACHE BOOL "" FORCE)
+endforeach()
+foreach(component CARES SSL ZLIB)
+  set(gRPC_${component}_PROVIDER package CACHE STRING "" FORCE)
+endforeach()
+add_subdirectory("${grpc_src}" third EXCLUDE_FROM_ALL)
