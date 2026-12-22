@@ -12,6 +12,9 @@
   - `package/` 要在 Windows 自带的 PowerShell 5.1 上也能跑：`.ps1` 存成 UTF-8 带 BOM，别改动文件原来的换行和 BOM（见 `package/README.md`）。补全组件、收集问题信息、复制配置信息在 ModAVDManager 里（管理器和 `tools\modavd.exe`），不在这里另写批处理或 PowerShell。
   - `incoming/` 的补丁就是要收的样子，测试脚本不放进补丁本身（见 CONTRIBUTING.md）。
   - `README.md` 和 `README.en.md`、`CONTRIBUTING.md` 和 `CONTRIBUTING.en.md`、`AGENTS.md` 和 `AGENTS.en.md` 是同一份文档的中文和英文，逐节对应：改一份就在同一个 PR 里改另一份，英文照意思写，不逐字硬译。
+- 新增 macOS 发行流程、设计方案、迁移规划和验收清单时，直接写入 [`docs/macos/`](docs/macos/)，用不带日期的稳定文件名。更新已有主题时编辑原文，从[打包说明](ports/macos/README.md)或相关文档添加相对链接。跨平台架构决策放在 `docs/architecture/`。
+  - [发行指南](docs/macos/RELEASE.md)只在新路径维护。旧路径保留跳转和章节锚点。[Next 规划](docs/macos/ModAVD-macOS-Next-Roadmap.md)、验收清单和目录迁移表保持同目录。
+  - 打包工具、配套 README 和组件契约留在 `ports/macos/`。新增 macOS 测试和配套脚本放在 [`tests/macos/`](tests/macos/)，HVF 来宾源码放在 `tests/macos/testdata/`。从仓库根运行 `python3 -B -I -m unittest discover -s tests/macos -p 'test_*.py'`。改动冒烟入口时同步更新 [macOS 打包工作流](.github/workflows/macos-p0-smoke.yml)。
 - 先开 issue 商量再改的：arm64 执行桥 `bridge/`，发版和编译工具 `tools/`，CI 检查 `scripts/`。
 - 不直接改的：`patches/`、`manifests/`、`release/` 是发版工具导出的，有问题开 issue。
 - 管理器、命令行在 ModAVDManager，宿主输入法在 ModAVDHostIME，发版前回归在 ModAVDE2E，改那些去对应的仓库；issue 不分组件，都开在本仓库。

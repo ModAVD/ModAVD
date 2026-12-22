@@ -6,7 +6,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[2]
+PORT = ROOT / "ports/macos"
+sys.path.insert(0, str(PORT))
 import core
 import package
 

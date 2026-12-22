@@ -21,7 +21,7 @@ python3 -B "$BUILDER/ports/macos/manager/build.py" \
 
 ZIP 只含 `ModAVD.app`、`tools/modavd`、`tools/modavd-manager`、`LICENSE`、`NOTICE`、`.modavd-manager-build.json` 和 `SHA256SUMS.json`。schema 4 收据记录管理器 tag、M、commit/tree、构建器提交、协议、平台、Go、检查与签名状态，以及签名前二进制和客体摘要，不含 B 或核心 build。plist 的两个版本都为 M。构建器解到新目录，复核文件白名单、摘要、执行权限、纯 ARM64、部署目标、工具严格签名、应用 deep/strict 签名以及各入口回报的版本和协议。独立图形入口和 app 内入口分别签名，签后不要求字节相同。
 
-**ad-hoc 签名只验证完整性**，不是 Developer ID、苹果公证或 Gatekeeper 发行验证，无需证书或凭据。整包 `release.py --distribution` 的检查不变。
+**ad-hoc 签名只验证完整性**，不是 Developer ID、苹果公证或 Gatekeeper 发行验证，无需证书或凭据。整包 `release.py --distribution` 的检查不变，见[公开发行要求](../../../docs/macos/RELEASE.md#public-distribution)。
 
 ## 用冻结记录装配
 
@@ -42,4 +42,4 @@ python3 -B "$BUILDER/ports/macos/package.py" verify --output "$OUT/ModAVD"
 
 ## 不发版的预演
 
-`python3 -B ports/macos/tests/test_manager_component.py -v` 运行可移植契约测试。在 Apple Silicon 上，`python3 -B ports/macos/tests/smoke.py --component --manager-source "$MANAGER" --gomodcache "$GOMODCACHE" --work-parent "$TMPDIR"` 只建**本地合成 tag**：临时仓库使用合成 SDK 夹具，若固定的旧源码尚无共享版本脚本，才加入测试用版本准备夹具。正式构建入口只构建一次 ZIP，再把相同的签名应用和工具装入两个 B，并验证旧收据、损坏输入和原生更新器拒绝管理器 ZIP。PR 中 `preview-…` 附件及哈希报告不是正式发版输入。
+`python3 -B -I tests/macos/test_manager_component.py -v` 运行可移植契约测试。在 Apple Silicon 上，`python3 -B -I tests/macos/smoke.py --component --manager-source "$MANAGER" --gomodcache "$GOMODCACHE" --work-parent "$TMPDIR"` 只建**本地合成 tag**：临时仓库使用合成 SDK 夹具，若固定的旧源码尚无共享版本脚本，才加入测试用版本准备夹具。正式构建入口只构建一次 ZIP，再把相同的签名应用和工具装入两个 B，并验证旧收据、损坏输入和原生更新器拒绝管理器 ZIP。PR 中 `preview-…` 附件及哈希报告不是正式发版输入。

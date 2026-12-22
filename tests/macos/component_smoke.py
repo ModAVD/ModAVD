@@ -10,7 +10,8 @@ import subprocess
 import sys
 
 
-PORT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
+PORT = ROOT / "ports/macos"
 sys.path.insert(0, str(PORT))
 from manager import component
 
@@ -39,12 +40,12 @@ def run(smoke, executable, preview_dir):
     baseline = smoke.run("git", "-C", smoke.manager_source, "rev-parse", "HEAD").strip()
     require(not smoke.run("git", "-C", smoke.manager_source, "status", "--porcelain").strip(),
             "Component preview requires a clean pinned Manager checkout")
-    actual_builder = smoke.run("git", "-C", PORT.parents[1], "rev-parse", "HEAD").strip()
+    actual_builder = smoke.run("git", "-C", ROOT, "rev-parse", "HEAD").strip()
     (smoke.manager / "scripts/macos-builder.sha").write_text(actual_builder + "\n", encoding="ascii", newline="\n")
     helper = smoke.manager / "scripts/prepare_component_version.py"
     fixture_helper = not helper.is_file()
     if fixture_helper:
-        shutil.copyfile(PORT / "tests/fixture_prepare_version.py", helper)
+        shutil.copyfile(smoke.tests / "fixture_prepare_version.py", helper)
     # This synthetic commit pins tiny SDK/terms fixtures. It is not the reviewed upstream Manager commit.
     smoke.patch_sdk_catalogue(executable, "legacy")
     smoke.run("git", "tag", tag, smoke.revision, cwd=smoke.manager)

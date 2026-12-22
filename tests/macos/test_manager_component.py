@@ -14,7 +14,9 @@ import warnings
 import zipfile
 
 
-PORT = Path(__file__).resolve().parents[1]
+TESTS = Path(__file__).resolve().parent
+ROOT = TESTS.parents[1]
+PORT = ROOT / "ports/macos"
 sys.path.insert(0, str(PORT))
 from manager import build, component
 
@@ -125,7 +127,7 @@ class Contract(unittest.TestCase):
             self.assertFalse((self.work / "rejected").exists())
 
     def test_frozen_consumer_checks_before_assembly_or_download(self):
-        sys.path.insert(0, str(PORT.parents[1] / "tools/pubrel"))
+        sys.path.insert(0, str(ROOT / "tools/pubrel"))
         import component_pins as pins
         cache = self.work / "cache"
         v = "0.56.1"
@@ -169,7 +171,7 @@ class Contract(unittest.TestCase):
         (snapshot / "internal/buildinfo").mkdir(parents=True)
         version = snapshot / "internal/buildinfo/buildinfo.go"
         version.write_text('var Version = "0.55.0"\nconst Protocol = 2\n')
-        shutil.copyfile(PORT / "tests/fixture_prepare_version.py", snapshot / "scripts/prepare_component_version.py")
+        shutil.copyfile(TESTS / "fixture_prepare_version.py", snapshot / "scripts/prepare_component_version.py")
         build.inject_version(snapshot, "1.0.0", 2)
         self.assertIn('var Version = "1.0.0"', version.read_text())
         self.assertIn("const Protocol = 2", version.read_text())
