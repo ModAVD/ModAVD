@@ -360,7 +360,6 @@ N12 未重复 A7。B7 仅收紧 ADB 的回环访问，启动器自然退出，�
 
 **独立探针回放通过。** 上述 31/31 个事件符合预期，包括实机未观察到的 `0×0`、从 0 开始的新流、迟到回调和几何切换。假时钟在 1,999 ms 仍等待，2,000 ms 只报一次超时。结束时输入权已撤销，触点为空，流为 5，末序号为 0。另验 240 个投影和 48 个越界点。两仓 CI、真实窗口与版本兼容矩阵仍待执行。
 
-- [ ] [Core #804](https://github.com/ModAVD/ModAVD/pull/804) 将 B3.2 的 31 个事件、原生窗口回放及摘要校验纳入仓库。
 - [ ] Manager 固定已评审的 Core 提交，离线读取同一份样例，验证控制行为与错误映射。相关路径见[迁移表](ModAVD-macOS-Next-Layout.md)。补齐描述符清单、错误语义和兼容表。保持 Manager 生产代码无 gRPC 依赖，协议变更先让接收方兼读旧版，再更新生产方，最后才移除旧样例。
 - [ ] 原生窗口 **AppKit / Metal**（取消 Qt 3 天原型）：先打通核心可玩闭环（`CAMetalLayer` 呈现 + 真实 `MTLDrawable.presentedTime` + 四方向触控/拖动/键盘 + 中文 `NSTextInputClient` + 重连 + `101 px` 边缘 RGB 核查 + 去 Homebrew 依赖），最多 4 个工程日完成第二台 Mac 复核。按路线 4.2.2 的 720p / 60 fps 与包体预算验收。
 - [ ] **R1 发行加固阶段**再验证当前 Manager × 当前 / 上一窗口、上一 Manager × 当前窗口，以及双向 `LOCAL_PEERTOKEN`、`SCM_RIGHTS` 心跳流（D1 W1–W5）。
@@ -460,10 +459,10 @@ N12 未重复 A7。B7 仅收紧 ADB 的回环访问，启动器自然退出，�
 
 ## E　实现时的仓库检查
 
-下面按当前路径分组。先核对当时主线的项目要求，未合并分支专属测试只在含相应变更的检出运行。下列任务属于实施期验证，本次未在 Mac 或 CI 运行。
+按当时的主线分组，未合并分支专属测试只在含相应变更的检出运行。下列命令供复验，已执行范围分别见 F、G 和相关 PR。
 
 - **托管 CI。** Manager [Windows 完整工作流](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/.github/workflows/ci.yml#L98-L127) 列出 14 项 Node 测试，另有 [Ubuntu create-cancel](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/.github/workflows/ci.yml#L271-L287) 1 项。主线已覆盖 15/15 个入口。Linux 有 Darwin ARM64 交叉 vet。[macos-15](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/.github/workflows/ci.yml#L226-L269) 按条件执行原生 Go vet / test，跳过 `merge_group` 和纯文档变更。Darwin 导入图要求原生 arm64 + `CGO_ENABLED=1` 和文件级断言，交叉检查或跳过作业不得代签。把策略、协议、回放和故障注入的可移植部分放到可持续运行的托管任务。遵循仓库规定，不新增自托管 runner。
-- **Core。** [#476](https://github.com/ModAVD/ModAVD/pull/476) 的 [组件与打包冒烟](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/.github/workflows/macos-p0-smoke.yml) 保留。将新 Next 验包、协议和不兼容制品负例接到对应任务。目录迁移和测试发现的联动见[迁移表](ModAVD-macOS-Next-Layout.md)。同批加入 `tests/contracts/**` 路径触发和责任人规则。仅修改 JSON 样例也必须有实际解析与回放结果。
+- **Core。** [#476](https://github.com/ModAVD/ModAVD/pull/476) 的 [组件与打包冒烟](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/.github/workflows/macos-p0-smoke.yml) 保留。将新 Next 验包、协议和不兼容制品负例接到对应任务。目录迁移和测试发现的联动见[迁移表](ModAVD-macOS-Next-Layout.md)。[Core #804](https://github.com/ModAVD/ModAVD/pull/804) 负责 B3.2 的样例、原生回放与摘要校验。仅修改 JSON 样例也必须有实际解析与回放结果。
 - **实体 Mac。** HVF、真实 Android、Apple Silicon 进程链、下载隔离、Keychain、APFS、睡眠、音频和 GUI 单独留证。未执行项写“未覆盖”，托管任务通过不能抵扣 D3 的实机项目。
 
 **Manager。** 使用 [go.mod](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/go.mod) 指定的工具链。当前为 Go 1.26.0、toolchain go1.26.5。原生 Darwin ARM64 + cgo 验证，交叉 vet 另列。下列 Go 命令在 Mac 运行，使用原生 ARM64 工具链，核对 `go env` 实际结果依次为 `darwin`、`arm64`、`1`。在私有临时目录定义唯一输出文件 `DARWIN_GRAPH`，成功后按迁移表 6.2 检查 JSON 对象流及必含文件，空图不通过。
@@ -471,7 +470,7 @@ N12 未重复 A7。B7 仅收紧 ADB 的回环访问，启动器自然退出，�
 ```sh
 export CGO_ENABLED=1
 go env GOOS GOARCH CGO_ENABLED
-go list -deps -json ./... > "${DARWIN_GRAPH:?set a fresh private output path}"
+go list -deps -export -json ./... > "${DARWIN_GRAPH:?set a fresh private output path}"
 gofmt -l .
 go vet ./...
 go test ./...

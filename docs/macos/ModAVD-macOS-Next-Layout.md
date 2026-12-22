@@ -136,7 +136,7 @@ Core 的[源码包说明](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2d
 
 在 Manager 仓库根运行 `go test -count=1 ./scripts/archcheck` 可独立验证夹具。在原生 Apple Silicon Mac 上执行 `CGO_ENABLED=1 go test -tags=archcheck -count=1 -v ./scripts/archcheck`，同时生成三平台生产图，按 `pkg.Module != nil && pkg.Module.Main` 筛选原始源码。标签只启用测试入口。反例、符号检查和例外表见 Manager 的 `scripts/archcheck/README.md`。
 
-依赖检查独立接入 Manager CI，原生 cgo 与 Ubuntu 的 Darwin 无 cgo 交叉 vet 分别验证。
+[Manager #593](https://github.com/ModAVD/ModAVDManager/pull/593) 拆分托管任务。Ubuntu 在 PR 和合并队列中检查 Linux 与 Windows 生产图，并编译 Darwin 无 cgo 的全部测试包。macos-15 只检查原生 Darwin cgo 图。交叉 vet 单独保留。
 
 1. **导入图。** N1 在 Windows amd64、Linux amd64 和 Darwin arm64 分别采集生产依赖图。以 `ImportPath / Imports` 的直接边定位违规，再检查传递可达性，防止经第三包绕回。测试导入另列。Darwin 以 6.2.1 的原生作业为准。
 2. **方向。** 对新业务代码限定 `cli/ui/mcp → emu 用例`，禁止入口绕过用例直达启动、进程、窗口、磁盘变更与版本选择。禁止 `root → engine`、`engine → emu`、`emu/<功能包> → emu`、`contract → 业务执行包`。检查类型与方法调用时用 `go/types` 识别真正引用，保留必要的只读展示类型。
