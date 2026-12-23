@@ -1,0 +1,968 @@
+From ae03b88319fe1ee4accf272e9d691554b7b9de6e Mon Sep 17 00:00:00 2001
+From: groupagent-android-emulator-graphics
+ <groupagent-android-emulator-graphics@google.com>
+Date: Tue, 8 Dec 2026 17:08:48 +0000
+Subject: [PATCH] fix(host): Drain pending commands on ASG stream teardown
+
+When a guest thread exits under virtio-gpu, ~GfxStreamConnectionManager
+releases its per-thread AddressSpaceStream (mesa3d 1757844ab624).
+~AddressSpaceStream waits until host RingStream::type1Read copies all
+pending bytes out of the to_host ring, then drops the ring blob. Host
+VirtioGpuFrontend::detachResource enqueues destroy_handle(), which
+calls RendererImpl::addressSpaceGraphicsConsumerDestroy().
+
+Previously, addressSpaceGraphicsConsumerDestroy() immediately called
+RenderThread::waitForFinished(), which sets mDecodersShouldStop = true.
+If that thread's RenderThread was waiting inside VkDecoder::Impl::decode
+for an earlier seqno from a still-running sibling thread, it aborted
+and returned without executing the command or advancing the process
+seqno counter, deadlocking surviving threads in the process behind the
+skipped sequence number (observed in multithreaded dEQP-VK.api and
+dEQP-EGL sharing CTS runs).
+
+Wait gracefully before forcing decoders to stop on ASG stream teardown:
+
+- Add RenderThread::waitForFinishedGracefully(timeout), which waits on
+  mFinishedSignal without setting mDecodersShouldStop (pairing acquire
+  on mFinished with release in setFinished()).
+- In RendererImpl::addressSpaceGraphicsConsumerDestroy(), wait up to
+  5 s via waitForFinishedGracefully() so already-received packets from
+  an exiting thread in a live process finish decoding and exit via
+  ASG_HOST_STATE_EXIT, falling back to waitForFinished() on timeout so
+  a wedged guest stream or shutdown/preload teardown cannot stall
+  ProcessCleanupThread or snapshot pre-save cleanup waits (15 s).
+- In VirtioGpuContext::Destroy(), mark the guest process dead before
+  destroying any remaining mAddressSpaceHandles so whole-context
+  teardown unblocks stuck RenderThreads promptly without waiting for
+  the graceful drain timeout.
+- Add 4 RenderThreadDeadlockTest cases in host/frame_buffer_unittest.cpp
+  covering live out-of-order drain, prompt unblock on guest process
+  death, bounded graceful timeout without stopping decoders, and
+  VirtioGpuContext::Destroy with a stuck ASG handle.
+
+Checked with clang -fsyntax-only (Linux build_variables.bzl flags,
+-Werror); not built or run locally.
+
+Bug: 594706537
+Test: presubmit
+Change-Id: Icbe178cfdb9f65a136e096a7cbce3933c4159aa1
+
+[ModAVD backport: the graceful wait also ends as soon as the guest process is
+dead, and waitForFinished() then stops the thread at once. When a guest
+process is killed, its kernel detaches the ring blobs first and destroys the
+context afterwards, so destroy_handle() usually starts while the process
+still counts as alive. Decoders that wait for a sequence number notice the
+death by themselves, but RingStream does not: a thread that waits for the
+rest of a large transfer, or for the guest to take a reply, only stops when
+waitForFinished() calls RingStream::requestExit() (our patch 0014). With the
+upstream wait alone it would hold the cleanup worker for the full 5 s, once
+per such thread. The RenderThread keeps a reference to the process resources
+for this check, because the guest reuses context ids. The wait slice is 10 ms
+instead of 100 ms so that the death is noticed soon. Two tests are added: a
+large transfer of a process that is already dead, and of one that dies while
+its stream is being destroyed.]
+(cherry picked from commit a3ba6754300678190ebf9b41c3f948b73af869f4)
+---
+ host/BUILD.bazel               |   1 +
+ host/frame_buffer_unittest.cpp | 635 +++++++++++++++++++++++++++++++++
+ host/render_thread.cpp         |  63 +++-
+ host/render_thread.h           |  18 +
+ host/renderer_impl.cpp         |  14 +-
+ host/virtio_gpu_context.cpp    |  13 +-
+ 6 files changed, 733 insertions(+), 11 deletions(-)
+
+diff --git a/host/BUILD.bazel b/host/BUILD.bazel
+index e99f8917d..515275865 100644
+--- a/host/BUILD.bazel
++++ b/host/BUILD.bazel
+@@ -257,6 +257,7 @@ cc_test(
+         "//host/testlibs/oswindow:gfxstream_oswindow_test_support",
+         "//host/testlibs/support:gfxstream_host_testing_support",
+         "//host/vulkan:gfxstream_vulkan_server",
++        "//host/vulkan/cereal:gfxstream_vulkan_cereal",
+         "@com_google_googletest//:gtest",
+         "@com_google_googletest//:gtest_main",
+     ],
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index 515ad4d6e..9af54f818 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -46,12 +46,14 @@
+ #include "host/gl/emulation_gl.h"
+ #include "host/gl/yuv_converter.h"
+ #include "host/vulkan/trivial_stream.h"
++#include "goldfish_vk_marshaling.h"
+ #include "host/renderControl_dec/renderControl_opcodes.h"
+ #undef OP_last
+ #include "render_channel_impl.h"
+ #include "render_control.h"
+ #include "render_thread_info.h"
+ #include "renderer_impl.h"
++#include "virtio_gpu_context.h"
+ #include "gfxstream/host/address_space_device.h"
+ #include "render-utils/address_space_operations.h"
+ 
+@@ -1706,6 +1708,639 @@ TEST_F(RenderThreadDeadlockTest, RendererImplAsgFailedLoadCleansUpParkedPostLoad
+     renderer->addressSpaceGraphicsConsumerDestroy(badConsumer);
+ }
+ 
++namespace seqno_drain_test {
++
++constexpr auto kWaitTimeout = std::chrono::seconds(3);
++constexpr auto kSettleDelay = std::chrono::milliseconds(50);
++
++std::vector<uint8_t> BuildVkTraceAsyncPacket(uint32_t seqno, uint64_t traceId) {
++    std::vector<uint8_t> pkt(20, 0);
++    const uint32_t opcode = OP_vkTraceAsyncGOOGLE;
++    const uint32_t packetLen = static_cast<uint32_t>(pkt.size());
++    std::memcpy(pkt.data(), &opcode, sizeof(opcode));
++    std::memcpy(pkt.data() + 4, &packetLen, sizeof(packetLen));
++    std::memcpy(pkt.data() + 8, &seqno, sizeof(seqno));
++    std::memcpy(pkt.data() + 12, &traceId, sizeof(traceId));
++    return pkt;
++}
++
++std::vector<uint8_t> BuildVkEnumerateInstanceVersionPacket(uint32_t seqno) {
++    std::vector<uint8_t> pkt(16, 0);
++    const uint32_t opcode = OP_vkEnumerateInstanceVersion;
++    const uint32_t packetLen = static_cast<uint32_t>(pkt.size());
++    const uint32_t apiVersionIn = 0;
++    std::memcpy(pkt.data(), &opcode, sizeof(opcode));
++    std::memcpy(pkt.data() + 4, &packetLen, sizeof(packetLen));
++    std::memcpy(pkt.data() + 8, &seqno, sizeof(seqno));
++    std::memcpy(pkt.data() + 12, &apiVersionIn, sizeof(apiVersionIn));
++    return pkt;
++}
++
++asg_context AttachAsgView(char* ringStorage) {
++    char* writeBuffer = ringStorage + kAsgConsumerRingStorageSize;
++    asg_context ctx = {};
++    ctx.to_host = reinterpret_cast<struct ring_buffer*>(
++        ringStorage + offsetof(struct asg_ring_storage, to_host));
++    ctx.to_host_large_xfer.ring = reinterpret_cast<struct ring_buffer*>(
++        ringStorage + offsetof(struct asg_ring_storage, to_host_large_xfer));
++    ctx.from_host_large_xfer.ring = reinterpret_cast<struct ring_buffer*>(
++        ringStorage + offsetof(struct asg_ring_storage, from_host_large_xfer));
++    ctx.buffer = writeBuffer;
++    ctx.buffer_size = kAsgWriteBufferSize;
++    ctx.host_state = reinterpret_cast<asg_host_state*>(&ctx.to_host->state);
++    ctx.ring_config = reinterpret_cast<asg_ring_config*>(ctx.to_host->config);
++    ring_buffer_init_view_only(&ctx.to_host_large_xfer.view,
++                               reinterpret_cast<uint8_t*>(writeBuffer), kAsgWriteBufferSize);
++    ring_buffer_init_view_only(&ctx.from_host_large_xfer.view,
++                               reinterpret_cast<uint8_t*>(writeBuffer), kAsgWriteBufferSize);
++    return ctx;
++}
++
++void SendAsgBytes(const std::function<void()>& notifyHost, asg_context& ctx, uint32_t& writeOffset,
++                  const void* data, uint32_t len) {
++    ASSERT_LE(writeOffset + len, ctx.buffer_size);
++    std::memcpy(ctx.buffer + writeOffset, data, len);
++    asg_type1_xfer xfer = {.offset = writeOffset, .size = len};
++    writeOffset += len;
++    ASSERT_EQ(1, ring_buffer_write(ctx.to_host, &xfer, sizeof(xfer), 1));
++    notifyHost();
++}
++
++bool WaitAsgToHostDrained(const asg_context& ctx, std::chrono::milliseconds timeout) {
++    const auto deadline = std::chrono::steady_clock::now() + timeout;
++    while (ring_buffer_available_read(ctx.to_host, 0) != 0) {
++        if (std::chrono::steady_clock::now() >= deadline) {
++            return false;
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    return true;
++}
++
++bool WaitAsgReplyBytes(asg_context& ctx, size_t expectedBytes, std::chrono::milliseconds timeout) {
++    const auto deadline = std::chrono::steady_clock::now() + timeout;
++    while (ring_buffer_available_read(ctx.from_host_large_xfer.ring,
++                                      &ctx.from_host_large_xfer.view) < expectedBytes) {
++        if (std::chrono::steady_clock::now() >= deadline) {
++            return false;
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    std::vector<uint8_t> reply(expectedBytes, 0);
++    return ring_buffer_view_read(ctx.from_host_large_xfer.ring, &ctx.from_host_large_xfer.view,
++                                 reply.data(), reply.size(), 1) == 1;
++}
++
++bool PerformAsgHandshake(const std::function<void()>& notifyHost, asg_context& ctx,
++                         uint32_t& writeOffset) {
++    struct {
++        uint32_t flags = 0;
++        uint32_t opcode = OP_rcGetRendererVersion;
++        uint32_t packetLen = 8;
++    } msg;
++    static_assert(sizeof(msg) == 12);
++    SendAsgBytes(notifyHost, ctx, writeOffset, &msg, sizeof(msg));
++    return WaitAsgReplyBytes(ctx, sizeof(GLint), kWaitTimeout);
++}
++
++struct AsgTestEndpoint {
++    std::vector<char> mem;
++    asg_context ctx = {};
++    address_space_device_control_ops ops = {};
++    uint32_t handle = 0;
++    uint32_t writeOffset = 0;
++
++    AsgTestEndpoint(address_space_device_control_ops asgOps, uint32_t ctxId, const char* name)
++        : mem(kAsgConsumerRingStorageSize + kAsgWriteBufferSize, 0), ops(asgOps) {
++        AddressSpaceCreateInfo ci = {};
++        ci.handle = ops.gen_handle();
++        ci.type = ADDRESS_SPACE_CONTEXT_TYPE_VIRTIO_GPU_GRAPHICS;
++        ci.createRenderThread = true;
++        ci.externalAddr = mem.data();
++        ci.externalAddrSize = mem.size();
++        ci.virtioGpuContextId = ctxId;
++        ci.contextName = name;
++        ci.contextNameSize = static_cast<uint32_t>(std::strlen(name));
++        ops.create_instance(ci);
++        handle = ci.handle;
++        ctx = AttachAsgView(mem.data());
++    }
++
++    void notify() {
++        AddressSpaceDevicePingInfo ping = {.metadata = ASG_NOTIFY_AVAILABLE};
++        ops.ping_at_hva(handle, &ping);
++    }
++
++    bool performHandshake() {
++        return PerformAsgHandshake([this] { notify(); }, ctx, writeOffset);
++    }
++
++    void sendBytes(const void* data, uint32_t len) {
++        SendAsgBytes([this] { notify(); }, ctx, writeOffset, data, len);
++    }
++
++    bool waitToHostDrained(std::chrono::milliseconds timeout) const {
++        return WaitAsgToHostDrained(ctx, timeout);
++    }
++
++    bool waitReplyBytes(size_t expectedBytes, std::chrono::milliseconds timeout) {
++        return WaitAsgReplyBytes(ctx, expectedBytes, timeout);
++    }
++};
++
++struct AsgProcessGuard {
++    FrameBuffer* fb = nullptr;
++    uint32_t ctxId = 0;
++    bool signalDeadOnExit = true;
++
++    ~AsgProcessGuard() {
++        if (fb && signalDeadOnExit) {
++            fb->signalGuestProcessDead(ctxId);
++        }
++        GetAsgOperations().clear();
++        AddressSpaceGraphicsContext::clear();
++        AddressSpaceGraphicsContext::setConsumer({});
++        if (fb) {
++            fb->waitForAllPendingCleanups(std::chrono::seconds(2));
++        }
++    }
++};
++
++struct ScopedJoinThread {
++    std::thread thread;
++    std::function<void()> onTeardown;
++
++    ~ScopedJoinThread() {
++        if (onTeardown) {
++            onTeardown();
++        }
++        if (thread.joinable()) {
++            thread.join();
++        }
++    }
++};
++
++void InstallRendererConsumer(const std::shared_ptr<RendererImpl>& renderer) {
++    AddressSpaceGraphicsContext::setConsumer(ConsumerInterface{
++        .create = [renderer](const AsgConsumerCreateInfo& info, Stream* loadStream) {
++            return renderer->addressSpaceGraphicsConsumerCreate(info, loadStream);
++        },
++        .destroy = [renderer](void* consumer) {
++            renderer->addressSpaceGraphicsConsumerDestroy(consumer);
++        },
++        .preSave = [renderer](void* consumer) {
++            renderer->addressSpaceGraphicsConsumerPreSave(consumer);
++        },
++        .globalPreSave = [renderer]() { renderer->pauseAllPreSave(); },
++        .save = [renderer](void* consumer, Stream* stream) {
++            renderer->addressSpaceGraphicsConsumerSave(consumer, stream);
++        },
++        .globalPostSave = [renderer]() { renderer->resumeAll(); },
++        .postSave = [renderer](void* consumer) {
++            renderer->addressSpaceGraphicsConsumerPostSave(consumer);
++        },
++        .postLoad = [renderer](void* consumer) {
++            renderer->addressSpaceGraphicsConsumerRegisterPostLoadRenderThread(consumer);
++        },
++        .globalPreLoad = []() {},
++        .reloadRingConfig = [renderer](void* consumer) {
++            renderer->addressSpaceGraphicsConsumerReloadRingConfig(consumer);
++        },
++        .waitForPause = [renderer](void* consumer) {
++            return renderer->addressSpaceGraphicsConsumerWaitForPause(consumer);
++        },
++        .cancelPreSave = [renderer](void* consumer) {
++            renderer->addressSpaceGraphicsConsumerCancelPreSave(consumer);
++        },
++    });
++}
++
++}  // namespace seqno_drain_test
++
++TEST_F(RenderThreadDeadlockTest, AsgDestroyDrainsOutOfOrderVkPacketForLiveProcess) {
++    auto fb = FrameBuffer::getFB();
++    ASSERT_NE(nullptr, fb);
++    if (!fb->hasEmulationVk()) {
++        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
++    }
++
++    constexpr uint32_t kCtxId = 12371;
++    fb->createGraphicsProcessResources(kCtxId);
++    auto renderer = std::make_shared<RendererImpl>();
++    seqno_drain_test::InstallRendererConsumer(renderer);
++    auto ops = GetAsgOperations();
++
++    seqno_drain_test::AsgTestEndpoint exitingThread(ops, kCtxId, "deqp-exiting");
++    seqno_drain_test::AsgTestEndpoint siblingThread(ops, kCtxId, "deqp-sibling");
++    // Declared after endpoints so ASG RenderThreads stop before backing memory is freed.
++    seqno_drain_test::AsgProcessGuard guard{fb, kCtxId};
++
++    ASSERT_TRUE(exitingThread.performHandshake());
++    ASSERT_TRUE(siblingThread.performHandshake());
++
++    auto* seqnoPtr = fb->getProcessResources(kCtxId)->getSequenceNumberPtr();
++    ASSERT_EQ(0u, seqnoPtr->load());
++
++    // Exiting guest thread flushes async seqno=2 while sibling still holds seqno=1, then waits
++    // until host RingStream::type1Read() empties to_host (matching ~AddressSpaceStream) before
++    // releasing its virtio-gpu ring blob.
++    const auto asyncSeqno2 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/102);
++    exitingThread.sendBytes(asyncSeqno2.data(), static_cast<uint32_t>(asyncSeqno2.size()));
++    ASSERT_TRUE(exitingThread.waitToHostDrained(seqno_drain_test::kWaitTimeout));
++
++    std::atomic<bool> destroyStarted{false};
++    std::atomic<bool> destroyDone{false};
++    auto destroyPromise = std::make_shared<std::promise<void>>();
++    std::future<void> destroyFuture = destroyPromise->get_future();
++    seqno_drain_test::ScopedJoinThread destroyWorker{
++        std::thread([ops, handle = exitingThread.handle, &destroyStarted, &destroyDone,
++                     destroyPromise]() {
++            destroyStarted.store(true, std::memory_order_release);
++            ops.destroy_handle(handle);
++            destroyDone.store(true, std::memory_order_release);
++            destroyPromise->set_value();
++        }),
++        [fb, &destroyDone]() {
++            if (!destroyDone.load(std::memory_order_acquire)) {
++                fb->signalGuestProcessDead(kCtxId);
++            }
++        },
++    };
++
++    const auto startDeadline = std::chrono::steady_clock::now() + seqno_drain_test::kWaitTimeout;
++    while (!destroyStarted.load(std::memory_order_acquire)) {
++        ASSERT_LT(std::chrono::steady_clock::now(), startDeadline);
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
++    EXPECT_FALSE(destroyDone.load(std::memory_order_acquire))
++        << "ASG destroy skipped pending out-of-order seqno=2 for a live process";
++
++    // Sibling now submits seqno=1 and synchronous seqno=3; exitingThread must execute seqno=2
++    // before exiting so seqno=3 does not deadlock behind a skipped sequence number.
++    const auto asyncSeqno1 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/1, /*traceId=*/101);
++    const auto syncSeqno3 = seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(/*seqno=*/3);
++    std::vector<uint8_t> siblingBatch;
++    siblingBatch.insert(siblingBatch.end(), asyncSeqno1.begin(), asyncSeqno1.end());
++    siblingBatch.insert(siblingBatch.end(), syncSeqno3.begin(), syncSeqno3.end());
++    siblingThread.sendBytes(siblingBatch.data(), static_cast<uint32_t>(siblingBatch.size()));
++
++    EXPECT_EQ(std::future_status::ready, destroyFuture.wait_for(seqno_drain_test::kWaitTimeout))
++        << "Exiting ASG handle did not finish draining after seqno=1 arrived";
++    EXPECT_TRUE(siblingThread.waitReplyBytes(sizeof(uint32_t) + sizeof(VkResult),
++                                             seqno_drain_test::kWaitTimeout))
++        << "Sibling thread stalled waiting for skipped seqno=2 before seqno=3";
++    const auto seqnoDeadline = std::chrono::steady_clock::now() + seqno_drain_test::kWaitTimeout;
++    while (seqnoPtr->load(std::memory_order_acquire) < 3u &&
++           std::chrono::steady_clock::now() < seqnoDeadline) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    EXPECT_EQ(3u, seqnoPtr->load(std::memory_order_acquire));
++}
++
++TEST_F(RenderThreadDeadlockTest, AsgDestroyUnblocksPromptlyWhenGuestProcessDies) {
++    auto fb = FrameBuffer::getFB();
++    ASSERT_NE(nullptr, fb);
++    if (!fb->hasEmulationVk()) {
++        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
++    }
++
++    constexpr uint32_t kCtxId = 12372;
++    fb->createGraphicsProcessResources(kCtxId);
++    auto renderer = std::make_shared<RendererImpl>();
++    seqno_drain_test::InstallRendererConsumer(renderer);
++    auto ops = GetAsgOperations();
++
++    seqno_drain_test::AsgTestEndpoint stuckThread(ops, kCtxId, "dying-proc-thread");
++    seqno_drain_test::AsgProcessGuard guard{fb, kCtxId};
++
++    ASSERT_TRUE(stuckThread.performHandshake());
++
++    const auto asyncSeqno2 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/202);
++    stuckThread.sendBytes(asyncSeqno2.data(), static_cast<uint32_t>(asyncSeqno2.size()));
++    ASSERT_TRUE(stuckThread.waitToHostDrained(seqno_drain_test::kWaitTimeout));
++
++    std::atomic<bool> destroyStarted{false};
++    std::atomic<bool> destroyDone{false};
++    auto destroyPromise = std::make_shared<std::promise<void>>();
++    std::future<void> destroyFuture = destroyPromise->get_future();
++    seqno_drain_test::ScopedJoinThread destroyWorker{
++        std::thread([ops, handle = stuckThread.handle, &destroyStarted, &destroyDone,
++                     destroyPromise]() {
++            destroyStarted.store(true, std::memory_order_release);
++            ops.destroy_handle(handle);
++            destroyDone.store(true, std::memory_order_release);
++            destroyPromise->set_value();
++        }),
++        [fb, &destroyDone]() {
++            if (!destroyDone.load(std::memory_order_acquire)) {
++                fb->signalGuestProcessDead(kCtxId);
++            }
++        },
++    };
++
++    const auto startDeadline = std::chrono::steady_clock::now() + seqno_drain_test::kWaitTimeout;
++    while (!destroyStarted.load(std::memory_order_acquire)) {
++        ASSERT_LT(std::chrono::steady_clock::now(), startDeadline);
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
++    EXPECT_FALSE(destroyDone.load(std::memory_order_acquire));
++
++    // Context teardown marks the guest process dead synchronously, which must unblock the
++    // graceful drain well before the 5 s fallback timeout.
++    fb->signalGuestProcessDead(kCtxId);
++    guard.signalDeadOnExit = false;
++
++    EXPECT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::seconds(2)))
++        << "ASG destroy did not unblock promptly after guest process death";
++}
++
++namespace seqno_drain_test {
++
++// Leaves |endpoint| as a guest does that is killed in the middle of a large (type 3) transfer.
++// The RenderThread then waits in RingStream::readRaw(), which does not look at the process.
++void StartLargeTransferAndStop(AsgTestEndpoint& endpoint) {
++    const std::vector<uint8_t> firstHalf(1024, 0);
++    __atomic_store_n(&endpoint.ctx.ring_config->transfer_size,
++                     static_cast<uint32_t>(2 * firstHalf.size()), __ATOMIC_RELEASE);
++    __atomic_store_n(&endpoint.ctx.ring_config->transfer_mode, 3u, __ATOMIC_RELEASE);
++    auto& large = endpoint.ctx.to_host_large_xfer;
++    ASSERT_EQ(1, ring_buffer_view_write(large.ring, &large.view, firstHalf.data(),
++                                        static_cast<uint32_t>(firstHalf.size()), 1));
++    endpoint.notify();
++    const auto deadline = std::chrono::steady_clock::now() + kWaitTimeout;
++    while (ring_buffer_available_read(large.ring, &large.view) != 0) {
++        ASSERT_LT(std::chrono::steady_clock::now(), deadline);
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++}
++
++}  // namespace seqno_drain_test
++
++TEST_F(RenderThreadDeadlockTest, AsgDestroyDoesNotDrainLargeTransferOfDeadProcess) {
++    auto fb = FrameBuffer::getFB();
++    ASSERT_NE(nullptr, fb);
++
++    constexpr uint32_t kCtxId = 12375;
++    fb->createGraphicsProcessResources(kCtxId);
++    auto renderer = std::make_shared<RendererImpl>();
++    seqno_drain_test::InstallRendererConsumer(renderer);
++    auto ops = GetAsgOperations();
++
++    seqno_drain_test::AsgTestEndpoint killed(ops, kCtxId, "killed-mid-xfer");
++    seqno_drain_test::AsgProcessGuard guard{fb, kCtxId};
++    ASSERT_TRUE(killed.performHandshake());
++    ASSERT_NO_FATAL_FAILURE(seqno_drain_test::StartLargeTransferAndStop(killed));
++
++    // The context is gone and its id is already taken by a new process.
++    fb->getProcessResources(kCtxId)->setGuestProcessDead(true);
++    fb->removeGraphicsProcessResources(kCtxId);
++    fb->createGraphicsProcessResources(kCtxId);
++
++    const auto start = std::chrono::steady_clock::now();
++    ops.destroy_handle(killed.handle);
++    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
++}
++
++TEST_F(RenderThreadDeadlockTest, AsgDestroyStopsDrainingLargeTransferWhenGuestProcessDies) {
++    auto fb = FrameBuffer::getFB();
++    ASSERT_NE(nullptr, fb);
++
++    constexpr uint32_t kCtxId = 12376;
++    fb->createGraphicsProcessResources(kCtxId);
++    auto renderer = std::make_shared<RendererImpl>();
++    seqno_drain_test::InstallRendererConsumer(renderer);
++    auto ops = GetAsgOperations();
++
++    seqno_drain_test::AsgTestEndpoint killed(ops, kCtxId, "killed-mid-xfer");
++    seqno_drain_test::AsgProcessGuard guard{fb, kCtxId};
++    ASSERT_TRUE(killed.performHandshake());
++    ASSERT_NO_FATAL_FAILURE(seqno_drain_test::StartLargeTransferAndStop(killed));
++
++    // As the guest kernel does it: the ring blob is detached first, the context destroyed next.
++    auto destroyFuture =
++        std::async(std::launch::async, [ops, handle = killed.handle] { ops.destroy_handle(handle); });
++    EXPECT_EQ(std::future_status::timeout, destroyFuture.wait_for(std::chrono::milliseconds(200)))
++        << "the stream of a live process was not given time to drain";
++
++    fb->signalGuestProcessDead(kCtxId);
++    guard.signalDeadOnExit = false;
++    EXPECT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::seconds(2)))
++        << "ASG destroy went on waiting for a dead guest process";
++}
++
++TEST_F(RenderThreadDeadlockTest, RenderThreadWaitForFinishedGracefullyTimesOutWithoutStoppingDecoders) {
++    auto fb = FrameBuffer::getFB();
++    ASSERT_NE(nullptr, fb);
++    if (!fb->hasEmulationVk()) {
++        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
++    }
++
++    constexpr uint32_t kCtxId = 12373;
++    fb->createGraphicsProcessResources(kCtxId);
++
++    std::mutex threadMu;
++    RenderThread* capturedThread = nullptr;
++    AddressSpaceGraphicsContext::setConsumer(ConsumerInterface{
++        .create = [&threadMu, &capturedThread](const AsgConsumerCreateInfo& info,
++                                               Stream* loadStream) -> ConsumerHandle {
++            auto* thread = new RenderThread(info, loadStream);
++            {
++                std::lock_guard<std::mutex> lock(threadMu);
++                capturedThread = thread;
++            }
++            thread->start();
++            return static_cast<ConsumerHandle>(thread);
++        },
++        .destroy = [](ConsumerHandle consumer) {
++            auto* thread = static_cast<RenderThread*>(consumer);
++            thread->waitForFinished();
++            {
++                gfxstream::base::AutoLock driverLock(*graphicsDriverLock());
++                thread->sendExitSignal();
++                thread->wait();
++            }
++            delete thread;
++        },
++        .preSave = [](ConsumerHandle) {},
++        .globalPreSave = []() {},
++        .save = [](ConsumerHandle, Stream*) {},
++        .globalPostSave = []() {},
++        .postSave = [](ConsumerHandle) {},
++        .postLoad = [](ConsumerHandle) {},
++        .globalPreLoad = []() {},
++        .reloadRingConfig = [](ConsumerHandle) {},
++    });
++
++    std::vector<char> asgMemory(kAsgConsumerRingStorageSize + kAsgWriteBufferSize, 0);
++    AddressSpaceCreateInfo createInfo = {};
++    createInfo.handle = 1;
++    createInfo.type = ADDRESS_SPACE_CONTEXT_TYPE_VIRTIO_GPU_GRAPHICS;
++    createInfo.createRenderThread = true;
++    createInfo.externalAddr = asgMemory.data();
++    createInfo.externalAddrSize = asgMemory.size();
++    createInfo.virtioGpuContextId = kCtxId;
++    createInfo.contextName = "graceful-timeout";
++    createInfo.contextNameSize = 16;
++
++    auto asg = std::make_unique<AddressSpaceGraphicsContext>(createInfo);
++    struct LocalGuard {
++        FrameBuffer* fb = nullptr;
++        uint32_t ctxId = 0;
++        std::unique_ptr<AddressSpaceGraphicsContext>* asg = nullptr;
++        ~LocalGuard() {
++            if (fb) {
++                fb->signalGuestProcessDead(ctxId);
++            }
++            if (asg) {
++                asg->reset();
++            }
++            AddressSpaceGraphicsContext::clear();
++            AddressSpaceGraphicsContext::setConsumer({});
++            if (fb) {
++                fb->waitForAllPendingCleanups(std::chrono::seconds(2));
++            }
++        }
++    } guard{fb, kCtxId, &asg};
++
++    RenderThread* thread = nullptr;
++    {
++        std::lock_guard<std::mutex> lock(threadMu);
++        thread = capturedThread;
++    }
++    ASSERT_NE(nullptr, thread);
++
++    asg_context guestCtx = seqno_drain_test::AttachAsgView(asgMemory.data());
++    uint32_t writeOffset = 0;
++    auto notify = [&asg]() {
++        AddressSpaceDevicePingInfo ping = {.metadata = ASG_NOTIFY_AVAILABLE};
++        asg->perform(&ping);
++    };
++    ASSERT_TRUE(seqno_drain_test::PerformAsgHandshake(notify, guestCtx, writeOffset));
++
++    const auto asyncSeqno2 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/302);
++    seqno_drain_test::SendAsgBytes(notify, guestCtx, writeOffset, asyncSeqno2.data(),
++                                   static_cast<uint32_t>(asyncSeqno2.size()));
++    ASSERT_TRUE(seqno_drain_test::WaitAsgToHostDrained(guestCtx, seqno_drain_test::kWaitTimeout));
++
++    // Bounded graceful wait must time out without forcing decoders to stop or skipping seqno=2.
++    EXPECT_FALSE(thread->waitForFinishedGracefully(std::chrono::milliseconds(50)));
++    EXPECT_FALSE(thread->isFinished());
++
++    // Advance seqno=1 and verify the thread still decodes seqno=2 (proving waitForFinishedGracefully
++    // left mDecodersShouldStop false).
++    auto* seqnoPtr = fb->getProcessResources(kCtxId)->getSequenceNumberPtr();
++    seqnoPtr->store(1u, std::memory_order_release);
++    const auto seqnoDeadline = std::chrono::steady_clock::now() + seqno_drain_test::kWaitTimeout;
++    while (seqnoPtr->load(std::memory_order_acquire) < 2u &&
++           std::chrono::steady_clock::now() < seqnoDeadline) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    EXPECT_EQ(2u, seqnoPtr->load(std::memory_order_acquire));
++
++    // Queue another blocked packet (seqno=4 without seqno=3) and verify forced waitForFinished()
++    // via ASG destruction unblocks and exits cleanly.
++    const auto asyncSeqno4 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/4, /*traceId=*/304);
++    seqno_drain_test::SendAsgBytes(notify, guestCtx, writeOffset, asyncSeqno4.data(),
++                                   static_cast<uint32_t>(asyncSeqno4.size()));
++    ASSERT_TRUE(seqno_drain_test::WaitAsgToHostDrained(guestCtx, seqno_drain_test::kWaitTimeout));
++    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
++
++    std::atomic<bool> destroyDone{false};
++    auto destroyPromise = std::make_shared<std::promise<void>>();
++    std::future<void> destroyFuture = destroyPromise->get_future();
++    seqno_drain_test::ScopedJoinThread destroyWorker{
++        std::thread([asgToDestroy = std::move(asg), &destroyDone, destroyPromise]() mutable {
++            asgToDestroy.reset();
++            destroyDone.store(true, std::memory_order_release);
++            destroyPromise->set_value();
++        }),
++        [fb, &destroyDone]() {
++            if (!destroyDone.load(std::memory_order_acquire)) {
++                fb->signalGuestProcessDead(kCtxId);
++            }
++        },
++    };
++    EXPECT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::seconds(2)));
++}
++
++TEST_F(RenderThreadDeadlockTest, VirtioGpuContextDestroyUnblocksStuckAsgHandlePromptly) {
++    auto fb = FrameBuffer::getFB();
++    ASSERT_NE(nullptr, fb);
++    if (!fb->hasEmulationVk()) {
++        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
++    }
++
++    constexpr uint32_t kCtxId = 12374;
++    constexpr uint32_t kResourceId = 1;
++    auto renderer = std::make_shared<RendererImpl>();
++    seqno_drain_test::InstallRendererConsumer(renderer);
++    auto ops = GetAsgOperations();
++
++    FeatureSet blobFeatures = {};
++    struct stream_renderer_create_blob blobArgs = {
++        .blob_mem = STREAM_BLOB_MEM_HOST3D,
++        .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
++        .blob_id = 0,
++        .size = kAsgConsumerRingStorageSize + kAsgWriteBufferSize,
++    };
++    auto resourceOpt = VirtioGpuResource::Create(blobFeatures, /*pageSize=*/4096, kCtxId,
++                                                 kResourceId, /*createArgs=*/nullptr, &blobArgs,
++                                                 /*handle=*/nullptr);
++    ASSERT_TRUE(resourceOpt.has_value());
++
++    auto contextOpt =
++        VirtioGpuContext::Create(renderer, kCtxId, "ctx-destroy-seqno", /*capsetId=*/0);
++    ASSERT_TRUE(contextOpt.has_value());
++    seqno_drain_test::AsgProcessGuard guard{fb, kCtxId};
++
++    ASSERT_EQ(0, contextOpt->CreateAddressSpaceGraphicsInstance(ops, *resourceOpt));
++    const auto asgIt = contextOpt->AsgInstances().find(kResourceId);
++    ASSERT_NE(asgIt, contextOpt->AsgInstances().end());
++    const uint32_t asgHandle = asgIt->second;
++
++    void* mappedAddr = nullptr;
++    uint64_t mappedSize = 0;
++    ASSERT_EQ(0, resourceOpt->Map(&mappedAddr, &mappedSize));
++    ASSERT_NE(nullptr, mappedAddr);
++
++    asg_context guestCtx = seqno_drain_test::AttachAsgView(static_cast<char*>(mappedAddr));
++    uint32_t writeOffset = 0;
++    auto notify = [ops, asgHandle]() {
++        AddressSpaceDevicePingInfo ping = {.metadata = ASG_NOTIFY_AVAILABLE};
++        ops.ping_at_hva(asgHandle, &ping);
++    };
++    ASSERT_TRUE(seqno_drain_test::PerformAsgHandshake(notify, guestCtx, writeOffset));
++
++    const auto asyncSeqno2 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/402);
++    seqno_drain_test::SendAsgBytes(notify, guestCtx, writeOffset, asyncSeqno2.data(),
++                                   static_cast<uint32_t>(asyncSeqno2.size()));
++    ASSERT_TRUE(seqno_drain_test::WaitAsgToHostDrained(guestCtx, seqno_drain_test::kWaitTimeout));
++    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
++
++    // VirtioGpuContext::Destroy() must mark the process dead before destroying remaining ASG
++    // handles so a RenderThread stuck on a missing seqno exits promptly instead of waiting 5 s.
++    std::atomic<bool> destroyDone{false};
++    auto destroyPromise = std::make_shared<std::promise<void>>();
++    std::future<void> destroyFuture = destroyPromise->get_future();
++    seqno_drain_test::ScopedJoinThread destroyWorker{
++        std::thread([&contextOpt, ops, &destroyDone, destroyPromise]() {
++            EXPECT_EQ(0, contextOpt->Destroy(ops));
++            destroyDone.store(true, std::memory_order_release);
++            destroyPromise->set_value();
++        }),
++        [fb, &destroyDone]() {
++            if (!destroyDone.load(std::memory_order_acquire)) {
++                fb->signalGuestProcessDead(kCtxId);
++            }
++        },
++    };
++    ASSERT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::seconds(2)))
++        << "VirtioGpuContext::Destroy did not unblock stuck ASG handle promptly";
++    guard.signalDeadOnExit = false;
++}
++
+ TEST_F(FrameBufferTest, CleanupProcGLObjects) {
+     if (!mFb->hasEmulationGl()) {
+         GTEST_SKIP() << "GL emulation not enabled.";
+diff --git a/host/render_thread.cpp b/host/render_thread.cpp
+index 41db538c4..56e005080 100644
+--- a/host/render_thread.cpp
++++ b/host/render_thread.cpp
+@@ -15,7 +15,9 @@
+ */
+ #include "render_thread.h"
+ 
++#include <algorithm>
+ #include <assert.h>
++#include <chrono>
+ #include <cstring>
+ #include <string.h>
+ #ifndef _WIN32
+@@ -336,6 +338,52 @@ void RenderThread::waitForFinished() {
+     }
+ }
+ 
++bool RenderThread::waitForFinishedGracefully(std::chrono::milliseconds timeout) {
++    const auto deadline = std::chrono::steady_clock::now() + timeout;
++    AutoLock lock(mLock);
++    while (!mFinished.load(std::memory_order_acquire)) {
++        // The guest kernel detaches the ring blobs of a killed process before it destroys
++        // the context, so the process often dies only after this wait has started.
++        if (isGuestProcessDeadLocked()) {
++            return false;
++        }
++        const auto now = std::chrono::steady_clock::now();
++        if (now >= deadline) {
++            return false;
++        }
++        const auto remainingUs =
++            std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
++        // Bound each timedWait slice so a wall-clock jump cannot stall the wait and the
++        // death of the guest process is noticed soon, and keep the slice >= 1 ms so
++        // Windows millisecond rounding does not spin.
++        const uint64_t waitSliceUs = static_cast<uint64_t>(
++            std::min<int64_t>(std::max<int64_t>(remainingUs, 1000), 10000));
++        mFinishedSignal.timedWait(&mLock, gfxstream::base::getUnixTimeUs() + waitSliceUs);
++    }
++    return true;
++}
++
++bool RenderThread::isGuestProcessDead() {
++    AutoLock lock(mLock);
++    return isGuestProcessDeadLocked();
++}
++
++bool RenderThread::isGuestProcessDeadLocked() const {
++    if (!mContextProcessResources) {
++        return false;
++    }
++    const auto& resources = *mContextProcessResources;
++    return !resources || resources->isGuestProcessDead();
++}
++
++std::shared_ptr<const ProcessResources> RenderThread::lookUpContextProcessResources() {
++    std::shared_ptr<const ProcessResources> resources =
++        FrameBuffer::getFB()->getProcessResources(mContextId);
++    AutoLock lock(mLock);
++    mContextProcessResources = resources;
++    return resources;
++}
++
+ void RenderThread::sendExitSignal() {
+     AutoLock lock(mLock);
+     if (!mFinished.load(std::memory_order_relaxed)) {
+@@ -357,7 +405,7 @@ void RenderThread::setFinished() {
+     // save to snapshot while it was not even going to.
+     {
+         AutoLock lock(mLock);
+-        mFinished.store(true, std::memory_order_relaxed);
++        mFinished.store(true, std::memory_order_release);
+         if (mState != SnapshotState::Empty || mInSnapshotWait) {
+             mSnapshotSignal.broadcastAndUnlock(&lock);
+         }
+@@ -432,7 +480,7 @@ intptr_t RenderThread::main() {
+     std::shared_ptr<const ProcessResources> processResources;
+     if (mContextId && mContextId != INVALID_CONTEXT_ID) {
+         tInfo->setPuid(mContextId);
+-        processResources = FrameBuffer::getFB()->getProcessResources(mContextId);
++        processResources = lookUpContextProcessResources();
+         tInfo->setProcessResources(processResources);
+     }
+ 
+@@ -560,12 +608,11 @@ intptr_t RenderThread::main() {
+             if (!processResources) {
+                 // With virtio-gpu, process resources are keyed by the context id. m_puid may
+                 // have been overwritten by rcSetPuid() with an unrelated GLProcessPipe id.
+-                const uint64_t processResourcesId =
+-                    (mContextId && mContextId != INVALID_CONTEXT_ID) ? mContextId
+-                                                                    : tInfo->m_puid;
+-                if (processResourcesId && processResourcesId != INVALID_CONTEXT_ID) {
+-                    processResources =
+-                        FrameBuffer::getFB()->getProcessResources(processResourcesId);
++                if (mContextId && mContextId != INVALID_CONTEXT_ID) {
++                    processResources = lookUpContextProcessResources();
++                    tInfo->setProcessResources(processResources);
++                } else if (tInfo->m_puid && tInfo->m_puid != INVALID_CONTEXT_ID) {
++                    processResources = FrameBuffer::getFB()->getProcessResources(tInfo->m_puid);
+                     tInfo->setProcessResources(processResources);
+                 }
+             }
+diff --git a/host/render_thread.h b/host/render_thread.h
+index 5dcb83859..2995b6bc4 100644
+--- a/host/render_thread.h
++++ b/host/render_thread.h
+@@ -17,6 +17,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <chrono>
+ #include <memory>
+ #include <optional>
+ 
+@@ -31,6 +32,7 @@
+ namespace gfxstream {
+ namespace host {
+ 
++class ProcessResources;
+ class RenderChannelImpl;
+ 
+ // A class used to model a thread of the RenderServer. Each one of them
+@@ -55,6 +57,14 @@ class RenderThread : public gfxstream::base::Thread {
+     // Asks the thread to stop (the decoders and the RingStream reader) and blocks until it
+     // has finished. The thread cannot be used again afterwards.
+     void waitForFinished();
++    // Waits up to |timeout| for the thread to finish without forcing decoders
++    // to stop, allowing already-received commands to drain. Returns true if the
++    // thread finished before |timeout| elapsed. Gives up early if the guest process
++    // is dead: nothing is left to drain for, and a thread that waits for the rest of
++    // a transfer would never finish by itself.
++    bool waitForFinishedGracefully(std::chrono::milliseconds timeout);
++    // Returns true if the guest process that this thread serves is known to be gone.
++    bool isGuestProcessDead();
+ 
+     void pausePreSnapshot();
+     void resume();
+@@ -81,6 +91,10 @@ class RenderThread : public gfxstream::base::Thread {
+     virtual intptr_t main();
+     void setFinished();
+     void waitForExitSignal();
++    bool isGuestProcessDeadLocked() const;
++    // Looks up the resources of the virtio-gpu context |mContextId| and keeps a reference
++    // for isGuestProcessDead().
++    std::shared_ptr<const ProcessResources> lookUpContextProcessResources();
+ 
+     // Snapshot support.
+     enum class SnapshotState {
+@@ -132,6 +146,10 @@ class RenderThread : public gfxstream::base::Thread {
+     uint32_t mContextId = 0;
+     uint32_t mCapsetId = 0;
+     std::optional<std::string> mContextName;
++    // What the last lookUpContextProcessResources() returned; unset before the first one.
++    // Null if the context was already destroyed. Guarded by mLock. This is a reference and
++    // not a lookup by context id, because the guest reuses the ids.
++    std::optional<std::shared_ptr<const ProcessResources>> mContextProcessResources;
+     // If we need to reload process resources.
+     // This happens in snapshot testing where we don't snapshot render threads.
+     std::atomic<bool> mNeedReloadProcessResources{false};
+diff --git a/host/renderer_impl.cpp b/host/renderer_impl.cpp
+index 311c3a092..5d3a55078 100644
+--- a/host/renderer_impl.cpp
++++ b/host/renderer_impl.cpp
+@@ -58,6 +58,10 @@ namespace host {
+ //   thread, which may in turn be blocked on something else.
+ static const bool kUseSubwindowThread = false;
+ static constexpr auto kCleanupTimeout = std::chrono::milliseconds(15000);
++// Graceful drain window for a closing ASG RenderThread before forcing its
++// decoders to stop. Must stay well below kCleanupTimeout so a wedged guest
++// stream cannot block snapshot pre-save cleanup waits.
++static constexpr auto kAsgGracefulFinishTimeout = std::chrono::milliseconds(5000);
+ 
+ RendererImpl::RendererImpl() = default;
+ 
+@@ -244,7 +248,15 @@ void RendererImpl::addressSpaceGraphicsConsumerDestroy(void* consumer) {
+     }
+ 
+     thread->cancelPausePreSnapshot();
+-    thread->waitForFinished();
++    if (!thread->waitForFinishedGracefully(kAsgGracefulFinishTimeout)) {
++        if (!thread->isGuestProcessDead()) {
++            GFXSTREAM_WARNING("Timed out after %" PRId64
++                              " ms waiting for ASG RenderThread @%p to drain pending commands; "
++                              "forcing decoders to stop.",
++                              static_cast<int64_t>(kAsgGracefulFinishTimeout.count()), thread);
++        }
++        thread->waitForFinished();
++    }
+     {
+         gfxstream::base::AutoLock driverLock(*graphicsDriverLock());
+         thread->sendExitSignal();
+diff --git a/host/virtio_gpu_context.cpp b/host/virtio_gpu_context.cpp
+index 320a1166c..a49803a0b 100644
+--- a/host/virtio_gpu_context.cpp
++++ b/host/virtio_gpu_context.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include "virtio_gpu_context.h"
+ 
++#include "frame_buffer.h"
+ #include "gfxstream/common/logging.h"
+ 
+ namespace gfxstream {
+@@ -37,9 +38,17 @@ std::optional<VirtioGpuContext> VirtioGpuContext::Create(RendererPtr renderer,
+ }
+ 
+ int VirtioGpuContext::Destroy(const address_space_device_control_ops& asgOps) {
++    if (!mAddressSpaceHandles.empty()) {
++        // The guest process is gone; mark it dead before destroying any
++        // remaining ASG handles so RenderThreads blocked on an earlier seqno
++        // exit promptly instead of waiting for the graceful drain timeout.
++        if (auto* fb = FrameBuffer::getFB()) {
++            if (auto processResources = fb->getProcessResources(mId)) {
++                processResources->setGuestProcessDead(true);
++            }
++        }
++    }
+     for (const auto& [_, handle] : mAddressSpaceHandles) {
+-        // Note: this can hang as is but this has only been observed to
+-        // happen during shutdown. See b/329287602#comment8.
+         asgOps.destroy_handle(handle);
+     }
+ 
