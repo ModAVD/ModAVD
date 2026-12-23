@@ -1,0 +1,184 @@
+From 536122d91f8121e6de7b31ef16be0f394e23db08 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Wed, 23 Dec 2026 05:22:39 +0100
+Subject: [PATCH] gfxstream: reserve explicit thread stacks on Windows
+
+Refs ModAVD/ModAVD#254
+---
+ common/base/BUILD.bazel                       | 12 +++
+ common/base/Thread_win32.cpp                  |  7 +-
+ common/base/Win32StackPlan_unittest.cpp       | 75 +++++++++++++++++++
+ .../gfxstream/threads/Win32StackPlan.h        | 36 +++++++++
+ 4 files changed, 128 insertions(+), 2 deletions(-)
+ create mode 100644 common/base/Win32StackPlan_unittest.cpp
+ create mode 100644 common/base/include/gfxstream/threads/Win32StackPlan.h
+
+diff --git a/common/base/BUILD.bazel b/common/base/BUILD.bazel
+index f981d3a..91e4c91 100644
+--- a/common/base/BUILD.bazel
++++ b/common/base/BUILD.bazel
+@@ -193,3 +193,15 @@ cc_test(
+         "@com_google_googletest//:gtest_main",
+     ],
+ )
++
++
++cc_test(
++    name = "modavd_win32_stack_tests",
++    srcs = ["Win32StackPlan_unittest.cpp"],
++    copts = GFXSTREAM_COMMON_COPTS,
++    target_compatible_with = ["@platforms//os:windows"],
++    deps = [
++        ":gfxstream_common_base_headers",
++        "@com_google_googletest//:gtest_main",
++    ],
++)
+diff --git a/common/base/Thread_win32.cpp b/common/base/Thread_win32.cpp
+index 56caacd..b96249f 100644
+--- a/common/base/Thread_win32.cpp
++++ b/common/base/Thread_win32.cpp
+@@ -19,7 +19,9 @@
+ 
+ #include <processthreadsapi.h>
+ 
++#include "gfxstream/StreamMemoryPolicy.h"
+ #include "gfxstream/threads/Thread.h"
++#include "gfxstream/threads/Win32StackPlan.h"
+ #include "gfxstream/system/Win32UnicodeString.h"
+ 
+ namespace gfxstream {
+@@ -45,8 +47,9 @@ bool Thread::start() {
+     bool ret = true;
+     mStarted = true;
+     DWORD threadId = 0;
+-    mThread = CreateThread(NULL, mStackSize, &Thread::thread_main, this, 0,
+-                           &threadId);
++    static const bool commitStack = streamMemoryOption("ANDROID_EMU_THREAD_STACK_COMMIT");
++    const auto plan = planWin32ThreadStack(mStackSize, commitStack);
++    mThread = CreateThread(NULL, plan.size, &Thread::thread_main, this, plan.flags, &threadId);
+     if (!mThread) {
+         // don't reset mStarted: we're artifically limiting the user's
+         // ability to retry the failed starts here.
+diff --git a/common/base/Win32StackPlan_unittest.cpp b/common/base/Win32StackPlan_unittest.cpp
+new file mode 100644
+index 0000000..f487336
+--- /dev/null
++++ b/common/base/Win32StackPlan_unittest.cpp
+@@ -0,0 +1,75 @@
++// Copyright 2025 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "gfxstream/threads/Win32StackPlan.h"
++
++#include <gtest/gtest.h>
++#include <cstdint>
++
++namespace gfxstream::base {
++namespace {
++constexpr SIZE_T KiB = 1024;
++constexpr SIZE_T MiB = KiB * KiB;
++
++TEST(ModavdWin32Stack, PreservesDefaultAndLegacyCommit) {
++    EXPECT_EQ(planWin32ThreadStack(0, false).size, SIZE_T{0});
++    EXPECT_EQ(planWin32ThreadStack(0, false).flags, DWORD{0});
++    EXPECT_EQ(planWin32ThreadStack(2 * MiB, true).size, 2 * MiB);
++    EXPECT_EQ(planWin32ThreadStack(2 * MiB, true).flags, DWORD{0});
++}
++
++TEST(ModavdWin32Stack, ReservesAtLeastPriorCapacityIncludingTheGuard) {
++    EXPECT_EQ(planWin32ThreadStack(512 * KiB, false).size, MiB + 64 * KiB);
++    EXPECT_EQ(planWin32ThreadStack(2 * MiB, false).size, 2 * MiB + 64 * KiB);
++    EXPECT_EQ(planWin32ThreadStack(2 * MiB, false).flags,
++              static_cast<DWORD>(STACK_SIZE_PARAM_IS_A_RESERVATION));
++}
++
++struct StackProbe {
++    SIZE_T reserve = 0;
++    SIZE_T commit = 0;
++    bool guard = false;
++};
++
++DWORD WINAPI probeCurrentStack(void* opaque) {
++    auto& result = *static_cast<StackProbe*>(opaque);
++    MEMORY_BASIC_INFORMATION stack{};
++    if (!VirtualQuery(&stack, &stack, sizeof(stack))) return 1;
++    auto ptr = reinterpret_cast<uintptr_t>(stack.AllocationBase);
++    while (true) {
++        MEMORY_BASIC_INFORMATION region{};
++        if (!VirtualQuery(reinterpret_cast<const void*>(ptr), &region, sizeof(region)) ||
++            region.AllocationBase != stack.AllocationBase || !region.RegionSize) break;
++        result.reserve += region.RegionSize;
++        if (region.State == MEM_COMMIT) result.commit += region.RegionSize;
++        if (region.Protect & PAGE_GUARD) result.guard = true;
++        ptr += region.RegionSize;
++    }
++    return 0;
++}
++
++TEST(ModavdWin32Stack, NativeReserveUsesGuardAndDoesNotCommitTheWholeRequest) {
++    StackProbe probe;
++    const auto plan = planWin32ThreadStack(2 * MiB, false);
++    HANDLE thread = CreateThread(nullptr, plan.size, &probeCurrentStack, &probe, plan.flags, nullptr);
++    ASSERT_NE(thread, nullptr);
++    const auto wait = WaitForSingleObject(thread, INFINITE);
++    CloseHandle(thread);
++    ASSERT_EQ(wait, DWORD{WAIT_OBJECT_0});
++    EXPECT_GE(probe.reserve, 2 * MiB + 64 * KiB);
++    EXPECT_LT(probe.commit, 2 * MiB);
++    EXPECT_TRUE(probe.guard);
++}
++}  // namespace
++}  // namespace gfxstream::base
+diff --git a/common/base/include/gfxstream/threads/Win32StackPlan.h b/common/base/include/gfxstream/threads/Win32StackPlan.h
+new file mode 100644
+index 0000000..3be0680
+--- /dev/null
++++ b/common/base/include/gfxstream/threads/Win32StackPlan.h
+@@ -0,0 +1,36 @@
++// Copyright 2025 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#pragma once
++
++#include <windows.h>
++
++namespace gfxstream::base {
++
++struct Win32StackPlan {
++    SIZE_T size;
++    DWORD flags;
++};
++
++constexpr Win32StackPlan planWin32ThreadStack(int requested, bool commitFullStack) {
++    if (requested <= 0 || commitFullStack) return {static_cast<SIZE_T>(requested), 0};
++    // The distributed Next QEMU executable reserves 1 MiB by default. Keep the
++    // old whole-MiB reservation plus space for the guard and overflow handling.
++    constexpr SIZE_T MiB = 1024 * 1024;
++    constexpr SIZE_T GuardMargin = 64 * 1024;
++    const auto rounded = (static_cast<SIZE_T>(requested) + MiB - 1) / MiB * MiB;
++    return {rounded + GuardMargin, STACK_SIZE_PARAM_IS_A_RESERVATION};
++}
++
++}  // namespace gfxstream::base

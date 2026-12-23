@@ -1,0 +1,904 @@
+From 4c2a6e9d07922ba1342ca68b746c98b63460c0db Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Wed, 23 Dec 2026 05:21:52 +0100
+Subject: [PATCH] gfxstream: reclaim large stream allocations at packet
+ boundaries
+
+Refs ModAVD/ModAVD#254
+---
+ common/base/BUILD.bazel                       |  11 +
+ common/base/BumpPool_unittest.cpp             | 109 ++++++++++
+ common/base/include/gfxstream/BumpPool.h      | 182 ++++++++++++-----
+ .../include/gfxstream/StreamMemoryPolicy.h    |  48 +++++
+ host/BUILD.bazel                              |  15 ++
+ host/read_buffer.cpp                          | 147 ++++++++------
+ host/read_buffer.h                            |  29 ++-
+ host/read_buffer_unittest.cpp                 | 192 ++++++++++++++++++
+ 8 files changed, 616 insertions(+), 117 deletions(-)
+ create mode 100644 common/base/include/gfxstream/StreamMemoryPolicy.h
+ create mode 100644 host/read_buffer_unittest.cpp
+
+diff --git a/common/base/BUILD.bazel b/common/base/BUILD.bazel
+index 7652da3..f981d3a 100644
+--- a/common/base/BUILD.bazel
++++ b/common/base/BUILD.bazel
+@@ -182,3 +182,14 @@ cc_test(
+         "@com_google_googletest//:gtest_main",
+     ],
+ )
++
++
++cc_test(
++    name = "modavd_bump_pool_tests",
++    srcs = ["BumpPool_unittest.cpp"],
++    copts = GFXSTREAM_COMMON_COPTS,
++    deps = [
++        ":gfxstream_common_base_headers",
++        "@com_google_googletest//:gtest_main",
++    ],
++)
+diff --git a/common/base/BumpPool_unittest.cpp b/common/base/BumpPool_unittest.cpp
+index 9725142..84ff4de 100644
+--- a/common/base/BumpPool_unittest.cpp
++++ b/common/base/BumpPool_unittest.cpp
+@@ -16,8 +16,10 @@
+ 
+ #include <gtest/gtest.h>
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <cstring>
++#include <thread>
+ 
+ namespace gfxstream {
+ namespace base {
+@@ -74,5 +76,112 @@ TEST(BumpPool, OverflowReturnsNullptr) {
+     EXPECT_EQ(static_cast<uint8_t*>(p2), static_cast<uint8_t*>(p1) + sizeof(uint64_t));
+ }
+ 
++namespace {
++using Burst = BumpPool::Burst;
++constexpr size_t kBig = Burst::kLarge + 4096;
++thread_local Burst::Clock::time_point testTime{};
++thread_local bool failAlloc = false;
++thread_local int allocCalls = 0;
++
++Burst::Clock::time_point now() { return testTime; }
++void* allocate(size_t size) {
++    ++allocCalls;
++    return failAlloc ? nullptr : std::malloc(size);
++}
++}  // namespace
++
++TEST(BumpPool, LargeScratchDoesNotPromoteAndMixedPointersSurviveTheGeneration) {
++    BumpPool pool(64, false, now, allocate);
++    auto* a = static_cast<uint8_t*>(pool.alloc(20));
++    auto* b = static_cast<uint8_t*>(pool.alloc(kBig));
++    auto* c = static_cast<uint8_t*>(pool.alloc(128));
++    ASSERT_NE(a, nullptr);
++    ASSERT_NE(b, nullptr);
++    ASSERT_NE(c, nullptr);
++    EXPECT_EQ(reinterpret_cast<uintptr_t>(b) % sizeof(uint64_t), size_t{0});
++    a[19] = 17;
++    b[kBig - 1] = 21;
++    c[127] = 23;
++    EXPECT_EQ(a[19], 17);
++    EXPECT_EQ(b[kBig - 1], 21);
++    EXPECT_EQ(c[127], 23);
++    pool.freeAll();
++    EXPECT_EQ(pool.storageBytes(), size_t{304});
++    EXPECT_EQ(pool.spareBytes(), size_t{0});
++}
++
++TEST(BumpPool, ReusesOnlyOneDedicatedBlockUntilBurstExpires) {
++    testTime = {};
++    BumpPool pool(64, false, now, allocate);
++    ASSERT_NE(pool.alloc(kBig), nullptr);
++    ASSERT_NE(pool.alloc(kBig + 32), nullptr);
++    pool.freeAll();
++    EXPECT_EQ(pool.spareBytes(), size_t{0});
++    testTime += std::chrono::milliseconds(10);
++    auto* expected = pool.alloc(kBig);
++    ASSERT_NE(expected, nullptr);
++    pool.freeAll();
++    EXPECT_EQ(pool.spareBytes(), kBig);
++    const auto calls = allocCalls;
++    for (int i = 0; i < 5; ++i) {
++        EXPECT_NE(pool.alloc(16), nullptr);
++        pool.freeAll();
++        EXPECT_EQ(pool.alloc(kBig), expected);
++        pool.freeAll();
++    }
++    EXPECT_EQ(allocCalls, calls);
++    testTime += Burst::kHold;
++    pool.freeAll();
++    EXPECT_EQ(pool.spareBytes(), size_t{0});
++    EXPECT_EQ(pool.storageBytes(), size_t{64});
++}
++
++TEST(BumpPool, FailedFallbackAndPromotionLeaveOldArenaAvailable) {
++    BumpPool pool(64, false, now, allocate);
++    auto* before = pool.alloc(8);
++    ASSERT_NE(before, nullptr);
++    failAlloc = true;
++    auto* dedicated = pool.alloc(kBig);
++    auto* fallback = pool.alloc(128);
++    failAlloc = false;
++    EXPECT_EQ(dedicated, nullptr);
++    EXPECT_EQ(fallback, nullptr);
++    ASSERT_NE(pool.alloc(128), nullptr);
++    failAlloc = true;
++    pool.freeAll();
++    failAlloc = false;
++    EXPECT_EQ(pool.storageBytes(), size_t{64});
++    EXPECT_EQ(pool.alloc(8), before);
++    ASSERT_NE(pool.alloc(128), nullptr);
++    pool.freeAll();
++    EXPECT_EQ(pool.storageBytes(), size_t{272});
++}
++
++TEST(BumpPool, KeepModePromotesLargeScratchAsBefore) {
++    BumpPool pool(64, true, now, allocate);
++    ASSERT_NE(pool.alloc(kBig), nullptr);
++    pool.freeAll();
++    EXPECT_EQ(pool.storageBytes(), 2 * kBig);
++    EXPECT_EQ(pool.spareBytes(), size_t{0});
++}
++
++TEST(BumpPool, IndependentPoolsDestroyLiveBlocksOnSeveralThreadsWithoutAllocating) {
++    std::atomic<int> done{};
++    auto run = [&] {
++        const auto initial = allocCalls;
++        {
++            BumpPool pool(64, false, now, allocate);
++            if (!pool.alloc(128) || !pool.alloc(kBig)) return;
++        }
++        // One small arena and two blocks; destructor must not promote the arena.
++        if (allocCalls == initial + 3) ++done;
++    };
++    std::thread a(run), b(run), c(run);
++    a.join();
++    b.join();
++    c.join();
++    EXPECT_EQ(done.load(), 3);
++}
++
+ }  // namespace base
+ }  // namespace gfxstream
+diff --git a/common/base/include/gfxstream/BumpPool.h b/common/base/include/gfxstream/BumpPool.h
+index 6eba922..aa5ef9b 100644
+--- a/common/base/include/gfxstream/BumpPool.h
++++ b/common/base/include/gfxstream/BumpPool.h
+@@ -14,75 +14,151 @@
+ 
+ #pragma once
+ 
+-#include "gfxstream/AlignedBuf.h"
+-#include "gfxstream/Allocator.h"
+-
+-#include <vector>
+-#include <unordered_set>
++#include <algorithm>
++#include <cstdint>
++#include <new>
+ 
+-#include <inttypes.h>
++#include "gfxstream/Allocator.h"
++#include "gfxstream/StreamMemoryPolicy.h"
+ 
+-namespace gfxstream {
+-namespace base {
++namespace gfxstream::base {
+ 
+-// Class to make it easier to set up memory regions where it is fast
+-// to allocate buffers AND we don't care about freeing individual pieces,
+-// BUT it's necessary to preserve previous pointer values in between the first
+-// alloc() after a freeAll(), and the freeAll() itself, allowing some sloppy use of
+-// malloc in the first pass while we find out how much data was needed.
++// One arena per consumer (the decoder or the Vulkan stream). Returned pointers are valid
++// until freeAll(). Neither that boundary nor destruction may race that consumer's alloc().
+ class BumpPool : public Allocator {
+ public:
+-    BumpPool(size_t startingBytes = 4096) : mStorage(startingBytes / sizeof(uint64_t))  { }
+-    // All memory allocated by this pool
+-    // is automatically deleted when the pool
+-    // is deconstructed.
+-    ~BumpPool() {
+-        freeAll();
++    using Allocate = void* (*)(size_t);  // malloc-compatible; injectable for OOM tests.
++    using Burst = LargeStreamBurst;
++
++    explicit BumpPool(size_t startingBytes = 4096,
++                      bool keepLarge = streamMemoryOption("ANDROID_EMU_BUMPPOOL_KEEP_LARGE"),
++                      Burst::Now now = Burst::Clock::now, Allocate allocate = std::malloc)
++        : mCap(keepLarge ? kMaxAligned : std::max(startingBytes & ~kMask, Burst::kLarge)),
++          mKeepLarge(keepLarge),
++          mNow(now),
++          mAllocate(allocate) {
++        resizeArena(startingBytes & ~kMask);
++    }
++
++    BumpPool(const BumpPool&) = delete;
++    BumpPool& operator=(const BumpPool&) = delete;
++
++    ~BumpPool() override {
++        // Destruction must never allocate or promote scratch storage.
++        releaseBlocks(nullptr);
++        std::free(mSpare);
++        std::free(mStorage);
+     }
+ 
+     void* alloc(size_t wantedSize) override {
+-        size_t padding = sizeof(uint64_t) - 1;
+-        if (wantedSize > SIZE_MAX - padding) {
+-            return nullptr;
+-        }
+-        size_t wantedSizeRoundedUp =
+-            sizeof(uint64_t) * ((wantedSize + padding) / (sizeof(uint64_t)));
++        if (wantedSize > kMaxAligned) return nullptr;
++        const size_t size = (std::max(wantedSize, size_t{1}) + kMask) & ~kMask;
++        if (!mKeepLarge && size > Burst::kLarge) return allocBlock(size, true);
+ 
+-        if (wantedSizeRoundedUp > mStorage.size() * sizeof(uint64_t) - mAllocPos) {
+-            void* fallbackPtr = malloc(wantedSizeRoundedUp);
+-            if (!fallbackPtr) {
+-                return nullptr;
+-            }
+-            mTotalWantedThisGeneration += wantedSizeRoundedUp;
+-            mNeedRealloc = true;
+-            mFallbackPtrs.insert(fallbackPtr);
+-            return fallbackPtr;
++        void* result;
++        if (size <= mCapacity - mPos) {
++            result = mStorage + mPos;
++            mPos += size;
++        } else {
++            result = allocBlock(size, false);
++            if (!result) return nullptr;
+         }
+-        mTotalWantedThisGeneration += wantedSizeRoundedUp;
+-        void* allocPtr = (void*)(((unsigned char*)mStorage.data()) + mAllocPos);
+-        mAllocPos += wantedSizeRoundedUp;
+-        return allocPtr;
++        mWanted += std::min(size, mCap - mWanted);
++        return result;
+     }
+ 
+     void freeAll() {
+-        mAllocPos = 0;
+-        if (mNeedRealloc) {
+-            mStorage.resize((mTotalWantedThisGeneration * 2) / sizeof(uint64_t));
+-            mNeedRealloc = false;
+-            for (auto ptr : mFallbackPtrs) {
+-                free(ptr);
++        // Only this generation's first dedicated block notes the burst. Several allocations
++        // in one command are not several commands. Hold one compatible block at most.
++        if (mLarge) {
++            const auto now = mNow();
++            mBurst.note(now);
++            if (mBurst.holding(now)) {
++                std::free(mSpare);
++                mSpare = mLarge;
++            } else {
++                std::free(mSpare);
++                mSpare = nullptr;
+             }
+-            mFallbackPtrs.clear();
++        } else if (mSpare && !mBurst.holding(mNow())) {
++            std::free(mSpare);
++            mSpare = nullptr;
+         }
+-        mTotalWantedThisGeneration = 0;
++        releaseBlocks(mSpare);
++        mLarge = nullptr;
++        mPos = 0;
++        if (mWanted > mCapacity) {
++            // At this point no old pointers are live. On failure keep the old arena;
++            // subsequent generations can keep using malloc blocks and retry promotion.
++            resizeArena(mWanted <= mCap / 2 ? mWanted * 2 : mCap);
++        }
++        mWanted = 0;
+     }
++
++    size_t storageBytes() const { return mCapacity; }
++    size_t spareBytes() const { return mSpare ? mSpare->size : 0; }
++
+ private:
+-    AlignedBuf<uint64_t, 8> mStorage;
+-    std::unordered_set<void*> mFallbackPtrs;
+-    size_t mAllocPos = 0;
+-    size_t mTotalWantedThisGeneration = 0;
+-    bool mNeedRealloc = false;
++    static constexpr size_t kMask = alignof(uint64_t) - 1;
++    static constexpr size_t kMaxAligned = SIZE_MAX & ~kMask;
++
++    struct alignas(uint64_t) Block {
++        Block* next;
++        size_t size;
++    };
++
++    void* allocBlock(size_t size, bool dedicated) {
++        Block* block = nullptr;
++        if (dedicated && mSpare) {
++            if (!mBurst.holding(mNow())) {
++                std::free(mSpare);
++                mSpare = nullptr;
++            } else if (mSpare->size >= size && mSpare->size / 2 <= size) {
++                block = mSpare;
++                mSpare = nullptr;
++                block->next = mBlocks;
++            }
++        }
++        if (!block) {
++            if (size > SIZE_MAX - sizeof(Block)) return nullptr;
++            void* raw = mAllocate(size + sizeof(Block));
++            if (!raw) return nullptr;
++            block = new (raw) Block{mBlocks, size};
++        }
++        mBlocks = block;
++        if (dedicated) mLarge = block;
++        return block + 1;
++    }
++
++    void releaseBlocks(Block* spare) {
++        while (mBlocks) {
++            Block* block = mBlocks;
++            mBlocks = block->next;
++            if (block != spare) std::free(block);
++        }
++    }
++
++    void resizeArena(size_t size) {
++        if (!size) return;
++        auto* next = static_cast<unsigned char*>(mAllocate(size));
++        if (!next) return;
++        std::free(mStorage);
++        mStorage = next;
++        mCapacity = size;
++    }
++
++    const size_t mCap;
++    const bool mKeepLarge;
++    const Burst::Now mNow;
++    const Allocate mAllocate;
++    Burst mBurst;
++    unsigned char* mStorage = nullptr;
++    Block* mBlocks = nullptr;
++    Block* mLarge = nullptr;
++    Block* mSpare = nullptr;
++    size_t mCapacity = 0;
++    size_t mPos = 0;
++    size_t mWanted = 0;
+ };
+ 
+-} // namespace base
+-} // namespace gfxstream
++}  // namespace gfxstream::base
+diff --git a/common/base/include/gfxstream/StreamMemoryPolicy.h b/common/base/include/gfxstream/StreamMemoryPolicy.h
+new file mode 100644
+index 0000000..eae1e3e
+--- /dev/null
++++ b/common/base/include/gfxstream/StreamMemoryPolicy.h
+@@ -0,0 +1,48 @@
++// Copyright 2025 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#pragma once
++
++#include <chrono>
++#include <cstddef>
++#include <cstdlib>
++
++namespace gfxstream::base {
++
++inline bool streamMemoryOption(const char* name) {
++    const char* value = std::getenv(name);
++    return value && value[0] == '1' && value[1] == '\0';
++}
++
++struct LargeStreamBurst {
++    using Clock = std::chrono::steady_clock;
++    using Now = Clock::time_point (*)();
++    static constexpr auto kHold = std::chrono::seconds(2);
++    static constexpr size_t kLarge = 8 * 1024 * 1024;
++
++    void note(Clock::time_point now) {
++        if (mSeen && now - mLast < kHold) mUntil = now + kHold;
++        mLast = now;
++        mSeen = true;
++    }
++
++    bool holding(Clock::time_point now) const { return now < mUntil; }
++
++private:
++    Clock::time_point mLast{};
++    Clock::time_point mUntil = Clock::time_point::min();
++    bool mSeen = false;
++};
++
++}  // namespace gfxstream::base
+diff --git a/host/BUILD.bazel b/host/BUILD.bazel
+index 3d5fa04..e99f891 100644
+--- a/host/BUILD.bazel
++++ b/host/BUILD.bazel
+@@ -351,3 +351,18 @@ cc_test(
+         "@com_google_googletest//:gtest_main",
+     ],
+ )
++
++cc_test(
++    name = "modavd_read_buffer_tests",
++    srcs = ["read_buffer.cpp", "read_buffer.h", "read_buffer_unittest.cpp"],
++    copts = GFXSTREAM_HOST_COPTS,
++    linkopts = GFXSTREAM_HOST_LINKOPTS,
++    local_defines = GFXSTREAM_HOST_DEFINES,
++    deps = [
++        ":gfxstream_backend_headers",
++        "//common/base:gfxstream_common_base_headers",
++        "//common/logging:gfxstream_common_logging",
++        "//host/iostream:gfxstream_host_iostream",
++        "@com_google_googletest//:gtest_main",
++    ],
++)
+diff --git a/host/read_buffer.cpp b/host/read_buffer.cpp
+index 8880fa4..2aeb2d2 100644
+--- a/host/read_buffer.cpp
++++ b/host/read_buffer.cpp
+@@ -26,17 +26,39 @@
+ namespace gfxstream {
+ namespace host {
+ 
+-ReadBuffer::ReadBuffer(size_t bufsize) {
+-    m_size = bufsize;
+-    m_buf = (unsigned char*)malloc(m_size);
+-    m_validData = 0;
+-    m_readPtr = m_buf;
++namespace {
++
++constexpr size_t kMaxCapacity = INT_MAX;
++constexpr size_t kLargeGranularity = 64 * 1024;
++
++size_t doubleBelow(size_t n, size_t cap) {
++    return n <= cap / 2 ? n * 2 : cap;
++}
++
++}  // namespace
++
++ReadBuffer::ReadBuffer(size_t bufsize, bool keepLarge, Burst::Now now, Allocate allocate)
++    : m_normalSize(std::clamp<size_t>(bufsize, 1, kMaxCapacity)),
++      m_keepLarge(keepLarge),
++      m_now(now),
++      m_allocate(allocate) {
++    resize(m_normalSize);
+ }
+ 
+ ReadBuffer::~ReadBuffer() {
+     free(m_buf);
+ }
+ 
++bool ReadBuffer::resize(size_t size) {
++    auto* next = static_cast<unsigned char*>(m_allocate(size));
++    if (!next) return false;
++    if (m_validData) memcpy(next, m_readPtr, m_validData);
++    free(m_buf);
++    m_buf = m_readPtr = next;
++    m_size = size;
++    return true;
++}
++
+ void ReadBuffer::setNeededFreeTailSize(size_t size) {
+     m_neededFreeTailSize = size;
+ }
+@@ -44,70 +66,75 @@ void ReadBuffer::setNeededFreeTailSize(size_t size) {
+ int ReadBuffer::getData(IOStream* stream, size_t minSize) {
+     assert(stream);
+     assert(minSize > m_validData);
+-
+     const size_t minSizeToRead = minSize - m_validData;
+-    const size_t neededFreeTailThisTime =
+-        std::max(minSizeToRead,
+-                 m_neededFreeTailSize);
+-
+-    size_t maxSizeToRead;
+-    const size_t freeTailSize = m_buf + m_size - (m_readPtr + m_validData);
+-    if (freeTailSize >= neededFreeTailThisTime) {
+-        maxSizeToRead = freeTailSize;
+-    } else {
+-        if (freeTailSize + (m_readPtr - m_buf) >= neededFreeTailThisTime) {
+-            // There's some gap in the beginning, if we move the data over it
+-            // that's going to be enough.
+-            memmove(m_buf, m_readPtr, m_validData);
+-        } else {
+-            // Not enough space even with moving, reallocate.
+-            // Note: make sure we can fit at least two of the requested packets
+-            //  into the new buffer to minimize the reallocations and
+-            //  memmove()-ing stuff around.
+-          size_t new_size = std::max(2 * minSizeToRead + m_validData, 2 * m_size);
+-          if (new_size < m_size) {  // overflow check
+-                new_size = INT_MAX;
+-            }
+-
+-            const auto new_buf = (unsigned char*)malloc(new_size);
+-            if (!new_buf) {
+-                GFXSTREAM_ERROR("Failed to alloc %zu bytes for ReadBuffer\n", new_size);
+-                return -1;
++    const size_t tail = std::max(minSizeToRead, m_neededFreeTailSize);
++    if (m_validData > kMaxCapacity || tail > kMaxCapacity - m_validData) return -1;
++    const size_t required = m_validData + tail;
++
++    // getData has always been allowed to move the unconsumed bytes. It is the
++    // only place where we shrink -- never while a decoder holds a packet pointer.
++    const size_t normalLimit = m_keepLarge ? kMaxCapacity : std::max(Burst::kLarge, m_normalSize);
++    const bool large = required > normalLimit;
++    size_t normalTarget = m_normalSize;
++    if (!large && required > normalTarget) {
++        // The opt-out also keeps the legacy growth basis: twice the unread
++        // request, plus the bytes already in the buffer (not twice those bytes).
++        const size_t growth = m_keepLarge
++            ? m_validData + doubleBelow(minSizeToRead, kMaxCapacity - m_validData)
++            : doubleBelow(required, normalLimit);
++        normalTarget = std::max({required, doubleBelow(m_normalSize, normalLimit), growth});
++    }
++    const size_t target = large
++        ? std::min(kMaxCapacity, (required + kLargeGranularity - 1) & ~(kLargeGranularity - 1))
++        : normalTarget;
++
++    auto now = Burst::Clock::time_point::min();
++    if (!m_keepLarge && (large || m_size > m_normalSize)) now = m_now();
++    if (large && !m_countedLarge) {
++        m_burst.note(now);
++        m_countedLarge = true;
++    }
++    if (required > m_size) {
++        // Grow is required to make progress; unlike a failed shrink, report failure.
++        if (!resize(target)) {
++            GFXSTREAM_ERROR("Failed to alloc %zu bytes for ReadBuffer", target);
++            return -1;
++        }
++    } else if (!m_keepLarge && m_size > m_normalSize && !m_burst.holding(now) &&
++               now >= m_retryShrink && target < m_size && (!large || required <= m_size / 2)) {
++        if (!resize(target)) {
++            m_retryShrink = now + Burst::kHold;
++            if (!m_shrinkWarning) {
++                m_shrinkWarning = true;
++                GFXSTREAM_WARNING("ReadBuffer shrink to %zu bytes deferred", target);
+             }
+-
+-            memcpy(new_buf, m_readPtr, m_validData);
+-            free(m_buf);
+-            m_buf = new_buf;
+-            m_size = new_size;
+         }
+-        // We can read more now, let's request it in case all data is ready
+-        // for reading.
+-        maxSizeToRead = m_size - m_validData;
++    }
++    if (!large && normalTarget <= m_size) m_normalSize = normalTarget;
++
++    // The full capacity can fit required, but the usable tail may not; compact
++    // the unconsumed bytes only when we need to.
++    size_t freeTail = m_size - static_cast<size_t>(m_readPtr - m_buf) - m_validData;
++    if (freeTail < tail) {
++        memmove(m_buf, m_readPtr, m_validData);
+         m_readPtr = m_buf;
++        freeTail = m_size - m_validData;
+     }
+ 
+-    // get fresh data into the buffer;
+     size_t readTotal = 0;
+     do {
+-        const size_t readNow = stream->read(m_readPtr + m_validData,
+-                                            maxSizeToRead - readTotal);
+-
+-        if (!readNow) {
+-            if (readTotal > 0) {
+-                return readTotal;
+-            } else {
+-                return -1;
+-            }
+-        }
++        const size_t readNow = stream->read(m_readPtr + m_validData, freeTail - readTotal);
++        if (!readNow) return readTotal ? static_cast<int>(readTotal) : -1;
+         readTotal += readNow;
+         m_validData += readNow;
+     } while (readTotal < minSizeToRead);
+-
+-    return readTotal;
++    return static_cast<int>(readTotal);
+ }
+ 
+ void ReadBuffer::consume(size_t amount) {
+     assert(amount <= m_validData);
++    if (!amount) return;
++    m_countedLarge = false;
+     m_validData -= amount;
+     m_readPtr += amount;
+ }
+@@ -120,13 +147,15 @@ void ReadBuffer::onSave(gfxstream::Stream* stream) {
+ 
+ void ReadBuffer::onLoad(gfxstream::Stream* stream) {
+     const auto size = stream->getBe32();
+-    if (size > m_size) {
+-        m_size = size;
+-        free(m_buf);
+-        m_buf = (unsigned char*)malloc(m_size);
++    const size_t valid = stream->getBe32();
++    m_validData = 0;
++    if (valid > size || size > kMaxCapacity || (size > m_size && !resize(size))) {
++        stream->addError("ReadBuffer::onLoad: invalid or unavailable buffer capacity");
++        return;
+     }
+     m_readPtr = m_buf;
+-    m_validData = stream->getBe32();
++    m_validData = valid;
++    m_countedLarge = false;
+     if (m_buf == nullptr || m_validData > m_size) {
+         GFXSTREAM_ERROR("ReadBuffer::onLoad: invalid m_validData=%zu m_size=%zu\n",
+                         m_validData, m_size);
+diff --git a/host/read_buffer.h b/host/read_buffer.h
+index 1534678..ff9421f 100644
+--- a/host/read_buffer.h
++++ b/host/read_buffer.h
+@@ -15,6 +15,7 @@
+ */
+ #pragma once
+ 
++#include "gfxstream/StreamMemoryPolicy.h"
+ #include "render-utils/stream.h"
+ #include "gfxstream/host/iostream.h"
+ 
+@@ -23,22 +24,40 @@ namespace host {
+ 
+ class ReadBuffer {
+ public:
+-    explicit ReadBuffer(size_t bufSize);
++    using Burst = base::LargeStreamBurst;
++    using Allocate = void* (*)(size_t);  // malloc-compatible; injectable for OOM tests.
++
++    explicit ReadBuffer(size_t bufSize,
++                        bool keepLarge = base::streamMemoryOption("ANDROID_EMU_READBUF_KEEP_LARGE"),
++                        Burst::Now now = Burst::Clock::now, Allocate allocate = std::malloc);
+     ~ReadBuffer();
++    ReadBuffer(const ReadBuffer&) = delete;
++    ReadBuffer& operator=(const ReadBuffer&) = delete;
+ 
+     void setNeededFreeTailSize(size_t size);
+     int getData(IOStream *stream, size_t minSize); // get fresh data from the stream
+     unsigned char *buf() { return m_readPtr; } // return the next read location
++    size_t capacity() const { return m_size; }
+     size_t validData() const { return m_validData; } // return the amount of valid data in readptr
+     void consume(size_t amount); // notify that 'amount' data has been consumed;
+ 
+     void onLoad(gfxstream::Stream* stream);
+     void onSave(gfxstream::Stream* stream);
+ private:
+-    unsigned char *m_buf;
+-    unsigned char *m_readPtr;
+-    size_t m_size;
+-    size_t m_validData;
++    bool resize(size_t size);
++
++    size_t m_normalSize;
++    const bool m_keepLarge;
++    const Burst::Now m_now;
++    const Allocate m_allocate;
++    Burst m_burst;
++    Burst::Clock::time_point m_retryShrink = Burst::Clock::time_point::min();
++    bool m_shrinkWarning = false;
++    bool m_countedLarge = false;
++    unsigned char* m_buf = nullptr;
++    unsigned char* m_readPtr = nullptr;
++    size_t m_size = 0;
++    size_t m_validData = 0;
+ 
+     size_t m_neededFreeTailSize = 0;
+ };
+diff --git a/host/read_buffer_unittest.cpp b/host/read_buffer_unittest.cpp
+new file mode 100644
+index 0000000..71c947d
+--- /dev/null
++++ b/host/read_buffer_unittest.cpp
+@@ -0,0 +1,192 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "read_buffer.h"
++
++#include <gtest/gtest.h>
++
++#include <algorithm>
++#include <atomic>
++#include <thread>
++
++namespace gfxstream::host {
++namespace {
++
++using Burst = ReadBuffer::Burst;
++constexpr size_t kBig = Burst::kLarge + 128 * 1024;
++constexpr size_t kSmall = 4096;
++thread_local Burst::Clock::time_point testTime{};
++thread_local bool failAlloc = false;
++thread_local int allocCalls = 0;
++
++Burst::Clock::time_point now() { return testTime; }
++void* allocate(size_t size) {
++    ++allocCalls;
++    return failAlloc ? nullptr : std::malloc(size);
++}
++
++class FakeStream : public IOStream {
++public:
++    FakeStream() : IOStream(0) {}
++    void prepare(size_t available, unsigned char byte) {
++        mAvailable = available;
++        mByte = byte;
++    }
++    void* allocBuffer(size_t) override { return nullptr; }
++    int commitBuffer(size_t) override { return -1; }
++    int writeFully(const void*, size_t) override { return -1; }
++    const unsigned char* readFully(void*, size_t) override { return nullptr; }
++    void* getDmaForReading(uint64_t) override { return nullptr; }
++    void unlockDma(uint64_t) override {}
++protected:
++    const unsigned char* readRaw(void* buf, size_t* length) override {
++        *length = std::min(*length, mAvailable);
++        if (!*length) return nullptr;
++        memset(buf, mByte, *length);
++        mAvailable -= *length;
++        return static_cast<unsigned char*>(buf);
++    }
++    void onSave(gfxstream::Stream*) override {}
++    unsigned char* onLoad(gfxstream::Stream*) override { return nullptr; }
++private:
++    size_t mAvailable = 0;
++    unsigned char mByte = 0;
++};
++
++void packet(ReadBuffer& read, FakeStream& stream, size_t n, unsigned char byte) {
++    stream.prepare(n, byte);
++    ASSERT_EQ(read.getData(&stream, n), static_cast<int>(n));
++    EXPECT_EQ(read.validData(), n);
++    EXPECT_EQ(read.buf()[0], byte);
++    EXPECT_EQ(read.buf()[n - 1], byte);
++    read.consume(n);
++}
++
++TEST(ModavdReadBuffer, AfterOneLargePacketReturnsToNormalAndKeepsUnreadTail) {
++    FakeStream stream;
++    ReadBuffer read(kSmall, false, now, allocate);
++    constexpr size_t payload = kBig - 64;  // leave room for payload plus read-ahead
++    stream.prepare(payload + 40, 0x7d);
++    ASSERT_EQ(read.getData(&stream, payload), static_cast<int>(payload + 40));
++    ASSERT_GT(read.capacity(), Burst::kLarge);
++    read.consume(payload);
++    stream.prepare(1, 0xbd);
++    ASSERT_EQ(read.getData(&stream, 41), 1);
++    EXPECT_EQ(read.capacity(), kSmall);
++    EXPECT_TRUE(std::all_of(read.buf(), read.buf() + 40, [](auto b) { return b == 0x7d; }));
++    EXPECT_EQ(read.buf()[40], 0xbd);
++}
++
++TEST(ModavdReadBuffer, ConsecutiveLargePacketsHoldThroughShortRefillsThenExpire) {
++    testTime = {};
++    FakeStream stream;
++    ReadBuffer read(kSmall, false, now, allocate);
++    packet(read, stream, kBig, 1);
++    testTime += std::chrono::milliseconds(20);
++    packet(read, stream, kBig, 2);
++    const auto kept = read.capacity();
++    const auto calls = allocCalls;
++    for (unsigned char i = 3; i < 10; ++i) {
++        packet(read, stream, 32, i);
++        packet(read, stream, kBig, i);
++    }
++    EXPECT_EQ(read.capacity(), kept);
++    EXPECT_EQ(allocCalls, calls);
++    testTime += Burst::kHold;
++    packet(read, stream, 32, 7);
++    EXPECT_EQ(read.capacity(), kSmall);
++    EXPECT_EQ(allocCalls, calls + 1);
++}
++
++TEST(ModavdReadBuffer, PartialLargePacketDoesNotCountAsTwo) {
++    testTime = {};
++    FakeStream stream;
++    ReadBuffer read(kSmall, false, now, allocate);
++    stream.prepare(2048, 0x11);
++    ASSERT_EQ(read.getData(&stream, kBig), 2048);
++    testTime += std::chrono::milliseconds(20);
++    stream.prepare(kBig - 2048, 0x22);
++    ASSERT_EQ(read.getData(&stream, kBig), static_cast<int>(kBig - 2048));
++    EXPECT_EQ(read.buf()[2047], 0x11);
++    EXPECT_EQ(read.buf()[2048], 0x22);
++    read.consume(kBig);
++    packet(read, stream, 32, 0x33);
++    EXPECT_EQ(read.capacity(), kSmall);
++}
++
++TEST(ModavdReadBuffer, FailedShrinkPreservesDataAndRetriesOnlyAfterHold) {
++    testTime = {};
++    FakeStream stream;
++    ReadBuffer read(kSmall, false, now, allocate);
++    constexpr size_t payload = kBig - 64;  // leave room for payload plus read-ahead
++    stream.prepare(payload + 40, 0x11);
++    ASSERT_EQ(read.getData(&stream, payload), static_cast<int>(payload + 40));
++    read.consume(payload);
++    const auto cap = read.capacity();
++    const auto calls = allocCalls;
++    failAlloc = true;
++    stream.prepare(1, 0x12);
++    const auto result = read.getData(&stream, 41);
++    failAlloc = false;
++    ASSERT_EQ(result, 1);
++    EXPECT_EQ(read.capacity(), cap);
++    EXPECT_EQ(read.buf()[39], 0x11);
++    EXPECT_EQ(read.buf()[40], 0x12);
++    read.consume(41);
++    packet(read, stream, 32, 5);
++    EXPECT_EQ(allocCalls, calls + 1);
++    testTime += Burst::kHold;
++    packet(read, stream, 32, 5);
++    EXPECT_EQ(allocCalls, calls + 2);
++    EXPECT_EQ(read.capacity(), kSmall);
++}
++
++TEST(ModavdReadBuffer, FailedGrowthPreservesPacketAndKeepModeNeverShrinks) {
++    FakeStream stream;
++    ReadBuffer read(kSmall, true, now, allocate);
++    stream.prepare(8, 0x51);
++    ASSERT_EQ(read.getData(&stream, 8), 8);
++    failAlloc = true;
++    const auto result = read.getData(&stream, kBig);
++    failAlloc = false;
++    ASSERT_EQ(result, -1);
++    EXPECT_EQ(read.capacity(), kSmall);
++    EXPECT_EQ(read.validData(), size_t{8});
++    EXPECT_EQ(read.buf()[7], 0x51);
++    stream.prepare(kBig - 8, 0x52);
++    ASSERT_EQ(read.getData(&stream, kBig), static_cast<int>(kBig - 8));
++    read.consume(kBig);
++    const auto cap = read.capacity();
++    EXPECT_EQ(cap, 2 * kBig - 8);  // legacy doubles only the unread request
++    testTime += Burst::kHold;
++    packet(read, stream, 4, 0x53);
++    EXPECT_EQ(read.capacity(), cap);
++}
++
++TEST(ModavdReadBuffer, IndependentReadersDestroyOnSeveralThreads) {
++    std::atomic<int> done{};
++    auto run = [&] {
++        FakeStream stream;
++        ReadBuffer read(kSmall, false, now, allocate);
++        stream.prepare(kBig, 1);
++        if (read.getData(&stream, kBig) == static_cast<int>(kBig)) ++done;
++    };
++    std::thread a(run), b(run), c(run);
++    a.join();
++    b.join();
++    c.join();
++    EXPECT_EQ(done.load(), 3);
++}
++}  // namespace
++}  // namespace gfxstream::host
