@@ -309,7 +309,7 @@ def component_inputs(args):
 
 def release_records(args):
     if not hasattr(args, "_release_records"):
-        args._release_records = pins.component_resolution(args, args.version)["components"]
+        args._release_records = pins.component_resolution(args, args.version, historical=True)["components"]
     return args._release_records
 
 

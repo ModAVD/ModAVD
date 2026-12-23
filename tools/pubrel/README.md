@@ -36,6 +36,8 @@ python -I tools/pubrel/release_tools.py fetch-components --resolved-components <
 
 桥与预读附件来自 ModAVDBridge；经典文件落在 `sdk/emulator/resources/modavd/`，Next 双库落在 `sdk/emulator/engine-next/bridge-next/`。两种包都会带预读；明确指定 `-NoNextBridge` 才不放入 Next 双库，相关更新说明也保留到下次。SDK 编译不再暂存这些组件。
 
+Windows 新引擎从 `ModAVD/ModAVDDigitalis` 固定的正式 Release 取 `modavd-digitalis-<版本>.zip` 和 `SHA256SUMS.txt`。预检核外层 ZIP 摘要、选中管理器提交中的 `DigitalisDigest`、内层清单和每个文件；不匹配即停。组件原样解到 `sdk/emulator/engine-next/digitalis/`，这是保留目录，引擎 ZIP 不得自带。源码包收组件 tag 的源码，`SOURCES.json` 记录上游提交，不归档整棵 AOSP。macOS 和 Linux 不装这个组件。
+
 ## 组装和核验
 
 - `release.ps1 -Build <经典构建> -Version <整包版本> -Sdk <SDK>` 使用完整的经典 SDK。加 `-NextEngine` 与 `-NextEngineManifest`，或再带独立窗口的 `-WindowArchive`、`-WindowManifest`、`-WindowSource`；原样沿用较早版本发布的窗口时再加 `-WindowReusePackage <该版正式整包 ZIP>`（见 [编译说明](../build/README.md#沿用已发布的窗口不换锁)）。仅 Next 的方式不带 `-Sdk`，要给这两组和 `-NextSharedRuntime`、`-NextSharedSources`。

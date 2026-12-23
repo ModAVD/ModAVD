@@ -223,6 +223,34 @@ class Pins(unittest.TestCase):
             with self.subTest(case=vals[0:1]), self.assertRaises(ValueError):
                 check(*vals)
 
+    def test_digitalis_history_does_not_make_new_resolutions_optional(self):
+        old = json.loads(json.dumps(self.data))
+        del old["components"]["digitalis"]
+        with self.assertRaisesRegex(ValueError, "missing or unknown"):
+            pins.parse_resolved(old)
+        self.assertNotIn("digitalis", pins.parse_resolved(old, historical=True)["components"])
+        with mock.patch.object(release, "git", return_value="release/previous.components.json"), \
+             mock.patch.object(release, "historic_json", return_value=old):
+            self.assertNotIn("digitalis", release.previous_component_records(self.root, "v" + old["version"]))
+        del old["components"]["bridge"]
+        with self.assertRaisesRegex(ValueError, "missing or unknown"):
+            pins.parse_resolved(old, historical=True)
+
+    def test_digitalis_attachments(self):
+        pin = self.data["components"]["digitalis"]
+        names = pins.required_names("digitalis", pin["tag"])
+        folder = self.root / "digitalis" / pin["tag"]
+        path = save_file(folder, names[0], b"fixture")
+        sums = save_file(folder, names[1], f"{release.sha(path)}  {path.name}\n".encode())
+        with mock.patch.object(pins, "run", side_effect=AssertionError("network not allowed")):
+            self.assertEqual(pins.ensure_assets(self.root, "digitalis", pin, offline=True), {path.name: path, sums.name: sums})
+            sums.write_bytes(f"{'f' * 64}  {path.name}\n".encode())
+            with self.assertRaisesRegex(ValueError, "exact ZIP name and SHA-256"):
+                pins.ensure_assets(self.root, "digitalis", pin, offline=True)
+        with mock.patch.object(pins, "published_assets", return_value=set(names) | {"another.zip"}):
+            with self.assertRaisesRegex(ValueError, "expected exactly"):
+                pins.ensure_assets(self.root, "digitalis", pin)
+
     def test_strict_override_and_resolved_tables(self):
         policy = pins.load_pins()
         self.assertTrue(all("tag" not in pin for pin in policy["components"].values()))
@@ -265,10 +293,12 @@ class Pins(unittest.TestCase):
             paths.append(save_file(cache / "kernelsu" / folder, record["asset"], data))
         profile = {"files": {"ksud": upstream, "kernelsu.ko": custom}}
         with (mock.patch.object(pins, "run", side_effect=AssertionError("not allowed in offline cache")),
-              mock.patch.object(release, "component_inputs", return_value=({}, {}, {"manager": ("manager", "a" * 40)})),
+              mock.patch.object(release, "component_inputs", return_value=({"digitalis": {}}, {"digitalis": {}}, {"manager": ("manager", "a" * 40)})),
+              mock.patch.object(release, "inspect_digitalis") as checked_digitalis,
               mock.patch.object(release, "next_ksu_profile", return_value=profile) as selected,
               mock.patch.object(release, "ksu_input", wraps=release.ksu_input) as fetched):
             release.fetch_components(SimpleNamespace(component_cache=cache, next_engine="next.zip"))
+            checked_digitalis.assert_called_once_with({}, {}, ("manager", "a" * 40))
             selected.assert_called_once_with("manager", "a" * 40)
             self.assertEqual([call.args[1] for call in fetched.call_args_list], [upstream, custom])
             args = SimpleNamespace(components_dir=cache)
@@ -565,7 +595,7 @@ class Pins(unittest.TestCase):
         out = self.root / "out"
         out.mkdir()
         repos = {name: {"repo": str(source), "commit": rev, "tag": "v1.0.0"}
-                 for name in ("manager", "extras", "ime", "launcher", "bridge", "kernelsu")}
+                 for name in ("manager", "extras", "ime", "launcher", "bridge", "kernelsu", "digitalis")}
         repos.update({name: {"source_checkout": str(source), "source_commit": rev}
                       for name in ("community", "community_flutter")})
         # Project license comes from the recorded package checkout.
@@ -573,7 +603,7 @@ class Pins(unittest.TestCase):
         summary = release.own_sources(out, out, repos)
         import tarfile
         with tarfile.open(out / summary["file"], "r:xz") as archive:
-            for folder in ("ModAVDManager", "ModAVDBridge", "ModAVDKernelSU", "ModAVD-NuxtUI", "ModAVD-FlutterUI"):
+            for folder in ("ModAVDManager", "ModAVDBridge", "ModAVDKernelSU", "ModAVDDigitalis", "ModAVD-NuxtUI", "ModAVD-FlutterUI"):
                 self.assertEqual(archive.extractfile(f"modavd-src/{folder}/document.txt").read(), b"frozen")
 
     def test_assembly_paths_and_component_manifest(self):
@@ -598,11 +628,34 @@ class Pins(unittest.TestCase):
                "ime": {"version_code": 10100}, "bridge_next": {}, "community_flutter": {"files": {"ui/flutter/data/app.so": "x"}}}
         for path in (*release.MODAVD_FILES.values(), release.COMMUNITY_EXE, release.COMMUNITY_NOTICE, "ui/flutter/data/app.so"):
             save_file(tree, path, path.encode())
+        # The same entry point stages a previously authenticated Digitalis ZIP in Windows Next packages.
+        meta = {"manifest": {"url": "https://github.com/DigitalisX64/manifest", "commit": "a" * 40},
+                "superproject": {"url": "https://android.googlesource.com/platform/superproject", "commit": "b" * 40}}
+        meta["projects"] = {"translator": meta["manifest"]}
+        member = "system/lib64/libfixture.so"
+        content = b"fixture"
+        sums = f"{hashlib.sha256(content).hexdigest()}  {member}\n".encode()
+        selected = records["digitalis"]
+        name, check = pins.required_names("digitalis", selected["tag"])
+        folder = cache / "digitalis" / selected["tag"]
+        folder.mkdir(parents=True)
+        with zipfile.ZipFile(folder / name, "w") as archive:
+            for n, data in {"SHA256SUMS": sums, member: content, "LICENSE": b"license", "NOTICE": b"notice",
+                            "MANIFEST.txt": b"fixture", "SOURCES.json": json.dumps(meta).encode()}.items():
+                archive.writestr(n, data)
+        save_file(folder, check, f"{release.sha(folder / name)}  {name}\n".encode())
+        assets["digitalis"] = pins.ensure_assets(cache, "digitalis", selected, offline=True)
+        with mock.patch.object(release, "git", return_value=f'DigitalisDigest = "{hashlib.sha256(sums).hexdigest()}"'):
+            own["digitalis"] = {**release.inspect_digitalis(assets["digitalis"], selected, ("fixture-manager", "e" * 40)),
+                                "tag": selected["tag"]}
         release.stage_component_files(SimpleNamespace(next_only=False), own, tree, assets)
         self.assertEqual((tree / "components/modavd-ime.apk").read_bytes(), b"modavd-ime.apk")
         self.assertFalse((tree / release.NEXT_BRIDGE_DIR).exists())
         self.assertTrue((tree / "sdk/emulator/resources/modavd/modavd-prefetch").is_file())
         components = release.component_manifest(tree, own, records)
+        self.assertEqual(len(components["digitalis"]["files"]), 6)
+        self.assertEqual(components["digitalis"]["files"][release.digitalis.DIRECTORY + "/" + member]["sha256"],
+                         hashlib.sha256(content).hexdigest())
         self.assertEqual(components["launcher"]["version_code"], 4)
         self.assertEqual(components["ime"]["version"], "1.1.0")
         release.write_manifest(tree, {"version": "0.55.0", "build": "0.53.0", "upstream": "36.5.0",
@@ -610,6 +663,11 @@ class Pins(unittest.TestCase):
         manifest = release.load(tree / release.MANIFEST)
         self.assertEqual(manifest["components"]["ime"]["files"]["components/modavd-ime.apk"],
                          manifest["files"]["components/modavd-ime.apk"])
+        release.checks.check_manifest(tree)
+        bad = dict(manifest["components"])
+        del bad["digitalis"]
+        with self.assertRaisesRegex(ValueError, "must own exactly"):
+            release.checks.check_component_manifest(bad, manifest["files"])
         manifest["components"]["launcher"]["files"]["components/modavd-ime.apk"] = manifest["files"]["components/modavd-ime.apk"]
         release.save(tree / release.MANIFEST, manifest)
         with self.assertRaisesRegex(ValueError, "component payload differs"):

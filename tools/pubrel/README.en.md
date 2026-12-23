@@ -34,6 +34,8 @@ Attachments are cached under `<cache>/<component>/<tag>/`, with Git objects in `
 
 For offline assembly, use `-ComponentsDir` with its `components.resolved.json`, or supply `-ResolvedComponents` explicitly. `fetch-components --next-engine` also prepares the Next KernelSU cache; `-KernelsuNextDir` remains available for explicitly provided inputs. The bridge and prefetch are release assets and are not staged into the SDK during builds.
 
+Windows Next packages take `modavd-digitalis-<version>.zip` and `SHA256SUMS.txt` from the frozen official `ModAVD/ModAVDDigitalis` Release. Preflight checks the ZIP checksum, the inner manifest against the selected manager commit’s `DigitalisDigest`, and each payload file. A mismatch stops assembly. The component is unpacked unchanged under `sdk/emulator/engine-next/digitalis/`; this directory is reserved and must not come from the engine ZIP. The source bundle includes the component tag’s sources and identifies upstream commits from `SOURCES.json`, not an entire AOSP checkout. macOS and Linux packages do not ship this component.
+
 ## Assemble and verify
 
 - `release.ps1 -Build <Classic build> -Version <package version> -Sdk <SDK>` uses the full Classic SDK. Add `-NextEngine` and `-NextEngineManifest` and, when needed, the independent `-WindowArchive`, `-WindowManifest` and `-WindowSource`; to ship a window released by an earlier version unchanged, add `-WindowReusePackage <that release's published bundle ZIP>` (see the [build notes](../build/README.en.md#reusing-a-released-window-no-lock-rotation)). The Next-only variant omits `-Sdk` and requires both pairs plus `-NextSharedRuntime` and `-NextSharedSources`.
