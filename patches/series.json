@@ -9342,7 +9342,7 @@
   {
     "base": "5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942",
     "dir": "next/gfxstream/17124834",
-    "head": "7e2fed03102b0ac1dbbbaaa1d0a03955d134450d",
+    "head": "bf5ff3c91f577fc9e7b976471744d1f0357f0727",
     "repo": "hardware/google/gfxstream",
     "upstream": "platform/hardware/google/gfxstream",
     "count": 20,
@@ -9408,7 +9408,7 @@
         "all"
       ]
     ],
-    "tree": "909c2e76073ca963e30456ef34006f8158cc867f"
+    "tree": "2fd7557f2b60da9c04456e80a1f9415537e6c006"
   },
   {
     "base": "aca0267c92fed933999178c601435759e69c027e",

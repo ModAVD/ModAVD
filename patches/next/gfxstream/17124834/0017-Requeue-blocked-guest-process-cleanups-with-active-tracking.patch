@@ -1,4 +1,4 @@
-From 4e3a2842e2fc0fe1614156333c7e57295f284bad Mon Sep 17 00:00:00 2001
+From 20fb1c874c1dc7c41a871ff4913b8c1d86cae77a Mon Sep 17 00:00:00 2001
 From: Sergiu Ferentz <sergiuferentz@google.com>
 Date: Tue, 8 Dec 2026 17:20:25 +0000
 Subject: [PATCH] Requeue blocked guest process cleanups with active tracking
@@ -24,14 +24,28 @@ Bug: 594722045
 Test: ./prebuilts/bazel/linux-x86_64/bazel test @gfxstream//host:gfxstream_framebuffer_tests --test_filter='*StuckRenderThreadDoesNotBlockOtherGuestProcessCleanup:*WaitForAllPendingCleanupsDoesNotReturnTrueWhileCleanupRequeued:*FinalizeWhileStuckCleanupActiveStopsCleanlyWithoutHanging'
 Flag: EXEMPT BUGFIX
 Change-Id: I083cb8351abe68ea4d5e640ecf4b1b8b1c53cc20
+
+[ModAVD backport: a cleanup that has used up its retries is deferred instead
+of dropped. Upstream returns at that point, and the worker then counts the
+cleanup as done although the resources of the process are still there: the
+callbacks never ran, not even when the RenderThread left later, and
+waitForAllPendingCleanups() returned true. Here the cleanup is kept without
+occupying the worker. It runs once when a RenderThread is destroyed or leaves
+its process, or at shutdown. While one is deferred,
+waitForAllPendingCleanups() returns false at once instead of waiting, so a
+snapshot is not saved or loaded over it, and a guest reboot goes on with a
+warning. A late cleanup leaves the objects registered by process id alone if
+the id belongs to a new process by then. Two tests are added.]
 (cherry picked from commit e9f5b0a5aab838dd79e897b7dd4b8747fb56b3e2)
 ---
- host/frame_buffer.cpp          | 114 ++++++++++++++++++++++++++++-----
- host/frame_buffer_unittest.cpp | 105 ++++++++++++++++++++++++++++++
- 2 files changed, 202 insertions(+), 17 deletions(-)
+ host/frame_buffer.cpp          | 182 +++++++++++++++++++++++++++++----
+ host/frame_buffer_unittest.cpp | 176 +++++++++++++++++++++++++++++++
+ host/render_thread_info.cpp    |  15 +++
+ host/render_thread_info.h      |   5 +
+ 4 files changed, 359 insertions(+), 19 deletions(-)
 
 diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
-index 80b3e93f1..b4ad34261 100644
+index 80b3e93f1..c1219b42f 100644
 --- a/host/frame_buffer.cpp
 +++ b/host/frame_buffer.cpp
 @@ -23,6 +23,7 @@
@@ -74,7 +88,7 @@ index 80b3e93f1..b4ad34261 100644
                        return std::visit(visitor, std::move(cmd));
                    }) {
              mCleanupWorker.start();
-@@ -1045,17 +1049,43 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+@@ -1045,17 +1049,70 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
          ~ProcessCleanupThread() { stop(); }
  
          void enqueueCleanup(GenericCleanup command) {
@@ -86,11 +100,25 @@ index 80b3e93f1..b4ad34261 100644
              mCleanupWorker.enqueue(std::move(command));
          }
  
++        // Keeps |command| until retryDeferredCleanups() or stop(), without occupying the worker.
++        void deferCleanup(GenericCleanup command) {
++            std::lock_guard<std::mutex> lock(mPendingMutex);
++            mDeferredCleanups.push_back(std::move(command));
++        }
++
++        void retryDeferredCleanups() {
++            std::lock_guard<std::mutex> lock(mPendingMutex);
++            if (!mStopping) {
++                enqueueDeferredCleanupsLocked();
++            }
++        }
++
          void stop() {
 -            mCleanupWorker.enqueue(Exit{});
 +            {
 +                std::lock_guard<std::mutex> lock(mPendingMutex);
 +                if (!mStopping) {
++                    enqueueDeferredCleanupsLocked();
 +                    mStopping = true;
 +                    mCleanupWorker.enqueue(Exit{});
 +                }
@@ -99,11 +127,14 @@ index 80b3e93f1..b4ad34261 100644
 +            {
 +                std::lock_guard<std::mutex> lock(mPendingMutex);
 +                mPendingCleanups = 0;
++                mDeferredCleanups.clear();
 +                mStopped = true;
 +            }
 +            mPendingCv.notify_all();
          }
  
++        // Returns true if nothing is left to clean up. Deferred cleanups are not waited for,
++        // because the threads they depend on may never exit, but the result is false then.
          bool waitForCleanup(
              std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
 -            return mCleanupWorker.waitQueuedItems(timeout);
@@ -113,17 +144,35 @@ index 80b3e93f1..b4ad34261 100644
 +                return mPendingCleanups == 0 || mStopped;
 +            };
 +            if (timeout.has_value()) {
-+                return mPendingCv.wait_for(lock, *timeout, drained);
++                if (!mPendingCv.wait_for(lock, *timeout, drained)) {
++                    return false;
++                }
++            } else {
++                mPendingCv.wait(lock, drained);
 +            }
-+            mPendingCv.wait(lock, drained);
++            if (!mDeferredCleanups.empty()) {
++                GFXSTREAM_WARNING(
++                    "The resources of %zu exited guest processes are not released yet: their "
++                    "RenderThreads are still alive.",
++                    mDeferredCleanups.size());
++                return false;
++            }
 +            return true;
          }
  
         private:
-@@ -1063,6 +1093,24 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+@@ -1063,6 +1120,33 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
          using Cmd = std::variant<GenericCleanup, Exit>;
          DISALLOW_COPY_AND_ASSIGN(ProcessCleanupThread);
  
++        void enqueueDeferredCleanupsLocked() REQUIRES(mPendingMutex) {
++            for (auto& command : mDeferredCleanups) {
++                ++mPendingCleanups;
++                mCleanupWorker.enqueue(std::move(command));
++            }
++            mDeferredCleanups.clear();
++        }
++
 +        void onCleanupFinished() {
 +            bool notify = false;
 +            {
@@ -140,20 +189,28 @@ index 80b3e93f1..b4ad34261 100644
 +        std::mutex mPendingMutex;
 +        std::condition_variable mPendingCv;
 +        size_t mPendingCleanups GUARDED_BY(mPendingMutex) = 0;
++        std::vector<GenericCleanup> mDeferredCleanups GUARDED_BY(mPendingMutex);
 +        bool mStopping GUARDED_BY(mPendingMutex) = false;
 +        bool mStopped GUARDED_BY(mPendingMutex) = false;
          gfxstream::base::WorkerThread<Cmd> mCleanupWorker;
      };
      ProcessCleanupThread m_processCleanupThread;
-@@ -1612,6 +1660,7 @@ FrameBuffer::Impl::Impl(FrameBuffer* framebuffer, int p_width, int p_height,
+@@ -1609,9 +1693,14 @@ FrameBuffer::Impl::Impl(FrameBuffer* framebuffer, int p_width, int p_height,
+     }
+ 
+     setDisplayPose(displayId, 0, 0, getWidth(), getHeight(), 0);
++
++    RenderThreadInfo::setProcessDetachedCallback(
++        [this]() { m_processCleanupThread.retryDeferredCleanups(); });
  }
  
  FrameBuffer::Impl::~Impl() {
++    RenderThreadInfo::setProcessDetachedCallback(nullptr);
 +    m_shuttingDown = true;
      m_processCleanupThread.stop();
  
      AutoLock fbLock(m_lock);
-@@ -2544,8 +2593,8 @@ void FrameBuffer::Impl::signalGuestProcessDead(uint64_t puid) {
+@@ -2544,8 +2633,8 @@ void FrameBuffer::Impl::signalGuestProcessDead(uint64_t puid) {
          processResources->setGuestProcessDead(true);
      }
  
@@ -164,7 +221,7 @@ index 80b3e93f1..b4ad34261 100644
      });
  }
  
-@@ -2559,23 +2608,54 @@ bool FrameBuffer::Impl::waitForAllPendingCleanups(
+@@ -2559,27 +2648,80 @@ bool FrameBuffer::Impl::waitForAllPendingCleanups(
  }
  
  void FrameBuffer::Impl::cleanupGuestProcess(uint64_t puid,
@@ -197,7 +254,10 @@ index 80b3e93f1..b4ad34261 100644
 +        return exists;
 +    };
 +
-+    const auto deadline = std::chrono::steady_clock::now() + kWaitSlice;
++    // A deferred cleanup runs again because a RenderThread left, so it does not wait.
++    const bool wasDeferred = attempt > kMaxRetries;
++    const auto deadline = std::chrono::steady_clock::now() +
++                          (wasDeferred ? std::chrono::seconds(0) : kWaitSlice);
 +    bool renderThreadWithThisPuidExists = hasRenderThreadForProcess();
 +    while (renderThreadWithThisPuidExists && !m_shuttingDown &&
 +           std::chrono::steady_clock::now() < deadline) {
@@ -217,23 +277,66 @@ index 80b3e93f1..b4ad34261 100644
 +                this->cleanupGuestProcess(puid, std::move(processResources), nextAttempt);
 +            });
 +        } else {
-+            GFXSTREAM_ERROR(
-+                "cleanupGuestProcess: RenderThread for puid %" PRIu64
-+                " still alive after %u attempts; abandoning cleanup to prevent permanent worker "
-+                "wedge or use-after-free.",
-+                puid, kMaxRetries + 1);
++            if (!wasDeferred) {
++                GFXSTREAM_ERROR(
++                    "cleanupGuestProcess: RenderThread for puid %" PRIu64
++                    " still alive after %u attempts; deferring cleanup until it exits.",
++                    puid, kMaxRetries + 1);
++            }
++            m_processCleanupThread.deferCleanup(
++                [this, puid, processResources = std::move(processResources)]() mutable {
++                    this->cleanupGuestProcess(puid, std::move(processResources), kMaxRetries + 1);
++                });
++            // The thread may have left before the cleanup was on the list.
++            if (!hasRenderThreadForProcess()) {
++                m_processCleanupThread.retryDeferredCleanups();
++            }
          }
 -    } while (renderThreadWithThisPuidExists && !m_shuttingDown);
 +        return;
++    }
++
++    // The guest reuses the ids. By now |puid| may be another process, whose objects must stay;
++    // what is left of this one under the same id is then released together with them.
++    bool puidReused = false;
++    if (wasDeferred) {
++        std::lock_guard<std::mutex> lock(m_guestProcessResourcesLock);
++        puidReused = m_guestProcessResources.count(puid) != 0;
++    }
+ 
+     AutoLock mutex(m_lock);
+ 
+-    cleanupProcGLObjects_locked(puid);
++    if (!puidReused) {
++        cleanupProcGLObjects_locked(puid);
++    }
+ 
+     // Run other cleanup callbacks
+     // Avoid deadlock by first storing a separate list of callbacks
+@@ -3653,7 +3795,9 @@ AsyncResult FrameBuffer::Impl::composeWithCallback(uint32_t bufferSize, void* bu
+ 
+ bool FrameBuffer::Impl::onSave(Stream* stream,
+                                const ITextureSaverPtr& textureSaver) NO_THREAD_SAFETY_ANALYSIS {
+-    waitForAllPendingCleanups();
++    if (!waitForAllPendingCleanups()) {
++        return false;
 +    }
  
      AutoLock mutex(m_lock);
  
 diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
-index 9af54f818..14364b2fa 100644
+index 9af54f818..7ce875fc8 100644
 --- a/host/frame_buffer_unittest.cpp
 +++ b/host/frame_buffer_unittest.cpp
-@@ -3361,6 +3361,111 @@ TEST_F(FrameBufferTest, ReusePuidBeforeAsyncCleanupCompletes) {
+@@ -19,6 +19,7 @@
+ 
+ #include <memory>
+ #include <thread>
++#include <tuple>
+ 
+ #include "gfxstream/common/testing/graphics_test_environment.h"
+ #include "gfxstream/files/PathUtils.h"
+@@ -3361,6 +3362,181 @@ TEST_F(FrameBufferTest, ReusePuidBeforeAsyncCleanupCompletes) {
      EXPECT_TRUE(secondCleanupRan);
  }
  
@@ -317,6 +420,76 @@ index 9af54f818..14364b2fa 100644
 +    EXPECT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(2)));
 +}
 +
++// Both tests below wait until all retries are used up, which takes about 22 s.
++TEST_F(FrameBufferTest, CleanupRunsOnceWhenRenderThreadExitsAfterTheLastRetry) {
++    const uint64_t stuckPuid = 105;
++    const uint64_t healthyPuid = 106;
++    std::atomic<int> stuckCleanups{0};
++    std::atomic<int> healthyCleanups{0};
++    std::atomic<int> reusedPuidCleanups{0};
++    int stuckKey = 1, healthyKey = 2, reusedPuidKey = 3;
++
++    mFb->createGraphicsProcessResources(stuckPuid);
++    auto stuckResources = mFb->getProcessResources(stuckPuid);
++    ASSERT_NE(nullptr, stuckResources);
++    mRenderThreadInfo->setPuid(stuckPuid);
++    mRenderThreadInfo->setProcessResources(stuckResources);
++    mFb->registerProcessCleanupCallback(&stuckKey, stuckPuid, [&]() { ++stuckCleanups; });
++    mFb->signalGuestProcessDead(stuckPuid);
++
++    // Returns when the last retry is used up, and says that something is left.
++    EXPECT_FALSE(mFb->waitForAllPendingCleanups(std::chrono::seconds(60)));
++    EXPECT_EQ(0, stuckCleanups.load());
++    // It does not wait for the stuck process again, with or without a timeout.
++    const auto start = std::chrono::steady_clock::now();
++    EXPECT_FALSE(mFb->waitForAllPendingCleanups());
++
++    // Other processes are still cleaned up, also one that has got the same id by now.
++    for (auto [puid, key, count] : {std::tuple{healthyPuid, &healthyKey, &healthyCleanups},
++                                    std::tuple{stuckPuid, &reusedPuidKey, &reusedPuidCleanups}}) {
++        mFb->createGraphicsProcessResources(puid);
++        // Not from this thread: its RenderThreadInfo still belongs to the stuck process.
++        std::thread([fb = mFb, puid = puid, key = key, count = count]() {
++            EXPECT_TRUE(fb->registerProcessCleanupCallback(key, puid, [count]() { ++*count; }));
++        }).join();
++    }
++    mFb->signalGuestProcessDead(healthyPuid);
++    EXPECT_FALSE(mFb->waitForAllPendingCleanups());
++    EXPECT_EQ(1, healthyCleanups.load());
++    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
++
++    // The RenderThread leaves at last.
++    mRenderThreadInfo->setPuid(0);
++    mRenderThreadInfo->setProcessResources(nullptr);
++    EXPECT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(5)));
++    EXPECT_EQ(1, stuckCleanups.load());
++    EXPECT_EQ(0, reusedPuidCleanups.load());
++
++    mFb->signalGuestProcessDead(stuckPuid);
++    EXPECT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(5)));
++    EXPECT_EQ(1, stuckCleanups.load());
++    EXPECT_EQ(1, reusedPuidCleanups.load());
++}
++
++TEST_F(FrameBufferTest, FinalizeRunsDeferredCleanupOnce) {
++    const uint64_t stuckPuid = 107;
++    std::atomic<int> stuckCleanups{0};
++    int stuckKey = 1;
++    mFb->createGraphicsProcessResources(stuckPuid);
++    mRenderThreadInfo->setPuid(stuckPuid);
++    mRenderThreadInfo->setProcessResources(mFb->getProcessResources(stuckPuid));
++    mFb->registerProcessCleanupCallback(&stuckKey, stuckPuid, [&]() { ++stuckCleanups; });
++    mFb->signalGuestProcessDead(stuckPuid);
++    EXPECT_FALSE(mFb->waitForAllPendingCleanups(std::chrono::seconds(60)));
++    EXPECT_EQ(0, stuckCleanups.load());
++
++    FrameBuffer::finalize();
++    mFb = nullptr;
++    EXPECT_EQ(1, stuckCleanups.load());
++    delete mRenderThreadInfo;
++    mRenderThreadInfo = nullptr;
++}
++
 +TEST_F(FrameBufferTest, FinalizeWhileStuckCleanupActiveStopsCleanlyWithoutHanging) {
 +    const uint64_t stuckPuid = 104;
 +    mFb->createGraphicsProcessResources(stuckPuid);
@@ -345,3 +518,70 @@ index 9af54f818..14364b2fa 100644
  TEST_F(FrameBufferTest, Gles2MapAndUnmapBufferDirectRejectedWithInvalidOperation) {
      if (!mFb->hasEmulationGl()) {
          GTEST_SKIP() << "GL emulation not enabled.";
+diff --git a/host/render_thread_info.cpp b/host/render_thread_info.cpp
+index a8a3fd933..47fe8ef3f 100644
+--- a/host/render_thread_info.cpp
++++ b/host/render_thread_info.cpp
+@@ -34,10 +34,17 @@ static thread_local RenderThreadInfo* s_threadInfoPtr;
+ struct RenderThreadRegistry {
+     Lock lock;
+     std::unordered_set<RenderThreadInfo*> threadInfos;
++    std::function<void()> processDetachedCallback;
+ };
+ 
+ static RenderThreadRegistry sRegistry;
+ 
++static void notifyProcessDetachedLocked() {
++    if (sRegistry.processDetachedCallback) {
++        sRegistry.processDetachedCallback();
++    }
++}
++
+ RenderThreadInfo::RenderThreadInfo() {
+     s_threadInfoPtr = this;
+     AutoLock lock(sRegistry.lock);
+@@ -48,6 +55,12 @@ RenderThreadInfo::~RenderThreadInfo() {
+     s_threadInfoPtr = nullptr;
+     AutoLock lock(sRegistry.lock);
+     sRegistry.threadInfos.erase(this);
++    notifyProcessDetachedLocked();
++}
++
++void RenderThreadInfo::setProcessDetachedCallback(std::function<void()> callback) {
++    AutoLock lock(sRegistry.lock);
++    sRegistry.processDetachedCallback = std::move(callback);
+ }
+ 
+ RenderThreadInfo* RenderThreadInfo::get() {
+@@ -80,6 +93,7 @@ void RenderThreadInfo::setPuid(uint64_t puid) {
+     if (m_vkInfo) {
+         m_vkInfo->ctx_id = puid;
+     }
++    notifyProcessDetachedLocked();
+ }
+ 
+ void RenderThreadInfo::setProcessResources(
+@@ -89,6 +103,7 @@ void RenderThreadInfo::setProcessResources(
+     if (m_vkInfo) {
+         m_vkInfo->m_processResources = m_processResources;
+     }
++    notifyProcessDetachedLocked();
+ }
+ 
+ void RenderThreadInfo::onSave(Stream* stream) {
+diff --git a/host/render_thread_info.h b/host/render_thread_info.h
+index af67c20ea..3c5b83b0e 100644
+--- a/host/render_thread_info.h
++++ b/host/render_thread_info.h
+@@ -50,6 +50,11 @@ struct RenderThreadInfo {
+     // Loop over all active render thread infos
+     static void forAllRenderThreadInfos(std::function<void(RenderThreadInfo*)>);
+ 
++    // Sets the function to call when an instance is destroyed or stops belonging to a guest
++    // process, or null. It runs under the lock of the registry, so it must not use this class.
++    // Once this returns, the previous function is not running and will not be called again.
++    static void setProcessDetachedCallback(std::function<void()> callback);
++
+ #if GFXSTREAM_ENABLE_HOST_GLES
+     void initGl(gl::EmulationGl* emulationGl);
+ #endif

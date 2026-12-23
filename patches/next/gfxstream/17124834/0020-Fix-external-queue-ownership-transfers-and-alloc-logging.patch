@@ -1,4 +1,4 @@
-From 7e2fed03102b0ac1dbbbaaa1d0a03955d134450d Mon Sep 17 00:00:00 2001
+From bf5ff3c91f577fc9e7b976471744d1f0357f0727 Mon Sep 17 00:00:00 2001
 From: Sergiu Ferentz <sergiuferentz@google.com>
 Date: Tue, 8 Dec 2026 15:37:42 +0000
 Subject: [PATCH] Fix external queue ownership transfers and alloc logging

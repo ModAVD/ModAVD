@@ -1,4 +1,4 @@
-From 43cb29de28860242df2194b138a69280fc2deb34 Mon Sep 17 00:00:00 2001
+From 6a3ad7d06309272c7963ad2fccffc0017ab81c3d Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 15:37:41 +0000
 Subject: [PATCH] Pool ANB QSRI and acquire command buffers

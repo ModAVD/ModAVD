@@ -1,4 +1,4 @@
-From 1f0a8d85a22c108b27804bb9767308b4c463ee54 Mon Sep 17 00:00:00 2001
+From a5cf12f1b853ce87eac9876368c6b3df2bb28f32 Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Mon, 16 Nov 2026 21:17:11 +0900
 Subject: [PATCH] vulkan: relax seqno ordering on host pipeline creation
