@@ -19,6 +19,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Test replay selection and isolated shallow worktrees
+        run: python3 -B -I scripts/test_checks.py
       - name: Test release tooling
         run: python3 -I tools/pubrel/test_release.py --work "$RUNNER_TEMP/modavd-release-tests"
       - name: Test independent component resolution
@@ -30,7 +33,9 @@ jobs:
       - name: Test standalone window producer
         run: python3 -I tools/build/test_package_window.py
       - name: Replay all patch series from shallow AOSP bases
-        run: python3 scripts/checks.py patches --work "$RUNNER_TEMP/modavd-patch-check"
+        env:
+          PR_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
+        run: python3 scripts/checks.py patches --work "$RUNNER_TEMP/modavd-patch-check" --pr-head "$PR_HEAD"
       - name: Check release sizes, checksums and patch attributes
         run: python3 scripts/checks.py metadata
       - name: Scan tracked files for private identity and paths

@@ -720,6 +720,26 @@ def check_platforms(s):
         raise ValueError(f"Invalid patch platform: {s['dir']}")
 
 
+def can_skip_replay(root, pr_head):
+    """Allow only reviewed paths on a verified PR merge. Missing evidence always runs replay."""
+    if not re.fullmatch(r"[0-9a-f]{40}", pr_head):
+        return False
+    try:
+        parents = git(root, "rev-list", "--parents", "-1", "HEAD").split()
+        if len(parents) != 3 or parents[2] != pr_head:
+            return False
+        diff = subprocess.check_output(
+            ["git", "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", "--"], cwd=root)
+        paths = diff.decode("utf-8").split("\0")
+    except (OSError, RuntimeError, UnicodeError, subprocess.CalledProcessError):
+        return False
+    if paths.pop() or not paths:
+        return False
+    docs = {"README.md", "README.en.md", "RELEASING.md", "RELEASING.en.md", "THIRD_PARTY.md",
+            "AGENTS.md", "AGENTS.en.md", "CONTRIBUTING.md", "CONTRIBUTING.en.md"}
+    return all(p in docs or p.startswith(("docs/", "changelog.d/", "ports/macos/", "tests/macos/")) for p in paths)
+
+
 def replay(root, work):
     if work.exists():
         raise ValueError("Replay workspace already exists; choose a fresh directory")
@@ -727,6 +747,7 @@ def replay(root, work):
     series = json.loads((root / "patches/series.json").read_text(encoding="utf-8"))
     base_text = (root / "patches/BASE.md").read_text(encoding="utf-8")
     summary = []
+    bases = {}
     for s in series:
         if not re.fullmatch(r"platform/[a-zA-Z0-9_/-]+", s["upstream"]) or any(not re.fullmatch(r"[0-9a-f]{40}", s[k]) for k in ["base", "head", "tree"]):
             raise ValueError("Invalid AOSP project/base")
@@ -741,12 +762,18 @@ def replay(root, work):
             raise ValueError("Unsafe series directory")
         repo = work / directory.replace("/", "-")
         repo.mkdir()
-        git(repo, "init", "-q")
-        git(repo, "config", "user.name", "qiyinxi")
-        git(repo, "config", "user.email", "qiyinxi@foxmail.com")
-        git(repo, "config", "gc.auto", "0")
-        git(repo, "fetch", "--no-tags", "--depth=1", "https://android.googlesource.com/" + s["upstream"], s["base"])
-        git(repo, "checkout", "-q", "--detach", "FETCH_HEAD")
+        key = (s["upstream"], s["base"])
+        if key in bases:
+            # Share objects only within this run. Each series has its own index, HEAD and git am state.
+            git(bases[key], "worktree", "add", "-q", "--detach", repo.resolve(), s["base"])
+        else:
+            git(repo, "init", "-q")
+            git(repo, "config", "user.name", "qiyinxi")
+            git(repo, "config", "user.email", "qiyinxi@foxmail.com")
+            git(repo, "config", "gc.auto", "0")
+            git(repo, "fetch", "--no-tags", "--depth=1", "https://android.googlesource.com/" + s["upstream"], s["base"])
+            git(repo, "checkout", "-q", "--detach", "FETCH_HEAD")
+            bases[key] = repo
         patches = sorted((root / "patches" / directory).glob("*.patch"))
         if len(patches) != s["count"] or not patches:
             raise ValueError("Patch count differs")
@@ -760,6 +787,7 @@ def replay(root, work):
         summary.append({"series": directory, "commits": count, "tree": tree, "depth": 1})
         print(f"Clean AOSP shallow replay: {directory}: {count} patches; tree {tree}", flush=True)
     (work / "result.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"Replayed {len(summary)} series from {len(bases)} shallow fetches")
 
 
 def main():
@@ -767,6 +795,7 @@ def main():
     parser.add_argument("command", choices=["metadata", "patches"])
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--work", type=Path)
+    parser.add_argument("--pr-head", default="", help="Allow skipping unrelated paths on this PR merge only")
     args = parser.parse_args()
     args.root = args.root.resolve()
     try:
@@ -775,7 +804,10 @@ def main():
         else:
             if args.work is None:
                 parser.error("patches requires --work (a fresh directory)")
-            replay(args.root, args.work)
+            if can_skip_replay(args.root, args.pr_head):
+                print("Skipping patch replay: only documentation, changelog fragments or macOS port/tests changed")
+            else:
+                replay(args.root, args.work)
     except Exception as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
