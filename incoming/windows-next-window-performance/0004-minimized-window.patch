@@ -1,4 +1,4 @@
-From 04c3ff83bc957a5c12b74e3de85b2b5fb6625aeb Mon Sep 17 00:00:00 2001
+From 7e5d7fd346c943188cbb1c709484d061451ba6ea Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 21:42:54 +0100
 Subject: [PATCH 4/4] =?UTF-8?q?windows-next:=20=E7=AA=97=E5=8F=A3=E6=9C=80?=
@@ -14,17 +14,18 @@ Content-Transfer-Encoding: 8bit
 - 最小化时关掉画面流，恢复时重新打开。引擎在新的流里先发当前画面，
   安卓画面静止或者这段时间里转过方向时也一样；它到之前显示最后一帧。
 - 开关只通知后台线程，界面线程不等它，引擎忙或者已经退出时窗口不会卡住。
-- 依据是 Qt 发给画面控件的隐藏和显示事件，不是窗口状态。Qt 会重画的时候
-  画面流一定开着，不会停在旧画面上。
+- 看 Qt 发给画面控件的显示和隐藏事件，也看窗口是不是最小化。恢复过一次以后，Qt
+  会在最小化时多发一个显示事件，真正恢复时却不发，只看事件会停不下来。
 - 刚打开画面流就停止时，后台线程可能还没有建好可以取消的连接，停止会一直
   等下去。开关变多后更容易遇到，一起修掉。
 ---
  .../android/skin/qt/SharedStreamEmulator.cpp  |  63 +++++--
  .../android/skin/qt/SharedStreamEmulator.h    |  29 ++-
- .../android/skin/qt/emulator-qt-window.cpp    |  14 ++
- .../src/android/skin/qt/emulator-qt-window.h  |   1 +
+ .../android/skin/qt/emulator-container.cpp    |   1 +
+ .../android/skin/qt/emulator-qt-window.cpp    |  21 +++
+ .../src/android/skin/qt/emulator-qt-window.h  |   5 +
  .../test/SharedStreamEmulatorTest.cpp         | 172 +++++++++++++++++-
- 5 files changed, 255 insertions(+), 24 deletions(-)
+ 6 files changed, 267 insertions(+), 24 deletions(-)
 
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
 index 4602d47c..f47bb398 100644
@@ -202,32 +203,51 @@ index 8a37f818..df38c43e 100644
 +    // a stream that the emulator ended is not opened again by itself.
 +    bool mOpenStream = false;
  };
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+index 4aeb97eb..1127fd17 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+@@ -387,6 +387,7 @@ void EmulatorContainer::changeEvent(QEvent* event) {
+     switch (event->type()) {
+         case QEvent::WindowStateChange:
+             updateLeanMargins();
++            mEmulatorWindow->updateStreamPaused();
+             // Strictly preventing the maximizing (called "zooming" on OS X) of
+             // a window is hard - it changes by host, and even by window manager
+             // on Linux. Therefore, we counteract it by seeing if the window
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index 1b3b370d..e0cc2d59 100644
+index 1b3b370d..29f37717 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-@@ -3532,6 +3532,9 @@ void EmulatorQtWindow::onScreenConfigChanged() {
+@@ -3532,6 +3532,8 @@ void EmulatorQtWindow::onScreenConfigChanged() {
  void EmulatorQtWindow::showEvent(QShowEvent* event) {
      mStartupTimer.stop();
      mStartupDone = true;
-+    if (mStreamer) {
-+        mStreamer->setPaused(false);
-+    }
++    mGuestHidden = false;
++    updateStreamPaused();
  
      if (mClosed) {
          event->ignore();
-@@ -3548,6 +3551,17 @@ void EmulatorQtWindow::showEvent(QShowEvent* event) {
+@@ -3548,6 +3550,25 @@ void EmulatorQtWindow::showEvent(QShowEvent* event) {
      }
  }
  
-+// Qt also sends this and showEvent() when the window is minimized and restored,
-+// and it never paints a widget that it last told to hide. The window's state is
-+// not asked: a picture that stands still would be worse than a frame too many.
-+// mGuestScreen keeps the last frame, which is shown until the present one is
-+// here.
 +void EmulatorQtWindow::hideEvent(QHideEvent*) {
++    mGuestHidden = true;
++    updateStreamPaused();
++}
++
++// No frames are taken while nobody can see them. mGuestScreen keeps the last
++// one, which is shown until the present one is here.
++//
++// Qt sends hideEvent() and showEvent() when the window is minimized and
++// restored, but they are not enough: from the second time on, a showEvent()
++// follows the hideEvent() while the window is still minimized, and then none
++// comes when it is restored. So the window's state counts as well, and its
++// changes lead here, too.
++void EmulatorQtWindow::updateStreamPaused() {
 +    if (mStreamer) {
-+        mStreamer->setPaused(true);
++        mStreamer->setPaused(mGuestHidden || window()->isMinimized());
 +    }
 +}
 +
@@ -235,10 +255,28 @@ index 1b3b370d..e0cc2d59 100644
      simulateScrollBarChanged(value, mContainer.verticalScrollBar()->value());
      hostImeUpdateCursor();
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
-index a1767363..8d8d252f 100644
+index a1767363..4920c0ed 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
-@@ -593,6 +593,7 @@ private:
+@@ -547,6 +547,8 @@ public slots:
+     void setForwardShortcutsToDevice(int index);
+     void show();
+     void showMinimized();
++    // To be called whenever the window may have become visible or invisible.
++    void updateStreamPaused();
+     void wheelScrollTimeout();
+     void trackpadAggregateTimeout();
+ 
+@@ -579,6 +581,8 @@ signals:
+ private:
+     std::unique_ptr<SharedMemoryRenderer> mSharedMemoryRenderer;
+     std::unique_ptr<SharedStreamEmulator> mStreamer;
++    // What Qt last told the guest screen: hideEvent() or showEvent().
++    bool mGuestHidden = false;
+     std::atomic<uint32_t> mActiveDisplayId{0};
+     QPixmap mScreenMaskPixmap;
+     QPixmap mRotatedScreenMaskPixmap;
+@@ -593,6 +597,7 @@ private:
      // When the main window appears, close the "Starting..."
      // pop-up, if it was displayed.
      void showEvent(QShowEvent* event) override;

@@ -1,4 +1,4 @@
-From 63c23cc87bc8c84c7dd4a3a078ad832c0c4f201e Mon Sep 17 00:00:00 2001
+From 64ee02241e7d6e90354d012d52eb2bd6850961d3 Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 22:04:34 +0100
 Subject: [PATCH 2/4] =?UTF-8?q?windows-next:=20=E7=94=BB=E9=9D=A2=E6=94=BE?=
@@ -22,10 +22,10 @@ Content-Transfer-Encoding: 8bit
   透明通道一起拆。
 ---
  .../android/skin/qt/emulator-qt-window.cpp    |  87 ++--
- .../src/android/skin/qt/frame-scaler.cpp      | 462 +++++++++++++++---
+ .../src/android/skin/qt/frame-scaler.cpp      | 472 +++++++++++++++---
  .../src/android/skin/qt/frame-scaler.h        |  19 +-
  .../aemu-ui-qt/test/FrameScalerTest.cpp       | 181 +++++++
- 4 files changed, 636 insertions(+), 113 deletions(-)
+ 4 files changed, 646 insertions(+), 113 deletions(-)
 
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 index 6e7d64fe..1b3b370d 100644
@@ -149,7 +149,7 @@ index 6e7d64fe..1b3b370d 100644
      }
  }
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.cpp
-index d77d582e..929a4fe7 100644
+index d77d582e..b2868c10 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.cpp
 @@ -15,7 +15,14 @@
@@ -182,7 +182,7 @@ index d77d582e..929a4fe7 100644
  #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
  // For an exact 3:2 reduction the two output samples for each three input
  // samples are at 1/4 and 3/4. Match ScalePlane's rounded vertical pass,
-@@ -70,61 +85,351 @@ void scaleTwoThirds(const uint8_t* src, int srcStride, uint8_t* dst,
+@@ -70,61 +85,361 @@ void scaleTwoThirds(const uint8_t* src, int srcStride, uint8_t* dst,
      }
  }
  #endif
@@ -520,13 +520,17 @@ index d77d582e..929a4fe7 100644
 +            return;
 +        }
 +        std::unique_lock<std::mutex> lock(mMutex);
++#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
 +        try {
-+            while (static_cast<int>(mThreads.size()) < mHelpers) {
-+                mThreads.emplace_back([this] { help(); });
-+            }
++            startHelpers();
 +        } catch (const std::system_error&) {
 +            mHelpers = static_cast<int>(mThreads.size());
 +        }
++#else
++        // Built with -fno-exceptions (not Windows): failing to start a thread
++        // aborts, as any other std::thread here does.
++        startHelpers();
++#endif
 +        mWork = &work;
 +        mNext = 0;
 +        mPieces = pieces;
@@ -536,6 +540,12 @@ index d77d582e..929a4fe7 100644
 +    }
 +
 +private:
++    void startHelpers() {
++        while (static_cast<int>(mThreads.size()) < mHelpers) {
++            mThreads.emplace_back([this] { help(); });
++        }
++    }
++
 +    void help() {
 +        Scratch scratch;
 +        std::unique_lock<std::mutex> lock(mMutex);
@@ -584,7 +594,7 @@ index d77d582e..929a4fe7 100644
  
  bool FrameScaler::scale(const uint8_t* src,
                          int srcStride,
-@@ -159,31 +464,46 @@ bool FrameScaler::scale(const uint8_t* src,
+@@ -159,31 +474,46 @@ bool FrameScaler::scale(const uint8_t* src,
      }
  #endif
  
