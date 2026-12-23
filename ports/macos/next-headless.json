@@ -1,0 +1,38 @@
+[
+  {
+    "package": "emulators;17204250",
+    "revision": "37.1.11",
+    "url": "https://dl.google.com/android/repository/emulator_darwin_aarch64-17204250.zip",
+    "sha256": "28cfbeb248277405fbe68d3e11821839d9de9ba20e29c9b88a0a05dea13beb0d",
+    "license_id": "android-sdk-preview-license",
+    "license_sha256": "4812a1e9b8aedc1abc00cfbd39a2b7f40a4e60080dd5de8f717eee2fdc3d686b",
+    "size": 243356000
+  },
+  {
+    "package": "system-images;android-37.0;google_apis_playstore;arm64-v8a",
+    "revision": "8",
+    "url": "https://dl.google.com/android/repository/sys-img/google_apis_playstore/arm64-v8a-37.0_r08.zip",
+    "sha256": "6c671df4611aef040600cf929fee56dc6306ce44a6b94183f845d66437faf859",
+    "license_id": "android-sdk-arm-dbt-license",
+    "license_sha256": "0682da42e0ca119ce29503c265587f8ae17277094f9262b54c1d2bb99557c6f5",
+    "size": 2166618231
+  },
+  {
+    "package": "emulator",
+    "revision": "37.3.10",
+    "url": "https://dl.google.com/android/repository/emulator-darwin_aarch64-16970787.zip",
+    "sha256": "9824ef77c4319fe123e6446d9a8b88e49c51eea458ef85986f7fc309499ee3ac",
+    "license_id": "android-sdk-license",
+    "license_sha256": "1f8729233617b193fd619213792ae16a41b95d2bbbf525dfe66998252ba68b16",
+    "size": 420629851
+  },
+  {
+    "package": "platform-tools",
+    "revision": "37.0.1",
+    "url": "https://dl.google.com/android/repository/platform-tools_r37.0.1-darwin.zip",
+    "sha256": "ee39ad5967e95c2a07f04dbcbde96b1a0c916ba376096db5d2f498b7727a5d1d",
+    "license_id": "android-sdk-license",
+    "license_sha256": "1f8729233617b193fd619213792ae16a41b95d2bbbf525dfe66998252ba68b16",
+    "size": 16110554
+  }
+]

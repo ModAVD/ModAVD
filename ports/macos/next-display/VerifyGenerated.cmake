@@ -1,0 +1,12 @@
+# The pinned N11 proto, protoc and grpc_cpp_plugin must agree byte for byte.
+function(verify name digest)
+  file(SHA256 "${GENERATED}/${name}" actual)
+  if(NOT actual STREQUAL digest)
+    message(FATAL_ERROR "Unexpected generated ${name} SHA-256: ${actual}")
+  endif()
+endfunction()
+verify(controller.pb c7f65cddfe21416754be152b5f907ceba2f50275aa9e99a3f66649f7e80b3feb)
+verify(emulator_controller.grpc.pb.cc 1182f3ad9613fd531e7f4409757e5e55438fff8d916745a40ca067aac65f50de)
+verify(emulator_controller.pb.cc 67c4c5fa12663f70b4ca75d2b755dc63527b08956e5a15c07a523a4fc1e4da5f)
+verify(emulator_controller.grpc.pb.h 270cbe8a8817d615497481343889b8a5a885d8559f7ab1844b29fb607edf39e0)
+verify(emulator_controller.pb.h c8e54fa1739d43303e0fc855e745854f8af87d1a4b46bedc41a8362a5b269e59)

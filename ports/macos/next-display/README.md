@@ -1,0 +1,86 @@
+# NextDisplay 原生窗口原型
+
+本目录是 [Next 验收清单](../../../docs/macos/ModAVD-macOS-Next-Checks.md) §B3 的本地验证工具。只连接已启动的隔离 N11 实例，不查找 SDK、启动模拟器或调用 ADB。当前未接入 Manager 和发行装配。
+
+## 离线构建
+
+在 Apple Silicon Mac 上，从仓库根目录使用 Command Line Tools、CMake 3.25+ 和 Ninja。实测版本为 CLT 27.2、Swift 6.4.2、CMake 3.31.10、Ninja 1.13.0。Metal 着色器在运行时编译。C、C++、Swift 和应用清单统一以 macOS 13.0 为最低部署版本。本机实测系统为 macOS 27.2，尚未在 macOS 13 上运行。
+
+复用 N0b 已准备的本地输入。将 `ND_ARCHIVES` 指向下表六个源码归档所在目录，`ND_PROTO` 指向 N11 的 `emulator_controller.proto`。构建前按 [Offline.cmake](Offline.cmake) 中的 SHA-256 校验，构建过程不下载依赖。解包、适配 gRPC 的 CMake 规则、编译生成器和生成协议代码均在构建目录内完成。
+
+| 文件名 | 上游源码版本 |
+| --- | --- |
+| `grpc.tar.gz` | gRPC 1.86.1 |
+| `pb.tar.gz` | protobuf 35.1 |
+| `absl.tar.gz` | Abseil 20260526.0 |
+| `re2.tar.gz` | RE2 2025-11-05 |
+| `cares.tar.gz` | c-ares 1.34.8 |
+| `openssl.tar.gz` | OpenSSL 3.6.5 |
+
+将 `BUILD` 设为仓库外的全新私有目录。c-ares 和 OpenSSL 在本地编为静态库。OpenSSL 使用系统 Perl 和 make。c-ares 使用兼容旧系统的管道实现，避免新 SDK 误选仅 macOS 27 提供的 `pipe2`。
+
+```sh
+umask 077
+cmake -S ports/macos/next-display -B "$BUILD" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_SYSROOT="$(xcrun --sdk macosx --show-sdk-path)" \
+  -DND_ARCHIVES="$ND_ARCHIVES" -DND_PROTO="$ND_PROTO"
+cmake --build "$BUILD" --target NextDisplay -j 8
+codesign --verify --deep --strict "$BUILD/NextDisplay.app"
+BIN="$BUILD/NextDisplay.app/Contents/MacOS/NextDisplay"
+otool -L "$BIN"
+xcrun vtool -show-build "$BIN"
+shasum -a 256 "$BIN" "$BUILD/generated/controller.pb"
+```
+
+CMake 为配置阶段和 Ninja 生成的构建命令固定归档时间与构建时间。C/C++ 使用 `-ffile-prefix-map`，Swift 使用 `-file-prefix-map`，OpenSSL 在单独目录使用相对源码路径。Swift 和 OpenSSL 使用所选的 `CMAKE_OSX_SYSROOT`。每次构建都用 [VerifyGenerated.cmake](VerifyGenerated.cmake) 对照 N0b 的五项 SHA-256，覆盖含依赖的描述符、两份 C++ 源码和两份头文件。生成命令与依赖版本见 [CMakeLists.txt](CMakeLists.txt) 和 [Offline.cmake](Offline.cmake)。复核可在另一个全新目录、同一 SDK 与工具链下重复构建并比较摘要。
+
+产物为本机 ad-hoc 签名的 arm64 应用，第三方声明在包内 `Contents/Resources/Legal`。仅供本地验证。
+
+## 连接和操作
+
+由可信的本地测试启动器核实目标进程与端口归属后，以 `--attach` 启动包内可执行文件。父进程把匿名管道接到标准输入，依次写入十进制端口和凭据原值，每行以 LF 结束。仅接受回环地址的测试端口 21002 和 21102。不要通过命令行、环境变量、文件或日志传递凭据。加上 `--supervised` 时，启动器保持写端打开，关闭写端产生 EOF 才请求窗口退出，普通字节不触发退出。受管启动仅在首次就绪之前报告连接错误或首帧超时。就绪后的重连状态由窗口显示。直接双击只显示未连接窗口。此处不包含私有启动器，也未实现发行环境的进程身份互验或心跳。
+
+- 连接时检查 `getStatus`，并要求无凭据和错误凭据的请求都返回未认证。画面通道上限为 12 MiB，控制通道为 1 MiB。
+- 显示器 0 的 RGBA8888 图像从左上角开始，逐行紧密排列。每次重连以新流首帧建立序号基线。窗口按 backing 像素中心采样，剔除黑边后逆旋转到自然面板，顺时针 0°、90°、180°、270° 的枚举依次为 0、3、2、1。
+- 1080 × 1920 使用原像素。若 `getDisplayConfigurations` 确认主面板为 1080 × 2400 或横向等价尺寸，则请求长边不超过 1920 的等比画面，允许缩放后的短边有不足一个像素的取整偏差，按实际返回尺寸呈现，输入还原到原面板。无法确认时请求原像素。单边至多 2400，总像素至多 2,592,000。
+- 鼠标操作单个触点。松手、拖出画面、失焦、几何变化和不活动帧都会释放触点。按下 Command 时释放已按住的普通键，保留仍按下的 Shift、Option 和 Control。⌘R 重连，⌘0 适应画面，⌘[ 返回，⌘1 回主屏幕。
+- ⌘I 切换按键和文字输入。中文预编辑留在本机。默认只提交可打印 ASCII，拒绝其他文字和控制字符，不访问任一端的剪贴板。
+- 只有同时配置 `ND_TESTING=ON` 和 `ND_EXPERIMENTAL_CLIPBOARD=ON` 才编入非 ASCII 剪贴板实验。N11 回读可能错误地返回空串，粘贴及清理可能覆盖客体原有内容。仅在允许丢弃剪贴板的隔离客体显式启用。
+- 关窗只断开客户端。模拟器仍由原启动器在私有 ADB 端口先执行 `shell sync`，再执行 `emu kill`，并核查进程、端口与锁。
+
+## 线程和所有权
+
+[Bridge.h](Bridge.h) 是本机进程内 ABI。生命周期操作串行执行。触点与按键按顺序发送，文字和方向探测在另一条队列执行。重连和关闭先停止接受新输入，再异步等待释放与在途 RPC。主线程不阻塞等待清理。读帧通知在锁外执行，只唤醒主线程。回调上下文保留至 `nd_close` 返回，每次成功的 `nd_take` 都须配对一次 `nd_release`。调用方与库须使用一致的 `ND_TESTING` 定义。
+
+## 验证
+
+```sh
+python3 -B -I tests/macos/test_next_display.py
+cmake -S ports/macos/next-display -B "$BUILD" -DND_TESTING=ON
+cmake --build "$BUILD" --target NextDisplay -j 8
+"$BUILD/NextDisplay.app/Contents/MacOS/NextDisplay" --probe
+"$BUILD/NextDisplay.app/Contents/MacOS/NextDisplay" --probe --fail-setup
+```
+
+macOS CI 对默认版和测试版做 Swift 类型检查，并运行[投影与回放测试](../../../tests/macos/test_next_display.py)。[B3.2 样例](../../../tests/contracts/window/v1/replay.json)的 31 个事件使用实际帧判定、投影和首帧时钟。控制会话由测试驱动模拟，尚未接入 Manager。[清单](../../../tests/contracts/window/v1/manifest.json)记录引擎、协议版本与样例、协议和描述符的摘要。修改样例时先让接收端兼读新版。
+
+`--probe` 需要可见桌面，使用合成帧，不连接客体。验证修饰键交叠按放、Command 快捷键释放、过期输入回调、纹理槽耗尽、分配失败和静态帧重绘次数上限，随后通过与连接模式相同的上传路径提交 44 帧。`--fail-setup` 注入初始化失败，预期报告 `metal_setup` 后正常退出。测试构建还接受 `--lab`，通过同一管道在交接后逐行接收[固定测试指令](../../../tests/macos/NextDisplayLab.swift)，如 `status`、`begin`、`end`、`close`。指令不含行尾最多 80 个 UTF-8 字节，超出时报告 `command_too_long` 并继续监听。
+
+每次 `begin` 对应一次 `end`。结束时立即冻结采样区间，再等待 250 ms 收齐区间内的上屏回调。测量中或等待回调时再次开始会报告 `measurement_busy`，没有进行中的测量时结束会报告 `not_measuring`。默认构建不编入这些入口。
+
+## 早期隔离原型记录
+
+以下数据来自本轮修改之前，中文提交使用当时开启的剪贴板实验。
+
+实机隔离原型采用 N11 37.1.11、P37 和 37.3.10 工具，测试了设置页、中文预编辑与提交、四向点按与拖动（72/72）、重连（24/24 首序号非零）。1× 为物理屏，2× 为离屏投影加客体事件核对。原始帧与 ADB 的 RGB 差异集中于圆角和开孔，最远内缩 101 px，Metal 逐像素回读没有新增差异。
+
+在 1280 × 720 的受控运动页上，每轮预热 30 秒、测量 120 秒。测试页上下两处的帧号一致，且 `MTLDrawable.presentedTime` 为有限正值，才将该不同内容计入帧率。窗口 CPU 按单核 100% 计算，内存取采样峰值。
+
+| 轮次 | 呈现 fps | P95 ms | 窗口 CPU | phys_footprint MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 59.989 | 20.836 | 8.706% | 95.376 |
+| 2 | 59.714 | 20.836 | 8.825% | 105.032 |
+| 3（源帧率不足） | 58.824 | 20.836 | 8.602% | 89.579 |
+| 4 | 59.824 | 20.836 | 9.007% | 94.720 |
+
+三轮源帧率充分的测量满足窗口预算，暂不引入 MMAP。第 2 轮仍出现 270.870 ms 的最长间隔，原因未定位。实际游戏、物理 2× 屏、手工选择系统输入法候选词、跨进程签名互验和分发公证均未验证。

@@ -1,0 +1,182 @@
+From ed2c160e5e2a63e9d100482c3e0fc3d361dbf405 Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:20:50 +0100
+Subject: [PATCH] gfxstream: make emulated format usage consistent in 32 and 64
+ bits
+
+Port classic 0115 to the current format query path. Keep supported host-image-transfer bits for image tiling, keep extension filtering, and leave native formats alone.
+
+Refs ModAVD/ModAVD#254
+---
+ host/vulkan/vk_decoder_global_state.cpp  | 38 +++++-------------
+ host/vulkan/vk_format_utils.cpp          | 23 +++++++++++
+ host/vulkan/vk_format_utils.h            |  4 ++
+ host/vulkan/vk_format_utils_unittest.cpp | 49 ++++++++++++++++++++++++
+ 4 files changed, 85 insertions(+), 29 deletions(-)
+
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index e0f7e36..e358f01 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -13468,27 +13468,6 @@ class VkDecoderGlobalState::Impl {
+                (isAstc(format) && needEmulatedAstc(physicalDevice, vk));
+     }
+ 
+-    static const VkFormatFeatureFlags kEmulatedTextureBufferFeatureMask =
+-        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+-        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+-
+-    static const VkFormatFeatureFlags kEmulatedTextureOptimalTilingMask =
+-        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+-        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+-        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+-
+-    void maskFormatPropertiesForEmulatedTextures(VkFormatProperties* pFormatProp) {
+-        pFormatProp->linearTilingFeatures &= kEmulatedTextureBufferFeatureMask;
+-        pFormatProp->optimalTilingFeatures &= kEmulatedTextureOptimalTilingMask;
+-        pFormatProp->bufferFeatures &= kEmulatedTextureBufferFeatureMask;
+-    }
+-
+-    void maskFormatPropertiesForEmulatedTextures(VkFormatProperties2* pFormatProp) {
+-        pFormatProp->formatProperties.linearTilingFeatures &= kEmulatedTextureBufferFeatureMask;
+-        pFormatProp->formatProperties.optimalTilingFeatures &= kEmulatedTextureOptimalTilingMask;
+-        pFormatProp->formatProperties.bufferFeatures &= kEmulatedTextureBufferFeatureMask;
+-    }
+-
+     static const VkFormatFeatureFlags kSupportedFormatFeatureFlags =
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+         VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+@@ -13602,15 +13581,16 @@ class VkDecoderGlobalState::Impl {
+             getPhysicalDeviceFormatPropertiesFunc,
+         VulkanDispatch* vk, VkPhysicalDevice physicalDevice, VkFormat format,
+         VkFormatProperties1or2* pFormatProperties) EXCLUDES(mMutex) {
+-        if (isEmulatedCompressedTexture(format, physicalDevice, vk)) {
+-            getPhysicalDeviceFormatPropertiesFunc(
+-                physicalDevice, CompressedImageInfo::getOutputFormat(format),
+-                pFormatProperties);
+-            maskFormatPropertiesForEmulatedTextures(pFormatProperties);
+-            maskFormatPropertiesForUnsupportedExtensions(pFormatProperties);
+-            return;
++        const bool emulated = isEmulatedCompressedTexture(format, physicalDevice, vk);
++        getPhysicalDeviceFormatPropertiesFunc(
++            physicalDevice, emulated ? CompressedImageInfo::getOutputFormat(format) : format,
++            pFormatProperties);
++        if constexpr (std::is_same_v<VkFormatProperties1or2, VkFormatProperties2>) {
++            applyEmulatedCompressedFormatLimits(emulated, pFormatProperties->formatProperties,
++                                                vk_find_struct<VkFormatProperties3>(pFormatProperties));
++        } else {
++            applyEmulatedCompressedFormatLimits(emulated, *pFormatProperties);
+         }
+-        getPhysicalDeviceFormatPropertiesFunc(physicalDevice, format, pFormatProperties);
+         maskFormatPropertiesForUnsupportedExtensions(pFormatProperties);
+     }
+ 
+diff --git a/host/vulkan/vk_format_utils.cpp b/host/vulkan/vk_format_utils.cpp
+index 5c3467a..8ebeede 100644
+--- a/host/vulkan/vk_format_utils.cpp
++++ b/host/vulkan/vk_format_utils.cpp
+@@ -37,6 +37,29 @@
+ namespace gfxstream {
+ namespace host {
+ namespace vk {
++
++void applyEmulatedCompressedFormatLimits(bool emulated, VkFormatProperties& props,
++                                         VkFormatProperties3* props3) {
++    if (!emulated) return;
++
++    constexpr VkFormatFeatureFlags kOrdinary = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
++                                                VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
++                                                VK_FORMAT_FEATURE_BLIT_SRC_BIT |
++                                                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
++    constexpr VkFormatFeatureFlags kOptimal = kOrdinary |
++                                               VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++    props.linearTilingFeatures &= kOrdinary;
++    props.optimalTilingFeatures &= kOptimal;
++    props.bufferFeatures &= kOrdinary;
++    if (props3) {
++        // Preserve the supported high bit for host image transfer on image tilings only.
++        constexpr VkFormatFeatureFlags2 kImageTransfer = VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
++        props3->linearTilingFeatures &= kOrdinary | kImageTransfer;
++        props3->optimalTilingFeatures &= kOptimal | kImageTransfer;
++        props3->bufferFeatures &= kOrdinary;
++    }
++}
++
+ namespace {
+ 
+ struct FormatPlaneLayout {
+diff --git a/host/vulkan/vk_format_utils.h b/host/vulkan/vk_format_utils.h
+index bb830c6..88aed57 100644
+--- a/host/vulkan/vk_format_utils.h
++++ b/host/vulkan/vk_format_utils.h
+@@ -26,6 +26,10 @@ namespace gfxstream {
+ namespace host {
+ namespace vk {
+ 
++// Restrict only emulated compressed formats; native formats keep their reported usage.
++void applyEmulatedCompressedFormatLimits(bool emulated, VkFormatProperties& properties,
++                                         VkFormatProperties3* properties3 = nullptr);
++
+ // Header library that captures common patterns when working with
+ // Vulkan formats:
+ // - Macros to iterate over categories of formats
+diff --git a/host/vulkan/vk_format_utils_unittest.cpp b/host/vulkan/vk_format_utils_unittest.cpp
+index c190fcc..95c4511 100644
+--- a/host/vulkan/vk_format_utils_unittest.cpp
++++ b/host/vulkan/vk_format_utils_unittest.cpp
+@@ -20,6 +20,55 @@
+ namespace gfxstream {
+ namespace host {
+ namespace vk {
++
++TEST(EmulatedCompressedFormatLimits, LegacyAndExtendedAgreeAndKeepImageTransfer) {
++    constexpr VkFormatFeatureFlags kSampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
++    constexpr VkFormatFeatureFlags kLinear = VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++    constexpr VkFormatFeatureFlags kStorage = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
++    constexpr VkFormatFeatureFlags kDepth = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
++    constexpr VkFormatFeatureFlags2 kTransfer = VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
++    constexpr VkFormatFeatureFlags2 kStorageHigh = VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
++    VkFormatProperties legacy = {kSampled | kStorage, kSampled | kLinear | kDepth,
++                                 kSampled | kStorage};
++    auto nested = legacy;
++    VkFormatProperties3 props3 = {
++        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
++        .linearTilingFeatures = VkFormatFeatureFlags2(legacy.linearTilingFeatures) | kTransfer,
++        .optimalTilingFeatures = VkFormatFeatureFlags2(legacy.optimalTilingFeatures) | kTransfer,
++        .bufferFeatures = VkFormatFeatureFlags2(legacy.bufferFeatures) | kTransfer | kStorageHigh,
++    };
++
++    applyEmulatedCompressedFormatLimits(true, legacy);
++    applyEmulatedCompressedFormatLimits(true, nested, &props3);
++    EXPECT_EQ(legacy.linearTilingFeatures, kSampled);
++    EXPECT_EQ(legacy.optimalTilingFeatures, kSampled | kLinear);
++    EXPECT_EQ(legacy.bufferFeatures, kSampled);
++    EXPECT_EQ(nested.linearTilingFeatures, legacy.linearTilingFeatures);
++    EXPECT_EQ(nested.optimalTilingFeatures, legacy.optimalTilingFeatures);
++    EXPECT_EQ(nested.bufferFeatures, legacy.bufferFeatures);
++    EXPECT_EQ(props3.linearTilingFeatures, kSampled | kTransfer);
++    EXPECT_EQ(props3.optimalTilingFeatures, kSampled | kLinear | kTransfer);
++    EXPECT_EQ(props3.bufferFeatures, kSampled);
++}
++
++TEST(EmulatedCompressedFormatLimits, NativeFormatIsNotRestricted) {
++    constexpr auto kStorage = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
++    constexpr auto kStorageHigh = VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
++    VkFormatProperties legacy = {kStorage, kStorage, kStorage};
++    VkFormatProperties3 extended = {
++        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
++        .linearTilingFeatures = kStorageHigh,
++        .optimalTilingFeatures = kStorageHigh,
++        .bufferFeatures = kStorageHigh,
++    };
++    applyEmulatedCompressedFormatLimits(false, legacy, &extended);
++    EXPECT_EQ(legacy.linearTilingFeatures, kStorage);
++    EXPECT_EQ(legacy.optimalTilingFeatures, kStorage);
++    EXPECT_EQ(legacy.bufferFeatures, kStorage);
++    EXPECT_EQ(extended.linearTilingFeatures, kStorageHigh);
++    EXPECT_EQ(extended.optimalTilingFeatures, kStorageHigh);
++    EXPECT_EQ(extended.bufferFeatures, kStorageHigh);
++}
+ namespace {
+ 
+ using ::testing::AllOf;

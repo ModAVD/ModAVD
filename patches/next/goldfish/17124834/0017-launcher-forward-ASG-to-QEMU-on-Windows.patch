@@ -1,0 +1,58 @@
+From b213e717d22a02e541aab51289bf21aacdf02107 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Wed, 23 Dec 2026 02:20:49 +0100
+Subject: [PATCH] launcher: forward ASG to QEMU on Windows
+
+Keep the process environment allowlisted; retain unset and explicit zero semantics.
+
+Port classic 0046 and 0051 as adapted in ModAVD/ModAVD#579. Publish NEED_NOTIFY before rechecking the large and ordinary rings; preserve the current wakeup and snapshot controls.
+
+Refs ModAVD/ModAVD#285
+Refs ModAVD/ModAVD#299
+---
+ .../launch_qemu/env_passthrough_device.cc     |  2 ++
+ .../env_passthrough_device_test.cc            | 20 +++++++++++++++++++
+ 2 files changed, 22 insertions(+)
+
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device.cc b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+index 338dc8d..3394d8e 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+@@ -63,6 +63,8 @@ constexpr std::string_view kAllowedEnvVars[] = {
+ 
+     // ModAVD's renderer memory policy; preserve the manager's explicit value.
+     "ANDROID_EMU_VK_HIDE_REBAR",
++    "ANDROID_EMU_ASG_AWAKE_SPIN_US",
++    "ANDROID_EMU_ASG_STATS",
+ #endif
+ 
+     // Used by PulseAudio / PipeWire client libraries in QEMU's audio backend
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+index 01f3535..0833bf6 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+@@ -118,4 +118,24 @@ TEST(EnvPassthroughDeviceTest, ForwardsExplicitWindowsRebarSetting) {
+     EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
+ }
+ 
++TEST(EnvPassthroughDeviceTest, ForwardsWindowsAsgOptionsIncludingExplicitZero) {
++    base::TestSystem sys("");
++    FakeEmulator emu;
++    EnvPassthroughDevice dev;
++    EXPECT_OK(dev.initialize(emu.config()));
++    sys.EnvSet("ANDROID_EMU_ASG_AWAKE_SPIN_US", "0");
++    sys.EnvSet("ANDROID_EMU_ASG_STATS", "1");
++    sys.EnvSet("ANDROID_EMU_ASG_UNRELATED", "1");
++#ifdef _WIN32
++    EXPECT_THAT(dev.getQemuEnv(emu.config()),
++                UnorderedElementsAre(Pair("ANDROID_EMU_ASG_AWAKE_SPIN_US", "0"),
++                                     Pair("ANDROID_EMU_ASG_STATS", "1")));
++#else
++    EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
++#endif
++    sys.EnvSet("ANDROID_EMU_ASG_AWAKE_SPIN_US", "");
++    sys.EnvSet("ANDROID_EMU_ASG_STATS", "");
++    EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
++}
++
+ }  // namespace android::goldfish::test

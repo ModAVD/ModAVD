@@ -2,9 +2,13 @@
 
 本目录提供 macOS 构建与装配工具。管理器来自指定的干净 ModAVDManager 提交，SDK 与核心来自明确选择的本地输入。装配不启动模拟器、不接受许可，也不覆盖已有包。默认本地输入。显式选择独立组件时可复用在线缓存，离线使用 `--components-dir`。构建和复制期间保留至少 20 GiB 可用空间。Python 3.11+、Manager 的 go.mod 所钉工具链和 macOS SDK 用于构建。运行包中的组件、诊断和问题包功能直接使用 Go CLI，不需要 Python。
 
-打包完成后，按[发行指南](../../docs/macos/RELEASE.md)生成更新归档并验证离线更新。Apple Silicon 上的 Next 引擎迁移仍在规划中，见[路线图](../../docs/macos/ModAVD-macOS-Next-Roadmap.md)、[验收清单](../../docs/macos/ModAVD-macOS-Next-Checks.md)和[目录迁移表](../../docs/macos/ModAVD-macOS-Next-Layout.md)。
+打包完成后，按[发行指南](../../docs/macos/RELEASE.md)生成更新归档并验证离线更新。
+
+Apple Silicon 上的 Next 无头验证请使用[独立装配入口](../../docs/macos/NextHeadless.md)（[English](../../docs/macos/NextHeadless.en.md)）。这个入口只用经核对并明确接受许可的本机归档，测试包限本机使用，未接入发布流程。另见[路线图](../../docs/macos/ModAVD-macOS-Next-Roadmap.md)、[验收清单](../../docs/macos/ModAVD-macOS-Next-Checks.md)和[目录迁移表](../../docs/macos/ModAVD-macOS-Next-Layout.md)。
 
 新增 macOS 设计、规划、验收清单或发行流程文档请放在 [`docs/macos/`](../../docs/macos/)，文件名不带日期，并从这里或相关文档添加相对链接。配套 README 和组件契约留在工具旁。
+
+[NextDisplay 原生窗口原型](next-display/README.md)用于本地验证 Next 的显示与输入协议，独立构建，不参与发行装配。
 
 ## 选择管理器输入
 
