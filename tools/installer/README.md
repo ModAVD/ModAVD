@@ -37,7 +37,7 @@ pwsh -NoProfile -File tools/installer/build-installer.ps1 `
 
 ## 不做什么
 
-- 不联网、不下载组件。adb 和系统镜像照旧由管理器的「补全组件」下载。
+- 不联网、不下载组件。adb 和系统镜像照旧由管理器的「下载组件」下载。
 - 不接管以后的文件变化：更新照旧是管理器自己整包替换根目录。已经装过的目录不覆盖，提示去管理器里更新。
 - 不删 `%LOCALAPPDATA%\ModAVD`（管理器窗口和更新设置，同一个 Windows 用户的所有根目录共用）。
 
@@ -59,7 +59,7 @@ pwsh -NoProfile -File tools/installer/build-installer.ps1 `
 | 程序（卸载时删） | `ModAVD.exe`、`modavd-manifest.json`、`sdk\emulator\`、`tools\`、`components\`、`extras\`、`mumu-shim\`、`LICENSES\` | 发版包里的，管理器更新时整包替换（ModAVDManager `internal/update` 只许包里出现这些，不许出现下面的） |
 | 用户数据（留着） | `avd\`、`mas-avd.json`（和 `.lock`） | 实例和根目录配置（`internal/root`） |
 | 留着 | `logs\`、`shader-cache\`、`guest-patches\`、`downloads\`、`.update\` | 管理器运行时写的日志、着色器缓存、客体补丁、下载缓存、更新器的状态和回滚备份；更新时也不许覆盖 |
-| 留着 | `sdk\` 下除 `emulator` 以外的（`platform-tools`、`system-images`、`playstore` 等） | 「补全组件」下载的 Google 组件，实例要用 |
+| 留着 | `sdk\` 下除 `emulator` 以外的（`platform-tools`、`system-images`、`playstore` 等） | 「下载组件」下载的 Google 组件，实例要用 |
 
 `[UninstallDelete]` 这份程序目录清单还是写死在 `modavd.iss` 里。安装时放进去的文件不靠它，Inno 按自己的记录删；它管的是管理器自更新以后多出来的程序文件。所以发版包顶层新加程序目录时，还要在 `[UninstallDelete]` 加一行，不然以后自更新放进这个目录的文件卸载时会留下（安装程序当初放进去的照样删掉）。「连数据一起删」的那道保险不用跟着改：它认的程序名字从载荷读出来。
 
