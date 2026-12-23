@@ -44,7 +44,7 @@ class ReplayTest(unittest.TestCase):
         self.commit("scripts/checks.py", "unrelated")
         self.git("merge", "-q", "--no-ff", "-m", "merge docs", "docs")
         self.assertTrue(checks.can_skip_replay(self.source, head))
-        for wrong in ("", self.base):
+        for wrong in ("", self.base, "HEAD", "a" * 39, "f" * 41, "z" * 40):
             self.assertFalse(checks.can_skip_replay(self.source, wrong))
         self.git("switch", "-qc", "move")
         self.git("mv", "patches/BASE.md", "docs/base.md")
@@ -53,6 +53,26 @@ class ReplayTest(unittest.TestCase):
         self.git("switch", "-q", "main")
         self.git("merge", "-q", "--no-ff", "-m", "move", "move")
         self.assertFalse(checks.can_skip_replay(self.source, head))
+
+    def test_uncertain_or_relevant_pr_runs_replay(self):
+        # A single-parent docs commit is not the merge result from GitHub.
+        self.commit("docs/intro.md", "docs")
+        self.assertFalse(checks.can_skip_replay(self.source, self.base))
+        for branch, path in (("empty", None), ("unknown", "new/input"), ("series", "patches/series.json")):
+            with self.subTest(branch=branch):
+                self.git("switch", "-qc", branch)
+                if path is None:
+                    self.git("commit", "--allow-empty", "-qm", branch)
+                else:
+                    self.commit(path, branch)
+                head = self.git("rev-parse", "HEAD")
+                self.git("switch", "-q", "main")
+                self.git("merge", "-q", "--no-ff", "-m", branch, branch)
+                self.assertFalse(checks.can_skip_replay(self.source, head))
+
+    def test_git_preserves_untrimmed_output_on_request(self):
+        self.assertEqual(checks.git(self.source, "log", "-1", "--format=  %s", strip=False),
+                         "  baseline\n")
 
     def test_isolated_replay(self):
         series, rows, fetches = [], [], []
@@ -70,6 +90,8 @@ class ReplayTest(unittest.TestCase):
         git = checks.git
 
         def local(repo, *args):
+            if args[:2] == ("worktree", "add"):
+                self.assertFalse(Path(args[-2]).exists())
             if args[0] == "fetch":
                 fetches.append(args[-2:])
                 args = (*args[:-2], self.source.as_uri(), args[-1])

@@ -617,12 +617,12 @@ def check_manifest(tree):
     return data
 
 
-def git(repo, *args):
+def git(repo, *args, strip=True):
     result = subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.longpaths=true", "-C", str(repo), *map(str, args)],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
     if result.returncode:
         raise RuntimeError(f"git {' '.join(map(str, args[:4]))}: {result.stderr[-6000:]}")
-    return result.stdout.strip()
+    return result.stdout.strip() if strip else result.stdout
 
 
 def check_notes(notes, sums, sizes=None, source_sums=None):
@@ -728,10 +728,9 @@ def can_skip_replay(root, pr_head):
         parents = git(root, "rev-list", "--parents", "-1", "HEAD").split()
         if len(parents) != 3 or parents[2] != pr_head:
             return False
-        diff = subprocess.check_output(
-            ["git", "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", "--"], cwd=root)
-        paths = diff.decode("utf-8").split("\0")
-    except (OSError, RuntimeError, UnicodeError, subprocess.CalledProcessError):
+        diff = git(root, "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", "--", strip=False)
+        paths = diff.split("\0")
+    except (OSError, RuntimeError, UnicodeError):
         return False
     if paths.pop() or not paths:
         return False
@@ -761,12 +760,12 @@ def replay(root, work):
         if not re.fullmatch(r"(?:next/|window/)?[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", directory):
             raise ValueError("Unsafe series directory")
         repo = work / directory.replace("/", "-")
-        repo.mkdir()
         key = (s["upstream"], s["base"])
         if key in bases:
             # Share objects only within this run. Each series has its own index, HEAD and git am state.
             git(bases[key], "worktree", "add", "-q", "--detach", repo.resolve(), s["base"])
         else:
+            repo.mkdir()
             git(repo, "init", "-q")
             git(repo, "config", "user.name", "qiyinxi")
             git(repo, "config", "user.email", "qiyinxi@foxmail.com")
