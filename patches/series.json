@@ -9289,11 +9289,14 @@
   {
     "base": "e5999e05bcf002fbb49efe65942849d55b71488a",
     "dir": "next/qemu/17124834",
-    "head": "e9ba69b96d8b40ccf7142fbba0afbaa64c1a50b9",
+    "head": "fbd417a1247c98be529f0ace10b505cd29b1f86f",
     "repo": "third_party/qemu",
     "upstream": "platform/external/qemu",
-    "count": 14,
+    "count": 15,
     "platforms": [
+      [
+        "windows"
+      ],
       [
         "windows"
       ],
@@ -9337,15 +9340,15 @@
         "windows"
       ]
     ],
-    "tree": "5eefb850f68d9327720e512c9ecd2a4b6e0ef4dc"
+    "tree": "abe3aad7c53c639215b8dbcaed8dc157828844c9"
   },
   {
     "base": "5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942",
     "dir": "next/gfxstream/17124834",
-    "head": "3778ce18aa3ee4db440b4d683cd233bba433b474",
+    "head": "25f3d777d919c8b0abeed5d8700910c998ed73cc",
     "repo": "hardware/google/gfxstream",
     "upstream": "platform/hardware/google/gfxstream",
-    "count": 20,
+    "count": 21,
     "platforms": [
       [
         "windows"
@@ -9406,9 +9409,12 @@
       ],
       [
         "all"
+      ],
+      [
+        "all"
       ]
     ],
-    "tree": "ec967a50675888184bd2beb8fae01f8d347d724e"
+    "tree": "d9017fd9d1b46e5d78f0e731ffc71ae56d43cb25"
   },
   {
     "base": "aca0267c92fed933999178c601435759e69c027e",
