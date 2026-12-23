@@ -284,8 +284,6 @@ def build(args):
     with tempfile.TemporaryDirectory(prefix=".modavd-manager-", dir=output.parent) as directory:
         temporary = Path(directory)
         stage = temporary / "dist"
-        tools = stage / "tools"
-        tools.mkdir(parents=True)
         snapshot = source_snapshot(source, args.revision, temporary)
         if tag:
             inject_version(snapshot, version, state["protocol"])
@@ -300,6 +298,7 @@ def build(args):
         built_hashes = {}
         for relative, package in ((component.CLI, "."), (component.GUI, "./cmd/modavd-gui")):
             program = stage / relative
+            program.parent.mkdir(parents=True, exist_ok=True)
             space(output.parent)
             flags = "-s -w"
             if tag:
@@ -311,7 +310,8 @@ def build(args):
                 raise RuntimeError("Built host executable lacks a generated guest payload: " + program.name)
             built_hashes[program.name] = hashlib.sha256(binary).hexdigest()
             run([*signing, "--identifier", component.IDENTIFIERS[relative], program], env=env, timeout=120)
-        contents = stage / component.APP / "Contents"
+        app = stage / component.APP
+        contents = app / "Contents"
         binaries = contents / "MacOS"
         binaries.mkdir(parents=True)
         shutil.copy2(stage / component.GUI, binaries / "ModAVD")
@@ -321,19 +321,19 @@ def build(args):
                 "CFBundleShortVersionString": version if tag else state["managerVersion"], "CFBundleVersion": version,
                 "LSMinimumSystemVersion": "13.0", "NSHighResolutionCapable": True}
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
-        run([*signing, *(["--identifier", app_id] if tag else []), stage / component.APP], env=env, timeout=120)
+        run([*signing, *(["--identifier", app_id] if tag else []), app], env=env, timeout=120)
         # Bundle signing binds Info.plist; the standalone entry keeps its own signature.
-        run(["/usr/bin/codesign", "--verify", "--deep", "--strict", stage / "ModAVD.app"], timeout=60)
-        for name in ("modavd", "modavd-manager"):
-            run(["/usr/bin/codesign", "--verify", "--strict", tools / name], timeout=60)
+        run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], timeout=60)
+        for relative in (component.CLI, component.GUI):
+            run(["/usr/bin/codesign", "--verify", "--strict", stage / relative], timeout=60)
         submission_id = None
         if args.notary_profile:
             submission = temporary / "notarize.zip"
             run(["/usr/bin/ditto", "-c", "-k", "--keepParent", stage, submission], env=env, timeout=120)
             submission_id = submit_notary(submission, args.notary_profile, env)
-            run(["/usr/bin/xcrun", "stapler", "staple", stage / "ModAVD.app"], env=env, timeout=120)
-            run(["/usr/bin/xcrun", "stapler", "validate", stage / "ModAVD.app"], env=env, timeout=120)
-            run(["/usr/sbin/spctl", "--assess", "--type", "execute", stage / "ModAVD.app"], timeout=120)
+            run(["/usr/bin/xcrun", "stapler", "staple", app], env=env, timeout=120)
+            run(["/usr/bin/xcrun", "stapler", "validate", app], env=env, timeout=120)
+            run(["/usr/sbin/spctl", "--assess", "--type", "execute", app], timeout=120)
         for name in ("LICENSE", "NOTICE"):
             if (source / name).is_file():
                 shutil.copy2(source / name, stage / name)

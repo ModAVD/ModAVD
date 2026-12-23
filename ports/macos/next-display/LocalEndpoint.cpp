@@ -158,9 +158,11 @@ const char *Endpoint::start(string_view id, string_view manifest) {
     // directory, then verify the locked inode is still at that name.
     dir.reset(openat(root.value, name.c_str(),
                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK));
-    if (dir.value < 0 || fstat(dir.value, &directory) || !owned(directory, S_IFDIR | 0700) ||
-        !same(root.value, name.c_str(), directory))
+    if (dir.value < 0 || fstat(dir.value, &st) || !owned(st, S_IFDIR | 0700) ||
+        !same(root.value, name.c_str(), st))
         return "unsafe_rendezvous";
+    // Only verified identities may be used for cleanup on a later failure.
+    directory = st;
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     address.sun_len = sizeof(address);
@@ -168,9 +170,11 @@ const char *Endpoint::start(string_view id, string_view manifest) {
     listener.reset(socket(AF_UNIX, SOCK_STREAM, 0));
     if (!secureSocket(listener.value) || fcntl(listener.value, F_SETFL, O_NONBLOCK) ||
         bind(listener.value, (sockaddr *)&address, sizeof(address)) ||
-        fstatat(dir.value, "w", &node, AT_SYMLINK_NOFOLLOW) ||
-        !S_ISSOCK(node.st_mode) || node.st_uid != geteuid() || node.st_nlink != 1 ||
-        fchmodat(dir.value, "w", 0600, AT_SYMLINK_NOFOLLOW))
+        fstatat(dir.value, "w", &st, AT_SYMLINK_NOFOLLOW) ||
+        !S_ISSOCK(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1)
+        return "listen_failed";
+    node = st;
+    if (fchmodat(dir.value, "w", 0600, AT_SYMLINK_NOFOLLOW))
         return "listen_failed";
     node.st_mode = S_IFSOCK | 0600;
     if (!current() || listen(listener.value, 8))
