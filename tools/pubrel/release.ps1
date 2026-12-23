@@ -66,7 +66,8 @@ param(
     # the published ModAVD-<W>-win-x64.zip when the window archive was built for the earlier release W and is
     # reused unchanged (release_tools.py --window-reuse-package checks it against release/<W>.SHA256SUMS.txt at vW)
     [string]$WindowReusePackage,
-    [switch]$NextOnly, [string]$NextSharedRuntime, [string]$NextSharedSources
+    [switch]$NextOnly, [string]$NextSharedRuntime, [string]$NextSharedSources,
+    [ValidateNotNullOrEmpty()][string]$DesktopAssets
 )
 $ErrorActionPreference = 'Stop'
 [cultureinfo]::CurrentCulture = [cultureinfo]::InvariantCulture
@@ -240,6 +241,11 @@ if (Test-Inside $ResolvedComponents @($out)) { throw 'Resolved component table c
 $componentArgs += @('--resolved-components', $ResolvedComponents)
 $public = @('--repository', $Repository) + $protectArgs
 if ($History) { $public += @('--history', $History) }
+$desktopArgs = @(if ($DesktopAssets) { '--desktop-assets', $DesktopAssets })
+if ($DesktopAssets) {
+    $desktopCheck = @('desktop-assets', '--version', $version, '--output', $out)
+    $desktopHashes = Run-Python ($desktopCheck + $desktopArgs)
+}
 Run-Python (@('preflight') + $sdkArgs + @('--build', $Build, '--min-free-gb', $MinFreeGB,
     '--baseline', $Baseline, '--package', $Package, '--output', $out) + $public + $componentArgs + $engineArgs + $parkArgs + $texts)
 if (Test-Path -LiteralPath $out) {
@@ -284,7 +290,7 @@ Step 5 '复用源码、打不压缩的源码总包、同步仓库清单' {
     Run-Python (@('sources', '--repository', $Repository, '--baseline', $Baseline, '--min-free-gb', $MinFreeGB) + $sourceArgs + $common + $windowSourceArgs)
     Run-Python (@('bundle', '--sevenzip', $SevenZip, '--repository', $Repository) + $protectArgs + $common)
 }
-Step 6 '生成两份 SHA256SUMS' { Run-Python (@('sums') + $common) }
+Step 6 '生成两份 SHA256SUMS' { Run-Python (@('sums') + $common + $desktopArgs) }
 Step 7 '从模板生成 Release 说明并校验公告、表格' { Run-Python (@('notes') + $common + $texts) }
 Step 8 '隐私扫描（含全部源码包成员，加上仓库外的私有规则；上次扫过干净、没变的文件按缓存跳过）' {
     $cacheArgs = if ($PrivacyCache) { @('--privacy-cache', $PrivacyCache) } else { @() }
@@ -292,9 +298,15 @@ Step 8 '隐私扫描（含全部源码包成员，加上仓库外的私有规则
     if ($DraftRelease -and $PrivacyCache) { $cacheArgs += '--privacy-cache-write-only' }
     Run-Python (@('privacy-release', '--private-rules', $PrivateRules, '--repository', $Repository) + $cacheArgs + $common)
 }
+if ($DesktopAssets -and (Run-Python $desktopCheck) -cne $desktopHashes) {
+    throw '桌面附件和预检时的摘要不同，请重新组包'
+}
 if ($DraftRelease) {
     Write-Host '[9] 创建 GitHub 草稿（不会发布）'
     $upload = @($zip, $sourcesZip, (Join-Path $out 'SHA256SUMS.txt'))
+    if ($DesktopAssets) {
+        foreach ($asset in ($desktopHashes | ConvertFrom-Json -AsHashtable).Keys) { $upload += Join-Path $out $asset }
+    }
     & gh release create "v$version" --draft --repo ModAVD/ModAVD --target $releaseBranch --title "ModAVD $version" --notes-file (Join-Path $out 'release-notes.md') @upload
     if ($LASTEXITCODE -ne 0) { throw "步骤 9（创建草稿）失败：gh 返回 $LASTEXITCODE；未自动重试，请检查草稿状态" }
 }

@@ -370,6 +370,33 @@ Write-Host '== MinorReason'
     New-Item -ItemType Directory -Path $Output | Out-Null
     New-Item -ItemType File -Path (Join-Path $Output '.modavd-release.json'), (Join-Path $Output "ModAVD-$Version-win-x64.zip") | Out-Null
     Check (Test-PackageReuse $pk (Get-PackageFingerprint $files)) 'same reason reuses the package'
+    & {
+        $Python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
+        $DesktopAssets = Join-Path $WorkRoot 'desktop inputs'
+        New-Item -ItemType Directory -Path $DesktopAssets | Out-Null
+        $binary = "ModAVD-$Version-linux-x64.tar.gz"
+        $source = "ModAVD-$Version-linux-x64-sources.tar.gz"
+        foreach ($name in $binary, $source) { Write-Lf (Join-Path $DesktopAssets $name) $name }
+        $desktopCheck = @('desktop-assets', '--version', $Version, '--output', $Output)
+        $desktopHashes = Invoke-Tool @desktopCheck --desktop-assets $DesktopAssets
+        $selected = Get-PackageFingerprint
+        Check ($selected.hash -cne $fp.hash) 'desktop inputs require a new package'
+        Invoke-Package
+        $argv = $calls['release.ps1']
+        Check ($argv.Contains('-DesktopAssets') -and $argv[$argv.IndexOf('-DesktopAssets') + 1] -ceq $DesktopAssets) 'desktop inputs are forwarded'
+        Write-Lf (Join-Path $Output 'snapshot.json') (@{version = $Version} | ConvertTo-Json)
+        Write-Lf (Join-Path $Output "ModAVD-$Version-sources.zip") 'sources'
+        $inner = Join-Path $Output 'source'
+        New-Item -ItemType Directory -Path $inner | Out-Null
+        Write-Lf (Join-Path $inner 'NOTICE') 'source'
+        Write-Lf (Join-Path $inner 'SHA256SUMS.txt') "$(Sha (Join-Path $inner 'NOTICE'))  NOTICE"
+        Invoke-Tool sums --output $Output --desktop-assets $DesktopAssets | Out-Null
+        $candidate = @{data = @{fingerprint = $selected.hash}}
+        Check (Test-PackageReuse $candidate $selected) 'desktop copies match the input hashes and records'
+        Write-Lf (Join-Path $Output $source) 'changed'
+        Check (-not (Test-PackageReuse $candidate $selected)) 'modified desktop source prevents reuse'
+    }
+    Check (-not (Test-PackageReuse $pk $fp)) 'stale platform files prevent Windows-only reuse'
     $stamp = [IO.File]::GetLastWriteTimeUtc($engine)
     [IO.File]::WriteAllText($engine, 'other')
     [IO.File]::SetLastWriteTimeUtc($engine, $stamp)

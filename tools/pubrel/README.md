@@ -4,6 +4,20 @@
 
 发版全过程见 [RELEASING.md](../../RELEASING.md)。本目录的脚本组装、核验并准备发版 PR，不发布任何组件。
 
+## 可选桌面附件
+
+在各自平台打包并验收 [Linux FlutterUI 桌面包](../../ports/linux/README.md)和
+[Mac-UI 磁盘映像](../../docs/macos/RELEASE.md#mac-ui-disk-image)。运行 release-chain.ps1 或
+release.ps1 时加 `-DesktopAssets <目录>`。用单独的平铺目录，只放本版的一组或两组附件。
+省略参数时沿用 Windows 发版流程。
+
+- `ModAVD-X.Y.Z-linux-x64.tar.gz` 和 `ModAVD-X.Y.Z-linux-x64-sources.tar.gz`
+- `ModAVD-X.Y.Z-macos-arm64.dmg` 和 `ModAVD-X.Y.Z-macos-arm64-sources.tar.gz`
+
+逐一核对源码包与实际使用的组件、依赖和构建脚本。macOS 应用签名后、制作磁盘映像前先做隐私扫描。
+发版工具检查附件配对和摘要，纳入发布说明和 SHA256SUMS.txt。发布草稿前确认仓库外的发布脚本
+上传了清单里全部附件，并逐一核对 GitHub 记录的摘要。
+
 ## 工具与发版记录
 
 在 main 检出运行发版链。PowerShell、Python、扫描器、组件配置、模板来自调用方。预检要求调用方的 `tools/` 和 `scripts/` 干净，正式发版还要求 HEAD 等于 `upstream/main`。发版工作树提供 `package/`（含 LICENSE 和 LICENSES）、`patches/`（含 BASE.md 和 series.json）、`incoming/`、`changelog.d/`、`manifests/`、窗口源码锁和运行时文件清单。同一发版线用 `git diff --quiet <上一版 tag> <发版分支头> -- package patches incoming changelog.d manifests tools/build/window-source-lock.json tools/build/window-runtime-files.txt` 决定是否需要 PR。用 `-DryRun -Until plan` 可在创建工作树前查看结果。

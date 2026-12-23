@@ -13,6 +13,20 @@ def archive_name(version):
     return f"ModAVD-{version}-release-record.zip"
 
 
+def desktop_asset_names(version, names):
+    """Optional downloads always travel with their platform's corresponding source."""
+    names = set(names)
+    expected = []
+    for platform, extension in (("linux-x64", "tar.gz"), ("macos-arm64", "dmg")):
+        prefix = f"ModAVD-{version}-{platform}"
+        pair = [f"{prefix}.{extension}", f"{prefix}-sources.tar.gz"]
+        if names.intersection(pair):
+            expected.extend(pair)
+    if names != set(expected):
+        raise ValueError(f"Expected matching desktop binaries and sources for {version}: {sorted(names)}")
+    return expected
+
+
 def read_archive(raw, version):
     required = {f"{version}.{suffix}" for suffix in REQUIRED}
     allowed = required | {f"{version}.engine-sources.json"}

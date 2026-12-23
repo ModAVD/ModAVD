@@ -61,7 +61,8 @@ param(
     # the published ModAVD-<W>-win-x64.zip of release W: ships the window archive built for that earlier release
     # unchanged (verified reuse, release_tools.py --window-reuse-package); never for a window rebuilt for -Version
     [string]$WindowReusePackage,
-    [string]$NextSharedRuntime, [string]$NextSharedSources
+    [string]$NextSharedRuntime, [string]$NextSharedSources,
+    [ValidateNotNullOrEmpty()][string]$DesktopAssets
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -377,6 +378,10 @@ function Done([string]$stage, $data = $null) { $State.stages[$stage] = @{ at = (
 $PlanPath = Join-Path $WorkRoot "publish-$Version.psd1"
 $OutputRoot = Join-Path $WorkRoot 'package'
 $Output = Join-Path $OutputRoot "$BuildFull-v$Version"
+if ($DesktopAssets) {
+    $desktopCheck = @('desktop-assets', '--version', $Version, '--output', $Output)
+    $desktopHashes = Invoke-Tool @desktopCheck --desktop-assets $DesktopAssets
+}
 if ($ComponentsDir -and $ComponentCache) { Stop-Chain 'Give -ComponentsDir or -ComponentCache, not both' }
 if (-not ($ComponentsDir -or $ComponentCache)) { $ComponentCache = Join-Path $OutputRoot 'components' }
 if ($ComponentsDir -and (Test-Inside $ComponentsDir @($Output))) {
@@ -620,6 +625,7 @@ function Get-PackageFingerprint {
     $in['component-resolution'] = Sha $ComponentSelection
     # Offline fixture inputs are not immutable Release objects. Reuse must also bind their bytes.
     if ($ComponentsDir) { $in['offline-components'] = Get-TreeHash $ComponentsDir }
+    if ($DesktopAssets) { $in['desktop-assets'] = $desktopHashes }
     $in['no-next-bridge'] = [bool]$NoNextBridge
     # 新引擎是可选的：带没带，以及成品和清单各自的哈希，都进指纹（路径在预检里核过，不会把「没给」和「给了一个不存在的」算成一样）
     $in['next-engine'] = [bool]$NextEngine
@@ -810,6 +816,7 @@ function Invoke-Package {
         $a += @('-NextOnly', '-RequirePlannedIncoming', '-NextSharedRuntime', $NextSharedRuntime, '-NextSharedSources', $NextSharedSources)
     } else { $a += @('-Sdk', $Sdk) }
     if ($Route.Attachments) { $a += '-AttachmentRelease' }
+    if ($DesktopAssets) { $a += @('-DesktopAssets', $DesktopAssets) }
     if ($previous.inputs -and $previous.inputs['private-rules'] -ne (Sha $PrivateRules)) { $a += '-NoPrivacyCache' }
     if ($MinorReason) { $a += @('-MinorReason', $MinorReason) }
     if ($MajorReason) { $a += @('-MajorReason', $MajorReason) }
@@ -838,6 +845,12 @@ function Test-PackageReuse($pk, $fp) {
               (Test-Path -LiteralPath (Join-Path $Output '.modavd-release.json')) -and
               (Test-Path -LiteralPath (Join-Path $Output "ModAVD-$Version-win-x64.zip")))) { return $false }
     if (-not (Test-PackageWorktree $pk)) { return $false }
+    if ($DesktopAssets) {
+        $staged = & $Python -I -X utf8 $Tool @desktopCheck 2>&1
+        if ($LASTEXITCODE -or $staged -cne $desktopHashes) { return $false }
+    } elseif (Get-ChildItem -LiteralPath $Output -Force | Where-Object Name -Match '\.(dmg|tar\.gz)$') {
+        return $false
+    }
     if (-not $NextEngine) { return $true }
     $required = @(if ($RequireRebuiltEngine) { "--require-rebuilt-engine" })
     $required += @('--history', $History)
@@ -1930,6 +1943,9 @@ try {
             Note "输入变了，重打：$($diff -join '、')"
         }
         Invoke-Package
+        if ($DesktopAssets -and (Invoke-Tool @desktopCheck) -cne $desktopHashes) {
+            Stop-Chain '桌面附件和预检时的摘要不同，请重新组包'
+        }
         $filling = [bool]$pk.data.filling
         $key = Get-PackageWorktreeKey $filling
         if ($null -eq $key) { Stop-Chain "$Wt 有打包产物以外的改动，核对后再跑" }

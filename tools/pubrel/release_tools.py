@@ -35,6 +35,7 @@ import window_source
 sys.path.insert(0, str(HERE))
 import component_pins as pins
 import digitalis_component as digitalis
+from release_records import desktop_asset_names
 
 IDENTITY = checks.MAINTAINER
 
@@ -5548,6 +5549,39 @@ def annotated_manifest(template, expected, build, series, upstream, published_se
     return text
 
 
+def desktop_files(out, version, source=None):
+    """Read the dedicated input directory, or just the staged platform files in the output."""
+    directory = Path(source) if source is not None else Path(out)
+    if source is not None and (inside(source, [out]) or inside(out, [source])):
+        raise ValueError("Desktop assets and release output must be separate directories")
+    entries = [p.name for p in directory.iterdir() if source is not None or p.name.lower().endswith((".dmg", ".tar.gz"))]
+    names = desktop_asset_names(version, entries)
+    if source is not None and not names:
+        raise ValueError("Empty desktop assets directory")
+    paths = [directory / name for name in names]
+    for path in paths:
+        no_links(path)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+            raise ValueError(f"Expected a nonempty regular desktop asset without links: {path.name}")
+    return paths
+
+
+def desktop_assets_command(args):
+    """Same fingerprint for the reviewed inputs and the staged copies, including on resume."""
+    version, out = public_version(args), Path(args.output)
+    files = desktop_files(out, version, args.desktop_assets)
+    hashes = {p.name: sha(p) for p in files}
+    if args.desktop_assets is None:
+        sums = read_sums(out / "SHA256SUMS.txt")
+        records = load(out / "release-assets.json")
+        if (sums.keys() != {package_name(version) + ".zip", f"ModAVD-{version}-sources.zip", *hashes}
+                or any(sums[p.name] != hashes[p.name] or
+                       records.get(p.name) != {"bytes": p.stat().st_size, "sha256": hashes[p.name]} for p in files)):
+            raise ValueError("Staged desktop assets differ from the release records")
+    print(json.dumps(hashes, sort_keys=True))
+
+
 def release_assets(out):
     """Main ZIP (no top-level folder) and source bundle, in table order."""
     version = load(Path(out) / "snapshot.json")["version"]
@@ -5559,6 +5593,15 @@ def sums(args):
     assets = release_assets(out)
     if sorted(out.glob("ModAVD-*.zip")) != sorted(assets):
         raise ValueError("Expected exactly the main and source ZIPs")
+    if any(p.name.lower().endswith((".dmg", ".tar.gz")) for p in out.iterdir()):
+        raise ValueError("Unexpected desktop assets already in the output")
+    if getattr(args, "desktop_assets", None) is not None:
+        version = load(out / "snapshot.json")["version"]
+        for path in desktop_files(out, version, args.desktop_assets):
+            target = out / path.name
+            with path.open("rb") as src, target.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+            assets.append(target)
     text = "".join(f"{sha(p)}  {p.name}\n" for p in sorted(assets))
     (out / "SHA256SUMS.txt").write_text(text, encoding="utf-8")
     files = [p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt"]
@@ -5795,6 +5838,19 @@ def notes_budget_command(args):
           + ("" if args.sdk else "; upstream version assumed 99.99.99 (pass --sdk for the real one)"))
 
 
+def desktop_notes(downloads):
+    if not downloads:
+        return ""
+    lines = []
+    if any(p.name.endswith("-linux-x64.tar.gz") for p in downloads):
+        lines.append("- Linux x64（FlutterUI + Fishtank）解压到可写目录后运行 `./modavd-gui`。")
+    if any(p.name.endswith("-macos-arm64.dmg") for p in downloads):
+        lines.append("- macOS（Apple Silicon）打开 DMG，将 ModAVD 拖入「应用程序」，启动后按 ⌘O 选择工作区。")
+    return ("\n\n" + "\n".join(lines) + "\n\n"
+            "Android SDK、Next 引擎和系统镜像需另行准备。各平台的对应源码见同名 `-sources.tar.gz` 附件。"
+            "下文的主包和源码 ZIP 说明适用于 Windows。")
+
+
 def notes(args):
     out = Path(args.output)
     data = load(out / "snapshot.json")
@@ -5807,15 +5863,17 @@ def notes(args):
     else:
         require_dual_engine_policy(log[0], data)
     main, archive = release_assets(out)
+    desktop = desktop_files(out, version)
+    downloads = [main, archive, *desktop]
     assets = sorted(p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt")
     def row(p):
         return f"| `{p.name}` | {p.stat().st_size:,} 字节 | `{sha(p)}` |"
     fields = {**text_fields(version, number, data["upstream"], args.changelog, log=log),
-              "MAIN_ROW": row(main), "BUNDLE_ROW": row(archive),
+              "MAIN_ROW": row(main), "BUNDLE_ROW": "\n".join(map(row, downloads[1:])) + desktop_notes(desktop),
               "SOURCE_COUNT": str(len(assets)), "SOURCE_BYTES": f"{sum(p.stat().st_size for p in assets):,}"}
     text = render_notes(fields)
     (out / "release-notes.md").write_text(text, encoding="utf-8")
-    checks.check_notes(out / "release-notes.md", out / "SHA256SUMS.txt", {p.name: p.stat().st_size for p in [main, archive]})
+    checks.check_notes(out / "release-notes.md", out / "SHA256SUMS.txt", {p.name: p.stat().st_size for p in downloads})
     checks.check_announcement(text, "v" + version, number)
     print("Release notes generated; announcement, checksums and asset sizes checked")
 
@@ -5837,6 +5895,11 @@ def privacy_release(args):
                 files.append((p, p.relative_to(out / scope).as_posix()))
     for name in ["SHA256SUMS.txt", "release-assets.json", "release-notes.md"]:
         files.append((out / name, name))
+    # Scan the standalone Linux payload and both source archives. The app inside the
+    # signed DMG is checked on macOS before imaging.
+    if any(out.glob("ModAVD-*.tar.gz")):
+        files.extend((p, p.name) for p in desktop_files(out, load(out / "snapshot.json")["version"])
+                     if p.name.endswith(".tar.gz"))
     allowlist = REPO / "scripts/privacy-allowlist.json"
     cache = getattr(args, "privacy_cache", None)
     if cache:
@@ -6052,7 +6115,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["prepare-history", "snapshot", "window-snapshot", "preflight", "own", "check-owned",
                                             "assemble", "verify-zip", "patches", "replay", "incoming", "sources",
-                                            "bundle", "sums", "notes", "notes-budget", "privacy-release",
+                                            "bundle", "sums", "notes", "notes-budget", "privacy-release", "desktop-assets",
                                             "changelog-collect", "incoming-pr", "next-version", "release-version-check",
                                             "next-engine-series", "next-reuse-plan", "sync-next-engine", "reexport-candidate",
                                             "window-source-check", "next-only-input-check", "next-only-min-updater-check",
@@ -6060,7 +6123,7 @@ def main():
     for name in ("history", "components-dir", "component-cache", "resolved-components", "build", "sdk", "snapshot", "baseline", "package", "output",
                  "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache", "next-engine",
                  "next-engine-manifest", "kernelsu-next-dir", "window-archive", "window-manifest", "window-source",
-                 "window-reuse-package",
+                 "window-reuse-package", "desktop-assets",
                  "next-shared-runtime", "next-shared-sources", "min-automas", "min-updater", "base-snapshot",
                  "fishtank", "compare"):
         parser.add_argument("--" + name)
@@ -6110,6 +6173,7 @@ def main():
     args.package = args.package or str(content / "package")
     commands = {"prepare-history": prepare_history, "resolve-components": resolve_components_command, "fetch-components": fetch_components, "snapshot": snapshot_data, "window-snapshot": window_snapshot_data,
                 "preflight": release_preflight, "own": lambda a: owned(a, True), "check-owned": owned,
+                "desktop-assets": desktop_assets_command,
                 "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay,
                 "incoming": incoming, "sources": release_sources, "bundle": bundle, "sums": sums, "notes": notes,
                 "notes-budget": notes_budget_command, "privacy-release": privacy_release, "changelog-collect": collect_command,

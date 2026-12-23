@@ -755,6 +755,30 @@ class VerifyRelease(unittest.TestCase):
         s.release["assets"][2]["digest"] = None
         self.check(s, "应该正好列")
 
+    def test_desktop_assets_are_optional_pairs_in_the_reviewed_sums(self):
+        linux = [f"ModAVD-{VER}-linux-x64{suffix}.tar.gz" for suffix in ("", "-sources")]
+        mac = [f"ModAVD-{VER}-macos-arm64.dmg", f"ModAVD-{VER}-macos-arm64-sources.tar.gz"]
+        def scenario(extra):
+            s = VerifyScenario()
+            s.files.update({name: name.encode() for name in extra})
+            del s.files["SHA256SUMS.txt"]
+            sums = s.downloaded().encode()
+            s.files["SHA256SUMS.txt"] = s.gh.files[(REPO, f"release/{VER}.SHA256SUMS.txt", s.rel)] = sums
+            s.release["assets"] = [{"name": n, "digest": "sha256:" + hashlib.sha256(b).hexdigest()}
+                                   for n, b in s.files.items()]
+            return s
+
+        for pair in (linux, mac, linux + mac):
+            s = scenario(pair)
+            self.check(s)
+            s.files[pair[0]] = b"changed"
+            self.check(s, f"附件 {pair[0]} 下载下来是")
+        for extra in (linux[:1], mac[1:], linux + mac[:1], ["other.txt"], [name.replace(VER, "1.0.1") for name in mac]):
+            self.check(scenario(extra), "matching desktop")
+        s = scenario(mac)
+        next(a for a in s.release["assets"] if a["name"] == mac[0])["digest"] = None
+        self.check(s, "GitHub 摘要")
+
     def test_title_tag_notes(self):
         s = VerifyScenario()
         s.release["name"] = "ModAVD 0.42"
