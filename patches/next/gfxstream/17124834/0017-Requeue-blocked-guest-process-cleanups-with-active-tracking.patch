@@ -1,0 +1,347 @@
+From 4e3a2842e2fc0fe1614156333c7e57295f284bad Mon Sep 17 00:00:00 2001
+From: Sergiu Ferentz <sergiuferentz@google.com>
+Date: Tue, 8 Dec 2026 17:20:25 +0000
+Subject: [PATCH] Requeue blocked guest process cleanups with active tracking
+
+Problem:
+Investigating emuperf_xr_next_win_nvidia m_processCleanupThread wedges
+leading to 4 GB VRAM OOM showed FrameBuffer::Impl::cleanupGuestProcess
+polled forever on its single worker thread while a dying guest process's
+RenderThread stayed alive, blocking cleanup for all subsequent exiting
+processes. Requeuing behind WorkerThread::waitQueuedItems()'s sync
+sentinel would also let waitForAllPendingCleanups() return true before
+requeued cleanups actually drained.
+
+Solution:
+Bound each cleanupGuestProcess wait slice to 2 seconds and requeue to
+the back of m_processCleanupThread (up to 10 retries) so a stuck
+RenderThread cannot block other processes. Set m_shuttingDown before
+stopping in ~Impl(), track active cleanups and stop state in
+ProcessCleanupThread with ScopedLockAssertion so waitForCleanup() waits
+until cleanups drain, time out, or stop cleanly, and add unit tests.
+
+Bug: 594722045
+Test: ./prebuilts/bazel/linux-x86_64/bazel test @gfxstream//host:gfxstream_framebuffer_tests --test_filter='*StuckRenderThreadDoesNotBlockOtherGuestProcessCleanup:*WaitForAllPendingCleanupsDoesNotReturnTrueWhileCleanupRequeued:*FinalizeWhileStuckCleanupActiveStopsCleanlyWithoutHanging'
+Flag: EXEMPT BUGFIX
+Change-Id: I083cb8351abe68ea4d5e640ecf4b1b8b1c53cc20
+(cherry picked from commit e9f5b0a5aab838dd79e897b7dd4b8747fb56b3e2)
+---
+ host/frame_buffer.cpp          | 114 ++++++++++++++++++++++++++++-----
+ host/frame_buffer_unittest.cpp | 105 ++++++++++++++++++++++++++++++
+ 2 files changed, 202 insertions(+), 17 deletions(-)
+
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+index 80b3e93f1..b4ad34261 100644
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -23,6 +23,7 @@
+ #endif
+ #include <time.h>
+ 
++#include <condition_variable>
+ #include <iomanip>
+ #include <mutex>
+ #include <optional>
+@@ -838,7 +839,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+          bool useSubWindow);
+ 
+     bool removeSubWindow_locked();
+-    void cleanupGuestProcess(uint64_t puid, const GuestProcessResources* guestProcessResources);
++    void cleanupGuestProcess(uint64_t puid, std::shared_ptr<GuestProcessResources> processResources,
++                             uint32_t attempt = 0);
+     // Returns the set of ColorBuffers destroyed (for further cleanup)
+     std::vector<HandleType> cleanupProcGLObjects_locked(uint64_t puid, bool forced = false);
+ 
+@@ -1026,17 +1028,19 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+         ProcessCleanupThread()
+             : mCleanupWorker(
+                   []() { GFXSTREAM_TRACE_NAME_THREAD("Gfxstream Process Cleanup Worker"); },
+-                  [](Cmd cmd) {
++                  [this](Cmd cmd) {
+                       using gfxstream::base::WorkerProcessingResult;
+                       struct {
++                          ProcessCleanupThread* self;
+                           WorkerProcessingResult operator()(GenericCleanup work) {
+                               work();
++                              self->onCleanupFinished();
+                               return WorkerProcessingResult::Continue;
+                           }
+                           WorkerProcessingResult operator()(Exit) {
+                               return WorkerProcessingResult::Stop;
+                           }
+-                      } visitor;
++                      } visitor{this};
+                       return std::visit(visitor, std::move(cmd));
+                   }) {
+             mCleanupWorker.start();
+@@ -1045,17 +1049,43 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+         ~ProcessCleanupThread() { stop(); }
+ 
+         void enqueueCleanup(GenericCleanup command) {
++            std::lock_guard<std::mutex> lock(mPendingMutex);
++            if (mStopping) {
++                return;
++            }
++            ++mPendingCleanups;
+             mCleanupWorker.enqueue(std::move(command));
+         }
+ 
+         void stop() {
+-            mCleanupWorker.enqueue(Exit{});
++            {
++                std::lock_guard<std::mutex> lock(mPendingMutex);
++                if (!mStopping) {
++                    mStopping = true;
++                    mCleanupWorker.enqueue(Exit{});
++                }
++            }
+             mCleanupWorker.join();
++            {
++                std::lock_guard<std::mutex> lock(mPendingMutex);
++                mPendingCleanups = 0;
++                mStopped = true;
++            }
++            mPendingCv.notify_all();
+         }
+ 
+         bool waitForCleanup(
+             std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
+-            return mCleanupWorker.waitQueuedItems(timeout);
++            std::unique_lock<std::mutex> lock(mPendingMutex);
++            auto drained = [this]() {
++                gfxstream::base::ScopedLockAssertion lockAssertion(mPendingMutex);
++                return mPendingCleanups == 0 || mStopped;
++            };
++            if (timeout.has_value()) {
++                return mPendingCv.wait_for(lock, *timeout, drained);
++            }
++            mPendingCv.wait(lock, drained);
++            return true;
+         }
+ 
+        private:
+@@ -1063,6 +1093,24 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+         using Cmd = std::variant<GenericCleanup, Exit>;
+         DISALLOW_COPY_AND_ASSIGN(ProcessCleanupThread);
+ 
++        void onCleanupFinished() {
++            bool notify = false;
++            {
++                std::lock_guard<std::mutex> lock(mPendingMutex);
++                if (mPendingCleanups > 0 && --mPendingCleanups == 0) {
++                    notify = true;
++                }
++            }
++            if (notify) {
++                mPendingCv.notify_all();
++            }
++        }
++
++        std::mutex mPendingMutex;
++        std::condition_variable mPendingCv;
++        size_t mPendingCleanups GUARDED_BY(mPendingMutex) = 0;
++        bool mStopping GUARDED_BY(mPendingMutex) = false;
++        bool mStopped GUARDED_BY(mPendingMutex) = false;
+         gfxstream::base::WorkerThread<Cmd> mCleanupWorker;
+     };
+     ProcessCleanupThread m_processCleanupThread;
+@@ -1612,6 +1660,7 @@ FrameBuffer::Impl::Impl(FrameBuffer* framebuffer, int p_width, int p_height,
+ }
+ 
+ FrameBuffer::Impl::~Impl() {
++    m_shuttingDown = true;
+     m_processCleanupThread.stop();
+ 
+     AutoLock fbLock(m_lock);
+@@ -2544,8 +2593,8 @@ void FrameBuffer::Impl::signalGuestProcessDead(uint64_t puid) {
+         processResources->setGuestProcessDead(true);
+     }
+ 
+-    enqueueAsyncCleanup([this, puid, processResources = std::move(processResources)]() {
+-        this->cleanupGuestProcess(puid, processResources.get());
++    enqueueAsyncCleanup([this, puid, processResources = std::move(processResources)]() mutable {
++        this->cleanupGuestProcess(puid, std::move(processResources), /*attempt=*/0);
+     });
+ }
+ 
+@@ -2559,23 +2608,54 @@ bool FrameBuffer::Impl::waitForAllPendingCleanups(
+ }
+ 
+ void FrameBuffer::Impl::cleanupGuestProcess(uint64_t puid,
+-                                            const GuestProcessResources* guestProcessResources) {
+-    bool renderThreadWithThisPuidExists = false;
+-
+-    do {
+-        renderThreadWithThisPuidExists = false;
++                                            std::shared_ptr<GuestProcessResources> processResources,
++                                            uint32_t attempt) {
++    static constexpr auto kWaitSlice = std::chrono::seconds(2);
++    static constexpr uint32_t kMaxRetries = 10;
++    static constexpr uint64_t kPollIntervalUs = 10000;
++
++    const GuestProcessResources* guestProcessResources = processResources.get();
++    const auto hasRenderThreadForProcess = [puid, guestProcessResources]() {
++        bool exists = false;
+         RenderThreadInfo::forAllRenderThreadInfos(
+-            [puid, guestProcessResources, &renderThreadWithThisPuidExists](RenderThreadInfo* i) {
++            [puid, guestProcessResources, &exists](RenderThreadInfo* i) {
+                 if ((guestProcessResources && i->m_processResources)
+                         ? (i->m_processResources.get() == guestProcessResources)
+                         : (i->m_puid == puid)) {
+-                    renderThreadWithThisPuidExists = true;
++                    exists = true;
+                 }
+             });
+-        if (renderThreadWithThisPuidExists && !m_shuttingDown) {
+-            gfxstream::base::sleepUs(10000);
++        return exists;
++    };
++
++    const auto deadline = std::chrono::steady_clock::now() + kWaitSlice;
++    bool renderThreadWithThisPuidExists = hasRenderThreadForProcess();
++    while (renderThreadWithThisPuidExists && !m_shuttingDown &&
++           std::chrono::steady_clock::now() < deadline) {
++        gfxstream::base::sleepUs(kPollIntervalUs);
++        renderThreadWithThisPuidExists = hasRenderThreadForProcess();
++    }
++
++    if (renderThreadWithThisPuidExists && !m_shuttingDown) {
++        if (attempt < kMaxRetries) {
++            GFXSTREAM_ERROR(
++                "cleanupGuestProcess: RenderThread for puid %" PRIu64
++                " still alive after attempt %u/%u; requeuing cleanup so other processes are not "
++                "blocked.",
++                puid, attempt + 1, kMaxRetries + 1);
++            enqueueAsyncCleanup([this, puid, processResources = std::move(processResources),
++                                 nextAttempt = attempt + 1]() mutable {
++                this->cleanupGuestProcess(puid, std::move(processResources), nextAttempt);
++            });
++        } else {
++            GFXSTREAM_ERROR(
++                "cleanupGuestProcess: RenderThread for puid %" PRIu64
++                " still alive after %u attempts; abandoning cleanup to prevent permanent worker "
++                "wedge or use-after-free.",
++                puid, kMaxRetries + 1);
+         }
+-    } while (renderThreadWithThisPuidExists && !m_shuttingDown);
++        return;
++    }
+ 
+     AutoLock mutex(m_lock);
+ 
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index 9af54f818..14364b2fa 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -3361,6 +3361,111 @@ TEST_F(FrameBufferTest, ReusePuidBeforeAsyncCleanupCompletes) {
+     EXPECT_TRUE(secondCleanupRan);
+ }
+ 
++TEST_F(FrameBufferTest, StuckRenderThreadDoesNotBlockOtherGuestProcessCleanup) {
++    const uint64_t stuckPuid = 101;
++    const uint64_t healthyPuid = 102;
++    mFb->createGraphicsProcessResources(stuckPuid);
++    mFb->createGraphicsProcessResources(healthyPuid);
++
++    auto stuckResources = mFb->getProcessResources(stuckPuid);
++    auto healthyResources = mFb->getProcessResources(healthyPuid);
++    ASSERT_NE(nullptr, stuckResources);
++    ASSERT_NE(nullptr, healthyResources);
++
++    std::promise<void> healthyCleanupPromise;
++    std::future<void> healthyCleanupFuture = healthyCleanupPromise.get_future();
++    int healthyKey = 1;
++    mRenderThreadInfo->setPuid(healthyPuid);
++    mRenderThreadInfo->setProcessResources(healthyResources);
++    mFb->registerProcessCleanupCallback(&healthyKey, healthyPuid,
++                                        [&]() { healthyCleanupPromise.set_value(); });
++
++    std::promise<void> stuckCleanupPromise;
++    std::future<void> stuckCleanupFuture = stuckCleanupPromise.get_future();
++    std::atomic<bool> stuckCleanupRan{false};
++    int stuckKey = 2;
++    mRenderThreadInfo->setPuid(stuckPuid);
++    mRenderThreadInfo->setProcessResources(stuckResources);
++    mFb->registerProcessCleanupCallback(&stuckKey, stuckPuid, [&]() {
++        stuckCleanupRan.store(true);
++        stuckCleanupPromise.set_value();
++    });
++
++    // Signal stuckPuid dead first while mRenderThreadInfo still keeps its RenderThread alive,
++    // then signal healthyPuid dead behind it on m_processCleanupThread.
++    mFb->signalGuestProcessDead(stuckPuid);
++    mFb->signalGuestProcessDead(healthyPuid);
++
++    // healthyPuid cleanup must run after stuckPuid's bounded wait slice requeues it, without
++    // prematurely running stuckPuid's cleanup while its RenderThreadInfo is still live.
++    ASSERT_EQ(std::future_status::ready, healthyCleanupFuture.wait_for(std::chrono::seconds(6)));
++    EXPECT_FALSE(stuckCleanupRan.load());
++
++    // Once stuckPuid's RenderThreadInfo exits, the requeued cleanup runs and completes.
++    mRenderThreadInfo->setProcessResources(nullptr);
++    mRenderThreadInfo->setPuid(0);
++    ASSERT_EQ(std::future_status::ready, stuckCleanupFuture.wait_for(std::chrono::seconds(6)));
++    EXPECT_TRUE(stuckCleanupRan.load());
++    EXPECT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(2)));
++}
++
++TEST_F(FrameBufferTest, WaitForAllPendingCleanupsDoesNotReturnTrueWhileCleanupRequeued) {
++    const uint64_t stuckPuid = 103;
++    mFb->createGraphicsProcessResources(stuckPuid);
++    auto stuckResources = mFb->getProcessResources(stuckPuid);
++    ASSERT_NE(nullptr, stuckResources);
++
++    std::promise<void> stuckCleanupPromise;
++    std::future<void> stuckCleanupFuture = stuckCleanupPromise.get_future();
++    std::atomic<bool> stuckCleanupRan{false};
++    int stuckKey = 3;
++    mRenderThreadInfo->setPuid(stuckPuid);
++    mRenderThreadInfo->setProcessResources(stuckResources);
++    mFb->registerProcessCleanupCallback(&stuckKey, stuckPuid, [&]() {
++        stuckCleanupRan.store(true);
++        stuckCleanupPromise.set_value();
++    });
++
++    mFb->signalGuestProcessDead(stuckPuid);
++
++    // While stuckPuid's RenderThread is still alive, waitForAllPendingCleanups(4s) must time out
++    // (return false) rather than returning true when attempt 0 requeues attempt 1 behind the
++    // WorkerThread sync sentinel.
++    const bool drainedWhileStuck = mFb->waitForAllPendingCleanups(std::chrono::seconds(4));
++    EXPECT_FALSE(drainedWhileStuck);
++    EXPECT_FALSE(stuckCleanupRan.load());
++
++    mRenderThreadInfo->setProcessResources(nullptr);
++    mRenderThreadInfo->setPuid(0);
++    ASSERT_EQ(std::future_status::ready, stuckCleanupFuture.wait_for(std::chrono::seconds(6)));
++    EXPECT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(2)));
++}
++
++TEST_F(FrameBufferTest, FinalizeWhileStuckCleanupActiveStopsCleanlyWithoutHanging) {
++    const uint64_t stuckPuid = 104;
++    mFb->createGraphicsProcessResources(stuckPuid);
++    auto stuckResources = mFb->getProcessResources(stuckPuid);
++    ASSERT_NE(nullptr, stuckResources);
++
++    mRenderThreadInfo->setPuid(stuckPuid);
++    mRenderThreadInfo->setProcessResources(stuckResources);
++    mFb->signalGuestProcessDead(stuckPuid);
++
++    // Give the cleanup worker a moment to enter its wait slice while mRenderThreadInfo is still
++    // attached, then finalize FrameBuffer and verify teardown completes promptly without wedging.
++    std::this_thread::sleep_for(std::chrono::milliseconds(50));
++    const auto start = std::chrono::steady_clock::now();
++    FrameBuffer::finalize();
++    const auto elapsed = std::chrono::steady_clock::now() - start;
++    mFb = nullptr;
++    mRenderThreadInfo->setProcessResources(nullptr);
++    mRenderThreadInfo->setPuid(0);
++    delete mRenderThreadInfo;
++    mRenderThreadInfo = nullptr;
++
++    EXPECT_LT(elapsed, std::chrono::seconds(3));
++}
++
+ TEST_F(FrameBufferTest, Gles2MapAndUnmapBufferDirectRejectedWithInvalidOperation) {
+     if (!mFb->hasEmulationGl()) {
+         GTEST_SKIP() << "GL emulation not enabled.";
