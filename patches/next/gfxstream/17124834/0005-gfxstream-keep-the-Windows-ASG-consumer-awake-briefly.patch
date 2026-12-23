@@ -1,4 +1,4 @@
-From c9540d91098162b0a6db5985f41cc41210f35778 Mon Sep 17 00:00:00 2001
+From 9e33dc78241de951c8f3b881046f4fc209972851 Mon Sep 17 00:00:00 2001
 From: qiyinxi <qiyinxi@foxmail.com>
 Date: Wed, 23 Dec 2026 02:20:48 +0100
 Subject: [PATCH] gfxstream: keep the Windows ASG consumer awake briefly
@@ -8,19 +8,19 @@ Port classic 0046 and 0051 as adapted in ModAVD/ModAVD#579. Publish NEED_NOTIFY 
 Refs ModAVD/ModAVD#285
 Refs ModAVD/ModAVD#299
 ---
- host/address_space/address_space_graphics.cpp | 115 ++++++++++++++++++
- .../include/gfxstream/host/asg_awake.h        |  89 ++++++++++++++
- host/ring_stream.cpp                          |  82 +++++++++++--
+ host/address_space/address_space_graphics.cpp | 121 ++++++++++++++++++
+ .../include/gfxstream/host/asg_awake.h        |  89 +++++++++++++
+ host/ring_stream.cpp                          |  84 ++++++++++--
  host/ring_stream.h                            |   2 +
  host/ring_stream_unittest.cpp                 |  81 ++++++++++++
- 5 files changed, 360 insertions(+), 9 deletions(-)
+ 5 files changed, 368 insertions(+), 9 deletions(-)
  create mode 100644 host/address_space/include/gfxstream/host/asg_awake.h
 
 diff --git a/host/address_space/address_space_graphics.cpp b/host/address_space/address_space_graphics.cpp
-index ec31afc..8195799 100644
+index ec31afc..1fdfafd 100644
 --- a/host/address_space/address_space_graphics.cpp
 +++ b/host/address_space/address_space_graphics.cpp
-@@ -14,18 +14,131 @@
+@@ -14,18 +14,135 @@
  
  #include "gfxstream/host/address_space_graphics.h"
  
@@ -52,26 +52,6 @@ index ec31afc..8195799 100644
 +
 +constexpr uint64_t kAsgStatsIntervalUs = 5000000ULL;
 +
-+[[maybe_unused]] uint32_t readAsgAwakeSpinUs() {
-+    const std::string value =
-+        gfxstream::base::getEnvironmentVariable("ANDROID_EMU_ASG_AWAKE_SPIN_US");
-+    bool invalid = false;
-+    const uint32_t spinUs = parseAsgAwakeSpinUs(value.c_str(), &invalid);
-+    if (invalid) {
-+        GFXSTREAM_WARNING("asg-awake: ignoring ANDROID_EMU_ASG_AWAKE_SPIN_US=%s, "
-+                          "spin_us=%u (default)",
-+                          value.c_str(), spinUs);
-+    } else if (value.empty()) {
-+        GFXSTREAM_INFO("asg-awake: spin_us=%u (default; ANDROID_EMU_ASG_AWAKE_SPIN_US=0 "
-+                       "turns it off)",
-+                       spinUs);
-+    } else {
-+        GFXSTREAM_INFO("asg-awake: spin_us=%u (ANDROID_EMU_ASG_AWAKE_SPIN_US=%s)%s", spinUs,
-+                       value.c_str(), spinUs ? "" : ", off");
-+    }
-+    return spinUs;
-+}
-+
 +bool asgStatsEnabled() {
 +#if defined(_WIN32)
 +    static const bool sEnabled =
@@ -81,6 +61,30 @@ index ec31afc..8195799 100644
 +    return false;
 +#endif
 +}
++
++[[maybe_unused]] uint32_t readAsgAwakeSpinUs() {
++    const std::string value =
++        gfxstream::base::getEnvironmentVariable("ANDROID_EMU_ASG_AWAKE_SPIN_US");
++    bool invalid = false;
++    const uint32_t spinUs = parseAsgAwakeSpinUs(value.c_str(), &invalid);
++    // Next normally emits warnings but suppresses informational renderer logs.
++    // Make explicitly requested diagnostics visible without raising normal verbosity.
++    const LogLevel level = asgStatsEnabled() ? LogLevel::kWarning : LogLevel::kInfo;
++    if (invalid) {
++        GFXSTREAM_LOG_INNER(level, "asg-awake: ignoring ANDROID_EMU_ASG_AWAKE_SPIN_US=%s, "
++                          "spin_us=%u (default)",
++                          value.c_str(), spinUs);
++    } else if (value.empty()) {
++        GFXSTREAM_LOG_INNER(level, "asg-awake: spin_us=%u (default; ANDROID_EMU_ASG_AWAKE_SPIN_US=0 "
++                       "turns it off)",
++                       spinUs);
++    } else {
++        GFXSTREAM_LOG_INNER(level, "asg-awake: spin_us=%u (ANDROID_EMU_ASG_AWAKE_SPIN_US=%s)%s", spinUs,
++                       value.c_str(), spinUs ? "" : ", off");
++    }
++    return spinUs;
++}
++
 +
 +}  // namespace
 +
@@ -141,7 +145,7 @@ index ec31afc..8195799 100644
 +        return;
 +    }
 +
-+    GFXSTREAM_INFO("asg-awake: window_ms=%llu pings=%llu sleeps=%llu no_sleep_recheck=%llu "
++    GFXSTREAM_WARNING("asg-awake: window_ms=%llu pings=%llu sleeps=%llu no_sleep_recheck=%llu "
 +                   "spin_us=%u",
 +                   static_cast<unsigned long long>((nowUs - lastUs) / 1000),
 +                   static_cast<unsigned long long>(dPings),
@@ -152,18 +156,25 @@ index ec31afc..8195799 100644
  struct AllocationCreateInfo {
      bool virtioGpu;
      bool hostmemRegisterFixed;
-@@ -681,6 +794,8 @@ void AddressSpaceGraphicsContext::perform(AddressSpaceDevicePingInfo* info) {
+@@ -681,11 +798,15 @@ void AddressSpaceGraphicsContext::perform(AddressSpaceDevicePingInfo* info) {
          break;
      }
      case ASG_NOTIFY_AVAILABLE:
++        // Count guest notifications even with spin disabled. Wake the consumer before
++        // formatting a diagnostic, so logging does not extend the wake-up path.
 +        asgNoteNotifyAvailable();
-+        asgStatsMaybeLog();
          {
              std::lock_guard<std::mutex> lock(mConsumerStateMutex);
              mConsumerState.wakeupRequested = true;
+             mConsumerStateCv.notify_one();
+         }
++        asgStatsMaybeLog();
+         info->metadata = 0;
+         break;
+     case ASG_GET_CONFIG:
 diff --git a/host/address_space/include/gfxstream/host/asg_awake.h b/host/address_space/include/gfxstream/host/asg_awake.h
 new file mode 100644
-index 0000000..d1c080c
+index 0000000..20d4c3b
 --- /dev/null
 +++ b/host/address_space/include/gfxstream/host/asg_awake.h
 @@ -0,0 +1,89 @@
@@ -192,8 +203,8 @@ index 0000000..d1c080c
 +// ANDROID_EMU_ASG_AWAKE_SPIN_US=N: spin up to N microseconds on an empty ring
 +//   before going to sleep. Not set: kAsgAwakeSpinUsDefault (on). 0 keeps the
 +//   stock behavior (off).
-+// ANDROID_EMU_ASG_STATS=1: log ping / sleep counters every 5 seconds
-+//   (prefix "asg-awake:").
++// ANDROID_EMU_ASG_STATS=1: log the spin setting and ping / sleep counters at WARNING
++//   (prefix "asg-awake:"), including when spin is 0. Reports use 5-second windows.
 +// Both are read once per process.
 +
 +namespace gfxstream {
@@ -257,7 +268,7 @@ index 0000000..d1c080c
 +}  // namespace host
 +}  // namespace gfxstream
 diff --git a/host/ring_stream.cpp b/host/ring_stream.cpp
-index a5b9978..3e2fafc 100644
+index a5b9978..e4e26c8 100644
 --- a/host/ring_stream.cpp
 +++ b/host/ring_stream.cpp
 @@ -19,6 +19,13 @@
@@ -363,7 +374,7 @@ index a5b9978..3e2fafc 100644
                  ring_buffer_yield();
                  continue;
              } else {
-@@ -377,19 +418,38 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+@@ -377,19 +418,40 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
              }
  
              ++mUnavailableReadCount;
@@ -385,11 +396,13 @@ index a5b9978..3e2fafc 100644
 +                        host::asgStatsMaybeLog();
 +                        continue;
 +                    }
-+                    host::asgAwakeNoteSleep();
-+                    host::asgStatsMaybeLog();
 +                } else {
 +                    publishState(ASG_HOST_STATE_NEED_NOTIFY);
 +                }
++                // Compare both modes with the same notification and sleep counters.
++                // With diagnostics off these helpers leave the original wait unchanged.
++                host::asgAwakeNoteSleep();
++                host::asgStatsMaybeLog();
  
                  bool sleeping = false;
                  do {
@@ -406,7 +419,7 @@ index a5b9978..3e2fafc 100644
                              mShouldExit.store(true, std::memory_order_release);
                              break;
                          }
-@@ -407,6 +467,10 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+@@ -407,6 +469,10 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                          }
                      }
                  } while (sleeping);
@@ -417,7 +430,7 @@ index a5b9978..3e2fafc 100644
              }
              continue;
          }
-@@ -416,7 +480,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+@@ -416,7 +482,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
      ++mXmits;
      mTotalRecv += count;
  
