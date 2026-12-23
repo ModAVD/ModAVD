@@ -1,5 +1,197 @@
 [
   {
+    "version": "v0.57.0",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "Windows 新引擎可选将部分 ASTC 彩色纹理转为 BC3，默认关闭（#254）",
+        "macOS 上的 Next 实例可在独立窗口中点按和拖动，关闭窗口后实例继续运行 (#815)",
+        "Windows 新引擎实例支持使用 minitouch 触控 (ModAVD/ModAVD#333)",
+        "Windows 新引擎实例默认用开源转译层 Digitalis，用不了时自动退回 Google 转译 (ModAVD/ModAVDManager#603)",
+        "Windows 新引擎实例平时开机也自动保存 logcat，不再需要先开诊断模式 (ModAVD/ModAVDManager#588)",
+        "Windows 新引擎开机后也会记录客体时钟源，变慢时日志和问题包里能查到 (ModAVD/ModAVD#821)",
+        "Linux 新引擎的 Google Play 实例可通过 KernelSU 试用 Digitalis ARM64 转译器 (ModAVD/ModAVDManager#554)",
+        "Apple Silicon 测试包支持 Next 无头启停和接管，关机前同步数据 (ModAVD/ModAVDManager#589)",
+        "macOS 暂未随包提供 NextDisplay.app，自行绑定后可用命令行打开、唤起、隐藏或分离 Next 窗口 (ModAVD/ModAVDManager#601)",
+        "Linux x86_64 可从实例菜单或命令行带窗口启动游戏并观察退出 (ModAVD/ModAVDManager#572)",
+        "Digitalis 转译层组件：Android 17，含上游 12 月的优化和单精度浮点修正 (ModAVD/ModAVD#784)"
+      ],
+      "变更": [
+        "新引擎玩游戏时的内存占用略降，明日方舟实测少约 40–75 MB (ModAVD/ModAVD#254)",
+        "优化 Windows 新引擎两种二维 ETC2 纹理解码管线（#705）",
+        "新引擎：每个实例预先占用的提交内存（虚拟内存）减少约 0.5 GB (#821)",
+        "新引擎：Windows 10 上的实例也能用 AVX 等指令集了 (#821)",
+        "使用统计细化启动失败和启动前检查失败的固定错误码，不新增字段 (ModAVD/ModAVD#798)",
+        "新引擎实例新写的设置文件不再列出 sync_io 等对它无效的开关 (ModAVD/ModAVD#821)",
+        "Windows 刷新运行中实例的状态时，减少重复启动 adb 的等待 (ModAVD/ModAVDManager#565)",
+        "Apple Silicon 测试包改用 Android 17，内置 Google Play 商店，无需单独下载或导入 (ModAVD/ModAVDManager#592)",
+        "Windows 新引擎开机时减少重复启动 adb，设备连上后立即检查开机状态 (ModAVD/ModAVDManager#563)",
+        "缩短新建 Android 17 实例时等待系统保存桌面设置的时间 (ModAVD/ModAVDManager#558)"
+      ],
+      "修复": [
+        "新引擎：连接被对方拒绝时，应用几秒内就能知道，不再等到超时 (#821)",
+        "新引擎：对方失联的连接约 8 秒后断开，应用能尽快重试 (#821)",
+        "新引擎：读磁盘镜像失败时会报错，不再把全零数据当成读到的内容 (#821)",
+        "新引擎：游戏传输画面数据时被强行结束后，之后关闭的应用能照常释放内存，重启安卓也不再卡死 (#821)",
+        "新引擎：电脑整体卡住半分钟左右时不再强行结束模拟器，恢复后继续运行 (#821)",
+        "新引擎：改善 Windows 10 搭配 AMD 处理器时加载慢、帧率低的问题 (#821)",
+        "新引擎：同时打开的联网连接超过 64 个时，多出来的连接也能收到数据了 (#821)",
+        "新引擎：暂停实例时安卓的时钟也一起停，继续后不再一下跳过暂停的时间 (#821)",
+        "新引擎：应用连续 ping 很多地址时，不再在电脑上堆积网络端口 (#821)",
+        "新引擎：注销、重启或关闭 Windows 时，没有窗口的实例会先同步数据并让安卓关机 (#821)",
+        "macOS 上的 Next 独立窗口不再因 Mac 睡眠时间超过心跳时限而自动关闭 (#819)",
+        "新引擎减少游戏图形通道频繁发送的唤醒通知（#285）",
+        "新引擎对模拟压缩纹理的两种格式查询返回一致的用途（#254）",
+        "新引擎为独显上的游戏避开通过 ReBAR 写显存（#299）",
+        "新引擎回退按键方案后可从备份取回宏。宏库为空时，导出的方案可直接导入旧版 (ModAVD/ModAVDManager#562)",
+        "修复新建新引擎实例仍拦住 Chrome 安装 APK 的问题 (ModAVD/ModAVD#779)",
+        "更新检查断线后自动重试并明确报错，日志和问题包写明代理类型 (ModAVD/ModAVD#805)",
+        "新引擎的崩溃、无响应弹窗不再挡住游戏画面 (ModAVD/ModAVD#821)",
+        "Windows 新引擎长时间运行后，不再因时钟源被换掉而整体变慢 (ModAVD/ModAVD#821)",
+        "Windows 新引擎实例也提高优先级、在 X3D 处理器上绑核，qos_boost 开关也生效 (ModAVD/ModAVD#821)",
+        "新建实例失败后，关机清理期间不再继续显示倒计时或增加进度 (ModAVD/ModAVDManager#564)",
+        "用 Digitalis 转译时，明日方舟：终末地启动不再黑屏 (ModAVD/ModAVD#816)",
+        "降低 ARM64 游戏的 CPU 占用，例如明日方舟 (ModAVD/ModAVD#784)",
+        "修复自带 Vulkan 插件的 ARM64 应用启动黑屏，例如明日方舟：终末地 (ModAVD/ModAVD#816)"
+      ],
+      "说明": [
+        "Windows 10 搭配 AMD 处理器的加速改动还没有在这类电脑上实测过。更新后实例开不了机的，先把系统环境变量 ANDROID_EMU_WHPX_KEEP_XSAVE 设为 0，重开管理器再试；还不行，再把 ANDROID_EMU_WHPX_INVTSC 也设为 0，并请反馈问题。这一版不带 macOS 的管理器包，下面写到的 macOS 改动等下一个 macOS 测试包。0.53.0 及更早的版本请先换到 0.56.0 整包，再在管理器里更新。有安卓 14 实例的也请在管理器里更新，不要手动解压覆盖。"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Windows Next can optionally transcode eligible ASTC color textures to BC3; disabled by default. (#254)",
+        "On macOS, click and drag in a separate Next window. The instance keeps running when you close it (#815)",
+        "Support minitouch touch input on Windows new-engine instances (ModAVD/ModAVD#333)",
+        "Google Play instances on the new Windows engine use the open-source Digitalis translator, or Google's if it fails (#784)",
+        "Windows new-engine instances now save logcat on every boot without enabling diagnostic mode (ModAVD/ModAVDManager#588)",
+        "New engine on Windows: each start records the guest clock source, so the log and problem report show a slow clock (ModAVD/ModAVD#821)",
+        "Google Play instances on the new Linux engine can try the Digitalis ARM64 translator through KernelSU (ModAVD/ModAVDManager#554)",
+        "Apple Silicon test builds support headless Next startup, reconnection and shutdown with guest data sync (ModAVD/ModAVDManager#589)",
+        "On macOS, set up NextDisplay.app (not bundled) to open, activate, hide or detach Next windows from the CLI (ModAVD/ModAVDManager#601)",
+        "Linux x86_64 can launch games in a window from the instance menu or CLI and watch for exit (ModAVD/ModAVDManager#572)",
+        "The Digitalis translator component for Android 17, with upstream's December optimizations and a single-precision fix (ModAVD/ModAVD#784)"
+      ],
+      "Changed": [
+        "The new engine uses slightly less memory in games: about 40-75 MB less in Arknights (ModAVD/ModAVD#254)",
+        "Optimize the two 2D ETC2 texture decode shaders in Windows Next. (#705)",
+        "New engine: each instance commits about 0.5 GB less memory (page file) up front (#821)",
+        "New engine: instances on Windows 10 can use AVX and related instruction sets too (#821)",
+        "Usage count now reports finer fixed error codes for start and precheck failures without adding new fields (ModAVD/ModAVD#798)",
+        "New engine: newly written settings files no longer list switches without effect there, such as sync_io (ModAVD/ModAVD#821)",
+        "Reduced the wait for repeated adb launches when refreshing running instance status on Windows (ModAVD/ModAVDManager#565)",
+        "Apple Silicon test builds use Android 17 with Google Play built in. No separate Play Store download or import (ModAVD/ModAVDManager#592)",
+        "Windows starts fewer adb processes during new engine boot and checks boot status as soon as the device connects (ModAVD/ModAVDManager#563)",
+        "Reduced the wait for Android to save launcher settings when creating an Android 17 instance (ModAVD/ModAVDManager#558)"
+      ],
+      "Fixed": [
+        "New engine: apps learn within seconds that a connection was refused, instead of waiting for a timeout (#821)",
+        "New engine: connections whose peer has gone silent are dropped after about 8 s, so apps can retry sooner (#821)",
+        "New engine: a failed read of a disk image is reported as an error instead of returning zeroes (#821)",
+        "New engine: killing a game mid-transfer no longer stops later apps' memory cleanup or hangs an Android restart (#821)",
+        "New engine: a PC stall of about 30 s no longer kills the emulator, which carries on afterwards (#821)",
+        "New engine: better loading times and frame rates on Windows 10 with AMD processors (#821)",
+        "New engine: with more than 64 connections open at once, the ones beyond 64 now receive data too (#821)",
+        "New engine: Android's clock now stops while an instance is paused instead of jumping ahead on resume (#821)",
+        "New engine: apps that ping many addresses no longer pile up network ports on the PC (#821)",
+        "New engine: windowless instances sync and shut Android down when Windows signs out, restarts or shuts down (#821)",
+        "The Next window on macOS no longer closes just because the Mac slept longer than the heartbeat timeout (#819)",
+        "The new engine reduces repeated wakeups in the game graphics channel (#285)",
+        "The new engine reports consistent usage for emulated compressed texture format queries (#254)",
+        "The new engine avoids ReBAR VRAM uploads on discrete GPUs (#299)",
+        "Recover macros after rolling back a Next profile. Profiles with an empty macro library export in v1 format (ModAVD/ModAVDManager#562)",
+        "Fix new-engine instances blocking APK installs from Chrome after creation (ModAVD/ModAVD#779)",
+        "Update checks retry interrupted connections, explain failures, and show the proxy type in logs and reports (ModAVD/ModAVD#805)",
+        "New engine: crash and not-responding dialogs no longer cover the game (ModAVD/ModAVD#821)",
+        "New engine on Windows: long-running instances no longer slow down because the guest dropped its fast clock (ModAVD/ModAVD#821)",
+        "New engine on Windows: instances get the priority and X3D pinning that classic ones have, and qos_boost works (ModAVD/ModAVD#821)",
+        "After instance creation fails, the countdown stops and progress stays at the last reported value during cleanup (ModAVD/ModAVDManager#564)",
+        "Arknights: Endfield no longer starts to a black screen with the Digitalis translator (ModAVD/ModAVD#816)",
+        "Use less CPU in ARM64 games such as Arknights (ModAVD/ModAVD#784)",
+        "Fix ARM64 apps with a bundled Vulkan layer, such as Arknights: Endfield, starting to a black screen (ModAVD/ModAVD#816)"
+      ],
+      "Notes": [
+        "The speed changes for Windows 10 with AMD processors have not been tested on such a PC yet. If an instance no longer starts after the update, set the system environment variable ANDROID_EMU_WHPX_KEEP_XSAVE to 0, reopen the manager and try again; if that does not help, also set ANDROID_EMU_WHPX_INVTSC to 0, and please report it. This version has no macOS manager package. The macOS changes listed below come with the next macOS test build. From 0.53.0 or earlier, switch to the full 0.56.0 package first, then update in the manager. If you have Android 14 instances, update in the manager too; do not extract over the old folder."
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.1.0",
+        "to": "v1.2.2",
+        "items": {
+          "新增": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9
+          ],
+          "修复": [
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21
+          ],
+          "变更": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            9
+          ]
+        }
+      },
+      "digitalis": {
+        "from": null,
+        "to": "v1.0.2",
+        "items": {
+          "新增": [
+            10
+          ],
+          "修复": [
+            22,
+            23
+          ]
+        }
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
+    "version": "v0.56.1",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "说明": [
+        "Windows 整包不再带经典引擎，下载从 602 MB 降到 338 MB。有安卓 14 实例的，请在管理器里点更新，会保留本机已装的经典引擎；不要手动解压覆盖，也不要解压到新文件夹再搬实例。0.53.0 及更早的版本请先换到 0.56.0 整包，再在管理器里更新。"
+      ]
+    },
+    "changes_en": {
+      "Notes": [
+        "The Windows package no longer includes the classic engine: the download drops from 602 MB to 338 MB. If you have Android 14 instances, update in the manager, which keeps the classic engine you already have; do not extract over the old folder, or move instances into a newly extracted one. From 0.53.0 or earlier, switch to the full 0.56.0 package first, then update in the manager."
+      ]
+    },
+    "component_updates": {
+      "community_flutter": {
+        "from": "v0.55.0-flutterui.3",
+        "to": "v0.55.0-flutterui.4",
+        "items": {}
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
     "version": "v0.56.0",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",

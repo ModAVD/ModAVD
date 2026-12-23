@@ -1,0 +1,64 @@
+{
+  "version": "0.57.0",
+  "manager": "1.2.2",
+  "components": {
+    "bridge": "v1.0.0",
+    "community_flutter": "v0.55.0-flutterui.4",
+    "community_nuxtui": "v0.45.0-nuxtui.3",
+    "digitalis": "v1.0.2",
+    "extras": "v1.0.0",
+    "ime": "v1.1.0",
+    "installerx": "26.09",
+    "kernelsu": "v1.0.0",
+    "launcher": "v1.4.1",
+    "manager": "v1.2.2"
+  },
+  "issues": [
+    {
+      "issue": 333,
+      "prs": [
+        "ModAVDManager#585"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 766,
+      "prs": [],
+      "kind": "hold",
+      "note": "修复所需的补丁还留在 incoming/windows-fishtank-keymap，未随 ModAVD 0.57.0 发布，等对应引擎重编后再关。"
+    },
+    {
+      "issue": 779,
+      "prs": [
+        "ModAVDManager#584"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 798,
+      "prs": [
+        "ModAVDManager#587"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 801,
+      "prs": [
+        "ModAVDManager#588"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 805,
+      "prs": [
+        "ModAVDManager#597"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}
