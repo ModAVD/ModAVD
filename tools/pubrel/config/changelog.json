@@ -56,7 +56,7 @@
         "修复自带 Vulkan 插件的 ARM64 应用启动黑屏，例如明日方舟：终末地 (ModAVD/ModAVD#816)"
       ],
       "说明": [
-        "Windows 10 搭配 AMD 处理器的加速改动还没有在这类电脑上实测过。更新后实例开不了机的，先把系统环境变量 ANDROID_EMU_WHPX_KEEP_XSAVE 设为 0，重开管理器再试；还不行，再把 ANDROID_EMU_WHPX_INVTSC 也设为 0，并请反馈问题。这一版不带 macOS 的管理器包，下面写到的 macOS 改动等下一个 macOS 测试包。0.53.0 及更早的版本请先换到 0.56.0 整包，再在管理器里更新。有安卓 14 实例的也请在管理器里更新，不要手动解压覆盖。"
+        "Windows 10 搭配 AMD 处理器的加速改动还没有在这类电脑上实测过。更新后实例开不了机的，先把系统环境变量 ANDROID_EMU_WHPX_KEEP_XSAVE 设为 0，在托盘图标的菜单里点「退出」，再打开管理器试；还不行，再把 ANDROID_EMU_WHPX_INVTSC 也设为 0，并请反馈问题。这一版不带 macOS 的管理器包，下面写到的 macOS 改动等下一个 macOS 测试包。0.53.0 及更早的版本请先换到 0.56.0 整包，再在管理器里更新。有安卓 14 实例的也请在管理器里更新，不要手动解压覆盖。"
       ]
     },
     "changes_en": {
@@ -112,7 +112,7 @@
         "Fix ARM64 apps with a bundled Vulkan layer, such as Arknights: Endfield, starting to a black screen (ModAVD/ModAVD#816)"
       ],
       "Notes": [
-        "The speed changes for Windows 10 with AMD processors have not been tested on such a PC yet. If an instance no longer starts after the update, set the system environment variable ANDROID_EMU_WHPX_KEEP_XSAVE to 0, reopen the manager and try again; if that does not help, also set ANDROID_EMU_WHPX_INVTSC to 0, and please report it. This version has no macOS manager package. The macOS changes listed below come with the next macOS test build. From 0.53.0 or earlier, switch to the full 0.56.0 package first, then update in the manager. If you have Android 14 instances, update in the manager too; do not extract over the old folder."
+        "The speed changes for Windows 10 with AMD processors have not been tested on such a PC yet. If an instance no longer starts after the update, set the system environment variable ANDROID_EMU_WHPX_KEEP_XSAVE to 0, choose Exit in the tray icon's menu, then open the manager and try again; if that does not help, also set ANDROID_EMU_WHPX_INVTSC to 0, and please report it. This version has no macOS manager package. The macOS changes listed below come with the next macOS test build. From 0.53.0 or earlier, switch to the full 0.56.0 package first, then update in the manager. If you have Android 14 instances, update in the manager too; do not extract over the old folder."
       ]
     },
     "component_updates": {
