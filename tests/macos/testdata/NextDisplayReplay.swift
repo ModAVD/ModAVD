@@ -8,6 +8,16 @@ struct Replay {
     typealias Row = [String: Any]
 
     static func main() throws {
+        let listen = ["--listen", "--rendezvous", "0123456789abcdef"]
+        let pinned = listen + ["--peer-manifest", "fedcba9876543210"]
+        let serial = ["-psn_0_1234"]
+        precondition(listenerArguments(listen)?.manifest == "")
+        precondition(listenerArguments(serial + pinned)?.manifest == pinned.last)
+        precondition(listenerArguments(pinned + serial)?.key == listen[2])
+        for invalid in [serial + pinned + serial, listen + ["-psn_1_x"], listen + ["-psn__1"],
+                        listen + ["-psn_0_4294967296"], listen + ["--lab"], listen + serial + Array(pinned.suffix(2))] {
+            precondition(listenerArguments(invalid) == nil)
+        }
         let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
         let spec = try JSONSerialization.jsonObject(with: data) as! Row
         let initial = spec["initial"] as! Row

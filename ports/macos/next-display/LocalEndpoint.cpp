@@ -10,7 +10,9 @@
 #include <time.h>
 
 namespace nd {
-uint64_t now() { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
+// The guest cannot send heartbeats while its host sleeps. Measure all
+// listener deadlines against awake time, including the input lease.
+uint64_t now() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
 bool alive(uint32_t pid, uint64_t created) {
     proc_bsdinfo info{};
@@ -152,13 +154,15 @@ const char *Endpoint::start(string_view id, string_view manifest) {
         return "untrusted_peer";
     if (mkdirat(root.value, name.c_str(), 0700))
         return "rendezvous_busy";
-    dir.reset(openat(root.value, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-    // Keep the rendezvous locked through teardown. A manager recovering
-    // after SIGKILL can only reclaim a directory with no live holder.
-    if (dir.value < 0 || flock(dir.value, LOCK_EX | LOCK_NB) ||
-        fstat(dir.value, &directory) || !owned(directory, S_IFDIR | 0700) ||
-        !same(root.value, name.c_str(), directory))
+    // Take the nonblocking lock on open, before inspecting the new
+    // directory, then verify the locked inode is still at that name.
+    dir.reset(openat(root.value, name.c_str(),
+                     O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK));
+    if (dir.value < 0 || fstat(dir.value, &st) || !owned(st, S_IFDIR | 0700) ||
+        !same(root.value, name.c_str(), st))
         return "unsafe_rendezvous";
+    // Only verified identities may be used for cleanup on a later failure.
+    directory = st;
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     address.sun_len = sizeof(address);
@@ -166,9 +170,11 @@ const char *Endpoint::start(string_view id, string_view manifest) {
     listener.reset(socket(AF_UNIX, SOCK_STREAM, 0));
     if (!secureSocket(listener.value) || fcntl(listener.value, F_SETFL, O_NONBLOCK) ||
         bind(listener.value, (sockaddr *)&address, sizeof(address)) ||
-        fstatat(dir.value, "w", &node, AT_SYMLINK_NOFOLLOW) ||
-        !S_ISSOCK(node.st_mode) || node.st_uid != geteuid() || node.st_nlink != 1 ||
-        fchmodat(dir.value, "w", 0600, AT_SYMLINK_NOFOLLOW))
+        fstatat(dir.value, "w", &st, AT_SYMLINK_NOFOLLOW) ||
+        !S_ISSOCK(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1)
+        return "listen_failed";
+    node = st;
+    if (fchmodat(dir.value, "w", 0600, AT_SYMLINK_NOFOLLOW))
         return "listen_failed";
     node.st_mode = S_IFSOCK | 0600;
     if (!current() || listen(listener.value, 8))
@@ -183,7 +189,7 @@ bool Endpoint::current() const {
 // The lock belongs to a kernel process incarnation, not an instance number
 // or a replaceable record. Keep it until the last old RPC has drained.
 bool Endpoint::lock(uint32_t pid, uint64_t created) {
-    lockName = "mv.input." + std::to_string(pid) + "." + std::to_string(created);
+    lockName = ND_INPUT_LOCK_PREFIX + std::to_string(pid) + "." + std::to_string(created);
     FD file(openat(root.value, lockName.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
                    0600));
     struct stat st{};

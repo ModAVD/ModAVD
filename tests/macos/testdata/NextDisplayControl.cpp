@@ -5,10 +5,14 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 
 using namespace nd;
 
 static void protocol() {
+    auto before = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    auto sample = now();
+    assert(before <= sample && sample <= clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     assert(wireText("synthetic-+/.="));
     for (const char *bad : {"", "a b", "a\"b", "a\\b", "a\nb", "a\x7f"})
         assert(!wireText(bad));
@@ -209,7 +213,19 @@ static void endpoint() {
     }
     assert(!lstat((path + "/w").c_str(), &st) && S_ISLNK(st.st_mode));
     assert(!unlink((path + "/w").c_str()) && !rmdir(path.c_str()));
+    // A restrictive umask lets open and fstat succeed but fails the
+    // directory mode check. The rejected inode must not be unlinked.
+    const char *error;
+    {
+        Endpoint rejected;
+        auto previous = umask(0277);
+        error = rejected.start(key, key);
+        umask(previous);
+    }
     assert(!unlink(pin.c_str()));
+    assert(error && string_view(error) == "unsafe_rendezvous");
+    assert(!lstat(path.c_str(), &st) && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0500);
+    assert(!rmdir(path.c_str()));
 }
 int main() {
     umask(0077);

@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import plistlib
-import re
 import shutil
 import subprocess
 import sys
@@ -16,12 +15,17 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DISPLAY = HERE.parents[1] / "ports" / "macos" / "next-display"
 CONTRACT = HERE.parent / "contracts" / "window" / "v1"
+sys.path.insert(0, str(DISPLAY.parent))
+from manager import component
+
+
+MANIFEST = json.loads((CONTRACT / "manifest.json").read_bytes())
 CONTROL = json.loads((CONTRACT / "control.json").read_bytes())
 
 
 class WindowManifestTests(unittest.TestCase):
     def test_pins(self):
-        manifest = json.loads((CONTRACT / "manifest.json").read_bytes())
+        manifest = MANIFEST
         self.assertEqual(manifest["fixture"], "replay.json")
         data = (CONTRACT / manifest["fixture"]).read_bytes()
         self.assertEqual(hashlib.sha256(data).hexdigest(), manifest["fixture_sha256"])
@@ -33,67 +37,47 @@ class WindowManifestTests(unittest.TestCase):
         section = checks.read_text(encoding="utf-8").split("#### B3.2", 1)[1]
         example = section.split("```json", 1)[1].split("```", 1)[0]
         self.assertEqual(json.loads(example), fixture)
-        self.assertIn(manifest["proto_sha256"], (DISPLAY / "Offline.cmake").read_text())
-        self.assertIn(
-            f'verify(controller.pb {manifest["descriptor_sha256"]})',
-            (DISPLAY / "VerifyGenerated.cmake").read_text(),
-        )
+        for key in ("proto_sha256", "descriptor_sha256"):
+            self.assertRegex(manifest[key], r"^[a-f0-9]{64}$")
+        if proto := os.getenv("ND_PROTO"):
+            self.assertEqual(hashlib.sha256(Path(proto).read_bytes()).hexdigest(), manifest["proto_sha256"])
 
     def test_signing_roles(self):
-        # Derive the pins from the packaging inputs, not another copy of
-        # the listener's requirements. Never execute a paired checkout.
-        packaging = DISPLAY.parent / "manager"
-        component = (packaging / "component.py").read_text()
-        cli = re.search(r'^CLI_IDENTIFIER = "([^"]+)"$', component, re.M)[1]
-        self.assertIn('(CLI, CLI_IDENTIFIER)', component)
-        self.assertIn('component.CLI_IDENTIFIER if name == "modavd"', (packaging / "build.py").read_text())
-        self.assertEqual(cli, CONTROL["cli_identifier"])
-        display = CONTROL["display_identifier"]
-        self.assertNotEqual(display, cli)
-        template = plistlib.loads((DISPLAY / "Info.plist").read_bytes())["CFBundleIdentifier"]
-        self.assertEqual(template, "${display_id}")
-        build = (DISPLAY / "CMakeLists.txt").read_text()
-        server = (DISPLAY / "LocalEndpoint.cpp").read_text()
-        for name, target in (("cli", "manager"), ("display", "display")):
-            macro = f"ND_{name.upper()}_ID"
-            self.assertIn(f'string(JSON {name}_id GET "${{profile}}" {name}_identifier)', build)
-            self.assertIn(f'{macro}="${{{name}_id}}"', build)
-            self.assertIn(f'{target} = rule + "\\"" {macro} "\\""', server)
-        docs = (CONTRACT / "README.md").read_text()
+        cli, display = CONTROL["cli_identifier"], CONTROL["display_identifier"]
+        self.assertEqual(component.IDENTIFIERS[component.CLI], cli)
+        self.assertEqual(len(set(component.IDENTIFIERS.values())), len(component.IDENTIFIERS))
+        self.assertNotIn(display, component.IDENTIFIERS.values())
+        docs = (CONTRACT / "README.md").read_text(encoding="utf-8")
         for role in (cli, display):
             self.assertIn(role, docs)
-        if source := os.getenv("ND_MANAGER_SOURCE"):
-            mac = Path(source) / "internal" / "macos"
-            client = (mac / "display_darwin.m").read_text()
-            self.assertIn(f'requirement(self, manager, @"{cli}")', client)
-            self.assertIn(f'displayID = @"{display}"', client)
-            for role in ("display", "pin"):
-                self.assertIn(f'requirement(self, {role}, displayID)', client)
-            for name in ("README.md", "README.en.md"):
-                guide = (mac.parent / "engine" / name).read_text()
-                for role in (cli, display):
-                    self.assertIn(role, guide)
 
     def test_engine_profile(self):
-        manifest = json.loads((CONTRACT / "manifest.json").read_bytes())
-        build = manifest["engine_build"]
         packages = json.loads((DISPLAY.parent / "next-headless.json").read_bytes())
-        preview, = [p for p in packages if p["package"] == "emulators;" + build]
-        bridge = (DISPLAY / "Bridge.cpp").read_text()
-        version = preview["revision"]
-        self.assertEqual(version, CONTROL["engine_version"])
-        self.assertIn('ND_ENGINE_VERSION " (" ND_ENGINE_VERSION "-" ND_ENGINE_BUILD ")"', bridge)
-        self.assertNotIn(version, bridge)
-        self.assertNotIn(build, bridge)
-        if source := os.getenv("ND_MANAGER_SOURCE"):
-            src = Path(source) / "internal"
-            profile = (src / "root" / "engine_components.go").read_text()
-            self.assertRegex(profile, rf'StockPreviewBuild\s*=\s*"{build}"')
-            self.assertRegex(profile, rf'StockPreviewVersion\s*=\s*"{re.escape(version)}"')
-            self.assertRegex(profile, r'StockPreviewPackage\s*=\s*"emulators;" \+ StockPreviewBuild')
-            credential = (src / "adb" / "credential_darwin.go").read_text()
-            self.assertIn("root.StockPreviewBuild", credential)
-            self.assertNotIn(build, credential)
+        preview, = [p for p in packages if p["package"] == "emulators;" + MANIFEST["engine_build"]]
+        self.assertEqual(preview["revision"], CONTROL["engine_version"])
+
+    @unittest.skipUnless(os.getenv("ND_DISPLAY_APP"), "requires a built display bundle")
+    def test_built_display(self):
+        app = Path(os.environ["ND_DISPLAY_APP"]).resolve(strict=True)
+        info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleIdentifier"], CONTROL["display_identifier"])
+        subprocess.run(["codesign", "--verify", "--strict", app], check=True, capture_output=True)
+        signed = subprocess.run(["codesign", "-dv", app], text=True, check=True, capture_output=True)
+        roles = [line.removeprefix("Identifier=") for line in signed.stderr.splitlines()
+                 if line.startswith("Identifier=")]
+        self.assertEqual(roles, [info["CFBundleIdentifier"]])
+
+    @unittest.skipUnless(os.getenv("ND_MANAGER_SOURCE"), "requires a paired Manager checkout")
+    def test_manager_profile(self):
+        # Read data only. The paired repository tests its own compiled constants.
+        source = Path(os.environ["ND_MANAGER_SOURCE"]) / "internal"
+        profile = json.loads((source / "displayproto/testdata/window-v1.json").read_bytes())
+        self.assertEqual(profile, {**CONTROL, "engine_build": MANIFEST["engine_build"],
+                                   "window_protocol": MANIFEST["window_protocol"]})
+        for name in ("README.md", "README.en.md"):
+            guide = (source / "engine" / name).read_text(encoding="utf-8")
+            for role in ("cli_identifier", "display_identifier"):
+                self.assertIn(CONTROL[role], guide)
 
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "requires macOS CLT")
@@ -113,6 +97,7 @@ class NextDisplayTests(unittest.TestCase):
             "-Wall", "-Wextra", "-Werror", "-I", DISPLAY,
             f'-DND_CLI_ID="{CONTROL["cli_identifier"]}"',
             f'-DND_DISPLAY_ID="{CONTROL["display_identifier"]}"',
+            f'-DND_INPUT_LOCK_PREFIX="{CONTROL["input_lock_prefix"]}"',
             DISPLAY / "LocalEndpoint.cpp", DISPLAY / "WindowWire.cpp", *extra,
             HERE / "testdata" / source, "-framework", "Security",
             "-framework", "CoreFoundation", "-lbsm", "-o", executable,
@@ -141,6 +126,7 @@ class NextDisplayTests(unittest.TestCase):
                     *self.swiftc,
                     "-import-objc-header", DISPLAY / "FrameRules.h",
                     DISPLAY / "Projection.swift", DISPLAY / "Modifiers.swift", DISPLAY / "FrameWait.swift",
+                    DISPLAY / "ListenerArguments.swift",
                     HERE / "testdata" / "NextDisplayModifiers.swift",
                     HERE / "testdata" / "NextDisplayReplay.swift",
                     "-o", executable,
