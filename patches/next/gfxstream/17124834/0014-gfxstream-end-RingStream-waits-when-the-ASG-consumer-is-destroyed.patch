@@ -1,0 +1,420 @@
+From 33de8790ac20b6a28db35bd9b5e171172a8ca411 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:48:03 +0100
+Subject: [PATCH] gfxstream: end RingStream waits when the ASG consumer is
+ destroyed
+
+Destroying an ASG consumer blocks in RenderThread::waitForFinished()
+until the thread that reads its rings is done. When a guest process dies,
+that wait runs on FrameBuffer's cleanup worker
+(VirtioGpuFrontend::detachResource()). The reading thread learns about
+the exit from onUnavailableRead(), which it only calls when it is about
+to sleep, and several waits never get there once the guest process is
+gone:
+
+- readRaw() spins for the rest of a large (type 3) transfer. If the
+  process was killed in the middle, transfer_size never reaches 0.
+- The awake reader counts transfer_size as data each time it is about to
+  sleep, so a transfer that was announced but not started keeps it
+  spinning.
+- A transfer that readRaw() rejects stays in the ring, and every pass
+  finds it again.
+- commitBuffer() waits for the guest to drain from_host.
+
+The guest goes on at first, but the reader keeps a host core busy, the
+cleanups of all processes that end later never run, and the main loop
+hangs in waitForAllPendingCleanups() at the next device reset (a guest
+reboot) or snapshot load.
+
+Add RingStream::requestExit(), called by waitForFinished() before it
+blocks. It sets an atomic flag, which is checked only where the stream
+would otherwise wait or start over with nothing read, so there is no new
+lock and the path that reads data does not change. readRaw() then leaves
+as it does for a received exit, but only if the rings did not change
+since it looked at them, so an awake reader still reads what is queued
+first. A sleeping one is told of the exit before a pending wakeup, as
+before this change. It logs one warning if part of a transfer was missing
+or unreadable.
+
+A snapshot that is saved while a large transfer is incomplete waits in
+the same loop. That is not changed here.
+
+Test: five new cases in ring_stream_unittest.cpp, each with the awake
+spin off and at its default, with every wait limited to 5 s. With
+requestExit() as a no-op on the previous source, 7 of the 10 time out;
+the other 3 (queued data, and the announced transfer without the awake
+spin) pass there too. With this change the test target passes with Bazel
+on Windows.
+
+A program that is not part of this change cuts a 512 KiB transfer off
+and then runs the real VirtioGpuFrontend::detachResource(), RendererImpl
+and RenderThread with a stubbed FrameBuffer: before, the cleanup worker
+is still blocked after 6 s, now all cleanups finish.
+
+In the emulator (Windows 11 host with an AMD CPU, Android 37 guest with
+4 vCPUs) apps were started and killed 0.2 to 1.6 s later, 160 times: it
+keeps responding and leaves no threads behind. No transfer was seen to
+be cut off in these runs. Not run: other platforms.
+
+Port of the classic gfxstream patches 0047, 0048 and 0050. Classic 0049
+is not needed: the exit is a flag here, not a message in a queue that
+can be full.
+
+Refs ModAVD/ModAVD#821
+Refs ModAVD/ModAVD#297
+---
+ host/render_thread.cpp        |   5 +
+ host/render_thread.h          |   2 +
+ host/ring_stream.cpp          |  43 +++++++-
+ host/ring_stream.h            |  12 +++
+ host/ring_stream_unittest.cpp | 189 ++++++++++++++++++++++++++++++++++
+ 5 files changed, 249 insertions(+), 2 deletions(-)
+
+diff --git a/host/render_thread.cpp b/host/render_thread.cpp
+index e799b05..41db538 100644
+--- a/host/render_thread.cpp
++++ b/host/render_thread.cpp
+@@ -325,6 +325,11 @@ bool RenderThread::saveSnapshot(const SnapshotObjects& objects) {
+ 
+ void RenderThread::waitForFinished() {
+     mDecodersShouldStop.store(true, std::memory_order_relaxed);
++    // The caller may be the VMM's main loop, so this must not depend on a guest process
++    // that was killed in the middle of a transfer.
++    if (mRingStream) {
++        mRingStream->requestExit();
++    }
+     AutoLock lock(mLock);
+     while (!mFinished.load(std::memory_order_relaxed)) {
+         mFinishedSignal.wait(&lock);
+diff --git a/host/render_thread.h b/host/render_thread.h
+index 7c91c33..5dcb838 100644
+--- a/host/render_thread.h
++++ b/host/render_thread.h
+@@ -52,6 +52,8 @@ class RenderThread : public gfxstream::base::Thread {
+ 
+     // Returns true iff the thread has finished.
+     bool isFinished() const { return mFinished.load(std::memory_order_relaxed); }
++    // Asks the thread to stop (the decoders and the RingStream reader) and blocks until it
++    // has finished. The thread cannot be used again afterwards.
+     void waitForFinished();
+ 
+     void pausePreSnapshot();
+diff --git a/host/ring_stream.cpp b/host/ring_stream.cpp
+index e4e26c8..c81c4bd 100644
+--- a/host/ring_stream.cpp
++++ b/host/ring_stream.cpp
+@@ -233,7 +233,8 @@ int RingStream::commitBuffer(size_t size) {
+ 
+         // Check if the guest process crashed.
+         if (!avail) {
+-            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT) {
++            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT ||
++                mExitRequested.load(std::memory_order_acquire)) {
+                 return sent;
+             } else {
+                 ring_buffer_yield();
+@@ -306,6 +307,31 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+     };
+     const auto activeState = mAwakeSpinUs ? ASG_HOST_STATE_RENDERING : ASG_HOST_STATE_CAN_CONSUME;
+ 
++    // Called where this pass would wait or start over without having read anything.
++    // Leaves like a kExit from onUnavailableRead() once requestExit() was called,
++    // unless the rings changed after this pass looked at them: what the guest wrote
++    // before the request must still be read.
++    auto takeExitRequest = [&]() {
++        if (!mExitRequested.load(std::memory_order_acquire)) return false;
++        if (ring_buffer_available_read(mContext.to_host, nullptr) != ringAvailable ||
++            ring_buffer_available_read(mContext.to_host_large_xfer.ring,
++                                       &mContext.to_host_large_xfer.view) !=
++                ringLargeXferAvailable) {
++            return false;
++        }
++        const uint32_t transferSize =
++            __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_ACQUIRE);
++        if (transferSize || ringAvailable || ringLargeXferAvailable) {
++            GFXSTREAM_WARNING(
++                "ASG consumer destroyed during a transfer: %u bytes never arrived, "
++                "%u + %u bytes unreadable.",
++                transferSize, ringAvailable, ringLargeXferAvailable);
++        }
++        publishState(ASG_HOST_STATE_EXIT);
++        mShouldExit.store(true, std::memory_order_release);
++        return true;
++    };
++
+     if (!mAwakeSpinUs || !mShouldExit.load(std::memory_order_acquire)) publishState(activeState);
+ 
+     while (count < wanted) {
+@@ -376,6 +402,10 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+             }
+         } else {
+             if (inLargeXfer && 0 != __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_ACQUIRE)) {
++                // If the guest process was killed, the rest never arrives.
++                if (takeExitRequest()) {
++                    return nullptr;
++                }
+                 continue;
+             }
+ 
+@@ -407,7 +437,9 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+                 spins = 0;
+             }
+ 
+-            if (mShouldExit.load(std::memory_order_acquire)) {
++            // The recheck below counts the transfer_size of a killed guest as data, so
++            // the awake reader may never get to onUnavailableRead().
++            if (mShouldExit.load(std::memory_order_acquire) || takeExitRequest()) {
+                 mAbortedReadForSnapshot.store(false, std::memory_order_release);
+                 return nullptr;
+             }
+@@ -476,6 +508,13 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+             }
+             continue;
+         }
++
++        // Only the two reading branches get here. What they cannot read (a rejected type 1
++        // transfer, an unknown mode, large transfer bytes without a transfer_size) stays in
++        // the ring, and the next pass would find it again.
++        if (count == 0 && mReadBufferLeft == 0 && takeExitRequest()) {
++            return nullptr;
++        }
+     }
+ 
+     *inout_len = count;
+diff --git a/host/ring_stream.h b/host/ring_stream.h
+index dc236ec..2c95af4 100644
+--- a/host/ring_stream.h
++++ b/host/ring_stream.h
+@@ -57,6 +57,15 @@ class RingStream final : public IOStream {
+ 
+     void reloadRingConfig();
+ 
++    // Tells the reading thread that the consumer is being destroyed, so that it
++    // stops waiting for the guest. onUnavailableRead() also reports the exit, but
++    // the waits that spin on state only the guest can change never call it.
++    // Bytes that are already in the rings are still read first, unless the reader
++    // sleeps in onUnavailableRead(), which reports the exit before a pending
++    // wakeup. Can be called from any thread while the stream is alive, and cannot
++    // be undone.
++    void requestExit() { mExitRequested.store(true, std::memory_order_release); }
++
+   protected:
+     virtual void* allocBuffer(size_t minSize) override final;
+     virtual int commitBuffer(size_t size) override final;
+@@ -98,6 +107,9 @@ class RingStream final : public IOStream {
+     size_t mTotalRecv = 0;
+     bool mBenchmarkEnabled = false;
+     std::atomic<bool> mShouldExit{false};
++    // Set by requestExit(). Separate from mShouldExit, which ends readRaw()
++    // without another look at the rings.
++    std::atomic<bool> mExitRequested{false};
+     std::atomic<bool> mAbortedReadForSnapshot{false};
+     mutable std::mutex mSnapshotStateMutex;
+     bool mShouldExitForSnapshot = false;
+diff --git a/host/ring_stream_unittest.cpp b/host/ring_stream_unittest.cpp
+index dc6addb..f692442 100644
+--- a/host/ring_stream_unittest.cpp
++++ b/host/ring_stream_unittest.cpp
+@@ -19,6 +19,7 @@
+ #include <condition_variable>
+ #include <cstdint>
+ #include <cstring>
++#include <functional>
+ #include <memory>
+ #include <mutex>
+ #include <thread>
+@@ -168,6 +169,194 @@ TEST(RingStreamAwakeTest, ZeroSelectsOriginalWaitAndStateTransition) {
+     EXPECT_EQ(*guest.host_state, ASG_HOST_STATE_CAN_CONSUME);
+ }
+ 
++// One ASG context whose guest can disappear at any point, and the thread that works on its
++// RingStream. That thread shares ownership, so a test can leave it behind if it never finishes.
++struct ExitTestContext {
++    explicit ExitTestContext(uint32_t awakeSpinUs) {
++        auto info =
++            MakeCreateInfo(ring.data(), aux.data(), kTestSmallAuxBufSize, kTestSmallFlushInterval);
++        // Same order as AddressSpaceGraphicsContext::onUnavailableRead().
++        info.callbacks.onUnavailableRead = [this] {
++            std::unique_lock<std::mutex> lock(mutex);
++            asleep = true;
++            cv.notify_all();
++            cv.wait(lock, [this] { return exiting || wakeupRequested; });
++            asleep = false;
++            if (exiting) return AsgOnUnavailableReadStatus::kExit;
++            wakeupRequested = false;
++            cv.notify_all();
++            return AsgOnUnavailableReadStatus::kContinue;
++        };
++        stream = std::make_unique<RingStream>(info, 4096, awakeSpinUs);
++        guest = AttachGuestContext(ring.data(), aux.data(), kTestSmallAuxBufSize);
++    }
++
++    std::vector<char> ring = std::vector<char>(kAsgConsumerRingStorageSize, 0);
++    std::vector<char> aux = std::vector<char>(kTestSmallAuxBufSize, 0);
++    std::unique_ptr<RingStream> stream;
++    struct asg_context guest = {};
++
++    std::mutex mutex;
++    std::condition_variable cv;
++    bool asleep = false;
++    bool wakeupRequested = false;
++    bool exiting = false;
++    bool finished = false;
++    std::vector<uint8_t> received;
++};
++
++// The parameter is the awake spin of the reader, 0 for the original wait.
++class RingStreamExitTest : public ::testing::TestWithParam<uint32_t> {
++  protected:
++    void TearDown() override {
++        std::unique_lock<std::mutex> lock(mContext->mutex);
++        const bool finished = mContext->finished;
++        lock.unlock();
++        if (finished) {
++            mThread.join();
++        } else {
++            mThread.detach();
++        }
++    }
++
++    void run(std::function<void(ExitTestContext&)> body) {
++        mThread = std::thread([context = mContext, body = std::move(body)] {
++            body(*context);
++            std::lock_guard<std::mutex> lock(context->mutex);
++            context->finished = true;
++            context->cv.notify_all();
++        });
++    }
++
++    // Reads until the stream ends, like RenderThread::main().
++    void startReader() {
++        run([](ExitTestContext& c) {
++            uint8_t buf[512];
++            while (const size_t size = c.stream->read(buf, sizeof(buf))) {
++                std::lock_guard<std::mutex> lock(c.mutex);
++                c.received.insert(c.received.end(), buf, buf + size);
++                c.cv.notify_all();
++            }
++        });
++    }
++
++    bool waitUntil(std::function<bool(const ExitTestContext&)> condition) {
++        std::unique_lock<std::mutex> lock(mContext->mutex);
++        return mContext->cv.wait_for(lock, std::chrono::seconds(5),
++                                     [&] { return condition(*mContext); });
++    }
++
++    void beginLargeTransfer(uint32_t size) {
++        auto* config = mContext->guest.ring_config;
++        __atomic_store_n(&config->transfer_size, size, __ATOMIC_RELEASE);
++        __atomic_store_n(&config->transfer_mode, 3u, __ATOMIC_RELEASE);
++    }
++
++    void writeLargeTransfer(const uint8_t* data, uint32_t size) {
++        auto& large = mContext->guest.to_host_large_xfer;
++        ASSERT_EQ(ring_buffer_view_write(large.ring, &large.view, data, size, 1), 1);
++    }
++
++    void writeType1Transfer(uint32_t offset, uint32_t size) {
++        const struct asg_type1_xfer xfer = {offset, size};
++        ASSERT_EQ(ring_buffer_write(mContext->guest.to_host, &xfer, sizeof(xfer), 1), 1);
++    }
++
++    // What ~AddressSpaceGraphicsContext() and then RenderThread::waitForFinished() do before
++    // they block until the thread is done.
++    void requestExit() {
++        {
++            std::lock_guard<std::mutex> lock(mContext->mutex);
++            mContext->exiting = true;
++            mContext->cv.notify_all();
++        }
++        mContext->stream->requestExit();
++    }
++
++    void expectFinished() {
++        EXPECT_TRUE(waitUntil([](const ExitTestContext& c) { return c.finished; }))
++            << "still waiting for the guest";
++    }
++
++    static std::vector<uint8_t> makePattern(size_t size) {
++        std::vector<uint8_t> data(size);
++        for (size_t i = 0; i < size; ++i) data[i] = static_cast<uint8_t>(i % 251);
++        return data;
++    }
++
++    const std::shared_ptr<ExitTestContext> mContext = std::make_shared<ExitTestContext>(GetParam());
++
++  private:
++    std::thread mThread;
++};
++
++TEST_P(RingStreamExitTest, GuestKilledDuringLargeTransfer) {
++    const auto data = makePattern(1024);
++    beginLargeTransfer(2 * data.size());
++    writeLargeTransfer(data.data(), data.size());
++    startReader();
++    EXPECT_TRUE(waitUntil([&](const ExitTestContext& c) { return c.received == data; }));
++
++    requestExit();
++    expectFinished();
++}
++
++TEST_P(RingStreamExitTest, GuestKilledBeforeFirstLargeTransferBytes) {
++    startReader();
++    EXPECT_TRUE(waitUntil([](const ExitTestContext& c) { return c.asleep; }));
++    beginLargeTransfer(1024);
++    {
++        std::lock_guard<std::mutex> lock(mContext->mutex);
++        mContext->wakeupRequested = true;
++        mContext->cv.notify_all();
++    }
++    // The reader is past its wait for the rest of a large transfer in this read. The awake
++    // reader now takes transfer_size for data each time it is about to sleep.
++    EXPECT_TRUE(waitUntil([](const ExitTestContext& c) { return !c.wakeupRequested; }));
++
++    requestExit();
++    expectFinished();
++}
++
++TEST_P(RingStreamExitTest, RejectedTransferStaysInRing) {
++    writeType1Transfer(kTestSmallAuxBufSize, 8);
++    startReader();
++
++    requestExit();
++    expectFinished();
++    EXPECT_EQ(__atomic_load_n(&mContext->guest.ring_config->in_error, __ATOMIC_ACQUIRE), 1u);
++}
++
++TEST_P(RingStreamExitTest, GuestKilledBeforeReadingReply) {
++    run([](ExitTestContext& c) {
++        const std::vector<uint8_t> reply(2 * kTestSmallAuxBufSize, 0x5A);
++        c.stream->writeFully(reply.data(), reply.size());
++    });
++
++    requestExit();
++    expectFinished();
++}
++
++TEST_P(RingStreamExitTest, QueuedDataIsReadBeforeExit) {
++    // Both rings use the auxiliary buffer: large transfer first, type 1 transfers behind it.
++    const auto data = makePattern(3 * 512);
++    std::memcpy(mContext->aux.data() + 2048, data.data(), 1024);
++    writeType1Transfer(2048, 512);
++    writeType1Transfer(2048 + 512, 512);
++    __atomic_store_n(&mContext->guest.ring_config->transfer_size, 512u, __ATOMIC_RELEASE);
++    writeLargeTransfer(data.data() + 1024, 512);
++
++    requestExit();
++    startReader();
++    expectFinished();
++    std::lock_guard<std::mutex> lock(mContext->mutex);
++    EXPECT_EQ(mContext->received, data);
++}
++
++INSTANTIATE_TEST_SUITE_P(AwakeSpinUs, RingStreamExitTest,
++                         ::testing::Values(0u, kAsgAwakeSpinUsDefault),
++                         ::testing::PrintToStringParamName());
++
+ void WriteSyntheticRingStreamSnapshot(MemStream* stream, uint32_t ioBufSize, uint32_t ioFree,
+                                       bool haveBuf, const std::vector<char>& writeBuf,
+                                       uint32_t ringConfigBufSize,

@@ -1,0 +1,147 @@
+From e17cf1d981b229ed49fa3f542d9d99ff09b2a41a Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:23:04 +0100
+Subject: [PATCH] slirp: detect dead host connections with short TCP keepalive
+ on Windows
+
+A guest TCP connection is proxied through a host socket, and only that
+host socket talks to the peer. When the peer, or something on the path,
+silently stops answering, the host socket stays ESTABLISHED with nothing
+to send and nothing arriving, and slirp never learns about it: the guest
+keeps an open connection that will never deliver another byte.
+
+The classic engine met this with a game CDN that black-holes a small
+share of its connections. The game gives up on its own timeout and
+retries while the old request still holds the temporary file, and the
+two writers corrupt each other's download.
+
+Enable keepalive on the host socket of every connection the guest opens
+(3 s idle, 1 s interval, 5 probes: a dead flow fails about 8 s after its
+last received segment). A live peer answers the probes however long it
+stays quiet, so slow or idle connections are not affected. Connections
+accepted by a host forward are left alone, their peer is a program on
+the host such as adb.
+
+Also reset rather than FIN the guest's connection when the host reports
+ETIMEDOUT or ENETRESET (ECONNABORTED already did), so that a connection
+the host gave up on never looks like a complete response.
+
+ANDROID_EMU_SLIRP_TCP_KEEPALIVE=<idle>,<intvl>,<cnt> overrides the
+timers, "0" turns keepalive off, as in the classic engine. libslirp
+already reads SLIRP_DEBUG from the environment; a SlirpConfig field
+would take a private config version and a change to QEMU for a switch
+that is only there to investigate problems. The launcher passes on only
+the variables it knows, so it has to list this one.
+
+A network outage longer than about 8 s now ends idle connections that
+would have survived it, and every idle connection costs one small packet
+each way every 3 s. Both changes are limited to Windows.
+
+Test: standalone Windows program linked with this libslirp (clang-cl, a
+small stand-in for glib), loopback only, IPv4 and IPv6: getsockopt()
+reads back 3/1/5 on outbound sockets, 10/2/7 and off with the variable
+set, and no keepalive on a forwarded one. A receive that fails with
+WSAETIMEDOUT gives the guest a RST, a FIN before; so do ETIMEDOUT,
+ENETRESET and ECONNABORTED injected into recv(). Separately, Windows was
+seen probing 2000 idle loopback connections every 3 s with these timers
+without dropping any. A peer that really goes silent cannot be had on
+loopback, so the 8 s are not measured here.
+
+In the emulator, a connection that is quiet for 25 s stays up.
+
+Refs ModAVD/ModAVD#821
+---
+ src/socket.c   |  8 ++++++++
+ src/tcp_subr.c | 53 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 61 insertions(+)
+
+diff --git a/src/socket.c b/src/socket.c
+index f2c7d08..da7d0f3 100644
+--- a/src/socket.c
++++ b/src/socket.c
+@@ -218,6 +218,14 @@ int soread(struct socket *so)
+             sofcantrcvmore(so);
+ 
+             if (err == ECONNABORTED || err == ECONNRESET || err == ECONNREFUSED ||
++#ifdef _WIN32
++                /*
++                 * The host gave up on the connection (keepalive or
++                 * retransmission timeout). A FIN would make what the guest has
++                 * got so far look complete.
++                 */
++                err == ETIMEDOUT || err == ENETRESET ||
++#endif
+                 err == ENOTCONN || err == EPIPE) {
+                 tcp_drop(sototcpcb(so), err);
+             } else {
+diff --git a/src/tcp_subr.c b/src/tcp_subr.c
+index ad83a47..d50ee84 100644
+--- a/src/tcp_subr.c
++++ b/src/tcp_subr.c
+@@ -367,6 +367,56 @@ void tcp_sockclosed(struct tcpcb *tp)
+     tcp_output(tp);
+ }
+ 
++#ifdef _WIN32
++/*
++ * Turn on TCP keepalive, with short timers, on the host socket of a connection
++ * the guest has opened.
++ *
++ * Only the host socket talks to the peer. When the peer, or something on the
++ * path, silently stops answering, that socket stays ESTABLISHED with nothing to
++ * send and nothing arriving, and the guest keeps a connection that will never
++ * deliver another byte. With keepalive the host probes a connection that has
++ * been idle for `idle` seconds and gives up after `cnt` unanswered probes,
++ * `intvl` seconds apart; soread() then resets the guest's connection. A live
++ * peer answers the probes however long it stays quiet.
++ *
++ * ANDROID_EMU_SLIRP_TCP_KEEPALIVE=<idle>,<intvl>,<cnt> overrides the timers;
++ * "0" turns keepalive off.
++ */
++static void tcp_set_keepalive(slirp_os_socket s)
++{
++    static int idle = -1, intvl, cnt;
++    int opt = 1;
++
++    if (idle < 0) {
++        const char *env = g_getenv("ANDROID_EMU_SLIRP_TCP_KEEPALIVE");
++        int i, v, c, n;
++
++        idle = 3;
++        intvl = 1;
++        cnt = 5;
++        if (env) {
++            n = sscanf(env, "%d,%d,%d", &i, &v, &c);
++            if (n >= 1 && i <= 0) {
++                idle = 0;
++            } else if (n == 3 && v > 0 && c > 0) {
++                idle = i;
++                intvl = v;
++                cnt = c;
++            }
++        }
++    }
++    if (idle == 0) {
++        return;
++    }
++
++    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt));
++    setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
++    setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
++    setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
++}
++#endif
++
+ /*
+  * Only do a connect, the tcp fields will be set in tcp_input
+  * return 0 if there's a result of the connect,
+@@ -407,6 +457,9 @@ int tcp_fconnect(struct socket *so, unsigned short af, struct gfwd_list *head)
+         setsockopt(s, SOL_SOCKET, SO_OOBINLINE, (const void *) &opt, sizeof(opt));
+         opt = 1;
+         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const void *) &opt, sizeof(opt));
++#ifdef _WIN32
++        tcp_set_keepalive(s);
++#endif
+ 
+         addr = so->fhost.ss;
+         DEBUG_CALL(" connect()ing");

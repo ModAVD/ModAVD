@@ -1,0 +1,64 @@
+From 80c53fa450dfd36074bf40c376d6deb1b80951eb Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:20:15 +0100
+Subject: [PATCH] whpx: keep XSAVE on Windows 10 too
+
+whpx_disable_xsave() turns XSAVE off for the partition below Windows 11
+(build 22000), so guests on Windows 10 have no XSAVE, AVX, AVX2 or
+AVX-512. Windows 11 has always run with it through the same code. Only
+the XSAVE state in snapshots is missing, and ModAVD starts the emulator
+with -no-snapshot.
+
+Keep it on and say so on stderr. ANDROID_EMU_WHPX_KEEP_XSAVE=0 turns it
+off again on Windows 10. Unlike in the classic engine the switch does
+nothing on Windows 11, where the partition setup fails without XSAVE.
+
+Test: standalone harness around whpx-all.c on Windows 11 with the build
+      number reported as 19045: XSAVE stays on and the two-vCPU guest
+      code runs. With the switch the property is cleared as before;
+      that Windows 11 hypervisor then refuses the setup, with and
+      without this change.
+
+Built with Bazel; an Android 37 guest on Windows 11 has AVX and AVX-512
+as before. Not run: a real Windows 10 host.
+
+Refs ModAVD/ModAVD#821
+Refs ModAVD/ModAVD#439
+---
+ target/i386/whpx/whpx-all.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index 1df2ea5..555c216 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -1703,6 +1703,7 @@ static void whpx_handle_interrupt(CPUState* cpu, int mask) {
+  */
+ static void whpx_disable_xsave(struct whpx_state* whpx) {
+     WHV_PROCESSOR_XSAVE_FEATURES xsave_cap;
++    const char* keep;
+     HRESULT hr;
+ 
+     typedef int(CALLBACK * PFN_RTLGETVERSION)(PRTL_OSVERSIONINFOW lpVersionInformation);
+@@ -1725,6 +1726,21 @@ static void whpx_disable_xsave(struct whpx_state* whpx) {
+         return;
+     }
+ 
++    /*
++     * Keep XSAVE, and with it AVX, AVX2 and AVX-512 in the guest, on Windows 10
++     * as well. It was turned off there because snapshots do not carry the XSAVE
++     * state. Windows 11 cannot do without it and has always run like that
++     * through this same code. ANDROID_EMU_WHPX_KEEP_XSAVE=0 turns it off again
++     * on Windows 10; on Windows 11 the partition setup fails without XSAVE.
++     */
++    keep = getenv("ANDROID_EMU_WHPX_KEEP_XSAVE");
++    if (!keep || keep[0] != '0') {
++        /* Goldfish filters INFO by default; the launcher captures stderr. */
++        fprintf(stderr, "WHPX: XSAVE and AVX kept on for the guest\n");
++        return;
++    }
++    fprintf(stderr, "WHPX: XSAVE and AVX off (ANDROID_EMU_WHPX_KEEP_XSAVE=0)\n");
++
+     xsave_cap.AsUINT64 = 0;
+     hr = whp_dispatch.WHvSetPartitionProperty(whpx->partition,
+                                               WHvPartitionPropertyCodeProcessorXsaveFeatures,

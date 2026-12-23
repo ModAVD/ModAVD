@@ -93,10 +93,11 @@ class ReplayTest(unittest.TestCase):
 
     def test_isolated_replay(self):
         series, rows, fetches = [], [], []
-        for i, project in enumerate(("platform/a", "platform/a", "platform/b")):
+        projects = {"qemu/0": "platform/a", "qemu/1": "platform/a", "qemu/2": "platform/b",
+                    "next/libslirp/3": "trusty/external/qemu-libslirp"}
+        for i, (directory, project) in enumerate(projects.items()):
             self.git("checkout", "-q", "--detach", self.base)
             self.commit("same-file", str(i))
-            directory = f"qemu/{i}"
             self.git("format-patch", "-q", "-1", "-o", self.root / "patches" / directory)
             head = self.git("rev-parse", "HEAD")
             series.append(dict(dir=directory, upstream=project, base=self.base, head=head, count=1,
@@ -117,13 +118,25 @@ class ReplayTest(unittest.TestCase):
         work = self.root / "replay"
         with patch.object(checks, "git", local):
             checks.replay(self.root, work)
-        self.assertEqual(len(fetches), 2)
+        self.assertEqual([url for url, _ in fetches], ["https://android.googlesource.com/" + project for project in
+                                                       ("platform/a", "platform/b", "trusty/external/qemu-libslirp")])
         result = json.loads((work / "result.json").read_text(encoding="utf-8"))
         self.assertEqual(result, [dict(series=s["dir"], commits=1, tree=s["tree"], depth=1) for s in series])
-        for i in range(3):
-            repo = work / f"qemu-{i}"
+        for i, directory in enumerate(projects):
+            repo = work / directory.replace("/", "-")
             self.assertEqual(git(repo, "rev-parse", "--is-shallow-repository"), "true")
             self.assertEqual(git(repo, "show", "HEAD:same-file"), str(i))
+
+    def test_replay_only_fetches_known_projects(self):
+        entry = dict(dir="next/libslirp/1", base=self.base, head=self.base, tree=self.base, count=1, platforms=[["all"]])
+        (self.root / "patches").mkdir()
+        (self.root / "patches/BASE.md").write_text("", encoding="utf-8")
+        for i, project in enumerate(("trusty/external/other", "trusty/external/qemu-libslirp/x", "platform/../x", "x/platform/a")):
+            with self.subTest(project=project), patch.object(checks, "git") as git:
+                (self.root / "patches/series.json").write_text(json.dumps([dict(entry, upstream=project)]), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Invalid AOSP project/base"):
+                    checks.replay(self.root, self.root / f"replay-{i}")
+                git.assert_not_called()
 
 
 if __name__ == "__main__":

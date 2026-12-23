@@ -165,6 +165,8 @@ without touching your changes.
 
 Optional `next/gfxstream/<directory>` groups map to `hardware/google/gfxstream`. For a declared group, the manifest records the public baseline under `upstream` and the replayed HEAD and tree under `groups`. Without a group, the existing unpatched path is unchanged.
 
+Optional `next/libslirp/<directory>` groups map to `third_party/libslirp` (its AOSP project name is `trusty/external/qemu-libslirp`). Only a declared group is recorded in the manifest, with its public baseline under `upstream` and the replayed HEAD and tree under `groups`. Without a group, libslirp does not appear in the manifest.
+
 ## Common problems
 
 - **Bazel writes its cache to the system drive.** Always pass `--output_user_root`. The script points it at

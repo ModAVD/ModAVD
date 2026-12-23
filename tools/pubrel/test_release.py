@@ -982,6 +982,11 @@ class ReleaseChecks(unittest.TestCase):
     def gfxstream_base(self):
         return next((g["base"] for g in release.next_series() if g["repo"] == "hardware/google/gfxstream"), "2" * 40)
 
+    def libslirp_upstream(self):
+        """The upstream entry build-next.ps1 adds when this checkout has a next/libslirp group."""
+        return [{"name": "libslirp", "path": g["repo"], "commit": g["base"]}
+                for g in release.next_series() if g["repo"] == "third_party/libslirp"]
+
     def engine_artifact(self, root, version="0.50.0", files=None, marker=None, with_marker=True,
                         groups=None, stock_only=False, upstream=None):
         """A small stand-in for the new engine's built ZIP (the emulator/ layer) and its build-next-manifest.json
@@ -1005,7 +1010,8 @@ class ReleaseChecks(unittest.TestCase):
                 z.writestr("emulator/" + name, data)
         if upstream is None:
             upstream = [{"name": "qemu", "path": "third_party/qemu", "commit": self.qemu_base()},
-                        {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": self.gfxstream_base()}]
+                        {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": self.gfxstream_base()},
+                        *self.libslirp_upstream()]
         manifest = {"schema": 2, "engine": "emu-main-next", "stockOnly": stock_only, "groups": groups,
                     "upstream": upstream,
                     "artifact": {"name": zip_name, "size": archive.stat().st_size, "sha256": release.sha(archive),
@@ -2844,12 +2850,63 @@ class ReleaseChecks(unittest.TestCase):
         old = release.next_engine_info(archive, manifest, "0.50.0", path, base)
         self.assertIn("gfxstream 没有 ModAVD 补丁", release.engine_next_sources_text(old))
 
+    def test_next_libslirp_optional_provenance(self):
+        root = self.folder()
+        (root / "patches").mkdir()
+        path = root / "patches/series.json"
+        goldfish = {"dir": "next/goldfish/42", "repo": "hardware/generic/goldfish",
+                    "base": "a" * 40, "count": 1, "tree": "b" * 40}
+        slirp = {"dir": "next/libslirp/42", "repo": "third_party/libslirp",
+                 "base": "c" * 40, "count": 2, "tree": "d" * 40}
+        two = [{"name": "qemu", "path": "third_party/qemu", "commit": "1" * 40},
+               {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "2" * 40}]
+        upstream = [*two, {"name": "libslirp", "path": slirp["repo"], "commit": slirp["base"]}]
+        release.save(path, [goldfish, slirp])
+        groups = [{**g, "replayed": True, "head": "e" * 40} for g in release.next_series(path)]
+        archive, manifest = self.engine_artifact(root, groups=groups, upstream=upstream)
+        base = self.next_engine_base(root / "patches")
+        info = release.next_engine_info(archive, manifest, "0.50.0", path, base)
+        self.assertEqual(info["upstream"], upstream)
+        # the version table keeps its columns: libslirp is in the directory table only
+        self.assertEqual(release.next_engine_columns(info)[2:], [goldfish["dir"], "1" * 40, "2" * 40])
+        text = release.engine_next_sources_text(info, "0.50.1")
+        for part in ("libslirp：上游项目 trusty/external/qemu-libslirp，提交 " + slirp["base"],
+                     "libslirp 补丁在 patches/next/libslirp/42/，完整源码在 https://github.com/ModAVD/ModAVDLibslirp 的 "
+                     "next/release/0.50 分支，标签 next-v0.50.1。", "BSD-3-Clause", "COPYRIGHT", slirp["tree"], groups[-1]["head"]):
+            self.assertIn(part, text)
+        # a reused engine names the old tag and the carried mailboxes
+        qemu_row = {"dir": "next/qemu/42", "repo": "third_party/qemu", "base": "1" * 40, "patches": 1, "tree": "9" * 40}
+        reused = release.engine_next_sources_text({**info, "series": [*info["series"], qemu_row],
+                                                   "reuse": {"tag": "v0.50.0", "commit": "f" * 40}}, "0.50.1")
+        self.assertIn("libslirp 沿用的 ModAVD 补丁在 reused-next-patches.zip 内的 patches/next/libslirp/42/，"
+                      "完整源码在 https://github.com/ModAVD/ModAVDLibslirp 的 标签 next-v0.50.0。", reused)
+
+        good = release.load(manifest)
+        args = SimpleNamespace(next_engine_manifest=manifest, next_engine=archive, version="0.50.0", repository=root)
+        release.next_engine_series(args)
+        for changes, reason in [
+            ({"groups": groups[:-1]}, "does not match"),
+            ({"groups": [groups[0], {**groups[-1], "head": slirp["base"]}]}, "valid replay head"),
+            ({"upstream": two}, "no upstream libslirp"),
+            ({"upstream": [*two, {**upstream[-1], "commit": groups[-1]["head"]}]}, "upstream libslirp"),
+            ({"upstream": [*two, {**upstream[-1], "path": "external/libslirp"}]}, "upstream libslirp"),
+        ]:
+            release.save(manifest, {**good, **changes})
+            with self.assertRaisesRegex(ValueError, reason):
+                release.next_engine_series(args)
+        # without the group nothing in the metadata or SOURCES.txt names libslirp
+        release.save(path, [goldfish])
+        release.save(manifest, {**good, "groups": groups[:1], "upstream": two})
+        info = release.next_engine_info(archive, manifest, "0.50.0", path, base)
+        self.assertNotIn("libslirp", json.dumps(info) + release.engine_next_sources_text(info))
+
     def test_next_series_rejects_unknown_or_ambiguous_destinations(self):
         path = self.folder() / "series.json"
         valid = {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": "a" * 40,
                  "count": 1, "tree": "b" * 40}
         for change, error in [({"dir": "next/other/1", "repo": "third_party/other"}, "unknown next/"),
                               ({"dir": "next/qemu/1"}, "needs repo third_party/qemu"),
+                              ({"dir": "next/libslirp/1", "repo": "external/libslirp"}, "needs repo third_party/libslirp"),
                               ({"dir": "next/goldfish/2"}, "multiple next/")]:
             release.save(path, [valid, {**valid, **change}])
             with self.assertRaisesRegex(ValueError, error):
@@ -2936,9 +2993,10 @@ class ReleaseChecks(unittest.TestCase):
                 release.next_engine_info(archive, manifest, "0.50.0")
         # another upstream project besides the two is kept as given
         other = {"name": "mesa", "path": "external/mesa", "commit": "3" * 40}
-        release.save(manifest, {**good, "upstream": [qemu, gfx, other]})
+        upstream = [qemu, gfx, *self.libslirp_upstream(), other]
+        release.save(manifest, {**good, "upstream": upstream})
         info = release.next_engine_info(archive, manifest, "0.50.0")
-        self.assertEqual([e["name"] for e in info["upstream"]], ["qemu", "gfxstream", "mesa"])
+        self.assertEqual(info["upstream"], upstream)
 
     def test_package_manifest_carries_the_new_engine_upstream(self):
         """modavd-manifest.json's engine_next keeps the build manifest's upstream entries (name, path, commit):
@@ -2956,7 +3014,8 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(written["upstream"], info["upstream"])
         self.assertEqual(written["series"], info["series"])
         self.assertTrue(all(g["head"] == "c" * 40 for g in written["series"]))
-        self.assertEqual([e["name"] for e in written["upstream"]], ["qemu", "gfxstream"])
+        self.assertEqual([e["name"] for e in written["upstream"]],
+                         ["qemu", "gfxstream"] + [e["name"] for e in self.libslirp_upstream()])
         (tree / release.MANIFEST).unlink()
         release.write_manifest(tree, {k: v for k, v in data.items() if k != "engine_next"})
         self.assertNotIn("engine_next", release.load(tree / release.MANIFEST))

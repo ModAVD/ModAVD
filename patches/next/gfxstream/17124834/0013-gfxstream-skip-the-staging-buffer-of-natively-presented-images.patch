@@ -1,0 +1,213 @@
+From b271d2b3438245706483f5622894ce1d6ddfdcfe Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:17:48 +0100
+Subject: [PATCH] gfxstream: skip the staging buffer of natively presented
+ images
+
+AndroidNativeBufferInfo::create() allocates, binds and maps a host
+visible staging buffer as large as the image for every Android swapchain
+image. Only the CPU readback branch of
+on_vkQueueSignalReleaseImageANDROID() ever uses it. When the image shares
+its memory with the ColorBuffer, which is the normal case with
+GuestVulkanOnly, nothing reads or writes the buffer, and it stays mapped
+until the image is destroyed. For a 1920x1080 RGBA8 image that is about
+8.5 MiB of host memory per image, multiplied by the number of images of
+every window.
+
+The presentation path is known before the staging buffer is created:
+mUseVulkanNativeImage is set from the ColorBuffer and is only cleared,
+earlier in the same function, when the ColorBuffer memory can not be
+imported. Allocate the staging buffer only when the readback path is
+selected. That path, its synchronization and the destructor, which
+already handles missing staging objects, are unchanged.
+
+Test: two new cases in vk_decoder_global_state_unittest.cpp create a
+      swapchain image through AndroidNativeBufferInfo and count the
+      memory mappings made on the device. Built on Windows with clang-cl
+      outside of Bazel, with a small stand-in for the gmock matchers and
+      for the address space device. The native case fails without this
+      change (1 mapping) and passes with it (0 mappings) on an AMD
+      driver, on lavapipe and on SwiftShader; the readback case passes
+      in both builds. All 48 tests of the file pass on the AMD driver
+      and on lavapipe. On the AMD driver the allocation that goes away
+      is 8896512 bytes for a 1920x1080 image.
+
+The test target also passes with Bazel, and the emulator boots Android
+37 and shows apps with this change. The memory that it saves inside an
+instance was not measured, and only an AMD GPU was used.
+
+Port of the classic gfxstream patch 0110.
+
+Refs ModAVD/ModAVD#821
+Refs ModAVD/ModAVD#404
+---
+ .../vk_android_native_buffer_operations.cpp   |  16 +--
+ .../vk_decoder_global_state_unittest.cpp      | 111 ++++++++++++++++++
+ 2 files changed, 120 insertions(+), 7 deletions(-)
+
+diff --git a/host/vulkan/vk_android_native_buffer_operations.cpp b/host/vulkan/vk_android_native_buffer_operations.cpp
+index a27e011..abfd920 100644
+--- a/host/vulkan/vk_android_native_buffer_operations.cpp
++++ b/host/vulkan/vk_android_native_buffer_operations.cpp
+@@ -367,10 +367,12 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
+         return nullptr;
+     }
+ 
+-    // Allocate a staging memory and set up the staging buffer.
++    // Allocate a staging memory and set up the staging buffer. Only the CPU readback path of
++    // on_vkQueueSignalReleaseImageANDROID() uses it, and mUseVulkanNativeImage is final from here
++    // on, so an image that is presented natively does not need one.
+     // TODO: Make this shared as well if we can get that to
+     // work on Windows with NVIDIA.
+-    {
++    if (!out->mUseVulkanNativeImage) {
+         VkBufferCreateInfo stagingBufferCreateInfo = {
+             VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+             0,
+@@ -443,12 +445,12 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
+             VK_ANB_ERR("VK_ANDROID_native_buffer: could not map staging buffer.");
+             return nullptr;
+         }
+-    }
+ 
+-    debugUtilsHelper.addDebugLabel(out->mStagingBuffer, "ANB_StagingBuffer:%d",
+-                                   out->mColorBufferHandle);
+-    debugUtilsHelper.addDebugLabel(out->mStagingBufferMemory, "ANB_StagingMemory:%d",
+-                                   out->mColorBufferHandle);
++        debugUtilsHelper.addDebugLabel(out->mStagingBuffer, "ANB_StagingBuffer:%d",
++                                       out->mColorBufferHandle);
++        debugUtilsHelper.addDebugLabel(out->mStagingBufferMemory, "ANB_StagingMemory:%d",
++                                       out->mColorBufferHandle);
++    }
+ 
+     out->mQsriWaitFencePool = std::make_unique<AndroidNativeBufferInfo::QsriWaitFencePool>(
+         out->mDeviceDispatch, out->mDevice);
+diff --git a/host/vulkan/vk_decoder_global_state_unittest.cpp b/host/vulkan/vk_decoder_global_state_unittest.cpp
+index 37e1e1f..8ead44d 100644
+--- a/host/vulkan/vk_decoder_global_state_unittest.cpp
++++ b/host/vulkan/vk_decoder_global_state_unittest.cpp
+@@ -38,6 +38,7 @@
+ #include "gfxstream/testing/TestUtils.h"
+ #include "goldfish_vk_marshaling.h"
+ #include "render_thread_info_vk.h"
++#include "vk_android_native_buffer_operations.h"
+ #include "vk_common_operations.h"
+ #include "vk_reconstruction.h"
+ #include "vk_snapshot_handles.h"
+@@ -1843,6 +1844,116 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
+     EXPECT_EQ(VK_IMAGE_USAGE_SAMPLED_BIT | kTransferUsage, sLastCreatedUsage);
+ }
+ 
++class VkDecoderGlobalStateNativeBufferTest : public VkDecoderGlobalStateTest {
++   protected:
++    void createColorBufferAndHookDevice(bool guestVulkanOnly) {
++        mVkEmu->initFeatures({
++            .guestVulkanOnly = guestVulkanOnly,
++            .enableProtectedMemoryEmulation = false,
++        });
++        createInstanceAndDevice();
++        ASSERT_TRUE(mVkEmu->createVkColorBuffer(kWidth, kHeight, GfxstreamFormat::R8G8B8A8_UNORM,
++                                                kColorBufferHandle, /*vulkanOnly=*/true,
++                                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++                                                /*mipLevels=*/1));
++
++        mDeviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
++        ASSERT_NE(mDeviceVk, nullptr);
++        sMapMemoryCalls = 0;
++        sUnmapMemoryCalls = 0;
++        sRealMapMemory = mDeviceVk->vkMapMemory;
++        sRealUnmapMemory = mDeviceVk->vkUnmapMemory;
++        mDeviceVk->vkMapMemory = [](VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
++                                    VkDeviceSize size, VkMemoryMapFlags flags,
++                                    void** ppData) -> VkResult {
++            ++sMapMemoryCalls;
++            return sRealMapMemory(device, memory, offset, size, flags, ppData);
++        };
++        mDeviceVk->vkUnmapMemory = [](VkDevice device, VkDeviceMemory memory) {
++            ++sUnmapMemoryCalls;
++            sRealUnmapMemory(device, memory);
++        };
++    }
++
++    void TearDown() override {
++        if (mDeviceVk != nullptr) {
++            mDeviceVk->vkMapMemory = sRealMapMemory;
++            mDeviceVk->vkUnmapMemory = sRealUnmapMemory;
++            mDeviceVk = nullptr;
++            mVkEmu->teardownVkColorBuffer(kColorBufferHandle);
++        }
++        VkDecoderGlobalStateTest::TearDown();
++    }
++
++    std::unique_ptr<AndroidNativeBufferInfo> createSwapchainImage() {
++        VkPhysicalDeviceMemoryProperties memoryProperties = {};
++        dispatch_VkInstance(Boxed<VkInstance>(mBoxedInstance))
++            ->vkGetPhysicalDeviceMemoryProperties(
++                unbox_VkPhysicalDevice(Boxed<VkPhysicalDevice>(mBoxedPhysDev)), &memoryProperties);
++
++        const uint32_t colorBufferHandle = kColorBufferHandle;
++        const VkNativeBufferANDROID nativeBuffer = {
++            .sType = VK_STRUCTURE_TYPE_NATIVE_BUFFER_ANDROID,
++            .handle = reinterpret_cast<decltype(VkNativeBufferANDROID::handle)>(&colorBufferHandle),
++            .stride = static_cast<int>(kWidth),
++        };
++        const VkImageCreateInfo imageCi = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++            .pNext = &nativeBuffer,
++            .imageType = VK_IMAGE_TYPE_2D,
++            .format = VK_FORMAT_R8G8B8A8_UNORM,
++            .extent = {kWidth, kHeight, 1},
++            .mipLevels = 1,
++            .arrayLayers = 1,
++            .samples = VK_SAMPLE_COUNT_1_BIT,
++            .tiling = VK_IMAGE_TILING_OPTIMAL,
++            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
++            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++        };
++        return AndroidNativeBufferInfo::create(
++            mVkEmu.get(), mDeviceVk, unbox_VkDevice(Boxed<VkDevice>(mBoxedDevice)), mPool, &imageCi,
++            &nativeBuffer, nullptr, &memoryProperties, DebugUtilsHelper::withUtilsDisabled());
++    }
++
++    static constexpr uint32_t kWidth = 64;
++    static constexpr uint32_t kHeight = 64;
++    static constexpr uint32_t kColorBufferHandle = 1;
++
++    static inline PFN_vkMapMemory sRealMapMemory = nullptr;
++    static inline PFN_vkUnmapMemory sRealUnmapMemory = nullptr;
++    static inline int sMapMemoryCalls = 0;
++    static inline int sUnmapMemoryCalls = 0;
++
++    VulkanDispatch* mDeviceVk = nullptr;
++};
++
++TEST_F(VkDecoderGlobalStateNativeBufferTest, NativePresentationDoesNotKeepStagingMemory) {
++    ASSERT_NO_FATAL_FAILURE(createColorBufferAndHookDevice(/*guestVulkanOnly=*/true));
++
++    std::unique_ptr<AndroidNativeBufferInfo> image = createSwapchainImage();
++    ASSERT_NE(image, nullptr);
++    if (!image->isUsingNativeImage()) {
++        GTEST_SKIP() << "Host driver can not import the ColorBuffer memory.";
++    }
++    EXPECT_EQ(0, sMapMemoryCalls);
++
++    image.reset();
++    EXPECT_EQ(0, sUnmapMemoryCalls);
++}
++
++TEST_F(VkDecoderGlobalStateNativeBufferTest, CpuReadbackPresentationKeepsStagingMemory) {
++    ASSERT_NO_FATAL_FAILURE(createColorBufferAndHookDevice(/*guestVulkanOnly=*/false));
++
++    std::unique_ptr<AndroidNativeBufferInfo> image = createSwapchainImage();
++    ASSERT_NE(image, nullptr);
++    ASSERT_FALSE(image->isUsingNativeImage());
++    EXPECT_EQ(1, sMapMemoryCalls);
++
++    image.reset();
++    EXPECT_EQ(1, sUnmapMemoryCalls);
++}
++
+ class VkDecoderGlobalStateSyncFdFenceTest : public VkDecoderGlobalStateTest {
+    protected:
+     static constexpr uint64_t kWaitTimeoutNs = 1000ULL * 1000ULL * 1000ULL;

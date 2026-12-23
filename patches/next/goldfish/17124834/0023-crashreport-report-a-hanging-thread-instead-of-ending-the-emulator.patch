@@ -1,0 +1,1326 @@
+From 26fb33f45d4445b9b66d93aa50ecdc4c64459eee Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:29:05 +0100
+Subject: [PATCH] crashreport: report a hanging thread instead of ending the
+ emulator
+
+When the whole host stalls for half a minute (disk or memory pressure,
+an antivirus scan), the main loop and the vCPUs answer no heartbeat
+although nothing is deadlocked. After two unanswered 15 s checks the hang
+detector called CrashReporter::Die(), which is like pulling the plug on
+Android: everything the guest had not written back yet was lost, and
+files a game had just written could end up empty.
+
+Report the hang and keep going instead:
+- HangDetector::Create() takes OnHang. With kKeepWatching the callback is
+  called once per hang. While it lasts, a warning is logged and an
+  optional second callback is called at most once a minute
+  (Timing::still_hanging_log_interval). Another warning says when the
+  thread responds again, and then the checks start over. kStop, the
+  default of Create(), is the behaviour so far. Predicates work the same
+  way, so a stalled snapshot does not end the emulator either.
+- The two errors "detected a hanging thread '...'. No response for ..."
+  are unchanged because tools look for them; the new warnings do not
+  match them. A sleep of the host is still ignored.
+- CrashReporter::DumpWithoutCrash() has the crash handler write a
+  minidump of the running process, at most one per process: every further
+  one would push an older dump out of the database sooner. It runs on a
+  detached thread because the handler suspends the process meanwhile. The
+  message goes into the annotations with that dump only. CrashSystem
+  provides the function that takes the dump once the handler runs, so
+  nothing happens without one.
+- CrashReporter::DieIfExitIsStuck() ends the process if a thread still
+  does not respond one to two minutes into the exit. Several steps of the
+  exit wait for the global event loop without a limit, and the detector
+  used to be what ended an exit that got stuck there. The time counts from
+  the exit, not from the beginning of the hang: the disks may not be
+  flushed and closed yet, so a slow exit must be able to finish.
+- GetCrashingHangDetector() uses all of this.
+
+ANDROID_EMU_HANG_CRASH=1 restores the old behaviour, and
+ANDROID_EMU_HANG_DUMP=0 only logs, unless the exit is stuck. The launcher
+passes both on to QEMU, which gets a fixed list of variables.
+
+While the guest runs, a thread that really is deadlocked no longer ends
+the emulator by itself: it stays until it is stopped.
+
+Test: with Bazel on Windows hang_detector_test (24, 7 of them new),
+crash_reporter_test (8, 3 of them new), crash_system_test and
+plugin_init_test pass. crash_dump_test is skipped on Windows by
+upstream.
+
+In the emulator (Windows 11 host with an AMD CPU, Android 37 guest with
+4 vCPUs) the thread of the main loop was suspended for 45 s. Before, the
+emulator ended itself after 33 s; now it writes one minidump and goes
+on, and Android answers as soon as the thread runs again. The thread of
+the global event loop was suspended while Android powered off: held for
+50 s, the exit completes 0.6 s after it is released (before, the process
+was ended after 40 s); held for longer, the process ends after 100 s.
+
+Not tried on macOS or Linux.
+
+Refs ModAVD/ModAVD#821
+Refs ModAVD/ModAVD#352
+---
+ emulator/crashreport/AGENTS.md                |   8 +-
+ emulator/crashreport/ARCHITECTURE.md          |   4 +-
+ emulator/crashreport/BUILD.bazel              |  13 +-
+ emulator/crashreport/crash_reporter.cc        |  96 +++++-
+ emulator/crashreport/crash_reporter_test.cc   |  62 ++++
+ emulator/crashreport/crash_system.cc          |   4 +
+ .../crashreport/docs/hang_detection_flow.md   |  11 +-
+ emulator/crashreport/hang_detector.cc         | 149 +++++++--
+ emulator/crashreport/hang_detector_test.cc    | 292 ++++++++++++++++++
+ .../android/crashreport/crash_annotations.h   |   1 -
+ .../android/crashreport/crash_reporter.h      |  72 +++++
+ .../android/crashreport/hang_detector.h       |  26 +-
+ emulator/launcher/launch_qemu/plugin_init.cc  |   3 +
+ .../launcher/launch_qemu/plugin_init_test.cc  |   6 +
+ 14 files changed, 704 insertions(+), 43 deletions(-)
+
+diff --git a/emulator/crashreport/AGENTS.md b/emulator/crashreport/AGENTS.md
+index 316db43..59914c6 100644
+--- a/emulator/crashreport/AGENTS.md
++++ b/emulator/crashreport/AGENTS.md
+@@ -9,8 +9,8 @@
+ | Component | Bazel Target | Files | Responsibility |
+ | :--- | :--- | :--- | :--- |
+ | `CrashSystem` | `//emulator/crashreport:crash_system` | [crash_system.h](include/android/crashreport/crash_system.h), [crash_system.cc](crash_system.cc) | `CrashSystem::Get().Initialize(const Config&)` starts the out-of-process `crashpad_handler` (`config.handler_path`, with `--no-rate-limit --no-periodic-tasks` and no upload URL), validates that `config.database_directory` already exists as a directory via `CheckDatabaseDirectory()` (host entrypoints resolve it via `ResolveDatabaseDirectory(tmp_directory)` and create it beforehand via `android::base::file::EnsurePrivateDir()`, or `/tmp/crash-report.db` under `bazel run //emulator/launcher` and the crashreport tools), attaches `config.process_type` and `config.session_id`, and calls `SetUploadConsent(*config.upload_consent)` when set (`upload_consent`: `always` \| `ask` \| `never` plus `AEMU_UPLOAD_CONSENT` for child processes; launcher currently maps `always`/`never` until undecided Studio consent maps to `ask`). Child processes (QEMU, `:crash-me`) build `Config::FromEnv(process_type)` (`absl::StatusOr<Config>`) from `kCrashpadHandlerEnvVar` (`AEMU_CRASHPAD_HANDLER`), required `kCrashDatabaseEnvVar` (`ANDROID_EMU_CRASH_REPORTING_DATABASE`), `kMetricsSessionIdEnvVar` (`AEMU_METRICS_SESSION_ID`), and `kUploadConsentEnvVar` (`AEMU_UPLOAD_CONSENT`, warning if non-empty and unrecognized). Reporting is on by default and `ANDROID_EMU_ENABLE_CRASH_REPORTING=0` (`kEnableCrashReportingEnvVar`) disables it. `Initialize()` returns an `absl::Status` for the caller to log, because Crashpad's own mini_chromium logging is dropped on Windows. `GetReportsBySession()` inspects local minidump reports before `UploadEntries(Consent, retain_session_ids)`, which deletes already-uploaded completed reports, settles ineligible (`!IsUploadEligible`: missing, unknown, or `never`) and unreadable pending reports via `SkipReportUpload`, uploads allowlisted (`always` \| `ask`) pending reports under `Consent::ALWAYS`, retains `retain_session_ids`, and prunes local reports older than ~7–8 days (`AgePruneCondition` UTC day boundary) or exceeding 64 MiB (`DatabaseSizePruneCondition`). Reports only leave the machine through `ProcessPendingReport()` (PII scrubbing + fail-closed `IsUploadEligible` allowlist), and `crashreport --upload` leaves the database's uploads-enabled setting off. |
+-| `CrashReporter` | `//emulator/crashreport:crash_reporter`, `//emulator/crashreport:crash_annotations`, `//emulator/crashreport:log_sanitizer` | [crash_reporter.h](include/android/crashreport/crash_reporter.h), [crash_reporter.cc](crash_reporter.cc), [crash_annotations.h](include/android/crashreport/crash_annotations.h), [crash_annotations.cc](crash_annotations.cc), [log_sanitizer.h](include/android/crashreport/log_sanitizer.h), [log_sanitizer.cc](log_sanitizer.cc) | `CrashReporter::Get()`: thread-safe `SetAnnotation(std::string_view name, std::string_view value)` (≤ 16384 bytes; updates in place or clears retired buckets without freeing registered `Annotation` nodes), `GetAttachedData(std::string_view)`, `AddMessage(std::string_view)` (8 KB `internal-msg` annotation), `Die(std::string_view)` (forces a dump). `crash_annotations` provides shared `kAnnotation*` key constants, `kCrash*EnvVar` constants, `SessionCrashAnnotations` (`AttachToCrashReporter`, `InsertIntoEnv`, `FromEnv`), and shared Vulkan ICD / snapshot Crashpad annotation formatters; `log_sanitizer` scrubs PII/paths from free-text logs (`SanitizeLogMessageForCrashAnnotation`) and `argv` arrays (`SanitizeCommandLineForCrashAnnotation`). `CrashReporter::GetCrashingHangDetector()` returns the process-wide `HangDetector`, whose callback calls `Die()`. |
+-| `HangDetector` | `//emulator/crashreport:hang_detector` | [hang_detector.h](include/android/crashreport/hang_detector.h), [hang_detector.cc](hang_detector.cc) | `AddWatchedLooper(std::string loop_name, ::goldfish::async::EventLoop& event_loop, absl::Duration task_timeout, ActivePredicate is_active)` / `RemoveWatchedLooper(::goldfish::async::EventLoop& event_loop)`. Posts heartbeats to each watched loop and fires after two missed checks. The target is package-private: from other packages depend on `//emulator/crashreport:crash_reporter` and use `GetCrashingHangDetector()`. |
++| `CrashReporter` | `//emulator/crashreport:crash_reporter`, `//emulator/crashreport:crash_annotations`, `//emulator/crashreport:log_sanitizer` | [crash_reporter.h](include/android/crashreport/crash_reporter.h), [crash_reporter.cc](crash_reporter.cc), [crash_annotations.h](include/android/crashreport/crash_annotations.h), [crash_annotations.cc](crash_annotations.cc), [log_sanitizer.h](include/android/crashreport/log_sanitizer.h), [log_sanitizer.cc](log_sanitizer.cc) | `CrashReporter::Get()`: thread-safe `SetAnnotation(std::string_view name, std::string_view value)` (≤ 16384 bytes; updates in place or clears retired buckets without freeing registered `Annotation` nodes), `GetAttachedData(std::string_view)`, `AddMessage(std::string_view)` (8 KB `internal-msg` annotation), `Die(std::string_view)` (forces a dump). `crash_annotations` provides shared `kAnnotation*` key constants, `kCrash*EnvVar` constants, `SessionCrashAnnotations` (`AttachToCrashReporter`, `InsertIntoEnv`, `FromEnv`), and shared Vulkan ICD / snapshot Crashpad annotation formatters; `log_sanitizer` scrubs PII/paths from free-text logs (`SanitizeLogMessageForCrashAnnotation`) and `argv` arrays (`SanitizeCommandLineForCrashAnnotation`). `DumpWithoutCrash(std::string_view)` takes one dump per process without ending it, on a detached thread and only once `CrashSystem::Initialize()` has set `SetLiveDumpFunction()`. `CrashReporter::GetCrashingHangDetector()` returns the process-wide `HangDetector`, whose callback calls `DumpWithoutCrash()` and which keeps watching, except that `DieIfExitIsStuck()` ends an exit (`exit_started`) in which a thread does not respond for one to two minutes; with `ANDROID_EMU_HANG_CRASH=1` it calls `Die()`, with `ANDROID_EMU_HANG_DUMP=0` it only logs unless the exit is stuck. |
++| `HangDetector` | `//emulator/crashreport:hang_detector` | [hang_detector.h](include/android/crashreport/hang_detector.h), [hang_detector.cc](hang_detector.cc) | `AddWatchedLooper(std::string loop_name, ::goldfish::async::EventLoop& event_loop, absl::Duration task_timeout, ActivePredicate is_active)` / `RemoveWatchedLooper(::goldfish::async::EventLoop& event_loop)`. Posts heartbeats to each watched loop and fires after two missed checks. With `OnHang::kKeepWatching` it fires once per hang, warns and calls the optional second callback at most once per `Timing::still_hanging_log_interval` while the hang lasts, warns once when it is over, then starts over. The target is package-private: from other packages depend on `//emulator/crashreport:crash_reporter` and use `GetCrashingHangDetector()`. |
+ | Breadcrumbs & annotations | `//emulator/crashreport:breadcrumb`, `//emulator/crashreport:breadcrumb_proto`, `//emulator/crashreport:binary_annotation`, `//emulator/crashreport:looper_registrations`, `//emulator/crashreport:thread` | [breadcrumb.h](include/android/crashreport/breadcrumb.h), [breadcrumb_proto.h](include/android/crashreport/breadcrumb_proto.h) | Ring-buffer breadcrumbs (`CRUMB(x)`, `TCRUMB()`; the oldest data is overwritten) and `BinaryAnnotation<MaxSize>`, a raw inline buffer (`Data()`) that is always captured in full; the proto breadcrumb logs write a `RawCircularLog` into a 16 KB one. `UpdatableStringAnnotation` (`:simple_string_annotation`) is private to `//emulator/crashreport:crash_reporter`. |
+ | `crashreport` CLI | `//emulator/crashreport:crashreport`, `//emulator/crashreport/tool:crashreport`, `//emulator/crashreport/tool:bazel_crashreport` | [crashreport.cc](tool/crashreport.cc), [bazel_crashreport.py](tool/bazel_crashreport.py) | Inspects local Crashpad databases, extracts breadcrumbs and annotations, and symbolizes stack traces. |
+ 
+@@ -18,7 +18,7 @@
+ 
+ ## 2. Lifetime & Concurrency Rules
+ 
+-1. **Unregister a watched loop before it stops.** Remove every loop added with `GetCrashingHangDetector().AddWatchedLooper(...)` via `RemoveWatchedLooper(loop)` before the loop stops or is destroyed. The detector keeps an `EventLoop&` and a timer on it, so a destroyed loop is a use-after-free, and a stopped loop never answers its heartbeat, so the detector calls `Die()`. `AvdExtendedUniverse` adds the `QemuEventLoop` and each `goldfish::avd::VCpuEventLoop` (watched as `"QemuCpuLoop:<i>"`) in `Initialize()` and removes them in `~AvdExtendedUniverse()` before `WaitUntilEventLoopsIdle()` / `ShutdownQemuLoop()` ([avd_extended_universe.cc](../plugin/avd/avd_extended_universe.cc)).
++1. **Unregister a watched loop before it stops.** Remove every loop added with `GetCrashingHangDetector().AddWatchedLooper(...)` via `RemoveWatchedLooper(loop)` before the loop stops or is destroyed. The detector keeps an `EventLoop&` and a timer on it, so a destroyed loop is a use-after-free, and a stopped loop never answers its heartbeat, so the detector reports a hang. `AvdExtendedUniverse` adds the `QemuEventLoop` and each `goldfish::avd::VCpuEventLoop` (watched as `"QemuCpuLoop:<i>"`) in `Initialize()` and removes them in `~AvdExtendedUniverse()` before `WaitUntilEventLoopsIdle()` / `ShutdownQemuLoop()` ([avd_extended_universe.cc](../plugin/avd/avd_extended_universe.cc)).
+ 2. **`is_active` predicates** (`HangDetector::ActivePredicate`, a `std::function<bool()>`; null means always active) run on the detector's worker thread and once on the caller's thread inside `AddWatchedLooper()`, always under the detector's mutexes. They must not take the BQL, block on the watched loop, or call back into the `HangDetector`; `VmOperations::IsRunning()` is safe.
+ 3. **Windows include order:** Crashpad's compat `getopt.h` / `sys/types.h` shadow AEMU's. `:crash_reporter` and `:crash_system` isolate `@crashpad//*` in `implementation_deps`, so downstream consumers do not need workarounds; targets that depend directly on `:breadcrumb`, `:binary_annotation`, or `@crashpad//*` headers must put `select({"@platforms//os:windows": ["@aemu//windows:compat-hdrs"], "//conditions:default": []})` before those entries in `deps`, marked `# buildifier: leave-alone` (see `//emulator/libs/async:async_api` in `emulator/libs/async/BUILD.bazel`).
+ 
+@@ -26,7 +26,7 @@
+ 
+ ## 3. Testing
+ 
+-- **Hang detection:** use `ThreadedEventLoop::Create(LibuvEventLoop::Create())` and a private detector from `HangDetector::Create(callback, HangDetector::Timing{...}, simulated_clock)`, advancing time with `absl::SimulatedClock::AdvanceTime()` (see [hang_detector_test.cc](hang_detector_test.cc)). Never use `CrashReporter::GetCrashingHangDetector()` in tests: its callback calls `Die()`.
++- **Hang detection:** use `ThreadedEventLoop::Create(LibuvEventLoop::Create())` and a private detector from `HangDetector::Create(callback, HangDetector::Timing{...}, simulated_clock)`, advancing time with `absl::SimulatedClock::AdvanceTime()` (see [hang_detector_test.cc](hang_detector_test.cc)). Never use `CrashReporter::GetCrashingHangDetector()` in tests: it is process-wide, runs on the real clock, and may call `Die()`.
+ - **Minidumps:** [crash_dump_test.cc](crash_dump_test.cc) (`//emulator/crashreport:crash_dump_test`) runs `:crash-me` with `AEMU_CRASHPAD_HANDLER` set and `ANDROID_EMU_CRASH_REPORTING_DATABASE` pointing at a temporary directory, and asserts that a new report appears with expected `session_id`, `process_type`, and replaced annotations (Bazel only; skipped on Windows). Database directory preparation, breadcrumb, and annotation coverage live in `:crash_system_test`, `:breadcrumb_proto_test`, `:binary_annotation_test`, `:annotation_buffer_test`, `:crash_reporter_test`, and `:crash_annotations_test`.
+ 
+ ```bash
+diff --git a/emulator/crashreport/ARCHITECTURE.md b/emulator/crashreport/ARCHITECTURE.md
+index 66aef4b..a0cc837 100644
+--- a/emulator/crashreport/ARCHITECTURE.md
++++ b/emulator/crashreport/ARCHITECTURE.md
+@@ -9,7 +9,7 @@
+ | Class / Interface | Bazel Target | Header Path | Description |
+ | :--- | :--- | :--- | :--- |
+ | `CrashSystem` | `:crash_system` | `include/android/crashreport/crash_system.h` | Initializes out-of-process Crashpad reporting (`Initialize(const Config&)` / `Config::FromEnv`), inspects local reports (`GetReportsBySession`), and manages consent-gated report uploads (`UploadEntries`). |
+-| `CrashReporter` | `:crash_reporter` | `include/android/crashreport/crash_reporter.h` | Singleton for adding or updating annotations (`SetAnnotation`, `AddMessage`) or triggering a crash (`Die`). |
++| `CrashReporter` | `:crash_reporter` | `include/android/crashreport/crash_reporter.h` | Singleton for adding or updating annotations (`SetAnnotation`, `AddMessage`) or triggering a crash (`Die`) or a dump of the running process (`DumpWithoutCrash`). |
+ | `BreadcrumbTracker` | `:breadcrumb` | `include/android/crashreport/breadcrumb.h` | Tracker for leaving "breadcrumbs" in circular buffers within crash reports. |
+ | `HangDetector` | `:hang_detector` | `include/android/crashreport/hang_detector.h` | Service to monitor event loops for hangs. |
+ 
+@@ -17,7 +17,7 @@
+ * **Crashpad Integration:** Starts an out-of-process `crashpad_handler` to monitor the emulator. If the emulator crashes, the handler saves a minidump to a local database.
+ * **Annotations:** `CrashReporter::SetAnnotation` allows attaching and updating key-value pairs (e.g., version, GPU driver, lifecycle phase) in the crash dump.
+ * **Hang Detection:**
+-    *   **Looper Watcher:** Registers `goldfish::async::EventLoop` instances. It posts heartbeat tasks to the loop; if they don't complete within a timeout, it triggers a "hang" crash.
++    *   **Looper Watcher:** Registers `goldfish::async::EventLoop` instances. It posts heartbeat tasks to the loop; if they don't complete within a timeout, it logs the hang, keeps one minidump per process and goes on watching; only an exit that stays stuck is ended (`ANDROID_EMU_HANG_CRASH=1`: it triggers a "hang" crash).
+     *   **Predicates:** Allows registering custom lambda functions that return true if a specific subsystem is stuck.
+ * **Consent:** Logic to handle user consent before uploading dumps to Google's crash servers.
+ 
+diff --git a/emulator/crashreport/BUILD.bazel b/emulator/crashreport/BUILD.bazel
+index 515190f..3446a2a 100644
+--- a/emulator/crashreport/BUILD.bazel
++++ b/emulator/crashreport/BUILD.bazel
+@@ -74,7 +74,11 @@ cc_test(
+         "//emulator/libs/async:threaded_event_loop",
+         "//emulator/libs/system:test-headers",
+         "//emulator/libs/test:googletest_main",
++        "@abseil-cpp//absl/base:log_severity",
+         "@abseil-cpp//absl/cleanup",
++        "@abseil-cpp//absl/log:log_entry",
++        "@abseil-cpp//absl/log:log_sink",
++        "@abseil-cpp//absl/log:log_sink_registry",
+         "@abseil-cpp//absl/status",
+         "@abseil-cpp//absl/status:status_matchers",
+         "@abseil-cpp//absl/strings",
+@@ -230,6 +234,9 @@ cc_library(
+     visibility = ["//visibility:public"],
+     deps = [
+         ":hang_detector",
++        "@abseil-cpp//absl/base:core_headers",
++        "@abseil-cpp//absl/synchronization",
++        "@abseil-cpp//absl/time",
+     ],
+     # buildifier: leave-alone
+     implementation_deps = select({
+@@ -239,12 +246,12 @@ cc_library(
+         ":annotation_streambuf",
+         ":crash_reporter_testing",
+         ":simple_string_annotation",
+-        "@abseil-cpp//absl/base:core_headers",
++        "//emulator/libs/system",
+         "@abseil-cpp//absl/base:no_destructor",
+         "@abseil-cpp//absl/container:flat_hash_map",
+         "@abseil-cpp//absl/log",
+         "@abseil-cpp//absl/strings",
+-        "@abseil-cpp//absl/synchronization",
++        "@abseil-cpp//absl/time:clock_interface",
+         "@crashpad//client",
+     ],
+ )
+@@ -470,6 +477,8 @@ cc_test(
+         ":crash_reporter_testing",
+         "//emulator/libs/test:googletest_main",
+         "@abseil-cpp//absl/strings",
++        "@abseil-cpp//absl/synchronization",
++        "@abseil-cpp//absl/time",
+         "@crashpad//client",
+     ],
+ )
+diff --git a/emulator/crashreport/crash_reporter.cc b/emulator/crashreport/crash_reporter.cc
+index 5e9dfe0..2322976 100644
+--- a/emulator/crashreport/crash_reporter.cc
++++ b/emulator/crashreport/crash_reporter.cc
+@@ -16,7 +16,9 @@
+ #include <algorithm>
+ #include <bit>
+ #include <cstddef>
++#include <cstdint>
+ #include <cstdlib>
++#include <functional>
+ #include <memory>
+ #include <optional>
+ #include <ostream>
+@@ -30,14 +32,19 @@
+ #include "absl/container/flat_hash_map.h"
+ #include "absl/log/log.h"
+ #include "absl/synchronization/mutex.h"
++#include "absl/time/clock_interface.h"
+ 
++#include "android/base/system.h"
+ #include "annotation_streambuf.h"
+ #include "crash_reporter_testing.h"
+ #include "simple_string_annotation.h"
+ 
+ #ifdef _WIN32
+ #include <io.h>
++#include <process.h>
+ #else
++#include <pthread.h>
++
+ #include <csignal>
+ #endif
+ 
+@@ -76,6 +83,31 @@ void EnableSignalTermination() {
+ #endif
+ }
+ 
++// Runs |work| on a detached thread. Returns false if the thread cannot be started, where
++// std::thread would end the process (there are no exceptions in this build).
++bool RunOnDetachedThread(std::function<void()> work) {
++    using Work = std::function<void()>;
++    auto arg = std::make_unique<Work>(std::move(work));
++#ifdef _WIN32
++    const auto run = [](void* ptr) { (*std::unique_ptr<Work>(static_cast<Work*>(ptr)))(); };
++    if (_beginthread(run, 0, arg.get()) == static_cast<uintptr_t>(-1)) {
++        return false;
++    }
++#else
++    const auto run = [](void* ptr) -> void* {
++        (*std::unique_ptr<Work>(static_cast<Work*>(ptr)))();
++        return nullptr;
++    };
++    pthread_t thread;
++    if (pthread_create(&thread, nullptr, run, arg.get()) != 0) {
++        return false;
++    }
++    pthread_detach(thread);
++#endif
++    (void)arg.release();  // Deleted by the thread.
++    return true;
++}
++
+ }  // namespace
+ 
+ class CrashReporterImpl : public CrashReporter {
+@@ -109,6 +141,29 @@ class CrashReporterImpl : public CrashReporter {
+         annotation_log_ << message;
+     }
+ 
++    void SetLiveDumpFunction(LiveDumpFunction live_dump) override {
++        absl::MutexLock lock(mutex_);
++        live_dump_ = std::move(live_dump);
++    }
++
++    bool DumpWithoutCrash(std::string_view message) override {
++        absl::MutexLock lock(mutex_);
++        if (!live_dump_ || live_dump_started_) {
++            return false;
++        }
++        live_dump_started_ =
++                RunOnDetachedThread([this, message = std::string(message), live_dump = live_dump_] {
++                    AddMessage(message);
++                    LOG(WARNING) << "Writing a minidump of the emulator without ending it.";
++                    live_dump();
++                    // It also returns when the crash handler could not be reached.
++                    LOG(WARNING) << "Finished the request for a minidump of the emulator.";
++                });
++        LOG_IF(WARNING, !live_dump_started_)
++                << "Could not start a thread to write a minidump of the emulator.";
++        return live_dump_started_;
++    }
++
+     void SetAnnotation(std::string_view name, std::string_view value) override {
+         absl::MutexLock lock(mutex_);
+ 
+@@ -178,6 +233,8 @@ class CrashReporterImpl : public CrashReporter {
+             ABSL_GUARDED_BY(mutex_);
+     DefaultAnnotationStreambuf annotation_buf_ ABSL_GUARDED_BY(mutex_){"internal-msg"};
+     std::ostream annotation_log_ ABSL_GUARDED_BY(mutex_){&annotation_buf_};
++    LiveDumpFunction live_dump_ ABSL_GUARDED_BY(mutex_);
++    bool live_dump_started_ ABSL_GUARDED_BY(mutex_) = false;
+ };
+ 
+ CrashReporter& CrashReporter::Get() {
+@@ -193,10 +250,43 @@ CrashReporter& CreateLeakedCrashReporterForTesting(size_t max_annotation_nodes)
+     return *leaked_instances->back();
+ }
+ 
++void CrashReporter::DieIfExitIsStuck(std::string_view message, absl::Time now) {
++    if (GetAttachedData(kAnnotationExitStarted) != "true") {
++        return;
++    }
++    {
++        const absl::MutexLock lock(exit_mutex_);
++        stuck_exit_start_ = std::min(stuck_exit_start_, now);
++        if (now - stuck_exit_start_ < kStuckExitTime) {
++            return;
++        }
++    }
++    LOG(ERROR) << "The exit of the emulator is stuck, ending the process: " << message;
++    Die(message);
++}
++
+ HangDetector& CrashReporter::GetCrashingHangDetector() {
+-    static std::unique_ptr<HangDetector> hang_detector = HangDetector::Create(
+-            [](std::string_view message) { CrashReporter::Get().Die(message); },
+-            HangDetector::DefaultTiming());
++    static std::unique_ptr<HangDetector> hang_detector = [] {
++        const auto* system = android::base::System::Get();
++        if (system->EnvGet("ANDROID_EMU_HANG_CRASH") == "1") {
++            LOG(WARNING) << "ANDROID_EMU_HANG_CRASH=1: a hanging thread ends the emulator.";
++            return HangDetector::Create(
++                    [](std::string_view message) { CrashReporter::Get().Die(message); },
++                    HangDetector::DefaultTiming());
++        }
++        const bool dump = system->EnvGet("ANDROID_EMU_HANG_DUMP") != "0";
++        LOG_IF(WARNING, !dump) << "ANDROID_EMU_HANG_DUMP=0: no minidump for a hanging thread.";
++        return HangDetector::Create(
++                [dump](std::string_view message) {
++                    CrashReporter::Get().DieIfExitIsStuck(message);
++                    if (dump) {
++                        CrashReporter::Get().DumpWithoutCrash(message);
++                    }
++                },
++                HangDetector::DefaultTiming(), absl::Clock::GetRealClock(),
++                HangDetector::OnHang::kKeepWatching,
++                [](std::string_view message) { CrashReporter::Get().DieIfExitIsStuck(message); });
++    }();
+     return *hang_detector;
+ }
+ 
+diff --git a/emulator/crashreport/crash_reporter_test.cc b/emulator/crashreport/crash_reporter_test.cc
+index 9864eb9..630a446 100644
+--- a/emulator/crashreport/crash_reporter_test.cc
++++ b/emulator/crashreport/crash_reporter_test.cc
+@@ -24,6 +24,8 @@
+ #include <vector>
+ 
+ #include "absl/strings/str_cat.h"
++#include "absl/synchronization/notification.h"
++#include "absl/time/time.h"
+ #include "gmock/gmock.h"
+ 
+ #include "client/annotation.h"
+@@ -33,8 +35,11 @@
+ namespace android::crashreport {
+ namespace {
+ 
++using ::testing::Contains;
+ using ::testing::ElementsAre;
++using ::testing::HasSubstr;
+ using ::testing::IsEmpty;
++using ::testing::Not;
+ 
+ std::vector<std::string> GetActiveStringAnnotations(std::string_view target_name) {
+     std::vector<std::string> result;
+@@ -225,5 +230,62 @@ TEST(CrashReporterTest, CapsAnnotationListNodesWithoutDroppingEarlierKeys) {
+                 ElementsAre("launcher"));
+ }
+ 
++TEST(CrashReporterTest, DumpWithoutCrashNeedsARunningCrashHandler) {
++    constexpr std::string_view kMessage = "[hang without a crash handler]";
++    auto& reporter = CreateLeakedCrashReporterForTesting(/*max_annotation_nodes=*/4);
++
++    EXPECT_FALSE(reporter.DumpWithoutCrash(kMessage));
++    // Nothing is recorded without a dump.
++    EXPECT_THAT(GetActiveStringAnnotations("internal-msg"),
++                Not(Contains(HasSubstr(std::string(kMessage)))));
++}
++
++TEST(CrashReporterDeathTest, DiesOfAHangOnlyWhenTheExitIsStuck) {
++    GTEST_FLAG_SET(death_test_style, "threadsafe");
++    auto& reporter = CreateLeakedCrashReporterForTesting(/*max_annotation_nodes=*/4);
++    const absl::Time start = absl::FromUnixSeconds(1000);
++
++    reporter.DieIfExitIsStuck("[no annotation yet]", start);
++    reporter.SetAnnotation(kAnnotationExitStarted, "false");
++    reporter.DieIfExitIsStuck("[the guest runs]", start + absl::Hours(1));
++    // However long the thread has been hanging, the exit gets its time from here.
++    reporter.SetAnnotation(kAnnotationExitStarted, "true");
++    const absl::Time exit_start = start + absl::Hours(2);
++    reporter.DieIfExitIsStuck("[slow exit]", exit_start);
++    reporter.DieIfExitIsStuck("[slow exit, another thread]", exit_start + absl::Seconds(5));
++    reporter.DieIfExitIsStuck("[slow exit]", exit_start + absl::Seconds(49));
++    EXPECT_DEATH(reporter.DieIfExitIsStuck("[stuck exit]", exit_start + absl::Minutes(1)),
++                 "exit of the emulator is stuck");
++}
++
++TEST(CrashReporterTest, DumpWithoutCrashRunsOncePerProcessWithoutBlockingTheCaller) {
++    constexpr std::string_view kFirst = "[first hang]";
++    constexpr std::string_view kSecond = "[second hang]";
++    auto& reporter = CreateLeakedCrashReporterForTesting(/*max_annotation_nodes=*/4);
++
++    std::atomic<int> dumps{0};
++    std::vector<std::string> messages_at_dump;
++    absl::Notification finish_dump;
++    absl::Notification dump_finished;
++    reporter.SetLiveDumpFunction([&] {
++        ++dumps;
++        messages_at_dump = GetActiveStringAnnotations("internal-msg");
++        finish_dump.WaitForNotification();
++        dump_finished.Notify();
++    });
++
++    // Returns although the crash handler has not finished.
++    EXPECT_TRUE(reporter.DumpWithoutCrash(kFirst));
++    EXPECT_FALSE(reporter.DumpWithoutCrash(kSecond));
++    finish_dump.Notify();
++    ASSERT_TRUE(dump_finished.WaitForNotificationWithTimeout(absl::Seconds(60)));
++    EXPECT_FALSE(reporter.DumpWithoutCrash(kSecond));
++
++    EXPECT_EQ(dumps.load(), 1);
++    EXPECT_THAT(messages_at_dump, Contains(HasSubstr(std::string(kFirst))));
++    EXPECT_THAT(GetActiveStringAnnotations("internal-msg"),
++                Not(Contains(HasSubstr(std::string(kSecond)))));
++}
++
+ }  // namespace
+ }  // namespace android::crashreport
+diff --git a/emulator/crashreport/crash_system.cc b/emulator/crashreport/crash_system.cc
+index 82420d5..1ca1795 100644
+--- a/emulator/crashreport/crash_system.cc
++++ b/emulator/crashreport/crash_system.cc
+@@ -33,6 +33,7 @@
+ #include "client/crashpad_info.h"
+ #include "client/prune_crash_reports.h"
+ #include "client/settings.h"
++#include "client/simulate_crash.h"
+ #include "handler/minidump_to_upload_parameters.h"
+ #include "snapshot/minidump/process_snapshot_minidump.h"
+ #include "util/file/file_reader.h"
+@@ -267,6 +268,9 @@ class CrashSystemImpl : public CrashSystem {
+             database_->GetSettings()->SetUploadsEnabled(false);
+         }
+ 
++        // The handler runs, so it can also dump this process while it carries on.
++        CrashReporter::Get().SetLiveDumpFunction([] { CRASHPAD_SIMULATE_CRASH(); });
++
+         VLOG(1) << "Using database: " << database_path_.string();
+         return absl::OkStatus();
+     }
+diff --git a/emulator/crashreport/docs/hang_detection_flow.md b/emulator/crashreport/docs/hang_detection_flow.md
+index 655c559..885437c 100644
+--- a/emulator/crashreport/docs/hang_detection_flow.md
++++ b/emulator/crashreport/docs/hang_detection_flow.md
+@@ -20,10 +20,11 @@ sequenceDiagram
+         Note over Hang: Sleep 5s...
+ 
+         Hang->>Hang: Check Timestamp
+-        alt Timestamp is old (> 15s)
+-            Hang->>App: Callback(message)
+-            Hang->>Crash: Generate Crash Dump (Minidump)
+-            Hang->>Hang: die() (Terminates Process)
++        alt Timestamp is old (> 15s), twice in a row
++            Hang->>App: Callback(message), once per hang
++            App->>Crash: DumpWithoutCrash(), once per process
++            Note over Hang: Keep watching: warn once a minute while it lasts,<br/>and once when the loop responds again
++            Hang->>App: With the callback and each of these warnings: DieIfExitIsStuck()
+         end
+     end
+ ```
+@@ -34,3 +35,5 @@ sequenceDiagram
+ *   **Thresholds:**
+     *   `hangLoopIterationTimeout`: Frequency of the check.
+     *   `task_timeout`: Grace period before a looper is declared "hung".
++    *   `still_hanging_log_interval`: Shortest time between two warnings that a reported hang goes on (default 1 minute). During the exit, the report of the hang or the first of these warnings starts the clock, and the next warning ends an exit that is still stuck.
++*   **Environment:** `CrashReporter::GetCrashingHangDetector()` reads `ANDROID_EMU_HANG_CRASH=1` (call `Die()` instead of keeping the process running) and `ANDROID_EMU_HANG_DUMP=0` (log only, no minidump, unless the exit is stuck). The launcher passes both on to QEMU.
+diff --git a/emulator/crashreport/hang_detector.cc b/emulator/crashreport/hang_detector.cc
+index c07f2c8..8c67d28 100644
+--- a/emulator/crashreport/hang_detector.cc
++++ b/emulator/crashreport/hang_detector.cc
+@@ -40,14 +40,22 @@ namespace {
+ 
+ constexpr int kMaxHangCount = 2;
+ 
++// Milliseconds are enough for the length of a hang.
++absl::Duration ForLog(absl::Duration duration) {
++    return absl::Trunc(duration, absl::Milliseconds(1));
++}
++
+ class LoopWatcher {
+   public:
+     LoopWatcher(std::string loop_name, ::goldfish::async::EventLoop& event_loop,
+-                absl::Duration hang_timeout, absl::Duration hang_check_timeout,
+-                absl::Clock& clock, HangDetector::ActivePredicate is_active)
++                absl::Duration hang_timeout, const HangDetector::Timing& timing,
++                HangDetector::OnHang on_hang, absl::Clock& clock,
++                HangDetector::ActivePredicate is_active)
+             : loop_name_(std::move(loop_name))
+             , timeout_(hang_timeout)
+-            , hang_check_timeout_(hang_check_timeout)
++            , hang_check_timeout_(timing.hang_check_timeout)
++            , still_hanging_log_interval_(timing.still_hanging_log_interval)
++            , keep_watching_(on_hang == HangDetector::OnHang::kKeepWatching)
+             , clock_(clock)
+             , is_active_(std::move(is_active))
+             , event_loop_(event_loop)
+@@ -89,7 +97,8 @@ class LoopWatcher {
+         }
+     }
+ 
+-    void Process(const HangDetector::HangCallback& hang_callback) {
++    void Process(const HangDetector::HangCallback& hang_callback,
++                 const HangDetector::HangCallback& still_hanging_callback) {
+         absl::ReleasableMutexLock l(&mutex_);
+         if (!timer_) {
+             // Cancelled: the loop is no longer watched, and its predicate may capture state
+@@ -97,13 +106,27 @@ class LoopWatcher {
+             return;
+         }
+         if (android::base::IsDebuggerAttached() || !IsActive()) {
+-            is_task_running_ = false;
+-            hang_count_ = 0;
+-            last_check_time_ = absl::InfinitePast();
++            ResetLocked();
+             return;
+         }
+ 
+         const absl::Time now = clock_.TimeNow();
++        if (is_task_running_ && hang_reported_) {
++            // Its heartbeat is still queued: wait for it, saying once in a while that the hang
++            // goes on.
++            if (now - hang_log_time_ >= still_hanging_log_interval_) {
++                hang_log_time_ = now;
++                const std::string message =
++                        absl::StrCat("thread '", loop_name_, "' still not responding after ",
++                                     ForLog(now - hang_start_time_));
++                LOG(WARNING) << message;
++                if (still_hanging_callback) {
++                    l.Release();
++                    still_hanging_callback(message);
++                }
++            }
++            return;
++        }
+         if (is_task_running_) {
+             // Heuristic: If the looper watcher itself took much longer than
+             // mTimeout to fire again, it's possible there was a system-wide
+@@ -117,9 +140,14 @@ class LoopWatcher {
+                 const absl::Duration time_passed = now - last_check_time_;
+                 const auto message = absl::StrCat("detected a hanging thread '", loop_name_,
+                                                   "'. No response for ", time_passed);
++                if (hang_count_ == 0) {
++                    hang_start_time_ = last_check_time_;
++                }
+                 ++hang_count_;
+                 LOG(ERROR) << message;
+                 if (hang_count_ >= kMaxHangCount && hang_callback) {
++                    hang_reported_ = keep_watching_;
++                    hang_log_time_ = now;
+                     l.Release();
+                     hang_callback(message);
+                     return;
+@@ -127,7 +155,16 @@ class LoopWatcher {
+                 // Start another hang check in case something happened to this previous event.
+                 ScheduleHangCheckLocked();
+             }
+-        } else if (now > last_check_time_ + hang_check_timeout_) {
++            return;
++        }
++
++        if (keep_watching_ && hang_count_ > 0) {
++            LOG(WARNING) << "thread '" << loop_name_ << "' is responding again after "
++                         << ForLog(task_complete_time_ - hang_start_time_);
++            hang_count_ = 0;
++            hang_reported_ = false;
++        }
++        if (now > last_check_time_ + hang_check_timeout_) {
+             hang_count_ = 0;
+             ScheduleHangCheckLocked();
+         }
+@@ -142,12 +179,19 @@ class LoopWatcher {
+     void OnLooperStateChanged(const ::goldfish::async::LooperStatusEvent& event) {
+         if (event.state != ::goldfish::async::LooperStatusEvent::State::kRunning) {
+             const absl::MutexLock l(&mutex_);
+-            is_task_running_ = false;
+-            hang_count_ = 0;
+-            last_check_time_ = absl::InfinitePast();
++            ResetLocked();
+         }
+     }
+ 
++    // Forgets the check in flight and any hang. Nothing is logged: a loop that is not watched
++    // for now did not respond again.
++    void ResetLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
++        is_task_running_ = false;
++        hang_count_ = 0;
++        hang_reported_ = false;
++        last_check_time_ = absl::InfinitePast();
++    }
++
+     void ScheduleHangCheckLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+         is_task_running_ = true;
+         last_check_time_ = clock_.TimeNow();
+@@ -159,12 +203,17 @@ class LoopWatcher {
+ 
+     void TaskComplete() {
+         const absl::MutexLock l(&mutex_);
++        if (is_task_running_) {
++            task_complete_time_ = clock_.TimeNow();
++        }
+         is_task_running_ = false;
+     }
+ 
+     const std::string loop_name_;
+     const absl::Duration timeout_;
+     const absl::Duration hang_check_timeout_;
++    const absl::Duration still_hanging_log_interval_;
++    const bool keep_watching_;
+     absl::Clock& clock_;
+     const HangDetector::ActivePredicate is_active_;
+ 
+@@ -177,14 +226,26 @@ class LoopWatcher {
+     bool is_task_running_ ABSL_GUARDED_BY(mutex_) = false;
+     absl::Time last_check_time_ ABSL_GUARDED_BY(mutex_) = absl::InfinitePast();
+     int hang_count_ ABSL_GUARDED_BY(mutex_) = 0;
++
++    // When the first heartbeat that went unanswered was posted.
++    absl::Time hang_start_time_ ABSL_GUARDED_BY(mutex_) = absl::InfinitePast();
++    // When the hang was reported or last said to go on.
++    absl::Time hang_log_time_ ABSL_GUARDED_BY(mutex_) = absl::InfinitePast();
++    // When the loop last answered a heartbeat.
++    absl::Time task_complete_time_ ABSL_GUARDED_BY(mutex_) = absl::InfinitePast();
++    // The callback was called for the current hang, with OnHang::kKeepWatching.
++    bool hang_reported_ ABSL_GUARDED_BY(mutex_) = false;
+ };
+ 
+ class PredicateWatcher {
+   public:
+     PredicateWatcher(std::string name, HangDetector::HangPredicate check,
+-                     absl::Duration hang_check_timeout, absl::Clock& clock)
++                     const HangDetector::Timing& timing, HangDetector::OnHang on_hang,
++                     absl::Clock& clock)
+             : name_(std::move(name))
+-            , hang_check_timeout_(hang_check_timeout)
++            , hang_check_timeout_(timing.hang_check_timeout)
++            , still_hanging_log_interval_(timing.still_hanging_log_interval)
++            , keep_watching_(on_hang == HangDetector::OnHang::kKeepWatching)
+             , clock_(clock)
+             , check_(std::move(check))
+             , last_check_time_(clock_.TimeNow()) {}
+@@ -205,7 +266,8 @@ class PredicateWatcher {
+         }
+     }
+ 
+-    void Process(const HangDetector::HangCallback& hang_callback) {
++    void Process(const HangDetector::HangCallback& hang_callback,
++                 const HangDetector::HangCallback& still_hanging_callback) {
+         absl::ReleasableMutexLock l(&mutex_);
+         if (!check_) {
+             // Cancelled: the predicate was removed, and its closure may capture state
+@@ -214,6 +276,7 @@ class PredicateWatcher {
+         }
+         if (android::base::IsDebuggerAttached()) {
+             hang_count_ = 0;
++            hang_reported_ = false;
+             last_check_time_ = clock_.TimeNow();
+             return;
+         }
+@@ -226,15 +289,39 @@ class PredicateWatcher {
+ 
+         const absl::Status status = check_();
+         if (status.ok()) {
++            if (keep_watching_ && hang_count_ > 0) {
++                LOG(WARNING) << "predicate '" << name_ << "' is healthy again after "
++                             << ForLog(now - hang_start_time_);
++            }
+             hang_count_ = 0;
++            hang_reported_ = false;
++            return;
++        }
++        if (hang_reported_) {
++            if (now - hang_log_time_ >= still_hanging_log_interval_) {
++                hang_log_time_ = now;
++                const std::string message =
++                        absl::StrCat("predicate '", name_, "' still failing after ",
++                                     ForLog(now - hang_start_time_), ": ", status.message());
++                LOG(WARNING) << message;
++                if (still_hanging_callback) {
++                    l.Release();
++                    still_hanging_callback(message);
++                }
++            }
+             return;
+         }
+ 
++        if (hang_count_ == 0) {
++            hang_start_time_ = now;
++        }
+         ++hang_count_;
+         const std::string message =
+                 absl::StrCat("detected a hanging predicate '", name_, "': ", status.message());
+         LOG(ERROR) << message;
+         if (hang_count_ >= kMaxHangCount && hang_callback) {
++            hang_reported_ = keep_watching_;
++            hang_log_time_ = now;
+             l.Release();
+             hang_callback(message);
+         }
+@@ -243,19 +330,31 @@ class PredicateWatcher {
+   private:
+     const std::string name_;
+     const absl::Duration hang_check_timeout_;
++    const absl::Duration still_hanging_log_interval_;
++    const bool keep_watching_;
+     absl::Clock& clock_;
+ 
+     absl::Mutex mutex_;
+     HangDetector::HangPredicate check_ ABSL_GUARDED_BY(mutex_);
+     absl::Time last_check_time_ ABSL_GUARDED_BY(mutex_);
+     int hang_count_ ABSL_GUARDED_BY(mutex_) = 0;
++
++    // When the first of the failing checks ran.
++    absl::Time hang_start_time_ ABSL_GUARDED_BY(mutex_) = absl::InfinitePast();
++    // When the hang was reported or last said to go on.
++    absl::Time hang_log_time_ ABSL_GUARDED_BY(mutex_) = absl::InfinitePast();
++    // The callback was called for the current hang, with OnHang::kKeepWatching.
++    bool hang_reported_ ABSL_GUARDED_BY(mutex_) = false;
+ };
+ 
+ class HangDetectorImpl : public HangDetector {
+   public:
+-    HangDetectorImpl(HangCallback hang_callback, Timing timing, absl::Clock& clock)
++    HangDetectorImpl(HangCallback hang_callback, Timing timing, absl::Clock& clock, OnHang on_hang,
++                     HangCallback still_hanging_callback)
+             : hang_callback_(std::move(hang_callback))
++            , still_hanging_callback_(std::move(still_hanging_callback))
+             , timing_(std::move(timing))
++            , on_hang_(on_hang)
+             , clock_(clock)
+             , worker_thread_([this]() { WorkerThread(); }) {}
+ 
+@@ -267,9 +366,9 @@ class HangDetectorImpl : public HangDetector {
+         if (stopping_) {
+             return;
+         }
+-        loop_watchers_.emplace_back(std::make_shared<LoopWatcher>(
+-                std::move(loop_name), event_loop, task_timeout, timing_.hang_check_timeout,
+-                clock_, std::move(is_active)));
++        loop_watchers_.emplace_back(std::make_shared<LoopWatcher>(std::move(loop_name), event_loop,
++                                                                  task_timeout, timing_, on_hang_,
++                                                                  clock_, std::move(is_active)));
+         loop_watchers_.back()->StartHangCheck();
+     }
+ 
+@@ -311,7 +410,7 @@ class HangDetectorImpl : public HangDetector {
+                 replaced = std::move(it->second);
+             }
+             predicate_watchers_[name] = std::make_shared<PredicateWatcher>(
+-                    name, std::move(check), timing_.hang_check_timeout, clock_);
++                    name, std::move(check), timing_, on_hang_, clock_);
+         }
+ 
+         if (replaced) {
+@@ -383,16 +482,18 @@ class HangDetectorImpl : public HangDetector {
+             }
+ 
+             for (auto&& lw : watchers) {
+-                lw->Process(hang_callback_);
++                lw->Process(hang_callback_, still_hanging_callback_);
+             }
+             for (auto&& pw : predicates) {
+-                pw->Process(hang_callback_);
++                pw->Process(hang_callback_, still_hanging_callback_);
+             }
+         }
+     }
+ 
+     const HangCallback hang_callback_;
++    const HangCallback still_hanging_callback_;
+     const Timing timing_;
++    const OnHang on_hang_;
+     absl::Clock& clock_;
+ 
+     std::vector<std::shared_ptr<LoopWatcher>> loop_watchers_ ABSL_GUARDED_BY(mutex_);
+@@ -409,8 +510,10 @@ class HangDetectorImpl : public HangDetector {
+ }  // namespace
+ 
+ std::unique_ptr<HangDetector> HangDetector::Create(HangCallback hang_callback, Timing timing,
+-                                                   absl::Clock& clock) {
+-    return std::make_unique<HangDetectorImpl>(std::move(hang_callback), std::move(timing), clock);
++                                                   absl::Clock& clock, OnHang on_hang,
++                                                   HangCallback still_hanging_callback) {
++    return std::make_unique<HangDetectorImpl>(std::move(hang_callback), std::move(timing), clock,
++                                              on_hang, std::move(still_hanging_callback));
+ }
+ 
+ }  // namespace android::crashreport
+diff --git a/emulator/crashreport/hang_detector_test.cc b/emulator/crashreport/hang_detector_test.cc
+index 89ff936..904ba46 100644
+--- a/emulator/crashreport/hang_detector_test.cc
++++ b/emulator/crashreport/hang_detector_test.cc
+@@ -17,9 +17,14 @@
+ #include <atomic>
+ #include <string>
+ #include <string_view>
++#include <vector>
+ 
++#include "absl/base/log_severity.h"
+ #include "absl/base/thread_annotations.h"
+ #include "absl/cleanup/cleanup.h"
++#include "absl/log/log_entry.h"
++#include "absl/log/log_sink.h"
++#include "absl/log/log_sink_registry.h"
+ #include "absl/status/status.h"
+ #include "absl/status/status_matchers.h"
+ #include "absl/synchronization/mutex.h"
+@@ -592,4 +597,291 @@ TEST_F(HangDetectorTest, RemovePredicatePreventsFurtherChecksAndUnregistersClean
+     EXPECT_NO_FATAL_FAILURE(mHangDetector->RemovePredicate("probe_check"));
+ }
+ 
++namespace {
++
++class LogCapture : public absl::LogSink {
++  public:
++    LogCapture() { absl::AddLogSink(this); }
++    ~LogCapture() override { absl::RemoveLogSink(this); }
++
++    void Send(const absl::LogEntry& entry) override {
++        const absl::MutexLock l(&mutex_);
++        lines_.push_back({entry.log_severity(), std::string(entry.text_message())});
++    }
++
++    int Count(absl::LogSeverity severity, std::string_view text) const {
++        const absl::MutexLock l(&mutex_);
++        int count = 0;
++        for (const Line& line : lines_) {
++            count += line.severity == severity && line.text.find(text) != std::string::npos;
++        }
++        return count;
++    }
++
++  private:
++    struct Line {
++        absl::LogSeverity severity;
++        std::string text;
++    };
++
++    mutable absl::Mutex mutex_;
++    std::vector<Line> lines_ ABSL_GUARDED_BY(mutex_);
++};
++
++// Tools look for the text of the error in the log of the emulator: the warnings must not match it.
++constexpr std::string_view kHanging = "detected a hanging thread 'test loop'. No response for ";
++constexpr std::string_view kStillHanging = "thread 'test loop' still not responding after ";
++constexpr std::string_view kResponding = "thread 'test loop' is responding again after ";
++
++}  // namespace
++
++// Uses the default timing on a simulated clock. |mLoop| answers a heartbeat only in Respond().
++class HangDetectorOnHangTest : public ::testing::Test {
++  public:
++    void SetUp() override {
++        if (android::base::IsDebuggerAttached()) {
++            GTEST_SKIP() << "Hangs are not reported under a debugger";
++        }
++    }
++
++    void TearDown() override {
++        if (mHangDetector) {
++            mHangDetector->Stop();
++        }
++    }
++
++  protected:
++    void CreateDetector(HangDetector::OnHang on_hang) {
++        mHangDetector = HangDetector::Create(
++                [this](std::string_view) { ++mCallbacks; },
++                {
++                    .hang_loop_iteration_timeout = absl::Milliseconds(1),
++                    .hang_check_timeout = absl::Seconds(15),
++                },
++                mTestClock, on_hang, [this](std::string_view) { ++mStillHangingCallbacks; });
++    }
++
++    void Watch() {
++        mHangDetector->AddWatchedLooper("test loop", *mLoop, absl::Seconds(15), [this] {
++            const absl::MutexLock l(&mMutex);
++            ++mIterations;
++            return mActive;
++        });
++    }
++
++    void SetActive(bool active) {
++        const absl::MutexLock l(&mMutex);
++        mActive = active;
++    }
++
++    // Advances the clock and waits until the detector has checked everything at the new time.
++    void Step(absl::Duration step = absl::Seconds(5)) {
++        const absl::MutexLock l(&mMutex);
++        // The next iteration sees the new time, and it is over once the one after it begins.
++        const int target = mIterations + 2;
++        mTestClock.AdvanceTime(step);
++        auto reached = [this, target]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mMutex) {
++            return mIterations >= target;
++        };
++        ASSERT_TRUE(mMutex.AwaitWithTimeout(absl::Condition(&reached), absl::Seconds(10)));
++    }
++
++    void StepFor(absl::Duration duration) {
++        const absl::Time end = mTestClock.TimeNow() + duration;
++        while (mTestClock.TimeNow() < end && !HasFatalFailure()) {
++            Step();
++        }
++    }
++
++    // Runs the heartbeats that are due.
++    void Respond() { mLoop->AdvanceClock(absl::Milliseconds(1)); }
++
++    int Errors() const { return mLog.Count(absl::LogSeverity::kError, kHanging); }
++    int Warnings(std::string_view text) const {
++        return mLog.Count(absl::LogSeverity::kWarning, text);
++    }
++
++    LogCapture mLog;
++    absl::SimulatedClock mTestClock;
++    std::atomic<int> mCallbacks{0};
++    std::atomic<int> mStillHangingCallbacks{0};
++    absl::Mutex mMutex;
++    int mIterations ABSL_GUARDED_BY(mMutex) = 0;
++    bool mActive ABSL_GUARDED_BY(mMutex) = true;
++    std::unique_ptr<goldfish::async::testing::TestEventLoop> mLoop =
++            goldfish::async::testing::TestEventLoop::Create();
++    std::unique_ptr<HangDetector> mHangDetector;
++};
++
++TEST_F(HangDetectorOnHangTest, KeepWatchingReportsAHangOnce) {
++    CreateDetector(HangDetector::OnHang::kKeepWatching);
++    Watch();
++
++    // The first check goes unanswered for 20 s, the second one for another 20 s.
++    StepFor(absl::Seconds(35));
++    EXPECT_EQ(Errors(), 1);
++    EXPECT_EQ(mCallbacks, 0);
++    Step();
++    EXPECT_EQ(Errors(), 2);
++    EXPECT_EQ(mCallbacks, 1);
++
++    // Then a warning once a minute is all there is, with its own callback.
++    StepFor(absl::Seconds(55));
++    EXPECT_EQ(Warnings(kStillHanging), 0);
++    EXPECT_EQ(mStillHangingCallbacks, 0);
++    Step();
++    EXPECT_EQ(Warnings(kStillHanging), 1);
++    EXPECT_EQ(mStillHangingCallbacks, 1);
++    EXPECT_EQ(Warnings("still not responding after 1m40s"), 1);
++    StepFor(absl::Minutes(9));
++    EXPECT_EQ(Warnings(kStillHanging), 10);
++    EXPECT_EQ(mStillHangingCallbacks, 10);
++    EXPECT_EQ(Errors(), 2);
++    EXPECT_EQ(mCallbacks, 1);
++    EXPECT_EQ(Warnings(kResponding), 0);
++
++    mHangDetector->RemoveWatchedLooper(*mLoop);
++}
++
++TEST_F(HangDetectorOnHangTest, KeepWatchingLogsTheRecoveryAndReportsTheNextHang) {
++    CreateDetector(HangDetector::OnHang::kKeepWatching);
++    Watch();
++
++    StepFor(absl::Seconds(50));
++    ASSERT_EQ(mCallbacks, 1);
++    Respond();
++    Step();
++    EXPECT_EQ(Warnings(kResponding), 1);
++    EXPECT_EQ(Warnings("is responding again after 50s"), 1);
++
++    // The checks started over: a loop that answers them is fine.
++    for (int i = 0; i < 24; ++i) {
++        Respond();
++        Step();
++    }
++    EXPECT_EQ(Errors(), 2);
++    EXPECT_EQ(mCallbacks, 1);
++    EXPECT_EQ(Warnings(kResponding), 1);
++
++    // The next hang needs two unanswered checks again. One may already be in flight.
++    StepFor(absl::Seconds(60));
++    EXPECT_EQ(Errors(), 4);
++    EXPECT_EQ(mCallbacks, 2);
++    Respond();
++    Step();
++    EXPECT_EQ(Warnings(kResponding), 2);
++    EXPECT_EQ(Warnings(kStillHanging), 0);
++
++    mHangDetector->RemoveWatchedLooper(*mLoop);
++}
++
++TEST_F(HangDetectorOnHangTest, KeepWatchingLogsAResponseAfterOneUnansweredCheck) {
++    CreateDetector(HangDetector::OnHang::kKeepWatching);
++    Watch();
++
++    StepFor(absl::Seconds(25));
++    ASSERT_EQ(Errors(), 1);
++    Respond();
++    Step();
++    EXPECT_EQ(Warnings("is responding again after 25s"), 1);
++    EXPECT_EQ(mCallbacks, 0);
++
++    // The unanswered check is forgotten.
++    Respond();
++    StepFor(absl::Seconds(20));
++    Respond();
++    Step();
++    EXPECT_EQ(mCallbacks, 0);
++
++    mHangDetector->RemoveWatchedLooper(*mLoop);
++}
++
++TEST_F(HangDetectorOnHangTest, KeepWatchingForgetsTheHangOfALoopThatIsNotWatched) {
++    CreateDetector(HangDetector::OnHang::kKeepWatching);
++    Watch();
++
++    StepFor(absl::Seconds(40));
++    ASSERT_EQ(mCallbacks, 1);
++    SetActive(false);
++    StepFor(absl::Minutes(5));
++    EXPECT_EQ(Warnings(kStillHanging), 0);
++    EXPECT_EQ(Warnings(kResponding), 0);
++
++    // It still hangs when it is watched again: that is a new report.
++    SetActive(true);
++    StepFor(absl::Seconds(45));
++    EXPECT_EQ(Errors(), 4);
++    EXPECT_EQ(mCallbacks, 2);
++
++    mHangDetector->RemoveWatchedLooper(*mLoop);
++}
++
++TEST_F(HangDetectorOnHangTest, SleepOfTheHostIsNotAHang) {
++    CreateDetector(HangDetector::OnHang::kKeepWatching);
++    Watch();
++
++    // Nothing ran for much longer than the timeout, the detector included.
++    Step(absl::Hours(1));
++    EXPECT_EQ(Errors(), 0);
++    Respond();
++    Step();
++    EXPECT_EQ(Errors(), 0);
++    EXPECT_EQ(mCallbacks, 0);
++    EXPECT_EQ(Warnings(kResponding), 0);
++
++    // The checks go on afterwards.
++    StepFor(absl::Seconds(45));
++    EXPECT_EQ(mCallbacks, 1);
++
++    mHangDetector->RemoveWatchedLooper(*mLoop);
++}
++
++TEST_F(HangDetectorOnHangTest, StopLeavesTheRestToTheCallback) {
++    CreateDetector(HangDetector::OnHang::kStop);
++    Watch();
++
++    // A callback that returns anyway is called again by the following iterations.
++    StepFor(absl::Seconds(40));
++    EXPECT_GE(Errors(), 2);
++    EXPECT_GE(mCallbacks, 1);
++    StepFor(absl::Minutes(5));
++    Respond();
++    Step();
++    EXPECT_EQ(mStillHangingCallbacks, 0);
++    EXPECT_EQ(Warnings(kStillHanging), 0);
++    EXPECT_EQ(Warnings(kResponding), 0);
++
++    mHangDetector->RemoveWatchedLooper(*mLoop);
++}
++
++TEST_F(HangDetectorOnHangTest, KeepWatchingReportsAFailingPredicateOnce) {
++    CreateDetector(HangDetector::OnHang::kKeepWatching);
++    // Only counts the iterations of the detector.
++    SetActive(false);
++    Watch();
++
++    std::atomic<bool> stalled{true};
++    mHangDetector->AddPredicate("stalling", [&stalled] {
++        return stalled ? absl::DeadlineExceededError("no progress") : absl::OkStatus();
++    });
++
++    StepFor(absl::Minutes(5));
++    EXPECT_EQ(mLog.Count(absl::LogSeverity::kError, "detected a hanging predicate 'stalling'"), 2);
++    EXPECT_EQ(mCallbacks, 1);
++    EXPECT_EQ(Warnings("predicate 'stalling' still failing after "), 4);
++    EXPECT_EQ(mStillHangingCallbacks, 4);
++
++    stalled = false;
++    StepFor(absl::Minutes(1));
++    EXPECT_EQ(Warnings("predicate 'stalling' is healthy again after "), 1);
++    EXPECT_EQ(mCallbacks, 1);
++
++    stalled = true;
++    StepFor(absl::Minutes(1));
++    EXPECT_EQ(mCallbacks, 2);
++
++    mHangDetector->RemovePredicate("stalling");
++    mHangDetector->RemoveWatchedLooper(*mLoop);
++}
++
+ }  // namespace android::crashreport
+diff --git a/emulator/crashreport/include/android/crashreport/crash_annotations.h b/emulator/crashreport/include/android/crashreport/crash_annotations.h
+index 4ae3ccd..fb4ed98 100644
+--- a/emulator/crashreport/include/android/crashreport/crash_annotations.h
++++ b/emulator/crashreport/include/android/crashreport/crash_annotations.h
+@@ -43,7 +43,6 @@ inline constexpr std::string_view kAnnotationActiveVulkanGpu = "active_vulkan_gp
+ inline constexpr std::string_view kAnnotationHostGpus = "host_gpus";
+ inline constexpr std::string_view kAnnotationSnapshots = "snapshots";
+ inline constexpr std::string_view kAnnotationSessionPhase = "session_phase";
+-inline constexpr std::string_view kAnnotationExitStarted = "exit_started";
+ inline constexpr std::string_view kAnnotationGuestBootCompleted = "guest_boot_completed";
+ 
+ // Environment variables used to forward Launcher-populated Crashpad annotations
+diff --git a/emulator/crashreport/include/android/crashreport/crash_reporter.h b/emulator/crashreport/include/android/crashreport/crash_reporter.h
+index fe82dce..d0f628c 100644
+--- a/emulator/crashreport/include/android/crashreport/crash_reporter.h
++++ b/emulator/crashreport/include/android/crashreport/crash_reporter.h
+@@ -14,14 +14,24 @@
+ 
+ #pragma once
+ 
++#include <functional>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+ 
++#include "absl/base/thread_annotations.h"
++#include "absl/synchronization/mutex.h"
++#include "absl/time/clock.h"
++#include "absl/time/time.h"
++
+ #include "android/crashreport/hang_detector.h"
+ 
+ namespace android::crashreport {
+ 
++// Annotation that is "true" once the emulator is exiting. The other keys are in
++// `crash_annotations.h`; this one is also read here.
++inline constexpr std::string_view kAnnotationExitStarted = "exit_started";
++
+ /**
+  * @brief Singleton class tracking crashpad annotations
+  *
+@@ -66,6 +76,52 @@ class CrashReporter {
+      */
+     [[noreturn]] virtual void Die(std::string_view message) = 0;
+ 
++    /**
++     * @brief Asks the crash handler for a dump of the running process and waits for it.
++     */
++    using LiveDumpFunction = std::function<void()>;
++
++    /**
++     * @brief Sets how `DumpWithoutCrash()` takes a dump.
++     *
++     * `CrashSystem` sets it once the crash handler runs; without it there are no such dumps.
++     */
++    virtual void SetLiveDumpFunction(LiveDumpFunction live_dump) = 0;
++
++    /**
++     * @brief Generates a crash dump without ending the process, at most once per process.
++     *
++     * Returns at once: the dump is taken on a thread of its own, because the crash handler
++     * suspends the whole process meanwhile and the caller may hold locks. Only the first call
++     * with a crash handler running does anything. All instances share one crash database that
++     * keeps the newest dumps up to a total size: every further one would push out older ones.
++     *
++     * The message is added to the 'internal-msg' annotation together with that dump only, so
++     * that the reason of a later real crash still fits.
++     *
++     * @param message The message to include in the dump.
++     * @return Whether this call started the dump.
++     */
++    virtual bool DumpWithoutCrash(std::string_view message) = 0;
++
++    /**
++     * @brief Calls `Die()` when the exit of the emulator (`kAnnotationExitStarted`) is stuck.
++     *
++     * To be called now and then while a thread does not respond. Steps of the exit wait for the
++     * event loops without a limit, so an exit that got stuck would leave the process behind for
++     * good. The disks may not be flushed and closed yet at that point, so a slow exit must get its
++     * time: the first call during the exit only starts the clock, whenever the hang itself began,
++     * and a call at least `kStuckExitTime` later ends the process.
++     *
++     * @param message The message to include in the crash report.
++     * @param now The time of the call.
++     */
++    void DieIfExitIsStuck(std::string_view message, absl::Time now = absl::Now())
++            ABSL_LOCKS_EXCLUDED(exit_mutex_);
++
++    // A bit less than the minute between two calls of the hang detector, which has its own clock.
++    static constexpr absl::Duration kStuckExitTime = absl::Seconds(50);
++
+     /**
+      * @brief Gets the singleton instance of the CrashReporter.
+      *
+@@ -73,7 +129,23 @@ class CrashReporter {
+      */
+     static CrashReporter& Get();
+ 
++    /**
++     * @brief Gets the process-wide hang detector.
++     *
++     * It reports a hang in the log, calls `DumpWithoutCrash()` and keeps watching: when the
++     * whole host stalls the emulator is not deadlocked, and ending it loses what the guest has
++     * not written back yet. Only an exit is not left hanging for good: `DieIfExitIsStuck()` ends
++     * it after one to two minutes, with a dump. Two environment variables change that, each only
++     * when it is exactly this value when the detector is created:
++     *   - `ANDROID_EMU_HANG_CRASH=1`: call `Die()`, as upstream does.
++     *   - `ANDROID_EMU_HANG_DUMP=0`: only log, no dump, unless the exit is stuck.
++     */
+     static HangDetector& GetCrashingHangDetector();
++
++  private:
++    absl::Mutex exit_mutex_;
++    // When a thread was first seen not to respond during the exit.
++    absl::Time stuck_exit_start_ ABSL_GUARDED_BY(exit_mutex_) = absl::InfiniteFuture();
+ };
+ 
+ }  // namespace android::crashreport
+diff --git a/emulator/crashreport/include/android/crashreport/hang_detector.h b/emulator/crashreport/include/android/crashreport/hang_detector.h
+index 9baab17..98ae877 100644
+--- a/emulator/crashreport/include/android/crashreport/hang_detector.h
++++ b/emulator/crashreport/include/android/crashreport/hang_detector.h
+@@ -13,6 +13,7 @@
+ // limitations under the License.
+ #pragma once
+ 
++#include <cstdint>
+ #include <functional>
+ #include <memory>
+ #include <string>
+@@ -41,7 +42,8 @@ class StatefulHangdetector {
+  * HangDetector uses EventLoop::createTimer() to get a timer object for each event
+  * loop it watches. Separate thread wakes every couple of seconds to check if
+  * it needs to schedule a new task on a looper, or, if a task was scheduled for
+- * a while and didn't finish in time, to call the |hangCallback|.
++ * a while and didn't finish in time, to call the |hangCallback|. What happens after
++ * that depends on |OnHang|.
+  *
+  * Note: Be careful with the timing.hang_loop_iteration_timeout. Setting it too
+  * aggressively can prevent the hang detector from functioning properly.
+@@ -53,6 +55,20 @@ class HangDetector {
+         const absl::Duration hang_loop_iteration_timeout;
+         // Timeout between hang checks.
+         const absl::Duration hang_check_timeout;
++        // With OnHang::kKeepWatching, the shortest time between two warnings that the same
++        // hang still goes on.
++        const absl::Duration still_hanging_log_interval = absl::Minutes(1);
++    };
++
++    // What happens once |hang_callback| has been called for a loop or a predicate.
++    enum class OnHang : uint8_t {
++        // The callback is not expected to return: it ends the process.
++        kStop,
++        // The callback returns and the loop or predicate stays watched. The callback is called
++        // once per hang; while the hang lasts, a warning is logged and |still_hanging_callback|
++        // is called at most once per |Timing::still_hanging_log_interval|. A warning is also
++        // logged when it is over, and the checks start over, so the next hang is reported too.
++        kKeepWatching,
+     };
+ 
+     static constexpr Timing DefaultTiming() {
+@@ -83,9 +99,11 @@ class HangDetector {
+ 
+     virtual void Stop() = 0;
+ 
+-    static std::unique_ptr<HangDetector> Create(
+-            HangCallback hang_callback, Timing timing,
+-            absl::Clock& clock = absl::Clock::GetRealClock());
++    // |still_hanging_callback| may be empty; it is only used with OnHang::kKeepWatching.
++    static std::unique_ptr<HangDetector> Create(HangCallback hang_callback, Timing timing,
++                                                absl::Clock& clock = absl::Clock::GetRealClock(),
++                                                OnHang on_hang = OnHang::kStop,
++                                                HangCallback still_hanging_callback = nullptr);
+ };
+ 
+ }  // namespace android::crashreport
+diff --git a/emulator/launcher/launch_qemu/plugin_init.cc b/emulator/launcher/launch_qemu/plugin_init.cc
+index 037f273..b077480 100644
+--- a/emulator/launcher/launch_qemu/plugin_init.cc
++++ b/emulator/launcher/launch_qemu/plugin_init.cc
+@@ -33,6 +33,9 @@ namespace {
+ constexpr std::string_view kPassthroughLoggingAndCrashVars[] = {
+     "AEMU_NO_LOG_SINK",
+     android::crashreport::kEnableCrashReportingEnvVar,
++    // Read by CrashReporter::GetCrashingHangDetector().
++    "ANDROID_EMU_HANG_CRASH",
++    "ANDROID_EMU_HANG_DUMP",
+     "ANDROID_EMU_PERFETTO_TRACE",
+     "ANDROID_TMP",
+ };
+diff --git a/emulator/launcher/launch_qemu/plugin_init_test.cc b/emulator/launcher/launch_qemu/plugin_init_test.cc
+index f1e2852..c1630b7 100644
+--- a/emulator/launcher/launch_qemu/plugin_init_test.cc
++++ b/emulator/launcher/launch_qemu/plugin_init_test.cc
+@@ -57,6 +57,8 @@ TEST(PluginInitTest, DefaultLoggingEnv) {
+                      }));
+     EXPECT_THAT(env, Not(Contains(Key("AEMU_VMODULE"))));
+     EXPECT_THAT(env, Not(Contains(Key("ANDROID_EMU_WAIT_FOR_DEBUGGER"))));
++    EXPECT_THAT(env, Not(Contains(Key("ANDROID_EMU_HANG_CRASH"))));
++    EXPECT_THAT(env, Not(Contains(Key("ANDROID_EMU_HANG_DUMP"))));
+     EXPECT_THAT(env,
+                 Not(Contains(Key(std::string(android::crashreport::kMetricsSessionIdEnvVar)))));
+     EXPECT_THAT(env, Not(Contains(Key(std::string(android::crashreport::kCrashAvdSummaryEnvVar)))));
+@@ -100,6 +102,8 @@ TEST(PluginInitTest, PassthroughVarsAndIgnoresExistingAemuLoggingEnv) {
+     sys.EnvSet("AEMU_NO_LOG_SINK", "1");
+     sys.EnvSet("ANDROID_EMU_ENABLE_CRASH_REPORTING", "YES");
+     sys.EnvSet("ANDROID_EMU_CRASH_REPORTING_DATABASE", "/tmp/crash-report.db");
++    sys.EnvSet("ANDROID_EMU_HANG_CRASH", "1");
++    sys.EnvSet("ANDROID_EMU_HANG_DUMP", "0");
+     sys.EnvSet("ANDROID_EMU_PERFETTO_TRACE", "1");
+     sys.EnvSet("ANDROID_TMP", "/tmp/android-custom");
+ 
+@@ -117,6 +121,8 @@ TEST(PluginInitTest, PassthroughVarsAndIgnoresExistingAemuLoggingEnv) {
+                          Pair("AEMU_NO_LOG_SINK", "1"),
+                          Pair("ANDROID_EMU_ENABLE_CRASH_REPORTING", "YES"),
+                          Pair("ANDROID_EMU_CRASH_REPORTING_DATABASE", "/tmp/crash-report.db"),
++                         Pair("ANDROID_EMU_HANG_CRASH", "1"),
++                         Pair("ANDROID_EMU_HANG_DUMP", "0"),
+                          Pair("ANDROID_EMU_PERFETTO_TRACE", "1"),
+                          Pair("AEMU_CRASHPAD_HANDLER", "/path/to/crashpad_handler"),
+                          Pair("ANDROID_TMP", "/tmp/android-custom"),

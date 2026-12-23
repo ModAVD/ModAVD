@@ -34,7 +34,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($Chain, [ref]$t
 if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponents', 'Get-ReleaseVersionLine', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Assert-ReleaseTools', 'Assert-AttachmentPackage', 'Get-ReleaseBase', 'Get-ReleaseRoute', 'New-ReleaseWorktree', 'Open-ReleaseWorktree', 'Complete-AttachmentRelease', 'Write-ReleaseRecords', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
-    'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayNextGfxstream', 'Invoke-ReplayNextSources', 'Invoke-ReplayNextDependency', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
+    'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayNextGfxstream', 'Invoke-ReplayNextLibslirp', 'Invoke-ReplayNextSources', 'Invoke-ReplayNextDependency', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
     'Get-PatchExport', 'Get-PreviousEngineRegistration', 'Get-PreviousPublishedSeries', 'Get-RegisteredSourceTagHead', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs',
     'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch',
@@ -1320,6 +1320,44 @@ $gfxEntry = $nextSources | Where-Object Name -eq 'gfxstream-next'
 Check ($gfxEntry.Repo -eq 'ModAVD/ModAVDGfxstream' -and $gfxEntry.New -and $gfxEntry.Dir -eq $gfxSeries.dir -and
     $gfxEntry.Branch -eq $NextReleaseBranch -and $gfxEntry.Tag -eq $NextTag -and
     (Get-Tree $gfxReplay $gfxEntry.Head) -eq $gfxTree) 'gfxstream: first optional series matches the build tree and uses separate Next refs'
+# libslirp is the other optional lane, next to the gfxstream one.
+Check (@(Invoke-ReplayNextLibslirp $false).Count -eq 0 -and
+    -not (Test-Path (Join-Path $SrcRoot 'libslirp'))) 'libslirp: no group needs no replay checkout'
+Check (@($gfxBuild.upstream | Where-Object name -eq 'libslirp').Count -eq 0) 'libslirp: no group, no upstream entry in the build manifest'
+$slirpSrc = New-Repo (Join-Path $NextSrc 'third_party\libslirp')
+$slirp = Add-Commit $slirpSrc 'slirp.txt' "slirp`n" 'libslirp'
+$slirpHead = Add-Commit $slirpSrc 'slirp.txt' "slirp test`n" 'synthetic libslirp patch'
+$slirpTree = Get-Tree $slirpSrc $slirpHead
+$slirpDir = Join-Path $Wt 'patches/next/libslirp/1'
+New-Item -ItemType Directory -Path $slirpDir -Force | Out-Null
+Invoke-Git $slirpSrc format-patch -q "$slirp..$slirpHead" -o $slirpDir
+$slirpReplay = Join-Path $SrcRoot 'libslirp'
+& $GitExe clone -q -c core.autocrlf=false $slirpSrc $slirpReplay
+Invoke-Git $slirpReplay remote remove origin
+Invoke-Git $slirpSrc checkout -q --detach $slirp
+$slirpSeries = [ordered]@{ dir = 'next/libslirp/1'; repo = 'third_party/libslirp'; base = $slirp; head = $slirpHead; count = 1; tree = $slirpTree }
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject (@($slirpSeries, $gfxSeries) + $rows)))
+Copy-Item -LiteralPath $seriesPath -Destination (Join-Path $Output 'patches/series.json')
+$slirpBuild = & {
+    . (Join-Path $PSScriptRoot '../build/next/build-next.ps1')
+    $results = @(Invoke-PatchReplay -SourceRoot $NextSrc -SeriesFile $seriesPath -PatchesRoot (Join-Path $Wt 'patches'))
+    [ordered]@{ schema = 2; stockOnly = $false; upstream = @(Get-UpstreamCommits $NextSrc -Groups $results); groups = @(Get-NextManifestGroups $results) }
+}
+$slirpUpstream = $slirpBuild.upstream | Where-Object name -eq 'libslirp'
+Check ($slirpUpstream.commit -eq $slirp -and $slirpUpstream.path -eq 'third_party/libslirp') 'libslirp: build manifest names the public base'
+[IO.File]::WriteAllText($NextEngineManifest, ($slirpBuild | ConvertTo-Json -Depth 6))
+$slirpSnapshot = @{ engine_next = @{ upstream = $slirpBuild.upstream; series = $slirpBuild.groups } }
+[IO.File]::WriteAllText($snapPath, ($slirpSnapshot | ConvertTo-Json -Depth 6))
+$nextSources = @(Invoke-ReplayNextSources $false)
+Check (($nextSources.Name -join ',') -eq 'goldfish,qemu11,gfxstream-next,libslirp') 'Next release dispatcher includes the libslirp lane'
+$slirpEntry = $nextSources | Where-Object Name -eq 'libslirp'
+Check ($slirpEntry.Repo -eq 'ModAVD/ModAVDLibslirp' -and $slirpEntry.New -and $slirpEntry.Dir -eq $slirpSeries.dir -and
+    $slirpEntry.Branch -eq $NextReleaseBranch -and $slirpEntry.Tag -eq $NextTag -and
+    (Get-Tree $slirpReplay $slirpEntry.Head) -eq $slirpTree) 'libslirp: first optional series matches the build tree and uses separate Next refs'
+[IO.File]::WriteAllText($snapPath, ($snapshot | ConvertTo-Json -Depth 6))
+$unknownSeries = [ordered]@{ dir = 'next/other/1'; repo = 'third_party/other'; base = $slirp; head = $slirpHead; count = 1; tree = $slirpTree }
+[IO.File]::WriteAllText((Join-Path $Output 'patches/series.json'), (ConvertTo-Json -InputObject (@($unknownSeries) + $rows)))
+Check-Throws { Invoke-ReplayNextGoldfish } '不知道怎么回放' 'an unknown Next group still stops the release chain'
 [IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
 Copy-Item -LiteralPath $seriesPath -Destination (Join-Path $Output 'patches/series.json')
 [IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))

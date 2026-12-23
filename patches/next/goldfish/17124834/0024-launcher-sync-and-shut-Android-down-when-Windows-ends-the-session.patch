@@ -1,0 +1,1478 @@
+From f5ceeb7bf1f140108432ffcac24f3af97f009bf7 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:29:13 +0100
+Subject: [PATCH] launcher: sync and shut Android down when Windows ends the
+ session
+
+A windowless instance is two processes, the launcher and QEMU, and
+neither is told that Windows is logging off, restarting or shutting
+down. Nothing here handles WM_QUERYENDSESSION, and QEMU's console
+control handler is not called either: it links user32, and such a
+process gets no CTRL_LOGOFF_EVENT or CTRL_SHUTDOWN_EVENT. Both are just
+ended, and the guest loses what its page cache still holds. The window
+program handles this for the instances that have a window.
+
+The launcher now has a hidden top-level window (SessionEndWindow) on a
+thread of its own. WM_QUERYENDSESSION resumes a paused VM, syncs the
+guest and has Android shut down, and is answered with yes: Windows does
+not wait for a program without a visible window. WM_ENDSESSION waits up
+to 3 s for that and for one more sync. WM_ENDSESSION with FALSE is only
+logged: Android is on its way down and cannot be called back.
+
+An installer's request through the Restart Manager (ENDSESSION_CLOSEAPP
+alone) is different: it is withdrawn when another program refuses, so
+nothing is started before WM_ENDSESSION. The Restart Manager may also
+leave the launcher running after that message; the next end of the
+session then starts afresh.
+
+It is the launcher because it lives as long as QEMU, for every instance
+and from before the guest boots. QEMU's process may have top-level
+windows of the graphics backend on threads that pump no messages. The
+guest is reached through the ADB server's socket, so no process has to
+be started while the session ends.
+
+The shutdown level is 0x2C0: after the window program (0x300), which
+holds the session up until Android is off, and before QEMU and the ADB
+server (0x280, the default).
+
+Unlike the classic engine's version, WM_ENDSESSION also waits until
+Android has accepted the shutdown (sys.shutdown.requested). QEMU is
+started detached here and outlives the launcher, so if another program
+then cancels the session's end the instance must go away by itself.
+
+SessionEndShutdown holds the order of things and knows nothing of
+Windows or ADB, so it has unit tests on every platform. Everything else
+is Windows only. ANDROID_EMU_SESSION_END=0 turns it off.
+
+Test: with Bazel on Windows session_end_shutdown_test (17),
+session_end_window_test (7) and launcher_lib_test pass. The launcher's
+code for this was also cut out and run with the real adb_host_server.cc
+against a fake ADB server, with the Restart Manager sending the
+messages.
+
+In the emulator (Windows 11 host with an AMD CPU, Android 37 guest with
+4 vCPUs) a file of 24 MB was written without a sync, both messages were
+sent to the window, and then the launcher and QEMU were terminated. The
+messages held the sender up for 0.4 s, and the file is complete after
+the next boot. Without this change it is gone. No Windows session was
+really ended.
+
+Refs ModAVD/ModAVD#821
+Refs ModAVD/ModAVD#64
+---
+ emulator/launcher/AGENTS.md                   |   1 +
+ emulator/launcher/BUILD.bazel                 |  38 +-
+ emulator/launcher/launcher.cc                 | 153 +++++++-
+ emulator/launcher/session_end_shutdown.cc     | 186 ++++++++++
+ emulator/launcher/session_end_shutdown.h      | 106 ++++++
+ .../launcher/session_end_shutdown_test.cc     | 329 ++++++++++++++++++
+ emulator/libs/windows/ARCHITECTURE.md         |   4 +-
+ emulator/libs/windows/BUILD.bazel             |  38 ++
+ .../include/android/base/session_end_window.h |  93 +++++
+ emulator/libs/windows/session_end_window.cc   | 147 ++++++++
+ .../libs/windows/session_end_window_test.cc   | 137 ++++++++
+ 11 files changed, 1228 insertions(+), 4 deletions(-)
+ create mode 100644 emulator/launcher/session_end_shutdown.cc
+ create mode 100644 emulator/launcher/session_end_shutdown.h
+ create mode 100644 emulator/launcher/session_end_shutdown_test.cc
+ create mode 100644 emulator/libs/windows/include/android/base/session_end_window.h
+ create mode 100644 emulator/libs/windows/session_end_window.cc
+ create mode 100644 emulator/libs/windows/session_end_window_test.cc
+
+diff --git a/emulator/launcher/AGENTS.md b/emulator/launcher/AGENTS.md
+index 8db1674..04eab9f 100644
+--- a/emulator/launcher/AGENTS.md
++++ b/emulator/launcher/AGENTS.md
+@@ -12,6 +12,7 @@ Host-side supervisor (`//emulator/launcher:emulator`). It parses CLI flags, reso
+ | :--- | :--- | :--- | :--- |
+ | Supervisor | `//emulator/launcher:launcher_lib`, `//emulator/launcher:main_lib`, `//emulator/launcher:emulator` | [launcher.h](launcher.h), [launcher.cc](launcher.cc), [main_lib.h](main_lib.h), [main_lib.cc](main_lib.cc), [main.cc](main.cc) | Event loop, console port, child lifecycle, signal forwarding (first signal: gRPC shutdown, then SIGKILL after 60 s; second signal: SIGKILL). Startup failures are recorded with `fail_startup(absl::Status)`, which keeps the first error and shuts down; `RunLauncher()` returns it. Each caller adds its own context (e.g. "Fatal error whilst launching the emulator: "). |
+ | Exit classifier | `//emulator/launcher:exit_classifier` | [exit_classifier.h](exit_classifier.h), [exit_classifier.cc](exit_classifier.cc) | Checks QEMU exit status, termination signal, and local Crashpad minidumps (`IsConfirmedCrashExit`) so `EmulatorDetails.crashes` is `1` iff concrete crash evidence exists, and normalizes child kill signals for Windows `libuv`. |
++| Windows session end | `//emulator/launcher:session_end_shutdown`, `//emulator/libs/windows:session_end_window` | [session_end_shutdown.h](session_end_shutdown.h), [session_end_window.h](../libs/windows/include/android/base/session_end_window.h) | On logoff, restart or shutdown of Windows, the launcher syncs the guest and has Android shut down over ADB, and waits up to 3 s for the sync. `ANDROID_EMU_SESSION_END=0` turns it off. |
+ | CLI flags | `//emulator/launcher/cmdline:cmdline` | [cmdline_options.h](cmdline/include/android/cmdline_options.h), [cmdline_definitions.h](cmdline/include/android/cmdline_definitions.h), [cmdline_option.h](cmdline/include/android/cmdline_option.h) | Legacy C-style option table: declare flags with the `OPT_FLAG` / `OPT_PARAM` X-macros in `cmdline_options.h`; they expand into `AndroidOptions` and are parsed by `android_parse_options()` (freed with `android_free_options()`). |
+ | Crash annotations | `//emulator/launcher:launcher_crash_annotations` | [launcher_crash_annotations.h](launcher_crash_annotations.h), [launcher_crash_annotations.cc](launcher_crash_annotations.cc) | Populates `android::crashreport::SessionCrashAnnotations` once in the Launcher (`PopulateHostCrashAnnotations`, `PopulateAvdAndGpuCrashAnnotations`) so identical host, AVD, and selected GPU fields attach directly to Crashpad and forward via `EmulatorConfig` / `PluginInit::getQemuEnv()` to QEMU. |
+ | AVD & paths | `//emulator/launcher:avd`, `//emulator/launcher:input_paths`, `//emulator/libs/config_dirs:config_dirs` | [avd.h](include/android/goldfish/avd.h), [input_paths.h](include/android/goldfish/input_paths.h), [config_dirs.h](../libs/config_dirs/include/android/goldfish/config_dirs.h) | SDK/AVD roots, `config.ini` / `hardware-qemu.ini`, `.img` vs. `-qemu.img` resolution. |
+diff --git a/emulator/launcher/BUILD.bazel b/emulator/launcher/BUILD.bazel
+index 73a5a5a..ed3089d 100644
+--- a/emulator/launcher/BUILD.bazel
++++ b/emulator/launcher/BUILD.bazel
+@@ -641,6 +641,35 @@ cc_test(
+     ],
+ )
+ 
++cc_library(
++    name = "session_end_shutdown",
++    srcs = ["session_end_shutdown.cc"],
++    hdrs = ["session_end_shutdown.h"],
++    implementation_deps = [
++        "@abseil-cpp//absl/base:core_headers",
++        "@abseil-cpp//absl/log",
++        "@abseil-cpp//absl/synchronization",
++    ],
++    deps = [
++        "@abseil-cpp//absl/status",
++        "@abseil-cpp//absl/time",
++    ],
++)
++
++cc_test(
++    name = "session_end_shutdown_test",
++    size = "small",
++    srcs = ["session_end_shutdown_test.cc"],
++    deps = [
++        ":session_end_shutdown",
++        "//emulator/libs/test:googletest_main",
++        "@abseil-cpp//absl/base:core_headers",
++        "@abseil-cpp//absl/status",
++        "@abseil-cpp//absl/synchronization",
++        "@abseil-cpp//absl/time",
++    ],
++)
++
+ cc_library(
+     name = "launch_device_hub",
+     srcs = ["launch_device_hub.cc"],
+@@ -1080,7 +1109,14 @@ cc_library(
+         "@abseil-cpp//absl/status:statusor",
+         "@abseil-cpp//absl/strings",
+         "@abseil-cpp//absl/time",
+-    ],
++    ] + select({
++        "@platforms//os:windows": [
++            ":session_end_shutdown",
++            "//emulator/libs/adbkey:adb_host_server",
++            "//emulator/libs/windows:session_end_window",
++        ],
++        "//conditions:default": [],
++    }),
+ )
+ 
+ cc_test(
+diff --git a/emulator/launcher/launcher.cc b/emulator/launcher/launcher.cc
+index 0797ee7..36ef8f6 100644
+--- a/emulator/launcher/launcher.cc
++++ b/emulator/launcher/launcher.cc
+@@ -75,6 +75,11 @@
+ #include "legacy_console_controller.h"
+ #include "logging.h"
+ #include "output_buffer.h"
++#ifdef _WIN32
++#include "android/base/session_end_window.h"
++#include "goldfish/adb/adb_host_server.h"
++#include "session_end_shutdown.h"
++#endif
+ 
+ namespace android::goldfish {
+ namespace {
+@@ -141,8 +146,8 @@ absl::StatusOr<PortRange> ParsePortsSearchRangeOption(const char* raw_value) {
+     return range;
+ }
+ 
+-absl::Status send_emulator_grpc_shutdown(int serial_number,
+-                                         const std::filesystem::path& discovery_directory) {
++absl::StatusOr<std::unique_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>
++connect_emulator_grpc(int serial_number, const std::filesystem::path& discovery_directory) {
+     if (discovery_directory.empty()) {
+         return absl::InvalidArgumentError("Emulator discovery directory must not be empty");
+     }
+@@ -160,7 +165,12 @@ absl::Status send_emulator_grpc_shutdown(int serial_number,
+                             ::goldfish::discovery::EmulatorAdvertisement(discovery_directory))
+                     .BuildBlocking());
+     RETURN_IF_ERROR(client->Connect(absl::Seconds(2)));
++    return client;
++}
+ 
++absl::Status send_emulator_grpc_shutdown(int serial_number,
++                                         const std::filesystem::path& discovery_directory) {
++    ASSIGN_OR_RETURN(auto client, connect_emulator_grpc(serial_number, discovery_directory));
+     ASSIGN_OR_RETURN(auto stub, client->Stub<android::emulation::control::EmulatorController>());
+     ASSIGN_OR_RETURN(auto context, client->NewContext());
+     context->set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(500));
+@@ -172,6 +182,82 @@ absl::Status send_emulator_grpc_shutdown(int serial_number,
+             stub->setVmState(context.get(), request, &response));
+ }
+ 
++#ifdef _WIN32
++// Only a pause is undone: a snapshot being saved or loaded and an I/O error are left as they are.
++absl::Status resume_paused_vm(int serial_number, const std::filesystem::path& discovery_directory) {
++    using android::emulation::control::GrpcStatusToAbslStatus;
++    using android::emulation::control::VmRunState;
++    ASSIGN_OR_RETURN(auto client, connect_emulator_grpc(serial_number, discovery_directory));
++    ASSIGN_OR_RETURN(auto stub, client->Stub<android::emulation::control::EmulatorController>());
++    google::protobuf::Empty empty;
++    VmRunState state;
++    {
++        ASSIGN_OR_RETURN(auto context, client->NewContext());
++        context->set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(1));
++        RETURN_IF_ERROR(GrpcStatusToAbslStatus(stub->getVmState(context.get(), empty, &state)));
++    }
++    if (state.state() != VmRunState::PAUSED) {
++        return absl::OkStatus();
++    }
++    LOG(INFO) << "The VM is paused; resuming it to sync the guest";
++    state.set_state(VmRunState::RUNNING);
++    ASSIGN_OR_RETURN(auto context, client->NewContext());
++    context->set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(1));
++    return GrpcStatusToAbslStatus(stub->setVmState(context.get(), state, &empty));
++}
++
++// Windows ends processes from the highest level down. Below the ModAVD window program (0x300),
++// which shuts Android down itself and holds the session's end up for it; above the default
++// (0x280), where QEMU and the ADB server are.
++constexpr uint32_t kSessionEndShutdownLevel = 0x2C0;
++
++// How long the end of the session waits for the guest sync. Windows gives up on a process that
++// takes 5 seconds.
++constexpr absl::Duration kSessionEndSyncTimeout = absl::Seconds(3);
++
++constexpr std::chrono::milliseconds kSessionEndCommandTimeout = std::chrono::seconds(5);
++
++// The shutdown of Android's power menu. svc returns only when the guest is off, and nothing comes
++// of it when it is killed while it starts, as the end of this command's connection would. Android
++// sets the property before it does anything else.
++constexpr char kSessionEndPowerOffCommand[] =
++        "svc power shutdown >/dev/null 2>&1 & "
++        "n=0; while [ -z \"$(getprop sys.shutdown.requested)\" ] && [ $n -lt 40 ]; "
++        "do sleep 0.1; n=$((n+1)); done";
++
++SessionEndShutdown::GuestActions session_end_actions(
++        const EmulatorPorts& ports, const std::filesystem::path& discovery_directory) {
++    using ::goldfish::adb::AdbHostServer;
++    const int serial_number = ports.serial_number;
++    const int adb_port = ports.adb_port;
++    const int adb_server_port = AdbHostServer::getClientPort();
++    // These talk to the ADB server without an adb.exe: Windows may refuse to start new processes
++    // when the session is ending.
++    return {
++        .resume_vm =
++                [serial_number, discovery_directory] {
++                    if (const absl::Status s = resume_paused_vm(serial_number, discovery_directory);
++                        !s.ok()) {
++                        LOG(WARNING) << "Could not make sure that the VM is running: " << s;
++                    }
++                },
++        .register_with_adb =
++                [adb_port, adb_server_port] { AdbHostServer::notify(adb_port, adb_server_port); },
++        .sync =
++                [serial_number, adb_server_port] {
++                    return AdbHostServer::runShellCommand("sync", serial_number, adb_server_port,
++                                                          kSessionEndCommandTimeout);
++                },
++        .power_off =
++                [serial_number, adb_server_port] {
++                    return AdbHostServer::runShellCommand(kSessionEndPowerOffCommand, serial_number,
++                                                          adb_server_port,
++                                                          kSessionEndCommandTimeout);
++                },
++    };
++}
++#endif  // _WIN32
++
+ using ::goldfish::async::WhenAll;
+ using WhenAllChardevEndpoints = std::shared_ptr<WhenAll<ChardevEndpoints>>;
+ 
+@@ -661,6 +747,11 @@ class Launcher {
+         device_hub_discovery_timer_.reset();
+         emulator_exit_status_ = static_cast<int>(exit_status);
+         emulator_process_.reset();
++#ifdef _WIN32
++        if (session_end_shutdown_) {
++            session_end_shutdown_->EngineExited();
++        }
++#endif
+ 
+         finalize_qemu_spool_files();
+ 
+@@ -725,6 +816,9 @@ class Launcher {
+                 emulator_process_ = *std::move(s);
+                 qemu_pid_ = emulator_process_->GetPid();
+                 LOG(INFO) << "Running emulator as pid: " << qemu_pid_;
++#ifdef _WIN32
++                watch_session_end();
++#endif
+                 SetCrashPhase("INIT_GENERAL", /*exit_started=*/false);
+                 report_host_info_metrics();
+                 report_quickboot_metrics(emulator);
+@@ -744,6 +838,56 @@ class Launcher {
+         }
+     }
+ 
++#ifdef _WIN32
++    // Neither the launcher nor QEMU has a window of its own, so Windows ends them with the session
++    // (logoff, restart, shutdown) without a word, and the guest loses what it has not written yet.
++    // Done here and not in QEMU: the launcher lives as long, and the graphics backend may have
++    // top-level windows in QEMU's process on threads that answer no messages.
++    void watch_session_end() {
++        if (android::base::System::Get()->EnvGet("ANDROID_EMU_SESSION_END") == "0") {
++            return;
++        }
++        session_end_shutdown_ = std::make_unique<SessionEndShutdown>(
++                session_end_actions(ports_, config_.user_paths.discovery_directory));
++        auto window = android::base::SessionEndWindow::Create(
++                kSessionEndShutdownLevel,
++                {
++                    .query_end_session = [this] { session_end_shutdown_->Begin(); },
++                    .end_session = [this](bool ending) { end_session(ending); },
++                });
++        if (!window.ok()) {
++            LOG(WARNING) << "Cannot tell when Windows ends the session, which will cut the guest's "
++                            "power: "
++                         << window.status();
++            return;
++        }
++        session_end_window_ = *std::move(window);
++    }
++
++    // Runs on the window's thread.
++    void end_session(bool ending) {
++        if (!ending) {
++            LOG(INFO) << "Windows is not ending the session after all";
++            session_end_shutdown_->Cancelled();
++            return;
++        }
++        switch (session_end_shutdown_->Finish(kSessionEndSyncTimeout)) {
++        case SessionEndShutdown::Result::kSynced:
++            LOG(INFO) << "Windows is ending the session; the guest is synced";
++            break;
++        case SessionEndShutdown::Result::kEngineExited:
++            LOG(INFO) << "Windows is ending the session; the emulator has exited";
++            break;
++        case SessionEndShutdown::Result::kNotSynced:
++            LOG(WARNING) << "Windows is ending the session; the last guest sync did not finish";
++            break;
++        }
++        // Whoever is still alive after this was asked by an installer (Restart Manager) that did
++        // not go through with it: the end of the session, maybe hours later, must start afresh.
++        session_end_shutdown_->Cancelled();
++    }
++#endif  // _WIN32
++
+     void report_quickboot_metrics(const LaunchQemu& emulator) {
+         if (const auto* snapshot = emulator.get<SnapshotDevice>("snapshot")) {
+             ::goldfish::metrics::ReportQuickbootSkippedMetrics(
+@@ -830,6 +974,11 @@ class Launcher {
+     ::goldfish::async::EventLoop::ScopedTimer device_hub_discovery_timer_;
+     ::goldfish::async::EventLoop::ScopedTimer qemu_shutdown_timeout_;
+     std::shared_ptr<ModemSimulatorService> modem_simulator_service_;
++#ifdef _WIN32
++    std::unique_ptr<SessionEndShutdown> session_end_shutdown_;
++    // After what its callbacks use, so that it goes first.
++    std::unique_ptr<android::base::SessionEndWindow> session_end_window_;
++#endif
+ 
+     int emulator_exit_status_ = 0;
+     int64_t qemu_pid_ = 0;
+diff --git a/emulator/launcher/session_end_shutdown.cc b/emulator/launcher/session_end_shutdown.cc
+new file mode 100644
+index 0000000..baed3d2
+--- /dev/null
++++ b/emulator/launcher/session_end_shutdown.cc
+@@ -0,0 +1,186 @@
++// Copyright 2026 ModAVD contributors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "session_end_shutdown.h"
++
++#include <functional>
++#include <memory>
++#include <thread>
++#include <utility>
++
++#include "absl/base/thread_annotations.h"
++#include "absl/log/log.h"
++#include "absl/status/status.h"
++#include "absl/synchronization/mutex.h"
++#include "absl/time/clock.h"
++#include "absl/time/time.h"
++
++namespace android::goldfish {
++namespace {
++
++constexpr absl::Duration kSyncRetryInterval = absl::Milliseconds(500);
++constexpr absl::Duration kActionExitTimeout = absl::Seconds(1);
++
++}  // namespace
++
++struct SessionEndShutdown::State {
++    explicit State(GuestActions guest_actions) : actions(std::move(guest_actions)) {}
++
++    // Runs `task` on a thread that keeps `state` alive. Nothing joins it: an ADB server that has
++    // stopped answering would hold up the emulator's exit.
++    static void Start(const std::shared_ptr<State>& state, std::function<void(State&)> task) {
++        {
++            const absl::MutexLock lock(state->mutex);
++            ++state->running_tasks;
++        }
++        std::thread([state, task = std::move(task)] {
++            task(*state);
++            const absl::MutexLock lock(state->mutex);
++            --state->running_tasks;
++        }).detach();
++    }
++
++    void SyncAndPowerOff() ABSL_LOCKS_EXCLUDED(mutex) {
++        const absl::Time deadline = absl::Now() + kSyncRetryTimeout;
++        absl::Status sync;
++        while (true) {
++            // ADB may not know the instance (yet), so do both again when the sync fails.
++            actions.register_with_adb();
++            sync = actions.sync();
++            if (sync.ok() || absl::Now() >= deadline || WaitForEngineExit(kSyncRetryInterval)) {
++                break;
++            }
++        }
++        absl::Status power_off;
++        if (!WaitForEngineExit(absl::ZeroDuration())) {
++            if (sync.ok()) {
++                LOG(INFO) << "Guest synced; asking Android to shut down";
++            } else {
++                LOG(WARNING) << "Guest sync failed; asking Android to shut down anyway: " << sync;
++            }
++            power_off = actions.power_off();
++            if (!power_off.ok()) {
++                LOG(WARNING) << "Android shutdown request failed: " << power_off;
++            }
++        }
++        const absl::MutexLock lock(mutex);
++        --running_requests;
++        synced = sync.ok();
++        shutting_down = power_off.ok();
++    }
++
++    void SyncOnceMore() ABSL_LOCKS_EXCLUDED(mutex) {
++        const absl::Status sync = actions.sync();
++        const absl::MutexLock lock(mutex);
++        --running_syncs;
++        synced = sync.ok();
++    }
++
++    bool WaitForEngineExit(absl::Duration timeout) ABSL_LOCKS_EXCLUDED(mutex) {
++        const absl::MutexLock lock(mutex);
++        return mutex.AwaitWithTimeout(absl::Condition(&engine_exited), timeout);
++    }
++
++    const GuestActions actions;
++
++    absl::Mutex mutex;
++    bool begun ABSL_GUARDED_BY(mutex) = false;
++    bool engine_exited ABSL_GUARDED_BY(mutex) = false;
++    // SyncAndPowerOff() and SyncOnceMore() that have not returned.
++    int running_requests ABSL_GUARDED_BY(mutex) = 0;
++    int running_syncs ABSL_GUARDED_BY(mutex) = 0;
++    // How the last sync and the last shutdown request went.
++    bool synced ABSL_GUARDED_BY(mutex) = false;
++    bool shutting_down ABSL_GUARDED_BY(mutex) = false;
++    // Threads that have not returned, whatever they do.
++    int running_tasks ABSL_GUARDED_BY(mutex) = 0;
++};
++
++SessionEndShutdown::SessionEndShutdown(GuestActions actions)
++        : state_(std::make_shared<State>(std::move(actions))) {}
++
++SessionEndShutdown::~SessionEndShutdown() {
++    EngineExited();
++    const auto idle = [state = state_.get()] {
++        state->mutex.AssertReaderHeld();
++        return state->running_tasks == 0;
++    };
++    const absl::MutexLock lock(state_->mutex);
++    state_->mutex.AwaitWithTimeout(absl::Condition(&idle), kActionExitTimeout);
++}
++
++void SessionEndShutdown::Begin() {
++    {
++        const absl::MutexLock lock(state_->mutex);
++        if (state_->begun || state_->engine_exited) {
++            return;
++        }
++        state_->begun = true;
++        ++state_->running_requests;
++    }
++    LOG(INFO) << "The host session is ending; syncing the guest";
++    // Not one after the other: finding out that the VM is not paused can take seconds, and the
++    // commands sent to a paused guest get their answer once it runs again.
++    State::Start(state_, [](State& state) { state.actions.resume_vm(); });
++    State::Start(state_, [](State& state) { state.SyncAndPowerOff(); });
++}
++
++SessionEndShutdown::Result SessionEndShutdown::Finish(absl::Duration timeout) {
++    const absl::Time deadline = absl::Now() + timeout;
++    Begin();
++
++    State& state = *state_;
++    const auto requested = [&state] {
++        state.mutex.AssertReaderHeld();
++        return state.engine_exited || state.running_requests == 0;
++    };
++    {
++        const absl::MutexLock lock(state.mutex);
++        const bool in_time = state.mutex.AwaitWithDeadline(absl::Condition(&requested), deadline);
++        if (state.engine_exited) {
++            return Result::kEngineExited;
++        }
++        if (!in_time || (!state.synced && !state.shutting_down)) {
++            return Result::kNotSynced;
++        }
++        ++state.running_syncs;
++    }
++    State::Start(state_, [](State& s) { s.SyncOnceMore(); });
++
++    // Late in Android's shutdown ADB is gone and this sync fails, but init syncs too before it
++    // powers the guest off: then the emulator's exit is what is left to wait for.
++    const auto done = [&state] {
++        state.mutex.AssertReaderHeld();
++        return state.engine_exited ||
++               (state.running_syncs == 0 && (state.synced || !state.shutting_down));
++    };
++    const absl::MutexLock lock(state.mutex);
++    state.mutex.AwaitWithDeadline(absl::Condition(&done), deadline);
++    if (state.engine_exited) {
++        return Result::kEngineExited;
++    }
++    return state.running_syncs == 0 && state.synced ? Result::kSynced : Result::kNotSynced;
++}
++
++void SessionEndShutdown::Cancelled() {
++    const absl::MutexLock lock(state_->mutex);
++    state_->begun = false;
++}
++
++void SessionEndShutdown::EngineExited() {
++    const absl::MutexLock lock(state_->mutex);
++    state_->engine_exited = true;
++}
++
++}  // namespace android::goldfish
+diff --git a/emulator/launcher/session_end_shutdown.h b/emulator/launcher/session_end_shutdown.h
+new file mode 100644
+index 0000000..40941f4
+--- /dev/null
++++ b/emulator/launcher/session_end_shutdown.h
+@@ -0,0 +1,106 @@
++// Copyright 2026 ModAVD contributors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#pragma once
++
++#include <functional>
++#include <memory>
++
++#include "absl/status/status.h"
++#include "absl/time/time.h"
++
++namespace android::goldfish {
++
++/**
++ * @brief Syncs the guest and has Android shut down because the host session is ending.
++ *
++ * The host kills the emulator within seconds of saying so, which for the guest is a power cut: what
++ * its page cache still holds is lost. The sync is what matters and comes first; Android's own
++ * shutdown gets the time that is left. Knows nothing of the host's notifications, only their order:
++ * Begin(), then Finish() or Cancelled().
++ *
++ * Thread-safe. The guest is talked to on threads of this class's own, so only Finish() blocks.
++ */
++class SessionEndShutdown {
++  public:
++    /**
++     * @brief How to reach the guest. All must be set.
++     *
++     * They run on other threads, may block, and may still be running after ~SessionEndShutdown():
++     * they must own what they use.
++     */
++    struct GuestActions {
++        /// Resumes the VM if it is paused: a paused guest answers nothing.
++        std::function<void()> resume_vm;
++        /// Makes the ADB server know the instance, in case it was restarted since boot.
++        std::function<void()> register_with_adb;
++        /// Writes the guest's dirty pages out; returns once they are.
++        std::function<absl::Status()> sync;
++        /// Has Android shut itself down; returns once Android has accepted that.
++        std::function<absl::Status()> power_off;
++    };
++
++    /// What Finish() ended with.
++    enum class Result {
++        /// The guest is synced and Android is shutting down, unless it refused to.
++        kSynced,
++        /// The emulator has exited; nothing is left to lose.
++        kEngineExited,
++        /// The guest could not be synced, or not in time.
++        kNotSynced,
++    };
++
++    /// How long Begin() keeps trying to sync a guest that ADB does not reach.
++    static constexpr absl::Duration kSyncRetryTimeout = absl::Seconds(5);
++
++    explicit SessionEndShutdown(GuestActions actions);
++    /// Same as EngineExited(), then gives the running actions a second to return.
++    ~SessionEndShutdown();
++
++    SessionEndShutdown(const SessionEndShutdown&) = delete;
++    SessionEndShutdown& operator=(const SessionEndShutdown&) = delete;
++    SessionEndShutdown(SessionEndShutdown&&) = delete;
++    SessionEndShutdown& operator=(SessionEndShutdown&&) = delete;
++
++    /// The session may be about to end: starts the sync and then Android's shutdown. Returns at
++    /// once, and does nothing if they have been started already.
++    void Begin();
++
++    /**
++     * @brief The session is ending and the host is about to kill the emulator: waits until the
++     * guest is synced.
++     *
++     * Calls Begin(), in case nobody has. Waits for Android to accept the shutdown too, so that an
++     * emulator which outlives this process goes away by itself, and then syncs once more what
++     * Android has written since.
++     *
++     * @param timeout The longest time to wait.
++     */
++    Result Finish(absl::Duration timeout);
++
++    /// The session goes on after all. A shutdown under way cannot be called back, but the next
++    /// Begin() starts anew in case Android did not go through with it.
++    void Cancelled();
++
++    /// The emulator has exited: ends a wait in Finish() and keeps later calls from doing anything.
++    void EngineExited();
++
++  private:
++    struct State;
++
++    // Outlives this object while an action is running.
++    const std::shared_ptr<State> state_;
++};
++
++}  // namespace android::goldfish
+diff --git a/emulator/launcher/session_end_shutdown_test.cc b/emulator/launcher/session_end_shutdown_test.cc
+new file mode 100644
+index 0000000..035362d
+--- /dev/null
++++ b/emulator/launcher/session_end_shutdown_test.cc
+@@ -0,0 +1,329 @@
++// Copyright 2026 ModAVD contributors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "session_end_shutdown.h"
++
++#include <memory>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include "absl/base/thread_annotations.h"
++#include "absl/status/status.h"
++#include "absl/synchronization/mutex.h"
++#include "absl/synchronization/notification.h"
++#include "absl/time/clock.h"
++#include "absl/time/time.h"
++#include "gmock/gmock.h"
++#include "gtest/gtest.h"
++
++namespace android::goldfish {
++namespace {
++
++using ::testing::Contains;
++using ::testing::ElementsAre;
++using ::testing::IsEmpty;
++using ::testing::Not;
++using Result = SessionEndShutdown::Result;
++
++constexpr absl::Duration kLong = absl::Seconds(20);
++constexpr absl::Duration kShort = absl::Milliseconds(100);
++
++// The guest: records what it is asked for, in order. The actions share it, as they may outlive the
++// test's SessionEndShutdown.
++class FakeGuest {
++  public:
++    // What the sync and the power-off answer, and whether they answer at all.
++    void SetSync(absl::Status status) {
++        const absl::MutexLock lock(mutex_);
++        sync_status_ = std::move(status);
++    }
++    void SetPowerOff(absl::Status status) {
++        const absl::MutexLock lock(mutex_);
++        power_off_status_ = std::move(status);
++    }
++    void BlockSync(bool blocked) {
++        const absl::MutexLock lock(mutex_);
++        sync_blocked_ = blocked;
++    }
++    void BlockPowerOff(bool blocked) {
++        const absl::MutexLock lock(mutex_);
++        power_off_blocked_ = blocked;
++    }
++    void BlockResume(bool blocked) {
++        const absl::MutexLock lock(mutex_);
++        resume_blocked_ = blocked;
++    }
++
++    std::vector<std::string> calls() const {
++        const absl::MutexLock lock(mutex_);
++        return calls_;
++    }
++
++    bool WaitForCall(const std::string& call, int times) const {
++        const auto called = [&] {
++            mutex_.AssertReaderHeld();
++            int count = 0;
++            for (const std::string& c : calls_) {
++                count += c == call ? 1 : 0;
++            }
++            return count >= times;
++        };
++        const absl::MutexLock lock(mutex_);
++        return mutex_.AwaitWithTimeout(absl::Condition(&called), kLong);
++    }
++
++    static SessionEndShutdown::GuestActions Actions(const std::shared_ptr<FakeGuest>& guest) {
++        return {
++            .resume_vm =
++                    [guest] {
++                        const absl::MutexLock lock(guest->mutex_);
++                        guest->calls_.push_back("resume");
++                        guest->mutex_.Await(absl::Condition(
++                                +[](bool* blocked) { return !*blocked; }, &guest->resume_blocked_));
++                    },
++            .register_with_adb =
++                    [guest] {
++                        const absl::MutexLock lock(guest->mutex_);
++                        guest->calls_.push_back("register");
++                    },
++            .sync =
++                    [guest] {
++                        const absl::MutexLock lock(guest->mutex_);
++                        guest->calls_.push_back("sync");
++                        guest->mutex_.Await(absl::Condition(
++                                +[](bool* blocked) { return !*blocked; }, &guest->sync_blocked_));
++                        return guest->sync_status_;
++                    },
++            .power_off =
++                    [guest] {
++                        const absl::MutexLock lock(guest->mutex_);
++                        guest->calls_.push_back("power_off");
++                        guest->mutex_.Await(absl::Condition(
++                                +[](bool* blocked) { return !*blocked; },
++                                &guest->power_off_blocked_));
++                        return guest->power_off_status_;
++                    },
++        };
++    }
++
++  private:
++    mutable absl::Mutex mutex_;
++    std::vector<std::string> calls_ ABSL_GUARDED_BY(mutex_);
++    absl::Status sync_status_ ABSL_GUARDED_BY(mutex_);
++    absl::Status power_off_status_ ABSL_GUARDED_BY(mutex_);
++    bool sync_blocked_ ABSL_GUARDED_BY(mutex_) = false;
++    bool power_off_blocked_ ABSL_GUARDED_BY(mutex_) = false;
++    bool resume_blocked_ ABSL_GUARDED_BY(mutex_) = false;
++};
++
++class SessionEndShutdownTest : public testing::Test {
++  protected:
++    // The calls that go one after the other; "resume" runs beside them.
++    std::vector<std::string> CallsButResume() const {
++        std::vector<std::string> calls = guest_->calls();
++        std::erase(calls, "resume");
++        return calls;
++    }
++
++    const std::shared_ptr<FakeGuest> guest_ = std::make_shared<FakeGuest>();
++    SessionEndShutdown shutdown_{FakeGuest::Actions(guest_)};
++};
++
++TEST_F(SessionEndShutdownTest, BeginSyncsBeforeItShutsAndroidDown) {
++    shutdown_.Begin();
++    ASSERT_TRUE(guest_->WaitForCall("power_off", 1));
++    ASSERT_TRUE(guest_->WaitForCall("resume", 1));
++    EXPECT_THAT(CallsButResume(), ElementsAre("register", "sync", "power_off"));
++}
++
++TEST_F(SessionEndShutdownTest, BeginDoesNotWaitForTheGuest) {
++    guest_->BlockResume(true);
++    guest_->BlockSync(true);
++    shutdown_.Begin();
++    // Windows may ask twice.
++    shutdown_.Begin();
++    ASSERT_TRUE(guest_->WaitForCall("sync", 1));
++    EXPECT_THAT(CallsButResume(), ElementsAre("register", "sync"));
++    guest_->BlockResume(false);
++    guest_->BlockSync(false);
++    ASSERT_TRUE(guest_->WaitForCall("power_off", 1));
++    EXPECT_THAT(CallsButResume(), ElementsAre("register", "sync", "power_off"));
++}
++
++// Finding out whether the VM is paused may take as long as the host gives us.
++TEST_F(SessionEndShutdownTest, SyncDoesNotWaitForTheResume) {
++    guest_->BlockResume(true);
++    shutdown_.Begin();
++    EXPECT_EQ(shutdown_.Finish(kLong), Result::kSynced);
++    guest_->BlockResume(false);
++}
++
++TEST_F(SessionEndShutdownTest, FinishWaitsForTheSyncUnderWay) {
++    guest_->BlockSync(true);
++    shutdown_.Begin();
++    ASSERT_TRUE(guest_->WaitForCall("sync", 1));
++    EXPECT_EQ(shutdown_.Finish(kShort), Result::kNotSynced);
++    guest_->BlockSync(false);
++    EXPECT_EQ(shutdown_.Finish(kLong), Result::kSynced);
++}
++
++// Android goes on writing after the first sync, and all the more as it shuts down.
++TEST_F(SessionEndShutdownTest, FinishSyncsOnceMoreAfterTheShutdownRequest) {
++    shutdown_.Begin();
++    EXPECT_EQ(shutdown_.Finish(kLong), Result::kSynced);
++    EXPECT_THAT(CallsButResume(), ElementsAre("register", "sync", "power_off", "sync"));
++}
++
++TEST_F(SessionEndShutdownTest, FinishWithoutBeginStartsEverything) {
++    EXPECT_EQ(shutdown_.Finish(kLong), Result::kSynced);
++    EXPECT_THAT(CallsButResume(), ElementsAre("register", "sync", "power_off", "sync"));
++}
++
++// Killed before that, this process would leave a running guest behind if the session goes on.
++TEST_F(SessionEndShutdownTest, FinishWaitsUntilAndroidAcceptsTheShutdown) {
++    guest_->BlockPowerOff(true);
++    absl::Notification finished;
++    std::thread window([&] {
++        EXPECT_EQ(shutdown_.Finish(kLong), Result::kSynced);
++        finished.Notify();
++    });
++    ASSERT_TRUE(guest_->WaitForCall("power_off", 1));
++    EXPECT_FALSE(finished.WaitForNotificationWithTimeout(kShort));
++    guest_->BlockPowerOff(false);
++    window.join();
++}
++
++TEST_F(SessionEndShutdownTest, FinishSyncsAGuestThatRefusesToShutDown) {
++    guest_->SetPowerOff(absl::UnavailableError("closed"));
++    EXPECT_EQ(shutdown_.Finish(kLong), Result::kSynced);
++    EXPECT_THAT(CallsButResume(), ElementsAre("register", "sync", "power_off", "sync"));
++}
++
++TEST_F(SessionEndShutdownTest, FinishIsBounded) {
++    guest_->BlockSync(true);
++    const absl::Time start = absl::Now();
++    EXPECT_EQ(shutdown_.Finish(kShort), Result::kNotSynced);
++    EXPECT_GE(absl::Now() - start, kShort);
++    EXPECT_LT(absl::Now() - start, kLong);
++    guest_->BlockSync(false);
++}
++
++TEST_F(SessionEndShutdownTest, RetriesUntilAdbReachesTheGuest) {
++    guest_->SetSync(absl::UnavailableError("device offline"));
++    shutdown_.Begin();
++    ASSERT_TRUE(guest_->WaitForCall("sync", 2));
++    EXPECT_THAT(guest_->calls(), Not(Contains("power_off")));
++    guest_->SetSync(absl::OkStatus());
++    EXPECT_EQ(shutdown_.Finish(kLong), Result::kSynced);
++    ASSERT_TRUE(guest_->WaitForCall("power_off", 1));
++}
++
++TEST_F(SessionEndShutdownTest, AsksForTheShutdownEvenWhenTheSyncFails) {
++    guest_->SetSync(absl::UnavailableError("device offline"));
++    guest_->SetPowerOff(absl::UnavailableError("device offline"));
++    shutdown_.Begin();
++    ASSERT_TRUE(guest_->WaitForCall("power_off", 1));
++    // ADB does not reach the guest: nothing is left to try or to wait for.
++    const std::vector<std::string> before = guest_->calls();
++    const absl::Time start = absl::Now();
++    EXPECT_EQ(shutdown_.Finish(kLong), Result::kNotSynced);
++    EXPECT_LT(absl::Now() - start, kLong / 2);
++    EXPECT_EQ(guest_->calls(), before);
++}
++
++// Late in Android's shutdown ADB is gone, and the sync of Finish() fails.
++TEST_F(SessionEndShutdownTest, FinishWaitsForTheEngineWhenAdbIsGone) {
++    shutdown_.Begin();
++    ASSERT_TRUE(guest_->WaitForCall("power_off", 1));
++    guest_->SetSync(absl::UnavailableError("closed"));
++    EXPECT_EQ(shutdown_.Finish(kShort), Result::kNotSynced);
++
++    std::thread engine([this] {
++        EXPECT_TRUE(guest_->WaitForCall("sync", 3));
++        shutdown_.EngineExited();
++    });
++    EXPECT_EQ(shutdown_.Finish(kLong), Result::kEngineExited);
++    engine.join();
++}
++
++TEST_F(SessionEndShutdownTest, EngineExitEndsTheWait) {
++    guest_->BlockSync(true);
++    absl::Notification finished;
++    std::thread window([&] {
++        EXPECT_EQ(shutdown_.Finish(kLong), Result::kEngineExited);
++        finished.Notify();
++    });
++    ASSERT_TRUE(guest_->WaitForCall("sync", 1));
++    shutdown_.EngineExited();
++    EXPECT_TRUE(finished.WaitForNotificationWithTimeout(kLong / 2));
++    window.join();
++    guest_->BlockSync(false);
++}
++
++TEST_F(SessionEndShutdownTest, DoesNothingOnceTheEngineHasExited) {
++    shutdown_.EngineExited();
++    shutdown_.Begin();
++    EXPECT_EQ(shutdown_.Finish(kLong), Result::kEngineExited);
++    EXPECT_THAT(guest_->calls(), IsEmpty());
++}
++
++// The user kept the session and Android refused to shut down: the next time counts again.
++TEST_F(SessionEndShutdownTest, BeginsAnewAfterTheSessionWentOn) {
++    shutdown_.Begin();
++    ASSERT_TRUE(guest_->WaitForCall("power_off", 1));
++    shutdown_.Cancelled();
++    shutdown_.Begin();
++    ASSERT_TRUE(guest_->WaitForCall("power_off", 2));
++    EXPECT_THAT(CallsButResume(),
++                ElementsAre("register", "sync", "power_off", "register", "sync", "power_off"));
++}
++
++// An installer asked while ADB did not reach the guest yet, and the launcher lives on.
++TEST_F(SessionEndShutdownTest, BeginsAnewAfterAFailedAttempt) {
++    guest_->SetSync(absl::UnavailableError("device offline"));
++    guest_->SetPowerOff(absl::UnavailableError("device offline"));
++    EXPECT_EQ(shutdown_.Finish(kLong), Result::kNotSynced);
++    shutdown_.Cancelled();
++
++    guest_->SetSync(absl::OkStatus());
++    guest_->SetPowerOff(absl::OkStatus());
++    const size_t before = guest_->calls().size();
++    EXPECT_EQ(shutdown_.Finish(kLong), Result::kSynced);
++    std::vector<std::string> calls = guest_->calls();
++    calls.erase(calls.begin(), calls.begin() + static_cast<ptrdiff_t>(before));
++    std::erase(calls, "resume");
++    EXPECT_THAT(calls, ElementsAre("register", "sync", "power_off", "sync"));
++}
++
++// An ADB server that never answers must not keep the launcher from exiting.
++TEST(SessionEndShutdownLifetimeTest, DestructionDoesNotWaitForAStuckAction) {
++    const auto guest = std::make_shared<FakeGuest>();
++    guest->BlockSync(true);
++    const absl::Time start = absl::Now();
++    {
++        SessionEndShutdown shutdown(FakeGuest::Actions(guest));
++        shutdown.Begin();
++        ASSERT_TRUE(guest->WaitForCall("sync", 1));
++    }
++    EXPECT_LT(absl::Now() - start, kLong / 2);
++    // The action returns to a SessionEndShutdown that is gone.
++    guest->BlockSync(false);
++    absl::SleepFor(kShort);
++    EXPECT_THAT(guest->calls(), Not(Contains("power_off")));
++}
++
++}  // namespace
++}  // namespace android::goldfish
+diff --git a/emulator/libs/windows/ARCHITECTURE.md b/emulator/libs/windows/ARCHITECTURE.md
+index 3c6d7b0..8528661 100644
+--- a/emulator/libs/windows/ARCHITECTURE.md
++++ b/emulator/libs/windows/ARCHITECTURE.md
+@@ -10,6 +10,7 @@
+ | :--- | :--- | :--- | :--- |
+ | `Win32Utils`, `Win32UnicodeString` | `:win32_utils` | `include/android/base/win32_utils.h`, `include/android/base/win32_unicode_string.h` | `Win32Utils::getErrorString(DWORD)` (UTF-8 `FormatMessage` text), `getWindowsVersion()`, and UTF-8 ↔ UTF-16 `Win32UnicodeString` conversion helpers. |
+ | `Win32Security` | `:win32_security` | `include/android/base/win32_security.h` | `GetCurrentUserSid()`, `GetLocalSystemSid()`, and `SetPrivateDacl()` for owner-only Windows security descriptors. |
++| `SessionEndWindow` | `:session_end_window` | `include/android/base/session_end_window.h` | Hidden top-level window that tells a program without windows that Windows is logging off, restarting or shutting down. |
+ | `ScopedFileHandle` | `:scoped_file_handle` | `include/android/base/scoped_file_handle.h` | RAII wrapper closing Win32 `HANDLE` values via `CloseHandle`. |
+ | `ScopedLocalMem` | `:scoped_local_mem` | `include/android/base/scoped_local_mem.h` | RAII wrapper freeing Win32 `LocalAlloc` buffers via `LocalFree`. |
+ | `ScopedRegKey` | `:scoped_reg_key` | `include/android/base/scoped_reg_key.h` | RAII wrapper closing Win32 `HKEY` registry handles. |
+@@ -17,10 +18,11 @@
+ 
+ ## Dependencies
+ 
+-*   **Core:** `//emulator/libs/base`, `@abseil-cpp//absl/status:statusor`, `@abseil-cpp//absl/strings`, `@abseil-cpp//absl/strings:str_format`.
++*   **Core:** `//emulator/libs/base`, `@abseil-cpp//absl/status:statusor`, `@abseil-cpp//absl/strings`, `@abseil-cpp//absl/strings:str_format`; `:session_end_window` also uses `@abseil-cpp//absl/log` and `@abseil-cpp//absl/synchronization`.
+ *   **Platform:** Every target sets `target_compatible_with = ["@platforms//os:windows"]`. Gate dependents behind `select({"@platforms//os:windows": [...], "//conditions:default": []})`.
+ 
+ ## Threading Model
+ 
+ *   **Stateless Utilities:** `Win32Utils` and `Win32Security` static helpers are thread-safe.
++*   **`SessionEndWindow`:** Owns a thread; its callbacks run there, and its destructor waits for a callback that is running.
+ *   **RAII Wrappers:** Move-only single-owner semantics; `ScopedComInitializer` is thread-affine to the COM apartment thread that constructed it.
+diff --git a/emulator/libs/windows/BUILD.bazel b/emulator/libs/windows/BUILD.bazel
+index e4cb259..1de93e3 100644
+--- a/emulator/libs/windows/BUILD.bazel
++++ b/emulator/libs/windows/BUILD.bazel
+@@ -42,6 +42,31 @@ cc_library(
+     deps = ["//emulator/libs/base"],
+ )
+ 
++cc_library(
++    name = "session_end_window",
++    srcs = ["session_end_window.cc"],
++    hdrs = ["include/android/base/session_end_window.h"],
++    implementation_deps = [
++        ":win32_utils",
++        "@abseil-cpp//absl/log",
++        "@abseil-cpp//absl/strings",
++        "@abseil-cpp//absl/synchronization",
++    ],
++    includes = ["include"],
++    linkopts = select({
++        "@platforms//os:windows": [
++            "-DEFAULTLIB:User32.lib",
++        ],
++        "//conditions:default": [],
++    }),
++    target_compatible_with = ["@platforms//os:windows"],
++    visibility = ["//visibility:public"],
++    deps = [
++        "@abseil-cpp//absl/status",
++        "@abseil-cpp//absl/status:statusor",
++    ],
++)
++
+ cc_library(
+     name = "win32_utils",
+     srcs = [
+@@ -96,6 +121,19 @@ cc_test(
+     ],
+ )
+ 
++cc_test(
++    name = "session_end_window_test",
++    size = "small",
++    srcs = ["session_end_window_test.cc"],
++    target_compatible_with = ["@platforms//os:windows"],
++    visibility = ["//visibility:public"],
++    deps = [
++        ":session_end_window",
++        "//emulator/libs/test:googletest_main",
++        "@abseil-cpp//absl/status:statusor",
++    ],
++)
++
+ cc_test(
+     name = "win32_utils_test",
+     size = "small",
+diff --git a/emulator/libs/windows/include/android/base/session_end_window.h b/emulator/libs/windows/include/android/base/session_end_window.h
+new file mode 100644
+index 0000000..5676d0e
+--- /dev/null
++++ b/emulator/libs/windows/include/android/base/session_end_window.h
+@@ -0,0 +1,93 @@
++// Copyright 2026 ModAVD contributors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <thread>
++
++#include "absl/status/status.h"
++#include "absl/status/statusor.h"
++
++namespace android {
++namespace base {
++
++/**
++ * @brief Tells a program without a window that the Windows session is ending.
++ *
++ * Windows announces a logoff, restart or shutdown with WM_QUERYENDSESSION and WM_ENDSESSION, sent
++ * to top-level windows only. A console control handler is no substitute: a process that has loaded
++ * user32.dll gets no CTRL_LOGOFF_EVENT or CTRL_SHUTDOWN_EVENT. This class owns a hidden top-level
++ * window (a message-only window gets neither message) on a thread of its own.
++ *
++ * Windows ends a process without a visible window when it takes longer than 5 seconds over either
++ * message, and cannot be held up by one that refuses: WM_QUERYENDSESSION is always answered with
++ * TRUE.
++ */
++class SessionEndWindow {
++  public:
++    /// Both run on the window's thread and may block it, for less than the 5 seconds.
++    struct Callbacks {
++        /// WM_QUERYENDSESSION: the session may be about to end. Start here, do not wait. Not
++        /// called when an installer asks for this program only (ENDSESSION_CLOSEAPP).
++        std::function<void()> query_end_session;
++        /// WM_ENDSESSION: with `ending` true Windows ends the process as soon as this returns,
++        /// except that an installer may leave it running; with false the session goes on after
++        /// all.
++        std::function<void(bool ending)> end_session;
++    };
++
++    /**
++     * @brief Creates the window and starts its thread.
++     *
++     * @param shutdown_level When Windows tells this process about the session's end, as in
++     *     SetProcessShutdownParameters(): higher levels come first, the default is 0x280. Applies
++     *     to the whole process and stays after the window is gone.
++     * @param callbacks Must both be set.
++     * @return The window, or the reason Windows gave for not creating it.
++     */
++    static absl::StatusOr<std::unique_ptr<SessionEndWindow>> Create(uint32_t shutdown_level,
++                                                                    Callbacks callbacks);
++
++    /**
++     * @brief Destroys the window. Waits for a callback that is running, so it must not be called
++     * from one.
++     */
++    ~SessionEndWindow();
++
++    SessionEndWindow(const SessionEndWindow&) = delete;
++    SessionEndWindow& operator=(const SessionEndWindow&) = delete;
++    SessionEndWindow(SessionEndWindow&&) = delete;
++    SessionEndWindow& operator=(SessionEndWindow&&) = delete;
++
++    /// The window's HWND, for tests.
++    void* handle() const { return window_; }
++
++  private:
++    // The window procedure, which needs windows.h.
++    struct Proc;
++
++    explicit SessionEndWindow(Callbacks callbacks);
++
++    absl::Status CreateOnThisThread();
++
++    const Callbacks callbacks_;
++    // An HWND. Written by the thread before Create() returns.
++    void* window_ = nullptr;
++    std::thread thread_;
++};
++
++}  // namespace base
++}  // namespace android
+diff --git a/emulator/libs/windows/session_end_window.cc b/emulator/libs/windows/session_end_window.cc
+new file mode 100644
+index 0000000..b76142c
+--- /dev/null
++++ b/emulator/libs/windows/session_end_window.cc
+@@ -0,0 +1,147 @@
++// Copyright 2026 ModAVD contributors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/base/session_end_window.h"
++
++#include <windows.h>
++
++#include <memory>
++#include <string_view>
++#include <thread>
++#include <utility>
++
++#include "absl/log/log.h"
++#include "absl/status/status.h"
++#include "absl/status/statusor.h"
++#include "absl/strings/str_cat.h"
++#include "absl/synchronization/notification.h"
++
++#include "android/base/win32_utils.h"
++
++namespace android {
++namespace base {
++namespace {
++
++constexpr wchar_t kWindowClass[] = L"ModAVDSessionEnd";
++constexpr wchar_t kWindowTitle[] = L"ModAVD";
++
++// Posted by the destructor: destroy the window and end its thread.
++constexpr UINT kQuitMessage = WM_APP + 1;
++
++absl::Status LastError(std::string_view what) {
++    const DWORD error = GetLastError();
++    return absl::InternalError(
++            absl::StrCat(what, " failed: ", Win32Utils::getErrorString(error), " (", error, ")"));
++}
++
++}  // namespace
++
++struct SessionEndWindow::Proc {
++    static LRESULT CALLBACK Run(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
++        if (message == WM_NCCREATE) {
++            const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
++            SetWindowLongPtrW(window, GWLP_USERDATA,
++                              reinterpret_cast<LONG_PTR>(create->lpCreateParams));
++        }
++        const auto* self =
++                reinterpret_cast<const SessionEndWindow*>(GetWindowLongPtrW(window, GWLP_USERDATA));
++        if (self == nullptr) {
++            return DefWindowProcW(window, message, wparam, lparam);
++        }
++        switch (message) {
++        case WM_QUERYENDSESSION:
++            // An installer asks through the Restart Manager, and gives up when another program
++            // refuses: nothing may be started for that yet. WM_ENDSESSION follows if it is meant.
++            if (lparam != ENDSESSION_CLOSEAPP) {
++                self->callbacks_.query_end_session();
++            }
++            return TRUE;
++        case WM_ENDSESSION:
++            self->callbacks_.end_session(wparam != FALSE);
++            return 0;
++        case WM_CLOSE:
++            // Only the owner closes the window; taskkill without /F would too.
++            return 0;
++        case kQuitMessage:
++            DestroyWindow(window);
++            return 0;
++        case WM_DESTROY:
++            PostQuitMessage(0);
++            return 0;
++        default:
++            return DefWindowProcW(window, message, wparam, lparam);
++        }
++    }
++};
++
++SessionEndWindow::SessionEndWindow(Callbacks callbacks) : callbacks_(std::move(callbacks)) {}
++
++absl::StatusOr<std::unique_ptr<SessionEndWindow>> SessionEndWindow::Create(uint32_t shutdown_level,
++                                                                           Callbacks callbacks) {
++    if (!SetProcessShutdownParameters(shutdown_level, 0)) {
++        // The window still works, only the order among the processes is not the wanted one.
++        LOG(WARNING) << LastError("SetProcessShutdownParameters");
++    }
++
++    auto self = std::unique_ptr<SessionEndWindow>(new SessionEndWindow(std::move(callbacks)));
++    absl::Notification created;
++    absl::Status status;
++    self->thread_ = std::thread([self = self.get(), &created, &status] {
++        status = self->CreateOnThisThread();
++        const bool ok = status.ok();
++        // `created` and `status` are gone once the caller wakes up.
++        created.Notify();
++        if (!ok) {
++            return;
++        }
++        MSG message;
++        while (GetMessageW(&message, nullptr, 0, 0) > 0) {
++            DispatchMessageW(&message);
++        }
++    });
++    created.WaitForNotification();
++    if (!status.ok()) {
++        return status;
++    }
++    return self;
++}
++
++SessionEndWindow::~SessionEndWindow() {
++    if (window_ != nullptr) {
++        PostMessageW(static_cast<HWND>(window_), kQuitMessage, 0, 0);
++    }
++    if (thread_.joinable()) {
++        thread_.join();
++    }
++}
++
++absl::Status SessionEndWindow::CreateOnThisThread() {
++    const HINSTANCE instance = GetModuleHandleW(nullptr);
++    const WNDCLASSEXW window_class = {
++        .cbSize = sizeof(window_class),
++        .lpfnWndProc = &Proc::Run,
++        .hInstance = instance,
++        .lpszClassName = kWindowClass,
++    };
++    // The class stays registered for the life of the process.
++    if (!RegisterClassExW(&window_class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
++        return LastError("RegisterClassExW");
++    }
++    // No parent: that makes it a top-level window. It is never shown.
++    window_ = CreateWindowExW(0, kWindowClass, kWindowTitle, WS_OVERLAPPED, 0, 0, 0, 0,
++                              /*hWndParent=*/nullptr, /*hMenu=*/nullptr, instance, this);
++    return window_ != nullptr ? absl::OkStatus() : LastError("CreateWindowExW");
++}
++
++}  // namespace base
++}  // namespace android
+diff --git a/emulator/libs/windows/session_end_window_test.cc b/emulator/libs/windows/session_end_window_test.cc
+new file mode 100644
+index 0000000..bbdf751
+--- /dev/null
++++ b/emulator/libs/windows/session_end_window_test.cc
+@@ -0,0 +1,137 @@
++// Copyright 2026 ModAVD contributors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/base/session_end_window.h"
++
++#include <windows.h>
++
++#include <atomic>
++#include <memory>
++#include <thread>
++#include <utility>
++
++#include "absl/status/statusor.h"
++#include "gtest/gtest.h"
++
++namespace android {
++namespace base {
++namespace {
++
++constexpr uint32_t kLevel = 0x2C0;
++
++class SessionEndWindowTest : public testing::Test {
++  protected:
++    void SetUp() override {
++        absl::StatusOr<std::unique_ptr<SessionEndWindow>> window = SessionEndWindow::Create(
++                kLevel, {
++                            .query_end_session = [this] { ++queries_; },
++                            .end_session = [this](bool ending) { ++(ending ? ends_ : cancels_); },
++                        });
++        ASSERT_TRUE(window.ok()) << window.status();
++        window_ = *std::move(window);
++    }
++
++    HWND hwnd() const { return static_cast<HWND>(window_->handle()); }
++
++    std::atomic<int> queries_ = 0;
++    std::atomic<int> ends_ = 0;
++    std::atomic<int> cancels_ = 0;
++    std::unique_ptr<SessionEndWindow> window_;
++};
++
++// Windows does not send the session messages to a message-only window, and EnumWindows() does not
++// list one either.
++TEST_F(SessionEndWindowTest, IsAHiddenTopLevelWindow) {
++    struct Search {
++        HWND window;
++        bool found;
++    } search = {.window = hwnd(), .found = false};
++    EnumWindows(
++            [](HWND window, LPARAM lparam) -> BOOL {
++                auto* s = reinterpret_cast<Search*>(lparam);
++                s->found = s->found || window == s->window;
++                return TRUE;
++            },
++            reinterpret_cast<LPARAM>(&search));
++    EXPECT_TRUE(search.found);
++    EXPECT_FALSE(IsWindowVisible(hwnd()));
++    EXPECT_NE(GetWindowThreadProcessId(hwnd(), nullptr), GetCurrentThreadId());
++}
++
++TEST_F(SessionEndWindowTest, SetsTheShutdownLevel) {
++    DWORD level = 0;
++    DWORD flags = 0;
++    ASSERT_TRUE(GetProcessShutdownParameters(&level, &flags));
++    EXPECT_EQ(level, kLevel);
++    EXPECT_EQ(flags, 0u);
++}
++
++TEST_F(SessionEndWindowTest, AgreesToTheSessionEnd) {
++    EXPECT_EQ(SendMessageW(hwnd(), WM_QUERYENDSESSION, 0, ENDSESSION_LOGOFF), TRUE);
++    EXPECT_EQ(queries_, 1);
++    EXPECT_EQ(ends_, 0);
++
++    EXPECT_EQ(SendMessageW(hwnd(), WM_ENDSESSION, TRUE, ENDSESSION_LOGOFF), 0);
++    EXPECT_EQ(queries_, 1);
++    EXPECT_EQ(ends_, 1);
++    EXPECT_EQ(cancels_, 0);
++}
++
++TEST_F(SessionEndWindowTest, TellsWhenTheSessionGoesOn) {
++    EXPECT_EQ(SendMessageW(hwnd(), WM_QUERYENDSESSION, 0, 0), TRUE);
++    EXPECT_EQ(SendMessageW(hwnd(), WM_ENDSESSION, FALSE, 0), 0);
++    EXPECT_EQ(ends_, 0);
++    EXPECT_EQ(cancels_, 1);
++}
++
++// The Restart Manager asks every program before it closes one, and closes none if one refuses.
++TEST_F(SessionEndWindowTest, StartsNothingWhenAnInstallerOnlyAsks) {
++    EXPECT_EQ(SendMessageW(hwnd(), WM_QUERYENDSESSION, 0, ENDSESSION_CLOSEAPP), TRUE);
++    EXPECT_EQ(SendMessageW(hwnd(), WM_ENDSESSION, FALSE, ENDSESSION_CLOSEAPP), 0);
++    EXPECT_EQ(queries_, 0);
++    EXPECT_EQ(cancels_, 1);
++
++    EXPECT_EQ(SendMessageW(hwnd(), WM_QUERYENDSESSION, 0, ENDSESSION_CLOSEAPP), TRUE);
++    EXPECT_EQ(SendMessageW(hwnd(), WM_ENDSESSION, TRUE, ENDSESSION_CLOSEAPP), 0);
++    EXPECT_EQ(queries_, 0);
++    EXPECT_EQ(ends_, 1);
++
++    // The end of the session is not an installer's request, even when it comes with the flag.
++    EXPECT_EQ(SendMessageW(hwnd(), WM_QUERYENDSESSION, 0,
++                           static_cast<LPARAM>(ENDSESSION_CLOSEAPP | ENDSESSION_LOGOFF)),
++              TRUE);
++    EXPECT_EQ(queries_, 1);
++}
++
++// taskkill without /F sends WM_CLOSE to every top-level window.
++TEST_F(SessionEndWindowTest, StaysOpenOnClose) {
++    SendMessageW(hwnd(), WM_CLOSE, 0, 0);
++    EXPECT_TRUE(IsWindow(hwnd()));
++    EXPECT_EQ(SendMessageW(hwnd(), WM_QUERYENDSESSION, 0, 0), TRUE);
++    EXPECT_EQ(queries_, 1);
++}
++
++TEST_F(SessionEndWindowTest, IsGoneAfterDestructionAndCanBeCreatedAgain) {
++    const HWND first = hwnd();
++    window_.reset();
++    EXPECT_FALSE(IsWindow(first));
++
++    SetUp();
++    ASSERT_NE(window_, nullptr);
++    EXPECT_EQ(SendMessageW(hwnd(), WM_QUERYENDSESSION, 0, 0), TRUE);
++    EXPECT_EQ(queries_, 1);
++}
++
++}  // namespace
++}  // namespace base
++}  // namespace android

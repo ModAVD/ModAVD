@@ -1,0 +1,854 @@
+From eec8fbe6f118dc3ce0bf1207ece9636b0ca50eaa Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:23:05 +0100
+Subject: [PATCH] test: cover host socket handling on Windows
+
+nonblocktest interposes libc calls with dlsym() and is not built on
+Windows. Add winsocktest, a Windows-only test in which a minimal guest
+talks to host sockets on the loopback interface, polled like QEMU's main
+loop does it, with select() and with WSAPoll():
+
+- connects that succeed, are refused, end normally or are reset
+- keepalive on outbound but not on forwarded connections
+- a timed out connection resets the guest's
+- limit, expiry and replies of echo requests sent as UDP
+
+It needs UDP port 7 to be free on 127.0.0.1 and ::1 and takes about
+13 s, mostly for Winsock to give up on six refused connects.
+
+Test: built with the emulator's clang-cl and a small stand-in for glib,
+and run on Windows 11: passes with the four preceding changes. Without
+them the checks for refused connects, keepalive, time-outs and echo
+requests fail.
+
+It also passes with Bazel.
+
+Refs ModAVD/ModAVD#821
+---
+ BUILD.bazel        |  11 +
+ test/winsocktest.c | 797 +++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 808 insertions(+)
+ create mode 100644 test/winsocktest.c
+
+diff --git a/BUILD.bazel b/BUILD.bazel
+index 72246ea..7cddec5 100644
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -176,3 +176,14 @@ cc_test(
+         "@glib//glib",
+     ],
+ )
++
++cc_test(
++    name = "winsocktest",
++    size = "small",
++    srcs = ["test/winsocktest.c"],
++    target_compatible_with = ["@platforms//os:windows"],
++    deps = [
++        ":libslirp",
++        "@glib//glib",
++    ],
++)
+diff --git a/test/winsocktest.c b/test/winsocktest.c
+new file mode 100644
+index 0000000..b9f7070
+--- /dev/null
++++ b/test/winsocktest.c
+@@ -0,0 +1,797 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++/*
++ * Tests how libslirp handles host sockets on Windows: failed non-blocking
++ * connects, dead connections and echo requests sent as UDP.
++ *
++ * A minimal guest talks to host sockets on the loopback interface only. The
++ * sockets are polled the way QEMU's Windows main loop does it: without a
++ * timeout, first, and then a wait on the event of WSAEventSelect().
++ */
++
++#define FD_SETSIZE 1024
++#include "slirp.h"
++
++/* How the application polls the sockets */
++enum poll_kind {
++    USE_SELECT,
++    USE_WSAPOLL,
++    /* WSAPoll() before Windows 10 2004 does not report a failed connect */
++    USE_WSAPOLL_OLD,
++    POLL_KINDS
++};
++
++static const char *const poll_names[] = { "select", "WSAPoll", "old WSAPoll" };
++
++#define MAX_POLL 1024
++struct poll_state {
++    WSAPOLLFD fds[MAX_POLL];
++    int events[MAX_POLL]; /* SLIRP_POLL_* */
++    int revents[MAX_POLL];
++    int count;
++};
++
++#define GUEST_ISS 1000
++
++/* What the guest has received */
++static struct {
++    unsigned tcp_flags; /* of all segments */
++    uint32_t tcp_seq, tcp_ack; /* of the last segment */
++    int echo_replies;
++    uint16_t echo_seq; /* of the last reply */
++    int icmp_errors;
++    int udp;
++} rx;
++
++static Slirp *slirp;
++static HANDLE event;
++static int registered;
++static int64_t clock_offset_ms;
++
++static const uint8_t guest_mac[6] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x0f };
++static const uint8_t host_mac[6] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
++static const uint8_t guest_ip4[4] = { 10, 0, 2, 15 };
++static const uint8_t vhost_ip4[4] = { 10, 0, 2, 2 };
++static const uint8_t loopback_ip4[4] = { 127, 0, 0, 1 };
++static const uint8_t guest_ip6[16] = { 0xfe, 0xc0, [15] = 0x15 };
++static const uint8_t vhost_ip6[16] = { 0xfe, 0xc0, [15] = 2 };
++/* Any other address of the virtual network is the host's loopback as well */
++static const uint8_t other_ip6[16] = { 0xfe, 0xc0, [15] = 9 };
++
++static void put16(uint8_t *p, unsigned v)
++{
++    p[0] = (uint8_t)(v >> 8);
++    p[1] = (uint8_t)v;
++}
++
++static void put32(uint8_t *p, uint32_t v)
++{
++    put16(p, v >> 16);
++    put16(p + 2, v & 0xffff);
++}
++
++static unsigned get16(const uint8_t *p)
++{
++    return (p[0] << 8) | p[1];
++}
++
++static uint32_t get32(const uint8_t *p)
++{
++    return ((uint32_t)get16(p) << 16) | get16(p + 2);
++}
++
++static uint32_t sum16(uint32_t sum, const uint8_t *data, size_t len)
++{
++    size_t i;
++
++    for (i = 0; i + 1 < len; i += 2) {
++        sum += get16(data + i);
++    }
++    if (i < len) {
++        sum += data[i] << 8;
++    }
++    return sum;
++}
++
++static unsigned fold16(uint32_t sum)
++{
++    while (sum >> 16) {
++        sum = (sum & 0xffff) + (sum >> 16);
++    }
++    return ~sum & 0xffff;
++}
++
++/* Send an IP packet from the guest; cksum_off is where payload has its sum */
++static void guest_send(int af, int proto, const uint8_t *dst, uint8_t *payload,
++                       size_t len, size_t cksum_off)
++{
++    uint8_t frame[256] = { 0 };
++    uint8_t *ip = frame + 14;
++    uint32_t sum = 0;
++    size_t hlen = af == AF_INET ? 20 : 40;
++
++    g_assert(14 + hlen + len <= sizeof(frame));
++    memcpy(frame, host_mac, 6);
++    memcpy(frame + 6, guest_mac, 6);
++    if (af == AF_INET) {
++        put16(frame + 12, 0x0800);
++        ip[0] = 0x45;
++        put16(ip + 2, (unsigned)(hlen + len));
++        ip[8] = 64;
++        ip[9] = (uint8_t)proto;
++        memcpy(ip + 12, guest_ip4, 4);
++        memcpy(ip + 16, dst, 4);
++        put16(ip + 10, fold16(sum16(0, ip, hlen)));
++        if (proto != IPPROTO_ICMP) {
++            sum = sum16((uint32_t)(proto + len), ip + 12, 8);
++        }
++    } else {
++        put16(frame + 12, 0x86dd);
++        ip[0] = 0x60;
++        put16(ip + 4, (unsigned)len);
++        ip[6] = (uint8_t)proto;
++        ip[7] = 255;
++        memcpy(ip + 8, guest_ip6, 16);
++        memcpy(ip + 24, dst, 16);
++        sum = sum16((uint32_t)(proto + len), ip + 8, 32);
++    }
++    put16(payload + cksum_off, 0);
++    put16(payload + cksum_off, fold16(sum16(sum, payload, len)));
++    memcpy(ip + hlen, payload, len);
++    slirp_input(slirp, frame, (int)(14 + hlen + len));
++}
++
++static void guest_tcp(int af, uint16_t sport, uint16_t dport, uint32_t seq,
++                      uint32_t ack, uint8_t flags)
++{
++    uint8_t tcp[20] = { 0 };
++
++    put16(tcp, sport);
++    put16(tcp + 2, dport);
++    put32(tcp + 4, seq);
++    put32(tcp + 8, ack);
++    tcp[12] = 5 << 4;
++    tcp[13] = flags;
++    put16(tcp + 14, 65535);
++    guest_send(af, IPPROTO_TCP, af == AF_INET ? vhost_ip4 : vhost_ip6, tcp,
++               sizeof(tcp), 16);
++}
++
++static void guest_ping(int af, uint16_t seq)
++{
++    uint8_t icmp[12] = { af == AF_INET ? ICMP_ECHO : ICMP6_ECHO_REQUEST };
++
++    put16(icmp + 4, 0x1234);
++    put16(icmp + 6, seq);
++    guest_send(af, af == AF_INET ? IPPROTO_ICMP : IPPROTO_ICMPV6,
++               af == AF_INET ? loopback_ip4 : other_ip6, icmp, sizeof(icmp), 2);
++}
++
++static void guest_udp(uint16_t sport, uint16_t dport)
++{
++    uint8_t udp[12] = { 0 };
++
++    put16(udp, sport);
++    put16(udp + 2, dport);
++    put16(udp + 4, sizeof(udp));
++    guest_send(AF_INET, IPPROTO_UDP, vhost_ip4, udp, sizeof(udp), 6);
++}
++
++static void guest_receive_ip(int proto, const uint8_t *p)
++{
++    switch (proto) {
++    case IPPROTO_TCP:
++        rx.tcp_flags |= p[13];
++        rx.tcp_seq = get32(p + 4);
++        rx.tcp_ack = get32(p + 8);
++        break;
++    case IPPROTO_UDP:
++        rx.udp++;
++        break;
++    case IPPROTO_ICMP:
++        if (p[0] == ICMP_ECHOREPLY) {
++            rx.echo_replies++;
++            rx.echo_seq = get16(p + 6);
++        } else {
++            rx.icmp_errors++;
++        }
++        break;
++    case IPPROTO_ICMPV6:
++        if (p[0] == ICMP6_ECHO_REPLY) {
++            rx.echo_replies++;
++            rx.echo_seq = get16(p + 6);
++        } else if (p[0] == ICMP6_NDP_NS && !memcmp(p + 8, guest_ip6, 16)) {
++            uint8_t na[32] = { ICMP6_NDP_NA };
++
++            na[4] = 0x60; /* solicited, override */
++            memcpy(na + 8, guest_ip6, 16);
++            na[24] = 2; /* target link-layer address */
++            na[25] = 1;
++            memcpy(na + 26, guest_mac, 6);
++            guest_send(AF_INET6, IPPROTO_ICMPV6, vhost_ip6, na, sizeof(na), 2);
++        } else if (p[0] < 128) {
++            rx.icmp_errors++;
++        }
++        break;
++    }
++}
++
++static slirp_ssize_t send_packet(const void *buf, size_t len, void *opaque)
++{
++    const uint8_t *d = buf;
++
++    if (get16(d + 12) == 0x0806 && get16(d + 20) == ARPOP_REQUEST &&
++        !memcmp(d + 38, guest_ip4, 4)) {
++        uint8_t arp[42];
++
++        memcpy(arp, d, sizeof(arp));
++        memcpy(arp, d + 6, 6);
++        memcpy(arp + 6, guest_mac, 6);
++        put16(arp + 20, ARPOP_REPLY);
++        memcpy(arp + 22, guest_mac, 6);
++        memcpy(arp + 28, guest_ip4, 4);
++        memcpy(arp + 32, d + 22, 10);
++        slirp_input(slirp, arp, sizeof(arp));
++    } else if (get16(d + 12) == 0x0800) {
++        guest_receive_ip(d[23], d + 14 + (d[14] & 0xf) * 4);
++    } else if (get16(d + 12) == 0x86dd) {
++        guest_receive_ip(d[20], d + 54);
++    }
++    return (slirp_ssize_t)len;
++}
++
++static void guest_error(const char *msg, void *opaque)
++{
++    fprintf(stderr, "guest error: %s\n", msg);
++}
++
++static int64_t clock_get_ns(void *opaque)
++{
++    return ((int64_t)GetTickCount64() + clock_offset_ms) * SCALE_MS;
++}
++
++static void *timer_new_opaque(SlirpTimerId id, void *cb_opaque, void *opaque)
++{
++    return slirp;
++}
++
++static void timer_free(void *timer, void *opaque)
++{
++}
++
++static void timer_mod(void *timer, int64_t expire_time, void *opaque)
++{
++}
++
++static void register_poll_socket(slirp_os_socket fd, void *opaque)
++{
++    int ret = WSAEventSelect(fd, event,
++                             FD_READ | FD_ACCEPT | FD_CLOSE | FD_CONNECT |
++                                 FD_WRITE | FD_OOB);
++
++    g_assert(ret == 0);
++    registered++;
++}
++
++static void unregister_poll_socket(slirp_os_socket fd, void *opaque)
++{
++    WSAEventSelect(fd, NULL, 0);
++    registered--;
++}
++
++static void notify(void *opaque)
++{
++}
++
++static const SlirpCb callbacks = {
++    .send_packet = send_packet,
++    .guest_error = guest_error,
++    .clock_get_ns = clock_get_ns,
++    .timer_new_opaque = timer_new_opaque,
++    .timer_free = timer_free,
++    .timer_mod = timer_mod,
++    .register_poll_socket = register_poll_socket,
++    .unregister_poll_socket = unregister_poll_socket,
++    .notify = notify,
++};
++
++static int add_poll(slirp_os_socket fd, int events, void *opaque)
++{
++    struct poll_state *ps = opaque;
++
++    g_assert(ps->count < MAX_POLL);
++    ps->fds[ps->count].fd = fd;
++    ps->events[ps->count] = events;
++    ps->revents[ps->count] = 0;
++    return ps->count++;
++}
++
++static int get_revents(int idx, void *opaque)
++{
++    struct poll_state *ps = opaque;
++
++    return ps->revents[idx];
++}
++
++static int do_select(struct poll_state *ps)
++{
++    struct timeval tv0 = { 0 };
++    fd_set rfds, wfds, xfds;
++    int i, n = 0;
++
++    FD_ZERO(&rfds);
++    FD_ZERO(&wfds);
++    FD_ZERO(&xfds);
++    for (i = 0; i < ps->count; i++) {
++        if (ps->events[i] & SLIRP_POLL_IN) {
++            FD_SET(ps->fds[i].fd, &rfds);
++        }
++        if (ps->events[i] & SLIRP_POLL_OUT) {
++            FD_SET(ps->fds[i].fd, &wfds);
++        }
++        if (ps->events[i] & SLIRP_POLL_PRI) {
++            FD_SET(ps->fds[i].fd, &xfds);
++        }
++    }
++    if (rfds.fd_count + wfds.fd_count + xfds.fd_count) {
++        n = select(0, &rfds, &wfds, &xfds, &tv0);
++        g_assert(n >= 0);
++    }
++    for (i = 0; n && i < ps->count; i++) {
++        ps->revents[i] = (FD_ISSET(ps->fds[i].fd, &rfds) ? SLIRP_POLL_IN : 0) |
++                         (FD_ISSET(ps->fds[i].fd, &wfds) ? SLIRP_POLL_OUT : 0) |
++                         (FD_ISSET(ps->fds[i].fd, &xfds) ? SLIRP_POLL_PRI : 0);
++    }
++    return n;
++}
++
++static int do_wsapoll(struct poll_state *ps, bool old)
++{
++    int i, n = 0;
++
++    for (i = 0; i < ps->count; i++) {
++        ps->fds[i].events = 0;
++        if (ps->events[i] & SLIRP_POLL_IN) {
++            ps->fds[i].events |= POLLRDNORM;
++        }
++        if (ps->events[i] & SLIRP_POLL_OUT) {
++            ps->fds[i].events |= POLLWRNORM;
++        }
++        if (ps->events[i] & SLIRP_POLL_PRI) {
++            ps->fds[i].events |= POLLRDBAND;
++        }
++    }
++    if (ps->count) {
++        n = WSAPoll(ps->fds, ps->count, 0);
++        g_assert(n >= 0);
++    }
++    for (i = 0; n && i < ps->count; i++) {
++        int revents = ps->fds[i].revents;
++
++        if (old && (ps->events[i] & SLIRP_POLL_OUT) &&
++            (revents & (POLLERR | POLLHUP))) {
++            continue;
++        }
++        if (revents & POLLRDNORM) {
++            ps->revents[i] |= SLIRP_POLL_IN;
++        }
++        if (revents & POLLERR) {
++            ps->revents[i] |= SLIRP_POLL_IN | SLIRP_POLL_ERR;
++        }
++        if (revents & POLLHUP) {
++            ps->revents[i] |= SLIRP_POLL_IN | SLIRP_POLL_HUP;
++        }
++        if (revents & POLLWRNORM) {
++            ps->revents[i] |= SLIRP_POLL_OUT;
++        }
++        if (revents & POLLRDBAND) {
++            ps->revents[i] |= SLIRP_POLL_PRI;
++        }
++        ps->revents[i] &= ps->events[i];
++    }
++    return n;
++}
++
++/* One iteration of the application's main loop. Returns the socket count. */
++static int main_loop_wait(enum poll_kind kind, uint32_t timeout)
++{
++    static struct poll_state ps;
++    int n;
++
++    ps.count = 0;
++    slirp_pollfds_fill_socket(slirp, &timeout, add_poll, &ps);
++    n = kind == USE_SELECT ? do_select(&ps) :
++                             do_wsapoll(&ps, kind == USE_WSAPOLL_OLD);
++    WaitForSingleObject(event, n ? 0 : timeout);
++    slirp_pollfds_poll(slirp, 0, get_revents, &ps);
++    return ps.count;
++}
++
++/* Run the main loop until the guest has got one of these flags */
++static bool wait_tcp(enum poll_kind kind, unsigned flags, unsigned timeout)
++{
++    ULONGLONG end = GetTickCount64() + timeout;
++
++    while (!(rx.tcp_flags & flags) && GetTickCount64() < end) {
++        main_loop_wait(kind, 100);
++    }
++    return (rx.tcp_flags & flags) != 0;
++}
++
++static struct socket *newest(struct socket *head)
++{
++    g_assert(head->so_next != head);
++    return head->so_next;
++}
++
++static int count_sockets(struct socket *head)
++{
++    struct socket *so;
++    int n = 0;
++
++    for (so = head->so_next; so != head; so = so->so_next) {
++        n++;
++    }
++    return n;
++}
++
++/* A host socket bound to a loopback address; *port is in host order */
++static SOCKET loopback_socket(int af, int type, uint16_t *port)
++{
++    struct sockaddr_storage addr = { .ss_family = (short)af };
++    socklen_t len = sockaddr_size(&addr);
++    SOCKET s = socket(af, type, 0);
++    int ret;
++
++    if (af == AF_INET) {
++        memcpy(&((struct sockaddr_in *)&addr)->sin_addr, loopback_ip4, 4);
++    } else {
++        ((struct sockaddr_in6 *)&addr)->sin6_addr = in6addr_loopback;
++    }
++    /* sin_port and sin6_port are at the same offset */
++    ((struct sockaddr_in *)&addr)->sin_port = htons(*port);
++    g_assert(s != INVALID_SOCKET);
++    ret = bind(s, (struct sockaddr *)&addr, len);
++    g_assert(ret == 0);
++    ret = getsockname(s, (struct sockaddr *)&addr, &len);
++    g_assert(ret == 0);
++    *port = ntohs(((struct sockaddr_in *)&addr)->sin_port);
++    return s;
++}
++
++/* Connect the guest to a new host socket, which is returned */
++static SOCKET guest_connect(int af, enum poll_kind kind, uint16_t sport,
++                            uint16_t *dport)
++{
++    SOCKET listener, peer;
++    int ret;
++    bool ok;
++
++    *dport = 0;
++    listener = loopback_socket(af, SOCK_STREAM, dport);
++    ret = listen(listener, 1);
++    g_assert(ret == 0);
++
++    memset(&rx, 0, sizeof(rx));
++    guest_tcp(af, sport, *dport, GUEST_ISS, 0, TH_SYN);
++    ok = wait_tcp(kind, TH_SYN | TH_RST, 5000);
++    g_assert(ok);
++    g_assert(rx.tcp_flags == (TH_SYN | TH_ACK));
++    g_assert(rx.tcp_ack == GUEST_ISS + 1);
++    guest_tcp(af, sport, *dport, GUEST_ISS + 1, rx.tcp_seq + 1, TH_ACK);
++    g_assert(newest(&slirp->tcb)->so_state & SS_ISFCONNECTED);
++
++    peer = accept(listener, NULL, NULL);
++    g_assert(peer != INVALID_SOCKET);
++    closesocket(listener);
++    rx.tcp_flags = 0;
++    return peer;
++}
++
++/* A refused connect must reset the guest's connection, not leave it waiting */
++static void test_connect_refused(int af, enum poll_kind kind)
++{
++    uint16_t port = 0;
++    ULONGLONG start;
++    bool ok;
++
++    closesocket(loopback_socket(af, SOCK_STREAM, &port));
++    memset(&rx, 0, sizeof(rx));
++    start = GetTickCount64();
++    guest_tcp(af, 30000, port, GUEST_ISS, 0, TH_SYN);
++    /* Winsock retries a refused connect for about 2 s */
++    ok = wait_tcp(kind, TH_SYN | TH_RST, 10000);
++    printf("  refused, IPv%d, %s: flags 0x%02x after %llu ms\n",
++           af == AF_INET ? 4 : 6, poll_names[kind], rx.tcp_flags,
++           GetTickCount64() - start);
++    g_assert(ok);
++    g_assert(rx.tcp_flags == (TH_RST | TH_ACK));
++    g_assert(rx.tcp_ack == GUEST_ISS + 1);
++    g_assert(count_sockets(&slirp->tcb) == 0);
++    g_assert(registered == 0);
++}
++
++static void test_connect(int af, enum poll_kind kind)
++{
++    struct linger linger = { 1, 0 };
++    uint16_t port;
++    SOCKET peer = guest_connect(af, kind, 30001, &port);
++    int ret;
++    bool ok;
++
++    /* Data and a normal end */
++    ret = send(peer, "x", 1, 0);
++    g_assert(ret == 1);
++    ok = wait_tcp(kind, TH_PUSH, 5000);
++    g_assert(ok);
++    closesocket(peer);
++    ok = wait_tcp(kind, TH_FIN | TH_RST, 5000);
++    g_assert(ok);
++    g_assert(!(rx.tcp_flags & TH_RST));
++    guest_tcp(af, 30001, port, GUEST_ISS + 1, 0, TH_RST);
++    g_assert(count_sockets(&slirp->tcb) == 0);
++
++    /* The host resets the connection */
++    peer = guest_connect(af, kind, 30002, &port);
++    setsockopt(peer, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
++    closesocket(peer);
++    ok = wait_tcp(kind, TH_FIN | TH_RST, 5000);
++    g_assert(ok);
++    g_assert(rx.tcp_flags & TH_RST);
++    g_assert(count_sockets(&slirp->tcb) == 0);
++    g_assert(registered == 0);
++    printf("  connect, IPv%d, %s: ok\n", af == AF_INET ? 4 : 6,
++           poll_names[kind]);
++}
++
++/*
++ * The host resets the connection while the guest does not read and has data
++ * under way itself: that must reset the guest's connection too, not look like
++ * a normal end or be reported for ever.
++ */
++static void test_reset_when_full(int af)
++{
++    struct linger linger = { 1, 0 };
++    uint16_t port;
++    SOCKET peer = guest_connect(af, USE_WSAPOLL, 30005, &port);
++    struct socket *so = newest(&slirp->tcb);
++    int i;
++
++    rx.tcp_flags = 0;
++    so->so_snd.sb_cc = so->so_snd.sb_datalen;
++    memset(so->so_snd.sb_data, 'x', so->so_snd.sb_datalen);
++    *so->so_rcv.sb_wptr++ = 'y';
++    so->so_rcv.sb_cc = 1;
++    setsockopt(peer, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
++    closesocket(peer);
++    Sleep(100);
++    for (i = 0; i < 10 && count_sockets(&slirp->tcb); i++) {
++        main_loop_wait(USE_WSAPOLL, 0);
++    }
++    printf("  reset with a full buffer, IPv%d: flags 0x%02x after %d iterations\n",
++           af == AF_INET ? 4 : 6, rx.tcp_flags, i);
++    g_assert(rx.tcp_flags & TH_RST);
++    g_assert(!(rx.tcp_flags & TH_FIN));
++    g_assert(count_sockets(&slirp->tcb) == 0);
++    g_assert(registered == 0);
++}
++
++static int get_opt(SOCKET s, int level, int name)
++{
++    int val = 0;
++    socklen_t len = sizeof(val);
++    int ret = getsockopt(s, level, name, &val, &len);
++
++    g_assert(ret == 0);
++    return val;
++}
++
++/* Outbound connections have a short keepalive, forwarded ones do not */
++static void test_keepalive(int af, int idle, int intvl, int cnt)
++{
++    uint16_t port;
++    SOCKET peer = guest_connect(af, USE_WSAPOLL, 30003, &port);
++    SOCKET s = newest(&slirp->tcb)->s;
++
++    printf("  keepalive, IPv%d: on %d, idle %d s, interval %d s, %d probes\n",
++           af == AF_INET ? 4 : 6, get_opt(s, SOL_SOCKET, SO_KEEPALIVE) != 0,
++           get_opt(s, IPPROTO_TCP, TCP_KEEPIDLE),
++           get_opt(s, IPPROTO_TCP, TCP_KEEPINTVL),
++           get_opt(s, IPPROTO_TCP, TCP_KEEPCNT));
++    g_assert(!get_opt(s, SOL_SOCKET, SO_KEEPALIVE) == !idle);
++    if (idle) {
++        g_assert(get_opt(s, IPPROTO_TCP, TCP_KEEPIDLE) == idle);
++        g_assert(get_opt(s, IPPROTO_TCP, TCP_KEEPINTVL) == intvl);
++        g_assert(get_opt(s, IPPROTO_TCP, TCP_KEEPCNT) == cnt);
++    }
++    guest_tcp(af, 30003, port, GUEST_ISS + 1, 0, TH_RST);
++    g_assert(count_sockets(&slirp->tcb) == 0);
++    closesocket(peer);
++}
++
++static void test_keepalive_hostfwd(void)
++{
++    struct in_addr host = { .s_addr = htonl(INADDR_LOOPBACK) }, guest;
++    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr = host };
++    uint16_t port = 0;
++    SOCKET client;
++    int ret;
++    bool ok;
++
++    closesocket(loopback_socket(AF_INET, SOCK_STREAM, &port));
++    memcpy(&guest, guest_ip4, 4);
++    ret = slirp_add_hostfwd(slirp, 0, host, port, guest, 80);
++    g_assert(ret == 0);
++    client = socket(AF_INET, SOCK_STREAM, 0);
++    addr.sin_port = htons(port);
++    ret = connect(client, (struct sockaddr *)&addr, sizeof(addr));
++    g_assert(ret == 0);
++    memset(&rx, 0, sizeof(rx));
++    ok = wait_tcp(USE_WSAPOLL, TH_SYN, 5000);
++    g_assert(ok);
++    g_assert(newest(&slirp->tcb)->so_state & SS_INCOMING);
++    g_assert(!get_opt(newest(&slirp->tcb)->s, SOL_SOCKET, SO_KEEPALIVE));
++    printf("  keepalive, forwarded: off\n");
++    tcp_close(sototcpcb(newest(&slirp->tcb)));
++    ret = slirp_remove_hostfwd(slirp, 0, host, port);
++    g_assert(ret == 0);
++    closesocket(client);
++}
++
++/* A connection that timed out is broken: the guest must not see a normal end */
++static void test_timed_out(int af)
++{
++    uint16_t port;
++    SOCKET peer = guest_connect(af, USE_WSAPOLL, 30004, &port);
++    SOCKET s = newest(&slirp->tcb)->s;
++    struct poll_state ps = { .revents = { SLIRP_POLL_IN } };
++    unsigned long opt = 0;
++    DWORD timeout = 10;
++    int ret;
++
++    /* A receive timeout gives the same error as a dead connection */
++    WSAEventSelect(s, NULL, 0);
++    ret = ioctlsocket(s, FIONBIO, &opt);
++    g_assert(ret == 0);
++    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
++    newest(&slirp->tcb)->pollfds_idx = 0;
++    slirp_pollfds_poll(slirp, 0, get_revents, &ps);
++    printf("  timed out, IPv%d: flags 0x%02x\n", af == AF_INET ? 4 : 6,
++           rx.tcp_flags);
++    g_assert(rx.tcp_flags & TH_RST);
++    g_assert(!(rx.tcp_flags & TH_FIN));
++    g_assert(count_sockets(&slirp->tcb) == 0);
++    closesocket(peer);
++}
++
++/* Echo requests sent as UDP: limited, short-lived, and still answered */
++static void test_echo(void)
++{
++    const int max = 64;
++    struct sockaddr_storage from;
++    socklen_t fromlen = sizeof(from);
++    uint16_t echo_port = 7, port = 0, port6 = 7;
++    SOCKET sink4 = loopback_socket(AF_INET, SOCK_DGRAM, &echo_port);
++    SOCKET sink6 = loopback_socket(AF_INET6, SOCK_DGRAM, &port6);
++    SOCKET other = loopback_socket(AF_INET, SOCK_DGRAM, &port);
++    char buf[256];
++    int i, n;
++
++    memset(&rx, 0, sizeof(rx));
++    main_loop_wait(USE_WSAPOLL, 0);
++
++    /* Another UDP socket is older than all of them and must stay */
++    guest_udp(40000, port);
++
++    for (i = 0; i < 200; i++) {
++        guest_ping(i % 2 ? AF_INET6 : AF_INET, (uint16_t)i);
++    }
++    n = count_sockets(&slirp->udb) - 1;
++    printf("  echo: %d sockets for 200 unanswered requests\n", n);
++    g_assert(count_sockets(&slirp->icmp) == 0);
++    g_assert(n == max);
++    g_assert(registered == max + 1);
++
++    /* All of them were sent; the newest one is answered */
++    for (i = 0; i < 100; i++) {
++        n = recvfrom(sink4, buf, sizeof(buf), 0, (struct sockaddr *)&from,
++                     &fromlen);
++        g_assert(n > 0);
++    }
++    n = sendto(sink4, buf, n, 0, (struct sockaddr *)&from, fromlen);
++    g_assert(n > 0);
++    for (i = 0; i < 100; i++) {
++        fromlen = sizeof(from);
++        n = recvfrom(sink6, buf, sizeof(buf), 0, (struct sockaddr *)&from,
++                     &fromlen);
++        g_assert(n > 0);
++    }
++    for (i = 0; i < 50 && !rx.echo_replies; i++) {
++        main_loop_wait(USE_WSAPOLL, 100);
++    }
++    g_assert(rx.echo_replies == 1);
++    g_assert(rx.echo_seq == 198);
++    n = sendto(sink6, buf, n, 0, (struct sockaddr *)&from, fromlen);
++    g_assert(n > 0);
++    for (i = 0; i < 50 && rx.echo_replies < 2; i++) {
++        main_loop_wait(USE_WSAPOLL, 100);
++    }
++    g_assert(rx.echo_replies == 2);
++    g_assert(rx.echo_seq == 199);
++    g_assert(rx.icmp_errors == 0);
++    g_assert(rx.udp == 0);
++    /* An answered request makes room for others */
++    g_assert(count_sockets(&slirp->udb) == max + 1 - 2);
++    guest_ping(AF_INET, 200);
++    guest_ping(AF_INET6, 201);
++    g_assert(count_sockets(&slirp->udb) == max + 1);
++
++    clock_offset_ms += SO_EXPIREFAST - 2000;
++    main_loop_wait(USE_WSAPOLL, 0);
++    n = main_loop_wait(USE_WSAPOLL, 0);
++    g_assert(n == max + 1);
++    clock_offset_ms += 2500;
++    main_loop_wait(USE_WSAPOLL, 0);
++    n = main_loop_wait(USE_WSAPOLL, 0);
++    printf("  echo: %d sockets after %d s\n", n - 1, SO_EXPIREFAST / 1000);
++    g_assert(n == 1);
++    g_assert(newest(&slirp->udb)->so_type == IPPROTO_UDP);
++    g_assert(registered == 1);
++
++    udp_detach(newest(&slirp->udb));
++    closesocket(sink4);
++    closesocket(sink6);
++    closesocket(other);
++}
++
++/*
++ * The optional arguments are the keepalive timers to expect if the
++ * environment overrides them.
++ */
++int main(int argc, char *argv[])
++{
++    static const int families[] = { AF_INET, AF_INET6 };
++    SlirpConfig cfg = {
++        .version = 6,
++        .in_enabled = true,
++        .vnetwork.s_addr = htonl(0x0a000200),
++        .vnetmask.s_addr = htonl(0xffffff00),
++        .vdhcp_start.s_addr = htonl(0x0a00020f),
++        .vnameserver.s_addr = htonl(0x0a000203),
++        .in6_enabled = true,
++        .vprefix_len = 64,
++    };
++    int idle = argc > 1 ? atoi(argv[1]) : 3;
++    int intvl = argc > 2 ? atoi(argv[2]) : 1;
++    int cnt = argc > 3 ? atoi(argv[3]) : 5;
++    int i, kind;
++
++    memcpy(&cfg.vhost, vhost_ip4, 4);
++    memcpy(&cfg.vhost6, vhost_ip6, 16);
++    cfg.vprefix_addr6 = cfg.vnameserver6 = cfg.vhost6;
++    cfg.vprefix_addr6.s6_addr[15] = 0;
++    cfg.vnameserver6.s6_addr[15] = 3;
++
++    setvbuf(stdout, NULL, _IONBF, 0);
++    event = CreateEvent(NULL, FALSE, FALSE, NULL);
++    slirp = slirp_new(&cfg, &callbacks, NULL);
++    g_assert(slirp != NULL);
++    main_loop_wait(USE_SELECT, 0);
++
++    for (i = 0; i < 2; i++) {
++        for (kind = 0; kind < POLL_KINDS; kind++) {
++            test_connect(families[i], kind);
++            test_connect_refused(families[i], kind);
++        }
++        test_keepalive(families[i], idle, intvl, cnt);
++        test_timed_out(families[i]);
++        test_reset_when_full(families[i]);
++    }
++    test_keepalive_hostfwd();
++    test_echo();
++
++    slirp_cleanup(slirp);
++    g_assert(registered == 0);
++    CloseHandle(event);
++    printf("ok\n");
++    return 0;
++}
