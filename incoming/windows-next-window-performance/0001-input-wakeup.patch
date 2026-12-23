@@ -1,0 +1,131 @@
+From 084ef18b53b4294aa236f25af581d8a34d1f9b5b Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:40:26 +0100
+Subject: [PATCH 1/4] =?UTF-8?q?windows-next:=20=E6=9C=89=E8=BE=93=E5=85=A5?=
+ =?UTF-8?q?=E5=B0=B1=E5=8F=AB=E9=86=92=E6=B6=88=E6=81=AF=E5=BE=AA=E7=8E=AF?=
+ =?UTF-8?q?=EF=BC=8C=E4=B8=8D=E5=86=8D=E7=AD=89=E6=BB=A1=2010=20=E6=AF=AB?=
+ =?UTF-8?q?=E7=A7=92?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+窗口把鼠标、触摸和按键事件排进队列，由 messagePump() 发给引擎。它每轮固定
+睡 10 毫秒，没有东西能叫醒它，每个事件平均多等约 10 毫秒，最坏约 20 毫秒。
+
+- 队列从空变成非空时，onNewUserEvent 发信号，消息循环马上处理。循环正忙时发来
+  的信号会留到下一次等待，不会丢。
+- 没有信号时仍然每 10 毫秒走一轮：每次松开按键都会关掉鼠标跟踪，要靠下一轮
+  重新打开，间隔不能比现在长。
+- 退出也是队列里的事件。处理完退出事件就结束循环，不再多睡一次。
+- 事件的顺序和数量不变，只是不再攒成一批发出。
+---
+ .../apps/fishtank/agents/user_event_agent.cpp |  5 ++-
+ .../apps/fishtank/agents/user_event_signal.h  | 41 +++++++++++++++++++
+ android/android-ui/apps/fishtank/main.cpp     | 10 ++++-
+ 3 files changed, 53 insertions(+), 3 deletions(-)
+ create mode 100644 android/android-ui/apps/fishtank/agents/user_event_signal.h
+
+diff --git a/android/android-ui/apps/fishtank/agents/user_event_agent.cpp b/android/android-ui/apps/fishtank/agents/user_event_agent.cpp
+index 6d701ca7..1b4d8195 100644
+--- a/android/android-ui/apps/fishtank/agents/user_event_agent.cpp
++++ b/android/android-ui/apps/fishtank/agents/user_event_agent.cpp
+@@ -15,6 +15,7 @@
+ #include <vector>
+ 
+ #include "aemu/base/logging/LogSeverity.h"
++#include "agents/user_event_signal.h"
+ #include "fishtank_agents.h"
+ 
+ #include "android/emulation/control/user_event_agent.h"
+@@ -288,7 +289,9 @@ const QAndroidUserEventAgent sFishtankQAndroidUserEventAgent = {
+                         grpc_sendGenericEvent(codes[i]);
+                     }
+                 },
+-        .onNewUserEvent = []() { /* No-op for gRPC */ },
++        // The window calls this with its event queue locked: only signal here.
++        .onNewUserEvent =
++                []() { android::fishtank::gUserEventSignal.notify(); },
+         .eventsDropped =
+                 []() {
+                     // We don't have a good way to check this with the async
+diff --git a/android/android-ui/apps/fishtank/agents/user_event_signal.h b/android/android-ui/apps/fishtank/agents/user_event_signal.h
+new file mode 100644
+index 00000000..1f4c989c
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/user_event_signal.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 qiyinxi
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++
++namespace android::fishtank {
++
++// Wakes the message pump when the window queues an event. A signal that comes
++// while the pump is busy is kept and ends its next wait at once, so an event
++// queued just after the queue was found empty is not left there.
++class UserEventSignal {
++public:
++    void notify() {
++        {
++            const std::lock_guard<std::mutex> lock(mMutex);
++            mSignaled = true;
++        }
++        mCondition.notify_one();
++    }
++
++    // Returns whether a signal, rather than |timeout|, ended the wait.
++    bool waitFor(std::chrono::milliseconds timeout) {
++        std::unique_lock<std::mutex> lock(mMutex);
++        const bool signaled = mCondition.wait_for(lock, timeout,
++                                                  [this] { return mSignaled; });
++        mSignaled = false;
++        return signaled;
++    }
++
++private:
++    std::mutex mMutex;
++    std::condition_variable mCondition;
++    bool mSignaled = false;
++};
++
++inline UserEventSignal gUserEventSignal;
++
++}  // namespace android::fishtank
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index 9885e401..1845f4f0 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -59,6 +59,7 @@
+ #include "android/utils/system.h"
+ #include "agents/engine_watcher.h"
+ #include "agents/ime_agent.h"
++#include "agents/user_event_signal.h"
+ #include "fishtank_agents.h"
+ #include "grpc/FishtankGrpcServer.h"
+ 
+@@ -93,11 +94,16 @@ using android::control::interceptor::StdOutLoggingInterceptorFactory;
+ AndroidOptions sOpts[1];
+ 
+ void messagePump(int, char**) {
++    // Every queued event, the quit event too, wakes the pump. The time-out is
++    // for what nobody signals: each key release turns mouse tracking off in
++    // EmulatorQtWindow::keyReleaseEvent(), and only the next round of
++    // skin_ui_process_events() turns it on again.
++    constexpr auto kIdleRound = std::chrono::milliseconds(10);
+     auto window = emulator_window_get();
++    emulator_window_refresh(window);
+     while (!window->done) {
+-        // Pump events..
++        android::fishtank::gUserEventSignal.waitFor(kIdleRound);
+         emulator_window_refresh(window);
+-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+     }
+ }
+ 
+-- 
+2.56.1.windows.2
+

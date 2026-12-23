@@ -1,0 +1,477 @@
+From 04c3ff83bc957a5c12b74e3de85b2b5fb6625aeb Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:42:54 +0100
+Subject: [PATCH 4/4] =?UTF-8?q?windows-next:=20=E7=AA=97=E5=8F=A3=E6=9C=80?=
+ =?UTF-8?q?=E5=B0=8F=E5=8C=96=E6=97=B6=E4=B8=8D=E5=86=8D=E6=8E=A5=E6=94=B6?=
+ =?UTF-8?q?=E7=94=BB=E9=9D=A2?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+窗口最小化后没有人看得到画面，引擎仍然为它读出每一帧、发过来，窗口再
+转换一次。
+
+- 最小化时关掉画面流，恢复时重新打开。引擎在新的流里先发当前画面，
+  安卓画面静止或者这段时间里转过方向时也一样；它到之前显示最后一帧。
+- 开关只通知后台线程，界面线程不等它，引擎忙或者已经退出时窗口不会卡住。
+- 依据是 Qt 发给画面控件的隐藏和显示事件，不是窗口状态。Qt 会重画的时候
+  画面流一定开着，不会停在旧画面上。
+- 刚打开画面流就停止时，后台线程可能还没有建好可以取消的连接，停止会一直
+  等下去。开关变多后更容易遇到，一起修掉。
+---
+ .../android/skin/qt/SharedStreamEmulator.cpp  |  63 +++++--
+ .../android/skin/qt/SharedStreamEmulator.h    |  29 ++-
+ .../android/skin/qt/emulator-qt-window.cpp    |  14 ++
+ .../src/android/skin/qt/emulator-qt-window.h  |   1 +
+ .../test/SharedStreamEmulatorTest.cpp         | 172 +++++++++++++++++-
+ 5 files changed, 255 insertions(+), 24 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
+index 4602d47c..f47bb398 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
+@@ -77,32 +77,61 @@ void SharedStreamEmulator::startStream() {
+     }
+ 
+     mIsStreaming = true;
++    mOpenStream = !mPaused;
+     mStreamThread = std::thread(&SharedStreamEmulator::streamLoop, this);
+ }
+ 
+ void SharedStreamEmulator::stopStream() {
+-    if (!mIsStreaming) {
+-        mReader.reset();
+-        mContext.reset();
+-        return;
+-    }
+-
+-    mIsStreaming = false;
+-    if (mContext) {
+-        mContext->TryCancel();
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mIsStreaming = false;
++        if (mContext) {
++            mContext->TryCancel();
++        }
+     }
++    mWake.notify_one();
+ 
+     if (mStreamThread.joinable()) {
+         mStreamThread.join();
+     }
+-    mReader.reset();
+-    mContext.reset();
++}
++
++void SharedStreamEmulator::setPaused(bool paused) {
++    if (mPaused == paused) {
++        return;
++    }
++    mPaused = paused;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mOpenStream = !paused;
++        if (paused && mContext) {
++            mContext->TryCancel();
++        }
++    }
++    mWake.notify_one();
+ }
+ 
+ void SharedStreamEmulator::streamLoop() {
++    std::unique_lock<std::mutex> lock(mMutex);
++    while (true) {
++        mWake.wait(lock, [this] { return !mIsStreaming || mOpenStream; });
++        if (!mIsStreaming) {
++            return;
++        }
++        mOpenStream = false;
++        // In place before the lock is released, so that whoever ends the
++        // stream from now on finds something to cancel.
++        mContext = mClient->newContext();
++        lock.unlock();
++        readStream(mContext.get());
++        lock.lock();
++        mContext.reset();
++    }
++}
++
++void SharedStreamEmulator::readStream(grpc::ClientContext* context) {
+     // An opted-in consumer must start each connection without a prior sample.
+     if (mReportGuestFrames && mFrameCallback) mFrameCallback(nullptr);
+-    mContext = mClient->newContext();
+     android::emulation::control::ImageFormat request;
+     request.set_format(android::emulation::control::ImageFormat::RGB888);
+ 
+@@ -110,8 +139,8 @@ void SharedStreamEmulator::streamLoop() {
+     request.set_height(mHeight);
+     request.set_display(mDisplayId);
+     if (mReportGuestFrames) {
+-        mContext->AddMetadata(std::string(guest_present_fps_wire::kMetadata),
+-                              std::string(guest_present_fps_wire::kVersion));
++        context->AddMetadata(std::string(guest_present_fps_wire::kMetadata),
++                             std::string(guest_present_fps_wire::kVersion));
+     }
+ 
+     auto* transport = request.mutable_transport();
+@@ -124,17 +153,17 @@ void SharedStreamEmulator::streamLoop() {
+                                        TRANSPORT_CHANNEL_UNSPECIFIED);
+     }
+ 
+-    mReader = mStub->stub->streamScreenshot(mContext.get(), request);
++    auto reader = mStub->stub->streamScreenshot(context, request);
+ 
+     android::emulation::control::Image image;
+-    while (mIsStreaming && mReader->Read(&image)) {
++    while (mIsStreaming && reader->Read(&image)) {
+         if (mFrameCallback) {
+             mFrameCallback(&image);
+         }
+     }
+ 
+     if (mReportGuestFrames && mFrameCallback) mFrameCallback(nullptr);
+-    auto status = mReader->Finish();
++    auto status = reader->Finish();
+     if (!status.ok() && status.error_code() != grpc::StatusCode::CANCELLED) {
+         LOG(ERROR) << "Screenshot stream finished with error: "
+                    << status.error_code()
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
+index 8a37f818..df38c43e 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
+@@ -14,9 +14,11 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <condition_variable>
+ #include <cstddef>
+ #include <functional>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <string_view>
+ #include <thread>
+@@ -33,8 +35,6 @@ class EmulatorController;
+ 
+ namespace grpc {
+ class ClientContext;
+-template <typename R>
+-class ClientReader;
+ }  // namespace grpc
+ 
+ /**
+@@ -121,8 +121,20 @@ public:
+      */
+     void stopStream();
+ 
++    /**
++     * @brief Closes the gRPC stream while nobody looks at the frames, so that
++     * the emulator takes none for it.
++     *
++     * setPaused(false) opens a new stream. The emulator starts that one with
++     * the present frame, also when the guest screen is still. Unlike
++     * stopStream() this never waits for the background thread. Call it on the
++     * thread that starts and stops the stream.
++     */
++    void setPaused(bool paused);
++
+ private:
+     void streamLoop();
++    void readStream(grpc::ClientContext* context);
+ 
+     int mWidth;
+     int mHeight;
+@@ -138,9 +150,16 @@ private:
+     struct Stub;
+     std::unique_ptr<Stub> mStub;
+ 
+-    std::shared_ptr<grpc::ClientContext> mContext;
+-    std::unique_ptr<grpc::ClientReader<android::emulation::control::Image>>
+-            mReader;
+     std::thread mStreamThread;
+     std::atomic<bool> mIsStreaming{false};
++    bool mPaused = false;
++
++    std::mutex mMutex;
++    std::condition_variable mWake;
++    // Guarded by mMutex. mIsStreaming is cleared under it too, so that the
++    // background thread cannot miss that.
++    std::shared_ptr<grpc::ClientContext> mContext;
++    // The background thread is to open a stream. Not the same as "not paused":
++    // a stream that the emulator ended is not opened again by itself.
++    bool mOpenStream = false;
+ };
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 1b3b370d..e0cc2d59 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -3532,6 +3532,9 @@ void EmulatorQtWindow::onScreenConfigChanged() {
+ void EmulatorQtWindow::showEvent(QShowEvent* event) {
+     mStartupTimer.stop();
+     mStartupDone = true;
++    if (mStreamer) {
++        mStreamer->setPaused(false);
++    }
+ 
+     if (mClosed) {
+         event->ignore();
+@@ -3548,6 +3551,17 @@ void EmulatorQtWindow::showEvent(QShowEvent* event) {
+     }
+ }
+ 
++// Qt also sends this and showEvent() when the window is minimized and restored,
++// and it never paints a widget that it last told to hide. The window's state is
++// not asked: a picture that stands still would be worse than a frame too many.
++// mGuestScreen keeps the last frame, which is shown until the present one is
++// here.
++void EmulatorQtWindow::hideEvent(QHideEvent*) {
++    if (mStreamer) {
++        mStreamer->setPaused(true);
++    }
++}
++
+ void EmulatorQtWindow::slot_horizontalScrollChanged(int value) {
+     simulateScrollBarChanged(value, mContainer.verticalScrollBar()->value());
+     hostImeUpdateCursor();
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index a1767363..8d8d252f 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -593,6 +593,7 @@ private:
+     // When the main window appears, close the "Starting..."
+     // pop-up, if it was displayed.
+     void showEvent(QShowEvent* event) override;
++    void hideEvent(QHideEvent* event) override;
+ 
+     // These are all called on first window show and
+     // depend on AVD info, GPU info, etc.,
+diff --git a/android/android-ui/modules/aemu-ui-qt/test/SharedStreamEmulatorTest.cpp b/android/android-ui/modules/aemu-ui-qt/test/SharedStreamEmulatorTest.cpp
+index fc8be98a..95846172 100644
+--- a/android/android-ui/modules/aemu-ui-qt/test/SharedStreamEmulatorTest.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/test/SharedStreamEmulatorTest.cpp
+@@ -18,12 +18,14 @@
+ #include <grpcpp/grpcpp.h>
+ #include <gtest/gtest.h>
+ 
++#include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+ #include <filesystem>
+ #include <fstream>
+ #include <future>
+ #include <mutex>
++#include <thread>
+ 
+ #include "absl/random/random.h"
+ 
+@@ -54,9 +56,12 @@ public:
+             std::lock_guard<std::mutex> lock(mMutex);
+             mRequest = *request;
+         }
+-        mStreamStartedPromise.set_value();
++        mOpenStreams++;
++        if (++mStreams == 1) {
++            mStreamStartedPromise.set_value();
++        }
+ 
+-        while (!context->IsCancelled()) {
++        while (mBusy || !context->IsCancelled()) {
+             std::unique_lock<std::mutex> lock(mMutex);
+             mFrameSentCv.wait_for(lock, std::chrono::milliseconds(10),
+                                   [&] { return mFramesToSend > 0 || mEndStream; });
+@@ -67,9 +72,11 @@ public:
+                 mFramesToSend--;
+             }
+             if (mEndStream) {
++                mEndStream = false;
+                 break;
+             }
+         }
++        mOpenStreams--;
+         return grpc::Status::OK;
+     }
+ 
+@@ -87,6 +94,10 @@ public:
+ 
+     std::promise<void> mStreamStartedPromise;
+     ImageFormat mRequest;
++    std::atomic<int> mStreams{0};
++    std::atomic<int> mOpenStreams{0};
++    // Keeps the streams from noticing that the client is gone.
++    std::atomic<bool> mBusy{false};
+ 
+ private:
+     std::mutex mMutex;
+@@ -95,6 +106,24 @@ private:
+     bool mEndStream{false};
+ };
+ 
++bool waitUntil(const std::function<bool()>& condition) {
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++    while (!condition()) {
++        if (std::chrono::steady_clock::now() > deadline) {
++            return false;
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    return true;
++}
++
++// Sleeping is too coarse to hit every point between two calls.
++void spinFor(std::chrono::microseconds time) {
++    const auto end = std::chrono::steady_clock::now() + time;
++    while (std::chrono::steady_clock::now() < end) {
++    }
++}
++
+ // A test fixture for managing the gRPC server and client instances.
+ class SharedStreamEmulatorTest : public ::testing::Test {
+ protected:
+@@ -357,4 +386,143 @@ TEST_F(SharedStreamEmulatorTest, StopStreamReleasesClientContext) {
+     EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+ }
+ 
++TEST_F(SharedStreamEmulatorTest, StopRightAfterStart) {
++    // The stream may be anywhere between not opened and running.
++    for (int i = 0; i < 100; ++i) {
++        mStreamer = std::make_unique<SharedStreamEmulator>(
++                "test_handle", nullptr, 1920, 1080,
++                StreamTransport::MMAP, mClient);
++        mStreamer->startStream();
++        spinFor(std::chrono::microseconds(i * 20));
++        mStreamer->stopStream();
++    }
++}
++
++TEST_F(SharedStreamEmulatorTest, PauseClosesTheStreamAndGoingOnOpensANewOne) {
++    std::atomic<int> frames{0};
++    mStreamer = std::make_unique<SharedStreamEmulator>(
++            "test_handle", [&](const Image*) { frames++; }, 1920, 1080,
++            StreamTransport::MMAP, mClient);
++    mStreamer->startStream();
++    mService.sendFrame();
++    ASSERT_TRUE(waitUntil([&] { return frames == 1; }));
++
++    mStreamer->setPaused(true);
++    ASSERT_TRUE(waitUntil([&] { return mService.mOpenStreams == 0; }));
++    mStreamer->setPaused(true);
++    std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    EXPECT_EQ(mService.mStreams, 1);
++    EXPECT_EQ(frames, 1);
++
++    mStreamer->setPaused(false);
++    mService.sendFrame();
++    EXPECT_TRUE(waitUntil([&] { return frames == 2; }));
++    mStreamer->setPaused(false);
++    std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    EXPECT_EQ(mService.mStreams, 2);
++    EXPECT_EQ(mService.mOpenStreams, 1);
++
++    mStreamer->setPaused(true);
++    mStreamer->stopStream();
++    EXPECT_TRUE(waitUntil([&] { return mService.mOpenStreams == 0; }));
++}
++
++TEST_F(SharedStreamEmulatorTest, QuickPausesEndInTheLastState) {
++    std::atomic<int> frames{0};
++    mStreamer = std::make_unique<SharedStreamEmulator>(
++            "test_handle", [&](const Image*) { frames++; }, 1920, 1080,
++            StreamTransport::MMAP, mClient);
++    mStreamer->startStream();
++    // The shortest pause comes last: the old stream is still open then, and no
++    // later call makes up for one that got lost.
++    for (int i = 0; i < 100; ++i) {
++        mStreamer->setPaused(true);
++        spinFor(std::chrono::microseconds((99 - i) * 20));
++        mStreamer->setPaused(false);
++        spinFor(std::chrono::microseconds((i % 10) * 200));
++    }
++    // One stream is left, and it stays. The emulator notices late that a stream
++    // was cancelled, so the only open one can be an old one until nothing has
++    // changed for a while.
++    ASSERT_TRUE(waitUntil([&] {
++        const int streams = mService.mStreams;
++        std::this_thread::sleep_for(std::chrono::milliseconds(200));
++        return mService.mOpenStreams == 1 && mService.mStreams == streams;
++    }));
++    mService.sendFrame();
++    EXPECT_TRUE(waitUntil([&] { return frames == 1; }));
++
++    mStreamer->setPaused(true);
++    EXPECT_TRUE(waitUntil([&] { return mService.mOpenStreams == 0; }));
++}
++
++TEST_F(SharedStreamEmulatorTest, PauseDoesNotWaitForABusyEmulator) {
++    std::atomic<int> frames{0};
++    mStreamer = std::make_unique<SharedStreamEmulator>(
++            "test_handle", [&](const Image*) { frames++; }, 1920, 1080,
++            StreamTransport::MMAP, mClient);
++    mService.mBusy = true;
++    mStreamer->startStream();
++    ASSERT_TRUE(waitUntil([&] { return mService.mStreams == 1; }));
++
++    const auto t0 = std::chrono::steady_clock::now();
++    mStreamer->setPaused(true);
++    mStreamer->setPaused(false);
++    EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::milliseconds(100));
++    // The new stream does not wait for the emulator to drop the old one.
++    EXPECT_TRUE(waitUntil([&] { return mService.mStreams == 2; }));
++
++    const auto t1 = std::chrono::steady_clock::now();
++    mStreamer->stopStream();
++    EXPECT_LT(std::chrono::steady_clock::now() - t1, std::chrono::milliseconds(500));
++    EXPECT_EQ(mService.mOpenStreams, 2);
++    mService.mBusy = false;
++}
++
++TEST_F(SharedStreamEmulatorTest, GoingOnReopensAStreamThatTheEmulatorEnded) {
++    mStreamer = std::make_unique<SharedStreamEmulator>(
++            "test_handle", nullptr, 1920, 1080,
++            StreamTransport::MMAP, mClient);
++    mStreamer->startStream();
++    ASSERT_TRUE(waitUntil([&] { return mService.mStreams == 1; }));
++    mService.endStream();
++    ASSERT_TRUE(waitUntil([&] { return mService.mOpenStreams == 0; }));
++    std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    EXPECT_EQ(mService.mStreams, 1);
++
++    mStreamer->setPaused(true);
++    mStreamer->setPaused(false);
++    EXPECT_TRUE(waitUntil([&] { return mService.mStreams == 2; }));
++}
++
++TEST_F(SharedStreamEmulatorTest, NoStreamWhenStartedPaused) {
++    mStreamer = std::make_unique<SharedStreamEmulator>(
++            "test_handle", nullptr, 1920, 1080,
++            StreamTransport::MMAP, mClient);
++    mStreamer->setPaused(true);
++    mStreamer->startStream();
++    std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    EXPECT_EQ(mService.mStreams, 0);
++
++    mStreamer->setPaused(false);
++    EXPECT_TRUE(waitUntil([&] { return mService.mStreams == 1; }));
++}
++
++TEST_F(SharedStreamEmulatorTest, GoingOnWithoutAnEmulatorDoesNotHang) {
++    mStreamer = std::make_unique<SharedStreamEmulator>(
++            "test_handle", nullptr, 1920, 1080,
++            StreamTransport::MMAP, mClient);
++    mStreamer->startStream();
++    ASSERT_TRUE(waitUntil([&] { return mService.mStreams == 1; }));
++    mStreamer->setPaused(true);
++    mServer->Shutdown(std::chrono::system_clock::now());
++    mServer.reset();
++
++    const auto t0 = std::chrono::steady_clock::now();
++    mStreamer->setPaused(false);
++    std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    mStreamer->stopStream();
++    EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(1));
++}
++
+ }  // namespace
+-- 
+2.56.1.windows.2
+
