@@ -9203,10 +9203,10 @@
   {
     "base": "e5796de409e8e612fa969f313ceabb4a9ea61d93",
     "dir": "next/goldfish/17124834",
-    "head": "1332e63ca73c25bfacf055b749bff812d3fbae07",
+    "head": "3327c7d33e698bd32b2ddbc57dbb44e7f29e6225",
     "repo": "hardware/generic/goldfish",
     "upstream": "platform/hardware/generic/goldfish",
-    "count": 15,
+    "count": 16,
     "platforms": [
       [
         "all"
@@ -9252,9 +9252,12 @@
       ],
       [
         "windows"
+      ],
+      [
+        "windows"
       ]
     ],
-    "tree": "b82f0adb4852020960b40fee16d619d6b687030a"
+    "tree": "6ae58ebd3d5cc53263c5172b4ac30a64cfbf5d0c"
   },
   {
     "base": "e5999e05bcf002fbb49efe65942849d55b71488a",
@@ -9285,11 +9288,14 @@
   {
     "base": "5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942",
     "dir": "next/gfxstream/17124834",
-    "head": "62ec8da6f0dce9de22e47d2f903fde8279b27001",
+    "head": "cfe8433b658f4e9bcdfdee83e3115ec29168b8f6",
     "repo": "hardware/google/gfxstream",
     "upstream": "platform/hardware/google/gfxstream",
-    "count": 3,
+    "count": 4,
     "platforms": [
+      [
+        "windows"
+      ],
       [
         "windows"
       ],
@@ -9300,7 +9306,7 @@
         "windows"
       ]
     ],
-    "tree": "a7c5a92817fad0fbfe9930bc64bd6c0a88d6ca99"
+    "tree": "0b51e6cd7af8d4de17f7cfc84cdb6c81ef996a88"
   },
   {
     "base": "f0c183f1cc7456ecd6f3607f2f47893768ae4334",

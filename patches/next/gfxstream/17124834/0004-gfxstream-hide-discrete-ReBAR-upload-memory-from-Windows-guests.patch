@@ -1,0 +1,187 @@
+From cfe8433b658f4e9bcdfdee83e3115ec29168b8f6 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Wed, 23 Dec 2026 02:17:32 +0100
+Subject: [PATCH] gfxstream: hide discrete ReBAR upload memory from Windows
+ guests
+
+Port classic 0020 with a discrete GPU and coherent system-upload fallback guard.
+Keep reported guest flags separate from host memory allocation and the cached rewrite.
+
+Refs ModAVD/ModAVD#299
+---
+ host/vulkan/vk_decoder_global_state.cpp       | 10 ++-
+ .../vk_emulated_physical_device_memory.cpp    | 26 +++++++-
+ .../vk_emulated_physical_device_memory.h      |  5 +-
+ .../vk_memory_allocation_helper_tests.cpp     | 66 +++++++++++++++++++
+ 4 files changed, 104 insertions(+), 3 deletions(-)
+
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 3c32208..e0f7e36 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -73,6 +73,10 @@
+ #include "vk_emulated_physical_device_memory.h"
+ #include "vk_emulated_physical_device_queue.h"
+ #include "vk_format_utils.h"
++
++#if defined(_WIN32)
++#include "gfxstream/system/System.h"
++#endif
+ #include "vk_memory_allocation_helper.h"
+ #include "vk_utils.h"
+ #include "vulkan_boxed_handles.h"
+@@ -1925,12 +1929,16 @@ class VkDecoderGlobalState::Impl {
+             VkPhysicalDeviceMemoryProperties hostMemoryProperties;
+             vk->vkGetPhysicalDeviceMemoryProperties(physicalDevice, &hostMemoryProperties);
+ 
++            bool hideRebar = false;
++#if defined(_WIN32)
++            hideRebar = gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_HIDE_REBAR") == "1";
++#endif
+             physdevInfo.memoryPropertiesHelper =
+                 std::make_unique<EmulatedPhysicalDeviceMemoryProperties>(
+                     hostMemoryProperties,
+                     m_vkEmulation->getRepresentativeColorBufferMemoryTypeInfo()
+                         .hostMemoryTypeIndex,
+-                    getFeatures());
++                    getFeatures(), hideRebar, physdevInfo.props.deviceType);
+ 
+             std::vector<VkQueueFamilyProperties> queueFamilyProperties;
+             uint32_t queueFamilyPropCount = 0;
+diff --git a/host/vulkan/vk_emulated_physical_device_memory.cpp b/host/vulkan/vk_emulated_physical_device_memory.cpp
+index 4c3c6bc..d7c0357 100644
+--- a/host/vulkan/vk_emulated_physical_device_memory.cpp
++++ b/host/vulkan/vk_emulated_physical_device_memory.cpp
+@@ -79,7 +79,8 @@ uint32_t FindReplacementCachedHostMemoryTypeIndex(
+ 
+ EmulatedPhysicalDeviceMemoryProperties::EmulatedPhysicalDeviceMemoryProperties(
+     const VkPhysicalDeviceMemoryProperties& hostMemoryProperties,
+-    const uint32_t hostColorBufferMemoryTypeIndex, const gfxstream::host::FeatureSet& features) {
++    const uint32_t hostColorBufferMemoryTypeIndex, const gfxstream::host::FeatureSet& features,
++    bool hideRebar, VkPhysicalDeviceType deviceType) {
+     // Start with the original host memory properties:
+     mHostMemoryProperties = hostMemoryProperties;
+     mGuestMemoryProperties = hostMemoryProperties;
+@@ -137,6 +138,29 @@ EmulatedPhysicalDeviceMemoryProperties::EmulatedPhysicalDeviceMemoryProperties(
+         }
+     }
+ 
++    // Hide the host access to discrete GPU VRAM, not unified memory. Only do so if
++    // a separate non-device-local upload type survives the existing guest policy.
++    // The host table (including the cached-system-memory replacement) is unchanged.
++    if (hideRebar && deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
++        constexpr auto kLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++        constexpr auto kVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++        constexpr auto kUpload = kVisible | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++        constexpr auto kHostAccess = kUpload | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++        const auto* begin = mGuestMemoryProperties.memoryTypes;
++        const auto* end = begin + mGuestMemoryProperties.memoryTypeCount;
++        const bool hasSystemUploadType = std::any_of(begin, end, [](const VkMemoryType& type) {
++            return (type.propertyFlags & (kLocal | kUpload)) == kUpload;
++        });
++        if (hasSystemUploadType) {
++            for (uint32_t i = 0; i < mGuestMemoryProperties.memoryTypeCount; ++i) {
++                if ((mHostMemoryProperties.memoryTypes[i].propertyFlags & (kLocal | kVisible)) ==
++                    (kLocal | kVisible)) {
++                    mGuestMemoryProperties.memoryTypes[i].propertyFlags &= ~kHostAccess;
++                }
++            }
++        }
++    }
++
+     if (features.VulkanEnsureCachedCoherentMemoryAvailable.enabled()) {
+         /* Some app layers (i.e. Angle) require *some* coherent-cached memory to be
+          *  available. To ensure compatiblity these guest layers, when coherent-cached
+diff --git a/host/vulkan/vk_emulated_physical_device_memory.h b/host/vulkan/vk_emulated_physical_device_memory.h
+index 344669b..ac48be9 100644
+--- a/host/vulkan/vk_emulated_physical_device_memory.h
++++ b/host/vulkan/vk_emulated_physical_device_memory.h
+@@ -33,7 +33,10 @@ class EmulatedPhysicalDeviceMemoryProperties {
+    public:
+     EmulatedPhysicalDeviceMemoryProperties(const VkPhysicalDeviceMemoryProperties& host,
+                                            uint32_t hostColorBufferMemoryTypeIndex,
+-                                           const gfxstream::host::FeatureSet& features);
++                                           const gfxstream::host::FeatureSet& features,
++                                           bool hideRebar = false,
++                                           VkPhysicalDeviceType deviceType =
++                                               VK_PHYSICAL_DEVICE_TYPE_OTHER);
+ 
+     struct HostMemoryInfo {
+         uint32_t index;
+diff --git a/host/vulkan/vk_memory_allocation_helper_tests.cpp b/host/vulkan/vk_memory_allocation_helper_tests.cpp
+index 21bdf3d..7c77b14 100644
+--- a/host/vulkan/vk_memory_allocation_helper_tests.cpp
++++ b/host/vulkan/vk_memory_allocation_helper_tests.cpp
+@@ -225,6 +225,72 @@ class VkMemoryAllocationHelperTest : public Test {
+     VkMemoryAllocationInputs mAllocInputs;
+ };
+ 
++TEST(VkRebarMemoryPropertiesTest, PreservesUsableUploadTypesAndHostMappings) {
++    constexpr auto L = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++    constexpr auto V = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++    constexpr auto C = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++    constexpr auto K = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++    constexpr auto A = VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD;
++    constexpr auto D = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
++    constexpr auto I = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
++    using Flags = std::vector<VkMemoryPropertyFlags>;
++    struct Case {
++        const char* name;
++        VkPhysicalDeviceType gpu;
++        Flags host, guest;
++        std::vector<uint32_t> heap, mapping;
++    };
++    const Case cases[] = {
++        {"NVIDIA ReBAR", D, {L, L|V|C, V|C, V|C|K}, {L, L, V|C, V|C|K},
++         {0, 0, 1, 1}, {0, 1, 3, 3}},
++        {"NVIDIA no ReBAR", D, {L, V|C, V|C|K}, {L, V|C, V|C|K},
++         {0, 1, 1}, {0, 2, 2}},
++        {"AMD discrete", D, {L, L|V|C, V|C, V|C|K, V|C|K|A},
++         {L, L, V|C, V|C|K, V|C|K}, {0, 0, 1, 1, 1}, {0, 1, 3, 3, 4}},
++        {"iGPU UMA", I, {L|V|C, L|V|C|K}, {L|V|C, L|V|C|K},
++         {0, 0}, {0, 1}},
++        {"discrete without a separate coherent upload type", D, {L, L|V|C|K, V},
++         {L, L|V|C|K, V}, {0, 0, 1}, {0, 1, 2}},
++    };
++    for (const auto& c : cases) {
++        SCOPED_TRACE(c.name);
++        VkPhysicalDeviceMemoryProperties host = {};
++        host.memoryTypeCount = static_cast<uint32_t>(c.host.size());
++        host.memoryHeapCount = c.gpu == I ? 1 : 2;
++        host.memoryHeaps[0] = {128ull << 20, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
++        host.memoryHeaps[1] = {256ull << 20, 0};
++        for (uint32_t i = 0; i < host.memoryTypeCount; ++i) {
++            host.memoryTypes[i] = {c.host[i], c.heap[i]};
++        }
++
++        gfxstream::host::FeatureSet features;
++        features.GlDirectMem.setEnabled(true);
++        features.VulkanAllocateUncachedHostVisibleAsCached.setEnabled(true);
++        for (bool blobs : {false, true}) {
++            features.ExternalBlob.setEnabled(blobs);
++            EmulatedPhysicalDeviceMemoryProperties helper(host, 0, features, true, c.gpu);
++            const auto& guest = helper.getGuestMemoryProperties();
++            ASSERT_EQ(guest.memoryTypeCount, host.memoryTypeCount);
++            ASSERT_EQ(guest.memoryHeapCount, host.memoryHeapCount);
++            for (uint32_t i = 0; i < host.memoryTypeCount; ++i) {
++                SCOPED_TRACE(i);
++                EXPECT_EQ(guest.memoryTypes[i].propertyFlags, c.guest[i]);
++                EXPECT_EQ(guest.memoryTypes[i].heapIndex, c.heap[i]);
++                const auto actual = helper.getHostMemoryInfoFromGuestMemoryTypeIndex(i);
++                ASSERT_TRUE(actual);
++                EXPECT_EQ(actual->index, blobs ? i : c.mapping[i]);
++                EXPECT_EQ(actual->memoryType.propertyFlags, c.host[actual->index]);
++            }
++        }
++
++        EmulatedPhysicalDeviceMemoryProperties disabled(host, 0, features, false, c.gpu);
++        for (uint32_t i = 0; i < host.memoryTypeCount; ++i) {
++            EXPECT_EQ(disabled.getGuestMemoryProperties().memoryTypes[i].propertyFlags,
++                      c.host[i] & ~A);
++        }
++    }
++}
++
+ TEST_F(VkMemoryAllocationHelperTest, DriverAllocatedDeviceLocalMemory) {
+     const VkMemoryAllocateInfo allocInfo = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
