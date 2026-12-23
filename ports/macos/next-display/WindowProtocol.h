@@ -12,8 +12,14 @@ namespace nd {
 using std::string;
 using std::string_view;
 constexpr size_t MaxPacket = 65536;
+constexpr size_t MaxToken = 8192;
 constexpr uint64_t Second = 1000000000;
 
+inline bool wireText(string_view value) {
+    return !value.empty() && std::all_of(value.begin(), value.end(), [](unsigned char c) {
+        return c >= '!' && c <= '~' && c != '"' && c != '\\';
+    });
+}
 inline bool hex(string_view value, size_t size) {
     return value.size() == size && value.find_first_not_of("0123456789abcdef") == string_view::npos;
 }
@@ -83,9 +89,7 @@ class Packet {
             return false;
         out = rest.substr(0, n);
         rest.remove_prefix(n + 1);
-        return !out.empty() && std::all_of(out.begin(), out.end(), [](unsigned char c) {
-            return c >= '!' && c <= '~' && c != '\\';
-        });
+        return wireText(out);
     }
     bool parse() {
         if (!take('{'))
@@ -157,7 +161,7 @@ class Packet {
         if (cmd != "Attach")
             return count == 8;
         r.token = get("grpc_token");
-        return count == 12 && !r.token.empty() && r.token.size() <= 8192 &&
+        return count == 12 && !r.token.empty() && r.token.size() <= MaxToken &&
                number("grpc_port", r.port) && r.port >= 1024 && r.port <= 65535 &&
                number("qemu_pid", r.pid) && r.pid <= INT32_MAX && number("qemu_created", r.created);
     }
@@ -187,10 +191,14 @@ struct Grant {
         return true;
     }
     bool ready(uint64_t now) const { return !paused && !closing && frame && fresh(now); }
+    // A frame reset gates new input, not the committed session's identity.
+    bool active(uint64_t now) const { return committed && !paused && !closing && fresh(now); }
     bool commit(const Request &r, uint64_t now) {
-        if (r.command != "Commit" || !same(r) || r.request != request || !ready(now))
+        if (r.command != "Commit" || !same(r) || r.request != request)
             return false;
-        return committed = true;
+        if (!committed)
+            committed = ready(now);
+        return active(now);
     }
     bool input(uint64_t now, bool release) const {
         return committed && !paused && fresh(now) && (release || (frame && !closing));
@@ -200,9 +208,9 @@ struct Grant {
             return "Closing";
         if (paused || (beat && !fresh(now)))
             return "Paused";
-        if (!ready(now))
-            return "Preparing";
-        return committed ? "Active" : "Ready";
+        if (active(now))
+            return "Active";
+        return ready(now) ? "Ready" : "Preparing";
     }
 };
 // Private ADB shell v2 stdout, copied through a one-way local stream.

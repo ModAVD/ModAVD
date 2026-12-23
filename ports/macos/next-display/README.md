@@ -70,7 +70,13 @@ cmake --build "$BUILD" --target NextDisplay -j 8
 "$BUILD/NextDisplay.app/Contents/MacOS/NextDisplay" --probe --fail-setup
 ```
 
-macOS CI 对默认版和测试版做 Swift 类型检查，并运行[投影与回放测试](../../../tests/macos/test_next_display.py)。[B3.2 样例](../../../tests/contracts/window/v1/replay.json)的 31 个事件使用实际帧判定、投影和首帧时钟。独立进程测试运行真实监听器，以模拟的 gRPC 客户端核验双向身份、只读 FD、掉回执、心跳失效和同编号双根隔离。[清单](../../../tests/contracts/window/v1/manifest.json)记录引擎、协议版本与样例、协议和描述符的摘要。修改样例时先让接收端兼读新版。
+macOS CI 对默认版和测试版做 Swift 类型检查，并运行[投影与回放测试](../../../tests/macos/test_next_display.py)。[B3.2 样例](../../../tests/contracts/window/v1/replay.json)的 31 个事件使用实际帧判定、投影和首帧时钟。独立进程测试运行真实监听器，以模拟的 gRPC 客户端核验双向身份、只读 FD、掉回执、等待首帧时的并发撤权、重连、心跳失效和同编号双根隔离。[清单](../../../tests/contracts/window/v1/manifest.json)记录引擎、协议版本与样例、协议和描述符的摘要。修改样例时先让接收端兼读新版。
+
+[控制配置](../../../tests/contracts/window/v1/control.json)定义窗口与 CLI 的签名角色，构建时同时用于窗口包标识和双向认证。将 `MANAGER` 指向配套 Manager 源码根目录后，可检查两仓的签名角色、打包配置、N11 版本及构建号是否一致。测试只读取配套仓库的源码。
+
+```sh
+ND_MANAGER_SOURCE="$MANAGER" python3 -B -I tests/macos/test_next_display.py WindowManifestTests
+```
 
 `--probe` 需要可见桌面，使用合成帧，不连接客体。鼠标测试从窗口中的画布矩形生成事件，检查左上角按下、拖至右下角、松手以及拖出画布释放触点。事件位置独立于输入端的像素换算。探针还验证修饰键交叠按放、Command 快捷键释放、过期输入回调、纹理槽耗尽、分配失败和静态帧重绘次数上限，随后通过与连接模式相同的上传路径提交 44 帧。`--fail-setup` 注入初始化失败，预期报告 `metal_setup` 后正常退出。
 

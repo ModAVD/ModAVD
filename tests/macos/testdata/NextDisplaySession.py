@@ -1,6 +1,7 @@
 """Process-level v1 regression with an ad-hoc signed, RPC-free peer."""
 
 import array
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import ctypes
 import json
@@ -80,14 +81,15 @@ def event(proc):
 
 
 @contextlib.contextmanager
-def session(work, label):
+def session(work, label, *, pending=False):
     key = secrets.token_hex(8)
     folder = ROOT / ("mv." + key)
     directory = work / "avd"
     directory.mkdir(parents=True)
     shutil.copy2("peer", directory / "peer")
     read, write = socket.socketpair()
-    with read, write, subprocess.Popen(["./peer", key, label], cwd=directory, stdout=subprocess.PIPE,
+    args = ["./peer", key, label] + (["hold"] if pending else [])
+    with read, write, subprocess.Popen(args, cwd=directory, stdout=subprocess.PIPE,
                                        bufsize=0) as proc:
         stop = threading.Event()
 
@@ -109,7 +111,25 @@ def session(work, label):
             write.sendall(BEAT[:3])
             write.sendall(BEAT[3:])
             monitor.start()
+            if pending:
+                # Revoke through a second connection while the first frame is withheld.
+                with ThreadPoolExecutor(1) as pool:
+                    attach = pool.submit(call, target, "Attach", read)
+                    assert event(proc) == b"preparing"
+                    start = time.monotonic()
+                    assert call(target, "Revoke")["state"] == "Closed"
+                    assert time.monotonic() - start < 5
+                    assert attach.result()["state"] == "Preparing"
+                assert event(proc) == b"released"
+                yield
+                assert proc.wait(timeout=5) == 0 and not folder.exists()
+                assert not (ROOT / f"mv.input.{proc.pid}.{target['created']}").exists()
+                return
             ready = call(target, "Attach", read, drop=True)
+            deadline = time.monotonic() + 3
+            while ready["state"] == "Preparing" and time.monotonic() < deadline:
+                time.sleep(.02)
+                ready = call(target, "Status")
             assert ready["state"] == "Ready"
             assert call(target, "Attach", read)["error"] == "stale_session"
             read.close()
@@ -120,9 +140,13 @@ def session(work, label):
             subprocess.run([sys.executable, "-B", "-I", "session.py", "commit"],
                            input=json.dumps(target).encode(), check=True, timeout=6)
             assert event(proc) == b"interactive" and proc.poll() is None
+            assert call(target, "Hide")["state"] == "Active"
+            assert event(proc) == b"hidden"
             assert call(target, "Commit")["state"] == "Active"
+            assert not select.select([proc.stdout], [], [], .1)[0]
             active = call(target, "Activate")
             assert active["state"] == "Active"
+            assert event(proc) == b"revealed"
             assert call(target, "Revoke", replay=active["nonce"])["error"] == "stale_session"
             assert call(dict(target, launch="old"), "Revoke")["error"] == "stale_session"
             assert call(target, "Status")["state"] == "Active"
@@ -155,6 +179,8 @@ def run():
     with manifest.open("xb") as f:
         f.write(pins)
     try:
+        with session(Path("等待首帧"), label, pending=True):
+            pass
         with session(Path("根 A"), label) as (a, one, output, _):
             with session(Path("根 B"), label) as (b, two, _, _):
                 assert one.pid != two.pid and a["rendezvous"] != b["rendezvous"]

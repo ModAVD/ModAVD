@@ -28,7 +28,8 @@ extern "C" void nd_close(void *client) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 3);
+    assert(argc == 3 || argc == 4);
+    const bool holdFrame = argc == 4;
     umask(0077);
     const char *error = nullptr;
     auto *server = nd_listen(argv[1], argv[2], [](void *) {}, nullptr, &error);
@@ -38,13 +39,13 @@ int main(int argc, char **argv) {
     // The test process itself plays the role of a live QEMU incarnation.
     printf("%llu\n", p.pbi_start_tvsec * 1000000ULL + p.pbi_start_tvusec);
     fflush(stdout);
-    bool frame = false, active = false;
+    bool frame = false, active = false, hidden = false;
     auto limit = nd::now() + 20 * nd::Second;
     while (nd::now() < limit) {
         auto event = nd_listener_event(server);
         if (event.closing) {
-            assert(active && !gate(owner, 0));
-            assert(bool(gate(owner, 1)) == !event.paused);
+            assert((active || holdFrame) && !gate(owner, 0));
+            assert(bool(gate(owner, 1)) == (active && !event.paused));
             nd_listener_close(server);
             assert(closed);
             puts(event.paused ? "paused" : "released");
@@ -52,8 +53,24 @@ int main(int argc, char **argv) {
         }
         if (event.client && !frame) {
             assert(!gate(owner, 0) && !gate(owner, 1));
-            nd_listener_frame(server, 1);
+            if (holdFrame) {
+                puts("preparing");
+                fflush(stdout);
+            } else {
+                nd_listener_frame(server, 1);
+            }
             frame = true;
+        }
+        if (event.hide) {
+            assert(!event.reveal);
+            hidden = true;
+            puts("hidden");
+            fflush(stdout);
+        }
+        if (hidden && event.reveal) {
+            hidden = false;
+            puts("revealed");
+            fflush(stdout);
         }
         if (event.granted && !active) {
             assert(frame && gate(owner, 0) && gate(owner, 1));

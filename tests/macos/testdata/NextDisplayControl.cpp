@@ -2,12 +2,16 @@
 #include <arpa/inet.h>
 #include <cassert>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
 using namespace nd;
 
 static void protocol() {
+    assert(wireText("synthetic-+/.="));
+    for (const char *bad : {"", "a b", "a\"b", "a\\b", "a\nb", "a\x7f"})
+        assert(!wireText(bad));
     assert(addressFits(string(102, 'x')));
     assert(!addressFits(string(103, 'x')));
     assert(!addressFits(string(104, 'x')));
@@ -74,6 +78,11 @@ static void protocol() {
     assert(!g.commit(stale, 3));
     assert(g.commit(r, 3) && g.commit(r, 4));
     assert(string(g.state(4)) == "Active" && g.input(4, false));
+    // Reconnecting the video stream pauses input without losing the grant.
+    g.frame = false;
+    assert(string(g.state(4)) == "Active" && !g.input(4, false) && g.input(4, true));
+    assert(g.commit(r, 4) && !g.commit(stale, 4));
+    g.frame = true;
     assert(g.input(3 * Second + 1, false) && !g.input(3 * Second + 2, true));
     Grant lost = g;
     assert(!lost.heartbeat(r.target.boot, 3 * Second + 2));
@@ -166,6 +175,8 @@ static void endpoint() {
         Endpoint server;
         assert(!server.start(key, key));
         assert(server.current());
+        FD dir(open(path.c_str(), O_RDONLY | O_DIRECTORY));
+        assert(dir.value >= 0 && flock(dir.value, LOCK_EX | LOCK_NB) && errno == EWOULDBLOCK);
         {
             Endpoint busy;
             assert(busy.start(key, key));

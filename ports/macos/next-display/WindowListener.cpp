@@ -149,13 +149,9 @@ struct Listener {
             else if (!attach(r, stream, body)) {
                 error = "attach_failed";
                 stop(true);
-            } else {
-                change.wait_for(guard, 14s, [&] { return grant.closing || grant.ready(now()); });
-                if (grant.closing || !alive(pid, created)) {
-                    stop(true);
-                    error = "stale_session";
-                }
             }
+            // Reply Preparing under the attach lock. The first frame
+            // and heartbeat must never block Status or Revoke.
         } else if (!grant.same(r)) {
             error = "stale_session";
         } else if (!alive(pid, created) || (grant.beat && !grant.fresh(now()))) {
@@ -165,14 +161,15 @@ struct Listener {
             stop(false);
             change.wait(guard, [&] { return drained; });
         } else if (r.command == "Commit") {
+            const bool already = grant.committed;
             if (!grant.commit(r, now()))
                 error = "stale_session";
-            else {
+            else if (!already) {
                 reveal = true;
                 notify(context);
             }
         } else if (r.command != "Status") {
-            if (!grant.committed || !grant.ready(now()))
+            if (!grant.active(now()))
                 error = "stale_session";
             else {
                 hide = r.command == "Hide";

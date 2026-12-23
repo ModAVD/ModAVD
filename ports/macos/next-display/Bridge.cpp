@@ -1,5 +1,6 @@
 #include "Bridge.h"
 #include "FrameRules.h"
+#include "WindowProtocol.h"
 #include "emulator_controller.grpc.pb.h"
 #include <algorithm>
 #include <cerrno>
@@ -105,7 +106,7 @@ class Client final {
         // N11 reports the release followed by a parenthesized build ID.
         booted = result.ok() && resp.booted() &&
                  (!pinned || (resp.variant() == ec::EmulatorStatus::QEMU &&
-                              resp.version() == "37.1.11 (37.1.11-17204250)"));
+                              resp.version() == ND_ENGINE_VERSION " (" ND_ENGINE_VERSION "-" ND_ENGINE_BUILD ")"));
         return int(result.error_code());
     }
     int key(bool down, int k) {
@@ -458,9 +459,8 @@ extern "C" void *nd_open(int fd, NDNotify fn, void *opaque) {
 extern "C" void *nd_open_attached(uint16_t port, const char *credential, NDNotify fn, void *opaque) {
     if (port < 1024 || !fn || !credential || !*credential)
         return nullptr;
-    size_t length = strnlen(credential, 8193);
-    if (length > 8192 || !std::all_of(credential, credential + length,
-                                      [](unsigned char c) { return c >= '!' && c <= '~'; }))
+    size_t length = strnlen(credential, nd::MaxToken + 1);
+    if (length > nd::MaxToken || !nd::wireText({credential, length}))
         return nullptr;
     std::string auth;
     Session *s = nullptr;

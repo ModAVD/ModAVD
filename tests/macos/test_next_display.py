@@ -2,6 +2,9 @@
 
 import hashlib
 import json
+import os
+import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -12,9 +15,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DISPLAY = HERE.parents[1] / "ports" / "macos" / "next-display"
-
-
 CONTRACT = HERE.parent / "contracts" / "window" / "v1"
+CONTROL = json.loads((CONTRACT / "control.json").read_bytes())
 
 
 class WindowManifestTests(unittest.TestCase):
@@ -37,6 +39,62 @@ class WindowManifestTests(unittest.TestCase):
             (DISPLAY / "VerifyGenerated.cmake").read_text(),
         )
 
+    def test_signing_roles(self):
+        # Derive the pins from the packaging inputs, not another copy of
+        # the listener's requirements. Never execute a paired checkout.
+        packaging = DISPLAY.parent / "manager"
+        component = (packaging / "component.py").read_text()
+        cli = re.search(r'^CLI_IDENTIFIER = "([^"]+)"$', component, re.M)[1]
+        self.assertIn('(CLI, CLI_IDENTIFIER)', component)
+        self.assertIn('component.CLI_IDENTIFIER if name == "modavd"', (packaging / "build.py").read_text())
+        self.assertEqual(cli, CONTROL["cli_identifier"])
+        display = CONTROL["display_identifier"]
+        self.assertNotEqual(display, cli)
+        template = plistlib.loads((DISPLAY / "Info.plist").read_bytes())["CFBundleIdentifier"]
+        self.assertEqual(template, "${display_id}")
+        build = (DISPLAY / "CMakeLists.txt").read_text()
+        server = (DISPLAY / "LocalEndpoint.cpp").read_text()
+        for name, target in (("cli", "manager"), ("display", "display")):
+            macro = f"ND_{name.upper()}_ID"
+            self.assertIn(f'string(JSON {name}_id GET "${{profile}}" {name}_identifier)', build)
+            self.assertIn(f'{macro}="${{{name}_id}}"', build)
+            self.assertIn(f'{target} = rule + "\\"" {macro} "\\""', server)
+        docs = (CONTRACT / "README.md").read_text()
+        for role in (cli, display):
+            self.assertIn(role, docs)
+        if source := os.getenv("ND_MANAGER_SOURCE"):
+            mac = Path(source) / "internal" / "macos"
+            client = (mac / "display_darwin.m").read_text()
+            self.assertIn(f'requirement(self, manager, @"{cli}")', client)
+            self.assertIn(f'displayID = @"{display}"', client)
+            for role in ("display", "pin"):
+                self.assertIn(f'requirement(self, {role}, displayID)', client)
+            for name in ("README.md", "README.en.md"):
+                guide = (mac.parent / "engine" / name).read_text()
+                for role in (cli, display):
+                    self.assertIn(role, guide)
+
+    def test_engine_profile(self):
+        manifest = json.loads((CONTRACT / "manifest.json").read_bytes())
+        build = manifest["engine_build"]
+        packages = json.loads((DISPLAY.parent / "next-headless.json").read_bytes())
+        preview, = [p for p in packages if p["package"] == "emulators;" + build]
+        bridge = (DISPLAY / "Bridge.cpp").read_text()
+        version = preview["revision"]
+        self.assertEqual(version, CONTROL["engine_version"])
+        self.assertIn('ND_ENGINE_VERSION " (" ND_ENGINE_VERSION "-" ND_ENGINE_BUILD ")"', bridge)
+        self.assertNotIn(version, bridge)
+        self.assertNotIn(build, bridge)
+        if source := os.getenv("ND_MANAGER_SOURCE"):
+            src = Path(source) / "internal"
+            profile = (src / "root" / "engine_components.go").read_text()
+            self.assertRegex(profile, rf'StockPreviewBuild\s*=\s*"{build}"')
+            self.assertRegex(profile, rf'StockPreviewVersion\s*=\s*"{re.escape(version)}"')
+            self.assertRegex(profile, r'StockPreviewPackage\s*=\s*"emulators;" \+ StockPreviewBuild')
+            credential = (src / "adb" / "credential_darwin.go").read_text()
+            self.assertIn("root.StockPreviewBuild", credential)
+            self.assertNotIn(build, credential)
+
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "requires macOS CLT")
 class NextDisplayTests(unittest.TestCase):
@@ -53,6 +111,8 @@ class NextDisplayTests(unittest.TestCase):
         subprocess.run([
             "xcrun", "clang++", "-std=c++17", "-mmacosx-version-min=13",
             "-Wall", "-Wextra", "-Werror", "-I", DISPLAY,
+            f'-DND_CLI_ID="{CONTROL["cli_identifier"]}"',
+            f'-DND_DISPLAY_ID="{CONTROL["display_identifier"]}"',
             DISPLAY / "LocalEndpoint.cpp", DISPLAY / "WindowWire.cpp", *extra,
             HERE / "testdata" / source, "-framework", "Security",
             "-framework", "CoreFoundation", "-lbsm", "-o", executable,

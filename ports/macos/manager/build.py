@@ -309,7 +309,7 @@ def build(args):
             if any(payload not in binary for payload in embedded):
                 raise RuntimeError("Built host executable lacks a generated guest payload: " + name)
             built_hashes[name] = hashlib.sha256(binary).hexdigest()
-            identifier = "org.modavd.cli" if name == "modavd" else "org.modavd.manager-cli"
+            identifier = component.CLI_IDENTIFIER if name == "modavd" else "org.modavd.manager-cli"
             run([*signing, "--identifier", identifier, tools / name], env=env, timeout=120)
         contents = stage / "ModAVD.app/Contents"
         binaries = contents / "MacOS"

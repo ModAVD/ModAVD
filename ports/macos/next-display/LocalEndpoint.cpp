@@ -91,8 +91,8 @@ static bool trust(int root, string_view manifest, SecRequirementRef *peer) {
         auto rule = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
                     " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
                     " and certificate leaf[subject.OU] = \"" + team + "\" and identifier ";
-        manager = rule + "\"org.modavd.manager.cli\"";
-        display = rule + "\"org.modavd.NextDisplay.lab\"";
+        manager = rule + "\"" ND_CLI_ID "\"";
+        display = rule + "\"" ND_DISPLAY_ID "\"";
     }
     return requirement(display, &own.value) &&
            SecCodeCheckValidity(self.value, 0, own.value) == errSecSuccess &&
@@ -153,7 +153,10 @@ const char *Endpoint::start(string_view id, string_view manifest) {
     if (mkdirat(root.value, name.c_str(), 0700))
         return "rendezvous_busy";
     dir.reset(openat(root.value, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-    if (dir.value < 0 || fstat(dir.value, &directory) || !owned(directory, S_IFDIR | 0700) ||
+    // Keep the rendezvous locked through teardown. A manager recovering
+    // after SIGKILL can only reclaim a directory with no live holder.
+    if (dir.value < 0 || flock(dir.value, LOCK_EX | LOCK_NB) ||
+        fstat(dir.value, &directory) || !owned(directory, S_IFDIR | 0700) ||
         !same(root.value, name.c_str(), directory))
         return "unsafe_rendezvous";
     sockaddr_un address{};
