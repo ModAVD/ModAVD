@@ -14,9 +14,9 @@ Release 主包里自带的脚本，和包里发出的文件逐字节相同。比
 
 | 要做的事 | 管理器里 | 命令行 |
 | --- | --- | --- |
-| 补全组件：先选下载源、显示 Google《Android 软件开发套件许可协议》，同意后下载 adb 和系统镜像，校验后装进 `sdk\`；能断点续传 | 缺组件时上方提示里的「补全组件」，或「电脑检查」的「组件」一项下面的「补全组件」 | `tools\modavd.exe components fetch` |
-| 收集问题信息：在桌面生成问题包。哪些能公开贴见文档站的[反馈问题](https://modavd.github.io/guide/feedback) | 「设置」→「组件与问题反馈」→「收集问题信息」 | `tools\modavd.exe collect-info` |
-| 复制配置信息：把电脑配置和各实例装的游戏包整理成一段文字，复制到剪贴板，在 [Issues](https://github.com/ModAVD/ModAVD/issues) 新开 issue 时附上 | 「设置」→「组件与问题反馈」→「复制配置信息」 | `tools\modavd.exe report-config` |
+| 补全组件：先选下载源、显示 Google《Android 软件开发套件许可协议》，同意后下载 adb 和系统镜像，校验后装进 `sdk\`；能断点续传 | 缺组件时，顶栏「组件」页里的「下载组件」 | `tools\modavd.exe components fetch` |
+| 收集问题信息：在桌面生成问题包。哪些能公开贴见文档站的[反馈问题](https://modavd.github.io/guide/feedback) | 顶栏「问题反馈」→「导出日志」 | `tools\modavd.exe collect-info` |
+| 复制配置信息：把电脑配置和各实例装的游戏包整理成一段文字，复制到剪贴板，在 [Issues](https://github.com/ModAVD/ModAVD/issues) 新开 issue 时附上 | 顶栏「问题反馈」→「复制配置信息」 | `tools\modavd.exe report-config` |
 
 0.38.1 及更早的包里，这三件事由包根的 `补全组件.bat`、`收集问题信息.bat`、`复制配置信息.bat` 和 `tools\` 下的 `fetch-components.ps1`、`collect-info.ps1`、`report-config.ps1` 做，它们以前也放在这个目录里，0.38.2 起不再随包发出（ModAVD/ModAVD#45）。用 `modavd update` 升级时它们会被删掉；手动覆盖升级的会留着，不再用到，可以自己删。
 
