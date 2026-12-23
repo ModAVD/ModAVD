@@ -1,0 +1,47 @@
+From 13a80584c827f6fa067c2b9bf1cee28db35b1668 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Wed, 23 Dec 2026 05:17:25 +0100
+Subject: [PATCH] gfxstream: match ASTC summary modes to the external option
+
+Refs ModAVD/ModAVD#254
+---
+ host/vulkan/emulated_textures/astc_bc3_policy.h          | 4 ++--
+ .../emulated_textures/astc_bc3_policy_unittest.cpp       | 9 +++++++++
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.h b/host/vulkan/emulated_textures/astc_bc3_policy.h
+index e9adef5..a4446e8 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.h
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.h
+@@ -32,9 +32,9 @@ namespace vk {
+ // Values of ANDROID_EMU_VK_ASTC_BC3 (read once at startup, VkEmulation::initFeatures):
+ enum class AstcBc3Mode {
+     // 0, or unset: keep the original RGBA8 path.
+-    Off,
++    Off = 0,
+     // 2, opt-in: transcode only eligible ordinary 2D color textures.
+-    ColorOnly,
++    ColorOnly = 2,
+ };
+ 
+ // The mode when ANDROID_EMU_VK_ASTC_BC3 is unset or empty.
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+index 1c8bbc7..c62378a 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -193,6 +193,15 @@ TEST(AstcBc3Policy, MipEdgesClampToActualTexelBounds) {
+ AstcBc3Stats::Clock::time_point fakeStatsTime;
+ AstcBc3Stats::Clock::time_point fakeStatsNow() { return fakeStatsTime; }
+ 
++TEST(AstcBc3Stats, SummaryUsesExternalModeNumbers) {
++    AstcBc3Stats stats;
++    auto off = stats.summaryLine(AstcBc3Mode::Off, "fixed");
++    auto colorOnly = stats.summaryLine(AstcBc3Mode::ColorOnly, "fixed");
++    EXPECT_NE(off.find("astc-bc3 mode=0 "), std::string::npos);
++    EXPECT_NE(colorOnly.find("astc-bc3 mode=2 "), std::string::npos);
++    EXPECT_EQ(colorOnly.find("astc-bc3 mode=1 "), std::string::npos);
++}
++
+ TEST(AstcBc3Stats, DiagnosticsTrackLiveImagesAndLimitSummaries) {
+     fakeStatsTime = AstcBc3Stats::Clock::time_point{};
+     AstcBc3Stats s(fakeStatsNow);
