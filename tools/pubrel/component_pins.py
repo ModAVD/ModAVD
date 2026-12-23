@@ -14,7 +14,7 @@ COMMIT = re.compile(r"[0-9a-f]{40}")
 PIN_PATH = Path(__file__).with_name("config") / "components.json"
 REPOSITORIES = dict(
     manager="ModAVDManager", extras="ModAVDExtras", ime="ModAVDHostIME",
-    kernelsu="ModAVDKernelSU", launcher="ModAVDLauncher", bridge="ModAVDBridge",
+    digitalis="ModAVDDigitalis", kernelsu="ModAVDKernelSU", launcher="ModAVDLauncher", bridge="ModAVDBridge",
     installerx="ModAVDInstallerX", community_nuxtui="ModAVD-NuxtUI",
     community_flutter="ModAVD-FlutterUI",
 )
@@ -94,11 +94,17 @@ def parse_pins(data):
     return data
 
 
-def validate_table(data, fields):
+def component_names(names, *, historical=False):
+    actual = set(names)
+    expected = set(REPOSITORIES)
+    return actual == expected or historical and actual == expected - {"digitalis"}
+
+
+def validate_table(data, fields, *, historical=False):
     if not isinstance(data, dict) or set(data) != fields or type(data["schema"]) is not int or data["schema"] != 1:
         raise ValueError("Invalid component table schema or fields")
     records, sources = data["components"], data["sources"]
-    if not isinstance(records, dict) or set(records) != set(REPOSITORIES):
+    if not isinstance(records, dict) or not component_names(records, historical=historical):
         raise ValueError("Component table has missing or unknown names")
     if (not isinstance(sources, dict) or set(sources) != {"classic"}
             or not isinstance(sources["classic"], str) or not VERSION.fullmatch(sources["classic"])):
@@ -108,8 +114,8 @@ def validate_table(data, fields):
             raise ValueError(f"Component table: incorrect repository for {name}")
 
 
-def parse_resolved(data, version=None):
-    validate_table(data, {"schema", "version", "components", "sources"})
+def parse_resolved(data, version=None, *, historical=False):
+    validate_table(data, {"schema", "version", "components", "sources"}, historical=historical)
     actual = data["version"]
     if not isinstance(actual, str) or not VERSION.fullmatch("v" + actual) or (version is not None and actual != version):
         raise ValueError(f"Resolved component table is for {actual!r}, expected {version or 'X.Y.Z'}")
@@ -209,13 +215,13 @@ def write_resolution(path, data):
         target.replace(path)
 
 
-def component_resolution(args, version=None):
+def component_resolution(args, version=None, *, historical=False):
     path = getattr(args, "resolved_components", None)
     if not path and (offline := getattr(args, "components_dir", None)):
         path = Path(offline) / RESOLVED_NAME
     if not path:
         raise ValueError("Pass --resolved-components from resolve-components (or put components.resolved.json in --components-dir)")
-    return parse_resolved(read_table(path), version)
+    return parse_resolved(read_table(path), version, historical=historical)
 
 
 MANAGER_PLATFORMS = ("win-x64", "macos-arm64", "linux-x64")
@@ -293,9 +299,21 @@ def fetch_manager_platform(root, pin, platform, *, offline=False):
     return files[asset]
 
 
+def digitalis_outer_sum(file, name):
+    if file.stat().st_size > 512:
+        raise ValueError("Digitalis SHA256SUMS.txt is too large")
+    match = re.fullmatch(rb"([0-9a-f]{64})  " + re.escape(name.encode("ascii")) + rb"\n", file.read_bytes())
+    if not match:
+        raise ValueError("Digitalis SHA256SUMS.txt must list the exact ZIP name and SHA-256")
+    return match[1].decode("ascii")
+
+
 def required_names(name, tag, dynamic=()):
     if name == "manager":
         return (manager_asset(tag, "win-x64"),)
+    if name == "digitalis":
+        tag_key(name, tag)
+        return (f"modavd-digitalis-{tag[1:]}.zip", "SHA256SUMS.txt")
     if name in ARCHIVES:
         return (ARCHIVES[name].format(version=tag.removeprefix("v")),)
     if name in DIRECT:
@@ -336,7 +354,7 @@ def check_path(path):
 
 def published_assets(repo, tag):
     release = json.loads(run("gh", "api", "--hostname", "github.com", f"repos/{repo}/releases/tags/{tag}"))
-    if release["tag_name"] != tag or release["draft"] or (repo == "ModAVD/ModAVDManager" and release.get("prerelease")):
+    if release["tag_name"] != tag or release["draft"] or (repo in {"ModAVD/ModAVDManager", "ModAVD/ModAVDDigitalis"} and release.get("prerelease")):
         raise ValueError(f"{repo} {tag}: expected an exact published release")
     return {entry["name"] for entry in release["assets"]}
 
@@ -348,6 +366,18 @@ def ensure_assets(root, name, pin, *, dynamic=(), offline=False):
         return {path.name: path}
     repo, tag = pin["repo"], pin["tag"]
     folder = check_path(Path(root) / name / tag)
+    if name == "digitalis":
+        names = required_names(name, tag)
+        listed = None if offline else published_assets(repo, tag)
+        if listed is not None and listed != set(names):
+            raise ValueError(f"{repo} {tag}: expected exactly {names}")
+        files = _named_assets(root, name, pin, names, offline=offline, listed=listed)
+        expected = digitalis_outer_sum(files[names[1]], names[0])
+        with files[names[0]].open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != expected:
+            raise ValueError(f"Digitalis SHA256SUMS.txt: expected the exact ZIP name and SHA-256 for {tag}")
+        return files
     if not dynamic and name in {"launcher", "installerx"}:
         pattern = LAUNCHER_ASSET if name == "launcher" else INSTALLER_ASSET
         descriptor = f"{repo} {tag}"

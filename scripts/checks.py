@@ -551,6 +551,14 @@ def check_next_only(data, files):
 
 def check_component_manifest(components, files):
     expected = {"manager", "extras", "ime", "launcher", "bridge", "installerx", "community_nuxtui", "community_flutter"}
+    prefix = "sdk/emulator/engine-next/digitalis/"
+    payload = {rel for rel in files if rel.startswith(prefix)}
+    if payload:
+        expected.add("digitalis")
+        entry = components.get("digitalis")
+        if (not isinstance(entry, dict) or entry.get("repo") != "ModAVD/ModAVDDigitalis"
+                or not isinstance(entry.get("files"), dict) or set(entry["files"]) != payload):
+            raise ValueError("Manifest Digitalis component must own exactly its package directory")
     if set(components) != expected:
         raise ValueError("Manifest component names differ from the Windows component schema")
     seen = set()
@@ -611,6 +619,8 @@ def check_manifest(tree):
         raise ValueError("Manifest file list differs from the package")
     if "components" in data:
         check_component_manifest(data["components"], actual)
+    elif any(rel.startswith("sdk/emulator/engine-next/digitalis/") for rel in actual):
+        raise ValueError("Manifest omits the Digitalis component")
     check_standalone_window(tree, data, actual)
     if set(UPDATER_FIELDS) & data.keys():
         check_next_only(data, actual)

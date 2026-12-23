@@ -1456,7 +1456,7 @@ $sources = @(
 $issues = @([ordered]@{ Issue = 1; Prs = @('ModAVDManager#2'); Kind = 'close'; Note = '' })
 Write-Plan $sources $issues
 $plan = Import-PowerShellDataFile -LiteralPath $PlanPath
-Check ($plan.Components.Count -eq 9 -and $plan.Components.manager -ceq 'v1.0.0' -and
+Check ($plan.Components.Count -eq 10 -and $plan.Components.digitalis -ceq 'v1.0.0' -and $plan.Components.manager -ceq 'v1.0.0' -and
     $plan.Components.ime -ceq 'v1.1.0' -and $plan.Sources.Count -eq 3 -and $plan.Issues.Count -eq 1 -and
     -not $plan.ContainsKey('NextEngine') -and -not $plan.ContainsKey('Window')) 'the plan keeps exact pinned tags, issues and sources'
 $bytes = [IO.File]::ReadAllBytes($PlanPath)
