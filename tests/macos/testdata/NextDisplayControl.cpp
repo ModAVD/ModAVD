@@ -5,10 +5,14 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 
 using namespace nd;
 
 static void protocol() {
+    auto before = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    auto sample = now();
+    assert(before <= sample && sample <= clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     assert(wireText("synthetic-+/.="));
     for (const char *bad : {"", "a b", "a\"b", "a\\b", "a\nb", "a\x7f"})
         assert(!wireText(bad));

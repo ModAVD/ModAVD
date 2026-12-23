@@ -298,29 +298,30 @@ def build(args):
             run(["go", "test", "./..."], cwd=snapshot, env=env)
             run(["go", "vet", "./..."], cwd=snapshot, env=env)
         built_hashes = {}
-        for name, package in (("modavd", "."), ("modavd-manager", "./cmd/modavd-gui")):
+        for relative, package in ((component.CLI, "."), (component.GUI, "./cmd/modavd-gui")):
+            program = stage / relative
             space(output.parent)
             flags = "-s -w"
             if tag:
                 flags += " -linkmode=external -extldflags=-mmacosx-version-min=13.0"
             run(["go", "build", "-trimpath", "-buildvcs=false", "-ldflags=" + flags,
-                 "-o", tools / name, package], cwd=snapshot, env=env)
-            binary = (tools / name).read_bytes()
+                 "-o", program, package], cwd=snapshot, env=env)
+            binary = program.read_bytes()
             if any(payload not in binary for payload in embedded):
-                raise RuntimeError("Built host executable lacks a generated guest payload: " + name)
-            built_hashes[name] = hashlib.sha256(binary).hexdigest()
-            identifier = component.CLI_IDENTIFIER if name == "modavd" else "org.modavd.manager-cli"
-            run([*signing, "--identifier", identifier, tools / name], env=env, timeout=120)
-        contents = stage / "ModAVD.app/Contents"
+                raise RuntimeError("Built host executable lacks a generated guest payload: " + program.name)
+            built_hashes[program.name] = hashlib.sha256(binary).hexdigest()
+            run([*signing, "--identifier", component.IDENTIFIERS[relative], program], env=env, timeout=120)
+        contents = stage / component.APP / "Contents"
         binaries = contents / "MacOS"
         binaries.mkdir(parents=True)
-        shutil.copy2(tools / "modavd-manager", binaries / "ModAVD")
+        shutil.copy2(stage / component.GUI, binaries / "ModAVD")
+        app_id = component.IDENTIFIERS[component.APP]
         info = {"CFBundleName": "ModAVD", "CFBundleDisplayName": "ModAVD", "CFBundleExecutable": "ModAVD",
-                "CFBundleIdentifier": "org.modavd.manager", "CFBundlePackageType": "APPL",
+                "CFBundleIdentifier": app_id, "CFBundlePackageType": "APPL",
                 "CFBundleShortVersionString": version if tag else state["managerVersion"], "CFBundleVersion": version,
                 "LSMinimumSystemVersion": "13.0", "NSHighResolutionCapable": True}
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
-        run([*signing, *(["--identifier", "org.modavd.manager"] if tag else []), stage / "ModAVD.app"], env=env, timeout=120)
+        run([*signing, *(["--identifier", app_id] if tag else []), stage / component.APP], env=env, timeout=120)
         # Bundle signing binds Info.plist; the standalone entry keeps its own signature.
         run(["/usr/bin/codesign", "--verify", "--deep", "--strict", stage / "ModAVD.app"], timeout=60)
         for name in ("modavd", "modavd-manager"):

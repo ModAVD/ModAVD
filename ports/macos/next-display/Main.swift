@@ -89,16 +89,13 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         canvas.standby = { [weak self] on in self?.placeholder.isHidden = !on }
         setupWindow()
         if listening {
-            let args = Array(CommandLine.arguments.dropFirst())
-            guard (args.count == 3 || (args.count == 5 && args[3] == "--peer-manifest" && !args[4].isEmpty)),
-                args[0] == "--listen", args[1] == "--rendezvous"
-            else {
+            guard let args = listenerArguments(Array(CommandLine.arguments.dropFirst())) else {
                 finish()
                 return
             }
             var error: UnsafePointer<CChar>?
             let ptr = Unmanaged.passUnretained(self).toOpaque()
-            listener = nd_listen(args[2], args.count == 5 ? args[4] : "", notify, ptr, &error)
+            listener = nd_listen(args.key, args.manifest, notify, ptr, &error)
             guard listener != nil else {
                 writeReport(["error": error.map { String(cString: $0) } ?? "listen_failed"])
                 finish()
