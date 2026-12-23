@@ -182,6 +182,8 @@ git am --keep-cr ../patches/qemu/0.53.0/*.patch
 | QEMU | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 见下表（0.51.0 仍用未打补丁的基准） |
 | gfxstream | `platform/hardware/google/gfxstream` | `5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942` | 见下表的 Windows 补丁组 |
 
+QEMU 用的 libslirp 只在需要打补丁时登记，放在 `next/libslirp/<目录>/`，源码树路径是 `third_party/libslirp`，AOSP 仓库是 `trusty/external/qemu-libslirp`；它的许可证看各文件的文件头，多数是 BSD-3-Clause，少数是 MIT。
+
 有补丁的目录登记在 `series.json`（`dir` 以 `next/` 开头），和经典各组一样由 `scripts/checks.py patches` 浅取基准回放、核对补丁数和树：
 
 | 目录（新一代引擎） | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁数 | 平台 | 回放后的树 = 本地分支头 | 许可证 |

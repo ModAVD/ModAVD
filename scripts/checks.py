@@ -31,6 +31,9 @@ NOREPLY_AUTHOR = re.compile(r"[^<>\r\n]+ <(?:[0-9]+\+)?[A-Za-z0-9][A-Za-z0-9-]{0
 # The line `git cherry-pick -x` appends.
 UPSTREAM_PICK = re.compile(r"(?m)^\(cherry picked from commit [0-9a-f]{40}\)\r?$")
 PLAIN_AUTHOR = re.compile(r"[^<>@\r\n]+ <[^<>@\s]+@[^<>@\s]+\.[^<>@\s]+>")
+# The AOSP projects a patch series may be based on: platform/..., and the one the new engine takes from elsewhere
+# (next/libslirp, checked out at third_party/libslirp).
+UPSTREAM_PROJECT = re.compile(r"platform/[a-zA-Z0-9_/-]+|trusty/external/qemu-libslirp")
 
 
 def author_allowed(author, message=None):
@@ -771,7 +774,7 @@ def replay(root, work):
     summary = []
     bases = {}
     for s in series:
-        if not re.fullmatch(r"platform/[a-zA-Z0-9_/-]+", s["upstream"]) or any(not re.fullmatch(r"[0-9a-f]{40}", s[k]) for k in ["base", "head", "tree"]):
+        if not UPSTREAM_PROJECT.fullmatch(s["upstream"]) or any(not re.fullmatch(r"[0-9a-f]{40}", s[k]) for k in ["base", "head", "tree"]):
             raise ValueError("Invalid AOSP project/base")
         check_platforms(s)
         check_base_row(base_text, s)

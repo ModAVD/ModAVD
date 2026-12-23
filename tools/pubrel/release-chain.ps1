@@ -25,7 +25,8 @@ param(
     # local replay of the three source repositories (local config SrcRoot)
     [string]$SrcRoot,
     # the new engine's build source tree (local config NextSrc): goldfish under hardware\generic\goldfish, QEMU 11 under third_party\qemu;
-    # with -NextEngine the goldfish\ and qemu11\ replay repositories are under SrcRoot (gfxstream-next\ only for a declared Next gfxstream series)
+    # with -NextEngine the goldfish\ and qemu11\ replay repositories are under SrcRoot (gfxstream-next\ and libslirp\ only for a declared
+    # next/gfxstream or next/libslirp series)
     [string]$NextSrc,
     # collect-changelog.ps1; -Hold and -Unhold take several <repository>:<file name> (an array or comma-separated) and are
     # handed over as one comma-joined argument (pwsh -File binds only the first of separate ones)
@@ -1062,8 +1063,8 @@ function Invoke-ReplayNextGoldfish {
     $series = @(Get-Content -LiteralPath (Join-Path $Output 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json)
     $previousEngine = Get-PreviousEngineRegistration
     $prevSeries = @(Get-PreviousPublishedSeries $previousEngine)
-    # QEMU / gfxstream 由 Invoke-ReplayNextDependency 分别回放；这里只管 goldfish，别的 next/ 组发版链不认识就停
-    $other = @($series | Where-Object { "$($_.dir)" -clike 'next/*' -and "$($_.dir)" -cnotlike 'next/qemu/*' -and "$($_.dir)" -cnotlike 'next/gfxstream/*' -and $_.repo -ne 'hardware/generic/goldfish' })
+    # QEMU / gfxstream / libslirp 由 Invoke-ReplayNextDependency 分别回放；这里只管 goldfish，别的 next/ 组发版链不认识就停
+    $other = @($series | Where-Object { "$($_.dir)" -clike 'next/*' -and "$($_.dir)" -cnotmatch '^next/(qemu|gfxstream|libslirp)/' -and $_.repo -ne 'hardware/generic/goldfish' })
     if ($other) { Stop-Chain "这些 next/ 组不是 goldfish，发版链不知道怎么回放：$((@($other | ForEach-Object dir)) -join '、')" }
     $groups = @($series | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) -and $_.repo -eq 'hardware/generic/goldfish' })
     if (-not $groups.Count) { Stop-Chain "$Output\patches\series.json 里没有 next/ 组" }
@@ -1143,11 +1144,15 @@ function Invoke-ReplayNextQemu([bool]$FirstNext) {
 }
 
 function Invoke-ReplayNextSources([bool]$FirstNext) {
-    @(Invoke-ReplayNextGoldfish) + @(Invoke-ReplayNextQemu $FirstNext) + @(Invoke-ReplayNextGfxstream $FirstNext)
+    @(Invoke-ReplayNextGoldfish) + @(Invoke-ReplayNextQemu $FirstNext) + @(Invoke-ReplayNextGfxstream $FirstNext) + @(Invoke-ReplayNextLibslirp $FirstNext)
 }
 
 function Invoke-ReplayNextGfxstream([bool]$FirstNext) {
     Invoke-ReplayNextDependency $FirstNext 'gfxstream' 'hardware/google/gfxstream' 'gfxstream-next' 'ModAVD/ModAVDGfxstream' 'gfxstream' -Optional
+}
+
+function Invoke-ReplayNextLibslirp([bool]$FirstNext) {
+    Invoke-ReplayNextDependency $FirstNext 'libslirp' 'third_party/libslirp' 'libslirp' 'ModAVD/ModAVDLibslirp' 'libslirp' -Optional
 }
 
 function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string]$SourcePath, [string]$Name, [string]$PublishRepo, [string]$DisplayName, [switch]$Optional) {
@@ -1185,7 +1190,7 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
     $prevNextBranch = "next/release/$(Get-ReleaseVersionLine ($prevTag.Substring(1)))"
     $previousEngine = Get-PreviousEngineRegistration
     $prevHead = ''
-    # 可选的组（gfxstream）：上一版发布的 next/ 组里没有它，就按第一次发
+    # 可选的组（gfxstream、libslirp）：上一版发布的 next/ 组里没有它，就按第一次发
     if ($Optional -and -not $FirstNext) {
         $previousPublished = @(Get-PreviousPublishedSeries $previousEngine)
         $FirstNext = -not @($previousPublished | Where-Object { $_.dir -clike "$prefix/*" }).Count
@@ -1952,6 +1957,9 @@ try {
             # 沿用的成品带 gfxstream 组时，同样只读核对 ModAVDGfxstream 的旧标签
             if (@($packedEngine.series | Where-Object repo -ceq 'hardware/google/gfxstream').Count) {
                 $sources = @($sources) + @(Get-ReusedEngineSource $packedEngine 'gfxstream-next' 'ModAVD/ModAVDGfxstream' 'hardware/google/gfxstream' "next-$tag")
+            }
+            if (@($packedEngine.series | Where-Object repo -ceq 'third_party/libslirp').Count) {
+                $sources = @($sources) + @(Get-ReusedEngineSource $packedEngine 'libslirp' 'ModAVD/ModAVDLibslirp' 'third_party/libslirp' "next-$tag")
             }
         } else {
             $sources = @($sources) + @(Invoke-ReplayNextSources $FirstNext)

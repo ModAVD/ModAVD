@@ -54,9 +54,11 @@ $PatchesRoot = Join-Path $RepoRoot 'patches'
 $ZipName = 'sdk-repo-windows-emulator-developer.zip'
 # 清单的 upstream 记公开基准，有补丁的项目另在 groups 里记回放后的头和树。
 # QEMU 11 的检出路径是 third_party/qemu，不是 AOSP 项目名 platform/external/qemu。
+# libslirp 的 AOSP 项目名是 trusty/external/qemu-libslirp。Optional 的项目只在声明了补丁组时才记。
 $UpstreamProjects = @(
-    [pscustomobject]@{ Name = 'qemu'; Path = 'third_party/qemu' }
-    [pscustomobject]@{ Name = 'gfxstream'; Path = 'hardware/google/gfxstream' }
+    [pscustomobject]@{ Name = 'qemu'; Path = 'third_party/qemu'; Optional = $false }
+    [pscustomobject]@{ Name = 'gfxstream'; Path = 'hardware/google/gfxstream'; Optional = $false }
+    [pscustomobject]@{ Name = 'libslirp'; Path = 'third_party/libslirp'; Optional = $true }
 )
 $UpstreamTests = @(
     '@goldfish//emulator/libs/hardware_config:memory_config_test'
@@ -130,6 +132,7 @@ function Get-NextSeriesGroups {
             '^next/goldfish/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'hardware/generic/goldfish' }
             '^next/qemu/[A-Za-z0-9][A-Za-z0-9_.-]*$'     { 'third_party/qemu' }
             '^next/gfxstream/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'hardware/google/gfxstream' }
+            '^next/libslirp/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'third_party/libslirp' }
             default { throw "Unknown next/ patch group: $($s.dir)" }
         }
         if ($s.repo -cne $expected) { throw "Expected $expected for $($s.dir), got $($s.repo)" }
@@ -510,7 +513,15 @@ function Get-UpstreamCommits {
     param([Parameter(Mandatory)][string]$SourceRoot, [object[]]$Groups = @())
     $result = [Collections.Generic.List[object]]::new()
     foreach ($project in $UpstreamProjects) {
+        $patches = @($Groups | Where-Object { $_.Repo -ceq $project.Path })
         $dir = Join-Path $SourceRoot ($project.Path -replace '/', [IO.Path]::DirectorySeparatorChar)
+        if ($project.Optional -and -not $patches.Count) {
+            # 清单不记它，所以上一次构建回放过的补丁不能悄悄编进来。
+            if ((Test-Path -LiteralPath $dir -PathType Container) -and (Invoke-Git $dir branch --show-current).Trim() -clike 'modavd-next-*') {
+                throw "$dir is still on a replayed patch branch, but series.json has no group for $($project.Path); check out its public base first."
+            }
+            continue
+        }
         if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
             throw "Upstream project $($project.Name) is missing: $dir (expected at $($project.Path) in the source tree)"
         }
@@ -522,7 +533,6 @@ function Get-UpstreamCommits {
         if ($commit -notmatch '^[0-9a-f]{40}$') {
             throw "Upstream project $($project.Name) in ${dir} has no 40-hex HEAD commit: '$commit'"
         }
-        $patches = @($Groups | Where-Object { $_.Repo -ceq $project.Path })
         if ($patches.Count -gt 1) { throw "Multiple next/ patch groups for $($project.Path)" }
         if ($patches.Count) {
             $group = $patches[0]
@@ -1251,6 +1261,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         foreach ($project in $UpstreamProjects) {
             $dir = Join-Path $sourceDisplay ($project.Path -replace '/', '\')
             $group = $dryGroups | Where-Object { $_.Repo -ceq $project.Path }
+            if ($project.Optional -and -not $group) { continue }
             $upstream = if ($group) { "$($group.base) (series base)" } else { 'HEAD' }
             Write-Host "  git -C '$dir' rev-parse HEAD   # upstream $($project.Name) ($($project.Path)): $upstream"
         }
