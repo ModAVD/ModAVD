@@ -1,0 +1,477 @@
+From a5cf12f1b853ce87eac9876368c6b3df2bb28f32 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 21:17:11 +0900
+Subject: [PATCH] vulkan: relax seqno ordering on host pipeline creation
+
+Regenerate host/vulkan/vk_decoder.cpp so vkCreateGraphicsPipelines and
+vkCreateComputePipelines advance the per-process sequence number
+(seqnoPtr) after unmarshaling and unboxing input handles when snapshots
+are disabled, while falling back to post-execution seqno advancement
+when m_snapshotsEnabled is true and keeping existing RELAXED_APIS
+unconditional. Also replace std::this_thread::yield() after 1000 spin
+iterations in VkDecoder::Impl::decode() with a 100 us sleep under
+contention.
+
+Because VkDecoderGlobalState::Impl::on_vkCreateGraphicsPipelines and
+on_vkCreateComputePipelines invoke the host driver outside mMutex and
+acquire mMutex only when registering pipeline info and boxed handles,
+relaxing seqno ordering lets multi-threaded guest pipeline creation and
+concurrent queue submissions proceed in parallel instead of serializing
+behind a single thread's pipeline compile.
+
+Bug: 584636534
+Test: bazel test //tests/end2end:gfxstream_end2end_tests --test_filter=*MultiThreadedPipelineCreationWithConcurrentSync* //host/vulkan:gfxstream_vk_decoder_global_state_tests
+Flag: EXEMPT BUGFIX
+Change-Id: Iac3c0c41a41352b7ec022957c7cb25266a017934
+
+[ModAVD backport, original author Jeongik Cha: host/vulkan/vk_decoder.cpp has the upstream change plus one
+addition for Windows. There even a high resolution waitable timer sleeps for
+about 0.5 ms when asked for 100 us (measured on Windows 11: median 0.52 ms),
+so sleeping after 1000 spins, some tens of microseconds, would make many
+short waits for another thread much longer. On Windows the loop therefore
+spins for 0.5 ms before its first sleep.
+The changes in host/vulkan/vk_decoder_global_state.cpp are left out: they only
+let the upstream test build a VkDecoderGlobalState without a VkEmulation, with
+a constructor that this base does not have. The unit test uses a real
+VkEmulation instead, and a second one checks that both pipeline calls release
+the sequence number exactly once, before they call the host driver.]
+(partially cherry picked from commit 80a226b3b7b6f2ff44ebe71044ee0c5647121c88)
+---
+ host/vulkan/vk_decoder.cpp                    |  30 +++-
+ .../vk_decoder_global_state_unittest.cpp      | 141 +++++++++++++++
+ tests/end2end/gfxstream_end2end_vk_tests.cpp  | 163 ++++++++++++++++++
+ 3 files changed, 332 insertions(+), 2 deletions(-)
+
+diff --git a/host/vulkan/vk_decoder.cpp b/host/vulkan/vk_decoder.cpp
+index efd2535e3..987159cfb 100644
+--- a/host/vulkan/vk_decoder.cpp
++++ b/host/vulkan/vk_decoder.cpp
+@@ -162,6 +162,14 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+             }
+             if (seqnoPtr && !m_forSnapshotLoad) {
+                 {
++                    uint32_t spinCount = 0;
++#if defined(_WIN32)
++                    // Even a high resolution waitable timer sleeps for 0.5 ms or more here,
++                    // however short the request. Spin that long first, so that a wait of some
++                    // microseconds for another thread does not become that much longer.
++                    constexpr uint64_t kSpinBeforeSleepUs = 500;
++                    uint64_t sleepAfterUs = 0;
++#endif
+                     while ((seqno - seqnoPtr->load(std::memory_order_seq_cst) != 1)) {
+                         if (shouldExit.load(std::memory_order_relaxed) ||
+                             (processResources && processResources->isGuestProcessDead())) {
+@@ -175,7 +183,21 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                         _mm_pause();
+ #elif (defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__)))
+                         __asm__ __volatile__("pause;");
++#elif (defined(__GNUC__) && defined(__aarch64__))
++                        __asm__ __volatile__("yield" ::: "memory");
+ #endif
++                        if (++spinCount > 1000) {
++                            const uint64_t nowUs = gfxstream::base::getHighResTimeUs();
++#if defined(_WIN32)
++                            if (!sleepAfterUs) {
++                                sleepAfterUs = nowUs + kSpinBeforeSleepUs;
++                            }
++                            if (nowUs < sleepAfterUs) {
++                                continue;
++                            }
++#endif
++                            gfxstream::base::sleepToUs(nowUs + 100);
++                        }
+                     }
+                     m_prevSeqno = seqno;
+                 }
+@@ -4630,6 +4652,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                         (unsigned long long)createInfoCount, (unsigned long long)pCreateInfos,
+                         (unsigned long long)pAllocator, (unsigned long long)pPipelines);
+                 }
++                if (m_queueSubmitWithCommandsEnabled && !m_snapshotsEnabled)
++                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                 VkResult vkCreateComputePipelines_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
+                 if (CC_LIKELY(vk)) {
+                     vkCreateComputePipelines_VkResult_return = m_state->on_vkCreateComputePipelines(
+@@ -4661,7 +4685,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                         createInfoCount, pCreateInfos, pAllocator, pPipelines);
+                 }
+                 vkReadStream->clearPool();
+-                if (m_queueSubmitWithCommandsEnabled)
++                if (m_queueSubmitWithCommandsEnabled && m_snapshotsEnabled)
+                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                 break;
+             }
+@@ -5878,6 +5902,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                         (unsigned long long)createInfoCount, (unsigned long long)pCreateInfos,
+                         (unsigned long long)pAllocator, (unsigned long long)pPipelines);
+                 }
++                if (m_queueSubmitWithCommandsEnabled && !m_snapshotsEnabled)
++                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                 VkResult vkCreateGraphicsPipelines_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
+                 if (CC_LIKELY(vk)) {
+                     vkCreateGraphicsPipelines_VkResult_return =
+@@ -5910,7 +5936,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                         createInfoCount, pCreateInfos, pAllocator, pPipelines);
+                 }
+                 vkReadStream->clearPool();
+-                if (m_queueSubmitWithCommandsEnabled)
++                if (m_queueSubmitWithCommandsEnabled && m_snapshotsEnabled)
+                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                 break;
+             }
+diff --git a/host/vulkan/vk_decoder_global_state_unittest.cpp b/host/vulkan/vk_decoder_global_state_unittest.cpp
+index f30b7b4f0..57898cc01 100644
+--- a/host/vulkan/vk_decoder_global_state_unittest.cpp
++++ b/host/vulkan/vk_decoder_global_state_unittest.cpp
+@@ -22,6 +22,7 @@
+ #include <condition_variable>
+ #include <cstdint>
+ #include <cstring>
++#include <ctime>
+ #include <deque>
+ #include <future>
+ #include <memory>
+@@ -38,8 +39,10 @@
+ #include "gfxstream/testing/TestUtils.h"
+ #include "goldfish_vk_marshaling.h"
+ #include "render_thread_info_vk.h"
++#include "trivial_stream.h"
+ #include "vk_android_native_buffer_operations.h"
+ #include "vk_common_operations.h"
++#include "vk_decoder.h"
+ #include "vk_reconstruction.h"
+ #include "vk_snapshot_handles.h"
+ #include "vk_utils.h"
+@@ -72,6 +75,8 @@ class VkDecoderGlobalStateTest : public ::testing::Test {
+             << "Failed to configure graphics test environment";
+     }
+ 
++    virtual void adjustFeatures(gfxstream::host::FeatureSet&) {}
++
+     void SetUp() override {
+         mVk = vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+         ASSERT_NE(mVk, nullptr);
+@@ -79,6 +84,7 @@ class VkDecoderGlobalStateTest : public ::testing::Test {
+         gfxstream::host::FeatureSet features;
+         features.GlDirectMem.setEnabled(true);
+         features.VulkanBatchedDescriptorSetUpdate.setEnabled(true);
++        adjustFeatures(features);
+ 
+         gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+         mVkEmu = VkEmulation::create(mVk, {}, features);
+@@ -3502,6 +3508,141 @@ TEST_F(VkDecoderGlobalStateVirtualQueueTimelineTest,
+     EXPECT_EQ(1, sSubmitCount.load());
+ }
+ 
++// Decodes hand-built packets with the per-process sequence numbers turned on.
++class VkDecoderSeqnoTest : public VkDecoderGlobalStateTest {
++   protected:
++    void adjustFeatures(gfxstream::host::FeatureSet& features) override {
++        features.VulkanQueueSubmitWithCommands.setEnabled(true);
++    }
++
++    void SetUp() override {
++        ASSERT_NO_FATAL_FAILURE(VkDecoderGlobalStateTest::SetUp());
++        mResources = ProcessResources::create();
++        ASSERT_NE(nullptr, mResources);
++        mSeqnoPtr = mResources->getSequenceNumberPtr();
++        ASSERT_NE(nullptr, mSeqnoPtr);
++        ASSERT_EQ(0u, mSeqnoPtr->load());
++    }
++
++    template <typename T>
++    static void append(std::vector<uint8_t>& packet, T value) {
++        const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
++        packet.insert(packet.end(), bytes, bytes + sizeof(value));
++    }
++
++    static std::vector<uint8_t> beginPacket(uint32_t opcode, uint32_t seqno) {
++        std::vector<uint8_t> packet;
++        append(packet, opcode);
++        append(packet, uint32_t{0});
++        append(packet, seqno);
++        return packet;
++    }
++
++    static void endPacket(std::vector<uint8_t>& packet) {
++        const uint32_t size = static_cast<uint32_t>(packet.size());
++        std::memcpy(packet.data() + 4, &size, sizeof(size));
++    }
++
++    size_t decode(std::vector<uint8_t>& packet) {
++        VkDecoder decoder;
++        TrivialStream trivialStream;
++        GfxApiLogger logger;
++        VkDecoderContext context = {
++            .processName = "seqno-test",
++            .gfxApiLogger = &logger,
++            .shouldExit = &mShouldExit,
++        };
++        return decoder.decode(packet.data(), packet.size(), &trivialStream, mResources.get(),
++                              context);
++    }
++
++    std::shared_ptr<ProcessResources> mResources;
++    std::atomic<uint32_t>* mSeqnoPtr = nullptr;
++    std::atomic<bool> mShouldExit{false};
++};
++
++TEST_F(VkDecoderSeqnoTest, WaitsWithSleepBackoffAndResumesWhenSeqnoAdvances) {
++    // seqno = 2, so the decoder waits for seqno 1.
++    std::vector<uint8_t> packet = beginPacket(OP_vkTraceAsyncGOOGLE, 2);
++    append(packet, uint64_t{77});
++    endPacket(packet);
++
++    std::atomic<uint64_t> threadCpuTimeUs{0};
++    std::promise<void> enteredDecode;
++    auto enteredFuture = enteredDecode.get_future();
++
++    auto decodeFuture = std::async(std::launch::async, [&]() -> size_t {
++        enteredDecode.set_value();
++        const size_t consumed = decode(packet);
++#if defined(__linux__)
++        struct timespec ts = {};
++        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
++            threadCpuTimeUs.store(static_cast<uint64_t>(ts.tv_sec) * 1'000'000ULL +
++                                  static_cast<uint64_t>(ts.tv_nsec) / 1000ULL);
++        }
++#endif
++        return consumed;
++    });
++    struct ExitGuard {
++        std::atomic<bool>& flag;
++        ~ExitGuard() { flag.store(true, std::memory_order_relaxed); }
++    } exitGuard{mShouldExit};
++
++    ASSERT_EQ(std::future_status::ready, enteredFuture.wait_for(std::chrono::milliseconds(200)));
++    // Hold seqno at 0 for 30ms so the decoder enters its backoff loop.
++    std::this_thread::sleep_for(std::chrono::milliseconds(30));
++    EXPECT_EQ(0u, mSeqnoPtr->load());
++
++    // Advance seqno to 1; decoder should wake up promptly, process seqno 2, and advance seqno to 2.
++    mSeqnoPtr->store(1, std::memory_order_seq_cst);
++    ASSERT_EQ(std::future_status::ready, decodeFuture.wait_for(std::chrono::milliseconds(500)));
++    EXPECT_EQ(packet.size(), decodeFuture.get());
++    EXPECT_EQ(2u, mSeqnoPtr->load());
++#if defined(__linux__)
++    // With a 100 us sleep backoff after 1000 spins, 30ms of waiting should consume well under
++    // 10ms of thread CPU time (whereas an unbounded sched_yield loop burns ~30ms of CPU time).
++    EXPECT_LT(threadCpuTimeUs.load(), 10'000ULL);
++#endif
++}
++
++TEST_F(VkDecoderSeqnoTest, PipelineCreationReleasesSeqnoBeforeCallingTheDriver) {
++    createInstanceAndDevice();
++    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
++    ASSERT_NE(nullptr, deviceVk);
++
++    static std::atomic<uint32_t>* sSeqnoPtr;
++    static std::vector<uint32_t> sSeqnoInDriver;
++    sSeqnoPtr = mSeqnoPtr;
++    sSeqnoInDriver.clear();
++    deviceVk->vkCreateComputePipelines =
++        [](VkDevice, VkPipelineCache, uint32_t, const VkComputePipelineCreateInfo*,
++           const VkAllocationCallbacks*, VkPipeline*) -> VkResult {
++        sSeqnoInDriver.push_back(sSeqnoPtr->load());
++        return VK_SUCCESS;
++    };
++    deviceVk->vkCreateGraphicsPipelines =
++        [](VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo*,
++           const VkAllocationCallbacks*, VkPipeline*) -> VkResult {
++        sSeqnoInDriver.push_back(sSeqnoPtr->load());
++        return VK_SUCCESS;
++    };
++
++    uint32_t seqno = 0;
++    for (const uint32_t opcode : {OP_vkCreateComputePipelines, OP_vkCreateGraphicsPipelines}) {
++        // No create infos: only the order of the driver call and the seqno matters here.
++        std::vector<uint8_t> packet = beginPacket(opcode, ++seqno);
++        append(packet, reinterpret_cast<uint64_t>(mBoxedDevice));
++        append(packet, uint64_t{0});  // pipelineCache
++        append(packet, uint32_t{0});  // createInfoCount
++        append(packet, uint64_t{0});  // pAllocator
++        endPacket(packet);
++        EXPECT_EQ(packet.size(), decode(packet));
++        // Released once, not a second time after the driver returned.
++        EXPECT_EQ(seqno, mSeqnoPtr->load());
++    }
++    EXPECT_EQ((std::vector<uint32_t>{1, 2}), sSeqnoInDriver);
++}
++
+ }  // namespace
+ }  // namespace vk
+ }  // namespace host
+diff --git a/tests/end2end/gfxstream_end2end_vk_tests.cpp b/tests/end2end/gfxstream_end2end_vk_tests.cpp
+index 3eac0d68e..62c240b99 100644
+--- a/tests/end2end/gfxstream_end2end_vk_tests.cpp
++++ b/tests/end2end/gfxstream_end2end_vk_tests.cpp
+@@ -2476,6 +2476,169 @@ TEST_P(GfxstreamEnd2EndVkTest, GetFenceStatusOnExternalFence) {
+     }
+ }
+ 
++TEST_P(GfxstreamEnd2EndVkTest, MultiThreadedPipelineCreationWithConcurrentSync) {
++    auto vk = GFXSTREAM_ASSERT(SetUpTypicalVkTestEnvironment());
++    auto& [instance, physicalDevice, device, queue, queueFamilyIndex] = vk;
++
++    auto framebuffer = GFXSTREAM_ASSERT(
++        CreateFramebuffer(vk, 32, 32, /*colorAttachmentFormat=*/vkhpp::Format::eR8G8B8A8Unorm));
++
++    const vkhpp::DescriptorSetLayoutBinding samplerBinding = {
++        .binding = 0,
++        .descriptorType = vkhpp::DescriptorType::eCombinedImageSampler,
++        .descriptorCount = 1,
++        .stageFlags = vkhpp::ShaderStageFlagBits::eFragment,
++    };
++    const vkhpp::DescriptorSetLayoutCreateInfo dsLayoutInfo = {
++        .bindingCount = 1,
++        .pBindings = &samplerBinding,
++    };
++    auto dsLayout = GFXSTREAM_ASSERT_VKHPP_RV(device->createDescriptorSetLayoutUnique(dsLayoutInfo));
++    const vkhpp::DescriptorSetLayout dsLayoutHandle = *dsLayout;
++    const vkhpp::PipelineLayoutCreateInfo pipelineLayoutInfo = {
++        .setLayoutCount = 1,
++        .pSetLayouts = &dsLayoutHandle,
++    };
++    auto pipelineLayout =
++        GFXSTREAM_ASSERT_VKHPP_RV(device->createPipelineLayoutUnique(pipelineLayoutInfo));
++
++    const vkhpp::ShaderModuleCreateInfo vertInfo = {
++        .codeSize = kFullscreenTriangleWithUVVert.size() * sizeof(uint32_t),
++        .pCode = kFullscreenTriangleWithUVVert.data(),
++    };
++    auto sharedVert = GFXSTREAM_ASSERT_VKHPP_RV(device->createShaderModuleUnique(vertInfo));
++
++    std::atomic<int> workersReady{0};
++    std::atomic<int> workersActive{0};
++    constexpr int kNumWorkers = 4;
++    constexpr int kPipelinesPerWorker = 16;
++    workersActive.store(kNumWorkers);
++
++    std::vector<std::thread> workers;
++    for (int t = 0; t < kNumWorkers; ++t) {
++        workers.emplace_back([&]() {
++            struct WorkerGuard {
++                std::atomic<int>& ready;
++                std::atomic<int>& active;
++                bool announcedReady = false;
++                ~WorkerGuard() {
++                    if (!announcedReady) {
++                        ready.fetch_add(1);
++                    }
++                    active.fetch_sub(1);
++                }
++            } guard{workersReady, workersActive};
++
++            auto warmSem = device->createSemaphoreUnique(vkhpp::SemaphoreCreateInfo{}).value;
++            ASSERT_THAT(warmSem, IsValidHandle());
++
++            workersReady.fetch_add(1);
++            guard.announcedReady = true;
++            while (workersReady.load() < kNumWorkers + 1) {
++            }
++
++            const vkhpp::PipelineVertexInputStateCreateInfo vertexInput = {};
++            const vkhpp::PipelineInputAssemblyStateCreateInfo inputAssembly = {
++                .topology = vkhpp::PrimitiveTopology::eTriangleList,
++            };
++            const vkhpp::Viewport viewport = {0.0f, 0.0f, 32.0f, 32.0f, 0.0f, 1.0f};
++            const vkhpp::Rect2D scissor = {{0, 0}, {32, 32}};
++            const vkhpp::PipelineViewportStateCreateInfo viewportState = {
++                .viewportCount = 1,
++                .pViewports = &viewport,
++                .scissorCount = 1,
++                .pScissors = &scissor,
++            };
++            const vkhpp::PipelineRasterizationStateCreateInfo rasterState = {
++                .polygonMode = vkhpp::PolygonMode::eFill,
++                .frontFace = vkhpp::FrontFace::eCounterClockwise,
++                .lineWidth = 1.0f,
++            };
++            const vkhpp::PipelineMultisampleStateCreateInfo multisampleState = {
++                .rasterizationSamples = vkhpp::SampleCountFlagBits::e1,
++            };
++            const vkhpp::PipelineColorBlendAttachmentState blendAttachment = {
++                .colorWriteMask =
++                    vkhpp::ColorComponentFlagBits::eR | vkhpp::ColorComponentFlagBits::eG |
++                    vkhpp::ColorComponentFlagBits::eB | vkhpp::ColorComponentFlagBits::eA,
++            };
++            const vkhpp::PipelineColorBlendStateCreateInfo blendState = {
++                .attachmentCount = 1,
++                .pAttachments = &blendAttachment,
++            };
++
++            for (int i = 0; i < kPipelinesPerWorker; ++i) {
++                const vkhpp::ShaderModuleCreateInfo fragInfo = {
++                    .codeSize = kBlitSampler2dFrag.size() * sizeof(uint32_t),
++                    .pCode = kBlitSampler2dFrag.data(),
++                };
++                auto frag = device->createShaderModuleUnique(fragInfo).value;
++                ASSERT_THAT(frag, IsValidHandle());
++
++                const vkhpp::PipelineShaderStageCreateInfo stages[2] = {
++                    {
++                        .stage = vkhpp::ShaderStageFlagBits::eVertex,
++                        .module = *sharedVert,
++                        .pName = "main",
++                    },
++                    {
++                        .stage = vkhpp::ShaderStageFlagBits::eFragment,
++                        .module = *frag,
++                        .pName = "main",
++                    },
++                };
++                const vkhpp::GraphicsPipelineCreateInfo gpInfo = {
++                    .stageCount = 2,
++                    .pStages = stages,
++                    .pVertexInputState = &vertexInput,
++                    .pInputAssemblyState = &inputAssembly,
++                    .pViewportState = &viewportState,
++                    .pRasterizationState = &rasterState,
++                    .pMultisampleState = &multisampleState,
++                    .pColorBlendState = &blendState,
++                    .layout = *pipelineLayout,
++                    .renderPass = *framebuffer.renderpass,
++                    .subpass = 0,
++                };
++                auto pipelineRv = device->createGraphicsPipelineUnique({}, gpInfo);
++                ASSERT_THAT(pipelineRv.result, IsVkSuccess());
++                ASSERT_THAT(pipelineRv.value, IsValidHandle());
++            }
++        });
++    }
++
++    std::thread syncThread([&]() {
++        struct ReadyGuard {
++            std::atomic<int>& ready;
++            bool announced = false;
++            ~ReadyGuard() {
++                if (!announced) {
++                    ready.fetch_add(1);
++                }
++            }
++        } guard{workersReady};
++
++        auto fence = device->createFenceUnique(vkhpp::FenceCreateInfo{}).value;
++        ASSERT_THAT(fence, IsValidHandle());
++
++        workersReady.fetch_add(1);
++        guard.announced = true;
++        while (workersReady.load() < kNumWorkers + 1) {
++        }
++
++        while (workersActive.load() > 0) {
++            ASSERT_THAT(queue.submit(0, nullptr, *fence), IsVkSuccess());
++            ASSERT_THAT(device->waitForFences(*fence, VK_TRUE, AsVkTimeout(5s)), IsVkSuccess());
++            ASSERT_THAT(device->resetFences(*fence), IsVkSuccess());
++        }
++    });
++
++    for (auto& w : workers) {
++        w.join();
++    }
++    syncThread.join();
++}
++
+ INSTANTIATE_TEST_SUITE_P(GfxstreamEnd2EndTests, GfxstreamEnd2EndVkTest, ::testing::ValuesIn([]() {
+                              std::vector<TestParams> cases = {
+                                  TestParams{
