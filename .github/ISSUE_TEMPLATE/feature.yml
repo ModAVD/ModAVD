@@ -9,7 +9,7 @@ body:
       description: 拿不准就选「不确定」。 / If you are not sure, pick "Not sure".
       options:
         - 模拟器本体（开机、画面、性能、游戏能不能跑） / The emulator itself
-        - 管理器和命令行（ModAVD.exe、tools\modavd.exe，含补全组件、收集问题信息、复制配置信息） / Manager and CLI (including fetching components and problem reports)
+        - 管理器和命令行（含补全组件、导出日志、复制配置信息） / Manager and CLI (components, log export, configuration reports)
         - 宿主输入法 / Host IME
         - arm64 执行桥 / arm64 execution bridge
         - 随包脚本（tools\modavd-bridge.ps1） / Bundled scripts
@@ -22,9 +22,17 @@ body:
     id: what
     attributes:
       label: 想要什么 / What you would like
+      description: 想在哪一步做什么，预期得到什么结果？ / What would you like to do, at which step, and what result do you expect?
     validations:
       required: true
   - type: textarea
     id: why
     attributes:
       label: 为什么要，现在怎么凑合 / Why you need it, and what you do today
+      description: 举个实际例子，说说现在的做法哪里不方便。 / Give an example of what makes the current approach difficult.
+  - type: input
+    id: environment
+    attributes:
+      label: 适用环境 / Target environment
+      description: 如果只涉及特定系统、引擎或版本，请写在这里。 / If this applies only to a particular OS, engine or version, specify it here.
+      placeholder: Windows 11, Next (Android 17)
