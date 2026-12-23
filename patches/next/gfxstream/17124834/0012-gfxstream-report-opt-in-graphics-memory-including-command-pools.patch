@@ -1,0 +1,544 @@
+From 93d7dd7785c42781b760ac4159b648997ff6ad37 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Wed, 23 Dec 2026 05:25:03 +0100
+Subject: [PATCH] gfxstream: report opt-in graphics memory including command
+ pools
+
+Refs ModAVD/ModAVD#254
+---
+ common/base/BumpPool_unittest.cpp             |  70 ++++++++++++
+ common/base/include/gfxstream/BumpPool.h      |  33 ++++--
+ .../include/gfxstream/StreamMemoryStats.h     | 105 ++++++++++++++++++
+ host/read_buffer.cpp                          |  52 ++++++++-
+ host/read_buffer.h                            |   3 +-
+ host/vulkan/vk_decoder_global_state.cpp       |   3 +
+ host/vulkan/vk_decoder_internal_structs.h     |   2 +
+ host/vulkan/vulkan_boxed_handles.cpp          |   7 +-
+ host/vulkan/vulkan_stream.cpp                 |  12 +-
+ host/vulkan/vulkan_stream.h                   |   6 +-
+ 10 files changed, 276 insertions(+), 17 deletions(-)
+ create mode 100644 common/base/include/gfxstream/StreamMemoryStats.h
+
+diff --git a/common/base/BumpPool_unittest.cpp b/common/base/BumpPool_unittest.cpp
+index 84ff4de..914650d 100644
+--- a/common/base/BumpPool_unittest.cpp
++++ b/common/base/BumpPool_unittest.cpp
+@@ -183,5 +183,75 @@ TEST(BumpPool, IndependentPoolsDestroyLiveBlocksOnSeveralThreadsWithoutAllocatin
+     EXPECT_EQ(done.load(), 3);
+ }
+ 
++TEST(ModavdStreamMemory, CountsDirectCommandPoolBoundariesAndDestruction) {
++    testTime = {};
++    StreamMemoryStats stats;
++    auto& cmd = stats.counter(StreamMemoryClass::CommandPool);
++    auto& vk = stats.counter(StreamMemoryClass::VulkanPool);
++    {
++        BumpPool commands(64, false, now, allocate, &cmd);
++        BumpPool decoding(128, false, now, allocate, &vk);
++        EXPECT_EQ(cmd.bytes(), uint64_t{64});
++        EXPECT_EQ(vk.bytes(), uint64_t{128});
++        ASSERT_NE(commands.alloc(kBig), nullptr);
++        EXPECT_GT(cmd.bytes(), kBig);
++        // Same direct freeAll used by the generated command-buffer subdecoder.
++        commands.freeAll();
++        EXPECT_EQ(cmd.bytes(), uint64_t{64});
++        ASSERT_NE(commands.alloc(kBig), nullptr);
++        commands.freeAll();
++        const auto held = cmd.bytes();
++        EXPECT_GT(held, kBig);
++        const auto allocs = cmd.largeAllocations();
++        ASSERT_NE(commands.alloc(kBig), nullptr);
++        commands.freeAll();
++        EXPECT_EQ(cmd.bytes(), held);
++        EXPECT_EQ(cmd.largeAllocations(), allocs);
++        testTime += Burst::kHold;
++        commands.freeAll();
++        EXPECT_EQ(cmd.bytes(), uint64_t{64});
++        EXPECT_EQ(vk.bytes(), uint64_t{128});
++    }
++    EXPECT_EQ(cmd.bytes(), uint64_t{0});
++    EXPECT_EQ(vk.bytes(), uint64_t{0});
++}
++
++TEST(ModavdStreamMemory, ConcurrentPoolsAndReportCadence) {
++    StreamMemoryStats stats;
++    auto& counter = stats.counter(StreamMemoryClass::CommandPool);
++    std::atomic<int> reports{0};
++    std::atomic<int> ready{0};
++    auto run = [&] {
++        BumpPool pool(64, false, now, allocate, &counter);
++        if (pool.alloc(128)) ++ready;
++        if (stats.claimReport({})) ++reports;
++    };
++    std::thread a(run), b(run), c(run);
++    a.join();
++    b.join();
++    c.join();
++    EXPECT_EQ(ready.load(), 3);
++    EXPECT_EQ(counter.bytes(), uint64_t{0});
++    EXPECT_EQ(reports.load(), 1);
++    EXPECT_FALSE(stats.claimReport(StreamMemoryStats::Clock::time_point{} + std::chrono::seconds(59)));
++    EXPECT_TRUE(stats.claimReport(StreamMemoryStats::Clock::time_point{} + std::chrono::minutes(1)));
++    EXPECT_FALSE(stats.claimReport(StreamMemoryStats::Clock::time_point{} + std::chrono::minutes(1)));
++}
++
++TEST(ModavdStreamMemory, VulkanMemoryAccountingFollowsMovedOwnership) {
++    StreamMemoryStats stats;
++    auto& vk = stats.counter(StreamMemoryClass::VkMemory);
++    {
++        StreamMemoryTicket first(&vk, 1024);
++        StreamMemoryTicket second(&vk, 2048);
++        EXPECT_EQ(vk.bytes(), uint64_t{3072});
++        second = std::move(first);
++        EXPECT_EQ(vk.bytes(), uint64_t{1024});
++        StreamMemoryTicket extracted(std::move(second));
++        EXPECT_EQ(vk.bytes(), uint64_t{1024});
++    }
++    EXPECT_EQ(vk.bytes(), uint64_t{0});
++}
++
+ }  // namespace base
+ }  // namespace gfxstream
+diff --git a/common/base/include/gfxstream/BumpPool.h b/common/base/include/gfxstream/BumpPool.h
+index aa5ef9b..a533eae 100644
+--- a/common/base/include/gfxstream/BumpPool.h
++++ b/common/base/include/gfxstream/BumpPool.h
+@@ -19,7 +19,7 @@
+ #include <new>
+ 
+ #include "gfxstream/Allocator.h"
+-#include "gfxstream/StreamMemoryPolicy.h"
++#include "gfxstream/StreamMemoryStats.h"
+ 
+ namespace gfxstream::base {
+ 
+@@ -32,11 +32,13 @@ public:
+ 
+     explicit BumpPool(size_t startingBytes = 4096,
+                       bool keepLarge = streamMemoryOption("ANDROID_EMU_BUMPPOOL_KEEP_LARGE"),
+-                      Burst::Now now = Burst::Clock::now, Allocate allocate = std::malloc)
++                      Burst::Now now = Burst::Clock::now, Allocate allocate = std::malloc,
++                      StreamMemoryCounter* stats = streamMemoryCounter(StreamMemoryClass::OtherPool))
+         : mCap(keepLarge ? kMaxAligned : std::max(startingBytes & ~kMask, Burst::kLarge)),
+           mKeepLarge(keepLarge),
+           mNow(now),
+-          mAllocate(allocate) {
++          mAllocate(allocate),
++          mStats(stats) {
+         resizeArena(startingBytes & ~kMask);
+     }
+ 
+@@ -46,7 +48,8 @@ public:
+     ~BumpPool() override {
+         // Destruction must never allocate or promote scratch storage.
+         releaseBlocks(nullptr);
+-        std::free(mSpare);
++        freeBlock(mSpare);
++        if (mStats && mCapacity) mStats->remove(mCapacity);
+         std::free(mStorage);
+     }
+ 
+@@ -74,14 +77,14 @@ public:
+             const auto now = mNow();
+             mBurst.note(now);
+             if (mBurst.holding(now)) {
+-                std::free(mSpare);
++                freeBlock(mSpare);
+                 mSpare = mLarge;
+             } else {
+-                std::free(mSpare);
++                freeBlock(mSpare);
+                 mSpare = nullptr;
+             }
+         } else if (mSpare && !mBurst.holding(mNow())) {
+-            std::free(mSpare);
++            freeBlock(mSpare);
+             mSpare = nullptr;
+         }
+         releaseBlocks(mSpare);
+@@ -111,7 +114,7 @@ private:
+         Block* block = nullptr;
+         if (dedicated && mSpare) {
+             if (!mBurst.holding(mNow())) {
+-                std::free(mSpare);
++                freeBlock(mSpare);
+                 mSpare = nullptr;
+             } else if (mSpare->size >= size && mSpare->size / 2 <= size) {
+                 block = mSpare;
+@@ -124,17 +127,24 @@ private:
+             void* raw = mAllocate(size + sizeof(Block));
+             if (!raw) return nullptr;
+             block = new (raw) Block{mBlocks, size};
++            if (mStats) mStats->add(size + sizeof(Block), dedicated);
+         }
+         mBlocks = block;
+         if (dedicated) mLarge = block;
+         return block + 1;
+     }
+ 
++    void freeBlock(Block* block) {
++        if (!block) return;
++        if (mStats) mStats->remove(block->size + sizeof(Block));
++        std::free(block);
++    }
++
+     void releaseBlocks(Block* spare) {
+         while (mBlocks) {
+             Block* block = mBlocks;
+             mBlocks = block->next;
+-            if (block != spare) std::free(block);
++            if (block != spare) freeBlock(block);
+         }
+     }
+ 
+@@ -142,6 +152,10 @@ private:
+         if (!size) return;
+         auto* next = static_cast<unsigned char*>(mAllocate(size));
+         if (!next) return;
++        if (mStats) {
++            if (mCapacity) mStats->remove(mCapacity);
++            mStats->add(size, size > Burst::kLarge);
++        }
+         std::free(mStorage);
+         mStorage = next;
+         mCapacity = size;
+@@ -151,6 +165,7 @@ private:
+     const bool mKeepLarge;
+     const Burst::Now mNow;
+     const Allocate mAllocate;
++    StreamMemoryCounter* const mStats;
+     Burst mBurst;
+     unsigned char* mStorage = nullptr;
+     Block* mBlocks = nullptr;
+diff --git a/common/base/include/gfxstream/StreamMemoryStats.h b/common/base/include/gfxstream/StreamMemoryStats.h
+new file mode 100644
+index 0000000..49bf28a
+--- /dev/null
++++ b/common/base/include/gfxstream/StreamMemoryStats.h
+@@ -0,0 +1,105 @@
++// Copyright 2025 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <limits>
++#include <utility>
++
++#include "gfxstream/StreamMemoryPolicy.h"
++
++namespace gfxstream::base {
++
++enum class StreamMemoryClass : size_t { ReadBuffer, VulkanPool, CommandPool, OtherPool, VkMemory, Count };
++
++class StreamMemoryCounter {
++public:
++    void add(uint64_t bytes, bool large = false) {
++        mBytes.fetch_add(bytes, std::memory_order_relaxed);
++        mAllocs.fetch_add(1, std::memory_order_relaxed);
++        if (large) mLargeAllocs.fetch_add(1, std::memory_order_relaxed);
++    }
++    void remove(uint64_t bytes) { mBytes.fetch_sub(bytes, std::memory_order_relaxed); }
++    uint64_t bytes() const { return mBytes.load(std::memory_order_relaxed); }
++    uint64_t allocations() const { return mAllocs.load(std::memory_order_relaxed); }
++    uint64_t largeAllocations() const { return mLargeAllocs.load(std::memory_order_relaxed); }
++
++private:
++    std::atomic<uint64_t> mBytes{0};
++    std::atomic<uint64_t> mAllocs{0};
++    std::atomic<uint64_t> mLargeAllocs{0};
++};
++
++class StreamMemoryStats {
++public:
++    using Clock = LargeStreamBurst::Clock;
++
++    StreamMemoryCounter& counter(StreamMemoryClass kind) {
++        return mCounters[static_cast<size_t>(kind)];
++    }
++
++    bool claimReport(Clock::time_point now) {
++        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
++        auto next = mNext.load(std::memory_order_relaxed);
++        return ms.count() >= next && mNext.compare_exchange_strong(
++            next, (ms + std::chrono::minutes(1)).count(), std::memory_order_relaxed);
++    }
++
++private:
++    std::array<StreamMemoryCounter, static_cast<size_t>(StreamMemoryClass::Count)> mCounters;
++    std::atomic<int64_t> mNext{std::numeric_limits<int64_t>::min()};
++};
++
++inline StreamMemoryStats* enabledStreamMemoryStats() {
++    static const bool enabled = streamMemoryOption("ANDROID_EMU_GFX_MEM_STATS");
++    if (!enabled) return nullptr;
++    static StreamMemoryStats stats;
++    return &stats;
++}
++
++inline StreamMemoryCounter* streamMemoryCounter(StreamMemoryClass kind) {
++    auto* stats = enabledStreamMemoryStats();
++    return stats ? &stats->counter(kind) : nullptr;
++}
++
++// Move the accounting with owned Vulkan memory, including device-wide cleanup.
++class StreamMemoryTicket {
++public:
++    StreamMemoryTicket() = default;
++    StreamMemoryTicket(StreamMemoryCounter* counter, uint64_t bytes)
++        : mCounter(counter), mBytes(bytes) {
++        if (mCounter) mCounter->add(mBytes);
++    }
++    StreamMemoryTicket(StreamMemoryTicket&& other) noexcept { *this = std::move(other); }
++    StreamMemoryTicket& operator=(StreamMemoryTicket&& other) noexcept {
++        if (this != &other) {
++            if (mCounter) mCounter->remove(mBytes);
++            mCounter = std::exchange(other.mCounter, nullptr);
++            mBytes = other.mBytes;
++        }
++        return *this;
++    }
++    ~StreamMemoryTicket() {
++        if (mCounter) mCounter->remove(mBytes);
++    }
++
++private:
++    StreamMemoryCounter* mCounter = nullptr;
++    uint64_t mBytes = 0;
++};
++
++}  // namespace gfxstream::base
+diff --git a/host/read_buffer.cpp b/host/read_buffer.cpp
+index 2aeb2d2..5b5a315 100644
+--- a/host/read_buffer.cpp
++++ b/host/read_buffer.cpp
+@@ -20,6 +20,16 @@
+ #include <string.h>
+ 
+ #include <algorithm>
++#include <ctime>
++#include <string>
++
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <psapi.h>
++#endif
+ 
+ #include "gfxstream/common/logging.h"
+ 
+@@ -35,17 +45,51 @@ size_t doubleBelow(size_t n, size_t cap) {
+     return n <= cap / 2 ? n * 2 : cap;
+ }
+ 
++void maybeReportMemory(base::StreamMemoryStats& stats) {
++    if (!stats.claimReport(base::StreamMemoryStats::Clock::now())) return;
++    using Kind = base::StreamMemoryClass;
++    const auto& read = stats.counter(Kind::ReadBuffer);
++    const auto& streams = stats.counter(Kind::VulkanPool);
++    const auto& commands = stats.counter(Kind::CommandPool);
++    const auto& other = stats.counter(Kind::OtherPool);
++    const auto& vkMemory = stats.counter(Kind::VkMemory);
++    const auto commandBytes = commands.bytes();
++    std::string commit = "-";
++#ifdef _WIN32
++    PROCESS_MEMORY_COUNTERS_EX usage{};
++    usage.cb = sizeof(usage);
++    if (K32GetProcessMemoryInfo(GetCurrentProcess(),
++                               reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&usage), sizeof(usage))) {
++        commit = std::to_string(usage.PrivateUsage);
++    }
++#endif
++    // Relaxed atomics give an observational snapshot, not a synchronization point.
++    GFXSTREAM_WARNING(
++        "MAS: memory readBufBytes=%llu readBufLargeGrows=%llu vkPoolBytes=%llu "
++        "commandPoolBytes=%llu vkPoolLargeAllocs=%llu otherPoolBytes=%llu "
++        "vkAllocBytes=%llu privateCommitBytes=%s wallEpochSeconds=%lld",
++        static_cast<unsigned long long>(read.bytes()),
++        static_cast<unsigned long long>(read.largeAllocations()),
++        static_cast<unsigned long long>(streams.bytes() + commandBytes),
++        static_cast<unsigned long long>(commandBytes),
++        static_cast<unsigned long long>(streams.largeAllocations() + commands.largeAllocations()),
++        static_cast<unsigned long long>(other.bytes()), static_cast<unsigned long long>(vkMemory.bytes()),
++        commit.c_str(), static_cast<long long>(std::time(nullptr)));
++}
++
+ }  // namespace
+ 
+ ReadBuffer::ReadBuffer(size_t bufsize, bool keepLarge, Burst::Now now, Allocate allocate)
+     : m_normalSize(std::clamp<size_t>(bufsize, 1, kMaxCapacity)),
+       m_keepLarge(keepLarge),
+       m_now(now),
+-      m_allocate(allocate) {
++      m_allocate(allocate),
++      m_stats(base::enabledStreamMemoryStats()) {
+     resize(m_normalSize);
+ }
+ 
+ ReadBuffer::~ReadBuffer() {
++    if (m_stats && m_size) m_stats->counter(base::StreamMemoryClass::ReadBuffer).remove(m_size);
+     free(m_buf);
+ }
+ 
+@@ -53,6 +97,11 @@ bool ReadBuffer::resize(size_t size) {
+     auto* next = static_cast<unsigned char*>(m_allocate(size));
+     if (!next) return false;
+     if (m_validData) memcpy(next, m_readPtr, m_validData);
++    if (m_stats) {
++        auto& counter = m_stats->counter(base::StreamMemoryClass::ReadBuffer);
++        if (m_size) counter.remove(m_size);
++        counter.add(size, size > m_size && size > Burst::kLarge);
++    }
+     free(m_buf);
+     m_buf = m_readPtr = next;
+     m_size = size;
+@@ -111,6 +160,7 @@ int ReadBuffer::getData(IOStream* stream, size_t minSize) {
+         }
+     }
+     if (!large && normalTarget <= m_size) m_normalSize = normalTarget;
++    if (m_stats) maybeReportMemory(*m_stats);
+ 
+     // The full capacity can fit required, but the usable tail may not; compact
+     // the unconsumed bytes only when we need to.
+diff --git a/host/read_buffer.h b/host/read_buffer.h
+index ff9421f..d514ffd 100644
+--- a/host/read_buffer.h
++++ b/host/read_buffer.h
+@@ -15,7 +15,7 @@
+ */
+ #pragma once
+ 
+-#include "gfxstream/StreamMemoryPolicy.h"
++#include "gfxstream/StreamMemoryStats.h"
+ #include "render-utils/stream.h"
+ #include "gfxstream/host/iostream.h"
+ 
+@@ -50,6 +50,7 @@ private:
+     const bool m_keepLarge;
+     const Burst::Now m_now;
+     const Allocate m_allocate;
++    base::StreamMemoryStats* const m_stats;
+     Burst m_burst;
+     Burst::Clock::time_point m_retryShrink = Burst::Clock::time_point::min();
+     bool m_shrinkWarning = false;
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 2754d4a..b6130da 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -9106,6 +9106,9 @@ class VkDecoderGlobalState::Impl {
+         mMemoryInfo[*pMemory] = MemoryInfo();
+         auto& memoryInfo = mMemoryInfo[*pMemory];
+         memoryInfo.size = plan.allocationSize;
++        memoryInfo.statistics = gfxstream::base::StreamMemoryTicket(
++            gfxstream::base::streamMemoryCounter(gfxstream::base::StreamMemoryClass::VkMemory),
++            memoryInfo.size);
+         memoryInfo.device = device;
+         memoryInfo.memoryIndex = plan.hostMemoryInfo.index;
+         memoryInfo.boundColorBuffer = plan.boundColorBuffer;
+diff --git a/host/vulkan/vk_decoder_internal_structs.h b/host/vulkan/vk_decoder_internal_structs.h
+index 4e320b9..49ee328 100644
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -40,6 +40,7 @@
+ #include "debug_utils_helper.h"
+ #include "device_op_tracker.h"
+ #include "emulated_textures/compressed_image_info.h"
++#include "gfxstream/StreamMemoryStats.h"
+ #include "gfxstream/common/logging.h"
+ #include "gfxstream/host/handle.h"
+ #include "gfxstream/memory/SharedMemory.h"
+@@ -174,6 +175,7 @@ struct BoundMemoryRange {
+ // This makes it much easier to implement
+ // the memory map API.
+ struct MemoryInfo {
++    gfxstream::base::StreamMemoryTicket statistics;
+     // This indicates whether the VkDecoderGlobalState needs to clean up
+     // and unmap the mapped memory; only the owner of the mapped memory
+     // should call unmap.
+diff --git a/host/vulkan/vulkan_boxed_handles.cpp b/host/vulkan/vulkan_boxed_handles.cpp
+index dafaca3..27b0ea1 100644
+--- a/host/vulkan/vulkan_boxed_handles.cpp
++++ b/host/vulkan/vulkan_boxed_handles.cpp
+@@ -266,7 +266,12 @@ VulkanMemReadingStream* BoxedHandleManager::getOrCreateReadStream(
+     }
+     // Construct outside the store lock so |newStream|'s constructor/destructor never run while
+     // holding the store lock.
+-    auto newStream = std::make_unique<VulkanMemReadingStream>(nullptr, features);
++    // Account at the pool itself, not just VulkanStream::clearPool(): generated
++    // command-buffer sub-decoding calls pool->freeAll() directly.
++    const auto memoryClass = expectedTag == Tag_VkCommandBuffer
++                                 ? base::StreamMemoryClass::CommandPool
++                                 : base::StreamMemoryClass::VulkanPool;
++    auto newStream = std::make_unique<VulkanMemReadingStream>(nullptr, features, memoryClass);
+     const uint64_t rawHandle = toRaw(handle);
+     return mStore.withLocked(rawHandle, [&](BoxedHandleInfo* info) -> VulkanMemReadingStream* {
+         if (info == nullptr || info->tag != expectedTag) {
+diff --git a/host/vulkan/vulkan_stream.cpp b/host/vulkan/vulkan_stream.cpp
+index 9a98caa..c7e7a37 100644
+--- a/host/vulkan/vulkan_stream.cpp
++++ b/host/vulkan/vulkan_stream.cpp
+@@ -25,7 +25,11 @@ namespace gfxstream {
+ namespace host {
+ namespace vk {
+ 
+-VulkanStream::VulkanStream(IOStream* stream, const gfxstream::host::FeatureSet& features) : mStream(stream) {
++VulkanStream::VulkanStream(IOStream* stream, const gfxstream::host::FeatureSet& features,
++                           base::StreamMemoryClass memoryClass)
++    : mPool(4096, base::streamMemoryOption("ANDROID_EMU_BUMPPOOL_KEEP_LARGE"),
++            base::LargeStreamBurst::Clock::now, std::malloc, base::streamMemoryCounter(memoryClass)),
++      mStream(stream) {
+     unsetHandleMapping();
+ 
+     if (features.VulkanNullOptionalStrings.enabled()) {
+@@ -173,8 +177,10 @@ uint32_t VulkanStream::getFeatureBits() const { return mFeatureBits; }
+ 
+ gfxstream::base::BumpPool* VulkanStream::pool() { return &mPool; }
+ 
+-VulkanMemReadingStream::VulkanMemReadingStream(uint8_t* start, const gfxstream::host::FeatureSet& features)
+-    : VulkanStream(nullptr, features), mStart(start) {}
++VulkanMemReadingStream::VulkanMemReadingStream(uint8_t* start,
++                                               const gfxstream::host::FeatureSet& features,
++                                               base::StreamMemoryClass memoryClass)
++    : VulkanStream(nullptr, features, memoryClass), mStart(start) {}
+ 
+ VulkanMemReadingStream::~VulkanMemReadingStream() {}
+ 
+diff --git a/host/vulkan/vulkan_stream.h b/host/vulkan/vulkan_stream.h
+index 61095ce..f729ae4 100644
+--- a/host/vulkan/vulkan_stream.h
++++ b/host/vulkan/vulkan_stream.h
+@@ -41,7 +41,8 @@ namespace vk {
+ 
+ class VulkanStream : public gfxstream::StreamWithErrorLogger {
+    public:
+-    VulkanStream(IOStream* stream, const gfxstream::host::FeatureSet& features);
++    VulkanStream(IOStream* stream, const gfxstream::host::FeatureSet& features,
++                 base::StreamMemoryClass memoryClass = base::StreamMemoryClass::VulkanPool);
+     ~VulkanStream();
+ 
+     void setStream(IOStream* stream);
+@@ -91,7 +92,8 @@ class VulkanStream : public gfxstream::StreamWithErrorLogger {
+ 
+ class VulkanMemReadingStream : public VulkanStream {
+    public:
+-    VulkanMemReadingStream(uint8_t* start, const gfxstream::host::FeatureSet& features);
++    VulkanMemReadingStream(uint8_t* start, const gfxstream::host::FeatureSet& features,
++                           base::StreamMemoryClass memoryClass = base::StreamMemoryClass::VulkanPool);
+     ~VulkanMemReadingStream();
+ 
+     void setBuf(uint8_t* buf);

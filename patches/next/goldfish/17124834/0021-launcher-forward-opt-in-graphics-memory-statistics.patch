@@ -1,0 +1,51 @@
+From a8caac7c55fc1a0dc13c3a90aa42f40b99c5dba8 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Wed, 23 Dec 2026 05:25:04 +0100
+Subject: [PATCH] launcher: forward opt-in graphics memory statistics
+
+Refs ModAVD/ModAVD#254
+---
+ .../launch_qemu/env_passthrough_device.cc      |  2 +-
+ .../launch_qemu/env_passthrough_device_test.cc | 18 ++++++++++++++++++
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device.cc b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+index 3d021d9..41497d0 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+@@ -96,7 +96,7 @@ absl::flat_hash_map<std::string, std::string> EnvPassthroughDevice::getQemuEnv(
+     const std::string stats = sys->EnvGet("ANDROID_EMU_VK_ASTC_BC3_STATS");
+     if (stats == "0" || stats == "1") env.emplace("ANDROID_EMU_VK_ASTC_BC3_STATS", stats);
+     for (const char* name : {"ANDROID_EMU_READBUF_KEEP_LARGE", "ANDROID_EMU_BUMPPOOL_KEEP_LARGE",
+-                             "ANDROID_EMU_THREAD_STACK_COMMIT"}) {
++                             "ANDROID_EMU_THREAD_STACK_COMMIT", "ANDROID_EMU_GFX_MEM_STATS"}) {
+         if (std::string value = sys->EnvGet(name); value == "1") env.emplace(name, std::move(value));
+     }
+ #endif
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+index afe140a..fc4892b 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+@@ -205,4 +205,22 @@ TEST(EnvPassthroughDeviceTest, ForwardsOnlyExplicitWindowsStackCommit) {
+     EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
+ }
+ 
++TEST(EnvPassthroughDeviceTest, ForwardsOnlyExplicitWindowsGfxMemStats) {
++    base::TestSystem sys("");
++    FakeEmulator emu;
++    EnvPassthroughDevice dev;
++    EXPECT_OK(dev.initialize(emu.config()));
++    for (const char* off : {"", "0", "true", "1foo"}) {
++        sys.EnvSet("ANDROID_EMU_GFX_MEM_STATS", off);
++        EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
++    }
++    sys.EnvSet("ANDROID_EMU_GFX_MEM_STATS", "1");
++#ifdef _WIN32
++    EXPECT_THAT(dev.getQemuEnv(emu.config()),
++                UnorderedElementsAre(Pair("ANDROID_EMU_GFX_MEM_STATS", "1")));
++#else
++    EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
++#endif
++}
++
+ }  // namespace android::goldfish::test
