@@ -8,7 +8,7 @@
 
 同一台 Apple Silicon Mac 上，[N0a 无头主验](ModAVD-macOS-Next-Checks.md#n0a-无头冷启)通过，[N0b 认证画面与输入](ModAVD-macOS-Next-Checks.md#n0b-显示与输入)有条件通过。两版 Preview 都可用私有 ADB 启动并重开 Android 17，独立探针的原始帧已达标。窗口实际呈现和游戏体验仍待验证。
 
-配套文件包括[实机验收与 23 个 Next 补丁清单](ModAVD-macOS-Next-Checks.md)、[仓库目录与 CI 迁移表](ModAVD-macOS-Next-Layout.md)。本机复验见[无头装配说明](../../ports/macos/NextHeadless.md)（[English](../../ports/macos/NextHeadless.en.md)）和[验收表 G](ModAVD-macOS-Next-Checks.md#manager-headless)。
+配套文件包括[实机验收与 23 个 Next 补丁清单](ModAVD-macOS-Next-Checks.md)、[仓库目录与 CI 迁移表](ModAVD-macOS-Next-Layout.md)。本机复验见[无头装配说明](NextHeadless.md)（[English](NextHeadless.en.md)）和[验收表 G](ModAVD-macOS-Next-Checks.md#manager-headless)。
 
 **下一步。** [N4 原生窗口原型](https://github.com/ModAVD/ModAVD/pull/804) 需要与 Manager 的 [N2 组件](https://github.com/ModAVD/ModAVDManager/pull/592)、[N3 无头会话](https://github.com/ModAVD/ModAVDManager/pull/589) 联调。N2 单独使用时只准备组件，N3 才开放创建与启停。N1–N3 的实机结果限本机隔离测试。Core #796 已完成文档与测试迁移，Manager 目录调整和发行加固另行排期。
 

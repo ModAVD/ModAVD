@@ -596,7 +596,7 @@ python3 -B -I tests/macos/smoke.py --manager-source "$MANAGER_SOURCE" --gomodcac
 
 ## G　Manager N1–N3 本地无头验收
 
-2026-12-22 · Apple Silicon M6 / macOS 27.2 / arm64 / HVF · Manager 基线 `0e458c9b`，本地候选 `9a4b977b607e901862b61c0fc325c76e6728a3cc`。本节记录本机隔离测试，归档的旧引擎对照不属于当前验收范围。[装配和复验步骤](../../ports/macos/NextHeadless.md) · [English instructions](../../ports/macos/NextHeadless.en.md)
+2026-12-22 · Apple Silicon M6 / macOS 27.2 / arm64 / HVF · Manager 基线 `0e458c9b`，本地候选 `9a4b977b607e901862b61c0fc325c76e6728a3cc`。本节记录本机隔离测试，归档的旧引擎对照不属于当前验收范围。[装配和复验步骤](NextHeadless.md) · [English instructions](NextHeadless.en.md)
 
 ### 组合与边界
 
