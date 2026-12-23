@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 struct Box {
@@ -17,6 +18,14 @@ struct Projection {
     var box = Box()
     // Oriented panel dimensions can differ from the downloaded raster.
     var panelWidth = 0, panelHeight = 0
+    // MetalCanvas is flipped. Its local points already run down from the top.
+    // AppKit's backing coordinate system can have a negative Y origin.
+    static func backingPixel(_ point: CGPoint, in bounds: CGRect, size: CGSize) -> (Int, Int)? {
+        guard bounds.contains(point), size.width > 0, size.height > 0 else { return nil }
+        let x = (point.x - bounds.minX) * size.width / bounds.width
+        let y = (point.y - bounds.minY) * size.height / bounds.height
+        return (Int(floor(x)), Int(floor(y)))
+    }
     // N11 rotation enum -> clockwise degrees. The incoming RGBA image is top-first.
     var cw: Int {
         switch rot {

@@ -76,7 +76,22 @@ add_custom_command(OUTPUT "${obj}"
           -import-objc-header "${src}/Bridge.h" -emit-object ${swift_files} -o "${obj}"
   DEPENDS ${swift_files} Bridge.h VERBATIM)
 set_source_files_properties("${obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
-add_executable(NextDisplay MACOSX_BUNDLE "${obj}" Bridge.cpp)
+add_executable(NextDisplay MACOSX_BUNDLE "${obj}" Bridge.cpp LocalEndpoint.cpp WindowWire.cpp WindowListener.cpp)
+set(contract "${src}/../../../tests/contracts/window/v1")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${contract}/manifest.json" "${contract}/control.json")
+file(READ "${contract}/manifest.json" manifest)
+file(READ "${contract}/control.json" profile)
+string(JSON engine_build GET "${manifest}" engine_build)
+string(JSON engine_version GET "${profile}" engine_version)
+string(JSON cli_id GET "${profile}" cli_identifier)
+string(JSON display_id GET "${profile}" display_identifier)
+if(NOT engine_build MATCHES "^[1-9][0-9]*$" OR NOT engine_version MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$" OR
+   NOT cli_id MATCHES "^[a-zA-Z0-9.-]+$" OR NOT display_id MATCHES "^[a-zA-Z0-9.-]+$" OR cli_id STREQUAL display_id)
+  message(FATAL_ERROR "Invalid window/v1 profile")
+endif()
+target_compile_definitions(NextDisplay PRIVATE ND_CLI_ID="${cli_id}" ND_DISPLAY_ID="${display_id}"
+  ND_ENGINE_VERSION="${engine_version}" ND_ENGINE_BUILD="${engine_build}")
 if(ND_TESTING)
   target_compile_definitions(NextDisplay PRIVATE ND_TESTING)
 endif()
@@ -87,7 +102,7 @@ if(ND_EXPERIMENTAL_CLIPBOARD)
   target_compile_definitions(NextDisplay PRIVATE ND_EXPERIMENTAL_CLIPBOARD)
 endif()
 target_link_directories(NextDisplay PRIVATE "${sdk}/usr/lib/swift")
-target_link_libraries(NextDisplay PRIVATE controller "-framework Foundation" "-framework AppKit"
+target_link_libraries(NextDisplay PRIVATE controller bsm "-framework Foundation" "-framework AppKit"
   "-framework Metal" "-framework QuartzCore" "-framework CoreGraphics"
   "-framework CoreFoundation" "-framework Security")
 target_link_options(NextDisplay PRIVATE -Wl,-dead_strip)

@@ -1,6 +1,6 @@
 # NextDisplay 原生窗口原型
 
-本目录是 [Next 验收清单](../../../docs/macos/ModAVD-macOS-Next-Checks.md) §B3 的本地验证工具。只连接已启动的隔离 N11 实例，不查找 SDK、启动模拟器或调用 ADB。当前未接入 Manager 和发行装配。
+本目录是 [Next 验收清单](../../../docs/macos/ModAVD-macOS-Next-Checks.md) §B3 的本地验证工具。只连接已启动的隔离 N11 实例，不查找 SDK、启动模拟器或调用 ADB。Manager 可显式绑定独立窗口。发行装配与公证仍需单独验证。
 
 ## 离线构建
 
@@ -38,7 +38,15 @@ CMake 为配置阶段和 Ninja 生成的构建命令固定归档时间与构建�
 
 ## 连接和操作
 
-由可信的本地测试启动器核实目标进程与端口归属后，以 `--attach` 启动包内可执行文件。父进程把匿名管道接到标准输入，依次写入十进制端口和凭据原值，每行以 LF 结束。仅接受回环地址的测试端口 21002 和 21102。不要通过命令行、环境变量、文件或日志传递凭据。加上 `--supervised` 时，启动器保持写端打开，关闭写端产生 EOF 才请求窗口退出，普通字节不触发退出。受管启动仅在首次就绪之前报告连接错误或首帧超时。就绪后的重连状态由窗口显示。直接双击只显示未连接窗口。此处不包含私有启动器，也未实现发行环境的进程身份互验或心跳。
+### 独立会话
+
+使用支持 [window_protocol=1](../../../tests/contracts/window/v1/README.md) 的 Manager。由 Manager 在完成无头启动和租约验证后通过 NSWorkspace 拉起窗口。将 `NextDisplay.app` 放在 CLI 同级，设 `MODAVD_NEXT_DISPLAY=NextDisplay.app`。本地 ad-hoc 构建另设 `MODAVD_NEXT_PEER_MANIFEST` 为私有双向签名清单的短标签。正式模式使用同团队 Developer ID 的角色要求。
+
+`start <i> --window` 只在授权生效后返回。CLI 退出不影响窗口，再次启动会激活原窗口。`window <i> show|hide|detach` 可显示、隐藏或关闭，关窗保留客体。`stop <i>` 先尝试撤权，再走原有同步关机流程。独立模式只提交可打印 ASCII。
+
+### 原型入口
+
+由可信的本地测试启动器核实目标进程与端口归属后，以 `--attach` 启动包内可执行文件。父进程把匿名管道接到标准输入，依次写入十进制端口和凭据原值，每行以 LF 结束。仅接受回环地址的测试端口 21002 和 21102。不要通过命令行、环境变量、文件或日志传递凭据。加上 `--supervised` 时，启动器保持写端打开，关闭写端产生 EOF 才请求窗口退出，普通字节不触发退出。受管启动仅在首次就绪之前报告连接错误或首帧超时。就绪后的重连状态由窗口显示。直接双击只显示未连接窗口。这些管道入口保留给原测试工具，独立会话使用另一套鉴权和保活流程。
 
 - 连接时检查 `getStatus`，并要求无凭据和错误凭据的请求都返回未认证。画面通道上限为 12 MiB，控制通道为 1 MiB。
 - 显示器 0 的 RGBA8888 图像从左上角开始，逐行紧密排列。每次重连以新流首帧建立序号基线。窗口按 backing 像素中心采样，剔除黑边后逆旋转到自然面板，顺时针 0°、90°、180°、270° 的枚举依次为 0、3、2、1。
@@ -62,9 +70,17 @@ cmake --build "$BUILD" --target NextDisplay -j 8
 "$BUILD/NextDisplay.app/Contents/MacOS/NextDisplay" --probe --fail-setup
 ```
 
-macOS CI 对默认版和测试版做 Swift 类型检查，并运行[投影与回放测试](../../../tests/macos/test_next_display.py)。[B3.2 样例](../../../tests/contracts/window/v1/replay.json)的 31 个事件使用实际帧判定、投影和首帧时钟。控制会话由测试驱动模拟，尚未接入 Manager。[清单](../../../tests/contracts/window/v1/manifest.json)记录引擎、协议版本与样例、协议和描述符的摘要。修改样例时先让接收端兼读新版。
+macOS CI 对默认版和测试版做 Swift 类型检查，并运行[投影与回放测试](../../../tests/macos/test_next_display.py)。[B3.2 样例](../../../tests/contracts/window/v1/replay.json)的 31 个事件使用实际帧判定、投影和首帧时钟。独立进程测试运行真实监听器，以模拟的 gRPC 客户端核验双向身份、只读 FD、掉回执、等待首帧时的并发撤权、重连、心跳失效和同编号双根隔离。[清单](../../../tests/contracts/window/v1/manifest.json)记录引擎、协议版本与样例、协议和描述符的摘要。修改样例时先让接收端兼读新版。
 
-`--probe` 需要可见桌面，使用合成帧，不连接客体。验证修饰键交叠按放、Command 快捷键释放、过期输入回调、纹理槽耗尽、分配失败和静态帧重绘次数上限，随后通过与连接模式相同的上传路径提交 44 帧。`--fail-setup` 注入初始化失败，预期报告 `metal_setup` 后正常退出。测试构建还接受 `--lab`，通过同一管道在交接后逐行接收[固定测试指令](../../../tests/macos/NextDisplayLab.swift)，如 `status`、`begin`、`end`、`close`。指令不含行尾最多 80 个 UTF-8 字节，超出时报告 `command_too_long` 并继续监听。
+[控制配置](../../../tests/contracts/window/v1/control.json)定义窗口与 CLI 的签名角色，构建时同时用于窗口包标识和双向认证。将 `MANAGER` 指向配套 Manager 源码根目录后，可检查两仓的签名角色、打包配置、N11 版本及构建号是否一致。测试只读取配套仓库的源码。
+
+```sh
+ND_MANAGER_SOURCE="$MANAGER" python3 -B -I tests/macos/test_next_display.py WindowManifestTests
+```
+
+`--probe` 需要可见桌面，使用合成帧，不连接客体。鼠标测试从窗口中的画布矩形生成事件，检查左上角按下、拖至右下角、松手以及拖出画布释放触点。事件位置独立于输入端的像素换算。探针还验证修饰键交叠按放、Command 快捷键释放、过期输入回调、纹理槽耗尽、分配失败和静态帧重绘次数上限，随后通过与连接模式相同的上传路径提交 44 帧。`--fail-setup` 注入初始化失败，预期报告 `metal_setup` 后正常退出。
+
+测试构建还接受 `--lab`，通过同一管道在交接后逐行接收[固定测试指令](../../../tests/macos/NextDisplayLab.swift)，如 `status`、`begin`、`end`、`close`。指令不含行尾最多 80 个 UTF-8 字节，超出时报告 `command_too_long` 并继续监听。
 
 每次 `begin` 对应一次 `end`。结束时立即冻结采样区间，再等待 250 ms 收齐区间内的上屏回调。测量中或等待回调时再次开始会报告 `measurement_busy`，没有进行中的测量时结束会报告 `not_measuring`。默认构建不编入这些入口。
 

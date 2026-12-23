@@ -20,6 +20,7 @@ CHECKSUMS = "SHA256SUMS.json"
 APP = "ModAVD.app"
 PLIST = APP + "/Contents/Info.plist"
 CLI = "tools/modavd"
+CLI_IDENTIFIER = "org.modavd.cli"
 GUI = "tools/modavd-manager"
 ENTRY = APP + "/Contents/MacOS/ModAVD"
 PROGRAMS = frozenset((CLI, GUI, ENTRY))
@@ -126,7 +127,7 @@ def native(root, version, protocol, *, probe):
                                text=True, capture_output=True, timeout=30).stdout
         need(re.search(r"^\s*platform\s+MACOS\s*$", build, re.M | re.I)
              and re.search(r"^\s*minos\s+13\.0(?:\.0)?\s*$", build, re.M), f"Incorrect macOS deployment target: {name}")
-    for name, identifier in ((CLI, "org.modavd.cli"), (GUI, "org.modavd.manager-cli"), (APP, "org.modavd.manager")):
+    for name, identifier in ((CLI, CLI_IDENTIFIER), (GUI, "org.modavd.manager-cli"), (APP, "org.modavd.manager")):
         target = root / name
         options = ["--deep"] if name == APP else []
         subprocess.run(["/usr/bin/codesign", "--verify", *options, "--strict", target], check=True, timeout=60)

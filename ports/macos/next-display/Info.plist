@@ -4,7 +4,7 @@
 <key>CFBundleExecutable</key><string>NextDisplay</string>
 <key>CFBundleName</key><string>NextDisplay</string>
 <key>CFBundleDisplayName</key><string>NextDisplay</string>
-<key>CFBundleIdentifier</key><string>org.modavd.NextDisplay.lab</string>
+<key>CFBundleIdentifier</key><string>${display_id}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundleVersion</key><string>1</string>
