@@ -1,0 +1,111 @@
+From 5a5d92dc40623106b6d09e0a71d62b901f03b0a6 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:29:05 +0100
+Subject: [PATCH] avd: keep a vCPU timer alive for every queued run
+
+VCpuTimer::Schedule() queues a work item on the vCPU each time it is
+called, but all of them shared one pin, mPendingPin. The hang detector
+schedules its heartbeat again after the first unanswered check, so a vCPU
+that hangs has two items queued. The first one to run dropped the pin;
+if the timer had been cancelled by then, for example because the emulator
+closes during the hang, the timer was freed and the second item used it
+afterwards. The pin was also written by the scheduling thread and moved
+by the vCPU thread without a lock.
+
+This did not show as long as the second unanswered check ended the
+process. The next change keeps it running, so fix it first: each queued
+run now owns its callback and its reference to the timer, and is deleted
+once it is over.
+
+Test: a standalone program with a fake aemu_cpus_run_async(), built with
+the clang-cl of the tree and stand-ins for abseil, cancels a timer that
+has two runs queued. Before, the timer is gone after the first run while
+the second is still queued; now it lives until the second is over, a
+cancelled task does not run, and a failed schedule leaks nothing. There
+is no Bazel test target for this header.
+
+Built with Bazel and run in the emulator with the rest of this series
+(Windows 11 host with an AMD CPU, Android 37 guest with 4 vCPUs): boots,
+pauses, resumes and exits.
+
+Refs ModAVD/ModAVD#821
+Refs ModAVD/ModAVD#352
+---
+ emulator/plugin/avd/vcpu_event_loop.h | 35 ++++++++++++++++-----------
+ 1 file changed, 21 insertions(+), 14 deletions(-)
+
+diff --git a/emulator/plugin/avd/vcpu_event_loop.h b/emulator/plugin/avd/vcpu_event_loop.h
+index b275c94..eb6e476 100644
+--- a/emulator/plugin/avd/vcpu_event_loop.h
++++ b/emulator/plugin/avd/vcpu_event_loop.h
+@@ -14,8 +14,11 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <future>
++#include <memory>
+ #include <string>
++#include <utility>
+ 
+ #include "absl/strings/str_cat.h"
+ 
+@@ -38,10 +41,7 @@ class VCpuEventLoop : public ::goldfish::async::EventLoop {
+             return ScopedTimer(timer.get());
+         }
+ 
+-        VCpuTimer(int cpuIndex, RepeatingTask task) : mCpuIndex(cpuIndex), mTask(std::move(task)) {
+-            mCallback.f = onTimer;
+-            mCallback.opaque = this;
+-        }
++        VCpuTimer(int cpuIndex, RepeatingTask task) : mCpuIndex(cpuIndex), mTask(std::move(task)) {}
+ 
+         void Cancel() override {
+             // We can't actually cancel - but we shouldn't allow rescheduling.
+@@ -62,29 +62,36 @@ class VCpuEventLoop : public ::goldfish::async::EventLoop {
+                 return;
+             }
+ 
+-            mPendingPin = shared_from_this();
+-            if (!aemu_cpus_run_async(mCpuIndex, &mCallback)) {
+-                mPendingPin.reset();
++            // Every call queues a run of its own, so there are several while the vCPU hangs. Each
++            // one keeps the timer alive until it is over.
++            auto run = std::make_unique<PendingRun>();
++            run->timer = shared_from_this();
++            run->callback.f = onTimer;
++            run->callback.opaque = run.get();
++            if (!aemu_cpus_run_async(mCpuIndex, &run->callback)) {
+                 LOG(ERROR) << "Failed to schedule on vcpu: " << mCpuIndex;
++                return;
+             }
++            (void)run.release();  // Deleted by onTimer().
+         }
+ 
+       private:
++        struct PendingRun {
++            std::shared_ptr<VCpuTimer> timer;
++            cpus_callback callback{};
++        };
++
+         static void onTimer(void* opaque) {
+-            auto* self = static_cast<VCpuTimer*>(opaque);
+-            auto pin = std::move(self->mPendingPin);
+-            if (!self->mCancelled.load()) {
+-                self->mTask();
++            const std::unique_ptr<PendingRun> run(static_cast<PendingRun*>(opaque));
++            if (!run->timer->mCancelled.load()) {
++                run->timer->mTask();
+             }
+         }
+ 
+         int mCpuIndex;
+         RepeatingTask mTask;
+         std::shared_ptr<VCpuTimer> mCallerPin;
+-        std::shared_ptr<VCpuTimer> mPendingPin;
+         std::atomic<bool> mCancelled{false};
+-
+-        cpus_callback mCallback{};
+     };
+ 
+     VCpuEventLoop(int cpuIndex)

@@ -9203,10 +9203,10 @@
   {
     "base": "e5796de409e8e612fa969f313ceabb4a9ea61d93",
     "dir": "next/goldfish/17124834",
-    "head": "b213e717d22a02e541aab51289bf21aacdf02107",
+    "head": "0cea54e18f4156a74e252db87090b9fdfa7e1147",
     "repo": "hardware/generic/goldfish",
     "upstream": "platform/hardware/generic/goldfish",
-    "count": 17,
+    "count": 21,
     "platforms": [
       [
         "all"
@@ -9258,64 +9258,135 @@
       ],
       [
         "windows"
+      ],
+      [
+        "all"
+      ],
+      [
+        "all"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
       ]
     ],
-    "tree": "e2da310e57e8d20a75b10ceeba7c3b04a5116651"
+    "tree": "c7ab6e1bc6c0668b6d096654dc3cd9b5a08fac0a"
   },
   {
     "base": "e5999e05bcf002fbb49efe65942849d55b71488a",
     "dir": "next/qemu/17124834",
-    "head": "cc24e6ac04b00018350dd114d9569dfda7cb88a8",
+    "head": "e9ba69b96d8b40ccf7142fbba0afbaa64c1a50b9",
     "repo": "third_party/qemu",
     "upstream": "platform/external/qemu",
+    "count": 14,
+    "platforms": [
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ]
+    ],
+    "tree": "5eefb850f68d9327720e512c9ecd2a4b6e0ef4dc"
+  },
+  {
+    "base": "5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942",
+    "dir": "next/gfxstream/17124834",
+    "head": "764bec17587ca6f037899ff10158da745eae7e80",
+    "repo": "hardware/google/gfxstream",
+    "upstream": "platform/hardware/google/gfxstream",
+    "count": 8,
+    "platforms": [
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "all"
+      ],
+      [
+        "all"
+      ]
+    ],
+    "tree": "404da02990b8eed46e716c213bfd43e857e59941"
+  },
+  {
+    "base": "aca0267c92fed933999178c601435759e69c027e",
+    "dir": "next/libslirp/17124834",
+    "head": "eec8fbe6f118dc3ce0bf1207ece9636b0ca50eaa",
+    "repo": "third_party/libslirp",
+    "upstream": "trusty/external/qemu-libslirp",
     "count": 5,
     "platforms": [
       [
         "windows"
       ],
       [
-        "windows"
+        "all"
       ],
       [
         "windows"
       ],
       [
-        "windows"
-      ],
-      [
-        "windows"
-      ]
-    ],
-    "tree": "921eafc570490df19bc6bc1e3fe9de422c7feac3"
-  },
-  {
-    "base": "5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942",
-    "dir": "next/gfxstream/17124834",
-    "head": "9bfc099ecd66ae8ea5f8fbbb50e3651dbc481a99",
-    "repo": "hardware/google/gfxstream",
-    "upstream": "platform/hardware/google/gfxstream",
-    "count": 6,
-    "platforms": [
-      [
-        "windows"
-      ],
-      [
-        "windows"
-      ],
-      [
-        "windows"
-      ],
-      [
-        "windows"
-      ],
-      [
-        "windows"
+        "all"
       ],
       [
         "windows"
       ]
     ],
-    "tree": "b9bb2501beec44024d974c0f84f95fffef74e3d1"
+    "tree": "21263953e61fc2195f0a991404d2fc778fb16651"
   },
   {
     "base": "f0c183f1cc7456ecd6f3607f2f47893768ae4334",

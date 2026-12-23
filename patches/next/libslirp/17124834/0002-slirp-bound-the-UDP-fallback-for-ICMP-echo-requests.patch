@@ -1,0 +1,140 @@
+From 78664766adf9a0c263b199719fbd0ba806fa9316 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:23:04 +0100
+Subject: [PATCH] slirp: bound the UDP fallback for ICMP echo requests
+
+Where no ICMP socket can be created (on Windows, practically always),
+icmp_input() and icmp6_input() send each guest echo request as a UDP
+datagram to port 7 of the target, on a socket of its own. A reply, or an
+ICMP error for it, closes that socket, but most hosts do not run the
+echo service and drop the datagram, so the socket and its ephemeral port
+stayed around for the full SO_EXPIRE of 240 s, without any limit. With
+the classic engine, a game that sends about 3200 echoes in 10 s every
+time it connects left qemu holding close to 9000 UDP sockets.
+
+Add udp_attach_echo() for both callers. It expires these sockets after
+SO_EXPIREFAST (10 s) and keeps at most 64 of them, IPv4 and IPv6
+together: past that, the oldest outstanding request is given up as lost
+to make room for the new one, so a new ping always goes out. The new
+socket is not on the list yet when the oldest one is picked, and an
+answered ping has already closed its own. Other UDP sockets are neither
+counted nor closed.
+
+Also set so_type again. icmp_send() leaves IPPROTO_IP there after trying
+a raw socket, and then sorecvfrom() passed the reply to the guest as a
+UDP datagram instead of an echo reply.
+
+The fallback is not specific to Windows, but Linux and macOS only get
+there when they do not allow an ICMP socket and, for IPv4, the ping
+binary fails too.
+
+This is the counterpart of "slirp: bound the UDP fallback for ICMP echo
+requests" for the classic engine, which had no IPv6 fallback.
+
+Test: standalone Windows program linked with this libslirp (clang-cl, a
+small stand-in for glib), loopback only, with a silent UDP socket on
+port 7: 200 requests, IPv4 and IPv6 in turn, leave 64 sockets instead of
+200, all 200 datagrams are sent, replies to the two newest reach the
+guest as echo replies, an older ordinary UDP socket survives, and the 64
+are gone after 10 s.
+
+In the emulator, 200 pings to different addresses leave 71 UDP sockets,
+and 7 after 15 s; before, there were 239 and they stayed.
+
+Refs ModAVD/ModAVD#821
+---
+ src/ip6_icmp.c |  2 +-
+ src/ip_icmp.c  |  2 +-
+ src/udp.c      | 39 +++++++++++++++++++++++++++++++++++++++
+ src/udp.h      |  2 ++
+ 4 files changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/src/ip6_icmp.c b/src/ip6_icmp.c
+index 711c265..2cd0f68 100644
+--- a/src/ip6_icmp.c
++++ b/src/ip6_icmp.c
+@@ -628,7 +628,7 @@ void icmp6_input(struct mbuf *m)
+             /* We could not send this as ICMP, try to send it on UDP echo
+              * service (7), wishfully hoping that it is open there. */
+ 
+-            if (udp_attach(so, AF_INET6) == -1) {
++            if (not_valid_socket(udp_attach_echo(so, AF_INET6))) {
+                 DEBUG_MISC("icmp6_input udp_attach errno = %d-%s", errno,
+                            strerror(errno));
+                 sofree(so);
+diff --git a/src/ip_icmp.c b/src/ip_icmp.c
+index 188ec84..8c426e2 100644
+--- a/src/ip_icmp.c
++++ b/src/ip_icmp.c
+@@ -245,7 +245,7 @@ void icmp_input(struct mbuf *m, int hlen)
+             /* We could not send this as ICMP, try to send it on UDP echo
+              * service (7), wishfully hoping that it is open there. */
+ 
+-            if (not_valid_socket(udp_attach(so, AF_INET))) {
++            if (not_valid_socket(udp_attach_echo(so, AF_INET))) {
+                 DEBUG_MISC("icmp_input udp_attach errno = %d-%s", errno,
+                            strerror(errno));
+                 sofree(so);
+diff --git a/src/udp.c b/src/udp.c
+index b8e4dba..e6342cc 100644
+--- a/src/udp.c
++++ b/src/udp.c
+@@ -338,6 +338,45 @@ slirp_os_socket udp_attach(struct socket *so, unsigned short af)
+     return (so->s);
+ }
+ 
++/* Echo requests that may be waiting for a reply as UDP at once */
++#define UDP_ECHO_MAX 64
++
++/*
++ * udp_attach() for an ICMP or ICMPv6 echo request that is sent to the UDP echo
++ * service for lack of an ICMP socket (on Windows, practically always).
++ *
++ * A reply or an ICMP error detaches the socket at once, but most hosts just
++ * drop the datagram. A guest that probes many hosts (traceroute-style, hundreds
++ * of requests a second) would then pile up thousands of host sockets and
++ * ephemeral ports. So stop waiting for a reply after SO_EXPIREFAST, and past
++ * UDP_ECHO_MAX sockets give up the oldest request as lost to make room for the
++ * new one.
++ */
++slirp_os_socket udp_attach_echo(struct socket *so, unsigned short af)
++{
++    Slirp *slirp = so->slirp;
++    struct socket *echo, *oldest = NULL;
++    int count = 0;
++
++    /* udb has the newest sockets first; so is not on it yet */
++    for (echo = slirp->udb.so_next; echo != &slirp->udb; echo = echo->so_next) {
++        if (echo->so_type == IPPROTO_ICMP || echo->so_type == IPPROTO_ICMPV6) {
++            oldest = echo;
++            count++;
++        }
++    }
++    if (count >= UDP_ECHO_MAX) {
++        udp_detach(oldest);
++    }
++
++    /* A failed attempt at a raw socket leaves another type, see icmp_send() */
++    so->so_type = af == AF_INET6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP;
++    if (have_valid_socket(udp_attach(so, af))) {
++        so->so_expire = curtime + SO_EXPIREFAST;
++    }
++    return so->s;
++}
++
+ void udp_detach(struct socket *so)
+ {
+     slirp_unregister_poll_socket(so);
+diff --git a/src/udp.h b/src/udp.h
+index 632302e..5e2e2bd 100644
+--- a/src/udp.h
++++ b/src/udp.h
+@@ -83,6 +83,8 @@ void udp_cleanup(Slirp *);
+ void udp_input(register struct mbuf *, int);
+ /* Create a host UDP socket, bound to this socket */
+ slirp_os_socket udp_attach(struct socket *, unsigned short af);
++/* Create a host UDP socket for an echo request that is sent as UDP */
++slirp_os_socket udp_attach_echo(struct socket *, unsigned short af);
+ /* Destroy socket */
+ void udp_detach(struct socket *);
+ /* Re-attach a socket if family changed */

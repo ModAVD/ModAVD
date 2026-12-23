@@ -174,23 +174,25 @@ git am --keep-cr ../patches/qemu/0.53.0/*.patch
 | 0.53.0 | 0.53.0 | 584659f2b13aee91d333cc47b10277d58ec735b77e64f3be5113f2fec7ade9a4 | next/goldfish/17124834 | e5999e05bcf002fbb49efe65942849d55b71488a | 5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942 |
 | 0.51.0（`Pkg.BuildId=0.51.0`） | 0.51.0 | a97ed8ce180dd82b5a741b9b950b41e4813a8c3e2948f26b73c1d545008e6262 | next/goldfish/17124834 | e5999e05bcf002fbb49efe65942849d55b71488a | 5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942 |
 
-三个项目都钉在同一个上游快照上（goldfish、QEMU 是 AOSP 构建 17124834 的快照，gfxstream 是和它搭配的那个提交），目录名就用这个构建号：
+各项目都钉在同一个上游快照上（goldfish、QEMU 是 AOSP 构建 17124834 的快照，gfxstream 和 libslirp 是和它搭配的那个提交），目录名就用这个构建号：
 
 | 项目 | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁目录 |
 | --- | --- | --- | --- |
 | goldfish（启动器） | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 见下表 |
 | QEMU | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 见下表（0.51.0 仍用未打补丁的基准） |
-| gfxstream | `platform/hardware/google/gfxstream` | `5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942` | 见下表的 Windows 补丁组 |
+| gfxstream | `platform/hardware/google/gfxstream` | `5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942` | 见下表 |
+| libslirp | `trusty/external/qemu-libslirp` | `aca0267c92fed933999178c601435759e69c027e` | 见下表 |
 
-QEMU 用的 libslirp 只在需要打补丁时登记，放在 `next/libslirp/<目录>/`，源码树路径是 `third_party/libslirp`，AOSP 仓库是 `trusty/external/qemu-libslirp`；它的许可证看各文件的文件头，多数是 BSD-3-Clause，少数是 MIT。
+QEMU 用的 libslirp 也有补丁，放在 `next/libslirp/<目录>/`，源码树路径是 `third_party/libslirp`，AOSP 仓库是 `trusty/external/qemu-libslirp`；它的许可证看各文件的文件头，多数是 BSD-3-Clause，少数是 MIT。
 
 有补丁的目录登记在 `series.json`（`dir` 以 `next/` 开头），和经典各组一样由 `scripts/checks.py patches` 浅取基准回放、核对补丁数和树：
 
 | 目录（新一代引擎） | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁数 | 平台 | 回放后的树 = 本地分支头 | 许可证 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 17 | windows / all | `b213e717d22a02e541aab51289bf21aacdf02107` | 原 12 份及新增安卓画面呈现计数、空白数据盘 inode 修复，逐件保留原许可证和作者；新增安全回退受限的 ReBAR 隐藏与环境传递；新增默认 200 微秒的 ASG 唤醒自旋及诊断开关 |
-| `next/qemu/17124834` | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 5 | windows | `cc24e6ac04b00018350dd114d9569dfda7cb88a8` | 原 3 份及新增 Windows 进程图标、WHPX 客体重启修复，逐件保留原许可证和作者 |
-| `next/gfxstream/17124834` | `platform/hardware/google/gfxstream` | `5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942` | 6 | windows | `9bfc099ecd66ae8ea5f8fbbb50e3651dbc481a99` | Apache-2.0；新增安全回退受限的 ReBAR 隐藏与环境传递；新增默认 200 微秒的 ASG 唤醒自旋及诊断开关；统一模拟压缩格式 32/64 位用途限制；显式开启 ASG 统计时将启动与汇总写入默认日志，关闭自旋的对照也统计通知 |
+| `next/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 21 | windows / all | `0cea54e18f4156a74e252db87090b9fdfa7e1147` | 原 12 份及新增安卓画面呈现计数、空白数据盘 inode 修复，逐件保留原许可证和作者；新增安全回退受限的 ReBAR 隐藏与环境传递；新增默认 200 微秒的 ASG 唤醒自旋及诊断开关；新增 vCPU 定时器生命周期、卡死只报告不结束、Windows 会话结束时同步关机、WHPX 和网络开关传递 |
+| `next/qemu/17124834` | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 14 | windows | `e9ba69b96d8b40ccf7142fbba0afbaa64c1a50b9` | 原 3 份及新增 Windows 进程图标、WHPX 客体重启修复，逐件保留原许可证和作者；新增 WHPX 不变 TSC、XSAVE 和暂停计时，主循环网络轮询，磁盘读写和协程栈 |
+| `next/gfxstream/17124834` | `platform/hardware/google/gfxstream` | `5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942` | 8 | windows / all | `764bec17587ca6f037899ff10158da745eae7e80` | Apache-2.0；新增安全回退受限的 ReBAR 隐藏与环境传递；新增默认 200 微秒的 ASG 唤醒自旋及诊断开关；统一模拟压缩格式 32/64 位用途限制；显式开启 ASG 统计时将启动与汇总写入默认日志，关闭自旋的对照也统计通知；新增原生呈现不留回读缓冲、客体进程中途被杀时结束流等待 |
+| `next/libslirp/17124834` | `trusty/external/qemu-libslirp` | `aca0267c92fed933999178c601435759e69c027e` | 5 | windows / all | `eec8fbe6f118dc3ce0bf1207ece9636b0ca50eaa` | BSD-3-Clause / MIT，另有一个 Apache-2.0 文件头的 `BUILD.bazel` |
 
 `next/goldfish/17124834` 收这几类改动：
 - 隐私（0001–0004，标题以 `MAS local:` 开头，平台 `all`）：启动器不再下载远端特性开关（0001）、不再检查更新（0002）、不再上传使用统计，也不读 Android Studio 的统计授权（0003，`-metrics-to-console`、`-metrics-to-file` 照旧写本地），不再上传崩溃报告，`crashreport --upload` 直接报错（0004）。
@@ -202,8 +204,12 @@ QEMU 用的 libslirp 只在需要打补丁时登记，放在 `next/libslirp/<目
 - 数据盘扩容（0010，平台 `all`，ModAVD/ModAVD#576）：建盘时按双重间接块的槽位总数排列 resize inode 的预留项，按实际用到的最高槽计算该 inode 的大小，不改变预留数量。以 16 GiB 数据盘为例，1023 个预留块依次放在槽 1–1023，槽 0 留空。仅重编后的新引擎新建的盘生效，已有盘不变。未上机验证。
 - 返回键松开（0011，平台 `all`，ModAVD/ModAVD#576）：Next 的 Virtio 键盘只保留暂停期间未送达的返回键松开，恢复后先送，再接受后续同键按下；即使新写入改走 goldfish-events，旧松开也只回到原键盘路径。输入流持键归属及其他键不变。带自动连发、快照重置与切换输入路径的单元测试。
 - Vulkan 叠加层（0012，平台 `windows`，ModAVD/ModAVD#676）：新引擎启动器把六个 Windows 叠加层禁用开关按原值传给 QEMU，未设置或空值不新增；其它环境仍隔离。本改动未上机。
+- vCPU 定时器（0018，平台 `all`，ModAVD/ModAVD#821）：给 vCPU 循环排的每一次执行都带着自己的定时器，做完才释放；以前定时器可能先被释放。
+- 卡死检测（0019，平台 `all`，ModAVD/ModAVD#821）：线程 30–45 秒没反应时只写日志、留一份转储（每个进程最多一份），继续运行；恢复时再记一条。以前直接结束模拟器，电脑整体卡住半分钟就会丢掉安卓还没写完的数据。退出途中卡住的，从退出算起过一到两分钟仍没反应才结束进程。`ANDROID_EMU_HANG_CRASH=1` 恢复原来的做法，`ANDROID_EMU_HANG_DUMP=0` 不给卡死留转储。带单元测试。
+- Windows 会话结束（0020，平台 `windows`，ModAVD/ModAVD#821）：启动器建一个隐藏窗口，Windows 注销、重启或关机时先让客体同步、再让安卓关机，最多等 3 秒。`ANDROID_EMU_SESSION_END=0` 关闭。带单元测试。
+- 开关传递（0021，平台 `windows`，ModAVD/ModAVD#821）：把 `ANDROID_EMU_WHPX_INVTSC`、`ANDROID_EMU_WHPX_KEEP_XSAVE`、`ANDROID_EMU_SLIRP_TCP_KEEPALIVE` 按原值传给 QEMU。带单元测试。
 
-许可证按所改文件的文件头：0001、0002 只改 Apache-2.0 文件头的 `main_lib.cc`；0003 改 Apache-2.0 文件头的 `main_lib.cc`、`configure_metrics_writer.h`，以及没有文件头的 `help.cc`、`cmdline_options.h`（goldfish 仓库根目录没有 `LICENSE`）；0004 改 GPL-2.0 文件头的 `crash_uploader.cc`，Apache-2.0 文件头的 `crashreport.cc`、`main_lib.cc`；0005 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0006 新增和修改的源文件都是 Apache-2.0 文件头，另改四个没有文件头的 `BUILD.bazel`；0007 改的源文件都是 Apache-2.0 文件头，另改一个没有文件头的 `DESIGN.md`；0008、0009 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0010 只改 Apache-2.0 文件头的 `third_party/ext4_utils/indirect.c`；0011 新增和修改的源文件都是 Apache-2.0 文件头，另改一个没有文件头的 `BUILD.bazel`。0012 只改 Apache-2.0 文件头的 `env_passthrough_device.cc` 和 `env_passthrough_device_test.cc`。
+许可证按所改文件的文件头：0001、0002 只改 Apache-2.0 文件头的 `main_lib.cc`；0003 改 Apache-2.0 文件头的 `main_lib.cc`、`configure_metrics_writer.h`，以及没有文件头的 `help.cc`、`cmdline_options.h`（goldfish 仓库根目录没有 `LICENSE`）；0004 改 GPL-2.0 文件头的 `crash_uploader.cc`，Apache-2.0 文件头的 `crashreport.cc`、`main_lib.cc`；0005 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0006 新增和修改的源文件都是 Apache-2.0 文件头，另改四个没有文件头的 `BUILD.bazel`；0007 改的源文件都是 Apache-2.0 文件头，另改一个没有文件头的 `DESIGN.md`；0008、0009 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0010 只改 Apache-2.0 文件头的 `third_party/ext4_utils/indirect.c`；0011 新增和修改的源文件都是 Apache-2.0 文件头，另改一个没有文件头的 `BUILD.bazel`。0012 只改 Apache-2.0 文件头的 `env_passthrough_device.cc` 和 `env_passthrough_device_test.cc`。0018–0021 新增和修改的源文件都是 Apache-2.0 文件头，另改没有文件头的 `BUILD.bazel` 和说明文档。
 
 `next/qemu/17124834` 的 0001（Windows，ModAVD/ModAVD#651）让 x86 WHPX 在缺少可选接口时仍能启动，必要时退回软件 APIC。
 
@@ -213,7 +219,21 @@ QEMU 用的 libslirp 只在需要打补丁时登记，放在 `next/libslirp/<目
 
 0003（Windows，ModAVD/ModAVD#718）在后台处理空闲页回收，不在 QEMU 主锁里逐段回收；回收完成后才归还队列描述符，已在处理的请求会在设备重置、迁移以及 WHPX 解除本批内存块映射前收尾；无关内存变更不等待。按每约 1 GiB 上报在默认模拟器日志汇总回收耗时以及非完成回调的主锁等待。改动的气球设备源文件及 `include/system/memory.h` 为 GPL-2.0-only，`system/physmem.c` 为 LGPL-2.1-or-later。
 
+0006–0014（Windows，ModAVD/ModAVD#821）是经典引擎修过、新引擎还没有的改动：
+- WHPX 时钟（0006–0008）：运行中同步寄存器时不再改写客体的 TSC；向客体报告不变 TSC（CPUID 0x80000007），虚拟化层支持但没给分区打开时替它打开。`ANDROID_EMU_WHPX_INVTSC=0` 不报告。日志里有一行 `WHPX: invariant TSC: …` 写明结果。
+- XSAVE（0009）：Windows 10 上不再关掉 XSAVE，客体能用 AVX。`ANDROID_EMU_WHPX_KEEP_XSAVE=0` 在 Windows 10 上恢复原来的做法。
+- 暂停（0010）：暂停虚拟机时客体的 TSC 和虚拟时钟一起停、一起走。
+- 网络轮询（0011）：主循环在 Windows 上用 `WSAPoll()` 查所有 slirp 套接字，不再只查前 64 个；被拒绝的连接能报上来。带单元测试 `main_loop_win32_test`。
+- 磁盘（0012、0013）：读失败时返回错误，不再当成读到全零；内存里相邻的片段合成一次调用，不超过 64 KiB 的零碎请求经过一个缓冲区一次写完。
+- 协程栈（0014）：1 MiB 的协程栈用到多少提交多少，不再一开始就整块提交。
+
+这几份改的 `target/i386/whpx/whpx-all.c`、`include/system/whpx-internal.h` 和新增的 `google/tests/main_loop_win32_test.c` 是 GPL-2.0-or-later，`util/main-loop.c`、`block/file-win32.c`、`util/coroutine-windows.c` 是 MIT，另改没有文件头的 `BUILD.bazel`、`google/build/BUILD.common`。
+
 `next/gfxstream/17124834` 的 0003（Windows，ModAVD/ModAVD#754）只加诊断日志：开机时在默认模拟器日志里逐行记下宿主 Vulkan 显卡（名称、厂商和设备编号、驱动版本、Vulkan 版本、是否选中）；宿主拼合的图层组合变化时，记下各层和输出图像的格式、尺寸、tiling、用途和导入导出方式，同一组合每分钟只记一次，至少隔 1 秒，每分钟最多 120 行，超出的只计数。不改选卡、特性开关和建图像的方式。改的文件都是 Apache-2.0 文件头。
+
+0007（ModAVD/ModAVD#821）：交换链图像由宿主直接呈现时，不再给每张图像分配读回用的暂存缓冲；要读回的路径不变。0008（ModAVD/ModAVD#821、ModAVD/ModAVD#297）：客体进程在大块传输中途被杀时，读流的线程能看到退出请求并结束等待。以前后台清理线程会一直等它，之后关闭的应用不再释放资源，重启安卓或读快照时主循环也会卡住。两份都带单元测试，改的文件是 Apache-2.0 文件头。
+
+`next/libslirp/17124834`（ModAVD/ModAVD#821）：非阻塞连接失败时把结果告诉客体，不再等到超时（0001，Windows）；不能用原始 ICMP 时改走 UDP 的 ping 最多留 64 个、10 秒没回就关（0002）；客体发起的 TCP 连接空闲 3 秒后开始探测、每秒一次、5 次没回就断开（宿主转发进来的不动），`ANDROID_EMU_SLIRP_TCP_KEEPALIVE=空闲,间隔,次数` 可以改，`0` 关闭（0003，Windows）；客体的接收缓冲满时遇到连接错误不再去读，直接重置客体的连接，免得主循环空转、断掉的下载看起来像正常结束（0004）；0005 是 Windows 上的套接字测试 `winsocktest`。改的源文件是 BSD-3-Clause，`src/slirp.c` 是 MIT，`BUILD.bazel` 是 Apache-2.0。
 
 「回放后的树」一栏是本地分支头的提交编号，它不在公开服务器上；核对时比的是树：回放后的树（`git rev-parse HEAD^{tree}`）和这个提交的树相同。
 
@@ -230,6 +250,12 @@ git init qemu11 && cd qemu11
 git fetch --depth 1 https://android.googlesource.com/platform/external/qemu e5999e05bcf002fbb49efe65942849d55b71488a
 git checkout -b next FETCH_HEAD
 git am --keep-cr ../patches/next/qemu/17124834/*.patch
+
+cd ..
+git init libslirp && cd libslirp
+git fetch --depth 1 https://android.googlesource.com/trusty/external/qemu-libslirp aca0267c92fed933999178c601435759e69c027e
+git checkout -b next FETCH_HEAD
+git am --keep-cr ../patches/next/libslirp/17124834/*.patch
 ```
 
 ## Windows 0.55.0 独立窗口

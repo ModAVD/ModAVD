@@ -1,0 +1,95 @@
+From e9ba69b96d8b40ccf7142fbba0afbaa64c1a50b9 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:36:16 +0100
+Subject: [PATCH] coroutine-windows: commit coroutine stacks on demand
+
+The size that CreateFiber() takes is what the stack is committed with,
+not what it may grow to. CreateFiber(COROUTINE_STACK_SIZE) therefore
+commits the whole 1 MiB for every coroutine and leaves no room for a
+guard page. Coroutines are pooled: a thread keeps up to two batches of
+128, and each virtio-blk device raises the limit of the global pool by
+num-queues * queue-size / 2.
+
+Use CreateFiberEx() to reserve COROUTINE_STACK_SIZE + 64 KiB and commit
+64 KiB. The stack grows through its guard page like a thread stack. The
+extra 64 KiB of the reservation hold the guard page and the pages that
+Windows keeps back for stack overflow handling, so a coroutine can still
+use COROUTINE_STACK_SIZE bytes. One that runs past its stack now gets
+STATUS_STACK_OVERFLOW instead of an access violation or a write below the
+allocation.
+
+CreateFiber() was not checked either. Report the error and abort, like
+the other backends do, instead of switching to a NULL fiber later.
+
+This saves commit charge. Physical memory hardly changes, as untouched
+pages never used any.
+
+Test: standalone program with the real coroutine code (clang-cl,
+near-Bazel flags): a new stack has 76 KiB committed including a 12 KiB
+guard (1024 KiB and no guard before), 300 waiting coroutines add 23 MiB
+of private commit (300 MiB before), recursion 1016 KiB deep and a 300 KiB
+frame work, SEH works, endless recursion exits with 0xC00000FD
+(0xC0000005 before).
+Test: test-coroutine, test-aio and test-aio-multithread from tests/unit.
+
+In the emulator (Windows 11 host with an AMD CPU, Android 37 guest with
+4 vCPUs) the 610 stacks of a booted instance commit 46 MiB; before, all
+616 of them were committed completely. The private memory of the process
+goes from about 5170 to 4620 MB.
+
+Refs ModAVD/ModAVD#821
+Refs ModAVD/ModAVD#254
+---
+ util/coroutine-windows.c | 25 +++++++++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/util/coroutine-windows.c b/util/coroutine-windows.c
+index 7db2e8f..0cab394 100644
+--- a/util/coroutine-windows.c
++++ b/util/coroutine-windows.c
+@@ -23,8 +23,10 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/error-report.h"
+ #include "qemu/coroutine_int.h"
+ #include "qemu/coroutine-tls.h"
++#include "qemu/units.h"
+ 
+ typedef struct
+ {
+@@ -69,13 +71,32 @@ static void CALLBACK coroutine_trampoline(void *co_)
+     }
+ }
+ 
++/*
++ * The size that CreateFiber() takes is what the stack is committed with, so
++ * CreateFiber(COROUTINE_STACK_SIZE) commits the whole stack up front, without a
++ * guard page, for every coroutine in the pool.  Reserve the address space and
++ * commit only the top of it instead.  The stack then grows through its guard
++ * page like a thread stack.
++ *
++ * The guard page and the pages that Windows holds back for stack overflow
++ * handling come out of the extra 64 KiB of the reservation, so a coroutine can
++ * still use COROUTINE_STACK_SIZE bytes.
++ */
++#define COROUTINE_STACK_COMMIT  (64 * KiB)
++#define COROUTINE_STACK_RESERVE (COROUTINE_STACK_SIZE + 64 * KiB)
++
+ Coroutine *qemu_coroutine_new(void)
+ {
+-    const size_t stack_size = COROUTINE_STACK_SIZE;
+     CoroutineWin32 *co;
+ 
+     co = g_malloc0(sizeof(*co));
+-    co->fiber = CreateFiber(stack_size, coroutine_trampoline, &co->base);
++    co->fiber = CreateFiberEx(COROUTINE_STACK_COMMIT, COROUTINE_STACK_RESERVE,
++                              0, coroutine_trampoline, &co->base);
++    if (!co->fiber) {
++        error_report("failed to create a coroutine fiber: %lu",
++                     GetLastError());
++        abort();
++    }
+     return &co->base;
+ }
+ 

@@ -1,0 +1,69 @@
+From 0cea54e18f4156a74e252db87090b9fdfa7e1147 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:30:28 +0100
+Subject: [PATCH] launcher: forward the WHPX and slirp switches to QEMU on
+ Windows
+
+QEMU gets only the variables on the allowlist of EnvPassthroughDevice, so
+the switches added to the WHPX accelerator and to libslirp could not be
+set from outside. Pass ANDROID_EMU_WHPX_INVTSC, ANDROID_EMU_WHPX_KEEP_XSAVE
+and ANDROID_EMU_SLIRP_TCP_KEEPALIVE on. As with the other switches, an
+unset or empty variable is not forwarded, so the defaults do not change.
+
+Test: env_passthrough_device_test, extended for this, passes with Bazel
+on Windows.
+
+Refs ModAVD/ModAVD#821
+---
+ .../launch_qemu/env_passthrough_device.cc     |  7 +++++++
+ .../env_passthrough_device_test.cc            | 19 +++++++++++++++++++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device.cc b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+index 3394d8e..202237d 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+@@ -65,6 +65,13 @@ constexpr std::string_view kAllowedEnvVars[] = {
+     "ANDROID_EMU_VK_HIDE_REBAR",
+     "ANDROID_EMU_ASG_AWAKE_SPIN_US",
+     "ANDROID_EMU_ASG_STATS",
++
++    // Switches of the WHPX accelerator, see target/i386/whpx/whpx-all.c in QEMU.
++    "ANDROID_EMU_WHPX_INVTSC",
++    "ANDROID_EMU_WHPX_KEEP_XSAVE",
++
++    // TCP keepalive of the guest's connections, see src/tcp_subr.c in libslirp.
++    "ANDROID_EMU_SLIRP_TCP_KEEPALIVE",
+ #endif
+ 
+     // Used by PulseAudio / PipeWire client libraries in QEMU's audio backend
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+index 0833bf6..e2e6e04 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+@@ -61,6 +61,25 @@ TEST(EnvPassthroughDeviceTest, PassesThroughAllowedVarsAndIgnoresDisallowedVars)
+                         Pair("HOME", "/home/user"), Pair("AEMU_UPLOAD_CONSENT", "never")));
+ }
+ 
++TEST(EnvPassthroughDeviceTest, ForwardsWindowsWhpxAndSlirpOptions) {
++    base::TestSystem sys("");
++    FakeEmulator emu;
++    EnvPassthroughDevice dev;
++    EXPECT_OK(dev.initialize(emu.config()));
++    sys.EnvSet("ANDROID_EMU_WHPX_INVTSC", "0");
++    sys.EnvSet("ANDROID_EMU_WHPX_KEEP_XSAVE", "0");
++    sys.EnvSet("ANDROID_EMU_SLIRP_TCP_KEEPALIVE", "10,2,7");
++    sys.EnvSet("ANDROID_EMU_WHPX_UNRELATED", "1");
++#ifdef _WIN32
++    EXPECT_THAT(dev.getQemuEnv(emu.config()),
++                UnorderedElementsAre(Pair("ANDROID_EMU_WHPX_INVTSC", "0"),
++                                     Pair("ANDROID_EMU_WHPX_KEEP_XSAVE", "0"),
++                                     Pair("ANDROID_EMU_SLIRP_TCP_KEEPALIVE", "10,2,7")));
++#else
++    EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
++#endif
++}
++
+ TEST(EnvPassthroughDeviceTest, WindowsVulkanOverlaySwitchesKeepTheirValues) {
+     base::TestSystem sys("");
+     sys.EnvSet("DISABLE_RTSS_LAYER", "1");

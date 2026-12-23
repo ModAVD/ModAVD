@@ -1,0 +1,97 @@
+From 9f25d15eece784a09fce32eef0dbb50253e63814 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:18:40 +0100
+Subject: [PATCH] slirp: do not read when the guest's buffer is full
+
+A socket that is only polled for writing also gets SLIRP_POLL_ERR, and
+slirp_pollfds_poll() calls soread() for it. If the guest does not read,
+so_snd can be exactly full at that time: sopreprbuf() then returns 0
+without setting the iovec, and the assert() after it is compiled out in
+the emulator's Windows build. recv() was called with an uninitialized
+pointer and length and failed with WSAEFAULT, which soread() takes for a
+normal end. The guest got a FIN instead of a RST, so a broken download
+looked complete, and because soread() returned -1 the sending side was
+never closed: the error was reported again at once, and the main loop
+spun on a full core until the guest closed the connection.
+
+Return 0 when there is no room. slirp_pollfds_poll() then goes on to
+sowrite(), which sees the error. Reset the guest's connection there, as
+soread() does for the same errors, instead of ending it with a FIN: the
+guest would still read what is in the buffer, and then a normal end.
+
+QEMU's Windows main loop reports SLIRP_POLL_ERR since it polls with
+WSAPoll(); it did not with select(). Hosts that use poll() can get there
+too.
+
+Test: winsocktest, extended in a later change: a connection is reset
+while the guest's buffer is full and data waits to be sent. The guest
+gets a RST at once; without this change it gets none.
+
+The spinning main loop was reproduced with QEMU's real main_loop_wait()
+and ordinary TCP traffic: about 200000 iterations per second before, 2
+to 3 with this change.
+
+Refs ModAVD/ModAVD#821
+---
+ src/socket.c | 30 ++++++++++++++++++++++++------
+ 1 file changed, 24 insertions(+), 6 deletions(-)
+
+diff --git a/src/socket.c b/src/socket.c
+index da7d0f3..504f24d 100644
+--- a/src/socket.c
++++ b/src/socket.c
+@@ -185,11 +185,14 @@ int soread(struct socket *so)
+     DEBUG_ARG("so = %p", so);
+ 
+     /*
+-     * No need to check if there's enough room to read.
+-     * soread wouldn't have been called if there weren't
++     * There is room to read when the socket was polled for reading. An error
++     * is also reported to a socket that was only polled for writing, and then
++     * the guest's buffer may be full: leave it to sowrite().
+      */
+     buf_len = sopreprbuf(so, iov, &n);
+-    assert(buf_len != 0);
++    if (buf_len == 0) {
++        return 0;
++    }
+ 
+     nn = recv(so->s, iov[0].iov_base, iov[0].iov_len, 0);
+     if (nn <= 0) {
+@@ -411,7 +414,7 @@ int sosendoob(struct socket *so)
+  */
+ int sowrite(struct socket *so)
+ {
+-    int n, nn;
++    int n, nn, err;
+     struct sbuf *sb = &so->so_rcv;
+     int len = sb->sb_cc;
+     struct iovec iov[2];
+@@ -496,10 +499,25 @@ int sowrite(struct socket *so)
+     return nn;
+ 
+ err_disconnected:
++    err = errno;
+     DEBUG_MISC(" --- sowrite disconnected, so->so_state = %x, errno = %d",
+-               so->so_state, errno);
++               so->so_state, err);
+     sofcantsendmore(so);
+-    tcp_sockclosed(sototcpcb(so));
++    if (so->so_snd.sb_cc == so->so_snd.sb_datalen &&
++        (err == ECONNRESET || err == ECONNABORTED ||
++#ifdef _WIN32
++         err == ETIMEDOUT || err == ENETRESET ||
++#endif
++         err == EPIPE)) {
++        /*
++         * soread() resets the guest's connection for these errors, but it
++         * cannot run while the guest's buffer is full. A FIN would make what
++         * the guest still reads from it look complete.
++         */
++        tcp_drop(sototcpcb(so), err);
++    } else {
++        tcp_sockclosed(sototcpcb(so));
++    }
+     return -1;
+ }
+ 

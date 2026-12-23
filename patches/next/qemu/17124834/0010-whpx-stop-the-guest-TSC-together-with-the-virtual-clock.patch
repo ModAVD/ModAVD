@@ -1,0 +1,160 @@
+From 60db1ab583bac05d2f5445d699ebe512651e5510 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:20:15 +0100
+Subject: [PATCH] whpx: stop the guest TSC together with the virtual clock
+
+The guest TSC is the partition's time, which runs on while QEMU has the
+VM stopped. The virtual clock, and with it the HPET, stands still. The
+Next engine can pause a VM from the console (avd pause, avd stop) and
+over gRPC (setVmState). After that a Linux guest sees the TSC ahead of
+the HPET by the length of the pause, its clocksource watchdog drops the
+TSC, and every clock read exits to QEMU until the guest is rebooted. On
+WHPX the guest is not booted with tsc=reliable, so the watchdog runs.
+
+Suspend the partition's time when the VM stops and resume it when it
+starts. do_vm_stop() stops the virtual clock before it waits for the
+vCPUs, so the TSC still gains that time, and it cannot be set back. Note
+the lead and hold the TSC on start until the virtual clock has caught
+up, at most one second. Run as a prepare callback, ahead of the GPU,
+which may need long to stop. Forget the lead when reset or loadvm sets
+the TSC. This is the classic engine's handling, folded into one change.
+
+Guest time stands still during a pause and is not made up afterwards.
+Windows builds without WHvSuspendPartitionTime behave as before.
+
+Test: standalone two-vCPU harness around whpx-all.c on Windows 11 with
+      an AMD CPU, stop and start in the order of do_vm_stop() and
+      vm_prepare_start(). After a 500 ms stop with the vCPUs 3 ms late
+      the guest TSC had moved 509 ms against the virtual clock before
+      and about 0.02 ms now, and never went back.
+
+In the emulator, built with Bazel (Windows 11 host with an AMD CPU,
+Android 37 guest with 4 vCPUs), a console pause of 20 s moves the
+guest's uptime by 0.5 s (20.7 s before). Afterwards guest and host
+clocks run at the same rate and the clock source is still tsc. Not run:
+a Windows 10 host.
+
+Refs ModAVD/ModAVD#821
+---
+ include/system/whpx-internal.h |  1 +
+ target/i386/whpx/whpx-all.c    | 67 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 68 insertions(+)
+
+diff --git a/include/system/whpx-internal.h b/include/system/whpx-internal.h
+index 93f46c2..a7c3d47 100644
+--- a/include/system/whpx-internal.h
++++ b/include/system/whpx-internal.h
+@@ -87,6 +87,7 @@ void whpx_apic_get(APICCommonState *s);
+  */
+ #define LIST_WINHVPLATFORM_FUNCTIONS_SUPPLEMENTAL(X) \
+   X(HRESULT, WHvSuspendPartitionTime, (WHV_PARTITION_HANDLE Partition)) \
++  X(HRESULT, WHvResumePartitionTime, (WHV_PARTITION_HANDLE Partition)) \
+   X(HRESULT, WHvRequestInterrupt, (WHV_PARTITION_HANDLE Partition, \
+         WHV_INTERRUPT_CONTROL* Interrupt, UINT32 InterruptControlSize)) \
+   X(HRESULT, WHvGetVirtualProcessorInterruptControllerState2, \
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index 555c216..e1e0192 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -30,6 +30,8 @@
+ #include "qemu/error-report.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/queue.h"
++#include "qemu/timer.h"
++#include "system/cpu-timers.h"
+ #include "system/cpus.h"
+ #include "system/runstate.h"
+ #include "system/whpx.h"
+@@ -322,6 +324,11 @@ void whpx_vcpu_kick_out_of_hlt(CPUState *cpu) {
+     }
+ }
+ 
++/* The TSC and the virtual clock across a VM stop, see whpx_vm_state_change(). */
++static int64_t whpx_vclock_offset;  /* cpu_get_clock() - get_clock() while running */
++static int64_t whpx_vclock_stopped; /* cpu_get_clock() while stopped */
++static int64_t whpx_tsc_lead;       /* ns the TSC ran on alone at the stop */
++
+ static int whpx_get_tsc(CPUState* cpu) {
+     CPUX86State* env = cpu_env(cpu);
+     WHV_REGISTER_NAME tsc_reg = WHvX64RegisterTsc;
+@@ -358,6 +365,9 @@ static void whpx_set_tsc(CPUState* cpu) {
+         }
+     }
+ 
++    /* From here on the TSC has nothing to do with the clock of the last stop. */
++    whpx_tsc_lead = 0;
++
+     tsc_val.Reg64 = env->tsc;
+     hr = whp_dispatch.WHvSetVirtualProcessorRegisters(whpx_global.partition, cpu->cpu_index,
+                                                       &tsc_reg, 1, &tsc_val);
+@@ -1415,6 +1425,58 @@ static void whpx_cpu_update_state(void* opaque, bool running, RunState state) {
+     }
+ }
+ 
++/*
++ * The partition's time, which is the guest's TSC, runs on while the VM is
++ * stopped. QEMU_CLOCK_VIRTUAL, and with it the HPET, does not. After a pause
++ * (console "avd pause" and "avd stop", gRPC setVmState) or a savevm the guest
++ * would see the TSC ahead of the HPET by the length of the stop, its
++ * clocksource watchdog would drop the TSC, and every clock read would exit to
++ * QEMU until the guest is rebooted. So stop and start the two together.
++ *
++ * do_vm_stop() stops the virtual clock first and then waits for every vCPU to
++ * leave the hypervisor before it gets here; for that long the TSC runs on
++ * alone. It cannot be set back, as the guest has read it. vm_prepare_start()
++ * starts the virtual clock first as well, so leave the TSC stopped until the
++ * virtual clock has made up for that.
++ */
++static void whpx_vm_state_change(void* opaque, bool running, RunState state) {
++    int64_t now, until, left;
++    HRESULT hr;
++
++    if (!running) {
++        now = get_clock();
++        hr = whp_dispatch.WHvSuspendPartitionTime(whpx_global.partition);
++        if (FAILED(hr)) {
++            warn_report("WHPX: Failed to suspend partition time, hr=%08lx", hr);
++            return;
++        }
++        whpx_vclock_stopped = cpu_get_clock();
++        /* host time now, minus host time when the virtual clock stopped */
++        now -= whpx_vclock_stopped - whpx_vclock_offset;
++        whpx_tsc_lead = MIN(MAX(now, 0), NANOSECONDS_PER_SECOND);
++        return;
++    }
++
++    if (whpx_tsc_lead > 0) {
++        until = get_clock() + whpx_tsc_lead - (cpu_get_clock() - whpx_vclock_stopped);
++        while ((left = until - get_clock()) > 0) {
++            /* A sleep may take a timer tick (15.6 ms) longer, so spin at the end. */
++            if (left > 20 * SCALE_MS) {
++                g_usleep((left - 16 * SCALE_MS) / SCALE_US);
++            }
++        }
++        whpx_tsc_lead = 0;
++    }
++    /* Without this function the first vCPU that runs starts the time again. */
++    if (whp_dispatch.WHvResumePartitionTime) {
++        hr = whp_dispatch.WHvResumePartitionTime(whpx_global.partition);
++        if (FAILED(hr)) {
++            warn_report("WHPX: Failed to resume partition time, hr=%08lx", hr);
++        }
++    }
++    whpx_vclock_offset = cpu_get_clock() - get_clock();
++}
++
+ int whpx_init_vcpu(CPUState* cpu) {
+     HRESULT hr;
+     struct whpx_state* whpx = &whpx_global;
+@@ -2065,6 +2127,11 @@ static int whpx_accel_init(AccelState* as, MachineState* ms) {
+ 
+     whpx_memory_init();
+ 
++    if (whp_dispatch.WHvSuspendPartitionTime) {
++        /* A prepare callback runs ahead of all devices; stopping the GPU takes time. */
++        qemu_add_vm_change_state_handler_prio_full(NULL, whpx_vm_state_change, NULL, NULL, 0);
++    }
++
+     /* cpu_interrupt_handler = whpx_handle_interrupt; */
+ 
+     printf("Windows Hypervisor Platform accelerator is operational\n");

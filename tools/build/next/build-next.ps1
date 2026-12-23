@@ -76,6 +76,10 @@ $SeriesTests = @(
     '@goldfish//emulator/telnet:legacy_console_bridge_test'
     '@goldfish//emulator/plugin/grpc/input:v1_input_translator_test'
     '@goldfish//emulator/plugin/grpc/keyboard:qemu_keyboard_sink_unittests'
+    '@goldfish//emulator/launcher:session_end_shutdown_test'
+    '@goldfish//emulator/libs/windows:session_end_window_test'
+    '@qemu//:main_loop_win32_test'
+    '@libslirp//:winsocktest'
 )
 
 function Get-InputPath([string]$Path) {
