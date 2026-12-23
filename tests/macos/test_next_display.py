@@ -48,6 +48,31 @@ class NextDisplayTests(unittest.TestCase):
         cls.swiftc = ["xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "5",
                       "-target", "arm64-apple-macos13.0", "-module-cache-path", cache.name]
 
+    def build_peer(self, work, source, *extra):
+        executable = Path(work) / "peer"
+        subprocess.run([
+            "xcrun", "clang++", "-std=c++17", "-mmacosx-version-min=13",
+            "-Wall", "-Wextra", "-Werror", "-I", DISPLAY,
+            DISPLAY / "LocalEndpoint.cpp", DISPLAY / "WindowWire.cpp", *extra,
+            HERE / "testdata" / source, "-framework", "Security",
+            "-framework", "CoreFoundation", "-lbsm", "-o", executable,
+        ], check=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none",
+                        executable], check=True, stderr=subprocess.PIPE)
+        return executable
+
+    def test_local_control(self):
+        with tempfile.TemporaryDirectory() as work:
+            executable = self.build_peer(work, "NextDisplayControl.cpp")
+            subprocess.run([executable], check=True, timeout=15)
+
+    def test_standalone_session(self):
+        with tempfile.TemporaryDirectory() as work:
+            self.build_peer(work, "NextDisplayPeer.cpp", DISPLAY / "WindowListener.cpp")
+            shutil.copyfile(HERE / "testdata" / "NextDisplaySession.py", Path(work) / "session.py")
+            subprocess.run([sys.executable, "-B", "-I", "session.py"], cwd=work,
+                           check=True, timeout=45)
+
     def test_window_contract(self):
         with tempfile.TemporaryDirectory() as work:
             executable = Path(work) / "replay"

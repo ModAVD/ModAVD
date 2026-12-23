@@ -1,0 +1,36 @@
+# NextDisplay 本地会话协议 v1
+
+[回放](replay.json)和[摘要](manifest.json)固定画面与输入行为。本文单独定义同版本的控制连接。Manager 只负责本地控制，gRPC 客户端在 NextDisplay 内。
+
+## 进程和寻址
+
+Manager 在每个工作区的实例启动锁下取得已就绪的 N11 进程和本轮开机标识。它通过 NSWorkspace 创建新的应用实例，传入 `--listen --rendezvous <id>`，可选 `--peer-manifest <label>`。两者都是独立随机的 16 个小写十六进制字符。记录 Launch Services 返回的 PID 和内核进程创建时间（Unix 微秒）。
+
+两端从 `confstr(_CS_DARWIN_USER_TEMP_DIR)` 取得用户临时根，解析真实路径并核对前缀、属主与模式。端点为根下的 `mv.<id>/w`。规范化路径最多 102 个 UTF-8 字节，超出即报 `socket_path_too_long`。目录 0700，socket 0600。禁止传入路径、跟随链接、复用已有目录或替换别人的节点。窗口只移除仍属于它的 socket、输入锁及空目录。
+
+- 两端在每条连接上用 `LOCAL_PEERTOKEN` 核对有效 UID、登录 UID 和审计会话。将完整 audit token 交给 `SecCodeCopyGuestWithAttributes` 的 `kSecGuestAttributeAudit` 及 `SecCodeCheckValidity`。挑战后再次验证。Manager 还比对已登记的 PID 与创建时间。
+- 默认要求双方都由相同团队的 Developer ID Application 签名，角色标识分别为 `org.modavd.manager.cli` 和 `org.modavd.NextDisplay.lab`。
+- 本地 ad-hoc 联调必须显式指定清单标签。私有根下的 `mv.peer.<label>` 是当前用户所有、单硬链接、0600 的普通文件。两行依次为 Manager 和窗口本轮签名的 CDHash，每行 40 个小写十六进制字符并以 LF 结束，必须不同。只传标签。清单、摘要和凭据都不进入命令行或日志。所有实例停止后移除本轮清单。
+
+## 消息
+
+一个 Unix stream 连接只处理一条命令。每帧为 4 字节大端无符号长度和 1 至 65536 字节的 JSON 对象。只使用受限 ASCII 字符串和正整数，不使用嵌套、转义或重复字段。未知字段、版本错误或非法 FD 使连接失败。
+
+| 顺序 | 发送方 | 字段 |
+| --- | --- | --- |
+| 1 | Manager | `window_protocol=1`、`window_session_id`、`launch_id`、`boot_id`、`request_id`、`command`、`client_nonce` |
+| 2 | 窗口 | 完整回显第 1 帧并增加一次性 `nonce` 与 `state="Challenge"` |
+| 3 | Manager | 第 1 帧全部字段及收到的 `nonce`。仅首次 `Attach` 增加下面四个字段和一个 FD |
+| 4 | 窗口 | 第 1 帧全部字段、`nonce`、`state`，拒绝时另带 `error`。绝不回显交接内容 |
+
+会话 ID、请求 ID 和两个随机数均为 32 个小写十六进制字符。启动 ID 由 1 至 64 个字母、数字、下划线或连字符组成。开机 ID 为小写 UUID。每次重试都重新挑战。挑战、命令或会话三元组错配返回 `Rejected / stale_session`，不会改变现有授权。
+
+`Attach` 的附加字段为 `qemu_pid`、`qemu_created`（Unix 微秒）、`grpc_port`（127.0.0.1，1024 至 65535）及 `grpc_token`（1 至 8192 个可见 ASCII，排除引号、反斜杠和空格）。凭据只从验证过的本轮发现记录读取，在鉴权后用一次 `sendmsg` 发送，随后清零临时缓冲。该帧的长度前缀首字节必须随附一个 `SCM_RIGHTS` 只读 Unix socketpair 端点。接收端设置 `FD_CLOEXEC` 和 `SO_NOSIGPIPE`，拒绝可写端、其他类型、多余或缺少的 FD。
+
+## 授权与回收
+
+1. Manager 在每个根的 `avd/.mas_<i>.window` 私下记录会话、进程、请求及阶段 `pending`。窗口用 QEMU 的 PID 和创建时间加独占锁。确认实际 N11 版本、认证、首帧或待机帧以及心跳后，状态由 `Preparing` 变为 `Ready`。此时所有输入仍禁用。
+2. Manager 持久化 `granted` 后，用同一三元组及原请求 ID 发送 `Commit`。窗口此时才开放输入并显示，回复 `Active`。Manager 记录 `active` 并关闭自己的心跳副本。控制连接 EOF 和 CLI 退出都不撤权。
+3. 回执丢失时，对原进程发 `Status`。仍在准备则有界等待，`Ready` 可重试同一 `Commit`，`Active` 可恢复记录。绝不重发凭据或因回执丢失撤销授权。`Activate` 和 `Reveal` 恢复窗口，`Hide` 暂时隐藏。隐藏不取消授权。
+4. Manager 只向经核验的当前根私有 ADB 服务发 `host:transport-id:<id>`，选择成功后启动固定只读循环。每秒输出一次开机 ID 加 LF。独立转发器仅复制已选定的 shell v2 标准输出流，窗口拿不到 ADB 连接或写端。帧首字节为 1，接 4 字节小端长度和最多 37 字节的行片段。只有完整且匹配的开机 ID 刷新时钟。无首条心跳或连续 3 秒无有效心跳、EOF、错帧、开机 ID 改变或 QEMU 消失时立即禁止输入，关闭会话。失去身份证据后禁止补发释放事件。
+5. `Revoke`、`Detach` 和用户关闭窗口会阻止新输入。原目标仍可信时先释放按键和触点，再排空 RPC，关闭 gRPC 与心跳，清理端点。控制命令成功时回复 `Closed`。窗口不关机。Manager 的正常停机先尝试撤销匹配窗口，随后独立核验客体、同步、再次核验、发送 `emu kill` 并等待释放。

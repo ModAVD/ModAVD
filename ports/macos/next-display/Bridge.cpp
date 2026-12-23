@@ -96,13 +96,16 @@ class Client final {
             "127.0.0.1:" + std::to_string(c.port), grpc::InsecureChannelCredentials(), args));
     }
     ~Client() { wipe(header); }
-    int status(bool &booted) {
+    int status(bool &booted, bool pinned = false) {
         grpc::ClientContext x;
         setup(x, 4);
         Empty req;
         ec::EmulatorStatus resp;
         auto result = stub->getStatus(&x, req, &resp);
-        booted = result.ok() && resp.booted();
+        // N11 reports the release followed by a parenthesized build ID.
+        booted = result.ok() && resp.booted() &&
+                 (!pinned || (resp.variant() == ec::EmulatorStatus::QEMU &&
+                              resp.version() == "37.1.11 (37.1.11-17204250)"));
         return int(result.error_code());
     }
     int key(bool down, int k) {
@@ -209,6 +212,12 @@ struct Session {
     std::unique_ptr<grpc::ClientContext> stream;
     std::thread thread;
     bool enabled = false;
+    bool attached = false;
+    NDAuthorize gate = nullptr;
+    void *authority = nullptr;
+    bool allowed(bool release = false) const {
+        return !attached || (gate && gate(authority, release));
+    }
     Point panel{};
     int w = 0, h = 0, rot = -1;
     Session(int port, const string &secret, NDNotify cb, void *cookie)
@@ -371,7 +380,7 @@ struct Session {
     int start() {
         stop();
         bool booted = false;
-        int rc = ctrl.status(booted);
+        int rc = ctrl.status(booted, attached);
         if (rc || !booted) {
             std::lock_guard<std::mutex> g(lock);
             stats.state = 4;
@@ -446,6 +455,29 @@ extern "C" void *nd_open(int fd, NDNotify fn, void *opaque) {
     wipe(auth);
     return s;
 }
+extern "C" void *nd_open_attached(uint16_t port, const char *credential, NDNotify fn, void *opaque) {
+    if (port < 1024 || !fn || !credential || !*credential)
+        return nullptr;
+    size_t length = strnlen(credential, 8193);
+    if (length > 8192 || !std::all_of(credential, credential + length,
+                                      [](unsigned char c) { return c >= '!' && c <= '~'; }))
+        return nullptr;
+    std::string auth;
+    Session *s = nullptr;
+    try {
+        auth.assign(credential, length);
+        s = new Session(port, auth, fn, opaque);
+        s->attached = true;
+    } catch (...) {
+    }
+    wipe(auth);
+    return s;
+}
+extern "C" void nd_set_authorizer(void *c, NDAuthorize gate, void *authority) {
+    auto &s = *(Session *)c;
+    s.authority = authority;
+    s.gate = gate;
+}
 extern "C" int nd_start(void *c) { return c ? ((Session *)c)->start() : -1; }
 extern "C" int nd_verify_orientation(void *c, uint64_t epoch, uint64_t geometry) {
     return c && ((Session *)c)->verify_orientation(epoch, geometry) ? 1 : 0;
@@ -504,7 +536,7 @@ extern "C" int nd_touch(void *c, int32_t x, int32_t y, int32_t pressure, uint64_
     if (!c || x < 0 || x >= 2400 || y < 0 || y >= 2400 || pressure < 0 || pressure > 1024)
         return -1;
     auto &s = *(Session *)c;
-    if (!s.acceptsTouch({x, y}, pressure, epoch, geo))
+    if (!s.acceptsTouch({x, y}, pressure, epoch, geo) || !s.allowed(!pressure))
         return -2;
     return s.ctrl.touch({x, y}, pressure);
 }
@@ -517,13 +549,13 @@ extern "C" int nd_key(void *c, int32_t code, int32_t down, uint64_t epoch) {
         if (!s.enabled || epoch != s.stats.epoch || (down && s.stats.state != 2))
             return -2;
     }
-    return s.ctrl.key(down != 0, code);
+    return s.allowed(!down) ? s.ctrl.key(down != 0, code) : -2;
 }
 extern "C" int nd_commit(void *c, const char *utf8, uint64_t epoch) {
     if (!c || !utf8 || !*utf8 || strlen(utf8) > 1024)
         return -1;
     auto &s = *(Session *)c;
-    if (!s.safe(epoch))
+    if (!s.safe(epoch) || !s.allowed())
         return -2;
     string text(utf8);
     if (std::all_of(text.begin(), text.end(), [](unsigned char x) { return x >= 32 && x <= 126; })) {
@@ -536,6 +568,11 @@ extern "C" int nd_commit(void *c, const char *utf8, uint64_t epoch) {
     return 76;
 #else
     if (std::any_of(text.begin(), text.end(), [](unsigned char c) { return c < 32 || c == 127; })) {
+        wipe(text);
+        return 76;
+    }
+    // The clipboard experiment is exclusively for the old lab harness.
+    if (s.attached) {
         wipe(text);
         return 76;
     }

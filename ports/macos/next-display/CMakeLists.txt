@@ -76,7 +76,7 @@ add_custom_command(OUTPUT "${obj}"
           -import-objc-header "${src}/Bridge.h" -emit-object ${swift_files} -o "${obj}"
   DEPENDS ${swift_files} Bridge.h VERBATIM)
 set_source_files_properties("${obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
-add_executable(NextDisplay MACOSX_BUNDLE "${obj}" Bridge.cpp)
+add_executable(NextDisplay MACOSX_BUNDLE "${obj}" Bridge.cpp LocalEndpoint.cpp WindowWire.cpp WindowListener.cpp)
 if(ND_TESTING)
   target_compile_definitions(NextDisplay PRIVATE ND_TESTING)
 endif()
@@ -87,7 +87,7 @@ if(ND_EXPERIMENTAL_CLIPBOARD)
   target_compile_definitions(NextDisplay PRIVATE ND_EXPERIMENTAL_CLIPBOARD)
 endif()
 target_link_directories(NextDisplay PRIVATE "${sdk}/usr/lib/swift")
-target_link_libraries(NextDisplay PRIVATE controller "-framework Foundation" "-framework AppKit"
+target_link_libraries(NextDisplay PRIVATE controller bsm "-framework Foundation" "-framework AppKit"
   "-framework Metal" "-framework QuartzCore" "-framework CoreGraphics"
   "-framework CoreFoundation" "-framework Security")
 target_link_options(NextDisplay PRIVATE -Wl,-dead_strip)

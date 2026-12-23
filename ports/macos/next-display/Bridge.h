@@ -33,6 +33,11 @@ typedef struct {
 // only signals work, and its context must remain live until close returns.
 // Read a loopback port and credential from the parent pipe. The caller owns fd.
 void *nd_open(int fd, NDNotify callback, void *context);
+// Attached sessions start with input denied. Install a gate before publishing
+// the client to the UI. The gate also guards queued RPCs during revocation.
+void *nd_open_attached(uint16_t port, const char *credential, NDNotify callback, void *context);
+typedef int (*NDAuthorize)(void *, int release);
+void nd_set_authorizer(void *client, NDAuthorize gate, void *context);
 int nd_start(void *client);
 int nd_verify_orientation(void *client, uint64_t epoch, uint64_t geometry);
 void nd_stop(void *client);
@@ -48,6 +53,18 @@ int nd_commit(void *client, const char *utf8, uint64_t epoch);
 #ifdef ND_TESTING
 NDResources nd_resources(void);
 #endif
+// The listener owns its client until nd_listener_close. All UI calls are
+// serialized on main. Complete the normal input/control drain before close.
+typedef struct {
+    void *client;
+    int granted, reveal, hide, closing, paused;
+} NDListenerEvent;
+void *nd_listen(const char *id, const char *manifest, NDNotify callback, void *context,
+                const char **error);
+NDListenerEvent nd_listener_event(void *listener);
+void nd_listener_frame(void *listener, int ready);
+void nd_listener_stopping(void *listener);
+void nd_listener_close(void *listener);
 #ifdef __cplusplus
 }
 #endif
