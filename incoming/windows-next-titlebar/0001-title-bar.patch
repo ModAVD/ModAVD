@@ -1,7 +1,7 @@
-From bb6a249d6286faf05cf12c4b122c538167764679 Mon Sep 17 00:00:00 2001
+From 17accbdc2b0abb416824ddb31589c4ee5605a5d3 Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
-Date: Wed, 23 Dec 2026 19:03:10 +0100
-Subject: [PATCH] =?UTF-8?q?windows-next:=20=E9=87=8D=E5=81=9A=E6=A0=87?=
+Date: Wed, 23 Dec 2026 19:32:54 +0100
+Subject: [PATCH 1/3] =?UTF-8?q?windows-next:=20=E9=87=8D=E5=81=9A=E6=A0=87?=
  =?UTF-8?q?=E9=A2=98=E6=A0=8F=EF=BC=8C=E4=B8=8D=E5=B8=B8=E7=94=A8=E7=9A=84?=
  =?UTF-8?q?=E6=93=8D=E4=BD=9C=E6=94=B6=E8=BF=9B=E4=B8=89=E7=82=B9=E8=8F=9C?=
  =?UTF-8?q?=E5=8D=95?=
@@ -16,6 +16,8 @@ Content-Transfer-Encoding: 8bit
   截图和帧率显示在菜单里，急停仍在栏上。
 - 标签等宽、一直画到栏底，按住能拖动窗口。竖屏窗口只有一个标签，点开
   选择或关闭应用。
+- 弹层始终留在屏幕里：下面放不下就放上面，都放不下时贴着屏幕边，比屏幕还高
+  才滚动。
 - 旋转时三点按钮转圈，没转过来会提示。保存方向在后台做，不再挡住下一次
   点击。
 - 音量条打开就能拖。弹层开着时，点别的按钮一次生效，点画面不会误触游戏，
@@ -33,8 +35,8 @@ Content-Transfer-Encoding: 8bit
  .../src/android/skin/qt/lean-volume.cpp       |  305 +----
  .../android/skin/qt/modavd-keymap-save.cpp    |    4 +-
  .../skin/qt/native-event-filter-factory.cpp   |   10 +-
- .../src/android/skin/qt/next-panel.cpp        |  611 +++++++++
- .../src/android/skin/qt/next-panel.h          |  197 +++
+ .../src/android/skin/qt/next-panel.cpp        |  672 ++++++++++
+ .../src/android/skin/qt/next-panel.h          |  204 +++
  .../src/android/skin/qt/next-title-bar.cpp    | 1131 +++++++++++++++++
  .../src/android/skin/qt/next-title-bar.h      |  153 +++
  .../src/android/skin/qt/next-volume.cpp       |  313 +++++
@@ -44,7 +46,7 @@ Content-Transfer-Encoding: 8bit
  .../modules/aemu-ui-window/CMakeLists.txt     |    3 +-
  .../include/android/next-title-bar-logic.h    |   97 ++
  .../src/android/next-title-bar-logic.cpp      |   78 ++
- 22 files changed, 3085 insertions(+), 417 deletions(-)
+ 22 files changed, 3153 insertions(+), 417 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
@@ -1335,10 +1337,10 @@ index b0b60700b6faefced24dc056d64cdf7fff095806..c45d7c648c8dcec19b397b20639a75da
                      return true;
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..1e6f88a6c1d374a8bbc7159865f05e0c2d665032
+index 0000000000000000000000000000000000000000..f316447e251fbbc1b1802d31476fccd15bc41083
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
-@@ -0,0 +1,611 @@
+@@ -0,0 +1,672 @@
 +// Copyright 2026 qiyinxi
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -1385,6 +1387,7 @@ index 0000000000000000000000000000000000000000..1e6f88a6c1d374a8bbc7159865f05e0c
 +constexpr int kCrossInset = 6;
 +constexpr int kPanelRadius = 12;
 +constexpr int kPanelPadding = 6;
++constexpr int kScrollBar = 8;
 +// Room around the panel for its shadow, and between it and the title bar.
 +constexpr int kShadow = 20;
 +constexpr int kGap = 4;
@@ -1696,6 +1699,20 @@ index 0000000000000000000000000000000000000000..1e6f88a6c1d374a8bbc7159865f05e0c
 +                                                      right - left));
 +}
 +
++namespace {
++
++// What a panel holds. The arrow keys go on to the panel, which moves between
++// the rows with them.
++class Rows final : public QScrollArea {
++public:
++    using QScrollArea::QScrollArea;
++
++protected:
++    void keyPressEvent(QKeyEvent* event) override { event->ignore(); }
++};
++
++}  // namespace
++
 +Panel::Panel(QWidget* titleBar, bool dark)
 +    : QFrame(titleBar, Qt::Popup | Qt::FramelessWindowHint |
 +                               Qt::NoDropShadowWindowHint),
@@ -1705,10 +1722,33 @@ index 0000000000000000000000000000000000000000..1e6f88a6c1d374a8bbc7159865f05e0c
 +    setAttribute(Qt::WA_TranslucentBackground);
 +    // The press that closes it is passed on by pressedElsewhere, not by Qt.
 +    setAttribute(Qt::WA_NoMouseReplay);
-+    mContent = new QVBoxLayout(this);
++    auto* outer = new QVBoxLayout(this);
 +    constexpr int around = kShadow + kPanelPadding;
-+    mContent->setContentsMargins(around, around, around, around);
++    outer->setContentsMargins(around, around, around, around);
++    mScroll = new Rows(this);
++    mScroll->setFrameShape(QFrame::NoFrame);
++    mScroll->setWidgetResizable(true);
++    mScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
++    mScroll->setFocusPolicy(Qt::NoFocus);
++    // One row is lower than Qt's smallest scroll area.
++    mScroll->setMinimumSize(1, 1);
++    mScroll->setStyleSheet(
++            QStringLiteral(
++                    "QScrollArea { background: transparent; }"
++                    "QScrollBar:vertical { background: transparent; width: %2px; margin: 0; }"
++                    "QScrollBar::handle:vertical { background: %1; border-radius: 2px;"
++                    " min-height: 24px; margin: 0 1px 0 3px; }"
++                    "QScrollBar::add-line, QScrollBar::sub-line { height: 0; }"
++                    "QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }")
++                    .arg(look(dark).line.name())
++                    .arg(kScrollBar));
++    auto* body = new QWidget;
++    mContent = new QVBoxLayout(body);
++    mContent->setContentsMargins(0, 0, 0, 0);
 +    mContent->setSpacing(0);
++    mScroll->setWidget(body);
++    body->setAutoFillBackground(false);
++    outer->addWidget(mScroll);
 +}
 +
 +void Panel::clear() {
@@ -1764,6 +1804,15 @@ index 0000000000000000000000000000000000000000..1e6f88a6c1d374a8bbc7159865f05e0c
 +    mShift = shift;
 +    refit();
 +    show();
++    for (Row* row : rows()) {
++        if (row->chosen()) {
++            reveal(row);
++        }
++    }
++}
++
++void Panel::reveal(Row* row) {
++    mScroll->ensureWidgetVisible(row, 0, 0);
 +}
 +
 +void Panel::refit() {
@@ -1781,12 +1830,28 @@ index 0000000000000000000000000000000000000000..1e6f88a6c1d374a8bbc7159865f05e0c
 +    }
 +    mContent->invalidate();
 +    mContent->activate();
-+    const QSize wanted = mContent->sizeHint();
-+    resize(std::max(wanted.width(), mWidth + 2 * kShadow), wanted.height());
-+
++    constexpr int around = 2 * (kShadow + kPanelPadding);
++    const QSize wanted = mContent->sizeHint() + QSize(around, around);
 +    const QRect bar(mTitleBar->mapToGlobal(QPoint()), mTitleBar->size());
++    const QScreen* screen = mTitleBar->screen();
++    int width = std::max(wanted.width() - 2 * kShadow, mWidth);
++    int height = wanted.height() - 2 * kShadow;
++    int top = bar.bottom() + 1 + kGap;
++    if (screen) {
++        const QRect area = screen->availableGeometry();
++        if (top + height > area.bottom() + 1) {
++            const int above = bar.top() - kGap - height;
++            // Neither below nor above: over the title bar, as high as the
++            // screen at most.
++            if (height > area.height()) {
++                height = area.height();
++                width += kScrollBar;
++            }
++            top = above >= area.top() ? above : area.bottom() + 1 - height;
++        }
++    }
++
 +    const QPoint at = mAnchor->mapToGlobal(QPoint());
-+    const int width = sheet().width();
 +    int left = mEdge == Qt::LeftEdge ? at.x() + mShift
 +                                     : at.x() + mAnchor->width() + mShift - width;
 +    // Inside the window, and on the screen when that hangs over its edge.
@@ -1799,15 +1864,12 @@ index 0000000000000000000000000000000000000000..1e6f88a6c1d374a8bbc7159865f05e0c
 +    }
 +    keep(bar.left() + android::next_title_bar::kMargin,
 +         bar.right() + 1 - android::next_title_bar::kMargin);
-+    int top = bar.bottom() + 1 + kGap;
-+    if (const QScreen* screen = mTitleBar->screen()) {
-+        const QRect area = screen->availableGeometry();
-+        keep(area.left(), area.right() + 1);
-+        if (top + sheet().height() > area.bottom() + 1) {
-+            top = bar.top() - kGap - sheet().height();
-+        }
++    if (screen) {
++        keep(screen->availableGeometry().left(),
++             screen->availableGeometry().right() + 1);
 +    }
-+    move(left - kShadow, top - kShadow);
++    setGeometry(left - kShadow, top - kShadow, width + 2 * kShadow,
++                height + 2 * kShadow);
 +}
 +
 +void Panel::setCurrent(Row* row) {
@@ -1843,6 +1905,7 @@ index 0000000000000000000000000000000000000000..1e6f88a6c1d374a8bbc7159865f05e0c
 +    const qsizetype next = at < 0 ? (by > 0 ? 0 : rows.size() - 1)
 +                                  : (at + by + rows.size()) % rows.size();
 +    setCurrent(rows[next]);
++    reveal(rows[next]);
 +    // Screen readers follow the focus.
 +    rows[next]->setFocus(Qt::TabFocusReason);
 +}
@@ -1952,10 +2015,10 @@ index 0000000000000000000000000000000000000000..1e6f88a6c1d374a8bbc7159865f05e0c
 +}  // namespace next_ui
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..03e323a3bed4013f145be0ca13f8fe278053668a
+index 0000000000000000000000000000000000000000..ab4831caa2223703396eb19de197fc6e1c0592d1
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,204 @@
 +// Copyright 2026 qiyinxi
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -1981,6 +2044,7 @@ index 0000000000000000000000000000000000000000..03e323a3bed4013f145be0ca13f8fe27
 +#include <QPointer>
 +#include <QPushButton>
 +#include <QRectF>
++#include <QScrollArea>
 +#include <QString>
 +
 +#include <functional>
@@ -2050,6 +2114,7 @@ index 0000000000000000000000000000000000000000..03e323a3bed4013f145be0ca13f8fe27
 +    void setTicked(bool ticked);
 +    // The row of the app that is in front.
 +    void setChosen(bool chosen);
++    bool chosen() const { return mChosen; }
 +    // Gives the row a cross with the accessible name |name|, which the Delete
 +    // key clicks as well.
 +    void setCross(const QString& name, std::function<void()> clicked);
@@ -2103,7 +2168,9 @@ index 0000000000000000000000000000000000000000..03e323a3bed4013f145be0ca13f8fe27
 +    void addWidget(QWidget* widget);
 +
 +    // Opens under |anchor|, at least |width| wide, with its left or right edge
-+    // at the anchor's plus |shift|, but inside the title bar's window.
++    // at the anchor's plus |shift|, but inside the title bar's window. It opens
++    // above the title bar, or over it, where there is no room below, and
++    // scrolls if the whole screen is not high enough.
 +    void openUnder(QWidget* anchor, int width, Qt::Edge edge, int shift = 0);
 +    // Takes on the size of a changed content.
 +    void refit();
@@ -2124,9 +2191,12 @@ index 0000000000000000000000000000000000000000..03e323a3bed4013f145be0ca13f8fe27
 +private:
 +    QRect sheet() const;
 +    void step(int by);
++    // Scrolls to |row|.
++    void reveal(Row* row);
 +
 +    QWidget* mTitleBar;
 +    const bool mDark;
++    QScrollArea* mScroll;
 +    QVBoxLayout* mContent;
 +    QPointer<QWidget> mAnchor;
 +    QPointer<QWidget> mArrowKeys;

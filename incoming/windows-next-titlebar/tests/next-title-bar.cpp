@@ -14,6 +14,8 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSet>
 #include <QTimer>
 
@@ -86,7 +88,7 @@ public:
         QList<LeanTitleBar::AppTab> tabs;
         for (int i = 0; i < count; ++i) {
             tabs.append({QStringLiteral("app%1").arg(i), name(i),
-                         tile(QColor::fromHsv(i * 45, 150, 160)), true});
+                         tile(QColor::fromHsv(i * 45 % 360, 150, 160)), true});
         }
         bar.setAppTabs(tabs, active, waiting);
         bar.setAppTabsEnabled(true);
@@ -477,6 +479,87 @@ TEST(NextTitleBar, TheStopButtonDoesNotFoldTheTabs) {
             Window::key(Qt::Key_Escape);
         }
     }
+}
+
+// The list of apps can be higher than the room below the title bar, above it, or
+// both. No row may end up where it cannot be seen.
+TEST(NextTitleBar, LongListsStayOnTheScreen) {
+    Window window({360, 640});
+    const QRect area = window.screen()->availableGeometry();
+    const auto open = [&](int y, int rows) {
+        window.move(area.left() + 40, y);
+        window.apps(rows - 1, "app0");
+        window.find("emu-1")->click();
+        Window::settle();
+    };
+    const auto sheet = [] {
+        return Window::panel()->geometry().adjusted(20, 20, -20, -20);
+    };
+    const auto onScreen = [](QWidget* row) {
+        const QRect at(row->mapToGlobal(QPoint()), row->size());
+        auto* view = Window::panel()->findChild<QScrollArea*>()->viewport();
+        return QRect(view->mapToGlobal(QPoint()), view->size()).contains(at);
+    };
+    const auto scrolls = [] {
+        return Window::panel()->findChild<QScrollArea*>()->verticalScrollBar()->maximum() > 0;
+    };
+    const auto bar = [&] {
+        return QRect(window.mapToGlobal(QPoint()), QSize(window.width(), nb::kHeight));
+    };
+    const auto close = [] {
+        Window::key(Qt::Key_Escape);
+        ASSERT_FALSE(Window::panel());
+    };
+
+    open(area.top(), 5);
+    EXPECT_GT(sheet().top(), bar().bottom());
+    EXPECT_FALSE(scrolls());
+    close();
+
+    open(area.bottom() - 60, 5);
+    EXPECT_LT(sheet().bottom(), bar().top());
+    EXPECT_GE(sheet().top(), area.top());
+    close();
+
+    // Three quarters of the screen, from its middle: neither below nor above.
+    open(area.center().y(), (area.height() * 3 / 4 - 12) / 36);
+    EXPECT_TRUE(area.contains(sheet())) << sheet().top() << " to " << sheet().bottom();
+    EXPECT_FALSE(scrolls());
+    for (auto* row : Window::panel()->rows()) {
+        EXPECT_TRUE(onScreen(row)) << row->accessibleName().toStdString();
+    }
+    close();
+
+    const int many = area.height() / 36 + 8;
+    open(area.center().y(), many);
+    EXPECT_TRUE(area.contains(sheet())) << sheet().top() << " to " << sheet().bottom();
+    EXPECT_TRUE(scrolls());
+    const auto rows = Window::panel()->rows();
+    ASSERT_EQ(rows.size(), many);
+    EXPECT_TRUE(onScreen(rows.first()));
+    EXPECT_FALSE(onScreen(rows.last()));
+    window.picture("long-list");
+    Window::key(Qt::Key_Up);
+    Window::key(Qt::Key_Up);
+    EXPECT_TRUE(onScreen(rows[many - 1]) || onScreen(rows[many - 2]));
+    // An app that closes meanwhile does not take the keyboard elsewhere.
+    window.apps(many - 2, "app0");
+    ASSERT_TRUE(Window::panel());
+    EXPECT_TRUE(onScreen(Window::panel()->current()));
+    Window::key(Qt::Key_Down);
+    EXPECT_TRUE(onScreen(Window::panel()->current()));
+    Window::panel()->current()->click();
+    Window::settle();
+    EXPECT_FALSE(Window::panel());
+    EXPECT_EQ(window.activated.size(), 1);
+
+    // It opens at the app in front.
+    window.activated.clear();
+    window.apps(many, QStringLiteral("app%1").arg(many - 1));
+    window.find("emu-1")->click();
+    Window::settle();
+    EXPECT_TRUE(onScreen(Window::panel()->rows().last()));
+    close();
 }
 
 TEST(NextTitleBar, OnlyTheLeftButtonClicksBesideAPanel) {
