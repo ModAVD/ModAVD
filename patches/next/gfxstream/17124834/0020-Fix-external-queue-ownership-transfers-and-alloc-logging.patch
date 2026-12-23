@@ -1,0 +1,475 @@
+From 3778ce18aa3ee4db440b4d683cd233bba433b474 Mon Sep 17 00:00:00 2001
+From: Sergiu Ferentz <sergiuferentz@google.com>
+Date: Tue, 8 Dec 2026 15:37:42 +0000
+Subject: [PATCH] Fix external queue ownership transfers and alloc logging
+
+Problem:
+Investigating emuperf_xr_next_win_intel and emuperf_xr_next_win_nvidia
+VK_ERROR_DEVICE_LOST and VRAM OOM failures showed VkEmulation read
+ColorBuffers owned by VK_QUEUE_FAMILY_EXTERNAL in
+readColorBufferToBytesLocked and readColorBufferPixelsScaledGpu without
+queue-family ownership barriers, left composed targets in
+mQueueFamilyIndex when DisplayVk had no bound surface, hardcoded
+mQueueFamilyIndex in prepareColorBufferForDisplay, and logged
+allocExternalMemory allocation/mapping failures only at GFXSTREAM_DEBUG.
+
+Solution:
+Add recordQueueFamilyTransferBarrier() to emit symmetric acquire/release
+queue-family barriers in readColorBufferToBytesLocked and
+readColorBufferPixelsScaledGpu, check DisplayVk::hasBoundSurface() in
+prepareColorBufferForComposition, propagate currentQueueFamilyIndex in
+prepareColorBufferForDisplay, elevate allocExternalMemory failure logs
+to GFXSTREAM_ERROR with size and memoryTypeIndex, and add unit tests for
+external readback, GPU scaled readback, and headless DisplayVk release.
+
+Bug: 594722045
+Test: ./prebuilts/bazel/linux-x86_64/bazel test @gfxstream//host/vulkan:vk_common_operations_tests
+Flag: EXEMPT BUGFIX
+Change-Id: I6e8c4905f689a8352525a9df9512372a1452b215
+
+[ModAVD backport: the changes are the same as upstream. The line of context
+"allocationAttempts.push_back(info->memory)" after a failed vkMapMemory()
+belongs to another upstream commit and is not taken.]
+(cherry picked from commit 10d7a17bbab261934fb779975a0f420fdd3eae7e)
+---
+ .../gfxstream/host/display_surface_user.h     |   7 +-
+ host/vulkan/vk_common_operations.cpp          |  76 +++++-
+ host/vulkan/vk_common_operations_tests.cpp    | 251 ++++++++++++++++++
+ 3 files changed, 327 insertions(+), 7 deletions(-)
+
+diff --git a/host/common/include/gfxstream/host/display_surface_user.h b/host/common/include/gfxstream/host/display_surface_user.h
+index 4a1a4fdc3..3d2bdc95c 100644
+--- a/host/common/include/gfxstream/host/display_surface_user.h
++++ b/host/common/include/gfxstream/host/display_surface_user.h
+@@ -32,6 +32,11 @@ class DisplaySurfaceUser {
+ 
+     void unbindFromSurface();
+ 
++    bool hasBoundSurface() const {
++        std::lock_guard<std::mutex> lock(mMutex);
++        return mBoundSurface != nullptr;
++    }
++
+   protected:
+     virtual void bindToSurfaceImpl(DisplaySurface* surface) = 0;
+ 
+@@ -42,7 +47,7 @@ class DisplaySurfaceUser {
+     const DisplaySurface* getBoundSurface() const { return mBoundSurface; }
+ 
+    protected:
+-    std::mutex mMutex;
++    mutable std::mutex mMutex;
+ 
+    private:
+     friend class DisplaySurface;
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index c49235646..6135a3f4f 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -86,6 +86,33 @@ constexpr size_t kPageSize = 1u << kPageBits;
+ 
+ static std::optional<std::string> sMemoryLogPath = std::nullopt;
+ 
++void recordQueueFamilyTransferBarrier(const VulkanDispatch* vk, VkCommandBuffer commandBuffer,
++                                      VkImage image, VkImageAspectFlags aspectMask,
++                                      VkImageLayout layout, uint32_t srcQueueFamilyIndex,
++                                      uint32_t dstQueueFamilyIndex) {
++    const VkImageMemoryBarrier barrier = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++        .pNext = nullptr,
++        .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++        .oldLayout = layout,
++        .newLayout = layout,
++        .srcQueueFamilyIndex = srcQueueFamilyIndex,
++        .dstQueueFamilyIndex = dstQueueFamilyIndex,
++        .image = image,
++        .subresourceRange = {
++            .aspectMask = aspectMask,
++            .baseMipLevel = 0,
++            .levelCount = 1,
++            .baseArrayLayer = 0,
++            .layerCount = 1,
++        },
++    };
++    vk->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
++                             &barrier);
++}
++
+ static bool readbackFromR8G8B8A8WithFormatChange(const uint8_t* srcRgba, GfxstreamFormat dstFormat, int width,
+                                  int height, void* outPixels) {
+     if (dstFormat == GfxstreamFormat::R8G8B8_UNORM) {
+@@ -2714,8 +2741,11 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
+         VkResult allocRes = vk->vkAllocateMemory(mDevice, &allocInfo, nullptr, &info->memory);
+ 
+         if (allocRes != VK_SUCCESS) {
+-            GFXSTREAM_DEBUG("allocExternalMemory: failed in vkAllocateMemory: %s",
+-                            string_VkResult(allocRes));
++            GFXSTREAM_ERROR(
++                "allocExternalMemory: failed in vkAllocateMemory: %s (%d), "
++                "allocationSize=%" PRIu64 ", memoryTypeIndex=%u",
++                string_VkResult(allocRes), static_cast<int>(allocRes),
++                static_cast<uint64_t>(allocInfo.allocationSize), allocInfo.memoryTypeIndex);
+             break;
+         }
+ 
+@@ -2725,8 +2755,11 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
+             VkResult mapRes =
+                 vk->vkMapMemory(mDevice, info->memory, 0, info->size, 0, &info->mappedPtr);
+             if (mapRes != VK_SUCCESS) {
+-                GFXSTREAM_DEBUG("allocExternalMemory: failed in vkMapMemory: %s",
+-                                string_VkResult(mapRes));
++                GFXSTREAM_ERROR(
++                    "allocExternalMemory: failed in vkMapMemory: %s (%d), "
++                    "allocationSize=%" PRIu64 ", memoryTypeIndex=%u",
++                    string_VkResult(mapRes), static_cast<int>(mapRes),
++                    static_cast<uint64_t>(allocInfo.allocationSize), allocInfo.memoryTypeIndex);
+                 break;
+             }
+         }
+@@ -3834,9 +3867,18 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
+ 
+     const VkImageLayout currentLayout = colorBufferInfo->currentLayout;
+     const VkImageLayout transferSrcLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    const uint32_t originalQueueFamilyIndex = colorBufferInfo->currentQueueFamilyIndex;
++    const bool needsQueueFamilyTransfer = originalQueueFamilyIndex != mQueueFamilyIndex &&
++                                          originalQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED;
+ 
+     const VkImageAspectFlags aspectMask =
+         getFormatAspects(colorBufferInfo->imageCreateInfoShallow.format);
++    if (needsQueueFamilyTransfer) {
++        recordQueueFamilyTransferBarrier(vk, mCommandBuffer, colorBufferInfo->image, aspectMask,
++                                         currentLayout, originalQueueFamilyIndex,
++                                         mQueueFamilyIndex);
++    }
++
+     const VkImageMemoryBarrier toTransferSrcImageBarrier = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .pNext = nullptr,
+@@ -3894,6 +3936,12 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
+         colorBufferInfo->currentLayout = transferSrcLayout;
+     }
+ 
++    if (needsQueueFamilyTransfer) {
++        recordQueueFamilyTransferBarrier(vk, mCommandBuffer, colorBufferInfo->image, aspectMask,
++                                         colorBufferInfo->currentLayout, mQueueFamilyIndex,
++                                         originalQueueFamilyIndex);
++    }
++
+     mDebugUtilsHelper.cmdEndDebugLabel(mCommandBuffer);
+ 
+     VK_CHECK(vk->vkEndCommandBuffer(mCommandBuffer));
+@@ -4405,9 +4453,19 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
+         sourceCbInfo->currentLayout = adjustImageLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+     }
+     const VkImageLayout origSourceLayout = sourceCbInfo->currentLayout;
++    const uint32_t origSourceQueueFamilyIndex = sourceCbInfo->currentQueueFamilyIndex;
++    const bool needsSourceQueueFamilyTransfer =
++        origSourceQueueFamilyIndex != mQueueFamilyIndex &&
++        origSourceQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED;
+     const VkImageAspectFlags sourceAspectMask =
+         getFormatAspects(sourceCbInfo->imageCreateInfoShallow.format);
+ 
++    if (needsSourceQueueFamilyTransfer) {
++        recordQueueFamilyTransferBarrier(mDvk, mCommandBuffer, sourceCbInfo->image,
++                                         sourceAspectMask, origSourceLayout,
++                                         origSourceQueueFamilyIndex, mQueueFamilyIndex);
++    }
++
+     if (origSourceLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+         const VkImageMemoryBarrier toShaderReadBarrier = {
+             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+@@ -4475,6 +4533,12 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
+                                    nullptr, 1, &toOrigLayoutBarrier);
+     }
+ 
++    if (needsSourceQueueFamilyTransfer) {
++        recordQueueFamilyTransferBarrier(mDvk, mCommandBuffer, sourceCbInfo->image,
++                                         sourceAspectMask, origSourceLayout, mQueueFamilyIndex,
++                                         origSourceQueueFamilyIndex);
++    }
++
+     // 3. Perform GPU-side readback from tempImage to staging buffer.
+     mDebugUtilsHelper.cmdBeginDebugLabel(mCommandBuffer, "readColorBufferPixelsScaledGpu_Readback");
+ 
+@@ -6016,7 +6080,7 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForCompos
+ #endif
+     compositorInfo->preBorrowLayout = colorBufferInfo->currentLayout;
+     compositorInfo->preBorrowQueueFamilyIndex = colorBufferInfo->currentQueueFamilyIndex;
+-    if (colorBufferIsTarget && mDisplayVk) {
++    if (colorBufferIsTarget && mDisplayVk && mDisplayVk->hasBoundSurface()) {
+         // Instruct the compositor to perform the layout transition after use so
+         // that it is ready to be blitted to the display.
+         compositorInfo->postBorrowQueueFamilyIndex = mQueueFamilyIndex;
+@@ -6063,7 +6127,7 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForDispla
+     compositorInfo->imageCreateInfoShallow = colorBufferInfo->imageCreateInfoShallow;
+     compositorInfo->imageFormat = colorBufferInfo->format;
+     compositorInfo->preBorrowLayout = colorBufferInfo->currentLayout;
+-    compositorInfo->preBorrowQueueFamilyIndex = mQueueFamilyIndex;
++    compositorInfo->preBorrowQueueFamilyIndex = colorBufferInfo->currentQueueFamilyIndex;
+ 
+     // Instruct the display to perform the queue transfer release after use so
+     // that the color buffer can be acquired by the guest.
+diff --git a/host/vulkan/vk_common_operations_tests.cpp b/host/vulkan/vk_common_operations_tests.cpp
+index 5cb8b405f..eaddf7a9f 100644
+--- a/host/vulkan/vk_common_operations_tests.cpp
++++ b/host/vulkan/vk_common_operations_tests.cpp
+@@ -492,6 +492,257 @@ TEST(VkEmulationDirectIcdDispatchTest, InstanceUpgradeFailureDoesNotDoubleDestro
+     EXPECT_EQ(sDestroyInstanceCalls, 1);
+ }
+ 
++struct BarrierRecordingDispatch {
++    static inline PFN_vkGetInstanceProcAddr sRealGetInstanceProcAddr = nullptr;
++    static inline PFN_vkGetDeviceProcAddr sRealGetDeviceProcAddr = nullptr;
++    static inline PFN_vkCmdPipelineBarrier sRealCmdPipelineBarrier = nullptr;
++    static inline bool sRecordBarriers = false;
++    static inline std::vector<VkImageMemoryBarrier> sRecordedBarriers;
++
++    static VulkanDispatch wrap(VulkanDispatch* fullVk) {
++        sRealGetInstanceProcAddr = fullVk->vkGetInstanceProcAddr;
++        sRealGetDeviceProcAddr = nullptr;
++        sRealCmdPipelineBarrier = nullptr;
++        sRecordBarriers = false;
++        sRecordedBarriers.clear();
++
++        VulkanDispatch wrappedVk = *fullVk;
++        wrappedVk.vkGetInstanceProcAddr = [](VkInstance instance,
++                                             const char* pName) -> PFN_vkVoidFunction {
++            PFN_vkVoidFunction fn = sRealGetInstanceProcAddr(instance, pName);
++            if (instance != VK_NULL_HANDLE && fn != nullptr &&
++                std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
++                sRealGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(fn);
++                return reinterpret_cast<PFN_vkVoidFunction>(
++                    +[](VkDevice device, const char* devProcName) -> PFN_vkVoidFunction {
++                        PFN_vkVoidFunction devFn = sRealGetDeviceProcAddr(device, devProcName);
++                        if (devFn != nullptr &&
++                            std::strcmp(devProcName, "vkCmdPipelineBarrier") == 0) {
++                            sRealCmdPipelineBarrier =
++                                reinterpret_cast<PFN_vkCmdPipelineBarrier>(devFn);
++                            return reinterpret_cast<PFN_vkVoidFunction>(
++                                +[](VkCommandBuffer cmdBuf, VkPipelineStageFlags srcStageMask,
++                                    VkPipelineStageFlags dstStageMask,
++                                    VkDependencyFlags dependencyFlags, uint32_t memoryBarrierCount,
++                                    const VkMemoryBarrier* pMemoryBarriers,
++                                    uint32_t bufferMemoryBarrierCount,
++                                    const VkBufferMemoryBarrier* pBufferMemoryBarriers,
++                                    uint32_t imageMemoryBarrierCount,
++                                    const VkImageMemoryBarrier* pImageMemoryBarriers) {
++                                    if (sRecordBarriers) {
++                                        for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i) {
++                                            sRecordedBarriers.push_back(pImageMemoryBarriers[i]);
++                                        }
++                                    }
++                                    sRealCmdPipelineBarrier(
++                                        cmdBuf, srcStageMask, dstStageMask, dependencyFlags,
++                                        memoryBarrierCount, pMemoryBarriers,
++                                        bufferMemoryBarrierCount, pBufferMemoryBarriers,
++                                        imageMemoryBarrierCount, pImageMemoryBarriers);
++                                });
++                        }
++                        return devFn;
++                    });
++            }
++            return fn;
++        };
++        return wrappedVk;
++    }
++};
++
++TEST(VkEmulationQueueOwnershipTest, ReadColorBufferToBytesPerformsExternalQueueOwnershipTransfer) {
++    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
++        << "Failed to configure graphics test environment";
++
++    VulkanDispatch* fullVk =
++        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
++    ASSERT_NE(fullVk, nullptr);
++    VulkanDispatch wrappedVk = BarrierRecordingDispatch::wrap(fullVk);
++
++    gfxstream::host::FeatureSet features;
++    features.GlDirectMem.setEnabled(true);
++    std::unique_ptr<VkEmulation> vkEmu = VkEmulation::create(&wrappedVk, {}, features);
++    ASSERT_NE(vkEmu, nullptr);
++    VkDecoderGlobalState::initialize(vkEmu.get());
++    struct Guard {
++        std::unique_ptr<VkEmulation>& emu;
++        ~Guard() {
++            VkDecoderGlobalState::reset();
++            emu.reset();
++        }
++    } guard{vkEmu};
++
++    constexpr uint32_t kWidth = 8;
++    constexpr uint32_t kHeight = 8;
++    constexpr uint32_t kCbHandle = 5001;
++    ASSERT_TRUE(vkEmu->createVkColorBuffer(kWidth, kHeight, GfxstreamFormat::R8G8B8A8_UNORM,
++                                           kCbHandle, /*vulkanOnly=*/true,
++                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
++
++    std::vector<uint8_t> pattern(kWidth * kHeight * 4);
++    for (size_t i = 0; i < pattern.size(); ++i) {
++        pattern[i] = static_cast<uint8_t>((i * 13 + 7) & 0xff);
++    }
++    ASSERT_TRUE(vkEmu->updateColorBufferFromBytes(kCbHandle, pattern));
++
++    // When still owned by the host queue family, readback should not emit external transfers.
++    BarrierRecordingDispatch::sRecordedBarriers.clear();
++    BarrierRecordingDispatch::sRecordBarriers = true;
++    std::vector<uint8_t> readbackHostOwned;
++    ASSERT_TRUE(vkEmu->readColorBufferToBytes(kCbHandle, &readbackHostOwned));
++    BarrierRecordingDispatch::sRecordBarriers = false;
++    EXPECT_EQ(readbackHostOwned, pattern);
++    for (const auto& b : BarrierRecordingDispatch::sRecordedBarriers) {
++        EXPECT_NE(b.srcQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
++        EXPECT_NE(b.dstQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
++    }
++
++    // Release ColorBuffer to VK_QUEUE_FAMILY_EXTERNAL (as ANB/swapchain import does), then
++    // verify readColorBufferToBytes acquires from VK_QUEUE_FAMILY_EXTERNAL before copy and
++    // releases back to VK_QUEUE_FAMILY_EXTERNAL afterward.
++    vkEmu->releaseColorBufferForGuestUse(kCbHandle);
++
++    BarrierRecordingDispatch::sRecordedBarriers.clear();
++    BarrierRecordingDispatch::sRecordBarriers = true;
++    std::vector<uint8_t> readbackExternalOwned;
++    ASSERT_TRUE(vkEmu->readColorBufferToBytes(kCbHandle, &readbackExternalOwned));
++    BarrierRecordingDispatch::sRecordBarriers = false;
++    EXPECT_EQ(readbackExternalOwned, pattern);
++
++    ASSERT_GE(BarrierRecordingDispatch::sRecordedBarriers.size(), 4u);
++    const auto& acquireBarrier = BarrierRecordingDispatch::sRecordedBarriers.front();
++    const auto& releaseBarrier = BarrierRecordingDispatch::sRecordedBarriers.back();
++    EXPECT_EQ(acquireBarrier.srcQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
++    EXPECT_NE(acquireBarrier.dstQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
++    EXPECT_NE(acquireBarrier.dstQueueFamilyIndex, VK_QUEUE_FAMILY_IGNORED);
++    EXPECT_EQ(acquireBarrier.oldLayout, acquireBarrier.newLayout);
++
++    EXPECT_EQ(releaseBarrier.srcQueueFamilyIndex, acquireBarrier.dstQueueFamilyIndex);
++    EXPECT_EQ(releaseBarrier.dstQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
++    EXPECT_EQ(releaseBarrier.oldLayout, releaseBarrier.newLayout);
++
++    vkEmu->teardownVkColorBuffer(kCbHandle);
++}
++
++TEST(VkEmulationQueueOwnershipTest,
++     ReadColorBufferPixelsScaledGpuPerformsExternalQueueOwnershipTransfer) {
++    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
++        << "Failed to configure graphics test environment";
++
++    VulkanDispatch* fullVk =
++        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
++    ASSERT_NE(fullVk, nullptr);
++    VulkanDispatch wrappedVk = BarrierRecordingDispatch::wrap(fullVk);
++
++    gfxstream::host::FeatureSet features;
++    features.GlDirectMem.setEnabled(true);
++    std::unique_ptr<VkEmulation> vkEmu = VkEmulation::create(&wrappedVk, {}, features);
++    ASSERT_NE(vkEmu, nullptr);
++    vkEmu->initFeatures(VkEmulation::Features{.useVulkanComposition = true});
++    ASSERT_NE(vkEmu->getCompositor(), nullptr);
++    VkDecoderGlobalState::initialize(vkEmu.get());
++    struct Guard {
++        std::unique_ptr<VkEmulation>& emu;
++        ~Guard() {
++            VkDecoderGlobalState::reset();
++            emu.reset();
++        }
++    } guard{vkEmu};
++
++    constexpr uint32_t kSrcWidth = 8;
++    constexpr uint32_t kSrcHeight = 8;
++    constexpr int kDstWidth = 4;
++    constexpr int kDstHeight = 4;
++    constexpr uint32_t kCbHandle = 5003;
++    ASSERT_TRUE(vkEmu->createVkColorBuffer(kSrcWidth, kSrcHeight, GfxstreamFormat::R8G8B8A8_UNORM,
++                                           kCbHandle, /*vulkanOnly=*/true,
++                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
++
++    // Fill with a uniform RGBA color so GPU downscaling produces deterministic pixels.
++    std::vector<uint8_t> srcPixels(kSrcWidth * kSrcHeight * 4);
++    for (size_t i = 0; i < srcPixels.size(); i += 4) {
++        srcPixels[i + 0] = 0x20;
++        srcPixels[i + 1] = 0x60;
++        srcPixels[i + 2] = 0xa0;
++        srcPixels[i + 3] = 0xff;
++    }
++    ASSERT_TRUE(vkEmu->updateColorBufferFromBytes(kCbHandle, srcPixels));
++
++    const Rect dstRect = {{0, 0}, {kDstWidth, kDstHeight}};
++    std::vector<uint8_t> hostOwnedOut(kDstWidth * kDstHeight * 4, 0);
++    BarrierRecordingDispatch::sRecordedBarriers.clear();
++    BarrierRecordingDispatch::sRecordBarriers = true;
++    ASSERT_TRUE(vkEmu->readColorBufferPixelsScaled(
++        kCbHandle, kDstWidth, kDstHeight, GFXSTREAM_ROTATION_0, dstRect,
++        GfxstreamFormat::R8G8B8A8_UNORM, hostOwnedOut.data(), std::nullopt));
++    BarrierRecordingDispatch::sRecordBarriers = false;
++    for (const auto& b : BarrierRecordingDispatch::sRecordedBarriers) {
++        EXPECT_NE(b.srcQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
++        EXPECT_NE(b.dstQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
++    }
++
++    vkEmu->releaseColorBufferForGuestUse(kCbHandle);
++
++    std::vector<uint8_t> externalOwnedOut(kDstWidth * kDstHeight * 4, 0);
++    BarrierRecordingDispatch::sRecordedBarriers.clear();
++    BarrierRecordingDispatch::sRecordBarriers = true;
++    ASSERT_TRUE(vkEmu->readColorBufferPixelsScaled(
++        kCbHandle, kDstWidth, kDstHeight, GFXSTREAM_ROTATION_0, dstRect,
++        GfxstreamFormat::R8G8B8A8_UNORM, externalOwnedOut.data(), std::nullopt));
++    BarrierRecordingDispatch::sRecordBarriers = false;
++
++    EXPECT_EQ(externalOwnedOut, hostOwnedOut);
++    ASSERT_GE(externalOwnedOut.size(), 4u);
++    EXPECT_EQ(externalOwnedOut[0], 0x20);
++    EXPECT_EQ(externalOwnedOut[1], 0x60);
++    EXPECT_EQ(externalOwnedOut[2], 0xa0);
++    EXPECT_EQ(externalOwnedOut[3], 0xff);
++
++    ASSERT_GE(BarrierRecordingDispatch::sRecordedBarriers.size(), 2u);
++    const auto& acquireBarrier = BarrierRecordingDispatch::sRecordedBarriers.front();
++    const auto& releaseBarrier = BarrierRecordingDispatch::sRecordedBarriers.back();
++    EXPECT_EQ(acquireBarrier.srcQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
++    EXPECT_NE(acquireBarrier.dstQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
++    EXPECT_NE(acquireBarrier.dstQueueFamilyIndex, VK_QUEUE_FAMILY_IGNORED);
++    EXPECT_EQ(acquireBarrier.oldLayout, acquireBarrier.newLayout);
++
++    EXPECT_EQ(releaseBarrier.srcQueueFamilyIndex, acquireBarrier.dstQueueFamilyIndex);
++    EXPECT_EQ(releaseBarrier.dstQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
++    EXPECT_EQ(releaseBarrier.oldLayout, releaseBarrier.newLayout);
++    EXPECT_EQ(releaseBarrier.image, acquireBarrier.image);
++
++    vkEmu->teardownVkColorBuffer(kCbHandle);
++}
++
++TEST_F(VkEmulationBufferTransferTest, HeadlessDisplayVkReleasesComposedTargetToExternalQueue) {
++    mVkEmu->initFeatures(VkEmulation::Features{
++        .useVulkanComposition = true,
++        .useVulkanNativeSwapchain = true,
++    });
++    ASSERT_NE(mVkEmu->getDisplay(), nullptr);
++
++    constexpr uint32_t kCbHandle = 5002;
++    ASSERT_TRUE(mVkEmu->createVkColorBuffer(16, 16, GfxstreamFormat::R8G8B8A8_UNORM, kCbHandle,
++                                            /*vulkanOnly=*/true,
++                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
++
++    // With DisplayVk present but no bound surface (headless / useSubWindow=false), composing
++    // into a target must still release the image back to VK_QUEUE_FAMILY_EXTERNAL.
++    auto compInfo =
++        mVkEmu->prepareColorBufferForComposition(kCbHandle, /*colorBufferIsTarget=*/true);
++    ASSERT_NE(compInfo, nullptr);
++    EXPECT_EQ(compInfo->postBorrowQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
++
++    // prepareColorBufferForDisplay must report the image's actual tracked queue family
++    // (VK_QUEUE_FAMILY_EXTERNAL here) rather than hardcoding mQueueFamilyIndex.
++    auto displayInfo = mVkEmu->prepareColorBufferForDisplay(kCbHandle);
++    ASSERT_NE(displayInfo, nullptr);
++    EXPECT_EQ(displayInfo->preBorrowQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
++    EXPECT_EQ(displayInfo->postBorrowQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
++
++    mVkEmu->teardownVkColorBuffer(kCbHandle);
++}
++
+ }  // namespace
+ }  // namespace vk
+ }  // namespace host
