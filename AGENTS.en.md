@@ -43,6 +43,9 @@ AI tools working in this repository (Codex, Claude Code and others) read this fi
 
 - To shut down, run `adb -P <port> -s <device> shell sync` first and then `adb -P <port> -s <device> emu kill`. `emu kill` is the same as cutting the power: without the sync, files a game just wrote can end up as 0 bytes.
 - Use adb only on the private port in `mas-avd.json` in the ModAVD root folder (`scriptAdbServerPort`, default 20049); never touch the default 5037.
+- Windows Firewall matches rules by the full path to the executable. Always test with the `adb.exe` in one fixed location. Copying it to a new directory for each task triggers repeated network access prompts.
+  - In each temporary test root, set `sdkRoot` in `mas-avd.json` to the same compatible test SDK. When you copy an existing test root, leave out `platform-tools`. A junction does not help: the process still reports the path of the junction.
+  - When testing different adb versions, keep one fixed directory for each version. Keep instance data and private ports separate for each root, and do not change firewall rules to silence the prompts.
 - Use a newly created instance and a test account; do not run kill tests and the like on an instance where a main account is logged in.
 - Do not modify game files or bypass a game's protection; do not pull gacha or buy anything in a game.
 - Get evidence from the scene before you draw a conclusion (files damaged by a hard kill were once taken for a CDN that could not be reached; see [Investigating common problems](https://modavd.github.io/en/develop/troubleshooting) on the docs site). Compare performance over several alternating rounds; a single run does not count.
