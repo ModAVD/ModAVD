@@ -1,4 +1,4 @@
-From bf5ff3c91f577fc9e7b976471744d1f0357f0727 Mon Sep 17 00:00:00 2001
+From 3778ce18aa3ee4db440b4d683cd233bba433b474 Mon Sep 17 00:00:00 2001
 From: Sergiu Ferentz <sergiuferentz@google.com>
 Date: Tue, 8 Dec 2026 15:37:42 +0000
 Subject: [PATCH] Fix external queue ownership transfers and alloc logging
@@ -27,18 +27,15 @@ Test: ./prebuilts/bazel/linux-x86_64/bazel test @gfxstream//host/vulkan:vk_commo
 Flag: EXEMPT BUGFIX
 Change-Id: I6e8c4905f689a8352525a9df9512372a1452b215
 
-[ModAVD backport: two small differences. readColorBufferToBytesLocked() skips
-the acquire barrier for an image that is still in VK_IMAGE_LAYOUT_UNDEFINED:
-such an image has no contents to keep, and the layout is not allowed as the
-new layout of a barrier. The line of context
+[ModAVD backport: the changes are the same as upstream. The line of context
 "allocationAttempts.push_back(info->memory)" after a failed vkMapMemory()
 belongs to another upstream commit and is not taken.]
 (cherry picked from commit 10d7a17bbab261934fb779975a0f420fdd3eae7e)
 ---
  .../gfxstream/host/display_surface_user.h     |   7 +-
- host/vulkan/vk_common_operations.cpp          |  78 +++++-
+ host/vulkan/vk_common_operations.cpp          |  76 +++++-
  host/vulkan/vk_common_operations_tests.cpp    | 251 ++++++++++++++++++
- 3 files changed, 329 insertions(+), 7 deletions(-)
+ 3 files changed, 327 insertions(+), 7 deletions(-)
 
 diff --git a/host/common/include/gfxstream/host/display_surface_user.h b/host/common/include/gfxstream/host/display_surface_user.h
 index 4a1a4fdc3..3d2bdc95c 100644
@@ -66,7 +63,7 @@ index 4a1a4fdc3..3d2bdc95c 100644
     private:
      friend class DisplaySurface;
 diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
-index c49235646..4ae273361 100644
+index c49235646..6135a3f4f 100644
 --- a/host/vulkan/vk_common_operations.cpp
 +++ b/host/vulkan/vk_common_operations.cpp
 @@ -86,6 +86,33 @@ constexpr size_t kPageSize = 1u << kPageBits;
@@ -131,7 +128,7 @@ index c49235646..4ae273361 100644
                  break;
              }
          }
-@@ -3834,9 +3867,20 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
+@@ -3834,9 +3867,18 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
  
      const VkImageLayout currentLayout = colorBufferInfo->currentLayout;
      const VkImageLayout transferSrcLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -141,9 +138,7 @@ index c49235646..4ae273361 100644
  
      const VkImageAspectFlags aspectMask =
          getFormatAspects(colorBufferInfo->imageCreateInfoShallow.format);
-+    // An image in VK_IMAGE_LAYOUT_UNDEFINED has no contents to take over, and a barrier cannot
-+    // have that as its new layout.
-+    if (needsQueueFamilyTransfer && currentLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
++    if (needsQueueFamilyTransfer) {
 +        recordQueueFamilyTransferBarrier(vk, mCommandBuffer, colorBufferInfo->image, aspectMask,
 +                                         currentLayout, originalQueueFamilyIndex,
 +                                         mQueueFamilyIndex);
@@ -152,7 +147,7 @@ index c49235646..4ae273361 100644
      const VkImageMemoryBarrier toTransferSrcImageBarrier = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
          .pNext = nullptr,
-@@ -3894,6 +3938,12 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
+@@ -3894,6 +3936,12 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
          colorBufferInfo->currentLayout = transferSrcLayout;
      }
  
@@ -165,7 +160,7 @@ index c49235646..4ae273361 100644
      mDebugUtilsHelper.cmdEndDebugLabel(mCommandBuffer);
  
      VK_CHECK(vk->vkEndCommandBuffer(mCommandBuffer));
-@@ -4405,9 +4455,19 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
+@@ -4405,9 +4453,19 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
          sourceCbInfo->currentLayout = adjustImageLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
      }
      const VkImageLayout origSourceLayout = sourceCbInfo->currentLayout;
@@ -185,7 +180,7 @@ index c49235646..4ae273361 100644
      if (origSourceLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
          const VkImageMemoryBarrier toShaderReadBarrier = {
              .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-@@ -4475,6 +4535,12 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
+@@ -4475,6 +4533,12 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
                                     nullptr, 1, &toOrigLayoutBarrier);
      }
  
@@ -198,7 +193,7 @@ index c49235646..4ae273361 100644
      // 3. Perform GPU-side readback from tempImage to staging buffer.
      mDebugUtilsHelper.cmdBeginDebugLabel(mCommandBuffer, "readColorBufferPixelsScaledGpu_Readback");
  
-@@ -6016,7 +6082,7 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForCompos
+@@ -6016,7 +6080,7 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForCompos
  #endif
      compositorInfo->preBorrowLayout = colorBufferInfo->currentLayout;
      compositorInfo->preBorrowQueueFamilyIndex = colorBufferInfo->currentQueueFamilyIndex;
@@ -207,7 +202,7 @@ index c49235646..4ae273361 100644
          // Instruct the compositor to perform the layout transition after use so
          // that it is ready to be blitted to the display.
          compositorInfo->postBorrowQueueFamilyIndex = mQueueFamilyIndex;
-@@ -6063,7 +6129,7 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForDispla
+@@ -6063,7 +6127,7 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForDispla
      compositorInfo->imageCreateInfoShallow = colorBufferInfo->imageCreateInfoShallow;
      compositorInfo->imageFormat = colorBufferInfo->format;
      compositorInfo->preBorrowLayout = colorBufferInfo->currentLayout;
