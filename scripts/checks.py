@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 # Release notes from 0.32.1 on: a one-line machine-readable comment first, then the announcement that is
 # synced to MirrorChyan and shown by AUTO-MAS, then this separator, then GitHub-only details.
@@ -749,6 +750,18 @@ def can_skip_replay(root, pr_head):
     return all(p in docs or p.startswith(("docs/", "changelog.d/", "ports/macos/", "tests/macos/")) for p in paths)
 
 
+def fetch_base(repo, project, commit):
+    # Now and then android.googlesource.com answers a fetch with HTTP 500 or cuts it off: try three times in all.
+    for pause in (15, 45, 0):
+        try:
+            return git(repo, "fetch", "--no-tags", "--depth=1", "https://android.googlesource.com/" + project, commit)
+        except RuntimeError as e:
+            if not pause:
+                raise
+            print(f"Fetching {project} failed, next try in {pause} s: {e}", file=sys.stderr, flush=True)
+            time.sleep(pause)
+
+
 def replay(root, work):
     if work.exists():
         raise ValueError("Replay workspace already exists; choose a fresh directory")
@@ -780,7 +793,7 @@ def replay(root, work):
             git(repo, "config", "user.name", "qiyinxi")
             git(repo, "config", "user.email", "qiyinxi@foxmail.com")
             git(repo, "config", "gc.auto", "0")
-            git(repo, "fetch", "--no-tags", "--depth=1", "https://android.googlesource.com/" + s["upstream"], s["base"])
+            fetch_base(repo, s["upstream"], s["base"])
             git(repo, "checkout", "-q", "--detach", "FETCH_HEAD")
             bases[key] = repo
         patches = sorted((root / "patches" / directory).glob("*.patch"))

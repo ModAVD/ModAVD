@@ -74,6 +74,23 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(checks.git(self.source, "log", "-1", "--format=  %s", strip=False),
                          "  baseline\n")
 
+    def test_fetch_is_tried_three_times(self):
+        for failures, pauses in ((0, []), (2, [15, 45]), (3, [15, 45])):
+            with self.subTest(failures=failures):
+                answers = [RuntimeError("HTTP 500")] * failures + ["fetched"]
+                with patch.object(checks, "git", side_effect=answers) as git, patch.object(checks.time, "sleep") as sleep, \
+                        patch.object(checks.sys, "stderr"):
+                    if failures == 3:
+                        with self.assertRaisesRegex(RuntimeError, "HTTP 500"):
+                            checks.fetch_base(self.root, "platform/a", self.base)
+                    else:
+                        self.assertEqual(checks.fetch_base(self.root, "platform/a", self.base), "fetched")
+                self.assertEqual([c.args[0] for c in sleep.call_args_list], pauses)
+                self.assertEqual(git.call_count, len(pauses) + 1)
+                for call in git.call_args_list:
+                    self.assertEqual(call.args[1:], ("fetch", "--no-tags", "--depth=1",
+                                                     "https://android.googlesource.com/platform/a", self.base))
+
     def test_isolated_replay(self):
         series, rows, fetches = [], [], []
         for i, project in enumerate(("platform/a", "platform/a", "platform/b")):
