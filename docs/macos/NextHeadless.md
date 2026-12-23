@@ -9,7 +9,7 @@
 从 Core 仓库根运行。先把以下环境变量设为绝对路径。
 
 - `MANAGER` 指向配套的干净 Manager 检出，固定到核对过的提交。
-- `ARCHIVES` 保存[四份原始 ZIP](next-headless.json)，按 URL 末尾的文件名存放。普通 SDK 37.3.10 提供工具，N11 37.1.11 是实际启动的引擎，另有 platform-tools 37.0.1 和 Android 17 Google Play ARM64 r08。
+- `ARCHIVES` 保存[四份原始 ZIP](../../ports/macos/next-headless.json)，按 URL 末尾的文件名存放。普通 SDK 37.3.10 提供工具，N11 37.1.11 是实际启动的引擎，另有 platform-tools 37.0.1 和 Android 17 Google Play ARM64 r08。
 - `CATALOGS` 保存同批 N0a 的 `repository2-3.xml` 和 Play 的 `sys-img2-3.xml`，分别命名为 `sdk.xml` 和 `play.xml`。脚本固定两份文件的 SHA-256，拒绝换用新版目录。
 
 ~~~sh
@@ -59,4 +59,4 @@ next_test_manager stop 0
 
 逐项确认成功。省略引擎参数和显式 `--engine next` 都选择 Next。新建自动完成一次无头初始化、同步和关机。启动超时先查状态，再用同一根的 `start` 接管。停止结果应为 `synced=true` 和 `method=emu_kill`。证据不足时保留现场，不删锁、不强杀。实例已停止后可再次运行 `verify`。
 
-客体运行阶段可能访问外部服务。测试根关闭启动计数，启动器禁用指标及崩溃上报。手工检查只用本根 `mas-avd.json` 的 `scriptAdbServerPort` 和核实过的序列号，明确传 `-P` 和 `-s`，不使用 5037。两台私有服务可在实例停止后保留，清理目录前须确认没有活跃实例或客户端，且服务确实来自本根。详见[实机验收记录](../../docs/macos/ModAVD-macOS-Next-Checks.md#manager-headless)。
+客体运行阶段可能访问外部服务。测试根关闭启动计数，启动器禁用指标及崩溃上报。手工检查只用本根 `mas-avd.json` 的 `scriptAdbServerPort` 和核实过的序列号，明确传 `-P` 和 `-s`，不使用 5037。两台私有服务可在实例停止后保留，清理目录前须确认没有活跃实例或客户端，且服务确实来自本根。详见[实机验收记录](ModAVD-macOS-Next-Checks.md#manager-headless)。

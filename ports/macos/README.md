@@ -4,7 +4,7 @@
 
 打包完成后，按[发行指南](../../docs/macos/RELEASE.md)生成更新归档并验证离线更新。
 
-Apple Silicon 上的 Next 无头验证请使用[独立装配入口](NextHeadless.md)（[English](NextHeadless.en.md)）。这个入口只用经核对并明确接受许可的本机归档，测试包限本机使用，未接入发布流程。另见[路线图](../../docs/macos/ModAVD-macOS-Next-Roadmap.md)、[验收清单](../../docs/macos/ModAVD-macOS-Next-Checks.md)和[目录迁移表](../../docs/macos/ModAVD-macOS-Next-Layout.md)。
+Apple Silicon 上的 Next 无头验证请使用[独立装配入口](../../docs/macos/NextHeadless.md)（[English](../../docs/macos/NextHeadless.en.md)）。这个入口只用经核对并明确接受许可的本机归档，测试包限本机使用，未接入发布流程。另见[路线图](../../docs/macos/ModAVD-macOS-Next-Roadmap.md)、[验收清单](../../docs/macos/ModAVD-macOS-Next-Checks.md)和[目录迁移表](../../docs/macos/ModAVD-macOS-Next-Layout.md)。
 
 新增 macOS 设计、规划、验收清单或发行流程文档请放在 [`docs/macos/`](../../docs/macos/)，文件名不带日期，并从这里或相关文档添加相对链接。配套 README 和组件契约留在工具旁。
 

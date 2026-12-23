@@ -9,7 +9,7 @@ Use this entry point for isolated local N2/N3 tests. It requires Apple silicon, 
 Run from the Core repository root. Set the following variables to absolute paths.
 
 - `MANAGER` points to a clean, matching Manager checkout at a verified commit.
-- `ARCHIVES` contains the [four original ZIP files](next-headless.json) named after the last segment of each URL. The standard SDK 37.3.10 supplies tools. N11 37.1.11 runs the guest. The other two inputs are platform-tools 37.0.1 and the Android 17 Google Play ARM64 r08 image.
+- `ARCHIVES` contains the [four original ZIP files](../../ports/macos/next-headless.json) named after the last segment of each URL. The standard SDK 37.3.10 supplies tools. N11 37.1.11 runs the guest. The other two inputs are platform-tools 37.0.1 and the Android 17 Google Play ARM64 r08 image.
 - `CATALOGS` contains the matching N0a copies of `repository2-3.xml` and the Play `sys-img2-3.xml`, saved as `sdk.xml` and `play.xml`. Both catalog hashes are pinned. A newer catalog will fail verification.
 
 ~~~sh
@@ -59,4 +59,4 @@ next_test_manager stop 0
 
 Check every result. Creation selects Next both by default and with `--engine next`. It performs a headless initialization, syncs and stops. After a start timeout, check status and run `start` on the same root to adopt the boot. Expect `synced=true` and `method=emu_kill` on stop. Leave unresolved reservations and locks in place. Never force termination. Run `verify` again once the guest is offline.
 
-Guest operation can involve external services. The test root disables boot counting and the launcher disables metrics and crash reporting. For manual checks use the `scriptAdbServerPort` from this root's `mas-avd.json` and a verified serial. Pass `-P` and `-s` explicitly. Avoid port 5037. Both private services can outlive a guest. Confirm their ownership and check for active clients and guests before retiring the directory. See the [hardware test record](../../docs/macos/ModAVD-macOS-Next-Checks.md#manager-headless).
+Guest operation can involve external services. The test root disables boot counting and the launcher disables metrics and crash reporting. For manual checks use the `scriptAdbServerPort` from this root's `mas-avd.json` and a verified serial. Pass `-P` and `-s` explicitly. Avoid port 5037. Both private services can outlive a guest. Confirm their ownership and check for active clients and guests before retiring the directory. See the [hardware test record](ModAVD-macOS-Next-Checks.md#manager-headless).
