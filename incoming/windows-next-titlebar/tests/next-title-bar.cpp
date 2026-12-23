@@ -18,6 +18,7 @@
 #include <QScrollBar>
 #include <QSet>
 #include <QTimer>
+#include <QWheelEvent>
 
 #include <gtest/gtest.h>
 
@@ -539,9 +540,33 @@ TEST(NextTitleBar, LongListsStayOnTheScreen) {
     EXPECT_TRUE(onScreen(rows.first()));
     EXPECT_FALSE(onScreen(rows.last()));
     window.picture("long-list");
+
+    // The wheel moves the rows under the mouse, which stays on what it is over.
+    auto* view = Window::panel()->findChild<QScrollArea*>()->viewport();
+    const QPoint spot(30, 50);
+    const QPoint there = view->mapToGlobal(spot);
+    for (int i = 0; i < 4; ++i) {
+        QWheelEvent wheel(spot, there, {}, {0, -120}, Qt::NoButton, Qt::NoModifier,
+                          Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(view, &wheel);
+        Window::settle();
+    }
+    EXPECT_FALSE(onScreen(rows.first()));
+    ASSERT_TRUE(Window::panel()->current());
+    const auto* under = Window::panel()->current();
+    EXPECT_TRUE(QRect(under->mapToGlobal(QPoint()), under->size()).contains(there));
+    // A press between or beside the rows, but inside the panel, keeps it open.
+    QMouseEvent press(QEvent::MouseButtonPress, spot, there, Qt::LeftButton, Qt::LeftButton,
+                      Qt::NoModifier);
+    QCoreApplication::sendEvent(view, &press);
+    Window::settle();
+    ASSERT_TRUE(Window::panel());
+    close();
+    open(area.center().y(), many);
+    const auto again = Window::panel()->rows();
     Window::key(Qt::Key_Up);
     Window::key(Qt::Key_Up);
-    EXPECT_TRUE(onScreen(rows[many - 1]) || onScreen(rows[many - 2]));
+    EXPECT_TRUE(onScreen(again[many - 1]) || onScreen(again[many - 2]));
     // An app that closes meanwhile does not take the keyboard elsewhere.
     window.apps(many - 2, "app0");
     ASSERT_TRUE(Window::panel());
