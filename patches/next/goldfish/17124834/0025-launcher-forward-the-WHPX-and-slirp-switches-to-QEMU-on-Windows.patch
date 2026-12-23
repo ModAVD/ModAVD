@@ -1,4 +1,4 @@
-From 0cea54e18f4156a74e252db87090b9fdfa7e1147 Mon Sep 17 00:00:00 2001
+From 9ca72ac659b1ef71a7adc9432cf6494693c43d75 Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 12:30:28 +0100
 Subject: [PATCH] launcher: forward the WHPX and slirp switches to QEMU on
@@ -20,7 +20,7 @@ Refs ModAVD/ModAVD#821
  2 files changed, 26 insertions(+)
 
 diff --git a/emulator/launcher/launch_qemu/env_passthrough_device.cc b/emulator/launcher/launch_qemu/env_passthrough_device.cc
-index 3394d8e..202237d 100644
+index 41497d0..479b41e 100644
 --- a/emulator/launcher/launch_qemu/env_passthrough_device.cc
 +++ b/emulator/launcher/launch_qemu/env_passthrough_device.cc
 @@ -65,6 +65,13 @@ constexpr std::string_view kAllowedEnvVars[] = {
@@ -38,7 +38,7 @@ index 3394d8e..202237d 100644
  
      // Used by PulseAudio / PipeWire client libraries in QEMU's audio backend
 diff --git a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
-index 0833bf6..e2e6e04 100644
+index fc4892b..7c878b1 100644
 --- a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
 +++ b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
 @@ -61,6 +61,25 @@ TEST(EnvPassthroughDeviceTest, PassesThroughAllowedVarsAndIgnoresDisallowedVars)

@@ -1,4 +1,4 @@
-From 5a5d92dc40623106b6d09e0a71d62b901f03b0a6 Mon Sep 17 00:00:00 2001
+From a93ac0f7375041f12ea8889fc5b8ddd513f61177 Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 12:29:05 +0100
 Subject: [PATCH] avd: keep a vCPU timer alive for every queued run

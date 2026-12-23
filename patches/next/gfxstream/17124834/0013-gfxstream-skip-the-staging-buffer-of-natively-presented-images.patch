@@ -1,4 +1,4 @@
-From 887914fc3fd1594f3e41aaee68c8a05b53d1b20f Mon Sep 17 00:00:00 2001
+From b271d2b3438245706483f5622894ce1d6ddfdcfe Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 12:17:48 +0100
 Subject: [PATCH] gfxstream: skip the staging buffer of natively presented

@@ -1,4 +1,4 @@
-From 436dc634456b1f52c4828cf87806a2e01a330747 Mon Sep 17 00:00:00 2001
+From 26fb33f45d4445b9b66d93aa50ecdc4c64459eee Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 12:29:05 +0100
 Subject: [PATCH] crashreport: report a hanging thread instead of ending the

@@ -1,4 +1,4 @@
-From 03913c660828cfb641e12ebbeff537fc13b57e7b Mon Sep 17 00:00:00 2001
+From f5ceeb7bf1f140108432ffcac24f3af97f009bf7 Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 12:29:13 +0100
 Subject: [PATCH] launcher: sync and shut Android down when Windows ends the

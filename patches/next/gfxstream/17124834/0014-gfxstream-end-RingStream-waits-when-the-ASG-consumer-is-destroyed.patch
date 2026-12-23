@@ -1,4 +1,4 @@
-From 764bec17587ca6f037899ff10158da745eae7e80 Mon Sep 17 00:00:00 2001
+From 33de8790ac20b6a28db35bd9b5e171172a8ca411 Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 12:48:03 +0100
 Subject: [PATCH] gfxstream: end RingStream waits when the ASG consumer is
