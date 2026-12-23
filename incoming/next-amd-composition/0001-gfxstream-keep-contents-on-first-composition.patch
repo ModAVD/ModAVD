@@ -1,0 +1,49 @@
+From 0520891ecf9f95f3fe880946c737663adf681516 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:17:09 +0100
+Subject: [PATCH] gfxstream: keep a buffer's contents the first time the host
+ composes it
+
+With GuestVulkanOnly the host does not follow the layouts in the guest's command buffers, so a buffer that did not come through a Vulkan swapchain and that the host has not uploaded or read back is still recorded as VK_IMAGE_LAYOUT_UNDEFINED the first time it is composed. The compositor then issued a transition from UNDEFINED to SHADER_READ_ONLY_OPTIMAL, which allows the driver to discard the contents. On a Radeon 8060S the pixels the guest had drawn then came out as 8 x 8 blocks of noise, in the window and in the guest's own screenshots, until the guest drew them again. This looks like the driver resetting its compression metadata; that part is an inference.
+
+Treat an unknown layout as the default guest layout when the buffer is only read, as readColorBufferPixelsScaledGpu() already does. readColorBufferToBytesLocked() avoids UNDEFINED too, but assumes TRANSFER_SRC_OPTIMAL. The composition target is not affected.
+
+Refs ModAVD/ModAVD#754
+Refs ModAVD/ModAVD#814
+---
+ host/vulkan/vk_common_operations.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index c492356465a06aacc4672b15bc21317ea16868de..c8ebd8449c5587fee2504811dd8638d9f407c2d8 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -6014,6 +6014,14 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForCompos
+         ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT : 0;
+     compositorInfo->exportHandleType = memory.handleInfo ? memory.handleInfo->streamHandleType : 0;
+ #endif
++    // A source is read, so its contents must survive the transition. With GuestVulkanOnly the
++    // host does not follow the layouts in the guest's command buffers, and the first time a
++    // buffer is composed it can still be VK_IMAGE_LAYOUT_UNDEFINED here. A transition from that
++    // may discard the contents: on AMD the pixels the guest had drawn were read as garbage from
++    // then on, probably because the driver resets the compression metadata.
++    if (!colorBufferIsTarget && colorBufferInfo->currentLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
++        colorBufferInfo->currentLayout = adjustImageLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
++    }
+     compositorInfo->preBorrowLayout = colorBufferInfo->currentLayout;
+     compositorInfo->preBorrowQueueFamilyIndex = colorBufferInfo->currentQueueFamilyIndex;
+     if (colorBufferIsTarget && mDisplayVk) {
+@@ -6062,6 +6070,10 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForDispla
+     compositorInfo->imageView = colorBufferInfo->imageView;
+     compositorInfo->imageCreateInfoShallow = colorBufferInfo->imageCreateInfoShallow;
+     compositorInfo->imageFormat = colorBufferInfo->format;
++    // Only read, as in prepareColorBufferForComposition().
++    if (colorBufferInfo->currentLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
++        colorBufferInfo->currentLayout = adjustImageLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
++    }
+     compositorInfo->preBorrowLayout = colorBufferInfo->currentLayout;
+     compositorInfo->preBorrowQueueFamilyIndex = mQueueFamilyIndex;
+ 
+-- 
+2.56.1.windows.2
+
