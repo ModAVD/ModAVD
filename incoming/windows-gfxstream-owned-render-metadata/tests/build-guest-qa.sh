@@ -83,6 +83,24 @@ else:
 PYTARGET
 )"
 echo "Selected Android Vulkan output: $hal"
+# Soong represents unresolved module dependencies as failing Ninja commands.
+python3 - "$ninja" "$graph" "$hal" <<'PYDEPS'
+import subprocess, sys
+ninja, graph, target = sys.argv[1:]
+missing = set()
+with subprocess.Popen([ninja, "-f", graph, "-t", "commands", target],
+                      stdout=subprocess.PIPE, text=True) as proc:
+    for command in proc.stdout:
+        if "missing dependencies:" in command and "&& false" in command:
+            missing.add(command.rstrip())
+    if proc.wait():
+        sys.exit("Cannot enumerate Vulkan HAL dependencies")
+if missing:
+    print("Unresolved Vulkan HAL build modules:", file=sys.stderr)
+    for command in sorted(missing):
+        print(command, file=sys.stderr)
+    sys.exit(1)
+PYDEPS
 python3 "$tools/scripts/check_ninja_inputs.py" \
     --top "$root" --ninja "$ninja" --file "$graph" \
     --report "$root/out/guest-hal-missing-inputs.txt" "$hal"

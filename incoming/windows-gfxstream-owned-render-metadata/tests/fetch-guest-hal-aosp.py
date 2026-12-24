@@ -122,6 +122,17 @@ for path in (
     assert (top / path).is_file()
 print("Pinned AIDL security/drm/input/stats imports materialized.", flush=True)
 
+# The host Python launcher links SQLite and its ICU implementation.
+for project, commit in (
+    ("external/sqlite", "7961228217942c86f2b0bd2ae4115d00e157fc0b"),
+    ("external/icu", "00c713278f65a4db343c388f0c4f8501f70387b9"),
+):
+    one({
+        "path": project,
+        "url": "https://android.googlesource.com/platform/" + project,
+        "commit": commit,
+    }, clang, rust)
+
 # This product only asks Soong for the vendor Vulkan HAL; no emu_img_zip or system image.
 device = top / "device/modavd/guest_vulkan_qa"
 device.mkdir(parents=True, exist_ok=True)
