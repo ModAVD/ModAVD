@@ -1,0 +1,104 @@
+{
+  "version": "0.58.0",
+  "manager": "1.3.0",
+  "components": {
+    "bridge": "v1.0.0",
+    "community_flutter": "v0.55.0-flutterui.4",
+    "community_nuxtui": "v0.45.0-nuxtui.3",
+    "digitalis": "v1.0.2",
+    "extras": "v1.0.0",
+    "ime": "v1.1.0",
+    "installerx": "26.09",
+    "kernelsu": "v1.0.0",
+    "launcher": "v1.4.1",
+    "manager": "v1.3.0"
+  },
+  "issues": [
+    {
+      "issue": 754,
+      "prs": [
+        "ModAVD#831"
+      ],
+      "kind": "hold",
+      "note": "0.58.0 带了修复，已在测试的 AMD 显卡上确认；等反馈的用户用新版验证后再关。"
+    },
+    {
+      "issue": 766,
+      "prs": [
+        "ModAVD#768"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 814,
+      "prs": [
+        "ModAVD#831"
+      ],
+      "kind": "hold",
+      "note": "0.58.0 带了修复，已在测试的 AMD 显卡上确认；等反馈的用户用新版验证后再关。"
+    },
+    {
+      "issue": 827,
+      "prs": [
+        "ModAVD#842",
+        "ModAVDManager#614",
+        "ModAVDManager#617",
+        "ModAVDManager#618",
+        "ModAVDManager#620",
+        "ModAVDManager#622",
+        "ModAVDManager#623",
+        "ModAVDManager#624",
+        "ModAVDManager#625",
+        "ModAVDManager#626",
+        "ModAVDManager#627",
+        "ModAVDManager#628",
+        "ModAVDManager#629",
+        "ModAVDManager#630",
+        "ModAVDManager#631",
+        "ModAVDManager#632",
+        "ModAVDManager#633",
+        "ModAVDManager#634"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 832,
+      "prs": [
+        "ModAVD#833",
+        "ModAVD#844",
+        "ModAVD#845",
+        "ModAVDManager#619"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 834,
+      "prs": [
+        "ModAVDManager#621"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 837,
+      "prs": [
+        "ModAVD#840",
+        "ModAVD#843"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 838,
+      "prs": [
+        "ModAVD#841",
+        "ModAVD#845"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}
