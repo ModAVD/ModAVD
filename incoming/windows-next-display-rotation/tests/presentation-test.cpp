@@ -120,6 +120,9 @@ static void interaction() {
     v.after = 100;
     assert(!v.accepts(99));
     assert(v.accepts(100));
+    assert(v.needsNewClockSample(99));
+    assert(!v.needsNewClockSample(100));
+    assert(!v.needsNewClockSample(101));
     assert(!v.ready()); // no paint
     v.fresh = true;
     assert(v.hitArea(target, target, 2).isEmpty()); // half turn
@@ -128,6 +131,9 @@ static void interaction() {
     assert(v.ready());
     assert(!v.contains(target.topLeft()));
     assert(v.contains(target.center()));
+    assert(v.clipped(QPointF(-1, 900)) == v.content.bottomLeft());
+    assert(v.clipped(QPointF(1500, -1)) == v.content.topRight());
+    assert(v.clipped(QPointF(54.25, 46.5)) == QPointF(54.25, 46.5));
     v.display = 3;
     v.invalidate();
     v.display = 0;
@@ -147,10 +153,45 @@ static void interaction() {
     assert(!v.contains(target.center()));
 }
 
+static void contacts() {
+    using Phase = ModavdNativeContacts::Touch;
+    FishtankView v;
+    v.content = QRect(10, 10, 80, 40);
+    auto& c = v.unmapped;
+    const auto left = c.touch(1, 0, Phase::Down, {20, 22});
+    const auto right = c.touch(1, 1, Phase::Down, {80, 28});
+    const auto other = c.touch(2, 0, Phase::Down, {30, 31});
+    assert(left && right && other && left != right && left != other && right != other);
+    assert(!c.touch(1, 0, Phase::Down, {25, 25}));
+    assert(c.touch(1, 0, Phase::Move, v.clipped({-10, 40})) == left);
+    assert(c.touch(1, 1, Phase::Move, {66, 32}) == right);
+    assert(c.touch(1, 1, Phase::Up, v.clipped({120, 32})) == right);
+    assert(!c.touch(1, 1, Phase::Move, {66, 32}));
+    assert(c.pen(Phase::Down, true) && c.count() == 3);
+    int releases = 0;
+    c.cancelTouches(1, [&](int id, QPointF p) {
+        assert(id == *left && p == QPointF(10, 40));
+        ++releases;
+    });
+    assert(releases == 1 && c.count() == 2);
+    assert(!c.touch(1, 0, Phase::Up, {25, 30}));
+    assert(c.touch(2, 0, Phase::Move, {31, 31}) == other);
+    c.cancelTouches({}, [&](int id, QPointF p) {
+        assert(id == *other && p == QPointF(31, 31));
+        ++releases;
+    });
+    assert(c.pen(Phase::Up, false) && !c.pen(Phase::Up, false));
+    assert(!c.pen(Phase::Move, true));
+    assert(c.pen(Phase::Move, false));  // hover
+    assert(releases == 2 && c.count() == 0);
+    assert(!c.touch(2, 0, Phase::Move, {60, 40}));
+}
+
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     orientations();
     ownership();
     interaction();
-    std::puts("16 rotations, packed RGB, ownership, viewport and reconnect passed");
+    contacts();
+    std::puts("16 rotations, packed RGB, ownership, viewport, reconnect and native contacts passed");
 }
