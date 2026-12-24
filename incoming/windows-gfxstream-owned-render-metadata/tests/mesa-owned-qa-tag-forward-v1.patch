@@ -9,12 +9,15 @@ diff --git a/src/virtio/virtio-gpu/virtgpu_gfxstream_protocol.h b/src/virtio/vir
  
  // Address Space Graphics contexts
  #define GFXSTREAM_CONTEXT_CREATE                0x1001
-@@ -112,6 +113,9 @@
-     // The host decodes vkResetFencesAsyncGOOGLE, vkResetCommandPoolAsyncGOOGLE,
-     // vkResetDescriptorPoolAsyncGOOGLE, and vkResetEventAsyncGOOGLE (reply-less resets).
-     uint32_t hasAsyncResets;
-+    // Private, explicitly enabled owned-renderer QA metadata protocol.
-+    // Zero on older hosts; not a general debug-utils forwarding capability.
+@@ -108,6 +109,12 @@
+     uint32_t vulkanBatchedDescriptorSetUpdate;
+     uint32_t hasTraceAsyncCommand;
+     uint32_t hasSetMetadataCommand;
++    // Preserve the newer host's append-only capability layout. This older
++    // Android17 guest does not implement either of these intervening flags.
++    uint32_t reservedGuestCapabilities;
++    uint32_t reservedAsyncResets;
++    // Private owned QA protocol version, exact host byte offset 120.
 +    uint32_t modavdOwnedQaMetadataVersion;
  };
  
@@ -22,41 +25,35 @@ diff --git a/src/virtio/virtio-gpu/virtgpu_gfxstream_protocol.h b/src/virtio/vir
 diff --git a/src/gfxstream/guest/platform/drm/DrmVirtGpuDevice.cpp b/src/gfxstream/guest/platform/drm/DrmVirtGpuDevice.cpp
 --- a/src/gfxstream/guest/platform/drm/DrmVirtGpuDevice.cpp
 +++ b/src/gfxstream/guest/platform/drm/DrmVirtGpuDevice.cpp
-@@ -215,7 +215,12 @@
-         get_caps.cap_set_id = static_cast<uint32_t>(capset);
-         switch (capset) {
-             case kCapsetGfxStreamVulkan:
+@@ -213,7 +213,11 @@
+     get_caps.cap_set_id = static_cast<uint32_t>(capset);
+     switch (capset) {
+         case kCapsetGfxStreamVulkan:
 +#if DETECT_OS_ANDROID
-+                // Append-only V1 QA capset; old driver/host sizes still work.
-                 get_caps.size = sizeof(struct vulkanCapset);
+             get_caps.size = sizeof(struct vulkanCapset);
 +#else
-+                get_caps.size = offsetof(struct vulkanCapset, modavdOwnedQaMetadataVersion);
++            get_caps.size = offsetof(struct vulkanCapset, reservedGuestCapabilities);
 +#endif
-                 get_caps.addr = (uint64_t)(uintptr_t)&mCaps.vulkanCapset;
-                 break;
-             case kCapsetGfxStreamGles:
-@@ -231,6 +236,21 @@
-         }
+             get_caps.addr = (unsigned long long)&mCaps.vulkanCapset;
+             break;
+         case kCapsetGfxStreamGles:
+@@ -229,6 +233,16 @@
+     }
  
-         ret = drmIoctl(mDeviceHandle, DRM_IOCTL_VIRTGPU_GET_CAPS, &get_caps);
+     ret = drmIoctl(mDeviceHandle, DRM_IOCTL_VIRTGPU_GET_CAPS, &get_caps);
 +#if DETECT_OS_ANDROID
-+        if (ret && capset == kCapsetGfxStreamVulkan) {
-+            // Never retain partly filled capability bytes after a failing call.
-+            memset(&mCaps.vulkanCapset, 0, sizeof(mCaps.vulkanCapset));
-+            get_caps.size = offsetof(struct vulkanCapset, modavdOwnedQaMetadataVersion);
-+            ret = drmIoctl(mDeviceHandle, DRM_IOCTL_VIRTGPU_GET_CAPS, &get_caps);
-+            if (ret) {
-+                memset(&mCaps.vulkanCapset, 0, sizeof(mCaps.vulkanCapset));
-+                // Some older hosts end just before hasAsyncResets.
-+                get_caps.size = offsetof(struct vulkanCapset, hasAsyncResets);
-+                ret = drmIoctl(mDeviceHandle, DRM_IOCTL_VIRTGPU_GET_CAPS, &get_caps);
-+            }
-+            if (ret) memset(&mCaps.vulkanCapset, 0, sizeof(mCaps.vulkanCapset));
-+        }
++    if (ret && capset == kCapsetGfxStreamVulkan) {
++        // The original Android17 driver requests 112 bytes. Retry its
++        // exact legacy size, never retaining partially written capabilities.
++        memset(&mCaps.vulkanCapset, 0, sizeof(mCaps.vulkanCapset));
++        get_caps.size = offsetof(struct vulkanCapset, reservedGuestCapabilities);
++        ret = drmIoctl(mDeviceHandle, DRM_IOCTL_VIRTGPU_GET_CAPS, &get_caps);
++        if (ret) memset(&mCaps.vulkanCapset, 0, sizeof(mCaps.vulkanCapset));
++    }
 +#endif
-         if (ret) {
-             // Don't fail get capabilities just yet, AEMU doesn't use this API
-             // yet (b/272121235);
+     if (ret) {
+         // Don't fail get capabilities just yet, AEMU doesn't use this API
+         // yet (b/272121235);
 diff --git a/src/gfxstream/guest/platform/fuchsia/FuchsiaVirtGpuDevice.cpp b/src/gfxstream/guest/platform/fuchsia/FuchsiaVirtGpuDevice.cpp
 --- a/src/gfxstream/guest/platform/fuchsia/FuchsiaVirtGpuDevice.cpp
 +++ b/src/gfxstream/guest/platform/fuchsia/FuchsiaVirtGpuDevice.cpp
@@ -65,38 +62,41 @@ diff --git a/src/gfxstream/guest/platform/fuchsia/FuchsiaVirtGpuDevice.cpp b/src
              zx::vmo capset_info(buffer);
              zx_status_t status =
 -                capset_info.read(&mCaps.vulkanCapset, /*offset=*/0, sizeof(struct vulkanCapset));
-+                capset_info.read(&mCaps.vulkanCapset, /*offset=*/0, offsetof(struct vulkanCapset, modavdOwnedQaMetadataVersion));
++                capset_info.read(&mCaps.vulkanCapset, /*offset=*/0, offsetof(struct vulkanCapset, reservedGuestCapabilities));
              mesa_logi("Got capset result, read status %d", status);
          } else {
              mesa_loge("Query(%lu) failed: status %d, expected buffer result", query_id, status);
 diff --git a/src/gfxstream/guest/platform/kumquat/VirtGpuKumquatDevice.cpp b/src/gfxstream/guest/platform/kumquat/VirtGpuKumquatDevice.cpp
 --- a/src/gfxstream/guest/platform/kumquat/VirtGpuKumquatDevice.cpp
 +++ b/src/gfxstream/guest/platform/kumquat/VirtGpuKumquatDevice.cpp
-@@ -85,7 +85,7 @@
-         get_caps.cap_set_id = static_cast<uint32_t>(capset);
-         switch (capset) {
-             case kCapsetGfxStreamVulkan:
--                get_caps.size = sizeof(struct vulkanCapset);
-+                get_caps.size = offsetof(struct vulkanCapset, modavdOwnedQaMetadataVersion);
-                 get_caps.addr = (uint64_t)(uintptr_t)&mCaps.vulkanCapset;
-                 break;
-             case kCapsetGfxStreamGles:
+@@ -78,7 +78,7 @@
+     get_caps.cap_set_id = static_cast<uint32_t>(capset);
+     switch (capset) {
+         case kCapsetGfxStreamVulkan:
+-            get_caps.size = sizeof(struct vulkanCapset);
++            get_caps.size = offsetof(struct vulkanCapset, reservedGuestCapabilities);
+             get_caps.addr = (unsigned long long)&mCaps.vulkanCapset;
+             break;
+         case kCapsetGfxStreamGles:
 diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.h b/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
 --- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
 +++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
-@@ -21,6 +21,7 @@
- #include "VirtGpu.h"
+@@ -22,6 +22,7 @@
+ #include "VulkanHandleMapping.h"
  #include "VulkanHandles.h"
  #include "goldfish_vk_transform_guest.h"
 +#include "modavd_owned_qa_tag.h"
- #include "util/detect_os.h"
  #include "util/perf/cpu_trace.h"
+ #include "util/detect_os.h"
  #include "vulkan/vulkan_core.h"
-@@ -572,6 +573,14 @@
+@@ -522,6 +523,19 @@
  
      void setupFeatures(const struct GfxStreamVkFeatureInfo* features);
      void setupCaps(uint32_t& noRenderControlEnc);
 +    uint32_t modavdOwnedQaMetadataVersion() const {
++        static_assert(offsetof(vulkanCapset, reservedGuestCapabilities) == 112);
++        static_assert(offsetof(vulkanCapset, modavdOwnedQaMetadataVersion) == 120);
++        static_assert(sizeof(vulkanCapset) == 124);
 +#if DETECT_OS_ANDROID
 +        return mCaps.vulkanCapset.protocolVersion ?
 +            mCaps.vulkanCapset.modavdOwnedQaMetadataVersion : 0;
@@ -104,9 +104,70 @@ diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.h b/src/gfxstream/gu
 +        return 0;
 +#endif
 +    }
++    uint64_t modavdOwnedQaImageObject(VkDevice internalDevice, VkImage image, uint32_t role);
++    uint64_t modavdOwnedQaFenceObject(VkDevice internalDevice, VkFence internalFence);
      void setupPlatformHelpers();
      void setThreadingCallbacks(const ThreadingCallbacks& callbacks);
      bool hostSupportsVulkan() const;
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -1396,6 +1396,39 @@
+ 
+     info.device = device;
+     info.createInfo = *pCreateInfo;
++}
++
++uint64_t ResourceTracker::modavdOwnedQaImageObject(VkDevice device, VkImage image, uint32_t role) {
++    if (role >= modavd_qa::kCommitRole || !device || !image ||
++        modavdOwnedQaMetadataVersion() != modavd_qa::kVersion) return 0;
++    std::lock_guard<std::recursive_mutex> lock(mLock);
++    const auto it = info_VkImage.find(image);
++    if (it == info_VkImage.end() || it->second.device != device || it->second.external) return 0;
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++    if (it->second.hasAnb || it->second.hasExternalFormat) return 0;
++#endif
++    const auto& ci = it->second.createInfo;
++    constexpr VkFormat formats[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT,
++        VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UNORM};
++    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++        (role == 1 ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
++    if (ci.format != formats[role] || ci.imageType != VK_IMAGE_TYPE_2D ||
++        ci.extent.width != 320 || ci.extent.height != 180 || ci.extent.depth != 1 ||
++        ci.mipLevels != 1 || ci.arrayLayers != 1 || ci.samples != VK_SAMPLE_COUNT_1_BIT ||
++        (ci.flags & VK_IMAGE_CREATE_PROTECTED_BIT) || (ci.usage & usage) != usage ||
++        (ci.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) return 0;
++    return get_host_u64_VkImage(image);
++}
++
++uint64_t ResourceTracker::modavdOwnedQaFenceObject(VkDevice device, VkFence fence) {
++    if (!device || !fence || modavdOwnedQaMetadataVersion() != modavd_qa::kVersion) return 0;
++    std::lock_guard<std::recursive_mutex> lock(mLock);
++    const auto it = info_VkFence.find(fence);
++    if (it == info_VkFence.end() || it->second.device != device || it->second.external) return 0;
++#if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
++    if (it->second.syncFd.has_value()) return 0;
++#endif
++    return get_host_u64_VkFence(fence);
+ }
+ 
+ uint8_t* ResourceTracker::getMappedPointer(VkDeviceMemory memory) {
+@@ -4778,6 +4811,15 @@
+ 
+     if (input_result != VK_SUCCESS) return input_result;
+ 
++    // Android17's legacy fence registry has a device field but ordinary
++    // fences did not populate it. Record ownership without changing the
++    // behavior of ordinary fence creation; private export requires it.
++    {
++        std::lock_guard<std::recursive_mutex> lock(mLock);
++        auto it = info_VkFence.find(*pFence);
++        if (it != info_VkFence.end()) it->second.device = device;
++    }
++
+ #if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
+     if (exportSyncFd) {
+         if (!mFeatureInfo.hasVirtioGpuNativeSync) {
 diff --git a/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl b/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl
 --- a/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl
 +++ b/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl
@@ -114,7 +175,7 @@ diff --git a/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl b/src/gfxstream/gues
   * SPDX-License-Identifier: MIT
   */
      void flush();
-+    VkResult modavdOwnedQaTag(VkDevice device, uint32_t objectType, uint64_t boxedObject,
++    VkResult modavdOwnedQaTag(VkDevice internalDevice, uint32_t objectType, uint64_t boxedObject,
 +                              const void* payload, size_t size);
      void lock();
      void unlock();
@@ -139,7 +200,7 @@ diff --git a/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl b/src/gfxstream/gu
 +        return VK_ERROR_VALIDATION_FAILED_EXT;
 +    // Only this bounded private packet is hand-authored. General debug-utils
 +    // remain guest-local and the autogenerated Vulkan command set is unchanged.
-+    const auto boxedDevice = gfxstream_vk_device_to_host_u64(device);
++    const auto boxedDevice = get_host_u64_VkDevice(device);
 +    if (!boxedDevice) return VK_ERROR_VALIDATION_FAILED_EXT;
 +    auto* stream = mImpl->stream();
 +    const bool useSeq = stream->getFeatureBits() & VULKAN_STREAM_FEATURE_QUEUE_SUBMIT_WITH_COMMANDS_BIT;
@@ -164,12 +225,13 @@ diff --git a/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl b/src/gfxstream/gu
 diff --git a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
 --- a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
 +++ b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
-@@ -649,6 +649,56 @@
-     }
+@@ -554,6 +554,46 @@
+     vk_free(&dev->vk.alloc, dev->queue_families);
  }
  
-+// Private owned-renderer QA command only. Do not forward arbitrary debug
-+// data or auto-discover image roles. A normal Vulkan application is unchanged.
++// Only the exact negotiated private fixture tag gets forwarded. Old Mesa
++// uses client-visible wrappers around internal VkDevice/VkFence and legacy
++// ResourceTracker VkImage handles, so validate registry ownership first.
 +static VKAPI_ATTR VkResult VKAPI_CALL modavdOwnedQaSetObjectTag(
 +    VkDevice device, const VkDebugUtilsObjectTagInfoEXT* tag) {
 +    using namespace gfxstream::vk;
@@ -182,55 +244,42 @@ diff --git a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp b/src/gfxstream/
 +    if (resources->modavdOwnedQaMetadataVersion()!=modavd_qa::kVersion)
 +        return VK_ERROR_FEATURE_NOT_PRESENT;
 +    if (tag->sType != VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_TAG_INFO_EXT || tag->pNext ||
-+        !tag->objectHandle || tag->objectHandle>UINTPTR_MAX ||
++        !device || !tag->objectHandle || tag->objectHandle>UINTPTR_MAX ||
 +        !modavd_qa::validTag(uint32_t(tag->objectType), tag->pTag, tag->tagSize))
 +        return VK_ERROR_VALIDATION_FAILED_EXT;
-+    // Vk* handles obey normal Vulkan valid-use rules. Boxed underlying
-+    // handles are translated only by the existing typed driver registry.
-+    uint64_t boxedObject=0;
-+    if (tag->objectType==VK_OBJECT_TYPE_IMAGE) {
-+        VkImage handle=(VkImage)(uintptr_t)tag->objectHandle;
-+        auto* image=gfxstream_vk_image_from_handle(handle);
-+        if (!image || image->device!=device) return VK_ERROR_VALIDATION_FAILED_EXT;
-+        const auto& info=image->createInfo;
-+        const uint32_t role=modavd_qa::read32(static_cast<const uint8_t*>(tag->pTag)+16);
-+        constexpr VkFormat formats[]={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_D32_SFLOAT,
-+            VK_FORMAT_R32G32_SFLOAT,VK_FORMAT_R8_UNORM,VK_FORMAT_R8_UNORM};
-+        const VkImageUsageFlags usage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|
-+            (role==1?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
-+        if (role>=5 || info.format!=formats[role] || info.imageType!=VK_IMAGE_TYPE_2D ||
-+            info.extent.width!=320 || info.extent.height!=180 || info.extent.depth!=1 ||
-+            info.mipLevels!=1 || info.arrayLayers!=1 || info.samples!=VK_SAMPLE_COUNT_1_BIT ||
-+            (info.flags&VK_IMAGE_CREATE_PROTECTED_BIT) || (info.usage&usage)!=usage ||
-+            (info.usage&VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
-+            return VK_ERROR_VALIDATION_FAILED_EXT;
-+        boxedObject=gfxstream_vk_image_to_host_u64(handle);
++    auto* mesaDevice = gfxstream_vk_device_from_handle(device);
++    if (!mesaDevice || !mesaDevice->internal_object) return VK_ERROR_VALIDATION_FAILED_EXT;
++    const VkDevice internalDevice = mesaDevice->internal_object;
++    uint64_t boxedObject = 0;
++    if (tag->objectType == VK_OBJECT_TYPE_IMAGE) {
++        const VkImage image = (VkImage)(uintptr_t)tag->objectHandle;
++        const uint32_t role = modavd_qa::read32(static_cast<const uint8_t*>(tag->pTag)+16);
++        boxedObject = resources->modavdOwnedQaImageObject(internalDevice, image, role);
 +    } else {
-+        VkFence handle=(VkFence)(uintptr_t)tag->objectHandle;
-+        auto* fence=gfxstream_vk_fence_from_handle(handle);
-+        if (!fence || fence->device!=device || fence->external)
++        const VkFence handle = (VkFence)(uintptr_t)tag->objectHandle;
++        auto* fence = gfxstream_vk_fence_from_handle(handle);
++        if (!fence || fence->vk.base.device != &mesaDevice->vk)
 +            return VK_ERROR_VALIDATION_FAILED_EXT;
-+        boxedObject=gfxstream_vk_fence_to_host_u64(handle);
++        boxedObject = resources->modavdOwnedQaFenceObject(internalDevice, fence->internal_object);
 +    }
-+    auto* encoder=ResourceTracker::getThreadLocalEncoder();
++    if (!boxedObject) return VK_ERROR_VALIDATION_FAILED_EXT;
++    auto* encoder = ResourceTracker::getThreadLocalEncoder();
 +    if (!encoder) return VK_ERROR_DEVICE_LOST;
-+    return encoder->modavdOwnedQaTag(device,uint32_t(tag->objectType),boxedObject,
-+                                    tag->pTag,tag->tagSize);
++    return encoder->modavdOwnedQaTag(internalDevice, uint32_t(tag->objectType), boxedObject,
++                                    tag->pTag, tag->tagSize);
 +}
 +
  VkResult gfxstream_vk_CreateDevice(VkPhysicalDevice physicalDevice,
                                     const VkDeviceCreateInfo* pCreateInfo,
                                     const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
-@@ -713,6 +763,9 @@
-     vk_device_dispatch_table_from_entrypoints(&dispatch_table, &wsi_device_entrypoints, false);
+@@ -635,6 +675,7 @@
+         vk_device_dispatch_table_from_entrypoints(&dispatch_table, &wsi_device_entrypoints, false);
  #endif
  
-+    // All normal debug tags still use Mesa's local common entrypoint. The
-+    // private magic is capability-gated and explicitly rejected if absent.
-+    dispatch_table.SetDebugUtilsObjectTagEXT = modavdOwnedQaSetObjectTag;
-     result = vk_device_init(&gfxstream_device->base, &gfxstream_physicalDevice->base,
-                             &dispatch_table, pCreateInfo, pMesaAllocator);
-     if (result != VK_SUCCESS) {
++        dispatch_table.SetDebugUtilsObjectTagEXT = modavdOwnedQaSetObjectTag;
+         result = vk_device_init(&gfxstream_device->vk, &gfxstream_physicalDevice->vk,
+                                 &dispatch_table, pCreateInfo, pMesaAllocator);
+     }
 diff --git a/src/gfxstream/guest/vulkan_enc/modavd_owned_qa_tag.h b/src/gfxstream/guest/vulkan_enc/modavd_owned_qa_tag.h
 new file mode 100644
 --- /dev/null

@@ -5,7 +5,7 @@
 ## 正规构建与依赖
 
 - 引擎项目：此目录上层的 Gfxstream format-patch 供维护者按 incoming 规则导入；配套窗口项目为同一 PR 的 windows-fishtank-fsr-frame-generation。宿主组件必须来自匹配的同一发布线。官方 Streamline SDK 2.14.16 及其签名运行时由运营者合法安装，仓库不包含 SDK 或 DLL。
-- Guest：测试中的 `mesa-owned-qa-tag-forward-v1.patch` 基于 Mesa `7de9416c5f8ec8154978f99d0f22e876f67684fe`。需完整对应 AOSP 源码和可构建的自有 userdebug/eng 镜像，在该树中用 `build-guest-qa.sh` 验证、构建 `vulkan.ranchu` 与镜像。**不要**覆盖现有签名的 Google Play vendor.img。ModAVD 的 Windows 引擎、窗口发布链并不负责 Android vendor 镜像，此脚本是独立、显式的 QA 构建入口。
+- Guest：`mesa-owned-qa-tag-forward-v1.patch` 保持同一 V1 协议，重基到 Android 17 精确 Mesa `875160ed32cc5bc32777fa04870a0a57ed38c987`。`guest-hal-aosp-lock.json` 固定对应 AOSP 源码和工具链；PR #806 的独立 QA workflow 只执行 `vendor/lib64/hw/vulkan.ranchu.so` 单模块构建、Android ELF/动态依赖验证并上传工件，不构建或发布整包镜像。`build-guest-qa.sh` 也可在自有 userdebug/eng AOSP 树显式运行。**不要**覆盖现有签名的 Google Play vendor.img。
 - 构建独立接收器：在 MSVC x64 开发者 PowerShell 中执行 `build-receiver.ps1 -QemuSource <已应用依赖补丁的qemu源码根> -StreamlineSdk <官方SDK根> -Output <全新输出目录>`。它使用实际 Fishtank 私有接收代码与官方 Streamline provider，不是正式窗口替代品。接收器由自有 QA launcher 使用继承的私有管道/进程句柄启动。
 - 渲染器样例使用 Vulkan 真正绘制 color/depth/MV/valid/alpha 附件；`owned-render-shaders.h` 由两个随附 GLSL shader 生成。使用 Android NDK x86_64/API28 构建样例；仅在自有未含用户应用数据的 QA 镜像运行。显式 role + frameId + fence 提交完成后，对照 guest 全平面 readback、宿主 renderer 私有绑定、`HOST_OWNED_QA_DLSS V2 evaluate`、`MODAVD_QA_WIN32_DLSS ... outcome=1` 与 `MODAVD_OWNED_QA_RECEIVER ... present=1` 四帧一一核验。任何缺失都判失败。
 
