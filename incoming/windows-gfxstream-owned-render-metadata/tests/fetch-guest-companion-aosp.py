@@ -146,9 +146,9 @@ def materialize_product_makefiles():
 
 def materialize_sdk_inputs():
     sdk=projects["platform-sdk"]
-    source_root=overlay/".sdk-inputs"
+    source_root=overlay.parent/"sdk-sources"
     dest=top/sdk["path"]
-    mark=installed/"platform-sdk-native-inputs-v1"
+    mark=installed/"platform-sdk-native-inputs-v2"
     if mark.is_file() and mark.read_text().strip()==sdk["commit"]:
         return
     # These are inputs of the pinned SDK's root/current Blueprints and its
@@ -156,7 +156,9 @@ def materialize_sdk_inputs():
     patterns=[
         "/NOTICE", "/*/finalized-flags.txt",
         "/current/support-api.txt", "/current/androidx-api.txt",
-        "/30/public/android.jar", "/extensions/*/*/api/",
+        "/extensions/", "/*/*/android.jar", "/*/*/android-plus-updatable.jar",
+        "/*/*/android.test.base.jar", "/*/*/android.test.mock.jar",
+        "/*/*/android.test.runner.jar",
     ]
     current=(dest/"current/Android.bp").read_text()
     for name in re.findall(r'"([^"\n]+\.(?:jar|aar|txt|xml))"', current):
@@ -174,11 +176,25 @@ def materialize_sdk_inputs():
     guard()
     exact={"path":sdk["path"],"url":sdk["url"],"commit":sdk["commit"],
            "patterns":sorted(set(patterns))}
-    fetch.fetch_project(source_root,exact,clang,rust)
     source=source_root/sdk["path"]
-    merge_directory(source,dest)
-    if source.exists():
-        shutil.rmtree(source)
+    cache_mark=source_root/".verified-sdk-inputs-v2"
+    expected=marker_value(exact)
+    if not (cache_mark.is_file() and cache_mark.read_text().strip()==expected and source.is_dir()):
+        cache_mark.unlink(missing_ok=True)
+        fetch.fetch_project(source_root,exact,clang,rust)
+        if any(not list((source/"extensions").glob("*/"+scope+"/*.jar"))
+               for scope in ("public","system","module-lib","system-server")):
+            raise RuntimeError("Pinned SDK extension jars unavailable")
+        cache_mark.write_text(expected+"\n")
+    # Both trees reside under DIGITALIS_WORK. Hardlinks preserve a separate
+    # source-only cache without duplicating the SDK payload on disk.
+    staged=overlay/".sdk-inputs-install"
+    if staged.exists():
+        shutil.rmtree(staged)
+    shutil.copytree(source,staged,copy_function=os.link,symlinks=True)
+    merge_directory(staged,dest)
+    if staged.exists():
+        shutil.rmtree(staged)
     required=[dest/x/"finalized-flags.txt" for x in ("35","36","36.1","37.0","current")]
     if any(not f.is_file() for f in required):
         raise RuntimeError("Pinned finalized API flag data missing")
