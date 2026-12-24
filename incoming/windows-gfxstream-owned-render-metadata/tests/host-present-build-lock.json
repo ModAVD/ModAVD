@@ -18,7 +18,7 @@
         },
         {
           "file": "incoming/windows-gfxstream-owned-render-metadata/0003-windows-gfxstream-export-typed-renderer-input.patch",
-          "sha256": "18c6b553a554b0674e83a7b83013304d4e96dcc9d647cf759d94e276253cb334"
+          "sha256": "69d966cfd1c1b4a0eb038bcf89ef94c76f0d5b8a9475ccf27be1bfb9abd61df4"
         },
         {
           "file": "incoming/windows-gfxstream-owned-render-metadata/0004-windows-gfxstream-explicit-present-transport.patch",

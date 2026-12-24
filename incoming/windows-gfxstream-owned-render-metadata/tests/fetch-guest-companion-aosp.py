@@ -144,7 +144,49 @@ def materialize_product_makefiles():
         raise RuntimeError("Product Makefile closure incomplete")
     print(f"Materialized {len(files)} exact product Makefiles",flush=True)
 
+def materialize_sdk_inputs():
+    sdk=projects["platform-sdk"]
+    source_root=overlay/".sdk-inputs"
+    dest=top/sdk["path"]
+    mark=installed/"platform-sdk-native-inputs-v1"
+    if mark.is_file() and mark.read_text().strip()==sdk["commit"]:
+        return
+    # These are inputs of the pinned SDK's root/current Blueprints and its
+    # prebuilt_apis extension metadata. Leave unrelated historical jars out.
+    patterns=[
+        "/NOTICE", "/*/finalized-flags.txt",
+        "/current/support-api.txt", "/current/androidx-api.txt",
+        "/30/public/android.jar", "/extensions/*/*/api/",
+    ]
+    current=(dest/"current/Android.bp").read_text()
+    for name in re.findall(r'"([^"\n]+\.(?:jar|aar|txt|xml))"', current):
+        path=pathlib.PurePosixPath(name)
+        if path.is_absolute() or ".." in path.parts:
+            raise RuntimeError("Unexpected pinned current SDK input: "+name)
+        patterns.append("/current/"+name)
+    # android_library resource directory from current/Android.bp.
+    for value in re.findall(r'resource_dirs\s*:\s*\[([^\]]+)\]',current):
+        for name in re.findall(r'"([^"\n]+)"',value):
+            path=pathlib.PurePosixPath(name)
+            if path.is_absolute() or ".." in path.parts:
+                raise RuntimeError("Unexpected pinned SDK resource directory: "+name)
+            patterns.append("/current/"+name+"/")
+    guard()
+    exact={"path":sdk["path"],"url":sdk["url"],"commit":sdk["commit"],
+           "patterns":sorted(set(patterns))}
+    fetch.fetch_project(source_root,exact,clang,rust)
+    source=source_root/sdk["path"]
+    merge_directory(source,dest)
+    if source.exists():
+        shutil.rmtree(source)
+    required=[dest/x/"finalized-flags.txt" for x in ("35","36","36.1","37.0","current")]
+    if any(not f.is_file() for f in required):
+        raise RuntimeError("Pinned finalized API flag data missing")
+    mark.write_text(sdk["commit"]+"\n")
+    print("Materialized pinned SDK native-graph inputs: "+", ".join(str(f.relative_to(dest)) for f in required),flush=True)
+
 def materialize_blueprint_includes():
+    materialize_sdk_inputs()
     # Match the pinned Blueprint parser's local build variable. The Soong
     # Finder, not the legacy subdirs property, discovers Android.bp files.
     base=json.loads((here/"guest-hal-aosp-lock.json").read_text())

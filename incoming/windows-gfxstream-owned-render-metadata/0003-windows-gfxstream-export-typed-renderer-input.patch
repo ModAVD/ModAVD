@@ -25,7 +25,7 @@ Subject: [PATCH] Windows: export explicit renderer inputs with native GPU
 
 diff --git a/host/common/include/gfxstream/host/explicit_render_input_contract.h b/host/common/include/gfxstream/host/explicit_render_input_contract.h
 new file mode 100644
-index 0000000..e6ace94
+index 0000000..68bd835
 --- /dev/null
 +++ b/host/common/include/gfxstream/host/explicit_render_input_contract.h
 @@ -0,0 +1,352 @@
@@ -109,7 +109,7 @@ index 0000000..e6ace94
 +        std::abs(dot(a,a)-1)<.02&&std::abs(dot(b,b)-1)<.02&&std::abs(dot(c,c)-1)<.02&&
 +        std::abs(dot(a,b))<.02&&std::abs(dot(a,c))<.02&&std::abs(dot(b,c))<.02;
 +}
-+inline bool near(float a,float b){return std::isfinite(a)&&std::abs(a-b)<=std::max(1.e-7f,std::abs(b)*.001f);}
++inline bool nearlyEqual(float a,float b){return std::isfinite(a)&&std::abs(a-b)<=std::max(1.e-7f,std::abs(b)*.001f);}
 +}
 +
 +inline std::array<uint8_t,kWireBytes> encodeMetadata(const FrameMetadata& m){
@@ -159,8 +159,8 @@ index 0000000..e6ace94
 +       uint64_t(m.outputWidth)*m.outputHeight>l.maxOutputPixels||
 +       m.outputWidth<m.renderWidth||m.outputHeight<m.renderHeight)return false;
 +    if(!detail::finiteBound(m.jitterX,.5f)||!detail::finiteBound(m.jitterY,.5f)||
-+       !detail::near(m.mvScaleX,1.f/float(m.renderWidth))||
-+       !detail::near(m.mvScaleY,1.f/float(m.renderHeight))||
++       !detail::nearlyEqual(m.mvScaleX,1.f/float(m.renderWidth))||
++       !detail::nearlyEqual(m.mvScaleY,1.f/float(m.renderHeight))||
 +       !std::isfinite(m.deltaMs)||m.deltaMs<=0||m.deltaMs>1000||
 +       !std::isfinite(m.exposure)||m.exposure<=0||m.exposure>1.e6f||
 +       !std::isfinite(m.preExposure)||m.preExposure<=0||m.preExposure>1.e6f)return false;
@@ -173,7 +173,7 @@ index 0000000..e6ace94
 +       m.cameraNear<0||(!(m.flags&Orthographic)&&m.cameraNear<=0)||m.cameraFar<=m.cameraNear||
 +       !std::isfinite(m.cameraFov)||m.cameraFov<0||m.cameraFov>=3.141593f||
 +       (!(m.flags&Orthographic)&&m.cameraFov<=0)||
-+       !detail::near(m.cameraAspect,float(m.renderWidth)/float(m.renderHeight))||
++       !detail::nearlyEqual(m.cameraAspect,float(m.renderWidth)/float(m.renderHeight))||
 +       !detail::finiteBound(m.pinholeX,1.f)||!detail::finiteBound(m.pinholeY,1.f))return false;
 +    return true;
 +}
