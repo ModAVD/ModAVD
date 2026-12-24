@@ -126,8 +126,8 @@ static void interaction() {
     assert(v.hitArea(target.adjusted(30, 0, -30, 0), target, 0).isEmpty());
     v.content = v.hitArea(target.adjusted(1, 0, 0, -1), target, 0);
     assert(v.ready());
-    assert(!v.content.contains(target.topLeft()));
-    assert(v.content.contains(target.center()));
+    assert(!v.contains(target.topLeft()));
+    assert(v.contains(target.center()));
     v.display = 3;
     v.invalidate();
     v.display = 0;
@@ -140,9 +140,11 @@ static void interaction() {
     assert(v.ready());
     v.pending.disconnect(); // even before the queued UI reset
     assert(!v.ready() && !v.accepts(201));
+    assert(!v.contains(target.center()));
     v.paused = true;
     v.current.stream = v.pending.stream();
     assert(!v.ready());
+    assert(!v.contains(target.center()));
 }
 
 int main(int argc, char** argv) {

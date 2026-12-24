@@ -1,4 +1,4 @@
-From b764c175d99e97d6d0c8a842149e698ea558cbec Mon Sep 17 00:00:00 2001
+From b92b959f6107c79e96397443ed011148cedb3374 Mon Sep 17 00:00:00 2001
 From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 18:02:06 +0800
 Subject: [PATCH] =?UTF-8?q?windows-next:=20=E7=AB=96=E5=B1=8F=E6=89=93?=
@@ -16,18 +16,19 @@ Content-Transfer-Encoding: 8bit
 新引擎可以和窗口配合使用两块共享内存。旧引擎随帧返回像素，两种情况都能把像素和对应的角度一起交给绘制线程。
 ---
  android/android-ui/apps/fishtank/main.cpp     |   8 +
- .../android/skin/qt/SharedStreamEmulator.cpp  | 101 +++++-
+ .../android/skin/qt/SharedStreamEmulator.cpp  | 101 ++++-
  .../android/skin/qt/SharedStreamEmulator.h    |  28 +-
- .../android/skin/qt/emulator-qt-window.cpp    | 331 ++++++++++++++++--
+ .../android/skin/qt/emulator-qt-window.cpp    | 346 ++++++++++++++++--
  .../src/android/skin/qt/emulator-qt-window.h  |  19 +-
- .../android/skin/qt/fishtank-presentation.h   | 189 ++++++++++
+ .../android/skin/qt/fishtank-presentation.h   | 191 ++++++++++
  .../src/android/skin/qt/fishtank-rgb.h        |  66 ++++
- .../android/skin/qt/lean-display-rotation.cpp | 162 +++++++--
+ .../android/skin/qt/lean-display-rotation.cpp | 165 ++++++++-
  .../android/skin/qt/lean-display-rotation.h   |  16 +
  .../src/android/skin/qt/lean-rotate.cpp       |  72 ++--
  .../src/android/skin/qt/lean-rotate.h         |  43 +--
- .../src/android/skin/qt/tool-window.cpp       |  43 ++-
- 12 files changed, 957 insertions(+), 121 deletions(-)
+ .../src/android/skin/qt/tool-window.cpp       |  57 +--
+ .../src/android/skin/qt/tool-window.h         |   4 +-
+ 13 files changed, 986 insertions(+), 130 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-presentation.h
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-rgb.h
 
@@ -315,7 +316,7 @@ index df38c43e61c315730558fd36b63793660c60a910..247494ab3193e63904bd8a63f0059c45
      bool mOpenStream = false;
  };
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index 29f37717627d76951f42a51e5ee862b0125591c8..9c4b894f85f8558ef9b51b18fbd958c294a91489 100644
+index 29f37717627d76951f42a51e5ee862b0125591c8..0aef86dedc1cd50780a1afd78a527081defc52f8 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 @@ -10,8 +10,13 @@
@@ -434,7 +435,7 @@ index 29f37717627d76951f42a51e5ee862b0125591c8..9c4b894f85f8558ef9b51b18fbd958c2
          if (mScreenMaskChanged) {
              updateScreenMask();
          }
-@@ -2398,8 +2435,21 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+@@ -2398,8 +2435,26 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
      const auto fps = isDecoupledClient()
              ? std::make_shared<std::atomic<int>>(guest_present_fps_wire::kUnknownRate)
              : nullptr;
@@ -450,13 +451,18 @@ index 29f37717627d76951f42a51e5ee862b0125591c8..9c4b894f85f8558ef9b51b18fbd958c2
 +        mFishtankView->refresh.setSingleShot(true);
 +        connect(&mFishtankView->refresh, &QTimer::timeout,
 +                this, &EmulatorQtWindow::sampleFishtankLayout);
++        // The lean title bar starts observation after boot sync. With the
++        // full toolbar we have the same stream, but no rotate control.
++        if (!ToolWindow::inWindowNav()) {
++            QTimer::singleShot(0, mToolWindow, &ToolWindow::watchGuestRotation);
++        }
 +    }
 +#endif
      mStreamer = std::make_unique<SharedStreamEmulator>(
              shm_handle,
              [this, transport_type, fps](const Image* image) {
                  if (fps && !image) {
-@@ -2409,8 +2459,16 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+@@ -2409,8 +2464,16 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
                                  image->has_format(), image->image())) {
                          fps->store(*rate, std::memory_order_relaxed);
                      }
@@ -473,7 +479,7 @@ index 29f37717627d76951f42a51e5ee862b0125591c8..9c4b894f85f8558ef9b51b18fbd958c2
                      return;
                  }
                  mActiveDisplayId = image->format().display();
-@@ -2455,11 +2513,100 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+@@ -2455,11 +2518,100 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
                  }
              },
              // 0 × 0 取当前方向的原图，窗口缩放只在客户端做。
@@ -574,19 +580,39 @@ index 29f37717627d76951f42a51e5ee862b0125591c8..9c4b894f85f8558ef9b51b18fbd958c2
      // This code runs safely on the UI thread.
      mGuestScreen.setFrame(frame);
      // Trigger a repaint of the window to display the new pixmap.
-@@ -2610,8 +2757,11 @@ void EmulatorQtWindow::handleTouchPoints(const QTouchEvent& touch,
-     for (auto& event : changes) queueSkinEvent(std::move(event));
- }
-
- bool EmulatorQtWindow::event(QEvent* ev) {
+@@ -2641,11 +2793,17 @@ bool EmulatorQtWindow::event(QEvent* ev) {
+                 const auto qtMods = mouse->modifiers();
+                 int mods = (qtMods.testFlag(Qt::ShiftModifier) ? ModavdKeymap::Shift : 0) |
+                            (qtMods.testFlag(Qt::ControlModifier) ? ModavdKeymap::Control : 0) |
+                            (qtMods.testFlag(Qt::AltModifier) ? ModavdKeymap::Alt : 0);
++                // Only start a binding over the painted picture. An existing
++                // owner must see its release even after dragging into a bar.
++                const QPoint pos = mouse->position().toPoint();
++                bool inside = keymapContentRect().contains(pos);
++#ifdef _WIN32
++                if (mFishtankView) inside = inside && mFishtankView->contains(pos);
++#endif
+                 const bool used = mKeymap->input(-int(mouse->button()), code, mods, down,
+-                    false, keymapContentRect().contains(mouse->position().toPoint()),
+-                    qtMods.testFlag(Qt::MetaModifier));
++                    false, inside, qtMods.testFlag(Qt::MetaModifier));
+                 if (down && mouse->button() == Qt::RightButton) mKeymapSuppressMenu = used;
+                 if (used) return true;
+                 break;
+             }
+@@ -2657,8 +2815,11 @@ bool EmulatorQtWindow::event(QEvent* ev) {
+                 break;
+             default: break;
+         }
+     }
 +#ifdef _WIN32
 +    if (mFishtankView && filterFishtankInput(ev)) return true;
 +#endif
-     if (mKeymap) {
-         switch (ev->type()) {
-             case QEvent::Hide:
-             case QEvent::WindowDeactivate:
-@@ -3148,8 +3298,14 @@ void EmulatorQtWindow::slot_requestUpdate(QRect rect, QSemaphore* semaphore) {
+     if (ev->type() == QEvent::TouchBegin || ev->type() == QEvent::TouchUpdate ||
+         ev->type() == QEvent::TouchEnd || ev->type() == QEvent::TouchCancel) {
+         QTouchEvent* touchEvent = static_cast<QTouchEvent*>(ev);
+         // b/216383452 Only process multitouch events generated from touch
+@@ -3148,8 +3309,14 @@ void EmulatorQtWindow::slot_requestUpdate(QRect rect, QSemaphore* semaphore) {
  void EmulatorQtWindow::slot_setDeviceGeometry(QRect rect,
                                                QSemaphore* semaphore) {
      QSemaphoreReleaser semReleaser(semaphore);
@@ -601,7 +627,7 @@ index 29f37717627d76951f42a51e5ee862b0125591c8..9c4b894f85f8558ef9b51b18fbd958c2
      if (mKeymap) emit keymapStatusChanged();
  }
 
-@@ -3311,8 +3467,16 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
+@@ -3311,8 +3478,16 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
          mContainer.stopResizeTimer();
          recenterFocusPoint();
      } else if (!mNextIsZoom) {
@@ -618,7 +644,7 @@ index 29f37717627d76951f42a51e5ee862b0125591c8..9c4b894f85f8558ef9b51b18fbd958c2
      mNextIsZoom = false;
 
      maskWindowFrame();
-@@ -3356,11 +3520,21 @@ void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
+@@ -3356,11 +3531,21 @@ void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
      // (#225). Give it the same letterboxing as a snapped window, inside
      // the final portrait frame from the very first show (#421).
      // A Fishtank window may instead be attaching to an already running guest.
@@ -643,7 +669,7 @@ index 29f37717627d76951f42a51e5ee862b0125591c8..9c4b894f85f8558ef9b51b18fbd958c2
          // screen before the first show too, so the frame need not jump.
          const QPoint origin = savedWindowPosition();
          setPortraitBootFrame(guest.transposed(), origin,
-@@ -3564,9 +3738,16 @@ void EmulatorQtWindow::hideEvent(QHideEvent*) {
+@@ -3564,9 +3749,16 @@ void EmulatorQtWindow::hideEvent(QHideEvent*) {
  // comes when it is restored. So the window's state counts as well, and its
  // changes lead here, too.
  void EmulatorQtWindow::updateStreamPaused() {
@@ -661,7 +687,7 @@ index 29f37717627d76951f42a51e5ee862b0125591c8..9c4b894f85f8558ef9b51b18fbd958c2
  }
 
  void EmulatorQtWindow::slot_horizontalScrollChanged(int value) {
-@@ -4817,9 +4998,10 @@ bool EmulatorQtWindow::routeKeymapScan(int scan, bool down, bool repeat, bool ta
+@@ -4817,9 +5009,10 @@ bool EmulatorQtWindow::routeKeymapScan(int scan, bool down, bool repeat, bool ta
              }
          }
      }
@@ -673,7 +699,7 @@ index 29f37717627d76951f42a51e5ee862b0125591c8..9c4b894f85f8558ef9b51b18fbd958c2
  #else
      return false;
  #endif
-@@ -5338,8 +5520,77 @@ public:
+@@ -5338,8 +5531,77 @@ public:
 
      N swiped() const { return mMotion.get(mTick); }
  };
@@ -697,7 +723,7 @@ index 29f37717627d76951f42a51e5ee862b0125591c8..9c4b894f85f8558ef9b51b18fbd958c2
 +bool EmulatorQtWindow::filterFishtankInput(QEvent* event) {
 +    const auto& view = *mFishtankView;
 +    const auto outside = [&view](QPointF p) {
-+        return !view.ready() || !view.content.contains(p.toPoint());
++        return !view.contains(p.toPoint());
 +    };
 +    switch (event->type()) {
 +        case QEvent::Hide:
@@ -751,7 +777,7 @@ index 29f37717627d76951f42a51e5ee862b0125591c8..9c4b894f85f8558ef9b51b18fbd958c2
      if (mKeymap && isActiveWindow() &&
          (!event->angleDelta().isNull() || !event->pixelDelta().isNull()) &&
          keymapContentRect().contains(event->position().toPoint())) {
-@@ -5840,9 +6091,41 @@ void EmulatorQtWindow::slot_nestedWarningMessageAccepted() {
+@@ -5840,9 +6102,41 @@ void EmulatorQtWindow::slot_nestedWarningMessageAccepted() {
          settings.setValue(Ui::Settings::SHOW_NESTED_WARNING, false);
      }
  }
@@ -793,7 +819,7 @@ index 29f37717627d76951f42a51e5ee862b0125591c8..9c4b894f85f8558ef9b51b18fbd958c2
      mFollowGuestRotation = true;
      if (rot != mOrientation) {
          if ((rot & 1) != (mOrientation & 1)) {
-@@ -5861,20 +6144,24 @@ void EmulatorQtWindow::followGuestRotation(SkinRotation rot) {
+@@ -5861,20 +6155,24 @@ void EmulatorQtWindow::followGuestRotation(SkinRotation rot) {
 
  void EmulatorQtWindow::rotateSkin(SkinRotation rot) {
      // The virtual sensors report the physical pose. A fixed-orientation app
@@ -885,10 +911,10 @@ index 4920c0ed5ee103014561dda4cf13058ef498cd2d..d3ad4d92a4ea631db6b3404786bf7d69
      QSize mPortraitBootArea;
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-presentation.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-presentation.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..340f40c94fff5815bc9b6ce420cc85e449600626
+index 0000000000000000000000000000000000000000..264dcab05f786cf08d84276b6f403c6731c2cd62
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-presentation.h
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,191 @@
 +// Copyright 2026 jinghero
 +// Licensed under the Apache License, Version 2.0 (the "License");
 +// you may not use this file except in compliance with the License.
@@ -1077,6 +1103,8 @@ index 0000000000000000000000000000000000000000..340f40c94fff5815bc9b6ce420cc85e4
 +    bool ready() const {
 +        return connected() && fresh && content.isValid();
 +    }
++
++    bool contains(QPoint pos) const { return ready() && content.contains(pos); }
 +};
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-rgb.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-rgb.h
 new file mode 100644
@@ -1151,7 +1179,7 @@ index 0000000000000000000000000000000000000000..b1b5045eb7eb2035d4317f2124eb65d9
 +
 +}  // namespace fishtank
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
-index f1e6dc9dfaa9aec20a5d273c746c291ed663ebb1..6ebe6a28ff9467f8f7fbeb9eb18019921dcdc761 100644
+index f1e6dc9dfaa9aec20a5d273c746c291ed663ebb1..4bd91c2dce79854933c34e813394d7d27184e51a 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
 @@ -12,8 +12,13 @@
@@ -1168,7 +1196,7 @@ index f1e6dc9dfaa9aec20a5d273c746c291ed663ebb1..6ebe6a28ff9467f8f7fbeb9eb1801992
  #include <QRegularExpression>
  #include <QTimer>
 
-@@ -152,55 +157,90 @@ void watchLeanDisplayRotation(QObject* owner, const QString& adb,
+@@ -152,55 +157,93 @@ void watchLeanDisplayRotation(QObject* owner, const QString& adb,
  #ifdef _WIN32
      const auto handles = installHandleFilter(stream);
  #endif
@@ -1188,7 +1216,8 @@ index f1e6dc9dfaa9aec20a5d273c746c291ed663ebb1..6ebe6a28ff9467f8f7fbeb9eb1801992
 +    // A launching activity can be rotated inside the OLD display for the
 +    // whole transition. Check display 0 on resume. While a fixed rotation
 +    // is pending, retire the old layout and wait for commit or cancellation.
-+    // Only the resulting angle crosses adb, never the activity name.
++    // Android's mksh reads logcat as a coprocess so the shell that adbd
++    // hangs up owns the reader and can stop it even on a quiet display.
 +    const QString command = QStringLiteral(R"sh(
 +since=$(date +%s.%N) || exit 1
 +snapshot() {
@@ -1208,8 +1237,10 @@ index f1e6dc9dfaa9aec20a5d273c746c291ed663ebb1..6ebe6a28ff9467f8f7fbeb9eb1801992
 +snapshot
 +logcat -b system -b events --uid=1000 -v tag -T "$since" \
 +    -e '^Override config changes=.* for displayId=0$|^\[[0-9]+,' \
-+    WindowManager:I wm_set_resumed_activity:I '*:S' |
-+while IFS= read -r line; do
++    WindowManager:I wm_set_resumed_activity:I '*:S' |&
++watcher=$!
++trap 'kill "$watcher" 2>/dev/null; exit' HUP INT TERM PIPE
++while IFS= read -rp line; do
 +    case "$line" in
 +        I/wm_set_resumed_activity:*) snapshot ;;
 +        I/WindowManager:\ Override*) printf '%s\n' "${line#*: }" || exit 1 ;;
@@ -1279,7 +1310,7 @@ index f1e6dc9dfaa9aec20a5d273c746c291ed663ebb1..6ebe6a28ff9467f8f7fbeb9eb1801992
          if (error == QProcess::FailedToStart) {
  #ifdef _WIN32
              // A persistent local setup error cannot be fixed by restarting
-@@ -215,4 +255,86 @@ void watchLeanDisplayRotation(QObject* owner, const QString& adb,
+@@ -215,4 +258,86 @@ void watchLeanDisplayRotation(QObject* owner, const QString& adb,
          }
      });
      stream->start();
@@ -1671,7 +1702,7 @@ index edc3c935e3dce1741b0438589fdee4ac930e9dd6..742ca738e0427a7810714c85531fb188
 \ No newline at end of file
 +};
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
-index cd5ebbcff6dee782541155a82d0f1b375ffa3cdd..3f97c46b54e3cccb5a3bf7e8d49df693902e6fa9 100644
+index cd5ebbcff6dee782541155a82d0f1b375ffa3cdd..1acd1f327b56d2c278e0f25c3c1a866f43a5bbc3 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
 @@ -1047,27 +1047,30 @@ void ToolWindow::createLeanTitleBar() {
@@ -1711,7 +1742,7 @@ index cd5ebbcff6dee782541155a82d0f1b375ffa3cdd..3f97c46b54e3cccb5a3bf7e8d49df693
 
      QPushButton* back = mLeanTitleBar->backButton();
      QObject::connect(back, &QPushButton::pressed, this,
-@@ -1119,22 +1122,24 @@ void ToolWindow::createNextTitleBar(bool volumeShown) {
+@@ -1119,45 +1122,53 @@ void ToolWindow::createNextTitleBar(bool volumeShown) {
              [window] { window->screenshot(); });
      connect(bar, &NextTitleBar::frameRateToggled, window,
              [window] { window->toggleGameFps(); });
@@ -1737,20 +1768,36 @@ index cd5ebbcff6dee782541155a82d0f1b375ffa3cdd..3f97c46b54e3cccb5a3bf7e8d49df693
      mEmulatorWindow->noteLeanGuestUserRotation(
              android::lean_title_bar::guestUserRotation(rotation));
 -    if (sUiEmuAgent && sUiEmuAgent->sensors) {
-+    if ((mWatchingLeanRotation || !mEmulatorWindow->attachedToRunningGuest()) &&
++    if ((mWatchingGuestRotation || !mEmulatorWindow->attachedToRunningGuest()) &&
 +        sUiEmuAgent && sUiEmuAgent->sensors) {
          sUiEmuAgent->sensors->setCoarseOrientation(
                  skin_rotation_to_coarse_orientation(static_cast<SkinRotation>(rotation)));
      }
-     if (mWatchingLeanRotation) {
-@@ -1150,14 +1155,18 @@ void ToolWindow::rotateLeanWindow(int rotation) {
-     mWatchingLeanRotation = true;
+-    if (mWatchingLeanRotation) {
+-        return;
+-    }
+-    // Boot sync has finished. An app may override the user rotation, so turn
+-    // the skin only when the default display actually changes.
++    watchGuestRotation();
++}
++
++void ToolWindow::watchGuestRotation() {
++    if (mWatchingGuestRotation) return;
++    // An app may override the user rotation, so turn the skin only when
++    // the default display actually changes.
+     auto* adb = mEmulatorWindow->getAdbInterface();
+     const std::string port = mEmulatorWindow->adbServerPort();
+     if (!adb || adb->serialString().empty() || port.empty()) {
+         return;
+     }
+-    mWatchingLeanRotation = true;
++    mWatchingGuestRotation = true;
      watchLeanDisplayRotation(this, QString::fromStdString(adb->adbPath()),
              QString::fromStdString(port),
              QString::fromStdString(adb->serialString()), [this](int rotation) {
 +#ifdef _WIN32
 +        if (rotation < 0) {
-+            mLeanRotate->displayTurned(-1);
++            if (mLeanRotate) mLeanRotate->displayTurned(-1);
 +            mEmulatorWindow->lostGuestRotation();
 +            return;
 +        }
@@ -1761,8 +1808,34 @@ index cd5ebbcff6dee782541155a82d0f1b375ffa3cdd..3f97c46b54e3cccb5a3bf7e8d49df693
 -        if (turned) {
 -            mLeanRotate->displayTurned();
 -        }
-+        mLeanRotate->displayTurned(int(skin));
++        if (mLeanRotate) mLeanRotate->displayTurned(int(skin));
      });
  }
 
  void ToolWindow::positionLeanTitleBar() {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
+index 24e125f362209bcadb6ae0aac440dd0c1b944414..e5a0988f5c1880565e6582f7d05c339eb61723b7 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
+@@ -154,8 +154,10 @@ public:
+     bool isLeanToolbar() const;
+     // Whether the window draws its own title bar with the navigation and
+     // window buttons (ModAVD#58): the lean toolbar on Windows, with a window.
+     static bool inWindowNav();
++    // The guest display also drives the standalone full-toolbar window.
++    void watchGuestRotation();
+     // What the window adds around the guest screen, in logical pixels: the
+     // title bar's height with inWindowNav(), nothing otherwise.
+     static QSize windowChrome();
+     LeanTitleBar* leanTitleBar() const { return mLeanTitleBar; }
+@@ -257,9 +259,9 @@ private:
+             mTouchpadWindow;
+     std::unique_ptr<Ui::ToolControls> mToolsUi;
+     LeanTitleBar* mLeanTitleBar = nullptr;
+     LeanRotateControl* mLeanRotate = nullptr;
+-    bool mWatchingLeanRotation = false;
++    bool mWatchingGuestRotation = false;
+     bool mStartedAdbStopProcess = false;
+     ShortcutKeyStore<QtUICommand> mShortcutKeyStore;
+     bool mIsExtendedWindowVisibleOnShow = false;
+     bool mIsVirtualSceneWindowVisibleOnShow = false;

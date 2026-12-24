@@ -1,0 +1,27 @@
+{
+  "format": "modavd-keymap",
+  "schemaVersion": 1,
+  "profiles": [{
+    "id": "rotation-hold",
+    "name": "Rotation probe",
+    "application": {"packageName": "org.modavd.test.rotation"},
+    "viewport": {"displayId": 0, "width": 1280, "height": 720, "rotation": 0},
+    "bindings": [
+      {
+        "id": "top-left",
+        "trigger": {"type": "button", "device": "mouse", "code": "MouseBack"},
+        "action": {"type": "hold", "point": [0.13, 0.16]}
+      },
+      {
+        "id": "top-right",
+        "trigger": {"type": "button", "device": "mouse", "code": "MouseRight"},
+        "action": {"type": "hold", "point": [0.87, 0.16]}
+      },
+      {
+        "id": "bottom-right",
+        "trigger": {"type": "button", "device": "mouse", "code": "MouseForward"},
+        "action": {"type": "hold", "point": [0.87, 0.84]}
+      }
+    ]
+  }]
+}
