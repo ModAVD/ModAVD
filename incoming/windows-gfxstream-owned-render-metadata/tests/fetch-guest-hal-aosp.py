@@ -73,6 +73,55 @@ for p in lock["projects"]:
     assert (markers / p["path"].replace("/", "__")).read_text().strip() == p["commit"]
 print("All pinned source and toolchain checkouts completed.", flush=True)
 
+# The original graphics/common source cone omits four real AIDL dependencies.
+# Preserve the large base source cache key and fetch only the additional trees
+# at their exact Android17 gitlinks. Never change an AIDL frozen declaration.
+supplements = [
+    {
+        "path": "hardware/interfaces",
+        "url": "https://android.googlesource.com/platform/hardware/interfaces",
+        "commit": "0162af698935100a590b7359581ac8b1b80693e5",
+        "cone": ["security", "drm", "input"],
+    },
+    {
+        "path": "frameworks/hardware/interfaces",
+        "url": "https://android.googlesource.com/platform/frameworks/hardware/interfaces",
+        "commit": "9de6d032a248523c22d0bd86e224d1762355c41e",
+        "cone": ["stats"],
+    },
+]
+extra = top.parent / "guest-hal-aidl-supplement"
+for p in supplements:
+    marker = markers / (p["path"].replace("/", "__") + "__aidl-extra")
+    dest = top / p["path"]
+    if marker.exists() and marker.read_text().strip() == p["commit"]:
+        assert all((dest / d).is_dir() for d in p["cone"])
+        continue
+    disk_guard()
+    fetch.fetch_project(extra, p, clang, rust)
+    source = extra / p["path"]
+    if dest.exists():
+        # The base hardware/interfaces project is already at this same pin.
+        assert p["path"] == "hardware/interfaces"
+        base_pin = next(v for v in lock["projects"] if v["path"] == p["path"])["commit"]
+        assert base_pin == p["commit"]
+        for directory in p["cone"]:
+            assert not (dest / directory).exists()
+            shutil.copytree(source / directory, dest / directory, symlinks=True)
+    else:
+        shutil.copytree(source, dest, symlinks=True)
+    marker.write_text(p["commit"] + "\n")
+    shutil.rmtree(source)
+keymint = top / "hardware/interfaces/security/keymint/aidl/Android.bp"
+assert '"android.hardware.security.keymint-V5"' in keymint.read_text()
+for path in (
+    "hardware/interfaces/drm/common/aidl/Android.bp",
+    "hardware/interfaces/input/common/aidl/Android.bp",
+    "frameworks/hardware/interfaces/stats/aidl/Android.bp",
+):
+    assert (top / path).is_file()
+print("Pinned AIDL security/drm/input/stats imports materialized.", flush=True)
+
 # This product only asks Soong for the vendor Vulkan HAL; no emu_img_zip or system image.
 device = top / "device/modavd/guest_vulkan_qa"
 device.mkdir(parents=True, exist_ok=True)
