@@ -27,38 +27,41 @@ Content-Transfer-Encoding: 8bit
 
 Refs ModAVD/ModAVD#859
 ---
- .../skin/qt/extended-pages/battery-page.cpp   | 12 +++++-
- .../skin/qt/extended-pages/battery-page.h     |  3 ++
+ .../skin/qt/extended-pages/battery-page.cpp   | 15 ++++++-
+ .../skin/qt/extended-pages/battery-page.h     |  5 +++
  .../extended-pages/virtual-sensors-page.cpp   |  6 +++
  .../src/android/skin/qt/emulator-qt-window.h  |  3 ++
- .../src/android/skin/qt/extended-window.cpp   |  7 ++++
- .../src/android/skin/qt/extended-window.h     |  3 ++
+ .../src/android/skin/qt/extended-window.cpp   |  8 ++++
+ .../src/android/skin/qt/extended-window.h     |  4 ++
  .../src/android/skin/qt/tool-window.cpp       | 42 ++++++++++++++++++-
- .../src/android/skin/qt/tool-window.h         |  3 ++
- 8 files changed, 77 insertions(+), 2 deletions(-)
+ .../src/android/skin/qt/tool-window.h         |  5 +++
+ 8 files changed, 86 insertions(+), 2 deletions(-)
 
 diff --git a/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.cpp b/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.cpp
-index ad3c7878..58874a19 100644
+index ad3c7878..57c26e8a 100644
 --- a/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.cpp
 +++ b/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.cpp
-@@ -163,6 +163,16 @@ BatteryPage::BatteryPage(QWidget* parent)
+@@ -163,6 +163,19 @@ BatteryPage::BatteryPage(QWidget* parent)
  
  BatteryPage::~BatteryPage() = default;
  
 +static bool sSavedStateSent = false;
 +
 +// static
-+void BatteryPage::sendSavedState() {
-+    if (getConsoleAgents()->settings->hw()->hw_battery) {
-+        GrpcBatteryController().setBattery(loadBatteryState(false));
-+        sSavedStateSent = true;
++std::unique_ptr<BatteryController> BatteryPage::sendSavedState() {
++    if (!getConsoleAgents()->settings->hw()->hw_battery) {
++        return nullptr;
 +    }
++    auto controller = std::make_unique<GrpcBatteryController>();
++    controller->setBattery(loadBatteryState(false));
++    sSavedStateSent = true;
++    return controller;
 +}
 +
  void BatteryPage::setControllerForTest(
          std::unique_ptr<BatteryController> controller) {
      mController = std::move(controller);
-@@ -188,7 +198,7 @@ void BatteryPage::setBatteryAgent(const QAndroidBatteryAgent* agent) {
+@@ -188,7 +201,7 @@ void BatteryPage::setBatteryAgent(const QAndroidBatteryAgent* agent) {
      }
  
      initializeController(agent);
@@ -68,16 +71,18 @@ index ad3c7878..58874a19 100644
      }
      mInitialized = true;
 diff --git a/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.h b/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.h
-index c49ba9cd..1738d971 100644
+index c49ba9cd..f3e6ad85 100644
 --- a/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.h
 +++ b/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.h
-@@ -34,6 +34,9 @@ public:
+@@ -34,6 +34,11 @@ public:
  
      // The battery agent is now passed in, not set statically.
      void setBatteryAgent(const QAndroidBatteryAgent* agent);
 +    // Gives the emulator, a process of its own, the battery that was saved for
 +    // this AVD, as a page does when it is built with the window.
-+    static void sendSavedState();
++    // Keep the controller as long as the window: all share one connection to
++    // the emulator, and the end of a controller cancels everything on it.
++    static std::unique_ptr<BatteryController> sendSavedState();
      void setControllerForTest(std::unique_ptr<BatteryController> controller);
  
  protected:
@@ -113,39 +118,41 @@ index 3da59915..e66f47fa 100644
      // hw.initialOrientation), for the rotate button.
      void followGuestRotation(SkinRotation rot);
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.cpp
-index 10c3125b..c129dbad 100644
+index 10c3125b..3f83f134 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.cpp
-@@ -500,6 +500,13 @@ void ExtendedWindow::injectAgents(const UiEmuAgent* agent) {
+@@ -500,6 +500,14 @@ void ExtendedWindow::injectAgents(const UiEmuAgent* agent) {
  }
  
  
 +// static
-+void ExtendedWindow::applySavedSettings() {
-+    BatteryPage::sendSavedState();
++std::shared_ptr<void> ExtendedWindow::applySavedSettings() {
++    std::shared_ptr<void> sender = BatteryPage::sendSavedState();
 +    getConsoleAgents()->settings->set_enforce_keycode_forwarding(
 +            SettingsPage::getEnforceKeycodeForwarding());
++    return sender;
 +}
 +
  // static
  void ExtendedWindow::setAgent(const UiEmuAgent* agentPtr) {
      if (agentPtr) {
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.h
-index b5cd0926..cd5184ca 100644
+index b5cd0926..0bdc0bde 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.h
-@@ -57,6 +57,9 @@ public:
+@@ -57,6 +57,10 @@ public:
      ~ExtendedWindow();
  
      static void setAgent(const UiEmuAgent* agentPtr);
 +    // What building the window at start does for others than its pages, for a
 +    // ToolWindow that builds it only when somebody opens it.
-+    static void applySavedSettings();
++    // Keep what it returns as long as the ToolWindow, as the pages would be.
++    static std::shared_ptr<void> applySavedSettings();
      void sendMetricsOnShutDown() override;
  
      void show() override;
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
-index 9c6b9f35..4c43d538 100644
+index 9c6b9f35..078524b8 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
 @@ -239,6 +239,26 @@ bool ToolWindow::inWindowNav() {
@@ -226,14 +233,14 @@ index 9c6b9f35..4c43d538 100644
      win->runOnUiThread(
              [this, agentPtr] {
 +                if (extendedWindowOnDemand()) {
-+                    ExtendedWindow::applySavedSettings();
++                    mSavedSettings = ExtendedWindow::applySavedSettings();
 +                    return;
 +                }
                  int elapsedUs = 0;
                  android::base::measure(elapsedUs, [this, agentPtr] {
                      mExtendedWindow.get()->injectAgents(agentPtr);
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
-index 7fe7dcd3..b3cbea10 100644
+index 7fe7dcd3..35ba8526 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
 @@ -157,6 +157,9 @@ public:
@@ -246,3 +253,12 @@ index 7fe7dcd3..b3cbea10 100644
      // What the window adds around the guest screen, in logical pixels: the
      // title bar's height with inWindowNav(), nothing otherwise.
      static QSize windowChrome();
+@@ -251,6 +254,8 @@ private:
+                                    ToolWindow*,
+                                    void (ToolWindow::*)(ExtendedBaseWindow*)>
+             mExtendedWindow;
++    // Of an ExtendedWindow that is not there yet.
++    std::shared_ptr<void> mSavedSettings;
+     android::base::MemberOnDemandT<WindowHolder<VirtualSceneControlWindow>,
+                                    ToolWindow*,
+                                    void (ToolWindow::*)(
