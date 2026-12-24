@@ -1,0 +1,31 @@
+{
+  "android17_superproject": "d6985d7ea38e602e9b1c94e2ebcbafacd7cc9892",
+  "projects": [
+    {
+      "id": "highway",
+      "path": "external/google-highway",
+      "url": "https://android.googlesource.com/platform/external/google-highway",
+      "commit": "94b90ab8cb9df9b3719a64751ea2fcb62caa3391",
+      "modules": [
+        "^hwy_headers_only$",
+        "^libhwy$"
+      ],
+      "initial": true
+    },
+    {
+      "id": "server-configurable-flags",
+      "path": "system/server_configurable_flags",
+      "url": "https://android.googlesource.com/platform/system/server_configurable_flags",
+      "commit": "5069ba739faebf91ae72096577ae17e13061af72",
+      "modules": [
+        "^server_configurable_flags$",
+        "^libflags_rust"
+      ],
+      "initial": true,
+      "patterns": [
+        "/Android.bp",
+        "/libflags/"
+      ]
+    }
+  ]
+}

@@ -119,7 +119,7 @@ with subprocess.Popen([ninja,"-f",graph,"-t","commands",*targets],stdout=subproc
         match=re.search(r"missing dependencies:\s*(.*?)'\s*&& false",command)
         if not match:
             raise SystemExit("Cannot parse selected Soong missing-module rule: "+command)
-        names.update(re.findall(r"[A-Za-z0-9_@.+:-]+",match[1]))
+        names.update(re.findall(r"(?://[A-Za-z0-9_@.+/-]+:)?[A-Za-z0-9_@.+:-]+",match[1]))
         print(command.rstrip(),file=sys.stderr)
     if proc.wait():
         raise SystemExit("Cannot enumerate exact native and policy build targets")

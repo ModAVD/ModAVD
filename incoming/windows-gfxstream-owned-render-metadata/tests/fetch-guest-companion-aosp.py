@@ -29,8 +29,12 @@ if subprocess.check_output(["git", "-C", str(tools), "rev-parse", "HEAD"], text=
 sys.path.insert(0, str(tools / "scripts"))
 import fetch_source as fetch
 import lock as android_lock
-projects = {x["id"]: x for x in lock["projects"]}
-assert len(projects) == len(lock["projects"])
+native_deps = json.loads((here / "guest-companion-native-deps-lock.json").read_text())
+if native_deps["android17_superproject"] != lock["android17_superproject"]:
+    raise RuntimeError("Android17 native dependency pin mismatch")
+locked_projects = lock["projects"] + native_deps["projects"]
+projects = {x["id"]: x for x in locked_projects}
+assert len(projects) == len(locked_projects)
 markers = overlay / ".sources"
 markers.mkdir(exist_ok=True)
 installed = top / ".modavd-companion-source-checks"
@@ -304,7 +308,10 @@ else:
     new={}
     blocked=[]
     for module in missing:
-        owners=[x for x in projects.values() if any(re.search(pattern,module) for pattern in x["modules"])]
+        namespace, separator, name = module[2:].rpartition(":") if module.startswith("//") else ("", "", module)
+        owners=[x for x in projects.values()
+                if (not separator or namespace == x["path"] or namespace.startswith(x["path"]+"/"))
+                and any(re.search(pattern,name) for pattern in x["modules"])]
         # No guessed repository fetch. The actual graph must name a module with
         # one known, not-yet-materialized pinned owner.
         candidates=[x for x in owners if not (installed / x["id"]).is_file()]

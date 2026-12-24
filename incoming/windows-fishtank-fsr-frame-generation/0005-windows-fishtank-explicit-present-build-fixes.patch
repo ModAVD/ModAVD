@@ -1,5 +1,5 @@
 From 9a37f48a56a668e350886c88cbfe020c97ddb1ca Mon Sep 17 00:00:00 2001
-From: ModAVD local build <modavd-build@localhost>
+From: wess09 <152146621+wess09@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 21:27:46 +0800
 Subject: [PATCH] fix(fishtank): compile the explicit renderer receiver with
  actual Streamline SDK

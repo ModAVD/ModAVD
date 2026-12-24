@@ -11,6 +11,7 @@ on:
       - 'incoming/windows-gfxstream-owned-render-metadata/tests/build-guest-qa.sh'
       - 'incoming/windows-gfxstream-owned-render-metadata/tests/verify-guest-hal.py'
       - 'incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-aosp-lock.json'
+      - 'incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-native-deps-lock.json'
       - 'incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-product-lock.json'
       - 'incoming/windows-gfxstream-owned-render-metadata/tests/fetch-guest-companion-aosp.py'
       - 'incoming/windows-gfxstream-owned-render-metadata/tests/build-guest-companions.sh'

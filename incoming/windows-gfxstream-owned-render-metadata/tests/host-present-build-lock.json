@@ -26,7 +26,7 @@
         },
         {
           "file": "incoming/windows-gfxstream-owned-render-metadata/0005-windows-gfxstream-explicit-present-build-fixes.patch",
-          "sha256": "fd1062b5603a830b8fd700b57eda48c97e5dde270deb0448811016a6241f917a"
+          "sha256": "d4f8e2b486ba2ed55ac78c73265ad66049e19cd8ec5c8910eb0f4114ab0c277c"
         }
       ]
     },
@@ -81,7 +81,7 @@
       },
       {
         "file": "incoming/windows-fishtank-fsr-frame-generation/0005-windows-fishtank-explicit-present-build-fixes.patch",
-        "sha256": "4eb397a1d85d988087b4cd944a53c9f45b2a35ceeeff4b3e1d787b2cd70daf14"
+        "sha256": "b1bad364ef5a13a26a608f0058e1aea8a657dec0854102adfe98d5ecc7a16606"
       }
     ]
   }
