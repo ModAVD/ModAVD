@@ -1,0 +1,887 @@
+From dc7ad92454bfee04e49b1c8008b07a0069d02a0c Mon Sep 17 00:00:00 2001
+From: ClozyA <133191303+ClozyA@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:49:26 +0800
+Subject: [PATCH] windows-next: add F11 borderless fullscreen for lean window
+
+Add borderless full screen covering the nearest monitor (including the taskbar) on the Windows lean window, toggled via F11 or the More menu. Preserve pre-full-screen normal/maximized placement across enter/exit and when closing while full screen (so user_config_done does not save (0, 0)), re-fit on WM_DISPLAYCHANGE / WM_DPICHANGED / minimize or hide restore, disable full screen while the Windows boot cover is active, block SC_MAXIMIZE/SC_MOVE/SC_SIZE and route all edges (including y=0 status bar pull-down) to HTCLIENT, and explain why F11 cannot be bound in the keymap capture dialog.
+
+Refs ModAVD/ModAVD#854
+
+Change-Id: I3e7f9a060f38abdd85f2478039411e774641da6a
+---
+ .../android/skin/qt/emulator-container.cpp    | 121 ++++++++++++-
+ .../src/android/skin/qt/emulator-container.h  |  11 ++
+ .../android/skin/qt/emulator-qt-window.cpp    |   6 +
+ .../android/skin/qt/modavd-keymap-capture.cpp |   8 +
+ .../skin/qt/native-event-filter-factory.cpp   |  38 ++++
+ .../src/android/skin/qt/next-panel.cpp        |  13 +-
+ .../src/android/skin/qt/next-panel.h          |   4 +-
+ .../src/android/skin/qt/next-title-bar.cpp    |  15 +-
+ .../src/android/skin/qt/next-title-bar.h      |   7 +
+ .../src/android/skin/qt/tool-window.cpp       |  23 ++-
+ .../android/skin/qt/windows-lean-frame.cpp    | 168 ++++++++++++++++++
+ .../src/android/skin/qt/windows-lean-frame.h  |  34 ++++
+ .../include/android/lean-window-frame.h       |   8 +
+ .../src/android/lean-window-frame.cpp         |   7 +
+ .../android/lean-window-frame_unittest.cpp    |  33 ++++
+ 15 files changed, 482 insertions(+), 14 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+index 1127fd17..2f94fb5b 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+@@ -67,6 +67,7 @@ class QStyle;
+ #include <QPushButton>
+ 
+ #include "android/skin/qt/lean-title-bar.h"
++#include "android/skin/qt/next-title-bar.h"
+ #include "android/skin/qt/windows-boot-cover.h"
+ #include "android/skin/qt/windows-lean-frame.h"
+ #include "android/skin/qt/windows-native-window.h"
+@@ -137,6 +138,7 @@ static WindowsLeanFrame::Geometry leanFrameGeometry(
+             container->minimumSize() - ToolWindow::windowChrome();
+     g.minGuestWidth = std::max(1, device(minGuest.width()));
+     g.minGuestHeight = std::max(1, device(minGuest.height()));
++    g.fullScreen = container->isLeanFullScreen();
+     return g;
+ }
+ #endif
+@@ -388,6 +390,24 @@ void EmulatorContainer::changeEvent(QEvent* event) {
+         case QEvent::WindowStateChange:
+             updateLeanMargins();
+             mEmulatorWindow->updateStreamPaused();
++#ifdef _WIN32
++            if (mLeanFullScreen && !(windowState() & Qt::WindowMinimized) &&
++                mLeanFrame && internalWinId()) {
++                QTimer::singleShot(0, this, [this] {
++                    if (mLeanFullScreen && mLeanFrame && internalWinId() &&
++                        !(windowState() & Qt::WindowMinimized)) {
++                        if (ToolWindow* tw = mEmulatorWindow->toolWindow()) {
++                            if (LeanTitleBar* bar = tw->leanTitleBar()) {
++                                bar->setVisible(false);
++                            }
++                        }
++                        mLeanFrame->fitFullScreenMonitor(internalWinId());
++                        updateLeanMargins();
++                        slot_resizeDone();
++                    }
++                });
++            }
++#endif
+             // Strictly preventing the maximizing (called "zooming" on OS X) of
+             // a window is hard - it changes by host, and even by window manager
+             // on Linux. Therefore, we counteract it by seeing if the window
+@@ -565,6 +585,11 @@ void EmulatorContainer::keyReleaseEvent(QKeyEvent* event) {
+ 
+ void EmulatorContainer::moveEvent(QMoveEvent* event) {
+     QScrollArea::moveEvent(event);
++    if (!mLeanFullScreen && !isWindowMaximized() &&
++        !(windowState() & Qt::WindowMinimized)) {
++        mPreFullScreenPos = geometry().topLeft();
++        mHasPreFullScreenPos = true;
++    }
+     mEmulatorWindow->simulateWindowMoved(event->pos());
+     if (mEmulatorWindow->toolWindow()) {
+         mEmulatorWindow->toolWindow()->dockMainWindow();
+@@ -614,6 +639,22 @@ void EmulatorContainer::showEvent(QShowEvent* event) {
+     updateLeanMargins();
+     if (mLeanFrame) {
+         applyLeanFrame();
++        if (mLeanFullScreen && !(windowState() & Qt::WindowMinimized) &&
++            internalWinId()) {
++            QTimer::singleShot(0, this, [this] {
++                if (mLeanFullScreen && mLeanFrame && internalWinId() &&
++                    !(windowState() & Qt::WindowMinimized)) {
++                    if (ToolWindow* tw = mEmulatorWindow->toolWindow()) {
++                        if (LeanTitleBar* bar = tw->leanTitleBar()) {
++                            bar->setVisible(false);
++                        }
++                    }
++                    mLeanFrame->fitFullScreenMonitor(internalWinId());
++                    updateLeanMargins();
++                    slot_resizeDone();
++                }
++            });
++        }
+         if (!mLeanFrameThemeConnected) {
+             mLeanFrameThemeConnected = true;
+             // The border, if Windows changes it with the theme, or the title
+@@ -722,7 +763,7 @@ void EmulatorContainer::stopResizeTimer() {
+ 
+ void EmulatorContainer::applyLeanFrame() {
+ #ifdef _WIN32
+-    if (mLeanFrame && internalWinId()) {
++    if (mLeanFrame && internalWinId() && !mLeanFullScreen) {
+         WindowsLeanFrame::apply(internalWinId(), LeanTitleBar::darkTheme());
+     }
+ #endif
+@@ -741,8 +782,9 @@ QRect EmulatorContainer::leanTitleBarGeometry() const {
+ 
+ void EmulatorContainer::updateLeanMargins() {
+     QMargins inset;
++    const int titleHeight = mLeanFullScreen ? 0 : mLeanTitleBarHeight;
+ #ifdef _WIN32
+-    if (mLeanFrame && internalWinId()) {
++    if (mLeanFrame && internalWinId() && !mLeanFullScreen) {
+         // A maximized window hangs over the screen by its frame, which here
+         // is client area: nothing goes there.
+         const WindowsLeanFrame::Overhang over =
+@@ -755,12 +797,12 @@ void EmulatorContainer::updateLeanMargins() {
+                          logical(over.right), logical(over.bottom));
+     }
+     publishBootContentTop(internalWinId(),
+-                          qRound((inset.top() + mLeanTitleBarHeight) *
++                          qRound((inset.top() + titleHeight) *
+                                  devicePixelRatioF()));
+ #endif
+     const bool changed = inset != mLeanInset;
+     mLeanInset = inset;
+-    setViewportMargins(inset.left(), inset.top() + mLeanTitleBarHeight,
++    setViewportMargins(inset.left(), inset.top() + titleHeight,
+                        inset.right(), inset.bottom());
+     if (changed) {
+         // The title bar moves with it, and the guest screen has another room
+@@ -788,6 +830,9 @@ bool EmulatorContainer::letterboxes() const {
+ 
+ bool EmulatorContainer::heldBySystem() const {
+ #ifdef _WIN32
++    if (mLeanFullScreen) {
++        return true;
++    }
+     return mLeanFrame && internalWinId() &&
+            WindowsLeanFrame::heldBySystem(internalWinId());
+ #else
+@@ -798,7 +843,7 @@ bool EmulatorContainer::heldBySystem() const {
+ bool EmulatorContainer::isWindowMaximized() const {
+ #ifdef _WIN32
+     if (mLeanFrame && internalWinId()) {
+-        return WindowsLeanFrame::isMaximized(internalWinId());
++        return !mLeanFullScreen && WindowsLeanFrame::isMaximized(internalWinId());
+     }
+ #endif
+     return isMaximized();
+@@ -806,6 +851,10 @@ bool EmulatorContainer::isWindowMaximized() const {
+ 
+ void EmulatorContainer::toggleMaximized() {
+ #ifdef _WIN32
++    if (mLeanFullScreen) {
++        setLeanFullScreen(false);
++        return;
++    }
+     if (mLeanFrame && internalWinId()) {
+         WindowsLeanFrame::toggleMaximized(internalWinId());
+         return;
+@@ -818,6 +867,68 @@ void EmulatorContainer::toggleMaximized() {
+     }
+ }
+ 
++void EmulatorContainer::setLeanFullScreen(bool fullScreen) {
++#ifdef _WIN32
++    if (!mLeanFrame || !internalWinId() || mLeanFullScreen == fullScreen) {
++        return;
++    }
++    if (fullScreen && windowsBootCoverActive(internalWinId())) {
++        return;
++    }
++    ToolWindow* tw = mEmulatorWindow->toolWindow();
++    LeanTitleBar* bar = tw ? tw->leanTitleBar() : nullptr;
++    if (auto* next = qobject_cast<NextTitleBar*>(bar)) {
++        next->dismissPanel();
++    }
++    if (fullScreen && !isWindowMaximized() &&
++        !(windowState() & Qt::WindowMinimized)) {
++        mPreFullScreenPos = geometry().topLeft();
++        mHasPreFullScreenPos = true;
++    }
++    mLeanFullScreen = fullScreen;
++    if (bar) {
++        bar->setVisible(!fullScreen);
++    }
++    mLeanFrame->setFullScreen(internalWinId(), fullScreen,
++                              LeanTitleBar::darkTheme());
++    if (fullScreen && !mHasPreFullScreenPos) {
++        int devX = 0;
++        int devY = 0;
++        if (mLeanFrame->savedNormalScreenPos(internalWinId(), &devX, &devY)) {
++            const double dpr = std::max(1.0, devicePixelRatioF());
++            mPreFullScreenPos = QPoint(static_cast<int>(std::lround(devX / dpr)),
++                                       static_cast<int>(std::lround(devY / dpr)));
++            mHasPreFullScreenPos = true;
++        }
++    }
++    updateLeanMargins();
++    if (tw && !fullScreen) {
++        tw->dockMainWindow();
++    }
++    QTimer::singleShot(0, this, [this] { slot_resizeDone(); });
++    if (fullScreen) {
++        const QString hint =
++                mEmulatorWindow->hasKeymap()
++                        ? leanText("Press F11 to exit full screen (exit first "
++                                   "for emergency stop)",
++                                   "按 F11 退出全屏（急停请先按 F11 退出）")
++                        : leanText("Press F11 to exit full screen",
++                                   "按 F11 退出全屏");
++        if (auto* next = qobject_cast<NextTitleBar*>(bar)) {
++            next->showHintNotice(hint, QStringLiteral("full_screen"));
++        } else {
++            mEmulatorWindow->showLeanNotice(hint);
++        }
++    }
++#else
++    (void)fullScreen;
++#endif
++}
++
++void EmulatorContainer::toggleLeanFullScreen() {
++    setLeanFullScreen(!mLeanFullScreen);
++}
++
+ bool EmulatorContainer::nativeEvent(const QByteArray& eventType,
+                                     void* message,
+                                     qintptr* result) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.h
+index a1fad664..adad7e27 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.h
+@@ -104,6 +104,14 @@ public:
+     // the window, or restores it when it is maximized. On Windows that is the
+     // system command a double click on the title bar gives.
+     void toggleMaximized();
++    // Borderless full screen on the Windows lean window: hides the lean title
++    // bar, covers the nearest monitor including the taskbar, and restores the
++    // previous normal/maximized placement on exit.
++    bool isLeanFullScreen() const { return mLeanFullScreen; }
++    void setLeanFullScreen(bool fullScreen);
++    void toggleLeanFullScreen();
++    bool hasPreFullScreenPos() const { return mHasPreFullScreenPos; }
++    QPoint preFullScreenPos() const { return mPreFullScreenPos; }
+ 
+ protected:
+     bool nativeEvent(const QByteArray& eventType,
+@@ -165,6 +173,9 @@ private:
+     std::unique_ptr<WindowsLeanFrame> mLeanFrame;
+     bool mLeanFrameThemeConnected = false;
+ #endif
++    bool mLeanFullScreen = false;
++    bool mHasPreFullScreenPos = false;
++    QPoint mPreFullScreenPos;
+     std::unique_ptr<android::base::RaiiEventListener<
+             android::DisplayPowerModeNotificationSupport,
+             android::DisplayPowerModeChangeEvent>>
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 0e25b4e2..2d3fe34e 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -2968,6 +2968,12 @@ void EmulatorQtWindow::slot_getWindowPos(int* xx,
+     // is NOT what we want.
+ 
+     QSemaphoreReleaser semReleaser(semaphore);
++    if (mContainer.isLeanFullScreen() && mContainer.hasPreFullScreenPos()) {
++        const QPoint pos = mContainer.preFullScreenPos();
++        *xx = pos.x();
++        *yy = pos.y();
++        return;
++    }
+     QRect geom = mContainer.geometry();
+ 
+     *xx = geom.x();
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp
+index 6d8d1921..8db7b1c5 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp
+@@ -137,6 +137,14 @@ class KeyCaptureDialog : public QDialog {
+             return;
+         }
+         mBare.clear();
++#ifdef _WIN32
++        if (event->key() == Qt::Key_F11) {
++            mPrompt->setText(
++                    ui("F11 toggles full screen and cannot be bound here. Try another key.",
++                       "F11 用于切换全屏，无法绑定为游戏按键，请换一个按键。"));
++            return;
++        }
++#endif
+         const bool alt = names.contains("Alt");
+         const bool control = names.contains("Control");
+         const bool reserved = (code == "Escape" && (alt || control)) ||
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
+index c45d7c64..eab43a9b 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
+@@ -170,6 +170,36 @@ public:
+                     return false;
+                 }
+                 const bool heldDown = (ev->lParam & (1 << 30)) != 0;
++                if (ev->message == WM_KEYDOWN && ev->wParam == VK_F11 &&
++                    window && !window->keymapEditing() &&
++                    window->containerWindow()->letterboxes()) {
++                    const HWND root = GetAncestor(ev->hwnd, GA_ROOT);
++                    const HWND keyWin = reinterpret_cast<HWND>(
++                            window->hostImeKeyWindow());
++                    const bool noMods =
++                            (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
++                            (GetKeyState(VK_MENU) & 0x8000) == 0 &&
++                            (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
++                            (GetKeyState(VK_LWIN) & 0x8000) == 0 &&
++                            (GetKeyState(VK_RWIN) & 0x8000) == 0;
++                    if (root == keyWin && noMods) {
++                        if (!heldDown) {
++                            mFullScreenKeyConsumed = true;
++                            EmulatorContainer* container =
++                                    window->containerWindow();
++                            QMetaObject::invokeMethod(
++                                    container,
++                                    [container] {
++                                        container->toggleLeanFullScreen();
++                                    },
++                                    Qt::QueuedConnection);
++                        }
++                        if (mFullScreenKeyConsumed) {
++                            if (result) *result = 0;
++                            return true;
++                        }
++                    }
++                }
+                 if (window && window->titleBarTakesKey(nativeScancode, heldDown)) {
+                     return false;
+                 }
+@@ -237,6 +267,11 @@ public:
+                             modifier, scancode, forwarded, deferred);
+                 }
+             } else if (ev->message == WM_KEYUP || ev->message == WM_SYSKEYUP) {
++                if (ev->wParam == VK_F11 && mFullScreenKeyConsumed) {
++                    mFullScreenKeyConsumed = false;
++                    if (result) *result = 0;
++                    return true;
++                }
+                 // A key up in any window is up. In text mode the input method
+                 // may take it (VK_PROCESSKEY), and Qt drops it; a key pressed
+                 // the usual way still has to be released in the guest.
+@@ -262,6 +297,9 @@ public:
+         }
+         return false;
+     }
++
++private:
++    bool mFullScreenKeyConsumed = false;
+ };
+ 
+ #endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
+index 89ad1e99..58e960eb 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
+@@ -77,6 +77,8 @@ const char* iconShapes(const QString& name) {
+              R"(<path d="M4 8.25V6.5A2.5 2.5 0 0 1 6.5 4h1.75M15.75 4h1.75A2.5 2.5 0 0 1 20 6.5v1.75M20 15.75v1.75a2.5 2.5 0 0 1-2.5 2.5h-1.75M8.25 20H6.5A2.5 2.5 0 0 1 4 17.5v-1.75"/><circle cx="12" cy="12" r="3.25"/>)"},
+             {"quick_settings",
+              R"(<path d="M4 8h5M13 8h7M4 16h10M18 16h2"/><circle cx="11" cy="8" r="2"/><circle cx="16" cy="16" r="2"/>)"},
++            {"full_screen",
++             R"(<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>)"},
+             {"frame_rate",
+              R"(<path d="M5.3 17.75a8.5 8.5 0 1 1 13.4 0"/><path d="M12 13l3.6-4.1"/>)"},
+             {"stop",
+@@ -656,8 +658,9 @@ void Panel::paintEvent(QPaintEvent*) {
+                             kPanelRadius);
+ }
+ 
+-Notice::Notice(QWidget* window, const QString& text, bool dark)
+-    : QWidget(window), mText(text), mDark(dark) {
++Notice::Notice(QWidget* window, const QString& text, bool dark,
++               const QString& icon)
++    : QWidget(window), mText(text), mIcon(icon), mDark(dark) {
+     setAttribute(Qt::WA_TransparentForMouseEvents);
+     setAccessibleName(text);
+     QTimer::singleShot(kNoticeMs, this, &QObject::deleteLater);
+@@ -678,8 +681,10 @@ void Notice::paintEvent(QPaintEvent*) {
+     painter.setBrush(colors.panel);
+     painter.setPen(QPen(colors.line, 1));
+     painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10);
+-    drawIcon(painter, QStringLiteral("alert"), QRectF(14, (height() - 16) / 2.0, 16, 16),
+-             colors.accentText, 2);
++    const QColor iconColor =
++            mIcon == QLatin1String("alert") ? colors.accentText : colors.quiet;
++    drawIcon(painter, mIcon, QRectF(14, (height() - 16) / 2.0, 16, 16),
++             iconColor, 2);
+     painter.setFont(sized(font(), 13));
+     painter.setPen(colors.text);
+     const QRect room = rect().adjusted(38, 0, -14, 0);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h
+index a3a62f64..e18e6d02 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h
+@@ -193,7 +193,8 @@ private:
+ class Notice final : public QWidget {
+ public:
+     // |window| is the title bar's; the notice sits at |top| in its middle.
+-    Notice(QWidget* window, const QString& text, bool dark);
++    Notice(QWidget* window, const QString& text, bool dark,
++           const QString& icon = QStringLiteral("alert"));
+     void place(int top);
+ 
+ protected:
+@@ -201,6 +202,7 @@ protected:
+ 
+ private:
+     const QString mText;
++    const QString mIcon;
+     const bool mDark;
+ };
+ 
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+index bfd038ec..6deecff9 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+@@ -493,9 +493,16 @@ void NextTitleBar::setQuickSettingsAvailable(bool available,
+     refreshPanel();
+ }
+ 
++void NextTitleBar::showHintNotice(const QString& text, const QString& icon) {
++    delete mNotice;
++    mNotice = new next_ui::Notice(mWindow, text, mDark, icon);
++    placeNotice();
++    mNotice->show();
++}
++
+ void NextTitleBar::placeNotice() {
+     if (mNotice) {
+-        mNotice->place(geometry().bottom() + 1 + 8);
++        mNotice->place(isVisible() ? geometry().bottom() + 1 + 8 : 12);
+     }
+ }
+ 
+@@ -1009,6 +1016,12 @@ void NextTitleBar::fillMenu(next_ui::Panel* menu) {
+     if (!qsEnabled) {
+         qs->setNote(guestReady() ? mQuickSettingsReason : starting);
+     }
++    next_ui::Row* fs = menu->addRow(leanText("Full screen", "全屏"),
++                                    [this] { emit fullScreenToggled(); });
++    fs->setIconName(QStringLiteral("full_screen"));
++    fs->setEnabled(mButtonsEnabled && !mBootCovered);
++    fs->setNote(QStringLiteral("F11"));
++    fs->setTicked(mFullScreen && mFullScreen());
+     menu->addLine();
+     next_ui::Row* rate = menu->addRow(leanText("Show Android FPS", "显示安卓帧率"),
+                                       [this] { emit frameRateToggled(); });
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+index 7fd5f7ce..036d7dcf 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+@@ -46,6 +46,7 @@ public:
+     void setKeymapStopState(bool visible, bool stopped) override;
+     void setRotating(bool rotating) override;
+     bool showNotice(const QString& text) override;
++    void showHintNotice(const QString& text, const QString& icon);
+ 
+     void enableAppTabs() override;
+     void setAppTabs(const QList<AppTab>& tabs, const QString& activeId,
+@@ -59,11 +60,16 @@ public:
+     void setRotateNote(std::function<QString()> note) { mRotateNote = std::move(note); }
+     void setFrameRateShown(std::function<bool()> shown) { mFrameRateShown = std::move(shown); }
+     void setQuickSettingsAvailable(bool available, const QString& reason);
++    void setFullScreenQuery(std::function<bool()> fullScreen) {
++        mFullScreen = std::move(fullScreen);
++    }
++    void dismissPanel() { closePanel(); }
+ 
+ signals:
+     // Rows of the menu that are no buttons of LeanTitleBar.
+     void screenshotRequested();
+     void quickSettingsRequested();
++    void fullScreenToggled();
+     void frameRateToggled();
+ 
+ protected:
+@@ -153,5 +159,6 @@ private:
+     std::function<bool()> mFrameRateShown;
+     bool mQuickSettingsAvailable = true;
+     QString mQuickSettingsReason;
++    std::function<bool()> mFullScreen;
+     bool mRotating = false;
+ };
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+index c6ac368f..3be22de4 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+@@ -248,7 +248,15 @@ static int leanTitleBarHeight() {
+ 
+ // static
+ QSize ToolWindow::windowChrome() {
+-    return inWindowNav() ? QSize(0, leanTitleBarHeight()) : QSize(0, 0);
++    if (!inWindowNav()) {
++        return QSize(0, 0);
++    }
++    if (auto* window = EmulatorQtWindow::getInstance()) {
++        if (window->containerWindow()->isLeanFullScreen()) {
++            return QSize(0, 0);
++        }
++    }
++    return QSize(0, leanTitleBarHeight());
+ }
+ 
+ template <typename T>
+@@ -983,8 +991,12 @@ void ToolWindow::setVisible(bool visible) {
+         // The title bar stands in for this window.
+         QFrame::setVisible(false);
+         if (mLeanTitleBar) {
+-            mLeanTitleBar->setVisible(true);
+-            positionLeanTitleBar();
++            const bool fullScreen =
++                    mEmulatorWindow->containerWindow()->isLeanFullScreen();
++            mLeanTitleBar->setVisible(!fullScreen);
++            if (!fullScreen) {
++                positionLeanTitleBar();
++            }
+         }
+         return;
+     }
+@@ -1115,6 +1127,7 @@ void ToolWindow::createNextTitleBar(bool volumeShown) {
+                                  modavd::keymap::hasEditorContext());
+     mLeanTitleBar = bar;
+     EmulatorQtWindow* window = mEmulatorWindow;
++    EmulatorContainer* container = mEmulatorWindow->containerWindow();
+     connect(bar, &NextTitleBar::screenshotRequested, window,
+             [window] { window->screenshot(); });
+     connect(bar, &NextTitleBar::quickSettingsRequested, window, [window] {
+@@ -1153,6 +1166,10 @@ void ToolWindow::createNextTitleBar(bool volumeShown) {
+                     false, leanText("adb was not found", "没找到 adb"));
+         }
+     });
++    connect(bar, &NextTitleBar::fullScreenToggled, container,
++            [container] { container->toggleLeanFullScreen(); });
++    bar->setFullScreenQuery(
++            [container] { return container->isLeanFullScreen(); });
+     connect(bar, &NextTitleBar::frameRateToggled, window,
+             [window] { window->toggleGameFps(); });
+     bar->setFrameRateShown([window] { return window->gameFpsShown(); });
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.cpp
+index 45fe6b80..cbe2f8df 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.cpp
+@@ -236,6 +236,140 @@ void WindowsLeanFrame::toggleMaximized(WId wid) {
+                  static_cast<WPARAM>(lw::maxButtonCommand(IsZoomed(hwnd))), 0);
+ }
+ 
++void WindowsLeanFrame::fitFullScreenMonitor(WId wid) {
++    HWND hwnd = reinterpret_cast<HWND>(wid);
++    if (!hwnd || IsIconic(hwnd)) {
++        return;
++    }
++    MONITORINFO mi = {};
++    mi.cbSize = sizeof(mi);
++    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
++                         &mi)) {
++        return;
++    }
++    SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
++                 mi.rcMonitor.right - mi.rcMonitor.left,
++                 mi.rcMonitor.bottom - mi.rcMonitor.top,
++                 SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
++}
++
++bool WindowsLeanFrame::savedNormalScreenPos(WId wid, int* x, int* y) const {
++    if (!mFullScreenState.valid || !x || !y) {
++        return false;
++    }
++    RECT normalRect = {mFullScreenState.left, mFullScreenState.top,
++                       mFullScreenState.right, mFullScreenState.bottom};
++    HMONITOR mon = MonitorFromRect(&normalRect, MONITOR_DEFAULTTONEAREST);
++    if (!mon && wid) {
++        mon = MonitorFromWindow(reinterpret_cast<HWND>(wid),
++                                MONITOR_DEFAULTTONEAREST);
++    }
++    MONITORINFO mi = {};
++    mi.cbSize = sizeof(mi);
++    if (mon && GetMonitorInfoW(mon, &mi)) {
++        const lw::Point p = lw::normalPositionFromWorkspace(
++                {mFullScreenState.left, mFullScreenState.top},
++                toRect(mi.rcMonitor), toRect(mi.rcWork));
++        *x = p.x;
++        *y = p.y;
++        return true;
++    }
++    *x = mFullScreenState.left;
++    *y = mFullScreenState.top;
++    return true;
++}
++
++void WindowsLeanFrame::setFullScreen(WId wid, bool fullScreen, bool dark) {
++    FullScreenState* state = &mFullScreenState;
++    HWND hwnd = reinterpret_cast<HWND>(wid);
++    if (!hwnd) {
++        return;
++    }
++    if (fullScreen) {
++        WINDOWPLACEMENT wp = {};
++        wp.length = sizeof(wp);
++        if (GetWindowPlacement(hwnd, &wp)) {
++            state->valid = true;
++            state->flags = wp.flags;
++            state->showCmd = wp.showCmd;
++            state->minX = wp.ptMinPosition.x;
++            state->minY = wp.ptMinPosition.y;
++            state->maxX = wp.ptMaxPosition.x;
++            state->maxY = wp.ptMaxPosition.y;
++            state->left = wp.rcNormalPosition.left;
++            state->top = wp.rcNormalPosition.top;
++            state->right = wp.rcNormalPosition.right;
++            state->bottom = wp.rcNormalPosition.bottom;
++        }
++        MONITORINFO mi = {};
++        mi.cbSize = sizeof(mi);
++        const bool haveMonitor =
++                GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
++                                &mi) != FALSE;
++
++        const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
++        const LONG_PTR fsStyle =
++                (style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX |
++                           WS_MAXIMIZEBOX | WS_MAXIMIZE)) |
++                WS_POPUP;
++        SetWindowLongPtrW(hwnd, GWL_STYLE, fsStyle);
++
++        if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
++            struct Margins {
++                int left, right, top, bottom;
++            };
++            using ExtendFrameFn = HRESULT(WINAPI*)(HWND, const Margins*);
++            using SetAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
++            const auto extendFrame = reinterpret_cast<ExtendFrameFn>(
++                    GetProcAddress(dwm, "DwmExtendFrameIntoClientArea"));
++            const auto setAttribute = reinterpret_cast<SetAttributeFn>(
++                    GetProcAddress(dwm, "DwmSetWindowAttribute"));
++            if (extendFrame) {
++                const Margins margins = {0, 0, 0, 0};
++                extendFrame(hwnd, &margins);
++            }
++            if (setAttribute) {
++                // DWMWCP_DONOTROUND (1): sharp corners filling the monitor.
++                const DWORD square = 1;
++                setAttribute(hwnd, 33, &square, sizeof(square));
++            }
++            FreeLibrary(dwm);
++        }
++
++        if (haveMonitor) {
++            SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
++                         mi.rcMonitor.right - mi.rcMonitor.left,
++                         mi.rcMonitor.bottom - mi.rcMonitor.top,
++                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
++        } else {
++            SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
++                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER |
++                                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
++        }
++        return;
++    }
++
++    // Restore the lean frame styles, shadow, and rounded corners first.
++    apply(wid, dark);
++    if (state->valid) {
++        WINDOWPLACEMENT wp = {};
++        wp.length = sizeof(wp);
++        wp.flags = state->flags;
++        wp.showCmd = state->showCmd;
++        wp.ptMinPosition = {state->minX, state->minY};
++        wp.ptMaxPosition = {state->maxX, state->maxY};
++        wp.rcNormalPosition = {state->left, state->top, state->right,
++                               state->bottom};
++        SetWindowPlacement(hwnd, &wp);
++        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
++                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
++                             SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
++        state->valid = false;
++    } else {
++        ShowWindow(hwnd, SW_SHOWNORMAL);
++    }
++}
++
+ void WindowsLeanFrame::reportMaxButton(const lw::MaxButtonTracker& before,
+                                        bool clicked) {
+     if (mMaxButton && (clicked || before.hot != mMaxButtonTracker.hot ||
+@@ -282,6 +416,10 @@ bool WindowsLeanFrame::handleMessage(void* message, qintptr* result) {
+                 return false;
+             }
+             const Geometry g = mGeometry();
++            if (g.fullScreen) {
++                *result = HTCLIENT;
++                return true;
++            }
+             // A maximized window has no resize bands, and its title bar
+             // starts where the screen does.
+             const bool maximized = IsZoomed(hwnd);
+@@ -414,6 +552,36 @@ bool WindowsLeanFrame::handleMessage(void* message, qintptr* result) {
+             return true;
+         }
+ 
++        case WM_SYSCOMMAND: {
++            const UINT cmd = static_cast<UINT>(msg->wParam & 0xFFF0u);
++            if (mGeometry().fullScreen &&
++                (cmd == SC_MAXIMIZE || cmd == SC_MOVE || cmd == SC_SIZE)) {
++                *result = 0;
++                return true;
++            }
++            return false;
++        }
++
++        case WM_DISPLAYCHANGE:
++            if (mGeometry().fullScreen) {
++                fitFullScreenMonitor(reinterpret_cast<WId>(hwnd));
++                if (mSizeMoveDone) {
++                    mSizeMoveDone();
++                }
++            }
++            return false;
++
++        case WM_DPICHANGED:
++            if (mGeometry().fullScreen) {
++                fitFullScreenMonitor(reinterpret_cast<WId>(hwnd));
++                if (mSizeMoveDone) {
++                    mSizeMoveDone();
++                }
++                *result = 0;
++                return true;
++            }
++            return false;
++
+         case WM_ENTERSIZEMOVE:
+             mInSizeMove = true;
+             return false;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.h
+index b97d1f74..0e307912 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-lean-frame.h
+@@ -51,6 +51,25 @@ public:
+         // The smallest guest screen, in device pixels.
+         int minGuestWidth = 1;
+         int minGuestHeight = 1;
++        // Whether the window is in borderless full screen (every pixel is
++        // client area; no title bar or resize bands).
++        bool fullScreen = false;
++    };
++
++    // Saved Win32 WINDOWPLACEMENT fields for restoring a window after
++    // borderless full screen without pulling <windows.h> into this header.
++    struct FullScreenState {
++        bool valid = false;
++        unsigned flags = 0;
++        unsigned showCmd = 0;
++        int minX = 0;
++        int minY = 0;
++        int maxX = 0;
++        int maxY = 0;
++        int left = 0;
++        int top = 0;
++        int right = 0;
++        int bottom = 0;
+     };
+ 
+     // How far the window hangs over each edge of its screen's work area, in
+@@ -108,6 +127,20 @@ public:
+     // the system command a double click on the title bar gives it.
+     static void toggleMaximized(WId wid);
+ 
++    // Enters or leaves borderless full screen covering the nearest monitor's
++    // full rect (including the taskbar), preserving pre-full-screen placement
++    // and maximized state across enter/exit.
++    void setFullScreen(WId wid, bool fullScreen, bool dark);
++
++    // Fits |wid| to the full rect of its nearest monitor while in full screen
++    // (for display/DPI changes, monitor unplug, or restore from hide/minimize).
++    void fitFullScreenMonitor(WId wid);
++
++    // Screen coordinates (in device pixels) of the saved pre-full-screen normal
++    // window origin, accounting for any top/left taskbar offset. Returns false
++    // if no placement is saved.
++    bool savedNormalScreenPos(WId wid, int* x, int* y) const;
++
+     // Handles a message (MSG*) of the window. Returns true, with the window
+     // procedure's |result|, when it handled it.
+     bool handleMessage(void* message, qintptr* result);
+@@ -126,5 +159,6 @@ private:
+     std::function<void()> mSizeMoveDone;
+     MaxButtonFn mMaxButton;
+     android::lean_window::MaxButtonTracker mMaxButtonTracker;
++    FullScreenState mFullScreenState;
+     bool mInSizeMove = false;
+ };
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/lean-window-frame.h b/android/android-ui/modules/aemu-ui-window/include/android/lean-window-frame.h
+index e7770d16..a3ec2afc 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/lean-window-frame.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/lean-window-frame.h
+@@ -149,6 +149,14 @@ Rect sizingRect(const Rect& proposed,
+ // |work| of its screen by the width of that frame on every side.
+ Rect visiblePart(const Rect& window, const Rect& work);
+ 
++// Converts a Win32 WINDOWPLACEMENT::rcNormalPosition origin (which is in
++// workspace coordinates, offset by any top/left taskbar) back to virtual
++// screen coordinates on the monitor whose full rectangle is |monitor| and
++// whose work area is |work|.
++Point normalPositionFromWorkspace(Point workspacePos,
++                                  const Rect& monitor,
++                                  const Rect& work);
++
+ struct Size {
+     int width;
+     int height;
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/lean-window-frame.cpp b/android/android-ui/modules/aemu-ui-window/src/android/lean-window-frame.cpp
+index 397a6195..94b86080 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/lean-window-frame.cpp
++++ b/android/android-ui/modules/aemu-ui-window/src/android/lean-window-frame.cpp
+@@ -321,5 +321,12 @@ void RotationMemory::clear() {
+     *this = RotationMemory();
+ }
+ 
++Point normalPositionFromWorkspace(Point workspacePos,
++                                  const Rect& monitor,
++                                  const Rect& work) {
++    return {workspacePos.x + (work.left - monitor.left),
++            workspacePos.y + (work.top - monitor.top)};
++}
++
+ }  // namespace lean_window
+ }  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/lean-window-frame_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/lean-window-frame_unittest.cpp
+index 329af621..1178cdae 100644
+--- a/android/android-ui/modules/aemu-ui-window/test/android/lean-window-frame_unittest.cpp
++++ b/android/android-ui/modules/aemu-ui-window/test/android/lean-window-frame_unittest.cpp
+@@ -816,3 +816,36 @@ TEST(LeanWindowFrame, RotationMemoryClearResetsState) {
+     EXPECT_EQ(backFrame.left, centered.left);
+     EXPECT_EQ(backFrame.top, centered.top);
+ }
++
++TEST(LeanWindowFrame, FullScreenLayoutHasNoResizeBandsOrCaption) {
++    // When full screen hides the title bar and disables resize bands, every
++    // coordinate (including y=0 for pulling down Android's status bar and all
++    // four corners) must hit Client.
++    const lw::Layout fullScreen = {2560, 1440, 0, 2560, 0, 0, 0, 0, 0, {}};
++    EXPECT_EQ(lw::hitTest(fullScreen, 0, 0), Hit::Client);
++    EXPECT_EQ(lw::hitTest(fullScreen, 1280, 0), Hit::Client);
++    EXPECT_EQ(lw::hitTest(fullScreen, 2559, 0), Hit::Client);
++    EXPECT_EQ(lw::hitTest(fullScreen, 0, 1439), Hit::Client);
++    EXPECT_EQ(lw::hitTest(fullScreen, 2559, 1439), Hit::Client);
++    EXPECT_EQ(lw::hitTest(fullScreen, 1280, 720), Hit::Client);
++}
++
++TEST(LeanWindowFrame, NormalPositionFromWorkspaceAccountsForTaskbarOffset) {
++    // Bottom taskbar: work.left == monitor.left and work.top == monitor.top.
++    const lw::Point bottom = lw::normalPositionFromWorkspace(
++            {320, 180}, {0, 0, 2560, 1440}, {0, 0, 2560, 1380});
++    EXPECT_EQ(bottom.x, 320);
++    EXPECT_EQ(bottom.y, 180);
++
++    // Top taskbar (60px tall) and left taskbar (80px wide) on primary monitor.
++    const lw::Point topLeft = lw::normalPositionFromWorkspace(
++            {100, 50}, {0, 0, 2560, 1440}, {80, 60, 2560, 1440});
++    EXPECT_EQ(topLeft.x, 180);
++    EXPECT_EQ(topLeft.y, 110);
++
++    // Secondary monitor placed to the right with a top taskbar.
++    const lw::Point secondary = lw::normalPositionFromWorkspace(
++            {2660, 40}, {2560, 0, 4480, 1080}, {2560, 48, 4480, 1080});
++    EXPECT_EQ(secondary.x, 2660);
++    EXPECT_EQ(secondary.y, 88);
++}
+-- 
+2.55.0.windows.3
+
