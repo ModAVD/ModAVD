@@ -1,0 +1,63 @@
+From abf1095e05fada764d0868ef711f29be917de52a Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Wed, 23 Dec 2026 03:45:43 +0100
+Subject: [PATCH] launcher: forward the safe Windows ASTC settings
+
+Refs ModAVD/ModAVD#254
+---
+ .../launch_qemu/env_passthrough_device.cc     |  7 ++++++
+ .../env_passthrough_device_test.cc            | 25 +++++++++++++++++++
+ 2 files changed, 32 insertions(+)
+
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device.cc b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+index 3394d8e..437483d 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+@@ -89,6 +89,13 @@ absl::flat_hash_map<std::string, std::string> EnvPassthroughDevice::getQemuEnv(
+             env.emplace(var, std::move(val));
+         }
+     }
++#ifdef _WIN32
++    // Carry only the supported BC3 modes and diagnostic setting into QEMU.
++    const std::string mode = sys->EnvGet("ANDROID_EMU_VK_ASTC_BC3");
++    if (mode == "0" || mode == "2") env.emplace("ANDROID_EMU_VK_ASTC_BC3", mode);
++    const std::string stats = sys->EnvGet("ANDROID_EMU_VK_ASTC_BC3_STATS");
++    if (stats == "0" || stats == "1") env.emplace("ANDROID_EMU_VK_ASTC_BC3_STATS", stats);
++#endif
+     return env;
+ }
+ 
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+index 0833bf6..d9e8059 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+@@ -138,4 +138,29 @@ TEST(EnvPassthroughDeviceTest, ForwardsWindowsAsgOptionsIncludingExplicitZero) {
+     EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
+ }
+ 
++TEST(EnvPassthroughDeviceTest, ForwardsWindowsAstcOptionsButNotLegacyModeOne) {
++    base::TestSystem sys("");
++    FakeEmulator emu;
++    EnvPassthroughDevice dev;
++    EXPECT_OK(dev.initialize(emu.config()));
++    for (const char* value : {"0", "2"}) {
++        sys.EnvSet("ANDROID_EMU_VK_ASTC_BC3", value);
++        sys.EnvSet("ANDROID_EMU_VK_ASTC_BC3_STATS", "1");
++        sys.EnvSet("ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES", "1");
++#ifdef _WIN32
++        EXPECT_THAT(dev.getQemuEnv(emu.config()),
++                    UnorderedElementsAre(Pair("ANDROID_EMU_VK_ASTC_BC3", value),
++                                         Pair("ANDROID_EMU_VK_ASTC_BC3_STATS", "1")));
++#else
++        EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
++#endif
++    }
++    sys.EnvSet("ANDROID_EMU_VK_ASTC_BC3", "1");
++    sys.EnvSet("ANDROID_EMU_VK_ASTC_BC3_STATS", "verbose");
++    EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
++    sys.EnvSet("ANDROID_EMU_VK_ASTC_BC3", "");
++    sys.EnvSet("ANDROID_EMU_VK_ASTC_BC3_STATS", "");
++    EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
++}
++
+ }  // namespace android::goldfish::test

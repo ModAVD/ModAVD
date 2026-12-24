@@ -141,6 +141,8 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 
 可选的 `next/gfxstream/<目录>` 对应 `hardware/google/gfxstream`。声明该组时，构建清单在 `upstream` 记公开基线，在 `groups` 记实际回放的 HEAD 和树；没有该组时照旧。
 
+可选的 `next/libslirp/<目录>` 对应 `third_party/libslirp`（AOSP 项目名是 `trusty/external/qemu-libslirp`）。只有声明了该组，构建清单才在 `upstream` 记它的公开基线、在 `groups` 记实际回放的 HEAD 和树；没有该组时清单里不出现 libslirp。
+
 ## 常见问题
 
 - **Bazel 把缓存写到系统盘。** 一定要带 `--output_user_root`。脚本把它指到 `<OutputRoot>\bazel-user-root`，

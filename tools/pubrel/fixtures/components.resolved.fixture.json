@@ -31,6 +31,11 @@
       "tag": "v1.0.0",
       "commit": "6666666666666666666666666666666666666666"
     },
+    "digitalis": {
+      "repo": "ModAVD/ModAVDDigitalis",
+      "tag": "v1.0.0",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
     "installerx": {
       "repo": "ModAVD/ModAVDInstallerX",
       "tag": "26.09",

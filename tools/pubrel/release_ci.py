@@ -195,7 +195,7 @@ def load_issues(data, version=None):
     if not isinstance(components, dict):
         raise ValueError("issues.json components must be an object")
     if "manager" in components:
-        if set(components) != set(pins.REPOSITORIES):
+        if not pins.component_names(components, historical=True):
             raise ValueError("issues.json components must record every selected tag")
         for key, tag in components.items():
             pins.tag_key(key, tag)
@@ -278,7 +278,7 @@ def component_tags(gh, data, resolution=None):
     components = data.get("components", {})
     independent = "manager" in components
     if independent:
-        tags = {name: components[key] for name, key in COMPONENT_REPOS.items() if name not in EXTERNAL_COMPONENT_REPOS}
+        tags = {name: components[key] for name, key in COMPONENT_REPOS.items() if name not in EXTERNAL_COMPONENT_REPOS and key in components}
     else:
         tags = {"ModAVDManager": "v" + data["manager"]}
         tags.update({name: "v" + components[key] for name, key in LEGACY_COMPONENT_REPOS.items() if key in components})
@@ -440,7 +440,7 @@ def release_component_record(gh, repo, version, commit, issues, read=None):
     raw = read(f"{version}.components.json")
     if raw is None:
         return None  # Releases prepared before component resolutions went into the release commit.
-    selection = pins.parse_resolved(json.loads(raw.decode("utf-8")), version)
+    selection = pins.parse_resolved(json.loads(raw.decode("utf-8")), version, historical=True)
     tags = {key: rec["tag"] for key, rec in selection["components"].items()}
     if issues is not None and (issues.get("version") != version or issues.get("components") != tags
                                or "v" + str(issues.get("manager")) != tags["manager"]):
@@ -597,7 +597,7 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset, records=N
     try:
         # Legacy releases have no component record and retain their original release check.
         raw_record = read_record("components.json")
-        record = pins.parse_resolved(json.loads(raw_record), version) if raw_record is not None else None
+        record = pins.parse_resolved(json.loads(raw_record), version, historical=True) if raw_record is not None else None
         if record is not None:
             raw_issues = read_record("issues.json")
             if raw_issues is None:

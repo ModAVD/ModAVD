@@ -1,0 +1,178 @@
+From eae9d7d485dacc9740f2001d06d0c3df17af399c Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:20:14 +0100
+Subject: [PATCH] whpx: stop rewinding the guest TSC on runtime register syncs
+
+whpx_set_registers() writes env->tsc on every dirty-state sync, so each
+sync puts a vCPU's TSC back to the value of its last read (0 for an AP
+that starts after a reset on the software APIC path). The vCPUs drift
+apart, a Linux guest measures the TSC warp, drops the TSC clocksource
+and falls back to the HPET, where every clock read exits to QEMU.
+
+Port the classic fix, which follows upstream QEMU: keep the TSC out of
+the bulk register set and write it only on reset, init and loadvm, with
+the partition's time suspended so that all vCPUs start from the same
+moment. The first vCPU to run starts the time again. Cache a read only
+while the VM is stopped; whpx_cpu_update_state() already clears
+tsc_valid when it starts. Windows builds without
+WHvSuspendPartitionTime write it one vCPU after the other, as before.
+
+Test: whpx-all.c compiled with the tree's clang-cl and linked into a
+      standalone two-vCPU harness with the rest of QEMU stubbed, on
+      Windows 11 with an AMD CPU. A runtime sync of 500 ms old state
+      moved the AP's TSC by -505596 us before and 0 us now. Both TSCs
+      are equal after INIT/SIPI start and after a reboot. loadvm puts
+      back what savevm read, here about 0.1 ms apart, because the time
+      still runs while the VM is stopped.
+
+Built with Bazel and run in the emulator with the rest of this series
+(Windows 11 host with an AMD CPU, Android 37 guest with 4 vCPUs): the
+guest's clock source is tsc and stays so, over reboots and over a pause
+too. Not run: a Windows 10 host. The slow guest clock seen there with
+AMD CPUs does not happen on Windows 11, so its cure is not measured.
+
+Refs ModAVD/ModAVD#821
+Refs ModAVD/ModAVD#439
+---
+ target/i386/whpx/whpx-all.c | 75 ++++++++++++++++++++++++++++++++-----
+ 1 file changed, 66 insertions(+), 9 deletions(-)
+
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index b9b7ab6..62fbf1f 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -128,7 +128,11 @@ static const WHV_REGISTER_NAME whpx_register_names[] = {
+     WHvX64RegisterXmmControlStatus,
+ 
+     /* X64 MSRs */
+-    WHvX64RegisterTsc,
++    /*
++     * WHvX64RegisterTsc is not part of this set: writing back the value of the
++     * last sync would rewind the TSC of one vCPU against the others. See
++     * whpx_get_tsc() and whpx_set_tsc().
++     */
+     WHvX64RegisterEfer,
+ #ifdef TARGET_X86_64
+     WHvX64RegisterKernelGsBase,
+@@ -288,7 +292,51 @@ void whpx_vcpu_kick_out_of_hlt(CPUState *cpu) {
+     }
+ }
+ 
+-static void whpx_set_registers(CPUState* cpu) {
++static int whpx_get_tsc(CPUState* cpu) {
++    CPUX86State* env = cpu_env(cpu);
++    WHV_REGISTER_NAME tsc_reg = WHvX64RegisterTsc;
++    WHV_REGISTER_VALUE tsc_val;
++    HRESULT hr;
++
++    hr = whp_dispatch.WHvGetVirtualProcessorRegisters(whpx_global.partition, cpu->cpu_index,
++                                                      &tsc_reg, 1, &tsc_val);
++    if (FAILED(hr)) {
++        error_report("WHPX: Failed to get TSC, hr=%08lx", hr);
++        return -1;
++    }
++
++    env->tsc = tsc_val.Reg64;
++    return 0;
++}
++
++static void whpx_set_tsc(CPUState* cpu) {
++    CPUX86State* env = cpu_env(cpu);
++    WHV_REGISTER_NAME tsc_reg = WHvX64RegisterTsc;
++    WHV_REGISTER_VALUE tsc_val = {0};
++    HRESULT hr;
++
++    /*
++     * The vCPUs are written one after another. Stop the partition's time
++     * first, so that all of them count from the same moment; it goes on by
++     * itself when the first vCPU runs. Windows builds without this function
++     * leave a small gap between the vCPUs.
++     */
++    if (whp_dispatch.WHvSuspendPartitionTime) {
++        hr = whp_dispatch.WHvSuspendPartitionTime(whpx_global.partition);
++        if (FAILED(hr)) {
++            warn_report("WHPX: Failed to suspend partition time, hr=%08lx", hr);
++        }
++    }
++
++    tsc_val.Reg64 = env->tsc;
++    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(whpx_global.partition, cpu->cpu_index,
++                                                      &tsc_reg, 1, &tsc_val);
++    if (FAILED(hr)) {
++        error_report("WHPX: Failed to set TSC, hr=%08lx", hr);
++    }
++}
++
++static void whpx_set_registers(CPUState* cpu, WHPXStateLevel level) {
+     struct whpx_state* whpx = &whpx_global;
+     struct AccelCPUState* vcpu = get_whpx_vcpu(cpu);
+     CPUX86State* env = cpu_env(cpu);
+@@ -302,6 +350,14 @@ static void whpx_set_registers(CPUState* cpu) {
+ 
+     assert(cpu_is_stopped(cpu) || qemu_cpu_is_self(cpu));
+ 
++    /*
++     * Only reset, init and loadvm define the TSC, and all vCPUs are stopped
++     * then. A runtime sync must leave the running TSC alone.
++     */
++    if (level >= WHPX_LEVEL_RESET_STATE) {
++        whpx_set_tsc(cpu);
++    }
++
+     memset(&vcxt, 0, sizeof(struct whpx_register_set));
+ 
+     v86 = (env->eflags & VM_MASK);
+@@ -404,8 +460,6 @@ static void whpx_set_registers(CPUState* cpu) {
+     idx += 1;
+ 
+     /* MSRs */
+-    assert(whpx_register_names[idx] == WHvX64RegisterTsc);
+-    vcxt.values[idx++].Reg64 = env->tsc;
+     assert(whpx_register_names[idx] == WHvX64RegisterEfer);
+     vcxt.values[idx++].Reg64 = env->efer;
+ #ifdef TARGET_X86_64
+@@ -501,6 +555,11 @@ static void whpx_get_registers(CPUState* cpu) {
+ 
+     assert(cpu_is_stopped(cpu) || qemu_cpu_is_self(cpu));
+ 
++    /* The value stays good only while the VM is stopped, e.g. for savevm. */
++    if (!env->tsc_valid && !whpx_get_tsc(cpu)) {
++        env->tsc_valid = !runstate_is_running();
++    }
++
+     hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
+             whpx->partition, cpu->cpu_index, whpx_register_names,
+             RTL_NUMBER_OF(whpx_register_names), &vcxt.values[0]);
+@@ -599,8 +658,6 @@ static void whpx_get_registers(CPUState* cpu) {
+     idx += 1;
+ 
+     /* MSRs */
+-    assert(whpx_register_names[idx] == WHvX64RegisterTsc);
+-    env->tsc = vcxt.values[idx++].Reg64;
+     assert(whpx_register_names[idx] == WHvX64RegisterEfer);
+     env->efer = vcxt.values[idx++].Reg64;
+ #ifdef TARGET_X86_64
+@@ -1042,7 +1099,7 @@ static int whpx_vcpu_run(CPUState* cpu) {
+ 
+     do {
+         if (cpu->vcpu_dirty) {
+-            whpx_set_registers(cpu);
++            whpx_set_registers(cpu, WHPX_LEVEL_RUNTIME_STATE);
+             cpu->vcpu_dirty = false;
+         }
+ 
+@@ -1268,12 +1325,12 @@ static void do_whpx_cpu_synchronize_post_reset(CPUState* cpu, run_on_cpu_data ar
+         }
+     }
+ 
+-    whpx_set_registers(cpu);
++    whpx_set_registers(cpu, WHPX_LEVEL_RESET_STATE);
+     cpu->vcpu_dirty = false;
+ }
+ 
+ static void do_whpx_cpu_synchronize_post_init(CPUState* cpu, run_on_cpu_data arg) {
+-    whpx_set_registers(cpu);
++    whpx_set_registers(cpu, WHPX_LEVEL_FULL_STATE);
+     if (whpx_in_loadvm) {
+         cpu->halted = false;
+         whpx_vcpu_kick_out_of_hlt(cpu);

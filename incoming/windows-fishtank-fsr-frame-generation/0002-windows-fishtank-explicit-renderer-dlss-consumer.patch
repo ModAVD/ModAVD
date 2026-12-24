@@ -1,4 +1,4 @@
-From 382614570a397b35c351218e3cf3b47785f22cf7 Mon Sep 17 00:00:00 2001
+From 83b9f41f83dc24a254aaf38774172067a8dd2394 Mon Sep 17 00:00:00 2001
 From: wess09 <152146621+wess09@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 18:34:54 +0800
 Subject: [PATCH] Windows Next: build explicit renderer DLSS metadata consumer
@@ -14,10 +14,10 @@ Subject: [PATCH] Windows Next: build explicit renderer DLSS metadata consumer
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h
 
 diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
-index 9df6ddb..3ff532f 100644
+index 29754a14..7ea9c0b7 100644
 --- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
 +++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
-@@ -312,6 +312,13 @@ if(WIN32)
+@@ -319,6 +319,13 @@ if(WIN32)
        src/android/skin/qt/dlss-host-presenter.h)
      if(EXISTS "${MODAVD_HOST_FRAMEGEN_DLSS_SDK_ROOT}/include/sl_dlss.h")
        target_sources(aemu-ui-qt PRIVATE src/android/skin/qt/host-dlss-sr.cpp src/android/skin/qt/host-dlss-sr.h)
@@ -33,7 +33,7 @@ index 9df6ddb..3ff532f 100644
        if(MSVC)
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp
 new file mode 100644
-index 0000000..998737b
+index 00000000..998737b1
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp
 @@ -0,0 +1,158 @@
@@ -197,7 +197,7 @@ index 0000000..998737b
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.h
 new file mode 100644
-index 0000000..178122c
+index 00000000..178122ce
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.h
 @@ -0,0 +1,54 @@
@@ -257,7 +257,7 @@ index 0000000..178122c
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h
 new file mode 100644
-index 0000000..fcd19d7
+index 00000000..fcd19d79
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h
 @@ -0,0 +1,360 @@

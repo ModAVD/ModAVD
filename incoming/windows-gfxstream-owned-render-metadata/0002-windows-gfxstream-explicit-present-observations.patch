@@ -1,4 +1,4 @@
-From f1080972c696351b8dfba39a7600f7d6647463ae Mon Sep 17 00:00:00 2001
+From 18e0c126f8be262bb52be6f5607eb9aeacd3e45b Mon Sep 17 00:00:00 2001
 From: wess09 <152146621+wess09@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 21:05:11 +0900
 Subject: [PATCH] Windows Next: bind actual render release and display
@@ -54,7 +54,7 @@ index 8be1886..be449da 100644
 +
 +GL_ENTRY(void, rcModavdBindPresentMpr2, uint64_t serial, uint64_t nonceLo, uint64_t nonceHi);
 diff --git a/host/BUILD.bazel b/host/BUILD.bazel
-index 3d5fa04..24d052e 100644
+index 5152758..24fbb77 100644
 --- a/host/BUILD.bazel
 +++ b/host/BUILD.bazel
 @@ -94,6 +94,9 @@ cc_library(
@@ -543,18 +543,18 @@ index 0000000..ca76334
 +}
 +} // namespace gfxstream::host::present_input
 diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
-index 80b3e93..b5267a4 100644
+index c1219b4..7a66a40 100644
 --- a/host/frame_buffer.cpp
 +++ b/host/frame_buffer.cpp
-@@ -25,6 +25,7 @@
- 
+@@ -26,6 +26,7 @@
+ #include <condition_variable>
  #include <iomanip>
  #include <mutex>
 +#include <new>
  #include <optional>
  #include <string>
  #include <string_view>
-@@ -65,6 +66,16 @@
+@@ -66,6 +67,16 @@
  #include "render-utils/MediaNative.h"
  #include "render-utils/snapshot_operations.h"
  #include "render_thread_info.h"
@@ -571,7 +571,7 @@ index 80b3e93..b5267a4 100644
  #include "sync_thread.h"
  #include "vulkan/color_buffer_vk.h"
  #include "vulkan/display_vk.h"
-@@ -582,6 +593,10 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+@@ -583,6 +594,10 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
      void onLastColorBufferRef(uint32_t handle);
  
      IColorBufferRef findColorBuffer(HandleType p_colorbuffer) override;
@@ -582,7 +582,7 @@ index 80b3e93..b5267a4 100644
      void openColorBufferByWindow(uint32_t colorBufferHandle) override;
      bool closeColorBufferByWindow(uint32_t colorBufferHandle) override;
      uint32_t genHandleLocked() override;
-@@ -2918,6 +2933,16 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImpl(HandleType p_colorbuff
+@@ -3060,6 +3075,16 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImpl(HandleType p_colorbuff
  #endif
  
      //
@@ -599,7 +599,7 @@ index 80b3e93..b5267a4 100644
      // Send framebuffer (without FPS overlay) to callback.
      // Note: The classic emulator (CONFIG_AEMU) presents via m_subWin (PostWorker)
      // and serves gRPC screenshots via getScreenshot(), leaving m_onPost empty
-@@ -3547,6 +3572,41 @@ bool FrameBuffer::Impl::decColorBufferRefCountLocked(HandleType p_colorbuffer) {
+@@ -3689,6 +3714,41 @@ bool FrameBuffer::Impl::decColorBufferRefCountLocked(HandleType p_colorbuffer) {
  }
  
  bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost) {
@@ -641,7 +641,7 @@ index 80b3e93..b5267a4 100644
      std::promise<void> promise;
      std::future<void> completeFuture = promise.get_future();
      auto composeRes =
-@@ -3555,6 +3615,7 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
+@@ -3697,6 +3757,7 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
              promise.set_value();
          });
      if (!composeRes.Succeeded()) {
@@ -649,7 +649,7 @@ index 80b3e93..b5267a4 100644
          return false;
      }
  
-@@ -3562,6 +3623,10 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
+@@ -3704,6 +3765,10 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
          completeFuture.wait();
      }
  
@@ -660,7 +660,7 @@ index 80b3e93..b5267a4 100644
      // Posting after compose is needed when the host presents composed frames
      // via a subwindow (m_subWin), a registered post callback (m_onPost, used by
      // the goldfish-gpu RenderLib consumer on API <= 36), or the classic AEMU
-@@ -5169,6 +5234,142 @@ void FrameBuffer::finalize() {
+@@ -5313,6 +5378,142 @@ void FrameBuffer::finalize() {
  /*static*/
  FrameBuffer* FrameBuffer::getFB() { return sFrameBuffer; }
  
@@ -979,10 +979,10 @@ index 934536f..5244cca 100644
  
  }  // namespace host
 diff --git a/host/render_thread_info.h b/host/render_thread_info.h
-index af67c20..2641069 100644
+index 3c5b83b..8a69c1a 100644
 --- a/host/render_thread_info.h
 +++ b/host/render_thread_info.h
-@@ -56,6 +56,13 @@ struct RenderThreadInfo {
+@@ -61,6 +61,13 @@ struct RenderThreadInfo {
  
      void setPuid(uint64_t puid);
      uint64_t getPuid() const { return m_puid; };
@@ -1063,10 +1063,10 @@ index 616f047..11ab4e1 100644
      GFXSTREAM_INFO("Gfxstream shutting down.");
      sFrontend()->teardown();
 diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
-index d4073b5..8db312a 100644
+index 8ec48ef..ec92ed2 100644
 --- a/host/vulkan/vk_decoder_global_state.cpp
 +++ b/host/vulkan/vk_decoder_global_state.cpp
-@@ -9550,9 +9550,23 @@ class VkDecoderGlobalState::Impl {
+@@ -9574,9 +9574,23 @@ class VkDecoderGlobalState::Impl {
                  semaphoreInfo.onQueueSubmissionWait();
              }
          }
@@ -1091,3 +1091,6 @@ index d4073b5..8db312a 100644
      }
  
      void on_vkTraceAsyncGOOGLE(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle, uint64_t id) {
+-- 
+2.56.1
+

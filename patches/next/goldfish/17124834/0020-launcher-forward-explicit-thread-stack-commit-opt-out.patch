@@ -1,0 +1,50 @@
+From 424d8555e669b9549d19aa8c28c1270f2a47397e Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Wed, 23 Dec 2026 05:22:39 +0100
+Subject: [PATCH] launcher: forward explicit thread stack commit opt-out
+
+Refs ModAVD/ModAVD#254
+---
+ .../launch_qemu/env_passthrough_device.cc        |  3 ++-
+ .../launch_qemu/env_passthrough_device_test.cc   | 16 ++++++++++++++++
+ 2 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device.cc b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+index b96da87..3d021d9 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+@@ -95,7 +95,8 @@ absl::flat_hash_map<std::string, std::string> EnvPassthroughDevice::getQemuEnv(
+     if (mode == "0" || mode == "2") env.emplace("ANDROID_EMU_VK_ASTC_BC3", mode);
+     const std::string stats = sys->EnvGet("ANDROID_EMU_VK_ASTC_BC3_STATS");
+     if (stats == "0" || stats == "1") env.emplace("ANDROID_EMU_VK_ASTC_BC3_STATS", stats);
+-    for (const char* name : {"ANDROID_EMU_READBUF_KEEP_LARGE", "ANDROID_EMU_BUMPPOOL_KEEP_LARGE"}) {
++    for (const char* name : {"ANDROID_EMU_READBUF_KEEP_LARGE", "ANDROID_EMU_BUMPPOOL_KEEP_LARGE",
++                             "ANDROID_EMU_THREAD_STACK_COMMIT"}) {
+         if (std::string value = sys->EnvGet(name); value == "1") env.emplace(name, std::move(value));
+     }
+ #endif
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+index 46eccbb..afe140a 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+@@ -189,4 +189,20 @@ TEST(EnvPassthroughDeviceTest, ForwardsOnlyExplicitLargeAllocationOptOuts) {
+     EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
+ }
+ 
++TEST(EnvPassthroughDeviceTest, ForwardsOnlyExplicitWindowsStackCommit) {
++    base::TestSystem sys("");
++    FakeEmulator emu;
++    EnvPassthroughDevice dev;
++    EXPECT_OK(dev.initialize(emu.config()));
++    sys.EnvSet("ANDROID_EMU_THREAD_STACK_COMMIT", "1");
++#ifdef _WIN32
++    EXPECT_THAT(dev.getQemuEnv(emu.config()),
++                UnorderedElementsAre(Pair("ANDROID_EMU_THREAD_STACK_COMMIT", "1")));
++#else
++    EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
++#endif
++    sys.EnvSet("ANDROID_EMU_THREAD_STACK_COMMIT", "yes");
++    EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
++}
++
+ }  // namespace android::goldfish::test

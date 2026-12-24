@@ -31,6 +31,8 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     #else
         let lab = false, probe = false
     #endif
+    let listening = CommandLine.arguments.contains("--listen")
+    private var listener: UnsafeMutableRawPointer?
     let connectedMode = CommandLine.arguments.contains("--attach")
     let supervised = CommandLine.arguments.contains("--supervised")
     var testing: Bool { lab || probe }
@@ -86,6 +88,20 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         canvas.standby = { [weak self] on in self?.placeholder.isHidden = !on }
         setupWindow()
+        if listening {
+            guard let args = listenerArguments(Array(CommandLine.arguments.dropFirst())) else {
+                finish()
+                return
+            }
+            var error: UnsafePointer<CChar>?
+            let ptr = Unmanaged.passUnretained(self).toOpaque()
+            listener = nd_listen(args.key, args.manifest, notify, ptr, &error)
+            guard listener != nil else {
+                writeReport(["error": error.map { String(cString: $0) } ?? "listen_failed"])
+                finish()
+                return
+            }
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: true) { [weak self] _ in self?.tick() }
         #if ND_TESTING
             if probe {
@@ -93,6 +109,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return
             }
         #endif
+        if listening { return }
         if !lab && !connectedMode {
             placeholder.stringValue = "请通过本地测试启动器连接模拟器"
             showStatus("尚未连接")
@@ -227,7 +244,9 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         win.center()
         win.makeFirstResponder(canvas)
         showStatus("正在连接")
-        if testing {
+        if listening {
+            win.orderOut(nil)
+        } else if testing {
             win.orderFrontRegardless()
         } else {
             win.makeKeyAndOrderFront(nil)
@@ -314,19 +333,54 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     func onFrame() {
-        guard !closing, !opening, let s = session else { return }
+        guard !closing else { return }
+        var granted = !listening
+        if let listener {
+            let event = nd_listener_event(listener)
+            if event.closing != 0 {
+                if event.paused != 0 { showStatus("客体身份已失效，输入已暂停") }
+                finish()
+                return
+            }
+            if session == nil, let client = event.client {
+                session = client
+                reconnect()
+                return
+            }
+            granted = event.granted != 0
+            if event.hide != 0 {
+                canvas.releaseAll()
+                win.orderOut(nil)
+            }
+            if event.reveal != 0 && granted {
+                if win.isMiniaturized { win.deminiaturize(nil) }
+                win.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+                canvas.restoreVisibility()
+            }
+        }
+        guard !opening, let s = session else { return }
         let st = nd_stats(s)
         if st.state == 4 {
             active = false
             changing = false
             canvas.reset()
             showStatus("连接已中断")
+            if let listener {
+                nd_listener_frame(listener, 0)
+                finish()
+            }
             return
         }
         if !changing && !active { return }
         canvas.receive(s)
         if canvas.live && canvas.viewport.epoch == st.epoch && st.state == 2 {
             frameWait.cancel()
+            if let listener { nd_listener_frame(listener, 1) }
+            guard granted else {
+                showStatus("等待授权")
+                return
+            }
             active = true
             lastRx = clockNow()
             if st.hint == 1 { confirmOrientation(st.epoch, st.geometry) }
@@ -347,6 +401,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
         } else if st.state == 3 {
+            if let listener { nd_listener_frame(listener, 1) }
             active = false
             frameWait.cancel()
             showStatus("屏幕不活动")
@@ -397,6 +452,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func reconnect() {
         guard let ptr = session, !closing, !opening else { return }
         canvas.releaseAll()
+        if let listener { nd_listener_frame(listener, 0) }
         active = false
         canvas.reset()
         changing = true
@@ -413,6 +469,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if code != 0 {
                 owner.changing = false
                 owner.showStatus("认证或连接失败")
+                if owner.listening { owner.finish() }
                 if owner.lab || (owner.supervised && owner.firstConnect) {
                     writeReport(["connect_error": code])
                 }
@@ -511,6 +568,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func finish() {
         guard !closing else { return }
+        if let listener { nd_listener_stopping(listener) }
         canvas.releaseAll()
         closing = true
         active = false
@@ -522,9 +580,15 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         wake.cancel()
         win?.orderOut(nil)
         let handle = session.map(SessionHandle.init)
+        let server = listener.map(SessionHandle.init)
         session = nil
+        listener = nil
         afterInput {
-            if let handle { nd_close(handle.raw) }
+            if let server {
+                nd_listener_close(server.raw)
+            } else if let handle {
+                nd_close(handle.raw)
+            }
         } then: { [self] _ in
             terminated = true
             if lab || supervised {

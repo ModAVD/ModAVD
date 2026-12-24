@@ -104,6 +104,7 @@ def synthetic_window_source_baseline(root):
     fixture, baseline, source = root / "tool", root / "baseline", root / "window-source"
     for name in ("tools/local.ps1", "tools/pubrel/release-chain.ps1", "tools/pubrel/release.ps1", "tools/pubrel/release_tools.py",
                  "tools/pubrel/config/source-projects.txt", "tools/pubrel/config/components.json", "tools/pubrel/component_pins.py", "tools/pubrel/release_records.py",
+                 "tools/pubrel/digitalis_component.py",
                  "scripts/window_source.py",
                  "scripts/checks.py", "scripts/privacy.py", "scripts/launcher_compat.py", "manifests/window.xml", "patches/BASE.md",
                  "patches/series.json", "tools/build/window-source-lock.json", "tools/build/window-runtime-files.txt"):
@@ -181,6 +182,87 @@ class ReleaseChecks(unittest.TestCase):
             yield path
         finally:
             privacy.use_rules(previous)
+
+    def digitalis_zip(self, root, mutate=None):
+        member = "system/lib64/libsample.so"
+        payload = b"synthetic component"
+        digest = hashlib.sha256(payload).hexdigest()
+        sums = f"{digest}  {member}\n".encode()
+        src = {"url": "https://github.com/DigitalisX64/fixture", "commit": "a" * 40}
+        docs = json.dumps({"manifest": src, "superproject": src, "projects": {"translator": src}}).encode()
+        files = [("SHA256SUMS", sums), (member, payload), ("LICENSE", b"fixture license"),
+                 ("NOTICE", b"fixture notice"), ("MANIFEST.txt", b"fixture manifest"), ("SOURCES.json", docs)]
+        with zipfile.ZipFile(root / "modavd-digitalis-1.0.0.zip", "w") as archive, warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            for name, body in (mutate(files) if mutate else files):
+                archive.writestr(name, body)
+        return root / "modavd-digitalis-1.0.0.zip", hashlib.sha256(sums).hexdigest()
+
+    def test_digitalis_stage_manifest_notice_and_independent_manager_pin(self):
+        root = self.folder()
+        archive, wanted = self.digitalis_zip(root)
+        pin = {"repo": "ModAVD/ModAVDDigitalis", "tag": "v1.0.0", "commit": "b" * 40}
+        manager = ("fixture-manager", "c" * 40)
+        with mock.patch.object(release, "git", return_value=f'\tDigitalisDigest = "{wanted}"') as show:
+            sums = root / "SHA256SUMS.txt"
+            sums.write_bytes(f"{release.sha(archive)}  {archive.name}\n".encode())
+            profile = release.inspect_digitalis({archive.name: archive, sums.name: sums}, pin, manager)
+            show.assert_any_call(manager[0], "show", f"{manager[1]}:internal/emu/ksu/digitalis.go")
+            profile.update(tag=pin["tag"], release_repo=pin["repo"], commit=pin["commit"])
+            own = {"digitalis": profile, "manager": {"repo": manager[0], "commit": manager[1]}}
+            tree = root / "stage"
+            release.digitalis.stage(archive, profile, tree)
+            with zipfile.ZipFile(archive) as source:
+                for name in source.namelist():
+                    self.assertEqual((tree / release.digitalis.DIRECTORY / name).read_bytes(), source.read(name))
+            with self.assertRaisesRegex(ValueError, "occupied"):
+                release.digitalis.stage(archive, profile, tree)
+            txt, row = release.digitalis.notices(profile)
+            for folder in ["LICENSES", "sdk/emulator"]:
+                dst = tree / folder
+                dst.mkdir(parents=True, exist_ok=True)
+                (dst / "NOTICE.txt").write_text(txt, encoding="utf-8")
+                (dst / "NOTICE.csv").write_text(release.render_csv([row]), encoding="utf-8")
+            release.check_bundled_digitalis(tree, own)
+            archive.write_bytes(archive.read_bytes() + b"changed container")
+            with self.assertRaisesRegex(ValueError, "release ZIP SHA-256 differs"):
+                release.digitalis.stage(archive, profile, root / "other-stage")
+            (tree / release.digitalis.DIRECTORY / "LICENSE").write_text("wrong", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "staged files differ"):
+                release.check_bundled_digitalis(tree, own)
+
+    def test_digitalis_refuses_missing_extra_alias_and_wrong_hash(self):
+        root = self.folder()
+        link = zipfile.ZipInfo("system/lib64/libsample.so")
+        link.create_system, link.external_attr = 3, 0o120777 << 16
+        replace = lambda key, new: lambda files: [(n, v) if n != key else new for n, v in files]
+        for label, fn in [
+            ("missing payload", lambda fs: fs[:1] + fs[2:]),
+            ("missing sources", lambda fs: fs[:-1]),
+            ("unlisted", lambda fs: fs + [("system/lib64/unlisted", b"data")]),
+            ("duplicate", lambda fs: fs + [fs[1]]),
+            ("case collision", lambda fs: fs + [("system/LIB64/other", b"data")]),
+            ("outside", lambda fs: fs + [("../outside", b"data")]),
+            ("link", replace("system/lib64/libsample.so", (link, b"target"))),
+            ("wrong inner hash", replace("system/lib64/libsample.so", ("system/lib64/libsample.so", b"wrong"))),
+        ]:
+            with self.subTest(case=label):
+                path, wanted = self.digitalis_zip(root, fn)
+                with zipfile.ZipFile(path) as archive, self.assertRaises(ValueError):
+                    release.digitalis.inspect(archive, wanted)
+        path, actual = self.digitalis_zip(root)
+        with zipfile.ZipFile(path) as archive, self.assertRaisesRegex(ValueError, f"{actual}.*{'0' * 64}"):
+            release.digitalis.inspect(archive, "0" * 64)
+
+    def test_digitalis_directory_reserved_even_when_empty(self):
+        root = self.folder()
+        for entry in ("digitalis/", "Digitalis/system/lib64/foo.so"):
+            with self.subTest(entry=entry):
+                path = root / "engine.zip"
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr("emulator/" + entry, b"")
+                with self.assertRaisesRegex(ValueError, "digitalis is reserved"):
+                    release.engine_members(path)
 
     def test_next_source_release_branches_accept_major(self):
         for version, line in (("0.54.0", "0.54"), ("1.0.0", "1.0"), ("1.12.3", "1.12")):
@@ -900,6 +982,11 @@ class ReleaseChecks(unittest.TestCase):
     def gfxstream_base(self):
         return next((g["base"] for g in release.next_series() if g["repo"] == "hardware/google/gfxstream"), "2" * 40)
 
+    def libslirp_upstream(self):
+        """The upstream entry build-next.ps1 adds when this checkout has a next/libslirp group."""
+        return [{"name": "libslirp", "path": g["repo"], "commit": g["base"]}
+                for g in release.next_series() if g["repo"] == "third_party/libslirp"]
+
     def engine_artifact(self, root, version="0.50.0", files=None, marker=None, with_marker=True,
                         groups=None, stock_only=False, upstream=None):
         """A small stand-in for the new engine's built ZIP (the emulator/ layer) and its build-next-manifest.json
@@ -923,7 +1010,8 @@ class ReleaseChecks(unittest.TestCase):
                 z.writestr("emulator/" + name, data)
         if upstream is None:
             upstream = [{"name": "qemu", "path": "third_party/qemu", "commit": self.qemu_base()},
-                        {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": self.gfxstream_base()}]
+                        {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": self.gfxstream_base()},
+                        *self.libslirp_upstream()]
         manifest = {"schema": 2, "engine": "emu-main-next", "stockOnly": stock_only, "groups": groups,
                     "upstream": upstream,
                     "artifact": {"name": zip_name, "size": archive.stat().st_size, "sha256": release.sha(archive),
@@ -2762,12 +2850,63 @@ class ReleaseChecks(unittest.TestCase):
         old = release.next_engine_info(archive, manifest, "0.50.0", path, base)
         self.assertIn("gfxstream 没有 ModAVD 补丁", release.engine_next_sources_text(old))
 
+    def test_next_libslirp_optional_provenance(self):
+        root = self.folder()
+        (root / "patches").mkdir()
+        path = root / "patches/series.json"
+        goldfish = {"dir": "next/goldfish/42", "repo": "hardware/generic/goldfish",
+                    "base": "a" * 40, "count": 1, "tree": "b" * 40}
+        slirp = {"dir": "next/libslirp/42", "repo": "third_party/libslirp",
+                 "base": "c" * 40, "count": 2, "tree": "d" * 40}
+        two = [{"name": "qemu", "path": "third_party/qemu", "commit": "1" * 40},
+               {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "2" * 40}]
+        upstream = [*two, {"name": "libslirp", "path": slirp["repo"], "commit": slirp["base"]}]
+        release.save(path, [goldfish, slirp])
+        groups = [{**g, "replayed": True, "head": "e" * 40} for g in release.next_series(path)]
+        archive, manifest = self.engine_artifact(root, groups=groups, upstream=upstream)
+        base = self.next_engine_base(root / "patches")
+        info = release.next_engine_info(archive, manifest, "0.50.0", path, base)
+        self.assertEqual(info["upstream"], upstream)
+        # the version table keeps its columns: libslirp is in the directory table only
+        self.assertEqual(release.next_engine_columns(info)[2:], [goldfish["dir"], "1" * 40, "2" * 40])
+        text = release.engine_next_sources_text(info, "0.50.1")
+        for part in ("libslirp：上游项目 trusty/external/qemu-libslirp，提交 " + slirp["base"],
+                     "libslirp 补丁在 patches/next/libslirp/42/，完整源码在 https://github.com/ModAVD/ModAVDLibslirp 的 "
+                     "next/release/0.50 分支，标签 next-v0.50.1。", "BSD-3-Clause", "COPYRIGHT", slirp["tree"], groups[-1]["head"]):
+            self.assertIn(part, text)
+        # a reused engine names the old tag and the carried mailboxes
+        qemu_row = {"dir": "next/qemu/42", "repo": "third_party/qemu", "base": "1" * 40, "patches": 1, "tree": "9" * 40}
+        reused = release.engine_next_sources_text({**info, "series": [*info["series"], qemu_row],
+                                                   "reuse": {"tag": "v0.50.0", "commit": "f" * 40}}, "0.50.1")
+        self.assertIn("libslirp 沿用的 ModAVD 补丁在 reused-next-patches.zip 内的 patches/next/libslirp/42/，"
+                      "完整源码在 https://github.com/ModAVD/ModAVDLibslirp 的 标签 next-v0.50.0。", reused)
+
+        good = release.load(manifest)
+        args = SimpleNamespace(next_engine_manifest=manifest, next_engine=archive, version="0.50.0", repository=root)
+        release.next_engine_series(args)
+        for changes, reason in [
+            ({"groups": groups[:-1]}, "does not match"),
+            ({"groups": [groups[0], {**groups[-1], "head": slirp["base"]}]}, "valid replay head"),
+            ({"upstream": two}, "no upstream libslirp"),
+            ({"upstream": [*two, {**upstream[-1], "commit": groups[-1]["head"]}]}, "upstream libslirp"),
+            ({"upstream": [*two, {**upstream[-1], "path": "external/libslirp"}]}, "upstream libslirp"),
+        ]:
+            release.save(manifest, {**good, **changes})
+            with self.assertRaisesRegex(ValueError, reason):
+                release.next_engine_series(args)
+        # without the group nothing in the metadata or SOURCES.txt names libslirp
+        release.save(path, [goldfish])
+        release.save(manifest, {**good, "groups": groups[:1], "upstream": two})
+        info = release.next_engine_info(archive, manifest, "0.50.0", path, base)
+        self.assertNotIn("libslirp", json.dumps(info) + release.engine_next_sources_text(info))
+
     def test_next_series_rejects_unknown_or_ambiguous_destinations(self):
         path = self.folder() / "series.json"
         valid = {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": "a" * 40,
                  "count": 1, "tree": "b" * 40}
         for change, error in [({"dir": "next/other/1", "repo": "third_party/other"}, "unknown next/"),
                               ({"dir": "next/qemu/1"}, "needs repo third_party/qemu"),
+                              ({"dir": "next/libslirp/1", "repo": "external/libslirp"}, "needs repo third_party/libslirp"),
                               ({"dir": "next/goldfish/2"}, "multiple next/")]:
             release.save(path, [valid, {**valid, **change}])
             with self.assertRaisesRegex(ValueError, error):
@@ -2854,9 +2993,10 @@ class ReleaseChecks(unittest.TestCase):
                 release.next_engine_info(archive, manifest, "0.50.0")
         # another upstream project besides the two is kept as given
         other = {"name": "mesa", "path": "external/mesa", "commit": "3" * 40}
-        release.save(manifest, {**good, "upstream": [qemu, gfx, other]})
+        upstream = [qemu, gfx, *self.libslirp_upstream(), other]
+        release.save(manifest, {**good, "upstream": upstream})
         info = release.next_engine_info(archive, manifest, "0.50.0")
-        self.assertEqual([e["name"] for e in info["upstream"]], ["qemu", "gfxstream", "mesa"])
+        self.assertEqual(info["upstream"], upstream)
 
     def test_package_manifest_carries_the_new_engine_upstream(self):
         """modavd-manifest.json's engine_next keeps the build manifest's upstream entries (name, path, commit):
@@ -2874,7 +3014,8 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(written["upstream"], info["upstream"])
         self.assertEqual(written["series"], info["series"])
         self.assertTrue(all(g["head"] == "c" * 40 for g in written["series"]))
-        self.assertEqual([e["name"] for e in written["upstream"]], ["qemu", "gfxstream"])
+        self.assertEqual([e["name"] for e in written["upstream"]],
+                         ["qemu", "gfxstream"] + [e["name"] for e in self.libslirp_upstream()])
         (tree / release.MANIFEST).unlink()
         release.write_manifest(tree, {k: v for k, v in data.items() if k != "engine_next"})
         self.assertNotIn("engine_next", release.load(tree / release.MANIFEST))

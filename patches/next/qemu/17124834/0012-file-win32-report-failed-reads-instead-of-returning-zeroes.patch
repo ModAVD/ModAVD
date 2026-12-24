@@ -1,0 +1,113 @@
+From cab1784f80266211a0d23f3eb67494ee6d3dd230 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:36:16 +0100
+Subject: [PATCH] file-win32: report failed reads instead of returning zeroes
+
+handle_aiocb_rw() turned a failed ReadFile() into a short read, and
+aio_worker() pads short reads with zeroes because a short read normally
+means the end of the file. A read that failed for any other reason, a
+bad sector or a removed drive for example, therefore completed
+successfully with zeroes, and the guest or the qcow2 driver used them as
+data.
+
+Return -EIO for a failed ReadFile() or WriteFile() and pad only at the
+end of the file, which includes ERROR_HANDLE_EOF. A failed write now
+reports -EIO instead of -EINVAL.
+
+Also free the request if FlushFileBuffers() fails. That path returned
+before the g_free().
+
+Direct I/O (cache.direct=on) into a buffer that is not aligned to the
+sector size used to be such a read of zeroes and now fails with -EIO.
+The next change makes it work.
+
+Test: standalone program with the block layer, thread pool and this file
+(clang-cl, near-Bazel flags) and injected errors: reads that fail in the
+first or a later iovec return -EIO (0 and a zeroed buffer before), reads
+across the end of the file are still padded. 200000 failed flushes: no
+growth (12.9 MiB before).
+
+Built with Bazel and run in the emulator with the rest of this series.
+Not tested: a real disk error.
+
+Refs ModAVD/ModAVD#821
+Refs ModAVD/ModAVD#35
+---
+ block/file-win32.c | 31 +++++++++++++++----------------
+ 1 file changed, 15 insertions(+), 16 deletions(-)
+
+diff --git a/block/file-win32.c b/block/file-win32.c
+index b63ce1c..c9cd81c 100644
+--- a/block/file-win32.c
++++ b/block/file-win32.c
+@@ -66,10 +66,10 @@ typedef struct BDRVRawReopenState {
+ /*
+  * Read/writes the data to/from a given linear buffer.
+  *
+- * Returns the number of bytes handles or -errno in case of an error. Short
++ * Returns the number of bytes handled or -errno in case of an error. Short
+  * reads are only returned if the end of the file is reached.
+  */
+-static size_t handle_aiocb_rw(RawWin32AIOData *aiocb)
++static ssize_t handle_aiocb_rw(RawWin32AIOData *aiocb)
+ {
+     size_t offset = 0;
+     int i;
+@@ -90,7 +90,11 @@ static size_t handle_aiocb_rw(RawWin32AIOData *aiocb)
+                            len, &ret_count, &ov);
+         }
+         if (!ret) {
+-            ret_count = 0;
++            if (!(aiocb->aio_type & QEMU_AIO_WRITE) &&
++                GetLastError() == ERROR_HANDLE_EOF) {
++                break;
++            }
++            return -EIO;
+         }
+         if (ret_count != len) {
+             offset += ret_count;
+@@ -106,36 +110,31 @@ static int aio_worker(void *arg)
+ {
+     RawWin32AIOData *aiocb = arg;
+     ssize_t ret = 0;
+-    size_t count;
++    ssize_t count;
+ 
+     switch (aiocb->aio_type & QEMU_AIO_TYPE_MASK) {
+     case QEMU_AIO_READ:
+         count = handle_aiocb_rw(aiocb);
+-        if (count < aiocb->aio_nbytes) {
++        if (count < 0) {
++            ret = count;
++        } else if (count < aiocb->aio_nbytes) {
+             /* A short read means that we have reached EOF. Pad the buffer
+              * with zeros for bytes after EOF. */
+             iov_memset(aiocb->aio_iov, aiocb->aio_niov, count,
+                       0, aiocb->aio_nbytes - count);
+-
+-            count = aiocb->aio_nbytes;
+-        }
+-        if (count == aiocb->aio_nbytes) {
+-            ret = 0;
+-        } else {
+-            ret = -EINVAL;
+         }
+         break;
+     case QEMU_AIO_WRITE:
+         count = handle_aiocb_rw(aiocb);
+-        if (count == aiocb->aio_nbytes) {
+-            ret = 0;
+-        } else {
++        if (count < 0) {
++            ret = count;
++        } else if (count != aiocb->aio_nbytes) {
+             ret = -EINVAL;
+         }
+         break;
+     case QEMU_AIO_FLUSH:
+         if (!FlushFileBuffers(aiocb->hfile)) {
+-            return -EIO;
++            ret = -EIO;
+         }
+         break;
+     default:

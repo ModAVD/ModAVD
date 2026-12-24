@@ -101,7 +101,7 @@ Qt 的预编译文件来自 AOSP，Google 没有记录对应的确切提交，�
 
 ## 不在包里的
 
-- **adb 和系统镜像**：Google 的软件，受《Android 软件开发套件许可协议》约束，由管理器的「补全组件」或 `tools\modavd.exe components fetch` 在你同意协议后从官方渠道下载（0.38.1 及更早的包里是「补全组件.bat」）。
+- **adb 和系统镜像**：Google 的软件，受《Android 软件开发套件许可协议》约束，由管理器的「下载组件」或 `tools\modavd.exe components fetch` 在你同意协议后从官方渠道下载（0.38.1 及更早的包里是「补全组件.bat」）。
 - **官方构建里有、我们拿掉的**：`bin64\`（Cygwin 版 e2fsprogs 及其 DLL）、`drivers\`、`resources\` 里的虚拟场景、宏示例和 Pixel 10 皮肤、FlatBuffers 开发文件、ARM 和 32 位 x86 的 `qemu-system`。
 - **x264**：FFmpeg 没有启用它，包里任何文件都没有链接 x264。
 

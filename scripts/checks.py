@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 # Release notes from 0.32.1 on: a one-line machine-readable comment first, then the announcement that is
 # synced to MirrorChyan and shown by AUTO-MAS, then this separator, then GitHub-only details.
@@ -30,6 +31,9 @@ NOREPLY_AUTHOR = re.compile(r"[^<>\r\n]+ <(?:[0-9]+\+)?[A-Za-z0-9][A-Za-z0-9-]{0
 # The line `git cherry-pick -x` appends.
 UPSTREAM_PICK = re.compile(r"(?m)^\(cherry picked from commit [0-9a-f]{40}\)\r?$")
 PLAIN_AUTHOR = re.compile(r"[^<>@\r\n]+ <[^<>@\s]+@[^<>@\s]+\.[^<>@\s]+>")
+# The AOSP projects a patch series may be based on: platform/..., and the one the new engine takes from elsewhere
+# (next/libslirp, checked out at third_party/libslirp).
+UPSTREAM_PROJECT = re.compile(r"platform/[a-zA-Z0-9_/-]+|trusty/external/qemu-libslirp")
 
 
 def author_allowed(author, message=None):
@@ -551,6 +555,14 @@ def check_next_only(data, files):
 
 def check_component_manifest(components, files):
     expected = {"manager", "extras", "ime", "launcher", "bridge", "installerx", "community_nuxtui", "community_flutter"}
+    prefix = "sdk/emulator/engine-next/digitalis/"
+    payload = {rel for rel in files if rel.startswith(prefix)}
+    if payload:
+        expected.add("digitalis")
+        entry = components.get("digitalis")
+        if (not isinstance(entry, dict) or entry.get("repo") != "ModAVD/ModAVDDigitalis"
+                or not isinstance(entry.get("files"), dict) or set(entry["files"]) != payload):
+            raise ValueError("Manifest Digitalis component must own exactly its package directory")
     if set(components) != expected:
         raise ValueError("Manifest component names differ from the Windows component schema")
     seen = set()
@@ -611,6 +623,8 @@ def check_manifest(tree):
         raise ValueError("Manifest file list differs from the package")
     if "components" in data:
         check_component_manifest(data["components"], actual)
+    elif any(rel.startswith("sdk/emulator/engine-next/digitalis/") for rel in actual):
+        raise ValueError("Manifest omits the Digitalis component")
     check_standalone_window(tree, data, actual)
     if set(UPDATER_FIELDS) & data.keys():
         check_next_only(data, actual)
@@ -739,6 +753,18 @@ def can_skip_replay(root, pr_head):
     return all(p in docs or p.startswith(("docs/", "changelog.d/", "ports/macos/", "tests/macos/")) for p in paths)
 
 
+def fetch_base(repo, project, commit):
+    # Now and then android.googlesource.com answers a fetch with HTTP 500 or cuts it off: try three times in all.
+    for pause in (15, 45, 0):
+        try:
+            return git(repo, "fetch", "--no-tags", "--depth=1", "https://android.googlesource.com/" + project, commit)
+        except RuntimeError as e:
+            if not pause:
+                raise
+            print(f"Fetching {project} failed, next try in {pause} s: {e}", file=sys.stderr, flush=True)
+            time.sleep(pause)
+
+
 def replay(root, work):
     if work.exists():
         raise ValueError("Replay workspace already exists; choose a fresh directory")
@@ -748,7 +774,7 @@ def replay(root, work):
     summary = []
     bases = {}
     for s in series:
-        if not re.fullmatch(r"platform/[a-zA-Z0-9_/-]+", s["upstream"]) or any(not re.fullmatch(r"[0-9a-f]{40}", s[k]) for k in ["base", "head", "tree"]):
+        if not UPSTREAM_PROJECT.fullmatch(s["upstream"]) or any(not re.fullmatch(r"[0-9a-f]{40}", s[k]) for k in ["base", "head", "tree"]):
             raise ValueError("Invalid AOSP project/base")
         check_platforms(s)
         check_base_row(base_text, s)
@@ -770,7 +796,7 @@ def replay(root, work):
             git(repo, "config", "user.name", "qiyinxi")
             git(repo, "config", "user.email", "qiyinxi@foxmail.com")
             git(repo, "config", "gc.auto", "0")
-            git(repo, "fetch", "--no-tags", "--depth=1", "https://android.googlesource.com/" + s["upstream"], s["base"])
+            fetch_base(repo, s["upstream"], s["base"])
             git(repo, "checkout", "-q", "--detach", "FETCH_HEAD")
             bases[key] = repo
         patches = sorted((root / "patches" / directory).glob("*.patch"))

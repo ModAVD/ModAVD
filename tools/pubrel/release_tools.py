@@ -34,6 +34,7 @@ import window_source
 # Python -I deliberately omits the script directory.
 sys.path.insert(0, str(HERE))
 import component_pins as pins
+import digitalis_component as digitalis
 
 IDENTITY = checks.MAINTAINER
 
@@ -246,7 +247,7 @@ OWN_SOURCES_EXTRAS_TEXT = """\
 """
 # Section 8 of SOURCES.txt when the package carries the new engine: what is known about it from its
 # own build manifest. The patched source repositories are named with it; unpatched gfxstream
-# continues to name only its public upstream.
+# continues to name only its public upstream, and libslirp is only mentioned when it has a patch group.
 ENGINE_NEXT_SOURCES_TEXT = """
 8. 新引擎（emu-main-next，不在 AOSP 主清单里）：
    版本 {version}，goldfish 基线提交 {base_commit}，成品 {name}（SHA-256 {sha256}）。
@@ -259,7 +260,7 @@ ENGINE_NEXT_SOURCES_TEXT = """
    构建和发布分别回放，提交号可能不同，逐提交的树须一致。
 {series}
    新引擎的源码归档不在随包的源码里：goldfish 的完整源码在 https://github.com/{source_repo} 的 {goldfish_branch} 分支，
-   QEMU 11 的在 https://github.com/{qemu_repo} 的 {qemu_branch} 分支（标签 {qemu_tag}）；{gfxstream_source}
+   QEMU 11 的在 https://github.com/{qemu_repo} 的 {qemu_branch} 分支（标签 {qemu_tag}）；{gfxstream_source}{libslirp_source}
 """
 # changelog-collect: this version's 更新内容 comes from the changelog.d files of the public repositories (see
 # checks.fragment_item), one item each: the ones a repository has now and did not have at its previous release.
@@ -863,7 +864,7 @@ def resolve_components_command(args):
     if not args.output:
         raise ValueError("resolve-components needs --output <components.resolved.json>")
     path = pins.check_path(args.output)
-    old = pins.parse_resolved(pins.read_table(path), version) if path.is_file() else None
+    old = pins.parse_resolved(pins.read_table(path), version, historical=args.refresh_components) if path.is_file() else None
     if args.refresh_components and (args.components_dir or args.resolved_components or args.offline_components):
         raise ValueError("Cannot refresh components from the network with a supplied table or offline inputs")
     reuse = old is not None and not args.refresh_components
@@ -899,7 +900,10 @@ def resolve_components_command(args):
         pins.write_resolution(path, data)
     if args.refresh_components and old:
         for name, current in data["components"].items():
-            before = old["components"][name]
+            before = old["components"].get(name)
+            if before is None:
+                print(f"{name}: newly selected {current['tag']} ({current['commit'][:12]})")
+                continue
             if (before["tag"], before["commit"]) != (current["tag"], current["commit"]):
                 print(f"{name}: {before['tag']} ({before['commit'][:12]}) -> {current['tag']} ({current['commit'][:12]})")
     pins.report_overrides(data["components"])
@@ -919,7 +923,7 @@ def previous_component_records(repo, before_tag):
         recorded = historic_json(repo, before_tag, f"release/{name}")
     else:
         raise ValueError(f"{before_tag}: missing {name} in both Release assets and the tagged release/ directory")
-    return pins.parse_resolved(recorded, version)["components"]
+    return pins.parse_resolved(recorded, version, historical=True)["components"]
 
 
 def collect_sources(args, version, before_tag):
@@ -1906,12 +1910,17 @@ def verify_windows_manager(archive, tag):
 def public_sources(args):
     records, assets, sources = component_inputs(args)
     own = {}
-    for key in ("manager", "ime", "extras", "launcher", "bridge", "kernelsu"):
+    keys = ["manager", "ime", "extras", "launcher", "bridge", "kernelsu"]
+    if getattr(args, "next_engine", None):
+        keys.append("digitalis")
+    for key in keys:
         pin = records[key]
         path, commit = sources[key]
         own[key] = {"repo": str(path), "release_repo": pin["repo"], "commit": commit,
                     "tag": pin["tag"], "tagged": True, "version": pin["tag"].removeprefix("v")}
     manager = own["manager"]
+    if "digitalis" in own:
+        own["digitalis"].update(inspect_digitalis(assets["digitalis"], records["digitalis"], sources["manager"]))
     manager["go"] = go_toolchain(git(manager["repo"], "show", f"{manager['commit']}:go.mod"))
     with zipfile.ZipFile(next(iter(assets["manager"].values()))) as archive:
         verify_windows_manager(archive, manager["tag"])
@@ -1990,13 +1999,30 @@ def validate_tagged_apk(record, apk, version_code):
                          f"expected {record['version']!r}/{version_code})")
 
 
+def selected_digitalis_digest(manager):
+    repo, commit = manager
+    if not git(repo, "ls-tree", commit, "--", digitalis.MANAGER_SOURCE):
+        raise ValueError(f"Digitalis: selected manager {commit} lacks {digitalis.MANAGER_SOURCE} and its DigitalisDigest")
+    return digitalis.manager_digest(git(repo, "show", f"{commit}:{digitalis.MANAGER_SOURCE}"))
+
+
+def inspect_digitalis(files, pin, manager):
+    name, sums = pins.required_names("digitalis", pin["tag"])
+    expected = pins.digitalis_outer_sum(files[sums], name)
+    with digitalis.checked_zip(files[name], expected) as archive:
+        return {"zip_sha256": expected, **digitalis.inspect(archive, selected_digitalis_digest(manager))}
+
+
 def component_inputs(args):
     if getattr(args, "_component_inputs", None) is not None:
         return args._component_inputs
     root, offline = pins.input_root(args)
     records = pins.component_resolution(args, getattr(args, "version", None))["components"]
     assets, sources = {}, {}
-    for name in ("manager", "extras", "ime", "launcher", "bridge", "kernelsu", "community_nuxtui", "community_flutter", "installerx"):
+    need_digitalis = bool(getattr(args, "next_engine", None) or getattr(args, "_fetch_all_components", False))
+    for name in records:
+        if name == "digitalis" and not need_digitalis:
+            continue
         sources[name] = pins.source_checkout(root, name, records[name], offline=offline)
 
     manager, commit = sources["manager"]
@@ -2016,6 +2042,8 @@ def component_inputs(args):
     ksu_assets = tuple(f"{t['id']}_kernelsu-{t['ksu_version']}_kernelsu.ko"
                        for t in targets if t.get("lkm_sha256") and t.get("lkm_size"))
     for name, pin in records.items():
+        if name == "digitalis" and not need_digitalis:
+            continue
         required = ()
         if name == "kernelsu":
             required = ksu_assets
@@ -2032,7 +2060,8 @@ def component_inputs(args):
 
 def fetch_components(args):
     args._fetch_all_components = True
-    _, _, sources = component_inputs(args)
+    records, assets, sources = component_inputs(args)
+    inspect_digitalis(assets["digitalis"], records["digitalis"], sources["manager"])
     if getattr(args, "next_engine", None):
         repo, commit = sources["manager"]
         for record in next_ksu_profile(repo, commit)["files"].values():
@@ -2120,12 +2149,16 @@ ENGINE_MARKER_FILES = ("emulator.exe", "bin/qemu-system-x86_64.exe")
 NEXT_ENGINE_SOURCE_REPO = "ModAVD/ModAVDGoldfish"
 NEXT_ENGINE_QEMU_REPO = "ModAVD/ModAVDQemu"
 NEXT_ENGINE_GFXSTREAM_REPO = "ModAVD/ModAVDGfxstream"
+# Only needed by a release whose engine has a next/libslirp group.
+NEXT_ENGINE_LIBSLIRP_REPO = "ModAVD/ModAVDLibslirp"
 # Paths in the build tree are not AOSP project names. There is one public branch per patched checkout.
 NEXT_PATCH_REPOS = {"goldfish": "hardware/generic/goldfish", "qemu": "third_party/qemu",
-                    "gfxstream": "hardware/google/gfxstream"}
-# The upstream entries name public base commits, whether or not a project also has patches.
+                    "gfxstream": "hardware/google/gfxstream", "libslirp": "third_party/libslirp"}
+# The upstream entries name public base commits. QEMU and gfxstream are always there, whether or not they also have
+# patches; build-next.ps1 lists libslirp only when it has a patch group.
 NEXT_UPSTREAM_PROJECTS = {"qemu": "platform/external/qemu",
-                          "gfxstream": "platform/hardware/google/gfxstream"}
+                          "gfxstream": "platform/hardware/google/gfxstream",
+                          "libslirp": "trusty/external/qemu-libslirp"}
 NEXT_UPSTREAM_REQUIRED = ("qemu", "gfxstream")
 
 
@@ -2354,6 +2387,8 @@ def engine_members(archive):
             if not path.startswith("emulator/"):
                 raise ValueError(f"new engine ZIP: entry outside emulator/: {path}")
             rel = path[len("emulator/"):]
+            if rel.split("/")[0].rstrip(" .").casefold() == "digitalis":
+                raise ValueError("new engine ZIP: digitalis is reserved for its manager-pinned component")
             if not rel or e.is_dir():
                 continue
             rel = safe_rel(rel)
@@ -2502,6 +2537,9 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
     if goldfish["base"] != base_commit:
         raise ValueError("new engine marker: base_commit does not match the goldfish base")
     columns = next_engine_columns(info)
+    # libslirp has no column of its own in that table
+    if any(g["repo"] == NEXT_PATCH_REPOS["libslirp"] for g in series):
+        next_component_base(info, "libslirp")
     if recorded and recorded[1:] != columns:
         raise ValueError(f"patches/BASE.md: the new engine row for {marker_version} does not match the build sources")
     return info
@@ -3475,6 +3513,19 @@ def bridge_notices(bridge):
                  for ext in ("txt", "csv"))
 
 
+def check_bundled_digitalis(tree, own):
+    part = own.get("digitalis")
+    wanted = selected_digitalis_digest((own["manager"]["repo"], own["manager"]["commit"])) if part else None
+    digitalis.verify_tree(tree, part, wanted)
+    if part:
+        txt, row = digitalis.notices(part)
+        for folder in ("LICENSES", "sdk/emulator"):
+            notice = (tree / folder / "NOTICE.txt").read_text(encoding="utf-8-sig")
+            rows = csv.reader(io.StringIO((tree / folder / "NOTICE.csv").read_text(encoding="utf-8-sig")))
+            if txt.rstrip() not in notice or row not in rows:
+                raise ValueError(f"{folder}: missing Digitalis attribution")
+
+
 def check_bundled_bridge(tree, own):
     path = tree / NEXT_BRIDGE_DIR
     if not (profile := own.get("bridge_next")):
@@ -3609,7 +3660,8 @@ def assemble(args):
         content = content.replace("mas-30", pkg_build_id(number)).replace("mas30", args.build)
         text.write_text(content, encoding="utf-8")
     extend_texts(dest, own["manager"]["go"], community=own.get("community"), kernelsu=profile,
-                 flutter=own.get("community_flutter"), bridge=own.get("bridge_next"), bridge_source=own["bridge"])
+                 flutter=own.get("community_flutter"), bridge=own.get("bridge_next"), bridge_source=own["bridge"],
+                 digitalis_part=own.get("digitalis"))
     if profile:
         check_bundled_ksu(dest, own)
     if window_input:
@@ -3620,6 +3672,7 @@ def assemble(args):
     for name0 in ["NOTICE.txt", "NOTICE.csv"]:
         copy(dest / "LICENSES" / name0, dest / "sdk/emulator" / name0)
     check_bundled_bridge(dest, own)
+    check_bundled_digitalis(dest, own)
     data["components"] = component_manifest(dest, own, records, next_only=next_only)
     resolution = getattr(args, "resolved_components", None)
     if not resolution and getattr(args, "components_dir", None):
@@ -3663,6 +3716,9 @@ def bridge_payload_paths(own, *, next_only):
 
 
 def stage_component_files(args, own, dest, assets):
+    if part := own.get("digitalis"):
+        name, _ = pins.required_names("digitalis", part["tag"])
+        digitalis.stage(assets["digitalis"][name], part, dest)
     groups = {name: pins.DIRECT[name] for name in ("extras", "ime")}
     groups["launcher"] = {own["launcher"]["filename"]: "components/" + own["launcher"]["filename"]}
     groups["installerx"] = {own["installer"]["asset"]: pins.INSTALLER_TARGET}
@@ -3690,6 +3746,8 @@ def component_manifest(dest, own, records, *, next_only=False):
         "installerx": (pins.INSTALLER_TARGET,), "community_nuxtui": (COMMUNITY_EXE, COMMUNITY_NOTICE),
         "community_flutter": tuple(own["community_flutter"]["files"]),
     }
+    if part := own.get("digitalis"):
+        files["digitalis"] = tuple(f"{digitalis.DIRECTORY}/{name}" for name in part["files"])
     version_codes = {name: own["installer" if name == "installerx" else name]["version_code"] for name in pins.APK_COMPS}
     manifest = {}
     for name, paths in files.items():
@@ -3870,7 +3928,7 @@ def next_distribution_notices(dest):
     return "\n".join(txt) + "\n", rows
 
 
-def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=None, *, bridge_source):
+def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=None, *, bridge_source, digitalis_part=None):
     """Bring the P3-reviewed NOTICE.txt / NOTICE.csv up to what this package ships: ICON_NOTICE_EDITS
     (and the icon entry's name and note in NOTICE.csv), SCRIPT_NOTICE_EDITS (and SCRIPT_CSV_LICENSE), NOTICE_GONE_FILES out of their entries, NOTICE_MORE_FILES into entries already there, config/notice-additions.* at the end of Part 2
     (`go`: the Go version the manager was built with), and after them config/notice-community-manager.* when the
@@ -3918,6 +3976,10 @@ def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=N
         bridge_txt, bridge_csv = bridge_notices(bridge_source)
         additions += bridge_txt.rstrip("\n") + "\n\n"
     next_txt, next_rows = next_distribution_notices(dest)
+    if digitalis_part:
+        digitalis_txt, digitalis_row = digitalis.notices(digitalis_part)
+        additions += digitalis_txt.rstrip("\n") + "\n\n"
+        next_rows.append(digitalis_row)
     path.write_text(text[:part3[0].start()] + additions + next_txt + text[part3[0].start():], encoding="utf-8")
 
     path = dest / "LICENSES/NOTICE.csv"
@@ -3994,7 +4056,7 @@ def check_notice_coverage(dest):
             continue
         if rel.startswith("sdk/"):
             sub = rel.removeprefix("sdk/emulator/")
-            if sub.startswith(("resources/modavd/", f"{ENGINE_NEXT}/kernelsu/", f"{ENGINE_NEXT}/bridge-next/", "window/")) and sub not in named_sdk:
+            if sub.startswith(("resources/modavd/", f"{ENGINE_NEXT}/kernelsu/", f"{ENGINE_NEXT}/bridge-next/", f"{ENGINE_NEXT}/digitalis/", "window/")) and sub not in named_sdk:
                 missing.append(rel)
         elif rel not in named:
             missing.append(rel)
@@ -4069,6 +4131,7 @@ def verify_zip(args):
     if data.get("engine_next") or (tree / "sdk/emulator" / ENGINE_NEXT).exists():
         check_bundled_ksu(tree, data["own"])
     check_bundled_bridge(tree, data.get("own") or {})
+    check_bundled_digitalis(tree, data.get("own") or {})
     expected = map_files(tree)
     flutter = (data.get("own") or {}).get("community_flutter")
     roots = {n.lower() for n in FLUTTER_INPUTS}
@@ -5307,7 +5370,7 @@ def own_sources_text(own):
     """Section 6 of SOURCES.txt: what modavd-src holds and which public version each part is."""
     m, ime, extras = own["manager"], own["ime"], own.get("extras")
     shim = bool(extras) and MUMU_SHIM in extras.get("files", {})
-    return OWN_SOURCES_TEXT.format(
+    text = OWN_SOURCES_TEXT.format(
         name=OWN_SOURCES_NAME, manager_tag=m["tag"], manager_commit=m["commit"][:12], manager_version=m["version"], go=m["go"],
         manager_rebuild=("按该 tag 的组件发布说明，在临时源码副本注入所选管理器版本、运行 go generate ./cmd/modavd-gui，再用 build.ps1 编译。"
                          if pins.independent_manager(m["tag"]) else "用该 tag 自带的 build.ps1 编译。"),
@@ -5319,6 +5382,12 @@ def own_sources_text(own):
             shim="和 mumu-shim\\shell\\sdk\\external_renderer_ipc.dll（MuMu 兼容外壳）" if shim else "",
             shim_asset="、external_renderer_ipc.dll" if shim else "")
         if extras else "")
+    if part := own.get("digitalis"):
+        text += (f"\nDigitalis translator: modavd-src/ModAVDDigitalis at {part['tag']} ({part['commit']}). "
+                 f"The component's {digitalis.DIRECTORY}/SOURCES.json records upstream source and AOSP image identities.\n")
+        for key, (url, commit) in sorted(part["upstream"].items()):
+            text += f"  {key}: {url} @ {commit}\n"
+    return text
 
 
 def own_sources(out, dest, own):
@@ -5336,7 +5405,9 @@ def own_sources(out, dest, own):
         parts.append(("ModAVDLauncher", own["launcher"]["repo"], own["launcher"]["commit"], []))
     if own.get("extras"):
         parts.append(("ModAVDExtras", own["extras"]["repo"], own["extras"]["commit"], []))
-    for key in ("bridge", "kernelsu"):
+    for key in ("bridge", "kernelsu", "digitalis"):
+        if key == "digitalis" and key not in own:
+            continue
         part = own[key]
         parts.append((pins.REPOSITORIES[key], part["repo"], part["commit"], []))
     for folder, key in (("ModAVD-NuxtUI", "community"), ("ModAVD-FlutterUI", "community_flutter")):
@@ -5378,7 +5449,7 @@ def installer_sources_text(info, section=7):
 
 def engine_next_sources_text(info, version=None):
     """Section 8 of SOURCES.txt: the new engine's version, baseline and artifact, its upstream
-    projects (QEMU, gfxstream) with their bases, the patch directories and public source
+    projects (QEMU, gfxstream, patched libslirp) with their bases, the patch directories and public source
     repositories, and the patch series. `version` is the package's (the QEMU source branch and tag
     follow the release, not the engine's own build)."""
     version = version or info["version"]
@@ -5387,6 +5458,7 @@ def engine_next_sources_text(info, version=None):
         version = reuse["tag"].removeprefix("v")
     qemu = next((g for g in info["series"] if g["repo"] == NEXT_PATCH_REPOS["qemu"]), None)
     gfxstream = next((g for g in info["series"] if g["repo"] == NEXT_PATCH_REPOS["gfxstream"]), None)
+    libslirp = next((g for g in info["series"] if g["repo"] == NEXT_PATCH_REPOS["libslirp"]), None)
     if reuse:
         qemu_patches = f"QEMU 11：沿用的 ModAVD 补丁在 reused-next-patches.zip 内的 patches/{qemu['dir']}/。"
     else:
@@ -5399,6 +5471,14 @@ def engine_next_sources_text(info, version=None):
                             f"{next_engine_branch(version)} 分支（标签 {next_engine_tag(version)}）。")
     else:
         gfxstream_source = "gfxstream 没有 ModAVD 补丁，照上游提交用。"
+    libslirp_source = ""
+    if libslirp:
+        next_component_base(info, "libslirp")
+        where = "沿用的 ModAVD 补丁在 reused-next-patches.zip 内的" if reuse else "补丁在"
+        ref = "" if reuse else f"{next_engine_branch(version)} 分支，"
+        libslirp_source = (f"\n   libslirp {where} patches/{libslirp['dir']}/，"
+                           f"完整源码在 https://github.com/{NEXT_ENGINE_LIBSLIRP_REPO} 的 {ref}标签 {next_engine_tag(version)}。"
+                           "许可证是 BSD-3-Clause，部分文件是 MIT，见源码里的 COPYRIGHT 和各文件的文件头。")
     series = "\n".join(
         f"      {g['dir']}：{g['repo']}，基准 {g['base']}，{g['patches']} 个补丁，"
         + (f"构建时的头 {g['head']}，" if g.get("head") else "") + f"回放后的树 {g['tree']}"
@@ -5415,7 +5495,8 @@ def engine_next_sources_text(info, version=None):
                                           baseline=next_baseline(info), source_repo=NEXT_ENGINE_SOURCE_REPO,
                                           goldfish_branch=next_engine_goldfish_branch(version), qemu_repo=NEXT_ENGINE_QEMU_REPO,
                                           qemu_branch=next_engine_branch(version), qemu_tag=next_engine_tag(version),
-                                          qemu_patches=qemu_patches, gfxstream_source=gfxstream_source, series=series)
+                                          qemu_patches=qemu_patches, gfxstream_source=gfxstream_source,
+                                          libslirp_source=libslirp_source, series=series)
     if not reuse:
         return text
     # Never point the corresponding-source offer at an advancing branch or this release’s unbuilt patches.
@@ -5558,6 +5639,7 @@ COMPONENT_LABELS = {
     "manager": ("管理器", "Manager"), "extras": ("截图库", "Capture library"),
     "ime": ("宿主输入法", "Host input method"), "launcher": ("应用列表桌面", "App list launcher"),
     "kernelsu": ("KernelSU 模块", "KernelSU modules"), "bridge": ("执行桥", "Execution bridge"),
+    "digitalis": ("Digitalis 转译层", "Digitalis translator"),
     "installerx": ("InstallerX-Revived", "InstallerX-Revived"),
     "community_nuxtui": ("社区 NuxtUI", "Community NuxtUI"),
     "community_flutter": ("社区 FlutterUI", "Community FlutterUI"),

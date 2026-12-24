@@ -1,0 +1,116 @@
+From 9736a317053800fc88e892fb6831bd92af513a45 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:20:14 +0100
+Subject: [PATCH] whpx: advertise the invariant TSC to the guest
+
+Some hosts' hypervisors leave CPUID 0x80000007 EDX bit 8 out of the
+guest's CPUID (seen on Windows 10 19044 with a Ryzen 7 9700X). A Linux
+guest with more than one vCPU on an AMD CPU then marks the TSC unstable
+at boot without measuring it ("TSCs unsynchronized") and, without
+kvm-clock, falls back to the HPET. Every clock read exits to QEMU, and
+games load and run several times slower.
+
+Trap leaf 0x80000007 and set the bit. The guest's own TSC check at CPU
+bring-up still runs. One line on stderr per boot says what the partition
+gives and what the guest gets. ANDROID_EMU_WHPX_INVTSC=0 clears the bit
+instead, to reproduce those hosts.
+
+Test: standalone two-vCPU harness around whpx-all.c on Windows 11 with
+      an AMD CPU. With the hypervisor's bit turned off for the
+      partition, guest code reads it as off before and on now, and as
+      off with ANDROID_EMU_WHPX_INVTSC=0.
+
+In the emulator, built with Bazel (Windows 11 host with an AMD CPU,
+Android 37 guest with 4 vCPUs), the line reads "hypervisor offers it,
+partition on, guest on", the guest lists constant_tsc and nonstop_tsc
+and its clock source is tsc, as before on this host. With
+ANDROID_EMU_WHPX_INVTSC=0 the same guest ends up on hpet, and reading
+the clock takes 9.2 to 10.9 us instead of 0.11 to 0.14 us (two boots
+each, taken in turns). Not run: a Windows 10 host.
+
+Refs ModAVD/ModAVD#821
+Refs ModAVD/ModAVD#439
+---
+ target/i386/whpx/whpx-all.c | 39 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index 62fbf1f..27c32d9 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -183,6 +183,7 @@ static bool whp_dispatch_initialized = false;
+ static HMODULE hWinHvPlatform, hWinHvEmulation;
+ static uint32_t max_vcpu_index;
+ static WHV_PROCESSOR_XSAVE_FEATURES whpx_xsave_cap;
++static bool whpx_invariant_tsc = true;
+ 
+ struct whpx_state whpx_global;
+ struct WHPDispatch whp_dispatch;
+@@ -199,6 +200,34 @@ bool whpx_arch_supports_guest_debug(void) {
+     return true;
+ }
+ 
++/*
++ * CPUID 0x80000007 EDX bit 8, the invariant TSC. Some hosts' hypervisors leave
++ * it out (seen on Windows 10 19044 with a Ryzen 7 9700X). A Linux guest with
++ * more than one vCPU on an AMD CPU then marks the TSC unstable at boot without
++ * measuring it ("TSCs unsynchronized"). There is no kvm-clock on WHPX, so it
++ * falls back to the HPET, and every clock read exits to QEMU. The TSCs of the
++ * vCPUs do run in step, see whpx_set_tsc(), and the guest still compares them
++ * when it brings up each CPU.
++ *
++ * ANDROID_EMU_WHPX_INVTSC=0 clears the bit instead, which is what those hosts
++ * give, for comparison.
++ */
++static uint32_t whpx_cpuid_80000007_edx(uint64_t default_edx) {
++    static int logged;
++    uint32_t edx = default_edx & ~(uint64_t)CPUID_APM_INVTSC;
++
++    if (whpx_invariant_tsc) {
++        edx |= CPUID_APM_INVTSC;
++    }
++    if (!qatomic_xchg(&logged, 1)) {
++        /* Goldfish filters INFO by default; the launcher captures stderr. */
++        fprintf(stderr, "WHPX: invariant TSC: hypervisor default %s, guest %s\n",
++                (default_edx & CPUID_APM_INVTSC) ? "on" : "off",
++                whpx_invariant_tsc ? "on" : "off (ANDROID_EMU_WHPX_INVTSC=0)");
++    }
++    return edx;
++}
++
+ /*
+  * VP support
+  */
+@@ -1227,6 +1256,12 @@ static int whpx_vcpu_run(CPUState* cpu) {
+                 rdx = vcpu->exit_ctx.CpuidAccess.DefaultResultRdx;
+                 rbx = vcpu->exit_ctx.CpuidAccess.DefaultResultRbx;
+                 break;
++            case 0x80000007:
++                rax = vcpu->exit_ctx.CpuidAccess.DefaultResultRax;
++                rcx = vcpu->exit_ctx.CpuidAccess.DefaultResultRcx;
++                rdx = whpx_cpuid_80000007_edx(vcpu->exit_ctx.CpuidAccess.DefaultResultRdx);
++                rbx = vcpu->exit_ctx.CpuidAccess.DefaultResultRbx;
++                break;
+             default:
+                 rax = vcpu->exit_ctx.CpuidAccess.DefaultResultRax;
+                 rcx = vcpu->exit_ctx.CpuidAccess.DefaultResultRcx;
+@@ -1774,8 +1809,10 @@ static int whpx_accel_init(AccelState* as, MachineState* ms) {
+     UINT32 whpx_cap_size;
+     WHV_PARTITION_PROPERTY prop;
+     WHV_CAPABILITY_FEATURES features = {0};
++    const char* invtsc = getenv("ANDROID_EMU_WHPX_INVTSC");
+ 
+     whpx = &whpx_global;
++    whpx_invariant_tsc = !invtsc || invtsc[0] != '0';
+ 
+     if (!init_whp_dispatch()) {
+         ret = -ENOSYS;
+@@ -1894,7 +1931,7 @@ static int whpx_accel_init(AccelState* as, MachineState* ms) {
+         goto error;
+     }
+ 
+-    UINT32 cpuidExitList[] = {1, 7, WHPX_CPUID_SIGNATURE, 0x80000001};
++    UINT32 cpuidExitList[] = {1, 7, WHPX_CPUID_SIGNATURE, 0x80000001, 0x80000007};
+     hr = whp_dispatch.WHvSetPartitionProperty(whpx->partition,
+                                               WHvPartitionPropertyCodeCpuidExitList, cpuidExitList,
+                                               RTL_NUMBER_OF(cpuidExitList) * sizeof(UINT32));

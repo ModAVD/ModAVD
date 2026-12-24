@@ -19,6 +19,9 @@
     "bridge": {
       "repo": "ModAVD/ModAVDBridge"
     },
+    "digitalis": {
+      "repo": "ModAVD/ModAVDDigitalis"
+    },
     "installerx": {
       "repo": "ModAVD/ModAVDInstallerX"
     },

@@ -1,0 +1,153 @@
+From 2ddd715f27abaaba6082f1d4d8b58914f2950ed9 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:39:52 +0100
+Subject: [PATCH 3/4] =?UTF-8?q?windows-next:=20=E7=9C=8B=E7=9D=80=20Google?=
+ =?UTF-8?q?=20Play=20=E9=A1=B5=E6=97=B6=E6=89=8D=E6=9F=A5=E8=AF=A2?=
+ =?UTF-8?q?=E5=AE=83=E7=9A=84=E7=89=88=E6=9C=AC?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+这个页面随扩展设置窗口一起创建，从开机起每 10 秒让安卓跑一次
+dumpsys package com.google.android.gms，每次约 0.1 秒、2 MB。
+没有人打开这个页面时也一直在跑。
+
+- 页面显示出来时马上查一次，之后每 10 秒一次。换到别的页、关掉或者
+  最小化窗口就停，已经查到的版本留着。
+- 安卓还没开机完就打开页面时，每 5 秒看一次开机状态，开机完马上查版本。
+- 上一次查询没有结束时不再发起第二次，也不会把已有的版本换成
+  「Loading...」。
+---
+ .../qt/extended-pages/google-play-page.cpp    | 48 +++++++++++++------
+ .../skin/qt/extended-pages/google-play-page.h |  8 ++++
+ 2 files changed, 42 insertions(+), 14 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ext-pages/google-play/src/android/skin/qt/extended-pages/google-play-page.cpp b/android/android-ui/modules/aemu-ext-pages/google-play/src/android/skin/qt/extended-pages/google-play-page.cpp
+index 45de2a4c..6aa00419 100644
+--- a/android/android-ui/modules/aemu-ext-pages/google-play/src/android/skin/qt/extended-pages/google-play-page.cpp
++++ b/android/android-ui/modules/aemu-ext-pages/google-play/src/android/skin/qt/extended-pages/google-play-page.cpp
+@@ -62,8 +62,7 @@ GooglePlayPage::GooglePlayPage(QWidget* parent)
+     : QWidget(parent), mUi(new Ui::GooglePlayPage) {
+     mUi->setupUi(this);
+     QObject::connect(&mTimer, &QTimer::timeout, this,
+-                     &GooglePlayPage::getBootCompletionProperty);
+-    mTimer.setSingleShot(true);
++                     &GooglePlayPage::queryIfShown);
+     mTimer.setInterval(5000);  // 5 sec
+ }
+ 
+@@ -71,16 +70,40 @@ GooglePlayPage::~GooglePlayPage() {}
+ 
+ void GooglePlayPage::initialize(android::emulation::AdbInterface* adb) {
+     mGooglePlayServices.reset(new android::emulation::GooglePlayServices(adb));
++}
++
++void GooglePlayPage::showEvent(QShowEvent* event) {
++    QWidget::showEvent(event);
+     mTimer.start();
++    queryIfShown();
++}
++
++// The page also gets this when its window is closed or minimized.
++void GooglePlayPage::hideEvent(QHideEvent* event) {
++    QWidget::hideEvent(event);
++    mTimer.stop();
++}
++
++// Every query starts adb and has the guest write megabytes, so none is made
++// for a page that nobody sees, and none while another one is under way.
++void GooglePlayPage::queryIfShown() {
++    if (!mTimer.isActive() || mQueryRunning || !mGooglePlayServices) {
++        return;
++    }
++    mQueryRunning = true;
++    if (mBooted) {
++        queryPlayVersions();
++    } else {
++        getBootCompletionProperty();
++    }
+ }
+ 
+ void GooglePlayPage::getBootCompletionProperty() {
+     // TODO: Really wish we had some kind of guest property to do
+     // asynchronous waiting.
+     static constexpr std::string_view boot_property = "sys.boot_completed";
+-    // Ran in a timer. We have to wait for the package manager
+-    // to start in order to query the versionName of the Play
+-    // Store and Play Services.
++    // We have to wait for the package manager to start in order to query the
++    // versionName of the Play Store and Play Services.
+     mGooglePlayServices->getSystemProperty(
+             boot_property, [this](GooglePlayServices::Result result,
+                                   std::string_view outString) {
+@@ -97,18 +120,14 @@ void GooglePlayPage::bootCompletionPropertyDone(
+         std::string_view outString) {
+     std::string out(outString);
+     runOnEmuUiThread([this, result, out] {
++        mQueryRunning = false;
++        // Otherwise continue to wait until it is finished booting.
+         if (result == GooglePlayServices::Result::Success && !out.empty() &&
+             out[0] == '1') {
+             // TODO: remove this once we have android properties to wait on.
+-            mTimer.disconnect();
+-            QObject::connect(&mTimer, &QTimer::timeout, this,
+-                             &GooglePlayPage::queryPlayVersions);
+-            mTimer.setSingleShot(false);
++            mBooted = true;
+             mTimer.setInterval(10000); // 10 sec
+-            mTimer.start();
+-        } else {
+-            // Continue to wait until it is finished booting.
+-            mTimer.start();
++            queryIfShown();
+         }
+     });
+ }
+@@ -175,6 +194,7 @@ void GooglePlayPage::playVersionDone(GooglePlayServices::Result result,
+                                      PlayApps app,
+                                      std::string outString) {
+     runOnEmuUiThread([this, result, app, outString] {
++        mQueryRunning = false;
+         QString msg;
+         QPlainTextEdit* textEdit = nullptr;
+ 
+@@ -196,7 +216,7 @@ void GooglePlayPage::playVersionDone(GooglePlayServices::Result result,
+                 textEdit->setPlainText(tr("Not Installed"));
+                 break;
+             case GooglePlayServices::Result::OperationInProgress:
+-                textEdit->setPlainText(tr("Loading..."));
++                // Keep the version that the previous query has just found.
+                 break;
+             default:
+                 textEdit->setPlainText(tr("Unknown Error"));
+diff --git a/android/android-ui/modules/aemu-ext-pages/google-play/src/android/skin/qt/extended-pages/google-play-page.h b/android/android-ui/modules/aemu-ext-pages/google-play/src/android/skin/qt/extended-pages/google-play-page.h
+index 3290d412..bb1f1afa 100644
+--- a/android/android-ui/modules/aemu-ext-pages/google-play/src/android/skin/qt/extended-pages/google-play-page.h
++++ b/android/android-ui/modules/aemu-ext-pages/google-play/src/android/skin/qt/extended-pages/google-play-page.h
+@@ -48,7 +48,12 @@ public:
+ 
+     void initialize(android::emulation::AdbInterface* adb);
+ 
++protected:
++    void showEvent(QShowEvent* event) override;
++    void hideEvent(QHideEvent* event) override;
++
+ private:
++    void queryIfShown();
+     void showPlayServicesPage();
+     void playPageDone(android::emulation::GooglePlayServices::Result result,
+                       PlayPages page);
+@@ -72,7 +77,10 @@ private:
+     static const std::pair<PlayApps, const char*> PlayAppToDesc[];
+     static const std::pair<PlayPages, const char*> PlayPageToDesc[];
+ 
++    // Runs while the page is shown.
+     QTimer mTimer;
++    bool mBooted = false;
++    bool mQueryRunning = false;
+     std::unique_ptr<android::emulation::GooglePlayServices> mGooglePlayServices;
+     std::unique_ptr<Ui::GooglePlayPage> mUi;
+ };
+-- 
+2.56.1.windows.2
+

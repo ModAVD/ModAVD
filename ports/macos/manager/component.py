@@ -21,6 +21,7 @@ APP = "ModAVD.app"
 PLIST = APP + "/Contents/Info.plist"
 CLI = "tools/modavd"
 GUI = "tools/modavd-manager"
+IDENTIFIERS = {CLI: "org.modavd.cli", GUI: "org.modavd.manager-cli", APP: "org.modavd.manager"}
 ENTRY = APP + "/Contents/MacOS/ModAVD"
 PROGRAMS = frozenset((CLI, GUI, ENTRY))
 FILES = PROGRAMS | {PLIST, APP + "/Contents/_CodeSignature/CodeResources", "LICENSE", "NOTICE", RECEIPT, CHECKSUMS}
@@ -106,7 +107,7 @@ def check_metadata(root, receipt, tag, state, builder, expected_builder=None):
          and all(isinstance(s, str) and SHA.fullmatch(s) for s in built.values()), "Invalid unsigned Manager binary identities")
     info = plistlib.loads((root / PLIST).read_bytes())
     need(isinstance(info, dict) and all(info.get(k) == v for k, v in {
-        "CFBundleIdentifier": "org.modavd.manager", "CFBundleExecutable": "ModAVD", "CFBundlePackageType": "APPL",
+        "CFBundleIdentifier": IDENTIFIERS[APP], "CFBundleExecutable": "ModAVD", "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": tag[1:], "CFBundleVersion": tag[1:], "LSMinimumSystemVersion": "13.0",
     }.items()), "Manager component plist differs from its frozen version or identity")
     hashes = read_json(root / CHECKSUMS)
@@ -126,7 +127,7 @@ def native(root, version, protocol, *, probe):
                                text=True, capture_output=True, timeout=30).stdout
         need(re.search(r"^\s*platform\s+MACOS\s*$", build, re.M | re.I)
              and re.search(r"^\s*minos\s+13\.0(?:\.0)?\s*$", build, re.M), f"Incorrect macOS deployment target: {name}")
-    for name, identifier in ((CLI, "org.modavd.cli"), (GUI, "org.modavd.manager-cli"), (APP, "org.modavd.manager")):
+    for name, identifier in IDENTIFIERS.items():
         target = root / name
         options = ["--deep"] if name == APP else []
         subprocess.run(["/usr/bin/codesign", "--verify", *options, "--strict", target], check=True, timeout=60)

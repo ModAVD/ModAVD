@@ -5,7 +5,7 @@ if(NOT ND_ARCHIVES OR NOT ND_PROTO OR NOT EXISTS "${ND_PROTO}")
   message(FATAL_ERROR "Set ND_ARCHIVES and ND_PROTO to local N0b inputs")
 endif()
 file(SHA256 "${ND_PROTO}" actual)
-if(NOT actual STREQUAL "976605f326083d7a561b00a5ec6b82a53a623ef09654c626b57aec5755f8b56c")
+if(NOT actual STREQUAL proto_sha256)
   message(FATAL_ERROR "Unexpected N11 controller proto SHA-256")
 endif()
 

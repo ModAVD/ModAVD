@@ -1,8 +1,8 @@
-From 9a37f48a56a668e350886c88cbfe020c97ddb1ca Mon Sep 17 00:00:00 2001
+From 8d11329ccd21b1f096fd0717cb0edd98af9469de Mon Sep 17 00:00:00 2001
 From: wess09 <152146621+wess09@users.noreply.github.com>
-Date: Thu, 24 Dec 2026 21:27:46 +0800
-Subject: [PATCH] fix(fishtank): compile the explicit renderer receiver with
- actual Streamline SDK
+Date: Fri, 25 Dec 2026 00:23:12 +0900
+Subject: [PATCH] fix(fishtank): compile explicit renderer receiver with
+ Streamline SDK
 
 ---
  android/android-ui/apps/fishtank/CMakeLists.txt      |  9 +++++++++
@@ -33,7 +33,7 @@ index f40bf720..c8ecfae8 100644
  
  if(APPLE)
 diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
-index 8d527ce0..68b3f059 100644
+index 9018e0e3..afe6901b 100644
 --- a/android/android-ui/apps/fishtank/main.cpp
 +++ b/android/android-ui/apps/fishtank/main.cpp
 @@ -58,7 +58,7 @@
@@ -45,7 +45,7 @@ index 8d527ce0..68b3f059 100644
  #include "agents/explicit-present-receiver.h"
  #pragma section(".mdpr", read)
  extern "C" __declspec(allocate(".mdpr")) const char modavd_fishtank_present_protocol[8] = "MAVDPR1";
-@@ -558,6 +558,8 @@ extern "C" int modavdHostFgCapabilitiesJson();
+@@ -564,6 +564,8 @@ extern "C" int modavdHostFgCapabilitiesJson();
  int main(int argc, char* argv[]) {
  #ifdef _WIN32
      if(argc==2&&strcmp(argv[1],"--host-fg-capabilities-json")==0)return modavdHostFgCapabilitiesJson();
@@ -54,7 +54,7 @@ index 8d527ce0..68b3f059 100644
      // Consume inherited ends before Qt/other child processes can inherit them.
      std::shared_ptr<android::fishtank::ExplicitPresentReceiver> presentReceiver =
              android::fishtank::ExplicitPresentReceiver::open();
-@@ -753,7 +755,7 @@ int main(int argc, char* argv[]) {
+@@ -759,7 +761,7 @@ int main(int argc, char* argv[]) {
      LOG(INFO) << "Spawn winsys loop";
      skin_winsys_spawn_thread(false, &messagePump, 0, nullptr);
      skin_winsys_report_entering_main_loop();
@@ -63,7 +63,7 @@ index 8d527ce0..68b3f059 100644
      // Private pipe ends were inherited only on the manager's paired launch.
      // The ordinary RGB stream is independent, even if no lease ever arrives.
      auto nativeReady = std::make_shared<std::atomic<bool>>(false);
-@@ -777,11 +779,11 @@ int main(int argc, char* argv[]) {
+@@ -783,11 +785,11 @@ int main(int argc, char* argv[]) {
  #endif
      if (window && engineWatcher) {
          window->setEngineExitCleanup([watcher = engineWatcher.get()
@@ -77,7 +77,7 @@ index 8d527ce0..68b3f059 100644
              if (receiver) receiver->stop();
  #endif
              watcher->stop();
-@@ -789,7 +791,7 @@ int main(int argc, char* argv[]) {
+@@ -795,7 +797,7 @@ int main(int argc, char* argv[]) {
          engineWatcher->start([window] { window->notifyEngineExited(); });
      }
      skin_winsys_enter_main_loop(false);
@@ -87,10 +87,10 @@ index 8d527ce0..68b3f059 100644
      presentReceiver.reset();
  #endif
 diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
-index 3ff532ff..969c5794 100644
+index 7ea9c0b7..361587fa 100644
 --- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
 +++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
-@@ -322,7 +322,7 @@ if(WIN32)
+@@ -329,7 +329,7 @@ if(WIN32)
        set_property(SOURCE src/android/skin/qt/host-dlss-sr.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${MODAVD_HOST_FRAMEGEN_DLSS_SDK_ROOT}/include")
        set_property(SOURCE src/android/skin/qt/dlss-host-presenter.cpp APPEND PROPERTY COMPILE_DEFINITIONS MODAVD_HOST_DLSS_SR=1)
        if(MSVC)
@@ -142,6 +142,3 @@ index 9383c6cd..008f37be 100644
  // Construct only by the launcher-authenticated receiver after validated
  // actual transfer ownership and monotonic same-post token. The packet's
  // local HANDLEs are receiver-owned duplicates, never guest pointer values.
--- 
-2.56.1.windows.2
-

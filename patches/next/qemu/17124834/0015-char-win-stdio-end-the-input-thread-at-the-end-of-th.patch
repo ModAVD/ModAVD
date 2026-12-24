@@ -1,0 +1,154 @@
+From e5c067bcf83fb2320a9e6f5d465a9809b9eae3bc Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:47:43 +0100
+Subject: [PATCH] char-win-stdio: end the input thread at the end of the input
+
+win_stdio_thread() reads standard input byte by byte and reads again at
+once if it got nothing. At the end of a file and on the null device,
+ReadFile() succeeds with 0 bytes every time, so the thread never stops:
+"-serial stdio" with the null device as standard input, which is common
+for a QEMU that another program starts, takes one core for as long as
+QEMU runs.
+
+End the thread there. An empty read is the end unless more input can
+follow it, which is so for two kinds of handles:
+
+- A pipe delivers 0 bytes when the other end writes 0 bytes. Closing the
+  other end makes ReadFile() fail, and that ends the thread already.
+  Test for a pipe with GetNamedPipeInfo(): GetFileType() returns
+  FILE_TYPE_PIPE for a socket, too, and a socket that the peer has closed
+  reads as 0 bytes for ever, like a file.
+- A serial port delivers 0 bytes when a read times out. It is
+  FILE_TYPE_CHAR like the null device, but only a communications device
+  has time-outs that GetCommTimeouts() can return.
+
+The thread called qemu_del_wait_object() when it ended. The main loop and
+the start-up code use the list of wait objects without a lock, and now
+the thread often ends while QEMU is still starting. Leave the event
+registered instead. Nothing signals it any more, so it costs nothing, and
+char_win_stdio_finalize() removes it in the main thread before it closes
+the handle. That was missing: after chardev-remove of a stdio chardev
+whose thread was still running, the main loop waited for a closed handle,
+which fails at once, and it took a core as well.
+
+The chardev does not report CHR_EVENT_CLOSED, unlike char-fd.c, which
+does so at the end of its input. Output does not depend on the thread and
+goes on. The event would mark the whole backend as closed: a
+virtserialport would tell the guest that the host side is gone, and a
+frontend that is attached later would not get CHR_EVENT_OPENED. A closed
+pipe has never been reported on Windows either.
+
+Consoles do not use the thread, but char_win_stdio_finalize() has to
+remove their wait object, too. The main loop went on calling
+win_stdio_wait_func() for the freed chardev, and the next chardev-add of
+a stdio chardev failed. When registering the console fails, another stdio
+chardev has it. The error path removed the registration of that chardev,
+which then got no more input. Leave it alone there and in the finalizer.
+
+Test: qemu-system-x86_64 with this file, linked from the objects of the
+existing build, -machine none, load over 3 s with -serial stdio: null
+device, empty file, file with some bytes and closed socket 0% of a core
+(94-100% before); open and closed pipe 0% before and after.
+Test: -monitor stdio answers and quits on a console, on a pipe and on a
+message pipe with writes of 0 bytes in between, answers the last line of
+a file, and prints its greeting and prompt on the null device.
+Test: chardev-remove of a stdio chardev on the null device and on an open
+pipe: 0% of a core (94-100% before). Adding and removing one 2000 times
+works; the third chardev-add failed before.
+Test: chardev-remove and chardev-add on a console, repeated: works (the
+first chardev-add failed before). A second stdio chardev on the console is
+refused and the monitor on the first one still answers (no answer before).
+Not changed: TerminateThread() in char_win_stdio_finalize(). It can break
+the process if it hits the thread while that starts or ends, which took
+tens of thousands of chardev-add directly followed by chardev-remove to
+see, with the old loop as well.
+Not tested: a serial port as standard input, a running guest.
+---
+ chardev/char-win-stdio.c | 36 +++++++++++++++++++++++++++++++++---
+ 1 file changed, 33 insertions(+), 3 deletions(-)
+
+diff --git a/chardev/char-win-stdio.c b/chardev/char-win-stdio.c
+index bb9c195..ff3c32b 100644
+--- a/chardev/char-win-stdio.c
++++ b/chardev/char-win-stdio.c
+@@ -78,6 +78,21 @@ static void win_stdio_wait_func(void *opaque)
+     }
+ }
+ 
++/*
++ * At the end of a file, on the null device and on a socket that the peer has
++ * closed, ReadFile() succeeds with 0 bytes every time.  Input can only follow
++ * such a read on a pipe, where it is a write of 0 bytes (reading fails once
++ * the other end is closed), and on a serial port, where it is a time-out.
++ * GetFileType() does not help because it reports sockets as pipes.
++ */
++static bool win_stdio_empty_read_is_eof(HANDLE handle)
++{
++    COMMTIMEOUTS timeouts;
++
++    return !GetNamedPipeInfo(handle, NULL, NULL, NULL, NULL) &&
++           !GetCommTimeouts(handle, &timeouts);
++}
++
+ static DWORD WINAPI win_stdio_thread(LPVOID param)
+ {
+     WinStdioChardev *stdio = WIN_STDIO_CHARDEV(param);
+@@ -89,11 +104,14 @@ static DWORD WINAPI win_stdio_thread(LPVOID param)
+         /* Wait for one byte */
+         ret = ReadFile(stdio->hStdIn, &stdio->win_stdio_buf, 1, &dwSize, NULL);
+ 
+-        /* Exit in case of error, continue if nothing read */
++        /* Exit in case of error or end of input, continue if nothing read */
+         if (!ret) {
+             break;
+         }
+         if (!dwSize) {
++            if (win_stdio_empty_read_is_eof(stdio->hStdIn)) {
++                break;
++            }
+             continue;
+         }
+ 
+@@ -112,7 +130,12 @@ static DWORD WINAPI win_stdio_thread(LPVOID param)
+         }
+     }
+ 
+-    qemu_del_wait_object(stdio->hInputReadyEvent, NULL, NULL);
++    /*
++     * The chardev stays open: output does not depend on this thread.
++     * hInputReadyEvent is not signalled any more, but it stays registered
++     * until char_win_stdio_finalize().  The main loop uses its wait objects
++     * without a lock, so only the main thread may remove one.
++     */
+     return 0;
+ }
+ 
+@@ -216,7 +239,11 @@ err2:
+     CloseHandle(stdio->hInputReadyEvent);
+     CloseHandle(stdio->hInputDoneEvent);
+ err1:
+-    qemu_del_wait_object(stdio->hStdIn, NULL, NULL);
++    /*
++     * Another chardev has the console if it could not be registered.  Keep
++     * char_win_stdio_finalize() from taking it away from there.
++     */
++    stdio->hStdIn = INVALID_HANDLE_VALUE;
+     return false;
+ }
+ 
+@@ -225,9 +252,12 @@ static void char_win_stdio_finalize(Object *obj)
+     WinStdioChardev *stdio = WIN_STDIO_CHARDEV(obj);
+ 
+     if (stdio->hStdIn != INVALID_HANDLE_VALUE) {
++        /* Does nothing unless it is a console */
++        qemu_del_wait_object(stdio->hStdIn, NULL, NULL);
+         SetConsoleMode(stdio->hStdIn, stdio->dwOldMode);
+     }
+     if (stdio->hInputReadyEvent != INVALID_HANDLE_VALUE) {
++        qemu_del_wait_object(stdio->hInputReadyEvent, NULL, NULL);
+         CloseHandle(stdio->hInputReadyEvent);
+     }
+     if (stdio->hInputDoneEvent != INVALID_HANDLE_VALUE) {
+-- 
+2.56.1.windows.2
+

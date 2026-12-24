@@ -79,6 +79,16 @@
         "/libspeexdsp/",
         "/include/"
       ]
+    },
+    {
+      "id": "dmabufheap",
+      "path": "system/memory/libdmabufheap",
+      "url": "https://android.googlesource.com/platform/system/memory/libdmabufheap",
+      "commit": "09fe72b6ce0feead1b97c2859979b125f815d9b0",
+      "modules": [
+        "^libdmabufheap($|_)"
+      ],
+      "initial": true
     }
   ],
   "supplements": [

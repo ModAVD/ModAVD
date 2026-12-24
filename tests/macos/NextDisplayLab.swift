@@ -83,8 +83,39 @@ extension DisplayApp {
         return count
     }
 
+    // Exercise actual window positions, including a drag out of the canvas.
+    // A pair of inverse view conversions can round-trip a point above the view.
+    func probePointer() {
+        precondition(session == nil && !active && !canvas.live)
+        let w = Int(canvas.activeSize.width)
+        let h = Int(canvas.activeSize.height)
+        precondition(w > 1 && h > 1)
+        let saved = canvas.viewport
+        active = true
+        canvas.live = true
+        canvas.viewport = Projection(width: w, height: h, box: Box(w: w, h: h))
+        defer {
+            canvas.releaseTouch()
+            canvas.viewport = saved
+            canvas.live = false
+            active = false
+            canvas.pointEvents = 0
+            canvas.ignored = 0
+        }
+        mouseEvent(0, 0, 0)
+        precondition(canvas.touchPoint?.0 == 0 && canvas.touchPoint?.1 == 0)
+        mouseEvent(w - 1, h - 1, 1)
+        precondition(canvas.touchPoint?.0 == w - 1 && canvas.touchPoint?.1 == h - 1)
+        mouseEvent(w - 1, h - 1, 2)
+        precondition(canvas.touchPoint == nil && canvas.pointEvents == 3)
+        mouseEvent(w / 2, h / 2, 0)
+        mouseEvent(w / 2, -1, 1)
+        precondition(canvas.touchPoint == nil && canvas.pointEvents == 4)
+    }
+
     func runProbe() {
         let modifiers = probeModifiers()
+        probePointer()
         let previous = label.stringValue
         inputCompleted(1, text: true, epoch: canvas.viewport.epoch)
         active = true
@@ -131,8 +162,12 @@ extension DisplayApp {
         }
     }
     func mouseEvent(_ px: Int, _ py: Int, _ action: Int) {
-        let p = canvas.convertFromBacking(NSPoint(x: Double(px) + 0.5, y: Double(py) + 0.5))
-        let pt = canvas.convert(p, to: nil)
+        // The window is bottom-up. Anchor the fixture to the visible canvas
+        // rect in window space, independently of the input implementation.
+        let rect = canvas.convert(canvas.bounds, to: nil)
+        let pt = NSPoint(
+            x: rect.minX + (CGFloat(px) + 0.5) / win.backingScaleFactor,
+            y: rect.maxY - (CGFloat(py) + 0.5) / win.backingScaleFactor)
         let type: [NSEvent.EventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
         guard
             let e = NSEvent.mouseEvent(

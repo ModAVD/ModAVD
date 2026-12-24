@@ -1,19 +1,18 @@
-From 418ef0a206ec8490f07c57e0c32f3f9ce3e47a5b Mon Sep 17 00:00:00 2001
+From 3656cb341ccad205c5c22c4cec8f356006b254b4 Mon Sep 17 00:00:00 2001
 From: wess09 <152146621+wess09@users.noreply.github.com>
-Date: Thu, 24 Dec 2026 17:39:10 +0800
-Subject: [PATCH] windows-next: support genuine DLSS super resolution and frame
- generation
+Date: Fri, 25 Dec 2026 00:22:25 +0900
+Subject: [PATCH] Windows Fishtank: add host frame generation and super
+ resolution
 
-Base: ModAVDQemu release/0.56, 18e9acf7. Optional official SDK, ordinary non-SDK display path remains unchanged. Host-plane input does not claim actual game depth or motion.
 ---
  android/android-ui/apps/fishtank/main.cpp     |   6 +
  .../modules/aemu-ui-qt/CMakeLists.txt         | 119 +++
  .../src/android/skin/qt/dlss-host-cadence.h   |  43 +
  .../android/skin/qt/dlss-host-presenter.cpp   | 558 +++++++++++++
  .../src/android/skin/qt/dlss-host-presenter.h |  24 +
- .../android/skin/qt/emulator-qt-window.cpp    |  93 ++-
+ .../android/skin/qt/emulator-qt-window.cpp    |  99 ++-
  .../src/android/skin/qt/emulator-qt-window.h  |   6 +
- .../src/android/skin/qt/fishtank-game-fps.h   |   3 +
+ .../src/android/skin/qt/fishtank-game-fps.h   |   2 +
  .../android/skin/qt/fsr-split-presenter.cpp   | 638 +++++++++++++++
  .../src/android/skin/qt/fsr-split-presenter.h |  49 ++
  .../src/android/skin/qt/fsr-swapchain.cpp     | 225 ++++++
@@ -34,7 +33,7 @@ Base: ModAVDQemu release/0.56, 18e9acf7. Optional official SDK, ordinary non-SDK
  .../skin/qt/host-sr-source-consistency.h      | 151 ++++
  .../android/skin/qt/latest-frame-mailbox.h    |  57 ++
  .../src/android/skin/qt/xess-host-presenter.h | 230 ++++++
- 28 files changed, 3833 insertions(+), 9 deletions(-)
+ 28 files changed, 3835 insertions(+), 12 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-cadence.h
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
@@ -60,10 +59,10 @@ Base: ModAVDQemu release/0.56, 18e9acf7. Optional official SDK, ordinary non-SDK
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/xess-host-presenter.h
 
 diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
-index 9885e40..7da75c6 100644
+index 1845f4f0..5eb1fba8 100644
 --- a/android/android-ui/apps/fishtank/main.cpp
 +++ b/android/android-ui/apps/fishtank/main.cpp
-@@ -546,7 +546,13 @@ static void syncDisplayModeWithBackend(EmulatorQtWindow* window) {
+@@ -552,7 +552,13 @@ static void syncDisplayModeWithBackend(EmulatorQtWindow* window) {
      }
  }
  
@@ -78,10 +77,10 @@ index 9885e40..7da75c6 100644
      injectFishtankConsoleAgents();
  
 diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
-index 6aad365..9df6ddb 100644
+index f437021e..29754a14 100644
 --- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
 +++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
-@@ -208,3 +208,122 @@ android_add_test(
+@@ -215,3 +215,122 @@ android_add_test(
    DEPS gmock_main ui-frame-scaler webrtc-yuv)
  
  target_include_directories(ui-frame-scaler_unittest PRIVATE src test)
@@ -206,7 +205,7 @@ index 6aad365..9df6ddb 100644
 +endif()
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-cadence.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-cadence.h
 new file mode 100644
-index 0000000..0207c93
+index 00000000..0207c934
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-cadence.h
 @@ -0,0 +1,43 @@
@@ -255,7 +254,7 @@ index 0000000..0207c93
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
 new file mode 100644
-index 0000000..58c41ff
+index 00000000..58c41ffa
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
 @@ -0,0 +1,558 @@
@@ -819,7 +818,7 @@ index 0000000..58c41ff
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
 new file mode 100644
-index 0000000..e2bc1cb
+index 00000000..e2bc1cbf
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
 @@ -0,0 +1,24 @@
@@ -848,10 +847,10 @@ index 0000000..e2bc1cb
 +};
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index f82a788..145ea44 100644
+index 29f37717..dccbee57 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-@@ -1323,6 +1323,9 @@ EmulatorQtWindow::~EmulatorQtWindow() {
+@@ -1326,6 +1326,9 @@ EmulatorQtWindow::~EmulatorQtWindow() {
      if (mStreamer) {
          mStreamer.reset();
      }
@@ -861,46 +860,63 @@ index f82a788..145ea44 100644
      if (mHostIme) {
          mHostIme->unsubscribe();
          mHostIme.reset();
-@@ -2282,16 +2285,35 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+@@ -2250,6 +2253,7 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+     const QTransform toPixels = painter.deviceTransform();
+     const QTransform inPixels = toPixels.inverted();
+     const QImage* guestScreen = nullptr;
++    bool nativePresenting = false;
+     QRect guestPixels;
+     if (!mGuestScreen.isNull()) {
+         // Draw the guest screen to fill the frame's contents rect or device geometry if available.
+@@ -2274,8 +2278,29 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
              }
          }
  #endif
--        const QImage& guestScreen = mGuestScreen.scaledTo(drawSize, dpr);
--        painter.drawImage(topLeft, guestScreen);
-+#ifdef _WIN32
-+        const bool covered = windowsBootCoverActive(mContainer.internalWinId());
-+#endif
-         if (mScreenMaskChanged) {
-             updateScreenMask();
-         }
-+#ifdef _WIN32
-+        // Apply lifecycle/geometry decisions before choosing how to draw this
-+        // paint, so showing a UI overlay or resizing restores the real frame.
-+        if (mHostNative)
-+            mHostNative->setViewport(r,pixelSize,isVisible() && !window()->isMinimized() &&
-+                !covered && !mOverlay.isVisible() && mRotatedScreenMaskPixmap.isNull() &&
-+                drawSize == pixelSize,dpr,mGameFps ? mGameFps->guestRate() : -1,
-+                mGameFps && mGameFps->running());
-+        if (!(mHostNative && mHostNative->presenting()))
-+#endif
-+        {
-+            const QImage& guestScreen = mGuestScreen.scaledTo(drawSize, dpr);
-+            painter.drawImage(topLeft, guestScreen);
+-        guestScreen = &mGuestScreen.scaledTo(drawSize, 1.0);
+-        guestPixels = QRect(QPoint(qRound(topLeft.x()), qRound(topLeft.y())), guestScreen->size());
++        if (mScreenMaskChanged) {
++            updateScreenMask();
 +        }
++#ifdef _WIN32
++        double dpr = 1.0;
++        slot_getDevicePixelRatio(&dpr);
++        if (dpr <= 0.0) dpr = 1.0;
++        const bool covered = windowsBootCoverActive(mContainer.internalWinId());
++        if (mHostNative) {
++            mHostNative->setViewport(r, pixelSize,
++                isVisible() && !window()->isMinimized() && !covered &&
++                    !mOverlay.isVisible() && mRotatedScreenMaskPixmap.isNull() &&
++                    drawSize == pixelSize,
++                dpr, mGameFps ? mGameFps->guestRate() : -1,
++                mGameFps && mGameFps->running());
++            nativePresenting = mHostNative->presenting();
++        }
++#endif
++        if (!nativePresenting) {
++            guestScreen = &mGuestScreen.scaledTo(drawSize, 1.0);
++        }
++        guestPixels = QRect(QPoint(qRound(topLeft.x()), qRound(topLeft.y())),
++                            nativePresenting ? drawSize : guestScreen->size());
+     }
+ 
+     // Nothing shows through the guest screen, so the rest is only painted around it. That is
+@@ -2313,14 +2338,11 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+         painter.setWorldTransform(inPixels);
+         painter.drawImage(guestPixels.topLeft(), *guestScreen);
+         painter.restore();
+-        if (mScreenMaskChanged) {
+-            updateScreenMask();
+-        }
          if (!mRotatedScreenMaskPixmap.isNull()) {
              painter.drawPixmap(r, mRotatedScreenMaskPixmap);
          }
      }
 -    if (mGameFps) {
-+    if (mGameFps
-+#ifdef _WIN32
-+        && !(mHostNative && mHostNative->presenting())
-+#endif
-+    ) {
++    if (mGameFps && !nativePresenting) {
          double dpr = 1.0;
          slot_getDevicePixelRatio(&dpr);
-         const auto r = (mBackingSurface && mDeviceGeometry.isValid())
-@@ -2313,8 +2335,18 @@ void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
+         mGameFps->paint(painter, r, dpr > 0.0 ? dpr : 1.0, *event);
+@@ -2340,8 +2362,18 @@ void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
      if (mSharedMemoryRenderer) {
          // Connect the signal from the renderer to our slot.
          // Qt will handle the cross-thread invocation automatically.
@@ -921,7 +937,7 @@ index f82a788..145ea44 100644
      }
  }
  
-@@ -2326,11 +2358,37 @@ bool EmulatorQtWindow::handleGameFpsMenu(void* message, qintptr* result) {
+@@ -2363,11 +2395,37 @@ void EmulatorQtWindow::toggleGameFps() {
  
  void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
                                            StreamTransport transport_type) {
@@ -961,7 +977,7 @@ index f82a788..145ea44 100644
  
      if (transport_type == StreamTransport::MMAP) {
          const auto* hw = getConsoleAgents()->settings->hw();
-@@ -2354,8 +2412,18 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+@@ -2391,8 +2449,18 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
              return;
          }
  
@@ -982,7 +998,7 @@ index f82a788..145ea44 100644
      }
  
      const auto fps = isDecoupledClient()
-@@ -2377,6 +2445,10 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+@@ -2414,6 +2482,10 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
                      return;
                  }
                  mActiveDisplayId = image->format().display();
@@ -993,7 +1009,7 @@ index f82a788..145ea44 100644
                  if (transport_type == StreamTransport::MMAP) {
                      mSharedMemoryRenderer->update(image->format().width(),
                                                    image->format().height());
-@@ -2748,6 +2820,9 @@ void EmulatorQtWindow::slot_clearInstance() {
+@@ -2785,6 +2857,9 @@ void EmulatorQtWindow::slot_clearInstance() {
      if (mStreamer) {
          mStreamer.reset();
      }
@@ -1004,7 +1020,7 @@ index f82a788..145ea44 100644
      if (mToolWindow) {
          delete mToolWindow;
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
-index fb9b474..46d9032 100644
+index 4920c0ed..f1200307 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 @@ -28,6 +28,9 @@
@@ -1017,7 +1033,7 @@ index fb9b474..46d9032 100644
  #include "android/skin/qt/modavd-keymap.h"
  #include "android/skin/qt/error-dialog.h"
  // #include "android/skin/qt/extended-pages/car-cluster-connector/car-cluster-connector.h"
-@@ -661,6 +664,9 @@ private:
+@@ -676,6 +679,9 @@ private:
  
      GuestScreenImage mGuestScreen;
      std::unique_ptr<FishtankGameFps> mGameFps;
@@ -1028,22 +1044,21 @@ index fb9b474..46d9032 100644
      bool mBackingBitmapChanged = true;
  
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
-index dd02d39..807a0ae 100644
+index 5bbf4044..fa600b52 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
-@@ -36,6 +36,9 @@ public:
-         if (qgetenv("MODAVD_SHOW_FPS") == "1") toggle();
+@@ -37,6 +37,8 @@ public:
      }
  
+     bool enabled() const { return mEnabled; }
 +    bool running() const noexcept { return mRunning; }
 +    int guestRate() const noexcept { return mLastRate->load(std::memory_order_relaxed); }
-+
-     void paint(QPainter& p, const QRect& guest, qreal dpr, const QPaintEvent&) {
-         if (!mRunning || mRate == guest_present_fps_wire::kUnknownRate || !p.isActive()) return;
-         if (mBadge.isNull() || mBadge.devicePixelRatio() != dpr) renderBadge(dpr);
+ 
+     void toggle() {
+         mEnabled = !mEnabled;
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-split-presenter.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-split-presenter.cpp
 new file mode 100644
-index 0000000..09b4b6f
+index 00000000..09b4b6fc
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-split-presenter.cpp
 @@ -0,0 +1,638 @@
@@ -1687,7 +1702,7 @@ index 0000000..09b4b6f
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-split-presenter.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-split-presenter.h
 new file mode 100644
-index 0000000..8703172
+index 00000000..8703172d
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-split-presenter.h
 @@ -0,0 +1,49 @@
@@ -1742,7 +1757,7 @@ index 0000000..8703172
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-swapchain.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-swapchain.cpp
 new file mode 100644
-index 0000000..9f5ae07
+index 00000000..9f5ae078
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-swapchain.cpp
 @@ -0,0 +1,225 @@
@@ -1973,7 +1988,7 @@ index 0000000..9f5ae07
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-swapchain.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-swapchain.h
 new file mode 100644
-index 0000000..2453a4f
+index 00000000..2453a4f1
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-swapchain.h
 @@ -0,0 +1,23 @@
@@ -2002,7 +2017,7 @@ index 0000000..2453a4f
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-d3d12-system.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-d3d12-system.h
 new file mode 100644
-index 0000000..c5ac531
+index 00000000..c5ac5312
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-d3d12-system.h
 @@ -0,0 +1,18 @@
@@ -2026,7 +2041,7 @@ index 0000000..c5ac531
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
 new file mode 100644
-index 0000000..d9cc4da
+index 00000000..d9cc4da4
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
 @@ -0,0 +1,289 @@
@@ -2321,7 +2336,7 @@ index 0000000..d9cc4da
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
 new file mode 100644
-index 0000000..90619f4
+index 00000000..90619f4a
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
 @@ -0,0 +1,30 @@
@@ -2357,7 +2372,7 @@ index 0000000..90619f4
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fg-capabilities.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fg-capabilities.h
 new file mode 100644
-index 0000000..59c09c5
+index 00000000..59c09c52
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fg-capabilities.h
 @@ -0,0 +1,25 @@
@@ -2388,7 +2403,7 @@ index 0000000..59c09c5
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fg-frame-ring.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fg-frame-ring.h
 new file mode 100644
-index 0000000..e658ab7
+index 00000000..e658ab7a
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fg-frame-ring.h
 @@ -0,0 +1,125 @@
@@ -2519,7 +2534,7 @@ index 0000000..e658ab7
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-rate-badge.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-rate-badge.h
 new file mode 100644
-index 0000000..341597d
+index 00000000..341597da
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-rate-badge.h
 @@ -0,0 +1,68 @@
@@ -2593,7 +2608,7 @@ index 0000000..341597d
 +} // namespace android::skin
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-upload.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-upload.h
 new file mode 100644
-index 0000000..67b378c
+index 00000000..67b378c2
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-upload.h
 @@ -0,0 +1,29 @@
@@ -2628,7 +2643,7 @@ index 0000000..67b378c
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fsr1-spatial.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fsr1-spatial.cpp
 new file mode 100644
-index 0000000..ff31904
+index 00000000..ff31904b
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fsr1-spatial.cpp
 @@ -0,0 +1,156 @@
@@ -2790,7 +2805,7 @@ index 0000000..ff31904
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fsr1-spatial.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fsr1-spatial.h
 new file mode 100644
-index 0000000..a573ecf
+index 00000000..a573ecf2
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fsr1-spatial.h
 @@ -0,0 +1,31 @@
@@ -2827,7 +2842,7 @@ index 0000000..a573ecf
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fsr1-spatial.hlsl b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fsr1-spatial.hlsl
 new file mode 100644
-index 0000000..5a4c992
+index 00000000..5a4c9927
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fsr1-spatial.hlsl
 @@ -0,0 +1,42 @@
@@ -2875,7 +2890,7 @@ index 0000000..5a4c992
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
 new file mode 100644
-index 0000000..52e8f7e
+index 00000000..52e8f7e9
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
 @@ -0,0 +1,733 @@
@@ -3614,7 +3629,7 @@ index 0000000..52e8f7e
 +#endif
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
 new file mode 100644
-index 0000000..fbc3de6
+index 00000000..fbc3de60
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
 @@ -0,0 +1,32 @@
@@ -3652,7 +3667,7 @@ index 0000000..fbc3de6
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-sr-scene-change.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-sr-scene-change.h
 new file mode 100644
-index 0000000..ede39a6
+index 00000000..ede39a6c
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-sr-scene-change.h
 @@ -0,0 +1,39 @@
@@ -3697,7 +3712,7 @@ index 0000000..ede39a6
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-sr-source-consistency.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-sr-source-consistency.h
 new file mode 100644
-index 0000000..6569439
+index 00000000..6569439e
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-sr-source-consistency.h
 @@ -0,0 +1,151 @@
@@ -3854,7 +3869,7 @@ index 0000000..6569439
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/latest-frame-mailbox.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/latest-frame-mailbox.h
 new file mode 100644
-index 0000000..4b8a56e
+index 00000000..4b8a56e8
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/latest-frame-mailbox.h
 @@ -0,0 +1,57 @@
@@ -3917,7 +3932,7 @@ index 0000000..4b8a56e
 +}  // namespace android::skin
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/xess-host-presenter.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/xess-host-presenter.h
 new file mode 100644
-index 0000000..095f6d4
+index 00000000..095f6d43
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/xess-host-presenter.h
 @@ -0,0 +1,230 @@
@@ -4151,5 +4166,3 @@ index 0000000..095f6d4
 +    return caps;
 +}
 +}
--- 
-2.56.1.windows.2

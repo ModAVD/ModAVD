@@ -1,8 +1,8 @@
 {
   "bazel": "9.3.3",
   "streamline_sdk": "2.14.16",
-  "next_maintained_series_sha256": "826b6eec4dea8a77905370ecb22113516eeaab36bac48df7043b1804d9d7eee8",
-  "window_source_lock_sha256": "e3fae2665ff1380af755879843c836f723014d5602c3ac6cac07a5449131b2df",
+  "next_maintained_series_sha256": "e0b75b14d300800a68c842f9e23dd74cca0eb62af203a7a9c634aca4e9a10b49",
+  "window_source_lock_sha256": "41429e1f3e6841ba1ba5a65bf0db8eb3e738a5b149969c42c2fa7d14e15d9724",
   "next_sources": [
     {
       "project": "hardware/google/gfxstream",
@@ -14,7 +14,7 @@
         },
         {
           "file": "incoming/windows-gfxstream-owned-render-metadata/0002-windows-gfxstream-explicit-present-observations.patch",
-          "sha256": "d088e2510fbeb4ed283e14cebf374751e63e0210fdb1646fde64678a57afb1a7"
+          "sha256": "8a642f2a876e8a2a0437425975bb2b1acca41e50aac83d2189f5ef1128ef68ff"
         },
         {
           "file": "incoming/windows-gfxstream-owned-render-metadata/0003-windows-gfxstream-export-typed-renderer-input.patch",
@@ -27,6 +27,10 @@
         {
           "file": "incoming/windows-gfxstream-owned-render-metadata/0005-windows-gfxstream-explicit-present-build-fixes.patch",
           "sha256": "d4f8e2b486ba2ed55ac78c73265ad66049e19cd8ec5c8910eb0f4114ab0c277c"
+        },
+        {
+          "file": "incoming/windows-gfxstream-owned-render-metadata/0006-windows-gfxstream-renderer-timeline-provenance.patch",
+          "sha256": "3fd1213362a88e3af6e22014e8a10f6f692d767135d3b6cfa91f4f0f8c434bda"
         }
       ]
     },
@@ -61,27 +65,27 @@
   ],
   "window": {
     "project": "external/qemu",
-    "base": "18e9acf7eb071c51fc0ef6a37422844adc0d02ca",
+    "base": "4afb2ca186ca0a5f4e83e121dc2f8941133ffa3b",
     "patches": [
       {
         "file": "incoming/windows-fishtank-fsr-frame-generation/0001-windows-fishtank-fsr-frame-generation.patch",
-        "sha256": "693ecd620d0e8d0d7601d3dfb7b91bf80bfc659e2bfd8232c751cd80d3019e21"
+        "sha256": "35fa8046b65986a568c9284ca9d986f834af59d4833c748d25b883e21843d518"
       },
       {
         "file": "incoming/windows-fishtank-fsr-frame-generation/0002-windows-fishtank-explicit-renderer-dlss-consumer.patch",
-        "sha256": "7889d27a3c77fea0b16ad5f637b82abb41a01eccf4e13201815f9c0361062aa4"
+        "sha256": "dc981743b100535adb12e2ae9330f353a068a0d12adcad852113440a11a57555"
       },
       {
         "file": "incoming/windows-fishtank-fsr-frame-generation/0003-windows-fishtank-authenticated-renderer-input.patch",
-        "sha256": "a8fe819586ea7d98ae2dc1ddf00cab298ee3bd4fe7929950832d3460aa43fd05"
+        "sha256": "0094c0b013836261742eaff3f400c998f6d21b3816eed242450295784d97a9c4"
       },
       {
         "file": "incoming/windows-fishtank-fsr-frame-generation/0004-windows-fishtank-explicit-present-transport.patch",
-        "sha256": "b7fec579acb3ab95340b38b57631735fe23b2d5373fded25672a6e572531226f"
+        "sha256": "061991d0e68eca2a1b70c3e1021e3d4665a0ba54ea291cfa6273ccb1456597d9"
       },
       {
         "file": "incoming/windows-fishtank-fsr-frame-generation/0005-windows-fishtank-explicit-present-build-fixes.patch",
-        "sha256": "b1bad364ef5a13a26a608f0058e1aea8a657dec0854102adfe98d5ecc7a16606"
+        "sha256": "8feca26be70469a4ab3b4de2f699ec106d843da7a802ff4cad5ca686c3a0a863"
       }
     ]
   }

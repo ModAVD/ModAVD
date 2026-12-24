@@ -1,8 +1,8 @@
-From 2342ef25b5900781323001290aee48e6cd41508a Mon Sep 17 00:00:00 2001
+From fce2c3ab29c553244b3ba2aa7552f20672178a72 Mon Sep 17 00:00:00 2001
 From: wess09 <152146621+wess09@users.noreply.github.com>
-Date: Thu, 24 Dec 2026 21:32:46 +0900
-Subject: [PATCH] windows-fishtank: connect authenticated renderer leases to
- the presentation window
+Date: Fri, 25 Dec 2026 00:22:51 +0900
+Subject: [PATCH] Windows Fishtank: connect authenticated explicit present
+ transport
 
 ---
  .../apps/fishtank/agents/engine_watcher.cpp   |  19 +-
@@ -17,7 +17,7 @@ Subject: [PATCH] windows-fishtank: connect authenticated renderer leases to
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-present-ipc.h
 
 diff --git a/android/android-ui/apps/fishtank/agents/engine_watcher.cpp b/android/android-ui/apps/fishtank/agents/engine_watcher.cpp
-index 6b3be33..ecddc88 100644
+index 6b3be337..ecddc883 100644
 --- a/android/android-ui/apps/fishtank/agents/engine_watcher.cpp
 +++ b/android/android-ui/apps/fishtank/agents/engine_watcher.cpp
 @@ -39,6 +39,23 @@ public:
@@ -54,7 +54,7 @@ index 6b3be33..ecddc88 100644
          return nullptr;
      }
 diff --git a/android/android-ui/apps/fishtank/agents/engine_watcher.h b/android/android-ui/apps/fishtank/agents/engine_watcher.h
-index 89d2076..f34c1b1 100644
+index 89d20761..f34c1b15 100644
 --- a/android/android-ui/apps/fishtank/agents/engine_watcher.h
 +++ b/android/android-ui/apps/fishtank/agents/engine_watcher.h
 @@ -40,6 +40,12 @@ public:
@@ -72,7 +72,7 @@ index 89d2076..f34c1b1 100644
  }  // namespace android::fishtank
 diff --git a/android/android-ui/apps/fishtank/agents/explicit-present-receiver.h b/android/android-ui/apps/fishtank/agents/explicit-present-receiver.h
 new file mode 100644
-index 0000000..24837bb
+index 00000000..24837bbb
 --- /dev/null
 +++ b/android/android-ui/apps/fishtank/agents/explicit-present-receiver.h
 @@ -0,0 +1,165 @@
@@ -242,7 +242,7 @@ index 0000000..24837bb
 +} // namespace android::fishtank
 +#endif
 diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
-index 7da75c6..8d527ce 100644
+index 5eb1fba8..9018e0e3 100644
 --- a/android/android-ui/apps/fishtank/main.cpp
 +++ b/android/android-ui/apps/fishtank/main.cpp
 @@ -58,6 +58,12 @@
@@ -256,9 +256,9 @@ index 7da75c6..8d527ce 100644
 +#pragma comment(linker, "/include:modavd_fishtank_present_protocol")
 +#endif
  #include "agents/ime_agent.h"
+ #include "agents/user_event_signal.h"
  #include "fishtank_agents.h"
- #include "grpc/FishtankGrpcServer.h"
-@@ -552,6 +558,9 @@ extern "C" int modavdHostFgCapabilitiesJson();
+@@ -558,6 +564,9 @@ extern "C" int modavdHostFgCapabilitiesJson();
  int main(int argc, char* argv[]) {
  #ifdef _WIN32
      if(argc==2&&strcmp(argv[1],"--host-fg-capabilities-json")==0)return modavdHostFgCapabilitiesJson();
@@ -268,7 +268,7 @@ index 7da75c6..8d527ce 100644
  #endif
      base_configure_logs(kLogDefaultOptions);
      injectFishtankConsoleAgents();
-@@ -744,13 +753,46 @@ int main(int argc, char* argv[]) {
+@@ -750,13 +759,46 @@ int main(int argc, char* argv[]) {
      LOG(INFO) << "Spawn winsys loop";
      skin_winsys_spawn_thread(false, &messagePump, 0, nullptr);
      skin_winsys_report_entering_main_loop();
@@ -317,10 +317,10 @@ index 7da75c6..8d527ce 100644
  
      LOG(INFO) << "Completed main loop";
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index 145ea44..02a1a8b 100644
+index dccbee57..53aec831 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-@@ -5570,6 +5570,21 @@ void EmulatorQtWindow::pollEngineExit() {
+@@ -5653,6 +5653,21 @@ void EmulatorQtWindow::pollEngineExit() {
      }
  }
  
@@ -343,7 +343,7 @@ index 145ea44..02a1a8b 100644
      mEngineExitCleanup = std::move(cleanup);
  }
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
-index 46d9032..2925050 100644
+index f1200307..4c248be3 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 @@ -30,6 +30,7 @@
@@ -369,7 +369,7 @@ index 46d9032..2925050 100644
      bool queryEndSession(bool critical);
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-present-ipc.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-present-ipc.h
 new file mode 100644
-index 0000000..d1b515e
+index 00000000..d1b515e4
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-present-ipc.h
 @@ -0,0 +1,209 @@

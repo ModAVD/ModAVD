@@ -1,0 +1,190 @@
+From 024d195687f80f897bfd1ed3826794ecfa15b310 Mon Sep 17 00:00:00 2001
+From: ClozyA <133191303+ClozyA@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:40:55 +0800
+Subject: [PATCH] windows-next: add Quick settings item to More menu
+
+Add a Quick settings row to NextTitleBar's More menu that runs shell cmd statusbar expand-settings over the window's resolved private adb server port, disabling the row with a reason when no private adb server port or adb binary is available.
+
+Refs ModAVD/ModAVD#854
+
+Change-Id: Icb70fa7cf7ca83634bd60660927ad7dcd6a067c4
+---
+ .../src/android/skin/qt/next-panel.cpp        |  2 ++
+ .../src/android/skin/qt/next-title-bar.cpp    | 15 ++++++++
+ .../src/android/skin/qt/next-title-bar.h      |  4 +++
+ .../src/android/skin/qt/tool-window.cpp       | 36 +++++++++++++++++++
+ .../include/android/lean-title-bar-logic.h    |  3 ++
+ .../src/android/lean-title-bar-logic.cpp      |  4 +++
+ .../android/lean-title-bar-logic_unittest.cpp |  9 +++++
+ 7 files changed, 73 insertions(+)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
+index e945d653..89ad1e99 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
+@@ -75,6 +75,8 @@ const char* iconShapes(const QString& name) {
+              R"(<rect x="3.75" y="8.25" width="8.5" height="12" rx="2"/><path d="M12.25 4h2.5A4.75 4.75 0 0 1 19.5 8.75v3.5"/><path d="M16.75 9.75l2.75 2.75 2.75-2.75"/>)"},
+             {"screenshot",
+              R"(<path d="M4 8.25V6.5A2.5 2.5 0 0 1 6.5 4h1.75M15.75 4h1.75A2.5 2.5 0 0 1 20 6.5v1.75M20 15.75v1.75a2.5 2.5 0 0 1-2.5 2.5h-1.75M8.25 20H6.5A2.5 2.5 0 0 1 4 17.5v-1.75"/><circle cx="12" cy="12" r="3.25"/>)"},
++            {"quick_settings",
++             R"(<path d="M4 8h5M13 8h7M4 16h10M18 16h2"/><circle cx="11" cy="8" r="2"/><circle cx="16" cy="16" r="2"/>)"},
+             {"frame_rate",
+              R"(<path d="M5.3 17.75a8.5 8.5 0 1 1 13.4 0"/><path d="M12 13l3.6-4.1"/>)"},
+             {"stop",
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+index caf30551..bfd038ec 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+@@ -486,6 +486,13 @@ bool NextTitleBar::showNotice(const QString& text) {
+     return true;
+ }
+ 
++void NextTitleBar::setQuickSettingsAvailable(bool available,
++                                             const QString& reason) {
++    mQuickSettingsAvailable = available;
++    mQuickSettingsReason = available ? QString() : reason;
++    refreshPanel();
++}
++
+ void NextTitleBar::placeNotice() {
+     if (mNotice) {
+         mNotice->place(geometry().bottom() + 1 + 8);
+@@ -994,6 +1001,14 @@ void NextTitleBar::fillMenu(next_ui::Panel* menu) {
+     shot->setIconName(QStringLiteral("screenshot"));
+     shot->setEnabled(guestReady());
+     shot->setNote(guestReady() ? QStringLiteral("Ctrl+S") : starting);
++    next_ui::Row* qs = menu->addRow(leanText("Quick settings", "快捷设置"),
++                                    [this] { emit quickSettingsRequested(); });
++    qs->setIconName(QStringLiteral("quick_settings"));
++    const bool qsEnabled = guestReady() && mQuickSettingsAvailable;
++    qs->setEnabled(qsEnabled);
++    if (!qsEnabled) {
++        qs->setNote(guestReady() ? mQuickSettingsReason : starting);
++    }
+     menu->addLine();
+     next_ui::Row* rate = menu->addRow(leanText("Show Android FPS", "显示安卓帧率"),
+                                       [this] { emit frameRateToggled(); });
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+index d8eb400b..7fd5f7ce 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+@@ -58,10 +58,12 @@ public:
+     // What the menu says beside rotate, and whether it ticks the frame rate.
+     void setRotateNote(std::function<QString()> note) { mRotateNote = std::move(note); }
+     void setFrameRateShown(std::function<bool()> shown) { mFrameRateShown = std::move(shown); }
++    void setQuickSettingsAvailable(bool available, const QString& reason);
+ 
+ signals:
+     // Rows of the menu that are no buttons of LeanTitleBar.
+     void screenshotRequested();
++    void quickSettingsRequested();
+     void frameRateToggled();
+ 
+ protected:
+@@ -149,5 +151,7 @@ private:
+     MediaVolume* mMedia = nullptr;
+     std::function<QString()> mRotateNote;
+     std::function<bool()> mFrameRateShown;
++    bool mQuickSettingsAvailable = true;
++    QString mQuickSettingsReason;
+     bool mRotating = false;
+ };
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+index cd5ebbcf..c6ac368f 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+@@ -1117,6 +1117,42 @@ void ToolWindow::createNextTitleBar(bool volumeShown) {
+     EmulatorQtWindow* window = mEmulatorWindow;
+     connect(bar, &NextTitleBar::screenshotRequested, window,
+             [window] { window->screenshot(); });
++    connect(bar, &NextTitleBar::quickSettingsRequested, window, [window] {
++        auto* adb = window->getAdbInterface();
++        const std::string port = window->adbServerPort();
++        if (!adb || adb->adbPath().empty() || port.empty()) {
++            window->showLeanNotice(leanText("Quick settings unavailable",
++                                            "当前无法打开快捷设置"));
++            return;
++        }
++        adb->runAdbCommand(
++                android::lean_title_bar::withAdbServerPort(
++                        port,
++                        android::lean_title_bar::expandQuickSettingsArgs()),
++                [window](const OptionalAdbCommandResult& result) {
++                    if (!result || result->exit_code != 0) {
++                        window->runOnUiThread([window] {
++                            window->showLeanNotice(
++                                    leanText("Could not open quick settings",
++                                             "没能打开快捷设置"));
++                        });
++                    }
++                },
++                5000, false);
++    });
++    QTimer::singleShot(0, bar, [bar, window] {
++        const std::string port = window->adbServerPort();
++        if (port.empty()) {
++            bar->setQuickSettingsAvailable(
++                    false, leanText("no adb server to use", "没有可用的 adb 服务"));
++            return;
++        }
++        auto* adb = window->getAdbInterface();
++        if (!adb || adb->adbPath().empty()) {
++            bar->setQuickSettingsAvailable(
++                    false, leanText("adb was not found", "没找到 adb"));
++        }
++    });
+     connect(bar, &NextTitleBar::frameRateToggled, window,
+             [window] { window->toggleGameFps(); });
+     bar->setFrameRateShown([window] { return window->gameFpsShown(); });
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h b/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h
+index 87dbeb95..e6b4a529 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/lean-title-bar-logic.h
+@@ -66,6 +66,9 @@ std::vector<std::string> withAdbServerPort(const std::string& port,
+ // click does.
+ std::vector<std::string> showVolumePanelArgs();
+ 
++// The adb arguments that expand Android's quick settings panel.
++std::vector<std::string> expandQuickSettingsArgs();
++
+ // Rotations are SkinRotation values: 0, 1, 2, 3 for 0, 90, 180 and 270
+ // degrees clockwise.
+ //
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp b/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp
+index 014e0586..2ecf8648 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp
++++ b/android/android-ui/modules/aemu-ui-window/src/android/lean-title-bar-logic.cpp
+@@ -100,6 +100,10 @@ std::vector<std::string> showVolumePanelArgs() {
+             "--stream", kMusicStream, "--adj", "same"};
+ }
+ 
++std::vector<std::string> expandQuickSettingsArgs() {
++    return {"shell", "cmd", "statusbar", "expand-settings"};
++}
++
+ int rotateButtonTarget(int current, int initial) {
+     if (current != initial) {
+         return initial;
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
+index e7c43825..25fce33a 100644
+--- a/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
++++ b/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
+@@ -95,6 +95,15 @@ TEST(LeanTitleBarLogic, WithAdbServerPort) {
+               (std::vector<std::string>{"shell", "id"}));
+ }
+ 
++TEST(LeanTitleBarLogic, ExpandQuickSettingsArgs) {
++    const auto args = tb::expandQuickSettingsArgs();
++    EXPECT_EQ(args, (std::vector<std::string>{"shell", "cmd", "statusbar",
++                                              "expand-settings"}));
++    EXPECT_EQ(tb::withAdbServerPort("20050", args),
++              (std::vector<std::string>{"-P", "20050", "shell", "cmd",
++                                        "statusbar", "expand-settings"}));
++}
++
+ TEST(LeanTitleBarLogic, ThemeFromEnv) {
+     // The manager passes MODAVD_THEME=light|dark|system (ModAVD#386).
+     EXPECT_EQ(tb::themeFromEnv("light"), tb::Theme::Light);
+-- 
+2.55.0.windows.3
+

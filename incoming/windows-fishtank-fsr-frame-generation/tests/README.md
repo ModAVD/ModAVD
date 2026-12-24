@@ -1,6 +1,6 @@
 # Windows Next 帧生成测试
 
-基线：ModAVDQemu release/0.56 的 18e9acf7eb071c51fc0ef6a37422844adc0d02ca；本机窗口构建 c027b26dafdd1510f7dcc5e241b8dbeb93adae28。
+基线：ModAVDQemu release/0.58 的 4afb2ca186ca0a5f4e83e121dc2f8941133ffa3b。
 
 从官方 AMD FidelityFX SDK 2.4.0、Intel XeSS SDK 3.0.2、NVIDIA Streamline SDK 2.14.16 获取所需头文件与可再分发运行库，分别通过 MODAVD_HOST_FRAMEGEN_FSR_SDK_ROOT、MODAVD_HOST_FRAMEGEN_XESS_SDK_ROOT、MODAVD_HOST_FRAMEGEN_DLSS_SDK_ROOT 指定 SDK 根目录；FSR1 超分还需要 DXC。没有对应 SDK 的构建不编译该提供者。签名库与许可证应通过正式发布流程部署，本 PR 不分发二进制。
 

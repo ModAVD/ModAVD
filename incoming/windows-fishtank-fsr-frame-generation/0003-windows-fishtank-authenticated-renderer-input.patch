@@ -1,4 +1,4 @@
-From ed3f9a914b3c21e65e7e2bc5cde1da3af9c29ab8 Mon Sep 17 00:00:00 2001
+From 57e1343db66a283d49fd03e51950b2c5dc6be619 Mon Sep 17 00:00:00 2001
 From: wess09 <152146621+wess09@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 21:24:56 +0900
 Subject: [PATCH] Windows Next: consume actual authenticated renderer frame
@@ -18,7 +18,7 @@ Subject: [PATCH] Windows Next: consume actual authenticated renderer frame
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-frame.h
 
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
-index 58c41ff..3e091f9 100644
+index 58c41ffa..3e091f90 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
 @@ -10,6 +10,7 @@
@@ -253,7 +253,7 @@ index 58c41ff..3e091f9 100644
      if(!impl)throw std::runtime_error("DLSS not open");
      auto state=impl->frame(pixels,stride,reset,rgb888);
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
-index e2bc1cb..00cf0f2 100644
+index e2bc1cbf..00cf0f23 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
 @@ -4,9 +4,14 @@
@@ -280,7 +280,7 @@ index e2bc1cb..00cf0f2 100644
      struct Impl;
      std::unique_ptr<Impl> impl;
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp
-index 998737b..2d5c62b 100644
+index 998737b1..2d5c62b2 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp
 @@ -150,9 +150,211 @@ sl::Result tagRendererDlssG(ID3D12GraphicsCommandList* list,const sl::FrameToken
@@ -498,7 +498,7 @@ index 998737b..2d5c62b 100644
 +}
 +} // namespace modavd::frame_inputs
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h
-index fcd19d7..58ea29d 100644
+index fcd19d79..58ea29db 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h
 @@ -272,6 +272,7 @@ public:
@@ -511,7 +511,7 @@ index fcd19d7..58ea29d 100644
          const auto& m=frame.metadata;
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-frame.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-frame.h
 new file mode 100644
-index 0000000..9383c6c
+index 00000000..9383c6cd
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-frame.h
 @@ -0,0 +1,45 @@
@@ -561,7 +561,7 @@ index 0000000..9383c6c
 +};
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
-index d9cc4da..e3081ac 100644
+index d9cc4da4..e3081ac2 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
 @@ -121,6 +121,7 @@ struct HostDlssSrPass::Impl {
@@ -610,7 +610,7 @@ index d9cc4da..e3081ac 100644
  void HostDlssSrPass::markSubmitted(){if(impl)impl->markSubmitted();}
  void HostDlssSrPass::close(){if(impl){impl->close();impl.reset();}}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
-index 90619f4..8518c57 100644
+index 90619f4a..8518c573 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
 @@ -15,6 +15,7 @@ public:
@@ -622,7 +622,7 @@ index 90619f4..8518c57 100644
   // Caller owns the Streamline session, frame token and same direct queue.
   void record(ID3D12GraphicsCommandList*,const sl::FrameToken&,unsigned slot,
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
-index 52e8f7e..83819cf 100644
+index 52e8f7e9..83819cf9 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
 @@ -93,6 +93,7 @@ struct Presenter {
@@ -777,7 +777,7 @@ index 52e8f7e..83819cf 100644
  #endif
  
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
-index fbc3de6..164e588 100644
+index fbc3de60..164e5888 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
 @@ -9,6 +9,7 @@

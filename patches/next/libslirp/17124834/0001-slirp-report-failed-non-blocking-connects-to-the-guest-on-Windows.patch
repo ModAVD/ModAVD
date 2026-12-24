@@ -1,0 +1,118 @@
+From 576351f9b155511327dd277bc2725a6dd4aafe5e Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:23:04 +0100
+Subject: [PATCH] slirp: report failed non-blocking connects to the guest on
+ Windows
+
+When the host connect() for a guest SYN fails (refused, or no answer
+until the host's connect timeout), slirp should reset the guest's
+connection. On Windows it did not notice, whichever way the application
+polls the sockets:
+
+- select() reports a failed connect in exceptfds only, and slirp asks
+  for SLIRP_POLL_OUT | SLIRP_POLL_ERR, which QEMU's select() loop turns
+  into writefds alone. The failure was never reported.
+- WSAPoll() reports POLLERR | POLLHUP | POLLWRNORM (since Windows 10
+  2004; before that, nothing). If that reaches slirp as SLIRP_POLL_OUT,
+  the zero-byte send() that tests the result fails with ENOTCONN, which
+  is taken for "still connecting" and skipped. As SS_ISFCONNECTING is
+  already cleared, the socket is never looked at again.
+
+The guest got its RST only when TCPTV_KEEP_INIT expired (81 s measured,
+with either call), while its SYNs were ignored: applications hang until
+their own timeout instead of seeing "connection refused".
+
+On Windows, ask SO_ERROR for every connecting socket in
+slirp_pollfds_poll(), whatever revents says. It is 0 until the connect
+fails and keeps the reason afterwards, so SLIRP_POLL_OUT without an
+error means connected, and an error continues in tcp_input() with
+SS_NOFDREF set, which drops the connection with a reset. The call costs
+about 70 ns. Other systems report the error through poll() and are not
+changed.
+
+This is the counterpart of "slirp: use SO_ERROR to tell whether a
+non-blocking connect failed" for the classic engine.
+
+Test: standalone Windows program linked with this libslirp (clang-cl, a
+small stand-in for glib), loopback only, IPv4 and IPv6: a connect to a
+closed port gives the guest RST|ACK after 2.0 s, the time Winsock itself
+takes, with select(), with WSAPoll(), and with WSAPoll() results
+filtered to act like Windows 10 before 2004. Without the change there is
+no answer within 10 s in any of the six cases. 300 failing connects at
+once leave no socket behind. Successful connects, data, FIN and RST from
+the host still work. A connect that times out instead of being refused
+was not tested.
+
+In the emulator, connecting to a port nobody listens on fails with
+"Connection refused" after 2.1 s; before, nc still had no answer when it
+gave up at its own limit of 40 s.
+
+Refs ModAVD/ModAVD#821
+---
+ src/slirp.c | 46 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+diff --git a/src/slirp.c b/src/slirp.c
+index bb1d248..582ba24 100644
+--- a/src/slirp.c
++++ b/src/slirp.c
+@@ -1046,6 +1046,45 @@ void slirp_unregister_poll_socket(struct socket *so)
+     }
+ }
+ 
++#ifdef _WIN32
++/*
++ * Continue the guest's connection if the non-blocking connect() of so has
++ * finished.
++ *
++ * Both select() and WSAPoll() report success as SLIRP_POLL_OUT, but a failure
++ * may not show in revents at all: select() reports it in exceptfds only, and
++ * WSAPoll() (as POLLERR | POLLHUP | POLLWRNORM) only since Windows 10 2004. A
++ * send() of zero bytes does not tell either, it fails with WSAENOTCONN whether
++ * the connect() has failed or is still going on. SO_ERROR does: it is 0 until
++ * the connect() fails and keeps the reason from then on.
++ */
++static void slirp_poll_connecting(struct socket *so, int revents)
++{
++    int err = 0;
++    socklen_t errlen = sizeof(err);
++
++    if (getsockopt(so->s, SOL_SOCKET, SO_ERROR, &err, &errlen) < 0) {
++        err = errno;
++    }
++    if (!err && !(revents & SLIRP_POLL_OUT)) {
++        return;
++    }
++
++    so->so_state &= ~SS_ISFCONNECTING;
++    if (err) {
++        DEBUG_MISC(" connect failed, SO_ERROR = %d", err);
++        /* tcp_input() will reset the guest's connection */
++        so->so_state &= SS_PERSISTENT_MASK;
++        so->so_state |= SS_NOFDREF;
++    }
++
++    /*
++     * Continue tcp_input
++     */
++    tcp_input((struct mbuf *)NULL, sizeof(struct ip), so, so->so_ffamily);
++}
++#endif
++
+ void slirp_pollfds_poll(Slirp *slirp, int select_error,
+                         SlirpGetREventsCb get_revents, void *opaque)
+ {
+@@ -1090,6 +1129,13 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
+                 continue;
+             }
+ 
++#ifdef _WIN32
++            if (so->so_state & SS_ISFCONNECTING) {
++                slirp_poll_connecting(so, revents);
++                continue;
++            }
++#endif
++
+ #ifndef __APPLE__
+             /*
+              * Check for URG data

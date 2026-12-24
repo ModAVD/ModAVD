@@ -323,6 +323,26 @@ $gfxRow.repo = 'third_party/qemu'
 @($gfxRow) | ConvertTo-Json -AsArray | Set-Content $gfxReplay.Series
 Assert-Failure { Get-NextSeriesGroups $gfxReplay.Series } 'Expected hardware/google/gfxstream'
 
+# libslirp 组同样可选，对应 third_party/libslirp。
+$slirpReplay = New-ReplayFixture (Join-Path $base 'slirp-replay') 'libslirp' 'third_party/libslirp'
+$slirpResult = @(Invoke-FixtureReplay $slirpReplay)
+if ($slirpResult.Count -ne 1 -or -not $slirpResult[0].Replayed -or $slirpResult[0].Tree -cne $slirpReplay.Tree) {
+    throw 'Next libslirp replay did not report the expected tree.'
+}
+$slirpManifest = @(Get-NextManifestGroups $slirpResult)
+if ($slirpManifest[0].dir -cne 'next/libslirp/1' -or $slirpManifest[0].repo -cne 'third_party/libslirp' -or
+    $slirpManifest[0].base -cne $slirpReplay.Base -or
+    $slirpManifest[0].head -cne (Invoke-TestGit $slirpReplay.Repo @('rev-parse', 'HEAD')).Trim()) {
+    throw 'Next libslirp manifest did not distinguish the upstream base from the build HEAD.'
+}
+$slirpRow = @(Get-Content $slirpReplay.Series -Raw | ConvertFrom-Json)[0]
+$slirpRow.repo = 'external/libslirp'
+@($slirpRow) | ConvertTo-Json -AsArray | Set-Content $slirpReplay.Series
+Assert-Failure { Get-NextSeriesGroups $slirpReplay.Series } 'Expected third_party/libslirp'
+$slirpRow.dir = 'next/other/1'
+@($slirpRow) | ConvertTo-Json -AsArray | Set-Content $slirpReplay.Series
+Assert-Failure { Get-NextSeriesGroups $slirpReplay.Series } 'Unknown next/ patch group'
+
 # base_commit 取 goldfish 组的基准，不是回放后的 HEAD。
 if ((Get-NextBaseCommit -Groups $result) -ne $replay.Base) { throw 'Get-NextBaseCommit did not return the goldfish base.' }
 Assert-Failure {
@@ -357,7 +377,7 @@ $series[0].tree = '0000000000000000000000000000000000000000'
 $series | ConvertTo-Json -Depth 4 -AsArray | Set-Content -LiteralPath $mismatch.Series
 Assert-Failure { Invoke-FixtureReplay $mismatch } 'Replayed tree differs'
 
-# 上游项目（QEMU、gfxstream）在源码树里的提交：路径表一处，目录不存在或取不到就点名是哪一项。
+# 上游项目（QEMU、gfxstream，有补丁组时还有 libslirp）在源码树里的提交：路径表一处，目录不存在或取不到就点名是哪一项。
 function New-UpstreamFixture([string]$Root) {
     $source = Join-Path $Root 'src'
     $commits = @{}
@@ -377,8 +397,8 @@ function New-UpstreamFixture([string]$Root) {
 }
 
 # 路径表：源码树里 QEMU 11 检出在 third_party/qemu（AOSP 项目名是 platform/external/qemu，不是同一个东西），
-# gfxstream 在 hardware/google/gfxstream。
-$expectedUpstreamPaths = @{ qemu = 'third_party/qemu'; gfxstream = 'hardware/google/gfxstream' }
+# gfxstream 在 hardware/google/gfxstream，libslirp 在 third_party/libslirp。
+$expectedUpstreamPaths = @{ qemu = 'third_party/qemu'; gfxstream = 'hardware/google/gfxstream'; libslirp = 'third_party/libslirp' }
 foreach ($project in $UpstreamProjects) {
     if ($expectedUpstreamPaths[$project.Name] -ne $project.Path) {
         throw "Unexpected upstream path for $($project.Name): $($project.Path)"
@@ -387,12 +407,28 @@ foreach ($project in $UpstreamProjects) {
 
 $upstreamFixture = New-UpstreamFixture (Join-Path $base 'upstream')
 $upstream = @(Get-UpstreamCommits $upstreamFixture.Source)
-if ($upstream.Count -ne $UpstreamProjects.Count) { throw "Expected $($UpstreamProjects.Count) upstream entries, got $($upstream.Count)." }
+if (($upstream.name -join ',') -cne 'qemu,gfxstream') { throw "Expected qemu and gfxstream upstream entries, got $($upstream.name -join ', ')." }
 foreach ($entry in $upstream) {
     $project = $UpstreamProjects | Where-Object { $_.Name -eq $entry.name }
     if (-not $project -or $entry.path -ne $project.Path) { throw "Upstream entry has the wrong path: $($entry | ConvertTo-Json -Compress)" }
     if ($entry.commit -ne $upstreamFixture.Commits[$entry.name]) { throw "Upstream entry has the wrong commit for $($entry.name): $($entry.commit)" }
 }
+
+# libslirp 只在声明了补丁组时才记，记的是公开基线，不是回放后的头；前两项不变。
+$slirpGroup = [pscustomobject]@{ Dir = 'next/libslirp/1'; Repo = 'third_party/libslirp'; Base = 'a' * 40; Head = $upstreamFixture.Commits['libslirp'] }
+$patchedUpstream = @(Get-UpstreamCommits $upstreamFixture.Source -Groups $slirpGroup)
+if (($patchedUpstream[0..1] | ConvertTo-Json -Compress) -cne ($upstream | ConvertTo-Json -Compress)) { throw 'A libslirp group changed the other upstream entries.' }
+$slirpUpstream = $patchedUpstream[2]
+if ($patchedUpstream.Count -ne 3 -or $slirpUpstream.name -cne 'libslirp' -or $slirpUpstream.path -cne 'third_party/libslirp' -or
+    $slirpUpstream.commit -cne $slirpGroup.Base) {
+    throw "Unexpected libslirp upstream entry: $($patchedUpstream | ConvertTo-Json -Compress)"
+}
+$slirpGroup.Head = 'b' * 40
+Assert-Failure { Get-UpstreamCommits $upstreamFixture.Source -Groups $slirpGroup } 'HEAD changed after replay of next/libslirp/1'
+
+# 上一次构建回放过 libslirp、这一次没有它的补丁组：停下，不把清单上没有的补丁编进去。
+Invoke-TestGit (Join-Path $upstreamFixture.Source 'third_party/libslirp') @('checkout', '-q', '-b', 'modavd-next-libslirp-1') | Out-Null
+Assert-Failure { Get-UpstreamCommits $upstreamFixture.Source } 'series.json has no group for third_party/libslirp'
 
 # 目录不存在：点名是 qemu。
 $missingUpstream = Join-Path $base 'upstream-missing'
@@ -675,6 +711,8 @@ if (-not $dry.Contains('schema 2')) { throw 'Dry run does not mention manifest s
 foreach ($name in 'qemu', 'gfxstream') {
     if (-not $dry.Contains("upstream $name")) { throw "Dry run does not print the upstream $name commit command." }
 }
+$slirpDeclared = [bool]@(Get-NextSeriesGroups -SeriesFile $SeriesFile | Where-Object { $_.repo -ceq 'third_party/libslirp' }).Count
+if ($dry.Contains('upstream libslirp') -ne $slirpDeclared) { throw "Dry run and series.json disagree on libslirp (declared: $slirpDeclared)." }
 if (-not $dry.Contains('Version     = dev')) { throw 'Dry run does not print the default version.' }
 $shutdownLine = @($dryLines | Where-Object { $_ -match '&\s+.*\sshutdown\s*$' })[0]
 if (-not $shutdownLine) { throw 'Dry run did not print the shutdown command.' }

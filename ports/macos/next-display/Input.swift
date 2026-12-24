@@ -16,9 +16,12 @@ extension MetalCanvas: NSTextInputClient {
         ]
     func mouse(_ e: NSEvent, action: Int) {
         let local = convert(e.locationInWindow, from: nil)
-        let p = convertToBacking(local)
         caretPos = local
-        sendBacking(x: Int(floor(p.x)), y: Int(floor(p.y)), action: action, transform: viewport)
+        guard let (x, y) = Projection.backingPixel(local, in: bounds, size: activeSize) else {
+            releaseTouch()
+            return
+        }
+        sendBacking(x: x, y: y, action: action, transform: viewport)
     }
     func sendBacking(x: Int, y: Int, action: Int, transform g: Projection) {
         guard live, owner?.active == true else { return }

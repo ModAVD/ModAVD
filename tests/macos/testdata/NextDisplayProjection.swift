@@ -1,8 +1,22 @@
+import CoreGraphics
 import Foundation
 
 @main
 struct ProjectionTests {
     static func main() {
+        let bounds = CGRect(x: 9, y: 17, width: 1280, height: 720)
+        for scale in [1, 2] {
+            let size = CGSize(width: 1280 * scale, height: 720 * scale)
+            func pixel(_ x: CGFloat, _ y: CGFloat) -> (Int, Int)? {
+                Projection.backingPixel(
+                    CGPoint(x: bounds.minX + x, y: bounds.minY + y), in: bounds, size: size)
+            }
+            precondition(pixel(0, 0)! == (0, 0))
+            precondition(pixel(339, 481)! == (339 * scale, 481 * scale))
+            precondition(pixel(1279.75, 719.75)! == (1280 * scale - 1, 720 * scale - 1))
+            precondition(pixel(-0.25, 0) == nil && pixel(0, -0.25) == nil)
+            precondition(pixel(1280, 0) == nil && pixel(0, 720) == nil)
+        }
         for rotation in [Int.min, -1, 4, Int.max] {
             let g = Projection(width: 1, height: 1, rot: rotation, box: Box(w: 1, h: 1))
             precondition(g.cw == -1 && g.place(0, 0) == nil)
