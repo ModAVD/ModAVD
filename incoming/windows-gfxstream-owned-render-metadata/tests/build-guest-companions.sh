@@ -81,18 +81,28 @@ hal="$product_out/vendor/lib64/hw/vulkan.ranchu.so"
 targets=("$sf" "$hwc" "$hal" selinux_policy precompiled_sepolicy)
 missing="$root/out/guest-companion-missing-modules.txt"
 resolved=false
-for pass in 1 2 3 4; do
+for pass in 1 2 3 4 5 6 7 8; do
     graph_log="$root/out/guest-companion-graph-$pass.log"
     if ! m -j4 --skip-ninja surfaceflinger android.hardware.graphics.composer3-service.ranchu vulkan.ranchu selinux_policy precompiled_sepolicy 2>&1 | tee "$graph_log"; then
         # Resolve only explicit missing-module errors; preserve other graph failures.
-        python3 - "$graph_log" "$missing" <<'PYGRAPH'
+        missing_bp="$root/out/guest-companion-missing-blueprints.txt"
+        python3 - "$graph_log" "$missing" "$missing_bp" <<'PYGRAPH'
 import pathlib,re,sys
-log,out=map(pathlib.Path,sys.argv[1:])
-names=set(re.findall(r'depends on undefined module "([^"]+)"',log.read_text()))
+log,out,bp=map(pathlib.Path,sys.argv[1:])
+text=log.read_text()
+names=set(re.findall(r'depends on undefined module "([^"]+)"',text))
+paths=set(re.findall(r'"([^"\n]+\.bp)": not found',text))
 out.write_text("".join(n+"\n" for n in sorted(names)))
+bp.write_text("".join(n+"\n" for n in sorted(paths)))
 PYGRAPH
-        if [[ ! -s "$missing" || "$pass" == 4 ]]; then exit 1; fi
-        python3 "$here/fetch-guest-companion-aosp.py" --top "$root" --overlay "$overlay" --build-tools "$tools" resolve --missing "$missing"
+        if [[ "$pass" == 8 || ( ! -s "$missing" && ! -s "$missing_bp" ) ]]; then exit 1; fi
+        if [[ -s "$missing_bp" ]]; then
+            python3 "$here/fetch-guest-companion-aosp.py" --top "$root" --overlay "$overlay" --build-tools "$tools" blueprint --missing "$missing_bp"
+        fi
+        if [[ -s "$missing" ]]; then
+            python3 "$here/fetch-guest-companion-aosp.py" --top "$root" --overlay "$overlay" --build-tools "$tools" resolve --missing "$missing"
+            python3 "$here/fetch-guest-companion-aosp.py" --top "$root" --overlay "$overlay" --build-tools "$tools" blueprint
+        fi
         continue
     fi
     python3 - "$ninja" "$graph" "$missing" "${targets[@]}" <<'PY'
@@ -116,8 +126,9 @@ PY
         resolved=true
         break
     fi
-    if [[ "$pass" == 4 ]]; then break; fi
+    if [[ "$pass" == 8 ]]; then break; fi
     python3 "$here/fetch-guest-companion-aosp.py" --top "$root" --overlay "$overlay" --build-tools "$tools" resolve --missing "$missing"
+    python3 "$here/fetch-guest-companion-aosp.py" --top "$root" --overlay "$overlay" --build-tools "$tools" blueprint
 done
 if [[ "$resolved" != true ]]; then
     cat "$missing" >&2

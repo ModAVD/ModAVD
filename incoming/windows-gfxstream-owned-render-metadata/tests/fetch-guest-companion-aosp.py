@@ -18,7 +18,7 @@ p.add_argument("--top", type=pathlib.Path, required=True)
 p.add_argument("--overlay", type=pathlib.Path, required=True)
 p.add_argument("--build-tools", type=pathlib.Path, required=True)
 p.add_argument("--jobs", type=int, default=4)
-p.add_argument("action", choices=("fetch", "merge", "product", "resolve"))
+p.add_argument("action", choices=("fetch", "merge", "product", "blueprint", "resolve"))
 p.add_argument("--missing", type=pathlib.Path)
 a = p.parse_args()
 top, overlay = a.top.resolve(), a.overlay.resolve()
@@ -144,8 +144,93 @@ def materialize_product_makefiles():
         raise RuntimeError("Product Makefile closure incomplete")
     print(f"Materialized {len(files)} exact product Makefiles",flush=True)
 
+def materialize_blueprint_includes():
+    # Match the pinned Blueprint parser's local build variable. The Soong
+    # Finder, not the legacy subdirs property, discovers Android.bp files.
+    base=json.loads((here/"guest-hal-aosp-lock.json").read_text())
+    all_projects={x["path"]:x for x in base["projects"]}
+    for project in projects.values():
+        old=all_projects.get(project["path"])
+        if old and old["commit"] != project["commit"]:
+            raise RuntimeError("Source revision conflict: "+project["path"])
+        all_projects[project["path"]]=project
+    starting=[]
+    for directory,dirs,files in os.walk(top):
+        if ".out-dir" in files or ".find-ignore" in files:
+            dirs[:]=[]
+            continue
+        dirs[:]=[d for d in dirs if d not in (".git",".repo","out") and not (pathlib.Path(directory)/d).is_symlink()]
+        if "Android.bp" in files:
+            starting.append(pathlib.Path(directory)/"Android.bp")
+    seen=set()
+    fetched=set()
+    explicit=[]
+    if a.missing:
+        explicit=[x.strip() for x in a.missing.read_text().splitlines() if x.strip()]
+    pending=starting
+    needed=set(explicit)
+    source_root=overlay/".blueprint-includes"
+    # Includes can introduce further local build lists.
+    for _ in range(12):
+        while pending:
+            file=pending.pop()
+            rel=file.relative_to(top).as_posix()
+            if rel in seen:
+                continue
+            seen.add(rel)
+            content=re.sub(r"/\*.*?\*/","",file.read_text(errors="replace"),flags=re.S)
+            content=re.sub(r"(?m)^\s*//.*$","",content)
+            for match in re.finditer(r"(?ms)^\s*build\s*(?:\+?=)\s*\[(.*?)\]",content):
+                for entry in re.findall(r'"([^"\n]+)"',match[1]):
+                    if "/" in entry or not entry.endswith(".bp"):
+                        continue
+                    pattern=(file.parent.relative_to(top)/entry).as_posix()
+                    found=list(top.glob(pattern))
+                    if found:
+                        pending.extend(x for x in found if x.is_file())
+                    else:
+                        needed.add(pattern)
+        needed-=fetched
+        if not needed:
+            break
+        requests={}
+        for name in sorted(needed):
+            path=pathlib.PurePosixPath(name)
+            if path.is_absolute() or ".." in path.parts or path.suffix!=".bp" or any("*" in x for x in path.parts[:-1]):
+                raise RuntimeError("Unexpected Blueprint include: "+name)
+            owners=[x for x in all_projects if name.startswith(x+"/")]
+            if not owners:
+                raise RuntimeError("No pinned project owns Blueprint include: "+name)
+            owner=max(owners,key=len)
+            requests.setdefault(owner,[]).append((name,name[len(owner)+1:]))
+        for owner,entries in requests.items():
+            guard()
+            project=all_projects[owner]
+            exact={"path":owner,"url":project["url"],"commit":project["commit"],"patterns":["/"+rel for _,rel in entries]}
+            fetch.fetch_project(source_root,exact,clang,rust)
+            for original,rel in entries:
+                matches=[x for x in (source_root/owner).glob(rel) if x.is_file()]
+                if not matches:
+                    raise RuntimeError("Pinned Blueprint include unavailable: "+original)
+                for source in matches:
+                    dst=top/owner/source.relative_to(source_root/owner)
+                    dst.parent.mkdir(parents=True,exist_ok=True)
+                    if dst.exists() and dst.read_bytes()!=source.read_bytes():
+                        raise RuntimeError("Pinned Blueprint source conflict: "+str(dst))
+                    if not dst.exists():
+                        shutil.copy2(source,dst)
+                    pending.append(dst)
+                fetched.add(original)
+            shutil.rmtree(source_root/owner)
+        needed.clear()
+    else:
+        raise RuntimeError("Blueprint include recursion limit reached")
+    print(f"Blueprint include closure: {len(seen)} files, {len(fetched)} added include patterns",flush=True)
+
 initial = [x for x in projects.values() if x["initial"]]
-if a.action == "product":
+if a.action == "blueprint":
+    materialize_blueprint_includes()
+elif a.action == "product":
     materialize_product_makefiles()
 elif a.action == "fetch":
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(max(a.jobs,1),4)) as pool:
