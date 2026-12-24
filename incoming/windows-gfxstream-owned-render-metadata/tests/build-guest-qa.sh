@@ -13,9 +13,19 @@ mesa="$root/external/mesa3d"
 test "$(git -C "$mesa" rev-parse HEAD)" = "875160ed32cc5bc32777fa04870a0a57ed38c987"
 patch="$here/mesa-owned-qa-tag-forward-v1.patch"
 test "$(sha256sum "$patch" | cut -d' ' -f1)" = "84c058f2ad2f800dfb5fe51638b80bfbdf3bdfe22dd9d6ba47cd9ec79dbc4ed1"
-# Require the reviewed patch to be applied on the isolated QA checkout.
-git -C "$mesa" apply --reverse --check "$patch"
-git -C "$mesa" diff --check
+production="$here/mesa-android17-production-render-input-command-v2.patch"
+test "$(sha256sum "$production" | cut -d' ' -f1)" = "03cd41691d8c319722b90e808213bcb3dd0f17e679bb122a4ddeeb511f11ea8d"
+# Compare the worktree to the two exact patches applied in order.
+(
+    index_dir="$(mktemp -d)"
+    trap 'rm -rf "$index_dir"' EXIT
+    export GIT_INDEX_FILE="$index_dir/index"
+    git -C "$mesa" read-tree HEAD
+    git -C "$mesa" apply --cached "$patch"
+    git -C "$mesa" apply --cached "$production"
+    git -C "$mesa" diff --cached --check
+    git -C "$mesa" diff --exit-code
+)
 cd "$root"
 export ALLOW_MISSING_DEPENDENCIES=true
 export TARGET_BUILD_UNBUNDLED=true
@@ -108,5 +118,5 @@ python3 "$tools/scripts/check_ninja_inputs.py" \
 m -j2 "$hal"
 test -s "$hal"
 mkdir -p "$output"
-python3 "$here/verify-guest-hal.py" "$hal" "$output" "$here/guest-hal-aosp-lock.json" "$patch"
+python3 "$here/verify-guest-hal.py" "$hal" "$output" "$here/guest-hal-aosp-lock.json" "$patch" "$production"
 echo "QA x86_64 Vulkan HAL: $output/vulkan.ranchu.so"

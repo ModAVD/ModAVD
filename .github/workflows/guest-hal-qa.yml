@@ -5,6 +5,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'incoming/windows-gfxstream-owned-render-metadata/tests/mesa-owned-qa-tag-forward-v1.patch'
+      - 'incoming/windows-gfxstream-owned-render-metadata/tests/mesa-android17-production-render-input-command-v2.patch'
       - 'incoming/windows-gfxstream-owned-render-metadata/tests/guest-hal-aosp-lock.json'
       - 'incoming/windows-gfxstream-owned-render-metadata/tests/fetch-guest-hal-aosp.py'
       - 'incoming/windows-gfxstream-owned-render-metadata/tests/build-guest-qa.sh'
@@ -54,19 +55,23 @@ jobs:
         with:
           path: ${{ env.DIGITALIS_WORK }}/aosp
           key: ${{ steps.source-cache.outputs.cache-primary-key }}
-      - name: Apply exact Android 17 guest forwarding patch and build only vendor HAL
+      - name: Apply Android 17 guest renderer patches and build vendor HAL
         run: |
           patch="$GITHUB_WORKSPACE/$QA_DIR/mesa-owned-qa-tag-forward-v1.patch"
+          production="$GITHUB_WORKSPACE/$QA_DIR/mesa-android17-production-render-input-command-v2.patch"
           mesa="$DIGITALIS_WORK/aosp/external/mesa3d"
           test "$(git -C "$mesa" rev-parse HEAD)" = 875160ed32cc5bc32777fa04870a0a57ed38c987
           test "$(sha256sum "$patch" | cut -d' ' -f1)" = 84c058f2ad2f800dfb5fe51638b80bfbdf3bdfe22dd9d6ba47cd9ec79dbc4ed1
           git -C "$mesa" apply --check "$patch"
           git -C "$mesa" apply "$patch"
+          test "$(sha256sum "$production" | cut -d' ' -f1)" = 03cd41691d8c319722b90e808213bcb3dd0f17e679bb122a4ddeeb511f11ea8d
+          git -C "$mesa" apply --check "$production"
+          git -C "$mesa" apply "$production"
           bash "$QA_DIR/build-guest-qa.sh" "$DIGITALIS_WORK/aosp" modavd_guest_vulkan_qa-cp2a-userdebug "$RUNNER_TEMP/guest-hal-output" "$GUEST_BUILD_TOOLS"
       - name: Upload verified Android x86_64 QA HAL
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: android17-x86_64-vulkan-ranchu-qa
+          name: android17-x86_64-vulkan-ranchu-explicit-input
           path: ${{ runner.temp }}/guest-hal-output/
           if-no-files-found: error
           retention-days: 7

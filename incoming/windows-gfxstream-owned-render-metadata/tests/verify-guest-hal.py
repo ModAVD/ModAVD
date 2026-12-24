@@ -9,7 +9,7 @@ import struct
 import subprocess
 import sys
 
-src, out, lockfile, patch = map(pathlib.Path, sys.argv[1:])
+src, out, lockfile, patch, production = map(pathlib.Path, sys.argv[1:])
 out.mkdir(parents=True, exist_ok=True)
 raw = src.read_bytes()
 def digest(p):
@@ -64,6 +64,7 @@ receipt = {
     "android17_superproject": lock["android17_superproject"],
     "source_lock_sha256": digest(lockfile),
     "guest_patch_sha256": digest(patch),
+    "guest_production_patch_sha256": digest(production),
     "scope": "Owned QA vendor HAL only; not a signed vendor image or deployment",
 }
 shutil.copy2(src, out / "vulkan.ranchu.so")
