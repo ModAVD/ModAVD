@@ -25,11 +25,11 @@ Content-Transfer-Encoding: 8bit
 一个几十毫秒就结束的真实进程，从启动到回报由平均 379 毫秒、最长 511 毫秒
 降到平均 55 毫秒。运行时间超过第一次查看的命令，原来还要多等最多一秒。
 ---
- .../android/base/threads/Async.cpp            | 51 +++++++++-
- .../android/base/threads/Async_unittest.cpp   | 48 ++++++++++
- .../emulation/control/adb/AdbInterface.cpp    | 88 +++++++++++------
- .../control/adb/AdbInterface_unittest.cpp     | 96 ++++++++++++++++++-
- 4 files changed, 248 insertions(+), 35 deletions(-)
+ .../android/base/threads/Async.cpp            |  51 ++++++-
+ .../android/base/threads/Async_unittest.cpp   |  48 +++++++
+ .../emulation/control/adb/AdbInterface.cpp    |  95 +++++++++----
+ .../control/adb/AdbInterface_unittest.cpp     | 132 +++++++++++++++++-
+ 4 files changed, 291 insertions(+), 35 deletions(-)
 
 diff --git a/android/android-emu-base/android/base/threads/Async.cpp b/android/android-emu-base/android/base/threads/Async.cpp
 index c198344f..67d54847 100644
@@ -197,7 +197,7 @@ index b17d678f..dff8834c 100644
  }  // namespace base
  }  // namespace android
 diff --git a/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp b/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp
-index fe885149..e28535ff 100644
+index fe885149..9c01b86c 100644
 --- a/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp
 +++ b/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp
 @@ -16,6 +16,7 @@
@@ -282,16 +282,17 @@ index fe885149..e28535ff 100644
      bool isAdbVersionCurrent() const final {
          detectAdb();
          return mAdbVersionCurrent;
-@@ -343,17 +347,32 @@ struct AdbCommandQueueStatics {
+@@ -343,19 +347,38 @@ struct AdbCommandQueueStatics {
  
  static base::LazyInstance<AdbCommandQueueStatics> sStatics = LAZY_INSTANCE_INIT;
  
 +// The queue must not go on with an interface that is gone (only tests let go of
-+// theirs).
++// theirs), and the next one starts with an empty queue.
 +AdbInterfaceImpl::~AdbInterfaceImpl() {
 +    AutoLock lock(sStatics->adbLock);
 +    if (sStatics->adbInterface == this) {
 +        sStatics->adbInterface = nullptr;
++        sStatics->commandQueue = {};
 +    }
 +}
 +
@@ -316,15 +317,23 @@ index fe885149..e28535ff 100644
 +// discard it and move on.
  static void adbResultHandler(const OptionalAdbCommandResult& result) {
      AutoLock lock(sStatics->adbLock);
++    if (sStatics->commandQueue.empty()) {
++        return;  // Its interface is gone.
++    }
      if (--(sStatics->retryCountdown) <= 0 ||
-@@ -372,8 +391,17 @@ static void adbResultHandler(const OptionalAdbCommandResult& result) {
+         (result && (result->exit_code == 0))) {
+         // Either this command was successful or we are
+@@ -372,8 +395,20 @@ static void adbResultHandler(const OptionalAdbCommandResult& result) {
              return;
          }
          sStatics->retryCountdown = SUBSEQUENT_ADB_RETRY_LIMIT;
-+    } else if (base::async([] {
++    } else if (base::async([adb = sStatics->adbInterface] {
 +                   base::Thread::sleepMs(ADB_RETRY_PAUSE_MS);
 +                   AutoLock lock(sStatics->adbLock);
-+                   adbSendQueuedCommand();
++                   if (sStatics->adbInterface == adb &&
++                       !sStatics->commandQueue.empty()) {
++                       adbSendQueuedCommand();
++                   }
 +               })) {
 +        return;
      }
@@ -336,7 +345,7 @@ index fe885149..e28535ff 100644
      sStatics->adbInterface->runAdbCommand(sStatics->commandQueue.front().first,
                                            adbResultHandler, 5000);
  }
-@@ -680,33 +708,35 @@ AdbThroughExe::AdbThroughExe(Looper* looper,
+@@ -680,33 +715,35 @@ AdbThroughExe::AdbThroughExe(Looper* looper,
      mCommand.insert(mCommand.end(), command.begin(), command.end());
  }
  
@@ -392,7 +401,7 @@ index fe885149..e28535ff 100644
  
  void AdbThroughExe::taskFunction(OptionalAdbCommandResult* result) {
 diff --git a/android/emu/adb/interface/test/android/emulation/control/adb/AdbInterface_unittest.cpp b/android/emu/adb/interface/test/android/emulation/control/adb/AdbInterface_unittest.cpp
-index bdf19734..293b115c 100644
+index bdf19734..15849731 100644
 --- a/android/emu/adb/interface/test/android/emulation/control/adb/AdbInterface_unittest.cpp
 +++ b/android/emu/adb/interface/test/android/emulation/control/adb/AdbInterface_unittest.cpp
 @@ -25,7 +25,10 @@
@@ -423,7 +432,7 @@ index bdf19734..293b115c 100644
  
  private:
      bool mSuccess;
-@@ -366,6 +373,93 @@ TEST_F(AdbInterfaceTest, detectsWhenCustomPathIsTakenAway) {
+@@ -366,6 +373,129 @@ TEST_F(AdbInterfaceTest, detectsWhenCustomPathIsTakenAway) {
      EXPECT_TRUE(adb->isAdbVersionCurrent());
  }
  
@@ -512,6 +521,42 @@ index bdf19734..293b115c 100644
 +    EXPECT_EQ(2, system.mRuns);
 +    EXPECT_GE(std::chrono::steady_clock::now() - start,
 +              std::chrono::milliseconds(900));
++}
++
++TEST_F(AdbInterfaceTest, forgetsTheQueueWithTheInterface) {
++    AdbTestSystem system;
++    system.mFailures = 100;
++    const auto build = [this] {
++        return AdbInterface::Builder()
++                .setLooper(mLooper)
++                .setAdbLocator(new StaticAdbLocator({{"adb", 40}}))
++                .setAdbDaemon(new FakeAdbDaemon())
++                .build();
++    };
++    auto adb = build();
++    adb->enqueueCommand({"shell", "true"}, nullptr);
++    for (int i = 0; i < 200 && system.mRuns == 0; ++i) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(5));
++    }
++    EXPECT_EQ(1, system.mRuns);
++    // While the retry waits for its pause to end.
++    std::this_thread::sleep_for(std::chrono::milliseconds(300));
++    adb.reset();
++    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
++    EXPECT_EQ(1, system.mRuns);
++
++    system.mFailures = 0;
++    adb = build();
++    std::promise<bool> ended;
++    adb->enqueueCommand(
++            {"shell", "true"},
++            [&](const android::emulation::OptionalAdbCommandResult& result) {
++                ended.set_value(result && result->exit_code == 0);
++            });
++    auto done = ended.get_future();
++    ASSERT_EQ(std::future_status::ready, done.wait_for(std::chrono::seconds(5)));
++    EXPECT_TRUE(done.get());
++    EXPECT_EQ(2, system.mRuns);
 +}
 +
  TEST_F(AdbInterfaceTest, useSerialNumberFromAgent) {

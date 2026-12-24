@@ -155,7 +155,7 @@ index b5cd0926..0bdc0bde 100644
  
      void show() override;
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
-index 9c6b9f35..a27dea6c 100644
+index 9c6b9f35..0fd0ca74 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
 @@ -239,6 +239,26 @@ bool ToolWindow::inWindowNav() {
@@ -190,7 +190,7 @@ index 9c6b9f35..a27dea6c 100644
                  mVirtualSceneControlWindow.get().get());
      });
 +
-+    if (extendedWindowOnDemand()) {
++    if (extendedWindowOnDemand() && mEmulatorWindow->hasDisplayObserver()) {
 +        // Said when the window started, before anybody could hear it.
 +        emit haveClipboardSharingKnown(mClipboardSupported);
 +    }
