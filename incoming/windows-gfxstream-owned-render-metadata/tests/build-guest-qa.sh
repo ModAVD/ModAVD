@@ -34,6 +34,21 @@ case "$(get_build_var TARGET_BUILD_VARIANT)" in userdebug|eng) ;; *) exit 2;; es
 test "$(get_build_var TARGET_ARCH)" = x86_64
 test "$(get_build_var PLATFORM_SDK_VERSION)" = 37
 product="$(get_build_var TARGET_PRODUCT)"
+# The reduced Android17 source set includes frameworks/native libraries but
+# not the private owner metadata needed by its unrelated serial service.
+# Soong validates default_team globally before reaching the requested HAL.
+# Exclude only this exact non-HAL module in our temporary product; restore
+# the original Blueprint on exit. Do not fabricate teams or change HAL deps.
+if [[ "$product" == modavd_guest_vulkan_qa && -f frameworks/native/services/serialservice/Android.bp ]] &&
+   ! grep -Fq 'name: "trendy_team_webapps_cros_android"' build/make/teams/Android.bp; then
+    omitted="$root/frameworks/native/services/serialservice/Android.bp"
+    test "$(sha256sum "$omitted" | cut -d' ' -f1)" = "9f1f577d4c747e85e765d43c72ff8bfa25ec6d21c951e6d19e3d62b4ca583f30"
+    excluded="$root/out/modavd-guest-excluded/serialservice.Android.bp"
+    mkdir -p "$(dirname "$excluded")"
+    test ! -e "$excluded"
+    mv "$omitted" "$excluded"
+    trap 'mv "$excluded" "$omitted"' EXIT
+fi
 product_out="$(get_build_var PRODUCT_OUT)"
 hal="$product_out/vendor/lib64/hw/vulkan.ranchu.so"
 m -j2 --skip-ninja "$hal"
