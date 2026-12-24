@@ -1,0 +1,187 @@
+From 78721870d4bc173df943f0e1b8d412007443b8c2 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 21:29:17 +0900
+Subject: [PATCH] windows-goldfish: enable verified compositor ports for
+ matching product images
+
+---
+ emulator/launcher/launch_qemu/BUILD.bazel    |   2 +
+ emulator/launcher/launch_qemu/launch_qemu.cc | 123 ++++++++++++++++++-
+ 2 files changed, 120 insertions(+), 5 deletions(-)
+
+diff --git a/emulator/launcher/launch_qemu/BUILD.bazel b/emulator/launcher/launch_qemu/BUILD.bazel
+index 3be9b05..4a03b7c 100644
+--- a/emulator/launcher/launch_qemu/BUILD.bazel
++++ b/emulator/launcher/launch_qemu/BUILD.bazel
+@@ -810,5 +810,7 @@ cc_library(
+         "@abseil-cpp//absl/status:statusor",
+         "@abseil-cpp//absl/strings",
+         "@abseil-cpp//absl/strings:str_format",
++        "@boringssl//:crypto",
++        "@protobuf",
+     ],
+ )
+diff --git a/emulator/launcher/launch_qemu/launch_qemu.cc b/emulator/launcher/launch_qemu/launch_qemu.cc
+index c3e1b3d..fdd2c9f 100644
+--- a/emulator/launcher/launch_qemu/launch_qemu.cc
++++ b/emulator/launcher/launch_qemu/launch_qemu.cc
+@@ -15,6 +15,12 @@
+ #include "launch_qemu.h"
+ 
+ #include <algorithm>
++#include <array>
++#include <filesystem>
++#include <fstream>
++#include <openssl/sha.h>
++#include <google/protobuf/struct.pb.h>
++#include <google/protobuf/util/json_util.h>
+ #include <cctype>
+ #include <initializer_list>
+ #include <iterator>
+@@ -67,6 +73,103 @@ namespace {
+ // nfc, modem), so capping max_ports at 8 reduces virtqueue allocation to 18.
+ constexpr int kVirtioSerialMaxPorts = 8;
+ 
++#if defined(_WIN32)
++using MarkerObject=google::protobuf::Struct;
++using MarkerValue=google::protobuf::Value;
++
++const MarkerValue* MarkerField(const MarkerObject& object, const char* key) {
++    const auto& fields=object.fields();
++    auto it=fields.find(key);
++    return it==fields.end()?nullptr:&it->second;
++}
++
++bool MarkerHashMatches(const MarkerObject& object,const char* key,
++                       const std::filesystem::path& file,bool allowAbsent=false) {
++    const auto* value=MarkerField(object,key);
++    if (!value || value->kind_case()!=MarkerValue::kStringValue) return false;
++    const auto& expected=value->string_value();
++    if (file.empty()) return allowAbsent && expected=="absent";
++    if (expected.size()!=SHA256_DIGEST_LENGTH*2) return false;
++    std::ifstream in(file,std::ios::binary);
++    if (!in) return false;
++    SHA256_CTX ctx;
++    if (!SHA256_Init(&ctx)) return false;
++    std::array<char,64*1024> chunk{};
++    while (in) {
++        in.read(chunk.data(),chunk.size());
++        if (in.gcount()>0 && !SHA256_Update(&ctx,chunk.data(),static_cast<size_t>(in.gcount())))
++            return false;
++    }
++    if (!in.eof() || in.bad()) return false;
++    std::array<unsigned char,SHA256_DIGEST_LENGTH> digest{};
++    if (!SHA256_Final(digest.data(),&ctx)) return false;
++    constexpr char hex[]="0123456789abcdef";
++    for (size_t i=0;i<digest.size();++i) {
++        if (expected[2*i]!=hex[digest[i]>>4] || expected[2*i+1]!=hex[digest[i]&15])
++            return false;
++    }
++    return true;
++}
++
++// These devices grant an authenticated guest compositor endpoint. Stock
++// Android's /dev/vport* mode/policy does not isolate those endpoints. Accept
++// only a companion image explicitly bound to the trusted *engine release*
++// marker, never a guest property, AVD-provided capability or arbitrary flag.
++// Release packaging may add present_mpr2 only after producing the complete
++// companion and matching engine binaries; ordinary marker has no such field.
++bool HasTrustedPresentBroker(const EmulatorConfig& config) {
++    const auto& opts=config.opts();
++    const auto& avd=config.avd();
++    // No overrides that can disable SELinux/verified boot or insert another
++    // device; no launch-time or runtime snapshot can restore an older policy.
++    if (avd.Arch()!=Avd::CpuArchitecture::kX86 || avd.ApiLevel()!=37 ||
++        opts.writable_system || opts.selinux || opts.append || opts.append_userspace_opt ||
++        opts.qemu || opts.qemu_telnet || !opts.no_snapshot ||
++        !UseVirtioGpu(avd.ApiLevel(),config.feature_flags().IsEnabled(
++            android_studio::EmulatorFeatureFlagState::MINIGBM))) return false;
++    const auto& paths=config.emulator_paths();
++    std::ifstream markerFile(paths.launcher_directory/"modavd-engine.json",std::ios::binary);
++    if (!markerFile) return false;
++    // Release marker is tiny; a malformed/oversized file is ordinary fallback.
++    std::array<char,65537> bytes{};
++    markerFile.read(bytes.data(),bytes.size());
++    const auto size=markerFile.gcount();
++    if (size<=0 || size>=static_cast<std::streamsize>(bytes.size()) ||
++        !markerFile.eof() || markerFile.bad()) return false;
++    MarkerObject marker;
++    if (!google::protobuf::util::JsonStringToMessage(
++            std::string(bytes.data(),static_cast<size_t>(size)),&marker).ok()) return false;
++    const auto* base=MarkerField(marker,"base_commit");
++    const auto* companion=MarkerField(marker,"present_mpr2");
++    const auto* hashes=MarkerField(marker,"sha256");
++    if (!base || base->kind_case()!=MarkerValue::kStringValue ||
++        base->string_value()!="e5796de409e8e612fa969f313ceabb4a9ea61d93" ||
++        !companion || companion->kind_case()!=MarkerValue::kStructValue ||
++        !hashes || hashes->kind_case()!=MarkerValue::kStructValue) return false;
++    const auto& manifest=companion->struct_value();
++    const auto* version=MarkerField(manifest,"version");
++    if (!version || version->kind_case()!=MarkerValue::kNumberValue ||
++        version->number_value()!=2) return false;
++    const auto& engineHashes=hashes->struct_value();
++    const auto& images=avd.GetSystemImagePaths();
++    // Actual selected paths, not paths supplied through the manifest. The
++    // normal drive builder attaches system/vendor read-only for this session.
++    return MarkerHashMatches(engineHashes,"emulator.exe",paths.launcher_binary) &&
++        MarkerHashMatches(engineHashes,"bin/qemu-system-x86_64.exe",paths.qemu_system_x86_binary) &&
++        MarkerHashMatches(engineHashes,"lib64/libgfxstream_backend.dll",
++                          paths.lib64_directory/"libgfxstream_backend.dll") &&
++        MarkerHashMatches(manifest,"kernel_image_sha256",images.kernel_image) &&
++        MarkerHashMatches(manifest,"ramdisk_image_sha256",images.ramdisk_image) &&
++        MarkerHashMatches(manifest,"verified_boot_params_sha256",images.verified_boot_params) &&
++        MarkerHashMatches(manifest,"kernel_cmdline_sha256",images.kernel_cmdline,true) &&
++        MarkerHashMatches(manifest,"system_image_sha256",images.system_image) &&
++        MarkerHashMatches(manifest,"vendor_image_sha256",images.vendor_image);
++}
++#else
++bool HasTrustedPresentBroker(const EmulatorConfig&) { return false; }
++#endif
++
++
+ // Disables virtio ioeventfd on accelerators that lack kernel-level ioeventfd
+ // support (e.g., Windows WHPX/AEHD, macOS HVF, TCG). Without kernel ioeventfd,
+ // every guest virtqueue kick already causes a VM-exit and acquires the BQL in
+@@ -115,6 +218,7 @@ absl::Status LaunchQemu::addDevices() {
+     // Checked before adding any device, since devices can change the AVD: e.g. the drives create a
+     // new userdata qcow2 overlay when it is missing or invalid.
+     const bool factory_boot = IsUserdataNew(a);
++    const bool present_broker = HasTrustedPresentBroker(config_);
+ 
+     addDevice<EnvPassthroughDevice>();
+     addDevice<ShareVidDevice>(o.share_vid != 0);
+@@ -149,13 +253,13 @@ absl::Status LaunchQemu::addDevices() {
+         "virtio-rng-pci",
+     });
+ 
+-    // This is needed for virtconsole (logcat, bt, uwb).
+-    // Cap max_ports at kVirtioSerialMaxPorts (8) on virtio-serial-pci: it
+-    // defaults to max_ports=31 ((31 + 1) * 2 = 64 virtqueues), whereas at most
+-    // 6 ports are attached.
++    // Keep the existing controller and eight ports for ordinary images,
++    // retaining their topology and virtqueue allocation. The authenticated
++    // compositor channels require the sole controller, explicit IDs 28/29.
+     addDevice<ParameterList>(std::initializer_list<std::string>{
+         "-device",
+-        absl::StrCat("virtio-serial-pci,max_ports=", kVirtioSerialMaxPorts),
++        present_broker ? "virtio-serial-pci,id=modavd_present_serial,max_ports=30" :
++            absl::StrCat("virtio-serial-pci,max_ports=", kVirtioSerialMaxPorts),
+     });
+ 
+     // virtio logcat consoles, note that order matters here!
+@@ -317,6 +421,15 @@ absl::Status LaunchQemu::addDevices() {
+         addDevice<GrpcDevice>(netsim_cellular);
+     }
+ 
++    if (present_broker) {
++        // The at-most-six ordinary ports were realized first. No raw QEMU
++        // passthrough is allowed in this authenticated topology.
++        addDevice<ParameterList>(std::initializer_list<std::string>{
++            "-device", "modavd-present-port,bus=modavd_present_serial.0,nr=28,name=modavd.present.sf",
++            "-device", "modavd-present-port,bus=modavd_present_serial.0,nr=29,name=modavd.present.hwc",
++        });
++    }
++
+     // This should always be the last device, as it will finalize android emulator initialization.
+     addDevice<ParameterList>(std::initializer_list<std::string>{"-device", "avdend"});
+ 

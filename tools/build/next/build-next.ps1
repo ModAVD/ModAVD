@@ -350,6 +350,87 @@ function Assert-MarkerRelativePath([string]$Path) {
     }
 }
 
+# The full companion product build (not the HAL or module-only artifact) stages
+# this fixed bundle and a verified image receipt into the release assembly.
+# Never synthesize the capability from user input or an Android build property.
+function Get-VerifiedMpr2Companion([IO.Compression.ZipArchive]$Zip, [string]$Prefix) {
+    $bundle = "${Prefix}present-mpr2/"
+    $receipts = @(Find-ZipEntry $Zip "${bundle}verified-companion.json")
+    $hostReceipts = @(Find-ZipEntry $Zip "${bundle}verified-host-mpr2.json")
+    if ($receipts.Count -eq 0 -or $hostReceipts.Count -eq 0) { return $null }
+    if ($hostReceipts.Count -ne 1 -or $hostReceipts[0].Length -gt 65536) {
+        throw 'Invalid compiled MPR2 host verification receipt.'
+    }
+    try { $hostProof = Get-ZipEntryText $hostReceipts[0] | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw "Invalid compiled MPR2 host verification receipt: $_" }
+    if ($hostProof.schema -cne 'modavd-present-mpr2-host-v1' -or
+        $hostProof.build_result -cne 'verified-host-build' -or
+        $hostProof.qemu_device -cne 'modavd-present-port' -or
+        $hostProof.rc_opcode -ne 10074 -or $hostProof.backend_protocol -ne 2 -or
+        -not $hostProof.PSObject.Properties['sha256']) {
+        throw 'MPR2 host receipt must attest the actual compiled device and backend protocol.'
+    }
+    foreach ($name in 'bin/qemu-system-x86_64.exe', 'lib64/libgfxstream_backend.dll') {
+        $entries = @(Find-ZipEntry $Zip "${Prefix}$name")
+        $record = $hostProof.sha256.PSObject.Properties[$name]
+        if ($entries.Count -ne 1 -or -not $record -or
+            "$($record.Value)" -cnotmatch '^[0-9a-f]{64}$' -or
+            (Get-ZipEntrySha256 $entries[0]) -cne "$($record.Value)") {
+            throw "MPR2 verified host binary mismatch: $name."
+        }
+    }
+    if ($receipts.Count -ne 1 -or $receipts[0].Length -gt 65536) {
+        throw 'Invalid MPR2 companion verification receipt.'
+    }
+    try { $receipt = Get-ZipEntryText $receipts[0] | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw "Invalid MPR2 companion verification receipt: $_" }
+    if ($receipt.schema -cne 'modavd-present-mpr2-image-v1' -or
+        $receipt.product -cne 'sdk_phone64_x86_64-cp2a-userdebug' -or
+        $receipt.build_result -cne 'verified-full-images' -or
+        $receipt.source_pins.frameworks_native -cne 'ae266dcb706d083868578cfedce381ef44488a07' -or
+        $receipt.source_pins.goldfish -cne '296e55aa0244e8929e393e00e34471fef2a5d662' -or
+        $receipt.source_pins.gfxstream -cne 'b46f0d4b4545def09bdf30651d4bf848b2ba0c34' -or
+        $receipt.source_pins.mesa -cne '875160ed32cc5bc32777fa04870a0a57ed38c987' -or
+        $receipt.source_pins.system_sepolicy -cne 'e066568e98d86db31a9346d30977f3632fa7073c' -or
+        -not $receipt.PSObject.Properties['sha256']) {
+        throw 'MPR2 requires the actual verified full companion product image receipt.'
+    }
+    $required = [ordered]@{
+        kernel_image_sha256 = 'kernel-ranchu'
+        ramdisk_image_sha256 = 'ramdisk.img'
+        verified_boot_params_sha256 = 'VerifiedBootParams.textproto'
+        system_image_sha256 = 'system.img'
+        vendor_image_sha256 = 'vendor.img'
+    }
+    $result = [ordered]@{ version = 2 }
+    foreach ($key in $required.Keys) {
+        $name = $required[$key]
+        $entries = @(Find-ZipEntry $Zip "${bundle}$name")
+        $record = $receipt.sha256.PSObject.Properties[$name]
+        if ($entries.Count -ne 1 -or $entries[0].Length -le 0 -or
+            -not $record -or "$($record.Value)" -cnotmatch '^[0-9a-f]{64}$') {
+            throw "MPR2 companion full-image artifact is missing: $name."
+        }
+        $actual = Get-ZipEntrySha256 $entries[0]
+        if ($actual -cne "$($record.Value)") { throw "MPR2 companion hash mismatch: $name." }
+        $result[$key] = $actual
+    }
+    $kernelCmdline = @(Find-ZipEntry $Zip "${bundle}kernel_cmdline.txt")
+    $record = $receipt.sha256.PSObject.Properties['kernel_cmdline.txt']
+    if ($kernelCmdline.Count -eq 0 -and -not $record) {
+        $result.kernel_cmdline_sha256 = 'absent'
+    } else {
+        if ($kernelCmdline.Count -ne 1 -or -not $record -or
+            "$($record.Value)" -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'Invalid MPR2 kernel_cmdline receipt.'
+        }
+        $actual = Get-ZipEntrySha256 $kernelCmdline[0]
+        if ($actual -cne "$($record.Value)") { throw 'MPR2 kernel_cmdline hash mismatch.' }
+        $result.kernel_cmdline_sha256 = $actual
+    }
+    return $result
+}
+
 # 在 emulator.exe 所在目录写自编标记文件 modavd-engine.json：版本、goldfish 上游基线，
 # 以及 emulator.exe 和 bin/qemu-system-x86_64.exe（相对标记文件所在目录）的 SHA-256。
 function Add-EngineMarker {
@@ -376,12 +457,19 @@ function Add-EngineMarker {
         }
 
         $files = [ordered]@{ 'emulator.exe' = $emulators[0]; 'bin/qemu-system-x86_64.exe' = $qemu[0] }
+        $companion = Get-VerifiedMpr2Companion $zip $prefix
+        if ($null -ne $companion) {
+            $backend = @(Find-ZipEntry $zip "${prefix}lib64/libgfxstream_backend.dll")
+            if ($backend.Count -ne 1) { throw 'MPR2 requires the matching bundled Gfxstream backend.' }
+            $files['lib64/libgfxstream_backend.dll'] = $backend[0]
+        }
         $hashes = [ordered]@{}
         foreach ($name in $files.Keys) {
             Assert-MarkerRelativePath $name
             $hashes[$name] = Get-ZipEntrySha256 $files[$name]
         }
         $marker = [ordered]@{ version = $Version; base_commit = $BaseCommit; sha256 = $hashes }
+        if ($null -ne $companion) { $marker.present_mpr2 = $companion }
         $markerPath = "${prefix}modavd-engine.json"
         foreach ($old in (Find-ZipEntry $zip $markerPath)) { $old.Delete() }
         $entry = $zip.CreateEntry($markerPath)
@@ -443,6 +531,24 @@ function Assert-EngineMarker {
             }
             $actual = Get-ZipEntrySha256 $entries[0]
             if ($actual -cne "$($hash.Value)") { throw "SHA-256 mismatch for $($hash.Name): marker $($hash.Value), ZIP $actual" }
+        }
+        $companion = Get-VerifiedMpr2Companion $zip $prefix
+        $presentMarker = $marker.PSObject.Properties['present_mpr2']
+        if (($null -eq $companion) -ne ($null -eq $presentMarker)) {
+            throw 'MPR2 release marker and verified full-image bundle do not agree.'
+        }
+        if ($null -ne $companion) {
+            if (-not $seen.Contains('lib64/libgfxstream_backend.dll')) {
+                throw 'MPR2 release marker is missing the matching backend hash.'
+            }
+            $actualProperties = @($presentMarker.Value.PSObject.Properties)
+            if ($actualProperties.Count -ne $companion.Count) { throw 'Invalid MPR2 release marker fields.' }
+            foreach ($key in $companion.Keys) {
+                $value = $presentMarker.Value.PSObject.Properties[$key]
+                if (-not $value -or "$($value.Value)" -cne "$($companion[$key])") {
+                    throw "MPR2 release marker mismatch: $key."
+                }
+            }
         }
     } finally {
         $zip.Dispose()

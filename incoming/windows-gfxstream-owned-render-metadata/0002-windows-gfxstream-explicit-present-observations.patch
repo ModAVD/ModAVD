@@ -1,0 +1,1093 @@
+From f1080972c696351b8dfba39a7600f7d6647463ae Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 21:05:11 +0900
+Subject: [PATCH] Windows Next: bind actual render release and display
+ observations
+
+---
+ codegen/renderControl/renderControl.in        |   2 +
+ guest/renderControl_enc/renderControl.in      |   2 +
+ host/BUILD.bazel                              |   3 +
+ .../host/explicit_render_present_observer.h   |  48 +++
+ .../include/gfxstream/host/global_state.h     |   2 +
+ host/explicit_render_present_broker.h         | 291 ++++++++++++++++++
+ host/explicit_render_present_service.h        |  18 ++
+ host/explicit_render_present_wire.h           |  74 +++++
+ host/frame_buffer.cpp                         | 201 ++++++++++++
+ host/frame_buffer.h                           |   7 +
+ .../gfxstream/virtio-gpu-gfxstream-renderer.h |   6 +
+ host/renderControl_dec/renderControl_dec.cpp  |  18 ++
+ .../renderControl_dec/renderControl_opcodes.h |   3 +-
+ .../renderControl_server_context.cpp          |   1 +
+ .../renderControl_server_context.h            |   1 +
+ .../renderControl_server_proc.h               |   1 +
+ host/render_control.cpp                       |  16 +
+ host/render_thread_info.h                     |   7 +
+ host/virtgpu_gfxstream_protocol.h             |   1 +
+ host/virtio_gpu_frontend.cpp                  |   2 +
+ host/virtio_gpu_gfxstream_renderer.cpp        |  16 +
+ host/vulkan/vk_decoder_global_state.cpp       |  16 +-
+ 22 files changed, 734 insertions(+), 2 deletions(-)
+ create mode 100644 host/common/include/gfxstream/host/explicit_render_present_observer.h
+ create mode 100644 host/explicit_render_present_broker.h
+ create mode 100644 host/explicit_render_present_service.h
+ create mode 100644 host/explicit_render_present_wire.h
+
+diff --git a/codegen/renderControl/renderControl.in b/codegen/renderControl/renderControl.in
+index 61dbf0f..7ca7bd5 100644
+--- a/codegen/renderControl/renderControl.in
++++ b/codegen/renderControl/renderControl.in
+@@ -72,3 +72,5 @@ GL_ENTRY(int, rcGetDisplayColorTransform, uint32_t displayId, mat4x4_ptr outColo
+ GL_ENTRY(int, rcSetDisplayColorTransform, uint32_t displayId, const mat4x4_ptr colorTransformMatrix);
+ GL_ENTRY(int, rcSetDisplayPowerMode, uint32_t displayId, uint32_t mode);
+ GL_ENTRY(int, rcGetDisplayPowerMode, uint32_t displayId, uint32_t* mode);
++
++GL_ENTRY(void, rcModavdBindPresentMpr2, uint64_t serial, uint64_t nonceLo, uint64_t nonceHi);
+diff --git a/guest/renderControl_enc/renderControl.in b/guest/renderControl_enc/renderControl.in
+index 8be1886..be449da 100644
+--- a/guest/renderControl_enc/renderControl.in
++++ b/guest/renderControl_enc/renderControl.in
+@@ -35,3 +35,5 @@ GL_ENTRY(EGLint, rcClientWaitSyncKHR, uint64_t sync, EGLint flags, uint64_t time
+ GL_ENTRY(void, rcFlushWindowColorBufferAsync, uint32_t windowSurface)
+ GL_ENTRY(uint32_t, rcCreateClientImagePuid, uint32_t context, EGLenum target, GLuint buffer, uint64_t puid)
+ GL_ENTRY(int, rcDestroyClientImagePuid, uint32_t image, uint64_t puid)
++
++GL_ENTRY(void, rcModavdBindPresentMpr2, uint64_t serial, uint64_t nonceLo, uint64_t nonceHi);
+diff --git a/host/BUILD.bazel b/host/BUILD.bazel
+index 3d5fa04..24d052e 100644
+--- a/host/BUILD.bazel
++++ b/host/BUILD.bazel
+@@ -94,6 +94,9 @@ cc_library(
+     hdrs = [
+         "color_buffer.h",
+         "frame_buffer.h",
++        "explicit_render_present_wire.h",
++        "explicit_render_present_broker.h",
++        "explicit_render_present_service.h",
+         "read_buffer.h",
+         "render_channel_impl.h",
+         "render_control.h",
+diff --git a/host/common/include/gfxstream/host/explicit_render_present_observer.h b/host/common/include/gfxstream/host/explicit_render_present_observer.h
+new file mode 100644
+index 0000000..a9985b9
+--- /dev/null
++++ b/host/common/include/gfxstream/host/explicit_render_present_observer.h
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <cstdint>
++#include <functional>
++#include <memory>
++
++#include "gfxstream/host/color_buffer_interface.h"
++
++namespace gfxstream::host {
++class ProcessResources;
++struct ProductionFrameLease;
++// In-process observations from the actual decoder/FrameBuffer. These values
++// are NOT a guest ABI and must never be serialized as native addresses.
++struct ExplicitReleaseObservation {
++    uint64_t boxedDevice = 0, boxedQueue = 0, boxedImage = 0;
++    IColorBufferRef source;
++};
++struct ExplicitComposeObservation {
++    // Registry-owned connection identity. A guest PUID alone is NOT auth.
++    std::shared_ptr<const void> connection;
++    IColorBufferRef source, target;
++    uint32_t display = 0;
++    uint32_t width = 0, height = 0;
++};
++struct ExplicitPostObservation {
++    IColorBufferRef target;
++    uint32_t display = 0;
++};
++// Installed only by the authenticated instance controller, not by a guest
++// command, an environment variable, or an ordinary graphics connection.
++// Callback implementations must only record bounded state: no renderer calls,
++// GPU waits, or IPC blocking while a graphics ownership lock is held.
++class ExplicitRenderPresentObserver {
++public:
++    virtual ~ExplicitRenderPresentObserver() = default;
++    // Trusted decoder-side authorization only after real same-context typed
++    // objects, explicit renderer opt-in and normal selected host provider.
++    virtual bool authorizeExplicitRenderer(std::shared_ptr<const ProcessResources>,uint64_t,uint64_t,
++                                           uint32_t) noexcept { return false; }
++    virtual bool acceptsRenderer(const ProcessResources*,uint64_t) noexcept { return false; }
++    virtual bool registerExplicitRendererInput(const ProcessResources*,uint64_t,uint64_t,uint64_t,
++        uint64_t,uint64_t,std::shared_ptr<const ProductionFrameLease>,std::function<void()>) noexcept { return false; }
++
++    virtual void released(const ExplicitReleaseObservation&) noexcept = 0;
++    virtual void composed(const ExplicitComposeObservation&) noexcept = 0;
++    virtual void posted(const ExplicitPostObservation&) noexcept = 0;
++};
++}  // namespace gfxstream::host
+diff --git a/host/common/include/gfxstream/host/global_state.h b/host/common/include/gfxstream/host/global_state.h
+index 12ca136..5881d38 100644
+--- a/host/common/include/gfxstream/host/global_state.h
++++ b/host/common/include/gfxstream/host/global_state.h
+@@ -19,6 +19,7 @@
+ 
+ #include "gfxstream/CancelableFuture.h"
+ #include "gfxstream/host/color_buffer_interface.h"
++#include "gfxstream/host/explicit_render_present_observer.h"
+ #include "gfxstream/host/process_resources.h"
+ #include "gfxstream/synchronization/Lock.h"
+ 
+@@ -30,6 +31,7 @@ class GlobalState {
+     virtual ~GlobalState() = default;
+ 
+     virtual IColorBufferRef findColorBuffer(uint32_t colorBufferHandle) = 0;
++    virtual std::shared_ptr<ExplicitRenderPresentObserver> explicitRenderPresentObserver() const { return {}; }
+     virtual void openColorBufferByWindow(uint32_t colorBufferHandle) = 0;
+     virtual bool closeColorBufferByWindow(uint32_t colorBufferHandle) = 0;
+     virtual uint32_t genHandleLocked() = 0;
+diff --git a/host/explicit_render_present_broker.h b/host/explicit_render_present_broker.h
+new file mode 100644
+index 0000000..cfa9f9a
+--- /dev/null
++++ b/host/explicit_render_present_broker.h
+@@ -0,0 +1,291 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "gfxstream/host/explicit_render_present_observer.h"
++#include "explicit_render_present_wire.h"
++#include <array>
++#include <chrono>
++#include <functional>
++#include <mutex>
++#include <optional>
++
++namespace gfxstream::host::present_input {
++// Registry-owned typed renderer submission. The backend must construct this
++// only after independent device/queue/object/allocation/fence validation.
++// pin retains the submitted resources until consumer retirement; it is not
++// a token decoded from guest-visible bytes.
++struct RendererPresentLease {
++    uint64_t device=0,queue=0,image=0;
++    uint64_t epoch=0,frame=0;
++    std::shared_ptr<const ProductionFrameLease> pin;
++    IColorBufferRef releasedSource;
++    bool invalid=false;
++    std::shared_ptr<const ProcessResources> owner;
++    std::function<void()> cancelUnpublished;
++    std::chrono::steady_clock::time_point received=std::chrono::steady_clock::now();
++};
++// Stable registry IDs generated by native instance broker, not raw Vulkan
++// handles, pointers, PUIDs or guest-supplied identity integers.
++struct ProducerBinding {
++    uint64_t instance=0,channel=0,device=0,generation=0,adapter=0,surface=0,surfaceGeneration=0;
++    uint32_t queueFamily=0;
++    bool valid()const noexcept{return instance&&channel&&device&&generation&&adapter&&surface&&surfaceGeneration&&queueFamily!=UINT32_MAX;}
++};
++struct MatchedPresent {
++    RendererPresentLease renderer;
++    Packet surface;
++    IColorBufferRef source,target;
++    ProducerBinding producer;
++};
++// One instance-local arbiter, owned by authenticated host control plane.
++// It does not read guest process names, trust PUIDs, guess Vulkan attachment
++// roles or create authorization from a decoded packet. The two privileged
++// ports must already have been bound by the instance controller. A supplied
++// HWC query receives one-time host CSPRNG nonce. The immediately following
++// actual render-control bind consumes it and attaches the true host connection
++// identity; a guest identifier alone is NEVER sufficient.
++class PresentBroker final : public ExplicitRenderPresentObserver {
++public:
++    explicit PresentBroker(uint64_t instance=0):mInstance(instance) {}
++    PresentBroker(const PresentBroker&)=delete;
++    PresentBroker& operator=(const PresentBroker&)=delete;
++
++    // Host-validated real renderer owner and boxed device generation. This
++    // method is not accessible to decoded app commands; the trusted control
++    // plane/exporter validates explicit opt-in, ownership and user settings.
++    bool authorizeExplicitRenderer(std::shared_ptr<const ProcessResources> owner,uint64_t device,
++                                   uint64_t adapter,uint32_t queueFamily) noexcept override {
++        if(!mInstance||!owner||!device||!adapter||queueFamily==UINT32_MAX)return false;
++        std::lock_guard<std::mutex> lock(mMutex);
++        for(auto& a:mAuthorized)if(a.owner.get()==owner.get()&&a.device==device)
++            return a.binding.adapter==adapter&&a.binding.queueFamily==queueFamily;
++        if(mNextId>UINT64_MAX-4)return false;
++        for(auto& a:mAuthorized)if(!a.owner){
++            a.owner=std::move(owner);a.device=device;
++            a.binding.instance=mInstance;a.binding.channel=mNextId++;a.binding.device=mNextId++;
++            a.binding.generation=mNextId++;a.binding.adapter=adapter;a.binding.queueFamily=queueFamily;
++            return true;
++        }
++        return false;
++    }
++    bool acceptsRenderer(const ProcessResources* owner,uint64_t device) noexcept override {
++        std::lock_guard<std::mutex> lock(mMutex);
++        return authorizedLocked(owner,device);
++    }
++    bool registerExplicitRendererInput(const ProcessResources* owner,uint64_t device,uint64_t queue,
++        uint64_t presentImage,uint64_t epoch,uint64_t frame,
++        std::shared_ptr<const ProductionFrameLease> pin,std::function<void()> cancelUnpublished) noexcept override {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if(!authorizedLocked(owner,device))return false;
++        auto* auth=authorizationLocked(owner,device);
++        if(!auth||!cancelUnpublished)return false;
++        RendererPresentLease lease{device,queue,presentImage,epoch,frame,std::move(pin),{},false,
++                                   auth->owner,std::move(cancelUnpublished)};
++        if(!lease.pin||!lease.device||!lease.queue||!lease.image||
++           !lease.epoch||!lease.frame||lease.releasedSource||lease.invalid)return false;
++        for(const auto& p:mPending)if(p && p->device==lease.device && p->image==lease.image)return false;
++        for(auto& p:mPending)if(!p){p=std::move(lease);return true;}
++        return false; // bounded backpressure; caller retires/rejects safely
++    }
++    void released(const ExplicitReleaseObservation& event) noexcept override {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if(!event.source)return;
++        // A new release of the same native allocation supersedes any older
++        // candidate, even if it is an ordinary renderer without metadata.
++        for(auto& p:mPending)if(p&&p->releasedSource==event.source){
++            p->invalid=true;invalidateIfSelected(p->pin);
++        }
++        for(auto& p:mPending)if(p&&p->device==event.boxedDevice&&p->queue==event.boxedQueue&&
++           p->image==event.boxedImage) {
++            if(p->releasedSource||p->invalid){p->invalid=true;invalidateIfSelected(p->pin);return;}
++            p->releasedSource=event.source;return;
++        }
++    }
++    // Caller passes the already-authorized SF/HWC port role, not a packet
++    // supplied role. ColorBuffer refs are independently resolved from the
++    // actual host registry under its normal ref/pin rules; never interpreted
++    // from raw integers. Only Query uses source/target refs.
++    std::optional<Packet> request(Port port,const Packet& packet,
++        const IColorBufferRef& source={},const IColorBufferRef& target={},
++        uint64_t hostNonceLo=0,uint64_t hostNonceHi=0) noexcept {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if(!validRequest(port,packet))return {};
++        const Op op=static_cast<Op>(packet.opcode);
++        if(op==Op::Hello){Packet ack=packet;ack.opcode=0x8000;return ack;}
++        if(op==Op::SfReserve){
++            // Completed/invalid old reservation cannot block a later
++            // ordinary frame. Its resource lease stays pinned separately
++            // until the registry's ordered cancel/retirement.
++            if(mActive&&(mActive->invalid || (mActive->sfCommit&&!mActive->queried)))mActive.reset();
++            if(mActive||packet.serial<=mLastSerial)return {};
++            mLastSerial=packet.serial;mActive.emplace();mActive->reserve=packet;
++            Packet ack=packet;ack.opcode=0x8001;return ack;
++        }
++        if(!mActive)return {};
++        auto& a=*mActive;
++        if(op==Op::Cancel){
++            if(packet.serial==a.reserve.serial) a.invalid=true;
++            return {};
++        }
++        if(a.invalid)return {};
++        if(op==Op::HwcQuery){
++            if(a.queried||!sameLayer(packet,a.reserve)||!source||!target||source==target||
++               !hostNonceLo||!hostNonceHi||
++               source->getHndl()!=packet.layerCb||target->getHndl()!=packet.targetCb||
++               source->getWidth()!=packet.width||source->getHeight()!=packet.height||
++               target->getWidth()!=packet.width||target->getHeight()!=packet.height)return {};
++            size_t selected=mPending.size();
++            for(size_t i=0;i<mPending.size();++i) {
++                const auto& p=mPending[i];
++                if(p&&!p->invalid&&p->releasedSource==source) {
++                    if(selected!=mPending.size()){a.invalid=true;return {};}
++                    selected=i;
++                }
++            }
++            if(selected==mPending.size()){a.invalid=true;return {};}
++            a.selected=selected;a.source=source;a.target=target;a.queried=true;
++            // V1 currently requires actual authenticated one-layer compose
++            // completion. Direct/client-only scanout is ordinary fallback.
++            a.nonceLo=hostNonceLo;a.nonceHi=hostNonceHi;
++            Packet ack=a.reserve;ack.layerCb=packet.layerCb;ack.targetCb=packet.targetCb;ack.opcode=0x8002;
++            a.query=ack;ack.nonceLo=hostNonceLo;ack.nonceHi=hostNonceHi;return ack;
++        }
++        if(op==Op::HwcCommit){
++            if(!a.queried||a.hwcCommit||!sameReserved(packet,a.query)||
++                packet.layerCb!=a.query.layerCb||packet.targetCb!=a.query.targetCb){a.invalid=true;return {};}
++            a.hwcCommit=true;return {};
++        }
++        if(op==Op::SfCommit){
++            if(a.sfCommit||!sameReserved(packet,a.reserve)){a.invalid=true;return {};}
++            // Guest SF sends this only after actual presentFence completion;
++            // it is trusted exclusively on a privileged authenticated port.
++            a.sfCommit=true;return {};
++        }
++        return {};
++    }
++    // Invoked only on actual rcBind from the render-control connection.
++    // CSPRNG token was supplied by the host privileged port adapter; the
++    // packet cannot create a token by claiming a PUID or connection ID.
++    bool bindHwcConnection(uint64_t serial,uint64_t lo,uint64_t hi,
++                           std::shared_ptr<const void> actualConnection) noexcept {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if(!mActive||!mActive->queried||mActive->invalid||!actualConnection)return false;
++        auto& a=*mActive;
++        if(a.boundConnection||!lo||!hi||serial!=a.reserve.serial||
++           lo!=a.nonceLo||hi!=a.nonceHi)return false;
++        a.boundConnection=std::move(actualConnection);a.nonceLo=a.nonceHi=0;return true;
++    }
++    void composed(const ExplicitComposeObservation& event) noexcept override {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if(!mActive||!mActive->queried||mActive->invalid)return;
++        auto& a=*mActive;
++        // The independently authenticated real HWC graphics connection must
++        // equal the actual host render-control connection; not guest PUID.
++        if(!event.connection||event.connection!=a.boundConnection||
++           a.source!=event.source||a.target!=event.target||event.display!=0||
++           event.width!=a.reserve.width||event.height!=a.reserve.height||
++           a.composed||a.posted){a.invalid=true;return;}
++        a.composed=true;
++    }
++    void posted(const ExplicitPostObservation& event) noexcept override {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if(!mActive||!mActive->queried||mActive->invalid)return;
++        auto& a=*mActive;
++        if(event.display!=0||!a.composed||a.target!=event.target||a.posted){a.invalid=true;return;}
++        a.posted=true;
++    }
++    // Exact match only after all independently observed events. This returns
++    // the actual held renderer lease, not a guessed screenshot association.
++    std::optional<MatchedPresent> takeMatched() noexcept {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if(!mActive)return {};
++        auto& a=*mActive;
++        if(a.invalid||!a.queried||!a.composed||!a.posted||!a.hwcCommit||!a.sfCommit||!mPending[a.selected]||mPending[a.selected]->invalid)return {};
++        auto& candidate=*mPending[a.selected];
++        auto* auth=authorizationLocked(candidate.owner.get(),candidate.device);
++        if(!auth){candidate.invalid=true;a.invalid=true;return {};}
++        if(!auth->binding.surface){
++            if(mNextId>UINT64_MAX-2){candidate.invalid=true;a.invalid=true;return {};}
++            auth->display=a.reserve.display;auth->layer=a.reserve.layer;
++            auth->binding.surface=mNextId++;auth->binding.surfaceGeneration=mNextId++;
++        }
++        // Do not silently rebind a renderer session to a different or
++        // recycled trusted display layer. A newly authorized producer/
++        // authenticated endpoint is required to start a new surface epoch.
++        if(auth->display!=a.reserve.display||auth->layer!=a.reserve.layer||
++           a.reserve.layerFrame<=auth->lastLayerFrame){candidate.invalid=true;a.invalid=true;return {};}
++        auth->lastLayerFrame=a.reserve.layerFrame;
++        MatchedPresent out{std::move(candidate),a.reserve,a.source,a.target,auth->binding};
++        mPending[a.selected].reset();mActive.reset();return out;
++    }
++    // On a missing/invalid/cancelled display, detach only the named lease
++    // for ordered GPU retirement by its registry. Do not drop its resource
++    // pin prematurely, and do not retain stale temporal history.
++    std::optional<RendererPresentLease> cancelRendererLease(uint64_t epoch,uint64_t frame) noexcept {
++        std::lock_guard<std::mutex> lock(mMutex);
++        for(size_t i=0;i<mPending.size();++i)if(mPending[i]&&
++            mPending[i]->epoch==epoch&&mPending[i]->frame==frame) {
++            auto out=std::move(mPending[i]);mPending[i].reset();
++            if(mActive&&mActive->queried&&mActive->selected==i)mActive.reset();
++            return out;
++        }
++        return {};
++    }
++    // Consumer-side pipe worker calls periodically. Returns only leases
++    // that remain in our pending registry, i.e. NEVER published or handed
++    // to a receiver. The exporter waits actual producer-ready before
++    // invoking safe unpublished cancellation; do not use this after IPC.
++    std::optional<RendererPresentLease> takeUnpublishedCancelled() noexcept {
++        std::lock_guard<std::mutex> lock(mMutex);
++        const auto now=std::chrono::steady_clock::now();
++        for(size_t i=0;i<mPending.size();++i)if(mPending[i]&&
++            (mPending[i]->invalid||now-mPending[i]->received>std::chrono::milliseconds(500))) {
++            auto out=std::move(mPending[i]);mPending[i].reset();
++            if(mActive&&mActive->queried&&mActive->selected==i)mActive.reset();
++            return out;
++        }
++        return {};
++    }
++    void invalidatePresent() noexcept {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if(mActive)mActive->invalid=true;
++        for(auto& pending:mPending)if(pending)pending->invalid=true;
++    }
++    void cancelReservation(uint64_t serial) noexcept {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if(mActive&&mActive->reserve.serial==serial)mActive.reset();
++    }
++private:
++    struct Active {
++        Packet reserve{},query{};
++        uint64_t nonceLo=0,nonceHi=0;
++        std::shared_ptr<const void> boundConnection;
++        bool queried=false,composed=false,posted=false,hwcCommit=false,sfCommit=false,invalid=false;
++        size_t selected=0;
++        IColorBufferRef source,target;
++    };
++    struct Authorization {
++        std::shared_ptr<const ProcessResources> owner;uint64_t device=0;
++        ProducerBinding binding{};uint64_t display=0,layer=0,lastLayerFrame=0;
++    };
++    Authorization* authorizationLocked(const ProcessResources* owner,uint64_t device) noexcept {
++        if(!owner||!device)return nullptr;
++        for(auto& a:mAuthorized)if(a.owner.get()==owner&&a.device==device)return &a;
++        return nullptr;
++    }
++    bool authorizedLocked(const ProcessResources* owner,uint64_t device) const noexcept {
++        if(!owner||!device)return false;
++        for(const auto& a:mAuthorized)if(a.owner.get()==owner&&a.device==device)return true;
++        return false;
++    }
++    void invalidateIfSelected(const std::shared_ptr<const ProductionFrameLease>& pin) noexcept {
++        if(mActive&&mActive->queried&&mPending[mActive->selected]&&
++           mPending[mActive->selected]->pin==pin)mActive->invalid=true;
++    }
++    std::mutex mMutex;
++    const uint64_t mInstance;
++    uint64_t mNextId=1,mLastSerial=0;
++    std::array<Authorization,8> mAuthorized{};
++    std::array<std::optional<RendererPresentLease>,3> mPending{};
++    std::optional<Active> mActive;
++};
++} // namespace gfxstream::host::present_input
+diff --git a/host/explicit_render_present_service.h b/host/explicit_render_present_service.h
+new file mode 100644
+index 0000000..35bc44f
+--- /dev/null
++++ b/host/explicit_render_present_service.h
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "explicit_render_present_broker.h"
++
++namespace gfxstream::host::present_input {
++// Native instance-owner APIs only; none accepts an app registration or a
++// guest-asserted authorization value. Install is the final integration step,
++// after typed producer registry + actual renderer IPC are genuinely ready.
++bool installProductionPresentBroker(std::shared_ptr<PresentBroker>);
++std::shared_ptr<PresentBroker> currentProductionPresentBroker();
++bool productionPresentReady();
++bool productionPresentConfigured();
++void setProductionPresentTransportReady(bool ready);
++void* openProductionPresentPort(uint32_t role);
++void closeProductionPresentPort(void* endpoint);
++int requestProductionPresentPort(void* endpoint,const void* bytes,uint32_t len,
++                                void* reply,uint32_t capacity);
++}
+diff --git a/host/explicit_render_present_wire.h b/host/explicit_render_present_wire.h
+new file mode 100644
+index 0000000..ca76334
+--- /dev/null
++++ b/host/explicit_render_present_wire.h
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <array>
++#include <cstddef>
++#include <cstdint>
++
++namespace gfxstream::host::present_input {
++constexpr uint32_t kMagic=0x3252504d; // MPR2
++constexpr uint16_t kVersion=2;
++constexpr size_t kBytes=96;
++enum class Op:uint16_t { Hello=0, SfReserve=1, HwcQuery=2, HwcCommit=3, SfCommit=4, Cancel=5 };
++enum class Port { SurfaceFlinger, Composer };
++struct Packet {
++    uint16_t opcode=0;
++    uint32_t flags=0;
++    uint64_t serial=0, layerFrame=0, graphicBuffer=0, display=0, layer=0;
++    uint32_t layerCb=0,targetCb=0,width=0,height=0;
++    uint64_t nonceLo=0,nonceHi=0;
++};
++inline bool readPacket(const uint8_t* data,size_t length,Packet& p) {
++    if(!data||length!=kBytes)return false;
++    size_t i=0;
++    auto le=[&](unsigned n){uint64_t v=0;for(unsigned j=0;j<n;++j)v|=uint64_t(data[i++])<<(j*8);return v;};
++    if(le(4)!=kMagic||le(2)!=kVersion)return false;
++    Packet t;t.opcode=static_cast<uint16_t>(le(2));
++    if(le(4)!=kBytes)return false;
++    t.flags=static_cast<uint32_t>(le(4));t.serial=le(8);t.layerFrame=le(8);
++    t.graphicBuffer=le(8);t.display=le(8);t.layer=le(8);
++    t.layerCb=static_cast<uint32_t>(le(4));t.targetCb=static_cast<uint32_t>(le(4));
++    t.width=static_cast<uint32_t>(le(4));t.height=static_cast<uint32_t>(le(4));
++    if(le(8)!=0)return false;
++    t.nonceLo=le(8);t.nonceHi=le(8);if(i!=kBytes)return false;
++    p=t;return true;
++}
++inline std::array<uint8_t,kBytes> writePacket(const Packet& p) {
++    std::array<uint8_t,kBytes> bytes{};size_t i=0;
++    auto le=[&](uint64_t v,unsigned n){for(unsigned j=0;j<n;++j)bytes[i++]=uint8_t(v>>(j*8));};
++    le(kMagic,4);le(kVersion,2);le(p.opcode,2);le(kBytes,4);le(p.flags,4);
++    le(p.serial,8);le(p.layerFrame,8);le(p.graphicBuffer,8);le(p.display,8);le(p.layer,8);
++    le(p.layerCb,4);le(p.targetCb,4);le(p.width,4);le(p.height,4);le(0,8);
++    le(p.nonceLo,8);le(p.nonceHi,8);
++    return bytes;
++}
++inline bool zeroPayload(const Packet& p) {
++    return !p.flags&&!p.serial&&!p.layerFrame&&!p.graphicBuffer&&!p.display&&!p.layer&&
++           !p.layerCb&&!p.targetCb&&!p.width&&!p.height;
++}
++inline bool frameGeometry(const Packet& p) {
++    // Restrict V1 to single opaque fullscreen unprotected primary display.
++    return p.flags==1 && p.layer && p.width && p.height &&
++           p.width<=4096 && p.height<=4096 && uint64_t(p.width)*p.height<=3840ull*2160;
++}
++inline bool validRequest(Port port,const Packet& p) {
++    if(p.nonceLo||p.nonceHi)return false; // only host-authenticated query response carries nonce
++    switch(static_cast<Op>(p.opcode)) {
++      case Op::Hello:return zeroPayload(p);
++      case Op::SfReserve:
++      case Op::SfCommit:return port==Port::SurfaceFlinger&&frameGeometry(p)&&p.serial&&p.layerFrame&&
++        p.graphicBuffer&&!p.layerCb&&!p.targetCb;
++      case Op::HwcQuery:return port==Port::Composer&&frameGeometry(p)&&!p.serial&&!p.layerFrame&&
++        !p.graphicBuffer&&p.layerCb&&p.targetCb;
++      case Op::HwcCommit:return port==Port::Composer&&frameGeometry(p)&&p.serial&&p.layerFrame&&
++        p.graphicBuffer&&p.layerCb&&p.targetCb;
++      case Op::Cancel:return p.serial&&p.flags==1;
++    }
++    return false;
++}
++inline bool sameLayer(const Packet& a,const Packet& b) {
++    return a.display==b.display&&a.layer==b.layer&&a.width==b.width&&a.height==b.height;
++}
++inline bool sameReserved(const Packet& a,const Packet& b) {
++    return sameLayer(a,b)&&a.serial==b.serial&&a.layerFrame==b.layerFrame&&a.graphicBuffer==b.graphicBuffer;
++}
++} // namespace gfxstream::host::present_input
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+index 80b3e93..b5267a4 100644
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include <iomanip>
+ #include <mutex>
++#include <new>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+@@ -65,6 +66,16 @@
+ #include "render-utils/MediaNative.h"
+ #include "render-utils/snapshot_operations.h"
+ #include "render_thread_info.h"
++#include "gfxstream/host/explicit_render_present_observer.h"
++#include "explicit_render_present_service.h"
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <bcrypt.h>
++#endif
++
+ #include "sync_thread.h"
+ #include "vulkan/color_buffer_vk.h"
+ #include "vulkan/display_vk.h"
+@@ -582,6 +593,10 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+     void onLastColorBufferRef(uint32_t handle);
+ 
+     IColorBufferRef findColorBuffer(HandleType p_colorbuffer) override;
++    std::shared_ptr<ExplicitRenderPresentObserver> explicitRenderPresentObserver() const override {
++        return m_framebuffer ? m_framebuffer->explicitRenderPresentObserver() : nullptr;
++    }
++
+     void openColorBufferByWindow(uint32_t colorBufferHandle) override;
+     bool closeColorBufferByWindow(uint32_t colorBufferHandle) override;
+     uint32_t genHandleLocked() override;
+@@ -2918,6 +2933,16 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImpl(HandleType p_colorbuff
+ #endif
+ 
+     //
++    // Observe the actual posted resource, not a screenshot timestamp, and
++    // never synthesize a new present token for a repaint.
++    if (!repaint && effectiveDisplayId.has_value() && *effectiveDisplayId == 0) {
++        if (auto* fb = FrameBuffer::getFB()) {
++            if (auto observer = fb->explicitRenderPresentObserver()) {
++                observer->posted({colorBuffer, 0});
++            }
++        }
++    }
++
+     // Send framebuffer (without FPS overlay) to callback.
+     // Note: The classic emulator (CONFIG_AEMU) presents via m_subWin (PostWorker)
+     // and serves gRPC screenshots via getScreenshot(), leaving m_onPost empty
+@@ -3547,6 +3572,41 @@ bool FrameBuffer::Impl::decColorBufferRefCountLocked(HandleType p_colorbuffer) {
+ }
+ 
+ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost) {
++    // Snapshot immutable actual compose objects before the real GPU work.
++    // The observer checks independently authenticated HWC connection identity;
++    // this normal render-control connection identity alone is not authority.
++    std::shared_ptr<ExplicitRenderPresentObserver> inputObserver;
++    ExplicitComposeObservation inputCompose;
++    if (auto* fb = FrameBuffer::getFB()) inputObserver = fb->explicitRenderPresentObserver();
++    if (inputObserver && buffer && bufferSize == sizeof(ComposeDevice_v2) + sizeof(ComposeLayer)) {
++        const auto* p = static_cast<const ComposeDevice_v2*>(buffer);
++        if (p->version == 2 && p->displayId == 0 && p->numLayers == 1) {
++            const auto& l = p->layer[0];
++            auto source = findColorBuffer(l.cbHandle);
++            auto target = findColorBuffer(p->targetHandle);
++            if (source && target && source != target &&
++                source->getWidth() == target->getWidth() &&
++                source->getHeight() == target->getHeight() &&
++                source->getWidth() <= 4096 && source->getHeight() <= 4096 &&
++                l.composeMode == HWC2_COMPOSITION_DEVICE &&
++                l.blendMode == HWC2_BLEND_MODE_NONE && l.alpha == 1.0f &&
++                l.transform == HWC_TRANSFORM_NONE && l.displayFrame.left == 0 &&
++                l.displayFrame.top == 0 &&
++                l.displayFrame.right == static_cast<int>(source->getWidth()) &&
++                l.displayFrame.bottom == static_cast<int>(source->getHeight()) &&
++                l.crop.left == 0.f && l.crop.top == 0.f &&
++                l.crop.right == static_cast<float>(source->getWidth()) &&
++                l.crop.bottom == static_cast<float>(source->getHeight())) {
++                if (auto* ti = RenderThreadInfo::get()) {
++                    inputCompose.connection = ti->presentConnectionIdentity();
++                }
++                inputCompose.source = std::move(source);
++                inputCompose.target = std::move(target);
++                inputCompose.width = inputCompose.source->getWidth();
++                inputCompose.height = inputCompose.source->getHeight();
++            }
++        }
++    }
+     std::promise<void> promise;
+     std::future<void> completeFuture = promise.get_future();
+     auto composeRes =
+@@ -3555,6 +3615,7 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
+             promise.set_value();
+         });
+     if (!composeRes.Succeeded()) {
++        if (inputObserver) inputObserver->composed({});
+         return false;
+     }
+ 
+@@ -3562,6 +3623,10 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
+         completeFuture.wait();
+     }
+ 
++    // Actual compose callback completed, including GPU wait. An unknown,
++    // unsuccessful, or transformed composition is not a valid MFI1 input.
++    if (inputObserver) inputObserver->composed(inputCompose);
++
+     // Posting after compose is needed when the host presents composed frames
+     // via a subwindow (m_subWin), a registered post callback (m_onPost, used by
+     // the goldfish-gpu RenderLib consumer on API <= 36), or the classic AEMU
+@@ -5169,6 +5234,142 @@ void FrameBuffer::finalize() {
+ /*static*/
+ FrameBuffer* FrameBuffer::getFB() { return sFrameBuffer; }
+ 
++namespace present_input {
++namespace {
++struct Endpoint {uintptr_t id=0;bool hello=false;};
++std::mutex serviceLock;
++std::array<Endpoint,2> endpoints;
++uintptr_t nextEndpoint=1;
++std::shared_ptr<PresentBroker> installedBroker;
++bool transportReady=false;
++bool configuredLocked() { return transportReady && installedBroker && endpoints[0].id && endpoints[1].id; }
++bool readyLocked() {return configuredLocked() && endpoints[0].hello && endpoints[1].hello;}
++}
++bool installProductionPresentBroker(std::shared_ptr<PresentBroker> broker) {
++    if (!broker) return false;
++    auto* fb=FrameBuffer::getFB();
++    if (!fb) return false;
++    std::lock_guard<std::mutex> lock(serviceLock);
++    // Replacement is not permitted while old leases may still be owned.
++    if (installedBroker && installedBroker!=broker) return false;
++    installedBroker=std::move(broker);
++    fb->setExplicitRenderPresentObserver(installedBroker);
++    return true;
++}
++std::shared_ptr<PresentBroker> currentProductionPresentBroker() {
++    std::lock_guard<std::mutex> lock(serviceLock);
++    return installedBroker;
++}
++bool productionPresentReady() {
++    std::lock_guard<std::mutex> lock(serviceLock);
++    return readyLocked();
++}
++bool productionPresentConfigured() {
++    std::lock_guard<std::mutex> lock(serviceLock);
++    return configuredLocked();
++}
++void setProductionPresentTransportReady(bool ready) {
++    std::lock_guard<std::mutex> lock(serviceLock);
++    transportReady=ready&&bool(installedBroker);
++    if(!transportReady&&installedBroker)installedBroker->invalidatePresent();
++}
++
++void* openProductionPresentPort(uint32_t role) {
++    if (role<1 || role>2) return nullptr;
++    std::lock_guard<std::mutex> lock(serviceLock);
++    auto& slot=endpoints[role-1];
++    if (slot.id||!nextEndpoint||nextEndpoint==UINTPTR_MAX) return nullptr;
++    slot={nextEndpoint++,false};
++    // Opaque monotonically unique host token; never dereferenced and never
++    // reused, so stale QEMU request/close cannot become a UAF.
++    return reinterpret_cast<void*>(slot.id);
++}
++void closeProductionPresentPort(void* endpoint) {
++    if (!endpoint) return;
++    std::lock_guard<std::mutex> lock(serviceLock);
++    for (auto& p:endpoints) if (p.id==reinterpret_cast<uintptr_t>(endpoint)) {
++        p={};
++        if (installedBroker) installedBroker->invalidatePresent();
++        return;
++    }
++}
++bool productionPresentNonce(uint64_t& lo,uint64_t& hi) noexcept {
++#ifdef _WIN32
++    // Load only the audited system CSPRNG, not a side-loaded DLL. No token
++    // contents are logged, and no deterministic fallback is allowed.
++    using RandomFn=NTSTATUS (WINAPI*)(BCRYPT_ALG_HANDLE,PUCHAR,ULONG,ULONG);
++    static const HMODULE bcrypt=LoadLibraryExW(L"bcrypt.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
++    static const auto random=bcrypt?reinterpret_cast<RandomFn>(GetProcAddress(bcrypt,"BCryptGenRandom")):nullptr;
++    uint64_t words[2]{};
++    if (!random || random(nullptr,reinterpret_cast<PUCHAR>(words),sizeof(words),
++                          BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0 || !words[0]||!words[1])return false;
++    lo=words[0];hi=words[1];return true;
++#else
++    (void)lo;(void)hi;return false;
++#endif
++}
++int requestProductionPresentPort(void* endpoint,const void* bytes,uint32_t len,
++                                 void* reply,uint32_t capacity) {
++    Packet p;
++    if (!endpoint || !readPacket(static_cast<const uint8_t*>(bytes),len,p)) return -1;
++    Port role;
++    size_t roleIndex=0;
++    const auto op=static_cast<Op>(p.opcode);
++    const auto endpointId=reinterpret_cast<uintptr_t>(endpoint);
++    std::shared_ptr<PresentBroker> broker;
++    {
++        std::lock_guard<std::mutex> lock(serviceLock);
++        if (!configuredLocked()) return -1;
++        if (endpoints[0].id==endpointId) role=Port::SurfaceFlinger;
++        else if (endpoints[1].id==endpointId){role=Port::Composer;roleIndex=1;}
++        else return -1;
++        if(op!=Op::Hello && !endpoints[roleIndex].hello)return -1;
++        broker=installedBroker;
++    }
++    if (!validRequest(role,p)) return -1;
++    // Check reply capacity BEFORE mutating reservation state.
++    const bool needsReply=op==Op::Hello||op==Op::SfReserve||op==Op::HwcQuery;
++    if (needsReply && (!reply||capacity<kBytes)) return -1;
++    IColorBufferRef source,target;
++    uint64_t nonceLo=0,nonceHi=0;
++    if (op==Op::HwcQuery) {
++        auto* fb=FrameBuffer::getFB();
++        if (!fb) return -1;
++        source=fb->findColorBuffer(p.layerCb);
++        target=fb->findColorBuffer(p.targetCb);
++        if (!source||!target||!productionPresentNonce(nonceLo,nonceHi)) {
++            source.reset();target.reset();nonceLo=nonceHi=0;
++        }
++    }
++    auto result=broker->request(role,p,source,target,nonceLo,nonceHi);
++    if (!result) {
++        if(!needsReply)return 0;
++        // Valid noneligible reserve/query is ordinary fall back, not a
++        // broken wire. Return a negative ACK without closing either port.
++        if(op==Op::Hello)return -1;
++        Packet negative=p;negative.flags=0;negative.opcode=uint16_t(p.opcode|0x8000);result=negative;
++    }
++    if(op==Op::Hello){
++        std::lock_guard<std::mutex> lock(serviceLock);
++        if(endpoints[roleIndex].id!=endpointId||broker!=installedBroker)return -1;
++        endpoints[roleIndex].hello=true;
++    }
++    const auto wire=writePacket(*result);
++    std::memcpy(reply,wire.data(),wire.size());
++    return static_cast<int>(wire.size());
++}
++} // namespace present_input
++
++
++void FrameBuffer::setExplicitRenderPresentObserver(
++        std::shared_ptr<ExplicitRenderPresentObserver> observer) {
++    std::atomic_store(&mExplicitRenderPresentObserver,std::move(observer));
++}
++std::shared_ptr<ExplicitRenderPresentObserver> FrameBuffer::explicitRenderPresentObserver() const {
++    return std::atomic_load(&mExplicitRenderPresentObserver);
++}
++
++
+ GlobalState* FrameBuffer::getGlobalState() { return mImpl.get(); }
+ 
+ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window, int wx, int wy, int ww, int wh,
+diff --git a/host/frame_buffer.h b/host/frame_buffer.h
+index 5df50c9..e574025 100644
+--- a/host/frame_buffer.h
++++ b/host/frame_buffer.h
+@@ -65,6 +65,7 @@ struct RenderOpt;
+ namespace host {
+ 
+ class GlobalState;
++class ExplicitRenderPresentObserver;
+ 
+ // The FrameBuffer class holds the global state of the emulation library on
+ // top of the underlying EGL/GLES implementation. It should probably be
+@@ -612,12 +613,18 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
+ 
+     void applyScreenshotBackground(const int width, const int height, const int numChannels,
+                                    uint8_t* pixelDataInOut);
++    // Internal instance controller registration. A null observer leaves the
++    // existing display path untouched. Not guest-accessible.
++    void setExplicitRenderPresentObserver(std::shared_ptr<ExplicitRenderPresentObserver>);
++    std::shared_ptr<ExplicitRenderPresentObserver> explicitRenderPresentObserver() const;
++
+ 
+    private:
+     FrameBuffer() = default;
+ 
+     class Impl;
+     std::unique_ptr<Impl> mImpl;
++    std::shared_ptr<ExplicitRenderPresentObserver> mExplicitRenderPresentObserver;
+ };
+ 
+ }  // namespace host
+diff --git a/host/include/gfxstream/virtio-gpu-gfxstream-renderer.h b/host/include/gfxstream/virtio-gpu-gfxstream-renderer.h
+index 83580c4..5f1cbe4 100644
+--- a/host/include/gfxstream/virtio-gpu-gfxstream-renderer.h
++++ b/host/include/gfxstream/virtio-gpu-gfxstream-renderer.h
+@@ -172,6 +172,12 @@ VG_EXPORT int stream_renderer_init(struct stream_renderer_param* stream_renderer
+                                    uint64_t num_params);
+ 
+ VG_EXPORT void stream_renderer_teardown(void);
++// Instance-owned dedicated privileged present ports, fixed role 1=SF,2=HWC.
++VG_EXPORT void* stream_renderer_modavd_present_open(uint32_t role);
++VG_EXPORT int stream_renderer_modavd_present_request(void* endpoint,const void* bytes,uint32_t len,
++                                                      void* reply,uint32_t capacity);
++VG_EXPORT void stream_renderer_modavd_present_close(void* endpoint);
++
+ 
+ VG_EXPORT int stream_renderer_resource_create(struct stream_renderer_resource_create_args* args,
+                                               struct iovec* iov, uint32_t num_iovs);
+diff --git a/host/renderControl_dec/renderControl_dec.cpp b/host/renderControl_dec/renderControl_dec.cpp
+index 42666a6..f0e39ff 100644
+--- a/host/renderControl_dec/renderControl_dec.cpp
++++ b/host/renderControl_dec/renderControl_dec.cpp
+@@ -4658,6 +4658,24 @@ size_t renderControl_decoder_context_t::decode(void *buf, size_t len, IOStream *
+ 			gfxstream::base::endTrace();
+ 			break;
+ 		}
++        case OP_rcModavdBindPresentMpr2: {
++            // Private nonce must never enter generated call logging or a
++            // snapshot. Exact fixed packet, normal RC checksum, no reply.
++            constexpr size_t bodyEnd=32;
++            if (packetLen != bodyEnd + (useChecksum?checksumSize:0)) {
++                if (onInvalidParam) onInvalidParam(this,"OP_rcModavdBindPresentMpr2");
++                break;
++            }
++            if (useChecksum) {
++                ChecksumCalculatorThreadInfo::validOrDie(checksumCalc,ptr,bodyEnd,
++                    ptr+bodyEnd,checksumSize,"present bind checksum failure");
++            }
++            const auto serial=Unpack<uint64_t,uint64_t>(ptr+8);
++            const auto lo=Unpack<uint64_t,uint64_t>(ptr+16);
++            const auto hi=Unpack<uint64_t,uint64_t>(ptr+24);
++            if (rcModavdBindPresentMpr2) rcModavdBindPresentMpr2(serial,lo,hi);
++            break;
++        }
+ 		default:
+ 			return ptr - (unsigned char*)buf;
+ 		} //switch
+diff --git a/host/renderControl_dec/renderControl_opcodes.h b/host/renderControl_dec/renderControl_opcodes.h
+index 2f8a8a4..eca2fa8 100644
+--- a/host/renderControl_dec/renderControl_opcodes.h
++++ b/host/renderControl_dec/renderControl_opcodes.h
+@@ -91,7 +91,8 @@
+ #define OP_rcSetDisplayColorTransform 					10071
+ #define OP_rcSetDisplayPowerMode 					10072
+ #define OP_rcGetDisplayPowerMode 					10073
+-#define OP_last 					10074
++#define OP_rcModavdBindPresentMpr2 10074
++#define OP_last 					10075
+ 
+ 
+ #endif
+diff --git a/host/renderControl_dec/renderControl_server_context.cpp b/host/renderControl_dec/renderControl_server_context.cpp
+index c55f6c5..155376e 100644
+--- a/host/renderControl_dec/renderControl_server_context.cpp
++++ b/host/renderControl_dec/renderControl_server_context.cpp
+@@ -98,6 +98,7 @@ int renderControl_server_context_t::initDispatchByName(void *(*getProc)(const ch
+ 	rcSetDisplayColorTransform = (rcSetDisplayColorTransform_server_proc_t) getProc("rcSetDisplayColorTransform", userData);
+ 	rcSetDisplayPowerMode = (rcSetDisplayPowerMode_server_proc_t) getProc("rcSetDisplayPowerMode", userData);
+ 	rcGetDisplayPowerMode = (rcGetDisplayPowerMode_server_proc_t) getProc("rcGetDisplayPowerMode", userData);
++	rcModavdBindPresentMpr2 = (rcModavdBindPresentMpr2_server_proc_t) getProc("rcModavdBindPresentMpr2", userData);
+ 	return 0;
+ }
+ 
+diff --git a/host/renderControl_dec/renderControl_server_context.h b/host/renderControl_dec/renderControl_server_context.h
+index 93b31df..b40fcd1 100644
+--- a/host/renderControl_dec/renderControl_server_context.h
++++ b/host/renderControl_dec/renderControl_server_context.h
+@@ -98,6 +98,7 @@ struct renderControl_server_context_t {
+ 	rcSetDisplayColorTransform_server_proc_t rcSetDisplayColorTransform;
+ 	rcSetDisplayPowerMode_server_proc_t rcSetDisplayPowerMode;
+ 	rcGetDisplayPowerMode_server_proc_t rcGetDisplayPowerMode;
++	rcModavdBindPresentMpr2_server_proc_t rcModavdBindPresentMpr2;
+ 	virtual ~renderControl_server_context_t() {}
+ 	int initDispatchByName( void *(*getProc)(const char *name, void *userData), void *userData);
+ };
+diff --git a/host/renderControl_dec/renderControl_server_proc.h b/host/renderControl_dec/renderControl_server_proc.h
+index a9d908c..238814c 100644
+--- a/host/renderControl_dec/renderControl_server_proc.h
++++ b/host/renderControl_dec/renderControl_server_proc.h
+@@ -100,6 +100,7 @@ typedef int (renderControl_APIENTRY *rcGetDisplayColorTransform_server_proc_t) (
+ typedef int (renderControl_APIENTRY *rcSetDisplayColorTransform_server_proc_t) (uint32_t, const mat4x4_ptr, uint32_t);
+ typedef int (renderControl_APIENTRY *rcSetDisplayPowerMode_server_proc_t) (uint32_t, uint32_t);
+ typedef int (renderControl_APIENTRY *rcGetDisplayPowerMode_server_proc_t) (uint32_t, uint32_t*);
++typedef void (renderControl_APIENTRY *rcModavdBindPresentMpr2_server_proc_t)(uint64_t,uint64_t,uint64_t);
+ 
+ 
+ #endif
+diff --git a/host/render_control.cpp b/host/render_control.cpp
+index 934536f..5244cca 100644
+--- a/host/render_control.cpp
++++ b/host/render_control.cpp
+@@ -24,6 +24,7 @@
+ #include <memory>
+ 
+ #include "frame_buffer.h"
++#include "explicit_render_present_service.h"
+ #include "host/gl/gles_version_detector.h"
+ #include "OpenGLESDispatch/DispatchTables.h"
+ #include "OpenGLESDispatch/EGLDispatch.h"
+@@ -510,6 +511,11 @@ static EGLint rcGetGLString(EGLenum name, void* buffer, EGLint bufferSize) {
+         glStr += kHostCompositionV2;
+         glStr += " ";
+     }
++    // This is an actual negotiated feature, not an experimental flag.
++    if (name == GL_EXTENSIONS && present_input::productionPresentConfigured()) {
++        glStr += "ANDROID_EMU_modavd_present_mpr2 ";
++    }
++
+ 
+     if (vulkanEnabled && name == GL_EXTENSIONS) {
+         glStr += kVulkanFeatureStr;
+@@ -1677,6 +1683,15 @@ static int rcGetHostExtensionsString(uint32_t bufferSize, void* buffer) {
+     return rcGetGLString(GL_EXTENSIONS, buffer, bufferSize);
+ }
+ 
++static void rcModavdBindPresentMpr2(uint64_t serial,uint64_t nonceLo,uint64_t nonceHi) {
++    if (!present_input::productionPresentReady()) return;
++    auto* thread=RenderThreadInfo::get();
++    auto broker=present_input::currentProductionPresentBroker();
++    if (thread && broker) {
++        broker->bindHwcConnection(serial,nonceLo,nonceHi,thread->presentConnectionIdentity());
++    }
++}
++
+ void initRenderControlContext(renderControl_decoder_context_t *dec)
+ {
+     dec->rcGetRendererVersion = rcGetRendererVersion;
+@@ -1753,6 +1768,7 @@ void initRenderControlContext(renderControl_decoder_context_t *dec)
+     dec->rcGetHostExtensionsString = rcGetHostExtensionsString;
+     dec->rcSetDisplayPowerMode = rcSetDisplayPowerMode;
+     dec->rcGetDisplayPowerMode = rcGetDisplayPowerMode;
++    dec->rcModavdBindPresentMpr2 = rcModavdBindPresentMpr2;
+ }
+ 
+ }  // namespace host
+diff --git a/host/render_thread_info.h b/host/render_thread_info.h
+index af67c20..2641069 100644
+--- a/host/render_thread_info.h
++++ b/host/render_thread_info.h
+@@ -56,6 +56,13 @@ struct RenderThreadInfo {
+ 
+     void setPuid(uint64_t puid);
+     uint64_t getPuid() const { return m_puid; };
++    // Host-minted per actual graphics connection lifetime. Never derived
++    // from guest PUID, process name, or a guest-supplied pointer.
++    const std::shared_ptr<const void>& presentConnectionIdentity() const {
++        return m_presentConnectionIdentity;
++    }
++    const std::shared_ptr<const void> m_presentConnectionIdentity=std::make_shared<const uint8_t>(0);
++
+     void setProcessResources(std::shared_ptr<const ProcessResources> processResources);
+     std::shared_ptr<const ProcessResources> getProcessResources() const {
+         return m_processResources;
+diff --git a/host/virtgpu_gfxstream_protocol.h b/host/virtgpu_gfxstream_protocol.h
+index 560467b..a6c8a6d 100644
+--- a/host/virtgpu_gfxstream_protocol.h
++++ b/host/virtgpu_gfxstream_protocol.h
+@@ -137,6 +137,7 @@ struct vulkanCapset {
+     // Word 30. This is a private owned-fixture transport version, NOT
+     // a game or a general render-metadata capability. Zero is unsupported.
+     uint32_t modavdOwnedQaMetadataVersion;
++    uint32_t modavdExplicitRenderInputVersion; // word 31, zero until full authenticated production pipeline
+ };
+ 
+ struct glesCapset {
+diff --git a/host/virtio_gpu_frontend.cpp b/host/virtio_gpu_frontend.cpp
+index c7790ad..80d96eb 100644
+--- a/host/virtio_gpu_frontend.cpp
++++ b/host/virtio_gpu_frontend.cpp
+@@ -34,6 +34,7 @@
+ #endif
+ 
+ #include "frame_buffer.h"
++#include "explicit_render_present_service.h"
+ #include "gfxstream/host/address_space_operations.h"
+ #include "gfxstream/host/framework_formats.h"
+ #include "vulkan/vk_common_operations.h"
+@@ -618,6 +619,7 @@ void VirtioGpuFrontend::fillCaps(uint32_t set, void* caps) {
+             memset(capset, 0, sizeof(*capset));
+ 
+             capset->protocolVersion = 1;
++            capset->modavdExplicitRenderInputVersion = present_input::productionPresentReady() ? 1u : 0u;
+ #ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+             // Advertise only when the exact owned host launcher has
+             // authenticated and bound its inherited private renderer endpoint.
+diff --git a/host/virtio_gpu_gfxstream_renderer.cpp b/host/virtio_gpu_gfxstream_renderer.cpp
+index 616f047..11ab4e1 100644
+--- a/host/virtio_gpu_gfxstream_renderer.cpp
++++ b/host/virtio_gpu_gfxstream_renderer.cpp
+@@ -22,6 +22,8 @@ extern "C" {
+ #include <string_view>
+ 
+ #include "frame_buffer.h"
++#include "explicit_render_present_service.h"
++
+ #include "gfxstream/strings.h"
+ #include "gfxstream/common/build_info.h"
+ #include "gfxstream/common/logging.h"
+@@ -940,6 +942,20 @@ VG_EXPORT void gfxstream_backend_setup_window(void* native_window_handle, int32_
+                                window_height, fb_width, fb_height);
+ }
+ 
++// The QEMU instance attaches the two fixed privileged virtio-serial ports
++// to these host-only opaque endpoints. An app graphics stream cannot call
++// these C APIs or supply the port role.
++VG_EXPORT void* stream_renderer_modavd_present_open(uint32_t role) {
++    return gfxstream::host::present_input::openProductionPresentPort(role);
++}
++VG_EXPORT int stream_renderer_modavd_present_request(void* endpoint,const void* bytes,uint32_t len,
++                                                      void* reply,uint32_t capacity) {
++    return gfxstream::host::present_input::requestProductionPresentPort(endpoint,bytes,len,reply,capacity);
++}
++VG_EXPORT void stream_renderer_modavd_present_close(void* endpoint) {
++    gfxstream::host::present_input::closeProductionPresentPort(endpoint);
++}
++
+ VG_EXPORT void stream_renderer_teardown() {
+     GFXSTREAM_INFO("Gfxstream shutting down.");
+     sFrontend()->teardown();
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index d4073b5..8db312a 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -9550,9 +9550,23 @@ class VkDecoderGlobalState::Impl {
+                 semaphoreInfo.onQueueSubmissionWait();
+             }
+         }
+-        return anbInfo->on_vkQueueSignalReleaseImageANDROID(
++        const auto result = anbInfo->on_vkQueueSignalReleaseImageANDROID(
+             m_vkEmulation, vk, queueInfo->queueFamilyIndex, queue, queueInfo->queueMutex.get(),
+             waitSemaphoreCount, pWaitSemaphores, pNativeFenceFd);
++        if (result == VK_SUCCESS && imageInfo->device == queueInfo->device &&
++            anbInfo->isUsingNativeImage()) {
++            if (auto* global = m_vkEmulation->getGlobalState()) {
++                if (auto observer = global->explicitRenderPresentObserver()) {
++                    auto* deviceInfo = gfxstream::base::find(mDeviceInfo, queueInfo->device);
++                    if (deviceInfo) {
++                        auto cb = global->findColorBuffer(anbInfo->getColorBufferHandle());
++                        if (cb) observer->released({deviceInfo->boxed.toRaw(), queueInfo->boxed.toRaw(),
++                                                   imageInfo->boxed.toRaw(), std::move(cb)});
++                    }
++                }
++            }
++        }
++        return result;
+     }
+ 
+     void on_vkTraceAsyncGOOGLE(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle, uint64_t id) {

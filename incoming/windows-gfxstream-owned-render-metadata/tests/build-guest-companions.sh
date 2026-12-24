@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "$#" != 4 ]; then echo "usage: $0 /absolute/aosp-root /absolute/output-dir /absolute/pinned-build-tools /absolute/source-overlay" >&2; exit 2; fi
+root="$(realpath "$1")"
+output="$(realpath -m "$2")"
+tools="$(realpath "$3")"
+overlay="$(realpath "$4")"
+here="$(cd "$(dirname "$0")" && pwd)"
+target=sdk_phone64_x86_64-cp2a-userdebug
+test "$(git -C "$tools" rev-parse HEAD)" = 631dc9b3fae1a55bff2aa9f67bc546a09c3365fc
+base_lock="$here/guest-hal-aosp-lock.json"
+companion_lock="$here/guest-companion-aosp-lock.json"
+mesa="$root/external/mesa3d"
+test "$(git -C "$mesa" rev-parse HEAD)" = 875160ed32cc5bc32777fa04870a0a57ed38c987
+apply_patch() {
+    local project="$1" file="$2" checksum="$3"
+    test "$(sha256sum "$here/$file" | cut -d' ' -f1)" = "$checksum"
+    git -C "$root/$project" apply --check "$here/$file"
+    git -C "$root/$project" apply "$here/$file"
+}
+apply_patch external/mesa3d mesa-owned-qa-tag-forward-v1.patch 84c058f2ad2f800dfb5fe51638b80bfbdf3bdfe22dd9d6ba47cd9ec79dbc4ed1
+apply_patch external/mesa3d mesa-android17-production-render-input-command-v2.patch 03cd41691d8c319722b90e808213bcb3dd0f17e679bb122a4ddeeb511f11ea8d
+apply_patch frameworks/native android17-surfaceflinger-present-broker-v2.patch 85c92b04a52459f332fb5068c4d27ce1666ac4824b17c8d69653512bf8aa0d37
+apply_patch device/generic/goldfish android17-goldfish-present-broker-v2.patch 89403ef30864c03075117dc737e21f16e83e6ada93aca250e6876252dac669d5
+apply_patch hardware/google/gfxstream android17-gfxstream-rc-mpr2-bind.patch 67cab83bef77319166ed035e7f04659bbe0a07febece24c3ba665805fb1508e4
+git -C "$mesa" diff --check
+cd "$root"
+export ALLOW_MISSING_DEPENDENCIES=true
+export SOONG_ONLY=true
+export SOONG_NINJA=ninja
+export BUILD_USERNAME=modavd-companions
+export BUILD_HOSTNAME=github-actions
+set +u
+source build/envsetup.sh
+lunch "$target"
+set -u
+test "$(get_build_var TARGET_PRODUCT)" = sdk_phone64_x86_64
+test "$(get_build_var TARGET_BUILD_VARIANT)" = userdebug
+test "$(get_build_var TARGET_ARCH)" = x86_64
+test "$(get_build_var PLATFORM_SDK_VERSION)" = 37
+test "$(get_build_var BOARD_API_LEVEL)" = 202604
+test "$(get_build_var TARGET_COPY_OUT_VENDOR)" = vendor
+# The selected native modules do not depend on serialservice.
+if [[ -f frameworks/native/services/serialservice/Android.bp ]] &&
+   ! grep -Fq 'name: "trendy_team_webapps_cros_android"' build/make/teams/Android.bp; then
+    omitted="$root/frameworks/native/services/serialservice/Android.bp"
+    test "$(sha256sum "$omitted" | cut -d' ' -f1)" = "9f1f577d4c747e85e765d43c72ff8bfa25ec6d21c951e6d19e3d62b4ca583f30"
+    excluded="$root/out/modavd-companion-excluded/serialservice.Android.bp"
+    mkdir -p "$(dirname "$excluded")"
+    test ! -e "$excluded"
+    mv "$omitted" "$excluded"
+    trap 'mv "$excluded" "$omitted"' EXIT
+fi
+product_out="$(get_build_var PRODUCT_OUT)"
+product="$(get_build_var TARGET_PRODUCT)"
+graph="$root/out/combined-$product.ninja"
+ninja="$root/prebuilts/build-tools/linux-x86/bin/ninja"
+sf="$product_out/system/bin/surfaceflinger"
+hwc="$product_out/vendor/bin/hw/android.hardware.graphics.composer3-service.ranchu"
+hal="$product_out/vendor/lib64/hw/vulkan.ranchu.so"
+targets=("$sf" "$hwc" "$hal" selinux_policy precompiled_sepolicy)
+missing="$root/out/guest-companion-missing-modules.txt"
+resolved=false
+for pass in 1 2 3 4; do
+    graph_log="$root/out/guest-companion-graph-$pass.log"
+    if ! m -j4 --skip-ninja surfaceflinger android.hardware.graphics.composer3-service.ranchu vulkan.ranchu selinux_policy precompiled_sepolicy 2>&1 | tee "$graph_log"; then
+        # Resolve only explicit missing-module errors; preserve other graph failures.
+        python3 - "$graph_log" "$missing" <<'PYGRAPH'
+import pathlib,re,sys
+log,out=map(pathlib.Path,sys.argv[1:])
+names=set(re.findall(r'depends on undefined module "([^"]+)"',log.read_text()))
+out.write_text("".join(n+"\n" for n in sorted(names)))
+PYGRAPH
+        if [[ ! -s "$missing" || "$pass" == 4 ]]; then exit 1; fi
+        python3 "$here/fetch-guest-companion-aosp.py" --top "$root" --overlay "$overlay" --build-tools "$tools" resolve --missing "$missing"
+        continue
+    fi
+    python3 - "$ninja" "$graph" "$missing" "${targets[@]}" <<'PY'
+import pathlib,re,subprocess,sys
+ninja, graph, missing, *targets=sys.argv[1:]
+names=set()
+with subprocess.Popen([ninja,"-f",graph,"-t","commands",*targets],stdout=subprocess.PIPE,text=True) as proc:
+    for command in proc.stdout:
+        if "missing dependencies:" not in command or "&& false" not in command:
+            continue
+        match=re.search(r"missing dependencies:\s*(.*?)'\s*&& false",command)
+        if not match:
+            raise SystemExit("Cannot parse selected Soong missing-module rule: "+command)
+        names.update(re.findall(r"[A-Za-z0-9_@.+:-]+",match[1]))
+        print(command.rstrip(),file=sys.stderr)
+    if proc.wait():
+        raise SystemExit("Cannot enumerate exact native and policy build targets")
+pathlib.Path(missing).write_text("".join(x+"\n" for x in sorted(names)))
+PY
+    if [[ ! -s "$missing" ]]; then
+        resolved=true
+        break
+    fi
+    if [[ "$pass" == 4 ]]; then break; fi
+    python3 "$here/fetch-guest-companion-aosp.py" --top "$root" --overlay "$overlay" --build-tools "$tools" resolve --missing "$missing"
+done
+if [[ "$resolved" != true ]]; then
+    cat "$missing" >&2
+    exit 1
+fi
+python3 "$tools/scripts/check_ninja_inputs.py"     --top "$root" --ninja "$ninja" --file "$graph"     --report "$root/out/guest-companion-missing-inputs.txt" "${targets[@]}"
+m -j4 "${targets[@]}"
+test -s "$sf" && test -s "$hwc" && test -s "$hal"
+test -s "$product_out/vendor/etc/selinux/vendor_sepolicy.cil"
+test -s "$product_out/vendor/etc/selinux/vendor_file_contexts"
+grep -Fq vendor_modavd_sf_present_device "$product_out/vendor/etc/selinux/vendor_sepolicy.cil"
+grep -Fq vendor_modavd_hwc_present_device "$product_out/vendor/etc/selinux/vendor_sepolicy.cil"
+grep -Fq '/dev/vport0p28' "$product_out/vendor/etc/selinux/vendor_file_contexts"
+grep -Fq '/dev/vport0p29' "$product_out/vendor/etc/selinux/vendor_file_contexts"
+mkdir -p "$output"
+python3 "$here/verify-guest-companion.py" "$product_out" "$output" "$root" "$here"

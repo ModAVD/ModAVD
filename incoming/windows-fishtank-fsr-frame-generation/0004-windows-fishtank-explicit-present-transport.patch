@@ -1,0 +1,584 @@
+From 2342ef25b5900781323001290aee48e6cd41508a Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 21:32:46 +0900
+Subject: [PATCH] windows-fishtank: connect authenticated renderer leases to
+ the presentation window
+
+---
+ .../apps/fishtank/agents/engine_watcher.cpp   |  19 +-
+ .../apps/fishtank/agents/engine_watcher.h     |   6 +
+ .../agents/explicit-present-receiver.h        | 165 ++++++++++++++
+ android/android-ui/apps/fishtank/main.cpp     |  44 +++-
+ .../android/skin/qt/emulator-qt-window.cpp    |  15 ++
+ .../src/android/skin/qt/emulator-qt-window.h  |   7 +
+ .../skin/qt/explicit-render-present-ipc.h     | 209 ++++++++++++++++++
+ 7 files changed, 463 insertions(+), 2 deletions(-)
+ create mode 100644 android/android-ui/apps/fishtank/agents/explicit-present-receiver.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-present-ipc.h
+
+diff --git a/android/android-ui/apps/fishtank/agents/engine_watcher.cpp b/android/android-ui/apps/fishtank/agents/engine_watcher.cpp
+index 6b3be33..ecddc88 100644
+--- a/android/android-ui/apps/fishtank/agents/engine_watcher.cpp
++++ b/android/android-ui/apps/fishtank/agents/engine_watcher.cpp
+@@ -39,6 +39,23 @@ public:
+ 
+     ~Win32EngineExitWatcher() override { stop(); }
+ 
++    uint64_t duplicateReceiverProcess(uint32_t enginePid) override {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (!mProcessHandle || GetProcessId(mProcessHandle) != enginePid ||
++            WaitForSingleObject(mProcessHandle, 0) != WAIT_TIMEOUT) return 0;
++        // Holding mProcessHandle pins process identity, so PID cannot be
++        // reused between discovery and the additional access open.
++        HANDLE target = OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, enginePid);
++        if (!target) return 0;
++        HANDLE remote = nullptr;
++        if (GetProcessId(target) != enginePid || WaitForSingleObject(target, 0) != WAIT_TIMEOUT ||
++            !DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), target,
++                &remote, PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
++                FALSE, 0)) remote = nullptr;
++        CloseHandle(target);
++        return reinterpret_cast<uintptr_t>(remote);
++    }
++
+     void start(std::function<void()> onExit) override {
+         std::lock_guard<std::mutex> lock(mMutex);
+         if (mStarted || mStopped || !mProcessHandle || !mStopEvent) {
+@@ -193,7 +210,7 @@ std::unique_ptr<EngineExitWatcher> EngineExitWatcher::openPid(uint32_t pid) {
+     }
+ #ifdef _WIN32
+     HANDLE processHandle =
+-            OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
++            OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+     if (!processHandle) {
+         return nullptr;
+     }
+diff --git a/android/android-ui/apps/fishtank/agents/engine_watcher.h b/android/android-ui/apps/fishtank/agents/engine_watcher.h
+index 89d2076..f34c1b1 100644
+--- a/android/android-ui/apps/fishtank/agents/engine_watcher.h
++++ b/android/android-ui/apps/fishtank/agents/engine_watcher.h
+@@ -40,6 +40,12 @@ public:
+     // Stops watching and joins the background thread. Safe to call multiple
+     // times or without start().
+     virtual void stop() = 0;
++#ifdef _WIN32
++    // Only for the manager-owned private pipe, after authenticated discovery.
++    // Return a limited receiver process handle duplicated into the exact
++    // still-held engine process; never resolve from an arbitrary caller PID.
++    virtual uint64_t duplicateReceiverProcess(uint32_t enginePid) = 0;
++#endif
+ };
+ 
+ }  // namespace android::fishtank
+diff --git a/android/android-ui/apps/fishtank/agents/explicit-present-receiver.h b/android/android-ui/apps/fishtank/agents/explicit-present-receiver.h
+new file mode 100644
+index 0000000..24837bb
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/explicit-present-receiver.h
+@@ -0,0 +1,165 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <atomic>
++#include <charconv>
++#include <chrono>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++#include "engine_watcher.h"
++#include "android/skin/qt/explicit-render-present-ipc.h"
++#include "android/skin/qt/explicit-render-input-frame.h"
++
++namespace android::fishtank {
++namespace present_ipc = modavd::frame_inputs::ipc;
++using PendingRendererFrame = modavd::frame_inputs::PendingRendererFrame;
++
++// The owner is the real Fishtank main(), after its existing authenticated
++// emulator gRPC connection. No named discovery endpoint, user option,
++// timestamps, guest addresses or untrusted HANDLE integers confer authority.
++class ExplicitPresentReceiver {
++public:
++    using Deliver = std::function<void(std::shared_ptr<PendingRendererFrame>)>;
++    using Ready = std::function<bool()>;
++    static std::unique_ptr<ExplicitPresentReceiver> open() {
++        HANDLE pipe[2]{};
++        const char* names[]={"MODAVD_PRESENT_PIPE_READ","MODAVD_PRESENT_PIPE_WRITE"};
++        for(unsigned i=0;i<2;++i){
++            char text[32]{};
++            DWORD len=GetEnvironmentVariableA(names[i],text,sizeof(text));
++            SetEnvironmentVariableA(names[i],nullptr);
++            uintptr_t word=0;
++            if(!len||len>=sizeof(text))continue;
++            auto parsed=std::from_chars(text,text+len,word);
++            if(parsed.ec!=std::errc()||parsed.ptr!=text+len||!word)continue;
++            HANDLE h=reinterpret_cast<HANDLE>(word);DWORD flags=0;
++            if(h!=INVALID_HANDLE_VALUE&&GetFileType(h)==FILE_TYPE_PIPE&&
++               GetHandleInformation(h,&flags)&&(flags&HANDLE_FLAG_INHERIT))pipe[i]=h;
++        }
++        if(!pipe[0]||!pipe[1]||pipe[0]==pipe[1])return {};
++        if(!SetHandleInformation(pipe[0],HANDLE_FLAG_INHERIT,0)||
++           !SetHandleInformation(pipe[1],HANDLE_FLAG_INHERIT,0)){
++            CloseHandle(pipe[0]);CloseHandle(pipe[1]);return {};
++        }
++        return std::unique_ptr<ExplicitPresentReceiver>(new ExplicitPresentReceiver(pipe[0],pipe[1]));
++    }
++    ~ExplicitPresentReceiver(){stop();}
++    ExplicitPresentReceiver(const ExplicitPresentReceiver&)=delete;
++    ExplicitPresentReceiver& operator=(const ExplicitPresentReceiver&)=delete;
++    void start(EngineExitWatcher& engine,Ready ready,Deliver deliver){
++        if(mThread.joinable()||mStopped.load()||!deliver||!ready)return;
++        mThread=std::thread([this,&engine,ready=std::move(ready),deliver=std::move(deliver)]{run(engine,ready,deliver);});
++    }
++    void stop() noexcept {
++        mStopped.store(true,std::memory_order_release);
++        if(mThread.joinable()){
++            // Reading is PeekNamedPipe then bounded reads, never a blocking
++            // empty read. Cancel in case a malformed/stalled peer blocked a
++            // write. Avoid a cancel-vs-enter race by checking completion.
++            while(!mExited.load(std::memory_order_acquire)){
++                CancelSynchronousIo(mThread.native_handle());
++                Sleep(1);
++            }
++            mThread.join();
++        }
++        {std::lock_guard<std::mutex> l(mAcks->mutex);mAcks->closed=true;mAcks->count=0;}
++        if(mRead){CloseHandle(mRead);mRead=nullptr;}
++        if(mWrite){CloseHandle(mWrite);mWrite=nullptr;}
++    }
++private:
++    struct AckQueue {
++        std::mutex mutex;
++        bool closed=false;
++        std::array<present_ipc::RetireAck,3> pending{};size_t count=0;
++        void push(const present_ipc::RetireAck& a) noexcept {
++            std::lock_guard<std::mutex> l(mutex);
++            // The producer has exactly three outstanding slots. Overflow is
++            // a transport failure: reject channel and retain producer pins.
++            if(!closed&&count<pending.size())pending[count++]=a;
++            else closed=true;
++        }
++    };
++    HANDLE mRead=nullptr,mWrite=nullptr;
++    std::atomic<bool> mStopped{false},mExited{false};
++    std::shared_ptr<AckQueue> mAcks=std::make_shared<AckQueue>();
++    std::thread mThread;
++    explicit ExplicitPresentReceiver(HANDLE r,HANDLE w):mRead(r),mWrite(w){}
++    bool writeBytes(const uint8_t* bytes,DWORD len){
++        DWORD at=0;
++        while(at<len&&!mStopped.load(std::memory_order_acquire)){
++            DWORD n=0;
++            if(!WriteFile(mWrite,bytes+at,len-at,&n,nullptr)||!n)return false;
++            at+=n;
++        }
++        return at==len;
++    }
++    bool flushAcks(){
++        std::array<present_ipc::RetireAck,3> send{};size_t count=0;
++        {std::lock_guard<std::mutex> l(mAcks->mutex);if(mAcks->closed)return false;
++         count=mAcks->count;std::copy_n(mAcks->pending.begin(),count,send.begin());mAcks->count=0;}
++        for(size_t i=0;i<count;++i){auto b=present_ipc::encodeAck(send[i]);if(!writeBytes(b.data(),DWORD(b.size())))return false;}
++        return true;
++    }
++    bool readBytes(uint8_t* b,DWORD len,bool hello){
++        DWORD at=0;
++        while(at<len&&!mStopped.load(std::memory_order_acquire)){
++            if(!hello&&!flushAcks())return false;
++            DWORD available=0;
++            if(!PeekNamedPipe(mRead,nullptr,0,nullptr,&available,nullptr))return false;
++            if(!available){Sleep(1);continue;}
++            DWORD n=0;
++            if(!ReadFile(mRead,b+at,(std::min)(available,len-at),&n,nullptr)||!n)return false;
++            at+=n;
++        }
++        return at==len;
++    }
++    void run(EngineExitWatcher& engine,const Ready& ready,const Deliver& deliver) noexcept {
++        struct Exit { ExplicitPresentReceiver* self; ~Exit(){
++            std::lock_guard<std::mutex> l(self->mAcks->mutex);
++            self->mAcks->closed=true;
++            if(self->mRead){CloseHandle(self->mRead);self->mRead=nullptr;}
++            if(self->mWrite){CloseHandle(self->mWrite);self->mWrite=nullptr;}
++            self->mExited.store(true,std::memory_order_release);
++        }} done{this};
++        try {
++            std::array<uint8_t,present_ipc::kHelloBytes> hello{};
++            present_ipc::Hello request;
++            if(!readBytes(hello.data(),DWORD(hello.size()),true)||
++               !present_ipc::decodeHello(hello.data(),hello.size(),request)||
++               request.kind!=present_ipc::HelloKind::Engine)return;
++            // The private inherited pipe alone is not enough to substitute
++            // the engine: require the already authenticated exact watcher.
++            while(!ready()&&!mStopped.load(std::memory_order_acquire))Sleep(5);
++            if(mStopped.load(std::memory_order_acquire))return;
++            const uint64_t remote=engine.duplicateReceiverProcess(request.enginePid);
++            if(!remote)return;
++            auto reply=present_ipc::encodeHello({present_ipc::HelloKind::Receiver,request.enginePid,
++                                                GetCurrentProcessId(),remote});
++            // Once written QEMU owns the process handle; on a partial/error
++            // the peer is responsible for its own disconnect cleanup.
++            if(!writeBytes(reply.data(),DWORD(reply.size())))return;
++            present_ipc::ReceiveOrder order;
++            for(;;){
++                std::array<uint8_t,present_ipc::kPresentBytes> wire{};
++                present_ipc::PresentPacket p;
++                if(!readBytes(wire.data(),DWORD(wire.size()),false)||
++                   !present_ipc::decodePresent(wire.data(),wire.size(),p)||!order.accept(p))return;
++                auto weak=std::weak_ptr<AckQueue>(mAcks);
++                // Construction only after private hello and verified
++                // descriptors. It owns the seven receiver-local handles.
++                auto lease=std::make_shared<PendingRendererFrame>(std::move(p),
++                    [weak](const present_ipc::RetireAck& a){if(auto q=weak.lock())q->push(a);});
++                deliver(std::move(lease));
++            }
++        }catch(...){/* Fail closed. Ordinary RGB continues. */}
++    }
++};
++} // namespace android::fishtank
++#endif
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index 7da75c6..8d527ce 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -58,6 +58,12 @@
+ #include "android/utils/string.h"  // for str_reset
+ #include "android/utils/system.h"
+ #include "agents/engine_watcher.h"
++#ifdef _WIN32
++#include "agents/explicit-present-receiver.h"
++#pragma section(".mdpr", read)
++extern "C" __declspec(allocate(".mdpr")) const char modavd_fishtank_present_protocol[8] = "MAVDPR1";
++#pragma comment(linker, "/include:modavd_fishtank_present_protocol")
++#endif
+ #include "agents/ime_agent.h"
+ #include "fishtank_agents.h"
+ #include "grpc/FishtankGrpcServer.h"
+@@ -552,6 +558,9 @@ extern "C" int modavdHostFgCapabilitiesJson();
+ int main(int argc, char* argv[]) {
+ #ifdef _WIN32
+     if(argc==2&&strcmp(argv[1],"--host-fg-capabilities-json")==0)return modavdHostFgCapabilitiesJson();
++    // Consume inherited ends before Qt/other child processes can inherit them.
++    std::shared_ptr<android::fishtank::ExplicitPresentReceiver> presentReceiver =
++            android::fishtank::ExplicitPresentReceiver::open();
+ #endif
+     base_configure_logs(kLogDefaultOptions);
+     injectFishtankConsoleAgents();
+@@ -744,13 +753,46 @@ int main(int argc, char* argv[]) {
+     LOG(INFO) << "Spawn winsys loop";
+     skin_winsys_spawn_thread(false, &messagePump, 0, nullptr);
+     skin_winsys_report_entering_main_loop();
++#ifdef _WIN32
++    // Private pipe ends were inherited only on the manager's paired launch.
++    // The ordinary RGB stream is independent, even if no lease ever arrives.
++    auto nativeReady = std::make_shared<std::atomic<bool>>(false);
++    if (presentReceiver && window && engineWatcher && !opts->qt_hide_window) {
++        // Wait for the real configured native DLSS presenter to accept a
++        // normal frame. Never advertise renderer-input support on request alone.
++        auto* timer = new QTimer(window);
++        QObject::connect(timer, &QTimer::timeout, window, [window, timer, nativeReady] {
++            if (window->canReceiveExplicitRendererFrame()) {
++                nativeReady->store(true, std::memory_order_release);
++                timer->stop();
++            }
++        });
++        timer->start(10);
++        presentReceiver->start(*engineWatcher, [nativeReady] {
++            return nativeReady->load(std::memory_order_acquire);
++        }, [window](auto frame) {
++            window->postExplicitRendererFrame(std::move(frame));
++        });
++    }
++#endif
+     if (window && engineWatcher) {
+-        window->setEngineExitCleanup([watcher = engineWatcher.get()] {
++        window->setEngineExitCleanup([watcher = engineWatcher.get()
++#ifdef _WIN32
++                , receiver = presentReceiver
++#endif
++        ] {
++#ifdef _WIN32
++            if (receiver) receiver->stop();
++#endif
+             watcher->stop();
+         });
+         engineWatcher->start([window] { window->notifyEngineExited(); });
+     }
+     skin_winsys_enter_main_loop(false);
++#ifdef _WIN32
++    if (presentReceiver) presentReceiver->stop();
++    presentReceiver.reset();
++#endif
+     engineWatcher.reset();
+ 
+     LOG(INFO) << "Completed main loop";
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 145ea44..02a1a8b 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -5570,6 +5570,21 @@ void EmulatorQtWindow::pollEngineExit() {
+     }
+ }
+ 
++#ifdef _WIN32
++bool EmulatorQtWindow::canReceiveExplicitRendererFrame() const {
++    return mHostNative && !mClearedForQuit && !mClosed &&
++           mHostNative->canReceiveExplicitRendererFrame();
++}
++void EmulatorQtWindow::postExplicitRendererFrame(
++        std::shared_ptr<modavd::frame_inputs::PendingRendererFrame> frame) {
++    QMetaObject::invokeMethod(this, [this, frame = std::move(frame)]() mutable {
++        if (mHostNative && !mClearedForQuit && !mClosed) {
++            mHostNative->enqueueExplicitRendererFrame(std::move(frame));
++        }
++    }, Qt::QueuedConnection);
++}
++#endif
++
+ void EmulatorQtWindow::setEngineExitCleanup(std::function<void()> cleanup) {
+     mEngineExitCleanup = std::move(cleanup);
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 46d9032..2925050 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -30,6 +30,7 @@
+ #include "android/skin/qt/guest-screen-image.h"
+ #ifdef _WIN32
+ #include "android/skin/qt/host-native-frame-window.h"
++namespace modavd::frame_inputs { class PendingRendererFrame; }
+ #endif
+ #include "android/skin/qt/modavd-keymap.h"
+ #include "android/skin/qt/error-dialog.h"
+@@ -273,6 +274,12 @@ public:
+     // Registers a callback invoked before the window is destroyed (on quit) to
+     // stop and join any external engine watcher thread.
+     void setEngineExitCleanup(std::function<void()> cleanup);
++#ifdef _WIN32
++    // Bounded trusted frame pipe callback. Never pair it to a QImage or
++    // shared-memory timestamp; a dropped queued lease retires by ownership.
++    void postExplicitRendererFrame(std::shared_ptr<modavd::frame_inputs::PendingRendererFrame> frame);
++    bool canReceiveExplicitRendererFrame() const;
++#endif
+     // Windows ending the session: WM_QUERYENDSESSION (returns whether to
+     // refuse it) and WM_ENDSESSION (|ending| is its wParam).
+     bool queryEndSession(bool critical);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-present-ipc.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-present-ipc.h
+new file mode 100644
+index 0000000..d1b515e
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-present-ipc.h
+@@ -0,0 +1,209 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "explicit-render-input-contract.h"
++
++namespace modavd::frame_inputs::ipc {
++
++// Host-only pipe ABI. Never expose on a guest port or the pixel mapping.
++// Integers here name receiver-owned, DuplicateHandle-transferred Win32
++// handles, not native pointers, guest handles, or sender HANDLE values.
++// Decoding alone is NOT authentication, does not own or close any HANDLE,
++// and cannot publish a Submission or authorize SDK calls.
++constexpr uint32_t kPresentMagic = 0x3150464d; // MFP1
++constexpr uint32_t kAckMagic = 0x3141464d; // MFA1
++constexpr uint32_t kHelloMagic = 0x4850464d; // MFPH
++constexpr size_t kHelloBytes=32;
++constexpr uint32_t kIpcVersion = 1;
++constexpr size_t kPresentBytes = 1024, kAckBytes = 48;
++static_assert(kPresentBytes == 16 + 60 + 24 + kWireBytes + kRoles * 88 + 2 * 32);
++static_assert(kAckBytes == 16 + 24 + 8);
++
++struct PresentToken {
++    uint64_t epoch=0, frame=0, serial=0;
++    bool valid() const noexcept { return epoch && frame && serial; }
++    bool operator==(const PresentToken& b) const noexcept {
++        return epoch==b.epoch && frame==b.frame && serial==b.serial;
++    }
++};
++struct ResourceTransfer {
++    ObjectId object{}, allocation{};
++    uint64_t allocationOffset=0, allocationBytes=0;
++    uint32_t width=0,height=0,samples=0,mips=0,layers=0;
++    Role role=Role::Count;
++    Format format=Format::Rgba8Unorm;
++    Layout layout=Layout::Undefined;
++    uint64_t receiverHandle=0;
++};
++struct TimelineTransfer {
++    ObjectId object{};
++    uint64_t value=0, receiverHandle=0;
++};
++struct PresentPacket {
++    Producer producer{};
++    PresentToken token{};
++    FrameMetadata metadata{};
++    std::array<ResourceTransfer,kRoles> resources{};
++    TimelineTransfer ready{}, retired{};
++};
++// Retired means consumer completed or skipped and its GPU accesses are
++// drained. Close all transferred handle ownership before ACK. The exporter
++// still checks its own ready/retired timelines before releasing registry pins.
++enum class Disposition:uint32_t { Presented=1, Dropped=2, Rejected=3, NeverConsumed=4 };
++enum class HelloKind:uint32_t { Engine=1, Receiver=2 };
++struct Hello {
++    HelloKind kind=HelloKind::Engine;
++    uint32_t enginePid=0, receiverPid=0;
++    // Receiver process handle duplicated INTO the exact engine process,
++    // by a receiver already authenticated on the inherited pipe.
++    uint64_t receiverHandle=0;
++};
++struct RetireAck {
++    PresentToken token{};
++    Disposition disposition=Disposition::Rejected;
++    uint64_t retiredValue=0;
++};
++
++namespace wire {
++template<size_t N> struct Writer {
++    std::array<uint8_t,N> b{};
++    size_t off=0;
++    void u32(uint32_t x){for(unsigned i=0;i<4;++i)b[off++]=uint8_t(x>>(8*i));}
++    void u64(uint64_t x){for(unsigned i=0;i<8;++i)b[off++]=uint8_t(x>>(8*i));}
++    void object(const ObjectId& o){u64(o.id);u64(o.generation);}
++    void token(const PresentToken& t){u64(t.epoch);u64(t.frame);u64(t.serial);}
++    void producer(const Producer& p){
++        u64(p.instance);u64(p.channel);u64(p.device);u64(p.generation);
++        u64(p.adapter);u64(p.surface);u64(p.surfaceGeneration);u32(p.queueFamily);
++    }
++    template<size_t M> void bytes(const std::array<uint8_t,M>& x){
++        std::copy(x.begin(),x.end(),b.begin()+off);off+=M;
++    }
++};
++struct Reader {
++    const uint8_t* b;size_t off=0;
++    uint32_t u32(){uint32_t x=0;for(unsigned i=0;i<4;++i)x|=uint32_t(b[off++])<<(8*i);return x;}
++    uint64_t u64(){uint64_t x=0;for(unsigned i=0;i<8;++i)x|=uint64_t(b[off++])<<(8*i);return x;}
++    ObjectId object(){return {u64(),u64()};}
++    PresentToken token(){return {u64(),u64(),u64()};}
++    Producer producer(){
++        Producer p;p.instance=u64();p.channel=u64();p.device=u64();p.generation=u64();
++        p.adapter=u64();p.surface=u64();p.surfaceGeneration=u64();p.queueFamily=u32();return p;
++    }
++};
++} // namespace wire
++
++inline bool validHandle(uint64_t h) noexcept { return h && h!=UINT64_MAX; }
++inline bool validPacket(const PresentPacket& p) noexcept {
++    if(!p.producer.valid()||!p.token.valid()||p.metadata.epoch!=p.token.epoch||
++       p.metadata.frame!=p.token.frame||!validMetadata(p.metadata)) return false;
++    std::array<uint64_t,kRoles+2> handles{};
++    size_t hc=0;
++    auto addHandle=[&](uint64_t h){
++        if(!validHandle(h)||std::find(handles.begin(),handles.begin()+hc,h)!=handles.begin()+hc)return false;
++        handles[hc++]=h;return true;
++    };
++    for(size_t i=0;i<kRoles;++i){
++        const auto& r=p.resources[i];
++        if(r.role!=Role(i)||!r.object.valid()||!r.allocation.valid()||
++           !r.allocationBytes||r.allocationOffset>UINT64_MAX-r.allocationBytes||
++           r.width!=p.metadata.renderWidth||r.height!=p.metadata.renderHeight||
++           r.samples!=1||r.mips!=1||r.layers!=1||!addHandle(r.receiverHandle))return false;
++        if(r.role==Role::Depth){
++            if(!((r.format==Format::D32Float&&r.layout==Layout::DepthRead)||
++                 (r.format==Format::R32Float&&r.layout==Layout::ShaderRead)))return false;
++        } else if(r.layout!=Layout::ShaderRead||
++            r.format!=(r.role==Role::PreHudColor?Format::Rgba8Unorm:
++                       r.role==Role::Motion?Format::Rg32Float:Format::R8Unorm))return false;
++        for(size_t j=0;j<i;++j){
++            const auto& q=p.resources[j];
++            if(r.object==q.object||
++               (r.allocation==q.allocation&&r.allocationOffset<q.allocationOffset+q.allocationBytes&&
++                q.allocationOffset<r.allocationOffset+r.allocationBytes))return false;
++        }
++    }
++    return p.ready.object.valid()&&p.retired.object.valid()&&!(p.ready.object==p.retired.object)&&
++           p.ready.value&&p.retired.value&&addHandle(p.ready.receiverHandle)&&addHandle(p.retired.receiverHandle);
++}
++
++inline std::array<uint8_t,kHelloBytes> encodeHello(const Hello& h) {
++    wire::Writer<kHelloBytes> w;
++    w.u32(kHelloMagic);w.u32(kIpcVersion);w.u32(kHelloBytes);w.u32(uint32_t(h.kind));
++    w.u32(h.enginePid);w.u32(h.receiverPid);w.u64(h.receiverHandle);return w.b;
++}
++inline bool decodeHello(const uint8_t* bytes,size_t len,Hello& out) {
++    if(!bytes||len!=kHelloBytes)return false;
++    wire::Reader r{bytes};
++    if(r.u32()!=kHelloMagic||r.u32()!=kIpcVersion||r.u32()!=kHelloBytes)return false;
++    const uint32_t kind=r.u32();if(kind<1||kind>2)return false;
++    Hello h;h.kind=HelloKind(kind);h.enginePid=r.u32();h.receiverPid=r.u32();h.receiverHandle=r.u64();
++    if(!h.enginePid||r.off!=len)return false;
++    if(h.kind==HelloKind::Engine ? (h.receiverPid||h.receiverHandle) :
++       (!h.receiverPid||h.receiverPid==h.enginePid||!validHandle(h.receiverHandle)))return false;
++    out=h;return true;
++}
++inline std::array<uint8_t,kPresentBytes> encodePresent(const PresentPacket& p) {
++    wire::Writer<kPresentBytes> w;
++    w.u32(kPresentMagic);w.u32(kIpcVersion);w.u32(kPresentBytes);w.u32(0);
++    w.producer(p.producer);w.token(p.token);w.bytes(encodeMetadata(p.metadata));
++    for(const auto& r:p.resources){
++        w.object(r.object);w.object(r.allocation);w.u64(r.allocationOffset);w.u64(r.allocationBytes);
++        w.u32(r.width);w.u32(r.height);w.u32(r.samples);w.u32(r.mips);w.u32(r.layers);
++        w.u32(uint32_t(r.role));w.u32(uint32_t(r.format));w.u32(uint32_t(r.layout));w.u64(r.receiverHandle);
++    }
++    for(const auto* t:{&p.ready,&p.retired}){
++        w.object(t->object);w.u64(t->value);w.u64(t->receiverHandle);
++    }
++    return w.b;
++}
++inline bool decodePresent(const uint8_t* bytes,size_t len,PresentPacket& out) {
++    if(!bytes||len!=kPresentBytes)return false;
++    wire::Reader r{bytes};
++    if(r.u32()!=kPresentMagic||r.u32()!=kIpcVersion||r.u32()!=kPresentBytes||r.u32()!=0)return false;
++    PresentPacket p;p.producer=r.producer();p.token=r.token();
++    if(!decodeMetadata(bytes+r.off,kWireBytes,p.metadata))return false;
++    r.off+=kWireBytes;
++    for(auto& x:p.resources){
++        x.object=r.object();x.allocation=r.object();x.allocationOffset=r.u64();x.allocationBytes=r.u64();
++        x.width=r.u32();x.height=r.u32();x.samples=r.u32();x.mips=r.u32();x.layers=r.u32();
++        const auto role=r.u32(),format=r.u32(),layout=r.u32();
++        if(role>=uint32_t(Role::Count)||format>uint32_t(Format::R8Unorm)||layout>uint32_t(Layout::DepthRead))return false;
++        x.role=Role(role);x.format=Format(format);x.layout=Layout(layout);x.receiverHandle=r.u64();
++    }
++    for(auto* t:{&p.ready,&p.retired}){t->object=r.object();t->value=r.u64();t->receiverHandle=r.u64();}
++    if(r.off!=len||!validPacket(p))return false;
++    out=std::move(p);return true;
++}
++inline std::array<uint8_t,kAckBytes> encodeAck(const RetireAck& a){
++    wire::Writer<kAckBytes> w;
++    w.u32(kAckMagic);w.u32(kIpcVersion);w.u32(kAckBytes);w.u32(uint32_t(a.disposition));
++    w.token(a.token);w.u64(a.retiredValue);return w.b;
++}
++inline bool decodeAck(const uint8_t* bytes,size_t len,RetireAck& out){
++    if(!bytes||len!=kAckBytes)return false;
++    wire::Reader r{bytes};
++    if(r.u32()!=kAckMagic||r.u32()!=kIpcVersion||r.u32()!=kAckBytes)return false;
++    const auto disp=r.u32();if(disp<1||disp>4)return false;
++    RetireAck a;a.disposition=Disposition(disp);a.token=r.token();a.retiredValue=r.u64();
++    if(!a.token.valid()||!a.retiredValue||r.off!=len)return false;
++    out=a;return true;
++}
++
++// Per authenticated connection, never reset merely on a malformed packet.
++// New sessions require a new launcher-owned channel. Receiver may drop older
++// pending frames but must never acquire or replay an older serial/epoch/frame.
++// No timestamps are compared to an unrelated RGB capture.
++class ReceiveOrder {
++public:
++    bool accept(const PresentPacket& p) noexcept {
++        if(!validPacket(p))return false;
++        if(mBound&&!(mProducer==p.producer))return false;
++        if(mLast.valid()&&(p.token.serial<=mLast.serial||p.token.epoch<mLast.epoch||
++           (p.token.epoch==mLast.epoch&&p.token.frame<=mLast.frame)))return false;
++        mProducer=p.producer;mBound=true;mLast=p.token;return true;
++    }
++private:
++    Producer mProducer{};
++    PresentToken mLast{};
++    bool mBound=false;
++};
++} // namespace modavd::frame_inputs::ipc

@@ -1,0 +1,302 @@
+--- a/services/surfaceflinger/CompositionEngine/src/Display.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/Display.cpp
+@@ -38,11 +38,56 @@
+ #pragma clang diagnostic pop // ignored "-Wconversion"
+ 
+ #include "PowerAdvisor/PowerAdvisor.h"
++#include "ModavdPresentBroker.h"
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <thread>
+ 
+ using aidl::android::hardware::graphics::composer3::Capability;
+ using aidl::android::hardware::graphics::composer3::DisplayCapability;
+ 
+ namespace android::compositionengine::impl {
++namespace {
++using namespace modavd::present;
++Channel& presentBroker() {
++    static auto* channel = new Channel("/dev/vport0p28");
++    return *channel;
++}
++// Wait for real display retirement off the composition thread. No waiting
++// for GPU work on the SF render thread and no unbounded frame queue.
++class PresentCommitWorker {
++public:
++    PresentCommitWorker() { std::thread([this]{ run(); }).detach(); }
++    bool enqueue(Packet p, const sp<Fence>& f) {
++        std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
++        if (!lock.owns_lock() || queue_.size()>=3) return false;
++        queue_.emplace_back(p,f); ready_.notify_one(); return true;
++    }
++private:
++    void run() {
++        for (;;) {
++            std::pair<Packet,sp<Fence>> next;
++            {
++                std::unique_lock<std::mutex> lock(mu_);
++                ready_.wait(lock,[this]{return !queue_.empty();});
++                next=std::move(queue_.front()); queue_.pop_front();
++            }
++            const bool ok=next.second && next.second->isValid() &&
++                next.second->wait(50)==NO_ERROR &&
++                Fence::isValidTimestamp(next.second->getSignalTime());
++            presentBroker().send(next.first,ok?SfCommit:Cancel);
++        }
++    }
++    std::mutex mu_;
++    std::condition_variable ready_;
++    std::deque<std::pair<Packet,sp<Fence>>> queue_;
++};
++PresentCommitWorker& commitWorker() {
++    static auto* worker = new PresentCommitWorker;
++    return *worker;
++}
++}  // namespace
+ 
+ std::shared_ptr<Display> createDisplay(
+         const compositionengine::CompositionEngine& compositionEngine,
+@@ -429,13 +474,74 @@
+         mPowerAdvisor->setHwcPresentDelayedTime(*halDisplayIdOpt, *getState().earliestPresentTime);
+     }
+ 
+-    hwc.presentAndGetReleaseFences(*halDisplayIdOpt, getState().earliestPresentTime);
++    // Only the actual, unrotated, opaque single-buffer hardware layer can
++    // establish a renderer lease. Client targets, overlays and uncertain
++    // geometry do not carry the application's semantic render inputs.
++    Packet brokerFrame{};
++    bool reserved=false;
++    const auto& output=getState();
++    const auto physicalId=getDisplayIdVariant().and_then(asPhysicalDisplayId);
++    if (physicalId && output.isEnabled && output.usesDeviceComposition &&
++        !output.usesClientComposition && !hwc.getValidateSkipped(*halDisplayIdOpt) &&
++        output.displaySpace.getOrientation()==ui::ROTATION_0) {
++        const auto hwDisplay=hwc.fromPhysicalDisplayId(*physicalId);
++        const auto rect=output.displaySpace.getBoundsAsRect();
++        const compositionengine::OutputLayer* candidate=nullptr;
++        bool ambiguous=false;
++        for (const auto* layer:getOutputLayersOrderedByZ()) {
++            if (layer->getState().visibleRegion.isEmpty()) continue;
++            if (candidate) { ambiguous=true; break; }
++            candidate=layer;
++        }
++        if (hwDisplay && candidate && !ambiguous && !rect.isEmpty()) {
++            const auto& state=candidate->getState();
++            const auto* fe=candidate->getLayerFE().getCompositionState();
++            const auto* hwLayer=candidate->getHwcLayer();
++            using Composition=aidl::android::hardware::graphics::composer3::Composition;
++            if (fe && hwLayer && fe->buffer && fe->frameNumber &&
++                fe->isVisible && fe->isOpaque && fe->alpha==1.f &&
++                !fe->isSecure && !fe->hasProtectedContent && !fe->sidebandStream &&
++                !(fe->buffer->getUsage()&GraphicBuffer::USAGE_PROTECTED) &&
++                fe->colorTransformIsIdentity && !fe->backgroundBlurRadius &&
++                !fe->isTextureSamplingBehind &&
++                state.hwc && state.hwc->hwcCompositionType==Composition::DEVICE &&
++                !state.hwc->stateOverridden && !state.hwc->layerSkipped &&
++                !state.hwc->luts && !state.overrideInfo.buffer &&
++                state.hwc->modavdConfirmedFrame==fe->frameNumber &&
++                state.hwc->modavdConfirmedBuffer==fe->buffer->getId() &&
++                !state.forceClientComposition && state.coveredRegion.isEmpty() &&
++                state.shadowRegion.isEmpty() && state.outputSpaceVisibleRegion.isRect() &&
++                state.outputSpaceVisibleRegion.getBounds()==rect && state.displayFrame==rect &&
++                state.bufferTransform==static_cast<Hwc2::Transform>(0) &&
++                state.sourceCrop==rect.toFloatRect() &&
++                fe->buffer->getWidth()==static_cast<uint32_t>(rect.width()) &&
++                fe->buffer->getHeight()==static_cast<uint32_t>(rect.height())) {
++                static std::atomic<uint64_t> serial{1};
++                brokerFrame.op=SfReserve; brokerFrame.flags=kEligible;
++                brokerFrame.serial=serial.fetch_add(1,std::memory_order_relaxed);
++                brokerFrame.frame=fe->frameNumber; brokerFrame.bufferId=fe->buffer->getId();
++                brokerFrame.display=static_cast<uint64_t>(*hwDisplay);
++                brokerFrame.layer=static_cast<uint64_t>(hwLayer->getId());
++                brokerFrame.width=fe->buffer->getWidth(); brokerFrame.height=fe->buffer->getHeight();
++                if (brokerFrame.serial && brokerFrame.bufferId)
++                    reserved=presentBroker().reserve(brokerFrame);
++            }
++        }
++    }
++    const auto presentStatus=hwc.presentAndGetReleaseFences(*halDisplayIdOpt,
++                                                            getState().earliestPresentTime);
+ 
+     if (isPowerHintSessionEnabled()) {
+         mPowerAdvisor->setHwcPresentTiming(*halDisplayIdOpt, startTime, TimePoint::now());
+     }
+ 
+     fences.presentFence = hwc.getPresentFence(*halDisplayIdOpt);
++    if (reserved) {
++        if (presentStatus!=NO_ERROR || !fences.presentFence || !fences.presentFence->isValid() ||
++            !commitWorker().enqueue(brokerFrame,fences.presentFence)) {
++            presentBroker().send(brokerFrame,Cancel);
++        }
++    }
+ 
+     // TODO(b/121291683): Change HWComposer call to return entire map
+     for (const auto* layer : getOutputLayersOrderedByZ()) {
+--- /dev/null
++++ b/services/surfaceflinger/CompositionEngine/src/ModavdPresentBroker.h
+@@ -0,0 +1,134 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <fcntl.h>
++#include <mutex>
++#include <poll.h>
++#include <unistd.h>
++
++namespace modavd::present {
++constexpr uint32_t kMagic = 0x3252504d;
++constexpr uint32_t kEligible = 1;
++constexpr size_t kWireSize = 96;
++enum Op : uint16_t { Hello=0, SfReserve=1, HwcQuery=2, HwcCommit=3, SfCommit=4, Cancel=5 };
++constexpr uint16_t kReply = 0x8000;
++struct Packet {
++    uint16_t op = Hello;
++    uint32_t flags = 0;
++    uint64_t serial = 0, frame = 0, bufferId = 0, display = 0, layer = 0;
++    uint32_t source = 0, target = 0, width = 0, height = 0;
++    uint64_t nonceLo=0, nonceHi=0;
++};
++using Wire = std::array<uint8_t, kWireSize>;
++inline void put(Wire& w, size_t at, uint64_t v, size_t n) {
++    for (size_t i=0; i<n; ++i) w[at+i] = static_cast<uint8_t>(v >> (8*i));
++}
++inline uint64_t get(const Wire& w, size_t at, size_t n) {
++    uint64_t v = 0;
++    for (size_t i=0; i<n; ++i) v |= uint64_t(w[at+i]) << (8*i);
++    return v;
++}
++inline Wire encode(const Packet& p) {
++    Wire w{};
++    put(w,0,kMagic,4); put(w,4,2,2); put(w,6,p.op,2); put(w,8,kWireSize,4);
++    put(w,12,p.flags,4); put(w,16,p.serial,8); put(w,24,p.frame,8);
++    put(w,32,p.bufferId,8); put(w,40,p.display,8); put(w,48,p.layer,8);
++    put(w,56,p.source,4); put(w,60,p.target,4); put(w,64,p.width,4);
++    put(w,68,p.height,4); put(w,80,p.nonceLo,8); put(w,88,p.nonceHi,8);
++    return w;
++}
++inline bool decode(const Wire& w, Packet& p) {
++    if (get(w,0,4)!=kMagic || get(w,4,2)!=2 || get(w,8,4)!=kWireSize ||
++        get(w,72,8)!=0 || (get(w,12,4)&~uint64_t(kEligible))) return false;
++    p.op=static_cast<uint16_t>(get(w,6,2)); p.flags=static_cast<uint32_t>(get(w,12,4));
++    p.serial=get(w,16,8); p.frame=get(w,24,8); p.bufferId=get(w,32,8);
++    p.display=get(w,40,8); p.layer=get(w,48,8);
++    p.source=static_cast<uint32_t>(get(w,56,4)); p.target=static_cast<uint32_t>(get(w,60,4));
++    p.width=static_cast<uint32_t>(get(w,64,4)); p.height=static_cast<uint32_t>(get(w,68,4));
++    p.nonceLo=get(w,80,8); p.nonceHi=get(w,88,8);
++    const bool nonzero=(p.nonceLo|p.nonceHi)!=0;
++    const bool expectsToken=p.op==(HwcQuery|kReply) && p.flags==kEligible;
++    return nonzero==expectsToken;
++}
++inline bool same(const Packet& a,const Packet& b) {
++    return a.flags==b.flags && a.serial==b.serial && a.frame==b.frame &&
++            a.bufferId==b.bufferId && a.display==b.display && a.layer==b.layer &&
++            a.source==b.source && a.target==b.target && a.width==b.width && a.height==b.height &&
++            a.nonceLo==b.nonceLo && a.nonceHi==b.nonceHi;
++}
++// One endpoint per trusted Android service. No app-accessible graphics pipe is used.
++// A partial message or timeout invalidates the transport for this process; ordinary
++// presentation continues. A new guest service/VM session negotiates from scratch.
++class Channel {
++public:
++    explicit Channel(const char* path): path_(path) {}
++    bool reserve(Packet& p) {
++        Packet reply{};
++        if (!exchange(p,reply) || !same(p,reply)) return false;
++        return reply.flags == kEligible;
++    }
++    bool query(Packet& p) {
++        Packet reply{};
++        if (!exchange(p,reply) || reply.flags != kEligible || !reply.serial ||
++            !reply.frame || !reply.bufferId || !(reply.nonceLo|reply.nonceHi) || reply.display!=p.display ||
++            reply.layer!=p.layer || reply.source!=p.source || reply.target!=p.target ||
++            reply.width!=p.width || reply.height!=p.height) return false;
++        p=reply; return true;
++    }
++    void send(Packet p, Op op) {
++        p.op=op; p.nonceLo=0; p.nonceHi=0;
++        std::unique_lock<std::mutex> lock(mu_,std::try_to_lock);
++        if (!lock.owns_lock() || fd_<0 || disabled_) return;
++        if (!writeExact(p)) disable();
++    }
++private:
++    static constexpr int kAckMs=1;
++    bool exchange(const Packet& p,Packet& r) {
++        std::unique_lock<std::mutex> lock(mu_,std::try_to_lock);
++        if (!lock.owns_lock() || !connect()) return false;
++        if (!exchangeRaw(p,r)) { disable(); return false; }
++        return true;
++    }
++    bool connect() {
++        if (disabled_) return false;
++        if (fd_>=0) return true;
++        fd_=open(path_,O_RDWR|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW);
++        if (fd_<0) { disabled_=true; return false; }
++        Packet h{},r{};
++        if (!exchangeRaw(h,r) || !same(h,r)) { disable(); return false; }
++        return true;
++    }
++    bool writeExact(const Packet& p) {
++        const Wire w=encode(p);
++        return write(fd_,w.data(),w.size())==static_cast<ssize_t>(w.size());
++    }
++    bool exchangeRaw(const Packet& p,Packet& r) {
++        if (!writeExact(p)) return false;
++        Wire w{};
++        size_t off=0;
++        const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(kAckMs);
++        do {
++            pollfd q{fd_,POLLIN,0};
++            if (poll(&q,1,kAckMs)<=0 || !(q.revents&POLLIN) ||
++                (q.revents&(POLLERR|POLLHUP|POLLNVAL))) return false;
++            auto n=read(fd_,w.data()+off,w.size()-off);
++            if (n<=0) return false;
++            off+=static_cast<size_t>(n);
++            if (off==w.size()) return decode(w,r) && r.op==(p.op|kReply);
++        } while (std::chrono::steady_clock::now()<deadline);
++        return false;
++    }
++    void disable() {
++        if (fd_>=0) close(fd_);
++        fd_=-1; disabled_=true;
++    }
++    const char* path_;
++    int fd_=-1;
++    bool disabled_=false;
++    std::mutex mu_;
++};
++} // namespace modavd::present
+--- a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/OutputLayerCompositionState.h
++++ b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/OutputLayerCompositionState.h
+@@ -153,6 +153,8 @@
+         // The previously-active buffer for this layer.
+         uint64_t activeBufferId;
+         uint32_t activeBufferSlot;
++        uint64_t modavdConfirmedFrame=0;
++        uint64_t modavdConfirmedBuffer=0;
+ 
+         // Set to true when overridden info has been sent to HW composer
+         bool stateOverridden = false;
+--- a/services/surfaceflinger/CompositionEngine/src/OutputLayer.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/OutputLayer.cpp
+@@ -1069,11 +1069,16 @@
+         state.hwc->activeBufferSlot = hwcSlotAndBuffer.slot;
+     }
+ 
++    editState().hwc->modavdConfirmedFrame=0;
++    editState().hwc->modavdConfirmedBuffer=0;
+     if (auto error = hwcLayer->setBuffer(hwcSlotAndBuffer.slot, hwcSlotAndBuffer.buffer, hwcFence);
+         error != hal::Error::NONE) {
+         ALOGE("[%s] Failed to set buffer %p: %s (%d)", getLayerFE().getDebugName(),
+               hwcSlotAndBuffer.buffer->handle, to_string(error).c_str(),
+               static_cast<int32_t>(error));
++    } else if (!skipLayer && !getState().overrideInfo.buffer && outputIndependentState.buffer) {
++        editState().hwc->modavdConfirmedFrame=outputIndependentState.frameNumber;
++        editState().hwc->modavdConfirmedBuffer=outputIndependentState.buffer->getId();
+     }
+ }
+ 

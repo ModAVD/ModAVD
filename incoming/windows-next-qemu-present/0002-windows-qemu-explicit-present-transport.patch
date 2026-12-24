@@ -1,0 +1,161 @@
+From 32b0490e8c48d66d09559bdcb7f63972ae88b71e Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 21:28:36 +0900
+Subject: [PATCH] windows-qemu: bind the renderer lease transport
+
+---
+ hw/char/modavd-present-port.c | 113 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 113 insertions(+)
+
+diff --git a/hw/char/modavd-present-port.c b/hw/char/modavd-present-port.c
+index 8d8dad8..03c2d31 100644
+--- a/hw/char/modavd-present-port.c
++++ b/hw/char/modavd-present-port.c
+@@ -12,6 +12,7 @@
+ #include "qom/object.h"
+ #include "modavd-present-wire.h"
+ #include <windows.h>
++#include <io.h>
+ 
+ #define TYPE_MODAVD_PRESENT_PORT "modavd-present-port"
+ OBJECT_DECLARE_SIMPLE_TYPE(ModavdPresentPort, MODAVD_PRESENT_PORT)
+@@ -21,6 +22,111 @@ typedef int (*PresentRequest)(void *endpoint, const void *request,
+                               uint32_t request_size, void *response,
+                               uint32_t response_capacity);
+ typedef void (*PresentClose)(void *endpoint);
++typedef int (*PresentTransportStart)(uint64_t read_handle, uint64_t write_handle);
++typedef int (*PresentTransportReady)(void);
++typedef void (*PresentTransportStop)(void);
++
++/* CRT descriptors 3/4 are specifically inherited by the paired Manager /
++ * Next launcher. Consume them once, early, in the QEMU executable's own CRT.
++ * The DLL receives duplicated raw OS handles, independent of its CRT table.
++ * Guest data cannot choose or reopen the endpoints. */
++static HANDLE producer_read, producer_write;
++static bool transport_considered;
++static HMODULE transport_module;
++static PresentTransportReady transport_ready;
++static PresentTransportStop transport_stop;
++
++static void close_pipe(HANDLE *h)
++{
++    if (*h) {
++        CloseHandle(*h);
++        *h = NULL;
++    }
++}
++
++static void take_present_transport(void)
++{
++    if (transport_considered) {
++        return;
++    }
++    transport_considered = true;
++    const char *value = getenv("MODAVD_PRESENT_PIPE_FDS");
++    if (!value || strcmp(value, "3,4")) {
++        return;
++    }
++    g_unsetenv("MODAVD_PRESENT_PIPE_FDS");
++    intptr_t r = _get_osfhandle(3), w = _get_osfhandle(4);
++    if (r == -1 || w == -1 || !r || !w || r == w ||
++        GetFileType((HANDLE)r) != FILE_TYPE_PIPE ||
++        GetFileType((HANDLE)w) != FILE_TYPE_PIPE) {
++        return;
++    }
++    HANDLE self = GetCurrentProcess();
++    bool ok = DuplicateHandle(self, (HANDLE)r, self, &producer_read,
++                              0, FALSE, DUPLICATE_SAME_ACCESS) &&
++              DuplicateHandle(self, (HANDLE)w, self, &producer_write,
++                              0, FALSE, DUPLICATE_SAME_ACCESS);
++    /* Before allowing any guest request or subprocess, close the actual
++     * inherited descriptors; only these two noninheritable copies remain. */
++    _close(3);
++    _close(4);
++    if (!ok) {
++        close_pipe(&producer_read);
++        close_pipe(&producer_write);
++    }
++}
++
++static bool start_present_transport(void)
++{
++    if (transport_module) {
++        return transport_ready() != 0;
++    }
++    if (!producer_read || !producer_write) {
++        return false;
++    }
++    HMODULE module = NULL;
++    if (!GetModuleHandleExW(0, L"libgfxstream_backend.dll", &module)) {
++        return false;
++    }
++    PresentTransportStart start;
++    PresentTransportReady ready;
++    PresentTransportStop stop;
++    FARPROC proc;
++    QEMU_BUILD_BUG_ON(sizeof(start) != sizeof(proc));
++    QEMU_BUILD_BUG_ON(sizeof(ready) != sizeof(proc));
++    QEMU_BUILD_BUG_ON(sizeof(stop) != sizeof(proc));
++    proc = GetProcAddress(module, "stream_renderer_modavd_present_transport_start");
++    memcpy(&start, &proc, sizeof(start));
++    proc = GetProcAddress(module, "stream_renderer_modavd_present_transport_ready");
++    memcpy(&ready, &proc, sizeof(ready));
++    proc = GetProcAddress(module, "stream_renderer_modavd_present_transport_stop");
++    memcpy(&stop, &proc, sizeof(stop));
++    if (!start || !ready || !stop ||
++        start((uint64_t)(uintptr_t)producer_read,
++              (uint64_t)(uintptr_t)producer_write) != 1) {
++        FreeLibrary(module);
++        return false;
++    }
++    /* On success ownership transferred to renderer IPC worker. */
++    producer_read = producer_write = NULL;
++    transport_module = module;
++    transport_ready = ready;
++    transport_stop = stop;
++    return ready() != 0;
++}
++
++static void stop_present_transport(void)
++{
++    if (transport_module) {
++        transport_stop();
++        FreeLibrary(transport_module);
++        transport_module = NULL;
++        transport_ready = NULL;
++        transport_stop = NULL;
++    }
++    close_pipe(&producer_read);
++    close_pipe(&producer_write);
++}
+ 
+ struct ModavdPresentPort {
+     VirtIOSerialPort parent_obj;
+@@ -124,6 +230,11 @@ static bool open_pair(void)
+         reset_pair();
+         return false;
+     }
++    /* No guest HELLO can claim support before the actual renderer IPC
++     * handshake has completed and registry/broker is installed. */
++    if (!start_present_transport()) {
++        return false;
++    }
+     /* Register both roles before the first HELLO, regardless of guest
+      * service startup order. Each guest service still has to negotiate
+      * on its private node; possession of a renderer context is not enough. */
+@@ -278,6 +389,7 @@ static void present_realize(DeviceState *dev, Error **errp)
+         error_setg(errp, "modavd-present-port requires a unique vport0 controller");
+         return;
+     }
++    take_present_transport();
+     ports[s->role - 1] = s;
+     s->enabled = true;
+     virtio_serial_open(port);
+@@ -290,6 +402,7 @@ static void present_unrealize(DeviceState *dev)
+     if (s->role && ports[s->role - 1] == s) {
+         ports[s->role - 1] = NULL;
+     }
++    stop_present_transport();
+ }
+ 
+ static void present_class_init(ObjectClass *klass, const void *data)

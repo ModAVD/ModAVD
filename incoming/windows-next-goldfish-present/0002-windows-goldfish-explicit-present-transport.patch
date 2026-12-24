@@ -1,0 +1,178 @@
+From ca321fdb32952668e38c378c370d9710597c1c6e Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 21:29:17 +0900
+Subject: [PATCH] windows-goldfish: pass authenticated presentation transport
+ handles
+
+---
+ emulator/launcher/launch_qemu/launch_qemu.cc  | 71 ++++++++++++++++++-
+ .../include/goldfish/async/launch_config.h    |  9 +++
+ emulator/libs/async/libuv_process_launcher.cc | 16 ++++-
+ 3 files changed, 93 insertions(+), 3 deletions(-)
+
+diff --git a/emulator/launcher/launch_qemu/launch_qemu.cc b/emulator/launcher/launch_qemu/launch_qemu.cc
+index fdd2c9f..bb459ae 100644
+--- a/emulator/launcher/launch_qemu/launch_qemu.cc
++++ b/emulator/launcher/launch_qemu/launch_qemu.cc
+@@ -28,6 +28,12 @@
+ #include <sstream>
+ #include <string_view>
+ #include <vector>
++#ifdef _WIN32
++#include <windows.h>
++#include <charconv>
++#include <fcntl.h>
++#include <io.h>
++#endif
+ 
+ // Use ABSL_LOG to avoid conflict with crashpadh logging
+ #include "absl/log/absl_log.h"
+@@ -64,9 +70,61 @@
+ #include "snapshot_device.h"
+ #include "wifi_device.h"
+ 
++#ifdef _WIN32
++// Static ABI marker read by Manager only to decide whether these paired
++// processes understand inherited private pipes. It grants no authorization.
++#pragma section(".mdpr", read)
++extern "C" __declspec(allocate(".mdpr")) const char modavd_launcher_present_protocol[8] = "MAVDPR1";
++#pragma comment(linker, "/include:modavd_launcher_present_protocol")
++#endif
++
+ namespace android::goldfish {
+ namespace {
+ 
++#ifdef _WIN32
++struct PresentPipeDescriptors {
++    std::array<int, 2> fds{-1, -1};
++    ~PresentPipeDescriptors() {
++        for (int fd : fds) if (fd >= 0) _close(fd);
++    }
++};
++static std::shared_ptr<PresentPipeDescriptors> takePresentPipe() {
++    std::array<HANDLE, 2> h{};
++    const char* names[] = {"MODAVD_PRESENT_PIPE_READ", "MODAVD_PRESENT_PIPE_WRITE"};
++    for (unsigned i = 0; i < h.size(); ++i) {
++        char value[32]{};
++        DWORD len = GetEnvironmentVariableA(names[i], value, sizeof(value));
++        // Never forward a raw parent HANDLE environment to another process.
++        SetEnvironmentVariableA(names[i], nullptr);
++        uintptr_t number = 0;
++        if (!len || len >= sizeof(value)) continue;
++        auto parsed = std::from_chars(value, value + len, number);
++        if (parsed.ec != std::errc() || parsed.ptr != value + len || !number) continue;
++        HANDLE candidate = reinterpret_cast<HANDLE>(number);
++        DWORD flags = 0;
++        if (candidate != INVALID_HANDLE_VALUE && GetFileType(candidate) == FILE_TYPE_PIPE &&
++            GetHandleInformation(candidate, &flags) && (flags & HANDLE_FLAG_INHERIT)) h[i] = candidate;
++    }
++    if (!h[0] || !h[1] || h[0] == h[1]) return {};
++    auto out = std::make_shared<PresentPipeDescriptors>();
++    for (unsigned i = 0; i < h.size(); ++i) {
++        // libuv duplicates only the explicit CRT descriptors into the child;
++        // don't broadly inherit the launcher's original HANDLE values.
++        if (!SetHandleInformation(h[i], HANDLE_FLAG_INHERIT, 0)) {
++            for (unsigned j = i; j < h.size(); ++j) CloseHandle(h[j]);
++            return {};
++        }
++        out->fds[i] = _open_osfhandle(reinterpret_cast<intptr_t>(h[i]),
++                _O_BINARY | _O_NOINHERIT | (i == 0 ? _O_RDONLY : _O_WRONLY));
++        if (out->fds[i] < 0) {
++            for (unsigned j = i; j < h.size(); ++j) CloseHandle(h[j]);
++            return {};
++        }
++    }
++    return out;
++}
++#endif
++
+ // QEMU's virtio-serial-pci defaults to max_ports=31, allocating (31 + 1) * 2 =
+ // 64 virtqueues in both host QEMU and the guest virtio_console driver.
+ // LaunchQemu attaches at most 6 ports (logcat_null, logcat, uwb, bluetooth,
+@@ -554,13 +612,24 @@ absl::StatusOr<::goldfish::async::LaunchConfig> LaunchQemu::launch_config() {
+         ABSL_LOG(INFO) << "Emulator launch command: " << absl::StrJoin(printableArgs, " ");
+     }
+ 
+-    return ::goldfish::async::LaunchConfig{
++    ::goldfish::async::LaunchConfig launch{
+         .exe_path = std::move(exe_path),
+         .args = std::move(args),
+         .environment = getEnv(),
+         .new_process_group = true,
+         .stdio_mode = ::goldfish::async::LaunchConfig::StdioMode::kInherit,
+     };
++#ifdef _WIN32
++    launch.environment.erase("MODAVD_PRESENT_PIPE_READ");
++    launch.environment.erase("MODAVD_PRESENT_PIPE_WRITE");
++    launch.environment.erase("MODAVD_PRESENT_PIPE_FDS");
++    if (auto pipes = takePresentPipe()) {
++        launch.present_pipe_fds = pipes->fds;
++        launch.present_pipe_owner = pipes;
++        launch.environment["MODAVD_PRESENT_PIPE_FDS"] = "3,4";
++    }
++#endif
++    return launch;
+ }
+ 
+ }  // namespace android::goldfish
+diff --git a/emulator/libs/async/include/goldfish/async/launch_config.h b/emulator/libs/async/include/goldfish/async/launch_config.h
+index 3ac10c2..3417dc9 100644
+--- a/emulator/libs/async/include/goldfish/async/launch_config.h
++++ b/emulator/libs/async/include/goldfish/async/launch_config.h
+@@ -20,6 +20,9 @@
+ #include <string_view>
+ #include <vector>
+ 
++#include <array>
++#include <memory>
++
+ #include "absl/container/flat_hash_map.h"
+ 
+ namespace goldfish::async {
+@@ -73,6 +76,12 @@ struct LaunchConfig {
+     // returned ManagedProcess is destroyed.
+     OutputCallback pipe_stdout_callback;
+     OutputCallback pipe_stderr_callback;
++
++    // Only the Windows emulator's manager-owned, private GPU frame channel.
++    // uv_spawn duplicates these descriptors into child CRT slots 3 and 4.
++    // shared owner closes both launcher-side endpoints after spawn returns.
++    std::array<int, 2> present_pipe_fds{-1, -1};
++    std::shared_ptr<void> present_pipe_owner;
+ };
+ 
+ }  // namespace goldfish::async
+diff --git a/emulator/libs/async/libuv_process_launcher.cc b/emulator/libs/async/libuv_process_launcher.cc
+index 9f3c23f..9e06956 100644
+--- a/emulator/libs/async/libuv_process_launcher.cc
++++ b/emulator/libs/async/libuv_process_launcher.cc
+@@ -389,7 +389,19 @@ absl::StatusOr<std::unique_ptr<ManagedProcess>> UvProcessLauncher::Launch(
+     }
+ #endif
+ 
+-    uv_stdio_container_t stdio[3]{};
++    uv_stdio_container_t stdio[5]{};
++    unsigned stdio_count = 3;
++#ifdef _WIN32
++    if (config.present_pipe_owner && config.present_pipe_fds[0] >= 0 &&
++        config.present_pipe_fds[1] >= 0 &&
++        config.present_pipe_fds[0] != config.present_pipe_fds[1]) {
++        stdio_count = 5;
++        for (unsigned j = 0; j < 2; ++j) {
++            stdio[3 + j].flags = UV_INHERIT_FD;
++            stdio[3 + j].data.fd = config.present_pipe_fds[j];
++        }
++    }
++#endif
+     // By default (UV_IGNORE), stdio will be connected to /dev/null.
+     switch (stdio_mode) {
+         using enum LaunchConfig::StdioMode;
+@@ -456,7 +468,7 @@ absl::StatusOr<std::unique_ptr<ManagedProcess>> UvProcessLauncher::Launch(
+         .args = args.data(),
+         .env = env.empty() ? nullptr : env.data(),
+         .flags = flags,
+-        .stdio_count = 3,
++        .stdio_count = static_cast<int>(stdio_count),
+         .stdio = stdio,
+     };
+ 
