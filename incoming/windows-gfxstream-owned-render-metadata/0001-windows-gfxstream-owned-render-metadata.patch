@@ -1,0 +1,1430 @@
+From 31d7e72f67d60461b5c94cc9a00f461cd578b6f4 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:39:12 +0800
+Subject: [PATCH] windows-gfxstream: explicit owned renderer metadata transport
+
+Base: Next Gfxstream source tree 399efbb3d8e907944712e57de1d0d0587019928d. Optional modavd_owned_qa_win32_bridge=1 only; default capability zero, authenticated private endpoint and typed same-device resources required. Separate matching guest driver build required; not general game support.
+---
+ host/virtgpu_gfxstream_protocol.h           |   6 +
+ host/virtio_gpu_frontend.cpp                |  14 ++
+ host/virtio_gpu_gfxstream_renderer.cpp      |  36 ++++
+ host/vulkan/BUILD.bazel                     |  48 ++++-
+ host/vulkan/owned-qa-gfxstream-adapter.cpp  |  28 +++
+ host/vulkan/owned-qa-gfxstream-adapter.h    |  13 ++
+ host/vulkan/owned-qa-gfxstream-endpoint.cpp | 144 +++++++++++++
+ host/vulkan/owned-qa-gfxstream-endpoint.h   |  14 ++
+ host/vulkan/owned-qa-native-contract.h      |  51 +++++
+ host/vulkan/owned-qa-private-transport.h    | 103 +++++++++
+ host/vulkan/owned-qa-vk-sender.cpp          | 220 ++++++++++++++++++++
+ host/vulkan/owned-qa-vk-sender.h            |  68 ++++++
+ host/vulkan/owned-qa-wire-adapter.h         |  25 +++
+ host/vulkan/qa_frame_wire.h                 |  34 +++
+ host/vulkan/qa_graphics_metadata.h          |  54 +++++
+ host/vulkan/qa_native_frame_verify.h        |  59 ++++++
+ host/vulkan/vk_decoder_global_state.cpp     | 190 ++++++++++++++++-
+ host/vulkan/vk_decoder_internal_structs.h   |  11 +
+ 18 files changed, 1112 insertions(+), 6 deletions(-)
+ create mode 100644 host/vulkan/owned-qa-gfxstream-adapter.cpp
+ create mode 100644 host/vulkan/owned-qa-gfxstream-adapter.h
+ create mode 100644 host/vulkan/owned-qa-gfxstream-endpoint.cpp
+ create mode 100644 host/vulkan/owned-qa-gfxstream-endpoint.h
+ create mode 100644 host/vulkan/owned-qa-native-contract.h
+ create mode 100644 host/vulkan/owned-qa-private-transport.h
+ create mode 100644 host/vulkan/owned-qa-vk-sender.cpp
+ create mode 100644 host/vulkan/owned-qa-vk-sender.h
+ create mode 100644 host/vulkan/owned-qa-wire-adapter.h
+ create mode 100644 host/vulkan/qa_frame_wire.h
+ create mode 100644 host/vulkan/qa_graphics_metadata.h
+ create mode 100644 host/vulkan/qa_native_frame_verify.h
+
+diff --git a/host/virtgpu_gfxstream_protocol.h b/host/virtgpu_gfxstream_protocol.h
+index 289bdc8..560467b 100644
+--- a/host/virtgpu_gfxstream_protocol.h
++++ b/host/virtgpu_gfxstream_protocol.h
+@@ -131,6 +131,12 @@ struct vulkanCapset {
+     uint32_t hasTraceAsyncCommand;
+     uint32_t hasSetMetadataCommand;
+     uint32_t hasGuestCapabilities;
++    // Field at word 29 exists in the matching Mesa guest ABI. This host
++    // does not advertise reply-less resets unless implemented separately.
++    uint32_t hasAsyncResets;
++    // Word 30. This is a private owned-fixture transport version, NOT
++    // a game or a general render-metadata capability. Zero is unsupported.
++    uint32_t modavdOwnedQaMetadataVersion;
+ };
+ 
+ struct glesCapset {
+diff --git a/host/virtio_gpu_frontend.cpp b/host/virtio_gpu_frontend.cpp
+index c62147e..c7790ad 100644
+--- a/host/virtio_gpu_frontend.cpp
++++ b/host/virtio_gpu_frontend.cpp
+@@ -46,6 +46,12 @@
+ #include "virtgpu_gfxstream_protocol.h"
+ #include "virtio_gpu_timelines.h"
+ 
++#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
++namespace modavd::qa {
++bool ownedQaTransportBound() noexcept;
++}
++#endif
++
+ namespace gfxstream {
+ namespace host {
+ namespace {
+@@ -612,6 +618,14 @@ void VirtioGpuFrontend::fillCaps(uint32_t set, void* caps) {
+             memset(capset, 0, sizeof(*capset));
+ 
+             capset->protocolVersion = 1;
++#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
++            // Advertise only when the exact owned host launcher has
++            // authenticated and bound its inherited private renderer endpoint.
++            // This capability is not permission to tag arbitrary resources:
++            // the scoped decoder still verifies device, object, role and fence.
++            capset->modavdOwnedQaMetadataVersion =
++                modavd::qa::ownedQaTransportBound() ? 1u : 0u;
++#endif
+             capset->ringSize = 12288;
+             capset->bufferSize = 1048576;
+ 
+diff --git a/host/virtio_gpu_gfxstream_renderer.cpp b/host/virtio_gpu_gfxstream_renderer.cpp
+index 001f1df..616f047 100644
+--- a/host/virtio_gpu_gfxstream_renderer.cpp
++++ b/host/virtio_gpu_gfxstream_renderer.cpp
+@@ -41,6 +41,22 @@ extern "C" {
+ #include "vulkan/vulkan_dispatch.h"
+ 
+ 
++#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
++namespace modavd::qa {
++int ownedQaBindFromInheritedEnvironment() noexcept;
++void ownedQaCloseTransport() noexcept;
++}
++namespace {
++// Init failure closes the attached endpoint; successful init keeps it until
++// frontend teardown. No guard activity when the default non-QA path runs.
++struct OwnedQaRendererInitGuard {
++    bool active=false;
++    ~OwnedQaRendererInitGuard() { if(active) modavd::qa::ownedQaCloseTransport(); }
++};
++bool sOwnedQaRendererInit=false;
++}
++#endif
++
+ using namespace std::literals;
+ 
+ using gfxstream::host::FrameBuffer;
+@@ -623,6 +639,14 @@ VG_EXPORT int stream_renderer_get_metrics(struct GfxstreamMetrics* metrics) {
+ 
+ VG_EXPORT int stream_renderer_init(struct stream_renderer_param* stream_renderer_params,
+                                    uint64_t num_params) {
++#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
++    const int ownedQa = modavd::qa::ownedQaBindFromInheritedEnvironment();
++    if (ownedQa < 0) {
++        GFXSTREAM_ERROR("Explicit owned graphics QA transport rejected");
++        return -EINVAL;
++    }
++    OwnedQaRendererInitGuard ownedQaGuard{ownedQa == 1};
++#endif
+     // Required parameters.
+     std::unordered_set<uint64_t> required_params{STREAM_RENDERER_PARAM_USER_DATA,
+                                                  STREAM_RENDERER_PARAM_RENDERER_FLAGS,
+@@ -898,6 +922,12 @@ VG_EXPORT int stream_renderer_init(struct stream_renderer_param* stream_renderer
+         return initRes;
+     }
+ 
++#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
++    if (ownedQaGuard.active) {
++        sOwnedQaRendererInit=true;
++        ownedQaGuard.active=false;
++    }
++#endif
+     GFXSTREAM_INFO("Gfxstream initialized successfully!");
+     return 0;
+ }
+@@ -913,6 +943,12 @@ VG_EXPORT void gfxstream_backend_setup_window(void* native_window_handle, int32_
+ VG_EXPORT void stream_renderer_teardown() {
+     GFXSTREAM_INFO("Gfxstream shutting down.");
+     sFrontend()->teardown();
++#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
++    if (sOwnedQaRendererInit) {
++        modavd::qa::ownedQaCloseTransport();
++        sOwnedQaRendererInit=false;
++    }
++#endif
+     GFXSTREAM_INFO("Gfxstream shut down completed!");
+ }
+ 
+diff --git a/host/vulkan/BUILD.bazel b/host/vulkan/BUILD.bazel
+index 5488597..9de9d6c 100644
+--- a/host/vulkan/BUILD.bazel
++++ b/host/vulkan/BUILD.bazel
+@@ -59,6 +59,42 @@ cc_library(
+     ],
+ )
+ 
++# Deliberately only enabled on the Windows owned-fixture QA build.
++config_setting(
++    name = "owned_qa_win32_bridge",
++    define_values = {"modavd_owned_qa_win32_bridge": "1"},
++    constraint_values = ["@platforms//os:windows"],
++)
++
++cc_library(
++    name = "owned_qa_win32_bridge_impl",
++    srcs = [
++        "owned-qa-vk-sender.cpp",
++        "owned-qa-gfxstream-endpoint.cpp",
++        "owned-qa-gfxstream-adapter.cpp",
++    ],
++    hdrs = [
++        "owned-qa-native-contract.h",
++        "owned-qa-vk-sender.h",
++        "owned-qa-wire-adapter.h",
++        "owned-qa-private-transport.h",
++        "owned-qa-gfxstream-endpoint.h",
++        "owned-qa-gfxstream-adapter.h",
++        "qa_frame_wire.h",
++    ],
++    copts = GFXSTREAM_HOST_COPTS + ["/EHsc"],
++    local_defines = GFXSTREAM_HOST_DEFINES,
++    includes = ["."],
++    linkopts = GFXSTREAM_HOST_LINKOPTS + [
++        "-DEFAULTLIB:d3d12.lib",
++        "-DEFAULTLIB:dxgi.lib",
++        "-DEFAULTLIB:dxguid.lib",
++        "-DEFAULTLIB:bcrypt.lib",
++    ],
++    deps = ["//third_party/vulkan:gfxstream_vulkan_headers"],
++    target_compatible_with = ["@platforms//os:windows"],
++)
++
+ cc_library(
+     name = "gfxstream_vulkan_server",
+     srcs = [
+@@ -117,6 +153,9 @@ cc_library(
+         "vk_decoder.h",
+         "vk_decoder_context.h",
+         "vk_decoder_global_state.h",
++        "qa_graphics_metadata.h",
++        "qa_frame_wire.h",
++        "qa_native_frame_verify.h",
+         "vk_decoder_internal_structs.h",
+         "vk_decoder_snapshot.h",
+         "vk_decoder_snapshot_utils.h",
+@@ -153,6 +192,10 @@ cc_library(
+         ],
+         "//conditions:default": [],
+     }),
++    defines = select({
++        ":owned_qa_win32_bridge": ["MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE=1"],
++        "//conditions:default": [],
++    }),
+     local_defines = GFXSTREAM_HOST_DEFINES,
+     textual_hdrs = [
+         "vk_sub_decoder.cpp",
+@@ -181,7 +224,10 @@ cc_library(
+         "//third_party/renderdoc",
+         "//third_party/vulkan:gfxstream_vulkan_headers",
+         "//third_party/xcb",
+-    ],
++    ] + select({
++        ":owned_qa_win32_bridge": [":owned_qa_win32_bridge_impl"],
++        "//conditions:default": [],
++    }),
+ )
+ 
+ cc_test(
+diff --git a/host/vulkan/owned-qa-gfxstream-adapter.cpp b/host/vulkan/owned-qa-gfxstream-adapter.cpp
+new file mode 100644
+index 0000000..df02557
+--- /dev/null
++++ b/host/vulkan/owned-qa-gfxstream-adapter.cpp
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "owned-qa-gfxstream-adapter.h"
++#include "owned-qa-gfxstream-endpoint.h"
++#include <cstdio>
++namespace modavd::qa {
++OwnedQaBridgeResult ownedQaBridgeCommit(std::unique_ptr<OwnedQaVkSender>& sender,const OwnedQaHostVkContext& context,
++ const QaWireFrame& wire,const QaWireTag& commit,VkFence source,const std::array<OwnedQaVkImage,5>& images) noexcept {
++ bool possiblyReadingSource=false;
++ try {
++  if(!ownedQaTransportBound())return {};
++  if(!sender){auto candidate=std::make_unique<OwnedQaVkSender>();candidate->open(context);sender=std::move(candidate);}
++  auto frame=makeOwnedQaVkFrame(wire,commit,context,sender->adapterLuid(),source,images);
++  if(!frame)return {};
++  possiblyReadingSource=true;
++  if(!sender->submit(*frame)){possiblyReadingSource=false;return {};}
++  if(!sender->waitReady(commit.frameId,5000))return {OwnedQaBridgeOutcome::SourceLifetimeUncertain};
++  possiblyReadingSource=false;
++  auto packet=sender->poll(commit.frameId);
++  Ack receipt{};
++  if(!packet||!ownedQaSendAndAwait(std::move(*packet),receipt)||!sender->retired(commit.frameId))
++    return {OwnedQaBridgeOutcome::TransportFailed};
++  return {OwnedQaBridgeOutcome::Pass,receipt[6],receipt[7],receipt[8]};
++ }catch(const std::exception& e){
++  fprintf(stderr,"OWNED_QA_BRIDGE exception: %s\n",e.what());
++  return {possiblyReadingSource?OwnedQaBridgeOutcome::SourceLifetimeUncertain:OwnedQaBridgeOutcome::Rejected};
++ }catch(...){return {possiblyReadingSource?OwnedQaBridgeOutcome::SourceLifetimeUncertain:OwnedQaBridgeOutcome::Rejected};}
++}
++}
+diff --git a/host/vulkan/owned-qa-gfxstream-adapter.h b/host/vulkan/owned-qa-gfxstream-adapter.h
+new file mode 100644
+index 0000000..55fabbb
+--- /dev/null
++++ b/host/vulkan/owned-qa-gfxstream-adapter.h
+@@ -0,0 +1,13 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "owned-qa-wire-adapter.h"
++namespace modavd::qa {
++bool ownedQaTransportBound() noexcept;
++enum class OwnedQaBridgeOutcome { Pass, Rejected, SourceLifetimeUncertain, TransportFailed };
++struct OwnedQaBridgeResult {
++ OwnedQaBridgeOutcome outcome=OwnedQaBridgeOutcome::Rejected;
++ uint64_t outputHash=0,foreground=0,background=0;
++};
++OwnedQaBridgeResult ownedQaBridgeCommit(std::unique_ptr<OwnedQaVkSender>&, const OwnedQaHostVkContext&,
++ const QaWireFrame&,const QaWireTag&,VkFence,const std::array<OwnedQaVkImage,5>&) noexcept;
++}
+diff --git a/host/vulkan/owned-qa-gfxstream-endpoint.cpp b/host/vulkan/owned-qa-gfxstream-endpoint.cpp
+new file mode 100644
+index 0000000..55b9856
+--- /dev/null
++++ b/host/vulkan/owned-qa-gfxstream-endpoint.cpp
+@@ -0,0 +1,144 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "owned-qa-gfxstream-endpoint.h"
++#include <mutex>
++#include <cstdio>
++#include <cwchar>
++namespace modavd::qa {
++namespace {
++std::mutex guard;
++OwnedQaHandle peer,reader,writer;
++DWORD peerPid=0;
++Nonce challenge{};
++bool attached=false,attempted=false;
++OwnedQaHandle duplicateLocal(HANDLE h){
++ if(!h||h==INVALID_HANDLE_VALUE)throw std::runtime_error("missing inherited QA capability");
++ HANDLE local{};if(!DuplicateHandle(GetCurrentProcess(),h,GetCurrentProcess(),&local,0,FALSE,DUPLICATE_SAME_ACCESS))
++  throw std::runtime_error("invalid inherited QA capability");
++ return OwnedQaHandle(local);
++}
++}
++bool ownedQaTransportBound()noexcept{
++ std::lock_guard<std::mutex> lock(guard);return attached&&peer&&GetProcessId(peer.get())==peerPid&&WaitForSingleObject(peer.get(),0)==WAIT_TIMEOUT;
++}
++bool ownedQaSendAndAwait(OwnedQaFrame&& packet,Ack& ack)noexcept{
++ std::lock_guard<std::mutex> lock(guard);
++ if(!attached||!peer||GetProcessId(peer.get())!=peerPid||WaitForSingleObject(peer.get(),0)!=WAIT_TIMEOUT)return false;
++ const auto id=packet.info.frameId;
++ try{
++  const auto wire=packOwnedFrame(packet,challenge,peer.get(),peerPid);
++  pipeWrite(writer.get(),wire.data(),sizeof(wire));
++  pipeRead(reader.get(),ack.data(),sizeof(ack),peer.get(),25000);
++  if(ack[0]!=kReceipt||ack[1]!=challenge[0]||ack[2]!=challenge[1]||ack[3]!=peerPid||ack[4]!=id||ack[5]!=0||ack[9]!=id)
++   throw std::runtime_error("QA receiver receipt rejected");
++  return true;
++ }catch(const std::exception& e){fprintf(stderr,"OWNED_QA_ENDPOINT transport failure: %s\n",e.what());attached=false;return false;}
++}
++static int bind(HANDLE process,DWORD pid,HANDLE in,HANDLE out,uint64_t n0,uint64_t n1){
++ std::lock_guard<std::mutex> lock(guard);
++ // One-time capability association. No target PID open/search whatsoever.
++ if(attempted)return 0;attempted=true;
++ try{
++  if(!pid||pid==GetCurrentProcessId()||(!n0&&!n1)||GetProcessId(process)!=pid||WaitForSingleObject(process,0)!=WAIT_TIMEOUT)
++   throw std::runtime_error("QA exact receiver rejected");
++  auto p=duplicateLocal(process),r=duplicateLocal(in),w=duplicateLocal(out);
++  if(GetFileType(r.get())!=FILE_TYPE_PIPE||GetFileType(w.get())!=FILE_TYPE_PIPE)throw std::runtime_error("QA private pipe required");
++  const Nonce nonce{n0,n1};const Hello hello{kHello,n0,n1,pid};pipeWrite(w.get(),hello.data(),sizeof(hello));
++  Hello ack{};pipeRead(r.get(),ack.data(),sizeof(ack),p.get(),10000);
++  if(ack!=Hello{kHelloAck,n0,n1,pid})throw std::runtime_error("QA receiver challenge failed");
++  peer=std::move(p);reader=std::move(r);writer=std::move(w);peerPid=pid;challenge=nonce;attached=true;
++  fprintf(stderr,"OWNED_QA_ENDPOINT bound receiver=%lu\n",pid);return 1;
++ }catch(const std::exception&e){fprintf(stderr,"OWNED_QA_ENDPOINT bind rejected: %s\n",e.what());return 0;}
++}
++}
++extern "C" __declspec(dllexport) int gfxstream_owned_qa_bind_transport(
++ HANDLE exactReceiverProcess,DWORD expectedReceiverPid,HANDLE pipeFromReceiver,HANDLE pipeToReceiver,uint64_t nonceLo,uint64_t nonceHi){
++ return modavd::qa::bind(exactReceiverProcess,expectedReceiverPid,pipeFromReceiver,pipeToReceiver,nonceLo,nonceHi);
++}
++
++namespace modavd::qa {
++namespace {
++bool readHexEnvironment(const wchar_t* name, uint64_t& result) noexcept {
++ wchar_t s[17]{};
++ const DWORD n=GetEnvironmentVariableW(name,s,17);
++ if(n==0||n>16)return false;
++ uint64_t v=0;
++ for(DWORD i=0;i<n;++i){
++  const wchar_t c=s[i];
++  unsigned d;
++  if(c>=L'0'&&c<=L'9')d=unsigned(c-L'0');
++  else if(c>=L'a'&&c<=L'f')d=unsigned(c-L'a')+10;
++  else return false;
++  v=(v<<4)|d;
++ }
++ result=v;
++ return true;
++}
++bool validRunTag() noexcept {
++ wchar_t t[33]{};
++ if(GetEnvironmentVariableW(L"MODAVD_GFXSTREAM_QA_METADATA_RUN",t,33)!=32)return false;
++ for(unsigned i=0;i<32;++i)if(!((t[i]>=L'0'&&t[i]<=L'9')||(t[i]>=L'a'&&t[i]<=L'f')))return false;
++ return true;
++}
++bool inherited(HANDLE h) noexcept {
++ DWORD flags=0;
++ return h&&h!=INVALID_HANDLE_VALUE&&GetHandleInformation(h,&flags)&&(flags&HANDLE_FLAG_INHERIT);
++}
++bool exactPackagedBackend() noexcept {
++ wchar_t exe[32768]{},path[32768]{},expected[32768]{},actual[32768]{};
++ DWORD n=GetModuleFileNameW(nullptr,exe,32768);
++ if(!n||n>=32768)return false;
++ auto* slash=wcsrchr(exe,L'\\');
++ if(!slash)return false;
++ *slash=0;
++ if(swprintf(path,32768,L"%ls\\..\\lib\\qemu\\gfxstream_backend.dll",exe)<0)return false;
++ n=GetFullPathNameW(path,32768,expected,nullptr);
++ if(!n||n>=32768)return false;
++ HMODULE self=nullptr;
++ if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++    reinterpret_cast<LPCWSTR>(&gfxstream_owned_qa_bind_transport),&self))return false;
++ n=GetModuleFileNameW(self,actual,32768);
++ return n&&n<32768&&!_wcsicmp(actual,expected);
++}
++}
++// Only called from the real stream_renderer_init entrypoint. Zero means no QA
++// requested; no locks or capability resolution on the normal renderer path.
++int ownedQaBindFromInheritedEnvironment() noexcept {
++ wchar_t opt[2]{};
++ SetLastError(ERROR_SUCCESS);
++ const DWORD n=GetEnvironmentVariableW(L"MODAVD_OWNED_QA_BIND_TRANSPORT",opt,2);
++ if(!n&&GetLastError()==ERROR_ENVVAR_NOT_FOUND)return 0;
++ if(n!=1||opt[0]!=L'1'||!validRunTag()||!exactPackagedBackend())return -1;
++ uint64_t p=0,pid=0,rd=0,wr=0,n0=0,n1=0;
++ if(!readHexEnvironment(L"MODAVD_OWNED_QA_RECEIVER_HANDLE",p)||!p||p>UINTPTR_MAX||
++    !readHexEnvironment(L"MODAVD_OWNED_QA_RECEIVER_PID",pid)||!pid||pid>UINT32_MAX||
++    !readHexEnvironment(L"MODAVD_OWNED_QA_PIPE_FROM_RECEIVER",rd)||!rd||rd>UINTPTR_MAX||
++    !readHexEnvironment(L"MODAVD_OWNED_QA_PIPE_TO_RECEIVER",wr)||!wr||wr>UINTPTR_MAX||
++    p==rd||p==wr||rd==wr||
++    !readHexEnvironment(L"MODAVD_OWNED_QA_NONCE_LO",n0)||
++    !readHexEnvironment(L"MODAVD_OWNED_QA_NONCE_HI",n1)||(!n0&&!n1))return -1;
++ const auto receiver=reinterpret_cast<HANDLE>(uintptr_t(p));
++ const auto from=reinterpret_cast<HANDLE>(uintptr_t(rd));
++ const auto to=reinterpret_cast<HANDLE>(uintptr_t(wr));
++ DWORD exitCode=0;
++ if(!inherited(receiver)||!inherited(from)||!inherited(to)||
++    DWORD(pid)==GetCurrentProcessId()||GetProcessId(receiver)!=DWORD(pid)||
++    WaitForSingleObject(receiver,0)!=WAIT_TIMEOUT||
++    !GetExitCodeProcess(receiver,&exitCode)||exitCode!=STILL_ACTIVE||
++    GetFileType(from)!=FILE_TYPE_PIPE||GetFileType(to)!=FILE_TYPE_PIPE)return -1;
++ // Endpoint duplicates locally. Close only validated launcher-owned inherited
++ // originals, including failure paths. RAII endpoint owns its duplicates.
++ const int ok=gfxstream_owned_qa_bind_transport(receiver,DWORD(pid),from,to,n0,n1);
++ CloseHandle(receiver);CloseHandle(from);CloseHandle(to);
++ if(ok!=1)return -1;
++ fprintf(stderr,"ModAVD owned graphics QA receiver bound\n");
++ fflush(stderr);
++ return 1;
++}
++void ownedQaCloseTransport() noexcept {
++ std::lock_guard<std::mutex> lock(guard);
++ attached=false;
++ peer=OwnedQaHandle{};reader=OwnedQaHandle{};writer=OwnedQaHandle{};
++ peerPid=0;challenge={};
++ // attempted deliberately remains true: no unsafe rebind or cross-session reuse.
++}
++}
+diff --git a/host/vulkan/owned-qa-gfxstream-endpoint.h b/host/vulkan/owned-qa-gfxstream-endpoint.h
+new file mode 100644
+index 0000000..52d137b
+--- /dev/null
++++ b/host/vulkan/owned-qa-gfxstream-endpoint.h
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "owned-qa-private-transport.h"
++namespace modavd::qa {
++// Endpoint for explicit, authenticated owned launcher. This API is not
++// accessible to guest Vulkan commands. A launcher must provide the exact
++// restricted inherited process HANDLE and inherited private pipe endpoints,
++// not a PID lookup. Handles are duplicated locally; caller retains originals.
++bool ownedQaTransportBound() noexcept;
++bool ownedQaSendAndAwait(OwnedQaFrame&& packet,Ack& receipt) noexcept;
++}
++extern "C" __declspec(dllexport) int gfxstream_owned_qa_bind_transport(
++ HANDLE exactReceiverProcess,DWORD expectedReceiverPid,HANDLE pipeFromReceiver,
++ HANDLE pipeToReceiver,uint64_t nonceLo,uint64_t nonceHi);
+diff --git a/host/vulkan/owned-qa-native-contract.h b/host/vulkan/owned-qa-native-contract.h
+new file mode 100644
+index 0000000..d32b2b5
+--- /dev/null
++++ b/host/vulkan/owned-qa-native-contract.h
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <array>
++#include <cstdint>
++#include <cmath>
++namespace modavd::qa {
++// Process-local typed handle transfer contract. Not an authenticated wire
++// protocol; the QA launcher must authenticate exact owned producer/consumer.
++constexpr uint64_t kOwnedQaMagic=0x4d41564451463101ULL;
++constexpr uint32_t kOwnedQaReset=1,kOwnedQaDepthLinear=4,kOwnedQaCameraMotion=8,kOwnedQaCurrentToPrevious=32;
++enum class OwnedQaRole:uint32_t{PreHudColor,Depth,Motion,MotionValid,HudAlpha,Count};
++class OwnedQaHandle {
++ HANDLE h=nullptr;
++public:
++ OwnedQaHandle()=default;explicit OwnedQaHandle(HANDLE value):h(value){}
++ ~OwnedQaHandle(){if(h&&h!=INVALID_HANDLE_VALUE)CloseHandle(h);}
++ OwnedQaHandle(const OwnedQaHandle&)=delete;OwnedQaHandle&operator=(const OwnedQaHandle&)=delete;
++ OwnedQaHandle(OwnedQaHandle&& x)noexcept:h(x.h){x.h=nullptr;}
++ OwnedQaHandle&operator=(OwnedQaHandle&& x)noexcept{if(this!=&x){if(h&&h!=INVALID_HANDLE_VALUE)CloseHandle(h);h=x.h;x.h=nullptr;}return *this;}
++ HANDLE get()const{return h;}explicit operator bool()const{return h&&h!=INVALID_HANDLE_VALUE;}
++};
++struct OwnedQaFrameInfo {
++ uint64_t magic=kOwnedQaMagic,frameId=0,previousId=0;
++ uint32_t slot=0,width=320,height=180,outputWidth=640,outputHeight=360,flags=0;
++ LUID adapter{};
++ float jitterX=0,jitterY=0,deltaMs=16.6667f,mvScaleX=1.f/320,mvScaleY=1.f/180,exposure=1.f;
++ int32_t knownRectX=0,knownDeltaX=0;
++ uint64_t readyValue=0,retiredValue=0;
++ bool noHud=true;
++};
++struct OwnedQaFrame{OwnedQaFrameInfo info{};std::array<OwnedQaHandle,5> images{};OwnedQaHandle ready,retired;};
++struct OwnedQaOutputReceipt {uint64_t frameId=0,rgbHash=0;uint32_t background=0,foreground=0,width=0,height=0;};
++inline bool validateOwnedQaSenderFrameInfo(const OwnedQaFrameInfo& f)noexcept{
++ if(f.magic!=kOwnedQaMagic||!f.frameId||f.frameId>4||f.slot!=(f.frameId-1)%2||f.previousId!=f.frameId-1||
++    f.width!=320||f.height!=180||f.outputWidth!=640||f.outputHeight!=360||!f.noHud||
++    f.readyValue!=f.frameId||f.retiredValue!=f.frameId)return false;
++ const bool reset=f.frameId==1||f.frameId==4;constexpr int32_t rect[]={48,60,72,40};
++ if(f.flags!=(kOwnedQaDepthLinear|kOwnedQaCameraMotion|kOwnedQaCurrentToPrevious|(reset?kOwnedQaReset:0))||
++    f.knownRectX!=rect[f.frameId-1]||f.knownDeltaX!=(reset?0:12))return false;
++ // Exact V2 witness: unjittered current-to-previous motion is unchanged;
++ // raster jitter is in render pixels and must correspond to the frame.
++ constexpr float jitterX[]={0.f,-.25f,.25f,0.f};
++ constexpr float jitterY[]={0.f,.25f,-.25f,0.f};
++ return f.jitterX==jitterX[f.frameId-1]&&f.jitterY==jitterY[f.frameId-1]&&std::isfinite(f.deltaMs)&&f.deltaMs>=16&&f.deltaMs<=17&&
++        std::isfinite(f.mvScaleX)&&std::isfinite(f.mvScaleY)&&std::abs(f.mvScaleX-1.f/320)<1e-6f&&std::abs(f.mvScaleY-1.f/180)<1e-6f&&f.exposure==1;
++}
++}
+diff --git a/host/vulkan/owned-qa-private-transport.h b/host/vulkan/owned-qa-private-transport.h
+new file mode 100644
+index 0000000..271dae6
+--- /dev/null
++++ b/host/vulkan/owned-qa-private-transport.h
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "owned-qa-native-contract.h"
++#include <bcrypt.h>
++#include <array>
++#include <cstring>
++#include <stdexcept>
++#include <string>
++namespace modavd::qa {
++// QA-only inherited pipe transport. The only target process handle is the
++// exact handle returned by CreateProcess for the owned receiver. No named
++// endpoint accessible to other processes, PID search, credential or memory read.
++inline constexpr uint64_t kHello=0x514148454c4c4f31ULL,kHelloAck=0x514148454c4c4f32ULL,
++ kPacket=0x51415850524f5431ULL,kReceipt=0x5141585243505431ULL;
++using Nonce=std::array<uint64_t,2>;
++using Words=std::array<uint64_t,32>; // explicit LE fixed words (Windows x64)
++using Hello=std::array<uint64_t,4>;
++using Ack=std::array<uint64_t,10>;
++inline void pipeWrite(HANDLE h,const void* buf,DWORD size){DWORD done=0;while(done<size){DWORD n=0;if(!WriteFile(h,static_cast<const uint8_t*>(buf)+done,size-done,&n,nullptr)||!n)throw std::runtime_error("QA pipe write");done+=n;}}
++inline void pipeRead(HANDLE h,void* buf,DWORD size,HANDLE child=nullptr,uint32_t timeout=25000){
++ DWORD done=0;const auto deadline=GetTickCount64()+timeout;
++ while(done<size){
++  DWORD available=0;if(!PeekNamedPipe(h,nullptr,0,nullptr,&available,nullptr))throw std::runtime_error("QA private pipe closed");
++  if(available){DWORD n=0;if(!ReadFile(h,static_cast<uint8_t*>(buf)+done,(std::min)(available,size-done),&n,nullptr)||!n)throw std::runtime_error("QA pipe read");done+=n;continue;}
++  if(child&&WaitForSingleObject(child,0)!=WAIT_TIMEOUT)throw std::runtime_error("QA exact receiver exited");
++  if(GetTickCount64()>=deadline)throw std::runtime_error("QA private pipe timeout");Sleep(1);
++ }
++}
++inline uint64_t packFloat(float x){uint32_t bits;std::memcpy(&bits,&x,4);return bits;}
++inline float unpackFloat(uint64_t word){if(word>UINT32_MAX)throw std::runtime_error("QA float wire width");uint32_t bits=uint32_t(word);float x;std::memcpy(&x,&bits,4);return x;}
++inline uint32_t u32(uint64_t x){if(x>UINT32_MAX)throw std::runtime_error("QA integer wire width");return uint32_t(x);}
++inline Words packOwnedFrame(const OwnedQaFrame& f,Nonce nonce,HANDLE exactChild,DWORD pid){
++ if(!validateOwnedQaSenderFrameInfo(f.info)||!exactChild||GetProcessId(exactChild)!=pid||WaitForSingleObject(exactChild,0)!=WAIT_TIMEOUT)throw std::runtime_error("QA exact receiver identity/metadata");
++ const auto&m=f.info;Words w{};
++ w[0]=kPacket;w[1]=nonce[0];w[2]=nonce[1];w[3]=pid;w[4]=m.frameId;w[5]=m.previousId;w[6]=m.slot;w[7]=m.width;w[8]=m.height;w[9]=m.outputWidth;w[10]=m.outputHeight;w[11]=m.flags;w[12]=m.adapter.LowPart;w[13]=uint32_t(m.adapter.HighPart);
++ w[14]=packFloat(m.jitterX);w[15]=packFloat(m.jitterY);w[16]=packFloat(m.deltaMs);w[17]=packFloat(m.mvScaleX);w[18]=packFloat(m.mvScaleY);w[19]=packFloat(m.exposure);
++ w[20]=uint32_t(m.knownRectX);w[21]=uint32_t(m.knownDeltaX);w[22]=m.readyValue;w[23]=m.retiredValue;w[24]=m.noHud?1:0;
++ std::array<HANDLE,7> handles{};for(unsigned j=0;j<5;j++)handles[j]=f.images[j].get();handles[5]=f.ready.get();handles[6]=f.retired.get();
++ for(unsigned j=0;j<7;j++)if(!handles[j]||handles[j]==INVALID_HANDLE_VALUE)throw std::runtime_error("QA incomplete packet");
++ unsigned done=0;
++ try{for(;done<7;done++){HANDLE remote{};if(!DuplicateHandle(GetCurrentProcess(),handles[done],exactChild,&remote,0,FALSE,DUPLICATE_SAME_ACCESS))throw std::runtime_error("QA DuplicateHandle failed");w[25+done]=reinterpret_cast<uintptr_t>(remote);}}
++ catch(...){
++  // No packet has been sent. Revoke only remote handles we just created.
++  for(unsigned i=0;i<done;i++){HANDLE local{};if(DuplicateHandle(exactChild,reinterpret_cast<HANDLE>(uintptr_t(w[25+i])),GetCurrentProcess(),&local,0,FALSE,DUPLICATE_CLOSE_SOURCE|DUPLICATE_SAME_ACCESS)&&local)CloseHandle(local);}
++  throw;
++ }
++ // Once transport starts, remote handle ownership cannot safely be revoked
++ // (the child may already have read/closed/reused it). On transport failure
++ // launcher terminates ONLY this self-owned fixture child and abandons lease.
++ return w;
++}
++inline OwnedQaFrame unpackOwnedFrame(const Words& w,Nonce nonce,uint64_t expectedId){
++ if(w[0]!=kPacket||w[1]!=nonce[0]||w[2]!=nonce[1]||w[3]!=GetCurrentProcessId()||w[4]!=expectedId||w[24]!=1)throw std::runtime_error("QA private packet auth/sequence");
++ OwnedQaFrame f;auto& m=f.info;m.frameId=w[4];m.previousId=w[5];m.slot=u32(w[6]);m.width=u32(w[7]);m.height=u32(w[8]);m.outputWidth=u32(w[9]);m.outputHeight=u32(w[10]);m.flags=u32(w[11]);m.adapter.LowPart=u32(w[12]);m.adapter.HighPart=LONG(u32(w[13]));
++ m.jitterX=unpackFloat(w[14]);m.jitterY=unpackFloat(w[15]);m.deltaMs=unpackFloat(w[16]);m.mvScaleX=unpackFloat(w[17]);m.mvScaleY=unpackFloat(w[18]);m.exposure=unpackFloat(w[19]);m.knownRectX=int32_t(u32(w[20]));m.knownDeltaX=int32_t(u32(w[21]));m.readyValue=w[22];m.retiredValue=w[23];m.noHud=true;
++ if(!validateOwnedQaSenderFrameInfo(m))throw std::runtime_error("QA packet semantic metadata");
++ // Authenticated private pipe from launcher; receiver owns target-process
++ // handles. Fishtank still independently opens and validates typed resources.
++ for(unsigned i=0;i<5;i++)f.images[i]=OwnedQaHandle(reinterpret_cast<HANDLE>(uintptr_t(w[25+i])));
++ f.ready=OwnedQaHandle(reinterpret_cast<HANDLE>(uintptr_t(w[30])));f.retired=OwnedQaHandle(reinterpret_cast<HANDLE>(uintptr_t(w[31])));return f;
++}
++class OwnedQaChild {
++ HANDLE process=nullptr,write=nullptr,read=nullptr;DWORD pid=0;Nonce nonce{};
++ void cleanup()noexcept{
++  if(write)CloseHandle(write);if(read)CloseHandle(read);write=read=nullptr;
++  if(process){if(WaitForSingleObject(process,0)==WAIT_TIMEOUT){TerminateProcess(process,2);WaitForSingleObject(process,5000);}CloseHandle(process);process=nullptr;}
++ }
++public:
++ OwnedQaChild()=default;~OwnedQaChild(){cleanup();}
++ OwnedQaChild(const OwnedQaChild&)=delete;OwnedQaChild& operator=(const OwnedQaChild&)=delete;
++ void start(const std::wstring& sdk){
++  if(process)throw std::runtime_error("QA child already exists");
++  if(BCryptGenRandom(nullptr,reinterpret_cast<PUCHAR>(nonce.data()),sizeof(nonce),BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0)throw std::runtime_error("QA cryptographic nonce");
++  SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE childRead=nullptr,childWrite=nullptr;
++  if(!CreatePipe(&childRead,&write,&sa,0)||!CreatePipe(&read,&childWrite,&sa,0)){if(childRead)CloseHandle(childRead);if(childWrite)CloseHandle(childWrite);cleanup();throw std::runtime_error("QA private pipes");}
++  OwnedQaHandle childIn(childRead),childOut(childWrite);
++  if(!SetHandleInformation(write,HANDLE_FLAG_INHERIT,0)||!SetHandleInformation(read,HANDLE_FLAG_INHERIT,0)){cleanup();throw std::runtime_error("QA parent inheritance flags");}
++  wchar_t exe[32768]{};const auto n=GetModuleFileNameW(nullptr,exe,DWORD(std::size(exe)));if(!n||n>=std::size(exe)){cleanup();throw std::runtime_error("QA exact own binary path");}
++  SIZE_T bytes=0;InitializeProcThreadAttributeList(nullptr,1,0,&bytes);
++  auto attributes=static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(HeapAlloc(GetProcessHeap(),0,bytes));
++  if(!attributes){cleanup();throw std::runtime_error("QA restricted attribute alloc");}
++  struct Free{LPPROC_THREAD_ATTRIBUTE_LIST p;bool initialized=false;~Free(){if(initialized)DeleteProcThreadAttributeList(p);HeapFree(GetProcessHeap(),0,p);}} free{attributes};
++  if(!InitializeProcThreadAttributeList(attributes,1,0,&bytes)){cleanup();throw std::runtime_error("QA restricted attribute init");}free.initialized=true;
++  HANDLE inherit[]={childRead,childWrite};if(!UpdateProcThreadAttribute(attributes,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherit,sizeof(inherit),nullptr,nullptr)){cleanup();throw std::runtime_error("QA restricted handle list");}
++  std::wstring cmd=L"\""+std::wstring(exe)+L"\" --receiver "+std::to_wstring(reinterpret_cast<uintptr_t>(childRead))+L" "+std::to_wstring(reinterpret_cast<uintptr_t>(childWrite))+L" \""+sdk+L"\"";
++  STARTUPINFOEXW start{};start.StartupInfo.cb=sizeof(start);start.lpAttributeList=attributes;PROCESS_INFORMATION pi{};
++  if(!CreateProcessW(exe,cmd.data(),nullptr,nullptr,TRUE,EXTENDED_STARTUPINFO_PRESENT|CREATE_NO_WINDOW,nullptr,nullptr,&start.StartupInfo,&pi)){cleanup();throw std::runtime_error("launch exact owned receiver");}
++  process=pi.hProcess;pid=pi.dwProcessId;CloseHandle(pi.hThread);
++  childIn=OwnedQaHandle{};childOut=OwnedQaHandle{}; // parent must not hold receiver pipe ends
++  const Hello hello{kHello,nonce[0],nonce[1],pid};pipeWrite(write,hello.data(),sizeof(hello));Hello ack{};pipeRead(read,ack.data(),sizeof(ack),process,10000);
++  if(ack!=Hello{kHelloAck,nonce[0],nonce[1],pid}||GetProcessId(process)!=pid)throw std::runtime_error("QA private receiver handshake");
++ }
++ Ack receive(OwnedQaFrame&& frame){
++  const auto id=frame.info.frameId;const Words packet=packOwnedFrame(frame,nonce,process,pid);
++  pipeWrite(write,packet.data(),sizeof(packet)); // ownership now transferred
++  Ack ack{};pipeRead(read,ack.data(),sizeof(ack),process,25000);
++  if(ack[0]!=kReceipt||ack[1]!=nonce[0]||ack[2]!=nonce[1]||ack[3]!=pid||ack[4]!=id||ack[5]!=0)throw std::runtime_error("QA receipt auth or frame failed");
++  return ack;
++ }
++ void finish(){if(WaitForSingleObject(process,10000)!=WAIT_OBJECT_0)throw std::runtime_error("QA child clean exit timeout");DWORD code=1;if(!GetExitCodeProcess(process,&code)||code)throw std::runtime_error("QA child failed exit");cleanup();}
++ DWORD receiverPid()const{return pid;}
++};
++}
+diff --git a/host/vulkan/owned-qa-vk-sender.cpp b/host/vulkan/owned-qa-vk-sender.cpp
+new file mode 100644
+index 0000000..d0adfaa
+--- /dev/null
++++ b/host/vulkan/owned-qa-vk-sender.cpp
+@@ -0,0 +1,220 @@
++// SPDX-License-Identifier: Apache-2.0
++#define VK_NO_PROTOTYPES
++#include "owned-qa-vk-sender.h"
++#include <d3d12.h>
++#include <dxgi1_6.h>
++#include <wrl/client.h>
++#include <vector>
++#include <cstring>
++#include <cstdio>
++#include <stdexcept>
++using Microsoft::WRL::ComPtr;
++namespace modavd::qa {
++namespace {
++constexpr VkFormat sourceFormats[]={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_D32_SFLOAT,VK_FORMAT_R32G32_SFLOAT,VK_FORMAT_R8_UNORM,VK_FORMAT_R8_UNORM};
++constexpr DXGI_FORMAT dxFormats[]={DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R32G32_FLOAT,DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R8_UNORM};
++constexpr VkImageUsageFlags sharedUsage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++constexpr VkFormat shareFormat(unsigned j){return j==1?VK_FORMAT_R32_SFLOAT:sourceFormats[j];}
++void vkcheck(VkResult r,const char*n){if(r!=VK_SUCCESS){fprintf(stderr,"OWNED_QA_VK %s VkResult=%d\n",n,int(r));throw std::runtime_error(n);}}
++void dxcheck(HRESULT r,const char*n){if(FAILED(r)){fprintf(stderr,"OWNED_QA_VK %s HRESULT=%08lx\n",n,(unsigned long)r);throw std::runtime_error(n);}}
++bool equal(LUID a,LUID b){return a.HighPart==b.HighPart&&a.LowPart==b.LowPart;}
++#define INST(X) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceImageFormatProperties2) X(vkGetPhysicalDeviceExternalSemaphoreProperties) X(vkGetDeviceProcAddr)
++#define DEVICE(X) X(vkGetMemoryWin32HandlePropertiesKHR) X(vkImportSemaphoreWin32HandleKHR) X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindImageMemory) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkResetCommandBuffer) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdPipelineBarrier) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkQueueSubmit) X(vkGetFenceStatus)
++struct Api {
++#define DECL(name) PFN_##name name{};
++ INST(DECL) DEVICE(DECL)
++#undef DECL
++ void load(const OwnedQaHostVkContext& c){
++#define LOAD(name) name=reinterpret_cast<PFN_##name>(c.getInstanceProcAddr(c.instance,#name));if(!name)throw std::runtime_error(#name);
++ INST(LOAD)
++#undef LOAD
++#define LOAD(name) name=reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(c.device,#name));if(!name)throw std::runtime_error(#name);
++ DEVICE(LOAD)
++#undef LOAD
++ }
++};
++struct Imported{VkImage image{};VkDeviceMemory memory{};ComPtr<ID3D12Resource> dx;};
++}
++struct OwnedQaVkSender::Impl {
++ OwnedQaHostVkContext ctx{};Api a;VkPhysicalDeviceMemoryProperties mem{};LUID luid{};
++ ComPtr<ID3D12Device> allocationDevice;ComPtr<ID3D12Fence> readyFence,retiredFence;
++ VkSemaphore readySem{},retiredSem{};VkCommandPool pool{};HANDLE readyEvent=nullptr;uint64_t lastSubmitted=0;bool queueFailure=false;
++ struct Slot{
++  std::array<Imported,5> image;VkCommandBuffer cmd{};VkBuffer depthBuffer{};VkDeviceMemory depthMem{};
++  OwnedQaFrameInfo info{};uint64_t id=0;bool published=false;
++ };
++ std::array<Slot,2> slots;
++ void validateContext(const OwnedQaHostVkContext& c){
++  if(!c.instance||!c.physical||!c.device||!c.queue||c.family==VK_QUEUE_FAMILY_IGNORED||!c.getInstanceProcAddr||
++     !c.externalMemoryWin32Enabled||!c.externalSemaphoreWin32Enabled)throw std::runtime_error("QA actual host Vulkan device/Win32 extension enablement required");
++  ctx=c;a.load(ctx);
++  VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};pp.pNext=&id;a.vkGetPhysicalDeviceProperties2(ctx.physical,&pp);
++  if(!id.deviceLUIDValid||id.deviceNodeMask!=1||pp.properties.vendorID!=0x10de)throw std::runtime_error("QA expected single-node NVIDIA LUID");
++  std::memcpy(&luid,id.deviceLUID,VK_LUID_SIZE);
++  uint32_t count=0;a.vkGetPhysicalDeviceQueueFamilyProperties(ctx.physical,&count,nullptr);std::vector<VkQueueFamilyProperties> families(count);a.vkGetPhysicalDeviceQueueFamilyProperties(ctx.physical,&count,families.data());
++  if(ctx.family>=count||!families[ctx.family].queueCount||!(families[ctx.family].queueFlags&VK_QUEUE_GRAPHICS_BIT))throw std::runtime_error("QA graphics queue family mismatch");
++  a.vkGetPhysicalDeviceMemoryProperties(ctx.physical,&mem);
++  for(unsigned j=0;j<5;j++){
++   VkPhysicalDeviceExternalImageFormatInfo ext{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO};ext.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
++   VkPhysicalDeviceImageFormatInfo2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};query.pNext=&ext;query.format=shareFormat(j);query.type=VK_IMAGE_TYPE_2D;query.tiling=VK_IMAGE_TILING_OPTIMAL;query.usage=sharedUsage;
++   VkExternalImageFormatProperties external{VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};VkImageFormatProperties2 out{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};out.pNext=&external;
++   const auto status=a.vkGetPhysicalDeviceImageFormatProperties2(ctx.physical,&query,&out);const auto caps=external.externalMemoryProperties;
++   if(status!=VK_SUCCESS||!(caps.externalMemoryFeatures&VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)||!(caps.compatibleHandleTypes&VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT))throw std::runtime_error("QA D3D12_RESOURCE import unsupported on host physical device");
++  }
++  VkPhysicalDeviceExternalSemaphoreInfo sem{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO};sem.handleType=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
++  VkExternalSemaphoreProperties sp{VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};a.vkGetPhysicalDeviceExternalSemaphoreProperties(ctx.physical,&sem,&sp);
++  if(!(sp.externalSemaphoreFeatures&VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT)||!(sp.compatibleHandleTypes&VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT))throw std::runtime_error("QA D3D12_FENCE semaphore import unsupported on actual host device");
++ }
++ uint32_t memoryType(uint32_t bits){for(unsigned i=0;i<mem.memoryTypeCount;i++)if((bits&(1u<<i))&&(mem.memoryTypes[i].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))return i;throw std::runtime_error("QA no compatible device-local memory type");}
++ OwnedQaHandle share(ID3D12DeviceChild* r){HANDLE h{};dxcheck(allocationDevice->CreateSharedHandle(r,nullptr,GENERIC_ALL,nullptr,&h),"create owned resource handle");return OwnedQaHandle(h);}
++ void openD3d(){
++  // Match the host VkPhysicalDevice's exact LUID, not its vendor alone.
++  static HMODULE dxgi=LoadLibraryExW(L"dxgi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32),d3d=LoadLibraryExW(L"d3d12.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
++  if(!dxgi||!d3d)throw std::runtime_error("System D3D12 unavailable");
++  auto factoryFn=reinterpret_cast<decltype(&CreateDXGIFactory2)>(GetProcAddress(dxgi,"CreateDXGIFactory2"));
++  auto deviceFn=reinterpret_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(d3d,"D3D12CreateDevice"));
++  if(!factoryFn||!deviceFn)throw std::runtime_error("System D3D12 exports");
++  ComPtr<IDXGIFactory6> f;dxcheck(factoryFn(0,IID_PPV_ARGS(&f)),"DXGI factory");ComPtr<IDXGIAdapter1> adapter;
++  for(unsigned i=0;;i++){ComPtr<IDXGIAdapter1> x;if(f->EnumAdapters1(i,&x)==DXGI_ERROR_NOT_FOUND)break;DXGI_ADAPTER_DESC1 d{};dxcheck(x->GetDesc1(&d),"DXGI adapter desc");if(equal(d.AdapterLuid,luid)&&!(d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)){adapter=x;break;}}
++  if(!adapter)throw std::runtime_error("QA DXGI and actual host Vulkan LUID mismatch");
++  dxcheck(deviceFn(adapter.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&allocationDevice)),"QA D3D12 resource owner");
++  if(!equal(allocationDevice->GetAdapterLuid(),luid)||allocationDevice->GetNodeCount()!=1)throw std::runtime_error("QA allocation device mismatch");
++  dxcheck(allocationDevice->CreateFence(0,D3D12_FENCE_FLAG_SHARED,IID_PPV_ARGS(&readyFence)),"ready fence");
++  dxcheck(allocationDevice->CreateFence(0,D3D12_FENCE_FLAG_SHARED,IID_PPV_ARGS(&retiredFence)),"retired fence");
++ }
++ void importFence(ID3D12Fence* f,VkSemaphore& sem){
++  auto h=share(f);VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};vkcheck(a.vkCreateSemaphore(ctx.device,&ci,nullptr,&sem),"create D3D12-backed Vulkan semaphore");
++  VkImportSemaphoreWin32HandleInfoKHR im{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR};im.semaphore=sem;im.handleType=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;im.handle=h.get();
++  vkcheck(a.vkImportSemaphoreWin32HandleKHR(ctx.device,&im),"import D3D12 fence");
++ }
++ void shareImage(Imported& im,unsigned role){
++  D3D12_RESOURCE_DESC d{};d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=320;d.Height=180;d.DepthOrArraySize=1;d.MipLevels=1;d.Format=dxFormats[role];d.SampleDesc.Count=1;d.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++  D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_DEFAULT;hp.CreationNodeMask=hp.VisibleNodeMask=1;
++  dxcheck(allocationDevice->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_SHARED,&d,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&im.dx)),"allocate shared D3D12 RESOURCE");
++  auto h=share(im.dx.Get());
++  VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};ext.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
++  VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};ci.pNext=&ext;ci.imageType=VK_IMAGE_TYPE_2D;ci.format=shareFormat(role);ci.extent={320,180,1};ci.mipLevels=1;ci.arrayLayers=1;ci.samples=VK_SAMPLE_COUNT_1_BIT;ci.tiling=VK_IMAGE_TILING_OPTIMAL;ci.usage=sharedUsage;ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;ci.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
++  vkcheck(a.vkCreateImage(ctx.device,&ci,nullptr,&im.image),"create external image");
++  VkMemoryRequirements req{};a.vkGetImageMemoryRequirements(ctx.device,im.image,&req);
++  VkMemoryWin32HandlePropertiesKHR props{VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};vkcheck(a.vkGetMemoryWin32HandlePropertiesKHR(ctx.device,VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT,h.get(),&props),"D3D12_RESOURCE memory props");
++  VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};dedicated.image=im.image;
++  VkImportMemoryWin32HandleInfoKHR import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR};import.pNext=&dedicated;import.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;import.handle=h.get();
++  VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ma.pNext=&import;ma.allocationSize=req.size;ma.memoryTypeIndex=memoryType(req.memoryTypeBits&props.memoryTypeBits);
++  vkcheck(a.vkAllocateMemory(ctx.device,&ma,nullptr,&im.memory),"import dedicated D3D12_RESOURCE");vkcheck(a.vkBindImageMemory(ctx.device,im.image,im.memory,0),"bind external image");
++ }
++ void open(const OwnedQaHostVkContext& c){
++  validateContext(c);openD3d();readyEvent=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!readyEvent)throw std::runtime_error("QA completion event");importFence(readyFence.Get(),readySem);importFence(retiredFence.Get(),retiredSem);
++  VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};pc.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;pc.queueFamilyIndex=ctx.family;
++  vkcheck(a.vkCreateCommandPool(ctx.device,&pc,nullptr,&pool),"QA copy command pool");
++  for(auto& s:slots){
++   VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};ca.commandPool=pool;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=1;vkcheck(a.vkAllocateCommandBuffers(ctx.device,&ca,&s.cmd),"QA copy command buffer");
++   for(unsigned j=0;j<5;j++)shareImage(s.image[j],j);
++   VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};buffer.size=320*180*4;buffer.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;buffer.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
++   vkcheck(a.vkCreateBuffer(ctx.device,&buffer,nullptr,&s.depthBuffer),"device-local depth transfer buffer");VkMemoryRequirements br{};a.vkGetBufferMemoryRequirements(ctx.device,s.depthBuffer,&br);
++   VkMemoryAllocateInfo ba{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ba.allocationSize=br.size;ba.memoryTypeIndex=memoryType(br.memoryTypeBits);vkcheck(a.vkAllocateMemory(ctx.device,&ba,nullptr,&s.depthMem),"depth buffer allocation");vkcheck(a.vkBindBufferMemory(ctx.device,s.depthBuffer,s.depthMem,0),"depth buffer bind");
++  }
++  fprintf(stderr,"OWNED_QA_VK_SENDER initialized same_luid=%08x:%08x roles=5 slots=2 D3D12_OWNER=1 dedicated_import=1 fence_import=2\n",unsigned(luid.HighPart),unsigned(luid.LowPart));
++ }
++ bool validate(const OwnedQaVkFrame& f)const{
++  if(!validateOwnedQaSenderFrameInfo(f.info)||!equal(f.info.adapter,luid)||f.info.frameId!=lastSubmitted+1||f.device!=ctx.device||f.queue!=ctx.queue||!f.sourceComplete)return false;
++  for(unsigned j=0;j<5;j++){const auto& src=f.images[j];
++   const VkImageUsageFlags require=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|(j==1?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
++   if(src.role!=OwnedQaRole(j)||!src.image||src.format!=sourceFormats[j]||src.extent.width!=320||src.extent.height!=180||src.family!=ctx.family||
++      src.layout!=(j==1?VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)||(src.usage&require)!=require||(src.usage&VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))return false;
++   for(unsigned k=0;k<j;k++)if(src.image==f.images[k].image)return false;
++  }
++  return true;
++ }
++ void imageBarrier(VkCommandBuffer cmd,VkImage im,VkImageAspectFlags aspect,VkImageLayout from,VkImageLayout to,VkAccessFlags srcAccess,VkAccessFlags dstAccess,VkPipelineStageFlags stagesSrc,VkPipelineStageFlags stagesDst,uint32_t srcFamily=VK_QUEUE_FAMILY_IGNORED,uint32_t dstFamily=VK_QUEUE_FAMILY_IGNORED){
++  VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};b.srcAccessMask=srcAccess;b.dstAccessMask=dstAccess;b.oldLayout=from;b.newLayout=to;b.srcQueueFamilyIndex=srcFamily;b.dstQueueFamilyIndex=dstFamily;b.image=im;b.subresourceRange={aspect,0,1,0,1};
++  a.vkCmdPipelineBarrier(cmd,stagesSrc,stagesDst,0,0,nullptr,0,nullptr,1,&b);
++ }
++ bool submit(const OwnedQaVkFrame& f){
++  if(queueFailure||!validate(f))throw std::runtime_error("owned QA source frame/identity/role/layout rejected");
++  const auto status=a.vkGetFenceStatus(ctx.device,f.sourceComplete);
++  if(status==VK_NOT_READY)return false;
++  vkcheck(status,"source producer fence status");
++  auto& s=slots[f.info.slot];const auto old=s.id;
++  const auto r=readyFence->GetCompletedValue(),c=retiredFence->GetCompletedValue();
++  if(r==UINT64_MAX||c==UINT64_MAX)throw std::runtime_error("QA external device removed");
++  if(old&&(r<old||!s.published||c<old))return false; // never deadlock emulation waiting on absent consumer
++  vkcheck(a.vkResetCommandBuffer(s.cmd,0),"QA command reset");VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;vkcheck(a.vkBeginCommandBuffer(s.cmd,&bi),"QA command begin");
++  for(unsigned j=0;j<5;j++){
++   const auto& src=f.images[j];auto& dst=s.image[j];
++   const auto aspect=VkImageAspectFlags(j==1?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT);
++   // Source completed on this exact queue/family. Preserve the producer's
++   // original shader/depth read layout for subsequent owned fixture use.
++   imageBarrier(s.cmd,src.image,aspect,src.layout,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++    VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
++   imageBarrier(s.cmd,dst.image,VK_IMAGE_ASPECT_COLOR_BIT,old?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++    0,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,old?VK_QUEUE_FAMILY_EXTERNAL:VK_QUEUE_FAMILY_IGNORED,old?ctx.family:VK_QUEUE_FAMILY_IGNORED);
++   if(j==1){
++    // Vulkan D32 depth aspect -> device-local transfer buffer -> R32 float
++    // color aspect: exact bits, not a prohibited depth/color image copy.
++    VkBufferImageCopy b{};b.imageSubresource={VK_IMAGE_ASPECT_DEPTH_BIT,0,0,1};b.imageExtent={320,180,1};
++    a.vkCmdCopyImageToBuffer(s.cmd,src.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,s.depthBuffer,1,&b);
++    VkBufferMemoryBarrier memBarrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};memBarrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;memBarrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;memBarrier.srcQueueFamilyIndex=memBarrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;memBarrier.buffer=s.depthBuffer;memBarrier.size=VK_WHOLE_SIZE;
++    a.vkCmdPipelineBarrier(s.cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,1,&memBarrier,0,nullptr);
++    b.imageSubresource.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;a.vkCmdCopyBufferToImage(s.cmd,s.depthBuffer,dst.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&b);
++   }else{
++    VkImageCopy b{};b.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};b.dstSubresource=b.srcSubresource;b.extent={320,180,1};
++    a.vkCmdCopyImage(s.cmd,src.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dst.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&b);
++   }
++   imageBarrier(s.cmd,src.image,aspect,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,src.layout,VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
++   imageBarrier(s.cmd,dst.image,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,
++    VK_ACCESS_TRANSFER_WRITE_BIT,0,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,ctx.family,VK_QUEUE_FAMILY_EXTERNAL);
++  }
++  vkcheck(a.vkEndCommandBuffer(s.cmd),"QA command close");
++  const uint64_t id=f.info.frameId;
++  VkD3D12FenceSubmitInfoKHR fenceInfo{VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR};fenceInfo.waitSemaphoreValuesCount=old?1:0;fenceInfo.pWaitSemaphoreValues=old?&old:nullptr;fenceInfo.signalSemaphoreValuesCount=1;fenceInfo.pSignalSemaphoreValues=&id;
++  VkPipelineStageFlags waitStage=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;VkSubmitInfo sub{VK_STRUCTURE_TYPE_SUBMIT_INFO};sub.pNext=&fenceInfo;sub.waitSemaphoreCount=old?1:0;sub.pWaitSemaphores=old?&retiredSem:nullptr;sub.pWaitDstStageMask=old?&waitStage:nullptr;sub.commandBufferCount=1;sub.pCommandBuffers=&s.cmd;sub.signalSemaphoreCount=1;sub.pSignalSemaphores=&readySem;
++  auto result=a.vkQueueSubmit(ctx.queue,1,&sub,VK_NULL_HANDLE);if(result!=VK_SUCCESS){queueFailure=true;vkcheck(result,"QA vkQueueSubmit");}
++  s.info=f.info;s.id=id;s.published=false;lastSubmitted=id;return true;
++ }
++ bool completed(ID3D12Fence* fence,uint64_t id)const noexcept{
++  if(!fence||!id||id>lastSubmitted)return false;const auto v=fence->GetCompletedValue();return v!=UINT64_MAX&&v>=id;
++ }
++ std::optional<OwnedQaFrame> poll(uint64_t id){
++  if(!id||id>4)return std::nullopt;auto& slot=slots[(id-1)%2];
++  if(slot.id!=id||slot.published||!completed(readyFence.Get(),id))return std::nullopt;
++  OwnedQaFrame packet{};packet.info=slot.info;
++  for(unsigned i=0;i<5;i++)packet.images[i]=share(slot.image[i].dx.Get());
++  packet.ready=share(readyFence.Get());packet.retired=share(retiredFence.Get());
++  slot.published=true;return std::optional<OwnedQaFrame>(std::move(packet));
++ }
++ bool waitReady(uint64_t id,uint32_t timeoutMs){
++  if(completed(readyFence.Get(),id))return true;
++  if(!id||id>lastSubmitted||!readyEvent||!timeoutMs||timeoutMs>5000)return false;
++  dxcheck(readyFence->SetEventOnCompletion(id,readyEvent),"QA ready completion event");
++  const auto deadline=GetTickCount64()+timeoutMs;
++  for(;;){if(completed(readyFence.Get(),id))return true;const auto now=GetTickCount64();
++    if(now>=deadline||WaitForSingleObject(readyEvent,DWORD(deadline-now))!=WAIT_OBJECT_0)return false;}
++ }
++ bool safeClose()const{
++  if(queueFailure)return false;
++  for(const auto& s:slots)if(s.id&&(!completed(readyFence.Get(),s.id)||(s.published&&!completed(retiredFence.Get(),s.id))))return false;
++  return true;
++ }
++ ~Impl(){
++  // Never vkDeviceWaitIdle on a shared Gfxstream device. Owner calls close()
++  // after its explicit leases retire and keeps the host device alive.
++  if(readyEvent)CloseHandle(readyEvent);
++  if(!ctx.device)return;
++  for(auto& s:slots){
++   for(auto& im:s.image){if(im.image)a.vkDestroyImage(ctx.device,im.image,nullptr);if(im.memory)a.vkFreeMemory(ctx.device,im.memory,nullptr);}
++   if(s.depthBuffer)a.vkDestroyBuffer(ctx.device,s.depthBuffer,nullptr);if(s.depthMem)a.vkFreeMemory(ctx.device,s.depthMem,nullptr);
++  }
++  if(pool)a.vkDestroyCommandPool(ctx.device,pool,nullptr);if(readySem)a.vkDestroySemaphore(ctx.device,readySem,nullptr);if(retiredSem)a.vkDestroySemaphore(ctx.device,retiredSem,nullptr);
++ }
++};
++OwnedQaVkSender::OwnedQaVkSender()=default;
++OwnedQaVkSender::~OwnedQaVkSender(){if(!close()){fprintf(stderr,"OWNED_QA_VK sender retained: lease/device not proven retired\n");(void)impl.release();}}
++void OwnedQaVkSender::open(const OwnedQaHostVkContext& c){if(impl)throw std::runtime_error("QA sender already open");auto p=std::make_unique<Impl>();p->open(c);impl=std::move(p);}
++bool OwnedQaVkSender::submit(const OwnedQaVkFrame& f){if(!impl)throw std::runtime_error("QA sender not open");return impl->submit(f);}
++std::optional<OwnedQaFrame> OwnedQaVkSender::poll(uint64_t id){if(!impl)return std::nullopt;return impl->poll(id);}
++bool OwnedQaVkSender::ready(uint64_t id)const{return impl&&impl->completed(impl->readyFence.Get(),id);}
++bool OwnedQaVkSender::waitReady(uint64_t id,uint32_t timeoutMs){return impl&&impl->waitReady(id,timeoutMs);}
++LUID OwnedQaVkSender::adapterLuid()const{return impl?impl->luid:LUID{};}
++bool OwnedQaVkSender::retired(uint64_t id)const{return impl&&impl->completed(impl->retiredFence.Get(),id);}
++bool OwnedQaVkSender::close()noexcept{if(!impl)return true;if(!impl->safeClose())return false;impl.reset();return true;}
++}
+diff --git a/host/vulkan/owned-qa-vk-sender.h b/host/vulkan/owned-qa-vk-sender.h
+new file mode 100644
+index 0000000..5beb663
+--- /dev/null
++++ b/host/vulkan/owned-qa-vk-sender.h
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++// Host-only Vulkan sender for explicit self-owned fixture. No Streamline,
++// guest memory enumeration, external process search, named share lookup,
++// or implicit injection. Ext flags must reflect actual host-device creation.
++#include "owned-qa-native-contract.h"
++#ifndef VK_USE_PLATFORM_WIN32_KHR
++#define VK_USE_PLATFORM_WIN32_KHR
++#endif
++#include <vulkan/vulkan.h>
++#include <optional>
++#include <memory>
++namespace modavd::qa {
++struct OwnedQaHostVkContext {
++ VkInstance instance=VK_NULL_HANDLE;
++ VkPhysicalDevice physical=VK_NULL_HANDLE;
++ VkDevice device=VK_NULL_HANDLE;
++ VkQueue queue=VK_NULL_HANDLE;
++ uint32_t family=VK_QUEUE_FAMILY_IGNORED;
++ PFN_vkGetInstanceProcAddr getInstanceProcAddr=nullptr;
++ // These flags are held by the authorized host device creation path, NOT
++ // inferred from a supported-extension list, which is insufficient.
++ bool externalMemoryWin32Enabled=false,externalSemaphoreWin32Enabled=false;
++};
++struct OwnedQaVkImage {
++ OwnedQaRole role{};
++ VkImage image=VK_NULL_HANDLE;
++ VkFormat format=VK_FORMAT_UNDEFINED;
++ VkImageLayout layout=VK_IMAGE_LAYOUT_UNDEFINED;
++ VkExtent2D extent{};
++ VkImageUsageFlags usage=0;
++ uint32_t family=VK_QUEUE_FAMILY_IGNORED;
++};
++struct OwnedQaVkFrame {
++ OwnedQaFrameInfo info{};
++ VkDevice device=VK_NULL_HANDLE;
++ VkQueue queue=VK_NULL_HANDLE;
++ VkFence sourceComplete=VK_NULL_HANDLE; // real host producer fence for these attachments
++ std::array<OwnedQaVkImage,5> images{};
++};
++class OwnedQaVkSender {
++public:
++ OwnedQaVkSender();
++ ~OwnedQaVkSender();
++ // Must be called only by explicitly authorized fixture renderer. Context
++ // owns all Vk instance/device/queue lifetimes; sender never destroys them.
++ void open(const OwnedQaHostVkContext&);
++ // Caller holds the existing queue's host synchronization lock. Source
++ // textures remain alive until ready(id) and are restored to original layouts.
++ // False = NOT SUBMITTED (source fence incomplete, slot busy); do not block
++ // the emulation queue on an unresponsive external consumer.
++ bool submit(const OwnedQaVkFrame&);
++ // No wait. Packet only after Vulkan's imported D3D12 ready fence completed.
++ // Returns local-process NT handles, NOT serialized source process HANDLEs.
++ std::optional<OwnedQaFrame> poll(uint64_t frameId);
++ // Source safe for destruction after ready; slot reuse requires consumer retired.
++ bool ready(uint64_t frameId)const;
++ // QA-only bounded proof before host permits the source attachment lifetime to end.
++ bool waitReady(uint64_t frameId,uint32_t timeoutMs);
++ LUID adapterLuid()const;
++ bool retired(uint64_t frameId)const;
++ // False if any GPU or published cross-process lease is still outstanding.
++ // Caller must preserve host VkDevice lifetime and retry after retirement.
++ bool close()noexcept;
++private:
++ struct Impl;std::unique_ptr<Impl> impl;
++};
++}
+diff --git a/host/vulkan/owned-qa-wire-adapter.h b/host/vulkan/owned-qa-wire-adapter.h
+new file mode 100644
+index 0000000..230b9b3
+--- /dev/null
++++ b/host/vulkan/owned-qa-wire-adapter.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "owned-qa-vk-sender.h"
++#include "qa_frame_wire.h" // supplied by actual Gfxstream owned-fixture decoder
++namespace modavd::qa {
++// Caller must be the explicitly gated owned-fixture commit handler, holding
++// the real native graphics queue lock and validated host ImageInfo records.
++// Do not derive layouts/usage/device from untrusted payload or arbitrary images.
++inline std::optional<OwnedQaVkFrame> makeOwnedQaVkFrame(
++ const QaWireFrame& wire,const QaWireTag& commit,const OwnedQaHostVkContext& ctx,
++ LUID adapter,VkFence completedSourceFence,const std::array<OwnedQaVkImage,5>& verifiedHostImages){
++ if(!validateWire(wire.tag)||!validateWire(commit)||commit.role!=kRoleCommit||!sameFrame(wire.tag,commit)||
++    commit.frameId!=wire.lastCompleted+1||commit.queueFamily!=ctx.family||!ctx.device||!ctx.queue||!completedSourceFence)return {};
++ OwnedQaVkFrame f{};auto& m=f.info;m.frameId=commit.frameId;m.previousId=commit.previousId;m.slot=commit.slot;
++ m.width=commit.width;m.height=commit.height;m.flags=commit.flags;m.jitterX=commit.jitterX;m.jitterY=commit.jitterY;
++ m.deltaMs=commit.deltaMs;m.mvScaleX=commit.mvScaleX;m.mvScaleY=commit.mvScaleY;m.exposure=commit.exposure;
++ m.knownRectX=commit.knownRectX;m.knownDeltaX=commit.knownDeltaX;m.readyValue=m.retiredValue=commit.frameId;m.adapter=adapter;
++ f.device=ctx.device;f.queue=ctx.queue;f.sourceComplete=completedSourceFence;
++ for(unsigned j=0;j<5;j++){
++  if(!wire.images[j]||verifiedHostImages[j].image!=wire.images[j]||verifiedHostImages[j].role!=OwnedQaRole(j))return {};
++  f.images[j]=verifiedHostImages[j];
++ }
++ return validateOwnedQaSenderFrameInfo(m)?std::optional<OwnedQaVkFrame>(f):std::nullopt;
++}
++}
+diff --git a/host/vulkan/qa_frame_wire.h b/host/vulkan/qa_frame_wire.h
+new file mode 100644
+index 0000000..7224732
+--- /dev/null
++++ b/host/vulkan/qa_frame_wire.h
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <vulkan/vulkan.h>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++namespace modavd::qa {
++// QA-only wire tag transported by VK_EXT_debug_utils object tagging. Typed
++// objectHandle belongs to the normal Vulkan call, never contained in payload.
++// This is a test transport, not the eventual stable guest ABI or authentication.
++constexpr uint64_t kQaFrameTag=0x4d41564451463101ULL;
++constexpr uint32_t kRoleCommit=5;
++struct QaWireTag {
++ uint64_t frameId,previousId;
++ uint32_t role,slot,width,height,queueFamily,flags;
++ float jitterX,jitterY,deltaMs,mvScaleX,mvScaleY,exposure;
++ int32_t knownRectX,knownDeltaX;
++};
++static_assert(sizeof(QaWireTag)==72,"wire ABI v1 size");
++constexpr uint32_t kReset=1,kDepthInverted=2,kDepthLinear=4,kCameraMotion=8,kMotionJitter=16,kCurrentToPrevious=32;
++inline bool validateWire(const QaWireTag&t){
++ if(!t.frameId||t.frameId>4||t.role>kRoleCommit||t.slot!=(t.frameId-1)%2||t.width!=320||t.height!=180||t.queueFamily==VK_QUEUE_FAMILY_IGNORED)return false;
++ // Exact fixture contract (no arbitrary game resources, geometry, or coordinates).
++ if(t.previousId!=t.frameId-1||t.flags&~uint32_t(63)||!(t.flags&kDepthLinear)||!(t.flags&kCameraMotion)||!(t.flags&kCurrentToPrevious)||(t.flags&(kDepthInverted|kMotionJitter)))return false;
++ constexpr float jitterX[]={0.f,-.25f,.25f,0.f};
++ constexpr float jitterY[]={0.f,.25f,-.25f,0.f};
++ if(t.jitterX!=jitterX[t.frameId-1]||t.jitterY!=jitterY[t.frameId-1]||!std::isfinite(t.deltaMs)||t.deltaMs<16||t.deltaMs>17||t.exposure!=1||!std::isfinite(t.mvScaleX)||!std::isfinite(t.mvScaleY)||std::fabs(t.mvScaleX-1.f/320)>1e-6f||std::fabs(t.mvScaleY-1.f/180)>1e-6f)return false;
++ constexpr int32_t xs[]={48,60,72,40};const bool reset=t.frameId==1||t.frameId==4;
++ return t.knownRectX==xs[t.frameId-1]&&t.knownDeltaX==(reset?0:12)&&bool(t.flags&kReset)==reset;
++}
++inline bool sameFrame(QaWireTag a,QaWireTag b){a.role=b.role=0;return std::memcmp(&a,&b,sizeof(a))==0;}
++struct QaWireFrame{QaWireTag tag{};std::array<VkImage,5> images{};uint64_t lastCompleted=0;void clear(){tag={};images={};}};
++}
+diff --git a/host/vulkan/qa_graphics_metadata.h b/host/vulkan/qa_graphics_metadata.h
+new file mode 100644
+index 0000000..39ea5c3
+--- /dev/null
++++ b/host/vulkan/qa_graphics_metadata.h
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <vulkan/vulkan.h>
++#include <cstdint>
++#include <string>
++#include <string_view>
++namespace gfxstream::host::vk {
++// QA-only scalar metadata. No resource identities, contents, or shader data.
++inline bool qaMetadataOptIn(std::string_view token, std::string_view app,
++                            std::string_view engine, bool protectedRequested, bool snapshotLoading) {
++    // Random per-run tag is a matching capability, NOT a trusted process identity.
++    // Restrict runtime use to a clean isolated fixture VM. No name matching of games.
++    if (protectedRequested || snapshotLoading || token.size()!=32 || engine!="ModAVD-Metadata-QA-v1") return false;
++    for (char c:token) if (!((c>='0'&&c<='9')||(c>='a'&&c<='f'))) return false;
++    constexpr std::string_view prefix="ModAVD-Metadata-QA-v1:";
++    return app.size()==prefix.size()+token.size() && app.substr(0,prefix.size())==prefix && app.substr(prefix.size())==token;
++}
++inline bool qaMetadataDepth(VkFormat f) {
++    switch(f){
++        case VK_FORMAT_D16_UNORM: case VK_FORMAT_X8_D24_UNORM_PACK32: case VK_FORMAT_D32_SFLOAT:
++        case VK_FORMAT_D16_UNORM_S8_UINT: case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_D32_SFLOAT_S8_UINT: return true;
++        default: return false;
++    }
++}
++inline bool qaMetadataRG(VkFormat f) {
++    switch(f){
++        case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
++        case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SNORM: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16_SFLOAT:
++        case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32_SFLOAT: return true;
++        default: return false;
++    }
++}
++struct QaGraphicsMetadata {
++    bool enabled=false;
++    uint32_t images=0, depthImages=0, rgUnclassified=0, transientDepth=0;
++    uint32_t renderPasses=0, depthStore=0, depthDontCare=0, depthOther=0, records=0;
++    static void inc(uint32_t& n){if(n!=UINT32_MAX)++n;}
++    bool recordImage(const VkImageCreateInfo& i){
++        // Reject all extended/external imports, even if unprotected, in this MVP.
++        if(!enabled || i.pNext || (i.flags&VK_IMAGE_CREATE_PROTECTED_BIT))return false;
++        inc(images);
++        if(qaMetadataDepth(i.format)&&(i.usage&VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)){
++            inc(depthImages);if(i.usage&VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)inc(transientDepth);
++        }
++        if(qaMetadataRG(i.format)&&(i.usage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))inc(rgUnclassified);
++        if(records>=64)return false;inc(records);return true;
++    }
++    template<class Attachment> bool recordDepth(const Attachment& a){
++        if(!enabled||!qaMetadataDepth(a.format))return false;
++        switch(a.storeOp){case VK_ATTACHMENT_STORE_OP_STORE:inc(depthStore);break;case VK_ATTACHMENT_STORE_OP_DONT_CARE:inc(depthDontCare);break;default:inc(depthOther);break;}
++        if(records>=64)return false;inc(records);return true;
++    }
++};
++}
+diff --git a/host/vulkan/qa_native_frame_verify.h b/host/vulkan/qa_native_frame_verify.h
+new file mode 100644
+index 0000000..d2be377
+--- /dev/null
++++ b/host/vulkan/qa_native_frame_verify.h
+@@ -0,0 +1,59 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "qa_frame_wire.h"
++#include <vulkan/vulkan.h>
++#include <cstdint>
++#include <cstring>
++#include <cstdlib>
++namespace gfxstream::host::vk {
++// QA test-only tiny readback of the fixture's five explicitly tagged images.
++// No persistent resource ownership escapes the synchronous callback. The
++// actual host device and queue execute the GPU copy; nothing crosses to D3D12.
++// Caller holds the decoder and queue locks; queue must be private/unshared.
++template<class Dispatch> bool qaVerifyNativeFrame(Dispatch* vk,VkDevice dev,VkQueue q,uint32_t family,
++ const VkPhysicalDeviceMemoryProperties& mp,const modavd::qa::QaWireFrame& frame){
++ using namespace modavd::qa;
++ VkBuffer buf=VK_NULL_HANDLE;VkDeviceMemory mem=VK_NULL_HANDLE;VkCommandPool pool=VK_NULL_HANDLE;VkFence fence=VK_NULL_HANDLE;
++ bool submitted=false;bool completed=false;bool ok=false;
++ auto cleanup=[&](){if(submitted&&!completed)return; // device loss handled below, never release in-flight resources
++  if(fence)vk->vkDestroyFence(dev,fence,nullptr);if(pool)vk->vkDestroyCommandPool(dev,pool,nullptr);if(buf)vk->vkDestroyBuffer(dev,buf,nullptr);if(mem)vk->vkFreeMemory(dev,mem,nullptr);};
++ do {
++  VkBufferCreateInfo bi{};bi.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;bi.size=256;bi.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
++  if(vk->vkCreateBuffer(dev,&bi,nullptr,&buf)!=VK_SUCCESS)break;
++  VkMemoryRequirements req{};vk->vkGetBufferMemoryRequirements(dev,buf,&req);uint32_t mt=0;
++  for(;mt<mp.memoryTypeCount;mt++)if((req.memoryTypeBits&(1u<<mt))&&(mp.memoryTypes[mt].propertyFlags&(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))==(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))break;
++  if(mt==mp.memoryTypeCount)break;
++  VkMemoryAllocateInfo ma{};ma.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;ma.allocationSize=req.size;ma.memoryTypeIndex=mt;
++  if(vk->vkAllocateMemory(dev,&ma,nullptr,&mem)!=VK_SUCCESS||vk->vkBindBufferMemory(dev,buf,mem,0)!=VK_SUCCESS)break;
++  VkCommandPoolCreateInfo pi{};pi.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;pi.queueFamilyIndex=family;if(vk->vkCreateCommandPool(dev,&pi,nullptr,&pool)!=VK_SUCCESS)break;
++  VkCommandBufferAllocateInfo cai{};cai.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;cai.commandPool=pool;cai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;cai.commandBufferCount=1;VkCommandBuffer cb=VK_NULL_HANDLE;if(vk->vkAllocateCommandBuffers(dev,&cai,&cb)!=VK_SUCCESS)break;
++  VkCommandBufferBeginInfo cbi{};cbi.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;cbi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;if(vk->vkBeginCommandBuffer(cb,&cbi)!=VK_SUCCESS)break;
++  for(uint32_t i=0;i<5;i++){
++   VkImageMemoryBarrier b{};b.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;b.srcAccessMask=i==1?VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT:VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;b.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;b.oldLayout=i==1?VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;b.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;b.image=frame.images[i];b.subresourceRange={VkImageAspectFlags(i==1?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1};
++   vk->vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&b);
++   VkBufferImageCopy copy{};copy.bufferOffset=16*i;copy.imageSubresource={b.subresourceRange.aspectMask,0,0,1};copy.imageOffset={frame.tag.knownRectX+20,60,0};copy.imageExtent={1,1,1};vk->vkCmdCopyImageToBuffer(cb,b.image,b.newLayout,buf,1,&copy);
++   if(i==1){copy.bufferOffset=96;copy.imageOffset={10,10,0};vk->vkCmdCopyImageToBuffer(cb,b.image,b.newLayout,buf,1,&copy);} // background depth
++   if(i==3&&frame.tag.knownDeltaX>0){copy.bufferOffset=112;copy.imageOffset={frame.tag.knownRectX-frame.tag.knownDeltaX,60,0};vk->vkCmdCopyImageToBuffer(cb,b.image,b.newLayout,buf,1,&copy);} // newly uncovered validity
++   b.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;b.newLayout=i==1?VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;b.srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;b.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;vk->vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,nullptr,0,nullptr,1,&b);
++  }
++  VkBufferMemoryBarrier bb{};bb.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;bb.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;bb.dstAccessMask=VK_ACCESS_HOST_READ_BIT;bb.srcQueueFamilyIndex=bb.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;bb.buffer=buf;bb.size=VK_WHOLE_SIZE;vk->vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&bb,0,nullptr);
++  if(vk->vkEndCommandBuffer(cb)!=VK_SUCCESS)break;
++  VkFenceCreateInfo fc{};fc.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;if(vk->vkCreateFence(dev,&fc,nullptr,&fence)!=VK_SUCCESS)break;
++  VkSubmitInfo si{};si.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;si.commandBufferCount=1;si.pCommandBuffers=&cb;
++  if(vk->vkQueueSubmit(q,1,&si,fence)!=VK_SUCCESS)break;
++  submitted=true;
++  // Standalone QA VM, no waits or foreign dependencies are inserted. A stuck
++  // GPU is handled by terminating the entire isolated VM, never by freeing a
++  // possibly in-flight image. Device loss itself retires private allocations.
++  VkResult w=vk->vkWaitForFences(dev,1,&fence,VK_TRUE,UINT64_MAX);completed=w==VK_SUCCESS||w==VK_ERROR_DEVICE_LOST;
++  if(!completed){VkResult idle=vk->vkQueueWaitIdle(q);completed=idle==VK_SUCCESS||idle==VK_ERROR_DEVICE_LOST;if(!completed)std::abort();}
++  if(w!=VK_SUCCESS)break;
++  void* mapped=nullptr;if(vk->vkMapMemory(dev,mem,0,VK_WHOLE_SIZE,0,&mapped)!=VK_SUCCESS)break;
++  const auto* p=static_cast<const uint8_t*>(mapped);float z=0,zbg=0,mv[2]{};std::memcpy(&z,p+16,4);std::memcpy(mv,p+32,8);std::memcpy(&zbg,p+96,4);bool reset=frame.tag.flags&kReset;
++  ok=p[0]>=203&&p[3]==255&&z==.25f&&zbg==1.f&&mv[0]==(reset?0.f:-float(frame.tag.knownDeltaX))&&mv[1]==0.f&&p[48]==(reset?0:255)&&p[64]==0;
++  if(frame.tag.knownDeltaX>0)ok=ok&&p[112]==0;
++  vk->vkUnmapMemory(dev,mem);
++ }while(false);
++ cleanup();return ok;
++}
++}
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 3c32208..469f36b 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -68,6 +68,10 @@
+ #include "vk_common_operations.h"
+ #include "vk_decoder_context.h"
+ #include "vk_decoder_internal_structs.h"
++#include "qa_native_frame_verify.h"
++#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
++#include "owned-qa-gfxstream-adapter.h"
++#endif
+ #include "vk_decoder_snapshot.h"
+ #include "vk_decoder_snapshot_utils.h"
+ #include "vk_emulated_physical_device_memory.h"
+@@ -2881,6 +2885,7 @@ class VkDecoderGlobalState::Impl {
+         }
+ 
+         // Handle protected memory related features
++        bool qaProtectedRequested = false;
+         {
+             // b/329845987, protected memory is not supported on emulators.
+             // We override feature information to mark as unsupported and need to return correct
+@@ -2905,6 +2910,11 @@ class VkDecoderGlobalState::Impl {
+                 pipelineProtectedAccessFeatureRequested = true;
+             }
+ 
++            qaProtectedRequested = protectedMemoryFeatureRequested || pipelineProtectedAccessFeatureRequested;
++            for (uint32_t q = 0; q < pCreateInfo->queueCreateInfoCount; ++q) {
++                qaProtectedRequested = qaProtectedRequested ||
++                    (pCreateInfo->pQueueCreateInfos[q].flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT);
++            }
+             if (emulateProtectedMemory) {
+                 // Features are emulated, disable related bits before calling the underlying driver
+                 if (protectedMemoryFeatures != nullptr &&
+@@ -3080,6 +3090,42 @@ class VkDecoderGlobalState::Impl {
+         // Filter device groups as they are effectively disabled.
+         vk_struct_chain_filter<VkDeviceGroupDeviceCreateInfo>(&createInfoFiltered);
+ 
++#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
++        bool qaWin32InteropEnabled = false;
++        // Only exact owned fixture + pre-bound private transport gets host-only
++        // external extensions. Never change guest extension enumeration.
++        if (modavd::qa::ownedQaTransportBound()) {
++            std::lock_guard<std::mutex> qaLock(mMutex);
++            auto pi = mPhysdevInfo.find(physicalDevice);
++            if (pi != mPhysdevInfo.end()) {
++                auto ii = mInstanceInfo.find(pi->second.instance);
++                qaWin32InteropEnabled = ii != mInstanceInfo.end() &&
++                    qaMetadataOptIn(gfxstream::base::getEnvironmentVariable("MODAVD_GFXSTREAM_QA_METADATA_RUN"),
++                        ii->second.applicationName, ii->second.engineName, qaProtectedRequested,
++                        mSnapshotState == SnapshotState::Loading);
++            }
++        }
++        if (qaWin32InteropEnabled) {
++            VkPhysicalDeviceProperties props{};
++            vk->vkGetPhysicalDeviceProperties(physicalDevice, &props);
++            if (props.apiVersion < VK_API_VERSION_1_1) return VK_ERROR_FEATURE_NOT_PRESENT;
++            uint32_t count = 0;
++            if (vk->vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, nullptr)
++                != VK_SUCCESS) return VK_ERROR_EXTENSION_NOT_PRESENT;
++            std::vector<VkExtensionProperties> properties(count);
++            if (vk->vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, properties.data())
++                != VK_SUCCESS) return VK_ERROR_EXTENSION_NOT_PRESENT;
++            for (const char* ext : { VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
++                                    VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME }) {
++                if (std::none_of(properties.begin(), properties.end(), [ext](const auto& p) {
++                    return std::strcmp(p.extensionName, ext) == 0;
++                })) return VK_ERROR_EXTENSION_NOT_PRESENT;
++                if (std::none_of(updatedDeviceExtensions.begin(), updatedDeviceExtensions.end(),
++                    [ext](const char* p) { return std::strcmp(p, ext) == 0; }))
++                    updatedDeviceExtensions.push_back(ext);
++            }
++        }
++#endif
+         createInfoFiltered.enabledExtensionCount = (uint32_t)updatedDeviceExtensions.size();
+         createInfoFiltered.ppEnabledExtensionNames = updatedDeviceExtensions.data();
+ 
+@@ -3144,6 +3190,14 @@ class VkDecoderGlobalState::Impl {
+         deviceInfo.emulateTextureEtc2 = emulateTextureEtc2;
+         deviceInfo.emulateTextureAstc = emulateTextureAstc;
+         deviceInfo.emulateProtectedMemory = emulateProtectedMemory;
++        deviceInfo.qaMetadata.enabled = qaMetadataOptIn(
++            gfxstream::base::getEnvironmentVariable("MODAVD_GFXSTREAM_QA_METADATA_RUN"),
++            instanceInfo.applicationName, instanceInfo.engineName, qaProtectedRequested,
++            mSnapshotState == SnapshotState::Loading);
++#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
++        deviceInfo.qaWin32InteropEnabled = qaWin32InteropEnabled && deviceInfo.qaMetadata.enabled;
++#endif
++        if(deviceInfo.qaMetadata.enabled) GFXSTREAM_INFO("MODAVD_QA_METADATA begin schema=1 scope=own_fixture_only");
+         deviceInfo.useAstcCpuDecompression =
+             m_vkEmulation->getAstcLdrEmulationMode() == AstcEmulationMode::Cpu &&
+             AstcCpuDecompressor::get().available();
+@@ -3943,6 +3997,8 @@ class VkDecoderGlobalState::Impl {
+             return;
+         }
+ 
++        const auto& qa = deviceInfoIt->second.qaMetadata;
++        if(qa.enabled) GFXSTREAM_INFO("MODAVD_QA_METADATA summary images=%u depth=%u rg_color_unclassified=%u transient_depth=%u render_passes=%u depth_store=%u depth_dont_care=%u depth_other=%u detail_records=%u",qa.images,qa.depthImages,qa.rgUnclassified,qa.transientDepth,qa.renderPasses,qa.depthStore,qa.depthDontCare,qa.depthOther,qa.records);
+         InstanceObjects::DeviceObjects deviceObjects;
+         deviceObjects.device = mDeviceInfo.extract(deviceInfoIt);
+         extractDeviceAndDependenciesLocked(device, deviceObjects);
+@@ -4174,6 +4230,8 @@ class VkDecoderGlobalState::Impl {
+             return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+ 
++        // QA metadata only: preserve original request scalars (never capture content).
++        const auto qaOriginalImage = *pCreateInfo;
+         // Change creation parameters before the validation checks below as the
+         // creation format and its device properties may change
+         const bool needDecompression = deviceInfo->needEmulatedDecompression(pCreateInfo->format);
+@@ -4242,6 +4300,14 @@ class VkDecoderGlobalState::Impl {
+         }
+ 
+         if (createRes != VK_SUCCESS) return createRes;
++        if (deviceInfo->qaMetadata.recordImage(qaOriginalImage)) {
++            GFXSTREAM_INFO("MODAVD_QA_METADATA image format=%u extent=%ux%ux%u usage=0x%x samples=%u depth=%u rg_color_unclassified=%u transient=%u",
++                uint32_t(qaOriginalImage.format), qaOriginalImage.extent.width, qaOriginalImage.extent.height, qaOriginalImage.extent.depth,
++                uint32_t(qaOriginalImage.usage), uint32_t(qaOriginalImage.samples),
++                unsigned(qaMetadataDepth(qaOriginalImage.format)&&(qaOriginalImage.usage&VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)),
++                unsigned(qaMetadataRG(qaOriginalImage.format)&&(qaOriginalImage.usage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)),
++                unsigned((qaOriginalImage.usage&VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)!=0));
++        }
+ 
+         if (needDecompression) {
+             cmpInfo->setOutputImage(*pImage);
+@@ -11046,6 +11112,13 @@ class VkDecoderGlobalState::Impl {
+             return res;
+         }
+ 
++        if(auto* info=gfxstream::base::find(mDeviceInfo,device); info&&info->qaMetadata.enabled){
++            auto& qa=info->qaMetadata; QaGraphicsMetadata::inc(qa.renderPasses);
++            for(uint32_t idx=0;idx<pCreateInfo->attachmentCount;++idx){
++                const auto& attachment=pCreateInfo->pAttachments[idx];
++                if(qa.recordDepth(attachment)) GFXSTREAM_INFO("MODAVD_QA_METADATA depth_attachment format=%u store_op=%u stencil_store_op=%u samples=%u declaration_only=1",uint32_t(attachment.format),uint32_t(attachment.storeOp),uint32_t(attachment.stencilStoreOp),uint32_t(attachment.samples));
++            }
++        }
+         VALIDATE_NEW_HANDLE_INFO_ENTRY(mRenderPassInfo, *pRenderPass);
+         auto& renderPassInfo = mRenderPassInfo[*pRenderPass];
+         renderPassInfo.device = device;
+@@ -11134,6 +11207,13 @@ class VkDecoderGlobalState::Impl {
+             return res;
+         }
+ 
++        if(auto* info=gfxstream::base::find(mDeviceInfo,device); info&&info->qaMetadata.enabled){
++            auto& qa=info->qaMetadata; QaGraphicsMetadata::inc(qa.renderPasses);
++            for(uint32_t idx=0;idx<pCreateInfo->attachmentCount;++idx){
++                const auto& attachment=pCreateInfo->pAttachments[idx];
++                if(qa.recordDepth(attachment)) GFXSTREAM_INFO("MODAVD_QA_METADATA depth_attachment format=%u store_op=%u stencil_store_op=%u samples=%u declaration_only=1",uint32_t(attachment.format),uint32_t(attachment.storeOp),uint32_t(attachment.stencilStoreOp),uint32_t(attachment.samples));
++            }
++        }
+         VALIDATE_NEW_HANDLE_INFO_ENTRY(mRenderPassInfo, *pRenderPass);
+         auto& renderPassInfo = mRenderPassInfo[*pRenderPass];
+         renderPassInfo.device = device;
+@@ -12359,11 +12439,100 @@ class VkDecoderGlobalState::Impl {
+         return VK_SUCCESS;
+     }
+ 
+-    VkResult on_vkSetDebugUtilsObjectTagEXT(gfxstream::base::BumpPool* /*pool*/,
+-                                            VkSnapshotApiCallHandle /*apiCallHandle*/,
+-                                            Boxed<VkDevice> /*device*/,
+-                                            const VkDebugUtilsObjectTagInfoEXT* /*pTagInfo*/) {
+-        return VK_SUCCESS;
++    VkResult on_vkSetDebugUtilsObjectTagEXT(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle,
++                                           Boxed<VkDevice> boxedDevice, const VkDebugUtilsObjectTagInfoEXT* tag) {
++        using namespace modavd::qa;
++        if(!tag || tag->tagName!=kQaFrameTag)return VK_SUCCESS;
++        auto device=unbox_VkDevice(boxedDevice);
++        std::lock_guard<std::mutex> lock(mMutex);
++        auto* di=gfxstream::base::find(mDeviceInfo,device);
++        // Unrelated debug tags still take the original no-op above. Once a
++        // renderer explicitly requests this private magic, unsupported
++        // transport/scope must be an honest refusal, never a fake success.
++        if(!di || !di->qaMetadata.enabled)return VK_ERROR_FEATURE_NOT_PRESENT;
++#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
++        // Negotiated host-plane V1 requires the authenticated private receiver,
++        // not the old native-only validation fallback.
++        if(!di->qaWin32InteropEnabled||!ownedQaTransportBound())
++            return VK_ERROR_FEATURE_NOT_PRESENT;
++#endif
++        if(tag->sType!=VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_TAG_INFO_EXT||tag->pNext||tag->tagSize!=sizeof(QaWireTag)||!tag->pTag)return VK_ERROR_VALIDATION_FAILED_EXT;
++        QaWireTag t{};std::memcpy(&t,tag->pTag,sizeof(t));
++        if(!validateWire(t))return VK_ERROR_VALIDATION_FAILED_EXT;
++        auto& f=di->qaWireFrame;
++        if(t.frameId!=f.lastCompleted+1)return VK_ERROR_VALIDATION_FAILED_EXT;
++        if(t.role<kRoleCommit){
++            // The standard typed object field is the only handle supplied; never
++            // interpret opaque payload bytes or inspect unrelated images.
++            if(tag->objectType!=VK_OBJECT_TYPE_IMAGE)return VK_ERROR_VALIDATION_FAILED_EXT;
++            auto image=try_unbox_VkImage(Boxed<VkImage>::fromRaw(tag->objectHandle));
++            auto* info=gfxstream::base::find(mImageInfo,image);
++            constexpr VkFormat formats[]={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_D32_SFLOAT,VK_FORMAT_R32G32_SFLOAT,VK_FORMAT_R8_UNORM,VK_FORMAT_R8_UNORM};
++            if(!image||!info||info->device!=device||info->anbInfo||info->boundColorBuffer||info->compressInfo||!std::holds_alternative<ImageInfo::NormalImageMemory>(info->memoryState)||!info->getBoundMemory())return VK_ERROR_VALIDATION_FAILED_EXT;
++            const auto& ci=info->imageCreateInfoShallow;
++            const auto usage=VkImageUsageFlags((t.role==1?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
++            const auto layout=t.role==1?VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++            if(ci.format!=formats[t.role]||ci.extent.width!=t.width||ci.extent.height!=t.height||ci.extent.depth!=1||ci.samples!=VK_SAMPLE_COUNT_1_BIT||ci.mipLevels!=1||ci.arrayLayers!=1||ci.flags&VK_IMAGE_CREATE_PROTECTED_BIT||info->preSnapshotUsage.value_or(ci.usage)!=usage||info->layout!=layout)return VK_ERROR_VALIDATION_FAILED_EXT;
++            if(f.tag.frameId==0)f.tag=t;
++            if(!sameFrame(f.tag,t)||f.images[t.role])return VK_ERROR_VALIDATION_FAILED_EXT;
++            for(auto existing:f.images)if(existing==image)return VK_ERROR_VALIDATION_FAILED_EXT;
++            f.images[t.role]=image;return VK_SUCCESS;
++        }
++        if(tag->objectType!=VK_OBJECT_TYPE_FENCE||!sameFrame(f.tag,t))return VK_ERROR_VALIDATION_FAILED_EXT;
++        // Recheck every registered image after the last tag: the guest may
++        // have destroyed/recreated it or changed a layout before commit.
++        constexpr VkFormat commitFormats[]={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_D32_SFLOAT,VK_FORMAT_R32G32_SFLOAT,VK_FORMAT_R8_UNORM,VK_FORMAT_R8_UNORM};
++        for(uint32_t role=0;role<5;role++){
++            auto image=f.images[role];auto* i=gfxstream::base::find(mImageInfo,image);
++            if(!image||!i||i->device!=device||!std::holds_alternative<ImageInfo::NormalImageMemory>(i->memoryState)||!i->getBoundMemory()||i->anbInfo||i->boundColorBuffer||i->compressInfo)return VK_ERROR_VALIDATION_FAILED_EXT;
++            const auto& ci=i->imageCreateInfoShallow;
++            const auto usage=VkImageUsageFlags((role==1?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
++            const auto layout=role==1?VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++            if(ci.format!=commitFormats[role]||ci.extent.width!=t.width||ci.extent.height!=t.height||ci.extent.depth!=1||ci.samples!=VK_SAMPLE_COUNT_1_BIT||ci.mipLevels!=1||ci.arrayLayers!=1||(ci.flags&VK_IMAGE_CREATE_PROTECTED_BIT)||i->preSnapshotUsage.value_or(ci.usage)!=usage||i->layout!=layout)return VK_ERROR_VALIDATION_FAILED_EXT;
++        }
++        auto fence=try_unbox_VkFence(Boxed<VkFence>::fromRaw(tag->objectHandle));
++        auto* fi=gfxstream::base::find(mFenceInfo,fence);auto vk=dispatch_VkDevice(boxedDevice);
++        if(!fence||!fi||fi->device!=device||fi->external||vk->vkGetFenceStatus(device,fence)!=VK_SUCCESS)return VK_ERROR_VALIDATION_FAILED_EXT;
++        auto queues=di->queues.find(t.queueFamily);
++        if(di->queues.size()!=1||queues==di->queues.end()||queues->second.size()!=1)return VK_ERROR_FEATURE_NOT_PRESENT;
++        auto q=queues->second[0];auto* qi=gfxstream::base::find(mQueueInfo,q);
++        auto* pi=gfxstream::base::find(mPhysdevInfo,di->physicalDevice);
++        // Never enter a shared virtual queue with potentially deferred submits.
++        if(!qi||qi->device!=device||qi->usingSharedPhysicalQueue||!qi->queueMutex||!pi||!pi->memoryPropertiesHelper)return VK_ERROR_FEATURE_NOT_PRESENT;
++        std::lock_guard<std::mutex> queueLock(*qi->queueMutex);
++#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
++        if (di->qaWin32InteropEnabled) {
++            const OwnedQaHostVkContext ctx{pi->instance, di->physicalDevice, device, q,
++                t.queueFamily, vk->vkGetInstanceProcAddr, true, true};
++            std::array<OwnedQaVkImage,5> verified{};
++            for (uint32_t role=0; role<5; ++role) {
++                const auto* info = gfxstream::base::find(mImageInfo, f.images[role]);
++                const auto& ci = info->imageCreateInfoShallow;
++                verified[role] = {OwnedQaRole(role), f.images[role], ci.format, info->layout,
++                    {ci.extent.width, ci.extent.height}, info->preSnapshotUsage.value_or(ci.usage), t.queueFamily};
++            }
++            const auto r = ownedQaBridgeCommit(di->qaWin32Sender, ctx, f, t, fence, verified);
++            if (r.outcome == OwnedQaBridgeOutcome::SourceLifetimeUncertain) {
++                // Only exact owned QA process: never resume guest with source
++                // images potentially still being read by the interop copy.
++                GFXSTREAM_FATAL("Owned QA external copy lifetime uncertain; stopping QA host.");
++            }
++            bool pass = r.outcome == OwnedQaBridgeOutcome::Pass;
++            GFXSTREAM_INFO("MODAVD_QA_WIN32_DLSS frame=%llu slot=%u roles=5 outcome=%u output_hash=%016llx foreground=%llx background=%llx",
++                static_cast<unsigned long long>(t.frameId), t.slot, static_cast<unsigned>(r.outcome),
++                static_cast<unsigned long long>(r.outputHash), static_cast<unsigned long long>(r.foreground),
++                static_cast<unsigned long long>(r.background));
++            if (pass) f.lastCompleted=t.frameId;
++            f.clear();
++            return pass ? VK_SUCCESS : VK_ERROR_VALIDATION_FAILED_EXT;
++        }
++#endif
++        const auto& mp=pi->memoryPropertiesHelper->getHostMemoryProperties();
++        bool pass=qaVerifyNativeFrame(vk,device,q,t.queueFamily,mp,f);
++        GFXSTREAM_INFO("MODAVD_QA_FRAME_NATIVE frame=%llu slot=%u roles=5 producer_ready=1 host_gpu_consumer=%s",static_cast<unsigned long long>(t.frameId),t.slot,pass?"PASS":"FAIL");
++        if(pass)f.lastCompleted=t.frameId;
++        f.clear();
++        return pass?VK_SUCCESS:VK_ERROR_VALIDATION_FAILED_EXT;
+     }
+ 
+     void on_DeviceLost() {
+@@ -13683,6 +13852,17 @@ class VkDecoderGlobalState::Impl {
+             VkDevice device = deviceObjects.device.key();
+             DeviceInfo& deviceInfo = deviceObjects.device.mapped();
+             VulkanDispatch* deviceDispatch = dispatch_VkDevice(deviceInfo.boxed);
++#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
++            // Cross-process leases must retire before destroying the imported
++            // Vulkan objects or underlying host VkDevice.
++            if (deviceInfo.qaWin32Sender) {
++                if (!deviceInfo.qaWin32Sender->close()) {
++                    GFXSTREAM_FATAL("Owned QA device destruction with outstanding external lease; stopping QA host.");
++                    return;
++                }
++                deviceInfo.qaWin32Sender.reset();
++            }
++#endif
+ 
+             cancelSyncFdFences(device, deviceObjects.fences);
+ 
+diff --git a/host/vulkan/vk_decoder_internal_structs.h b/host/vulkan/vk_decoder_internal_structs.h
+index 4e320b9..73fe330 100644
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -35,6 +35,11 @@
+ #include <variant>
+ 
+ #include "vk_vvl_configuration.h"
++#include "qa_graphics_metadata.h"
++#include "qa_frame_wire.h"
++#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
++#include "owned-qa-vk-sender.h"
++#endif
+ 
+ #include "common/goldfish_vk_deepcopy.h"
+ #include "debug_utils_helper.h"
+@@ -261,6 +266,12 @@ struct ExternalFenceInfo {
+ };
+ 
+ struct DeviceInfo {
++    QaGraphicsMetadata qaMetadata;
++    modavd::qa::QaWireFrame qaWireFrame;
++#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
++    bool qaWin32InteropEnabled = false;
++    std::unique_ptr<modavd::qa::OwnedQaVkSender> qaWin32Sender;
++#endif
+     std::unordered_map<uint32_t, std::vector<VkQueue>> queues;
+     std::vector<std::string> enabledExtensionNames;
+     bool emulateTextureEtc2 = false;
+-- 
+2.56.1.windows.2

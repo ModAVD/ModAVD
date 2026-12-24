@@ -1,2 +1,2 @@
-Windows Next 窗口增加可选 FSR、XeSS、DLSS 帧生成和 FSR1 超分辨率，显示原始及输出帧率。
-Windows Next adds optional FSR, XeSS and DLSS frame generation and FSR1 upscaling, with source and output frame rates.
+Windows Next 支持 FSR、XeSS、DLSS 帧生成及 DLSS、FSR1 超分辨率。
+Windows Next supports FSR, XeSS, DLSS frame generation and DLSS/FSR1 super resolution.
