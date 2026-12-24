@@ -1,0 +1,46 @@
+From 262e5562022f32fa357abb019e38650525b9626a Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 20:54:26 +0800
+Subject: [PATCH] =?UTF-8?q?fishtank:=20=E6=89=93=E5=AD=97=E5=89=8D?=
+ =?UTF-8?q?=E9=80=90=E4=B8=AA=E6=A0=B8=E5=AF=B9=E8=BE=93=E5=85=A5=E6=B3=95?=
+ =?UTF-8?q?=E8=BF=9E=E6=8E=A5=E7=9A=84=E6=8C=81=E6=9C=89=E8=80=85?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+文件名里可以有换行，不能靠目录标题判断后面的记录属于哪个进程。和管理器一样，从每一行的完整路径取进程号和文件描述符，再用 readlink 确认它还指向同一个套接字。窗口继续逐个核对所有持有者，身份不符或归属不明时不发送文字。
+---
+ .../android-ui/apps/fishtank/agents/ime_agent.cpp    | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/android/android-ui/apps/fishtank/agents/ime_agent.cpp b/android/android-ui/apps/fishtank/agents/ime_agent.cpp
+index 58492e062ca..8083e032f49 100644
+--- a/android/android-ui/apps/fishtank/agents/ime_agent.cpp
++++ b/android/android-ui/apps/fishtank/agents/ime_agent.cpp
+@@ -39,18 +39,22 @@ constexpr uint64_t kPerUserUidRange = 100000;
+ // 通过专用 adb 连接以 root 核对 /data/system/packages.list、/proc/net/unix 和
+ // /proc/<pid>/fd，输出固定格式供宿主侧校验，不依赖客体额外工具（如 ss）。
++// 文件名可能含换行，不能靠 ls 的目录标题判断进程。每行单独取 PID 和 fd，
++// 再读一次链接确认它确实指向这个套接字，保留所有持有者交给宿主逐一核对。
+ const QByteArray& peerVerifyService() {
+     static const QByteArray kService = [] {
+         const QByteArray script =
+-                "ls -l /proc/[0-9]*/fd 2>/dev/null | "
++                "echo /proc/[0-9]*/fd/* | xargs ls -ld 2>/dev/null | "
+                 "awk -v pkg=org.modavd.ime -v sock=@modavd_ime \""
+                 "FILENAME==\\\"/data/system/packages.list\\\" { if (\\$1==pkg) print \\\"PKG \\\" \\$2; next } "
+                 "FILENAME==\\\"/proc/net/unix\\\" { if (NF==8 && \\$5==\\\"0001\\\" && \\$8==sock) { print \\\"SOCK \\\" \\$6 \\\" \\\" \\$7; want[\\$7]=1 } next } "
+-                "/^\\/proc\\/[0-9]+\\/fd:/ { pid=\\$0; sub(/^\\/proc\\//,\\\"\\\",pid); sub(/\\/fd:.*/,\\\"\\\",pid); next } "
+                 "NF>=3 && \\$(NF-1)==\\\"->\\\" && \\$NF ~ /^socket:\\\\[[0-9]+\\\\]\\$/ { "
+                 "ino=\\$NF; sub(/^socket:\\\\[/,\\\"\\\",ino); sub(/\\\\]\\$/,\\\"\\\",ino); "
+-                "if (ino in want) print \\\"FD \\\" ino \\\" \\\" pid }\" "
++                "n=split(\\$(NF-2),p,\\\"/\\\"); "
++                "if (ino in want && n>2 && p[n-2] ~ /^[0-9]+\\$/ && p[n-1]==\\\"fd\\\" && p[n] ~ /^[0-9]+\\$/) "
++                "print \\\"FD \\\" ino \\\" \\\" p[n-2] \\\" \\\" p[n] }\" "
+                 "/data/system/packages.list /proc/net/unix - | "
+-                "while read kind a b; do "
++                "while read kind a b c; do "
+                 "if [ \"$kind\" = \"FD\" ]; then "
++                "[ \"$(readlink /proc/$b/fd/$c 2>/dev/null)\" = \"socket:[$a]\" ] || continue; "
+                 "uid=$(awk \"/^Uid:/{print \\$2 \\\" \\\" \\$3 \\\" \\\" \\$4 \\\" \\\" \\$5}\" /proc/$b/status 2>/dev/null); "
+                 "cmd=$(tr \"\\0\" \"\\n\" < /proc/$b/cmdline 2>/dev/null | head -n 1); "
