@@ -66,6 +66,28 @@
       ]
     },
     {
+      "path": "build/release",
+      "name": "platform/build/release",
+      "url": "https://android.googlesource.com/platform/build/release",
+      "commit": "c85f4aebe46714235599a9bd6430a0fe30c6e8d5"
+    },
+    {
+      "path": "build/soong",
+      "name": "platform/build/soong",
+      "url": "https://android.googlesource.com/platform/build/soong",
+      "commit": "6722dd8833db7482df1a2543ca3fcf67ddf0f7b1",
+      "linkfiles": [
+        {
+          "src": "root.bp",
+          "dest": "Android.bp"
+        },
+        {
+          "src": "bootstrap.bash",
+          "dest": "bootstrap.bash"
+        }
+      ]
+    },
+    {
       "path": "external/arm-optimized-routines",
       "name": "platform/external/arm-optimized-routines",
       "url": "https://android.googlesource.com/platform/external/arm-optimized-routines",
